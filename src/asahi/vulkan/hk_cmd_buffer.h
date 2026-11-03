@@ -371,6 +371,9 @@ struct hk_root_descriptor_table {
    /* G17P and M5 mesh draws whose shader spills its outputs
     * (hk_mesh_info::spill_B): the command buffer's slot pool. */
    struct agx_mesh_spill_root mesh_spill;
+
+   /* hk_device::atomic64_locks, or 0 without 64-bit buffer atomics. */
+   uint64_t atomic64_locks;
 };
 
 /* The graphics arm is the larger of the two, so everything after the union --
