@@ -132,17 +132,55 @@ on_reset(void *data, enum pipe_reset_status status)
    last_reset = status;
 }
 
+/* How the submitted batches retire. */
+enum retire_mode {
+   /* agx_sync_all(): the blocking wait in agx_sync_batch(), or the poll in
+    * agx_batch_submit() through agx_cleanup_batches(). */
+   RETIRE_SYNC_ALL,
+   /* agx_poll_batch() on each batch, as a query result or availability poll
+    * does for its writers. */
+   RETIRE_POLL,
+   /* The same, but each batch is polled once while it still runs: that poll
+    * must neither retire it nor read its fence. */
+   RETIRE_POLL_PENDING_FIRST,
+};
+
 /* Submit compute batches, then retire them as a wait for results would. */
 static void
-run(struct pipe_context *pctx, unsigned count)
+run(struct pipe_context *pctx, unsigned count, enum retire_mode retire)
 {
    struct agx_context *ctx = agx_context(pctx);
+   struct agx_batch *batches[AGX_MAX_BATCHES];
+   CHECK(count <= ARRAY_SIZE(batches));
    for (unsigned i = 0; i < count; i++) {
       struct agx_batch *batch = agx_get_batch(ctx);
       struct drm_asahi_cmd_compute c = {0};
       agx_batch_submit(ctx, batch, &c, NULL);
       CHECK(agx_batch_is_submitted(batch) == polls_pending);
       check_closed();
+      batches[i] = batch;
+   }
+   if (retire != RETIRE_SYNC_ALL) {
+      /* The poll path needs batches that are still submitted. */
+      CHECK(polls_pending);
+      for (unsigned i = 0; retire == RETIRE_POLL_PENDING_FIRST && i < count;
+           i++) {
+         unsigned e = exports, n = infos, r = resets;
+         CHECK(!agx_poll_batch(ctx, batches[i]));
+         CHECK(agx_batch_is_submitted(batches[i]));
+         CHECK(exports == e && infos == n && resets == r);
+      }
+      /* Now every batch has signalled. */
+      polls_pending = false;
+      for (unsigned i = 0; i < count; i++) {
+         unsigned e = exports;
+         CHECK(agx_poll_batch(ctx, batches[i]));
+         CHECK(!agx_batch_is_submitted(batches[i]));
+         /* Read the fence of the batch it retired, exactly once. */
+         CHECK(exports == e + (ctx->async_submit ? 1 : 0));
+         check_closed();
+      }
+      CHECK(BITSET_IS_EMPTY(ctx->batches.submitted));
    }
    agx_sync_all(ctx, "async fence test");
    check_closed();
@@ -155,6 +193,7 @@ struct scenario {
    enum export_mode export_mode;
    int status, info_errno;
    unsigned batches;
+   enum retire_mode retire;
    /* expected */
    unsigned exports, infos, resets;
    bool fault;
@@ -162,21 +201,38 @@ struct scenario {
 
 static const struct scenario scenarios[] = {
    /* Synchronous queues report failures from the submit ioctl itself. */
-   {"sync queue", false, true, true, EXPORT_OK, -EIO, 0, 1, 0, 0, 0, false},
-   {"signalled", true, true, true, EXPORT_OK, 1, 0, 2, 2, 2, 0, false},
-   {"still active", true, true, true, EXPORT_OK, 0, 0, 1, 1, 1, 0, false},
-   {"export fails", true, true, true, EXPORT_FAILS, -EIO, 0, 1, 1, 0, 0, false},
-   {"export without fd", true, true, true, EXPORT_NO_FD, -EIO, 0, 1, 1, 0, 0,
+   {"sync queue", false, true, true, EXPORT_OK, -EIO, 0, 1, RETIRE_SYNC_ALL, 0,
+    0, 0, false},
+   {"signalled", true, true, true, EXPORT_OK, 1, 0, 2, RETIRE_SYNC_ALL, 2, 2, 0,
     false},
-   {"info fails", true, true, true, EXPORT_OK, -EIO, EINVAL, 1, 1, 1, 0, false},
+   {"still active", true, true, true, EXPORT_OK, 0, 0, 1, RETIRE_SYNC_ALL, 1, 1,
+    0, false},
+   {"export fails", true, true, true, EXPORT_FAILS, -EIO, 0, 1, RETIRE_SYNC_ALL,
+    1, 0, 0, false},
+   {"export without fd", true, true, true, EXPORT_NO_FD, -EIO, 0, 1,
+    RETIRE_SYNC_ALL, 1, 0, 0, false},
+   {"info fails", true, true, true, EXPORT_OK, -EIO, EINVAL, 1, RETIRE_SYNC_ALL,
+    1, 1, 0, false},
    /* Both batches retire after the first failed: only it calls the reset
     * callback. */
-   {"failed, blocking wait", true, true, true, EXPORT_OK, -EIO, 0, 2, 2, 2, 1,
-    true},
+   {"failed, blocking wait", true, true, true, EXPORT_OK, -EIO, 0, 2,
+    RETIRE_SYNC_ALL, 2, 2, 1, true},
    /* Retired by the poll in agx_batch_submit(). */
-   {"failed, poll", true, true, false, EXPORT_OK, -EIO, 0, 1, 1, 1, 1, true},
-   {"failed, no callback", true, false, true, EXPORT_OK, -ENODEV, 0, 1, 1, 1, 0,
-    true},
+   {"failed, poll", true, true, false, EXPORT_OK, -EIO, 0, 1, RETIRE_SYNC_ALL,
+    1, 1, 1, true},
+   {"failed, no callback", true, false, true, EXPORT_OK, -ENODEV, 0, 1,
+    RETIRE_SYNC_ALL, 1, 1, 0, true},
+   /* Retired by agx_poll_batch(), the query writer poll. */
+   {"query poll, sync queue", false, true, true, EXPORT_OK, -EIO, 0, 1,
+    RETIRE_POLL, 0, 0, 0, false},
+   {"query poll, signalled", true, true, true, EXPORT_OK, 1, 0, 2, RETIRE_POLL,
+    2, 2, 0, false},
+   {"query poll, failed", true, true, true, EXPORT_OK, -EIO, 0, 2, RETIRE_POLL,
+    2, 2, 1, true},
+   {"query poll, info fails", true, true, true, EXPORT_OK, -EIO, EINVAL, 1,
+    RETIRE_POLL, 1, 1, 0, false},
+   {"query poll while running, failed", true, true, true, EXPORT_OK, -EIO, 0, 2,
+    RETIRE_POLL_PENDING_FIRST, 2, 2, 1, true},
 };
 
 int
@@ -214,7 +270,7 @@ main(void)
       info_errno = s->info_errno;
       exports = infos = resets = 0;
       last_reset = PIPE_NO_RESET;
-      run(pctx, s->batches);
+      run(pctx, s->batches, s->retire);
 
       fprintf(stderr, "%s: exports %u infos %u resets %u fault %d\n", s->name,
               exports, infos, resets, ctx->any_faults);
