@@ -21,11 +21,13 @@
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
 
-/* Each 32-lane group of libagx_fill_uint4_blocks fills one 4 KiB block,
- * launching an eighth of the groups of libagx_fill_uint4. Require at least
- * 128 4 KiB blocks (512 KiB) and at least four 4 KiB blocks per GPU core so
- * small clears keep enough total workgroups and per-core parallelism to hide
- * store latency without under-filling wide devices.
+/* Both libagx_fill_uint4_blocks (32-lane group, 8 stores/lane) and
+ * libagx_fill_uint4 (256-lane group, 1 store/lane) fill one 4 KiB block per
+ * workgroup, so libagx_fill_uint4_blocks launches an eighth of the threads.
+ * Require at least 128 4 KiB blocks (512 KiB) and at least four 4 KiB blocks
+ * per GPU core so small clears keep enough total threads and per-core
+ * workgroup parallelism to hide store latency without under-filling wide
+ * devices.
  */
 #define HK_CLEAR_BLOCK_FILL_MIN_GROUPS      128u
 #define HK_CLEAR_BLOCK_FILL_GROUPS_PER_CORE 4u
