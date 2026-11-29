@@ -1304,8 +1304,12 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
       }
 
       if (updated) {
-         if (last_dst != NULL && last_dst != dst)
+         if (last_dst != NULL && last_dst != dst) {
+            /* An uncached destination can leave the previous span pending. */
+            if (batch.set == last_dst)
+               hk_desc_publish_batch_flush(&batch);
             p_atomic_inc(&last_dst->update_seq);
+         }
          last_dst = dst;
       }
    }
@@ -1332,6 +1336,7 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          continue;
 
       if (last_set != NULL && last_set != set) {
+         hk_desc_publish_batch_flush(&batch);
          p_atomic_inc(&last_set->update_seq);
          last_set = NULL;
       }
@@ -1415,10 +1420,9 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
 
       last_set = set;
    }
+   hk_desc_publish_batch_flush(&batch);
    if (last_set != NULL)
       p_atomic_inc(&last_set->update_seq);
-
-   hk_desc_publish_batch_flush(&batch);
 
    if (descriptorCopyCount)
       hk_copy_descriptor_sets(descriptorCopyCount, pDescriptorCopies);

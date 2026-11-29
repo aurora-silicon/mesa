@@ -31,10 +31,12 @@
 struct flush_record {
    void *start;
    size_t size;
+   uint32_t update_seq;
 };
 
 static struct flush_record flushes[MAX_FLUSH_RECORDS];
 static unsigned flush_count;
+static const struct hk_descriptor_set *observed_sets[2];
 
 void __wrap_util_flush_range_no_fence(void *start, size_t size);
 void
@@ -43,6 +45,12 @@ __wrap_util_flush_range_no_fence(void *start, size_t size)
    if (flush_count < MAX_FLUSH_RECORDS) {
       flushes[flush_count].start = start;
       flushes[flush_count].size = size;
+      for (unsigned i = 0; i < ARRAY_SIZE(observed_sets); ++i) {
+         const struct hk_descriptor_set *set = observed_sets[i];
+         if (set && start == set->mapped_ptr)
+            flushes[flush_count].update_seq =
+               __atomic_load_n(&set->update_seq, __ATOMIC_RELAXED);
+      }
    }
    flush_count++;
 }
@@ -227,6 +235,72 @@ init_set(struct hk_descriptor_set *set, struct hk_descriptor_set_layout *layout,
    set->mapped_ptr = buf;
    set->size = size;
    set->cpu_cached = cpu_cached;
+}
+
+static void
+test_publish_before_update_seq(void)
+{
+   struct test_env *e = create_env(AGX_CHIP_G17P, false);
+   VkDevice dev = hk_device_to_handle(&e->dev);
+   const VkDescriptorSetLayoutBinding binding = {
+      0, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_ALL, NULL,
+   };
+   struct hk_descriptor_set_layout *layout =
+      create_layout(e, 0, &binding, 1, NULL);
+   const uint32_t size = layout->non_variable_descriptor_buffer_size;
+   void *mem[3];
+   struct hk_descriptor_set sets[3];
+   for (unsigned i = 0; i < ARRAY_SIZE(sets); ++i) {
+      mem[i] = calloc(1, size);
+      assert(mem[i]);
+      init_set(&sets[i], layout, mem[i], size, i < 2);
+   }
+   observed_sets[0] = &sets[0];
+   observed_sets[1] = &sets[1];
+
+   const VkDescriptorImageInfo image_info = {
+      .sampler = hk_sampler_to_handle(&e->samplers_1p[0]),
+   };
+   VkWriteDescriptorSet writes[2];
+   for (unsigned i = 0; i < ARRAY_SIZE(writes); ++i) {
+      writes[i] = (VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&sets[i]),
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+         .pImageInfo = &image_info,
+      };
+   }
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, ARRAY_SIZE(writes), writes, 0, NULL);
+   assert(flush_count == 2);
+   for (unsigned i = 0; i < ARRAY_SIZE(writes); ++i) {
+      assert(flushes[i].start == mem[i] && flushes[i].update_seq == 0);
+      assert(sets[i].update_seq == 1);
+   }
+
+   /* The second destination is uncached, so adding its write cannot flush
+    * the cached span left by the first copy. */
+   VkCopyDescriptorSet copies[2];
+   for (unsigned i = 0; i < ARRAY_SIZE(copies); ++i) {
+      copies[i] = (VkCopyDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+         .srcSet = hk_descriptor_set_to_handle(&sets[0]),
+         .dstSet = hk_descriptor_set_to_handle(&sets[i + 1]),
+         .descriptorCount = 1,
+      };
+   }
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 0, NULL, ARRAY_SIZE(copies), copies);
+   assert(flush_count == 1);
+   assert(flushes[0].start == mem[1] && flushes[0].update_seq == 1);
+   assert(sets[1].update_seq == 2 && sets[2].update_seq == 1);
+
+   observed_sets[0] = observed_sets[1] = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(sets); ++i)
+      free(mem[i]);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
+   destroy_env(e);
 }
 
 static void
@@ -1099,6 +1173,7 @@ test_base_encoder_parity_vs_8e288e5db(enum agx_chip chip, bool m5_native_as)
 int
 main(void)
 {
+   test_publish_before_update_seq();
    test_contiguous_array_types(AGX_CHIP_G13G, false);
    test_contiguous_array_types(AGX_CHIP_G17P, false);
    test_contiguous_array_types(AGX_CHIP_G17C, true);
