@@ -3813,8 +3813,9 @@ hk_native_rq_profile(const struct hk_device *dev)
 bool
 hk_tes_ray_queries_in_compute(const struct hk_device *dev)
 {
-   return dev->dev.chip == AGX_CHIP_G17P &&
-          dev->gen1_native_rq && dev->gen1_native_graphics_rq;
+   return (dev->dev.chip == AGX_CHIP_G17P &&
+           dev->gen1_native_rq && dev->gen1_native_graphics_rq) ||
+          (!dev->gen1_native_rq && dev->vk.enabled_features.rayQuery);
 }
 
 /* A uniform buffer does not change during a draw or dispatch. */
@@ -4271,7 +4272,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    if (nir->info.ray_queries > 0 &&
        !(dev->gen1_native_rq &&
          (nir->info.stage == MESA_SHADER_GEOMETRY ||
-          nir->info.stage == MESA_SHADER_TESS_EVAL))) {
+          nir->info.stage == MESA_SHADER_TESS_EVAL)) &&
+       !(nir->info.stage == MESA_SHADER_TESS_EVAL &&
+         hk_tes_ray_queries_in_compute(dev))) {
       lowered_complex = true;
       if(dev->gen1_native_rq) {
          NIR_PASS(_, nir, nir_opt_ray_queries);
@@ -6631,9 +6634,14 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          /* This destroys info so it needs to happen after the gather */
          struct agx_gen1_ray_query_layout rq_layout =
             hk_gen1_ray_query_layout(dev, nir, 0);
+         const bool soft_rq = !hk_native_rq_profile(dev) &&
+                              hk_tes_ray_queries_in_compute(dev);
+         if (soft_rq)
+            shader->info.tes_soft_rq = nir->info.ray_queries > 0;
          if (!hk_nir_lower_tes_variant(nir, hw,
                                        hk_native_rq_profile(dev) ? &rq_layout
-                                                                 : NULL)) {
+                                                                 : NULL,
+                                       soft_rq)) {
             ralloc_free(nir);
             return vk_errorf(dev, VK_ERROR_UNKNOWN,
                              "Gen1 native TES ray query lowering failed");

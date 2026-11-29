@@ -14,6 +14,7 @@ struct agx_gen1_ray_query_layout;
  * NULL when queries are not native. Returns success, not pass progress.
  */
 bool hk_nir_lower_tes_variant(nir_shader *tes, bool hardware,
-                              const struct agx_gen1_ray_query_layout *rq_layout);
+                              const struct agx_gen1_ray_query_layout *rq_layout,
+                              bool soft_rq);
 
 #endif

@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_nir_lower_tes_rq.h"
+#include "hk_nir_ray_tracing.h"
 #include "asahi/compiler/agx_nir_gen1_ray_query.h"
 #include "poly/nir/poly_nir.h"
 #include "poly/geometry.h"
@@ -32,9 +33,33 @@ hk_guard_tes_kernel_invocations(nir_shader *tes)
 
 bool
 hk_nir_lower_tes_variant(nir_shader *tes, bool hardware,
-                         const struct agx_gen1_ray_query_layout *rq_layout)
+                         const struct agx_gen1_ray_query_layout *rq_layout,
+                         bool soft_rq)
 {
    poly_nir_lower_tes(tes, hardware);
+
+   if (!rq_layout && soft_rq) {
+      /* Software ray queries (M1/M2) take the same route as native ones:
+       * the compute variant runs the queries under a direct grid, guarded
+       * to the real invocation count (hk_tes_direct_query_threads()). */
+      nir_shader_gather_info(tes, nir_shader_get_entrypoint(tes));
+      if (!tes->info.ray_queries)
+         return true;
+      if (!hardware)
+         hk_guard_tes_kernel_invocations(tes);
+      hk_nir_lower_ray_queries(tes);
+      /* agx_preprocess_nir() has already run on this TES, so lower the
+       * traversal's temporaries here: indirect array accesses (the
+       * traversal stack) to direct ones, then everything to SSA. */
+      nir_lower_global_vars_to_local(tes);
+      nir_lower_indirect_derefs_to_if_else_trees(
+         tes, nir_var_function_temp | nir_var_shader_temp, UINT32_MAX);
+      nir_lower_vars_to_ssa(tes);
+      nir_remove_dead_variables(tes, nir_var_function_temp | nir_var_shader_temp,
+                                NULL);
+      tes->info.ray_queries = 0;
+      return true;
+   }
 
    if (!rq_layout)
       return true;

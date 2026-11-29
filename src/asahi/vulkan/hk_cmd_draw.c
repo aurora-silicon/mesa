@@ -8303,7 +8303,7 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * the tessellator's output; the kernel skips threads past the real count
     * (hk_nir_lower_tes_variant()). See hk_tes_direct_query_threads(). */
    if (gfx->shaders[MESA_SHADER_TESS_EVAL] && gfx->tess.tes_direct_threads &&
-       vs->b.info.uses_ray_traversal)
+       (vs->b.info.uses_ray_traversal || vs->info.tes_soft_rq))
       grid_vs = agx_1d(gfx->tess.tes_direct_threads);
 
    /* Launch the vertex shader first */
@@ -8416,7 +8416,8 @@ hk_tes_direct_query_threads(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    const uint32_t patch_size =
       cmd->vk.dynamic_graphics_state.ts.patch_control_points;
 
-   if (!tes || !tes->compiled || !tes->info.agx3_gen1_fragment_rq ||
+   if (!tes || !tes->compiled ||
+       !(tes->info.agx3_gen1_fragment_rq || tes->info.tes_soft_rq) ||
        !hk_tes_ray_queries_in_compute(hk_cmd_buffer_device(cmd)) ||
        agx_is_indirect(draw.b) || !patch_size)
       return 0;
@@ -16452,7 +16453,8 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    uint32_t xfb_outputs = last_sw->info.xfb_info.output_count;
    const bool tes_rq = gfx->shaders[MESA_SHADER_TESS_EVAL] &&
                        last_sw->compiled &&
-                       last_sw->info.agx3_gen1_fragment_rq &&
+                       (last_sw->info.agx3_gen1_fragment_rq ||
+                        last_sw->info.tes_soft_rq) &&
                        hk_tes_ray_queries_in_compute(
                           hk_cmd_buffer_device(cmd));
    bool needs_gs = xfb_outputs || tes_rq;

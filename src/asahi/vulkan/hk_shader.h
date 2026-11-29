@@ -192,6 +192,9 @@ struct hk_shader_info {
    bool agx3_combined_sampler_valid;
    bool agx3_uses_root;
    bool agx3_gen1_fragment_rq;
+   /* A TES with software ray queries (M1/M2): it runs in its compute variant
+    * with a direct grid, like a TES with native queries. */
+   bool tes_soft_rq;
    /* HK_ROOT_READS_* classes of root bytes the shader may read. */
    uint8_t agx3_root_reads;
    /* Bitmask of root.dynamic_buffers[] slots statically read by this shader.
