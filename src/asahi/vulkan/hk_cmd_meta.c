@@ -5169,7 +5169,11 @@ hk_hal200_upload_bypasses_compression(const struct hk_device *dev,
                                       const VkBufferImageCopy2 *region)
 {
    const uint32_t level = region->imageSubresource.mipLevel;
-   if (!agx_chip_has_cap(dev->dev.chip, AGX_CAP_HAL200_LOSSLESS_COMPRESSION) ||
+   /* Preserve the established copy path on native HAL200 command streams.
+    * Raw full-level uploads are part of extending compression to the older
+    * command-stream path. */
+   if (agx_chip_native_hal200(dev->dev.chip) ||
+       !agx_chip_has_cap(dev->dev.chip, AGX_CAP_HAL200_LOSSLESS_COMPRESSION) ||
        layout->tiling != AIL_TILING_GPU || layout->sample_count_sa != 1 ||
        image->vk.image_type != VK_IMAGE_TYPE_2D ||
        region->imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT)
