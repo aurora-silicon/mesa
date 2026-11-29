@@ -116,6 +116,8 @@ hk_files = files(
   'hk_drm_render_core.c',
   'hk_drm_render_core.h',
   'hk_execution_allowance.h',
+  'hk_gpu_waits.c',
+  'hk_gpu_waits.h',
   'hk_pack.c',
   'hk_pack.h',
   'hk_render_pack.c',
@@ -195,6 +197,12 @@ if with_tests
         inc_src, inc_asahi,
       ],
       dependencies : [idep_nir, idep_mesautil]),
+    suite : ['asahi'])
+
+  test('hk_fragment_main_tests',
+    executable('hk_fragment_main_tests_test',
+      files('tests/test-hk-fragment-main-tests.c'),
+      include_directories : [include_directories('.')]),
     suite : ['asahi'])
 
   test('hk_partial_mrt_hsr',
@@ -970,6 +978,12 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('brl_aligned_ubo', executable('brl_aligned_ubo_test',
+    files('tests/test-brl-aligned-ubo.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
   test('hk_host_image_copy', executable('hk_host_image_copy_test',
     files('tests/test-hk-host-image-copy.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1015,6 +1029,12 @@ if with_tests
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
   test('hk_aligned_uadd_sat', executable('hk_aligned_uadd_sat_test',
     files('tests/test-hk-aligned-uadd-sat.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('hk_aligned_ubo', executable('hk_aligned_ubo_test',
+    files('tests/test-hk-aligned-ubo.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
@@ -1321,6 +1341,15 @@ if with_tests
   )
 
   executable(
+    'vulkan-min-lod-emulation-cache',
+    files('tests/vulkan_min_lod_emulation_cache.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
     'vulkan-msaa-xfer',
     files('tests/vulkan_msaa_xfer.c'),
     include_directories : [inc_include],
@@ -1398,6 +1427,15 @@ if with_tests
     files('tests/aurora_packtest.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan'), dep_thread],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
+    'aurora-uniform-select',
+    files('tests/aurora_uniform_select.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
   )
@@ -1525,6 +1563,15 @@ if with_tests
   hk_vulkan_explicit_plane_layout = executable(
     'hk-vulkan-explicit-plane-layout',
     files('tests/hk_vulkan_explicit_plane_layout.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  brl_vulkan_ubo_element_bounds = executable(
+    'brl-vulkan-ubo-element-bounds',
+    files('tests/brl_vulkan_ubo_element_bounds.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -1745,6 +1792,12 @@ if with_tests
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk, libasahi_compiler]),
     timeout : 30, suite : ['asahi'])
+  test('hk_canny_fuse', executable('hk_canny_fuse_test',
+    files('tests/test-hk-canny-fuse.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_compiler]),
+    timeout : 120, suite : ['asahi'])
 endif
 
 if with_tests
