@@ -8614,6 +8614,66 @@ hk_submit_first_errored_cmd_buffer(const struct vk_queue_submit *submit)
    return NULL;
 }
 
+
+/* EXPERIMENT (GPU-UNGATE capture, never push): HK_DUMP_AS_DIR=<dir> with
+ * ASAHI_MESA_DEBUG=sync writes, after every completed submit, the bytes of
+ * every live native acceleration structure and the AS metadata/address
+ * tables to <dir>. */
+static void
+hk_dbg_dump_bytes(const char *dir, const char *tag, unsigned seq, unsigned idx,
+                  uint64_t va, const void *ptr, uint64_t size)
+{
+   char path[512];
+   snprintf(path, sizeof(path), "%s/%04u-%s-%u-%" PRIx64 ".bin", dir, seq,
+            tag, idx, va);
+   FILE *f = fopen(path, "wb");
+   if (!f)
+      return;
+   fwrite(ptr, 1, size, f);
+   fclose(f);
+}
+
+static const void *
+hk_dbg_cpu_for_va(struct hk_device *dev, uint64_t va, uint64_t size)
+{
+   for (uint32_t h = 0; h < dev->dev.max_handle; ++h) {
+      struct agx_bo *bo = agx_lookup_bo(&dev->dev, h);
+      if (!bo || !bo->size || !bo->va)
+         continue;
+      if (bo->va->addr <= va && va + size <= bo->va->addr + bo->size)
+         return (const uint8_t *)agx_bo_map(bo) + (va - bo->va->addr);
+   }
+   return NULL;
+}
+
+static void
+hk_dbg_dump_as(struct hk_device *dev)
+{
+   const char *dir = getenv("HK_DUMP_AS_DIR");
+   if (!dir || !dev->gen1_as_lock_ready)
+      return;
+   static unsigned seq;
+   ++seq;
+   simple_mtx_lock(&dev->gen1_as_lock);
+   unsigned idx = 0;
+   util_dynarray_foreach(&dev->gen1_ases, struct hk_gen1_as_slot, slot) {
+      if (slot->as) {
+         uint64_t va = vk_acceleration_structure_get_va(slot->as);
+         const void *p = hk_dbg_cpu_for_va(dev, va, slot->as->size);
+         if (p)
+            hk_dbg_dump_bytes(dir, "as", seq, idx, va, p, slot->as->size);
+      }
+      ++idx;
+   }
+   if (dev->gen1_as_metadata)
+      hk_dbg_dump_bytes(dir, "metadata", seq, 0, dev->gen1_as_metadata->va->addr,
+                        agx_bo_map(dev->gen1_as_metadata), dev->gen1_as_metadata->size);
+   if (dev->gen1_as_addresses)
+      hk_dbg_dump_bytes(dir, "addresses", seq, 0, dev->gen1_as_addresses->va->addr,
+                        agx_bo_map(dev->gen1_as_addresses), dev->gen1_as_addresses->size);
+   simple_mtx_unlock(&dev->gen1_as_lock);
+}
+
 static VkResult
 hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
@@ -8675,6 +8735,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          result = vk_queue_set_lost(&queue->vk, "Wait failed");
       } else {
          hk_queue_note_signalled(queue, queue->drm.timeline_value);
+         hk_dbg_dump_as(dev);
          VkResult res = dev->vk.check_status(&dev->vk);
          if (result == VK_SUCCESS)
             result = res;

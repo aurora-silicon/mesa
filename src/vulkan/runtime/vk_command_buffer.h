@@ -24,6 +24,8 @@
 #ifndef VK_COMMAND_BUFFER_H
 #define VK_COMMAND_BUFFER_H
 
+#include <stdio.h>
+#include <stdlib.h>
 #include "vk_cmd_queue.h"
 #include "vk_graphics_state.h"
 #include "vk_log.h"
@@ -240,6 +242,8 @@ __vk_command_buffer_set_error(struct vk_command_buffer *command_buffer,
                               VkResult error, const char *file, int line)
 {
    assert(error != VK_SUCCESS);
+   if (getenv("HK_UNGATE_TRACE"))
+      fprintf(stderr, "HK_UNGATE_TRACE cmd error %d at %s:%d\n", error, file, line);
    error = __vk_errorf(command_buffer, error, file, line, NULL);
    if (command_buffer->record_result == VK_SUCCESS)
        command_buffer->record_result = error;
