@@ -326,7 +326,8 @@ enum agx_chip_cap {
      AGX_CAPS_NATIVE | AGX_CAP_NATIVE_PREAMBLE |                               \
         AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS |                                \
         AGX_CAP_HAL200_LOSSLESS_COMPRESSION |                                  \
-        AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION,                                 \
+        AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION | AGX_CAP_CDM_OVERLAP_SPLIT |    \
+        AGX_CAP_COMPUTE_COHERENT_STORE | AGX_CAP_GEN9_2D_COMPRESSION,          \
      __VA_ARGS__)                                                              \
    X(G16S, AGX_CAP_COOPERATIVE_MATRIX, __VA_ARGS__)                            \
    X(G16C, AGX_CAP_COOPERATIVE_MATRIX, __VA_ARGS__)                            \
