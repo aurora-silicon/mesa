@@ -2217,7 +2217,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        /* Static TPS addresses are 15-bit halfword offsets. */
        !hk_g17p_compute_shader_supported(dev->dev.chip, s, linked, 1u << 16) ||
        ((s->b.info.scratch_size || linked->b.scratch_size) &&
-        !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES)) ||
+        !hk_compute_launch_takes_scratch(&dev->dev)) ||
        s->b.info.uses_ray_traversal || s->info.agx3_txf_texture_valid ||
        s->info.agx3_storage_image_valid || s->info.agx3_sampled_storage_valid ||
        s->info.agx3_indexed_storage_valid ||
@@ -5286,11 +5286,18 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             : 256u;
       const uint64_t min_wgs =
          MAX2(256ull, 4ull * agx_get_num_cores(&dev->dev));
+      /* Larger multi-row workgroups on HAL200 can save compute time while
+       * delaying the next render. Keep the launch granularity for tiled
+       * dispatches with a recorded dependency on an earlier render. */
+      const bool render_dependent =
+         agx_chip_native_hal200(dev->dev.chip) && local_size.y > 1 &&
+         cs->sync.dep[HK_SYNC_VDM].cut;
       uint16_t reshaped[3];
-      if (hk_coalesce_workgroup_size_ex(
-             selected->b.info.workgroup_size, grid.count,
-             dev->vk.physical->properties.maxComputeWorkGroupSize, max_wg,
-             target_wg, min_wgs, reshaped) ||
+      if ((!render_dependent &&
+           hk_coalesce_workgroup_size_ex(
+              selected->b.info.workgroup_size, grid.count,
+              dev->vk.physical->properties.maxComputeWorkGroupSize, max_wg,
+              target_wg, min_wgs, reshaped)) ||
           hk_split_workgroup_size_ex(
              selected->b.info.workgroup_size, grid.count,
              2ull * agx_get_num_cores(&dev->dev), reshaped)) {
