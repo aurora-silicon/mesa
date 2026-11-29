@@ -515,6 +515,8 @@ check_dominating_bound_guard(nir_loop *loop, const struct counted_loop *cl,
    const bool u = cl->is_unsigned;
    const int64_t min_val = u ? 0 : INT32_MIN;
    const int64_t need_min = min_val + (int64_t)max_span;
+   const nir_op lt_op = u ? nir_op_ult : nir_op_ilt;
+   const nir_op ge_op = u ? nir_op_uge : nir_op_ige;
    nir_scalar b_s = nir_scalar_resolved(bound, 0);
    nir_scalar iv0_s = iv0 ? nir_scalar_resolved(iv0, 0) : (nir_scalar){0};
 
@@ -540,6 +542,9 @@ check_dominating_bound_guard(nir_loop *loop, const struct counted_loop *cl,
          continue;
 
       nir_op op = nir_scalar_alu_op(cond);
+      if (op != lt_op && op != ge_op)
+         continue;
+
       nir_scalar s0 = nir_scalar_chase_alu_src(cond, 0);
       nir_scalar s1 = nir_scalar_chase_alu_src(cond, 1);
 
@@ -547,9 +552,6 @@ check_dominating_bound_guard(nir_loop *loop, const struct counted_loop *cl,
       bool strict = false;
       nir_scalar lo = {0};
       bool matched = false;
-
-      const nir_op lt_op = u ? nir_op_ult : nir_op_ilt;
-      const nir_op ge_op = u ? nir_op_uge : nir_op_ige;
 
       if (truth && op == lt_op && nir_scalar_equal(s1, b_s)) {
          lo = s0;

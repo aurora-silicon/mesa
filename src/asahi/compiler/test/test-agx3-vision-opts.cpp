@@ -2895,7 +2895,7 @@ exec_loop_nir(nir_shader *shader, uint32_t start_val, uint32_t bound_val,
 static nir_shader *
 build_counted_sum_shader(bool is_unsigned, bool inclusive, int step,
                          bool bottom_tested, bool const_bound = false,
-                         uint32_t bound_imm = 0)
+                         uint32_t bound_imm = 0, bool unary_guard = false)
 {
    nir_builder b = make_compute_shader("bin-tail-exec");
    nir_def *in = nir_load_preamble(&b, 1, 64, .base = 4);
@@ -2922,6 +2922,14 @@ build_counted_sum_shader(bool is_unsigned, bool inclusive, int step,
       }
    };
 
+   nir_if *guard = NULL;
+   if (unary_guard) {
+      nir_def *flag = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8),
+                                             .range = 16);
+      nir_def *enabled = nir_ine32(&b, flag, nir_imm_int(&b, 0));
+      guard = nir_push_if(&b, nir_b2b1(&b, enabled));
+   }
+
    nir_loop *lp = nir_push_loop(&b);
    {
       nir_def *i = nir_load_var(&b, i_var);
@@ -2943,6 +2951,8 @@ build_counted_sum_shader(bool is_unsigned, bool inclusive, int step,
    nir_store_agx(&b, nir_load_var(&b, acc_var), out, nir_imm_int(&b, 0),
                  .access = ACCESS_NON_READABLE, .base = 0,
                  .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+   if (guard)
+      nir_pop_if(&b, guard);
 
    NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
    NIR_PASS(_, b.shader, nir_opt_copy_prop);
@@ -2951,6 +2961,16 @@ build_counted_sum_shader(bool is_unsigned, bool inclusive, int step,
 }
 
 } /* namespace */
+
+TEST(AGX3VisionOpts, RuntimeLoopWithUnaryEnclosingCondition)
+{
+   nir_shader *s = build_counted_sum_shader(true, false, 1, false, false, 0,
+                                            true);
+   nir_validate_shader(s, "before unroll under unary condition");
+   EXPECT_TRUE(agx_nir_unroll_runtime_loops(s, 8, 320, NULL));
+   nir_validate_shader(s, "after unroll under unary condition");
+   ralloc_free(s);
+}
 
 TEST(AGX3VisionOpts, BinaryTailPeelShapeAndGuards)
 {
