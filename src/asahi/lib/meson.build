@@ -47,6 +47,8 @@ libasahi_lib_files = files(
   'agx_nir_prolog_epilog.c',
   'agx_nir_legacy_epilog.c',
   'agx_ppp.h',
+  'agx_hal200_draw_state.c',
+  'agx_hal200_draw_state.h',
   'agx_ppp_hal200_graphics_core.c',
   'agx_ppp_hal200_graphics_core.h',
   'agx_ppp_hal200_raster_core.c',
@@ -685,6 +687,46 @@ if with_tests
   )
 
   test(
+    'asahi-hal200-records',
+    executable(
+      'asahi-hal200-records',
+      files(
+        'agx_ppp_hal200_graphics_core.c',
+        'agx_ppp_hal200_raster_core.c',
+        'agx_ppp_viewport_payload_core.c',
+        'agx_ppp_w_clamp_cull2_core.c',
+        'agx_vdm_hal200_bind_tail_core.c',
+        'agx_vdm_hal200_direct_draw_core.c',
+        'agx_vdm_index_list_core.c',
+        'agx_vdm_state_core.c',
+        'tests/test-hal200-records.c',
+      ),
+      include_directories : [inc_include, inc_src, inc_asahi],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'asahi-hal200-draw-state',
+    executable(
+      'asahi-hal200-draw-state',
+      files(
+        'agx_hal200_draw_state.c',
+        'agx_ppp_hal200_graphics_core.c',
+        'agx_ppp_hal200_raster_core.c',
+        'agx_ppp_viewport_payload_core.c',
+        'agx_ppp_w_clamp_cull2_core.c',
+        'agx_vdm_hal200_bind_tail_core.c',
+        'agx_vdm_state_core.c',
+        'tests/test-hal200-draw-state.c',
+      ),
+      include_directories : [inc_include, inc_src, inc_asahi],
+      dependencies : [idep_agx_pack, idep_mesautil],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'asahi-pbe-agx3-core',
     executable(
       'asahi-pbe-agx3-core',
@@ -802,9 +844,15 @@ endif
 if with_tests
   test('agx3_m5_instructions', executable('agx3_m5_instructions',
     '../compiler/test/test-agx3-m5-instructions.c',
-    include_directories: [inc_include, inc_src, inc_asahi],
-    dependencies: [idep_mesautil, idep_nir, idep_agx_opcodes_h],
-    link_with: [libasahi_compiler, libasahi_lib]), suite: ['asahi'])
+    include_directories: [
+      inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+      include_directories('../libagx'),
+    ],
+    dependencies: [
+      idep_mesautil, idep_nir, idep_agx_opcodes_h, idep_libagx_shaders_h,
+      idep_agx_pack,
+    ],
+    link_with: [libasahi_compiler, libasahi_lib, libasahi_layout]), suite: ['asahi'])
 endif
 
 if with_tests

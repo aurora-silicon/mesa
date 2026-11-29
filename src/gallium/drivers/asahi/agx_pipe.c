@@ -3046,6 +3046,8 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    pctx->blit = agx_blit;
    if (screen->caps.generate_mipmap)
       pctx->generate_mipmap = agx_generate_mipmap;
+   if (agx_chip_native_agx3(agx_device(screen)->chip))
+      pctx->image_copy_buffer = agx_image_copy_buffer;
    pctx->flush_resource = agx_flush_resource;
 
    pctx->buffer_map = u_transfer_helper_transfer_map;
@@ -3317,6 +3319,12 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    struct agx_screen *screen = agx_screen(pscreen);
 
    u_init_pipe_screen_caps(pscreen, 1);
+
+   /* kmsro and the shared DRI screen constructor (EGL, GLX, GBM) reject a
+    * screen without graphics and fall back to another driver (in the end
+    * software rendering).
+    */
+   caps->graphics = !agx_compute_only(agx_device(pscreen));
 
    /* G17G generates mipmaps on the CPU (agx_generate_mipmap_g17g); native
     * AGX3 generates uncompressed UNORM8x4 mipchains in one compute batch

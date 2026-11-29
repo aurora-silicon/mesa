@@ -261,10 +261,27 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
       if (integer != PIPE_FORMAT_NONE)
          p_format = integer;
    }
+   struct hk_3d denom = view_denominator(view);
+
+   /* On M5, uncompressed R11G11B10_FLOAT colour attachments have the same
+    * 32-bit element layout as R32_UINT and live as one raw 32-bit word in the
+    * tilebuffer. Reloading them through a raw R32_UINT descriptor avoids both
+    * float3 unpack in the texture unit and PACK_RGB10A2 repack in the shader,
+    * while preserving exact bit patterns. */
+   const bool raw32_bg =
+      (usage == HK_DESC_USAGE_BG_EOT ||
+       usage == HK_DESC_USAGE_LAYERED_BG_EOT) &&
+      agx_chip_g17_m5(dev->dev.chip) && !layout->compressed &&
+      view->vk.image->samples == 1 &&
+      p_format == PIPE_FORMAT_R11G11B10_FLOAT &&
+      denom.x == 1 && denom.y == 1;
+   if (raw32_bg) {
+      p_format = PIPE_FORMAT_R32_UINT;
+      view->planes[view_plane].background_raw32 = true;
+   }
+
    const struct util_format_description *desc =
       util_format_description(p_format);
-
-   struct hk_3d denom = view_denominator(view);
 
    uint8_t format_swizzle[4] = {
       desc->swizzle[0],
@@ -315,6 +332,12 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
    }
 
    util_format_compose_swizzles(format_swizzle, view_swizzle, out_swizzle);
+   if (raw32_bg) {
+      out_swizzle[0] = PIPE_SWIZZLE_X;
+      out_swizzle[1] = PIPE_SWIZZLE_0;
+      out_swizzle[2] = PIPE_SWIZZLE_0;
+      out_swizzle[3] = PIPE_SWIZZLE_1;
+   }
 
    struct AGX_TEXTURE cfg = {AGX_TEXTURE_header};
    {
@@ -871,6 +894,12 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
    const float min_lod = MAX2(view->vk.min_lod - view->vk.base_mip_level, 0.0);
    view->sampled_min_lod_fp16 = _mesa_float_to_half(min_lod);
    view->sampled_min_lod_uint16 = min_lod;
+   if (unlikely(min_lod > 0.0f)) {
+      struct hk_physical_device *pdev = hk_device_physical(dev);
+      if (!p_atomic_read(&pdev->min_lod_emulation) &&
+          p_atomic_cmpxchg(&pdev->min_lod_emulation, 0, 1) == 0)
+         hk_min_lod_emulation_remember(pdev);
+   }
 
    {
       const enum pipe_format logical = hk_format_to_pipe_format(view->vk.format);

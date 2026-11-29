@@ -548,6 +548,15 @@ agx_has_soft_fault(const struct agx_device *dev)
           !(dev->debug & AGX_DBG_NOSOFT);
 }
 
+/* The kernel refuses render commands on this device (for example G14 on GPU
+ * firmware 27.2). It must not be offered for graphics, only for compute.
+ */
+static inline bool
+agx_compute_only(const struct agx_device *dev)
+{
+   return dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_ONLY;
+}
+
 /*
  * Whether every M5 compute barrier takes memory scope: every launch's ordering
  * record (0x6000017c) and every flush recorded for a dependency, whatever
@@ -672,7 +681,7 @@ void agx_get_device_uuid(const struct agx_device *dev, void *uuid);
 void agx_get_driver_uuid(void *uuid);
 unsigned agx_get_num_cores(const struct agx_device *dev);
 
-struct agx_device_key agx_gather_device_key(struct agx_device *dev);
+struct agx_device_key agx_gather_device_key(const struct agx_device *dev);
 
 /* This interface carries native sampler state in GPU records, not in the
  * firmware command's optional sampler-heap fields. */
