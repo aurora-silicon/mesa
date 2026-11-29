@@ -1,3 +1,5 @@
+#include "util/bitscan.h"
+
 #include "zink_batch.h"
 #include "zink_context.h"
 #include "zink_descriptors.h"
@@ -54,6 +56,24 @@ reset_obj_list(struct zink_screen *screen, struct zink_batch_state *bs, struct z
    list->num_buffers = 0;
 }
 
+/* A batch usually references only a few of the buffer hash table's chunks. */
+#define BUFFER_HASHLIST_CHUNK_SIZE (BUFFER_HASHLIST_SIZE / 64)
+
+static void
+reset_buffer_indices(struct zink_batch_state *bs)
+{
+   uint64_t dirty = bs->buffer_indices_dirty_chunks;
+   if (dirty == UINT64_MAX) {
+      memset(bs->buffer_indices_hashlist, -1, sizeof(bs->buffer_indices_hashlist));
+   } else {
+      u_foreach_bit64(chunk, dirty) {
+         memset(&bs->buffer_indices_hashlist[chunk * BUFFER_HASHLIST_CHUNK_SIZE], -1,
+                BUFFER_HASHLIST_CHUNK_SIZE * sizeof(bs->buffer_indices_hashlist[0]));
+      }
+   }
+   bs->buffer_indices_dirty_chunks = 0;
+}
+
 /* reset a given batch state */
 static void
 reset_batch_state_internal(struct zink_screen *screen, struct zink_batch_state *bs)
@@ -80,7 +100,7 @@ reset_batch_state_internal(struct zink_screen *screen, struct zink_batch_state *
       reset_obj(screen, bs, obj);
    }
 
-   memset(&bs->buffer_indices_hashlist, -1, sizeof(bs->buffer_indices_hashlist));
+   reset_buffer_indices(bs);
 
    util_dynarray_foreach(&bs->dead_querypools, VkQueryPool, pool)
       VKSCR(DestroyQueryPool)(screen->dev, *pool, NULL);
@@ -1021,6 +1041,13 @@ zink_end_batch(struct zink_context *ctx)
 #endif
 }
 
+static inline void
+batch_set_resource_index(struct zink_batch_state *bs, unsigned hash, unsigned index)
+{
+   bs->buffer_indices_hashlist[hash] = index & (BUFFER_HASHLIST_SIZE - 1);
+   bs->buffer_indices_dirty_chunks |= UINT64_C(1) << (hash / BUFFER_HASHLIST_CHUNK_SIZE);
+}
+
 static int
 batch_find_resource(struct zink_batch_state *bs, struct zink_resource_object *obj, struct zink_batch_obj_list *list)
 {
@@ -1043,7 +1070,7 @@ batch_find_resource(struct zink_batch_state *bs, struct zink_resource_object *ob
           *         AAAAAAAAAAABBBBBBBBBBBBBBCCCCCCCC
           * will collide here: ^ and here:   ^,
           * meaning that we should get very few collisions in the end. */
-         bs->buffer_indices_hashlist[hash] = i & (BUFFER_HASHLIST_SIZE-1);
+         batch_set_resource_index(bs, hash, i);
          return i;
       }
    }
@@ -1113,7 +1140,7 @@ batch_reference_resource_move_internal(struct zink_batch_state *bs, struct zink_
    idx = list->num_buffers++;
    list->objs[idx] = res->obj;
    unsigned hash = bo->unique_id & (BUFFER_HASHLIST_SIZE-1);
-   bs->buffer_indices_hashlist[hash] = idx & 0x7fff;
+   batch_set_resource_index(bs, hash, idx);
    bs->last_added_obj = res->obj;
    if (!(res->base.b.flags & PIPE_RESOURCE_FLAG_SPARSE)) {
       bs->resource_size += res->obj->size;
