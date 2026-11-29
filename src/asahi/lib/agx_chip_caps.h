@@ -245,6 +245,10 @@ enum agx_chip_cap {
     * serializes queued PBE copies (-2.27% at d=4, -7.14% at d=8), and the
     * other M5 SKUs (G17S, G17D) remain off until measured on hardware. */
    AGX_CAP_PBE_QUEUED_BUFFER_COPY = 1u << 27,
+
+   /* The vertex state can carry 128 API output components and their
+    * fixed-function UVS words. */
+   AGX_CAP_VARYING_OUTPUT_128 = 1u << 31,
 };
 
 /* What the admitted AGX2 chips (G13G, G13X, G14G, G14X) share. */
@@ -272,7 +276,7 @@ enum agx_chip_cap {
     AGX_CAP_SPARSE_RESIDENCY_3D | AGX_CAP_GEN9_2D_COMPRESSION |                \
     AGX_CAP_HAL200_LOSSLESS_COMPRESSION |                                      \
     AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION | AGX_CAP_CDM_OVERLAP_SPLIT |        \
-    AGX_CAP_COMPUTE_COHERENT_STORE)
+    AGX_CAP_COMPUTE_COHERENT_STORE | AGX_CAP_VARYING_OUTPUT_128)
 
 /* What the single-die M5 parts (G17G, G17S, G17C) share. */
 #define AGX_CAPS_M5                                                            \
@@ -282,7 +286,8 @@ enum agx_chip_cap {
     AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS |      \
     AGX_CAP_CDM_WAR_WEAK_BARRIER | AGX_CAP_GEN10_2D_COMPRESSION |              \
     AGX_CAP_MOD3_REG_BANK_RA | AGX_CAP_SIGNED_ZERO_MINMAX_SELECT |             \
-    AGX_CAP_CDM_OVERLAP_SPLIT | AGX_CAP_CACHED_CMD_MEMORY)
+    AGX_CAP_CDM_OVERLAP_SPLIT | AGX_CAP_CACHED_CMD_MEMORY |                   \
+    AGX_CAP_VARYING_OUTPUT_128)
 
 /* G17D partitions AGX_CAPS_M5 into measured capabilities (enabled) and
  * unmeasured exclusions (kept off until measured on J775D). test-chip-caps.c
@@ -297,7 +302,8 @@ enum agx_chip_cap {
     AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS |      \
     AGX_CAP_CDM_WAR_WEAK_BARRIER | AGX_CAP_SIGNED_ZERO_MINMAX_SELECT |         \
     AGX_CAP_CDM_OVERLAP_SPLIT | AGX_CAP_CACHED_CMD_MEMORY |                    \
-    AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS | AGX_CAP_MOD3_REG_BANK_RA)
+    AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS | AGX_CAP_MOD3_REG_BANK_RA |         \
+    AGX_CAP_VARYING_OUTPUT_128)
 
 #define AGX_CAPS_G17D AGX_CAPS_G17D_MEASURED
 
@@ -352,4 +358,25 @@ static inline bool
 agx_chip_has_cap(enum agx_chip chip, unsigned cap)
 {
    return false AGX_CHIP_CAPS(AGX_CHIP_CAP_ROW_TEST, chip, cap);
+}
+
+/* API counts include position. The expanded UVS layout also reserves space
+ * for the default Layer varying, PointSize, the packed layer/viewport word,
+ * and eight clip distances. Fragment coefficients have their own bound. */
+static inline unsigned
+agx_chip_max_vgt_output_components(enum agx_chip chip)
+{
+   return agx_chip_has_cap(chip, AGX_CAP_VARYING_OUTPUT_128) ? 128 : 116;
+}
+
+static inline unsigned
+agx_chip_max_uvs_user_words(enum agx_chip chip)
+{
+   return agx_chip_has_cap(chip, AGX_CAP_VARYING_OUTPUT_128) ? 125 : 124;
+}
+
+static inline unsigned
+agx_chip_max_uvs_words(enum agx_chip chip)
+{
+   return agx_chip_has_cap(chip, AGX_CAP_VARYING_OUTPUT_128) ? 139 : 128;
 }
