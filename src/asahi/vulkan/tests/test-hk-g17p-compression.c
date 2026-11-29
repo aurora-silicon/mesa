@@ -1004,9 +1004,10 @@ check_g16g_hal200_compression(void)
       CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &i) ==
             expect);
       CHECK(hk_g17p_compression_eligible(AGX_CHIP_G16G, 0, &i) == expect);
-      /* Non-HAL200 native AGX3 (M3 G15*), M5 (HAL300), G18G, and AGX2 never
-       * enter the HAL200 policy. */
-      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &i));
+      /* G15G (measured) takes the HAL200 policy like G16G; G15S/G15C
+       * (unmeasured), M5 (HAL300), G18G, and AGX2 never enter it. */
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &i) ==
+            hk_hal200_compression_eligible(AGX_CHIP_G16G, 0, 0, &i));
       CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15S, 0, 0, &i));
       CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15C, 0, 0, &i));
       CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17G, 0, 0, &i));
@@ -1034,8 +1035,9 @@ check_g16g_hal200_compression(void)
       for (unsigned s = 2; s <= 4; s <<= 1) {
          d.samples = (VkSampleCountFlagBits)s;
          CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d));
-         /* Non-HAL200 native AGX3 (G15) stays plain. */
-         CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
+         /* G15G (measured) follows G16G; unmeasured G15S stays plain. */
+         CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
+         CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15S, 0, 0, &d));
          /* Stencil plane stays plain at 2x/4x MSAA. */
          CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 1, &d));
 

@@ -129,7 +129,8 @@ enum agx_chip_cap {
     * images, in-place spill decompression via libagx_agx3_decompress, and Gen9
     * compressed compute mip blits. Enabled across native HAL200 AGX3B parts
     * (G16G and G17P), which share the Gen9 PBE/texture/ZLS/AIL metadata
-    * contract; off on G15* (M3, G15/RTKit 2419 CS generation), M5 HAL300
+    * contract, and on G15G (colour only, measured on J615); off on G15S/G15C
+    * (unmeasured), M5 HAL300
     * (Gen10, gated separately), G18G, and AGX2. 2x/4x MSAA colour compression
     * is gated separately by AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION. */
    AGX_CAP_HAL200_LOSSLESS_COMPRESSION = 1u << 18,
@@ -317,7 +318,13 @@ enum agx_chip_cap {
         AGX_CAP_COMPUTE_SMART_WAITS | AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS,        \
      __VA_ARGS__)                                                              \
    X(G15P, 0, __VA_ARGS__)                                                     \
-   X(G15G, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
+   /* G15G colour compression and tri-merge: measured on J615 (macOS 27.2  \
+    * firmware); hardware metadata, no command field. G15S/G15C unmeasured. */\
+   X(G15G,                                                                     \
+     AGX_CAPS_NATIVE | AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS |                 \
+        AGX_CAP_HAL200_LOSSLESS_COMPRESSION |                                  \
+        AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION,                                 \
+     __VA_ARGS__)                                                              \
    X(G15S, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G15C, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G15D, AGX_CAP_COOPERATIVE_MATRIX, __VA_ARGS__)                            \

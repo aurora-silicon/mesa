@@ -318,7 +318,8 @@ enum agx_chip_quirk {
      __VA_ARGS__)                                                              \
    X(G15G, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
-     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_SCHEDULING_STALLS, __VA_ARGS__)     \
+     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_SCHEDULING_STALLS |                 \
+        AGX_QUIRK_TRI_MERGE_ACROSS_SIDE_EFFECTS, __VA_ARGS__)                  \
    X(G15S, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
      AGX_QUIRKS_NATIVE_PRE_G17, __VA_ARGS__)                                   \
@@ -1316,12 +1317,15 @@ agx_chip_native_imageblock(enum agx_chip chip)
  * shows no compressed depth, multisampled or layered image, so those stay on
  * agx_chip_gen9_extended_compression().
  *
+ * G15G: the same descriptors, measured on J615 (macOS 27.2 firmware): colour
+ * targets are created compressed and the CTS renderpass, blit, filtering and
+ * draw groups read them back unchanged.
  * The selection is by chip because no device property reports compression.
  */
 static inline bool
 agx_chip_gen9_color_compression(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G;
+   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G || chip == AGX_CHIP_G15G;
 }
 
 /*
@@ -1371,8 +1375,8 @@ agx_chip_uncovered_tile_ms_reload_defect(enum agx_chip chip, uint32_t chip_id,
 
 /* Whether a native fragment program may merge triangles across the
  * linker's other merge-disabling cases: memory writes and wide subgroup
- * operations. Apple's G17P metadata leaves the bit clear for both; on other
- * chips it is unverified, so they keep the linker's conservative bit. */
+ * operations. Apple's G17P metadata leaves the bit clear for both; G16G and
+ * G15G (J615) are measured; other chips keep the linker's conservative bit. */
 static inline bool
 agx_chip_tri_merge_across_side_effects(enum agx_chip chip)
 {

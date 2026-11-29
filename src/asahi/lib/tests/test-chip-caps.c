@@ -234,19 +234,21 @@ test_native_mixed_epilog(void)
 }
 
 /* AGX_CAP_HAL200_LOSSLESS_COMPRESSION is enabled across native HAL200 AGX3B
- * parts (G16G and G17P) and off on G15* (M3), M5 HAL300 (Gen10), G18G, AGX2,
- * and unadmitted parts. */
+ * parts (G16G and G17P) and on G15G (M3, measured on J615), and off on
+ * G15S/G15C (unmeasured), M5 HAL300 (Gen10), G18G, AGX2, and unadmitted
+ * parts. */
 static void
 test_hal200_lossless_compression(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
-      const bool expected = c == AGX_CHIP_G16G || c == AGX_CHIP_G17P;
+      const bool expected =
+         c == AGX_CHIP_G15G || c == AGX_CHIP_G16G || c == AGX_CHIP_G17P;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_HAL200_LOSSLESS_COMPRESSION) ==
                     expected,
                  c);
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_HAL200_LOSSLESS_COMPRESSION) ==
-                    agx_chip_native_hal200(c),
+                    (agx_chip_native_hal200(c) || c == AGX_CHIP_G15G),
                  c);
    }
 }
@@ -258,12 +260,13 @@ test_hal200_msaa_color_compression(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
-      const bool expected = c == AGX_CHIP_G16G || c == AGX_CHIP_G17P;
+      const bool expected =
+         c == AGX_CHIP_G15G || c == AGX_CHIP_G16G || c == AGX_CHIP_G17P;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION) ==
                     expected,
                  c);
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION) ==
-                    agx_chip_native_hal200(c),
+                    (agx_chip_native_hal200(c) || c == AGX_CHIP_G15G),
                  c);
       /* MSAA colour never enables without the base HAL200 cap. */
       if (agx_chip_has_cap(c, AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION))

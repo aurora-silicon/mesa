@@ -845,13 +845,16 @@ check_m4_max(void)
    CHECK(!runtime_m4_max(AGX_CHIP_G14G, 0, &c));
    d = image(VK_FORMAT_D32_SFLOAT, 1920, 1080, 1, ds);
    CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d));
-   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
+   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15S, 0, 0, &d));
    d.samples = VK_SAMPLE_COUNT_2_BIT;
    CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d));
-   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
+   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15S, 0, 0, &d));
    d.samples = VK_SAMPLE_COUNT_4_BIT;
    CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d));
-   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
+   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15S, 0, 0, &d));
 }
 
 static void
