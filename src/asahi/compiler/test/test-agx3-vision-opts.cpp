@@ -4862,8 +4862,8 @@ TEST(AGX3VisionOpts, Wave8MergeGlobalWordsStoresAndHazards)
          nir_def *val = nir_u2u8(&b, nir_iadd_imm(&b, idx, lane + 10));
          nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, nir_iadd_imm(&b, off, lane)));
          nir_store_global(&b, val, addr,
-                          .access = ACCESS_NON_READABLE,
                           .write_mask = 1,
+                          .access = ACCESS_NON_READABLE,
                           .align_mul = 1);
       }
       EXPECT_TRUE(agx_nir_merge_global_words(b.shader));
@@ -4919,11 +4919,11 @@ TEST(AGX3VisionOpts, Wave8MergeGlobalWordsStoresAndHazards)
       nir_def *a0 = nir_iadd(&b, base, nir_u2u64(&b, idx));
       nir_def *a1 = nir_iadd(&b, base, nir_u2u64(&b, nir_iadd_imm(&b, idx, mode == 1 ? 0 : 1)));
       nir_store_global(&b, nir_imm_intN_t(&b, 7, 8), a0,
-                       .access = acc, .write_mask = 1, .align_mul = 1);
+                       .write_mask = 1, .access = acc, .align_mul = 1);
       if (mode == 0)
          nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP);
       nir_store_global(&b, nir_imm_intN_t(&b, 9, 8), a1,
-                       .access = acc, .write_mask = 1, .align_mul = 1);
+                       .write_mask = 1, .access = acc, .align_mul = 1);
 
       EXPECT_FALSE(agx_nir_merge_global_words(b.shader));
       nir_validate_shader(b.shader, "wave8 merge store neg");
