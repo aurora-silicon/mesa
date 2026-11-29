@@ -677,7 +677,7 @@ agx3_cdm_sstt_flush_invalidate_pack(
       return false;
 
    memset(packed, 0, AGX3_CDM_SSTT_FLUSH_INVALIDATE_SIZE);
-   if (!agx_chip_g17p_or_m5(chip))
+   if (!agx_chip_g17p_or_m5(chip) && chip != AGX_CHIP_G16G)
       return false;
 
    agx3_cmdstream_store_le32(packed, UINT32_C(0x60024102));

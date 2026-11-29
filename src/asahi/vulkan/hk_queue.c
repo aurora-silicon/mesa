@@ -1935,7 +1935,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       if (result != VK_SUCCESS)
          return result;
 
-      flush_sstt = agx_chip_g17p_or_m5(dev->dev.chip) &&
+      flush_sstt = (agx_chip_g17p_or_m5(dev->dev.chip) ||
+                    dev->dev.chip == AGX_CHIP_G16G) &&
                    hk_sparse_submission_updates_sstt(submit);
    }
 
@@ -9057,7 +9058,7 @@ hk_queue_create(struct hk_device *dev,
    queue->drm.timeline_value = initial_value;
    queue->drm.signalled_value = initial_value;
 
-   if (agx_chip_g17p_or_m5(dev->dev.chip) &&
+   if ((agx_chip_g17p_or_m5(dev->dev.chip) || dev->dev.chip == AGX_CHIP_G16G) &&
        dev->vk.enabled_features.sparseBinding && !kick) {
       queue->g17p_sstt_flush_bo =
          agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0, "SSTT flush stream");
