@@ -156,7 +156,12 @@ static bool
 zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct zink_tc_fence *mfence,
                   uint64_t timeout_ns)
 {
-   pctx = pipe_get_driver_context(threaded_context_unwrap_sync(pctx));
+   /* syncing tc runs its whole queue: only do it while the fence may still be unflushed */
+   if (!util_queue_fence_is_signalled(&mfence->ready) ||
+       (mfence->deferred_ctx && mfence->fence &&
+        zink_batch_state(mfence->fence)->usage.submit_count == mfence->submit_count))
+      pctx = threaded_context_unwrap_sync(pctx);
+   pctx = pipe_get_driver_context(pctx);
    struct zink_context *ctx = zink_context(pctx);
 
    if (screen->device_lost)
