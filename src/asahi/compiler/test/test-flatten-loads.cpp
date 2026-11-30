@@ -780,15 +780,15 @@ TEST_F(FlattenLoadsKeeps, StoreSharedMismatchedOrVolatileNotSunk)
 
       nir_if *nif = nir_push_if(&b, nir_ilt_imm(&b, gid, 16));
       nir_def *v = nir_load_global(&b, 1, 32, base, .align_mul = 4);
-      nir_store_shared(&b, v, nir_u2u16(&b, lid), .base = 0, .write_mask = 1,
-                       .align_mul = 4,
-                       .access = (gl_access_qualifier)(mode == 1 ? ACCESS_VOLATILE : 0));
+      const gl_access_qualifier access = mode == 1 ? ACCESS_VOLATILE :
+         (gl_access_qualifier)0;
+      nir_store_shared(&b, v, nir_u2u16(&b, lid), .base = 0, .access = access,
+                       .write_mask = 1, .align_mul = 4);
       nir_push_else(&b, nif);
       nir_def *e_addr =
          mode == 0 ? nir_u2u16(&b, nir_iadd_imm(&b, lid, 1)) : nir_u2u16(&b, lid);
       nir_store_shared(&b, nir_imm_int(&b, 0), e_addr, .base = 0,
-                       .write_mask = 1, .align_mul = 4,
-                       .access = (gl_access_qualifier)(mode == 1 ? ACCESS_VOLATILE : 0));
+                       .access = access, .write_mask = 1, .align_mul = 4);
       nir_pop_if(&b, nif);
 
       EXPECT_FALSE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
