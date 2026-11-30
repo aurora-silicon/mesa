@@ -245,7 +245,8 @@ zink_context_destroy(struct pipe_context *pctx)
    }
    while (screen->last_free_batch_state && screen->last_free_batch_state->next)
       screen->last_free_batch_state = screen->last_free_batch_state->next;
-   if (ctx->bs) {
+   /* a failed submit leaves ctx->bs at the end of ctx->batch_states */
+   if (ctx->bs && ctx->bs != ctx->last_batch_state) {
       zink_clear_batch_state(ctx, ctx->bs);
       ctx->bs->ctx = NULL;
       if (screen->free_batch_states)
