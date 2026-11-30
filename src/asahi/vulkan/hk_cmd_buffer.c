@@ -3788,6 +3788,36 @@ hk_g17p_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
         !desc->constant_program.absolute_branch))
       goto out;
 
+   /* EXPERIMENT (not for merge): dump a graphics program with a constant
+    * program for comparison with Gallium's. */
+   if (desc->constant_program.code_size && getenv("HK_M5FILL_DUMP")) {
+      static uint32_t dumps;
+      if (p_atomic_inc_return(&dumps) <= 6) {
+         const struct agx3_cprog_inputs *in = desc->cprog_inputs;
+         fprintf(stderr,
+                 "HKFILL gprs=%u d=%u,%u scratch=%u classes=%u ib=%u,%u,%u "
+                 "cprog=%zu prelude=%u inputs=%u/%uB mask=%016llx patchable=%u "
+                 "pgprs=%u pscratch=%u\n",
+                 desc->nr_gprs, desc->compiler_d_valid, desc->compiler_d,
+                 desc->scratch_size, desc->colour_classes,
+                 desc->imageblock.sample_size_B, desc->imageblock.nr_samples,
+                 desc->imageblock.tile_size_px, desc->constant_program.code_size,
+                 desc->constant_program.request_prelude, in ? in->count : 0,
+                 in ? in->storage_bytes : 0,
+                 in ? (unsigned long long)in->halves[0] : 0ull, independent,
+                 s->b.info.nr_preamble_gprs, s->b.info.preamble_scratch_size);
+         for (unsigned i = 0; i < desc->uniform_range_count; ++i)
+            fprintf(stderr, "HKFILL_RANGE start=%u halfs=%u address=%#llx\n",
+                    desc->uniform_ranges[i].start_halfs,
+                    desc->uniform_ranges[i].size_halfs,
+                    (unsigned long long)desc->uniform_ranges[i].address);
+         fprintf(stderr, "HKFILL_IOTO data=");
+         for (unsigned i = 0; i < t->program.length; ++i)
+            fprintf(stderr, "%02x", t->program.bytes[i]);
+         fprintf(stderr, "\n");
+      }
+   }
+
    l = calloc(1, sizeof(*l) + t->program.length);
    if (!l)
       goto out;

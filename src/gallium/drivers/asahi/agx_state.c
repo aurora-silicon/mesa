@@ -9473,9 +9473,21 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
          desc.cprog_inputs = &pi->agx3_preamble_inputs;
       }
    }
+   /* EXPERIMENT (not for merge): M5FILL_EXP bits select launch variants of a
+    * fragment program with a constant program. */
+   static int m5fill_exp = -1;
+   if (m5fill_exp < 0)
+      m5fill_exp = getenv("M5FILL_EXP") ? atoi(getenv("M5FILL_EXP")) : 0;
+   if (fs_cprog && (m5fill_exp & 1))
+      desc.nr_gprs = MAX2(desc.nr_gprs, pi->nr_preamble_gprs);
+   if (fs_cprog && (m5fill_exp & 4))
+      desc.constant_program.force_external = true;
+   if (fs_cprog && (m5fill_exp & 8))
+      desc.scratch_size = MAX2(desc.scratch_size,
+                               ALIGN_POT(pi->preamble_scratch_size, 16));
 
    struct agx3_g17p_graphics_program program;
-   const bool cached =
+   const bool cached = !(fs_cprog && (m5fill_exp & 2)) &&
       agx_m5_graphics_program_cached(dev, linked, &desc, &program);
    size_t capacity;
    if (cached) {
@@ -9540,6 +9552,43 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
    }
 
    memcpy(t.cpu, program.bytes, program.length);
+   if (fs_cprog && (dev->debug & AGX_DBG_FAULTTRACE)) {
+      static uint32_t m5fill_dumps;
+      if (p_atomic_inc_return(&m5fill_dumps) <= 6) {
+         const struct agx_stage_uniforms *su =
+            &batch->stage_uniforms[MESA_SHADER_FRAGMENT];
+         fprintf(stderr,
+                 "M5FILL exp=%d cached=%u gprs=%u pgprs=%u d=%u,%u scratch=%u "
+                 "pscratch=%u spectpr=%u classes=%u ib=%u,%u,%u cprog=%u@%#llx "
+                 "inputs=%u/%uB mask=%016llx tps=%u prelude=%u ubo0=%#llx/%u "
+                 "push=%u\n",
+                 m5fill_exp, cached, desc.nr_gprs, pi->nr_preamble_gprs,
+                 desc.compiler_d_valid, desc.compiler_d, desc.scratch_size,
+                 pi->preamble_scratch_size, linked->agx3_spectpr_scratch_size,
+                 desc.colour_classes, desc.imageblock.sample_size_B,
+                 desc.imageblock.nr_samples, desc.imageblock.tile_size_px,
+                 (unsigned)pi->preamble_size,
+                 (unsigned long long)desc.constant_program.code_va,
+                 pi->agx3_preamble_inputs.count,
+                 pi->agx3_preamble_inputs.storage_bytes,
+                 (unsigned long long)pi->agx3_preamble_inputs.halves[0],
+                 pi->agx3_preamble_tps_inputs, pi->agx3_preamble_uniform_inputs,
+                 (unsigned long long)su->ubo_base[0], su->ubo_size[0],
+                 cs->push_range_count);
+         for (unsigned i = 0; i < cs->push_range_count; ++i)
+            fprintf(stderr, "M5FILL_PUSH uniform=%u offset=%u table=%u len=%u\n",
+                    cs->push[i].uniform, cs->push[i].offset, cs->push[i].table,
+                    cs->push[i].length);
+         for (size_t i = 0; i < count; ++i)
+            fprintf(stderr, "M5FILL_RANGE start=%u halfs=%u address=%#llx\n",
+                    ranges[i].start_halfs, ranges[i].size_halfs,
+                    (unsigned long long)ranges[i].address);
+         fprintf(stderr, "M5FILL_IOTO va=%#llx data=", (unsigned long long)t.gpu);
+         for (unsigned i = 0; i < program.length; ++i)
+            fprintf(stderr, "%02x", program.bytes[i]);
+         fprintf(stderr, "\n");
+      }
+   }
    if (agx_bo_sync_for_device(program_bo,
                                t.gpu - program_bo->va->addr,
                                program.length))
@@ -9561,7 +9610,8 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
          .legacy = {
             .stage = fragment,
             .primary_bytes =
-               MAX2(linked->scratch_size, linked->agx3_spectpr_scratch_size),
+               MAX2(desc.scratch_size,
+                    MAX2(linked->scratch_size, linked->agx3_spectpr_scratch_size)),
             .secondary_bytes = fragment ? 0 : staging_B * 2,
             .imageblock_bytes = fragment ? sample_bytes * samples : 0,
             .multisample_bytes = !fragment     ? 0
