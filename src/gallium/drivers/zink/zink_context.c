@@ -1853,8 +1853,10 @@ zink_set_constant_buffer_internal(struct pipe_context *pctx,
             new_res->barrier_access[shader == MESA_SHADER_COMPUTE] |= VK_ACCESS_UNIFORM_READ_BIT;
             update_buf_bind_count(ctx, new_res, shader == MESA_SHADER_COMPUTE, false);
          }
-         zink_screen(ctx->base.screen)->buffer_barrier(ctx, new_res, VK_ACCESS_UNIFORM_READ_BIT,
-                                      new_res->gfx_barrier);
+         /* fastpath as for vertex buffers: the last access already was this read */
+         if (new_res->obj->access != VK_ACCESS_UNIFORM_READ_BIT || new_res->obj->access_stage != new_res->gfx_barrier)
+            zink_screen(ctx->base.screen)->buffer_barrier(ctx, new_res, VK_ACCESS_UNIFORM_READ_BIT,
+                                                          new_res->gfx_barrier);
          zink_batch_resource_usage_set(ctx->bs, new_res, false, true);
          if (!ctx->unordered_blitting)
             zink_resource_disable_unordered(new_res, false);
