@@ -5762,6 +5762,38 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
    if (!nir || reader.overrun || (m5 && !agx_fs_exports_uniform(nir)))
       goto out;
 
+   /* EXPERIMENT (not for merge): M5FILL_EXP bit 512/1024 replaces each 4x32
+    * constant load by the bytes of its address's low/high word, as unorm. */
+   {
+      const char *e = getenv("M5FILL_EXP");
+      const int x = e ? atoi(e) : 0;
+      if (x & (512 | 1024)) {
+         nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_constant_agx ||
+                   intr->def.num_components != 4 || intr->def.bit_size != 32 ||
+                   intr->src[0].ssa->bit_size != 64)
+                  continue;
+               nir_builder pb = nir_builder_at(nir_after_instr(instr));
+               nir_def *addr = intr->src[0].ssa;
+               nir_def *w = (x & 1024) ? nir_unpack_64_2x32_split_y(&pb, addr)
+                                       : nir_unpack_64_2x32_split_x(&pb, addr);
+               nir_def *c[4];
+               for (unsigned i = 0; i < 4; ++i)
+                  c[i] = nir_fmul_imm(&pb, nir_u2f32(&pb, nir_ubfe_imm(&pb, w, 8 * i, 8)),
+                                      1.0 / 255.0);
+               nir_def *v = nir_vec(&pb, c, 4);
+               nir_def_rewrite_uses_after(&intr->def, v);
+            }
+         }
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
+
    /* The epilog exactly as the split link builds and compiles it
     * (asahi_fast_link(), agx_build_meta_shader_internal(),
     * agx_compile_nir_tile()). */
