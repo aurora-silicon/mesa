@@ -5700,6 +5700,7 @@ zink_image_copy_buffer(struct pipe_context *pctx,
                            buffer_layer_stride / buffer_stride * util_format_get_blockheight(img->format) :
                            util_format_get_nblocksy(img->format, box->height);
 
+   zink_fb_clears_apply(zink_context(pctx), img, 0, INT32_MAX);
    zink_copy_image_buffer(zink_context(pctx), zink_resource(pdst), zink_resource(psrc),
                           buffer_offset, stride, layer_stride, level, box, 0);
    if (zink_resource(img)->fb_bind_count)
