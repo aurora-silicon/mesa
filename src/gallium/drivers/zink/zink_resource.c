@@ -3693,6 +3693,9 @@ zink_resource_copy_box_intersects(struct zink_resource *res, unsigned level, con
 void
 zink_resource_copy_box_add(struct zink_context *ctx, struct zink_resource *res, unsigned level, const struct pipe_box *box)
 {
+   /* the host may read this transfer write: needs the end-of-batch barrier */
+   if (res->obj->host_visible && (res->obj->is_buffer || res->linear))
+      ctx->bs->has_host_transfer_write = true;
    u_rwlock_wrlock(&res->obj->copy_lock);
    if (res->obj->copies_valid) {
       struct pipe_box *b = res->obj->copies[level].data;
@@ -4058,6 +4061,8 @@ void
 zink_resource_setup_transfer_layouts(struct zink_context *ctx, struct zink_resource *src, struct zink_resource *dst)
 {
    struct zink_screen *screen = zink_screen(ctx->base.screen);
+   if (dst->obj->host_visible && dst->linear)
+      ctx->bs->has_host_transfer_write = true;
    if (src == dst) {
       /* The Vulkan 1.1 specification says the following about valid usage
        * of vkCmdBlitImage:
