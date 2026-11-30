@@ -106,7 +106,7 @@ get_num_starts(struct zink_query *q)
    return util_dynarray_num_elements(&q->starts, struct zink_query_start);
 }
 
-static void
+static bool
 update_query_id(struct zink_context *ctx, struct zink_query *q);
 
 
@@ -452,12 +452,13 @@ reset_qbo(struct zink_query *q)
    q->curr_qbo->num_results = 0;
 }
 
-static void
+static bool
 query_pool_get_range(struct zink_context *ctx, struct zink_query *q)
 {
    bool is_timestamp = q->type == PIPE_QUERY_TIMESTAMP;
    struct zink_query_start *start;
    int num_queries = get_num_queries(q);
+   unsigned old_size = q->starts.size;
    if (!is_timestamp || get_num_starts(q) == 0) {
       size_t size = q->starts.capacity;
       start = util_dynarray_grow(&q->starts, struct zink_query_start, 1);
@@ -485,16 +486,20 @@ query_pool_get_range(struct zink_context *ctx, struct zink_query *q)
          vkq->pool->refcount++;
       } else {
          struct zink_query_pool *pool = find_or_allocate_qp(ctx, q, pool_idx, &vkq_needs_reset);
+         if (!pool)
+            goto fail;
          if (pool->last_range == pool->num_results) {
             list_del(&pool->list);
             if (pool->num_results == NUM_QUERIES && NUM_QUERIES < MAX_NUM_QUERIES)
                NUM_QUERIES *= 2;
             pool = find_or_allocate_qp(ctx, q, pool_idx, &vkq_needs_reset);
+            if (!pool)
+               goto fail;
          }
          vkq = CALLOC_STRUCT(zink_vk_query);
          if (!vkq) {
             mesa_loge("ZINK: failed to allocate vkq!");
-            return;
+            goto fail;
          }
 
          pool->refcount++;
@@ -507,6 +512,11 @@ query_pool_get_range(struct zink_context *ctx, struct zink_query *q)
       unref_vk_query(ctx, start->vkq[i]);
       start->vkq[i] = vkq;
    }
+   return true;
+fail:
+   /* don't publish a partial range */
+   q->starts.size = old_size;
+   return false;
 }
 
 static struct pipe_query *
@@ -909,7 +919,8 @@ begin_query(struct zink_context *ctx, struct zink_query *q)
       return;
    }
 
-   update_query_id(ctx, q);
+   if (!update_query_id(ctx, q))
+      return;
    q->predicate_dirty = true;
    if (q->needs_reset)
       reset_qbos(ctx, q);
@@ -1010,12 +1021,12 @@ zink_begin_query(struct pipe_context *pctx,
    return true;
 }
 
-static void
+static bool
 update_query_id(struct zink_context *ctx, struct zink_query *q)
 {
-   query_pool_get_range(ctx, q);
    ctx->bs->has_work = true;
    q->has_draws = false;
+   return query_pool_get_range(ctx, q);
 }
 
 static void
@@ -1100,7 +1111,8 @@ zink_end_query(struct pipe_context *pctx,
    if (list_is_linked(&query->stats_list))
       list_delinit(&query->stats_list);
    if (is_time_query(query)) {
-      update_query_id(ctx, query);
+      if (!update_query_id(ctx, query))
+         return false;
       if (query->needs_reset)
          reset_qbos(ctx, query);
       reset_query_range(ctx, query);
