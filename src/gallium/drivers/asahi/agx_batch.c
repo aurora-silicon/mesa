@@ -2048,7 +2048,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             sib_target = agx_batch_sibling_queue(dev, ctx, batch);
          else
             m5_unordered = m5_compute_commands &&
-                           agx_batch_may_overlap(dev, ctx);
+                           !(dev->debug & (AGX_DBG_SYNC | AGX_DBG_TRACE |
+                                           AGX_DBG_STATS));
       } else if (!independent && ctx->sib.pending_point) {
          batch_debug(batch, "Waits on sibling queue point %" PRIu64,
                      ctx->sib.pending_point);
