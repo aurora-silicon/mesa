@@ -5317,7 +5317,8 @@ tc_invalidate_resource(struct pipe_context *_pipe,
    tc_set_resource_reference(&call->resource, resource);
 
    struct tc_renderpass_info *info = tc_get_renderpass_info(tc);
-   if (info) {
+   /* a non-inline fb access after an ended renderpass reads its stores */
+   if (info && (!info->ended || info->has_resolve)) {
       if (tc->fb_resources[PIPE_MAX_COLOR_BUFS] == resource) {
          info->zsbuf_invalidate = true;
          tc->seen_fb_state = true;
