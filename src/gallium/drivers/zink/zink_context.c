@@ -5784,6 +5784,20 @@ zink_image_copy_buffer(struct pipe_context *pctx,
    unsigned layer_stride = box->depth > 1 && buffer_layer_stride && buffer_stride ?
                            buffer_layer_stride / buffer_stride * util_format_get_blockheight(img->format) :
                            0;
+   /* A zero row stride means tightly packed rows, independently of the
+    * layer stride. Preserve explicit layer padding when Vulkan can express it.
+    */
+   if (box->depth > 1 && buffer_layer_stride && !buffer_stride &&
+       box->width > 0 && box->height > 0) {
+      uint64_t row_B = (uint64_t)util_format_get_nblocksx(img->format, box->width) *
+                       util_format_get_blocksize(img->format);
+      if (row_B && buffer_layer_stride % row_B == 0) {
+         uint64_t image_height = buffer_layer_stride / row_B *
+                                 util_format_get_blockheight(img->format);
+         if (image_height >= (unsigned)box->height && image_height <= UINT32_MAX)
+            layer_stride = image_height;
+      }
+   }
 
    if (zink_resource(img)->fb_bind_count)
       zink_fb_clears_apply(ctx, img, 0, INT32_MAX);
