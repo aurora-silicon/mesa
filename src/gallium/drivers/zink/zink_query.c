@@ -1439,11 +1439,13 @@ zink_get_query_result_resource(struct pipe_context *pctx,
    VkQueryResultFlagBits size_flags = result_type <= PIPE_QUERY_TYPE_U32 ? 0 : VK_QUERY_RESULT_64_BIT;
    unsigned num_queries = get_num_starts(query);
 
-   /* it's possible that a query may have no data at all: write out zeroes to the buffer and return */
+   /* it's possible that a query may have no data at all: it is then available with a zero result */
    uint64_t u64[4] = {0};
    unsigned src_offset = result_size * get_num_results(query);
    if (!num_queries) {
-      tc_buffer_write(pctx, pres, offset, result_size, (unsigned char*)u64 + src_offset);
+      uint32_t u32 = index == -1;
+      u64[0] = u32;
+      tc_buffer_write(pctx, pres, offset, result_size, result_size == sizeof(u32) ? (void *)&u32 : (void *)u64);
       return;
    }
 
