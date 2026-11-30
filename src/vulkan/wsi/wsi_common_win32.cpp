@@ -123,6 +123,15 @@ struct wsi_win32_swapchain {
       DXGI_FORMAT format;
       IDXGISwapChain1 *swapchain;
       ID3D11Texture2D *headless_target;
+      bool present_thread_active;
+      bool present_stop;
+      thrd_t present_thread;
+      mtx_t present_mutex;
+      cnd_t present_cond;
+      uint32_t present_queue[16];
+      uint32_t present_head;
+      uint32_t present_count;
+      VkResult last_present_result;
    } d3d11;
    struct wsi_win32           *wsi;
    wsi_win32_surface          *surface;
@@ -920,12 +929,17 @@ wsi_win32_image_finish(struct wsi_win32_swapchain *chain,
    }
 }
 
+static void
+wsi_win32_d3d11_stop_present_thread(struct wsi_win32_swapchain *chain);
+
 static VkResult
 wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
                             const VkAllocationCallbacks *allocator)
 {
    struct wsi_win32_swapchain *chain =
       (struct wsi_win32_swapchain *) drv_chain;
+
+   wsi_win32_d3d11_stop_present_thread(chain);
 
    for (uint32_t i = 0; i < chain->base.image_count; i++)
       wsi_win32_image_finish(chain, allocator, &chain->images[i]);
@@ -1096,9 +1110,13 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
                D3D11_ASYNC_GETDATA_DONOTFLUSH);
             if (qhr == S_FALSE) {
                wsi_win->d3d11.ctx->Flush();
-               for (unsigned spin = 0; spin < 200000u && qhr == S_FALSE; spin++) {
-                  if (spin > 64u)
+               for (unsigned spin = 0; spin < 640u && qhr == S_FALSE; spin++) {
+                  if (spin < 64u)
+                     YieldProcessor();
+                  else if (spin < 128u)
                      SwitchToThread();
+                  else
+                     Sleep(1);
                   qhr = wsi_win->d3d11.ctx->GetData(
                      img->d3d11.copy_query, &done, sizeof(done),
                      D3D11_ASYNC_GETDATA_DONOTFLUSH);
@@ -1177,11 +1195,10 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
 }
 
 static VkResult
-wsi_win32_queue_present_d3d11(struct wsi_win32_swapchain *chain,
-                              uint32_t image_index,
-                              struct wsi_win32_image *image,
-                              const VkPresentRegionKHR *damage)
+wsi_win32_d3d11_present_one(struct wsi_win32_swapchain *chain,
+                            uint32_t image_index)
 {
+   struct wsi_win32_image *image = &chain->images[image_index];
    const struct wsi_device *wsi = chain->base.wsi;
    VkResult wait_res = wsi->WaitForFences(chain->base.device, 1,
                                           &chain->base.fences[image_index],
@@ -1251,6 +1268,80 @@ wsi_win32_queue_present_d3d11(struct wsi_win32_swapchain *chain,
 
    wsi_win32_set_image_idle(chain, image);
    chain->status = (ret == VK_ERROR_DEVICE_LOST) ? ret : VK_SUCCESS;
+   return ret;
+}
+
+static int
+wsi_win32_d3d11_present_thread_main(void *arg)
+{
+   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)arg;
+
+   for (;;) {
+      mtx_lock(&chain->d3d11.present_mutex);
+      while (chain->d3d11.present_count == 0 && !chain->d3d11.present_stop)
+         cnd_wait(&chain->d3d11.present_cond, &chain->d3d11.present_mutex);
+      if (chain->d3d11.present_count == 0 && chain->d3d11.present_stop) {
+         mtx_unlock(&chain->d3d11.present_mutex);
+         break;
+      }
+      uint32_t idx = chain->d3d11.present_queue[chain->d3d11.present_head];
+      chain->d3d11.present_head = (chain->d3d11.present_head + 1u) % 16u;
+      chain->d3d11.present_count--;
+      cnd_broadcast(&chain->d3d11.present_cond);
+      mtx_unlock(&chain->d3d11.present_mutex);
+
+      VkResult ret = wsi_win32_d3d11_present_one(chain, idx);
+      if (ret != VK_SUCCESS) {
+         mtx_lock(&chain->d3d11.present_mutex);
+         if (chain->d3d11.last_present_result == VK_SUCCESS ||
+             ret == VK_ERROR_DEVICE_LOST)
+            chain->d3d11.last_present_result = ret;
+         mtx_unlock(&chain->d3d11.present_mutex);
+      }
+   }
+   return 0;
+}
+
+static void
+wsi_win32_d3d11_stop_present_thread(struct wsi_win32_swapchain *chain)
+{
+   if (!chain || !chain->d3d11.present_thread_active)
+      return;
+   mtx_lock(&chain->d3d11.present_mutex);
+   chain->d3d11.present_stop = true;
+   cnd_broadcast(&chain->d3d11.present_cond);
+   mtx_unlock(&chain->d3d11.present_mutex);
+   thrd_join(chain->d3d11.present_thread, NULL);
+   chain->d3d11.present_thread_active = false;
+   cnd_destroy(&chain->d3d11.present_cond);
+   mtx_destroy(&chain->d3d11.present_mutex);
+}
+
+static VkResult
+wsi_win32_queue_present_d3d11(struct wsi_win32_swapchain *chain,
+                              uint32_t image_index,
+                              struct wsi_win32_image *image,
+                              const VkPresentRegionKHR *damage)
+{
+   (void)damage;
+   if (!chain->d3d11.present_thread_active)
+      return wsi_win32_d3d11_present_one(chain, image_index);
+
+   mtx_lock(&chain->acquire_mutex);
+   image->state = WSI_IMAGE_QUEUED;
+   mtx_unlock(&chain->acquire_mutex);
+
+   mtx_lock(&chain->d3d11.present_mutex);
+   while (chain->d3d11.present_count >= 16u)
+      cnd_wait(&chain->d3d11.present_cond, &chain->d3d11.present_mutex);
+   uint32_t tail = (chain->d3d11.present_head + chain->d3d11.present_count) % 16u;
+   chain->d3d11.present_queue[tail] = image_index;
+   chain->d3d11.present_count++;
+   VkResult ret = chain->d3d11.last_present_result;
+   if (ret == VK_SUBOPTIMAL_KHR)
+      chain->d3d11.last_present_result = VK_SUCCESS;
+   cnd_signal(&chain->d3d11.present_cond);
+   mtx_unlock(&chain->d3d11.present_mutex);
    return ret;
 }
 
@@ -1396,6 +1487,13 @@ wsi_win32_surface_create_swapchain_d3d11(
    scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
    scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
    scd.Flags = chain->d3d11.allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+
+   /* Drain oldSwapchain's async present thread BEFORE acquiring wsi->d3d11.lock. */
+   if (create_info->oldSwapchain != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(wsi_swapchain, old_base, create_info->oldSwapchain);
+      struct wsi_win32_swapchain *old_chain = (struct wsi_win32_swapchain *)old_base;
+      wsi_win32_d3d11_stop_present_thread(old_chain);
+   }
 
    mtx_lock(&wsi->d3d11.lock);
    /* DXGI allows only one flip-model IDXGISwapChain1 per HWND at a time.
@@ -1544,6 +1642,24 @@ wsi_win32_surface_create_swapchain(
          goto fail;
 
       chain->base.image_count++;
+   }
+
+   if (chain->d3d11.active && chain->base.image_count >= 2u) {
+      chain->d3d11.last_present_result = VK_SUCCESS;
+      if (mtx_init(&chain->d3d11.present_mutex, mtx_plain) == thrd_success) {
+         if (cnd_init(&chain->d3d11.present_cond) == thrd_success) {
+            if (thrd_create(&chain->d3d11.present_thread,
+                            wsi_win32_d3d11_present_thread_main,
+                            chain) == thrd_success) {
+               chain->d3d11.present_thread_active = true;
+            } else {
+               cnd_destroy(&chain->d3d11.present_cond);
+               mtx_destroy(&chain->d3d11.present_mutex);
+            }
+         } else {
+            mtx_destroy(&chain->d3d11.present_mutex);
+         }
+      }
    }
 
    *swapchain_out = &chain->base;

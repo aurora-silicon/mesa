@@ -195,10 +195,11 @@ agx_d3dkmt_poll_cpu_fences(const volatile uint64_t *const *current,
    LARGE_INTEGER qpc_freq = {0}, spin_start = {0};
    bool spin_active = false;
    LONGLONG spin_budget = 0;
+   unsigned yield_spins = 0;
    if (timeout_ms > 0 && QueryPerformanceFrequency(&qpc_freq) &&
        qpc_freq.QuadPart > 0) {
       QueryPerformanceCounter(&spin_start);
-      spin_budget = (qpc_freq.QuadPart * 150ll) / 1000000ll;
+      spin_budget = (qpc_freq.QuadPart * 250ll) / 1000000ll;
       spin_active = spin_budget > 0;
    }
    for (;;) {
@@ -226,6 +227,13 @@ agx_d3dkmt_poll_cpu_fences(const volatile uint64_t *const *current,
             continue;
          }
          spin_active = false;
+      }
+
+      if (yield_spins < 32u) {
+         yield_spins++;
+         if (!SwitchToThread())
+            YieldProcessor();
+         continue;
       }
 
       if (!SwitchToThread())

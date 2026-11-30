@@ -1596,8 +1596,19 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       primary_writes.observed = true;
       primary_reads.observed = true;
       if (compute || batch->incoherent_writes || batch->m5_shader_writes) {
-         primary_writes.conservative_primaries = true;
-         primary_reads.conservative_primaries = true;
+         /* Only declare primary BOs actually referenced by this batch rather
+          * than forcing KMD to walk every swapchain primary in the process. */
+         AGX_BATCH_FOREACH_BO(batch, entry) {
+            struct agx_bo *bo = *entry;
+            if (!bo || !bo->va || bo->size == 0 || !(bo->flags & AGX_BO_PRIMARY))
+               continue;
+            agx_primary_write_add(&primary_writes, bo->va->addr, bo->size);
+         }
+         if (primary_writes.incomplete) {
+            primary_writes.conservative_primaries = true;
+            primary_reads.conservative_primaries = true;
+            primary_writes.incomplete = false;
+         }
       } else if (render) {
          const struct pipe_framebuffer_state *fb = &batch->key;
          for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
