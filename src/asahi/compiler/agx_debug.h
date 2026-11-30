@@ -32,6 +32,14 @@ enum agx_compiler_dbg {
    AGX_DBG_LATECOV     = BITFIELD_BIT(13),
    AGX_DBG_REFUSE      = BITFIELD_BIT(14),
    AGX_DBG_BINARIES    = BITFIELD_BIT(15),
+   /* Probes of the 16x16 GEMM operand transpose bits. gemm16ta and gemm16tb
+    * set transpose_a or transpose_b on every 16x16 GEMM without changing how
+    * its operands are loaded; cmatbt keeps 16x16 16-bit B operands of
+    * cooperative matrices in the transposed register layout and sets
+    * transpose_b on the GEMMs that take them. */
+   AGX_DBG_GEMM16_TA   = BITFIELD_BIT(16),
+   AGX_DBG_GEMM16_TB   = BITFIELD_BIT(17),
+   AGX_DBG_CMAT_BT     = BITFIELD_BIT(18),
 };
 /* clang-format on */
 

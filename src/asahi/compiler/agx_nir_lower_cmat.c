@@ -7,6 +7,8 @@
 
 #include "asahi/lib/agx_abi.h"
 #include "agx_nir.h"
+#include "agx_debug.h"
+#include "agx3_matrix_core.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/hash_table.h"
 #include "util/set.h"
@@ -99,10 +101,31 @@ store_matrix(nir_builder *b, nir_src dst, nir_def *value)
    nir_build_store_deref(b, dst.ssa, value, .write_mask = BITFIELD_MASK(value->num_components));
 }
 
+/* Probe (AGX_MESA_DEBUG=cmatbt): whether a 16x16 16-bit B operand is kept in
+ * the transposed register layout (layout_16_bt), for a 16x16 GEMM that sets
+ * transpose_b. A lane then holds four consecutive rows of each of two
+ * columns, which column-major memory has in one four-element load.
+ */
+static bool
+b_transposed(struct glsl_cmat_description desc)
+{
+   return (agx_get_compiler_debug() & AGX_DBG_CMAT_BT) &&
+          desc.use == GLSL_CMAT_USE_B && desc.rows == 16 && desc.cols == 16 &&
+          glsl_base_type_bit_size(desc.element_type) == 16;
+}
+
+static nir_def *matrix_col(nir_builder *b, nir_def *lane,
+                           struct glsl_cmat_description desc, unsigned element);
+
 static nir_def *
 matrix_row(nir_builder *b, nir_def *lane,
            struct glsl_cmat_description desc, unsigned element)
 {
+   if (b_transposed(desc)) {
+      /* The row of the accumulator layout's column, and vice versa */
+      desc.use = GLSL_CMAT_USE_ACCUMULATOR;
+      return matrix_col(b, lane, desc, element);
+   }
    if (desc.rows == 16) {
       nir_def *base = nir_ior(b, nir_iand_imm(b, lane, 6),
                               nir_iand_imm(b, nir_ushr_imm(b, lane, 1), 8));
@@ -116,6 +139,10 @@ static nir_def *
 matrix_col(nir_builder *b, nir_def *lane,
            struct glsl_cmat_description desc, unsigned element)
 {
+   if (b_transposed(desc)) {
+      desc.use = GLSL_CMAT_USE_ACCUMULATOR;
+      return matrix_row(b, lane, desc, element);
+   }
    if (desc.cols == 16) {
       if (desc.use == GLSL_CMAT_USE_A) {
          nir_def *base = nir_ior(b,
@@ -159,6 +186,10 @@ static const struct cmat_layout layout_16_a = {
 static const struct cmat_layout layout_16 = {
    3, {COL(0), COL(1), ROW(0)}, {COL(2), ROW(1), ROW(2), COL(3), ROW(3)},
 };
+/* TRANSPOSED(layout_16), for b_transposed() */
+static const struct cmat_layout layout_16_bt = {
+   3, {ROW(0), ROW(1), COL(0)}, {ROW(2), COL(1), COL(2), ROW(3), COL(3)},
+};
 static const struct cmat_layout layout_8 = {
    1, {COL(0)}, {COL(1), ROW(0), ROW(1), COL(2), ROW(2)},
 };
@@ -169,6 +200,8 @@ matrix_layout(struct glsl_cmat_description desc)
    assert((desc.rows == 8 || desc.rows == 16) && desc.cols == desc.rows);
    if (desc.rows == 8)
       return &layout_8;
+   if (b_transposed(desc))
+      return &layout_16_bt;
    return desc.use == GLSL_CMAT_USE_A ? &layout_16_a : &layout_16;
 }
 
@@ -449,6 +482,11 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       nir_def *values[8];
       unsigned count = desc.rows * desc.cols / 32;
       bool row_major = nir_intrinsic_matrix_layout(intr) == GLSL_MATRIX_LAYOUT_ROW_MAJOR;
+      /* A transposed B operand is a B^T operand in the accumulator layout:
+       * its memory is row-major where B's is column-major.
+       */
+      if (b_transposed(desc))
+         row_major = !row_major;
       unsigned width = desc.rows == 8 ? (row_major ? 2 : 1)
          : (!row_major ? 2 : desc.use == GLSL_CMAT_USE_A ? 1 : 4);
       unsigned component_step = desc.rows == 16 && !row_major ? 4 : 1;
@@ -623,7 +661,9 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
          input == GLSL_TYPE_BFLOAT16 ? nir_type_uint16 :
          input == GLSL_TYPE_FLOAT ? nir_type_float32 : nir_type_float16,
          .src_type2 = input_b == GLSL_TYPE_BFLOAT16 ? nir_type_uint16 :
-         input_b == GLSL_TYPE_FLOAT ? nir_type_float32 : nir_type_float16);
+         input_b == GLSL_TYPE_FLOAT ? nir_type_float32 : nir_type_float16,
+         .saturate = b_transposed(matrix_desc(intr->src[2]))
+                        ? AGX3_CMAT_MULADD_TRANSPOSE_B : 0);
       if (!native)
          value = convert_matrix_value(b, value, GLSL_TYPE_FLOAT, result);
       store_matrix(b, intr->src[0], value);
@@ -1256,7 +1296,10 @@ static void
 element_offset(struct glsl_cmat_description desc, unsigned e,
                unsigned *dr, unsigned *dc)
 {
-   if (desc.rows == 16) {
+   if (b_transposed(desc)) {
+      *dr = e & 3;
+      *dc = e >> 2;
+   } else if (desc.rows == 16) {
       *dr = e >> 2;
       *dc = (desc.use == GLSL_CMAT_USE_A ? 2 : 1) * (e & 3);
    } else {
@@ -2629,7 +2672,9 @@ agx_nir_lower_cmat_flexible(nir_shader *nir, bool *pairing)
       gran = 8;
    }
 
-   *pairing = gran == 16 && !k_order_visible(nir);
+   /* K pairing places B's rows by the accumulator layout's row bits */
+   *pairing = gran == 16 && !k_order_visible(nir) &&
+              !(agx_get_compiler_debug() & AGX_DBG_CMAT_BT);
 
    const struct nir_lower_coopmat_args args = {
       .m_gran = gran,
