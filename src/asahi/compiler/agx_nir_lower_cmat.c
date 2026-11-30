@@ -102,9 +102,10 @@ store_matrix(nir_builder *b, nir_src dst, nir_def *value)
 }
 
 /* Probe (AGX_MESA_DEBUG=cmatbt): whether a 16x16 16-bit B operand is kept in
- * the transposed register layout (layout_16_bt), for a 16x16 GEMM that sets
- * transpose_b. A lane then holds four consecutive rows of each of two
- * columns, which column-major memory has in one four-element load.
+ * the register layout a 16x16 GEMM with transpose_b reads (layout_16_bt). A
+ * lane then holds four rows, every other one from its first, of each of two
+ * columns eight apart: K is placed as in A, so a column-major B loads as a
+ * row-major A does.
  */
 static bool
 b_transposed(struct glsl_cmat_description desc)
@@ -114,17 +115,15 @@ b_transposed(struct glsl_cmat_description desc)
           glsl_base_type_bit_size(desc.element_type) == 16;
 }
 
-static nir_def *matrix_col(nir_builder *b, nir_def *lane,
-                           struct glsl_cmat_description desc, unsigned element);
-
 static nir_def *
 matrix_row(nir_builder *b, nir_def *lane,
            struct glsl_cmat_description desc, unsigned element)
 {
    if (b_transposed(desc)) {
-      /* The row of the accumulator layout's column, and vice versa */
-      desc.use = GLSL_CMAT_USE_ACCUMULATOR;
-      return matrix_col(b, lane, desc, element);
+      nir_def *base = nir_ior(b, nir_iand_imm(b, nir_ushr_imm(b, lane, 3), 1),
+                              nir_ishl_imm(b, nir_iand_imm(b, lane, 1), 3));
+      unsigned off = (element & 3) << 1;
+      return off ? nir_iadd_imm(b, base, off) : base;
    }
    if (desc.rows == 16) {
       nir_def *base = nir_ior(b, nir_iand_imm(b, lane, 6),
@@ -140,8 +139,9 @@ matrix_col(nir_builder *b, nir_def *lane,
            struct glsl_cmat_description desc, unsigned element)
 {
    if (b_transposed(desc)) {
-      desc.use = GLSL_CMAT_USE_ACCUMULATOR;
-      return matrix_row(b, lane, desc, element);
+      nir_def *base = nir_ior(b, nir_iand_imm(b, nir_ushr_imm(b, lane, 1), 3),
+                              nir_iand_imm(b, nir_ushr_imm(b, lane, 2), 4));
+      return (element >> 2) ? nir_iadd_imm(b, base, 8) : base;
    }
    if (desc.cols == 16) {
       if (desc.use == GLSL_CMAT_USE_A) {
@@ -186,9 +186,12 @@ static const struct cmat_layout layout_16_a = {
 static const struct cmat_layout layout_16 = {
    3, {COL(0), COL(1), ROW(0)}, {COL(2), ROW(1), ROW(2), COL(3), ROW(3)},
 };
-/* TRANSPOSED(layout_16), for b_transposed() */
+/* The B operand of a 16x16 GEMM with transpose_b, for b_transposed(): its
+ * rows (K) are where layout_16_a has its columns, and its columns are where
+ * layout_16_a has its rows, rotated by one.
+ */
 static const struct cmat_layout layout_16_bt = {
-   3, {ROW(0), ROW(1), COL(0)}, {ROW(2), COL(1), COL(2), ROW(3), COL(3)},
+   3, {ROW(1), ROW(2), COL(3)}, {ROW(3), COL(0), COL(1), ROW(0), COL(2)},
 };
 static const struct cmat_layout layout_8 = {
    1, {COL(0)}, {COL(1), ROW(0), ROW(1), COL(2), ROW(2)},
@@ -482,32 +485,37 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       nir_def *values[8];
       unsigned count = desc.rows * desc.cols / 32;
       bool row_major = nir_intrinsic_matrix_layout(intr) == GLSL_MATRIX_LAYOUT_ROW_MAJOR;
-      /* A transposed B operand is a B^T operand in the accumulator layout:
-       * its memory is row-major where B's is column-major.
+      /* A lane's elements of a 16x16 A operand along a row, and of a
+       * b_transposed() B operand along a column, are every other one of seven
+       * consecutive in memory where its layout runs that way: the loads
+       * below. A b_transposed() B operand has no two elements of a lane
+       * adjacent in memory otherwise.
        */
-      if (b_transposed(desc))
-         row_major = !row_major;
+      const bool alternate = desc.rows == 16 &&
+         (b_transposed(desc) ? !row_major
+                             : row_major && desc.use == GLSL_CMAT_USE_A);
       unsigned width = desc.rows == 8 ? (row_major ? 2 : 1)
+         : b_transposed(desc) ? 1
          : (!row_major ? 2 : desc.use == GLSL_CMAT_USE_A ? 1 : 4);
       unsigned component_step = desc.rows == 16 && !row_major ? 4 : 1;
       unsigned component_mask = (width - 1) * component_step;
-      /* Where rows start 4-byte aligned, the seven columns a lane reads of a
-       * row (below) are among the eight elements of four 32-bit words that
-       * start at its first column rounded down to even: one load, which reads
-       * no column outside the lane's eight-column half of the row
-       * (matrix_col). The lane's elements are then the low halves of the
-       * words, or the high halves where its first column is odd, already in
-       * the order of the operand registers: half the loads of the 16-bit
-       * loads below.
+      /* Where rows (columns, column-major) start 4-byte aligned, the seven
+       * elements of one that a lane reads (below) are among the eight
+       * elements of four 32-bit words that start at its first rounded down to
+       * even: one load, which reads nothing outside the lane's eight-element
+       * half of the row (matrix_col; matrix_row for a b_transposed() B). The
+       * lane's elements are then the low halves of the words, or the high
+       * halves where its first is odd, already in the order of the operand
+       * registers: half the loads of the 16-bit loads below.
        */
-      if (!store && desc.rows == 16 && row_major &&
-          desc.use == GLSL_CMAT_USE_A &&
+      if (!store && alternate &&
           glsl_base_type_bit_size(desc.element_type) == 16 &&
           matrix_rows_aligned(b->shader, intr, 4)) {
          nir_def *lane = nir_load_subgroup_invocation(b);
          for (unsigned i = 0; i < count; i += 4) {
             nir_deref_instr *first = matrix_memory(b, intr, i);
-            nir_def *col = matrix_col(b, lane, desc, i);
+            nir_def *col = row_major ? matrix_col(b, lane, desc, i)
+                                     : matrix_row(b, lane, desc, i);
             /* Index the row in words, so the byte offset is a multiple of
              * the word size term by term: the shared offset then divides
              * into a word index exactly, and the constant offsets of the
@@ -534,15 +542,14 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
          store_matrix(b, intr->src[0], nir_vec(b, values, count));
          break;
       }
-      /* A lane's four elements of a row of a 16x16 A operand are every other
-       * one of seven consecutive columns (matrix_col), so they are in two
-       * four-element loads that start at the first and at the fourth of the
-       * seven: the first load's elements 0 and 2, the second's 1 and 3.
-       * Neither reads outside the lane's seven columns. A store cannot
-       * overlap its neighbours' columns and stays scalar.
+      /* A lane's four elements of a row of a 16x16 A operand (of a column of
+       * a b_transposed() B) are every other one of seven consecutive in
+       * memory, so they are in two four-element loads that start at the first
+       * and at the fourth of the seven: the first load's elements 0 and 2,
+       * the second's 1 and 3. Neither reads outside the lane's seven. A store
+       * cannot overlap its neighbours' elements and stays scalar.
        */
-      if (!store && desc.rows == 16 && row_major &&
-          desc.use == GLSL_CMAT_USE_A) {
+      if (!store && alternate) {
          unsigned bytes = glsl_base_type_bit_size(desc.element_type) / 8;
          for (unsigned i = 0; i < count; i += 4) {
             for (unsigned half = 0; half < 2; ++half) {
@@ -1297,8 +1304,8 @@ element_offset(struct glsl_cmat_description desc, unsigned e,
                unsigned *dr, unsigned *dc)
 {
    if (b_transposed(desc)) {
-      *dr = e & 3;
-      *dc = e >> 2;
+      *dr = 2 * (e & 3);
+      *dc = 8 * (e >> 2);
    } else if (desc.rows == 16) {
       *dr = e >> 2;
       *dc = (desc.use == GLSL_CMAT_USE_A ? 2 : 1) * (e & 3);
@@ -1621,7 +1628,9 @@ tensor_items(nir_builder *b, struct nir_calc_tensor_info *info,
    it->x0 = nir_iadd(b, nir_channel(b, info->offsets, 1),
                      fast->transposed ? row : col);
    it->parity = a && !fast->transposed && desc.rows == 16
-                   ? nir_iand_imm(b, c0, 1) : NULL;
+                   ? nir_iand_imm(b, c0, 1)
+                : b_transposed(desc) && fast->transposed
+                   ? nir_iand_imm(b, r0, 1) : NULL;
 }
 
 /* A run: the lane's unread elements of one tensor row within four columns of

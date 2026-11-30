@@ -8,11 +8,26 @@ default. Three `AGX_MESA_DEBUG` flags, all off by default, probe them:
 | --- | --- |
 | `gemm16tb` | set `transpose_b` on every 16x16 GEMM; operands loaded as usual |
 | `gemm16ta` | set `transpose_a` on every 16x16 GEMM; operands loaded as usual |
-| `cmatbt` | keep 16x16 16-bit B operands in the transposed register layout (four consecutive rows of each of two columns per lane, `layout_16_bt`) and set `transpose_b` on the GEMMs that take them |
+| `cmatbt` | keep 16x16 16-bit B operands in the register layout `transpose_b` reads (`layout_16_bt`, below) and set `transpose_b` on the GEMMs that take them |
 
 `gemm16ta` and `gemm16tb` change only the encoding. `cmatbt` changes the
-cooperative matrix lowering: a column-major B is then two four-element loads
-per lane with no moves, a row-major B four two-element loads.
+cooperative matrix lowering.
+
+On an M5 Max, `gemm16tb` gives the same `map` grids in all four variants. With
+B loaded in the usual layout, element e of lane l holds B[r][c] with
+r = (e >> 2) | (l & 6) | ((l >> 1) & 8) and c = (e & 3) | ((l & 1) << 2) | (l & 8),
+and the GEMM reads it as B'[i][j] with i = ((c & 7) << 1) | (c >> 3) and
+j = (r >> 1) | ((r & 1) << 3). So under `transpose_b`, element e of lane l is
+
+- row (K) k = ((l >> 3) & 1) | ((e & 3) << 1) | ((l & 1) << 3): K is placed
+  exactly as in the A operand;
+- column (N) n = ((l >> 1) & 3) | ((l >> 2) & 4) | ((e >> 2) << 3).
+
+A lane holds rows k0, k0 + 2, k0 + 4, k0 + 6 of columns n0 and n0 + 8. A
+column-major B then loads as a row-major A does: per column, one load of four
+32-bit words from the even row at or below k0 and a select of a half per
+element (aligned rows), or two four-element loads; four loads in all before.
+A row-major B is eight single-element loads.
 
 ## Build
 
@@ -71,5 +86,4 @@ wrong.
 | anything else | the layout guess is wrong; compare with the `gemm16tb` map |
 
 With `cmatbt`, `AGX_MESA_DEBUG=cmatbt,shaders` shows the B loads: a
-column-major B should be two 64-bit loads per lane and no moves into the GEMM's
-B registers.
+column-major B in shared memory should be two 128-bit loads per lane.
