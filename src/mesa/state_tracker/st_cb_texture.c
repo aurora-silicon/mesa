@@ -2234,6 +2234,32 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
       return;
    }
 
+   /* Copy memcpy-compatible staging PBO data with a buffer-to-image copy. */
+   if (unpack->BufferObj && pipe->image_copy_buffer && !is_ms &&
+       unpack->BufferObj->buffer->usage == PIPE_USAGE_STAGING &&
+       gl_target != GL_TEXTURE_1D_ARRAY &&
+       !util_format_is_depth_or_stencil(dst->format) &&
+       _mesa_texstore_can_use_memcpy(ctx, texImage->_BaseFormat,
+                                     texImage->TexFormat, format, type,
+                                     unpack)) {
+      unsigned bs = util_format_get_blocksize(dst->format);
+      unsigned stride = _mesa_image_row_stride(unpack, width, format, type);
+      intptr_t layer_stride = _mesa_image_image_stride(unpack, width, height,
+                                                       format, type);
+      uintptr_t offset = (uintptr_t)_mesa_image_address(dims, unpack, pixels,
+                                                        width, height, format,
+                                                        type, 0, 0, 0);
+
+      if (offset % bs == 0 && stride % bs == 0 && stride >= width * bs &&
+          layer_stride % stride == 0 && layer_stride >= (intptr_t)stride * height) {
+         struct pipe_box box;
+         u_box_3d(xoffset, yoffset, zoffset + dstz, width, height, depth, &box);
+         pipe->image_copy_buffer(pipe, dst, unpack->BufferObj->buffer, offset,
+                                 stride, layer_stride, dst_level, &box);
+         return;
+      }
+   }
+
    if (!st->prefer_blit_based_texture_transfer) {
       goto fallback;
    }
