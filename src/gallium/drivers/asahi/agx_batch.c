@@ -2754,9 +2754,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (ctx->batch == batch)
       ctx->batch = NULL;
 
-   /* Try to clean up up to two batches, to keep memory usage down */
-   if (agx_cleanup_batches(ctx) >= 0)
-      agx_cleanup_batches(ctx);
+   /* exp: no post-submit polling (slots are still reclaimed on demand) */
 }
 
 bool
