@@ -3770,8 +3770,11 @@ tc_texture_subdata(struct pipe_context *_pipe,
                         tc->options.is_resource_busy &&
                         !tc->options.is_resource_busy(tc->pipe->screen, tres->latest, usage | unsync_usage);
 
+      /* buf2img copies can only express block-aligned strides that cover the box */
       if (!can_unsync && resource->usage != PIPE_USAGE_STAGING &&
-          tc->options.parse_renderpass_info && tc->in_renderpass) {
+          tc->options.parse_renderpass_info && tc->in_renderpass &&
+          stride >= last_row_stride && stride % util_format_get_blocksize(resource->format) == 0 &&
+          layer_stride >= (uint64_t)stride * box->height && layer_stride % stride == 0) {
          /* upload to staging buffer and then buf2img copy */
          struct pipe_resource *pres = pipe_buffer_create(pipe->screen, 0, PIPE_USAGE_STREAM, layer_stride * box->depth);
          tc->base.buffer_subdata(&tc->base, pres, 0, 0, size, data);
