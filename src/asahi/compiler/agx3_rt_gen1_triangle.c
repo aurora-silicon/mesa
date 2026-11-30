@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #define CAPACITY 65536u
 #include "agx3_rt_gen1_triangle_ops.h"
 #define TRI_COUNT (sizeof(agx3_rt_gen1_triangle_ops)/sizeof(agx3_rt_gen1_triangle_ops[0]))
@@ -189,7 +190,10 @@ agx3_rt_gen1_triangle_body_generate(uint8_t *out, size_t capacity, size_t *lengt
    static __thread struct stream s;
    memset(&s, 0, sizeof(s));
    s.ok = true;
-   body(&s, true);
+   /* EXPERIMENT (RT-HVTRACE): HK_RT_TRI_POLICY=off emits the triangle body
+    * without the edge/vertex ownership policy patches. */
+   const char *pol = getenv("HK_RT_TRI_POLICY");
+   body(&s, !(pol && !strcmp(pol, "off")));
    if (!s.ok || 64 + s.size > capacity) return false;
    memset(out, 0, 64);
    memcpy(out, prefix, sizeof(prefix));
