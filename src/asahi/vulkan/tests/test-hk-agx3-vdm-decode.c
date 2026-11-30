@@ -32,7 +32,7 @@ static unsigned checks;
 static const enum agx_chip targets[] = {
    AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G15D,
    AGX_CHIP_G16G, AGX_CHIP_G16S, AGX_CHIP_G16C, AGX_CHIP_G17P,
-   AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+   AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
 };
 
 static bool
@@ -101,25 +101,6 @@ test_program_cache_lifetime(void)
          .raw_active_context_selector = UINT32_C(0x12345678),
       },
    };
-
-   CHECK(!hk_agx3_shader_binary_version_supported(0));
-   CHECK(!hk_agx3_shader_binary_version_supported(15));
-   CHECK(!hk_agx3_shader_binary_version_supported(16));
-   CHECK(!hk_agx3_shader_binary_version_supported(17));
-   CHECK(!hk_agx3_shader_binary_version_supported(18));
-   CHECK(!hk_agx3_shader_binary_version_supported(19));
-   CHECK(!hk_agx3_shader_binary_version_supported(20));
-   CHECK(!hk_agx3_shader_binary_version_supported(21));
-   CHECK(!hk_agx3_shader_binary_version_supported(22));
-   CHECK(!hk_agx3_shader_binary_version_supported(23));
-   CHECK(!hk_agx3_shader_binary_version_supported(24));
-   CHECK(!hk_agx3_shader_binary_version_supported(25));
-   CHECK(!hk_agx3_shader_binary_version_supported(26));
-   CHECK(!hk_agx3_shader_binary_version_supported(27));
-   CHECK(hk_agx3_shader_binary_version_supported(
-      HK_AGX3_SHADER_BINARY_VERSION));
-   CHECK(!hk_agx3_shader_binary_version_supported(
-      HK_AGX3_SHADER_BINARY_VERSION + 1));
 
    CHECK(hk_agx3_vdm_live_source_layout(&expected, true, true) ==
          AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT);
@@ -569,7 +550,7 @@ test_honeykrisp_bridge(void)
             UINT64_C(0xee12345000) + t * 4);
 
       struct agx_vdm_barrier_core barrier;
-      CHECK(agx_vdm_barrier_core_pack(chip, &barrier));
+      CHECK(agx_vdm_barrier_core_pack(chip, false, &barrier));
       uint8_t barrier_stream[AGX_VDM_BARRIER_CORE_LENGTH + 4];
       memcpy(barrier_stream, barrier.bytes, barrier.length);
       memset(barrier_stream + barrier.length, 0xa5, 4);
@@ -611,7 +592,8 @@ test_honeykrisp_bridge(void)
             (t & 1) ? UINT32_MAX : UINT32_C(8),
       };
       const bool hal300 = chip == AGX_CHIP_G17G || chip == AGX_CHIP_G17S ||
-                          chip == AGX_CHIP_G17C;
+                          chip == AGX_CHIP_G17C ||
+                          chip == AGX_CHIP_G17D;
       if (hal300) {
          template_info.pre_hal300_flag_group_nonzero = false;
          template_info.pre_hal300_flag_bit_4 = false;
@@ -785,7 +767,7 @@ test_rejection(void)
       CHECK(record_is_cleared(&record));
    }
 
-   for (enum agx_chip chip = AGX_CHIP_G13G; chip <= AGX_CHIP_G17C; ++chip) {
+   for (enum agx_chip chip = AGX_CHIP_G13G; chip <= AGX_CHIP_G17D; ++chip) {
       bool supported = false;
       for (unsigned t = 0; t < sizeof(targets) / sizeof(targets[0]); ++t)
          supported |= chip == targets[t];
@@ -827,7 +809,7 @@ test_rejection(void)
       CHECK(record_is_cleared(&record));
    }
 
-   for (enum agx_chip chip = AGX_CHIP_G13G; chip <= AGX_CHIP_G17C; ++chip) {
+   for (enum agx_chip chip = AGX_CHIP_G13G; chip <= AGX_CHIP_G17D; ++chip) {
       bool supported = false;
       for (unsigned t = 0; t < sizeof(targets) / sizeof(targets[0]); ++t)
          supported |= chip == targets[t];

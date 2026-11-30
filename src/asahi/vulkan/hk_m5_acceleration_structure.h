@@ -39,6 +39,12 @@ VKAPI_ATTR VkResult VKAPI_CALL
 hk_m5_backend_CreateAccelerationStructureKHR(VkDevice device,
    const VkAccelerationStructureCreateInfoKHR *info,
    const VkAllocationCallbacks *alloc, VkAccelerationStructureKHR *out);
+VKAPI_ATTR VkResult VKAPI_CALL hk_m5_backend_CreateAccelerationStructure2KHR(
+   VkDevice device, const VkAccelerationStructureCreateInfo2KHR *info,
+   const VkAllocationCallbacks *alloc, VkAccelerationStructureKHR *out);
+VkResult hk_m5_backend_register_as(VkDevice device,
+                                   const VkAllocationCallbacks *alloc,
+                                   VkAccelerationStructureKHR *out);
 VKAPI_ATTR void VKAPI_CALL
 hk_m5_backend_DestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStructureKHR handle,
                                    const VkAllocationCallbacks *alloc);
@@ -65,11 +71,5 @@ hk_m5_backend_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
                         const struct hk_agx3_plan_args *args,
                         VkDeviceAddress node_status,
                         VkDeviceAddress envelope_status);
-VkResult
-hk_m5_backend_cmd_encode_agx3_nodes(VkCommandBuffer command_buffer,
-                        const struct hk_agx3_leaf_args *args);
-VkResult
-hk_m5_backend_cmd_finalize_agx3_as(VkCommandBuffer command_buffer,
-                       const struct hk_agx3_envelope_args *args);
 VkResult
 hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev);

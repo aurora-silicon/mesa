@@ -71,11 +71,8 @@ struct agx_ioto_g17p_imageblock {
 #define AGX_IOTO_G17P_IMAGEBLOCK_8B_1X_32X32                                \
    { .sample_size_B = 8, .nr_samples = 1, .tile_size_px = 32 * 32 }
 
-/* Build the exact fragment SPECLM record emitted by HAL200's
- * LdShdrTransformFragment for the supplied physical imageblock.  Unlike the
- * generic anonymous-field packer, this retains the recovered dimension bits
- * which are still opaque to the field graph.  `output` is unchanged on every
- * failure. */
+/* Build the HAL200 fragment SPECLM record for `imageblock`, preserving opaque
+ * tile-geometry bits. Leaves `output` unchanged on failure. */
 bool agx_ioto_g17p_fragment_speclm_build(
    const struct agx_ioto_g17p_imageblock *imageblock, void *output,
    size_t capacity);
@@ -88,15 +85,6 @@ bool agx_ioto_g17p_fragment_speclm_build(
 bool agx_ioto_state_tail_pack(
    enum agx_chip chip, const struct agx_ioto_state_tail *tail,
    struct agx_ioto_state_tail_output *output);
-
-/*
- * Convenience form for a separately supplied shader VA.  The input LDSHDR
- * f0 field must be zero; the supplied VA is staged into a private copy and is
- * then subject to the same 48-bit and 64-byte-alignment validation.
- */
-bool agx_ioto_state_tail_pack_shader(
-   enum agx_chip chip, const struct agx_ioto_state_tail *tail,
-   uint64_t shader_va, struct agx_ioto_state_tail_output *output);
 
 /* Exact type-0 state tail from the live G17S minimal root-uniform/no-texture
  * compute path.  No shader-info counts are inferred into the zero payload
