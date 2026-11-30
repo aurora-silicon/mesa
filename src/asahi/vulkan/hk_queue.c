@@ -9100,25 +9100,15 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    return result;
 }
 
-/* M5: whether vkQueueSubmit() runs a submission on the runtime's submit
- * thread or on its caller (vk_queue::submit_hint).
- *
- * The kernel submission is most of the CPU time of a light submission, and
- * while it runs on the application's thread, that thread records nothing.
- * With a backlog of GPU work, the submit thread overlaps the two; the
- * submission reaches the GPU a little later, which the backlog hides. When
- * the application waits for each submission, there is no backlog and the
- * thread handoff would only add to every round trip, so submissions stay
- * inline until the queue is deep (placement.enter timeline points in
- * flight) and come back inline once it is shallow again (placement.leave),
- * whenever the thread is idle. A compute submission's kernel time is
- * close to the whole CPU time of a light submission, so by default
- * (HK_SUBMIT_THREAD=render) only submissions with render work move.
- *
- * The points in flight are estimated from the last submitted point and the
- * highest point seen reached. That estimate only over-counts: a timeline
- * query refreshes it when the over-count alone would move the submission.
+/* At six outstanding timeline points a render submission can overlap CPU
+ * recording. Return to inline submission at two points to avoid paying for a
+ * thread handoff on a shallow queue. Compute-only work stays inline.
  */
+enum {
+   HK_RENDER_THREAD_ENTER_DEPTH = 6,
+   HK_RENDER_THREAD_LEAVE_DEPTH = 2,
+};
+
 static enum vk_queue_submit_hint
 hk_queue_submit_hint(struct vk_queue *vk_queue,
                      const struct vk_queue_submit *submit)
@@ -9132,12 +9122,7 @@ hk_queue_submit_hint(struct vk_queue *vk_queue,
    struct hk_device *dev = hk_queue_device(queue);
    const bool threaded =
       vk_queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED;
-   const bool moves =
-      queue->placement.policy == HK_SUBMIT_THREAD_ALL
-         ? submit->command_buffer_count > 0
-         : hk_submit_has_cs(submit, HK_CS_VDM);
-
-   if (!moves)
+   if (!hk_submit_has_cs(submit, HK_CS_VDM))
       return threaded ? VK_QUEUE_SUBMIT_HINT_INLINE : VK_QUEUE_SUBMIT_HINT_KEEP;
 
    const uint64_t submitted =
@@ -9146,9 +9131,9 @@ hk_queue_submit_hint(struct vk_queue *vk_queue,
    uint64_t depth = submitted > reached ? submitted - reached : 0;
 
    /* Decided by the over-count alone: no query. */
-   if (!threaded && depth < queue->placement.enter)
+   if (!threaded && depth < HK_RENDER_THREAD_ENTER_DEPTH)
       return VK_QUEUE_SUBMIT_HINT_KEEP;
-   if (threaded && depth <= queue->placement.leave)
+   if (threaded && depth <= HK_RENDER_THREAD_LEAVE_DEPTH)
       return VK_QUEUE_SUBMIT_HINT_INLINE;
 
    uint64_t point = 0;
@@ -9160,42 +9145,24 @@ hk_queue_submit_hint(struct vk_queue *vk_queue,
    depth = submitted > reached ? submitted - reached : 0;
 
    if (threaded)
-      return depth <= queue->placement.leave ? VK_QUEUE_SUBMIT_HINT_INLINE
+      return depth <= HK_RENDER_THREAD_LEAVE_DEPTH ? VK_QUEUE_SUBMIT_HINT_INLINE
                                              : VK_QUEUE_SUBMIT_HINT_KEEP;
-   return depth >= queue->placement.enter ? VK_QUEUE_SUBMIT_HINT_THREAD
+   return depth >= HK_RENDER_THREAD_ENTER_DEPTH ? VK_QUEUE_SUBMIT_HINT_THREAD
                                           : VK_QUEUE_SUBMIT_HINT_KEEP;
 }
 
-/* HK_SUBMIT_THREAD: render (default), all, or 0 to keep every submission on
- * vkQueueSubmit()'s caller. HK_SUBMIT_THREAD_DEPTH: timeline points in flight
- * from which submissions move to the submit thread (default 6); they come
- * back at a third of it. MESA_VK_ENABLE_SUBMIT_THREAD, when set, decides
- * instead: the hint is only used in the runtime's on-demand mode.
- */
 static void
 hk_queue_init_placement(struct hk_device *dev, struct hk_queue *queue,
                         bool kick)
 {
-   queue->placement.policy = HK_SUBMIT_THREAD_OFF;
    queue->placement.submitted = queue->drm.timeline_value;
    queue->placement.reached = queue->drm.timeline_value;
 
    /* The kicker submits to its own queue from its own thread. */
-   if (!agx_chip_g17_m5(dev->dev.chip) || dev->dev.is_virtio || kick ||
+   if (dev->dev.is_virtio || kick ||
        dev->vk.submit_mode != VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND)
       return;
 
-   const char *policy = debug_get_option("HK_SUBMIT_THREAD", "render");
-   if (!strcmp(policy, "render"))
-      queue->placement.policy = HK_SUBMIT_THREAD_RENDER;
-   else if (!strcmp(policy, "all"))
-      queue->placement.policy = HK_SUBMIT_THREAD_ALL;
-   else
-      return;
-
-   const int64_t enter = debug_get_num_option("HK_SUBMIT_THREAD_DEPTH", 6);
-   queue->placement.enter = CLAMP(enter, 1, 1 << 20);
-   queue->placement.leave = queue->placement.enter / 3;
    queue->vk.submit_hint = hk_queue_submit_hint;
 }
 
