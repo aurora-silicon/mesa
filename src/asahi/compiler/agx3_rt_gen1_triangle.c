@@ -157,6 +157,7 @@ static void finish_second(struct stream *s){
  isel(s,16,98,0,true,16,false,95,false,"exact-u-valid");
  imm16(s,98,32768,"unsafe-edge-mask");bitreg(s,AGX3_ALU_BAND,98,96,98,"unsafe-edge-test");isel(s,16,98,0,true,16,false,99,false,"qualified-policy-or-native");isel(s,16,97,7,true,99,false,16,false,"degenerate-projection-preserves-native");
 }
+static bool force_accept;
 static void body(struct stream *s,bool corrected){
  size_t positions[TRI_COUNT],at[TRI_COUNT],at_np[TRI_COUNT];
  for(unsigned j=0;j<TRI_COUNT;j++){
@@ -167,11 +168,11 @@ static void body(struct stream *s,bool corrected){
   if(op->target!=UINT32_MAX)RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B,true,bytes,&n));
   else RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B,op->name,op->ep,op->fields,op->nfields,NULL,0,bytes,&n));
   RT_ENSURE(n==op->size);stall(s,op->target!=UINT32_MAX?0:agx3_rt_gen1_fields_wait(op->name,op->ep,op->fields,op->nfields));at[j]=s->size;at_np[j]=s->np;raw(s,bytes,n);s->np+=n;
-  if(corrected){switch(op->offset){case 648:residual_zero(s,72,10,76,78,1,512,1024);break;case 700:residual_zero(s,80,82,84,86,2,2048,4096);break;case 722:residual_zero(s,88,18,90,92,4,8192,16384);break;case 908:finish_policy(s,72);break;
+  if(corrected){switch(op->offset){case 648:residual_zero(s,72,10,76,78,1,512,1024);break;case 700:residual_zero(s,80,82,84,86,2,2048,4096);break;case 722:residual_zero(s,88,18,90,92,4,8192,16384);break;case 908:finish_policy(s,72);if(force_accept)imm16(s,72,1,"experiment-force-accept-a");break;
    /* Triangle B: edge v2-v3 (products 38/16, residuals 24/4), edge v1-v3
     * (76/14, residuals 48/2), then its validity, which the native code
     * leaves in 16. */
-   case 1148:residual_zero(s,38,16,24,4,2,2048,4096);break;case 1170:residual_zero(s,76,14,48,2,4,8192,16384);break;case 1390:finish_second(s);break;default:break;}}
+   case 1148:residual_zero(s,38,16,24,4,2,2048,4096);break;case 1170:residual_zero(s,76,14,48,2,4,8192,16384);break;case 1390:finish_second(s);if(force_accept)imm16(s,16,1,"experiment-force-accept-b");break;default:break;}}
  }
  for(unsigned j=0;j<TRI_COUNT;j++)if(agx3_rt_gen1_triangle_ops[j].target!=UINT32_MAX){size_t at_=at[j],target=positions[agx3_rt_gen1_triangle_ops[j].target];RT_ENSURE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B,true,s->bytes+at_,(int64_t)target-(int64_t)at_));}
  /* A branch with a fixed displacement (no op target) keeps the target it has without pads. */
@@ -191,8 +192,10 @@ agx3_rt_gen1_triangle_body_generate(uint8_t *out, size_t capacity, size_t *lengt
    memset(&s, 0, sizeof(s));
    s.ok = true;
    /* EXPERIMENT (RT-HVTRACE): HK_RT_TRI_POLICY=off emits the triangle body
-    * without the edge/vertex ownership policy patches. */
+    * without the edge/vertex ownership policy patches; =accept forces the
+    * A and B valid flags to 1 after the policy (does the unit reach us?). */
    const char *pol = getenv("HK_RT_TRI_POLICY");
+   force_accept = pol && !strcmp(pol, "accept");
    body(&s, !(pol && !strcmp(pol, "off")));
    if (!s.ok || 64 + s.size > capacity) return false;
    memset(out, 0, 64);
