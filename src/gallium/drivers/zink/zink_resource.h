@@ -93,6 +93,8 @@ bool
 zink_resource_object_init_storage(struct zink_context *ctx, struct zink_resource *res);
 bool
 zink_resource_object_init_mutable(struct zink_context *ctx, struct zink_resource *res);
+bool
+zink_resource_object_init_feedback_loop(struct zink_context *ctx, struct zink_resource *res);
 
 VkDeviceAddress
 zink_resource_get_address(struct zink_screen *screen, struct zink_resource *res);

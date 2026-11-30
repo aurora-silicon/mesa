@@ -1143,6 +1143,38 @@ zink_draw_atoms(struct zink_context *ctx,
                                                               work_count, have_streamout, needs_drawid);
 }
 
+/* lazy_feedback_loop_usage: colour attachments this draw can sample need
+ * feedback-loop usage first
+ */
+static void
+update_lazy_feedback_loops(struct zink_context *ctx)
+{
+   bool replaced = false;
+   for (unsigned i = 0; i < ctx->fb_state.nr_cbufs; i++) {
+      const struct pipe_surface *psurf = &ctx->fb_state.cbufs[i];
+      struct zink_resource *res = zink_resource(psurf->texture);
+      if (!res || (res->obj->vkusage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT))
+         continue;
+      bool sampled = res->bindless[0];
+      for (unsigned stage = 0; stage < MESA_SHADER_MESH_STAGES; stage++) {
+         if (!ctx->gfx_stages[stage])
+            continue;
+         u_foreach_bit(slot, res->sampler_binds[stage] & ctx->gfx_stages[stage]->info.textures_used[0]) {
+            const struct pipe_sampler_view *sv = ctx->sampler_views[stage][slot];
+            sampled |= sv->u.tex.first_level <= psurf->level && sv->u.tex.last_level >= psurf->level &&
+                       sv->u.tex.first_layer <= psurf->last_layer && sv->u.tex.last_layer >= psurf->first_layer;
+         }
+      }
+      if (sampled)
+         replaced |= zink_resource_object_init_feedback_loop(ctx, res);
+   }
+   /* the new images are picked up by the next renderpass */
+   if (replaced) {
+      zink_batch_no_rp(ctx);
+      ctx->rp_changed = true;
+   }
+}
+
 template <zink_multidraw HAS_MULTIDRAW, zink_dynamic_state DYNAMIC_STATE, bool BATCH_CHANGED, zink_draw_vbs VBS>
 ALWAYS_INLINE static void
 zink_draw(struct pipe_context *pctx,
@@ -1200,6 +1232,9 @@ zink_draw(struct pipe_context *pctx,
          zink_rebind_all_images(ctx);
       }
    }
+
+   if (unlikely(screen->driver_workarounds.lazy_feedback_loop_usage) && !ctx->blitting)
+      update_lazy_feedback_loops(ctx);
 
    /* the buffers which come with the draw are synchronized here: this can end the renderpass */
    unsigned index_offset = 0;
@@ -1357,6 +1392,9 @@ zink_draw_mesh_tasks(struct pipe_context *pctx, const struct pipe_grid_info *inf
       ctx->image_rebind_counter = screen->image_rebind_counter;
       zink_rebind_all_images(ctx);
    }
+
+   if (unlikely(screen->driver_workarounds.lazy_feedback_loop_usage) && !ctx->blitting)
+      update_lazy_feedback_loops(ctx);
 
    if (info->indirect) {
       check_buffer_barrier(ctx, info->indirect,

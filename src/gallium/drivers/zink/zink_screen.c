@@ -3477,6 +3477,31 @@ init_driver_workarounds(struct zink_screen *screen)
    if (zink_debug & ZINK_DEBUG_NOGENERAL)
       screen->driver_workarounds.general_layout = false;
 
+   /* Borealis doesn't compress colour images with feedback-loop usage on GPUs
+    * where the host image copy query reports a different layout with it: add
+    * that usage only to colour images which are read while they are written
+    */
+   if (zink_driverid(screen) == VK_DRIVER_ID_AURORA_BOREALIS && screen->driver_workarounds.general_layout &&
+       screen->info.have_EXT_attachment_feedback_loop_layout) {
+      VkHostImageCopyDevicePerformanceQueryEXT hic[2] = {
+         {.sType = VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY_EXT},
+         {.sType = VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY_EXT},
+      };
+      for (unsigned i = 0; i < 2; i++) {
+         VkImageFormatProperties2 props = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &hic[i]};
+         VkPhysicalDeviceImageFormatInfo2 info = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .type = VK_IMAGE_TYPE_2D,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
+                     (i ? VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0),
+         };
+         VKSCR(GetPhysicalDeviceImageFormatProperties2)(screen->pdev, &info, &props);
+      }
+      screen->driver_workarounds.lazy_feedback_loop_usage = !hic[0].identicalMemoryLayout && hic[1].identicalMemoryLayout;
+   }
+
    screen->driver_workarounds.max_batch_rps = UINT32_MAX;
    switch (zink_driverid(screen)) {
    case VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA:
