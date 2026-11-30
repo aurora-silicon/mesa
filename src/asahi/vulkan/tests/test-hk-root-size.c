@@ -533,7 +533,7 @@ int main(void)
          const bool expected = c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
                                c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
                                c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
-                               c == AGX_CHIP_G17S || c == AGX_CHIP_G17C;
+                               c == AGX_CHIP_G17S || c == AGX_CHIP_G17C || c == AGX_CHIP_G17D;
          assert(agx_chip_has_cap(c, AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS) ==
                 expected);
       }

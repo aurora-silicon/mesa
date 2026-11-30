@@ -4133,7 +4133,7 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
    }
 
    const bool hw_txf_bounds =
-      agx_chip_hw_texel_fetch_bounds(dev->dev.chip) &&
+      agx_chip_has_cap(dev->dev.chip, AGX_CAP_HW_TXF_BOUNDS) &&
       rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
    const bool native_robust_images =
       agx_chip_explicit_robust_image_bounds(dev->dev.chip) &&
