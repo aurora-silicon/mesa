@@ -259,13 +259,6 @@ zink_kopper_deinit_displaytarget(struct zink_screen *screen, struct kopper_displ
 {
    if (!cdt->surface)
       return;
-   simple_mtx_lock(&screen->dt_lock);
-   struct hash_entry *he = find_dt_entry(screen, cdt);
-   assert(he);
-   /* this deinits the registered entry, which should always be the "right" entry */
-   cdt = he->data;
-   _mesa_hash_table_remove(&screen->dts, he);
-   simple_mtx_unlock(&screen->dt_lock);
    struct kopper_swapchain *cswap = cdt->swapchain;
    cdt->swapchain = NULL;
    destroy_swapchain(screen, cswap);
@@ -288,9 +281,8 @@ kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *
    simple_mtx_init(&cswap->lock, mtx_plain);
 
    bool has_alpha = cdt->info.has_alpha && (cdt->caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR);
-   if (cdt->swapchain) {
+   if (cdt->swapchain && cdt->swapchain->scci.surface == cdt->surface) {
       cswap->scci = cdt->swapchain->scci;
-      cswap->scci.oldSwapchain = cdt->swapchain->swapchain;
    } else {
       cswap->scci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
       cswap->scci.pNext = NULL;
@@ -318,6 +310,8 @@ kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *
                                    : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
       cswap->scci.clipped = VK_TRUE;
    }
+   if (cdt->swapchain)
+      cswap->scci.oldSwapchain = cdt->swapchain->swapchain;
    cswap->scci.presentMode = cdt->present_mode;
    cswap->scci.minImageCount = cdt->caps.minImageCount;
    cswap->scci.preTransform = cdt->caps.currentTransform;
@@ -449,7 +443,7 @@ zink_kopper_displaytarget_create(struct zink_screen *screen, unsigned tex_usage,
                                  unsigned height, unsigned alignment,
                                  const void *loader_private, unsigned *stride)
 {
-   struct kopper_displaytarget *cdt;
+   struct kopper_displaytarget *cdt, *old = NULL;
    const struct kopper_loader_info *info = loader_private;
 
    {
@@ -472,14 +466,24 @@ zink_kopper_displaytarget_create(struct zink_screen *screen, unsigned tex_usage,
          }
       } else {
          he = find_dt_entry(screen, &k);
+         /* A new wl_surface can be allocated at a destroyed one's address, so
+          * another drawable gets its own surface and retires this swapchain.
+          */
+         if (he && k.type == KOPPER_WAYLAND &&
+             ((struct kopper_displaytarget *)he->data)->info.drawable_id != info->drawable_id) {
+            old = he->data;
+            p_atomic_inc(&old->refcount);
+            he = NULL;
+         }
       }
-      simple_mtx_unlock(&screen->dt_lock);
       if (he) {
          cdt = he->data;
          p_atomic_inc(&cdt->refcount);
          *stride = cdt->stride;
-         return cdt;
       }
+      simple_mtx_unlock(&screen->dt_lock);
+      if (he)
+         return cdt;
    }
 
    cdt = CALLOC_STRUCT(kopper_displaytarget);
@@ -511,7 +515,14 @@ zink_kopper_displaytarget_create(struct zink_screen *screen, unsigned tex_usage,
    if (!cdt->surface)
       goto out;
 
-   if (update_swapchain(screen, cdt, width, height) != VK_SUCCESS)
+   if (old)
+      cdt->swapchain = old->swapchain;
+   VkResult ret = update_swapchain(screen, cdt, width, height);
+   /* the old swapchain stays with its display target */
+   cdt->old_swapchain = NULL;
+   if (old)
+      zink_kopper_displaytarget_destroy(screen, old);
+   if (ret != VK_SUCCESS)
       goto out;
 
    simple_mtx_lock(&screen->dt_lock);
@@ -564,7 +575,14 @@ out:
 void
 zink_kopper_displaytarget_destroy(struct zink_screen *screen, struct kopper_displaytarget *cdt)
 {
-   if (!p_atomic_dec_zero(&cdt->refcount))
+   /* drop the cache entry with the last reference, so a lookup can't revive it */
+   simple_mtx_lock(&screen->dt_lock);
+   bool last = p_atomic_dec_zero(&cdt->refcount);
+   struct hash_entry *he = last && cdt->surface ? find_dt_entry(screen, cdt) : NULL;
+   if (he && he->data == cdt)
+      _mesa_hash_table_remove(&screen->dts, he);
+   simple_mtx_unlock(&screen->dt_lock);
+   if (!last)
       return;
    zink_kopper_deinit_displaytarget(screen, cdt);
    FREE(cdt);
