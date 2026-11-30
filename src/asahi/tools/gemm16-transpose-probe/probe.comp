@@ -1,0 +1,45 @@
+#version 450
+/* D = A * B for one 16x16x16 f16 cooperative matrix product with an f32
+ * result. A is row-major. B is row-major (B_COL_MAJOR 0) or column-major
+ * (B_COL_MAJOR 1), read from the storage buffer (B_SHARED 0) or from shared
+ * memory it is first copied to (B_SHARED 1). D is stored row-major.
+ */
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA { float16_t a[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { float16_t b[]; };
+layout(set = 0, binding = 2) writeonly buffer BufD { float d[]; };
+
+#if B_SHARED
+shared float16_t sb[256];
+#endif
+
+#if B_COL_MAJOR
+#define B_LAYOUT gl_CooperativeMatrixLayoutColumnMajor
+#else
+#define B_LAYOUT gl_CooperativeMatrixLayoutRowMajor
+#endif
+
+void main()
+{
+   coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+   coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mc =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+   coopMatLoad(ma, a, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+#if B_SHARED
+   for (uint i = gl_LocalInvocationIndex; i < 256; i += 32)
+      sb[i] = b[i];
+   barrier();
+   coopMatLoad(mb, sb, 0, 16, B_LAYOUT);
+#else
+   coopMatLoad(mb, b, 0, 16, B_LAYOUT);
+#endif
+   mc = coopMatMulAdd(ma, mb, mc);
+   coopMatStore(mc, d, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+}
