@@ -67,6 +67,7 @@ static const struct debug_named_value agx_debug_options[] = {
    {"gemm16ta",  AGX_DBG_GEMM16_TA, "Probe: set transpose_a on every 16x16 GEMM"},
    {"gemm16tb",  AGX_DBG_GEMM16_TB, "Probe: set transpose_b on every 16x16 GEMM"},
    {"cmatbt",    AGX_DBG_CMAT_BT,   "Probe: transposed 16x16 B operand layout with transpose_b"},
+   {"cmatk",     AGX_DBG_CMAT_K,    "Probe: relabel K alike in 16x16 A and B operands for contiguous loads"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

@@ -40,6 +40,10 @@ enum agx_compiler_dbg {
    AGX_DBG_GEMM16_TA   = BITFIELD_BIT(16),
    AGX_DBG_GEMM16_TB   = BITFIELD_BIT(17),
    AGX_DBG_CMAT_BT     = BITFIELD_BIT(18),
+   /* Probe: relabel K alike in the 16x16 16-bit A and B operands of
+    * cooperative matrices where nothing but the products can tell K order,
+    * so each lane's four K are consecutive in memory. */
+   AGX_DBG_CMAT_K      = BITFIELD_BIT(19),
 };
 /* clang-format on */
 
