@@ -5762,32 +5762,37 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
    if (!nir || reader.overrun || (m5 && !agx_fs_exports_uniform(nir)))
       goto out;
 
-   /* EXPERIMENT (not for merge): M5FILL_EXP bit 512/1024 replaces each 4x32
-    * constant load by the bytes of its address's low/high word, as unorm. */
+   /* EXPERIMENT (not for merge): M5FILL_EXP bit 512/1024/2048 replaces each
+    * 4x32 global constant load by four nibbles of its address (512: bits
+    * 0-15, 1024: bits 16-31, 2048: bits 32-47), each as nibble * 4 / 255. */
    {
       const char *e = getenv("M5FILL_EXP");
       const int x = e ? atoi(e) : 0;
-      if (x & (512 | 1024)) {
+      if (x & (512 | 1024 | 2048)) {
          nir_function_impl *impl = nir_shader_get_entrypoint(nir);
          nir_foreach_block(block, impl) {
             nir_foreach_instr_safe(instr, block) {
                if (instr->type != nir_instr_type_intrinsic)
                   continue;
                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-               if (intr->intrinsic != nir_intrinsic_load_constant_agx ||
+               if ((intr->intrinsic != nir_intrinsic_load_global_constant &&
+                    intr->intrinsic != nir_intrinsic_load_global &&
+                    intr->intrinsic != nir_intrinsic_load_constant_agx) ||
                    intr->def.num_components != 4 || intr->def.bit_size != 32 ||
                    intr->src[0].ssa->bit_size != 64)
                   continue;
                nir_builder pb = nir_builder_at(nir_after_instr(instr));
                nir_def *addr = intr->src[0].ssa;
-               nir_def *w = (x & 1024) ? nir_unpack_64_2x32_split_y(&pb, addr)
+               nir_def *w = (x & 2048) ? nir_unpack_64_2x32_split_y(&pb, addr)
                                        : nir_unpack_64_2x32_split_x(&pb, addr);
+               const unsigned first = (x & 1024) ? 16 : 0;
                nir_def *c[4];
                for (unsigned i = 0; i < 4; ++i)
-                  c[i] = nir_fmul_imm(&pb, nir_u2f32(&pb, nir_ubfe_imm(&pb, w, 8 * i, 8)),
-                                      1.0 / 255.0);
+                  c[i] = nir_fmul_imm(&pb, nir_u2f32(&pb, nir_ubfe_imm(&pb, w, first + 4 * i, 4)),
+                                      4.0 / 255.0);
                nir_def *v = nir_vec(&pb, c, 4);
                nir_def_rewrite_uses_after(&intr->def, v);
+               fprintf(stderr, "M5FILL_PROBE applied x=%d\n", x);
             }
          }
          NIR_PASS(_, nir, nir_opt_dce);
