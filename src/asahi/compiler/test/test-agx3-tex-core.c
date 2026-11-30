@@ -2269,6 +2269,59 @@ test_fetch_lod(void)
    CHECK(!agx3_tex_stage_typed_lod(AGX_ISA_ENCODING_AGX3B, 4, 2, 0, false,
                                    true, (enum agx3_tex_level_kind)4, b,
                                    &len));
+
+   /* Relocatable 8-half banks 0..248 on AGX3B carry bank + 6 in f5 for both
+    * scalar typed LOD and combined array layer + LOD staging. */
+   uint64_t f0[AGX3_MAX_FIELDS], fb[AGX3_MAX_FIELDS];
+   CHECK(agx3_decode(&agx3b_table, float_level, sizeof(float_level),
+                     AGX3_MN_pack_smpir, f0) >= 0);
+   CHECK(f0[5] == 6);
+   static const uint16_t banks[] = {0, 8, 16, 64, 248};
+   for (unsigned i = 0; i < sizeof(banks) / sizeof(banks[0]); ++i) {
+      CHECK(agx3_tex_stage_typed_lod_at(AGX_ISA_ENCODING_AGX3B, banks[i], 6, 1,
+                                        0, false, true, AGX3_TEX_LEVEL_FLOAT,
+                                        b, &len));
+      CHECK(len == 12 &&
+            agx3_decode(&agx3b_table, b, len, AGX3_MN_pack_smpir, fb) >= 0);
+      CHECK(fb[5] == banks[i] + 6);
+      fb[5] = f0[5];
+      CHECK(memcmp(fb, f0, sizeof(f0)) == 0);
+
+      CHECK(agx3_tex_stage_array_lod_at(AGX_ISA_ENCODING_AGX3B, banks[i], 8, 9,
+                                        1, 0, false, true, false, true, b,
+                                        &len));
+      CHECK(len == 12 &&
+            agx3_decode(&agx3b_table, b, len, AGX3_MN_pack_smpir, fb) >= 0);
+      CHECK(fb[5] == banks[i] + 6);
+   }
+   CHECK(!agx3_tex_stage_typed_lod_at(AGX_ISA_ENCODING_AGX3B, 4, 6, 1, 0, false,
+                                      true, AGX3_TEX_LEVEL_FLOAT, b, &len));
+   CHECK(!agx3_tex_stage_typed_lod_at(AGX_ISA_ENCODING_AGX3B, 256, 6, 1, 0,
+                                      false, true, AGX3_TEX_LEVEL_FLOAT, b,
+                                      &len));
+   CHECK(!agx3_tex_stage_array_lod_at(AGX_ISA_ENCODING_AGX3B, 4, 8, 9, 1, 0,
+                                      false, true, false, true, b, &len));
+   CHECK(!agx3_tex_stage_array_lod_at(AGX_ISA_ENCODING_AGX3B, 256, 8, 9, 1, 0,
+                                      false, true, false, true, b, &len));
+
+   /* Long ep4 escalation for register-LOD / register-bias samples past bank 60. */
+   for (unsigned m = 0; m < 2; ++m) {
+      struct agx3_tex_sample_desc sd = {
+         .dest = 8,
+         .coord = 64,
+         .width = AGX3_TEX_W32,
+         .mask = 15,
+         .lod = m ? AGX3_TEX_LOD_BIAS_REGISTER : AGX3_TEX_LOD_REGISTER,
+         .slot = 1,
+         .wait_mask = 1,
+         .final = true,
+         .sample_abi = AGX3_TEX_SAMPLE_ABI_DRIVER,
+      };
+      CHECK(agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3B, &sd, b, &len));
+      CHECK(len == 20 &&
+            agx3_decode(&agx3b_table, b, len, AGX3_MN_smp, fb) >= 0);
+      CHECK(fb[19] == 64);
+   }
    return 0;
 }
 
@@ -2732,6 +2785,76 @@ test_multisample_sample_stage(void)
                                    false, true, bytes, &len));
    CHECK(!agx3_tex_stage_ms_sample(AGX_ISA_ENCODING_AGX3B, 4, 0,
                                    true, true, bytes, &len));
+
+   /* AGX3B relocatable 2D_MS and 2D_MS_ARRAY sample publishers encode bank + 4
+    * in f5 and scoreboard slot 1..6 in f12, matching the fixed bank-0 slot-1
+    * witnesses at bank == 0, slot == 1. */
+   {
+      uint8_t base_ms[AGX3_TEX_MAX_LENGTH], reloc_ms[AGX3_TEX_MAX_LENGTH];
+      uint8_t base_len = 0, reloc_len = 0;
+      CHECK(agx3_tex_stage_ms_sample(AGX_ISA_ENCODING_AGX3B, 2, 0,
+                                     false, true, base_ms, &base_len));
+      CHECK(agx3_tex_stage_ms_sample_at(AGX_ISA_ENCODING_AGX3B, 0, 2, 1, 0,
+                                        false, true, reloc_ms, &reloc_len));
+      CHECK(reloc_len == base_len && !memcmp(reloc_ms, base_ms, base_len));
+
+      for (uint16_t bank = 8; bank <= 56; bank += 8) {
+         const uint8_t slot = (uint8_t)(((bank / 8) % 6) + 1);
+         CHECK(agx3_tex_stage_ms_sample_at(AGX_ISA_ENCODING_AGX3B, bank, 2,
+                                           slot, 0, false, true, reloc_ms,
+                                           &reloc_len));
+         CHECK(reloc_len == base_len && memcmp(reloc_ms, base_ms, base_len) != 0);
+         struct agx3_tex_fetch_desc ms = {
+            .dest = 8, .coord = bank, .width = AGX3_TEX_W32, .mask = 15,
+            .slot = slot, .wait_mask = (uint16_t)(1u << (slot - 1)),
+            .coord_kill = true, .final = true, .multisample = true,
+            .staged_sample = true, .sampler_value = 1,
+         };
+         uint8_t msb[AGX3_TEX_MAX_LENGTH], mslen = 0;
+         CHECK(agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3B, &ms, msb, &mslen));
+      }
+      CHECK(!agx3_tex_stage_ms_sample_at(AGX_ISA_ENCODING_AGX3B, 4, 2, 1, 0,
+                                         false, true, reloc_ms, &reloc_len));
+      CHECK(!agx3_tex_stage_ms_sample_at(AGX_ISA_ENCODING_AGX3B, 64, 2, 1, 0,
+                                         false, true, reloc_ms, &reloc_len));
+      CHECK(!agx3_tex_stage_ms_sample_at(AGX_ISA_ENCODING_AGX3B, 8, 2, 7, 0,
+                                         false, true, reloc_ms, &reloc_len));
+      CHECK(!agx3_tex_stage_ms_sample_at(AGX_ISA_ENCODING_AGX3B, 8, 2, 1, 0x40,
+                                         false, true, reloc_ms, &reloc_len));
+
+      uint8_t base_arr[AGX3_TEX_MAX_LENGTH], reloc_arr[AGX3_TEX_MAX_LENGTH];
+      uint8_t arr_base_len = 0, arr_reloc_len = 0;
+      CHECK(agx3_tex_stage_ms_array_sample(AGX_ISA_ENCODING_AGX3B, 20, 22,
+                                           false, true, base_arr, &arr_base_len));
+      CHECK(agx3_tex_stage_ms_array_sample_at(AGX_ISA_ENCODING_AGX3B, 0, 20, 22,
+                                              1, false, true, reloc_arr,
+                                              &arr_reloc_len));
+      CHECK(arr_reloc_len == arr_base_len &&
+            !memcmp(reloc_arr, base_arr, arr_base_len));
+
+      for (uint16_t bank = 8; bank <= 24; bank += 8) {
+         const uint8_t slot = (uint8_t)((bank / 8) + 1);
+         CHECK(agx3_tex_stage_ms_array_sample_at(AGX_ISA_ENCODING_AGX3B, bank,
+                                                 20, 22, slot, false, true,
+                                                 reloc_arr, &arr_reloc_len));
+         CHECK(arr_reloc_len == arr_base_len &&
+               memcmp(reloc_arr, base_arr, arr_base_len) != 0);
+         struct agx3_tex_fetch_desc ms = {
+            .dest = 8, .coord = bank, .width = AGX3_TEX_W32, .mask = 15,
+            .slot = slot, .wait_mask = (uint16_t)(1u << (slot - 1)),
+            .coord_kill = true, .final = true, .array = true,
+            .multisample = true, .staged_sample = true, .sampler_value = 1,
+         };
+         uint8_t msb[AGX3_TEX_MAX_LENGTH], mslen = 0;
+         CHECK(agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3B, &ms, msb, &mslen));
+      }
+      CHECK(!agx3_tex_stage_ms_array_sample_at(AGX_ISA_ENCODING_AGX3B, 32, 20,
+                                               22, 1, false, true, reloc_arr,
+                                               &arr_reloc_len));
+      CHECK(!agx3_tex_stage_ms_array_sample_at(AGX_ISA_ENCODING_AGX3B, 8, 20,
+                                               22, 7, false, true, reloc_arr,
+                                               &arr_reloc_len));
+   }
    return 0;
 }
 
