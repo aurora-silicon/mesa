@@ -277,3 +277,60 @@ TEST(G15GStalls, TriangleSnapshotKeepsMark0And1)
    agx3_rt_gen1_triangle_set_mark(0);
    agx3_rt_gen1_set_stall_mode(AGX_STALLS_OFF);
 }
+
+/* EXPERIMENT (RT-HVTRACE): HK_RT_TRI_MARK=3/4 sweeps. The sweep switch alone
+ * (no mark VA) and the =1/=2 bodies are unchanged; =3 and =4 generate, fit
+ * the slot in OFF and RULE modes, keep the =1 body after the sweep, and =4
+ * encodes at least the three SRs the body reads (7, 57, 58). */
+TEST(G15GStalls, TriangleSweepKeepsMark0To2)
+{
+   static uint64_t rows[AGX3_RT_GEN1_RUNTIME_MAP_ROWS][3];
+   ASSERT_TRUE(agx3_rt_gen1_runtime_code_map(rows));
+   static uint8_t a[0x10000], b[0x10000], w[0x10000];
+   size_t na, nb, nw;
+   const uint64_t va = UINT64_C(0x123456789000);
+   for (enum agx_stall_mode m : {AGX_STALLS_OFF, AGX_STALLS_RULE}) {
+      SCOPED_TRACE(m);
+      agx3_rt_gen1_set_stall_mode(m);
+      for (int mode = 0; mode < 3; ++mode) {
+         agx3_rt_gen1_triangle_set_mark(mode ? va : 0);
+         agx3_rt_gen1_triangle_set_snapshot(mode == 2);
+         agx3_rt_gen1_triangle_set_sweep(0);
+         ASSERT_TRUE(agx3_rt_gen1_triangle_body_generate(a, sizeof(a), &na));
+         agx3_rt_gen1_triangle_set_sweep(mode ? 0 : 3);
+         ASSERT_TRUE(agx3_rt_gen1_triangle_body_generate(b, sizeof(b), &nb));
+         ASSERT_EQ(na, nb);
+         EXPECT_EQ(memcmp(a, b, na), 0);
+      }
+      agx3_rt_gen1_triangle_set_snapshot(false);
+      agx3_rt_gen1_triangle_set_sweep(0);
+      agx3_rt_gen1_triangle_set_mark(va);
+      ASSERT_TRUE(agx3_rt_gen1_triangle_body_generate(a, sizeof(a), &na));
+      for (unsigned mode : {3u, 4u}) {
+         SCOPED_TRACE(mode);
+         agx3_rt_gen1_triangle_set_sweep(mode);
+         ASSERT_TRUE(agx3_rt_gen1_triangle_body_generate(w, sizeof(w), &nw));
+         EXPECT_LE(nw, rows[AGX3_RT_GEN1_TRIANGLE_SLOT * 3][1]);
+         ASSERT_GT(nw, na);
+         /* Same prefix, then the sweep, then exactly the =1 body. */
+         EXPECT_EQ(memcmp(w, a, 64), 0);
+         EXPECT_EQ(memcmp(w + (nw - na) + 64, a + 64, na - 64), 0);
+         if (mode == 4) {
+            for (unsigned sr : {7u, 57u, 58u}) {
+               const struct agx3_field_kv f[] = {{2, 4}, {9, 2}, {10, 1}, {12, 1},
+                                                 {21, sr}, {23, 7}, {24, 1}, {38, 1}};
+               uint8_t bytes[16], n;
+               ASSERT_TRUE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, AGX3_MN_rld, 0, f, 8,
+                                             NULL, 0, bytes, &n));
+               bool found = false;
+               for (size_t i = 64; i + n <= nw - na + 64 && !found; i += 2)
+                  found = !memcmp(w + i, bytes, n);
+               EXPECT_TRUE(found) << "sr " << sr;
+            }
+         }
+      }
+   }
+   agx3_rt_gen1_triangle_set_sweep(0);
+   agx3_rt_gen1_triangle_set_mark(0);
+   agx3_rt_gen1_set_stall_mode(AGX_STALLS_OFF);
+}

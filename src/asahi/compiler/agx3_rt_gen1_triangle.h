@@ -19,4 +19,13 @@ void agx3_rt_gen1_triangle_set_mark(uint64_t va);
 void agx3_rt_gen1_triangle_set_snapshot(bool on);
 /* Native op index, SCS byte immediate and value register of stscs record k. */
 bool agx3_rt_gen1_triangle_snapshot_store(unsigned k, unsigned *op, unsigned *imm, unsigned *data);
+/* EXPERIMENT (RT-HVTRACE, HK_RT_TRI_MARK=3 SCS sweep / 4 SR sweep): mode 3
+ * or 4 with a mark VA, else off. Byte offsets in the mark BO. */
+#define AGX3_RT_GEN1_TRI_SWEEP_SCS_A 0x1000u
+#define AGX3_RT_GEN1_TRI_SWEEP_SCS_A_BYTES 0x600u
+#define AGX3_RT_GEN1_TRI_SWEEP_SCS_B 0x1800u
+#define AGX3_RT_GEN1_TRI_SWEEP_SCS_B_BYTES 0x200u
+#define AGX3_RT_GEN1_TRI_SWEEP_SR 0x2000u
+#define AGX3_RT_GEN1_TRI_SWEEP_SRS 128u
+void agx3_rt_gen1_triangle_set_sweep(unsigned mode);
 void agx3_rt_gen1_triangle_constants(const uint8_t **data, size_t *length);

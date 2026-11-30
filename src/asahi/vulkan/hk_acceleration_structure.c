@@ -2155,6 +2155,7 @@ hk_cmd_fill_buffer_addr(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
 static const volatile uint32_t *hk_tri_mark_map;
 static uint64_t hk_tri_mark_va;
 static bool hk_tri_mark_snap;
+static unsigned hk_tri_mark_sweep;
 static void
 hk_tri_mark_report(void)
 {
@@ -2163,6 +2164,30 @@ hk_tri_mark_report(void)
       return;
    fprintf(stderr, "HK_RT_TRI_MARK: triangle program entries: %u exits: %u (va 0x%" PRIx64 ")\n",
            m[0], m[1], hk_tri_mark_va);
+   if (hk_tri_mark_sweep == 3) {
+      /* a5a5a5a5 = never written. Byte offset = SCS byte immediate. */
+      static const struct { const char *name; unsigned off, bytes; } r[] = {
+         {"scsA(op10 form)", AGX3_RT_GEN1_TRI_SWEEP_SCS_A, AGX3_RT_GEN1_TRI_SWEEP_SCS_A_BYTES},
+         {"scsB(op12 form)", AGX3_RT_GEN1_TRI_SWEEP_SCS_B, AGX3_RT_GEN1_TRI_SWEEP_SCS_B_BYTES},
+      };
+      for (unsigned k = 0; k < ARRAY_SIZE(r); ++k) {
+         for (unsigned o = 0; o < r[k].bytes; o += 32) {
+            fprintf(stderr, "HK_RT_TRI_SWEEP %s +0x%03x:", r[k].name, o);
+            for (unsigned i = 0; i < 8; ++i)
+               fprintf(stderr, " %08x", m[(r[k].off + o) / 4 + i]);
+            fprintf(stderr, "\n");
+         }
+      }
+   } else if (hk_tri_mark_sweep == 4) {
+      /* 16-bit SR values; a5a5 = never written (or not encodable). */
+      const volatile uint16_t *h = (const volatile uint16_t *)m;
+      for (unsigned sr = 0; sr < AGX3_RT_GEN1_TRI_SWEEP_SRS; sr += 16) {
+         fprintf(stderr, "HK_RT_TRI_SWEEP sr%03u:", sr);
+         for (unsigned i = 0; i < 16; ++i)
+            fprintf(stderr, " %04x", h[AGX3_RT_GEN1_TRI_SWEEP_SR / 2 + sr + i]);
+         fprintf(stderr, "\n");
+      }
+   }
    if (!hk_tri_mark_snap)
       return;
    /* HK_RT_TRI_MARK=2: a5a5a5a5 = never written. Every invocation writes the
@@ -2205,6 +2230,7 @@ hk_gen1_rq_finish(struct hk_device *dev)
       dev->gen1_rq_tri_mark = NULL;
       agx3_rt_gen1_triangle_set_mark(0);
       agx3_rt_gen1_triangle_set_snapshot(false);
+      agx3_rt_gen1_triangle_set_sweep(0);
    }
    agx_bo_unreference(&dev->dev, dev->gen1_rq_state);
    dev->gen1_rq_state = NULL;
@@ -2303,16 +2329,20 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
     * printed at device destroy). Off: no BO, byte-identical program. */
    agx3_rt_gen1_triangle_set_mark(0);
    agx3_rt_gen1_triangle_set_snapshot(false);
-   /* 1 = counters, 2 = counters + register snapshot. */
+   agx3_rt_gen1_triangle_set_sweep(0);
+   /* 1 = counters, 2 = counters + register snapshot, 3 = counters + SCS
+    * sweep, 4 = counters + special-register sweep (at body entry). */
    const int64_t tri_mark = debug_get_num_option("HK_RT_TRI_MARK", 0);
-   if (tri_mark == 1 || tri_mark == 2) {
+   if (tri_mark >= 1 && tri_mark <= 4) {
       dev->gen1_rq_tri_mark = agx_bo_create(&dev->dev, 0x4000, 0x4000, 0,
                                             "Gen1 triangle program marks");
       uint32_t *m = dev->gen1_rq_tri_mark ? agx_bo_map(dev->gen1_rq_tri_mark) : NULL;
       if (!m) goto fail;
       memset(m, 0, 0x4000);
-      if (tri_mark == 2)
+      if (tri_mark >= 2)
          memset(m + (AGX3_RT_GEN1_TRI_SNAP_ENTRY >> 2), 0xa5, 0x4000 - AGX3_RT_GEN1_TRI_SNAP_ENTRY);
+      agx3_rt_gen1_triangle_set_sweep(tri_mark >= 3 ? (unsigned)tri_mark : 0);
+      hk_tri_mark_sweep = tri_mark >= 3 ? (unsigned)tri_mark : 0;
       agx3_rt_gen1_triangle_set_mark(dev->gen1_rq_tri_mark->va->addr);
       agx3_rt_gen1_triangle_set_snapshot(tri_mark == 2);
       hk_tri_mark_snap = tri_mark == 2;
