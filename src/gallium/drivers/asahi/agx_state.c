@@ -9454,11 +9454,19 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
          .tile_size_px = batch->tilebuffer_layout.tile_size,
       },
    };
+   /* The constant program reads its uniform inputs from the thread-private
+    * frame the program imports them into (agx3_lower_cprog_inputs()), as a
+    * compute constant program does (cprog_frame in the CDM launch). */
+   const uint32_t cprog_frame_B =
+      fs_cprog ? ALIGN_POT(MAX2((uint32_t)pi->agx3_preamble_inputs.storage_bytes,
+                                pi->preamble_scratch_size), 16)
+               : 0;
    if (fs_cprog) {
       /* An absolute branch keeps the program's template independent of
        * where each draw's copy lands (agx_m5_graphics_program_cached()). */
       desc.scratch_size =
-         MAX2(linked->scratch_size, linked->agx3_spectpr_scratch_size);
+         MAX3(linked->scratch_size, linked->agx3_spectpr_scratch_size,
+              cprog_frame_B);
       desc.constant_program = (struct agx_ioto_constant_program){
          .code = (const uint8_t *)agx_bo_map(cs->bo) + pi->preamble_offset,
          .code_size = pi->preamble_size,
@@ -9561,7 +9569,8 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
          .legacy = {
             .stage = fragment,
             .primary_bytes =
-               MAX2(linked->scratch_size, linked->agx3_spectpr_scratch_size),
+               MAX3(linked->scratch_size, linked->agx3_spectpr_scratch_size,
+                    cprog_frame_B),
             .secondary_bytes = fragment ? 0 : staging_B * 2,
             .imageblock_bytes = fragment ? sample_bytes * samples : 0,
             .multisample_bytes = !fragment     ? 0
