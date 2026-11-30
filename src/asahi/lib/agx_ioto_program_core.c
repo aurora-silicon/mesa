@@ -1249,7 +1249,15 @@ agx_ioto_m5_resource_program_compose_classes(
     * those copies follow in the Ioto stream. Keep shader-state setup
     * before the first copy, but defer the helper until all uploads finish.
     */
-   const size_t before_copy = stage == AGX_IOTO_G17G_PROGRAM_COMPUTE
+   /* EXPERIMENT (not for merge): M5FILL_EXP bit 64 defers the profile
+    * helper past the copies for fragment programs too. */
+   const char *m5fill = getenv("M5FILL_EXP");
+   const bool helper_late =
+      stage == AGX_IOTO_G17G_PROGRAM_COMPUTE ||
+      (m5fill && (atoi(m5fill) & 64) &&
+       (stage == AGX_IOTO_G17G_PROGRAM_FRAGMENT ||
+        stage == AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT));
+   const size_t before_copy = helper_late
                                 ? AGX_IOTO_STATE_TAIL_TYPE0_SIZE : prefix_size;
    if (copy_offset)
       memcpy(staged, body, copy_offset);

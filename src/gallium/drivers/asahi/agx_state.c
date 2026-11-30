@@ -9480,6 +9480,22 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
       m5fill_exp = getenv("M5FILL_EXP") ? atoi(getenv("M5FILL_EXP")) : 0;
    if (fs_cprog && (m5fill_exp & 1))
       desc.nr_gprs = MAX2(desc.nr_gprs, pi->nr_preamble_gprs);
+   if (fs_cprog && (m5fill_exp & 16) && desc.cprog_inputs) {
+      /* Ranges holding constant program inputs first. */
+      struct agx3_ioto_uniform_range sorted[AGX3_G17P_GRAPHICS_MAX_RANGES];
+      size_t n = 0;
+      for (int pass = 0; pass < 2; ++pass) {
+         for (size_t i = 0; i < count; ++i) {
+            bool in = false;
+            for (unsigned h = ranges[i].start_halfs;
+                 h < ranges[i].start_halfs + ranges[i].size_halfs; ++h)
+               in |= !!(desc.cprog_inputs->halves[h / 64] & BITFIELD64_BIT(h % 64));
+            if (in == (pass == 0))
+               sorted[n++] = ranges[i];
+         }
+      }
+      memcpy(ranges, sorted, sizeof(ranges[0]) * count);
+   }
    if (fs_cprog && (m5fill_exp & 4))
       desc.constant_program.force_external = true;
    if (fs_cprog && (m5fill_exp & 8))

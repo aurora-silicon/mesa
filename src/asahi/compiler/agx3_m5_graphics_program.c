@@ -7,6 +7,7 @@
 #include "asahi/lib/agx_ioto_preshader_core.h"
 #include "util/macros.h"
 #include <string.h>
+#include <stdlib.h>
 
 bool
 agx3_g17g_graphics_program_bound(
@@ -229,9 +230,14 @@ g17g_graphics_program_generate(
       size_t first_copy;
       if (!agx_ioto_program_first_copy_offset(chip, body, body_size, &first_copy))
          return false;
+      const char *m5fill = getenv("M5FILL_EXP");
+      const bool helper_late =
+         stage == AGX_IOTO_G17G_PROGRAM_COMPUTE ||
+         (m5fill && (atoi(m5fill) & 64) &&
+          (stage == AGX_IOTO_G17G_PROGRAM_FRAGMENT ||
+           stage == AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT));
       const size_t prefix = AGX_IOTO_STATE_TAIL_TYPE0_SIZE +
-         (stage == AGX_IOTO_G17G_PROGRAM_COMPUTE ? 0 :
-          AGX_IOTO_G17S_MINIMAL_PROFILE_LOADER_SIZE);
+         (helper_late ? 0 : AGX_IOTO_G17S_MINIMAL_PROFILE_LOADER_SIZE);
       for (size_t i = 0; i < relocation_count; ++i) {
          struct agx_ioto_load_relocation *r = &template->relocations[i];
          if (compute_cprog) {
