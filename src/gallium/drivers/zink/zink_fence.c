@@ -97,22 +97,10 @@ fence_reference(struct pipe_screen *pscreen,
 }
 
 static bool
-tc_fence_finish(struct zink_context *ctx, struct zink_tc_fence *mfence, uint64_t *timeout_ns)
+tc_fence_finish(struct zink_tc_fence *mfence, uint64_t *timeout_ns)
 {
    if (!util_queue_fence_is_signalled(&mfence->ready)) {
       int64_t abs_timeout = os_time_get_absolute_timeout(*timeout_ns);
-      if (mfence->tc_token) {
-         /* Ensure that zink_flush will be called for
-          * this mfence, but only if we're in the API thread
-          * where the context is current.
-          *
-          * Note that the batch containing the flush may already
-          * be in flight in the driver thread, so the mfence
-          * may not be ready yet when this call returns.
-          */
-         threaded_context_flush(&ctx->base, mfence->tc_token, *timeout_ns == 0);
-      }
-
       /* this is a tc mfence, so we're just waiting on the queue mfence to complete
        * after being signaled by the real mfence
        */
@@ -174,7 +162,7 @@ zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct 
    }
 
    /* need to ensure the tc mfence has been flushed before we wait */
-   bool tc_finish = tc_fence_finish(ctx, mfence, &timeout_ns);
+   bool tc_finish = tc_fence_finish(mfence, &timeout_ns);
    /* the submit thread hasn't finished yet */
    if (!tc_finish)
       return false;
