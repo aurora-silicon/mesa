@@ -420,12 +420,22 @@ DRM_DRIVER_DESCRIPTOR_STUB(lima)
 
 #ifdef GALLIUM_ZINK
 #include "zink/zink_public.h"
+#ifdef GALLIUM_KMSRO
+#include "loader/loader.h"
+#include "kmsro/drm/kmsro_drm_public.h"
+#endif
 
 static struct pipe_screen *
 pipe_zink_create_screen(int fd, const struct pipe_screen_config *config)
 {
    struct pipe_screen *screen;
-   screen = zink_drm_create_screen(fd, config, NULL);
+#ifdef GALLIUM_KMSRO
+   /* a display-only node has no Vulkan device: render on its render node */
+   if (!loader_is_device_render_capable(fd))
+      screen = kmsro_drm_screen_create(fd, config, true);
+   else
+#endif
+      screen = zink_drm_create_screen(fd, config, NULL);
    return screen ? debug_screen_wrap(screen) : NULL;
 }
 
@@ -512,7 +522,7 @@ pipe_kmsro_create_screen(int fd, const struct pipe_screen_config *config)
 {
    struct pipe_screen *screen;
 
-   screen = kmsro_drm_screen_create(fd, config);
+   screen = kmsro_drm_screen_create(fd, config, false);
    return screen ? debug_screen_wrap(screen) : NULL;
 }
 const driOptionDescription kmsro_driconf[] = {

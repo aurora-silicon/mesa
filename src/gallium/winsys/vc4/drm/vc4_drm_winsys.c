@@ -53,7 +53,7 @@ vc4_drm_screen_create(int fd, const struct pipe_screen_config *config)
                                             NULL, vc4_screen_create);
 
 #ifdef GALLIUM_KMSRO
-   return kmsro_drm_screen_create(fd, config);
+   return kmsro_drm_screen_create(fd, config, false);
 #endif
 
    return NULL;
