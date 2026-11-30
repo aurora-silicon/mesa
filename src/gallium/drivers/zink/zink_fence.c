@@ -36,6 +36,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <vulkan/vulkan_win32.h>
+#else
+#include "util/libsync.h"
 #endif
 
 static void
@@ -51,6 +53,8 @@ destroy_fence(struct zink_screen *screen, struct zink_tc_fence *mfence)
    tc_unflushed_batch_token_reference(&mfence->tc_token, NULL);
    if (mfence->sem)
       VKSCR(DestroySemaphore)(screen->dev, mfence->sem, NULL);
+   if (mfence->sync_fd >= 0)
+      close(mfence->sync_fd);
    FREE(mfence);
 }
 
@@ -62,6 +66,7 @@ zink_create_tc_fence(void)
       return NULL;
    pipe_reference_init(&mfence->reference, 1);
    util_queue_fence_init(&mfence->ready);
+   mfence->sync_fd = -1;
    return mfence;
 }
 
@@ -178,6 +183,12 @@ zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct 
    /* the submit thread hasn't finished yet */
    if (!tc_finish)
       return false;
+#ifndef _WIN32
+   /* an imported sync file has no batch: wait on the sync file itself */
+   if (mfence->sync_fd >= 0)
+      return !sync_wait(mfence->sync_fd, timeout_ns >= INT_MAX * 1000000ull ? -1 :
+                                         DIV_ROUND_UP(timeout_ns, 1000000));
+#endif
    /* this was an invalid flush, just return completed */
    if (!mfence->fence)
       return true;
@@ -378,6 +389,8 @@ zink_create_fence_fd(struct pipe_context *pctx, struct pipe_fence_handle **pfenc
       goto fail_sem_import;
    }
 
+   if (type == PIPE_FD_TYPE_NATIVE_SYNC)
+      mfence->sync_fd = os_dupfd_cloexec(fd);
    *pfence = (struct pipe_fence_handle *)mfence;
    return;
 
