@@ -697,7 +697,8 @@ get_image_usage_for_feats(struct zink_screen *screen, VkFormatFeatureFlags2 feat
          usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
          if ((bind & (PIPE_BIND_LINEAR | PIPE_BIND_SHARED)) != (PIPE_BIND_LINEAR | PIPE_BIND_SHARED))
             usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
-         if (screen->info.have_EXT_attachment_feedback_loop_layout)
+         if (screen->info.have_EXT_attachment_feedback_loop_layout &&
+             (!screen->driver_workarounds.lazy_feedback_loop_usage || (bind & PIPE_BIND_CONST_BW)))
             usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
       } else {
          /* trust that gallium isn't going to give us anything wild */
@@ -2019,6 +2020,16 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
    VkImageFormatListCreateInfo format_list;
    struct zink_video_profile_info vid_profile = { 0 };
    const void *pnext = NULL;
+   /* only images zink can recreate start without feedback-loop usage */
+   struct pipe_resource lazy_templ;
+   if (screen->driver_workarounds.lazy_feedback_loop_usage &&
+       (alloc_info->whandle || alloc_info->user_mem || modifiers_count || (templ->flags & PIPE_RESOURCE_FLAG_SPARSE) ||
+        (templ->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_LINEAR |
+                        PIPE_BIND_PROTECTED | ZINK_BIND_DMABUF)))) {
+      lazy_templ = *templ;
+      lazy_templ.bind |= PIPE_BIND_CONST_BW;
+      templ = &lazy_templ;
+   }
    enum pipe_format srgb = setup_format_list(screen, templ, alloc_info, formats, &format_list, &ici);
    if (!init_ici(screen, &ici, templ, templ->bind, ici_modifier_count))
       return roc_fail_and_free_object;
@@ -4037,6 +4048,19 @@ bool
 zink_resource_object_init_mutable(struct zink_context *ctx, struct zink_resource *res)
 {
    return resource_object_add_bind(ctx, res, ZINK_BIND_MUTABLE);
+}
+
+/* lazy_feedback_loop_usage: recreate a colour image with feedback-loop usage
+ * (PIPE_BIND_CONST_BW) before it is read while it is written
+ */
+bool
+zink_resource_object_init_feedback_loop(struct zink_context *ctx, struct zink_resource *res)
+{
+   if (!zink_screen(ctx->base.screen)->driver_workarounds.lazy_feedback_loop_usage || res->obj->is_buffer ||
+       res->obj->dt || !(res->aspect & VK_IMAGE_ASPECT_COLOR_BIT) || (res->base.b.bind & PIPE_BIND_CONST_BW) ||
+       (res->obj->vkusage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT))
+      return false;
+   return resource_object_add_bind(ctx, res, PIPE_BIND_CONST_BW | (~res->base.b.bind & PIPE_BIND_RENDER_TARGET));
 }
 
 VkDeviceAddress

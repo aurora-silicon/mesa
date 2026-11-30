@@ -2453,7 +2453,9 @@ bindless_feedback_loop(const struct zink_context *ctx, const struct zink_resourc
    if (!res->bindless[0] || res->sampler_bind_count[0] || res->image_bind_count[0])
       return false;
    const struct zink_screen *screen = zink_screen(ctx->base.screen);
-   if (!screen->driver_workarounds.general_layout || !screen->info.have_EXT_attachment_feedback_loop_layout)
+   if (!screen->driver_workarounds.general_layout || !screen->info.have_EXT_attachment_feedback_loop_layout ||
+       (screen->driver_workarounds.lazy_feedback_loop_usage &&
+        !(res->obj->vkusage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)))
       return false;
    /* a zsbuf without writes can only be read */
    return idx < PIPE_MAX_COLOR_BUFS || zink_is_zsbuf_write(ctx);
@@ -5716,6 +5718,9 @@ zink_resource_copy_region(struct pipe_context *pctx,
    struct zink_resource *dst = zink_resource(pdst);
    struct zink_resource *src = zink_resource(psrc);
    struct zink_context *ctx = zink_context(pctx);
+   /* a copy within one level reads the image it writes */
+   if (psrc == pdst && src_level == dst_level)
+      zink_resource_object_init_feedback_loop(ctx, dst);
    if (src->unflushed_transient)
       src = src->transient;
    if (dst->unflushed_transient && src != dst->transient)

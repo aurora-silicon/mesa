@@ -1728,6 +1728,7 @@ struct zink_screen {
       bool disable_optimized_compile;
       bool always_feedback_loop;
       bool always_feedback_loop_zs;
+      bool lazy_feedback_loop_usage;
       bool track_renderpasses;
       bool no_linestipple;
       bool no_linesmooth;
