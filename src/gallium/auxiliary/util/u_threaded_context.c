@@ -818,7 +818,8 @@ _tc_sync(struct threaded_context *tc, UNUSED const char *info, UNUSED const char
    if (tc->options.parse_renderpass_info) {
       int renderpass_info_idx = next->renderpass_info_idx;
       /* don't reset if fb state is unflushed */
-      bool fb_has_work = TC_RENDERPASS_INFO_HAS_WORK(tc->renderpass_info_recording->data32[0]);
+      bool fb_has_work = TC_RENDERPASS_INFO_HAS_WORK(tc->renderpass_info_recording->data32[0]) &&
+                         !tc->renderpass_info_recording->ended;
       if (renderpass_info_idx > 0) {
          uint32_t fb_info = tc->renderpass_info_recording->data32[0];
          next->renderpass_info_idx = -1;
@@ -827,6 +828,8 @@ _tc_sync(struct threaded_context *tc, UNUSED const char *info, UNUSED const char
             tc->renderpass_info_recording->data32[0] = fb_info;
       } else if (!fb_has_work) {
          tc->renderpass_info_recording->data32[0] = 0;
+         for (unsigned i = 0; i < ARRAY_SIZE(tc->renderpass_info_recording->resolve); i++)
+            pipe_resource_reference(&tc->renderpass_info_recording->resolve[i], NULL);
       }
       tc->renderpass_info_recording->ended = false;
       tc_batch_rp_info(tc->renderpass_info_recording)->end_call = NULL;
