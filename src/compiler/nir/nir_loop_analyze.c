@@ -1475,6 +1475,21 @@ gather_unroll_heuristic_info(loop_info_state *state, const nir_shader_compiler_o
       nir_foreach_instr(instr, block) {
          gather_constant_fold_info(state, instr);
          state->loop->info->instr_cost += instr_cost(state, instr, options);
+
+         /* Constant initializers of local double arrays: unroll them with the
+          * soft fp64 budget so constant propagation reaches their consumers.
+          */
+         if ((options->lower_doubles_options & nir_lower_fp64_full_software) &&
+             instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_deref) {
+            nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+            nir_deref_instr *deref = nir_src_as_deref(store->src[0]);
+            if (nir_src_is_const(store->src[1]) &&
+                nir_deref_mode_must_be(deref, nir_var_function_temp) &&
+                glsl_contains_double(deref->type) &&
+                find_array_access_via_induction(state, deref, NULL))
+               state->loop->info->has_soft_fp64 = true;
+         }
       }
 
       nir_if *nif = nir_block_get_following_if(block);
