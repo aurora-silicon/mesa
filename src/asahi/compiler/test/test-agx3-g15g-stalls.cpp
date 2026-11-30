@@ -14,6 +14,7 @@ extern "C" {
 #include "agx3_rt_gen1_stall.h"
 #include "agx3_binder.h"
 #include "agx3_atomic_core.h"
+#include "agx3_mem_core.h"
 #include <gtest/gtest.h>
 #include <stdlib.h>
 #include <string.h>
@@ -212,5 +213,67 @@ TEST(G15GStalls, TriangleMarkOnlyAddsEntryAndExit)
          EXPECT_EQ(memcmp(got, want.data(), mk), 0) << "marker " << k;
       }
    }
+   agx3_rt_gen1_set_stall_mode(AGX_STALLS_OFF);
+}
+
+/* EXPERIMENT (RT-HVTRACE): HK_RT_TRI_MARK=2 snapshot. =0 and =1 bodies are
+ * unchanged by the snapshot switch; =2 generates, fits the slot, starts with
+ * the entry dump (ldimm h40/h42 = va + 0x100, 13 stdev of h0..h99) and then
+ * the =1 entry marker. */
+TEST(G15GStalls, TriangleSnapshotKeepsMark0And1)
+{
+   static uint64_t rows[AGX3_RT_GEN1_RUNTIME_MAP_ROWS][3];
+   ASSERT_TRUE(agx3_rt_gen1_runtime_code_map(rows));
+   static uint8_t a[0x10000], b[0x10000], snap[0x10000];
+   size_t na, nb, ns;
+   const uint64_t va = UINT64_C(0x123456789000);
+   for (enum agx_stall_mode m : {AGX_STALLS_OFF, AGX_STALLS_RULE}) {
+      SCOPED_TRACE(m);
+      agx3_rt_gen1_set_stall_mode(m);
+      for (uint64_t mark : {UINT64_C(0), va}) {
+         agx3_rt_gen1_triangle_set_mark(mark);
+         agx3_rt_gen1_triangle_set_snapshot(false);
+         ASSERT_TRUE(agx3_rt_gen1_triangle_body_generate(a, sizeof(a), &na));
+         /* The switch alone does nothing without a mark VA. */
+         agx3_rt_gen1_triangle_set_snapshot(!mark);
+         ASSERT_TRUE(agx3_rt_gen1_triangle_body_generate(b, sizeof(b), &nb));
+         ASSERT_EQ(na, nb);
+         EXPECT_EQ(memcmp(a, b, na), 0);
+      }
+      agx3_rt_gen1_triangle_set_mark(va);
+      agx3_rt_gen1_triangle_set_snapshot(true);
+      ASSERT_TRUE(agx3_rt_gen1_triangle_body_generate(snap, sizeof(snap), &ns));
+      EXPECT_GT(ns, nb);
+      EXPECT_LE(ns, rows[AGX3_RT_GEN1_TRIANGLE_SLOT * 3][1]);
+      std::vector<uint8_t> want(snap, snap + 64);
+      const uint32_t imm[2][2] = {{40, (uint32_t)(va + AGX3_RT_GEN1_TRI_SNAP_ENTRY)},
+                                  {42, (uint32_t)((va + AGX3_RT_GEN1_TRI_SNAP_ENTRY) >> 32)}};
+      for (auto &i : imm) {
+         struct agx3_encoded_ldimm e;
+         ASSERT_TRUE(agx3_pack_ldimm_u32(AGX_ISA_ENCODING_AGX3B, i[0], i[1], &e));
+         want.insert(want.end(), e.bytes, e.bytes + e.length);
+      }
+      for (unsigned k = 0; k < 13; ++k) {
+         struct agx3_mem_desc d = {};
+         d.data = 8 * k;
+         d.width = AGX3_MEM_W32;
+         d.mask = k < 12 ? 15 : 3;
+         d.base = 40;
+         d.idx_kind = AGX3_MEM_IDX_IMM;
+         d.byte_off = 16 * k;
+         uint8_t sb[AGX3_MEM_MAX_LENGTH], sn;
+         ASSERT_TRUE(agx3_mem_encode_store(AGX_ISA_ENCODING_AGX3B, &d, sb, &sn));
+         want.insert(want.end(), sb, sb + sn);
+      }
+      ASSERT_LE(want.size(), ns);
+      EXPECT_EQ(memcmp(snap, want.data(), want.size()), 0);
+      /* ... followed by the =1 entry marker, the =1 body's first bytes. */
+      EXPECT_EQ(memcmp(snap + want.size(), b + 64, 38), 0);
+      unsigned op, immv, data;
+      EXPECT_TRUE(agx3_rt_gen1_triangle_snapshot_store(0, &op, &immv, &data));
+      EXPECT_FALSE(agx3_rt_gen1_triangle_snapshot_store(AGX3_RT_GEN1_TRI_SNAP_STORES, &op, &immv, &data));
+   }
+   agx3_rt_gen1_triangle_set_snapshot(false);
+   agx3_rt_gen1_triangle_set_mark(0);
    agx3_rt_gen1_set_stall_mode(AGX_STALLS_OFF);
 }

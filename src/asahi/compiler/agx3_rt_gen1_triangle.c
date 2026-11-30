@@ -6,6 +6,7 @@
 #include "agx3_pack.h"
 #include "agx3_rt_gen1_stall.h"
 #include "agx3_atomic_core.h"
+#include "agx3_mem_core.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -179,11 +180,73 @@ static void mark(struct stream *s,uint64_t va,const char *name){
  const struct agx3_device_atomic_desc d={.op=AGX3_ATOMIC_ADD,.value=62,.base_kind=AGX3_ATOMIC_BASE_REGISTER,.base=40,.index_kind=AGX3_ATOMIC_INDEX_IMMEDIATE,.index=0,.byte_offset=0};
  uint8_t bytes[AGX3_ATOMIC_MAX_LENGTH],n;RT_ENSURE(agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3B,&d,bytes,&n));append(s,bytes,n,name,-1);
 }
+/* EXPERIMENT (RT-HVTRACE, HK_RT_TRI_MARK=2): register snapshot into the
+ * mark BO (layout AGX3_RT_GEN1_TRI_SNAP_* in agx3_rt_gen1_triangle.h), on
+ * top of the =1 counters. Dumps of h0..h99 (13 stdev, 4 x 32-bit each) at
+ * entry, before op 12 (after the first SCS loads, waiting on every slot),
+ * before op 167 (after the A/B triangle tests and the policy, waiting on
+ * every slot) and before the final `end`; after every stscs, the stored
+ * value (same width and component mask) and its index/base registers.
+ * The address is rematerialised (ldimm lo/hi) into a quad of registers that
+ * is dead at that point by the conservative liveness of
+ * work/rt-hvtrace/tools/tri_liveness.py (reads over-approximated, kills
+ * under-approximated, cnd* regions never kill, policy reads included); h0/h1
+ * (cnd nesting) are never written. Snapshot code takes no stall map entry and
+ * no native position, so the fixed-displacement backward branch is remapped
+ * around it (also with stall pads off). Every invocation writes the same
+ * records: run one ray (rqlane RQLANE_ONE=1). */
+static bool snap;
+void
+agx3_rt_gen1_triangle_set_snapshot(bool on)
+{
+   snap = on;
+}
+static const struct {unsigned op,quad;} snap_stores[AGX3_RT_GEN1_TRI_SNAP_STORES]={
+ {346,84},{353,84},{374,84},{375,84},{376,84},{377,84},{381,84},{386,84},{392,84},{395,84},{396,84},{402,84},{423,84},{424,84},
+ {425,84},{426,84},{430,84},{435,84},{441,84},{444,84},{445,84},{568,84},{569,84},{577,84},{615,24},{624,16},{630,12}};
+bool
+agx3_rt_gen1_triangle_snapshot_store(unsigned k, unsigned *op, unsigned *imm, unsigned *data)
+{
+   if (k >= AGX3_RT_GEN1_TRI_SNAP_STORES) return false;
+   const struct agx3_rt_gen1_native_op *o = &agx3_rt_gen1_triangle_ops[snap_stores[k].op];
+   *op = snap_stores[k].op; *imm = 0; *data = 0;
+   for (unsigned i = 0; i < o->nfields; ++i) {
+      if (o->fields[i].field == 71) *imm = (unsigned)o->fields[i].value;
+      if (o->fields[i].field == 2) *data = (unsigned)o->fields[i].value;
+   }
+   return true;
+}
+static void emit(struct stream *s,uint16_t wait,const uint8_t *bytes,unsigned n){uint8_t pad[8];raw(s,pad,agx3_rt_gen1_stall_pad(wait,pad));raw(s,bytes,n);}
+static void eimm32(struct stream *s,unsigned dest,uint32_t value){struct agx3_encoded_ldimm i;RT_ENSURE(agx3_pack_ldimm_u32(AGX_ISA_ENCODING_AGX3B,dest,value,&i));emit(s,0,i.bytes,i.length);}
+static void sbase(struct stream *s,unsigned quad,uint64_t va){eimm32(s,quad,(uint32_t)va);eimm32(s,quad+2,(uint32_t)(va>>32));}
+static void sstore(struct stream *s,unsigned data,enum agx3_mem_width w,unsigned mask,unsigned quad,int off,uint16_t wait){
+ const struct agx3_mem_desc d={.data=data,.width=w,.mask=mask,.base=quad,.idx_kind=AGX3_MEM_IDX_IMM,.byte_off=off,.wait_mask=wait};
+ uint8_t bytes[AGX3_MEM_MAX_LENGTH],n;RT_ENSURE(agx3_mem_encode_store(AGX_ISA_ENCODING_AGX3B,&d,bytes,&n));emit(s,wait,bytes,n);
+}
+static void sdump(struct stream *s,unsigned quad,unsigned region,uint16_t wait){
+ sbase(s,quad,mark_va+region);
+ for(unsigned k=0;k<13;k++)sstore(s,8*k,AGX3_MEM_W32,k<12?15:3,quad,16*k,k?0:wait);
+}
+static void srecord(struct stream *s,const struct agx3_rt_gen1_native_op *op,unsigned k){
+ unsigned data=0,w=2,mask=1,idx=UINT32_MAX,base=UINT32_MAX,ka=1,kb=1;
+ for(unsigned i=0;i<op->nfields;++i){const unsigned f=op->fields[i].field,v=(unsigned)op->fields[i].value;
+  if(f==2)data=v;if(f==10)w=v;if(f==68)mask=v;if(f==16)idx=v;if(f==31)base=v;if(f==23)ka=v;if(f==38)kb=v;}
+ const unsigned quad=snap_stores[k].quad;
+ sbase(s,quad,mark_va+AGX3_RT_GEN1_TRI_SNAP_STORE0+32*k);
+ sstore(s,data,w==1?AGX3_MEM_W16:AGX3_MEM_W32,mask,quad,0,0);
+ if(ka==2&&idx!=UINT32_MAX)sstore(s,idx,AGX3_MEM_W32,1,quad,16,0);
+ if(kb==2&&base!=UINT32_MAX)sstore(s,base,AGX3_MEM_W32,1,quad,20,0);
+}
 static void body(struct stream *s,bool corrected){
  size_t positions[TRI_COUNT],at[TRI_COUNT],at_np[TRI_COUNT];
+ const bool snapping=snap&&mark_va;unsigned nrec=0;
+ if(snapping)sdump(s,40,AGX3_RT_GEN1_TRI_SNAP_ENTRY,0);
  if(mark_va)mark(s,mark_va,"experiment-mark-entry");
  for(unsigned j=0;j<TRI_COUNT;j++){
   const struct agx3_rt_gen1_native_op *op=&agx3_rt_gen1_triangle_ops[j];positions[j]=s->size;
+  if(snapping&&j==12)sdump(s,28,AGX3_RT_GEN1_TRI_SNAP_OP12,0x3f);
+  if(snapping&&j==167)sdump(s,88,AGX3_RT_GEN1_TRI_SNAP_OP167,0x3f);
+  if(snapping&&op->name==AGX3_MN_end)sdump(s,40,AGX3_RT_GEN1_TRI_SNAP_EXIT,0x3f);
   /* After positions[j]: a branch to `end` also passes the exit marker. */
   if(mark_va&&op->name==AGX3_MN_end)mark(s,mark_va+4,"experiment-mark-exit");
   if(corrected&&op->offset==620)prepare_policy(s,false);
@@ -197,10 +260,12 @@ static void body(struct stream *s,bool corrected){
     * (76/14, residuals 48/2), then its validity, which the native code
     * leaves in 16. */
    case 1148:residual_zero(s,38,16,24,4,2,2048,4096);break;case 1170:residual_zero(s,76,14,48,2,4,8192,16384);break;case 1390:finish_second(s);if(force_accept)imm16(s,16,1,"experiment-force-accept-b");break;default:break;}}
+  if(snapping&&op->name==AGX3_MN_stscs){RT_ENSURE(nrec<AGX3_RT_GEN1_TRI_SNAP_STORES&&snap_stores[nrec].op==j);srecord(s,op,nrec);nrec++;}
  }
+ RT_ENSURE(!snapping||nrec==AGX3_RT_GEN1_TRI_SNAP_STORES);
  for(unsigned j=0;j<TRI_COUNT;j++)if(agx3_rt_gen1_triangle_ops[j].target!=UINT32_MAX){size_t at_=at[j],target=positions[agx3_rt_gen1_triangle_ops[j].target];RT_ENSURE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B,true,s->bytes+at_,(int64_t)target-(int64_t)at_));}
  /* A branch with a fixed displacement (no op target) keeps the target it has without pads. */
- if(agx3_rt_gen1_get_stall_mode()!=AGX_STALLS_OFF)for(unsigned j=0;j<TRI_COUNT;j++){const struct agx3_rt_gen1_native_op *op=&agx3_rt_gen1_triangle_ops[j];
+ if(agx3_rt_gen1_get_stall_mode()!=AGX_STALLS_OFF||snapping)for(unsigned j=0;j<TRI_COUNT;j++){const struct agx3_rt_gen1_native_op *op=&agx3_rt_gen1_triangle_ops[j];
   if(op->target!=UINT32_MAX||(op->name!=AGX3_MN_b&&op->name!=AGX3_MN_bn))continue;
   RT_ENSURE(op->nfields==1&&op->fields[0].field==0);int64_t d=(int64_t)(op->fields[0].value<<16)>>16;int64_t t=(int64_t)at_np[j]+d;size_t to=SIZE_MAX;
   for(unsigned k=0;k<s->nmap;k++)if((int64_t)s->map_np[k]==t){to=s->map_at[k];break;}
