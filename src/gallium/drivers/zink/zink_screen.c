@@ -1164,6 +1164,9 @@ zink_init_screen_caps(struct zink_screen *screen)
    /* clamp to VK spec minimum */
    caps->max_shader_buffer_size =
       MIN2(get_smallest_buffer_heap(screen), screen->info.props.limits.maxStorageBufferRange);
+   /* GLSL rounds a block's size up to a vec4's base alignment, so keep the limit a multiple of it */
+   caps->max_shader_buffer_size = ROUND_DOWN_TO(caps->max_shader_buffer_size,
+                                                glsl_get_std140_base_alignment(glsl_vec4_type(), false));
 
    caps->fs_coord_origin_upper_left = true;
    caps->fs_coord_pixel_center_half_integer = true;
