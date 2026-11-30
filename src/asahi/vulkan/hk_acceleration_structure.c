@@ -2338,6 +2338,15 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    agx3_rt_gen1_triangle_set_mark(0);
    agx3_rt_gen1_triangle_set_snapshot(false);
    agx3_rt_gen1_triangle_set_sweep(0);
+   /* EXPERIMENT (RT-HVTRACE): HK_RT_G15_LEAFPTR=1 steps the triangle
+    * program from the leaf's quantized block to its triangle record (+0x40),
+    * on the generation whose unit hands over the block (G15) only. */
+   const bool leafptr = debug_get_num_option("HK_RT_G15_LEAFPTR", 0) == 1 &&
+                        dev->dev.params.gpu_generation == 15;
+   agx3_rt_gen1_triangle_set_leafptr(leafptr ? 0x40 : 0);
+   if (debug_get_num_option("HK_RT_G15_LEAFPTR", 0))
+      fprintf(stderr, "HK_RT_G15_LEAFPTR: %s (gpu generation %u)\n",
+              leafptr ? "applied, +0x40" : "not applied", (unsigned)dev->dev.params.gpu_generation);
    /* 1 = counters, 2 = counters + register snapshot, 3 = counters + SCS
     * sweep, 4 = counters + special-register sweep, 5 = counters + candidate
     * pointer and the memory around it (all at body entry). */

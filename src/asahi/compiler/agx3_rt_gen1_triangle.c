@@ -160,6 +160,22 @@ static void finish_second(struct stream *s){
  imm16(s,98,32768,"unsafe-edge-mask");bitreg(s,AGX3_ALU_BAND,98,96,98,"unsafe-edge-test");isel(s,16,98,0,true,16,false,99,false,"qualified-policy-or-native");isel(s,16,97,7,true,99,false,16,false,"degenerate-projection-preserves-native");
 }
 static bool force_accept;
+/* EXPERIMENT (RT-HVTRACE, HK_RT_G15_LEAFPTR): bytes added to the candidate
+ * pointer's every use, 0 = off (byte-identical body). The G15G unit hands the
+ * program the leaf's quantized triangle block (BLAS child slot 0: header 6 |
+ * qexp.z << 8 | qbase.x, agx3_leaf.comp) where the G17P unit hands it the
+ * full-precision triangle record that follows it (+0x40 for the first record
+ * of a one-block leaf). The pointer is h30:h33 (op 12/13/16) and is read only
+ * by the lddevs at ops 21, 22, 23, 167, 212, 247 and 257 (h30 is rewritten
+ * at op 289; op 464's base is another value), so the offset goes into their
+ * byte immediates (f76) instead of a new instruction. */
+static unsigned leafptr_off;
+void
+agx3_rt_gen1_triangle_set_leafptr(unsigned bytes)
+{
+   leafptr_off = bytes;
+}
+static bool leafptr_op(unsigned j){return j==21||j==22||j==23||j==167||j==212||j==247||j==257;}
 /* EXPERIMENT (RT-HVTRACE, HK_RT_TRI_MARK): device VA of a 16-byte debug
  * counter block, 0 = off (the body is then byte-identical to the unmarked
  * one). When set, every lane that enters the body does an atomic add of 1 to
@@ -327,6 +343,12 @@ static void body(struct stream *s,bool corrected){
   if(corrected&&op->offset==1096)prepare_second(s);
   uint8_t bytes[16],n;
   if(op->target!=UINT32_MAX)RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B,true,bytes,&n));
+  else if(leafptr_off&&leafptr_op(j)){
+   unsigned off=0;for(unsigned i=0;i<op->nfields;++i)if(op->fields[i].field==76)off=(unsigned)op->fields[i].value;
+   RT_ENSURE(op->name==AGX3_MN_lddev&&off+leafptr_off<0x8000);
+   const struct agx3_field_kv ov[]={{76,off+leafptr_off}};
+   RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B,op->name,op->ep,op->fields,op->nfields,ov,1,bytes,&n));
+  }
   else RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B,op->name,op->ep,op->fields,op->nfields,NULL,0,bytes,&n));
   RT_ENSURE(n==op->size);stall(s,op->target!=UINT32_MAX?0:agx3_rt_gen1_fields_wait(op->name,op->ep,op->fields,op->nfields));at[j]=s->size;at_np[j]=s->np;raw(s,bytes,n);s->np+=n;
   if(corrected){switch(op->offset){case 648:residual_zero(s,72,10,76,78,1,512,1024);break;case 700:residual_zero(s,80,82,84,86,2,2048,4096);break;case 722:residual_zero(s,88,18,90,92,4,8192,16384);break;case 908:finish_policy(s,72);if(force_accept)imm16(s,72,1,"experiment-force-accept-a");break;

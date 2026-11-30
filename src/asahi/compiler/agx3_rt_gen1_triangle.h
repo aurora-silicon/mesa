@@ -32,4 +32,7 @@ bool agx3_rt_gen1_triangle_snapshot_store(unsigned k, unsigned *op, unsigned *im
 #define AGX3_RT_GEN1_TRI_PTR_REGS 0x2800u
 #define AGX3_RT_GEN1_TRI_PTR_MEM 0x2900u
 void agx3_rt_gen1_triangle_set_sweep(unsigned mode);
+/* EXPERIMENT (RT-HVTRACE): bytes added to every use of the candidate
+ * pointer (HK_RT_G15_LEAFPTR), 0 = off. */
+void agx3_rt_gen1_triangle_set_leafptr(unsigned bytes);
 void agx3_rt_gen1_triangle_constants(const uint8_t **data, size_t *length);

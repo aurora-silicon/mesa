@@ -334,3 +334,33 @@ TEST(G15GStalls, TriangleSweepKeepsMark0To2)
    agx3_rt_gen1_triangle_set_mark(0);
    agx3_rt_gen1_set_stall_mode(AGX_STALLS_OFF);
 }
+
+/* EXPERIMENT (RT-HVTRACE): HK_RT_G15_LEAFPTR. Off is unchanged; on, the body
+ * keeps its length and differs only in the byte immediates of the seven
+ * lddevs through the candidate pointer, each by the requested offset. */
+TEST(G15GStalls, TriangleLeafptrOnlyMovesPointerLoads)
+{
+   static uint8_t a[0x10000], b[0x10000], c[0x10000];
+   size_t na, nb, nc;
+   for (enum agx_stall_mode m : {AGX_STALLS_OFF, AGX_STALLS_RULE}) {
+      SCOPED_TRACE(m);
+      agx3_rt_gen1_set_stall_mode(m);
+      agx3_rt_gen1_triangle_set_leafptr(0);
+      ASSERT_TRUE(agx3_rt_gen1_triangle_body_generate(a, sizeof(a), &na));
+      agx3_rt_gen1_triangle_set_leafptr(0x40);
+      ASSERT_TRUE(agx3_rt_gen1_triangle_body_generate(b, sizeof(b), &nb));
+      agx3_rt_gen1_triangle_set_leafptr(0);
+      ASSERT_TRUE(agx3_rt_gen1_triangle_body_generate(c, sizeof(c), &nc));
+      ASSERT_EQ(na, nc);
+      EXPECT_EQ(memcmp(a, c, na), 0);
+      ASSERT_EQ(na, nb);
+      /* Differences are confined to 7 instructions of 14 bytes. */
+      unsigned runs = 0;
+      for (size_t i = 0; i < na; ++i)
+         if (a[i] != b[i] && (i == 0 || a[i - 1] == b[i - 1]))
+            runs++;
+      EXPECT_GE(runs, 7u);
+      EXPECT_LE(runs, 14u);
+   }
+   agx3_rt_gen1_set_stall_mode(AGX_STALLS_OFF);
+}
