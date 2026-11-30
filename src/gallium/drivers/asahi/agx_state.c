@@ -9577,7 +9577,7 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
                  "M5FILL exp=%d cached=%u gprs=%u pgprs=%u d=%u,%u scratch=%u "
                  "pscratch=%u spectpr=%u classes=%u ib=%u,%u,%u cprog=%u@%#llx "
                  "inputs=%u/%uB mask=%016llx tps=%u prelude=%u ubo0=%#llx/%u "
-                 "push=%u\n",
+                 "push=%u main_push_count=%u fs_push_count=%u main_pgprs=%u\n",
                  m5fill_exp, cached, desc.nr_gprs, pi->nr_preamble_gprs,
                  desc.compiler_d_valid, desc.compiler_d, desc.scratch_size,
                  pi->preamble_scratch_size, linked->agx3_spectpr_scratch_size,
@@ -9590,7 +9590,8 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
                  (unsigned long long)pi->agx3_preamble_inputs.halves[0],
                  pi->agx3_preamble_tps_inputs, pi->agx3_preamble_uniform_inputs,
                  (unsigned long long)su->ubo_base[0], su->ubo_size[0],
-                 cs->push_range_count);
+                 cs->push_range_count, batch->ctx->fs->b.info.push_count,
+                 pi->push_count, batch->ctx->fs->b.info.nr_preamble_gprs);
          for (unsigned i = 0; i < cs->push_range_count; ++i)
             fprintf(stderr, "M5FILL_PUSH uniform=%u offset=%u table=%u len=%u\n",
                     cs->push[i].uniform, cs->push[i].offset, cs->push[i].table,
@@ -15903,9 +15904,17 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
    if (dirty.fragment_shader) {
       unsigned frag_tex_count = ctx->stage[MESA_SHADER_FRAGMENT].texture_count;
 
+      /* EXPERIMENT (not for merge): M5FILL_EXP bit 256 takes the counts
+       * from the program the draw launches. */
+      static int m5fill_counts = -1;
+      if (m5fill_counts < 0)
+         m5fill_counts = getenv("M5FILL_EXP") &&
+                         (atoi(getenv("M5FILL_EXP")) & 256);
+      const struct agx_compiled_shader *counts_fs =
+         m5fill_counts ? agx_fs_launch_shader(ctx) : ctx->fs;
       agx_ppp_push(&ppp, FRAGMENT_SHADER_WORD_0, cfg) {
-         cfg.uniform_register_count = ctx->fs->b.info.push_count;
-         cfg.preshader_register_count = ctx->fs->b.info.nr_preamble_gprs;
+         cfg.uniform_register_count = counts_fs->b.info.push_count;
+         cfg.preshader_register_count = counts_fs->b.info.nr_preamble_gprs;
          cfg.texture_state_register_count =
             agx_nr_tex_descriptors(batch, ctx->fs);
          cfg.sampler_state_register_count =
