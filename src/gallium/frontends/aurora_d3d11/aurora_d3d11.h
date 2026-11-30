@@ -401,6 +401,7 @@ struct aurora_device {
    struct aurora_rast *rast;
 
    struct pipe_blend_color blend_color;
+   bool blend_color_valid;
    UINT sample_mask;
    UINT stencil_ref;
 

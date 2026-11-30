@@ -132,6 +132,8 @@ static_assert((int)AGXW_PRIORITY_REALTIME == (int)DRM_ASAHI_PRIORITY_REALTIME,
  * whatever the application set (setvbuf). errno is kept for callers that
  * report it after logging.
  * ------------------------------------------------------------------------- */
+static bool enum_log_enabled(void);
+
 static void PRINTFLIKE(1, 2)
 d3dkmt_log_flushed(const char *fmt, ...)
 {
@@ -347,7 +349,9 @@ agx_d3dkmt_create_monitored_fence(struct agx_d3dkmt_winsys *ws,
       gpu_va >= AGX_M5_DRIVER_BASE &&
       gpu_va - AGX_M5_DRIVER_BASE < AGX_M5_DRIVER_SIZE;
 
-   if (in_driver_window || ws->monitored_fences_created <= 16u) {
+   if (in_driver_window ||
+       ((ws->v6_log || enum_log_enabled()) &&
+        ws->monitored_fences_created <= 16u)) {
       d3dkmt_log_flushed(
               "D3DKMT: monitored fence (%s) 0x%08x GPU VA 0x%llx%s\n", what,
               (unsigned)create->hSyncObject, (unsigned long long)gpu_va,
@@ -1143,7 +1147,6 @@ agx_d3dkmt_bo_export_external(
 /* -------------------------------------------------------------------------
  * VM_BIND.
  * ------------------------------------------------------------------------- */
-static bool enum_log_enabled(void);
 
 /*
  * This path runs only for an invariant that would otherwise cross into VidMm
@@ -2764,7 +2767,7 @@ d3dkmt_vm_create(struct agx_device *dev, struct drm_asahi_vm_create *vm)
    /* The lease holds exactly `ranges`, guard first, whether this call
     * reserved them or another device in the process already had. */
    ws->m5_guard_reserved = guard_count != 0;
-   if (guard_count != 0)
+   if (guard_count != 0 && (ws->v6_log || enum_log_enabled()))
       d3dkmt_log_flushed(
               "D3DKMT: G17 driver-window guard [0x%llx, 0x%llx) held\n",
               (unsigned long long)ranges[0].base,
@@ -3490,6 +3493,7 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
    dev->hdev = ws;
    dev->fd = -1;
    dev->is_virtio = false;
+   dev->is_d3dkmt = true;
    dev->ops = agx_device_d3dkmt_ops;
    dev->write_set_contract = true;
    /* agxw_agreement.h, section 2 (WHEN v6) and section 3: the shader window

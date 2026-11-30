@@ -500,6 +500,12 @@ agx_g17p_private_compression_allowed(const struct agx_device *dev,
                                      const struct pipe_resource *templ)
 {
    return (dev->chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->chip)) &&
+          /* On M5, require PIPE_BIND_RENDER_TARGET so sampled-only uploaded
+           * textures stay twiddled-uncompressed and take the zero-BO CPU
+           * ail_tile() path in agx_texture_subdata(), while all render targets
+           * remain compressed. */
+          (!agx_chip_g17_m5(dev->chip) ||
+           (templ->bind & PIPE_BIND_RENDER_TARGET) != 0) &&
           templ->target == PIPE_TEXTURE_2D &&
           templ->depth0 == 1 && templ->array_size <= 1 &&
           templ->last_level == 0 && templ->nr_samples <= 1 &&
@@ -1393,8 +1399,12 @@ agx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
    } else if (trans->staging.rsrc && (transfer->usage & PIPE_MAP_WRITE)) {
       assert(prsrc->target != PIPE_BUFFER);
       agx_blit_from_staging(pctx, trans);
-      agx_flush_readers(agx_context(pctx), agx_resource(trans->staging.rsrc),
-                        "GPU write staging blit");
+      /* agx_batch_reads_internal() already holds an agx_bo_reference on the
+       * staging BO until batch retirement, so pipe_resource_reference() below
+       * only releases the wrapper. Flush only when pending staging bytes hit
+       * the cap instead of forcing a submit on every upload. */
+      agx_batch_note_staging_upload(agx_context(pctx),
+                                    agx_resource(trans->staging.rsrc));
    } else if (trans->map && (transfer->usage & PIPE_MAP_WRITE)) {
       assert(
          ail_is_level_twiddled_uncompressed(&rsrc->layout, transfer->level));

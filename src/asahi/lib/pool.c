@@ -15,7 +15,7 @@
  * into wherever we left off. If there isn't space, we allocate a new entry
  * into the pool and copy there */
 
-#define POOL_SLAB_SIZE (256 * 1024)
+#define POOL_SLAB_SIZE (1024 * 1024)
 
 static struct agx_bo *
 agx_pool_alloc_backing(struct agx_pool *pool, size_t bo_sz)
@@ -137,8 +137,12 @@ agx_pool_upload_aligned_with_bo(struct agx_pool *pool, const void *data,
    memcpy(transfer.cpu, data, sz);
    agx_bo_assert_range(*out_bo,
                               transfer.gpu - (*out_bo)->va->addr, sz);
-   if (agx_bo_sync_for_device(*out_bo,
-                              transfer.gpu - (*out_bo)->va->addr, sz))
-      return 0;
+   /* On D3DKMT, write-combined batch pool writes are drained once by the
+    * submit-time `dsb sy` in d3dkmt_submit(), matching Honeykrisp. */
+   if (!(pool->dev->is_d3dkmt && !((*out_bo)->flags & AGX_BO_WRITEBACK))) {
+      if (agx_bo_sync_for_device(*out_bo,
+                                 transfer.gpu - (*out_bo)->va->addr, sz))
+         return 0;
+   }
    return transfer.gpu;
 }

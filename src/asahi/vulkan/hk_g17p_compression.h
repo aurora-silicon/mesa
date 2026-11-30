@@ -490,6 +490,15 @@ hk_m5_color_compression_eligible(enum agx_chip chip, unsigned plane,
       VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
       VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
 
+   /* Match G17P: small non-attachment TRANSFER_DST textures stay plain so
+    * small uploads avoid forcing a full graphics render pass per upload. */
+   if (!(info->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) &&
+       !hk_g17p_mip_level_through_pbe(info->extent.width,
+                                      info->extent.height))
+      return false;
+
    return info->imageType == VK_IMAGE_TYPE_2D && info->extent.depth == 1 &&
           info->arrayLayers == 1 &&
           (info->mipLevels == 1 || !hk_m5_compression_one_byte(info->format)) &&

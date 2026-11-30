@@ -7580,9 +7580,10 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
    }
 
    memcpy(t.cpu, program.bytes, program.length);
-   if (agx_bo_sync_for_device(program_bo,
-                               t.gpu - program_bo->va->addr,
-                               program.length))
+   if (!(dev->is_d3dkmt && !(program_bo->flags & AGX_BO_WRITEBACK)) &&
+       agx_bo_sync_for_device(program_bo,
+                              t.gpu - program_bo->va->addr,
+                              program.length))
       AGX3_PROGRAM_REFUSE("program upload");
    if (agx_m5_render_resources(dev)) {
       /* The kernel sizes the render's pools from this (hk_cmd_draw.c,
@@ -9618,7 +9619,8 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
                         shader->info.agx3_staging_halfs);
    }
    memcpy(ptr.cpu, program.bytes, program.length);
-   if (agx_bo_sync_for_device(program_bo, ptr.gpu - program_bo->va->addr,
+   if (!(dev->is_d3dkmt && !(program_bo->flags & AGX_BO_WRITEBACK)) &&
+       agx_bo_sync_for_device(program_bo, ptr.gpu - program_bo->va->addr,
                               program.length))
       return agx_reject_g17g_tile(batch, "M5 tile program upload");
    agx_batch_add_bo(batch, shader->bo);
@@ -10089,7 +10091,8 @@ agx_build_native_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key
        program.length > capacity)
       return agx_reject_g17g_tile(batch, "M5 tile Ioto program");
    memcpy(ptr.cpu, program.bytes, program.length);
-   if (agx_bo_sync_for_device(program_bo, ptr.gpu - program_bo->va->addr,
+   if (!(dev->is_d3dkmt && !(program_bo->flags & AGX_BO_WRITEBACK)) &&
+       agx_bo_sync_for_device(program_bo, ptr.gpu - program_bo->va->addr,
                               program.length))
       return agx_reject_g17g_tile(batch, "M5 tile program upload");
    agx_batch_add_bo(batch, shader->bo);

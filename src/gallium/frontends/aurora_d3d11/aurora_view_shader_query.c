@@ -481,11 +481,20 @@ aurora_DestroySRV(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADERRESOURCEVIEW hSRV)
       return;
    aurora_lock(dev);
    for (unsigned st = 0; st < AURORA_STAGE_COUNT; ++st) {
-      for (UINT i = 0; i < AURORA_MAX_SRVS; ++i) {
+      UINT limit = MIN2(dev->max_srv_slot[st], AURORA_MAX_SRVS);
+      bool cleared = false;
+      for (UINT i = 0; i < limit; ++i) {
          if (dev->srvs[st][i] == srv) {
             dev->srvs[st][i] = NULL;
             dev->srv_dirty[st] = true;
+            cleared = true;
          }
+      }
+      if (cleared) {
+         UINT hi = limit;
+         while (hi > 0u && !dev->srvs[st][hi - 1u])
+            --hi;
+         dev->max_srv_slot[st] = hi;
       }
    }
    if (srv->view && dev->pctx) {

@@ -432,6 +432,7 @@ agx_batch_init(struct agx_context *ctx,
    batch->compute_dropped = false;
    batch->draws_refused = 0;
    batch->draws = 0;
+   batch->staging_bytes = 0;
    batch->g17g_prims = 0;
    batch->g17g_small_budget = false;
    batch->incoherent_writes = false;
@@ -916,6 +917,33 @@ agx_flush_readers(struct agx_context *ctx, struct agx_resource *rsrc,
                   const char *reason)
 {
    agx_flush_readers_except(ctx, rsrc, NULL, reason, false);
+}
+
+void
+agx_batch_note_staging_upload(struct agx_context *ctx,
+                              struct agx_resource *staging)
+{
+   if (!staging || !staging->bo)
+      return;
+
+   const size_t cap = 32u * 1024u * 1024u;
+   size_t total = 0;
+   unsigned idx;
+   foreach_active(ctx, idx) {
+      struct agx_batch *batch = &ctx->batches.slots[idx];
+      if (agx_batch_uses_bo(batch, staging->bo)) {
+         batch->staging_bytes += staging->bo->size;
+         if (batch->staging_bytes >= cap) {
+            agx_flush_batch_for_reason(ctx, batch,
+                                       "GPU write staging blit cap");
+            continue;
+         }
+      }
+      total += batch->staging_bytes;
+   }
+
+   if (total >= cap)
+      agx_flush_all(ctx, "GPU write staging blit cap");
 }
 
 void

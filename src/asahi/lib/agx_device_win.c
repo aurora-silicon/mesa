@@ -1349,6 +1349,7 @@ agx_win_open_device(struct agx_device *dev, void *hdev)
 {
    dev->hdev = hdev;
    dev->is_virtio = false;
+   dev->is_d3dkmt = false;
    dev->ops = agx_device_win_ops;
    /* The origin for every delta printed afterwards, and the one sample that
     * proves the query works at all before any submission has happened. */

@@ -336,8 +336,11 @@ aurora_SetBlendState(D3D10DDI_HDEVICE hDevice, D3D10DDI_HBLENDSTATE hState,
 
    aurora_lock(dev);
    dev->blend = st;
-   if (BlendFactor) {
+   if (BlendFactor &&
+       (!dev->blend_color_valid ||
+        memcmp(dev->blend_color.color, BlendFactor, sizeof(float) * 4u) != 0)) {
       memcpy(dev->blend_color.color, BlendFactor, sizeof(float) * 4u);
+      dev->blend_color_valid = true;
       dev->pctx->set_blend_color(dev->pctx, &dev->blend_color);
    }
    if (dev->sample_mask != SampleMask) {
@@ -905,28 +908,41 @@ aurora_IaSetVertexBuffers(D3D10DDI_HDEVICE hDevice, UINT StartSlot,
    if (!dev || !dev->pctx)
       return;
    aurora_lock(dev);
+   bool vb_changed = false;
    for (UINT i = 0; i < NumBuffers; ++i) {
       UINT slot = StartSlot + i;
       if (slot >= AURORA_MAX_VBS)
          break;
       struct aurora_resource *r =
          phBuffers ? (struct aurora_resource *)phBuffers[i].pDrvPrivate : NULL;
-      pipe_resource_reference(&dev->vbs[slot].buffer.resource, r ? r->prsrc : NULL);
-      dev->vbs[slot].is_user_buffer = false;
-      dev->vbs[slot].buffer_offset = pOffsets ? pOffsets[i] : 0u;
+      struct pipe_resource *new_prsrc = r ? r->prsrc : NULL;
+      uint32_t new_offset = pOffsets ? pOffsets[i] : 0u;
       uint32_t new_stride = pStrides ? pStrides[i] : 0u;
+      if (dev->vbs[slot].buffer.resource != new_prsrc) {
+         pipe_resource_reference(&dev->vbs[slot].buffer.resource, new_prsrc);
+         vb_changed = true;
+      }
+      if (dev->vbs[slot].is_user_buffer ||
+          dev->vbs[slot].buffer_offset != new_offset) {
+         dev->vbs[slot].is_user_buffer = false;
+         dev->vbs[slot].buffer_offset = new_offset;
+         vb_changed = true;
+      }
       if (dev->vb_strides[slot] != new_stride) {
          dev->vb_strides[slot] = new_stride;
          dev->velems_dirty = true;
+         vb_changed = true;
       }
    }
-   UINT max_slot = 0u;
-   for (UINT i = 0; i < AURORA_MAX_VBS; ++i) {
-      if (dev->vbs[i].buffer.resource)
-         max_slot = i + 1u;
+   if (vb_changed) {
+      UINT max_slot = 0u;
+      for (UINT i = 0; i < AURORA_MAX_VBS; ++i) {
+         if (dev->vbs[i].buffer.resource)
+            max_slot = i + 1u;
+      }
+      dev->max_vb_slot = max_slot;
+      dev->vb_dirty = true;
    }
-   dev->max_vb_slot = max_slot;
-   dev->vb_dirty = true;
    aurora_unlock(dev);
 }
 
@@ -972,13 +988,20 @@ aurora_SetRenderTargets(D3D10DDI_HDEVICE hDevice,
 
    aurora_lock(dev);
    UINT n = MIN2(NumRTVs, AURORA_MAX_RTVS);
+   struct aurora_dsv *new_dsv = (struct aurora_dsv *)hDSV.pDrvPrivate;
+   bool fb_changed = (dev->num_rtvs != n) || (dev->dsv != new_dsv);
    for (UINT i = 0; i < AURORA_MAX_RTVS; ++i) {
-      dev->rtvs[i] = (i < n && phRTVs)
-                        ? (struct aurora_rtv *)phRTVs[i].pDrvPrivate : NULL;
+      struct aurora_rtv *new_rtv =
+         (i < n && phRTVs) ? (struct aurora_rtv *)phRTVs[i].pDrvPrivate : NULL;
+      if (dev->rtvs[i] != new_rtv) {
+         dev->rtvs[i] = new_rtv;
+         fb_changed = true;
+      }
    }
    dev->num_rtvs = n;
-   dev->dsv = (struct aurora_dsv *)hDSV.pDrvPrivate;
-   dev->fb_dirty = true;
+   dev->dsv = new_dsv;
+   if (fb_changed)
+      dev->fb_dirty = true;
 
    if (NumUAVs > 0u && phUAVs) {
       for (UINT i = 0; i < NumUAVs; ++i) {
@@ -1074,20 +1097,27 @@ set_srvs_common(struct aurora_device *dev, enum aurora_stage stage,
    if (!dev)
       return;
    aurora_lock(dev);
+   bool changed = false;
+   UINT hi = dev->max_srv_slot[stage];
    for (UINT i = 0; i < NumViews; ++i) {
       UINT slot = StartSlot + i;
       if (slot >= AURORA_MAX_SRVS)
          break;
-      dev->srvs[stage][slot] =
+      struct aurora_srv *new_srv =
          phViews ? (struct aurora_srv *)phViews[i].pDrvPrivate : NULL;
+      if (dev->srvs[stage][slot] != new_srv) {
+         dev->srvs[stage][slot] = new_srv;
+         changed = true;
+      }
+      if (new_srv && slot + 1u > hi)
+         hi = slot + 1u;
    }
-   UINT max_slot = 0u;
-   for (UINT i = 0; i < AURORA_MAX_SRVS; ++i) {
-      if (dev->srvs[stage][i])
-         max_slot = i + 1u;
+   if (changed) {
+      while (hi > 0u && !dev->srvs[stage][hi - 1u])
+         --hi;
+      dev->max_srv_slot[stage] = hi;
+      dev->srv_dirty[stage] = true;
    }
-   dev->max_srv_slot[stage] = max_slot;
-   dev->srv_dirty[stage] = true;
    aurora_unlock(dev);
 }
 
@@ -1215,20 +1245,26 @@ aurora_sync_stage_resources(struct aurora_device *dev, enum aurora_stage stage)
    }
    if (dev->srv_dirty[stage]) {
       struct pipe_sampler_view *views[PIPE_MAX_SAMPLERS];
-      memset(views, 0, sizeof(views));
       UINT max_tex = 0u;
 
       struct pipe_shader_buffer ssbos[32];
-      memset(ssbos, 0, sizeof(ssbos));
+      bool ssbos_init = false;
       UINT max_srv_ssbo = 0u;
 
       UINT limit = MIN2(dev->max_srv_slot[stage], AURORA_MAX_SRVS);
       for (UINT i = 0; i < limit; ++i) {
+         if (i < PIPE_MAX_SAMPLERS)
+            views[i] = NULL;
          struct aurora_srv *srv = dev->srvs[stage][i];
          if (!srv || !srv->res || !srv->res->prsrc)
             continue;
          if (srv->is_raw_or_struct) {
             if (AURORA_SSBO_SRV_BASE + i < 32u) {
+               if (!ssbos_init) {
+                  memset(&ssbos[AURORA_SSBO_SRV_BASE], 0,
+                         (32u - AURORA_SSBO_SRV_BASE) * sizeof(ssbos[0]));
+                  ssbos_init = true;
+               }
                UINT slot = AURORA_SSBO_SRV_BASE + i;
                ssbos[slot].buffer = srv->res->prsrc;
                ssbos[slot].buffer_offset = srv->buf_offset;
@@ -1438,6 +1474,20 @@ aurora_Draw(D3D10DDI_HDEVICE hDevice, UINT VertexCount, UINT StartVertexLocation
    aurora_DrawInstanced(hDevice, VertexCount, 1u, StartVertexLocation, 0u);
 }
 
+static inline bool
+aurora_prim_is_strip(enum mesa_prim prim)
+{
+   switch (prim) {
+   case MESA_PRIM_LINE_STRIP:
+   case MESA_PRIM_TRIANGLE_STRIP:
+   case MESA_PRIM_LINE_STRIP_ADJACENCY:
+   case MESA_PRIM_TRIANGLE_STRIP_ADJACENCY:
+      return true;
+   default:
+      return false;
+   }
+}
+
 void APIENTRY
 aurora_DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT IndexCountPerInstance,
                             UINT InstanceCount, UINT StartIndexLocation,
@@ -1457,7 +1507,7 @@ aurora_DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT IndexCountPerInstance
    info.mode = dev->pipe_prim;
    info.index_size = (uint16_t)idx_size;
    info.index.resource = dev->ib_res->prsrc;
-   info.primitive_restart = true;
+   info.primitive_restart = aurora_prim_is_strip(dev->pipe_prim);
    info.restart_index = (idx_size == 4u) ? 0xffffffffu : 0xffffu;
    info.start_instance = StartInstanceLocation;
    info.instance_count = InstanceCount;
@@ -1529,7 +1579,7 @@ aurora_DrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,
    info.mode = dev->pipe_prim;
    info.index_size = (uint16_t)idx_size;
    info.index.resource = dev->ib_res->prsrc;
-   info.primitive_restart = true;
+   info.primitive_restart = aurora_prim_is_strip(dev->pipe_prim);
    info.restart_index = (idx_size == 4u) ? 0xffffffffu : 0xffffu;
    info.instance_count = 1;
    struct pipe_draw_indirect_info ind;

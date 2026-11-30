@@ -552,7 +552,7 @@ struct agx_encoder {
  * 3456x2160 (indexed); 128K at 3456x2160 takes 2.1 ms per frame in one
  * render and 4.1 ms split. 512K is the largest tried, not a measured
  * limit. */
-#define AGX_G17G_RENDER_PRIMS_PLAIN (512 * 1024)
+#define AGX_G17G_RENDER_PRIMS_PLAIN (2 * 1024 * 1024)
 
 struct agx_batch {
    struct agx_context *ctx;
@@ -563,6 +563,7 @@ struct agx_batch {
    uint32_t failed_syncobjs[2];
    bool submit_quarantined;
    uint32_t draws;
+   size_t staging_bytes;
    /* Source hash of the last fragment shader drawn (ASAHI_MESA_DEBUG=stats). */
    uint32_t last_fs_source;
 
@@ -1654,6 +1655,8 @@ void agx_flush_batch_for_reason(struct agx_context *ctx,
 void agx_flush_all(struct agx_context *ctx, const char *reason);
 void agx_flush_readers(struct agx_context *ctx, struct agx_resource *rsrc,
                        const char *reason);
+void agx_batch_note_staging_upload(struct agx_context *ctx,
+                                   struct agx_resource *staging);
 void agx_flush_writer(struct agx_context *ctx, struct agx_resource *rsrc,
                       const char *reason);
 
