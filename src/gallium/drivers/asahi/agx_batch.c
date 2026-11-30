@@ -275,19 +275,25 @@ agx_append_m5_compute_resources(struct agx_device *dev,
 /* Compute commands for the recorded dispatches first..end-1 of the batch's
  * count, one command each (see agx_batch_submit()). Each waits on the one
  * before it in its submission, the first on the queue's earlier submissions
- * (barrier 0). The batch's compute timestamps bracket all of its commands,
- * across submissions. */
+ * (barrier 0), or, when the batch is unordered, on nothing: the kernel may
+ * then run it beside them (agx_kernel_compute_overlap_supported()). The
+ * batch's compute timestamps bracket all of its commands, across
+ * submissions. */
 static void
 agx_append_m5_compute_commands(struct agx_batch *batch,
                                const struct drm_asahi_cmd_compute *compute,
                                unsigned first, unsigned end, unsigned count,
-                               struct util_dynarray *cmdbuf)
+                               bool unordered, struct util_dynarray *cmdbuf)
 {
    const struct agx_cdm_dispatch *cdm_dispatch = batch->cdm_dispatch.data;
    const uint64_t cdm_base = batch->cdm.bo->va->addr;
 
    for (unsigned i = first; i < end; ++i) {
-      struct drm_asahi_cmd_header header = agx_cmd_header(true, 0, i - first);
+      struct drm_asahi_cmd_header header =
+         unordered && i == first
+            ? agx_cmd_header(true, DRM_ASAHI_BARRIER_NONE,
+                             DRM_ASAHI_BARRIER_NONE)
+            : agx_cmd_header(true, 0, i - first);
       struct drm_asahi_cmd_compute one = *compute;
       one.cdm_ctrl_stream_base = cdm_base + cdm_dispatch[i].start;
       one.cdm_ctrl_stream_end = cdm_base + cdm_dispatch[i].end;
@@ -1616,6 +1622,15 @@ agx_sibling_deep(struct agx_device *dev, struct agx_context *ctx)
           AGX_SIBLING_COMPUTE_MIN_IN_FLIGHT;
 }
 
+/* Whether an independent storage-only compute batch may run beside the work
+ * before it: overlap pays only with enough of it still in flight. */
+static bool
+agx_batch_may_overlap(struct agx_device *dev, struct agx_context *ctx)
+{
+   return !(dev->debug & (AGX_DBG_SYNC | AGX_DBG_TRACE | AGX_DBG_STATS)) &&
+          agx_sibling_deep(dev, ctx);
+}
+
 /* The kernel queue for an independent storage-only compute batch: round-robin
  * over the context's queue and its siblings, which the firmware runs at the
  * same time, so back-to-back dispatch streams overlap their launch and drain.
@@ -1624,8 +1639,7 @@ static unsigned
 agx_batch_sibling_queue(struct agx_device *dev, struct agx_context *ctx,
                         struct agx_batch *batch)
 {
-   if ((dev->debug & (AGX_DBG_SYNC | AGX_DBG_TRACE | AGX_DBG_STATS)) ||
-       !agx_sibling_deep(dev, ctx))
+   if (!agx_batch_may_overlap(dev, ctx))
       return 0;
 
    unsigned target = ctx->sib.next;
@@ -1999,15 +2013,26 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    const bool m5_split_prepass =
       agx_chip_m5_paths(dev->chip) && compute && !m5_compute_commands;
 
+   /* A kernel that overlaps one queue's compute itself runs an independent
+    * batch unordered on the context's own queue instead of on a sibling: its
+    * first command waits on nothing. Only a batch that fits one submission,
+    * whose chained commands then all follow that first one. */
+   const bool kernel_overlap =
+      ctx->sib.anchor && agx_kernel_compute_overlap_supported(dev);
+   const bool m5_one_submission =
+      cdm_dispatch_count <= MAX2(dev->params.max_commands_per_submission, 2);
+
    batch->storage_only =
-      compute && !render && !split_compute && !m5_compute_commands &&
+      compute && !render && !split_compute &&
+      (!m5_compute_commands || (kernel_overlap && m5_one_submission)) &&
       !m5_split_prepass && !batch->coherent_writes && !batch->cs_scratch &&
       !batch->timestamps.size && batch->storage_dispatches &&
       !batch->compute_internal;
 
    unsigned sib_target = 0;
    uint64_t sib_waited = 0;
-   if (ctx->sib.count > 1) {
+   bool m5_unordered = false;
+   if (ctx->sib.count > 1 || kernel_overlap) {
       const bool independent = batch->storage_only && !in_sync_count &&
                                agx_batch_independent(ctx, batch);
 
@@ -2015,11 +2040,15 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
           batch->storage_min_threads >= AGX_SIBLING_COMPUTE_MIN_THREADS) {
          /* The first candidate starts the anchor on the context's own queue,
           * which orders it after all earlier work; later ones may use the
-          * siblings. Contexts without such work never pay for the anchor. */
-         if (ctx->sib.anchored)
+          * siblings, or run unordered. Contexts without such work never pay
+          * for the anchor. */
+         if (!ctx->sib.anchored)
+            ctx->sib.anchored = true;
+         else if (ctx->sib.count > 1)
             sib_target = agx_batch_sibling_queue(dev, ctx, batch);
          else
-            ctx->sib.anchored = true;
+            m5_unordered = m5_compute_commands &&
+                           agx_batch_may_overlap(dev, ctx);
       } else if (!independent && ctx->sib.pending_point) {
          batch_debug(batch, "Waits on sibling queue point %" PRIu64,
                      ctx->sib.pending_point);
@@ -2239,7 +2268,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                agx_append_m5_compute_resources(dev, batch, &chunk);
             assert(encoded);
             agx_append_m5_compute_commands(batch, compute, first, first + n,
-                                           cdm_dispatch_count, &chunk);
+                                           cdm_dispatch_count, false, &chunk);
 
             struct drm_asahi_submit chunk_submit = {
                .flags = 0,
@@ -2283,7 +2312,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
          agx_append_m5_compute_resources(dev, batch, &cmdbuf);
       assert(encoded);
       agx_append_m5_compute_commands(batch, compute, first, cdm_dispatch_count,
-                                     cdm_dispatch_count, &cmdbuf);
+                                     cdm_dispatch_count,
+                                     m5_unordered && first == 0, &cmdbuf);
       compute_commands = cdm_dispatch_count - first;
    } else if (compute && !split_compute) {
       /* Barrier on previous submission */
