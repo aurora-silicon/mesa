@@ -1,6 +1,9 @@
 #include "agx3_rt_gen1_default.h"
 #include "agx3_binder.h"
 #include "agx3_pack.h"
+#include "agx3_cf_core.h"
+#include "agx3_rt_gen1_stall.h"
+#include <stdint.h>
 #include <string.h>
 #define KV(f, v) {(f), (v)}
 static const uint8_t default_body_prefix_end[4] = {0x0e, 0x00, 0x00, 0x00};
@@ -13,16 +16,33 @@ agx3_rt_gen1_default_body_generate(uint8_t out[AGX3_RT_GEN1_DEFAULT_BODY_MAX_SIZ
    memcpy(staged, default_body_prefix_end, sizeof(default_body_prefix_end));
    for (unsigned i = 2; i < 32; ++i) staged[2 * i] = 0x06;
    used = 64;
+   /* G15G stall pads (agx3_rt_gen1_stall.h) move the code after them, so
+    * every op records its unpadded and padded offsets and the forward bn
+    * displacements, which are written for the unpadded body, are rebased
+    * afterwards. With the pads off this is the original byte stream. */
+   size_t orig_at[64], new_at[64], orig_used = used;
+   int64_t disp[64];
+   bool is_bn[64];
+   unsigned nops = 0;
+#define OP_EMIT(name, ep, fields, nf) do { \
+   uint8_t b[16], n; \
+   if (nops >= 64 || !agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, name, ep, fields, \
+      nf, NULL, 0, b, &n)) return false; \
+   uint8_t pad[8]; \
+   const unsigned np = agx3_rt_gen1_stall_pad( \
+      agx3_rt_gen1_fields_wait(name, ep, fields, nf), pad); \
+   if (used + np + n > sizeof(staged)) return false; \
+   memcpy(staged + used, pad, np); used += np; \
+   orig_at[nops] = orig_used; new_at[nops] = used; \
+   is_bn[nops] = name == AGX3_MN_bn; \
+   disp[nops] = (nf) ? (int64_t)(fields)[0].value : 0; \
+   memcpy(staged + used, b, n); used += n; orig_used += n; nops++; \
+} while (0)
 #define OP(name, ep, ...) do { \
-   const struct agx3_field_kv fields[] = {__VA_ARGS__}; uint8_t n; \
-   if (!agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, name, ep, fields, \
-      sizeof(fields) / sizeof(fields[0]), NULL, 0, staged + used, &n)) return false; \
-   used += n; \
+   const struct agx3_field_kv fields[] = {__VA_ARGS__}; \
+   OP_EMIT(name, ep, fields, sizeof(fields) / sizeof(fields[0])); \
 } while (0)
-#define OP0(name, ep) do { uint8_t n; \
-   if (!agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, name, ep, NULL, 0, NULL, 0, staged + used, &n)) return false; \
-   used += n; \
-} while (0)
+#define OP0(name, ep) OP_EMIT(name, ep, (const struct agx3_field_kv *)NULL, 0)
    OP(AGX3_MN_rld, 0, KV(9, 2), KV(10, 1), KV(12, 1), KV(21, 57), KV(23, 7), KV(24, 1), KV(38, 1));
    OP(AGX3_MN_rld, 0, KV(2, 2), KV(9, 2), KV(10, 1), KV(12, 2), KV(21, 7), KV(23, 7), KV(24, 1), KV(38, 1));
    OP(AGX3_MN_imadd, 0, KV(9, 2), KV(10, 2), KV(23, 2), KV(24, 1), KV(27, 1), KV(32, 4), KV(38, 3), KV(39, 1), KV(53, 1), KV(54, 1), KV(60, 1));
@@ -61,6 +81,31 @@ agx3_rt_gen1_default_body_generate(uint8_t out[AGX3_RT_GEN1_DEFAULT_BODY_MAX_SIZ
    OP0(AGX3_MN_end, 0);
 #undef OP
 #undef OP0
+#undef OP_EMIT
+   for (unsigned i = 0; i < nops; ++i) {
+      if (!is_bn[i] || agx3_rt_gen1_get_stall_mode() == AGX_STALLS_OFF)
+         continue;
+      const size_t target = orig_at[i] + disp[i];
+      size_t new_target = target == orig_used ? used : SIZE_MAX;
+      for (unsigned j = 0; j < nops; ++j) {
+         if (orig_at[j] == target) {
+            /* Land on the target's pad. */
+            new_target = j ? new_at[j - 1] + (orig_at[j] - orig_at[j - 1]) : 64;
+            break;
+         }
+      }
+      /* agx3_cf_patch_branch() ORs the displacement into the branch, so
+       * start again from the zero-displacement form. */
+      uint8_t blank[16], bn_len;
+      if (new_target == SIZE_MAX ||
+          !agx3_cf_branch(AGX_ISA_ENCODING_AGX3B, true, blank, &bn_len) ||
+          bn_len != 10)
+         return false;
+      memcpy(staged + new_at[i], blank, bn_len);
+      if (!agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B, true, staged + new_at[i],
+                                (int64_t)new_target - (int64_t)new_at[i]))
+         return false;
+   }
    if (used > sizeof(staged)) return false;
    memcpy(out, staged, used);
    *length = used;

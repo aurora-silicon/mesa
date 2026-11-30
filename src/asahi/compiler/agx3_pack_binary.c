@@ -308,6 +308,25 @@ agx3_append(struct util_dynarray *emission, const uint8_t *bytes, uint8_t len)
    return true;
 }
 
+/* G15G scheduling stalls (EXPERIMENT, see agx_chip_stall_mode()). Set per
+ * agx3_pack_binary() call; shaders compile concurrently. */
+static __thread enum agx_stall_mode agx3_stall_mode;
+
+/* Apple's G15G pad in front of an instruction that waits on `mask`: a nop
+ * carrying the same wait (nop_ep0 bits 10..15 = slots 1..6), then three plain
+ * nops. ALL mode pads every instruction, with a plain first nop when there is
+ * no wait. */
+static bool
+agx3_stall_pad(struct util_dynarray *emission, uint16_t mask)
+{
+   if (agx3_stall_mode == AGX_STALLS_OFF ||
+       (agx3_stall_mode == AGX_STALLS_RULE && !mask))
+      return true;
+   const uint8_t pad[8] = {0x06, (uint8_t)((mask & 0x3f) << 2), 0x06, 0,
+                           0x06, 0, 0x06, 0};
+   return agx3_append(emission, pad, sizeof(pad));
+}
+
 static enum agx3_sel_op
 agx3_map_opcode(unsigned op)
 {
@@ -8519,6 +8538,7 @@ agx3_retire_slots_noop(struct util_dynarray *emission, enum agx_isa_encoding enc
    uint8_t bytes[AGX3_ALU_MAX_LENGTH];
    uint8_t len = 0;
    return agx3_band_carrier(enc, 0, mask, bytes, &len) &&
+          agx3_stall_pad(emission, mask) &&
           agx3_append(emission, bytes, len);
 }
 
@@ -8542,7 +8562,8 @@ agx3_retire_wait_on(struct util_dynarray *emission, enum agx_isa_encoding enc,
                           bytes, &len)
       : agx3_alu_band_identity_wait(enc, reg.value, mask, bytes, &len);
    agx3_native_stats.wait_carriers += ok;
-   return ok && agx3_append(emission, bytes, len);
+   return ok && agx3_stall_pad(emission, mask) &&
+          agx3_append(emission, bytes, len);
 }
 
 /* Carry a result-producing instruction's complete logical wait on its own
@@ -12537,6 +12558,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
 
    agx3_carrier1140 = enc == AGX_ISA_ENCODING_AGX3C &&
                       ctx->key->dev.emit_agx3d;
+   agx3_stall_mode = enc == AGX_ISA_ENCODING_AGX3B
+                        ? agx_chip_stall_mode(ctx->key->dev.chip)
+                        : AGX_STALLS_OFF;
    agx3_r0_inflight = 0;
    agx3_native_stats = (struct agx3_native_stats){0};
 
@@ -15070,6 +15094,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             (I->op == AGX_OPCODE_ELSE_ICMP || I->op == AGX_OPCODE_ELSE_FCMP ||
              I->op == AGX_OPCODE_POP_EXEC ||
              I->op == AGX_OPCODE_JMP_EXEC_NONE_AFTER);
+         /* G15G: the stall goes in front of everything this instruction
+          * emits (its carriers and staging included), so whichever of its
+          * hardware instructions carries the wait finds it retired at least
+          * three nops earlier. */
+         if (!agx3_stall_pad(emission, wait))
+            goto fail;
          const off_t span_start = emission->size;
          if (early_compare) {
             const struct agx3_instr_span span = {

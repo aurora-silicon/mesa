@@ -4,15 +4,21 @@
 #include "agx3_isel_core.h"
 #include "agx3_cf_core.h"
 #include "agx3_pack.h"
+#include "agx3_rt_gen1_stall.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#define CAPACITY 16384u
+#define CAPACITY 65536u
 #include "agx3_rt_gen1_triangle_ops.h"
 #define TRI_COUNT (sizeof(agx3_rt_gen1_triangle_ops)/sizeof(agx3_rt_gen1_triangle_ops[0]))
-struct stream {uint8_t bytes[CAPACITY];size_t size;bool ok;};
-static void append(struct stream *s,const uint8_t *bytes,unsigned n,const char *name,int original){(void)name;(void)original;if(!n||n>16||s->size+n>CAPACITY){s->ok=false;return;}memcpy(s->bytes+s->size,bytes,n);s->size+=n;}
+/* np = size without stall pads; map = (np, padded start incl. its pad) per instruction, for the fixed-displacement branch. */
+struct stream {uint8_t bytes[CAPACITY];size_t size;bool ok;size_t np;unsigned nmap;uint32_t map_np[8192],map_at[8192];};
+static void raw(struct stream *s,const uint8_t *bytes,unsigned n){if(n>16||s->size+n>CAPACITY){s->ok=false;return;}memcpy(s->bytes+s->size,bytes,n);s->size+=n;}
+/* G15G stall pad (agx3_rt_gen1_stall.h) in front of an instruction waiting on mask. */
+static void stall(struct stream *s,uint16_t mask){uint8_t pad[8];if(s->nmap>=8192){s->ok=false;return;}s->map_np[s->nmap]=s->np;s->map_at[s->nmap++]=s->size;raw(s,pad,agx3_rt_gen1_stall_pad(mask,pad));}
+/* Helper instructions carry no waits: padded only in ALL mode. */
+static void append(struct stream *s,const uint8_t *bytes,unsigned n,const char *name,int original){(void)name;(void)original;if(!n){s->ok=false;return;}stall(s,0);raw(s,bytes,n);s->np+=n;}
 /* Fail the stream (s->ok = false) and return from the emitting function */
 #define RT_ENSURE(x) do { if (!(x)) { s->ok = false; return; } } while (0)
 static void fsel(struct stream *s,unsigned dest,unsigned a,unsigned b,unsigned cond,unsigned t,bool ti,unsigned f,bool fi,bool absolute,const char *name){
@@ -151,7 +157,7 @@ static void finish_second(struct stream *s){
  imm16(s,98,32768,"unsafe-edge-mask");bitreg(s,AGX3_ALU_BAND,98,96,98,"unsafe-edge-test");isel(s,16,98,0,true,16,false,99,false,"qualified-policy-or-native");isel(s,16,97,7,true,99,false,16,false,"degenerate-projection-preserves-native");
 }
 static void body(struct stream *s,bool corrected){
- size_t positions[TRI_COUNT];
+ size_t positions[TRI_COUNT],at[TRI_COUNT],at_np[TRI_COUNT];
  for(unsigned j=0;j<TRI_COUNT;j++){
   const struct agx3_rt_gen1_native_op *op=&agx3_rt_gen1_triangle_ops[j];positions[j]=s->size;
   if(corrected&&op->offset==620)prepare_policy(s,false);
@@ -159,21 +165,30 @@ static void body(struct stream *s,bool corrected){
   uint8_t bytes[16],n;
   if(op->target!=UINT32_MAX)RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B,true,bytes,&n));
   else RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B,op->name,op->ep,op->fields,op->nfields,NULL,0,bytes,&n));
-  RT_ENSURE(n==op->size);append(s,bytes,n,agx3_mnemonic_name(op->name),op->offset);
+  RT_ENSURE(n==op->size);stall(s,op->target!=UINT32_MAX?0:agx3_rt_gen1_fields_wait(op->name,op->ep,op->fields,op->nfields));at[j]=s->size;at_np[j]=s->np;raw(s,bytes,n);s->np+=n;
   if(corrected){switch(op->offset){case 648:residual_zero(s,72,10,76,78,1,512,1024);break;case 700:residual_zero(s,80,82,84,86,2,2048,4096);break;case 722:residual_zero(s,88,18,90,92,4,8192,16384);break;case 908:finish_policy(s,72);break;
    /* Triangle B: edge v2-v3 (products 38/16, residuals 24/4), edge v1-v3
     * (76/14, residuals 48/2), then its validity, which the native code
     * leaves in 16. */
    case 1148:residual_zero(s,38,16,24,4,2,2048,4096);break;case 1170:residual_zero(s,76,14,48,2,4,8192,16384);break;case 1390:finish_second(s);break;default:break;}}
  }
- for(unsigned j=0;j<TRI_COUNT;j++)if(agx3_rt_gen1_triangle_ops[j].target!=UINT32_MAX){size_t at=positions[j],target=positions[agx3_rt_gen1_triangle_ops[j].target];RT_ENSURE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B,true,s->bytes+at,(int64_t)target-(int64_t)at));}
+ for(unsigned j=0;j<TRI_COUNT;j++)if(agx3_rt_gen1_triangle_ops[j].target!=UINT32_MAX){size_t at_=at[j],target=positions[agx3_rt_gen1_triangle_ops[j].target];RT_ENSURE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B,true,s->bytes+at_,(int64_t)target-(int64_t)at_));}
+ /* A branch with a fixed displacement (no op target) keeps the target it has without pads. */
+ if(agx3_rt_gen1_get_stall_mode()!=AGX_STALLS_OFF)for(unsigned j=0;j<TRI_COUNT;j++){const struct agx3_rt_gen1_native_op *op=&agx3_rt_gen1_triangle_ops[j];
+  if(op->target!=UINT32_MAX||(op->name!=AGX3_MN_b&&op->name!=AGX3_MN_bn))continue;
+  RT_ENSURE(op->nfields==1&&op->fields[0].field==0);int64_t d=(int64_t)(op->fields[0].value<<16)>>16;int64_t t=(int64_t)at_np[j]+d;size_t to=SIZE_MAX;
+  for(unsigned k=0;k<s->nmap;k++)if((int64_t)s->map_np[k]==t){to=s->map_at[k];break;}
+  RT_ENSURE(to!=SIZE_MAX);uint8_t blank[16],bn;const bool is_bn=op->name==AGX3_MN_bn;RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B,is_bn,blank,&bn)&&bn==op->size);memcpy(s->bytes+at[j],blank,bn);
+  RT_ENSURE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B,is_bn,s->bytes+at[j],(int64_t)to-(int64_t)at[j]));}
 }
 #undef RT_ENSURE
 bool
 agx3_rt_gen1_triangle_body_generate(uint8_t *out, size_t capacity, size_t *length)
 {
    static const uint8_t prefix[4] = {0x0e, 0, 0, 0};
-   struct stream s = {.ok = true};
+   static __thread struct stream s;
+   memset(&s, 0, sizeof(s));
+   s.ok = true;
    body(&s, true);
    if (!s.ok || 64 + s.size > capacity) return false;
    memset(out, 0, 64);

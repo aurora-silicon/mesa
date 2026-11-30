@@ -24,6 +24,7 @@
 #include "asahi/compiler/agx3_rt_gen1_instance_push.h"
 #include "asahi/compiler/agx3_rt_gen1_clique.h"
 #include "asahi/compiler/agx3_rt_gen1_runtime_tables.h"
+#include "asahi/compiler/agx3_rt_gen1_stall.h"
 #include "util/u_dl.h"
 #include "util/cache_ops.h"
 #include "hk_agx3_as_layout.h"
@@ -2222,10 +2223,17 @@ static bool
 hk_gen1_rq_init_generated(struct hk_device *dev)
 {
    static uint64_t rows[AGX3_RT_GEN1_RUNTIME_MAP_ROWS][3];
-   static uint8_t body[0x4000];
+   static uint8_t body[0x10000];
    uint8_t entry[AGX3_RT_GEN1_ENTRY_MAX_SIZE], constants[AGX3_RT_GEN1_DEFAULT_CONSTANTS_SIZE];
    const uint8_t *table;
    size_t body_length, entry_length, table_length;
+   /* EXPERIMENT: G15G stall pads in the hand-assembled programs
+    * (HK_G15G_STALLS, agx_chip_stall_mode()). ALL does not fit: the padded
+    * triangle body (19354 B) overflows its 16 KiB slot binding, so the
+    * runtime programs take the RULE pads under ALL too. */
+   const enum agx_stall_mode rt_stalls = agx_chip_stall_mode(dev->dev.chip);
+   agx3_rt_gen1_set_stall_mode(rt_stalls == AGX_STALLS_ALL ? AGX_STALLS_RULE
+                                                           : rt_stalls);
    dev->gen1_rq_maps = calloc(630, 3 * sizeof(uint64_t));
    dev->gen1_rq_user_image = malloc(0x60000);
    if (!dev->gen1_rq_maps || !dev->gen1_rq_user_image ||
@@ -2249,29 +2257,35 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    memset(code, 0, 11108352);
    for (unsigned slot = 0; slot < AGX3_RT_GEN1_RUNTIME_SLOTS; ++slot) {
       if (!agx3_rt_gen1_stub_body_generate(slot, body, sizeof(body), &body_length)) goto fail;
-      memcpy(code + rows[slot * 3][0], body, body_length);
+      if (body_length > rows[slot * 3][1]) goto fail;
+   memcpy(code + rows[slot * 3][0], body, body_length);
       if (!agx3_rt_gen1_runtime_constants(slot, &table, &table_length) || table_length > rows[slot * 3 + 1][1])
          goto fail;
       memcpy(code + rows[slot * 3 + 1][0], table, table_length);
    }
    if (!agx3_rt_gen1_instance_push_body_generate(body, sizeof(body), &body_length)) goto fail;
    agx3_rt_gen1_instance_push_constants(&table, &table_length);
+   if (body_length > rows[AGX3_RT_GEN1_INSTANCE_PUSH_SLOT * 3][1]) goto fail;
    memcpy(code + rows[AGX3_RT_GEN1_INSTANCE_PUSH_SLOT * 3][0], body, body_length);
    memcpy(code + rows[AGX3_RT_GEN1_INSTANCE_PUSH_SLOT * 3 + 1][0], table, table_length);
    for (unsigned i = 0, slot; agx3_rt_gen1_clique_slot(i, &slot); ++i) {
       if (!agx3_rt_gen1_clique_body_generate(slot, body, sizeof(body), &body_length)) goto fail;
-      memcpy(code + rows[slot * 3][0], body, body_length);
+      if (body_length > rows[slot * 3][1]) goto fail;
+   memcpy(code + rows[slot * 3][0], body, body_length);
    }
    if (!agx3_rt_gen1_default_body_generate(body, &body_length)) goto fail;
    agx3_rt_gen1_default_constants(constants);
+   if (body_length > rows[0][1]) goto fail;
    memcpy(code + rows[0][0], body, body_length);
    memcpy(code + rows[1][0], constants, sizeof(constants));
    if (!agx3_rt_gen1_triangle_body_generate(body, sizeof(body), &body_length)) goto fail;
    agx3_rt_gen1_triangle_constants(&table, &table_length);
+   if (body_length > rows[AGX3_RT_GEN1_TRIANGLE_SLOT * 3][1]) goto fail;
    memcpy(code + rows[AGX3_RT_GEN1_TRIANGLE_SLOT * 3][0], body, body_length);
    memcpy(code + rows[AGX3_RT_GEN1_TRIANGLE_SLOT * 3 + 1][0], table, table_length);
    if (!agx3_rt_gen1_aabb_body_generate(body, sizeof(body), &body_length)) goto fail;
    agx3_rt_gen1_aabb_constants(&table, &table_length);
+   if (body_length > rows[AGX3_RT_GEN1_AABB_SLOT * 3][1]) goto fail;
    memcpy(code + rows[AGX3_RT_GEN1_AABB_SLOT * 3][0], body, body_length);
    memcpy(code + rows[AGX3_RT_GEN1_AABB_SLOT * 3 + 1][0], table, table_length);
    agx3_rt_gen1_runtime_ift(ift);

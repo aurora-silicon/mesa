@@ -4,15 +4,20 @@
 #include "agx3_isel_core.h"
 #include "agx3_cf_core.h"
 #include "agx3_pack.h"
+#include "agx3_rt_gen1_stall.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#define CAPACITY 16384u
+#define CAPACITY 65536u
 #include "agx3_rt_gen1_aabb_ops.h"
 #define AABB_COUNT (sizeof(agx3_rt_gen1_aabb_ops)/sizeof(agx3_rt_gen1_aabb_ops[0]))
 struct stream {uint8_t bytes[CAPACITY];size_t size;bool ok;};
-static void append(struct stream *s,const uint8_t *bytes,unsigned n,const char *name,int original){(void)name;(void)original;if(!n||n>16||s->size+n>CAPACITY){s->ok=false;return;}memcpy(s->bytes+s->size,bytes,n);s->size+=n;}
+static void raw(struct stream *s,const uint8_t *bytes,unsigned n){if(n>16||s->size+n>CAPACITY){s->ok=false;return;}memcpy(s->bytes+s->size,bytes,n);s->size+=n;}
+/* G15G stall pad (agx3_rt_gen1_stall.h) in front of an instruction waiting on mask. */
+static void stall(struct stream *s,uint16_t mask){uint8_t pad[8];raw(s,pad,agx3_rt_gen1_stall_pad(mask,pad));}
+/* Helper instructions carry no waits: padded only in ALL mode. */
+static void append(struct stream *s,const uint8_t *bytes,unsigned n,const char *name,int original){(void)name;(void)original;if(!n){s->ok=false;return;}stall(s,0);raw(s,bytes,n);}
 /* Fail the stream (s->ok = false) and return from the emitting function */
 #define RT_ENSURE(x) do { if (!(x)) { s->ok = false; return; } } while (0)
 static void fselect(struct stream *s,unsigned dest,bool narrow,unsigned a,unsigned b,bool immediate,unsigned condition,unsigned t,bool ti,unsigned f,bool fi,unsigned wait,bool discard_source,const char *name){
@@ -33,21 +38,22 @@ static void guard(struct stream *s,unsigned flag,unsigned dest,bool upper,const 
  }
 }
 static void body(struct stream *s,bool corrected){
- size_t positions[AABB_COUNT];
+ size_t positions[AABB_COUNT],at[AABB_COUNT];
  for(unsigned j=0;j<AABB_COUNT;j++){
   const struct agx3_rt_gen1_native_op *op=&agx3_rt_gen1_aabb_ops[j];positions[j]=s->size;
   
-  uint8_t bytes[16],n;
+  uint8_t bytes[16],n;uint16_t wait=0;
   if(op->target!=UINT32_MAX){RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B,true,bytes,&n));}
   else{
    struct agx3_field_kv fields[48];memcpy(fields,op->fields,sizeof(fields));
-   if(corrected&&op->offset==380){RT_ENSURE(agx3_alu_f32rcp(AGX_ISA_ENCODING_AGX3B,48,12,AGX3_ALU_HINT_NONE,true,63,bytes,&n));}
+   if(corrected&&op->offset==380){RT_ENSURE(agx3_alu_f32rcp(AGX_ISA_ENCODING_AGX3B,48,12,AGX3_ALU_HINT_NONE,true,63,bytes,&n));wait=63;}
    else {
     if(corrected&&op->offset==652){bool found=false;for(unsigned k=0;k<op->nfields;k++)if(fields[k].field==110){RT_ENSURE(fields[k].value==1);fields[k].value=6;found=true;}RT_ENSURE(found);}
     RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B,op->name,op->ep,fields,op->nfields,NULL,0,bytes,&n));
+    wait=agx3_rt_gen1_fields_wait(op->name,op->ep,fields,op->nfields);
    }
   }
-  RT_ENSURE(n==op->size);append(s,bytes,n,agx3_mnemonic_name(op->name),op->offset);
+  RT_ENSURE(n==op->size);stall(s,wait);at[j]=s->size;raw(s,bytes,n);
   if(corrected){
    switch(op->offset){
    case 380:state(s,9,0,6,10,12,0,"x");state(s,57,2,36,14,16,0,"y");state(s,59,4,38,18,20,0,"z");break;
@@ -60,7 +66,7 @@ static void body(struct stream *s,bool corrected){
    }
   }
  }
- for(unsigned j=0;j<AABB_COUNT;j++)if(agx3_rt_gen1_aabb_ops[j].target!=UINT32_MAX){size_t at=positions[j],target=positions[agx3_rt_gen1_aabb_ops[j].target];RT_ENSURE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B,true,s->bytes+at,(int64_t)target-(int64_t)at));}
+ for(unsigned j=0;j<AABB_COUNT;j++)if(agx3_rt_gen1_aabb_ops[j].target!=UINT32_MAX){size_t at_=at[j],target=positions[agx3_rt_gen1_aabb_ops[j].target];RT_ENSURE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B,true,s->bytes+at_,(int64_t)target-(int64_t)at_));}
 }
 #undef RT_ENSURE
 bool

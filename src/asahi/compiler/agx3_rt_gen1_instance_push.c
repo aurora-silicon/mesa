@@ -1,23 +1,26 @@
 #include "agx3_rt_gen1_instance_push.h"
 #include "agx3_binder.h"
 #include "agx3_cf_core.h"
+#include "agx3_rt_gen1_stall.h"
 #include <string.h>
-#define CAPACITY 16384u
+#define CAPACITY 65536u
 #include "agx3_rt_gen1_instance_push_ops.h"
 #define PUSH_COUNT (sizeof(agx3_rt_gen1_instance_push_ops)/sizeof(agx3_rt_gen1_instance_push_ops[0]))
 struct stream {uint8_t bytes[CAPACITY];size_t size;bool ok;};
-static void append(struct stream *s,const uint8_t *bytes,unsigned n){if(!n||n>16||s->size+n>CAPACITY){s->ok=false;return;}memcpy(s->bytes+s->size,bytes,n);s->size+=n;}
+static void append(struct stream *s,const uint8_t *bytes,unsigned n){if(n>16||s->size+n>CAPACITY){s->ok=false;return;}memcpy(s->bytes+s->size,bytes,n);s->size+=n;}
 #define CHECK(x) do { if (!(x)) { s->ok = false; return; } } while (0)
 static void body(struct stream *s){
- size_t positions[PUSH_COUNT];
+ size_t positions[PUSH_COUNT],at[PUSH_COUNT];
  for(unsigned j=0;j<PUSH_COUNT;j++){
   const struct agx3_rt_gen1_native_op *op=&agx3_rt_gen1_instance_push_ops[j];positions[j]=s->size;
   uint8_t bytes[16],n;
   if(op->target!=UINT32_MAX){CHECK(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B,true,bytes,&n));}
   else{CHECK(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B,op->name,op->ep,op->fields,op->nfields,NULL,0,bytes,&n));}
-  CHECK(n==op->size);append(s,bytes,n);
+  CHECK(n==op->size);
+  {uint8_t pad[8];append(s,pad,agx3_rt_gen1_stall_pad(op->target!=UINT32_MAX?0:agx3_rt_gen1_fields_wait(op->name,op->ep,op->fields,op->nfields),pad));}
+  at[j]=s->size;append(s,bytes,n);
  }
- for(unsigned j=0;j<PUSH_COUNT;j++)if(agx3_rt_gen1_instance_push_ops[j].target!=UINT32_MAX){size_t at=positions[j],target=positions[agx3_rt_gen1_instance_push_ops[j].target];CHECK(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B,true,s->bytes+at,(int64_t)target-(int64_t)at));}
+ for(unsigned j=0;j<PUSH_COUNT;j++)if(agx3_rt_gen1_instance_push_ops[j].target!=UINT32_MAX){size_t at_=at[j],target=positions[agx3_rt_gen1_instance_push_ops[j].target];CHECK(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B,true,s->bytes+at_,(int64_t)target-(int64_t)at_));}
 }
 #undef CHECK
 bool

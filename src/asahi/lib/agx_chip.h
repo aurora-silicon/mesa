@@ -28,6 +28,8 @@
 
 #ifndef __OPENCL_VERSION__
 #include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
 #endif
 
 /* Instruction set. Apple's compiler names these agx2 and agx3, and the low
@@ -1544,6 +1546,31 @@ bool agx_chip_uses_legacy_precompiled_programs(enum agx_chip chip);
 bool agx_chip_has_hardware_ray_tracing(enum agx_chip chip);
 
 bool agx_chip_needs_scheduling_stalls(enum agx_chip chip);
+
+/* EXPERIMENT (lane RT-HVTRACE, not for merge): how the AGX3 emitters honour
+ * AGX_QUIRK_SCHEDULING_STALLS. Selected by HK_G15G_STALLS=0|rule|all and only
+ * on a chip that needs scheduling stalls; everything else is OFF.
+ *  RULE: Apple's G15G rule -- every instruction that carries a scoreboard wait
+ *        mask W is preceded by nop(W) and three plain nops.
+ *  ALL:  RULE, plus four plain nops before every other instruction. */
+enum agx_stall_mode {
+   AGX_STALLS_OFF = 0,
+   AGX_STALLS_RULE,
+   AGX_STALLS_ALL,
+};
+
+static inline enum agx_stall_mode
+agx_chip_stall_mode(enum agx_chip chip)
+{
+   if (!(agx_chip_info(chip)->quirks & AGX_QUIRK_SCHEDULING_STALLS))
+      return AGX_STALLS_OFF;
+   const char *v = getenv("HK_G15G_STALLS");
+   if (v && !strcmp(v, "rule"))
+      return AGX_STALLS_RULE;
+   if (v && !strcmp(v, "all"))
+      return AGX_STALLS_ALL;
+   return AGX_STALLS_OFF;
+}
 
 /* AGX2 (G13/G14 via simd_matrix_fmadd and software fallback for partial
  * subgroups; G15P is an uncharacterized A16 part), every AGX3B part
