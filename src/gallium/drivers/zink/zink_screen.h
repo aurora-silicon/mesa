@@ -37,6 +37,12 @@ void
 zink_init_screen_pipeline_libs(struct zink_screen *screen);
 
 
+static inline void
+zink_flush_queue_job_done(void *job, void *gdata, int thread_index)
+{
+   p_atomic_dec(&((struct zink_screen *)gdata)->flush_queue_jobs);
+}
+
 /* update last_finished to account for batch_id wrapping */
 static inline void
 zink_screen_update_last_finished(struct zink_screen *screen, uint64_t batch_id)

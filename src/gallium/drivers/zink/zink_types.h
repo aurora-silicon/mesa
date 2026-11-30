@@ -1530,6 +1530,7 @@ struct zink_screen {
    VkSemaphore sem;
    VkFence fence;
    struct util_queue flush_queue;
+   uint32_t flush_queue_jobs; //flush_queue jobs that have not finished
    simple_mtx_t copy_context_lock;
    struct zink_context *copy_context;
 

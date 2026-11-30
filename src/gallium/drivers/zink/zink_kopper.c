@@ -973,8 +973,9 @@ zink_kopper_present_queue(struct zink_screen *screen, struct zink_resource *res,
       p_atomic_inc(&cpi->swapchain->async_presents);
       struct pipe_resource *pres = NULL;
       pipe_resource_reference(&pres, &res->base.b);
+      p_atomic_inc(&screen->flush_queue_jobs);
       util_queue_add_job(&screen->flush_queue, cpi, &cdt->swapchain->present_fence,
-                         kopper_present, NULL, 0);
+                         kopper_present, zink_flush_queue_job_done, 0);
    } else {
       if (screen->threaded_submit)
          util_queue_finish(&screen->flush_queue);
