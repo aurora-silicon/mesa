@@ -5691,14 +5691,15 @@ zink_image_copy_buffer(struct pipe_context *pctx,
                        unsigned level,
                        const struct pipe_box *box)
 {
-   /* convert bytes to texels */
+   /* convert bytes to texels; 0 means tightly packed in both APIs */
    struct pipe_resource *img = pdst->target != PIPE_BUFFER ? pdst : psrc;
    unsigned stride = buffer_stride ?
                      buffer_stride / util_format_get_blocksize(img->format) * util_format_get_blockwidth(img->format) :
-                     util_format_get_nblocksx(img->format, box->width);
+                     0;
    unsigned layer_stride = buffer_layer_stride ?
-                           buffer_layer_stride / buffer_stride * util_format_get_blockheight(img->format) :
-                           util_format_get_nblocksy(img->format, box->height);
+                           buffer_layer_stride / (buffer_stride ? buffer_stride : util_format_get_stride(img->format, box->width)) *
+                           util_format_get_blockheight(img->format) :
+                           0;
 
    zink_copy_image_buffer(zink_context(pctx), zink_resource(pdst), zink_resource(psrc),
                           buffer_offset, stride, layer_stride, level, box, 0);
