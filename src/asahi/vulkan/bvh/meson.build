@@ -22,23 +22,30 @@ hk_bvh_includes = files(
 # family.
 hk_bvh_spv = []
 foreach s : [['encode.comp', 'hk_encode'], ['write.comp', 'hk_bvh_write'],
+             ['soft_copy.comp', 'hk_bvh_soft_copy'],
              ['agx3_leaf.comp', 'hk_agx3_refit_encode', '-DHK_AGX3_REFIT=1'],
              ['agx3_leaf.comp', 'hk_agx3_refit_encode_triangles', '-DHK_AGX3_REFIT_TRIANGLES=1'],
+             ['agx3_leaf.comp', 'hk_agx3_refit_encode_triangles_direct', '-DHK_AGX3_REFIT_DIRECT=1'],
              ['agx3_batch_build_leaf.comp', 'hk_agx3_batch_build_leaf'],
              ['agx3_refit.comp', 'hk_agx3_refit'],
              ['agx3_refit.comp', 'hk_agx3_refit_propagate', '-DHK_AGX3_REFIT_ONLY_PHASE=2u'],
              ['agx3_refit.comp', 'hk_agx3_refit_inner', '-DHK_AGX3_REFIT_ONLY_PHASE=5u'],
+             ['agx3_refit.comp', 'hk_agx3_refit_top', '-DHK_AGX3_REFIT_TOP=1'],
              ['agx3_refit_leaf.comp', 'hk_agx3_refit_leaf'],
              ['agx3_m5_legacy_leaf.comp', 'hk_agx3_m5_legacy_leaf'],
              ['agx3_m5_legacy_envelope.comp', 'hk_agx3_m5_legacy_envelope'],
              ['agx3_m5_legacy_plan.comp', 'hk_agx3_m5_legacy_plan'],
              ['agx3_m5_legacy_refit.comp', 'hk_agx3_m5_legacy_refit'],
+             ['agx3_m5_legacy_refit.comp', 'hk_agx3_m5_legacy_refit_batched', '-DHK_M5_REFIT_BATCHED=1'],
+             ['agx3_m5_legacy_leaf.comp', 'hk_agx3_m5_legacy_leaf_batched', '-DHK_M5_LEAF_BATCHED=1'],
              ['agx3_leaf.comp', 'hk_agx3_gen1_leaf'],
              ['agx3_leaf.comp', 'hk_agx3_gen1_leaf_pairs', '-DHK_AGX3_LEAF_PAIRS=1'],
              ['agx3_leaf.comp', 'hk_agx3_gen1_leaf_instances', '-DHK_AGX3_LEAF_ONLY=2'],
              ['agx3_envelope.comp', 'hk_agx3_gen1_envelope'],
              ['agx3_plan.comp', 'hk_agx3_gen1_plan'],
              ['agx3_plan.comp', 'hk_agx3_gen1_plan_pairs', '-DHK_AGX3_PLAN_PAIRS=1'],
+             ['agx3_plan.comp', 'hk_agx3_gen1_plan_fused', '-DHK_AGX3_PLAN_FUSED=1'],
+             ['agx3_plan.comp', 'hk_agx3_gen1_plan_fused_pairs', '-DHK_AGX3_PLAN_FUSED_PAIRS=1'],
              ['vertex_table.comp', 'hk_vertex_table']]
   command = [
     prog_glslang, '-V',
@@ -58,21 +65,4 @@ foreach s : [['encode.comp', 'hk_encode'], ['write.comp', 'hk_bvh_write'],
     command : command,
     depend_files : [vk_bvh_includes, hk_bvh_includes],
   )
-endforeach
-
-# A dense GPU-built map batches independent native AS node jobs (M5). Reuse
-# each encoder's exact node/envelope arithmetic; only the argument transport
-# differs.
-foreach s : [['agx3_m5_legacy_plan.comp', 'hk_agx3_batch_plan'],
-             ['agx3_m5_legacy_leaf.comp', 'hk_agx3_batch_leaf'],
-             ['agx3_m5_legacy_envelope.comp', 'hk_agx3_batch_envelope']]
-  command = [prog_glslang, '-V', '-DHK_AGX3_BATCH=1',
-    '-I' + vk_bvh_include_dir, '-I' + hk_bvh_include_dir,
-    '-I' + dir_source_root + '/src/asahi/vulkan',
-    '--target-env', 'spirv1.5', '-x', '-o', '@OUTPUT@', '@INPUT@']
-  command += glslang_quiet
-  command += vk_glsl_shader_preamble
-  hk_bvh_spv += custom_target(s[1] + '.spv.h', input : s[0],
-    output : s[1] + '.spv.h', command : command,
-    depend_files : [vk_bvh_includes, hk_bvh_includes])
 endforeach

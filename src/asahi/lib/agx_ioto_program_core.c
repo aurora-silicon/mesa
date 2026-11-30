@@ -8,51 +8,11 @@
 
 #include "agx_ioto_core.h"
 #include "agx_ioto_load_core.h"
+#include "agx3_code_container_core.h"
 
-#include "util/u_debug.h"
 
 #include <string.h>
 #include <stdlib.h>
-
-/* Exact fixed regions surrounding the runtime state tail in the SPDX-MIT
- * m1n1 NATIVE_ADD3_SHADER witness. */
-static const uint8_t g17p_direct_add3_pre_tail[] = {
-   0x2c, 0xa0, 0x02, 0x00, 0x12, 0x08, 0x7c, 0x00,
-   0x3c, 0x80, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00,
-   0x8c, 0xa0, 0x42, 0x00, 0x00, 0x00, 0x0c, 0x00,
-   0x9c, 0x80, 0x42, 0x00, 0x04, 0x00, 0x00, 0x00,
-   0x67, 0x00, 0x54, 0x2c, 0x02, 0x00, 0x00, 0x00,
-   0x59, 0x00, 0x02, 0x40, 0x26, 0x00, 0x67, 0x00,
-   0x54, 0x24, 0x02, 0x00, 0x00, 0x00, 0x57, 0x00,
-   0x00, 0x40, 0x26, 0x00, 0x67, 0x00, 0x54, 0x30,
-   0x18, 0x00, 0x00, 0x00, 0x59, 0x04, 0x00, 0x40,
-   0x26, 0x00,
-};
-
-static const uint8_t g17p_direct_add3_post_tail[] = {
-   0x1c, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
-   0x14, 0x81, 0x11, 0x06, 0x00, 0x00, 0x00, 0x00,
-   0x0c, 0x80, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00,
-   0x9f, 0x11, 0x54, 0x00, 0x02, 0x00, 0x08, 0xa8,
-   0x10, 0x05, 0x1c, 0x80, 0x02, 0x00, 0x04, 0x00,
-   0x00, 0x00, 0x0f, 0x12, 0x54, 0x00, 0x4c, 0x00,
-   0x4b, 0x2c, 0x09, 0x44, 0x5b, 0x2e, 0x09, 0x04,
-   0x0b, 0x24, 0x09, 0x04, 0x1b, 0x26, 0x09, 0x04,
-   0x2b, 0x28, 0x09, 0x04, 0x3b, 0x2a, 0x09, 0x04,
-   0x6b, 0x30, 0x09, 0x04, 0x7b, 0x32, 0x09, 0x04,
-   0x03, 0x00, 0x07, 0x00, 0x02, 0x00, 0x00, 0x00,
-   0x60, 0x00, 0x0e, 0x00, 0x00, 0x00,
-};
-
-_Static_assert(sizeof(g17p_direct_add3_pre_tail) == 74,
-               "G17P direct-add3 pre-tail size");
-_Static_assert(sizeof(g17p_direct_add3_post_tail) == 94,
-               "G17P direct-add3 post-tail size");
-_Static_assert(sizeof(g17p_direct_add3_pre_tail) +
-                     AGX_IOTO_STATE_TAIL_TYPE0_SIZE +
-                     sizeof(g17p_direct_add3_post_tail) ==
-                  AGX_IOTO_G17P_DIRECT_ADD3_PROGRAM_SIZE,
-               "G17P direct-add3 program size");
 
 static const uint8_t
    g17p_default_profile_prefix[AGX_IOTO_G17P_DEFAULT_PROFILE_PREFIX_SIZE] = {
@@ -86,9 +46,7 @@ static bool
 fragment_pixrel_descriptor(unsigned colour_classes, bool writes_sample_mask,
                            uint16_t *out)
 {
-   if (!out ||
-       (colour_classes == 0 &&
-        !debug_get_bool_option("ASAHI_G17P_ZERO_COLOUR_RELEASE_DIAGNOSTIC", false)) ||
+   if (!out || colour_classes == 0 ||
        colour_classes >= (1u << FRAGMENT_COLOUR_PARTITIONS))
       return false;
 
@@ -243,19 +201,7 @@ static const uint8_t g17s_minimal_compute_copies[] = {
 static bool
 agx_ioto_program_target_gpu0(enum agx_chip chip)
 {
-   switch (chip) {
-   case AGX_CHIP_G15G:
-   case AGX_CHIP_G15S:
-   case AGX_CHIP_G15C:
-   case AGX_CHIP_G15D:
-   case AGX_CHIP_G16G:
-   case AGX_CHIP_G16S:
-   case AGX_CHIP_G16C:
-   case AGX_CHIP_G17P:
-      return true;
-   default:
-      return false;
-   }
+   return agx_chip_ioto_generation(chip) == AGX_IOTO_GENERATION_GPU0;
 }
 
 /* GPU0 EslBuilder appends the AGX3b LDDEV instruction directly rather than
@@ -431,93 +377,12 @@ agx_ioto_straight_line_program_compose(
                                              capacity, written);
 }
 
-static bool
-agx_ioto_g17p_direct_add3_program_relocate(uint64_t program_va,
-                                           uint8_t *pre_tail)
-{
-   const uint64_t reference_va =
-      AGX_IOTO_G17P_DIRECT_ADD3_WITNESS_PROGRAM_VA;
-   const uint64_t reference_chunk = reference_va / UINT64_C(0x2000);
-   const uint64_t target_chunk = program_va / UINT64_C(0x2000);
-   const uint16_t reference_chunk_field =
-      (uint16_t)pre_tail[6] | ((uint16_t)pre_tail[7] << 8);
-   uint16_t relocated_chunk_field;
-
-   if (target_chunk >= reference_chunk) {
-      const uint64_t delta = target_chunk - reference_chunk;
-      if (delta > UINT16_MAX - reference_chunk_field)
-         return false;
-      relocated_chunk_field = (uint16_t)(reference_chunk_field + delta);
-   } else {
-      const uint64_t delta = reference_chunk - target_chunk;
-      if (delta > reference_chunk_field)
-         return false;
-      relocated_chunk_field = (uint16_t)(reference_chunk_field - delta);
-   }
-
-   const uint16_t reference_first =
-      (uint16_t)pre_tail[0] | ((uint16_t)pre_tail[1] << 8);
-   const int32_t offset_delta =
-      (int32_t)(program_va & UINT64_C(0x3ff)) -
-      (int32_t)(reference_va & UINT64_C(0x3ff));
-   const uint16_t relocated_first =
-      (uint16_t)(reference_first + offset_delta * INT32_C(64));
-
-   pre_tail[0] = (uint8_t)relocated_first;
-   pre_tail[1] = (uint8_t)(relocated_first >> 8);
-   pre_tail[6] = (uint8_t)relocated_chunk_field;
-   pre_tail[7] = (uint8_t)(relocated_chunk_field >> 8);
-   return true;
-}
-
 bool
-agx_ioto_g17p_direct_add3_program_compose(
-   uint64_t program_va, uint64_t shader_va, void *output, size_t capacity,
-   size_t *written)
-{
-   if (!output || !written || program_va == 0 || shader_va == 0 ||
-       program_va > UINT64_C(0xffffffffffff) ||
-       shader_va > UINT64_C(0xffffffffffff) ||
-       (program_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
-       (shader_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
-       capacity < AGX_IOTO_G17P_DIRECT_ADD3_PROGRAM_SIZE)
-      return false;
-
-   uint8_t staged[AGX_IOTO_G17P_DIRECT_ADD3_PROGRAM_SIZE];
-   memcpy(staged, g17p_direct_add3_pre_tail,
-          sizeof(g17p_direct_add3_pre_tail));
-   if (!agx_ioto_g17p_direct_add3_program_relocate(program_va, staged))
-      return false;
-
-   struct agx_ioto_state_tail_output tail;
-   if (!agx_ioto_g17p_runtime_compute_tail_build(
-          shader_va, AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3, &tail) ||
-       tail.length != AGX_IOTO_STATE_TAIL_TYPE0_SIZE)
-      return false;
-
-   size_t offset = sizeof(g17p_direct_add3_pre_tail);
-   memcpy(staged + offset, tail.bytes, tail.length);
-   offset += tail.length;
-   memcpy(staged + offset, g17p_direct_add3_post_tail,
-          sizeof(g17p_direct_add3_post_tail));
-   offset += sizeof(g17p_direct_add3_post_tail);
-   if (offset != sizeof(staged))
-      return false;
-
-   memcpy(output, staged, sizeof(staged));
-   *written = sizeof(staged);
-   return true;
-}
-
-static bool
-g17p_no_resource_program_compose(
+agx_ioto_g17p_no_resource_program_compose_trusted(
    uint64_t program_va, const struct agx_ioto_state_tail_output *packed_tail,
-   void *output, size_t capacity, size_t *written, bool validate_tail)
+   void *output, size_t capacity, size_t *written)
 {
-   const bool tail_valid = validate_tail
-                              ? g17p_type0_tail_valid(packed_tail)
-                              : g17p_type0_tail_shape_valid(packed_tail);
-   if (!output || !written || !tail_valid ||
+   if (!output || !written || !g17p_type0_tail_shape_valid(packed_tail) ||
        program_va == 0 || program_va > UINT64_C(0xffffffffffff) ||
        (program_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
        capacity < AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE)
@@ -624,18 +489,6 @@ agx_ioto_g17g_no_resource_program_compose(
 }
 
 bool
-agx_ioto_g17g_resource_program_compose(
-   uint64_t program_va, const void *body, size_t body_size,
-   const struct agx_ioto_state_tail_output *packed_tail,
-   enum agx_ioto_g17g_program_stage stage,
-   void *output, size_t capacity, size_t *written)
-{
-   return agx_ioto_g17g_resource_program_compose_classes(
-      program_va, body, body_size, packed_tail, stage, 1,
-      output, capacity, written);
-}
-
-bool
 agx_ioto_g17g_resource_program_compose_classes(
    uint64_t program_va, const void *body, size_t body_size,
    const struct agx_ioto_state_tail_output *packed_tail,
@@ -723,35 +576,13 @@ agx_ioto_g17g_resource_program_compose_classes(
 }
 
 bool
-agx_ioto_g17p_no_resource_program_compose(
+agx_ioto_g17p_fragment_no_resource_program_compose_trusted(
    uint64_t program_va, const struct agx_ioto_state_tail_output *packed_tail,
-   void *output, size_t capacity, size_t *written)
-{
-   return g17p_no_resource_program_compose(
-      program_va, packed_tail, output, capacity, written, true);
-}
-
-bool
-agx_ioto_g17p_no_resource_program_compose_trusted(
-   uint64_t program_va, const struct agx_ioto_state_tail_output *packed_tail,
-   void *output, size_t capacity, size_t *written)
-{
-   return g17p_no_resource_program_compose(
-      program_va, packed_tail, output, capacity, written, false);
-}
-
-static bool
-g17p_fragment_no_resource_program_compose(
-   uint64_t program_va, const struct agx_ioto_state_tail_output *packed_tail,
-   unsigned colour_classes, void *output, size_t capacity, size_t *written,
-   bool validate_tail)
+   unsigned colour_classes, void *output, size_t capacity, size_t *written)
 {
    uint8_t pixrel[G17P_FRAGMENT_PIXREL_SIZE];
-   const bool tail_valid = validate_tail
-                              ? g17p_type0_tail_valid(packed_tail)
-                              : g17p_type0_tail_shape_valid(packed_tail);
    if (!g17p_fragment_pixrel_compose(colour_classes, false, pixrel) ||
-       !output || !written || !tail_valid ||
+       !output || !written || !g17p_type0_tail_shape_valid(packed_tail) ||
        program_va == 0 || program_va > UINT64_C(0xffffffffffff) ||
        (program_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
        capacity < AGX_IOTO_G17P_FRAGMENT_NO_RESOURCE_PROGRAM_SIZE)
@@ -776,26 +607,6 @@ g17p_fragment_no_resource_program_compose(
    memcpy(output, staged, sizeof(staged));
    *written = sizeof(staged);
    return true;
-}
-
-bool
-agx_ioto_g17p_fragment_no_resource_program_compose(
-   uint64_t program_va, const struct agx_ioto_state_tail_output *packed_tail,
-   unsigned colour_classes, void *output, size_t capacity, size_t *written)
-{
-   return g17p_fragment_no_resource_program_compose(
-      program_va, packed_tail, colour_classes, output, capacity, written,
-      true);
-}
-
-bool
-agx_ioto_g17p_fragment_no_resource_program_compose_trusted(
-   uint64_t program_va, const struct agx_ioto_state_tail_output *packed_tail,
-   unsigned colour_classes, void *output, size_t capacity, size_t *written)
-{
-   return g17p_fragment_no_resource_program_compose(
-      program_va, packed_tail, colour_classes, output, capacity, written,
-      false);
 }
 
 static bool
@@ -909,19 +720,6 @@ agx_ioto_g17p_program_compose_with_preshader(
 }
 
 bool
-agx_ioto_g17p_resource_program_compose(
-   uint64_t program_va, const void *pre_copy_body, size_t pre_copy_body_size,
-   const void *copies, size_t copies_size,
-   const struct agx_ioto_state_tail_output *packed_tail, void *output,
-   size_t capacity, size_t *written)
-{
-   return g17p_resource_program_compose(
-      program_va, pre_copy_body, pre_copy_body_size, copies, copies_size,
-      packed_tail, output, capacity, written, g17p_default_profile_suffix,
-      sizeof(g17p_default_profile_suffix), true, NULL);
-}
-
-bool
 agx_ioto_g17p_resource_program_compose_trusted(
    uint64_t program_va, const void *pre_copy_body, size_t pre_copy_body_size,
    const void *copies, size_t copies_size,
@@ -932,22 +730,6 @@ agx_ioto_g17p_resource_program_compose_trusted(
       program_va, pre_copy_body, pre_copy_body_size, copies, copies_size,
       packed_tail, output, capacity, written, g17p_default_profile_suffix,
       sizeof(g17p_default_profile_suffix), false, NULL);
-}
-
-bool
-agx_ioto_g17p_fragment_resource_program_compose(
-   uint64_t program_va, const void *pre_copy_body, size_t pre_copy_body_size,
-   const void *copies, size_t copies_size,
-   const struct agx_ioto_state_tail_output *packed_tail,
-   unsigned colour_classes, void *output, size_t capacity, size_t *written)
-{
-   uint8_t pixrel[G17P_FRAGMENT_PIXREL_SIZE];
-   if (!g17p_fragment_pixrel_compose(colour_classes, false, pixrel))
-      return false;
-
-   return g17p_resource_program_compose(
-      program_va, pre_copy_body, pre_copy_body_size, copies, copies_size,
-      packed_tail, output, capacity, written, pixrel, sizeof(pixrel), true, NULL);
 }
 
 bool
@@ -964,22 +746,6 @@ agx_ioto_g17p_fragment_resource_program_compose_trusted(
    return g17p_resource_program_compose(
       program_va, pre_copy_body, pre_copy_body_size, copies, copies_size,
       packed_tail, output, capacity, written, pixrel, sizeof(pixrel), false, NULL);
-}
-
-bool
-agx_ioto_g17p_coverage_fragment_program_compose(
-   uint64_t program_va, const void *pre_copy_body, size_t pre_copy_body_size,
-   const void *copies, size_t copies_size,
-   const struct agx_ioto_state_tail_output *packed_tail,
-   unsigned colour_classes, void *output, size_t capacity, size_t *written)
-{
-   uint8_t pixrel[G17P_FRAGMENT_PIXREL_SIZE];
-   if (!g17p_fragment_pixrel_compose(colour_classes, true, pixrel))
-      return false;
-
-   return g17p_resource_program_compose(
-      program_va, pre_copy_body, pre_copy_body_size, copies, copies_size,
-      packed_tail, output, capacity, written, pixrel, sizeof(pixrel), true, NULL);
 }
 
 bool
@@ -1089,17 +855,6 @@ g17p_external_setup_launcher_compose(
 }
 
 bool
-agx_ioto_g17p_external_setup_launcher_compose(
-   uint64_t program_va, const void *root_prefix, size_t root_prefix_size,
-   const struct agx_ioto_state_tail_output *packed_tail, uint64_t setup_va,
-   void *output, size_t capacity, size_t *written)
-{
-   return g17p_external_setup_launcher_compose(
-      program_va, root_prefix, root_prefix_size, packed_tail, setup_va,
-      output, capacity, written, false);
-}
-
-bool
 agx_ioto_g17p_external_setup_launcher_compose_trusted(
    uint64_t program_va, const void *root_prefix, size_t root_prefix_size,
    const struct agx_ioto_state_tail_output *packed_tail, uint64_t setup_va,
@@ -1144,19 +899,6 @@ agx_ioto_g17p_external_setup_suffix_compose(
    ((uint8_t *)output)[body_size + terminal_size] = UINT8_C(0x0e);
    *written = total;
    return true;
-}
-
-bool
-agx_ioto_g17p_background_resource_program_compose(
-   uint64_t program_va, const void *pre_copy_body, size_t pre_copy_body_size,
-   const void *copies, size_t copies_size,
-   const struct agx_ioto_state_tail_output *packed_tail, void *output,
-   size_t capacity, size_t *written)
-{
-   return g17p_resource_program_compose(
-      program_va, pre_copy_body, pre_copy_body_size, copies, copies_size,
-      packed_tail, output, capacity, written, g17p_background_pixrel,
-      sizeof(g17p_background_pixrel), true, NULL);
 }
 
 bool
@@ -1367,7 +1109,8 @@ agx_ioto_program_first_copy_offset(enum agx_chip chip, const void *body,
 
 static bool
 m5_no_resource_program_compose(
-   enum agx_chip chip, uint64_t program_va, const struct agx_ioto_state_tail_output *packed_tail,
+   unsigned usc_clusters, uint64_t program_va,
+   const struct agx_ioto_state_tail_output *packed_tail,
    bool fragment, void *output, size_t capacity, size_t *written)
 {
    const size_t size = fragment
@@ -1392,11 +1135,22 @@ m5_no_resource_program_compose(
                                                 sizeof(staged) - offset))
       return false;
 
-   /* G17C takes the G17S value; scaling it with the cluster count (x4)
-    * drops trailing draws of multi-draw passes. */
-   staged[offset + 20] =
-      (fragment ? 4 : 8) *
-      ((chip == AGX_CHIP_G17S || chip == AGX_CHIP_G17C) ? 2 : 1);
+   /* The loader's LDIMM at +16 loads the byte offset of the helper-table
+    * group the stage calls, in its scattered immediate fields; the loader
+    * then calls window + offset + 16 * SR14 (SR14 = 16 * cluster + core
+    * slot). The group is where the USC window's lead puts it for the
+    * device's cluster count (agx3_m5_container_group_offset()). Written
+    * through the immediate encoder, keeping the LDIMM's destination: the
+    * template's raw byte at +20 is that encoding only up to 0x400, and 0x800
+    * or 0x1000 written as a raw byte (32, 64) decodes to 0. */
+   const uint32_t group =
+      agx3_m5_container_group_offset(usc_clusters, !fragment);
+   if (!group)
+      return false;
+   uint8_t *ldimm = staged + offset + 16;
+   agx_store_le64(ldimm, (agx_load_le64(ldimm) &
+                          ~agx_ioto_load_ldimm_long_immediate(UINT32_MAX)) |
+                            agx_ioto_load_ldimm_long_immediate(group));
    offset += AGX_IOTO_G17S_MINIMAL_PROFILE_LOADER_SIZE;
    if (fragment) {
       static const uint8_t pixrel[] = {0x9f, 0x17, 0x00, 0x04, 0x00, 0x00};
@@ -1415,7 +1169,8 @@ m5_no_resource_program_compose(
 
 bool
 agx_ioto_m5_resource_program_compose_classes(
-   enum agx_chip chip, uint64_t program_va, const void *body, size_t body_size,
+   enum agx_chip chip, unsigned usc_clusters, uint64_t program_va,
+   const void *body, size_t body_size,
    const struct agx_ioto_state_tail_output *packed_tail,
    enum agx_ioto_g17g_program_stage stage, unsigned colour_classes,
    void *output, size_t capacity, size_t *written)
@@ -1440,7 +1195,8 @@ agx_ioto_m5_resource_program_compose_classes(
    uint8_t base[AGX_IOTO_G17G_FRAGMENT_NO_RESOURCE_PROGRAM_SIZE];
    size_t base_size;
    if (!m5_no_resource_program_compose(
-          chip, program_va, packed_tail, stage != AGX_IOTO_G17G_PROGRAM_VERTEX,
+          usc_clusters, program_va, packed_tail,
+          stage != AGX_IOTO_G17G_PROGRAM_VERTEX,
           base, sizeof(base), &base_size))
       return false;
 

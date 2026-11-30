@@ -14,7 +14,6 @@
 
 #include "agx3_binder.h"
 #include "agx3_rt_gen1_aabb_ops.h"
-#include "agx3_rt_gen1_body.h"
 #include "agx3_rt_gen1_clique_ops.h"
 #include "agx3_rt_gen1_instance_push_ops.h"
 #include "agx3_rt_gen1_triangle_ops.h"
@@ -56,7 +55,7 @@ check_table(const char *name, const struct agx3_rt_gen1_native_op *ops,
    unsigned touches = 0;
    for (unsigned i = 0; i < count; ++i) {
       const struct agx3_rt_gen1_native_op *op = &ops[i];
-      if (strcmp(op->name, "ldscs") && strcmp(op->name, "stscs"))
+      if (op->name != AGX3_MN_ldscs && op->name != AGX3_MN_stscs)
          continue;
 
       uint8_t bytes[AGX3_SCS_MAX_LENGTH] = {0}, length = 0;
@@ -69,12 +68,12 @@ check_table(const char *name, const struct agx3_rt_gen1_native_op *ops,
 
       struct agx3_scs_touch_desc touch;
       struct agx3_scs_desc load;
-      const bool is_touch = !strcmp(op->name, "ldscs") &&
+      const bool is_touch = op->name == AGX3_MN_ldscs &&
                             field(op, 9) == 0 && field(op, 12) == 0;
       const bool decoded = agx3_scs_decode_touch(ENC, bytes, length, &touch);
       if (!is_touch) {
          expect(!decoded, "ordinary access decodes as a touch", name, i);
-         *ordinary += !strcmp(op->name, "ldscs");
+         *ordinary += op->name == AGX3_MN_ldscs;
          continue;
       }
 
@@ -130,24 +129,6 @@ static const struct agx3_scs_touch_desc leaf = {
 };
 
 static void
-check_generated_body(void)
-{
-   uint8_t body[AGX3_RT_GEN1_HIT_COMMIT_MAX_SIZE];
-   size_t size = 0;
-   const bool generated = agx3_rt_gen1_hit_commit_generate(body, &size);
-   const unsigned tail = agx3_bind_form_size(ENC, "barrier", 0) +
-                         agx3_bind_form_size(ENC, "end", 0);
-   expect(generated && size >= tail + 14u, "hit-commit body", "generator", 0);
-   if (!generated || size < tail + 14u)
-      return;
-
-   uint8_t bytes[AGX3_SCS_MAX_LENGTH] = {0}, length = 0;
-   expect(agx3_scs_encode_touch(ENC, &leaf, bytes, &length) && length == 14 &&
-             !memcmp(bytes, body + size - tail - 14, 14),
-          "the body does not end with the leaf touch", "generator", 0);
-}
-
-static void
 check_indexed(void)
 {
    /* Four words per lane at one row, and the one-word row form. */
@@ -177,7 +158,7 @@ check_indexed(void)
          {70, d->address_selector}, {71, (uint16_t)d->byte_offset}, {80, 1},
       };
       uint8_t direct[AGX3_SCS_MAX_LENGTH] = {0}, direct_length = 0;
-      expect(agx3_bind_compose(ENC, "ldscs", 0, fields, COUNT(fields), NULL,
+      expect(agx3_bind_compose(ENC, AGX3_MN_ldscs, 0, fields, COUNT(fields), NULL,
                                0, direct, &direct_length) &&
                 direct_length == length && !memcmp(direct, bytes, length),
              "bytes differ from the field list", "indexed", i);
@@ -297,7 +278,6 @@ int
 main(void)
 {
    check_tables();
-   check_generated_body();
    check_indexed();
    check_refusals();
 

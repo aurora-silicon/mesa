@@ -35,12 +35,6 @@ bool hk_agx3_g17p_constant_program_from_binary(
    uint64_t allocation_va, size_t allocation_size,
    struct agx_ioto_constant_program *output);
 
-#define HK_AGX3_G17P_PRECOMPILED_DATA_MAX_SIZE 1024u
-
-bool hk_agx3_g17p_precompiled_data_pack(const void *data, size_t size,
-                                      void *output, size_t capacity,
-                                      size_t *written);
-
 struct hk_agx3_ioto_program_desc {
    uint64_t program_va;
    const void *body;
@@ -57,11 +51,6 @@ bool hk_agx3_ioto_program_generate(
 bool hk_agx3_ioto_program_generate_no_pixrel(
    enum agx_chip chip, const struct hk_agx3_ioto_program_desc *desc,
    const struct agx_ioto_preshader_desc *preshader, void *output,
-   size_t capacity, size_t *written);
-
-bool hk_agx3_g17p_no_resource_program_generate(
-   enum agx_chip chip, uint64_t program_va,
-   const struct agx_ioto_state_tail_output *packed_tail, void *output,
    size_t capacity, size_t *written);
 
 struct hk_agx3_g17p_graphics_program_desc {
@@ -82,9 +71,11 @@ struct hk_agx3_g17p_graphics_program_desc {
    bool patchable;
    struct agx_ioto_constant_program constant_program;
    const struct agx3_cprog_inputs *cprog_inputs;
+   /* agx3_g17p_graphics_program_desc::usc_clusters */
+   unsigned usc_clusters;
 };
 
-#define HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE 6144u
+#define HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE 12288u
 
 /*
  * The number of independently addressed uniform ranges a single graphics
@@ -114,10 +105,6 @@ bool hk_agx3_g17p_graphics_program_bound(
    enum agx_chip chip, const struct agx3_ioto_uniform_range *ranges,
    size_t range_count, size_t *size);
 
-bool hk_agx3_g17p_graphics_program_desc_bound(
-   enum agx_chip chip, const struct hk_agx3_g17p_graphics_program_desc *desc,
-   size_t *size);
-
 struct hk_agx3_g17p_graphics_program {
    uint8_t bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
    uint16_t length;
@@ -130,32 +117,6 @@ bool hk_agx3_g17g_basic_graphics_program_generate(
    enum agx_chip chip, const struct hk_agx3_g17p_graphics_program_desc *desc,
    struct hk_agx3_g17p_graphics_program *program);
 
-bool hk_agx3_g17p_graphics_root_prefix_generate(
-   enum agx_chip chip, uint64_t root_va,
-   struct agx3_g17p_graphics_root_prefix *prefix);
-
-bool hk_agx3_g17p_graphics_external_setup_suffix_generate(
-   enum agx_chip chip,
-   const struct hk_agx3_g17p_graphics_program_desc *desc, void *output,
-   size_t capacity, size_t *written);
-
-bool hk_agx3_g17p_graphics_external_launcher_generate(
-   enum agx_chip chip,
-   const struct hk_agx3_g17p_graphics_program_desc *desc,
-   uint64_t program_va, uint64_t root_va, uint64_t setup_va, void *output,
-   size_t capacity, size_t *written);
-
-bool hk_agx3_g17p_graphics_external_launcher_template_generate(
-   enum agx_chip chip,
-   const struct hk_agx3_g17p_graphics_program_desc *desc, uint64_t setup_va,
-   struct agx3_g17p_graphics_external_launcher_template *launcher);
-
-bool hk_agx3_g17p_graphics_external_launcher_template_relocate(
-   enum agx_chip chip,
-   const struct agx3_g17p_graphics_external_launcher_template *launcher,
-   uint64_t program_va, uint64_t root_va, uint64_t setup_va, void *output,
-   size_t capacity, size_t *written);
-
 bool hk_agx3_g17p_graphics_program_template_generate(
    enum agx_chip chip,
    const struct hk_agx3_g17p_graphics_program_desc *desc,
@@ -167,6 +128,12 @@ bool hk_agx3_g17p_graphics_program_template_relocate(
    const struct hk_agx3_g17p_graphics_program_desc *target_desc,
    const struct agx3_g17p_graphics_program_template *program,
    void *output, size_t capacity, uint16_t *written);
+
+bool hk_agx3_vertex_inline_imm_program_generate(
+   enum agx_chip chip,
+   const struct hk_agx3_g17p_graphics_program_desc *desc,
+   const uint16_t *uniform_halfs, const uint32_t *initial_values,
+   unsigned dword_count, struct agx3_inline_imm_program *program);
 
 struct hk_agx3_g17p_combined_sampler_heap {
    uint64_t descriptor_set_va;
@@ -218,10 +185,34 @@ hk_agx3_g17p_graphics_needs_root(bool shader_uses_root,
    return shader_uses_root || prolog_uses_root || set_count != 0;
 }
 
+/* The descriptor-set pointers a shader reads after its root descriptor: a
+ * shader's set_count is its pipeline layout's, so a vertex shader of a
+ * pipeline whose fragment shader alone uses a set still names that set. When
+ * the compiler recorded every uniform half the shader reads (halfs, valid) and
+ * none of the set pointers' halves -- four per set, after the four-half root
+ * pointer at root_uniform -- is among them, the shader needs none (0);
+ * otherwise it needs all of them (set_count). */
+static inline uint8_t
+hk_agx3_g17p_graphics_live_set_count(const uint64_t *halfs, unsigned words,
+                                     bool valid, unsigned root_uniform,
+                                     uint8_t set_count)
+{
+   const unsigned first = root_uniform + 4;
+   const unsigned end = first + 4u * set_count;
+   if (!valid || !set_count || end > 64u * words)
+      return set_count;
+   for (unsigned h = first; h < end; ++h) {
+      if (halfs[h / 64] & (UINT64_C(1) << (h % 64)))
+         return set_count;
+   }
+   return 0;
+}
+
 /* Load one root descriptor followed by every descriptor-set pointer named by
- * the shader's pipeline layout. */
+ * the shader's pipeline layout. Refused unless the root_size_B bytes uploaded
+ * at root_va hold all of them. */
 bool hk_agx3_g17p_root_range(uint16_t start_halfs, uint8_t set_count,
-                             uint64_t root_va,
+                             uint64_t root_va, uint32_t root_size_B,
                              struct agx3_ioto_uniform_range *range);
 
 /* Publish promoted constants through G17P's dword-granular Ioto loader.
@@ -249,78 +240,6 @@ bool hk_agx3_g17p_basic_graphics_program_generate(
    enum agx_chip chip, const struct hk_agx3_g17p_graphics_program_desc *desc,
    struct hk_agx3_g17p_graphics_program *program);
 
-enum hk_agx3_g17p_rt0_bg_op {
-   HK_AGX3_G17P_RT0_BG_CLEAR,
-   HK_AGX3_G17P_RT0_BG_RELOAD,
-   HK_AGX3_G17P_RT0_BG_NONE,
-};
-
-#define HK_AGX3_G17P_RGBA8_MRT_CLEAR_PUSH_HALFS 20u
-
-#define HK_AGX3_G17P_R11G11B10_MRT_CLEAR_PUSH_HALFS 18u
-
-#define HK_AGX3_G17P_WBOIT_MRT_CLEAR_PUSH_HALFS 14u
-
-#define HK_AGX3_G17P_RT0_CLEAR_PUSH_HALFS 12u
-
-bool hk_agx3_g17p_rt0_bg_resource_spec(
-   enum agx_chip chip, enum hk_agx3_g17p_rt0_bg_op op, uint64_t *resource_spec);
-
-struct hk_agx3_g17p_rt0_bg_program_desc {
-   uint64_t program_va;
-   uint64_t shader_va;
-   uint64_t clear_value_va;
-   uint64_t texture_pointer_va;
-   uint64_t sampler_pointer_va;
-   uint32_t shader_binary_size;
-   uint32_t scratch_size;
-   uint16_t nr_gprs;
-   uint16_t staging_halfs;
-   uint16_t clear_push_halfs;
-   bool staging_known;
-   enum hk_agx3_g17p_rt0_bg_op op;
-   struct agx_ioto_g17p_imageblock imageblock;
-};
-
-struct hk_agx3_g17p_rt0_bg_program {
-   uint8_t bytes[AGX_IOTO_G17P_RT0_RELOAD_PROGRAM_MAX_SIZE];
-   uint16_t length;
-};
-
-bool hk_agx3_g17p_rt0_bg_program_generate(
-   enum agx_chip chip, const struct hk_agx3_g17p_rt0_bg_program_desc *desc,
-   struct hk_agx3_g17p_rt0_bg_program *program);
-
-bool hk_agx3_g17p_rt0_bg_shader_resources_match(
-   enum hk_agx3_g17p_rt0_bg_op op, unsigned push_count, bool uses_txf);
-
-struct hk_agx3_g17p_rt0_eot_program_desc {
-   uint64_t program_va;
-   uint64_t shader_va;
-   /* Raw 32-byte-aligned GPU VA to the owned RT0 PBE32 descriptor. The
-    * CProg publishes this pointer in uniform halves 0..3, not its pointee. */
-   uint64_t pbe_argument_va;
-   /* RT0 byte offset inside one imageblock sample (native kind5 argument).
-    * Published as a zero-extended32-bit value in uniform halves4..5. */
-   uint8_t imageblock_offset_B;
-   uint8_t attachment_count;
-   uint8_t imageblock_offset1_B;
-   uint32_t shader_binary_size;
-   uint32_t scratch_size;
-   uint16_t nr_gprs;
-   uint16_t staging_halfs;
-   struct agx_ioto_g17p_imageblock imageblock;
-};
-
-struct hk_agx3_g17p_rt0_eot_program {
-   uint8_t bytes[AGX_IOTO_G17P_RT0_EOT_PROGRAM_SIZE];
-   uint16_t length;
-};
-
-bool hk_agx3_g17p_rt0_eot_program_generate(
-   enum agx_chip chip, const struct hk_agx3_g17p_rt0_eot_program_desc *desc,
-   struct hk_agx3_g17p_rt0_eot_program *program);
-
 /* Classify the ordinary non-multiview, one-layer fast path. */
 bool hk_agx3_g17p_single_layer_rendering(uint32_t view_mask,
                                         uint32_t layer_count);
@@ -341,19 +260,64 @@ bool hk_agx3_g17p_multisample_store_supported(struct agx_tilebuffer_layout *tib,
 
 bool hk_agx3_g17p_direct_color_resolve_supported(
    struct agx_tilebuffer_layout *tib, unsigned color_attachment_count,
-   bool has_resolve_target, bool average_resolve, bool store_source);
+   bool has_resolve_target, bool average_resolve, bool store_source,
+   bool r11g11b10_own_class);
 
-#define HK_AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE 6144u
-bool hk_agx3_g17p_direct_add3_program_upload_prepare(
-   enum agx_chip chip,
-   const struct agx3_g17p_direct_add3_program_desc *desc,
-   const struct agx3_compute_program_upload *upload, size_t *written,
-   struct agx3_compute_program *program);
+/* Native AGX3 fragment attachment capture encodes at most 16 write ranges in
+ * the kernel (distinct from HK_DRM_MAX_FRAGMENT_ATTACHMENTS = 20, which sizes
+ * the uapi array for AGX2). Reserving 2 slots for depth and stencil leaves 14
+ * slots for color and direct-resolve views. */
+#define HK_AGX3_G17P_MAX_FRAGMENT_WRITE_RANGES      16u
+#define HK_AGX3_G17P_MAX_DEPTH_STENCIL_WRITE_RANGES 2u
+#define HK_AGX3_G17P_MAX_COLOR_RESOLVE_WRITE_RANGES \
+   (HK_AGX3_G17P_MAX_FRAGMENT_WRITE_RANGES -        \
+    HK_AGX3_G17P_MAX_DEPTH_STENCIL_WRITE_RANGES)
 
-bool hk_agx3_g17p_direct_add3_dispatch_append(
-   const struct agx3_compute_program *program,
-   const struct agx3_compute_direct_grid *grid,
-   struct agx3_compute_dispatch_sink *sink);
+struct hk_agx3_g17p_mixed_resolve_target {
+   enum pipe_format format;
+   enum pipe_format view_format;
+   bool has_resolve_target;
+   bool average_resolve;
+   bool store_source;
+   bool resolve_pbe_valid;
+   bool resolve_format_matches;
+   unsigned resolve_samples;
+};
+
+bool hk_agx3_g17p_mixed_direct_color_resolve_supported(
+   const struct agx_tilebuffer_layout *framebuffer_tib,
+   const struct hk_agx3_g17p_mixed_resolve_target *stored_targets,
+   unsigned stored_count, bool partial_render, bool incomplete_render_area,
+   bool suspend_resume, bool any_unstored_resolve,
+   unsigned color_and_resolve_views);
+
+/* The single colour attachment of a pass whose final end-of-tile program
+ * would both store the multisample samples and resolve them. */
+struct hk_agx3_g17p_store_and_resolve_target {
+   unsigned color_attachment_count;
+   /* The pass's own final end-of-tile program, not a partial render. */
+   bool final_store;
+   /* The render area covers every attachment, each of which is exactly the
+    * framebuffer size (hk_rendering_state::cr.whole_attachments). */
+   bool whole_attachments;
+   bool store_source;
+   bool has_resolve_target;
+   bool average_resolve;
+   unsigned source_samples;
+   unsigned resolve_samples;
+   bool resolve_format_matches;
+   bool source_pbe_valid;
+   bool resolve_pbe_valid;
+};
+
+/* Admit one end-of-tile program that stores a multisample tile unresolved
+ * (storeOp = STORE) and also resolves it into a single-sample attachment,
+ * instead of storing it and resolving it in a meta pass after the render. */
+bool hk_agx3_g17p_store_and_resolve_supported(
+   const struct agx_tilebuffer_layout *tib,
+   const struct hk_agx3_g17p_store_and_resolve_target *target);
+
+#define HK_AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE 12288u
 
 #define HK_AGX3_G17P_MAX_ROOT_SETS            16u
 
@@ -399,38 +363,22 @@ bool hk_agx3_g17p_compute_program_generate(
    enum agx_chip chip, const struct hk_agx3_g17p_compute_program_desc *desc,
    struct hk_agx3_g17p_compute_program *program);
 
-bool hk_agx3_g17p_compute_program_rebind_published(
-   struct agx3_compute_program *launch, uint64_t published_va);
-
-bool hk_agx3_g17p_compute_program_relocate_single_range(
-   enum agx_chip chip, const struct hk_agx3_g17p_compute_program_desc *desc,
-   const struct agx3_ioto_uniform_range *template_range,
-   const struct hk_agx3_g17p_compute_program *template_program,
-   struct hk_agx3_g17p_compute_program *program);
-
-bool hk_agx3_g17p_compute_program_relocate_single_range_to(
-   enum agx_chip chip, const struct hk_agx3_g17p_compute_program_desc *desc,
-   const struct agx3_ioto_uniform_range *template_range,
-   const struct hk_agx3_g17p_compute_program *template_program,
-   void *program_bytes, size_t capacity, uint16_t *program_length,
-   struct agx3_compute_program *launch);
-
 bool hk_agx3_g17p_native_compute_dispatch_append(
    const struct agx3_compute_program *program,
-   const struct agx3_compute_direct_grid *grid,
+   const struct agx3_compute_direct_grid *grid, bool g15_hal200_launch,
    struct agx3_compute_dispatch_sink *sink);
 
 bool hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
    const struct agx3_compute_program *program,
    const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,
-   struct agx3_compute_dispatch_sink *sink);
+   bool g15_hal200_launch, struct agx3_compute_dispatch_sink *sink);
 
 /* Byte bridge for the native main/grid-helper indirect record pair.  Helper
  * program and resource construction remain caller-owned. */
 bool hk_agx3_g17p_native_indirect_compute_dispatch_append(
    const struct agx3_compute_program *program,
    const struct agx3_g17p_native_indirect_dispatch *dispatch,
-   struct agx3_compute_dispatch_sink *sink);
+   bool g15_hal200_launch, struct agx3_compute_dispatch_sink *sink);
 
 bool hk_agx3_g17s_minimal_compute_program_prepare(
    enum agx_chip chip,

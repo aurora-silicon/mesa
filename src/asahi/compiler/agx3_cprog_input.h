@@ -44,12 +44,6 @@ bool agx3_cprog_input_publish(const struct agx3_cprog_inputs *inputs,
                              unsigned uniform_half, unsigned source_half,
                              void *output, size_t capacity, size_t *written);
 
-/* Scheduled loader form: selected halves of one source word, at the compact
- * TPS position previously resolved from the immutable input layout. */
-bool agx3_cprog_input_publish_at(unsigned mask, unsigned tps_half,
-                                unsigned source_half, void *output,
-                                size_t capacity, size_t *written);
-
 /* Chip-aware forms preserve the classic ABI and encode M5's native TPS
  * COPY/RLD forms. M5 capture uses slot6 and compact8B extended COPY. */
 bool agx3_cprog_input_publish_at_encoding(
@@ -73,11 +67,6 @@ struct agx3_cprog_import {
  * A 32-bit import requires both selected halves and an aligned compact word.
  * Waits are supplied by the scoreboard, including the loader's entry slot.
  * Output and written are unchanged on any failure. */
-bool agx3_cprog_input_import(const struct agx3_cprog_inputs *inputs,
-                             const struct agx3_cprog_import *desc,
-                             void *output, size_t capacity, size_t *written);
-
-
 bool agx3_cprog_input_import_encoding(
    enum agx_isa_encoding encoding, const struct agx3_cprog_inputs *inputs,
    const struct agx3_cprog_import *desc, void *output, size_t capacity,
