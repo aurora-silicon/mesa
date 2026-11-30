@@ -1558,6 +1558,8 @@ zink_set_vertex_buffers_internal(struct pipe_context *pctx,
 
    assert(!num_buffers || buffers);
 
+   /* unowned slots may hold stale pointers, so they always count as changed */
+   bool changed = ctx->vertex_buffers_unowned || num_buffers != ctx->vertex_buffers_count;
    if (ctx->vertex_buffers_unowned) {
       for (unsigned i = num_buffers; i < ctx->vertex_buffers_count; i++)
          ctx->vertex_buffers[i].buffer.resource = NULL;
@@ -1566,6 +1568,7 @@ zink_set_vertex_buffers_internal(struct pipe_context *pctx,
    for (unsigned i = 0; i < num_buffers; ++i) {
       const struct pipe_vertex_buffer *vb = buffers + i;
       struct pipe_vertex_buffer *ctx_vb = &ctx->vertex_buffers[i];
+      changed |= ctx_vb->buffer.resource != vb->buffer.resource || ctx_vb->buffer_offset != vb->buffer_offset;
       update_existing_vbo(ctx, i);
       memcpy(ctx_vb, vb, sizeof(*vb));
 
@@ -1604,7 +1607,9 @@ zink_set_vertex_buffers_internal(struct pipe_context *pctx,
    /* avoid potential overdraw conflicts */
    ctx->can_promote_depth_op = false;
    ctx->vertex_buffers_count = num_buffers;
-   zink_set_atom_dirty(ctx, ZINK_ATOM_VERTEX_BUFFERS, num_buffers > 0);
+   /* the same buffers are still bound in the cmdbuf */
+   if (changed || !num_buffers)
+      zink_set_atom_dirty(ctx, ZINK_ATOM_VERTEX_BUFFERS, num_buffers > 0);
    ctx->vertex_buffers_unowned = false;
 }
 
