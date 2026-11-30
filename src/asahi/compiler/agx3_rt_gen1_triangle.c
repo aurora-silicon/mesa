@@ -279,11 +279,42 @@ static void ssweep(struct stream *s){
  }
  for(unsigned r=4;r<=14;r+=2)eimm32(s,r,0);
 }
+/* EXPERIMENT (RT-HVTRACE, HK_RT_TRI_MARK=5): at body entry, recompute the
+ * candidate pointer the body loads (ops 0, 2, 6, 10, 12, 13 with renamed
+ * registers: h4 = SR57, h6 = SR7, h8 = h4 * u11, h12 = SCS[h8 + h6 + 64]
+ * (op 12 form), h14 = SCS[0 + h8 + 196] (op 10 form, 16-bit, h15 cleared
+ * like op 16 clears h33)), store h4..h15 to AGX3_RT_GEN1_TRI_PTR_REGS, then
+ * lddev 256 bytes from pointer - 0x80 (16 x 16 bytes) to
+ * AGX3_RT_GEN1_TRI_PTR_MEM. Touched registers are zeroed afterwards, as for
+ * =3/=4. */
+static void eop(struct stream *s,unsigned idx,const struct agx3_field_kv *ov,unsigned n,uint16_t wait){
+ const struct agx3_rt_gen1_native_op *op=&agx3_rt_gen1_triangle_ops[idx];uint8_t b[16],len;
+ RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B,op->name,op->ep,op->fields,op->nfields,ov,n,b,&len));emit(s,wait,b,len);
+}
+static void sptr(struct stream *s){
+ sbase(s,40,mark_va);eimm32(s,16,0);
+ {const struct agx3_field_kv ov[]={{2,4}};eop(s,0,ov,1,0);}                               /* rld SR57 -> h4, slot 1 */
+ {const struct agx3_field_kv ov[]={{2,6},{12,2}};eop(s,6,ov,2,0);}                        /* rld SR7 -> h6, slot 2 */
+ {const struct agx3_field_kv ov[]={{2,8},{16,4}};eop(s,2,ov,2,1);}                        /* imadd h8 = h4 * u11, waits slot 1 */
+ {const struct agx3_field_kv ov[]={{2,12},{16,6},{31,8},{12,3},{61,1}};eop(s,12,ov,5,2);} /* op 12 form, waits slot 2 */
+ {const struct agx3_field_kv ov[]={{2,14},{16,8},{31,16},{12,4}};eop(s,10,ov,4,0);}       /* op 10 form */
+ sstore(s,4,AGX3_MEM_W32,15,40,AGX3_RT_GEN1_TRI_PTR_REGS,0x3f);
+ sstore(s,12,AGX3_MEM_W32,3,40,AGX3_RT_GEN1_TRI_PTR_REGS+16,0);
+ {const struct agx3_field_kv f[]={{2,15},{9,2},{10,1},{14,0}};uint8_t b[16],n;
+  RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B,AGX3_MN_ldimm,1,f,4,NULL,0,b,&n));emit(s,0,b,n);}
+ for(unsigned k=0;k<16;k++){
+  const struct agx3_mem_desc d={.data=16,.width=AGX3_MEM_W32,.mask=15,.base=12,.idx_kind=AGX3_MEM_IDX_IMM,.byte_off=(int)(16*k)-0x80,.slot=1};
+  uint8_t b[AGX3_MEM_MAX_LENGTH],n;RT_ENSURE(agx3_mem_encode_load(AGX_ISA_ENCODING_AGX3B,&d,b,&n));emit(s,0,b,n);
+  sstore(s,16,AGX3_MEM_W32,15,40,(int)(AGX3_RT_GEN1_TRI_PTR_MEM+16*k),1);
+ }
+ for(unsigned r=4;r<=22;r+=2)eimm32(s,r,0);
+}
 static void body(struct stream *s,bool corrected){
  size_t positions[TRI_COUNT],at[TRI_COUNT],at_np[TRI_COUNT];
  const bool snapping=snap&&mark_va;unsigned nrec=0;
  if(snapping)sdump(s,40,AGX3_RT_GEN1_TRI_SNAP_ENTRY,0);
  if(mark_va&&(sweep==3||sweep==4))ssweep(s);
+ if(mark_va&&sweep==5)sptr(s);
  if(mark_va)mark(s,mark_va,"experiment-mark-entry");
  for(unsigned j=0;j<TRI_COUNT;j++){
   const struct agx3_rt_gen1_native_op *op=&agx3_rt_gen1_triangle_ops[j];positions[j]=s->size;

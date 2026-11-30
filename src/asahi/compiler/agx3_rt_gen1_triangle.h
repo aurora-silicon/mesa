@@ -27,5 +27,9 @@ bool agx3_rt_gen1_triangle_snapshot_store(unsigned k, unsigned *op, unsigned *im
 #define AGX3_RT_GEN1_TRI_SWEEP_SCS_B_BYTES 0x200u
 #define AGX3_RT_GEN1_TRI_SWEEP_SR 0x2000u
 #define AGX3_RT_GEN1_TRI_SWEEP_SRS 128u
+/* HK_RT_TRI_MARK=5: candidate pointer registers (h4..h15) and 256 bytes of
+ * memory from pointer - 0x80, as seen by the program. */
+#define AGX3_RT_GEN1_TRI_PTR_REGS 0x2800u
+#define AGX3_RT_GEN1_TRI_PTR_MEM 0x2900u
 void agx3_rt_gen1_triangle_set_sweep(unsigned mode);
 void agx3_rt_gen1_triangle_constants(const uint8_t **data, size_t *length);

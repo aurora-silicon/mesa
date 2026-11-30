@@ -2178,6 +2178,14 @@ hk_tri_mark_report(void)
             fprintf(stderr, "\n");
          }
       }
+   } else if (hk_tri_mark_sweep == 5) {
+      const volatile uint32_t *r = m + AGX3_RT_GEN1_TRI_PTR_REGS / 4;
+      fprintf(stderr, "HK_RT_TRI_PTR SR57 %08x SR7 %08x row(h8) %08x h10 %08x ptr lo(h12) %08x hi(h14) %08x -> 0x%04x%08x\n",
+              r[0], r[1], r[2], r[3], r[4], r[5], r[5] & 0xffff, r[4]);
+      for (unsigned o = 0; o < 256; o += 16) {
+         const volatile uint32_t *w = m + (AGX3_RT_GEN1_TRI_PTR_MEM + o) / 4;
+         fprintf(stderr, "HK_RT_TRI_PTR mem ptr%+5d: %08x %08x %08x %08x\n", (int)o - 0x80, w[0], w[1], w[2], w[3]);
+      }
    } else if (hk_tri_mark_sweep == 4) {
       /* 16-bit SR values; a5a5 = never written (or not encodable). */
       const volatile uint16_t *h = (const volatile uint16_t *)m;
@@ -2331,9 +2339,10 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    agx3_rt_gen1_triangle_set_snapshot(false);
    agx3_rt_gen1_triangle_set_sweep(0);
    /* 1 = counters, 2 = counters + register snapshot, 3 = counters + SCS
-    * sweep, 4 = counters + special-register sweep (at body entry). */
+    * sweep, 4 = counters + special-register sweep, 5 = counters + candidate
+    * pointer and the memory around it (all at body entry). */
    const int64_t tri_mark = debug_get_num_option("HK_RT_TRI_MARK", 0);
-   if (tri_mark >= 1 && tri_mark <= 4) {
+   if (tri_mark >= 1 && tri_mark <= 5) {
       dev->gen1_rq_tri_mark = agx_bo_create(&dev->dev, 0x4000, 0x4000, 0,
                                             "Gen1 triangle program marks");
       uint32_t *m = dev->gen1_rq_tri_mark ? agx_bo_map(dev->gen1_rq_tri_mark) : NULL;

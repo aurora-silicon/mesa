@@ -297,7 +297,7 @@ TEST(G15GStalls, TriangleSweepKeepsMark0To2)
          agx3_rt_gen1_triangle_set_snapshot(mode == 2);
          agx3_rt_gen1_triangle_set_sweep(0);
          ASSERT_TRUE(agx3_rt_gen1_triangle_body_generate(a, sizeof(a), &na));
-         agx3_rt_gen1_triangle_set_sweep(mode ? 0 : 3);
+         agx3_rt_gen1_triangle_set_sweep(mode ? 0 : 5);
          ASSERT_TRUE(agx3_rt_gen1_triangle_body_generate(b, sizeof(b), &nb));
          ASSERT_EQ(na, nb);
          EXPECT_EQ(memcmp(a, b, na), 0);
@@ -306,7 +306,7 @@ TEST(G15GStalls, TriangleSweepKeepsMark0To2)
       agx3_rt_gen1_triangle_set_sweep(0);
       agx3_rt_gen1_triangle_set_mark(va);
       ASSERT_TRUE(agx3_rt_gen1_triangle_body_generate(a, sizeof(a), &na));
-      for (unsigned mode : {3u, 4u}) {
+      for (unsigned mode : {3u, 4u, 5u}) {
          SCOPED_TRACE(mode);
          agx3_rt_gen1_triangle_set_sweep(mode);
          ASSERT_TRUE(agx3_rt_gen1_triangle_body_generate(w, sizeof(w), &nw));
