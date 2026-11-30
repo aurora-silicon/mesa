@@ -496,6 +496,27 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
          store_matrix(b, intr->src[0], nir_vec(b, values, count));
          break;
       }
+      /* A lane holds four consecutive columns of each of two consecutive
+       * rows of a 16x16 B operand or accumulator (matrix_col, matrix_row), and
+       * an operand register holds two columns of one row. Column-major, the
+       * two rows of a column are adjacent in memory instead: a two-element
+       * load of each column takes four loads, and every one of the eight
+       * elements is then moved into its half of an operand register. In
+       * shared memory, load each element on its own straight into its half:
+       * eight loads and no moves. Keep them scalar, or the vectorizer joins
+       * each column's two rows into one load again.
+       */
+      if (!store && desc.rows == 16 && !row_major &&
+          desc.use != GLSL_CMAT_USE_A &&
+          glsl_base_type_bit_size(desc.element_type) == 16 &&
+          nir_deref_mode_is(nir_src_as_deref(intr->src[1]),
+                            nir_var_mem_shared)) {
+         for (unsigned i = 0; i < count; ++i)
+            values[i] = nir_load_deref_with_access(
+               b, matrix_memory(b, intr, i), ACCESS_KEEP_SCALAR);
+         store_matrix(b, intr->src[0], nir_vec(b, values, count));
+         break;
+      }
       /* A lane's four elements of a row of a 16x16 A operand are every other
        * one of seven consecutive columns (matrix_col), so they are in two
        * four-element loads that start at the first and at the fourth of the
