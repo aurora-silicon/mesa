@@ -596,7 +596,6 @@ zink_blit(struct pipe_context *pctx,
          zink_gfx_pipeline_state_dirty(ctx);
       ctx->gfx_pipeline_state.rp_state = rp_state;
       ctx->rp_changed = rp_changed;
-      ctx->rp_tc_info_updated |= rp_tc_info_updated;
       ctx->queries_disabled = queries_disabled;
       ctx->dynamic_fb.tc_info.data = tc_data;
       ctx->bs->cmdbuf = cmdbuf;
@@ -607,6 +606,7 @@ zink_blit(struct pipe_context *pctx,
       ctx->zsbuf_unused = zsbuf_unused;
       zink_select_draw_vbo(ctx);
    }
+   ctx->rp_tc_info_updated |= rp_tc_info_updated;
    ctx->unordered_blitting = false;
 end:
    if (needs_present_readback) {
