@@ -54,7 +54,8 @@ static void kmsro_ro_destroy(struct renderonly *ro)
 }
 
 struct pipe_screen *kmsro_drm_screen_create(int kms_fd,
-                                            const struct pipe_screen_config *config)
+                                            const struct pipe_screen_config *config,
+                                            bool zink_only)
 {
    struct pipe_screen *screen = NULL;
    char *render_dev_name = NULL;
@@ -86,7 +87,9 @@ struct pipe_screen *kmsro_drm_screen_create(int kms_fd,
       util_sparse_array_init(&ro->bo_map, sizeof(struct renderonly_scanout), 64);
       simple_mtx_init(&ro->bo_map_lock, mtx_plain);
 
-      if (strcmp(render_dev_name, "asahi") == 0) {
+      if (zink_only) {
+         /* only the zink fallback below */
+      } else if (strcmp(render_dev_name, "asahi") == 0) {
 #if defined(GALLIUM_ASAHI)
          ro->create_for_resource = renderonly_create_gpu_import_for_resource;
          screen = asahi_drm_screen_create_renderonly(ro->gpu_fd, ro, config);
