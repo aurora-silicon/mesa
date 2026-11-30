@@ -4349,7 +4349,7 @@ flush_batch(struct zink_context *ctx, bool sync)
 
    util_queue_fence_wait(&ctx->unsync_fence);
    util_queue_fence_reset(&ctx->flush_fence);
-   zink_end_batch(ctx);
+   zink_end_batch(ctx, sync);
    ctx->deferred_fence = NULL;
 
    if (sync)
@@ -4835,7 +4835,8 @@ zink_flush(struct pipe_context *pctx,
       if (deferred && !(flags & PIPE_FLUSH_FENCE_FD) && pfence)
          deferred_fence = true;
       else
-         flush_batch(ctx, false);
+         flush_batch(ctx, !(flags & (PIPE_FLUSH_DEFERRED | PIPE_FLUSH_ASYNC)) ||
+                          flags & PIPE_FLUSH_HINT_FINISH);
    }
 
    if (flags & PIPE_FLUSH_END_OF_FRAME) {

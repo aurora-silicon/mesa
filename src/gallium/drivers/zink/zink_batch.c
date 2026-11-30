@@ -682,6 +682,7 @@ submit_queue(void *data, void *gdata, int thread_index)
    VkSubmitInfo *submit = si;
    int num_si = ZINK_SUBMIT_MAX;
    bool count_submit = false;
+   simple_mtx_lock(&screen->submit_lock);
    while (!bs->fence.batch_id)
       bs->fence.batch_id = (uint32_t)p_atomic_inc_return(&screen->curr_batch);
    assert(bs->fence.batch_id);
@@ -972,11 +973,12 @@ end:
    screen->last_active_batch_state = NULL;
    simple_mtx_unlock(&screen->free_batch_states_lock);
    simple_mtx_unlock(&screen->active_batch_states_lock);
+   simple_mtx_unlock(&screen->submit_lock);
 }
 
 /* called during flush */
 void
-zink_end_batch(struct zink_context *ctx)
+zink_end_batch(struct zink_context *ctx, bool sync)
 {
    MESA_TRACE_FUNC();
    if (!ctx->queries_disabled)
@@ -1095,13 +1097,13 @@ zink_end_batch(struct zink_context *ctx)
 
    ctx->queued_batches++;
    ctx->hud.frame_submits_current++;
-   if (screen->threaded_submit) {
+   /* submit a waited-on flush here: an idle flush thread would only add its wakeup */
+   if (screen->threaded_submit && (!sync || p_atomic_read(&screen->flush_queue_jobs))) {
+      p_atomic_inc(&screen->flush_queue_jobs);
       util_queue_add_job(&screen->flush_queue, bs, &bs->flush_completed,
-                         submit_queue, NULL, 0);
+                         submit_queue, zink_flush_queue_job_done, 0);
    } else {
-      simple_mtx_lock(&screen->submit_lock);
       submit_queue(bs, NULL, 0);
-      simple_mtx_unlock(&screen->submit_lock);
    }
 
    ctx->last_transfer_sync = 0;
