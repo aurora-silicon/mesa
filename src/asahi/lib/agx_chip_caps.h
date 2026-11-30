@@ -154,9 +154,11 @@ enum agx_chip_cap {
     * independent post-barrier compute, multi-chunk submissions take per-chunk
     * timeline points, and a HAL200 render whose tiling half names fewer
     * earlier renders than its fragment half falls back to a staged render.
-    * Qualified on G17P, M5 (G17G, G17S, G17C) and G16G (J713: no CTS
-    * transitions, gpubench overlap.passes and compute rows within 1%); G15
-    * (~0.3 ms per-command turnaround) remains excluded until measured. */
+    * Qualified on G17P, M5 (G17G, G17S, G17C), G16G (J713: no CTS
+    * transitions, gpubench overlap.passes and compute rows within 1%), and
+    * G15G (J615 on 27.2: 1,900/1,900 compute/memory_model/sync2/atomics CTS
+    * unchanged, overlap.passes neutral, compute rows +0.5-3.0% faster);
+    * G15S/G15C remain excluded until measured. */
    AGX_CAP_CDM_OVERLAP_SPLIT = 1u << 21,
 
    /* Command-buffer, root-descriptor, VDM-slab, Ioto-arena, and descriptor-pool
@@ -244,9 +246,11 @@ enum agx_chip_cap {
     *
     * Enabled on G17P where per-commit J700 A/B and cross-workgroup /
     * post-barrier visibility tests verify both correctness and compute
-    * performance, and on G16G (J713: memory_model message_passing and
+    * performance, on G16G (J713: memory_model message_passing and
     * write_after_read, compute.pipeline and sync2 barriers unchanged, compute
-    * gpubench 0.2-1.1% faster); off on other chips until measured per
+    * gpubench 0.2-1.1% faster), and on G15G (J615: 1,900/1,900 compute,
+    * memory_model, sync2, and atomics CTS unchanged, compute gpubench up to
+    * +3.0% wall / +4.5% GPU); off on other chips until measured per
     * generation. */
    AGX_CAP_COMPUTE_COHERENT_STORE = 1u << 26,
 
@@ -333,7 +337,8 @@ enum agx_chip_cap {
    X(G15P, 0, __VA_ARGS__)                                                     \
    X(G15G,                                                                     \
      AGX_CAPS_NATIVE | AGX_CAP_HAL200_COLOR_2D_COMPRESSION |                   \
-        AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS,                                  \
+        AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS | AGX_CAP_CDM_OVERLAP_SPLIT |    \
+        AGX_CAP_COMPUTE_COHERENT_STORE,                                        \
      __VA_ARGS__)                                                              \
    X(G15S, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G15C, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
