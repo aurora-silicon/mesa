@@ -455,8 +455,9 @@ agx_gallium_pack_native_pbe_impl(
       (legacy->dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY ||
        legacy->dimension == AGX_TEXTURE_DIMENSION_3D);
    const bool gen9 = agx3_generation == AGX_PBE_AGX3_GENERATION_9;
+   const bool gen10 = agx3_generation == AGX_PBE_AGX3_GENERATION_10;
    const bool gen10_layered =
-      agx3_generation == AGX_PBE_AGX3_GENERATION_10 &&
+      gen10 &&
       (legacy->dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY ||
        legacy->dimension == AGX_TEXTURE_DIMENSION_3D);
    const bool array =
@@ -474,7 +475,7 @@ agx_gallium_pack_native_pbe_impl(
       legacy->dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED ||
       array_multisample;
    const bool compressed_2d =
-      legacy->compressed && gen9 &&
+      legacy->compressed && (gen9 || gen10) &&
       legacy->dimension == AGX_TEXTURE_DIMENSION_2D &&
       legacy->layout == AGX_LAYOUT_GPU && !multisample;
    if ((!layered && !multisample && !g18_layered &&
@@ -512,7 +513,7 @@ agx_gallium_pack_native_pbe_impl(
                         legacy->unk_mipmapped || (gen9 && legacy->compressed))) ||
        (!gen9 && !g18_mips && (legacy->level != 0 || legacy->levels != 1 ||
                   legacy->unk_mipmapped)) ||
-       (!gen9 && legacy->srgb) ||
+       (!gen9 && !gen10 && legacy->srgb) ||
        (legacy->extended != legacy->compressed) ||
        (legacy->layout == AGX_LAYOUT_LINEAR
            ? legacy->stride < 12 || legacy->stride > UINT32_MAX - 4

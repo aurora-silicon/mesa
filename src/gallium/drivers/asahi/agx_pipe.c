@@ -466,37 +466,41 @@ agx_twiddled_allowed(const struct agx_resource *pres)
    return true;
 }
 
-/* G17P depth: a private, single-level, single-layer, single-sample Z32F
- * depth buffer, as Honeykrisp compresses (hk_g17p_compression_depth_format()).
- * ZLS writes it compressed through the metadata agx_batch already passes, and
- * the compressed Gen9 2D texture packet reads it. On the M4 Max this is
- * byte-identical to plain depth through depth testing across passes,
- * readback, sampling, shadow comparison, blits and scissored clears. */
+/* G17P/M5 depth: a private, single-level, single-layer, single-sample Z32F
+ * depth buffer, as Honeykrisp compresses (hk_g17p_compression_depth_format() /
+ * hk_m5_depth_compression_eligible()). ZLS writes it compressed through the
+ * metadata agx_batch already passes, and the compressed Gen9/Gen10 2D texture
+ * packet reads it. On M4 Max and M5 this is byte-identical to plain depth
+ * through depth testing across passes, readback, sampling, shadow comparison,
+ * blits and scissored clears. */
 static bool
 agx_g17p_private_depth_compression_allowed(const struct agx_device *dev,
                                            const struct pipe_resource *templ)
 {
-   return dev->chip == AGX_CHIP_G17P &&
+   return (dev->chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->chip)) &&
           templ->target == PIPE_TEXTURE_2D && templ->depth0 == 1 &&
           templ->array_size <= 1 && templ->last_level == 0 &&
           templ->nr_samples <= 1 && templ->format == PIPE_FORMAT_Z32_FLOAT &&
           !(templ->bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_DEPTH_STENCIL));
 }
 
-/* G17P compresses a private, single-level, single-layer, single-sample 2D
+/* G17P/M5 compresses a private, single-level, single-layer, single-sample 2D
  * colour image of agx_g17p_compression_color_format(): written by the
- * compressed Gen9 2D PBE (end-of-tile stores, blits, staging uploads) and
- * read by the compressed texture descriptor, the packets Honeykrisp
- * compresses its own G17P colour images with. Nothing decompresses such an
- * image in place: its format never spills from the tilebuffer, and it is
- * neither shared nor scanned out, so a feedback loop or a shader-image
- * binding reallocates it uncompressed (agx_decompress()), as on AGX2.
+ * compressed Gen9/Gen10 2D PBE (end-of-tile stores, blits, staging uploads)
+ * and read by the compressed texture descriptor, the packets Honeykrisp
+ * compresses its own G17P/M5 colour images with. Nothing decompresses such an
+ * image in place: its format never spills from a single-RT tilebuffer, and
+ * M5 one-pass MRT decompresses spilled attachments (rt >= 1) via
+ * agx_decompress() before batch init; neither is shared nor scanned out, so a
+ * feedback loop or a shader-image binding reallocates it uncompressed
+ * (agx_decompress()), as on AGX2.
  */
 static bool
 agx_g17p_private_compression_allowed(const struct agx_device *dev,
                                      const struct pipe_resource *templ)
 {
-   return dev->chip == AGX_CHIP_G17P && templ->target == PIPE_TEXTURE_2D &&
+   return (dev->chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->chip)) &&
+          templ->target == PIPE_TEXTURE_2D &&
           templ->depth0 == 1 && templ->array_size <= 1 &&
           templ->last_level == 0 && templ->nr_samples <= 1 &&
           !(templ->bind &

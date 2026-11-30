@@ -15060,6 +15060,15 @@ agx_g17g_one_pass_mrt_draw(struct agx_context *ctx,
                            const struct pipe_draw_indirect_info *indirect,
                            const struct pipe_draw_start_count_bias *draws)
 {
+   /* Spilled attachments (rt >= 1) are written as images by the fragment
+    * shader and cannot remain compressed on AGX3 (no in-place decompress
+    * kernel). Reallocate them uncompressed before agx_batch_init(). */
+   for (unsigned rt = 1; rt < ctx->framebuffer.nr_cbufs; ++rt) {
+      struct pipe_resource *tex = ctx->framebuffer.cbufs[rt].texture;
+      if (tex && agx_resource(tex)->layout.compressed)
+         agx_decompress(ctx, agx_resource(tex), "M5 spilled render target");
+   }
+
    ctx->g17g_mrt_spill = true;
    ctx->base.draw_vbo(&ctx->base, info, drawid_offset, indirect, draws, 1);
    ctx->g17g_mrt_spill = false;

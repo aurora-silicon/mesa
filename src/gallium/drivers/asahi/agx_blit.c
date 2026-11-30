@@ -795,6 +795,8 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       enum pipe_format sf = info->src.resource->format;
       enum pipe_format df = info->dst.resource->format;
       if (!util_format_is_compressed(sf) && !util_format_is_compressed(df) &&
+          !agx_resource(info->src.resource)->layout.compressed &&
+          !agx_resource(info->dst.resource)->layout.compressed &&
           !util_format_is_depth_or_stencil(sf) &&
           !util_format_is_depth_or_stencil(df) &&
           info->src.resource->nr_samples <= 1 &&
