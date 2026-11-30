@@ -182,118 +182,24 @@ typedef struct drm_asahi_params_global decoder_params;
 
 /* Keep command-stream selection on the kernel's explicit generation/variant
  * identity.  Cluster count cannot distinguish A18 Pro (G17P/AGX3b) from M5
- * (G17G/AGX3c), and must never be used as an architecture proxy.  This local
- * form avoids making the standalone decoder library depend on libasahi_lib;
- * agx_chip_from_params() is the equivalent device-open mapping. */
-static enum agx_chip
+ * (G17G/AGX3c), and must never be used as an architecture proxy.
+ *
+ * This is agx_chip_from_params() without device open's cluster-count check,
+ * and with one more identity: a trace that names the M4 Max by variant 'X'
+ * decodes as G17P.  Device open refuses that variant. */
+enum agx_chip
 agxdecode_chip_from_params(const decoder_params *params)
 {
    if (!params)
       return AGX_CHIP_UNKNOWN;
 
-   switch (params->gpu_generation) {
-   case 13:
-      switch (params->gpu_variant) {
-      case 'G': return AGX_CHIP_G13G;
-      case 'S':
-      case 'C':
-      case 'D': return AGX_CHIP_G13X;
-      default: return AGX_CHIP_UNKNOWN;
-      }
-   case 14:
-      switch (params->gpu_variant) {
-      case 'G': return AGX_CHIP_G14G;
-      case 'S':
-      case 'C':
-      case 'D': return AGX_CHIP_G14X;
-      default: return AGX_CHIP_UNKNOWN;
-      }
-   case 15:
-      switch (params->gpu_variant) {
-      case 'P': return AGX_CHIP_G15P;
-      case 'G': return AGX_CHIP_G15G;
-      case 'S': return AGX_CHIP_G15S;
-      case 'C': return AGX_CHIP_G15C;
-      case 'D': return AGX_CHIP_G15D;
-      default: return AGX_CHIP_UNKNOWN;
-      }
-   case 16:
-      switch (params->gpu_variant) {
-      case 'P': return AGX_CHIP_G16P;
-      case 'G': return AGX_CHIP_G16G;
-      case 'S':
-         /* As agx_chip_from_params(): the M4 Pro on the G17 runtime is G17P. */
-         if (params->chip_id == 0x6040 &&
-             params->usc_generation == AGX_ISA_AGX3 &&
-             params->gpu_hal_generation == DRM_ASAHI_GPU_HAL_200)
-            return AGX_CHIP_G17P;
-         return AGX_CHIP_G16S;
-      case 'C': return AGX_CHIP_G16C;
-      default: return AGX_CHIP_UNKNOWN;
-      }
-   case 17:
-      switch (params->gpu_variant) {
-      case 'P': return AGX_CHIP_G17P;
-      case 'A': return AGX_CHIP_G17A;
-      case 'G': return AGX_CHIP_G17G;
-      case 'S': return AGX_CHIP_G17S;
-      case 'C': return AGX_CHIP_G17C;
-      default: return AGX_CHIP_UNKNOWN;
-      }
-   case 18:
-      switch (params->gpu_variant) {
-      case 'G': return AGX_CHIP_G18G;
-      default: return AGX_CHIP_UNKNOWN;
-      }
-   default:
-      return AGX_CHIP_UNKNOWN;
+   if (params->gpu_generation == 16 && params->gpu_variant == 'X') {
+      return agx_params_g17_runtime(params, AGX_CHIP_ID_M4_MAX)
+                ? AGX_CHIP_G17P
+                : AGX_CHIP_UNKNOWN;
    }
-}
 
-static bool
-agxdecode_chip_uses_agx3(enum agx_chip chip)
-{
-   switch (chip) {
-   case AGX_CHIP_G15G:
-   case AGX_CHIP_G15S:
-   case AGX_CHIP_G15C:
-   case AGX_CHIP_G15D:
-   case AGX_CHIP_G16P:
-   case AGX_CHIP_G16G:
-   case AGX_CHIP_G16S:
-   case AGX_CHIP_G16C:
-   case AGX_CHIP_G17P:
-   case AGX_CHIP_G17A:
-   case AGX_CHIP_G17G:
-   case AGX_CHIP_G17S:
-   case AGX_CHIP_G17C:
-   case AGX_CHIP_G18G:
-      return true;
-   default:
-      return false;
-   }
-}
-
-static const char *
-agxdecode_chip_name(enum agx_chip chip)
-{
-   switch (chip) {
-   case AGX_CHIP_G15G: return "G15G";
-   case AGX_CHIP_G15S: return "G15S";
-   case AGX_CHIP_G15C: return "G15C";
-   case AGX_CHIP_G15D: return "G15D";
-   case AGX_CHIP_G16P: return "G16P";
-   case AGX_CHIP_G16G: return "G16G";
-   case AGX_CHIP_G16S: return "G16S";
-   case AGX_CHIP_G16C: return "G16C";
-   case AGX_CHIP_G17P: return "G17P";
-   case AGX_CHIP_G17A: return "G17A";
-   case AGX_CHIP_G17G: return "G17G";
-   case AGX_CHIP_G17S: return "G17S";
-   case AGX_CHIP_G17C: return "G17C";
-   case AGX_CHIP_G18G: return "G18G";
-   default: return "unknown";
-   }
+   return agx_chip_from_identity(params);
 }
 
 /* Abstraction for command stream parsing */
@@ -307,14 +213,15 @@ typedef unsigned (*decode_cmd)(struct agxdecode_ctx *ctx, const uint8_t *map,
 #define STATE_RET  (0xFFFFFFFCu)
 #define STATE_ERROR (0xFFFFFFFBu)
 
-/* Every refill, not just the first one, must stay inside a tracked BO. Only
- * G18G streams are bounded for now (a candidate for every chip); the others
- * refill a whole buffer as before. */
+/* Every refill, not just the first one, must stay inside a tracked BO: a
+ * link, call, return or refill can land in the last buffer-full of a BO, and
+ * fetching a whole buffer there overflows it (an assert, or a read past the
+ * mapping in a release build). Decoder robustness, independent of the GPU. */
 static int
-agxdecode_fetch_stream(struct agxdecode_ctx *ctx, bool bounded, uint64_t va,
-                       void *buffer, size_t size)
+agxdecode_fetch_stream(struct agxdecode_ctx *ctx, uint64_t va, void *buffer,
+                       size_t size)
 {
-   if (bounded && !lib_config.read_gpu_mem) {
+   if (!lib_config.read_gpu_mem) {
       struct agx_bo *alloc = agxdecode_find_mapped_gpu_mem_containing(ctx, va);
       if (!alloc)
          return 0;
@@ -334,8 +241,6 @@ agxdecode_stateful(struct agxdecode_ctx *ctx, uint64_t va, const char *label,
 
    uint8_t buf[1024];
    size_t size = sizeof(buf);
-   const bool g18g =
-      params && agxdecode_chip_from_params(params) == AGX_CHIP_G18G;
    if (!lib_config.read_gpu_mem) {
       struct agx_bo *alloc = agxdecode_find_mapped_gpu_mem_containing(ctx, va);
       if (!alloc) {
@@ -352,7 +257,7 @@ agxdecode_stateful(struct agxdecode_ctx *ctx, uint64_t va, const char *label,
    }
    fflush(agxdecode_dump_stream);
 
-   int len = agxdecode_fetch_stream(ctx, g18g, va, buf, size);
+   int len = agxdecode_fetch_stream(ctx, va, buf, size);
 
    int left = len;
    uint8_t *map = buf;
@@ -370,9 +275,10 @@ agxdecode_stateful(struct agxdecode_ctx *ctx, uint64_t va, const char *label,
       unsigned count =
          decoder(ctx, map, (size_t)left, &link, verbose, params, data);
 
-      /* If we fail to decode, default to a hexdump (don't hang) */
+      /* If we fail to decode, default to a hexdump (don't hang), without
+       * reading past the bytes we have. */
       if (count == 0) {
-         count = g18g ? MIN2(8, left) : 8;
+         count = MIN2(8, left);
          u_hexdump(agxdecode_dump_stream, map, count, false);
       }
 
@@ -382,7 +288,7 @@ agxdecode_stateful(struct agxdecode_ctx *ctx, uint64_t va, const char *label,
       } else if (count == STATE_LINK) {
          fprintf(agxdecode_dump_stream, "Linking to 0x%" PRIx64 "\n\n", link);
          va = link;
-         left = len = agxdecode_fetch_stream(ctx, g18g, va, buf, sizeof(buf));
+         left = len = agxdecode_fetch_stream(ctx, va, buf, sizeof(buf));
          map = buf;
       } else if (count == STATE_CALL) {
          fprintf(agxdecode_dump_stream,
@@ -391,20 +297,20 @@ agxdecode_stateful(struct agxdecode_ctx *ctx, uint64_t va, const char *label,
          assert(sp < ARRAY_SIZE(stack));
          stack[sp++] = va + 8;
          va = link;
-         left = len = agxdecode_fetch_stream(ctx, g18g, va, buf, sizeof(buf));
+         left = len = agxdecode_fetch_stream(ctx, va, buf, sizeof(buf));
          map = buf;
       } else if (count == STATE_RET) {
          assert(sp > 0);
          va = stack[--sp];
          fprintf(agxdecode_dump_stream, "Returning to 0x%" PRIx64 "\n\n", va);
-         left = len = agxdecode_fetch_stream(ctx, g18g, va, buf, sizeof(buf));
+         left = len = agxdecode_fetch_stream(ctx, va, buf, sizeof(buf));
          map = buf;
       } else if (count == STATE_ERROR) {
          fprintf(agxdecode_dump_stream,
                  "Stopping at a non-canonical command record\n");
          break;
       } else {
-         if (g18g && count > (unsigned)left) {
+         if (count > (unsigned)left) {
             fprintf(agxdecode_dump_stream, "Truncated command record\n");
             break;
          }
@@ -413,7 +319,7 @@ agxdecode_stateful(struct agxdecode_ctx *ctx, uint64_t va, const char *label,
          left -= count;
 
          if (left < 512 && len == sizeof(buf)) {
-            left = len = agxdecode_fetch_stream(ctx, g18g, va, buf, sizeof(buf));
+            left = len = agxdecode_fetch_stream(ctx, va, buf, sizeof(buf));
             map = buf;
          }
       }
@@ -730,7 +636,7 @@ agxdecode_ioto(UNUSED struct agxdecode_ctx *ctx, const uint8_t *map,
                                        &consumed)) {
       fprintf(agxdecode_dump_stream,
               "Unknown or non-canonical AGX3 Ioto record for %s\n",
-              agxdecode_chip_name(chip));
+              agx_chip_name(chip));
       return STATE_ERROR;
    }
 
@@ -780,7 +686,7 @@ agxdecode_cdm_agx3(struct agxdecode_ctx *ctx, const uint8_t *map,
       if (!agx3_cdm_direct_launch_unpack(chip, map, available, &direct)) {
          fprintf(agxdecode_dump_stream,
                  "Note: AGX3 launch is not the canonical direct form for %s\n",
-                 agxdecode_chip_name(chip));
+                 agx_chip_name(chip));
          u_hexdump(agxdecode_dump_stream, map,
                    MIN2(available, (size_t)AGX3_CDM_DIRECT_LAUNCH_SIZE), false);
       }
@@ -789,7 +695,7 @@ agxdecode_cdm_agx3(struct agxdecode_ctx *ctx, const uint8_t *map,
    if (!agx3_cdm_decode_one(chip, map, available, &record)) {
       fprintf(agxdecode_dump_stream,
               "Unknown or non-canonical AGX3 CDM record for %s\n",
-              agxdecode_chip_name(chip));
+              agx_chip_name(chip));
       return STATE_ERROR;
    }
 
@@ -899,7 +805,7 @@ agxdecode_cdm(struct agxdecode_ctx *ctx, const uint8_t *map,
               decoder_params *params, UNUSED void *data)
 {
    const enum agx_chip chip = agxdecode_chip_from_params(params);
-   if (agxdecode_chip_uses_agx3(chip))
+   if (agx_chip_isa(chip) == AGX_ISA_AGX3)
       return agxdecode_cdm_agx3(ctx, map, available, link, verbose, params,
                                 chip);
 
@@ -1013,7 +919,7 @@ agxdecode_ppp_agx3(struct agxdecode_ctx *ctx, enum agx_chip chip, uint64_t va,
       fprintf(agxdecode_dump_stream,
               "Unsupported or non-canonical AGX3 PPP payload for %s "
               "(%zu bytes)\n",
-              agxdecode_chip_name(chip), size);
+              agx_chip_name(chip), size);
       if (verbose)
          u_hexdump(agxdecode_dump_stream, payload, size, false);
       return;
@@ -1090,7 +996,7 @@ agxdecode_vdm_agx3(struct agxdecode_ctx *ctx, const uint8_t *map,
    if (!agx_vdm_decode_one(chip, map, available, &record)) {
       fprintf(agxdecode_dump_stream,
               "Unknown or non-canonical AGX3 VDM record for %s\n",
-              agxdecode_chip_name(chip));
+              agx_chip_name(chip));
       return STATE_ERROR;
    }
 
@@ -1277,7 +1183,7 @@ agxdecode_vdm(struct agxdecode_ctx *ctx, const uint8_t *map,
               decoder_params *params, UNUSED void *data)
 {
    const enum agx_chip chip = agxdecode_chip_from_params(params);
-   if (agxdecode_chip_uses_agx3(chip))
+   if (agx_chip_isa(chip) == AGX_ISA_AGX3)
       return agxdecode_vdm_agx3(ctx, map, available, link, verbose, params,
                                 chip);
 
@@ -1469,7 +1375,7 @@ agxdecode_drm_cmd_render(struct agxdecode_ctx *ctx,
 {
    const enum agx_chip chip = agxdecode_chip_from_params(params);
    decode_cmd graphics_program_decoder =
-      agx_chip_native_agx3(chip) || chip == AGX_CHIP_G18G ? agxdecode_ioto
+      agx_chip_native_or_g18g(chip) ? agxdecode_ioto
                                                           : agxdecode_usc;
 
    DUMP_FIELD(c, "%x", flags);

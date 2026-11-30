@@ -142,16 +142,14 @@ TEST_F(RepairSSA, UseModifiersDoNotLeakIntoPhi)
 }
 
 /* A value defined before a join and read after it gets a phi of itself from
- * the repair. G17P and M5 remove that trivial phi; other chips keep their
- * output. */
-TEST_F(RepairSSA, G17PRemovesTrivialJoinPhi)
+ * the repair. The repair removes that trivial phi on every chip. */
+TEST_F(RepairSSA, RemovesTrivialJoinPhi)
 {
    for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S}) {
-      const bool g17p = chip != AGX_CHIP_G13G;
       agx_shader_key key = {};
       key.dev.encoding = chip == AGX_CHIP_G17S ? AGX_ISA_ENCODING_AGX3C
-                         : g17p                ? AGX_ISA_ENCODING_AGX3B
-                                               : AGX_ISA_ENCODING_AGX2;
+                         : chip == AGX_CHIP_G17P ? AGX_ISA_ENCODING_AGX3B
+                                                 : AGX_ISA_ENCODING_AGX2;
       key.dev.chip = chip;
 
       CASE({
@@ -169,10 +167,45 @@ TEST_F(RepairSSA, G17PRemovesTrivialJoinPhi)
          agx_index x = agx_mov_imm(b, 32, 0xcafe);
 
          b->cursor = agx_after_block(D);
-         if (repaired && !g17p)
-            x = agx_phi_2(b, x, x);
-
          agx_unit_test(b, x);
       });
    }
+}
+
+/* Exercise def_map growth (>16 definitions in a block) across a diamond join. */
+TEST_F(RepairSSA, ManyDefsGrowMap)
+{
+   CASE({
+      agx_block *A = agx_start_block(b->shader);
+      agx_block *B = agx_test_block(b->shader);
+      agx_block *C = agx_test_block(b->shader);
+      agx_block *D = agx_test_block(b->shader);
+
+      agx_block_add_successor(A, B);
+      agx_block_add_successor(A, C);
+      agx_block_add_successor(B, D);
+      agx_block_add_successor(C, D);
+
+      constexpr unsigned N = 32;
+      agx_index x[N];
+      agx_index x2[N];
+
+      b->cursor = agx_after_block(B);
+      for (unsigned i = 0; i < N; ++i)
+         x[i] = agx_mov_imm(b, 32, 0x100 + i);
+
+      b->cursor = agx_after_block(C);
+      for (unsigned i = 0; i < N; ++i) {
+         x2[i] = repaired ? agx_temp(b->shader, AGX_SIZE_32) : x[i];
+         agx_mov_imm_to(b, x2[i], 0x200 + i);
+      }
+
+      b->cursor = agx_after_block(D);
+      if (repaired) {
+         for (int i = N - 1; i >= 0; --i)
+            x[i] = agx_phi_2(b, x[i], x2[i]);
+      }
+      for (unsigned i = 0; i < N; ++i)
+         agx_unit_test(b, x[i]);
+   });
 }

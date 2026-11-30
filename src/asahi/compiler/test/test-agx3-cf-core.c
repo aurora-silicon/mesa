@@ -183,8 +183,7 @@ test_half_zero_lifetime(void)
 }
 
 /*
- * Apple's own bytes for a 16-bit compare against a non-zero constant, from
- * .tmp/g17p-hyprland-cf-evidence/icmp16imm.metal via
+ * Apple's own bytes for a 16-bit compare against a non-zero constant, via
  * `metal-nt -arch applegpu_g17p`. Every kernel differs from the zero control
  * in one place only -- the constant -- and the recovered field is the same
  * f16 the 32-bit source form already uses.
@@ -254,10 +253,9 @@ test_half_immediate_compare(void)
          failures++;
    }
 
-   /* Fresh witnesses from
-    * .tmp/cts-pipeline/witness/cf-uimm16-20260914/uimm16.metal. The dead and
-    * live `ushort x < 4` kernels produce the same compact compare, while the
-    * immediate and relation fields vary independently. */
+   /* Fresh witnesses. The dead and live `ushort x < 4` kernels produce the
+    * same compact compare, while the immediate and relation fields vary
+    * independently. */
    {
       uint8_t bytes[AGX3_CF_MAX_LENGTH], length = 0;
       const struct agx3_cf_source_hints hints[] = {
@@ -380,7 +378,7 @@ test_half_register_compare(void)
          {46, AGX3_CF_FCOND_LT}};
       uint8_t out[AGX3_CF_MAX_LENGTH];
       uint8_t len = 0;
-      const bool ok = agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, "fcmp", 0,
+      const bool ok = agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, AGX3_MN_fcmp, 0,
                                         base, 4, ov, 7, out, &len);
       checks++;
       if (!ok || !hex_is(out, len, f32_rows[i].bytes)) {
@@ -596,8 +594,7 @@ test_float_minifloat_compare(void)
  * Every row below is Apple's byte-exact `metal-nt -arch applegpu_g17p` output
  * for MSL that breaks out of a `for` loop from inside N nested ifs, each
  * condition reading a distinct element of a `device const uint *` so nothing
- * can be folded, and each level storing before the next opens
- * (.tmp/g17p-deep-break-evidence/deepbreak.metal, probe2.metal).
+ * can be folded, and each level storing before the next opens.
  */
 static void
 test_deep_break_levels(void)
@@ -669,7 +666,7 @@ test_uniform_compare(void)
                                    (struct agx3_cf_source_hints){true, false},
                                    out, &len) ||
        !hex_is(out, len, "0a832307060007020000")) {
-      fprintf(stderr, "uniform compare fs-apple +0xbc mismatch\n");
+      fprintf(stderr, "uniform compare (cached counter) mismatch\n");
       ++failures;
    }
    ++checks;
@@ -678,7 +675,7 @@ test_uniform_compare(void)
                                    (struct agx3_cf_source_hints){false, false},
                                    out, &len) ||
        !hex_is(out, len, "0a03230b060007020000")) {
-      fprintf(stderr, "uniform compare cs-apple +0x9e mismatch\n");
+      fprintf(stderr, "uniform compare (uncached counter) mismatch\n");
       ++failures;
    }
    const struct agx3_cf_source_hints none = {false, false};
@@ -701,7 +698,7 @@ test_uniform_compare(void)
 
 
 /* frg-codegen: Apple's G17P loop guard compares the trip-count uniform with
- * an immediate directly (fs-apple.bin +0x0c, 0a072380060087020000). */
+ * an immediate directly, without copying the uniform into a GPR first. */
 static void
 test_uniform_imm_compare(void)
 {
@@ -710,7 +707,7 @@ test_uniform_imm_compare(void)
    if (!agx3_cf_icmp_uniform_imm(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_EQ, 0,
                                  6, 0, out, &len) ||
        !hex_is(out, len, "0a072380060087020000")) {
-      fprintf(stderr, "uniform/immediate compare fs-apple +0x0c mismatch\n");
+      fprintf(stderr, "uniform/immediate compare (loop guard) mismatch\n");
       ++failures;
    }
    /* The register form of the same compare differs only in the operand

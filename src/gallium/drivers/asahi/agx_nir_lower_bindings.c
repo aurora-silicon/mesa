@@ -225,6 +225,10 @@ lower(nir_builder *b, nir_instr *instr, void *data)
       case nir_intrinsic_image_texel_address:
       case nir_intrinsic_load_image_block_size_agx:
          break;
+      case nir_intrinsic_image_store_block_agx:
+         if (!options->g17p_bindless_storage)
+            return false;
+         break;
       default:
          return false;
       }
@@ -475,9 +479,14 @@ lower(nir_builder *b, nir_instr *instr, void *data)
       /* Textures are mapped 1:1, so if we can prove it fits in a texture state
        * register, use the texture state register.
        */
+      /* A G18G bindful texel fetch still needs the handle: its level/layer
+       * clamp reads the descriptor (lower_regular_texture's txf robustness),
+       * while the instruction keeps naming the texture state entry
+       * (AGX_TEXTURE_FLAG_TABLE_INDEX, below). G17P and M5 make the fetches
+       * they crawl bindless through g17p_plain_txf_crawl instead. */
       if (tex->texture_index < AGX_NUM_TEXTURE_STATE_REGS &&
           nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) == -1 &&
-          !force_bindless)
+          !force_bindless && !(options->g18 && tex->op == nir_texop_txf))
          return progress;
 
       /* G17G's native fetches with a run-time level are bindful: the
@@ -1167,7 +1176,9 @@ agx_nir_lower_g17p_storage_records(nir_shader *shader, unsigned record_size_B)
             const bool load =
                intr->intrinsic == nir_intrinsic_bindless_image_load ||
                intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
-            if (intr->intrinsic != nir_intrinsic_bindless_image_store && !load)
+            if (intr->intrinsic != nir_intrinsic_bindless_image_store &&
+                intr->intrinsic != nir_intrinsic_bindless_image_store_block_agx &&
+                !load)
                continue;
 
             nir_intrinsic_instr *handle = nir_src_as_intrinsic(intr->src[0]);

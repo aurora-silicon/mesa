@@ -1576,7 +1576,9 @@ intrinsic("cmat_insert", src_comp=[-1, 1, -1, 1])
 intrinsic("cmat_copy", src_comp=[-1, -1])
 intrinsic("cmat_transpose", src_comp=[-1, -1], indices=[SATURATE, CMAT_SIGNED_MASK, FP_MATH_CTRL])
 intrinsic("cmat_get_coordinate", src_comp=[1], dest_comp=2, indices=[CMAT_DESC], bit_sizes=[32])
-intrinsic("cmat_muladd_agx", src_comp=[0, 0, 0], dest_comp=0, bit_sizes=[32], indices=[SRC_TYPE, SRC_TYPE2],
+# AGX matmad: src[] = { A, B, C }; the result has C's width (f32, or f16 for an
+# f16 accumulator the hardware sums natively).
+intrinsic("cmat_muladd_agx", src_comp=[-1, -1, 0], dest_comp=0, bit_sizes=('src', 2), indices=[SRC_TYPE, SRC_TYPE2, SATURATE],
           flags=[CAN_ELIMINATE, SUBGROUP])
 
 # src[] = { deref }.
@@ -2526,6 +2528,7 @@ system_value("is_first_fan_agx", 1, bit_sizes=[1])
 
 # Root descriptor address
 system_value("root_agx", 1, bit_sizes=[64])
+
 # Load a bindless sampler handle mapping a binding table sampler.
 intrinsic("load_sampler_handle_agx", [1], 1, [],
           flags=[CAN_ELIMINATE, CAN_REORDER],
@@ -2610,10 +2613,29 @@ intrinsic("load_uvs_index_agx", dest_comp = 1, bit_sizes=[16],
 # src[] = { sample mask }
 # base = byte offset, target = logical colour attachment index. The latter
 # remains unchanged when inactive attachments compact the physical layout.
-load("local_pixel_agx", [1], [BASE, FORMAT, TARGET], [CAN_REORDER, CAN_ELIMINATE])
+load("local_pixel_agx", [1], [BASE, FORMAT, TARGET], [CAN_ELIMINATE])
 # src[] = { value, sample mask, coordinates }
 # base = byte offset, target = logical colour attachment index
-store("local_pixel_agx", [1, -1], [BASE, WRITE_MASK, FORMAT, EXPLICIT_COORD, TARGET], [CAN_REORDER])
+store("local_pixel_agx", [1, -1], [BASE, WRITE_MASK, FORMAT, EXPLICIT_COORD, TARGET], [])
+# AGX3B: the sample groups of the fragment's pixel, as PIXINFO returns them for
+# its W16 SR39 coverage word. The hardware keeps track of which samples of a
+# pixel hold the same tilebuffer contents; nibble k of the result holds the
+# samples of group k, from the lowest nibble, and the nibbles after the last
+# group are zero. A shader that reads the tilebuffer without depending on the
+# sample index can shade one sample per group: load with the remaining group
+# word as the sample mask and store to the coverage ANDed with it.
+#
+# src[] = { coverage word }
+intrinsic("load_sample_groups_agx", src_comp=[1], dest_comp=1, bit_sizes=[16],
+          flags=[CAN_ELIMINATE])
+
+# Decode one raw 32-bit tilebuffer word, as read by load_local_pixel_agx with
+# a 32-bit integer format, into the channels a load_local_pixel_agx of FORMAT
+# at the same offset returns.
+#
+# src[] = { raw word }
+intrinsic("unpack_local_pixel_agx", src_comp=[1], dest_comp=0,
+          indices=[FORMAT], flags=[CAN_ELIMINATE, CAN_REORDER])
 
 # Combined depth/stencil emit, applying to a mask of samples. base indicates
 # which to write (1 = depth, 2 = stencil, 3 = both).
@@ -2657,8 +2679,6 @@ load("constant_agx", [1, 1], [ACCESS, BASE, FORMAT, SIGN_EXTEND],
      [CAN_ELIMINATE, CAN_REORDER])
 # src[] = { value, address, index }.
 store("agx", [1, 1], [ACCESS, BASE, FORMAT, SIGN_EXTEND])
-
-
 
 # Logical complement of load_front_face, mapping to an AGX system value
 system_value("back_face_agx", 1, bit_sizes=[1, 32])
@@ -3445,6 +3465,11 @@ load("global_predicated_agx", [1, 1, 1],
 # a contiguous vec2-u32 descriptor; FLAGS selects the witnessed primitive leaf.
 intrinsic("allocate_mesh_uvb_agx", [1, 1])
 intrinsic("store_mesh_uvb_agx", [2], indices=[FLAGS])
+# G17P exporter phase boundary. BASE is enum agx_mesh_export_fence: complete
+# the index phase, or the preceding 32-vertex batch. Kept outside the export
+# predicates, including zero/partial counts. Not an API memory barrier or a
+# descriptor-lifetime annotation; no payload or SSA lifetime is introduced.
+intrinsic("fence_mesh_uvb_agx", indices=[BASE])
 # Object invocation0/1/2 publishes one child-grid dimension through UVSW.
 intrinsic("store_object_childcount_agx", [1])
 

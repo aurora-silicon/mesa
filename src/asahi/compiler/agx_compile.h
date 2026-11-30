@@ -22,6 +22,14 @@
 /* G17P's register file: halves 0..191. */
 #define AGX3B_NUM_REGS (192)
 
+/* AGX3B cube/cube-array register budgets shared between NIR LICM and RA
+ * (agx3_cube_register_budget): cube-array face staging without own scratch
+ * and bias+min_lod place 16 halves of CEM scratch above the allocation inside
+ * the 7-bit register-field limit (112 = 128 - 16 halves); plain cube reserves
+ * 8 halves above the allocation for CEM scratch. */
+#define AGX3B_CUBE_ARRAY_MAX_REGS (112)
+#define AGX3B_CUBE_MAX_REGS       (AGX3B_NUM_REGS - 8)
+
 struct agx_cf_binding {
    /* Base coefficient register */
    uint8_t cf_base;
@@ -143,8 +151,8 @@ struct agx_shader_info {
    /* Number of uniforms */
    uint16_t push_count;
 
-   /* G17P load_preamble declarations after NIR optimization, in native
-    * half-register units. This is a publication contract, not a CProg TPS
+   /* G17P load_preamble declarations and bindless texture/sampler heap bases
+    * after NIR optimization, in native half-register units. This is a publication contract, not a CProg TPS
     * import layout. Consumers must also publish compiler rodata separately. */
    uint64_t agx3_uniform_halfs[AGX3_CPROG_INPUT_WORDS];
    bool agx3_uniform_halfs_valid;
@@ -179,6 +187,14 @@ struct agx_shader_info {
     * The main shader is at offset main_offset. The preamble is executed first.
     */
    bool has_preamble;
+   /* The program performs an atomic on global memory (buffer, image or
+    * device-address atomics). Submit packing keeps such programs apart where
+    * another kernel queue could run beside them (hk_queue.c). */
+   bool uses_global_atomics;
+   /* The program (main or preamble) contains a loop, so its run time is not
+    * bounded by its static instruction count. Submit packing keeps at most
+    * one such stream per packed command (hk_pack.c). */
+   bool has_loops;
    /* Native constant-program live-ins. External G17P launch needs the
     * uniform-input prelude when a uniform half is read before definition. */
    bool agx3_preamble_uniform_inputs;
@@ -190,10 +206,42 @@ struct agx_shader_info {
     * This occupies existing alignment padding, but all ABI layouts are checked. */
    uint8_t agx3_preamble_static_spill_version;
    struct agx3_cprog_inputs agx3_preamble_inputs;
+   /* AGX3 hoistable vertex preamble contract: when set, the vertex shader's
+    * @preamble reads at most one 64-bit uniform slot
+    * [agx3_preamble_in_base_half, +agx3_preamble_in_size_halfs), performs only
+    * pure read-only memory loads and ALU, and writes general preamble uniforms
+    * strictly inside [agx3_preamble_out_start_half,
+    * +agx3_preamble_out_size_halfs). The driver may execute @preamble once as a
+    * 1-thread compute shader and bind the output buffer as a vertex uniform
+    * range instead of re-running the per-draw vertex constant program. */
+   /* Post-DMA root-uniform liveness for AGX3 shaders compiled with
+    * g17p_uniform_dma: distinguishes whether the main shader and/or its
+    * @preamble still load the 64-bit root pointer uniform at g17p_dma_root.
+    * When false, uniform DMA and/or preamble hoisting retired every root load
+    * so the driver can omit the dead root-pointer range (when set_count == 0
+    * and no prolog reads the root). */
+   bool agx3_root_uniform_usage_valid;
+   bool agx3_main_uses_root_uniform;
+   bool agx3_preamble_uses_root_uniform;
+
+   bool agx3_preamble_hoistable;
+   uint16_t agx3_preamble_in_base_half;
+   uint16_t agx3_preamble_in_size_halfs;
+   uint16_t agx3_preamble_out_start_half;
+   uint16_t agx3_preamble_out_size_halfs;
    unsigned preamble_offset, main_offset;
 
    /* Does the shader read the tilebuffer? */
    bool reads_tib;
+
+   /* Set on fragment epilogs / monolithic fragment shaders whose reads_tib was
+    * forced solely because one or more bound colour attachments are unwritten.
+    */
+   bool translucent_only_for_unwritten_rts;
+
+   /* Bitmask of bound colour attachments written by this fragment epilog /
+    * monolithic fragment shader. */
+   uint8_t color_rts_written;
 
    /* Does the shader require early fragment tests? */
    bool early_fragment_tests;
@@ -285,6 +333,11 @@ struct agx_shader_info {
    /* Workgroup size */
    uint16_t workgroup_size[3];
 
+   /* Hardware workgroup size for a direct launch in groups: workgroup_size, or
+    * the smaller shape of agx_nir_lower_workgroup_split(). Zero (not set by
+    * the driver) means workgroup_size. */
+   uint16_t launch_size[3];
+
    /* Exact AGX3 direct-launch ShaderInfo producers. Resource-info queries
     * come from NIR. Every backend lowering which emits a ray traversal/query
     * opcode must set uses_ray_traversal as well; ray_queries alone is not a
@@ -301,6 +354,13 @@ struct agx_shader_info {
    struct agx_rodata rodata;
 
    struct agx2_stats stats;
+
+   /* G17P vertex program with a relocatable UVS layout: the immediate-index
+    * UVSWs the linker rewrites, agx3_uvs_reloc_count byte-packed
+    * struct agx3_uvs_reloc entries (agx3_vary_core.h) stored in the binary at
+    * agx3_uvs_relocs_offset, just after the main program. */
+   uint32_t agx3_uvs_relocs_offset;
+   uint16_t agx3_uvs_reloc_count;
 
    /* Main of this part begins with G17P FLTNORM carrying f68. The linker
     * clears it if another part precedes this one in the executable. */
@@ -347,6 +407,10 @@ agx_compact_kernel_info(struct agx_shader_info *info)
 {
    assert(info->has_preamble == (info->nr_preamble_gprs > 0));
    assert(info->texture_state_count <= 8 && "static maximum, no need to plumb");
+   assert(info->scratch_size <= UINT16_MAX &&
+          "precompiled kernel scratch_size overflows uint16_t");
+   assert(info->agx3_spectpr_scratch_size <= UINT16_MAX &&
+          "precompiled kernel agx3_spectpr_scratch_size overflows uint16_t");
 
    return (struct agx_precompiled_kernel_info){
       .preamble_offset = info->preamble_offset,
@@ -447,17 +511,7 @@ struct agx_device_key {
     * the instruction encoding, notably formatted PBE store inputs. */
    enum agx_chip chip;
 
-   /*
-    * Binary encoding of the instruction set to emit.
-    *
-    * Every part this compiler supports is AGX2, so the packer accepts only
-    * that and asserts on anything else. Carrying it explicitly is what makes
-    * a future AGX3 table a dispatch rather than a rewrite, and it means a
-    * caller that reaches the compiler with an unsupported part is caught in
-    * the compiler instead of producing an instruction stream for the wrong
-    * hardware. See agx_chip.h for why the encoding, rather than the chip, is
-    * the thing that decides.
-    */
+   /* Encoding used by the instruction packer, before any transcoding. */
    enum agx_isa_encoding encoding;
 
    /* Does the target GPU need explicit cluster coherency for atomics?
@@ -482,6 +536,17 @@ struct agx_device_key {
     */
    bool emit_agx3d;
 };
+
+/* AGX3D uses the AGX3C packer and transcodes its output. Resolve the
+ * physical target once for both runtime and precompiled shaders. */
+static inline void
+agx_device_key_set_target(struct agx_device_key *dev, enum agx_chip chip)
+{
+   const enum agx_isa_encoding encoding = agx_chip_isa_encoding(chip);
+   dev->emit_agx3d = encoding == AGX_ISA_ENCODING_AGX3D;
+   dev->chip = dev->emit_agx3d ? AGX_CHIP_G17G : chip;
+   dev->encoding = dev->emit_agx3d ? AGX_ISA_ENCODING_AGX3C : encoding;
+}
 
 /*
  * Is this a compile for the M6 GPU (G18G)? G18G compiles with the G17G key
@@ -515,6 +580,18 @@ struct agx_shader_key {
    /* Whether scratch memory is available in the given shader stage */
    bool has_scratch;
 
+   /* Maximum thread-private scratch/spill frame in bytes admitted by the
+    * driver for this shader. Zero defaults to AGX3_G17P_MAX_SPILL_B (4 KiB) on
+    * AGX3 and AGX2_MAX_SPILL_SLOTS (4 KiB) of spill slots on AGX2. */
+   uint32_t max_scratch_B;
+
+   /* Whether the program's launch also takes the scratch of optional spills,
+    * such as those of the sampled compute register cap
+    * (agx_sampled_compute_register_cap()). Some launch paths refuse scratch,
+    * or bound its size, even where has_scratch is set.
+    */
+   bool optional_spills;
+
    /* Whether we're compiling the helper program used for scratch allocation.
     * This has special register allocation requirements.
     */
@@ -537,9 +614,21 @@ struct agx_shader_key {
     */
    bool no_preamble;
 
+   /* Buffer accesses are bounds-checked in software on their 32-bit offset
+    * (robustBufferAccess, robustBufferAccess2, a GL robust context). That
+    * check tests the offset modulo 2^32, so an access may only be addressed
+    * at that same value: array index products (amul) and no-wrap flags are
+    * not proof that the offset arithmetic does not wrap.
+    */
+   bool checked_offsets;
+
    /* A complete, single-sample M5 uniform-colour blend variant. The packer
     * still proves its one read/write pixel transaction before admitting it. */
    bool m5_uniform_blend;
+
+   /* Monolithic AGX3 fragment program reading color input attachments from
+    * on-chip tile memory (local_read / subpassLoad) across arbitrary CFG. */
+   bool agx3_local_read;
 
    /* AGX3B: build the preamble as a native constant program (CProg inputs
     * imported through its TPS frame, arithmetic results selected straight
@@ -563,6 +652,8 @@ struct agx_shader_key {
     * g17p_dma_static_set_mask. !g17p_uniform_dma leaves code unchanged. */
    bool g17p_uniform_dma;
    uint16_t g17p_dma_root;
+   /* Guaranteed resident prefix at g17p_dma_root for speculative VS loads. */
+   uint16_t preamble_root_size_B;
    uint8_t g17p_dma_set_mask;
    uint8_t g17p_dma_static_set_mask;
    uint8_t g17p_dma_buffer_count;
@@ -639,6 +730,13 @@ struct agx_shader_key {
     * suffix. */
    bool g17p_sparse_vertex_outputs;
 
+   /* A G17P hardware vertex program with a relocatable UVS layout
+    * (agx_unlinked_uvs_layout::relocatable): its writes to UVS indices
+    * [g17p_uvs_reloc_base, g17p_uvs_reloc_base + g17p_uvs_reloc_size) are
+    * placeholders, recorded for the linker (agx_shader_info::
+    * agx3_uvs_reloc_count). Zero size records nothing. */
+   uint8_t g17p_uvs_reloc_base, g17p_uvs_reloc_size;
+
    /* G17P multi-target epilog: bit n is set when a colour target of the
     * framebuffer starts at tile byte n. Apple's fragments select a written
     * target's pixel classes from its position among all targets, so an epilog
@@ -683,16 +781,34 @@ extern "C" {
 uint64_t agx_gather_texcoords(nir_shader *nir);
 
 void agx_preprocess_nir(nir_shader *nir);
+/* Generic preprocessing with an explicit ISA encoding so frontends that keep
+ * the generic lowering mode (such as Gallium on AGX3B) still inherit AGX3B's
+ * early branch-preservation and conditional-load-sinking policy. */
+void agx_preprocess_nir_for_encoding(nir_shader *nir,
+                                     enum agx_isa_encoding encoding);
 void agx_preprocess_nir_g17p(nir_shader *nir);
-/* For any native AGX3 chip (agx_native_graphics); passes validated on G17P
+/* For any native AGX3 chip (agx_chip_native_agx3); passes validated on G17P
  * alone check chip. */
 void agx_preprocess_nir_native(nir_shader *nir, enum agx_chip chip);
+void agx_preprocess_nir_native_defer_idiv(nir_shader *nir, enum agx_chip chip);
 void agx_preprocess_nir_g18g(nir_shader *nir);
+/* Fast second-stage preprocessing for shaders already preprocessed once before
+ * simple I/O or push-constant lowering. Falls back to full preprocessing if any
+ * temporary variables were introduced. */
+void agx_preprocess_nir_post_lower(nir_shader *nir, enum agx_chip chip);
 
 /* Access private (scratch) memory in whole 32-bit words, the only width the
  * AGX3 stack protocol encodes. agx_preprocess_nir_g17p() runs it. */
 bool agx3_nir_lower_scratch_words(nir_shader *nir);
+/* Single-die M5 (G17G) convenience entry points for unit tests without a
+ * device; runtime callers must use the _chip variants below. */
 void agx_preprocess_nir_m5(nir_shader *nir);
+void agx_preprocess_nir_m5_defer_idiv(nir_shader *nir);
+/* For any M5 chip (agx_chip_g17_m5); per-chip capabilities check chip. */
+void agx_preprocess_nir_m5_chip(nir_shader *nir, enum agx_chip chip);
+void agx_preprocess_nir_m5_defer_idiv_chip(nir_shader *nir, enum agx_chip chip);
+bool agx_level_zero_is_explicit(const struct agx_device_key *dev,
+                                mesa_shader_stage stage, nir_texop op);
 bool agx_nir_lower_discard_zs_emit(nir_shader *s);
 bool agx_nir_lower_sample_mask(nir_shader *s);
 /* TARGET/LIVE retain their normal semantics. This flag records the proof that
@@ -715,16 +831,14 @@ bool agx_nir_lower_sample_mask_deferred(nir_shader *s);
 bool agx_nir_lower_sample_mask_one_update(nir_shader *s);
 bool agx_nir_lower_sample_mask_one_update_m5(nir_shader *s);
 bool agx_nir_lower_sample_mask_deferred_g17p(nir_shader *s, bool *a2c_in_main);
-bool agx_nir_lower_sample_mask_deferred_m5(nir_shader *s);
+bool agx_nir_lower_sample_mask_deferred_m5(nir_shader *s, bool early_update);
 bool agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying);
-bool agx_nir_fix_g17g_constant_interpolation(nir_shader *s);
 
 bool agx_nir_lower_clip_m1_1(struct nir_shader *s);
 bool agx_nir_clip_m1_1_complete(struct nir_shader *s);
 bool agx_nir_lower_cull_distance_vs(struct nir_shader *s);
 bool agx_nir_lower_cull_distance_fs(struct nir_shader *s,
-                                    unsigned nr_distances,
-                                    bool native_constant_planes);
+                                    unsigned nr_distances);
 bool agx_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
                           unsigned bit_size, unsigned num_components,
                           int64_t hole_size, nir_intrinsic_instr *low,
@@ -742,8 +856,27 @@ bool agx_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
 #define AGX3_CPROG_FS_STATIC_SPILL_VERSION 2u
 bool agx3_cprog_static_spill_info_valid(const struct agx_shader_info *info);
 
+struct blob;
+
 bool agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
                             struct agx_shader_part *out);
+bool agx_compile_shader_nir_capture(nir_shader *nir, struct agx_shader_key *key,
+                                    struct agx_shader_part *out,
+                                    struct blob *pre_preamble_blob);
+bool agx_compile_shader_nir_capture_ex(nir_shader *nir,
+                                       struct agx_shader_key *key,
+                                       struct agx_shader_part *out,
+                                       struct blob *pre_preamble_blob,
+                                       nir_shader **post_opt_nir_out);
+void agx_prepare_preoptimized_epilog_nir(nir_shader *nir,
+                                         const struct agx_shader_key *key);
+bool agx_compile_shader_nir_preoptimized(nir_shader *nir,
+                                         struct agx_shader_key *key,
+                                         struct agx_shader_part *out,
+                                         bool epilog_has_alu,
+                                         bool preamble_newly_enabled);
+bool agx_compile_shader_nir_postopt(nir_shader *nir, struct agx_shader_key *key,
+                                    struct agx_shader_part *out);
 
 struct agx_occupancy {
    unsigned max_registers;
@@ -752,6 +885,14 @@ struct agx_occupancy {
 
 struct agx_occupancy agx_occupancy_for_register_count(unsigned halfregs);
 unsigned agx_max_registers_for_occupancy(unsigned occupancy);
+
+/* General half-registers one thread can allocate on this device, or 0 when
+ * the encoding's register file is not known. */
+unsigned agx_register_file_halves(const struct agx_device_key *dev);
+
+/* Register budget for compute programs with several texture reads, derived
+ * from the register file and the occupancy steps; 0 means no cap. */
+unsigned agx_sampled_compute_register_cap(const struct agx_device_key *dev);
 
 /* Vertex attributes a vertex prolog can hand to the main shader on this
  * device through the register ABI (AGX_ABI_VIN_ATTRIB): component i of the
@@ -775,7 +916,6 @@ agx_round_registers(unsigned halfregs)
 }
 
 static const nir_shader_compiler_options agx_nir_options = {
-   .lower_fdiv = true,
    .float_mul_add16 = nir_float_muladd_support_has_ffma | nir_float_muladd_support_fuse,
    .float_mul_add32 = nir_float_muladd_support_has_ffma | nir_float_muladd_support_fuse,
    .lower_flrp16 = true,
@@ -804,6 +944,10 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_pack_unorm_4x8 = true,
    .lower_pack_snorm_4x8 = true,
    .lower_pack_64_2x32 = true,
+   /* A 64-bit value is assembled from two 32-bit register words. Keep the
+    * pack_32_2x16_split pair instead of letting nir_opt_algebraic fuse it into
+    * a four-way 16-bit pack, which has no register form here. */
+   .lower_pack_64_4x16 = true,
    .lower_unpack_half_2x16 = true,
    .lower_unpack_unorm_2x16 = true,
    .lower_unpack_snorm_2x16 = true,
@@ -837,4 +981,9 @@ static const nir_shader_compiler_options agx_nir_options = {
    .discard_is_demote = true,
    .scalarize_ddx = true,
    .io_options = nir_io_always_interpolate_convergent_fs_inputs,
+   /* Match hk_physical_device's maxComputeWorkGroupCount / Invocations (Gallium
+    * caps all axes at 65535), letting range analysis prove Y/Z (and 1-wide X)
+    * global_invocation_id bounds <= INT32_MAX. */
+   .max_workgroup_invocations = 1024,
+   .max_workgroup_count = {0x7fffffff, 65535, 65535},
 };

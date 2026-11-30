@@ -7,6 +7,7 @@
 #include "hk_device.h"
 #include "hk_buffer_view.h"
 #include "hk_frame_anatomy.h"
+#include "hk_query_pool.h"
 
 #include "hk_acceleration_structure.h"
 
@@ -20,6 +21,7 @@
 #include "hk_compute_kick.h"
 #include "hk_descriptor_table.h"
 #include "hk_entrypoints.h"
+#include "hk_event.h"
 #include "hk_instance.h"
 #include "hk_native_sampler.h"
 #include "hk_ray_tracing_pipeline.h"
@@ -44,6 +46,7 @@
 #include "vk_debug_utils.h"
 #include "vk_device.h"
 #include "vk_drm_syncobj.h"
+#include "vk_enum_to_str.h"
 #include "vk_pipeline_cache.h"
 #include "vk_shader.h"
 
@@ -94,6 +97,9 @@ static const struct debug_named_value hk_perf_options[] = {
    {"nobarrier", HK_PERF_NOBARRIER,"Ignore pipeline barriers"},
    {"nobatch",   HK_PERF_NOBATCH,  "Disable submission batching"},
    {"norobust",  HK_PERF_NOROBUST, "Disable robustness"},
+   {"weakbarrier", HK_PERF_WEAKBARRIER, "Keep ordering-only barriers between compute dispatches"},
+   {"fullcdmbarrier", HK_PERF_FULLCDMBARRIER,
+    "Force the full CDM barrier word on every chip"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -117,7 +123,7 @@ hk_upload_rodata(struct hk_device *dev)
    VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
    /* Background reloads use the same two native texel-fetch selectors as
     * ordinary shaders: staged multisample reads name entry one. */
-   const unsigned sampler_count = agx_native_graphics(&dev->dev) ? 2 : 1;
+   const unsigned sampler_count = agx_chip_native_agx3(dev->dev.chip) ? 2 : 1;
    const size_t rodata_size = align(sampler_count * sampler_size, sizeof(uint64_t));
    dev->rodata.bo =
       agx_bo_create(&dev->dev, rodata_size, 0, 0, "Read only data");
@@ -153,8 +159,7 @@ hk_upload_rodata(struct hk_device *dev)
       memcpy(map + offs + i * sampler_size, &txf, sampler_size);
    offs += sampler_count * sampler_size;
 
-   if (agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip) ||
-       dev->dev.chip == AGX_CHIP_G18G) {
+   if (agx_chip_agx3_path(dev->dev.chip)) {
       const uint64_t pointers[2] = {
          dev->sampled_images.base_va,
          dev->samplers.table.bo->va->addr,
@@ -181,15 +186,16 @@ hk_upload_rodata(struct hk_device *dev)
     * own buffer object so the sampler table next to the texel-fetch sampler
     * never changes after device creation.
     */
-   dev->rodata.heap_bo = agx_bo_create(&dev->dev, sizeof(struct poly_heap), 0,
-                                       0, "Geometry heap descriptor");
+   dev->rodata.heap_bo = agx_bo_create(&dev->dev,
+                                       HK_HEAP_SLOTS * sizeof(struct poly_heap),
+                                       0, 0, "Geometry heap descriptor");
    if (!dev->rodata.heap_bo)
       goto fail;
 
    void *heap_map = agx_bo_map(dev->rodata.heap_bo);
    if (!heap_map)
       goto fail;
-   memset(heap_map, 0, sizeof(struct poly_heap));
+   memset(heap_map, 0, HK_HEAP_SLOTS * sizeof(struct poly_heap));
    dev->rodata.heap = dev->rodata.heap_bo->va->addr;
 
    return VK_SUCCESS;
@@ -273,9 +279,8 @@ hk_init_sampler_heap(struct hk_device *dev, struct hk_sampler_heap *h)
 
    VkResult result =
       hk_descriptor_table_init(dev, &h->table, sampler_size, 1024,
-                               agx_native_graphics(&dev->dev) ? 4096
-                               : (agx_chip_g17_m5(dev->dev.chip) ||
-                                  dev->dev.chip == AGX_CHIP_G18G) ? 2048
+                               agx_chip_native_agx3(dev->dev.chip) ? 4096
+                               : agx_chip_hal300_path(dev->dev.chip) ? 2048
                                                                   : 1024);
 
    if (result != VK_SUCCESS) {
@@ -283,8 +288,7 @@ hk_init_sampler_heap(struct hk_device *dev, struct hk_sampler_heap *h)
       return result;
    }
 
-   if (agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip) ||
-       dev->dev.chip == AGX_CHIP_G18G) {
+   if (agx_chip_agx3_path(dev->dev.chip)) {
       /* Native indexed read() and sample() share the sampler table prefix.
        * Reserve texel-fetch sampler zero once, so mixed shaders need no
        * per-fetch pointer switch or descriptor copy. Preserve at least the
@@ -528,7 +532,6 @@ hk_init_vm_status_mirror(struct hk_device *dev)
 }
 
 #define HK_CODE_CHUNK_SIZE (1024 * 1024)
-#define HK_CODE_ALIGNMENT  256
 
 struct agx_bo *
 hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
@@ -767,10 +770,11 @@ hk_g17p_grid_helper_resident(nir_builder *b, nir_def *root, nir_def *grid_addr)
  * say how many threads it launches, and an idempotent kernel is correct for
  * any answer.
  */
-static struct hk_api_shader *
+static VkResult
 hk_build_g17p_grid_helper(struct hk_device *dev,
                           const VkAllocationCallbacks *pAllocator,
-                          bool copy_geometry, bool sparse)
+                          bool copy_geometry, bool sparse,
+                          struct hk_api_shader **helper)
 {
    assert(!(copy_geometry && sparse));
 
@@ -837,49 +841,68 @@ hk_build_g17p_grid_helper(struct hk_device *dev,
       .robustness = &vk_robustness_disabled,
       .stage = MESA_SHADER_COMPUTE,
    };
-   struct hk_api_shader *helper = NULL;
-   hk_compile_shader(dev, &info, NULL, NULL, pAllocator, &helper);
-   return helper;
+   return hk_compile_shader(dev, &info, NULL, NULL, pAllocator, helper);
 }
 
 static void
+hk_destroy_g17p_grid_helpers(struct hk_device *dev,
+                             const VkAllocationCallbacks *pAllocator)
+{
+   struct hk_api_shader **helpers[] = {
+      &dev->g17p_grid_helper,
+      &dev->g17p_geometry_copy_helper,
+      &dev->g17p_grid_helper_sparse,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(helpers); ++i) {
+      if (*helpers[i]) {
+         hk_api_shader_destroy(&dev->vk, &(*helpers[i])->vk, pAllocator);
+         *helpers[i] = NULL;
+      }
+   }
+}
+
+/* The helpers are internal shaders built from fixed NIR, like the empty
+ * fragment shader: a failure to compile one is a driver bug or an allocation
+ * failure, never a property of the application, so it fails device creation
+ * instead of leaving a device that refuses every indirect dispatch at record
+ * time. */
+static VkResult
 hk_init_g17p_grid_helper(struct hk_device *dev,
                          const VkAllocationCallbacks *pAllocator)
 {
    if (!agx_chip_native_indirect_compute(dev->dev.chip))
-      return;
+      return VK_SUCCESS;
 
-   dev->g17p_grid_helper =
-      hk_build_g17p_grid_helper(dev, pAllocator, false, false);
-   dev->g17p_geometry_copy_helper =
-      hk_build_g17p_grid_helper(dev, pAllocator, true, false);
-
-   /* A refusal is not fatal: it costs indirect dispatch, not the device. */
-   if (!dev->g17p_grid_helper || !dev->g17p_geometry_copy_helper)
-      mesa_logw("G17P indirect compute unavailable: grid helper refused");
+   VkResult result = hk_build_g17p_grid_helper(dev, pAllocator, false, false,
+                                               &dev->g17p_grid_helper);
+   if (result == VK_SUCCESS)
+      result = hk_build_g17p_grid_helper(dev, pAllocator, true, false,
+                                         &dev->g17p_geometry_copy_helper);
 
    /* Only a sparse residency buffer can carry a residency bitmap, so only a
     * device that enabled the feature can ever select this helper; skip
     * compiling it otherwise. */
-   if (!dev->vk.enabled_features.sparseResidencyBuffer)
-      return;
+   if (result == VK_SUCCESS && dev->vk.enabled_features.sparseResidencyBuffer)
+      result = hk_build_g17p_grid_helper(dev, pAllocator, false, true,
+                                         &dev->g17p_grid_helper_sparse);
 
-   dev->g17p_grid_helper_sparse =
-      hk_build_g17p_grid_helper(dev, pAllocator, false, true);
-   if (!dev->g17p_grid_helper_sparse)
-      mesa_logw("G17P sparse indirect compute unavailable: helper refused");
-}
+   if (result == VK_SUCCESS)
+      return VK_SUCCESS;
 
-/* Direct stderr provenance is diagnostic-only: some initialization helpers
- * return an error without passing through Vulkan's debug logger. */
-static void
-hk_device_init_diag(const void *pdev, const void *dev, const char *stage,
-                    VkResult result, int error)
-{
-   const int saved_errno = errno;
-   fprintf(stderr, "M5_DEVICE_INIT pid=%ld pdev=%p dev=%p stage=%s result=%d errno=%d\n",
-           (long)getpid(), pdev, dev, stage, (int)result, error);
-   errno = saved_errno;
+   hk_destroy_g17p_grid_helpers(dev, pAllocator);
+
+   /* Running out of memory is reported as such. Any other compiler result
+    * (FEATURE_NOT_PRESENT, UNKNOWN) describes the helper, not anything the
+    * application asked for, and is not a vkCreateDevice result an
+    * application can act on. */
+   if (result == VK_ERROR_OUT_OF_HOST_MEMORY ||
+       result == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+      return result;
+
+   return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+                    "G17P indirect grid helper failed to compile: %s",
+                    vk_Result_to_str(result));
 }
 
 /* Whether memory can be mapped at a second GPU virtual address at any time
@@ -891,9 +914,11 @@ hk_device_init_diag(const void *pdev, const void *dev, const char *stage,
  *   another import may map the same pages (two dma-bufs over one memfd, or
  *   a dma-buf and a host import of its pages);
  * - a host import gets an address of its own, and the same pages may be
- *   imported again. With hk_host_memory_import_read_only every host import
- *   is read-only for the GPU, so the GPU writes no imported page and a read
- *   through the import cannot miss a write through another address.
+ *   imported again, or be mapped by the application at a second virtual
+ *   address that another import, or memory of another kind, reaches. With
+ *   hk_host_memory_import_read_only every host import is read-only for the
+ *   GPU, so the GPU writes no imported page and a read through the import
+ *   cannot miss a write through another address.
  *
  * Nothing else maps memory the GPU writes at two addresses: the read-only
  * shadow of every allocation is read only through sparse and capture/replay
@@ -901,6 +926,21 @@ hk_device_init_diag(const void *pdev, const void *dev, const char *stage,
  * acceleration structure tables, shader code) hold memory written by the
  * CPU alone. The structures of these features may only be used when they
  * are enabled, so a device that enabled none of them never has such memory.
+ *
+ * On M5 every resource through which these features map memory at a second
+ * address is seen as it is created, so the scope follows the live ones
+ * instead (host_alias.dynamic, hk_cdm_alias_scope()): buffers and image
+ * planes with an address of their own and memory mapped again for
+ * descriptor buffer capture/replay (va_alias_resources), fd and dma-buf
+ * imports, and host imports that may alias (hk_host_import_aliases()). An
+ * acceleration structure's address is its buffer's, also on replay, so its
+ * capture/replay is covered by the buffer's. An import of private anonymous
+ * memory of this process (malloc, aligned_alloc, an anonymous private mmap)
+ * that overlaps no other import of the device has its pages at no other GPU
+ * address: they are mapped at one virtual address of the process, and the
+ * GPU reaches them only through the import's own, unless the application
+ * moved an imported range with mremap and imported it again
+ * (hk_host_alias.h).
  */
 static bool
 hk_device_may_alias_memory(const struct hk_device *dev,
@@ -929,6 +969,55 @@ hk_device_may_alias_memory(const struct hk_device *dev,
           !instance->drirc.misc.host_memory_import_read_only;
 }
 
+/* ASAHI_M5_HOST_ALIAS_TRACE=1: name at device creation every enabled feature
+ * or extension through which memory can get a second GPU address
+ * (hk_device_may_alias_memory()), and the rule the device took. */
+static void
+hk_device_trace_alias_reasons(const struct hk_device *dev,
+                              const struct hk_instance *instance)
+{
+   const struct vk_features *f = &dev->vk.enabled_features;
+   const struct vk_device_extension_table *ext = &dev->vk.enabled_extensions;
+   char reasons[512] = "";
+   size_t n = 0;
+#define HK_ALIAS_REASON(cond, name)                                            \
+   do {                                                                        \
+      if ((cond) && n < sizeof(reasons))                                       \
+         n += snprintf(reasons + n, sizeof(reasons) - n, " %s", name);         \
+   } while (0)
+   HK_ALIAS_REASON(f->sparseBinding, "sparseBinding");
+   HK_ALIAS_REASON(f->sparseResidencyBuffer, "sparseResidencyBuffer");
+   HK_ALIAS_REASON(f->sparseResidencyImage2D, "sparseResidencyImage2D");
+   HK_ALIAS_REASON(f->sparseResidencyImage3D, "sparseResidencyImage3D");
+   HK_ALIAS_REASON(f->sparseResidency2Samples || f->sparseResidency4Samples ||
+                      f->sparseResidency8Samples || f->sparseResidency16Samples,
+                   "sparseResidencyNSamples");
+   HK_ALIAS_REASON(f->sparseResidencyAliased, "sparseResidencyAliased");
+   HK_ALIAS_REASON(f->bufferDeviceAddressCaptureReplay ||
+                      f->bufferDeviceAddressCaptureReplayEXT,
+                   "bufferDeviceAddressCaptureReplay");
+   HK_ALIAS_REASON(f->descriptorBufferCaptureReplay,
+                   "descriptorBufferCaptureReplay");
+   HK_ALIAS_REASON(f->accelerationStructureCaptureReplay,
+                   "accelerationStructureCaptureReplay");
+   HK_ALIAS_REASON(ext->KHR_external_memory_fd, "KHR_external_memory_fd");
+   HK_ALIAS_REASON(ext->EXT_external_memory_dma_buf, "EXT_external_memory_dma_buf");
+   HK_ALIAS_REASON(ext->EXT_external_memory_host &&
+                      !instance->drirc.misc.host_memory_import_read_only,
+                   "EXT_external_memory_host(writable)");
+#undef HK_ALIAS_REASON
+   fprintf(stderr, "M5_HOST_ALIAS device rule=%s may_alias=%u reasons:%s\n",
+           dev->host_alias.dynamic ? "per-resource"
+           : dev->may_alias_memory ? "per-device"
+                                   : "none",
+           dev->may_alias_memory, n ? reasons : " none");
+}
+
+/* A/B and fallback: the per-device rule, as before the scope followed the
+ * live resources. */
+DEBUG_GET_ONCE_BOOL_OPTION(m5_host_alias_static, "ASAHI_M5_HOST_ALIAS_STATIC",
+                           false)
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateDevice(VkPhysicalDevice physicalDevice,
                 const VkDeviceCreateInfo *pCreateInfo,
@@ -937,26 +1026,12 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    VK_FROM_HANDLE(hk_physical_device, pdev, physicalDevice);
    VkResult result = VK_ERROR_OUT_OF_HOST_MEMORY;
    struct hk_device *dev;
-   const bool init_diag =
-      debug_get_bool_option("ASAHI_M5_DEVICE_INIT_DIAG", false);
-   if (init_diag)
-      hk_device_init_diag(pdev, NULL, "enter", VK_SUCCESS, 0);
-
-#define HK_INIT_FAIL(label, stage, error) do { \
-   if (init_diag) \
-      hk_device_init_diag(pdev, dev, stage, result, error); \
-   goto label; \
-} while (0)
    struct hk_instance *instance = (struct hk_instance *)pdev->vk.instance;
 
    dev = vk_zalloc2(&instance->vk.alloc, pAllocator, sizeof(*dev), 8,
                     VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-   if (!dev) {
-      if (init_diag)
-         hk_device_init_diag(pdev, NULL, "allocate-device",
-                             VK_ERROR_OUT_OF_HOST_MEMORY, 0);
+   if (!dev)
       return vk_error(pdev, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
 
    struct vk_device_dispatch_table dispatch_table;
 
@@ -986,38 +1061,78 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    result = vk_device_init(&dev->vk, &pdev->vk, &dispatch_table, pCreateInfo,
                            pAllocator);
    if (result != VK_SUCCESS)
-      HK_INIT_FAIL(fail_alloc, "vk-device-init", 0);
+      goto fail_alloc;
 
    dev->vk.shader_ops = &hk_device_shader_ops;
    dev->vk.command_dispatch_table = &dev->cmd_dispatch;
    dev->may_alias_memory = hk_device_may_alias_memory(dev, instance);
+   simple_mtx_init(&dev->host_alias.lock, mtx_plain);
+   simple_mtx_init(&dev->host_alias.cmd_lock, mtx_plain);
+   list_inithead(&dev->host_alias.cmd_buffers);
+   u_rwlock_init(&dev->host_alias.patch_lock);
+   dev->host_alias.trace = agx_chip_g17_m5(pdev->dev.chip) &&
+      debug_get_bool_option("ASAHI_M5_HOST_ALIAS_TRACE", false);
+   /* A device whose dependencies always take memory scope has none to
+    * decide per resource (agx_cdm_ordering_memory_scope()). */
+   if (dev->may_alias_memory && agx_chip_g17_m5(pdev->dev.chip) &&
+       !agx_cdm_ordering_memory_scope(&pdev->dev) &&
+       !debug_get_option_m5_host_alias_static()) {
+      /* The word hk_cdm_flush() records for a memory-scoped strong flush. */
+      const struct agx3_cdm_barrier_info info = {
+         .chip = pdev->dev.chip,
+         .flags = 0x5,
+         .wide_visibility = agx_chip_cdm_wide_visibility(pdev->dev.chip),
+         .flush_memory = true,
+      };
+      uint8_t packed[AGX3_CDM_BARRIER_SIZE];
+      if (agx3_cdm_barrier_pack(&info, packed)) {
+         dev->host_alias.flush_word = agx3_cmdstream_load_le32(packed);
+         dev->host_alias.dynamic = true;
+         dev->may_alias_memory = false;
+      }
+   }
+   if (dev->host_alias.trace)
+      hk_device_trace_alias_reasons(dev, instance);
 
    drmDevicePtr drm_device = NULL;
    int ret = drmGetDeviceFromDevId(pdev->render_dev, 0, &drm_device);
    if (ret != 0) {
       result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
                          "Failed to get DRM device: %m");
-      HK_INIT_FAIL(fail_init, "drm-device-query", 0);
+      goto fail_init;
    }
 
    const char *path = drm_device->nodes[DRM_NODE_RENDER];
    dev->dev.fd = open(path, O_RDWR | O_CLOEXEC);
    if (dev->dev.fd < 0) {
-      const int open_error = errno;
       result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
                          "failed to open device %s", path);
       drmFreeDevice(&drm_device);
-      HK_INIT_FAIL(fail_init, "open-render-node", open_error);
+      goto fail_init;
    }
 
    dev->perftest = debug_get_flags_option("HK_PERFTEST", hk_perf_options, 0);
    dev->dev.compute_timeout_ms = instance->drirc.misc.compute_timeout_ms;
+   /* Bounded poll before blocking syncobj waits (see vk_device.sync_wait_poll_us).
+    * Off by default; pays CPU to skip wake-up latency on short submit->signal
+    * round trips. */
+   dev->vk.sync_wait_poll_us =
+      CLAMP(debug_get_num_option("HK_SUBMIT_POLL_US", 0), 0, 1000000);
+
+   /* The default AGX2 CDM barrier word on this chip: the reduced 0x1ff on
+    * the dies it was measured on (agx2_cdm_barrier_default_word()), the
+    * full word elsewhere. fullcdmbarrier and a device that created a sparse
+    * resource upgrade to the full word in hk_cdm_flush().
+    */
+   dev->cdm_barrier_default_mask =
+      agx2_cdm_barrier_default_word(pdev->dev.chip,
+                                    pdev->dev.params.gpu_generation);
 
    /* Native graphics compiles the emulation in only once a custom border
     * sampler exists, and most samples then pay one branch, so D3D content keeps
     * its correct borders there. */
    if (instance->drirc.misc.disable_border_emulation &&
-       !agx_native_graphics(&pdev->dev)) {
+       !agx_chip_native_agx3(pdev->dev.chip)) {
       dev->perftest |= HK_PERF_NOBORDER;
    }
 
@@ -1038,11 +1153,23 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (!succ) {
       result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
                          "Failed to get DRM device: %m");
-      HK_INIT_FAIL(fail_fd, "agx-open-device", 0);
+      goto fail_fd;
    }
 
+   /* The kernel's feature word, read when the device was opened: queues copy
+    * this into their submission tracking when they are created. */
+   dev->load_hazard_frag = dev->dev.params.features &
+                           DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
+
+   /* Splitting a long submission lets the GPU start work from the first ioctl
+    * while the kernel validates later ioctls, so a profile may cap batch size. */
+   dev->submit_batch_size = instance->drirc.performance.submit_batch_size;
+
    vk_device_set_drm_fd(&dev->vk, dev->dev.fd);
-   dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
+   hk_gpu_waits_init(dev);
+   dev->vk.copy_sync_payloads = dev->gpu_waits.enabled
+      ? hk_gpu_waits_copy_sync_payloads
+      : vk_drm_syncobj_copy_payloads;
    dev->vk.command_buffer_ops = &hk_cmd_buffer_ops;
    dev->vk.check_status = hk_check_status;
    dev->vk.get_timestamp = hk_get_timestamp;
@@ -1069,12 +1196,12 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
          "Physical sparse buffer page map");
       if (!dev->physical_sparse_map || !agx_bo_map(dev->physical_sparse_map)) {
          result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         HK_INIT_FAIL(fail_dev, "sparse-map-allocation", 0);
+         goto fail_dev;
       }
       memset(agx_bo_map(dev->physical_sparse_map), 0, bytes);
       if (agx_bo_sync_for_device(dev->physical_sparse_map, 0, bytes)) {
          result = vk_error(dev, VK_ERROR_DEVICE_LOST);
-         HK_INIT_FAIL(fail_dev, "sparse-map-sync", 0);
+         goto fail_dev;
       }
    }
 
@@ -1086,28 +1213,27 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
                                        "Sparse fill page");
       if (!dev->sparse_fill || !agx_bo_map(dev->sparse_fill)) {
          result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         HK_INIT_FAIL(fail_dev, "sparse-fill", 0);
+         goto fail_dev;
       }
       memset(agx_bo_map(dev->sparse_fill), 0, AIL_PAGESIZE);
       if (agx_bo_sync_for_device(dev->sparse_fill, 0, AIL_PAGESIZE)) {
          result = vk_error(dev, VK_ERROR_DEVICE_LOST);
-         HK_INIT_FAIL(fail_dev, "sparse-fill-sync", 0);
+         goto fail_dev;
       }
    }
 
    result = hk_init_sampler_heap(dev, &dev->samplers);
    if (result != VK_SUCCESS)
-      HK_INIT_FAIL(fail_dev, "sampler-heap", 0);
+      goto fail_dev;
 
-   if (agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip) ||
-       dev->dev.chip == AGX_CHIP_G18G) {
+   if (agx_chip_agx3_path(dev->dev.chip)) {
       /* Capacity stays HK_MAX_DESCRIPTORS, but memory is added a chunk at a
        * time as image and buffer views are created. */
       result = hk_descriptor_table_init(dev, &dev->sampled_images, 32,
                                         HK_DESCRIPTOR_TABLE_CHUNK_B / 32,
                                         HK_MAX_DESCRIPTORS);
       if (result != VK_SUCCESS)
-         HK_INIT_FAIL(fail_samplers, "sampled-image-table", 0);
+         goto fail_samplers;
 
       struct hk_native_texture_descriptor null_texture;
       hk_set_null_native_texture(agx_chip_descriptor_generation(dev->dev.chip),
@@ -1116,7 +1242,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       result = hk_descriptor_table_add(dev, &dev->sampled_images,
                                        &null_texture, 32, &null_index);
       if (result != VK_SUCCESS)
-         HK_INIT_FAIL(fail_sampled_images, "null-texture-descriptor", 0);
+         goto fail_sampled_images;
       assert(null_index == 0);
 
       /* Reserved right after the null texture, so their indices are the
@@ -1124,7 +1250,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       if (dev->vk.enabled_features.descriptorBuffer) {
          result = hk_texel_windows_init(dev);
          if (result != VK_SUCCESS)
-            HK_INIT_FAIL(fail_sampled_images, "texel-buffer-windows", 0);
+            goto fail_sampled_images;
       }
    }
 
@@ -1132,17 +1258,17 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev, &dev->occlusion_queries, sizeof(uint64_t), AGX_MAX_OCCLUSION_QUERIES,
       AGX_MAX_OCCLUSION_QUERIES);
    if (result != VK_SUCCESS)
-      HK_INIT_FAIL(fail_sampled_images, "occlusion-query-table", 0);
+      goto fail_sampled_images;
 
    result = hk_upload_rodata(dev);
    if (result != VK_SUCCESS)
-      HK_INIT_FAIL(fail_queries, "rodata", 0);
+      goto fail_queries;
 
    /* XXX: error handling, and should this even go on the device? */
    agx_bg_eot_init(&dev->bg_eot, &dev->dev);
    if (!dev->bg_eot.ht) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
-      HK_INIT_FAIL(fail_rodata, "bg-eot", 0);
+      goto fail_rodata;
    }
    hk_g17p_bg_eot_dev_cache_init(dev);
 
@@ -1150,26 +1276,26 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * M5. Upload their immutable internal kernels with the device instead of
     * making the first vkCmdDraw that needs each kernel serialize on the
     * cache lock and allocate its executable image. */
-   if ((agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip)) &&
+   if (agx_chip_native_or_m5(dev->dev.chip) &&
        !hk_g17p_prewarm_poly_kernels(dev)) {
       result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-      HK_INIT_FAIL(fail_bg_eot, "poly-prewarm", 0);
+      goto fail_bg_eot;
    }
 
    result = hk_init_internal_shaders(&dev->prolog_epilog);
    if (result != VK_SUCCESS)
-      HK_INIT_FAIL(fail_bg_eot, "prolog-epilog-shaders", 0);
+      goto fail_bg_eot;
 
    result = hk_init_internal_shaders(&dev->kernels);
    if (result != VK_SUCCESS)
-      HK_INIT_FAIL(fail_internal_shaders, "internal-kernels", 0);
+      goto fail_internal_shaders;
 
    for (unsigned i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
       for (unsigned q = 0; q < pCreateInfo->pQueueCreateInfos[i].queueCount;
            q++) {
          result = hk_queue_init(dev, &pCreateInfo->pQueueCreateInfos[i], q);
          if (result != VK_SUCCESS)
-            HK_INIT_FAIL(fail_queues, "queue-init", 0);
+            goto fail_queues;
       }
    }
 
@@ -1179,16 +1305,16 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->vk.mem_cache = vk_pipeline_cache_create(&dev->vk, &cache_info, NULL);
    if (dev->vk.mem_cache == NULL) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
-      HK_INIT_FAIL(fail_queues, "pipeline-cache", 0);
+      goto fail_queues;
    }
 
    result = hk_device_init_accel_struct_state(dev);
    if (result != VK_SUCCESS)
-      HK_INIT_FAIL(fail_mem_cache, "accel-struct-state", 0);
+      goto fail_mem_cache;
 
    result = hk_device_init_meta(dev);
    if (result != VK_SUCCESS)
-      HK_INIT_FAIL(fail_accel_struct, "meta", 0);
+      goto fail_accel_struct;
 
    /* Precompile an empty fragment shader that can be used to handle API-level
     * null fragment shaders. We do this at device-time to make binds cheap.
@@ -1204,23 +1330,27 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    hk_compile_shader(dev, &info, NULL, NULL, pAllocator, &dev->null_fs);
    if (!dev->null_fs) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
-      HK_INIT_FAIL(fail_meta, "empty-fragment-shader", 0);
+      goto fail_meta;
    }
 
-   hk_init_g17p_grid_helper(dev, pAllocator);
+   result = hk_init_g17p_grid_helper(dev, pAllocator);
+   if (result != VK_SUCCESS)
+      goto fail_null_fs;
 
    *pDevice = hk_device_to_handle(dev);
 
-   simple_mtx_init(&dev->cmd_pending_lock, mtx_plain);
-   list_inithead(&dev->cmd_pending_queues);
-   list_inithead(&dev->cmd_pending_failed);
-   dev->cmd_pending_ready = true;
+   hk_cmd_pending_init(dev);
+   hk_query_stamps_init(dev);
+   hk_events_init(dev);
    simple_mtx_init(&dev->vdm.lock, mtx_plain);
    for (unsigned class = 0; class < HK_CMD_SLAB_COUNT; ++class) {
       list_inithead(&dev->vdm.slabs[class]);
       list_inithead(&dev->vdm.full[class]);
    }
    simple_mtx_init(&dev->scratch.lock, mtx_plain);
+   simple_mtx_init(&dev->heap_lock, mtx_plain);
+   simple_mtx_init(&dev->sparse_buffers.lock, mtx_plain);
+   list_inithead(&dev->sparse_buffers.list);
    simple_mtx_init(&dev->shader_binary_cache.lock, mtx_plain);
    agx_scratch_init(&dev->dev, &dev->scratch.vs);
    agx_scratch_init(&dev->dev, &dev->scratch.fs);
@@ -1234,10 +1364,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    hk_frame_anatomy_init(dev);
    hk_compute_kick_init(dev, instance->drirc.misc.compute_kick_ms);
 
-   if (init_diag)
-      hk_device_init_diag(pdev, dev, "success", VK_SUCCESS, 0);
    return VK_SUCCESS;
 
+fail_null_fs:
+   hk_api_shader_destroy(&dev->vk, &dev->null_fs->vk, pAllocator);
 fail_meta:
    if (!agx_chip_g17_m5(dev->dev.chip))
       hk_gen1_rq_finish(dev);
@@ -1271,8 +1401,7 @@ fail_queries:
    hk_descriptor_table_finish(dev, &dev->occlusion_queries);
 fail_sampled_images:
    hk_texel_windows_finish(dev);
-   if (agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip) ||
-       dev->dev.chip == AGX_CHIP_G18G)
+   if (agx_chip_agx3_path(dev->dev.chip))
       hk_descriptor_table_finish(dev, &dev->sampled_images);
 fail_samplers:
    hk_destroy_sampler_heap(dev, &dev->samplers);
@@ -1283,6 +1412,7 @@ fail_dev:
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    agx_close_device(&dev->dev);
    /* agx_close_device owns the DRM fd after agx_open_device succeeds. */
+   hk_gpu_waits_finish(dev);
    goto fail_init;
 fail_fd:
    close(dev->dev.fd);
@@ -1290,9 +1420,11 @@ fail_init:
    vk_device_finish(&dev->vk);
 fail_alloc:
    vk_free(&dev->vk.alloc, dev);
-#undef HK_INIT_FAIL
    return result;
 }
+
+/* At most this long, for all queues together, at vkDestroyDevice. */
+#define HK_DESTROY_WAIT_NS (5ull * 1000000000ull)
 
 VKAPI_ATTR void VKAPI_CALL
 hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
@@ -1304,6 +1436,12 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    /* Its thread and kicks use the queues and the device's kernels. */
    hk_compute_kick_stop(dev);
+
+   /* Freeing the device's memory below unmaps it from the GPU at once, so let
+    * the GPU finish what the queues submitted first, including work the
+    * application did not wait for. Bounded, so a submission that cannot
+    * complete does not hang teardown. */
+   hk_device_wait_submitted(dev, HK_DESTROY_WAIT_NS);
 
    util_dynarray_fini(&dev->external_bos.counts);
    util_dynarray_fini(&dev->external_bos.list);
@@ -1337,11 +1475,14 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    hk_compute_kick_finish(dev);
 
    vk_device_finish(&dev->vk);
+   hk_gpu_waits_finish(dev);
 
    /* All submit workers/queues are gone. No command bytes can be handed to
     * a new recording during teardown. Kernel job pins retain failed work. */
    hk_cmd_pending_finish(dev);
    simple_mtx_destroy(&dev->cmd_pending_lock);
+   hk_events_finish(dev);
+   hk_query_stamps_finish(dev);
    hk_device_finish_vdm_slabs(dev);
    simple_mtx_destroy(&dev->vdm.lock);
 
@@ -1349,35 +1490,25 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_scratch_fini(&dev->scratch.fs);
    agx_scratch_fini(&dev->scratch.cs);
    simple_mtx_destroy(&dev->scratch.lock);
+   simple_mtx_destroy(&dev->sparse_buffers.lock);
 
    if (dev->null_fs) {
       hk_api_shader_destroy(&dev->vk, &dev->null_fs->vk, pAllocator);
    }
 
-   if (dev->g17p_grid_helper) {
-      hk_api_shader_destroy(&dev->vk, &dev->g17p_grid_helper->vk, pAllocator);
-   }
-
-   if (dev->g17p_geometry_copy_helper) {
-      hk_api_shader_destroy(&dev->vk, &dev->g17p_geometry_copy_helper->vk,
-                            pAllocator);
-   }
-
-   if (dev->g17p_grid_helper_sparse) {
-      hk_api_shader_destroy(&dev->vk, &dev->g17p_grid_helper_sparse->vk,
-                            pAllocator);
-   }
+   hk_destroy_g17p_grid_helpers(dev, pAllocator);
 
    hk_destroy_sampler_heap(dev, &dev->samplers);
    hk_texel_windows_finish(dev);
-   if (agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip) ||
-       dev->dev.chip == AGX_CHIP_G18G)
+   if (agx_chip_agx3_path(dev->dev.chip))
       hk_descriptor_table_finish(dev, &dev->sampled_images);
    hk_descriptor_table_finish(dev, &dev->occlusion_queries);
    agx_bo_unreference(&dev->dev, dev->rodata.heap_bo);
    agx_bo_unreference(&dev->dev, dev->rodata.indexed_heap_pointers_bo);
    agx_bo_unreference(&dev->dev, dev->rodata.bo);
-   agx_bo_unreference(&dev->dev, dev->heap);
+   for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s)
+      agx_bo_unreference(&dev->dev, dev->heap_slots[s]);
+   simple_mtx_destroy(&dev->heap_lock);
    hk_g17p_bg_eot_dev_cache_finish(dev);
    agx_bg_eot_cleanup(&dev->bg_eot);
    hk_finish_vm_status_mirror(dev);
@@ -1385,6 +1516,10 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    simple_mtx_destroy(&dev->code_heap.lock);
+   hk_host_imports_fini(&dev->host_alias.imports);
+   simple_mtx_destroy(&dev->host_alias.lock);
+   simple_mtx_destroy(&dev->host_alias.cmd_lock);
+   u_rwlock_destroy(&dev->host_alias.patch_lock);
    agx_close_device(&dev->dev);
    vk_free(&dev->vk.alloc, dev);
 }

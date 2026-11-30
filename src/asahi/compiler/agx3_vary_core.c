@@ -5,7 +5,12 @@
 
 #include "agx3_vary_core.h"
 
+#include <assert.h>
+#include <string.h>
+
 #include "agx3_binder.h"
+
+static_assert(sizeof(struct agx3_uvs_reloc) == AGX3_UVS_RELOC_SIZE, "packed");
 
 #define KV(f, v) {(uint16_t)(f), (uint64_t)(v)}
 
@@ -95,7 +100,7 @@ agx3_vary_interp_mode(enum agx_isa_encoding enc, uint16_t dest,
       ov[n++] = (struct agx3_field_kv)KV(54, 1);
    if (first)
       ov[n++] = (struct agx3_field_kv)KV(63, 1);
-   return agx3_bind_compose(enc, "f32interp", agx3_bind_ep(enc, 0),
+   return agx3_bind_compose(enc, AGX3_MN_f32interp, agx3_bind_ep(enc, 0),
                             is_b(enc) ? base_b : base_c, is_b(enc) ? 5 : 7,
                             ov, n, out, len);
 }
@@ -136,7 +141,7 @@ agx3_vary_coords(enum agx_isa_encoding enc, uint16_t dest, uint8_t mode,
       if (wait_mask & (1u << i))
          ov[n++] = (struct agx3_field_kv)KV(30 + i, 1);
 
-   return agx3_bind_compose(enc, "itrcoords", agx3_bind_ep(enc, 0), base,
+   return agx3_bind_compose(enc, AGX3_MN_itrcoords, agx3_bind_ep(enc, 0), base,
                             is_b(enc) ? 6 : 8, ov, n, out, len);
 }
 
@@ -242,7 +247,7 @@ agx3_vary_ldcf_at_start(enum agx_isa_encoding enc, uint16_t dest,
                                           KV(49, 2)};
    const struct agx3_field_kv ov[] = {KV(2, dest), KV(15, coef_index),
                                       KV(12, slot), KV(48, first)};
-   return agx3_bind_compose(enc, "ldcfr", agx3_bind_ep(enc, 0),
+   return agx3_bind_compose(enc, AGX3_MN_ldcfr, agx3_bind_ep(enc, 0),
                             is_b(enc) ? base_b : is_d(enc) ? base_d : base_c,
                             is_b(enc) ? 5 : is_d(enc) ? 7 : 6, ov,
                             first ? 4 : 3, out, len);
@@ -286,7 +291,7 @@ agx3_vary_uvsw(enum agx_isa_encoding enc, uint16_t value, uint16_t uvs_index,
       if (wait_mask & (1u << i))
          ov[n++] = (struct agx3_field_kv)KV(30 + i, 1);
 
-   return agx3_bind_compose(enc, "uvsw", agx3_bind_ep(enc, 0),
+   return agx3_bind_compose(enc, AGX3_MN_uvsw, agx3_bind_ep(enc, 0),
                             is_b(enc) ? base_b : base_c, is_b(enc) ? 3 : 6,
                             ov, n, out, len);
 }
@@ -322,7 +327,7 @@ agx3_vary_uvsw_register_index(enum agx_isa_encoding enc, uint16_t value,
       if (wait_mask & (1u << i))
          ov[n++] = (struct agx3_field_kv)KV(30 + i, 1);
 
-   return agx3_bind_compose(enc, "uvsw", agx3_bind_ep(enc, 0),
+   return agx3_bind_compose(enc, AGX3_MN_uvsw, agx3_bind_ep(enc, 0),
                             is_b(enc) ? base_b : base_c, is_b(enc) ? 3 : 6,
                             ov, n, out, len);
 }
@@ -354,7 +359,7 @@ agx3_vary_uvsw_uniform_index(enum agx_isa_encoding enc, uint16_t value,
       if (wait_mask & (1u << i))
          ov[n++] = (struct agx3_field_kv)KV(30 + i, 1);
 
-   return agx3_bind_compose(enc, "uvsw", 0, m5 ? base_c : base, m5 ? 6 : 3, ov, n, out, len);
+   return agx3_bind_compose(enc, AGX3_MN_uvsw, 0, m5 ? base_c : base, m5 ? 6 : 3, ov, n, out, len);
 }
 
 bool
@@ -364,4 +369,51 @@ agx3_vary_interp(enum agx_isa_encoding enc, uint16_t dest,
 {
    return agx3_vary_interp_at(enc, dest, coef_index, perspective,
                               AGX3_VARY_CENTER, out, len);
+}
+
+static bool
+agx3_vary_relocated_uvsw(enum agx_isa_encoding enc,
+                         const struct agx3_uvs_reloc *r, uint16_t index,
+                         uint8_t out[AGX3_VARY_MAX_LENGTH], uint8_t *len)
+{
+   return agx3_vary_uvsw(enc, r->value, index, r->slot, true, r->wait, out,
+                         len);
+}
+
+bool
+agx3_vary_relocate_uvsw(enum agx_isa_encoding enc, uint8_t *code, size_t size,
+                        const uint8_t *relocs, unsigned count,
+                        const uint8_t map[AGX3_UVS_RELOC_MAP_SIZE])
+{
+   if (count && (!code || !relocs))
+      return false;
+
+   /* Check every write, and that its new form encodes at the same length,
+    * before changing any: an encoding's length follows from its form, not
+    * from the index, so a failure here means the list does not describe
+    * this code. */
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      for (unsigned i = 0; i < count; ++i) {
+         struct agx3_uvs_reloc r;
+         memcpy(&r, relocs + i * AGX3_UVS_RELOC_SIZE, sizeof(r));
+
+         uint8_t old[AGX3_VARY_MAX_LENGTH], moved[AGX3_VARY_MAX_LENGTH];
+         uint8_t old_len = 0, moved_len = 0;
+         const uint16_t index = map ? map[r.index] : r.index;
+         if (!agx3_vary_relocated_uvsw(enc, &r, r.index, old, &old_len) ||
+             !agx3_vary_relocated_uvsw(enc, &r, index, moved, &moved_len) ||
+             old_len != moved_len || r.offset > size ||
+             size - r.offset < old_len)
+            return false;
+
+         if (pass == 0) {
+            if (memcmp(code + r.offset, old, old_len))
+               return false;
+         } else {
+            memcpy(code + r.offset, moved, moved_len);
+         }
+      }
+   }
+
+   return true;
 }

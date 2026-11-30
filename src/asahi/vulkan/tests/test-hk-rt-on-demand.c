@@ -156,7 +156,7 @@ rt_state_absent(const struct hk_device *dev)
           !dev->gen1_rq_instances && !dev->gen1_rq_candidates &&
           !dev->gen1_native_fragment_rq && !dev->gen1_native_graphics_rq &&
           !dev->gen1_rq_code && !dev->gen1_rq_ift && !dev->gen1_rq_state &&
-          !dev->gen1_as_query_bank && !dev->gen1_vertex_directory &&
+          !dev->gen1_vertex_directory &&
           !dev->gen1_as_lock_ready && !dev->accel_struct_args.has_update;
 }
 
@@ -167,7 +167,7 @@ rt_resources_released(const struct hk_device *dev)
    return !dev->gen1_native_rq && !dev->gen1_rq_code && !dev->gen1_rq_ift &&
           !dev->gen1_rq_state && !dev->gen1_rq_code_alias &&
           !dev->gen1_rq_maps && !dev->gen1_rq_user_image &&
-          !dev->gen1_rq_bound_maps && !dev->gen1_as_query_bank &&
+          !dev->gen1_rq_bound_maps &&
           !dev->gen1_vertex_directory && !dev->gen1_as_metadata &&
           !dev->gen1_as_addresses && !dev->gen1_as_lock_ready &&
           !dev->gen1_as_ids && !dev->gen1_vertex_tables &&
@@ -267,9 +267,11 @@ test_device_without_rt(const char *name, enum agx_chip chip, uint64_t kernel,
    T(what, va_allocs == 0 && bo_creates == 0 && binds == 0);
    snprintf(what, sizeof(what), "%s: queue reserves no render SCS", name);
    T(what, !dev->gen1_native_graphics_rq && !dev->gen1_native_fragment_rq);
+   /* The software layout, with the Morton sort one dispatch per pass as on
+    * every device (hk_acceleration_structure.c). */
    snprintf(what, sizeof(what), "%s: software AS layout", name);
    T(what, dev->accel_struct_args.bvh_bounds_offset != 0x50 &&
-              !dev->accel_struct_args.morton_phase_dispatch);
+              dev->accel_struct_args.morton_phase_dispatch);
    hk_gen1_rq_finish(dev);
    snprintf(what, sizeof(what), "%s: finish touches nothing", name);
    T(what, unbinds == 0 && rt_resources_released(dev) &&
@@ -400,11 +402,6 @@ int
 main(void)
 {
    unsetenv("ASAHI_G17P_RT_DISABLE");
-   unsetenv("ASAHI_G17P_RQ_CAPTURE_DIR");
-   unsetenv("ASAHI_G17P_RQ_BODIES_PATH");
-   unsetenv("ASAHI_G17P_RQ_MINIMAL_FROM_BLOB");
-   unsetenv("ASAHI_G17P_RQ_LIVE_AS_TABLE");
-   unsetenv("ASAHI_G17P_RQ_IMAGE_DUMP");
 
    test_feature_predicate();
 
@@ -435,8 +432,7 @@ main(void)
    test_device_with_rt("ordinary features with ray query", &ordinary_rq);
 
    setenv("ASAHI_G17P_RT_DISABLE", "1", 1);
-   test_device_without_rt("G17P, ray query, RT disabled", AGX_CHIP_G17P,
-                          rt_kernel, &rq);
+   test_device_with_rt("ray query ignores the retired environment opt-out", &rq);
    unsetenv("ASAHI_G17P_RT_DISABLE");
 
    test_cache_key();

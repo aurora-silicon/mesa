@@ -434,18 +434,62 @@ st_nir_lower_wpos_ytransform(struct nir_shader *nir,
    return progress;
 }
 
+#ifdef ENABLE_SHADER_CACHE
+/**
+ * Link a program found in the disk cache that could not be restored from it
+ * from source instead, as on a cache miss: lock the attached shaders again,
+ * start over with fresh program data and compile the skipped shaders.
+ */
+static bool
+st_relink_uncached(struct gl_context *ctx, struct gl_shader_program *prog,
+                   struct gl_shader_link_locks *locks)
+{
+   if (!_mesa_lock_attached_shaders(ctx, prog, locks)) {
+      linker_error(prog, "out of memory");
+      return false;
+   }
+
+   _mesa_clear_shader_program_data(ctx, prog);
+   prog->data = _mesa_create_shader_program_data();
+   link_shaders_init(ctx, prog);
+   prog->SamplersValidated = GL_TRUE;
+
+   shader_cache_compile_shaders(ctx, prog);
+   for (unsigned i = 0; i < prog->NumShaders; i++) {
+      if (!prog->Shaders[i]->CompileStatus)
+         linker_error(prog, "linking with uncompiled/unspecialized shader");
+   }
+
+   return prog->data->LinkStatus;
+}
+#endif
+
 static bool
 st_link_glsl_to_nir(struct gl_context *ctx,
-                    struct gl_shader_program *shader_program)
+                    struct gl_shader_program *shader_program,
+                    struct gl_shader_link_locks *locks)
 {
    struct st_context *st = st_context(ctx);
    struct gl_linked_shader *linked_shader[MESA_SHADER_MESH_STAGES];
    unsigned num_shaders = 0;
 
+#ifdef ENABLE_SHADER_CACHE
    /* Return early if we are loading the shader from on-disk cache */
-   if (st_load_nir_from_disk_cache(ctx, shader_program)) {
-      return GL_TRUE;
+   if (shader_program->data->LinkStatus == LINKING_SKIPPED) {
+      /* A program restored from the disk cache reads no attached shader. */
+      _mesa_unlock_attached_shaders(ctx, locks);
+
+      if (st_load_nir_from_disk_cache(ctx, shader_program))
+         return GL_TRUE;
+
+      /* Not expected: every cache hit restores its NIR. Should that change,
+       * link from source rather than without the locks.
+       */
+      assert(!"disk cache hit could not be restored");
+      if (!st_relink_uncached(ctx, shader_program, locks))
+         return GL_FALSE;
    }
+#endif
 
    MESA_TRACE_FUNC();
 
@@ -455,6 +499,11 @@ st_link_glsl_to_nir(struct gl_context *ctx,
       if (!gl_nir_link_glsl(ctx, shader_program))
          return GL_FALSE;
    }
+
+   /* The linked shaders are copies; nothing below reads the attached
+    * shaders, so other contexts may compile them during the backend compile.
+    */
+   _mesa_unlock_attached_shaders(ctx, locks);
 
    for (unsigned i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
       if (shader_program->_LinkedShaders[i])
@@ -772,7 +821,8 @@ st_finalize_nir(struct st_context *st, struct gl_program *prog,
  * Link a GLSL shader program.  Called via glLinkProgram().
  */
 void
-st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
+st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog,
+               struct gl_shader_link_locks *locks)
 {
    unsigned int i;
    bool spirv = false;
@@ -792,7 +842,7 @@ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
 
       if (!i) {
          spirv = (prog->Shaders[i]->spirv_data != NULL);
-      } else if (spirv && !prog->Shaders[i]->spirv_data) {
+      } else if (spirv != (prog->Shaders[i]->spirv_data != NULL)) {
          /* The GL_ARB_gl_spirv spec adds a new bullet point to the list of
           * reasons LinkProgram can fail:
           *
@@ -826,7 +876,23 @@ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
       prog->SamplersValidated = GL_TRUE;
    }
 
-   if (prog->data->LinkStatus && !st_link_glsl_to_nir(ctx, prog)) {
+#ifdef ENABLE_SHADER_CACHE
+   /* Copied while the attached shaders are locked: the link releases them
+    * before the backend compile, after which another context may free them.
+    */
+   cache_key *cache_keys = NULL;
+   unsigned num_cache_keys = 0;
+   if (ctx->Cache && prog->data->LinkStatus == LINKING_SUCCESS && !spirv) {
+      cache_keys = (cache_key *) malloc(prog->NumShaders * sizeof(cache_key));
+      if (cache_keys)
+         num_cache_keys = prog->NumShaders;
+      for (i = 0; i < num_cache_keys; i++)
+         memcpy(cache_keys[i], prog->Shaders[i]->disk_cache_blake3,
+                sizeof(cache_key));
+   }
+#endif
+
+   if (prog->data->LinkStatus && !st_link_glsl_to_nir(ctx, prog, locks)) {
       prog->data->LinkStatus = LINKING_FAILURE;
    }
 
@@ -834,8 +900,12 @@ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
       _mesa_create_program_resource_hash(prog);
 
    /* Return early if we are loading the shader from on-disk cache */
-   if (prog->data->LinkStatus == LINKING_SKIPPED)
+   if (prog->data->LinkStatus == LINKING_SKIPPED) {
+#ifdef ENABLE_SHADER_CACHE
+      free(cache_keys);
+#endif
       return;
+   }
 
    if (ctx->_Shader->Flags & GLSL_DUMP) {
       if (!prog->data->LinkStatus) {
@@ -849,8 +919,10 @@ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
    }
 
 #ifdef ENABLE_SHADER_CACHE
-   if (prog->data->LinkStatus)
-      shader_cache_write_program_metadata(ctx, prog);
+   if (prog->data->LinkStatus && cache_keys)
+      shader_cache_write_program_metadata(ctx, prog, cache_keys,
+                                          num_cache_keys);
+   free(cache_keys);
 #endif
 }
 

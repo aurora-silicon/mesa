@@ -11,6 +11,7 @@
 #include "agx_helpers.h"
 #include "agx_pack.h"
 #include "agx_uvs.h"
+#include "agx3_vary_core.h"
 #include "nir_builder_opcodes.h"
 #include "nir_intrinsics.h"
 #include "nir_intrinsics_indices.h"
@@ -33,8 +34,12 @@ inline_uvs_index(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 struct ctx {
    nir_def *layer, *viewport;
    nir_cursor after_layer_viewport;
+   int layer_zero_root_offset;
    struct agx_unlinked_uvs_layout *layout;
    bool layer_as_varying;
+
+   /* Relocatable layouts: each slot's placeholder UVS index. */
+   uint8_t placeholder[VARYING_SLOT_MAX];
 };
 
 static enum uvs_group
@@ -97,7 +102,9 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    enum uvs_group group = group_for_varying(sem.location);
 
    nir_def *base;
-   if ((group == UVS_VARYINGS) && !single_vary)
+   if (group == UVS_VARYINGS && ctx->layout->relocatable)
+      base = nir_imm_intN_t(b, ctx->placeholder[sem.location], 16);
+   else if ((group == UVS_VARYINGS) && !single_vary)
       base = nir_load_uvs_index_agx(b, .io_semantics = sem);
    else
       base = nir_imm_intN_t(b, ctx->layout->group_offs[group], 16);
@@ -156,6 +163,14 @@ write_layer_viewport_sysval(struct ctx *ctx)
    nir_def *layer = ctx->layer ? nir_u2u16(&b, ctx->layer) : zero;
    nir_def *viewport = ctx->viewport ? nir_u2u16(&b, ctx->viewport) : zero;
 
+   if (ctx->layer && ctx->layer_zero_root_offset >= 0) {
+      nir_def *addr = nir_iadd_imm(&b, nir_load_root_agx(&b),
+                                   ctx->layer_zero_root_offset);
+      nir_def *flag =
+         nir_load_global_constant(&b, 1, 16, addr, .align_mul = 2);
+      layer = nir_bcsel(&b, nir_ine_imm(&b, flag, 0), zero, layer);
+   }
+
    /* render_target_array_index is the low half and viewport_array_index the
     * high half on every generation, G17P included. */
    nir_def *packed = nir_pack_32_2x16_split(&b, layer, viewport);
@@ -163,6 +178,39 @@ write_layer_viewport_sysval(struct ctx *ctx)
    nir_store_uvs_agx(
       &b, packed,
       nir_imm_int(&b, ctx->layout->group_offs[UVS_LAYER_VIEWPORT]));
+}
+
+/* A user varying stored at a computed offset (an array indexed at run time)
+ * has no constant UVS index to relocate: store it at each constant offset of
+ * the array under a test of the computed one instead. */
+static bool
+lower_indirect_varying(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       group_for_varying(nir_intrinsic_io_semantics(intr).location) !=
+          UVS_VARYINGS ||
+       nir_src_is_const(intr->src[1]))
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   nir_def *offset = intr->src[1].ssa;
+   nir_def *zero = nir_imm_int(b, 0);
+   for (unsigned i = 0; i < sem.num_slots; ++i) {
+      nir_io_semantics slot = sem;
+      slot.location += i;
+      slot.num_slots = 1;
+      nir_push_if(b, nir_ieq_imm(b, offset, i));
+      nir_intrinsic_instr *store =
+         nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+      nir_intrinsic_set_io_semantics(store, slot);
+      nir_builder_instr_insert(b, &store->instr);
+      nir_src_rewrite(&store->src[1], zero);
+      nir_pop_if(b, NULL);
+   }
+
+   nir_instr_remove(&intr->instr);
+   return true;
 }
 
 static bool
@@ -212,13 +260,25 @@ agx_nir_lower_default_layer(nir_shader *s)
 
 bool
 agx_nir_lower_uvs(nir_shader *s, struct agx_unlinked_uvs_layout *layout,
-                  bool layer_as_varying)
+                  bool layer_as_varying, bool relocatable,
+                  int layer_zero_root_offset)
 {
    bool progress = false;
 
    /* Scalarize up front so we can ignore vectors later */
    NIR_PASS(progress, s, nir_lower_io_to_scalar, nir_var_shader_out, NULL,
             NULL);
+
+   /* A shader compiled without its fragment shader would otherwise place its
+    * varyings by the fragment shader's interpolation qualifiers, with UVS
+    * indices loaded at run time. With relocatable, write each one at a
+    * constant placeholder index instead, which linking it with the fragment
+    * shader rewrites (agx_uvs_relocation_map()).
+    */
+   relocatable = relocatable && !s->info.known_interpolation_qualifiers;
+   if (relocatable)
+      NIR_PASS(progress, s, nir_shader_intrinsics_pass, lower_indirect_varying,
+               nir_metadata_none, NULL);
 
    /* Determine the unlinked UVS layout */
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, gather_components,
@@ -242,6 +302,13 @@ agx_nir_lower_uvs(nir_shader *s, struct agx_unlinked_uvs_layout *layout,
       }
    }
 
+   struct ctx ctx = {
+      .layout = layout,
+      .layer_as_varying = layer_as_varying,
+      .layer_zero_root_offset = layer_zero_root_offset,
+   };
+   layout->relocatable = relocatable;
+
    unsigned offs = 0;
    for (enum uvs_group g = 0; g < UVS_NUM_GROUP; ++g) {
       layout->group_offs[g] = offs;
@@ -251,11 +318,18 @@ agx_nir_lower_uvs(nir_shader *s, struct agx_unlinked_uvs_layout *layout,
    layout->size = offs;
    layout->user_size = sizes[UVS_VARYINGS];
 
+   if (layout->relocatable) {
+      struct agx_varyings_vs placeholder;
+      agx_assign_uvs(&placeholder, layout, 0, 0);
+
+      u_foreach_bit64(loc, layout->written) {
+         assert(placeholder.slots[loc] + layout->components[loc] <=
+                AGX3_UVS_RELOC_MAP_SIZE);
+         ctx.placeholder[loc] = placeholder.slots[loc];
+      }
+   }
+
    /* Now lower in terms of the unlinked layout */
-   struct ctx ctx = {
-      .layout = layout,
-      .layer_as_varying = layer_as_varying,
-   };
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, lower,
             nir_metadata_control_flow, &ctx);
 
@@ -304,8 +378,8 @@ agx_nir_lower_uvs(nir_shader *s, struct agx_unlinked_uvs_layout *layout,
 
 void
 agx_assign_uvs(struct agx_varyings_vs *varyings,
-               struct agx_unlinked_uvs_layout *layout, uint64_t flat_mask,
-               uint64_t linear_mask)
+               const struct agx_unlinked_uvs_layout *layout,
+               uint64_t flat_mask, uint64_t linear_mask)
 {
    *varyings = (struct agx_varyings_vs){0};
 
@@ -363,6 +437,34 @@ agx_assign_uvs(struct agx_varyings_vs *varyings,
       cfg.smooth = 0;
       cfg.flat = 0;
       cfg.linear = 0;
+   }
+}
+
+static_assert(AGX3_UVS_RELOC_MAP_SIZE == 256, "agx_uvs.h");
+
+void
+agx_uvs_relocation_map(const struct agx_unlinked_uvs_layout *layout,
+                       uint64_t flat_mask, uint64_t linear_mask,
+                       uint8_t map[AGX3_UVS_RELOC_MAP_SIZE])
+{
+   for (unsigned i = 0; i < AGX3_UVS_RELOC_MAP_SIZE; ++i)
+      map[i] = i;
+
+   if (!layout->relocatable)
+      return;
+
+   /* The placeholders are the indices of the layout linked with no flat or
+    * linear inputs (agx_nir_lower_uvs()). */
+   struct agx_varyings_vs placeholder, linked;
+   agx_assign_uvs(&placeholder, layout, 0, 0);
+   agx_assign_uvs(&linked, layout, flat_mask, linear_mask);
+
+   u_foreach_bit64(loc, layout->written) {
+      for (unsigned c = 0; c < layout->components[loc]; ++c) {
+         assert(placeholder.slots[loc] + c < AGX3_UVS_RELOC_MAP_SIZE);
+         assert(linked.slots[loc] + c < AGX3_UVS_RELOC_MAP_SIZE);
+         map[placeholder.slots[loc] + c] = linked.slots[loc] + c;
+      }
    }
 }
 
@@ -425,12 +527,6 @@ agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
          } else if (b.slot == VARYING_SLOT_PRIMITIVE_ID &&
                     !vs->slots[VARYING_SLOT_PRIMITIVE_ID]) {
             cfg.source = AGX_COEFFICIENT_SOURCE_PRIMITIVE_ID;
-            /* Opt-in M5 mesh diagnostic: sweep the 3-bit VIT source of the
-             * PrimitiveID row to locate the native per-primitive offset
-             * coefficient (ASAHI_MESH_PP_VIT_SOURCE=0..7). */
-            const char *probe_source = getenv("ASAHI_MESH_PP_VIT_SOURCE");
-            if (probe_source)
-               cfg.source = atoi(probe_source) & 7;
             *generate_primitive_id = true;
          } else if (b.slot == VARYING_SLOT_POS) {
             assert(b.offset >= 2 && "gl_Position.xy are not varyings");
@@ -459,5 +555,29 @@ agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
          assert(cfg.base_coefficient_register + cfg.components <= fs->nr_cf &&
                 "overflowed coefficient registers");
       }
+   }
+}
+
+/*
+ * HAL300 varying tables (agx_chip_uses_shade_model_5(): M5 G17G/G17S/G17C and
+ * M6 G18G) select perspective-correct coefficients with shade model 5. AGX2's
+ * 7 sets them up linearly there, which only a
+ * clip-space W other than 1 exposes: a constant colour reads back as c * W,
+ * the shader's 1/W divide applied to an undivided coefficient (dEQP
+ * fill_rules.projected; gpu/persp1.c measures 5 exact, 7/3/1/4 not). On G18G
+ * es2gears' lit gears saturated to white and yellow and Google Maps' area
+ * fills to the R11G11B10F maximum; against llvmpipe with constant and
+ * per-vertex W at 1, 2 and 4 samples, 5 is exact.
+ */
+void
+agx_cf_bindings_select_perspective(void *out, const struct agx_varyings_fs *fs)
+{
+   struct agx_cf_binding_packed *bindings =
+      (void *)((uint8_t *)out + AGX_CF_BINDING_HEADER_LENGTH);
+
+   for (unsigned i = 0; i < fs->nr_bindings; ++i) {
+      if (fs->bindings[i].smooth && fs->bindings[i].perspective)
+         bindings[i].opaque[0] =
+            (bindings[i].opaque[0] & ~BITFIELD_RANGE(2, 3)) | (5u << 2);
    }
 }

@@ -30,6 +30,10 @@ enum uvs_group {
  * indeterminate order since we don't yet know the fragment shader interpolation
  * qualifiers.
  */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 struct agx_unlinked_uvs_layout {
    /* Bit i set <===> components[i] != 0 && i != POS && i != PSIZ. For fast
     * iteration of user varyings.
@@ -51,7 +55,17 @@ struct agx_unlinked_uvs_layout {
    /* Size of the UVS_VARYINGS */
    uint8_t user_size;
 
-   bool mesh_primitive_page;
+   bool mesh_primitive_page : 1;
+
+   /* The shader is compiled without its fragment shader with each varying
+    * at a placeholder UVS index, the index agx_assign_uvs() gives it with no
+    * flat or linear inputs, and lists those writes
+    * (agx_shader_info::agx3_uvs_reloc_count). Linking it rewrites them for
+    * the fragment shader's qualifiers (agx_uvs_relocation_map()), so no index
+    * is computed at run time and each varying sits in the smooth, flat or
+    * linear range the clipper and the coefficients need.
+    */
+   bool relocatable : 1;
 
    /* Number of 32-bit components written for each slot. TODO: Model 16-bit.
     *
@@ -65,9 +79,14 @@ static_assert(sizeof(struct agx_unlinked_uvs_layout) == 88, "packed");
 /* Supply the API's default Layer for drivers transporting it as a varying. */
 bool agx_nir_lower_default_layer(struct nir_shader *s);
 
+/* A non-negative layer_zero_root_offset names a 16-bit root table field that,
+ * when set, sends the fixed-function layer to zero. The varying a fragment
+ * shader reads keeps the written value.
+ */
 bool agx_nir_lower_uvs(struct nir_shader *s,
                        struct agx_unlinked_uvs_layout *layout,
-                       bool layer_as_varying);
+                       bool layer_as_varying, bool relocatable,
+                       int layer_zero_root_offset);
 
 /**
  * Represents a linked UVS layout.
@@ -84,8 +103,16 @@ struct agx_varyings_vs {
 };
 
 void agx_assign_uvs(struct agx_varyings_vs *varyings,
-                    struct agx_unlinked_uvs_layout *layout, uint64_t flat_mask,
-                    uint64_t linear_mask);
+                    const struct agx_unlinked_uvs_layout *layout,
+                    uint64_t flat_mask, uint64_t linear_mask);
+
+/* For a relocatable layout, map each placeholder UVS index to the index the
+ * layout linked with these fragment interpolation qualifiers gives the same
+ * component (agx_assign_uvs()). Every other index maps to itself.
+ */
+void agx_uvs_relocation_map(const struct agx_unlinked_uvs_layout *layout,
+                            uint64_t flat_mask, uint64_t linear_mask,
+                            uint8_t map[256]);
 
 struct agx_varyings_fs;
 
@@ -95,3 +122,14 @@ void agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
                              unsigned provoking_vertex,
                              uint8_t sprite_coord_enable,
                              bool *generate_primitive_id);
+
+/* For a GPU where agx_chip_uses_shade_model_5() holds (HAL300 M5/M6 family),
+ * rewrite the smooth perspective bindings of a table that
+ * agx_link_varyings_vs_fs() linked into out from shade model 7 to 5.
+ */
+void agx_cf_bindings_select_perspective(void *out,
+                                        const struct agx_varyings_fs *fs);
+
+#ifdef __cplusplus
+}
+#endif
