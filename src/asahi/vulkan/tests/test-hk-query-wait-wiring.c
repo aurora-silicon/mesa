@@ -20,6 +20,7 @@ __typeof__(hk_sync_flush_pending_timestamp)
    __wrap_hk_sync_flush_pending_timestamp;
 __typeof__(hk_sync_end_cs_if_timestamped) __wrap_hk_sync_end_cs_if_timestamped;
 __typeof__(hk_query_command_cs) __wrap_hk_query_command_cs;
+__typeof__(hk_query_reset_cs) __wrap_hk_query_reset_cs;
 __typeof__(hk_flush_deferred_clears_why) __wrap_hk_flush_deferred_clears_why;
 __typeof__(hk_cmd_invalidate_graphics_state)
    __wrap_hk_cmd_invalidate_graphics_state;
@@ -105,6 +106,15 @@ __wrap_hk_query_command_cs(struct hk_cmd_buffer *cmd)
     * in this CPU-only recording fixture. */
    assert(cmd->state.query_reset_recording);
    assert(cmd->sync.kind_override == HK_SYNC_ALL);
+   resets++;
+   return NULL;
+}
+
+struct hk_cs *
+__wrap_hk_query_reset_cs(struct hk_cmd_buffer *cmd)
+{
+   assert(cmd->state.query_reset_recording);
+   assert(cmd->sync.kind_override == HK_SYNC_QRESET);
    resets++;
    return NULL;
 }
