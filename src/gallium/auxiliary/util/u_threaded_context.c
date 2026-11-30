@@ -4115,6 +4115,11 @@ tc_flush(struct pipe_context *_pipe, struct pipe_fence_handle **fence,
    if (!tc->options.driver_calls_flush_notify)
       p_atomic_set(&tc->num_busy_replies, 0);
 
+   /* the caller waits for a finish flush: don't make it wait for an idle driver thread to wake */
+   if (tc->options.inline_idle_flush && flags & PIPE_FLUSH_HINT_FINISH &&
+       util_queue_fence_is_signalled(&tc->batch_slots[tc->last].fence))
+      async = false;
+
    bool ended_here = false;
    if (!deferred || !fence) {
       tc->in_renderpass = false;

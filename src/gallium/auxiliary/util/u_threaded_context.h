@@ -628,6 +628,8 @@ struct threaded_context_options {
     */
    void (*dsa_parse)(void *state, struct tc_renderpass_info *info);
    void (*fs_parse)(void *state, struct tc_renderpass_info *info);
+   /* if true, run PIPE_FLUSH_HINT_FINISH flushes on the calling thread when the driver thread is idle */
+   bool inline_idle_flush;
 };
 
 struct tc_vertex_buffers {
