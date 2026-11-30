@@ -879,7 +879,7 @@ update_qbo(struct zink_context *ctx, struct zink_query *q)
                                     * - Chapter 18. Queries
                                     */
                                     VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-         if (!is_timestamp)
+         if (!is_timestamp && i == 0)
             q->curr_qbo->num_results += num_merged_copies;
          start_offset += num_merged_copies;
       }
@@ -1291,6 +1291,12 @@ zink_query_update_gs_states(struct zink_context *ctx)
       }
    }
    if (suspendall) {
+     /* queries begun outside of rendering must also end outside of it */
+     set_foreach(&ctx->bs->active_queries, entry) {
+        query = (void*)entry->key;
+        if (query->active && !is_time_query(query) && !query->started_in_rp)
+           zink_batch_no_rp(ctx);
+     }
      zink_suspend_queries(ctx);
      zink_resume_queries(ctx);
    }
