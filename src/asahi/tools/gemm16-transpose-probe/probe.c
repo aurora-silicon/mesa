@@ -1,9 +1,10 @@
 /*
  * Probe of what the 16x16 GEMM's operand transpose bits do.
  *
- * Runs one 16x16x16 f16 cooperative matrix product (probe.comp) in four
+ * Runs one 16x16x16 f16 cooperative matrix product (probe.comp) in six
  * shader variants (B row- or column-major, from the storage buffer or from
- * shared memory) on three inputs, and prints the result:
+ * shared memory; A and B both from padded shared memory; A column-major) on
+ * three inputs, and prints the result:
  *
  *   ident_x_index  A = I, B[k][n] = 16 k + n: D is the B the GEMM used
  *   index_x_ident  A[m][k] = 16 m + k, B = I: D is the A the GEMM used
@@ -11,7 +12,7 @@
  *
  * For the first two it decodes which input element each result element came
  * from. Run it once per AGX_MESA_DEBUG setting (none, gemm16tb, gemm16ta,
- * cmatbt); README.md says what each outcome means.
+ * cmatbt, cmatk); README.md says what each outcome means.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -381,8 +382,8 @@ main(void)
       for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
          uint16_t *ha = ba.map, *hb = bb.map;
          for (int i = 0; i < N * N; ++i) {
-            ha[i] = f32_to_f16(cases[c].a[i]);
-            /* Column-major memory of B holds B^T row-major */
+            /* Column-major memory holds the transpose row-major */
+            ha[i] = f32_to_f16(at(cases[c].a, pv->a_col_major, i / N, i % N));
             hb[i] = f32_to_f16(at(cases[c].b, pv->b_col_major, i / N, i % N));
          }
          memset(bd.map, 0xff, N * N * 4);

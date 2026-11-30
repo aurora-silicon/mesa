@@ -1,17 +1,19 @@
 # 16x16 GEMM transpose probe
 
 What the 16x16 GEMM's `transpose_a` (field 15) and `transpose_b` (field 26)
-bits do, on hardware with that GEMM (AGX3C). The compiler never sets them by
-default. Three `AGX_MESA_DEBUG` flags, all off by default, probe them:
+bits do, on hardware with that GEMM (AGX3C), and whether the operand layouts
+built on them are right. The compiler never sets them by default. Four
+`AGX_MESA_DEBUG` flags, all off by default, probe them:
 
 | flag | effect |
 | --- | --- |
 | `gemm16tb` | set `transpose_b` on every 16x16 GEMM; operands loaded as usual |
 | `gemm16ta` | set `transpose_a` on every 16x16 GEMM; operands loaded as usual |
 | `cmatbt` | keep 16x16 16-bit B operands in the register layout `transpose_b` reads (`layout_16_bt`, below) and set `transpose_b` on the GEMMs that take them |
+| `cmatk` | relabel K alike in the 16x16 16-bit A and B operands of a shader where nothing but the products can tell K order, so a lane's four K are consecutive in memory; B takes the `transpose_b` layout where all its loads are column-major |
 
-`gemm16ta` and `gemm16tb` change only the encoding. `cmatbt` changes the
-cooperative matrix lowering.
+`gemm16ta` and `gemm16tb` change only the encoding. `cmatbt` and `cmatk`
+change the cooperative matrix lowering.
 
 On an M5 Max, `gemm16tb` gives the same `map` grids in all four variants. With
 B loaded in the usual layout, element e of lane l holds B[r][c] with
@@ -28,6 +30,26 @@ column-major B then loads as a row-major A does: per column, one load of four
 32-bit words from the even row at or below k0 and a select of a half per
 element (aligned rows), or two four-element loads; four loads in all before.
 A row-major B is eight single-element loads.
+
+## K relabelled (`cmatk`)
+
+A lane holds K = k0, k0 + 2, k0 + 4, k0 + 6 (and the same plus 8) of A, and
+of B under `transpose_b`: four loads per operand, or two with a select of a
+half per element. The GEMM pairs A's columns with B's rows register by
+register, so renaming the bits of K the same way in both leaves every
+product unchanged: with bits 1, 2, 0, 3 of K renamed to bits 0, 1, 2, 3
+(`layout_16_ak`, `layout_16_btk`, `layout_16_bk` in `agx_nir_lower_cmat.c`)
+the lane's four K are four consecutive places in memory. A row-major A, a
+column-major B with `transpose_b` and a row-major B without it are then two
+four-element loads each, with no selects or moves. A column-major A is four
+two-element loads.
+
+The relabelling is taken for all of a shader's 16x16 16-bit A and B operands
+or for none, and only where they are reached by nothing but `coopMatLoad`,
+products, construction, copies and elementwise operations: no store, element
+access, conversion, transpose, bitcast, tensor access or call. Every access
+goes through the relabelled layouts, so loads still find each element where
+it is.
 
 ## Build
 
@@ -47,15 +69,17 @@ Disable the shader cache, so each flag recompiles:
 ```sh
 export VK_ICD_FILENAMES=<build>/src/asahi/vulkan/asahi_devenv_icd.aarch64.json
 export MESA_SHADER_CACHE_DISABLE=true
-for f in none gemm16tb gemm16ta gemm16ta,gemm16tb cmatbt; do
+for f in none gemm16tb gemm16ta gemm16ta,gemm16tb cmatbt cmatk; do
    AGX_MESA_DEBUG=$([ $f = none ] || echo $f) ./probe > probe-$f.txt 2>&1
    echo "$f exit $?"; grep -E '^(RESULT|SUMMARY|FAIL)' probe-$f.txt
 done
 ```
 
-Each run prints, for four shader variants (`b_row_global`, `b_col_global`,
-`b_row_shared`, `b_col_shared`) and three inputs, the 16x16 result and one
-`RESULT` line:
+Each run prints, for six shader variants (`b_row_global`, `b_col_global`,
+`b_row_shared`, `b_col_shared`; `ab_shared_padded`, A row-major and B
+column-major both in shared memory with a row stride of 24 elements, as a
+padded matrix multiplication tile keeps them; `a_col_global`, A column-major)
+and three inputs, the 16x16 result and one `RESULT` line:
 
 - `ident_x_index`: A = I, B[k][n] = 16 k + n. The result is the B the GEMM
   used. `same`, `transposed`, `other-permutation` (followed by a `map` grid:
@@ -82,8 +106,21 @@ wrong.
 
 | `cmatbt` result | meaning |
 | --- | --- |
-| `same` / `same` / `A*B` in all four variants | the transposed-B path is correct: benchmark it |
+| `same` / `same` / `A*B` in all variants | the transposed-B path is correct: benchmark it |
 | anything else | the layout guess is wrong; compare with the `gemm16tb` map |
 
+| `cmatk` result | meaning |
+| --- | --- |
+| `same` / `same` / `A*B` in all six variants | the relabelled layouts are correct: run the CTS and benchmark |
+| `ident_x_index` not `same` (`index_x_ident` `same`) | B loaded to the wrong places: `layout_16_btk` or `layout_16_bk` disagrees with where the GEMM reads B |
+| `index_x_ident` not `same` (`ident_x_index` `same`) | A loaded to the wrong places: `layout_16_ak` |
+| both `other-permutation` with the same K mixed | A and B relabelled differently: the GEMM pairs the wrong K |
+
+`b_row_*` and `a_col_global` take `layout_16_bk` for B, `b_col_*` and
+`ab_shared_padded` take `layout_16_btk` with `transpose_b`.
+
 With `cmatbt`, `AGX_MESA_DEBUG=cmatbt,shaders` shows the B loads: a
-column-major B in shared memory should be two 128-bit loads per lane.
+column-major B in shared memory should be two 128-bit loads per lane. With
+`cmatk`, `ab_shared_padded` should show four `local_load ... xyzw` of 16-bit
+elements in all (two for A, two for B) and no `icmpsel` or `mov1` feeding
+the `matmad16`, whose last operand has bit 0x800 (`transpose_b`) set.
