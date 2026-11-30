@@ -260,6 +260,8 @@ struct hk_device {
    struct util_dynarray gen1_as_windows; /* struct hk_gen1_as_window */
    uint32_t gen1_as_window_hint;
    struct agx_bo *gen1_rq_code, *gen1_rq_ift;
+   /* EXPERIMENT (RT-HVTRACE): HK_RT_TRI_MARK=1 triangle-program counters. */
+   struct agx_bo *gen1_rq_tri_mark;
    /* Immutable generated user image, shared by all query launches. */
    struct agx_bo *gen1_rq_state;
    struct agx_va *gen1_rq_code_alias;

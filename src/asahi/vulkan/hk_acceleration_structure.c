@@ -2149,6 +2149,19 @@ hk_cmd_fill_buffer_addr(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
 /* ---------------------------------------------------------------- */
 /* Device state                                                      */
 
+/* EXPERIMENT (RT-HVTRACE, HK_RT_TRI_MARK): counters of the last marked
+ * device, reported at its destroy or, for a program that exits without
+ * destroying the device (work/rt-hvtrace/rqlane), at process exit. */
+static const volatile uint32_t *hk_tri_mark_map;
+static uint64_t hk_tri_mark_va;
+static void
+hk_tri_mark_report(void)
+{
+   if (hk_tri_mark_map)
+      fprintf(stderr, "HK_RT_TRI_MARK: triangle program entries: %u exits: %u (va 0x%" PRIx64 ")\n",
+              hk_tri_mark_map[0], hk_tri_mark_map[1], hk_tri_mark_va);
+}
+
 void
 hk_gen1_rq_finish(struct hk_device *dev)
 {
@@ -2159,6 +2172,14 @@ hk_gen1_rq_finish(struct hk_device *dev)
    if(dev->gen1_rq_code_alias)agx_va_free(&dev->dev,dev->gen1_rq_code_alias,false);
    agx_bo_unreference(&dev->dev,dev->gen1_rq_code);
    agx_bo_unreference(&dev->dev,dev->gen1_rq_ift);
+   if (dev->gen1_rq_tri_mark) {
+      /* EXPERIMENT (RT-HVTRACE): the device waited for its submissions. */
+      hk_tri_mark_report();
+      hk_tri_mark_map = NULL;
+      agx_bo_unreference(&dev->dev, dev->gen1_rq_tri_mark);
+      dev->gen1_rq_tri_mark = NULL;
+      agx3_rt_gen1_triangle_set_mark(0);
+   }
    agx_bo_unreference(&dev->dev, dev->gen1_rq_state);
    dev->gen1_rq_state = NULL;
    free(dev->gen1_rq_maps);free(dev->gen1_rq_user_image);
@@ -2251,6 +2272,25 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    dev->gen1_rq_ift = agx_bo_create(&dev->dev, 0x4000, 0x4000,
       AGX_BO_WRITEBACK, "Gen1 intersection table");
    if (!dev->gen1_rq_code || !dev->gen1_rq_ift) goto fail;
+   /* EXPERIMENT (RT-HVTRACE): HK_RT_TRI_MARK=1 makes the GEN1 triangle
+    * program count its entries and exits in this BO (uncached, read back and
+    * printed at device destroy). Off: no BO, byte-identical program. */
+   agx3_rt_gen1_triangle_set_mark(0);
+   if (debug_get_bool_option("HK_RT_TRI_MARK", false)) {
+      dev->gen1_rq_tri_mark = agx_bo_create(&dev->dev, 0x4000, 0x4000, 0,
+                                            "Gen1 triangle program marks");
+      uint32_t *m = dev->gen1_rq_tri_mark ? agx_bo_map(dev->gen1_rq_tri_mark) : NULL;
+      if (!m) goto fail;
+      memset(m, 0, 0x4000);
+      agx3_rt_gen1_triangle_set_mark(dev->gen1_rq_tri_mark->va->addr);
+      static bool registered;
+      if (!registered)
+         registered = !atexit(hk_tri_mark_report);
+      hk_tri_mark_va = dev->gen1_rq_tri_mark->va->addr;
+      hk_tri_mark_map = m;
+      fprintf(stderr, "HK_RT_TRI_MARK: counters at va 0x%" PRIx64 "\n",
+              dev->gen1_rq_tri_mark->va->addr);
+   }
    uint8_t *code = agx_bo_map(dev->gen1_rq_code);
    uint8_t *ift = agx_bo_map(dev->gen1_rq_ift);
    if (!code || !ift) goto fail;

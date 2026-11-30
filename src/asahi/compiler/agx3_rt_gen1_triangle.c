@@ -5,6 +5,7 @@
 #include "agx3_cf_core.h"
 #include "agx3_pack.h"
 #include "agx3_rt_gen1_stall.h"
+#include "agx3_atomic_core.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -158,10 +159,33 @@ static void finish_second(struct stream *s){
  imm16(s,98,32768,"unsafe-edge-mask");bitreg(s,AGX3_ALU_BAND,98,96,98,"unsafe-edge-test");isel(s,16,98,0,true,16,false,99,false,"qualified-policy-or-native");isel(s,16,97,7,true,99,false,16,false,"degenerate-projection-preserves-native");
 }
 static bool force_accept;
+/* EXPERIMENT (RT-HVTRACE, HK_RT_TRI_MARK): device VA of a 16-byte debug
+ * counter block, 0 = off (the body is then byte-identical to the unmarked
+ * one). When set, every lane that enters the body does an atomic add of 1 to
+ * u32[0], and every lane that reaches the final `end` adds 1 to u32[1]. The
+ * address and the value are immediates (ldimm), so the marker depends on no
+ * input the RT unit passes. Scratch registers: h40..h43 (base pair) and
+ * h62..h63 (value). At entry the native body writes them (ops 2, 5, 7:
+ * imadd h42, imadd h40, iadd h62, 32-bit) in straight-line code before any
+ * instruction reads them; at `end` nothing runs afterwards. */
+static uint64_t mark_va;
+void
+agx3_rt_gen1_triangle_set_mark(uint64_t va)
+{
+   mark_va = va;
+}
+static void mark(struct stream *s,uint64_t va,const char *name){
+ imm32(s,40,(uint32_t)va,name);imm32(s,42,(uint32_t)(va>>32),name);imm32(s,62,1,name);
+ const struct agx3_device_atomic_desc d={.op=AGX3_ATOMIC_ADD,.value=62,.base_kind=AGX3_ATOMIC_BASE_REGISTER,.base=40,.index_kind=AGX3_ATOMIC_INDEX_IMMEDIATE,.index=0,.byte_offset=0};
+ uint8_t bytes[AGX3_ATOMIC_MAX_LENGTH],n;RT_ENSURE(agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3B,&d,bytes,&n));append(s,bytes,n,name,-1);
+}
 static void body(struct stream *s,bool corrected){
  size_t positions[TRI_COUNT],at[TRI_COUNT],at_np[TRI_COUNT];
+ if(mark_va)mark(s,mark_va,"experiment-mark-entry");
  for(unsigned j=0;j<TRI_COUNT;j++){
   const struct agx3_rt_gen1_native_op *op=&agx3_rt_gen1_triangle_ops[j];positions[j]=s->size;
+  /* After positions[j]: a branch to `end` also passes the exit marker. */
+  if(mark_va&&op->name==AGX3_MN_end)mark(s,mark_va+4,"experiment-mark-exit");
   if(corrected&&op->offset==620)prepare_policy(s,false);
   if(corrected&&op->offset==1096)prepare_second(s);
   uint8_t bytes[16],n;

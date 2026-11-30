@@ -12,8 +12,11 @@ extern "C" {
 #include "agx3_rt_gen1_triangle.h"
 }
 #include "agx3_rt_gen1_stall.h"
+#include "agx3_binder.h"
+#include "agx3_atomic_core.h"
 #include <gtest/gtest.h>
 #include <stdlib.h>
+#include <string.h>
 #include <vector>
 
 namespace {
@@ -149,4 +152,65 @@ TEST(G15GStalls, RuntimeProgramsPadAndFit)
    unsigned masked;
    count_rule_pads(body[1][0] + 64, len[1][0] - 64, &masked);
    EXPECT_GE(masked, 1u);
+}
+
+/* EXPERIMENT (RT-HVTRACE): HK_RT_TRI_MARK. Off is today's triangle body; on
+ * adds the entry marker at body offset 64 and the exit marker just before the
+ * final `end`, and the native body between them is unchanged. */
+TEST(G15GStalls, TriangleMarkOnlyAddsEntryAndExit)
+{
+   static uint8_t off[0x10000], on[0x10000], off2[0x10000];
+   size_t noff, non, noff2;
+   const uint64_t va = UINT64_C(0x123456789000);
+   for (enum agx_stall_mode m : {AGX_STALLS_OFF, AGX_STALLS_RULE}) {
+      SCOPED_TRACE(m);
+      agx3_rt_gen1_set_stall_mode(m);
+      agx3_rt_gen1_triangle_set_mark(0);
+      ASSERT_TRUE(agx3_rt_gen1_triangle_body_generate(off, sizeof(off), &noff));
+      agx3_rt_gen1_triangle_set_mark(va);
+      ASSERT_TRUE(agx3_rt_gen1_triangle_body_generate(on, sizeof(on), &non));
+      agx3_rt_gen1_triangle_set_mark(0);
+      ASSERT_TRUE(agx3_rt_gen1_triangle_body_generate(off2, sizeof(off2), &noff2));
+      /* Off is deterministic and has no marker. */
+      ASSERT_EQ(noff, noff2);
+      EXPECT_EQ(memcmp(off, off2, noff), 0);
+      /* Two equal-size markers: 3 ldimm + 1 atomicdev each. */
+      ASSERT_GT(non, noff);
+      ASSERT_EQ((non - noff) % 2, 0u);
+      const size_t mk = (non - noff) / 2;
+      EXPECT_EQ(memcmp(on, off, 64), 0);
+      /* Native body = on[64+mk .. non-mk-tail) == off[64 .. noff-tail),
+       * tail = the final `end` (it waits on nothing: no pad in RULE). */
+      const size_t tail =
+         agx3_bind_form_size(AGX_ISA_ENCODING_AGX3B, AGX3_MN_end, 0);
+      ASSERT_GT(tail, 0u);
+      EXPECT_EQ(memcmp(on + non - tail, off + noff - tail, tail), 0);
+      EXPECT_EQ(memcmp(on + 64 + mk, off + 64, noff - 64 - tail), 0);
+      /* Each marker is exactly: ldimm h40 = va lo, ldimm h42 = va hi,
+       * ldimm h62 = 1, atomicdev add [h40:h43] += h62 (no return). Entry
+       * at body offset 64; exit right before `end`, at va + 4. */
+      for (unsigned k = 0; k < 2; ++k) {
+         const uint64_t at = va + 4 * k;
+         std::vector<uint8_t> want;
+         const uint32_t imm[3][2] = {{40, (uint32_t)at}, {42, (uint32_t)(at >> 32)}, {62, 1}};
+         for (auto &i : imm) {
+            struct agx3_encoded_ldimm e;
+            ASSERT_TRUE(agx3_pack_ldimm_u32(AGX_ISA_ENCODING_AGX3B, i[0], i[1], &e));
+            want.insert(want.end(), e.bytes, e.bytes + e.length);
+         }
+         struct agx3_device_atomic_desc d = {};
+         d.op = AGX3_ATOMIC_ADD;
+         d.value = 62;
+         d.base_kind = AGX3_ATOMIC_BASE_REGISTER;
+         d.base = 40;
+         d.index_kind = AGX3_ATOMIC_INDEX_IMMEDIATE;
+         uint8_t ab[AGX3_ATOMIC_MAX_LENGTH], an;
+         ASSERT_TRUE(agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3B, &d, ab, &an));
+         want.insert(want.end(), ab, ab + an);
+         ASSERT_EQ(want.size(), mk);
+         const uint8_t *got = k ? on + non - tail - mk : on + 64;
+         EXPECT_EQ(memcmp(got, want.data(), mk), 0) << "marker " << k;
+      }
+   }
+   agx3_rt_gen1_set_stall_mode(AGX_STALLS_OFF);
 }
