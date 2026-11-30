@@ -764,25 +764,6 @@ zink_fb_clears_apply(struct zink_context *ctx, struct pipe_resource *pres, int z
 }
 
 void
-zink_fb_clears_discard(struct zink_context *ctx, struct pipe_resource *pres)
-{
-   if (zink_resource(pres)->aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
-      for (int i = 0; i < ctx->fb_state.nr_cbufs; i++) {
-         if (ctx->fb_state.cbufs[i].texture == pres) {
-            if (zink_fb_clear_enabled(ctx, i)) {
-               zink_fb_clear_reset(ctx, i);
-            }
-         }
-      }
-   } else {
-      if (zink_fb_clear_enabled(ctx, PIPE_MAX_COLOR_BUFS) && ctx->fb_state.zsbuf.texture == pres) {
-         int i = PIPE_MAX_COLOR_BUFS;
-         zink_fb_clear_reset(ctx, i);
-      }
-   }
-}
-
-void
 zink_clear_apply_conditionals(struct zink_context *ctx)
 {
    for (int i = 0; i < ARRAY_SIZE(ctx->fb_clears); i++) {
@@ -817,7 +798,7 @@ fb_clears_apply_or_discard_internal(struct zink_context *ctx, struct pipe_resour
             fb_clears_apply_internal(ctx, pres, i);
          else
             /* we know we can skip these */
-            zink_fb_clears_discard(ctx, pres);
+            zink_fb_clear_reset(ctx, i);
          return;
       }
       for (int j = 0; j < zink_fb_clear_count(fb_clear); j++) {
@@ -833,7 +814,7 @@ fb_clears_apply_or_discard_internal(struct zink_context *ctx, struct pipe_resour
       }
       if (!invert)
          /* if we haven't already returned, then we know we can discard */
-         zink_fb_clears_discard(ctx, pres);
+         zink_fb_clear_reset(ctx, i);
    }
 }
 
@@ -844,18 +825,18 @@ fb_depth_fills(const struct pipe_surface *psurf, int z, int depth)
 }
 
 void
-zink_fb_clears_apply_or_discard(struct zink_context *ctx, struct pipe_resource *pres, struct u_rect region, int z, int depth, bool discard_only)
+zink_fb_clears_apply_or_discard(struct zink_context *ctx, struct pipe_resource *pres, struct u_rect region, unsigned level, int z, int depth, bool discard_only)
 {
    if (zink_resource(pres)->aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
       for (int i = 0; i < ctx->fb_state.nr_cbufs; i++) {
-         if (ctx->fb_state.cbufs[i].texture == pres &&
+         if (ctx->fb_state.cbufs[i].texture == pres && ctx->fb_state.cbufs[i].level == level &&
              fb_depth_intersects(&ctx->fb_state.cbufs[i], z, depth)) {
             fb_clears_apply_or_discard_internal(ctx, pres, region, discard_only, false, fb_depth_fills(&ctx->fb_state.cbufs[i], z, depth), i);
          }
       }
    }  else {
       if (zink_fb_clear_enabled(ctx, PIPE_MAX_COLOR_BUFS) && ctx->fb_state.zsbuf.texture == pres &&
-          fb_depth_intersects(&ctx->fb_state.zsbuf, z, depth)) {
+          ctx->fb_state.zsbuf.level == level && fb_depth_intersects(&ctx->fb_state.zsbuf, z, depth)) {
          fb_clears_apply_or_discard_internal(ctx, pres, region, discard_only, false, fb_depth_fills(&ctx->fb_state.zsbuf, z, depth), PIPE_MAX_COLOR_BUFS);
       }
    }

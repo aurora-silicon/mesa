@@ -5810,7 +5810,7 @@ zink_resource_copy_region(struct pipe_context *pctx,
           !memcmp(&region.dstSubresource, &region.srcSubresource, sizeof(region.srcSubresource)))
          return;
 
-      zink_fb_clears_apply_or_discard(ctx, pdst, (struct u_rect){dstx, dstx + src_box->width, dsty, dsty + src_box->height}, dstz, src_box->depth, false);
+      zink_fb_clears_apply_or_discard(ctx, pdst, (struct u_rect){dstx, dstx + src_box->width, dsty, dsty + src_box->height}, dst_level, dstz, src_box->depth, false);
       zink_fb_clears_apply_region(ctx, psrc, zink_rect_from_box(src_box), src_box->z, src_box->depth);
 
       struct zink_screen *screen = zink_screen(ctx->base.screen);
