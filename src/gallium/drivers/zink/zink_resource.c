@@ -3400,7 +3400,7 @@ zink_image_map(struct pipe_context *pctx,
    if (!(usage & PIPE_MAP_UNSYNCHRONIZED)) {
       if (usage & PIPE_MAP_WRITE && !(usage & PIPE_MAP_READ))
          /* this is like a blit, so we can potentially dump some clears or maybe we have to  */
-         zink_fb_clears_apply_or_discard(ctx, pres, zink_rect_from_box(box), box->z, box->depth, false);
+         zink_fb_clears_apply_or_discard(ctx, pres, zink_rect_from_box(box), level, box->z, box->depth, false);
       else if (usage & PIPE_MAP_READ)
          /* if the map region intersects with any clears then we have to apply them */
          zink_fb_clears_apply_region(ctx, pres, zink_rect_from_box(box),box->z, box->depth);
@@ -3524,7 +3524,7 @@ zink_image_subdata(struct pipe_context *pctx,
    /* flush clears to avoid subdata conflict */
    if (!(usage & TC_TRANSFER_MAP_THREADED_UNSYNC) &&
        (res->obj->vkusage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT))
-      zink_fb_clears_apply_or_discard(ctx, pres, zink_rect_from_box(box), box->z, box->depth, false);
+      zink_fb_clears_apply_or_discard(ctx, pres, zink_rect_from_box(box), level, box->z, box->depth, false);
    /* only use HIC if supported on image and no pending usage */
    while (res->obj->vkusage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT &&
           zink_resource_usage_check_completion(screen, res, ZINK_RESOURCE_ACCESS_RW)) {

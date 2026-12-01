@@ -24,9 +24,9 @@ apply_dst_clears(struct zink_context *ctx, const struct pipe_blit_info *info, bo
    } else if (info->scissor_enable) {
       struct u_rect rect = { info->scissor.minx, info->scissor.maxx,
                              info->scissor.miny, info->scissor.maxy };
-      zink_fb_clears_apply_or_discard(ctx, info->dst.resource, rect, info->dst.box.z, info->dst.box.depth, discard_only);
+      zink_fb_clears_apply_or_discard(ctx, info->dst.resource, rect, info->dst.level, info->dst.box.z, info->dst.box.depth, discard_only);
    } else
-      zink_fb_clears_apply_or_discard(ctx, info->dst.resource, zink_rect_from_box(&info->dst.box), info->dst.box.z, info->dst.box.depth, discard_only);
+      zink_fb_clears_apply_or_discard(ctx, info->dst.resource, zink_rect_from_box(&info->dst.box), info->dst.level, info->dst.box.z, info->dst.box.depth, discard_only);
 }
 
 static bool
