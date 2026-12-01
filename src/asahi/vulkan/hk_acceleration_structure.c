@@ -2341,12 +2341,20 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    /* EXPERIMENT (RT-HVTRACE): HK_RT_G15_LEAFPTR=1 steps the triangle
     * program from the leaf's quantized block to its triangle record (+0x40),
     * on the generation whose unit hands over the block (G15) only. */
-   const bool leafptr = debug_get_num_option("HK_RT_G15_LEAFPTR", 0) == 1 &&
-                        dev->dev.params.gpu_generation == 15;
-   agx3_rt_gen1_triangle_set_leafptr(leafptr ? 0x40 : 0);
-   if (debug_get_num_option("HK_RT_G15_LEAFPTR", 0))
-      fprintf(stderr, "HK_RT_G15_LEAFPTR: %s (gpu generation %u)\n",
-              leafptr ? "applied, +0x40" : "not applied", (unsigned)dev->dev.params.gpu_generation);
+   /* 12-01 J615 rows: for child k of a one-block leaf the G15 unit hands
+    * over record k - 0x40 (block + 0x40 * k), so +0x40 is the record for every
+    * child. =1 is that; =<n>, n a multiple of 4 in 4..0x7ffc, adds n bytes
+    * instead (to measure multi-block leaves). */
+   const int64_t leafptr_opt = debug_get_num_option("HK_RT_G15_LEAFPTR", 0);
+   const unsigned leafptr_bytes =
+      leafptr_opt == 1 ? 0x40u :
+      (leafptr_opt >= 4 && leafptr_opt < 0x8000 && !(leafptr_opt & 3)) ? (unsigned)leafptr_opt : 0u;
+   const bool leafptr = leafptr_bytes && dev->dev.params.gpu_generation == 15;
+   agx3_rt_gen1_triangle_set_leafptr(leafptr ? leafptr_bytes : 0);
+   if (leafptr_opt)
+      fprintf(stderr, "HK_RT_G15_LEAFPTR: %s +0x%x (gpu generation %u)\n",
+              leafptr ? "applied" : "not applied", leafptr_bytes,
+              (unsigned)dev->dev.params.gpu_generation);
    /* 1 = counters, 2 = counters + register snapshot, 3 = counters + SCS
     * sweep, 4 = counters + special-register sweep, 5 = counters + candidate
     * pointer and the memory around it (all at body entry). */
