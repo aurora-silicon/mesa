@@ -316,6 +316,24 @@ tc_batch_increment_renderpass_info(struct threaded_context *tc, unsigned batch_i
    }
 
    assert(!full_copy || !tc->renderpass_info_recording || tc_batch_rp_info(tc->renderpass_info_recording)->next);
+   /* don't make the driver wait for the end of a long renderpass: release it now
+    * with the safe info tc_sync() also uses, unless MSAA resolves could be missed
+    */
+   struct tc_renderpass_info *info = tc->renderpass_info_recording;
+   bool msaa = tc->fb_resolve != NULL;
+   for (unsigned i = 0; full_copy && i <= PIPE_MAX_COLOR_BUFS; i++)
+      msaa |= tc->fb_resources[i] && tc->fb_resources[i]->nr_samples > 1;
+   if (full_copy && info && !info->ended && info->has_draw && !msaa) {
+      tc_sanitize_renderpass_info(tc);
+      /* zs state bound after this is not in the released info */
+      if (tc->fb_resources[PIPE_MAX_COLOR_BUFS]) {
+         info->zsbuf_clear_partial = true;
+         info->zsbuf_load = true;
+      }
+      tc_info[batch->renderpass_info_idx].info.data = info->data;
+      tc_batch_rp_info(info)->next = NULL;
+      tc_info[batch->renderpass_info_idx].prev = NULL;
+   }
    /* signal existing info since it will not be used anymore */
    tc_signal_renderpass_info_ready(tc);
    /* guard against deadlock scenario */
