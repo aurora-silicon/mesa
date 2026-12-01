@@ -217,6 +217,17 @@ struct hk_queue {
        * atomics; sibling routing stays off until it completes. */
       uint64_t packed_atomic_point;
    } sib;
+
+   /* Adaptive placement on native queues using on-demand submission. */
+   struct {
+      /* The queue timeline value after the latest kernel submission, stored
+       * by the serialized submission, and the highest point the hint has
+       * seen reached. Both are read by vkQueueSubmit()'s caller without a
+       * lock (atomics): they only estimate how much work is in flight.
+       */
+      uint64_t submitted;
+      uint64_t reached;
+   } placement;
 };
 
 static inline struct hk_device *
