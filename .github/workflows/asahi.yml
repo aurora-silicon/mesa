@@ -174,7 +174,10 @@ jobs:
           set -euo pipefail
           mountpoint -q /var/lib/aurora-ci
           path=/var/lib/aurora-ci/cache-seeds/mesa-fedora44
-          mkdir -p "$path"
+          if ! mkdir -p -- "$path" 2>/dev/null || [[ ! -w "$path" ]]; then
+            echo "::warning::Persistent compiler seed directory is unavailable. Using runner temporary storage."
+            path="$(mktemp -d "$RUNNER_TEMP/mesa-ccache-seed.XXXXXXXX")"
+          fi
           key="$SEED_PREFIX$(date -u +%G-W%V)"
           {
             echo "path=$path"
