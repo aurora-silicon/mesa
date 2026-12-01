@@ -3537,6 +3537,13 @@ disable_features(struct zink_screen *screen)
    } else {
       screen->info.have_EXT_pipeline_robustness = false;
    }
+   /* the robust descriptor sizes only apply when robustBufferAccess is enabled */
+   if (!screen->info.feats.features.robustBufferAccess) {
+      screen->info.db_props.robustUniformTexelBufferDescriptorSize = screen->info.db_props.uniformTexelBufferDescriptorSize;
+      screen->info.db_props.robustStorageTexelBufferDescriptorSize = screen->info.db_props.storageTexelBufferDescriptorSize;
+      screen->info.db_props.robustUniformBufferDescriptorSize = screen->info.db_props.uniformBufferDescriptorSize;
+      screen->info.db_props.robustStorageBufferDescriptorSize = screen->info.db_props.storageBufferDescriptorSize;
+   }
 }
 
 static void
