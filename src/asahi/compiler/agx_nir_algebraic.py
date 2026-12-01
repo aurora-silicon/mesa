@@ -185,9 +185,18 @@ for T, sizes, one in [('f', [16, 32], 1.0),
 # pick up patterns like b2f32(iand(...))
 opt_selects = [
         # Direct condition dominance in nested selects (only when the
-        # inner select becomes dead, avoiding live-range extension).
+        # rewritten intermediate select becomes dead, avoiding live-range
+        # extension).
         (('bcsel', a, ('bcsel(is_used_once)', a, b, c), d), ('bcsel', a, b, d)),
         (('bcsel', a, b, ('bcsel(is_used_once)', a, c, d)), ('bcsel', a, b, d)),
+        (('bcsel', a, c, ('bcsel(is_used_once)', b, ('bcsel', a, 'x', d), e)),
+         ('bcsel', a, c, ('bcsel', b, d, e))),
+        (('bcsel', a, c, ('bcsel(is_used_once)', b, d, ('bcsel', a, 'x', e))),
+         ('bcsel', a, c, ('bcsel', b, d, e))),
+        (('bcsel', a, ('bcsel(is_used_once)', b, ('bcsel', a, c, 'x'), d), e),
+         ('bcsel', a, ('bcsel', b, c, d), e)),
+        (('bcsel', a, ('bcsel(is_used_once)', b, d, ('bcsel', a, c, 'x')), e),
+         ('bcsel', a, ('bcsel', b, d, c), e)),
 
         # Collapse selects whose boolean condition (ior/iand or boolean bcsel)
         # shares a predicate with an arm select, provided every use of the
@@ -279,11 +288,24 @@ for start in range(32):
          ('extr_agx', a, b, start, 0)),
     ])
 
+# ushr uses only the low 5 bits of its count (SM5 semantics), and the main
+# nir_opt_algebraic has already stripped explicit masks on that basis. Fuse to
+# ubfe, not ubitfield_extract: ubfe is defined to take its offset and width
+# modulo 32, which is exactly ushr's behaviour, so the fused form cannot be
+# poisoned by a later pass reasoning about an out-of-range bitfield_extract.
+#
+# The hardware is the part that does not wrap: bfeil reads zero for an offset
+# >= 32, and lower_sm5_shift runs after this pass, so a ushr consumed here is
+# never masked by it. Keep an explicit modulo unless the count is a constant
+# already in range; it costs nothing, because it CSEs with the mask the shader
+# had before the fusion.
 fuse_ubfe = []
 for bits in range(1, 32):
     fuse_ubfe.extend([
-        (('iand', ('ushr', 'a@32', b), (1 << bits) - 1),
-         ('ubitfield_extract', a, b, bits))
+        (('iand', ('ushr', 'a@32', '#b(is_ult_32)'), (1 << bits) - 1),
+         ('ubfe', a, b, bits)),
+        (('iand', ('ushr', 'a@32', 'b(is_not_const)'), (1 << bits) - 1),
+         ('ubfe', a, ('iand', b, 31), bits)),
     ])
 
 fold_byte_swap = [
@@ -613,6 +635,14 @@ fold_ubyte_to_float = [
 ]
 
 # |a - b| of two unsigned bytes: their 16-bit differences a - b and b - a are
+# opt_selects hoists single-use negations out of select trees so the final
+# negation can fold into a downstream add, but it runs after
+# nir_opt_algebraic_late, which is what forms isub. Fold it here: a separate
+# ineg costs a zero and a subtract on AGX3, the isub is one instruction.
+fold_ineg_add = [
+    (('iadd', a, ('ineg', b)), ('isub', a, b)),
+]
+
 # |a - b| and 2^16 - |a - b| > 255 (or both 0), so the smaller one is the
 # magnitude. Two independent 16-bit subtracts and an unsigned minimum replace
 # the widened subtract, its negation and the signed maximum.
@@ -641,6 +671,12 @@ def u8_absdiff():
 reassoc_const_offsets = [
     (('ineg@32', ('iadd@32(is_used_once)', 'a(is_not_const)', '#c')),
      ('iadd', ('ineg', a), ('ineg', c))),
+    (('iadd@32', ('iadd@32', 'a(is_not_const)', '#c'), ('ineg', ('iadd@32', 'b(is_not_const)', '#d'))),
+     ('iadd', ('isub', a, b), ('isub', c, d))),
+    (('iadd@32', 'a(is_not_const)', ('ineg', ('iadd@32', 'b(is_not_const)', '#d'))),
+     ('iadd', ('isub', a, b), ('ineg', d))),
+    (('iadd@32', ('iadd@32', 'a(is_not_const)', '#c'), ('ineg', 'b(is_not_const)')),
+     ('iadd', ('isub', a, b), c)),
     (('iadd@32', ('iadd@32(is_used_once)', 'a(is_not_const)', '#c'), ('iadd@32(is_used_once)', 'b(is_not_const)', '#d')),
      ('iadd', ('iadd', a, b), ('iadd', c, d))),
     (('iadd@32', ('iadd@32(is_used_once)', 'a(is_not_const)', '#c'), 'b(is_not_const)'),
@@ -653,11 +689,49 @@ reassoc_const_offsets = [
      ('iadd', ('isub', a, b), c)),
 ]
 
+# Drop aligned addends under low-bit masks ((a + b) & (2^k - 1) == b & (2^k - 1)
+# when (a & (2^k - 1)) == 0) and merge sums of disjoint masks of the same value
+# ((x & m1) + (x & m2) == x & (m1 | m2)). Collapses redundant byte-in-word
+# shared/buffer address splits before imad fusion.
+fold_aligned_masks = [
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_2)', 'b@32'), 1), ('iand', 'b', 1)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_4)', 'b@32'), 3), ('iand', 'b', 3)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_8)', 'b@32'), 7), ('iand', 'b', 7)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_16)', 'b@32'), 15), ('iand', 'b', 15)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_32)', 'b@32'), 31), ('iand', 'b', 31)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_64)', 'b@32'), 63), ('iand', 'b', 63)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_128)', 'b@32'), 127), ('iand', 'b', 127)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_256)', 'b@32'), 255), ('iand', 'b', 255)),
+    (('ishl', ('ushr', 'a@32(agx_is_multiple_of_4)', 2), 1), ('ushr', 'a', 1)),
+    (('iand', ('ushr', 'a@32(agx_is_multiple_of_4)', 1), 0xfffffffe), ('ushr', 'a', 1)),
+    (('ishl', ('ushr', 'a@32(agx_is_multiple_of_2)', 1), 1), 'a'),
+    (('ishl', ('ushr', 'a@32(agx_is_multiple_of_4)', 2), 2), 'a'),
+    (('iand', ('iand', 'x@32', '#c'), '#d'), ('iand', 'x', ('iand', c, d))),
+    (('iand', 'x@32', 0xffffffff), 'x'),
+    (('iadd(agx_iadd_disjoint_masks)', ('iand', 'x@32', '#c'), ('iand', 'x@32', '#d')),
+     ('iand', 'x', ('ior', c, d))),
+    (('iadd(agx_iadd_disjoint_masks_nested)', ('iand', 'x@32', '#c'),
+      ('iadd', 'a@32', ('iand', 'x@32', '#d'))),
+     ('iadd', 'a', ('iand', 'x', ('ior', c, d)))),
+]
+
 m5_narrow_to_float = [
     (('i2f32', ('u2u32', 'a@8')), ('u2f32', a)),
     (('u2f32', ('u2u32', 'a@8')), ('u2f32', a)),
     (('i2f32', ('u2u32', 'a@16')), ('u2f32', a)),
     (('u2f32', ('u2u32', 'a@16')), ('u2f32', a)),
+    (('u2f32', ('iand', ('u2u32', 'a@16'), '#c(agx_is_non_byte_mask16)')),
+     ('u2f32', ('iand@16', 'a', ('u2u16', 'c')))),
+    (('i2f32', ('iand', ('u2u32', 'a@16'), '#c(agx_is_non_byte_mask16)')),
+     ('u2f32', ('iand@16', 'a', ('u2u16', 'c')))),
+    (('u2f32', ('ushr', ('u2u32', 'a@16'), '#k(agx_is_shift_1_to_15)')),
+     ('u2f32', ('ushr@16', 'a', 'k'))),
+    (('i2f32', ('ushr', ('u2u32', 'a@16'), '#k(agx_is_shift_1_to_15)')),
+     ('u2f32', ('ushr@16', 'a', 'k'))),
+    (('u2f32', ('ubitfield_extract(agx_is_top_bits_ubfe16)', ('u2u32', 'a@16'), '#o', '#b')),
+     ('u2f32', ('ushr@16', 'a', 'o'))),
+    (('i2f32', ('ubitfield_extract(agx_is_top_bits_ubfe16)', ('u2u32', 'a@16'), '#o', '#b')),
+     ('u2f32', ('ushr@16', 'a', 'o'))),
 ]
 
 def main():
@@ -814,6 +888,8 @@ agx_u8_absdiff_uses_match(const nir_alu_instr *instr)
                                       opt_selects).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_pixel_coord",
                                       fold_pixel_coord).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_fold_ineg_add",
+                                      fold_ineg_add).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_extract16_bfe",
                                       fold_extract16_bfe).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_doubled_add",
@@ -830,6 +906,8 @@ agx_u8_absdiff_uses_match(const nir_alu_instr *instr)
                                       m5_narrow_to_float).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_reassoc_const_offsets",
                                       reassoc_const_offsets).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_fold_aligned_masks",
+                                      fold_aligned_masks).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_algebraic_late",
                                       fuse_extr + fuse_ubfe +
                                       fuse_imad + ixor_bcsel +

@@ -148,11 +148,12 @@ g17p_sample_shape(const nir_tex_instr *tex, bool m5, bool g17p)
         * way (dEQP-VK.texture.shadow.cube_array). A constant bias or a bias
         * with a minimum stays closed. */
        /*
-        * On the M5 the cube-array comparison also takes a per-lane level: the
-        * packer stages it beside the face and the layer, as it stages the
-        * cube comparison's level beside the face (agx3_emit_texture_sample).
-        * It is the form compute shaders with derivative groups reach, whose
-        * texture() agx_nir_lower_compute_derivatives() turns into txl
+        * The cube-array comparison also takes a per-lane level, on AGX3B as
+        * on the M5: the packer stages it beside the face and the layer, as it
+        * stages the cube comparison's level beside the face
+        * (agx3_emit_texture_sample). It is the form compute shaders with
+        * derivative groups reach, whose texture()
+        * agx_nir_lower_compute_derivatives() turns into txl
         * (dEQP-VK.glsl.texture_functions.texture.samplercubearrayshadow_compute).
         * Refusing it here sent the whole shader to the packer as a software
         * heap handle, which has no AGX3 encoding.
@@ -162,7 +163,7 @@ g17p_sample_shape(const nir_tex_instr *tex, bool m5, bool g17p)
          !((!tex->is_shadow || shadow_level_zero ||
             (!cube_array && level_src >= 0 &&
              !nir_src_is_const(tex->src[level_src].src)) ||
-            (m5 && cube_array && register_level)) &&
+            (cube_array && register_level)) &&
             tex->op == nir_texop_txl) &&
          !(tex->op == nir_texop_txb &&
            (!tex->is_shadow ||
@@ -226,9 +227,9 @@ g17p_sample_shape(const nir_tex_instr *tex, bool m5, bool g17p)
             * handle, which has no AGX3 encoding, and the pipeline failed
             * with VK_ERROR_UNKNOWN. */
            !register_level && !register_bias &&
-           /* G17P also takes a constant level or bias: the backend keeps
-            * it in a register (agx_optimizer_inline_imm), so it is staged
-            * beside the layer like a per-lane one. */
+           /* AGX3B native backends also take a constant level or bias: the
+            * backend keeps it in a register (agx_optimizer_inline_imm), so it
+            * is staged beside the layer like a per-lane one. */
            !(g17p && !cube &&
              ((tex->op == nir_texop_txl && level_src >= 0) ||
               (tex->op == nir_texop_txb && bias_src >= 0))) &&
@@ -1481,7 +1482,7 @@ g17p_storage_image_shape(const nir_intrinsic_instr *intr, bool load,
       dim == GLSL_SAMPLER_DIM_2D && !nir_intrinsic_image_array(intr);
    if (intr->intrinsic != (load ? nir_intrinsic_bindless_image_load
                                 : nir_intrinsic_bindless_image_store) ||
-       (nir_intrinsic_access(intr) & ACCESS_BUFFER_AGX) ||
+       ((nir_intrinsic_access(intr) & ACCESS_BUFFER_AGX) && !any_format) ||
        (!plain_2d && !g18_dim_ok) || !format_ok ||
        nir_src_num_components(intr->src[1]) != 4 ||
        nir_src_bit_size(intr->src[1]) != 32 ||

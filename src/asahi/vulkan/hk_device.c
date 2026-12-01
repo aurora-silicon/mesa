@@ -21,6 +21,7 @@
 #include "hk_compute_kick.h"
 #include "hk_descriptor_table.h"
 #include "hk_entrypoints.h"
+#include "hk_event.h"
 #include "hk_instance.h"
 #include "hk_native_sampler.h"
 #include "hk_ray_tracing_pipeline.h"
@@ -97,10 +98,8 @@ static const struct debug_named_value hk_perf_options[] = {
    {"nobatch",   HK_PERF_NOBATCH,  "Disable submission batching"},
    {"norobust",  HK_PERF_NOROBUST, "Disable robustness"},
    {"weakbarrier", HK_PERF_WEAKBARRIER, "Keep ordering-only barriers between compute dispatches"},
-   {"alwayscdmbarrier", HK_PERF_ALWAYSCDMBARRIER,
-    "Unconditional per-launch CDM barrier (disable dependency tracking)"},
-   {"trackcdmbarrier", HK_PERF_TRACKCDMBARRIER,
-    "Opt into dependency-tracked per-launch CDM barriers"},
+   {"fullcdmbarrier", HK_PERF_FULLCDMBARRIER,
+    "Force the full CDM barrier word on every chip"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -187,16 +186,21 @@ hk_upload_rodata(struct hk_device *dev)
     * own buffer object so the sampler table next to the texel-fetch sampler
     * never changes after device creation.
     */
-   dev->rodata.heap_bo = agx_bo_create(&dev->dev, sizeof(struct poly_heap), 0,
-                                       0, "Geometry heap descriptor");
+   const size_t heap_descs_B = HK_HEAP_SLOTS * sizeof(struct poly_heap);
+   dev->rodata.heap_bo = agx_bo_create(&dev->dev,
+                                       heap_descs_B + sizeof(uint32_t),
+                                       0, 0, "Geometry heap descriptor");
    if (!dev->rodata.heap_bo)
       goto fail;
 
    void *heap_map = agx_bo_map(dev->rodata.heap_bo);
    if (!heap_map)
       goto fail;
-   memset(heap_map, 0, sizeof(struct poly_heap));
+   memset(heap_map, 0, heap_descs_B + sizeof(uint32_t));
    dev->rodata.heap = dev->rodata.heap_bo->va->addr;
+   dev->rodata.heap_overflow_addr = dev->rodata.heap + heap_descs_B;
+   dev->rodata.heap_overflow =
+      (const uint32_t *)((const uint8_t *)heap_map + heap_descs_B);
 
    return VK_SUCCESS;
 
@@ -532,7 +536,6 @@ hk_init_vm_status_mirror(struct hk_device *dev)
 }
 
 #define HK_CODE_CHUNK_SIZE (1024 * 1024)
-#define HK_CODE_ALIGNMENT  256
 
 struct agx_bo *
 hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
@@ -588,6 +591,21 @@ static VkResult
 hk_check_status(struct vk_device *device)
 {
    struct hk_device *dev = container_of(device, struct hk_device, vk);
+   /* A geometry, tessellation or index pass needed more of the geometry heap
+    * than its slot holds: the pass dropped draws or ran on unwritten
+    * parameters (LIBAGX_IMM_WRITE_HEAP_RESET). The allocator's own message,
+    * if it printed one, comes first. Checked first: running on unwritten
+    * parameters may also have failed the VM, but this is the cause. */
+   if (dev->rodata.heap_overflow &&
+       p_atomic_read((uint32_t *)dev->rodata.heap_overflow)) {
+      u_printf_with_ctx(dev->vk.debug_output, &dev->dev.printf);
+      /* vk_device_set_lost() logs only to debug messengers in release
+       * builds; this line always reaches stderr, once. */
+      mesa_loge("geometry heap overflow: a geometry, tessellation or index "
+                "pass needed more than its %u MiB heap slot; device lost",
+                (unsigned)(HK_GEOMETRY_HEAP_SIZE_B >> 20));
+      return vk_device_set_lost(&dev->vk, "geometry heap overflow");
+   }
    if (dev->vm_status_mirror.word) {
       /* Acquire: the kernel stored the error before signalling the fence
        * this thread has already observed through its syncobj wait. */
@@ -970,7 +988,7 @@ hk_device_may_alias_memory(const struct hk_device *dev,
           !instance->drirc.misc.host_memory_import_read_only;
 }
 
-/* ASAHI_M5_HOST_ALIAS_TRACE=1: name at device creation every enabled feature
+/* ASAHI_MESA_DEBUG=hktrace: name at device creation every enabled feature
  * or extension through which memory can get a second GPU address
  * (hk_device_may_alias_memory()), and the rule the device took. */
 static void
@@ -1072,8 +1090,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    list_inithead(&dev->host_alias.cmd_buffers);
    u_rwlock_init(&dev->host_alias.patch_lock);
    dev->host_alias.trace = agx_chip_g17_m5(pdev->dev.chip) &&
-      debug_get_bool_option("ASAHI_M5_HOST_ALIAS_TRACE", false);
+      (pdev->dev.debug & AGX_DBG_HKTRACE);
+   /* A device whose dependencies always take memory scope has none to
+    * decide per resource (agx_cdm_ordering_memory_scope()). */
    if (dev->may_alias_memory && agx_chip_g17_m5(pdev->dev.chip) &&
+       !agx_cdm_ordering_memory_scope(&pdev->dev) &&
        !debug_get_option_m5_host_alias_static()) {
       /* The word hk_cdm_flush() records for a memory-scoped strong flush. */
       const struct agx3_cdm_barrier_info info = {
@@ -1110,23 +1131,16 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    dev->perftest = debug_get_flags_option("HK_PERFTEST", hk_perf_options, 0);
-
-   /* Dependency-tracked per-launch CDM barriers default on the AGX2
-    * command-stream generation. Elsewhere the unconditional flush stays
-    * unless trackcdmbarrier opts in. */
-   const bool tracked_by_default =
-      agx_chip_command_stream_generation(pdev->dev.chip) ==
-      AGX_CS_GENERATION_AGX2;
-   if (!tracked_by_default && !HK_PERF(dev, TRACKCDMBARRIER))
-      dev->perftest |= HK_PERF_ALWAYSCDMBARRIER;
-
    dev->dev.compute_timeout_ms = instance->drirc.misc.compute_timeout_ms;
 
-   /* Bounded poll before blocking syncobj waits (see vk_device.sync_wait_poll_us).
-    * Off by default; pays CPU to skip wake-up latency on short submit->signal
-    * round trips. */
-   dev->vk.sync_wait_poll_us =
-      CLAMP(debug_get_num_option("HK_SUBMIT_POLL_US", 0), 0, 1000000);
+   /* The default AGX2 CDM barrier word on this chip: the reduced 0x1ff on
+    * the dies it was measured on (agx2_cdm_barrier_default_word()), the
+    * full word elsewhere. fullcdmbarrier and a device that created a sparse
+    * resource upgrade to the full word in hk_cdm_flush().
+    */
+   dev->cdm_barrier_default_mask =
+      agx2_cdm_barrier_default_word(pdev->dev.chip,
+                                    pdev->dev.params.gpu_generation);
 
    /* Native graphics compiles the emulation in only once a custom border
     * sampler exists, and most samples then pay one branch, so D3D content keeps
@@ -1156,12 +1170,20 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_fd;
    }
 
+   /* The kernel's feature word, read when the device was opened: queues copy
+    * this into their submission tracking when they are created. */
+   dev->load_hazard_frag = dev->dev.params.features &
+                           DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
+
    /* Splitting a long submission lets the GPU start work from the first ioctl
     * while the kernel validates later ioctls, so a profile may cap batch size. */
    dev->submit_batch_size = instance->drirc.performance.submit_batch_size;
 
    vk_device_set_drm_fd(&dev->vk, dev->dev.fd);
-   dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
+   hk_gpu_waits_init(dev);
+   dev->vk.copy_sync_payloads = dev->gpu_waits.enabled
+      ? hk_gpu_waits_copy_sync_payloads
+      : vk_drm_syncobj_copy_payloads;
    dev->vk.command_buffer_ops = &hk_cmd_buffer_ops;
    dev->vk.check_status = hk_check_status;
    dev->vk.get_timestamp = hk_get_timestamp;
@@ -1333,12 +1355,14 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    hk_cmd_pending_init(dev);
    hk_query_stamps_init(dev);
+   hk_events_init(dev);
    simple_mtx_init(&dev->vdm.lock, mtx_plain);
    for (unsigned class = 0; class < HK_CMD_SLAB_COUNT; ++class) {
       list_inithead(&dev->vdm.slabs[class]);
       list_inithead(&dev->vdm.full[class]);
    }
    simple_mtx_init(&dev->scratch.lock, mtx_plain);
+   simple_mtx_init(&dev->heap_lock, mtx_plain);
    simple_mtx_init(&dev->sparse_buffers.lock, mtx_plain);
    list_inithead(&dev->sparse_buffers.list);
    simple_mtx_init(&dev->shader_binary_cache.lock, mtx_plain);
@@ -1402,6 +1426,7 @@ fail_dev:
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    agx_close_device(&dev->dev);
    /* agx_close_device owns the DRM fd after agx_open_device succeeds. */
+   hk_gpu_waits_finish(dev);
    goto fail_init;
 fail_fd:
    close(dev->dev.fd);
@@ -1464,11 +1489,13 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    hk_compute_kick_finish(dev);
 
    vk_device_finish(&dev->vk);
+   hk_gpu_waits_finish(dev);
 
    /* All submit workers/queues are gone. No command bytes can be handed to
     * a new recording during teardown. Kernel job pins retain failed work. */
    hk_cmd_pending_finish(dev);
    simple_mtx_destroy(&dev->cmd_pending_lock);
+   hk_events_finish(dev);
    hk_query_stamps_finish(dev);
    hk_device_finish_vdm_slabs(dev);
    simple_mtx_destroy(&dev->vdm.lock);
@@ -1493,7 +1520,9 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_bo_unreference(&dev->dev, dev->rodata.heap_bo);
    agx_bo_unreference(&dev->dev, dev->rodata.indexed_heap_pointers_bo);
    agx_bo_unreference(&dev->dev, dev->rodata.bo);
-   agx_bo_unreference(&dev->dev, dev->heap);
+   for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s)
+      agx_bo_unreference(&dev->dev, dev->heap_slots[s]);
+   simple_mtx_destroy(&dev->heap_lock);
    hk_g17p_bg_eot_dev_cache_finish(dev);
    agx_bg_eot_cleanup(&dev->bg_eot);
    hk_finish_vm_status_mirror(dev);

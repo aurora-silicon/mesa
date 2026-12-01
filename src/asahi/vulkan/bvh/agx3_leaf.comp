@@ -64,6 +64,10 @@ spirv_execution_mode(extensions = ["SPV_KHR_float_controls"],
 #else
 #define VERTICES 3u
 #endif
+/* G15 leaf layout: records at the child slot (HK_AGX3_LEAF_RECORD_SLOT_*). */
+#ifndef HK_AGX3_RECORDS_FIRST
+#define HK_AGX3_RECORDS_FIRST 0
+#endif
 layout(local_size_x = 8 * JOBS) in;
 layout(push_constant) uniform CONSTS
 {
@@ -169,13 +173,10 @@ invert_affine(mat3x4 otw)
    return wto;
 }
 
-void
-store64(uint64_t address, uint64_t value)
-{
-   store32(address, uint(value));
-   store32(address + 4ul, uint(value >> 32));
-}
-
+/* An instance's native record, its transform and its pointer pair, each
+ * written as whole 16-byte words: every one starts 16-byte aligned (the
+ * image and the transform table are 64-byte aligned, with 64-byte record
+ * and transform strides and a 16-byte pointer stride). */
 void
 encode_instance(hk_agx3_leaf_job job, uint lane, uint64_t transforms,
                 uint64_t pointers)
@@ -187,33 +188,43 @@ encode_instance(hk_agx3_leaf_job job, uint lane, uint64_t transforms,
    uint64_t record = job.output_bvh + record_offset;
    uint index = DEREF(src).instance_id;
    uint64_t transform = transforms + uint64_t(index) * 64ul;
+   uint custom_and_mask = DEREF(src).custom_instance_and_mask;
+   uint sbt = DEREF(src).sbt_offset_and_flags;
    mat3x4 otw = DEREF(src).otw_matrix;
    mat3x4 wto = invert_affine(otw);
-   for (uint i = 0; i < 32; ++i)
-      store32(record + uint64_t(i) * 4ul, 0);
-   store32(record, 26);
-   store32(record + 4ul, DEREF(REF(uint32_t)(blas + 176ul)));
-   store32(record + 8ul, DEREF(src).sbt_offset_and_flags >> 24);
-   store32(record + 12ul, DEREF(src).custom_instance_and_mask >> 24);
+   /* Both matrices go out a column at a time: word 3 * c + r of 12. */
+   uint w[12], t[12];
    for (uint c = 0; c < 4; ++c)
       for (uint r = 0; r < 3; ++r) {
-         uint offset = 4u * (c * 3u + r);
-         store32(record + 16ul + uint64_t(offset), floatBitsToUint(wto[r][c]));
-         store32(job.output_bvh + transform + uint64_t(offset),
-                 floatBitsToUint(otw[r][c]));
+         w[c * 3u + r] = floatBitsToUint(wto[r][c]);
+         t[c * 3u + r] = floatBitsToUint(otw[r][c]);
       }
+   uint bounds[6];
    for (uint i = 0; i < 6; ++i)
-      store32(record + 64ul + uint64_t(i) * 4ul,
-              DEREF(REF(uint32_t)(blas + 80ul + uint64_t(i) * 4ul)));
-   store64(record + 88ul, blas);
-   store32(record + 96ul, DEREF(src).custom_instance_and_mask & 0xffffffu);
-   /* Native Metal user_instance_id reads this independent32-bit field. */
-   store32(record + 100ul, index);
-   /* Vulkan-only metadata lives outside the native128-byte instance record. */
-   store32(job.output_bvh + transform + 48ul, DEREF(src).sbt_offset_and_flags);
-   store64(record + 104ul, transform - record_offset);
-   store64(job.output_bvh + pointers + 16ul * uint64_t(index), record_offset + 4ul);
-   store64(job.output_bvh + pointers + 16ul * uint64_t(index) + 8ul, 1ul);
+      bounds[i] = DEREF(REF(uint32_t)(blas + 80ul + uint64_t(i) * 4ul));
+   uvec2 blas_words = unpackUint2x32(blas);
+   uvec2 relative = unpackUint2x32(transform - record_offset);
+   store128(record, uvec4(26u, DEREF(REF(uint32_t)(blas + 176ul)), sbt >> 24,
+                          custom_and_mask >> 24));
+   store128(record + 16ul, uvec4(w[0], w[1], w[2], w[3]));
+   store128(record + 32ul, uvec4(w[4], w[5], w[6], w[7]));
+   store128(record + 48ul, uvec4(w[8], w[9], w[10], w[11]));
+   store128(record + 64ul, uvec4(bounds[0], bounds[1], bounds[2], bounds[3]));
+   store128(record + 80ul, uvec4(bounds[4], bounds[5], blas_words.x, blas_words.y));
+   /* The instance index is a 32-bit word of its own, at 100. */
+   store128(record + 96ul, uvec4(custom_and_mask & 0xffffffu, index,
+                                 relative.x, relative.y));
+   store128(record + 112ul, uvec4(0u));
+   /* Vulkan-only metadata lives outside the native 128-byte instance
+    * record: the transform, then the instance's SBT word at 48. */
+   uint64_t transform_address = job.output_bvh + transform;
+   store128(transform_address, uvec4(t[0], t[1], t[2], t[3]));
+   store128(transform_address + 16ul, uvec4(t[4], t[5], t[6], t[7]));
+   store128(transform_address + 32ul, uvec4(t[8], t[9], t[10], t[11]));
+   store32(transform_address + 48ul, sbt);
+   uvec2 pointer = unpackUint2x32(record_offset + 4ul);
+   store128(job.output_bvh + pointers + 16ul * uint64_t(index),
+            uvec4(pointer.x, pointer.y, 1u, 0u));
 }
 
 void
@@ -576,7 +587,13 @@ main()
    if (leaf && lane < count) {
       /* The record: its header, the four x, y and z coordinates, then the
        * geometry and the two primitive words, as four 16-byte stores. */
-      uint64_t geometry = children + uint64_t(blocks + lane) * 64ul;
+#if HK_AGX3_RECORDS_FIRST
+      uint64_t geometry = children +
+         uint64_t(HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(blocks, lane)) * 64ul;
+#else
+      uint64_t geometry = children +
+         uint64_t(HK_AGX3_LEAF_RECORD_SLOT_BLOCKS_FIRST(blocks, lane)) * 64ul;
+#endif
       uvec3 p0 = floatBitsToUint(my_vertices[0]);
       uvec3 p1 = floatBitsToUint(my_vertices[1]);
       uvec3 p2 = floatBitsToUint(my_vertices[2]);
@@ -595,7 +612,11 @@ main()
        * the slots of triangles it does not have; each lane writes its own
        * triangle's three words. */
       uint block = lane / capacity, in_block = lane % capacity;
-      uint64_t qtb = children + uint64_t(block) * 64ul;
+#if HK_AGX3_RECORDS_FIRST
+      uint64_t qtb = children + uint64_t(HK_AGX3_LEAF_QTB_SLOT_RECORDS_FIRST(count, block)) * 64ul;
+#else
+      uint64_t qtb = children + uint64_t(HK_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, block)) * 64ul;
+#endif
       if (in_block == 0u) {
          store128(qtb, uvec4(6u | (qexp.z << 8) | (floatBitsToUint(qbase.x) & 0xffff0000u),
                              (floatBitsToUint(qbase.y) >> 16) |

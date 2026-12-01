@@ -135,6 +135,38 @@ check_mip_split(void)
    EXPECT(!hk_g17p_mip_level_through_pbe(256, 256),
           "512x512 level 1 should take compute");
    EXPECT(!hk_g17p_mip_level_through_pbe(1, 1), "1x1 should take compute");
+
+   /* Exact 2x2 compressed levels stay in compute via compressed block-mip on
+    * HAL200/AGX3B (G17P and G16G) at all sizes, while odd levels and AGX2
+    * keep the raw-compute render-pass crossover. */
+   EXPECT(!hk_compressed_mip_level_through_pbe(AGX_CHIP_G17P, 1280, 720, 640, 360),
+          "G17P exact 2x2 640x360 should use compute block-mip");
+   EXPECT(!hk_compressed_mip_level_through_pbe(AGX_CHIP_G17P, 2560, 1440, 1280, 720),
+          "G17P exact 2x2 1280x720 should use compute block-mip");
+   EXPECT(!hk_compressed_mip_level_through_pbe(AGX_CHIP_G17P, 2048, 2048, 1024, 1024),
+          "G17P exact 2x2 1024x1024 should use compute block-mip");
+   EXPECT(!hk_compressed_mip_level_through_pbe(AGX_CHIP_G17P, 3840, 2160, 1920, 1080),
+          "G17P exact 2x2 1920x1080 should use compute block-mip");
+   EXPECT(!hk_compressed_mip_level_through_pbe(AGX_CHIP_G17P, 4096, 4096, 2048, 2048),
+          "G17P exact 2x2 2048x2048 should use compute block-mip");
+   EXPECT(hk_compressed_mip_level_through_pbe(AGX_CHIP_G17P, 1281, 720, 640, 360),
+          "G17P odd 640x360 should keep render pass");
+   EXPECT(!hk_compressed_mip_level_through_pbe(AGX_CHIP_G17P, 961, 540, 480, 270),
+          "G17P odd 480x270 below crossover should use raw compute");
+
+   EXPECT(!hk_compressed_mip_level_through_pbe(AGX_CHIP_G16G, 2048, 2048, 1024, 1024),
+          "G16G exact 2x2 1024x1024 should use compute block-mip");
+   EXPECT(!hk_compressed_mip_level_through_pbe(AGX_CHIP_G16G, 4096, 4096, 2048, 2048),
+          "G16G exact 2x2 2048x2048 should use compute block-mip");
+   EXPECT(hk_compressed_mip_level_through_pbe(AGX_CHIP_G16G, 2049, 2048, 1024, 1024),
+          "G16G odd 1024x1024 should keep render pass");
+   EXPECT(!hk_compressed_mip_level_through_pbe(AGX_CHIP_G16G, 2561, 1440, 1280, 720),
+          "G16G odd 1280x720 below classic crossover should use raw compute");
+
+   EXPECT(hk_compressed_mip_level_through_pbe(AGX_CHIP_G14G, 2048, 2048, 1024, 1024),
+          "AGX2 1024x1024 without block-mip should keep render pass");
+   EXPECT(!hk_compressed_mip_level_through_pbe(AGX_CHIP_G14G, 1280, 720, 640, 360),
+          "AGX2 640x360 below classic crossover should use raw compute");
 }
 
 /* A layer owns a complete metadata miptree, including 3D Z slots whose
@@ -389,10 +421,74 @@ check_g18g_meta_copy_admission(void)
           "G18G 3D image copy slice helper refused");
 }
 
+static void
+check_resolve_slice(void)
+{
+   /* Multi-layer 2D array resolve on native AGX3: splits into single-layer
+    * passes. The sample count comes from srcSubresource.layerCount. */
+   const VkImageResolve2 region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2,
+      .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 3},
+      .srcOffset = {0, 0, 0},
+      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 3},
+      .dstOffset = {0, 0, 0},
+      .extent = {64, 64, 1},
+   };
+   VkImageResolve2 out;
+
+   EXPECT(hk_g17p_image_resolve_slice(AGX_CHIP_G16G, VK_IMAGE_TYPE_2D,
+                                      VK_IMAGE_TYPE_2D, 3, 3, &region, 0,
+                                      &out) &&
+             out.srcSubresource.baseArrayLayer == 2 &&
+             out.srcSubresource.layerCount == 1 &&
+             out.dstSubresource.baseArrayLayer == 2 &&
+             out.dstSubresource.layerCount == 1 &&
+             out.extent.width == 64 && out.extent.height == 64,
+          "G16G resolve slice helper refused slice 0");
+
+   EXPECT(hk_g17p_image_resolve_slice(AGX_CHIP_G17P, VK_IMAGE_TYPE_2D,
+                                      VK_IMAGE_TYPE_2D, 5, 5, &region, 2,
+                                      &out) &&
+             out.srcSubresource.baseArrayLayer == 4 &&
+             out.srcSubresource.layerCount == 1 &&
+             out.dstSubresource.baseArrayLayer == 4 &&
+             out.dstSubresource.layerCount == 1,
+          "G17P resolve slice helper refused slice 2");
+
+   /* Non-native-AGX3 chips, 3D image types, mismatched layer counts and
+    * out-of-range slices are refused. */
+   EXPECT(!hk_g17p_image_resolve_slice(AGX_CHIP_G13G, VK_IMAGE_TYPE_2D,
+                                       VK_IMAGE_TYPE_2D, 3, 3, &region, 0,
+                                       &out),
+          "AGX2 should refuse resolve slice helper");
+   EXPECT(!hk_g17p_image_resolve_slice(AGX_CHIP_G17P, VK_IMAGE_TYPE_3D,
+                                       VK_IMAGE_TYPE_2D, 3, 3, &region, 0,
+                                       &out),
+          "3D source should refuse resolve slice helper");
+   EXPECT(!hk_g17p_image_resolve_slice(AGX_CHIP_G17P, VK_IMAGE_TYPE_2D,
+                                       VK_IMAGE_TYPE_2D, 3, 4, &region, 0,
+                                       &out),
+          "mismatched layer counts should refuse resolve slice helper");
+   EXPECT(!hk_g17p_image_resolve_slice(AGX_CHIP_G17P, VK_IMAGE_TYPE_2D,
+                                       VK_IMAGE_TYPE_2D, 3, 3, &region, 3,
+                                       &out),
+          "slice past layer count should refuse resolve slice helper");
+
+   /* Non-zero z offsets are refused: VkImageResolve addresses 2D arrays
+    * through baseArrayLayer, not z. */
+   VkImageResolve2 bad_z_src = region;
+   bad_z_src.srcOffset.z = 1;
+   EXPECT(!hk_g17p_image_resolve_slice(AGX_CHIP_G17P, VK_IMAGE_TYPE_2D,
+                                       VK_IMAGE_TYPE_2D, 3, 3, &bad_z_src, 0,
+                                       &out),
+          "non-zero srcOffset.z should refuse resolve slice helper");
+}
+
 int
 main(void)
 {
    check_g18g_meta_copy_admission();
+   check_resolve_slice();
    check_layered_layouts();
    check_mip_split();
    check_exact_2x2_rounding();
