@@ -339,7 +339,8 @@ enum agx_chip_cap {
         AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS | AGX_CAP_CDM_OVERLAP_SPLIT |    \
         AGX_CAP_COMPUTE_COHERENT_STORE,                                        \
      __VA_ARGS__)                                                              \
-   X(G15S, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
+   X(G15S, AGX_CAPS_NATIVE | AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS,            \
+     __VA_ARGS__)                                                              \
    X(G15C, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G15D, AGX_CAP_COOPERATIVE_MATRIX, __VA_ARGS__)                            \
    X(G16P, AGX_CAP_COOPERATIVE_MATRIX, __VA_ARGS__)                            \

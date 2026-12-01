@@ -322,7 +322,8 @@ enum agx_chip_quirk {
         AGX_QUIRK_TRI_MERGE_ACROSS_SIDE_EFFECTS, __VA_ARGS__)                  \
    X(G15S, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
-     AGX_QUIRKS_NATIVE_PRE_G17, __VA_ARGS__)                                   \
+     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_TRI_MERGE_ACROSS_SIDE_EFFECTS,      \
+     __VA_ARGS__)                                                              \
    X(G15C, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
      AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_USC_BASE_PAGE_FILL_RETURNS,         \
@@ -1370,9 +1371,9 @@ agx_chip_uncovered_tile_ms_reload_defect(enum agx_chip chip, uint32_t chip_id,
 
 /* Whether a native fragment program may merge triangles across the
  * linker's other merge-disabling cases: memory writes and wide subgroup
- * operations. Apple's G17P metadata leaves the bit clear for both; G16G and
- * G15G (measured on J615) take the same; other chips keep the linker's
- * conservative bit. */
+ * operations. Apple's G17P metadata leaves the bit clear for both; G16G,
+ * G15G (measured on J615), and G15S (measured on J516s) take the same;
+ * other chips keep the linker's conservative bit. */
 static inline bool
 agx_chip_tri_merge_across_side_effects(enum agx_chip chip)
 {
