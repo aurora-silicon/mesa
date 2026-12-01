@@ -37,7 +37,7 @@ concurrency:
 jobs:
   inspect-pr-event:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-24.04
     steps:
       - env:
           CONFIG_ENABLED: ${{ vars.AURORA_GCP_ARM64 }}
