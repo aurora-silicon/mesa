@@ -1457,6 +1457,10 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
        * and the refit's arrival counters land past the application's
        * update scratch. */
       .has_update = dev->m5_native_as,
+      /* One dispatch per sort pass, as on GEN1: the single-dispatch sort
+       * has later workgroups wait on earlier ones' counts, and Apple GPUs
+       * do not guarantee a waiting workgroup lets an earlier one run. */
+      .morton_phase_dispatch = true,
       /* Same tree either way; the shuffle search is faster on small
        * builds (as on GEN1). */
       .hploc_shuffle_max_leaves = dev->m5_native_as ? 4096 : 0,
