@@ -1524,7 +1524,7 @@ test_g17p_vertex_after_memory_writers(void)
         after_alias->sync.resolved.ta_split == !stale);
    }
 
-   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G15S, true);
+   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G15C, true);
    struct hk_cs *plain = add(cmd, false);
    hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
    struct hk_cs *next = add(cmd, false);
@@ -2919,10 +2919,9 @@ test_cdm_overlap_splits(void)
 
    T("at least one chip tests CDM overlap splits", tested > 0);
 
-   /* Unmeasured chips (G15S, G15C, G17D) do not enable compute overlap
+   /* Unmeasured chips (G15C, G17D) do not enable compute overlap
     * splits yet. */
-   const enum agx_chip excluded[] = {AGX_CHIP_G15S, AGX_CHIP_G15C,
-                                     AGX_CHIP_G17D};
+   const enum agx_chip excluded[] = {AGX_CHIP_G15C, AGX_CHIP_G17D};
    for (unsigned i = 0; i < ARRAY_SIZE(excluded); ++i) {
       struct hk_cmd_buffer *cmd = timestamp_cmd(excluded[i], true);
       struct hk_cs *c1 = add(cmd, true);

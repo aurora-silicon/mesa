@@ -564,7 +564,7 @@ test_deferred_behind_render(void)
 
 /* A render before the open compute stream, then COLOR_WRITE -> HOST_READ: the
  * stream takes the flush and waits for the render on chips without CDM overlap
- * splitting (G15S, G15C), while on chips with AGX_CAP_CDM_OVERLAP_SPLIT (G15G,
+ * splitting (G15C), while on chips with AGX_CAP_CDM_OVERLAP_SPLIT (G15G, G15S,
  * G16G, G17P and M5) it defers instead of delaying the work the open stream
  * already holds behind an unrelated render. */
 static void
@@ -575,25 +575,26 @@ test_render_scope_in_stream(void)
 
    struct hk_queue *q = new_queue(true);
    struct hk_cmd_buffer *c = new_cmd();
-   set_chip(c, AGX_CHIP_G15S);
+   set_chip(c, AGX_CHIP_G15C);
    struct hk_cs *r = add(c, false);
    struct hk_cs *s = open_compute(c);
-   T("G15S: the open stream takes the flush", pipeline_barrier(c, &d) == s);
+   T("G15C: the open stream takes the flush", pipeline_barrier(c, &d) == s);
    T("and waits for the render", s->sync.dep[HK_SYNC_VDM].cut == r);
    struct hk_cmd_buffer *cmds[] = {c};
    const struct flush f = submit(q, cmds, 1, false);
-   T("G15S: no flush command",
+   T("G15C: no flush command",
      f.ok && f.kinds == 0 && s->sync.resolved.barrier[HK_SYNC_VDM] == 1);
 
    const enum agx_chip split_chips[] = {
-      AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17C,
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+      AGX_CHIP_G17G, AGX_CHIP_G17C,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(split_chips); ++i) {
       c = new_cmd();
       set_chip(c, split_chips[i]);
       add(c, false);
       open_compute(c);
-      T("G15G/G16G/G17P/M5: deferred instead of delaying the stream's work",
+      T("G15G/G15S/G16G/G17P/M5: deferred instead of delaying the stream's work",
         !pipeline_barrier(c, &d) && c->sync.host_flush_kinds == HK_SYNC_GFX);
    }
 }
