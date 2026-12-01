@@ -655,6 +655,9 @@ queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
       u_rwlock_rdunlock(&dev->external_bos.lock);
 
    if (ret) {
+      /* EXPERIMENT (RT-HVTRACE): say why the kernel refused a submission. */
+      fprintf(stderr, "HK_QUEUE: DRM_IOCTL_ASAHI_SUBMIT failed: %s (%d)\n",
+              strerror(errno), errno);
       /* ASAHI_MESA_DEBUG=trace decodes every command stream before it is
        * submitted, including one the kernel rejects. */
       return vk_device_set_lost(&dev->vk,
@@ -1431,6 +1434,9 @@ hk_queue_ensure_drm(struct hk_device *dev, struct hk_queue *queue,
     * Vulkan reports as VK_ERROR_NOT_PERMITTED; the application can fall back
     * to MEDIUM. */
    const int error = errno;
+   /* EXPERIMENT (RT-HVTRACE): say why a queue (re-)creation failed. */
+   fprintf(stderr, "HK_QUEUE: DRM_IOCTL_ASAHI_QUEUE_CREATE render_rq=0x%x layouts=0x%" PRIx64 ",0x%" PRIx64 " failed: %s (%d)\n",
+           render_rq, layouts[0], layouts[1], strerror(error), error);
    const bool elevated =
       queue->drm.virt_ring_idx - 1 > DRM_ASAHI_PRIORITY_MEDIUM;
    const VkResult result =
@@ -1511,6 +1517,9 @@ hk_queue_admit(struct hk_queue *queue, unsigned render_rq)
    if (result != VK_SUCCESS && result != VK_ERROR_OUT_OF_HOST_MEMORY &&
        result != VK_ERROR_OUT_OF_DEVICE_MEMORY)
       result = vk_queue_set_lost(&queue->vk, "Kernel queue admission failed");
+   if (result != VK_SUCCESS)
+      fprintf(stderr, "HK_QUEUE: kernel queue admission for render_rq=0x%x failed: %d\n",
+              render_rq, result);
    simple_mtx_unlock(&queue->vk.lock);
    return result;
 }
