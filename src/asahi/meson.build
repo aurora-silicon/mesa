@@ -165,6 +165,34 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
     suite : ['asahi'],
   )
 
+  # AGX3 direct-draw fast path extensions (static depth_bias.enable,
+  # non-ordered continued passes vs ordered continuations, dynamic UBO offset
+  # patching, and combined push+dynbuf updates) validated end-to-end across
+  # HAL200 (g17p/t6041) and M5 (g17s-kernel).
+  foreach chip : ['g17p', 't6041', 'g17s-kernel']
+    test(
+      'hk-' + chip + '-fast-direct-draw-ext',
+      prog_python,
+      args : [
+        files('../gallium/drivers/asahi/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        agx3_vulkan_fast_direct_draw_ext,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_MESA_DEBUG=verify',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ] + (chip == 'g17s-kernel'
+           ? ['ASAHI_SHIM_M5_EXPECT_VALID=1']
+           : [
+               'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
+               'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1',
+             ]),
+      depends : [_dev_icd, libvulkan_asahi],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Ray tracing pipeline binaries: an exported binary creates the pipeline
   # again; one whose shader groups were edited and resealed is refused.
   # G17P with a kernel that admits render ray queries has ray tracing
@@ -605,6 +633,28 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
         files('../gallium/drivers/asahi/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         brl_vulkan_ubo_element_bounds,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_asahi],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Strided SSBO word-field lowering: compile and submit across null,
+  # mid-word, mid-record, last-word, >= 2^30 wraparound and nonzero-offset
+  # storage-buffer bindings.
+  foreach chip : ['g13g', 'g14g']
+    test(
+      'brl-' + chip + '-ssbo-word-fields',
+      prog_python,
+      args : [
+        files('../gallium/drivers/asahi/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        brl_vulkan_ssbo_word_fields,
         '--shim',
       ],
       env : [

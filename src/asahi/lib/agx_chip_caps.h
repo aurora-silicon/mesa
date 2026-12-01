@@ -197,8 +197,9 @@ enum agx_chip_cap {
    /* Pack 64-bit AGX2 preamble memory base pointers (load_agx,
     * load_constant_agx, store_agx, global_atomic_agx) into low uniform slots
     * (< 256 halfwords) so memory instructions read them directly without
-    * per-load mov1 copies. Measured on G14X (Apple M2 Max); other chips keep
-    * stock preamble order until measured on aurora-wip. */
+    * per-load mov1 copies. Measured on G13X (Apple M1 Pro, J316s) and G14X
+    * (Apple M2 Max); other chips keep stock preamble order until measured on
+    * aurora-wip. */
    AGX_CAP_PREAMBLE_BASES_LOW = 1u << 30,
 
    /* The private single-sample colour subset of the HAL200/Gen9 lossless
@@ -213,16 +214,17 @@ enum agx_chip_cap {
 
    /* Partition AGX2 compute async scoreboard slots by first-use distance and
     * avoid premature AGX_MAX_PENDING=8 slot-0 overflow stalls when early-use
-    * loads mix with late-use loads (agx_insert_waits). Enabled on G13G (M1)
-    * and G14X (gen-14 Pro/Max/Ultra: G14S/G14C/G14D; measured on G14C / M2
-    * Max); other chips keep the stock pass until measured on aurora-wip. */
+    * loads mix with late-use loads (agx_insert_waits). Enabled on G13G (M1),
+    * G13X (gen-13 Pro/Max/Ultra; measured on G13S / M1 Pro J316s), and G14X
+    * (gen-14 Pro/Max/Ultra: G14S/G14C/G14D; measured on G14C / M2 Max); other
+    * chips keep the stock pass until measured on aurora-wip. */
    AGX_CAP_COMPUTE_SMART_WAITS = 1u << 28,
 
    /* Hoist non-coherent AGX2 compute device_loads together with pure SSA
     * address-producer chains (depth <= 4) up to 64 instructions earlier
-    * (agx_hoist_loads). Enabled on G14X (gen-14 Pro/Max/Ultra: G14S/G14C/G14D;
-    * measured on G14C / M2 Max); other chips keep the stock schedule until
-    * measured on aurora-wip. */
+    * (agx_hoist_loads). Enabled on G13X (measured on G13S / M1 Pro J316s) and
+    * G14X (gen-14 Pro/Max/Ultra: G14S/G14C/G14D; measured on G14C / M2 Max);
+    * other chips keep the stock schedule until measured on aurora-wip. */
    AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS = 1u << 29,
 
    /* Compute device stores (`AGX_OPCODE_DEVICE_STORE` in MESA_SHADER_COMPUTE)
@@ -297,7 +299,8 @@ enum agx_chip_cap {
    (AGX_CAP_ELIDE_APP_DISPATCH_BARRIER | AGX_CAP_VDM_INDIRECT_INDEX_BOUNDS |   \
     AGX_CAP_HW_TXF_BOUNDS | AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS |            \
     AGX_CAP_COOPERATIVE_MATRIX | AGX_CAP_SPARSE_BINDING |                      \
-    AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS |      \
+    AGX_CAP_SPARSE_RESIDENCY_3D | AGX_CAP_DESCRIPTOR_BUFFER |                  \
+    AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS |      \
     AGX_CAP_CDM_WAR_WEAK_BARRIER | AGX_CAP_GEN10_2D_COMPRESSION |              \
     AGX_CAP_MOD3_REG_BANK_RA | AGX_CAP_SIGNED_ZERO_MINMAX_SELECT |             \
     AGX_CAP_CDM_OVERLAP_SPLIT | AGX_CAP_CACHED_CMD_MEMORY)
@@ -312,7 +315,8 @@ enum agx_chip_cap {
 
 #define AGX_CAPS_G17D_EXCLUDED                                                 \
    (AGX_CAP_VDM_INDIRECT_INDEX_BOUNDS | AGX_CAP_HW_TXF_BOUNDS |                \
-    AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS |      \
+    AGX_CAP_SPARSE_RESIDENCY_3D | AGX_CAP_DESCRIPTOR_BUFFER |                  \
+    AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS |      \
     AGX_CAP_CDM_WAR_WEAK_BARRIER | AGX_CAP_SIGNED_ZERO_MINMAX_SELECT |         \
     AGX_CAP_CDM_OVERLAP_SPLIT | AGX_CAP_CACHED_CMD_MEMORY |                    \
     AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS | AGX_CAP_MOD3_REG_BANK_RA)
@@ -328,7 +332,10 @@ enum agx_chip_cap {
  */
 #define AGX_CHIP_CAPS(X, ...)                                                  \
    X(G13G, AGX_CAPS_G13 | AGX_CAP_COMPUTE_SMART_WAITS, __VA_ARGS__)            \
-   X(G13X, AGX_CAPS_G13, __VA_ARGS__)                                          \
+   X(G13X,                                                                     \
+     AGX_CAPS_G13 | AGX_CAP_PREAMBLE_BASES_LOW | AGX_CAP_COMPUTE_SMART_WAITS | \
+        AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS,                                      \
+     __VA_ARGS__)                                                              \
    X(G14G, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
    X(G14X,                                                                     \
      AGX_CAPS_AGX2 | AGX_CAP_FOLD_SHARED_OFFSETS | AGX_CAP_PREAMBLE_BASES_LOW | \
