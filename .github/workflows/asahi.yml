@@ -35,6 +35,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  inspect-pr-event:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-slim
+    steps:
+      - env:
+          CONFIG_ENABLED: ${{ vars.AURORA_GCP_ARM64 }}
+          CONFIG_PRS: ${{ vars.AURORA_GCP_ARM64_PRS }}
+          CONDITION_BASE: ${{ github.event.pull_request.base.ref == github.event.repository.default_branch }}
+          CONDITION_REPO: ${{ github.event.pull_request.head.repo.id == github.event.repository.id }}
+          CONDITION_USER: ${{ github.event.pull_request.user.type == 'User' }}
+          CONDITION_SENDER: ${{ github.event.sender.id == github.event.pull_request.user.id }}
+          CONDITION_ASSOC: ${{ github.event.pull_request.author_association == 'MEMBER' || github.event.pull_request.author_association == 'OWNER' }}
+        run: |
+          printf 'Enabled=%s PRs=%s base=%s repo=%s user=%s sender=%s association=%s\n' "$CONFIG_ENABLED" "$CONFIG_PRS" "$CONDITION_BASE" "$CONDITION_REPO" "$CONDITION_USER" "$CONDITION_SENDER" "$CONDITION_ASSOC"
+          jq '{action, pr_fields: (.pull_request // {} | keys), actor_type: .pull_request.user.type,
+               association: .pull_request.author_association, sender_is_author: (.sender.id == .pull_request.user.id),
+               head_is_base_repo: (.pull_request.head.repo.id == .repository.id)}' "$GITHUB_EVENT_PATH"
+
   request-pr-gcp:
     if: >-
       github.event_name == 'pull_request' && vars.AURORA_GCP_ARM64 == 'on' &&
@@ -105,7 +123,7 @@ jobs:
   build-test:
     needs: [request-pr-gcp, resolve-pr-gcp]
     if: >-
-      ${{ !cancelled() && needs.request-pr-gcp.result == 'skipped' &&
+      ${{ github.event_name == 'workflow_dispatch' && !cancelled() && needs.request-pr-gcp.result == 'skipped' &&
       needs.resolve-pr-gcp.result == 'skipped' &&
       !((vars.AURORA_GCP_ARM64 == 'on' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
