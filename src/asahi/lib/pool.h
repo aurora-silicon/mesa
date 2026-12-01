@@ -16,6 +16,9 @@
  * batch for transient structures. In Vulkan, it may be owned by e.g. the
  * command pool */
 
+/* Backing slab size used by agx_pool_init(prealloc=true) and new slabs. */
+#define AGX_POOL_SLAB_SIZE (1024 * 1024)
+
 struct agx_pool {
    /* Parent device for allocation */
    struct agx_device *dev;

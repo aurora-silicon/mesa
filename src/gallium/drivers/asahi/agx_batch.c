@@ -376,6 +376,19 @@ agx_batch_init(struct agx_context *ctx,
    batch->g17p_emrt_heap = 0;
    batch->g17p_fragment_shader = NULL;
    batch->g17p_fragment_linked = NULL;
+   batch->g17g_vertex_program = 0;
+   batch->g17g_vertex_shader = NULL;
+   batch->g17g_vertex_linked = NULL;
+   batch->g17g_varyings_valid = false;
+   batch->g17g_varyings_vs = NULL;
+   batch->g17g_varyings_fs = NULL;
+   batch->g17g_vdm_vertex_valid = false;
+   batch->g17g_ppp_graphics_valid = false;
+   batch->primary_write_miny = UINT32_MAX;
+   batch->primary_write_maxy = 0;
+   batch->primary_write_bounds_valid = false;
+   batch->primary_write_bounds_full = false;
+   batch->primary_cbuf0_sampled = false;
 
    agx_bo_reference(screen->rodata);
    agx_pool_init(&batch->pool, dev, "Batch pool", 0, true);
@@ -974,6 +987,9 @@ static void agx_batch_reads_internal(struct agx_batch *batch,
 void
 agx_batch_reads(struct agx_batch *batch, struct agx_resource *rsrc)
 {
+   if (batch->key.nr_cbufs > 0 && batch->key.cbufs[0].texture &&
+       rsrc->bo == agx_resource(batch->key.cbufs[0].texture)->bo)
+      batch->primary_cbuf0_sampled = true;
    agx_batch_reads_internal(batch, rsrc, 0, AGX_RANGE_ALL);
 }
 
@@ -981,6 +997,9 @@ void
 agx_batch_reads_range(struct agx_batch *batch, struct agx_resource *rsrc,
                       uint64_t offset, uint64_t size)
 {
+   if (batch->key.nr_cbufs > 0 && batch->key.cbufs[0].texture &&
+       rsrc->bo == agx_resource(batch->key.cbufs[0].texture)->bo)
+      batch->primary_cbuf0_sampled = true;
    if (!size)
       agx_batch_reads_internal(batch, rsrc, 0, AGX_RANGE_ALL);
    else
@@ -1639,11 +1658,59 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
          }
       } else if (render) {
          const struct pipe_framebuffer_state *fb = &batch->key;
+         struct agx_bo *cbuf0_clamped_bo = NULL;
          for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
             if (fb->cbufs[i].texture) {
-               struct agx_bo *bo = agx_resource(fb->cbufs[i].texture)->bo;
-               if (bo && bo->va && (bo->flags & AGX_BO_PRIMARY))
-                  agx_primary_write_add(&primary_writes, bo->va->addr, bo->size);
+               struct agx_resource *rsrc = agx_resource(fb->cbufs[i].texture);
+               struct agx_bo *bo = rsrc->bo;
+               if (bo && bo->va && (bo->flags & AGX_BO_PRIMARY)) {
+                  bool clamped = false;
+                  /* When rendering scissored draws to a linear primary without
+                   * full-RT clear/resolve, AGX skips empty tiles and only loads
+                   * and stores 32-px tile rows covering [miny, maxy). Clamp the
+                   * v6 primary write range to those 16 KiB-aligned rows. */
+                  if (i == 0 && !batch->clear && !fb->resolve &&
+                      batch->draws > 0 && !batch->primary_write_bounds_full &&
+                      batch->primary_write_bounds_valid &&
+                      batch->primary_write_miny < batch->primary_write_maxy &&
+                      rsrc->layout.tiling == AIL_TILING_LINEAR &&
+                      rsrc->base.nr_samples <= 1 &&
+                      fb->cbufs[0].level == 0 &&
+                      fb->cbufs[0].first_layer == fb->cbufs[0].last_layer &&
+                      util_format_get_blockheight(rsrc->layout.format) == 1) {
+                     uint64_t stride = ail_get_linear_stride_B(&rsrc->layout, 0);
+                     if (stride > 0) {
+                        uint64_t layer_off = ail_get_layer_level_B(
+                           &rsrc->layout, fb->cbufs[0].first_layer, 0);
+                        uint64_t tile_miny =
+                           (uint64_t)(batch->primary_write_miny & ~31u);
+                        uint64_t tile_maxy =
+                           ALIGN_POT((uint64_t)batch->primary_write_maxy, 32u);
+                        if (tile_maxy > rsrc->layout.height_px)
+                           tile_maxy = rsrc->layout.height_px;
+                        uint64_t start_off =
+                           (layer_off + tile_miny * stride) &
+                           ~(uint64_t)(AIL_PAGESIZE - 1u);
+                        uint64_t end_off = ALIGN_POT(
+                           layer_off + tile_maxy * stride,
+                           (uint64_t)AIL_PAGESIZE);
+                        if (end_off > bo->size)
+                           end_off = bo->size;
+                        if (start_off < end_off) {
+                           agx_primary_write_add(&primary_writes,
+                                                 bo->va->addr + start_off,
+                                                 end_off - start_off);
+                           clamped = true;
+                           if (fb->nr_cbufs == 1 && !batch->primary_cbuf0_sampled &&
+                               !(fb->zsbuf.texture &&
+                                 agx_resource(fb->zsbuf.texture)->bo == bo))
+                              cbuf0_clamped_bo = bo;
+                        }
+                     }
+                  }
+                  if (!clamped)
+                     agx_primary_write_add(&primary_writes, bo->va->addr, bo->size);
+               }
             }
          }
          if (fb->resolve) {
@@ -1670,6 +1737,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
          AGX_BATCH_FOREACH_BO(batch, entry) {
             struct agx_bo *bo = *entry;
             if (!bo || !bo->va || bo->size == 0 || !(bo->flags & AGX_BO_PRIMARY))
+               continue;
+            if (bo == cbuf0_clamped_bo)
                continue;
             uint64_t bo_start = bo->va->addr;
             uint64_t bo_end = bo_start + bo->size;

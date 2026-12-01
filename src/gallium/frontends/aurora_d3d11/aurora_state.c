@@ -335,7 +335,6 @@ aurora_SetBlendState(D3D10DDI_HDEVICE hDevice, D3D10DDI_HBLENDSTATE hState,
       return;
 
    aurora_lock(dev);
-   dev->blend = st;
    if (BlendFactor &&
        (!dev->blend_color_valid ||
         memcmp(dev->blend_color.color, BlendFactor, sizeof(float) * 4u) != 0)) {
@@ -348,16 +347,19 @@ aurora_SetBlendState(D3D10DDI_HDEVICE hDevice, D3D10DDI_HBLENDSTATE hState,
       dev->pctx->set_sample_mask(dev->pctx, SampleMask);
    }
 
-   if (st && st->cso) {
-      aurora_bind_blend_locked(dev, st->cso);
-   } else {
-      if (!dev->default_blend_cso) {
-         struct pipe_blend_state def;
-         memset(&def, 0, sizeof(def));
-         def.rt[0].colormask = PIPE_MASK_RGBA;
-         dev->default_blend_cso = dev->pctx->create_blend_state(dev->pctx, &def);
+   if (dev->blend != st || !dev->bound_blend_cso) {
+      dev->blend = st;
+      if (st && st->cso) {
+         aurora_bind_blend_locked(dev, st->cso);
+      } else {
+         if (!dev->default_blend_cso) {
+            struct pipe_blend_state def;
+            memset(&def, 0, sizeof(def));
+            def.rt[0].colormask = PIPE_MASK_RGBA;
+            dev->default_blend_cso = dev->pctx->create_blend_state(dev->pctx, &def);
+         }
+         aurora_bind_blend_locked(dev, dev->default_blend_cso);
       }
-      aurora_bind_blend_locked(dev, dev->default_blend_cso);
    }
    aurora_unlock(dev);
 }
@@ -446,28 +448,30 @@ aurora_SetDepthStencilState(D3D10DDI_HDEVICE hDevice,
       return;
 
    aurora_lock(dev);
-   dev->dsa = st;
    if (dev->stencil_ref != StencilRef) {
       dev->stencil_ref = StencilRef;
       struct pipe_stencil_ref sr = { .ref_value = { (uint8_t)StencilRef, (uint8_t)StencilRef } };
       dev->pctx->set_stencil_ref(dev->pctx, sr);
    }
 
-   if (!dev->dsv && dev->no_depth_dsa_cso) {
-      aurora_bind_dsa_locked(dev, dev->no_depth_dsa_cso);
-   } else if (st && st->cso) {
-      aurora_bind_dsa_locked(dev, st->cso);
-   } else {
-      if (!dev->default_dsa_cso) {
-         struct pipe_depth_stencil_alpha_state def;
-         memset(&def, 0, sizeof(def));
-         def.depth_enabled = 1;
-         def.depth_writemask = 1;
-         def.depth_func = PIPE_FUNC_LESS;
-         dev->default_dsa_cso =
-            dev->pctx->create_depth_stencil_alpha_state(dev->pctx, &def);
+   if (dev->dsa != st || !dev->bound_dsa_cso) {
+      dev->dsa = st;
+      if (!dev->dsv && dev->no_depth_dsa_cso) {
+         aurora_bind_dsa_locked(dev, dev->no_depth_dsa_cso);
+      } else if (st && st->cso) {
+         aurora_bind_dsa_locked(dev, st->cso);
+      } else {
+         if (!dev->default_dsa_cso) {
+            struct pipe_depth_stencil_alpha_state def;
+            memset(&def, 0, sizeof(def));
+            def.depth_enabled = 1;
+            def.depth_writemask = 1;
+            def.depth_func = PIPE_FUNC_LESS;
+            dev->default_dsa_cso =
+               dev->pctx->create_depth_stencil_alpha_state(dev->pctx, &def);
+         }
+         aurora_bind_dsa_locked(dev, dev->default_dsa_cso);
       }
-      aurora_bind_dsa_locked(dev, dev->default_dsa_cso);
    }
    aurora_unlock(dev);
 }
@@ -628,26 +632,28 @@ aurora_SetRasterizerState(D3D10DDI_HDEVICE hDevice,
       return;
 
    aurora_lock(dev);
-   dev->rast = st;
-   if (st && st->cso) {
-      aurora_bind_rast_locked(dev, st->cso);
-   } else {
-      if (!dev->default_rast_cso) {
-         struct pipe_rasterizer_state def;
-         memset(&def, 0, sizeof(def));
-         def.flatshade_first = 1;
-         def.clip_halfz = 1;
-         def.half_pixel_center = 1;
-         def.depth_clip_near = 1;
-         def.depth_clip_far = 1;
-         def.cull_face = PIPE_FACE_BACK;
-         def.fill_front = PIPE_POLYGON_MODE_FILL;
-         def.fill_back = PIPE_POLYGON_MODE_FILL;
-         def.line_width = 1.0f;
-         def.point_size = 1.0f;
-         dev->default_rast_cso = dev->pctx->create_rasterizer_state(dev->pctx, &def);
+   if (dev->rast != st || !dev->bound_rast_cso) {
+      dev->rast = st;
+      if (st && st->cso) {
+         aurora_bind_rast_locked(dev, st->cso);
+      } else {
+         if (!dev->default_rast_cso) {
+            struct pipe_rasterizer_state def;
+            memset(&def, 0, sizeof(def));
+            def.flatshade_first = 1;
+            def.clip_halfz = 1;
+            def.half_pixel_center = 1;
+            def.depth_clip_near = 1;
+            def.depth_clip_far = 1;
+            def.cull_face = PIPE_FACE_BACK;
+            def.fill_front = PIPE_POLYGON_MODE_FILL;
+            def.fill_back = PIPE_POLYGON_MODE_FILL;
+            def.line_width = 1.0f;
+            def.point_size = 1.0f;
+            dev->default_rast_cso = dev->pctx->create_rasterizer_state(dev->pctx, &def);
+         }
+         aurora_bind_rast_locked(dev, dev->default_rast_cso);
       }
-      aurora_bind_rast_locked(dev, dev->default_rast_cso);
    }
    aurora_unlock(dev);
 }
@@ -714,9 +720,31 @@ aurora_DestroySampler(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSAMPLER hSampler)
       return;
    aurora_lock(dev);
    for (unsigned stage = 0; stage < AURORA_STAGE_COUNT; ++stage) {
+      bool stage_changed = false;
       for (unsigned i = 0; i < AURORA_MAX_SAMPLERS; ++i) {
-         if (dev->samplers[stage][i] == st)
-            dev->samplers[stage][i] = NULL;
+         if (dev->samplers[stage][i] == st ||
+             (st->cso && dev->bound_sampler_csos[stage][i] == st->cso)) {
+            if (dev->samplers[stage][i] == st)
+               dev->samplers[stage][i] = NULL;
+            if (dev->bound_sampler_csos[stage][i] == st->cso) {
+               dev->bound_sampler_csos[stage][i] = NULL;
+               stage_changed = true;
+            }
+         }
+      }
+      if (stage_changed) {
+         UINT max_slot = 0u;
+         for (UINT i = 0; i < AURORA_MAX_SAMPLERS; ++i) {
+            if (dev->bound_sampler_csos[stage][i])
+               max_slot = i + 1u;
+         }
+         UINT bind_count = MAX2(max_slot, dev->max_sampler_slot[stage]);
+         if (bind_count > 0u) {
+            dev->pctx->bind_sampler_states(dev->pctx, aurora_stage_to_mesa(stage),
+                                           0, bind_count,
+                                           dev->bound_sampler_csos[stage]);
+         }
+         dev->max_sampler_slot[stage] = max_slot;
       }
    }
    if (st->cso) {
@@ -836,24 +864,31 @@ aurora_SetViewports(D3D10DDI_HDEVICE hDevice, UINT NumViewports,
    if (!dev || !dev->pctx)
       return;
    aurora_lock(dev);
-   UINT n = MIN2(NumViewports, AURORA_MAX_VIEWPORTS);
+   UINT n = pViewports ? MIN2(NumViewports, AURORA_MAX_VIEWPORTS) : 0u;
+   bool changed = (dev->num_viewports != n);
    for (UINT i = 0; i < n; ++i) {
       const D3D10_DDI_VIEWPORT *v = &pViewports[i];
+      struct pipe_viewport_state nv;
+      memset(&nv, 0, sizeof(nv));
       float half_w = 0.5f * v->Width;
       float half_h = 0.5f * v->Height;
-      dev->viewports[i].scale[0] = half_w;
-      dev->viewports[i].scale[1] = -half_h;
-      dev->viewports[i].scale[2] = v->MaxDepth - v->MinDepth;
-      dev->viewports[i].translate[0] = v->TopLeftX + half_w;
-      dev->viewports[i].translate[1] = v->TopLeftY + half_h;
-      dev->viewports[i].translate[2] = v->MinDepth;
-      dev->viewports[i].swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
-      dev->viewports[i].swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
-      dev->viewports[i].swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
-      dev->viewports[i].swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
+      nv.scale[0] = half_w;
+      nv.scale[1] = -half_h;
+      nv.scale[2] = v->MaxDepth - v->MinDepth;
+      nv.translate[0] = v->TopLeftX + half_w;
+      nv.translate[1] = v->TopLeftY + half_h;
+      nv.translate[2] = v->MinDepth;
+      nv.swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
+      nv.swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
+      nv.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
+      nv.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
+      if (memcmp(&dev->viewports[i], &nv, sizeof(nv)) != 0) {
+         dev->viewports[i] = nv;
+         changed = true;
+      }
    }
    dev->num_viewports = n;
-   if (n > 0u)
+   if (changed && n > 0u)
       dev->pctx->set_viewport_states(dev->pctx, 0, n, dev->viewports);
    aurora_unlock(dev);
 }
@@ -867,15 +902,25 @@ aurora_SetScissorRects(D3D10DDI_HDEVICE hDevice, UINT NumRects,
    if (!dev || !dev->pctx)
       return;
    aurora_lock(dev);
-   UINT n = MIN2(NumRects, AURORA_MAX_SCISSORS);
+   UINT n = pRects ? MIN2(NumRects, AURORA_MAX_SCISSORS) : 0u;
+   bool changed = (dev->num_scissors != n) || dev->scissor_dirty;
    for (UINT i = 0; i < n; ++i) {
-      dev->scissors[i].minx = (unsigned)MAX2(pRects[i].left, 0);
-      dev->scissors[i].miny = (unsigned)MAX2(pRects[i].top, 0);
-      dev->scissors[i].maxx = (unsigned)MAX2(pRects[i].right, 0);
-      dev->scissors[i].maxy = (unsigned)MAX2(pRects[i].bottom, 0);
+      struct pipe_scissor_state sc = {
+         .minx = (unsigned)MAX2(pRects[i].left, 0),
+         .miny = (unsigned)MAX2(pRects[i].top, 0),
+         .maxx = (unsigned)MAX2(pRects[i].right, 0),
+         .maxy = (unsigned)MAX2(pRects[i].bottom, 0),
+      };
+      if (dev->scissors[i].minx != sc.minx ||
+          dev->scissors[i].miny != sc.miny ||
+          dev->scissors[i].maxx != sc.maxx ||
+          dev->scissors[i].maxy != sc.maxy) {
+         dev->scissors[i] = sc;
+         changed = true;
+      }
    }
    dev->num_scissors = n;
-   if (n > 0u)
+   if (changed && n > 0u)
       dev->pctx->set_scissor_states(dev->pctx, 0, n, dev->scissors);
    dev->scissor_dirty = false;
    aurora_unlock(dev);
@@ -1060,13 +1105,31 @@ set_constant_buffers_common(struct aurora_device *dev, enum aurora_stage stage,
             offset_bytes = r->width;
          if (size_bytes > r->width - offset_bytes)
             size_bytes = r->width - offset_bytes;
-         dev->cb_res[stage][slot] = r;
-         dev->cb_off[stage][slot] = offset_bytes;
-         dev->cb_sz[stage][slot] = size_bytes;
          if (r->cb_cpu) {
+            if (dev->cb_res[stage][slot] == r &&
+                dev->cb_off[stage][slot] == offset_bytes &&
+                dev->cb_sz[stage][slot] == size_bytes) {
+               if (dev->cb_bound_ver[stage][slot] != r->cb_ver)
+                  dev->cb_dirty[stage] = true;
+               continue;
+            }
+            dev->cb_res[stage][slot] = r;
+            dev->cb_off[stage][slot] = offset_bytes;
+            dev->cb_sz[stage][slot] = size_bytes;
             dev->cb_bound_ver[stage][slot] = 0u;
             dev->cb_dirty[stage] = true;
          } else {
+            /* Safe to skip identical (prsrc, offset, size): agx_shadow calls
+             * agx_dirty_all(ctx) whenever a BO is shadowed underneath r->prsrc. */
+            if (dev->cb_res[stage][slot] == r &&
+                cb->buffer == r->prsrc &&
+                cb->buffer_offset == offset_bytes &&
+                cb->buffer_size == size_bytes &&
+                cb->user_buffer == NULL)
+               continue;
+            dev->cb_res[stage][slot] = r;
+            dev->cb_off[stage][slot] = offset_bytes;
+            dev->cb_sz[stage][slot] = size_bytes;
             dev->cb_bound_ver[stage][slot] = 0u;
             pipe_resource_reference(&cb->buffer, r->prsrc);
             cb->buffer_offset = offset_bytes;
@@ -1075,6 +1138,10 @@ set_constant_buffers_common(struct aurora_device *dev, enum aurora_stage stage,
             dev->pctx->set_constant_buffer(dev->pctx, mst, slot, cb);
          }
       } else {
+         if (dev->cb_res[stage][slot] == NULL &&
+             cb->buffer == NULL &&
+             cb->user_buffer == NULL)
+            continue;
          dev->cb_res[stage][slot] = NULL;
          dev->cb_off[stage][slot] = 0u;
          dev->cb_sz[stage][slot] = 0u;
@@ -1130,24 +1197,33 @@ set_samplers_common(struct aurora_device *dev, enum aurora_stage stage,
       return;
    mesa_shader_stage mst = aurora_stage_to_mesa(stage);
    aurora_lock(dev);
+   bool changed = false;
    for (UINT i = 0; i < NumSamplers; ++i) {
       UINT slot = StartSlot + i;
       if (slot >= AURORA_MAX_SAMPLERS)
          break;
-      dev->samplers[stage][slot] =
+      struct aurora_sampler *new_s =
          phSamplers ? (struct aurora_sampler *)phSamplers[i].pDrvPrivate : NULL;
+      void *new_cso = new_s ? new_s->cso : NULL;
+      dev->samplers[stage][slot] = new_s;
+      if (dev->bound_sampler_csos[stage][slot] != new_cso) {
+         dev->bound_sampler_csos[stage][slot] = new_cso;
+         changed = true;
+      }
    }
-   void *csos[AURORA_MAX_SAMPLERS];
-   UINT max_slot = 0u;
-   for (UINT i = 0; i < AURORA_MAX_SAMPLERS; ++i) {
-      csos[i] = dev->samplers[stage][i] ? dev->samplers[stage][i]->cso : NULL;
-      if (csos[i])
-         max_slot = i + 1u;
+   if (changed) {
+      UINT max_slot = 0u;
+      for (UINT i = 0; i < AURORA_MAX_SAMPLERS; ++i) {
+         if (dev->bound_sampler_csos[stage][i])
+            max_slot = i + 1u;
+      }
+      UINT bind_count = MAX2(max_slot, dev->max_sampler_slot[stage]);
+      if (bind_count > 0u) {
+         dev->pctx->bind_sampler_states(dev->pctx, mst, 0, bind_count,
+                                        dev->bound_sampler_csos[stage]);
+      }
+      dev->max_sampler_slot[stage] = max_slot;
    }
-   UINT bind_count = MAX2(max_slot, dev->max_sampler_slot[stage]);
-   if (bind_count > 0u)
-      dev->pctx->bind_sampler_states(dev->pctx, mst, 0, bind_count, csos);
-   dev->max_sampler_slot[stage] = max_slot;
    aurora_unlock(dev);
 }
 

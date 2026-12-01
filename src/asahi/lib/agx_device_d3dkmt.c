@@ -2896,12 +2896,14 @@ d3dkmt_queue_create(struct agx_device *dev, struct drm_asahi_queue_create *q)
 out:
    simple_mtx_unlock(&ws->lock);
    if (ret == 0) {
-      /* Pre-allocate the 16 x 16 KiB command staging ring BO while the GPU is
-       * idle so submits 1..16 never trigger mid-frame UpdateGpuVA GPU drains. */
+      /* Pre-allocate and map the 64 x 16 KiB command staging ring BO while the
+       * GPU is idle so pipelined submits never trigger mid-frame UpdateGpuVA
+       * drains or wraparound fence waits. */
       struct agx_bo *ring = agx_bo_create(
          dev, (size_t)AGX_D3DKMT_STAGING_RING * AIL_PAGESIZE, 0, 0,
          "D3DKMT cmdbuf ring");
       if (ring != NULL) {
+         (void)agx_bo_map(ring);
          simple_mtx_lock(&ws->lock);
          struct agx_d3dkmt_ctx *live = ctx_get(ws, q->queue_id);
          if (live != NULL && live->staging_ring == NULL) {

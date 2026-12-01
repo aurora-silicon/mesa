@@ -871,13 +871,40 @@ clear_rtv_rects_locked(struct aurora_device *dev, const struct pipe_surface *sur
    UINT sw = u_minify(surf->texture->width0, surf->level);
    UINT sh = u_minify(surf->texture->height0, surf->level);
 
-   struct pipe_framebuffer_state fb;
-   memset(&fb, 0, sizeof(fb));
-   fb.width = sw;
-   fb.height = sh;
-   fb.nr_cbufs = 1;
-   fb.cbufs[0] = *surf;
-   dev->pctx->set_framebuffer_state(dev->pctx, &fb);
+   /* Fast path: if surf is already bound as the sole color target (cbufs[0])
+    * and any bound DSV does not shrink the framebuffer below sw x sh, reuse
+    * the active framebuffer instead of splitting the batch. clear_dsa_cso
+    * disables all depth/stencil test and writes, so zsbuf is untouched. */
+   bool reuse_fb = false;
+   if (dev->num_rtvs == 1u && dev->rtvs[0]) {
+      struct pipe_surface bound;
+      if (aurora_rtv_fill_surface(dev->rtvs[0], &bound) &&
+          surfaces_match(&bound, surf)) {
+         bool dims_ok = true;
+         if (dev->dsv) {
+            struct pipe_surface dsv_surf;
+            if (aurora_dsv_fill_surface(dev->dsv, &dsv_surf)) {
+               UINT dw = u_minify(dsv_surf.texture->width0, dsv_surf.level);
+               UINT dh = u_minify(dsv_surf.texture->height0, dsv_surf.level);
+               if (dw < sw || dh < sh)
+                  dims_ok = false;
+            }
+         }
+         if (dims_ok) {
+            aurora_sync_framebuffer(dev);
+            reuse_fb = true;
+         }
+      }
+   }
+   if (!reuse_fb) {
+      struct pipe_framebuffer_state fb;
+      memset(&fb, 0, sizeof(fb));
+      fb.width = sw;
+      fb.height = sh;
+      fb.nr_cbufs = 1;
+      fb.cbufs[0] = *surf;
+      dev->pctx->set_framebuffer_state(dev->pctx, &fb);
+   }
 
    struct pipe_viewport_state vp;
    memset(&vp, 0, sizeof(vp));
@@ -891,18 +918,25 @@ clear_rtv_rects_locked(struct aurora_device *dev, const struct pipe_surface *sur
    vp.swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
    vp.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
    vp.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
-   dev->pctx->set_viewport_states(dev->pctx, 0, 1, &vp);
+   bool vp_changed =
+      !(dev->num_viewports == 1u &&
+        memcmp(&dev->viewports[0], &vp, sizeof(vp)) == 0);
+   if (vp_changed)
+      dev->pctx->set_viewport_states(dev->pctx, 0, 1, &vp);
 
    void *saved_velems = dev->bound_velems_cso;
+   void *saved_vs = dev->bound_vs_cso;
    void *saved_fs = dev->bound_fs_cso;
    void *saved_blend = dev->bound_blend_cso;
-   dev->pctx->bind_vs_state(dev->pctx, dev->clear_vs_cso);
+   aurora_bind_vs_locked(dev, dev->clear_vs_cso);
    aurora_bind_fs_locked(dev, dev->clear_fs_cso);
    aurora_bind_blend_locked(dev, dev->clear_blend_cso);
    aurora_bind_dsa_locked(dev, dev->clear_dsa_cso);
    aurora_bind_rast_locked(dev, dev->clear_rast_cso);
    aurora_bind_velems_locked(dev, dev->empty_velems_cso);
-   dev->pctx->set_sample_mask(dev->pctx, 0xffffffffu);
+   bool sample_mask_changed = (dev->sample_mask != 0xffffffffu);
+   if (sample_mask_changed)
+      dev->pctx->set_sample_mask(dev->pctx, 0xffffffffu);
 
    struct pipe_constant_buffer cb;
    memset(&cb, 0, sizeof(cb));
@@ -932,7 +966,7 @@ clear_rtv_rects_locked(struct aurora_device *dev, const struct pipe_surface *sur
    }
 
    /* Restore caller's pipeline state. */
-   dev->pctx->bind_vs_state(dev->pctx, dev->vs ? dev->vs->cso : NULL);
+   aurora_bind_vs_locked(dev, saved_vs ? saved_vs : (dev->vs ? dev->vs->cso : NULL));
    aurora_bind_fs_locked(dev, saved_fs);
    aurora_bind_blend_locked(dev,
       saved_blend ? saved_blend
@@ -947,14 +981,16 @@ clear_rtv_rects_locked(struct aurora_device *dev, const struct pipe_surface *sur
       aurora_bind_velems_locked(dev, saved_velems);
    else
       dev->velems_dirty = true;
-   dev->pctx->set_sample_mask(dev->pctx, dev->sample_mask);
+   if (sample_mask_changed)
+      dev->pctx->set_sample_mask(dev->pctx, dev->sample_mask);
    dev->pctx->set_constant_buffer(dev->pctx, MESA_SHADER_FRAGMENT, 0,
       dev->cbs[AURORA_STAGE_PS][0].buffer ? &dev->cbs[AURORA_STAGE_PS][0] : NULL);
-   if (dev->num_viewports > 0u)
+   if (vp_changed && dev->num_viewports > 0u)
       dev->pctx->set_viewport_states(dev->pctx, 0, dev->num_viewports, dev->viewports);
    if (dev->num_scissors > 0u)
       dev->pctx->set_scissor_states(dev->pctx, 0, dev->num_scissors, dev->scissors);
-   dev->fb_dirty = true;
+   if (!reuse_fb)
+      dev->fb_dirty = true;
 }
 
 void APIENTRY
@@ -1563,9 +1599,10 @@ aurora_DestroyShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
       }
    } else if (sh->cso) {
       if (sh->stage == MESA_SHADER_VERTEX) {
-         if (dev->vs == sh) {
-            dev->pctx->bind_vs_state(dev->pctx, NULL);
-            dev->vs = NULL;
+         if (dev->vs == sh || (sh->cso && dev->bound_vs_cso == sh->cso)) {
+            aurora_bind_vs_locked(dev, NULL);
+            if (dev->vs == sh)
+               dev->vs = NULL;
          }
          dev->pctx->delete_vs_state(dev->pctx, sh->cso);
       } else if (sh->stage == MESA_SHADER_GEOMETRY) {
@@ -1593,9 +1630,10 @@ aurora_DestroyShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
          if (dev->pctx->delete_tes_state)
             dev->pctx->delete_tes_state(dev->pctx, sh->cso);
       } else if (sh->stage == MESA_SHADER_COMPUTE) {
-         if (dev->cs == sh) {
-            dev->pctx->bind_compute_state(dev->pctx, NULL);
-            dev->cs = NULL;
+         if (dev->cs == sh || (sh->cso && dev->bound_cs_cso == sh->cso)) {
+            aurora_bind_cs_locked(dev, NULL);
+            if (dev->cs == sh)
+               dev->cs = NULL;
          }
          dev->pctx->delete_compute_state(dev->pctx, sh->cso);
       }
@@ -1612,8 +1650,10 @@ aurora_VsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
    if (!dev || !dev->pctx)
       return;
    aurora_lock(dev);
-   dev->vs = sh;
-   dev->pctx->bind_vs_state(dev->pctx, sh ? sh->cso : NULL);
+   if (dev->vs != sh || dev->bound_vs_cso != (sh ? sh->cso : NULL)) {
+      dev->vs = sh;
+      aurora_bind_vs_locked(dev, sh ? sh->cso : NULL);
+   }
    aurora_unlock(dev);
 }
 
@@ -1625,6 +1665,12 @@ aurora_PsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
    if (!dev || !dev->pctx)
       return;
    aurora_lock(dev);
+   if (dev->ps == sh &&
+       (dev->bound_fs_cso == (sh ? sh->cso : NULL) ||
+        (sh && sh->a8_cso && dev->bound_fs_cso == sh->a8_cso))) {
+      aurora_unlock(dev);
+      return;
+   }
    dev->ps = sh;
    aurora_bind_fs_locked(dev, sh ? sh->cso : NULL);
    aurora_unlock(dev);
@@ -1638,8 +1684,10 @@ aurora_CsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
    if (!dev || !dev->pctx)
       return;
    aurora_lock(dev);
-   dev->cs = sh;
-   dev->pctx->bind_compute_state(dev->pctx, sh ? sh->cso : NULL);
+   if (dev->cs != sh || dev->bound_cs_cso != (sh ? sh->cso : NULL)) {
+      dev->cs = sh;
+      aurora_bind_cs_locked(dev, sh ? sh->cso : NULL);
+   }
    aurora_unlock(dev);
 }
 
@@ -1651,9 +1699,11 @@ aurora_GsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
    if (!dev || !dev->pctx)
       return;
    aurora_lock(dev);
-   dev->gs = sh;
-   if (dev->pctx->bind_gs_state)
-      dev->pctx->bind_gs_state(dev->pctx, sh ? sh->cso : NULL);
+   if (dev->gs != sh) {
+      dev->gs = sh;
+      if (dev->pctx->bind_gs_state)
+         dev->pctx->bind_gs_state(dev->pctx, sh ? sh->cso : NULL);
+   }
    aurora_unlock(dev);
 }
 
@@ -1665,9 +1715,11 @@ aurora_HsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
    if (!dev || !dev->pctx)
       return;
    aurora_lock(dev);
-   dev->hs = sh;
-   if (dev->pctx->bind_tcs_state)
-      dev->pctx->bind_tcs_state(dev->pctx, sh ? sh->cso : NULL);
+   if (dev->hs != sh) {
+      dev->hs = sh;
+      if (dev->pctx->bind_tcs_state)
+         dev->pctx->bind_tcs_state(dev->pctx, sh ? sh->cso : NULL);
+   }
    aurora_unlock(dev);
 }
 
@@ -1679,9 +1731,11 @@ aurora_DsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
    if (!dev || !dev->pctx)
       return;
    aurora_lock(dev);
-   dev->ds = sh;
-   if (dev->pctx->bind_tes_state)
-      dev->pctx->bind_tes_state(dev->pctx, sh ? sh->cso : NULL);
+   if (dev->ds != sh) {
+      dev->ds = sh;
+      if (dev->pctx->bind_tes_state)
+         dev->pctx->bind_tes_state(dev->pctx, sh ? sh->cso : NULL);
+   }
    aurora_unlock(dev);
 }
 

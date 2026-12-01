@@ -422,6 +422,7 @@ struct aurora_device {
    bool uav_dirty[AURORA_STAGE_COUNT];
 
    struct aurora_sampler *samplers[AURORA_STAGE_COUNT][AURORA_MAX_SAMPLERS];
+   void *bound_sampler_csos[AURORA_STAGE_COUNT][AURORA_MAX_SAMPLERS];
    UINT max_sampler_slot[AURORA_STAGE_COUNT];
 
    struct pipe_constant_buffer cbs[AURORA_STAGE_COUNT][AURORA_MAX_CBS];
@@ -470,7 +471,9 @@ struct aurora_device {
    void *bound_dsa_cso;
    void *bound_rast_cso;
    void *bound_velems_cso;
+   void *bound_vs_cso;
    void *bound_fs_cso;
+   void *bound_cs_cso;
 
    /* Cached per-format CheckFormatSupport results (fast path for D2D/DWM). */
    UINT fmt_caps_cache[192];
@@ -543,11 +546,29 @@ aurora_bind_velems_locked(struct aurora_device *dev, void *cso)
 }
 
 static inline void
+aurora_bind_vs_locked(struct aurora_device *dev, void *cso)
+{
+   if (dev->bound_vs_cso != cso) {
+      dev->pctx->bind_vs_state(dev->pctx, cso);
+      dev->bound_vs_cso = cso;
+   }
+}
+
+static inline void
 aurora_bind_fs_locked(struct aurora_device *dev, void *cso)
 {
    if (dev->bound_fs_cso != cso) {
       dev->pctx->bind_fs_state(dev->pctx, cso);
       dev->bound_fs_cso = cso;
+   }
+}
+
+static inline void
+aurora_bind_cs_locked(struct aurora_device *dev, void *cso)
+{
+   if (dev->bound_cs_cso != cso) {
+      dev->pctx->bind_compute_state(dev->pctx, cso);
+      dev->bound_cs_cso = cso;
    }
 }
 

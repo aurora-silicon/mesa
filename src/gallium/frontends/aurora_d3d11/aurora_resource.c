@@ -610,11 +610,15 @@ aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
       for (unsigned s = 0; s < AURORA_MAX_CBS; ++s) {
          if (dev->cb_res[st][s] == r) {
             dev->cb_res[st][s] = NULL;
+            dev->cb_off[st][s] = 0u;
+            dev->cb_sz[st][s] = 0u;
             dev->cb_bound_ver[st][s] = 0u;
             pipe_resource_reference(&dev->cbs[st][s].buffer, NULL);
             dev->cbs[st][s].buffer_offset = 0u;
             dev->cbs[st][s].buffer_size = 0u;
             dev->cbs[st][s].user_buffer = NULL;
+            if (dev->pctx)
+               dev->pctx->set_constant_buffer(dev->pctx, aurora_stage_to_mesa(st), s, NULL);
          }
       }
    }
@@ -934,11 +938,31 @@ gpu_blit_2d_locked(struct aurora_device *dev, struct pipe_resource *dst,
                    struct pipe_resource *src, unsigned src_lvl,
                    const struct pipe_box *box)
 {
+   enum pipe_format dst_fmt = dst->format;
+   enum pipe_format src_fmt = src->format;
+   /* D3D11 CopyResource / CopySubresourceRegion is a bit-exact copy (never an
+    * sRGB<->linear gamma conversion). Use the linear view formats when either
+    * side is sRGB so copies stay bit-exact and GPU-accelerated on G17G. */
+   if (util_format_is_srgb(dst_fmt) || util_format_is_srgb(src_fmt)) {
+      enum pipe_format lin_dst = util_format_linear(dst_fmt);
+      enum pipe_format lin_src = util_format_linear(src_fmt);
+      if (dev->screen &&
+          dev->screen->is_format_supported(dev->screen, lin_dst,
+                                           PIPE_TEXTURE_2D, 0, 0,
+                                           PIPE_BIND_RENDER_TARGET) &&
+          dev->screen->is_format_supported(dev->screen, lin_src,
+                                           PIPE_TEXTURE_2D, 0, 0,
+                                           PIPE_BIND_SAMPLER_VIEW)) {
+         dst_fmt = lin_dst;
+         src_fmt = lin_src;
+      }
+   }
+
    struct pipe_blit_info info;
    memset(&info, 0, sizeof(info));
    info.dst.resource = dst;
    info.dst.level = dst_lvl;
-   info.dst.format = dst->format;
+   info.dst.format = dst_fmt;
    info.dst.box.x = (int)dstx;
    info.dst.box.y = (int)dsty;
    info.dst.box.z = (int)dstz;
@@ -948,7 +972,7 @@ gpu_blit_2d_locked(struct aurora_device *dev, struct pipe_resource *dst,
 
    info.src.resource = src;
    info.src.level = src_lvl;
-   info.src.format = src->format;
+   info.src.format = src_fmt;
    info.src.box = *box;
 
    info.mask = PIPE_MASK_RGBA;

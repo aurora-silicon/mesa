@@ -15,7 +15,7 @@
  * into wherever we left off. If there isn't space, we allocate a new entry
  * into the pool and copy there */
 
-#define POOL_SLAB_SIZE (1024 * 1024)
+#define POOL_SLAB_SIZE AGX_POOL_SLAB_SIZE
 
 static struct agx_bo *
 agx_pool_alloc_backing(struct agx_pool *pool, size_t bo_sz)

@@ -2457,12 +2457,14 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    agx_scratch_init(agx_device(screen), &ctx->scratch_cs);
 
 #ifdef _WIN32
-   /* Pre-warm 8 sets of batch BOs (Encoder 512 KiB + G17 VDM alias + CPU map,
-    * Batch pool 256 KiB + CPU map, executable pipeline pool 256 KiB + CPU map)
-    * into bo_cache while the GPU is idle so pipelined multi-frame rendering
-    * never stalls mid-frame on WDDM VidMm UpdateGpuVirtualAddress drains. */
+   /* Pre-warm batch BOs (8 x 512 KiB Encoder + G17 VDM alias + CPU map,
+    * 4 x 1 MiB batch pool + CPU map, 4 x 1 MiB executable pipeline pool +
+    * CPU map) into bo_cache while the GPU is idle so pipelined multi-frame
+    * rendering never stalls mid-frame on WDDM VidMm UpdateGpuVirtualAddress
+    * drains. Sizes must match AGX_POOL_SLAB_SIZE so agx_bo_cache_entry_fits
+    * hits the cache. */
    {
-      struct agx_bo *warm[24] = {0};
+      struct agx_bo *warm[16] = {0};
       unsigned nwarm = 0;
       for (unsigned k = 0; k < 8; ++k) {
          struct agx_bo *enc = agx_bo_create(dev, 0x80000, 0, 0, "Encoder warm");
@@ -2472,17 +2474,20 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
                (void)agx_bo_get_g17p_vdm_alias(dev, enc);
             warm[nwarm++] = enc;
          }
-         struct agx_bo *bp = agx_bo_create(dev, 256 * 1024, 0, 0, "Batch pool warm");
-         if (bp) {
-            (void)agx_bo_map(bp);
-            warm[nwarm++] = bp;
-         }
-         struct agx_bo *pp = agx_bo_create(dev, 256 * 1024, 0,
-                                           AGX_BO_LOW_VA | AGX_BO_EXEC,
-                                           "Pipeline pool warm");
-         if (pp) {
-            (void)agx_bo_map(pp);
-            warm[nwarm++] = pp;
+         if (k < 4) {
+            struct agx_bo *bp = agx_bo_create(dev, AGX_POOL_SLAB_SIZE, 0, 0,
+                                              "Batch pool warm");
+            if (bp) {
+               (void)agx_bo_map(bp);
+               warm[nwarm++] = bp;
+            }
+            struct agx_bo *pp = agx_bo_create(dev, AGX_POOL_SLAB_SIZE, 0,
+                                              AGX_BO_LOW_VA | AGX_BO_EXEC,
+                                              "Pipeline pool warm");
+            if (pp) {
+               (void)agx_bo_map(pp);
+               warm[nwarm++] = pp;
+            }
          }
       }
       for (unsigned k = 0; k < nwarm; ++k)

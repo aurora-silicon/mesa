@@ -787,14 +787,44 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
     * filtering, masking, scissor or swizzle) goes through the CPU copy that
     * resource_copy_region uses. This covers glCopyImageSubData between
     * different formats of one size, which the state tracker turns into a
-    * reinterpreting blit; the draw path refuses most of those formats. */
+    * reinterpreting blit; the draw path refuses most of those formats.
+    * Keep level-0 single-slice 2D same-family BGRA8/BGRX8/RGBA8/RGBX8/SRGB
+    * copies on the GPU via u_blitter (all verified renderable+samplable on
+    * G17G) so D3D11/DWM typeless/sRGB/UNORM copies avoid synchronous CPU
+    * pipeline drains. */
    if (agx_chip_g17_m5(agx_device(pipe->screen)->chip) &&
        (info->src.format != info->src.resource->format ||
         info->dst.format != info->dst.resource->format) &&
        util_can_blit_via_copy_region(info, true, false)) {
       enum pipe_format sf = info->src.resource->format;
       enum pipe_format df = info->dst.resource->format;
-      if (!util_format_is_compressed(sf) && !util_format_is_compressed(df) &&
+      enum pipe_format vf = info->src.format;
+      bool gpu_rgba8_bgra8 =
+         info->src.resource->target == PIPE_TEXTURE_2D &&
+         info->dst.resource->target == PIPE_TEXTURE_2D &&
+         info->src.level == 0 && info->dst.level == 0 &&
+         info->src.box.z == 0 && info->dst.box.z == 0 &&
+         info->src.box.depth == 1 && info->dst.box.depth == 1 &&
+         info->src.resource->nr_samples <= 1 &&
+         info->dst.resource->nr_samples <= 1 &&
+         (sf == PIPE_FORMAT_B8G8R8A8_UNORM || sf == PIPE_FORMAT_B8G8R8A8_SRGB ||
+          sf == PIPE_FORMAT_B8G8R8X8_UNORM || sf == PIPE_FORMAT_B8G8R8X8_SRGB ||
+          sf == PIPE_FORMAT_R8G8B8A8_UNORM || sf == PIPE_FORMAT_R8G8B8A8_SRGB ||
+          sf == PIPE_FORMAT_R8G8B8X8_UNORM || sf == PIPE_FORMAT_R8G8B8X8_SRGB) &&
+         (df == PIPE_FORMAT_B8G8R8A8_UNORM || df == PIPE_FORMAT_B8G8R8A8_SRGB ||
+          df == PIPE_FORMAT_B8G8R8X8_UNORM || df == PIPE_FORMAT_B8G8R8X8_SRGB ||
+          df == PIPE_FORMAT_R8G8B8A8_UNORM || df == PIPE_FORMAT_R8G8B8A8_SRGB ||
+          df == PIPE_FORMAT_R8G8B8X8_UNORM || df == PIPE_FORMAT_R8G8B8X8_SRGB) &&
+         (vf == PIPE_FORMAT_B8G8R8A8_UNORM || vf == PIPE_FORMAT_B8G8R8A8_SRGB ||
+          vf == PIPE_FORMAT_R8G8B8A8_UNORM || vf == PIPE_FORMAT_R8G8B8A8_SRGB ||
+          (!util_format_has_alpha(df) &&
+           (vf == PIPE_FORMAT_B8G8R8X8_UNORM || vf == PIPE_FORMAT_B8G8R8X8_SRGB ||
+            vf == PIPE_FORMAT_R8G8B8X8_UNORM || vf == PIPE_FORMAT_R8G8B8X8_SRGB))) &&
+         util_blitter_is_blit_supported(ctx->blitter, info) &&
+         agx_g17g_level_renderable(ctx, info->dst.resource, info->dst.format,
+                                   0, 0);
+      if (!gpu_rgba8_bgra8 &&
+          !util_format_is_compressed(sf) && !util_format_is_compressed(df) &&
           !agx_resource(info->src.resource)->layout.compressed &&
           !agx_resource(info->dst.resource)->layout.compressed &&
           !util_format_is_depth_or_stencil(sf) &&

@@ -860,7 +860,7 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
       bdef.max_rt = AURORA_MAX_RTVS - 1u;
       bdef.rt[0].colormask = PIPE_MASK_RGBA;
       dev->default_blend_cso = dev->pctx->create_blend_state(dev->pctx, &bdef);
-      dev->pctx->bind_blend_state(dev->pctx, dev->default_blend_cso);
+      aurora_bind_blend_locked(dev, dev->default_blend_cso);
 
       struct pipe_depth_stencil_alpha_state ddef;
       memset(&ddef, 0, sizeof(ddef));
@@ -876,7 +876,7 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
          dev->pctx->create_depth_stencil_alpha_state(dev->pctx, &dnone);
       /* Start with depth disabled until a DSV is bound (G17G rejects
        * depth_enabled=1 when fb.zsbuf.texture == NULL). */
-      dev->pctx->bind_depth_stencil_alpha_state(dev->pctx, dev->no_depth_dsa_cso);
+      aurora_bind_dsa_locked(dev, dev->no_depth_dsa_cso);
 
       struct pipe_rasterizer_state rdef;
       memset(&rdef, 0, sizeof(rdef));
@@ -891,10 +891,10 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
       rdef.line_width = 1.0f;
       rdef.point_size = 1.0f;
       dev->default_rast_cso = dev->pctx->create_rasterizer_state(dev->pctx, &rdef);
-      dev->pctx->bind_rasterizer_state(dev->pctx, dev->default_rast_cso);
+      aurora_bind_rast_locked(dev, dev->default_rast_cso);
 
       dev->empty_velems_cso = dev->pctx->create_vertex_elements_state(dev->pctx, 0, NULL);
-      dev->pctx->bind_vertex_elements_state(dev->pctx, dev->empty_velems_cso);
+      aurora_bind_velems_locked(dev, dev->empty_velems_cso);
       dev->pctx->set_sample_mask(dev->pctx, dev->sample_mask);
    }
 

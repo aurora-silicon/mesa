@@ -24,12 +24,13 @@
  * hk_queue.c builds the flat drm_asahi_cmd_header + payload stream in a
  * util_dynarray of plain host memory and hands the winsys a userspace pointer
  * (hk_queue.c:864-872). D3DKMTSubmitCommand instead takes a GPU virtual
- * address, so the winsys copies the stream into a GPU-mapped BO. Two buffers
- * buffer per context keeps the CPU well ahead of the GPU without unbounded
- * memory; the ring slot is not reused until the context fence proves the
- * previous submission that used it has retired.
+ * address, so the winsys copies the stream into a GPU-mapped BO. 64 slots
+ * (64 x 16 KiB = 1 MiB per context) keeps the CPU well ahead of the GPU
+ * during heavy DWM drag/Mica frames without unbounded memory; a ring slot is
+ * not reused until the context fence proves the previous submission that used
+ * it has retired.
  */
-#define AGX_D3DKMT_STAGING_RING 16
+#define AGX_D3DKMT_STAGING_RING 64
 
 /* The process VA lease: the M5 plan's windows plus, on G17, the
  * driver-window guard reserved ahead of them. */
@@ -56,7 +57,7 @@ struct agx_d3dkmt_ctx {
    bool completion_unknown;
    uint32_t submit_refs;
 
-   /* Single pre-allocated 16-slot x 16 KiB command staging ring BO, avoiding
+   /* Single pre-allocated 64-slot x 16 KiB command staging ring BO, avoiding
     * lazy per-submit D3DKMTCreateAllocation2/UpdateGpuVA GPU-idle stalls.
     * Per-slot `staging[]` is only used for rare oversized (>16 KiB) submits. */
    struct agx_bo *staging_ring;

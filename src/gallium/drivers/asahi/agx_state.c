@@ -1349,6 +1349,32 @@ agx_get_scissor_extents(const struct pipe_viewport_state *vp,
 }
 
 static void
+agx_batch_note_draw_y_bounds(struct agx_batch *batch)
+{
+   if (batch->primary_write_bounds_full)
+      return;
+   struct agx_context *ctx = batch->ctx;
+   if (!ctx->rast || !ctx->rast->base.scissor || ctx->gs ||
+       (ctx->vs && ctx->vs->b.info.nonzero_viewport)) {
+      batch->primary_write_bounds_full = true;
+      return;
+   }
+   unsigned minx, miny, maxx, maxy;
+   agx_get_scissor_extents(&ctx->viewport[0], &ctx->scissor[0], &batch->key,
+                           &minx, &miny, &maxx, &maxy);
+   if (minx >= maxx || miny >= maxy)
+      return;
+   if (!batch->primary_write_bounds_valid) {
+      batch->primary_write_miny = miny;
+      batch->primary_write_maxy = maxy;
+      batch->primary_write_bounds_valid = true;
+   } else {
+      batch->primary_write_miny = MIN2(batch->primary_write_miny, miny);
+      batch->primary_write_maxy = MAX2(batch->primary_write_maxy, maxy);
+   }
+}
+
+static void
 agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
                             uint8_t **out, const struct pipe_viewport_state *vp,
                             const struct pipe_scissor_state *ss,
@@ -7370,6 +7396,46 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
    if (cs->b.info.has_preamble || cs->b.info.preamble_scratch_size)
       AGX3_PROGRAM_REFUSE("preamble");
 
+   /* Reuse the immutable Ioto program already built into this batch's
+    * pipeline_pool when nothing affecting this stage changed (e.g., scissor,
+    * viewport, ZS, stencil-ref, or other-stage-only updates). Be conservative
+    * on dirty bits: any root/stage/shader/RS/prim/query update invalidates,
+    * and agx_upload_uniforms() has already set AGX_DIRTY_VS if any root range
+    * read by the VS changed. */
+   struct agx_context *ctx = batch->ctx;
+   if (cs->stage == MESA_SHADER_FRAGMENT) {
+      const unsigned fs_ignore_dirty =
+         AGX_DIRTY_VS | AGX_DIRTY_VS_PROG | AGX_DIRTY_VERTEX |
+         AGX_DIRTY_VIEWPORT | AGX_DIRTY_SCISSOR_ZBIAS |
+         AGX_DIRTY_ZS | AGX_DIRTY_STENCIL_REF;
+      if (!(ctx->dirty & ~fs_ignore_dirty) &&
+          !ctx->stage[MESA_SHADER_FRAGMENT].dirty &&
+          batch->g17p_fragment_program &&
+          batch->g17p_fragment_shader == cs &&
+          batch->g17p_fragment_linked == linked) {
+         if (full_va)
+            *full_va = batch->g17p_fragment_program;
+         return agx_usc_addr(dev, batch->g17p_fragment_program);
+      }
+      batch->g17p_fragment_program = 0;
+   } else if (cs->stage == MESA_SHADER_VERTEX && !ctx->gs) {
+      const unsigned vs_ignore_dirty =
+         AGX_DIRTY_FS | AGX_DIRTY_FS_PROG | AGX_DIRTY_BLEND |
+         AGX_DIRTY_BLEND_COLOR | AGX_DIRTY_SAMPLE_MASK |
+         AGX_DIRTY_VIEWPORT | AGX_DIRTY_SCISSOR_ZBIAS |
+         AGX_DIRTY_ZS | AGX_DIRTY_STENCIL_REF;
+      if (!(ctx->dirty & ~vs_ignore_dirty) &&
+          !ctx->stage[MESA_SHADER_VERTEX].dirty &&
+          batch->g17g_vertex_program &&
+          batch->g17g_vertex_shader == cs &&
+          batch->g17g_vertex_linked == linked) {
+         if (full_va)
+            *full_va = batch->g17g_vertex_program;
+         return agx_usc_addr(dev, batch->g17g_vertex_program);
+      }
+      batch->g17g_vertex_program = 0;
+   }
+
    struct agx3_ioto_uniform_range
       ranges[AGX3_G17P_GRAPHICS_MAX_RANGES];
    size_t count = 0;
@@ -7614,6 +7680,16 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
       };
       agx_batch_note_m5_render_program(batch, &entry);
       batch->m5_shader_writes |= cs->so && cs->so->info.writes_memory;
+   }
+
+   if (cs->stage == MESA_SHADER_FRAGMENT) {
+      batch->g17p_fragment_program = t.gpu;
+      batch->g17p_fragment_shader = cs;
+      batch->g17p_fragment_linked = linked;
+   } else if (cs->stage == MESA_SHADER_VERTEX && !ctx->gs) {
+      batch->g17g_vertex_program = t.gpu;
+      batch->g17g_vertex_shader = cs;
+      batch->g17g_vertex_linked = linked;
    }
 
    if (full_va)
@@ -11504,63 +11580,80 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       return NULL;
    }
 
-   batch->varyings = 0;
-   if (cf->nr_bindings) {
-      const size_t size = AGX_CF_BINDING_HEADER_LENGTH +
-                          cf->nr_bindings * AGX_CF_BINDING_LENGTH;
-      struct agx_ptr t = agx_pool_alloc_aligned(&batch->pipeline_pool, size, 64);
-      if (!t.cpu)
-         return NULL;
-      agx_link_varyings_vs_fs(t.cpu, &batch->linked_varyings, vs->uvs.user_size,
-                              cf, rast->base.flatshade_first ? 0 : 2, 0,
-                              &batch->generate_primitive_id);
-      /* G17G's varying table selects perspective-correct coefficients with
-       * shade model 5. AGX2's 7 sets them up linearly there, which only a
-       * per-vertex W exposes: a constant colour reads back as c * W, the
-       * shader's 1/W divide applied to an undivided coefficient (dEQP
-       * fill_rules.projected; gpu/persp1.c measures 5 exact, 7/3/1/4 not). */
-      struct agx_cf_binding_packed *bindings =
-         (void *)((uint8_t *)t.cpu + AGX_CF_BINDING_HEADER_LENGTH);
-      for (unsigned i = 0; i < cf->nr_bindings; ++i) {
-         if (cf->bindings[i].smooth && cf->bindings[i].perspective)
-            bindings[i].opaque[0] =
-               (bindings[i].opaque[0] & ~BITFIELD_RANGE(2, 3)) | (5u << 2);
-      }
-      /* Varying Counts packs smooth at bit 0, flat at bit 8 and linear
-       * (noperspective) at bit 16; the record below uses the same layout. */
-      const unsigned interpolation_shift =
-         color->perspective ? 0 : color->smooth ? 16 : 8;
-      const uint32_t counts = batch->linked_varyings.counts_32.opaque[0];
-      /* Flat beside one interpolated mode: smooth or linear, matching the
-       * reference binding, together covering every exported component. */
-      const bool counts_ok = mixed_cf
-         ? !(counts >> 24) &&
-           (mixed_interp ||
-            (((counts >> 8) & 0xff) &&
-             ((counts >> (color->perspective ? 16 : 0)) & 0xff) == 0)) &&
-           (counts & 0xff) + ((counts >> 8) & 0xff) +
-                 ((counts >> 16) & 0xff) == vs->uvs.user_size
-         : counts == (vs->uvs.user_size << interpolation_shift);
-      if (batch->generate_primitive_id ||
-          batch->linked_varyings.counts_16.opaque[0] != 0 || !counts_ok) {
-         /* Every other refusal in this profile is named; this one used to
-          * drop the draw silently (glxgears' flat-shaded faces). */
-         static bool reported;
-         if (!reported) {
-            reported = true;
-            mesa_loge("G17G Gallium draw refused: varying counts %#x (16-bit "
-                      "%#x) do not fit the %s colour binding over %u "
-                      "components%s",
-                      counts, batch->linked_varyings.counts_16.opaque[0],
-                      color->perspective ? "perspective"
-                      : color->smooth    ? "noperspective"
-                                         : "flat",
-                      vs->uvs.user_size,
-                      batch->generate_primitive_id ? ", primitive ID" : "");
+   const bool varyings_cached =
+      batch->g17g_varyings_valid &&
+      !(ctx->dirty & (AGX_DIRTY_VS_PROG | AGX_DIRTY_FS_PROG |
+                      AGX_DIRTY_RS | AGX_DIRTY_PRIM)) &&
+      batch->g17g_varyings_vs == vs &&
+      batch->g17g_varyings_fs == fs &&
+      batch->g17g_varyings_flatshade_first == rast->base.flatshade_first &&
+      batch->g17g_varyings_prim == batch->reduced_prim &&
+      (!cf->nr_bindings || batch->varyings != 0);
+   if (!varyings_cached) {
+      batch->g17g_varyings_valid = false;
+      batch->varyings = 0;
+      if (cf->nr_bindings) {
+         const size_t size = AGX_CF_BINDING_HEADER_LENGTH +
+                             cf->nr_bindings * AGX_CF_BINDING_LENGTH;
+         struct agx_ptr t = agx_pool_alloc_aligned(&batch->pipeline_pool, size, 64);
+         if (!t.cpu)
+            return NULL;
+         agx_link_varyings_vs_fs(t.cpu, &batch->linked_varyings, vs->uvs.user_size,
+                                 cf, rast->base.flatshade_first ? 0 : 2, 0,
+                                 &batch->generate_primitive_id);
+         /* G17G's varying table selects perspective-correct coefficients with
+          * shade model 5. AGX2's 7 sets them up linearly there, which only a
+          * per-vertex W exposes: a constant colour reads back as c * W, the
+          * shader's 1/W divide applied to an undivided coefficient (dEQP
+          * fill_rules.projected; gpu/persp1.c measures 5 exact, 7/3/1/4 not). */
+         struct agx_cf_binding_packed *bindings =
+            (void *)((uint8_t *)t.cpu + AGX_CF_BINDING_HEADER_LENGTH);
+         for (unsigned i = 0; i < cf->nr_bindings; ++i) {
+            if (cf->bindings[i].smooth && cf->bindings[i].perspective)
+               bindings[i].opaque[0] =
+                  (bindings[i].opaque[0] & ~BITFIELD_RANGE(2, 3)) | (5u << 2);
          }
-         return NULL;
+         /* Varying Counts packs smooth at bit 0, flat at bit 8 and linear
+          * (noperspective) at bit 16; the record below uses the same layout. */
+         const unsigned interpolation_shift =
+            color->perspective ? 0 : color->smooth ? 16 : 8;
+         const uint32_t counts = batch->linked_varyings.counts_32.opaque[0];
+         /* Flat beside one interpolated mode: smooth or linear, matching the
+          * reference binding, together covering every exported component. */
+         const bool counts_ok = mixed_cf
+            ? !(counts >> 24) &&
+              (mixed_interp ||
+               (((counts >> 8) & 0xff) &&
+                ((counts >> (color->perspective ? 16 : 0)) & 0xff) == 0)) &&
+              (counts & 0xff) + ((counts >> 8) & 0xff) +
+                    ((counts >> 16) & 0xff) == vs->uvs.user_size
+            : counts == (vs->uvs.user_size << interpolation_shift);
+         if (batch->generate_primitive_id ||
+             batch->linked_varyings.counts_16.opaque[0] != 0 || !counts_ok) {
+            /* Every other refusal in this profile is named; this one used to
+             * drop the draw silently (glxgears' flat-shaded faces). */
+            static bool reported;
+            if (!reported) {
+               reported = true;
+               mesa_loge("G17G Gallium draw refused: varying counts %#x (16-bit "
+                         "%#x) do not fit the %s colour binding over %u "
+                         "components%s",
+                         counts, batch->linked_varyings.counts_16.opaque[0],
+                         color->perspective ? "perspective"
+                         : color->smooth    ? "noperspective"
+                                            : "flat",
+                         vs->uvs.user_size,
+                         batch->generate_primitive_id ? ", primitive ID" : "");
+            }
+            return NULL;
+         }
+         batch->varyings = t.gpu;
       }
-      batch->varyings = t.gpu;
+      batch->g17g_varyings_valid = true;
+      batch->g17g_varyings_vs = vs;
+      batch->g17g_varyings_fs = fs;
+      batch->g17g_varyings_flatshade_first = rast->base.flatshade_first;
+      batch->g17g_varyings_prim = batch->reduced_prim;
    }
 
    uint64_t vertex_program = 0, fragment_program = 0;
@@ -11692,6 +11785,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
 
    struct agx_vdm_ppp_state_core records[2 + AGX_PPP_HAL300_GRAPHICS_RECORDS];
    unsigned record_count = 0;
+   bool vp_emitted = false;
    /* These records depend only on rasterizer, viewport and scissor state.
     * The admitted HAL300 path has one viewport, so shader rebinding cannot
     * change the viewport count. As on AGX2, the pool and encoded state live
@@ -11701,23 +11795,55 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       if (!agx_native_g17g_viewport_scissor_records(batch, records))
          return NULL;
       record_count = 2;
-   }
-   const uint64_t graphics_gpu = agx_pool_upload_aligned(&batch->pool, graphics.bytes,
-                                                         sizeof(graphics.bytes), 64);
-   if (!graphics_gpu)
-      return NULL;
-   for (unsigned i = 0; i < AGX_PPP_HAL300_GRAPHICS_RECORDS; ++i) {
-      if (!agx_gallium_ppp_record(dev->chip, graphics_gpu + graphics.offsets[i],
-                                      graphics.lengths[i] / 4, &records[record_count]))
-         return NULL;
-      record_count++;
+      vp_emitted = true;
    }
 
-   memcpy(out, vertex.bytes, vertex.length);
-   out += vertex.length;
+   /* Match Honeykrisp's M5 HAL300 PPP emission: each of the 9 graphics core
+    * records is self-contained, so only emit records whose bytes differ from
+    * what this batch's VDM stream already latched (re-emitting all 9 right
+    * after viewport/scissor PPP records, since viewport is PPP state too). */
+   const bool ppp_valid = !vp_emitted && batch->g17g_ppp_graphics_valid;
+   unsigned changed_ppp = 0;
+   for (unsigned i = 0; i < AGX_PPP_HAL300_GRAPHICS_RECORDS; ++i) {
+      if (!ppp_valid ||
+          memcmp(batch->g17g_ppp_graphics.bytes + graphics.offsets[i],
+                 graphics.bytes + graphics.offsets[i],
+                 graphics.lengths[i]) != 0)
+         changed_ppp |= BITFIELD_BIT(i);
+   }
+   if (changed_ppp) {
+      const uint64_t graphics_gpu =
+         agx_pool_upload_aligned(&batch->pool, graphics.bytes,
+                                 sizeof(graphics.bytes), 64);
+      if (!graphics_gpu)
+         return NULL;
+      u_foreach_bit(i, changed_ppp) {
+         if (!agx_gallium_ppp_record(dev->chip,
+                                     graphics_gpu + graphics.offsets[i],
+                                     graphics.lengths[i] / 4,
+                                     &records[record_count]))
+            return NULL;
+         record_count++;
+      }
+   }
+
+   const bool emit_vertex =
+      vp_emitted || !batch->g17g_vdm_vertex_valid ||
+      batch->g17g_vdm_vertex.length != vertex.length ||
+      memcmp(batch->g17g_vdm_vertex.bytes, vertex.bytes, vertex.length) != 0;
+   if (emit_vertex) {
+      memcpy(out, vertex.bytes, vertex.length);
+      out += vertex.length;
+      batch->g17g_vdm_vertex = vertex;
+      batch->g17g_vdm_vertex_valid = true;
+   }
    for (unsigned i = 0; i < record_count; ++i) {
       memcpy(out, records[i].bytes, records[i].length);
       out += records[i].length;
+   }
+   if (changed_ppp) {
+      batch->g17g_ppp_graphics = graphics;
+      batch->g17g_ppp_graphics_valid = true;
    }
    return out;
 }
@@ -15385,6 +15511,7 @@ agx_multidraw_emit_body(struct agx_context *ctx, struct agx_batch *batch,
           "Failed to reserve sufficient space in encoder");
 
    batch->draws++;
+   agx_batch_note_draw_y_bounds(batch);
 
    if (unlikely(dev->debug & AGX_DBG_PERF))
       ctx->perf.draws++;
@@ -16243,6 +16370,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    assert(batch == agx_get_batch(ctx) && "batch should not change under us");
 
    batch->draws++;
+   agx_batch_note_draw_y_bounds(batch);
    if (ctx->stage[MESA_SHADER_FRAGMENT].shader)
       batch->last_fs_source = ctx->stage[MESA_SHADER_FRAGMENT].shader->source_hash;
 

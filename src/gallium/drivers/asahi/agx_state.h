@@ -17,9 +17,11 @@
 #include "asahi/lib/agx_device.h"
 #include "asahi/lib/agx_linker.h"
 #include "asahi/lib/agx_nir_lower_vbo.h"
+#include "asahi/lib/agx_ppp_hal300_graphics_core.h"
 #include "asahi/lib/agx_scratch.h"
 #include "asahi/lib/agx_tilebuffer.h"
 #include "asahi/lib/agx_uvs.h"
+#include "asahi/lib/agx_vdm_state_update_core.h"
 #include "asahi/lib/pool.h"
 #include "compiler/shader_enums.h"
 #include "gallium/auxiliary/util/u_blitter.h"
@@ -572,6 +574,30 @@ struct agx_batch {
    uint64_t g17p_emrt_heap;
    struct agx_compiled_shader *g17p_fragment_shader;
    struct agx_linked_shader *g17p_fragment_linked;
+
+   /* G17G (M5) batch-local state caches to avoid rebuilding identical Ioto
+    * programs, varyings tables, and HAL300 VDM/PPP records across draws. */
+   uint64_t g17g_vertex_program;
+   struct agx_compiled_shader *g17g_vertex_shader;
+   struct agx_linked_shader *g17g_vertex_linked;
+   bool g17g_varyings_valid;
+   bool g17g_varyings_flatshade_first;
+   const struct agx_compiled_shader *g17g_varyings_vs;
+   const struct agx_linked_shader *g17g_varyings_fs;
+   enum mesa_prim g17g_varyings_prim;
+   bool g17g_vdm_vertex_valid;
+   struct agx_vdm_state_update g17g_vdm_vertex;
+   bool g17g_ppp_graphics_valid;
+   struct agx_ppp_hal300_graphics_core g17g_ppp_graphics;
+
+   /* Conservative rendered pixel Y-bounds [primary_write_miny,
+    * primary_write_maxy) across all draws in this batch (for clamping Windows
+    * v6 linear primary write ranges to touched 32-px tile rows). */
+   unsigned primary_write_miny;
+   unsigned primary_write_maxy;
+   bool primary_write_bounds_valid;
+   bool primary_write_bounds_full;
+   bool primary_cbuf0_sampled;
 
    /* G17G: primitives drawn into this render (see AGX_G17G_RENDER_PRIMS) */
    uint64_t g17g_prims;
