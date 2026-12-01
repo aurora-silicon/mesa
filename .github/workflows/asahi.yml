@@ -62,7 +62,25 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_CHECKOUT: ${{ github.sha }}
-        run: bash .github/ci/gcp-pr.sh dispatch "$PR_NUMBER" "$PR_HEAD" "$PR_CHECKOUT" "$GITHUB_RUN_ID"
+        run: |
+          if ! gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
+            jq --arg repo "$GITHUB_REPOSITORY" --arg actor "$GITHUB_ACTOR_ID" \
+              --arg head "$PR_HEAD" --arg checkout "$PR_CHECKOUT" '
+              {
+                state,
+                author_association,
+                author_type: .user.type,
+                actor_matches_author: ((.user.id | tostring) == $actor),
+                same_repository: (.base.repo.full_name == $repo and
+                  .head.repo.full_name == $repo and .head.repo.id == .base.repo.id),
+                base_branch: .base.ref,
+                head_matches: (.head.sha == $head),
+                mergeable,
+                checkout_matches: (.merge_commit_sha == $checkout)
+              }'; then
+            echo 'Could not read admission diagnostics.'
+          fi
+          bash .github/ci/gcp-pr.sh dispatch "$PR_NUMBER" "$PR_HEAD" "$PR_CHECKOUT" "$GITHUB_RUN_ID"
 
   resolve-pr-gcp:
     if: github.event_name == 'workflow_dispatch' && (inputs.pr_number || inputs.pr_head || inputs.pr_checkout || inputs.pr_source_run)
