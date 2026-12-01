@@ -583,7 +583,14 @@ main()
    if (leaf && lane < count) {
       /* The record: its header, the four x, y and z coordinates, then the
        * geometry and the two primitive words, as four 16-byte stores. */
+#ifdef HK_AGX3_G15_RECORDS_FIRST
+      /* EXPERIMENT (RT-HVTRACE, HK_RT_G15_LAYOUT): the G15 unit hands the
+       * triangle program child_slot + 64 * k for child k, so on G15 the
+       * records come first and the quantized blocks after them (same slots). */
+      uint64_t geometry = children + uint64_t(lane) * 64ul;
+#else
       uint64_t geometry = children + uint64_t(blocks + lane) * 64ul;
+#endif
       uvec3 p0 = floatBitsToUint(my_vertices[0]);
       uvec3 p1 = floatBitsToUint(my_vertices[1]);
       uvec3 p2 = floatBitsToUint(my_vertices[2]);
@@ -602,7 +609,11 @@ main()
        * the slots of triangles it does not have; each lane writes its own
        * triangle's three words. */
       uint block = lane / capacity, in_block = lane % capacity;
+#ifdef HK_AGX3_G15_RECORDS_FIRST
+      uint64_t qtb = children + uint64_t(count + block) * 64ul;
+#else
       uint64_t qtb = children + uint64_t(block) * 64ul;
+#endif
       if (in_block == 0u) {
          store128(qtb, uvec4(6u | (qexp.z << 8) | (floatBitsToUint(qbase.x) & 0xffff0000u),
                              (floatBitsToUint(qbase.y) >> 16) |

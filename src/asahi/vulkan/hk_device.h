@@ -262,6 +262,8 @@ struct hk_device {
    struct agx_bo *gen1_rq_code, *gen1_rq_ift;
    /* EXPERIMENT (RT-HVTRACE): HK_RT_TRI_MARK=1 triangle-program counters. */
    struct agx_bo *gen1_rq_tri_mark;
+   /* EXPERIMENT (RT-HVTRACE): HK_RT_G15_LAYOUT=1 on G15. */
+   bool g15_records_first;
    /* Immutable generated user image, shared by all query launches. */
    struct agx_bo *gen1_rq_state;
    struct agx_va *gen1_rq_code_alias;

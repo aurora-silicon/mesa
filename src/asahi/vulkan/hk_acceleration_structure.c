@@ -135,6 +135,24 @@ static const uint32_t agx3_refit_encode_triangles_direct_spv[] = {
 #include "bvh/hk_agx3_refit_encode_triangles_direct.spv.h"
 };
 
+/* EXPERIMENT (RT-HVTRACE, HK_RT_G15_LAYOUT): the same encoders with G15
+ * records-first triangle leaves (bvh/agx3_leaf.comp). */
+static const uint32_t agx3_g15_node_spv[] = {
+#include "bvh/hk_agx3_g15_leaf.spv.h"
+};
+static const uint32_t agx3_g15_node_pairs_spv[] = {
+#include "bvh/hk_agx3_g15_leaf_pairs.spv.h"
+};
+static const uint32_t agx3_g15_refit_encode_spv[] = {
+#include "bvh/hk_agx3_g15_refit_encode.spv.h"
+};
+static const uint32_t agx3_g15_refit_encode_triangles_spv[] = {
+#include "bvh/hk_agx3_g15_refit_encode_triangles.spv.h"
+};
+static const uint32_t agx3_g15_refit_encode_triangles_direct_spv[] = {
+#include "bvh/hk_agx3_g15_refit_encode_triangles_direct.spv.h"
+};
+
 /* The node encoder for instance structures only. */
 static const uint32_t agx3_node_instances_spv[] = {
 #include "bvh/hk_agx3_gen1_leaf_instances.spv.h"
@@ -934,6 +952,19 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                           sizeof(struct hk_agx3_envelope_args)},
    };
 
+   /* EXPERIMENT (RT-HVTRACE): G15 records-first leaf encoders. */
+   struct { const char *name; const uint32_t *code; size_t size; } leaf_code[STAGE_COUNT] = {0};
+   for (unsigned st = 0; st < STAGE_COUNT; ++st)
+      leaf_code[st].name = stages[st].name, leaf_code[st].code = stages[st].code, leaf_code[st].size = stages[st].size;
+   if (dev->g15_records_first) {
+      leaf_code[STAGE_NODE].name = "hk-agx3-node-encode-g15";
+      leaf_code[STAGE_NODE].code = agx3_g15_node_spv;
+      leaf_code[STAGE_NODE].size = sizeof(agx3_g15_node_spv);
+      leaf_code[STAGE_NODE_PAIRS].name = "hk-agx3-node-encode-pairs-g15";
+      leaf_code[STAGE_NODE_PAIRS].code = agx3_g15_node_pairs_spv;
+      leaf_code[STAGE_NODE_PAIRS].size = sizeof(agx3_g15_node_pairs_spv);
+   }
+
    uint32_t needed_mask = 1u << STAGE_ENVELOPE;
    bool any_unfused = false;
    bool any_need_step_barrier = false;
@@ -959,7 +990,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    VkPipelineLayout layout[STAGE_COUNT] = {0};
    u_foreach_bit(i, needed_mask) {
       VkResult result = get_pipeline_spv(
-         dev, stages[i].name, stages[i].code, stages[i].size,
+         dev, leaf_code[i].name, leaf_code[i].code, leaf_code[i].size,
          stages[i].push_size, &pipeline[i], &layout[i]);
       if (result != VK_SUCCESS)
          return result;
@@ -1712,22 +1743,26 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
    VkPipeline pipeline[5];
    VkPipelineLayout pipeline_layout[5];
    enum { ENCODE_TRIANGLES_DIRECT, ENCODE_TRIANGLES, ENCODE, REFIT_TOP, PLACE };
+   /* EXPERIMENT (RT-HVTRACE): G15 records-first leaf encoders. */
+   const bool g15 = dev->g15_records_first;
    VkResult result =
-      get_pipeline_spv(dev, "hk-agx3-refit-encode-triangles-direct",
-                       agx3_refit_encode_triangles_direct_spv,
-                       sizeof(agx3_refit_encode_triangles_direct_spv),
+      get_pipeline_spv(dev, g15 ? "hk-agx3-refit-encode-triangles-direct-g15" : "hk-agx3-refit-encode-triangles-direct",
+                       g15 ? agx3_g15_refit_encode_triangles_direct_spv : agx3_refit_encode_triangles_direct_spv,
+                       g15 ? sizeof(agx3_g15_refit_encode_triangles_direct_spv) : sizeof(agx3_refit_encode_triangles_direct_spv),
                        sizeof(struct hk_agx3_refit_direct_args),
                        &pipeline[ENCODE_TRIANGLES_DIRECT],
                        &pipeline_layout[ENCODE_TRIANGLES_DIRECT]);
    if (result == VK_SUCCESS)
-      result = get_pipeline_spv(dev, "hk-agx3-refit-encode-triangles",
-                       agx3_refit_encode_triangles_spv,
-                       sizeof(agx3_refit_encode_triangles_spv),
+      result = get_pipeline_spv(dev, g15 ? "hk-agx3-refit-encode-triangles-g15" : "hk-agx3-refit-encode-triangles",
+                       g15 ? agx3_g15_refit_encode_triangles_spv : agx3_refit_encode_triangles_spv,
+                       g15 ? sizeof(agx3_g15_refit_encode_triangles_spv) : sizeof(agx3_refit_encode_triangles_spv),
                        sizeof(struct hk_agx3_refit_encode_args),
                        &pipeline[ENCODE_TRIANGLES], &pipeline_layout[ENCODE_TRIANGLES]);
    if (result == VK_SUCCESS)
-      result = get_pipeline_spv(dev, "hk-agx3-refit-encode", agx3_refit_encode_spv,
-         sizeof(agx3_refit_encode_spv), sizeof(struct hk_agx3_refit_encode_args),
+      result = get_pipeline_spv(dev, g15 ? "hk-agx3-refit-encode-g15" : "hk-agx3-refit-encode",
+         g15 ? agx3_g15_refit_encode_spv : agx3_refit_encode_spv,
+         g15 ? sizeof(agx3_g15_refit_encode_spv) : sizeof(agx3_refit_encode_spv),
+         sizeof(struct hk_agx3_refit_encode_args),
          &pipeline[ENCODE], &pipeline_layout[ENCODE]);
    if (result == VK_SUCCESS)
       result = get_pipeline_spv(dev, "hk-agx3-refit-top", agx3_refit_top_spv,
@@ -2479,6 +2514,16 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
     * cache keys tell the two kinds of device apart (HK_FEAT_RAY_TRACING). */
    dev->g17p_native_as = hk_gen1_as_enabled(&dev->dev) &&
                          hk_rt_features_enabled(&dev->vk.enabled_features);
+   /* EXPERIMENT (RT-HVTRACE): HK_RT_G15_LAYOUT=1 builds G15 records-first
+    * triangle leaves (the layout the G15 unit's candidate pointer assumes),
+    * on GPU generation 15 only. */
+   dev->g15_records_first = dev->g17p_native_as &&
+      dev->dev.params.gpu_generation == 15 &&
+      debug_get_num_option("HK_RT_G15_LAYOUT", 0) == 1;
+   if (debug_get_num_option("HK_RT_G15_LAYOUT", 0))
+      fprintf(stderr, "HK_RT_G15_LAYOUT: %s (gpu generation %u)\n",
+              dev->g15_records_first ? "applied, records first" : "not applied",
+              (unsigned)dev->dev.params.gpu_generation);
    /* AS-only G16S devices must never allocate the generated intersectors,
     * fixed ray program binds, IFT or render/compute SCS state. The kernel
     * deliberately rejects traversal on the 25G83 firmware variant. */
