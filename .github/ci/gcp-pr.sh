@@ -138,3 +138,5 @@ case "$command" in
     ;;
   *) usage ;;
 esac
+
+# Exercise protected dispatch after the mergeability update.
