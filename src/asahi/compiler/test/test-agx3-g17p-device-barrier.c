@@ -98,10 +98,9 @@ compile_and_inspect(enum agx_chip chip, mesa_scope memory_scope,
  * 72-95% of words read stale), so a device fence follows it, as on every
  * AGX3B chip (G15S here). Workgroup memory scope keeps the rendezvous alone.
  *
- * In addition, chips carrying AGX_CAP_COMPUTE_COHERENT_STORE (G17P, G16G,
- * G15G) promote non-coherent compute device stores to stdev f75=1 while
- * keeping the device fence intact, whereas chips without the cap (G15S) emit
- * f75=0 unless NIR explicitly requests ACCESS_COHERENT. */
+ * In addition, native AGX3B chips carrying AGX_CAP_COMPUTE_COHERENT_STORE
+ * (G15G, G15S, G15C, G16G, G17P) promote non-coherent compute device stores
+ * to stdev f75=1 while keeping the device fence intact. */
 int
 main(void)
 {
@@ -131,12 +130,13 @@ main(void)
 
    if (!agx_chip_has_cap(AGX_CHIP_G17P, AGX_CAP_COMPUTE_COHERENT_STORE) ||
        !agx_chip_has_cap(AGX_CHIP_G16G, AGX_CAP_COMPUTE_COHERENT_STORE) ||
-       agx_chip_has_cap(AGX_CHIP_G15S, AGX_CAP_COMPUTE_COHERENT_STORE) ||
+       !agx_chip_has_cap(AGX_CHIP_G15S, AGX_CAP_COMPUTE_COHERENT_STORE) ||
        g17p_device.stdev_total < 2 ||
        g17p_device.stdev_coherent != g17p_device.stdev_total ||
        g16g_device.stdev_total < 2 ||
        g16g_device.stdev_coherent != g16g_device.stdev_total ||
-       g15s_device.stdev_total < 2 || g15s_device.stdev_coherent != 0 ||
+       g15s_device.stdev_total < 2 ||
+       g15s_device.stdev_coherent != g15s_device.stdev_total ||
        g15s_coherent.stdev_total < 2 ||
        g15s_coherent.stdev_coherent != g15s_coherent.stdev_total) {
       fprintf(stderr,

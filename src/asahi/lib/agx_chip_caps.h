@@ -284,15 +284,15 @@ enum agx_chip_cap {
     AGX_CAP_COOPERATIVE_MATRIX | AGX_CAP_DESCRIPTOR_BUFFER |                   \
     AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS | AGX_CAP_CDM_WAR_WEAK_BARRIER |   \
     AGX_CAP_CACHED_CMD_MEMORY | AGX_CAP_MOD3_REG_BANK_RA |                     \
-    AGX_CAP_SIGNED_ZERO_MINMAX_SELECT)
+    AGX_CAP_SIGNED_ZERO_MINMAX_SELECT | AGX_CAP_CDM_OVERLAP_SPLIT |            \
+    AGX_CAP_COMPUTE_COHERENT_STORE)
 
 #define AGX_CAPS_G17P                                                          \
    (AGX_CAPS_NATIVE | AGX_CAP_NATIVE_PREAMBLE |                                \
     AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS | AGX_CAP_SPARSE_BINDING |           \
     AGX_CAP_SPARSE_RESIDENCY_3D | AGX_CAP_GEN9_2D_COMPRESSION |                \
     AGX_CAP_HAL200_LOSSLESS_COMPRESSION |                                      \
-    AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION | AGX_CAP_CDM_OVERLAP_SPLIT |        \
-    AGX_CAP_COMPUTE_COHERENT_STORE)
+    AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION)
 
 /* What the single-die M5 parts (G17G, G17S, G17C) share. */
 #define AGX_CAPS_M5                                                            \
@@ -342,8 +342,7 @@ enum agx_chip_cap {
    X(G15P, 0, __VA_ARGS__)                                                     \
    X(G15G,                                                                     \
      AGX_CAPS_NATIVE | AGX_CAP_HAL200_COLOR_2D_COMPRESSION |                   \
-        AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS | AGX_CAP_CDM_OVERLAP_SPLIT |    \
-        AGX_CAP_COMPUTE_COHERENT_STORE,                                        \
+        AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS,                                 \
      __VA_ARGS__)                                                              \
    X(G15S, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G15C, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
@@ -353,8 +352,7 @@ enum agx_chip_cap {
      AGX_CAPS_NATIVE | AGX_CAP_NATIVE_PREAMBLE |                               \
         AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS |                                \
         AGX_CAP_HAL200_LOSSLESS_COMPRESSION |                                  \
-        AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION | AGX_CAP_CDM_OVERLAP_SPLIT |    \
-        AGX_CAP_COMPUTE_COHERENT_STORE,                                        \
+        AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION,                                 \
      __VA_ARGS__)                                                              \
    X(G16S, AGX_CAP_COOPERATIVE_MATRIX, __VA_ARGS__)                            \
    X(G16C, AGX_CAP_COOPERATIVE_MATRIX, __VA_ARGS__)                            \
