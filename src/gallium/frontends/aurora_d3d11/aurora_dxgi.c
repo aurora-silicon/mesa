@@ -384,21 +384,15 @@ aurora_DxgiResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
    struct aurora_device *dev = (struct aurora_device *)(uintptr_t)args->hDevice;
    if (!dev)
       return E_INVALIDARG;
-   struct aurora_resource *res =
-      (struct aurora_resource *)(uintptr_t)args->hResource;
-   /* Flush ONLY the active writer batch of args->hResource (instead of
-    * unconditionally flushing all open batches via agx_flush_all) so the
-    * shared-surface consumer sees the latest writes without splitting
-    * unrelated in-progress render passes. */
+   /* Flush through aurora_flush_locked() so pending clears are emitted, all
+    * deferred EVENT/TIMESTAMP queries (dev->pending_event_head) are sealed
+    * against the submitted fence, and dev->has_unflushed_work is cleared.
+    * Bypassing aurora_flush_locked() via flush_resource() leaves queued EVENT
+    * queries unsealed, deadlocking DComp/XAML GetData(DONOTFLUSH) polling
+    * after IDXGIKeyedMutex::ReleaseSync(). */
    aurora_lock(dev);
-   if (dev->pctx) {
-      if (res && res->prsrc && res->is_shared && dev->pctx->flush_resource) {
-         aurora_flush_pending_clears_for_res_locked(dev, res);
-         dev->pctx->flush_resource(dev->pctx, res->prsrc);
-      } else {
-         aurora_flush_locked(dev, NULL);
-      }
-   }
+   if (dev->pctx)
+      aurora_flush_locked(dev, NULL);
    aurora_unlock(dev);
    return S_OK;
 }
