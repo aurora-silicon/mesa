@@ -1255,6 +1255,29 @@ AURORA_DEFINE_STAGE_BINDERS(Cs, AURORA_STAGE_CS)
 /* =========================================================================
  * Pre-Draw / Pre-Dispatch State Synchronization
  * ========================================================================= */
+static void
+aurora_flush_pending_clears_for_stage_locked(struct aurora_device *dev,
+                                             enum aurora_stage stage)
+{
+   if (!dev || dev->pending_clear_count == 0u)
+      return;
+   UINT limit = MIN2(dev->max_srv_slot[stage], AURORA_MAX_SRVS);
+   for (UINT i = 0; i < limit && dev->pending_clear_count > 0u; ++i) {
+      struct aurora_srv *srv = dev->srvs[stage][i];
+      if (srv && srv->res)
+         aurora_flush_pending_clears_for_res_locked(dev, srv->res);
+   }
+   if (dev->pending_clear_count > 0u &&
+       (stage == AURORA_STAGE_PS || stage == AURORA_STAGE_CS)) {
+      struct aurora_uav **uavs =
+         (stage == AURORA_STAGE_CS) ? dev->cs_uavs : dev->om_uavs;
+      for (UINT i = 0; i < AURORA_MAX_UAVS && dev->pending_clear_count > 0u; ++i) {
+         if (uavs[i] && uavs[i]->res)
+            aurora_flush_pending_clears_for_res_locked(dev, uavs[i]->res);
+      }
+   }
+}
+
 void
 aurora_sync_framebuffer(struct aurora_device *dev)
 {
@@ -1288,13 +1311,19 @@ aurora_sync_framebuffer(struct aurora_device *dev)
 
    fb.width = fb_w ? fb_w : 1u;
    fb.height = fb_h ? fb_h : 1u;
+   if (dev->pending_clear_count > 0u)
+      aurora_flush_mismatched_pending_clears_for_fb_locked(dev, &fb);
    dev->pctx->set_framebuffer_state(dev->pctx, &fb);
    dev->fb_dirty = false;
+   if (dev->pending_clear_count > 0u)
+      aurora_apply_pending_clears_for_fb_locked(dev, &fb);
 }
 
 void
 aurora_sync_stage_resources(struct aurora_device *dev, enum aurora_stage stage)
 {
+   if (dev->pending_clear_count > 0u)
+      aurora_flush_pending_clears_for_stage_locked(dev, stage);
    mesa_shader_stage mst = aurora_stage_to_mesa(stage);
    if (dev->cb_dirty[stage]) {
       for (UINT i = 0; i < AURORA_MAX_CBS; ++i) {
@@ -1407,6 +1436,16 @@ aurora_sync_stage_resources(struct aurora_device *dev, enum aurora_stage stage)
 void
 aurora_sync_draw_state(struct aurora_device *dev)
 {
+   if (dev->pending_clear_count > 0u) {
+      aurora_flush_pending_clears_for_stage_locked(dev, AURORA_STAGE_VS);
+      if (dev->hs)
+         aurora_flush_pending_clears_for_stage_locked(dev, AURORA_STAGE_HS);
+      if (dev->ds)
+         aurora_flush_pending_clears_for_stage_locked(dev, AURORA_STAGE_DS);
+      if (dev->gs)
+         aurora_flush_pending_clears_for_stage_locked(dev, AURORA_STAGE_GS);
+      aurora_flush_pending_clears_for_stage_locked(dev, AURORA_STAGE_PS);
+   }
    aurora_sync_framebuffer(dev);
 
    if (dev->vb_dirty) {
@@ -1541,6 +1580,7 @@ aurora_DrawInstanced(D3D10DDI_HDEVICE hDevice, UINT VertexCountPerInstance,
       .index_bias = 0,
    };
    dev->pctx->draw_vbo(dev->pctx, &info, 0, NULL, &draw, 1);
+   dev->has_unflushed_work = true;
    aurora_unlock(dev);
 }
 
@@ -1593,6 +1633,7 @@ aurora_DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT IndexCountPerInstance
       .index_bias = BaseVertexLocation,
    };
    dev->pctx->draw_vbo(dev->pctx, &info, 0, NULL, &draw, 1);
+   dev->has_unflushed_work = true;
    aurora_unlock(dev);
 }
 
@@ -1633,6 +1674,7 @@ aurora_DrawInstancedIndirect(D3D10DDI_HDEVICE hDevice,
    ind.draw_count = 1;
    struct pipe_draw_start_count_bias draw = {0};
    dev->pctx->draw_vbo(dev->pctx, &info, 0, &ind, &draw, 1);
+   dev->has_unflushed_work = true;
    aurora_unlock(dev);
 }
 
@@ -1665,6 +1707,7 @@ aurora_DrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,
    ind.draw_count = 1;
    struct pipe_draw_start_count_bias draw = {0};
    dev->pctx->draw_vbo(dev->pctx, &info, 0, &ind, &draw, 1);
+   dev->has_unflushed_work = true;
    aurora_unlock(dev);
 }
 
@@ -1688,6 +1731,7 @@ aurora_Dispatch(D3D10DDI_HDEVICE hDevice, UINT ThreadGroupCountX,
    grid.grid[1] = ThreadGroupCountY;
    grid.grid[2] = ThreadGroupCountZ;
    dev->pctx->launch_grid(dev->pctx, &grid);
+   dev->has_unflushed_work = true;
    aurora_unlock(dev);
 }
 
@@ -1711,5 +1755,6 @@ aurora_DispatchIndirect(D3D10DDI_HDEVICE hDevice,
    grid.indirect = arg->prsrc;
    grid.indirect_offset = AlignedByteOffsetForArgs;
    dev->pctx->launch_grid(dev->pctx, &grid);
+   dev->has_unflushed_work = true;
    aurora_unlock(dev);
 }

@@ -1487,7 +1487,7 @@ agx_upload_depth_bias(struct agx_batch *batch,
  */
 
 
-static bool
+bool
 agx_fb_has_colour(const struct pipe_framebuffer_state *fb)
 {
    for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
@@ -1497,6 +1497,19 @@ agx_fb_has_colour(const struct pipe_framebuffer_state *fb)
    return false;
 }
 
+bool
+agx_fb_cbufs_equal(const struct pipe_framebuffer_state *a,
+                   const struct pipe_framebuffer_state *b)
+{
+   if (a->nr_cbufs != b->nr_cbufs)
+      return false;
+   for (unsigned i = 0; i < a->nr_cbufs; ++i) {
+      if (!pipe_surface_equal(&a->cbufs[i], &b->cbufs[i]))
+         return false;
+   }
+   return true;
+}
+
 /* G17G's tile programs move one colour attachment and it renders one layer,
  * so it draws and clears a framebuffer with more colour attachments or layers
  * in passes that each bind part of it and then bind the whole framebuffer
@@ -1504,7 +1517,7 @@ agx_fb_has_colour(const struct pipe_framebuffer_state *fb)
  * Each of those binds ends a Z/S merge, after which the passes and the draws
  * that follow would write colour the application never bound. These are the
  * conditions under which agx_draw_vbo() and agx_clear() take those paths. */
-static bool
+bool
 agx_fb_drawn_in_passes(const struct agx_device *dev,
                        const struct pipe_framebuffer_state *fb)
 {
@@ -1512,19 +1525,29 @@ agx_fb_drawn_in_passes(const struct agx_device *dev,
           (fb->nr_cbufs > 1 || util_framebuffer_get_num_layers(fb) > 1);
 }
 
-/* If the app binds a framebuffer with only a depth/stencil surface, and an
- * active render batch already renders to that same surface with the same
- * size, keep drawing into that batch: the draws are those of the batch's
- * framebuffer with every colour write masked. Each switch otherwise ends the
- * render pass and stores and reloads every attachment. */
+/* Reuse an active {cbufs, zsbuf} render batch when the app binds either:
+ * 1) A colourless {NULL, zsbuf} framebuffer matching the batch's zsbuf: draw
+ *    inside that batch with every colour write masked (zs_merge).
+ * 2) A zsbuf-free {cbufs, NULL} framebuffer matching the batch's cbufs (such
+ *    as 2D overlays or u_blitter color blits): draw inside that batch with
+ *    depth/stencil test and writes disabled (no_zs_merge).
+ * Without merging, each switch ends the render pass ("Multiple writers") and
+ * stores and reloads every attachment. */
 static void
 agx_try_zs_merge(struct agx_context *ctx,
                  const struct pipe_framebuffer_state *state)
 {
    const struct agx_device *dev = agx_device(ctx->base.screen);
 
-   if (!state->zsbuf.texture ||
-       agx_fb_has_colour(state) || state->resolve || state->viewmask)
+   if (state->resolve || state->viewmask)
+      return;
+
+   const bool has_colour = agx_fb_has_colour(state);
+   const bool has_zs = state->zsbuf.texture != NULL;
+   if (has_colour == has_zs)
+      return;
+
+   if (has_colour && agx_fb_drawn_in_passes(dev, state))
       return;
 
    struct agx_batch *best = NULL;
@@ -1533,13 +1556,30 @@ agx_try_zs_merge(struct agx_context *ctx,
          continue;
       struct agx_batch *b = &ctx->batches.slots[idx];
       if (agx_batch_is_compute(b) || !agx_fb_has_colour(&b->key) ||
+          !b->key.zsbuf.texture ||
           agx_fb_drawn_in_passes(dev, &b->key) ||
           b->key.resolve || b->key.viewmask ||
+          b->key.pls_enabled != state->pls_enabled ||
+          b->key.downscale_cbufs != state->downscale_cbufs ||
           b->key.width != state->width || b->key.height != state->height ||
           b->key.samples != state->samples ||
           b->key.layers != state->layers ||
-          !pipe_surface_equal(&b->key.zsbuf, &state->zsbuf))
+          util_framebuffer_get_num_samples(&b->key) !=
+             util_framebuffer_get_num_samples(state) ||
+          util_framebuffer_get_num_layers(&b->key) !=
+             util_framebuffer_get_num_layers(state))
          continue;
+
+      if (has_zs) {
+         if (!pipe_surface_equal(&b->key.zsbuf, &state->zsbuf))
+            continue;
+      } else {
+         if (dev->chip == AGX_CHIP_G18G &&
+             util_framebuffer_get_num_samples(&b->key) > 1)
+            continue;
+         if (!agx_fb_cbufs_equal(&b->key, state))
+            continue;
+      }
       if (!best || b->seqnum > best->seqnum)
          best = b;
    }
@@ -1548,32 +1588,100 @@ agx_try_zs_merge(struct agx_context *ctx,
 
    util_copy_framebuffer_state(&ctx->zs_merge_real, state);
    util_copy_framebuffer_state(&ctx->framebuffer, &best->key);
-   ctx->zs_merge = true;
+   if (has_zs)
+      ctx->zs_merge = true;
+   else
+      ctx->no_zs_merge = true;
 }
 
-/* A merged draw that samples or binds as an image one of the batch's colour
- * targets would read memory the batch has not stored yet: undo the merge so
- * the normal path ends the batch first. */
 static void
-agx_check_zs_merge(struct agx_context *ctx)
+agx_unmerge_zs(struct agx_context *ctx)
 {
-   if (!ctx->zs_merge)
+   util_copy_framebuffer_state(&ctx->framebuffer, &ctx->zs_merge_real);
+   ctx->zs_merge = false;
+   ctx->no_zs_merge = false;
+   ctx->batch = NULL;
+   agx_dirty_all(ctx);
+}
+
+void
+agx_unmerge_zs_if_inactive(struct agx_context *ctx)
+{
+   if (!ctx->zs_merge && !ctx->no_zs_merge)
       return;
 
-   for (unsigned stage = 0; stage < ARRAY_SIZE(ctx->stage); ++stage) {
-      for (unsigned i = 0; i < ctx->stage[stage].texture_count; ++i) {
-         struct agx_sampler_view *tex = ctx->stage[stage].textures[i];
-         if (!tex)
-            continue;
-         for (unsigned cb = 0; cb < ctx->framebuffer.nr_cbufs; ++cb) {
-            if (ctx->framebuffer.cbufs[cb].texture == &tex->rsrc->base)
-               goto unmerge;
+   unsigned idx;
+   BITSET_FOREACH_SET(idx, ctx->batches.active, AGX_MAX_BATCHES) {
+      if (util_framebuffer_state_equal(&ctx->batches.slots[idx].key,
+                                       &ctx->framebuffer))
+         return;
+   }
+
+   agx_unmerge_zs(ctx);
+}
+
+/* A merged draw that samples or binds as an image one of the batch's merged-in
+ * attachments would read memory the batch has not stored yet (and a no_zs_merge
+ * fragment shader exporting depth/stencil would write the merged zsbuf): undo
+ * the merge so the normal path ends the batch first. */
+void
+agx_check_zs_merge(struct agx_context *ctx)
+{
+   agx_unmerge_zs_if_inactive(ctx);
+
+   if (ctx->zs_merge) {
+      for (unsigned stage = 0; stage < ARRAY_SIZE(ctx->stage); ++stage) {
+         for (unsigned i = 0; i < ctx->stage[stage].texture_count; ++i) {
+            struct agx_sampler_view *tex = ctx->stage[stage].textures[i];
+            if (!tex)
+               continue;
+            for (unsigned cb = 0; cb < ctx->framebuffer.nr_cbufs; ++cb) {
+               if (ctx->framebuffer.cbufs[cb].texture == &tex->rsrc->base)
+                  goto unmerge;
+            }
+         }
+         u_foreach_bit64(i, ctx->stage[stage].image_mask) {
+            struct pipe_resource *r = ctx->stage[stage].images[i].resource;
+            for (unsigned cb = 0; cb < ctx->framebuffer.nr_cbufs; ++cb) {
+               if (r && ctx->framebuffer.cbufs[cb].texture == r)
+                  goto unmerge;
+            }
          }
       }
-      u_foreach_bit64(i, ctx->stage[stage].image_mask) {
-         struct pipe_resource *r = ctx->stage[stage].images[i].resource;
-         for (unsigned cb = 0; cb < ctx->framebuffer.nr_cbufs; ++cb) {
-            if (r && ctx->framebuffer.cbufs[cb].texture == r)
+      return;
+   }
+
+   if (ctx->no_zs_merge) {
+      struct agx_uncompiled_shader *fs_so =
+         ctx->stage[MESA_SHADER_FRAGMENT].shader;
+      if (fs_so && fs_so->info.writes_zs)
+         goto unmerge;
+
+      struct pipe_resource *ztex = ctx->framebuffer.zsbuf.texture;
+      struct agx_bo *zbo = ztex ? agx_resource(ztex)->bo : NULL;
+      struct pipe_resource *stex =
+         (ztex && agx_resource(ztex)->separate_stencil)
+            ? &agx_resource(ztex)->separate_stencil->base
+            : NULL;
+      struct agx_bo *sbo = stex ? agx_resource(stex)->bo : NULL;
+      for (unsigned stage = 0; stage < ARRAY_SIZE(ctx->stage); ++stage) {
+         for (unsigned i = 0; i < ctx->stage[stage].texture_count; ++i) {
+            struct agx_sampler_view *tex = ctx->stage[stage].textures[i];
+            if (!tex)
+               continue;
+            struct agx_resource *tr = tex->rsrc;
+            struct pipe_resource *r = &tr->base;
+            if (r == ztex || (stex && r == stex) ||
+                (zbo && tr->bo == zbo) || (sbo && tr->bo == sbo))
+               goto unmerge;
+         }
+         u_foreach_bit64(i, ctx->stage[stage].image_mask) {
+            struct pipe_resource *r = ctx->stage[stage].images[i].resource;
+            if (!r)
+               continue;
+            struct agx_resource *ir = agx_resource(r);
+            if (r == ztex || (stex && r == stex) ||
+                (zbo && ir->bo == zbo) || (sbo && ir->bo == sbo))
                goto unmerge;
          }
       }
@@ -1581,10 +1689,7 @@ agx_check_zs_merge(struct agx_context *ctx)
    return;
 
 unmerge:
-   util_copy_framebuffer_state(&ctx->framebuffer, &ctx->zs_merge_real);
-   ctx->zs_merge = false;
-   ctx->batch = NULL;
-   agx_dirty_all(ctx);
+   agx_unmerge_zs(ctx);
 }
 
 static void
@@ -1599,6 +1704,7 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
    util_copy_framebuffer_state(&ctx->framebuffer, state);
    ctx->g17g_mrt_spills_known = false;
    ctx->zs_merge = false;
+   ctx->no_zs_merge = false;
 
    /* The frontend still reads and resolves the window's multisample colour
     * attachment. G17G/G18G's direct EOT resolve only writes the single-sample
@@ -4019,6 +4125,9 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
       so->info.writes_memory = nir->info.writes_memory;
       so->info.writes_api_sample_mask =
          nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
+      so->info.writes_zs =
+         nir->info.outputs_written & (BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+                                      BITFIELD64_BIT(FRAG_RESULT_STENCIL));
       so->info.inputs_linear_shaded = nir->info.linear_varyings;
       so->info.inputs_read = nir->info.inputs_read;
       so->info.inputs_flat_shaded = nir->info.inputs_read &
@@ -11424,9 +11533,13 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
     * every case that does not ask for depth. Actually testing against an
     * attachment still needs the witnessed D32 depth group.
     */
-   const bool zs_units_idle = !ctx->zs->base.depth_enabled &&
-                              !ctx->zs->base.stencil[0].enabled &&
-                              !ctx->zs->base.stencil[1].enabled;
+   const bool depth_enabled = !ctx->no_zs_merge && ctx->zs->base.depth_enabled;
+   const bool stencil0_enabled =
+      !ctx->no_zs_merge && ctx->zs->base.stencil[0].enabled;
+   const bool stencil1_enabled =
+      !ctx->no_zs_merge && ctx->zs->base.stencil[1].enabled;
+   const bool zs_units_idle = !depth_enabled && !stencil0_enabled &&
+                              !stencil1_enabled;
    /* Which depth formats may be tested against. Two controlled renders on
     * 25G76 answered this (gpu/m5-state-matrix-reference.m modes depth16 and
     * depth32s8, captured 2026-09-14): a 16-bit depth plane moves exactly the
@@ -11447,13 +11560,13 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       zs_format == PIPE_FORMAT_Z32_FLOAT ||
       zs_format == PIPE_FORMAT_Z16_UNORM ||
       zs_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ||
-      (zs_format == PIPE_FORMAT_S8_UINT && !ctx->zs->base.depth_enabled);
+      (zs_format == PIPE_FORMAT_S8_UINT && !depth_enabled);
    /* A render with no attachment at all (GL_FRAMEBUFFER_DEFAULT_WIDTH,
     * observed through occlusion queries or image stores) is the colour-free
     * render without a depth plane: nothing to load or store. */
    const bool depth_attachment_ok =
       zsbuf->texture ? (zs_units_idle || depth_format_ok)
-                     : !ctx->zs->base.depth_enabled;
+                     : !depth_enabled;
    /* A fragment that writes gl_FragDepth is carried by the record encoder's
     * fragment_writes_depth; one that writes stencil moves fields with no
     * witness, and encoding it as though it did not would be silently wrong
@@ -11709,6 +11822,12 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
         vs->uvs.user_size > 8 || cf->nr_bindings > 3));
    const uint32_t counts_32 = batch->linked_varyings.counts_32.opaque[0];
 
+   const struct pipe_stencil_state disabled_stencil = {0};
+   const struct pipe_stencil_state *front_stencil_state =
+      stencil0_enabled ? &ctx->zs->base.stencil[0] : &disabled_stencil;
+   const struct pipe_stencil_state *back_stencil_state =
+      stencil1_enabled ? &ctx->zs->base.stencil[1] : front_stencil_state;
+
    const struct agx_ppp_hal300_graphics_fields graphics_fields = {
       .fragment_program = fragment_program,
       .fragment_reads_depth = cf && cf->reads_z,
@@ -11760,24 +11879,25 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       /* PIPE_FUNC_* and the record share the never..always order. A depth
        * attachment with the test disabled encodes exactly like no
        * attachment at all, which the M5 capture matrix established. */
-      .depth_active = ctx->zs->base.depth_enabled,
-      .depth_compare =
-         ctx->zs->base.depth_enabled ? ctx->zs->base.depth_func : 0,
-      .depth_write =
-         ctx->zs->base.depth_enabled && ctx->zs->base.depth_writemask,
+      .depth_active = depth_enabled,
+      .depth_compare = depth_enabled ? ctx->zs->base.depth_func : 0,
+      .depth_write = depth_enabled && ctx->zs->base.depth_writemask,
       /* As on AGX2, always scissor: the record emitted with the viewport
        * holds the viewport clipped by the scissor, and the hardware does
        * not clip to the viewport otherwise. */
       .scissor_enable = true,
-      .depth_bias_enable = !no_bias && batch->reduced_prim == MESA_PRIM_TRIANGLES,
-      .stencil_active = ctx->zs->base.stencil[0].enabled,
-      .front_stencil = agx_g17p_stencil_word(&ctx->zs->base.stencil[0]),
-      .back_stencil = agx_g17p_stencil_word(ctx->zs->base.stencil[1].enabled
-                                               ? &ctx->zs->base.stencil[1]
-                                               : &ctx->zs->base.stencil[0]),
-      .front_stencil_reference = ctx->stencil_ref.ref_value[0],
+      .depth_bias_enable =
+         !ctx->no_zs_merge && !no_bias &&
+         batch->reduced_prim == MESA_PRIM_TRIANGLES,
+      .stencil_active = stencil0_enabled,
+      .front_stencil = agx_g17p_stencil_word(front_stencil_state),
+      .back_stencil = agx_g17p_stencil_word(back_stencil_state),
+      .front_stencil_reference =
+         stencil0_enabled ? ctx->stencil_ref.ref_value[0] : 0,
       .back_stencil_reference =
-         ctx->stencil_ref.ref_value[ctx->zs->base.stencil[1].enabled ? 1 : 0],
+         stencil0_enabled
+            ? ctx->stencil_ref.ref_value[stencil1_enabled ? 1 : 0]
+            : 0,
    };
    struct agx_ppp_hal300_graphics_core graphics;
    if (!agx_ppp_hal300_graphics_core_pack(dev->chip, &graphics_fields, &graphics))
@@ -11989,7 +12109,9 @@ agx_g17p_emit_bind_state(struct agx_batch *batch, uint8_t *out,
                                             &viewport_count_word))
       return NULL;
 
-   const bool stencil_test = ctx->zs->base.stencil[0].enabled;
+   const bool stencil_test = !ctx->no_zs_merge && ctx->zs->base.stencil[0].enabled;
+   const bool stencil1_enabled =
+      !ctx->no_zs_merge && ctx->zs->base.stencil[1].enabled;
    enum agx_visibility_mode visibility = AGX_VISIBILITY_MODE_NONE;
    uint16_t query_index = 0;
    if (ctx->active_queries && ctx->occlusion_query) {
@@ -12051,13 +12173,14 @@ agx_g17p_emit_bind_state(struct agx_batch *batch, uint8_t *out,
       cfg.polygon_mode = rast->polygon_mode;
    }
    const bool depth_test =
-      batch->key.zsbuf.texture && ctx->zs->base.depth_enabled;
+      !ctx->no_zs_merge && batch->key.zsbuf.texture && ctx->zs->base.depth_enabled;
+   const bool depth_write = depth_test && ctx->zs->base.depth_writemask;
    if (!agx_ppp_hal200_depth_face_pack(
-          dev->chip, depth_test, ctx->zs->base.depth_writemask,
+          dev->chip, depth_test, depth_write,
           ctx->zs->base.depth_func, front_face.opaque[0],
           &front_face.opaque[0]) ||
        !agx_ppp_hal200_depth_face_pack(
-          dev->chip, depth_test, ctx->zs->base.depth_writemask,
+          dev->chip, depth_test, depth_write,
           ctx->zs->base.depth_func, back_face.opaque[0],
           &back_face.opaque[0]))
       return NULL;
@@ -12091,13 +12214,16 @@ agx_g17p_emit_bind_state(struct agx_batch *batch, uint8_t *out,
       .words = {output_select, 0, viewport_count_word, output_size,
                 AGX_PPP_HAL200_PRIMARY_FACE_HEADER, fragment_control},
    };
+   const struct pipe_stencil_state disabled_stencil = {0};
+   const struct pipe_stencil_state *front_stencil_state =
+      stencil_test ? &ctx->zs->base.stencil[0] : &disabled_stencil;
+   const struct pipe_stencil_state *back_stencil_state =
+      stencil1_enabled ? &ctx->zs->base.stencil[1] : front_stencil_state;
    const struct agx_ppp_hal200_graphics_fields primary_fields = {
       .words = {fragment_control, front_face.opaque[0],
-                agx_g17p_stencil_word(&ctx->zs->base.stencil[0]),
+                agx_g17p_stencil_word(front_stencil_state),
                 back_face.opaque[0],
-                agx_g17p_stencil_word(ctx->zs->base.stencil[1].enabled
-                                        ? &ctx->zs->base.stencil[1]
-                                        : &ctx->zs->base.stencil[0]),
+                agx_g17p_stencil_word(back_stencil_state),
                 occlusion_query},
    };
    const struct agx_ppp_hal200_graphics_fields secondary_fields = {
@@ -12735,9 +12861,13 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
     * every case that does not ask for depth. Actually testing against an
     * attachment still needs the witnessed D32 depth group.
     */
-   const bool zs_units_idle = !ctx->zs->base.depth_enabled &&
-                              !ctx->zs->base.stencil[0].enabled &&
-                              !ctx->zs->base.stencil[1].enabled;
+   const bool depth_enabled = !ctx->no_zs_merge && ctx->zs->base.depth_enabled;
+   const bool stencil0_enabled =
+      !ctx->no_zs_merge && ctx->zs->base.stencil[0].enabled;
+   const bool stencil1_enabled =
+      !ctx->no_zs_merge && ctx->zs->base.stencil[1].enabled;
+   const bool zs_units_idle = !depth_enabled && !stencil0_enabled &&
+                              !stencil1_enabled;
    /* Which depth formats may be tested against. Two controlled renders on
     * 25G76 answered this (gpu/m5-state-matrix-reference.m modes depth16 and
     * depth32s8, captured 2026-09-14): a 16-bit depth plane moves exactly the
@@ -12760,7 +12890,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       zs_format == PIPE_FORMAT_Z16_UNORM ||
       zs_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ||
       (dev->chip == AGX_CHIP_G18G && zs_format == PIPE_FORMAT_S8_UINT &&
-       !ctx->zs->base.depth_enabled);
+       !depth_enabled);
    /* An attachmentless framebuffer still rasterizes fragment image stores.
     * Reuse the colour-free tile programs and inactive ZLS state; neither
     * requires a backing attachment. Native1061's1x/2x/4x visibility renders
@@ -12776,7 +12906,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       attachmentless ||
       ((batch->key.nr_cbufs || zsbuf->texture) &&
        (zsbuf->texture ? (zs_units_idle || depth_format_ok)
-                      : !ctx->zs->base.depth_enabled));
+                      : !depth_enabled));
    /* A fragment that writes gl_FragDepth is carried by the record encoder's
     * fragment_writes_depth; one that writes stencil moves fields with no
     * witness, and encoding it as though it did not would be silently wrong
@@ -12847,7 +12977,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
          (batch->tilebuffer_layout.nr_samples == 1 ||
           agx_g18_msaa_memory_shader(ctx, batch)) &&
          !ctx->fs->b.info.early_fragment_tests &&
-         !(ctx->zs->base.depth_enabled &&
+         !(depth_enabled &&
            ctx->zs->base.depth_func == PIPE_FUNC_NEVER);
       const bool g18_early_memory =
          dev->chip == AGX_CHIP_G18G &&
@@ -12910,8 +13040,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
    M5_DRAW_OUTSIDE(!rast->base.depth_clip_near || !rast->base.depth_clip_far,
                    "depth clip disabled");
    M5_DRAW_OUTSIDE(dev->chip != AGX_CHIP_G18G &&
-                      (ctx->zs->base.stencil[0].enabled ||
-                       ctx->zs->base.stencil[1].enabled),
+                      (stencil0_enabled || stencil1_enabled),
                    "stencil test");
    M5_DRAW_OUTSIDE(dev->chip != AGX_CHIP_G18G &&
                       ctx->active_queries && ctx->occlusion_query,
@@ -13037,12 +13166,19 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       query_index = agx_get_oq_index(batch, ctx->occlusion_query);
    }
 
+   const struct pipe_stencil_state disabled_stencil = {0};
+   const struct pipe_stencil_state *front_stencil_state =
+      stencil0_enabled ? &ctx->zs->base.stencil[0] : &disabled_stencil;
+   const struct pipe_stencil_state *back_stencil_state =
+      stencil1_enabled ? &ctx->zs->base.stencil[1] : front_stencil_state;
+
    const struct agx_ppp_hal300_graphics_fields graphics_fields = {
       .fragment_program = fragment_program,
       .occlusion_query_mode = visibility,
       .occlusion_query_index = query_index,
       .scissor_enable = dev->chip == AGX_CHIP_G18G,
-      .depth_bias_enable = dev->chip == AGX_CHIP_G18G && rast->depth_bias &&
+      .depth_bias_enable = !ctx->no_zs_merge && dev->chip == AGX_CHIP_G18G &&
+         rast->depth_bias &&
          batch->reduced_prim == MESA_PRIM_TRIANGLES &&
          (rast->base.offset_units != 0.0f || rast->base.offset_scale != 0.0f),
       .no_color_attachment = batch->key.nr_cbufs == 0,
@@ -13094,21 +13230,18 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       /* PIPE_FUNC_* and the record share the never..always order. A depth
        * attachment with the test disabled encodes exactly like no
        * attachment at all, which the M5 capture matrix established. */
-      .depth_active = ctx->zs->base.depth_enabled,
-      .depth_compare =
-         ctx->zs->base.depth_enabled ? ctx->zs->base.depth_func : 0,
-      .depth_write =
-         ctx->zs->base.depth_enabled && ctx->zs->base.depth_writemask,
-      .stencil_active = ctx->zs->base.stencil[0].enabled,
-      .front_stencil_reference = ctx->zs->base.stencil[0].enabled
-                                   ? ctx->stencil_ref.ref_value[0] : 0,
-      .back_stencil_reference = ctx->zs->base.stencil[0].enabled
-         ? ctx->stencil_ref.ref_value[ctx->zs->base.stencil[1].enabled ? 1 : 0]
-         : 0,
-      .front_stencil = agx_g17p_stencil_word(&ctx->zs->base.stencil[0]),
-      .back_stencil = agx_g17p_stencil_word(ctx->zs->base.stencil[1].enabled
-                                             ? &ctx->zs->base.stencil[1]
-                                             : &ctx->zs->base.stencil[0]),
+      .depth_active = depth_enabled,
+      .depth_compare = depth_enabled ? ctx->zs->base.depth_func : 0,
+      .depth_write = depth_enabled && ctx->zs->base.depth_writemask,
+      .stencil_active = stencil0_enabled,
+      .front_stencil_reference =
+         stencil0_enabled ? ctx->stencil_ref.ref_value[0] : 0,
+      .back_stencil_reference =
+         stencil0_enabled
+            ? ctx->stencil_ref.ref_value[stencil1_enabled ? 1 : 0]
+            : 0,
+      .front_stencil = agx_g17p_stencil_word(front_stencil_state),
+      .back_stencil = agx_g17p_stencil_word(back_stencil_state),
       .rasterizer_discard = rast->base.rasterizer_discard,
       .general_varyings = general_varyings,
       .varying_counts_32 = batch->linked_varyings.counts_32.opaque[0],
@@ -13360,6 +13493,18 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
       agx_pool_alloc_aligned(&batch->pool, size, AGX_PPP_HEADER_ALIGN);
    struct agx_ppp_update ppp = agx_new_ppp_update(T, size, &dirty);
 
+   const bool no_zs = ctx->no_zs_merge;
+   struct agx_fragment_face_packed face_depth = ctx->zs->depth;
+   struct agx_fragment_stencil_packed disabled_stencil;
+   if (no_zs) {
+      agx_pack(&face_depth, FRAGMENT_FACE, cfg) {
+         cfg.depth_function = AGX_ZS_FUNC_ALWAYS;
+         cfg.disable_depth_write = true;
+      }
+      struct pipe_stencil_state st_off = {0};
+      agx_pack_stencil(&disabled_stencil, st_off);
+   }
+
    if (dirty.fragment_control) {
       agx_ppp_push(&ppp, FRAGMENT_CONTROL, cfg) {
          if (ctx->active_queries && ctx->occlusion_query) {
@@ -13369,10 +13514,10 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
                cfg.visibility_mode = AGX_VISIBILITY_MODE_BOOLEAN;
          }
 
-         cfg.stencil_test_enable = ctx->zs->base.stencil[0].enabled;
-         cfg.two_sided_stencil = ctx->zs->base.stencil[1].enabled;
+         cfg.stencil_test_enable = !no_zs && ctx->zs->base.stencil[0].enabled;
+         cfg.two_sided_stencil = !no_zs && ctx->zs->base.stencil[1].enabled;
          cfg.depth_bias_enable =
-            rast->depth_bias && object_type == AGX_OBJECT_TYPE_TRIANGLE;
+            !no_zs && rast->depth_bias && object_type == AGX_OBJECT_TYPE_TRIANGLE;
 
          /* Always enable scissoring so we may scissor to the viewport (TODO:
           * optimize this out if the viewport is the default and the app does
@@ -13397,8 +13542,8 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
    }
 
    if (dirty.fragment_front_face) {
-      agx_ppp_push_merged(&ppp, FRAGMENT_FACE, cfg, ctx->zs->depth) {
-         cfg.stencil_reference = ctx->stencil_ref.ref_value[0];
+      agx_ppp_push_merged(&ppp, FRAGMENT_FACE, cfg, face_depth) {
+         cfg.stencil_reference = no_zs ? 0 : ctx->stencil_ref.ref_value[0];
          cfg.line_width = rast->line_width;
          cfg.polygon_mode = rast->polygon_mode;
       }
@@ -13408,14 +13553,17 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
       agx_ppp_fragment_face_2(&ppp, object_type, &ctx->fs->b.info);
 
    if (dirty.fragment_front_stencil) {
-      agx_ppp_push_packed(&ppp, ctx->zs->front_stencil.opaque,
+      agx_ppp_push_packed(&ppp,
+                          no_zs ? disabled_stencil.opaque
+                                : ctx->zs->front_stencil.opaque,
                           FRAGMENT_STENCIL);
    }
 
    if (dirty.fragment_back_face) {
-      agx_ppp_push_merged(&ppp, FRAGMENT_FACE, cfg, ctx->zs->depth) {
-         bool twosided = ctx->zs->base.stencil[1].enabled;
-         cfg.stencil_reference = ctx->stencil_ref.ref_value[twosided ? 1 : 0];
+      agx_ppp_push_merged(&ppp, FRAGMENT_FACE, cfg, face_depth) {
+         bool twosided = !no_zs && ctx->zs->base.stencil[1].enabled;
+         cfg.stencil_reference =
+            no_zs ? 0 : ctx->stencil_ref.ref_value[twosided ? 1 : 0];
          cfg.line_width = rast->line_width;
          cfg.polygon_mode = rast->polygon_mode;
       }
@@ -13424,8 +13572,12 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
    if (dirty.fragment_back_face_2)
       agx_ppp_fragment_face_2(&ppp, object_type, &ctx->fs->b.info);
 
-   if (dirty.fragment_back_stencil)
-      agx_ppp_push_packed(&ppp, ctx->zs->back_stencil.opaque, FRAGMENT_STENCIL);
+   if (dirty.fragment_back_stencil) {
+      agx_ppp_push_packed(&ppp,
+                          no_zs ? disabled_stencil.opaque
+                                : ctx->zs->back_stencil.opaque,
+                          FRAGMENT_STENCIL);
+   }
 
    assert(dirty.varying_counts_32 == dirty.varying_counts_16);
    assert(dirty.varying_counts_32 == dirty.output_select);
@@ -15511,6 +15663,16 @@ agx_multidraw_emit_body(struct agx_context *ctx, struct agx_batch *batch,
           "Failed to reserve sufficient space in encoder");
 
    batch->draws++;
+   if (!ctx->no_zs_merge &&
+       (ctx->zs->base.depth_enabled ||
+        ctx->zs->base.stencil[0].enabled ||
+        ctx->zs->base.stencil[1].enabled ||
+        (!agx_chip_g17_m5(dev->chip) && !agx_native_graphics(dev) &&
+         dev->chip != AGX_CHIP_G18G && ctx->zs->base.depth_writemask) ||
+        (ctx->fs && (ctx->fs->epilog_key.write_z ||
+                     ctx->fs->epilog_key.write_s)))) {
+      batch->any_draws_used_zs = true;
+   }
    agx_batch_note_draw_y_bounds(batch);
 
    if (unlikely(dev->debug & AGX_DBG_PERF))
@@ -15886,8 +16048,10 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
        ctx->batch->g17g_prims + prims >
           (g17g_small || ctx->batch->g17g_small_budget
               ? AGX_G17G_RENDER_PRIMS
-              : AGX_G17G_RENDER_PRIMS_PLAIN))
+              : AGX_G17G_RENDER_PRIMS_PLAIN)) {
       agx_flush_batch_for_reason(ctx, ctx->batch, "G17G primitive budget");
+      agx_unmerge_zs_if_inactive(ctx);
+   }
 
    struct agx_batch *batch = agx_get_batch(ctx);
    batch->g17g_prims += prims;
@@ -16233,9 +16397,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    }
 
    if (ctx->dirty & AGX_DIRTY_ZS) {
-      batch->load |= ctx->zs->load;
-      batch->draw |= ctx->zs->store;
-      batch->resolve |= ctx->zs->store;
+      if (!ctx->no_zs_merge && batch->key.zsbuf.texture) {
+         batch->load |= ctx->zs->load;
+         batch->draw |= ctx->zs->store;
+         batch->resolve |= ctx->zs->store;
+      }
    }
 
    /* When we approach the end of a command buffer, cycle it out for a new one.
@@ -16370,6 +16536,16 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    assert(batch == agx_get_batch(ctx) && "batch should not change under us");
 
    batch->draws++;
+   if (!ctx->no_zs_merge &&
+       (ctx->zs->base.depth_enabled ||
+        ctx->zs->base.stencil[0].enabled ||
+        ctx->zs->base.stencil[1].enabled ||
+        (!agx_chip_g17_m5(dev->chip) && !agx_native_graphics(dev) &&
+         dev->chip != AGX_CHIP_G18G && ctx->zs->base.depth_writemask) ||
+        (ctx->fs && (ctx->fs->epilog_key.write_z ||
+                     ctx->fs->epilog_key.write_s)))) {
+      batch->any_draws_used_zs = true;
+   }
    agx_batch_note_draw_y_bounds(batch);
    if (ctx->stage[MESA_SHADER_FRAGMENT].shader)
       batch->last_fs_source = ctx->stage[MESA_SHADER_FRAGMENT].shader->source_hash;

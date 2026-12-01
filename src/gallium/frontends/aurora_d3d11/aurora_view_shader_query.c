@@ -715,9 +715,249 @@ surfaces_match(const struct pipe_surface *a, const struct pipe_surface *b)
           a->last_layer == b->last_layer;
 }
 
+static bool
+aurora_res_is_bound_in_fb_locked(const struct aurora_device *dev,
+                                 const struct aurora_resource *res)
+{
+   if (!dev || !res)
+      return false;
+   for (UINT i = 0; i < dev->num_rtvs; ++i) {
+      if (dev->rtvs[i] && dev->rtvs[i]->res == res)
+         return true;
+   }
+   if (dev->dsv && dev->dsv->res == res)
+      return true;
+   return false;
+}
+
 static void
-clear_rtv_full_locked(struct aurora_device *dev, const struct pipe_surface *surf,
-                      const union pipe_color_union *color)
+remove_pending_clear_slot_locked(struct aurora_device *dev, UINT idx)
+{
+   if (!dev || idx >= AURORA_MAX_PENDING_CLEARS || !dev->pending_clears[idx].active)
+      return;
+   dev->pending_clears[idx].active = false;
+   dev->pending_clears[idx].res = NULL;
+   dev->pending_clears[idx].surf.texture = NULL;
+   if (dev->pending_clear_count > 0u)
+      dev->pending_clear_count--;
+}
+
+static void
+emit_pending_clear_standalone_locked(struct aurora_device *dev,
+                                     const struct aurora_pending_clear *pc)
+{
+   if (!dev || !dev->pctx || !pc || !pc->res || !pc->res->prsrc)
+      return;
+   struct pipe_surface surf = pc->surf;
+   surf.texture = pc->res->prsrc;
+   struct pipe_framebuffer_state fb;
+   memset(&fb, 0, sizeof(fb));
+   fb.width = u_minify(surf.texture->width0, surf.level);
+   fb.height = u_minify(surf.texture->height0, surf.level);
+   if (pc->is_dsv) {
+      union pipe_color_union zero;
+      memset(&zero, 0, sizeof(zero));
+      fb.nr_cbufs = 0;
+      fb.zsbuf = surf;
+      dev->pctx->set_framebuffer_state(dev->pctx, &fb);
+      dev->pctx->clear(dev->pctx, pc->clear_flags, 0u, 0xffu, NULL, &zero,
+                       pc->depth, pc->stencil);
+   } else {
+      fb.nr_cbufs = 1;
+      fb.cbufs[0] = surf;
+      dev->pctx->set_framebuffer_state(dev->pctx, &fb);
+      dev->pctx->clear(dev->pctx, PIPE_CLEAR_COLOR0, 0xfu, 0u, NULL,
+                       &pc->color, 0.0, 0u);
+   }
+   dev->fb_dirty = true;
+   dev->has_unflushed_work = true;
+}
+
+void
+aurora_flush_all_pending_clears_locked(struct aurora_device *dev)
+{
+   if (!dev || dev->pending_clear_count == 0u)
+      return;
+   struct aurora_pending_clear local[AURORA_MAX_PENDING_CLEARS];
+   UINT count = 0u;
+   for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
+      if (dev->pending_clears[i].active) {
+         local[count++] = dev->pending_clears[i];
+         remove_pending_clear_slot_locked(dev, i);
+      }
+   }
+   for (UINT i = 0; i < count; ++i)
+      emit_pending_clear_standalone_locked(dev, &local[i]);
+}
+
+void
+aurora_flush_pending_clears_for_res_locked(struct aurora_device *dev,
+                                           struct aurora_resource *res)
+{
+   if (!dev || !res || dev->pending_clear_count == 0u)
+      return;
+   struct aurora_pending_clear local[AURORA_MAX_PENDING_CLEARS];
+   UINT count = 0u;
+   for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
+      if (dev->pending_clears[i].active && dev->pending_clears[i].res == res) {
+         local[count++] = dev->pending_clears[i];
+         remove_pending_clear_slot_locked(dev, i);
+      }
+   }
+   for (UINT i = 0; i < count; ++i)
+      emit_pending_clear_standalone_locked(dev, &local[i]);
+}
+
+void
+aurora_cancel_pending_clears_for_res_locked(struct aurora_device *dev,
+                                            struct aurora_resource *res)
+{
+   if (!dev || !res || dev->pending_clear_count == 0u)
+      return;
+   for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
+      if (dev->pending_clears[i].active && dev->pending_clears[i].res == res)
+         remove_pending_clear_slot_locked(dev, i);
+   }
+}
+
+static void
+cancel_pending_clear_for_surf_locked(struct aurora_device *dev,
+                                     const struct pipe_surface *surf,
+                                     bool is_dsv, unsigned clear_flags)
+{
+   if (!dev || !surf || dev->pending_clear_count == 0u)
+      return;
+   for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
+      struct aurora_pending_clear *pc = &dev->pending_clears[i];
+      if (!pc->active || pc->is_dsv != is_dsv || !pc->res || !pc->res->prsrc)
+         continue;
+      struct pipe_surface ps = pc->surf;
+      ps.texture = pc->res->prsrc;
+      if (!surfaces_match(&ps, surf))
+         continue;
+      if (!is_dsv) {
+         remove_pending_clear_slot_locked(dev, i);
+      } else {
+         pc->clear_flags &= ~clear_flags;
+         if (!pc->clear_flags)
+            remove_pending_clear_slot_locked(dev, i);
+      }
+   }
+}
+
+static bool
+pending_clear_can_fold_into_fb(const struct aurora_pending_clear *pc,
+                               const struct pipe_framebuffer_state *fb)
+{
+   if (!pc || !pc->active || !pc->res || !pc->res->prsrc || !fb)
+      return false;
+   struct pipe_surface ps = pc->surf;
+   ps.texture = pc->res->prsrc;
+   UINT sw = u_minify(ps.texture->width0, ps.level);
+   UINT sh = u_minify(ps.texture->height0, ps.level);
+   if (fb->width != sw || fb->height != sh)
+      return false;
+   if (pc->is_dsv) {
+      return fb->zsbuf.texture != NULL && surfaces_match(&fb->zsbuf, &ps);
+   }
+   for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
+      if (fb->cbufs[i].texture && surfaces_match(&fb->cbufs[i], &ps))
+         return true;
+   }
+   return false;
+}
+
+void
+aurora_flush_mismatched_pending_clears_for_fb_locked(
+   struct aurora_device *dev, const struct pipe_framebuffer_state *fb)
+{
+   if (!dev || !fb || dev->pending_clear_count == 0u)
+      return;
+   struct aurora_pending_clear local[AURORA_MAX_PENDING_CLEARS];
+   UINT count = 0u;
+   for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
+      struct aurora_pending_clear *pc = &dev->pending_clears[i];
+      if (!pc->active)
+         continue;
+      struct pipe_resource *tex = pc->res ? pc->res->prsrc : NULL;
+      if (!tex) {
+         remove_pending_clear_slot_locked(dev, i);
+         continue;
+      }
+      bool tex_in_fb = (fb->zsbuf.texture == tex);
+      for (unsigned cb = 0; !tex_in_fb && cb < fb->nr_cbufs; ++cb) {
+         if (fb->cbufs[cb].texture == tex)
+            tex_in_fb = true;
+      }
+      if (tex_in_fb && !pending_clear_can_fold_into_fb(pc, fb)) {
+         local[count++] = *pc;
+         remove_pending_clear_slot_locked(dev, i);
+      }
+   }
+   for (UINT i = 0; i < count; ++i)
+      emit_pending_clear_standalone_locked(dev, &local[i]);
+}
+
+void
+aurora_apply_pending_clears_for_fb_locked(
+   struct aurora_device *dev, const struct pipe_framebuffer_state *fb)
+{
+   if (!dev || !dev->pctx || !fb || dev->pending_clear_count == 0u)
+      return;
+
+   for (unsigned cb = 0; cb < fb->nr_cbufs; ++cb) {
+      if (!fb->cbufs[cb].texture)
+         continue;
+      UINT sw = u_minify(fb->cbufs[cb].texture->width0, fb->cbufs[cb].level);
+      UINT sh = u_minify(fb->cbufs[cb].texture->height0, fb->cbufs[cb].level);
+      if (fb->width != sw || fb->height != sh)
+         continue;
+      for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
+         struct aurora_pending_clear *pc = &dev->pending_clears[i];
+         if (!pc->active || pc->is_dsv || !pc->res || !pc->res->prsrc)
+            continue;
+         struct pipe_surface ps = pc->surf;
+         ps.texture = pc->res->prsrc;
+         if (!surfaces_match(&fb->cbufs[cb], &ps))
+            continue;
+         struct aurora_pending_clear copy = *pc;
+         remove_pending_clear_slot_locked(dev, i);
+         dev->pctx->clear(dev->pctx, PIPE_CLEAR_COLOR0 << cb, 0xfu, 0u, NULL,
+                          &copy.color, 0.0, 0u);
+         dev->has_unflushed_work = true;
+         break;
+      }
+   }
+
+   if (fb->zsbuf.texture) {
+      UINT sw = u_minify(fb->zsbuf.texture->width0, fb->zsbuf.level);
+      UINT sh = u_minify(fb->zsbuf.texture->height0, fb->zsbuf.level);
+      if (fb->width == sw && fb->height == sh) {
+         for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
+            struct aurora_pending_clear *pc = &dev->pending_clears[i];
+            if (!pc->active || !pc->is_dsv || !pc->res || !pc->res->prsrc)
+               continue;
+            struct pipe_surface ps = pc->surf;
+            ps.texture = pc->res->prsrc;
+            if (!surfaces_match(&fb->zsbuf, &ps))
+               continue;
+            struct aurora_pending_clear copy = *pc;
+            remove_pending_clear_slot_locked(dev, i);
+            union pipe_color_union zero;
+            memset(&zero, 0, sizeof(zero));
+            dev->pctx->clear(dev->pctx, copy.clear_flags, 0u, 0xffu, NULL,
+                             &zero, copy.depth, copy.stencil);
+            dev->has_unflushed_work = true;
+            break;
+         }
+      }
+   }
+}
+
+static void
+clear_rtv_full_locked(struct aurora_device *dev, struct aurora_resource *res,
+                      const struct pipe_surface *surf,
+                      const union pipe_color_union *color, bool allow_defer)
 {
    /* Fast path: if this RTV is already bound in the current framebuffer, sync
     * FB and clear that exact color attachment without breaking the batch! */
@@ -725,12 +965,60 @@ clear_rtv_full_locked(struct aurora_device *dev, const struct pipe_surface *surf
       struct pipe_surface bound;
       if (dev->rtvs[i] && aurora_rtv_fill_surface(dev->rtvs[i], &bound) &&
           surfaces_match(&bound, surf)) {
+         cancel_pending_clear_for_surf_locked(dev, surf, false, 0u);
          aurora_sync_framebuffer(dev);
          dev->pctx->clear(dev->pctx, PIPE_CLEAR_COLOR0 << i, 0xfu, 0u,
                           NULL, color, 0.0, 0u);
+         dev->has_unflushed_work = true;
          return;
       }
    }
+
+   /* Unbound RTV with no active writer: defer until OMSetRenderTargets binds
+    * it (or any hazard/flush occurs) so ClearRTV + ClearDSV + Draw fold into
+    * one tile render pass with zero "Multiple writers" split. */
+   if (allow_defer && res && res->dim != D3D10DDIRESOURCE_BUFFER &&
+       !dev->predication_active &&
+       !aurora_res_is_bound_in_fb_locked(dev, res) &&
+       !agx_resource_has_active_writer(dev->pctx, surf->texture)) {
+      for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
+         struct aurora_pending_clear *pc = &dev->pending_clears[i];
+         if (pc->active && !pc->is_dsv && pc->res == res) {
+            struct pipe_surface ps = pc->surf;
+            ps.texture = res->prsrc;
+            if (surfaces_match(&ps, surf)) {
+               pc->color = *color;
+               dev->has_unflushed_work = true;
+               return;
+            }
+         }
+      }
+      /* Flush any other pending clear on a different view of the same res. */
+      aurora_flush_pending_clears_for_res_locked(dev, res);
+      if (dev->pending_clear_count >= AURORA_MAX_PENDING_CLEARS) {
+         struct aurora_pending_clear evict = dev->pending_clears[0];
+         remove_pending_clear_slot_locked(dev, 0u);
+         emit_pending_clear_standalone_locked(dev, &evict);
+      }
+      for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
+         if (!dev->pending_clears[i].active) {
+            struct aurora_pending_clear *pc = &dev->pending_clears[i];
+            memset(pc, 0, sizeof(*pc));
+            pc->active = true;
+            pc->is_dsv = false;
+            pc->res = res;
+            pc->surf = *surf;
+            pc->color = *color;
+            dev->pending_clear_count++;
+            dev->has_unflushed_work = true;
+            return;
+         }
+      }
+   }
+
+   cancel_pending_clear_for_surf_locked(dev, surf, false, 0u);
+   if (res)
+      aurora_flush_pending_clears_for_res_locked(dev, res);
 
    /* Unbound RTV: temporarily bind a 1-target framebuffer and fast-clear. */
    struct pipe_framebuffer_state fb;
@@ -742,11 +1030,14 @@ clear_rtv_full_locked(struct aurora_device *dev, const struct pipe_surface *surf
    dev->pctx->set_framebuffer_state(dev->pctx, &fb);
    dev->pctx->clear(dev->pctx, PIPE_CLEAR_COLOR0, 0xfu, 0u, NULL, color, 0.0, 0u);
    dev->fb_dirty = true;
+   dev->has_unflushed_work = true;
 }
 
 static void
-clear_dsv_full_locked(struct aurora_device *dev, const struct pipe_surface *surf,
-                      unsigned clear_flags, double depth, unsigned stencil)
+clear_dsv_full_locked(struct aurora_device *dev, struct aurora_resource *res,
+                      const struct pipe_surface *surf,
+                      unsigned clear_flags, double depth, unsigned stencil,
+                      bool allow_defer)
 {
    union pipe_color_union zero;
    memset(&zero, 0, sizeof(zero));
@@ -754,11 +1045,61 @@ clear_dsv_full_locked(struct aurora_device *dev, const struct pipe_surface *surf
    struct pipe_surface bound;
    if (dev->dsv && aurora_dsv_fill_surface(dev->dsv, &bound) &&
        surfaces_match(&bound, surf)) {
+      cancel_pending_clear_for_surf_locked(dev, surf, true, clear_flags);
       aurora_sync_framebuffer(dev);
       dev->pctx->clear(dev->pctx, clear_flags, 0u, 0xffu, NULL, &zero,
                        depth, stencil);
+      dev->has_unflushed_work = true;
       return;
    }
+
+   if (allow_defer && res && res->dim != D3D10DDIRESOURCE_BUFFER &&
+       !dev->predication_active &&
+       !aurora_res_is_bound_in_fb_locked(dev, res) &&
+       !agx_resource_has_active_writer(dev->pctx, surf->texture)) {
+      for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
+         struct aurora_pending_clear *pc = &dev->pending_clears[i];
+         if (pc->active && pc->is_dsv && pc->res == res) {
+            struct pipe_surface ps = pc->surf;
+            ps.texture = res->prsrc;
+            if (surfaces_match(&ps, surf)) {
+               if (clear_flags & PIPE_CLEAR_DEPTH)
+                  pc->depth = depth;
+               if (clear_flags & PIPE_CLEAR_STENCIL)
+                  pc->stencil = stencil;
+               pc->clear_flags |= clear_flags;
+               dev->has_unflushed_work = true;
+               return;
+            }
+         }
+      }
+      aurora_flush_pending_clears_for_res_locked(dev, res);
+      if (dev->pending_clear_count >= AURORA_MAX_PENDING_CLEARS) {
+         struct aurora_pending_clear evict = dev->pending_clears[0];
+         remove_pending_clear_slot_locked(dev, 0u);
+         emit_pending_clear_standalone_locked(dev, &evict);
+      }
+      for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
+         if (!dev->pending_clears[i].active) {
+            struct aurora_pending_clear *pc = &dev->pending_clears[i];
+            memset(pc, 0, sizeof(*pc));
+            pc->active = true;
+            pc->is_dsv = true;
+            pc->res = res;
+            pc->surf = *surf;
+            pc->clear_flags = clear_flags;
+            pc->depth = depth;
+            pc->stencil = stencil;
+            dev->pending_clear_count++;
+            dev->has_unflushed_work = true;
+            return;
+         }
+      }
+   }
+
+   cancel_pending_clear_for_surf_locked(dev, surf, true, clear_flags);
+   if (res)
+      aurora_flush_pending_clears_for_res_locked(dev, res);
 
    struct pipe_framebuffer_state fb;
    memset(&fb, 0, sizeof(fb));
@@ -770,6 +1111,7 @@ clear_dsv_full_locked(struct aurora_device *dev, const struct pipe_surface *surf
    dev->pctx->clear(dev->pctx, clear_flags, 0u, 0xffu, NULL, &zero,
                     depth, stencil);
    dev->fb_dirty = true;
+   dev->has_unflushed_work = true;
 }
 
 static bool
@@ -861,10 +1203,13 @@ ensure_clear_pipeline_locked(struct aurora_device *dev)
 }
 
 static void
-clear_rtv_rects_locked(struct aurora_device *dev, const struct pipe_surface *surf,
+clear_rtv_rects_locked(struct aurora_device *dev, struct aurora_resource *res,
+                       const struct pipe_surface *surf,
                        const FLOAT Color[4], const D3D10_DDI_RECT *pRects,
                        UINT NumRects)
 {
+   if (res)
+      aurora_flush_pending_clears_for_res_locked(dev, res);
    if (!ensure_clear_pipeline_locked(dev))
       return;
 
@@ -963,6 +1308,7 @@ clear_rtv_rects_locked(struct aurora_device *dev, const struct pipe_surface *sur
       };
       dev->pctx->set_scissor_states(dev->pctx, 0, 1, &sc);
       dev->pctx->draw_vbo(dev->pctx, &info, 0, NULL, &draw, 1);
+      dev->has_unflushed_work = true;
    }
 
    /* Restore caller's pipeline state. */
@@ -1014,7 +1360,7 @@ aurora_ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,
       } else {
          memcpy(c.f, Color, sizeof(float) * 4u);
       }
-      clear_rtv_full_locked(dev, &surf, &c);
+      clear_rtv_full_locked(dev, rtv->res, &surf, &c, true);
    }
    aurora_unlock(dev);
 }
@@ -1040,7 +1386,8 @@ aurora_ClearDepthStencilView(D3D10DDI_HDEVICE hDevice,
    aurora_lock(dev);
    struct pipe_surface surf;
    if (aurora_dsv_fill_surface(dsv, &surf)) {
-      clear_dsv_full_locked(dev, &surf, clear_flags, (double)Depth, Stencil);
+      clear_dsv_full_locked(dev, dsv->res, &surf, clear_flags, (double)Depth,
+                            Stencil, true);
    }
    aurora_unlock(dev);
 }
@@ -1078,16 +1425,17 @@ aurora_ClearView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE ViewType,
          if (full) {
             union pipe_color_union c;
             memcpy(c.f, clr, sizeof(float) * 4u);
-            clear_rtv_full_locked(dev, &surf, &c);
+            clear_rtv_full_locked(dev, rtv->res, &surf, &c, true);
          } else {
-            clear_rtv_rects_locked(dev, &surf, clr, pRects, NumRects);
+            clear_rtv_rects_locked(dev, rtv->res, &surf, clr, pRects, NumRects);
          }
       }
    } else if (ViewType == D3D10DDI_HT_DEPTHSTENCILVIEW) {
       struct aurora_dsv *dsv = (struct aurora_dsv *)hView;
       struct pipe_surface surf;
       if (aurora_dsv_fill_surface(dsv, &surf)) {
-         clear_dsv_full_locked(dev, &surf, PIPE_CLEAR_DEPTH, (double)Color[0], 0u);
+         clear_dsv_full_locked(dev, dsv->res, &surf, PIPE_CLEAR_DEPTH,
+                               (double)Color[0], 0u, true);
       }
    }
    aurora_unlock(dev);
@@ -1104,11 +1452,13 @@ aurora_ClearUAVUint(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUAV
 
    aurora_lock(dev);
    if (uav->is_buffer) {
+      aurora_flush_pending_clears_for_res_locked(dev, uav->res);
       UINT off = uav->is_raw_or_struct ? uav->buf_offset : uav->img_templ.u.buf.offset;
       UINT sz = uav->is_raw_or_struct ? uav->buf_size : uav->img_templ.u.buf.size;
       if (dev->pctx->clear_buffer && sz > 0u) {
          dev->pctx->clear_buffer(dev->pctx, uav->res->prsrc, off, sz,
                                  &Values[0], sizeof(uint32_t));
+         dev->has_unflushed_work = true;
       }
    } else {
       struct pipe_surface surf;
@@ -1120,7 +1470,7 @@ aurora_ClearUAVUint(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUAV
       surf.last_layer = uav->img_templ.u.tex.last_layer;
       union pipe_color_union c;
       memcpy(c.ui, Values, sizeof(c.ui));
-      clear_rtv_full_locked(dev, &surf, &c);
+      clear_rtv_full_locked(dev, uav->res, &surf, &c, false);
    }
    aurora_unlock(dev);
 }
@@ -1175,6 +1525,24 @@ aurora_Discard(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE ResourceType,
       return;
 
    aurora_lock(dev);
+   if (dev->pending_clear_count > 0u) {
+      if (ResourceType == D3D10DDI_HT_RESOURCE) {
+         aurora_cancel_pending_clears_for_res_locked(dev, res);
+      } else if (ResourceType == D3D10DDI_HT_RENDERTARGETVIEW) {
+         struct pipe_surface surf;
+         if (aurora_rtv_fill_surface((struct aurora_rtv *)hResourceOrView, &surf))
+            cancel_pending_clear_for_surf_locked(dev, &surf, false, 0u);
+      } else if (ResourceType == D3D10DDI_HT_DEPTHSTENCILVIEW) {
+         struct pipe_surface surf;
+         if (aurora_dsv_fill_surface((struct aurora_dsv *)hResourceOrView, &surf))
+            cancel_pending_clear_for_surf_locked(dev, &surf, true,
+                                                 PIPE_CLEAR_DEPTHSTENCIL);
+      } else if (res->mip_levels <= 1u && res->array_size <= 1u) {
+         aurora_cancel_pending_clears_for_res_locked(dev, res);
+      } else {
+         aurora_flush_pending_clears_for_res_locked(dev, res);
+      }
+   }
    dev->pctx->invalidate_resource(dev->pctx, res->prsrc);
    aurora_unlock(dev);
 }
@@ -1188,6 +1556,7 @@ aurora_GenerateMips(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADERRESOURCEVIEW hSRV)
       return;
 
    aurora_lock(dev);
+   aurora_flush_pending_clears_for_res_locked(dev, srv->res);
    struct pipe_resource *res = srv->res->prsrc;
    unsigned first_lvl = srv->templ.u.tex.first_level;
    unsigned last_lvl = srv->templ.u.tex.last_level;
@@ -1216,6 +1585,7 @@ aurora_GenerateMips(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADERRESOURCEVIEW hSRV)
       info.mask = PIPE_MASK_RGBA;
       info.filter = PIPE_TEX_FILTER_LINEAR;
       dev->pctx->blit(dev->pctx, &info);
+      dev->has_unflushed_work = true;
    }
    aurora_unlock(dev);
 }
@@ -1824,6 +2194,108 @@ aurora_CreateQuery_WDDM2_0(D3D10DDI_HDEVICE hDevice,
                        pArgs->Query, pArgs->MiscFlags);
 }
 
+static UINT64
+aurora_next_qpc_locked(struct aurora_device *dev)
+{
+   LARGE_INTEGER now;
+   QueryPerformanceCounter(&now);
+   UINT64 ts = (UINT64)now.QuadPart;
+   if (ts <= dev->last_qpc_timestamp)
+      ts = dev->last_qpc_timestamp + 1u;
+   dev->last_qpc_timestamp = ts;
+   return ts;
+}
+
+static void
+aurora_pending_event_unlink_locked(struct aurora_device *dev,
+                                   struct aurora_query *q)
+{
+   if (!dev || !q || !q->pending_flush)
+      return;
+   if (q->pending_prev)
+      q->pending_prev->pending_next = q->pending_next;
+   else
+      dev->pending_event_head = q->pending_next;
+   if (q->pending_next)
+      q->pending_next->pending_prev = q->pending_prev;
+   else
+      dev->pending_event_tail = q->pending_prev;
+   q->pending_prev = NULL;
+   q->pending_next = NULL;
+   q->pending_flush = false;
+}
+
+static void
+aurora_pending_event_enqueue_locked(struct aurora_device *dev,
+                                    struct aurora_query *q)
+{
+   if (!dev || !q)
+      return;
+   if (q->pending_flush)
+      aurora_pending_event_unlink_locked(dev, q);
+   q->pending_prev = dev->pending_event_tail;
+   q->pending_next = NULL;
+   if (dev->pending_event_tail)
+      dev->pending_event_tail->pending_next = q;
+   else
+      dev->pending_event_head = q;
+   dev->pending_event_tail = q;
+   q->pending_flush = true;
+}
+
+void
+aurora_seal_pending_event_queries_locked(struct aurora_device *dev,
+                                         struct pipe_fence_handle *fence)
+{
+   if (!dev)
+      return;
+   struct aurora_query *q = dev->pending_event_head;
+   dev->pending_event_head = NULL;
+   dev->pending_event_tail = NULL;
+   while (q) {
+      struct aurora_query *next = q->pending_next;
+      q->pending_prev = NULL;
+      q->pending_next = NULL;
+      q->pending_flush = false;
+      if (dev->screen)
+         dev->screen->fence_reference(dev->screen, &q->event_fence, fence);
+      if (q->ddi_type == D3D10DDI_QUERY_TIMESTAMP && !q->pq && !fence)
+         q->timestamp_ready = true;
+      q = next;
+   }
+}
+
+void
+aurora_flush_locked(struct aurora_device *dev,
+                    struct pipe_fence_handle **out_fence)
+{
+   if (out_fence)
+      *out_fence = NULL;
+   if (!dev)
+      return;
+   aurora_flush_all_pending_clears_locked(dev);
+   if (!dev->pctx || !dev->screen) {
+      aurora_seal_pending_event_queries_locked(dev, NULL);
+      dev->has_unflushed_work = false;
+      return;
+   }
+   struct pipe_fence_handle *fence = NULL;
+   bool need_fence = (out_fence != NULL) ||
+                     (dev->pending_event_head != NULL) ||
+                     dev->has_unflushed_work;
+   dev->pctx->flush(dev->pctx, need_fence ? &fence : NULL, 0);
+   dev->has_unflushed_work = false;
+   if (need_fence) {
+      dev->screen->fence_reference(dev->screen, &dev->last_flush_fence, fence);
+      aurora_seal_pending_event_queries_locked(dev, fence);
+   }
+   if (out_fence) {
+      *out_fence = fence;
+   } else if (fence) {
+      dev->screen->fence_reference(dev->screen, &fence, NULL);
+   }
+}
+
 void APIENTRY
 aurora_DestroyQuery(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery)
 {
@@ -1832,6 +2304,7 @@ aurora_DestroyQuery(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery)
    if (!dev || !q)
       return;
    aurora_lock(dev);
+   aurora_pending_event_unlink_locked(dev, q);
    if (q->pq && dev->pctx) {
       dev->pctx->destroy_query(dev->pctx, q->pq);
       q->pq = NULL;
@@ -1849,8 +2322,12 @@ aurora_QueryBegin(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery)
    if (!dev || !dev->pctx || !q)
       return;
    aurora_lock(dev);
+   aurora_pending_event_unlink_locked(dev, q);
+   if (q->event_fence && dev->screen)
+      dev->screen->fence_reference(dev->screen, &q->event_fence, NULL);
    q->begun = true;
    q->ended = false;
+   q->timestamp_ready = false;
    if (q->pq)
       dev->pctx->begin_query(dev->pctx, q->pq);
    aurora_unlock(dev);
@@ -1866,16 +2343,41 @@ aurora_QueryEnd(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery)
    aurora_lock(dev);
    q->ended = true;
    if (q->ddi_type == D3D10DDI_QUERY_EVENT) {
-      dev->screen->fence_reference(dev->screen, &q->event_fence, NULL);
-      dev->pctx->flush(dev->pctx, &q->event_fence, 0);
+      aurora_pending_event_unlink_locked(dev, q);
+      if (dev->screen)
+         dev->screen->fence_reference(dev->screen, &q->event_fence, NULL);
+      if (dev->has_unflushed_work || dev->pending_clear_count > 0u) {
+         aurora_pending_event_enqueue_locked(dev, q);
+      } else if (dev->last_flush_fence && dev->screen) {
+         if (dev->screen->fence_finish(dev->screen, dev->pctx,
+                                       dev->last_flush_fence, 0)) {
+            dev->screen->fence_reference(dev->screen, &dev->last_flush_fence, NULL);
+         } else {
+            dev->screen->fence_reference(dev->screen, &q->event_fence,
+                                         dev->last_flush_fence);
+         }
+      }
    } else if (q->ddi_type == D3D10DDI_QUERY_TIMESTAMP && !q->pq) {
-      dev->screen->fence_reference(dev->screen, &q->event_fence, NULL);
-      dev->pctx->flush(dev->pctx, &q->event_fence, 0);
+      aurora_pending_event_unlink_locked(dev, q);
+      if (dev->screen)
+         dev->screen->fence_reference(dev->screen, &q->event_fence, NULL);
+      /* Record strictly monotonic QPC at QueryEnd so t0->Draw->t1 stays
+       * strictly ordered (t1 > t0) even when sealed by the same flush or
+       * polled out of order in QueryGetData. */
+      q->timestamp_val = aurora_next_qpc_locked(dev);
       q->timestamp_ready = false;
-      if (!q->event_fence) {
-         LARGE_INTEGER now;
-         QueryPerformanceCounter(&now);
-         q->timestamp_val = (UINT64)now.QuadPart;
+      if (dev->has_unflushed_work || dev->pending_clear_count > 0u) {
+         aurora_pending_event_enqueue_locked(dev, q);
+      } else if (dev->last_flush_fence && dev->screen) {
+         if (dev->screen->fence_finish(dev->screen, dev->pctx,
+                                       dev->last_flush_fence, 0)) {
+            dev->screen->fence_reference(dev->screen, &dev->last_flush_fence, NULL);
+            q->timestamp_ready = true;
+         } else {
+            dev->screen->fence_reference(dev->screen, &q->event_fence,
+                                         dev->last_flush_fence);
+         }
+      } else {
          q->timestamp_ready = true;
       }
    } else if (q->pq) {
@@ -1897,6 +2399,14 @@ aurora_QueryGetData(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery,
    aurora_lock(dev);
 
    if (q->ddi_type == D3D10DDI_QUERY_EVENT) {
+      if (q->pending_flush) {
+         if (dont_flush) {
+            aurora_unlock(dev);
+            aurora_set_error(dev, DXGI_DDI_ERR_WASSTILLDRAWING);
+            return;
+         }
+         aurora_flush_locked(dev, NULL);
+      }
       bool done = true;
       if (q->event_fence) {
          done = dev->screen->fence_finish(dev->screen, dev->pctx,
@@ -1915,6 +2425,14 @@ aurora_QueryGetData(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery,
    }
 
    if (q->ddi_type == D3D10DDI_QUERY_TIMESTAMP && !q->pq) {
+      if (q->pending_flush) {
+         if (dont_flush) {
+            aurora_unlock(dev);
+            aurora_set_error(dev, DXGI_DDI_ERR_WASSTILLDRAWING);
+            return;
+         }
+         aurora_flush_locked(dev, NULL);
+      }
       if (!q->timestamp_ready) {
          bool done = true;
          if (q->event_fence) {
@@ -1928,9 +2446,6 @@ aurora_QueryGetData(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery,
             aurora_set_error(dev, DXGI_DDI_ERR_WASSTILLDRAWING);
             return;
          }
-         LARGE_INTEGER now;
-         QueryPerformanceCounter(&now);
-         q->timestamp_val = (UINT64)now.QuadPart;
          q->timestamp_ready = true;
       }
       UINT64 val = q->timestamp_val;
@@ -1956,9 +2471,12 @@ aurora_QueryGetData(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery,
    if (q->pq) {
       union pipe_query_result res;
       memset(&res, 0, sizeof(res));
-      if (!dont_flush)
-         dev->pctx->flush(dev->pctx, NULL, 0);
-      bool ready = dev->pctx->get_query_result(dev->pctx, q->pq, false, &res);
+      /* agx_get_query_result() already flushes only the active writer batch(es)
+       * of q->pq without calling agx_flush_all(); honor DO_NOT_FLUSH by polling
+       * without submitting active writers. */
+      bool ready = dont_flush
+         ? agx_get_query_result_no_submit(dev->pctx, q->pq, &res)
+         : dev->pctx->get_query_result(dev->pctx, q->pq, false, &res);
       aurora_unlock(dev);
       if (!ready) {
          aurora_set_error(dev, DXGI_DDI_ERR_WASSTILLDRAWING);
@@ -2006,6 +2524,9 @@ aurora_SetPredication(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hPred,
    if (!dev || !dev->pctx)
       return;
    aurora_lock(dev);
+   if (q && q->pq)
+      aurora_flush_all_pending_clears_locked(dev);
+   dev->predication_active = (q && q->pq);
    dev->pctx->render_condition(dev->pctx, q ? q->pq : NULL,
                                PredicateValue != FALSE,
                                PIPE_RENDER_COND_NO_WAIT);
@@ -2019,7 +2540,7 @@ aurora_Flush(D3D10DDI_HDEVICE hDevice)
    if (!dev || !dev->pctx)
       return;
    aurora_lock(dev);
-   dev->pctx->flush(dev->pctx, NULL, 0);
+   aurora_flush_locked(dev, NULL);
    aurora_unlock(dev);
 }
 

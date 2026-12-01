@@ -229,7 +229,7 @@ aurora_flush_and_wait(struct aurora_device *dev)
    if (!dev || !dev->pctx || !dev->screen)
       return;
    struct pipe_fence_handle *fence = NULL;
-   dev->pctx->flush(dev->pctx, &fence, 0);
+   aurora_flush_locked(dev, &fence);
    if (fence) {
       dev->screen->fence_finish(dev->screen, NULL, fence, OS_TIMEOUT_INFINITE);
       dev->screen->fence_reference(dev->screen, &fence, NULL);
@@ -438,6 +438,8 @@ aurora_DestroyDevice(D3D10DDI_HDEVICE hDevice)
    aurora_lock(dev);
    if (dev->pctx) {
       aurora_flush_and_wait(dev);
+      if (dev->last_flush_fence && dev->screen)
+         dev->screen->fence_reference(dev->screen, &dev->last_flush_fence, NULL);
       /* Release any bound constant buffers / vertex buffers. */
       for (unsigned st = 0; st < AURORA_STAGE_COUNT; ++st) {
          for (unsigned i = 0; i < AURORA_MAX_CBS; ++i)

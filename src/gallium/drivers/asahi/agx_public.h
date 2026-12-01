@@ -34,9 +34,16 @@ struct pipe_resource *agx_resource_from_d3dkmt_allocation(
 uint32_t agx_resource_get_d3dkmt_allocation(struct pipe_resource *prsrc);
 
 struct pipe_context;
+struct pipe_query;
+union pipe_query_result;
 bool agx_context_get_last_submit_fence(struct pipe_context *pctx,
                                        uint32_t *out_sync_handle,
                                        uint64_t *out_fence_value);
+bool agx_resource_has_active_writer(struct pipe_context *pctx,
+                                    struct pipe_resource *prsrc);
+bool agx_get_query_result_no_submit(struct pipe_context *pctx,
+                                    struct pipe_query *pquery,
+                                    union pipe_query_result *vresult);
 #endif
 
 #ifdef __cplusplus

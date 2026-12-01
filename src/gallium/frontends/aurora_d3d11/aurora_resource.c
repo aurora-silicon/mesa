@@ -263,6 +263,7 @@ upload_initial_data(struct aurora_device *dev, struct aurora_resource *r,
       if (init[0].pSysMem) {
          dev->pctx->buffer_subdata(dev->pctx, r->prsrc, PIPE_MAP_WRITE,
                                    0, r->width, init[0].pSysMem);
+         dev->has_unflushed_work = true;
       }
       return;
    }
@@ -285,6 +286,7 @@ upload_initial_data(struct aurora_device *dev, struct aurora_resource *r,
                                     &box, init[sub].pSysMem,
                                     init[sub].SysMemPitch,
                                     init[sub].SysMemSlicePitch);
+         dev->has_unflushed_work = true;
       }
    }
 }
@@ -589,6 +591,7 @@ aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
       return;
 
    aurora_lock(dev);
+   aurora_cancel_pending_clears_for_res_locked(dev, r);
    if (r->transfers && dev->pctx) {
       for (UINT i = 0; i < r->num_subresources; ++i) {
          if (r->transfers[i]) {
@@ -699,6 +702,7 @@ aurora_ResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
       usage |= PIPE_MAP_DONTBLOCK;
 
    aurora_lock(dev);
+   aurora_flush_pending_clears_for_res_locked(dev, r);
    if (!r->transfers) {
       r->transfers = (struct pipe_transfer **)calloc(
          MAX2(r->num_subresources, 1u), sizeof(struct pipe_transfer *));
@@ -774,6 +778,7 @@ aurora_ResourceUnmap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
          dev->pctx->buffer_unmap(dev->pctx, xfer);
       else
          dev->pctx->texture_unmap(dev->pctx, xfer);
+      dev->has_unflushed_work = true;
    }
    aurora_unlock(dev);
 }
@@ -816,6 +821,7 @@ update_subresource_common(struct aurora_device *dev, struct aurora_resource *r,
       map_flags |= PIPE_MAP_UNSYNCHRONIZED;
 
    aurora_lock(dev);
+   aurora_flush_pending_clears_for_res_locked(dev, r);
    if (r->dim == D3D10DDIRESOURCE_BUFFER) {
       UINT offset = pDstBox ? pDstBox->left : 0u;
       UINT size = pDstBox ? (pDstBox->right - pDstBox->left) : r->width;
@@ -830,6 +836,7 @@ update_subresource_common(struct aurora_device *dev, struct aurora_resource *r,
          }
          dev->pctx->buffer_subdata(dev->pctx, r->prsrc, map_flags,
                                    offset, size, pSysMemUP);
+         dev->has_unflushed_work = true;
       }
    } else {
       UINT mips = MAX2(r->mip_levels, 1u);
@@ -859,6 +866,7 @@ update_subresource_common(struct aurora_device *dev, struct aurora_resource *r,
       if (box.width > 0 && box.height > 0 && box.depth > 0) {
          dev->pctx->texture_subdata(dev->pctx, r->prsrc, level, map_flags,
                                     &box, pSysMemUP, RowPitch, DepthPitch);
+         dev->has_unflushed_work = true;
       }
    }
    aurora_unlock(dev);
@@ -978,6 +986,7 @@ gpu_blit_2d_locked(struct aurora_device *dev, struct pipe_resource *dst,
    info.mask = PIPE_MASK_RGBA;
    info.filter = PIPE_TEX_FILTER_NEAREST;
    dev->pctx->blit(dev->pctx, &info);
+   dev->has_unflushed_work = true;
 }
 
 void APIENTRY
@@ -1004,6 +1013,7 @@ aurora_ResourceCopy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
             flags |= PIPE_MAP_DISCARD_WHOLE_RESOURCE;
          dev->pctx->buffer_subdata(dev->pctx, dst->prsrc, flags,
                                    0, bytes, src->cb_cpu);
+         dev->has_unflushed_work = true;
       } else if (dst->cb_cpu && src->prsrc) {
          struct pipe_transfer *xfer = NULL;
          struct pipe_box box = { .x = 0, .y = 0, .z = 0,
@@ -1023,12 +1033,15 @@ aurora_ResourceCopy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
       return;
 
    aurora_lock(dev);
+   aurora_flush_pending_clears_for_res_locked(dev, src);
+   aurora_flush_pending_clears_for_res_locked(dev, dst);
    if (dst->dim == D3D10DDIRESOURCE_BUFFER) {
       struct pipe_box box = { .x = 0, .y = 0, .z = 0,
                               .width = (int)MIN2(dst->width, src->width),
                               .height = 1, .depth = 1 };
       dev->pctx->resource_copy_region(dev->pctx, dst->prsrc, 0, 0, 0, 0,
                                       src->prsrc, 0, &box);
+      dev->has_unflushed_work = true;
    } else {
       UINT mips = MIN2(MAX2(dst->mip_levels, 1u), MAX2(src->mip_levels, 1u));
       UINT layers = (dst->dim == D3D10DDIRESOURCE_TEXTURE3D)
@@ -1041,11 +1054,13 @@ aurora_ResourceCopy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
             .depth = (dst->dim == D3D10DDIRESOURCE_TEXTURE3D)
                         ? (int)u_minify(src->depth, m) : (int)layers,
          };
-         if (should_gpu_blit_copy(dev, dst, src, m, m, 0u, 0u, (UINT)box.depth))
+         if (should_gpu_blit_copy(dev, dst, src, m, m, 0u, 0u, (UINT)box.depth)) {
             gpu_blit_2d_locked(dev, dst->prsrc, m, 0, 0, 0, src->prsrc, m, &box);
-         else
+         } else {
             dev->pctx->resource_copy_region(dev->pctx, dst->prsrc, m, 0, 0, 0,
                                             src->prsrc, m, &box);
+            dev->has_unflushed_work = true;
+         }
       }
    }
    aurora_unlock(dev);
@@ -1082,6 +1097,7 @@ aurora_ResourceCopyRegion(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
             flags |= PIPE_MAP_DISCARD_WHOLE_RESOURCE;
          dev->pctx->buffer_subdata(dev->pctx, dst->prsrc, flags,
                                    DstX, bytes, src->cb_cpu + src_off);
+         dev->has_unflushed_work = true;
       } else if (dst->cb_cpu && src->prsrc) {
          struct pipe_transfer *xfer = NULL;
          struct pipe_box box = { .x = (int)src_off, .y = 0, .z = 0,
@@ -1130,14 +1146,18 @@ aurora_ResourceCopyRegion(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
       return;
 
    aurora_lock(dev);
+   aurora_flush_pending_clears_for_res_locked(dev, src);
+   aurora_flush_pending_clears_for_res_locked(dev, dst);
    if (should_gpu_blit_copy(dev, dst, src, dst_lvl, src_lvl, dst_lyr,
-                            (UINT)box.z, (UINT)box.depth))
+                            (UINT)box.z, (UINT)box.depth)) {
       gpu_blit_2d_locked(dev, dst->prsrc, dst_lvl, DstX, DstY, dst_lyr,
                          src->prsrc, src_lvl, &box);
-   else
+   } else {
       dev->pctx->resource_copy_region(dev->pctx, dst->prsrc, dst_lvl,
                                       DstX, DstY, dst_lyr,
                                       src->prsrc, src_lvl, &box);
+      dev->has_unflushed_work = true;
+   }
    aurora_unlock(dev);
 }
 
@@ -1197,7 +1217,10 @@ aurora_ResourceResolveSubresource(D3D10DDI_HDEVICE hDevice,
    info.filter = PIPE_TEX_FILTER_NEAREST;
 
    aurora_lock(dev);
+   aurora_flush_pending_clears_for_res_locked(dev, src);
+   aurora_flush_pending_clears_for_res_locked(dev, dst);
    dev->pctx->blit(dev->pctx, &info);
+   dev->has_unflushed_work = true;
    aurora_unlock(dev);
 }
 

@@ -391,6 +391,8 @@ struct agx_uncompiled_shader {
       bool writes_memory;
       /* API output, excluding synthetic early depth/stencil mask updates. */
       bool writes_api_sample_mask;
+      /* Fragment shader writes FRAG_RESULT_DEPTH or FRAG_RESULT_STENCIL. */
+      bool writes_zs;
 
       /* Some image intrinsic other than a read or a size/sample query:
        * stores, atomics, texel addresses and anything not known to only
@@ -737,6 +739,11 @@ struct agx_batch {
    struct agx_bo *geom_params_bo, *geom_index_bo;
    uint64_t geom_index;
 
+   /* True if any draw recorded into this batch enabled depth/stencil test,
+    * depth/stencil write, or fragment depth/stencil export. Used when upgrading
+    * an active {cbufs, zsbuf=NULL} batch to attach a matching zsbuf. */
+   bool any_draws_used_zs;
+
    /* Whether each stage uses scratch */
    bool vs_scratch;
    bool fs_scratch;
@@ -1047,9 +1054,13 @@ struct agx_context {
 
    /* A colourless framebuffer bound while an active render batch uses the same
     * depth/stencil surface is drawn inside that batch with colour writes
-    * masked. framebuffer then holds that batch's key and zs_merge_real the
-    * state the app bound. */
+    * masked (zs_merge). Symmetrically, a zsbuf-free framebuffer bound while an
+    * active render batch uses the same colour surface(s) with a depth/stencil
+    * buffer is drawn inside that batch with depth/stencil test and writes
+    * disabled (no_zs_merge). In either case framebuffer holds that batch's key
+    * and zs_merge_real the state the app bound. */
    bool zs_merge;
+   bool no_zs_merge;
    struct pipe_framebuffer_state zs_merge_real;
 
    uint32_t poly_stipple[32];
@@ -1795,6 +1806,13 @@ uint64_t agx_batch_get_g17p_vdm_alias(struct agx_batch *batch,
                                       struct agx_bo *bo, uint64_t address);
 
 void agx_batch_init_state(struct agx_batch *batch);
+bool agx_fb_has_colour(const struct pipe_framebuffer_state *fb);
+bool agx_fb_drawn_in_passes(const struct agx_device *dev,
+                            const struct pipe_framebuffer_state *fb);
+bool agx_fb_cbufs_equal(const struct pipe_framebuffer_state *a,
+                        const struct pipe_framebuffer_state *b);
+void agx_check_zs_merge(struct agx_context *ctx);
+void agx_unmerge_zs_if_inactive(struct agx_context *ctx);
 
 struct asahi_bg_eot {
    uint64_t usc;

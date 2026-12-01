@@ -503,10 +503,12 @@ agx_blitter_save(struct agx_context *ctx, struct blitter_context *blitter,
    }
 
    if (op & ASAHI_SAVE_FRAMEBUFFER) {
-      /* Restore what the app bound, not the batch a colourless pass was
-       * merged into (agx_try_zs_merge), or later draws would write colour. */
+      /* Restore what the app bound, not the batch a colourless or zsbuf-free
+       * pass was merged into (agx_try_zs_merge), or later draws would observe
+       * the merged attachments. */
       util_blitter_save_framebuffer(
-         blitter, ctx->zs_merge ? &ctx->zs_merge_real : &ctx->framebuffer);
+         blitter, (ctx->zs_merge || ctx->no_zs_merge) ? &ctx->zs_merge_real
+                                                      : &ctx->framebuffer);
    }
 
    if (op & ASAHI_SAVE_TEXTURES) {

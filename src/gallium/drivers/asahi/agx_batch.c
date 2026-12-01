@@ -445,6 +445,7 @@ agx_batch_init(struct agx_context *ctx,
    batch->compute_dropped = false;
    batch->draws_refused = 0;
    batch->draws = 0;
+   batch->any_draws_used_zs = false;
    batch->staging_bytes = 0;
    batch->g17g_prims = 0;
    batch->g17g_small_budget = false;
@@ -689,6 +690,73 @@ agx_get_batch_for_framebuffer(struct agx_context *ctx,
           */
          candidate->seqnum = ++ctx->batches.seqnum;
          return candidate;
+      }
+   }
+
+   /* Pattern 2: If binding {cbufs, zsbuf=Z} while an active initialized
+    * {cbufs, zsbuf=NULL} batch already exists for the exact same colour
+    * attachments, dimensions, samples and layers — and none of its earlier
+    * draws tested or wrote depth/stencil, and Z (plus any separate stencil)
+    * is not referenced by any active batch — attach Z to that batch in place.
+    * This avoids a "Multiple writers" split when a pass switches from
+    * depth-less draws/blits to depth/stencil draws on the same render target.
+    */
+   struct agx_device *dev = agx_device(ctx->base.screen);
+   if (state->zsbuf.texture && agx_resource(state->zsbuf.texture)->bo &&
+       agx_fb_has_colour(state) && !state->resolve && !state->viewmask &&
+       !agx_fb_drawn_in_passes(dev, state) &&
+       !(dev->chip == AGX_CHIP_G18G &&
+         util_framebuffer_get_num_samples(state) > 1)) {
+      struct agx_resource *zres = agx_resource(state->zsbuf.texture);
+      struct agx_resource *sres = zres->separate_stencil;
+      bool zs_in_active_batch = false;
+
+      unsigned j;
+      foreach_active(ctx, j) {
+         struct agx_batch *b = &ctx->batches.slots[j];
+         if (agx_batch_uses_bo(b, zres->bo) ||
+             (sres && sres->bo && agx_batch_uses_bo(b, sres->bo))) {
+            zs_in_active_batch = true;
+            break;
+         }
+      }
+
+      if (!zs_in_active_batch) {
+         struct agx_batch *best = NULL;
+         foreach_active(ctx, i) {
+            struct agx_batch *candidate = &ctx->batches.slots[i];
+            if (agx_batch_is_compute(candidate) || !candidate->initialized ||
+                candidate->key.zsbuf.texture || candidate->any_draws_used_zs ||
+                candidate->key.resolve || candidate->key.viewmask ||
+                candidate->key.pls_enabled != state->pls_enabled ||
+                candidate->key.downscale_cbufs != state->downscale_cbufs ||
+                agx_fb_drawn_in_passes(dev, &candidate->key) ||
+                candidate->key.width != state->width ||
+                candidate->key.height != state->height ||
+                candidate->key.samples != state->samples ||
+                candidate->key.layers != state->layers ||
+                util_framebuffer_get_num_samples(&candidate->key) !=
+                   util_framebuffer_get_num_samples(state) ||
+                util_framebuffer_get_num_layers(&candidate->key) !=
+                   util_framebuffer_get_num_layers(state) ||
+                !agx_fb_cbufs_equal(&candidate->key, state))
+               continue;
+
+            if (!best || candidate->seqnum > best->seqnum)
+               best = candidate;
+         }
+
+         if (best) {
+            unsigned zlevel = state->zsbuf.level;
+            agx_batch_writes(best, zres, zlevel);
+            if (sres && sres->bo)
+               agx_batch_writes(best, sres, zlevel);
+            pipe_resource_reference(&best->key.zsbuf.texture,
+                                    state->zsbuf.texture);
+            best->key.zsbuf = state->zsbuf;
+            best->seqnum = ++ctx->batches.seqnum;
+            return best;
+         }
       }
    }
 
@@ -1212,10 +1280,10 @@ agx_wait_failed_submit(struct agx_screen *screen, uint32_t syncobj, bool accepte
 
 static void
 agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
-                         struct drm_asahi_sync *syncs,
+                         struct drm_asahi_sync *syncs, bool free_syncs,
                          struct agx_shared_bo_sync *shared_bos,
-                         unsigned shared_bo_count, void *extres,
-                         struct util_dynarray *cmdbuf, int error,
+                         bool free_shared_bos, unsigned shared_bo_count,
+                         void *extres, struct util_dynarray *cmdbuf, int error,
                          uint32_t accepted_syncobj, uint32_t error_syncobj)
 {
    struct agx_screen *screen = agx_screen(ctx->base.screen);
@@ -1226,8 +1294,10 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
          agx_syncobj_destroy(screen, shared_bos[i].in_syncobj);
    }
 
-   free(syncs);
-   free(shared_bos);
+   if (free_syncs)
+      free(syncs);
+   if (free_shared_bos)
+      free(shared_bos);
    free(extres);
    util_dynarray_fini(cmdbuf);
 
@@ -1303,8 +1373,8 @@ agx_batch_retire_faulted(struct agx_context *ctx, struct agx_batch *batch)
    struct util_dynarray cmdbuf = UTIL_DYNARRAY_INIT;
 
    assert(ctx->any_faults);
-   agx_retire_failed_submit(ctx, batch, NULL, NULL, 0, NULL, &cmdbuf, EIO, 0,
-                            0);
+   agx_retire_failed_submit(ctx, batch, NULL, false, NULL, false, 0, NULL,
+                            &cmdbuf, EIO, 0, 0);
 }
 
 static void
@@ -1621,15 +1691,26 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    unsigned sync_capacity = bo_count + 5 + split_compute;
    unsigned in_sync_count = 0;
    unsigned shared_bo_count = 0;
+   struct drm_asahi_sync stack_syncs[64];
+   struct agx_shared_bo_sync stack_shared_bos[64];
+   const bool heap_syncs = sync_capacity > ARRAY_SIZE(stack_syncs);
    struct drm_asahi_sync *syncs =
-      malloc(sync_capacity * sizeof(*syncs));
+      heap_syncs ? malloc(sync_capacity * sizeof(*syncs)) : stack_syncs;
+#ifdef _WIN32
+   const bool heap_shared_bos = false;
+   struct agx_shared_bo_sync *shared_bos = stack_shared_bos;
+#else
+   const bool heap_shared_bos = bo_count > ARRAY_SIZE(stack_shared_bos);
    struct agx_shared_bo_sync *shared_bos =
-      malloc(MAX2(bo_count, 1) * sizeof(*shared_bos));
+      heap_shared_bos ? malloc(bo_count * sizeof(*shared_bos))
+                      : stack_shared_bos;
+#endif
    struct util_dynarray cmdbuf = UTIL_DYNARRAY_INIT;
 
    if (!syncs || !shared_bos || ctx->any_faults) {
-      agx_retire_failed_submit(ctx, batch, syncs, shared_bos, 0, NULL,
-                               &cmdbuf, ctx->any_faults ? EIO : ENOMEM, 0, 0);
+      agx_retire_failed_submit(ctx, batch, syncs, heap_syncs, shared_bos,
+                               heap_shared_bos, 0, NULL, &cmdbuf,
+                               ctx->any_faults ? EIO : ENOMEM, 0, 0);
       return;
    }
 
@@ -1833,9 +1914,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             if (in_sync_fd >= 0)
                close(in_sync_fd);
             u_rwlock_rdunlock(&screen->destroy_lock);
-            agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                                     shared_bo_count, virt.extres, &cmdbuf,
-                                     sync_errno, 0, 0);
+            agx_retire_failed_submit(ctx, batch, syncs, heap_syncs, shared_bos,
+                                     heap_shared_bos, shared_bo_count,
+                                     virt.extres, &cmdbuf, sync_errno, 0, 0);
             return;
          }
 
@@ -1877,8 +1958,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
          malloc(virt.extres_count * sizeof(struct asahi_ccmd_submit_res));
       if (!virt.extres) {
          u_rwlock_rdunlock(&screen->destroy_lock);
-         agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                                  shared_bo_count, NULL, &cmdbuf, ENOMEM, 0, 0);
+         agx_retire_failed_submit(ctx, batch, syncs, heap_syncs, shared_bos,
+                                  heap_shared_bos, shared_bo_count, NULL,
+                                  &cmdbuf, ENOMEM, 0, 0);
          return;
       }
 
@@ -1903,9 +1985,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (!agx_get_in_sync(ctx, &explicit_syncobj)) {
       const int sync_errno = errno ? errno : EIO;
       u_rwlock_rdunlock(&screen->destroy_lock);
-      agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                               shared_bo_count, virt.extres, &cmdbuf,
-                               sync_errno, 0, 0);
+      agx_retire_failed_submit(ctx, batch, syncs, heap_syncs, shared_bos,
+                               heap_shared_bos, shared_bo_count, virt.extres,
+                               &cmdbuf, sync_errno, 0, 0);
       return;
    }
    agx_add_sync(syncs, &in_sync_count, explicit_syncobj);
@@ -1945,15 +2027,17 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
     */
    uint32_t compute_syncobj = 0;
    uint32_t submit_syncobj = 0;
+#ifndef _WIN32
    int create_ret = agx_syncobj_create(screen, 0, &submit_syncobj);
    if (create_ret) {
       const int error = create_ret < -1 ? -create_ret : (errno ? errno : EIO);
       u_rwlock_rdunlock(&screen->destroy_lock);
-      agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                               shared_bo_count, virt.extres, &cmdbuf,
-                               error, 0, 0);
+      agx_retire_failed_submit(ctx, batch, syncs, heap_syncs, shared_bos,
+                               heap_shared_bos, shared_bo_count, virt.extres,
+                               &cmdbuf, error, 0, 0);
       return;
    }
+#endif
    if (unlikely(dev->debug & AGX_DBG_PERF)) {
       ctx->submit_perf.batches++;
       ctx->submit_perf.mixed_batches += compute && render;
@@ -2006,11 +2090,13 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       if (ret) {
          fprintf(stderr, "DRM_IOCTL_ASAHI_SUBMIT compute failed: %s\n",
                  strerror(compute_errno));
-         agx_syncobj_destroy(screen, submit_syncobj);
+         if (submit_syncobj)
+            agx_syncobj_destroy(screen, submit_syncobj);
          u_rwlock_rdunlock(&screen->destroy_lock);
-         agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                                  shared_bo_count, virt.extres, &cmdbuf,
-                                  compute_errno, 0, compute_syncobj);
+         agx_retire_failed_submit(ctx, batch, syncs, heap_syncs, shared_bos,
+                                  heap_shared_bos, shared_bo_count,
+                                  virt.extres, &cmdbuf, compute_errno, 0,
+                                  compute_syncobj);
          return;
       }
 
@@ -2032,23 +2118,24 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       .timeline_value = seqid,
    };
 
+   /* A G17 refusal fills every output with an error fence, and another
+    * context's timeline wait can find it. Add the screen point only once the
+    * kernel has accepted the batch. On Windows D3DKMT, d3dkmt_submit() only
+    * signals out_syncs after D3DKMTSubmitCommand succeeds, so neither
+    * late_point nor the private submit_syncobj publication fence is needed. */
+#ifdef _WIN32
+   const bool late_point = false;
+   const unsigned out_sync_count = 2;
+#else
    out_syncs[2] = (struct drm_asahi_sync){
       .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
       .handle = submit_syncobj,
    };
-
-   /* A G17 refusal fills every output with an error fence, and another
-    * context's timeline wait can find it. Add the screen point only once the
-    * kernel has accepted the batch. On Windows D3DKMT, d3dkmt_submit() only
-    * signals out_syncs after D3DKMTSubmitCommand succeeds, so late_point
-    * would only add two redundant cross-context kernel calls per batch. */
-#ifdef _WIN32
-   const bool late_point = false;
-#else
    const bool late_point = agx_m5_render_resources(dev);
-#endif
    if (late_point)
       out_syncs[1] = out_syncs[2];
+   const unsigned out_sync_count = late_point ? 2 : 3;
+#endif
 
    /* G18G's bring-up submit path, like the M5 kernel it follows, admits
     * exactly one hardware command per submission, so every batch that needs
@@ -2150,13 +2237,15 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
          if (ret) {
             fprintf(stderr, "DRM_IOCTL_ASAHI_SUBMIT compute failed: %s\n",
                     strerror(chunk_errno));
-            agx_syncobj_destroy(screen, submit_syncobj);
+            if (submit_syncobj)
+               agx_syncobj_destroy(screen, submit_syncobj);
             u_rwlock_rdunlock(&screen->destroy_lock);
             /* Earlier chunks are in flight: their fence is the accepted
              * one. Without them the syncobj holds no fence. */
-            agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                                     shared_bo_count, virt.extres, &cmdbuf,
-                                     chunk_errno, first ? compute_syncobj : 0,
+            agx_retire_failed_submit(ctx, batch, syncs, heap_syncs, shared_bos,
+                                     heap_shared_bos, shared_bo_count,
+                                     virt.extres, &cmdbuf, chunk_errno,
+                                     first ? compute_syncobj : 0,
                                      first ? 0 : compute_syncobj);
             return;
          }
@@ -2205,9 +2294,11 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             const int ret = dev->ops.submit(dev, &wait, &virt);
             if (ret) {
                const int error = ret < -1 ? -ret : (errno ? errno : EIO);
-               agx_syncobj_destroy(screen, submit_syncobj);
+               if (submit_syncobj)
+                  agx_syncobj_destroy(screen, submit_syncobj);
                u_rwlock_rdunlock(&screen->destroy_lock);
-               agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
+               agx_retire_failed_submit(ctx, batch, syncs, heap_syncs,
+                                        shared_bos, heap_shared_bos,
                                         shared_bo_count, virt.extres, &cmdbuf,
                                         error, 0, 0);
                return;
@@ -2221,9 +2312,11 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             if (error) {
                fprintf(stderr, "asahi: cannot resolve indirect dispatch %u: %s\n",
                        i + 1, strerror(error));
-               agx_syncobj_destroy(screen, submit_syncobj);
+               if (submit_syncobj)
+                  agx_syncobj_destroy(screen, submit_syncobj);
                u_rwlock_rdunlock(&screen->destroy_lock);
-               agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
+               agx_retire_failed_submit(ctx, batch, syncs, heap_syncs,
+                                        shared_bos, heap_shared_bos,
                                         shared_bo_count, virt.extres, &cmdbuf,
                                         error, 0, 0);
                return;
@@ -2257,9 +2350,11 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                        "DRM_IOCTL_ASAHI_SUBMIT compute dispatch %u/%u failed: %s\n",
                        i + 1, m5_split_count,
                        strerror(prepass_errno));
-               agx_syncobj_destroy(screen, submit_syncobj);
+               if (submit_syncobj)
+                  agx_syncobj_destroy(screen, submit_syncobj);
                u_rwlock_rdunlock(&screen->destroy_lock);
-               agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
+               agx_retire_failed_submit(ctx, batch, syncs, heap_syncs,
+                                        shared_bos, heap_shared_bos,
                                         shared_bo_count, virt.extres, &cmdbuf,
                                         prepass_errno, 0, 0);
                return;
@@ -2278,9 +2373,11 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                ? agx_g18_indirect_empty(batch, &cdm_dispatch[last], &empty) : 0;
             if (error) {
                fprintf(stderr, "asahi: cannot resolve indirect tail: %s\n", strerror(error));
-               agx_syncobj_destroy(screen, submit_syncobj);
+               if (submit_syncobj)
+                  agx_syncobj_destroy(screen, submit_syncobj);
                u_rwlock_rdunlock(&screen->destroy_lock);
-               agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
+               agx_retire_failed_submit(ctx, batch, syncs, heap_syncs,
+                                        shared_bos, heap_shared_bos,
                                         shared_bo_count, virt.extres, &cmdbuf,
                                         error, 0, 0);
                return;
@@ -2389,7 +2486,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       .flags = 0,
       .queue_id = ctx->queue_id,
       .in_sync_count = in_sync_count,
-      .out_sync_count = late_point ? 2 : 3,
+      .out_sync_count = out_sync_count,
       .syncs = (uint64_t)(uintptr_t)(m5_split_prepass ? out_syncs : syncs),
       .cmdbuf = (uint64_t)(uintptr_t)(cmdbuf.data),
       .cmdbuf_size = cmdbuf.size,
@@ -2452,16 +2549,18 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                                   seqid, submit_errno);
       }
 
-      agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                               shared_bo_count, virt.extres, &cmdbuf,
-                               submit_errno, compute_syncobj, submit_syncobj);
+      agx_retire_failed_submit(ctx, batch, syncs, heap_syncs, shared_bos,
+                               heap_shared_bos, shared_bo_count, virt.extres,
+                               &cmdbuf, submit_errno, compute_syncobj,
+                               submit_syncobj);
       return;
    }
 
    /* Successful enqueue retains the fences in the kernel. */
    if (compute_syncobj)
       agx_syncobj_destroy(screen, compute_syncobj);
-   agx_syncobj_destroy(screen, submit_syncobj);
+   if (submit_syncobj)
+      agx_syncobj_destroy(screen, submit_syncobj);
 
    /* Add the screen point held back above. Failing that, finish the batch on
     * the CPU and keep the older point: later work is ordered after it anyway. */
@@ -2549,8 +2648,10 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       batch_debug(batch, "Writes to BO @ 0x%" PRIx64, bo->va->addr);
    }
 
-   free(syncs);
-   free(shared_bos);
+   if (heap_syncs)
+      free(syncs);
+   if (heap_shared_bos)
+      free(shared_bos);
 
    if (dev->debug & (AGX_DBG_TRACE | AGX_DBG_SYNC | AGX_DBG_SCRATCH)) {
       if (dev->debug & AGX_DBG_TRACE) {

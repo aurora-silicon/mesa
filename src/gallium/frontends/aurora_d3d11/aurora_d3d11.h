@@ -349,8 +349,23 @@ struct aurora_query {
    struct pipe_fence_handle *event_fence;
    UINT64 timestamp_val;
    bool timestamp_ready;
+   bool pending_flush;
+   struct aurora_query *pending_prev;
+   struct aurora_query *pending_next;
    bool begun;
    bool ended;
+};
+
+#define AURORA_MAX_PENDING_CLEARS 8u
+struct aurora_pending_clear {
+   bool active;
+   bool is_dsv;
+   struct aurora_resource *res;
+   struct pipe_surface surf;
+   union pipe_color_union color;
+   unsigned clear_flags;
+   double depth;
+   unsigned stencil;
 };
 
 /* Per-device stable bridge storage (lives in process static pool so
@@ -474,6 +489,18 @@ struct aurora_device {
    void *bound_vs_cso;
    void *bound_fs_cso;
    void *bound_cs_cso;
+
+   /* Deferred EVENT/TIMESTAMP queries awaiting the next real Gallium flush. */
+   struct aurora_query *pending_event_head;
+   struct aurora_query *pending_event_tail;
+   struct pipe_fence_handle *last_flush_fence;
+   bool has_unflushed_work;
+   UINT64 last_qpc_timestamp;
+   bool predication_active;
+
+   /* Deferred unbound RTV/DSV clears folded into the next matching FB bind. */
+   struct aurora_pending_clear pending_clears[AURORA_MAX_PENDING_CLEARS];
+   UINT pending_clear_count;
 
    /* Cached per-format CheckFormatSupport results (fast path for D2D/DWM). */
    UINT fmt_caps_cache[192];
@@ -609,6 +636,21 @@ void aurora_sync_framebuffer(struct aurora_device *dev);
 void aurora_sync_stage_resources(struct aurora_device *dev,
                                  enum aurora_stage stage);
 void aurora_sync_draw_state(struct aurora_device *dev);
+
+/* Deferred query sealing, centralized flush, and deferred clear helpers. */
+void aurora_seal_pending_event_queries_locked(struct aurora_device *dev,
+                                              struct pipe_fence_handle *fence);
+void aurora_flush_locked(struct aurora_device *dev,
+                         struct pipe_fence_handle **out_fence);
+void aurora_flush_all_pending_clears_locked(struct aurora_device *dev);
+void aurora_flush_pending_clears_for_res_locked(struct aurora_device *dev,
+                                                struct aurora_resource *res);
+void aurora_cancel_pending_clears_for_res_locked(struct aurora_device *dev,
+                                                 struct aurora_resource *res);
+void aurora_flush_mismatched_pending_clears_for_fb_locked(
+   struct aurora_device *dev, const struct pipe_framebuffer_state *fb);
+void aurora_apply_pending_clears_for_fb_locked(
+   struct aurora_device *dev, const struct pipe_framebuffer_state *fb);
 
 /* =========================================================================
  * DDI Entrypoints across modules

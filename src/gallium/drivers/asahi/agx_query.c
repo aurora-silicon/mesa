@@ -14,6 +14,7 @@
 #include "agx_abi.h"
 #include "agx_bo.h"
 #include "agx_device.h"
+#include "agx_public.h"
 #include "agx_state.h"
 #include "libagx.h"
 #include "libagx_dgc.h"
@@ -452,6 +453,16 @@ agx_get_query_result(struct pipe_context *pctx, struct pipe_query *pquery,
 {
    return agx_get_query_result_inner(pctx, pquery, wait, true, vresult);
 }
+
+#ifdef _WIN32
+bool
+agx_get_query_result_no_submit(struct pipe_context *pctx,
+                               struct pipe_query *pquery,
+                               union pipe_query_result *vresult)
+{
+   return agx_get_query_result_inner(pctx, pquery, false, false, vresult);
+}
+#endif
 
 static unsigned
 result_type_size(enum pipe_query_value_type result_type)

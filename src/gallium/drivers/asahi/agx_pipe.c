@@ -1444,6 +1444,21 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
 {
    struct agx_context *ctx = agx_context(pctx);
 
+   /* If the active batch we merged into has already been flushed, revert to
+    * the application's real framebuffer before clearing so we don't spawn a
+    * spurious batch with the unrequested attachment. Also mask out any clear
+    * bits for attachments not present in the app's real framebuffer. */
+   agx_unmerge_zs_if_inactive(ctx);
+   if (ctx->zs_merge) {
+      buffers &= ~PIPE_CLEAR_COLOR;
+      if (!buffers)
+         return;
+   } else if (ctx->no_zs_merge) {
+      buffers &= ~PIPE_CLEAR_DEPTHSTENCIL;
+      if (!buffers)
+         return;
+   }
+
    /* G17G clears a layer at a time, as it draws (agx_g17g_bind_layer). */
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
        !ctx->g17g_layer_split &&
@@ -3423,5 +3438,27 @@ agx_context_get_last_submit_fence(struct pipe_context *pctx,
    *out_sync_handle = (uint32_t)sync;
    *out_fence_value = val;
    return true;
+}
+
+bool
+agx_resource_has_active_writer(struct pipe_context *pctx,
+                               struct pipe_resource *prsrc)
+{
+   if (!pctx || !prsrc)
+      return false;
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_resource *rsrc = agx_resource(prsrc);
+   if (rsrc->bo) {
+      struct agx_batch *writer = agx_writer_get(ctx, rsrc->bo->handle);
+      if (writer && agx_batch_is_active(writer))
+         return true;
+   }
+   if (rsrc->separate_stencil && rsrc->separate_stencil->bo) {
+      struct agx_batch *writer =
+         agx_writer_get(ctx, rsrc->separate_stencil->bo->handle);
+      if (writer && agx_batch_is_active(writer))
+         return true;
+   }
+   return false;
 }
 #endif

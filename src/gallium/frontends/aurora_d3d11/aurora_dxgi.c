@@ -47,7 +47,7 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
    bool need_cpu_wait = false;
    aurora_lock(dev);
    if (dev->pctx) {
-      dev->pctx->flush(dev->pctx, NULL, 0);
+      aurora_flush_locked(dev, NULL);
       if (!src->is_direct_scanout) {
          if (agx_context_get_last_submit_fence(dev->pctx, &wait_sync, &wait_val)) {
             if (!dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb)
@@ -200,6 +200,11 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
          return E_INVALIDARG;
       }
    }
+   for (UINT i = 0; i < args->Resources; ++i) {
+      struct aurora_resource *r =
+         (struct aurora_resource *)(uintptr_t)args->pResources[i];
+      aurora_flush_pending_clears_for_res_locked(dev, r);
+   }
 
    struct aurora_resource *first =
       (struct aurora_resource *)(uintptr_t)args->pResources[0];
@@ -279,6 +284,8 @@ dxgi_blt_common(DXGI_DDI_HDEVICE hDevice, DXGI_DDI_HRESOURCE hDst,
    UINT dst_layer = dstSub / MAX2(dst->mip_levels, 1u);
 
    aurora_lock(dev);
+   aurora_flush_pending_clears_for_res_locked(dev, src);
+   aurora_flush_pending_clears_for_res_locked(dev, dst);
    bool can_blit =
       dev->screen != NULL &&
       !util_format_is_depth_or_stencil(dst->prsrc->format) &&
@@ -306,6 +313,7 @@ dxgi_blt_common(DXGI_DDI_HDEVICE hDevice, DXGI_DDI_HRESOURCE hDst,
       dev->pctx->resource_copy_region(dev->pctx, dst->prsrc, dst_level,
                                       dstLeft, dstTop, dst_layer,
                                       src->prsrc, src_level, &box);
+      dev->has_unflushed_work = true;
    } else if (can_blit) {
       struct pipe_blit_info info;
       memset(&info, 0, sizeof(info));
@@ -332,9 +340,10 @@ dxgi_blt_common(DXGI_DDI_HDEVICE hDevice, DXGI_DDI_HRESOURCE hDst,
       info.mask = PIPE_MASK_RGBA;
       info.filter = flags.Stretch ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
       dev->pctx->blit(dev->pctx, &info);
+      dev->has_unflushed_work = true;
    }
    if (flags.Present)
-      dev->pctx->flush(dev->pctx, NULL, 0);
+      aurora_flush_locked(dev, NULL);
    aurora_unlock(dev);
    return S_OK;
 }
@@ -375,12 +384,21 @@ aurora_DxgiResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
    struct aurora_device *dev = (struct aurora_device *)(uintptr_t)args->hDevice;
    if (!dev)
       return E_INVALIDARG;
-   /* Flush GPU commands so WDDM monitored fences / KMD write-sets order the
-    * shared-surface consumer (e.g. DWM minimize thumbnails) without stalling
-    * the CPU thread on a full GPU retirement wait. */
+   struct aurora_resource *res =
+      (struct aurora_resource *)(uintptr_t)args->hResource;
+   /* Flush ONLY the active writer batch of args->hResource (instead of
+    * unconditionally flushing all open batches via agx_flush_all) so the
+    * shared-surface consumer sees the latest writes without splitting
+    * unrelated in-progress render passes. */
    aurora_lock(dev);
-   if (dev->pctx)
-      dev->pctx->flush(dev->pctx, NULL, 0);
+   if (dev->pctx) {
+      if (res && res->prsrc && res->is_shared && dev->pctx->flush_resource) {
+         aurora_flush_pending_clears_for_res_locked(dev, res);
+         dev->pctx->flush_resource(dev->pctx, res->prsrc);
+      } else {
+         aurora_flush_locked(dev, NULL);
+      }
+   }
    aurora_unlock(dev);
    return S_OK;
 }
@@ -519,7 +537,7 @@ submit_mpo(struct aurora_device *dev, struct aurora_resource *res,
       }
       aurora_lock(dev);
       if (dev->pctx)
-         dev->pctx->flush(dev->pctx, NULL, 0);
+         aurora_flush_locked(dev, NULL);
       aurora_unlock(dev);
    }
 
