@@ -960,7 +960,7 @@ agx_d3dkmt_plan_m5_vm(const struct agxw_va_layout *layout,
    const struct {
       uint64_t base, end;
       bool required;
-   } windows[AGX_D3DKMT_MAX_VM_RESERVATIONS] = {
+   } windows[3] = {
       {AGX_ZERO_PAGE_ADDRESS, AGX_SCRATCH_PAGE_ADDRESS + AGX_D3DKMT_PAGE_SIZE,
        false},
       {m5.data_start, m5.data_end, true},
@@ -968,7 +968,66 @@ agx_d3dkmt_plan_m5_vm(const struct agxw_va_layout *layout,
    };
 
    uint64_t previous_end = 0;
-   for (uint32_t i = 0; i < AGX_D3DKMT_MAX_VM_RESERVATIONS; ++i) {
+   for (uint32_t i = 0; i < 3u; ++i) {
+      struct agx_d3dkmt_va_range r;
+
+      if (!plan_widen(windows[i].base, windows[i].end, &r) ||
+          r.base < previous_end ||
+          plan_overlaps(r.base, r.base + r.size, kernel_start, kernel_end) ||
+          plan_overlaps(r.base, r.base + r.size, layout->internal_start,
+                        layout->internal_end)) {
+         memset(plan, 0, sizeof(*plan));
+         return AGX_D3DKMT_ERR_INVAL;
+      }
+      previous_end = r.base + r.size;
+
+      if (!agxw_va_layout_range_is_user(layout, r.base, r.size)) {
+         if (windows[i].required) {
+            memset(plan, 0, sizeof(*plan));
+            return AGX_D3DKMT_ERR_INVAL;
+         }
+         plan->outside[plan->outside_count++] = r;
+         continue;
+      }
+      plan->ranges[plan->count++] = r;
+   }
+
+   return AGX_D3DKMT_OK;
+}
+
+int
+agx_d3dkmt_plan_g15c_vm(const struct agxw_va_layout *layout,
+                        uint64_t vm_start, uint64_t vm_end,
+                        uint64_t shader_base, uint64_t kernel_start,
+                        uint64_t kernel_end,
+                        struct agx_d3dkmt_vm_plan *plan)
+{
+   if (layout == NULL || plan == NULL || vm_start >= vm_end ||
+       shader_base < vm_start || (shader_base & (AGX_M5_SHADER_SIZE - 1)) ||
+       shader_base > UINT64_MAX - AGX_M5_SHADER_SIZE ||
+       shader_base + AGX_M5_SHADER_SIZE > vm_end ||
+       kernel_start >= kernel_end)
+      return AGX_D3DKMT_ERR_INVAL;
+   memset(plan, 0, sizeof(*plan));
+
+   /* J516c (G15C) native AGX3 windows, avoiding KMD's two 32-MiB-aligned
+    * driver ranges [0x10_0200_0000, 0x10_8000_0000) (compact slots/PB list)
+    * and [0x70_0000_0000, 0x71_0000_0000) (CLIENT_APERTURE). */
+   const struct {
+      uint64_t base, end;
+      bool required;
+   } windows[6] = {
+      {AGX_ZERO_PAGE_ADDRESS, AGX_SCRATCH_PAGE_ADDRESS + AGX_D3DKMT_PAGE_SIZE,
+       false},
+      {UINT64_C(0x1000000000), UINT64_C(0x1002000000), true},
+      {UINT64_C(0x1080000000), UINT64_C(0x1100000000), true},
+      {UINT64_C(0x4000000000), UINT64_C(0x7000000000), true},
+      {UINT64_C(0x7100000000), UINT64_C(0x8000000000), true},
+      {shader_base, shader_base + AGX_M5_SHADER_SIZE, true},
+   };
+
+   uint64_t previous_end = 0;
+   for (uint32_t i = 0; i < 6u; ++i) {
       struct agx_d3dkmt_va_range r;
 
       if (!plan_widen(windows[i].base, windows[i].end, &r) ||

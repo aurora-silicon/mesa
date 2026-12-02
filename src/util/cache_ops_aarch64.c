@@ -26,6 +26,41 @@
 #include "util/macros.h"
 #include "util/u_atomic.h"
 
+#ifdef _WIN32
+
+size_t
+util_cache_granularity(void)
+{
+   /* Windows ARM64 clears SCTLR_EL1.UCT and SCTLR_EL1.UCI, so EL0 cannot
+    * execute MRS CTR_EL0 or DC CVAC/CIVAC without trapping with
+    * STATUS_ILLEGAL_INSTRUCTION. Return a safe upper bound (128 B on Apple
+    * Silicon) and keep cache maintenance as EL0 memory barriers only; the
+    * WDDM KMD owns EL1 cache maintenance. */
+   return 128;
+}
+
+static void
+data_sync_bar(void)
+{
+   __asm volatile("dsb sy" ::: "memory");
+}
+
+void
+util_flush_range_no_fence(void *start, size_t size)
+{
+   (void)start;
+   (void)size;
+}
+
+void
+util_flush_inval_range_no_fence(void *start, size_t size)
+{
+   (void)start;
+   (void)size;
+}
+
+#else
+
 static uint32_t
 get_ctr_el0(void)
 {
@@ -137,6 +172,8 @@ util_flush_inval_range_no_fence(void *start, size_t size)
       p += l1_cacheline_size;
    }
 }
+
+#endif /* _WIN32 */
 
 void
 util_flush_range(void *p, size_t size)

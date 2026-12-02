@@ -44,25 +44,13 @@ hk_g17p_vdm_alias_free(struct agx_device *dev, uint64_t alias, uint64_t size);
 static uint64_t
 hk_g17p_vdm_alias_alloc(struct agx_device *dev, uint64_t size)
 {
-   simple_mtx_lock(&dev->vma_lock);
-   const uint64_t alias = util_vma_heap_alloc(
-      &dev->g17p_vdm_alias_heap, size, AIL_PAGESIZE);
-   simple_mtx_unlock(&dev->vma_lock);
-
-   if (agx_g17p_vdm_alias_range_valid(alias, size))
-      return alias;
-
-   if (alias)
-      hk_g17p_vdm_alias_free(dev, alias, size);
-   return 0;
+   return agx_vdm_alias_alloc(dev, size);
 }
 
 static void
 hk_g17p_vdm_alias_free(struct agx_device *dev, uint64_t alias, uint64_t size)
 {
-   simple_mtx_lock(&dev->vma_lock);
-   util_vma_heap_free(&dev->g17p_vdm_alias_heap, alias, size);
-   simple_mtx_unlock(&dev->vma_lock);
+   agx_vdm_alias_free(dev, alias, size);
 }
 
 VkResult

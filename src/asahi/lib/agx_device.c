@@ -156,12 +156,8 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
        * mapping if an unbind fails (for example, a quarantined VM). */
       int ret = agx_bo_bind(dev, NULL, bo->g17p_vdm_alias, bo->size, 0,
                             DRM_ASAHI_BIND_UNBIND);
-      if (!ret) {
-         simple_mtx_lock(&dev->vma_lock);
-         util_vma_heap_free(&dev->g17p_vdm_alias_heap, bo->g17p_vdm_alias,
-                            bo->size);
-         simple_mtx_unlock(&dev->vma_lock);
-      }
+      if (!ret)
+         agx_vdm_alias_free(dev, bo->g17p_vdm_alias, bo->size);
    }
 
    /* Native DRM drops the mapping on GEM close.
@@ -282,10 +278,110 @@ agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
 }
 #endif /* HAVE_LIBDRM */
 
+static inline uint64_t
+agx_vdm_alias_granularity(void)
+{
+#ifdef _WIN32
+   return UINT64_C(0x10000);
+#else
+   return AIL_PAGESIZE;
+#endif
+}
+
+static inline uint64_t
+agx_vdm_alias_aligned_size(uint64_t size_B)
+{
+   const uint64_t gran = agx_vdm_alias_granularity();
+   if (size_B == 0 || size_B > UINT64_MAX - (gran - 1))
+      return 0;
+   return ALIGN_POT(size_B, gran);
+}
+
+static uint64_t
+agx_vdm_alias_alloc_locked(struct agx_device *dev, uint64_t size_B)
+{
+   const uint64_t gran = agx_vdm_alias_granularity();
+   const uint64_t alloc_size = agx_vdm_alias_aligned_size(size_B);
+   if (!alloc_size)
+      return 0;
+#ifdef _WIN32
+   if (agx_bridge_vma_registered(dev))
+      return agx_bridge_vma_alloc_vdm_alias(dev, alloc_size, gran);
+#endif
+   return util_vma_heap_alloc(&dev->g17p_vdm_alias_heap, alloc_size, gran);
+}
+
+static void
+agx_vdm_alias_free_locked(struct agx_device *dev, uint64_t addr, uint64_t size_B)
+{
+   const uint64_t alloc_size = agx_vdm_alias_aligned_size(size_B);
+   if (!addr || !alloc_size)
+      return;
+#ifdef _WIN32
+   if (agx_bridge_vma_registered(dev)) {
+      agx_bridge_vma_free_vdm_alias(dev, addr, alloc_size);
+      return;
+   }
+#endif
+   util_vma_heap_free(&dev->g17p_vdm_alias_heap, addr, alloc_size);
+}
+
+uint64_t
+agx_vdm_alias_alloc(struct agx_device *dev, uint64_t size_B)
+{
+   if (!dev || !agx_chip_native_agx3(dev->chip))
+      return 0;
+   const uint64_t alloc_size = agx_vdm_alias_aligned_size(size_B);
+   if (!alloc_size)
+      return 0;
+
+   uint64_t alias = 0;
+#ifdef _WIN32
+   if (agx_bridge_vma_registered(dev)) {
+      alias = agx_bridge_vma_alloc_vdm_alias(dev, alloc_size,
+                                             agx_vdm_alias_granularity());
+   } else
+#endif
+   {
+      simple_mtx_lock(&dev->vma_lock);
+      alias = util_vma_heap_alloc(&dev->g17p_vdm_alias_heap, alloc_size,
+                                  agx_vdm_alias_granularity());
+      simple_mtx_unlock(&dev->vma_lock);
+   }
+
+   if (agx_g17p_vdm_alias_range_valid(alias, alloc_size))
+      return alias;
+
+   if (alias)
+      agx_vdm_alias_free(dev, alias, size_B);
+   return 0;
+}
+
+void
+agx_vdm_alias_free(struct agx_device *dev, uint64_t addr, uint64_t size_B)
+{
+   const uint64_t alloc_size = agx_vdm_alias_aligned_size(size_B);
+   if (!dev || !addr || !alloc_size)
+      return;
+#ifdef _WIN32
+   if (agx_bridge_vma_registered(dev)) {
+      agx_bridge_vma_free_vdm_alias(dev, addr, alloc_size);
+      return;
+   }
+#endif
+   simple_mtx_lock(&dev->vma_lock);
+   util_vma_heap_free(&dev->g17p_vdm_alias_heap, addr, alloc_size);
+   simple_mtx_unlock(&dev->vma_lock);
+}
+
 uint64_t
 agx_bo_get_g17p_vdm_alias(struct agx_device *dev, struct agx_bo *bo)
 {
    if (!bo || !agx_chip_native_agx3(dev->chip))
+      return 0;
+
+   const uint64_t alloc_size = agx_vdm_alias_aligned_size(bo->size);
+   if (!alloc_size)
       return 0;
 
    /* A screen may have several contexts. Serialize first publication so they
@@ -295,13 +391,12 @@ agx_bo_get_g17p_vdm_alias(struct agx_device *dev, struct agx_bo *bo)
       simple_mtx_lock(&dev->vma_lock);
       alias = bo->g17p_vdm_alias;
       if (!alias) {
-         alias = util_vma_heap_alloc(&dev->g17p_vdm_alias_heap, bo->size,
-                                     AIL_PAGESIZE);
+         alias = agx_vdm_alias_alloc_locked(dev, bo->size);
          if (alias) {
             const uint32_t flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE;
-            if (!agx_g17p_vdm_alias_range_valid(alias, bo->size) ||
+            if (!agx_g17p_vdm_alias_range_valid(alias, alloc_size) ||
                 agx_bo_bind(dev, bo, alias, bo->size, 0, flags)) {
-               util_vma_heap_free(&dev->g17p_vdm_alias_heap, alias, bo->size);
+               agx_vdm_alias_free_locked(dev, alias, bo->size);
                simple_mtx_unlock(&dev->vma_lock);
                return 0;
             }
