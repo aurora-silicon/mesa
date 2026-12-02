@@ -468,6 +468,7 @@ TEST(LocalRead, PhaseSplitDisjointAndLoadOnly)
 
 TEST(LocalRead, CapabilityPredicateAndChipGating)
 {
+   EXPECT_TRUE(agx_chip_local_read_tilebuffer(AGX_CHIP_G15S));
    EXPECT_TRUE(agx_chip_local_read_tilebuffer(AGX_CHIP_G16G));
    EXPECT_TRUE(agx_chip_local_read_tilebuffer(AGX_CHIP_G16S));
    EXPECT_TRUE(agx_chip_local_read_tilebuffer(AGX_CHIP_G16C));
@@ -479,7 +480,6 @@ TEST(LocalRead, CapabilityPredicateAndChipGating)
    EXPECT_FALSE(agx_chip_local_read_tilebuffer(AGX_CHIP_G13G));
    EXPECT_FALSE(agx_chip_local_read_tilebuffer(AGX_CHIP_G14G));
    EXPECT_FALSE(agx_chip_local_read_tilebuffer(AGX_CHIP_G15G));
-   EXPECT_FALSE(agx_chip_local_read_tilebuffer(AGX_CHIP_G15S));
    EXPECT_FALSE(agx_chip_local_read_tilebuffer(AGX_CHIP_G15C));
    EXPECT_FALSE(agx_chip_local_read_tilebuffer(AGX_CHIP_G18G));
 
@@ -491,13 +491,14 @@ TEST(LocalRead, CapabilityPredicateAndChipGating)
       const char *name;
    };
    const chip_gate_case cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, false, true, "G15S"},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false, true, "G16G"},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16S, false, true, "G16S"},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16C, false, true, "G16C"},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, true, "G17P"},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false, true, "G17S"},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15G, false, false, "G15G"},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, false, false, "G15S"},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15C, false, false, "G15C"},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, false, "G18G"},
    };
 
