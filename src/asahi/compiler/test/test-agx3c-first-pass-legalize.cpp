@@ -60,7 +60,8 @@ legalize_ra_and_pack(agx_context *ctx)
 }
 
 static agx_builder *
-make_agx3c_builder(void *mem, agx_shader_key *key, const agx3c_target &t)
+make_agx3c_builder(void *mem, agx_shader_key *key, const agx3c_target &t,
+                   mesa_shader_stage stage = MESA_SHADER_COMPUTE)
 {
    memset(key, 0, sizeof(*key));
    key->dev.encoding = AGX_ISA_ENCODING_AGX3C;
@@ -68,10 +69,32 @@ make_agx3c_builder(void *mem, agx_shader_key *key, const agx3c_target &t)
    key->dev.emit_agx3d = t.emit_agx3d;
    agx_builder *b = agx_test_builder(mem);
    b->shader->key = key;
-   b->shader->stage = MESA_SHADER_COMPUTE;
-   b->shader->nir = nir_shader_create(mem, MESA_SHADER_COMPUTE,
-                                      &agx_nir_options);
+   b->shader->stage = stage;
+   b->shader->nir = nir_shader_create(mem, stage, &agx_nir_options);
    return b;
+}
+
+TEST(AGX3CFirstPassLegalize, G18GMultisampleRgb565TileLoad)
+{
+   for (unsigned samples : {2u, 4u}) {
+      SCOPED_TRACE(samples);
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key;
+      agx_builder *b =
+         make_agx3c_builder(mem, &key, kTargets[1], MESA_SHADER_FRAGMENT);
+      key.fs.nr_samples = samples;
+      b->shader->allocated_vec = _mesa_hash_table_u64_create(b->shader);
+
+      agx_index mask = agx_mov_imm(b, 16, 1);
+      agx_index rgb = agx_vec_temp(b->shader, AGX_SIZE_16, 3);
+      agx_ld_tile_to(b, rgb, mask, agx_null(), AGX_FORMAT_F16, 0x7, 0,
+                     false, 0);
+      agx_unit_test(b, rgb);
+      agx_stop(b);
+
+      EXPECT_TRUE(legalize_ra_and_pack(b->shader));
+      ralloc_free(mem);
+   }
 }
 
 TEST(AGX3CFirstPassLegalize, UntiedLtnGtnFcmpselAndFcmp)
