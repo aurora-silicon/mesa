@@ -241,6 +241,12 @@ evaluate_case(enum agx_chip chip, enum desc_family family,
    const uint32_t border_u32 = fui(border);
 
    const uint64_t set0_base = 0x10000000ull;
+   const uint64_t root_base = 0x20000000ull;
+   const uint64_t sampler_heap = 0x30000000ull;
+   const uint64_t sampler_heap_pointer =
+      root_base + hk_root_descriptor_offset(sampler_heap_address);
+   const uint64_t sampler_word1_address =
+      sampler_heap + published_sampler_idx * HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE + 4;
    const uint32_t tex_base_off = layout->binding[0].offset;
    const uint32_t samp_base_off =
       layout->binding_count > 1 ? layout->binding[1].offset : tex_base_off;
@@ -290,8 +296,9 @@ evaluate_case(enum agx_chip chip, enum desc_family family,
                nir_def_replace(&tex->def, val);
             } else if (instr->type == nir_instr_type_intrinsic) {
                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-               CHECK(intr->intrinsic != nir_intrinsic_load_root_agx);
-               if (intr->intrinsic == nir_intrinsic_load_descriptor_set_agx) {
+               if (intr->intrinsic == nir_intrinsic_load_root_agx) {
+                  nir_def_replace(&intr->def, nir_imm_int64(&b, root_base));
+               } else if (intr->intrinsic == nir_intrinsic_load_descriptor_set_agx) {
                   CHECK(nir_intrinsic_desc_set(intr) == 0);
                   nir_def_replace(&intr->def, nir_imm_int64(&b, set0_base));
                }
@@ -302,53 +309,59 @@ evaluate_case(enum agx_chip chip, enum desc_family family,
    CHECK(shadow_taps == 1 && raw_one_taps == 1 && raw_zero_taps == 1);
    optimize(s);
 
-   /* Substitute the descriptor memory loads with the packed Gen10 texture
-    * word, Gen5 sampler word1, clamp-to-0 sentinel/index, and border[0]. */
-   nir_foreach_function_impl(impl, s) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr_safe(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            uint64_t off = UINT64_MAX;
-            if (intr->intrinsic == nir_intrinsic_load_global_constant_offset &&
-                nir_src_is_const(intr->src[0]) &&
-                nir_src_is_const(intr->src[1])) {
-               CHECK(nir_src_as_uint(intr->src[0]) == set0_base);
-               off = nir_src_as_uint(intr->src[1]);
-            } else if (intr->intrinsic == nir_intrinsic_load_global_constant &&
-                       nir_src_is_const(intr->src[0])) {
-               uint64_t addr = nir_src_as_uint(intr->src[0]);
-               CHECK(addr >= set0_base);
-               off = addr - set0_base;
-            } else {
-               continue;
-            }
+   /* Resolve the descriptor and root loads first, then the resulting
+    * sampler heap load. The software tail's bias is zero in this fixture. */
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               uint64_t addr;
+               if (intr->intrinsic == nir_intrinsic_load_global_constant_offset &&
+                   nir_src_is_const(intr->src[0]) &&
+                   nir_src_is_const(intr->src[1])) {
+                  addr = nir_src_as_uint(intr->src[0]) + nir_src_as_uint(intr->src[1]);
+               } else if (intr->intrinsic == nir_intrinsic_load_global_constant &&
+                          nir_src_is_const(intr->src[0])) {
+                  addr = nir_src_as_uint(intr->src[0]);
+               } else {
+                  continue;
+               }
 
-            nir_builder b = nir_builder_at(nir_before_instr(instr));
-            nir_def *val = NULL;
-            if (off == samp_base_off + native.clamp_0_sampler_index) {
-               CHECK(intr->def.bit_size == 16);
-               val = nir_imm_intN_t(&b, (uint16_t)clamp_0_idx, 16);
-            } else if (off == samp_base_off + native.sampler_index) {
-               CHECK(intr->def.bit_size == 16);
-               val = nir_imm_intN_t(&b, published_sampler_idx, 16);
-            } else if (off == samp_base_off + native.sampler + 4) {
-               CHECK(intr->def.bit_size == 32);
-               val = nir_imm_int(&b, samp_word1);
-            } else if (off == samp_base_off + native.border) {
-               CHECK(intr->def.bit_size == 32);
-               val = nir_imm_int(&b, border_u32);
-            } else if (off == tex_base_off + native.texture) {
-               CHECK(intr->def.bit_size == 32);
-               val = nir_imm_int(&b, tex_word0);
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_def *val = NULL;
+               const uint64_t off = addr - set0_base;
+               if (addr == sampler_heap_pointer) {
+                  CHECK(intr->def.bit_size == 64);
+                  val = nir_imm_int64(&b, sampler_heap);
+               } else if (addr == sampler_word1_address) {
+                  CHECK(intr->def.bit_size == 32);
+                  val = nir_imm_int(&b, samp_word1);
+               } else if (off == samp_base_off + native.clamp_0_sampler_index) {
+                  CHECK(intr->def.bit_size == 16);
+                  val = nir_imm_intN_t(&b, (uint16_t)clamp_0_idx, 16);
+               } else if (off == samp_base_off + native.sampler_index) {
+                  CHECK(intr->def.bit_size == 16);
+                  val = nir_imm_intN_t(&b, published_sampler_idx, 16);
+               } else if (off == samp_base_off + native.sampler + 4) {
+                  CHECK(intr->def.bit_size == 32);
+                  val = nir_imm_int(&b, 0);
+               } else if (off == samp_base_off + native.border) {
+                  CHECK(intr->def.bit_size == 32);
+                  val = nir_imm_int(&b, border_u32);
+               } else if (off == tex_base_off + native.texture) {
+                  CHECK(intr->def.bit_size == 32);
+                  val = nir_imm_int(&b, tex_word0);
+               }
+               CHECK(val != NULL);
+               nir_def_replace(&intr->def, val);
             }
-            CHECK(val != NULL);
-            nir_def_replace(&intr->def, val);
          }
       }
+      optimize(s);
    }
-   optimize(s);
    nir_validate_shader(s, "evaluated gen5 shadow gather border");
 
    const bool is_fixed = tex_type != AGX_TEXTURE_TYPE_FLOAT;
@@ -455,7 +468,7 @@ main(void)
     * border inside and outside [0, 1] across all 8 compare ops and both M5 and
     * G18G chip families. */
    const float fixed_refs[] = {-0.5f, 0.0f, 0.5f, 1.0f, 1.25f, 1.5f};
-   const float fixed_borders[] = {-0.25f, 0.0f, 0.25f, 0.75f, 1.0f, 1.5f};
+   const float fixed_borders[] = {-0.25f, 0.0f, 0.25f, 0.75f, 0.875f, 1.0f, 1.5f};
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
       for (unsigned f = 0; f < ARRAY_SIZE(funcs); ++f) {
          for (unsigned r = 0; r < ARRAY_SIZE(fixed_refs); ++r) {
