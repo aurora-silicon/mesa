@@ -10,6 +10,7 @@
 #include "nir_intrinsics.h"
 #include "nir_intrinsics_indices.h"
 #include "util/hash_table.h"
+#include "util/set.h"
 
 /*
  * Flatten small uniform ifs whose arms load from memory.
@@ -317,7 +318,8 @@ reads_memory(nir_intrinsic_instr *intr)
 }
 
 struct arm_cost {
-   unsigned count, loads, redirects;
+   unsigned count, loads, redirects, data_loads;
+   bool has_const_global;
 };
 
 /* Whether every instruction of `block` may run with its if's condition false
@@ -341,6 +343,11 @@ arm_is_flattenable(nir_shader *shader, nir_block *block, struct arm_cost *cost)
          if (nir_intrinsic_has_access(intr) &&
              (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
             return false;
+
+         if (intr->intrinsic == nir_intrinsic_load_global_constant)
+            cost->has_const_global = true;
+         else if (is_redirectable_load(intr))
+            cost->data_loads++;
 
          if (load_needs_redirect(shader, intr)) {
             cost->redirects++;
@@ -626,9 +633,128 @@ sink_common_store_shared(nir_builder *b, nir_block *block)
    return true;
 }
 
+/* Divergent small single-load guarded if eligible as part of a sibling
+ * tile-load burst (>= 4 in one CF list). Excludes load_global_constant so UBO
+ * reads remain intact for agx3_nir_lower_uniform_dma. */
+static bool
+is_divergent_burst_if(nir_shader *shader, nir_if *nif,
+                      const struct flatten_options *options)
+{
+   if (nif->control == nir_selection_control_dont_flatten ||
+       !nir_src_is_divergent(&nif->condition))
+      return false;
+
+   nir_block *prev_block = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
+   if (nir_block_ends_in_jump(prev_block))
+      return false;
+
+   nir_block *then_block = nir_if_first_then_block(nif);
+   nir_block *else_block = nir_if_first_else_block(nif);
+   if (nir_if_last_then_block(nif) != then_block ||
+       nir_if_last_else_block(nif) != else_block)
+      return false;
+
+   struct arm_cost tcost = {0}, ecost = {0};
+   if (!arm_is_flattenable(shader, then_block, &tcost) ||
+       !arm_is_flattenable(shader, else_block, &ecost))
+      return false;
+
+   unsigned total_loads = tcost.loads + ecost.loads;
+   unsigned total_data_loads = tcost.data_loads + ecost.data_loads;
+   unsigned total_count = tcost.count + ecost.count;
+   bool has_const_global = tcost.has_const_global || ecost.has_const_global;
+
+   /* One data load (plus at most one speculatable descriptor load). Cap the
+    * arm at 24 counted ops (3/8 of the 64-op uniform limit): enough for a
+    * 2D/3D index + byte offset + bounds/descriptor setup (~8-16 ops) while
+    * bounding speculative untaken ALU across a multi-if burst. */
+   return total_data_loads == 1 && total_loads <= 2 &&
+          total_loads <= options->max_loads &&
+          total_count <= MIN2(options->limit, 24u) && !has_const_global &&
+          (tcost.count == 0 || ecost.count == 0);
+}
+
+static bool
+block_breaks_burst_run(nir_block *block)
+{
+   nir_foreach_instr(instr, block) {
+      switch (instr->type) {
+      case nir_instr_type_alu:
+      case nir_instr_type_load_const:
+      case nir_instr_type_undef:
+      case nir_instr_type_phi:
+         break;
+      case nir_instr_type_intrinsic: {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_shared) {
+            if (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_ATOMIC))
+               return true;
+            break;
+         }
+         if (nir_intrinsic_can_reorder(intr))
+            break;
+         return true;
+      }
+      default:
+         return true;
+      }
+   }
+   return false;
+}
+
+static void
+flush_burst_run(struct set *burst_ifs, nir_if **run, unsigned *run_len)
+{
+   /* Require a contiguous run of >= 4 guarded loads (separated only by pure
+    * ALU or non-volatile store_shared, with no barriers or other CF nodes)
+    * before speculatively flattening divergent ifs: isolated 1-3 loads rarely
+    * amortize zero-page redirection on cold lanes, whereas >= 4 consecutive
+    * tile loads remove >= 4 serial load-wait barriers so global latencies
+    * overlap back-to-back and common tile-address ALU can hoist. */
+   if (*run_len >= 4) {
+      for (unsigned i = 0; i < *run_len; ++i)
+         _mesa_set_add(burst_ifs, run[i]);
+   }
+   *run_len = 0;
+}
+
+static void
+collect_burst_ifs(nir_shader *shader, struct exec_list *cf_list,
+                  const struct flatten_options *options, struct set *burst_ifs)
+{
+   nir_if *run[64];
+   unsigned run_len = 0;
+
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_block) {
+         if (block_breaks_burst_run(nir_cf_node_as_block(node)))
+            flush_burst_run(burst_ifs, run, &run_len);
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (is_divergent_burst_if(shader, nif, options)) {
+            if (run_len < ARRAY_SIZE(run)) {
+               run[run_len++] = nif;
+            } else {
+               _mesa_set_add(burst_ifs, nif);
+            }
+         } else {
+            flush_burst_run(burst_ifs, run, &run_len);
+         }
+         collect_burst_ifs(shader, &nif->then_list, options, burst_ifs);
+         collect_burst_ifs(shader, &nif->else_list, options, burst_ifs);
+      } else if (node->type == nir_cf_node_loop) {
+         flush_burst_run(burst_ifs, run, &run_len);
+         collect_burst_ifs(shader, &nir_cf_node_as_loop(node)->body, options,
+                           burst_ifs);
+      }
+   }
+   flush_burst_run(burst_ifs, run, &run_len);
+}
+
 static bool
 flatten_block(nir_builder *b, nir_block *block,
-              const struct flatten_options *options)
+              const struct flatten_options *options,
+              const struct set *burst_ifs)
 {
    if (nir_cf_node_is_first(&block->cf_node))
       return false;
@@ -641,13 +767,12 @@ flatten_block(nir_builder *b, nir_block *block,
    if (nir_block_ends_in_jump(prev_block))
       return false;
 
-   /* Only branches every lane takes the same way: a divergent if may run
-    * neither arm or one arm for a whole subgroup, and flattening it would run
-    * both every time. The one divergent shape worth that cost is
-    * agx_nir_opt_flatten_short_circuit_uniform_loads()'s. */
+   /* Divergent ifs are eligible here only in a qualified sibling burst.
+    * Short-circuit uniform-address loads have their own pass. */
    nir_if *nif = nir_cf_node_as_if(prev_node);
+   const bool in_burst = _mesa_set_search(burst_ifs, nif) != NULL;
    if (nif->control == nir_selection_control_dont_flatten ||
-       nir_src_is_divergent(&nif->condition))
+       (nir_src_is_divergent(&nif->condition) && !in_burst))
       return false;
 
    nir_block *then_block = nir_if_first_then_block(nif);
@@ -661,9 +786,9 @@ flatten_block(nir_builder *b, nir_block *block,
        !arm_is_flattenable(b->shader, else_block, &cost))
       return false;
 
-   /* Ifs without loads to redirect are peephole select's. */
-   if (cost.redirects == 0 || cost.loads > options->max_loads ||
-       cost.count > options->limit)
+   /* A qualified burst may already have safe, speculatable data loads. */
+   if ((!in_burst && cost.redirects == 0) ||
+       cost.loads > options->max_loads || cost.count > options->limit)
       return false;
 
    nir_def *cond = nif->condition.ssa;
@@ -709,16 +834,23 @@ agx_nir_opt_flatten_loads(nir_shader *shader, unsigned limit,
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      nir_metadata_require(impl, nir_metadata_divergence);
       nir_builder b = nir_builder_create(impl);
-      bool impl_progress = false;
+      bool sunk = false;
+      nir_foreach_block_safe(block, impl)
+         sunk |= sink_common_store_shared(&b, block);
+      if (sunk)
+         nir_progress(true, impl, nir_metadata_control_flow);
 
-      nir_foreach_block_safe(block, impl) {
-         impl_progress |= sink_common_store_shared(&b, block);
-         impl_progress |= flatten_block(&b, block, &options);
-      }
+      nir_metadata_require(impl, nir_metadata_divergence);
+      struct set *burst_ifs = _mesa_pointer_set_create(NULL);
+      collect_burst_ifs(shader, &impl->body, &options, burst_ifs);
 
-      progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+      bool flattened = false;
+      nir_foreach_block_safe(block, impl)
+         flattened |= flatten_block(&b, block, &options, burst_ifs);
+
+      _mesa_set_destroy(burst_ifs, NULL);
+      progress |= nir_progress(sunk || flattened, impl, nir_metadata_none);
    }
 
    return progress;

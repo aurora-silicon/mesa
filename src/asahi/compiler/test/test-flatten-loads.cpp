@@ -972,3 +972,80 @@ TEST_F(FlattenLoadsKeeps, StoreSharedMismatchedOrVolatileNotSunk)
       ralloc_free(b.shader);
    }
 }
+
+TEST_F(FlattenLoadsKeeps, DivergentBurstThresholdAndConstGlobalExclusion)
+{
+   auto run_burst = [](unsigned count, bool const_global) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "burst_threshold");
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = SLOT_J);
+      nir_def *acc = nir_imm_int(&b, 0);
+
+      for (unsigned k = 0; k < count; ++k) {
+         nir_if *nif = nir_push_if(&b, nir_ilt_imm(&b, gid, 16 + k));
+         nir_def *addr = nir_iadd_imm(&b, base, k * 4);
+         nir_def *v =
+            const_global
+               ? nir_load_global_constant(&b, 1, 32, addr, .align_mul = 4)
+               : nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+         nir_push_else(&b, nif);
+         nir_def *z = nir_imm_int(&b, 0);
+         nir_pop_if(&b, nif);
+         acc = nir_iadd(&b, acc, nir_if_phi(&b, v, z));
+      }
+      nir_store_global(&b, acc, out, .align_mul = 4);
+      bool changed = agx_nir_opt_flatten_loads(b.shader, 64, 4);
+      unsigned rem = count_ifs(b.shader);
+      nir_validate_shader(b.shader, "burst_threshold");
+      ralloc_free(b.shader);
+      return std::pair<bool, unsigned>{changed, rem};
+   };
+
+   /* 3 sibling divergent ifs stay unflattened; 4 flatten completely. */
+   auto r3 = run_burst(3, false);
+   EXPECT_FALSE(r3.first);
+   EXPECT_EQ(r3.second, 3u);
+
+   auto r4 = run_burst(4, false);
+   EXPECT_TRUE(r4.first);
+   EXPECT_EQ(r4.second, 0u);
+
+   /* 4 sibling load_global_constant ifs stay unflattened for uniform DMA. */
+   auto rc = run_burst(4, true);
+   EXPECT_FALSE(rc.first);
+   EXPECT_EQ(rc.second, 4u);
+}
+
+TEST_F(FlattenLoadsKeeps, BurstRequiresContiguousRun)
+{
+   /* 2 + 2 matching divergent ifs separated by a barrier must not flatten. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "burst_noncontiguous");
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *buf = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+
+   nir_def *acc = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i < 4; ++i) {
+      if (i == 2) {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+      }
+      nir_if *nif = nir_push_if(&b, nir_ult_imm(&b, gid, 64 + i));
+      nir_def *addr = nir_iadd(&b, buf, nir_u2u64(&b, nir_ishl_imm(&b, gid, 2)));
+      nir_def *v = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_push_else(&b, nif);
+      nir_def *z = nir_imm_int(&b, 0);
+      nir_pop_if(&b, nif);
+      acc = nir_iadd(&b, acc, nir_if_phi(&b, v, z));
+   }
+   nir_store_global(&b, acc, out, .align_mul = 4);
+
+   EXPECT_FALSE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
+   nir_validate_shader(b.shader, "burst_noncontiguous");
+   ralloc_free(b.shader);
+}
