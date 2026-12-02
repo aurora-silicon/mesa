@@ -1566,12 +1566,18 @@ lower_gen5_custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex,
       nir_def *tex_type = nir_iand_imm(b, nir_ushr_imm(b, tex_word0, 13), 7);
       nir_def *is_fixed = nir_ine_imm(b, tex_type, AGX_TEXTURE_TYPE_FLOAT);
 
-      static_assert(
-         offsetof(struct hk_sampled_image_descriptor_sw, sampler) == 0 &&
-            sizeof(((struct hk_sampled_image_descriptor_sw *)0)->sampler) == 8,
-         "Gen5 sampler word sits at native.sampler[0..7]");
-      nir_def *samp_word1 = load_resource_deref_desc(
-         b, 1, 32, sampler, plane_offset_B + native.sampler + 4, ctx);
+      /* Gen10 keeps LOD bias in the descriptor's software tail. The
+       * packed Gen5 comparison function is in the native sampler heap. */
+      nir_def *index = load_resource_deref_desc(
+         b, 1, 16, sampler, plane_offset_B + native.sampler_index, ctx);
+      nir_def *heap = load_root(
+         b, 1, 64,
+         nir_imm_int(b, hk_root_descriptor_offset(sampler_heap_address)), 8);
+      nir_def *addr = nir_iadd(
+         b, heap,
+         nir_imul_imm(b, nir_u2u64(b, index), HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE));
+      nir_def *samp_word1 =
+         load_speculatable(b, 1, 32, nir_iadd_imm(b, addr, 4), 4);
       nir_def *func = nir_iand_imm(b, nir_ushr_imm(b, samp_word1, 7), 7);
 
       nir_def *ref = nir_f2f32(b, tex->src[comparator].src.ssa);
