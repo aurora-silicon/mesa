@@ -664,13 +664,12 @@ is_divergent_burst_if(nir_shader *shader, nir_if *nif,
    unsigned total_count = tcost.count + ecost.count;
    bool has_const_global = tcost.has_const_global || ecost.has_const_global;
 
-   /* One data load (plus at most one speculatable descriptor load). Cap the
-    * arm at 24 counted ops (3/8 of the 64-op uniform limit): enough for a
-    * 2D/3D index + byte offset + bounds/descriptor setup (~8-16 ops) while
-    * bounding speculative untaken ALU across a multi-if burst. */
+   /* Keep address and predicate work small enough to avoid raising peak
+    * register pressure when four loads are live across the former branches.
+    * Allow one data load plus at most one speculatable descriptor load. */
    return total_data_loads == 1 && total_loads <= 2 &&
           total_loads <= options->max_loads &&
-          total_count <= MIN2(options->limit, 24u) && !has_const_global &&
+          total_count <= MIN2(options->limit, 12u) && !has_const_global &&
           (tcost.count == 0 || ecost.count == 0);
 }
 

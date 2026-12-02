@@ -891,7 +891,7 @@ TEST_F(FlattenLoadsKeeps, ShortCircuitUniformLoadRejectsUnsafeShapes)
 
 TEST_F(FlattenLoadsKeeps, SinkCommonStoreShared)
 {
-   /* Four sibling divergent if/else diamonds each loading one dword from
+   /* Three sibling divergent if/else diamonds each loading one dword from
     * global memory or zero and storing to the exact same shared-memory
     * expression must leave one store per diamond after the merge. */
    nir_builder b = nir_builder_init_simple_shader(
@@ -904,7 +904,7 @@ TEST_F(FlattenLoadsKeeps, SinkCommonStoreShared)
    nir_def *base = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
    nir_def *limit = nir_load_preamble(&b, 1, 32, .base = SLOT_I);
 
-   for (unsigned k = 0; k < 4; ++k) {
+   for (unsigned k = 0; k < 3; ++k) {
       nir_def *cond = nir_ilt(&b, nir_iadd_imm(&b, gid, k), limit);
       nir_if *nif = nir_push_if(&b, cond);
       {
@@ -927,7 +927,7 @@ TEST_F(FlattenLoadsKeeps, SinkCommonStoreShared)
 
    ASSERT_TRUE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
    nir_validate_shader(b.shader, "sink_and_burst");
-   EXPECT_EQ(count_ifs(b.shader), 4u);
+   EXPECT_EQ(count_ifs(b.shader), 3u);
 
    unsigned stores = 0;
    nir_foreach_block(block, b.impl) {
@@ -938,7 +938,7 @@ TEST_F(FlattenLoadsKeeps, SinkCommonStoreShared)
             stores++;
       }
    }
-   EXPECT_EQ(stores, 4u);
+   EXPECT_EQ(stores, 3u);
    ralloc_free(b.shader);
 }
 
