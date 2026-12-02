@@ -78,6 +78,8 @@
  * CASE_RESERVE uses the reserve-unmap overlay instead. */
 #define CASE_RESERVE   (1u << 0)
 #define CASE_ALIAS     (1u << 1)
+/* A retained image pointer across a relocation of the shared BO map. */
+#define CASE_RETAINED_RELOC (1u << 9)
 #define CASE_MAP_FIRST (1u << 2)
 
 static const struct {
@@ -86,6 +88,7 @@ static const struct {
 } cases[] = {
    {"placed_map_after_bind_then_unmap", 0},
    {"reserve_unmap_after_bind", CASE_RESERVE},
+   {"image_retained_map_survives_shared_relocation", CASE_RETAINED_RELOC},
    {"aliased_images_survive_placed_map", CASE_ALIAS},
    /* The app-first order must leave the internal BO map independent. */
    {"map_before_bind_keeps_maps_independent", CASE_MAP_FIRST},
@@ -262,11 +265,76 @@ mock_mem_init(struct hk_device_memory *mem, struct agx_bo *bo)
                    "map_size=%zu", (mem)->map, (mem)->map_size);            \
    } while (0)
 
+/*
+ * chriskearney's sequence, as a case: an image retains a pointer into the BO's
+ * shared mapping, and a placed map that has to relocate that shared mapping
+ * unmaps it (agx_bo_map_placed, agx_device.h). The retained pointer must
+ * survive the relocation: either the shared mapping keeps its address, or the
+ * retained pointer is repaired. The mock backs the BO with one tmpfile, so
+ * both mappings show the same bytes; what is under test is the ADDRESS the
+ * image kept, not the contents.
+ */
+static int
+image_retained_map_survives_shared_relocation(void)
+{
+   struct mock_state m;
+   struct hk_device_memory mem;
+   int rc = 1;
+   const char *name = "image_retained_map_survives_shared_relocation";
+
+   if (!mock_bo_init(&m, BO_SIZE))
+      CASE_FAIL("tmpfile/ftruncate for the BO failed");
+
+   mock_mem_init(&mem, &m.bo);
+
+   /* The image's retained pointer: the shared BO mapping plus the bind offset,
+    * exactly as hk_image_plane_bind computes plane->map. */
+   void *internal = agx_bo_map(&m.bo);
+   if (internal == NULL)
+      CASE_FAIL("internal map returned NULL");
+   uint8_t *image_a = (uint8_t *)internal + BIND_OFF_A;
+   uint8_t pat_a[CANARY_LEN];
+   memset(pat_a, 0x5A, sizeof(pat_a));
+   memcpy(image_a, pat_a, sizeof(pat_a));
+
+   /* A placed map at a different address: the relocation branch in
+    * agx_bo_map_placed unmaps the shared mapping and maps it again. */
+   void *placed = reserve_placed_address(&m, ALLOC_SIZE);
+   if (placed == NULL)
+      CASE_FAIL("could not reserve the placed target address");
+   void *relocated = agx_bo_map_placed(&m.bo, placed, ALLOC_SIZE);
+   if (relocated == NULL)
+      CASE_FAIL("relocated shared map returned NULL");
+   if (relocated == placed)
+      CASE_FAIL("shared mapping was not relocated");
+
+   /* The retained pointer must still read its own bytes. */
+   uint8_t readback[CANARY_LEN];
+   if (!guarded_copy(readback, image_a, CANARY_LEN))
+      CASE_FAIL("host copy through the retained image mapping faults after the "
+                "shared mapping was relocated");
+   if (memcmp(readback, pat_a, CANARY_LEN) != 0)
+      CASE_FAIL("retained image mapping was destroyed or reused: canary "
+                "mismatch");
+
+   printf("PASS %s\n", name);
+   rc = 0;
+
+out:
+   mock_bo_cleanup(&m);
+   return rc;
+}
+
 static int
 run_case(const char *name, unsigned flags)
 {
    struct mock_state m;
    int rc = 1;
+
+   /* The retained-pointer-across-relocation case stands alone: it needs the
+    * relocation path, not the application teardown the other cases drive. */
+   if (flags & CASE_RETAINED_RELOC)
+      return image_retained_map_survives_shared_relocation();
 
    if (!mock_bo_init(&m, BO_SIZE))
       CASE_FAIL("tmpfile/ftruncate for the BO failed");
