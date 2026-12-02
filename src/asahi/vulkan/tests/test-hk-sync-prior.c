@@ -1524,7 +1524,17 @@ test_g17p_vertex_after_memory_writers(void)
         after_alias->sync.resolved.ta_split == !stale);
    }
 
-   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G15S, true);
+   {
+      struct hk_cmd_buffer *g15s = timestamp_cmd(AGX_CHIP_G15S, true);
+      struct hk_cs *plain = add(g15s, false);
+      hk_sync_barrier(g15s, HK_SYNC_ALL, HK_SYNC_ALL);
+      struct hk_cs *next = add(g15s, false);
+      T("G15S: vertex half drops attachment-only render dependency",
+        next->sync.dep[HK_SYNC_VDM].cut == plain &&
+        next->sync.dep_ta[HK_SYNC_VDM].cut == NULL);
+   }
+
+   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G15C, true);
    struct hk_cs *plain = add(cmd, false);
    hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
    struct hk_cs *next = add(cmd, false);

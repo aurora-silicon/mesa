@@ -2768,16 +2768,19 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             if (stage_prefixes || m5_staged_v2)
                cmd.legacy.flags |= DRM_ASAHI_RENDER_STAGE_PREFIXES;
 
-            /* Native HAL200: a render whose vertex half depends on less
-             * compute work than its fragment half (image-only producers
+            /* Native HAL200 and G15S: a render whose vertex half depends on
+             * less compute work than its fragment half (image-only producers
              * ordered by image barriers, fragment-only destinations) goes as
              * a staged render: the kernel orders its tiling kick after the
              * narrower prefixes alone, so its vertex work overlaps compute
              * work that only its fragment half waits for. Every other render
              * keeps the forms below, which the kernel can publish directly.
              */
+            const bool staged_overlap_chip =
+               agx_chip_native_hal200(dev->dev.chip) ||
+               dev->dev.chip == AGX_CHIP_G15S;
             bool g17p_staged =
-               agx_chip_native_hal200(dev->dev.chip) &&
+               staged_overlap_chip &&
                !queue->sync.serialize && queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
@@ -2816,14 +2819,14 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                          sync->prior[HK_SYNC_VDM] == 0))
                cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
 
-            /* Native HAL200: a vertex half that still names earlier renders
-             * can use the fragment-only barriers too when the order of tiling
-             * kicks already covers what it names. Otherwise, when the vertex
-             * half still depends on an earlier render than the fragment half,
-             * send the narrower tiling prefix via a staged render instead of
-             * stalling tiling on the whole prefix. A staged render takes
+            /* Native HAL200 and G15S: a vertex half that still names earlier
+             * renders can use the fragment-only barriers too when the order of
+             * tiling kicks already covers what it names. Otherwise, when the
+             * vertex half still depends on an earlier render than the fragment
+             * half, send the narrower tiling prefix via a staged render instead
+             * of stalling tiling on the whole prefix. A staged render takes
              * neither FRAGMENT_BARRIERS nor part in ta_cover. */
-            if (agx_chip_native_hal200(dev->dev.chip) && !g17p_staged &&
+            if (staged_overlap_chip && !g17p_staged &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
                 (dev->dev.params.features &
                  DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)) {
