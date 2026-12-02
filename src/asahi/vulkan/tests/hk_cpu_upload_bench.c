@@ -785,7 +785,8 @@ reuse_correctness(struct fixture *f)
    }
    cs->variants[0].root_descriptor_size = small_B;
    const enum agx_chip trimmed_chips[] = {
-      AGX_CHIP_G17P, AGX_CHIP_G16G, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C
+      AGX_CHIP_G15S, AGX_CHIP_G17P, AGX_CHIP_G16G, AGX_CHIP_G17G, AGX_CHIP_G17S,
+      AGX_CHIP_G17C
    };
    const size_t gfx_small_B =
       ALIGN_POT(hk_root_descriptor_offset(push) + 16, 16);

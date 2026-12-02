@@ -43,6 +43,13 @@ hk_local_read_tilebuffer(enum agx_chip chip)
            agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2);
 }
 
+static inline bool
+hk_gfx_root_trim_supported(enum agx_chip chip)
+{
+   return agx_chip_native_hal200(chip) || agx_chip_g17_m5(chip) ||
+          chip == AGX_CHIP_G15S;
+}
+
 struct hk_physical_device;
 struct hk_compute_pair_info;
 struct hk_compute_pair_producer;

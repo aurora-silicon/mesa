@@ -7308,8 +7308,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * every driver-synthesized root load while trimming unused push-constant,
     * dynamic-buffer and trailing tail bytes. Round up for native
     * uniform/global load granularity. Every other stage keeps the whole table. */
-   const bool gfx_trimmed_root =
-      agx_chip_native_hal200(dev->dev.chip) || agx_chip_g17_m5(dev->dev.chip);
+   const bool gfx_trimmed_root = hk_gfx_root_trim_supported(dev->dev.chip);
    shader->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
    if (sw_stage == MESA_SHADER_COMPUTE ||
        (gfx_trimmed_root &&

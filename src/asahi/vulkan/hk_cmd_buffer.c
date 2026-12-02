@@ -5634,8 +5634,7 @@ hk_agx3_upload_graphics_program(struct hk_cmd_buffer *cmd,
    struct hk_g17p_graphics_ioto_cache_entry *cached = &agfx->g17p_ioto[stage];
    const uint64_t root =
       stage && !s->info.agx3_gen1_fragment_rq &&
-            (agx_chip_g17_m5(dev->dev.chip) ||
-             agx_chip_native_hal200(dev->dev.chip))
+            hk_gfx_root_trim_supported(dev->dev.chip)
          ? hk_agx3_fragment_root(cmd, s)
          : agfx->root;
    const struct hk_shader *hw_vs =
