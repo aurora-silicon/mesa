@@ -65,6 +65,28 @@ struct hk_queue {
     * Sparse image remaps submit this record before their signal operations. */
    struct agx_bo *g17p_sstt_flush_bo;
 
+#ifdef _WIN32
+   /* Per-queue persistently mapped ring BO for packed M5 compute streams on
+    * Windows, retired against queue->drm.syncobj timeline points without
+    * per-submit BO churn or extra binary syncobjs. */
+#define HK_WIN32_PACK_RING_SIZE  (2u * 1024u * 1024u)
+#define HK_WIN32_PACK_RING_SLOTS 64u
+   struct {
+      struct agx_bo *bo;
+      uint8_t *map;
+      uint32_t head;
+      uint32_t tail;
+      uint32_t count;
+      uint32_t write_pos;
+      bool poisoned;
+      struct {
+         uint32_t offset;
+         uint32_t size;
+         uint64_t point;
+      } slots[HK_WIN32_PACK_RING_SLOTS];
+   } pack_ring;
+#endif
+
    /* Kinds of streams this queue has ever run, see hk_sync.h. */
    struct hk_sync_queue sync;
 

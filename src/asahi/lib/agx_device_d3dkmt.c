@@ -96,6 +96,15 @@ static_assert(AGX_D3DKMT_SUPPORTED_FEATURES == DRM_ASAHI_FEATURE_SOFT_FAULTS,
               "features the D3DKMT winsys carries");
 static_assert(AGX_D3DKMT_G17_FEATURE_VM_STATUS == DRM_ASAHI_FEATURE_VM_STATUS,
               "G17 VM_STATUS feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_COMPUTE_MATRIX ==
+                 DRM_ASAHI_FEATURE_COMPUTE_MATRIX,
+              "G17 COMPUTE_MATRIX feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES ==
+                 DRM_ASAHI_FEATURE_COMPUTE_RESOURCES,
+              "G17 COMPUTE_RESOURCES feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION ==
+                 DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION,
+              "G17 COMPUTE_VISIBLE_COMPLETION feature bit");
 static_assert(AGX_D3DKMT_PARAM_GROUP_VM_STATUS ==
                  DRM_ASAHI_PARAM_GROUP_VM_STATUS,
               "GET_PARAMS group VM_STATUS");
@@ -266,6 +275,30 @@ agx_d3dkmt_wait_fence(struct agx_d3dkmt_winsys *ws, agx_kmt_handle fence,
    if (timeout_ms != AGX_D3DKMT_INFINITE)
       return agx_d3dkmt_poll_cpu_fences(current, values, 1, true, timeout_ms,
                                         NULL);
+
+   {
+      LARGE_INTEGER qpc_freq = {0}, spin_start = {0};
+      if (QueryPerformanceFrequency(&qpc_freq) && qpc_freq.QuadPart > 0) {
+         QueryPerformanceCounter(&spin_start);
+         LONGLONG spin_budget = (qpc_freq.QuadPart * 500ll) / 1000000ll;
+         for (;;) {
+            state = agx_d3dkmt_cpu_wait_probe(current, values, 1, true, NULL);
+            if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
+               MemoryBarrier();
+               return 0;
+            }
+            if (state == AGX_D3DKMT_CPU_WAIT_INVALID) {
+               errno = EIO;
+               return -1;
+            }
+            LARGE_INTEGER now_qpc;
+            QueryPerformanceCounter(&now_qpc);
+            if (now_qpc.QuadPart - spin_start.QuadPart >= spin_budget)
+               break;
+            YieldProcessor();
+         }
+      }
+   }
 
    struct agx_kmt_waitsyncfromcpu wait = {
       .hDevice = ws->device,
@@ -2026,15 +2059,17 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       }
       if (primary->conservative_primaries) {
          resolved_primary.observed = true;
-         simple_mtx_lock(&dev->bo_map_lock);
-         for (uint32_t handle = 0; handle < dev->max_handle; handle++) {
-            struct agx_bo *bo = agx_lookup_bo(dev, handle);
-            if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
-                (bo->flags & AGX_BO_PRIMARY) == 0)
-               continue;
-            agx_primary_write_add(&resolved_primary, bo->va->addr, bo->size);
+         if (ws->primary_bo_count != 0) {
+            simple_mtx_lock(&dev->bo_map_lock);
+            for (uint32_t handle = 0; handle < dev->max_handle; handle++) {
+               struct agx_bo *bo = agx_lookup_bo(dev, handle);
+               if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
+                   (bo->flags & AGX_BO_PRIMARY) == 0)
+                  continue;
+               agx_primary_write_add(&resolved_primary, bo->va->addr, bo->size);
+            }
+            simple_mtx_unlock(&dev->bo_map_lock);
          }
-         simple_mtx_unlock(&dev->bo_map_lock);
          if (resolved_primary.incomplete ||
              resolved_primary.count > AGX_PRIMARY_WRITE_RANGES) {
             if (agx_d3dkmt_v6_first(ws, AGX_D3DKMT_V6_WRITE_SET))

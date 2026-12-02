@@ -1004,7 +1004,7 @@ agx_d3dkmt_published_features(uint64_t kmd_features, bool g17)
 {
    const uint64_t carried =
       AGX_D3DKMT_SUPPORTED_FEATURES |
-      (g17 ? AGX_D3DKMT_G17_FEATURE_VM_STATUS : 0);
+      (g17 ? AGX_D3DKMT_G17_SUPPORTED_FEATURES : 0);
    return kmd_features & carried;
 }
 

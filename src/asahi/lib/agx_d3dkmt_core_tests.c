@@ -1617,17 +1617,18 @@ test_vm_status_refused_then_signalled(void)
    const uint64_t soft_faults = UINT64_C(1) << 0;
    const uint64_t mirror = UINT64_C(1) << 11;
 
-   /* Published features: exactly today's word unless a G17 KMD sets bit 1. */
+   /* Published features: base mask on non-G17, plus G17 compute/VM_STATUS
+    * bits when a G17 KMD advertises them. */
    for (unsigned bit = 0; bit < 64; ++bit) {
       const uint64_t kmd = UINT64_C(1) << bit;
       CHECK_EQ(agx_d3dkmt_published_features(kmd, false),
                kmd & AGX_D3DKMT_SUPPORTED_FEATURES);
       CHECK_EQ(agx_d3dkmt_published_features(kmd, true),
                kmd & (AGX_D3DKMT_SUPPORTED_FEATURES |
-                      AGX_D3DKMT_G17_FEATURE_VM_STATUS));
+                      AGX_D3DKMT_G17_SUPPORTED_FEATURES));
    }
    CHECK_EQ(agx_d3dkmt_published_features(UINT64_MAX, true),
-            soft_faults | AGX_D3DKMT_G17_FEATURE_VM_STATUS);
+            soft_faults | AGX_D3DKMT_G17_SUPPORTED_FEATURES);
    CHECK_EQ(agx_d3dkmt_published_features(soft_faults | mirror, true),
             soft_faults);
 

@@ -330,9 +330,96 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
       goto out;
    }
 
+   if (ms == 0) {
+      errno = ETIME;
+      ret = -1;
+      goto out;
+   }
+
+   /* Spin briefly (up to 500 us) on both finite and infinite waits to catch
+    * fast compute kicks and vkQueueWaitIdle roundtrips with zero syscall /
+    * context-switch overhead before blocking in the kernel. */
+   ULONGLONG start_ms = (ms != AGX_D3DKMT_INFINITE) ? GetTickCount64() : 0;
+   LARGE_INTEGER qpc_freq = {0}, spin_start = {0};
+   if (QueryPerformanceFrequency(&qpc_freq) && qpc_freq.QuadPart > 0) {
+      QueryPerformanceCounter(&spin_start);
+      LONGLONG spin_budget = (qpc_freq.QuadPart * 500ll) / 1000000ll;
+      for (;;) {
+         state = agx_d3dkmt_cpu_wait_probe(current, values, num_handles,
+                                           wait_any, first_signaled);
+         if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
+            MemoryBarrier();
+            ret = 0;
+            goto out;
+         }
+         if (state == AGX_D3DKMT_CPU_WAIT_INVALID) {
+            errno = EIO;
+            ret = -1;
+            goto out;
+         }
+         LARGE_INTEGER now_qpc;
+         QueryPerformanceCounter(&now_qpc);
+         if (now_qpc.QuadPart - spin_start.QuadPart >= spin_budget)
+            break;
+         YieldProcessor();
+      }
+   }
+
    if (ms != AGX_D3DKMT_INFINITE) {
+      ULONGLONG elapsed = GetTickCount64() - start_ms;
+      if (elapsed >= ms) {
+         errno = ETIME;
+         ret = -1;
+         goto out;
+      }
+      DWORD rem_ms = (DWORD)(ms - elapsed);
+      HANDLE hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+      if (hEvent != NULL) {
+         struct agx_kmt_waitsyncfromcpu wait_ev = {
+            .hDevice = ws->device,
+            .ObjectCount = num_handles,
+            .ObjectHandleArray = kmt,
+            .FenceValueArray = values,
+            .hAsyncEvent = hEvent,
+            .Flags = wait_any ? AGX_KMT_WAITCPU_WAITANY : 0,
+         };
+         agx_kmt_status st_ev =
+            ws->fns.WaitForSynchronizationObjectFromCpu(&wait_ev);
+         if (AGX_KMT_SUCCESS(st_ev)) {
+            DWORD wres = WaitForSingleObject(hEvent, rem_ms);
+            CloseHandle(hEvent);
+            if (wres == WAIT_OBJECT_0) {
+               MemoryBarrier();
+               state = agx_d3dkmt_cpu_wait_probe(current, values, num_handles,
+                                                 wait_any, first_signaled);
+               if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
+                  ret = 0;
+                  goto out;
+               }
+               errno = EIO;
+               ret = -1;
+               goto out;
+            }
+            if (wres == WAIT_TIMEOUT) {
+               state = agx_d3dkmt_cpu_wait_probe(current, values, num_handles,
+                                                 wait_any, first_signaled);
+               if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
+                  MemoryBarrier();
+                  ret = 0;
+                  goto out;
+               }
+               errno = ETIME;
+               ret = -1;
+               goto out;
+            }
+            errno = EIO;
+            ret = -1;
+            goto out;
+         }
+         CloseHandle(hEvent);
+      }
       ret = agx_d3dkmt_poll_cpu_fences(current, values, num_handles, wait_any,
-                                        ms, first_signaled);
+                                       rem_ms, first_signaled);
       goto out;
    }
 

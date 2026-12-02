@@ -1642,28 +1642,26 @@ hk_m5_compute_resources(struct hk_cs *cs, uint32_t scratch_B,
 }
 
 /*
- * M5 (J813): one dispatch per compute control stream. The M5 compute
- * admission (the J813 KMD, as Linux m5 drm.rs M5_COMPUTE_STREAM_BYTES) takes
- * exactly one 44-byte dispatch record and the 4-byte terminator; a longer
- * stream is refused. Return the stream the next dispatch record goes into:
- * `cs` itself while it holds no dispatch, otherwise a new stream in the slot
- * that holds the newest stream of `cs`'s chain, created where an appended
- * record would have been (hk_cmd_buffer_get_cs_general()).
- *
- * The move happens immediately before a record is written, never when a
- * stream is only fetched: no stream is left empty, and a barrier recorded
- * after a dispatch still strengthens (or is elided into) that dispatch's own
- * barrier word in place, exactly as before (hk_cdm_flush()). Callers that
- * keep one stream pointer across several dispatches follow m5_successor.
+ * M5 (J813): linear multi-dispatch compute control streams (up to 64 KiB,
+ * no CDM stream links). Keep appending dispatches to the current stream while
+ * it fits linearly without triggering a stream link in hk_ensure_cs_has_space
+ * (which reserves 0x2000 + padding). Once a stream approaches capacity, seal
+ * and rotate to a fresh stream in the same slot with hk_sync_stream_follow().
  */
 static struct hk_cs *
 hk_m5_dispatch_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
-   while ((cs->m5_dispatch_sealed || cs->current != cs->start) &&
-          cs->m5_successor)
+   while (cs->m5_dispatch_sealed && cs->m5_successor)
       cs = cs->m5_successor;
-   if (!cs->m5_dispatch_sealed && cs->current == cs->start)
+
+   const size_t used = (size_t)((uint8_t *)cs->current - (uint8_t *)cs->start);
+   const size_t rem = (size_t)((uint8_t *)cs->end - (uint8_t *)cs->current);
+   if (!cs->m5_dispatch_sealed && !cs->stream_linked &&
+       used + 64u <= 65532u &&
+       hk_cs_space_fits(rem, 0x2000u + 64u, AGX_CDM_STREAM_LINK_LENGTH))
       return cs;
+
+   cs->m5_dispatch_sealed = true;
 
    struct hk_cs **slots[] = {
       &cmd->current_cs.cs,
@@ -1837,7 +1835,6 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       return;
    }
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
-   cs->m5_dispatch_sealed = true;
    if (flags == 5) {
       /* M5's strong launch tail has memory scope. */
       cs->strong_flush_end = cs->current;
@@ -1896,8 +1893,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (internal && s->info.stage != MESA_SHADER_VERTEX && s->data_size)
       goto refused;
    if (!internal) {
-      cmd->state.cs.descriptors.root.cs.constant_data_addr = s->data_size
-         ? hk_pool_upload(cmd, s->data_ptr, s->data_size, HK_MIN_UBO_ALIGNMENT) : 0;
+      cmd->state.cs.descriptors.root.cs.constant_data_addr =
+         hk_cmd_upload_constants(cmd, s, MESA_SHADER_COMPUTE);
       if (s->data_size && !cmd->state.cs.descriptors.root.cs.constant_data_addr)
          return;
    }
@@ -2075,7 +2072,6 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!appended)
       goto refused;
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
-   cs->m5_dispatch_sealed = true;
    cs->weak_barrier_end = cs->current;
    cs->app_dispatch_end = app_dispatch ? cs->current : NULL;
    hk_m5_compute_resources(cs, desc.scratch_size, 0,

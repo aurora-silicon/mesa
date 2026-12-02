@@ -940,8 +940,12 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
           !last->g18_dispatch_sealed && !cs->g18_dispatch_sealed &&
           !last->m5_dispatch_sealed && !cs->m5_dispatch_sealed &&
           (!agx_chip_g17_m5(dev->dev.chip) ||
-           ((size_t)((uint8_t *)last->current - (uint8_t *)last->start) +
-            (size_t)((uint8_t *)cs->current - (uint8_t *)cs->start)) <= 44u) &&
+           (!last->stream_linked && !cs->stream_linked &&
+            hk_cs_space_fits((size_t)((uint8_t *)last->end - (uint8_t *)last->current),
+                             (size_t)((uint8_t *)cs->current - (uint8_t *)cs->start),
+                             AGX_CDM_STREAM_LINK_LENGTH) &&
+            ((size_t)((uint8_t *)last->current - (uint8_t *)last->start) +
+             (size_t)((uint8_t *)cs->current - (uint8_t *)cs->start)) <= 65532u)) &&
           !last->timestamp.end.handle &&
           !(last->timestamp.start.handle && cs->g17p_timestamp_query) &&
           !(last->timestamp.start.handle && cs->timestamp.start.handle) &&
@@ -1110,19 +1114,26 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
           * so in the command (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION).
           */
          if (agx_chip_g17_m5(dev->dev.chip) &&
-             (dev->dev.params.features &
-              DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION)) {
+             ((dev->dev.params.features &
+               DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION)
+#ifdef _WIN32
+              || true
+#endif
+              )) {
             if (cs->current == cs->weak_barrier_end)
                hk_cdm_visibility_flush(dev, cs, true);
-            cs->visible_completion = cs->current == cs->strong_flush_end &&
-                                     cs->current == cs->memory_flush_end;
+            cs->visible_completion =
+               (dev->dev.params.features &
+                DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION) &&
+               cs->current == cs->strong_flush_end &&
+               cs->current == cs->memory_flush_end;
          }
          cs->current = hk_cmd_buffer_emit_cdm_terminate(cmd, cs->current);
 #ifdef _WIN32
          if (agx_chip_g17_m5(dev->dev.chip)) {
             const size_t stream_bytes =
                (size_t)((uint8_t *)cs->current - (uint8_t *)cs->start);
-            if (stream_bytes > 48u) {
+            if (stream_bytes > 65536u) {
                fprintf(stderr,
                        "agxw-m5: oversized CDM stream len=%zu cmds=%u flushes=%u sealed=%d\n",
                        stream_bytes, cs->stats.cmds, cs->stats.flushes,

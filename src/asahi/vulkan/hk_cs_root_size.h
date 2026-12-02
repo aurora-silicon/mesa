@@ -18,9 +18,9 @@
 #define HK_GFX_DRAW_RESERVATION  0x2000u
 #define HK_CS_SPACE_PADDING      0x800u
 
-/* M5 roots stay small, so the few streams a command buffer opens share its
- * first command BO and a stream that outgrows its root links on. */
-#define HK_M5_CDM_ROOT_SIZE   16384u
+/* M5 roots hold linear multi-dispatch CDM streams (up to ~510 dispatches per
+ * 32 KiB root without stream links). */
+#define HK_M5_CDM_ROOT_SIZE   32768u
 
 static inline size_t
 hk_cs_root_size(enum agx_chip chip, bool compute)

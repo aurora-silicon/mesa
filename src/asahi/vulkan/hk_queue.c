@@ -2658,6 +2658,13 @@ hk_pack_atomics_allowed(struct hk_device *dev, const struct hk_queue *queue)
 
    if (dev->dev.chip == AGX_CHIP_G16G)
       return hk_pack_atomics_choice(true, opt, queue->sib.count);
+#ifdef _WIN32
+   /* On Windows, AppleAgxWddm serializes all M5 compute work onto a single
+    * hardware compute queue, so concurrent multi-queue atomic overlap cannot
+    * happen. */
+   if (agx_chip_g17_m5(dev->dev.chip))
+      return hk_pack_atomics_choice(true, opt, queue->sib.count);
+#endif
    if (!hk_pack_atomics_choice(false, opt, queue->sib.count))
       return false;
 
@@ -2682,6 +2689,11 @@ struct hk_packed_submit {
 
 struct hk_packed_runs {
    struct agx_bo *bo;
+#ifdef _WIN32
+   bool uses_pack_ring;
+   uint32_t ring_offset;
+   uint32_t ring_size;
+#endif
    unsigned packet_count;
    struct hk_packed_submit *packets;
    struct vk_command_buffer **commands;
@@ -2693,10 +2705,120 @@ hk_packed_runs_free(struct hk_device *dev, struct hk_packed_runs *p)
 {
    for (unsigned i = 0; i < p->packet_count; ++i)
       util_dynarray_fini(&p->packets[i].cs.compute_resources);
+#ifdef _WIN32
+   if (!p->uses_pack_ring)
+      agx_bo_unreference(&dev->dev, p->bo);
+#else
    agx_bo_unreference(&dev->dev, p->bo);
+#endif
    free(p->packets);
    free(p->commands);
 }
+
+#ifdef _WIN32
+static void
+hk_pack_ring_reap(struct hk_device *dev, struct hk_queue *queue)
+{
+   if (!queue->pack_ring.count)
+      return;
+   uint64_t reached = 0;
+   if (dev->vk.sync->query(dev->vk.sync, &queue->drm.syncobj, &reached, 1, 0))
+      return;
+   while (queue->pack_ring.count > 0 &&
+          queue->pack_ring.slots[queue->pack_ring.tail].point <= reached) {
+      queue->pack_ring.tail =
+         (queue->pack_ring.tail + 1u) % HK_WIN32_PACK_RING_SLOTS;
+      queue->pack_ring.count--;
+   }
+   if (queue->pack_ring.count == 0)
+      queue->pack_ring.write_pos = 0;
+}
+
+static bool
+hk_pack_ring_try_alloc(struct hk_queue *queue, uint32_t size, uint32_t *off_out)
+{
+   if (queue->pack_ring.count >= HK_WIN32_PACK_RING_SLOTS)
+      return false;
+   if (queue->pack_ring.count == 0) {
+      queue->pack_ring.write_pos = 0;
+      *off_out = 0;
+      return true;
+   }
+   const uint32_t u_tail = queue->pack_ring.slots[queue->pack_ring.tail].offset;
+   const uint32_t w = queue->pack_ring.write_pos;
+   if (w > u_tail) {
+      if (HK_WIN32_PACK_RING_SIZE - w >= size) {
+         *off_out = w;
+         return true;
+      }
+      if (u_tail >= size) {
+         *off_out = 0;
+         return true;
+      }
+      return false;
+   }
+   if (u_tail - w >= size) {
+      *off_out = w;
+      return true;
+   }
+   return false;
+}
+
+static uint8_t *
+hk_pack_ring_reserve(struct hk_device *dev, struct hk_queue *queue,
+                     size_t total, uint32_t *off_out)
+{
+   if (queue->pack_ring.poisoned || total == 0 ||
+       total > HK_WIN32_PACK_RING_SIZE / 2u)
+      return NULL;
+
+   if (!queue->pack_ring.bo) {
+      struct agx_bo *bo = agx_bo_create(
+         &dev->dev, HK_WIN32_PACK_RING_SIZE, 0, 0, "Packed compute ring");
+      if (!bo)
+         return NULL;
+      uint8_t *map = agx_bo_map(bo);
+      if (!map) {
+         agx_bo_unreference(&dev->dev, bo);
+         return NULL;
+      }
+      memset(map, 0, HK_WIN32_PACK_RING_SIZE);
+      queue->pack_ring.bo = bo;
+      queue->pack_ring.map = map;
+   }
+
+   const uint32_t sz = (uint32_t)total;
+   for (;;) {
+      hk_pack_ring_reap(dev, queue);
+      if (hk_pack_ring_try_alloc(queue, sz, off_out))
+         return queue->pack_ring.map + *off_out;
+
+      if (queue->pack_ring.count == 0 ||
+          vk_device_is_lost_no_report(&dev->vk))
+         return NULL;
+
+      uint64_t wait_point =
+         queue->pack_ring.slots[queue->pack_ring.tail].point;
+      if (dev->vk.sync->timeline_wait(dev->vk.sync, &queue->drm.syncobj,
+                                      &wait_point, 1, INT64_MAX, 0, NULL))
+         return NULL;
+   }
+}
+
+static void
+hk_pack_ring_commit(struct hk_queue *queue, uint32_t offset, uint32_t size,
+                    uint64_t point)
+{
+   assert(queue->pack_ring.count < HK_WIN32_PACK_RING_SLOTS);
+   const uint32_t idx = queue->pack_ring.head;
+   queue->pack_ring.slots[idx].offset = offset;
+   queue->pack_ring.slots[idx].size = size;
+   queue->pack_ring.slots[idx].point = point;
+   queue->pack_ring.head = (idx + 1u) % HK_WIN32_PACK_RING_SLOTS;
+   queue->pack_ring.count++;
+   queue->pack_ring.write_pos = offset + size;
+}
+#endif
 
 /* Keep each distinct resource profile once: the kernel folds the list into
  * one demand with a per-field maximum (M5 only; empty elsewhere). The first
@@ -2723,14 +2845,13 @@ hk_pack_dedup_resources(struct util_dynarray *list, size_t unique)
 }
 
 static bool
-hk_pack_runs(struct hk_device *dev, const struct hk_queue *queue,
+hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
              const struct vk_queue_submit *submit, struct hk_packed_runs *out)
 {
    memset(out, 0, sizeof(*out));
 #ifdef _WIN32
-   /* The packets' buffer is kept until the submission retires only by the
-    * completion tracking (HK_WIN32_COMPLETION_TRACKING, hk_cmd_pool.h). */
-   if (!HK_WIN32_COMPLETION_TRACKING)
+   const bool use_pack_ring = !HK_WIN32_COMPLETION_TRACKING;
+   if (use_pack_ring && (!agx_chip_g17_m5(dev->dev.chip) || queue->pack_ring.poisoned))
       return false;
 #endif
    const unsigned n = submit->command_buffer_count;
@@ -2749,6 +2870,14 @@ hk_pack_runs(struct hk_device *dev, const struct hk_queue *queue,
       .max_attachments = hk_pack_attachment_limit(dev),
       .overhead =
          sizeof(terminate) + HK_CS_SPACE_PADDING + AGX_CDM_STREAM_LINK_LENGTH,
+#ifdef _WIN32
+      /* Match AppleAgxWddm AGXW_G17_M5_COMPUTE_STREAM_BYTES (64 KiB). */
+      .max_bytes = agx_chip_g17_m5(dev->dev.chip) ? 65536u : 0u,
+      .max_dispatches = agx_chip_g17_m5(dev->dev.chip) ? 1480u : 0u,
+      .max_loop_streams = agx_chip_g17_m5(dev->dev.chip) ? 1480u : 0u,
+      .max_loop_threads = agx_chip_g17_m5(dev->dev.chip) ? HK_PACK_MAX_THREADS : 0u,
+      .max_static_work = agx_chip_g17_m5(dev->dev.chip) ? (UINT64_C(1) << 38) : 0u,
+#endif
    };
    struct hk_pack_member *members = malloc(n * sizeof(*members));
    struct hk_pack_run *runs = malloc(n * sizeof(*runs));
@@ -2778,8 +2907,29 @@ hk_pack_runs(struct hk_device *dev, const struct hk_queue *queue,
       return false;
    }
 
+   uint8_t *map = NULL;
+   uint64_t base_va = 0;
+#ifdef _WIN32
+   if (use_pack_ring) {
+      uint32_t ring_off = 0;
+      map = hk_pack_ring_reserve(dev, queue, total, &ring_off);
+      if (map) {
+         out->bo = queue->pack_ring.bo;
+         out->uses_pack_ring = true;
+         out->ring_offset = ring_off;
+         out->ring_size = (uint32_t)total;
+         base_va = out->bo->va->addr + ring_off;
+      }
+   } else {
+      out->bo = agx_bo_create(&dev->dev, total, 0, 0, "Packed compute submit");
+      map = out->bo ? agx_bo_map(out->bo) : NULL;
+      base_va = out->bo ? out->bo->va->addr : 0;
+   }
+#else
    out->bo = agx_bo_create(&dev->dev, total, 0, 0, "Packed compute submit");
-   uint8_t *map = out->bo ? agx_bo_map(out->bo) : NULL;
+   map = out->bo ? agx_bo_map(out->bo) : NULL;
+   base_va = out->bo ? out->bo->va->addr : 0;
+#endif
    out->packets = calloc(run_count, sizeof(*out->packets));
    out->commands = malloc((n - packed_members + run_count) * sizeof(*out->commands));
    if (!map || !out->packets || !out->commands) {
@@ -2789,6 +2939,9 @@ hk_pack_runs(struct hk_device *dev, const struct hk_queue *queue,
       return false;
    }
 
+   const bool kmd_visible_completion =
+      visible_completion &&
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION);
    unsigned r = 0;
    for (unsigned i = 0; i < n;) {
       if (r == run_count || i != runs[r].first) {
@@ -2807,18 +2960,21 @@ hk_pack_runs(struct hk_device *dev, const struct hk_queue *queue,
       cs->type = HK_CS_CDM;
       cs->start = cs->current = map + pr->offset;
       cs->end = map + pr->offset + pr->bytes;
-      cs->addr = out->bo->va->addr + pr->offset;
+      cs->addr = base_va + pr->offset;
       cs->root_size = pr->bytes;
       cs->sync.seq = 1;
-      cs->visible_completion = visible_completion;
+      cs->visible_completion = kmd_visible_completion;
       hk_drm_attachment_set_init(&cs->compute_attachments);
       util_dynarray_init(&cs->compute_resources, NULL);
 
+      bool packet_uses_sampler_heap = false;
       for (unsigned m = 0; m < pr->count; ++m) {
          const struct hk_cmd_buffer *source =
             (const void *)submit->command_buffers[pr->first + m];
-         cs->sync.kind |= list_first_entry(&source->control_streams,
-                                           struct hk_cs, node)->sync.kind;
+         const struct hk_cs *src_cs =
+            list_first_entry(&source->control_streams, struct hk_cs, node);
+         cs->sync.kind |= src_cs->sync.kind;
+         packet_uses_sampler_heap |= src_cs->uses_sampler_heap;
       }
 
       uint8_t preceding_kinds = 0;
@@ -2857,17 +3013,30 @@ hk_pack_runs(struct hk_device *dev, const struct hk_queue *queue,
              * same addresses, so the scope is needed only where memory can
              * also be reached through a second address
              * (hk_cdm_alias_scope()); a source without it keeps its plain
-             * strong flush there. */
-            if (!last && !hk_cdm_alias_scope(dev) &&
-                cs->current == cs->memory_flush_end &&
+             * strong flush there (or weak ordering barrier under
+             * HK_PERFTEST=weakbarrier). */
+            const bool use_weak_inter_member =
+               HK_PERF(dev, WEAKBARRIER) ||
+               (agx_chip_g17_m5(dev->dev.chip) && !packet_uses_sampler_heap);
+            if (!last && !hk_cdm_alias_scope(dev) && use_weak_inter_member &&
                 cs->current == cs->strong_flush_end) {
                uint8_t *word = (uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE;
-               agx3_cmdstream_store_le32(
-                  word, agx3_cmdstream_load_le32(word) &
-                           ~AGX3_CDM_BARRIER_FLUSH_MEMORY);
+               agx3_cmdstream_store_le32(word, agx3_cdm_barrier_word(0));
                cs->memory_flush_end = NULL;
+               cs->strong_flush_end = NULL;
+               cs->weak_barrier_end = cs->current;
+            } else {
+               if (!last && !hk_cdm_alias_scope(dev) &&
+                   cs->current == cs->memory_flush_end &&
+                   cs->current == cs->strong_flush_end) {
+                  uint8_t *word = (uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE;
+                  agx3_cmdstream_store_le32(
+                     word, agx3_cmdstream_load_le32(word) &
+                              ~AGX3_CDM_BARRIER_FLUSH_MEMORY);
+                  cs->memory_flush_end = NULL;
+               }
+               hk_cdm_visibility_flush(dev, cs, last || hk_cdm_alias_scope(dev));
             }
-            hk_cdm_visibility_flush(dev, cs, last || hk_cdm_alias_scope(dev));
          } else if (!last) {
             /* HAL200: the member's ordering barrier becomes the strong
              * flush, or its strong flush stays. */
@@ -2923,8 +3092,24 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    struct vk_queue_submit effective = *submit;
    effective.command_buffer_count = runs.command_count;
    effective.command_buffers = runs.commands;
+   struct agx_bo *extra_bo = runs.bo;
+#ifdef _WIN32
+   if (runs.uses_pack_ring)
+      extra_bo = NULL;
+#endif
    VkResult result = queue_submit_recordings(dev, queue, &effective, submit,
-                                             runs.bo, untouched);
+                                             extra_bo, untouched);
+#ifdef _WIN32
+   if (runs.uses_pack_ring) {
+      if (result == VK_SUCCESS) {
+         hk_pack_ring_commit(queue, runs.ring_offset, runs.ring_size,
+                             queue->drm.timeline_value);
+      } else if (!*untouched) {
+         /* A partial chunked submission may still be reading the ring. */
+         queue->pack_ring.poisoned = true;
+      }
+   }
+#endif
    hk_packed_runs_free(dev, &runs);
    return result;
 }
@@ -3282,6 +3467,22 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    /* Stop/join the submit worker before releasing anything it can use. */
    vk_queue_finish(&queue->vk);
    hk_cmd_pending_finish_queue(dev, queue);
+#ifdef _WIN32
+   if (queue->pack_ring.bo) {
+      if (queue->pack_ring.count > 0 && !queue->pack_ring.poisoned &&
+          !vk_device_is_lost_no_report(&dev->vk)) {
+         const uint32_t last =
+            (queue->pack_ring.head + HK_WIN32_PACK_RING_SLOTS - 1u) %
+            HK_WIN32_PACK_RING_SLOTS;
+         uint64_t wait_point = queue->pack_ring.slots[last].point;
+         (void)dev->vk.sync->timeline_wait(dev->vk.sync, &queue->drm.syncobj,
+                                           &wait_point, 1, INT64_MAX, 0, NULL);
+      }
+      agx_bo_unreference(&dev->dev, queue->pack_ring.bo);
+      queue->pack_ring.bo = NULL;
+      queue->pack_ring.map = NULL;
+   }
+#endif
    dev->vk.sync->destroy(dev->vk.sync, queue->drm.syncobj);
    if (queue->drm.id != UINT32_MAX)
       agx_destroy_command_queue(&dev->dev, queue->drm.id);

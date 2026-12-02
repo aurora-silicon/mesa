@@ -27,7 +27,7 @@ hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
    struct hk_root_descriptor_table *root = &desc->root;
 
    size_t root_size = sizeof(*root);
-   if (dev->dev.chip == AGX_CHIP_G17P &&
+   if ((dev->dev.chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->dev.chip)) &&
        bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
       const struct hk_shader *s = hk_only_variant(cmd->state.cs.shader);
       if (s && s->root_descriptor_size)
@@ -125,8 +125,10 @@ hk_cmd_upload_constants(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
       return 0;
 
    assert(stage < MESA_SHADER_STAGES);
-   const bool native = agx_native_graphics(&hk_cmd_buffer_device(cmd)->dev);
-   if (native && s->constant_data_id &&
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool reuse =
+      agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip);
+   if (reuse && s->constant_data_id &&
        cmd->state.constant_data[stage].id == s->constant_data_id) {
       hk_upload_stat(cmd, constant_reuses, 1);
       return cmd->state.constant_data[stage].addr;

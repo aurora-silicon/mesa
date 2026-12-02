@@ -678,6 +678,14 @@ _Static_assert(sizeof(struct agx_d3dkmt_allocation_info) == 32,
  * ------------------------------------------------------------------------- */
 #define AGX_D3DKMT_ESC_VM_STATUS            3u
 #define AGX_D3DKMT_G17_FEATURE_VM_STATUS    (UINT64_C(1) << 1)
+#define AGX_D3DKMT_G17_FEATURE_COMPUTE_MATRIX (UINT64_C(1) << 20)
+#define AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES (UINT64_C(1) << 28)
+#define AGX_D3DKMT_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION (UINT64_C(1) << 34)
+#define AGX_D3DKMT_G17_SUPPORTED_FEATURES                                      \
+   (AGX_D3DKMT_G17_FEATURE_VM_STATUS |                                         \
+    AGX_D3DKMT_G17_FEATURE_COMPUTE_MATRIX |                                    \
+    AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES |                                 \
+    AGX_D3DKMT_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION)
 /* DRM_ASAHI_PARAM_GROUP_VM_STATUS (agx_device_d3dkmt.c static_asserts it). */
 #define AGX_D3DKMT_PARAM_GROUP_VM_STATUS    1u
 

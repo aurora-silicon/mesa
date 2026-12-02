@@ -41,10 +41,14 @@ hk_pack_boundary(const struct hk_device *dev)
 {
    const enum agx_chip chip = dev->dev.chip;
    if (agx_chip_g17_m5(chip)) {
+#ifdef _WIN32
+      return HK_PACK_BOUNDARY_VISIBLE_COMPLETION;
+#else
       return (dev->dev.params.features &
               DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION)
                 ? HK_PACK_BOUNDARY_VISIBLE_COMPLETION
                 : HK_PACK_BOUNDARY_NONE;
+#endif
    }
 
    if (agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_HAL200 &&
@@ -220,10 +224,17 @@ hk_pack_within_bounds(const struct hk_pack_member *m,
                       const struct hk_pack_limits *limits)
 {
    const struct hk_cs *cs = m->cs;
-   return cs->stats.cmds <= HK_PACK_MAX_DISPATCHES &&
+   const size_t max_bytes =
+      limits->max_bytes ? limits->max_bytes : (size_t)UINT32_MAX;
+   const unsigned max_dispatches =
+      limits->max_dispatches ? limits->max_dispatches : HK_PACK_MAX_DISPATCHES;
+   const uint64_t max_static_work =
+      limits->max_static_work ? limits->max_static_work : HK_PACK_MAX_STATIC_WORK;
+   return cs->stats.cmds <= max_dispatches &&
           cs->pack_threads <= HK_PACK_MAX_THREADS &&
-          cs->pack_static_work <= HK_PACK_MAX_STATIC_WORK &&
-          m->bytes <= UINT32_MAX - limits->overhead &&
+          cs->pack_static_work <= max_static_work &&
+          limits->overhead <= max_bytes &&
+          m->bytes <= max_bytes - limits->overhead &&
           cs->compute_resources.size <= UINT16_MAX &&
           cs->compute_attachments.count <= limits->max_attachments;
 }
@@ -255,7 +266,17 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
    size_t resources = 0;
    uint32_t attachments = 0;
    uint8_t kinds = 0, waits = 0, tails[HK_SYNC_NUM_KINDS] = {0};
-   bool loops = false;
+   unsigned loop_streams = 0;
+   const size_t max_bytes =
+      limits->max_bytes ? limits->max_bytes : (size_t)UINT32_MAX;
+   const unsigned max_dispatches =
+      limits->max_dispatches ? limits->max_dispatches : HK_PACK_MAX_DISPATCHES;
+   const uint64_t max_static_work =
+      limits->max_static_work ? limits->max_static_work : HK_PACK_MAX_STATIC_WORK;
+   const unsigned max_loop_streams =
+      limits->max_loop_streams ? limits->max_loop_streams : 1u;
+   const uint64_t max_loop_threads =
+      limits->max_loop_threads ? limits->max_loop_threads : HK_PACK_MAX_THREADS;
 
    *packed_members = 0;
    *total = 0;
@@ -264,15 +285,21 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
       const struct hk_pack_member *m = i < n ? &members[i] : NULL;
       const struct hk_cs *cs = m ? m->cs : NULL;
 
+      const unsigned next_loops = cs ? loop_streams + (cs->pack_loops ? 1u : 0u) : 0u;
+      const uint64_t thread_cap =
+         next_loops > 1u ? max_loop_threads : HK_PACK_MAX_THREADS;
       const bool fits = cs && run.count &&
          !(m->render_ran && (m->kinds & ~kinds)) &&
          !((m->render_waits | hk_pack_tail(tails, kinds | m->kinds)) &
            ~waits) &&
-         !(loops && cs->pack_loops) &&
-         dispatches + cs->stats.cmds <= HK_PACK_MAX_DISPATCHES &&
-         cs->pack_threads <= HK_PACK_MAX_THREADS - threads &&
-         cs->pack_static_work <= HK_PACK_MAX_STATIC_WORK - work &&
-         m->bytes <= UINT32_MAX - limits->overhead - run.bytes &&
+         next_loops <= max_loop_streams &&
+         dispatches + cs->stats.cmds <= max_dispatches &&
+         threads <= thread_cap &&
+         cs->pack_threads <= thread_cap - threads &&
+         cs->pack_static_work <= max_static_work - work &&
+         limits->overhead <= max_bytes &&
+         run.bytes <= max_bytes - limits->overhead &&
+         m->bytes <= max_bytes - limits->overhead - run.bytes &&
          cs->compute_resources.size <= UINT16_MAX - resources &&
          cs->compute_attachments.count <=
             limits->max_attachments - attachments;
@@ -287,7 +314,7 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
          kinds |= m->kinds;
          for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k)
             tails[k] |= m->render_tail[k];
-         loops |= cs->pack_loops;
+         loop_streams = next_loops;
          continue;
       }
 
@@ -303,6 +330,7 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
       dispatches = threads = work = 0;
       resources = 0;
       attachments = 0;
+      loop_streams = 0;
 
       /* Start a new run with this member when it is within the bounds. */
       if (cs && hk_pack_within_bounds(m, limits)) {
@@ -315,7 +343,7 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
          kinds = m->kinds;
          waits = m->render_waits;
          memcpy(tails, m->render_tail, sizeof(tails));
-         loops = cs->pack_loops;
+         loop_streams = cs->pack_loops ? 1u : 0u;
       }
    }
 
