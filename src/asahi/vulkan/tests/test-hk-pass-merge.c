@@ -24,10 +24,11 @@ main(void)
 
    for (unsigned c = 0; c <= AGX_CHIP_UNKNOWN; ++c) {
       const enum agx_chip chip = (enum agx_chip)c;
-      const bool hal200_or_m5 =
-         agx_chip_native_hal200(chip) || agx_chip_g17_m5(chip);
+      const bool supported_chip = agx_chip_native_hal200(chip) ||
+                                  agx_chip_g17_m5(chip) ||
+                                  chip == AGX_CHIP_G15S;
 
-      CHECK(hk_pass_merge_layout_proof_supported(chip) == hal200_or_m5);
+      CHECK(hk_pass_merge_layout_proof_supported(chip) == supported_chip);
 
       for (unsigned si = 0; si < sizeof(sample_counts) / sizeof(sample_counts[0]);
            ++si) {
@@ -42,7 +43,7 @@ main(void)
 
             /* Generic chip_id = 0 (conservative for reload defect). */
             const bool expect_generic =
-               hal200_or_m5 && valid_msaa &&
+               supported_chip && valid_msaa &&
                !(wide && agx_chip_uncovered_tile_ms_reload_defect(chip, 0, s));
             CHECK(hk_msaa_pass_merge_supported(chip, 0, s, b) ==
                   expect_generic);
@@ -71,11 +72,17 @@ main(void)
       CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G17P, id, 4, 16));
    }
 
-   /* G16G (M4) HAL200: 1-8 B/sample merges at 2x/4x, wide stays off. */
+   /* G16G (M4) HAL200 and G15S (M3 Pro): 1-8 B/sample merges at 2x/4x, wide stays off. */
    CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G16G, 0x8132, 2, 8));
    CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G16G, 0x8132, 4, 8));
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G16G, 0x8132, 2, 16));
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G16G, 0x8132, 4, 16));
+   CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0x6030, 2, 8));
+   CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0x6030, 4, 8));
+   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0x6030, 2, 16));
+   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0x6030, 4, 16));
+   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0x6030, 1, 8));
+   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0x6030, 8, 8));
 
    /* M5 (HAL300): merges 2x/4x at any sample size (no uncovered-tile defect). */
    static const enum agx_chip m5_chips[] = {
