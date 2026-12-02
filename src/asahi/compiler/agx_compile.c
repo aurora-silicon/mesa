@@ -21305,6 +21305,31 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    if (is_agx3 && key->g17p_uniform_dma && !form_preamble &&
        agx3_nir_lower_uniform_dma(nir, key, info)) {
       post_opt_progress = true;
+      if (!key->dev.emit_agx3d) {
+         /* A DMA-promoted load is now a preamble read. Fold the remaining
+          * guard when its arms are cheap, then lower the new selects and
+          * any constants they expose before register allocation. */
+         const nir_opt_peephole_select_options select_options = {
+            .limit = 64,
+            .expensive_alu_ok = true,
+            .expensive_limit = 0,
+         };
+         bool selected = false;
+         NIR_PASS(selected, nir, nir_opt_peephole_select, &select_options);
+         if (selected) {
+            if (is_agx3b)
+               NIR_PASS(_, nir, agx_nir_scalarize_int64);
+            NIR_PASS(_, nir, nir_lower_int64);
+            NIR_PASS(_, nir, agx_nir_lower_algebraic_late);
+            NIR_PASS(_, nir, agx_nir_fuse_selects);
+            NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+            NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+            NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            nir_divergence_analysis(nir);
+         }
+      }
       NIR_PASS(_, nir, nir_opt_dce);
    }
 
