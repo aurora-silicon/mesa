@@ -42,7 +42,8 @@ image(VkFormat format, uint32_t w, uint32_t h, uint32_t mips,
 
 /* G15G (M3) compresses only the private 1x single-level single-layer 2D
  * colour subset (AGX_CAP_HAL200_COLOR_2D_COMPRESSION). Every other shape,
- * depth/stencil, imports and the other G15 parts stay plain. */
+ * depth/stencil, imports and unmeasured G15C stay plain; G15S carries the
+ * full HAL200 lossless and MSAA colour capabilities. */
 static void
 check_g15g_color_2d(void)
 {
@@ -53,7 +54,7 @@ check_g15g_color_2d(void)
    const VkImageCreateInfo base = image(VK_FORMAT_R8G8B8A8_UNORM, 1920, 1080,
                                         1, rt);
    CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &base));
-   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15S, 0, 0, &base));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15S, 0, 0, &base));
    CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15C, 0, 0, &base));
    CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 1, &base));
 
