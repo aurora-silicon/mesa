@@ -208,9 +208,9 @@ evaluate_case(enum agx_chip chip, enum desc_family family,
       hk_sampled_image_descriptor_layout(layout->descriptor_generation);
 
    nir_shader *s = build_shadow_gather(family, ref, dest_bits);
-   CHECK(hk_nir_lower_descriptors(s, &vk_robustness_disabled, 1, layouts, false,
-                                  false, 0, false, false, false, false, false,
-                                  false, true));
+   CHECK(hk_nir_lower_descriptors_ex(s, &vk_robustness_disabled, 1, layouts,
+                                     false, false, false, 0, false, false,
+                                     false, false, false, false, true));
    nir_validate_shader(s, "after hk_nir_lower_descriptors");
 
    /* Pack a real Gen5 sampler word for the target chip (M5 or G18G) and
@@ -393,9 +393,9 @@ check_opt_out(enum agx_chip chip, unsigned generation_override,
    struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
    nir_shader *s = build_shadow_gather(DESC_COMBINED_SET, 0.5f, 32);
 
-   CHECK(hk_nir_lower_descriptors(s, &vk_robustness_disabled, 1, layouts, false,
-                                  false, 0, false, false, false, false, false,
-                                  false, gen5_shadow_gather_border));
+   CHECK(hk_nir_lower_descriptors_ex(s, &vk_robustness_disabled, 1, layouts,
+                                     false, false, false, 0, false, false,
+                                     false, false, false, false, gen5_shadow_gather_border));
    nir_validate_shader(s, "opt-out shadow gather");
 
    unsigned tex_count = 0, if_count = 0;
