@@ -3048,6 +3048,7 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    uint32_t usc = uploaded;
 
+   hk_primary_note_compute(cmd, cs);
    hk_reserve_scratch(cmd, cs, s);
    hk_dispatch_with_usc(dev, cs, &s->b.info, usc, grid, local_size);
 }
