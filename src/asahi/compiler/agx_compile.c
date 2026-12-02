@@ -2518,7 +2518,10 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
       agx_index channels[4] = {agx_null()};
       for (unsigned i = 0; i < nr; ++i) {
          nir_scalar sc_val = nir_scalar_resolved(instr->src[0].ssa, i);
-         if (bypass_u2u8 && nir_scalar_is_alu(sc_val) &&
+         /* The pack shifts the high byte into a 16-bit result. Keep
+          * the low byte on its original lowering path for scheduling.
+          */
+         if (bypass_u2u8 && (i & 1) != 0 && nir_scalar_is_alu(sc_val) &&
              nir_scalar_alu_op(sc_val) == nir_op_u2u8) {
             nir_scalar wide = nir_scalar_chase_alu_src(sc_val, 0);
             if (!nir_scalar_is_const(wide) && !nir_scalar_is_undef(wide) &&
