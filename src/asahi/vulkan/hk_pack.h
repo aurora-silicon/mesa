@@ -57,6 +57,18 @@ struct hk_pack_limits {
    uint32_t max_attachments;
    /* Bytes a packet needs beyond its members' streams. */
    size_t overhead;
+   /* Optional maximum total bytes per packet (0 = unlimited). */
+   size_t max_bytes;
+   /* Optional maximum looping member streams per packet (0 = 1). */
+   unsigned max_loop_streams;
+   /* Optional maximum total threads when a packet holds >1 looping stream
+    * (0 = HK_PACK_MAX_THREADS). */
+   uint64_t max_loop_threads;
+   /* Optional maximum dispatches per packet (0 = HK_PACK_MAX_DISPATCHES). */
+   unsigned max_dispatches;
+   /* Optional maximum static thread-instructions per packet
+    * (0 = HK_PACK_MAX_STATIC_WORK). */
+   uint64_t max_static_work;
 };
 
 struct hk_pack_run {

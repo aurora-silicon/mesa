@@ -3027,6 +3027,7 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
    }
    if (agx_native_graphics(&dev->dev)) {
+      hk_primary_note_compute(cmd, cs);
       hk_reserve_scratch(cmd, cs, s);
       hk_dispatch_g17p_native(cmd, cs, s, grid, local_size);
       /* Software graphics stages communicate through memory: VS outputs,

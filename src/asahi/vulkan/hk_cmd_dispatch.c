@@ -1544,6 +1544,7 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    struct hk_cs *cs = hk_cmd_buffer_get_cs_general(cmd, target, true);
    if (!cs)
       return;
+   hk_primary_note_compute(cmd, cs);
 
    struct hk_g17p_compute_program_ref program;
    if (!hk_g17p_get_precomp_program(cmd, prog, idx, data, data_size,
@@ -1744,6 +1745,7 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    struct hk_cs *cs = hk_cmd_buffer_get_cs_general(cmd, target, true);
    if (!cs)
       return;
+   hk_primary_note_compute(cmd, cs);
    cs = hk_m5_dispatch_stream(cmd, cs);
    if (!cs)
       return;
