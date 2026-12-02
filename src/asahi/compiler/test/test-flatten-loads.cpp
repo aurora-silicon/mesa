@@ -975,13 +975,15 @@ TEST_F(FlattenLoadsKeeps, StoreSharedMismatchedOrVolatileNotSunk)
 
 TEST_F(FlattenLoadsKeeps, DivergentBurstThresholdAndConstGlobalExclusion)
 {
-   auto run_burst = [](unsigned count, bool const_global) {
+   auto run_burst = [](unsigned count, bool const_global, bool speculatable = false) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "burst_threshold");
       nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
       nir_def *base = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
       nir_def *out = nir_load_preamble(&b, 1, 64, .base = SLOT_J);
       nir_def *acc = nir_imm_int(&b, 0);
+      const gl_access_qualifier access =
+         speculatable ? ACCESS_CAN_SPECULATE : (gl_access_qualifier)0;
 
       for (unsigned k = 0; k < count; ++k) {
          nir_if *nif = nir_push_if(&b, nir_ilt_imm(&b, gid, 16 + k));
@@ -989,7 +991,8 @@ TEST_F(FlattenLoadsKeeps, DivergentBurstThresholdAndConstGlobalExclusion)
          nir_def *v =
             const_global
                ? nir_load_global_constant(&b, 1, 32, addr, .align_mul = 4)
-               : nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+               : nir_load_global(&b, 1, 32, addr, .access = access,
+                                 .align_mul = 4);
          nir_push_else(&b, nif);
          nir_def *z = nir_imm_int(&b, 0);
          nir_pop_if(&b, nif);
@@ -1016,6 +1019,11 @@ TEST_F(FlattenLoadsKeeps, DivergentBurstThresholdAndConstGlobalExclusion)
    auto rc = run_burst(4, true);
    EXPECT_FALSE(rc.first);
    EXPECT_EQ(rc.second, 4u);
+
+   /* Speculatable reads stay in their branches to limit live ranges. */
+   auto rs = run_burst(4, false, true);
+   EXPECT_FALSE(rs.first);
+   EXPECT_EQ(rs.second, 4u);
 }
 
 TEST_F(FlattenLoadsKeeps, BurstRequiresContiguousRun)

@@ -664,12 +664,12 @@ is_divergent_burst_if(nir_shader *shader, nir_if *nif,
    unsigned total_count = tcost.count + ecost.count;
    bool has_const_global = tcost.has_const_global || ecost.has_const_global;
 
-   /* Keep address and predicate work small enough to avoid raising peak
-    * register pressure when four loads are live across the former branches.
-    * Allow one data load plus at most one speculatable descriptor load. */
-   return total_data_loads == 1 && total_loads <= 2 &&
-          total_loads <= options->max_loads &&
-          total_count <= MIN2(options->limit, 12u) && !has_const_global &&
+   /* Only handle loads that need address redirection. Already-speculatable
+    * reads would only increase live ranges here, which reduces occupancy for
+    * the guarded im2col dual-copy shader. */
+   return total_data_loads == 1 && tcost.redirects + ecost.redirects == 1 &&
+          total_loads <= 2 && total_loads <= options->max_loads &&
+          total_count <= MIN2(options->limit, 24u) && !has_const_global &&
           (tcost.count == 0 || ecost.count == 0);
 }
 
@@ -785,9 +785,9 @@ flatten_block(nir_builder *b, nir_block *block,
        !arm_is_flattenable(b->shader, else_block, &cost))
       return false;
 
-   /* A qualified burst may already have safe, speculatable data loads. */
-   if ((!in_burst && cost.redirects == 0) ||
-       cost.loads > options->max_loads || cost.count > options->limit)
+   /* Ifs without loads to redirect are peephole select's. */
+   if (cost.redirects == 0 || cost.loads > options->max_loads ||
+       cost.count > options->limit)
       return false;
 
    nir_def *cond = nif->condition.ssa;
