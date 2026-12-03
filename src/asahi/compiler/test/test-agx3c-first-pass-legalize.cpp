@@ -348,6 +348,9 @@ TEST(AGX3CFirstPassLegalize, FormerlyRetriedShapesNativeAndLegalized)
       /* 2. Half |a| * |b| packs natively via HMUL (and FMUL narrow). */
       agx_index hmul_abs = agx_temp(b->shader, AGX_SIZE_16);
       agx_hmul_to(b, hmul_abs, agx_abs(h0), agx_abs(h1));
+      agx_index hmul_sat_abs = agx_temp(b->shader, AGX_SIZE_16);
+      agx_instr *sat_abs = agx_hmul_to(b, hmul_sat_abs, agx_abs(h0), h1);
+      sat_abs->saturate = true;
       agx_index fmul_abs_h = agx_temp(b->shader, AGX_SIZE_16);
       agx_fmul_to(b, fmul_abs_h, agx_abs(h0), agx_abs(h1));
 
@@ -383,6 +386,7 @@ TEST(AGX3CFirstPassLegalize, FormerlyRetriedShapesNativeAndLegalized)
       agx_unit_test(b, andc_ab);
       agx_unit_test(b, andc_ba);
       agx_unit_test(b, hmul_abs);
+      agx_unit_test(b, hmul_sat_abs);
       agx_unit_test(b, fmul_abs_h);
       agx_unit_test(b, d_dfdx);
       agx_unit_test(b, d_dfdy);
@@ -398,6 +402,7 @@ TEST(AGX3CFirstPassLegalize, FormerlyRetriedShapesNativeAndLegalized)
       agx_stop(b);
 
       EXPECT_TRUE(legalize_ra_and_pack(b->shader)) << t.name;
+      EXPECT_EQ(sat_abs->src[0].abs, !t.emit_agx3d) << t.name;
       ralloc_free(mem);
    }
 }
