@@ -9,6 +9,8 @@
 #include "aurora_format.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_xfb_info.h"
+#include "util/u_inlines.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -552,6 +554,17 @@ create_uav_common(struct aurora_device *dev, struct aurora_uav *uav,
 
    if (dim == D3D10DDIRESOURCE_BUFFER) {
       uav->is_buffer = true;
+      uav->buf_flags = buf_flags;
+      if ((buf_flags & (D3D11_DDI_BUFFER_UAV_FLAG_APPEND |
+                        D3D11_DDI_BUFFER_UAV_FLAG_COUNTER)) &&
+          dev->pctx) {
+         uint32_t zero = 0u;
+         aurora_lock(dev);
+         uav->counter_res = pipe_buffer_create_with_data(
+            dev->pctx, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT,
+            sizeof(zero), &zero);
+         aurora_unlock(dev);
+      }
       if (buf_flags & D3D11_DDI_BUFFER_UAV_FLAG_RAW) {
          uav->is_raw_or_struct = true;
          uav->buf_offset = first_elem * 4u;
@@ -695,6 +708,7 @@ aurora_DestroyUAV(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUAV)
          dev->uav_dirty[AURORA_STAGE_PS] = true;
       }
    }
+   pipe_resource_reference(&uav->counter_res, NULL);
    uav->res = NULL;
    aurora_unlock(dev);
 }
@@ -1493,7 +1507,30 @@ aurora_ClearUAVFloat(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUA
 void APIENTRY
 aurora_CopyStructureCount(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
                           UINT DstOffset, D3D11DDI_HUNORDEREDACCESSVIEW hUAV)
-{ (void)hDevice; (void)hDst; (void)DstOffset; (void)hUAV; }
+{
+   struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
+   struct aurora_resource *dst = (struct aurora_resource *)hDst.pDrvPrivate;
+   struct aurora_uav *uav = (struct aurora_uav *)hUAV.pDrvPrivate;
+   if (!dev || !dev->pctx || !dst || !uav || !uav->counter_res)
+      return;
+
+   aurora_lock(dev);
+   if (dst->cb_cpu) {
+      if (DstOffset + 4u <= dst->width) {
+         uint32_t cnt = 0u;
+         pipe_buffer_read(dev->pctx, uav->counter_res, 0, sizeof(cnt), &cnt);
+         memcpy(dst->cb_cpu + DstOffset, &cnt, sizeof(cnt));
+         aurora_mark_cb_dirty_locked(dev, dst);
+      }
+   } else if (dst->prsrc && DstOffset + 4u <= dst->width) {
+      struct pipe_box box = { .x = 0, .y = 0, .z = 0,
+                              .width = 4, .height = 1, .depth = 1 };
+      dev->pctx->resource_copy_region(dev->pctx, dst->prsrc, 0, DstOffset, 0, 0,
+                                      uav->counter_res, 0, &box);
+      dev->has_unflushed_work = true;
+   }
+   aurora_unlock(dev);
+}
 
 void APIENTRY
 aurora_Discard(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE ResourceType,
@@ -1907,16 +1944,138 @@ aurora_CreateGSWithSO(D3D10DDI_HDEVICE hDevice,
                       const VOID *pSigs)
 {
    (void)hRT;
+   struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    struct aurora_shader *sh = (struct aurora_shader *)hShader.pDrvPrivate;
-   if (!pArgs || !pArgs->pShaderCode) {
-      if (sh) {
-         memset(sh, 0, sizeof(*sh));
-         sh->stage = MESA_SHADER_GEOMETRY;
-      }
+   if (!sh)
+      return;
+   memset(sh, 0, sizeof(*sh));
+   sh->stage = MESA_SHADER_GEOMETRY;
+   if (!dev || !dev->screen || !dev->pctx || !pArgs || !pArgs->pShaderCode)
+      return;
+
+   sh->so_no_rasterized_stream = (pArgs->RasterizedStream == 0xffffffffu);
+
+   struct aurora_sm5_sig_elem in_sig[32], out_sig[32], patch_sig[32];
+   unsigned num_in = 0, num_out = 0, num_patch = 0;
+   extract_signatures(dev, MESA_SHADER_GEOMETRY, pSigs, in_sig, &num_in,
+                      out_sig, &num_out, patch_sig, &num_patch);
+
+   const nir_shader_compiler_options *opts =
+      dev->screen->nir_options[MESA_SHADER_GEOMETRY];
+   if (!opts) {
+      aurora_set_error(dev, E_FAIL);
       return;
    }
-   create_shader_common((struct aurora_device *)hDevice.pDrvPrivate,
-                        MESA_SHADER_GEOMETRY, pArgs->pShaderCode, sh, pSigs);
+
+   size_t num_dwords = pArgs->pShaderCode[1];
+   nir_shader *nir = aurora_sm5_to_nir_ex(pArgs->pShaderCode, num_dwords,
+                                          in_sig, num_in, out_sig, num_out,
+                                          patch_sig, num_patch, opts, &sh->info);
+   if (!nir) {
+      aurora_log_err("CreateGSWithSO: SM5->NIR failed err=%s", sh->info.err);
+      aurora_set_error(dev, E_FAIL);
+      return;
+   }
+
+   struct pipe_shader_state cso;
+   memset(&cso, 0, sizeof(cso));
+   cso.type = PIPE_SHADER_IR_NIR;
+   cso.ir.nir = nir;
+
+   if (pArgs->NumEntries > 0u && pArgs->pOutputStreamDecl) {
+      uint32_t cur_off[PIPE_MAX_SO_BUFFERS] = {0};
+      unsigned valid_outputs = 0u;
+      for (UINT i = 0; i < pArgs->NumEntries; ++i) {
+         const D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *e =
+            &pArgs->pOutputStreamDecl[i];
+         if (e->OutputSlot >= PIPE_MAX_SO_BUFFERS)
+            continue;
+         uint8_t mask = e->RegisterMask & 0xfu;
+         if (!mask)
+            continue;
+         if (e->RegisterIndex == 0xffffffffu)
+            continue; /* gap entry */
+         valid_outputs++;
+      }
+
+      nir_xfb_info *xfb =
+         rzalloc_size(nir, nir_xfb_info_size(MAX2(valid_outputs, 1u)));
+      unsigned out_idx = 0u;
+      for (UINT i = 0; i < pArgs->NumEntries; ++i) {
+         const D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *e =
+            &pArgs->pOutputStreamDecl[i];
+         if (e->OutputSlot >= PIPE_MAX_SO_BUFFERS)
+            continue;
+         uint8_t mask = e->RegisterMask & 0xfu;
+         if (!mask)
+            continue;
+         unsigned start_comp = ffs(mask) - 1u;
+         unsigned num_comps = util_bitcount(mask);
+         if (e->RegisterIndex == 0xffffffffu) {
+            cur_off[e->OutputSlot] += num_comps * 4u;
+            continue;
+         }
+         int loc = VARYING_SLOT_VAR0 + (int)e->RegisterIndex;
+         nir_foreach_shader_out_variable(var, nir) {
+            if (var->data.driver_location == e->RegisterIndex) {
+               loc = var->data.location;
+               break;
+            }
+         }
+         unsigned b = e->OutputSlot;
+         unsigned stream = MIN2(e->Stream, 3u);
+         xfb->buffers_written |= (1u << b);
+         xfb->streams_written |= (1u << stream);
+         xfb->buffer_to_stream[b] = (uint8_t)stream;
+         xfb->buffers[b].varying_count++;
+
+         nir_xfb_output_info *xo = &xfb->outputs[out_idx];
+         xo->location = (uint8_t)loc;
+         xo->component_offset = (uint8_t)start_comp;
+         xo->component_mask = mask;
+         xo->buffer = (uint8_t)b;
+         xo->offset = (uint16_t)cur_off[b];
+
+         if (out_idx < PIPE_MAX_SO_OUTPUTS) {
+            struct pipe_stream_output *po = &cso.stream_output.output[out_idx];
+            po->register_index =
+               util_bitcount64(nir->info.outputs_written & BITFIELD64_MASK(loc));
+            po->start_component = start_comp;
+            po->num_components = num_comps;
+            po->output_buffer = b;
+            po->dst_offset = cur_off[b] / 4u;
+            po->stream = stream;
+         }
+         cur_off[b] += num_comps * 4u;
+         out_idx++;
+      }
+      xfb->output_count = (uint16_t)out_idx;
+      cso.stream_output.num_outputs = MIN2(out_idx, (unsigned)PIPE_MAX_SO_OUTPUTS);
+
+      for (unsigned b = 0; b < PIPE_MAX_SO_BUFFERS; ++b) {
+         uint32_t stride_b =
+            (pArgs->BufferStridesInBytes && b < pArgs->NumStrides &&
+             pArgs->BufferStridesInBytes[b] > 0u)
+               ? pArgs->BufferStridesInBytes[b]
+               : cur_off[b];
+         xfb->buffers[b].stride = (uint16_t)stride_b;
+         nir->info.xfb_stride[b] = (uint16_t)(stride_b / 4u);
+         cso.stream_output.stride[b] = (uint16_t)(stride_b / 4u);
+      }
+      nir->xfb_info = xfb;
+   }
+
+   aurora_lock(dev);
+   if (dev->pctx->create_gs_state)
+      sh->cso = dev->pctx->create_gs_state(dev->pctx, &cso);
+   else
+      ralloc_free(nir);
+   aurora_unlock(dev);
+
+   if (!sh->cso) {
+      aurora_log_err("CreateGSWithSO: Gallium Asahi create_gs_state FAILED");
+      aurora_set_error(dev, E_FAIL);
+   }
 }
 
 void APIENTRY

@@ -217,11 +217,19 @@ agx_opt_register_cache(agx_context *ctx)
             uint64_t reg = I->src[s].value;
             unsigned nr = agx_index_size_16(I->src[s]);
 
-            /* If the register dead after this instruction, it's the last use.
-             * That includes if the register is overwritten this cycle, but that
-             * won't show up in the liveness analysis.
+            /* If the register is dead after this instruction, it's the last use.
+             * That includes any 16-bit half overwritten by this instruction,
+             * which won't show up in liveness analysis. A multi-half source
+             * cannot be discarded if another half remains live and unwritten
+             * (e.g. writing r0l while reading 32-bit r0 with r0h still live).
              */
-            bool lu = !BITSET_TEST_COUNT(live, reg, nr) || writes_reg(I, reg);
+            bool lu = true;
+            for (unsigned c = 0; c < nr; ++c) {
+               if (BITSET_TEST(live, reg + c) && !writes_reg(I, reg + c)) {
+                  lu = false;
+                  break;
+               }
+            }
 
             /* Handling divergent blocks would require physical CFG awareness.
              * Just bail for now, skipping this pass won't affect correctness.

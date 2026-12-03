@@ -125,6 +125,7 @@ struct agx_bo {
 
    /* Mapping */
    struct agx_va *va;
+   bool has_ro_shadow;
 
    /* Gallium's compact G17P command address. Protected by vma_lock and
     * retained through BO-cache reuse; released with the final GEM handle. */

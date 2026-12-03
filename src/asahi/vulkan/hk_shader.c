@@ -3195,12 +3195,11 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
     * M5 path always has; only a Gen4 sampler moves it into the shader. */
    if (agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip))
       NIR_PASS(_, nir, agx_nir_lower_g17p_texture_early, support_lod_bias,
-               agx_chip_sampler_has_lod_bias(dev->dev.chip) ||
-                  agx_chip_g17_m5(dev->dev.chip));
+               agx_chip_sampler_has_lod_bias(dev->dev.chip));
    else
       NIR_PASS(_, nir, agx_nir_lower_texture_early, support_lod_bias);
 
-   if (agx_native_graphics(&dev->dev) &&
+   if ((agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip)) &&
        agx_chip_sampler_has_lod_bias(dev->dev.chip))
       NIR_PASS(_, nir, nir_shader_tex_pass, hk_lower_g17p_sampler_bias,
                nir_metadata_control_flow, NULL);
@@ -3213,7 +3212,9 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, hk_nir_lower_image_view_min_lod);
    }
 
-   if (((features & HK_FEAT_CUSTOM_BORDER) || agx_native_graphics(&dev->dev)) &&
+   if (((features & HK_FEAT_CUSTOM_BORDER) ||
+        agx_native_graphics(&dev->dev) ||
+        agx_chip_g17_m5(dev->dev.chip)) &&
        !HK_PERF(dev, NOBORDER)) {
       NIR_PASS(_, nir, agx_nir_lower_custom_border);
    }
@@ -5285,7 +5286,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
    uint64_t outputs = nir->info.outputs_written;
    if (sw_stage == MESA_SHADER_VERTEX || sw_stage == MESA_SHADER_TESS_EVAL) {
       if (hw) {
-         if (agx_native_graphics(&dev->dev)) {
+         if (agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip)) {
             NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                      hk_g17p_saturate_layer_viewport,
                      nir_metadata_control_flow, NULL);
@@ -5297,7 +5298,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
          hk_lower_hw_vs(dev, nir, shader, kill_psiz,
                         agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip),
                         default_layer, hk_clip_m1_1(dev, features),
-                        agx_native_graphics(&dev->dev)
+                        (agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip))
                            ? hk_root_descriptor_offset(draw.no_attachments)
                            : -1);
          outputs = nir->info.outputs_written;
@@ -7054,7 +7055,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       struct hk_physical_device *pdev = hk_device_physical(dev);
       struct util_dynarray ifs;
       util_dynarray_init(&ifs, NULL);
-      if (hk_find_border_emulation(nir, &ifs, dev->dev.chip == AGX_CHIP_G17P) &&
+      if (hk_find_border_emulation(nir, &ifs,
+                                   dev->dev.chip == AGX_CHIP_G17P ||
+                                      agx_chip_g17_m5(dev->dev.chip)) &&
           ifs.size) {
          if (twin_of || p_atomic_read(&pdev->border_emulation)) {
             border_emulating = true;
@@ -7661,7 +7664,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          NIR_PASS(_, rast, nir_lower_default_point_size);
 
       struct hk_shader *shader = &obj->variants[HK_GS_VARIANT_RAST];
-      if (agx_native_graphics(&dev->dev)) {
+      if (agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip)) {
          NIR_PASS(_, rast, nir_shader_intrinsics_pass,
                   hk_g17p_saturate_layer_viewport, nir_metadata_control_flow,
                   NULL);
@@ -7669,7 +7672,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       hk_lower_hw_vs(dev, rast, shader, false,
                      agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip),
                      true, hk_clip_m1_1(dev, features),
-                     agx_native_graphics(&dev->dev)
+                     (agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip))
                         ? hk_root_descriptor_offset(draw.no_attachments)
                         : -1);
       shader->info.gs = count_variant->info.gs;

@@ -554,6 +554,9 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
       list_del(&it->node);
       hk_cs_destroy(it);
    }
+   util_dynarray_foreach(&cmd->oq_scratch, uint16_t, idx)
+      hk_descriptor_table_remove(dev, &dev->occlusion_queries, *idx);
+   util_dynarray_clear(&cmd->oq_scratch);
    hk_tess_batch_reset(cmd);
 
    hk_ioto_arena_finish(cmd);
@@ -576,6 +579,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
       _mesa_set_destroy(cmd->m5_pushed_images, NULL);
    util_dynarray_fini(&cmd->sync_pass_records);
    util_dynarray_fini(&cmd->oq_ends);
+   util_dynarray_fini(&cmd->oq_scratch);
    util_dynarray_fini(&cmd->soft_stamps);
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&pool->vk.alloc, cmd);
@@ -3578,7 +3582,7 @@ hk_g17p_publish_gfx_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       /* Empty M5 fragment programs use the single-sample loader form. */
       .nr_samples = agx_chip_g17_m5(dev->dev.chip) &&
                        s->info.stage == MESA_SHADER_FRAGMENT &&
-                       !tib->sample_size_B && !tib->nr_samples
+                       !tib->nr_samples
                        ? 1 : tib->nr_samples,
       .tile_size_px = tib->tile_size,
    };
@@ -3700,7 +3704,7 @@ hk_g17p_graphics_program_desc_init(
     * fragment loader uses the native empty single-sample imageblock without
     * changing the render state's deferred sample count. */
    if (agx_chip_g17_m5(hk_cmd_buffer_device(cmd)->dev.chip) && fragment &&
-       desc->imageblock.nr_samples == 0 && desc->imageblock.sample_size_B == 0)
+       desc->imageblock.nr_samples == 0)
       desc->imageblock.nr_samples = 1;
 
    if (s->b.info.has_preamble &&

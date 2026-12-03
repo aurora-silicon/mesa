@@ -39,6 +39,7 @@
 #include "util/crc32.h"
 #include "util/mesa-blake3.h"
 #include "util/ralloc.h"
+#include "util/u_atomic.h"
 #include "util/u_debug.h"
 #include "util/u_queue.h"
 #include "disk_cache.h"
@@ -306,16 +307,18 @@ win_cache_put_cleanup(void *job, void *gdata, int thread_index)
 static bool
 win_cache_ensure_queue(struct disk_cache *cache)
 {
-   if (cache->queue_init)
+   if (p_atomic_read(&cache->queue_init))
       return true;
    AcquireSRWLockExclusive(&cache->queue_lock);
-   if (!cache->queue_init) {
-      cache->queue_init = util_queue_init(&cache->cache_queue, "disk$", 64, 2,
-                                          UTIL_QUEUE_INIT_RESIZE_IF_FULL |
-                                          UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
-                                          NULL);
+   if (!p_atomic_read(&cache->queue_init)) {
+      bool ok = util_queue_init(&cache->cache_queue, "disk$", 64, 2,
+                                UTIL_QUEUE_INIT_RESIZE_IF_FULL |
+                                UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
+                                NULL);
+      if (ok)
+         p_atomic_set(&cache->queue_init, true);
    }
-   bool ok = cache->queue_init;
+   bool ok = p_atomic_read(&cache->queue_init);
    ReleaseSRWLockExclusive(&cache->queue_lock);
    return ok;
 }

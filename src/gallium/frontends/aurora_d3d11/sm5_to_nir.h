@@ -17,14 +17,16 @@ extern "C" {
 #endif
 
 /* Gallium SSBO slot split:
- *   slots 0 .. AURORA_SSBO_UAV_COUNT-1   -> UAV raw/structured buffers u0..u7
- *   slots AURORA_SSBO_SRV_BASE .. 31     -> SRV raw/structured buffers t0..t23
+ *   slots 0 .. AURORA_SSBO_UAV_COUNT-1         -> UAV raw/structured buffers u0..u7
+ *   slots AURORA_SSBO_UAV_COUNTER_BASE .. 15   -> UAV hidden counter buffers u0..u7
+ *   slots AURORA_SSBO_SRV_BASE .. 31           -> SRV raw/structured buffers t0..t15
  */
-#define AURORA_SSBO_UAV_COUNT 8u
-#define AURORA_SSBO_SRV_BASE  8u
-#define AURORA_MAX_SRV_SLOTS  128u
-#define AURORA_MAX_UAV_SLOTS  8u
-#define AURORA_MAX_CB_SLOTS   14u
+#define AURORA_SSBO_UAV_COUNT        8u
+#define AURORA_SSBO_UAV_COUNTER_BASE 8u
+#define AURORA_SSBO_SRV_BASE         16u
+#define AURORA_MAX_SRV_SLOTS         128u
+#define AURORA_MAX_UAV_SLOTS         8u
+#define AURORA_MAX_CB_SLOTS          14u
 
 struct aurora_sm5_sig_elem {
    uint32_t reg;
@@ -38,6 +40,7 @@ struct aurora_sm5_info {
    uint32_t srv_stride[32];
    uint32_t uav_raw_or_struct_mask; /* bit u = 1 if u# is raw/structured UAV */
    uint32_t uav_typed_mask;         /* bit u = 1 if u# is typed UAV */
+   uint32_t uav_counter_mask;       /* bit u = 1 if u# uses alloc/consume counter */
    uint32_t uav_stride[AURORA_MAX_UAV_SLOTS];
    uint32_t cb_mask;
    uint32_t sampler_mask;

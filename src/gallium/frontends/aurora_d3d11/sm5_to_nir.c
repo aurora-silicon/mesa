@@ -3066,6 +3066,35 @@ sm5_translate_inst(struct sm5_ctx *c)
    case SM5_OP_ATOMIC_UMIN:
       sm5_emit_atomic(c, op, false);
       break;
+   case SM5_OP_IMM_ATOMIC_ALLOC:
+   case SM5_OP_IMM_ATOMIC_CONSUME: {
+      struct sm5_operand dst_ret = {0}, target = {0};
+      if (!sm5_parse_operand(c, &dst_ret) || !sm5_parse_operand(c, &target))
+         return false;
+      if (target.type != SM5_OPERAND_UNORDERED_ACCESS_VIEW) {
+         sm5_fail(c, "imm_atomic_alloc/consume target must be UAV");
+         return false;
+      }
+      uint32_t u = target.idx[0].imm;
+      if (u >= AURORA_MAX_UAV_SLOTS) {
+         sm5_fail(c, "UAV counter slot out of range");
+         return false;
+      }
+      uint32_t ssbo = AURORA_SSBO_UAV_COUNTER_BASE + u;
+      if (ssbo + 1u > c->nir->info.num_ssbos)
+         c->nir->info.num_ssbos = ssbo + 1u;
+      c->info.uav_counter_mask |= (1u << u);
+      c->nir->info.writes_memory = true;
+      int32_t delta = (op == SM5_OP_IMM_ATOMIC_ALLOC) ? 1 : -1;
+      nir_def *old = nir_ssbo_atomic(b, 32, nir_imm_int(b, (int32_t)ssbo),
+                                     nir_imm_int(b, 0), nir_imm_int(b, delta),
+                                     .atomic_op = nir_atomic_op_iadd);
+      nir_def *res = (op == SM5_OP_IMM_ATOMIC_CONSUME)
+                        ? nir_iadd_imm(b, old, -1)
+                        : old;
+      sm5_store_dst(c, &dst_ret, nir_vec4(b, res, res, res, res), true);
+      break;
+   }
    case SM5_OP_IMM_ATOMIC_IADD:
    case SM5_OP_IMM_ATOMIC_AND:
    case SM5_OP_IMM_ATOMIC_OR:

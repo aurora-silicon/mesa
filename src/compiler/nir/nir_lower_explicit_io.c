@@ -456,7 +456,8 @@ addr_is_in_bounds(nir_builder *b, nir_def *addr,
        addr_format == nir_address_format_64bit_bounded_global_map));
    assert(addr->num_components == nir_address_format_num_components(addr_format));
    assert(size > 0);
-   return nir_ult(b, nir_iadd_imm(b, nir_channel(b, addr, 3), size - 1),
+   return nir_ult(b, nir_uadd_sat(b, nir_channel(b, addr, 3),
+                                  nir_imm_int(b, size - 1)),
                   nir_channel(b, addr, 2));
 }
 

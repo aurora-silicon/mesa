@@ -1274,7 +1274,7 @@ lower_compute_lod_query(nir_builder *b, nir_tex_instr *tex,
    const uint64_t plane_offset_B = plane * native.stride;
 
    nir_def *word, *api_bias;
-   if (ctx->descriptor_generation == 9) {
+   if (hk_descriptor_generation_is_agx3(ctx->descriptor_generation)) {
       nir_def *index = load_resource_deref_desc(
          b, 1, 16, sampler, plane_offset_B + native.sampler_index, ctx);
       api_bias = load_resource_deref_desc(
@@ -1443,7 +1443,8 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
       /* G17P carries API LOD bias in its native sampler word. Avoid a
        * redundant software load, including for dynamically indexed sets.
        * A Gen4 sampler has no such field, so the shader loads the bias. */
-      if (ctx->descriptor_generation == 9 && ctx->sampler_has_lod_bias &&
+      if (hk_descriptor_generation_is_agx3(ctx->descriptor_generation) &&
+          ctx->sampler_has_lod_bias &&
           !(tex->backend_flags & HK_TEXTURE_FLAG_COMBINED_BIAS)) {
          nir_def_replace(&tex->def, nir_imm_float16(b, 0.0));
          return true;
@@ -1500,7 +1501,8 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
 
       nir_alu_type T = nir_alu_type_get_base_type(tex->dest_type);
       nir_def *kind = NULL;
-      if (ctx->descriptor_generation == 9 && T == nir_type_float) {
+      if (hk_descriptor_generation_is_agx3(ctx->descriptor_generation) &&
+          T == nir_type_float) {
          /* An integer border (INT_OPAQUE_*, INT_CUSTOM) sampled as float
           * names the texel value, so it is converted rather than
           * reinterpreted; on a scaled view that is before the scale
@@ -1549,7 +1551,8 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
       }
       /* See hk_border_swizzle_word(). A combined image sampler applied the
        * mapping when it was written. */
-      if (ctx->descriptor_generation == 9 && texture != sampler) {
+      if (hk_descriptor_generation_is_agx3(ctx->descriptor_generation) &&
+          texture != sampler) {
          nir_def *word = load_resource_deref_desc(
             b, 1, 32, nir_src_as_deref(nir_src_for_ssa(texture)),
             plane_offset_B + native.texture + 32 +
@@ -1594,7 +1597,7 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
          offs = native.clamp_0_sampler_index;
       }
 
-      if (ctx->descriptor_generation == 9 &&
+      if (hk_descriptor_generation_is_agx3(ctx->descriptor_generation) &&
           (tex->backend_flags & HK_TEXTURE_FLAG_COMBINED_BIAS)) {
          offs = native.sampler +
                 (clamp_to_0

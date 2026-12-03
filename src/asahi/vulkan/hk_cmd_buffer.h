@@ -871,11 +871,15 @@ struct hk_graphics_state {
     */
    uint8_t provoking;
 
+#define HK_MAX_ACTIVE_OCCLUSION_QUERIES 8
+
    struct {
       enum agx_visibility_mode mode;
 
       /* If enabled, index of the current occlusion query in the occlusion heap.
-       * There can only be one active at a time (hardware contraint).
+       * When a single query is active, this is its counter directly; when
+       * multiple queries overlap simultaneously, draws count into a scratch
+       * counter that post_gfx accumulates into every active query's counter.
        */
       uint16_t index;
 
@@ -888,6 +892,15 @@ struct hk_graphics_state {
        * began in, 0 if none: only a query that also ends there may become
        * available with that render's retirement. */
       uint32_t begin_render_seq;
+
+      struct {
+         struct hk_query_pool *pool;
+         uint32_t query;
+         VkQueryControlFlags flags;
+         uint32_t begin_render_seq;
+      } active[HK_MAX_ACTIVE_OCCLUSION_QUERIES];
+      uint8_t active_count;
+      bool overlap_bound;
    } occlusion;
 
    /* Fast linked shader data structures */
@@ -1247,6 +1260,9 @@ struct hk_cs {
     * accelerates queries. Implies CDM.
     */
    struct util_dynarray imm_writes;
+   /* Overlapping occlusion query accumulations, type hk_oq_accum_entry.
+    * Dispatched before imm_writes at the end of post_gfx. Implies CDM. */
+   struct util_dynarray oq_accum;
    /* Version-6 contract: some queued write above was not proven to land in a
     * never-shared driver BO (hk_queue_write outside a proven helper scope). */
    bool imm_writes_unproven;
@@ -1870,6 +1886,10 @@ struct hk_cmd_buffer {
 
    /* struct hk_oq_end for every occlusion query this command buffer ends. */
    struct util_dynarray oq_ends;
+
+   /* uint16_t scratch occlusion counter indices owned by this command buffer
+    * for overlapping occlusion queries; returned on reset/destroy. */
+   struct util_dynarray oq_scratch;
 
    /* uint64_t * to the value cell of every timestamp this command buffer
     * writes while the kernel publishes none, in recording order; filled at
@@ -2647,11 +2667,19 @@ hk_cs_destroy(struct hk_cs *cs)
       util_dynarray_fini(&cs->depth_bias);
    } else {
       util_dynarray_fini(&cs->imm_writes);
+      util_dynarray_fini(&cs->oq_accum);
       util_dynarray_fini(&cs->oq_stamps);
    }
 
    free(cs);
 }
+
+struct hk_oq_accum_entry {
+   uint32_t dst;
+   uint32_t src;
+};
+static_assert(sizeof(struct hk_oq_accum_entry) == 8,
+              "struct hk_oq_accum_entry must match device layout");
 
 void hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 bool hk_defer_oq_available(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
@@ -2677,13 +2705,14 @@ hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
       if (unlikely(cs->query_reset_pending))
          hk_flush_query_resets(cmd, cs);
 
-      /* This control stream may write immediates as it ends. Queue the writes
-       * now that we're done emitting everything else. Occlusion availability
-       * alone may instead wait for the end of the command buffer, which
-       * keeps the (still empty) stream in the list.
+      /* This control stream may write immediates (or accumulate overlapping
+       * occlusion queries) as it ends. Queue them now that we're done emitting
+       * everything else. Occlusion availability alone may instead wait for the
+       * end of the command buffer, which keeps the (still empty) stream in the
+       * list.
        */
-      if (cs->imm_writes.size) {
-         if (hk_defer_oq_available(cmd, cs)) {
+      if (cs->imm_writes.size || cs->oq_accum.size) {
+         if (!cs->oq_accum.size && hk_defer_oq_available(cmd, cs)) {
             *ptr = NULL;
             return;
          }
@@ -2754,6 +2783,7 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
    }
 
    cmd->current_cs.gfx = NULL;
+   cmd->state.gfx.occlusion.overlap_bound = false;
 
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.pre_gfx);
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
@@ -3124,6 +3154,11 @@ void hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
  * stream until it reaches value. */
 void hk_g17p_meta_wait_addr(struct hk_cmd_buffer *cmd, uint64_t address,
                             uint32_t value);
+
+/* Accumulate overlapping occlusion query scratch counters into their
+ * destination query counters and zero the scratch counters in cs. */
+void hk_meta_accum_oq(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                      uint64_t results, uint64_t entries, uint32_t count);
 
 void agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
                          uint64_t attribs_read, struct agx_velem_key *keys);

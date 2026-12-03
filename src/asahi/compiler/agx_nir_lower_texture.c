@@ -1504,13 +1504,15 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *view_coord = coord;
    nir_def *resident = NULL;
 
+   const bool sparse =
+      intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
+
    /* If we're not bindless, assume we don't need an offset (GL driver) */
-   if (intr->intrinsic == nir_intrinsic_bindless_image_load ||
-       intr->intrinsic == nir_intrinsic_bindless_image_sparse_load) {
+   if (intr->intrinsic == nir_intrinsic_bindless_image_load || sparse) {
 
       nir_def *desc = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
       coord = buffer_metadata
-         ? nir_iadd(b, coord, load_buffer_metadata(
+         ? nir_uadd_sat(b, coord, load_buffer_metadata(
               b, desc, AGX_G17P_BUFFER_TEXTURE_TAIL_OFFSET, 32))
          : libagx_buffer_texture_offset(b, desc, coord);
 
@@ -1518,16 +1520,26 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
        * scratch page: mask it in software.  The hardware residency component
        * of a sparse load is no better here -- a texel buffer's descriptor is a
        * plain linear 2D texture, never AGX_IMAGE_MODE_SPARSE, so the unit has
-       * nothing to report residency from. */
-      if (buffer_metadata && options && options->sparse_buffer_residency)
+       * nothing to report residency from. Always lower sparse buffer loads
+       * even when sparseResidencyBuffer is disabled (e.g. Windows D3D12
+       * shaderResourceResidency without image residency). */
+      if (buffer_metadata && options &&
+          (options->sparse_buffer_residency || sparse)) {
          resident = buffer_texel_resident(b, desc, view_coord, options);
+         if (sparse) {
+            nir_def *elements = load_buffer_metadata(
+               b, desc, AGX_G17P_BUFFER_TEXTURE_SIZE_OFFSET, 32);
+            nir_def *oob = nir_uge(b, view_coord, elements);
+            resident = nir_ior(b, oob, resident);
+         }
+      }
    } else if (intr->intrinsic == nir_intrinsic_bindless_image_store) {
       /* A store's handle addresses the PBE, which follows the native texture
        * at the start of the texel-buffer descriptor.
        */
       nir_def *desc = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
       coord = buffer_metadata
-         ? nir_iadd(b, coord, load_buffer_metadata(
+         ? nir_uadd_sat(b, coord, load_buffer_metadata(
               b, desc, AGX_G17P_BUFFER_TEXTURE_TAIL_OFFSET -
                           AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET, 32))
          : libagx_buffer_image_offset(b, desc, coord);
@@ -1544,12 +1556,17 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
    nir_intrinsic_set_image_dim(intr, GLSL_SAMPLER_DIM_2D);
 
    if (resident) {
-      const bool sparse =
-         intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
       /* A sparse load's last component is the residency code, which the
        * hardware fills in from a descriptor that knows nothing about this
-       * buffer's residency.  Replace it; zero the data either way. */
-      const unsigned data = intr->def.num_components - (sparse ? 1 : 0);
+       * buffer's residency.  Demote it to a regular load, replace the code,
+       * and zero the data when non-resident. */
+      const unsigned total = intr->def.num_components;
+      const unsigned data = total - (sparse ? 1 : 0);
+      if (sparse) {
+         intr->intrinsic = nir_intrinsic_bindless_image_load;
+         intr->num_components = data;
+         intr->def.num_components = data;
+      }
 
       b->cursor = nir_after_instr(&intr->instr);
 
@@ -1567,8 +1584,7 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
             intr->def.bit_size);
       }
 
-      nir_def_rewrite_uses_after(&intr->def,
-                                 nir_vec(b, comps, intr->def.num_components));
+      nir_def_rewrite_uses_after(&intr->def, nir_vec(b, comps, total));
    }
 }
 
@@ -1833,17 +1849,17 @@ lower_robustness(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
    }
 
    /* Replace the last coordinate component with a large coordinate for
-    * out-of-bounds. We pick 0xFFF0 as it fits in 16-bit, and it is not signed
-    * as 32-bit so we won't get in-bounds coordinates for arrays due to two's
-    * complement wraparound. Additionally it still meets this requirement after
-    * adding 0xF, the maximum tail offset.
-    *
-    * This ensures the resulting hardware coordinate is definitely
-    * out-of-bounds, giving hardware-level robustness2 behaviour.
+    * out-of-bounds. For 2D/MS images we pick 0xFFF0 as it fits in 16-bit, is
+    * past the maximum image height, and stays out-of-bounds after adding 0xF.
+    * For 1D texel buffers (which are split into 2D 16384xN textures and may
+    * live inside a 268M-element texel window), 0xFFF0 (y=3) is in-bounds! Use
+    * 0xFFFFFFF0 instead so y = 0x3FFFF is always out-of-bounds even after
+    * adding the AGX2 tail (<= 0xF) or saturating the AGX3 window offset.
     */
    unsigned c = size_components - 1;
+   uint32_t oob_coord = dim == GLSL_SAMPLER_DIM_BUF ? 0xFFFFFFF0u : 0xFFF0u;
    nir_def *r =
-      nir_bcsel(b, oob, nir_imm_int(b, 0xFFF0), nir_channel(b, coord, c));
+      nir_bcsel(b, oob, nir_imm_int(b, oob_coord), nir_channel(b, coord, c));
 
    nir_src_rewrite(&intr->src[1], nir_vector_insert_imm(b, coord, r, c));
 

@@ -272,10 +272,10 @@ write_sampled_image_view_desc(struct hk_descriptor_set *set,
    /* "Zero" initialize.  The null texture word is filled below, only for
     * the planes that are written out without an image view's word. */
    for (unsigned i = 0; i < 3; ++i) {
-      /* G17P native entry zero is the reserved robust sampler. Other Gen9
+      /* G17P/M5 native entry zero is the reserved robust sampler. Other Gen9
        * chips retain their biased software index. A zero clamp companion
        * means custom border present; -1 is the no-border sentinel. */
-      if (generation == 9) {
+      if (hk_descriptor_generation_is_agx3(generation)) {
          desc[i].sw.sampler_index = hk_sampler_descriptor_index(set->layout, 0);
          desc[i].sw.clamp_0_sampler_index_or_negative = -1;
       }
@@ -301,7 +301,7 @@ write_sampled_image_view_desc(struct hk_descriptor_set *set,
 
          desc[plane].sw.min_lod_fp16 = view->sampled_min_lod_fp16;
          desc[plane].sw.min_lod_uint16 = view->sampled_min_lod_uint16;
-         if (generation == 9 &&
+         if (hk_descriptor_generation_is_agx3(generation) &&
              descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
             desc[plane].sw.border[0] = hk_border_swizzle_word(view);
          const enum pipe_format logical = hk_format_to_pipe_format(view->vk.format);
@@ -372,7 +372,8 @@ write_sampled_image_view_desc(struct hk_descriptor_set *set,
           * image plane. G17P consumes the native heap index directly. */
          desc[plane].sw.sampler_index = hk_sampler_descriptor_index(
             set->layout, sampler->planes[sampler_plane].hw->index);
-         if (set->layout->descriptor_generation == 9)
+         if (hk_descriptor_generation_is_agx3(
+                set->layout->descriptor_generation))
             write_g17p_sampler_bias(&desc[plane].sw, sampler, sampler_plane);
          else
             desc[plane].sw.sampler = sampler->planes[sampler_plane].hw->key;
@@ -397,7 +398,7 @@ write_sampled_image_view_desc(struct hk_descriptor_set *set,
          memcpy(desc[0].sw.border, sampler->custom_border.uint32,
                 sizeof(sampler->custom_border));
 
-         if (generation == 9 &&
+         if (hk_descriptor_generation_is_agx3(generation) &&
              descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
              info->imageView != VK_NULL_HANDLE) {
             VK_FROM_HANDLE(hk_image_view, view, info->imageView);
@@ -568,7 +569,7 @@ write_buffer_desc(struct hk_descriptor_set *set,
     * record. All zero is the null of every type on G17P. */
    const uint32_t stride = set->layout->binding[binding].stride;
    if (info->buffer == VK_NULL_HANDLE && stride > sizeof(desc) &&
-       set->layout->descriptor_generation == 9) {
+       hk_descriptor_generation_is_agx3(set->layout->descriptor_generation)) {
       uint8_t packed[HK_MAX_DESCRIPTOR_SIZE] = {0};
       memcpy(packed, &desc, sizeof(desc));
       write_desc(set, binding, elem, packed, MIN2(stride, sizeof(packed)));
@@ -1166,7 +1167,7 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
        * null texture / heap index 0, which is bound and safe.
        */
       set->cpu_cached = pool->cpu_cached;
-      if (agx_native_graphics(&dev->dev)) {
+      if (agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip)) {
          memset(set->mapped_ptr, 0, set->size);
          hk_descriptor_set_publish(set, set->mapped_ptr, set->size);
       }
@@ -1509,9 +1510,14 @@ hk_GetDescriptorEXT(VkDevice _device,
       };
       if (info != NULL && info->address != 0 && info->range != 0) {
          assert(info->range <= UINT32_MAX);
+         uint32_t sparse_map_page = 0;
+         if (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+             agx_chip_g17_m5(dev->dev.chip))
+            sparse_map_page = hk_sparse_map_page_at(dev, info->address);
          desc = (struct hk_buffer_address){
             .base_addr = info->address,
             .size = MIN2(info->range, UINT32_MAX),
+            .sparse_map_page = sparse_map_page,
          };
       }
       write_desc(&set, 0, 0, &desc, sizeof(desc));

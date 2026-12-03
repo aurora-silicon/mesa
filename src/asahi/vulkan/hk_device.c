@@ -1167,7 +1167,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * sampler exists, and most samples then pay one branch, so D3D content keeps
     * its correct borders there. */
    if (instance->drirc.misc.disable_border_emulation &&
-       !agx_native_graphics(&pdev->dev)) {
+       !agx_native_graphics(&pdev->dev) &&
+       !agx_chip_g17_m5(pdev->dev.chip)) {
       dev->perftest |= HK_PERF_NOBORDER;
    }
 

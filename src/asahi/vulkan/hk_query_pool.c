@@ -113,6 +113,8 @@ hk_query_command_cs(struct hk_cmd_buffer *cmd)
 {
    hk_sync_flush_pending_timestamp(cmd);
    hk_sync_end_cs_if_timestamped(cmd);
+   if (!cmd->current_cs.gfx && cmd->current_cs.post_gfx)
+      hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
 
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    hk_sync_src_dep(cmd, HK_SYNC_ALL, cmd->current_cs.cs, dep);
@@ -279,6 +281,26 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * dEQP-VK.query_pool.occlusion_query.get_results_conservative_size_64_wait_query_without_availability_draw_triangles_discard
     */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   if (cs->oq_accum.size) {
+      hk_cdm_cache_flush(dev, cs);
+
+      uint32_t accum_count =
+         util_dynarray_num_elements(&cs->oq_accum, struct hk_oq_accum_entry);
+      uint64_t accum_params =
+         hk_pool_upload(cmd, cs->oq_accum.data, cs->oq_accum.size, 8);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+
+      hk_meta_accum_oq(cmd, cs, dev->occlusion_queries.bo->va->addr,
+                       accum_params, accum_count);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
+
+   if (!cs->imm_writes.size)
+      return;
+
    hk_cdm_cache_flush(dev, cs);
 
    perf_debug(cmd, "Queued writes");
@@ -718,7 +740,8 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
 
    /* See hk_oq_submission_done(): only the native AGX3 path needs the
     * submission point. */
-   if (occlusion_queries && agx_native_graphics(&dev->dev)) {
+   if (occlusion_queries &&
+       (agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip))) {
       pool->oq_submit =
          vk_zalloc2(&dev->vk.alloc, pAllocator,
                     sizeof(*pool->oq_submit) * occlusion_queries, 8,
@@ -792,6 +815,9 @@ hk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
 
    perf_debug(cmd, "Reset query pool");
+
+   hk_m5_pass_merge_end_ordered(cmd, "query");
+   hk_flush_deferred_clears(cmd);
 
    /* The reset runs after every earlier use of the pool and before every
     * later one: it is a transfer operation (Vulkan 1.3, 17.1) whose result
@@ -933,17 +959,116 @@ hk_ensure_occlusion_query(struct hk_device *dev, struct hk_query_pool *pool,
    return VK_SUCCESS;
 }
 
+static bool
+hk_update_occlusion_state(struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+   gfx->occlusion.overlap_bound = false;
+   gfx->dirty |= HK_DIRTY_OCCLUSION;
+
+   if (gfx->occlusion.active_count == 0) {
+      gfx->occlusion.mode = AGX_VISIBILITY_MODE_NONE;
+      gfx->occlusion.pending_pool = NULL;
+      gfx->occlusion.pending_query = 0;
+      gfx->occlusion.begin_render_seq = 0;
+      return true;
+   }
+
+   enum agx_visibility_mode mode = AGX_VISIBILITY_MODE_BOOLEAN;
+   for (uint8_t i = 0; i < gfx->occlusion.active_count; ++i) {
+      if (gfx->occlusion.active[i].flags & VK_QUERY_CONTROL_PRECISE_BIT)
+         mode = AGX_VISIBILITY_MODE_COUNTING;
+   }
+   gfx->occlusion.mode = mode;
+
+   if (gfx->occlusion.active_count == 1) {
+      struct hk_query_pool *pool = gfx->occlusion.active[0].pool;
+      uint32_t query = gfx->occlusion.active[0].query;
+      gfx->occlusion.begin_render_seq =
+         gfx->occlusion.active[0].begin_render_seq;
+      if (agx_chip_g17_m5(dev->dev.chip)) {
+         gfx->occlusion.pending_pool = pool;
+         gfx->occlusion.pending_query = query;
+      } else {
+         VkResult result = hk_ensure_occlusion_query(dev, pool, query);
+         if (result != VK_SUCCESS) {
+            vk_command_buffer_set_error(&cmd->vk, result);
+            return false;
+         }
+         gfx->occlusion.index = hk_pool_oq_index_ptr(pool)[query];
+         gfx->occlusion.pending_pool = NULL;
+      }
+      return true;
+   }
+
+   gfx->occlusion.pending_pool = NULL;
+   gfx->occlusion.pending_query = 0;
+   gfx->occlusion.begin_render_seq = 0;
+   return true;
+}
+
 bool
 hk_ensure_occlusion_query_for_draw(struct hk_cmd_buffer *cmd)
 {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (gfx->occlusion.mode == AGX_VISIBILITY_MODE_NONE)
+      return true;
+
+   if (gfx->occlusion.active_count > 1) {
+      if (gfx->occlusion.overlap_bound)
+         return true;
+
+      for (uint8_t i = 0; i < gfx->occlusion.active_count; ++i) {
+         VkResult result = hk_ensure_occlusion_query(
+            dev, gfx->occlusion.active[i].pool, gfx->occlusion.active[i].query);
+         if (result != VK_SUCCESS) {
+            vk_command_buffer_set_error(&cmd->vk, result);
+            return false;
+         }
+      }
+
+      const uint64_t zero = 0;
+      unsigned scratch_idx;
+      VkResult result = hk_descriptor_table_add(
+         dev, &dev->occlusion_queries, &zero, sizeof(zero), &scratch_idx);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return false;
+      }
+
+      uint16_t scratch16 = (uint16_t)scratch_idx;
+      util_dynarray_append(&cmd->oq_scratch, scratch16);
+
+      struct hk_cs *post = hk_cmd_buffer_get_cs_general(
+         cmd, &cmd->current_cs.post_gfx, true);
+      if (!post)
+         return false;
+
+      if (!post->oq_accum.data)
+         post->oq_accum = UTIL_DYNARRAY_INIT;
+
+      for (uint8_t i = 0; i < gfx->occlusion.active_count; ++i) {
+         uint16_t dst = hk_pool_oq_index_ptr(gfx->occlusion.active[i].pool)
+                           [gfx->occlusion.active[i].query];
+         struct hk_oq_accum_entry entry = {.dst = dst, .src = scratch16};
+         util_dynarray_append(&post->oq_accum, entry);
+      }
+
+      gfx->occlusion.index = scratch16;
+      gfx->occlusion.overlap_bound = true;
+      gfx->dirty |= HK_DIRTY_OCCLUSION;
+      return true;
+   }
+
    struct hk_query_pool *pool = gfx->occlusion.pending_pool;
-   if (!pool || gfx->occlusion.mode == AGX_VISIBILITY_MODE_NONE)
+   if (!pool)
       return true;
 
    uint32_t query = gfx->occlusion.pending_query;
-   VkResult result =
-      hk_ensure_occlusion_query(hk_cmd_buffer_device(cmd), pool, query);
+   VkResult result = hk_ensure_occlusion_query(dev, pool, query);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return false;
@@ -962,37 +1087,57 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    bool graphics = false, pre_gfx = false;
+   uint32_t ended_begin_render_seq = 0;
 
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION: {
       assert(query < pool->oq_queries);
-      if (agx_chip_g17_m5(dev->dev.chip)) {
-         /* A reset precedes each legal query use and zeros any assigned
-          * counter at execution time. An empty Begin/End pair therefore
-          * only needs to publish availability, without reserving a counter. */
-         cmd->state.gfx.occlusion.pending_pool = end ? NULL : pool;
-         cmd->state.gfx.occlusion.pending_query = query;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      if (end) {
+         int found = -1;
+         for (uint8_t i = 0; i < gfx->occlusion.active_count; ++i) {
+            if (gfx->occlusion.active[i].pool == pool &&
+                gfx->occlusion.active[i].query == query) {
+               found = i;
+               break;
+            }
+         }
+         if (found >= 0) {
+            ended_begin_render_seq =
+               gfx->occlusion.active[found].begin_render_seq;
+            for (uint8_t i = found + 1; i < gfx->occlusion.active_count; ++i)
+               gfx->occlusion.active[i - 1] = gfx->occlusion.active[i];
+            gfx->occlusion.active_count--;
+         }
       } else {
-         VkResult result = hk_ensure_occlusion_query(dev, pool, query);
-         if (result != VK_SUCCESS) {
-            vk_command_buffer_set_error(&cmd->vk, result);
+         int found = -1;
+         for (uint8_t i = 0; i < gfx->occlusion.active_count; ++i) {
+            if (gfx->occlusion.active[i].pool == pool &&
+                gfx->occlusion.active[i].query == query) {
+               found = i;
+               break;
+            }
+         }
+         uint32_t seq = cmd->current_cs.gfx ? cmd->current_cs.gfx->sync.seq : 0;
+         if (found >= 0) {
+            gfx->occlusion.active[found].flags = flags;
+            gfx->occlusion.active[found].begin_render_seq = seq;
+         } else if (gfx->occlusion.active_count <
+                    HK_MAX_ACTIVE_OCCLUSION_QUERIES) {
+            uint8_t slot = gfx->occlusion.active_count++;
+            gfx->occlusion.active[slot].pool = pool;
+            gfx->occlusion.active[slot].query = query;
+            gfx->occlusion.active[slot].flags = flags;
+            gfx->occlusion.active[slot].begin_render_seq = seq;
+         } else {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
             return;
          }
-         uint16_t *oq_index = hk_pool_oq_index_ptr(pool);
-         cmd->state.gfx.occlusion.index = oq_index[query];
       }
 
-      if (end) {
-         cmd->state.gfx.occlusion.mode = AGX_VISIBILITY_MODE_NONE;
-      } else {
-         cmd->state.gfx.occlusion.mode = flags & VK_QUERY_CONTROL_PRECISE_BIT
-                                            ? AGX_VISIBILITY_MODE_COUNTING
-                                            : AGX_VISIBILITY_MODE_BOOLEAN;
-         cmd->state.gfx.occlusion.begin_render_seq =
-            cmd->current_cs.gfx ? cmd->current_cs.gfx->sync.seq : 0;
-      }
+      if (!hk_update_occlusion_state(cmd))
+         return;
 
-      cmd->state.gfx.dirty |= HK_DIRTY_OCCLUSION;
       if (end && pool->oq_submit) {
          const struct hk_oq_end oq_end = {.pool = pool, .query = query};
          util_dynarray_append(&cmd->oq_ends, oq_end);
@@ -1080,9 +1225,8 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
          hk_queue_write_pre_gfx(cmd, avail, 1);
          hk_primary_private_end(cmd);
       } else if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION && pool->handle &&
-               cmd->current_cs.gfx &&
-               cmd->current_cs.gfx->sync.seq ==
-                  cmd->state.gfx.occlusion.begin_render_seq)
+                 cmd->current_cs.gfx &&
+                 cmd->current_cs.gfx->sync.seq == ended_begin_render_seq)
          hk_cmd_end_query_stamped(cmd, pool, query);
       else
          hk_queue_write_bo(cmd, pool->bo, hk_query_available_addr(pool, query), 1,
@@ -1413,7 +1557,8 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
     * Finish the producing streams before creating a waiting consumer so it
     * cannot spin ahead of its own availability write. Do this before
     * hk_query_command_cs attaches dependencies to the consumer stream. */
-   if (agx_native_graphics(&dev->dev) && (flags & VK_QUERY_RESULT_WAIT_BIT)) {
+   if ((agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip)) &&
+       (flags & VK_QUERY_RESULT_WAIT_BIT)) {
       hk_cmd_buffer_end_graphics(cmd);
       hk_cmd_buffer_end_compute(cmd);
    }
@@ -1426,7 +1571,7 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
 
    perf_debug(cmd, "Query pool copy");
 
-   if (agx_native_graphics(&dev->dev)) {
+   if (agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip)) {
       if ((pool->vk.query_type != VK_QUERY_TYPE_TIMESTAMP &&
            pool->vk.query_type != VK_QUERY_TYPE_OCCLUSION &&
            pool->vk.query_type != VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT &&
@@ -1519,6 +1664,8 @@ hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                            VkDeviceSize stride, VkQueryResultFlags flags)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_m5_pass_merge_end_ordered(cmd, "query");
+   hk_flush_deferred_clears(cmd);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
    VK_FROM_HANDLE(hk_buffer, dst_buffer, dstBuffer);
 

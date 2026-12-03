@@ -10,6 +10,7 @@
 #include "hk_entrypoints.h"
 #include "hk_instance.h"
 #include "hk_image.h"
+#include "hk_native_descriptor.h"
 #include "hk_native_sampler.h"
 #include "hk_physical_device.h"
 
@@ -317,8 +318,10 @@ hk_CreateSampler(VkDevice device,
    }
 
    bool workaround_rgba4 = dev->vk.enabled_features.customBorderColors ||
-                           agx_native_graphics(&dev->dev);
-   bool int_border_custom = agx_native_graphics(&dev->dev);
+                           agx_native_graphics(&dev->dev) ||
+                           agx_chip_g17_m5(dev->dev.chip);
+   bool int_border_custom = agx_native_graphics(&dev->dev) ||
+                            agx_chip_g17_m5(dev->dev.chip);
    bool custom_border =
       uses_border(info) &&
       is_border_color_custom(info->borderColor, workaround_rgba4,
@@ -360,8 +363,8 @@ hk_CreateSampler(VkDevice device,
    }
 
    /* Gen4 has no bias field, so shaders fetch it from the descriptor set.
-    * G17P explicit-bias samples use the separate full-precision software
-    * field, to avoid losing precision when the two biases cancel. */
+    * HAL200 and Gen5 carry bias in the sampler descriptor and use the combined
+    * bias path (hk_lower_g17p_sampler_bias) for txb/txl. */
    sampler->lod_bias_fp16 =
       agx_chip_sampler_generation(pdev->dev.chip) ==
             AGX_SAMPLER_GENERATION_GEN4
@@ -455,12 +458,13 @@ hk_CreateSampler(VkDevice device,
             info->pNext,
             SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT);
 
-      /* Descriptor generation 9 applies the image view's component mapping
-       * to the border when the descriptor is written or sampled (see
+      /* Descriptor generations 9 and 10 apply the image view's component
+       * mapping to the border when the descriptor is written or sampled (see
        * hk_border_swizzle_word()), and the mapping given here must match
        * the view's, so swizzling here as well would apply it twice. */
       if (swiz_info &&
-          agx_chip_descriptor_generation(pdev->dev.chip) != 9) {
+          !hk_descriptor_generation_is_agx3(
+             agx_chip_descriptor_generation(pdev->dev.chip))) {
          const bool is_int = vk_border_color_is_int(info->borderColor);
          bc = vk_swizzle_color_value(bc, swiz_info->components, is_int);
       }

@@ -9098,6 +9098,8 @@ static bool
 agx_m5_precomp_admitted(enum libagx_program program, bool in_tess)
 {
    switch (program) {
+   case LIBAGX_FILL:
+   case LIBAGX_FILL_UINT4:
    case LIBAGX_TESS_ISOLINE_0:
    case LIBAGX_TESS_ISOLINE_1:
    case LIBAGX_TESS_TRI_0:
@@ -9447,7 +9449,9 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
     * refuses the batch for every other one, instead of dereferencing a
     * missing program on the AGX2 path below. */
    if (agx_chip_g17_m5(dev->chip)) {
-      if (cs && agx_m5_gpu_tess(batch->ctx) &&
+      const bool fill_kernel =
+         program == LIBAGX_FILL || program == LIBAGX_FILL_UINT4;
+      if (cs && (fill_kernel || agx_m5_gpu_tess(batch->ctx)) &&
           agx_m5_precomp_admitted(program, batch->ctx->in_tess))
          agx_launch_precomp_g17_m5(batch, grid, cs, args, arg_size);
       else
@@ -11396,7 +11400,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
             cf_flat = true;
          }
       }
-      if (!(cf_flat && cf_interp) && !(cf_persp && cf_linear))
+      if ((cf_flat || cf_interp) && !(cf_flat && cf_interp) &&
+          !(cf_persp && cf_linear))
          color = &cf->bindings[cf->nr_bindings - 1];
    }
    /* Perspective and noperspective varyings side by side: the record counts
@@ -11472,8 +11477,9 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
     * position and flags the coefficient read in OUTPUT_SELECT
     * (gpu/g17g-witness/ppp/state-plain, position_coefficients). */
    bool position_only = vs && cf && cf->nr_bindings >= 1 &&
-      cf->nr_bindings <= 2 && vs->uvs.user_size == 0 &&
-      vs->uvs.size == 4 + psiz + clip_dist_words;
+      cf->nr_bindings <= 2 &&
+      ((vs->uvs.user_size == 0 &&
+        vs->uvs.size == 4 + psiz + clip_dist_words) || vertex_color_output);
    unsigned position_components = 0;
    for (unsigned i = 0; position_only && i < cf->nr_bindings; ++i) {
       const struct agx_cf_binding *b = &cf->bindings[i];
@@ -11729,13 +11735,13 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
          /* Varying Counts packs smooth at bit 0, flat at bit 8 and linear
           * (noperspective) at bit 16; the record below uses the same layout. */
          const unsigned interpolation_shift =
-            color->perspective ? 0 : color->smooth ? 16 : 8;
+            !color ? 0 : color->perspective ? 0 : color->smooth ? 16 : 8;
          const uint32_t counts = batch->linked_varyings.counts_32.opaque[0];
          /* Flat beside one interpolated mode: smooth or linear, matching the
           * reference binding, together covering every exported component. */
-         const bool counts_ok = mixed_cf
+         const bool counts_ok = (!color || mixed_cf)
             ? !(counts >> 24) &&
-              (mixed_interp ||
+              (!color || mixed_interp ||
                (((counts >> 8) & 0xff) &&
                 ((counts >> (color->perspective ? 16 : 0)) & 0xff) == 0)) &&
               (counts & 0xff) + ((counts >> 8) & 0xff) +
@@ -11752,9 +11758,10 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
                          "%#x) do not fit the %s colour binding over %u "
                          "components%s",
                          counts, batch->linked_varyings.counts_16.opaque[0],
-                         color->perspective ? "perspective"
-                         : color->smooth    ? "noperspective"
-                                            : "flat",
+                         !color               ? "position-only"
+                         : color->perspective ? "perspective"
+                         : color->smooth      ? "noperspective"
+                                              : "flat",
                          vs->uvs.user_size,
                          batch->generate_primitive_id ? ", primitive ID" : "");
             }
@@ -16175,10 +16182,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       if (ctx->gs)
          vs = ctx->gs->gs_copy;
 
+      struct agx_uncompiled_shader *fs_so =
+         ctx->stage[MESA_SHADER_FRAGMENT].shader;
       agx_assign_uvs(
          &batch->linked_varyings, &vs->uvs,
-         ctx->stage[MESA_SHADER_FRAGMENT].shader->info.inputs_flat_shaded,
-         ctx->stage[MESA_SHADER_FRAGMENT].shader->info.inputs_linear_shaded);
+         fs_so ? fs_so->info.inputs_flat_shaded : 0,
+         fs_so ? fs_so->info.inputs_linear_shaded : 0);
 
       for (unsigned i = 0; i < VARYING_SLOT_MAX; ++i) {
          batch->uniforms.uvs_index[i] = batch->linked_varyings.slots[i];

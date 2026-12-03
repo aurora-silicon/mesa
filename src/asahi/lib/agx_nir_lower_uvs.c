@@ -156,11 +156,18 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       unsigned clip_base = ctx->layout->group_offs[UVS_CLIP_DIST];
       unsigned c = 4 * (sem.location - VARYING_SLOT_CLIP_DIST0) + component;
 
-      if (c < b->shader->info.clip_distance_array_size) {
-         nir_def *clip_index = nir_iadd_imm(
-            b, nir_imul_imm(b, nir_u2u16(b, offset), 4), clip_base + c);
-
-         nir_store_uvs_agx(b, value, clip_index);
+      if (nir_src_is_const(intr->src[1])) {
+         c += 4 * nir_src_as_uint(intr->src[1]);
+         if (c < b->shader->info.clip_distance_array_size) {
+            nir_store_uvs_agx(b, value, nir_imm_intN_t(b, clip_base + c, 16));
+         }
+      } else if (b->shader->info.clip_distance_array_size > c) {
+         nir_def *total_c = nir_iadd_imm(
+            b, nir_imul_imm(b, nir_u2u16(b, offset), 4), c);
+         nir_push_if(b, nir_ult_imm(b, total_c,
+                                    b->shader->info.clip_distance_array_size));
+         nir_store_uvs_agx(b, value, nir_iadd_imm(b, total_c, clip_base));
+         nir_pop_if(b, NULL);
       }
    }
 

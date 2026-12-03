@@ -342,7 +342,7 @@ agx_xfb_cpu_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
                                        &so_transfers[i]),
          .internal_offset = offset_B,
       };
-      atgt->stride = vs->xfb_strides[i] * 4;
+      atgt->stride = vs->xfb_strides[i];
       target_ptrs[i] = &targets[i];
    }
 

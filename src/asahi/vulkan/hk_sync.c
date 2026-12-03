@@ -1043,7 +1043,8 @@ stamp_carrier_launch(struct hk_cmd_buffer *cmd)
    struct hk_cs *cs = cmd->current_cs.cs;
    if (!agx_native_graphics(&hk_cmd_buffer_device(cmd)->dev) || !cs ||
        (!cs->timestamp.start.handle && !cs->timestamp.end.handle) ||
-       cs->stats.cmds || cs->stats.flushes || cs->imm_writes.size)
+       cs->stats.cmds || cs->stats.flushes || cs->imm_writes.size ||
+       cs->oq_accum.size)
       return;
 
    struct agx_ptr scratch = hk_pool_alloc(cmd, 16, 16);

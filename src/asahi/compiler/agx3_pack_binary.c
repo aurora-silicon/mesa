@@ -13224,7 +13224,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                       I->imm == AGX3_BARRIER_SCOPE_DEVICE_FENCE ||
                       agx3_m5_rendezvous_barrier(ctx, enc, I->imm))) ||
                     I->op == AGX_OPCODE_RT_BARRIER_GEN1 ||
-                    I->op == AGX_OPCODE_FENCE_UVB_GEN1;
+                    I->op == AGX_OPCODE_FENCE_UVB_GEN1 ||
+                    (enc == AGX_ISA_ENCODING_AGX3C &&
+                     I->op == AGX_OPCODE_IMAGE_WRITE);
          e->reissues_live_slot = I->op == AGX_OPCODE_LDCF;
          if (I->agx3_tex_coord_start)
             e->preferred_slot = native_coord_preferred_slot;

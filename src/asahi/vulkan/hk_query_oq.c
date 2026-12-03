@@ -26,7 +26,7 @@ hk_defer_oq_available(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    const unsigned stamps =
       util_dynarray_num_elements(&cs->oq_stamps, struct hk_oq_stamp);
 
-   if (!stamps || stamps != writes || cs->stats.cmds ||
+   if (!stamps || stamps != writes || cs->oq_accum.size || cs->stats.cmds ||
        cs->stats.flushes || cs->timestamp.start.handle ||
        cs->timestamp.end.handle || cs->query_reset_pending)
       return false;

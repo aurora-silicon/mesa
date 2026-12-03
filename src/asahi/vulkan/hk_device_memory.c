@@ -784,13 +784,23 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    }
 
    /* Shadow map in case this is used for a sparse resident buffer. When sparse
-    * binding is not enabled on this device, nothing ever addresses the RO
-    * shadow VA, so skip the extra synchronous VM_BIND + paging fence wait. */
-   int ret = dev->vk.enabled_features.sparseBinding
-      ? agx_bo_bind(&dev->dev, mem->bo,
-                    agx_rw_addr_to_ro(&dev->dev, mem->bo->va->addr),
-                    mem->bo->size, 0, DRM_ASAHI_BIND_READ)
-      : 0;
+    * binding is not enabled on this device, or for a dedicated image allocation
+    * (which can never be bound to a buffer or accessed via BDA), nothing ever
+    * addresses the RO shadow VA, so skip the extra synchronous VM_BIND + paging
+    * fence wait. */
+   const VkMemoryDedicatedAllocateInfo *dedicated_info =
+      vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
+   const bool dedicated_image =
+      dedicated_info && dedicated_info->image != VK_NULL_HANDLE;
+   int ret = 0;
+   if (dev->vk.enabled_features.sparseBinding && !dedicated_image &&
+       !mem->bo->has_ro_shadow) {
+      ret = agx_bo_bind(&dev->dev, mem->bo,
+                        agx_rw_addr_to_ro(&dev->dev, mem->bo->va->addr),
+                        mem->bo->size, 0, DRM_ASAHI_BIND_READ);
+      if (!ret)
+         mem->bo->has_ro_shadow = true;
+   }
    if (ret) {
       /* The bind fails once the VM carries a sticky error. */
 #ifdef _WIN32

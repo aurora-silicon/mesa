@@ -448,6 +448,10 @@ aurora_DestroyDevice(D3D10DDI_HDEVICE hDevice)
       for (unsigned i = 0; i < AURORA_MAX_VBS; ++i)
          pipe_resource_reference(&dev->vbs[i].buffer.resource, NULL);
 
+      for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; ++i)
+         pipe_so_target_reference(&dev->so_targets[i], NULL);
+      dev->num_so_targets = 0u;
+
       if (dev->active_velems_cso)
          dev->pctx->delete_vertex_elements_state(dev->pctx, dev->active_velems_cso);
       if (dev->empty_velems_cso)
@@ -460,6 +464,10 @@ aurora_DestroyDevice(D3D10DDI_HDEVICE hDevice)
          dev->pctx->delete_depth_stencil_alpha_state(dev->pctx, dev->no_depth_dsa_cso);
       if (dev->default_rast_cso)
          dev->pctx->delete_rasterizer_state(dev->pctx, dev->default_rast_cso);
+      if (dev->so_discard_rast_cso)
+         dev->pctx->delete_rasterizer_state(dev->pctx, dev->so_discard_rast_cso);
+      if (dev->dummy_fs_cso)
+         dev->pctx->delete_fs_state(dev->pctx, dev->dummy_fs_cso);
       if (dev->default_sampler_cso)
          dev->pctx->delete_sampler_state(dev->pctx, dev->default_sampler_cso);
       if (dev->clear_vs_cso)
@@ -890,6 +898,9 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
       rdef.cull_face = PIPE_FACE_BACK;
       rdef.fill_front = PIPE_POLYGON_MODE_FILL;
       rdef.fill_back = PIPE_POLYGON_MODE_FILL;
+      /* In D3D11 triangles always multisample and honor SampleMask when the
+       * bound RTV has SampleCount > 1; MultisampleEnable only affects lines. */
+      rdef.multisample = 1;
       rdef.line_width = 1.0f;
       rdef.point_size = 1.0f;
       dev->default_rast_cso = dev->pctx->create_rasterizer_state(dev->pctx, &rdef);

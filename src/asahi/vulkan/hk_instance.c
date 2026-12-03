@@ -134,11 +134,15 @@ hk_apply_windows_drirc_rules(struct hk_instance *instance)
          "hk_enable_vertex_pipeline_stores_atomics");
       hk_win_engine_default(&instance->drirc.misc.report_honeykrisp_driver_id,
                             "hk_report_honeykrisp_driver_id");
+      hk_win_engine_default(&instance->drirc.misc.d3d_nearest_mip,
+                            "hk_d3d_nearest_mip");
    }
 
    if (hk_win_name_matches(engine, vkd3d, ARRAY_SIZE(vkd3d))) {
       hk_win_engine_default(&instance->drirc.misc.fake_minmax,
                             "hk_fake_minmax");
+      hk_win_engine_default(&instance->drirc.misc.sparse_strict_residency,
+                            "hk_sparse_strict_residency");
       hk_win_engine_default(&instance->drirc.misc.image_view_min_lod,
                             "hk_image_view_min_lod");
    }
@@ -146,6 +150,11 @@ hk_apply_windows_drirc_rules(struct hk_instance *instance)
    if (hk_win_name_matches(app, csgo, ARRAY_SIZE(csgo))) {
       hk_win_engine_default(&instance->drirc.misc.mutable_format_srgb_pair,
                             "hk_mutable_format_srgb_pair");
+   }
+
+   if (app && strcmp(app, "ggml-vulkan") == 0) {
+      hk_win_engine_default(&instance->drirc.misc.report_honeykrisp_driver_id,
+                            "hk_report_honeykrisp_driver_id");
    }
 }
 #endif

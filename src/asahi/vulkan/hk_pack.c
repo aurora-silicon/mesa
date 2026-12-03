@@ -114,7 +114,8 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
        cs->stream_linked || cs->sib_indirect || cs->query_access ||
        cs->query_reset_pending || cs->timestamp.start.handle ||
        cs->timestamp.end.handle || cs->g17p_timestamp_query ||
-       cs->gen1_native_rq || cs->as_build || cs->imm_writes.size)
+       cs->gen1_native_rq || cs->as_build || cs->imm_writes.size ||
+       cs->oq_accum.size)
       return NULL;
 
    const uint8_t *end = (const uint8_t *)cs->current;

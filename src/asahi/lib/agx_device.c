@@ -181,10 +181,24 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
     * update fence before returning success. */
    unbind_before_reuse |= dev->ops.simple_ioctl == agx_device_d3dkmt_ops.simple_ioctl;
 #endif
-   if (!unbind_before_reuse || !bo->va ||
-       !agx_bo_bind(dev, NULL, bo->va->addr, bo->size, 0,
-                    DRM_ASAHI_BIND_UNBIND))
+   if (unbind_before_reuse && bo->va) {
+      struct drm_asahi_gem_bind_op ops[2] = {
+         {
+            .flags = DRM_ASAHI_BIND_UNBIND,
+            .range = bo->size,
+            .addr = bo->va->addr,
+         },
+         {
+            .flags = DRM_ASAHI_BIND_UNBIND,
+            .range = bo->size,
+            .addr = agx_rw_addr_to_ro(dev, bo->va->addr),
+         },
+      };
+      if (!dev->ops.bo_bind(dev, ops, bo->has_ro_shadow ? 2 : 1))
+         agx_va_free(dev, bo->va, false);
+   } else {
       agx_va_free(dev, bo->va, false);
+   }
 
 #ifdef HAVE_LIBDRM
    /* prime_fd is always -1 on Windows: no dma-buf there. */

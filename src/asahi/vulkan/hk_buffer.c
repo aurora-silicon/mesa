@@ -106,6 +106,28 @@ hk_sparse_texel_word_at(struct hk_device *dev, uint64_t address,
    return word;
 }
 
+uint32_t
+hk_sparse_map_page_at(struct hk_device *dev, uint64_t address)
+{
+   if (!p_atomic_read(&dev->sparse_buffers.count))
+      return 0;
+
+   uint32_t page = 0;
+   simple_mtx_lock(&dev->sparse_buffers.lock);
+   list_for_each_entry(struct hk_buffer, buffer, &dev->sparse_buffers.list,
+                       sparse_link) {
+      if (address - buffer->va->addr < buffer->vk.size && buffer->sparse_map) {
+         const uint64_t map_addr = buffer->sparse_map->va->addr;
+         assert((map_addr % AIL_PAGESIZE) == 0);
+         assert((map_addr / AIL_PAGESIZE) <= UINT32_MAX);
+         page = map_addr / AIL_PAGESIZE;
+         break;
+      }
+   }
+   simple_mtx_unlock(&dev->sparse_buffers.lock);
+   return page;
+}
+
 static uint32_t
 hk_get_buffer_alignment(const struct hk_physical_device *pdev,
                         VkBufferUsageFlags2KHR usage_flags,

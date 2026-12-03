@@ -1387,7 +1387,7 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
                                        &so_transfers[i]),
          .internal_offset = offset_B,
       };
-      atgt->stride = last->xfb_strides[i] * 4;
+      atgt->stride = last->xfb_strides[i];
       target_ptrs[i] = &targets[i];
    }
    draw_set_mapped_so_targets(draw, last->has_xfb_info ? num_targets : 0,

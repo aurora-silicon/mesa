@@ -327,6 +327,7 @@ enum hk_meta_object_key_type {
    HK_META_OBJECT_KEY_G17P_BUFFER_FILL_PBE,
    HK_META_OBJECT_KEY_G17P_TILED_UPLOAD,
    HK_META_OBJECT_KEY_BUFFER_COPY_BATCH,
+   HK_META_OBJECT_KEY_OQ_ACCUM,
 };
 
 struct hk_meta_event_wait_info {
@@ -676,6 +677,145 @@ hk_g17p_meta_wait_addr(struct hk_cmd_buffer *cmd, uint64_t address,
    disp->CmdDispatch(command_buffer, 1, 1, 1);
 
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+}
+
+struct hk_meta_oq_accum_info {
+   uint64_t results;
+   uint64_t entries;
+   uint32_t count;
+   uint32_t pad;
+};
+static_assert(sizeof(struct hk_meta_oq_accum_info) == 24,
+              "oq accum push data must be tightly packed");
+
+static nir_shader *
+build_oq_accum_shader(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "hk-meta-oq-accum");
+
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *results = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_meta_oq_accum_info, results)));
+   nir_def *entries = nir_load_push_constant(
+      &b, 1, 64,
+      nir_imm_int(&b, offsetof(struct hk_meta_oq_accum_info, entries)));
+   nir_def *count = nir_load_push_constant(
+      &b, 1, 32,
+      nir_imm_int(&b, offsetof(struct hk_meta_oq_accum_info, count)));
+
+   /* Nest loops under a conditional to satisfy AGX3 control-flow lowering. */
+   nir_if *nonempty = nir_push_if(&b, nir_ine_imm(&b, count, 0));
+   {
+      nir_variable *idx =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "idx");
+
+      /* Pass 1: accumulate every scratch counter into its destination query. */
+      nir_store_var(&b, idx, nir_imm_int(&b, 0), 1);
+      nir_loop *accum_loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, idx);
+         nir_break_if(&b, nir_uge(&b, i, count));
+
+         nir_def *entry_addr =
+            nir_iadd(&b, entries, nir_ishl_imm(&b, nir_u2u64(&b, i), 3));
+         nir_def *pair = nir_load_global_constant(&b, 2, 32, entry_addr,
+                                                  .align_mul = 8);
+         nir_def *dst_addr = nir_iadd(
+            &b, results,
+            nir_ishl_imm(&b, nir_u2u64(&b, nir_channel(&b, pair, 0)), 3));
+         nir_def *src_addr = nir_iadd(
+            &b, results,
+            nir_ishl_imm(&b, nir_u2u64(&b, nir_channel(&b, pair, 1)), 3));
+         nir_def *dst_val =
+            nir_load_global(&b, 1, 64, dst_addr, .align_mul = 8);
+         nir_def *src_val =
+            nir_load_global(&b, 1, 64, src_addr, .align_mul = 8);
+         nir_store_global(&b, nir_iadd(&b, dst_val, src_val), dst_addr,
+                          .align_mul = 8);
+         nir_store_var(&b, idx, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, accum_loop);
+
+      /* Pass 2: clear scratch counters so reused command buffers start at 0. */
+      nir_store_var(&b, idx, nir_imm_int(&b, 0), 1);
+      nir_loop *zero_loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, idx);
+         nir_break_if(&b, nir_uge(&b, i, count));
+
+         nir_def *entry_addr =
+            nir_iadd(&b, entries, nir_ishl_imm(&b, nir_u2u64(&b, i), 3));
+         nir_def *src_idx = nir_load_global_constant(
+            &b, 1, 32, nir_iadd_imm(&b, entry_addr, 4), .align_mul = 4);
+         nir_def *src_addr =
+            nir_iadd(&b, results, nir_ishl_imm(&b, nir_u2u64(&b, src_idx), 3));
+         nir_store_global(&b, nir_imm_int64(&b, 0), src_addr, .align_mul = 8);
+         nir_store_var(&b, idx, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, zero_loop);
+   }
+   nir_pop_if(&b, nonempty);
+
+   return b.shader;
+}
+
+void
+hk_meta_accum_oq(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint64_t results,
+                 uint64_t entries, uint32_t count)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!cs || !results || !entries || !count)
+      return;
+
+   struct hk_cs *saved = cmd->current_cs.cs;
+   const bool pinned = cmd->sync.pin_cs;
+   cmd->current_cs.cs = cs;
+   cmd->sync.pin_cs = true;
+
+   struct hk_meta_save save;
+   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+
+   VkPipelineLayout layout;
+   VkPipeline pipeline;
+   VkResult result = get_native_meta_pipeline(
+      dev, HK_META_OBJECT_KEY_OQ_ACCUM, sizeof(struct hk_meta_oq_accum_info),
+      build_oq_accum_shader, &layout, &pipeline);
+   if (unlikely(result != VK_SUCCESS)) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      cmd->current_cs.cs = saved;
+      cmd->sync.pin_cs = pinned;
+      return;
+   }
+
+   const struct hk_meta_oq_accum_info args = {
+      .results = results,
+      .entries = entries,
+      .count = count,
+   };
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   VkCommandBuffer command_buffer = vk_command_buffer_to_handle(&cmd->vk);
+
+   hk_primary_private_begin(cmd, hk_primary_private_bo(dev->occlusion_queries.bo));
+   disp->CmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                         pipeline);
+   disp->CmdPushConstants(command_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                          0, sizeof(args), &args);
+   disp->CmdDispatch(command_buffer, 1, 1, 1);
+   hk_primary_private_end(cmd);
+
+   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   hk_drm_attachment_set_add(
+      &cs->compute_attachments, results,
+      (uint64_t)AGX_MAX_OCCLUSION_QUERIES * sizeof(uint64_t));
+
+   cmd->current_cs.cs = saved;
+   cmd->sync.pin_cs = pinned;
 }
 
 #define BINDING_OUTPUT 0

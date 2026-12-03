@@ -1793,22 +1793,26 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
        * In the future we could optimize this out using the PBE sparse support
        * but that needs more reverse-engineering.
        */
-      VkResult result = hk_reserve_sparse_scratch(dev, size);
-      if (result != VK_SUCCESS) {
-         agx_va_free(&dev->dev, plane->va, true);
-         plane->va = NULL;
-         plane->addr = 0;
-         return result;
-      }
-      plane->sparse_scratch_B = agx_chip_g17_m5(dev->dev.chip) ? size : 0;
-      result = hk_bind_scratch(dev, plane->va, 0, size);
-      if (result != VK_SUCCESS) {
-         hk_release_sparse_scratch(dev, plane->sparse_scratch_B);
-         plane->sparse_scratch_B = 0;
-         agx_va_free(&dev->dev, plane->va, true);
-         plane->va = NULL;
-         plane->addr = 0;
-         return result;
+      const bool binding_only =
+         !sparse_resident && hk_sparse_buffer_unmapped(&dev->dev);
+      if (!binding_only) {
+         VkResult result = hk_reserve_sparse_scratch(dev, size);
+         if (result != VK_SUCCESS) {
+            agx_va_free(&dev->dev, plane->va, true);
+            plane->va = NULL;
+            plane->addr = 0;
+            return result;
+         }
+         plane->sparse_scratch_B = agx_chip_g17_m5(dev->dev.chip) ? size : 0;
+         result = hk_bind_scratch(dev, plane->va, 0, size);
+         if (result != VK_SUCCESS) {
+            hk_release_sparse_scratch(dev, plane->sparse_scratch_B);
+            plane->sparse_scratch_B = 0;
+            agx_va_free(&dev->dev, plane->va, true);
+            plane->va = NULL;
+            plane->addr = 0;
+            return result;
+         }
       }
       /* Bound memory is reached through this plane's own address as well
        * (hk_cdm_alias_scope()); hk_image_plane_finish() drops the count,

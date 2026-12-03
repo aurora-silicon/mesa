@@ -322,10 +322,7 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
           sizeof(prims_generated_query));
    memcpy(prims_generated_bo, gfx->prims_generated_bo,
           sizeof(prims_generated_bo));
-   const enum agx_visibility_mode occlusion_mode = gfx->occlusion.mode;
-   const uint16_t occlusion_index = gfx->occlusion.index;
-   struct hk_query_pool *occlusion_pending_pool = gfx->occlusion.pending_pool;
-   const uint32_t occlusion_pending_query = gfx->occlusion.pending_query;
+   const __typeof__(gfx->occlusion) occlusion_save = gfx->occlusion;
 
    memset(gfx, 0, sizeof(*gfx));
    gfx->render = render_save;
@@ -339,10 +336,7 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
           sizeof(prims_generated_query));
    memcpy(gfx->prims_generated_bo, prims_generated_bo,
           sizeof(prims_generated_bo));
-   gfx->occlusion.mode = occlusion_mode;
-   gfx->occlusion.index = occlusion_index;
-   gfx->occlusion.pending_pool = occlusion_pending_pool;
-   gfx->occlusion.pending_query = occlusion_pending_query;
+   gfx->occlusion = occlusion_save;
 
    /* Every bound stage is gone, so vk_graphics_pipeline_cmd_bind() must not
     * elide the application's rebind of the pipeline it last saw (often the
@@ -4579,7 +4573,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    /* vkd3d-proton renders without attachments at the Vulkan maximum, layers
     * included, which cannot fit in a tiler allocation. Nothing is stored per
     * layer, so one hardware layer serves all of them. */
-   bool no_attachments = agx_native_graphics(&dev->dev) && !render->view_mask &&
+   bool no_attachments = (agx_native_graphics(&dev->dev) ||
+                          agx_chip_g17_m5(dev->dev.chip)) &&
+                         !render->view_mask &&
                          !render->depth_att.iview && !render->stencil_att.iview;
    for (uint32_t i = 0; i < render->color_att_count; i++)
       no_attachments &= !render->color_att[i].iview;
@@ -4698,7 +4694,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       dev, &render->color_att[0].vk_format, sizeof(render->color_att[0]),
       render->color_att_count, render->tilebuffer.nr_samples,
       (!agx_native_graphics(&dev->dev) && !agx_chip_g17_m5(dev->dev.chip)) ||
-         !hk_agx3_g17p_single_layer_rendering(render->view_mask, layer_count),
+         (!no_attachments &&
+          !hk_agx3_g17p_single_layer_rendering(render->view_mask, layer_count)),
       g17p_wide_ms_to_memory, hk_resident_attachments(dev, render));
 
    if (agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip))
@@ -12031,10 +12028,6 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       return NULL;
    }
 
-   if (unlikely(gfx->occlusion.pending_pool) &&
-       !hk_ensure_occlusion_query_for_draw(cmd))
-      return NULL;
-
    /* An ordered render continuation (hk_m5_pass_merge_begin()) ends before a
     * draw that could break its memory equivalence; the draw goes to a
     * continuation stream ordered after the whole merged pass. Meta draws
@@ -12119,6 +12112,14 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          }
       }
    }
+
+   /* Bind occlusion query counter (and post_gfx accumulation for overlapping
+    * queries) after the final render stream for this draw is established. */
+   if (unlikely(gfx->occlusion.pending_pool ||
+                (gfx->occlusion.active_count > 1 &&
+                 !gfx->occlusion.overlap_bound)) &&
+       !hk_ensure_occlusion_query_for_draw(cmd))
+      return NULL;
 
    hk_ensure_cs_has_space(cmd, cs, HK_GFX_DRAW_RESERVATION);
    if (vk_command_buffer_has_error(&cmd->vk))
@@ -12615,7 +12616,8 @@ refused:
 static void
 hk_g17p_note_layer_zero_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
-   if (!agx_native_graphics(&hk_cmd_buffer_device(cmd)->dev) ||
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if ((!agx_native_graphics(&dev->dev) && !agx_chip_g17_m5(dev->dev.chip)) ||
        cmd->state.gfx.render.view_mask) {
       cs->g17p_layer_zero_unknown = true;
       return;

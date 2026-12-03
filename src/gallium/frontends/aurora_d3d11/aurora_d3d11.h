@@ -298,8 +298,10 @@ struct aurora_uav {
    D3D10DDIRESOURCE_TYPE dim;
    bool is_buffer;
    bool is_raw_or_struct;
+   UINT buf_flags;
    uint32_t buf_offset;
    uint32_t buf_size;
+   struct pipe_resource *counter_res;
    struct pipe_image_view img_templ;
 };
 
@@ -309,6 +311,7 @@ struct aurora_shader {
    void *a8_cso;
    nir_shader *ps_nir;
    uint8_t a8_mask;
+   bool so_no_rasterized_stream;
    struct aurora_sm5_info info;
 };
 
@@ -475,11 +478,17 @@ struct aurora_device {
    UINT num_scissors;
    bool scissor_dirty;
 
+   /* Stream output targets */
+   struct pipe_stream_output_target *so_targets[PIPE_MAX_SO_BUFFERS];
+   UINT num_so_targets;
+
    /* Cached default & internal clear CSOs. */
    void *default_blend_cso;
    void *default_dsa_cso;
    void *no_depth_dsa_cso;
    void *default_rast_cso;
+   void *so_discard_rast_cso;
+   void *dummy_fs_cso;
    void *default_sampler_cso;
    void *empty_velems_cso;
    void *clear_vs_cso;
@@ -741,6 +750,8 @@ void APIENTRY aurora_UpdateTiles(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE,
 void APIENTRY aurora_TiledResourceBarrier(D3D10DDI_HDEVICE, D3D11DDI_HANDLETYPE, VOID *,
                                           D3D11DDI_HANDLETYPE, VOID *);
 void APIENTRY aurora_ResizeTilePool(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT64);
+
+void aurora_mark_cb_dirty_locked(struct aurora_device *dev, struct aurora_resource *r);
 
 /* aurora_state.c */
 SIZE_T APIENTRY aurora_CalcPrivateBlendStateSize_10(D3D10DDI_HDEVICE, const D3D10_1_DDI_BLEND_DESC *);

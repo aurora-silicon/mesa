@@ -218,7 +218,7 @@ build_pipe_template(const D3D11DDIARG_CREATERESOURCE *args,
    }
 }
 
-static void
+void
 aurora_mark_cb_dirty_locked(struct aurora_device *dev, struct aurora_resource *r)
 {
    r->cb_ver++;

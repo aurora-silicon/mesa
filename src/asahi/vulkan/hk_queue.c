@@ -266,7 +266,7 @@ static bool
 hk_g17p_attachmentless_render(const struct hk_device *dev,
                                     const struct hk_cs *cs)
 {
-   if (dev->dev.chip != AGX_CHIP_G17P ||
+   if ((dev->dev.chip != AGX_CHIP_G17P && !agx_chip_g17_m5(dev->dev.chip)) ||
        cs->tib.sample_size_B != 0 || cs->cr.process_empty_tiles ||
        cs->cr.depth.buffer || cs->cr.depth.meta ||
        cs->cr.stencil.buffer || cs->cr.stencil.meta)
@@ -436,12 +436,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
       c->sampler_count = dev->samplers.table.alloc;
    }
 
-   /* G17G (M5) kernels admit no occlusion buffer on a render (e50ba38
-    * refuses a nonzero one), so do not attach the device-global query heap
-    * to the render envelope there. Carried from the j813 bring-up branch. */
-   c->isp_oclqry_base = dev->dev.chip == AGX_CHIP_G17G
-                           ? 0
-                           : dev->occlusion_queries.bo->va->addr;
+   c->isp_oclqry_base = dev->occlusion_queries.bo->va->addr;
 
    if (cs->cr.process_empty_tiles)
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
@@ -896,7 +891,7 @@ hk_flush_bind(struct hk_bind_builder *b)
     * so we don't leave a gap.
     */
    struct drm_asahi_gem_bind_op op;
-   if (!b->mem && b->buffer && hk_sparse_buffer_unmapped(&b->dev->dev)) {
+   if (!b->mem && hk_sparse_buffer_unmapped(&b->dev->dev)) {
       op = (struct drm_asahi_gem_bind_op){
          .flags = DRM_ASAHI_BIND_UNBIND,
          .addr = va_addr,
@@ -1010,7 +1005,8 @@ hk_sparse_image_map_commit(struct hk_bind_builder *b)
       const uint64_t resource_offset = op->addr - b->va->addr;
       const uint64_t size_page = ail_bytes_to_pages(op->range);
       const bool enabled =
-         op->handle != b->dev->sparse_fill->uapi_handle;
+         op->handle != b->dev->sparse_fill->uapi_handle &&
+         !(op->flags & DRM_ASAHI_BIND_UNBIND);
 
       for (uint64_t offs_page = 0; offs_page < size_page; ++offs_page) {
          const uint64_t target_page =

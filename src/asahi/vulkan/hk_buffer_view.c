@@ -605,12 +605,18 @@ hk_texel_window_get(struct hk_device *dev, enum pipe_format format,
       return false;
    }
 
-   /* A texture of its own, as hk_CreateBufferView() would build it. */
+   /* A texture of its own, as hk_CreateBufferView() would build it.
+    * Gen10 native texture/PBE descriptors encode 15-bit dimensions (up to
+    * 32768 rows = 512M elements at 16384 width). */
+   const uint32_t max_height =
+      agx_chip_descriptor_generation(dev->dev.chip) == 10
+         ? 32768u
+         : AGX_TEXTURE_BUFFER_MAX_HEIGHT;
    *base = address & ~UINT64_C(0xf);
    *offset_el = (address & 0xf) / blocksize_B;
    const uint64_t height =
       DIV_ROUND_UP(elements + *offset_el, AGX_TEXTURE_BUFFER_WIDTH);
-   if ((address & 0xf) % blocksize_B || height > AGX_TEXTURE_BUFFER_MAX_HEIGHT) {
+   if ((address & 0xf) % blocksize_B || height > max_height) {
       simple_mtx_unlock(&w->lock);
       return false;
    }

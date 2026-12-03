@@ -1097,16 +1097,22 @@ hk_get_device_features(
    }
 
 #ifdef _WIN32
-   /* The Windows WDDM KMD strictly forbids writable AGXW_VAPROT_SINGLE_PAGE
-    * fills (AGXW_UPDATE_DETAIL_SP_WRITABLE), which sparse image creation
-    * (hk_bind_scratch()) and vkQueueBindSparse unbinds require. Keeping sparse
-    * features off prevents DXVK from advertising D3D11 tiled resources. */
-   features->shaderResourceResidency = false;
-   features->sparseBinding = false;
-   features->sparseResidencyAliased = false;
+   /* The Windows WDDM KMD forbids writable AGXW_VAPROT_SINGLE_PAGE fills
+    * (AGXW_UPDATE_DETAIL_SP_WRITABLE), which sparse image creation
+    * (hk_bind_scratch()) requires, and uses 64 KiB bind granularity where
+    * sparse image tiles are 16 KiB. On M5 with soft faults
+    * (hk_sparse_buffer_unmapped()), sparse buffers leave unbound primary VAs
+    * unmapped and only fill +sparse_ro_offset read-only, so sparse buffer
+    * binding and residency work cleanly without writable SINGLE_PAGE fills
+    * while sparse image residency stays off. */
+   const bool win32_sparse_buffers =
+      agx_chip_g17_m5(dev->chip) && agx_has_soft_fault(dev);
+   features->shaderResourceResidency = win32_sparse_buffers;
+   features->sparseBinding = win32_sparse_buffers;
+   features->sparseResidencyAliased = win32_sparse_buffers;
+   features->sparseResidencyBuffer = win32_sparse_buffers;
    features->sparseResidencyImage2D = false;
    features->sparseResidencyImage3D = false;
-   features->sparseResidencyBuffer = false;
    features->sparseResidency2Samples = false;
    features->sparseResidency4Samples = false;
    features->sparseResidency8Samples = false;
@@ -1244,13 +1250,17 @@ hk_get_device_properties(const struct agx_device *dev,
           agx_chip_g17_m5(dev->chip)) ? 2048 : 16384,
       .maxImageDimensionCube = 16384,
       .maxImageArrayLayers = 2048,
-      /* The G17P texture/PBE includes the software alignment tail in its
+      /* The G17P/Gen10 texture/PBE includes the software alignment tail in its
        * height. Reserve the worst-case 15 R8 texels so a maximally sized
        * view at a single-texel offset still fits the native 2D descriptor.
+       * Gen10 encodes 15-bit height (up to 32768 rows = 2^29 texels).
        */
-      .maxTexelBufferElements = AGX_TEXTURE_BUFFER_MAX_SIZE -
-                               ((agx_chip_native_agx3(dev->chip) ||
-                                 agx_chip_g17_m5(dev->chip)) ? 15 : 0),
+      .maxTexelBufferElements =
+         (agx_chip_descriptor_generation(dev->chip) == 10
+             ? (AGX_TEXTURE_BUFFER_WIDTH * 32768u)
+             : AGX_TEXTURE_BUFFER_MAX_SIZE) -
+         ((agx_chip_native_agx3(dev->chip) || agx_chip_g17_m5(dev->chip)) ? 15
+                                                                          : 0),
       .maxUniformBufferRange = 65536,
 
       /* Storage buffers are lowered to global address arithmetic with a
@@ -1815,9 +1825,11 @@ hk_get_device_properties(const struct agx_device *dev,
    if (agx_chip_g17_m5(dev->chip))
       properties->sparseResidencyNonResidentStrict = agx_has_soft_fault(dev);
 #ifdef _WIN32
-   properties->sparseResidencyNonResidentStrict = false;
    properties->sparseResidencyStandard2DBlockShape = false;
-   properties->sparseAddressSpaceSize = 0;
+   if (!(agx_chip_g17_m5(dev->chip) && agx_has_soft_fault(dev))) {
+      properties->sparseResidencyNonResidentStrict = false;
+      properties->sparseAddressSpaceSize = 0;
+   }
 #endif
 
    /* G17P maps unbound pages to a zeroed fill page, so they read zero, but
