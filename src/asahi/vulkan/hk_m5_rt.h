@@ -124,7 +124,7 @@ static_assert(HK_M5_RT_S10_SUSPEND_THRESH + HK_M5_RT_S10_MAX_WAVE_HITS <=
  * ceiling (agx_occupancy_for_register_count(1).max_threads / 32). Sizing the
  * SCS window to 32 cliques keeps per-USC scratch ~2.7 MiB instead of ~7.4 MiB
  * at 96 cliques; checked against the occupancy table in hk_m5_rt_layout_test. */
-#define HK_M5_RT_SHIPPED_CLIQUES 32u
+#define HK_M5_RT_SHIPPED_CLIQUES 28u
 
 struct hk_m5_rt_layout {
    uint32_t cliques;  /* resident 32-thread cliques */
