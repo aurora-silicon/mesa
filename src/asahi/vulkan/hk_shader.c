@@ -1148,8 +1148,9 @@ hk_hash_graphics_state(struct vk_physical_device *device,
       _mesa_blake3_update(&blake3_ctx, &clip_m1_1, sizeof(clip_m1_1));
    }
 
-   /* Whether G17P and M5 shaders compile the custom-border emulation in
-    * (hk_compile_shader_impl): a cached shader was compiled the same way. */
+   /* Whether native AGX3 (G15G/S/C, G16G, G17P) and M5 shaders compile the
+    * custom-border emulation in (hk_compile_shader_impl): a cached shader was
+    * compiled the same way. */
    struct hk_physical_device *pdev =
       container_of(device, struct hk_physical_device, vk);
    if (agx_chip_native_or_m5(pdev->dev.chip)) {
@@ -1157,6 +1158,12 @@ hk_hash_graphics_state(struct vk_physical_device *device,
       _mesa_blake3_update(&blake3_ctx, &border, sizeof(border));
       const uint32_t min_lod = p_atomic_read(&pdev->min_lod_emulation);
       _mesa_blake3_update(&blake3_ctx, &min_lod, sizeof(min_lod));
+
+      /* The twin decision also depends on the device's descriptorBuffer
+       * feature. Update-after-bind is already in the feature key. */
+      const bool descriptor_buffer = features && features->descriptorBuffer;
+      _mesa_blake3_update(&blake3_ctx, &descriptor_buffer,
+                          sizeof(descriptor_buffer));
    }
    if (agx_chip_g17_m5(pdev->dev.chip)) {
       const uint32_t sparse_bda =
@@ -6762,6 +6769,12 @@ agx_nir_lower_custom_border(nir_shader *nir)
  * clamp-to-0 sample tex_0, after descriptor lowering: taken iff the sampler's
  * clamp-to-0 index c is not negative, i.e. `if (c >= 0)`, with tex_0 sampling
  * c without its integer-border bit (hk_nir_lower_descriptors()). */
+/* Descriptor generation 9: whether the border test reads
+ * clamp_0_sampler_index_or_negative and the clamp-to-0 sample reads the
+ * unbiased clamp-to-0 index next to it in the same sampled-image descriptor,
+ * as hk_nir_lower_descriptors() emits them for a combined-bias sample (two
+ * loads from one descriptor set address). Only that layout carries
+ * g17p.unbiased_clamp_0_sampler_index (write_g17p_sampler_bias()). */
 static bool
 hk_is_border_emulation_if(nir_if *nif, nir_tex_instr *tex_0,
                           bool has_unbiased_sampler,
@@ -6793,7 +6806,7 @@ hk_is_border_emulation_if(nir_if *nif, nir_tex_instr *tex_0,
       return false;
    if (nir_scalar_equal(tested, c))
       return true;
-   if (!has_unbiased_sampler)
+   if (!has_unbiased_sampler && descriptor_generation != AGX_DESCRIPTOR_GENERATION_9)
       return false;
    const struct hk_sampled_image_descriptor_layout native =
       hk_sampled_image_descriptor_layout(descriptor_generation);
@@ -13585,11 +13598,11 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    }
 
 
-   /* G17P and M5 compile the custom-border emulation in only once the
-    * physical device has a sampler that needs it (hk_CreateSampler). Until
-    * then, drop its branches and keep this NIR to compile the emulating twin
-    * from. A shader whose emulation lost the shape it was built with keeps
-    * it. */
+   /* Native AGX3 (G15G/S/C, G16G, G17P) and M5 compile the custom-border
+    * emulation in only once the physical device has a sampler that needs it
+    * (hk_CreateSampler). Until then, drop its branches and keep this NIR to
+    * compile the emulating twin from. A shader whose emulation lost the shape
+    * it was built with keeps it. */
    void *border_nir = NULL;
    size_t border_nir_size = 0;
    bool border_emulating = false;
@@ -13597,9 +13610,26 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       struct hk_physical_device *pdev = hk_device_physical(dev);
       struct util_dynarray ifs;
       util_dynarray_init(&ifs, NULL);
+      /* A twin is chosen when the shader is compiled and replaced when a
+       * command buffer binds it or draws after a border sampler exists.
+       * Update-after-bind sampled images can put such a sampler under an
+       * already recorded border-free draw, so a device that enables them
+       * keeps the emulation; decide that from the device, as the combined
+       * sampler lowering does. Descriptor-buffer memory can be written up to
+       * submit, which has the same effect, so a device that enables
+       * descriptorBuffer keeps the emulation as well. A shader object has no
+       * features to go by (vk_features is NULL) and its binary must not
+       * depend on them, so it keeps the emulation too. A twin follows the
+       * shader it stands in for.
+       */
+      const bool twin_safe =
+         twin_of != NULL ||
+         (vk_features != NULL &&
+          !dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind &&
+          !dev->vk.enabled_features.descriptorBuffer);
       const bool unbiased = agx_chip_sampler_has_lod_bias(dev->dev.chip);
       const unsigned desc_gen = agx_chip_descriptor_generation(dev->dev.chip);
-      if (hk_find_border_emulation(nir, &ifs, unbiased, desc_gen) &&
+      if (twin_safe && hk_find_border_emulation(nir, &ifs, unbiased, desc_gen) &&
           ifs.size) {
          if (twin_of || p_atomic_read(&pdev->border_emulation)) {
             border_emulating = true;
