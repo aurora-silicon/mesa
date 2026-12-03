@@ -190,73 +190,93 @@ check_m5_updateable_hploc_config(void)
       uint32_t leaves;
       enum vk_internal_build_type expect_type;
       bool expect_updateable;
+      bool expect_u64_keys;
    } cases[] = {
       /* Updateable BLAS initial builds (>4 leaves) use H-PLOC unless
        * PREFER_FAST_BUILD is set. */
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd, 5, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+        upd, 5, VK_INTERNAL_BUILD_TYPE_HPLOC, true, false },
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+        upd, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true, false },
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd | cmp, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+        upd | cmp, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true, false },
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd | fast_trace, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+        upd | fast_trace, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true, false },
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd | cmp | fast_trace, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+        upd | cmp | fast_trace, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true, false },
 
       /* Small BLAS (<=4 leaves) stays on LBVH. */
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd, 1, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+        upd, 1, VK_INTERNAL_BUILD_TYPE_LBVH, true, false },
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd, 4, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+        upd, 4, VK_INTERNAL_BUILD_TYPE_LBVH, true, false },
 
       /* PREFER_FAST_BUILD keeps LBVH even with ALLOW_UPDATE / COMPACTION. */
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd | fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+        upd | fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, true, false },
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd | cmp | fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+        upd | cmp | fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, true, false },
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd | fast_build | fast_trace, 64, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+        upd | fast_build | fast_trace, 64, VK_INTERNAL_BUILD_TYPE_LBVH, true, false },
 
-      /* MODE_UPDATE always stays on UPDATE. */
+      /* MODE_UPDATE always stays on UPDATE with 32-bit keys. */
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
-        upd, 64, VK_INTERNAL_BUILD_TYPE_UPDATE, true },
+        upd, 64, VK_INTERNAL_BUILD_TYPE_UPDATE, true, false },
       { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
-        upd, 64, VK_INTERNAL_BUILD_TYPE_UPDATE, true },
+        upd, 64, VK_INTERNAL_BUILD_TYPE_UPDATE, true, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+        upd, 1600, VK_INTERNAL_BUILD_TYPE_UPDATE, true, false },
 
-      /* Non-updateable BLAS behavior is preserved. */
+      /* Non-updateable BLAS behavior is preserved (always 32-bit keys). */
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        0, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+        0, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false, false },
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        cmp, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+        0, 1600, VK_INTERNAL_BUILD_TYPE_HPLOC, false, false },
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, false },
+        cmp, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, false, false },
 
-      /* TLAS behavior is preserved across <=4 leaves, updateable, and static. */
+      /* TLAS builds above 512 leaves use 64-bit Morton keys; <= 512 leaves
+       * and updates stay on 32-bit keys. */
       { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd, 4, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+        upd, 4, VK_INTERNAL_BUILD_TYPE_LBVH, true, false },
       { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+        upd, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true, false },
       { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        0, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+        0, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 512, VK_INTERNAL_BUILD_TYPE_HPLOC, false, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 513, VK_INTERNAL_BUILD_TYPE_HPLOC, false, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 1600, VK_INTERNAL_BUILD_TYPE_HPLOC, false, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 1600, VK_INTERNAL_BUILD_TYPE_HPLOC, true, true },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -264,6 +284,7 @@ check_m5_updateable_hploc_config(void)
                                 cases[i].flags, cases[i].leaves);
       assert(m5_build_config_probe.internal_type == cases[i].expect_type);
       assert(m5_build_config_probe.updateable == cases[i].expect_updateable);
+      assert(m5_build_config_probe.u64_keys == cases[i].expect_u64_keys);
       assert(((m5_build_config_probe.build_flags &
                VK_BUILD_FLAG_ALWAYS_ACTIVE) != 0) == cases[i].expect_updateable);
    }
