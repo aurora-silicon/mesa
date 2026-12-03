@@ -1402,6 +1402,7 @@ const agx_instr *agx3_m5_next_sample_xy(const agx_block *block,
                                         const agx_instr *sample,
                                         bool allow_interleaved);
 bool agx3_fuse_fma_texture_publications(agx_context *ctx);
+bool agx3_hoist_pixel_independent(agx_context *ctx);
 bool agx3_lower_scalar_texture_publications(agx_context *ctx);
 bool agx3_lower_scalar_cube_coordinates(agx_context *ctx);
 bool agx3_split_texture_coordinates(agx_context *ctx);
@@ -1428,8 +1429,11 @@ void agx_dce(agx_context *ctx, bool partial);
 void agx_pressure_schedule(agx_context *ctx);
 void agx_hoist_loads(agx_context *ctx);
 void agx_ilp_schedule(agx_context *ctx);
+int agx_occupancy_growth_cap(int program_peak);
 int agx_ilp_m5_device_load_cap(int program_peak);
 unsigned agx3_register_budget(agx_context *ctx);
+signed agx_block_peak_pressure(agx_context *ctx, agx_block *block,
+                               const uint8_t *size16);
 bool agx3_lower_uniform_program(agx_context *ctx);
 /* Success/refusal, not a progress flag. Call only for AGX3B preambles. */
 bool agx3_lower_cprog_inputs(agx_context *ctx);
