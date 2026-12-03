@@ -1066,6 +1066,12 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('brl_dead_tex_fences', executable('brl_dead_tex_fences_test',
+    files('tests/test-brl-dead-tex-fences.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
   test('hk_host_image_copy', executable('hk_host_image_copy_test',
     files('tests/test-hk-host-image-copy.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1685,6 +1691,24 @@ if with_tests
   hk_vulkan_sparse_image_4gib = executable(
     'hk-vulkan-sparse-image-4gib',
     files('tests/hk_vulkan_sparse_image_4gib.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_multi_viewport_blend = executable(
+    'hk-vulkan-multi-viewport-blend',
+    files('tests/hk_vulkan_multi_viewport_blend.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_imadshl_zero_factor = executable(
+    'hk-vulkan-imadshl-zero-factor',
+    files('tests/hk_vulkan_imadshl_zero_factor.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],

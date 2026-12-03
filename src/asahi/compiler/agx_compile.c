@@ -5278,6 +5278,26 @@ agx_emit_imadshl_agx(agx_builder *b, nir_alu_instr *alu, agx_index dst,
    /* Only the immediate-encoding path reaches this assertion. */
    assert(shift <= 4 && "domain restriction on the input NIR");
 
+   /* With a zero factor the product is 0 and only c << shift is left. Late
+    * NIR passes can leave such an imadshl_agx, e.g. imadshl_agx(0, 192, c, 0)
+    * once the bitfield slices fold a ushr to 0. Emitted as is, that is an
+    * imad of two immediates, which AGX3 cannot encode.
+    *
+    * imsubshl_agx negates c, and AGX3 subtracts a shifted register only from
+    * another register, so keep the zero of -(c << shift) in one.
+    */
+   if ((nir_src_is_const(alu->src[0].src) &&
+        nir_alu_src_as_uint(alu->src[0]) == 0) ||
+       (nir_src_is_const(alu->src[1].src) &&
+        nir_alu_src_as_uint(alu->src[1]) == 0)) {
+      agx_index zero = agx_immediate(0);
+
+      if (s2.neg && agx_isa_is_agx3(b->shader->key->dev.encoding))
+         zero = agx_mov_imm(b, alu->def.bit_size, 0);
+
+      return agx_iadd_to(b, dst, zero, s2, shift);
+   }
+
    /* Emit iadd if possible, else imad */
    if (nir_src_is_const(alu->src[1].src) &&
        nir_alu_src_as_uint(alu->src[1]) == 1) {
@@ -13433,8 +13453,12 @@ agx_shift_upper_bound(nir_shader *shader, struct hash_table *ranges,
 }
 
 static bool
-opt_redundant_shift_mask_alu(nir_builder *b, nir_alu_instr *alu, void *data)
+opt_redundant_shift_mask(nir_builder *b, nir_instr *instr, void *data)
 {
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
    if (alu->op != nir_op_iand || alu->def.num_components != 1 ||
        alu->def.bit_size != 32)
       return false;
@@ -13459,13 +13483,19 @@ opt_redundant_shift_mask_alu(nir_builder *b, nir_alu_instr *alu, void *data)
    return false;
 }
 
-static bool
+bool
 agx_nir_opt_redundant_shift_masks(nir_shader *shader)
 {
-   struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
-   bool progress = nir_shader_alu_pass(shader, opt_redundant_shift_mask_alu,
-                                       nir_metadata_control_flow, ranges);
-   _mesa_hash_table_destroy(ranges, NULL);
+   /* nir_unsigned_upper_bound() caches by SSA index, which every
+    * implementation numbers from zero, so each gets a table of its own.
+    */
+   bool progress = false;
+   nir_foreach_function_impl(impl, shader) {
+      struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
+      progress |= nir_function_instructions_pass(
+         impl, opt_redundant_shift_mask, nir_metadata_control_flow, ranges);
+      _mesa_hash_table_destroy(ranges, NULL);
+   }
    return progress;
 }
 

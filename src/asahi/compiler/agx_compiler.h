@@ -565,6 +565,24 @@ agx_is_vertex_store(const agx_instr *I)
           I->op == AGX_OPCODE_ST_VARY_FMA_AGX3;
 }
 
+static inline bool
+agx_is_shuffle(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_SHUFFLE:
+   case AGX_OPCODE_SHUFFLE_UP:
+   case AGX_OPCODE_SHUFFLE_DOWN:
+   case AGX_OPCODE_SHUFFLE_XOR:
+   case AGX_OPCODE_QUAD_SHUFFLE:
+   case AGX_OPCODE_QUAD_SHUFFLE_UP:
+   case AGX_OPCODE_QUAD_SHUFFLE_DOWN:
+   case AGX_OPCODE_QUAD_SHUFFLE_XOR:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static inline void
 agx_replace_src(agx_instr *I, unsigned src_index, agx_index replacement)
 {
@@ -1336,17 +1354,23 @@ agx3_tex_coord(const agx_instr *I, unsigned c)
 bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
                                        const agx_instr *I, agx_index texture,
                                        agx_index sampler);
+/* Whether an M5 main-program FADD/FMUL/FFMA is a native uniform-operand form
+ * (agx3_uniform_float_encode). */
+bool agx3_m5_float_native_uniform(const agx_context *ctx, const agx_instr *I);
+
 /* Whether replacing source s of an M5 main-program FADD/FMUL/FFMA with
  * `uniform` gives a native uniform-operand form (agx3_uniform_float_encode). */
 bool agx3_m5_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
                                    unsigned s, unsigned uniform,
                                    enum agx_size size);
 
-/* Whether replacing source s of an M5 main-program 32-bit ICMPSEL with
- * `uniform` gives a native uniform-operand form (agx3_isel_encode). */
-bool agx3_m5_isel_accepts_uniform(const agx_context *ctx, const agx_instr *I,
-                                  unsigned s, unsigned uniform,
-                                  enum agx_size size);
+/* Whether an M5 main-program 32-bit ICMPSEL is a native uniform-operand form
+ * (agx3_isel_encode). */
+bool agx3_m5_isel_native_uniform(const agx_context *ctx, const agx_instr *I);
+
+/* Whether an M5 main-program 32-bit FCMPSEL is a native uniform-operand form
+ * (agx3_alu_fcmp_select32_gpu1). */
+bool agx3_m5_fcmpsel_native_uniform(const agx_context *ctx, const agx_instr *I);
 
 bool agx_instr_accepts_uniform(enum agx_isa_encoding encoding,
                                enum agx_opcode op, unsigned src_index,
