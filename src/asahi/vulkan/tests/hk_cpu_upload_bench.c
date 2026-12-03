@@ -2004,6 +2004,69 @@ graphics_launch_replay_correctness(struct fixture *f)
       hk_g17p_linked_graphics_cache_finish(&f->dev, &linked_fs);
    }
 
+   /* On G15S the ordinary launch and the push-only replay both compose the
+    * inline loader, with no main-pool staging of push constants. */
+   f->dev.dev.chip = AGX_CHIP_G15S;
+   f->dev.dev.params.num_clusters_total = 2;
+   hw_vs->info.agx3_uses_root = false;
+   hw_vs->info.set_count = 0;
+   hw_vs->b.info.agx3_root_uniform_usage_valid = true;
+   hw_vs->b.info.agx3_main_uses_root_uniform = false;
+   hw_vs->b.info.agx3_uniform_dma_count = 1;
+   const unsigned dword_counts[] = {1, 4};
+   for (unsigned c = 0; c < ARRAY_SIZE(dword_counts); ++c) {
+      const unsigned dwords = dword_counts[c];
+      hw_vs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+         .source = AGX3_UNIFORM_DMA_POINTER,
+         .pointer = hw_vs->info.agx3_root_uniform,
+         .offset_B = hk_root_descriptor_offset(push),
+         .dest = dwords == 1 ? 24 : 16,
+         .halfs = 2 * dwords,
+      };
+      reset(f);
+      cmd->vk.record_result = VK_SUCCESS;
+      cmd->ioto = (struct hk_ioto_arena){
+         .bo = &arena_bo, .map = ioto_map, .base = arena_va.addr,
+         .capacity = ioto_capacity,
+      };
+      cmd->state.gfx.root = 0x800000;
+      const VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+      const VkPipelineLayout layout = vk_pipeline_layout_to_handle(&f->layout);
+      const uint32_t first[4] = {1, 2, 3, 4};
+      const uint32_t second[4] = {0x42, 0xfeedface, 0xcafebabe, 0x76543210};
+      const unsigned push_B = dwords * sizeof(uint32_t);
+      const unsigned length = AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE + 12 * dwords;
+      /* The first upload records the launch using the ordinary loader. */
+      const uint64_t seed = hk_upload_usc_words(cmd, hw_vs, &linked_vs);
+      CHECK(seed && cmd->vk.record_result == VK_SUCCESS);
+      CHECK(cmd->ioto.programs == 1);
+      const uint64_t seed_bytes = cmd->ioto.program_bytes;
+      hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, push_B, first);
+      const uint64_t initial = hk_upload_usc_words(cmd, hw_vs, &linked_vs);
+      CHECK(initial && initial != seed && cmd->vk.record_result == VK_SUCCESS);
+      CHECK(cmd->ioto.programs == 2 && cmd->ioto.program_bytes == seed_bytes + length);
+      CHECK(cmd->uploader.main.offset == 0);
+
+      hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, push_B, second);
+      const uint64_t replay = hk_agx3_try_push_only_vs_program(cmd, hw_vs,
+                                                               &linked_vs);
+      CHECK(replay && replay != initial && cmd->vk.record_result == VK_SUCCESS);
+      CHECK(cmd->ioto.programs == 3 &&
+            cmd->ioto.program_bytes == seed_bytes + 2 * length);
+      CHECK(cmd->uploader.main.offset == 0);
+      CHECK(cmd->state.gfx.g17p_ioto[0].loader == NULL);
+      const uint8_t *bytes = ioto_map + (replay - arena_va.addr);
+      for (unsigned i = 0; i < dwords; ++i) {
+         uint8_t ldimm[AGX_IOTO_LOAD_LDIMM_MAX_SIZE];
+         agx_ioto_load_pack_ldimm_long(
+            AGX3_INLINE_IMM_TEMP_BASE_HALF + i * AGX3_INLINE_IMM_TEMP_STRIDE_HALFS,
+            second[i], ldimm);
+         CHECK(memcmp(bytes + i * sizeof(ldimm), ldimm, sizeof(ldimm)) == 0);
+      }
+      CHECK(hk_upload_usc_words(cmd, hw_vs, &linked_vs) == replay);
+      hk_g17p_linked_graphics_cache_finish(&f->dev, &linked_vs);
+   }
+
    /* Restore fixture state cleanly without invoking DRM BO free on stack BOs. */
    util_dynarray_fini(&cmd->large_bos);
    free(cmd->retained_set);
