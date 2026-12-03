@@ -303,6 +303,13 @@ struct agx_compiled_shader {
     */
    bool failed;
 
+   /* Set before publishing a variant whose first executable upload failed.
+    * Retries publish only bo. Until bo is set the variant
+    * is unusable (agx_program_usable); the binary is kept and
+    * agx_upload_compiled_shader() retried when the program is used.
+    */
+   bool upload_failed;
+
    /* Set once the draw/dispatch path has reported that this program is
     * unusable, so a refused shader logs once instead of once per draw.
     */
@@ -648,6 +655,13 @@ struct agx_batch {
    const struct agx_compiled_shader *g17p_latched_vs_shader;
    uint32_t g17p_latched_vs_word0;
    uint32_t g17p_latched_vs_outputs[2];
+
+   /* Batch-local upload of the stage texture and sampler table addresses. */
+   struct {
+      uint64_t texture_base;
+      uint64_t samplers;
+      uint64_t va;
+   } g17p_resource_pair[MESA_SHADER_STAGES];
 
    /* Native AGX3: the last direct draw, for agx_draw_vbo_repeat(). It may
     * replay that draw when at most the vertex constant buffers changed. */
@@ -1406,6 +1420,9 @@ void agx_init_meta_shaders(struct agx_context *ctx);
 
 void agx_destroy_meta_shaders(struct agx_context *ctx);
 
+bool agx_upload_compiled_shader(struct agx_device *dev,
+                                struct agx_compiled_shader *cs);
+
 struct agx_compiled_shader *agx_build_meta_shader(struct agx_context *ctx,
                                                   meta_shader_builder_t builder,
                                                   void *data, size_t data_size);
@@ -1588,8 +1605,13 @@ struct agx_sampler_view {
    struct agx_resource *rsrc;
    enum pipe_format format;
 
-   /* Prepared descriptor */
+   /* Prepared descriptor and the resource/descriptor generation it matches.
+    * desc_packed_gen == AGX_DESCRIPTOR_GENERATION_UNKNOWN (0) means not yet
+    * packed.
+    */
    struct agx_gallium_texture_descriptor desc;
+   uint64_t desc_generation;
+   enum agx_descriptor_generation desc_packed_gen;
 };
 
 struct agx_screen {
@@ -1689,12 +1711,25 @@ struct agx_resource {
     * times multiplied by the resource size.
     */
    size_t shadowed_bytes;
+
+   /* Monotonic generation bumped whenever backing storage or layout changes
+    * (e.g., shadowing, decompression/reallocation, or separate stencil update).
+    * Initialized to 1 on creation; 0 is reserved as "not yet packed" on
+    * agx_sampler_view.
+    */
+   uint64_t desc_generation;
 };
 
 static inline struct agx_resource *
 agx_resource(struct pipe_resource *pctx)
 {
    return (struct agx_resource *)pctx;
+}
+
+static inline void
+agx_resource_bump_desc_generation(struct agx_resource *rsrc)
+{
+   p_atomic_inc(&rsrc->desc_generation);
 }
 
 /* Under u_threaded_context, PIPE_MAP_THREAD_SAFE unmaps update
@@ -1913,7 +1948,7 @@ bool agx_nir_rebind_g17p_texture_crawls(nir_shader *shader);
 static inline bool
 agx_shadow_gather_custom_border(enum agx_chip chip)
 {
-   return agx_chip_native_hal200(chip);
+   return agx_chip_native_agx3(chip);
 }
 
 /* Bytes of struct agx_stage_uniforms uploaded as the stage sysval table. Other
@@ -2090,11 +2125,29 @@ agx_batch_is_compute(struct agx_batch *batch)
    return batch->key.width == AGX_COMPUTE_BATCH_WIDTH;
 }
 
+/* An allocation for the batch ran out of GPU memory (agx_pool_fail): it went
+ * on recording into host memory and is dropped at flush, never submitted. An
+ * upload into the context's internal-program cache fails its lookup, which
+ * runs for the batch recording now, so charge that to this batch.
+ */
+static inline bool
+agx_batch_alloc_failed(struct agx_batch *batch)
+{
+   if (unlikely(batch->ctx->bg_eot.pool.failed)) {
+      batch->ctx->bg_eot.pool.failed = false;
+      batch->pool.failed = true;
+   }
+
+   return batch->pool.failed || batch->pipeline_pool.failed;
+}
+
 struct agx_batch *agx_get_batch(struct agx_context *ctx);
 struct agx_batch *agx_get_compute_batch(struct agx_context *ctx);
 void agx_batch_reset(struct agx_context *ctx, struct agx_batch *batch);
 void agx_batch_retire_faulted(struct agx_context *ctx,
                               struct agx_batch *batch);
+void agx_batch_drop_alloc_failed(struct agx_context *ctx,
+                                 struct agx_batch *batch);
 int agx_cleanup_batches(struct agx_context *ctx);
 
 void agx_batch_add_timestamp_query(struct agx_batch *batch,

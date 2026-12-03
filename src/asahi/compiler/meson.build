@@ -6,6 +6,7 @@ libasahi_agx_files = files(
   'agx_compile.c',
   'agx_nir_lower_cmat.c',
   'agx_nir_lower_cmat_sw.c',
+  'agx_nir_lower_float8.c',
   'agx_nir_match_gemm.c',
   'agx_dce.c',
   'agx_liveness.c',
@@ -21,6 +22,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_nonneg_idiv.c',
   'agx_nir_opt_half_bitfield_extract.c',
   'agx_nir_opt_flatten_loads.c',
+  'agx_nir_opt_subgroup_reduce.c',
   'agx_nir_opt_shared_index_sort.c',
   'agx_nir_opt_shared_vec2.c',
   'agx_nir_unroll_and_jam.c',
@@ -28,6 +30,7 @@ libasahi_agx_files = files(
   'agx_nir_narrow_barriers.c',
   'agx_nir_opt_uniform_stride.c',
   'agx_nir_merge_global_words.c',
+  'agx_nir_opt_shifted_index.c',
   'agx_nir_fold_m5_offsets.c',
   'agx_nir_opt_popcount_idiom.c',
   'agx_nir_opt_top2_min.c',
@@ -52,6 +55,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_clip_m1_1.c',
   'agx_nir_lower_cull_distance.c',
   'agx_nir_lower_fminmax.c',
+  'agx_nir_lower_g18_ftz.c',
   'agx_nir_lower_word_bounds.c',
   'agx_nir_share_bounds.c',
   'agx_nir_lower_frag_sidefx.c',
@@ -610,16 +614,24 @@ if with_tests
     suite : ['asahi'],
   )
 
+  agx3_compile_fail_closed_test = executable(
+    'agx3_compile_fail_closed_test',
+    files('test/test-agx3-compile-fail-closed.c'),
+    c_args : [c_msvc_compat_args, no_override_init_args],
+    gnu_symbol_visibility : 'hidden',
+    dependencies : [idep_nir, idep_mesautil],
+    link_with : [libasahi_compiler],
+  )
   test(
     'agx3_compile_fail_closed',
-    executable(
-      'agx3_compile_fail_closed_test',
-      files('test/test-agx3-compile-fail-closed.c'),
-      c_args : [c_msvc_compat_args, no_override_init_args],
-      gnu_symbol_visibility : 'hidden',
-      dependencies : [idep_nir, idep_mesautil],
-      link_with : [libasahi_compiler],
-    ),
+    agx3_compile_fail_closed_test,
+    suite : ['asahi'],
+  )
+  test(
+    'g18g_half_icmpsel',
+    agx3_compile_fail_closed_test,
+    args : ['--g18g-half-icmpsel-only'],
+    env : ['AGX_MESA_DEBUG=shaders'],
     suite : ['asahi'],
   )
 
@@ -680,6 +692,19 @@ if with_tests
     executable(
       'agx_byte_to_float_test',
       files('test/test-agx-byte-to-float.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_mesh_spill',
+    executable(
+      'agx_mesh_spill_test',
+      files('test/test-agx-mesh-spill.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],
@@ -799,6 +824,7 @@ if with_tests
          'test/test-aligned-bounds.cpp',
          'test/test-agx2-image-acquire.cpp',
          'test/test-agx2-cmat.cpp',
+         'test/test-float8.cpp',
          'test/test-agx2-texel-buffer.cpp',
          'test/test-agx3-shared-fence.cpp',
          'test/test-byte-swap.cpp',
@@ -871,8 +897,10 @@ if with_tests
          'test/test-bg-shader-schedule.cpp',
          'test/test-fminmax-constant-denorm.cpp',
          'test/test-denorm-preserve-fma.cpp',
+         'test/test-g18g-icmpsel-uniform-ftz.cpp',
          'test/test-fminmax-signed-zero.cpp',
          'test/test-shared-byte-offsets.cpp',
+         'test/test-agx3c-subgroup-reduce.cpp',
          'test/test-m5-runtime-loops.cpp',
          'test/test-agx3-vision-opts.cpp',
          'test/test-device-load-batches.cpp',
@@ -887,6 +915,7 @@ if with_tests
          'test/test-m5-byte-to-float.cpp',
          'test/test-agx3b-byte-unpack.cpp',
          'test/test-fold-narrowed-half.cpp',
+         'test/test-fold-pixel-coord.cpp',
          'test/test-m5-float-minmax-reduce.cpp',
          'test/test-lower-address-wide-shift.cpp',
          'test/test-select-shifted-half.cpp',
