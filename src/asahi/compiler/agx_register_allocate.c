@@ -1313,7 +1313,7 @@ pick_transient_texture_region(struct ra_ctx *rctx, agx_instr *I, unsigned d,
                               unsigned count, unsigned standard, unsigned *out);
 
 /*
- * G17P texture and image results, texture coordinates and moves from the
+ * AGX3B texture and image results, texture coordinates and moves from the
  * uniform file name seven-bit half-register fields, so they live in halves
  * 0..127, as do M5 texture coordinates, sin/cos operands and its other
  * bank-constrained values. Lowest first, every other value lands there too,
