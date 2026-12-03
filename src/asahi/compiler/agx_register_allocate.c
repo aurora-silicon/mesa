@@ -1313,7 +1313,7 @@ pick_transient_texture_region(struct ra_ctx *rctx, agx_instr *I, unsigned d,
                               unsigned count, unsigned standard, unsigned *out);
 
 /*
- * AGX3B texture and image results, texture coordinates and moves from the
+ * G17P texture and image results, texture coordinates and moves from the
  * uniform file name seven-bit half-register fields, so they live in halves
  * 0..127, as do M5 texture coordinates, sin/cos operands and its other
  * bank-constrained values. Lowest first, every other value lands there too,
@@ -1326,6 +1326,9 @@ pick_transient_texture_region(struct ra_ctx *rctx, agx_instr *I, unsigned d,
  * so where a value goes no longer changes the register count. Put values
  * without a bank constraint above the low bank there, within the registers
  * already used, unless they feed a low-bank collect.
+ *
+ * G15 and G16G keep lowest first: on G16G this makes the loops of
+ * GPUBench compute.uber 16-26% larger.
  */
 #define G17P_LOW_BANK_HALVES 128
 
@@ -1333,12 +1336,12 @@ static bool
 prefer_high_bank(const struct ra_ctx *rctx, const agx_instr *I, unsigned d,
                  enum ra_class cls, unsigned minimum, unsigned limit)
 {
-   const enum agx_isa_encoding enc = rctx->shader->key->dev.encoding;
-   if (!agx_isa_is_agx3(enc) ||
+   const enum agx_chip chip = rctx->shader->key->dev.chip;
+   if (!agx_chip_g17p_or_m5(chip) ||
        !rctx->shader->has_spill_pcopy_reserved || cls != RA_GPR ||
        minimum != 0 || limit != rctx->bound[cls] ||
        limit <= G17P_LOW_BANK_HALVES ||
-       (enc == AGX_ISA_ENCODING_AGX3B &&
+       (chip == AGX_CHIP_G17P &&
         ssa_has_bank_constraint(rctx, I->dest[d].value)))
       return false;
 
