@@ -373,51 +373,10 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
          goto out;
       }
       DWORD rem_ms = (DWORD)(ms - elapsed);
-      HANDLE hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-      if (hEvent != NULL) {
-         struct agx_kmt_waitsyncfromcpu wait_ev = {
-            .hDevice = ws->device,
-            .ObjectCount = num_handles,
-            .ObjectHandleArray = kmt,
-            .FenceValueArray = values,
-            .hAsyncEvent = hEvent,
-            .Flags = wait_any ? AGX_KMT_WAITCPU_WAITANY : 0,
-         };
-         agx_kmt_status st_ev =
-            ws->fns.WaitForSynchronizationObjectFromCpu(&wait_ev);
-         if (AGX_KMT_SUCCESS(st_ev)) {
-            DWORD wres = WaitForSingleObject(hEvent, rem_ms);
-            CloseHandle(hEvent);
-            if (wres == WAIT_OBJECT_0) {
-               MemoryBarrier();
-               state = agx_d3dkmt_cpu_wait_probe(current, values, num_handles,
-                                                 wait_any, first_signaled);
-               if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
-                  ret = 0;
-                  goto out;
-               }
-               errno = EIO;
-               ret = -1;
-               goto out;
-            }
-            if (wres == WAIT_TIMEOUT) {
-               state = agx_d3dkmt_cpu_wait_probe(current, values, num_handles,
-                                                 wait_any, first_signaled);
-               if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
-                  MemoryBarrier();
-                  ret = 0;
-                  goto out;
-               }
-               errno = ETIME;
-               ret = -1;
-               goto out;
-            }
-            errno = EIO;
-            ret = -1;
-            goto out;
-         }
-         CloseHandle(hEvent);
-      }
+      /* Avoid passing a temporary hAsyncEvent to WaitForSynchronizationObjectFromCpu
+       * for finite waits: dxgkrnl has no cancel API on timeout, so closing a
+       * timed-out event handle would race with a late kernel signal. Poll the
+       * monitored-fence CPU pointer after the 500 us QPC spin-wait instead. */
       ret = agx_d3dkmt_poll_cpu_fences(current, values, num_handles, wait_any,
                                        rem_ms, first_signaled);
       goto out;
@@ -708,11 +667,17 @@ d3dkmt_syncobj_query(struct util_sync_provider *p, uint32_t *handles,
       }
 
       /* DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED asks for the last value
-       * SUBMITTED rather than the last SIGNALLED; that is exactly what our
-       * own bookkeeping tracks. */
-      uint64_t raw = (flags & DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED)
-                        ? s->last_request
-                        : agx_d3dkmt_sync_current(s);
+       * SUBMITTED rather than the last SIGNALLED; without it, read the actual
+       * GPU-retired monitored-fence value (not agx_d3dkmt_sync_current(),
+       * which clamps up to last_request for binary-epoch reset/signal math). */
+      uint64_t raw;
+      if (flags & DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED) {
+         raw = s->last_request;
+      } else {
+         raw = agx_d3dkmt_sync_completed(s);
+         if (s->cpu_va != NULL)
+            MemoryBarrier();
+      }
       points[i] = raw > s->timeline_offset ? (raw - s->timeline_offset) : 0;
    }
    simple_mtx_unlock(&ws->lock);

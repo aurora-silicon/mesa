@@ -576,18 +576,36 @@ test_agx3_live_vdm_draw(void)
       uint64_t compact;
       CHECK_EQ(agx_m5_vdm_compact(UINT64_C(0x5a12345678), &compact), true);
       CHECK_EQ(compact, UINT64_C(0x4a12345678));
+      /* HAL300 empty robust-index slots are filled linearly with four grounded
+       * 8-byte restart-index VDM State Updates (32 B) instead of a VDM Stream
+       * Link so huge predicated-out indirect-count passes emit zero extra
+       * stream links. */
       for (unsigned count = 0; count < 2; ++count) {
          struct agx_draw empty = robust_draw;
          empty.b.count[count] = 0;
+         const uint32_t custom_restart = count ? UINT32_C(0x12345678) : UINT32_MAX;
          memset(robust_packed, 0xcd, sizeof(robust_packed));
          robust_end = agx_vdm_draw_robust_index(
             robust_packed, chip, empty, (enum agx_primitive)9,
-            UINT32_MAX, UINT32_C(0x48000), true, compact);
-         CHECK_EQ(robust_end - robust_packed, 2);
-         CHECK_EQ(robust_packed[0], UINT32_C(0x8000004a));
-         CHECK_EQ(robust_packed[1], UINT32_C(0x12345678));
-         CHECK_EQ(robust_packed[2], UINT32_C(0xcdcdcdcd));
+            custom_restart, UINT32_C(0x48000), true, compact);
+         CHECK_EQ(robust_end - robust_packed, 8);
+         for (unsigned w = 0; w < 4; ++w) {
+            CHECK_EQ(robust_packed[2 * w], UINT32_C(0x40000001));
+            CHECK_EQ(robust_packed[2 * w + 1], custom_restart);
+         }
+         CHECK_EQ(robust_packed[8], UINT32_C(0xcdcdcdcd));
       }
+
+      /* Non-empty HAL300 robust indexed draw must honor the per-pipeline unk2
+       * UVS batching cap (e.g., uvs.size=15 -> unk2=4) rather than hardcoding 7. */
+      memset(robust_packed, 0, sizeof(robust_packed));
+      const uint32_t unk2_15 = agx_vdm_index_list_hal300_unk2(chip, 15u);
+      CHECK_EQ(unk2_15, 4u);
+      robust_end = agx_vdm_draw_robust_index_unk2(
+         robust_packed, chip, robust_draw, (enum agx_primitive)9,
+         UINT32_MAX, 0, false, compact, unk2_15);
+      CHECK_EQ(robust_end - robust_packed, 8);
+      CHECK_EQ(robust_packed[5], 4u);
    }
    memset(robust_packed, 0xcd, sizeof(robust_packed));
    robust_end = agx_vdm_draw_robust_index(

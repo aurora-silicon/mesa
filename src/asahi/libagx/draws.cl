@@ -274,7 +274,7 @@ libagx_draw_robust_index_impl(
    enum agx_chip chip, enum agx_primitive topology,
    uint32_t draw_state_context_offset,
    uint32_t render_state_emitted, uint64_t empty_draw_jump,
-   enum agx_index_size index_size__3)
+   enum agx_index_size index_size__3, uint32_t unk2)
 {
    uint tid = get_sub_group_local_id();
    bool first = tid == 0;
@@ -360,9 +360,10 @@ libagx_draw_robust_index_impl(
    }
 
    if (first) {
-      agx_vdm_draw_robust_index(vdm, chip, draw, topology, restart_index,
-                                draw_state_context_offset,
-                                render_state_emitted != 0, empty_draw_jump);
+      agx_vdm_draw_robust_index_unk2(vdm, chip, draw, topology, restart_index,
+                                     draw_state_context_offset,
+                                     render_state_emitted != 0,
+                                     empty_draw_jump, unk2);
    }
 }
 
@@ -377,12 +378,12 @@ libagx_draw_robust_index(global uint32_t *vdm, global struct poly_heap *heap,
                          uint32_t draw_state_context_offset,
                          uint32_t render_state_emitted,
                          uint64_t empty_draw_jump,
-                         enum agx_index_size index_size__3)
+                         enum agx_index_size index_size__3, uint32_t unk2)
 {
    libagx_draw_robust_index_impl(
       vdm, heap, printf_buffer, cmd, in_buf_ptr, in_buf_range_B, restart,
       restart_index, chip, topology, draw_state_context_offset,
-      render_state_emitted, empty_draw_jump, index_size__3);
+      render_state_emitted, empty_draw_jump, index_size__3, unk2);
 }
 
 KERNEL(32)
@@ -392,7 +393,8 @@ libagx_draw_robust_index_batch(constant struct libagx_robust_index_draw *draws,
                                uint64_t in_buf_ptr, uint32_t in_buf_range_B,
                                ushort restart, uint32_t restart_index,
                                enum agx_chip chip, enum agx_primitive topology,
-                               enum agx_index_size index_size__3)
+                               enum agx_index_size index_size__3,
+                               uint32_t unk2)
 {
    constant struct libagx_robust_index_draw *draw = draws + get_group_id(0);
    libagx_draw_robust_index_impl(
@@ -400,7 +402,7 @@ libagx_draw_robust_index_batch(constant struct libagx_robust_index_draw *draws,
       (constant VkDrawIndexedIndirectCommand *)draw->command, in_buf_ptr,
       in_buf_range_B, restart, restart_index, chip, topology,
       draw->draw_state_offset,
-      draw->render_state_emitted, draw->empty_draw_jump, index_size__3);
+      draw->render_state_emitted, draw->empty_draw_jump, index_size__3, unk2);
 }
 
 /*

@@ -1403,6 +1403,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    list_inithead(&dev->cmd_pending_queues);
    list_inithead(&dev->cmd_pending_failed);
    dev->cmd_pending_ready = true;
+   simple_mtx_init(&dev->one_time_reclaim.lock, mtx_plain);
+   list_inithead(&dev->one_time_reclaim.list);
+   dev->one_time_reclaim.ready = true;
    simple_mtx_init(&dev->vdm.lock, mtx_plain);
    for (unsigned class = 0; class < HK_CMD_SLAB_COUNT; ++class) {
       list_inithead(&dev->vdm.slabs[class]);
@@ -1545,6 +1548,8 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     * dev->vk.sync, which it finalizes. */
    hk_cmd_pending_finish(dev);
    simple_mtx_destroy(&dev->cmd_pending_lock);
+   dev->one_time_reclaim.ready = false;
+   simple_mtx_destroy(&dev->one_time_reclaim.lock);
 
    vk_device_finish(&dev->vk);
    hk_device_finish_vdm_slabs(dev);

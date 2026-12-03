@@ -367,6 +367,18 @@ struct hk_device {
    uint32_t cmd_syncobjs[HK_CMD_SYNCOBJ_POOL];
    unsigned cmd_syncobj_count;
 
+   /* Large completed ONE_TIME_SUBMIT primary command buffers whose standalone
+    * large_bos (Ioto program arenas and large pool buffers) can be released as
+    * soon as their submission finishes on the GPU, rather than pinning GiBs of
+    * resident memory across multi-frame swapchain rings. */
+   struct {
+      bool ready;
+      simple_mtx_t lock;
+      struct list_head list;
+      unsigned count;
+      uint64_t total_bytes;
+   } one_time_reclaim;
+
    /* Native G17P indirect compute grid helper.  A compact indirect helper
     * record carries no dimensions and no resource table, so the only way a
     * runtime grid can reach the main record is for this program to publish

@@ -311,14 +311,15 @@ agx_vdm_index_list_indirect_pack_words(
 /* HAL300's extra Index List word ("Unk 2", gated by header bit 27). It is a
  * per-pipeline value taken from word 4 of the UVS record {0x0c280000, ...}:
  * n = byte 0 + byte 2, the vertex output count (the same on G18G and G17G).
- * Every J873 capture has n <= 9 and 7. Only G18G takes the derived value; the
- * other HAL300 chips keep the constant their captures show. */
+ * Both G18G and M5 G17G derive this batching cap from the vertex output count
+ * so high-varying passes (n > 9) do not overflow TA's UVS batching budget. */
 static inline uint32_t
 agx_vdm_index_list_hal300_unk2(enum agx_chip chip, uint32_t uvs_word4)
 {
    const uint32_t n = (uvs_word4 & 0xffu) + ((uvs_word4 >> 16) & 0xffu);
 
-   if (chip != AGX_CHIP_G18G)
+   if (chip != AGX_CHIP_G18G &&
+       !agx_vdm_index_list_direct_is_hal300_inline(chip))
       return 7u;
 
    return n <= 9    ? 7u

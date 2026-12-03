@@ -422,9 +422,14 @@ agx_d3dkmt_sync_table_get(struct agx_d3dkmt_sync_table *t, uint32_t handle);
 agx_kmt_handle agx_d3dkmt_sync_table_remove(struct agx_d3dkmt_sync_table *t,
                                             uint32_t handle);
 
-/* Current fence value: the kernel's if we have a CPU mapping, else the last
- * value we requested. */
+/* Current fence watermark for signalling/reset decisions: max of the kernel's
+ * CPU-visible fence and the last value we requested. */
 uint64_t agx_d3dkmt_sync_current(const struct agx_d3dkmt_sync *s);
+
+/* Completed (signalled) fence value: the kernel's CPU-visible monitored fence
+ * when mapped (never inflated by an in-flight last_request), else the last
+ * value we requested. */
+uint64_t agx_d3dkmt_sync_completed(const struct agx_d3dkmt_sync *s);
 
 /*
  * Value to signal for a binary signal(). Sets *skip when the fence has already
@@ -678,11 +683,13 @@ _Static_assert(sizeof(struct agx_d3dkmt_allocation_info) == 32,
  * ------------------------------------------------------------------------- */
 #define AGX_D3DKMT_ESC_VM_STATUS            3u
 #define AGX_D3DKMT_G17_FEATURE_VM_STATUS    (UINT64_C(1) << 1)
+#define AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES (UINT64_C(1) << 17)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_MATRIX (UINT64_C(1) << 20)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES (UINT64_C(1) << 28)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION (UINT64_C(1) << 34)
 #define AGX_D3DKMT_G17_SUPPORTED_FEATURES                                      \
    (AGX_D3DKMT_G17_FEATURE_VM_STATUS |                                         \
+    AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES |                                  \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_MATRIX |                                    \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES |                                 \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION)

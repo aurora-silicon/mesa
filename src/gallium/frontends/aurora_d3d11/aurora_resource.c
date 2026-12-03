@@ -350,6 +350,9 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
                                              : (r->mip_levels * r->array_size);
 
    bool is_shared = (pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0u;
+   bool is_presentable =
+      (pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u ||
+      (pArgs->MiscFlags & D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE) != 0u;
    bool is_primary = (pArgs->pPrimaryDesc != NULL);
    bool direct_scanout = is_direct_scanout_candidate(pArgs, r->width, r->height);
    uint32_t d3d_fmt = aurora_dxgi_to_d3dddi_format(pArgs->Format);
@@ -366,7 +369,7 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
       return;
    }
 
-   if ((is_primary || is_shared) &&
+   if ((is_primary || is_shared || is_presentable) &&
        r->dim == D3D10DDIRESOURCE_TEXTURE2D &&
        r->mip_levels == 1u && r->array_size == 1u && r->sample_count <= 1u &&
        d3d_fmt != 0u && hRTResource.handle != NULL) {
@@ -423,11 +426,12 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
             r->row_pitch = row_bytes;
             r->is_primary = is_primary;
             r->is_direct_scanout = direct_scanout;
-            r->is_shared = is_shared || is_primary;
+            r->is_shared = is_shared || is_primary || is_presentable;
             r->owns_km_resource = true;
             aurora_log("CreateResource: %s %ux%u fmt=%u alloc=%u pitch=%u size=%llu",
                        direct_scanout ? "DIRECT-PRIMARY"
-                                      : (is_primary ? "PRIMARY" : "SHARED"),
+                                      : (is_primary ? "PRIMARY"
+                                                    : (is_shared ? "SHARED" : "PRESENT")),
                        (unsigned)r->width, (unsigned)r->height,
                        (unsigned)r->dxgi_format, (unsigned)km_alloc,
                        (unsigned)row_bytes, (unsigned long long)alloc_size);
@@ -441,7 +445,7 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
             return;
          }
       }
-   } else if (is_shared) {
+   } else if (is_shared || is_presentable) {
       static volatile LONG fallthrough_log_count = 0;
       if (InterlockedIncrement(&fallthrough_log_count) <= 8) {
          aurora_log_err("CreateResource: SHARED fallthrough (no AllocateCb) dim=%u %ux%u fmt=%u mips=%u arr=%u smp=%u misc=0x%x bind=0x%x usage=%u hRT=%p",
@@ -606,9 +610,26 @@ aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
    free(r->transfers);
    r->transfers = NULL;
 
-   /* Unbind if currently referenced as index buffer or vertex buffer or CB. */
+   /* Unbind if currently referenced as index buffer, vertex buffer, CB,
+    * RTV/DSV, SRV, or UAV. */
    if (dev->ib_res == r)
       dev->ib_res = NULL;
+   for (unsigned i = 0; i < AURORA_MAX_VBS; ++i) {
+      if (r->prsrc && dev->vbs[i].buffer.resource == r->prsrc) {
+         pipe_resource_reference(&dev->vbs[i].buffer.resource, NULL);
+         dev->vb_dirty = true;
+      }
+   }
+   for (unsigned i = 0; i < AURORA_MAX_RTVS; ++i) {
+      if (dev->rtvs[i] && dev->rtvs[i]->res == r) {
+         dev->rtvs[i] = NULL;
+         dev->fb_dirty = true;
+      }
+   }
+   if (dev->dsv && dev->dsv->res == r) {
+      dev->dsv = NULL;
+      dev->fb_dirty = true;
+   }
    for (unsigned st = 0; st < AURORA_STAGE_COUNT; ++st) {
       for (unsigned s = 0; s < AURORA_MAX_CBS; ++s) {
          if (dev->cb_res[st][s] == r) {
@@ -624,10 +645,47 @@ aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
                dev->pctx->set_constant_buffer(dev->pctx, aurora_stage_to_mesa(st), s, NULL);
          }
       }
+      for (unsigned s = 0; s < dev->max_srv_slot[st]; ++s) {
+         if (dev->srvs[st][s] && dev->srvs[st][s]->res == r) {
+            dev->srvs[st][s] = NULL;
+            dev->srv_dirty[st] = true;
+         }
+      }
+   }
+   for (unsigned i = 0; i < AURORA_MAX_UAVS; ++i) {
+      if (dev->om_uavs[i] && dev->om_uavs[i]->res == r) {
+         dev->om_uavs[i] = NULL;
+         dev->uav_dirty[AURORA_STAGE_PS] = true;
+      }
+      if (dev->cs_uavs[i] && dev->cs_uavs[i]->res == r) {
+         dev->cs_uavs[i] = NULL;
+         dev->uav_dirty[AURORA_STAGE_CS] = true;
+      }
    }
    pipe_resource_reference(&r->cb_gpu_buf, NULL);
    free(r->cb_cpu);
    r->cb_cpu = NULL;
+
+   /* For runtime-backed WDDM allocations (PRIMARY / SHARED / PRESENT), push
+    * any lazy unbinds to Gallium and wait+reap all submitted batches BEFORE
+    * releasing r->prsrc and calling DeallocateCb. Otherwise an unreaped batch
+    * or stale framebuffer/view reference keeps the borrowed BO mapped in the
+    * process GPU page table when VidMm unmaps the aperture frames, triggering
+    * KMD Rule-A revocation and poisoning subsequent submits in this process. */
+   if ((r->owns_km_resource || r->hKMAllocation != 0u) && dev->pctx) {
+      dev->fb_dirty = true;
+      aurora_sync_framebuffer(dev);
+      for (unsigned st = 0; st < AURORA_STAGE_COUNT; ++st) {
+         if (dev->srv_dirty[st] || dev->uav_dirty[st])
+            aurora_sync_stage_resources(dev, (enum aurora_stage)st);
+      }
+      if (dev->vb_dirty) {
+         dev->pctx->set_vertex_buffers(dev->pctx, dev->max_vb_slot, dev->vbs);
+         dev->vb_dirty = false;
+      }
+      agx_context_sync_all(dev->pctx);
+      dev->has_unflushed_work = false;
+   }
 
    /* Drop Gallium pipe_resource FIRST (unmaps GPU VA + evicts residency),
     * THEN deallocate the runtime allocation if we own it. */

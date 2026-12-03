@@ -69,17 +69,47 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
       return true;
    }
 
-   const size_t chunk =
+   const size_t min_chunk =
       hk_ioto_arena_chunk_size(size, AGX_IOTO_PROGRAM_ALIGNMENT);
-   if (chunk == 0)
+   if (min_chunk == 0)
       return false;
 
+   /* Grow geometrically (128 KiB -> 256 KiB -> ... -> 4 MiB) for large
+    * recordings: small command buffers keep a single 128 KiB chunk, while
+    * multi-million-draw indirect frames avoid 50% guard-page USC-window
+    * overhead (64 KiB guard per 128 KiB BO on Windows) and ~30x BO churn. */
+   size_t chunk = min_chunk;
+   if (arena->capacity >= HK_IOTO_ARENA_CHUNK_SIZE) {
+      size_t grown = (size_t)arena->capacity * 2u;
+      if (grown > HK_IOTO_ARENA_MAX_CHUNK_SIZE)
+         grown = HK_IOTO_ARENA_MAX_CHUNK_SIZE;
+      if (grown > chunk)
+         chunk = grown;
+   }
+
+   if (arena->chunk_bytes >= (32u * 1024u * 1024u))
+      hk_cmd_one_time_reclaim_budget(dev);
+
+   const enum agx_bo_flags bo_flags =
+      AGX_BO_EXEC | AGX_BO_LOW_VA |
+      (hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK : 0);
    struct agx_bo *bo =
-      agx_bo_create(&dev->dev, chunk, AGX_IOTO_PROGRAM_ALIGNMENT,
-                    AGX_BO_EXEC | AGX_BO_LOW_VA |
-                       (hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK
-                                                             : 0),
+      agx_bo_create(&dev->dev, chunk, AGX_IOTO_PROGRAM_ALIGNMENT, bo_flags,
                     "G17P Ioto program arena");
+   if (!bo) {
+      hk_cmd_pending_reap(dev);
+      bo = agx_bo_create(&dev->dev, chunk, AGX_IOTO_PROGRAM_ALIGNMENT, bo_flags,
+                         "G17P Ioto program arena");
+      while (!bo && hk_cmd_one_time_reclaim(dev, true)) {
+         bo = agx_bo_create(&dev->dev, chunk, AGX_IOTO_PROGRAM_ALIGNMENT,
+                            bo_flags, "G17P Ioto program arena");
+      }
+      if (!bo && chunk > min_chunk) {
+         chunk = min_chunk;
+         bo = agx_bo_create(&dev->dev, chunk, AGX_IOTO_PROGRAM_ALIGNMENT,
+                            bo_flags, "G17P Ioto program arena");
+      }
+   }
    if (!bo)
       return false;
 

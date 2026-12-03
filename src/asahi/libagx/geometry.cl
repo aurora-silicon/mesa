@@ -12,15 +12,56 @@
 #include "util/macros.h"
 #include "util/u_math.h"
 
-KERNEL(1)
+KERNEL(256)
 libagx_increment_ia(global uint32_t *ia_vertices,
                     global uint32_t *ia_primitives,
                     global uint32_t *vs_invocations, global uint32_t *c_prims,
                     global uint32_t *c_invs, constant uint32_t *draw,
-                    enum mesa_prim prim, unsigned verts_per_patch)
+                    enum mesa_prim prim, unsigned verts_per_patch,
+                    uint32_t stride_B, uint32_t draw_count)
 {
-   poly_increment_ia(ia_vertices, ia_primitives, vs_invocations, c_prims,
-                     c_invs, draw, prim, verts_per_patch);
+   uint tid = cl_global_id.x;
+   if (draw_count <= 1) {
+      if (tid == 0 && draw_count == 1) {
+         poly_increment_ia(ia_vertices, ia_primitives, vs_invocations, c_prims,
+                           c_invs, draw, prim, verts_per_patch);
+      }
+      return;
+   }
+
+   local uint scratch_v;
+   local uint scratch_p;
+   uint verts = 0;
+   uint prims = 0;
+   constant uint8_t *base = (constant uint8_t *)draw;
+
+   for (uint i = tid; i < draw_count; i += 256) {
+      constant uint32_t *d =
+         (constant uint32_t *)(base + (uint64_t)stride_B * i);
+      uint count = d[0];
+      uint inst = d[1];
+      verts += count * inst;
+      prims +=
+         poly_decomposed_prims_for_vertices_with_tess(prim, count,
+                                                      verts_per_patch) *
+         inst;
+   }
+
+   if (tid == 0) {
+      scratch_v = 0;
+      scratch_p = 0;
+   }
+   barrier(CLK_LOCAL_MEM_FENCE);
+   if (verts)
+      atomic_add(&scratch_v, verts);
+   if (prims)
+      atomic_add(&scratch_p, prims);
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   if (tid == 0) {
+      poly_increment_counters(ia_vertices, vs_invocations, NULL, scratch_v);
+      poly_increment_counters(ia_primitives, c_prims, c_invs, scratch_p);
+   }
 }
 
 static inline void

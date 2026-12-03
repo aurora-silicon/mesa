@@ -326,11 +326,211 @@ hk_submit_patch_alias_sites(struct hk_device *dev,
    u_rwlock_wrunlock(&dev->host_alias.patch_lock);
 }
 
+/* Cap aggregate in-flight Ioto arena memory across multi-frame ONE_TIME_SUBMIT
+ * rings once at least two huge recordings are queued on the GPU, preserving
+ * CPU/GPU overlap while keeping peak resident memory well below WDDM limits. */
+#define HK_ONE_TIME_RECLAIM_BUDGET_BYTES (1024ull * 1024ull * 1024ull)
+
+static inline void
+hk_cmd_one_time_reclaim_detach_locked(struct hk_device *dev,
+                                      struct hk_cmd_buffer *cmd)
+{
+   list_del(&cmd->one_time_reclaim.link);
+   if (dev->one_time_reclaim.count > 0)
+      dev->one_time_reclaim.count--;
+   if (dev->one_time_reclaim.total_bytes >= cmd->one_time_reclaim.chunk_bytes)
+      dev->one_time_reclaim.total_bytes -= cmd->one_time_reclaim.chunk_bytes;
+   else
+      dev->one_time_reclaim.total_bytes = 0;
+   cmd->one_time_reclaim.linked = false;
+   cmd->one_time_reclaim.queue = NULL;
+   cmd->one_time_reclaim.point = 0;
+   cmd->one_time_reclaim.chunk_bytes = 0;
+}
+
+void
+hk_cmd_one_time_reclaim_register(struct hk_device *dev,
+                                 struct hk_cmd_buffer *cmd,
+                                 struct hk_queue *queue, uint64_t point)
+{
+   /* Only reclaim large primary ONE_TIME_SUBMIT recordings (>= 32 MiB of Ioto
+    * arena) so tiny command buffers pay zero mutex overhead. */
+   if (!dev->one_time_reclaim.ready || !cmd->one_time_submit ||
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       cmd->ioto.chunk_bytes < (32u * 1024u * 1024u) ||
+       !queue || !queue->drm.syncobj || point == 0)
+      return;
+
+   simple_mtx_lock(&dev->one_time_reclaim.lock);
+   if (!cmd->one_time_reclaim.linked) {
+      cmd->one_time_reclaim.queue = queue;
+      cmd->one_time_reclaim.point = point;
+      cmd->one_time_reclaim.chunk_bytes = cmd->ioto.chunk_bytes;
+      list_addtail(&cmd->one_time_reclaim.link, &dev->one_time_reclaim.list);
+      dev->one_time_reclaim.count++;
+      dev->one_time_reclaim.total_bytes += cmd->one_time_reclaim.chunk_bytes;
+      cmd->one_time_reclaim.linked = true;
+   } else {
+      /* If somehow submitted twice, push the retirement point forward. */
+      if (cmd->one_time_reclaim.queue == queue &&
+          point > cmd->one_time_reclaim.point)
+         cmd->one_time_reclaim.point = point;
+   }
+   simple_mtx_unlock(&dev->one_time_reclaim.lock);
+}
+
+void
+hk_cmd_one_time_reclaim_unlink(struct hk_device *dev,
+                               struct hk_cmd_buffer *cmd)
+{
+   if (!dev->one_time_reclaim.ready)
+      return;
+
+   simple_mtx_lock(&dev->one_time_reclaim.lock);
+   if (cmd->one_time_reclaim.linked)
+      hk_cmd_one_time_reclaim_detach_locked(dev, cmd);
+   simple_mtx_unlock(&dev->one_time_reclaim.lock);
+}
+
+void
+hk_cmd_one_time_reclaim_unlink_queue(struct hk_device *dev,
+                                     struct hk_queue *queue)
+{
+   if (!dev->one_time_reclaim.ready || !queue)
+      return;
+
+   simple_mtx_lock(&dev->one_time_reclaim.lock);
+   list_for_each_entry_safe(struct hk_cmd_buffer, cmd,
+                            &dev->one_time_reclaim.list,
+                            one_time_reclaim.link) {
+      if (cmd->one_time_reclaim.queue != queue)
+         continue;
+      hk_cmd_one_time_reclaim_detach_locked(dev, cmd);
+   }
+   simple_mtx_unlock(&dev->one_time_reclaim.lock);
+}
+
+static unsigned
+hk_cmd_one_time_reclaim_drain(struct hk_device *dev)
+{
+   struct util_dynarray stolen = UTIL_DYNARRAY_INIT;
+   unsigned reaped = 0;
+
+   if (vk_device_is_lost_no_report(&dev->vk))
+      return 0;
+
+   simple_mtx_lock(&dev->one_time_reclaim.lock);
+   list_for_each_entry_safe(struct hk_cmd_buffer, cmd,
+                            &dev->one_time_reclaim.list,
+                            one_time_reclaim.link) {
+      uint64_t reached = 0;
+      if (dev->vk.sync->query(dev->vk.sync,
+                              &cmd->one_time_reclaim.queue->drm.syncobj,
+                              &reached, 1, 0) ||
+          reached < cmd->one_time_reclaim.point)
+         continue;
+
+      hk_cmd_one_time_reclaim_detach_locked(dev, cmd);
+
+      util_dynarray_foreach(&cmd->large_bos, struct agx_bo *, bo)
+         util_dynarray_append(&stolen, *bo);
+      util_dynarray_clear(&cmd->large_bos);
+      memset(cmd->recent_retained_bos, 0, sizeof(cmd->recent_retained_bos));
+      if (cmd->retained_set_count) {
+         memset(cmd->retained_set, 0,
+                cmd->retained_set_capacity * sizeof(*cmd->retained_set));
+         cmd->retained_set_count = 0;
+      }
+      cmd->ioto.bo = NULL;
+      cmd->ioto.map = NULL;
+      cmd->ioto.cursor = 0;
+      cmd->ioto.capacity = 0;
+      cmd->ioto.chunk_bytes = 0;
+      reaped++;
+   }
+   simple_mtx_unlock(&dev->one_time_reclaim.lock);
+
+   util_dynarray_foreach(&stolen, struct agx_bo *, bo)
+      agx_bo_unreference(&dev->dev, *bo);
+   util_dynarray_fini(&stolen);
+   return reaped;
+}
+
+bool
+hk_cmd_one_time_reclaim(struct hk_device *dev, bool wait_oldest)
+{
+   if (!dev->one_time_reclaim.ready || vk_device_is_lost_no_report(&dev->vk))
+      return false;
+
+   unsigned reaped = hk_cmd_one_time_reclaim_drain(dev);
+   if (!reaped && wait_oldest) {
+      uint32_t syncobj = 0;
+      uint64_t point = 0;
+      simple_mtx_lock(&dev->one_time_reclaim.lock);
+      if (!list_is_empty(&dev->one_time_reclaim.list)) {
+         struct hk_cmd_buffer *oldest = list_first_entry(
+            &dev->one_time_reclaim.list, struct hk_cmd_buffer,
+            one_time_reclaim.link);
+         syncobj = oldest->one_time_reclaim.queue->drm.syncobj;
+         point = oldest->one_time_reclaim.point;
+      }
+      simple_mtx_unlock(&dev->one_time_reclaim.lock);
+
+      if (syncobj && point) {
+         (void)dev->vk.sync->timeline_wait(
+            dev->vk.sync, &syncobj, &point, 1,
+            os_time_get_absolute_timeout(10ull * 1000000000ull),
+            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+         reaped = hk_cmd_one_time_reclaim_drain(dev);
+      }
+   }
+
+   if (reaped && wait_oldest)
+      agx_bo_cache_evict_all(&dev->dev);
+   return reaped > 0;
+}
+
+void
+hk_cmd_one_time_reclaim_budget(struct hk_device *dev)
+{
+   if (!dev->one_time_reclaim.ready || vk_device_is_lost_no_report(&dev->vk))
+      return;
+
+   hk_cmd_one_time_reclaim_drain(dev);
+
+   for (;;) {
+      uint32_t syncobj = 0;
+      uint64_t point = 0;
+      simple_mtx_lock(&dev->one_time_reclaim.lock);
+      if (dev->one_time_reclaim.count >= 2 &&
+          dev->one_time_reclaim.total_bytes > HK_ONE_TIME_RECLAIM_BUDGET_BYTES &&
+          !list_is_empty(&dev->one_time_reclaim.list)) {
+         struct hk_cmd_buffer *oldest = list_first_entry(
+            &dev->one_time_reclaim.list, struct hk_cmd_buffer,
+            one_time_reclaim.link);
+         syncobj = oldest->one_time_reclaim.queue->drm.syncobj;
+         point = oldest->one_time_reclaim.point;
+      }
+      simple_mtx_unlock(&dev->one_time_reclaim.lock);
+
+      if (!syncobj || !point)
+         break;
+
+      (void)dev->vk.sync->timeline_wait(
+         dev->vk.sync, &syncobj, &point, 1,
+         os_time_get_absolute_timeout(10ull * 1000000000ull),
+         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+      if (!hk_cmd_one_time_reclaim_drain(dev))
+         break;
+   }
+}
+
 static void
 hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
 {
    struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
    struct hk_device *dev = hk_cmd_pool_device(pool);
+   hk_cmd_one_time_reclaim_unlink(dev, cmd);
    hk_cmd_buffer_reset_alias_sites(cmd);
    hk_cmd_pending_reap(dev);
 
@@ -471,6 +671,7 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    cmd->geom_index_count = 0;
    cmd->geom_instance_count = 0;
    cmd->uses_heap = false;
+   cmd->one_time_submit = false;
    cmd->primary_private.depth = 0;
    cmd->primary_private.unproven = false;
    hk_sync_reset(cmd);
@@ -593,6 +794,9 @@ hk_pool_alloc_from_slow(struct hk_cmd_buffer *cmd,
                                   : 0;
       struct agx_bo *bo =
          agx_bo_create(&dev->dev, size, 0, flags, "Large pool allocation");
+      while (unlikely(bo == NULL) && hk_cmd_one_time_reclaim(dev, true)) {
+         bo = agx_bo_create(&dev->dev, size, 0, flags, "Large pool allocation");
+      }
 
       if (unlikely(bo == NULL)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -891,7 +1095,11 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
     * only repeat the teardown and the full state memset. */
    if (!cmd->g17p_pristine)
       hk_reset_cmd_buffer(&cmd->vk, 0);
+   else
+      hk_cmd_one_time_reclaim_unlink(hk_cmd_buffer_device(cmd), cmd);
    cmd->g17p_pristine = false;
+   cmd->one_time_submit =
+      (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0;
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
 
    if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&

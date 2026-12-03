@@ -1567,8 +1567,24 @@ agx_open_device(void *memctx, struct agx_device *dev)
    dev->main_heap_size = user_size;
 
    simple_mtx_init(&dev->vma_lock, mtx_plain);
-   util_vma_heap_init(&dev->main_heap, user_start, user_size);
-   util_vma_heap_init(&dev->usc_heap, dev->shader_base, shader_size);
+   uint64_t local_main_start = user_start;
+   uint64_t local_main_size = user_size;
+   uint64_t local_usc_start = dev->shader_base;
+   uint64_t local_usc_size = shader_size;
+#ifdef _WIN32
+   /* Keep standalone D3DKMT devices (vulkan_asahi.dll) in the upper 3/4 of
+    * the process GPU VA windows, disjoint from AuroraD3D11's lower 1/4 in
+    * agx_bridge_vma.c so Win32 WSI DXGI and Vulkan coexist in one TTBR0. */
+   if (dev->is_d3dkmt && user_size >= (UINT64_C(4) << 30) &&
+       shader_size >= (UINT64_C(2) << 30)) {
+      local_main_start = user_start + user_size / 4;
+      local_main_size = user_size - user_size / 4;
+      local_usc_start = dev->shader_base + shader_size / 4;
+      local_usc_size = shader_size - shader_size / 4;
+   }
+#endif
+   util_vma_heap_init(&dev->main_heap, local_main_start, local_main_size);
+   util_vma_heap_init(&dev->usc_heap, local_usc_start, local_usc_size);
    initialized |= AGX_INIT_HEAPS;
    if (agx_chip_native_agx3(dev->chip) &&
        !agx_g17p_vdm_alias_heap_init(&dev->g17p_vdm_alias_heap)) {
@@ -1589,9 +1605,9 @@ agx_open_device(void *memctx, struct agx_device *dev)
    }
 
    if (!agx_va_reserve_runtime_graph_hole(
-          dev->chip, &dev->main_heap, user_start, user_size,
-          dev->sparse_ro_offset, &dev->usc_heap, dev->shader_base,
-          shader_size)) {
+          dev->chip, &dev->main_heap, local_main_start, local_main_size,
+          dev->sparse_ro_offset, &dev->usc_heap, local_usc_start,
+          local_usc_size)) {
       fprintf(stderr, "Failed to reserve firmware runtime-graph GPU VA\n");
       goto fail;
    }
@@ -1603,7 +1619,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
     * Reserve after all fixed firmware/alias holes; virtio owns its VA. */
    if (!dev->is_virtio) {
       dev->replay_heap_initialized = agx_capture_replay_heap_init(
-         &dev->main_heap, &dev->replay_heap, user_size);
+         &dev->main_heap, &dev->replay_heap, local_main_size);
       if (!dev->replay_heap_initialized) {
          fprintf(stderr, "Failed to reserve capture/replay GPU VA\n");
          goto fail;
@@ -1757,7 +1773,8 @@ agx_open_device(void *memctx, struct agx_device *dev)
       const size_t usc_base_size = AIL_PAGESIZE;
 
       simple_mtx_lock(&dev->vma_lock);
-      bool reserved = util_vma_heap_alloc_addr(&dev->usc_heap, dev->shader_base,
+      bool reserved = (local_usc_start > dev->shader_base) ||
+                      util_vma_heap_alloc_addr(&dev->usc_heap, dev->shader_base,
                                                usc_base_size + dev->guard_size);
       simple_mtx_unlock(&dev->vma_lock);
 
@@ -1842,6 +1859,15 @@ agx_close_device(struct agx_device *dev)
    agx_bo_unreference(dev, dev->scratch_bo);
    u_printf_destroy(&dev->printf);
    agx_bo_cache_evict_all(dev);
+#ifdef _WIN32
+   if (dev->ops.simple_ioctl == agx_device_d3dkmt_ops.simple_ioctl) {
+      for (uint32_t h = 1; h <= dev->max_handle; ++h) {
+         struct agx_bo *bo = agx_lookup_bo(dev, h);
+         if (bo && bo->size != 0)
+            agx_bo_free(dev, bo);
+      }
+   }
+#endif
    util_sparse_array_finish(&dev->bo_map);
    agxdecode_destroy_context(dev->agxdecode);
 

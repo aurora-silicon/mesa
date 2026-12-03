@@ -1783,6 +1783,12 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
     * changes queue or synchronization state, so that a failed allocation
     * leaves nothing to roll back. On Windows only with
     * HK_WIN32_COMPLETION_TRACKING (hk_cmd_pool.h), default off. */
+   for (unsigned i = 0; i < original->command_buffer_count; ++i) {
+      hk_cmd_one_time_reclaim_unlink(
+         dev, (struct hk_cmd_buffer *)original->command_buffers[i]);
+   }
+   hk_cmd_one_time_reclaim(dev, false);
+
    struct hk_cmd_pending *pending = NULL;
    const bool pin_recordings = agx_chip_g17_m5(dev->dev.chip);
 #ifdef _WIN32
@@ -2499,6 +2505,18 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       hk_v6_log_lost(dev, "primary write/command identity mismatch");
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
       return vk_device_set_lost(&dev->vk, "Primary write/command identity mismatch");
+   }
+   /* Register large ONE_TIME_SUBMIT primary command buffers BEFORE handing the
+    * work to the kernel: queue->drm.timeline_value is a future unsignalled
+    * point, and once submitted the GPU may finish and the app may reset or
+    * destroy original->command_buffers[i] before this callback returns. */
+   if (queue->drm.timeline_value > 0) {
+      for (unsigned i = 0; i < original->command_buffer_count; ++i) {
+         struct hk_cmd_buffer *cmdbuf =
+            (struct hk_cmd_buffer *)original->command_buffers[i];
+         hk_cmd_one_time_reclaim_register(dev, cmdbuf, queue,
+                                          queue->drm.timeline_value);
+      }
    }
    VkResult result;
    if (command_count <= max_commands_per_submit(dev)) {
@@ -3467,6 +3485,7 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    /* Stop/join the submit worker before releasing anything it can use. */
    vk_queue_finish(&queue->vk);
    hk_cmd_pending_finish_queue(dev, queue);
+   hk_cmd_one_time_reclaim_unlink_queue(dev, queue);
 #ifdef _WIN32
    if (queue->pack_ring.bo) {
       if (queue->pack_ring.count > 0 && !queue->pack_ring.poisoned &&

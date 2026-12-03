@@ -6205,7 +6205,7 @@ agx3_translate_local_atomic(const agx_instr *I, uint8_t slot,
        (base.value & 3) == 0 && !base.cache && !base.discard && !base.kill) {
       d->address_kind = AGX3_ATOMIC_INDEX_IMMEDIATE;
       d->address = base.value;
-   } else if (agx3_src_is_register(base) && base.value <= 191 &&
+   } else if (agx3_src_is_register(base) && base.value <= 255 &&
               !(base.cache && base.discard)) {
       d->address_kind = AGX3_ATOMIC_INDEX_REGISTER;
       d->address = base.value;

@@ -293,14 +293,24 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
       a->main_size = main_size;
       a->usc_start = usc_start;
       a->usc_size = usc_size;
-      util_vma_heap_init(&a->main_heap, main_start, main_size);
-      util_vma_heap_init(&a->usc_heap, usc_start, usc_size);
+      /* Partition the shared process TTBR0 disjointly from standalone
+       * vulkan_asahi.dll: AuroraD3D11 (runtime bridge) owns the lower quarter
+       * of main_heap (32 GiB on M5) and usc_heap (1 GiB), while vulkan_asahi
+       * owns the upper three quarters (96 GiB / 3 GiB). */
+      uint64_t part_main_size = main_size;
+      uint64_t part_usc_size = usc_size;
+      if (main_size >= (UINT64_C(4) << 30) && usc_size >= (UINT64_C(2) << 30)) {
+         part_main_size = main_size / 4;
+         part_usc_size = usc_size / 4;
+      }
+      util_vma_heap_init(&a->main_heap, main_start, part_main_size);
+      util_vma_heap_init(&a->usc_heap, usc_start, part_usc_size);
       bool layout_ok = agx_va_reserve_runtime_graph_hole(
-         dev->chip, &a->main_heap, main_start, main_size, dev->sparse_ro_offset,
-         &a->usc_heap, usc_start, usc_size);
+         dev->chip, &a->main_heap, main_start, part_main_size, dev->sparse_ro_offset,
+         &a->usc_heap, usc_start, part_usc_size);
       if (layout_ok && (agx_chip_native_agx3(dev->chip) || agx_chip_g17_m5(dev->chip))) {
          a->replay_initialized = agx_capture_replay_heap_init(
-            &a->main_heap, &a->replay_heap, main_size);
+            &a->main_heap, &a->replay_heap, part_main_size);
          layout_ok = a->replay_initialized;
       }
       /* Stage-helper page is an invariant fixed alias, not a dynamic claim.
@@ -523,6 +533,17 @@ agx_bridge_vma_free(struct agx_device *dev, uint64_t addr, uint64_t size_B,
    ReleaseSRWLockExclusive(&a->lock);
 }
 
+struct agx_standalone_boot_rec {
+   bool in_use;
+   struct agx_device *dev;
+   uint64_t vm_key;
+   uint64_t addr;
+   uint64_t size;
+};
+#define AGX_STANDALONE_BOOT_MAX 32u
+static SRWLOCK g_standalone_boot_lock = SRWLOCK_INIT;
+static struct agx_standalone_boot_rec g_standalone_boot[AGX_STANDALONE_BOOT_MAX];
+
 int
 agx_bridge_vma_bootstrap_bind(struct agx_device *dev, struct agx_bo *bo,
                               uint64_t addr, uint64_t size_B,
@@ -530,8 +551,36 @@ agx_bridge_vma_bootstrap_bind(struct agx_device *dev, struct agx_bo *bo,
                               const char *label)
 {
    struct agx_bridge_arena *a = arena_of(dev);
-   if (a == NULL)
+   if (a == NULL) {
+      uint64_t vm_key = agx_d3dkmt_device_vm_key(dev);
+      if (vm_key != 0) {
+         bool need_bind = agx_d3dkmt_proc_bootstrap_acquire(
+            vm_key, addr, size_B, bind_flags);
+         if (need_bind) {
+            int ret = agx_bo_bind(dev, bo, addr, size_B, bo_offset, bind_flags);
+            if (ret != 0) {
+               agx_d3dkmt_proc_bootstrap_release(vm_key, addr, size_B);
+               return ret;
+            }
+         }
+         AcquireSRWLockExclusive(&g_standalone_boot_lock);
+         for (unsigned i = 0; i < AGX_STANDALONE_BOOT_MAX; ++i) {
+            if (!g_standalone_boot[i].in_use) {
+               g_standalone_boot[i] = (struct agx_standalone_boot_rec){
+                  .in_use = true,
+                  .dev = dev,
+                  .vm_key = vm_key,
+                  .addr = addr,
+                  .size = size_B,
+               };
+               break;
+            }
+         }
+         ReleaseSRWLockExclusive(&g_standalone_boot_lock);
+         return 0;
+      }
       return agx_bo_bind(dev, bo, addr, size_B, bo_offset, bind_flags);
+   }
 
    const void *rt = agx_d3dkmt_bridge_rtdevice(
       (const struct agx_d3dkmt_winsys *)dev->hdev);
@@ -613,8 +662,13 @@ agx_bridge_vma_bootstrap_bind(struct agx_device *dev, struct agx_bo *bo,
       return 0;
    }
 
-   int ret = bootstrap_bind_unlocked(a, dev, bo, addr, size_B, bo_offset, bind_flags);
+   bool need_proc_bind = agx_d3dkmt_proc_bootstrap_acquire(
+      a->vm_key, addr, size_B, bind_flags);
+   int ret = need_proc_bind
+      ? bootstrap_bind_unlocked(a, dev, bo, addr, size_B, bo_offset, bind_flags)
+      : 0;
    if (ret != 0) {
+      agx_d3dkmt_proc_bootstrap_release(a->vm_key, addr, size_B);
       InterlockedExchange(&a->poisoned, 1);
       struct agx_bridge_bootstrap_claimant unused;
       (void)agx_bridge_bootstrap_release(&a->bootstrap, dev, addr, size_B,
@@ -641,8 +695,26 @@ void
 agx_bridge_vma_bootstrap_unbind_all(struct agx_device *dev)
 {
    struct agx_bridge_arena *a = arena_of(dev);
-   if (a == NULL)
+   if (a == NULL) {
+      for (;;) {
+         struct agx_standalone_boot_rec rec = {0};
+         AcquireSRWLockExclusive(&g_standalone_boot_lock);
+         for (unsigned i = 0; i < AGX_STANDALONE_BOOT_MAX; ++i) {
+            if (g_standalone_boot[i].in_use && g_standalone_boot[i].dev == dev) {
+               rec = g_standalone_boot[i];
+               g_standalone_boot[i].in_use = false;
+               break;
+            }
+         }
+         ReleaseSRWLockExclusive(&g_standalone_boot_lock);
+         if (!rec.in_use)
+            break;
+         if (agx_d3dkmt_proc_bootstrap_release(rec.vm_key, rec.addr, rec.size))
+            (void)agx_bo_bind(dev, NULL, rec.addr, rec.size, 0,
+                              DRM_ASAHI_BIND_UNBIND);
+      }
       return;
+   }
 
    if (!bootstrap_begin(a))
       return;
@@ -674,9 +746,12 @@ agx_bridge_vma_bootstrap_unbind_all(struct agx_device *dev)
             (unsigned long long)size, (void *)dev);
          break;
       case AGX_BRIDGE_BOOTSTRAP_RELEASE_LAST: {
-         int ret = bootstrap_bind_unlocked(a, dev, NULL, addr, size, 0,
-                               DRM_ASAHI_BIND_UNBIND);
-         if (ret != 0) InterlockedExchange(&a->poisoned, 1);
+         int ret = 0;
+         if (agx_d3dkmt_proc_bootstrap_release(a->vm_key, addr, size)) {
+            ret = bootstrap_bind_unlocked(a, dev, NULL, addr, size, 0,
+                                          DRM_ASAHI_BIND_UNBIND);
+            if (ret != 0) InterlockedExchange(&a->poisoned, 1);
+         }
          agx_bridge_valog(
             "BOOTSTRAP UNBIND vm=0x%016llx addr=0x%llx size=0x%llx dev=%p "
             "ret=%d errno=%d",

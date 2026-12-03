@@ -598,6 +598,15 @@ agx_d3dkmt_sync_current(const struct agx_d3dkmt_sync *s)
 }
 
 uint64_t
+agx_d3dkmt_sync_completed(const struct agx_d3dkmt_sync *s)
+{
+   if (s->cpu_va != NULL)
+      return *s->cpu_va;
+
+   return s->last_request;
+}
+
+uint64_t
 agx_d3dkmt_binary_signal_value(const struct agx_d3dkmt_sync *s, bool *skip)
 {
    uint64_t target = s->base + 1;

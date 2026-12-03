@@ -7882,7 +7882,11 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
        * library that never meets a multisampled draw does not pay for them.
        * Refuse a shape no sample count can export now, as before. */
       if (nir->info.fs.uses_sample_shading) {
+#ifdef _WIN32
+         const unsigned max_samples = 4;
+#else
          const unsigned max_samples = agx_chip_g17_m5(dev->dev.chip) ? 8 : 4;
+#endif
          for (unsigned samples = 2; samples <= max_samples; samples *= 2) {
             key->fs.g17p_samples = samples;
             if (agx_chip_g17_m5(dev->dev.chip))

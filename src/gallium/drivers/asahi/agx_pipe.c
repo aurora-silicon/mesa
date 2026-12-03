@@ -3461,4 +3461,12 @@ agx_resource_has_active_writer(struct pipe_context *pctx,
    }
    return false;
 }
+
+void
+agx_context_sync_all(struct pipe_context *pctx)
+{
+   if (!pctx)
+      return;
+   agx_sync_all(agx_context(pctx), "d3d11 resource destroy");
+}
 #endif

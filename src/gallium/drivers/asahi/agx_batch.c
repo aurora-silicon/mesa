@@ -2157,7 +2157,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
     * does G17G where it runs on that runtime (agx_m5_render_resources); only
     * on the M5 runtime of older kernels does it take one dispatch per
     * submission. */
-   const bool m5_compute_commands = agx_m5_render_resources(dev) && compute;
+   const bool m5_compute_commands =
+      agx_m5_render_resources(dev) && compute &&
+      dev->params.max_commands_per_submission >= 2;
    const bool m5_split_prepass =
       (dev->chip == AGX_CHIP_G17G || dev->chip == AGX_CHIP_G18G) && compute &&
       !m5_compute_commands;
@@ -2166,6 +2168,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       : render           ? cdm_dispatch_count
       : cdm_dispatch_count ? cdm_dispatch_count - 1
                                   : 0;
+   bool split_in_syncs_consumed = false;
 
    /* Compute commands in this submission, which the render waits on. */
    unsigned compute_commands = 0;
@@ -2303,6 +2306,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                                         error, 0, 0);
                return;
             }
+            split_in_syncs_consumed = true;
             in_sync_count = 0;
          }
          for (unsigned i = 0; i < m5_split_count; ++i) {
@@ -2330,13 +2334,18 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                one.flags |= DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE;
 
             util_dynarray_clear(&cmdbuf);
+            if (!g18g) {
+               ASSERTED bool encoded =
+                  agx_append_m5_compute_resources(dev, batch, &cmdbuf);
+               assert(encoded);
+            }
             agx_append_split_compute(&cmdbuf, header, one, g18g,
                                       &cdm_dispatch[i].resources);
 
             struct drm_asahi_submit prepass = {
                .flags = 0,
                .queue_id = ctx->queue_id,
-               .in_sync_count = i == 0 ? in_sync_count : 0,
+               .in_sync_count = split_in_syncs_consumed ? 0 : in_sync_count,
                .out_sync_count = 0,
                .syncs = (uint64_t)(uintptr_t)(syncs),
                .cmdbuf = (uint64_t)(uintptr_t)(cmdbuf.data),
@@ -2359,12 +2368,13 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                                         prepass_errno, 0, 0);
                return;
             }
+            split_in_syncs_consumed = true;
+            in_sync_count = 0;
          }
          /* The tail below is a submission of its own: it waits for nothing
-          * (every earlier dispatch has retired) and owns the output syncs.
+          * once earlier dispatches consumed in_syncs and owns the output syncs.
           * With no render it carries the final dispatch. */
          util_dynarray_clear(&cmdbuf);
-         in_sync_count = 0;
 
          if (!render && cdm_dispatch_count) {
             const unsigned last = cdm_dispatch_count - 1;
@@ -2391,6 +2401,11 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             /* An all-empty batch still submits below: its normal kernel
              * output publication preserves binary and timeline ordering. */
             if (!empty) {
+               if (!g18g) {
+                  ASSERTED bool encoded =
+                     agx_append_m5_compute_resources(dev, batch, &cmdbuf);
+                  assert(encoded);
+               }
                agx_append_split_compute(&cmdbuf, header, one, g18g,
                                          &cdm_dispatch[last].resources);
             }
@@ -2487,7 +2502,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       .queue_id = ctx->queue_id,
       .in_sync_count = in_sync_count,
       .out_sync_count = out_sync_count,
-      .syncs = (uint64_t)(uintptr_t)(m5_split_prepass ? out_syncs : syncs),
+      .syncs = (uint64_t)(uintptr_t)(split_in_syncs_consumed ? out_syncs : syncs),
       .cmdbuf = (uint64_t)(uintptr_t)(cmdbuf.data),
       .cmdbuf_size = cmdbuf.size,
    };

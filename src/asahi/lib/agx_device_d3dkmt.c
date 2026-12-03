@@ -55,12 +55,37 @@
  * reference, so a FreeGpuVirtualAddress failure cannot turn into an ABA hole.
  */
 struct agx_d3dkmt_va_lease {
+   uint32_t in_use;
    struct agx_kmt_luid luid;
    struct agx_d3dkmt_va_range ranges[AGX_D3DKMT_MAX_VA_LEASE_RANGES];
    uint32_t range_count;
    uint32_t reserved_mask;
    uint32_t references;
-   struct agx_d3dkmt_va_lease *next;
+};
+
+#define AGX_D3DKMT_PROC_VA_MAX 8u
+#define AGX_D3DKMT_PROC_BOOT_MAX 16u
+#define AGX_D3DKMT_PROC_SHARED_MAGIC 0x41475856u /* 'AGXV' */
+#define AGX_D3DKMT_PROC_SHARED_VERSION 1u
+
+struct agx_d3dkmt_proc_boot_entry {
+   uint32_t in_use;
+   uint32_t bind_flags;
+   uint64_t vm_key;
+   uint64_t addr;
+   uint64_t size;
+   uint32_t refs;
+};
+
+/* Process-shared flat POD table mapped via Local\AuroraAgxProcVa_<PID> so
+ * independent Mesa DLLs in the same process (e.g. vulkan_asahi.dll and
+ * AuroraD3D11.dll under Win32 WSI DXGI) share one WDDM VA reservation lease
+ * and fixed bootstrap mapping refcount without cross-DLL function pointers. */
+struct agx_d3dkmt_proc_shared {
+   uint32_t magic;
+   uint32_t version;
+   struct agx_d3dkmt_va_lease leases[AGX_D3DKMT_PROC_VA_MAX];
+   struct agx_d3dkmt_proc_boot_entry boot[AGX_D3DKMT_PROC_BOOT_MAX];
 };
 
 struct agx_d3dkmt_device_lease {
@@ -70,10 +95,77 @@ struct agx_d3dkmt_device_lease {
    struct agx_d3dkmt_device_lease *next;
 };
 
-static SRWLOCK agx_d3dkmt_va_lease_lock = SRWLOCK_INIT;
-static struct agx_d3dkmt_va_lease *agx_d3dkmt_va_leases;
+static SRWLOCK agx_d3dkmt_proc_init_lock = SRWLOCK_INIT;
+static HANDLE agx_d3dkmt_proc_mutex;
+static HANDLE agx_d3dkmt_proc_mapping;
+static struct agx_d3dkmt_proc_shared *agx_d3dkmt_proc_table;
+static struct agx_d3dkmt_proc_shared agx_d3dkmt_proc_fallback;
+static SRWLOCK agx_d3dkmt_proc_fallback_lock = SRWLOCK_INIT;
 static SRWLOCK agx_d3dkmt_device_lease_lock = SRWLOCK_INIT;
 static struct agx_d3dkmt_device_lease *agx_d3dkmt_device_leases;
+
+static struct agx_d3dkmt_proc_shared *
+d3dkmt_proc_lock(bool *used_mutex)
+{
+   if (agx_d3dkmt_proc_table == NULL) {
+      AcquireSRWLockExclusive(&agx_d3dkmt_proc_init_lock);
+      if (agx_d3dkmt_proc_table == NULL) {
+         DWORD pid = GetCurrentProcessId();
+         wchar_t mname[96], sname[96];
+         _snwprintf(mname, ARRAY_SIZE(mname), L"Local\\AuroraAgxProcLock_%lu",
+                    (unsigned long)pid);
+         _snwprintf(sname, ARRAY_SIZE(sname), L"Local\\AuroraAgxProcVa_%lu",
+                    (unsigned long)pid);
+         mname[ARRAY_SIZE(mname) - 1] = L'\0';
+         sname[ARRAY_SIZE(sname) - 1] = L'\0';
+         HANDLE mtx = CreateMutexW(NULL, FALSE, mname);
+         HANDLE map = mtx ? CreateFileMappingW(
+            INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
+            (DWORD)sizeof(struct agx_d3dkmt_proc_shared), sname) : NULL;
+         void *view = map ? MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0,
+                                          sizeof(struct agx_d3dkmt_proc_shared))
+                          : NULL;
+         if (mtx && map && view) {
+            WaitForSingleObject(mtx, INFINITE);
+            struct agx_d3dkmt_proc_shared *s =
+               (struct agx_d3dkmt_proc_shared *)view;
+            if (s->magic != AGX_D3DKMT_PROC_SHARED_MAGIC ||
+                s->version != AGX_D3DKMT_PROC_SHARED_VERSION) {
+               memset(s, 0, sizeof(*s));
+               s->magic = AGX_D3DKMT_PROC_SHARED_MAGIC;
+               s->version = AGX_D3DKMT_PROC_SHARED_VERSION;
+            }
+            ReleaseMutex(mtx);
+            agx_d3dkmt_proc_mutex = mtx;
+            agx_d3dkmt_proc_mapping = map;
+            agx_d3dkmt_proc_table = s;
+         } else {
+            if (view) UnmapViewOfFile(view);
+            if (map) CloseHandle(map);
+            if (mtx) CloseHandle(mtx);
+            agx_d3dkmt_proc_table = &agx_d3dkmt_proc_fallback;
+         }
+      }
+      ReleaseSRWLockExclusive(&agx_d3dkmt_proc_init_lock);
+   }
+   if (agx_d3dkmt_proc_mutex != NULL) {
+      WaitForSingleObject(agx_d3dkmt_proc_mutex, INFINITE);
+      *used_mutex = true;
+   } else {
+      AcquireSRWLockExclusive(&agx_d3dkmt_proc_fallback_lock);
+      *used_mutex = false;
+   }
+   return agx_d3dkmt_proc_table;
+}
+
+static void
+d3dkmt_proc_unlock(bool used_mutex)
+{
+   if (used_mutex)
+      ReleaseMutex(agx_d3dkmt_proc_mutex);
+   else
+      ReleaseSRWLockExclusive(&agx_d3dkmt_proc_fallback_lock);
+}
 
 /* The mirrored constants in agx_d3dkmt_core.h must equal the real ones. This
  * is the tripwire that keeps the Mesa-free core honest. */
@@ -96,6 +188,9 @@ static_assert(AGX_D3DKMT_SUPPORTED_FEATURES == DRM_ASAHI_FEATURE_SOFT_FAULTS,
               "features the D3DKMT winsys carries");
 static_assert(AGX_D3DKMT_G17_FEATURE_VM_STATUS == DRM_ASAHI_FEATURE_VM_STATUS,
               "G17 VM_STATUS feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES ==
+                 DRM_ASAHI_FEATURE_RENDER_RESOURCES,
+              "G17 RENDER_RESOURCES feature bit");
 static_assert(AGX_D3DKMT_G17_FEATURE_COMPUTE_MATRIX ==
                  DRM_ASAHI_FEATURE_COMPUTE_MATRIX,
               "G17 COMPUTE_MATRIX feature bit");
@@ -427,7 +522,8 @@ d3dkmt_destroy_record(struct agx_d3dkmt_winsys *ws,
 
    /* The outer D3D runtime owns same-process imports. This winsys owns only
     * the BO wrapper and GPUVA binding, so every unwind/free path must stop
-    * before DestroyAllocation2. */
+    * before DestroyAllocation2 (and must not Evict allocations whose residency
+    * and teardown are managed by d3d11/DXGI). */
    if (record->borrowed)
       return;
 
@@ -1614,7 +1710,7 @@ d3dkmt_bo_sync_for_device(struct agx_device *dev, struct agx_bo *bo,
     * instead of paying a dxgkrnl/VidMm D3DKMTInvalidateCache kernel transition
     * on every pool upload. Explicit WRITEBACK BOs keep D3DKMTInvalidateCache. */
    if ((bo->flags & AGX_BO_WRITEBACK) == 0) {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64ec__) || defined(_M_ARM64EC)
       __asm__ volatile("dsb sy" ::: "memory");
 #else
       MemoryBarrier();
@@ -2516,29 +2612,34 @@ d3dkmt_acquire_va_lease(struct agx_d3dkmt_winsys *ws,
                         const struct agx_d3dkmt_va_range *ranges,
                         uint32_t count)
 {
-   struct agx_d3dkmt_va_lease **link;
-   struct agx_d3dkmt_va_lease *lease;
+   struct agx_d3dkmt_va_lease *lease = NULL;
    uint32_t acquired_mask = 0;
    int saved_errno = 0;
+   bool used_mutex = false;
 
    if (count == 0 || count > ARRAY_SIZE(ws->va)) {
       errno = EINVAL;
       return -1;
    }
 
-   AcquireSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
-   for (link = &agx_d3dkmt_va_leases; *link != NULL;
-        link = &(*link)->next) {
-      if (d3dkmt_luid_equal((*link)->luid, ws->luid))
-         break;
+   struct agx_d3dkmt_proc_shared *tbl = d3dkmt_proc_lock(&used_mutex);
+   int free_idx = -1;
+   for (uint32_t i = 0; i < AGX_D3DKMT_PROC_VA_MAX; ++i) {
+      if (tbl->leases[i].in_use) {
+         if (d3dkmt_luid_equal(tbl->leases[i].luid, ws->luid)) {
+            lease = &tbl->leases[i];
+            break;
+         }
+      } else if (free_idx < 0) {
+         free_idx = (int)i;
+      }
    }
 
-   lease = *link;
    if (lease != NULL) {
       if (!d3dkmt_ranges_equal(lease, ranges, count) ||
           lease->references != 0) {
          if (!d3dkmt_ranges_equal(lease, ranges, count)) {
-            ReleaseSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
+            d3dkmt_proc_unlock(used_mutex);
             errno = EINVAL;
             return -1;
          }
@@ -2546,21 +2647,21 @@ d3dkmt_acquire_va_lease(struct agx_d3dkmt_winsys *ws,
          lease->references++;
          memcpy(ws->va, ranges, count * sizeof(ranges[0]));
          ws->va_count = count;
-         ReleaseSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
+         d3dkmt_proc_unlock(used_mutex);
          return 0;
       }
    } else {
-      lease = calloc(1, sizeof(*lease));
-      if (lease == NULL) {
-         ReleaseSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
+      if (free_idx < 0) {
+         d3dkmt_proc_unlock(used_mutex);
          errno = ENOMEM;
          return -1;
       }
+      lease = &tbl->leases[free_idx];
+      memset(lease, 0, sizeof(*lease));
+      lease->in_use = 1u;
       lease->luid = ws->luid;
       lease->range_count = count;
       memcpy(lease->ranges, ranges, count * sizeof(ranges[0]));
-      lease->next = agx_d3dkmt_va_leases;
-      agx_d3dkmt_va_leases = lease;
    }
 
    /* references==0 means a prior final release either completed or retained
@@ -2580,7 +2681,7 @@ d3dkmt_acquire_va_lease(struct agx_d3dkmt_winsys *ws,
    lease->references = 1;
    memcpy(ws->va, ranges, count * sizeof(ranges[0]));
    ws->va_count = count;
-   ReleaseSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
+   d3dkmt_proc_unlock(used_mutex);
    return 0;
 
 rollback:
@@ -2590,17 +2691,9 @@ rollback:
           d3dkmt_free_va_range(ws, &ranges[i]) == 0)
          lease->reserved_mask &= ~bit;
    }
-   if (lease->reserved_mask == 0) {
-      for (link = &agx_d3dkmt_va_leases; *link != NULL;
-           link = &(*link)->next) {
-         if (*link == lease) {
-            *link = lease->next;
-            break;
-         }
-      }
-      free(lease);
-   }
-   ReleaseSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
+   if (lease->reserved_mask == 0)
+      memset(lease, 0, sizeof(*lease));
+   d3dkmt_proc_unlock(used_mutex);
    errno = saved_errno;
    return -1;
 }
@@ -2608,30 +2701,31 @@ rollback:
 static void
 d3dkmt_release_va_lease(struct agx_d3dkmt_winsys *ws)
 {
-   struct agx_d3dkmt_va_lease **link;
-   struct agx_d3dkmt_va_lease *lease;
+   struct agx_d3dkmt_va_lease *lease = NULL;
+   bool used_mutex = false;
 
    if (ws->va_count == 0)
       return;
 
-   AcquireSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
-   for (link = &agx_d3dkmt_va_leases; *link != NULL;
-        link = &(*link)->next) {
-      if (d3dkmt_luid_equal((*link)->luid, ws->luid))
+   struct agx_d3dkmt_proc_shared *tbl = d3dkmt_proc_lock(&used_mutex);
+   for (uint32_t i = 0; i < AGX_D3DKMT_PROC_VA_MAX; ++i) {
+      if (tbl->leases[i].in_use &&
+          d3dkmt_luid_equal(tbl->leases[i].luid, ws->luid)) {
+         lease = &tbl->leases[i];
          break;
+      }
    }
-   lease = *link;
    if (lease == NULL || !d3dkmt_ranges_equal(lease, ws->va, ws->va_count) ||
        lease->references == 0) {
       d3dkmt_log_flushed("D3DKMT GPUVA lease invariant failure\n");
-      ReleaseSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
+      d3dkmt_proc_unlock(used_mutex);
       ws->va_count = 0;
       return;
    }
 
    lease->references--;
    if (lease->references != 0) {
-      ReleaseSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
+      d3dkmt_proc_unlock(used_mutex);
       ws->va_count = 0;
       return;
    }
@@ -2642,12 +2736,82 @@ d3dkmt_release_va_lease(struct agx_d3dkmt_winsys *ws)
           d3dkmt_free_va_range(ws, &lease->ranges[i]) == 0)
          lease->reserved_mask &= ~bit;
    }
-   if (lease->reserved_mask == 0) {
-      *link = lease->next;
-      free(lease);
-   }
-   ReleaseSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
+   if (lease->reserved_mask == 0)
+      memset(lease, 0, sizeof(*lease));
+   d3dkmt_proc_unlock(used_mutex);
    ws->va_count = 0;
+}
+
+uint64_t
+agx_d3dkmt_device_vm_key(const struct agx_device *dev)
+{
+   if (dev == NULL || !dev->is_d3dkmt || dev->hdev == NULL)
+      return 0;
+   const struct agx_d3dkmt_winsys *ws =
+      (const struct agx_d3dkmt_winsys *)dev->hdev;
+   return (uint64_t)(uint32_t)ws->luid.LowPart |
+          ((uint64_t)(uint32_t)ws->luid.HighPart << 32);
+}
+
+bool
+agx_d3dkmt_proc_bootstrap_acquire(uint64_t vm_key, uint64_t addr,
+                                  uint64_t size, uint32_t bind_flags)
+{
+   if (vm_key == 0 || size == 0)
+      return true;
+   bool used_mutex = false;
+   struct agx_d3dkmt_proc_shared *tbl = d3dkmt_proc_lock(&used_mutex);
+   int free_idx = -1;
+   for (uint32_t i = 0; i < AGX_D3DKMT_PROC_BOOT_MAX; ++i) {
+      struct agx_d3dkmt_proc_boot_entry *e = &tbl->boot[i];
+      if (e->in_use) {
+         if (e->vm_key == vm_key && e->addr == addr && e->size == size) {
+            e->refs++;
+            d3dkmt_proc_unlock(used_mutex);
+            return false; /* Already bound in this process's TTBR0 */
+         }
+      } else if (free_idx < 0) {
+         free_idx = (int)i;
+      }
+   }
+   if (free_idx >= 0) {
+      struct agx_d3dkmt_proc_boot_entry *e = &tbl->boot[free_idx];
+      e->in_use = 1u;
+      e->vm_key = vm_key;
+      e->addr = addr;
+      e->size = size;
+      e->bind_flags = bind_flags;
+      e->refs = 1u;
+   }
+   d3dkmt_proc_unlock(used_mutex);
+   return true; /* Caller must bind */
+}
+
+bool
+agx_d3dkmt_proc_bootstrap_release(uint64_t vm_key, uint64_t addr,
+                                  uint64_t size)
+{
+   if (vm_key == 0 || size == 0)
+      return true;
+   bool used_mutex = false;
+   struct agx_d3dkmt_proc_shared *tbl = d3dkmt_proc_lock(&used_mutex);
+   bool last = true;
+   for (uint32_t i = 0; i < AGX_D3DKMT_PROC_BOOT_MAX; ++i) {
+      struct agx_d3dkmt_proc_boot_entry *e = &tbl->boot[i];
+      if (e->in_use && e->vm_key == vm_key && e->addr == addr &&
+          e->size == size) {
+         if (e->refs > 1u) {
+            e->refs--;
+            last = false;
+         } else {
+            memset(e, 0, sizeof(*e));
+            last = true;
+         }
+         break;
+      }
+   }
+   d3dkmt_proc_unlock(used_mutex);
+   return last;
 }
 
 static int
@@ -2969,7 +3133,8 @@ agx_d3dkmt_queue_last_fence(struct agx_device *dev, uint32_t queue_id,
    simple_mtx_lock(&ws->lock);
    struct agx_d3dkmt_ctx *ctx = ctx_get(ws, queue_id);
    bool pending = false;
-   if (ctx != NULL && ctx->fence != 0 && ctx->fence_next != 0) {
+   if (ctx != NULL && !ws->device_lost && !ctx->submit_failed &&
+       ctx->fence != 0 && ctx->fence_next != 0) {
       if (ctx->fence_cpu == NULL || *ctx->fence_cpu < ctx->fence_next) {
          *out_sync = ctx->fence;
          *out_value = ctx->fence_next;

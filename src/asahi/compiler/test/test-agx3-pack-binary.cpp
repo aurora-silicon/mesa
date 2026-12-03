@@ -3636,6 +3636,55 @@ TEST_F(AGX3PackBinary, DeviceAtomicMapsPostRaDiscardHints)
    }
 }
 
+TEST_F(AGX3PackBinary, DeviceAtomicHighRegistersAGX3C)
+{
+   struct agx3_device_atomic_desc d = {
+      .op = AGX3_ATOMIC_ADD,
+      .value = 210,
+      .returns_value = true,
+      .result = 210,
+      .slot = 1,
+      .base_kind = AGX3_ATOMIC_BASE_REGISTER,
+      .base = 232,
+      .index_kind = AGX3_ATOMIC_INDEX_REGISTER,
+      .index = 238,
+      .index_shift = 2,
+   };
+   uint8_t atomic[AGX3_ATOMIC_MAX_LENGTH], atomic_len = 0;
+   EXPECT_FALSE(agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3B, &d, atomic,
+                                          &atomic_len));
+   ASSERT_TRUE(agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3C, &d, atomic,
+                                         &atomic_len));
+
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   agx_atomic_to(b, agx_register(210, AGX_SIZE_32),
+                 agx_register(210, AGX_SIZE_32),
+                 agx_register(232, AGX_SIZE_64),
+                 agx_register(238, AGX_SIZE_32), AGX_ATOMIC_OPC_ADD);
+   agx_stop(b);
+
+   struct agx3_encoded_end end;
+   ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3C, &end));
+   std::vector<uint8_t> want;
+   append(want, atomic, atomic_len);
+   append(want, end.bytes, end.length);
+   EXPECT_EQ(pack(b), want);
+
+   struct agx3_local_atomic_desc ld = {
+      .op = AGX3_ATOMIC_ADD,
+      .value = 210,
+      .returns_value = true,
+      .result = 210,
+      .slot = 1,
+      .address_kind = AGX3_ATOMIC_INDEX_REGISTER,
+      .address = 238,
+   };
+   EXPECT_FALSE(agx3_atomic_encode_local(AGX_ISA_ENCODING_AGX3B, &ld, atomic,
+                                         &atomic_len));
+   ASSERT_TRUE(agx3_atomic_encode_local(AGX_ISA_ENCODING_AGX3C, &ld, atomic,
+                                        &atomic_len));
+}
+
 TEST_F(AGX3PackBinary, DeviceAtomicReturnIsTiedWithoutClobberingIndex)
 {
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);

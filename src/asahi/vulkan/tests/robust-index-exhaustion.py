@@ -86,10 +86,10 @@ static uint get_group_id(uint dim) {assert(dim==0); return group;}
 static uint sub_group_broadcast(uint x,uint from) {
  assert(from==0); if(lane==0) broadcast_value=x; return broadcast_value;
 }
-static void agx_vdm_draw_robust_index(uint32_t *vdm,enum agx_chip chip,
+static void agx_vdm_draw_robust_index_unk2(uint32_t *vdm,enum agx_chip chip,
  struct agx_draw draw,enum agx_primitive topology,uint32_t restart_index,uint state,
- bool emitted,uint64_t jump) {
- (void)vdm;(void)chip;(void)topology; assert(restart_index==0xffff);
+ bool emitted,uint64_t jump,uint32_t unk2) {
+ (void)vdm;(void)chip;(void)topology;(void)unk2; assert(restart_index==0xffff);
  assert(state==12 && emitted && jump==64);
  captured=draw; emissions++;
 }
@@ -98,8 +98,8 @@ static struct agx_grid agx_3d(uint x,uint y,uint z) {return (struct agx_grid){{x
 
 OLD_STUB = (
     "enum agx_primitive topology,uint32_t restart_index,uint state,\n"
-    " bool emitted,uint64_t jump) {\n"
-    " (void)vdm;(void)chip;(void)topology; assert(restart_index==0xffff);\n",
+    " bool emitted,uint64_t jump,uint32_t unk2) {\n"
+    " (void)vdm;(void)chip;(void)topology;(void)unk2; assert(restart_index==0xffff);\n",
     "enum agx_primitive topology,uint state,bool emitted,uint64_t jump) {\n"
     " (void)vdm;(void)chip;(void)topology;\n",
 )
@@ -112,8 +112,8 @@ static void repair(struct poly_heap *h, VkDrawIndexedIndirectCommand *cmd,
   .command=(uintptr_t)cmd,.empty_draw_jump=64,.draw_state_offset=12,.render_state_emitted=1}};
  emissions=0; group=1;
  for(lane=0;lane<32;lane++) {
-  if(batch) libagx_draw_robust_index_batch(jobs,h,FAILURE_ARG (uintptr_t)in,range,true,0xffff,chip,topology,width);
-  else libagx_draw_robust_index(NULL,h,FAILURE_ARG cmd,(uintptr_t)in,range,true,0xffff,chip,topology,12,1,64,width);
+  if(batch) libagx_draw_robust_index_batch(jobs,h,FAILURE_ARG (uintptr_t)in,range,true,0xffff,chip,topology,width,7u);
+  else libagx_draw_robust_index(NULL,h,FAILURE_ARG cmd,(uintptr_t)in,range,true,0xffff,chip,topology,12,1,64,width,7u);
  }
  assert(emissions==1);
 }
@@ -276,6 +276,12 @@ def kernels(revision=None, mutation=None):
         # Kernels from before they took the custom primitive restart index.
         code = code.replace(OLD_STUB[0], OLD_STUB[1])
         tests = tests.replace(",true,0xffff,", ",true,")
+    if "uint32_t unk2" not in cl:
+        # Kernels from before they took the HAL300 unk2 UVS batching word.
+        code = code.replace("agx_vdm_draw_robust_index_unk2", "agx_vdm_draw_robust_index")
+        code = code.replace(",uint32_t unk2)", ")")
+        code = code.replace("(void)unk2; ", "")
+        tests = tests.replace(",width,7u)", ",width)")
     return code + tests
 
 
@@ -475,8 +481,10 @@ def source_contracts():
     draw = source("src/asahi/vulkan/hk_cmd_draw.c")
     single = "".join(block(draw, "static void\nhk_emit_robust_index(").split())
     batch = "".join(block(draw, "static void\nhk_flush_robust_index_batch(").split())
-    assert "target,hk_heap(cmd),dev->dev.printf_buffer_address,draw.b.ptr" in single
-    assert "batch->jobs.gpu,hk_heap(cmd),dev->dev.printf_buffer_address,draw->index_buffer" in batch
+    assert "constuint64_theap=hk_heap(cmd);" in single
+    assert "target,heap,dev->dev.printf_buffer_address,draw.b.ptr" in single
+    assert "constuint64_theap=hk_heap(cmd);" in batch
+    assert "batch->jobs.gpu,heap,dev->dev.printf_buffer_address,draw->index_buffer" in batch
     assert "AGX_BARRIER_ALL|AGX_PREGFX" in single
     assert "AGX_BARRIER_ALL|AGX_PREGFX" in batch
     # Heap reclamation cannot clear the sticky device abort word.

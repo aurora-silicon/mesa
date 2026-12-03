@@ -1937,6 +1937,17 @@ struct hk_cmd_buffer {
     * reference. */
    struct hk_ioto_arena ioto;
 
+   /* Recorded with VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT; eligible for
+    * early large_bos release once its submission completes on the GPU. */
+   bool one_time_submit;
+   struct {
+      bool linked;
+      struct list_head link;
+      struct hk_queue *queue;
+      uint64_t point;
+      uint64_t chunk_bytes;
+   } one_time_reclaim;
+
    /* M5 with hk_device::host_alias.dynamic: the application dependencies
     * recorded without memory scope (struct hk_alias_site), written once an
     * import may alias (hk_cdm_alias_scope()). alias_patched (atomic) once
@@ -2180,6 +2191,17 @@ void hk_ioto_arena_clean(struct hk_cmd_buffer *cmd);
 
 /* Release the arena's bookkeeping. The chunks themselves are in large_bos. */
 void hk_ioto_arena_finish(struct hk_cmd_buffer *cmd);
+
+struct hk_queue;
+void hk_cmd_one_time_reclaim_register(struct hk_device *dev,
+                                      struct hk_cmd_buffer *cmd,
+                                      struct hk_queue *queue, uint64_t point);
+void hk_cmd_one_time_reclaim_unlink(struct hk_device *dev,
+                                    struct hk_cmd_buffer *cmd);
+void hk_cmd_one_time_reclaim_unlink_queue(struct hk_device *dev,
+                                          struct hk_queue *queue);
+bool hk_cmd_one_time_reclaim(struct hk_device *dev, bool wait_oldest);
+void hk_cmd_one_time_reclaim_budget(struct hk_device *dev);
 
 VK_DEFINE_HANDLE_CASTS(hk_cmd_buffer, vk.base, VkCommandBuffer,
                        VK_OBJECT_TYPE_COMMAND_BUFFER)

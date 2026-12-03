@@ -132,4 +132,12 @@ bool agx_d3dkmt_queue_last_fence(struct agx_device *dev, uint32_t queue_id,
                                  agx_kmt_handle *out_sync,
                                  uint64_t *out_value);
 
+/* Cross-DLL process-shared coordination for D3DKMT GPU VA root (shared TTBR0
+ * when vulkan_asahi.dll and AuroraD3D11.dll are both loaded in one process). */
+uint64_t agx_d3dkmt_device_vm_key(const struct agx_device *dev);
+bool agx_d3dkmt_proc_bootstrap_acquire(uint64_t vm_key, uint64_t addr,
+                                       uint64_t size, uint32_t bind_flags);
+bool agx_d3dkmt_proc_bootstrap_release(uint64_t vm_key, uint64_t addr,
+                                       uint64_t size);
+
 extern const agx_device_ops_t agx_device_d3dkmt_ops;

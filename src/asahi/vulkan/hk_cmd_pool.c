@@ -116,6 +116,14 @@ hk_cmd_bo_create(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
 
    bo->bo = agx_bo_create(&dev->dev, HK_CMD_BO_SIZE, 0, flags, labels[type]);
    if (bo->bo == NULL) {
+      hk_cmd_pending_reap(dev);
+      bo->bo = agx_bo_create(&dev->dev, HK_CMD_BO_SIZE, 0, flags, labels[type]);
+      while (unlikely(bo->bo == NULL) && hk_cmd_one_time_reclaim(dev, true)) {
+         bo->bo =
+            agx_bo_create(&dev->dev, HK_CMD_BO_SIZE, 0, flags, labels[type]);
+      }
+   }
+   if (bo->bo == NULL) {
       vk_free(alloc, bo);
       return vk_error(pool, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
@@ -265,7 +273,16 @@ hk_cmd_pool_alloc_span(struct hk_cmd_pool *pool, enum hk_cmd_slab_class class,
       owner = hk_device_create_vdm_slab(dev, class);
       if (!owner) {
          simple_mtx_unlock(&dev->vdm.lock);
-         return vk_error(pool, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         if (hk_cmd_one_time_reclaim(dev, true)) {
+            simple_mtx_lock(&dev->vdm.lock);
+            owner = hk_device_create_vdm_slab(dev, class);
+            if (!owner) {
+               simple_mtx_unlock(&dev->vdm.lock);
+               return vk_error(pool, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            }
+         } else {
+            return vk_error(pool, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         }
       }
 
       addr = util_vma_heap_alloc(&owner->heap, size, alignment);

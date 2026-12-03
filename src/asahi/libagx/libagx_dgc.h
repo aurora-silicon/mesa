@@ -1004,13 +1004,14 @@ agx_robust_index_shadow_sizes(uint32_t count, enum agx_index_size index_size,
  * body unchanged.
  */
 static inline GLOBAL uint32_t *
-agx_vdm_draw_robust_index(GLOBAL uint32_t *out, enum agx_chip chip,
-                          struct agx_draw draw,
-                          enum agx_primitive topology,
-                          uint32_t restart_index,
-                          uint32_t draw_state_context_offset,
-                          bool render_state_emitted,
-                          uint64_t empty_draw_jump)
+agx_vdm_draw_robust_index_unk2(GLOBAL uint32_t *out, enum agx_chip chip,
+                               struct agx_draw draw,
+                               enum agx_primitive topology,
+                               uint32_t restart_index,
+                               uint32_t draw_state_context_offset,
+                               bool render_state_emitted,
+                               uint64_t empty_draw_jump,
+                               uint32_t unk2)
 {
    /* `chip` names the record family: every native AGX3 chip encodes these
     * records as G17P does, and passes agx_chip_record_family() so that one
@@ -1027,10 +1028,23 @@ agx_vdm_draw_robust_index(GLOBAL uint32_t *out, enum agx_chip chip,
     * executes and the following CPU-authored command remains the only parser
     * target.
     */
-   if ((chip == AGX_CHIP_G17P ||
-        agx_vdm_index_list_direct_is_hal300_inline(chip)) &&
+   if (agx_vdm_index_list_direct_is_hal300_inline(chip) &&
        (draw.b.count[0] == 0 || draw.b.count[1] == 0)) {
-      if (chip == AGX_CHIP_G17P && render_state_emitted)
+      /* HAL300 (M5) TA faults when an indirect-count pass executes tens of
+       * thousands of VDM Stream Links (~65k+) jumping over predicated-out draw
+       * slots. Fill the 32-byte slot linearly with four grounded 8-byte
+       * restart-index VDM State Updates instead: zero stream links, zero stale
+       * trailing words, and restart state preserved. */
+      for (unsigned i = 0; i < 4; ++i) {
+         *out++ = 0x40000001u;
+         *out++ = restart_index;
+      }
+      return out;
+   }
+
+   if (chip == AGX_CHIP_G17P &&
+       (draw.b.count[0] == 0 || draw.b.count[1] == 0)) {
+      if (render_state_emitted)
          *out++ = draw_state_context_offset;
 
       *out++ = 0x80000000u | (uint32_t)(empty_draw_jump >> 32);
@@ -1046,10 +1060,12 @@ agx_vdm_draw_robust_index(GLOBAL uint32_t *out, enum agx_chip chip,
 
    if (agx_vdm_index_list_direct_target_supported_inline(chip)) {
       struct agx_vdm_index_list_direct_words words;
-      if (!agx_vdm_index_list_direct_pack_words(
+      if (!agx_vdm_index_list_direct_pack_words_unk2(
              chip, (uint8_t)topology, true, draw.restart,
              (uint8_t)draw.index_size, ib, draw.b.count[0], draw.b.count[1],
-             draw.index_bias, align(range_B, 4) >> 2, &words))
+             draw.index_bias,
+             (uint32_t)(agx_index_fetch_window_B(ib, range_B) >> 2),
+             unk2, &words))
          return out;
 
       if (chip == AGX_CHIP_G17P) {
@@ -1078,6 +1094,20 @@ agx_vdm_draw_robust_index(GLOBAL uint32_t *out, enum agx_chip chip,
    *out++ = draw.index_bias;
    *out++ = align(range_B, 4) >> 2;
    return out;
+}
+
+static inline GLOBAL uint32_t *
+agx_vdm_draw_robust_index(GLOBAL uint32_t *out, enum agx_chip chip,
+                          struct agx_draw draw,
+                          enum agx_primitive topology,
+                          uint32_t restart_index,
+                          uint32_t draw_state_context_offset,
+                          bool render_state_emitted,
+                          uint64_t empty_draw_jump)
+{
+   return agx_vdm_draw_robust_index_unk2(
+      out, chip, draw, topology, restart_index, draw_state_context_offset,
+      render_state_emitted, empty_draw_jump, 7u);
 }
 
 static inline unsigned

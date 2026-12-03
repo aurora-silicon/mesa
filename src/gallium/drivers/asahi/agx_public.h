@@ -44,6 +44,7 @@ bool agx_resource_has_active_writer(struct pipe_context *pctx,
 bool agx_get_query_result_no_submit(struct pipe_context *pctx,
                                     struct pipe_query *pquery,
                                     union pipe_query_result *vresult);
+void agx_context_sync_all(struct pipe_context *pctx);
 #endif
 
 #ifdef __cplusplus

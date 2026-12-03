@@ -13973,7 +13973,7 @@ agx_ia_update(struct agx_batch *batch, const struct pipe_draw_info *info,
 
       libagx_increment_ia(batch, agx_1d(1), AGX_BARRIER_ALL, ia_vertices,
                           ia_primitives, vs_invocations, c_prims, c_invs, draw,
-                          info->mode, ctx->patch_vertices);
+                          info->mode, ctx->patch_vertices, 0, 1);
    }
 }
 
@@ -16496,7 +16496,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                           dev->chip, out, &draw, primitive,
                           info->restart_index, draw_state_offset);
    } else {
-      if (dev->chip == AGX_CHIP_G18G) {
+      if (dev->chip == AGX_CHIP_G18G || agx_chip_g17_m5(dev->chip)) {
          /* The HAL300 Index List word follows the bound hardware vertex
           * program: its UVS record word 4 is the output count, 4 + point
           * size + clip words + user varyings, which is uvs.size for every

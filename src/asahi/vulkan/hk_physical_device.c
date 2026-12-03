@@ -1181,8 +1181,11 @@ hk_get_device_properties(const struct agx_device *dev,
       dev->chip == AGX_CHIP_G18G
          ? VK_SAMPLE_COUNT_1_BIT
          : (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT |
-            VK_SAMPLE_COUNT_4_BIT |
-            (agx_chip_g17_m5(dev->chip) ? VK_SAMPLE_COUNT_8_BIT : 0));
+            VK_SAMPLE_COUNT_4_BIT
+#ifndef _WIN32
+            | (agx_chip_g17_m5(dev->chip) ? VK_SAMPLE_COUNT_8_BIT : 0)
+#endif
+           );
 
    /* Integer colour attachments and sampled multisample images use the same
     * native tile store/reload and texel-fetch paths as other colour formats.

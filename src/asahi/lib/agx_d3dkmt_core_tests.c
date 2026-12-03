@@ -750,11 +750,18 @@ test_sync_current_takes_the_max(void)
    /* Kernel ahead of us (e.g. a shared fence another process signalled). */
    s.last_request = 3;
    CHECK_EQ(agx_d3dkmt_sync_current(&s), 7);
+   CHECK_EQ(agx_d3dkmt_sync_completed(&s), 7);
 
    /* Us ahead of the kernel (a submitted-but-not-retired signal). Taking the
-    * max is what stops signal() from issuing a rewinding duplicate. */
+    * max is what stops signal() from issuing a rewinding duplicate, while
+    * query(0) must report only the retired hardware fence value. */
    s.last_request = 11;
    CHECK_EQ(agx_d3dkmt_sync_current(&s), 11);
+   CHECK_EQ(agx_d3dkmt_sync_completed(&s), 7);
+
+   /* Without a CPU fence mapping, completed falls back to last_request. */
+   s.cpu_va = NULL;
+   CHECK_EQ(agx_d3dkmt_sync_completed(&s), 11);
 }
 
 /* ------------------------------------------------------------------------ */

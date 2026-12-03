@@ -12399,8 +12399,38 @@ hk_ia_update(struct hk_cmd_buffer *cmd, struct agx_draw draw,
    } else {
       libagx_increment_ia(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
                           ia_vertices, ia_prims, vs_invocations, c_prims, c_inv,
-                          draw_ptr, prim, patch_size);
+                          draw_ptr, prim, patch_size, 0, 1);
    }
+   hk_primary_private_end(cmd);
+}
+
+static void
+hk_ia_update_multi(struct hk_cmd_buffer *cmd, uint64_t draw_base,
+                   uint32_t stride_B, uint32_t draw_count,
+                   uint64_t ia_vertices, uint64_t ia_prims,
+                   uint64_t vs_invocations, uint64_t c_prims, uint64_t c_inv)
+{
+   if (draw_count == 0)
+      return;
+
+   perf_debug(cmd, "Batched input assembly counters");
+
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   enum mesa_prim prim = vk_topology_to_mesa(dyn->ia.primitive_topology);
+   uint32_t patch_size = dyn->ts.patch_control_points;
+   const struct agx_bo *stats_bo = cmd->state.gfx.pipeline_stats_bo;
+   const bool stats_private =
+      hk_primary_stat_proof(stats_bo, ia_vertices) &&
+      hk_primary_stat_proof(stats_bo, ia_prims) &&
+      hk_primary_stat_proof(stats_bo, vs_invocations) &&
+      hk_primary_stat_proof(stats_bo, c_prims) &&
+      hk_primary_stat_proof(stats_bo, c_inv);
+
+   hk_primary_private_begin(cmd, stats_private);
+   libagx_increment_ia(cmd, agx_1d(draw_count > 1 ? 256 : 1),
+                       AGX_BARRIER_ALL | AGX_PREGFX, ia_vertices, ia_prims,
+                       vs_invocations, c_prims, c_inv, draw_base, prim,
+                       patch_size, stride_B, draw_count);
    hk_primary_private_end(cmd);
 }
 
@@ -12653,6 +12683,7 @@ struct hk_robust_index_batch {
    struct hk_cs *cs;
    struct agx_draw draw;
    uint32_t restart_index;
+   uint32_t unk2;
 };
 
 /* The chip whose VDM records libagx writes for this device: the record family,
@@ -12685,7 +12716,8 @@ hk_flush_robust_index_batch(struct hk_cmd_buffer *cmd,
                                   draw->index_buffer_range_B, draw->restart,
                                   batch->restart_index,
                                   hk_libagx_record_chip(dev),
-                                  cmd->state.gfx.topology, draw->index_size);
+                                  cmd->state.gfx.topology, draw->index_size,
+                                  batch->unk2);
    hk_primary_private_end(cmd);
    batch->cs->stats.robust_index_dispatches++;
    batch->cs->stats.robust_index_batches++;
@@ -12698,6 +12730,9 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                      bool tail_emitted, struct hk_robust_index_batch *batch)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_shader *hw_vs = hk_bound_hw_vs(&cmd->state.gfx);
+   const uint32_t unk2 = agx_vdm_index_list_hal300_unk2(
+      dev->dev.chip, hw_vs ? hw_vs->info.uvs.size : 0);
    uint32_t draw_state_offset = 0;
    if (agx_native_graphics(&dev->dev) && tail_emitted) {
       struct agx_ptr draw_state = hk_pool_vdm_alloc(cmd, 8, 4);
@@ -12747,6 +12782,7 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       batch->cs = cs;
       batch->draw = draw;
       batch->restart_index = restart_index;
+      batch->unk2 = unk2;
    } else {
       const uint64_t heap = hk_heap(cmd);
       hk_primary_private_begin(
@@ -12757,7 +12793,7 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          dev->dev.printf_buffer_address, draw.b.ptr, draw.index_buffer,
          draw.index_buffer_range_B, draw.restart, restart_index,
          hk_libagx_record_chip(dev), topology, draw_state_offset,
-         tail_emitted, empty_draw_jump, draw.index_size);
+         tail_emitted, empty_draw_jump, draw.index_size, unk2);
       hk_primary_private_end(cmd);
       cs->stats.robust_index_dispatches++;
    }
@@ -12792,7 +12828,7 @@ hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 }
 
 static __attribute__((hot)) void
-hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
+hk_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_,
              struct hk_robust_index_batch *batch)
 {
    const struct vk_dynamic_graphics_state *dyn =
@@ -13172,8 +13208,8 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
          hk_emit_robust_index(cmd, cs, draw, topology,
                               g17p_native_bind_tail_emitted, batch);
          /* G17P: its GPU-written indexed indirect packets set the restart
-          * index. M5: for an empty draw the kernel writes a Stream Link over
-          * the slot, which counts as a link (hk_cmd_buffer.c). */
+          * index. M5: an empty draw slot writes restart-index State Updates,
+          * so invalidate cached restart state conservatively. */
          if (agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip))
             cs->restart_index_set = false;
       } else {
@@ -13188,9 +13224,12 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
             if (agx_chip_g17_m5(dev->dev.chip) && draw.indexed &&
                 draw.restart && !agx_is_indirect(draw.b))
                out = hk_m5_emit_restart_index(cmd, cs, out, draw);
-            cs->current = (void *)agx_vdm_draw(
-               (uint32_t *)out, agx_vdm_index_list_record_chip(dev->dev.chip),
-               draw, topology, hk_draw_restart_index(cmd, draw));
+            struct hk_shader *hw_vs = hk_bound_hw_vs(&cmd->state.gfx);
+            const uint32_t unk2 = agx_vdm_index_list_hal300_unk2(
+               dev->dev.chip, hw_vs ? hw_vs->info.uvs.size : 0);
+            cs->current = (void *)agx_vdm_draw_unk2(
+               (uint32_t *)out, dev->dev.chip,
+               draw, topology, hk_draw_restart_index(cmd, draw), unk2);
             /* The indirect packet's own state update replaced it. */
             if (agx_chip_g17_m5(dev->dev.chip) && draw.indexed &&
                 agx_is_indirect(draw.b))
@@ -13211,7 +13250,7 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
 }
 
 static __attribute__((hot)) void
-hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw)
+hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw)
 {
    hk_draw_impl(cmd, draw_id, draw, NULL);
 }
@@ -13719,7 +13758,7 @@ hk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
 }
 
 static void
-hk_draw_indexed(VkCommandBuffer commandBuffer, uint16_t draw_id,
+hk_draw_indexed(VkCommandBuffer commandBuffer, uint32_t draw_id,
                 uint32_t indexCount, uint32_t instanceCount,
                 uint32_t firstIndex, int32_t vertexOffset,
                 uint32_t firstInstance)
@@ -13815,7 +13854,7 @@ hk_g17p_normalize_indirect_draw(const struct hk_cmd_buffer *cmd,
 static bool
 hk_g17p_indirect_records_eligible(struct hk_cmd_buffer *cmd,
                                   const struct agx_draw *draw,
-                                  bool allow_robust)
+                                  bool allow_robust, bool allow_ia_stats)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -13845,15 +13884,27 @@ hk_g17p_indirect_records_eligible(struct hk_cmd_buffer *cmd,
 
    if (hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
                                        cmd->conditional_meta) ||
-       (desc->root.draw.pipeline_stats_flags &
-        (VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
-         VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |
-         VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
-         VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
-         VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)) ||
-       hk_prims_generated_active(cmd) || dyn->rs.depth_bias.enable ||
+       (!allow_ia_stats &&
+        (desc->root.draw.pipeline_stats_flags &
+         (VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
+          VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |
+          VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
+          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
+          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT))) ||
+       hk_prims_generated_active(cmd) ||
        (dyn->ms.rasterization_samples && !gfx->render.tilebuffer.nr_samples))
       return false;
+
+   if (dyn->rs.depth_bias.enable) {
+      struct hk_cs *cs = cmd->current_cs.gfx;
+      const bool dbias_is_int =
+         (dyn->rs.depth_bias.representation ==
+          VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT) ||
+         (hk_depth_stencil_plane_format(gfx->render.depth_att.vk_format, 0) ==
+          VK_FORMAT_D16_UNORM);
+      if (!cs || cs->cr.dbias_is_int != u_tristate_make(dbias_is_int))
+         return false;
+   }
 
    /* hk_draw_impl()'s index validation, and the general path's refusals. */
    if (draw->indexed) {
@@ -13871,7 +13922,7 @@ hk_g17p_indirect_records_eligible(struct hk_cmd_buffer *cmd,
 
 /* Emit one eligible record (see hk_g17p_indirect_records_eligible()). */
 static void
-hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
+hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                              struct agx_draw draw, bool republishes,
                              bool continuing,
                              struct hk_robust_index_batch *batch)
@@ -13963,7 +14014,11 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
    cs->stats.calls++;
    hk_upload_stat(cmd, draws, 1);
    if (batch) {
+      if (agx_chip_g17_m5(dev->dev.chip) && draw.restart)
+         cs->current = hk_m5_emit_restart_index(cmd, cs, cs->current, draw);
       hk_emit_robust_index(cmd, cs, draw, gfx->topology, tail_emitted, batch);
+      if (agx_chip_g17_m5(dev->dev.chip))
+         cs->restart_index_set = false;
    } else if (agx_native_graphics(&hk_cmd_buffer_device(cmd)->dev)) {
       if (!hk_g17p_emit_draw(cmd, cs, cs->current, draw, gfx->topology,
                              tail_emitted))
@@ -13971,10 +14026,12 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
    } else {
       /* As hk_draw_impl() emits an indirect HAL300 draw: the packet carries
        * its own restart state. */
-      cs->current = (void *)agx_vdm_draw(
-         (uint32_t *)cs->current,
-         agx_vdm_index_list_record_chip(hk_cmd_buffer_device(cmd)->dev.chip),
-         draw, gfx->topology, hk_draw_restart_index(cmd, draw));
+      struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
+      const uint32_t unk2 = agx_vdm_index_list_hal300_unk2(
+         dev->dev.chip, hw_vs ? hw_vs->info.uvs.size : 0);
+      cs->current = (void *)agx_vdm_draw_unk2(
+         (uint32_t *)cs->current, dev->dev.chip,
+         draw, gfx->topology, hk_draw_restart_index(cmd, draw), unk2);
       if (agx_chip_g17_m5(dev->dev.chip) && draw.indexed)
          cs->restart_index_set = false;
    }
@@ -13992,7 +14049,7 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
 /* Record one indirect record: directly when the multi-draw is eligible
  * (checked once, on the first record that is), otherwise through hk_draw(). */
 static inline void
-hk_draw_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
+hk_draw_indirect_record(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                         struct agx_draw draw, int *eligible)
 {
    if (*eligible != 0) {
@@ -14003,7 +14060,7 @@ hk_draw_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
       const bool continuing = *eligible > 0;
       if (*eligible < 0) {
          *eligible =
-            hk_g17p_indirect_records_eligible(cmd, &normalized, false) ? 1 : -1;
+            hk_g17p_indirect_records_eligible(cmd, &normalized, false, false) ? 1 : -1;
       }
       /* A zero indirect address is refused by the general path. */
       if (*eligible > 0 && normalized.b.ptr &&
@@ -14042,8 +14099,8 @@ hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    int eligible =
       agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip) ? -1 : 0;
-   for (unsigned draw_id = 0; draw_id < drawCount; ++draw_id) {
-      uint64_t addr = base + stride * draw_id;
+   for (uint32_t draw_id = 0; draw_id < drawCount; ++draw_id) {
+      uint64_t addr = base + (uint64_t)stride * draw_id;
       hk_draw_indirect_record(cmd, draw_id, agx_draw_indirect(addr),
                               &eligible);
    }
@@ -14069,7 +14126,8 @@ hk_g17p_draw_robust_multi(struct hk_cmd_buffer *cmd, uint64_t buffer,
                           uint32_t draw_count, uint32_t stride)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_native_graphics(&dev->dev) || draw_count <= 1)
+   if ((!agx_native_graphics(&dev->dev) && !agx_chip_g17_m5(dev->dev.chip)) ||
+       draw_count <= 1)
       return false;
 
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -14079,7 +14137,23 @@ hk_g17p_draw_robust_multi(struct hk_cmd_buffer *cmd, uint64_t buffer,
       agx_draw_indexed_indirect(buffer, buf.addr, buf.range, 0, 0);
    hk_g17p_normalize_indirect_draw(cmd, &first);
 
-   if (gfx->render.view_mask || dyn->rs.depth_bias.enable ||
+   uint64_t stat_ia_verts = hk_pipeline_stat_addr(
+      cmd, VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT);
+   uint64_t stat_ia_prims = hk_pipeline_stat_addr(
+      cmd, VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT);
+   uint64_t stat_vs_inv = hk_pipeline_stat_addr(
+      cmd, VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT);
+   uint64_t stat_c_inv = hk_pipeline_stat_addr(
+      cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT);
+   uint64_t stat_c_prims = hk_pipeline_stat_addr(
+      cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT);
+   const bool ia_stats = hk_stat_enabled(stat_ia_verts) ||
+                         hk_stat_enabled(stat_ia_prims) ||
+                         hk_stat_enabled(stat_vs_inv) ||
+                         hk_stat_enabled(stat_c_inv) ||
+                         hk_stat_enabled(stat_c_prims);
+
+   if (gfx->render.view_mask ||
        gfx->shaders[MESA_SHADER_GEOMETRY] ||
        gfx->shaders[MESA_SHADER_TESS_CTRL] ||
        gfx->shaders[MESA_SHADER_TESS_EVAL] ||
@@ -14087,16 +14161,18 @@ hk_g17p_draw_robust_multi(struct hk_cmd_buffer *cmd, uint64_t buffer,
           vk_topology_to_mesa(dyn->ia.primitive_topology)) ||
        hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
                                        cmd->conditional_meta) ||
-       gfx->descriptors.root.draw.pipeline_stats_flags ||
+       hk_prims_generated_active(cmd) ||
+       (ia_stats && first.restart) ||
        !hk_needs_index_robustness(cmd, &first, NULL))
       return false;
 
-   /* maxDrawIndirectCount is UINT16_MAX; the grid has exactly one 32-lane
-    * workgroup per record and neither the byte allocation nor grid wraps. */
-   assert(draw_count <= UINT16_MAX);
+   /* Chunk batches to at most 65536 draws (2 MiB job buffer, 65536 groups) so
+    * large multi-hundred-thousand-draw indirect calls keep CDM dispatch counts
+    * low while bounding per-batch allocations. */
+   const uint32_t batch_cap = MIN2(draw_count, 65536u);
    struct hk_robust_index_batch batch = {
       .jobs = hk_pool_alloc(
-         cmd, (size_t)draw_count * sizeof(struct libagx_robust_index_draw), 8),
+         cmd, (size_t)batch_cap * sizeof(struct libagx_robust_index_draw), 8),
    };
    if (!batch.jobs.cpu)
       return true;
@@ -14106,14 +14182,29 @@ hk_g17p_draw_robust_multi(struct hk_cmd_buffer *cmd, uint64_t buffer,
       return true;
 
    const bool eligible =
-      batch.count == 1 && hk_g17p_indirect_records_eligible(cmd, &first, true);
+      batch.count == 1 &&
+      hk_g17p_indirect_records_eligible(cmd, &first, true, !first.restart);
    if (!eligible)
       hk_flush_robust_index_batch(cmd, &batch);
+   else if (ia_stats && draw_count > 1)
+      hk_ia_update_multi(cmd, buffer + stride, stride, draw_count - 1,
+                         stat_ia_verts, stat_ia_prims, stat_vs_inv,
+                         stat_c_prims, stat_c_inv);
 
+   uint32_t slice_cap = batch_cap;
    for (uint32_t i = 1; i < draw_count; ++i) {
       struct agx_draw draw = first;
       draw.b.ptr = buffer + (uint64_t)stride * i;
       if (eligible) {
+         if (batch.count == slice_cap) {
+            hk_flush_robust_index_batch(cmd, &batch);
+            slice_cap = MIN2(draw_count - i, 65536u);
+            batch.jobs = hk_pool_alloc(
+               cmd, (size_t)slice_cap * sizeof(struct libagx_robust_index_draw),
+               8);
+            if (!batch.jobs.cpu)
+               return true;
+         }
          hk_g17p_emit_indirect_record(
             cmd, i, draw, hk_gfx_republishes_render_state(cmd), i > 1, &batch);
       } else {
@@ -14156,8 +14247,8 @@ hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    int eligible =
       agx_native_graphics(&dev->dev) || agx_chip_g17_m5(dev->dev.chip) ? -1 : 0;
-   for (unsigned draw_id = 0; draw_id < drawCount; ++draw_id) {
-      uint64_t addr = buffer + stride * draw_id;
+   for (uint32_t draw_id = 0; draw_id < drawCount; ++draw_id) {
+      uint64_t addr = buffer + (uint64_t)stride * draw_id;
       struct hk_addr_range buf = cmd->state.gfx.index.buffer;
 
       hk_draw_indirect_record(

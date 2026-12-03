@@ -27,6 +27,9 @@ extern "C" {
  * itself plus alignment.
  */
 #define HK_IOTO_ARENA_CHUNK_SIZE (128u * 1024u)
+/* Cap geometric growth for multi-million-draw command buffers so guard-page
+ * USC VA overhead (64 KiB per BO on Windows) stays below ~1.6% instead of 50%. */
+#define HK_IOTO_ARENA_MAX_CHUNK_SIZE (4u * 1024u * 1024u)
 
 struct hk_ioto_arena_span {
    /* Byte offset of the program within the chunk. */
