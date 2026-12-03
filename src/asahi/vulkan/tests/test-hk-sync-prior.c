@@ -1524,7 +1524,29 @@ test_g17p_vertex_after_memory_writers(void)
         after_alias->sync.resolved.ta_split == !stale);
    }
 
-   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G15S, true);
+   for (unsigned writes = 0; writes < 2; ++writes) {
+      struct hk_cmd_buffer *g15 = timestamp_cmd(AGX_CHIP_G15S, true);
+      struct hk_cs *writer = add(g15, false);
+      hk_sync_note_memory_write(g15, writer);
+      hk_sync_barrier(g15, HK_SYNC_ALL, HK_SYNC_ALL);
+      struct hk_cs *plain = add(g15, false);
+      if (writes)
+         hk_sync_note_memory_write(g15, plain);
+      hk_sync_barrier(g15, HK_SYNC_ALL, HK_SYNC_ALL);
+      struct hk_cs *next = add(g15, false);
+      T("G15S fragment half waits on the previous render",
+        next->sync.dep[HK_SYNC_VDM].cut == plain);
+      T("G15S vertex half waits on the latest memory writer",
+        next->sync.dep_ta[HK_SYNC_VDM].cut == (writes ? plain : writer));
+      struct hk_queue *queue = new_queue(true);
+      T("G15S memory-writer submit", submit(queue, g15));
+      T("G15S resolved vertex half",
+        next->sync.resolved.barrier[HK_SYNC_VDM] == 2 &&
+        next->sync.resolved.barrier_ta[HK_SYNC_VDM] == (writes ? 2 : 1) &&
+        next->sync.resolved.ta_split == !writes);
+   }
+
+   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G13G, true);
    struct hk_cs *plain = add(cmd, false);
    hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
    struct hk_cs *next = add(cmd, false);
