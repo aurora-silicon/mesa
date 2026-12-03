@@ -32,7 +32,9 @@ create_rtv_common(struct aurora_device *dev, struct aurora_rtv *rtv,
 {
    memset(rtv, 0, sizeof(*rtv));
    if (!res || !res->prsrc) {
-      aurora_set_error(dev, E_INVALIDARG);
+      /* Per D3D11 UMD DDI contract, CreateRTV may only report E_OUTOFMEMORY
+       * (never E_INVALIDARG, which causes d3d11.dll to remove the device). */
+      aurora_set_error(dev, E_OUTOFMEMORY);
       return;
    }
    enum pipe_format pf = aurora_dxgi_to_pipe_format(fmt);
@@ -259,7 +261,9 @@ create_srv_common(struct aurora_device *dev, struct aurora_srv *srv,
 {
    memset(srv, 0, sizeof(*srv));
    if (!dev || !dev->pctx || !res || !res->prsrc) {
-      aurora_set_error(dev, E_INVALIDARG);
+      /* Per D3D11 UMD DDI contract, CreateSRV may only report E_OUTOFMEMORY
+       * (never E_INVALIDARG, which causes d3d11.dll to remove the device). */
+      aurora_set_error(dev, E_OUTOFMEMORY);
       return;
    }
 

@@ -3956,6 +3956,153 @@ hk_m5_multi_draw_vertex_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    return hk_upload_usc_words_internal(cmd, s, linked);
 }
 
+bool
+hk_m5_export_draw_params_template(struct hk_cmd_buffer *cmd,
+                                  struct hk_shader *hw_vs,
+                                  struct hk_linked_shader *linked,
+                                  uint64_t in_buf_va, uint32_t in_stride_B,
+                                  uint32_t max_draw_count, void *tmpl_out,
+                                  size_t tmpl_cap, uint32_t *tmpl_len_out,
+                                  struct libagx_m5_ioto_reloc *relocs_out,
+                                  uint32_t *reloc_count_out)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_g17p_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
+   const struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 0, linked);
+   hw_vs = hk_linked_shader_source(hw_vs, linked);
+
+   if (!hw_vs || hw_vs->info.stage != MESA_SHADER_VERTEX ||
+       hw_vs->info.agx3_gen1_fragment_rq || !launch->valid ||
+       launch->s != hw_vs || launch->linked != linked || !launch->loader ||
+       cached->loader != launch->loader || cached->loader_linked != linked ||
+       !cached->loader_program ||
+       launch->flags != hk_g17p_launch_flags(cmd, hw_vs))
+      return false;
+
+   const struct hk_g17p_gfx_loader *l = launch->loader;
+   int dp_idx = -1;
+   for (unsigned i = 0; i < launch->count; ++i) {
+      if (launch->source[i] == HK_G17P_RANGE_SOURCE_DRAW_ID)
+         return false;
+      if (launch->source[i] == HK_G17P_RANGE_SOURCE_DRAW_PARAMS) {
+         if (dp_idx >= 0)
+            return false;
+         dp_idx = (int)i;
+      }
+   }
+   if (dp_idx < 0 || dp_idx >= l->plan.range_count)
+      return false;
+
+   /* If the active loader clusters DRAW_PARAMS with another range or uses a
+    * short LDIMM that cannot cover [min_dp, max_dp], fetch or create an
+    * independent (patchable) loader for this layout, which gives every range
+    * its own full 8-byte LDIMM pair and fits any 64-bit addresses. */
+   bool need_independent = (l->plan.leader[dp_idx] != dp_idx);
+   for (unsigned i = 0; !need_independent && i < l->plan.range_count; ++i) {
+      if ((int)i != dp_idx && l->plan.leader[i] == dp_idx)
+         need_independent = true;
+   }
+   const uint64_t min_dp = in_buf_va + 12ull;
+   const uint64_t max_dp =
+      in_buf_va + (uint64_t)(max_draw_count - 1u) * in_stride_B + 12ull;
+   if (max_dp < min_dp)
+      return false;
+   for (unsigned r = 0; !need_independent && r < l->plan.reloc_count; ++r) {
+      const struct hk_g17p_patch_reloc *rel = &l->plan.relocs[r];
+      if (rel->range != (uint8_t)dp_idx)
+         continue;
+      const uint64_t lo_addr = min_dp + rel->delta;
+      const uint64_t hi_addr = max_dp + rel->delta;
+      if (hi_addr < lo_addr ||
+          ((rel->short_mask & 1u) &&
+           ((uint32_t)lo_addr >= 128u || (uint32_t)hi_addr >= 128u ||
+            (lo_addr >> 32) != (hi_addr >> 32))) ||
+          ((rel->short_mask & 2u) && (hi_addr >> 32) >= 128u))
+         need_independent = true;
+   }
+
+   if (need_independent) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      const struct agx_tilebuffer_layout *tib = &gfx->render.tilebuffer;
+      const struct agx_ioto_g17p_imageblock imageblock = {
+         .sample_size_B = tib->sample_size_B,
+         .nr_samples = tib->nr_samples,
+         .tile_size_px = tib->tile_size,
+      };
+      const struct hk_g17p_gfx_loader *ind = NULL;
+      for (struct hk_g17p_gfx_loader *it =
+              p_atomic_read(&linked->g17p_gfx_loaders);
+           it; it = it->next) {
+         if (!it->plan.shared && it->plan.short_count == 0 &&
+             hk_g17p_gfx_loader_matches(it, hw_vs, &imageblock,
+                                        cached->loader_ranges, launch->count)) {
+            ind = it;
+            break;
+         }
+      }
+      if (!ind) {
+         struct hk_agx3_g17p_graphics_program_desc desc;
+         if (!hk_g17p_graphics_program_desc_init(cmd, hw_vs, linked,
+                                                 cached->loader_ranges,
+                                                 launch->count, &desc))
+            return false;
+         struct hk_g17p_gfx_loader *created =
+            hk_g17p_gfx_loader_create(dev, hw_vs, &desc, true);
+         if (!created)
+            return false;
+         while (true) {
+            struct hk_g17p_gfx_loader *head =
+               p_atomic_read(&linked->g17p_gfx_loaders);
+            created->next = head;
+            if (p_atomic_cmpxchg_ptr(&linked->g17p_gfx_loaders, head,
+                                     created) == head)
+               break;
+         }
+         ind = created;
+      }
+      l = ind;
+   }
+
+   if (!l->length || l->length > tmpl_cap)
+      return false;
+
+   uint32_t out_n = 0;
+   for (unsigned r = 0; r < l->plan.reloc_count; ++r) {
+      const struct hk_g17p_patch_reloc *rel = &l->plan.relocs[r];
+      if (rel->range != (uint8_t)dp_idx)
+         continue;
+      if (out_n >= 4)
+         return false;
+      const uint64_t lo_addr = min_dp + rel->delta;
+      const uint64_t hi_addr = max_dp + rel->delta;
+      if (hi_addr < lo_addr)
+         return false;
+      if ((rel->short_mask & 1u) &&
+          ((uint32_t)lo_addr >= 128u || (uint32_t)hi_addr >= 128u ||
+           (lo_addr >> 32) != (hi_addr >> 32)))
+         return false;
+      if ((rel->short_mask & 2u) && (hi_addr >> 32) >= 128u)
+         return false;
+
+      relocs_out[out_n++] = (struct libagx_m5_ioto_reloc){
+         .dest0 = rel->dest[0],
+         .dest1 = rel->dest[1],
+         .delta = rel->delta,
+         .offset = rel->offset,
+         .short_mask = rel->short_mask,
+         .pad = 0,
+      };
+   }
+   if (out_n == 0)
+      return false;
+
+   memcpy(tmpl_out, l->bytes, l->length);
+   hk_g17p_patch_plan_apply(&l->plan, cached->loader_ranges, tmpl_out);
+   *tmpl_len_out = l->length;
+   *reloc_count_out = out_n;
+   return true;
+}
+
 static uint64_t
 hk_upload_usc_words_internal(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                              struct hk_linked_shader *linked)

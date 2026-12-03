@@ -2,42 +2,2019 @@
  * Copyright 2026 Aurora Silicon contributors
  * SPDX-License-Identifier: MIT
  *
- * Truthful zero-capability D3D11.1 / WDDM 2.0 / WDDM 2.1 video subobject.
+ * Hardware D3D11.1 / WDDM 2.0 / WDDM 2.1 Video Decoder DDI backed by the
+ * Apple M5 (T8142) Apple Video Decoder kernel driver (\\.\AppleAvd).
  *
- * D3D11.1 / WDDM 2.x requires drivers exposing the 11.1+ graphics DDI to make
- * the video subobject retrievable via RetrieveSubObject so callers (including
- * dwmcore.dll and d2d1.dll) can complete capability discovery rather than
- * aborting on E_NOINTERFACE. All methods truthfully report zero hardware video
- * decode/processing capabilities.
+ * Supports:
+ *   - H.264 VLD (DXGI_FORMAT_NV12, I/P/B slices, multi-slice, 16-ref DPB,
+ *     weighted prediction, custom scaling lists, CABAC & CAVLC)
+ *   - HEVC Main 8-bit VLD (DXGI_FORMAT_NV12) and HEVC Main 10-bit VLD
+ *     (DXGI_FORMAT_P010 native hardware output, I/P/B slices, tiles, WPP,
+ *     15-ref DPB, temporal MVP, weighted prediction, custom scaling lists)
+ *
+ * When \\.\AppleAvd is unavailable or not ready, truthfully reports zero
+ * hardware video profiles so callers cleanly fall back to software decode.
  */
 #include "aurora_d3d11.h"
+#include "aurora_dxva_structs.h"
 
+#include <stdlib.h>
 #include <string.h>
+
+/* =========================================================================
+ * AVD Hardware Instruction Opcodes & Field Packers (T8142 / Rev 4)
+ * ========================================================================= */
+#define AVD_ALIGN_BYTES         256u
+#define AVD_MAX_SURFACES        128u
+#define AVD_MAX_SLICES          512u
+#define AVD_MAX_EP_OFFSETS      1024u
+#define AVD_BS_BUF_BYTES        (8u * 1024u * 1024u)
+#define AVD_SLICE_CTRL_BYTES    (512u * 1024u)
+
+#define AVD_OP_EXEC             0x2b000000u
+#define AVD_OP_EXEC_START_REV4  (1u << 9)
+#define AVD_OP_EXEC_END         (1u << 10)
+
+#define AVD_OP_HDR              0x2db00000u
+#define AVD_OP_HDR_CONST        0x000002e0u
+#define AVD_OP_HDR_DECOMP       (1u << 12)
+#define AVD_OP_HDR_INTRA        (1u << 13)
+#define AVD_OP_HDR_PIPE_STATE   (1u << 19)
+
+#define AVD_OP_CODED_DATA       0x2d800000u
+#define AVD_OP_QP               0x2d900000u
+#define AVD_OP_DBLK             0x2da00000u
+#define AVD_OP_REF              0x2dc00000u
+#define AVD_OP_WEIGHTS_HDR      0x2dd00000u
+#define AVD_OP_WEIGHTS          0x2de00000u
+#define AVD_OP_OFFSETS          0x2df00000u
+#define AVD_OP_SL_DIM_START     0x2a000000u
+#define AVD_OP_SL_LOC           0x2c000000u
+#define AVD_OP_SL_REF           0x2d000000u
+
+#define AVD_HDR_FEAT_H264       10u
+#define AVD_HDR_FEAT_PIPE_EN    (3u << 4)
+#define AVD_HDR_FEAT_H26X       (1u << 20)
+#define AVD_HDR_FEAT_COMMON     (1u << 21)
+
+#define AVD_REF_FLAG_CONST      (1u << 24)
+#define AVD_REF_FLAG_LONG       (1u << 17)
+
+#define AVD_H264_SCL_DIMS       (0x01000000u | ((64u / 4u) << 5) | (((16u / 4u) << 5) - 1u))
+#define AVD_HEVC_SCL_DIMS       0x0127ffffu
+#define AVD_HEVC_DMA_CONFIG     (1u << 26)
+
+#define AVD_HEVC_NEW_TILE_ID    (1u << 0)
+#define AVD_HEVC_NEW_SLICE      (1u << 1)
+
+/* =========================================================================
+ * Profile & Decoder State Structures
+ * ========================================================================= */
+enum aurora_avd_profile_id {
+   AURORA_PROF_UNKNOWN = 0,
+   AURORA_PROF_H264,
+   AURORA_PROF_HEVC_MAIN,
+   AURORA_PROF_HEVC_MAIN10,
+};
 
 struct aurora_video_processor_enum {
    UINT32 marker;
 };
 
+struct aurora_video_decoder_output_view {
+   struct aurora_resource *res;
+   GUID profile;
+   UINT mip_slice;
+   UINT first_array_slice;
+   UINT array_size;
+};
+
+struct aurora_avd_dma_buf {
+   uint64_t handle;
+   uint64_t iova;
+   uint8_t *cpu;
+   uint64_t size;
+};
+
+struct aurora_avd_comp_layout {
+   uint32_t offsets[4];
+   uint32_t size;
+};
+
+struct aurora_avd_surface_slot {
+   struct aurora_avd_dma_buf dma;
+   uint32_t coded_w;
+   uint32_t coded_h;
+   uint32_t bpl;
+   uint32_t bit_depth;
+   uint64_t y_off;
+   uint64_t uv_off;
+   uint64_t comp_off;
+   uint64_t mv_off;
+   struct aurora_avd_comp_layout comp;
+   bool hevc_is_intra;
+   bool valid;
+};
+
+struct aurora_video_decoder {
+   HANDLE avd_handle;
+   AURORA_AVD_CAPS_OUT caps;
+   enum aurora_avd_profile_id profile;
+   DXGI_FORMAT output_format;
+   UINT sample_width;
+   UINT sample_height;
+   UINT config_bitstream_raw;
+
+   /* Per-DXVA-surface-index DMA buffers (hold decoded NV12/P010 + compressed ref + MV). */
+   struct aurora_avd_surface_slot surfaces[AVD_MAX_SURFACES];
+
+   /* Reusable DMA buffers for bitstream and codec scratch. */
+   struct aurora_avd_dma_buf bs_dma;
+   struct aurora_avd_dma_buf scratch_dma;
+   struct aurora_avd_dma_buf tile_scratch_dma;
+
+   /* Active frame state between BeginFrame / SubmitBuffers / EndFrame. */
+   struct aurora_video_decoder_output_view *cur_view;
+   bool frame_active;
+   bool frame_decoded;
+
+   uint8_t pic_buf[4096];
+   UINT pic_size;
+   uint8_t qm_buf[4096];
+   UINT qm_size;
+   uint8_t *slc_buf;
+   UINT slc_cap;
+   UINT slc_size;
+   UINT bs_size;
+
+   /* Scratch instruction submit buffer (allocated once per decoder). */
+   AURORA_AVD_SUBMIT_IN *submit_in;
+   uint32_t submit_in_max_words;
+   uint64_t frames_submitted;
+};
+
+/* =========================================================================
+ * Helper Utilities
+ * ========================================================================= */
+static inline uint32_t
+avd_align_up(uint32_t v, uint32_t a)
+{
+   return (v + a - 1u) & ~(a - 1u);
+}
+
+static inline uint32_t
+avd_div_up(uint32_t v, uint32_t d)
+{
+   return (v + d - 1u) / d;
+}
+
+static inline uint32_t
+avd_roundup_pow2(uint32_t v)
+{
+   if (v <= 1u)
+      return 1u;
+   v--;
+   v |= v >> 1;
+   v |= v >> 2;
+   v |= v >> 4;
+   v |= v >> 8;
+   v |= v >> 16;
+   return v + 1u;
+}
+
+static inline uint32_t
+avd_ceil_log2(uint32_t v)
+{
+   uint32_t n = 0;
+   if (v <= 1u)
+      return 0;
+   v--;
+   while (v > 0u) {
+      v >>= 1;
+      n++;
+   }
+   return n;
+}
+
+static void
+avd_calc_tile_meta(uint32_t w, uint32_t h, uint32_t bpb, uint32_t tile_dim,
+                   uint32_t meta_hdr_bytes, uint32_t *tile, uint32_t *meta)
+{
+   uint32_t tw = avd_div_up(w, tile_dim);
+   uint32_t th = avd_div_up(h, tile_dim);
+   uint32_t tb = tile_dim * tile_dim * avd_div_up(bpb, 8u);
+   *tile = avd_align_up(tw * th * tb, 16u);
+   uint32_t mw = avd_roundup_pow2(tw);
+   uint32_t mh = avd_roundup_pow2(th);
+   *meta = avd_align_up(mw * mh * meta_hdr_bytes, 16u);
+}
+
+static void
+avd_fill_comp_420(struct aurora_avd_comp_layout *comp, uint32_t bit_depth,
+                  uint32_t width, uint32_t height)
+{
+   uint32_t y = 0, y_meta = 0, uv = 0, uv_meta = 0;
+   avd_calc_tile_meta(width, height, bit_depth, 32u, 32u, &y, &y_meta);
+   avd_calc_tile_meta(width / 2u, height / 2u, bit_depth * 2u, 16u, 8u, &uv, &uv_meta);
+   comp->offsets[0] = y;
+   comp->offsets[1] = 0u;
+   comp->offsets[2] = y + y_meta + uv;
+   comp->offsets[3] = y + y_meta;
+   comp->size = y + y_meta + uv + uv_meta;
+}
+
+static bool
+avd_probe_caps(AURORA_AVD_CAPS_OUT *out)
+{
+   memset(out, 0, sizeof(*out));
+   HANDLE h = CreateFileA(AURORA_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+   if (h == INVALID_HANDLE_VALUE)
+      return false;
+   DWORD br = 0;
+   BOOL ok = DeviceIoControl(h, IOCTL_AVD_GET_CAPS, NULL, 0, out, sizeof(*out), &br, NULL);
+   CloseHandle(h);
+   return ok && br >= sizeof(*out) && out->Ready && out->QfwActive;
+}
+
+static bool
+avd_dma_alloc(HANDLE h, uint64_t size, struct aurora_avd_dma_buf *buf)
+{
+   memset(buf, 0, sizeof(*buf));
+   if (h == INVALID_HANDLE_VALUE || size == 0u)
+      return false;
+   AURORA_AVD_ALLOC_BUF_IN in = { .Size = size, .Flags = 0, .Reserved = 0 };
+   AURORA_AVD_ALLOC_BUF_OUT out;
+   memset(&out, 0, sizeof(out));
+   DWORD br = 0;
+   if (!DeviceIoControl(h, IOCTL_AVD_ALLOC_BUF, &in, sizeof(in),
+                        &out, sizeof(out), &br, NULL) || br < sizeof(out))
+      return false;
+   buf->handle = out.Handle;
+   buf->iova = out.Iova;
+   buf->cpu = (uint8_t *)(uintptr_t)out.UserVa;
+   buf->size = out.Size;
+   if (buf->cpu && buf->size > 0u)
+      memset(buf->cpu, 0, (size_t)buf->size);
+   return buf->handle != 0u && buf->iova != 0u && buf->cpu != NULL;
+}
+
+static void
+avd_dma_free(HANDLE h, struct aurora_avd_dma_buf *buf)
+{
+   if (h != INVALID_HANDLE_VALUE && buf->handle != 0u) {
+      AURORA_AVD_FREE_BUF_IN in = { .Handle = buf->handle };
+      DWORD br = 0;
+      (void)DeviceIoControl(h, IOCTL_AVD_FREE_BUF, &in, sizeof(in), NULL, 0, &br, NULL);
+   }
+   memset(buf, 0, sizeof(*buf));
+}
+
+static bool
+avd_ensure_dma_size(HANDLE h, struct aurora_avd_dma_buf *buf, uint64_t need)
+{
+   if (buf->handle != 0u && buf->size >= need)
+      return true;
+   avd_dma_free(h, buf);
+   return avd_dma_alloc(h, need, buf);
+}
+
+static enum aurora_avd_profile_id
+guid_to_profile(const GUID *g)
+{
+   if (!g)
+      return AURORA_PROF_UNKNOWN;
+   if (memcmp(g, &AURORA_DXVA_H264_VLD_NOFGT, sizeof(GUID)) == 0)
+      return AURORA_PROF_H264;
+   if (memcmp(g, &AURORA_DXVA_HEVC_VLD_MAIN, sizeof(GUID)) == 0)
+      return AURORA_PROF_HEVC_MAIN;
+   if (memcmp(g, &AURORA_DXVA_HEVC_VLD_MAIN10, sizeof(GUID)) == 0)
+      return AURORA_PROF_HEVC_MAIN10;
+   return AURORA_PROF_UNKNOWN;
+}
+
+static bool
+profile_supported_by_caps(enum aurora_avd_profile_id p, const AURORA_AVD_CAPS_OUT *caps)
+{
+   switch (p) {
+   case AURORA_PROF_H264:
+      return (caps->Capabilities & AURORA_AVD_CAP_H264) != 0u;
+   case AURORA_PROF_HEVC_MAIN:
+   case AURORA_PROF_HEVC_MAIN10:
+      return (caps->Capabilities & AURORA_AVD_CAP_HEVC) != 0u;
+   default:
+      return false;
+   }
+}
+
+static bool
+profile_format_ok(enum aurora_avd_profile_id p, DXGI_FORMAT fmt)
+{
+   switch (p) {
+   case AURORA_PROF_H264:
+      return fmt == DXGI_FORMAT_NV12;
+   case AURORA_PROF_HEVC_MAIN:
+      return fmt == DXGI_FORMAT_NV12;
+   case AURORA_PROF_HEVC_MAIN10:
+      return fmt == DXGI_FORMAT_P010 || fmt == DXGI_FORMAT_NV12;
+   default:
+      return false;
+   }
+}
+
+/* =========================================================================
+ * Instruction Stream Builder
+ * ========================================================================= */
+struct avd_prog {
+   uint32_t *words;
+   uint32_t cap;
+   uint32_t n;
+   bool overflow;
+};
+
+static inline void
+pb_push(struct avd_prog *pb, uint32_t w)
+{
+   if (pb->n < pb->cap)
+      pb->words[pb->n++] = w;
+   else
+      pb->overflow = true;
+}
+
+static inline void
+pb_pusha(struct avd_prog *pb, uint64_t addr)
+{
+   pb_push(pb, (uint32_t)(addr & 0xffffffffu));
+   pb_push(pb, (uint32_t)(addr >> 32));
+}
+
+static inline void
+pb_push_comp(struct avd_prog *pb, uint64_t comp_base, const uint32_t offsets[4])
+{
+   for (int i = 0; i < 4; ++i)
+      pb_pusha(pb, comp_base + offsets[i]);
+}
+
+/* =========================================================================
+ * Surface Pool & Output Copy
+ * ========================================================================= */
+static struct aurora_avd_surface_slot *
+avd_get_or_alloc_surface(struct aurora_video_decoder *dec, uint32_t idx,
+                         uint32_t coded_w, uint32_t coded_h, uint32_t bit_depth,
+                         bool is_hevc)
+{
+   if (idx >= AVD_MAX_SURFACES)
+      return NULL;
+   struct aurora_avd_surface_slot *slot = &dec->surfaces[idx];
+   uint32_t bpp = (bit_depth > 8u) ? 2u : 1u;
+   uint32_t bpl = avd_align_up(coded_w, 64u) * bpp;
+   uint32_t ah = avd_align_up(coded_h, 16u);
+
+   if (slot->valid && slot->coded_w == coded_w && slot->coded_h == coded_h &&
+       slot->bit_depth == bit_depth && slot->bpl == bpl)
+      return slot;
+
+   struct aurora_avd_comp_layout comp;
+   avd_fill_comp_420(&comp, bit_depth, avd_align_up(coded_w, 64u), ah);
+
+   uint64_t y_size = (uint64_t)bpl * ah;
+   uint64_t uv_size = (uint64_t)bpl * (ah / 2u);
+   uint64_t comp_off = avd_align_up((uint32_t)(y_size + uv_size), AVD_ALIGN_BYTES);
+   uint64_t mv_off = avd_align_up((uint32_t)(comp_off + comp.size), AVD_ALIGN_BYTES);
+   uint64_t mv_size;
+   if (is_hevc) {
+      mv_size = (uint64_t)avd_div_up(avd_align_up(coded_w, 64u), 64u) *
+                avd_div_up(ah, 64u) * 256u;
+   } else {
+      uint32_t per_mb = (dec->caps.Quirks & AURORA_AVD_QUIRK_H264_MV_128) ? 128u : 64u;
+      mv_size = (uint64_t)(avd_div_up(coded_w, 16u) + 1u) *
+                (avd_div_up(coded_h, 16u) + 1u) * per_mb;
+   }
+   uint64_t total = avd_align_up((uint32_t)(mv_off + mv_size + 256u), 4096u);
+
+   if (!avd_ensure_dma_size(dec->avd_handle, &slot->dma, total)) {
+      slot->valid = false;
+      return NULL;
+   }
+   slot->coded_w = coded_w;
+   slot->coded_h = coded_h;
+   slot->bpl = bpl;
+   slot->bit_depth = bit_depth;
+   slot->y_off = 0u;
+   slot->uv_off = y_size;
+   slot->comp_off = comp_off;
+   slot->mv_off = mv_off;
+   slot->comp = comp;
+   slot->hevc_is_intra = false;
+   slot->valid = true;
+   return slot;
+}
+
+static void
+avd_copy_surface_to_output_view(const struct aurora_avd_surface_slot *slot,
+                                const struct aurora_video_decoder_output_view *view)
+{
+   if (!slot || !slot->valid || !slot->dma.cpu || !view || !view->res || !view->res->yuv_cpu)
+      return;
+   struct aurora_resource *res = view->res;
+   UINT slice = view->first_array_slice;
+   if (slice >= MAX2(res->array_size, 1u))
+      slice = 0u;
+
+   uint8_t *dst_base = res->yuv_cpu + (size_t)slice * res->yuv_slice_pitch;
+   uint32_t dst_pitch = res->yuv_row_pitch;
+   uint32_t dst_h = res->height;
+   uint32_t bpp = (res->dxgi_format == DXGI_FORMAT_P010) ? 2u : 1u;
+   uint32_t src_bpp = (slot->bit_depth > 8u) ? 2u : 1u;
+
+   uint32_t copy_w_px = MIN2(res->width, slot->coded_w);
+   uint32_t copy_h_px = MIN2(dst_h, slot->coded_h);
+   const uint8_t *src_y = slot->dma.cpu + slot->y_off;
+   const uint8_t *src_uv = slot->dma.cpu + slot->uv_off;
+   uint8_t *dst_y = dst_base;
+   uint8_t *dst_uv = dst_base + (size_t)dst_h * dst_pitch;
+
+   if (bpp == src_bpp) {
+      uint32_t row_bytes = copy_w_px * bpp;
+      if (dst_pitch == slot->bpl && dst_h == slot->coded_h) {
+         memcpy(dst_y, src_y, (size_t)dst_pitch * copy_h_px);
+         memcpy(dst_uv, src_uv, (size_t)dst_pitch * ((copy_h_px + 1u) / 2u));
+      } else {
+         for (uint32_t y = 0; y < copy_h_px; ++y)
+            memcpy(dst_y + (size_t)y * dst_pitch, src_y + (size_t)y * slot->bpl, row_bytes);
+         uint32_t uv_h = (copy_h_px + 1u) / 2u;
+         for (uint32_t y = 0; y < uv_h; ++y)
+            memcpy(dst_uv + (size_t)y * dst_pitch, src_uv + (size_t)y * slot->bpl, row_bytes);
+      }
+   } else if (src_bpp == 2u && bpp == 1u) {
+      /* 10-bit P010 -> 8-bit NV12 downsample fallback if caller chose NV12 on Main10. */
+      for (uint32_t y = 0; y < copy_h_px; ++y) {
+         const uint16_t *sy = (const uint16_t *)(src_y + (size_t)y * slot->bpl);
+         uint8_t *dy = dst_y + (size_t)y * dst_pitch;
+         for (uint32_t x = 0; x < copy_w_px; ++x)
+            dy[x] = (uint8_t)(sy[x] >> 8);
+      }
+      uint32_t uv_h = (copy_h_px + 1u) / 2u;
+      for (uint32_t y = 0; y < uv_h; ++y) {
+         const uint16_t *suv = (const uint16_t *)(src_uv + (size_t)y * slot->bpl);
+         uint8_t *duv = dst_uv + (size_t)y * dst_pitch;
+         for (uint32_t x = 0; x < copy_w_px; ++x)
+            duv[x] = (uint8_t)(suv[x] >> 8);
+      }
+   }
+}
+
+/* =========================================================================
+ * H.264 Hardware Decoder Packer (DXVA_PicParams_H264 + Slice_H264_Long)
+ * ========================================================================= */
+static const uint8_t h264_zz4[16] = {
+    0,  1,  4,  8,  5,  2,  3,  6,
+    9, 12, 13, 10,  7, 11, 14, 15,
+};
+
+static const uint8_t h264_zz8[64] = {
+    0,  1,  8, 16,  9,  2,  3, 10,
+   17, 24, 32, 25, 18, 11,  4,  5,
+   12, 19, 26, 33, 40, 48, 41, 34,
+   27, 20, 13,  6,  7, 14, 21, 28,
+   35, 42, 49, 56, 57, 50, 43, 36,
+   29, 22, 15, 23, 30, 37, 44, 51,
+   58, 59, 52, 45, 38, 31, 39, 46,
+   53, 60, 61, 54, 47, 55, 62, 63,
+};
+
+static const uint32_t h264_default_8x8_intra[16] = {
+   0x060a0d10u, 0x0a0b1012u, 0x0d101217u, 0x10121719u,
+   0x1217191bu, 0x17191b1du, 0x191b1d1fu, 0x1b1d1f21u,
+   0x1217191bu, 0x17191b1du, 0x191b1d1fu, 0x1b1d1f21u,
+   0x1d1f2124u, 0x1f212426u, 0x21242628u, 0x2426282au,
+};
+static const uint32_t h264_default_8x8_inter[16] = {
+   0x090d0f11u, 0x0d0d1113u, 0x0f111315u, 0x11131516u,
+   0x13151618u, 0x15161819u, 0x1618191bu, 0x18191b1cu,
+   0x13151618u, 0x15161819u, 0x1618191bu, 0x18191b1cu,
+   0x191b1c1eu, 0x1b1c1e20u, 0x1c1e2021u, 0x1e202123u,
+};
+
+static bool
+h264_find_slice_data(const uint8_t *nal, uint32_t len, uint32_t header_len, uint32_t *out_off)
+{
+   if (header_len <= 1u) {
+      if (len <= header_len)
+         return false;
+      *out_off = header_len;
+      return true;
+   }
+   uint32_t pos = 2u, bytes_read = 2u;
+   while (bytes_read < header_len && pos < len) {
+      if (nal[pos - 2u] != 0x00u || nal[pos - 1u] != 0x00u || nal[pos] != 0x03u)
+         bytes_read++;
+      pos++;
+   }
+   if (pos >= len)
+      return false;
+   *out_off = pos;
+   return true;
+}
+
+static bool
+h264_scaling_is_flat(const AURORA_DXVA_PicParams_H264 *pic,
+                     const AURORA_DXVA_Qmatrix_H264 *qm)
+{
+   if (!qm)
+      return true;
+   for (int i = 0; i < 6; ++i)
+      for (int j = 0; j < 16; ++j)
+         if (qm->bScalingLists4x4[i][j] != 16u)
+            return false;
+   if (pic->transform_8x8_mode_flag) {
+      for (int i = 0; i < 2; ++i)
+         for (int j = 0; j < 64; ++j)
+            if (qm->bScalingLists8x8[i][j] != 16u)
+               return false;
+   }
+   return true;
+}
+
+static void
+h264_emit_scaling(struct avd_prog *pb, const AURORA_DXVA_PicParams_H264 *pic,
+                  const AURORA_DXVA_Qmatrix_H264 *qm)
+{
+   if (!qm || h264_scaling_is_flat(pic, qm)) {
+      pb_push(pb, 0u);
+      return;
+   }
+   uint8_t r4[6][16];
+   uint8_t r8[2][64];
+   for (int i = 0; i < 6; ++i)
+      for (int j = 0; j < 16; ++j)
+         r4[i][h264_zz4[j]] = qm->bScalingLists4x4[i][j];
+   for (int i = 0; i < 2; ++i)
+      for (int j = 0; j < 64; ++j)
+         r8[i][h264_zz8[j]] = qm->bScalingLists8x8[i][j];
+
+   pb_push(pb, AVD_H264_SCL_DIMS);
+   for (int i = 0; i < 6; ++i) {
+      for (int j = 0; j < 16; j += 4) {
+         pb_push(pb, ((uint32_t)r4[i][j + 0] << 24) |
+                     ((uint32_t)r4[i][j + 1] << 16) |
+                     ((uint32_t)r4[i][j + 2] << 8) |
+                     ((uint32_t)r4[i][j + 3]));
+      }
+   }
+   static const uint8_t sub8[16] = {
+       0,  8, 16, 24,
+       4, 12, 20, 28,
+      32, 40, 48, 56,
+      36, 44, 52, 60,
+   };
+   if (pic->transform_8x8_mode_flag) {
+      for (int i = 0; i < 2; ++i) {
+         for (int j = 0; j < 16; ++j) {
+            uint8_t p = sub8[j];
+            pb_push(pb, ((uint32_t)r8[i][p + 0] << 24) |
+                        ((uint32_t)r8[i][p + 1] << 16) |
+                        ((uint32_t)r8[i][p + 2] << 8) |
+                        ((uint32_t)r8[i][p + 3]));
+         }
+      }
+   } else {
+      for (int i = 0; i < 16; ++i) pb_push(pb, h264_default_8x8_intra[i]);
+      for (int i = 0; i < 16; ++i) pb_push(pb, h264_default_8x8_inter[i]);
+   }
+}
+
+static HRESULT
+avd_decode_h264_frame(struct aurora_video_decoder *dec)
+{
+   if (dec->pic_size < sizeof(AURORA_DXVA_PicParams_H264) ||
+       dec->slc_size < sizeof(AURORA_DXVA_Slice_H264_Long) ||
+       dec->bs_size == 0u || !dec->cur_view)
+      return E_INVALIDARG;
+
+   const AURORA_DXVA_PicParams_H264 *pic = (const AURORA_DXVA_PicParams_H264 *)dec->pic_buf;
+   const AURORA_DXVA_Qmatrix_H264 *qm =
+      (dec->qm_size >= sizeof(AURORA_DXVA_Qmatrix_H264))
+         ? (const AURORA_DXVA_Qmatrix_H264 *)dec->qm_buf : NULL;
+   const AURORA_DXVA_Slice_H264_Long *slices = (const AURORA_DXVA_Slice_H264_Long *)dec->slc_buf;
+   uint32_t num_slices = dec->slc_size / (uint32_t)sizeof(AURORA_DXVA_Slice_H264_Long);
+   if (num_slices == 0u || num_slices > AVD_MAX_SLICES)
+      return E_INVALIDARG;
+
+   if (!pic->frame_mbs_only_flag || pic->field_pic_flag || pic->MbaffFrameFlag ||
+       pic->chroma_format_idc > 1u || pic->bit_depth_luma_minus8 != 0u ||
+       pic->num_slice_groups_minus1 != 0u)
+      return E_NOTIMPL;
+
+   uint32_t mb_w = (uint32_t)pic->wFrameWidthInMbsMinus1 + 1u;
+   uint32_t mb_h = (uint32_t)pic->wFrameHeightInMbsMinus1 + 1u;
+   uint32_t w = mb_w * 16u;
+   uint32_t h = mb_h * 16u;
+
+   uint32_t curr_idx = pic->CurrPic.Index7Bits;
+   struct aurora_avd_surface_slot *dst = avd_get_or_alloc_surface(dec, curr_idx, w, h, 8u, false);
+   if (!dst)
+      return E_OUTOFMEMORY;
+
+   /* Scratch regions for H.264 (16 KiB-aligned matching Apple Silicon PAGE_SIZE;
+    * T8142 H264_MV_128 doubles per-MB metadata stride so generous sizing avoids
+    * any cross-region clobber between lf_above_info and mv_above_info). */
+   uint32_t sz_pipe   = avd_align_up(0x200u, 16384u);
+   uint32_t sz_above  = avd_align_up(mb_w * 64u, 16384u);
+   uint32_t sz_ip     = avd_align_up(8u * 8u * mb_w, 16384u);
+   uint32_t sz_lf     = avd_align_up(8u * 32u * mb_w, 16384u);
+   uint32_t sz_lf_inf = avd_align_up(128u * mb_w, 16384u);
+   uint32_t sz_mv_inf = avd_align_up(128u * mb_w, 16384u);
+   uint64_t off_pipe   = 0u;
+   uint64_t off_above  = off_pipe + sz_pipe;
+   uint64_t off_ip     = off_above + sz_above;
+   uint64_t off_lf     = off_ip + sz_ip;
+   uint64_t off_lf_inf = off_lf + sz_lf;
+   uint64_t off_mv_inf = off_lf_inf + sz_lf_inf;
+   uint64_t scratch_total = avd_align_up((uint32_t)(off_mv_inf + sz_mv_inf), 16384u);
+   if (!avd_ensure_dma_size(dec->avd_handle, &dec->scratch_dma, scratch_total))
+      return E_OUTOFMEMORY;
+
+   /* Build compact valid DPB slot map (matching Linux avd-h264.c stream_refs). */
+   uint8_t dpb_to_slot[16];
+   uint8_t valid_dpb[16];
+   uint32_t num_valid = 0u;
+   for (uint32_t i = 0; i < 16u; ++i) {
+      dpb_to_slot[i] = 0u;
+      bool used = ((pic->UsedForReferenceFlags >> (2u * i)) & 3u) != 0u;
+      bool non_existing = ((pic->NonExistingFrameFlags >> i) & 1u) != 0u;
+      if (pic->RefFrameList[i].bPicEntry != 0xffu && used && !non_existing) {
+         dpb_to_slot[i] = (uint8_t)num_valid;
+         valid_dpb[num_valid++] = (uint8_t)i;
+      }
+   }
+
+   bool all_intra = true;
+   for (uint32_t s = 0; s < num_slices; ++s) {
+      uint8_t st = slices[s].slice_type % 5u;
+      if (st != 2u) {
+         all_intra = false;
+         break;
+      }
+   }
+   bool intra_header = (num_valid == 0u) || (pic->IntraPicFlag != 0u && all_intra);
+
+   struct avd_prog pb = {
+      .words = dec->submit_in->Words,
+      .cap = dec->submit_in_max_words,
+      .n = 0u,
+      .overflow = false,
+   };
+
+   /* Leading AVD_OP_EXEC (START_REV4 | FIFO 0). */
+   pb_push(&pb, AVD_OP_EXEC | AVD_OP_EXEC_START_REV4);
+
+   /* Picture header segment. */
+   pb_push(&pb, AVD_OP_HDR | AVD_OP_HDR_DECOMP |
+                (intra_header ? AVD_OP_HDR_INTRA : 0u) |
+                AVD_OP_HDR_CONST | AVD_OP_HDR_PIPE_STATE);
+   pb_push(&pb, (AURORA_AVD_CODEC_H264 << 24));
+   pb_push(&pb, ((h - 1u) << 16) | (w - 1u));
+   pb_push(&pb, 0u);
+   pb_push(&pb, (((h - 1u) >> 3) << 16) | ((w - 1u) >> 3));
+   pb_push(&pb, ((uint32_t)(pic->chroma_format_idc & 7u) << 24) |
+                ((uint32_t)(pic->bit_depth_chroma_minus8 & 0x1fu) << 19) |
+                ((uint32_t)(pic->bit_depth_luma_minus8 & 0xfu) << 15) |
+                (1u << 13) | (1u << 11) |
+                ((pic->transform_8x8_mode_flag ? 1u : 0u) << 7) |
+                (pic->direct_8x8_inference_flag ? 1u : 0u));
+   pb_push(&pb, ((pic->entropy_coding_mode_flag ? 1u : 0u) << 20) |
+                ((!intra_header ? 1u : 0u) << 21) |
+                ((pic->constrained_intra_pred_flag ? 1u : 0u) << 19));
+   pb_push(&pb, (((uint32_t)(int32_t)pic->chroma_qp_index_offset & 0x1fu) << 5) |
+                ((uint32_t)(int32_t)pic->second_chroma_qp_index_offset & 0x1fu));
+   pb_push(&pb, AVD_HDR_FEAT_H26X | AVD_HDR_FEAT_COMMON | AVD_HDR_FEAT_H264 |
+                AVD_HDR_FEAT_PIPE_EN);
+   pb_push(&pb, 0u);
+   pb_push(&pb, 0u);
+   pb_pusha(&pb, dec->scratch_dma.iova + off_above);
+   pb_push(&pb, 0u);
+   pb_push(&pb, 0u);
+   pb_pusha(&pb, dec->scratch_dma.iova + off_pipe);
+   pb_pusha(&pb, dec->scratch_dma.iova + off_ip);
+   pb_pusha(&pb, dec->scratch_dma.iova + off_lf);
+   pb_pusha(&pb, dec->scratch_dma.iova + off_lf_inf);
+   pb_push(&pb, 0u);
+   pb_push_comp(&pb, dst->dma.iova + dst->comp_off, dst->comp.offsets);
+   pb_pusha(&pb, dst->dma.iova + dst->y_off);
+   pb_push(&pb, dst->bpl);
+   pb_pusha(&pb, dst->dma.iova + dst->uv_off);
+   pb_push(&pb, dst->bpl);
+   pb_push(&pb, 0u);
+   pb_push(&pb, ((h - 1u) << 16) | (w - 1u));
+
+   if (!intra_header) {
+      int32_t cur_poc = MIN2(pic->CurrFieldOrderCnt[0], pic->CurrFieldOrderCnt[1]);
+      pb_push(&pb, 0u);
+      pb_pusha(&pb, dec->scratch_dma.iova + off_mv_inf);
+      pb_pusha(&pb, dst->dma.iova + dst->mv_off);
+      pb_push(&pb, 0u);
+      pb_push(&pb, 0u);
+      pb_push(&pb, 0u);
+      pb_push(&pb, 0u);
+      for (uint32_t k = 0; k < num_valid; ++k) {
+         uint32_t i = valid_dpb[k];
+         uint32_t ref_surf_idx = pic->RefFrameList[i].Index7Bits;
+         struct aurora_avd_surface_slot *ref =
+            (ref_surf_idx < AVD_MAX_SURFACES && dec->surfaces[ref_surf_idx].valid)
+               ? &dec->surfaces[ref_surf_idx] : dst;
+         int32_t delta_poc = cur_poc - pic->FieldOrderCntList[i][0];
+         uint32_t is_lt = pic->RefFrameList[i].AssociatedFlag ? 1u : 0u;
+         pb_push(&pb, (((num_valid - 1u) & 0xfu) << 28) |
+                      AVD_REF_FLAG_CONST |
+                      (is_lt ? AVD_REF_FLAG_LONG : 0u) |
+                      ((uint32_t)delta_poc & 0x1ffffu));
+         pb_push_comp(&pb, ref->dma.iova + ref->comp_off, ref->comp.offsets);
+      }
+   }
+
+   /* Scaling matrix (emits 0 if flat or absent). */
+   h264_emit_scaling(&pb, pic, qm);
+
+   /* Slice segments. */
+   const uint8_t *bs_cpu = dec->bs_dma.cpu;
+   bool cabac = pic->entropy_coding_mode_flag != 0u;
+
+   for (uint32_t s = 0; s < num_slices; ++s) {
+      const AURORA_DXVA_Slice_H264_Long *sl = &slices[s];
+      uint8_t st = sl->slice_type % 5u; /* 0=P, 1=B, 2=I */
+      if (st > 2u)
+         return E_NOTIMPL;
+      if (sl->BSNALunitDataLocation >= dec->bs_size ||
+          sl->SliceBytesInBuffer == 0u ||
+          sl->BSNALunitDataLocation + sl->SliceBytesInBuffer > dec->bs_size)
+         return E_INVALIDARG;
+
+      const uint8_t *raw = bs_cpu + sl->BSNALunitDataLocation;
+      uint32_t raw_len = sl->SliceBytesInBuffer;
+      uint32_t sc_len = 0u;
+      if (raw_len >= 4u && raw[0] == 0u && raw[1] == 0u && raw[2] == 0u && raw[3] == 1u)
+         sc_len = 4u;
+      else if (raw_len >= 3u && raw[0] == 0u && raw[1] == 0u && raw[2] == 1u)
+         sc_len = 3u;
+
+      const uint8_t *nal = raw + sc_len;
+      uint32_t nal_len = raw_len - sc_len;
+      uint32_t hdr_bits = (uint32_t)sl->BitOffsetToSliceData + 8u;
+      uint32_t hdr_bytes = (hdr_bits + (cabac ? 7u : 0u)) / 8u;
+      uint32_t data_off = 0u;
+      if (!h264_find_slice_data(nal, nal_len, hdr_bytes, &data_off))
+         return E_INVALIDARG;
+
+      uint64_t slc_iova = dec->bs_dma.iova + sl->BSNALunitDataLocation + sc_len + data_off;
+      uint32_t slc_len = nal_len - data_off;
+      uint32_t bit_off = cabac ? 0u : (hdr_bits & 7u);
+
+      pb_push(&pb, AVD_OP_CODED_DATA |
+                   ((bit_off & 0xfu) << 15) |
+                   ((uint32_t)(slc_iova >> 32) & 0x1fffu));
+      pb_push(&pb, (uint32_t)(slc_iova & 0xffffffffu));
+      pb_push(&pb, slc_len);
+
+      uint32_t mb_x = sl->first_mb_in_slice % mb_w;
+      uint32_t mb_y = sl->first_mb_in_slice / mb_w;
+      pb_push(&pb, AVD_OP_SL_LOC | ((mb_y & 0xfffu) << 12) | (mb_x & 0xfffu));
+
+      int32_t qp = 26 + (int32_t)pic->pic_init_qp_minus26 + (int32_t)sl->slice_qp_delta;
+      pb_push(&pb, AVD_OP_QP | (((uint32_t)qp & 0xffu) << 10));
+
+      pb_push(&pb, AVD_OP_DBLK |
+                   ((sl->disable_deblocking_filter_idc == 0u ? 1u : 0u) << 17) |
+                   ((sl->disable_deblocking_filter_idc != 1u ? 1u : 0u) << 16) |
+                   (((uint32_t)(int32_t)sl->slice_beta_offset_div2 & 0x1fu) << 12) |
+                   (((uint32_t)(int32_t)sl->slice_alpha_c0_offset_div2 & 0xfu) << 8));
+
+      if (st == 0u || st == 1u) {
+         uint32_t n0 = (uint32_t)sl->num_ref_idx_l0_active_minus1 + 1u;
+         if (n0 > 32u) n0 = 32u;
+         for (uint32_t i = 0; i < n0; ++i) {
+            uint8_t dpb_i = sl->RefPicList[0][i].Index7Bits;
+            uint8_t slot_i = (dpb_i < 16u) ? dpb_to_slot[dpb_i] : 0u;
+            pb_push(&pb, AVD_OP_REF | (0u << 8) | ((i & 0xfu) << 4) | (slot_i & 0xfu));
+         }
+         if (st == 1u) {
+            uint32_t n1 = (uint32_t)sl->num_ref_idx_l1_active_minus1 + 1u;
+            if (n1 > 32u) n1 = 32u;
+            for (uint32_t i = 0; i < n1; ++i) {
+               uint8_t dpb_i = sl->RefPicList[1][i].Index7Bits;
+               uint8_t slot_i = (dpb_i < 16u) ? dpb_to_slot[dpb_i] : 0u;
+               pb_push(&pb, AVD_OP_REF | (1u << 8) | ((i & 0xfu) << 4) | (slot_i & 0xfu));
+            }
+         }
+
+         bool pred_req = (pic->weighted_pred_flag && st == 0u) ||
+                         (pic->weighted_bipred_idc == 1u && st == 1u);
+         bool def_w = (pic->weighted_bipred_idc == 2u) && !pred_req;
+         pb_push(&pb, AVD_OP_WEIGHTS_HDR |
+                      ((def_w ? 1u : 0u) << 7) |
+                      ((pred_req ? 1u : 0u) << 6) |
+                      (def_w ? ((5u << 3) | 5u)
+                             : (((sl->luma_log2_weight_denom & 7u) << 3) |
+                                (sl->chroma_log2_weight_denom & 7u))));
+         if (pred_req) {
+            int32_t l_den = 1 << (sl->luma_log2_weight_denom & 7u);
+            int32_t c_den = 1 << (sl->chroma_log2_weight_denom & 7u);
+            for (uint32_t y = 0; y < 2u; ++y) {
+               if (y == 1u && st != 1u)
+                  break;
+               uint32_t to = (y == 0u) ? (uint32_t)sl->num_ref_idx_l0_active_minus1
+                                       : (uint32_t)sl->num_ref_idx_l1_active_minus1;
+               if (to >= 32u) to = 31u;
+               for (uint32_t i = 0; i <= to; ++i) {
+                  int32_t lw = sl->Weights[y][i][0][0];
+                  int32_t lo = sl->Weights[y][i][0][1];
+                  if (lw != l_den || lo != 0) {
+                     pb_push(&pb, AVD_OP_WEIGHTS | (1u << 14) | (y << 13) |
+                                  ((i & 0xfu) << 9) | ((uint32_t)lw & 0x1ffu));
+                     pb_push(&pb, AVD_OP_OFFSETS | ((uint32_t)lo & 0xffffu));
+                  }
+                  int32_t cbw = sl->Weights[y][i][1][0], cbo = sl->Weights[y][i][1][1];
+                  int32_t crw = sl->Weights[y][i][2][0], cro = sl->Weights[y][i][2][1];
+                  if (cbw != c_den || cbo != 0 || crw != c_den || cro != 0) {
+                     pb_push(&pb, AVD_OP_WEIGHTS | (2u << 14) | (y << 13) |
+                                  ((i & 0xfu) << 9) | ((uint32_t)cbw & 0x1ffu));
+                     pb_push(&pb, AVD_OP_OFFSETS | ((uint32_t)cbo & 0xffffu));
+                     pb_push(&pb, AVD_OP_WEIGHTS | (3u << 14) | (y << 13) |
+                                  ((i & 0xfu) << 9) | ((uint32_t)crw & 0x1ffu));
+                     pb_push(&pb, AVD_OP_OFFSETS | ((uint32_t)cro & 0xffffu));
+                  }
+               }
+            }
+         }
+      }
+
+      if (sl->first_mb_in_slice == 0u) {
+         pb_push(&pb, AVD_OP_SL_DIM_START);
+         pb_push(&pb, (((mb_h - 1u) & 0xfffu) << 12) | ((mb_w - 1u) & 0xfffu));
+      }
+
+      pb_push(&pb, AVD_OP_SL_REF |
+                   ((st == 1u ? 1u : 0u) << 18) |
+                   ((st == 2u ? 1u : 0u) << 17) |
+                   ((st == 0u ? 1u : 0u) << 16) |
+                   (((st == 1u && !sl->direct_spatial_mv_pred_flag) ? 1u : 0u) << 15) |
+                   (((uint32_t)sl->num_ref_idx_l0_active_minus1 & 0x1fu) << 11) |
+                   (((uint32_t)sl->num_ref_idx_l1_active_minus1 & 0xfu) << 7) |
+                   ((sl->cabac_init_idc == 2u ? 1u : 0u) << 6) |
+                   ((sl->cabac_init_idc == 1u ? 1u : 0u) << 5));
+
+      if (st == 1u) {
+         uint8_t dpb_i = sl->RefPicList[1][0].Index7Bits;
+         struct aurora_avd_surface_slot *mv_ref = dst;
+         if (dpb_i < 16u && pic->RefFrameList[dpb_i].bPicEntry != 0xffu) {
+            uint8_t si = pic->RefFrameList[dpb_i].Index7Bits;
+            if (si < AVD_MAX_SURFACES && dec->surfaces[si].valid)
+               mv_ref = &dec->surfaces[si];
+         }
+         pb_pusha(&pb, mv_ref->dma.iova + mv_ref->mv_off);
+      }
+
+      pb_push(&pb, AVD_OP_EXEC | ((s == num_slices - 1u) ? AVD_OP_EXEC_END : 0u));
+   }
+
+   if (pb.overflow)
+      return E_OUTOFMEMORY;
+
+   dec->submit_in->Codec = AURORA_AVD_CODEC_H264;
+   dec->submit_in->ProgWords = pb.n;
+   dec->submit_in->PpKicks = 1u;
+   dec->submit_in->TimeoutMs = 2000u;
+   dec->submit_in->Flags = 0u;
+   dec->submit_in->Reserved = 0u;
+
+   AURORA_AVD_SUBMIT_OUT out;
+   memset(&out, 0, sizeof(out));
+   DWORD br = 0;
+   size_t in_bytes = offsetof(AURORA_AVD_SUBMIT_IN, Words) + (size_t)pb.n * sizeof(uint32_t);
+   if (!DeviceIoControl(dec->avd_handle, IOCTL_AVD_SUBMIT, dec->submit_in, (DWORD)in_bytes,
+                        &out, sizeof(out), &br, NULL)) {
+      aurora_log_err("AVD H.264 IOCTL_AVD_SUBMIT failed gle=%lu", (unsigned long)GetLastError());
+      return E_FAIL;
+   }
+   if (out.Status != 0u || out.DartError != 0u) {
+      aurora_log_err("AVD H.264 decode error st=%u vp=%u desc=%u dart=0x%x@0x%llx vpst=%08x/%08x",
+                     out.Status, out.VpUsed, out.DescStatus, out.DartError,
+                     (unsigned long long)out.DartFaultAddr, out.VpStatus[0], out.VpStatus[1]);
+      return E_FAIL;
+   }
+
+   dec->frames_submitted++;
+   avd_copy_surface_to_output_view(dst, dec->cur_view);
+   return S_OK;
+}
+
+/* =========================================================================
+ * HEVC Bitstream Slice Header Parser (ITU-T H.265 7.3.6.1) + Hardware Packer
+ * ========================================================================= */
+struct hevc_br {
+   const uint8_t *data;
+   uint32_t len;
+   uint32_t byte_pos; /* next raw byte index to load */
+   uint32_t zeros;    /* consecutive 0x00 bytes seen in raw stream */
+   uint8_t cur_byte;
+   uint32_t bits_left;
+   bool err;
+};
+
+static void
+hevc_br_init(struct hevc_br *br, const uint8_t *data, uint32_t len)
+{
+   br->data = data;
+   br->len = len;
+   br->byte_pos = 0u;
+   br->zeros = 0u;
+   br->cur_byte = 0u;
+   br->bits_left = 0u;
+   br->err = false;
+}
+
+static bool
+hevc_br_next_byte(struct hevc_br *br)
+{
+   while (br->byte_pos < br->len) {
+      uint8_t b = br->data[br->byte_pos++];
+      if (br->zeros >= 2u && b == 0x03u) {
+         br->zeros = 0u;
+         continue; /* skip emulation prevention byte */
+      }
+      br->zeros = (b == 0x00u) ? (br->zeros + 1u) : 0u;
+      br->cur_byte = b;
+      br->bits_left = 8u;
+      return true;
+   }
+   br->err = true;
+   br->cur_byte = 0u;
+   br->bits_left = 0u;
+   return false;
+}
+
+static uint32_t
+hevc_br_u1(struct hevc_br *br)
+{
+   if (br->bits_left == 0u && !hevc_br_next_byte(br))
+      return 0u;
+   br->bits_left--;
+   return (br->cur_byte >> br->bits_left) & 1u;
+}
+
+static uint32_t
+hevc_br_u(struct hevc_br *br, uint32_t n)
+{
+   uint32_t v = 0u;
+   while (n > 0u) {
+      if (br->bits_left == 0u && !hevc_br_next_byte(br))
+         return v;
+      uint32_t take = MIN2(n, br->bits_left);
+      br->bits_left -= take;
+      v = (v << take) | ((br->cur_byte >> br->bits_left) & ((1u << take) - 1u));
+      n -= take;
+   }
+   return v;
+}
+
+static void
+hevc_br_skip(struct hevc_br *br, uint32_t n)
+{
+   while (n > 32u) {
+      (void)hevc_br_u(br, 32u);
+      n -= 32u;
+   }
+   if (n > 0u)
+      (void)hevc_br_u(br, n);
+}
+
+static uint32_t
+hevc_br_ue(struct hevc_br *br)
+{
+   uint32_t lz = 0u;
+   while (!br->err && hevc_br_u1(br) == 0u) {
+      lz++;
+      if (lz > 31u) {
+         br->err = true;
+         return 0u;
+      }
+   }
+   if (lz == 0u)
+      return 0u;
+   return ((1u << lz) - 1u) + hevc_br_u(br, lz);
+}
+
+static int32_t
+hevc_br_se(struct hevc_br *br)
+{
+   uint32_t v = hevc_br_ue(br);
+   return (v & 1u) ? (int32_t)((v + 1u) >> 1) : -(int32_t)(v >> 1);
+}
+
+static void
+hevc_br_byte_align(struct hevc_br *br)
+{
+   (void)hevc_br_u1(br); /* alignment_bit_equal_to_one */
+   if (br->bits_left > 0u)
+      hevc_br_skip(br, br->bits_left);
+}
+
+struct hevc_parsed_slice {
+   uint32_t nal_offset;       /* offset of NAL (after start code) inside bs_dma */
+   uint32_t nal_size;         /* bytes of NAL (after start code) */
+   uint32_t data_byte_offset; /* CABAC payload offset relative to nal_offset */
+   uint32_t slice_segment_addr;
+   uint8_t slice_type;        /* 0=B, 1=P, 2=I */
+   bool dependent;
+   bool temporal_mvp_en;
+   bool sao_luma;
+   bool sao_chroma;
+   bool mvd_l1_zero;
+   bool cabac_init;
+   bool collocated_from_l0;
+   uint8_t collocated_ref_idx;
+   uint8_t five_minus_merge;
+   uint8_t num_l0_m1;
+   uint8_t num_l1_m1;
+   uint8_t ref_idx_l0[16];    /* compact AVD DPB slots */
+   uint8_t ref_idx_l1[16];
+   int8_t slice_qp_delta;
+   int8_t slice_cb_qp_offset;
+   int8_t slice_cr_qp_offset;
+   bool dblk_disabled;
+   int8_t beta_offset_div2;
+   int8_t tc_offset_div2;
+   bool lf_across_slices;
+   bool has_weights;
+   uint8_t luma_log2_weight_denom;
+   int8_t delta_chroma_log2_weight_denom;
+   int8_t delta_luma_w[2][16];
+   int8_t luma_off[2][16];
+   int8_t delta_chroma_w[2][16][2];
+   int8_t chroma_off[2][16][2];
+   uint32_t num_ep_offsets;
+   uint32_t ep_first_idx;
+};
+
+static bool
+hevc_parse_slice_header(const AURORA_DXVA_PicParams_HEVC *pic,
+                        const uint8_t dpb_to_slot[15],
+                        const uint8_t *nal, uint32_t nal_len,
+                        uint32_t pic_in_ctbs_size,
+                        const struct hevc_parsed_slice *prev_indep,
+                        struct hevc_parsed_slice *sl,
+                        uint32_t *ep_pool, uint32_t *ep_pool_used)
+{
+   if (nal_len < 3u)
+      return false;
+   struct hevc_br br;
+   hevc_br_init(&br, nal, nal_len);
+
+   uint32_t nal_hdr = hevc_br_u(&br, 16u);
+   uint32_t nal_type = (nal_hdr >> 9) & 0x3fu;
+   bool first_slice = hevc_br_u1(&br) != 0u;
+   if (nal_type >= 16u && nal_type <= 23u)
+      (void)hevc_br_u1(&br); /* no_output_of_prior_pics_flag */
+   (void)hevc_br_ue(&br);    /* slice_pic_parameter_set_id */
+
+   bool dep = false;
+   uint32_t slice_addr = 0u;
+   if (!first_slice) {
+      if (pic->dependent_slice_segments_enabled_flag)
+         dep = hevc_br_u1(&br) != 0u;
+      uint32_t addr_bits = avd_ceil_log2(pic_in_ctbs_size);
+      if (addr_bits > 0u)
+         slice_addr = hevc_br_u(&br, addr_bits);
+   }
+
+   if (dep) {
+      if (!prev_indep)
+         return false;
+      *sl = *prev_indep;
+      sl->dependent = true;
+      sl->slice_segment_addr = slice_addr;
+      sl->num_ep_offsets = 0u;
+      sl->ep_first_idx = *ep_pool_used;
+   } else {
+      memset(sl, 0, sizeof(*sl));
+      sl->dependent = false;
+      sl->slice_segment_addr = slice_addr;
+      sl->dblk_disabled = pic->pps_deblocking_filter_disabled_flag != 0u;
+      sl->beta_offset_div2 = pic->pps_beta_offset_div2;
+      sl->tc_offset_div2 = pic->pps_tc_offset_div2;
+      sl->lf_across_slices = pic->pps_loop_filter_across_slices_enabled_flag != 0u;
+      sl->collocated_from_l0 = true;
+
+      if (pic->num_extra_slice_header_bits > 0u)
+         hevc_br_skip(&br, pic->num_extra_slice_header_bits);
+      sl->slice_type = (uint8_t)hevc_br_ue(&br);
+      if (sl->slice_type > 2u)
+         return false;
+      if (pic->output_flag_present_flag)
+         (void)hevc_br_u1(&br);
+      if (pic->separate_colour_plane_flag)
+         hevc_br_skip(&br, 2u);
+
+      if (nal_type != 19u && nal_type != 20u) { /* Not IDR_W_RADL / IDR_N_LP */
+         hevc_br_skip(&br, (uint32_t)pic->log2_max_pic_order_cnt_lsb_minus4 + 4u);
+         uint32_t st_sps_flag = hevc_br_u1(&br);
+         if (!st_sps_flag) {
+            /* Parse st_ref_pic_set(num_short_term_ref_pic_sets) directly per H.265 7.3.7
+             * (some DXVA callers leave wNumBitsForShortTermRPSInSlice == 0). */
+            uint32_t inter_pred = (pic->num_short_term_ref_pic_sets > 0u) ? hevc_br_u1(&br) : 0u;
+            if (inter_pred) {
+               (void)hevc_br_ue(&br); /* delta_idx_minus1 */
+               (void)hevc_br_u1(&br); /* delta_rps_sign */
+               (void)hevc_br_ue(&br); /* abs_delta_rps_minus1 */
+               uint32_t n_delta = pic->ucNumDeltaPocsOfRefRpsIdx;
+               if (n_delta > 32u)
+                  return false;
+               for (uint32_t j = 0; j <= n_delta; ++j) {
+                  if (!hevc_br_u1(&br)) /* used_by_curr_pic_flag[j] */
+                     (void)hevc_br_u1(&br); /* use_delta_flag[j] */
+               }
+            } else {
+               uint32_t num_neg = hevc_br_ue(&br);
+               uint32_t num_pos = hevc_br_ue(&br);
+               if (num_neg > 16u || num_pos > 16u)
+                  return false;
+               for (uint32_t i = 0; i < num_neg; ++i) {
+                  (void)hevc_br_ue(&br); /* delta_poc_s0_minus1[i] */
+                  (void)hevc_br_u1(&br); /* used_by_curr_pic_s0_flag[i] */
+               }
+               for (uint32_t i = 0; i < num_pos; ++i) {
+                  (void)hevc_br_ue(&br); /* delta_poc_s1_minus1[i] */
+                  (void)hevc_br_u1(&br); /* used_by_curr_pic_s1_flag[i] */
+               }
+            }
+         } else if (pic->num_short_term_ref_pic_sets > 1u) {
+            hevc_br_skip(&br, avd_ceil_log2(pic->num_short_term_ref_pic_sets));
+         }
+         if (pic->long_term_ref_pics_present_flag) {
+            uint32_t num_lt_sps = (pic->num_long_term_ref_pics_sps > 0u) ? hevc_br_ue(&br) : 0u;
+            uint32_t num_lt_pics = hevc_br_ue(&br);
+            uint32_t tot_lt = num_lt_sps + num_lt_pics;
+            if (tot_lt > 32u)
+               return false;
+            for (uint32_t i = 0; i < tot_lt; ++i) {
+               if (i < num_lt_sps) {
+                  if (pic->num_long_term_ref_pics_sps > 1u)
+                     hevc_br_skip(&br, avd_ceil_log2(pic->num_long_term_ref_pics_sps));
+               } else {
+                  hevc_br_skip(&br, (uint32_t)pic->log2_max_pic_order_cnt_lsb_minus4 + 4u);
+                  (void)hevc_br_u1(&br); /* used_by_curr_pic_lt_flag */
+               }
+               if (hevc_br_u1(&br)) /* delta_poc_msb_present_flag */
+                  (void)hevc_br_ue(&br);
+            }
+         }
+         if (pic->sps_temporal_mvp_enabled_flag)
+            sl->temporal_mvp_en = hevc_br_u1(&br) != 0u;
+      }
+
+      if (pic->sample_adaptive_offset_enabled_flag) {
+         sl->sao_luma = hevc_br_u1(&br) != 0u;
+         if (pic->chroma_format_idc != 0u)
+            sl->sao_chroma = hevc_br_u1(&br) != 0u;
+      }
+
+      if (sl->slice_type == 0u || sl->slice_type == 1u) {
+         sl->num_l0_m1 = pic->num_ref_idx_l0_default_active_minus1;
+         sl->num_l1_m1 = pic->num_ref_idx_l1_default_active_minus1;
+         if (hevc_br_u1(&br)) { /* num_ref_idx_active_override_flag */
+            uint32_t v0 = hevc_br_ue(&br);
+            sl->num_l0_m1 = (uint8_t)MIN2(v0, 15u);
+            if (sl->slice_type == 0u) {
+               uint32_t v1 = hevc_br_ue(&br);
+               sl->num_l1_m1 = (uint8_t)MIN2(v1, 15u);
+            }
+         }
+
+         /* Build default RefPicListTemp0 / RefPicListTemp1 (H.265 8.3.4.2). */
+         uint8_t rpl_temp0[32], rpl_temp1[32];
+         uint32_t n_bef = 0u, n_aft = 0u, n_lt = 0u;
+         uint8_t bef[8], aft[8], lt[8];
+         for (int i = 0; i < 8; ++i) {
+            if (pic->RefPicSetStCurrBefore[i] < 15u)
+               bef[n_bef++] = dpb_to_slot[pic->RefPicSetStCurrBefore[i]];
+            if (pic->RefPicSetStCurrAfter[i] < 15u)
+               aft[n_aft++] = dpb_to_slot[pic->RefPicSetStCurrAfter[i]];
+            if (pic->RefPicSetLtCurr[i] < 15u)
+               lt[n_lt++] = dpb_to_slot[pic->RefPicSetLtCurr[i]];
+         }
+         uint32_t num_poc_total_curr = n_bef + n_aft + n_lt;
+         uint32_t t0 = 0u, t1 = 0u;
+         if (num_poc_total_curr > 0u) {
+            while (t0 < 16u) {
+               for (uint32_t i = 0; i < n_bef && t0 < 16u; ++i) rpl_temp0[t0++] = bef[i];
+               for (uint32_t i = 0; i < n_aft && t0 < 16u; ++i) rpl_temp0[t0++] = aft[i];
+               for (uint32_t i = 0; i < n_lt && t0 < 16u; ++i)  rpl_temp0[t0++] = lt[i];
+            }
+            while (t1 < 16u) {
+               for (uint32_t i = 0; i < n_aft && t1 < 16u; ++i) rpl_temp1[t1++] = aft[i];
+               for (uint32_t i = 0; i < n_bef && t1 < 16u; ++i) rpl_temp1[t1++] = bef[i];
+               for (uint32_t i = 0; i < n_lt && t1 < 16u; ++i)  rpl_temp1[t1++] = lt[i];
+            }
+         } else {
+            memset(rpl_temp0, 0, sizeof(rpl_temp0));
+            memset(rpl_temp1, 0, sizeof(rpl_temp1));
+         }
+         memcpy(sl->ref_idx_l0, rpl_temp0, 16u);
+         memcpy(sl->ref_idx_l1, rpl_temp1, 16u);
+
+         if (pic->lists_modification_present_flag && num_poc_total_curr > 1u) {
+            uint32_t bits = avd_ceil_log2(num_poc_total_curr);
+            if (hevc_br_u1(&br)) { /* ref_pic_list_modification_flag_l0 */
+               for (uint32_t i = 0; i <= sl->num_l0_m1; ++i) {
+                  uint32_t idx = hevc_br_u(&br, bits);
+                  sl->ref_idx_l0[i] = (idx < 16u) ? rpl_temp0[idx] : 0u;
+               }
+            }
+            if (sl->slice_type == 0u && hevc_br_u1(&br)) { /* l1 */
+               for (uint32_t i = 0; i <= sl->num_l1_m1; ++i) {
+                  uint32_t idx = hevc_br_u(&br, bits);
+                  sl->ref_idx_l1[i] = (idx < 16u) ? rpl_temp1[idx] : 0u;
+               }
+            }
+         }
+
+         if (sl->slice_type == 0u)
+            sl->mvd_l1_zero = hevc_br_u1(&br) != 0u;
+         if (pic->cabac_init_present_flag)
+            sl->cabac_init = hevc_br_u1(&br) != 0u;
+         if (sl->temporal_mvp_en) {
+            if (sl->slice_type == 0u)
+               sl->collocated_from_l0 = hevc_br_u1(&br) != 0u;
+            else
+               sl->collocated_from_l0 = true;
+            if ((sl->collocated_from_l0 && sl->num_l0_m1 > 0u) ||
+                (!sl->collocated_from_l0 && sl->num_l1_m1 > 0u)) {
+               uint32_t ci = hevc_br_ue(&br);
+               sl->collocated_ref_idx = (uint8_t)MIN2(ci, 15u);
+            }
+         }
+
+         if ((pic->weighted_pred_flag && sl->slice_type == 1u) ||
+             (pic->weighted_bipred_flag && sl->slice_type == 0u)) {
+            sl->has_weights = true;
+            sl->luma_log2_weight_denom = (uint8_t)hevc_br_ue(&br);
+            if (pic->chroma_format_idc != 0u)
+               sl->delta_chroma_log2_weight_denom = (int8_t)hevc_br_se(&br);
+            int32_t c_denom = (int32_t)sl->luma_log2_weight_denom +
+                              (int32_t)sl->delta_chroma_log2_weight_denom;
+            uint32_t nlists = (sl->slice_type == 0u) ? 2u : 1u;
+            for (uint32_t l = 0; l < nlists; ++l) {
+               uint32_t nref = (l == 0u) ? ((uint32_t)sl->num_l0_m1 + 1u)
+                                         : ((uint32_t)sl->num_l1_m1 + 1u);
+               uint8_t lf[16] = {0}, cf[16] = {0};
+               for (uint32_t i = 0; i < nref; ++i)
+                  lf[i] = (uint8_t)hevc_br_u1(&br);
+               if (pic->chroma_format_idc != 0u) {
+                  for (uint32_t i = 0; i < nref; ++i)
+                     cf[i] = (uint8_t)hevc_br_u1(&br);
+               }
+               for (uint32_t i = 0; i < nref; ++i) {
+                  if (lf[i]) {
+                     sl->delta_luma_w[l][i] = (int8_t)hevc_br_se(&br);
+                     sl->luma_off[l][i] = (int8_t)hevc_br_se(&br);
+                  }
+                  if (cf[i]) {
+                     for (uint32_t j = 0; j < 2u; ++j) {
+                        int32_t dw = hevc_br_se(&br);
+                        int32_t doff = hevc_br_se(&br);
+                        int32_t pred = 128 - ((128 * ((1 << c_denom) + dw)) >> c_denom);
+                        int32_t off = doff + pred;
+                        if (off < -128) off = -128;
+                        if (off > 127) off = 127;
+                        sl->delta_chroma_w[l][i][j] = (int8_t)dw;
+                        sl->chroma_off[l][i][j] = (int8_t)off;
+                     }
+                  }
+               }
+            }
+         }
+         uint32_t fmm = hevc_br_ue(&br);
+         sl->five_minus_merge = (uint8_t)MIN2(fmm, 4u);
+      }
+
+      sl->slice_qp_delta = (int8_t)hevc_br_se(&br);
+      if (pic->pps_slice_chroma_qp_offsets_present_flag) {
+         sl->slice_cb_qp_offset = (int8_t)hevc_br_se(&br);
+         sl->slice_cr_qp_offset = (int8_t)hevc_br_se(&br);
+      }
+      if (pic->deblocking_filter_override_enabled_flag && hevc_br_u1(&br)) {
+         sl->dblk_disabled = hevc_br_u1(&br) != 0u;
+         if (!sl->dblk_disabled) {
+            sl->beta_offset_div2 = (int8_t)hevc_br_se(&br);
+            sl->tc_offset_div2 = (int8_t)hevc_br_se(&br);
+         }
+      }
+      if (pic->pps_loop_filter_across_slices_enabled_flag &&
+          (sl->sao_luma || sl->sao_chroma || !sl->dblk_disabled))
+         sl->lf_across_slices = hevc_br_u1(&br) != 0u;
+   }
+
+   sl->ep_first_idx = *ep_pool_used;
+   if (pic->tiles_enabled_flag || pic->entropy_coding_sync_enabled_flag) {
+      uint32_t n_ep = hevc_br_ue(&br);
+      if (n_ep > 0u) {
+         uint32_t off_len = hevc_br_ue(&br) + 1u;
+         if (off_len > 32u || *ep_pool_used + n_ep > AVD_MAX_EP_OFFSETS)
+            return false;
+         for (uint32_t i = 0; i < n_ep; ++i)
+            ep_pool[(*ep_pool_used)++] = hevc_br_u(&br, off_len) + 1u;
+         sl->num_ep_offsets = n_ep;
+      }
+   }
+
+   if (pic->slice_segment_header_extension_present_flag) {
+      uint32_t ext_len = hevc_br_ue(&br);
+      hevc_br_skip(&br, ext_len * 8u);
+   }
+
+   hevc_br_byte_align(&br);
+   if (br.err || br.byte_pos >= nal_len)
+      return false;
+
+   /* If an emulation-prevention byte sits right at the start of CABAC data, skip it. */
+   sl->data_byte_offset = br.byte_pos;
+   return true;
+}
+
+static const uint8_t hevc_diag4[16] = {
+    0,  4,  1,  8,  5,  2, 12,  9,
+    6,  3, 13, 10,  7, 14, 11, 15,
+};
+
+static const uint8_t hevc_diag8[64] = {
+    0,  8,  1, 16,  9,  2, 24, 17,
+   10,  3, 32, 25, 18, 11,  4, 40,
+   33, 26, 19, 12,  5, 48, 41, 34,
+   27, 20, 13,  6, 56, 49, 42, 35,
+   28, 21, 14,  7, 57, 50, 43, 36,
+   29, 22, 15, 58, 51, 44, 37, 30,
+   23, 59, 52, 45, 38, 31, 60, 53,
+   46, 39, 61, 54, 47, 62, 55, 63,
+};
+
+static void
+hevc_emit_scaling(struct avd_prog *pb, const AURORA_DXVA_PicParams_HEVC *pic,
+                  const AURORA_DXVA_Qmatrix_HEVC *qm)
+{
+   if (!pic->scaling_list_enabled_flag || !qm) {
+      pb_push(pb, 0u);
+      return;
+   }
+   uint8_t s4[6][16], s8[6][64], s16[6][64], s32[2][64];
+   for (int i = 0; i < 6; ++i) {
+      for (int j = 0; j < 16; ++j)
+         s4[i][hevc_diag4[j]] = qm->ucScalingLists0[i][j];
+      for (int j = 0; j < 64; ++j) {
+         s8[i][hevc_diag8[j]] = qm->ucScalingLists1[i][j];
+         s16[i][hevc_diag8[j]] = qm->ucScalingLists2[i][j];
+         if (i < 2)
+            s32[i][hevc_diag8[j]] = qm->ucScalingLists3[i][j];
+      }
+   }
+
+   pb_push(pb, AVD_HEVC_SCL_DIMS);
+   for (int i = 0; i < 2; ++i) {
+      pb_push(pb, ((uint32_t)qm->ucScalingListDCCoefSizeID2[i * 3 + 0] << 16) |
+                  ((uint32_t)qm->ucScalingListDCCoefSizeID2[i * 3 + 1] << 8) |
+                  ((uint32_t)qm->ucScalingListDCCoefSizeID2[i * 3 + 2]));
+   }
+   for (int i = 0; i < 2; ++i)
+      pb_push(pb, (uint32_t)qm->ucScalingListDCCoefSizeID3[i] << 16);
+
+   for (int i = 0; i < 6; ++i) {
+      for (int j = 0; j < 4; ++j) {
+         pb_push(pb, ((uint32_t)s4[i][0 * 4 + j] << 24) |
+                     ((uint32_t)s4[i][1 * 4 + j] << 16) |
+                     ((uint32_t)s4[i][2 * 4 + j] << 8) |
+                     ((uint32_t)s4[i][3 * 4 + j]));
+      }
+   }
+   for (int i = 0; i < 6; ++i)
+      for (int j = 0; j < 2; ++j)
+         for (int k = 0; k < 8; ++k)
+            pb_push(pb, ((uint32_t)s8[i][j * 32 + 0 * 8 + k] << 24) |
+                        ((uint32_t)s8[i][j * 32 + 1 * 8 + k] << 16) |
+                        ((uint32_t)s8[i][j * 32 + 2 * 8 + k] << 8) |
+                        ((uint32_t)s8[i][j * 32 + 3 * 8 + k]));
+   for (int i = 0; i < 6; ++i)
+      for (int j = 0; j < 2; ++j)
+         for (int k = 0; k < 8; ++k)
+            pb_push(pb, ((uint32_t)s16[i][j * 32 + 0 * 8 + k] << 24) |
+                        ((uint32_t)s16[i][j * 32 + 1 * 8 + k] << 16) |
+                        ((uint32_t)s16[i][j * 32 + 2 * 8 + k] << 8) |
+                        ((uint32_t)s16[i][j * 32 + 3 * 8 + k]));
+   for (int i = 0; i < 2; ++i)
+      for (int j = 0; j < 2; ++j)
+         for (int k = 0; k < 8; ++k)
+            pb_push(pb, ((uint32_t)s32[i][j * 32 + 0 * 8 + k] << 24) |
+                        ((uint32_t)s32[i][j * 32 + 1 * 8 + k] << 16) |
+                        ((uint32_t)s32[i][j * 32 + 2 * 8 + k] << 8) |
+                        ((uint32_t)s32[i][j * 32 + 3 * 8 + k]));
+}
+
+static HRESULT
+avd_decode_hevc_frame(struct aurora_video_decoder *dec)
+{
+   if (dec->pic_size < sizeof(AURORA_DXVA_PicParams_HEVC) ||
+       dec->slc_size < sizeof(AURORA_DXVA_Slice_HEVC_Short) ||
+       dec->bs_size == 0u || !dec->cur_view)
+      return E_INVALIDARG;
+
+   const AURORA_DXVA_PicParams_HEVC *pic = (const AURORA_DXVA_PicParams_HEVC *)dec->pic_buf;
+   const AURORA_DXVA_Qmatrix_HEVC *qm =
+      (dec->qm_size >= sizeof(AURORA_DXVA_Qmatrix_HEVC))
+         ? (const AURORA_DXVA_Qmatrix_HEVC *)dec->qm_buf : NULL;
+   const AURORA_DXVA_Slice_HEVC_Short *dxva_sl =
+      (const AURORA_DXVA_Slice_HEVC_Short *)dec->slc_buf;
+   uint32_t num_slices = dec->slc_size / (uint32_t)sizeof(AURORA_DXVA_Slice_HEVC_Short);
+   if (num_slices == 0u || num_slices > AVD_MAX_SLICES)
+      return E_INVALIDARG;
+
+   if (pic->chroma_format_idc > 1u ||
+       pic->bit_depth_luma_minus8 != pic->bit_depth_chroma_minus8 ||
+       (pic->bit_depth_luma_minus8 != 0u && pic->bit_depth_luma_minus8 != 2u))
+      return E_NOTIMPL;
+
+   uint32_t bd = 8u + pic->bit_depth_luma_minus8;
+   uint32_t log2_min_cb = (uint32_t)pic->log2_min_luma_coding_block_size_minus3 + 3u;
+   uint32_t log2_ctb_m3 = (uint32_t)pic->log2_min_luma_coding_block_size_minus3 +
+                          (uint32_t)pic->log2_diff_max_min_luma_coding_block_size;
+   uint32_t ctb_size = 1u << (log2_ctb_m3 + 3u);
+   uint32_t w = (uint32_t)pic->PicWidthInMinCbsY << log2_min_cb;
+   uint32_t h = (uint32_t)pic->PicHeightInMinCbsY << log2_min_cb;
+   uint32_t pic_ctbs_w = avd_div_up(w, ctb_size);
+   uint32_t pic_ctbs_h = avd_div_up(h, ctb_size);
+   uint32_t pic_ctbs_size = pic_ctbs_w * pic_ctbs_h;
+
+   struct aurora_avd_surface_slot *dst =
+      avd_get_or_alloc_surface(dec, pic->CurrPic.Index7Bits, w, h, bd, true);
+   if (!dst)
+      return E_OUTOFMEMORY;
+
+   /* Compact active DPB entries (RefPicList[0..14]). */
+   uint8_t dpb_to_slot[15];
+   uint8_t slot_to_dpb[15];
+   uint32_t num_active_dpb = 0u;
+   for (uint32_t i = 0; i < 15u; ++i) {
+      dpb_to_slot[i] = 0u;
+      if (pic->RefPicList[i].bPicEntry != 0xffu) {
+         dpb_to_slot[i] = (uint8_t)num_active_dpb;
+         slot_to_dpb[num_active_dpb++] = (uint8_t)i;
+      }
+   }
+
+   /* Parse every slice header. */
+   struct hevc_parsed_slice *parsed =
+      (struct hevc_parsed_slice *)calloc(num_slices, sizeof(*parsed));
+   uint32_t *ep_pool = (uint32_t *)calloc(AVD_MAX_EP_OFFSETS, sizeof(uint32_t));
+   if (!parsed || !ep_pool) {
+      free(parsed);
+      free(ep_pool);
+      return E_OUTOFMEMORY;
+   }
+   uint32_t ep_used = 0u;
+   const struct hevc_parsed_slice *last_indep = NULL;
+   for (uint32_t s = 0; s < num_slices; ++s) {
+      if (dxva_sl[s].BSNALunitDataLocation >= dec->bs_size ||
+          dxva_sl[s].SliceBytesInBuffer == 0u ||
+          dxva_sl[s].BSNALunitDataLocation + dxva_sl[s].SliceBytesInBuffer > dec->bs_size) {
+         free(parsed);
+         free(ep_pool);
+         return E_INVALIDARG;
+      }
+      const uint8_t *raw = dec->bs_dma.cpu + dxva_sl[s].BSNALunitDataLocation;
+      uint32_t raw_len = dxva_sl[s].SliceBytesInBuffer;
+      uint32_t sc_len = 0u;
+      if (raw_len >= 4u && raw[0] == 0u && raw[1] == 0u && raw[2] == 0u && raw[3] == 1u)
+         sc_len = 4u;
+      else if (raw_len >= 3u && raw[0] == 0u && raw[1] == 0u && raw[2] == 1u)
+         sc_len = 3u;
+      if (!hevc_parse_slice_header(pic, dpb_to_slot, raw + sc_len, raw_len - sc_len,
+                                   pic_ctbs_size, last_indep, &parsed[s], ep_pool, &ep_used)) {
+         aurora_log_err("HEVC_PARSE_FAIL s=%u loc=%u len=%u sc=%u raw=%02x%02x%02x%02x%02x%02x%02x%02x st_rps=%u ucn=%u wbits=%u",
+                        s, dxva_sl[s].BSNALunitDataLocation, raw_len, sc_len,
+                        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                        pic->num_short_term_ref_pic_sets, pic->ucNumDeltaPocsOfRefRpsIdx,
+                        pic->wNumBitsForShortTermRPSInSlice);
+         free(parsed);
+         free(ep_pool);
+         return E_INVALIDARG;
+      }
+      parsed[s].nal_offset = dxva_sl[s].BSNALunitDataLocation + sc_len;
+      parsed[s].nal_size = raw_len - sc_len;
+      if (!parsed[s].dependent)
+         last_indep = &parsed[s];
+   }
+
+   /* Compute tile geometry (col_width/row_height/col_bd/row_bd/tile_ids). */
+   bool tiles_en = pic->tiles_enabled_flag != 0u;
+   uint32_t cols = tiles_en ? ((uint32_t)pic->num_tile_columns_minus1 + 1u) : 1u;
+   uint32_t rows = tiles_en ? ((uint32_t)pic->num_tile_rows_minus1 + 1u) : 1u;
+   if (cols > 20u || rows > 22u) {
+      free(parsed);
+      free(ep_pool);
+      return E_INVALIDARG;
+   }
+   uint32_t col_w[22] = {0}, row_h[22] = {0}, col_bd[23] = {0}, row_bd[23] = {0};
+   if (tiles_en) {
+      if (pic->uniform_spacing_flag) {
+         for (uint32_t i = 0; i < cols; ++i)
+            col_w[i] = ((i + 1u) * pic_ctbs_w) / cols - (i * pic_ctbs_w) / cols;
+         for (uint32_t i = 0; i < rows; ++i)
+            row_h[i] = ((i + 1u) * pic_ctbs_h) / rows - (i * pic_ctbs_h) / rows;
+      } else {
+         uint32_t sum = 0u;
+         for (uint32_t i = 0; i + 1u < cols; ++i) {
+            col_w[i] = (uint32_t)pic->column_width_minus1[i] + 1u;
+            sum += col_w[i];
+         }
+         col_w[cols - 1u] = (pic_ctbs_w > sum) ? (pic_ctbs_w - sum) : 1u;
+         sum = 0u;
+         for (uint32_t i = 0; i + 1u < rows; ++i) {
+            row_h[i] = (uint32_t)pic->row_height_minus1[i] + 1u;
+            sum += row_h[i];
+         }
+         row_h[rows - 1u] = (pic_ctbs_h > sum) ? (pic_ctbs_h - sum) : 1u;
+      }
+   } else {
+      col_w[0] = pic_ctbs_w;
+      row_h[0] = pic_ctbs_h;
+   }
+   col_bd[0] = 0u;
+   for (uint32_t i = 0; i < cols; ++i) col_bd[i + 1u] = col_bd[i] + col_w[i];
+   row_bd[0] = 0u;
+   for (uint32_t i = 0; i < rows; ++i) row_bd[i + 1u] = row_bd[i] + row_h[i];
+
+   uint32_t max_col = 0u, max_row = 0u;
+   for (uint32_t i = 0; i < cols; ++i) if (col_w[i] > max_col) max_col = col_w[i];
+   for (uint32_t i = 0; i < rows; ++i) if (row_h[i] > max_row) max_row = row_h[i];
+
+   /* Allocate HEVC scratch buffers (16 KiB-aligned matching Apple Silicon PAGE_SIZE). */
+   uint32_t sz_pipe = avd_align_up(0x200u, 16384u);
+   uint32_t sz_ip = avd_align_up(((max_col * ctb_size) / 4u) * bd, 16384u);
+   uint32_t sz_mv = avd_align_up(((max_col * ctb_size) / 16u) * 20u, 16384u);
+   uint32_t sz_lf = avd_align_up(avd_div_up(w, 16u) * bd * 16u + (cols - 1u) * 256u, 16384u);
+   uint32_t sz_lfi = avd_align_up(avd_div_up(w + 7u, 16u) * 36u + cols * 128u, 16384u);
+   uint32_t sz_az = tiles_en
+      ? avd_align_up(avd_div_up(w, 64u) * 144u + (cols - 1u) * 128u, 16384u)
+      : avd_align_up(avd_div_up(w + 7u, 16u) * 4u * bd, 16384u);
+   uint32_t sz_lfl = tiles_en ? avd_align_up(((max_row * ctb_size) / 4u) * 36u + 144u, 16384u) : 0u;
+   uint32_t sz_lfli = tiles_en ? avd_align_up(((max_row * ctb_size) / 4u) * 9u, 16384u) : 0u;
+   uint32_t sz_swl = tiles_en ? avd_align_up(((max_row * ctb_size) / 4u) * 216u, 16384u) : 0u;
+
+   uint64_t off_pipe = 0u;
+   uint64_t off_ip   = off_pipe + sz_pipe;
+   uint64_t off_mv   = off_ip + sz_ip;
+   uint64_t off_lf   = off_mv + sz_mv;
+   uint64_t off_lfi  = off_lf + sz_lf;
+   uint64_t off_az   = off_lfi + sz_lfi;
+   uint64_t off_lfl  = off_az + sz_az;
+   uint64_t off_lfli = off_lfl + sz_lfl;
+   uint64_t off_swl  = off_lfli + sz_lfli;
+   uint64_t scratch_total = avd_align_up((uint32_t)(off_swl + sz_swl + 256u), 16384u);
+   if (!avd_ensure_dma_size(dec->avd_handle, &dec->scratch_dma, scratch_total)) {
+      free(parsed);
+      free(ep_pool);
+      return E_OUTOFMEMORY;
+   }
+
+   bool v5_hdr = (dec->caps.Quirks & AURORA_AVD_QUIRK_HEVC_V5_HEADER) != 0u;
+   uint32_t dma_cfg = v5_hdr ? AVD_HEVC_DMA_CONFIG : 0u;
+   bool is_intra = (parsed[0].slice_type == 2u) || (num_active_dpb == 0u);
+   dst->hevc_is_intra = (parsed[0].slice_type == 2u);
+
+   struct avd_prog pb = {
+      .words = dec->submit_in->Words,
+      .cap = dec->submit_in_max_words,
+      .n = 0u,
+      .overflow = false,
+   };
+
+   /* Leading AVD_OP_EXEC (START_REV4 | FIFO 0). */
+   pb_push(&pb, AVD_OP_EXEC | AVD_OP_EXEC_START_REV4);
+
+   /* HEVC Picture Header (matches Linux avd-hevc.c for T8142 rev=4 + HEVC_V5_HEADER). */
+   pb_push(&pb, AVD_OP_HDR | AVD_OP_HDR_DECOMP |
+                (is_intra ? AVD_OP_HDR_INTRA : 0u) |
+                AVD_OP_HDR_CONST | AVD_OP_HDR_PIPE_STATE);
+   pb_push(&pb, (AURORA_AVD_CODEC_HEVC << 24));
+   pb_push(&pb, ((h - 1u) << 16) | (w - 1u));
+   pb_push(&pb, 0u);
+   pb_push(&pb, (((h - 1u) >> 3) << 16) | ((w - 1u) >> 3));
+
+   uint32_t min_tb_m2 = pic->log2_min_transform_block_size_minus2;
+   uint32_t max_tb_m2 = min_tb_m2 + pic->log2_diff_max_min_transform_block_size;
+   pb_push(&pb, ((uint32_t)(pic->chroma_format_idc & 7u) << 24) |
+                ((uint32_t)(pic->bit_depth_chroma_minus8 & 0x1fu) << 19) |
+                ((uint32_t)(pic->bit_depth_luma_minus8 & 0xfu) << 15) |
+                ((uint32_t)(pic->log2_min_luma_coding_block_size_minus3 & 3u) << 13) |
+                ((log2_ctb_m3 & 3u) << 11) |
+                ((min_tb_m2 & 3u) << 9) |
+                ((max_tb_m2 & 3u) << 7) |
+                (((uint32_t)pic->max_transform_hierarchy_depth_inter & 0xfu) << 4) |
+                (((uint32_t)pic->max_transform_hierarchy_depth_intra & 0xfu) << 1) |
+                (pic->amp_enabled_flag ? 1u : 0u));
+
+   pb_push(&pb, ((pic->pcm_enabled_flag ? 1u : 0u) << 12) |
+                ((pic->pcm_sample_bit_depth_luma_minus1 & 0xfu) << 8) |
+                ((pic->pcm_sample_bit_depth_chroma_minus1 & 0xfu) << 4) |
+                ((pic->log2_min_pcm_luma_coding_block_size_minus3 & 3u) << 2) |
+                (((pic->log2_min_pcm_luma_coding_block_size_minus3 +
+                   pic->log2_diff_max_min_pcm_luma_coding_block_size) & 3u)));
+
+   pb_push(&pb, (1u << 3) | ((pic->strong_intra_smoothing_enabled_flag ? 1u : 0u) << 9));
+
+   pb_push(&pb, (((!pic->IdrPicFlag && pic->sps_temporal_mvp_enabled_flag) ? 1u : 0u) << 21) |
+                ((pic->sign_data_hiding_enabled_flag ? 1u : 0u) << 20) |
+                ((pic->constrained_intra_pred_flag ? 1u : 0u) << 19) |
+                ((pic->transform_skip_enabled_flag ? 1u : 0u) << 18) |
+                ((pic->cu_qp_delta_enabled_flag ? 1u : 0u) << 17) |
+                (((log2_ctb_m3 - pic->diff_cu_qp_delta_depth) & 3u) << 15) |
+                ((pic->transquant_bypass_enabled_flag ? 1u : 0u) << 14) |
+                ((tiles_en ? 1u : 0u) << 13) |
+                ((pic->entropy_coding_sync_enabled_flag ? 1u : 0u) << 12) |
+                ((pic->log2_parallel_merge_level_minus2 & 7u) << 9) |
+                ((log2_ctb_m3 & 0x3fu) << 3));
+
+   pb_push(&pb, (((uint32_t)(int32_t)pic->pps_cb_qp_offset & 0x1fu) << 5) |
+                ((uint32_t)(int32_t)pic->pps_cr_qp_offset & 0x1fu));
+   for (int i = 0; i < 6; ++i)
+      pb_push(&pb, 0u);
+
+   pb_push(&pb, AVD_HDR_FEAT_H26X | AVD_HDR_FEAT_COMMON | AVD_HDR_FEAT_PIPE_EN);
+   pb_push(&pb, dma_cfg);
+   pb_push(&pb, 0u);
+   pb_push(&pb, dma_cfg);
+   pb_push(&pb, dma_cfg);
+   pb_pusha(&pb, dec->scratch_dma.iova + off_pipe);
+   pb_pusha(&pb, dec->scratch_dma.iova + off_ip);
+   pb_pusha(&pb, dec->scratch_dma.iova + off_lf);
+   pb_pusha(&pb, dec->scratch_dma.iova + off_lfi);
+   if (tiles_en || !v5_hdr) {
+      pb_pusha(&pb, tiles_en ? (dec->scratch_dma.iova + off_lfl) : 0u);
+      pb_pusha(&pb, tiles_en ? (dec->scratch_dma.iova + off_lfli) : 0u);
+      if (v5_hdr) pb_pusha(&pb, 0u);
+      pb_pusha(&pb, dec->scratch_dma.iova + off_az);
+      pb_pusha(&pb, tiles_en ? (dec->scratch_dma.iova + off_swl) : 0u);
+   } else {
+      pb_pusha(&pb, 0u);
+      pb_pusha(&pb, 0u);
+      pb_pusha(&pb, 0u); /* V5 reserved_scratch */
+      pb_pusha(&pb, dec->scratch_dma.iova + off_az);
+      pb_pusha(&pb, 0u);
+   }
+   pb_push(&pb, 0u);
+   pb_push_comp(&pb, dst->dma.iova + dst->comp_off, dst->comp.offsets);
+   pb_pusha(&pb, 0u); /* packed_fmt_scratch */
+   pb_pusha(&pb, dst->dma.iova + dst->y_off);
+   pb_push(&pb, dst->bpl);
+   pb_pusha(&pb, dst->dma.iova + dst->uv_off);
+   pb_push(&pb, dst->bpl);
+   pb_push(&pb, 0u);
+   pb_push(&pb, ((h - 1u) << 16) | (w - 1u));
+
+   if (!is_intra) {
+      pb_push(&pb, dma_cfg);
+      pb_pusha(&pb, dec->scratch_dma.iova + off_mv);
+      pb_pusha(&pb, dst->dma.iova + dst->mv_off);
+      pb_push(&pb, 0u);
+      pb_push(&pb, 0u);
+      pb_push(&pb, 0u);
+      pb_push(&pb, 0u);
+      for (uint32_t k = 0; k < num_active_dpb; ++k) {
+         uint32_t i = slot_to_dpb[k];
+         uint32_t rsi = pic->RefPicList[i].Index7Bits;
+         struct aurora_avd_surface_slot *ref =
+            (rsi < AVD_MAX_SURFACES && dec->surfaces[rsi].valid)
+               ? &dec->surfaces[rsi] : dst;
+         uint32_t is_lt = pic->RefPicList[i].AssociatedFlag ? 1u : 0u;
+         int32_t dpoc = pic->CurrPicOrderCntVal - pic->PicOrderCntValList[i];
+         pb_push(&pb, (((num_active_dpb - 1u) & 0xfu) << 28) |
+                      AVD_REF_FLAG_CONST |
+                      (is_lt ? AVD_REF_FLAG_LONG : 0u) |
+                      ((uint32_t)dpoc & 0x1ffffu));
+         pb_push_comp(&pb, ref->dma.iova + ref->comp_off, ref->comp.offsets);
+      }
+   }
+
+   hevc_emit_scaling(&pb, pic, qm);
+
+   /* Helper lambda-style lookup of tile_id from CTB raster address. */
+   uint32_t pos = 0u;
+   uint32_t last_tile_block = 0u;
+   int32_t last_ctx_col = 0, last_ctx_row = 0, q1_col = -1, q1_row = -1;
+   uint32_t total_segs = 0u;
+   for (uint32_t s = 0; s < num_slices; ++s)
+      total_segs += tiles_en ? (parsed[s].num_ep_offsets + 1u) : 1u;
+   uint32_t seg_idx = 0u;
+
+   for (uint32_t s = 0; s < num_slices; ++s) {
+      const struct hevc_parsed_slice *sl = &parsed[s];
+      uint32_t to = tiles_en ? (sl->num_ep_offsets + 1u) : 1u;
+      uint32_t seg_off = 0u;
+
+      /* Compute tile_id of current and previous slice. */
+      uint32_t cur_tx = sl->slice_segment_addr % pic_ctbs_w;
+      uint32_t cur_ty = sl->slice_segment_addr / pic_ctbs_w;
+      uint32_t cur_tc = 0u, cur_tr = 0u;
+      for (uint32_t c = 0; c < cols; ++c) if (cur_tx >= col_bd[c]) cur_tc = c;
+      for (uint32_t r = 0; r < rows; ++r) if (cur_ty >= row_bd[r]) cur_tr = r;
+      int32_t tile_id = (int32_t)(cur_tr * cols + cur_tc);
+
+      int32_t prev_tile_id = -1;
+      if (s > 0u) {
+         uint32_t ptx = parsed[s - 1u].slice_segment_addr % pic_ctbs_w;
+         uint32_t pty = parsed[s - 1u].slice_segment_addr / pic_ctbs_w;
+         uint32_t ptc = 0u, ptr = 0u;
+         for (uint32_t c = 0; c < cols; ++c) if (ptx >= col_bd[c]) ptc = c;
+         for (uint32_t r = 0; r < rows; ++r) if (pty >= row_bd[r]) ptr = r;
+         prev_tile_id = (int32_t)(ptr * cols + ptc);
+      }
+
+      for (uint32_t i = 0; i < to; ++i) {
+         bool first_seg = (i == 0u);
+         bool first_slice = (s == 0u);
+         uint32_t seg_size;
+         if (tiles_en && to > 1u && i < sl->num_ep_offsets) {
+            seg_size = ep_pool[sl->ep_first_idx + i];
+         } else {
+            uint32_t avail = (sl->nal_size > sl->data_byte_offset + seg_off)
+                                ? (sl->nal_size - sl->data_byte_offset - seg_off) : 0u;
+            seg_size = avail;
+         }
+
+         uint32_t sflag = 0u;
+         if (first_slice || tile_id != prev_tile_id || !first_seg)
+            sflag |= AVD_HEVC_NEW_TILE_ID;
+         if (first_seg)
+            sflag |= AVD_HEVC_NEW_SLICE;
+
+         uint32_t row = pos / cols;
+         uint32_t col = pos % cols;
+         bool hflip = false, vflip = false;
+         if (sflag & AVD_HEVC_NEW_TILE_ID) {
+            if (((int32_t)col >= last_ctx_col && (int32_t)row > last_ctx_row) ||
+                ((int32_t)col <= q1_col && (int32_t)row > q1_row))
+               vflip = true;
+            if (!(sflag & AVD_HEVC_NEW_SLICE)) {
+               if (row > 0u && (int32_t)row == last_ctx_row + 1) {
+                  hflip = true;
+                  if (!vflip) {
+                     q1_row = (int32_t)row;
+                     q1_col = (int32_t)col;
+                  }
+               }
+            } else {
+               last_ctx_row = (int32_t)row;
+               last_ctx_col = (int32_t)col;
+               q1_row = -1;
+               q1_col = -1;
+            }
+         }
+
+         uint32_t coded_flags = (sl->dependent ? (sflag & ~AVD_HEVC_NEW_SLICE) : sflag) << 13;
+         uint64_t slc_iova = dec->bs_dma.iova + sl->nal_offset + sl->data_byte_offset + seg_off;
+         pb_push(&pb, AVD_OP_CODED_DATA | coded_flags | ((uint32_t)(slc_iova >> 32) & 0x1fffu));
+         pb_push(&pb, (uint32_t)(slc_iova & 0xffffffffu));
+         pb_push(&pb, seg_size);
+
+         uint32_t tb = ((cur_ty & 0xfffu) << 12) | (cur_tx & 0xfffu);
+         uint32_t tile_b = ((row_bd[MIN2(row, rows)] & 0xfffu) << 12) |
+                           (col_bd[MIN2(col, cols)] & 0xfffu);
+
+         if (sflag & AVD_HEVC_NEW_SLICE) {
+            if (!sl->dependent)
+               last_tile_block = tb;
+            pb_push(&pb, AVD_OP_SL_LOC | last_tile_block);
+
+            int32_t qp = (int32_t)pic->init_qp_minus26 + 26 + (int32_t)sl->slice_qp_delta;
+            int32_t cb = (int32_t)pic->pps_cb_qp_offset + (int32_t)sl->slice_cb_qp_offset;
+            int32_t cr = (int32_t)pic->pps_cr_qp_offset + (int32_t)sl->slice_cr_qp_offset;
+            pb_push(&pb, AVD_OP_QP |
+                         (((uint32_t)qp & 0xffu) << 10) |
+                         (((uint32_t)cb & 0x1fu) << 5) |
+                         ((uint32_t)cr & 0x1fu));
+
+            bool dblk_en = !sl->dblk_disabled;
+            bool lf_tiles = !tiles_en || (pic->loop_filter_across_tiles_enabled_flag != 0u);
+            bool pcm_lf = (pic->pcm_enabled_flag != 0u) && (pic->pcm_loop_filter_disabled_flag == 0u);
+            pb_push(&pb, AVD_OP_DBLK |
+                         ((pcm_lf ? 1u : 0u) << 19) |
+                         ((lf_tiles ? 1u : 0u) << 18) |
+                         ((sl->lf_across_slices ? 1u : 0u) << 17) |
+                         ((dblk_en ? 1u : 0u) << 16) |
+                         (((uint32_t)(int32_t)sl->beta_offset_div2 & 0x1fu) << 12) |
+                         (((uint32_t)(int32_t)sl->tc_offset_div2 & 0xfu) << 8) |
+                         ((sl->sao_luma ? 1u : 0u) << 7) |
+                         ((sl->sao_chroma ? 1u : 0u) << 6));
+
+            if (sl->slice_type == 0u || sl->slice_type == 1u) {
+               for (uint32_t r = 0; r <= sl->num_l0_m1; ++r)
+                  pb_push(&pb, AVD_OP_REF | (0u << 8) | ((r & 0xfu) << 4) | (sl->ref_idx_l0[r] & 0xfu));
+               if (sl->slice_type == 0u) {
+                  for (uint32_t r = 0; r <= sl->num_l1_m1; ++r)
+                     pb_push(&pb, AVD_OP_REF | (1u << 8) | ((r & 0xfu) << 4) | (sl->ref_idx_l1[r] & 0xfu));
+               }
+               if (!sl->has_weights) {
+                  pb_push(&pb, AVD_OP_WEIGHTS_HDR);
+               } else {
+                  uint8_t cd = (uint8_t)(sl->luma_log2_weight_denom + sl->delta_chroma_log2_weight_denom);
+                  pb_push(&pb, AVD_OP_WEIGHTS_HDR | (1u << 6) |
+                               ((sl->luma_log2_weight_denom & 7u) << 3) | (cd & 7u));
+                  int32_t l_den = 1 << (sl->luma_log2_weight_denom & 7u);
+                  int32_t c_den = 1 << (cd & 7u);
+                  for (uint32_t y = 0; y < 2u; ++y) {
+                     if (y == 1u && sl->slice_type != 0u)
+                        break;
+                     uint32_t to_r = (y == 0u) ? sl->num_l0_m1 : sl->num_l1_m1;
+                     for (uint32_t r = 0; r <= to_r; ++r) {
+                        if (sl->delta_luma_w[y][r] != 0 || sl->luma_off[y][r] != 0) {
+                           pb_push(&pb, AVD_OP_WEIGHTS | (1u << 14) | (y << 13) | ((r & 0xfu) << 9) |
+                                        ((uint32_t)(sl->delta_luma_w[y][r] + l_den) & 0x1ffu));
+                           pb_push(&pb, AVD_OP_OFFSETS | ((uint32_t)(int32_t)sl->luma_off[y][r] & 0xffffu));
+                        }
+                        if (sl->delta_chroma_w[y][r][0] != 0 || sl->chroma_off[y][r][0] != 0 ||
+                            sl->delta_chroma_w[y][r][1] != 0 || sl->chroma_off[y][r][1] != 0) {
+                           pb_push(&pb, AVD_OP_WEIGHTS | (2u << 14) | (y << 13) | ((r & 0xfu) << 9) |
+                                        ((uint32_t)(sl->delta_chroma_w[y][r][0] + c_den) & 0x1ffu));
+                           pb_push(&pb, AVD_OP_OFFSETS | ((uint32_t)(int32_t)sl->chroma_off[y][r][0] & 0xffffu));
+                           pb_push(&pb, AVD_OP_WEIGHTS | (3u << 14) | (y << 13) | ((r & 0xfu) << 9) |
+                                        ((uint32_t)(sl->delta_chroma_w[y][r][1] + c_den) & 0x1ffu));
+                           pb_push(&pb, AVD_OP_OFFSETS | ((uint32_t)(int32_t)sl->chroma_off[y][r][1] & 0xffffu));
+                        }
+                     }
+                  }
+               }
+            }
+         }
+
+         if (sflag & AVD_HEVC_NEW_TILE_ID) {
+            pb_push(&pb, AVD_OP_SL_DIM_START | ((sflag & AVD_HEVC_NEW_SLICE) ? tb : tile_b));
+            if (tiles_en) {
+               uint32_t rflags = (hflip ? 4u : 0u) | (vflip ? 8u : 0u);
+               pb_push(&pb, (rflags << 28) | ((col & 0xfu) << 24) |
+                            (((row_bd[row + 1u] - 1u) & 0xfffu) << 12) |
+                            ((col_bd[col + 1u] - 1u) & 0xfffu));
+            } else {
+               pb_push(&pb, (((pic_ctbs_h - 1u) & 0xfffu) << 12) | ((pic_ctbs_w - 1u) & 0xfffu));
+            }
+         }
+
+         if (sflag & AVD_HEVC_NEW_SLICE) {
+            if (sl->slice_type == 2u) {
+               pb_push(&pb, AVD_OP_SL_REF | (1u << 17));
+            } else {
+               const uint8_t *rlist = (sl->slice_type == 1u || sl->collocated_from_l0)
+                                         ? sl->ref_idx_l0 : sl->ref_idx_l1;
+               uint8_t cslot = rlist[MIN2(sl->collocated_ref_idx, 15u)];
+               struct aurora_avd_surface_slot *cref = dst;
+               if (cslot < num_active_dpb) {
+                  uint8_t dpb_i = slot_to_dpb[cslot];
+                  uint8_t rsi = pic->RefPicList[dpb_i].Index7Bits;
+                  if (rsi < AVD_MAX_SURFACES && dec->surfaces[rsi].valid)
+                     cref = &dec->surfaces[rsi];
+               }
+               bool ref_valid = !sl->dependent && sl->temporal_mvp_en &&
+                                first_slice && !cref->hevc_is_intra;
+               pb_push(&pb, AVD_OP_SL_REF |
+                            ((ref_valid ? 1u : 0u) << 18) |
+                            ((sl->slice_type == 1u ? 1u : 0u) << 16) |
+                            (((sl->temporal_mvp_en || sl->dependent) ? 1u : 0u) << 15) |
+                            (((uint32_t)sl->num_l0_m1 & 0x1fu) << 11) |
+                            (((uint32_t)sl->num_l1_m1 & 0xfu) << 7) |
+                            (((sl->slice_type == 0u && !sl->mvd_l1_zero) ? 1u : 0u) << 6) |
+                            ((sl->cabac_init ? 1u : 0u) << 5) |
+                            (((sl->temporal_mvp_en && !sl->collocated_from_l0) ? 1u : 0u) << 4) |
+                            (((5u - sl->five_minus_merge) & 7u) << 1));
+               if (ref_valid)
+                  pb_pusha(&pb, cref->dma.iova + cref->mv_off);
+            }
+         }
+
+         pb_push(&pb, (1u << 24) | ((sflag & AVD_HEVC_NEW_SLICE) ? tb : tile_b));
+         if (sflag & AVD_HEVC_NEW_TILE_ID)
+            pos++;
+         seg_off += seg_size;
+         seg_idx++;
+         pb_push(&pb, AVD_OP_EXEC | ((seg_idx == total_segs) ? AVD_OP_EXEC_END : 0u));
+      }
+   }
+
+   free(parsed);
+   free(ep_pool);
+
+   if (pb.overflow)
+      return E_OUTOFMEMORY;
+
+   dec->submit_in->Codec = AURORA_AVD_CODEC_HEVC;
+   dec->submit_in->ProgWords = pb.n;
+   dec->submit_in->PpKicks = (pos > 0u) ? pos : 1u;
+   dec->submit_in->TimeoutMs = 2000u;
+   dec->submit_in->Flags = 0u;
+   dec->submit_in->Reserved = 0u;
+
+   AURORA_AVD_SUBMIT_OUT out;
+   memset(&out, 0, sizeof(out));
+   DWORD br = 0;
+   size_t in_bytes = offsetof(AURORA_AVD_SUBMIT_IN, Words) + (size_t)pb.n * sizeof(uint32_t);
+   if (!DeviceIoControl(dec->avd_handle, IOCTL_AVD_SUBMIT, dec->submit_in, (DWORD)in_bytes,
+                        &out, sizeof(out), &br, NULL)) {
+      aurora_log_err("AVD HEVC IOCTL_AVD_SUBMIT failed gle=%lu", (unsigned long)GetLastError());
+      return E_FAIL;
+   }
+   if (out.Status != 0u || out.DartError != 0u) {
+      aurora_log_err("AVD HEVC decode error st=%u vp=%u desc=%u dart=0x%x@0x%llx vpst=%08x/%08x",
+                     out.Status, out.VpUsed, out.DescStatus, out.DartError,
+                     (unsigned long long)out.DartFaultAddr, out.VpStatus[0], out.VpStatus[1]);
+      return E_FAIL;
+   }
+
+   dec->frames_submitted++;
+   avd_copy_surface_to_output_view(dst, dec->cur_view);
+   return S_OK;
+}
+
+static HRESULT
+avd_execute_pending_frame(struct aurora_video_decoder *dec)
+{
+   if (dec->frame_decoded || !dec->cur_view || dec->pic_size == 0u || dec->bs_size == 0u)
+      return S_OK;
+   dec->frame_decoded = true;
+   switch (dec->profile) {
+   case AURORA_PROF_H264:
+      return avd_decode_h264_frame(dec);
+   case AURORA_PROF_HEVC_MAIN:
+   case AURORA_PROF_HEVC_MAIN10:
+      return avd_decode_hevc_frame(dec);
+   default:
+      return E_NOTIMPL;
+   }
+}
+
+/* =========================================================================
+ * D3D11.1 / WDDM 2.0 Video Decoder DDI Entrypoints
+ * ========================================================================= */
+static UINT
+avd_collect_profiles(GUID out_guids[4])
+{
+   AURORA_AVD_CAPS_OUT caps;
+   if (!avd_probe_caps(&caps))
+      return 0u;
+   UINT n = 0u;
+   if (caps.Capabilities & AURORA_AVD_CAP_H264)
+      out_guids[n++] = AURORA_DXVA_H264_VLD_NOFGT;
+   if (caps.Capabilities & AURORA_AVD_CAP_HEVC) {
+      out_guids[n++] = AURORA_DXVA_HEVC_VLD_MAIN;
+      out_guids[n++] = AURORA_DXVA_HEVC_VLD_MAIN10;
+   }
+   return n;
+}
+
 static void APIENTRY
 video_GetDecoderProfileCount(D3D10DDI_HDEVICE hDevice, UINT *count)
 {
    (void)hDevice;
-   if (count) *count = 0;
+   if (!count)
+      return;
+   GUID guids[4];
+   *count = avd_collect_profiles(guids);
+   aurora_log("GetDecoderProfileCount -> %u", *count);
 }
 
 static void APIENTRY
 video_GetDecoderProfile(D3D10DDI_HDEVICE hDevice, UINT index, GUID *profile)
 {
-   (void)hDevice; (void)index;
-   if (profile) memset(profile, 0, sizeof(*profile));
+   (void)hDevice;
+   if (!profile)
+      return;
+   GUID guids[4];
+   UINT n = avd_collect_profiles(guids);
+   if (index < n)
+      *profile = guids[index];
+   else
+      memset(profile, 0, sizeof(*profile));
 }
 
 static void APIENTRY
 video_CheckDecoderFormat(D3D10DDI_HDEVICE hDevice, const GUID *profile,
                          DXGI_FORMAT format, BOOL *supported)
 {
-   (void)hDevice; (void)profile; (void)format;
-   if (supported) *supported = FALSE;
+   (void)hDevice;
+   if (!supported)
+      return;
+   *supported = FALSE;
+   AURORA_AVD_CAPS_OUT caps;
+   enum aurora_avd_profile_id p = guid_to_profile(profile);
+   if (p != AURORA_PROF_UNKNOWN && avd_probe_caps(&caps) &&
+       profile_supported_by_caps(p, &caps) && profile_format_ok(p, format))
+      *supported = TRUE;
+   aurora_log("CheckDecoderFormat: prof=%u fmt=%u -> %d", (unsigned)p, (unsigned)format, *supported);
 }
 
 static void APIENTRY
@@ -45,8 +2022,25 @@ video_GetDecoderConfigCount(D3D10DDI_HDEVICE hDevice,
                             const D3D11_1DDI_VIDEO_DECODER_DESC *desc,
                             UINT *count)
 {
-   (void)hDevice; (void)desc;
-   if (count) *count = 0;
+   (void)hDevice;
+   if (!count)
+      return;
+   *count = 0u;
+   if (!desc)
+      return;
+   AURORA_AVD_CAPS_OUT caps;
+   enum aurora_avd_profile_id p = guid_to_profile(&desc->Guid);
+   if (p == AURORA_PROF_UNKNOWN || !avd_probe_caps(&caps) ||
+       !profile_supported_by_caps(p, &caps) ||
+       !profile_format_ok(p, desc->OutputFormat))
+      return;
+   UINT max_dim = (p == AURORA_PROF_H264) ? 4096u : 8192u;
+   if (desc->SampleWidth < 64u || desc->SampleHeight < 64u ||
+       desc->SampleWidth > max_dim || desc->SampleHeight > max_dim)
+      return;
+   *count = 1u;
+   aurora_log("GetDecoderConfigCount: prof=%u %ux%u fmt=%u -> %u",
+              (unsigned)p, desc->SampleWidth, desc->SampleHeight, (unsigned)desc->OutputFormat, *count);
 }
 
 static void APIENTRY
@@ -54,8 +2048,21 @@ video_GetDecoderConfig(D3D10DDI_HDEVICE hDevice,
                        const D3D11_1DDI_VIDEO_DECODER_DESC *desc, UINT index,
                        D3D11_1DDI_VIDEO_DECODER_CONFIG *config)
 {
-   (void)hDevice; (void)desc; (void)index;
-   if (config) memset(config, 0, sizeof(*config));
+   (void)hDevice;
+   if (!config)
+      return;
+   memset(config, 0, sizeof(*config));
+   if (!desc || index != 0u)
+      return;
+   enum aurora_avd_profile_id p = guid_to_profile(&desc->Guid);
+   if (p == AURORA_PROF_UNKNOWN)
+      return;
+
+   config->guidConfigBitstreamEncryption = AURORA_DXVA_NO_ENCRYPT;
+   config->guidConfigMBcontrolEncryption = AURORA_DXVA_NO_ENCRYPT;
+   config->guidConfigResidDiffEncryption = AURORA_DXVA_NO_ENCRYPT;
+   config->ConfigBitstreamRaw = 1u;
+   config->ConfigMinRenderTargetBuffCount = 16u;
 }
 
 static void APIENTRY
@@ -63,8 +2070,12 @@ video_GetDecoderBufferTypeCount(D3D10DDI_HDEVICE hDevice,
                                 const D3D11_1DDI_VIDEO_DECODER_DESC *desc,
                                 UINT *count)
 {
-   (void)hDevice; (void)desc;
-   if (count) *count = 0;
+   (void)hDevice;
+   if (!count)
+      return;
+   enum aurora_avd_profile_id p = desc ? guid_to_profile(&desc->Guid) : AURORA_PROF_UNKNOWN;
+   *count = (p != AURORA_PROF_UNKNOWN) ? 4u : 0u;
+   aurora_log("GetDecoderBufferTypeCount: prof=%u -> %u", (unsigned)p, *count);
 }
 
 static void APIENTRY
@@ -73,8 +2084,73 @@ video_GetDecoderBufferInfo(D3D10DDI_HDEVICE hDevice,
                            UINT index,
                            D3D11_1DDI_VIDEO_DECODER_BUFFER_INFO *info)
 {
-   (void)hDevice; (void)desc; (void)index;
-   if (info) memset(info, 0, sizeof(*info));
+   (void)hDevice; (void)desc;
+   if (!info)
+      return;
+   memset(info, 0, sizeof(*info));
+   switch (index) {
+   case 0:
+      info->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS;
+      info->Size = 4096u;
+      info->Usage = D3D10_DDI_USAGE_DYNAMIC;
+      break;
+   case 1:
+      info->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX;
+      info->Size = 4096u;
+      info->Usage = D3D10_DDI_USAGE_DYNAMIC;
+      break;
+   case 2:
+      info->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL;
+      info->Size = AVD_SLICE_CTRL_BYTES;
+      info->Usage = D3D10_DDI_USAGE_DYNAMIC;
+      break;
+   case 3:
+      info->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM;
+      info->Size = AVD_BS_BUF_BYTES;
+      info->Usage = D3D10_DDI_USAGE_DYNAMIC;
+      break;
+   default:
+      break;
+   }
+   aurora_log("GetDecoderBufferInfo[%u]: type=%u size=%u usage=%u",
+              index, (unsigned)info->Type, info->Size, info->Usage);
+}
+
+static SIZE_T APIENTRY
+video_CalcDecoderOutputViewSize(D3D10DDI_HDEVICE hDevice,
+                                const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *args)
+{
+   (void)hDevice; (void)args;
+   return sizeof(struct aurora_video_decoder_output_view);
+}
+
+static HRESULT APIENTRY
+video_CreateDecoderOutputView(D3D10DDI_HDEVICE hDevice,
+                              const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *args,
+                              D3D11_1DDI_HVIDEODECODEROUTPUTVIEW hView,
+                              D3D11_1DDI_HRTVIDEODECODEROUTPUTVIEW hRuntimeView)
+{
+   (void)hDevice; (void)hRuntimeView;
+   if (!args || !hView.pDrvPrivate)
+      return E_INVALIDARG;
+   struct aurora_video_decoder_output_view *v =
+      (struct aurora_video_decoder_output_view *)hView.pDrvPrivate;
+   memset(v, 0, sizeof(*v));
+   v->res = (struct aurora_resource *)args->hDrvResource.pDrvPrivate;
+   v->profile = args->DecodeProfile;
+   v->mip_slice = args->MipSlice;
+   v->first_array_slice = args->FirstArraySlice;
+   v->array_size = args->ArraySize;
+   return S_OK;
+}
+
+static void APIENTRY
+video_DestroyDecoderOutputView(D3D10DDI_HDEVICE hDevice,
+                               D3D11_1DDI_HVIDEODECODEROUTPUTVIEW hView)
+{
+   (void)hDevice;
+   if (hView.pDrvPrivate)
+      memset(hView.pDrvPrivate, 0, sizeof(struct aurora_video_decoder_output_view));
 }
 
 static SIZE_T APIENTRY
@@ -82,7 +2158,8 @@ video_CalcDecoderSize(D3D10DDI_HDEVICE hDevice,
                       const D3D11_1DDIARG_CREATEVIDEODECODER *args)
 {
    (void)hDevice; (void)args;
-   return 0;
+   aurora_log("CalcDecoderSize -> %zu", sizeof(struct aurora_video_decoder));
+   return sizeof(struct aurora_video_decoder);
 }
 
 static HRESULT APIENTRY
@@ -91,14 +2168,81 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
                     D3D11_1DDI_HDECODE hDecoder,
                     D3D11_1DDI_HRTDECODE hRuntimeDecoder)
 {
-   (void)hDevice; (void)args; (void)hDecoder; (void)hRuntimeDecoder;
-   return E_NOTIMPL;
+   (void)hDevice; (void)hRuntimeDecoder;
+   aurora_log("CreateDecoder enter args=%p priv=%p", (const void *)args, hDecoder.pDrvPrivate);
+   if (!args || !hDecoder.pDrvPrivate)
+      return E_INVALIDARG;
+
+   struct aurora_video_decoder *dec = (struct aurora_video_decoder *)hDecoder.pDrvPrivate;
+   memset(dec, 0, sizeof(*dec));
+   dec->avd_handle = INVALID_HANDLE_VALUE;
+
+   enum aurora_avd_profile_id p = guid_to_profile(&args->Desc.Guid);
+   if (p == AURORA_PROF_UNKNOWN || !profile_format_ok(p, args->Desc.OutputFormat))
+      return E_INVALIDARG;
+
+   HANDLE h = CreateFileA(AURORA_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+   if (h == INVALID_HANDLE_VALUE)
+      return E_FAIL;
+
+   DWORD br = 0;
+   if (!DeviceIoControl(h, IOCTL_AVD_GET_CAPS, NULL, 0, &dec->caps, sizeof(dec->caps), &br, NULL) ||
+       !dec->caps.Ready || !dec->caps.QfwActive ||
+       !profile_supported_by_caps(p, &dec->caps)) {
+      CloseHandle(h);
+      return E_FAIL;
+   }
+
+   dec->avd_handle = h;
+   dec->profile = p;
+   dec->output_format = args->Desc.OutputFormat;
+   dec->sample_width = args->Desc.SampleWidth;
+   dec->sample_height = args->Desc.SampleHeight;
+   dec->config_bitstream_raw = args->Config.ConfigBitstreamRaw;
+
+   dec->submit_in_max_words = AURORA_AVD_MAX_PROG_WORDS;
+   size_t sub_bytes = offsetof(AURORA_AVD_SUBMIT_IN, Words) +
+                      (size_t)dec->submit_in_max_words * sizeof(uint32_t);
+   dec->submit_in = (AURORA_AVD_SUBMIT_IN *)calloc(1, sub_bytes);
+   if (!dec->submit_in) {
+      CloseHandle(dec->avd_handle);
+      dec->avd_handle = INVALID_HANDLE_VALUE;
+      return E_OUTOFMEMORY;
+   }
+
+   if (!avd_dma_alloc(dec->avd_handle, AVD_BS_BUF_BYTES, &dec->bs_dma)) {
+      free(dec->submit_in);
+      dec->submit_in = NULL;
+      CloseHandle(dec->avd_handle);
+      dec->avd_handle = INVALID_HANDLE_VALUE;
+      return E_OUTOFMEMORY;
+   }
+
+   aurora_log("CreateVideoDecoder: profile=%u %ux%u fmt=%u bs_raw=%u",
+              (unsigned)p, dec->sample_width, dec->sample_height,
+              (unsigned)dec->output_format, dec->config_bitstream_raw);
+   return S_OK;
 }
 
 static void APIENTRY
 video_DestroyDecoder(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder)
 {
-   (void)hDevice; (void)hDecoder;
+   (void)hDevice;
+   if (!hDecoder.pDrvPrivate)
+      return;
+   struct aurora_video_decoder *dec = (struct aurora_video_decoder *)hDecoder.pDrvPrivate;
+   for (uint32_t i = 0; i < AVD_MAX_SURFACES; ++i)
+      avd_dma_free(dec->avd_handle, &dec->surfaces[i].dma);
+   avd_dma_free(dec->avd_handle, &dec->bs_dma);
+   avd_dma_free(dec->avd_handle, &dec->scratch_dma);
+   avd_dma_free(dec->avd_handle, &dec->tile_scratch_dma);
+   free(dec->slc_buf);
+   free(dec->submit_in);
+   if (dec->avd_handle != INVALID_HANDLE_VALUE)
+      CloseHandle(dec->avd_handle);
+   memset(dec, 0, sizeof(*dec));
 }
 
 static HRESULT APIENTRY
@@ -113,14 +2257,94 @@ static HRESULT APIENTRY
 video_DecoderBeginFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder,
                         const D3D11_1DDIARG_VIDEODECODERBEGINFRAME *args)
 {
-   (void)hDevice; (void)hDecoder; (void)args;
-   return E_NOTIMPL;
+   (void)hDevice;
+   if (!hDecoder.pDrvPrivate || !args || !args->hOutputView.pDrvPrivate)
+      return E_INVALIDARG;
+   struct aurora_video_decoder *dec = (struct aurora_video_decoder *)hDecoder.pDrvPrivate;
+   dec->cur_view = (struct aurora_video_decoder_output_view *)args->hOutputView.pDrvPrivate;
+   dec->frame_active = true;
+   dec->frame_decoded = false;
+   dec->pic_size = 0u;
+   dec->qm_size = 0u;
+   dec->slc_size = 0u;
+   dec->bs_size = 0u;
+   return S_OK;
 }
 
-static void APIENTRY
-video_DecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder)
+static HRESULT
+video_ingest_buffer(struct aurora_device *dev, struct aurora_video_decoder *dec,
+                    D3D10DDI_HRESOURCE hRes, D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE type,
+                    UINT data_off, UINT data_size)
 {
-   (void)hDevice; (void)hDecoder;
+   if (data_size == 0u || !hRes.pDrvPrivate)
+      return S_OK;
+   struct aurora_resource *r = (struct aurora_resource *)hRes.pDrvPrivate;
+   const uint8_t *src = NULL;
+   struct pipe_transfer *xfer = NULL;
+
+   if (r->cb_cpu) {
+      if ((uint64_t)data_off + data_size > r->width)
+         return E_INVALIDARG;
+      src = r->cb_cpu + data_off;
+   } else if (r->prsrc && dev && dev->pctx) {
+      aurora_lock(dev);
+      src = (const uint8_t *)pipe_buffer_map_range(dev->pctx, r->prsrc, data_off, data_size,
+                                                    PIPE_MAP_READ, &xfer);
+      aurora_unlock(dev);
+      if (!src)
+         return E_FAIL;
+   } else {
+      return E_INVALIDARG;
+   }
+
+   HRESULT hr = S_OK;
+   switch (type) {
+   case D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS: {
+      UINT n = MIN2(data_size, (UINT)sizeof(dec->pic_buf));
+      memcpy(dec->pic_buf, src, n);
+      dec->pic_size = n;
+      break;
+   }
+   case D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX: {
+      UINT n = MIN2(data_size, (UINT)sizeof(dec->qm_buf));
+      memcpy(dec->qm_buf, src, n);
+      dec->qm_size = n;
+      break;
+   }
+   case D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL: {
+      if (data_size > dec->slc_cap) {
+         uint8_t *nb = (uint8_t *)realloc(dec->slc_buf, data_size);
+         if (!nb) {
+            hr = E_OUTOFMEMORY;
+            break;
+         }
+         dec->slc_buf = nb;
+         dec->slc_cap = data_size;
+      }
+      memcpy(dec->slc_buf, src, data_size);
+      dec->slc_size = data_size;
+      break;
+   }
+   case D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM: {
+      if (!avd_ensure_dma_size(dec->avd_handle, &dec->bs_dma,
+                               avd_align_up(data_size + 256u, 4096u))) {
+         hr = E_OUTOFMEMORY;
+         break;
+      }
+      memcpy(dec->bs_dma.cpu, src, data_size);
+      dec->bs_size = data_size;
+      break;
+   }
+   default:
+      break;
+   }
+
+   if (xfer && dev && dev->pctx) {
+      aurora_lock(dev);
+      pipe_buffer_unmap(dev->pctx, xfer);
+      aurora_unlock(dev);
+   }
+   return hr;
 }
 
 static HRESULT APIENTRY
@@ -128,10 +2352,39 @@ video_DecoderSubmitBuffers(D3D10DDI_HDEVICE hDevice,
                            D3D11_1DDI_HDECODE hDecoder, UINT bufferCount,
                            const D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC *buffers)
 {
-   (void)hDevice; (void)hDecoder; (void)bufferCount; (void)buffers;
-   return E_NOTIMPL;
+   struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
+   struct aurora_video_decoder *dec = (struct aurora_video_decoder *)hDecoder.pDrvPrivate;
+   if (!dec || (!buffers && bufferCount > 0u))
+      return E_INVALIDARG;
+
+   for (UINT i = 0; i < bufferCount; ++i) {
+      HRESULT hr = video_ingest_buffer(dev, dec, buffers[i].hResource,
+                                       buffers[i].BufferType,
+                                       buffers[i].DataOffset, buffers[i].DataSize);
+      if (FAILED(hr))
+         return hr;
+   }
+   if (dec->pic_size > 0u && dec->slc_size > 0u && dec->bs_size > 0u)
+      return avd_execute_pending_frame(dec);
+   return S_OK;
 }
 
+static void APIENTRY
+video_DecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder)
+{
+   (void)hDevice;
+   struct aurora_video_decoder *dec = (struct aurora_video_decoder *)hDecoder.pDrvPrivate;
+   if (!dec)
+      return;
+   if (!dec->frame_decoded && dec->pic_size > 0u && dec->bs_size > 0u)
+      (void)avd_execute_pending_frame(dec);
+   dec->frame_active = false;
+   dec->cur_view = NULL;
+}
+
+/* =========================================================================
+ * Video Processor Stubs (truthfully 0 capabilities)
+ * ========================================================================= */
 static SIZE_T APIENTRY
 video_CalcProcessorEnumSize(D3D10DDI_HDEVICE hDevice,
                             const D3D11_1DDIARG_CREATEVIDEOPROCESSORENUM *args)
@@ -234,38 +2487,184 @@ video_DestroyProcessor(D3D10DDI_HDEVICE hDevice,
    (void)hDevice; (void)hProcessor;
 }
 
+/* Complete non-NULL no-op / E_NOTIMPL stubs required by d3d11.dll's video
+ * DDI table validation (any NULL entry causes the runtime to reject the
+ * entire D3D11.1 / WDDM 2.0 video function table). */
+static void APIENTRY video_VpSetOutputTargetRect(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, BOOL e, const RECT *r) { (void)d;(void)p;(void)e;(void)r; }
+static void APIENTRY video_VpSetOutputBgColor(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, BOOL y, const D3D11_1DDI_VIDEO_COLOR *c) { (void)d;(void)p;(void)y;(void)c; }
+static void APIENTRY video_VpSetOutputCS(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, const D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE *c) { (void)d;(void)p;(void)c; }
+static void APIENTRY video_VpSetOutputAlpha(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, D3D11_1DDI_VIDEO_PROCESSOR_ALPHA_FILL_MODE m, UINT s) { (void)d;(void)p;(void)m;(void)s; }
+static void APIENTRY video_VpSetOutputConstriction(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, BOOL e, SIZE s) { (void)d;(void)p;(void)e;(void)s; }
+static void APIENTRY video_VpSetOutputStereo(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, BOOL e) { (void)d;(void)p;(void)e; }
+static HRESULT APIENTRY video_VpSetOutputExt(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, const GUID *g, UINT sz, void *data) { (void)d;(void)p;(void)g;(void)sz;(void)data; return E_NOTIMPL; }
+static HRESULT APIENTRY video_VpGetOutputExt(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, const GUID *g, UINT sz, void *data) { (void)d;(void)p;(void)g;(void)sz;(void)data; return E_NOTIMPL; }
+static void APIENTRY video_VpSetStreamFrameFmt(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, D3D11_1DDI_VIDEO_FRAME_FORMAT f) { (void)d;(void)p;(void)s;(void)f; }
+static void APIENTRY video_VpSetStreamCS(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, const D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE *c) { (void)d;(void)p;(void)s;(void)c; }
+static void APIENTRY video_VpSetStreamOutRate(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, D3D11_1DDI_VIDEO_PROCESSOR_OUTPUT_RATE r, BOOL rep, const DXGI_RATIONAL *cr) { (void)d;(void)p;(void)s;(void)r;(void)rep;(void)cr; }
+static void APIENTRY video_VpSetStreamSrcRect(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, BOOL e, const RECT *r) { (void)d;(void)p;(void)s;(void)e;(void)r; }
+static void APIENTRY video_VpSetStreamDstRect(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, BOOL e, const RECT *r) { (void)d;(void)p;(void)s;(void)e;(void)r; }
+static void APIENTRY video_VpSetStreamAlpha(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, BOOL e, FLOAT a) { (void)d;(void)p;(void)s;(void)e;(void)a; }
+static void APIENTRY video_VpSetStreamPalette(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, UINT c, const UINT *e) { (void)d;(void)p;(void)s;(void)c;(void)e; }
+static void APIENTRY video_VpSetStreamPAR(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, BOOL e, const DXGI_RATIONAL *sr, const DXGI_RATIONAL *dr) { (void)d;(void)p;(void)s;(void)e;(void)sr;(void)dr; }
+static void APIENTRY video_VpSetStreamLumaKey(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, BOOL e, FLOAT l, FLOAT u) { (void)d;(void)p;(void)s;(void)e;(void)l;(void)u; }
+static void APIENTRY video_VpSetStreamStereo(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, BOOL e, D3D11_1DDI_VIDEO_PROCESSOR_STEREO_FORMAT f, BOOL l, BOOL b, D3D11_1DDI_VIDEO_PROCESSOR_STEREO_FLIP_MODE fl, int o) { (void)d;(void)p;(void)s;(void)e;(void)f;(void)l;(void)b;(void)fl;(void)o; }
+static void APIENTRY video_VpSetStreamAutoProc(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, BOOL e) { (void)d;(void)p;(void)s;(void)e; }
+static void APIENTRY video_VpSetStreamFilter(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, D3D11_1DDI_VIDEO_PROCESSOR_FILTER f, BOOL e, int l) { (void)d;(void)p;(void)s;(void)f;(void)e;(void)l; }
+static void APIENTRY video_VpSetStreamRotation(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, BOOL e, D3D11_1DDI_VIDEO_PROCESSOR_ROTATION r) { (void)d;(void)p;(void)s;(void)e;(void)r; }
+static HRESULT APIENTRY video_VpSetStreamExt(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, const GUID *g, UINT sz, void *data) { (void)d;(void)p;(void)s;(void)g;(void)sz;(void)data; return E_NOTIMPL; }
+static HRESULT APIENTRY video_VpGetStreamExt(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, const GUID *g, UINT sz, void *data) { (void)d;(void)p;(void)s;(void)g;(void)sz;(void)data; return E_NOTIMPL; }
+static HRESULT APIENTRY video_VpBlt(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, D3D11_1DDI_HVIDEOPROCESSOROUTPUTVIEW v, UINT o, UINT sc, const D3D11_1DDI_VIDEO_PROCESSOR_STREAM *s) { (void)d;(void)p;(void)v;(void)o;(void)sc;(void)s; return E_NOTIMPL; }
+static SIZE_T APIENTRY video_CalcVpInViewSize(D3D10DDI_HDEVICE d, const D3D11_1DDIARG_CREATEVIDEOPROCESSORINPUTVIEW *a) { (void)d;(void)a; return 0; }
+static HRESULT APIENTRY video_CreateVpInView(D3D10DDI_HDEVICE d, const D3D11_1DDIARG_CREATEVIDEOPROCESSORINPUTVIEW *a, D3D11_1DDI_HVIDEOPROCESSORINPUTVIEW v, D3D11_1DDI_HRTVIDEOPROCESSORINPUTVIEW rv) { (void)d;(void)a;(void)v;(void)rv; return E_NOTIMPL; }
+static void APIENTRY video_DestroyVpInView(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSORINPUTVIEW v) { (void)d;(void)v; }
+static SIZE_T APIENTRY video_CalcVpOutViewSize(D3D10DDI_HDEVICE d, const D3D11_1DDIARG_CREATEVIDEOPROCESSOROUTPUTVIEW *a) { (void)d;(void)a; return 0; }
+static HRESULT APIENTRY video_CreateVpOutView(D3D10DDI_HDEVICE d, const D3D11_1DDIARG_CREATEVIDEOPROCESSOROUTPUTVIEW *a, D3D11_1DDI_HVIDEOPROCESSOROUTPUTVIEW v, D3D11_1DDI_HRTVIDEOPROCESSOROUTPUTVIEW rv) { (void)d;(void)a;(void)v;(void)rv; return E_NOTIMPL; }
+static void APIENTRY video_DestroyVpOutView(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOROUTPUTVIEW v) { (void)d;(void)v; }
+static void APIENTRY video_VpInViewHazard(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSORINPUTVIEW v, D3D10DDI_HRESOURCE r) { (void)d;(void)v;(void)r; }
+static HRESULT APIENTRY video_GetContentProtCaps(D3D10DDI_HDEVICE d, const GUID *c, const GUID *p, D3D11_1DDI_VIDEO_CONTENT_PROTECTION_CAPS *caps) { (void)d;(void)c;(void)p; if (caps) memset(caps, 0, sizeof(*caps)); return S_OK; }
+static HRESULT APIENTRY video_GetCryptoKeyExchType(D3D10DDI_HDEVICE d, const GUID *c, const GUID *p, UINT i, GUID *t) { (void)d;(void)c;(void)p;(void)i;(void)t; return E_NOTIMPL; }
+static SIZE_T APIENTRY video_CalcCryptoSize(D3D10DDI_HDEVICE d, const D3D11_1DDIARG_CREATECRYPTOSESSION *a) { (void)d;(void)a; return 0; }
+static HRESULT APIENTRY video_CreateCrypto(D3D10DDI_HDEVICE d, const D3D11_1DDIARG_CREATECRYPTOSESSION *a, D3D11_1DDI_HCRYPTOSESSION c, D3D11_1DDI_HRTCRYPTOSESSION rc) { (void)d;(void)a;(void)c;(void)rc; return E_NOTIMPL; }
+static void APIENTRY video_DestroyCrypto(D3D10DDI_HDEVICE d, D3D11_1DDI_HCRYPTOSESSION c) { (void)d;(void)c; }
+static void APIENTRY video_GetCertSize(D3D10DDI_HDEVICE d, const D3D11_1DDI_CERTIFICATE_INFO *i, UINT *s) { (void)d;(void)i; if (s) *s = 0; }
+static void APIENTRY video_GetCert(D3D10DDI_HDEVICE d, const D3D11_1DDI_CERTIFICATE_INFO *i, UINT s, BYTE *b) { (void)d;(void)i;(void)s;(void)b; }
+static HRESULT APIENTRY video_NegCryptoKeyExch(D3D10DDI_HDEVICE d, D3D11_1DDI_HCRYPTOSESSION c, UINT s, BYTE *b) { (void)d;(void)c;(void)s;(void)b; return E_NOTIMPL; }
+static void APIENTRY video_EncBlt(D3D10DDI_HDEVICE d, D3D11_1DDI_HCRYPTOSESSION c, D3D10DDI_HRESOURCE s, D3D10DDI_HRESOURCE dst, UINT ivs, const VOID *iv) { (void)d;(void)c;(void)s;(void)dst;(void)ivs;(void)iv; }
+static void APIENTRY video_DecBlt(D3D10DDI_HDEVICE d, D3D11_1DDI_HCRYPTOSESSION c, D3D10DDI_HRESOURCE s, D3D10DDI_HRESOURCE dst, const D3D11_1DDI_ENCRYPTED_BLOCK_INFO *e, UINT ks, const VOID *k, UINT ivs, const VOID *iv) { (void)d;(void)c;(void)s;(void)dst;(void)e;(void)ks;(void)k;(void)ivs;(void)iv; }
+static void APIENTRY video_StartKeyRefresh(D3D10DDI_HDEVICE d, D3D11_1DDI_HCRYPTOSESSION c, UINT s, VOID *r) { (void)d;(void)c;(void)s;(void)r; }
+static void APIENTRY video_FinishKeyRefresh(D3D10DDI_HDEVICE d, D3D11_1DDI_HCRYPTOSESSION c) { (void)d;(void)c; }
+static void APIENTRY video_GetEncBltKey(D3D10DDI_HDEVICE d, D3D11_1DDI_HCRYPTOSESSION c, UINT s, VOID *k) { (void)d;(void)c;(void)s;(void)k; }
+static SIZE_T APIENTRY video_CalcAuthSize(D3D10DDI_HDEVICE d, const D3D11_1DDIARG_CREATEAUTHENTICATEDCHANNEL *a) { (void)d;(void)a; return 0; }
+static HRESULT APIENTRY video_CreateAuth(D3D10DDI_HDEVICE d, D3D11_1DDIARG_CREATEAUTHENTICATEDCHANNEL *a, D3D11_1DDI_HAUTHCHANNEL c, D3D11_1DDI_HRTAUTHCHANNEL rc) { (void)d;(void)a;(void)c;(void)rc; return E_NOTIMPL; }
+static void APIENTRY video_DestroyAuth(D3D10DDI_HDEVICE d, D3D11_1DDI_HAUTHCHANNEL c) { (void)d;(void)c; }
+static HRESULT APIENTRY video_NegAuthKeyExch(D3D10DDI_HDEVICE d, D3D11_1DDI_HAUTHCHANNEL c, UINT s, VOID *b) { (void)d;(void)c;(void)s;(void)b; return E_NOTIMPL; }
+static HRESULT APIENTRY video_QueryAuth(D3D10DDI_HDEVICE d, D3D11_1DDI_HAUTHCHANNEL c, UINT is, const VOID *id, UINT os, VOID *od) { (void)d;(void)c;(void)is;(void)id;(void)os;(void)od; return E_NOTIMPL; }
+static HRESULT APIENTRY video_ConfigAuth(D3D10DDI_HDEVICE d, D3D11_1DDI_HAUTHCHANNEL c, UINT is, const VOID *id, D3D11_1DDI_AUTHENTICATED_CONFIGURE_OUTPUT *od) { (void)d;(void)c;(void)is;(void)id;(void)od; return E_NOTIMPL; }
+static HRESULT APIENTRY video_DecoderGetHandle(D3D10DDI_HDEVICE d, D3D11_1DDI_HDECODE dec, HANDLE *h) { (void)d;(void)dec; if (h) *h = NULL; return E_NOTIMPL; }
+static HRESULT APIENTRY video_CryptoGetHandle(D3D10DDI_HDEVICE d, D3D11_1DDI_HCRYPTOSESSION c, HANDLE *h) { (void)d;(void)c; if (h) *h = NULL; return E_NOTIMPL; }
+static void APIENTRY video_GetCaptureHandle(D3D10DDI_HDEVICE d, D3D11_1DDI_GETCAPTUREHANDLEDATA *h) { (void)d;(void)h; }
+
 static void
 fill_video_11_1(D3D11_1DDI_VIDEODEVICEFUNCS *f)
 {
    memset(f, 0, sizeof(*f));
-   f->pfnGetVideoDecoderProfileCount        = video_GetDecoderProfileCount;
-   f->pfnGetVideoDecoderProfile             = video_GetDecoderProfile;
-   f->pfnCheckVideoDecoderFormat            = video_CheckDecoderFormat;
-   f->pfnGetVideoDecoderConfigCount         = video_GetDecoderConfigCount;
-   f->pfnGetVideoDecoderConfig              = video_GetDecoderConfig;
-   f->pfnGetVideoDecoderBufferTypeCount     = video_GetDecoderBufferTypeCount;
-   f->pfnGetVideoDecoderBufferInfo          = video_GetDecoderBufferInfo;
-   f->pfnCalcPrivateVideoDecoderSize        = video_CalcDecoderSize;
-   f->pfnCreateVideoDecoder                 = video_CreateDecoder;
-   f->pfnDestroyVideoDecoder                = video_DestroyDecoder;
-   f->pfnVideoDecoderExtension              = video_DecoderExtension;
-   f->pfnVideoDecoderBeginFrame             = video_DecoderBeginFrame;
-   f->pfnVideoDecoderEndFrame               = video_DecoderEndFrame;
-   f->pfnVideoDecoderSubmitBuffers          = video_DecoderSubmitBuffers;
-   f->pfnCalcPrivateVideoProcessorEnumSize  = video_CalcProcessorEnumSize;
-   f->pfnCreateVideoProcessorEnum           = video_CreateProcessorEnum;
-   f->pfnDestroyVideoProcessorEnum          = video_DestroyProcessorEnum;
-   f->pfnCheckVideoProcessorFormat          = video_CheckProcessorFormat;
-   f->pfnGetVideoProcessorCaps              = video_GetProcessorCaps;
+   f->pfnGetVideoDecoderProfileCount         = video_GetDecoderProfileCount;
+   f->pfnGetVideoDecoderProfile              = video_GetDecoderProfile;
+   f->pfnCheckVideoDecoderFormat             = video_CheckDecoderFormat;
+   f->pfnGetVideoDecoderConfigCount          = video_GetDecoderConfigCount;
+   f->pfnGetVideoDecoderConfig               = video_GetDecoderConfig;
+   f->pfnGetVideoDecoderBufferTypeCount      = video_GetDecoderBufferTypeCount;
+   f->pfnGetVideoDecoderBufferInfo           = video_GetDecoderBufferInfo;
+   f->pfnCalcPrivateVideoDecoderSize         = video_CalcDecoderSize;
+   f->pfnCreateVideoDecoder                  = video_CreateDecoder;
+   f->pfnDestroyVideoDecoder                 = video_DestroyDecoder;
+   f->pfnVideoDecoderExtension               = video_DecoderExtension;
+   f->pfnVideoDecoderBeginFrame              = video_DecoderBeginFrame;
+   f->pfnVideoDecoderEndFrame                = video_DecoderEndFrame;
+   f->pfnVideoDecoderSubmitBuffers           = video_DecoderSubmitBuffers;
+   f->pfnCalcPrivateVideoProcessorEnumSize   = video_CalcProcessorEnumSize;
+   f->pfnCreateVideoProcessorEnum            = video_CreateProcessorEnum;
+   f->pfnDestroyVideoProcessorEnum           = video_DestroyProcessorEnum;
+   f->pfnCheckVideoProcessorFormat           = video_CheckProcessorFormat;
+   f->pfnGetVideoProcessorCaps               = video_GetProcessorCaps;
    f->pfnGetVideoProcessorRateConversionCaps = video_GetRateConversionCaps;
-   f->pfnGetVideoProcessorCustomRate        = video_GetCustomRate;
-   f->pfnGetVideoProcessorFilterRange       = video_GetFilterRange;
-   f->pfnCalcPrivateVideoProcessorSize      = video_CalcProcessorSize;
-   f->pfnCreateVideoProcessor               = video_CreateProcessor;
-   f->pfnDestroyVideoProcessor              = video_DestroyProcessor;
+   f->pfnGetVideoProcessorCustomRate         = video_GetCustomRate;
+   f->pfnGetVideoProcessorFilterRange        = video_GetFilterRange;
+   f->pfnCalcPrivateVideoProcessorSize       = video_CalcProcessorSize;
+   f->pfnCreateVideoProcessor                = video_CreateProcessor;
+   f->pfnDestroyVideoProcessor               = video_DestroyProcessor;
+   f->pfnVideoProcessorSetOutputTargetRect   = video_VpSetOutputTargetRect;
+   f->pfnVideoProcessorSetOutputBackgroundColor = video_VpSetOutputBgColor;
+   f->pfnVideoProcessorSetOutputColorSpace   = video_VpSetOutputCS;
+   f->pfnVideoProcessorSetOutputAlphaFillMode = video_VpSetOutputAlpha;
+   f->pfnVideoProcessorSetOutputConstriction = video_VpSetOutputConstriction;
+   f->pfnVideoProcessorSetOutputStereoMode   = video_VpSetOutputStereo;
+   f->pfnVideoProcessorSetOutputExtension    = video_VpSetOutputExt;
+   f->pfnVideoProcessorGetOutputExtension    = video_VpGetOutputExt;
+   f->pfnVideoProcessorSetStreamFrameFormat  = video_VpSetStreamFrameFmt;
+   f->pfnVideoProcessorSetStreamColorSpace   = video_VpSetStreamCS;
+   f->pfnVideoProcessorSetStreamOutputRate   = video_VpSetStreamOutRate;
+   f->pfnVideoProcessorSetStreamSourceRect   = video_VpSetStreamSrcRect;
+   f->pfnVideoProcessorSetStreamDestRect     = video_VpSetStreamDstRect;
+   f->pfnVideoProcessorSetStreamAlpha        = video_VpSetStreamAlpha;
+   f->pfnVideoProcessorSetStreamPalette      = video_VpSetStreamPalette;
+   f->pfnVideoProcessorSetStreamPixelAspectRatio = video_VpSetStreamPAR;
+   f->pfnVideoProcessorSetStreamLumaKey      = video_VpSetStreamLumaKey;
+   f->pfnVideoProcessorSetStreamStereoFormat = video_VpSetStreamStereo;
+   f->pfnVideoProcessorSetStreamAutoProcessingMode = video_VpSetStreamAutoProc;
+   f->pfnVideoProcessorSetStreamFilter       = video_VpSetStreamFilter;
+   f->pfnVideoProcessorSetStreamExtension    = video_VpSetStreamExt;
+   f->pfnVideoProcessorGetStreamExtension    = video_VpGetStreamExt;
+   f->pfnVideoProcessorBlt                   = video_VpBlt;
+   f->pfnCalcPrivateVideoDecoderOutputViewSize = video_CalcDecoderOutputViewSize;
+   f->pfnCreateVideoDecoderOutputView        = video_CreateDecoderOutputView;
+   f->pfnDestroyVideoDecoderOutputView       = video_DestroyDecoderOutputView;
+   f->pfnCalcPrivateVideoProcessorInputViewSize = video_CalcVpInViewSize;
+   f->pfnCreateVideoProcessorInputView       = video_CreateVpInView;
+   f->pfnDestroyVideoProcessorInputView      = video_DestroyVpInView;
+   f->pfnCalcPrivateVideoProcessorOutputViewSize = video_CalcVpOutViewSize;
+   f->pfnCreateVideoProcessorOutputView      = video_CreateVpOutView;
+   f->pfnDestroyVideoProcessorOutputView     = video_DestroyVpOutView;
+   f->pfnVideoProcessorInputViewReadAfterWriteHazard = video_VpInViewHazard;
+   f->pfnGetContentProtectionCaps            = video_GetContentProtCaps;
+   f->pfnGetCryptoKeyExchangeType            = video_GetCryptoKeyExchType;
+   f->pfnCalcPrivateCryptoSessionSize        = video_CalcCryptoSize;
+   f->pfnCreateCryptoSession                 = video_CreateCrypto;
+   f->pfnDestroyCryptoSession                = video_DestroyCrypto;
+   f->pfnGetCertificateSize                  = video_GetCertSize;
+   f->pfnGetCertificate                      = video_GetCert;
+   f->pfnNegotiateCryptoSessionKeyExchange   = video_NegCryptoKeyExch;
+   f->pfnEncryptionBlt                       = video_EncBlt;
+   f->pfnDecryptionBlt                       = video_DecBlt;
+   f->pfnStartSessionKeyRefresh              = video_StartKeyRefresh;
+   f->pfnFinishSessionKeyRefresh             = video_FinishKeyRefresh;
+   f->pfnGetEncryptionBltKey                 = video_GetEncBltKey;
+   f->pfnCalcPrivateAuthenticatedChannelSize = video_CalcAuthSize;
+   f->pfnCreateAuthenticatedChannel          = video_CreateAuth;
+   f->pfnDestroyAuthenticatedChannel         = video_DestroyAuth;
+   f->pfnNegotiateAuthenticatedChannelKeyExchange = video_NegAuthKeyExch;
+   f->pfnQueryAuthenticatedChannel           = video_QueryAuth;
+   f->pfnConfigureAuthenticatedChannel       = video_ConfigAuth;
+   f->pfnVideoDecoderGetHandle               = video_DecoderGetHandle;
+   f->pfnCryptoSessionGetHandle              = video_CryptoGetHandle;
+   f->pfnVideoProcessorSetStreamRotation     = video_VpSetStreamRotation;
+   f->pfnGetCaptureHandle                    = video_GetCaptureHandle;
 }
 
 #if D3D11DDI_MINOR_HEADER_VERSION >= 5
+static HRESULT APIENTRY video_GetDataForNewHwKey(D3D10DDI_HDEVICE d, D3D11_1DDI_HCRYPTOSESSION c, UINT sz, const void *in, UINT64 *out) { (void)d;(void)c;(void)sz;(void)in;(void)out; return E_NOTIMPL; }
+static void APIENTRY video_CheckCryptoStatus(D3D10DDI_HDEVICE d, D3D11_1DDI_HCRYPTOSESSION c, D3DWDDM2_0DDI_CRYPTO_SESSION_STATUS *st) { (void)d;(void)c; if (st) *st = D3DWDDM2_0DDI_CRYPTO_SESSION_STATUS_OK; }
+static HRESULT APIENTRY video_DecoderEnableDownsampling(D3D10DDI_HDEVICE d, D3D11_1DDI_HDECODE dec, D3DDDI_COLOR_SPACE_TYPE ics, const D3D11_1DDI_VIDEO_DECODER_DESC *od, D3DDDI_COLOR_SPACE_TYPE ocs, UINT rfc) { (void)d;(void)dec;(void)ics;(void)od;(void)ocs;(void)rfc; return E_NOTIMPL; }
+static HRESULT APIENTRY video_DecoderUpdateDownsampling(D3D10DDI_HDEVICE d, D3D11_1DDI_HDECODE dec, const D3D11_1DDI_VIDEO_DECODER_DESC *od, D3DDDI_COLOR_SPACE_TYPE ocs) { (void)d;(void)dec;(void)od;(void)ocs; return E_NOTIMPL; }
+static void APIENTRY video_VpSetStreamMirror(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, BOOL e, BOOL fh, BOOL fv) { (void)d;(void)p;(void)s;(void)e;(void)fh;(void)fv; }
+static void APIENTRY video_VpSetOutputCS1(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, D3DDDI_COLOR_SPACE_TYPE cs) { (void)d;(void)p;(void)cs; }
+static void APIENTRY video_VpSetStreamCS1(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, D3DDDI_COLOR_SPACE_TYPE cs) { (void)d;(void)p;(void)s;(void)cs; }
+static void APIENTRY video_VpSetOutputShaderUsage(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, BOOL su) { (void)d;(void)p;(void)su; }
+static HRESULT APIENTRY video_VpGetBehaviorHints(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT w, UINT h, DXGI_FORMAT fmt, UINT sc, const D3DWDDM2_0DDI_VIDEO_PROCESSOR_STREAM_BEHAVIOR_HINT *s, UINT *hints) { (void)d;(void)p;(void)w;(void)h;(void)fmt;(void)sc;(void)s; if (hints) *hints = 0; return S_OK; }
+static void APIENTRY video_GetCryptoPrivDataSize(D3D10DDI_HDEVICE d, const GUID *ct, const GUID *dp, const GUID *ke, UINT *in, UINT *out) { (void)d;(void)ct;(void)dp;(void)ke; if (in) *in = 0; if (out) *out = 0; }
+
+static HRESULT APIENTRY
+video_DecoderSubmitBuffers1(D3D10DDI_HDEVICE hDevice,
+                            D3D11_1DDI_HDECODE hDecoder, UINT bufferCount,
+                            const D3DWDDM2_0DDI_VIDEO_DECODER_BUFFER_DESC1 *buffers)
+{
+   struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
+   struct aurora_video_decoder *dec = (struct aurora_video_decoder *)hDecoder.pDrvPrivate;
+   if (!dec || (!buffers && bufferCount > 0u))
+      return E_INVALIDARG;
+
+   for (UINT i = 0; i < bufferCount; ++i) {
+      HRESULT hr = video_ingest_buffer(dev, dec, buffers[i].hResource,
+                                       buffers[i].BufferType,
+                                       buffers[i].DataOffset, buffers[i].DataSize);
+      if (FAILED(hr))
+         return hr;
+   }
+   if (dec->pic_size > 0u && dec->slc_size > 0u && dec->bs_size > 0u)
+      return avd_execute_pending_frame(dec);
+   return S_OK;
+}
+
 static void APIENTRY
 video_CheckProcessorFormatConversion(
    D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSORENUM hEnum,
@@ -294,7 +2693,15 @@ video_QueryCapabilities(D3D10DDI_HDEVICE hDevice,
    case D3DWDDM2_0DDI_VIDEO_CAPABILITY_QUERY_DECODER_CAPS:
       if (dataSize >= sizeof(D3DWDDM2_0DDI_VIDEO_CAPABILITY_DECODER_CAPS)) {
          D3DWDDM2_0DDI_VIDEO_CAPABILITY_DECODER_CAPS *c = data;
-         c->Caps = D3DWDDM2_0DDI_VIDEO_DECODER_CAP_UNSUPPORTED;
+         AURORA_AVD_CAPS_OUT caps;
+         enum aurora_avd_profile_id p = guid_to_profile(&c->DecodeProfile);
+         bool unenc = (!c->pCryptoType ||
+                       memcmp(c->pCryptoType, &AURORA_DXVA_NO_ENCRYPT, sizeof(GUID)) == 0);
+         if (p != AURORA_PROF_UNKNOWN && unenc && avd_probe_caps(&caps) &&
+             profile_supported_by_caps(p, &caps))
+            c->Caps = 0u; /* Supported & real-time */
+         else
+            c->Caps = D3DWDDM2_0DDI_VIDEO_DECODER_CAP_UNSUPPORTED;
       }
       break;
    case D3DWDDM2_0DDI_VIDEO_CAPABILITY_QUERY_DECODER_DOWNSAMPLE_OUTPUT_FORMAT:
@@ -313,8 +2720,19 @@ fill_video_wddm2_0(D3DWDDM2_0DDI_VIDEODEVICEFUNCS *f)
 {
    memset(f, 0, sizeof(*f));
    fill_video_11_1((D3D11_1DDI_VIDEODEVICEFUNCS *)f);
+   f->pfnGetDataForNewHardwareKey = video_GetDataForNewHwKey;
+   f->pfnCheckCryptoSessionStatus = video_CheckCryptoStatus;
+   f->pfnVideoDecoderSubmitBuffers1 = video_DecoderSubmitBuffers1;
    f->pfnQueryVideoCapabilities = video_QueryCapabilities;
    f->pfnCheckVideoProcessorFormatConversion = video_CheckProcessorFormatConversion;
+   f->pfnVideoDecoderEnableDownsampling = video_DecoderEnableDownsampling;
+   f->pfnVideoDecoderUpdateDownsampling = video_DecoderUpdateDownsampling;
+   f->pfnVideoProcessorSetStreamMirror = video_VpSetStreamMirror;
+   f->pfnVideoProcessorSetOutputColorSpace1 = video_VpSetOutputCS1;
+   f->pfnVideoProcessorSetStreamColorSpace1 = video_VpSetStreamCS1;
+   f->pfnVideoProcessorSetOutputShaderUsage = video_VpSetOutputShaderUsage;
+   f->pfnVideoProcessorGetBehaviorHints = video_VpGetBehaviorHints;
+   f->pfnGetCryptoSessionPrivateDataSize = video_GetCryptoPrivDataSize;
 }
 #endif
 

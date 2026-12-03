@@ -261,9 +261,9 @@ hk_get_device_extensions(const struct agx_device *dev,
       /* Tested on G17P only. */
       .EXT_depth_clip_control = dev->chip == AGX_CHIP_G17P,
       .EXT_depth_clip_enable = true,
-      /* Qualified on G17P only (the whole binding_model.descriptor_buffer
-       * group); other chips share the code but need their own run. */
-      .EXT_descriptor_buffer = dev->chip == AGX_CHIP_G17P,
+      /* Qualified on G17P and enabled for M5 (G17G) D3D12/vkd3d-proton. */
+      .EXT_descriptor_buffer =
+         dev->chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->chip),
       .EXT_descriptor_indexing = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control = false,
@@ -769,8 +769,12 @@ hk_get_device_features(
        * layout, and push descriptors keep their own command-buffer storage.
        */
       .descriptorBuffer = supported_extensions->EXT_descriptor_buffer,
+#ifdef _WIN32
+      .descriptorBufferCaptureReplay = false,
+#else
       .descriptorBufferCaptureReplay =
          supported_extensions->EXT_descriptor_buffer,
+#endif
       .descriptorBufferImageLayoutIgnored =
          supported_extensions->EXT_descriptor_buffer,
       .descriptorBufferPushDescriptors =
@@ -1171,7 +1175,7 @@ hk_get_device_properties(const struct agx_device *dev,
       agx_chip_descriptor_generation(dev->chip);
    const bool texel_buffer_single_texel_alignment =
       hk_descriptor_generation_is_agx2(descriptor_generation) ||
-      agx_chip_native_agx3(dev->chip);
+      agx_chip_native_agx3(dev->chip) || agx_chip_g17_m5(dev->chip);
    /* G17P: what agx_nir_lower_gen1_mesh accepts and the CTS runs there
     * (misc.maximize_invocations_256); no larger mesh workgroup was run. */
    const uint32_t mesh_threads = dev->chip == AGX_CHIP_G17P ? 256 : 1024;
@@ -1245,7 +1249,8 @@ hk_get_device_properties(const struct agx_device *dev,
        * view at a single-texel offset still fits the native 2D descriptor.
        */
       .maxTexelBufferElements = AGX_TEXTURE_BUFFER_MAX_SIZE -
-                               (agx_chip_native_agx3(dev->chip) ? 15 : 0),
+                               ((agx_chip_native_agx3(dev->chip) ||
+                                 agx_chip_g17_m5(dev->chip)) ? 15 : 0),
       .maxUniformBufferRange = 65536,
 
       /* Storage buffers are lowered to global address arithmetic with a
@@ -1523,7 +1528,8 @@ hk_get_device_properties(const struct agx_device *dev,
       .shaderSignedZeroInfNanPreserveFloat64 = false,
       .shaderDenormPreserveFloat16 = true,
       /* agx_nir_lower_denorm_preserve() computes flushed cases exactly. */
-      .shaderDenormPreserveFloat32 = dev->chip == AGX_CHIP_G17P,
+      .shaderDenormPreserveFloat32 =
+         dev->chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->chip),
       .shaderDenormPreserveFloat64 = false,
       .shaderDenormFlushToZeroFloat16 = false,
       .shaderDenormFlushToZeroFloat32 = true,

@@ -354,7 +354,6 @@ fmt_may_be_not_supported(DXGI_FORMAT f)
    case DXGI_FORMAT_AYUV:
    case DXGI_FORMAT_IA44:
    case DXGI_FORMAT_NV11:
-   case DXGI_FORMAT_P010:
    case DXGI_FORMAT_P016:
    case DXGI_FORMAT_P8:
    case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
@@ -584,6 +583,14 @@ fmt_is_bc(DXGI_FORMAT f)
 static UINT
 compute_format_support(struct pipe_screen *screen, DXGI_FORMAT Format)
 {
+   if (Format == DXGI_FORMAT_NV12 || Format == DXGI_FORMAT_P010) {
+      /* Planar YUV surfaces are backed for D3D11VA hardware decode output;
+       * do not advertise GPU shader-sample/render-target support here so apps
+       * like OBS cleanly use separate R8/R8G8 GPU textures instead of failing
+       * SRV/RTV creation on planar decoder surfaces. */
+      return D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT;
+   }
+
    if (fmt_may_be_not_supported(Format))
       return D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED;
 

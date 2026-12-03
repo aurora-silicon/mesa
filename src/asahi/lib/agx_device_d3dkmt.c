@@ -2483,9 +2483,17 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    }
 
    simple_mtx_lock(&ws->lock);
+   for (uint32_t i = 0; i < n_out; ++i) {
+      struct agx_d3dkmt_sync *e =
+         agx_d3dkmt_sync_table_get(&ws->syncs, syncs[n_in + i].handle);
+      if (e != NULL && signal_values[i] > e->submitted)
+         e->submitted = signal_values[i];
+   }
    ctx->staging_retire[staging_slot] = retire;
    ctx->staging_slot = (staging_slot + 1) % AGX_D3DKMT_STAGING_RING;
    simple_mtx_unlock(&ws->lock);
+   if (n_out > 0)
+      agx_d3dkmt_notify_sync_avail(ws);
    ret = 0;
 
 out:
@@ -3689,6 +3697,8 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
       (const volatile uint64_t *)pq.FenceValueCPUVirtualAddress;
 
    simple_mtx_init(&ws->lock, mtx_plain);
+   InitializeSRWLock(&ws->sync_avail_lock);
+   InitializeConditionVariable(&ws->sync_avail_cv);
    agx_d3dkmt_pool_init(&ws->pool);
    agx_d3dkmt_sync_table_init(&ws->syncs);
 

@@ -249,13 +249,20 @@ struct aurora_resource {
 
    /* CPU-shadowed fast path for small pure constant buffers (uploaded into
     * Gallium's persistent const_uploader ring on Draw/Dispatch instead of
-    * allocating/shadowing per-update 16 KiB D3DKMT GPU BOs). */
+    * allocating/shadowing per-update 16 KiB D3DKMT GPU BOs). Also reused for
+    * CPU-side D3D11VA video decoder buffers (D3D11_DDI_BIND_DECODER). */
    uint8_t *cb_cpu;
    uint64_t cb_ver;
    struct pipe_resource *cb_gpu_buf;
    unsigned cb_gpu_off;
    uint64_t cb_gpu_ver;
    bool cb_mapped_write;
+
+   /* Linear planar YUV surface backing (DXGI_FORMAT_NV12 / DXGI_FORMAT_P010)
+    * for D3D11VA hardware video decode output textures and staging readback. */
+   uint8_t *yuv_cpu;
+   uint32_t yuv_row_pitch;
+   uint32_t yuv_slice_pitch;
 };
 
 struct aurora_rtv {

@@ -557,6 +557,7 @@ agx_d3dkmt_sync_table_add(struct agx_d3dkmt_sync_table *t, agx_kmt_handle kmt,
       .kmt = kmt,
       .base = 0,
       .last_request = initial_value,
+      .submitted = initial_value,
       .cpu_va = cpu_va,
    };
    return handle;

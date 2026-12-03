@@ -97,6 +97,9 @@ struct agx_d3dkmt_winsys {
    uint64_t va_fence_next;
 
    simple_mtx_t lock; /* guards pool, syncs, sync_cache, ctxs and the staging rings */
+   SRWLOCK sync_avail_lock;
+   CONDITION_VARIABLE sync_avail_cv;
+   uint64_t sync_avail_seq;
    struct agx_d3dkmt_handle_pool pool;
    struct agx_d3dkmt_sync_table syncs;
 
@@ -166,6 +169,15 @@ agx_d3dkmt_v6_first(struct agx_d3dkmt_winsys *ws, uint32_t kind)
 }
 
 static inline void
+agx_d3dkmt_notify_sync_avail(struct agx_d3dkmt_winsys *ws)
+{
+   AcquireSRWLockExclusive(&ws->sync_avail_lock);
+   ws->sync_avail_seq++;
+   ReleaseSRWLockExclusive(&ws->sync_avail_lock);
+   WakeAllConditionVariable(&ws->sync_avail_cv);
+}
+
+static inline void
 agx_d3dkmt_mark_device_lost(struct agx_d3dkmt_winsys *ws,
                             struct agx_d3dkmt_ctx *ctx)
 {
@@ -174,6 +186,7 @@ agx_d3dkmt_mark_device_lost(struct agx_d3dkmt_winsys *ws,
    if (ctx != NULL)
       ctx->submit_failed = true;
    simple_mtx_unlock(&ws->lock);
+   agx_d3dkmt_notify_sync_avail(ws);
 }
 
 static inline void
@@ -185,6 +198,7 @@ agx_d3dkmt_mark_completion_unknown(struct agx_d3dkmt_winsys *ws,
    ctx->submit_failed = true;
    ctx->completion_unknown = true;
    simple_mtx_unlock(&ws->lock);
+   agx_d3dkmt_notify_sync_avail(ws);
 }
 
 static inline struct agx_d3dkmt_winsys *

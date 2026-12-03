@@ -412,6 +412,14 @@ struct hk_device {
    util_once_flag heap_init_once;
 
    struct {
+      struct agx_bo *ioto_bo;
+      struct agx_va *ioto_rw_va;
+      struct agx_bo *vdm_bo;
+      struct agx_bo *cursor_bo;
+      util_once_flag init_once;
+   } m5_indirect_ring;
+
+   struct {
       struct agx_scratch vs, fs, cs;
       simple_mtx_t lock;
    } scratch;

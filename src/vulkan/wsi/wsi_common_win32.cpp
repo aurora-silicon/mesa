@@ -129,8 +129,12 @@ struct wsi_win32_swapchain {
       mtx_t present_mutex;
       cnd_t present_cond;
       uint32_t present_queue[16];
+      uint64_t present_id_queue[16];
       uint32_t present_head;
       uint32_t present_count;
+      uint64_t completed_present_id;
+      struct u_cnd_monotonic present_wait_cond;
+      bool present_wait_cond_init;
       VkResult last_present_result;
    } d3d11;
    struct wsi_win32           *wsi;
@@ -310,9 +314,27 @@ wsi_win32_surface_get_capabilities2(VkIcdSurfaceBase *surface,
       }
 
       case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR: {
-         /* Unsupported, just report the input present mode. */
          VkSurfacePresentModeCompatibilityKHR *compat =
             (VkSurfacePresentModeCompatibilityKHR *)ext;
+         if (!wsi_device->sw && wsi_device->win32.use_d3d11_dxgi) {
+            /* Our D3D11/DXGI FLIP_DISCARD + ALLOW_TEARING swapchain implements
+             * set_present_mode dynamically with zero swapchain recreation. */
+            static const VkPresentModeKHR dxgi_modes[] = {
+               VK_PRESENT_MODE_IMMEDIATE_KHR,
+               VK_PRESENT_MODE_MAILBOX_KHR,
+               VK_PRESENT_MODE_FIFO_KHR,
+            };
+            if (compat->pPresentModes) {
+               uint32_t n = MIN2(compat->presentModeCount, (uint32_t)ARRAY_SIZE(dxgi_modes));
+               for (uint32_t i = 0; i < n; i++)
+                  compat->pPresentModes[i] = dxgi_modes[i];
+               compat->presentModeCount = n;
+            } else {
+               compat->presentModeCount = ARRAY_SIZE(dxgi_modes);
+            }
+            break;
+         }
+         /* Unsupported, just report the input present mode. */
          if (compat->pPresentModes) {
             if (compat->presentModeCount) {
                assert(present_mode);
@@ -962,6 +984,10 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
       if (chain->d3d11.swapchain) {
          chain->d3d11.swapchain->Release();
          chain->d3d11.swapchain = NULL;
+         if (wsi_win && wsi_win->d3d11.ctx) {
+            wsi_win->d3d11.ctx->ClearState();
+            wsi_win->d3d11.ctx->Flush();
+         }
       }
       if (chain->d3d11.headless_target) {
          chain->d3d11.headless_target->Release();
@@ -1056,6 +1082,15 @@ wsi_win32_acquire_idle_cpu_image_locked(struct wsi_win32_swapchain *chain,
 
    if (info->timeout == 0)
       return VK_NOT_READY;
+
+   if (info->timeout == UINT64_MAX) {
+      do {
+         int ret = u_cnd_monotonic_wait(&chain->acquire_cond, &chain->acquire_mutex);
+         if (ret != thrd_success)
+            return VK_ERROR_OUT_OF_DATE_KHR;
+      } while (!wsi_win32_find_idle_image(chain, out_image_index));
+      return VK_SUCCESS;
+   }
 
    const uint64_t abs_timeout = os_time_get_absolute_timeout(info->timeout);
    struct timespec abs_timespec;
@@ -1196,7 +1231,8 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
 
 static VkResult
 wsi_win32_d3d11_present_one(struct wsi_win32_swapchain *chain,
-                            uint32_t image_index)
+                            uint32_t image_index,
+                            uint64_t present_id)
 {
    struct wsi_win32_image *image = &chain->images[image_index];
    const struct wsi_device *wsi = chain->base.wsi;
@@ -1207,6 +1243,13 @@ wsi_win32_d3d11_present_one(struct wsi_win32_swapchain *chain,
       wsi_win32_set_image_idle(chain, image);
       if (wait_res == VK_ERROR_DEVICE_LOST)
          chain->status = wait_res;
+      if (chain->d3d11.present_wait_cond_init && present_id) {
+         mtx_lock(&chain->d3d11.present_mutex);
+         if (present_id > chain->d3d11.completed_present_id)
+            chain->d3d11.completed_present_id = present_id;
+         u_cnd_monotonic_broadcast(&chain->d3d11.present_wait_cond);
+         mtx_unlock(&chain->d3d11.present_mutex);
+      }
       return wait_res;
    }
 
@@ -1268,6 +1311,13 @@ wsi_win32_d3d11_present_one(struct wsi_win32_swapchain *chain,
 
    wsi_win32_set_image_idle(chain, image);
    chain->status = (ret == VK_ERROR_DEVICE_LOST) ? ret : VK_SUCCESS;
+   if (chain->d3d11.present_wait_cond_init && present_id) {
+      mtx_lock(&chain->d3d11.present_mutex);
+      if (present_id > chain->d3d11.completed_present_id)
+         chain->d3d11.completed_present_id = present_id;
+      u_cnd_monotonic_broadcast(&chain->d3d11.present_wait_cond);
+      mtx_unlock(&chain->d3d11.present_mutex);
+   }
    return ret;
 }
 
@@ -1285,17 +1335,20 @@ wsi_win32_d3d11_present_thread_main(void *arg)
          break;
       }
       uint32_t idx = chain->d3d11.present_queue[chain->d3d11.present_head];
+      uint64_t pid = chain->d3d11.present_id_queue[chain->d3d11.present_head];
       chain->d3d11.present_head = (chain->d3d11.present_head + 1u) % 16u;
       chain->d3d11.present_count--;
       cnd_broadcast(&chain->d3d11.present_cond);
       mtx_unlock(&chain->d3d11.present_mutex);
 
-      VkResult ret = wsi_win32_d3d11_present_one(chain, idx);
+      VkResult ret = wsi_win32_d3d11_present_one(chain, idx, pid);
       if (ret != VK_SUCCESS) {
          mtx_lock(&chain->d3d11.present_mutex);
          if (chain->d3d11.last_present_result == VK_SUCCESS ||
              ret == VK_ERROR_DEVICE_LOST)
             chain->d3d11.last_present_result = ret;
+         if (chain->d3d11.present_wait_cond_init)
+            u_cnd_monotonic_broadcast(&chain->d3d11.present_wait_cond);
          mtx_unlock(&chain->d3d11.present_mutex);
       }
    }
@@ -1310,9 +1363,15 @@ wsi_win32_d3d11_stop_present_thread(struct wsi_win32_swapchain *chain)
    mtx_lock(&chain->d3d11.present_mutex);
    chain->d3d11.present_stop = true;
    cnd_broadcast(&chain->d3d11.present_cond);
+   if (chain->d3d11.present_wait_cond_init)
+      u_cnd_monotonic_broadcast(&chain->d3d11.present_wait_cond);
    mtx_unlock(&chain->d3d11.present_mutex);
    thrd_join(chain->d3d11.present_thread, NULL);
    chain->d3d11.present_thread_active = false;
+   if (chain->d3d11.present_wait_cond_init) {
+      u_cnd_monotonic_destroy(&chain->d3d11.present_wait_cond);
+      chain->d3d11.present_wait_cond_init = false;
+   }
    cnd_destroy(&chain->d3d11.present_cond);
    mtx_destroy(&chain->d3d11.present_mutex);
 }
@@ -1320,12 +1379,13 @@ wsi_win32_d3d11_stop_present_thread(struct wsi_win32_swapchain *chain)
 static VkResult
 wsi_win32_queue_present_d3d11(struct wsi_win32_swapchain *chain,
                               uint32_t image_index,
+                              uint64_t present_id,
                               struct wsi_win32_image *image,
                               const VkPresentRegionKHR *damage)
 {
    (void)damage;
    if (!chain->d3d11.present_thread_active)
-      return wsi_win32_d3d11_present_one(chain, image_index);
+      return wsi_win32_d3d11_present_one(chain, image_index, present_id);
 
    mtx_lock(&chain->acquire_mutex);
    image->state = WSI_IMAGE_QUEUED;
@@ -1336,6 +1396,7 @@ wsi_win32_queue_present_d3d11(struct wsi_win32_swapchain *chain,
       cnd_wait(&chain->d3d11.present_cond, &chain->d3d11.present_mutex);
    uint32_t tail = (chain->d3d11.present_head + chain->d3d11.present_count) % 16u;
    chain->d3d11.present_queue[tail] = image_index;
+   chain->d3d11.present_id_queue[tail] = present_id;
    chain->d3d11.present_count++;
    VkResult ret = chain->d3d11.last_present_result;
    if (ret == VK_SUBOPTIMAL_KHR)
@@ -1343,6 +1404,59 @@ wsi_win32_queue_present_d3d11(struct wsi_win32_swapchain *chain,
    cnd_signal(&chain->d3d11.present_cond);
    mtx_unlock(&chain->d3d11.present_mutex);
    return ret;
+}
+
+static VkResult
+wsi_win32_wait_for_present(struct wsi_swapchain *wsi_chain,
+                           uint64_t waitValue,
+                           uint64_t timeout)
+{
+   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)wsi_chain;
+   if (chain->d3d11.active && chain->d3d11.present_thread_active &&
+       chain->d3d11.present_wait_cond_init) {
+      mtx_lock(&chain->d3d11.present_mutex);
+      VkResult res = VK_SUCCESS;
+      if (chain->d3d11.completed_present_id < waitValue) {
+         if (timeout == 0) {
+            res = VK_TIMEOUT;
+         } else if (timeout == UINT64_MAX) {
+            while (chain->d3d11.completed_present_id < waitValue &&
+                   !chain->d3d11.present_stop &&
+                   chain->d3d11.last_present_result != VK_ERROR_DEVICE_LOST) {
+               int r = u_cnd_monotonic_wait(&chain->d3d11.present_wait_cond,
+                                            &chain->d3d11.present_mutex);
+               if (r != thrd_success) {
+                  res = VK_ERROR_OUT_OF_DATE_KHR;
+                  break;
+               }
+            }
+         } else {
+            const uint64_t abs_timeout = os_time_get_absolute_timeout(timeout);
+            struct timespec abs_ts;
+            timespec_from_nsec(&abs_ts, abs_timeout);
+            while (chain->d3d11.completed_present_id < waitValue &&
+                   !chain->d3d11.present_stop &&
+                   chain->d3d11.last_present_result != VK_ERROR_DEVICE_LOST) {
+               int r = u_cnd_monotonic_timedwait(&chain->d3d11.present_wait_cond,
+                                                 &chain->d3d11.present_mutex,
+                                                 &abs_ts);
+               if (r == thrd_timedout) {
+                  res = VK_TIMEOUT;
+                  break;
+               } else if (r != thrd_success) {
+                  res = VK_ERROR_OUT_OF_DATE_KHR;
+                  break;
+               }
+            }
+         }
+      }
+      if (chain->d3d11.last_present_result == VK_ERROR_DEVICE_LOST)
+         res = VK_ERROR_DEVICE_LOST;
+      mtx_unlock(&chain->d3d11.present_mutex);
+      return res;
+   }
+   return wsi_swapchain_wait_for_present_semaphore(
+      wsi_chain, waitValue, timeout);
 }
 
 static VkResult
@@ -1361,7 +1475,7 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
       return wsi_win32_queue_present_dxgi(chain, image, damage);
 
    if (chain->d3d11.active)
-      return wsi_win32_queue_present_d3d11(chain, image_index, image, damage);
+      return wsi_win32_queue_present_d3d11(chain, image_index, present_id, image, damage);
 
    char *ptr = (char *)image->base.cpu_map;
    char *dptr = (char *)image->sw.ppvBits;
@@ -1616,6 +1730,8 @@ wsi_win32_surface_create_swapchain(
    chain->base.acquire_next_image = wsi_win32_acquire_next_image;
    chain->base.release_images = wsi_win32_release_images;
    chain->base.queue_present = wsi_win32_queue_present;
+   chain->base.wait_for_present = wsi_win32_wait_for_present;
+   chain->base.wait_for_present2 = wsi_win32_wait_for_present;
    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, create_info);
    chain->extent = create_info->imageExtent;
 
@@ -1648,11 +1764,17 @@ wsi_win32_surface_create_swapchain(
       chain->d3d11.last_present_result = VK_SUCCESS;
       if (mtx_init(&chain->d3d11.present_mutex, mtx_plain) == thrd_success) {
          if (cnd_init(&chain->d3d11.present_cond) == thrd_success) {
+            chain->d3d11.present_wait_cond_init =
+               (u_cnd_monotonic_init(&chain->d3d11.present_wait_cond) == thrd_success);
             if (thrd_create(&chain->d3d11.present_thread,
                             wsi_win32_d3d11_present_thread_main,
                             chain) == thrd_success) {
                chain->d3d11.present_thread_active = true;
             } else {
+               if (chain->d3d11.present_wait_cond_init) {
+                  u_cnd_monotonic_destroy(&chain->d3d11.present_wait_cond);
+                  chain->d3d11.present_wait_cond_init = false;
+               }
                cnd_destroy(&chain->d3d11.present_cond);
                mtx_destroy(&chain->d3d11.present_mutex);
             }

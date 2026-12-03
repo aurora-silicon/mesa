@@ -134,6 +134,7 @@ d3dkmt_syncobj_create(struct util_sync_provider *p, uint32_t flags,
             s->timeline_offset = cur;
          }
          s->last_request = cur;
+         s->submitted = cur;
          s->last_signal_ctx = 0;
          s->last_signal_val = 0;
          simple_mtx_unlock(&ws->lock);
@@ -288,6 +289,84 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
       }
    }
 
+   const bool wait_any = !(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL);
+
+   /*
+    * DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE (VK_SYNC_WAIT_PENDING) asks whether
+    * a signal for the requested point has been SUBMITTED to the kernel yet,
+    * NOT whether the GPU has retired it.  This is load-bearing for Mesa's
+    * vk_queue threaded-submit / binary-semaphore move protocol: returning early
+    * before the producer submits lets vk_sync_move swap out the syncobj handle
+    * underneath a queued submit, while waiting for GPU retirement unnecessarily
+    * forces the submit thread on every in-flight timeline semaphore.
+    */
+   if (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) {
+      for (;;) {
+         AcquireSRWLockExclusive(&ws->sync_avail_lock);
+         uint64_t seq = ws->sync_avail_seq;
+         ReleaseSRWLockExclusive(&ws->sync_avail_lock);
+
+         simple_mtx_lock(&ws->lock);
+         if (ws->device_lost) {
+            simple_mtx_unlock(&ws->lock);
+            errno = EIO;
+            ret = -1;
+            goto out;
+         }
+         bool all_ready = true;
+         bool any_ready = false;
+         uint32_t first_idx = UINT32_MAX;
+         for (unsigned i = 0; i < num_handles; ++i) {
+            struct agx_d3dkmt_sync *s =
+               agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
+            if (s == NULL) {
+               simple_mtx_unlock(&ws->lock);
+               errno = EINVAL;
+               ret = -1;
+               goto out;
+            }
+            uint64_t target = (points && points[i] != 0)
+                                 ? (s->timeline_offset + points[i])
+                                 : agx_d3dkmt_binary_wait_value(s);
+            uint64_t cur = s->submitted;
+            if (s->cpu_va != NULL) {
+               uint64_t gpu = *s->cpu_va;
+               if (gpu > cur)
+                  cur = gpu;
+            }
+            if (cur >= target) {
+               any_ready = true;
+               if (first_idx == UINT32_MAX)
+                  first_idx = i;
+            } else {
+               all_ready = false;
+            }
+         }
+         simple_mtx_unlock(&ws->lock);
+
+         if ((wait_any && any_ready) || (!wait_any && all_ready)) {
+            if (first_signaled && first_idx != UINT32_MAX)
+               *first_signaled = first_idx;
+            ret = 0;
+            goto out;
+         }
+
+         uint32_t ms_avail = agx_d3dkmt_timeout_to_ms(timeout_nsec, now_nsec());
+         if (ms_avail == 0) {
+            errno = ETIME;
+            ret = -1;
+            goto out;
+         }
+
+         AcquireSRWLockExclusive(&ws->sync_avail_lock);
+         if (ws->sync_avail_seq == seq) {
+            DWORD dw = (ms_avail == AGX_D3DKMT_INFINITE) ? INFINITE : (DWORD)ms_avail;
+            SleepConditionVariableSRW(&ws->sync_avail_cv, &ws->sync_avail_lock, dw, 0);
+         }
+         ReleaseSRWLockExclusive(&ws->sync_avail_lock);
+      }
+   }
+
    simple_mtx_lock(&ws->lock);
    if (ws->device_lost) {
       simple_mtx_unlock(&ws->lock);
@@ -303,19 +382,15 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
          goto out;
       }
       kmt[i] = s->kmt;
-      values[i] = points ? (s->timeline_offset + points[i])
-                         : agx_d3dkmt_binary_wait_value(s);
+      /* In DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, point == 0 selects binary syncobj
+       * semantics (used for mixed binary+timeline waits). */
+      values[i] = (points && points[i] != 0)
+                     ? (s->timeline_offset + points[i])
+                     : agx_d3dkmt_binary_wait_value(s);
       current[i] = s->cpu_va;
    }
    simple_mtx_unlock(&ws->lock);
 
-   /*
-    * DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT has no analogue and needs none: a
-    * monitored fence has no "not yet submitted" state, only a value that has
-    * or has not been reached. DRM's flag exists because a syncobj can hold a
-    * NULL fence; a monitored fence cannot.
-    */
-   const bool wait_any = !(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL);
    uint32_t ms = agx_d3dkmt_timeout_to_ms(timeout_nsec, now_nsec());
 
    enum agx_d3dkmt_cpu_wait_state state = agx_d3dkmt_cpu_wait_probe(
@@ -491,8 +566,10 @@ d3dkmt_syncobj_signal(struct util_sync_provider *p, const uint32_t *handles,
    struct agx_d3dkmt_winsys *ws = ws_of(p);
    agx_kmt_handle stack_kmt[8];
    uint64_t stack_values[8];
+   uint32_t stack_sig_handles[8];
    agx_kmt_handle *kmt = stack_kmt;
    uint64_t *values = stack_values;
+   uint32_t *sig_handles = stack_sig_handles;
    uint32_t n = 0;
    int ret = -1;
 
@@ -502,7 +579,8 @@ d3dkmt_syncobj_signal(struct util_sync_provider *p, const uint32_t *handles,
    if (handle_count > ARRAY_SIZE(stack_kmt)) {
       kmt = malloc((size_t)handle_count * sizeof(*kmt));
       values = malloc((size_t)handle_count * sizeof(*values));
-      if (kmt == NULL || values == NULL) {
+      sig_handles = malloc((size_t)handle_count * sizeof(*sig_handles));
+      if (kmt == NULL || values == NULL || sig_handles == NULL) {
          errno = ENOMEM;
          goto out;
       }
@@ -532,6 +610,7 @@ d3dkmt_syncobj_signal(struct util_sync_provider *p, const uint32_t *handles,
 
       kmt[n] = s->kmt;
       values[n] = v;
+      sig_handles[n] = handles[i];
       s->last_request = v;
       s->last_signal_ctx = 0;
       s->last_signal_val = 0;
@@ -556,6 +635,15 @@ d3dkmt_syncobj_signal(struct util_sync_provider *p, const uint32_t *handles,
       ret = agx_d3dkmt_fail(st);
       agx_d3dkmt_mark_device_lost(ws, NULL);
    } else {
+      simple_mtx_lock(&ws->lock);
+      for (uint32_t i = 0; i < n; ++i) {
+         struct agx_d3dkmt_sync *s =
+            agx_d3dkmt_sync_table_get(&ws->syncs, sig_handles[i]);
+         if (s != NULL && values[i] > s->submitted)
+            s->submitted = values[i];
+      }
+      simple_mtx_unlock(&ws->lock);
+      agx_d3dkmt_notify_sync_avail(ws);
       ret = 0;
    }
 
@@ -564,6 +652,8 @@ out:
       free(kmt);
    if (values != stack_values)
       free(values);
+   if (sig_handles != stack_sig_handles)
+      free(sig_handles);
    return ret;
 }
 
@@ -627,6 +717,15 @@ d3dkmt_syncobj_timeline_signal(struct util_sync_provider *p,
       ret = agx_d3dkmt_fail(st);
       agx_d3dkmt_mark_device_lost(ws, NULL);
    } else {
+      simple_mtx_lock(&ws->lock);
+      for (uint32_t i = 0; i < handle_count; ++i) {
+         struct agx_d3dkmt_sync *s =
+            agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
+         if (s != NULL && vals[i] > s->submitted)
+            s->submitted = vals[i];
+      }
+      simple_mtx_unlock(&ws->lock);
+      agx_d3dkmt_notify_sync_avail(ws);
       ret = 0;
    }
 
@@ -809,6 +908,13 @@ d3dkmt_syncobj_transfer(struct util_sync_provider *p, uint32_t dst_handle,
       agx_d3dkmt_mark_device_lost(ws, NULL);
       return ret;
    }
+   simple_mtx_lock(&ws->lock);
+   struct agx_d3dkmt_sync *dst_after =
+      agx_d3dkmt_sync_table_get(&ws->syncs, dst_handle);
+   if (dst_after != NULL && dst_value > dst_after->submitted)
+      dst_after->submitted = dst_value;
+   simple_mtx_unlock(&ws->lock);
+   agx_d3dkmt_notify_sync_avail(ws);
    return 0;
 }
 

@@ -391,6 +391,7 @@ struct agx_d3dkmt_sync {
    agx_kmt_handle kmt;    /* monitored fence handle; 0 = free slot */
    uint64_t base;         /* binary epoch */
    uint64_t last_request; /* highest raw value we have asked anyone to signal */
+   uint64_t submitted;    /* highest raw value whose signal is submitted to dxgkrnl */
    uint64_t timeline_offset; /* raw offset when recycling a pooled monitored fence */
    agx_kmt_handle last_signal_ctx; /* WDDM context that queued last_signal_val */
    uint64_t last_signal_val;       /* raw value queued by last_signal_ctx */

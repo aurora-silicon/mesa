@@ -2821,6 +2821,18 @@ uint64_t hk_m5_multi_draw_vertex_program(struct hk_cmd_buffer *cmd,
                                          struct hk_shader *s,
                                          struct hk_linked_shader *linked);
 
+struct libagx_m5_ioto_reloc;
+bool hk_m5_export_draw_params_template(struct hk_cmd_buffer *cmd,
+                                       struct hk_shader *hw_vs,
+                                       struct hk_linked_shader *linked,
+                                       uint64_t in_buf_va,
+                                       uint32_t in_stride_B,
+                                       uint32_t max_draw_count,
+                                       void *tmpl_out, size_t tmpl_cap,
+                                       uint32_t *tmpl_len_out,
+                                       struct libagx_m5_ioto_reloc *relocs_out,
+                                       uint32_t *reloc_count_out);
+
 void hk_cmd_buffer_begin_graphics(struct hk_cmd_buffer *cmd,
                                   const VkCommandBufferBeginInfo *pBeginInfo);
 void hk_cmd_buffer_begin_compute(struct hk_cmd_buffer *cmd,

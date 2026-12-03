@@ -1570,6 +1570,8 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
        * the G17P stream oracle rejects. */
       cs->weak_barrier_end = cs->current;
       cs->app_dispatch_end = NULL;
+      if (barrier & AGX_BARRIER_ALL)
+         hk_cdm_cache_flush(dev, cs);
       if (unlikely(hk_cmd_buffer_device(cmd)->frame_anatomy))
          hk_frame_anatomy_note_precomp(cs, idx, grid);
       cs->stats.cmds++;
@@ -1605,6 +1607,8 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    if (barrier_flags == 0x5) {
       cs->strong_flush_end = cs->current;
       cs->weak_barrier_end = NULL;
+      if (agx_chip_g17_m5(dev->dev.chip))
+         hk_cdm_cache_flush(dev, cs);
    } else {
       cs->weak_barrier_end = cs->current;
    }

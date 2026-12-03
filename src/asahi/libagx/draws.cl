@@ -406,6 +406,191 @@ libagx_draw_robust_index_batch(constant struct libagx_robust_index_draw *draws,
 }
 
 /*
+ * M5 GPU-side DrawIndexedIndirectCount expansion.
+ *
+ * Setup (1 thread) reads *count_va, clamps to max_draw_count, atomically
+ * reserves contiguous spans from the device's persistent VDM/Ioto rings,
+ * patches the single 8-byte VDM gate in the main control stream, writes the
+ * single return VDM Stream Link at slot K, and publishes the indirect dispatch
+ * grid {K, 1, 1} for libagx_m5_indirect_emit.
+ */
+KERNEL(1)
+libagx_m5_indirect_setup(constant struct libagx_m5_indirect_params *p,
+                         global struct libagx_m5_indirect_ring_cursors *cursors,
+                         global struct libagx_m5_indirect_state *state,
+                         global uint32_t *printf_buffer)
+{
+   uint32_t raw_count = *(constant uint32_t *)(p->count_va);
+   uint32_t count = raw_count < p->max_draw_count ? raw_count : p->max_draw_count;
+   global uint32_t *gate = (global uint32_t *)(p->entry_gate_vdm);
+
+   if (count == 0) {
+      gate[0] = 0x40000001u;
+      gate[1] = p->restart_index;
+      *((global uint4 *)state) = (uint4)(1u, 1u, 1u, 0u);
+      return;
+   }
+
+   uint64_t vdm_need64 = ((uint64_t)count * p->vdm_slot_bytes + 8u + 63u) & ~(uint64_t)63u;
+   uint64_t ioto_need64 = p->uses_base ? ((uint64_t)count * p->ioto_stride) : (uint64_t)0u;
+
+   if (vdm_need64 > p->vdm_ring_size || ioto_need64 > p->ioto_ring_size) {
+      atomic_store((volatile global atomic_uint *)(printf_buffer + 1), 1u);
+      gate[0] = 0x40000001u;
+      gate[1] = p->restart_index;
+      *((global uint4 *)state) = (uint4)(1u, 1u, 1u, 0u);
+      return;
+   }
+
+   uint32_t vdm_need = (uint32_t)vdm_need64;
+   uint32_t ioto_need = (uint32_t)ioto_need64;
+
+   uint32_t vdm_cur = cursors->vdm_cursor;
+   uint32_t vdm_off = (vdm_cur <= p->vdm_ring_size - vdm_need) ? vdm_cur : 0u;
+   cursors->vdm_cursor = vdm_off + vdm_need;
+
+   uint32_t ioto_off = 0u;
+   if (ioto_need != 0u) {
+      uint32_t ioto_cur = cursors->ioto_cursor;
+      ioto_off = (ioto_cur <= p->ioto_ring_size - ioto_need) ? ioto_cur : 0u;
+      cursors->ioto_cursor = ioto_off + ioto_need;
+   }
+
+   uint64_t vdm_base = p->vdm_ring_va + vdm_off;
+   uint64_t ioto_exec_base =
+      p->uses_base ? (p->ioto_ring_exec_va + ioto_off) : (uint64_t)0u;
+   uint64_t ioto_rw_base =
+      p->uses_base ? (p->ioto_ring_rw_va + ioto_off) : (uint64_t)0u;
+   uint64_t vdm_compact = vdm_base - p->driver_base;
+
+   gate[0] = 0x80000000u | (uint32_t)(vdm_compact >> 32);
+   gate[1] = (uint32_t)vdm_compact;
+
+   global uint32_t *ret_link =
+      (global uint32_t *)(vdm_base + (uint64_t)count * p->vdm_slot_bytes);
+   ret_link[0] = 0x80000000u | (uint32_t)(p->return_vdm_compact >> 32);
+   ret_link[1] = (uint32_t)(p->return_vdm_compact);
+
+   *((global uint4 *)state) = (uint4)(count, 1u, 1u, count);
+   state->ioto_exec_base = ioto_exec_base;
+   state->ioto_rw_base = ioto_rw_base;
+   state->vdm_base = vdm_base;
+}
+
+KERNEL(32)
+libagx_m5_indirect_emit(constant struct libagx_m5_indirect_params *p,
+                        constant struct libagx_m5_indirect_state *state,
+                        global struct poly_heap *heap,
+                        global uint32_t *printf_buffer)
+{
+   uint32_t idx = get_group_id(0);
+   uint32_t tid = get_sub_group_local_id();
+   if (idx >= state->draw_count)
+      return;
+
+   uint64_t cmd_va = p->in_buf_va + (uint64_t)idx * p->in_stride_B;
+   constant VkDrawIndexedIndirectCommand *in_cmd =
+      (constant VkDrawIndexedIndirectCommand *)cmd_va;
+   global uint32_t *slot =
+      (global uint32_t *)(state->vdm_base + (uint64_t)idx * p->vdm_slot_bytes);
+
+   if (p->uses_base) {
+      uint64_t ioto_off = (uint64_t)idx * p->ioto_stride;
+      uint64_t ioto_exec_va = state->ioto_exec_base + ioto_off;
+      uint64_t ioto_rw_va = state->ioto_rw_base + ioto_off;
+      global uint8_t *ioto_dst = (global uint8_t *)ioto_rw_va;
+      constant uint8_t *ioto_tmpl = (constant uint8_t *)(p->ioto_tmpl_va);
+      uint32_t len = p->ioto_len;
+      uint32_t nwords = len >> 2;
+
+      for (uint32_t w = tid; w < nwords; w += 32u)
+         ((global uint32_t *)ioto_dst)[w] = ((constant uint32_t *)ioto_tmpl)[w];
+      if (tid < (len & 3u))
+         ioto_dst[(nwords << 2) + tid] = ioto_tmpl[(nwords << 2) + tid];
+
+      barrier(CLK_GLOBAL_MEM_FENCE);
+
+      if (tid == 0u) {
+         uint64_t dp_addr = cmd_va + 12u;
+         for (uint32_t r = 0u; r < p->dp_reloc_count; ++r) {
+            constant struct libagx_m5_ioto_reloc *rel = &p->dp_relocs[r];
+            uint64_t base = dp_addr + rel->delta;
+            global uint8_t *out = ioto_dst + rel->offset;
+            uint32_t sm = rel->short_mask;
+            bool low_short = (sm & 1u) != 0u;
+            if (low_short) {
+               out[1] = (uint8_t)base;
+            } else {
+               uint64_t w = rel->dest0 | agx_ioto_ldimm_long_imm_inline((uint32_t)base);
+               for (uint32_t b = 0u; b < 8u; ++b)
+                  out[b] = (uint8_t)(w >> (8u * b));
+            }
+            global uint8_t *out_hi = out + (low_short ? 2u : 8u);
+            if ((sm & 2u) != 0u) {
+               out_hi[1] = (uint8_t)(base >> 32);
+            } else {
+               uint64_t w = rel->dest1 | agx_ioto_ldimm_long_imm_inline((uint32_t)(base >> 32));
+               for (uint32_t b = 0u; b < 8u; ++b)
+                  out_hi[b] = (uint8_t)(w >> (8u * b));
+            }
+         }
+
+         for (uint32_t w = 0u; w < p->vdm_tmpl_words; ++w)
+            slot[w] = p->vdm_tmpl[w];
+         slot[2] = p->vdm_raw_template |
+                   (uint32_t)(((ioto_exec_va >> 38) & (uint64_t)0x3ffu) << 22);
+         slot[3] = (uint32_t)(ioto_exec_va >> 6);
+      }
+      slot += p->vdm_tmpl_words;
+   }
+
+   if (p->restart != 0u) {
+      if (tid == 0u) {
+         slot[0] = 0x40000001u;
+         slot[1] = p->restart_index;
+      }
+      slot += 2u;
+   }
+
+   if (tid == 0u && p->has_ia_stats != 0u) {
+      uint32_t v = in_cmd->indexCount * in_cmd->instanceCount;
+      if (v != 0u) {
+         if (p->stat_ia_verts != (uint64_t)0u) {
+            atomic_fetch_add(
+               (volatile global atomic_uint *)(p->stat_ia_verts), v);
+         }
+         if (p->stat_vs_inv != (uint64_t)0u) {
+            atomic_fetch_add(
+               (volatile global atomic_uint *)(p->stat_vs_inv), v);
+         }
+         uint32_t pr = poly_decomposed_prims_for_vertices_with_tess(
+            (enum mesa_prim)p->mesa_prim, in_cmd->indexCount,
+            p->verts_per_patch) * in_cmd->instanceCount;
+         if (pr != 0u) {
+            if (p->stat_ia_prims != (uint64_t)0u) {
+               atomic_fetch_add(
+                  (volatile global atomic_uint *)(p->stat_ia_prims), pr);
+            }
+            if (p->stat_c_prims != (uint64_t)0u) {
+               atomic_fetch_add(
+                  (volatile global atomic_uint *)(p->stat_c_prims), pr);
+            }
+            if (p->stat_c_inv != (uint64_t)0u) {
+               atomic_fetch_add(
+                  (volatile global atomic_uint *)(p->stat_c_inv), pr);
+            }
+         }
+      }
+   }
+
+   libagx_draw_robust_index_impl(
+      slot, heap, printf_buffer, in_cmd, p->index_buf_va,
+      p->index_buf_range_B, (ushort)p->restart, p->restart_index,
+      (enum agx_chip)p->chip, (enum agx_primitive)p->topology,
+      0u, 0u, (uint64_t)0u, (enum agx_index_size)p->index_size, p->unk2);
+}
+
+/*
  * VK_KHR_ray_tracing_pipeline indirect trace rays.
  *
  * The megakernel reads its launch size out of a VkTraceRaysIndirectCommand2KHR

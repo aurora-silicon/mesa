@@ -1136,6 +1136,89 @@ struct libagx_robust_index_draw {
 static_assert(sizeof(struct libagx_robust_index_draw) == 32,
               "robust index batch host/device ABI");
 
+struct libagx_m5_ioto_reloc {
+   uint64_t dest0;
+   uint64_t dest1;
+   uint32_t delta;
+   uint16_t offset;
+   uint8_t short_mask;
+   uint8_t pad;
+};
+static_assert(sizeof(struct libagx_m5_ioto_reloc) == 24,
+              "M5 indirect ioto reloc host/device ABI");
+
+struct libagx_m5_indirect_ring_cursors {
+   uint32_t ioto_cursor;
+   uint32_t vdm_cursor;
+};
+static_assert(sizeof(struct libagx_m5_indirect_ring_cursors) == 8,
+              "M5 indirect ring cursors host/device ABI");
+
+struct libagx_m5_indirect_state {
+   uint32_t dispatch_grid[3];
+   uint32_t draw_count;
+   uint64_t ioto_exec_base;
+   uint64_t ioto_rw_base;
+   uint64_t vdm_base;
+};
+static_assert(sizeof(struct libagx_m5_indirect_state) == 40,
+              "M5 indirect state host/device ABI");
+
+struct libagx_m5_indirect_params {
+   uint64_t in_buf_va;
+   uint64_t count_va;
+   uint64_t index_buf_va;
+   uint64_t entry_gate_vdm;
+   uint64_t return_vdm_compact;
+   uint64_t ioto_ring_exec_va;
+   uint64_t ioto_ring_rw_va;
+   uint64_t vdm_ring_va;
+   uint64_t ioto_tmpl_va;
+   uint64_t driver_base;
+   uint64_t stat_ia_verts;
+   uint64_t stat_ia_prims;
+   uint64_t stat_vs_inv;
+   uint64_t stat_c_prims;
+   uint64_t stat_c_inv;
+   uint32_t ioto_ring_size;
+   uint32_t vdm_ring_size;
+   uint32_t max_draw_count;
+   uint32_t in_stride_B;
+   uint32_t index_buf_range_B;
+   uint32_t restart_index;
+   uint32_t ioto_len;
+   uint32_t ioto_stride;
+   uint32_t vdm_slot_bytes;
+   uint32_t vdm_tmpl_words;
+   uint32_t vdm_raw_template;
+   uint32_t dp_reloc_count;
+   uint32_t unk2;
+   uint32_t chip;
+   uint32_t topology;
+   uint32_t index_size;
+   uint32_t restart;
+   uint32_t uses_base;
+   uint32_t has_ia_stats;
+   uint32_t mesa_prim;
+   uint32_t verts_per_patch;
+   uint32_t pad0;
+   uint32_t vdm_tmpl[16];
+   struct libagx_m5_ioto_reloc dp_relocs[4];
+};
+static_assert(sizeof(struct libagx_m5_indirect_params) == 368,
+              "M5 indirect params host/device ABI");
+
+static inline uint64_t
+agx_ioto_ldimm_long_imm_inline(uint32_t immediate)
+{
+   return ((uint64_t)((immediate & 0x7fu) << 8)) |
+          (((uint64_t)(((immediate >> 25) & 0x7fu) << 9)) << 16) |
+          (((uint64_t)((((immediate >> 7) & 0xfu) << 1) |
+                       (((immediate >> 11) & 3u) << 10))) << 32) |
+          (((uint64_t)(((immediate >> 13) & 0xfu) |
+                       (((immediate >> 17) & 0xffu) << 4))) << 48);
+}
+
 /* Software task stage (G17P): one record per task draw. The task kernel
  * stores each workgroup's child grid and payload in its entry, and raises
  * max_children to its child count; the mesh object and mesh shader read them

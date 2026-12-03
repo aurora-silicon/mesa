@@ -1577,6 +1577,11 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_bo_unreference(&dev->dev, dev->rodata.indexed_heap_pointers_bo);
    agx_bo_unreference(&dev->dev, dev->rodata.bo);
    agx_bo_unreference(&dev->dev, dev->heap);
+   if (dev->m5_indirect_ring.ioto_rw_va)
+      agx_va_free(&dev->dev, dev->m5_indirect_ring.ioto_rw_va, true);
+   agx_bo_unreference(&dev->dev, dev->m5_indirect_ring.ioto_bo);
+   agx_bo_unreference(&dev->dev, dev->m5_indirect_ring.vdm_bo);
+   agx_bo_unreference(&dev->dev, dev->m5_indirect_ring.cursor_bo);
    hk_g17p_bg_eot_dev_cache_finish(dev);
    agx_bg_eot_cleanup(&dev->bg_eot);
    hk_finish_vm_status_mirror(dev);

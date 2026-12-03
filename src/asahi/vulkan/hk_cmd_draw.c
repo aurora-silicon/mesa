@@ -14269,6 +14269,331 @@ hk_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
       commandBuffer, hk_buffer_address_ro(buffer, offset), drawCount, stride);
 }
 
+static void
+hk_m5_init_indirect_ring(const void *data)
+{
+   struct hk_device *dev = (struct hk_device *)data;
+   size_t ioto_size = 128u * 1024u * 1024u;
+   size_t vdm_size = 32u * 1024u * 1024u;
+   const size_t cursor_size = 64u;
+
+   struct agx_bo *ioto_bo = agx_bo_create(
+      &dev->dev, ioto_size, AGX_IOTO_PROGRAM_ALIGNMENT,
+      AGX_BO_EXEC | AGX_BO_LOW_VA, "M5 indirect Ioto ring");
+   if (!ioto_bo) {
+      ioto_size = 64u * 1024u * 1024u;
+      vdm_size = 16u * 1024u * 1024u;
+      ioto_bo = agx_bo_create(
+         &dev->dev, ioto_size, AGX_IOTO_PROGRAM_ALIGNMENT,
+         AGX_BO_EXEC | AGX_BO_LOW_VA, "M5 indirect Ioto ring");
+   }
+   /* USC-window mappings are RX (W^X enforced by D3DKMT/VidMm). Bind a second
+    * RW alias of the same physical BO in the main data window so pre-graphics
+    * compute can emit patched Ioto programs while VDM/USC fetches from the
+    * executable USC address. */
+   struct agx_va *ioto_rw_va =
+      ioto_bo ? agx_va_alloc(&dev->dev, ioto_bo->size, AIL_PAGESIZE, 0, 0)
+              : NULL;
+   if (ioto_rw_va &&
+       agx_bo_bind(&dev->dev, ioto_bo, ioto_rw_va->addr, ioto_bo->size, 0,
+                   DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE)) {
+      agx_va_free(&dev->dev, ioto_rw_va, false);
+      ioto_rw_va = NULL;
+   }
+   struct agx_bo *vdm_bo =
+      agx_bo_create(&dev->dev, vdm_size, 64, 0, "M5 indirect VDM ring");
+   struct agx_bo *cursor_bo =
+      agx_bo_create(&dev->dev, cursor_size, 64, 0, "M5 indirect ring cursors");
+
+   uint64_t c0 = 0, c1 = 0;
+   void *cursor_map = cursor_bo ? agx_bo_map(cursor_bo) : NULL;
+   if (!ioto_bo || !ioto_bo->va || !ioto_rw_va || !vdm_bo || !vdm_bo->va ||
+       !cursor_bo || !cursor_bo->va || !cursor_map ||
+       !agx_va_in_usc_window(&dev->dev, ioto_bo->va->addr) ||
+       !agx_va_in_usc_window(&dev->dev, ioto_bo->va->addr + ioto_bo->size - 64) ||
+       !agx_m5_vdm_compact(vdm_bo->va->addr, &c0) ||
+       !agx_m5_vdm_compact(vdm_bo->va->addr + vdm_bo->size - 64, &c1)) {
+      if (ioto_rw_va)
+         agx_va_free(&dev->dev, ioto_rw_va, true);
+      agx_bo_unreference(&dev->dev, ioto_bo);
+      agx_bo_unreference(&dev->dev, vdm_bo);
+      agx_bo_unreference(&dev->dev, cursor_bo);
+      return;
+   }
+
+   memset(cursor_map, 0, cursor_size);
+   dev->m5_indirect_ring.ioto_bo = ioto_bo;
+   dev->m5_indirect_ring.ioto_rw_va = ioto_rw_va;
+   dev->m5_indirect_ring.vdm_bo = vdm_bo;
+   dev->m5_indirect_ring.cursor_bo = cursor_bo;
+}
+
+static bool
+hk_m5_draw_indexed_indirect_count_gpu(struct hk_cmd_buffer *cmd,
+                                      uint64_t in_buf_va, uint64_t count_addr,
+                                      uint32_t max_draw_count,
+                                      uint32_t in_stride_B)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!agx_chip_g17_m5(dev->dev.chip) || max_draw_count < 16u)
+      return false;
+
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
+   if (!sw_vs || sw_vs->b.info.uses_draw_id || gfx->render.view_mask ||
+       gfx->shaders[MESA_SHADER_GEOMETRY] ||
+       gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+       gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+       gfx->shaders[MESA_SHADER_MESH] ||
+       mesa_prim_has_adjacency(
+          vk_topology_to_mesa(dyn->ia.primitive_topology)) ||
+       hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
+                                       cmd->conditional_meta) ||
+       hk_prims_generated_active(cmd))
+      return false;
+
+   uint64_t stat_ia_verts = hk_pipeline_stat_addr(
+      cmd, VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT);
+   uint64_t stat_ia_prims = hk_pipeline_stat_addr(
+      cmd, VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT);
+   uint64_t stat_vs_inv = hk_pipeline_stat_addr(
+      cmd, VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT);
+   uint64_t stat_c_inv = hk_pipeline_stat_addr(
+      cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT);
+   uint64_t stat_c_prims = hk_pipeline_stat_addr(
+      cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT);
+   const bool ia_stats = hk_stat_enabled(stat_ia_verts) ||
+                         hk_stat_enabled(stat_ia_prims) ||
+                         hk_stat_enabled(stat_vs_inv) ||
+                         hk_stat_enabled(stat_c_inv) ||
+                         hk_stat_enabled(stat_c_prims);
+
+   struct hk_addr_range ibuf = gfx->index.buffer;
+   struct agx_draw first =
+      agx_draw_indexed_indirect(in_buf_va, ibuf.addr, ibuf.range, 0, 0);
+   first.restart = dyn->ia.primitive_restart_enable;
+   first.index_size = gfx->index.size;
+   hk_g17p_normalize_indirect_draw(cmd, &first);
+   if (ia_stats && first.restart)
+      return false;
+   if ((first.index_size != AGX_INDEX_SIZE_U8 &&
+        first.index_size != AGX_INDEX_SIZE_U16 &&
+        first.index_size != AGX_INDEX_SIZE_U32) ||
+       !first.index_buffer || !first.b.ptr)
+      return false;
+
+   util_call_once_data(&dev->m5_indirect_ring.init_once,
+                       hk_m5_init_indirect_ring, dev);
+   if (!dev->m5_indirect_ring.ioto_bo || !dev->m5_indirect_ring.ioto_rw_va ||
+       !dev->m5_indirect_ring.vdm_bo || !dev->m5_indirect_ring.cursor_bo)
+      return false;
+
+   if (!hk_cmd_ensure_geometry_heap(cmd))
+      return false;
+   const uint64_t heap = hk_heap(cmd);
+   if (!heap || !dev->heap || !dev->rodata.heap_bo)
+      return false;
+
+   /* hk_heap() only calls hk_sync_heap_used() once per command buffer, while
+    * hk_sync_end_rendering() clears heap_pass at the end of each render pass.
+    * Serialize every render pass that uses the device-wide indirect VDM/Ioto
+    * ring against earlier streams so a later pass's pre-graphics CDM cannot
+    * wrap and overwrite an in-flight pass's VDM/Ioto commands. */
+   if (!cmd->sync.heap_pass)
+      hk_sync_heap_used(cmd);
+
+   /* Flush shaders, PPP state, fragment program, and draw 0's vertex loader /
+    * VDM state template into the graphics control stream once. */
+   hk_g17p_note_depth_use(cmd);
+   bool needs_idx_robust = false;
+   bool tail_emitted = false;
+   struct hk_cs *cs = hk_flush_gfx_state(
+      cmd, 0, &first, &needs_idx_robust, &tail_emitted, NULL);
+   if (!cs || vk_command_buffer_has_error(&cmd->vk))
+      return true;
+   if (unlikely(!gfx->render.first_draw_seen))
+      hk_g17p_note_first_draw(cmd, cs, first);
+
+   struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
+   struct hk_linked_shader *linked_vs = gfx->linked[MESA_SHADER_VERTEX];
+   if (!hw_vs || !linked_vs || linked_vs->sw_indexing)
+      return false;
+   struct hk_linked_shader *linked_hw_vs =
+      hk_linked_hw_vs(cmd, hw_vs, sw_vs, linked_vs);
+   if (!linked_hw_vs)
+      return false;
+
+   const bool uses_base = linked_vs->b.uses_base_param;
+
+   uint8_t ioto_tmpl_buf[2048];
+   uint32_t ioto_tmpl_len = 0;
+   struct libagx_m5_ioto_reloc dp_relocs[4] = {0};
+   uint32_t dp_reloc_count = 0;
+   uint32_t vdm_tmpl_words = 0;
+   uint32_t vdm_raw_template = 0;
+
+   if (uses_base) {
+      if (!gfx->g17p_vdm_update_memo.valid ||
+          gfx->g17p_vdm_update_memo.encoded.length == 0 ||
+          gfx->g17p_vdm_update_memo.encoded.length > 64 ||
+          (gfx->g17p_vdm_update_memo.encoded.length & 3u) != 0)
+         return false;
+
+      if (!hk_m5_export_draw_params_template(
+             cmd, hw_vs, linked_hw_vs, in_buf_va, in_stride_B, max_draw_count,
+             ioto_tmpl_buf, sizeof(ioto_tmpl_buf), &ioto_tmpl_len, dp_relocs,
+             &dp_reloc_count))
+         return false;
+
+      vdm_tmpl_words = gfx->g17p_vdm_update_memo.encoded.length >> 2;
+      vdm_raw_template =
+         hw_vs->agx3_vdm_state_update.template_info.raw_state_load_count_18 << 3;
+   }
+
+   const uint32_t restart_index = hk_draw_restart_index(cmd, first);
+   const uint32_t unk2 = agx_vdm_index_list_hal300_unk2(
+      dev->dev.chip, hw_vs->info.uvs.size);
+   const uint32_t draw_vdm_bytes =
+      libagx_draw_robust_index_vdm_size(hk_libagx_record_chip(dev), false);
+   const uint32_t vdm_slot_bytes =
+      vdm_tmpl_words * 4u + (first.restart ? 8u : 0u) + draw_vdm_bytes;
+   const uint32_t ioto_stride =
+      uses_base ? ALIGN_POT(ioto_tmpl_len, AGX_IOTO_PROGRAM_ALIGNMENT) : 0u;
+
+   /* Reserve an 8-byte VDM gate in cs with room for following commands. */
+   hk_ensure_cs_has_space(cmd, cs, 64);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return true;
+
+   uint32_t *entry_gate_cpu = (uint32_t *)cs->current;
+   uint64_t entry_gate_va = hk_cs_alloc_for_indirect(cs, 8);
+   entry_gate_cpu[0] = 0x40000001u;
+   entry_gate_cpu[1] = restart_index;
+
+   uint64_t return_vdm_compact = 0;
+   if (!agx_m5_vdm_compact(hk_cs_current_addr(cs), &return_vdm_compact)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return true;
+   }
+
+   uint64_t ioto_tmpl_va = 0;
+   if (uses_base) {
+      struct agx_ptr tmpl = hk_pool_alloc(cmd, ALIGN_POT(ioto_tmpl_len, 4), 16);
+      if (!tmpl.cpu) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return true;
+      }
+      memcpy(tmpl.cpu, ioto_tmpl_buf, ioto_tmpl_len);
+      ioto_tmpl_va = tmpl.gpu;
+   }
+
+   struct agx_ptr params_ptr =
+      hk_pool_alloc(cmd, sizeof(struct libagx_m5_indirect_params), 16);
+   struct agx_ptr state_ptr =
+      hk_pool_alloc(cmd, sizeof(struct libagx_m5_indirect_state), 16);
+   if (!params_ptr.cpu || !state_ptr.cpu) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return true;
+   }
+
+   struct libagx_m5_indirect_params params = {
+      .in_buf_va = in_buf_va,
+      .count_va = count_addr,
+      .index_buf_va = first.index_buffer,
+      .entry_gate_vdm = entry_gate_va,
+      .return_vdm_compact = return_vdm_compact,
+      .ioto_ring_exec_va = dev->m5_indirect_ring.ioto_bo->va->addr,
+      .ioto_ring_rw_va = dev->m5_indirect_ring.ioto_rw_va->addr,
+      .vdm_ring_va = dev->m5_indirect_ring.vdm_bo->va->addr,
+      .ioto_tmpl_va = ioto_tmpl_va,
+      .driver_base = AGX_M5_DRIVER_BASE,
+      .stat_ia_verts = hk_stat_enabled(stat_ia_verts) ? stat_ia_verts : 0u,
+      .stat_ia_prims = hk_stat_enabled(stat_ia_prims) ? stat_ia_prims : 0u,
+      .stat_vs_inv = hk_stat_enabled(stat_vs_inv) ? stat_vs_inv : 0u,
+      .stat_c_prims = hk_stat_enabled(stat_c_prims) ? stat_c_prims : 0u,
+      .stat_c_inv = hk_stat_enabled(stat_c_inv) ? stat_c_inv : 0u,
+      .ioto_ring_size = (uint32_t)dev->m5_indirect_ring.ioto_bo->size,
+      .vdm_ring_size = (uint32_t)dev->m5_indirect_ring.vdm_bo->size,
+      .max_draw_count = max_draw_count,
+      .in_stride_B = in_stride_B,
+      .index_buf_range_B = first.index_buffer_range_B,
+      .restart_index = restart_index,
+      .ioto_len = ioto_tmpl_len,
+      .ioto_stride = ioto_stride,
+      .vdm_slot_bytes = vdm_slot_bytes,
+      .vdm_tmpl_words = vdm_tmpl_words,
+      .vdm_raw_template = vdm_raw_template,
+      .dp_reloc_count = dp_reloc_count,
+      .unk2 = unk2,
+      .chip = hk_libagx_record_chip(dev),
+      .topology = gfx->topology,
+      .index_size = first.index_size,
+      .restart = first.restart ? 1u : 0u,
+      .uses_base = uses_base ? 1u : 0u,
+      .has_ia_stats = ia_stats ? 1u : 0u,
+      .mesa_prim = vk_topology_to_mesa(dyn->ia.primitive_topology),
+      .verts_per_patch = dyn->ts.patch_control_points,
+   };
+   if (uses_base) {
+      memcpy(params.vdm_tmpl, gfx->g17p_vdm_update_memo.encoded.bytes,
+             vdm_tmpl_words * 4u);
+      memcpy(params.dp_relocs, dp_relocs,
+             dp_reloc_count * sizeof(dp_relocs[0]));
+   }
+   memcpy(params_ptr.cpu, &params, sizeof(params));
+   memset(state_ptr.cpu, 0, sizeof(struct libagx_m5_indirect_state));
+
+   hk_cmd_buffer_retain_bo(cmd, dev->m5_indirect_ring.ioto_bo);
+   hk_cmd_buffer_retain_bo(cmd, dev->m5_indirect_ring.vdm_bo);
+   hk_cmd_buffer_retain_bo(cmd, dev->m5_indirect_ring.cursor_bo);
+
+   const struct agx_bo *stats_bo = gfx->pipeline_stats_bo;
+   const bool stats_private =
+      !ia_stats || (hk_primary_stat_proof(stats_bo, stat_ia_verts) &&
+                    hk_primary_stat_proof(stats_bo, stat_ia_prims) &&
+                    hk_primary_stat_proof(stats_bo, stat_vs_inv) &&
+                    hk_primary_stat_proof(stats_bo, stat_c_prims) &&
+                    hk_primary_stat_proof(stats_bo, stat_c_inv));
+   const bool priv =
+      stats_private &&
+      hk_primary_private_bo(dev->m5_indirect_ring.ioto_bo) &&
+      hk_primary_private_bo(dev->m5_indirect_ring.vdm_bo) &&
+      hk_primary_private_bo(dev->m5_indirect_ring.cursor_bo) &&
+      hk_primary_private_bo(dev->rodata.heap_bo) &&
+      hk_primary_private_bo(dev->heap);
+   hk_primary_private_begin(cmd, priv);
+   libagx_m5_indirect_setup(
+      cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, params_ptr.gpu,
+      dev->m5_indirect_ring.cursor_bo->va->addr, state_ptr.gpu,
+      dev->dev.printf_buffer_address);
+   libagx_m5_indirect_emit(
+      cmd, agx_grid_indirect(state_ptr.gpu), AGX_BARRIER_ALL | AGX_PREGFX,
+      params_ptr.gpu, state_ptr.gpu, heap, dev->dev.printf_buffer_address);
+   hk_primary_private_end(cmd);
+
+   cs->g17p_primitive_bound = UINT64_MAX;
+   cs->stats.calls++;
+   cs->stats.cmds++;
+   cs->stats.robust_index_draws += max_draw_count;
+   cs->stats.robust_index_dispatches += 2;
+   hk_upload_stat(cmd, draws, 1);
+   cs->restart_index_set = false;
+   if (uses_base) {
+      gfx->g17p_ioto[0].loader_program = 0;
+      gfx->descriptors.root_dirty = true;
+   }
+   hk_g17p_note_layer_zero_draw(cmd, cs);
+   hk_note_pre_raster_images(cmd, cs);
+   hk_m5_note_render_resources(cmd, cs);
+   if (unlikely(dev->frame_anatomy)) {
+      hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
+      hk_frame_anatomy_note_vs(cs, hw_vs);
+      hk_frame_anatomy_note_m5_fragment(cs);
+   }
+   return true;
+}
+
 /*
  * To implement drawIndirectCount generically, we dispatch a compute kernel to
  * patch the indirect buffer and then we dispatch the predicated maxDrawCount
@@ -14295,14 +14620,20 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, VkBuffer _buffer,
       return;
 
    size_t out_stride = sizeof(uint32_t) * (indexed ? 5 : 4);
-   uint64_t patched = hk_pool_alloc(cmd, out_stride * maxDrawCount, 4).gpu;
    uint64_t in = hk_buffer_address_ro(buffer, offset);
    uint64_t count_addr = hk_buffer_address_ro(count_buffer, countBufferOffset);
 
-   /* The predicate below reads both buffers before the draw is recorded. */
+   /* The predicate/expansion reads both buffers before the draw is recorded. */
    hk_xfer_check_draw(cmd, in, in + (uint64_t)stride * (maxDrawCount - 1) +
                                   out_stride);
    hk_xfer_check_draw(cmd, count_addr, count_addr + sizeof(uint32_t));
+
+   if (indexed && maxDrawCount >= 16u &&
+       hk_m5_draw_indexed_indirect_count_gpu(cmd, in, count_addr, maxDrawCount,
+                                             stride))
+      return;
+
+   uint64_t patched = hk_pool_alloc(cmd, out_stride * maxDrawCount, 4).gpu;
 
    hk_primary_private_begin(cmd, true);
    libagx_predicate_indirect(cmd, agx_1d(maxDrawCount),
