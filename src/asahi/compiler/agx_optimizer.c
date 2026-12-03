@@ -2421,6 +2421,48 @@ agx_optimizer_redundant_and(agx_context *ctx, agx_instr **defs, agx_instr *I)
    return NULL;
 }
 
+/* On AGX3C (M5, !emit_agx3d), BITOP can only inline 8-bit immediates (<= 0xff),
+ * so 32-bit contiguous low-bit masks such as 0x3fffffff or 0xffffff otherwise
+ * materialize a separate mov_imm. Rewrite them to a single immediate-shift
+ * BFEIL(0, x, 0, width) (9 <= width <= 31), which agx3_alu_bfeil_m5() encodes
+ * directly in one instruction with zero materialized immediates. */
+static agx_instr *
+agx_optimizer_mask_to_bfeil(agx_context *ctx, agx_instr **defs, agx_instr *I)
+{
+   if (!ctx->key || ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       ctx->key->dev.emit_agx3d ||
+       I->op != AGX_OPCODE_BITOP || I->truth_table != UTIL_LUT2(a & b) ||
+       I->nr_dests != 1 || I->nr_srcs != 2 || I->saturate ||
+       I->dest[0].type != AGX_INDEX_NORMAL ||
+       I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1)
+      return NULL;
+
+   for (unsigned s = 0; s < 2; ++s) {
+      const agx_index val = I->src[s];
+      uint64_t mask = 0;
+      if (val.type != AGX_INDEX_NORMAL || val.abs || val.neg || val.memory ||
+          val.size != AGX_SIZE_32 || agx_channels(val) != 1 ||
+          !agx_bitop_constant(defs, I->src[1 - s], &mask))
+         continue;
+
+      const uint32_t m32 = (uint32_t)mask;
+      if (m32 <= 0xffu || m32 == UINT32_MAX || (m32 & (m32 + 1u)) != 0)
+         continue;
+
+      const unsigned width = util_bitcount(m32);
+      if (width < 9 || width > 31)
+         continue;
+
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+      agx_instr *bfeil =
+         agx_bfeil_to(&b, I->dest[0], agx_zero(), val, agx_immediate(0), width);
+      agx_remove_instruction(I);
+      return bfeil;
+   }
+
+   return NULL;
+}
+
 /*
  * Fuse sign-extends into addition-like instructions.
  */
@@ -2517,8 +2559,13 @@ agx_optimizer_forward(agx_context *ctx)
       } else if (I->op == AGX_OPCODE_BITOP) {
          agx_optimizer_bitop(ctx, defs, I);
          agx_instr *mov = agx_optimizer_redundant_and(ctx, defs, I);
-         if (mov)
+         if (mov) {
             defs[mov->dest[0].value] = mov;
+         } else {
+            agx_instr *bfeil = agx_optimizer_mask_to_bfeil(ctx, defs, I);
+            if (bfeil)
+               defs[bfeil->dest[0].value] = bfeil;
+         }
       } else if (I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_IMAD) {
          agx_optimizer_signext(ctx, defs, I);
       }

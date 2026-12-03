@@ -3084,6 +3084,14 @@ static void test_native_extract32(void)
    exact(bytes,length,"a782005a2200a10a0885203400e0");
    assert(!agx3_alu_bfeil(AGX_ISA_ENCODING_AGX3C,20,10,20,true,32,field_hints,
                           0,bytes,&length));
+   /* Immediate shift=0 contiguous low-bit extract (e.g. & 0x3fffffff, & 0xffffff). */
+   const enum agx3_alu_hint imm_hints[2] = {AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
+   assert(agx3_alu_bfeil_m5(20, 10, false, 0, false, false, 30, imm_hints, 0,
+                            bytes, &length));
+   assert(length > 0 && length <= AGX3_ALU_MAX_LENGTH);
+   assert(agx3_alu_bfeil_m5(20, 10, false, 0, false, false, 24, imm_hints, 0,
+                            bytes, &length));
+   assert(length > 0 && length <= AGX3_ALU_MAX_LENGTH);
 }
 
 static void test_native_asr32(void)

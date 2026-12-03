@@ -3589,3 +3589,64 @@ TEST_F(Optimizer, ConvertU8MaskFoldAGX3BSharedMaskParity)
       ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
    }
 }
+
+TEST_F(Optimizer, MaskToBfeilAGX3C)
+{
+   struct Case {
+      enum agx_isa_encoding encoding;
+      bool emit_agx3d;
+      uint32_t mask;
+      bool expect_bfeil;
+      unsigned expect_width;
+   };
+
+   const Case cases[] = {
+      /* M5 (AGX3C, !emit_agx3d): contiguous low-bit masks > 0xff fold to BFEIL */
+      {AGX_ISA_ENCODING_AGX3C, false, 0x3fffffffu, true, 30},
+      {AGX_ISA_ENCODING_AGX3C, false, 0x00ffffffu, true, 24},
+      {AGX_ISA_ENCODING_AGX3C, false, 0x0000ffffu, true, 16},
+      {AGX_ISA_ENCODING_AGX3C, false, 0x000001ffu, true, 9},
+      {AGX_ISA_ENCODING_AGX3C, false, 0x7fffffffu, true, 31},
+      /* <= 0xff already inlines into BITOP; keep BITOP */
+      {AGX_ISA_ENCODING_AGX3C, false, 0x000000ffu, false, 0},
+      /* Non-contiguous or all-ones masks stay BITOP */
+      {AGX_ISA_ENCODING_AGX3C, false, 0x3ffffffeu, false, 0},
+      {AGX_ISA_ENCODING_AGX3C, false, 0x00ff00ffu, false, 0},
+      {AGX_ISA_ENCODING_AGX3C, false, 0xffffffffu, false, 0},
+      /* Other encodings (AGX3B, G18G/emit_agx3d, AGX2) are untouched */
+      {AGX_ISA_ENCODING_AGX3B, false, 0x3fffffffu, false, 0},
+      {AGX_ISA_ENCODING_AGX3C, true, 0x3fffffffu, false, 0},
+      {AGX_ISA_ENCODING_AGX2, false, 0x3fffffffu, false, 0},
+   };
+
+   for (const auto &c : cases) {
+      agx_builder *actual = agx_test_builder(mem_ctx);
+      agx_builder *expected = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = c.encoding;
+      key.dev.emit_agx3d = c.emit_agx3d;
+
+      for (agx_builder *b : {actual, expected}) {
+         b->shader->key = &key;
+         agx_index v = agx_preload(b, wx);
+         agx_index out;
+         if (b == expected && !c.expect_bfeil && c.mask <= 0xffu) {
+            /* agx_optimizer_inline_imm inlines <= 0xff directly. */
+            (void)agx_temp(b->shader, AGX_SIZE_32);
+            out = agx_bitop(b, v, agx_immediate(c.mask), UTIL_LUT2(a & b));
+         } else if (b == actual || !c.expect_bfeil) {
+            agx_index m = agx_mov_imm(b, 32, c.mask);
+            out = agx_bitop(b, v, m, UTIL_LUT2(a & b));
+         } else {
+            (void)agx_temp(b->shader, AGX_SIZE_32);
+            out = agx_temp(b->shader, AGX_SIZE_32);
+            agx_bfeil_to(b, out, agx_zero(), v, agx_immediate(0), c.expect_width);
+         }
+         agx_unit_test(b, out);
+      }
+
+      agx_optimize_and_dce(actual->shader);
+      agx_dce(expected->shader, true);
+      ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+   }
+}
