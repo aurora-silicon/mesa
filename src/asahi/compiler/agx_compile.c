@@ -15199,17 +15199,31 @@ agx3_order_fragment_device_loads(agx_context *ctx)
  * atomic, barrier or discard separates into one, placed at the first.
  */
 static bool
-agx3_m5_word_load(const agx_instr *I)
+agx3_m5_word_load(const agx_instr *I, bool expanded)
 {
    /* Immediate indices are left to agx3_order_fragment_device_loads.
     * Coherent also covers SPIR-V volatile loads, which may not be combined.
     */
-   return I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent &&
-          I->nr_dests == 1 && I->nr_srcs == 2 &&
-          I->src[1].type == AGX_INDEX_NORMAL && I->format == AGX_FORMAT_I32 &&
-          I->mask == 1 && !I->memory_is_packed &&
-          I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
-          I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1;
+   if (I->op != AGX_OPCODE_DEVICE_LOAD || I->coherent ||
+       I->nr_dests != 1 || I->nr_srcs != 2 ||
+       (I->src[0].type != AGX_INDEX_NORMAL &&
+        I->src[0].type != AGX_INDEX_UNIFORM) ||
+       I->src[1].type != AGX_INDEX_NORMAL || I->format != AGX_FORMAT_I32 ||
+       I->memory_is_packed ||
+       I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].memory ||
+       I->dest[0].size != AGX_SIZE_32)
+      return false;
+
+   const unsigned comps = agx_channels(I->dest[0]);
+   const unsigned max_comps = expanded ? 3u : 1u;
+   return comps >= 1 && comps <= max_comps && I->mask == BITFIELD_MASK(comps);
+}
+
+static bool
+agx3_m5_word_distance_ignore(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_ICMPSEL || I->op == AGX_OPCODE_ICMP ||
+          I->op == AGX_OPCODE_SPLIT || I->op == AGX_OPCODE_COLLECT;
 }
 
 static bool
@@ -15268,59 +15282,99 @@ agx3_merge_word_window(agx_context *ctx, agx_instr **window,
 
       qsort(group, m, sizeof(group[0]), agx3_cmp_word_offset);
 
-      for (unsigned a = 0; a < m;) {
+      BITSET_DECLARE(used, 64) = {0};
+      for (unsigned a = 0; a < m; ++a) {
+         if (BITSET_TEST(used, a))
+            continue;
+
          const int base = group[a].load->memory_byte_offset;
-         unsigned count = 1, earliest = a;
-         unsigned lo = group[a].order, hi = group[a].order;
-         while (a + count < m && count < 4 &&
-                group[a + count].load->memory_byte_offset ==
-                   base + 4 * (int)count) {
-            /* Loading words far apart together would keep them all live */
-            const unsigned order = group[a + count].order;
-            if (MAX2(hi, order) - MIN2(lo, order) > 2 * (count + 1))
+         unsigned run[4];
+         unsigned run_loads = 0;
+         unsigned total_words = agx_channels(group[a].load->dest[0]);
+         run[run_loads++] = a;
+
+         for (unsigned k = a + 1; k < m && total_words < 4; ++k) {
+            if (BITSET_TEST(used, k))
+               continue;
+            const int off = group[k].load->memory_byte_offset;
+            const int want = base + 4 * (int)total_words;
+            if (off < want)
+               continue;
+            if (off > want)
                break;
-
-            lo = MIN2(lo, order);
-            hi = MAX2(hi, order);
-            if (order < group[earliest].order)
-               earliest = a + count;
-            count++;
+            const unsigned comps = agx_channels(group[k].load->dest[0]);
+            if (total_words + comps > 4)
+               continue;
+            run[run_loads++] = k;
+            total_words += comps;
          }
 
-         /* Registers hold vectors in power-of-two slots: three words would
-          * occupy four.
-          */
-         if (count == 3) {
-            count = 2;
-            if (earliest == a + 2) {
-               earliest = group[a].order < group[a + 1].order ? a : a + 1;
+         /* Trim from the end until the run fits its distance budget.
+          * For three scalar loads (x+x+x), prefer merging the first two into
+          * xy so three words do not occupy a four-word-aligned register slot;
+          * two-load three-word runs (xy+x / x+xy) still merge into xyz. */
+         while (run_loads > 1) {
+            if (total_words == 3 && run_loads == 3) {
+               total_words -=
+                  agx_channels(group[run[--run_loads]].load->dest[0]);
+               continue;
             }
+            unsigned lo = group[run[0]].order, hi = lo;
+            for (unsigned r = 1; r < run_loads; ++r) {
+               lo = MIN2(lo, group[run[r]].order);
+               hi = MAX2(hi, group[run[r]].order);
+            }
+            const unsigned budget = 2u * total_words;
+            if (hi - lo <= budget)
+               break;
+            total_words -=
+               agx_channels(group[run[--run_loads]].load->dest[0]);
          }
 
-         if (count > 1) {
+         if (run_loads > 1) {
+            unsigned earliest = run[0];
+            for (unsigned r = 1; r < run_loads; ++r) {
+               if (group[run[r]].order < group[earliest].order)
+                  earliest = run[r];
+            }
+
             agx_instr *I = group[earliest].load;
             agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-            agx_index vec = agx_vec_temp(ctx, AGX_SIZE_32, count);
+            agx_index vec = agx_vec_temp(ctx, AGX_SIZE_32, total_words);
             agx_instr *load = agx_device_load_to(
-               &b, vec, I->src[0], I->src[1], I->format, BITFIELD_MASK(count),
-               I->shift, I->coherent);
+               &b, vec, I->src[0], I->src[1], I->format,
+               BITFIELD_MASK(total_words), I->shift, I->coherent);
             load->memory_index_is_bytes = I->memory_index_is_bytes;
             load->memory_byte_offset = base;
             load->memory_can_reorder = true;
             load->scoreboard = I->scoreboard;
 
-            agx_instr *split = agx_split(&b, count, vec);
-            for (unsigned c = 0; c < count; ++c) {
-               agx_instr *word = group[a + c].load;
-               split->dest[c] = word->dest[0];
+            agx_instr *split = agx_split(&b, total_words, vec);
+            unsigned ch = 0;
+            for (unsigned r = 0; r < run_loads; ++r) {
+               agx_instr *word = group[run[r]].load;
+               const unsigned comps = agx_channels(word->dest[0]);
                load->memory_can_reorder &= word->memory_can_reorder;
+               if (comps == 1) {
+                  split->dest[ch++] = word->dest[0];
+               } else {
+                  agx_instr *collect =
+                     agx_collect_to(&b, word->dest[0], comps);
+                  for (unsigned c = 0; c < comps; ++c) {
+                     agx_index scalar = agx_temp(ctx, AGX_SIZE_32);
+                     split->dest[ch++] = scalar;
+                     collect->src[c] = scalar;
+                  }
+               }
+               BITSET_SET(used, run[r]);
                agx_remove_instruction(word);
             }
+            assert(ch == total_words);
 
             progress = true;
+         } else {
+            BITSET_SET(used, a);
          }
-
-         a += count;
       }
    }
 
@@ -15348,6 +15402,7 @@ agx3_merge_m5_word_loads(agx_context *ctx)
       }
    }
 
+   const bool expanded = !ctx->key->dev.emit_agx3d;
    bool progress = false;
    agx_foreach_block(ctx, block) {
       /* Word loads since the last memory write or barrier, in order */
@@ -15356,7 +15411,8 @@ agx3_merge_m5_word_loads(agx_context *ctx)
       unsigned n = 0, ip = 0;
 
       agx_foreach_instr_in_block_safe(block, I) {
-         ip++;
+         if (!expanded || !agx3_m5_word_distance_ignore(I))
+            ip++;
          const enum agx_schedule_class cls =
             agx_opcodes_info[I->op].schedule_class;
          const bool end = cls == AGX_SCHEDULE_CLASS_STORE ||
@@ -15366,7 +15422,7 @@ agx3_merge_m5_word_loads(agx_context *ctx)
                           cls == AGX_SCHEDULE_CLASS_INVALID ||
                           instr_after_logical_end(I);
 
-         const bool word = agx3_m5_word_load(I) &&
+         const bool word = agx3_m5_word_load(I, expanded) &&
                            !BITSET_TEST(phi_source, I->dest[0].value);
 
          if (!end && word && n < ARRAY_SIZE(window)) {
