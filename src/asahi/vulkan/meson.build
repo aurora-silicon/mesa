@@ -1327,6 +1327,18 @@ if with_tests and ld_args_gc_sections.length() > 0
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args]),
     suite : ['asahi'])
+    files('tests/test-hk-m5-fused-pairs.c'), hk_bvh_spv,
+    include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
+    dependencies : [hk_deps, cc.find_library('vulkan'), dep_m]), suite : ['asahi'])
+  test('hk_m5_as_build_batch', executable('hk_m5_as_build_batch_test',
+    files('tests/test-hk-m5-as-build-batch.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=vk_get_as_build_sizes',
+      '-Wl,--wrap=vk_cmd_build_acceleration_structures']),
+    timeout : 30, suite : ['asahi'])
   test('hk_as_registry', executable('hk_as_registry_test',
     files('tests/test-hk-as-registry.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,

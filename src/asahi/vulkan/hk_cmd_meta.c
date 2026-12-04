@@ -135,6 +135,7 @@ void
 hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
               VkPipelineBindPoint bind_point)
 {
+   hk_flush_pending_as_builds(cmd);
    struct hk_descriptor_state *desc = hk_get_descriptors_state(cmd, bind_point);
    save->in_meta = cmd->in_meta;
    save->pipeline_shader_stages = cmd->vk.pipeline_shader_stages;
@@ -7709,6 +7710,7 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
 static void
 hk_xfer_begin_image(struct hk_cmd_buffer *cmd, VkImage _image)
 {
+   hk_flush_pending_as_builds(cmd);
    VK_FROM_HANDLE(hk_image, image, _image);
    uint64_t lo, hi;
    hk_image_va_range(image, &lo, &hi);
@@ -7719,6 +7721,7 @@ static void
 hk_xfer_begin_buffer(struct hk_cmd_buffer *cmd, VkBuffer _buffer,
                      uint64_t lo_B, uint64_t hi_B)
 {
+   hk_flush_pending_as_builds(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    const uint64_t base = vk_buffer_address(&buffer->vk, 0);
    /* A sparse buffer is also read through its shadow mapping. */
@@ -7751,6 +7754,7 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
                     const VkResolveImageInfo2 *pResolveImageInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_flush_pending_as_builds(cmd);
 
    if (hk_try_fold_msaa_resolve(cmd, pResolveImageInfo))
       return;
@@ -7766,6 +7770,7 @@ VKAPI_ATTR void VKAPI_CALL
 hk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_flush_pending_as_builds(cmd);
 
    if (!info->regionCount)
       return;
@@ -7839,6 +7844,7 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                  VkDeviceSize dstOffset, VkDeviceSize dstRange, uint32_t data)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_flush_pending_as_builds(cmd);
 
    if (cmd->state.deferred_clear_count) {
       VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
@@ -7866,6 +7872,7 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                    const void *pData)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_flush_pending_as_builds(cmd);
 
    if (cmd->state.deferred_clear_count) {
       VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
@@ -7887,6 +7894,7 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
                             VkDeviceSize dstOffset, uint32_t marker)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_flush_pending_as_builds(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
 
    const uint8_t src_kinds = hk_sync_kinds_src(stage);

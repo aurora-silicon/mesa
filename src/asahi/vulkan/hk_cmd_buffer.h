@@ -2656,6 +2656,32 @@ struct hk_ioto_arena {
 
 #define HK_MAX_DEFERRED_CLEARS 8
 
+/* M5 acceleration structure builds recorded by consecutive
+ * vkCmdBuildAccelerationStructuresKHR() calls and not yet recorded as GPU
+ * work, see hk_flush_pending_as_builds(). The infos, geometries and ranges
+ * are copies, so the caller's arrays may be reused once the call returns. */
+#define HK_AS_BUILD_BATCH_MAX 64
+
+struct hk_as_build_batch_entry {
+   VkAccelerationStructureBuildGeometryInfoKHR info;
+   uint64_t scratch_start;
+   uint64_t scratch_end;
+   uint32_t geom_offset;
+};
+
+struct hk_as_build_batch {
+   struct hk_as_build_batch_entry *entries;
+   VkAccelerationStructureGeometryKHR *geometries;
+   VkAccelerationStructureBuildRangeInfoKHR *ranges;
+   uint32_t count;
+   uint32_t entry_cap;
+   uint32_t geom_count;
+   uint32_t geom_cap;
+   VkAccelerationStructureTypeKHR type;
+   void (*flush)(struct hk_cmd_buffer *cmd);
+   void (*free)(struct hk_cmd_buffer *cmd);
+};
+
 struct hk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -2767,6 +2793,11 @@ struct hk_cmd_buffer {
       bool deferred_clear_flushing;
       /* Recording a buffer-only command that does not touch their memory. */
       bool deferred_clear_hold;
+
+      /* M5 acceleration structure builds not yet recorded, see
+       * hk_flush_pending_as_builds(). */
+      struct hk_as_build_batch as_build_batch;
+      bool as_build_batch_flushing;
 
       /* Suppress consumption of pending resets while recording another reset. */
       bool query_reset_recording;
@@ -3442,6 +3473,18 @@ void hk_flush_deferred_clears_why(struct hk_cmd_buffer *cmd, const char *why);
  * is being recorded did not absorb. */
 void hk_flush_deferred_clears_before_render(struct hk_cmd_buffer *cmd);
 
+/* Record the M5 acceleration structure builds that consecutive
+ * vkCmdBuildAccelerationStructuresKHR() calls queued. Every other command
+ * calls this before it records work or a dependency, so the builds keep
+ * their place in the command buffer. */
+static inline void
+hk_flush_pending_as_builds(struct hk_cmd_buffer *cmd)
+{
+   if (unlikely(cmd->state.as_build_batch.count) &&
+       !cmd->state.as_build_batch_flushing)
+      cmd->state.as_build_batch.flush(cmd);
+}
+
 /* Aspects of the depth/stencil image of the pending store are overwritten as a
  * whole before anything read them: drop those aspect stores (see
  * hk_take_pending_z_store()). */
@@ -3557,6 +3600,9 @@ static inline struct hk_cs *
 hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
                              bool compute)
 {
+   /* Any recorded work may depend on queued acceleration structure builds. */
+   hk_flush_pending_as_builds(cmd);
+
    /* Any recorded work may read an image with a deferred clear, or the
     * depth image of a pending store. */
    if (unlikely(cmd->state.deferred_clear_count) &&

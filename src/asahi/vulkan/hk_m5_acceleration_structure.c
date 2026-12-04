@@ -1910,53 +1910,15 @@ hk_m5_backend_GetAccelerationStructureBuildSizesKHR(
                          pSizeInfo, &dev->accel_struct_args);
 }
 
-VKAPI_ATTR void VKAPI_CALL
-hk_m5_backend_CmdBuildAccelerationStructuresKHR(
+static void
+hk_m5_exec_build_acceleration_structures(
    VkCommandBuffer commandBuffer, uint32_t infoCount,
    const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
-   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
+   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos,
+   uint32_t empty_count)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-
-   uint32_t empty_count = 0;
-   if (dev->m5_native_as) {
-      for (uint32_t i = 0; i < infoCount; ++i) {
-         const VkAccelerationStructureGeometryKHR *geometry =
-            pInfos[i].geometryCount
-               ? (pInfos[i].pGeometries ? pInfos[i].pGeometries :
-                                        pInfos[i].ppGeometries[0]) : NULL;
-         uint64_t primitives = 0;
-         bool compatible = geometry != NULL ||
-            (pInfos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
-             pInfos[i].geometryCount == 0);
-         for (uint32_t g = 0; g < pInfos[i].geometryCount; ++g) {
-            const VkAccelerationStructureGeometryKHR *next =
-               pInfos[i].pGeometries ? &pInfos[i].pGeometries[g] :
-                                      pInfos[i].ppGeometries[g];
-            compatible &= next->geometryType == geometry->geometryType;
-            primitives += ppBuildRangeInfos[i][g].primitiveCount;
-         }
-         struct hk_agx3_as_layout layout;
-         /* Bottom-level structures hold triangles or procedural AABBs; the
-          * native encoder emits the hardware record for either. */
-         bool triangles =
-            pInfos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
-            (!geometry || geometry->geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR ||
-             geometry->geometryType == VK_GEOMETRY_TYPE_AABBS_KHR);
-         bool instances = geometry && pInfos[i].geometryCount == 1 &&
-            pInfos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
-            geometry->geometryType == VK_GEOMETRY_TYPE_INSTANCES_KHR;
-         if ((pInfos[i].mode != VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR &&
-              pInfos[i].mode != VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR) ||
-             !compatible || (!triangles && !instances) || primitives > UINT32_MAX ||
-             !hk_agx3_as_layout_init(primitives, &layout)) {
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-            return;
-         }
-         empty_count += primitives == 0;
-      }
-   }
 
    const uint32_t nonempty_count = infoCount - empty_count;
    VkAccelerationStructureBuildGeometryInfoKHR *nonempty_infos = NULL;
@@ -2023,6 +1985,287 @@ hk_m5_backend_CmdBuildAccelerationStructuresKHR(
    hk_sync_note_as_build_end(cmd);
    free(nonempty_infos);
    free(nonempty_ranges);
+}
+
+static void
+hk_m5_free_as_build_batch(struct hk_cmd_buffer *cmd)
+{
+   struct hk_as_build_batch *batch = &cmd->state.as_build_batch;
+   free(batch->entries);
+   free(batch->geometries);
+   free(batch->ranges);
+   batch->entries = NULL;
+   batch->geometries = NULL;
+   batch->ranges = NULL;
+   batch->count = 0;
+   batch->entry_cap = 0;
+   batch->geom_count = 0;
+   batch->geom_cap = 0;
+}
+
+/* Record the queued builds as one vk_cmd_build_acceleration_structures()
+ * batch, which shares one barrier per build stage across all of them. */
+static void
+hk_m5_flush_as_build_batch(struct hk_cmd_buffer *cmd)
+{
+   struct hk_as_build_batch *batch = &cmd->state.as_build_batch;
+   const uint32_t count = batch->count;
+   if (!count)
+      return;
+
+   /* Take the storage: the build records commands, and none of them may see
+    * or append to this batch. */
+   struct hk_as_build_batch_entry *entries = batch->entries;
+   VkAccelerationStructureGeometryKHR *geometries = batch->geometries;
+   VkAccelerationStructureBuildRangeInfoKHR *ranges = batch->ranges;
+   const uint32_t entry_cap = batch->entry_cap;
+   const uint32_t geom_cap = batch->geom_cap;
+
+   batch->entries = NULL;
+   batch->geometries = NULL;
+   batch->ranges = NULL;
+   batch->count = 0;
+   batch->entry_cap = 0;
+   batch->geom_count = 0;
+   batch->geom_cap = 0;
+
+   VkAccelerationStructureBuildGeometryInfoKHR infos[HK_AS_BUILD_BATCH_MAX];
+   const VkAccelerationStructureBuildRangeInfoKHR
+      *range_ptrs[HK_AS_BUILD_BATCH_MAX];
+   for (uint32_t i = 0; i < count; ++i) {
+      infos[i] = entries[i].info;
+      infos[i].pGeometries = geometries + entries[i].geom_offset;
+      infos[i].ppGeometries = NULL;
+      range_ptrs[i] = ranges + entries[i].geom_offset;
+   }
+
+   cmd->state.as_build_batch_flushing = true;
+   hk_m5_exec_build_acceleration_structures(hk_cmd_buffer_to_handle(cmd),
+                                            count, infos, range_ptrs, 0);
+   cmd->state.as_build_batch_flushing = false;
+
+   /* Keep the storage for the next batch. */
+   if (!batch->entries) {
+      batch->entries = entries;
+      batch->geometries = geometries;
+      batch->ranges = ranges;
+      batch->entry_cap = entry_cap;
+      batch->geom_cap = geom_cap;
+   } else {
+      free(entries);
+      free(geometries);
+      free(ranges);
+   }
+}
+
+/* The scratch a build or update of these ranges uses, from its start. */
+static uint64_t
+hk_m5_as_build_scratch_size(
+   struct hk_device *dev,
+   const VkAccelerationStructureBuildGeometryInfoKHR *info,
+   const VkAccelerationStructureBuildRangeInfoKHR *ranges)
+{
+   uint32_t stack_prims[32];
+   uint32_t *prims = info->geometryCount <= ARRAY_SIZE(stack_prims)
+                        ? stack_prims
+                        : malloc(info->geometryCount * sizeof(*prims));
+   if (!prims)
+      return UINT64_MAX;
+   for (uint32_t g = 0; g < info->geometryCount; ++g)
+      prims[g] = ranges[g].primitiveCount;
+
+   VkAccelerationStructureBuildSizesInfoKHR sizes = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+   };
+   vk_get_as_build_sizes(hk_device_to_handle(dev),
+                         VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                         info, prims, &sizes, &dev->accel_struct_args);
+   if (prims != stack_prims)
+      free(prims);
+
+   uint64_t bytes = info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+                       ? sizes.updateScratchSize
+                       : sizes.buildScratchSize;
+   return MAX2(bytes, 1);
+}
+
+/* Whether a build must not share a batch with the queued ones: the batch is
+ * full or of the other level, a queued build writes or reads its destination
+ * or reads the structure it updates, or their scratch ranges overlap. */
+static bool
+hk_m5_as_build_batch_conflicts(
+   const struct hk_as_build_batch *batch,
+   const VkAccelerationStructureBuildGeometryInfoKHR *info,
+   uint64_t scratch_start, uint64_t scratch_end)
+{
+   if (!batch->count)
+      return false;
+   if (batch->count >= HK_AS_BUILD_BATCH_MAX || batch->type != info->type)
+      return true;
+   for (uint32_t i = 0; i < batch->count; ++i) {
+      const struct hk_as_build_batch_entry *e = &batch->entries[i];
+      if (e->info.dstAccelerationStructure == info->dstAccelerationStructure)
+         return true;
+      if (info->srcAccelerationStructure != VK_NULL_HANDLE &&
+          e->info.dstAccelerationStructure == info->srcAccelerationStructure)
+         return true;
+      if (e->info.srcAccelerationStructure != VK_NULL_HANDLE &&
+          e->info.srcAccelerationStructure == info->dstAccelerationStructure)
+         return true;
+      if (scratch_start < e->scratch_end && e->scratch_start < scratch_end)
+         return true;
+   }
+   return false;
+}
+
+static bool
+hk_m5_as_build_batch_append(
+   struct hk_cmd_buffer *cmd,
+   const VkAccelerationStructureBuildGeometryInfoKHR *info,
+   const VkAccelerationStructureBuildRangeInfoKHR *ranges,
+   uint64_t scratch_start, uint64_t scratch_end)
+{
+   struct hk_as_build_batch *batch = &cmd->state.as_build_batch;
+   if (batch->count == batch->entry_cap) {
+      uint32_t new_cap = batch->entry_cap
+         ? MIN2(batch->entry_cap * 2, (uint32_t)HK_AS_BUILD_BATCH_MAX)
+         : 16;
+      struct hk_as_build_batch_entry *new_entries =
+         realloc(batch->entries, new_cap * sizeof(*new_entries));
+      if (!new_entries)
+         return false;
+      batch->entries = new_entries;
+      batch->entry_cap = new_cap;
+   }
+   const uint32_t need_geoms = batch->geom_count + info->geometryCount;
+   if (need_geoms > batch->geom_cap) {
+      uint32_t new_cap = batch->geom_cap ? batch->geom_cap : 32;
+      while (new_cap < need_geoms)
+         new_cap *= 2;
+      VkAccelerationStructureGeometryKHR *new_geoms =
+         realloc(batch->geometries, new_cap * sizeof(*new_geoms));
+      if (!new_geoms)
+         return false;
+      batch->geometries = new_geoms;
+      VkAccelerationStructureBuildRangeInfoKHR *new_ranges =
+         realloc(batch->ranges, new_cap * sizeof(*new_ranges));
+      if (!new_ranges)
+         return false;
+      batch->ranges = new_ranges;
+      batch->geom_cap = new_cap;
+   }
+
+   const uint32_t geom_offset = batch->geom_count;
+   for (uint32_t g = 0; g < info->geometryCount; ++g) {
+      batch->geometries[geom_offset + g] = info->pGeometries
+         ? info->pGeometries[g]
+         : *info->ppGeometries[g];
+      batch->ranges[geom_offset + g] = ranges[g];
+   }
+   batch->geom_count = need_geoms;
+
+   struct hk_as_build_batch_entry *e = &batch->entries[batch->count++];
+   e->info = *info;
+   e->info.pGeometries = NULL;
+   e->info.ppGeometries = NULL;
+   e->scratch_start = scratch_start;
+   e->scratch_end = scratch_end;
+   e->geom_offset = geom_offset;
+
+   batch->type = info->type;
+   batch->flush = hk_m5_flush_as_build_batch;
+   batch->free = hk_m5_free_as_build_batch;
+   return true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_m5_backend_CmdBuildAccelerationStructuresKHR(
+   VkCommandBuffer commandBuffer, uint32_t infoCount,
+   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
+   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   if (!infoCount)
+      return;
+
+   uint32_t empty_count = 0;
+   bool has_pnext = false;
+   if (dev->m5_native_as) {
+      for (uint32_t i = 0; i < infoCount; ++i) {
+         has_pnext |= pInfos[i].pNext != NULL;
+         const VkAccelerationStructureGeometryKHR *geometry =
+            pInfos[i].geometryCount
+               ? (pInfos[i].pGeometries ? pInfos[i].pGeometries :
+                                        pInfos[i].ppGeometries[0]) : NULL;
+         uint64_t primitives = 0;
+         bool compatible = geometry != NULL ||
+            (pInfos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
+             pInfos[i].geometryCount == 0);
+         for (uint32_t g = 0; g < pInfos[i].geometryCount; ++g) {
+            const VkAccelerationStructureGeometryKHR *next =
+               pInfos[i].pGeometries ? &pInfos[i].pGeometries[g] :
+                                      pInfos[i].ppGeometries[g];
+            has_pnext |= next->pNext != NULL;
+            compatible &= next->geometryType == geometry->geometryType;
+            primitives += ppBuildRangeInfos[i][g].primitiveCount;
+         }
+         struct hk_agx3_as_layout layout;
+         /* Bottom-level structures hold triangles or procedural AABBs; the
+          * native encoder emits the hardware record for either. */
+         bool triangles =
+            pInfos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
+            (!geometry || geometry->geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR ||
+             geometry->geometryType == VK_GEOMETRY_TYPE_AABBS_KHR);
+         bool instances = geometry && pInfos[i].geometryCount == 1 &&
+            pInfos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
+            geometry->geometryType == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+         if ((pInfos[i].mode != VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR &&
+              pInfos[i].mode != VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR) ||
+             !compatible || (!triangles && !instances) || primitives > UINT32_MAX ||
+             !hk_agx3_as_layout_init(primitives, &layout)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return;
+         }
+         empty_count += primitives == 0;
+      }
+   }
+
+   /* D3D12 translation layers such as vkd3d-proton record one structure per
+    * vkCmdBuildAccelerationStructuresKHR() call. Queue consecutive
+    * independent builds and updates, so that all of them share one barrier
+    * per build stage instead of draining the CDM after every structure. The
+    * next command of any other kind records them first. */
+   const bool can_batch = dev->m5_native_as && !empty_count && !has_pnext &&
+                          infoCount <= HK_AS_BUILD_BATCH_MAX &&
+                          !vk_command_buffer_has_error(&cmd->vk);
+   if (!can_batch) {
+      hk_flush_pending_as_builds(cmd);
+      hk_m5_exec_build_acceleration_structures(commandBuffer, infoCount, pInfos,
+                                               ppBuildRangeInfos, empty_count);
+      return;
+   }
+
+   struct hk_as_build_batch *batch = &cmd->state.as_build_batch;
+   for (uint32_t i = 0; i < infoCount; ++i) {
+      const uint64_t scratch_start = pInfos[i].scratchData.deviceAddress;
+      const uint64_t scratch_size =
+         hk_m5_as_build_scratch_size(dev, &pInfos[i], ppBuildRangeInfos[i]);
+      const uint64_t scratch_end =
+         scratch_size > UINT64_MAX - scratch_start
+            ? UINT64_MAX
+            : scratch_start + scratch_size;
+      if (hk_m5_as_build_batch_conflicts(batch, &pInfos[i],
+                                         scratch_start, scratch_end))
+         hk_m5_flush_as_build_batch(cmd);
+      if (!hk_m5_as_build_batch_append(cmd, &pInfos[i], ppBuildRangeInfos[i],
+                                       scratch_start, scratch_end)) {
+         hk_m5_flush_as_build_batch(cmd);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL

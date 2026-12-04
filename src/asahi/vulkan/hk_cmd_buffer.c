@@ -433,6 +433,8 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
       hk_cs_recycle(pool, it);
    }
    hk_tess_batch_reset(cmd);
+   if (cmd->state.as_build_batch.free)
+      cmd->state.as_build_batch.free(cmd);
 
    hk_ioto_arena_finish(cmd);
    hk_cmd_buffer_release_bos(cmd, &dev->dev);
@@ -655,6 +657,7 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
    const struct hk_conditional_render_state primary_conditional =
       cmd->state.conditional;
 
+   hk_flush_pending_as_builds(cmd);
    hk_flush_deferred_clears(cmd);
    cmd->state.cs.cdm_barrier_full_needed = true;
    cmd->state.cs.cdm_stream_has_images = true;
@@ -1269,6 +1272,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
           "must end rendering before ending the command buffer");
 
    perf_debug(cmd, "End command buffer");
+   hk_flush_pending_as_builds(cmd);
    hk_flush_deferred_clears(cmd);
    hk_sync_flush_stamp_copies(cmd);
    hk_sync_flush_pending_timestamp(cmd);
@@ -1591,6 +1595,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   hk_flush_pending_as_builds(cmd);
    if (HK_PERF(dev, NOBARRIER))
       return;
 
