@@ -8,6 +8,58 @@
 #include "hk_agx3_as_format.h"
 #include "libagx/m5_as_metadata.h"
 
+static inline bool
+m5_plan_can_fuse(const struct hk_agx3_plan_args *args)
+{
+   const uint32_t max_nodes = args->pairs ? HK_M5_PLAN_FUSED_PAIRS_MAX_NODES
+                                         : HK_AGX3_PLAN_FUSED_MAX_NODES;
+   const uint32_t max_internals = args->pairs
+      ? HK_M5_PLAN_FUSED_PAIRS_MAX_INTERNALS : HK_M5_PLAN_FUSED_MAX_INTERNALS;
+
+   /* Normal build scratch reserves at most one internal node per leaf.
+    * Prebuilt IR can specify independent bounds. */
+   return args->node_bound <= max_nodes && args->leaf_bound <= args->node_bound &&
+          args->node_bound - args->leaf_bound <= max_internals;
+}
+
+static inline bool
+m5_plan_use_sah(const struct hk_agx3_plan_args *args, bool disable_update_sah,
+                bool disable_tlas_sah)
+{
+   if (args->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR) {
+      if (args->build_flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR)
+         return false;
+      return !disable_tlas_sah && args->leaf_bound > 8;
+   }
+
+   if (args->geometry_type != VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+      return false;
+
+   if (!(args->build_flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)) {
+      if (args->build_flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR)
+         return args->leaf_bound > 4;
+      return true;
+   }
+
+   /* Refit reuses the wide topology across every subsequent update frame.
+    * Route dynamic triangle BLASes above four leaves (including those with
+    * PREFER_FAST_BUILD) through SAH collapse as well. */
+   return !disable_update_sah && !args->pairs && args->leaf_bound > 4;
+}
+
+static inline unsigned
+m5_plan_phase_count(const struct hk_agx3_plan_args *args, bool sah)
+{
+   if (m5_plan_can_fuse(args))
+      return 1u;
+
+   return sah ? 6u : 5u;
+}
+
+/* M5 jobs and envelopes contain 64-bit addresses. The common IR header
+ * itself is only four-byte aligned and ends at byte 108. */
+#define HK_M5_ENCODE_OFFSET ((sizeof(struct vk_ir_header) + 7u) & ~(size_t)7u)
+
 /* Encoding scratch aliases the common builder's finished sort workspace.
  * All offsets are relative to the first byte after vk_ir_header. */
 struct hk_agx3_as_layout {

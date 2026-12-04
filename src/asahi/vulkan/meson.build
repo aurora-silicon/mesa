@@ -1327,6 +1327,7 @@ if with_tests and ld_args_gc_sections.length() > 0
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args]),
     suite : ['asahi'])
+  test('hk_m5_fused_pairs', executable('hk_m5_fused_pairs_test',
     files('tests/test-hk-m5-fused-pairs.c'), hk_bvh_spv,
     include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
     dependencies : [hk_deps, cc.find_library('vulkan'), dep_m]), suite : ['asahi'])

@@ -959,16 +959,21 @@ hk_m5_native_build_config(VkDevice device,
     * quality tree in a single pass, matching the GEN1 backend. */
    if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
-   /* Updateable bottom-level structures keep their initial binary topology
-    * across every subsequent refit frame. Unless PREFER_FAST_BUILD is set,
-    * build that initial binary IR with H-PLOC instead of LBVH so refitted
-    * trees retain SAH quality during ray traversal. */
+   /* Dynamic and fast-build bottom-level triangle structures are built rarely
+    * compared to how often they are refitted and traversed. Build their
+    * initial binary IR with H-PLOC instead of LBVH above four leaves so
+    * traversal sees SAH-quality trees even when PREFER_FAST_BUILD is set. */
    const VkBuildAccelerationStructureFlagsKHR flags = state->build_info->flags;
+   const bool is_triangles =
+      vk_get_as_geometry_type(state->build_info) == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+   const bool wants_hploc =
+      (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) ||
+      (is_triangles &&
+       (flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR));
    if (state->build_info->type ==
           VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
        state->leaf_node_count > 4 &&
-       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) &&
-       !(flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR))
+       wants_hploc)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
    if (state->build_info->mode ==
        VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)

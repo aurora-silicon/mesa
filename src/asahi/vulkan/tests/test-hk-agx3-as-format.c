@@ -217,16 +217,16 @@ check_m5_updateable_hploc_config(void)
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         upd, 4, VK_INTERNAL_BUILD_TYPE_LBVH, true },
 
-      /* PREFER_FAST_BUILD keeps LBVH even with ALLOW_UPDATE / COMPACTION. */
+      /* Updateable and fast-build triangle BLASes (>4 leaves) use H-PLOC. */
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd | fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+        upd | fast_build, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd | cmp | fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+        upd | cmp | fast_build, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        upd | fast_build | fast_trace, 64, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+        upd | fast_build | fast_trace, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
 
       /* MODE_UPDATE always stays on UPDATE. */
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
@@ -245,7 +245,10 @@ check_m5_updateable_hploc_config(void)
         cmp, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
       { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-        fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, false },
+        fast_build, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        fast_build, 4, VK_INTERNAL_BUILD_TYPE_LBVH, false },
 
       /* TLAS behavior is preserved across <=4 leaves, updateable, and static. */
       { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
@@ -319,7 +322,7 @@ check_m5_updateable_hploc_config(void)
                                    VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
                                    VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
                                    upd | fast_build, scratch_leaves[i]);
-      assert(m5_build_config_probe.internal_type == VK_INTERNAL_BUILD_TYPE_LBVH);
+      assert(m5_build_config_probe.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC);
       assert(hploc.accelerationStructureSize > 0);
       assert(hploc.accelerationStructureSize == lbvh.accelerationStructureSize);
       assert(hploc.accelerationStructureSize == update.accelerationStructureSize);
@@ -330,6 +333,27 @@ check_m5_updateable_hploc_config(void)
              update.buildScratchSize +
              (uint64_t)(scratch_leaves[i] - 1) * sizeof(uint32_t));
    }
+
+   /* Static PREFER_FAST_BUILD AABB BLAS stays on LBVH. */
+   const VkAccelerationStructureGeometryKHR aabb_geom = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_AABBS_KHR,
+   };
+   const VkAccelerationStructureBuildGeometryInfoKHR aabb_info = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+      .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+      .flags = fast_build,
+      .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+      .geometryCount = 1,
+      .pGeometries = &aabb_geom,
+   };
+   struct vk_acceleration_structure_build_state aabb_state = {
+      .build_info = &aabb_info,
+      .leaf_node_count = 64,
+      .config.internal_type = VK_INTERNAL_BUILD_TYPE_LBVH,
+   };
+   hk_m5_native_build_config(hk_device_to_handle(&dev), &aabb_state);
+   assert(aabb_state.config.internal_type == VK_INTERNAL_BUILD_TYPE_LBVH);
 }
 
 int
