@@ -90,6 +90,10 @@ static const uint32_t agx3_direct_refit_spv[] = {
 #include "bvh/hk_agx3_m5_legacy_direct_refit.spv.h"
 };
 
+static const uint32_t agx3_direct_refit_f32_spv[] = {
+#include "bvh/hk_agx3_m5_legacy_direct_refit_f32.spv.h"
+};
+
 static const uint32_t agx3_node_batched_spv[] = {
 #include "bvh/hk_agx3_m5_legacy_leaf_batched.spv.h"
 };
@@ -1272,6 +1276,7 @@ hk_m5_update_direct_triangles(VkCommandBuffer commandBuffer,
    }
 
    uint64_t total_groups = 0;
+   bool fast_f32 = true;
    for (uint32_t u = 0; u < count; ++u) {
       const struct vk_acceleration_structure_build_state *state = &states[order[u]];
       const VkAccelerationStructureBuildGeometryInfoKHR *info = state->build_info;
@@ -1306,6 +1311,15 @@ hk_m5_update_direct_triangles(VkCommandBuffer commandBuffer,
             continue;
          const VkAccelerationStructureGeometryKHR *geom = info->pGeometries
             ? &info->pGeometries[j] : info->ppGeometries[j];
+         const VkAccelerationStructureGeometryTrianglesDataKHR *tri =
+            &geom->geometry.triangles;
+         fast_f32 = fast_f32 &&
+                    tri->vertexFormat == VK_FORMAT_R32G32B32_SFLOAT &&
+                    (tri->vertexStride & 3) == 0 &&
+                    (tri->indexType == VK_INDEX_TYPE_UINT16 ||
+                     tri->indexType == VK_INDEX_TYPE_UINT32 ||
+                     tri->indexType == VK_INDEX_TYPE_NONE_KHR) &&
+                    tri->transformData.deviceAddress == 0;
          geoms[g_out++] = vk_fill_geometry_data(info->type, first, j, geom, range);
          first += range->primitiveCount;
       }
@@ -1354,8 +1368,10 @@ hk_m5_update_direct_triangles(VkCommandBuffer commandBuffer,
 
    VkPipeline pipeline;
    VkPipelineLayout layout;
-   VkResult result = get_pipeline_spv(dev, "hk-agx3-direct-refit",
-      agx3_direct_refit_spv, sizeof(agx3_direct_refit_spv),
+   VkResult result = get_pipeline_spv(dev,
+      fast_f32 ? "hk-agx3-direct-refit-f32" : "hk-agx3-direct-refit",
+      fast_f32 ? agx3_direct_refit_f32_spv : agx3_direct_refit_spv,
+      fast_f32 ? sizeof(agx3_direct_refit_f32_spv) : sizeof(agx3_direct_refit_spv),
       sizeof(struct hk_m5_direct_refit_args), &pipeline, &layout);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
