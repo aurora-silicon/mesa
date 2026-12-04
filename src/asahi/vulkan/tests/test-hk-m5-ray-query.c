@@ -1,3 +1,4 @@
+#include "asahi/compiler/agx_nir.h"
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
@@ -1345,6 +1346,110 @@ check_hw_flags(const struct hk_m5_rt_hw_config *hw)
                               true);
 }
 
+
+/* Verify opt-in kernel-end SCS epilogue sweep (s3, s10, and B4 s6 level
+ * records) with traversal fences and AGX3C compilation. */
+static bool
+check_scs_sweep(const struct hk_m5_rt_hw_config *hw_base)
+{
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      struct hk_m5_rt_hw_config hw = *hw_base;
+      hw.emit_scs_sweep = (mode != 2);
+      if (mode == 1)
+         hw.levels = 0;
+
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "M5 SCS sweep");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *as = nir_load_global_constant(&b, 1, 64,
+                                             nir_imm_int64(&b, 0x100000000ull),
+                                             .align_mul = 8);
+      nir_def *q = new_query(&b, "q");
+      init(&b, q, as);
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, q)));
+      nir_pop_loop(&b, NULL);
+      nir_def *t = nir_rq_load(&b, 1, 32, q,
+                               .ray_query_value = nir_ray_query_value_intersection_t,
+                               .committed = true);
+      nir_store_global(&b, t, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+      bool progress = false;
+      NIR_PASS(progress, b.shader, hk_nir_lower_m5_ray_queries, &hw);
+      CHECK(progress);
+      nir_validate_shader(b.shader, "scs-sweep lowered");
+
+      unsigned total_touches = 0, level_touches = 0;
+      unsigned fence_before = 0, fence_after = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_scs_indexed_agx ||
+                !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH))
+               continue;
+            ++total_touches;
+            if (nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH_FENCE_BEFORE)
+               ++fence_before;
+            if (nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH_FENCE_AFTER)
+               ++fence_after;
+            nir_scalar base = nir_scalar_resolved(intr->src[0].ssa, 0);
+            if (nir_scalar_is_alu(base) && nir_scalar_alu_op(base) == nir_op_iadd) {
+               for (unsigned si = 0; si < 2; ++si) {
+                  nir_scalar op = nir_scalar_chase_alu_src(base, si);
+                  if (nir_scalar_is_const(op) &&
+                      nir_scalar_as_uint(op) == hw.driver_end) {
+                     CHECK(intr->def.num_components == 1);
+                     CHECK(nir_intrinsic_component(intr) == 2);
+                     ++level_touches;
+                  }
+               }
+            }
+         }
+      }
+
+      if (!hw.emit_scs_sweep) {
+         CHECK(total_touches == 0 && level_touches == 0);
+         CHECK(fence_before == 0 && fence_after == 0);
+      } else {
+         const unsigned exp_levels = hw.levels ? 2u : 0u;
+         CHECK(level_touches == exp_levels);
+         CHECK(total_touches == 4u + 32u + exp_levels);
+         CHECK(fence_before == 1 && fence_after == 1);
+      }
+
+      b.shader->info.ray_queries = 0;
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {
+         .dev = {.chip = AGX_CHIP_G17S, .encoding = AGX_ISA_ENCODING_AGX3C},
+         .reserved_preamble = 40,
+         .agx3_native_cprog = true,
+         .has_scratch = true,
+         .max_scratch_B = 1u << 16,
+      };
+      struct agx_shader_part out = {0};
+      if (!agx_compile_shader_nir(b.shader, &key, &out)) {
+         const char *why = agx_last_compile_refusal();
+         fprintf(stderr, "scs sweep mode %u compile failed: %s\n", mode,
+                 why ? why : "(no reason)");
+         ralloc_free(b.shader);
+         return false;
+      }
+      CHECK(out.info.ray_traversal_depth_nonzero);
+      printf("scs sweep mode %u: %u touches (%u level), %u bytes, %u regs\n",
+             mode, total_touches, level_touches, out.info.binary_size,
+             out.info.nr_gprs);
+      free(out.binary);
+      ralloc_free(b.shader);
+   }
+   return true;
+}
+
 int
 main(void)
 {
@@ -1384,6 +1489,7 @@ main(void)
              check_disjoint_hw_traversal(&hw) &&
              check_coalesced_opaque(&hw) &&
              check_hw_flags(&hw) &&
+             check_scs_sweep(&hw) &&
              check_loop_liveness(&hw, 0) && check_loop_liveness(&hw, 1) &&
              check_loop_liveness(&hw, 2) && check_loop_liveness(&hw, 3) &&
              check_candidate_elision(&hw, 0) && check_candidate_elision(&hw, 1) &&

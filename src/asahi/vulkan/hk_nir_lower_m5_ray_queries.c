@@ -1,3 +1,4 @@
+#include "asahi/compiler/agx_nir.h"
 /*
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
@@ -1038,6 +1039,91 @@ m5_hw_emit_prologue(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
 
    nir_barrier(b, .execution_scope = SCOPE_WORKGROUP);
 }
+
+/* Kernel-end SCS epilogue sweep (agx3_scs_encode_epilogue): every thread
+ * touches the warp's s3 ray records, s10 driver block, and s6 level records
+ * (B4) in 512-byte rows (selector 4, 4 words/lane) and 128-byte tail rows
+ * (selector 2, 1 word/lane), framed by traversal barriers. */
+struct m5_scs_sweep_touch {
+   nir_def *base;
+   unsigned offset;
+   unsigned components;
+   unsigned selector;
+};
+
+static unsigned
+m5_append_sweep_rows(struct m5_scs_sweep_touch *out, unsigned n,
+                     unsigned max_n, nir_builder *b, nir_def *base,
+                     unsigned bytes)
+{
+   const unsigned row_B = 32u * 16u;  /* 512 B: 4 words/lane, selector 4 */
+   const unsigned tail_B = 32u * 4u;  /* 128 B: 1 word/lane, selector 2 */
+   assert(bytes % tail_B == 0);
+   unsigned off = 0;
+   while (off < bytes) {
+      nir_def *chunk_base = off ? nir_iadd_imm(b, base, off) : base;
+      unsigned chunk = MIN2(bytes - off, 32768u);
+      unsigned rows = chunk / row_B;
+      unsigned rest = chunk % row_B;
+      for (unsigned i = 0; i < rows; ++i) {
+         assert(n < max_n);
+         out[n++] = (struct m5_scs_sweep_touch){chunk_base, row_B * i, 4, 4};
+      }
+      for (unsigned i = 0; i < rest / tail_B; ++i) {
+         assert(n < max_n);
+         out[n++] = (struct m5_scs_sweep_touch){
+            chunk_base, row_B * rows + tail_B * i, 1, 2,
+         };
+      }
+      off += chunk;
+   }
+   return n;
+}
+
+static void
+m5_hw_emit_epilogue_sweep(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
+{
+   nir_def *tid = nir_u2u32(b, nir_load_scs_thread_index_agx(b));
+   nir_def *first = nir_iand_imm(b, tid, ~31u);
+   nir_def *sublane = nir_iand_imm(b, tid, 31u);
+
+   struct m5_scs_sweep_touch touches[64];
+   unsigned n = 0;
+
+   /* s3 per-thread ray records: 32 lanes x 64 B = 2048 B. */
+   nir_def *s3_warp = nir_iadd_imm(b, nir_ishl_imm(b, first, 6), 0x8000u);
+   n = m5_append_sweep_rows(touches, n, ARRAY_SIZE(touches), b, s3_warp,
+                            32u * HK_M5_RT_PACKET_B);
+
+   /* s10 per-thread driver payload: 32 lanes x driver_B. */
+   if (hw->driver_B) {
+      nir_def *s10_warp =
+         nir_iadd_imm(b, nir_imul_imm(b, first, hw->driver_B), hw->stacks_end);
+      n = m5_append_sweep_rows(touches, n, ARRAY_SIZE(touches), b, s10_warp,
+                               32u * hw->driver_B);
+   }
+
+   /* s6 level records (B4): 32 lanes x (levels + (levels > 1)) * 8 B. */
+   if (hw->levels) {
+      const unsigned level_stride = (hw->levels + (hw->levels > 1)) * 8u;
+      nir_def *s6_warp =
+         nir_iadd_imm(b, nir_imul_imm(b, first, level_stride), hw->driver_end);
+      n = m5_append_sweep_rows(touches, n, ARRAY_SIZE(touches), b, s6_warp,
+                               32u * level_stride);
+   }
+
+   for (unsigned i = 0; i < n; ++i) {
+      const unsigned flags =
+         AGX_NIR_SCS_TOUCH |
+         (i == 0 ? AGX_NIR_SCS_TOUCH_FENCE_BEFORE : 0) |
+         (i + 1 == n ? AGX_NIR_SCS_TOUCH_FENCE_AFTER : 0);
+      nir_load_scs_indexed_agx(b, touches[i].components, 32, touches[i].base,
+                               sublane, .base = touches[i].offset,
+                               .component = touches[i].selector,
+                               .flags = flags);
+   }
+}
+
 
 /* Exact power-of-two rescaling for all-subnormal finite ray directions:
  * an IEEE-754 subnormal has biased exponent 0 and exact value (-1)^s * m * 2^-149
@@ -2874,6 +2960,22 @@ hk_nir_lower_m5_ray_queries(nir_shader *shader,
       if (use_hw && impl->function->is_entrypoint) {
          b.cursor = nir_before_impl(impl);
          m5_hw_emit_prologue(&b, active_hw);
+         if (active_hw->emit_scs_sweep) {
+            nir_foreach_block(block, impl) {
+               nir_instr *last = nir_block_last_instr(block);
+               if (last && last->type == nir_instr_type_jump &&
+                   nir_instr_as_jump(last)->type == nir_jump_return) {
+                  b.cursor = nir_before_instr(last);
+                  m5_hw_emit_epilogue_sweep(&b, active_hw);
+               }
+            }
+            nir_block *end_pred = nir_impl_last_block(impl);
+            nir_instr *last = nir_block_last_instr(end_pred);
+            if (!last || last->type != nir_instr_type_jump) {
+               b.cursor = nir_after_block(end_pred);
+               m5_hw_emit_epilogue_sweep(&b, active_hw);
+            }
+         }
       }
       nir_progress(true, impl, nir_metadata_none);
    }

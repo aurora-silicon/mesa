@@ -39,6 +39,7 @@
 #include "agx_opcodes.h"
 #include "agx3_pack.h"
 #include "agx3_rt_core.h"
+#include "agx3_rt_m5_core.h"
 #include "agx3_vary_core.h"
 #include "glsl_types.h"
 #include "nir.h"
@@ -21548,7 +21549,7 @@ agx_nir_split_g17p_sample_tests(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
-/* The operands both destination-less SCS forms share: G17P only, one, two or
+/* The operands the destination-less SCS forms share: one, two or
  * four 32-bit words at a word-aligned offset from a 32-bit base, and a value
  * nothing reads, because the access defines none. */
 static bool
@@ -21556,7 +21557,9 @@ agx_scs_touch_nir_valid(nir_intrinsic_instr *in,
                         const struct agx_shader_key *key)
 {
    const unsigned n = in->def.num_components;
-   return key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+   const bool indexed = in->intrinsic == nir_intrinsic_load_scs_indexed_agx;
+   return (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && indexed)) &&
           !(nir_intrinsic_flags(in) & ~AGX_NIR_SCS_TOUCH_FLAGS) &&
           in->def.bit_size == 32 && (n == 1 || n == 2 || n == 4) &&
           nir_def_is_unused(&in->def) &&
@@ -22638,6 +22641,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    }
 
    info->local_size = nir->info.shared_size;
+   info->ray_traversal_depth_nonzero = nir->info.ray_queries != 0;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -22646,17 +22650,19 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
                if (intr->intrinsic == nir_intrinsic_cmat_muladd_agx &&
                    intr->def.num_components == 8)
                   info->uses_matrix16 = true;
+
+               if (intr->intrinsic == nir_intrinsic_intersect_ray_agx &&
+                   nir_src_is_const(intr->src[2]) &&
+                   (nir_src_as_uint(intr->src[2]) &
+                    AGX3_RT_M5_QUERY_HEADER_MASK) ==
+                      AGX3_RT_M5_QUERY_HEADER_INSTANCE)
+                  info->ray_traversal_depth_nonzero = true;
             }
          }
       }
    }
    info->uses_resource_info_query = nir->info.uses_resource_info_query;
    info->uses_ray_traversal = nir->info.ray_queries != 0 || uses_scs;
-   /* NIR ray_queries counts inline intersection_query variables, matching the
-    * G17S next()/committed witness whose ShaderInfo ID32 is nonzero.  Future
-    * one-shot/full traversal lowerings must set uses_ray_traversal without
-    * automatically setting this committed-path property. */
-   info->ray_traversal_depth_nonzero = nir->info.ray_queries != 0;
 
    struct {
       bool candidate;

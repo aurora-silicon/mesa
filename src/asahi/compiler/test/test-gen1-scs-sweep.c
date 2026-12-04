@@ -283,13 +283,13 @@ enum fault {
    FAULT_OFFSET,    /* word-aligned offsets only */
    FAULT_WORDS,     /* one, two or four words */
    FAULT_FLAGS,     /* no other load flag combines with a touch */
-   FAULT_ENCODING,  /* G17P only */
+   FAULT_BASE_ONLY_ON_AGX3C,
 };
 
 static bool
 compile_touches(const struct touch *want, unsigned count, enum fault fault)
 {
-   const bool g17p = fault != FAULT_ENCODING;
+   const bool g17p = fault != FAULT_BASE_ONLY_ON_AGX3C;
    const enum agx_isa_encoding enc = g17p ? AGX_ISA_ENCODING_AGX3B
                                           : AGX_ISA_ENCODING_AGX3C;
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
@@ -423,8 +423,13 @@ backend_cases(void)
    const unsigned count = expected(0x23, two, 2, want);
    CHECK(count == 25 && compile_touches(want, count, FAULT_NONE));
    ++cases;
-   for (enum fault f = FAULT_USED; f <= FAULT_ENCODING; ++f, ++cases)
+   for (enum fault f = FAULT_USED; f < FAULT_BASE_ONLY_ON_AGX3C; ++f, ++cases)
       CHECK(!compile_touches(want, count, f));
+   /* AGX3C supports the indexed epilogue. The base-only touch belongs to
+    * the AGX3B leaf handlers. */
+   const struct touch base_only = {.indexed = false, .words = 2};
+   CHECK(!compile_touches(&base_only, 1, FAULT_BASE_ONLY_ON_AGX3C));
+   ++cases;
 
    /* The query kernel ends with its sweep, behind one more traversal
     * barrier of each scope, the last of them behind the last load. */
