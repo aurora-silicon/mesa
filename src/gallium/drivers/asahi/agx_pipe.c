@@ -3958,6 +3958,10 @@ agx_screen_create(int fd, struct renderonly *ro,
    if (driQueryOptionb(config->options, "asahi_no_fp16"))
       agx_screen->dev.debug |= AGX_DBG_NO16;
 
+   if (agx_screen->dev.chip == AGX_CHIP_G17P &&
+       driQueryOptionb(config->options, "asahi_g17p_no_compression"))
+      agx_screen->dev.debug |= AGX_DBG_NOCOMPRESS;
+
    /* G18G's packer has grounded half-precision forms for only part of what
     * mediump lowering produces (half FSEL/ADD/FMA with immediates or abs
     * sources), and one refused instruction drops the whole shader. mediump

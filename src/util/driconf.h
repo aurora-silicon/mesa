@@ -573,4 +573,8 @@
    DRI_CONF_OPT_B(asahi_no_fp16, def, \
                   "Disable 16-bit float support")
 
+#define DRI_CONF_ASAHI_G17P_NO_COMPRESSION(def) \
+   DRI_CONF_OPT_B(asahi_g17p_no_compression, def, \
+                  "Disable lossless compression on G17P")
+
 #endif
