@@ -755,14 +755,14 @@ aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
    r->yuv_cpu = NULL;
 
    /* For runtime-backed WDDM allocations (PRIMARY / SHARED / PRESENT), push
-    * any lazy unbinds to Gallium and wait+reap all submitted batches BEFORE
-    * releasing r->prsrc and calling DeallocateCb. Otherwise an unreaped batch
-    * or stale framebuffer/view reference keeps the borrowed BO mapped in the
-    * process GPU page table when VidMm unmaps the aperture frames, triggering
-    * KMD Rule-A revocation and poisoning subsequent submits in this process. */
+    * any pending lazy unbinds to Gallium and wait+reap ONLY batches that
+    * actually reference r->prsrc BEFORE releasing r->prsrc and calling
+    * DeallocateCb. Using targeted agx_context_sync_resource() preserves the
+    * KMD Rule-A unmap invariant while eliminating full-context GPU stalls on
+    * unrelated work during WinUI 3 / Settings / DComp window resizes. */
    if ((r->owns_km_resource || r->hKMAllocation != 0u) && dev->pctx) {
-      dev->fb_dirty = true;
-      aurora_sync_framebuffer(dev);
+      if (dev->fb_dirty)
+         aurora_sync_framebuffer(dev);
       for (unsigned st = 0; st < AURORA_STAGE_COUNT; ++st) {
          if (dev->srv_dirty[st] || dev->uav_dirty[st])
             aurora_sync_stage_resources(dev, (enum aurora_stage)st);
@@ -771,8 +771,8 @@ aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
          dev->pctx->set_vertex_buffers(dev->pctx, dev->max_vb_slot, dev->vbs);
          dev->vb_dirty = false;
       }
-      agx_context_sync_all(dev->pctx);
-      dev->has_unflushed_work = false;
+      if (r->prsrc)
+         agx_context_sync_resource(dev->pctx, r->prsrc);
    }
 
    /* Drop Gallium pipe_resource FIRST (unmaps GPU VA + evicts residency),
@@ -1309,7 +1309,7 @@ aurora_ResourceCopyRegion(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
          bytes = dst->width - DstX;
       aurora_lock(dev);
       if (dst->cb_cpu && src->cb_cpu) {
-         memcpy(dst->cb_cpu + DstX, src->cb_cpu + src_off, bytes);
+         memmove(dst->cb_cpu + DstX, src->cb_cpu + src_off, bytes);
          aurora_mark_cb_dirty_locked(dev, dst);
       } else if (src->cb_cpu && dst->prsrc) {
          unsigned flags = PIPE_MAP_WRITE;

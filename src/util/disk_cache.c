@@ -89,8 +89,31 @@ win_cache_disabled(void)
    return false;
 }
 
+static PSECURITY_DESCRIPTOR
+win_create_shared_dir_sd(void)
+{
+   typedef BOOL (WINAPI *pfn_convert_sddl_t)(LPCWSTR, DWORD, PSECURITY_DESCRIPTOR *, PULONG);
+   HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+   if (!adv)
+      adv = LoadLibraryW(L"advapi32.dll");
+   if (!adv)
+      return NULL;
+   pfn_convert_sddl_t conv =
+      (pfn_convert_sddl_t)(void *)GetProcAddress(adv, "ConvertStringSecurityDescriptorToSecurityDescriptorW");
+   if (!conv)
+      return NULL;
+   /* Grant SYSTEM, Administrators, Authenticated Users, and ALL APPLICATION
+    * PACKAGES (AppContainer/UWP/WinUI 3) inherited full access so sandboxed
+    * apps share the pre-warmed ProgramData shader cache with DWM. */
+   PSECURITY_DESCRIPTOR sd = NULL;
+   if (!conv(L"D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AU)(A;OICI;FA;;;AC)",
+             1 /* SDDL_REVISION_1 */, &sd, NULL))
+      return NULL;
+   return sd;
+}
+
 static bool
-win_mkdir_recursive(const WCHAR *dir)
+win_mkdir_recursive_sa(const WCHAR *dir, LPSECURITY_ATTRIBUTES sa)
 {
    WCHAR tmp[MAX_PATH];
    size_t len = wcslen(dir);
@@ -104,11 +127,11 @@ win_mkdir_recursive(const WCHAR *dir)
    for (size_t i = 3; i < len; ++i) {
       if (tmp[i] == L'\\') {
          tmp[i] = L'\0';
-         CreateDirectoryW(tmp, NULL);
+         CreateDirectoryW(tmp, sa);
          tmp[i] = L'\\';
       }
    }
-   if (CreateDirectoryW(tmp, NULL))
+   if (CreateDirectoryW(tmp, sa))
       return true;
    DWORD err = GetLastError();
    if (err == ERROR_ALREADY_EXISTS) {
@@ -119,9 +142,27 @@ win_mkdir_recursive(const WCHAR *dir)
 }
 
 static bool
-win_dir_writable(const WCHAR *dir)
+win_mkdir_recursive(const WCHAR *dir)
 {
-   if (!win_mkdir_recursive(dir))
+   return win_mkdir_recursive_sa(dir, NULL);
+}
+
+static bool
+win_dir_writable_ex(const WCHAR *dir, bool shared_appcontainer)
+{
+   PSECURITY_DESCRIPTOR sd = shared_appcontainer ? win_create_shared_dir_sd() : NULL;
+   SECURITY_ATTRIBUTES sa;
+   LPSECURITY_ATTRIBUTES psa = NULL;
+   if (sd) {
+      sa.nLength = sizeof(sa);
+      sa.lpSecurityDescriptor = sd;
+      sa.bInheritHandle = FALSE;
+      psa = &sa;
+   }
+   bool created = win_mkdir_recursive_sa(dir, psa);
+   if (sd)
+      LocalFree(sd);
+   if (!created)
       return false;
    WCHAR probe[MAX_PATH];
    int n = _snwprintf(probe, MAX_PATH, L"%ls\\.probe_%lu_%lu",
@@ -135,6 +176,12 @@ win_dir_writable(const WCHAR *dir)
       return false;
    CloseHandle(h);
    return true;
+}
+
+static bool
+win_dir_writable(const WCHAR *dir)
+{
+   return win_dir_writable_ex(dir, false);
 }
 
 static bool
@@ -158,7 +205,10 @@ win_pick_cache_dir(WCHAR out[MAX_PATH], const char *custom_name)
    }
 
    /* Prefer %LOCALAPPDATA% for normal user apps; fall back to
-    * C:\ProgramData\AuroraSilicon\ShaderCache for system/DWM-1 accounts. */
+    * C:\ProgramData\AuroraSilicon\<leaf> for system/DWM and AppContainer apps
+    * (with ALL APPLICATION PACKAGES ACL so UWP/WinUI 3 share the cache), and
+    * finally to GetTempPathW() which Windows automatically redirects to
+    * Packages\<PFN>\AC\Temp inside AppContainers. */
    n = GetEnvironmentVariableW(L"LOCALAPPDATA", env_dir, MAX_PATH);
    if (n > 0 && n < MAX_PATH - 64) {
       WCHAR cand[MAX_PATH];
@@ -174,15 +224,28 @@ win_pick_cache_dir(WCHAR out[MAX_PATH], const char *custom_name)
    if (n > 0 && n < MAX_PATH - 80) {
       WCHAR cand[MAX_PATH];
       int wn = _snwprintf(cand, MAX_PATH, L"%ls\\AuroraSilicon\\%ls", progdata, leaf);
-      if (wn > 0 && wn < MAX_PATH - 80 && win_dir_writable(cand)) {
+      if (wn > 0 && wn < MAX_PATH - 80 && win_dir_writable_ex(cand, true)) {
          wcscpy(out, cand);
          return true;
       }
    }
 
-   if (win_dir_writable(L"C:\\ProgramData\\AuroraSilicon\\ShaderCache")) {
+   if (win_dir_writable_ex(L"C:\\ProgramData\\AuroraSilicon\\ShaderCache", true)) {
       wcscpy(out, L"C:\\ProgramData\\AuroraSilicon\\ShaderCache");
       return true;
+   }
+
+   WCHAR temp_dir[MAX_PATH];
+   n = GetTempPathW(MAX_PATH, temp_dir);
+   if (n > 0 && n < MAX_PATH - 80) {
+      while (n > 0 && (temp_dir[n - 1] == L'\\' || temp_dir[n - 1] == L'/'))
+         temp_dir[--n] = L'\0';
+      WCHAR cand[MAX_PATH];
+      int wn = _snwprintf(cand, MAX_PATH, L"%ls\\%ls", temp_dir, leaf);
+      if (wn > 0 && wn < MAX_PATH - 80 && win_dir_writable(cand)) {
+         wcscpy(out, cand);
+         return true;
+      }
    }
    return false;
 }

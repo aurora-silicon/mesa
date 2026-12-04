@@ -2258,17 +2258,25 @@ agx_invalidate_resource(struct pipe_context *pctx,
                         struct pipe_resource *resource)
 {
    struct agx_context *ctx = agx_context(pctx);
-   struct agx_batch *batch = agx_get_batch(ctx);
+   unsigned idx;
 
-   /* Handle the glInvalidateFramebuffer case */
-   if (batch->key.zsbuf.texture == resource)
-      batch->resolve &= ~PIPE_CLEAR_DEPTHSTENCIL;
+   /* Drop pending EOT stores on every active batch targeting `resource`
+    * without opening a spurious empty batch for the currently bound FB. */
+   BITSET_FOREACH_SET(idx, ctx->batches.active, AGX_MAX_BATCHES) {
+      struct agx_batch *batch = &ctx->batches.slots[idx];
 
-   for (unsigned i = 0; i < batch->key.nr_cbufs; ++i) {
-      const struct pipe_surface *surf = &batch->key.cbufs[i];
+      if (agx_batch_is_compute(batch))
+         continue;
 
-      if (surf->texture == resource)
-         batch->resolve &= ~(PIPE_CLEAR_COLOR0 << i);
+      if (batch->key.zsbuf.texture == resource)
+         batch->resolve &= ~PIPE_CLEAR_DEPTHSTENCIL;
+
+      for (unsigned i = 0; i < batch->key.nr_cbufs; ++i) {
+         const struct pipe_surface *surf = &batch->key.cbufs[i];
+
+         if (surf->texture == resource)
+            batch->resolve &= ~(PIPE_CLEAR_COLOR0 << i);
+      }
    }
 }
 
@@ -3468,5 +3476,49 @@ agx_context_sync_all(struct pipe_context *pctx)
    if (!pctx)
       return;
    agx_sync_all(agx_context(pctx), "d3d11 resource destroy");
+}
+
+void
+agx_context_sync_resource(struct pipe_context *pctx,
+                          struct pipe_resource *prsrc)
+{
+   if (!pctx || !prsrc)
+      return;
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_resource *rsrc = agx_resource(prsrc);
+
+   /* Reap already-retired batches non-blockingly first so swapchain/DComp
+    * surface destruction during window resize never stalls on completed work. */
+   while (agx_cleanup_batches(ctx) >= 0) {}
+
+   /* Only sync batches that actually reference this resource's BO. */
+   if (rsrc->bo && agx_any_batch_uses_resource(ctx, rsrc)) {
+      agx_sync_writer(ctx, rsrc, "d3d11 resource destroy");
+      agx_sync_readers(ctx, rsrc, "d3d11 resource destroy");
+   }
+   if (rsrc->separate_stencil && rsrc->separate_stencil->bo &&
+       agx_any_batch_uses_resource(ctx, rsrc->separate_stencil)) {
+      agx_sync_writer(ctx, rsrc->separate_stencil, "d3d11 resource destroy");
+      agx_sync_readers(ctx, rsrc->separate_stencil, "d3d11 resource destroy");
+   }
+
+   /* Also drop any active batch whose framebuffer key still holds a reference
+    * to prsrc (for example an empty batch opened before unbinding). */
+   unsigned idx;
+   BITSET_FOREACH_SET(idx, ctx->batches.active, AGX_MAX_BATCHES) {
+      struct agx_batch *batch = &ctx->batches.slots[idx];
+      bool matches = (batch->key.zsbuf.texture == prsrc) ||
+                     (batch->key.resolve == prsrc);
+      for (unsigned i = 0; !matches && i < batch->key.nr_cbufs; ++i) {
+         if (batch->key.cbufs[i].texture == prsrc)
+            matches = true;
+      }
+      if (!matches)
+         continue;
+      if (!batch->initialized && !batch->clear && !batch->cdm.bo)
+         agx_batch_reset(ctx, batch);
+      else
+         agx_sync_batch_for_reason(ctx, batch, "d3d11 resource destroy fb");
+   }
 }
 #endif
