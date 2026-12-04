@@ -163,6 +163,34 @@ instr_can_cse(const agx_instr *I)
           agx_opcodes_info[I->op].can_reorder;
 }
 
+/* Only duplicate cheap, pure producers for occupancy. In particular, keep
+ * sharing texture reads, special functions and other long-latency operations.
+ */
+static bool
+instr_is_cheap(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_MOV:
+   case AGX_OPCODE_MOV_IMM:
+   case AGX_OPCODE_IADD:
+   case AGX_OPCODE_IMAD:
+   case AGX_OPCODE_BITOP:
+   case AGX_OPCODE_BFI:
+   case AGX_OPCODE_EXTR:
+   case AGX_OPCODE_COLLECT:
+   case AGX_OPCODE_SPLIT:
+   case AGX_OPCODE_FADD:
+   case AGX_OPCODE_FMUL:
+   case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_HADD:
+   case AGX_OPCODE_HMUL:
+   case AGX_OPCODE_HFMA:
+      return true;
+   default:
+      return false;
+   }
+}
+
 enum cse_mode {
    /* Merge every repeated expression of a block */
    CSE_ALL,
@@ -225,9 +253,13 @@ cse_block_pressure(agx_context *ctx, agx_block *block, unsigned position,
 }
 
 static void
-agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode)
+agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned occupancy_cap)
 {
-   const bool require_overlap = mode != CSE_ALL;
+   const bool track_liveness = mode != CSE_ALL || occupancy_cap;
+   const bool track_pressure = mode == CSE_BOUNDED || occupancy_cap;
+   const unsigned reserved =
+      occupancy_cap ? ALIGN_POT(agx_reserved_registers(ctx), 2) : 0;
+   const unsigned occupancy_limit = occupancy_cap - MIN2(reserved, occupancy_cap);
    struct set *instr_set = _mesa_set_create(NULL, hash_instr, instrs_equal);
    agx_index *replacement = calloc(ctx->alloc, sizeof(*replacement));
    unsigned replacement_start = ctx->alloc;
@@ -235,7 +267,7 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode)
    unsigned *last = NULL;
    unsigned last_start = ctx->alloc;
    unsigned last_end = 0;
-   if (require_overlap) {
+   if (track_liveness) {
       last = calloc(ctx->alloc, sizeof(*last));
       agx_compute_liveness(ctx);
       agx_foreach_instr_global(ctx, I) {
@@ -250,7 +282,7 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode)
    BITSET_DECLARE(stack_live, 4096);
    BITSET_WORD *live = NULL;
    unsigned peak = 0;
-   if (mode == CSE_BOUNDED) {
+   if (track_pressure) {
       sizes = calloc(ctx->alloc, sizeof(*sizes));
       live = ctx->alloc <= 4096 ? stack_live : BITSET_CALLOC(ctx->alloc);
       block_offsets = malloc((ctx->num_blocks + 1) * sizeof(*block_offsets));
@@ -292,11 +324,11 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode)
       replacement_end = 0;
       _mesa_set_clear(instr_set, NULL);
       unsigned *pressure =
-         mode == CSE_BOUNDED ? all_pressure + block_offsets[block_idx] : NULL;
+         track_pressure ? all_pressure + block_offsets[block_idx] : NULL;
       block_idx++;
 
       bool has_live_out = false;
-      if (require_overlap) {
+      if (track_liveness) {
          if (last_start < last_end) {
             memset(last + last_start, 0,
                    sizeof(*last) * (last_end - last_start));
@@ -306,6 +338,17 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode)
          unsigned position = 0;
          agx_foreach_instr_in_block(block, I) {
             ++position;
+            if (occupancy_cap) {
+               /* A dead destination is still defined here. In particular,
+                * don't start a multi-result merge's extension before this.
+                */
+               agx_foreach_ssa_dest(I, d) {
+                  const unsigned v = I->dest[d].value;
+                  last[v] = position;
+                  last_start = MIN2(last_start, v);
+                  last_end = MAX2(last_end, v + 1);
+               }
+            }
             if (I->op != AGX_OPCODE_PHI) {
                agx_foreach_ssa_src(I, s) {
                   const unsigned v = I->src[s].value;
@@ -339,22 +382,47 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode)
             _mesa_set_search_or_add(instr_set, instr, &found);
          if (found) {
             agx_instr *match = (agx_instr *)entry->key;
-            if (require_overlap) {
+            if (track_liveness) {
+               const bool cheap = occupancy_cap && instr_is_cheap(instr);
+               const bool local_only = mode != CSE_ALL || cheap;
+               const unsigned first_use = position + (occupancy_cap != 0);
                bool safe = true;
+               unsigned first_extension = position;
                agx_foreach_ssa_dest(instr, d) {
                   const unsigned a = match->dest[d].value;
                   const unsigned b = instr->dest[d].value;
-                  if (has_live_out)
+                  if (local_only && has_live_out)
                      safe &= !u_sparse_bitset_test(&block->live_out, b);
 
                   /* Without overlap, the earlier result becomes live from its
                    * last use up to here as well. */
-                  if (last[b] >= position && last[a] < position) {
+                  if (last[b] >= first_use && last[a] < position) {
+                     first_extension = MIN2(first_extension, last[a] + 1);
+                     safe &= track_pressure;
                      for (unsigned p = last[a] + 1;
-                          safe && mode == CSE_BOUNDED && p < position; ++p)
+                          safe && !occupancy_cap && p < position; ++p)
                         safe = pressure[p] + sizes[a] <= peak;
+                  }
+               }
+               if (safe && occupancy_cap && (mode == CSE_BOUNDED || cheap)) {
+                  unsigned limit = mode == CSE_BOUNDED ? peak : UINT_MAX;
+                  if (cheap)
+                     limit = MIN2(limit, occupancy_limit);
 
-                     safe &= mode == CSE_BOUNDED;
+                  /* The duplicate already contributes its destinations at
+                   * and after its definition. Only the newly live halves in
+                   * the gap are charged, including simultaneous extensions
+                   * of multiple destinations.
+                   */
+                  for (unsigned p = first_extension; safe && p < position; ++p) {
+                     unsigned extra = 0;
+                     agx_foreach_ssa_dest(instr, d) {
+                        const unsigned a = match->dest[d].value;
+                        const unsigned b = instr->dest[d].value;
+                        if (last[b] >= first_use && last[a] < p)
+                           extra += sizes[a];
+                     }
+                     safe = pressure[p] + extra <= limit;
                   }
                }
                if (!safe) {
@@ -366,11 +434,19 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode)
                agx_foreach_ssa_dest(instr, d) {
                   const unsigned a = match->dest[d].value;
                   const unsigned b = instr->dest[d].value;
-                  if (mode == CSE_BOUNDED && last[b] >= position) {
-                     for (unsigned p = last[a] + 1; p < position; ++p)
+                  if (track_pressure && last[b] >= first_use) {
+                     /* Unrestricted early CSE can replace local uses of a
+                      * live-out value while retaining its original definition
+                      * for other blocks. Charge both ranges in that case. */
+                     unsigned end = position;
+                     if (!local_only && has_live_out &&
+                         u_sparse_bitset_test(&block->live_out, b))
+                        end = last[b] + 1;
+                     for (unsigned p = last[a] + 1; p < end; ++p)
                         pressure[p] += sizes[a];
                   }
-                  if (last[b] > last[a]) {
+                  if (last[b] > last[a] &&
+                      (!occupancy_cap || last[b] >= first_use)) {
                      last[a] = last[b];
                      last_start = MIN2(last_start, a);
                      last_end = MAX2(last_end, a + 1);
@@ -401,7 +477,7 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode)
 void
 agx_opt_cse(agx_context *ctx)
 {
-   agx_opt_cse_impl(ctx, CSE_ALL);
+   agx_opt_cse_impl(ctx, CSE_ALL, 0);
 }
 
 /* Like agx_opt_cse_pressure, but a merge may also extend the earlier result's
@@ -410,13 +486,23 @@ agx_opt_cse(agx_context *ctx)
 void
 agx_opt_cse_bounded(agx_context *ctx)
 {
-   agx_opt_cse_impl(ctx, CSE_BOUNDED);
+   agx_opt_cse_impl(ctx, CSE_BOUNDED, 0);
+}
+
+/* The early pass bounds cheap producers against the tier under test. The
+ * late pass also keeps its ordinary shader-wide peak limit.
+ */
+void
+agx_opt_cse_for_occupancy(agx_context *ctx, unsigned cap, bool bounded)
+{
+   assert(cap > 0);
+   agx_opt_cse_impl(ctx, bounded ? CSE_BOUNDED : CSE_ALL, cap);
 }
 
 void
 agx_opt_cse_pressure(agx_context *ctx)
 {
-   agx_opt_cse_impl(ctx, CSE_OVERLAP);
+   agx_opt_cse_impl(ctx, CSE_OVERLAP, 0);
 }
 
 /*

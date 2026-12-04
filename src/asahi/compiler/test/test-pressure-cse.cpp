@@ -362,6 +362,156 @@ TEST(PressureCSE, BoundedMultiBlockPressureReuse)
    ralloc_free(mem);
 }
 
+TEST(PressureCSE, OccupancyKeepsCheapDuplicatesAcrossMemoryPressure)
+{
+   for (bool bounded : {false, true}) {
+      for (bool high_pressure : {false, true}) {
+         for (bool cheap : {false, true}) {
+            SCOPED_TRACE(bounded);
+            SCOPED_TRACE(high_pressure);
+            SCOPED_TRACE(cheap);
+            void *mem = ralloc_context(NULL);
+            agx_builder *b = agx_test_builder(mem);
+            const auto op = cheap ? AGX_OPCODE_IADD : AGX_OPCODE_RCP;
+            const auto input = agx_uniform(8, AGX_SIZE_32);
+            auto value = [&]() {
+               return cheap ? agx_iadd(b, input, agx_immediate(7), 0)
+                            : agx_rcp(b, input);
+            };
+            agx_instr *first = agx_unit_test(b, value());
+
+            /* The first thirteen loads reach the 104-half occupancy step.
+             * A later independent peak gives ordinary bounded CSE headroom
+             * to extend the result across those loads.
+             */
+            auto load_group = [&](unsigned nr_loads) {
+               std::vector<agx_index> loads;
+               for (unsigned i = 0; i < nr_loads; ++i) {
+                  auto v = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+                  agx_device_load_to(b, v, agx_uniform(0, AGX_SIZE_64),
+                                     agx_immediate(4 * i), AGX_FORMAT_I32,
+                                     0xf, 0, false);
+                  loads.push_back(v);
+               }
+               for (agx_index v : loads)
+                  agx_unit_test(b, v);
+            };
+            load_group(high_pressure ? 13 : 2);
+            agx_instr *second = agx_unit_test(b, value());
+            if (bounded)
+               load_group(14);
+
+            const auto old_first = first->src[0], old_second = second->src[0];
+            agx_opt_cse_for_occupancy(b->shader, 104, bounded);
+            agx_dce(b->shader, true);
+            unsigned count = 0;
+            agx_foreach_instr_global(b->shader, I) {
+               if (I->op != op)
+                  continue;
+               ++count;
+               EXPECT_TRUE(agx_is_equiv(I->src[0], input));
+               if (cheap) {
+                  EXPECT_TRUE(agx_is_equiv(I->src[1], agx_immediate(7)));
+               }
+            }
+            const bool keep_both = high_pressure && cheap;
+            EXPECT_EQ(count, keep_both ? 2u : 1u);
+            EXPECT_TRUE(agx_is_equiv(first->src[0], old_first));
+            EXPECT_TRUE(agx_is_equiv(second->src[0],
+                                    keep_both ? old_second : old_first));
+            ralloc_free(mem);
+         }
+      }
+   }
+}
+
+TEST(PressureCSE, OccupancyShortensLiveRangeWithoutSpilling)
+{
+   for (bool trim : {false, true}) {
+      SCOPED_TRACE(trim);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      key.has_scratch = true;
+      struct agx_shader_info out = {};
+      b->shader->key = &key;
+      b->shader->out = &out;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+      agx_unit_test(b, agx_mov(b, agx_uniform(8, AGX_SIZE_32)));
+      agx_index loads[13];
+      for (unsigned i = 0; i < ARRAY_SIZE(loads); ++i) {
+         loads[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_device_load_to(b, loads[i], agx_uniform(0, AGX_SIZE_64),
+                            agx_immediate(i * 4), AGX_FORMAT_I32, 0xf, 0, false);
+      }
+      for (agx_index v : loads)
+         agx_unit_test(b, v);
+      agx_unit_test(b, agx_mov(b, agx_uniform(8, AGX_SIZE_32)));
+      agx_stop(b);
+
+      const auto expected = observe_uniforms(b->shader);
+      if (trim)
+         agx_opt_cse_for_occupancy(b->shader, 104, false);
+      else
+         agx_opt_cse(b->shader);
+      agx_dce(b->shader, true);
+      EXPECT_EQ(observe_uniforms(b->shader), expected);
+      EXPECT_EQ(count_uniform_copies(b->shader, 8), trim ? 2u : 1u);
+      EXPECT_EQ(peak_pressure(b->shader), trim ? 104u : 106u);
+
+      agx_ra(b->shader);
+      EXPECT_FALSE(b->shader->ra_failed);
+      EXPECT_EQ(b->shader->scratch_size_B, 0u);
+      agx_foreach_instr_global(b->shader, I) {
+         EXPECT_NE(I->op, AGX_OPCODE_STACK_STORE);
+         EXPECT_NE(I->op, AGX_OPCODE_STACK_LOAD);
+      }
+      const unsigned gprs = b->shader->max_reg + 1;
+      EXPECT_EQ(agx_occupancy_for_register_count(gprs).max_threads,
+                trim ? 1024u : 896u);
+      ralloc_free(mem);
+   }
+}
+
+TEST(PressureCSE, OccupancyChargesAllExtendedSplitDestinations)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   auto input = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_device_load_to(b, input, agx_uniform(0, AGX_SIZE_64),
+                      agx_immediate(0), AGX_FORMAT_I32, 0x3, 0, false);
+   auto split = [&]() {
+      agx_instr *I = agx_split(b, 2, input);
+      I->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+      I->dest[1] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_unit_test(b, I->dest[0]);
+      return agx_unit_test(b, I->dest[1]);
+   };
+   agx_instr *first = split();
+
+   /* The input and these values fill 102 halves. One extended destination
+    * fits under 104 halves, but extending both reaches 106. */
+   agx_index held[49];
+   for (unsigned i = 0; i < ARRAY_SIZE(held); ++i) {
+      held[i] = agx_mov(b, agx_uniform(8 + 2 * i, AGX_SIZE_32));
+   }
+   for (agx_index v : held)
+      agx_unit_test(b, v);
+   agx_instr *second = split();
+   ASSERT_EQ(peak_pressure(b->shader), 102u);
+
+   agx_opt_cse_for_occupancy(b->shader, 104, false);
+   agx_dce(b->shader, true);
+   EXPECT_FALSE(agx_is_equiv(first->src[0], second->src[0]));
+   EXPECT_EQ(peak_pressure(b->shader), 102u);
+   ralloc_free(mem);
+}
+
 /* Note: the incremental-vs-reference delta cross-check inside
  * agx_pressure_schedule() is compiled under #ifndef NDEBUG, so this test
  * verifies exact delta equivalence in assert builds and non-regressing peak

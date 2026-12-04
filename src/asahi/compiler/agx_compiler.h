@@ -1416,6 +1416,7 @@ unsigned agx_licm_demand_bound(agx_context *ctx, unsigned demand,
                                unsigned max_possible_regs);
 bool agx_opt_sink_immediates(agx_context *ctx);
 void agx_opt_cse_bounded(agx_context *ctx);
+void agx_opt_cse_for_occupancy(agx_context *ctx, unsigned cap, bool bounded);
 bool agx_can_rematerialize_uniform(const agx_context *ctx, const agx_instr *I);
 bool agx_has_uniform_store(const agx_context *ctx);
 void agx_opt_compact_constants(agx_context *ctx);

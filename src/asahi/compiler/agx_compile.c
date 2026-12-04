@@ -17457,13 +17457,15 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct agx_shader_info *out, unsigned *offset_out,
                          unsigned ra_budget_cut, unsigned sampled_cap_level,
                          bool opt_select_shifted_half,
-                         bool *did_select_shifted_half)
+                         bool *did_select_shifted_half,
+                         unsigned occupancy_cse_cap)
 {
    if (did_select_shifted_half)
       *did_select_shifted_half = false;
    const unsigned initial_binary_size = binary->size;
    const struct agx_shader_info initial_out = *out;
-   if (agx_isa_is_agx3(key->dev.encoding) &&
+   /* The occupancy trial uses the baseline's lowered fragment outputs. */
+   if (!occupancy_cse_cap && agx_isa_is_agx3(key->dev.encoding) &&
        !impl->function->is_preamble && !ra_budget_cut)
       NIR_PASS(_, nir, agx_nir_fragment_output_temporaries);
 
@@ -17561,7 +17563,10 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       /* CSE before eliminating dead destinations so that subdivision is
        * optimized properly.
        */
-      AGX_PASS(ctx, agx_opt_cse);
+      if (occupancy_cse_cap)
+         AGX_PASS(ctx, agx_opt_cse_for_occupancy, occupancy_cse_cap, false);
+      else
+         AGX_PASS(ctx, agx_opt_cse);
       AGX_PASS(ctx, agx_opt_agx3_normflt_byte_pairs);
 
       /* After DCE, use counts are right so we can run the optimizer. */
@@ -17735,7 +17740,10 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
             key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
            !ctx->is_preamble && ctx->stage != MESA_SHADER_VERTEX) ||
           m5_bounded_cse) {
-         AGX_PASS(ctx, agx_opt_cse_bounded);
+         if (occupancy_cse_cap)
+            AGX_PASS(ctx, agx_opt_cse_for_occupancy, occupancy_cse_cap, true);
+         else
+            AGX_PASS(ctx, agx_opt_cse_bounded);
       } else {
          AGX_PASS(ctx, agx_opt_cse);
       }
@@ -17872,7 +17880,16 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
 
    /* Record provenance before RA can create stack instructions. */
    const bool imports_only_before_ra = agx3_cprog_spill_provenance(ctx);
+   const unsigned scratch_before_ra = ctx->scratch_size_B;
    agx_ra(ctx);
+
+   /* The occupancy retry can only win without RA recovery or new spills. */
+   if (occupancy_cse_cap &&
+       (ctx->ra_failed || ctx->scratch_size_B > scratch_before_ra ||
+        ctx->max_reg >= occupancy_cse_cap)) {
+      ralloc_free(ctx);
+      return false;
+   }
 
    /* A failed allocation is refused and retried below; its AIR is not a
     * program to validate (agx_validate exits on it). */
@@ -17893,7 +17910,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
          return agx_compile_function_nir(
             nir, impl, key, binary, out, offset_out, 0,
             next_level, opt_select_shifted_half,
-            did_select_shifted_half);
+            did_select_shifted_half, 0);
       }
 
       /* Spilling only targets total demand; pinned values can still leave the
@@ -17910,7 +17927,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
             nir, impl, key, binary, out, offset_out,
             ra_budget_cut ? ra_budget_cut * 2 : 16,
             sampled_cap_level, opt_select_shifted_half,
-            did_select_shifted_half);
+            did_select_shifted_half, 0);
       }
       agx_set_refusal(ctx, "register allocation found no legal placement",
                       __LINE__);
@@ -17922,7 +17939,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
     * resident threads. If it caused a spill storm (too large a spill frame,
     * too many scalar spills/fills, or loop-weighted spill traffic outpacing
     * texture reads), retry at the next looser cap, then the whole file. */
-   if (ctx->sampled_cap_applied && agx_sampled_cap_spills_excessive(ctx)) {
+   if (!occupancy_cse_cap && ctx->sampled_cap_applied && agx_sampled_cap_spills_excessive(ctx)) {
       assert(sampled_cap_level < AGX_SAMPLED_CAP_OFF && !ra_budget_cut);
       const unsigned next_level = ctx->sampled_cap_applied_level + 1;
       ralloc_free(ctx);
@@ -17931,7 +17948,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       return agx_compile_function_nir(
          nir, impl, key, binary, out, offset_out, 0,
          next_level, opt_select_shifted_half,
-         did_select_shifted_half);
+         did_select_shifted_half, 0);
    }
 
    /* Apple's G17P compiler publishes a 16-byte scratch footprint for compute,
@@ -18021,7 +18038,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                                   : AGX3_G17P_MAX_SPILL_B;
 
       if (frame_B > limit_B) {
-         if (ctx->sampled_cap_applied) {
+         if (!occupancy_cse_cap && ctx->sampled_cap_applied) {
             assert(sampled_cap_level < AGX_SAMPLED_CAP_OFF && !ra_budget_cut);
             const unsigned next_level = ctx->sampled_cap_applied_level + 1;
             ralloc_free(ctx);
@@ -18030,7 +18047,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
             return agx_compile_function_nir(
                nir, impl, key, binary, out, offset_out, 0,
                next_level, opt_select_shifted_half,
-               did_select_shifted_half);
+               did_select_shifted_half, 0);
          }
          agx_set_refusal(ctx, "AGX3 scratch frame exceeds target limit",
                          __LINE__);
@@ -22790,7 +22807,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       bool folded_shifted_half = false;
       bool compiled = agx_compile_function_nir(nir, impl, key, &binary,
                                                &out->info, &offset, 0, false, opt_select_shifted_half,
-                                               &folded_shifted_half);
+                                               &folded_shifted_half, 0);
 
       /* Outside AGX3B the shifted-half fold commits without a speculative pack
        * check. If a packer refuses the folded function, retry without the fold
@@ -22804,7 +22821,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          binary.size = saved_size;
          compiled = agx_compile_function_nir(nir, impl, key, &binary,
                                              &out->info, &offset, 0, false,
-                                             false, NULL);
+                                             false, NULL, 0);
       }
 
 
