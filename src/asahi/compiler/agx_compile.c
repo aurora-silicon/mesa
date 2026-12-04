@@ -6400,8 +6400,7 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
          I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1;
       bool all_scalar_regs =
          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !g18g &&
-           mesa_shader_stage_is_compute(ctx->stage))) &&
+          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !g18g)) &&
          f32_scalar_dest;
       bool agx3b_uniform_half_gpr =
          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
@@ -6463,16 +6462,13 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
          (all_scalar_regs && !src_modifier) || agx3b_uniform_half_gpr ||
          agx3b_two_imm_half_gpr;
       /* An AGX3C FFMA reads a half register in its own typed operand slot and
-       * widens it exactly, for either destination size. Keep a half value
-       * that several FFMAs read in its half register: its widened copy would
-       * occupy a full register for all of them. For non-compute stages, a
-       * value one FFMA reads stays widened, while AGX3C compute keeps
-       * unmodified all-scalar-register F32 FFMA half GPR sources native
-       * (matching AGX3B and avoiding redundant f16->f32 widening moves on
-       * normflt.f16 + hmul + ffma byte-unpack and dense f16-source loops). A
-       * modifier on a 32-bit register or uniform operand still takes the
-       * all-F32 form: kept halves would make it a mixed FFMA, whose modifiers
-       * cost a move and a bitop each below.
+       * widens it exactly, for either destination size. Keep unmodified
+       * all-scalar-register F32 FFMA half GPR sources native across all shader
+       * stages (matching AGX3B), and keep a half value that several FFMAs read
+       * in its half register so its widened copy does not occupy a full
+       * register for all of them. A modifier on a 32-bit register or uniform
+       * operand still takes the all-F32 form: kept halves would make it a
+       * mixed FFMA, whose modifiers cost a move and a bitop each below.
        */
       const bool agx3c_native_half_gpr = ffma_reads && !full_modifier;
       agx_foreach_src(I, s) {
@@ -6485,7 +6481,7 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
              agx_channels(I->dest[0]) == 1 && has_full_gpr &&
              half_uniforms == 1 && I->src[s].type == AGX_INDEX_UNIFORM)
             continue;
-         /* AGX3B and AGX3C (non-emit_agx3d) compute encode unmodified
+         /* AGX3B and AGX3C (non-emit_agx3d) encode unmodified
           * all-scalar-register F32 FFMA with per-operand width bits directly
           * (agx3_falu_fma_mod_runtime), avoiding redundant f16->f32 widening
           * moves. */
