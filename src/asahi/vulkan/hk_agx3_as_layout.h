@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include "hk_agx3_as_format.h"
 #include "libagx/m5_as_metadata.h"
+#include "bvh/hk_build_interface.h"
 
 static inline bool
 m5_plan_can_fuse(const struct hk_agx3_plan_args *args)

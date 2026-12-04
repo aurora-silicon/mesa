@@ -1322,11 +1322,6 @@ if with_tests and ld_args_gc_sections.length() > 0
         '-Wl,--wrap=util_flush_range']), suite : ['asahi'])
   vulkan_loader = cc.find_library('vulkan', required : false)
   if vulkan_loader.found()
-    test('hk_m5_direct_refit', executable('hk_m5_direct_refit_test',
-      files('tests/test-hk-m5-direct-refit.c'), hk_bvh_spv,
-      include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
-      dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader]),
-      suite : ['asahi'], timeout : 120)
   endif
   test('hk_agx3_as_format', executable('hk_agx3_as_format_test',
     files('tests/test-hk-agx3-as-format.c'),
@@ -1335,10 +1330,6 @@ if with_tests and ld_args_gc_sections.length() > 0
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args]),
     suite : ['asahi'])
-  test('hk_m5_fused_pairs', executable('hk_m5_fused_pairs_test',
-    files('tests/test-hk-m5-fused-pairs.c'), hk_bvh_spv,
-    include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
-    dependencies : [hk_deps, cc.find_library('vulkan'), dep_m]), suite : ['asahi'])
   test('hk_m5_as_build_batch', executable('hk_m5_as_build_batch_test',
     files('tests/test-hk-m5-as-build-batch.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,

@@ -1,4 +1,3 @@
-#include "asahi/compiler/agx_nir.h"
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
@@ -8,9 +7,10 @@
  */
 #include "hk_m5_rt.h"
 #include "hk_nir_m5_rt_packet.h"
-#include "compiler/spirv/spirv.h"
+#include "spirv/spirv.h"
 #include "hk_nir_ray_tracing.h"
 #include "asahi/compiler/agx_compile.h"
+#include "asahi/compiler/agx_nir.h"
 #include "asahi/compiler/agx_debug.h"
 #include "asahi/compiler/agx3_graphics_program.h"
 #include <string.h>
@@ -227,7 +227,7 @@ def_depends_on_owner_phi(nir_def *def, unsigned depth)
       nir_phi_instr *phi = nir_instr_as_phi(instr);
       bool has_zero = false, has_qid = false;
       nir_foreach_phi_src(src, phi) {
-         if (nir_src_num_components(src->src) == 1 && nir_src_is_const(src->src)) {
+         if (nir_src_is_const(src->src)) {
             uint64_t v = nir_src_as_uint(src->src);
             if (v == 0)
                has_zero = true;
@@ -1073,21 +1073,6 @@ check_hit_payload_no_loop_carry(const struct hk_m5_rt_hw_config *hw)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_undef_loop_carry");
-
-
-
-
-/* Verify hardware control-word lowering, !needs_candidates flag folding,
- * CullOpaque/NoOpaque FORCE_CALLBACK fallback without GEOMETRY_OPAQUE, and
- * keeping TerminateOnFirstHit out of hardware on AGX3C. */
-static bool
-check_hw_flags_case(const char *label, const struct hk_m5_rt_hw_config *hw,
-                    uint32_t const_flags, bool dynamic_gtav,
-                    bool empty_proceed, uint32_t expect_ctrl,
-                    bool expect_const_ctrl)
-{
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                  &agx_nir_options, "%s", label);
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
@@ -1156,6 +1141,26 @@ check_hw_flags_case(const char *label, const struct hk_m5_rt_hw_config *hw,
       ++hdr_phis;
    CHECK(hdr_phis <= 3);
 
+   ralloc_free(b.shader);
+   return true;
+}
+
+
+
+/* Verify hardware control-word lowering, !needs_candidates flag folding,
+ * CullOpaque/NoOpaque FORCE_CALLBACK fallback without GEOMETRY_OPAQUE, and
+ * keeping TerminateOnFirstHit out of hardware on AGX3C. */
+static bool
+check_hw_flags_case(const char *label, const struct hk_m5_rt_hw_config *hw,
+                    uint32_t const_flags, bool dynamic_gtav,
+                    bool empty_proceed, uint32_t expect_ctrl,
+                    bool expect_const_ctrl)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "%s", label);
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
 
    nir_def *as = nir_load_global_constant(&b, 1, 64,
                                           nir_imm_int64(&b, 0x100000000ull),
@@ -1300,7 +1305,6 @@ check_hw_flags_case(const char *label, const struct hk_m5_rt_hw_config *hw,
    return true;
 }
 
-
 static bool
 check_hw_flags(const struct hk_m5_rt_hw_config *hw)
 {
@@ -1344,6 +1348,10 @@ check_hw_flags(const struct hk_m5_rt_hw_config *hw)
                               common | HK_M5_RT_CTRL_FORCE_CALLBACK,
                               true);
 }
+
+
+/* Verify opt-in kernel-end SCS epilogue sweep (s3, s10, and B4 s6 level
+ * records) with traversal fences and AGX3C compilation. */
 
 
 /* Verify opt-in kernel-end SCS epilogue sweep (s3, s10, and B4 s6 level

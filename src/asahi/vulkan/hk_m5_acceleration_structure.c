@@ -461,16 +461,6 @@ static_assert(VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR == 1u,
               "agx3_m5_legacy_plan.comp tests build_flags bit 0 for allow_update");
 
 static bool
-m5_plan_can_fuse(const struct hk_agx3_plan_args *args)
-{
-   /* Normal build scratch reserves at most one internal node per leaf.
-    * Prebuilt IR can pass its own bounds. */
-   return args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES &&
-          args->leaf_bound <= args->node_bound &&
-          args->node_bound - args->leaf_bound <= HK_M5_PLAN_FUSED_MAX_INTERNALS;
-}
-
-static bool
 m5_tlas_can_fuse(const struct hk_m5_build_item *item)
 {
    return !item->save &&

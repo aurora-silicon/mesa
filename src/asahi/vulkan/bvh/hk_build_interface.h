@@ -695,3 +695,8 @@ hk_agx3_shared_edge(vec3 a[3], vec3 b[3])
 #endif
 
 #endif /* HK_BVH_BUILD_INTERFACE_H */
+
+/* When paired encoding is active, fuse planning is restricted to a smaller
+ * node bound because each pair needs two leaf slots. */
+#define HK_M5_PLAN_FUSED_PAIRS_MAX_NODES 1024u
+#define HK_M5_PLAN_FUSED_PAIRS_MAX_INTERNALS (HK_M5_PLAN_FUSED_PAIRS_MAX_NODES / 2u)
