@@ -17,8 +17,8 @@
  *   2..3   shear axis kx, 4..5 shear axis ky
  *   8..9   triangle facing cull: 1 back, 2 front
  *   10     commit opaque triangles
- *   11     first-hit stop (kept clear in hardware: TerminateOnFirstHit is
- *          evaluated in software so rejected non-opaque candidates continue)
+ *   11     first-hit stop (stops traversal on the first hardware-committed
+ *          opaque hit while continuing past Stage-B non-opaque callbacks)
  *   14     per-geometry opacity (set only when bits 0..1 are 0; must be clear
  *          when FORCE_CALLBACK is set so hardware does not bypass callbacks on
  *          VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR instances)
@@ -78,8 +78,9 @@ nir_def *hk_m5_rt_admit_tmax(nir_builder *b, nir_def *tmax);
 /* Control word encoding hardware opacity and facing-cull flags directly when
  * the ray allows hardware opaque commits, and switching to FORCE_CALLBACK
  * (with GEOMETRY_OPAQUE clear) when NoOpaque, CullOpaque,
- * or SkipTriangles requires full Stage-B evaluation. TerminateOnFirstHit is
- * never set in hardware. When known is non-NULL, statically proven flag bits
+ * or SkipTriangles requires full Stage-B evaluation. TerminateOnFirstHit sets
+ * HK_M5_RT_CTRL_FIRST_HIT whenever FORCE_CALLBACK is not active. When known is
+ * non-NULL, statically proven flag bits
  * fold out dynamic branches. */
 nir_def *hk_m5_rt_control(nir_builder *b, nir_def *flags, nir_def *cull_mask,
                           nir_def *direction,

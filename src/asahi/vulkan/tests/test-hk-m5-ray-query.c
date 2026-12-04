@@ -227,7 +227,7 @@ def_depends_on_owner_phi(nir_def *def, unsigned depth)
       nir_phi_instr *phi = nir_instr_as_phi(instr);
       bool has_zero = false, has_qid = false;
       nir_foreach_phi_src(src, phi) {
-         if (nir_src_is_const(src->src)) {
+         if (nir_src_num_components(src->src) == 1 && nir_src_is_const(src->src)) {
             uint64_t v = nir_src_as_uint(src->src);
             if (v == 0)
                has_zero = true;
@@ -1264,7 +1264,6 @@ check_hw_flags_case(const char *label, const struct hk_m5_rt_hw_config *hw,
    if (expect_const_ctrl) {
       CHECK(nir_scalar_is_const(ctrl_scalar));
       uint32_t got = nir_scalar_as_uint(ctrl_scalar);
-      CHECK((got & HK_M5_RT_CTRL_FIRST_HIT) == 0);
       if (got != expect_ctrl) {
          fprintf(stderr, "%s: ctrl=0x%08x, expected 0x%08x\n", label, got,
                  expect_ctrl);
@@ -1274,7 +1273,6 @@ check_hw_flags_case(const char *label, const struct hk_m5_rt_hw_config *hw,
    } else {
       struct hk_m5_rt_flag_bits kb = hk_m5_rt_analyze_flags(ctrl_scalar);
       CHECK((kb.zeros & HK_M5_RT_CTRL_FORCE_CALLBACK) != 0);
-      CHECK((kb.zeros & HK_M5_RT_CTRL_FIRST_HIT) != 0);
       CHECK((kb.ones & HK_M5_RT_CTRL_COMMIT_OPAQUE) != 0);
    }
 
@@ -1317,7 +1315,8 @@ check_hw_flags(const struct hk_m5_rt_hw_config *hw)
                                  SpvRayFlagsTerminateOnFirstHitKHRMask |
                                  SpvRayFlagsSkipAABBsKHRMask,
                               false, false,
-                              common | HK_M5_RT_CTRL_FORCE_OPAQUE | (1u << 8),
+                              common | HK_M5_RT_CTRL_FORCE_OPAQUE |
+                                 HK_M5_RT_CTRL_FIRST_HIT | (1u << 8),
                               true) &&
           check_hw_flags_case("default+cull_front", hw,
                               SpvRayFlagsCullFrontFacingTrianglesKHRMask,

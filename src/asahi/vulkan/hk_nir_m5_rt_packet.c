@@ -263,11 +263,15 @@ hk_m5_rt_control(nir_builder *b, nir_def *flags, nir_def *cull_mask,
                 nir_imm_int(b, 2u << HK_M5_RT_CTRL_CULL_SHIFT),
                 nir_imm_int(b, 0)));
 
-   /* Never set HK_M5_RT_CTRL_FIRST_HIT (bit 11): TerminateOnFirstHit must
-    * continue past non-opaque candidates rejected by the shader, so it stays
-    * in software / Stage-B checks. */
+   /* Hardware FIRST_HIT (bit 11) terminates on the first hardware-committed
+    * opaque triangle hit while continuing past Stage-B non-opaque callbacks.
+    * Enable it for TerminateOnFirstHit whenever FORCE_CALLBACK is not set. */
+   nir_def *term_first =
+      flag_test_known(b, flags, known, SpvRayFlagsTerminateOnFirstHitKHRMask);
+   nir_def *hw_first = nir_iand(b, term_first, nir_inot(b, need_callback));
    nir_def *w = nir_ior(b, opacity, cull);
    w = nir_ior_imm(b, w, HK_M5_RT_CTRL_COMMIT_OPAQUE);
+   w = nir_bcsel(b, hw_first, nir_ior_imm(b, w, HK_M5_RT_CTRL_FIRST_HIT), w);
    w = nir_ior(b, w, nir_ishl_imm(b, kx, HK_M5_RT_CTRL_KX_SHIFT));
    w = nir_ior(b, w, nir_ishl_imm(b, ky, HK_M5_RT_CTRL_KY_SHIFT));
    w = nir_ior(b, w, nir_ishl_imm(b, nir_iand_imm(b, cull_mask, 0xff),
@@ -337,8 +341,12 @@ m5_rt_control_with_axes(nir_builder *b, nir_def *flags, nir_def *cull_mask,
          nir_bcsel(b, nir_iand(b, cull_front, nir_inot(b, cull_back)),
                    nir_imm_int(b, 2u << HK_M5_RT_CTRL_CULL_SHIFT),
                    nir_imm_int(b, 0)));
+      nir_def *term_first =
+         flag_test_known(b, flags, known, SpvRayFlagsTerminateOnFirstHitKHRMask);
+      nir_def *hw_first = nir_iand(b, term_first, nir_inot(b, need_callback));
       w = nir_ior(b, opacity, cull);
       w = nir_ior_imm(b, w, HK_M5_RT_CTRL_COMMIT_OPAQUE);
+      w = nir_bcsel(b, hw_first, nir_ior_imm(b, w, HK_M5_RT_CTRL_FIRST_HIT), w);
    }
    w = nir_ior(b, w, nir_ishl_imm(b, kx, HK_M5_RT_CTRL_KX_SHIFT));
    w = nir_ior(b, w, nir_ishl_imm(b, ky, HK_M5_RT_CTRL_KY_SHIFT));

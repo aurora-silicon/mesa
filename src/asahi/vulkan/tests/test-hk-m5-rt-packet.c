@@ -110,12 +110,12 @@ main(void)
    EXPECT(fold(hk_m5_rt_control(&b, nir_imm_int(&b, opaque_first),
                                 nir_imm_int(&b, 0xff), v3(0, 0, 1), NULL)),
           HK_M5_RT_CTRL_FORCE_OPAQUE | HK_M5_RT_CTRL_COMMIT_OPAQUE |
-             (0u << 2) | (1u << 4) | (0xffu << 18));
-   /* Negative major component swaps shear axes; FIRST_HIT stays 0. */
+             HK_M5_RT_CTRL_FIRST_HIT | (0u << 2) | (1u << 4) | (0xffu << 18));
+   /* Negative major component swaps shear axes; FIRST_HIT is set when !need_callback. */
    EXPECT(fold(hk_m5_rt_control(&b, nir_imm_int(&b, opaque_first),
                                 nir_imm_int(&b, 0xff), v3(0, 0, -1), NULL)),
           HK_M5_RT_CTRL_FORCE_OPAQUE | HK_M5_RT_CTRL_COMMIT_OPAQUE |
-             (1u << 2) | (0u << 4) | (0xffu << 18));
+             HK_M5_RT_CTRL_FIRST_HIT | (1u << 2) | (0u << 4) | (0xffu << 18));
    /* Per-geometry opacity sets GEOMETRY_OPAQUE (bit 14); back/front culls map
     * to bits 8..9 (1 = back, 2 = front); dual cull clears bits 8..9. */
    EXPECT(fold(hk_m5_rt_control(&b,
@@ -164,7 +164,8 @@ main(void)
          exp |= 1u << HK_M5_RT_CTRL_CULL_SHIFT;
       else if (cb_front && !cb_back)
          exp |= 2u << HK_M5_RT_CTRL_CULL_SHIFT;
-      EXPECT(got & HK_M5_RT_CTRL_FIRST_HIT, 0);
+      if (!need_cb && (f & SpvRayFlagsTerminateOnFirstHitKHRMask))
+         exp |= HK_M5_RT_CTRL_FIRST_HIT;
       EXPECT(got, exp);
    }
 
