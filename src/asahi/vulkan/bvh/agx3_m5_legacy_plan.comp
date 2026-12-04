@@ -19,7 +19,25 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
+#ifdef HK_M5_PLAN_FUSED_TLAS_ENCODE
+#pragma use_vulkan_memory_model
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
 #include "hk_build_interface.h"
+
+#ifdef HK_M5_PLAN_FUSED_TLAS_ENCODE
+#include "agx3_m5_legacy_node.h"
+#include "agx3_m5_legacy_envelope.h"
+
+layout(buffer_reference, buffer_reference_align = 8, scalar) buffer fused_leaf_job
+{
+   nonprivate hk_agx3_leaf_job value;
+};
+#endif
 
 #ifdef HK_M5_PLAN_FUSED
 layout(local_size_x = HK_AGX3_PLAN_FUSED_GROUP_SIZE) in;
@@ -28,22 +46,31 @@ layout(local_size_x = 64) in;
 #endif
 layout(push_constant) uniform CONSTS
 {
+#ifdef HK_M5_PLAN_FUSED_TLAS_ENCODE
+   hk_m5_tlas_fused_args push;
+#else
    hk_agx3_plan_args args;
+#endif
 };
+#ifdef HK_M5_PLAN_FUSED_TLAS_ENCODE
+#define args push.plan
+#endif
 
 #ifdef HK_M5_PLAN_FUSED
-shared uint s_parent[HK_AGX3_PLAN_FUSED_MAX_NODES];
-shared uint s_leaf_count[HK_AGX3_PLAN_FUSED_MAX_NODES];
-shared uint s_job[HK_AGX3_PLAN_FUSED_MAX_NODES];
-shared uint16_t s_child0[HK_AGX3_PLAN_FUSED_MAX_NODES];
-shared uint16_t s_child1[HK_AGX3_PLAN_FUSED_MAX_NODES];
+/* Each internal node can have two children. Only internal nodes need the
+ * child tables, so topology and slots use 12 bytes per bounded node.
+ * During linking s_root_slot is the 32-bit atomic parent table. */
+shared uint16_t s_parent[HK_AGX3_PLAN_FUSED_MAX_NODES];
+shared uint16_t s_leaf_count[HK_AGX3_PLAN_FUSED_MAX_NODES];
+shared uint16_t s_job[HK_AGX3_PLAN_FUSED_MAX_NODES];
+shared uint16_t s_child0[HK_M5_PLAN_FUSED_MAX_INTERNALS];
+shared uint16_t s_child1[HK_M5_PLAN_FUSED_MAX_INTERNALS];
 shared uint s_root_slot[HK_AGX3_PLAN_FUSED_MAX_NODES];
 shared uint s_job_count;
 shared uint s_next_slot;
 shared uint s_depth;
 shared uint s_error;
-#define HK_M5_FUSED_NO_JOB 0xffffu
-#define HK_M5_FUSED_NO_CHILD uint16_t(0xffffu)
+#define HK_M5_FUSED_INVALID uint16_t(0xffffu)
 #endif
 
 uint internal_count;
@@ -593,14 +620,14 @@ count_leaves_fused(uint start)
          }
          ++count;
       } else {
-         uint c0 = uint(s_child0[index]);
-         uint c1 = uint(s_child1[index]);
-         if (c0 != uint(HK_M5_FUSED_NO_CHILD)) {
+         uint c0 = uint(s_child0[index - args.leaf_bound]);
+         uint c1 = uint(s_child1[index - args.leaf_bound]);
+         if (c0 != uint(HK_M5_FUSED_INVALID)) {
             if (sp == 9)
                return 9;
             stack[sp++] = c0;
          }
-         if (c1 != uint(HK_M5_FUSED_NO_CHILD)) {
+         if (c1 != uint(HK_M5_FUSED_INVALID)) {
             if (sp == 9)
                return 9;
             stack[sp++] = c1;
@@ -617,11 +644,9 @@ initialize_fused(uint tid)
 {
    uint bound = min(args.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES);
    for (uint id = tid; id < bound; id += HK_AGX3_PLAN_FUSED_GROUP_SIZE) {
-      s_parent[id] = 0xffffffffu;
-      s_leaf_count[id] = id < args.leaf_bound ? 1u : 0u;
-      s_job[id] = HK_M5_FUSED_NO_JOB;
-      s_child0[id] = HK_M5_FUSED_NO_CHILD;
-      s_child1[id] = HK_M5_FUSED_NO_CHILD;
+      s_parent[id] = HK_M5_FUSED_INVALID;
+      s_leaf_count[id] = uint16_t(id < args.leaf_bound ? 1u : 0u);
+      s_job[id] = HK_M5_FUSED_INVALID;
       s_root_slot[id] = 0xffffffffu;
    }
    if (tid == 0u) {
@@ -632,17 +657,26 @@ initialize_fused(uint tid)
       uint active_leaves = DEREF(args.header).active_leaf_count;
       if (active_leaves == 0u)
          err = HK_AGX3_PLAN_EMPTY;
+      uint min_slots = 5u;
+      uint64_t image_bound = uint64_t(args.slot_bound) * 64ul + 184ul;
+#ifdef HK_M5_PLAN_FUSED_TLAS_ENCODE
+      if (args.leaf_bound == 0u && active_leaves == 0u) {
+         min_slots = 3u;
+         image_bound = LIBAGX_M5_AS_EMPTY_IMAGE_BYTES + LIBAGX_M5_AS_METADATA_BYTES;
+      }
+#endif
       if (args.node_bound > HK_AGX3_PLAN_FUSED_MAX_NODES ||
           args.leaf_bound > args.node_bound || args.node_bound > 0xffffffffu / 64u ||
           (active_leaves != 0u &&
            (internal_count == 0u ||
-            internal_count > args.node_bound - args.leaf_bound)) ||
+            internal_count > args.node_bound - args.leaf_bound ||
+            internal_count > HK_M5_PLAN_FUSED_MAX_INTERNALS)) ||
           active_leaves > args.leaf_bound ||
           args.root_offset != args.leaf_bound * leaf_size() ||
           args.output_bvh == 0 || (args.output_bvh & 63ul) != 0 ||
           args.output_bvh >= (1ul << 48) ||
-          uint64_t(args.slot_bound) * 64ul + 184ul > (1ul << 48) - args.output_bvh ||
-          args.slot_bound < 5)
+          image_bound > (1ul << 48) - args.output_bvh ||
+          args.slot_bound < min_slots)
          err |= HK_AGX3_PLAN_INDEX;
       s_error = err;
    }
@@ -652,28 +686,28 @@ void
 link_fused(uint id)
 {
    uvec2 pair = children(id);
-   uint16_t resolved[2] = uint16_t[2](HK_M5_FUSED_NO_CHILD, HK_M5_FUSED_NO_CHILD);
+   uint16_t resolved[2] = uint16_t[2](HK_M5_FUSED_INVALID, HK_M5_FUSED_INVALID);
    for (uint c = 0; c < 2; ++c)
       if (pair[c] != VK_BVH_INVALID_NODE) {
          uint child = source_index(pair[c]);
          if (child == 0xffffffffu)
             return;
          resolved[c] = uint16_t(child);
-         uint old = atomicCompSwap(s_parent[child], 0xffffffffu, id);
+         uint old = atomicCompSwap(s_root_slot[child], 0xffffffffu, id);
          if (old != 0xffffffffu)
             fail(HK_AGX3_PLAN_SHAPE);
       }
-   s_child0[id] = resolved[0];
-   s_child1[id] = resolved[1];
+   s_child0[id - args.leaf_bound] = resolved[0];
+   s_child1[id - args.leaf_bound] = resolved[1];
 }
 
 void
 classify_fused(uint id)
 {
    uint root = root_index();
-   uint parent = s_parent[id];
-   uint lc = s_leaf_count[id];
-   if (id != root && parent == 0xffffffffu)
+   uint parent = uint(s_parent[id]);
+   uint lc = uint(s_leaf_count[id]);
+   if (id != root && parent == uint(HK_M5_FUSED_INVALID))
       return;
    if (id != root && lc <= 8u && s_leaf_count[parent] <= 8u)
       return;
@@ -683,7 +717,7 @@ classify_fused(uint id)
          fail(HK_AGX3_PLAN_CYCLE);
          return;
       }
-      cursor = s_parent[cursor];
+      cursor = uint(s_parent[cursor]);
       if (cursor >= args.node_bound) {
          fail(HK_AGX3_PLAN_INDEX);
          return;
@@ -697,7 +731,7 @@ classify_fused(uint id)
       fail(HK_AGX3_PLAN_ALLOCATION);
       return;
    }
-   s_job[id] = job;
+   s_job[id] = uint16_t(job);
    s_root_slot[job] = id == root ? 0u : 0xffffffffu;
    atomicMax(s_depth, (depth + 2u) / 3u + 1u);
 }
@@ -705,8 +739,8 @@ classify_fused(uint id)
 void
 emit_fused(uint id)
 {
-   uint my_job = s_job[id];
-   if (my_job == HK_M5_FUSED_NO_JOB)
+   uint my_job = uint(s_job[id]);
+   if (my_job == uint(HK_M5_FUSED_INVALID))
       return;
    bool leaf = s_leaf_count[id] <= 8u;
    uint stack[9], level[9], selected[8], sp = 1u, count = 0u, steps = 0u;
@@ -727,9 +761,9 @@ emit_fused(uint id)
          }
          selected[count++] = current;
       } else {
-         uint c1 = uint(s_child1[current]);
-         uint c0 = uint(s_child0[current]);
-         if (c1 != uint(HK_M5_FUSED_NO_CHILD)) {
+         uint c1 = uint(s_child1[current - args.leaf_bound]);
+         uint c0 = uint(s_child0[current - args.leaf_bound]);
+         if (c1 != uint(HK_M5_FUSED_INVALID)) {
             if (sp == 9u) {
                fail(HK_AGX3_PLAN_SHAPE);
                return;
@@ -737,7 +771,7 @@ emit_fused(uint id)
             stack[sp] = c1;
             level[sp++] = d + 1u;
          }
-         if (c0 != uint(HK_M5_FUSED_NO_CHILD)) {
+         if (c0 != uint(HK_M5_FUSED_INVALID)) {
             if (sp == 9u) {
                fail(HK_AGX3_PLAN_SHAPE);
                return;
@@ -761,7 +795,12 @@ emit_fused(uint id)
       fail(HK_AGX3_PLAN_ALLOCATION);
       return;
    }
+#ifdef HK_M5_PLAN_FUSED_TLAS_ENCODE
+   fused_leaf_job job = fused_leaf_job(
+      INDEX(hk_agx3_leaf_job, args.jobs, my_job));
+#else
    REF(hk_agx3_leaf_job) job = INDEX(hk_agx3_leaf_job, args.jobs, my_job);
+#endif
    DEREF(job).intermediate_bvh = args.intermediate_bvh;
    DEREF(job).output_bvh = args.output_bvh;
    DEREF(job).child_slot = first;
@@ -776,7 +815,7 @@ emit_fused(uint id)
    for (uint c = 0u; c < count; ++c) {
       DEREF(job).triangle_offsets[c] = source_offset(selected[c]);
       if (!leaf) {
-         uint child_job = s_job[selected[c]];
+         uint child_job = uint(s_job[selected[c]]);
          if (child_job >= s_job_count) {
             fail(HK_AGX3_PLAN_SHAPE);
             return;
@@ -788,12 +827,81 @@ emit_fused(uint id)
       DEREF(job).triangle_offsets[c] = 0u;
 }
 
+#ifdef HK_M5_PLAN_FUSED_TLAS_ENCODE
+void
+encode_fused_tlas(uint tid)
+{
+   const uint jobs_per_group = HK_AGX3_PLAN_FUSED_GROUP_SIZE / 8u;
+   uint slot = tid / 8u, lane = tid % 8u;
+   uint64_t transforms = uint64_t(s_next_slot) * 64ul;
+   uint64_t pointers = transforms + uint64_t(args.leaf_bound) * 64ul;
+   for (uint base_job = 0u; base_job < s_job_count; base_job += jobs_per_group) {
+      uint id = base_job + slot;
+      bool live = id < s_job_count;
+      hk_agx3_leaf_job job;
+      uint bad = 0u;
+      vec3 lo = vec3(INFINITY), hi = vec3(-INFINITY);
+      if (live) {
+         job = DEREF(fused_leaf_job(INDEX(hk_agx3_leaf_job, args.jobs, id)));
+         if (job.child_count < 1u || job.child_count > 8u ||
+             (job.node_kind != HK_AGX3_NODE_INNER &&
+              job.node_kind != HK_AGX3_NODE_INSTANCES)) {
+            bad = HK_AGX3_LEAF_INVALID_COUNT;
+         } else if (lane < job.child_count) {
+            REF(vk_ir_node) src = REF(vk_ir_node)(
+               OFFSET(job.intermediate_bvh, job.triangle_offsets[lane]));
+            lo = DEREF(src).aabb.min;
+            hi = DEREF(src).aabb.max;
+            for (uint a = 0u; a < 3u; ++a) {
+               if (!finite(lo[a]) || !finite(hi[a]))
+                  bad |= HK_AGX3_LEAF_NONFINITE;
+               if (lo[a] > hi[a])
+                  bad |= HK_AGX3_LEAF_RANGE;
+            }
+         }
+      }
+
+      uint quad_bad = subgroupClusteredOr(bad, 4u);
+      uint loaded_bad = quad_bad | subgroupShuffleXor(quad_bad, 4u);
+      vec3 quad_lo = subgroupClusteredMin(lo, 4u);
+      vec3 quad_hi = subgroupClusteredMax(hi, 4u);
+      vec3 node_lo = min(quad_lo, subgroupShuffleXor(quad_lo, 4u));
+      vec3 node_hi = max(quad_hi, subgroupShuffleXor(quad_hi, 4u));
+      uint64_t word = 0ul;
+      if (live && loaded_bad == 0u) {
+         vec3 base;
+         uvec3 exponent;
+         bool ok = fit_root(node_lo, node_hi, base, exponent);
+         if (ok)
+            word = root_word(lane, job.child_count, job.node_kind, 0u,
+                             job.child_slot, base, exponent, lo, hi, ok);
+         if (!ok)
+            bad |= HK_AGX3_LEAF_RANGE;
+      }
+
+      quad_bad = subgroupClusteredOr(bad, 4u);
+      uint node_bad = quad_bad | subgroupShuffleXor(quad_bad, 4u);
+      if (live) {
+         if (node_bad == 0u) {
+            if (job.node_kind == HK_AGX3_NODE_INSTANCES && lane < job.child_count)
+               encode_instance(job, lane, transforms, pointers);
+            uint64_t root = args.output_bvh + uint64_t(s_root_slot[id]) * 64ul;
+            store_word64(root + uint64_t(lane) * 8ul, word);
+         }
+         if (lane == 0u)
+            DEREF(INDEX(uint32_t, push.node_status, id)) = node_bad;
+      }
+   }
+}
+#endif
+
 void
 finish_fused(uint tid)
 {
    uint err = s_error;
    uint next_slot = s_next_slot;
    uint raw_jobs = s_job_count;
+#ifndef HK_M5_PLAN_FUSED_TLAS_ENCODE
    if (err == 0u) {
       for (uint j = tid; j < raw_jobs; j += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
          DEREF(INDEX(hk_agx3_leaf_job, args.jobs, j)).root_slot = s_root_slot[j];
@@ -802,16 +910,18 @@ finish_fused(uint tid)
       uint bound = min(args.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES);
       for (uint id = tid; id < bound; id += HK_AGX3_PLAN_FUSED_GROUP_SIZE) {
          hk_agx3_plan_node pnode;
-         pnode.parent = s_parent[id];
-         pnode.leaf_count = s_leaf_count[id];
+         pnode.parent = s_parent[id] == HK_M5_FUSED_INVALID
+                           ? 0xffffffffu : uint(s_parent[id]);
+         pnode.leaf_count = uint(s_leaf_count[id]);
          /* SAVE_PLAN needs the parent and job index. The fused planner
           * computes the descriptor depth during classification and keeps no
           * per-node binary depths in shared memory. */
          pnode.depth = 0u;
-         pnode.job = s_job[id] == HK_M5_FUSED_NO_JOB ? 0xffffffffu : s_job[id];
+         pnode.job = s_job[id] == HK_M5_FUSED_INVALID ? 0xffffffffu : uint(s_job[id]);
          DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)) = pnode;
       }
    }
+#endif
    if (tid != 0u)
       return;
    uint jobs = err != 0u ? 0u : raw_jobs;
@@ -840,8 +950,13 @@ finish_fused(uint tid)
    job.resource_id = args.resource_id;
    job.geometry_type = args.geometry_type;
    job.leaf_bound = args.leaf_bound;
+#ifdef HK_M5_PLAN_FUSED_TLAS_ENCODE
+   DEREF(push.envelope_status) =
+      write_m5_envelope(job, libagx_m5_as_metadata(0ul, 0ul));
+#else
    DEREF(args.envelope) = job;
    write_encode_dispatch(jobs);
+#endif
 }
 
 void
@@ -868,9 +983,13 @@ main()
    run_phase = s_error == 0u;
    barrier();
    if (run_phase) {
+      /* Finish reading the atomic parent table before classification
+       * reuses it for the native root slots. */
+      for (uint id = tid; id < args.node_bound; id += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
+         s_parent[id] = uint16_t(s_root_slot[id]);
       for (uint id = args.leaf_bound + tid; id < end_internal;
            id += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
-         s_leaf_count[id] = count_leaves_fused(id);
+         s_leaf_count[id] = uint16_t(count_leaves_fused(id));
    }
    barrier();
 
@@ -890,6 +1009,16 @@ main()
            id += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
          emit_fused(id);
    }
+#ifdef HK_M5_PLAN_FUSED_TLAS_ENCODE
+   /* Encoding reads the jobs emitted by other invocations, and the root
+    * slots and final table base from shared memory. */
+   controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
+                  gl_StorageSemanticsShared | gl_StorageSemanticsBuffer,
+                  gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable |
+                     gl_SemanticsMakeVisible);
+   if (s_error == 0u)
+      encode_fused_tlas(tid);
+#endif
    barrier();
 
    finish_fused(tid);

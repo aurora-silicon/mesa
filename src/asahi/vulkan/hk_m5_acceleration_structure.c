@@ -74,6 +74,10 @@ static const uint32_t agx3_plan_fused_spv[] = {
 #include "bvh/hk_agx3_m5_legacy_plan_fused.spv.h"
 };
 
+static const uint32_t agx3_tlas_fused_spv[] = {
+#include "bvh/hk_agx3_m5_legacy_tlas_fused.spv.h"
+};
+
 static const uint32_t agx3_refit_spv[] = {
 #include "bvh/hk_agx3_m5_legacy_refit.spv.h"
 };
@@ -358,6 +362,8 @@ static_assert(sizeof(struct hk_agx3_envelope_args) == 64, "native envelope push 
 static_assert(sizeof(struct hk_agx3_plan_node) == 16, "native planner node ABI");
 static_assert(sizeof(struct hk_agx3_plan_state) == 32, "native planner state ABI");
 static_assert(sizeof(struct hk_agx3_plan_args) == 120, "native planner push ABI");
+static_assert(sizeof(struct hk_m5_tlas_fused_args) == 136, "fused TLAS push ABI");
+static_assert(HK_AGX3_PLAN_FUSED_MAX_NODES <= UINT16_MAX - 1, "fused planner index ABI");
 /* The M5 layout: the plan state, then the node encoding dispatch arguments
  * the plan writes for the indirect encode (bvh/agx3_m5_legacy_plan.comp),
  * 48-byte bounding-box records within the 64-byte child slots, 1 KiB images,
@@ -450,13 +456,26 @@ struct hk_m5_build_item {
 static_assert(VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR == 1u,
               "agx3_m5_legacy_plan.comp tests build_flags bit 0 for allow_update");
 
-/* Plans and encodes a batch of non-update M5 structures phase by phase so
- * independent builds share each CDM barrier. Small builds (node_bound <=
- * HK_AGX3_PLAN_FUSED_MAX_NODES) finish planning in a single workgroup during
- * phase 0. Because instance encoding derives table offsets from the plan state
- * and leaf_bound, node encoding, envelopes, and retained plan saves write
- * disjoint regions and execute together without a trailing barrier between
- * them. */
+static bool
+m5_plan_can_fuse(const struct hk_agx3_plan_args *args)
+{
+   /* Normal build scratch reserves at most one internal node per leaf.
+    * Prebuilt IR can pass its own bounds. */
+   return args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES &&
+          args->leaf_bound <= args->node_bound &&
+          args->node_bound - args->leaf_bound <= HK_M5_PLAN_FUSED_MAX_INTERNALS;
+}
+
+static bool
+m5_tlas_can_fuse(const struct hk_m5_build_item *item)
+{
+   return !item->save &&
+          item->plan.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR &&
+          m5_plan_can_fuse(&item->plan);
+}
+
+/* Small TLAS builds without a retained plan encode in the planner's
+ * workgroup. Other builds use the native node and envelope dispatches. */
 static VkResult
 hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                                 const struct hk_m5_build_item *items,
@@ -471,6 +490,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       STAGE_PLAN,
       STAGE_PLAN_FUSED,
       STAGE_PLAN_PAIRS,
+      STAGE_TLAS_FUSED,
       STAGE_NODE,
       STAGE_NODE_PAIRS,
       STAGE_ENVELOPE,
@@ -490,6 +510,9 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       [STAGE_PLAN_PAIRS] = {"hk-agx3-plan-pairs", agx3_plan_pairs_spv,
                             sizeof(agx3_plan_pairs_spv),
                             sizeof(struct hk_agx3_plan_args)},
+      [STAGE_TLAS_FUSED] = {"hk-agx3-tlas-fused", agx3_tlas_fused_spv,
+                            sizeof(agx3_tlas_fused_spv),
+                            sizeof(struct hk_m5_tlas_fused_args)},
       [STAGE_NODE_PAIRS] = {"hk-agx3-node-encode-pairs", agx3_node_pairs_spv,
                             sizeof(agx3_node_pairs_spv),
                             sizeof(struct hk_agx3_leaf_args)},
@@ -500,16 +523,24 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                           sizeof(struct hk_m5_envelope_args)},
    };
 
-   uint32_t needed_mask = 1u << STAGE_ENVELOPE;
+   const uint32_t encode_mask =
+      (1u << STAGE_NODE) | (1u << STAGE_NODE_PAIRS) | (1u << STAGE_ENVELOPE);
+   uint32_t needed_mask = 0;
    bool any_unfused = false;
    for (uint32_t i = 0; i < count; ++i) {
-      const bool fused = items[i].plan.node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
+      const bool fused = m5_plan_can_fuse(&items[i].plan);
+      if (m5_tlas_can_fuse(&items[i])) {
+         assert(!items[i].pairs);
+         needed_mask |= 1u << STAGE_TLAS_FUSED;
+         continue;
+      }
       const unsigned plan_stage = items[i].pairs ? STAGE_PLAN_PAIRS :
                                   (fused ? STAGE_PLAN_FUSED : STAGE_PLAN);
       const unsigned node_stage = items[i].pairs ? STAGE_NODE_PAIRS : STAGE_NODE;
       assert(!items[i].pairs || (!fused && !items[i].save));
       any_unfused |= plan_stage != STAGE_PLAN_FUSED;
-      needed_mask |= (1u << plan_stage) | (1u << node_stage);
+      needed_mask |= (1u << plan_stage) | (1u << node_stage) | (1u << STAGE_ENVELOPE);
+
    }
 
    VkPipeline pipeline[STAGE_COUNT] = {0};
@@ -530,22 +561,34 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    for (unsigned phase = 0; phase < plan_phases; ++phase) {
       for (uint32_t i = 0; i < count; ++i) {
          const struct hk_agx3_plan_args *args = &items[i].plan;
-         const bool fused = args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
+         const bool fused = m5_plan_can_fuse(args);
          if (phase > 0 && fused)
             continue;
          const unsigned stage = items[i].pairs ? STAGE_PLAN_PAIRS :
-                                (fused ? STAGE_PLAN_FUSED : STAGE_PLAN);
+            !fused ? STAGE_PLAN :
+            m5_tlas_can_fuse(&items[i]) ? STAGE_TLAS_FUSED : STAGE_PLAN_FUSED;
          if (bound_stage != stage) {
             vk_common_CmdBindPipeline(command_buffer,
                                       VK_PIPELINE_BIND_POINT_COMPUTE,
                                       pipeline[stage]);
             bound_stage = stage;
          }
-         struct hk_agx3_plan_args push = *args;
-         push.phase = phase;
-         vk_common_CmdPushConstants(command_buffer, layout[stage],
-                                    VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                    sizeof(push), &push);
+         if (stage == STAGE_TLAS_FUSED) {
+            const struct hk_m5_tlas_fused_args push = {
+               .plan = *args,
+               .node_status = items[i].node_status,
+               .envelope_status = items[i].envelope_status,
+            };
+            vk_common_CmdPushConstants(command_buffer, layout[stage],
+                                       VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                       sizeof(push), &push);
+         } else {
+            struct hk_agx3_plan_args push = *args;
+            push.phase = phase;
+            vk_common_CmdPushConstants(command_buffer, layout[stage],
+                                       VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                       sizeof(push), &push);
+         }
          hk_cmd_dispatch_unaligned(
             command_buffer,
             fused ? HK_AGX3_PLAN_FUSED_GROUP_SIZE
@@ -560,9 +603,13 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
             }
          }
       }
-      vk_bvh_build_barrier_compute_to_compute(command_buffer,
-                                              phase + 1 == plan_phases);
+      const bool last_phase = phase + 1 == plan_phases;
+      if (!last_phase || (needed_mask & encode_mask))
+         vk_bvh_build_barrier_compute_to_compute(command_buffer, last_phase);
    }
+
+   if (!(needed_mask & encode_mask))
+      return VK_SUCCESS;
 
    /* Save retained plans for updatable builds; reads finished plan scratch and
     * writes dst plan storage, disjoint from node encoding and envelopes. */
@@ -573,10 +620,12 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       }
    }
 
-   /* Encode nodes and envelopes for every build in the batch with no barrier
+   /* Encode the remaining nodes and envelopes with no barrier
     * between them: TLAS instance encoding computes transform/pointer table
     * offsets from counts->next_slot and leaf_bound directly. */
    for (uint32_t i = 0; i < count; ++i) {
+      if (m5_tlas_can_fuse(&items[i]))
+         continue;
       const unsigned stage = items[i].pairs ? STAGE_NODE_PAIRS : STAGE_NODE;
       if (bound_stage != stage) {
          vk_common_CmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -601,6 +650,8 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    vk_common_CmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                              pipeline[STAGE_ENVELOPE]);
    for (uint32_t i = 0; i < count; ++i) {
+      if (m5_tlas_can_fuse(&items[i]))
+         continue;
       const struct hk_agx3_plan_args *args = &items[i].plan;
       const struct hk_m5_envelope_args finish = {
          .jobs = args->envelope,
@@ -732,14 +783,31 @@ hk_m5_get_as_size(VkDevice _device,
                      state->leaf_node_count);
 }
 
+static bool
+hk_m5_encode_layout(const struct vk_acceleration_structure_build_state *state,
+                    struct hk_agx3_as_layout *layout)
+{
+   if (!hk_agx3_as_layout_init(state->leaf_node_count, layout))
+      return false;
+
+   /* A zero-instance fused TLAS needs no topology scratch, but the planner
+    * and envelope still publish their status. */
+   if (state->leaf_node_count == 0 &&
+       !(state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) &&
+       vk_get_as_geometry_type(state->build_info) == VK_GEOMETRY_TYPE_INSTANCES_KHR) {
+      layout->envelope_status = sizeof(struct hk_agx3_plan_state);
+      layout->encode_bytes = layout->envelope_status + sizeof(uint32_t);
+   }
+   return true;
+}
+
 VkDeviceSize
 hk_m5_encode_scratch_size(VkDevice _device,
                           const struct vk_acceleration_structure_build_state *state)
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
    struct hk_agx3_as_layout layout;
-   return dev->m5_native_as &&
-          hk_agx3_as_layout_init(state->leaf_node_count, &layout)
+   return dev->m5_native_as && hk_m5_encode_layout(state, &layout)
              ? layout.encode_bytes : 0;
 }
 
@@ -1527,7 +1595,7 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
          VK_FROM_HANDLE(vk_acceleration_structure, dst,
                         state->build_info->dstAccelerationStructure);
          struct hk_agx3_as_layout layout;
-         if (!hk_agx3_as_layout_init(state->leaf_node_count, &layout)) {
+         if (!hk_m5_encode_layout(state, &layout)) {
             if (items != stack_items)
                free(items);
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);

@@ -1001,7 +1001,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       const struct hk_agx3_plan_args *args = &items[i].plan;
       const bool instances =
          args->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
-      const bool fused = args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
+      const bool fused = args->node_bound <= HK_AGX3_GEN1_PLAN_FUSED_MAX_NODES;
       any_unfused |= !fused;
       any_need_step_barrier |= instances && !fused;
       needed_mask |= 1u << (fused
@@ -1041,7 +1041,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    for (unsigned phase = 0; phase < plan_phases; ++phase) {
       for (uint32_t i = 0; i < count; ++i) {
          const struct hk_agx3_plan_args *args = &items[i].plan;
-         const bool fused = args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
+         const bool fused = args->node_bound <= HK_AGX3_GEN1_PLAN_FUSED_MAX_NODES;
          if (phase > 0 && fused)
             continue;
          const unsigned stage =
@@ -1079,7 +1079,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          const struct hk_agx3_plan_args *args = &items[i].plan;
          const bool instances =
             args->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
-         const bool fused = args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
+         const bool fused = args->node_bound <= HK_AGX3_GEN1_PLAN_FUSED_MAX_NODES;
          const bool envelope = instances ? step == 0 : step == 1;
          if (!envelope && fused && args->node_bound == 0)
             continue;

@@ -649,11 +649,21 @@ struct hk_agx3_plan_args {
 #define HK_AGX3_M5_AABB_RECORD_B 48u
 
 #define HK_AGX3_PLAN_ENCODE_DISPATCH 32u /* bytes after hk_agx3_plan_state */
-/* Single-workgroup fused planner limits (bvh/agx3_plan.comp).
- * 768 nodes (9 KiB shared scratch) keeps small TLAS/BLAS builds (<= 384 leaves)
- * on one workgroup without serializing larger multi-core builds like 1024-tri
- * BLAS (node_bound=2047) onto a single core. */
-#define HK_AGX3_PLAN_FUSED_MAX_NODES 768u
+struct hk_m5_tlas_fused_args {
+#ifdef VULKAN
+   hk_agx3_plan_args plan;
+#else
+   struct hk_agx3_plan_args plan;
+#endif
+   REF(uint32_t) node_status;
+   REF(uint32_t) envelope_status;
+};
+
+/* GEN1 keeps its smaller one-workgroup planner. The M5 planner uses compact
+ * topology indices and full-width native slots. */
+#define HK_AGX3_GEN1_PLAN_FUSED_MAX_NODES 768u
+#define HK_AGX3_PLAN_FUSED_MAX_NODES 2048u
+#define HK_M5_PLAN_FUSED_MAX_INTERNALS (HK_AGX3_PLAN_FUSED_MAX_NODES / 2u)
 #define HK_AGX3_PLAN_FUSED_GROUP_SIZE 256u
 /* hk_agx3_plan_node.depth flags of an internal node whose two children are
  * triangles encoded as one record, and whether that record is opaque. */
