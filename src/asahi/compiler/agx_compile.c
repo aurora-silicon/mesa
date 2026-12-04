@@ -67,6 +67,7 @@ static const struct debug_named_value agx_debug_options[] = {
    {"latecov",   AGX_DBG_LATECOV,   "Keep G17P coverage updates at the end of the fragment"},
    {"refuse",    AGX_DBG_REFUSE,    "Name refused instructions, without dumping shaders"},
    {"nocmatk",   AGX_DBG_NOCMATK,   "Keep K in order in 16x16 cooperative matrix A and B operands"},
+   {"nooccupancycse", AGX_DBG_NO_OCCUPANCY_CSE, "Disable the M5 occupancy CSE retry"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -18322,6 +18323,91 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    return true;
 }
 
+static unsigned
+agx_spill_ops(const struct agx2_stats *stats)
+{
+   return stats->spills + stats->fills;
+}
+
+static bool
+agx_compile_function(nir_shader *nir, nir_function_impl *impl,
+                     struct agx_shader_key *key, struct util_dynarray *binary,
+                     struct agx_shader_info *out, unsigned *offset_out,
+                     bool opt_select_shifted_half,
+                     bool *did_select_shifted_half)
+{
+   const bool m5_main = key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !key->dev.emit_agx3d && agx_chip_g17_m5(key->dev.chip) &&
+      !impl->function->is_preamble && !key->is_helper;
+   const bool retry_cse =
+      m5_main && (nir->info.stage == MESA_SHADER_COMPUTE ||
+                  nir->info.stage == MESA_SHADER_FRAGMENT) &&
+      impl->function->is_entrypoint &&
+      !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL |
+                              AGX_DBG_NO_OCCUPANCY_CSE));
+
+   const struct agx_shader_info initial_out = *out;
+   const struct agx_shader_key initial_key = *key;
+   const unsigned prefix = binary->size;
+   bool compiled = agx_compile_function_nir(
+      nir, impl, key, binary, out, offset_out, 0,
+      0, opt_select_shifted_half, did_select_shifted_half, 0);
+
+   if (!compiled || !retry_cse || agx_spill_ops(&out->stats))
+      return compiled;
+
+   /* Try the next occupancy step only if the packed baseline missed it by
+    * at most eight halves. CSE runs before the pressure/ILP schedulers, so
+    * only the packed trial can tell whether its shorter lifetimes paid off.
+    */
+   const unsigned gprs = out->nr_gprs;
+   const struct agx_occupancy target =
+      agx_occupancy_for_register_count(gprs - MIN2(gprs, 8));
+   if (gprs <= target.max_registers)
+      return true;
+
+   struct util_dynarray trial = {0};
+   if (prefix) {
+      void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
+      if (!data)
+         return true;
+      memcpy(data, binary->data, prefix);
+   }
+   char refusal[AGX_REFUSAL_SIZE];
+   snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+   struct agx_shader_info info = initial_out;
+   struct agx_shader_key trial_key = initial_key;
+   unsigned offset;
+   bool shifted = false;
+   const bool ok = agx_compile_function_nir(
+      nir, impl, &trial_key, &trial, &info, &offset, 0,
+      0, opt_select_shifted_half, &shifted, target.max_registers);
+
+   /* A few duplicated ALU instructions can buy a whole occupancy step.
+    * Bound the growth in both AIR and native code after packing. */
+   const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
+   const unsigned native_slack = MAX2(8u, out->stats.native / 32);
+   if (ok && info.nr_gprs <= target.max_registers &&
+       !agx_spill_ops(&info.stats) && !info.stats.scratch &&
+       !info.scratch_size && !info.agx3_spectpr_scratch_size &&
+       info.stats.instrs <= out->stats.instrs + air_slack &&
+       info.stats.native <= out->stats.native + native_slack) {
+      util_dynarray_fini(binary);
+      *binary = trial;
+      *key = trial_key;
+      *out = info;
+      *offset_out = offset;
+      if (did_select_shifted_half)
+         *did_select_shifted_half = shifted;
+   } else {
+      util_dynarray_fini(&trial);
+      char *buf = agx_refusal_buffer(false);
+      if (buf)
+         memcpy(buf, refusal, strlen(refusal) + 1);
+   }
+   return true;
+}
+
 /*
  * Pair low/high unsigned-byte float32 conversions of the same 16-bit half (or
  * paired halves of a 32-bit word) on AGX3B and AGX3C (not AGX3D) into one
@@ -22805,9 +22891,10 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       const struct agx_shader_key saved_key = *key;
       const unsigned saved_size = binary.size;
       bool folded_shifted_half = false;
-      bool compiled = agx_compile_function_nir(nir, impl, key, &binary,
-                                               &out->info, &offset, 0, false, opt_select_shifted_half,
-                                               &folded_shifted_half, 0);
+      bool compiled = agx_compile_function(nir, impl, key, &binary,
+                                           &out->info, &offset,
+                                           opt_select_shifted_half,
+                                           &folded_shifted_half);
 
       /* Outside AGX3B the shifted-half fold commits without a speculative pack
        * check. If a packer refuses the folded function, retry without the fold
@@ -22819,9 +22906,9 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          out->info = saved_info;
          *key = saved_key;
          binary.size = saved_size;
-         compiled = agx_compile_function_nir(nir, impl, key, &binary,
-                                             &out->info, &offset, 0, false,
-                                             false, NULL, 0);
+         compiled = agx_compile_function(nir, impl, key, &binary,
+                                         &out->info, &offset,
+                                         false, NULL);
       }
 
 

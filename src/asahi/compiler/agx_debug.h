@@ -36,7 +36,7 @@ enum agx_compiler_dbg {
     * operands in the usual layout, instead of relabelling K where nothing but
     * the products can tell K order (agx_nir_lower_cmat). */
    AGX_DBG_NOCMATK     = BITFIELD_BIT(16),
-   AGX_DBG_OCCUPANCY_CSE = BITFIELD_BIT(17),
+   AGX_DBG_NO_OCCUPANCY_CSE = BITFIELD_BIT(17),
 };
 /* clang-format on */
 

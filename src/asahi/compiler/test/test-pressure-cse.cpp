@@ -2,6 +2,7 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include "agx_test.h"
+#include "agx_debug.h"
 
 static unsigned
 count_uniform_copies(agx_context *ctx, unsigned uniform)
@@ -476,6 +477,70 @@ TEST(PressureCSE, OccupancyShortensLiveRangeWithoutSpilling)
                 trim ? 1024u : 896u);
       ralloc_free(mem);
    }
+}
+
+TEST(PressureCSE, OccupancyAcceptsPackedRetryWithExtraALU)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "M5 occupancy CSE");
+   b.shader->info.io_lowered = true;
+   b.shader->info.writes_memory = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+   auto store = [&](nir_def *value, unsigned index) {
+      nir_store_agx(&b, value, base, nir_imm_int(&b, index),
+                    .format = PIPE_FORMAT_R32_UINT);
+   };
+   auto fence = [&]() {
+      nir_barrier(&b, .execution_scope = SCOPE_NONE,
+                  .memory_scope = SCOPE_DEVICE,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_global);
+   };
+
+   /* These reads have distinct NIR placement hints and use the same
+    * physical uniform slot. Their adds become equivalent in AIR. */
+   nir_def *first = agx_test_load_preamble(&b, 1, 32, 8);
+   store(nir_iadd_imm(&b, first, 7), 80);
+   fence();
+
+   /* Keep 104 halves of load results live between the fences. Sharing
+    * the adds extends a value across the entire group. */
+   nir_def *loads[13];
+   for (unsigned i = 0; i < ARRAY_SIZE(loads); ++i) {
+      loads[i] = nir_load_agx(&b, 4, 32, base, nir_imm_int(&b, 4 * i),
+                             .format = PIPE_FORMAT_R32_UINT);
+   }
+   fence();
+   for (unsigned i = 0; i < ARRAY_SIZE(loads); ++i)
+      store(loads[i], 256 + 4 * i);
+   fence();
+
+   nir_def *second =
+      agx_test_load_preamble(&b, 1, 32, 8, nir_preamble_class_image);
+   store(nir_iadd_imm(&b, second, 7), 81);
+
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17S;
+   key.reserved_preamble = 16;
+   key.no_preamble = true;
+   key.has_scratch = true;
+   agx_shader_part part = {};
+   EXPECT_TRUE(agx_compile_shader_nir_postopt(b.shader, &key, &part))
+      << agx_last_compile_refusal();
+   const bool disabled = agx_get_compiler_debug() & AGX_DBG_NO_OCCUPANCY_CSE;
+   EXPECT_GT(part.info.main_size, 0u);
+   /* Without compute-load ILP the retry cannot reach 104 halves. */
+   EXPECT_EQ(part.info.nr_gprs, 112u);
+   EXPECT_EQ(part.info.stats.native, 35u);
+   EXPECT_EQ(part.info.stats.spills, 0u);
+   EXPECT_EQ(part.info.stats.fills, 0u);
+   EXPECT_EQ(part.info.stats.scratch, 0u);
+   free(part.binary);
+   ralloc_free(b.shader);
 }
 
 TEST(PressureCSE, OccupancyChargesAllExtendedSplitDestinations)
