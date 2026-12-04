@@ -311,6 +311,20 @@ apply_g18g_rules(enum agx3_mnemonic mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
       *why = "control flow (branch relocation is not grounded for G18G)";
       return false;
    }
+   /* The AGX3D float matrix forms dropped the AGX3C input-type fields:
+    * fGeMM16x16x16's f10/f21 and the matmads' f26/f43 have no counterpart
+    * in the agx3d table, so no grounded re-encoding exists. Refuse the
+    * instruction rather than let the strict compose drop the precision.
+    * iGeMM16x16x16 keeps its full field set and transcodes through the
+    * generic path. */
+   if (mnemonic == AGX3_MN_fGeMM16x16x16 || mnemonic == AGX3_MN_fGeMM16x8x16 ||
+       mnemonic == AGX3_MN_fGeMM8x16x16 || mnemonic == AGX3_MN_f16matmad4x4 ||
+       mnemonic == AGX3_MN_f16matmad8x8 || mnemonic == AGX3_MN_f32matmad4x4 ||
+       mnemonic == AGX3_MN_f32matmad8x8) {
+      *why = "float matrix op whose AGX3C input-type fields have no grounded "
+             "G18G encoding";
+      return false;
+   }
    /* Native G18 PACK_SMPIR takes a 32-bit multisample index. The G17
     * intermediate only represents this typed source at 16 bits. Bank 2
     * identifies the G18 publisher, whose caller zero-extends packed NIR
