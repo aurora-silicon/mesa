@@ -2824,7 +2824,10 @@ agx_ilp_schedule(agx_context *ctx)
       }
    }
 
-   const unsigned budget = dynamic ? agx3_register_budget(ctx) : 0;
+   unsigned ilp_budget = dynamic ? agx3_register_budget(ctx) : 0;
+   if (ctx->m5_rt_register_budget && ilp_budget)
+      ilp_budget = MIN2(ilp_budget, ctx->m5_rt_register_budget);
+   const unsigned budget = ilp_budget;
    const signed device_load_cap =
       shared_compute_loads ? agx_ilp_m5_device_load_cap(program_peak) : 0;
    /* Wider windows for two-level indirect load chains stay inside the
@@ -2834,8 +2837,10 @@ agx_ilp_schedule(agx_context *ctx)
     * has no step left to grow into, and growing it only spills. */
    signed chained_step_cap = 0;
    if (shared_compute_loads) {
-      const signed file_halves = is_agx3 ? (signed)agx3_register_budget(ctx)
-                                         : AGX_ILP_M5_MAX_HALVES;
+      signed file_halves = is_agx3 ? (signed)agx3_register_budget(ctx)
+                                     : AGX_ILP_M5_MAX_HALVES;
+      if (ctx->m5_rt_register_budget && is_agx3)
+         file_halves = MIN2(file_halves, (signed)ctx->m5_rt_register_budget);
       if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= file_halves) {
          chained_step_cap =
             MIN2((signed)agx_occupancy_for_register_count(
