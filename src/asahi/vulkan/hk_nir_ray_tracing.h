@@ -125,6 +125,8 @@ struct hk_m5_rt_hw_config {
    uint32_t levels;
    uint32_t user_B;
    uint32_t driver_B;
+   /* Opt-out toggle: route all leaves through Stage-B callbacks (A/B debug). */
+   bool force_callback;
 };
 
 /* VK_KHR_ray_query on the native M5 acceleration-structure format

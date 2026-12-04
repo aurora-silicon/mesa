@@ -6,6 +6,8 @@
  * overlapping ones keep their own.
  */
 #include "hk_m5_rt.h"
+#include "hk_nir_m5_rt_packet.h"
+#include "compiler/spirv/spirv.h"
 #include "hk_nir_ray_tracing.h"
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/compiler/agx_debug.h"
@@ -1070,6 +1072,21 @@ check_hit_payload_no_loop_carry(const struct hk_m5_rt_hw_config *hw)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_undef_loop_carry");
+
+
+
+
+/* Verify hardware control-word lowering, !needs_candidates flag folding,
+ * CullOpaque/NoOpaque FORCE_CALLBACK fallback without GEOMETRY_OPAQUE, and
+ * keeping TerminateOnFirstHit out of hardware on AGX3C. */
+static bool
+check_hw_flags_case(const char *label, const struct hk_m5_rt_hw_config *hw,
+                    uint32_t const_flags, bool dynamic_gtav,
+                    bool empty_proceed, uint32_t expect_ctrl,
+                    bool expect_const_ctrl)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "%s", label);
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
@@ -1138,8 +1155,194 @@ check_hit_payload_no_loop_carry(const struct hk_m5_rt_hw_config *hw)
       ++hdr_phis;
    CHECK(hdr_phis <= 3);
 
+
+   nir_def *as = nir_load_global_constant(&b, 1, 64,
+                                          nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+   nir_def *flags;
+   if (dynamic_gtav) {
+      nir_def *lid = nir_u2u64(&b, nir_load_local_invocation_index(&b));
+      nir_def *addr = nir_iadd_imm(&b, nir_ishl_imm(&b, lid, 3), 0x100000010ull);
+      nir_def *uv = nir_load_global(&b, 2, 32, addr, .align_mul = 8);
+      nir_def *u = nir_channel(&b, uv, 0);
+      nir_def *v = nir_channel(&b, uv, 1);
+      nir_def *cull = nir_iadd_imm(
+         &b,
+         nir_iand_imm(&b, nir_ushr_imm(&b, v, 4),
+                      SpvRayFlagsCullBackFacingTrianglesKHRMask),
+         SpvRayFlagsCullBackFacingTrianglesKHRMask);
+      flags = nir_ior_imm(
+         &b, nir_ior(&b, nir_iand_imm(&b, u, SpvRayFlagsOpaqueKHRMask), cull),
+         SpvRayFlagsTerminateOnFirstHitKHRMask);
+   } else {
+      flags = nir_imm_int(&b, const_flags);
+   }
+
+   nir_def *q = new_query(&b, "q");
+   nir_rq_initialize(&b, q, as, flags, nir_imm_int(&b, 0xff),
+                     nir_imm_vec3(&b, 0, 0, 0), nir_imm_float(&b, 0.0f),
+                     nir_imm_vec3(&b, 0, 0, 1), nir_imm_float(&b, 100.0f));
+   nir_push_loop(&b);
+   nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, q)));
+   if (!empty_proceed) {
+      nir_def *ct = nir_rq_load(&b, 1, 32, q,
+                                .ray_query_value = nir_ray_query_value_intersection_type,
+                                .committed = false);
+      nir_push_if(&b, nir_ieq_imm(&b, ct, 0));
+      nir_rq_confirm_intersection(&b, q);
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_loop(&b, NULL);
+   nir_def *t = nir_rq_load(&b, 1, 32, q,
+                            .ray_query_value = nir_ray_query_value_intersection_t,
+                            .committed = true);
+   nir_store_global(&b, t, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+   nir_validate_shader(b.shader, label);
+
+   bool progress = false;
+   NIR_PASS(progress, b.shader, hk_nir_lower_m5_ray_queries, hw);
+   CHECK(progress);
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   bool opt_progress;
+   do {
+      opt_progress = false;
+      NIR_PASS(opt_progress, b.shader, nir_opt_copy_prop);
+      NIR_PASS(opt_progress, b.shader, nir_opt_constant_folding);
+      NIR_PASS(opt_progress, b.shader, nir_opt_algebraic);
+      NIR_PASS(opt_progress, b.shader, nir_opt_dead_cf);
+      NIR_PASS(opt_progress, b.shader, nir_opt_dce);
+   } while (opt_progress);
+   nir_validate_shader(b.shader, label);
+
+   bool have_ctrl = false;
+   nir_scalar ctrl_scalar = {0};
+   unsigned intersect_cnt = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_intersect_ray_agx) {
+            ++intersect_cnt;
+            continue;
+         }
+         if (intr->intrinsic != nir_intrinsic_store_scs_indexed_agx ||
+             intr->src[0].ssa->num_components != 4)
+            continue;
+         nir_scalar addr = nir_get_scalar(intr->src[1].ssa, 0);
+         if (!nir_scalar_is_alu(addr) || nir_scalar_alu_op(addr) != nir_op_iadd)
+            continue;
+         for (unsigned si = 0; si < 2; ++si) {
+            nir_scalar op = nir_scalar_chase_alu_src(addr, si);
+            if (!nir_scalar_is_const(op))
+               continue;
+            uint32_t off = nir_scalar_as_uint(op);
+            bool is_s3_w4_7 = (off == 0x8010u);
+            if (!is_s3_w4_7 && off == 16u) {
+               nir_scalar other = nir_scalar_chase_alu_src(addr, 1 - si);
+               if (nir_scalar_is_alu(other) &&
+                   nir_scalar_alu_op(other) == nir_op_iadd) {
+                  for (unsigned sj = 0; sj < 2; ++sj) {
+                     nir_scalar o2 = nir_scalar_chase_alu_src(other, sj);
+                     if (nir_scalar_is_const(o2) &&
+                         nir_scalar_as_uint(o2) == 0x8000u)
+                        is_s3_w4_7 = true;
+                  }
+               }
+            }
+            if (is_s3_w4_7) {
+               ctrl_scalar = nir_scalar_resolved(intr->src[0].ssa, 3);
+               have_ctrl = true;
+               break;
+            }
+         }
+      }
+   }
+   CHECK(intersect_cnt == 1);
+   CHECK(have_ctrl);
+   if (expect_const_ctrl) {
+      CHECK(nir_scalar_is_const(ctrl_scalar));
+      uint32_t got = nir_scalar_as_uint(ctrl_scalar);
+      CHECK((got & HK_M5_RT_CTRL_FIRST_HIT) == 0);
+      if (got != expect_ctrl) {
+         fprintf(stderr, "%s: ctrl=0x%08x, expected 0x%08x\n", label, got,
+                 expect_ctrl);
+         ralloc_free(b.shader);
+         return false;
+      }
+   } else {
+      struct hk_m5_rt_flag_bits kb = hk_m5_rt_analyze_flags(ctrl_scalar);
+      CHECK((kb.zeros & HK_M5_RT_CTRL_FORCE_CALLBACK) != 0);
+      CHECK((kb.zeros & HK_M5_RT_CTRL_FIRST_HIT) != 0);
+      CHECK((kb.ones & HK_M5_RT_CTRL_COMMIT_OPAQUE) != 0);
+   }
+
+   b.shader->info.ray_queries = 0;
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_key key = {
+      .dev = {.chip = AGX_CHIP_G17S, .encoding = AGX_ISA_ENCODING_AGX3C},
+      .reserved_preamble = 40,
+      .agx3_native_cprog = true,
+      .has_scratch = true,
+      .max_scratch_B = 1u << 16,
+   };
+   struct agx_shader_part out = {0};
+   if (!agx_compile_shader_nir(b.shader, &key, &out)) {
+      const char *why = agx_last_compile_refusal();
+      fprintf(stderr, "%s compile failed: %s\n", label,
+              why ? why : "(no reason)");
+      ralloc_free(b.shader);
+      return false;
+   }
+   printf("hw flags %s: %u bytes, %u registers, %u bytes scratch\n", label,
+          out.info.binary_size, out.info.nr_gprs, out.info.scratch_size);
+   free(out.binary);
    ralloc_free(b.shader);
    return true;
+}
+
+
+static bool
+check_hw_flags(const struct hk_m5_rt_hw_config *hw)
+{
+   const uint32_t common =
+      HK_M5_RT_CTRL_COMMIT_OPAQUE | (0u << 2) | (1u << 4) | (0xffu << 18);
+   struct hk_m5_rt_hw_config hw_cb = *hw;
+   hw_cb.force_callback = true;
+
+   return check_hw_flags_case("opaque+cull_back+first_hit+skip_aabb", hw,
+                              SpvRayFlagsOpaqueKHRMask |
+                                 SpvRayFlagsCullBackFacingTrianglesKHRMask |
+                                 SpvRayFlagsTerminateOnFirstHitKHRMask |
+                                 SpvRayFlagsSkipAABBsKHRMask,
+                              false, false,
+                              common | HK_M5_RT_CTRL_FORCE_OPAQUE | (1u << 8),
+                              true) &&
+          check_hw_flags_case("default+cull_front", hw,
+                              SpvRayFlagsCullFrontFacingTrianglesKHRMask,
+                              false, false,
+                              common | HK_M5_RT_CTRL_GEOMETRY_OPAQUE | (2u << 8),
+                              true) &&
+          check_hw_flags_case("empty_proceed_default", hw, 0,
+                              false, true,
+                              common | HK_M5_RT_CTRL_GEOMETRY_OPAQUE,
+                              true) &&
+          check_hw_flags_case("no_opaque", hw, SpvRayFlagsNoOpaqueKHRMask,
+                              false, false,
+                              common | HK_M5_RT_CTRL_FORCE_CALLBACK,
+                              true) &&
+          check_hw_flags_case("cull_opaque", hw, SpvRayFlagsCullOpaqueKHRMask,
+                              false, false,
+                              common | HK_M5_RT_CTRL_FORCE_CALLBACK,
+                              true) &&
+          check_hw_flags_case("dynamic_gtav_facing", hw, 0, true, false,
+                              0, false) &&
+          check_hw_flags_case("force_callback_opt_out", &hw_cb,
+                              SpvRayFlagsOpaqueKHRMask |
+                                 SpvRayFlagsCullBackFacingTrianglesKHRMask,
+                              false, false,
+                              common | HK_M5_RT_CTRL_FORCE_CALLBACK,
+                              true);
 }
 
 int
@@ -1180,6 +1383,7 @@ main(void)
              check_hit_payload_no_loop_carry(&hw) &&
              check_disjoint_hw_traversal(&hw) &&
              check_coalesced_opaque(&hw) &&
+             check_hw_flags(&hw) &&
              check_loop_liveness(&hw, 0) && check_loop_liveness(&hw, 1) &&
              check_loop_liveness(&hw, 2) && check_loop_liveness(&hw, 3) &&
              check_candidate_elision(&hw, 0) && check_candidate_elision(&hw, 1) &&
