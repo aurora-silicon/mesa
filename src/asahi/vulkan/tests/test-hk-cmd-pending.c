@@ -282,7 +282,7 @@ test_vm_status_mirror_fast_reap(void)
 
    /* Case 3: non-zero vm_status_mirror, lost device, or multi-chunk submit
     * must all fall back to per-syncobj polling (never fast-reap on fd == -1). */
-   for (unsigned mode = 0; mode < 3; ++mode) {
+   for (unsigned mode = 0; mode < 4; ++mode) {
       struct hk_device dev;
       struct hk_queue queue;
       init_test_device(&dev, AGX_CHIP_G17S);
@@ -291,6 +291,11 @@ test_vm_status_mirror_fast_reap(void)
 
       int32_t vm_word = (mode == 0) ? -EIO : 0;
       dev.vm_status_mirror.word = &vm_word;
+      /* A clean sticky status is insufficient when a fence counter is present
+       * but the reached timeline point cannot be confirmed (fd == -1). */
+      uint64_t fence_errors = 7;
+      if (mode == 3)
+         dev.fence_error_count = &fence_errors;
       if (mode == 1)
          p_atomic_set(&dev.vk._lost.lost, 1);
 

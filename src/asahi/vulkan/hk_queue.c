@@ -2250,6 +2250,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       command_count > max_commands_per_submit(dev);
    const bool kernel_cumulative = hk_queue_kernel_cumulative_supported(
       &dev->dev, cumulative_signals, chunk_timelines, submit->signal_count);
+   hk_cmd_pending_set_timeline_mode(pending, chunk_timelines, kernel_cumulative);
    const unsigned kernel_signal_count =
       cumulative_signals && !kernel_cumulative ? 0 : submit->signal_count;
    const uint64_t point_count = chunk_timelines

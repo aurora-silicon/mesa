@@ -219,6 +219,8 @@ VkResult hk_cmd_pending_begin(struct hk_device *dev, unsigned chunks,
                               bool *reap_done_valid, uint64_t *reap_done,
                               bool already_reaped,
                               struct hk_cmd_pending **out);
+void hk_cmd_pending_set_timeline_mode(struct hk_cmd_pending *p, bool chunk_timelines,
+                                      bool kernel_cumulative);
 uint32_t hk_cmd_pending_signal(struct hk_cmd_pending *pending);
 void hk_cmd_pending_end(struct hk_device *dev, struct hk_cmd_pending *pending,
                         struct hk_queue *queue, VkResult result);
