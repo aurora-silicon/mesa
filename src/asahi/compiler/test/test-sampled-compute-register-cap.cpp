@@ -562,12 +562,11 @@ TEST(SampledComputeRegisterCap, ExcessiveTightSpillsRetryAtLooseCap)
    ralloc_free(nir);
 }
 
-/* A program with moderate spills at the tight budget keeps it (704 threads). */
+/* A program with tiny straight-line spills (<= 16 B, <= 8 ops) at the tight
+ * budget keeps it (704 threads), while larger spills fall back to the loose
+ * 160-half cap (640 threads) with lower/zero scratch. */
 TEST(SampledComputeRegisterCap, ModerateSpillsKeepTightCap)
 {
-   nir_shader *nir = build_agx3c_sampled_compute_nir(4, 76);
-   ASSERT_NE(nir, nullptr);
-
    agx_shader_key key = {};
    key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
    key.dev.chip = AGX_CHIP_G17C;
@@ -577,16 +576,120 @@ TEST(SampledComputeRegisterCap, ModerateSpillsKeepTightCap)
    key.no_preamble = true;
    key.reserved_preamble = 16;
 
-   agx_shader_part part = {};
-   ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
-      << agx_last_compile_refusal();
-   EXPECT_LE(part.info.nr_gprs, 144u);
-   EXPECT_GT(part.info.scratch_size, 0u);
-   EXPECT_EQ(agx_occupancy_for_register_count(part.info.nr_gprs).max_threads,
-             704u);
+   /* 70 live values: fits at 144 halves with tiny straight-line spills (<= 16 B). */
+   {
+      nir_shader *nir = build_agx3c_sampled_compute_nir(4, 70);
+      ASSERT_NE(nir, nullptr);
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_LE(part.info.nr_gprs, 144u);
+      EXPECT_LE(part.info.scratch_size, 16u);
+      EXPECT_EQ(agx_occupancy_for_register_count(part.info.nr_gprs).max_threads,
+                704u);
+      free(part.binary);
+      ralloc_free(nir);
+   }
 
-   free(part.binary);
-   ralloc_free(nir);
+   /* 76 live values: exceeds the tight 16 B / 8-op ceiling -> retries at 160
+    * halves (640 threads) and compiles spill-free. */
+   {
+      nir_shader *nir = build_agx3c_sampled_compute_nir(4, 76);
+      ASSERT_NE(nir, nullptr);
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_GT(part.info.nr_gprs, 144u);
+      EXPECT_LE(part.info.nr_gprs, 160u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      EXPECT_EQ(agx_occupancy_for_register_count(part.info.nr_gprs).max_threads,
+                640u);
+      free(part.binary);
+      ralloc_free(nir);
+   }
+}
+
+/* Verify AGX_SAMPLED_CAP_TIGHT rejects >16 B scratch, >8 scalar spill+fill ops,
+ * or any spill inside a loop, while AGX_SAMPLED_CAP_LOOSE still accepts them. */
+TEST(SampledComputeRegisterCap, TightCapSpillLimitsVsLooseCap)
+{
+   /* 1. Straight-line scratch boundary: 16 B + 8 ops passes TIGHT; 20 B or 9 ops rejects TIGHT. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      ctx->sampled_cap_applied = true;
+      ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_TIGHT;
+      ctx->spill_base_B = 0;
+      ctx->scratch_size_B = 16;
+
+      agx_block *blk = agx_start_block(ctx);
+      blk->index = 0;
+      b->cursor = agx_after_block(blk);
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_texture_load_to(b, agx_register(0, AGX_SIZE_32),
+                             agx_register(4, AGX_SIZE_32), agx_immediate(0),
+                             agx_immediate(0), agx_immediate(0),
+                             agx_immediate(0), agx_null(), AGX_DIM_2D,
+                             AGX_LOD_MODE_LOD_MIN, 0x1, false, false);
+         agx_stack_store(b, agx_register(0, AGX_SIZE_32), agx_immediate(i * 4),
+                         AGX_FORMAT_I32, 0x1);
+         agx_stack_load_to(b, agx_register(0, AGX_SIZE_32), agx_immediate(i * 4),
+                           AGX_FORMAT_I32, 0x1);
+      }
+      /* 16 B, 4+4=8 ops, 0 loop spills -> accepted by TIGHT. */
+      EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
+
+      /* 20 B -> rejected by TIGHT, accepted by LOOSE. */
+      ctx->scratch_size_B = 20;
+      EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
+      ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_LOOSE;
+      EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
+
+      /* 16 B, 9 ops -> rejected by TIGHT, accepted by LOOSE. */
+      ctx->scratch_size_B = 16;
+      agx_stack_load_to(b, agx_register(0, AGX_SIZE_32), agx_immediate(0),
+                        AGX_FORMAT_I32, 0x1);
+      ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_TIGHT;
+      EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
+      ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_LOOSE;
+      EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
+      ralloc_free(mem);
+   }
+
+   /* 2. Any spill inside a loop is rejected by TIGHT even at 4 B / 2 ops,
+    * while LOOSE accepts it when loop textures cover the ratio. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      ctx->sampled_cap_applied = true;
+      ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_TIGHT;
+      ctx->spill_base_B = 0;
+      ctx->scratch_size_B = 4;
+
+      agx_block *loop_hdr = agx_start_block(ctx);
+      loop_hdr->index = 0;
+      loop_hdr->loop_header = true;
+      agx_block_add_successor(loop_hdr, loop_hdr);
+
+      b->cursor = agx_after_block(loop_hdr);
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_texture_load_to(b, agx_register(0, AGX_SIZE_32),
+                             agx_register(4, AGX_SIZE_32), agx_immediate(0),
+                             agx_immediate(0), agx_immediate(0),
+                             agx_immediate(0), agx_null(), AGX_DIM_2D,
+                             AGX_LOD_MODE_LOD_MIN, 0x1, false, false);
+      }
+      agx_stack_store(b, agx_register(0, AGX_SIZE_32), agx_immediate(0),
+                      AGX_FORMAT_I32, 0x1);
+      agx_stack_load_to(b, agx_register(0, AGX_SIZE_32), agx_immediate(0),
+                        AGX_FORMAT_I32, 0x1);
+      EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
+      ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_LOOSE;
+      EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
+      ralloc_free(mem);
+   }
 }
 
 TEST(M5ComputeRegisterRetry, OccupancyTiers)
