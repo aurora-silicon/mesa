@@ -5345,6 +5345,8 @@ cleanup:
 #define AGX_SAMPLED_CAP_MAX_SCALAR_SPILLS  48u
 #define AGX_SAMPLED_CAP_MAX_SCALAR_FILLS   48u
 #define AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE 8u
+#define AGX_SAMPLED_CAP_TIGHT_MAX_SPILL_B  16u
+#define AGX_SAMPLED_CAP_TIGHT_MAX_OPS      8u
 
 bool
 agx_sampled_cap_spills_excessive(const agx_context *ctx)
@@ -5354,7 +5356,12 @@ agx_sampled_cap_spills_excessive(const agx_context *ctx)
    if (!spill_bytes)
       return false;
 
-   if (spill_bytes > AGX_SAMPLED_CAP_MAX_SPILL_B)
+   const bool tight =
+      ctx->sampled_cap_applied &&
+      ctx->sampled_cap_applied_level == AGX_SAMPLED_CAP_TIGHT;
+
+   if (spill_bytes >
+       (tight ? AGX_SAMPLED_CAP_TIGHT_MAX_SPILL_B : AGX_SAMPLED_CAP_MAX_SPILL_B))
       return true;
 
    unsigned nr_blocks = 0;
@@ -5420,6 +5427,13 @@ agx_sampled_cap_spills_excessive(const agx_context *ctx)
    }
 
    free(loop_depth);
+
+   if (tight) {
+      const uint64_t total_ops = (uint64_t)scalar_spills + scalar_fills;
+      if (total_ops > AGX_SAMPLED_CAP_TIGHT_MAX_OPS ||
+          weighted_spill_ops > total_ops)
+         return true;
+   }
 
    if (scalar_spills > AGX_SAMPLED_CAP_MAX_SCALAR_SPILLS ||
        scalar_fills > AGX_SAMPLED_CAP_MAX_SCALAR_FILLS)
