@@ -2427,8 +2427,11 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    /* The implemented cooperative-matrix paths are selected by ISA, without
     * a process-wide feature opt-in. */
    const bool m5_cmat = agx_chip_g17_m5(pdev->dev.chip);
+   /* Integer-only cooperative matrices use the kernel's matrix submit ABI. */
    supported_extensions.KHR_cooperative_matrix =
-      agx_chip_cooperative_matrix_supported(pdev->dev.chip);
+      agx_chip_float_cooperative_matrix_supported(pdev->dev.chip) ||
+      (agx_chip_cooperative_matrix_supported(pdev->dev.chip) &&
+       (pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX));
 
    /* bf16 inputs widen to f32: exact because every bf16 value is representable
     * in f32, so the accumulated f32 product matches bit for bit. bf16
