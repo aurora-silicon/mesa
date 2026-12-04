@@ -2660,7 +2660,9 @@ struct hk_ioto_arena {
  * vkCmdBuildAccelerationStructuresKHR() calls and not yet recorded as GPU
  * work, see hk_flush_pending_as_builds(). The infos, geometries and ranges
  * are copies, so the caller's arrays may be reused once the call returns. */
-#define HK_AS_BUILD_BATCH_MAX 64
+#define HK_AS_BUILD_BATCH_MAX 512
+/* Batches up to this many entries flush from stack arrays. */
+#define HK_AS_BUILD_BATCH_STACK 64
 
 struct hk_as_build_batch_entry {
    VkAccelerationStructureBuildGeometryInfoKHR info;

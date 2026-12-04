@@ -2034,20 +2034,33 @@ hk_m5_flush_as_build_batch(struct hk_cmd_buffer *cmd)
    batch->geom_count = 0;
    batch->geom_cap = 0;
 
-   VkAccelerationStructureBuildGeometryInfoKHR infos[HK_AS_BUILD_BATCH_MAX];
-   const VkAccelerationStructureBuildRangeInfoKHR
-      *range_ptrs[HK_AS_BUILD_BATCH_MAX];
-   for (uint32_t i = 0; i < count; ++i) {
-      infos[i] = entries[i].info;
-      infos[i].pGeometries = geometries + entries[i].geom_offset;
-      infos[i].ppGeometries = NULL;
-      range_ptrs[i] = ranges + entries[i].geom_offset;
+   VkAccelerationStructureBuildGeometryInfoKHR stack_infos[HK_AS_BUILD_BATCH_STACK];
+   const VkAccelerationStructureBuildRangeInfoKHR *stack_ranges[HK_AS_BUILD_BATCH_STACK];
+   VkAccelerationStructureBuildGeometryInfoKHR *infos = stack_infos;
+   const VkAccelerationStructureBuildRangeInfoKHR **range_ptrs = stack_ranges;
+   if (count > HK_AS_BUILD_BATCH_STACK) {
+      infos = malloc(count * sizeof(*infos));
+      range_ptrs = malloc(count * sizeof(*range_ptrs));
    }
+   if (infos && range_ptrs) {
+      for (uint32_t i = 0; i < count; ++i) {
+         infos[i] = entries[i].info;
+         infos[i].pGeometries = geometries + entries[i].geom_offset;
+         infos[i].ppGeometries = NULL;
+         range_ptrs[i] = ranges + entries[i].geom_offset;
+      }
 
-   cmd->state.as_build_batch_flushing = true;
-   hk_m5_exec_build_acceleration_structures(hk_cmd_buffer_to_handle(cmd),
-                                            count, infos, range_ptrs, 0);
-   cmd->state.as_build_batch_flushing = false;
+      cmd->state.as_build_batch_flushing = true;
+      hk_m5_exec_build_acceleration_structures(hk_cmd_buffer_to_handle(cmd),
+                                               count, infos, range_ptrs, 0);
+      cmd->state.as_build_batch_flushing = false;
+   } else {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   if (infos != stack_infos)
+      free(infos);
+   if (range_ptrs != stack_ranges)
+      free(range_ptrs);
 
    /* Keep the storage for the next batch. */
    if (!batch->entries) {

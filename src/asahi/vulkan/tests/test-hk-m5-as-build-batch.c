@@ -273,7 +273,8 @@ main(void)
           batches[3].types[0] == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR);
    assert(cmd.state.as_build_batch.count == 0);
 
-   /* 6. Capacity overflow (HK_AS_BUILD_BATCH_MAX + 1) auto-flushes at 64. */
+   /* 6. Capacity overflow (HK_AS_BUILD_BATCH_MAX + 1) auto-flushes at the
+    * cap, past the stack arrays of a flush (HK_AS_BUILD_BATCH_STACK). */
    for (uint32_t i = 0; i < HK_AS_BUILD_BATCH_MAX + 1; ++i) {
       record_blas(fake_as(200 + i), fake_as(200 + i),
                   VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
