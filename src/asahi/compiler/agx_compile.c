@@ -5557,6 +5557,20 @@ agx_m5_find_comparand(const struct util_dynarray *comparands, agx_index src)
  * 32-bit register, so widen the destination and narrow the exact low half. */
 /* Form a full-width product from narrow indices with two shifted adds.
  * Keep the extension modifiers on their original operands. */
+static enum agx_fcond
+agx_fcond_mirror(enum agx_fcond cond)
+{
+   switch (cond) {
+   case AGX_FCOND_LT:  return AGX_FCOND_GT;
+   case AGX_FCOND_GT:  return AGX_FCOND_LT;
+   case AGX_FCOND_LE:  return AGX_FCOND_GE;
+   case AGX_FCOND_GE:  return AGX_FCOND_LE;
+   case AGX_FCOND_LTN: return AGX_FCOND_GTN;
+   case AGX_FCOND_GTN: return AGX_FCOND_LTN;
+   default:            return cond;
+   }
+}
+
 void
 agx_lower_m5_alu_operands(agx_context *ctx)
 {
@@ -5573,14 +5587,48 @@ agx_lower_m5_alu_operands(agx_context *ctx)
    agx_foreach_instr_global_safe(ctx, I) {
       /* M5 has no grounded compare-select whose compared operands carry |x|
        * or -x: the AGX3C packer refuses every such FCMPSEL form, and FCMP and
-       * BREAK_IF_FCMP become FCMPSEL after register allocation. Materialize a
-       * modified register/uniform comparand as its own exact move here, after
-       * the optimizer has folded what it can, as the agx3c series did. */
+       * BREAK_IF_FCMP become FCMPSEL after register allocation. Mirror
+       * non-tied negated comparisons before materializing remaining modifiers
+       * as moves, as the agx3c series did. */
       if (I->op == AGX_OPCODE_FCMP || I->op == AGX_OPCODE_FCMPSEL ||
           I->op == AGX_OPCODE_BREAK_IF_FCMP) {
          if (comparand_block != v_block) {
             util_dynarray_clear(&comparands);
             comparand_block = v_block;
+         }
+
+         const bool tied =
+            I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4 &&
+            (agx_is_equiv(I->src[0], I->src[2]) ||
+             agx_is_equiv(I->src[1], I->src[3]) ||
+             agx_is_equiv(I->src[0], I->src[3]) ||
+             agx_is_equiv(I->src[1], I->src[2]));
+
+         if (!ctx->key->dev.emit_agx3d && !tied && I->nr_srcs >= 2 &&
+             !I->src[0].abs && !I->src[1].abs) {
+            if (I->src[0].type != AGX_INDEX_IMMEDIATE &&
+                I->src[1].type != AGX_INDEX_IMMEDIATE &&
+                I->src[0].neg && I->src[1].neg) {
+               I->src[0].neg = false;
+               I->src[1].neg = false;
+               I->fcond = agx_fcond_mirror(I->fcond);
+            } else {
+               for (unsigned s = 0; s < 2; ++s) {
+                  agx_index *reg = &I->src[s];
+                  agx_index *imm = &I->src[1 - s];
+                  if (reg->type != AGX_INDEX_IMMEDIATE && reg->neg &&
+                      imm->type == AGX_INDEX_IMMEDIATE &&
+                      imm->value <= UINT8_MAX && !imm->neg) {
+                     reg->neg = false;
+                     if (imm->value & 0x7fu)
+                        imm->value ^= 0x80u;
+                     else
+                        imm->value = 0;
+                     I->fcond = agx_fcond_mirror(I->fcond);
+                     break;
+                  }
+               }
+            }
          }
 
          for (unsigned s = 0; s < 2 && s < I->nr_srcs; ++s) {
@@ -22494,6 +22542,13 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    NIR_PASS(canonical_minmax_progress, nir, agx_nir_opt_canonical_minmax);
    if (canonical_minmax_progress)
       NIR_PASS(_, nir, nir_opt_dce);
+
+   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d) {
+      bool fminmax_neg_progress = false;
+      NIR_PASS(fminmax_neg_progress, nir, agx_nir_opt_fminmax_neg);
+      if (fminmax_neg_progress)
+         NIR_PASS(_, nir, nir_opt_dce);
+   }
 
    /* G18G (emit_agx3d) is gated out until verified on G18G hardware. */
    if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d) {
