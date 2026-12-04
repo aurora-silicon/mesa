@@ -11733,20 +11733,14 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
                   (bindings[i].opaque[0] & ~BITFIELD_RANGE(2, 3)) | (5u << 2);
          }
          /* Varying Counts packs smooth at bit 0, flat at bit 8 and linear
-          * (noperspective) at bit 16; the record below uses the same layout. */
-         const unsigned interpolation_shift =
-            !color ? 0 : color->perspective ? 0 : color->smooth ? 16 : 8;
+          * (noperspective) at bit 16; the record below uses the same layout.
+          * Any mix of 32-bit smooth/flat/linear exports summing to
+          * vs->uvs.user_size (including unread VS outputs classified as smooth
+          * alongside linear or flat FS bindings) fits HAL300 general_varyings. */
          const uint32_t counts = batch->linked_varyings.counts_32.opaque[0];
-         /* Flat beside one interpolated mode: smooth or linear, matching the
-          * reference binding, together covering every exported component. */
-         const bool counts_ok = (!color || mixed_cf)
-            ? !(counts >> 24) &&
-              (!color || mixed_interp ||
-               (((counts >> 8) & 0xff) &&
-                ((counts >> (color->perspective ? 16 : 0)) & 0xff) == 0)) &&
-              (counts & 0xff) + ((counts >> 8) & 0xff) +
-                    ((counts >> 16) & 0xff) == vs->uvs.user_size
-            : counts == (vs->uvs.user_size << interpolation_shift);
+         const bool counts_ok = !(counts >> 24) &&
+            ((counts & 0xff) + ((counts >> 8) & 0xff) +
+             ((counts >> 16) & 0xff)) == vs->uvs.user_size;
          if (batch->generate_primitive_id ||
              batch->linked_varyings.counts_16.opaque[0] != 0 || !counts_ok) {
             /* Every other refusal in this profile is named; this one used to
@@ -11822,12 +11816,16 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
     * single-mode shape also stops at eight varying components and three
     * coefficient bindings (agx_ppp_hal300_graphics_core_pack); a colour
     * layout past either limit takes the linker's counts instead. */
+   const uint32_t counts_32 = batch->linked_varyings.counts_32.opaque[0];
+   const unsigned interpolation_shift =
+      !color ? 0 : color->perspective ? 0 : color->smooth ? 16 : 8;
+   const bool single_mode_counts =
+      color_varying && counts_32 == (vs->uvs.user_size << interpolation_shift);
    const bool general_varyings =
       position_only ||
       (color_varying &&
        (mixed_cf || (!color->perspective && color->smooth) ||
-        vs->uvs.user_size > 8 || cf->nr_bindings > 3));
-   const uint32_t counts_32 = batch->linked_varyings.counts_32.opaque[0];
+        !single_mode_counts || vs->uvs.user_size > 8 || cf->nr_bindings > 3));
 
    const struct pipe_stencil_state disabled_stencil = {0};
    const struct pipe_stencil_state *front_stencil_state =
@@ -11877,8 +11875,9 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       .vertex_varying_components = vs->uvs.user_size,
       .fragment_varying_components =
          !color_varying ? 0
-         : mixed_cf ? (counts_32 & 0xff) + ((counts_32 >> 16) & 0xff)
-                    : vs->uvs.user_size,
+         : (mixed_cf || !single_mode_counts)
+              ? (counts_32 & 0xff) + ((counts_32 >> 16) & 0xff)
+              : vs->uvs.user_size,
       .interpolation = !color_varying || color->perspective
                           ? AGX_PPP_HAL300_SMOOTH
                           : color->smooth ? AGX_PPP_HAL300_LINEAR
