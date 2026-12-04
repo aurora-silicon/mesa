@@ -269,7 +269,7 @@ ail_get_linear_pixel_B(const struct ail_layout *layout, ASSERTED unsigned level,
    assert(layout->sample_count_sa == 1 &&
           "Strided linear multisampling unsupported");
 
-   return ail_get_layer_offset_B(layout, z_px) +
+   return ail_get_layer_level_B(layout, z_px, level) +
           (y_px * ail_get_linear_stride_B(layout, level)) +
           (x_px * util_format_get_blocksize(layout->format));
 }
