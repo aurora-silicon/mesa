@@ -154,6 +154,8 @@ TEST(AGX2PureNirOpts, Unrolls64IterAndRuntimeCountedLoops)
          key.dev.encoding = AGX_ISA_ENCODING_AGX2;
          key.dev.soft_fault = soft_fault;
 
+         agx_preprocess_nir(b.shader);
+
          agx_shader_part part = {};
          ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
          EXPECT_GT(part.info.main_size, 0u);
@@ -206,6 +208,8 @@ TEST(AGX2PureNirOpts, Unrolls64IterAndRuntimeCountedLoops)
          key.dev.encoding = AGX_ISA_ENCODING_AGX2;
          key.dev.soft_fault = soft_fault;
          key.no_preamble = true;
+
+         agx_preprocess_nir(b.shader);
 
          agx_shader_part part = {};
          ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
