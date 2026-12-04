@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_query_pool.h"
+#include "as_properties.h"
 #include "hk_query_oq.h"
 #include "hk_frame_anatomy.h"
 
@@ -215,6 +216,30 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
    }
    if (!accelerationStructureCount || !hk_query_command_cs(cmd))
       return;
+   if (dev->m5_native_as) {
+      const uint32_t count = accelerationStructureCount;
+      if (count > UINT32_MAX / sizeof(struct libagx_agx3_as_property)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+      struct agx_ptr upload =
+         hk_pool_alloc(cmd, count * sizeof(struct libagx_agx3_as_property), 8);
+      if (!upload.cpu)
+         return;
+      assert(!pool->handle && !pool->avail_shift);
+      struct libagx_agx3_as_property *entries = upload.cpu;
+      for (uint32_t i = 0; i < count; ++i) {
+         VK_FROM_HANDLE(vk_acceleration_structure, as, pAccelerationStructures[i]);
+         entries[i] = (struct libagx_agx3_as_property){
+            .image = ALIGN_POT(vk_acceleration_structure_get_va(as), UINT64_C(1024)),
+            .report = hk_query_report_addr(dev, pool, firstQuery + i),
+            .available = hk_query_available_addr(pool, firstQuery + i),
+         };
+      }
+      libagx_agx3_as_property_batch(cmd, agx_1d(count), AGX_BARRIER_ALL,
+                                    upload.gpu, count, kind);
+      return;
+   }
    for (uint32_t i = 0; i < accelerationStructureCount; ++i) {
       VK_FROM_HANDLE(vk_acceleration_structure, as, pAccelerationStructures[i]);
       if (soft_as) {

@@ -3,6 +3,14 @@
  */
 #include "compiler/libcl/libcl.h"
 #include "gen1_as.h"
+#include "as_properties.h"
+
+KERNEL(32)
+libagx_agx3_as_property_batch(constant struct libagx_agx3_as_property *entries,
+                              uint32_t count, uint32_t kind)
+{
+   libagx_agx3_write_as_property(entries, cl_global_id.x, count, kind);
+}
 
 static inline uint64_t
 gen1_serial_handles(global uint64_t *image,
