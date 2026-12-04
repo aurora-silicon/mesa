@@ -1357,6 +1357,11 @@ struct agx_screen {
    /* Lock to protect syncobj usage vs. destruction in context destroy */
    struct u_rwlock destroy_lock;
 
+   /* Shared executable shader code suballocator (dev.code_alloc) */
+   simple_mtx_t code_heap_lock;
+   struct agx_bo *code_heap_chunk;
+   uint32_t code_heap_offset;
+
    float heap_memory_percent;
 };
 

@@ -898,7 +898,24 @@ agx_sync_foreign_writer(struct agx_context *ctx, struct agx_resource *rsrc)
    }
 }
 
-static void
+static bool
+agx_active_fb_uses_resource(struct agx_context *ctx, struct agx_resource *rsrc)
+{
+   struct pipe_resource *prsrc = &rsrc->base;
+   unsigned idx;
+   BITSET_FOREACH_SET(idx, ctx->batches.active, AGX_MAX_BATCHES) {
+      struct agx_batch *batch = &ctx->batches.slots[idx];
+      if (batch->key.zsbuf.texture == prsrc || batch->key.resolve == prsrc)
+         return true;
+      for (unsigned i = 0; i < batch->key.nr_cbufs; ++i) {
+         if (batch->key.cbufs[i].texture == prsrc)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
 agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
                     unsigned level,
                     unsigned usage, /* a combination of PIPE_MAP_x */
@@ -908,7 +925,7 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
     * will ensure correct ordering automatically.
     */
    if (staging_blit)
-      return;
+      return true;
 
    /* Before the validity test: a write on another context need not have
     * marked the level valid here. */
@@ -920,7 +937,7 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
     * mip levels on the CPU and some on the GPU, without stalling.
     */
    if (!agx_resource_valid(rsrc, level))
-      return;
+      return true;
 
    /* Upgrade DISCARD_RANGE to WHOLE_RESOURCE if the whole resource is
     * being mapped.
@@ -940,13 +957,13 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
 
    /* If the access is unsynchronized, there's nothing to do */
    if (usage & PIPE_MAP_UNSYNCHRONIZED)
-      return;
+      return true;
 
    /* If the range being accessed is uninitialized, we do not need to sync. */
    if (rsrc->base.target == PIPE_BUFFER && !(rsrc->bo->flags & AGX_BO_SHARED) &&
        !util_ranges_intersect(&rsrc->valid_buffer_range, box->x,
                               box->x + box->width))
-      return;
+      return true;
 
    /* Everything after this needs the context, which is not safe for
     * unsynchronized transfers when we claim
@@ -954,40 +971,75 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
     */
    assert(!(usage & PIPE_MAP_UNSYNCHRONIZED));
 
+   /* Reclaim already-retired batches first (non-blocking) so finished batches
+    * release their BOs before we decide whether to shadow or sync. */
+   while (agx_cleanup_batches(ctx) >= 0) {}
+
+   /* Whole-resource discard write can orphan a submitted writer/reader BO
+    * without waiting on the GPU, as long as no unsubmitted active framebuffer
+    * still references this pipe_resource directly. */
+   if ((usage & PIPE_MAP_WRITE) && (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) &&
+       !agx_active_fb_uses_resource(ctx, rsrc)) {
+      if (!agx_any_batch_uses_resource(ctx, rsrc)) {
+         rsrc->shadowed_bytes = 0;
+         return true;
+      }
+      if (agx_shadow(ctx, rsrc, false))
+         return true;
+   }
+
+   /* Honor D3D10_DDI_MAP_FLAG_DONOTWAIT / PIPE_MAP_DONTBLOCK instead of
+    * blocking on in-flight GPU work. */
+   if (usage & PIPE_MAP_DONTBLOCK) {
+      struct agx_batch *writer = agx_writer_get(ctx, rsrc->bo->handle);
+      if (writer &&
+          (agx_batch_is_active(writer) || agx_batch_is_submitted(writer)))
+         return false;
+      if (!(usage & PIPE_MAP_WRITE))
+         return true;
+      if (!agx_any_batch_uses_resource(ctx, rsrc)) {
+         rsrc->shadowed_bytes = 0;
+         return true;
+      }
+      if (!(rsrc->base.flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
+          agx_shadow(ctx, rsrc, true))
+         return true;
+      return false;
+   }
+
    /* Reading or writing from the CPU requires syncing writers. */
    agx_sync_writer(ctx, rsrc, "Unsynchronized CPU transfer");
 
    /* Additionally, writing needs readers synced. */
    if (!(usage & PIPE_MAP_WRITE))
-      return;
+      return true;
 
-   /* Reclaim already-retired batches first (non-blocking) so finished readers
-    * release their BOs to the cache and do not trigger spurious shadowing or
-    * sync stalls on subsequent CPU uploads. */
+   /* Reclaim any batches that finished during writer sync. */
    while (agx_cleanup_batches(ctx) >= 0) {}
 
    /* If there are no readers, we're done. We check at the start to
-    * avoid expensive shadowing paths or duplicated checks in this hapyp path.
+    * avoid expensive shadowing paths or duplicated checks in this happy path.
     */
    if (!agx_any_batch_uses_resource(ctx, rsrc)) {
       rsrc->shadowed_bytes = 0;
-      return;
+      return true;
    }
 
    /* There are readers. Try to invalidate the resource to avoid a sync */
    if ((usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) &&
        agx_shadow(ctx, rsrc, false))
-      return;
+      return true;
 
    /* Or try to shadow it */
    if (!(rsrc->base.flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
        agx_shadow(ctx, rsrc, true))
-      return;
+      return true;
 
    /* Otherwise, we need to sync */
    agx_sync_readers(ctx, rsrc, "Unsynchronized write");
 
    rsrc->shadowed_bytes = 0;
+   return true;
 }
 
 /*
@@ -1217,7 +1269,8 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
       (resource->target != PIPE_BUFFER && rsrc->bo &&
        (rsrc->bo->flags & AGX_BO_NO_CPU_MAP) != 0);
 
-   agx_prepare_for_map(ctx, rsrc, level, usage, box, staging_blit);
+   if (!agx_prepare_for_map(ctx, rsrc, level, usage, box, staging_blit))
+      return NULL;
 
    struct agx_device *dev = agx_device(pctx->screen);
    const bool trace_read = (dev->chip == AGX_CHIP_G18G || agx_chip_g17_m5(dev->chip)) &&
@@ -1934,6 +1987,10 @@ agx_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
    struct agx_screen *screen = agx_screen(ctx->base.screen);
 
    agx_flush_all(ctx, "Gallium flush");
+#ifdef _WIN32
+   if (screen->dev.is_d3dkmt)
+      agx_d3dkmt_flush_queue(&screen->dev, ctx->queue_id);
+#endif
 
    if ((flags & PIPE_FLUSH_END_OF_FRAME) &&
        unlikely(screen->dev.debug & AGX_DBG_PERF)) {
@@ -2480,31 +2537,30 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    agx_scratch_init(agx_device(screen), &ctx->scratch_cs);
 
 #ifdef _WIN32
-   /* Pre-warm batch BOs (8 x 512 KiB Encoder + G17 VDM alias + CPU map,
-    * 4 x 1 MiB batch pool + CPU map, 4 x 1 MiB executable pipeline pool +
-    * CPU map) into bo_cache while the GPU is idle so pipelined multi-frame
-    * rendering never stalls mid-frame on WDDM VidMm UpdateGpuVirtualAddress
-    * drains. Sizes must match AGX_POOL_SLAB_SIZE so agx_bo_cache_entry_fits
-    * hits the cache. */
+   /* Pre-warm 24 batch BOs (24 x 128 KiB Encoder + G17 VDM alias + CPU map,
+    * 24 x 64 KiB batch pool + CPU map, 16 x 64 KiB executable pipeline pool +
+    * CPU map = 5.5 MiB total) into bo_cache while the GPU is idle so a full
+    * 24-batch WinUI 3 / DWM frame never stalls mid-frame on WDDM VidMm
+    * CreateAllocation2 / UpdateGpuVirtualAddress drains. */
    {
-      struct agx_bo *warm[16] = {0};
+      struct agx_bo *warm[64] = {0};
       unsigned nwarm = 0;
-      for (unsigned k = 0; k < 8; ++k) {
-         struct agx_bo *enc = agx_bo_create(dev, 0x80000, 0, 0, "Encoder warm");
+      for (unsigned k = 0; k < 24; ++k) {
+         struct agx_bo *enc = agx_bo_create(dev, 0x20000, 0, 0, "Encoder warm");
          if (enc) {
             (void)agx_bo_map(enc);
             if (agx_native_graphics(dev))
                (void)agx_bo_get_g17p_vdm_alias(dev, enc);
             warm[nwarm++] = enc;
          }
-         if (k < 4) {
-            struct agx_bo *bp = agx_bo_create(dev, AGX_POOL_SLAB_SIZE, 0, 0,
-                                              "Batch pool warm");
-            if (bp) {
-               (void)agx_bo_map(bp);
-               warm[nwarm++] = bp;
-            }
-            struct agx_bo *pp = agx_bo_create(dev, AGX_POOL_SLAB_SIZE, 0,
+         struct agx_bo *bp = agx_bo_create(dev, 65536u, 0, 0,
+                                           "Batch pool warm");
+         if (bp) {
+            (void)agx_bo_map(bp);
+            warm[nwarm++] = bp;
+         }
+         if (k < 16) {
+            struct agx_bo *pp = agx_bo_create(dev, 65536u, 0,
                                               AGX_BO_LOW_VA | AGX_BO_EXEC,
                                               "Pipeline pool warm");
             if (pp) {
@@ -3109,6 +3165,11 @@ agx_destroy_screen(struct pipe_screen *pscreen)
 #endif
 
    agx_bo_unreference(&screen->dev, screen->rodata);
+   if (screen->code_heap_chunk) {
+      agx_bo_unreference(&screen->dev, screen->code_heap_chunk);
+      screen->code_heap_chunk = NULL;
+   }
+   simple_mtx_destroy(&screen->code_heap_lock);
    u_transfer_helper_destroy(pscreen->transfer_helper);
    agx_close_device(&screen->dev);
 #ifdef _WIN32
@@ -3192,10 +3253,47 @@ agx_get_cl_cts_version(struct pipe_screen *pscreen)
    return NULL;
 }
 
+#define AGX_GALLIUM_CODE_CHUNK_SIZE (1024 * 1024)
+#define AGX_GALLIUM_CODE_ALIGNMENT  256
+
+static struct agx_bo *
+agx_gallium_code_alloc(struct agx_device *dev, size_t size, uint32_t *offset)
+{
+   struct agx_screen *screen = container_of(dev, struct agx_screen, dev);
+   struct agx_bo *bo = NULL;
+
+   simple_mtx_lock(&screen->code_heap_lock);
+   uint32_t at = ALIGN_POT(screen->code_heap_offset, AGX_GALLIUM_CODE_ALIGNMENT);
+   if (!screen->code_heap_chunk || size > screen->code_heap_chunk->size ||
+       at > screen->code_heap_chunk->size - size) {
+      struct agx_bo *chunk = agx_bo_create(
+         dev, MAX2(AGX_GALLIUM_CODE_CHUNK_SIZE, size), 0,
+         AGX_BO_EXEC | AGX_BO_LOW_VA, "Shader code heap");
+      if (!chunk || !agx_bo_map(chunk)) {
+         agx_bo_unreference(dev, chunk);
+         goto out;
+      }
+      agx_bo_unreference(dev, screen->code_heap_chunk);
+      screen->code_heap_chunk = chunk;
+      at = 0;
+   }
+
+   screen->code_heap_offset = at + size;
+   *offset = at;
+   bo = screen->code_heap_chunk;
+   agx_bo_reference(bo);
+
+out:
+   simple_mtx_unlock(&screen->code_heap_lock);
+   return bo;
+}
+
 static struct pipe_screen *
 agx_screen_init_common(struct agx_screen *agx_screen)
 {
    struct pipe_screen *screen = &agx_screen->pscreen;
+   simple_mtx_init(&agx_screen->code_heap_lock, mtx_plain);
+   agx_screen->dev.code_alloc = agx_gallium_code_alloc;
 
    /* G18G's packer has grounded half-precision forms for only part of what
     * mediump lowering produces (half FSEL/ADD/FMA with immediates or abs
@@ -3368,12 +3466,13 @@ agx_screen_create_d3dkmt(const struct agx_kmt_luid *luid,
    return screen;
 }
 
-struct pipe_resource *
-agx_resource_from_d3dkmt_allocation(struct pipe_screen *pscreen,
-                                    const struct pipe_resource *templ,
-                                    uint32_t allocation, size_t size,
-                                    uint32_t linear_stride_B, bool linear,
-                                    bool is_primary)
+static struct pipe_resource *
+agx_resource_from_d3dkmt_allocation_impl(struct pipe_screen *pscreen,
+                                         const struct pipe_resource *templ,
+                                         uint32_t allocation, size_t size,
+                                         uint32_t linear_stride_B, bool linear,
+                                         bool is_primary, bool flags_known,
+                                         uint32_t kmd_flags)
 {
    struct agx_device *dev = agx_device(pscreen);
    struct agx_resource *rsc = CALLOC_STRUCT(agx_resource);
@@ -3397,9 +3496,12 @@ agx_resource_from_d3dkmt_allocation(struct pipe_screen *pscreen,
    ail_make_miptree(&rsc->layout);
 
    const size_t import_size = MAX2(size, (size_t)rsc->layout.size_B);
-   rsc->bo = agx_d3dkmt_bo_import_local(
-      dev, allocation, import_size,
-      is_primary ? "D3D11 Primary" : "D3D11 Shared");
+   const char *label = is_primary ? "D3D11 Primary" : "D3D11 Shared";
+   rsc->bo = flags_known
+                ? agx_d3dkmt_bo_import_local_known(dev, allocation, import_size,
+                                                   kmd_flags, label)
+                : agx_d3dkmt_bo_import_local(dev, allocation, import_size,
+                                             label);
    if (!rsc->bo) {
       FREE(rsc);
       return NULL;
@@ -3419,6 +3521,30 @@ agx_resource_from_d3dkmt_allocation(struct pipe_screen *pscreen,
 
    agx_resource_debug(rsc, "D3DKMT Import: ");
    return &rsc->base;
+}
+
+struct pipe_resource *
+agx_resource_from_d3dkmt_allocation(struct pipe_screen *pscreen,
+                                    const struct pipe_resource *templ,
+                                    uint32_t allocation, size_t size,
+                                    uint32_t linear_stride_B, bool linear,
+                                    bool is_primary)
+{
+   return agx_resource_from_d3dkmt_allocation_impl(
+      pscreen, templ, allocation, size, linear_stride_B, linear, is_primary,
+      false, 0u);
+}
+
+struct pipe_resource *
+agx_resource_from_d3dkmt_allocation_known(struct pipe_screen *pscreen,
+                                          const struct pipe_resource *templ,
+                                          uint32_t allocation, size_t size,
+                                          uint32_t linear_stride_B, bool linear,
+                                          bool is_primary, uint32_t kmd_flags)
+{
+   return agx_resource_from_d3dkmt_allocation_impl(
+      pscreen, templ, allocation, size, linear_stride_B, linear, is_primary,
+      true, kmd_flags);
 }
 
 uint32_t
@@ -3478,6 +3604,29 @@ agx_context_sync_all(struct pipe_context *pctx)
    agx_sync_all(agx_context(pctx), "d3d11 resource destroy");
 }
 
+static bool
+agx_batch_references_resource_or_handle(struct agx_batch *batch,
+                                        struct pipe_resource *prsrc,
+                                        struct agx_bo *bo,
+                                        uint32_t uapi_handle)
+{
+   if (bo && agx_batch_uses_bo(batch, bo))
+      return true;
+   if (uapi_handle != 0u) {
+      AGX_BATCH_FOREACH_BO(batch, entry) {
+         if ((*entry)->uapi_handle == uapi_handle)
+            return true;
+      }
+   }
+   if (batch->key.zsbuf.texture == prsrc || batch->key.resolve == prsrc)
+      return true;
+   for (unsigned i = 0; i < batch->key.nr_cbufs; ++i) {
+      if (batch->key.cbufs[i].texture == prsrc)
+         return true;
+   }
+   return false;
+}
+
 void
 agx_context_sync_resource(struct pipe_context *pctx,
                           struct pipe_resource *prsrc)
@@ -3486,12 +3635,19 @@ agx_context_sync_resource(struct pipe_context *pctx,
       return;
    struct agx_context *ctx = agx_context(pctx);
    struct agx_resource *rsrc = agx_resource(prsrc);
+   const uint32_t uapi_handle = rsrc->bo ? rsrc->bo->uapi_handle : 0u;
+   const uint32_t stencil_uapi_handle =
+      (rsrc->separate_stencil && rsrc->separate_stencil->bo)
+         ? rsrc->separate_stencil->bo->uapi_handle
+         : 0u;
 
    /* Reap already-retired batches non-blockingly first so swapchain/DComp
     * surface destruction during window resize never stalls on completed work. */
    while (agx_cleanup_batches(ctx) >= 0) {}
 
-   /* Only sync batches that actually reference this resource's BO. */
+   /* Sync any active or submitted batch referencing this resource, its BO,
+    * its separate stencil plane, or another BO aliasing the same WDDM
+    * allocation handle (hKMAllocation). */
    if (rsrc->bo && agx_any_batch_uses_resource(ctx, rsrc)) {
       agx_sync_writer(ctx, rsrc, "d3d11 resource destroy");
       agx_sync_readers(ctx, rsrc, "d3d11 resource destroy");
@@ -3502,23 +3658,36 @@ agx_context_sync_resource(struct pipe_context *pctx,
       agx_sync_readers(ctx, rsrc->separate_stencil, "d3d11 resource destroy");
    }
 
-   /* Also drop any active batch whose framebuffer key still holds a reference
-    * to prsrc (for example an empty batch opened before unbinding). */
    unsigned idx;
    BITSET_FOREACH_SET(idx, ctx->batches.active, AGX_MAX_BATCHES) {
       struct agx_batch *batch = &ctx->batches.slots[idx];
-      bool matches = (batch->key.zsbuf.texture == prsrc) ||
-                     (batch->key.resolve == prsrc);
-      for (unsigned i = 0; !matches && i < batch->key.nr_cbufs; ++i) {
-         if (batch->key.cbufs[i].texture == prsrc)
-            matches = true;
-      }
+      bool matches =
+         agx_batch_references_resource_or_handle(batch, prsrc, rsrc->bo,
+                                                 uapi_handle) ||
+         (rsrc->separate_stencil &&
+          agx_batch_references_resource_or_handle(
+             batch, &rsrc->separate_stencil->base, rsrc->separate_stencil->bo,
+             stencil_uapi_handle));
       if (!matches)
          continue;
       if (!batch->initialized && !batch->clear && !batch->cdm.bo)
          agx_batch_reset(ctx, batch);
       else
-         agx_sync_batch_for_reason(ctx, batch, "d3d11 resource destroy fb");
+         agx_sync_batch_for_reason(ctx, batch, "d3d11 resource destroy active");
+   }
+
+   BITSET_FOREACH_SET(idx, ctx->batches.submitted, AGX_MAX_BATCHES) {
+      struct agx_batch *batch = &ctx->batches.slots[idx];
+      bool matches =
+         agx_batch_references_resource_or_handle(batch, prsrc, rsrc->bo,
+                                                 uapi_handle) ||
+         (rsrc->separate_stencil &&
+          agx_batch_references_resource_or_handle(
+             batch, &rsrc->separate_stencil->base, rsrc->separate_stencil->bo,
+             stencil_uapi_handle));
+      if (!matches)
+         continue;
+      agx_sync_batch_for_reason(ctx, batch, "d3d11 resource destroy submitted");
    }
 }
 #endif

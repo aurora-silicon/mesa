@@ -187,6 +187,16 @@ build_pipe_template(const D3D11DDIARG_CREATERESOURCE *args,
       templ->bind |= PIPE_BIND_STREAM_OUTPUT;
    if (args->BindFlags & D3D10_DDI_BIND_PRESENT)
       templ->bind |= PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET;
+   /* D3D11_RESOURCE_MISC_GDI_COMPATIBLE (0x200): keep linear so IDXGISurface1::GetDC()
+    * / Map(READWRITE) maps directly without per-frame staging texture alloc + GPU blit
+    * or CPU ail_detile/ail_tile (critical for Notepad RichEdit / D2D GDI interop). */
+   if ((args->MiscFlags & 0x200u) != 0u &&
+       args->ResourceDimension != D3D10DDIRESOURCE_BUFFER &&
+       templ->format != PIPE_FORMAT_NONE &&
+       !util_format_is_depth_or_stencil(templ->format) &&
+       !util_format_is_compressed(templ->format)) {
+      templ->bind |= PIPE_BIND_LINEAR;
+   }
 
    if (args->Usage == D3D10_DDI_USAGE_STAGING) {
       templ->usage = PIPE_USAGE_STAGING;
@@ -492,9 +502,9 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
             dev, hRTResource, alloc_size, alloc_flags, std_desc,
             is_primary, vidpn, &km_res, &km_alloc);
          if (SUCCEEDED(hr) && km_alloc != 0u) {
-            r->prsrc = agx_resource_from_d3dkmt_allocation(
+            r->prsrc = agx_resource_from_d3dkmt_allocation_known(
                dev->screen, &templ, km_alloc, (size_t)alloc_size,
-               row_bytes, true /* linear */, is_primary);
+               row_bytes, true /* linear */, is_primary, alloc_flags);
             if (!r->prsrc) {
                D3DDDICB_DEALLOCATE dealloc;
                memset(&dealloc, 0, sizeof(dealloc));
@@ -633,9 +643,9 @@ aurora_OpenResource(D3D10DDI_HDEVICE hDevice,
       templ.bind |= PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET;
 
    aurora_lock(dev);
-   r->prsrc = agx_resource_from_d3dkmt_allocation(
+   r->prsrc = agx_resource_from_d3dkmt_allocation_known(
       dev->screen, &templ, oi->hAllocation, (size_t)priv->size,
-      row_pitch, true /* linear */, is_primary);
+      row_pitch, true /* linear */, is_primary, priv->flags);
    aurora_unlock(dev);
 
    if (!r->prsrc) {

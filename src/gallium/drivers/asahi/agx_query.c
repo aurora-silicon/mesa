@@ -14,6 +14,9 @@
 #include "agx_abi.h"
 #include "agx_bo.h"
 #include "agx_device.h"
+#ifdef _WIN32
+#include "asahi/lib/agx_device_d3dkmt.h"
+#endif
 #include "agx_public.h"
 #include "agx_state.h"
 #include "libagx.h"
@@ -231,6 +234,14 @@ is_query_busy(struct agx_context *ctx, struct agx_query *query, bool submit)
             agx_flush_batch_for_reason(ctx, &ctx->batches.slots[i],
                                        "Query result availability");
       }
+   }
+
+   if (busy) {
+#ifdef _WIN32
+      struct agx_device *dev = agx_device(ctx->base.screen);
+      if (dev->is_d3dkmt)
+         agx_d3dkmt_flush_queue(dev, ctx->queue_id);
+#endif
    }
 
    return busy;

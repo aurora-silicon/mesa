@@ -443,6 +443,7 @@ struct aurora_device {
    struct aurora_srv *srvs[AURORA_STAGE_COUNT][AURORA_MAX_SRVS];
    UINT max_srv_slot[AURORA_STAGE_COUNT];
    UINT bound_srv_count[AURORA_STAGE_COUNT];
+   UINT bound_srv_ssbo_count[AURORA_STAGE_COUNT];
    bool srv_dirty[AURORA_STAGE_COUNT];
    bool uav_dirty[AURORA_STAGE_COUNT];
 

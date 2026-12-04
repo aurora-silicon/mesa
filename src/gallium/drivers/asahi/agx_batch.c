@@ -126,7 +126,14 @@ agx_batch_mark_complete(struct agx_batch *batch)
 struct agx_encoder
 agx_encoder_allocate(struct agx_batch *batch, struct agx_device *dev)
 {
-   struct agx_bo *bo = agx_bo_create(dev, 0x80000, 0, 0, "Encoder");
+#ifdef _WIN32
+   /* 128 KiB covers typical DWM/WinUI3 passes while still leaving 2x the
+    * 64 KiB CDM headroom check, cutting per-batch WC memory 4x vs 512 KiB. */
+   const size_t enc_size = 0x20000;
+#else
+   const size_t enc_size = 0x80000;
+#endif
+   struct agx_bo *bo = agx_bo_create(dev, enc_size, 0, 0, "Encoder");
    if (!bo)
       return (struct agx_encoder){0};
    uint8_t *map = agx_bo_map(bo);
@@ -391,21 +398,47 @@ agx_batch_init(struct agx_context *ctx,
    batch->primary_cbuf0_sampled = false;
 
    agx_bo_reference(screen->rodata);
+#ifdef _WIN32
+   /* On Windows WDDM, WinUI 3 / DWM spawns 20-28 short render batches per
+    * frame. Use 64 KiB initial slabs (matching D3DKMT 64 KiB allocation
+    * granularity) and lazy-allocate pipeline_pool so clears/blits/compute
+    * don't burn 2 MiB of WC pages per batch. */
+   agx_pool_init_size(&batch->pool, dev, "Batch pool", 0, 65536u, true);
+   agx_pool_init_size(&batch->pipeline_pool, dev, "Batch executable low VA pool",
+                      AGX_BO_LOW_VA | AGX_BO_EXEC, 65536u, false);
+#else
    agx_pool_init(&batch->pool, dev, "Batch pool", 0, true);
    agx_pool_init(&batch->pipeline_pool, dev, "Batch executable low VA pool",
                  AGX_BO_LOW_VA | AGX_BO_EXEC, true);
+#endif
 
-   /* Reuse storage across batches; both allocations are context-owned. */
+   /* Reuse storage across batches; all allocations are context-owned (ralloc). */
    if (!batch->bo_list.set) {
       batch->bo_list.set = _mesa_pointer_set_create(ctx);
       util_dynarray_init(&batch->bo_list.list, ctx);
       batch->bo_list.ranges = _mesa_pointer_hash_table_create(ctx);
       util_dynarray_init(&batch->bo_list.range_list, ctx);
+      util_dynarray_init(&batch->cdm_dispatch, ctx);
+      util_dynarray_init(&batch->scissor, ctx);
+      util_dynarray_init(&batch->depth_bias, ctx);
+      util_dynarray_init(&batch->timestamps, ctx);
+      util_dynarray_init(&batch->g17p_vdm_aliases, ctx);
+      util_dynarray_init(&batch->faulttrace_cmdbuf, ctx);
+      util_dynarray_init(&batch->m5_render_programs, ctx);
+      util_dynarray_init(&batch->m5_compute_programs, ctx);
    } else {
       _mesa_set_clear(batch->bo_list.set, NULL);
       util_dynarray_clear(&batch->bo_list.list);
       _mesa_hash_table_clear(batch->bo_list.ranges, NULL);
       util_dynarray_clear(&batch->bo_list.range_list);
+      util_dynarray_clear(&batch->cdm_dispatch);
+      util_dynarray_clear(&batch->scissor);
+      util_dynarray_clear(&batch->depth_bias);
+      util_dynarray_clear(&batch->timestamps);
+      util_dynarray_clear(&batch->g17p_vdm_aliases);
+      util_dynarray_clear(&batch->faulttrace_cmdbuf);
+      util_dynarray_clear(&batch->m5_render_programs);
+      util_dynarray_clear(&batch->m5_compute_programs);
    }
 
    if (agx_batch_is_compute(batch)) {
@@ -417,14 +450,6 @@ agx_batch_init(struct agx_context *ctx,
       memset(&batch->cdm, 0, sizeof(batch->cdm));
    }
 
-   util_dynarray_init(&batch->cdm_dispatch, ctx);
-   util_dynarray_init(&batch->scissor, ctx);
-   util_dynarray_init(&batch->depth_bias, ctx);
-   util_dynarray_init(&batch->timestamps, ctx);
-   util_dynarray_init(&batch->g17p_vdm_aliases, ctx);
-   util_dynarray_init(&batch->faulttrace_cmdbuf, ctx);
-   util_dynarray_init(&batch->m5_render_programs, ctx);
-   util_dynarray_init(&batch->m5_compute_programs, ctx);
    memset(&batch->m5_tile_program, 0, sizeof(batch->m5_tile_program));
    batch->m5_shader_writes = false;
    batch->faulttrace_seqid = 0;
@@ -625,14 +650,14 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
    agx_pool_cleanup(&batch->pipeline_pool);
 
    util_dynarray_clear(&batch->bo_list.list);
-   util_dynarray_fini(&batch->cdm_dispatch);
-   util_dynarray_fini(&batch->scissor);
-   util_dynarray_fini(&batch->depth_bias);
-   util_dynarray_fini(&batch->timestamps);
-   util_dynarray_fini(&batch->g17p_vdm_aliases);
-   util_dynarray_fini(&batch->faulttrace_cmdbuf);
-   util_dynarray_fini(&batch->m5_render_programs);
-   util_dynarray_fini(&batch->m5_compute_programs);
+   util_dynarray_clear(&batch->cdm_dispatch);
+   util_dynarray_clear(&batch->scissor);
+   util_dynarray_clear(&batch->depth_bias);
+   util_dynarray_clear(&batch->timestamps);
+   util_dynarray_clear(&batch->g17p_vdm_aliases);
+   util_dynarray_clear(&batch->faulttrace_cmdbuf);
+   util_dynarray_clear(&batch->m5_render_programs);
+   util_dynarray_clear(&batch->m5_compute_programs);
 
    if (!(dev->debug & (AGX_DBG_TRACE | AGX_DBG_SYNC))) {
       agx_batch_print_stats(dev, batch);
@@ -1718,6 +1743,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
 
    struct agx_submit_virt virt = {.ring_idx = ctx->virt_ring_idx};
 #ifdef _WIN32
+   virt.defer_submit = dev->is_d3dkmt &&
+                       dev->params.max_commands_per_submission >= 2 &&
+                       !(dev->debug & (AGX_DBG_TRACE | AGX_DBG_SYNC | AGX_DBG_SCRATCH));
    struct agx_primary_write_set primary_writes = {0};
    struct agx_primary_write_set primary_reads = {0};
    if (dev->primary_write_contract) {

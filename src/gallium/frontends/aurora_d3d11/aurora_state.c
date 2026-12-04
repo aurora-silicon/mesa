@@ -1447,12 +1447,23 @@ aurora_sync_stage_resources(struct aurora_device *dev, enum aurora_stage stage)
                                       unbind_cnt, views);
       }
       dev->bound_srv_count[stage] = max_tex;
-      if (max_srv_ssbo > AURORA_SSBO_SRV_BASE) {
+      UINT new_srv_ssbo_cnt =
+         (max_srv_ssbo > AURORA_SSBO_SRV_BASE)
+            ? (max_srv_ssbo - AURORA_SSBO_SRV_BASE)
+            : 0u;
+      UINT prev_srv_ssbo_cnt = dev->bound_srv_ssbo_count[stage];
+      UINT sync_srv_ssbo_cnt = MAX2(new_srv_ssbo_cnt, prev_srv_ssbo_cnt);
+      if (sync_srv_ssbo_cnt > 0u) {
+         if (!ssbos_init) {
+            memset(&ssbos[AURORA_SSBO_SRV_BASE], 0,
+                   sync_srv_ssbo_cnt * sizeof(ssbos[0]));
+         }
          dev->pctx->set_shader_buffers(
             dev->pctx, mst, AURORA_SSBO_SRV_BASE,
-            max_srv_ssbo - AURORA_SSBO_SRV_BASE,
+            sync_srv_ssbo_cnt,
             &ssbos[AURORA_SSBO_SRV_BASE], 0u);
       }
+      dev->bound_srv_ssbo_count[stage] = new_srv_ssbo_cnt;
       dev->srv_dirty[stage] = false;
    }
 

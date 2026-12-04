@@ -34,17 +34,26 @@ agx_pool_alloc_backing(struct agx_pool *pool, size_t bo_sz)
 }
 
 void
-agx_pool_init(struct agx_pool *pool, struct agx_device *dev, const char *label,
-              unsigned create_flags, bool prealloc)
+agx_pool_init_size(struct agx_pool *pool, struct agx_device *dev,
+                   const char *label, unsigned create_flags,
+                   unsigned slab_size, bool prealloc)
 {
    memset(pool, 0, sizeof(*pool));
    pool->dev = dev;
    pool->create_flags = create_flags;
+   pool->slab_size = slab_size ? slab_size : POOL_SLAB_SIZE;
    pool->label = label;
    pool->bos = UTIL_DYNARRAY_INIT;
 
    if (prealloc)
-      agx_pool_alloc_backing(pool, POOL_SLAB_SIZE);
+      agx_pool_alloc_backing(pool, pool->slab_size);
+}
+
+void
+agx_pool_init(struct agx_pool *pool, struct agx_device *dev, const char *label,
+              unsigned create_flags, bool prealloc)
+{
+   agx_pool_init_size(pool, dev, label, create_flags, POOL_SLAB_SIZE, prealloc);
 }
 
 void
@@ -68,9 +77,10 @@ agx_pool_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
    unsigned offset = ALIGN_POT(pool->transient_offset, alignment);
 
    /* If we don't fit, allocate a new backing */
-   if (unlikely(bo == NULL || (offset + sz) >= POOL_SLAB_SIZE)) {
+   const unsigned slab_size = pool->slab_size ? pool->slab_size : POOL_SLAB_SIZE;
+   if (unlikely(bo == NULL || (offset + sz) >= bo->size)) {
       struct agx_bo *fresh = agx_pool_alloc_backing(
-         pool, ALIGN_POT(MAX2(POOL_SLAB_SIZE, sz), 16384));
+         pool, ALIGN_POT(MAX2((size_t)slab_size, sz), 16384));
 
       if (unlikely(fresh == NULL)) {
          /* BO creation fails once the kernel has failed this VM (a GPU

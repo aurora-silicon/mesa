@@ -372,10 +372,19 @@ agx_d3dkmt_wait_fence(struct agx_d3dkmt_winsys *ws, agx_kmt_handle fence,
                                         NULL);
 
    {
-      LARGE_INTEGER qpc_freq = {0}, spin_start = {0};
-      if (QueryPerformanceFrequency(&qpc_freq) && qpc_freq.QuadPart > 0) {
+      static LONGLONG cached_qpc_freq = 0;
+      LONGLONG freq = cached_qpc_freq;
+      if (freq <= 0) {
+         LARGE_INTEGER qf = {0};
+         if (QueryPerformanceFrequency(&qf) && qf.QuadPart > 0) {
+            freq = qf.QuadPart;
+            cached_qpc_freq = freq;
+         }
+      }
+      if (freq > 0) {
+         LARGE_INTEGER spin_start = {0};
          QueryPerformanceCounter(&spin_start);
-         LONGLONG spin_budget = (qpc_freq.QuadPart * 500ll) / 1000000ll;
+         LONGLONG spin_budget = (freq * 25ll) / 1000000ll;
          for (;;) {
             state = agx_d3dkmt_cpu_wait_probe(current, values, 1, true, NULL);
             if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
@@ -509,6 +518,29 @@ ctx_get(struct agx_d3dkmt_winsys *ws, uint32_t queue_id)
    return ctx->hContext ? ctx : NULL;
 }
 
+/* Wave D: wait for any deferred async MAP UpdateGpuVirtualAddress operations
+ * before submitting GPU work or tearing down allocations/device. Fast-path
+ * returns immediately when the monitored fence has already retired. */
+static int
+d3dkmt_wait_pending_va(struct agx_d3dkmt_winsys *ws)
+{
+   if (ws == NULL || ws->va_fence == 0)
+      return 0;
+
+   const uint64_t want =
+      __atomic_load_n(&ws->pending_va_fence, __ATOMIC_ACQUIRE);
+   if (want == 0)
+      return 0;
+   if (ws->va_fence_cpu != NULL && *ws->va_fence_cpu >= want)
+      return 0;
+
+   int ret = agx_d3dkmt_wait_fence(ws, ws->va_fence, ws->va_fence_cpu,
+                                   want, AGX_D3DKMT_INFINITE);
+   if (ret != 0)
+      agx_d3dkmt_mark_device_lost(ws, NULL);
+   return ret;
+}
+
 /* -------------------------------------------------------------------------
  * GEM_CREATE / GEM_CLOSE.
  * ------------------------------------------------------------------------- */
@@ -526,6 +558,8 @@ d3dkmt_destroy_record(struct agx_d3dkmt_winsys *ws,
     * and teardown are managed by d3d11/DXGI). */
    if (record->borrowed)
       return;
+
+   (void)d3dkmt_wait_pending_va(ws);
 
    const agx_kmt_handle list[1] = {record->allocation};
    struct agx_kmt_destroyallocation2 destroy = {
@@ -1156,6 +1190,51 @@ agx_d3dkmt_bo_import_external(
 }
 
 struct agx_bo *
+agx_d3dkmt_bo_import_local_known(struct agx_device *dev,
+                                 agx_kmt_handle allocation, size_t size,
+                                 uint32_t kmd_flags, const char *label)
+{
+   if (allocation == 0 || size == 0 ||
+       size > SIZE_MAX - (AIL_PAGESIZE - 1)) {
+      errno = EINVAL;
+      return NULL;
+   }
+
+   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+   struct agx_d3dkmt_allocation_record record = {
+      .allocation = allocation,
+      .external_type = AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32_KMT,
+      .borrowed = true,
+      .cpu_mapping_forbidden = (kmd_flags & AGXW_ALLOC_NO_CPU_MAP) != 0,
+   };
+
+   if (!d3dkmt_make_resident(ws, allocation)) {
+      d3dkmt_log_flushed(
+              "borrowed local known import: MakeResident refused "
+              "allocation=0x%08x errno=%d\n",
+              (unsigned)allocation, errno);
+      return NULL;
+   }
+
+   enum agx_bo_flags flags = AGX_BO_SHARED | AGX_BO_SHAREABLE;
+   if (kmd_flags & (AGXW_ALLOC_PRIMARY | AGXW_ALLOC_DIRECT_SCANOUT))
+      flags |= AGX_BO_PRIMARY;
+   struct agx_bo *bo = d3dkmt_adopt_allocation(
+      dev, size, AIL_PAGESIZE, flags, &record);
+   if (bo == NULL) {
+      d3dkmt_log_flushed(
+              "borrowed local known import: adopt/bind failed for "
+              "allocation=0x%08x errno=%d\n",
+              (unsigned)allocation, errno);
+   }
+   if (bo != NULL) {
+      bo->label = label;
+      p_atomic_set(&bo->refcnt, 1);
+   }
+   return bo;
+}
+
+struct agx_bo *
 agx_d3dkmt_bo_import_local(struct agx_device *dev,
                            agx_kmt_handle allocation, size_t size,
                            const char *label)
@@ -1515,12 +1594,22 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       goto out;
    }
 
+   bool has_non_map = false;
+   for (uint32_t i = 0; i < nops; ++i) {
+      if (uops[i].OperationType != AGX_KMT_UPDATEGPUVA_MAP &&
+          uops[i].OperationType != AGX_KMT_UPDATEGPUVA_MAP_PROTECT) {
+         has_non_map = true;
+         break;
+      }
+   }
+
    /*
-    * The one real semantic change in this op. DRM_IOCTL_ASAHI_VM_BIND returns
-    * with the binding in effect; D3DKMTUpdateGpuVirtualAddress queues page-
-    * table work that completes on a monitored fence. agx_bo_alloc() maps and
-    * then immediately writes through the mapping, so the winsys must restore
-    * the synchronous contract rather than push asynchrony up into Honeykrisp.
+    * Pure MAP/MAP_PROTECT operations only affect GPU UAT page tables (CPU
+    * Lock2 access only requires residency, which MakeResident already made
+    * synchronous). Deferring the monitored-fence wait until the next GPU
+    * submit (or synchronous UNMAP/COPY/destroy) coalesces back-to-back BO
+    * allocations without blocking the CPU per allocation while strictly
+    * preserving Rule A on UNMAP before DestroyAllocation2/DeallocateCb.
     */
    simple_mtx_lock(&ws->lock);
    struct agx_d3dkmt_policy submit_policy;
@@ -1551,9 +1640,19 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       .FenceValue = fence_value,
       .Flags = 1u, /* D3DKMT_UPDATEGPUVIRTUALADDRESS::DoNotWait */
    };
+   bool wait_now = has_non_map || ws->va_fence_cpu == NULL;
    agx_kmt_status st = ws->fns.UpdateGpuVirtualAddress(&update);
-   if (AGX_KMT_SUCCESS(st))
+   if (AGX_KMT_SUCCESS(st)) {
       ws->va_fence_next = completion_value;
+      if (!wait_now) {
+         const uint64_t done = *ws->va_fence_cpu;
+         if (completion_value > done && completion_value - done >= 32u)
+            wait_now = true;
+         else
+            __atomic_store_n(&ws->pending_va_fence, completion_value,
+                             __ATOMIC_RELEASE);
+      }
+   }
    simple_mtx_unlock(&ws->lock);
 
    if (!AGX_KMT_SUCCESS(st)) {
@@ -1584,7 +1683,8 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       goto out;
    }
 
-   if (ws->va_fence_cpu == NULL || *ws->va_fence_cpu < completion_value)
+   if (wait_now &&
+       (ws->va_fence_cpu == NULL || *ws->va_fence_cpu < completion_value))
       ret = agx_d3dkmt_wait_fence(ws, ws->va_fence, ws->va_fence_cpu,
                                   completion_value, AGX_D3DKMT_INFINITE);
    else
@@ -2085,6 +2185,314 @@ staging_for(struct agx_device *dev, struct agx_d3dkmt_ctx *ctx, uint32_t size,
    return bo;
 }
 
+static uint32_t
+d3dkmt_count_hw_cmds(const uint8_t *cmdbuf, uint32_t size)
+{
+   uint32_t off = 0;
+   uint32_t hw = 0;
+
+   while (off < size) {
+      if ((uint64_t)off + sizeof(struct drm_asahi_cmd_header) > (uint64_t)size)
+         return 0;
+      struct drm_asahi_cmd_header hdr;
+      memcpy(&hdr, cmdbuf + off, sizeof(hdr));
+      if ((uint64_t)off + sizeof(hdr) + hdr.size > (uint64_t)size)
+         return 0;
+      if (hdr.cmd_type == DRM_ASAHI_CMD_RENDER ||
+          hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE) {
+         hw++;
+      } else if (hdr.cmd_type != DRM_ASAHI_SET_RENDER_RESOURCES &&
+                 hdr.cmd_type != DRM_ASAHI_SET_COMPUTE_RESOURCES &&
+                 hdr.cmd_type != DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS) {
+         return 0;
+      }
+      off += (uint32_t)sizeof(hdr) + hdr.size;
+   }
+   return hw;
+}
+
+static int
+d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
+{
+   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+   if (ws == NULL)
+      return 0;
+
+   struct agx_d3dkmt_ctx *ctx = NULL;
+   for (;;) {
+      AcquireSRWLockExclusive(&ws->sync_avail_lock);
+      uint64_t seq = ws->sync_avail_seq;
+      ReleaseSRWLockExclusive(&ws->sync_avail_lock);
+
+      simple_mtx_lock(&ws->lock);
+      ctx = ctx_get(ws, queue_id);
+      if (ctx == NULL) {
+         simple_mtx_unlock(&ws->lock);
+         return 0;
+      }
+      if (!ctx->defer_flushing) {
+         if (ctx->defer_hw_cmds == 0) {
+            simple_mtx_unlock(&ws->lock);
+            return 0;
+         }
+         if (ws->device_lost || ctx->submit_failed || ctx->submit_refs != 0) {
+            simple_mtx_unlock(&ws->lock);
+            errno = (ws->device_lost || ctx->submit_failed) ? EIO : EBUSY;
+            return -1;
+         }
+         ctx->submit_refs = 1;
+         ctx->defer_flushing = true;
+         ws->active_submits++;
+         break;
+      }
+      simple_mtx_unlock(&ws->lock);
+
+      AcquireSRWLockExclusive(&ws->sync_avail_lock);
+      if (ws->sync_avail_seq == seq)
+         SleepConditionVariableSRW(&ws->sync_avail_cv, &ws->sync_avail_lock, 5, 0);
+      ReleaseSRWLockExclusive(&ws->sync_avail_lock);
+   }
+
+   const unsigned staging_slot = ctx->staging_slot;
+   const uint32_t cmdbuf_size = ctx->defer_cmdbuf_size;
+   const uint32_t submit_flags = ctx->defer_flags;
+   const struct agx_primary_write_set primary_writes = ctx->defer_primary_writes;
+   const struct agx_primary_write_set primary_reads = ctx->defer_primary_reads;
+   const uint32_t n_wait = ctx->defer_wait_count;
+   agx_kmt_handle waits[AGX_D3DKMT_DEFER_MAX_WAITS];
+   uint64_t wait_values[AGX_D3DKMT_DEFER_MAX_WAITS];
+   if (n_wait > 0) {
+      memcpy(waits, ctx->defer_waits, n_wait * sizeof(waits[0]));
+      memcpy(wait_values, ctx->defer_wait_values, n_wait * sizeof(wait_values[0]));
+   }
+   const uint32_t n_out = ctx->defer_sig_count;
+   uint32_t sig_handles[AGX_D3DKMT_DEFER_MAX_OUT_SYNCS];
+   agx_kmt_handle signals[AGX_D3DKMT_DEFER_MAX_OUT_SYNCS + 1];
+   uint64_t signal_values[AGX_D3DKMT_DEFER_MAX_OUT_SYNCS + 1];
+   for (uint32_t i = 0; i < n_out; ++i) {
+      sig_handles[i] = ctx->defer_sigs[i].handle;
+      signals[i] = ctx->defer_sigs[i].kmt;
+      signal_values[i] = ctx->defer_sigs[i].val;
+   }
+   const uint64_t retire = ++ctx->fence_next;
+   signals[n_out] = ctx->fence;
+   signal_values[n_out] = retire;
+   const uint32_t n_sig = n_out + 1;
+   const agx_kmt_handle hContext = ctx->hContext;
+   simple_mtx_unlock(&ws->lock);
+
+   int ret = -1;
+   size_t staging_offset = 0;
+   struct agx_bo *staging =
+      staging_for(dev, ctx,
+                  (uint32_t)sizeof(struct agxw_dma_header) + cmdbuf_size,
+                  &staging_offset);
+   if (staging == NULL) {
+      errno = ENOMEM;
+      goto out;
+   }
+
+   uint8_t *map_base = agx_bo_map(staging);
+   if (map_base == NULL) {
+      errno = ENOMEM;
+      goto out;
+   }
+   uint8_t *map = map_base + staging_offset;
+
+   struct agxw_dma_header dma = {
+      .magic = AGXW_DMA_MAGIC,
+      .header_size = sizeof(dma),
+      .cmdbuf_size = cmdbuf_size,
+   };
+   memcpy(map, &dma, sizeof(dma));
+   memcpy(map + sizeof(dma), ctx->defer_cmdbuf, cmdbuf_size);
+
+   const size_t priv_capacity = sizeof(struct agxw_submit_private_v3) +
+      (AGXW_MAX_READ_RANGES_PER_SUBMIT +
+       (dev->primary_write_contract ? AGXW_MAX_PRIMARY_WRITE_RANGES : 0)) *
+         sizeof(struct agxw_submit_read_range);
+   if (ctx->priv_scratch_cap < priv_capacity) {
+      void *buf = malloc(priv_capacity);
+      if (buf == NULL) {
+         errno = ENOMEM;
+         goto out;
+      }
+      free(ctx->priv_scratch);
+      ctx->priv_scratch = buf;
+      ctx->priv_scratch_cap = priv_capacity;
+   }
+   struct agxw_submit_private_v3 *priv =
+      (struct agxw_submit_private_v3 *)ctx->priv_scratch;
+   memset(priv, 0, sizeof(*priv));
+   struct agxw_submit_read_range *read_ranges =
+      (struct agxw_submit_read_range *)(priv + 1);
+   uint32_t named_bos = 0;
+   if (d3dkmt_build_read_set(
+          dev, staging, primary_reads.observed ? &primary_reads : NULL,
+          read_ranges, &priv->read_range_count, &named_bos) != 0) {
+      if (agx_d3dkmt_v6_first(ws, AGX_D3DKMT_V6_READ_SET))
+         d3dkmt_log_flushed("agxw-v6: refused kind=read-set errno=%d (more than %u ranges, "
+                            "or a range outside the user window)\n",
+                            errno, AGXW_MAX_READ_RANGES_PER_SUBMIT);
+      goto out;
+   }
+   priv->base.version = AGXW_SUBMIT_PRIVATE_VERSION_V3;
+   priv->base.struct_size = sizeof(*priv);
+   priv->base.in_sync_count = 0;
+   priv->base.out_sync_count = 0;
+   priv->base.flags = AGXW_SUBMIT_READ_SET_COMPLETE |
+      ((submit_flags & AGX_SUBMIT_WRITE_SET_COMPLETE)
+          ? AGXW_SUBMIT_WRITE_SET_COMPLETE : 0);
+   uint32_t priv_size = (uint32_t)sizeof(*priv) +
+      priv->read_range_count * sizeof(*read_ranges);
+   if (dev->primary_write_contract) {
+      struct agxw_submit_private_v6 *v6 = (void *)priv;
+      v6->base.version = AGXW_AGREE_SUBMIT_VERSION;
+      v6->base.flags = AGXW_AGREE_V6_FLAGS;
+      v6->primary_write_range_count = primary_writes.count;
+      struct agxw_submit_read_range *writes = read_ranges + v6->read_range_count;
+      for (unsigned i = 0; i < primary_writes.count; i++)
+         writes[i] = (struct agxw_submit_read_range){
+            primary_writes.ranges[i].address, primary_writes.ranges[i].size};
+      priv_size += primary_writes.count * sizeof(*writes);
+   }
+   if (agxw_submit_private_validate_layout(&priv->base, priv_size,
+                                           &ws->policy.layout) != 0) {
+      errno = EINVAL;
+      goto out;
+   }
+   if (agx_bo_sync_for_device(
+          staging, 0,
+          (size_t)sizeof(struct agxw_dma_header) + cmdbuf_size))
+      goto out;
+
+   if (d3dkmt_wait_pending_va(ws) != 0)
+      goto out;
+
+   if (n_wait > 0) {
+      struct agx_kmt_waitsyncfromgpu wait = {
+         .hContext = hContext,
+         .ObjectCount = n_wait,
+         .ObjectHandleArray = waits,
+         .MonitoredFenceValueArray = wait_values,
+      };
+      agx_kmt_status st = ws->fns.WaitForSynchronizationObjectFromGpu(&wait);
+      if (!AGX_KMT_SUCCESS(st)) {
+         ret = agx_d3dkmt_fail(st);
+         agx_d3dkmt_mark_device_lost(ws, ctx);
+         goto out;
+      }
+   }
+
+   struct agx_kmt_submitcommand cmd = {
+      .Commands = staging->va->addr + staging_offset,
+      .CommandLength = (uint32_t)sizeof(struct agxw_dma_header) + cmdbuf_size,
+      .pPrivateDriverData = priv,
+      .PrivateDriverDataSize = priv_size,
+      .BroadcastContextCount = 1,
+      .BroadcastContext = {hContext},
+   };
+   agx_kmt_status st = ws->fns.SubmitCommand(&cmd);
+   if (!AGX_KMT_SUCCESS(st)) {
+      ret = agx_d3dkmt_fail(st);
+      agx_d3dkmt_mark_device_lost(ws, ctx);
+      goto out;
+   }
+
+   struct agx_kmt_signalsyncfromgpu signal = {
+      .hContext = hContext,
+      .ObjectCount = n_sig,
+      .ObjectHandleArray = signals,
+      .MonitoredFenceValueArray = signal_values,
+   };
+   st = ws->fns.SignalSynchronizationObjectFromGpu(&signal);
+   if (!AGX_KMT_SUCCESS(st)) {
+      ret = agx_d3dkmt_fail(st);
+      agx_d3dkmt_mark_completion_unknown(ws, ctx);
+      goto out;
+   }
+
+   simple_mtx_lock(&ws->lock);
+   for (uint32_t i = 0; i < n_out; ++i) {
+      struct agx_d3dkmt_sync *e =
+         agx_d3dkmt_sync_table_get(&ws->syncs, sig_handles[i]);
+      if (e != NULL && signal_values[i] > e->submitted)
+         e->submitted = signal_values[i];
+   }
+   ctx->staging_retire[staging_slot] = retire;
+   ctx->staging_slot = (staging_slot + 1) % AGX_D3DKMT_STAGING_RING;
+   simple_mtx_unlock(&ws->lock);
+   ret = 0;
+
+out:
+   simple_mtx_lock(&ws->lock);
+   ctx->defer_cmdbuf_size = 0;
+   ctx->defer_hw_cmds = 0;
+   ctx->defer_flags = 0;
+   ctx->defer_sig_count = 0;
+   ctx->defer_wait_count = 0;
+   memset(&ctx->defer_primary_writes, 0, sizeof(ctx->defer_primary_writes));
+   memset(&ctx->defer_primary_reads, 0, sizeof(ctx->defer_primary_reads));
+   ctx->defer_flushing = false;
+   assert(ctx->submit_refs == 1 && ws->active_submits > 0);
+   ctx->submit_refs = 0;
+   ws->active_submits--;
+   simple_mtx_unlock(&ws->lock);
+   agx_d3dkmt_notify_sync_avail(ws);
+   return ret;
+}
+
+int
+agx_d3dkmt_flush_queue(struct agx_device *dev, uint32_t queue_id)
+{
+   if (dev == NULL)
+      return 0;
+   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+   if (ws == NULL)
+      return 0;
+   if (queue_id != 0)
+      return d3dkmt_flush_ctx(dev, queue_id);
+
+   uint32_t ids[16];
+   uint32_t count = 0;
+   simple_mtx_lock(&ws->lock);
+   for (uint32_t i = 0; i < ws->ctx_capacity && count < ARRAY_SIZE(ids); ++i) {
+      if (ws->ctxs[i].hContext != 0 &&
+          (ws->ctxs[i].defer_hw_cmds > 0 || ws->ctxs[i].defer_flushing))
+         ids[count++] = i + 1;
+   }
+   simple_mtx_unlock(&ws->lock);
+
+   int ret = 0;
+   for (uint32_t i = 0; i < count; ++i) {
+      if (d3dkmt_flush_ctx(dev, ids[i]) != 0)
+         ret = -1;
+   }
+   return ret;
+}
+
+int
+agx_d3dkmt_flush_hcontext(struct agx_d3dkmt_winsys *ws, agx_kmt_handle hContext)
+{
+   if (ws == NULL || ws->dev == NULL)
+      return 0;
+   if (hContext == 0)
+      return agx_d3dkmt_flush_queue(ws->dev, 0);
+
+   uint32_t queue_id = 0;
+   simple_mtx_lock(&ws->lock);
+   for (uint32_t i = 0; i < ws->ctx_capacity; ++i) {
+      if (ws->ctxs[i].hContext == hContext) {
+         if (ws->ctxs[i].defer_hw_cmds > 0 || ws->ctxs[i].defer_flushing)
+            queue_id = i + 1;
+         break;
+      }
+   }
+   simple_mtx_unlock(&ws->lock);
+
+   return queue_id != 0 ? d3dkmt_flush_ctx(ws->dev, queue_id) : 0;
+}
+
 /*
  * DRM_IOCTL_ASAHI_SUBMIT carries in-syncs, the command stream and out-syncs in
  * ONE ioctl. Under the contract that becomes:
@@ -2194,6 +2602,249 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       errno = EINVAL;
       return -1;
    }
+
+   /* Flush any foreign contexts holding deferred batches that this submit's
+    * in_syncs depend on before resolving waits or queuing work. */
+   if (n_in > 0) {
+      agx_kmt_handle foreign_ctxs[8];
+      uint32_t n_foreign = 0;
+      simple_mtx_lock(&ws->lock);
+      struct agx_d3dkmt_ctx *self = ctx_get(ws, submit->queue_id);
+      agx_kmt_handle self_h = self ? self->hContext : 0;
+      for (uint32_t i = 0; i < n_in; ++i) {
+         struct agx_d3dkmt_sync *s =
+            agx_d3dkmt_sync_table_get(&ws->syncs, syncs[i].handle);
+         if (s == NULL || s->last_signal_ctx == 0 || s->last_signal_ctx == self_h)
+            continue;
+         if (!agx_d3dkmt_hcontext_has_deferred_locked(ws, s->last_signal_ctx))
+            continue;
+         bool dup = false;
+         for (uint32_t j = 0; j < n_foreign; ++j) {
+            if (foreign_ctxs[j] == s->last_signal_ctx) {
+               dup = true;
+               break;
+            }
+         }
+         if (!dup && n_foreign < ARRAY_SIZE(foreign_ctxs))
+            foreign_ctxs[n_foreign++] = s->last_signal_ctx;
+      }
+      simple_mtx_unlock(&ws->lock);
+      for (uint32_t i = 0; i < n_foreign; ++i) {
+         if (agx_d3dkmt_flush_hcontext(ws, foreign_ctxs[i]) != 0)
+            return -1;
+      }
+   }
+
+   /* Wave C: coalesce sequential deferred submits on the same FIFO context
+    * into one multi-command KMD submission (up to max_commands_per_submission). */
+   const uint32_t max_cmds =
+      MIN2(dev->params.max_commands_per_submission, AGX_D3DKMT_DEFER_MAX_CMDS);
+   const uint32_t hw_cmds =
+      (virt && virt->defer_submit && max_cmds >= 2 &&
+       submit->cmdbuf_size > 0 &&
+       submit->cmdbuf_size <= AGX_D3DKMT_DEFER_MAX_BYTES &&
+       n_out <= AGX_D3DKMT_DEFER_MAX_OUT_SYNCS)
+         ? d3dkmt_count_hw_cmds((const uint8_t *)(uintptr_t)submit->cmdbuf,
+                                submit->cmdbuf_size)
+         : 0u;
+   if (hw_cmds > 0 && hw_cmds <= max_cmds) {
+      const struct agx_primary_write_set *preads = virt ? virt->primary_reads : NULL;
+      for (unsigned attempt = 0; attempt < 2; ++attempt) {
+         simple_mtx_lock(&ws->lock);
+         struct agx_d3dkmt_ctx *dctx = ctx_get(ws, submit->queue_id);
+         if (dctx == NULL) {
+            simple_mtx_unlock(&ws->lock);
+            errno = EINVAL;
+            return -1;
+         }
+         if (dctx->defer_flushing) {
+            simple_mtx_unlock(&ws->lock);
+            if (d3dkmt_flush_ctx(dev, submit->queue_id) != 0)
+               return -1;
+            continue;
+         }
+         if (ws->device_lost || dctx->submit_failed || dctx->submit_refs != 0) {
+            simple_mtx_unlock(&ws->lock);
+            errno = (ws->device_lost || dctx->submit_failed) ? EIO : EBUSY;
+            return -1;
+         }
+
+         uint32_t dn_wait = 0;
+         agx_kmt_handle dwaits[AGX_D3DKMT_DEFER_MAX_WAITS];
+         uint64_t dwait_vals[AGX_D3DKMT_DEFER_MAX_WAITS];
+         bool too_many_waits = false;
+         for (uint32_t i = 0; i < n_in; ++i) {
+            struct agx_d3dkmt_sync *s =
+               agx_d3dkmt_sync_table_get(&ws->syncs, syncs[i].handle);
+            if (s == NULL) {
+               simple_mtx_unlock(&ws->lock);
+               errno = EINVAL;
+               return -1;
+            }
+            uint64_t wval = syncs[i].sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ
+                               ? (s->timeline_offset + syncs[i].timeline_value)
+                               : agx_d3dkmt_binary_wait_value(s);
+            if (s->cpu_va != NULL && *s->cpu_va >= wval)
+               continue;
+            if (s->last_signal_ctx == dctx->hContext && wval <= s->last_signal_val)
+               continue;
+            if (dn_wait >= AGX_D3DKMT_DEFER_MAX_WAITS) {
+               too_many_waits = true;
+               break;
+            }
+            dwaits[dn_wait] = s->kmt;
+            dwait_vals[dn_wait] = wval;
+            dn_wait++;
+         }
+         if (too_many_waits) {
+            simple_mtx_unlock(&ws->lock);
+            break; /* flush deferred below and execute direct path */
+         }
+
+         /* Validate out_sync handles and count non-duplicate slots needed. */
+         uint32_t extra_sigs = 0;
+         for (uint32_t i = 0; i < n_out; ++i) {
+            struct agx_d3dkmt_sync *e =
+               agx_d3dkmt_sync_table_get(&ws->syncs, syncs[n_in + i].handle);
+            if (e == NULL) {
+               simple_mtx_unlock(&ws->lock);
+               errno = EINVAL;
+               return -1;
+            }
+            bool found = false;
+            for (uint32_t j = 0; j < dctx->defer_sig_count; ++j) {
+               if (dctx->defer_sigs[j].kmt == e->kmt) {
+                  found = true;
+                  break;
+               }
+            }
+            if (!found)
+               extra_sigs++;
+         }
+
+         struct agx_primary_write_set merged_writes;
+         struct agx_primary_write_set merged_reads;
+         bool need_flush_first = false;
+         if (dctx->defer_hw_cmds > 0) {
+            merged_writes = dctx->defer_primary_writes;
+            if (dev->primary_write_contract && primary != NULL)
+               agx_primary_write_merge(&merged_writes, primary);
+            merged_reads = dctx->defer_primary_reads;
+            if (preads && preads->observed && !preads->conservative_primaries &&
+                !preads->incomplete && merged_reads.observed &&
+                !merged_reads.conservative_primaries && !merged_reads.incomplete) {
+               agx_primary_write_merge(&merged_reads, preads);
+               if (merged_reads.incomplete) {
+                  merged_reads.conservative_primaries = true;
+                  merged_reads.incomplete = false;
+               }
+            } else if (!preads || !preads->observed ||
+                       preads->conservative_primaries || preads->incomplete) {
+               merged_reads.observed = true;
+               merged_reads.conservative_primaries = true;
+               merged_reads.incomplete = false;
+            }
+            if (dn_wait > 0 ||
+                dctx->defer_hw_cmds + hw_cmds > max_cmds ||
+                dctx->defer_cmdbuf_size + submit->cmdbuf_size > AGX_D3DKMT_DEFER_MAX_BYTES ||
+                dctx->defer_flags != submit->flags ||
+                (dev->primary_write_contract && merged_writes.incomplete) ||
+                dctx->defer_sig_count + extra_sigs > AGX_D3DKMT_DEFER_MAX_OUT_SYNCS) {
+               need_flush_first = true;
+            }
+         } else {
+            if (dev->primary_write_contract && primary != NULL)
+               merged_writes = *primary;
+            else
+               memset(&merged_writes, 0, sizeof(merged_writes));
+            if (preads && preads->observed)
+               merged_reads = *preads;
+            else
+               memset(&merged_reads, 0, sizeof(merged_reads));
+         }
+
+         if (need_flush_first) {
+            simple_mtx_unlock(&ws->lock);
+            if (d3dkmt_flush_ctx(dev, submit->queue_id) != 0)
+               return -1;
+            continue;
+         }
+
+         if (dctx->defer_cmdbuf == NULL) {
+            dctx->defer_cmdbuf = malloc(AGX_D3DKMT_DEFER_MAX_BYTES);
+            if (dctx->defer_cmdbuf == NULL) {
+               simple_mtx_unlock(&ws->lock);
+               break;
+            }
+         }
+         if (dctx->defer_hw_cmds == 0) {
+            dctx->defer_flags = submit->flags;
+            dctx->defer_wait_count = dn_wait;
+            if (dn_wait > 0) {
+               memcpy(dctx->defer_waits, dwaits, dn_wait * sizeof(dwaits[0]));
+               memcpy(dctx->defer_wait_values, dwait_vals, dn_wait * sizeof(dwait_vals[0]));
+            }
+         }
+         dctx->defer_primary_writes = merged_writes;
+         dctx->defer_primary_reads = merged_reads;
+         memcpy(dctx->defer_cmdbuf + dctx->defer_cmdbuf_size,
+                (const void *)(uintptr_t)submit->cmdbuf, submit->cmdbuf_size);
+         dctx->defer_cmdbuf_size += submit->cmdbuf_size;
+         dctx->defer_hw_cmds += hw_cmds;
+
+         for (uint32_t i = 0; i < n_out; ++i) {
+            const struct drm_asahi_sync *src = &syncs[n_in + i];
+            struct agx_d3dkmt_sync *e =
+               agx_d3dkmt_sync_table_get(&ws->syncs, src->handle);
+            uint64_t v;
+            if (src->sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ) {
+               v = e->timeline_offset + src->timeline_value;
+            } else {
+               e->base = agx_d3dkmt_binary_reset_base(e);
+               v = agx_d3dkmt_binary_signal_value(e, NULL);
+            }
+            if (v > e->last_request)
+               e->last_request = v;
+            e->last_signal_ctx = dctx->hContext;
+            e->last_signal_val = v;
+
+            bool updated = false;
+            for (uint32_t j = 0; j < dctx->defer_sig_count; ++j) {
+               if (dctx->defer_sigs[j].kmt == e->kmt) {
+                  if (v > dctx->defer_sigs[j].val) {
+                     dctx->defer_sigs[j].val = v;
+                     dctx->defer_sigs[j].handle = src->handle;
+                  }
+                  updated = true;
+                  break;
+               }
+            }
+            if (!updated && dctx->defer_sig_count < AGX_D3DKMT_DEFER_MAX_OUT_SYNCS) {
+               dctx->defer_sigs[dctx->defer_sig_count++] =
+                  (struct agx_d3dkmt_deferred_sig){
+                     .handle = src->handle,
+                     .kmt = e->kmt,
+                     .val = v,
+                  };
+            }
+         }
+
+         const uint32_t kick_cmds = MIN2(max_cmds, AGX_D3DKMT_DEFER_KICK_CMDS);
+         const bool flush_now =
+            (dctx->defer_hw_cmds >= kick_cmds) ||
+            (dev->primary_write_contract && primary != NULL && primary->count > 0);
+         simple_mtx_unlock(&ws->lock);
+
+         if (flush_now)
+            return d3dkmt_flush_ctx(dev, submit->queue_id);
+         return 0;
+      }
+   }
+
+   /* Direct submit path: flush any prior deferred commands on this context first
+    * to preserve strict FIFO ordering. */
+   if (d3dkmt_flush_ctx(dev, submit->queue_id) != 0)
+      return -1;
 
    simple_mtx_lock(&ws->lock);
    struct agx_d3dkmt_ctx *ctx = ctx_get(ws, submit->queue_id);
@@ -2402,6 +3053,9 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    signal_values[n_sig] = retire;
    n_sig++;
    simple_mtx_unlock(&ws->lock);
+
+   if (d3dkmt_wait_pending_va(ws) != 0)
+      goto out;
 
    if (n_wait > 0) {
       struct agx_kmt_waitsyncfromgpu wait = {
@@ -3138,6 +3792,8 @@ agx_d3dkmt_queue_last_fence(struct agx_device *dev, uint32_t queue_id,
    *out_sync = 0;
    *out_value = 0;
 
+   (void)agx_d3dkmt_flush_queue(dev, queue_id);
+
    simple_mtx_lock(&ws->lock);
    struct agx_d3dkmt_ctx *ctx = ctx_get(ws, queue_id);
    bool pending = false;
@@ -3157,6 +3813,8 @@ static int
 d3dkmt_queue_destroy(struct agx_device *dev, struct drm_asahi_queue_destroy *q)
 {
    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+
+   (void)agx_d3dkmt_flush_queue(dev, q->queue_id);
 
    simple_mtx_lock(&ws->lock);
    struct agx_d3dkmt_ctx *ctx = ctx_get(ws, q->queue_id);
@@ -3190,6 +3848,7 @@ d3dkmt_queue_destroy(struct agx_device *dev, struct drm_asahi_queue_destroy *q)
          agx_bo_unreference(dev, local.staging[i]);
    }
    free(local.priv_scratch);
+   free(local.defer_cmdbuf);
 
    struct agx_kmt_destroysyncobj d = {.hSyncObject = local.fence};
    ws->fns.DestroySynchronizationObject(&d);
@@ -3702,6 +4361,7 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
    agx_d3dkmt_pool_init(&ws->pool);
    agx_d3dkmt_sync_table_init(&ws->syncs);
 
+   ws->dev = dev;
    dev->hdev = ws;
    dev->fd = -1;
    dev->is_virtio = false;
@@ -3736,6 +4396,8 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
    return true; /* caller then runs agx_open_device() */
 
 fail_device:;
+   (void)d3dkmt_wait_pending_va(ws);
+
    agx_d3dkmt_bridge_wait_teardown(ws);
    agx_d3dkmt_bridge_uninstall(ws);
    d3dkmt_device_lease_release(ws);
@@ -3761,6 +4423,8 @@ agx_d3dkmt_close_device(struct agx_device *dev)
    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
    if (ws == NULL)
       return;
+
+   (void)d3dkmt_wait_pending_va(ws);
 
    agx_d3dkmt_bridge_wait_teardown(ws);
 
@@ -3794,6 +4458,7 @@ agx_d3dkmt_close_device(struct agx_device *dev)
             agx_bo_unreference(dev, ws->ctxs[i].staging[slot]);
       }
       free(ws->ctxs[i].priv_scratch);
+      free(ws->ctxs[i].defer_cmdbuf);
 
       struct agx_kmt_destroysyncobj ds = {.hSyncObject = ws->ctxs[i].fence};
       ws->fns.DestroySynchronizationObject(&ds);

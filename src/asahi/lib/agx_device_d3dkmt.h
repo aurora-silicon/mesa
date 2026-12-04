@@ -109,6 +109,13 @@ struct agx_bo *agx_d3dkmt_bo_import_local(
    struct agx_device *dev, agx_kmt_handle allocation, size_t size,
    const char *label);
 
+/* Fast path for same-process import when the caller just created the
+ * allocation via pfnAllocateCb and already knows its exact size and KMD
+ * allocation flags, skipping the redundant D3DKMTEscape(QUERY_ALLOCATION). */
+struct agx_bo *agx_d3dkmt_bo_import_local_known(
+   struct agx_device *dev, agx_kmt_handle allocation, size_t size,
+   uint32_t kmd_flags, const char *label);
+
 int agx_d3dkmt_bo_export_external(
    struct agx_device *dev, struct agx_bo *bo,
    enum agx_d3dkmt_external_memory_type external_type, uintptr_t *handle);
@@ -131,6 +138,10 @@ struct util_sync_provider *util_sync_provider_d3dkmt(struct agx_device *dev);
 bool agx_d3dkmt_queue_last_fence(struct agx_device *dev, uint32_t queue_id,
                                  agx_kmt_handle *out_sync,
                                  uint64_t *out_value);
+
+/* Flush any deferred coalesced commands queued on `queue_id` (or all queues
+ * when `queue_id == 0`) down to KMD as a single multi-command submission. */
+int agx_d3dkmt_flush_queue(struct agx_device *dev, uint32_t queue_id);
 
 /* Cross-DLL process-shared coordination for D3DKMT GPU VA root (shared TTBR0
  * when vulkan_asahi.dll and AuroraD3D11.dll are both loaded in one process). */

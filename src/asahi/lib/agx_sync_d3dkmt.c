@@ -189,11 +189,44 @@ d3dkmt_syncobj_create(struct util_sync_provider *p, uint32_t flags,
    return 0;
 }
 
+static void
+d3dkmt_flush_deferred_for_handles(struct agx_d3dkmt_winsys *ws,
+                                  const uint32_t *handles, unsigned count)
+{
+   agx_kmt_handle to_flush[8];
+   unsigned n = 0;
+
+   simple_mtx_lock(&ws->lock);
+   for (unsigned i = 0; i < count; ++i) {
+      struct agx_d3dkmt_sync *s =
+         agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
+      if (s == NULL || s->last_signal_ctx == 0)
+         continue;
+      if (!agx_d3dkmt_hcontext_has_deferred_locked(ws, s->last_signal_ctx))
+         continue;
+      bool dup = false;
+      for (unsigned j = 0; j < n; ++j) {
+         if (to_flush[j] == s->last_signal_ctx) {
+            dup = true;
+            break;
+         }
+      }
+      if (!dup && n < ARRAY_SIZE(to_flush))
+         to_flush[n++] = s->last_signal_ctx;
+   }
+   simple_mtx_unlock(&ws->lock);
+
+   for (unsigned i = 0; i < n; ++i)
+      (void)agx_d3dkmt_flush_hcontext(ws, to_flush[i]);
+}
+
 static int
 d3dkmt_syncobj_destroy(struct util_sync_provider *p, uint32_t handle)
 {
    struct agx_d3dkmt_winsys *ws = ws_of(p);
    agx_kmt_handle kmt = 0;
+
+   d3dkmt_flush_deferred_for_handles(ws, &handle, 1);
 
    simple_mtx_lock(&ws->lock);
    struct agx_d3dkmt_sync *s = agx_d3dkmt_sync_table_get(&ws->syncs, handle);
@@ -301,6 +334,7 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
     * forces the submit thread on every in-flight timeline semaphore.
     */
    if (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) {
+      d3dkmt_flush_deferred_for_handles(ws, handles, num_handles);
       for (;;) {
          AcquireSRWLockExclusive(&ws->sync_avail_lock);
          uint64_t seq = ws->sync_avail_seq;
@@ -411,14 +445,34 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
       goto out;
    }
 
-   /* Spin briefly (up to 500 us) on both finite and infinite waits to catch
-    * fast compute kicks and vkQueueWaitIdle roundtrips with zero syscall /
-    * context-switch overhead before blocking in the kernel. */
+   /* Blocking wait: ensure any deferred multi-command batch that will signal
+    * one of these handles has been submitted to KMD before spinning/blocking. */
+   d3dkmt_flush_deferred_for_handles(ws, handles, num_handles);
+   state = agx_d3dkmt_cpu_wait_probe(current, values, num_handles, wait_any,
+                                     first_signaled);
+   if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
+      MemoryBarrier();
+      ret = 0;
+      goto out;
+   }
+
+   /* Spin briefly (up to 50 us) on both finite and infinite waits to catch
+    * fast microsecond kicks with zero syscall overhead without burning a full
+    * CPU core on multi-millisecond WinUI 3 / DWM render waits. */
    ULONGLONG start_ms = (ms != AGX_D3DKMT_INFINITE) ? GetTickCount64() : 0;
-   LARGE_INTEGER qpc_freq = {0}, spin_start = {0};
-   if (QueryPerformanceFrequency(&qpc_freq) && qpc_freq.QuadPart > 0) {
+   static LONGLONG cached_qpc_freq = 0;
+   LONGLONG freq = cached_qpc_freq;
+   if (freq <= 0) {
+      LARGE_INTEGER qf = {0};
+      if (QueryPerformanceFrequency(&qf) && qf.QuadPart > 0) {
+         freq = qf.QuadPart;
+         cached_qpc_freq = freq;
+      }
+   }
+   if (freq > 0) {
+      LARGE_INTEGER spin_start = {0};
       QueryPerformanceCounter(&spin_start);
-      LONGLONG spin_budget = (qpc_freq.QuadPart * 500ll) / 1000000ll;
+      LONGLONG spin_budget = (freq * 50ll) / 1000000ll;
       for (;;) {
          state = agx_d3dkmt_cpu_wait_probe(current, values, num_handles,
                                            wait_any, first_signaled);
@@ -536,6 +590,8 @@ d3dkmt_syncobj_reset(struct util_sync_provider *p, const uint32_t *handles,
 {
    struct agx_d3dkmt_winsys *ws = ws_of(p);
 
+   d3dkmt_flush_deferred_for_handles(ws, handles, handle_count);
+
    simple_mtx_lock(&ws->lock);
    if (ws->device_lost) {
       simple_mtx_unlock(&ws->lock);
@@ -575,6 +631,8 @@ d3dkmt_syncobj_signal(struct util_sync_provider *p, const uint32_t *handles,
 
    if (handle_count == 0)
       return 0;
+
+   d3dkmt_flush_deferred_for_handles(ws, handles, handle_count);
 
    if (handle_count > ARRAY_SIZE(stack_kmt)) {
       kmt = malloc((size_t)handle_count * sizeof(*kmt));
@@ -671,6 +729,8 @@ d3dkmt_syncobj_timeline_signal(struct util_sync_provider *p,
 
    if (handle_count == 0)
       return 0;
+
+   d3dkmt_flush_deferred_for_handles(ws, handles, handle_count);
 
    if (handle_count > ARRAY_SIZE(stack_kmt)) {
       kmt = malloc((size_t)handle_count * sizeof(*kmt));
@@ -833,6 +893,9 @@ d3dkmt_syncobj_transfer(struct util_sync_provider *p, uint32_t dst_handle,
    agx_kmt_handle src_kmt, dst_kmt, ctx;
 
    (void)flags; /* drm.h defines none */
+
+   const uint32_t xfer_handles[2] = {src_handle, dst_handle};
+   d3dkmt_flush_deferred_for_handles(ws, xfer_handles, 2);
 
    simple_mtx_lock(&ws->lock);
    if (ws->device_lost) {

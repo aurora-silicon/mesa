@@ -35,8 +35,34 @@ agx_bucket_index(size_t size)
    return (bucket_index - MIN_BO_CACHE_BUCKET);
 }
 
+static size_t
+agx_bo_round_size(size_t size, enum agx_bo_flags flags)
+{
+#ifdef _WIN32
+   /* D3DKMT allocates in 64 KiB granularity. For private cacheable BOs larger
+    * than 256 KiB (e.g. WinUI 3 / DWM offscreen RTs during resize), quantize
+    * upward to 1/4-POT sub-buckets (<=25% slack, aligned >=64 KiB) so
+    * incremental drag-grow resizing hits bo_cache instead of missing 100%. */
+   size = ALIGN_POT(size, 65536u);
+   if (size > 262144u &&
+       !(flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_NO_CACHE))) {
+      unsigned log2_sz = util_logbase2(size);
+      if (log2_sz >= 18u && log2_sz < 62u) {
+         size_t step = (size_t)1 << (log2_sz - 2u);
+         if (size <= SIZE_MAX - (step - 1u))
+            size = (size + step - 1u) & ~(step - 1u);
+      }
+   }
+   return size;
+#else
+   (void)flags;
+   return ALIGN_POT(size, AIL_PAGESIZE);
+#endif
+}
+
 static struct list_head *
-agx_bucket(struct agx_device *dev, size_t size, uint32_t flags)
+agx_bucket_by_index(struct agx_device *dev, unsigned size_bucket,
+                    uint32_t flags)
 {
    /* Shader, command and resource allocations of the same size often have
     * incompatible flags. Keep their searches apart instead of repeatedly
@@ -45,8 +71,14 @@ agx_bucket(struct agx_device *dev, size_t size, uint32_t flags)
     */
    static_assert(NR_BO_CACHE_FLAG_BUCKETS == 16, "flag hash width");
    const unsigned flag_bucket = (flags * UINT32_C(0x9e3779b9)) >> 28;
-   return &dev->bo_cache.buckets[agx_bucket_index(size) *
-                                NR_BO_CACHE_FLAG_BUCKETS + flag_bucket];
+   return &dev->bo_cache.buckets[size_bucket * NR_BO_CACHE_FLAG_BUCKETS +
+                                 flag_bucket];
+}
+
+static struct list_head *
+agx_bucket(struct agx_device *dev, size_t size, uint32_t flags)
+{
+   return agx_bucket_by_index(dev, agx_bucket_index(size), flags);
 }
 
 static void
@@ -170,26 +202,33 @@ agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
    list_inithead(&purged);
 
    simple_mtx_lock(&dev->bo_cache.lock);
-   struct list_head *bucket = agx_bucket(dev, size, flags);
+   const unsigned base_bucket = agx_bucket_index(size);
+   const unsigned max_bucket = MAX_BO_CACHE_BUCKET - MIN_BO_CACHE_BUCKET;
+   const unsigned end_bucket = MIN2(base_bucket + 1u, max_bucket);
    struct agx_bo *bo = NULL;
 
-   /* Iterate the bucket looking for something suitable */
-   list_for_each_entry_safe(struct agx_bo, entry, bucket, bucket_link) {
-      if (!agx_bo_cache_entry_fits(entry, size, align, flags))
-         continue;
+   /* Search both the floor-POT bucket and the next-higher POT bucket so a
+    * request just below a power-of-two boundary (e.g. 1.9 MiB during window
+    * shrink) reuses a cached BO just above it (2.1 MiB <= 2 * 1.9 MiB). */
+   for (unsigned b = base_bucket; b <= end_bucket && !bo; ++b) {
+      struct list_head *bucket = agx_bucket_by_index(dev, b, flags);
+      list_for_each_entry_safe(struct agx_bo, entry, bucket, bucket_link) {
+         if (!agx_bo_cache_entry_fits(entry, size, align, flags))
+            continue;
 
-      agx_bo_cache_remove_locked(dev, entry);
+         agx_bo_cache_remove_locked(dev, entry);
 
-      /* The kernel may have discarded a purgeable BO's contents under
-       * memory pressure. Such a BO is dead: free it below and keep looking. */
-      if (!agx_bo_cache_advise_willneed(dev, entry)) {
-         list_addtail(&entry->bucket_link, &purged);
-         continue;
+         /* The kernel may have discarded a purgeable BO's contents under
+          * memory pressure. Such a BO is dead: free it below and keep looking. */
+         if (!agx_bo_cache_advise_willneed(dev, entry)) {
+            list_addtail(&entry->bucket_link, &purged);
+            continue;
+         }
+
+         /* This one works, use it */
+         bo = entry;
+         break;
       }
-
-      /* This one works, use it */
-      bo = entry;
-      break;
    }
    simple_mtx_unlock(&dev->bo_cache.lock);
 
@@ -213,24 +252,23 @@ bool
 agx_bo_cache_has(struct agx_device *dev, size_t size, size_t align,
                  uint32_t flags)
 {
-#ifdef _WIN32
-   /* D3DKMT allocates in 64 KiB granularity; match bucket rounding so small
-    * allocations reuse cached 64 KiB BOs instead of missing the cache. */
-   size = ALIGN_POT(size, 65536u);
-#else
-   size = ALIGN_POT(size, AIL_PAGESIZE);
-#endif
    align = MAX2(align, AIL_PAGESIZE);
    if (dev->ops.bo_normalize_flags)
       flags = (uint32_t)dev->ops.bo_normalize_flags(dev, (enum agx_bo_flags)flags);
+   size = agx_bo_round_size(size, (enum agx_bo_flags)flags);
 
    simple_mtx_lock(&dev->bo_cache.lock);
    bool found = false;
-   list_for_each_entry(struct agx_bo, entry, agx_bucket(dev, size, flags),
-                       bucket_link) {
-      if (agx_bo_cache_entry_fits(entry, size, align, flags)) {
-         found = true;
-         break;
+   const unsigned base_bucket = agx_bucket_index(size);
+   const unsigned max_bucket = MAX_BO_CACHE_BUCKET - MIN_BO_CACHE_BUCKET;
+   const unsigned end_bucket = MIN2(base_bucket + 1u, max_bucket);
+   for (unsigned b = base_bucket; b <= end_bucket && !found; ++b) {
+      list_for_each_entry(struct agx_bo, entry,
+                          agx_bucket_by_index(dev, b, flags), bucket_link) {
+         if (agx_bo_cache_entry_fits(entry, size, align, flags)) {
+            found = true;
+            break;
+         }
       }
    }
    simple_mtx_unlock(&dev->bo_cache.lock);
@@ -665,15 +703,11 @@ agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
    bool reused = false;
    assert(size > 0);
 
-   /* BOs are allocated in pages (64 KiB granularity on Windows D3DKMT). */
-#ifdef _WIN32
-   size = ALIGN_POT(size, 65536u);
-#else
-   size = ALIGN_POT(size, AIL_PAGESIZE);
-#endif
+   /* BOs are allocated in pages (64 KiB / sub-bucketed on Windows D3DKMT). */
    align = MAX2(align, AIL_PAGESIZE);
    if (dev->ops.bo_normalize_flags)
       flags = dev->ops.bo_normalize_flags(dev, flags);
+   size = agx_bo_round_size(size, flags);
 
    /* See if we have a BO already in the cache */
    bo = agx_bo_cache_fetch(dev, size, align, flags, true);

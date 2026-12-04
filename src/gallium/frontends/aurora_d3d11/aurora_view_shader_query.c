@@ -2446,7 +2446,9 @@ aurora_flush_locked(struct aurora_device *dev,
    bool need_fence = (out_fence != NULL) ||
                      (dev->pending_event_head != NULL) ||
                      dev->has_unflushed_work;
-   dev->pctx->flush(dev->pctx, need_fence ? &fence : NULL, 0);
+   if (!need_fence)
+      return;
+   dev->pctx->flush(dev->pctx, &fence, 0);
    dev->has_unflushed_work = false;
    if (need_fence) {
       dev->screen->fence_reference(dev->screen, &dev->last_flush_fence, fence);
@@ -2710,17 +2712,26 @@ aurora_Flush(D3D10DDI_HDEVICE hDevice)
 BOOL APIENTRY
 aurora_Flush11_1(D3D10DDI_HDEVICE hDevice, UINT FlushFlags)
 {
-   (void)FlushFlags;
-   aurora_Flush(hDevice);
+   struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
+   if (!dev || !dev->pctx)
+      return FALSE;
+   aurora_lock(dev);
+   /* D3D11_1DDI_FLUSH_UNLESS_NO_COMMANDS (0x1): skip flush when idle. */
+   if ((FlushFlags & 0x1u) && !dev->has_unflushed_work &&
+       dev->pending_clear_count == 0u && dev->pending_event_head == NULL) {
+      aurora_unlock(dev);
+      return FALSE;
+   }
+   aurora_flush_locked(dev, NULL);
+   aurora_unlock(dev);
    return TRUE;
 }
 
 BOOL APIENTRY
 aurora_Flush_WDDM2_0(D3D10DDI_HDEVICE hDevice, UINT FlushFlags, UINT ContextType)
 {
-   (void)FlushFlags; (void)ContextType;
-   aurora_Flush(hDevice);
-   return TRUE;
+   (void)ContextType;
+   return aurora_Flush11_1(hDevice, FlushFlags);
 }
 
 void APIENTRY

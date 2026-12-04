@@ -17,6 +17,24 @@
 #include "agx_d3dkmt.h"
 #include "agx_d3dkmt_core.h"
 #include "agx_m5_va.h"
+#include "agx_primary_write.h"
+
+/* Wave C/D: per-context deferred multi-command coalescing bounds.
+ * KICK_CMDS = 8 streams multi-pass frames (e.g. DWM Mica/Acrylic) onto the
+ * depth-16 GPU pipeline while the CPU encodes subsequent passes, keeping two
+ * back-to-back chunks (8 + 8 = 16) within hardware pipeline depth without
+ * stalling in PendingQueue. */
+#define AGX_D3DKMT_DEFER_MAX_CMDS 16u
+#define AGX_D3DKMT_DEFER_KICK_CMDS 8u
+#define AGX_D3DKMT_DEFER_MAX_BYTES (16384u - 64u)
+#define AGX_D3DKMT_DEFER_MAX_OUT_SYNCS 48u
+#define AGX_D3DKMT_DEFER_MAX_WAITS 8u
+
+struct agx_d3dkmt_deferred_sig {
+   uint32_t handle;
+   agx_kmt_handle kmt;
+   uint64_t val;
+};
 
 /*
  * Staging ring for AGX command buffers.
@@ -30,7 +48,7 @@
  * not reused until the context fence proves the previous submission that used
  * it has retired.
  */
-#define AGX_D3DKMT_STAGING_RING 64
+#define AGX_D3DKMT_STAGING_RING 128
 
 /* The process VA lease: the M5 plan's windows plus, on G17, the
  * driver-window guard reserved ahead of them. */
@@ -68,9 +86,24 @@ struct agx_d3dkmt_ctx {
    /* Reusable submit private-data buffer (avoids per-submit ~8 KB calloc/free). */
    void *priv_scratch;
    size_t priv_scratch_cap;
+
+   /* Wave C: deferred multi-command coalescing buffer for this FIFO context. */
+   uint8_t *defer_cmdbuf;
+   uint32_t defer_cmdbuf_size;
+   uint32_t defer_hw_cmds;
+   uint32_t defer_flags;
+   bool defer_flushing;
+   struct agx_primary_write_set defer_primary_writes;
+   struct agx_primary_write_set defer_primary_reads;
+   struct agx_d3dkmt_deferred_sig defer_sigs[AGX_D3DKMT_DEFER_MAX_OUT_SYNCS];
+   uint32_t defer_sig_count;
+   agx_kmt_handle defer_waits[AGX_D3DKMT_DEFER_MAX_WAITS];
+   uint64_t defer_wait_values[AGX_D3DKMT_DEFER_MAX_WAITS];
+   uint32_t defer_wait_count;
 };
 
 struct agx_d3dkmt_winsys {
+   struct agx_device *dev;
    struct agx_d3dkmt_fns fns;
    struct agx_d3dkmt_policy policy;
    struct agx_kmt_luid luid;
@@ -95,6 +128,7 @@ struct agx_d3dkmt_winsys {
    agx_kmt_handle va_fence;
    const volatile uint64_t *va_fence_cpu;
    uint64_t va_fence_next;
+   uint64_t pending_va_fence;
 
    simple_mtx_t lock; /* guards pool, syncs, sync_cache, ctxs and the staging rings */
    SRWLOCK sync_avail_lock;
@@ -234,6 +268,26 @@ int agx_d3dkmt_wait_paging(struct agx_d3dkmt_winsys *ws, uint64_t value);
 int agx_d3dkmt_create_monitored_fence(struct agx_d3dkmt_winsys *ws,
                                       struct agx_kmt_createsyncobj2 *create,
                                       const char *what);
+
+/* Flush deferred coalesced commands for the context matching `hContext` (or
+ * all contexts if `hContext == 0`). Fast no-op when nothing is deferred. */
+int agx_d3dkmt_flush_hcontext(struct agx_d3dkmt_winsys *ws,
+                              agx_kmt_handle hContext);
+
+/* True when `hContext` currently holds or is flushing deferred commands.
+ * Caller holds ws->lock. */
+static inline bool
+agx_d3dkmt_hcontext_has_deferred_locked(const struct agx_d3dkmt_winsys *ws,
+                                        agx_kmt_handle hContext)
+{
+   if (hContext == 0)
+      return false;
+   for (uint32_t i = 0; i < ws->ctx_capacity; ++i) {
+      if (ws->ctxs[i].hContext == hContext)
+         return ws->ctxs[i].defer_hw_cmds > 0 || ws->ctxs[i].defer_flushing;
+   }
+   return false;
+}
 
 /* Map an NTSTATUS onto the errno a drmIoctl() caller would have seen, and
  * store it in errno. Returns -1 so call sites can `return
