@@ -30,10 +30,12 @@ static void
 create_rtv_common(struct aurora_device *dev, struct aurora_rtv *rtv,
                   struct aurora_resource *res, DXGI_FORMAT fmt,
                   D3D10DDIRESOURCE_TYPE dim, UINT mip, UINT first_layer,
-                  UINT array_size)
+                  UINT array_size, UINT plane_slice)
 {
    memset(rtv, 0, sizeof(*rtv));
-   if (!res || !res->prsrc) {
+   bool is_uv = aurora_view_selects_uv_plane(res, fmt, plane_slice);
+   struct pipe_resource *plane_res = aurora_res_plane_prsrc(res, is_uv);
+   if (!res || !plane_res) {
       /* Per D3D11 UMD DDI contract, CreateRTV may only report E_OUTOFMEMORY
        * (never E_INVALIDARG, which causes d3d11.dll to remove the device). */
       aurora_set_error(dev, E_OUTOFMEMORY);
@@ -41,11 +43,12 @@ create_rtv_common(struct aurora_device *dev, struct aurora_rtv *rtv,
    }
    enum pipe_format pf = aurora_dxgi_to_pipe_format(fmt);
    if (pf == PIPE_FORMAT_NONE)
-      pf = res->prsrc->format;
+      pf = plane_res->format;
 
    rtv->res = res;
    rtv->dxgi_format = fmt;
    rtv->dim = dim;
+   rtv->is_uv_plane = is_uv;
    rtv->surf.format = pf;
    rtv->surf.level = mip;
    rtv->surf.first_layer = first_layer;
@@ -53,7 +56,7 @@ create_rtv_common(struct aurora_device *dev, struct aurora_rtv *rtv,
       (array_size == (UINT)-1 || array_size == 0u)
          ? (MAX2(res->array_size, 1u) - 1u)
          : (first_layer + array_size - 1u);
-   rtv->surf.texture = res->prsrc;
+   rtv->surf.texture = plane_res;
 }
 
 void APIENTRY
@@ -90,7 +93,7 @@ aurora_CreateRTV(D3D10DDI_HDEVICE hDevice,
       break;
    }
    create_rtv_common(dev, rtv, res, pArgs->Format, pArgs->ResourceDimension,
-                     mip, first, count);
+                     mip, first, count, 0u);
 }
 
 void APIENTRY
@@ -106,7 +109,7 @@ aurora_CreateRTV_WDDM2_0(D3D10DDI_HDEVICE hDevice,
       return;
    struct aurora_resource *res =
       (struct aurora_resource *)pArgs->hDrvResource.pDrvPrivate;
-   UINT mip = 0, first = 0, count = 1;
+   UINT mip = 0, first = 0, count = 1, plane = 0;
    switch (pArgs->ResourceDimension) {
    case D3D10DDIRESOURCE_TEXTURE1D:
       mip = pArgs->Tex1D.MipSlice;
@@ -117,6 +120,11 @@ aurora_CreateRTV_WDDM2_0(D3D10DDI_HDEVICE hDevice,
       mip = pArgs->Tex2D.MipSlice;
       first = pArgs->Tex2D.FirstArraySlice;
       count = pArgs->Tex2D.ArraySize;
+#if D3D11DDI_MINOR_HEADER_VERSION >= 6
+      plane = pArgs->Tex2D.PlaneSlice;
+#else
+      plane = pArgs->Tex2D.PlaneIndex;
+#endif
       break;
    case D3D10DDIRESOURCE_TEXTURE3D:
       mip = pArgs->Tex3D.MipSlice;
@@ -127,7 +135,7 @@ aurora_CreateRTV_WDDM2_0(D3D10DDI_HDEVICE hDevice,
       break;
    }
    create_rtv_common(dev, rtv, res, pArgs->Format, pArgs->ResourceDimension,
-                     mip, first, count);
+                     mip, first, count, plane);
 }
 
 void APIENTRY
@@ -152,11 +160,13 @@ aurora_DestroyRTV(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRENDERTARGETVIEW hRTV)
 bool
 aurora_rtv_fill_surface(struct aurora_rtv *rtv, struct pipe_surface *out)
 {
-   if (!rtv || !rtv->res || !rtv->res->prsrc || !out)
+   struct pipe_resource *tex =
+      rtv ? aurora_res_plane_prsrc(rtv->res, rtv->is_uv_plane) : NULL;
+   if (!rtv || !rtv->res || !tex || !out)
       return false;
    *out = rtv->surf;
-   /* Always pull current prsrc so RotateResourceIdentities works transparently! */
-   out->texture = rtv->res->prsrc;
+   /* Always pull current plane prsrc so RotateResourceIdentities works transparently! */
+   out->texture = tex;
    return true;
 }
 
@@ -259,10 +269,12 @@ create_srv_common(struct aurora_device *dev, struct aurora_srv *srv,
                   D3D10DDIRESOURCE_TYPE dim,
                   UINT first_elem, UINT num_elems, UINT buf_flags,
                   UINT most_detailed_mip, UINT mip_levels,
-                  UINT first_array, UINT array_size)
+                  UINT first_array, UINT array_size, UINT plane_slice)
 {
    memset(srv, 0, sizeof(*srv));
-   if (!dev || !dev->pctx || !res || !res->prsrc) {
+   bool is_uv = aurora_view_selects_uv_plane(res, fmt, plane_slice);
+   struct pipe_resource *plane_res = aurora_res_plane_prsrc(res, is_uv);
+   if (!dev || !dev->pctx || !res || !plane_res) {
       /* Per D3D11 UMD DDI contract, CreateSRV may only report E_OUTOFMEMORY
        * (never E_INVALIDARG, which causes d3d11.dll to remove the device). */
       aurora_set_error(dev, E_OUTOFMEMORY);
@@ -273,6 +285,7 @@ create_srv_common(struct aurora_device *dev, struct aurora_srv *srv,
    srv->res_gen = res->gen;
    srv->dxgi_format = fmt;
    srv->dim = dim;
+   srv->is_uv_plane = is_uv;
 
    /* Raw or Structured Buffer SRV -> Gallium SSBO slot (AURORA_SSBO_SRV_BASE + t#) */
    if (dim == D3D11DDIRESOURCE_BUFFEREX &&
@@ -292,7 +305,7 @@ create_srv_common(struct aurora_device *dev, struct aurora_srv *srv,
 
    enum pipe_format pf = aurora_dxgi_to_pipe_format_srv(fmt);
    if (pf == PIPE_FORMAT_NONE)
-      pf = res->prsrc->format;
+      pf = plane_res->format;
 
    struct pipe_sampler_view *t = &srv->templ;
    memset(t, 0, sizeof(*t));
@@ -342,7 +355,7 @@ create_srv_common(struct aurora_device *dev, struct aurora_srv *srv,
                         ? PIPE_TEXTURE_CUBE_ARRAY : PIPE_TEXTURE_CUBE;
          break;
       default:
-         t->target = res->prsrc->target;
+         t->target = plane_res->target;
          break;
       }
       t->u.tex.first_level = most_detailed_mip;
@@ -368,7 +381,7 @@ create_srv_common(struct aurora_device *dev, struct aurora_srv *srv,
    }
 
    aurora_lock(dev);
-   srv->view = dev->pctx->create_sampler_view(dev->pctx, res->prsrc, &srv->templ);
+   srv->view = dev->pctx->create_sampler_view(dev->pctx, plane_res, &srv->templ);
    aurora_unlock(dev);
 }
 
@@ -422,7 +435,7 @@ aurora_CreateSRV(D3D10DDI_HDEVICE hDevice,
       break;
    }
    create_srv_common(dev, srv, res, pArgs->Format, pArgs->ResourceDimension,
-                     fe, ne, bf, mdm, ml, fa, as);
+                     fe, ne, bf, mdm, ml, fa, as, 0u);
 }
 
 void APIENTRY
@@ -438,7 +451,7 @@ aurora_CreateSRV_WDDM2_0(D3D10DDI_HDEVICE hDevice,
       return;
    struct aurora_resource *res =
       (struct aurora_resource *)pArgs->hDrvResource.pDrvPrivate;
-   UINT fe = 0, ne = 0, bf = 0, mdm = 0, ml = 1, fa = 0, as = 1;
+   UINT fe = 0, ne = 0, bf = 0, mdm = 0, ml = 1, fa = 0, as = 1, plane = 0;
    switch (pArgs->ResourceDimension) {
    case D3D10DDIRESOURCE_BUFFER:
       fe = pArgs->Buffer.FirstElement;
@@ -460,6 +473,11 @@ aurora_CreateSRV_WDDM2_0(D3D10DDI_HDEVICE hDevice,
       ml = pArgs->Tex2D.MipLevels;
       fa = pArgs->Tex2D.FirstArraySlice;
       as = pArgs->Tex2D.ArraySize;
+#if D3D11DDI_MINOR_HEADER_VERSION >= 6
+      plane = pArgs->Tex2D.PlaneSlice;
+#else
+      plane = pArgs->Tex2D.PlaneIndex;
+#endif
       break;
    case D3D10DDIRESOURCE_TEXTURE3D:
       mdm = pArgs->Tex3D.MostDetailedMip;
@@ -475,7 +493,7 @@ aurora_CreateSRV_WDDM2_0(D3D10DDI_HDEVICE hDevice,
       break;
    }
    create_srv_common(dev, srv, res, pArgs->Format, pArgs->ResourceDimension,
-                     fe, ne, bf, mdm, ml, fa, as);
+                     fe, ne, bf, mdm, ml, fa, as, plane);
 }
 
 void APIENTRY
@@ -513,12 +531,13 @@ aurora_DestroySRV(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADERRESOURCEVIEW hSRV)
 struct pipe_sampler_view *
 aurora_srv_get_view(struct aurora_device *dev, struct aurora_srv *srv)
 {
-   if (!dev || !dev->pctx || !srv || !srv->res || !srv->res->prsrc)
+   struct pipe_resource *tex =
+      srv ? aurora_res_plane_prsrc(srv->res, srv->is_uv_plane) : NULL;
+   if (!dev || !dev->pctx || !srv || !srv->res || !tex)
       return NULL;
    if (srv->res_gen != srv->res->gen || !srv->view) {
       pipe_sampler_view_reference(&srv->view, NULL);
-      srv->view = dev->pctx->create_sampler_view(dev->pctx, srv->res->prsrc,
-                                                 &srv->templ);
+      srv->view = dev->pctx->create_sampler_view(dev->pctx, tex, &srv->templ);
       srv->res_gen = srv->res->gen;
    }
    return srv->view;
@@ -540,17 +559,21 @@ create_uav_common(struct aurora_device *dev, struct aurora_uav *uav,
                   struct aurora_resource *res, DXGI_FORMAT fmt,
                   D3D10DDIRESOURCE_TYPE dim,
                   UINT first_elem, UINT num_elems, UINT buf_flags,
-                  UINT mip, UINT first_layer, UINT array_size)
+                  UINT mip, UINT first_layer, UINT array_size,
+                  UINT plane_slice)
 {
    memset(uav, 0, sizeof(*uav));
-   if (!res || !res->prsrc) {
-      aurora_set_error(dev, E_INVALIDARG);
+   bool is_uv = aurora_view_selects_uv_plane(res, fmt, plane_slice);
+   struct pipe_resource *plane_res = aurora_res_plane_prsrc(res, is_uv);
+   if (!res || !plane_res) {
+      aurora_set_error(dev, E_OUTOFMEMORY);
       return;
    }
    uav->res = res;
    uav->res_gen = res->gen;
    uav->dxgi_format = fmt;
    uav->dim = dim;
+   uav->is_uv_plane = is_uv;
 
    if (dim == D3D10DDIRESOURCE_BUFFER) {
       uav->is_buffer = true;
@@ -579,7 +602,7 @@ create_uav_common(struct aurora_device *dev, struct aurora_uav *uav,
       }
       enum pipe_format pf = aurora_dxgi_to_pipe_format(fmt);
       unsigned elem_sz = util_format_get_blocksize(pf);
-      uav->img_templ.resource = res->prsrc;
+      uav->img_templ.resource = plane_res;
       uav->img_templ.format = pf;
       uav->img_templ.access = PIPE_IMAGE_ACCESS_READ_WRITE;
       uav->img_templ.shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
@@ -590,8 +613,8 @@ create_uav_common(struct aurora_device *dev, struct aurora_uav *uav,
 
    enum pipe_format pf = aurora_dxgi_to_pipe_format(fmt);
    if (pf == PIPE_FORMAT_NONE)
-      pf = res->prsrc->format;
-   uav->img_templ.resource = res->prsrc;
+      pf = plane_res->format;
+   uav->img_templ.resource = plane_res;
    uav->img_templ.format = pf;
    uav->img_templ.access = PIPE_IMAGE_ACCESS_READ_WRITE;
    uav->img_templ.shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
@@ -645,7 +668,7 @@ aurora_CreateUAV(D3D10DDI_HDEVICE hDevice,
       break;
    }
    create_uav_common(dev, uav, res, pArgs->Format, pArgs->ResourceDimension,
-                     fe, ne, bf, mip, fl, as);
+                     fe, ne, bf, mip, fl, as, 0u);
 }
 
 void APIENTRY
@@ -661,7 +684,7 @@ aurora_CreateUAV_WDDM2_0(D3D10DDI_HDEVICE hDevice,
       return;
    struct aurora_resource *res =
       (struct aurora_resource *)pArgs->hDrvResource.pDrvPrivate;
-   UINT fe = 0, ne = 0, bf = 0, mip = 0, fl = 0, as = 1;
+   UINT fe = 0, ne = 0, bf = 0, mip = 0, fl = 0, as = 1, plane = 0;
    switch (pArgs->ResourceDimension) {
    case D3D10DDIRESOURCE_BUFFER:
       fe = pArgs->Buffer.FirstElement;
@@ -677,6 +700,11 @@ aurora_CreateUAV_WDDM2_0(D3D10DDI_HDEVICE hDevice,
       mip = pArgs->Tex2D.MipSlice;
       fl = pArgs->Tex2D.FirstArraySlice;
       as = pArgs->Tex2D.ArraySize;
+#if D3D11DDI_MINOR_HEADER_VERSION >= 6
+      plane = pArgs->Tex2D.PlaneSlice;
+#else
+      plane = pArgs->Tex2D.PlaneIndex;
+#endif
       break;
    case D3D10DDIRESOURCE_TEXTURE3D:
       mip = pArgs->Tex3D.MipSlice;
@@ -687,7 +715,7 @@ aurora_CreateUAV_WDDM2_0(D3D10DDI_HDEVICE hDevice,
       break;
    }
    create_uav_common(dev, uav, res, pArgs->Format, pArgs->ResourceDimension,
-                     fe, ne, bf, mip, fl, as);
+                     fe, ne, bf, mip, fl, as, plane);
 }
 
 void APIENTRY
@@ -764,10 +792,12 @@ static void
 emit_pending_clear_standalone_locked(struct aurora_device *dev,
                                      const struct aurora_pending_clear *pc)
 {
-   if (!dev || !dev->pctx || !pc || !pc->res || !pc->res->prsrc)
+   struct pipe_resource *tex =
+      pc ? aurora_res_plane_prsrc(pc->res, pc->is_uv_plane) : NULL;
+   if (!dev || !dev->pctx || !pc || !pc->res || !tex)
       return;
    struct pipe_surface surf = pc->surf;
-   surf.texture = pc->res->prsrc;
+   surf.texture = tex;
    struct pipe_framebuffer_state fb;
    memset(&fb, 0, sizeof(fb));
    fb.width = u_minify(surf.texture->width0, surf.level);
@@ -847,10 +877,12 @@ cancel_pending_clear_for_surf_locked(struct aurora_device *dev,
       return;
    for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
       struct aurora_pending_clear *pc = &dev->pending_clears[i];
-      if (!pc->active || pc->is_dsv != is_dsv || !pc->res || !pc->res->prsrc)
+      struct pipe_resource *tex =
+         pc->active ? aurora_res_plane_prsrc(pc->res, pc->is_uv_plane) : NULL;
+      if (!pc->active || pc->is_dsv != is_dsv || !pc->res || !tex)
          continue;
       struct pipe_surface ps = pc->surf;
-      ps.texture = pc->res->prsrc;
+      ps.texture = tex;
       if (!surfaces_match(&ps, surf))
          continue;
       if (!is_dsv) {
@@ -867,10 +899,12 @@ static bool
 pending_clear_can_fold_into_fb(const struct aurora_pending_clear *pc,
                                const struct pipe_framebuffer_state *fb)
 {
-   if (!pc || !pc->active || !pc->res || !pc->res->prsrc || !fb)
+   struct pipe_resource *tex =
+      (pc && pc->active) ? aurora_res_plane_prsrc(pc->res, pc->is_uv_plane) : NULL;
+   if (!pc || !pc->active || !pc->res || !tex || !fb)
       return false;
    struct pipe_surface ps = pc->surf;
-   ps.texture = pc->res->prsrc;
+   ps.texture = tex;
    UINT sw = u_minify(ps.texture->width0, ps.level);
    UINT sh = u_minify(ps.texture->height0, ps.level);
    if (fb->width != sw || fb->height != sh)
@@ -897,7 +931,7 @@ aurora_flush_mismatched_pending_clears_for_fb_locked(
       struct aurora_pending_clear *pc = &dev->pending_clears[i];
       if (!pc->active)
          continue;
-      struct pipe_resource *tex = pc->res ? pc->res->prsrc : NULL;
+      struct pipe_resource *tex = aurora_res_plane_prsrc(pc->res, pc->is_uv_plane);
       if (!tex) {
          remove_pending_clear_slot_locked(dev, i);
          continue;
@@ -932,10 +966,12 @@ aurora_apply_pending_clears_for_fb_locked(
          continue;
       for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
          struct aurora_pending_clear *pc = &dev->pending_clears[i];
-         if (!pc->active || pc->is_dsv || !pc->res || !pc->res->prsrc)
+         struct pipe_resource *tex =
+            pc->active ? aurora_res_plane_prsrc(pc->res, pc->is_uv_plane) : NULL;
+         if (!pc->active || pc->is_dsv || !pc->res || !tex)
             continue;
          struct pipe_surface ps = pc->surf;
-         ps.texture = pc->res->prsrc;
+         ps.texture = tex;
          if (!surfaces_match(&fb->cbufs[cb], &ps))
             continue;
          struct aurora_pending_clear copy = *pc;
@@ -953,10 +989,12 @@ aurora_apply_pending_clears_for_fb_locked(
       if (fb->width == sw && fb->height == sh) {
          for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
             struct aurora_pending_clear *pc = &dev->pending_clears[i];
-            if (!pc->active || !pc->is_dsv || !pc->res || !pc->res->prsrc)
+            struct pipe_resource *tex =
+               pc->active ? aurora_res_plane_prsrc(pc->res, pc->is_uv_plane) : NULL;
+            if (!pc->active || !pc->is_dsv || !pc->res || !tex)
                continue;
             struct pipe_surface ps = pc->surf;
-            ps.texture = pc->res->prsrc;
+            ps.texture = tex;
             if (!surfaces_match(&fb->zsbuf, &ps))
                continue;
             struct aurora_pending_clear copy = *pc;
@@ -999,11 +1037,12 @@ clear_rtv_full_locked(struct aurora_device *dev, struct aurora_resource *res,
        !dev->predication_active &&
        !aurora_res_is_bound_in_fb_locked(dev, res) &&
        !agx_resource_has_active_writer(dev->pctx, surf->texture)) {
+      bool is_uv = (res->yuv_uv_prsrc && surf->texture == res->yuv_uv_prsrc);
       for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
          struct aurora_pending_clear *pc = &dev->pending_clears[i];
-         if (pc->active && !pc->is_dsv && pc->res == res) {
+         if (pc->active && !pc->is_dsv && pc->res == res && pc->is_uv_plane == is_uv) {
             struct pipe_surface ps = pc->surf;
-            ps.texture = res->prsrc;
+            ps.texture = aurora_res_plane_prsrc(res, is_uv);
             if (surfaces_match(&ps, surf)) {
                pc->color = *color;
                dev->has_unflushed_work = true;
@@ -1024,6 +1063,7 @@ clear_rtv_full_locked(struct aurora_device *dev, struct aurora_resource *res,
             memset(pc, 0, sizeof(*pc));
             pc->active = true;
             pc->is_dsv = false;
+            pc->is_uv_plane = is_uv;
             pc->res = res;
             pc->surf = *surf;
             pc->color = *color;
@@ -1369,6 +1409,8 @@ aurora_ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,
    aurora_lock(dev);
    struct pipe_surface surf;
    if (aurora_rtv_fill_surface(rtv, &surf)) {
+      if (aurora_is_planar_yuv_format(rtv->res->dxgi_format))
+         rtv->res->yuv_gpu_dirty = true;
       union pipe_color_union c;
       if (aurora_rtv_is_a8(rtv)) {
          c.f[0] = Color[3];
@@ -1424,6 +1466,8 @@ aurora_ClearView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE ViewType,
       struct aurora_rtv *rtv = (struct aurora_rtv *)hView;
       struct pipe_surface surf;
       if (aurora_rtv_fill_surface(rtv, &surf)) {
+         if (aurora_is_planar_yuv_format(rtv->res->dxgi_format))
+            rtv->res->yuv_gpu_dirty = true;
          FLOAT a8_col[4];
          const FLOAT *clr = Color;
          if (aurora_rtv_is_a8(rtv)) {
@@ -1465,23 +1509,27 @@ aurora_ClearUAVUint(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUAV
 {
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    struct aurora_uav *uav = (struct aurora_uav *)hUAV.pDrvPrivate;
-   if (!dev || !dev->pctx || !uav || !uav->res || !uav->res->prsrc || !Values)
+   struct pipe_resource *tex =
+      uav ? aurora_res_plane_prsrc(uav->res, uav->is_uv_plane) : NULL;
+   if (!dev || !dev->pctx || !uav || !uav->res || !tex || !Values)
       return;
 
    aurora_lock(dev);
+   if (aurora_is_planar_yuv_format(uav->res->dxgi_format))
+      uav->res->yuv_gpu_dirty = true;
    if (uav->is_buffer) {
       aurora_flush_pending_clears_for_res_locked(dev, uav->res);
       UINT off = uav->is_raw_or_struct ? uav->buf_offset : uav->img_templ.u.buf.offset;
       UINT sz = uav->is_raw_or_struct ? uav->buf_size : uav->img_templ.u.buf.size;
       if (dev->pctx->clear_buffer && sz > 0u) {
-         dev->pctx->clear_buffer(dev->pctx, uav->res->prsrc, off, sz,
+         dev->pctx->clear_buffer(dev->pctx, tex, off, sz,
                                  &Values[0], sizeof(uint32_t));
          dev->has_unflushed_work = true;
       }
    } else {
       struct pipe_surface surf;
       memset(&surf, 0, sizeof(surf));
-      surf.texture = uav->res->prsrc;
+      surf.texture = tex;
       surf.format = uav->img_templ.format;
       surf.level = uav->img_templ.u.tex.level;
       surf.first_layer = uav->img_templ.u.tex.first_layer;
@@ -1543,26 +1591,34 @@ aurora_Discard(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE ResourceType,
       return;
 
    struct aurora_resource *res = NULL;
+   bool view_is_uv = false;
    switch (ResourceType) {
    case D3D10DDI_HT_RESOURCE:
       res = (struct aurora_resource *)hResourceOrView;
       break;
    case D3D10DDI_HT_RENDERTARGETVIEW:
       res = ((struct aurora_rtv *)hResourceOrView)->res;
+      view_is_uv = ((struct aurora_rtv *)hResourceOrView)->is_uv_plane;
       break;
    case D3D10DDI_HT_DEPTHSTENCILVIEW:
       res = ((struct aurora_dsv *)hResourceOrView)->res;
       break;
    case D3D10DDI_HT_SHADERRESOURCEVIEW:
       res = ((struct aurora_srv *)hResourceOrView)->res;
+      view_is_uv = ((struct aurora_srv *)hResourceOrView)->is_uv_plane;
       break;
    case D3D11DDI_HT_UNORDEREDACCESSVIEW:
       res = ((struct aurora_uav *)hResourceOrView)->res;
+      view_is_uv = ((struct aurora_uav *)hResourceOrView)->is_uv_plane;
       break;
    default:
       return;
    }
-   if (!res || !res->prsrc || res->is_primary || res->is_direct_scanout)
+   struct pipe_resource *plane_res =
+      (ResourceType == D3D10DDI_HT_RESOURCE)
+         ? (res ? res->prsrc : NULL)
+         : aurora_res_plane_prsrc(res, view_is_uv);
+   if (!res || !plane_res || res->is_primary || res->is_direct_scanout)
       return;
 
    aurora_lock(dev);
@@ -1584,7 +1640,9 @@ aurora_Discard(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE ResourceType,
          aurora_flush_pending_clears_for_res_locked(dev, res);
       }
    }
-   dev->pctx->invalidate_resource(dev->pctx, res->prsrc);
+   dev->pctx->invalidate_resource(dev->pctx, plane_res);
+   if (ResourceType == D3D10DDI_HT_RESOURCE && res->yuv_uv_prsrc)
+      dev->pctx->invalidate_resource(dev->pctx, res->yuv_uv_prsrc);
    aurora_unlock(dev);
 }
 
@@ -1593,12 +1651,13 @@ aurora_GenerateMips(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADERRESOURCEVIEW hSRV)
 {
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    struct aurora_srv *srv = (struct aurora_srv *)hSRV.pDrvPrivate;
-   if (!dev || !dev->pctx || !srv || !srv->res || !srv->res->prsrc)
+   struct pipe_resource *res =
+      srv ? aurora_res_plane_prsrc(srv->res, srv->is_uv_plane) : NULL;
+   if (!dev || !dev->pctx || !srv || !srv->res || !res)
       return;
 
    aurora_lock(dev);
    aurora_flush_pending_clears_for_res_locked(dev, srv->res);
-   struct pipe_resource *res = srv->res->prsrc;
    unsigned first_lvl = srv->templ.u.tex.first_level;
    unsigned last_lvl = srv->templ.u.tex.last_level;
    unsigned first_lyr = srv->templ.u.tex.first_layer;

@@ -3547,6 +3547,46 @@ agx_resource_from_d3dkmt_allocation_known(struct pipe_screen *pscreen,
       true, kmd_flags);
 }
 
+struct pipe_resource *
+agx_resource_create_plane_alias(struct pipe_screen *pscreen,
+                                struct pipe_resource *parent,
+                                const struct pipe_resource *templ,
+                                uint32_t linear_stride_B, uint64_t offset_B)
+{
+   struct agx_device *dev = agx_device(pscreen);
+   struct agx_resource *src = agx_resource(parent);
+   if (!dev || !src || !src->bo || !templ)
+      return NULL;
+
+   struct agx_resource *rsc = CALLOC_STRUCT(agx_resource);
+   if (!rsc)
+      return NULL;
+
+   rsc->base = *templ;
+   rsc->base.screen = pscreen;
+   pipe_reference_init(&rsc->base.reference, 1);
+
+   rsc->modifier = DRM_FORMAT_MOD_LINEAR;
+   rsc->mipmapped = false;
+   rsc->base.bind |= PIPE_BIND_LINEAR | (src->base.bind & PIPE_BIND_SHARED);
+
+   agx_resource_setup(dev, rsc);
+   if (linear_stride_B != 0)
+      rsc->layout.linear_stride_B = linear_stride_B;
+   rsc->layout.level_offsets_B[0] = offset_B;
+   ail_make_miptree(&rsc->layout);
+
+   if (rsc->layout.size_B > src->bo->size) {
+      FREE(rsc);
+      return NULL;
+   }
+
+   agx_bo_reference(src->bo);
+   rsc->bo = src->bo;
+   agx_resource_debug(rsc, "D3DKMT Plane Alias: ");
+   return &rsc->base;
+}
+
 uint32_t
 agx_resource_get_d3dkmt_allocation(struct pipe_resource *prsrc)
 {

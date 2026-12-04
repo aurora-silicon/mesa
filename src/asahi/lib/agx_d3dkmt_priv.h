@@ -95,6 +95,8 @@ struct agx_d3dkmt_ctx {
    bool defer_flushing;
    struct agx_primary_write_set defer_primary_writes;
    struct agx_primary_write_set defer_primary_reads;
+   struct agx_primary_write_range defer_cpu_reads[AGXW_MAX_READ_RANGES_PER_SUBMIT];
+   uint32_t defer_cpu_read_count;
    struct agx_d3dkmt_deferred_sig defer_sigs[AGX_D3DKMT_DEFER_MAX_OUT_SYNCS];
    uint32_t defer_sig_count;
    agx_kmt_handle defer_waits[AGX_D3DKMT_DEFER_MAX_WAITS];

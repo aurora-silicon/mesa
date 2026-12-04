@@ -1348,6 +1348,8 @@ aurora_sync_framebuffer(struct aurora_device *dev)
 
    for (UINT i = 0; i < dev->num_rtvs; ++i) {
       if (dev->rtvs[i] && aurora_rtv_fill_surface(dev->rtvs[i], &fb.cbufs[i])) {
+         if (aurora_is_planar_yuv_format(dev->rtvs[i]->res->dxgi_format))
+            dev->rtvs[i]->res->yuv_gpu_dirty = true;
          struct pipe_resource *tex = fb.cbufs[i].texture;
          UINT w = u_minify(tex->width0, fb.cbufs[i].level);
          UINT h = u_minify(tex->height0, fb.cbufs[i].level);
@@ -1418,7 +1420,9 @@ aurora_sync_stage_resources(struct aurora_device *dev, enum aurora_stage stage)
          if (i < PIPE_MAX_SAMPLERS)
             views[i] = NULL;
          struct aurora_srv *srv = dev->srvs[stage][i];
-         if (!srv || !srv->res || !srv->res->prsrc)
+         struct pipe_resource *srv_prsrc =
+            srv ? aurora_res_plane_prsrc(srv->res, srv->is_uv_plane) : NULL;
+         if (!srv || !srv->res || !srv_prsrc)
             continue;
          if (srv->is_raw_or_struct) {
             if (AURORA_SSBO_SRV_BASE + i < 32u) {
@@ -1428,7 +1432,7 @@ aurora_sync_stage_resources(struct aurora_device *dev, enum aurora_stage stage)
                   ssbos_init = true;
                }
                UINT slot = AURORA_SSBO_SRV_BASE + i;
-               ssbos[slot].buffer = srv->res->prsrc;
+               ssbos[slot].buffer = srv_prsrc;
                ssbos[slot].buffer_offset = srv->buf_offset;
                ssbos[slot].buffer_size = srv->buf_size;
                if (slot + 1u > max_srv_ssbo)
@@ -1479,16 +1483,20 @@ aurora_sync_stage_resources(struct aurora_device *dev, enum aurora_stage stage)
 
       for (UINT i = 0; i < AURORA_MAX_UAVS; ++i) {
          struct aurora_uav *u = uavs[i];
-         if (!u || !u->res || !u->res->prsrc)
+         struct pipe_resource *uav_prsrc =
+            u ? aurora_res_plane_prsrc(u->res, u->is_uv_plane) : NULL;
+         if (!u || !u->res || !uav_prsrc)
             continue;
+         if (aurora_is_planar_yuv_format(u->res->dxgi_format))
+            u->res->yuv_gpu_dirty = true;
          if (u->is_raw_or_struct) {
-            ssbos[i].buffer = u->res->prsrc;
+            ssbos[i].buffer = uav_prsrc;
             ssbos[i].buffer_offset = u->buf_offset;
             ssbos[i].buffer_size = u->buf_size;
             writable_mask |= (1u << i);
          } else {
             imgs[i] = u->img_templ;
-            imgs[i].resource = u->res->prsrc;
+            imgs[i].resource = uav_prsrc;
             max_img = i + 1u;
          }
          if (u->counter_res) {

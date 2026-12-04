@@ -480,6 +480,20 @@ aurora_DestroyDevice(D3D10DDI_HDEVICE hDevice)
          dev->pctx->delete_depth_stencil_alpha_state(dev->pctx, dev->clear_dsa_cso);
       if (dev->clear_rast_cso)
          dev->pctx->delete_rasterizer_state(dev->pctx, dev->clear_rast_cso);
+      if (dev->vp_vs_cso)
+         dev->pctx->delete_vs_state(dev->pctx, dev->vp_vs_cso);
+      if (dev->vp_yuv_to_rgb_fs_cso)
+         dev->pctx->delete_fs_state(dev->pctx, dev->vp_yuv_to_rgb_fs_cso);
+      if (dev->vp_rgb_to_yuv_fs_cso)
+         dev->pctx->delete_fs_state(dev->pctx, dev->vp_rgb_to_yuv_fs_cso);
+      if (dev->vp_blend_cso)
+         dev->pctx->delete_blend_state(dev->pctx, dev->vp_blend_cso);
+      if (dev->vp_dsa_cso)
+         dev->pctx->delete_depth_stencil_alpha_state(dev->pctx, dev->vp_dsa_cso);
+      if (dev->vp_rast_cso)
+         dev->pctx->delete_rasterizer_state(dev->pctx, dev->vp_rast_cso);
+      if (dev->vp_linear_sampler_cso)
+         dev->pctx->delete_sampler_state(dev->pctx, dev->vp_linear_sampler_cso);
 
       dev->pctx->destroy(dev->pctx);
       dev->pctx = NULL;
@@ -913,6 +927,10 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
 
    /* Wire DXGI 1.0..1.5 callbacks + capture pfnPresentCb / pfnPresentMpoCb. */
    aurora_install_dxgi_funcs(dev, pArgs);
+
+   /* Pre-open \\.\AppleAvd while still pre-sandbox (e.g. Chromium/Edge GPU
+    * process creates its D3D11 device before lowering its LPAC token). */
+   aurora_video_preopen_avd();
 
    aurora_log("CreateDevice: SUCCESS native Gallium Asahi screen=%p pctx=%p (no DXVK/Vulkan)",
               (void *)dev->screen, (void *)dev->pctx);

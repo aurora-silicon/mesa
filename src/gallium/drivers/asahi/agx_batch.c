@@ -1555,6 +1555,111 @@ agx_g18_indirect_empty(struct agx_batch *batch,
    return 0;
 }
 
+#ifdef _WIN32
+static bool
+agx_primary_write_covers(const struct agx_primary_write_set *s,
+                         uint64_t start, uint64_t size)
+{
+   if (!s || !start || !size || size > UINT64_MAX - start)
+      return false;
+   uint64_t end = start + size;
+   for (unsigned i = 0; i < s->count; ++i) {
+      uint64_t rs = s->ranges[i].address;
+      uint64_t re = rs + s->ranges[i].size;
+      if (start >= rs && end <= re)
+         return true;
+   }
+   return false;
+}
+
+static void
+agx_cpu_read_range_add(struct agx_primary_write_range *ranges,
+                       uint32_t *count, uint32_t cap,
+                       uint64_t start, uint64_t size)
+{
+   if (!start || !size || size > UINT64_MAX - start)
+      return;
+   const uint64_t mask = (uint64_t)AGX_PRIMARY_WRITE_PAGE_SIZE - 1u;
+   uint64_t raw_end = start + size;
+   if (raw_end > UINT64_MAX - mask)
+      return;
+   uint64_t aligned_start = start & ~mask;
+   uint64_t end = (raw_end + mask) & ~mask;
+   if (!aligned_start || end <= aligned_start)
+      return;
+   start = aligned_start;
+
+   uint32_t first = 0;
+   while (first < *count &&
+          ranges[first].address + ranges[first].size < start)
+      first++;
+   uint32_t last = first;
+   while (last < *count && ranges[last].address <= end) {
+      if (ranges[last].address < start)
+         start = ranges[last].address;
+      uint64_t tail = ranges[last].address + ranges[last].size;
+      if (tail > end)
+         end = tail;
+      last++;
+   }
+   if (first == last && *count == cap)
+      return;
+   memmove(&ranges[first + 1], &ranges[last],
+           (size_t)(*count - last) * sizeof(ranges[0]));
+   ranges[first] = (struct agx_primary_write_range){start, end - start};
+   *count = *count - (last - first) + 1u;
+}
+
+static void
+agx_try_add_nonprimary_write(struct agx_primary_write_set *writes,
+                             struct agx_bo *bo, bool allow_unmapped)
+{
+   if (!writes || writes->incomplete || writes->conservative_primaries ||
+       writes->count >= AGX_PRIMARY_WRITE_RANGES)
+      return;
+   if (!bo || !bo->va || bo->size == 0)
+      return;
+   if (bo->flags & (AGX_BO_PRIMARY | AGX_BO_READONLY | AGX_BO_EXEC | AGX_BO_NO_CPU_MAP))
+      return;
+   if (!allow_unmapped && bo->_map == NULL &&
+       !(bo->flags & (AGX_BO_WRITEBACK | AGX_BO_SHARED | AGX_BO_SHAREABLE)))
+      return;
+   if (agx_primary_write_covers(writes, bo->va->addr, bo->size))
+      return;
+   /* Keep total primary_write_ranges strictly within the v6 per-vector page cap
+    * (AGXW_MAX_PRIMARY_WRITE_PAGES = 16384 pages = 256 MiB) so non-primary
+    * tracking can never cause a validator refusal. */
+   const uint64_t mask = (uint64_t)AGX_PRIMARY_WRITE_PAGE_SIZE - 1u;
+   uint64_t existing_pages = 0;
+   for (unsigned i = 0; i < writes->count; ++i) {
+      uint64_t rs = writes->ranges[i].address;
+      uint64_t re = rs + writes->ranges[i].size;
+      existing_pages += ((re - 1u) >> 14) - (rs >> 14) + 1u;
+   }
+   uint64_t add_start = bo->va->addr & ~mask;
+   uint64_t add_end = (bo->va->addr + bo->size + mask) & ~mask;
+   uint64_t add_pages = ((add_end - 1u) >> 14) - (add_start >> 14) + 1u;
+   if (existing_pages + add_pages > 16384u)
+      return;
+   agx_primary_write_add(writes, bo->va->addr, bo->size);
+}
+
+static void
+agx_try_add_cpu_read_bo(struct agx_primary_write_range *ranges,
+                        uint32_t *count, uint32_t cap,
+                        const struct agx_primary_write_set *writes,
+                        struct agx_bo *bo)
+{
+   if (!bo || !bo->va || bo->size == 0)
+      return;
+   if (bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP))
+      return;
+   if (agx_primary_write_covers(writes, bo->va->addr, bo->size))
+      return;
+   agx_cpu_read_range_add(ranges, count, cap, bo->va->addr, bo->size);
+}
+#endif
+
 void
 agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                  struct drm_asahi_cmd_compute *compute,
@@ -1748,6 +1853,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                        !(dev->debug & (AGX_DBG_TRACE | AGX_DBG_SYNC | AGX_DBG_SCRATCH));
    struct agx_primary_write_set primary_writes = {0};
    struct agx_primary_write_set primary_reads = {0};
+   struct agx_primary_write_range cpu_reads[128];
+   uint32_t cpu_read_count = 0;
    if (dev->primary_write_contract) {
       primary_writes.observed = true;
       primary_reads.observed = true;
@@ -1868,8 +1975,82 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             primary_reads.incomplete = false;
          }
       }
+      virt.has_primary_write =
+         primary_writes.count > 0 || primary_writes.conservative_primaries;
+
+      /* Under RAM fragmentation on Windows ARM64 (4 KiB pages vs M5 16 KiB UAT
+       * pages), private GPU BOs can be backed by 16 KiB UMA shadow slabs in
+       * KMD. Declare non-primary GPU-written CPU-readable BOs in primary_writes
+       * (strictly within the 20-range cap after mandatory primaries) so KMD
+       * copies shadow -> source on completion, and declare CPU-written BOs read
+       * by this batch in cpu_reads so KMD syncs source -> shadow before GPU
+       * execution. */
+      if (render) {
+         const struct pipe_framebuffer_state *fb = &batch->key;
+         for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
+            if (fb->cbufs[i].texture) {
+               struct agx_resource *rsrc = agx_resource(fb->cbufs[i].texture);
+               agx_try_add_nonprimary_write(
+                  &primary_writes, rsrc->bo,
+                  rsrc->layout.tiling == AIL_TILING_LINEAR);
+            }
+         }
+         if (fb->resolve) {
+            struct agx_resource *rsrc = agx_resource(fb->resolve);
+            agx_try_add_nonprimary_write(
+               &primary_writes, rsrc->bo,
+               rsrc->layout.tiling == AIL_TILING_LINEAR);
+         }
+         if (fb->zsbuf.texture) {
+            struct agx_resource *rsrc = agx_resource(fb->zsbuf.texture);
+            agx_try_add_nonprimary_write(&primary_writes, rsrc->bo, false);
+            if (rsrc->separate_stencil)
+               agx_try_add_nonprimary_write(&primary_writes,
+                                            rsrc->separate_stencil->bo, false);
+         }
+      }
+      const bool allow_unmapped_writer =
+         compute || batch->incoherent_writes || batch->m5_shader_writes;
+      AGX_BATCH_FOREACH_BO(batch, entry) {
+         struct agx_bo *bo = *entry;
+         if (!bo || !bo->va || bo->size == 0 || (bo->flags & AGX_BO_PRIMARY))
+            continue;
+         if (agx_writer_get(ctx, bo->handle) == batch ||
+             (bo->flags & AGX_BO_WRITEBACK)) {
+            agx_try_add_nonprimary_write(
+               &primary_writes, bo,
+               allow_unmapped_writer && bo->size <= 4u * 1024u * 1024u);
+         }
+      }
+
+      agx_try_add_cpu_read_bo(cpu_reads, &cpu_read_count, ARRAY_SIZE(cpu_reads),
+                              &primary_writes, batch->vdm.bo);
+      agx_try_add_cpu_read_bo(cpu_reads, &cpu_read_count, ARRAY_SIZE(cpu_reads),
+                              &primary_writes, batch->cdm.bo);
+      agx_try_add_cpu_read_bo(cpu_reads, &cpu_read_count, ARRAY_SIZE(cpu_reads),
+                              &primary_writes, screen->rodata);
+      struct agx_pool *cpu_pools[] = {&batch->pool, &batch->pipeline_pool};
+      for (unsigned pi = 0; pi < ARRAY_SIZE(cpu_pools); ++pi) {
+         util_dynarray_foreach(&cpu_pools[pi]->bos, struct agx_bo *, pbo) {
+            agx_try_add_cpu_read_bo(cpu_reads, &cpu_read_count,
+                                    ARRAY_SIZE(cpu_reads), &primary_writes, *pbo);
+         }
+      }
+      AGX_BATCH_FOREACH_BO(batch, entry) {
+         struct agx_bo *bo = *entry;
+         if (!bo || !bo->va || bo->size == 0 || (bo->flags & AGX_BO_PRIMARY))
+            continue;
+         if (bo->_map != NULL ||
+             (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_WRITEBACK))) {
+            agx_try_add_cpu_read_bo(cpu_reads, &cpu_read_count,
+                                    ARRAY_SIZE(cpu_reads), &primary_writes, bo);
+         }
+      }
+
       virt.primary_writes = &primary_writes;
       virt.primary_reads = &primary_reads;
+      virt.cpu_read_ranges = cpu_read_count ? cpu_reads : NULL;
+      virt.cpu_read_count = cpu_read_count;
    }
 #endif
 

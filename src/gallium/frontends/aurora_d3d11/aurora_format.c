@@ -264,6 +264,8 @@ aurora_dxgi_to_d3dddi_format(DXGI_FORMAT fmt)
    case DXGI_FORMAT_R16_FLOAT:           return (uint32_t)D3DDDIFMT_R16F;
    case DXGI_FORMAT_R16G16_FLOAT:        return (uint32_t)D3DDDIFMT_G16R16F;
    case DXGI_FORMAT_R32_FLOAT:           return (uint32_t)D3DDDIFMT_R32F;
+   case DXGI_FORMAT_NV12:                return AURORA_D3DDDIFMT_NV12;
+   case DXGI_FORMAT_P010:                return AURORA_D3DDDIFMT_P010;
    default:                              return 0u;
    }
 }
@@ -271,6 +273,10 @@ aurora_dxgi_to_d3dddi_format(DXGI_FORMAT fmt)
 DXGI_FORMAT
 aurora_d3dddi_to_dxgi_format(uint32_t d3d_fmt)
 {
+   if (d3d_fmt == AURORA_D3DDDIFMT_NV12)
+      return DXGI_FORMAT_NV12;
+   if (d3d_fmt == AURORA_D3DDDIFMT_P010)
+      return DXGI_FORMAT_P010;
    switch ((D3DDDIFORMAT)d3d_fmt) {
    case D3DDDIFMT_A8R8G8B8:       return DXGI_FORMAT_B8G8R8A8_UNORM;
    case D3DDDIFMT_X8R8G8B8:       return DXGI_FORMAT_B8G8R8X8_UNORM;
@@ -584,11 +590,15 @@ static UINT
 compute_format_support(struct pipe_screen *screen, DXGI_FORMAT Format)
 {
    if (Format == DXGI_FORMAT_NV12 || Format == DXGI_FORMAT_P010) {
-      /* Planar YUV surfaces are backed for D3D11VA hardware decode output;
-       * do not advertise GPU shader-sample/render-target support here so apps
-       * like OBS cleanly use separate R8/R8G8 GPU textures instead of failing
-       * SRV/RTV creation on planar decoder surfaces. */
-      return D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT;
+      /* Planar YUV surfaces have GPU-backed Y (R8/R16) and UV (R8G8/R16G16)
+       * planes for shader sampling, render-target views, GPU VideoProcessorBlt,
+       * and D3D11VA hardware decode output. */
+      return D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT |
+             D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT |
+             D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT |
+             D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
+             D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
+             D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
    }
 
    if (fmt_may_be_not_supported(Format))
@@ -673,6 +683,16 @@ compute_format_support(struct pipe_screen *screen, DXGI_FORMAT Format)
    if (bc && !typeless) {
       caps |= D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
               D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER;
+   }
+
+   /* RGB formats supported by GPU VideoProcessorBlt (DComp video overlays). */
+   if (Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+       Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+       Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+       Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+       Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+      caps |= D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT |
+              D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT;
    }
 
    return caps;

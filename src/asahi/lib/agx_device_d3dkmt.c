@@ -1849,38 +1849,205 @@ d3dkmt_bo_sync_for_device(struct agx_device *dev, struct agx_bo *bo,
  * acquire or remapped before publication. The selection is the one predicate
  * agx_d3dkmt_read_set_names_*() (agx_d3dkmt_core.c, host-tested), so the v3
  * list is exactly what it was. *named_bos counts the BOs named. */
+/* 16 KiB pages a sorted range vector touches (the validator's own count). */
+static uint64_t
+d3dkmt_v6_pages(const struct agxw_submit_read_range *r, uint32_t n)
+{
+   uint64_t pages = 0;
+   for (uint32_t i = 0; i < n; i++)
+      pages += ((r[i].gpu_va + r[i].length - 1u) >> 14) - (r[i].gpu_va >> 14) + 1u;
+   return pages;
+}
+
+static uint64_t
+d3dkmt_v6_pw_pages(const struct agx_primary_write_range *r, uint32_t n)
+{
+   uint64_t pages = 0;
+   for (uint32_t i = 0; i < n; i++) {
+      if (r[i].size == 0 || r[i].address > UINT64_MAX - r[i].size)
+         continue;
+      pages += ((r[i].address + r[i].size - 1u) >> 14) - (r[i].address >> 14) + 1u;
+   }
+   return pages;
+}
+
+static bool
+d3dkmt_try_add_nonprimary_read(const struct agxw_va_layout *layout,
+                               struct agxw_submit_read_range *ranges,
+                               uint32_t *count, uint64_t *read_pages,
+                               uint64_t gpu_va, uint64_t length)
+{
+   if (length == 0 || gpu_va > UINT64_MAX - length ||
+       !agxw_va_layout_range_is_user(layout, gpu_va, length))
+      return false;
+   const uint64_t rpages =
+      ((gpu_va + length - 1u) >> 14) - (gpu_va >> 14) + 1u;
+   if (*read_pages + rpages > AGXW_MAX_PRIMARY_WRITE_PAGES)
+      return false;
+   const uint64_t before_pages = *read_pages;
+   if (agx_d3dkmt_read_range_add_layout(
+          layout, ranges, count, AGXW_MAX_READ_RANGES_PER_SUBMIT,
+          gpu_va, length) != AGX_D3DKMT_OK)
+      return false;
+   *read_pages = d3dkmt_v6_pages(ranges, *count);
+   if (*read_pages < before_pages)
+      *read_pages = before_pages;
+   return true;
+}
+
+static bool
+d3dkmt_cpu_reads_can_merge(const struct agx_primary_write_range *dst,
+                           uint32_t dst_count,
+                           const struct agx_primary_write_range *src,
+                           uint32_t src_count)
+{
+   if (src_count == 0)
+      return true;
+   uint32_t extra = 0;
+   uint64_t total_pages = d3dkmt_v6_pw_pages(dst, dst_count);
+   for (uint32_t i = 0; i < src_count; ++i) {
+      if (src[i].size == 0 || src[i].address > UINT64_MAX - src[i].size)
+         continue;
+      const uint64_t s = src[i].address;
+      const uint64_t e = s + src[i].size;
+      bool overlaps = false;
+      for (uint32_t j = 0; j < dst_count; ++j) {
+         const uint64_t ds = dst[j].address;
+         const uint64_t de = ds + dst[j].size;
+         if (s <= de && e >= ds) {
+            overlaps = true;
+            break;
+         }
+      }
+      if (!overlaps) {
+         extra++;
+         total_pages += ((e - 1u) >> 14) - (s >> 14) + 1u;
+      } else {
+         /* Conservative page bound for partial overlaps. */
+         total_pages += ((e - 1u) >> 14) - (s >> 14) + 1u;
+      }
+      if (dst_count + extra > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
+          total_pages > AGXW_MAX_PRIMARY_WRITE_PAGES)
+         return false;
+   }
+   return true;
+}
+
+static void
+d3dkmt_cpu_reads_merge_inplace(struct agx_primary_write_range *dst,
+                               uint32_t *dst_count, uint32_t cap,
+                               const struct agx_primary_write_range *src,
+                               uint32_t src_count)
+{
+   for (uint32_t i = 0; i < src_count; ++i) {
+      uint64_t start = src[i].address;
+      uint64_t size = src[i].size;
+      if (!start || !size || size > UINT64_MAX - start)
+         continue;
+      uint64_t end = start + size;
+      uint32_t first = 0;
+      while (first < *dst_count &&
+             dst[first].address + dst[first].size < start)
+         first++;
+      uint32_t last = first;
+      while (last < *dst_count && dst[last].address <= end) {
+         if (dst[last].address < start)
+            start = dst[last].address;
+         uint64_t tail = dst[last].address + dst[last].size;
+         if (tail > end)
+            end = tail;
+         last++;
+      }
+      if (first == last && *dst_count == cap)
+         continue;
+      memmove(&dst[first + 1], &dst[last],
+              (size_t)(*dst_count - last) * sizeof(dst[0]));
+      dst[first] = (struct agx_primary_write_range){start, end - start};
+      *dst_count = *dst_count - (last - first) + 1u;
+   }
+}
+
 static int
 d3dkmt_build_read_set(struct agx_device *dev, struct agx_bo *staging,
                       const struct agx_primary_write_set *primary_reads,
+                      const struct agx_primary_write_range *cpu_reads,
+                      uint32_t cpu_read_count,
                       struct agxw_submit_read_range *ranges,
                       uint32_t *range_count, uint32_t *named_bos)
 {
    const bool v6 = dev->primary_write_contract;
+   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
    uint32_t count = 0, named = 0;
    uint64_t staging_va = staging->va->addr;
 
-   if (v6 &&
-       __atomic_load_n(&agx_d3dkmt_ws(dev)->primary_bo_count,
-                       __ATOMIC_ACQUIRE) == 0u) {
-      *range_count = 0;
-      if (named_bos)
-         *named_bos = 0;
-      return 0;
-   }
-
-   if (v6 && primary_reads && primary_reads->observed &&
-       !primary_reads->conservative_primaries && !primary_reads->incomplete) {
-      for (uint32_t i = 0; i < primary_reads->count; i++) {
-         if (agx_d3dkmt_read_range_add_layout(
-                &agx_d3dkmt_ws(dev)->policy.layout, ranges, &count,
-                AGXW_MAX_READ_RANGES_PER_SUBMIT,
-                primary_reads->ranges[i].address,
-                primary_reads->ranges[i].size) != AGX_D3DKMT_OK) {
-            errno = ENOSPC;
-            return -1;
+   if (v6) {
+      const bool have_primaries =
+         __atomic_load_n(&ws->primary_bo_count, __ATOMIC_ACQUIRE) != 0u;
+      if (have_primaries) {
+         if (primary_reads && primary_reads->observed &&
+             !primary_reads->conservative_primaries && !primary_reads->incomplete) {
+            for (uint32_t i = 0; i < primary_reads->count; i++) {
+               if (agx_d3dkmt_read_range_add_layout(
+                      &ws->policy.layout, ranges, &count,
+                      AGXW_MAX_READ_RANGES_PER_SUBMIT,
+                      primary_reads->ranges[i].address,
+                      primary_reads->ranges[i].size) != AGX_D3DKMT_OK) {
+                  errno = ENOSPC;
+                  return -1;
+               }
+               named++;
+            }
+         } else {
+            simple_mtx_lock(&dev->bo_map_lock);
+            for (uint32_t handle = 0; handle < dev->max_handle; handle++) {
+               struct agx_bo *bo = agx_lookup_bo(dev, handle);
+               if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
+                   (bo->flags & AGX_BO_PRIMARY) == 0)
+                  continue;
+               if (agx_d3dkmt_read_range_add_layout(
+                      &ws->policy.layout, ranges, &count,
+                      AGXW_MAX_READ_RANGES_PER_SUBMIT,
+                      bo->va->addr, bo->size) != AGX_D3DKMT_OK) {
+                  simple_mtx_unlock(&dev->bo_map_lock);
+                  errno = ENOSPC;
+                  return -1;
+               }
+               named++;
+            }
+            simple_mtx_unlock(&dev->bo_map_lock);
          }
-         named++;
       }
+
+      /* Append non-primary CPU-written BO ranges strictly within the v6 range
+       * and per-vector page caps so KMD can sync any 16 KiB UMA shadow slabs
+       * leased for fragmented private/shared BOs without ever failing a submit
+       * due to non-primary ranges. */
+      uint64_t read_pages = d3dkmt_v6_pages(ranges, count);
+      if (primary_reads && primary_reads->observed) {
+         for (uint32_t i = 0; i < cpu_read_count; i++) {
+            if (d3dkmt_try_add_nonprimary_read(
+                   &ws->policy.layout, ranges, &count, &read_pages,
+                   cpu_reads[i].address, cpu_reads[i].size))
+               named++;
+         }
+      } else {
+         simple_mtx_lock(&dev->bo_map_lock);
+         for (uint32_t handle = 0; handle < dev->max_handle; handle++) {
+            struct agx_bo *bo = agx_lookup_bo(dev, handle);
+            if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
+                (bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP)) != 0)
+               continue;
+            if (bo->_map == NULL &&
+                (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) == 0)
+               continue;
+            if (d3dkmt_try_add_nonprimary_read(
+                   &ws->policy.layout, ranges, &count, &read_pages,
+                   bo->va->addr, bo->size))
+               named++;
+         }
+         simple_mtx_unlock(&dev->bo_map_lock);
+      }
+
       *range_count = count;
       if (named_bos)
          *named_bos = named;
@@ -1889,7 +2056,7 @@ d3dkmt_build_read_set(struct agx_device *dev, struct agx_bo *staging,
 
    if (agx_d3dkmt_read_set_names_staging(v6) &&
        agx_d3dkmt_read_range_add_layout(
-          &agx_d3dkmt_ws(dev)->policy.layout, ranges, &count,
+          &ws->policy.layout, ranges, &count,
           AGXW_MAX_READ_RANGES_PER_SUBMIT,
           staging_va, staging->size) != AGX_D3DKMT_OK)
       return -1;
@@ -1902,12 +2069,11 @@ d3dkmt_build_read_set(struct agx_device *dev, struct agx_bo *staging,
       if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
           !agx_d3dkmt_read_set_names_bo(
              v6, bo->_map != NULL,
-             v6 ? ((bo->flags & AGX_BO_PRIMARY) != 0)
-                : ((bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) != 0)))
+             (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) != 0))
          continue;
       gpu_va = bo->va->addr;
       if (agx_d3dkmt_read_range_add_layout(
-             &agx_d3dkmt_ws(dev)->policy.layout, ranges, &count,
+             &ws->policy.layout, ranges, &count,
              AGXW_MAX_READ_RANGES_PER_SUBMIT,
              gpu_va, bo->size) != AGX_D3DKMT_OK) {
          simple_mtx_unlock(&dev->bo_map_lock);
@@ -1921,16 +2087,6 @@ d3dkmt_build_read_set(struct agx_device *dev, struct agx_bo *staging,
    if (named_bos)
       *named_bos = named;
    return 0;
-}
-
-/* 16 KiB pages a sorted range vector touches (the validator's own count). */
-static uint64_t
-d3dkmt_v6_pages(const struct agxw_submit_read_range *r, uint32_t n)
-{
-   uint64_t pages = 0;
-   for (uint32_t i = 0; i < n; i++)
-      pages += ((r[i].gpu_va + r[i].length - 1u) >> 14) - (r[i].gpu_va >> 14) + 1u;
-   return pages;
 }
 
 /* The per-submit line: only the first 4 submits to avoid per-frame stderr flushes. */
@@ -2258,6 +2414,7 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
    const uint32_t submit_flags = ctx->defer_flags;
    const struct agx_primary_write_set primary_writes = ctx->defer_primary_writes;
    const struct agx_primary_write_set primary_reads = ctx->defer_primary_reads;
+   const uint32_t cpu_read_count = ctx->defer_cpu_read_count;
    const uint32_t n_wait = ctx->defer_wait_count;
    agx_kmt_handle waits[AGX_D3DKMT_DEFER_MAX_WAITS];
    uint64_t wait_values[AGX_D3DKMT_DEFER_MAX_WAITS];
@@ -2329,6 +2486,7 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
    uint32_t named_bos = 0;
    if (d3dkmt_build_read_set(
           dev, staging, primary_reads.observed ? &primary_reads : NULL,
+          ctx->defer_cpu_reads, cpu_read_count,
           read_ranges, &priv->read_range_count, &named_bos) != 0) {
       if (agx_d3dkmt_v6_first(ws, AGX_D3DKMT_V6_READ_SET))
          d3dkmt_log_flushed("agxw-v6: refused kind=read-set errno=%d (more than %u ranges, "
@@ -2433,6 +2591,7 @@ out:
    ctx->defer_wait_count = 0;
    memset(&ctx->defer_primary_writes, 0, sizeof(ctx->defer_primary_writes));
    memset(&ctx->defer_primary_reads, 0, sizeof(ctx->defer_primary_reads));
+   ctx->defer_cpu_read_count = 0;
    ctx->defer_flushing = false;
    assert(ctx->submit_refs == 1 && ws->active_submits > 0);
    ctx->submit_refs = 0;
@@ -2649,6 +2808,8 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          : 0u;
    if (hw_cmds > 0 && hw_cmds <= max_cmds) {
       const struct agx_primary_write_set *preads = virt ? virt->primary_reads : NULL;
+      const struct agx_primary_write_range *creads = virt ? virt->cpu_read_ranges : NULL;
+      const uint32_t cread_count = virt ? virt->cpu_read_count : 0u;
       for (unsigned attempt = 0; attempt < 2; ++attempt) {
          simple_mtx_lock(&ws->lock);
          struct agx_d3dkmt_ctx *dctx = ctx_get(ws, submit->queue_id);
@@ -2748,7 +2909,13 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                 dctx->defer_hw_cmds + hw_cmds > max_cmds ||
                 dctx->defer_cmdbuf_size + submit->cmdbuf_size > AGX_D3DKMT_DEFER_MAX_BYTES ||
                 dctx->defer_flags != submit->flags ||
-                (dev->primary_write_contract && merged_writes.incomplete) ||
+                (dev->primary_write_contract &&
+                 (merged_writes.incomplete ||
+                  d3dkmt_v6_pw_pages(merged_writes.ranges, merged_writes.count) >
+                     AGXW_MAX_PRIMARY_WRITE_PAGES ||
+                  !d3dkmt_cpu_reads_can_merge(dctx->defer_cpu_reads,
+                                              dctx->defer_cpu_read_count,
+                                              creads, cread_count))) ||
                 dctx->defer_sig_count + extra_sigs > AGX_D3DKMT_DEFER_MAX_OUT_SYNCS) {
                need_flush_first = true;
             }
@@ -2784,9 +2951,15 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                memcpy(dctx->defer_waits, dwaits, dn_wait * sizeof(dwaits[0]));
                memcpy(dctx->defer_wait_values, dwait_vals, dn_wait * sizeof(dwait_vals[0]));
             }
+            dctx->defer_cpu_read_count = 0;
          }
          dctx->defer_primary_writes = merged_writes;
          dctx->defer_primary_reads = merged_reads;
+         if (dev->primary_write_contract && cread_count > 0) {
+            d3dkmt_cpu_reads_merge_inplace(
+               dctx->defer_cpu_reads, &dctx->defer_cpu_read_count,
+               AGXW_MAX_READ_RANGES_PER_SUBMIT, creads, cread_count);
+         }
          memcpy(dctx->defer_cmdbuf + dctx->defer_cmdbuf_size,
                 (const void *)(uintptr_t)submit->cmdbuf, submit->cmdbuf_size);
          dctx->defer_cmdbuf_size += submit->cmdbuf_size;
@@ -2832,7 +3005,9 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          const uint32_t kick_cmds = MIN2(max_cmds, AGX_D3DKMT_DEFER_KICK_CMDS);
          const bool flush_now =
             (dctx->defer_hw_cmds >= kick_cmds) ||
-            (dev->primary_write_contract && primary != NULL && primary->count > 0);
+            (dev->primary_write_contract && primary != NULL &&
+             ((virt && virt->has_primary_write) ||
+              (!(virt && virt->primary_reads) && primary->count > 0)));
          simple_mtx_unlock(&ws->lock);
 
          if (flush_now)
@@ -2930,6 +3105,8 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    uint32_t named_bos = 0;
    if (d3dkmt_build_read_set(
           dev, staging, virt ? virt->primary_reads : NULL,
+          virt ? virt->cpu_read_ranges : NULL,
+          virt ? virt->cpu_read_count : 0u,
           read_ranges, &priv->read_range_count, &named_bos) != 0) {
       if (agx_d3dkmt_v6_first(ws, AGX_D3DKMT_V6_READ_SET))
          d3dkmt_log_flushed("agxw-v6: refused kind=read-set errno=%d (more than %u ranges, "

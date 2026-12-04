@@ -36,6 +36,11 @@ struct pipe_resource *agx_resource_from_d3dkmt_allocation_known(
    uint32_t allocation, size_t size, uint32_t linear_stride_B, bool linear,
    bool is_primary, uint32_t kmd_flags);
 
+struct pipe_resource *agx_resource_create_plane_alias(
+   struct pipe_screen *pscreen, struct pipe_resource *parent,
+   const struct pipe_resource *templ, uint32_t linear_stride_B,
+   uint64_t offset_B);
+
 uint32_t agx_resource_get_d3dkmt_allocation(struct pipe_resource *prsrc);
 
 struct pipe_context;

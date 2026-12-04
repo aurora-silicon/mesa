@@ -258,11 +258,15 @@ struct aurora_resource {
    uint64_t cb_gpu_ver;
    bool cb_mapped_write;
 
-   /* Linear planar YUV surface backing (DXGI_FORMAT_NV12 / DXGI_FORMAT_P010)
-    * for D3D11VA hardware video decode output textures and staging readback. */
+   /* Planar YUV surface backing (DXGI_FORMAT_NV12 / DXGI_FORMAT_P010):
+    * GPU-backed Y plane in prsrc (R8/R16) and UV plane in yuv_uv_prsrc
+    * (R8G8/R16G16), plus optional lazy linear CPU shadow for staging/Map. */
+   struct pipe_resource *yuv_uv_prsrc;
    uint8_t *yuv_cpu;
    uint32_t yuv_row_pitch;
    uint32_t yuv_slice_pitch;
+   bool yuv_mapped_write;
+   bool yuv_gpu_dirty;
 };
 
 struct aurora_rtv {
@@ -270,6 +274,7 @@ struct aurora_rtv {
    struct pipe_surface surf;
    DXGI_FORMAT dxgi_format;
    D3D10DDIRESOURCE_TYPE dim;
+   bool is_uv_plane;
 };
 
 struct aurora_dsv {
@@ -284,6 +289,7 @@ struct aurora_srv {
    uint64_t res_gen;
    DXGI_FORMAT dxgi_format;
    D3D10DDIRESOURCE_TYPE dim;
+   bool is_uv_plane;
    bool is_raw_or_struct;
    uint32_t buf_offset;
    uint32_t buf_size;
@@ -296,6 +302,7 @@ struct aurora_uav {
    uint64_t res_gen;
    DXGI_FORMAT dxgi_format;
    D3D10DDIRESOURCE_TYPE dim;
+   bool is_uv_plane;
    bool is_buffer;
    bool is_raw_or_struct;
    UINT buf_flags;
@@ -370,6 +377,7 @@ struct aurora_query {
 struct aurora_pending_clear {
    bool active;
    bool is_dsv;
+   bool is_uv_plane;
    struct aurora_resource *res;
    struct pipe_surface surf;
    union pipe_color_union color;
@@ -498,6 +506,15 @@ struct aurora_device {
    void *clear_dsa_cso;
    void *clear_rast_cso;
 
+   /* Cached GPU VideoProcessorBlt CSOs (YUV<->RGB CSC & scaling). */
+   void *vp_vs_cso;
+   void *vp_yuv_to_rgb_fs_cso;
+   void *vp_rgb_to_yuv_fs_cso;
+   void *vp_blend_cso;
+   void *vp_dsa_cso;
+   void *vp_rast_cso;
+   void *vp_linear_sampler_cso;
+
    /* Currently bound Gallium CSOs to skip redundant bind_* calls per draw. */
    void *bound_blend_cso;
    void *bound_dsa_cso;
@@ -535,6 +552,7 @@ void aurora_set_error_at(struct aurora_device *dev, HRESULT hr,
 #define aurora_set_error(dev, hr) aurora_set_error_at((dev), (hr), __func__, __LINE__)
 void aurora_flush_and_wait(struct aurora_device *dev);
 void aurora_ensure_present_context(struct aurora_device *dev);
+void aurora_video_preopen_avd(void);
 HRESULT APIENTRY aurora_RetrieveSubObject(
    D3D10DDI_HDEVICE hDevice, UINT32 SubDeviceID, SIZE_T ParamSize,
    void *pParams, SIZE_T OutputParamSize, void *pOutputParamsBuffer);
@@ -643,6 +661,52 @@ aurora_stage_to_mesa(enum aurora_stage st)
    default:              return MESA_SHADER_FRAGMENT;
    }
 }
+
+static inline bool
+aurora_is_planar_yuv_format(DXGI_FORMAT fmt)
+{
+   return fmt == DXGI_FORMAT_NV12 || fmt == DXGI_FORMAT_P010;
+}
+
+static inline struct pipe_resource *
+aurora_res_plane_prsrc(const struct aurora_resource *res, bool is_uv_plane)
+{
+   if (!res)
+      return NULL;
+   return is_uv_plane ? res->yuv_uv_prsrc : res->prsrc;
+}
+
+static inline bool
+aurora_view_selects_uv_plane(const struct aurora_resource *res,
+                             DXGI_FORMAT view_fmt, UINT plane_slice)
+{
+   if (!res || !aurora_is_planar_yuv_format(res->dxgi_format))
+      return false;
+   if (plane_slice > 0u)
+      return true;
+   switch (view_fmt) {
+   case DXGI_FORMAT_R8G8_UNORM:
+   case DXGI_FORMAT_R8G8_UINT:
+   case DXGI_FORMAT_R8G8_TYPELESS:
+   case DXGI_FORMAT_R16G16_UNORM:
+   case DXGI_FORMAT_R16G16_UINT:
+   case DXGI_FORMAT_R16G16_TYPELESS:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Planar YUV GPU/CPU sync helpers (aurora_resource.c). */
+bool aurora_yuv_ensure_cpu_locked(struct aurora_resource *r);
+void aurora_yuv_upload_planes_locked(struct aurora_device *dev,
+                                     struct aurora_resource *r, UINT slice,
+                                     const uint8_t *src_y, uint32_t src_y_pitch,
+                                     const uint8_t *src_uv, uint32_t src_uv_pitch,
+                                     uint32_t dst_x, uint32_t dst_y,
+                                     uint32_t copy_w, uint32_t copy_h);
+void aurora_yuv_sync_gpu_to_cpu_locked(struct aurora_device *dev,
+                                       struct aurora_resource *r);
 
 /* View refresh helpers (handle RotateResourceIdentities seamlessly). */
 bool aurora_rtv_fill_surface(struct aurora_rtv *rtv, struct pipe_surface *out);

@@ -121,6 +121,9 @@ struct agx_submit_virt {
    uint32_t ring_idx;
    const struct agx_primary_write_set *primary_writes;
    const struct agx_primary_write_set *primary_reads;
+   const struct agx_primary_write_range *cpu_read_ranges;
+   uint32_t cpu_read_count;
+   bool has_primary_write;
    bool defer_submit;
 };
 

@@ -17,6 +17,8 @@
  */
 #include "aurora_d3d11.h"
 #include "aurora_dxva_structs.h"
+#include "compiler/glsl_types.h"
+#include "compiler/nir/nir_builder.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -77,8 +79,52 @@ enum aurora_avd_profile_id {
    AURORA_PROF_HEVC_MAIN10,
 };
 
+#define AURORA_VP_MAX_STREAMS 4u
+
 struct aurora_video_processor_enum {
-   UINT32 marker;
+   D3D11_1DDI_VIDEO_PROCESSOR_CONTENT_DESC desc;
+};
+
+struct aurora_video_processor_stream_state {
+   bool src_rect_enable;
+   RECT src_rect;
+   bool dst_rect_enable;
+   RECT dst_rect;
+   bool cs_set;
+   D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE cs;
+   bool cs1_set;
+   D3DDDI_COLOR_SPACE_TYPE cs1;
+   bool mirror_enable;
+   bool flip_h;
+   bool flip_v;
+   bool rotation_enable;
+   D3D11_1DDI_VIDEO_PROCESSOR_ROTATION rotation;
+};
+
+struct aurora_video_processor {
+   bool target_rect_enable;
+   RECT target_rect;
+   bool bg_ycbcr;
+   float bg_rgba[4];
+   bool output_cs_set;
+   D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE output_cs;
+   bool output_cs1_set;
+   D3DDDI_COLOR_SPACE_TYPE output_cs1;
+   struct aurora_video_processor_stream_state streams[AURORA_VP_MAX_STREAMS];
+};
+
+struct aurora_video_processor_input_view {
+   struct aurora_resource *res;
+   UINT mip_slice;
+   UINT first_array_slice;
+   UINT array_size;
+};
+
+struct aurora_video_processor_output_view {
+   struct aurora_resource *res;
+   UINT mip_slice;
+   UINT first_array_slice;
+   UINT array_size;
 };
 
 struct aurora_video_decoder_output_view {
@@ -118,6 +164,7 @@ struct aurora_avd_surface_slot {
 
 struct aurora_video_decoder {
    HANDLE avd_handle;
+   bool owns_avd_handle;
    AURORA_AVD_CAPS_OUT caps;
    enum aurora_avd_profile_id profile;
    DXGI_FORMAT output_format;
@@ -223,6 +270,40 @@ avd_fill_comp_420(struct aurora_avd_comp_layout *comp, uint32_t bit_depth,
    comp->size = y + y_meta + uv + uv_meta;
 }
 
+/* Process-wide fallback \\.\AppleAvd handle opened pre-sandbox (e.g. during
+ * CreateDevice before Chromium/Edge GPU lowers its LPAC sandbox token). Normal
+ * unsandboxed processes still open a private per-decoder handle directly. */
+static SRWLOCK g_avd_fallback_lock = SRWLOCK_INIT;
+static HANDLE g_avd_fallback_handle = INVALID_HANDLE_VALUE;
+static bool g_avd_cached_caps_valid = false;
+static AURORA_AVD_CAPS_OUT g_avd_cached_caps;
+
+void
+aurora_video_preopen_avd(void)
+{
+   AcquireSRWLockExclusive(&g_avd_fallback_lock);
+   if (g_avd_fallback_handle == INVALID_HANDLE_VALUE) {
+      HANDLE h = CreateFileA(AURORA_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+      if (h != INVALID_HANDLE_VALUE) {
+         AURORA_AVD_CAPS_OUT caps;
+         memset(&caps, 0, sizeof(caps));
+         DWORD br = 0;
+         if (DeviceIoControl(h, IOCTL_AVD_GET_CAPS, NULL, 0,
+                             &caps, sizeof(caps), &br, NULL) &&
+             br >= sizeof(caps) && caps.Ready && caps.QfwActive) {
+            g_avd_fallback_handle = h;
+            g_avd_cached_caps = caps;
+            g_avd_cached_caps_valid = true;
+         } else {
+            CloseHandle(h);
+         }
+      }
+   }
+   ReleaseSRWLockExclusive(&g_avd_fallback_lock);
+}
+
 static bool
 avd_probe_caps(AURORA_AVD_CAPS_OUT *out)
 {
@@ -230,12 +311,40 @@ avd_probe_caps(AURORA_AVD_CAPS_OUT *out)
    HANDLE h = CreateFileA(AURORA_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-   if (h == INVALID_HANDLE_VALUE)
-      return false;
-   DWORD br = 0;
-   BOOL ok = DeviceIoControl(h, IOCTL_AVD_GET_CAPS, NULL, 0, out, sizeof(*out), &br, NULL);
-   CloseHandle(h);
-   return ok && br >= sizeof(*out) && out->Ready && out->QfwActive;
+   if (h != INVALID_HANDLE_VALUE) {
+      DWORD br = 0;
+      BOOL ok = DeviceIoControl(h, IOCTL_AVD_GET_CAPS, NULL, 0, out, sizeof(*out), &br, NULL);
+      bool good = ok && br >= sizeof(*out) && out->Ready && out->QfwActive;
+      if (good) {
+         AcquireSRWLockExclusive(&g_avd_fallback_lock);
+         if (g_avd_fallback_handle == INVALID_HANDLE_VALUE) {
+            g_avd_fallback_handle = h;
+            h = INVALID_HANDLE_VALUE;
+         }
+         g_avd_cached_caps = *out;
+         g_avd_cached_caps_valid = true;
+         ReleaseSRWLockExclusive(&g_avd_fallback_lock);
+      }
+      if (h != INVALID_HANDLE_VALUE)
+         CloseHandle(h);
+      return good;
+   }
+
+   /* Sandboxed GPU process fallback (e.g. Edge LPAC after LowerToken). */
+   AcquireSRWLockShared(&g_avd_fallback_lock);
+   HANDLE fh = g_avd_fallback_handle;
+   bool have_cached = g_avd_cached_caps_valid;
+   if (have_cached)
+      *out = g_avd_cached_caps;
+   ReleaseSRWLockShared(&g_avd_fallback_lock);
+
+   if (fh != INVALID_HANDLE_VALUE) {
+      DWORD br = 0;
+      BOOL ok = DeviceIoControl(fh, IOCTL_AVD_GET_CAPS, NULL, 0, out, sizeof(*out), &br, NULL);
+      if (ok && br >= sizeof(*out) && out->Ready && out->QfwActive)
+         return true;
+   }
+   return have_cached && out->Ready && out->QfwActive;
 }
 
 static bool
@@ -412,26 +521,78 @@ avd_get_or_alloc_surface(struct aurora_video_decoder *dec, uint32_t idx,
 }
 
 static void
-avd_copy_surface_to_output_view(const struct aurora_avd_surface_slot *slot,
+avd_copy_surface_to_output_view(struct aurora_device *dev,
+                                const struct aurora_avd_surface_slot *slot,
                                 const struct aurora_video_decoder_output_view *view)
 {
-   if (!slot || !slot->valid || !slot->dma.cpu || !view || !view->res || !view->res->yuv_cpu)
+   if (!slot || !slot->valid || !slot->dma.cpu || !view || !view->res)
       return;
    struct aurora_resource *res = view->res;
    UINT slice = view->first_array_slice;
    if (slice >= MAX2(res->array_size, 1u))
       slice = 0u;
 
-   uint8_t *dst_base = res->yuv_cpu + (size_t)slice * res->yuv_slice_pitch;
-   uint32_t dst_pitch = res->yuv_row_pitch;
    uint32_t dst_h = res->height;
    uint32_t bpp = (res->dxgi_format == DXGI_FORMAT_P010) ? 2u : 1u;
    uint32_t src_bpp = (slot->bit_depth > 8u) ? 2u : 1u;
-
    uint32_t copy_w_px = MIN2(res->width, slot->coded_w);
    uint32_t copy_h_px = MIN2(dst_h, slot->coded_h);
    const uint8_t *src_y = slot->dma.cpu + slot->y_off;
    const uint8_t *src_uv = slot->dma.cpu + slot->uv_off;
+
+   /* Fast GPU direct upload path: straight from AppleAvd DMA buffer into GPU
+    * Y (prsrc) and UV (yuv_uv_prsrc) planes without an intermediate CPU copy. */
+   if (res->prsrc && res->yuv_uv_prsrc && dev && dev->pctx && bpp == src_bpp) {
+      aurora_lock(dev);
+      aurora_yuv_upload_planes_locked(dev, res, slice,
+                                      src_y, slot->bpl,
+                                      src_uv, slot->bpl,
+                                      0u, 0u, copy_w_px, copy_h_px);
+      res->yuv_gpu_dirty = true;
+      aurora_unlock(dev);
+      return;
+   }
+
+   if (res->prsrc && res->yuv_uv_prsrc && dev && dev->pctx) {
+      aurora_lock(dev);
+      if (!aurora_yuv_ensure_cpu_locked(res)) {
+         aurora_unlock(dev);
+         return;
+      }
+      uint8_t *dst_base = res->yuv_cpu + (size_t)slice * res->yuv_slice_pitch;
+      uint32_t dst_pitch = res->yuv_row_pitch;
+      uint8_t *dst_y = dst_base;
+      uint8_t *dst_uv = dst_base + (size_t)dst_h * dst_pitch;
+      if (src_bpp == 2u && bpp == 1u) {
+         /* 10-bit P010 -> 8-bit NV12 downsample fallback if caller chose NV12 on Main10. */
+         for (uint32_t y = 0; y < copy_h_px; ++y) {
+            const uint16_t *sy = (const uint16_t *)(src_y + (size_t)y * slot->bpl);
+            uint8_t *dy = dst_y + (size_t)y * dst_pitch;
+            for (uint32_t x = 0; x < copy_w_px; ++x)
+               dy[x] = (uint8_t)(sy[x] >> 8);
+         }
+         uint32_t uv_h = (copy_h_px + 1u) / 2u;
+         for (uint32_t y = 0; y < uv_h; ++y) {
+            const uint16_t *suv = (const uint16_t *)(src_uv + (size_t)y * slot->bpl);
+            uint8_t *duv = dst_uv + (size_t)y * dst_pitch;
+            for (uint32_t x = 0; x < copy_w_px; ++x)
+               duv[x] = (uint8_t)(suv[x] >> 8);
+         }
+         aurora_yuv_upload_planes_locked(dev, res, slice,
+                                         dst_y, dst_pitch,
+                                         dst_uv, dst_pitch,
+                                         0u, 0u, copy_w_px, copy_h_px);
+         res->yuv_gpu_dirty = true;
+      }
+      aurora_unlock(dev);
+      return;
+   }
+
+   if (!res->yuv_cpu)
+      return;
+
+   uint8_t *dst_base = res->yuv_cpu + (size_t)slice * res->yuv_slice_pitch;
+   uint32_t dst_pitch = res->yuv_row_pitch;
    uint8_t *dst_y = dst_base;
    uint8_t *dst_uv = dst_base + (size_t)dst_h * dst_pitch;
 
@@ -585,332 +746,8 @@ h264_emit_scaling(struct avd_prog *pb, const AURORA_DXVA_PicParams_H264 *pic,
    }
 }
 
-static HRESULT
-avd_decode_h264_frame(struct aurora_video_decoder *dec)
-{
-   if (dec->pic_size < sizeof(AURORA_DXVA_PicParams_H264) ||
-       dec->slc_size < sizeof(AURORA_DXVA_Slice_H264_Long) ||
-       dec->bs_size == 0u || !dec->cur_view)
-      return E_INVALIDARG;
-
-   const AURORA_DXVA_PicParams_H264 *pic = (const AURORA_DXVA_PicParams_H264 *)dec->pic_buf;
-   const AURORA_DXVA_Qmatrix_H264 *qm =
-      (dec->qm_size >= sizeof(AURORA_DXVA_Qmatrix_H264))
-         ? (const AURORA_DXVA_Qmatrix_H264 *)dec->qm_buf : NULL;
-   const AURORA_DXVA_Slice_H264_Long *slices = (const AURORA_DXVA_Slice_H264_Long *)dec->slc_buf;
-   uint32_t num_slices = dec->slc_size / (uint32_t)sizeof(AURORA_DXVA_Slice_H264_Long);
-   if (num_slices == 0u || num_slices > AVD_MAX_SLICES)
-      return E_INVALIDARG;
-
-   if (!pic->frame_mbs_only_flag || pic->field_pic_flag || pic->MbaffFrameFlag ||
-       pic->chroma_format_idc > 1u || pic->bit_depth_luma_minus8 != 0u ||
-       pic->num_slice_groups_minus1 != 0u)
-      return E_NOTIMPL;
-
-   uint32_t mb_w = (uint32_t)pic->wFrameWidthInMbsMinus1 + 1u;
-   uint32_t mb_h = (uint32_t)pic->wFrameHeightInMbsMinus1 + 1u;
-   uint32_t w = mb_w * 16u;
-   uint32_t h = mb_h * 16u;
-
-   uint32_t curr_idx = pic->CurrPic.Index7Bits;
-   struct aurora_avd_surface_slot *dst = avd_get_or_alloc_surface(dec, curr_idx, w, h, 8u, false);
-   if (!dst)
-      return E_OUTOFMEMORY;
-
-   /* Scratch regions for H.264 (16 KiB-aligned matching Apple Silicon PAGE_SIZE;
-    * T8142 H264_MV_128 doubles per-MB metadata stride so generous sizing avoids
-    * any cross-region clobber between lf_above_info and mv_above_info). */
-   uint32_t sz_pipe   = avd_align_up(0x200u, 16384u);
-   uint32_t sz_above  = avd_align_up(mb_w * 64u, 16384u);
-   uint32_t sz_ip     = avd_align_up(8u * 8u * mb_w, 16384u);
-   uint32_t sz_lf     = avd_align_up(8u * 32u * mb_w, 16384u);
-   uint32_t sz_lf_inf = avd_align_up(128u * mb_w, 16384u);
-   uint32_t sz_mv_inf = avd_align_up(128u * mb_w, 16384u);
-   uint64_t off_pipe   = 0u;
-   uint64_t off_above  = off_pipe + sz_pipe;
-   uint64_t off_ip     = off_above + sz_above;
-   uint64_t off_lf     = off_ip + sz_ip;
-   uint64_t off_lf_inf = off_lf + sz_lf;
-   uint64_t off_mv_inf = off_lf_inf + sz_lf_inf;
-   uint64_t scratch_total = avd_align_up((uint32_t)(off_mv_inf + sz_mv_inf), 16384u);
-   if (!avd_ensure_dma_size(dec->avd_handle, &dec->scratch_dma, scratch_total))
-      return E_OUTOFMEMORY;
-
-   /* Build compact valid DPB slot map (matching Linux avd-h264.c stream_refs). */
-   uint8_t dpb_to_slot[16];
-   uint8_t valid_dpb[16];
-   uint32_t num_valid = 0u;
-   for (uint32_t i = 0; i < 16u; ++i) {
-      dpb_to_slot[i] = 0u;
-      bool used = ((pic->UsedForReferenceFlags >> (2u * i)) & 3u) != 0u;
-      bool non_existing = ((pic->NonExistingFrameFlags >> i) & 1u) != 0u;
-      if (pic->RefFrameList[i].bPicEntry != 0xffu && used && !non_existing) {
-         dpb_to_slot[i] = (uint8_t)num_valid;
-         valid_dpb[num_valid++] = (uint8_t)i;
-      }
-   }
-
-   bool all_intra = true;
-   for (uint32_t s = 0; s < num_slices; ++s) {
-      uint8_t st = slices[s].slice_type % 5u;
-      if (st != 2u) {
-         all_intra = false;
-         break;
-      }
-   }
-   bool intra_header = (num_valid == 0u) || (pic->IntraPicFlag != 0u && all_intra);
-
-   struct avd_prog pb = {
-      .words = dec->submit_in->Words,
-      .cap = dec->submit_in_max_words,
-      .n = 0u,
-      .overflow = false,
-   };
-
-   /* Leading AVD_OP_EXEC (START_REV4 | FIFO 0). */
-   pb_push(&pb, AVD_OP_EXEC | AVD_OP_EXEC_START_REV4);
-
-   /* Picture header segment. */
-   pb_push(&pb, AVD_OP_HDR | AVD_OP_HDR_DECOMP |
-                (intra_header ? AVD_OP_HDR_INTRA : 0u) |
-                AVD_OP_HDR_CONST | AVD_OP_HDR_PIPE_STATE);
-   pb_push(&pb, (AURORA_AVD_CODEC_H264 << 24));
-   pb_push(&pb, ((h - 1u) << 16) | (w - 1u));
-   pb_push(&pb, 0u);
-   pb_push(&pb, (((h - 1u) >> 3) << 16) | ((w - 1u) >> 3));
-   pb_push(&pb, ((uint32_t)(pic->chroma_format_idc & 7u) << 24) |
-                ((uint32_t)(pic->bit_depth_chroma_minus8 & 0x1fu) << 19) |
-                ((uint32_t)(pic->bit_depth_luma_minus8 & 0xfu) << 15) |
-                (1u << 13) | (1u << 11) |
-                ((pic->transform_8x8_mode_flag ? 1u : 0u) << 7) |
-                (pic->direct_8x8_inference_flag ? 1u : 0u));
-   pb_push(&pb, ((pic->entropy_coding_mode_flag ? 1u : 0u) << 20) |
-                ((!intra_header ? 1u : 0u) << 21) |
-                ((pic->constrained_intra_pred_flag ? 1u : 0u) << 19));
-   pb_push(&pb, (((uint32_t)(int32_t)pic->chroma_qp_index_offset & 0x1fu) << 5) |
-                ((uint32_t)(int32_t)pic->second_chroma_qp_index_offset & 0x1fu));
-   pb_push(&pb, AVD_HDR_FEAT_H26X | AVD_HDR_FEAT_COMMON | AVD_HDR_FEAT_H264 |
-                AVD_HDR_FEAT_PIPE_EN);
-   pb_push(&pb, 0u);
-   pb_push(&pb, 0u);
-   pb_pusha(&pb, dec->scratch_dma.iova + off_above);
-   pb_push(&pb, 0u);
-   pb_push(&pb, 0u);
-   pb_pusha(&pb, dec->scratch_dma.iova + off_pipe);
-   pb_pusha(&pb, dec->scratch_dma.iova + off_ip);
-   pb_pusha(&pb, dec->scratch_dma.iova + off_lf);
-   pb_pusha(&pb, dec->scratch_dma.iova + off_lf_inf);
-   pb_push(&pb, 0u);
-   pb_push_comp(&pb, dst->dma.iova + dst->comp_off, dst->comp.offsets);
-   pb_pusha(&pb, dst->dma.iova + dst->y_off);
-   pb_push(&pb, dst->bpl);
-   pb_pusha(&pb, dst->dma.iova + dst->uv_off);
-   pb_push(&pb, dst->bpl);
-   pb_push(&pb, 0u);
-   pb_push(&pb, ((h - 1u) << 16) | (w - 1u));
-
-   if (!intra_header) {
-      int32_t cur_poc = MIN2(pic->CurrFieldOrderCnt[0], pic->CurrFieldOrderCnt[1]);
-      pb_push(&pb, 0u);
-      pb_pusha(&pb, dec->scratch_dma.iova + off_mv_inf);
-      pb_pusha(&pb, dst->dma.iova + dst->mv_off);
-      pb_push(&pb, 0u);
-      pb_push(&pb, 0u);
-      pb_push(&pb, 0u);
-      pb_push(&pb, 0u);
-      for (uint32_t k = 0; k < num_valid; ++k) {
-         uint32_t i = valid_dpb[k];
-         uint32_t ref_surf_idx = pic->RefFrameList[i].Index7Bits;
-         struct aurora_avd_surface_slot *ref =
-            (ref_surf_idx < AVD_MAX_SURFACES && dec->surfaces[ref_surf_idx].valid)
-               ? &dec->surfaces[ref_surf_idx] : dst;
-         int32_t delta_poc = cur_poc - pic->FieldOrderCntList[i][0];
-         uint32_t is_lt = pic->RefFrameList[i].AssociatedFlag ? 1u : 0u;
-         pb_push(&pb, (((num_valid - 1u) & 0xfu) << 28) |
-                      AVD_REF_FLAG_CONST |
-                      (is_lt ? AVD_REF_FLAG_LONG : 0u) |
-                      ((uint32_t)delta_poc & 0x1ffffu));
-         pb_push_comp(&pb, ref->dma.iova + ref->comp_off, ref->comp.offsets);
-      }
-   }
-
-   /* Scaling matrix (emits 0 if flat or absent). */
-   h264_emit_scaling(&pb, pic, qm);
-
-   /* Slice segments. */
-   const uint8_t *bs_cpu = dec->bs_dma.cpu;
-   bool cabac = pic->entropy_coding_mode_flag != 0u;
-
-   for (uint32_t s = 0; s < num_slices; ++s) {
-      const AURORA_DXVA_Slice_H264_Long *sl = &slices[s];
-      uint8_t st = sl->slice_type % 5u; /* 0=P, 1=B, 2=I */
-      if (st > 2u)
-         return E_NOTIMPL;
-      if (sl->BSNALunitDataLocation >= dec->bs_size ||
-          sl->SliceBytesInBuffer == 0u ||
-          sl->BSNALunitDataLocation + sl->SliceBytesInBuffer > dec->bs_size)
-         return E_INVALIDARG;
-
-      const uint8_t *raw = bs_cpu + sl->BSNALunitDataLocation;
-      uint32_t raw_len = sl->SliceBytesInBuffer;
-      uint32_t sc_len = 0u;
-      if (raw_len >= 4u && raw[0] == 0u && raw[1] == 0u && raw[2] == 0u && raw[3] == 1u)
-         sc_len = 4u;
-      else if (raw_len >= 3u && raw[0] == 0u && raw[1] == 0u && raw[2] == 1u)
-         sc_len = 3u;
-
-      const uint8_t *nal = raw + sc_len;
-      uint32_t nal_len = raw_len - sc_len;
-      uint32_t hdr_bits = (uint32_t)sl->BitOffsetToSliceData + 8u;
-      uint32_t hdr_bytes = (hdr_bits + (cabac ? 7u : 0u)) / 8u;
-      uint32_t data_off = 0u;
-      if (!h264_find_slice_data(nal, nal_len, hdr_bytes, &data_off))
-         return E_INVALIDARG;
-
-      uint64_t slc_iova = dec->bs_dma.iova + sl->BSNALunitDataLocation + sc_len + data_off;
-      uint32_t slc_len = nal_len - data_off;
-      uint32_t bit_off = cabac ? 0u : (hdr_bits & 7u);
-
-      pb_push(&pb, AVD_OP_CODED_DATA |
-                   ((bit_off & 0xfu) << 15) |
-                   ((uint32_t)(slc_iova >> 32) & 0x1fffu));
-      pb_push(&pb, (uint32_t)(slc_iova & 0xffffffffu));
-      pb_push(&pb, slc_len);
-
-      uint32_t mb_x = sl->first_mb_in_slice % mb_w;
-      uint32_t mb_y = sl->first_mb_in_slice / mb_w;
-      pb_push(&pb, AVD_OP_SL_LOC | ((mb_y & 0xfffu) << 12) | (mb_x & 0xfffu));
-
-      int32_t qp = 26 + (int32_t)pic->pic_init_qp_minus26 + (int32_t)sl->slice_qp_delta;
-      pb_push(&pb, AVD_OP_QP | (((uint32_t)qp & 0xffu) << 10));
-
-      pb_push(&pb, AVD_OP_DBLK |
-                   ((sl->disable_deblocking_filter_idc == 0u ? 1u : 0u) << 17) |
-                   ((sl->disable_deblocking_filter_idc != 1u ? 1u : 0u) << 16) |
-                   (((uint32_t)(int32_t)sl->slice_beta_offset_div2 & 0x1fu) << 12) |
-                   (((uint32_t)(int32_t)sl->slice_alpha_c0_offset_div2 & 0xfu) << 8));
-
-      if (st == 0u || st == 1u) {
-         uint32_t n0 = (uint32_t)sl->num_ref_idx_l0_active_minus1 + 1u;
-         if (n0 > 32u) n0 = 32u;
-         for (uint32_t i = 0; i < n0; ++i) {
-            uint8_t dpb_i = sl->RefPicList[0][i].Index7Bits;
-            uint8_t slot_i = (dpb_i < 16u) ? dpb_to_slot[dpb_i] : 0u;
-            pb_push(&pb, AVD_OP_REF | (0u << 8) | ((i & 0xfu) << 4) | (slot_i & 0xfu));
-         }
-         if (st == 1u) {
-            uint32_t n1 = (uint32_t)sl->num_ref_idx_l1_active_minus1 + 1u;
-            if (n1 > 32u) n1 = 32u;
-            for (uint32_t i = 0; i < n1; ++i) {
-               uint8_t dpb_i = sl->RefPicList[1][i].Index7Bits;
-               uint8_t slot_i = (dpb_i < 16u) ? dpb_to_slot[dpb_i] : 0u;
-               pb_push(&pb, AVD_OP_REF | (1u << 8) | ((i & 0xfu) << 4) | (slot_i & 0xfu));
-            }
-         }
-
-         bool pred_req = (pic->weighted_pred_flag && st == 0u) ||
-                         (pic->weighted_bipred_idc == 1u && st == 1u);
-         bool def_w = (pic->weighted_bipred_idc == 2u) && !pred_req;
-         pb_push(&pb, AVD_OP_WEIGHTS_HDR |
-                      ((def_w ? 1u : 0u) << 7) |
-                      ((pred_req ? 1u : 0u) << 6) |
-                      (def_w ? ((5u << 3) | 5u)
-                             : (((sl->luma_log2_weight_denom & 7u) << 3) |
-                                (sl->chroma_log2_weight_denom & 7u))));
-         if (pred_req) {
-            int32_t l_den = 1 << (sl->luma_log2_weight_denom & 7u);
-            int32_t c_den = 1 << (sl->chroma_log2_weight_denom & 7u);
-            for (uint32_t y = 0; y < 2u; ++y) {
-               if (y == 1u && st != 1u)
-                  break;
-               uint32_t to = (y == 0u) ? (uint32_t)sl->num_ref_idx_l0_active_minus1
-                                       : (uint32_t)sl->num_ref_idx_l1_active_minus1;
-               if (to >= 32u) to = 31u;
-               for (uint32_t i = 0; i <= to; ++i) {
-                  int32_t lw = sl->Weights[y][i][0][0];
-                  int32_t lo = sl->Weights[y][i][0][1];
-                  if (lw != l_den || lo != 0) {
-                     pb_push(&pb, AVD_OP_WEIGHTS | (1u << 14) | (y << 13) |
-                                  ((i & 0xfu) << 9) | ((uint32_t)lw & 0x1ffu));
-                     pb_push(&pb, AVD_OP_OFFSETS | ((uint32_t)lo & 0xffffu));
-                  }
-                  int32_t cbw = sl->Weights[y][i][1][0], cbo = sl->Weights[y][i][1][1];
-                  int32_t crw = sl->Weights[y][i][2][0], cro = sl->Weights[y][i][2][1];
-                  if (cbw != c_den || cbo != 0 || crw != c_den || cro != 0) {
-                     pb_push(&pb, AVD_OP_WEIGHTS | (2u << 14) | (y << 13) |
-                                  ((i & 0xfu) << 9) | ((uint32_t)cbw & 0x1ffu));
-                     pb_push(&pb, AVD_OP_OFFSETS | ((uint32_t)cbo & 0xffffu));
-                     pb_push(&pb, AVD_OP_WEIGHTS | (3u << 14) | (y << 13) |
-                                  ((i & 0xfu) << 9) | ((uint32_t)crw & 0x1ffu));
-                     pb_push(&pb, AVD_OP_OFFSETS | ((uint32_t)cro & 0xffffu));
-                  }
-               }
-            }
-         }
-      }
-
-      if (sl->first_mb_in_slice == 0u) {
-         pb_push(&pb, AVD_OP_SL_DIM_START);
-         pb_push(&pb, (((mb_h - 1u) & 0xfffu) << 12) | ((mb_w - 1u) & 0xfffu));
-      }
-
-      pb_push(&pb, AVD_OP_SL_REF |
-                   ((st == 1u ? 1u : 0u) << 18) |
-                   ((st == 2u ? 1u : 0u) << 17) |
-                   ((st == 0u ? 1u : 0u) << 16) |
-                   (((st == 1u && !sl->direct_spatial_mv_pred_flag) ? 1u : 0u) << 15) |
-                   (((uint32_t)sl->num_ref_idx_l0_active_minus1 & 0x1fu) << 11) |
-                   (((uint32_t)sl->num_ref_idx_l1_active_minus1 & 0xfu) << 7) |
-                   ((sl->cabac_init_idc == 2u ? 1u : 0u) << 6) |
-                   ((sl->cabac_init_idc == 1u ? 1u : 0u) << 5));
-
-      if (st == 1u) {
-         uint8_t dpb_i = sl->RefPicList[1][0].Index7Bits;
-         struct aurora_avd_surface_slot *mv_ref = dst;
-         if (dpb_i < 16u && pic->RefFrameList[dpb_i].bPicEntry != 0xffu) {
-            uint8_t si = pic->RefFrameList[dpb_i].Index7Bits;
-            if (si < AVD_MAX_SURFACES && dec->surfaces[si].valid)
-               mv_ref = &dec->surfaces[si];
-         }
-         pb_pusha(&pb, mv_ref->dma.iova + mv_ref->mv_off);
-      }
-
-      pb_push(&pb, AVD_OP_EXEC | ((s == num_slices - 1u) ? AVD_OP_EXEC_END : 0u));
-   }
-
-   if (pb.overflow)
-      return E_OUTOFMEMORY;
-
-   dec->submit_in->Codec = AURORA_AVD_CODEC_H264;
-   dec->submit_in->ProgWords = pb.n;
-   dec->submit_in->PpKicks = 1u;
-   dec->submit_in->TimeoutMs = 2000u;
-   dec->submit_in->Flags = 0u;
-   dec->submit_in->Reserved = 0u;
-
-   AURORA_AVD_SUBMIT_OUT out;
-   memset(&out, 0, sizeof(out));
-   DWORD br = 0;
-   size_t in_bytes = offsetof(AURORA_AVD_SUBMIT_IN, Words) + (size_t)pb.n * sizeof(uint32_t);
-   if (!DeviceIoControl(dec->avd_handle, IOCTL_AVD_SUBMIT, dec->submit_in, (DWORD)in_bytes,
-                        &out, sizeof(out), &br, NULL)) {
-      aurora_log_err("AVD H.264 IOCTL_AVD_SUBMIT failed gle=%lu", (unsigned long)GetLastError());
-      return E_FAIL;
-   }
-   if (out.Status != 0u || out.DartError != 0u) {
-      aurora_log_err("AVD H.264 decode error st=%u vp=%u desc=%u dart=0x%x@0x%llx vpst=%08x/%08x",
-                     out.Status, out.VpUsed, out.DescStatus, out.DartError,
-                     (unsigned long long)out.DartFaultAddr, out.VpStatus[0], out.VpStatus[1]);
-      return E_FAIL;
-   }
-
-   dec->frames_submitted++;
-   avd_copy_surface_to_output_view(dst, dec->cur_view);
-   return S_OK;
-}
-
 /* =========================================================================
- * HEVC Bitstream Slice Header Parser (ITU-T H.265 7.3.6.1) + Hardware Packer
+ * RBSP Emulation-Prevention Bitreader (shared by H.264 short-slice & HEVC)
  * ========================================================================= */
 struct hevc_br {
    const uint8_t *data;
@@ -1020,6 +857,735 @@ hevc_br_byte_align(struct hevc_br *br)
       hevc_br_skip(br, br->bits_left);
 }
 
+/* Parse H.264 slice_header() (ISO/IEC 14496-10 7.3.3) from a short-format
+ * DXVA_Slice_H264_Short entry (ConfigBitstreamRaw == 2, used by Chromium/Edge
+ * D3D11VideoDecoder) into an equivalent DXVA_Slice_H264_Long record plus exact
+ * coded-data byte/bit offsets inside the NAL unit. */
+static void
+h264_ref_list_insert(uint8_t list[32], uint32_t *len, uint32_t active,
+                     uint32_t pos, uint8_t dpb_idx)
+{
+   uint32_t n = *len;
+   if (n > 31u) n = 31u;
+   if (pos > 31u) return;
+   for (uint32_t k = n; k > pos; --k)
+      list[k] = list[k - 1u];
+   list[pos] = dpb_idx;
+   n++;
+   uint32_t out = pos + 1u;
+   for (uint32_t k = pos + 1u; k < n && out < 32u; ++k) {
+      if (list[k] != dpb_idx)
+         list[out++] = list[k];
+   }
+   *len = MIN2(out, MAX2(active, pos + 1u));
+}
+
+static bool
+h264_parse_short_slice(const AURORA_DXVA_PicParams_H264 *pic,
+                       const uint8_t *bs_cpu, uint32_t bs_size,
+                       const AURORA_DXVA_Slice_H264_Short *sh,
+                       AURORA_DXVA_Slice_H264_Long *sl,
+                       uint32_t *data_off_out, uint32_t *bit_off_out)
+{
+   memset(sl, 0, sizeof(*sl));
+   memset(sl->RefPicList, 0xff, sizeof(sl->RefPicList));
+   sl->BSNALunitDataLocation = sh->BSNALunitDataLocation;
+   sl->SliceBytesInBuffer = sh->SliceBytesInBuffer;
+   sl->wBadSliceChopping = sh->wBadSliceChopping;
+
+   if (sh->BSNALunitDataLocation >= bs_size ||
+       sh->SliceBytesInBuffer == 0u ||
+       sh->BSNALunitDataLocation + sh->SliceBytesInBuffer > bs_size)
+      return false;
+
+   const uint8_t *raw = bs_cpu + sh->BSNALunitDataLocation;
+   uint32_t raw_len = sh->SliceBytesInBuffer;
+   uint32_t sc_len = 0u;
+   if (raw_len >= 4u && raw[0] == 0u && raw[1] == 0u && raw[2] == 0u && raw[3] == 1u)
+      sc_len = 4u;
+   else if (raw_len >= 3u && raw[0] == 0u && raw[1] == 0u && raw[2] == 1u)
+      sc_len = 3u;
+   if (raw_len <= sc_len + 1u)
+      return false;
+
+   const uint8_t *nal = raw + sc_len;
+   uint32_t nal_len = raw_len - sc_len;
+   uint8_t nal_ref_idc = (nal[0] >> 5) & 3u;
+   uint8_t nal_unit_type = nal[0] & 0x1fu;
+
+   struct hevc_br br;
+   hevc_br_init(&br, nal + 1u, nal_len - 1u);
+
+   sl->first_mb_in_slice = (USHORT)hevc_br_ue(&br);
+   uint32_t raw_st = hevc_br_ue(&br);
+   sl->slice_type = (UCHAR)raw_st;
+   uint8_t st = (uint8_t)(raw_st % 5u);
+   if (st > 2u || br.err)
+      return false;
+   (void)hevc_br_ue(&br); /* pic_parameter_set_id */
+   if (pic->residual_colour_transform_flag)
+      (void)hevc_br_u(&br, 2u); /* colour_plane_id */
+
+   uint32_t fn_bits = (uint32_t)pic->log2_max_frame_num_minus4 + 4u;
+   uint32_t max_fn = 1u << fn_bits;
+   (void)hevc_br_u(&br, fn_bits); /* frame_num */
+
+   if (!pic->frame_mbs_only_flag) {
+      if (hevc_br_u1(&br))
+         (void)hevc_br_u1(&br);
+   }
+   if (nal_unit_type == 5u)
+      (void)hevc_br_ue(&br); /* idr_pic_id */
+
+   if (pic->pic_order_cnt_type == 0u) {
+      (void)hevc_br_u(&br, (uint32_t)pic->log2_max_pic_order_cnt_lsb_minus4 + 4u);
+      if (pic->pic_order_present_flag && !pic->field_pic_flag)
+         (void)hevc_br_se(&br);
+   } else if (pic->pic_order_cnt_type == 1u && !pic->delta_pic_order_always_zero_flag) {
+      (void)hevc_br_se(&br);
+      if (pic->pic_order_present_flag && !pic->field_pic_flag)
+         (void)hevc_br_se(&br);
+   }
+   if (pic->redundant_pic_cnt_present_flag)
+      sl->redundant_pic_cnt = (UCHAR)hevc_br_ue(&br);
+
+   if (st == 1u)
+      sl->direct_spatial_mv_pred_flag = (UCHAR)hevc_br_u1(&br);
+
+   sl->num_ref_idx_l0_active_minus1 = pic->num_ref_idx_l0_active_minus1;
+   sl->num_ref_idx_l1_active_minus1 = pic->num_ref_idx_l1_active_minus1;
+   if (st == 0u || st == 1u) {
+      if (hevc_br_u1(&br)) { /* num_ref_idx_active_override_flag */
+         sl->num_ref_idx_l0_active_minus1 = (UCHAR)hevc_br_ue(&br);
+         if (st == 1u)
+            sl->num_ref_idx_l1_active_minus1 = (UCHAR)hevc_br_ue(&br);
+      }
+      if (sl->num_ref_idx_l0_active_minus1 > 31u)
+         sl->num_ref_idx_l0_active_minus1 = 31u;
+      if (sl->num_ref_idx_l1_active_minus1 > 31u)
+         sl->num_ref_idx_l1_active_minus1 = 31u;
+
+      /* Build default reference picture lists L0 / L1 (8.2.4.2). */
+      uint8_t st_refs[16], lt_refs[16];
+      uint32_t n_st = 0u, n_lt = 0u;
+      int32_t pic_num[16], poc_val[16];
+      for (uint32_t i = 0; i < 16u; ++i) {
+         bool used = ((pic->UsedForReferenceFlags >> (2u * i)) & 3u) != 0u;
+         bool non_ex = ((pic->NonExistingFrameFlags >> i) & 1u) != 0u;
+         if (pic->RefFrameList[i].bPicEntry == 0xffu || !used || non_ex)
+            continue;
+         if (pic->RefFrameList[i].AssociatedFlag) {
+            lt_refs[n_lt++] = (uint8_t)i;
+         } else {
+            uint32_t fn = pic->FrameNumList[i];
+            pic_num[i] = (fn > pic->frame_num) ? ((int32_t)fn - (int32_t)max_fn) : (int32_t)fn;
+            poc_val[i] = MIN2(pic->FieldOrderCntList[i][0], pic->FieldOrderCntList[i][1]);
+            st_refs[n_st++] = (uint8_t)i;
+         }
+      }
+      /* Sort long-term ascending by LongTermPicNum (FrameNumList[i]). */
+      for (uint32_t a = 0; a < n_lt; ++a)
+         for (uint32_t b = a + 1u; b < n_lt; ++b)
+            if (pic->FrameNumList[lt_refs[b]] < pic->FrameNumList[lt_refs[a]]) {
+               uint8_t t = lt_refs[a]; lt_refs[a] = lt_refs[b]; lt_refs[b] = t;
+            }
+
+      uint8_t l0[32], l1[32];
+      uint32_t l0_n = 0u, l1_n = 0u;
+      memset(l0, 0xff, sizeof(l0));
+      memset(l1, 0xff, sizeof(l1));
+
+      if (st == 0u) {
+         /* P-slice L0: short-term descending PicNum, then long-term ascending. */
+         for (uint32_t a = 0; a < n_st; ++a)
+            for (uint32_t b = a + 1u; b < n_st; ++b)
+               if (pic_num[st_refs[b]] > pic_num[st_refs[a]]) {
+                  uint8_t t = st_refs[a]; st_refs[a] = st_refs[b]; st_refs[b] = t;
+               }
+         for (uint32_t i = 0; i < n_st && l0_n < 32u; ++i) l0[l0_n++] = st_refs[i];
+         for (uint32_t i = 0; i < n_lt && l0_n < 32u; ++i) l0[l0_n++] = lt_refs[i];
+      } else {
+         /* B-slice L0/L1: split short-term by cur_poc (8.2.4.2.3). */
+         int32_t cur_poc = MIN2(pic->CurrFieldOrderCnt[0], pic->CurrFieldOrderCnt[1]);
+         uint8_t lt_cur[16], ge_cur[16];
+         uint32_t n_ltc = 0u, n_gec = 0u;
+         for (uint32_t i = 0; i < n_st; ++i) {
+            if (poc_val[st_refs[i]] < cur_poc) lt_cur[n_ltc++] = st_refs[i];
+            else ge_cur[n_gec++] = st_refs[i];
+         }
+         /* lt_cur: descending POC; ge_cur: ascending POC. */
+         for (uint32_t a = 0; a < n_ltc; ++a)
+            for (uint32_t b = a + 1u; b < n_ltc; ++b)
+               if (poc_val[lt_cur[b]] > poc_val[lt_cur[a]]) {
+                  uint8_t t = lt_cur[a]; lt_cur[a] = lt_cur[b]; lt_cur[b] = t;
+               }
+         for (uint32_t a = 0; a < n_gec; ++a)
+            for (uint32_t b = a + 1u; b < n_gec; ++b)
+               if (poc_val[ge_cur[b]] < poc_val[ge_cur[a]]) {
+                  uint8_t t = ge_cur[a]; ge_cur[a] = ge_cur[b]; ge_cur[b] = t;
+               }
+         for (uint32_t i = 0; i < n_ltc && l0_n < 32u; ++i) l0[l0_n++] = lt_cur[i];
+         for (uint32_t i = 0; i < n_gec && l0_n < 32u; ++i) l0[l0_n++] = ge_cur[i];
+         for (uint32_t i = 0; i < n_lt && l0_n < 32u; ++i)  l0[l0_n++] = lt_refs[i];
+
+         for (uint32_t i = 0; i < n_gec && l1_n < 32u; ++i) l1[l1_n++] = ge_cur[i];
+         for (uint32_t i = 0; i < n_ltc && l1_n < 32u; ++i) l1[l1_n++] = lt_cur[i];
+         for (uint32_t i = 0; i < n_lt && l1_n < 32u; ++i)  l1[l1_n++] = lt_refs[i];
+
+         if (l1_n > 1u && l0_n == l1_n && memcmp(l0, l1, l1_n) == 0) {
+            uint8_t t = l1[0]; l1[0] = l1[1]; l1[1] = t;
+         }
+      }
+
+      /* Parse ref_pic_list_modification() (7.3.3.1). */
+      for (uint32_t list = 0; list < (st == 1u ? 2u : 1u); ++list) {
+         uint8_t *lst = (list == 0u) ? l0 : l1;
+         uint32_t *lst_n = (list == 0u) ? &l0_n : &l1_n;
+         uint32_t active = (list == 0u)
+            ? ((uint32_t)sl->num_ref_idx_l0_active_minus1 + 1u)
+            : ((uint32_t)sl->num_ref_idx_l1_active_minus1 + 1u);
+         if (hevc_br_u1(&br)) { /* ref_pic_list_modification_flag_lX */
+            int32_t pred = (int32_t)pic->frame_num;
+            uint32_t ref_idx = 0u;
+            while (!br.err) {
+               uint32_t idc = hevc_br_ue(&br);
+               if (idc == 3u)
+                  break;
+               if (idc == 0u || idc == 1u) {
+                  int32_t diff = (int32_t)hevc_br_ue(&br) + 1;
+                  int32_t no_wrap = (idc == 0u)
+                     ? ((pred - diff < 0) ? (pred - diff + (int32_t)max_fn) : (pred - diff))
+                     : ((pred + diff >= (int32_t)max_fn) ? (pred + diff - (int32_t)max_fn) : (pred + diff));
+                  pred = no_wrap;
+                  uint8_t found = 0xffu;
+                  for (uint32_t i = 0; i < n_st; ++i) {
+                     if (pic->FrameNumList[st_refs[i]] == (uint16_t)no_wrap) {
+                        found = st_refs[i];
+                        break;
+                     }
+                  }
+                  if (found != 0xffu)
+                     h264_ref_list_insert(lst, lst_n, active, ref_idx++, found);
+               } else if (idc == 2u) {
+                  uint32_t lt_num = hevc_br_ue(&br);
+                  uint8_t found = 0xffu;
+                  for (uint32_t i = 0; i < n_lt; ++i) {
+                     if (pic->FrameNumList[lt_refs[i]] == (uint16_t)lt_num) {
+                        found = lt_refs[i];
+                        break;
+                     }
+                  }
+                  if (found != 0xffu)
+                     h264_ref_list_insert(lst, lst_n, active, ref_idx++, found);
+               } else {
+                  return false;
+               }
+            }
+         }
+      }
+
+      for (uint32_t i = 0; i < l0_n && i < 32u; ++i) {
+         sl->RefPicList[0][i].Index7Bits = l0[i];
+         sl->RefPicList[0][i].AssociatedFlag = 0u;
+      }
+      for (uint32_t i = 0; i < l1_n && i < 32u; ++i) {
+         sl->RefPicList[1][i].Index7Bits = l1[i];
+         sl->RefPicList[1][i].AssociatedFlag = 0u;
+      }
+   }
+
+   /* pred_weight_table() (7.3.3.2). */
+   if ((pic->weighted_pred_flag && st == 0u) ||
+       (pic->weighted_bipred_idc == 1u && st == 1u)) {
+      sl->luma_log2_weight_denom = (UCHAR)hevc_br_ue(&br);
+      if (pic->chroma_format_idc != 0u)
+         sl->chroma_log2_weight_denom = (UCHAR)hevc_br_ue(&br);
+      SHORT def_l = (SHORT)(1 << (sl->luma_log2_weight_denom & 7u));
+      SHORT def_c = (SHORT)(1 << (sl->chroma_log2_weight_denom & 7u));
+      for (uint32_t list = 0; list < (st == 1u ? 2u : 1u); ++list) {
+         uint32_t nref = (list == 0u)
+            ? ((uint32_t)sl->num_ref_idx_l0_active_minus1 + 1u)
+            : ((uint32_t)sl->num_ref_idx_l1_active_minus1 + 1u);
+         for (uint32_t i = 0; i < nref; ++i) {
+            if (i < 32u) {
+               sl->Weights[list][i][0][0] = def_l; sl->Weights[list][i][0][1] = 0;
+               sl->Weights[list][i][1][0] = def_c; sl->Weights[list][i][1][1] = 0;
+               sl->Weights[list][i][2][0] = def_c; sl->Weights[list][i][2][1] = 0;
+            }
+            if (hevc_br_u1(&br)) {
+               SHORT lw = (SHORT)hevc_br_se(&br);
+               SHORT lo = (SHORT)hevc_br_se(&br);
+               if (i < 32u) {
+                  sl->Weights[list][i][0][0] = lw;
+                  sl->Weights[list][i][0][1] = lo;
+               }
+            }
+            if (pic->chroma_format_idc != 0u && hevc_br_u1(&br)) {
+               for (uint32_t c = 1u; c <= 2u; ++c) {
+                  SHORT cw = (SHORT)hevc_br_se(&br);
+                  SHORT co = (SHORT)hevc_br_se(&br);
+                  if (i < 32u) {
+                     sl->Weights[list][i][c][0] = cw;
+                     sl->Weights[list][i][c][1] = co;
+                  }
+               }
+            }
+         }
+      }
+   }
+
+   /* dec_ref_pic_marking() (7.3.3.3). */
+   if (nal_ref_idc != 0u) {
+      if (nal_unit_type == 5u) {
+         (void)hevc_br_u1(&br); /* no_output_of_prior_pics_flag */
+         (void)hevc_br_u1(&br); /* long_term_reference_flag */
+      } else if (hevc_br_u1(&br)) { /* adaptive_ref_pic_marking_mode_flag */
+         while (!br.err) {
+            uint32_t op = hevc_br_ue(&br);
+            if (op == 0u)
+               break;
+            if (op == 1u || op == 3u)
+               (void)hevc_br_ue(&br);
+            if (op == 2u)
+               (void)hevc_br_ue(&br);
+            if (op == 3u || op == 6u)
+               (void)hevc_br_ue(&br);
+            if (op == 4u)
+               (void)hevc_br_ue(&br);
+         }
+      }
+   }
+
+   if (pic->entropy_coding_mode_flag && st != 2u)
+      sl->cabac_init_idc = (UCHAR)hevc_br_ue(&br);
+
+   sl->slice_qp_delta = (CHAR)hevc_br_se(&br);
+
+   if (pic->deblocking_filter_control_present_flag) {
+      sl->disable_deblocking_filter_idc = (UCHAR)hevc_br_ue(&br);
+      if (sl->disable_deblocking_filter_idc != 1u) {
+         sl->slice_alpha_c0_offset_div2 = (CHAR)hevc_br_se(&br);
+         sl->slice_beta_offset_div2 = (CHAR)hevc_br_se(&br);
+      }
+   }
+
+   if (br.err)
+      return false;
+
+   if (pic->entropy_coding_mode_flag) {
+      /* CABAC: skip remaining cabac_alignment_one_bit(s) to next byte. */
+      if (br.bits_left > 0u)
+         hevc_br_skip(&br, br.bits_left);
+      if (br.zeros >= 2u && br.byte_pos < br.len && br.data[br.byte_pos] == 0x03u)
+         br.byte_pos++;
+      *data_off_out = 1u + br.byte_pos;
+      *bit_off_out = 0u;
+   } else {
+      if (br.bits_left == 0u) {
+         if (br.zeros >= 2u && br.byte_pos < br.len && br.data[br.byte_pos] == 0x03u)
+            br.byte_pos++;
+         *data_off_out = 1u + br.byte_pos;
+         *bit_off_out = 0u;
+      } else {
+         *data_off_out = br.byte_pos; /* 1 + (br.byte_pos - 1) */
+         *bit_off_out = 8u - br.bits_left;
+      }
+   }
+   return *data_off_out <= nal_len;
+}
+
+static HRESULT
+avd_decode_h264_frame(struct aurora_device *dev, struct aurora_video_decoder *dec)
+{
+   if (dec->pic_size < sizeof(AURORA_DXVA_PicParams_H264) ||
+       dec->bs_size == 0u || !dec->cur_view)
+      return E_INVALIDARG;
+
+   const AURORA_DXVA_PicParams_H264 *pic = (const AURORA_DXVA_PicParams_H264 *)dec->pic_buf;
+   const AURORA_DXVA_Qmatrix_H264 *qm =
+      (dec->qm_size >= sizeof(AURORA_DXVA_Qmatrix_H264))
+         ? (const AURORA_DXVA_Qmatrix_H264 *)dec->qm_buf : NULL;
+
+   if (!pic->frame_mbs_only_flag || pic->field_pic_flag || pic->MbaffFrameFlag ||
+       pic->chroma_format_idc > 1u || pic->bit_depth_luma_minus8 != 0u ||
+       pic->num_slice_groups_minus1 != 0u)
+      return E_NOTIMPL;
+
+   const bool short_slices = (dec->config_bitstream_raw == 2u);
+   const AURORA_DXVA_Slice_H264_Long *slices = NULL;
+   AURORA_DXVA_Slice_H264_Long *parsed_slices = NULL;
+   uint32_t *parsed_data_off = NULL;
+   uint32_t *parsed_bit_off = NULL;
+   uint32_t num_slices = 0u;
+   HRESULT hr = S_OK;
+
+   if (short_slices) {
+      if (dec->slc_size < sizeof(AURORA_DXVA_Slice_H264_Short))
+         return E_INVALIDARG;
+      num_slices = dec->slc_size / (uint32_t)sizeof(AURORA_DXVA_Slice_H264_Short);
+      if (num_slices == 0u || num_slices > AVD_MAX_SLICES)
+         return E_INVALIDARG;
+      parsed_slices = (AURORA_DXVA_Slice_H264_Long *)calloc(num_slices, sizeof(*parsed_slices));
+      parsed_data_off = (uint32_t *)calloc(num_slices, sizeof(uint32_t));
+      parsed_bit_off = (uint32_t *)calloc(num_slices, sizeof(uint32_t));
+      if (!parsed_slices || !parsed_data_off || !parsed_bit_off) {
+         hr = E_OUTOFMEMORY;
+         goto out;
+      }
+      const AURORA_DXVA_Slice_H264_Short *sh =
+         (const AURORA_DXVA_Slice_H264_Short *)dec->slc_buf;
+      for (uint32_t s = 0; s < num_slices; ++s) {
+         if (!h264_parse_short_slice(pic, dec->bs_dma.cpu, dec->bs_size,
+                                     &sh[s], &parsed_slices[s],
+                                     &parsed_data_off[s], &parsed_bit_off[s])) {
+            aurora_log_err("AVD H.264 short-slice parse failed s=%u/%u loc=%u bytes=%u bs=%u",
+                           s, num_slices, sh[s].BSNALunitDataLocation,
+                           sh[s].SliceBytesInBuffer, dec->bs_size);
+            hr = E_INVALIDARG;
+            goto out;
+         }
+      }
+      slices = parsed_slices;
+   } else {
+      if (dec->slc_size < sizeof(AURORA_DXVA_Slice_H264_Long))
+         return E_INVALIDARG;
+      slices = (const AURORA_DXVA_Slice_H264_Long *)dec->slc_buf;
+      num_slices = dec->slc_size / (uint32_t)sizeof(AURORA_DXVA_Slice_H264_Long);
+      if (num_slices == 0u || num_slices > AVD_MAX_SLICES)
+         return E_INVALIDARG;
+   }
+
+   uint32_t mb_w = (uint32_t)pic->wFrameWidthInMbsMinus1 + 1u;
+   uint32_t mb_h = (uint32_t)pic->wFrameHeightInMbsMinus1 + 1u;
+   uint32_t w = mb_w * 16u;
+   uint32_t h = mb_h * 16u;
+
+   uint32_t curr_idx = pic->CurrPic.Index7Bits;
+   struct aurora_avd_surface_slot *dst = avd_get_or_alloc_surface(dec, curr_idx, w, h, 8u, false);
+   if (!dst) {
+      hr = E_OUTOFMEMORY;
+      goto out;
+   }
+
+   /* Scratch regions for H.264 (16 KiB-aligned matching Apple Silicon PAGE_SIZE;
+    * T8142 H264_MV_128 doubles per-MB metadata stride so generous sizing avoids
+    * any cross-region clobber between lf_above_info and mv_above_info). */
+   uint32_t sz_pipe   = avd_align_up(0x200u, 16384u);
+   uint32_t sz_above  = avd_align_up(mb_w * 64u, 16384u);
+   uint32_t sz_ip     = avd_align_up(8u * 8u * mb_w, 16384u);
+   uint32_t sz_lf     = avd_align_up(8u * 32u * mb_w, 16384u);
+   uint32_t sz_lf_inf = avd_align_up(128u * mb_w, 16384u);
+   uint32_t sz_mv_inf = avd_align_up(128u * mb_w, 16384u);
+   uint64_t off_pipe   = 0u;
+   uint64_t off_above  = off_pipe + sz_pipe;
+   uint64_t off_ip     = off_above + sz_above;
+   uint64_t off_lf     = off_ip + sz_ip;
+   uint64_t off_lf_inf = off_lf + sz_lf;
+   uint64_t off_mv_inf = off_lf_inf + sz_lf_inf;
+   uint64_t scratch_total = avd_align_up((uint32_t)(off_mv_inf + sz_mv_inf), 16384u);
+   if (!avd_ensure_dma_size(dec->avd_handle, &dec->scratch_dma, scratch_total)) {
+      hr = E_OUTOFMEMORY;
+      goto out;
+   }
+
+   /* Build compact valid DPB slot map (matching Linux avd-h264.c stream_refs). */
+   uint8_t dpb_to_slot[16];
+   uint8_t valid_dpb[16];
+   uint32_t num_valid = 0u;
+   for (uint32_t i = 0; i < 16u; ++i) {
+      dpb_to_slot[i] = 0u;
+      bool used = ((pic->UsedForReferenceFlags >> (2u * i)) & 3u) != 0u;
+      bool non_existing = ((pic->NonExistingFrameFlags >> i) & 1u) != 0u;
+      if (pic->RefFrameList[i].bPicEntry != 0xffu && used && !non_existing) {
+         dpb_to_slot[i] = (uint8_t)num_valid;
+         valid_dpb[num_valid++] = (uint8_t)i;
+      }
+   }
+
+   bool all_intra = true;
+   for (uint32_t s = 0; s < num_slices; ++s) {
+      uint8_t st = slices[s].slice_type % 5u;
+      if (st != 2u) {
+         all_intra = false;
+         break;
+      }
+   }
+   bool intra_header = (num_valid == 0u) || (pic->IntraPicFlag != 0u && all_intra);
+
+   struct avd_prog pb = {
+      .words = dec->submit_in->Words,
+      .cap = dec->submit_in_max_words,
+      .n = 0u,
+      .overflow = false,
+   };
+
+   /* Leading AVD_OP_EXEC (START_REV4 | FIFO 0). */
+   pb_push(&pb, AVD_OP_EXEC | AVD_OP_EXEC_START_REV4);
+
+   /* Picture header segment. */
+   pb_push(&pb, AVD_OP_HDR | AVD_OP_HDR_DECOMP |
+                (intra_header ? AVD_OP_HDR_INTRA : 0u) |
+                AVD_OP_HDR_CONST | AVD_OP_HDR_PIPE_STATE);
+   pb_push(&pb, (AURORA_AVD_CODEC_H264 << 24));
+   pb_push(&pb, ((h - 1u) << 16) | (w - 1u));
+   pb_push(&pb, 0u);
+   pb_push(&pb, (((h - 1u) >> 3) << 16) | ((w - 1u) >> 3));
+   pb_push(&pb, ((uint32_t)(pic->chroma_format_idc & 7u) << 24) |
+                ((uint32_t)(pic->bit_depth_chroma_minus8 & 0x1fu) << 19) |
+                ((uint32_t)(pic->bit_depth_luma_minus8 & 0xfu) << 15) |
+                (1u << 13) | (1u << 11) |
+                ((pic->transform_8x8_mode_flag ? 1u : 0u) << 7) |
+                (pic->direct_8x8_inference_flag ? 1u : 0u));
+   pb_push(&pb, ((pic->entropy_coding_mode_flag ? 1u : 0u) << 20) |
+                ((!intra_header ? 1u : 0u) << 21) |
+                ((pic->constrained_intra_pred_flag ? 1u : 0u) << 19));
+   pb_push(&pb, (((uint32_t)(int32_t)pic->chroma_qp_index_offset & 0x1fu) << 5) |
+                ((uint32_t)(int32_t)pic->second_chroma_qp_index_offset & 0x1fu));
+   pb_push(&pb, AVD_HDR_FEAT_H26X | AVD_HDR_FEAT_COMMON | AVD_HDR_FEAT_H264 |
+                AVD_HDR_FEAT_PIPE_EN);
+   pb_push(&pb, 0u);
+   pb_push(&pb, 0u);
+   pb_pusha(&pb, dec->scratch_dma.iova + off_above);
+   pb_push(&pb, 0u);
+   pb_push(&pb, 0u);
+   pb_pusha(&pb, dec->scratch_dma.iova + off_pipe);
+   pb_pusha(&pb, dec->scratch_dma.iova + off_ip);
+   pb_pusha(&pb, dec->scratch_dma.iova + off_lf);
+   pb_pusha(&pb, dec->scratch_dma.iova + off_lf_inf);
+   pb_push(&pb, 0u);
+   pb_push_comp(&pb, dst->dma.iova + dst->comp_off, dst->comp.offsets);
+   pb_pusha(&pb, dst->dma.iova + dst->y_off);
+   pb_push(&pb, dst->bpl);
+   pb_pusha(&pb, dst->dma.iova + dst->uv_off);
+   pb_push(&pb, dst->bpl);
+   pb_push(&pb, 0u);
+   pb_push(&pb, ((h - 1u) << 16) | (w - 1u));
+
+   if (!intra_header) {
+      int32_t cur_poc = MIN2(pic->CurrFieldOrderCnt[0], pic->CurrFieldOrderCnt[1]);
+      pb_push(&pb, 0u);
+      pb_pusha(&pb, dec->scratch_dma.iova + off_mv_inf);
+      pb_pusha(&pb, dst->dma.iova + dst->mv_off);
+      pb_push(&pb, 0u);
+      pb_push(&pb, 0u);
+      pb_push(&pb, 0u);
+      pb_push(&pb, 0u);
+      for (uint32_t k = 0; k < num_valid; ++k) {
+         uint32_t i = valid_dpb[k];
+         uint32_t ref_surf_idx = pic->RefFrameList[i].Index7Bits;
+         struct aurora_avd_surface_slot *ref =
+            (ref_surf_idx < AVD_MAX_SURFACES && dec->surfaces[ref_surf_idx].valid)
+               ? &dec->surfaces[ref_surf_idx] : dst;
+         int32_t delta_poc = cur_poc - pic->FieldOrderCntList[i][0];
+         uint32_t is_lt = pic->RefFrameList[i].AssociatedFlag ? 1u : 0u;
+         pb_push(&pb, (((num_valid - 1u) & 0xfu) << 28) |
+                      AVD_REF_FLAG_CONST |
+                      (is_lt ? AVD_REF_FLAG_LONG : 0u) |
+                      ((uint32_t)delta_poc & 0x1ffffu));
+         pb_push_comp(&pb, ref->dma.iova + ref->comp_off, ref->comp.offsets);
+      }
+   }
+
+   /* Scaling matrix (emits 0 if flat or absent). */
+   h264_emit_scaling(&pb, pic, qm);
+
+   /* Slice segments. */
+   const uint8_t *bs_cpu = dec->bs_dma.cpu;
+   bool cabac = pic->entropy_coding_mode_flag != 0u;
+
+   for (uint32_t s = 0; s < num_slices; ++s) {
+      const AURORA_DXVA_Slice_H264_Long *sl = &slices[s];
+      uint8_t st = sl->slice_type % 5u; /* 0=P, 1=B, 2=I */
+      if (st > 2u) {
+         hr = E_NOTIMPL;
+         goto out;
+      }
+      if (sl->BSNALunitDataLocation >= dec->bs_size ||
+          sl->SliceBytesInBuffer == 0u ||
+          sl->BSNALunitDataLocation + sl->SliceBytesInBuffer > dec->bs_size) {
+         hr = E_INVALIDARG;
+         goto out;
+      }
+
+      const uint8_t *raw = bs_cpu + sl->BSNALunitDataLocation;
+      uint32_t raw_len = sl->SliceBytesInBuffer;
+      uint32_t sc_len = 0u;
+      if (raw_len >= 4u && raw[0] == 0u && raw[1] == 0u && raw[2] == 0u && raw[3] == 1u)
+         sc_len = 4u;
+      else if (raw_len >= 3u && raw[0] == 0u && raw[1] == 0u && raw[2] == 1u)
+         sc_len = 3u;
+
+      const uint8_t *nal = raw + sc_len;
+      uint32_t nal_len = raw_len - sc_len;
+      uint32_t data_off = 0u;
+      uint32_t bit_off = 0u;
+      if (short_slices) {
+         data_off = parsed_data_off[s];
+         bit_off = parsed_bit_off[s];
+      } else {
+         uint32_t hdr_bits = (uint32_t)sl->BitOffsetToSliceData + 8u;
+         uint32_t hdr_bytes = (hdr_bits + (cabac ? 7u : 0u)) / 8u;
+         if (!h264_find_slice_data(nal, nal_len, hdr_bytes, &data_off)) {
+            hr = E_INVALIDARG;
+            goto out;
+         }
+         bit_off = cabac ? 0u : (hdr_bits & 7u);
+      }
+
+      uint64_t slc_iova = dec->bs_dma.iova + sl->BSNALunitDataLocation + sc_len + data_off;
+      uint32_t slc_len = nal_len - data_off;
+
+      pb_push(&pb, AVD_OP_CODED_DATA |
+                   ((bit_off & 0xfu) << 15) |
+                   ((uint32_t)(slc_iova >> 32) & 0x1fffu));
+      pb_push(&pb, (uint32_t)(slc_iova & 0xffffffffu));
+      pb_push(&pb, slc_len);
+
+      uint32_t mb_x = sl->first_mb_in_slice % mb_w;
+      uint32_t mb_y = sl->first_mb_in_slice / mb_w;
+      pb_push(&pb, AVD_OP_SL_LOC | ((mb_y & 0xfffu) << 12) | (mb_x & 0xfffu));
+
+      int32_t qp = 26 + (int32_t)pic->pic_init_qp_minus26 + (int32_t)sl->slice_qp_delta;
+      pb_push(&pb, AVD_OP_QP | (((uint32_t)qp & 0xffu) << 10));
+
+      pb_push(&pb, AVD_OP_DBLK |
+                   ((sl->disable_deblocking_filter_idc == 0u ? 1u : 0u) << 17) |
+                   ((sl->disable_deblocking_filter_idc != 1u ? 1u : 0u) << 16) |
+                   (((uint32_t)(int32_t)sl->slice_beta_offset_div2 & 0x1fu) << 12) |
+                   (((uint32_t)(int32_t)sl->slice_alpha_c0_offset_div2 & 0xfu) << 8));
+
+      if (st == 0u || st == 1u) {
+         uint32_t n0 = (uint32_t)sl->num_ref_idx_l0_active_minus1 + 1u;
+         if (n0 > 32u) n0 = 32u;
+         for (uint32_t i = 0; i < n0; ++i) {
+            uint8_t dpb_i = sl->RefPicList[0][i].Index7Bits;
+            uint8_t slot_i = (dpb_i < 16u) ? dpb_to_slot[dpb_i] : 0u;
+            pb_push(&pb, AVD_OP_REF | (0u << 8) | ((i & 0xfu) << 4) | (slot_i & 0xfu));
+         }
+         if (st == 1u) {
+            uint32_t n1 = (uint32_t)sl->num_ref_idx_l1_active_minus1 + 1u;
+            if (n1 > 32u) n1 = 32u;
+            for (uint32_t i = 0; i < n1; ++i) {
+               uint8_t dpb_i = sl->RefPicList[1][i].Index7Bits;
+               uint8_t slot_i = (dpb_i < 16u) ? dpb_to_slot[dpb_i] : 0u;
+               pb_push(&pb, AVD_OP_REF | (1u << 8) | ((i & 0xfu) << 4) | (slot_i & 0xfu));
+            }
+         }
+
+         bool pred_req = (pic->weighted_pred_flag && st == 0u) ||
+                         (pic->weighted_bipred_idc == 1u && st == 1u);
+         bool def_w = (pic->weighted_bipred_idc == 2u) && !pred_req;
+         pb_push(&pb, AVD_OP_WEIGHTS_HDR |
+                      ((def_w ? 1u : 0u) << 7) |
+                      ((pred_req ? 1u : 0u) << 6) |
+                      (def_w ? ((5u << 3) | 5u)
+                             : (((sl->luma_log2_weight_denom & 7u) << 3) |
+                                (sl->chroma_log2_weight_denom & 7u))));
+         if (pred_req) {
+            int32_t l_den = 1 << (sl->luma_log2_weight_denom & 7u);
+            int32_t c_den = 1 << (sl->chroma_log2_weight_denom & 7u);
+            for (uint32_t y = 0; y < 2u; ++y) {
+               if (y == 1u && st != 1u)
+                  break;
+               uint32_t to = (y == 0u) ? (uint32_t)sl->num_ref_idx_l0_active_minus1
+                                       : (uint32_t)sl->num_ref_idx_l1_active_minus1;
+               if (to >= 32u) to = 31u;
+               for (uint32_t i = 0; i <= to; ++i) {
+                  int32_t lw = sl->Weights[y][i][0][0];
+                  int32_t lo = sl->Weights[y][i][0][1];
+                  if (lw != l_den || lo != 0) {
+                     pb_push(&pb, AVD_OP_WEIGHTS | (1u << 14) | (y << 13) |
+                                  ((i & 0xfu) << 9) | ((uint32_t)lw & 0x1ffu));
+                     pb_push(&pb, AVD_OP_OFFSETS | ((uint32_t)lo & 0xffffu));
+                  }
+                  int32_t cbw = sl->Weights[y][i][1][0], cbo = sl->Weights[y][i][1][1];
+                  int32_t crw = sl->Weights[y][i][2][0], cro = sl->Weights[y][i][2][1];
+                  if (cbw != c_den || cbo != 0 || crw != c_den || cro != 0) {
+                     pb_push(&pb, AVD_OP_WEIGHTS | (2u << 14) | (y << 13) |
+                                  ((i & 0xfu) << 9) | ((uint32_t)cbw & 0x1ffu));
+                     pb_push(&pb, AVD_OP_OFFSETS | ((uint32_t)cbo & 0xffffu));
+                     pb_push(&pb, AVD_OP_WEIGHTS | (3u << 14) | (y << 13) |
+                                  ((i & 0xfu) << 9) | ((uint32_t)crw & 0x1ffu));
+                     pb_push(&pb, AVD_OP_OFFSETS | ((uint32_t)cro & 0xffffu));
+                  }
+               }
+            }
+         }
+      }
+
+      if (sl->first_mb_in_slice == 0u) {
+         pb_push(&pb, AVD_OP_SL_DIM_START);
+         pb_push(&pb, (((mb_h - 1u) & 0xfffu) << 12) | ((mb_w - 1u) & 0xfffu));
+      }
+
+      pb_push(&pb, AVD_OP_SL_REF |
+                   ((st == 1u ? 1u : 0u) << 18) |
+                   ((st == 2u ? 1u : 0u) << 17) |
+                   ((st == 0u ? 1u : 0u) << 16) |
+                   (((st == 1u && !sl->direct_spatial_mv_pred_flag) ? 1u : 0u) << 15) |
+                   (((uint32_t)sl->num_ref_idx_l0_active_minus1 & 0x1fu) << 11) |
+                   (((uint32_t)sl->num_ref_idx_l1_active_minus1 & 0xfu) << 7) |
+                   ((sl->cabac_init_idc == 2u ? 1u : 0u) << 6) |
+                   ((sl->cabac_init_idc == 1u ? 1u : 0u) << 5));
+
+      if (st == 1u) {
+         uint8_t dpb_i = sl->RefPicList[1][0].Index7Bits;
+         struct aurora_avd_surface_slot *mv_ref = dst;
+         if (dpb_i < 16u && pic->RefFrameList[dpb_i].bPicEntry != 0xffu) {
+            uint8_t si = pic->RefFrameList[dpb_i].Index7Bits;
+            if (si < AVD_MAX_SURFACES && dec->surfaces[si].valid)
+               mv_ref = &dec->surfaces[si];
+         }
+         pb_pusha(&pb, mv_ref->dma.iova + mv_ref->mv_off);
+      }
+
+      pb_push(&pb, AVD_OP_EXEC | ((s == num_slices - 1u) ? AVD_OP_EXEC_END : 0u));
+   }
+
+   if (pb.overflow) {
+      hr = E_OUTOFMEMORY;
+      goto out;
+   }
+
+   dec->submit_in->Codec = AURORA_AVD_CODEC_H264;
+   dec->submit_in->ProgWords = pb.n;
+   dec->submit_in->PpKicks = 1u;
+   dec->submit_in->TimeoutMs = 2000u;
+   dec->submit_in->Flags = 0u;
+   dec->submit_in->Reserved = 0u;
+
+   AURORA_AVD_SUBMIT_OUT out;
+   memset(&out, 0, sizeof(out));
+   DWORD br = 0;
+   size_t in_bytes = offsetof(AURORA_AVD_SUBMIT_IN, Words) + (size_t)pb.n * sizeof(uint32_t);
+   if (!DeviceIoControl(dec->avd_handle, IOCTL_AVD_SUBMIT, dec->submit_in, (DWORD)in_bytes,
+                        &out, sizeof(out), &br, NULL)) {
+      aurora_log_err("AVD H.264 IOCTL_AVD_SUBMIT failed gle=%lu", (unsigned long)GetLastError());
+      hr = E_FAIL;
+      goto out;
+   }
+   if (out.Status != 0u || out.DartError != 0u) {
+      aurora_log_err("AVD H.264 decode error st=%u vp=%u desc=%u dart=0x%x@0x%llx vpst=%08x/%08x",
+                     out.Status, out.VpUsed, out.DescStatus, out.DartError,
+                     (unsigned long long)out.DartFaultAddr, out.VpStatus[0], out.VpStatus[1]);
+      hr = E_FAIL;
+      goto out;
+   }
+
+   dec->frames_submitted++;
+   avd_copy_surface_to_output_view(dev, dst, dec->cur_view);
+   hr = S_OK;
+
+out:
+   free(parsed_slices);
+   free(parsed_data_off);
+   free(parsed_bit_off);
+   return hr;
+}
+
+/* =========================================================================
+ * HEVC Bitstream Slice Header Parser (ITU-T H.265 7.3.6.1) + Hardware Packer
+ * ========================================================================= */
 struct hevc_parsed_slice {
    uint32_t nal_offset;       /* offset of NAL (after start code) inside bs_dma */
    uint32_t nal_size;         /* bytes of NAL (after start code) */
@@ -1419,7 +1985,7 @@ hevc_emit_scaling(struct avd_prog *pb, const AURORA_DXVA_PicParams_HEVC *pic,
 }
 
 static HRESULT
-avd_decode_hevc_frame(struct aurora_video_decoder *dec)
+avd_decode_hevc_frame(struct aurora_device *dev, struct aurora_video_decoder *dec)
 {
    if (dec->pic_size < sizeof(AURORA_DXVA_PicParams_HEVC) ||
        dec->slc_size < sizeof(AURORA_DXVA_Slice_HEVC_Short) ||
@@ -1936,22 +2502,22 @@ avd_decode_hevc_frame(struct aurora_video_decoder *dec)
    }
 
    dec->frames_submitted++;
-   avd_copy_surface_to_output_view(dst, dec->cur_view);
+   avd_copy_surface_to_output_view(dev, dst, dec->cur_view);
    return S_OK;
 }
 
 static HRESULT
-avd_execute_pending_frame(struct aurora_video_decoder *dec)
+avd_execute_pending_frame(struct aurora_device *dev, struct aurora_video_decoder *dec)
 {
    if (dec->frame_decoded || !dec->cur_view || dec->pic_size == 0u || dec->bs_size == 0u)
       return S_OK;
    dec->frame_decoded = true;
    switch (dec->profile) {
    case AURORA_PROF_H264:
-      return avd_decode_h264_frame(dec);
+      return avd_decode_h264_frame(dev, dec);
    case AURORA_PROF_HEVC_MAIN:
    case AURORA_PROF_HEVC_MAIN10:
-      return avd_decode_hevc_frame(dec);
+      return avd_decode_hevc_frame(dev, dec);
    default:
       return E_NOTIMPL;
    }
@@ -2038,7 +2604,9 @@ video_GetDecoderConfigCount(D3D10DDI_HDEVICE hDevice,
    if (desc->SampleWidth < 64u || desc->SampleHeight < 64u ||
        desc->SampleWidth > max_dim || desc->SampleHeight > max_dim)
       return;
-   *count = 1u;
+   /* H.264 supports both ConfigBitstreamRaw=1 (long slices, e.g. FFmpeg) and
+    * ConfigBitstreamRaw=2 (short slices, required by Chromium/Edge D3D11VideoDecoder). */
+   *count = (p == AURORA_PROF_H264) ? 2u : 1u;
    aurora_log("GetDecoderConfigCount: prof=%u %ux%u fmt=%u -> %u",
               (unsigned)p, desc->SampleWidth, desc->SampleHeight, (unsigned)desc->OutputFormat, *count);
 }
@@ -2052,16 +2620,19 @@ video_GetDecoderConfig(D3D10DDI_HDEVICE hDevice,
    if (!config)
       return;
    memset(config, 0, sizeof(*config));
-   if (!desc || index != 0u)
+   if (!desc)
       return;
    enum aurora_avd_profile_id p = guid_to_profile(&desc->Guid);
    if (p == AURORA_PROF_UNKNOWN)
+      return;
+   UINT max_cfg = (p == AURORA_PROF_H264) ? 2u : 1u;
+   if (index >= max_cfg)
       return;
 
    config->guidConfigBitstreamEncryption = AURORA_DXVA_NO_ENCRYPT;
    config->guidConfigMBcontrolEncryption = AURORA_DXVA_NO_ENCRYPT;
    config->guidConfigResidDiffEncryption = AURORA_DXVA_NO_ENCRYPT;
-   config->ConfigBitstreamRaw = 1u;
+   config->ConfigBitstreamRaw = (p == AURORA_PROF_H264 && index == 1u) ? 2u : 1u;
    config->ConfigMinRenderTargetBuffCount = 16u;
 }
 
@@ -2184,18 +2755,27 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
    HANDLE h = CreateFileA(AURORA_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-   if (h == INVALID_HANDLE_VALUE)
-      return E_FAIL;
+   bool owns_handle = true;
+   if (h == INVALID_HANDLE_VALUE) {
+      AcquireSRWLockShared(&g_avd_fallback_lock);
+      h = g_avd_fallback_handle;
+      ReleaseSRWLockShared(&g_avd_fallback_lock);
+      owns_handle = false;
+      if (h == INVALID_HANDLE_VALUE)
+         return E_FAIL;
+   }
 
    DWORD br = 0;
    if (!DeviceIoControl(h, IOCTL_AVD_GET_CAPS, NULL, 0, &dec->caps, sizeof(dec->caps), &br, NULL) ||
        !dec->caps.Ready || !dec->caps.QfwActive ||
        !profile_supported_by_caps(p, &dec->caps)) {
-      CloseHandle(h);
+      if (owns_handle)
+         CloseHandle(h);
       return E_FAIL;
    }
 
    dec->avd_handle = h;
+   dec->owns_avd_handle = owns_handle;
    dec->profile = p;
    dec->output_format = args->Desc.OutputFormat;
    dec->sample_width = args->Desc.SampleWidth;
@@ -2207,7 +2787,8 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
                       (size_t)dec->submit_in_max_words * sizeof(uint32_t);
    dec->submit_in = (AURORA_AVD_SUBMIT_IN *)calloc(1, sub_bytes);
    if (!dec->submit_in) {
-      CloseHandle(dec->avd_handle);
+      if (dec->owns_avd_handle)
+         CloseHandle(dec->avd_handle);
       dec->avd_handle = INVALID_HANDLE_VALUE;
       return E_OUTOFMEMORY;
    }
@@ -2215,14 +2796,16 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
    if (!avd_dma_alloc(dec->avd_handle, AVD_BS_BUF_BYTES, &dec->bs_dma)) {
       free(dec->submit_in);
       dec->submit_in = NULL;
-      CloseHandle(dec->avd_handle);
+      if (dec->owns_avd_handle)
+         CloseHandle(dec->avd_handle);
       dec->avd_handle = INVALID_HANDLE_VALUE;
       return E_OUTOFMEMORY;
    }
 
-   aurora_log("CreateVideoDecoder: profile=%u %ux%u fmt=%u bs_raw=%u",
+   aurora_log("CreateVideoDecoder: profile=%u %ux%u fmt=%u bs_raw=%u owns=%d",
               (unsigned)p, dec->sample_width, dec->sample_height,
-              (unsigned)dec->output_format, dec->config_bitstream_raw);
+              (unsigned)dec->output_format, dec->config_bitstream_raw,
+              (int)dec->owns_avd_handle);
    return S_OK;
 }
 
@@ -2240,7 +2823,7 @@ video_DestroyDecoder(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder)
    avd_dma_free(dec->avd_handle, &dec->tile_scratch_dma);
    free(dec->slc_buf);
    free(dec->submit_in);
-   if (dec->avd_handle != INVALID_HANDLE_VALUE)
+   if (dec->owns_avd_handle && dec->avd_handle != INVALID_HANDLE_VALUE)
       CloseHandle(dec->avd_handle);
    memset(dec, 0, sizeof(*dec));
 }
@@ -2365,26 +2948,477 @@ video_DecoderSubmitBuffers(D3D10DDI_HDEVICE hDevice,
          return hr;
    }
    if (dec->pic_size > 0u && dec->slc_size > 0u && dec->bs_size > 0u)
-      return avd_execute_pending_frame(dec);
+      return avd_execute_pending_frame(dev, dec);
    return S_OK;
 }
 
 static void APIENTRY
 video_DecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder)
 {
-   (void)hDevice;
+   struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    struct aurora_video_decoder *dec = (struct aurora_video_decoder *)hDecoder.pDrvPrivate;
    if (!dec)
       return;
    if (!dec->frame_decoded && dec->pic_size > 0u && dec->bs_size > 0u)
-      (void)avd_execute_pending_frame(dec);
+      (void)avd_execute_pending_frame(dev, dec);
    dec->frame_active = false;
    dec->cur_view = NULL;
 }
 
 /* =========================================================================
- * Video Processor Stubs (truthfully 0 capabilities)
+ * GPU-Accelerated D3D11 Video Processor (NV12/P010 <-> RGB CSC & Scaling)
  * ========================================================================= */
+static bool
+vp_format_supported(DXGI_FORMAT fmt)
+{
+   switch (fmt) {
+   case DXGI_FORMAT_NV12:
+   case DXGI_FORMAT_P010:
+   case DXGI_FORMAT_B8G8R8A8_UNORM:
+   case DXGI_FORMAT_B8G8R8X8_UNORM:
+   case DXGI_FORMAT_R8G8B8A8_UNORM:
+   case DXGI_FORMAT_R10G10B10A2_UNORM:
+   case DXGI_FORMAT_R16G16B16A16_FLOAT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+ensure_vp_pipeline_locked(struct aurora_device *dev)
+{
+   if (dev->vp_vs_cso && dev->vp_yuv_to_rgb_fs_cso &&
+       dev->vp_rgb_to_yuv_fs_cso && dev->vp_blend_cso &&
+       dev->vp_dsa_cso && dev->vp_rast_cso && dev->vp_linear_sampler_cso)
+      return true;
+
+   const nir_shader_compiler_options *vs_opts =
+      dev->screen->nir_options[MESA_SHADER_VERTEX];
+   const nir_shader_compiler_options *fs_opts =
+      dev->screen->nir_options[MESA_SHADER_FRAGMENT];
+   if (!vs_opts || !fs_opts)
+      return false;
+
+   if (!dev->vp_vs_cso) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, vs_opts,
+                                                     "aurora_vp_vs");
+      nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "gl_Position");
+      pos->data.location = VARYING_SLOT_POS;
+      nir_variable *uv_out = nir_variable_create(b.shader, nir_var_shader_out,
+                                                 glsl_vec2_type(), "v_uv");
+      uv_out->data.location = VARYING_SLOT_VAR0;
+
+      nir_def *vid = nir_load_vertex_id(&b);
+      nir_def *is1 = nir_ieq_imm(&b, vid, 1);
+      nir_def *is2 = nir_ieq_imm(&b, vid, 2);
+      /* Fullscreen triangle with D3D11 top-left UV (viewport has scale.y < 0):
+       * v0=(-1,-1)->uv(0,1), v1=(3,-1)->uv(2,1), v2=(-1,3)->uv(0,-1). */
+      nir_def *x = nir_bcsel(&b, is1, nir_imm_float(&b, 3.0f), nir_imm_float(&b, -1.0f));
+      nir_def *y = nir_bcsel(&b, is2, nir_imm_float(&b, 3.0f), nir_imm_float(&b, -1.0f));
+      nir_def *u = nir_bcsel(&b, is1, nir_imm_float(&b, 2.0f), nir_imm_float(&b, 0.0f));
+      nir_def *v = nir_bcsel(&b, is2, nir_imm_float(&b, -1.0f), nir_imm_float(&b, 1.0f));
+
+      nir_store_var(&b, pos, nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f),
+                                      nir_imm_float(&b, 1.0f)), 0xf);
+      nir_store_var(&b, uv_out, nir_vec2(&b, u, v), 0x3);
+      nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+      struct pipe_shader_state st;
+      memset(&st, 0, sizeof(st));
+      st.type = PIPE_SHADER_IR_NIR;
+      st.ir.nir = b.shader;
+      dev->vp_vs_cso = dev->pctx->create_vs_state(dev->pctx, &st);
+   }
+
+   if (!dev->vp_yuv_to_rgb_fs_cso) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, fs_opts,
+                                                     "aurora_vp_yuv2rgb_fs");
+      b.shader->info.fs.origin_upper_left = true;
+      b.shader->info.num_ubos = 1;
+      nir_variable *uv_in = nir_variable_create(b.shader, nir_var_shader_in,
+                                                glsl_vec2_type(), "v_uv");
+      uv_in->data.location = VARYING_SLOT_VAR0;
+      uv_in->data.interpolation = INTERP_MODE_SMOOTH;
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "out_color");
+      out->data.location = FRAG_RESULT_DATA0;
+
+      nir_def *uv = nir_load_var(&b, uv_in);
+      nir_def *u0 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                 .align_mul = 16, .align_offset = 0,
+                                 .range_base = 0, .range = 64);
+      nir_def *u1 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 16),
+                                 .align_mul = 16, .align_offset = 0,
+                                 .range_base = 0, .range = 64);
+      nir_def *u2 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 32),
+                                 .align_mul = 16, .align_offset = 0,
+                                 .range_base = 0, .range = 64);
+      nir_def *u3 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 48),
+                                 .align_mul = 16, .align_offset = 0,
+                                 .range_base = 0, .range = 64);
+
+      nir_def *tc = nir_vec2(&b,
+         nir_ffma(&b, nir_channel(&b, uv, 0), nir_channel(&b, u0, 2), nir_channel(&b, u0, 0)),
+         nir_ffma(&b, nir_channel(&b, uv, 1), nir_channel(&b, u0, 3), nir_channel(&b, u0, 1)));
+
+      nir_tex_instr *ty = nir_tex_instr_create(b.shader, 1);
+      ty->op = nir_texop_tex;
+      ty->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      ty->coord_components = 2;
+      ty->texture_index = 0;
+      ty->sampler_index = 0;
+      ty->dest_type = nir_type_float32;
+      ty->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, tc);
+      nir_def_init(&ty->instr, &ty->def, 4, 32);
+      nir_builder_instr_insert(&b, &ty->instr);
+
+      nir_tex_instr *tuv = nir_tex_instr_create(b.shader, 1);
+      tuv->op = nir_texop_tex;
+      tuv->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tuv->coord_components = 2;
+      tuv->texture_index = 1;
+      tuv->sampler_index = 0;
+      tuv->dest_type = nir_type_float32;
+      tuv->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, tc);
+      nir_def_init(&tuv->instr, &tuv->def, 4, 32);
+      nir_builder_instr_insert(&b, &tuv->instr);
+
+      nir_def *yv = nir_channel(&b, &ty->def, 0);
+      nir_def *cv = nir_channel(&b, &tuv->def, 0);
+      nir_def *rv = nir_channel(&b, &tuv->def, 1);
+      nir_def *yuv1 = nir_vec4(&b, yv, cv, rv, nir_imm_float(&b, 1.0f));
+
+      nir_def *r = nir_fsat(&b, nir_fdot4(&b, yuv1, u1));
+      nir_def *g = nir_fsat(&b, nir_fdot4(&b, yuv1, u2));
+      nir_def *bl = nir_fsat(&b, nir_fdot4(&b, yuv1, u3));
+      nir_store_var(&b, out, nir_vec4(&b, r, g, bl, nir_imm_float(&b, 1.0f)), 0xf);
+
+      BITSET_SET(b.shader->info.textures_used, 0);
+      BITSET_SET(b.shader->info.textures_used, 1);
+      BITSET_SET(b.shader->info.samplers_used, 0);
+      nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+      struct pipe_shader_state st;
+      memset(&st, 0, sizeof(st));
+      st.type = PIPE_SHADER_IR_NIR;
+      st.ir.nir = b.shader;
+      dev->vp_yuv_to_rgb_fs_cso = dev->pctx->create_fs_state(dev->pctx, &st);
+   }
+
+   if (!dev->vp_rgb_to_yuv_fs_cso) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, fs_opts,
+                                                     "aurora_vp_rgb2yuv_fs");
+      b.shader->info.fs.origin_upper_left = true;
+      b.shader->info.num_ubos = 1;
+      nir_variable *uv_in = nir_variable_create(b.shader, nir_var_shader_in,
+                                                glsl_vec2_type(), "v_uv");
+      uv_in->data.location = VARYING_SLOT_VAR0;
+      uv_in->data.interpolation = INTERP_MODE_SMOOTH;
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "out_color");
+      out->data.location = FRAG_RESULT_DATA0;
+
+      nir_def *uv = nir_load_var(&b, uv_in);
+      nir_def *u0 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                 .align_mul = 16, .align_offset = 0,
+                                 .range_base = 0, .range = 48);
+      nir_def *u1 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 16),
+                                 .align_mul = 16, .align_offset = 0,
+                                 .range_base = 0, .range = 48);
+      nir_def *u2 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 32),
+                                 .align_mul = 16, .align_offset = 0,
+                                 .range_base = 0, .range = 48);
+
+      nir_def *tc = nir_vec2(&b,
+         nir_ffma(&b, nir_channel(&b, uv, 0), nir_channel(&b, u0, 2), nir_channel(&b, u0, 0)),
+         nir_ffma(&b, nir_channel(&b, uv, 1), nir_channel(&b, u0, 3), nir_channel(&b, u0, 1)));
+
+      nir_tex_instr *trgb = nir_tex_instr_create(b.shader, 1);
+      trgb->op = nir_texop_tex;
+      trgb->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      trgb->coord_components = 2;
+      trgb->texture_index = 0;
+      trgb->sampler_index = 0;
+      trgb->dest_type = nir_type_float32;
+      trgb->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, tc);
+      nir_def_init(&trgb->instr, &trgb->def, 4, 32);
+      nir_builder_instr_insert(&b, &trgb->instr);
+
+      nir_def *rgb1 = nir_vec4(&b,
+         nir_channel(&b, &trgb->def, 0),
+         nir_channel(&b, &trgb->def, 1),
+         nir_channel(&b, &trgb->def, 2),
+         nir_imm_float(&b, 1.0f));
+      nir_def *c0 = nir_fsat(&b, nir_fdot4(&b, rgb1, u1));
+      nir_def *c1 = nir_fsat(&b, nir_fdot4(&b, rgb1, u2));
+      nir_store_var(&b, out, nir_vec4(&b, c0, c1, nir_imm_float(&b, 0.0f),
+                                      nir_imm_float(&b, 1.0f)), 0xf);
+
+      BITSET_SET(b.shader->info.textures_used, 0);
+      BITSET_SET(b.shader->info.samplers_used, 0);
+      nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+      struct pipe_shader_state st;
+      memset(&st, 0, sizeof(st));
+      st.type = PIPE_SHADER_IR_NIR;
+      st.ir.nir = b.shader;
+      dev->vp_rgb_to_yuv_fs_cso = dev->pctx->create_fs_state(dev->pctx, &st);
+   }
+
+   if (!dev->vp_blend_cso) {
+      struct pipe_blend_state bs;
+      memset(&bs, 0, sizeof(bs));
+      bs.rt[0].colormask = PIPE_MASK_RGBA;
+      dev->vp_blend_cso = dev->pctx->create_blend_state(dev->pctx, &bs);
+   }
+   if (!dev->vp_dsa_cso) {
+      struct pipe_depth_stencil_alpha_state ds;
+      memset(&ds, 0, sizeof(ds));
+      dev->vp_dsa_cso = dev->pctx->create_depth_stencil_alpha_state(dev->pctx, &ds);
+   }
+   if (!dev->vp_rast_cso) {
+      struct pipe_rasterizer_state rs;
+      memset(&rs, 0, sizeof(rs));
+      rs.flatshade_first = 1;
+      rs.clip_halfz = 1;
+      rs.half_pixel_center = 1;
+      rs.depth_clip_near = 1;
+      rs.depth_clip_far = 1;
+      rs.cull_face = PIPE_FACE_NONE;
+      rs.fill_front = PIPE_POLYGON_MODE_FILL;
+      rs.fill_back = PIPE_POLYGON_MODE_FILL;
+      rs.scissor = 1;
+      rs.line_width = 1.0f;
+      rs.point_size = 1.0f;
+      dev->vp_rast_cso = dev->pctx->create_rasterizer_state(dev->pctx, &rs);
+   }
+   if (!dev->vp_linear_sampler_cso) {
+      struct pipe_sampler_state ss;
+      memset(&ss, 0, sizeof(ss));
+      ss.wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+      ss.wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+      ss.wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+      ss.min_img_filter = PIPE_TEX_FILTER_LINEAR;
+      ss.mag_img_filter = PIPE_TEX_FILTER_LINEAR;
+      ss.min_mip_filter = PIPE_TEX_MIPFILTER_NONE;
+      ss.max_lod = 0.0f;
+      dev->vp_linear_sampler_cso = dev->pctx->create_sampler_state(dev->pctx, &ss);
+   }
+
+   return dev->vp_vs_cso && dev->vp_yuv_to_rgb_fs_cso &&
+          dev->vp_rgb_to_yuv_fs_cso && dev->vp_blend_cso &&
+          dev->vp_dsa_cso && dev->vp_rast_cso && dev->vp_linear_sampler_cso;
+}
+
+static void
+vp_select_yuv_to_rgb_matrix(const struct aurora_video_processor_stream_state *st,
+                            uint32_t src_h, float rows[3][4])
+{
+   bool full_range = false;
+   int standard = (src_h >= 720u) ? 709 : 601;
+
+   if (st->cs1_set) {
+      UINT cs = (UINT)st->cs1;
+      if (cs == 6u || cs == 7u)
+         standard = 601;
+      else if (cs == 8u || cs == 9u)
+         standard = 709;
+      else if (cs == 10u || cs == 11u || cs == 13u || cs == 18u || cs == 19u ||
+               cs == 22u || cs == 23u)
+         standard = 2020;
+      full_range = (cs == 7u || cs == 9u || cs == 11u || cs == 23u);
+   } else if (st->cs_set) {
+      standard = st->cs.YCbCr_Matrix ? 709 : 601;
+      full_range = (st->cs.Nominal_Range == D3D11_1DDI_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255);
+   }
+
+   static const float k709Studio[3][4] = {
+      { 1.164384f,  0.000000f,  1.792741f, -0.972945f },
+      { 1.164384f, -0.213249f, -0.532909f,  0.301483f },
+      { 1.164384f,  2.112402f,  0.000000f, -1.133402f },
+   };
+   static const float k709Full[3][4] = {
+      { 1.000000f,  0.000000f,  1.574800f, -0.790488f },
+      { 1.000000f, -0.187324f, -0.468124f,  0.329009f },
+      { 1.000000f,  1.855600f,  0.000000f, -0.931438f },
+   };
+   static const float k601Studio[3][4] = {
+      { 1.164384f,  0.000000f,  1.596027f, -0.874202f },
+      { 1.164384f, -0.391762f, -0.812968f,  0.531668f },
+      { 1.164384f,  2.017232f,  0.000000f, -1.085631f },
+   };
+   static const float k601Full[3][4] = {
+      { 1.000000f,  0.000000f,  1.402000f, -0.703749f },
+      { 1.000000f, -0.344136f, -0.714136f,  0.531211f },
+      { 1.000000f,  1.772000f,  0.000000f, -0.889475f },
+   };
+   static const float k2020Studio[3][4] = {
+      { 1.164384f,  0.000000f,  1.678674f, -0.915688f },
+      { 1.164384f, -0.187326f, -0.650424f,  0.347459f },
+      { 1.164384f,  2.141772f,  0.000000f, -1.148145f },
+   };
+   static const float k2020Full[3][4] = {
+      { 1.000000f,  0.000000f,  1.474600f, -0.740191f },
+      { 1.000000f, -0.164553f, -0.571353f,  0.369396f },
+      { 1.000000f,  1.881400f,  0.000000f, -0.944389f },
+   };
+
+   const float (*src)[4] = k709Studio;
+   if (standard == 601)
+      src = full_range ? k601Full : k601Studio;
+   else if (standard == 2020)
+      src = full_range ? k2020Full : k2020Studio;
+   else
+      src = full_range ? k709Full : k709Studio;
+   memcpy(rows, src, sizeof(float) * 12u);
+}
+
+static struct pipe_sampler_view *
+vp_create_2d_slice_view_locked(struct aurora_device *dev,
+                               struct pipe_resource *prsrc,
+                               UINT level, UINT slice)
+{
+   struct pipe_sampler_view templ;
+   memset(&templ, 0, sizeof(templ));
+   templ.target = PIPE_TEXTURE_2D;
+   templ.format = prsrc->format;
+   templ.swizzle_r = PIPE_SWIZZLE_X;
+   templ.swizzle_g = PIPE_SWIZZLE_Y;
+   templ.swizzle_b = PIPE_SWIZZLE_Z;
+   templ.swizzle_a = PIPE_SWIZZLE_W;
+   templ.u.tex.first_level = level;
+   templ.u.tex.last_level = level;
+   templ.u.tex.first_layer = slice;
+   templ.u.tex.last_layer = slice;
+   return dev->pctx->create_sampler_view(dev->pctx, prsrc, &templ);
+}
+
+static void
+vp_draw_quad_pass_locked(struct aurora_device *dev,
+                         struct pipe_resource *dst_prsrc, UINT dst_level,
+                         UINT dst_slice, const RECT *dst_rect,
+                         const RECT *scissor_rect, void *fs_cso,
+                         struct pipe_sampler_view *views[2], UINT num_views,
+                         const float *ubo_data, UINT ubo_bytes)
+{
+   UINT dw = u_minify(dst_prsrc->width0, dst_level);
+   UINT dh = u_minify(dst_prsrc->height0, dst_level);
+
+   struct pipe_framebuffer_state fb;
+   memset(&fb, 0, sizeof(fb));
+   fb.width = dw;
+   fb.height = dh;
+   fb.nr_cbufs = 1;
+   fb.cbufs[0].texture = dst_prsrc;
+   fb.cbufs[0].format = dst_prsrc->format;
+   fb.cbufs[0].level = dst_level;
+   fb.cbufs[0].first_layer = dst_slice;
+   fb.cbufs[0].last_layer = dst_slice;
+   dev->pctx->set_framebuffer_state(dev->pctx, &fb);
+
+   float vx = (float)dst_rect->left;
+   float vy = (float)dst_rect->top;
+   float vw = (float)(dst_rect->right - dst_rect->left);
+   float vh = (float)(dst_rect->bottom - dst_rect->top);
+   struct pipe_viewport_state vp;
+   memset(&vp, 0, sizeof(vp));
+   vp.scale[0] = 0.5f * vw;
+   vp.scale[1] = -0.5f * vh;
+   vp.scale[2] = 1.0f;
+   vp.translate[0] = vx + 0.5f * vw;
+   vp.translate[1] = vy + 0.5f * vh;
+   vp.translate[2] = 0.0f;
+   vp.swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
+   vp.swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
+   vp.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
+   vp.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
+   dev->pctx->set_viewport_states(dev->pctx, 0, 1, &vp);
+
+   struct pipe_scissor_state sc;
+   sc.minx = (unsigned)CLAMP(scissor_rect->left, 0, (LONG)dw);
+   sc.miny = (unsigned)CLAMP(scissor_rect->top, 0, (LONG)dh);
+   sc.maxx = (unsigned)CLAMP(scissor_rect->right, 0, (LONG)dw);
+   sc.maxy = (unsigned)CLAMP(scissor_rect->bottom, 0, (LONG)dh);
+   if (sc.maxx <= sc.minx || sc.maxy <= sc.miny) {
+      dev->fb_dirty = true;
+      return;
+   }
+   dev->pctx->set_scissor_states(dev->pctx, 0, 1, &sc);
+
+   void *saved_velems = dev->bound_velems_cso;
+   void *saved_vs = dev->bound_vs_cso;
+   void *saved_fs = dev->bound_fs_cso;
+   void *saved_blend = dev->bound_blend_cso;
+   void *saved_dsa = dev->bound_dsa_cso;
+   void *saved_rast = dev->bound_rast_cso;
+
+   aurora_bind_vs_locked(dev, dev->vp_vs_cso);
+   aurora_bind_fs_locked(dev, fs_cso);
+   aurora_bind_blend_locked(dev, dev->vp_blend_cso);
+   aurora_bind_dsa_locked(dev, dev->vp_dsa_cso);
+   aurora_bind_rast_locked(dev, dev->vp_rast_cso);
+   aurora_bind_velems_locked(dev, dev->empty_velems_cso);
+   bool sample_mask_changed = (dev->sample_mask != 0xffffffffu);
+   if (sample_mask_changed)
+      dev->pctx->set_sample_mask(dev->pctx, 0xffffffffu);
+
+   UINT prev_srvs = dev->bound_srv_count[AURORA_STAGE_PS];
+   UINT unbind_srvs = (prev_srvs > num_views) ? (prev_srvs - num_views) : 0u;
+   dev->pctx->set_sampler_views(dev->pctx, MESA_SHADER_FRAGMENT, 0,
+                                num_views, unbind_srvs, views);
+   dev->pctx->bind_sampler_states(dev->pctx, MESA_SHADER_FRAGMENT, 0, 1,
+                                  &dev->vp_linear_sampler_cso);
+
+   struct pipe_constant_buffer cb;
+   memset(&cb, 0, sizeof(cb));
+   cb.user_buffer = ubo_data;
+   cb.buffer_size = ubo_bytes;
+   dev->pctx->set_constant_buffer(dev->pctx, MESA_SHADER_FRAGMENT, 0, &cb);
+
+   struct pipe_draw_info info;
+   memset(&info, 0, sizeof(info));
+   info.mode = MESA_PRIM_TRIANGLES;
+   info.instance_count = 1;
+   struct pipe_draw_start_count_bias draw = { .start = 0, .count = 3, .index_bias = 0 };
+   dev->pctx->draw_vbo(dev->pctx, &info, 0, NULL, &draw, 1);
+   dev->has_unflushed_work = true;
+
+   /* Unbind temporary sampler views immediately and restore caller state. */
+   dev->pctx->set_sampler_views(dev->pctx, MESA_SHADER_FRAGMENT, 0, 0, num_views, NULL);
+   dev->bound_srv_count[AURORA_STAGE_PS] = 0u;
+   dev->srv_dirty[AURORA_STAGE_PS] = true;
+
+   void *orig_samp0 = dev->bound_sampler_csos[AURORA_STAGE_PS][0];
+   dev->pctx->bind_sampler_states(dev->pctx, MESA_SHADER_FRAGMENT, 0, 1, &orig_samp0);
+
+   if (dev->cb_res[AURORA_STAGE_PS][0] && dev->cb_res[AURORA_STAGE_PS][0]->cb_cpu) {
+      dev->cb_bound_ver[AURORA_STAGE_PS][0] = 0u;
+      dev->cb_dirty[AURORA_STAGE_PS] = true;
+   } else {
+      dev->pctx->set_constant_buffer(
+         dev->pctx, MESA_SHADER_FRAGMENT, 0,
+         dev->cbs[AURORA_STAGE_PS][0].buffer ? &dev->cbs[AURORA_STAGE_PS][0] : NULL);
+   }
+
+   aurora_bind_vs_locked(dev, saved_vs ? saved_vs : (dev->vs ? dev->vs->cso : NULL));
+   aurora_bind_fs_locked(dev, saved_fs);
+   aurora_bind_blend_locked(dev, saved_blend ? saved_blend : dev->default_blend_cso);
+   aurora_bind_dsa_locked(dev, saved_dsa ? saved_dsa : dev->no_depth_dsa_cso);
+   aurora_bind_rast_locked(dev, saved_rast ? saved_rast : dev->default_rast_cso);
+   if (saved_velems)
+      aurora_bind_velems_locked(dev, saved_velems);
+   else
+      dev->velems_dirty = true;
+   if (sample_mask_changed)
+      dev->pctx->set_sample_mask(dev->pctx, dev->sample_mask);
+   if (dev->num_viewports > 0u)
+      dev->pctx->set_viewport_states(dev->pctx, 0, dev->num_viewports, dev->viewports);
+   if (dev->num_scissors > 0u)
+      dev->pctx->set_scissor_states(dev->pctx, 0, dev->num_scissors, dev->scissors);
+   else
+      dev->scissor_dirty = true;
+   dev->fb_dirty = true;
+}
+
 static SIZE_T APIENTRY
 video_CalcProcessorEnumSize(D3D10DDI_HDEVICE hDevice,
                             const D3D11_1DDIARG_CREATEVIDEOPROCESSORENUM *args)
@@ -2402,7 +3436,10 @@ video_CreateProcessorEnum(D3D10DDI_HDEVICE hDevice,
    (void)hDevice; (void)hRuntimeEnum;
    if (!args || !hEnum.pDrvPrivate)
       return E_INVALIDARG;
-   ((struct aurora_video_processor_enum *)hEnum.pDrvPrivate)->marker = 0;
+   struct aurora_video_processor_enum *en =
+      (struct aurora_video_processor_enum *)hEnum.pDrvPrivate;
+   memset(en, 0, sizeof(*en));
+   en->desc = args->Desc;
    return S_OK;
 }
 
@@ -2412,7 +3449,7 @@ video_DestroyProcessorEnum(D3D10DDI_HDEVICE hDevice,
 {
    (void)hDevice;
    if (hEnum.pDrvPrivate)
-      ((struct aurora_video_processor_enum *)hEnum.pDrvPrivate)->marker = 0;
+      memset(hEnum.pDrvPrivate, 0, sizeof(struct aurora_video_processor_enum));
 }
 
 static void APIENTRY
@@ -2420,8 +3457,15 @@ video_CheckProcessorFormat(D3D10DDI_HDEVICE hDevice,
                            D3D11_1DDI_HVIDEOPROCESSORENUM hEnum,
                            DXGI_FORMAT format, UINT *flags)
 {
-   (void)hDevice; (void)hEnum; (void)format;
-   if (flags) *flags = 0;
+   (void)hDevice; (void)hEnum;
+   if (!flags)
+      return;
+   if (vp_format_supported(format)) {
+      *flags = D3D11_1DDI_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT |
+               D3D11_1DDI_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT;
+   } else {
+      *flags = 0u;
+   }
 }
 
 static void APIENTRY
@@ -2430,7 +3474,19 @@ video_GetProcessorCaps(D3D10DDI_HDEVICE hDevice,
                        D3D11_1DDI_VIDEO_PROCESSOR_CAPS *caps)
 {
    (void)hDevice; (void)hEnum;
-   if (caps) memset(caps, 0, sizeof(*caps));
+   if (!caps)
+      return;
+   memset(caps, 0, sizeof(*caps));
+   caps->DeviceCaps =
+      D3D11_1DDI_VIDEO_PROCESSOR_DEVICE_CAPS_RGB_RANGE_CONVERSION |
+      D3D11_1DDI_VIDEO_PROCESSOR_DEVICE_CAPS_YCbCr_MATRIX_CONVERSION |
+      D3D11_1DDI_VIDEO_PROCESSOR_DEVICE_CAPS_NOMINAL_RANGE;
+#if D3D11DDI_MINOR_HEADER_VERSION >= 5
+   caps->FeatureCaps = D3D11_1DDI_VIDEO_PROCESSOR_FEATURE_CAPS_MIRROR;
+#endif
+   caps->RateConversionCapsCount = 1u;
+   caps->MaxInputStreams = AURORA_VP_MAX_STREAMS;
+   caps->MaxStreamStates = AURORA_VP_MAX_STREAMS;
 }
 
 static void APIENTRY
@@ -2439,7 +3495,10 @@ video_GetRateConversionCaps(D3D10DDI_HDEVICE hDevice,
                             D3D11_1DDI_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS *caps)
 {
    (void)hDevice; (void)hEnum; (void)index;
-   if (caps) memset(caps, 0, sizeof(*caps));
+   if (!caps)
+      return;
+   memset(caps, 0, sizeof(*caps));
+   caps->ConversionCaps = D3D11_1DDI_VIDEO_PROCESSOR_CONVERSION_CAPS_DEINTERLACE_BOB;
 }
 
 static void APIENTRY
@@ -2467,7 +3526,7 @@ video_CalcProcessorSize(D3D10DDI_HDEVICE hDevice,
                         const D3D11_1DDIARG_CREATEVIDEOPROCESSOR *args)
 {
    (void)hDevice; (void)args;
-   return 0;
+   return sizeof(struct aurora_video_processor);
 }
 
 static HRESULT APIENTRY
@@ -2476,33 +3535,115 @@ video_CreateProcessor(D3D10DDI_HDEVICE hDevice,
                       D3D11_1DDI_HVIDEOPROCESSOR hProcessor,
                       D3D11_1DDI_HRTVIDEOPROCESSOR hRuntimeProcessor)
 {
-   (void)hDevice; (void)args; (void)hProcessor; (void)hRuntimeProcessor;
-   return E_NOTIMPL;
+   (void)hDevice; (void)hRuntimeProcessor;
+   if (!args || !hProcessor.pDrvPrivate || args->RateConversionCapsIndex != 0u)
+      return E_INVALIDARG;
+   struct aurora_video_processor *vp =
+      (struct aurora_video_processor *)hProcessor.pDrvPrivate;
+   memset(vp, 0, sizeof(*vp));
+   vp->bg_rgba[3] = 1.0f;
+   return S_OK;
 }
 
 static void APIENTRY
 video_DestroyProcessor(D3D10DDI_HDEVICE hDevice,
                        D3D11_1DDI_HVIDEOPROCESSOR hProcessor)
 {
-   (void)hDevice; (void)hProcessor;
+   (void)hDevice;
+   if (hProcessor.pDrvPrivate)
+      memset(hProcessor.pDrvPrivate, 0, sizeof(struct aurora_video_processor));
 }
 
-/* Complete non-NULL no-op / E_NOTIMPL stubs required by d3d11.dll's video
- * DDI table validation (any NULL entry causes the runtime to reject the
- * entire D3D11.1 / WDDM 2.0 video function table). */
-static void APIENTRY video_VpSetOutputTargetRect(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, BOOL e, const RECT *r) { (void)d;(void)p;(void)e;(void)r; }
-static void APIENTRY video_VpSetOutputBgColor(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, BOOL y, const D3D11_1DDI_VIDEO_COLOR *c) { (void)d;(void)p;(void)y;(void)c; }
-static void APIENTRY video_VpSetOutputCS(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, const D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE *c) { (void)d;(void)p;(void)c; }
+static void APIENTRY
+video_VpSetOutputTargetRect(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p,
+                            BOOL e, const RECT *r)
+{
+   (void)d;
+   struct aurora_video_processor *vp = (struct aurora_video_processor *)p.pDrvPrivate;
+   if (!vp) return;
+   vp->target_rect_enable = (e && r);
+   if (vp->target_rect_enable)
+      vp->target_rect = *r;
+}
+
+static void APIENTRY
+video_VpSetOutputBgColor(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p,
+                         BOOL y, const D3D11_1DDI_VIDEO_COLOR *c)
+{
+   (void)d;
+   struct aurora_video_processor *vp = (struct aurora_video_processor *)p.pDrvPrivate;
+   if (!vp || !c) return;
+   vp->bg_ycbcr = (y != FALSE);
+   if (y) {
+      vp->bg_rgba[0] = c->YCbCr.Y;
+      vp->bg_rgba[1] = c->YCbCr.Cb;
+      vp->bg_rgba[2] = c->YCbCr.Cr;
+      vp->bg_rgba[3] = c->YCbCr.A;
+   } else {
+      vp->bg_rgba[0] = c->RGBA.R;
+      vp->bg_rgba[1] = c->RGBA.G;
+      vp->bg_rgba[2] = c->RGBA.B;
+      vp->bg_rgba[3] = c->RGBA.A;
+   }
+}
+
+static void APIENTRY
+video_VpSetOutputCS(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p,
+                    const D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE *c)
+{
+   (void)d;
+   struct aurora_video_processor *vp = (struct aurora_video_processor *)p.pDrvPrivate;
+   if (!vp || !c) return;
+   vp->output_cs_set = true;
+   vp->output_cs = *c;
+   vp->output_cs1_set = false;
+}
+
 static void APIENTRY video_VpSetOutputAlpha(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, D3D11_1DDI_VIDEO_PROCESSOR_ALPHA_FILL_MODE m, UINT s) { (void)d;(void)p;(void)m;(void)s; }
 static void APIENTRY video_VpSetOutputConstriction(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, BOOL e, SIZE s) { (void)d;(void)p;(void)e;(void)s; }
 static void APIENTRY video_VpSetOutputStereo(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, BOOL e) { (void)d;(void)p;(void)e; }
 static HRESULT APIENTRY video_VpSetOutputExt(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, const GUID *g, UINT sz, void *data) { (void)d;(void)p;(void)g;(void)sz;(void)data; return E_NOTIMPL; }
 static HRESULT APIENTRY video_VpGetOutputExt(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, const GUID *g, UINT sz, void *data) { (void)d;(void)p;(void)g;(void)sz;(void)data; return E_NOTIMPL; }
 static void APIENTRY video_VpSetStreamFrameFmt(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, D3D11_1DDI_VIDEO_FRAME_FORMAT f) { (void)d;(void)p;(void)s;(void)f; }
-static void APIENTRY video_VpSetStreamCS(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, const D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE *c) { (void)d;(void)p;(void)s;(void)c; }
+
+static void APIENTRY
+video_VpSetStreamCS(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s,
+                    const D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE *c)
+{
+   (void)d;
+   struct aurora_video_processor *vp = (struct aurora_video_processor *)p.pDrvPrivate;
+   if (!vp || !c || s >= AURORA_VP_MAX_STREAMS) return;
+   vp->streams[s].cs_set = true;
+   vp->streams[s].cs = *c;
+   vp->streams[s].cs1_set = false;
+}
+
 static void APIENTRY video_VpSetStreamOutRate(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, D3D11_1DDI_VIDEO_PROCESSOR_OUTPUT_RATE r, BOOL rep, const DXGI_RATIONAL *cr) { (void)d;(void)p;(void)s;(void)r;(void)rep;(void)cr; }
-static void APIENTRY video_VpSetStreamSrcRect(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, BOOL e, const RECT *r) { (void)d;(void)p;(void)s;(void)e;(void)r; }
-static void APIENTRY video_VpSetStreamDstRect(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, BOOL e, const RECT *r) { (void)d;(void)p;(void)s;(void)e;(void)r; }
+
+static void APIENTRY
+video_VpSetStreamSrcRect(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p,
+                         UINT s, BOOL e, const RECT *r)
+{
+   (void)d;
+   struct aurora_video_processor *vp = (struct aurora_video_processor *)p.pDrvPrivate;
+   if (!vp || s >= AURORA_VP_MAX_STREAMS) return;
+   vp->streams[s].src_rect_enable = (e && r);
+   if (vp->streams[s].src_rect_enable)
+      vp->streams[s].src_rect = *r;
+}
+
+static void APIENTRY
+video_VpSetStreamDstRect(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p,
+                         UINT s, BOOL e, const RECT *r)
+{
+   (void)d;
+   struct aurora_video_processor *vp = (struct aurora_video_processor *)p.pDrvPrivate;
+   if (!vp || s >= AURORA_VP_MAX_STREAMS) return;
+   vp->streams[s].dst_rect_enable = (e && r);
+   if (vp->streams[s].dst_rect_enable)
+      vp->streams[s].dst_rect = *r;
+}
+
 static void APIENTRY video_VpSetStreamAlpha(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, BOOL e, FLOAT a) { (void)d;(void)p;(void)s;(void)e;(void)a; }
 static void APIENTRY video_VpSetStreamPalette(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, UINT c, const UINT *e) { (void)d;(void)p;(void)s;(void)c;(void)e; }
 static void APIENTRY video_VpSetStreamPAR(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, BOOL e, const DXGI_RATIONAL *sr, const DXGI_RATIONAL *dr) { (void)d;(void)p;(void)s;(void)e;(void)sr;(void)dr; }
@@ -2510,16 +3651,340 @@ static void APIENTRY video_VpSetStreamLumaKey(D3D10DDI_HDEVICE d, D3D11_1DDI_HVI
 static void APIENTRY video_VpSetStreamStereo(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, BOOL e, D3D11_1DDI_VIDEO_PROCESSOR_STEREO_FORMAT f, BOOL l, BOOL b, D3D11_1DDI_VIDEO_PROCESSOR_STEREO_FLIP_MODE fl, int o) { (void)d;(void)p;(void)s;(void)e;(void)f;(void)l;(void)b;(void)fl;(void)o; }
 static void APIENTRY video_VpSetStreamAutoProc(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, BOOL e) { (void)d;(void)p;(void)s;(void)e; }
 static void APIENTRY video_VpSetStreamFilter(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, D3D11_1DDI_VIDEO_PROCESSOR_FILTER f, BOOL e, int l) { (void)d;(void)p;(void)s;(void)f;(void)e;(void)l; }
-static void APIENTRY video_VpSetStreamRotation(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, BOOL e, D3D11_1DDI_VIDEO_PROCESSOR_ROTATION r) { (void)d;(void)p;(void)s;(void)e;(void)r; }
+
+static void APIENTRY
+video_VpSetStreamRotation(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p,
+                          UINT s, BOOL e, D3D11_1DDI_VIDEO_PROCESSOR_ROTATION r)
+{
+   (void)d;
+   struct aurora_video_processor *vp = (struct aurora_video_processor *)p.pDrvPrivate;
+   if (!vp || s >= AURORA_VP_MAX_STREAMS) return;
+   vp->streams[s].rotation_enable = (e != FALSE);
+   vp->streams[s].rotation = r;
+}
+
 static HRESULT APIENTRY video_VpSetStreamExt(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, const GUID *g, UINT sz, void *data) { (void)d;(void)p;(void)s;(void)g;(void)sz;(void)data; return E_NOTIMPL; }
 static HRESULT APIENTRY video_VpGetStreamExt(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, const GUID *g, UINT sz, void *data) { (void)d;(void)p;(void)s;(void)g;(void)sz;(void)data; return E_NOTIMPL; }
-static HRESULT APIENTRY video_VpBlt(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, D3D11_1DDI_HVIDEOPROCESSOROUTPUTVIEW v, UINT o, UINT sc, const D3D11_1DDI_VIDEO_PROCESSOR_STREAM *s) { (void)d;(void)p;(void)v;(void)o;(void)sc;(void)s; return E_NOTIMPL; }
-static SIZE_T APIENTRY video_CalcVpInViewSize(D3D10DDI_HDEVICE d, const D3D11_1DDIARG_CREATEVIDEOPROCESSORINPUTVIEW *a) { (void)d;(void)a; return 0; }
-static HRESULT APIENTRY video_CreateVpInView(D3D10DDI_HDEVICE d, const D3D11_1DDIARG_CREATEVIDEOPROCESSORINPUTVIEW *a, D3D11_1DDI_HVIDEOPROCESSORINPUTVIEW v, D3D11_1DDI_HRTVIDEOPROCESSORINPUTVIEW rv) { (void)d;(void)a;(void)v;(void)rv; return E_NOTIMPL; }
-static void APIENTRY video_DestroyVpInView(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSORINPUTVIEW v) { (void)d;(void)v; }
-static SIZE_T APIENTRY video_CalcVpOutViewSize(D3D10DDI_HDEVICE d, const D3D11_1DDIARG_CREATEVIDEOPROCESSOROUTPUTVIEW *a) { (void)d;(void)a; return 0; }
-static HRESULT APIENTRY video_CreateVpOutView(D3D10DDI_HDEVICE d, const D3D11_1DDIARG_CREATEVIDEOPROCESSOROUTPUTVIEW *a, D3D11_1DDI_HVIDEOPROCESSOROUTPUTVIEW v, D3D11_1DDI_HRTVIDEOPROCESSOROUTPUTVIEW rv) { (void)d;(void)a;(void)v;(void)rv; return E_NOTIMPL; }
-static void APIENTRY video_DestroyVpOutView(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOROUTPUTVIEW v) { (void)d;(void)v; }
+
+static HRESULT APIENTRY
+video_VpBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcessor,
+            D3D11_1DDI_HVIDEOPROCESSOROUTPUTVIEW hOutputView,
+            UINT OutputFrame, UINT StreamCount,
+            const D3D11_1DDI_VIDEO_PROCESSOR_STREAM *pStreams)
+{
+   (void)OutputFrame;
+   struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
+   struct aurora_video_processor *vp = (struct aurora_video_processor *)hProcessor.pDrvPrivate;
+   struct aurora_video_processor_output_view *ov =
+      (struct aurora_video_processor_output_view *)hOutputView.pDrvPrivate;
+   if (!dev || !dev->pctx || !vp || !ov || !ov->res || !ov->res->prsrc)
+      return E_INVALIDARG;
+
+   struct aurora_resource *dst = ov->res;
+   UINT dst_slice = MIN2(ov->first_array_slice, MAX2(dst->array_size, 1u) - 1u);
+   UINT dst_mip = MIN2(ov->mip_slice, MAX2(dst->mip_levels, 1u) - 1u);
+   bool dst_is_yuv = aurora_is_planar_yuv_format(dst->dxgi_format);
+   if (dst_is_yuv && !dst->yuv_uv_prsrc)
+      return E_INVALIDARG;
+
+   RECT target_rect = { 0, 0, (LONG)dst->width, (LONG)dst->height };
+   if (vp->target_rect_enable) {
+      target_rect.left = CLAMP(vp->target_rect.left, 0, (LONG)dst->width);
+      target_rect.top = CLAMP(vp->target_rect.top, 0, (LONG)dst->height);
+      target_rect.right = CLAMP(vp->target_rect.right, target_rect.left, (LONG)dst->width);
+      target_rect.bottom = CLAMP(vp->target_rect.bottom, target_rect.top, (LONG)dst->height);
+   }
+
+   aurora_lock(dev);
+   aurora_flush_pending_clears_for_res_locked(dev, dst);
+
+   UINT count = MIN2(StreamCount, AURORA_VP_MAX_STREAMS);
+   for (UINT i = 0; i < count; ++i) {
+      if (!pStreams || !pStreams[i].Enable || !pStreams[i].hInputSurface.pDrvPrivate)
+         continue;
+      struct aurora_video_processor_input_view *iv =
+         (struct aurora_video_processor_input_view *)pStreams[i].hInputSurface.pDrvPrivate;
+      struct aurora_resource *src = iv->res;
+      if (!src || !src->prsrc)
+         continue;
+      bool src_is_yuv = aurora_is_planar_yuv_format(src->dxgi_format);
+      if (src_is_yuv && !src->yuv_uv_prsrc)
+         continue;
+
+      aurora_flush_pending_clears_for_res_locked(dev, src);
+
+      UINT src_slice = MIN2(iv->first_array_slice, MAX2(src->array_size, 1u) - 1u);
+      UINT src_mip = MIN2(iv->mip_slice, MAX2(src->mip_levels, 1u) - 1u);
+      const struct aurora_video_processor_stream_state *st = &vp->streams[i];
+
+      RECT srect = { 0, 0, (LONG)src->width, (LONG)src->height };
+      if (st->src_rect_enable) {
+         srect.left = CLAMP(st->src_rect.left, 0, (LONG)src->width);
+         srect.top = CLAMP(st->src_rect.top, 0, (LONG)src->height);
+         srect.right = CLAMP(st->src_rect.right, srect.left, (LONG)src->width);
+         srect.bottom = CLAMP(st->src_rect.bottom, srect.top, (LONG)src->height);
+      }
+      RECT drect = target_rect;
+      if (st->dst_rect_enable) {
+         drect = st->dst_rect;
+      }
+      if (srect.right <= srect.left || srect.bottom <= srect.top ||
+          drect.right <= drect.left || drect.bottom <= drect.top)
+         continue;
+
+      if (src_is_yuv && dst_is_yuv) {
+         /* YUV -> YUV (NV12/P010 scaling/crop/format-convert via linear GPU blit). */
+         struct pipe_blit_info info;
+         memset(&info, 0, sizeof(info));
+         info.dst.resource = dst->prsrc;
+         info.dst.level = dst_mip;
+         info.dst.format = dst->prsrc->format;
+         info.dst.box.x = drect.left;
+         info.dst.box.y = drect.top;
+         info.dst.box.z = (int)dst_slice;
+         info.dst.box.width = drect.right - drect.left;
+         info.dst.box.height = drect.bottom - drect.top;
+         info.dst.box.depth = 1;
+         info.src.resource = src->prsrc;
+         info.src.level = src_mip;
+         info.src.format = src->prsrc->format;
+         info.src.box.x = srect.left;
+         info.src.box.y = srect.top;
+         info.src.box.z = (int)src_slice;
+         info.src.box.width = srect.right - srect.left;
+         info.src.box.height = srect.bottom - srect.top;
+         info.src.box.depth = 1;
+         info.mask = PIPE_MASK_RGBA;
+         info.filter = PIPE_TEX_FILTER_LINEAR;
+         info.scissor_enable = true;
+         info.scissor.minx = (unsigned)target_rect.left;
+         info.scissor.miny = (unsigned)target_rect.top;
+         info.scissor.maxx = (unsigned)target_rect.right;
+         info.scissor.maxy = (unsigned)target_rect.bottom;
+         dev->pctx->blit(dev->pctx, &info);
+
+         memset(&info, 0, sizeof(info));
+         info.dst.resource = dst->yuv_uv_prsrc;
+         info.dst.level = dst_mip;
+         info.dst.format = dst->yuv_uv_prsrc->format;
+         info.dst.box.x = drect.left / 2;
+         info.dst.box.y = drect.top / 2;
+         info.dst.box.z = (int)dst_slice;
+         info.dst.box.width = MAX2((drect.right - drect.left + 1) / 2, 1);
+         info.dst.box.height = MAX2((drect.bottom - drect.top + 1) / 2, 1);
+         info.dst.box.depth = 1;
+         info.src.resource = src->yuv_uv_prsrc;
+         info.src.level = src_mip;
+         info.src.format = src->yuv_uv_prsrc->format;
+         info.src.box.x = srect.left / 2;
+         info.src.box.y = srect.top / 2;
+         info.src.box.z = (int)src_slice;
+         info.src.box.width = MAX2((srect.right - srect.left + 1) / 2, 1);
+         info.src.box.height = MAX2((srect.bottom - srect.top + 1) / 2, 1);
+         info.src.box.depth = 1;
+         info.mask = PIPE_MASK_RGBA;
+         info.filter = PIPE_TEX_FILTER_LINEAR;
+         info.scissor_enable = true;
+         info.scissor.minx = (unsigned)(target_rect.left / 2);
+         info.scissor.miny = (unsigned)(target_rect.top / 2);
+         info.scissor.maxx = (unsigned)MAX2((target_rect.right + 1) / 2, 1);
+         info.scissor.maxy = (unsigned)MAX2((target_rect.bottom + 1) / 2, 1);
+         dev->pctx->blit(dev->pctx, &info);
+
+         dst->yuv_gpu_dirty = true;
+         dev->has_unflushed_work = true;
+      } else if (!src_is_yuv && !dst_is_yuv) {
+         /* RGB -> RGB linear GPU blit. */
+         struct pipe_blit_info info;
+         memset(&info, 0, sizeof(info));
+         info.dst.resource = dst->prsrc;
+         info.dst.level = dst_mip;
+         info.dst.format = util_format_linear(dst->prsrc->format);
+         info.dst.box.x = drect.left;
+         info.dst.box.y = drect.top;
+         info.dst.box.z = (int)dst_slice;
+         info.dst.box.width = drect.right - drect.left;
+         info.dst.box.height = drect.bottom - drect.top;
+         info.dst.box.depth = 1;
+         info.src.resource = src->prsrc;
+         info.src.level = src_mip;
+         info.src.format = util_format_linear(src->prsrc->format);
+         info.src.box.x = srect.left;
+         info.src.box.y = srect.top;
+         info.src.box.z = (int)src_slice;
+         info.src.box.width = srect.right - srect.left;
+         info.src.box.height = srect.bottom - srect.top;
+         info.src.box.depth = 1;
+         info.mask = PIPE_MASK_RGBA;
+         info.filter = PIPE_TEX_FILTER_LINEAR;
+         info.scissor_enable = true;
+         info.scissor.minx = (unsigned)target_rect.left;
+         info.scissor.miny = (unsigned)target_rect.top;
+         info.scissor.maxx = (unsigned)target_rect.right;
+         info.scissor.maxy = (unsigned)target_rect.bottom;
+         dev->pctx->blit(dev->pctx, &info);
+         dev->has_unflushed_work = true;
+      } else if (src_is_yuv && !dst_is_yuv) {
+         /* Planar YUV -> RGB GPU CSC + bilinear scaling pass. */
+         if (!ensure_vp_pipeline_locked(dev)) {
+            aurora_unlock(dev);
+            return E_FAIL;
+         }
+         float u0 = (float)srect.left / (float)src->width;
+         float v0 = (float)srect.top / (float)src->height;
+         float du = (float)(srect.right - srect.left) / (float)src->width;
+         float dv = (float)(srect.bottom - srect.top) / (float)src->height;
+         if (st->mirror_enable && st->flip_h) { u0 += du; du = -du; }
+         if (st->mirror_enable && st->flip_v) { v0 += dv; dv = -dv; }
+
+         float ubo[16];
+         ubo[0] = u0; ubo[1] = v0; ubo[2] = du; ubo[3] = dv;
+         vp_select_yuv_to_rgb_matrix(st, src->height, (float (*)[4])&ubo[4]);
+
+         struct pipe_sampler_view *views[2] = {
+            vp_create_2d_slice_view_locked(dev, src->prsrc, src_mip, src_slice),
+            vp_create_2d_slice_view_locked(dev, src->yuv_uv_prsrc, src_mip, src_slice),
+         };
+         if (views[0] && views[1]) {
+            vp_draw_quad_pass_locked(dev, dst->prsrc, dst_mip, dst_slice,
+                                     &drect, &target_rect,
+                                     dev->vp_yuv_to_rgb_fs_cso, views, 2u,
+                                     ubo, sizeof(ubo));
+         }
+         pipe_sampler_view_reference(&views[0], NULL);
+         pipe_sampler_view_reference(&views[1], NULL);
+      } else {
+         /* RGB -> Planar YUV (BT.709 studio): Y pass then UV pass. */
+         if (!ensure_vp_pipeline_locked(dev)) {
+            aurora_unlock(dev);
+            return E_FAIL;
+         }
+         float u0 = (float)srect.left / (float)src->width;
+         float v0 = (float)srect.top / (float)src->height;
+         float du = (float)(srect.right - srect.left) / (float)src->width;
+         float dv = (float)(srect.bottom - srect.top) / (float)src->height;
+         if (st->mirror_enable && st->flip_h) { u0 += du; du = -du; }
+         if (st->mirror_enable && st->flip_v) { v0 += dv; dv = -dv; }
+
+         struct pipe_sampler_view *views[2] = {
+            vp_create_2d_slice_view_locked(dev, src->prsrc, src_mip, src_slice),
+            NULL,
+         };
+         if (views[0]) {
+            /* Y plane (BT.709 studio 16..235) */
+            float y_ubo[12] = {
+               u0, v0, du, dv,
+               0.182586f, 0.614231f, 0.062007f, 0.062745f,
+               0.0f, 0.0f, 0.0f, 0.0f,
+            };
+            vp_draw_quad_pass_locked(dev, dst->prsrc, dst_mip, dst_slice,
+                                     &drect, &target_rect,
+                                     dev->vp_rgb_to_yuv_fs_cso, views, 1u,
+                                     y_ubo, sizeof(y_ubo));
+
+            /* UV plane (BT.709 studio 16..240) */
+            RECT uv_drect = {
+               drect.left / 2, drect.top / 2,
+               MAX2((drect.right + 1) / 2, drect.left / 2 + 1),
+               MAX2((drect.bottom + 1) / 2, drect.top / 2 + 1),
+            };
+            RECT uv_trect = {
+               target_rect.left / 2, target_rect.top / 2,
+               MAX2((target_rect.right + 1) / 2, target_rect.left / 2 + 1),
+               MAX2((target_rect.bottom + 1) / 2, target_rect.top / 2 + 1),
+            };
+            float uv_ubo[12] = {
+               u0, v0, du, dv,
+               -0.100644f, -0.338572f,  0.439216f, 0.501961f,
+                0.439216f, -0.398942f, -0.040274f, 0.501961f,
+            };
+            vp_draw_quad_pass_locked(dev, dst->yuv_uv_prsrc, dst_mip, dst_slice,
+                                     &uv_drect, &uv_trect,
+                                     dev->vp_rgb_to_yuv_fs_cso, views, 1u,
+                                     uv_ubo, sizeof(uv_ubo));
+            dst->yuv_gpu_dirty = true;
+         }
+         pipe_sampler_view_reference(&views[0], NULL);
+      }
+   }
+
+   aurora_unlock(dev);
+   return S_OK;
+}
+
+static SIZE_T APIENTRY
+video_CalcVpInViewSize(D3D10DDI_HDEVICE d,
+                       const D3D11_1DDIARG_CREATEVIDEOPROCESSORINPUTVIEW *a)
+{
+   (void)d; (void)a;
+   return sizeof(struct aurora_video_processor_input_view);
+}
+
+static HRESULT APIENTRY
+video_CreateVpInView(D3D10DDI_HDEVICE d,
+                     const D3D11_1DDIARG_CREATEVIDEOPROCESSORINPUTVIEW *a,
+                     D3D11_1DDI_HVIDEOPROCESSORINPUTVIEW v,
+                     D3D11_1DDI_HRTVIDEOPROCESSORINPUTVIEW rv)
+{
+   (void)d; (void)rv;
+   if (!a || !v.pDrvPrivate)
+      return E_INVALIDARG;
+   struct aurora_video_processor_input_view *iv =
+      (struct aurora_video_processor_input_view *)v.pDrvPrivate;
+   memset(iv, 0, sizeof(*iv));
+   iv->res = (struct aurora_resource *)a->hDrvResource.pDrvPrivate;
+   iv->mip_slice = a->MipSlice;
+   iv->first_array_slice = a->FirstArraySlice;
+   iv->array_size = a->ArraySize;
+   if (!iv->res || !iv->res->prsrc)
+      return E_INVALIDARG;
+   return S_OK;
+}
+
+static void APIENTRY
+video_DestroyVpInView(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSORINPUTVIEW v)
+{
+   (void)d;
+   if (v.pDrvPrivate)
+      memset(v.pDrvPrivate, 0, sizeof(struct aurora_video_processor_input_view));
+}
+
+static SIZE_T APIENTRY
+video_CalcVpOutViewSize(D3D10DDI_HDEVICE d,
+                        const D3D11_1DDIARG_CREATEVIDEOPROCESSOROUTPUTVIEW *a)
+{
+   (void)d; (void)a;
+   return sizeof(struct aurora_video_processor_output_view);
+}
+
+static HRESULT APIENTRY
+video_CreateVpOutView(D3D10DDI_HDEVICE d,
+                      const D3D11_1DDIARG_CREATEVIDEOPROCESSOROUTPUTVIEW *a,
+                      D3D11_1DDI_HVIDEOPROCESSOROUTPUTVIEW v,
+                      D3D11_1DDI_HRTVIDEOPROCESSOROUTPUTVIEW rv)
+{
+   (void)d; (void)rv;
+   if (!a || !v.pDrvPrivate)
+      return E_INVALIDARG;
+   struct aurora_video_processor_output_view *ov =
+      (struct aurora_video_processor_output_view *)v.pDrvPrivate;
+   memset(ov, 0, sizeof(*ov));
+   ov->res = (struct aurora_resource *)a->hDrvResource.pDrvPrivate;
+   ov->mip_slice = a->MipSlice;
+   ov->first_array_slice = a->FirstArraySlice;
+   ov->array_size = a->ArraySize;
+   if (!ov->res || !ov->res->prsrc)
+      return E_INVALIDARG;
+   return S_OK;
+}
+
+static void APIENTRY
+video_DestroyVpOutView(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOROUTPUTVIEW v)
+{
+   (void)d;
+   if (v.pDrvPrivate)
+      memset(v.pDrvPrivate, 0, sizeof(struct aurora_video_processor_output_view));
+}
 static void APIENTRY video_VpInViewHazard(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSORINPUTVIEW v, D3D10DDI_HRESOURCE r) { (void)d;(void)v;(void)r; }
 static HRESULT APIENTRY video_GetContentProtCaps(D3D10DDI_HDEVICE d, const GUID *c, const GUID *p, D3D11_1DDI_VIDEO_CONTENT_PROTECTION_CAPS *caps) { (void)d;(void)c;(void)p; if (caps) memset(caps, 0, sizeof(*caps)); return S_OK; }
 static HRESULT APIENTRY video_GetCryptoKeyExchType(D3D10DDI_HDEVICE d, const GUID *c, const GUID *p, UINT i, GUID *t) { (void)d;(void)c;(void)p;(void)i;(void)t; return E_NOTIMPL; }
@@ -2636,9 +4101,41 @@ static HRESULT APIENTRY video_GetDataForNewHwKey(D3D10DDI_HDEVICE d, D3D11_1DDI_
 static void APIENTRY video_CheckCryptoStatus(D3D10DDI_HDEVICE d, D3D11_1DDI_HCRYPTOSESSION c, D3DWDDM2_0DDI_CRYPTO_SESSION_STATUS *st) { (void)d;(void)c; if (st) *st = D3DWDDM2_0DDI_CRYPTO_SESSION_STATUS_OK; }
 static HRESULT APIENTRY video_DecoderEnableDownsampling(D3D10DDI_HDEVICE d, D3D11_1DDI_HDECODE dec, D3DDDI_COLOR_SPACE_TYPE ics, const D3D11_1DDI_VIDEO_DECODER_DESC *od, D3DDDI_COLOR_SPACE_TYPE ocs, UINT rfc) { (void)d;(void)dec;(void)ics;(void)od;(void)ocs;(void)rfc; return E_NOTIMPL; }
 static HRESULT APIENTRY video_DecoderUpdateDownsampling(D3D10DDI_HDEVICE d, D3D11_1DDI_HDECODE dec, const D3D11_1DDI_VIDEO_DECODER_DESC *od, D3DDDI_COLOR_SPACE_TYPE ocs) { (void)d;(void)dec;(void)od;(void)ocs; return E_NOTIMPL; }
-static void APIENTRY video_VpSetStreamMirror(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, BOOL e, BOOL fh, BOOL fv) { (void)d;(void)p;(void)s;(void)e;(void)fh;(void)fv; }
-static void APIENTRY video_VpSetOutputCS1(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, D3DDDI_COLOR_SPACE_TYPE cs) { (void)d;(void)p;(void)cs; }
-static void APIENTRY video_VpSetStreamCS1(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT s, D3DDDI_COLOR_SPACE_TYPE cs) { (void)d;(void)p;(void)s;(void)cs; }
+static void APIENTRY
+video_VpSetStreamMirror(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p,
+                        UINT s, BOOL e, BOOL fh, BOOL fv)
+{
+   (void)d;
+   struct aurora_video_processor *vp = (struct aurora_video_processor *)p.pDrvPrivate;
+   if (!vp || s >= AURORA_VP_MAX_STREAMS) return;
+   vp->streams[s].mirror_enable = (e != FALSE);
+   vp->streams[s].flip_h = (fh != FALSE);
+   vp->streams[s].flip_v = (fv != FALSE);
+}
+
+static void APIENTRY
+video_VpSetOutputCS1(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p,
+                     D3DDDI_COLOR_SPACE_TYPE cs)
+{
+   (void)d;
+   struct aurora_video_processor *vp = (struct aurora_video_processor *)p.pDrvPrivate;
+   if (!vp) return;
+   vp->output_cs1_set = true;
+   vp->output_cs1 = cs;
+   vp->output_cs_set = false;
+}
+
+static void APIENTRY
+video_VpSetStreamCS1(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p,
+                     UINT s, D3DDDI_COLOR_SPACE_TYPE cs)
+{
+   (void)d;
+   struct aurora_video_processor *vp = (struct aurora_video_processor *)p.pDrvPrivate;
+   if (!vp || s >= AURORA_VP_MAX_STREAMS) return;
+   vp->streams[s].cs1_set = true;
+   vp->streams[s].cs1 = cs;
+   vp->streams[s].cs_set = false;
+}
 static void APIENTRY video_VpSetOutputShaderUsage(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, BOOL su) { (void)d;(void)p;(void)su; }
 static HRESULT APIENTRY video_VpGetBehaviorHints(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOR p, UINT w, UINT h, DXGI_FORMAT fmt, UINT sc, const D3DWDDM2_0DDI_VIDEO_PROCESSOR_STREAM_BEHAVIOR_HINT *s, UINT *hints) { (void)d;(void)p;(void)w;(void)h;(void)fmt;(void)sc;(void)s; if (hints) *hints = 0; return S_OK; }
 static void APIENTRY video_GetCryptoPrivDataSize(D3D10DDI_HDEVICE d, const GUID *ct, const GUID *dp, const GUID *ke, UINT *in, UINT *out) { (void)d;(void)ct;(void)dp;(void)ke; if (in) *in = 0; if (out) *out = 0; }
@@ -2661,7 +4158,7 @@ video_DecoderSubmitBuffers1(D3D10DDI_HDEVICE hDevice,
          return hr;
    }
    if (dec->pic_size > 0u && dec->slc_size > 0u && dec->bs_size > 0u)
-      return avd_execute_pending_frame(dec);
+      return avd_execute_pending_frame(dev, dec);
    return S_OK;
 }
 
@@ -2671,7 +4168,11 @@ video_CheckProcessorFormatConversion(
    D3DWDDM2_0DDI_CHECK_VIDEO_PROCESSOR_FORMAT_CONVERSION *conv)
 {
    (void)hDevice; (void)hEnum;
-   if (conv) conv->Supported = FALSE;
+   if (conv) {
+      conv->Supported =
+         (vp_format_supported(conv->InputFormat) &&
+          vp_format_supported(conv->OutputFormat)) ? TRUE : FALSE;
+   }
 }
 
 static void APIENTRY

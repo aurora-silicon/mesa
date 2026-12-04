@@ -273,6 +273,12 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
    struct aurora_resource *first =
       (struct aurora_resource *)(uintptr_t)args->pResources[0];
    struct pipe_resource *saved_prsrc = first->prsrc;
+   struct pipe_resource *saved_yuv_uv = first->yuv_uv_prsrc;
+   uint8_t *saved_yuv_cpu = first->yuv_cpu;
+   uint32_t saved_yuv_rp = first->yuv_row_pitch;
+   uint32_t saved_yuv_sp = first->yuv_slice_pitch;
+   bool saved_yuv_mw = first->yuv_mapped_write;
+   bool saved_yuv_dirty = first->yuv_gpu_dirty;
    D3D10DDI_HRTRESOURCE saved_rt = first->hRTResource;
    D3DKMT_HANDLE saved_km_res = first->hKMResource;
    D3DKMT_HANDLE saved_km_alloc = first->hKMAllocation;
@@ -289,6 +295,12 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
       struct aurora_resource *b =
          (struct aurora_resource *)(uintptr_t)args->pResources[i + 1u];
       a->prsrc = b->prsrc;
+      a->yuv_uv_prsrc = b->yuv_uv_prsrc;
+      a->yuv_cpu = b->yuv_cpu;
+      a->yuv_row_pitch = b->yuv_row_pitch;
+      a->yuv_slice_pitch = b->yuv_slice_pitch;
+      a->yuv_mapped_write = b->yuv_mapped_write;
+      a->yuv_gpu_dirty = b->yuv_gpu_dirty;
       a->hRTResource = b->hRTResource;
       a->hKMResource = b->hKMResource;
       a->hKMAllocation = b->hKMAllocation;
@@ -304,6 +316,12 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
    struct aurora_resource *last =
       (struct aurora_resource *)(uintptr_t)args->pResources[args->Resources - 1u];
    last->prsrc = saved_prsrc;
+   last->yuv_uv_prsrc = saved_yuv_uv;
+   last->yuv_cpu = saved_yuv_cpu;
+   last->yuv_row_pitch = saved_yuv_rp;
+   last->yuv_slice_pitch = saved_yuv_sp;
+   last->yuv_mapped_write = saved_yuv_mw;
+   last->yuv_gpu_dirty = saved_yuv_dirty;
    last->hRTResource = saved_rt;
    last->hKMResource = saved_km_res;
    last->hKMAllocation = saved_km_alloc;

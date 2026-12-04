@@ -13,6 +13,10 @@
 extern "C" {
 #endif
 
+/* Internal 16-bit standard_desc format tags for shared planar YUV surfaces. */
+#define AURORA_D3DDDIFMT_NV12 0xF012u
+#define AURORA_D3DDDIFMT_P010 0xF010u
+
 enum pipe_format aurora_dxgi_to_pipe_format(DXGI_FORMAT fmt);
 enum pipe_format aurora_dxgi_to_pipe_format_dsv(DXGI_FORMAT fmt);
 enum pipe_format aurora_dxgi_to_pipe_format_srv(DXGI_FORMAT fmt);
