@@ -2436,13 +2436,20 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * alone. Ray traversal kernels keep their barrier too: the next dispatch
     * must not start while the intersector still runs this one's rays. */
    const bool app_dispatch =
-      !cmd->in_meta && !internal && !s->b.info.uses_ray_traversal &&
+      !cmd->in_meta && !internal &&
       !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
       desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
-   if (app_dispatch && cs->app_dispatch_end &&
-       cs->current == cs->app_dispatch_end &&
-       cs->current == cs->weak_barrier_end) {
+   /* Independent ray-query compute dispatches share physical USC SCS slots
+    * cleanly (each active warp owns a disjoint hardware clique and initializes
+    * its own s3/s6/s10 header before launching traversal), so elide the weak
+    * CDM barrier across adjacent app dispatches including RT -> RT. Explicit
+    * API barriers and ray-tracing pipelines still force a full CDM barrier. */
+   const bool can_elide =
+      app_dispatch && cs->app_dispatch_end &&
+      cs->current == cs->app_dispatch_end &&
+      cs->current == cs->weak_barrier_end;
+   if (can_elide) {
       cs->current = (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
       sink.data = (uint8_t *)cs->current;
       sink.capacity += AGX3_CDM_BARRIER_SIZE;
