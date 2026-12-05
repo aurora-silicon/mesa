@@ -353,20 +353,65 @@ test_full_word_and_overrides(void)
    fixture_fini(&f);
 }
 
-/* Non-AGX2 command streams (G18G/HAL300) and open graphics batches must end
- * the compute stream at pipeline barriers instead of keeping it open. */
+/* Non-M5 HAL300 (G18G) keeps open unsealed compute streams alive across
+ * non-host pipeline barriers without AGX2 narrowing state, while sealed/empty
+ * streams, pending immediate writes, end timestamps, host barriers,
+ * fullcdmbarrier, and open graphics batches still end the compute stream. */
 static void
 test_stream_open_limits(void)
 {
    struct fixture f;
-   VkMemoryBarrier2 mb;
+   VkMemoryBarrier2 mb, mb_broad, mb_host;
    VkDependencyInfo dep = make_ssbo_dep(&mb);
+   VkDependencyInfo dep_broad = make_broad_dep(&mb_broad);
+   mb_host = (VkMemoryBarrier2){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+   };
+   VkDependencyInfo dep_host = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb_host,
+   };
 
-   /* G18G uses HAL300 command streams outside agx_chip_native_or_m5(). */
+   /* G18G open unsealed stream stays open across compute/general barriers. */
    fixture_init(&f, AGX_CHIP_G18G, 18, 0);
    f.cs.stats.cmds = 1;
-   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+   assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
    assert(!f.cmd.state.cs.cdm_barrier_pending);
+   assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_broad));
+   assert(!f.cmd.state.cs.cdm_barrier_pending);
+
+   /* Host access, sealed stream, empty stream, imm_writes, end timestamp,
+    * open graphics batch, and FULLCDMBARRIER still close the G18G stream. */
+   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep_host));
+   f.cs.g18_dispatch_sealed = true;
+   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+   assert(!hk_cdm_visibility_flush_needed(&f.dev, &f.cs, false));
+   f.cs.g18_dispatch_sealed = false;
+
+   f.cs.stats.cmds = 0;
+   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+   f.cs.stats.cmds = 1;
+
+   f.cs.imm_writes.size = sizeof(uint64_t);
+   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+   f.cs.imm_writes.size = 0;
+
+   f.cs.timestamp.end.handle = 1;
+   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+   f.cs.timestamp.end.handle = 0;
+
+   struct hk_cs g18_gfx = {0};
+   f.cmd.current_cs.gfx = &g18_gfx;
+   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+   f.cmd.current_cs.gfx = NULL;
+
+   f.dev.perftest = HK_PERF_FULLCDMBARRIER;
+   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
    fixture_fini(&f);
 
    /* Open graphics batch on AGX2 must also end the compute stream. */

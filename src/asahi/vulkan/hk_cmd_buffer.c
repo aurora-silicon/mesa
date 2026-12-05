@@ -1165,11 +1165,19 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
    struct hk_cs *last = NULL;
 
    list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
-      /* G18G CDM streams never merge: launches would add past the
-       * HK_G18_BATCH_LAUNCHES cap and hk_cs_merge_cdm does not combine
-       * g18_compute_resources, so the merged command would keep only the
-       * first stream's registers, staging and local size. */
-      if (cs->type == HK_CS_CDM && last && last->type == HK_CS_CDM && !g18 &&
+      /* G18G CDM streams merge inline up to HK_G18_BATCH_LAUNCHES while
+       * combining g18_compute_resources in hk_cs_merge_cdm(). G18G has no
+       * grounded CDM stream link, so skip any merge that would need one. */
+      const bool g18_merge_ok =
+         !g18 ||
+         (last && last->stats.cmds <= HK_G18_BATCH_LAUNCHES &&
+          cs->stats.cmds <= HK_G18_BATCH_LAUNCHES - last->stats.cmds &&
+          !last->stream_linked && !cs->stream_linked &&
+          hk_cs_space_fits((uint8_t *)last->end - (uint8_t *)last->current,
+                           (uint8_t *)cs->current - (uint8_t *)cs->start,
+                           AGX_CDM_STREAM_LINK_LENGTH));
+      if (cs->type == HK_CS_CDM && last && last->type == HK_CS_CDM &&
+          g18_merge_ok &&
           !last->g18_dispatch_sealed && !cs->g18_dispatch_sealed &&
           !last->timestamp.end.handle &&
           !(last->timestamp.start.handle && cs->g17p_timestamp_query) &&
@@ -1719,11 +1727,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          return;
       }
 
-      /* On AGX2 outside a render pass, keep an open compute stream alive
-       * across the barrier so the next pure compute SSBO launch can narrow
-       * the previous launch's trailing barrier word in place (hk_cmd_dispatch.c).
-       * Non-AGX2 command streams (such as G18G/HAL300), fullcdmbarrier, and
-       * open graphics batches still end the compute stream as on the base. */
+      /* Outside a render pass, keep an open compute stream alive across the
+       * barrier on AGX2 (so the next pure compute SSBO launch can narrow the
+       * previous launch's trailing barrier word in place) and on non-M5 HAL300
+       * (G18G, where every native launch already ends in a flags=5 strong
+       * flush and batches up to HK_G18_BATCH_LAUNCHES). Sealed streams,
+       * fullcdmbarrier, host-access barriers, and open graphics batches still
+       * end the compute stream. */
       uint8_t src_kinds, dst_kinds;
       hk_sync_dependency_kinds(pDependencyInfo, hk_sync_image_class(cmd),
                                &src_kinds, &dst_kinds);
