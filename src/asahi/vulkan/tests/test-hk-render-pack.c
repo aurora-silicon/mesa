@@ -1587,6 +1587,114 @@ test_vtx_img_bloom(void)
      (pcs->sync.dep_ta[HK_SYNC_VDM].prior & HK_SYNC_XFER));
 }
 
+static void
+test_note_image_unique(void)
+{
+   const struct vk_image *list[HK_RENDER_PACK_TRANSITIONS];
+   uint8_t count = 0;
+   uint8_t undef_alias_mask = 0;
+   bool overflow = false;
+   bool undef_alias_overflow = false;
+   uintptr_t fake[HK_RENDER_PACK_TRANSITIONS + 2];
+   for (unsigned i = 0; i < ARRAY_SIZE(fake); ++i)
+      fake[i] = i + 1;
+
+   /* Repeated subresource barriers on the same images never overflow. */
+   for (unsigned r = 0; r < 8; ++r) {
+      for (unsigned i = 0; i < HK_RENDER_PACK_TRANSITIONS; ++i)
+         hk_render_pack_note_image_unique(
+            list, &count, ARRAY_SIZE(list), &overflow, &undef_alias_mask,
+            &undef_alias_overflow, false, (const struct vk_image *)&fake[i]);
+   }
+   T("note_image_unique: repeated barriers on tracked images deduplicate",
+     count == HK_RENDER_PACK_TRANSITIONS && !overflow && !undef_alias_mask &&
+     !undef_alias_overflow);
+
+   /* A later UNDEFINED ALIAS_BIT barrier on an already-tracked image upgrades
+    * its bit in undef_alias_mask without overflowing. */
+   hk_render_pack_note_image_unique(
+      list, &count, ARRAY_SIZE(list), &overflow, &undef_alias_mask,
+      &undef_alias_overflow, true, (const struct vk_image *)&fake[1]);
+   T("note_image_unique: duplicate undef_alias barrier updates mask without overflow",
+     count == HK_RENDER_PACK_TRANSITIONS && !overflow &&
+     undef_alias_mask == BITFIELD_BIT(1) && !undef_alias_overflow);
+
+   /* A distinct image past capacity sets overflow (and undef_alias_overflow). */
+   hk_render_pack_note_image_unique(
+      list, &count, ARRAY_SIZE(list), &overflow, &undef_alias_mask,
+      &undef_alias_overflow, true,
+      (const struct vk_image *)&fake[HK_RENDER_PACK_TRANSITIONS]);
+   T("note_image_unique: extra distinct image sets overflow",
+     count == HK_RENDER_PACK_TRANSITIONS && overflow && undef_alias_overflow);
+}
+
+static void
+test_stamp_compatibility(void)
+{
+   T("stamps_compatible: empty run accepts any slot",
+     hk_render_pack_stamps_compatible(0, 0) &&
+     hk_render_pack_stamps_compatible(0, 1) &&
+     hk_render_pack_stamps_compatible(0, 2) &&
+     hk_render_pack_stamps_compatible(0, 3));
+   T("stamps_compatible: vtx_end followed by none or frag_end allowed",
+     hk_render_pack_stamps_compatible(1, 0) &&
+     hk_render_pack_stamps_compatible(1, 2));
+   T("stamps_compatible: duplicate vtx_end rejected",
+     !hk_render_pack_stamps_compatible(1, 1) &&
+     !hk_render_pack_stamps_compatible(1, 3));
+   T("stamps_compatible: frag_end followed by none allowed",
+     hk_render_pack_stamps_compatible(2, 0));
+   T("stamps_compatible: frag_end followed by vtx_end or frag_end rejected",
+     !hk_render_pack_stamps_compatible(2, 1) &&
+     !hk_render_pack_stamps_compatible(2, 2) &&
+     !hk_render_pack_stamps_compatible(2, 3));
+   T("stamps_compatible: both slots taken only allows unstamped tail",
+     hk_render_pack_stamps_compatible(3, 0) &&
+     !hk_render_pack_stamps_compatible(3, 1) &&
+     !hk_render_pack_stamps_compatible(3, 2) &&
+     !hk_render_pack_stamps_compatible(3, 3));
+}
+
+static void
+test_tail_cs_alive(void)
+{
+   struct hk_cmd_buffer *c = new_cmd();
+   struct hk_cs *vdm = add_stream(c, false);
+   vdm->sync.heap_slot = 1;
+   T("tail_cs_alive: render at tail of control_streams",
+     hk_render_pack_tail_cs_alive(c, vdm));
+
+   struct hk_cs *post = add_stream(c, true);
+   post->stats.cmds = 1;
+   post->sync.heap_slot = 1;
+   post->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   T("tail_cs_alive: render followed by its own post-graphics heap reset",
+     hk_render_pack_tail_cs_alive(c, vdm));
+
+   post->sync.heap_slot = 2;
+   T("tail_cs_alive: mismatched heap slot rejected",
+     !hk_render_pack_tail_cs_alive(c, vdm));
+   post->sync.heap_slot = 1;
+
+   post->stats.calls = 1;
+   T("tail_cs_alive: API compute post-graphics rejected",
+     !hk_render_pack_tail_cs_alive(c, vdm));
+   post->stats.calls = 0;
+
+   vdm->sync.heap_slot = 0;
+   T("tail_cs_alive: render without heap slot rejected when post follows",
+     !hk_render_pack_tail_cs_alive(c, vdm));
+   vdm->sync.heap_slot = 1;
+
+   add_stream(c, true);
+   T("tail_cs_alive: extra compute stream after post_gfx rejected",
+     !hk_render_pack_tail_cs_alive(c, vdm));
+
+   struct hk_cmd_buffer *empty = new_cmd();
+   T("tail_cs_alive: destroyed empty VDM rejected",
+     !hk_render_pack_tail_cs_alive(empty, vdm));
+}
+
 int
 main(void)
 {
@@ -1594,7 +1702,12 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(views); ++i)
       views[i] = test_alloc(64);
 
-   static const enum agx_chip chips[] = {AGX_CHIP_G17S, AGX_CHIP_G16G};
+   static const enum agx_chip chips[] = {
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S,
+   };
+   test_tail_cs_alive();
+   test_stamp_compatibility();
+   test_note_image_unique();
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       chip = chips[i];
       printf("# %s\n", agx_chip_name(chip));

@@ -501,6 +501,22 @@ hk_render_pack_post_is_heap_reset(const struct hk_cs *post)
           !post->oq_pending_count && !post->oq_stamps.size;
 }
 
+bool
+hk_render_pack_tail_cs_alive(const struct hk_cmd_buffer *cmd,
+                             const struct hk_cs *cs)
+{
+   if (!cs || list_is_empty(&cmd->control_streams))
+      return false;
+   if (list_last_entry(&cmd->control_streams, struct hk_cs, node) == cs)
+      return true;
+   if (!cs->sync.heap_slot)
+      return false;
+   const struct hk_cs *post = NULL;
+   return hk_render_pack_find_vdm(cmd, NULL, &post) == cs &&
+          hk_render_pack_post_is_heap_reset(post) &&
+          post->sync.heap_slot == cs->sync.heap_slot;
+}
+
 const char *
 hk_render_pack_pre_cs_refusal(
    const struct hk_render_pack_run_state *state, const struct hk_cs *bs_pre,
