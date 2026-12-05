@@ -19,15 +19,14 @@ struct gen1_rq_state {
    bool needs_candidates;
 };
 
-/* Return true when `proceed`'s boolean result is either unused or only drives
- * an empty `while (rayQueryProceedEXT(q)) {}` loop with no side effects in the
- * header or body. */
+/* Return true when `proceed`'s boolean result only drives an empty
+ * `while (rayQueryProceedEXT(q)) {}` loop with no side effects in the header
+ * or body. A standalone `rayQueryProceedEXT(q)` with an unused result returns
+ * false because Vulkan allows inspecting committed hit state after a single
+ * step before calling Terminate. */
 static bool
 gen1_is_empty_proceed_loop(nir_intrinsic_instr *proceed)
 {
-   if (nir_def_is_unused(&proceed->def))
-      return true;
-
    nir_block *blk = proceed->instr.block;
    if (!blk || blk->cf_node.parent->type != nir_cf_node_loop)
       return false;
