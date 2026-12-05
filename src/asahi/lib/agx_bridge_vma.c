@@ -40,8 +40,10 @@ struct agx_bridge_arena {
    struct util_vma_heap main_heap;
    struct util_vma_heap usc_heap;
    struct util_vma_heap replay_heap;
+   struct util_vma_heap g17p_vdm_alias_heap;
    enum agx_chip chip;
    bool replay_initialized;
+   bool vdm_alias_initialized;
    struct agx_bridge_bootstrap_core bootstrap;
    SRWLOCK lock; /* guards heaps and fixed-alias transactions */
    CONDITION_VARIABLE bootstrap_changed;
@@ -313,6 +315,19 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
             &a->main_heap, &a->replay_heap, part_main_size);
          layout_ok = a->replay_initialized;
       }
+      if (layout_ok && agx_chip_native_agx3(dev->chip)) {
+         a->vdm_alias_initialized =
+            agx_g17p_vdm_alias_heap_init(&a->g17p_vdm_alias_heap);
+         if (a->vdm_alias_initialized && dev->chip == AGX_CHIP_G15G &&
+             !util_vma_heap_alloc_addr(&a->g17p_vdm_alias_heap,
+                                       AGX_G17P_VDM_ALIAS_BASE,
+                                       AGX_G17P_VDM_ALIAS_RESERVED_START -
+                                          AGX_G17P_VDM_ALIAS_BASE)) {
+            util_vma_heap_finish(&a->g17p_vdm_alias_heap);
+            a->vdm_alias_initialized = false;
+         }
+         layout_ok = a->vdm_alias_initialized;
+      }
       /* Stage-helper page is an invariant fixed alias, not a dynamic claim.
        * Reserve it once in the shared USC heap; per-device bootstrap ownership
        * controls its backing and handover. */
@@ -321,6 +336,8 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
          layout_ok = util_vma_heap_alloc_addr(&a->usc_heap, usc_start,
                                                AIL_PAGESIZE + dev->guard_size);
       if (!layout_ok) {
+         if (a->vdm_alias_initialized)
+            util_vma_heap_finish(&a->g17p_vdm_alias_heap);
          if (a->replay_initialized) util_vma_heap_finish(&a->replay_heap);
          util_vma_heap_finish(&a->usc_heap);
          util_vma_heap_finish(&a->main_heap);
@@ -392,6 +409,8 @@ agx_bridge_vma_unregister(struct agx_device *dev)
                ReleaseSRWLockExclusive(&g_lock);
                return;
             }
+            if (g_arena[ai].vdm_alias_initialized)
+               util_vma_heap_finish(&g_arena[ai].g17p_vdm_alias_heap);
             if (g_arena[ai].replay_initialized)
                util_vma_heap_finish(&g_arena[ai].replay_heap);
             util_vma_heap_finish(&g_arena[ai].main_heap);
@@ -530,6 +549,40 @@ agx_bridge_vma_free(struct agx_device *dev, uint64_t addr, uint64_t size_B,
 
    AcquireSRWLockExclusive(&a->lock);
    util_vma_heap_free(heap, addr, size_B);
+   ReleaseSRWLockExclusive(&a->lock);
+}
+
+uint64_t
+agx_bridge_vma_alloc_vdm_alias(struct agx_device *dev, uint64_t size_B,
+                               uint64_t align_B)
+{
+   struct agx_bridge_arena *a = arena_of(dev);
+   if (a == NULL || !a->vdm_alias_initialized || size_B == 0)
+      return 0;
+
+   uint64_t addr = 0;
+   AcquireSRWLockExclusive(&a->lock);
+   if (InterlockedCompareExchange(&a->poisoned, 0, 0) == 0)
+      addr = util_vma_heap_alloc(&a->g17p_vdm_alias_heap, size_B, align_B);
+   ReleaseSRWLockExclusive(&a->lock);
+   if (addr == 0)
+      agx_bridge_valog(
+         "VMA VDM_ALIAS alloc FAIL size=0x%llx align=0x%llx vm=0x%016llx",
+         (unsigned long long)size_B, (unsigned long long)align_B,
+         (unsigned long long)a->vm_key);
+   return addr;
+}
+
+void
+agx_bridge_vma_free_vdm_alias(struct agx_device *dev, uint64_t addr,
+                              uint64_t size_B)
+{
+   struct agx_bridge_arena *a = arena_of(dev);
+   if (a == NULL || !a->vdm_alias_initialized || addr == 0 || size_B == 0)
+      return;
+
+   AcquireSRWLockExclusive(&a->lock);
+   util_vma_heap_free(&a->g17p_vdm_alias_heap, addr, size_B);
    ReleaseSRWLockExclusive(&a->lock);
 }
 

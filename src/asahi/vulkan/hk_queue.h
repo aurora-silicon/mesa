@@ -66,10 +66,10 @@ struct hk_queue {
    struct agx_bo *g17p_sstt_flush_bo;
 
 #ifdef _WIN32
-   /* Per-queue persistently mapped ring BO for packed M5 compute streams on
-    * Windows, retired against queue->drm.syncobj timeline points without
+   /* Per-queue persistently mapped ring BO for packed M5/G15 compute streams
+    * on Windows, retired against queue->drm.syncobj timeline points without
     * per-submit BO churn or extra binary syncobjs. */
-#define HK_WIN32_PACK_RING_SIZE  (2u * 1024u * 1024u)
+#define HK_WIN32_PACK_RING_SIZE  (4u * 1024u * 1024u)
 #define HK_WIN32_PACK_RING_SLOTS 64u
    struct {
       struct agx_bo *bo;
@@ -85,6 +85,26 @@ struct hk_queue {
          uint64_t point;
       } slots[HK_WIN32_PACK_RING_SLOTS];
    } pack_ring;
+
+   struct {
+      uint64_t submits;
+      uint64_t submits_n1;
+      uint64_t submits_n2plus;
+      uint64_t in_cbs;
+      uint64_t eff_cbs;
+      uint64_t pack_runs;
+      uint64_t pack_members;
+      uint64_t pack_eligible;
+      uint64_t pack_ring_hits;
+      uint64_t kmd_cdm_cmds;
+      uint64_t dispatches;
+      uint64_t submit_ns;
+      uint64_t wait_idle_calls;
+      uint64_t wait_idle_ns;
+      uint64_t check_status_ns;
+      uint64_t pack_weak_runs;
+      uint64_t pack_wide_runs;
+   } gb7_prof;
 #endif
 
    /* Kinds of streams this queue has ever run, see hk_sync.h. */

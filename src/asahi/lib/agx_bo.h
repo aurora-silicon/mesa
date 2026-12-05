@@ -213,6 +213,8 @@ int agx_bo_export(struct agx_device *dev, struct agx_bo *bo);
 bool agx_bo_make_shared(struct agx_device *dev, struct agx_bo *bo);
 
 void agx_bo_free(struct agx_device *dev, struct agx_bo *bo);
+uint64_t agx_vdm_alias_alloc(struct agx_device *dev, uint64_t size_B);
+void agx_vdm_alias_free(struct agx_device *dev, uint64_t addr, uint64_t size_B);
 uint64_t agx_bo_get_g17p_vdm_alias(struct agx_device *dev, struct agx_bo *bo);
 struct agx_bo *agx_bo_cache_fetch(struct agx_device *dev, size_t size,
                                   size_t align, uint32_t flags,

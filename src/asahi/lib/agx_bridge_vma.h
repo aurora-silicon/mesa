@@ -102,6 +102,14 @@ uint64_t agx_bridge_vma_alloc(struct agx_device *dev, uint64_t size_B,
 void agx_bridge_vma_free(struct agx_device *dev, uint64_t addr, uint64_t size_B,
                          unsigned flags);
 
+/* Allocate/release compact VDM alias VA from the shared process-root alias
+ * heap on native AGX3 chips (G15/G16/G17P), keeping multi-device processes
+ * disjoint in the shared WDDM TTBR0. */
+uint64_t agx_bridge_vma_alloc_vdm_alias(struct agx_device *dev, uint64_t size_B,
+                                        uint64_t align_B);
+void agx_bridge_vma_free_vdm_alias(struct agx_device *dev, uint64_t addr,
+                                   uint64_t size_B);
+
 struct agx_bo;
 
 /* Serialize and identify a zero/scratch/printf absolute bind. For a bridge

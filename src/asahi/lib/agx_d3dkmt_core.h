@@ -589,7 +589,7 @@ bool agx_d3dkmt_read_set_names_bo(bool primary_write_contract, bool cpu_mapped,
  * in `outside`, so the caller can say which binds will fail. The data and
  * USC windows must be reservable, or the plan fails.
  * ------------------------------------------------------------------------- */
-#define AGX_D3DKMT_MAX_VM_RESERVATIONS 3u
+#define AGX_D3DKMT_MAX_VM_RESERVATIONS 6u
 
 struct agx_d3dkmt_vm_plan {
    struct agx_d3dkmt_va_range ranges[AGX_D3DKMT_MAX_VM_RESERVATIONS];
@@ -603,6 +603,11 @@ int agx_d3dkmt_plan_m5_vm(const struct agxw_va_layout *layout,
                           uint64_t vm_kernel_min_size, uint64_t shader_base,
                           uint64_t kernel_start, uint64_t kernel_end,
                           struct agx_d3dkmt_vm_plan *plan);
+int agx_d3dkmt_plan_g15c_vm(const struct agxw_va_layout *layout,
+                            uint64_t vm_start, uint64_t vm_end,
+                            uint64_t shader_base, uint64_t kernel_start,
+                            uint64_t kernel_end,
+                            struct agx_d3dkmt_vm_plan *plan);
 
 /* -------------------------------------------------------------------------
  * Imported allocation geometry.

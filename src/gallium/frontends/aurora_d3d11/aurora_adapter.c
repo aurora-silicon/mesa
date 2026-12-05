@@ -23,7 +23,8 @@ _Static_assert(sizeof(struct aurora_gpu_bridge_v4) == 64,
  * Driver-Key Admission Gate & Diagnostics Log
  * Mirrors core/agxw_agreement.h section 5 (Enum\ACPI\AURA8171\0 -> Class key).
  * ========================================================================= */
-#define AURORA_DEVICE_KEY L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0"
+#define AURORA_DEVICE_KEY_J813 L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0"
+#define AURORA_DEVICE_KEY_J516C L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA6031\\0"
 #define AURORA_CLASS_ROOT L"SYSTEM\\CurrentControlSet\\Control\\Class\\"
 
 static INIT_ONCE g_gate_once = INIT_ONCE_STATIC_INIT;
@@ -57,7 +58,9 @@ gate_init_once(PINIT_ONCE once, PVOID param, PVOID *ctx)
    DWORD sz = sizeof(drv);
    HKEY key = NULL;
 
-   if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, AURORA_DEVICE_KEY, 0,
+   if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, AURORA_DEVICE_KEY_J813, 0,
+                     KEY_QUERY_VALUE, &key) != ERROR_SUCCESS &&
+       RegOpenKeyExW(HKEY_LOCAL_MACHINE, AURORA_DEVICE_KEY_J516C, 0,
                      KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
       return TRUE;
    LONG st = RegGetValueW(key, NULL, L"Driver", RRF_RT_REG_SZ, NULL, drv, &sz);
@@ -310,7 +313,7 @@ aurora_ensure_present_context(struct aurora_device *dev)
       priv.flags = AURORA_AGXW_CONTEXT_FLAG_VA_INTERLOCK;
       priv.usc_exec_base =
          (dev->adapter && dev->adapter->identity_valid &&
-          dev->adapter->identity.gpu_generation == 17u)
+          dev->adapter->identity.gpu_generation >= 15u)
             ? AURORA_AGXW_J813_USC_EXEC_BASE
             : AURORA_AGXW_VM_USER_START;
 

@@ -41,7 +41,7 @@ util_has_cache_ops(void)
    /* TODO: Port to MSVC if and when we have Windows hardware drivers that
     * need cache flushing ops.
     */
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) || (defined(_WIN32) && DETECT_ARCH_AARCH64)
    return false;
 #endif
 

@@ -51,6 +51,15 @@ hk_pack_boundary(const struct hk_device *dev)
 #endif
    }
 
+#ifdef _WIN32
+   /* On Windows, AppleAgxWddm runs G15C compute streams with no 48-byte cap
+    * and flushes caches at firmware COMPUTE_FINALIZE; between packed members,
+    * hk_cdm_visibility_flush() upgrades the tail to G15's wide visibility
+    * barrier (0x600215fe). */
+   if (agx_chip_native_g15(chip))
+      return HK_PACK_BOUNDARY_STRONG_FLUSH;
+#endif
+
    if (agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_HAL200 &&
        !hk_cdm_memory_scope_form(dev) && !hk_cdm_caches_pending(dev))
       return HK_PACK_BOUNDARY_STRONG_FLUSH;

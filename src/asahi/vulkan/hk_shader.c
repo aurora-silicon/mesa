@@ -5365,9 +5365,11 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
    /* Measure while root markers are still explicit. Uniform lowering loads
     * the root pointer and set bases separately, so retain that prefix too.
     * Round up for native uniform/global load granularity. */
-   if (dev->dev.chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->dev.chip))
+   if (dev->dev.chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->dev.chip) ||
+       agx_chip_native_g15(dev->dev.chip))
       shader->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
-   if ((dev->dev.chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->dev.chip)) &&
+   if ((dev->dev.chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->dev.chip) ||
+        agx_chip_native_g15(dev->dev.chip)) &&
        sw_stage == MESA_SHADER_COMPUTE) {
       unsigned bytes = hk_nir_root_size(
          nir, sizeof(struct hk_root_descriptor_table));
@@ -8575,7 +8577,8 @@ hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
    struct hk_shader_info info;
    blob_copy_bytes(blob, &info, sizeof(info));
    const uint32_t root_descriptor_size =
-      (dev->dev.chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->dev.chip))
+      (dev->dev.chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->dev.chip) ||
+       agx_chip_native_g15(dev->dev.chip))
          ? blob_read_uint32(blob)
          : 0;
    uint8_t mesh_primitive_comps[64] = {0};
@@ -9195,7 +9198,8 @@ hk_shader_serialize(struct vk_device *vk_dev, const struct hk_shader *shader,
 {
    struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
    blob_write_bytes(blob, &shader->info, sizeof(shader->info));
-   if (dev->dev.chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->dev.chip))
+   if (dev->dev.chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->dev.chip) ||
+       agx_chip_native_g15(dev->dev.chip))
       blob_write_uint32(blob, shader->root_descriptor_size);
    if (dev->dev.chip == AGX_CHIP_G17P &&
        shader->info.stage == MESA_SHADER_MESH)

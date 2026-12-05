@@ -50,6 +50,7 @@
 
 #include "agx_device_d3dkmt.h"
 #include "agx_d3dkmt_priv.h"
+#include "agxw_bridge_core.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -456,9 +457,13 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
       goto out;
    }
 
-   /* Spin briefly (up to 50 us) on both finite and infinite waits to catch
-    * fast microsecond kicks with zero syscall overhead without burning a full
-    * CPU core on multi-millisecond WinUI 3 / DWM render waits. */
+   /* Spin briefly on both finite and infinite waits to catch fast microsecond
+    * kicks and packed compute roundtrips with zero syscall overhead:
+    * - Runtime-bridge devices (AuroraD3D11 / WinUI 3 / DWM) cap at 50 us to
+    *   avoid burning a CPU core on multi-millisecond render waits.
+    * - Standalone Vulkan on G15C spins up to 2500 us for compute kicks, packed
+    *   compute batches, and vkQueueWaitIdle roundtrips; other standalone
+    *   devices (M5/G17) spin up to 500 us. */
    ULONGLONG start_ms = (ms != AGX_D3DKMT_INFINITE) ? GetTickCount64() : 0;
    static LONGLONG cached_qpc_freq = 0;
    LONGLONG freq = cached_qpc_freq;
@@ -472,7 +477,13 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
    if (freq > 0) {
       LARGE_INTEGER spin_start = {0};
       QueryPerformanceCounter(&spin_start);
-      LONGLONG spin_budget = (freq * 50ll) / 1000000ll;
+      LONGLONG spin_us = 50ll;
+      if (!agxw_bridge_is_sentinel(ws->device)) {
+         spin_us = (ws->dev != NULL && agx_chip_native_g15(ws->dev->chip))
+                      ? 2500ll
+                      : 500ll;
+      }
+      LONGLONG spin_budget = (freq * spin_us) / 1000000ll;
       for (;;) {
          state = agx_d3dkmt_cpu_wait_probe(current, values, num_handles,
                                            wait_any, first_signaled);
@@ -505,7 +516,7 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
       /* Avoid passing a temporary hAsyncEvent to WaitForSynchronizationObjectFromCpu
        * for finite waits: dxgkrnl has no cancel API on timeout, so closing a
        * timed-out event handle would race with a late kernel signal. Poll the
-       * monitored-fence CPU pointer after the 500 us QPC spin-wait instead. */
+       * monitored-fence CPU pointer after the QPC spin-wait instead. */
       ret = agx_d3dkmt_poll_cpu_fences(current, values, num_handles, wait_any,
                                        rem_ms, first_signaled);
       goto out;
