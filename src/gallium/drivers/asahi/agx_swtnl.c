@@ -1743,7 +1743,8 @@ agx_swtnl_applies(struct agx_context *ctx)
       ctx->stage[MESA_SHADER_VERTEX].shader;
    const bool vs_layer =
       vs && vs->info.writes_layer &&
-      util_framebuffer_get_num_layers(&ctx->framebuffer) > 1;
+      (util_framebuffer_get_num_layers(&ctx->framebuffer) > 1 ||
+       (ctx->streamout.num_targets && vs->has_xfb_info));
    if (!ctx->stage[MESA_SHADER_GEOMETRY].shader &&
        !ctx->stage[MESA_SHADER_TESS_EVAL].shader && !vs_layer)
       return false;
