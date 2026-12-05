@@ -3272,3 +3272,39 @@ TEST(AGX3UniformALU, AGX3BMultiBlockTexturePublicationFusion)
    EXPECT_TRUE(agx_is_null(pub->src[1]));
    ralloc_free(mem);
 }
+
+TEST(AGX3UniformALU, AGX3BPromoteLateFloatConstants)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G16G;
+   key.promote_constants = true;
+   agx_builder *b = agx_test_builder(mem);
+   agx_context *ctx = b->shader;
+   ctx->key = &key;
+   ctx->out = rzalloc(mem, struct agx_shader_info);
+   ctx->out->push_count = 16;
+   ctx->stage = MESA_SHADER_FRAGMENT;
+
+   agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index k_mul = agx_mov_imm(b, 32, fui(0.5f));
+   agx_instr *msat = agx_fmul_to(b, agx_temp(ctx, AGX_SIZE_32), x, k_mul);
+   msat->saturate = true;
+   agx_index k_add = agx_mov_imm(b, 32, fui(0.25f));
+   agx_instr *fsat = agx_ffma_to(b, agx_temp(ctx, AGX_SIZE_32), msat->dest[0],
+                                 y, k_add);
+   fsat->saturate = true;
+   agx_unit_test(b, fsat->dest[0]);
+
+   agx_opt_promote_m5_float_constants(ctx);
+   EXPECT_EQ(msat->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(msat->src[1].value & 1u, 0u);
+   EXPECT_LT(msat->src[1].value, (unsigned)AGX3_FRAGMENT_UNIFORM_END);
+   EXPECT_EQ(fsat->src[2].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(fsat->src[2].value & 1u, 0u);
+   EXPECT_LT(fsat->src[2].value, (unsigned)AGX3_FRAGMENT_UNIFORM_END);
+   EXPECT_EQ(ctx->out->rodata.size_16, 4u);
+   ralloc_free(mem);
+}

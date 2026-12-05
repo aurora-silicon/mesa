@@ -534,15 +534,18 @@ constant_use_accepts_uniform_effective(agx_context *ctx, const agx_instr *I,
                                        block_in_loop);
 }
 
-/* The late M5 round promotes only float constants that M5 constant
+/* The late AGX3 round promotes only float constants that AGX3 constant
  * materialization left in GPRs for native uniform-operand forms. */
 static bool
 late_m5_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
                   unsigned uniform, enum agx_size size)
 {
-   return (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
-           I->op == AGX_OPCODE_FFMA) &&
-          agx3_m5_float_accepts_uniform(ctx, I, s, uniform, size);
+   if (I->op != AGX_OPCODE_FADD && I->op != AGX_OPCODE_FMUL &&
+       I->op != AGX_OPCODE_FFMA)
+      return false;
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B)
+      return agx3b_late_float_accepts_uniform(ctx, I, s, uniform, size);
+   return agx3_m5_float_accepts_uniform(ctx, I, s, uniform, size);
 }
 
 static void
@@ -562,11 +565,17 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
     * (FFMA, FADD, FMUL, FCMPSEL) refuse an odd index. Probing the raw count
     * after a preamble that ends on a 16-bit export refused every such use.
     */
+   const unsigned max_probe_uniform =
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+            ctx->stage == MESA_SHADER_FRAGMENT
+         ? AGX3_FRAGMENT_UNIFORM_END
+         : 512;
    unsigned probe_uniform =
       ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2
          ? ALIGN_POT(ctx->out->push_count, 2)
          : ctx->out->push_count;
-   if (late_m5_float && probe_uniform >= 512 && ctx->out->rodata.size_16 >= 2)
+   if (late_m5_float && probe_uniform >= max_probe_uniform &&
+       ctx->out->rodata.size_16 >= 2)
       probe_uniform = ctx->out->rodata.base_uniform;
    const unsigned pair_probe =
       late_m5_float && ctx->out->rodata.size_16 >= 2 && probe_uniform > 508
@@ -1164,7 +1173,7 @@ agx_opt_promote_m5_float_constants(agx_context *ctx)
 {
    const struct agx_rodata *rodata = &ctx->out->rodata;
    if (ctx->is_preamble ||
-       ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       !agx_isa_is_agx3(ctx->key->dev.encoding) ||
        (ctx->key->g17p_rodata_hint && ctx->key->g17p_rodata_hint_size_16) ||
        (rodata->size_16 &&
         ctx->out->push_count != rodata->base_uniform + rodata->size_16))

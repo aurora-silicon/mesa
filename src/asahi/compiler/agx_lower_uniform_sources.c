@@ -693,6 +693,63 @@ agx3_m5_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
    return m5_native_float_uniform(ctx, &candidate);
 }
 
+bool
+agx3b_late_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
+                                 unsigned s, unsigned uniform,
+                                 enum agx_size size)
+{
+   const unsigned max_u =
+      ctx->stage == MESA_SHADER_FRAGMENT ? AGX3_FRAGMENT_UNIFORM_END : 512;
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B || ctx->is_preamble ||
+       I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_32 ||
+       agx_channels(I->dest[0]) != 1 || size != AGX_SIZE_32 ||
+       (uniform & 1) || uniform >= max_u ||
+       (I->op != AGX_OPCODE_FADD && I->op != AGX_OPCODE_FMUL &&
+        I->op != AGX_OPCODE_FFMA))
+      return false;
+   const bool fma = I->op == AGX_OPCODE_FFMA;
+   if (I->nr_srcs != (fma ? 3 : 2) || s >= I->nr_srcs)
+      return false;
+   if (I->src[s].abs || (I->src[s].neg && !(fma && s == 2)))
+      return false;
+
+   agx_instr candidate = *I;
+   agx_index sources[3];
+   memcpy(sources, I->src, I->nr_srcs * sizeof(*sources));
+   candidate.src = sources;
+   sources[s] = agx_replace_index(sources[s], agx_uniform(uniform, size));
+
+   struct agx3_uniform_float_src src[3] = {0};
+   bool has_gpr = false;
+   for (unsigned i = 0; i < candidate.nr_srcs; ++i) {
+      const agx_index v = candidate.src[i];
+      const bool is_uni = v.type == AGX_INDEX_UNIFORM;
+      if (v.memory || agx_channels(v) != 1 ||
+          (v.type == AGX_INDEX_IMMEDIATE ? v.value > 255
+           : v.type != AGX_INDEX_NORMAL && !is_uni) ||
+          (v.type != AGX_INDEX_IMMEDIATE && v.size != AGX_SIZE_32))
+         return false;
+      has_gpr |= v.type == AGX_INDEX_NORMAL;
+      src[i] = (struct agx3_uniform_float_src){
+         .kind = is_uni ? AGX3_FLOAT_UNIFORM
+                 : v.type == AGX_INDEX_IMMEDIATE ? AGX3_FLOAT_IMMEDIATE
+                                                 : AGX3_FLOAT_REGISTER,
+         .value = v.type == AGX_INDEX_NORMAL ? 0 : v.value,
+         .abs = v.abs,
+         .neg = v.neg,
+      };
+   }
+   if (!has_gpr)
+      return false;
+
+   uint8_t out[16], length;
+   return agx3_uniform_float_encode(
+      AGX_ISA_ENCODING_AGX3B,
+      fma ? AGX3_UNIFORM_FMA
+          : I->op == AGX_OPCODE_FMUL ? AGX3_UNIFORM_FMUL : AGX3_UNIFORM_FADD,
+      0, src, I->saturate, false, 0, out, &length);
+}
+
 /*
  * M5 adds a uniform to a register with the uniform optionally negated, not
  * the register: u - r has no native form and would copy u into a GPR. When
