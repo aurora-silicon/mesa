@@ -331,10 +331,10 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
    cmd->vk.pipeline_shader_stages = save->pipeline_shader_stages;
 }
 
-static void
-hk_meta_reserve_compute_attachments(struct hk_cmd_buffer *cmd,
-                                    const struct drm_asahi_attachment *spans,
-                                    uint32_t count)
+void
+hk_cmd_reserve_compute_attachments(struct hk_cmd_buffer *cmd,
+                                   const struct drm_asahi_attachment *spans,
+                                   uint32_t count)
 {
    struct hk_cs *cs = cmd->current_cs.cs;
    if (!cs || !cs->compute_attachments.count || !count || cmd->sync.pin_cs ||
@@ -367,14 +367,18 @@ hk_meta_reserve_compute_attachments(struct hk_cmd_buffer *cmd,
 }
 
 static inline void
+hk_meta_reserve_compute_attachments(struct hk_cmd_buffer *cmd,
+                                    const struct drm_asahi_attachment *spans,
+                                    uint32_t count)
+{
+   hk_cmd_reserve_compute_attachments(cmd, spans, count);
+}
+
+static inline void
 hk_meta_reserve_compute_attachment(struct hk_cmd_buffer *cmd,
                                    uint64_t pointer, uint64_t size)
 {
-   const struct drm_asahi_attachment span = {
-      .pointer = pointer,
-      .size = size,
-   };
-   hk_meta_reserve_compute_attachments(cmd, &span, 1);
+   hk_cmd_reserve_compute_attachment(cmd, pointer, size);
 }
 
 static inline void

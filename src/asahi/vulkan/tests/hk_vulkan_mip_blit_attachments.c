@@ -658,6 +658,124 @@ test_multi_blit_attachment_limit(const char *log_path,
       verify_split_submit(ninth_names[p], log_path, expected, n);
    }
 
+   /* Subtest C: query-result copy + 7 disjoint two-image blits + 1 fill fill
+    * all 16 attachment entries, followed by a second query-result copy without
+    * WAIT (17th range). Must split before the second query copy so neither
+    * query destination is dropped. */
+   {
+      const VkQueryPoolCreateInfo qpci = {
+         .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+         .queryType = VK_QUERY_TYPE_TIMESTAMP,
+         .queryCount = 2,
+      };
+      VkQueryPool qpool;
+      CHECK(vkCreateQueryPool(dev, &qpci, NULL, &qpool));
+
+      const VkDeviceSize qbuf_size = 4096;
+      VkDeviceMemory qmem_a, qmem_b;
+      uint64_t qva_a = 0, qva_b = 0;
+      VkBuffer qbuf_a = buffer_create_bda(
+         qbuf_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &qmem_a, &qva_a);
+      VkBuffer qbuf_b = buffer_create_bda(
+         qbuf_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &qmem_b, &qva_b);
+      const struct att_range qrange_a = {.ptr = qva_a, .size = 8};
+      const struct att_range qrange_b = {.ptr = qva_b, .size = 8};
+
+      /* Reset the pool in a separate submit so the tested CB starts empty. */
+      VkCommandBuffer reset_cmd;
+      CHECK(vkAllocateCommandBuffers(dev, &cai, &reset_cmd));
+      CHECK(vkBeginCommandBuffer(reset_cmd, &bi));
+      vkCmdResetQueryPool(reset_cmd, qpool, 0, 2);
+      CHECK(vkEndCommandBuffer(reset_cmd));
+      const VkSubmitInfo rsi = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1,
+         .pCommandBuffers = &reset_cmd,
+      };
+      CHECK(vkQueueSubmit(queue, 1, &rsi, VK_NULL_HANDLE));
+      CHECK(vkQueueWaitIdle(queue));
+      vkFreeCommandBuffers(dev, pool, 1, &reset_cmd);
+
+      truncate_log(log_path);
+      VkCommandBuffer cmd;
+      CHECK(vkAllocateCommandBuffers(dev, &cai, &cmd));
+      CHECK(vkBeginCommandBuffer(cmd, &bi));
+      vkCmdCopyQueryPoolResults(cmd, qpool, 0, 1, qbuf_a, 0, 8,
+                                VK_QUERY_RESULT_64_BIT);
+      for (unsigned i = 0; i < 7; ++i)
+         record_blit_pair(cmd, &pairs[i]);
+      vkCmdFillBuffer(cmd, fill_buf, 0, fill_size, 0x12345678u);
+      vkCmdCopyQueryPoolResults(cmd, qpool, 1, 1, qbuf_b, 0, 8,
+                                VK_QUERY_RESULT_64_BIT);
+      CHECK(vkEndCommandBuffer(cmd));
+
+      const VkSubmitInfo si = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1,
+         .pCommandBuffers = &cmd,
+      };
+      CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+      CHECK(vkQueueWaitIdle(queue));
+      vkFreeCommandBuffers(dev, pool, 1, &cmd);
+
+      struct att_range expected[17];
+      unsigned n = 0;
+      expected[n++] = qrange_a;
+      for (unsigned i = 0; i < 7; ++i) {
+         expected[n++] = pairs[i].ranges[0];
+         expected[n++] = pairs[i].ranges[1];
+      }
+      expected[n++] = fill_range;
+      expected[n++] = qrange_b;
+      verify_split_submit("multi-blit-query-copy-overflow-17", log_path,
+                          expected, n);
+
+      vkDestroyBuffer(dev, qbuf_a, NULL);
+      vkDestroyBuffer(dev, qbuf_b, NULL);
+      vkFreeMemory(dev, qmem_a, NULL);
+      vkFreeMemory(dev, qmem_b, NULL);
+      vkDestroyQueryPool(dev, qpool, NULL);
+   }
+
+   /* Subtest D: 8 disjoint two-image blits fill all 16 attachment entries,
+    * followed directly by a disjoint vkCmdCopyImage (entries 17-18). */
+   {
+      truncate_log(log_path);
+      VkCommandBuffer cmd;
+      CHECK(vkAllocateCommandBuffers(dev, &cai, &cmd));
+      CHECK(vkBeginCommandBuffer(cmd, &bi));
+      for (unsigned i = 0; i < 8; ++i)
+         record_blit_pair(cmd, &pairs[i]);
+      const VkImageCopy copy = {
+         .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .extent = {256, 256, 1},
+      };
+      vkCmdCopyImage(cmd, copy_src, VK_IMAGE_LAYOUT_GENERAL, copy_dst,
+                     VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+      CHECK(vkEndCommandBuffer(cmd));
+
+      const VkSubmitInfo si = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1,
+         .pCommandBuffers = &cmd,
+      };
+      CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+      CHECK(vkQueueWaitIdle(queue));
+      vkFreeCommandBuffers(dev, pool, 1, &cmd);
+
+      struct att_range expected[18];
+      unsigned n = 0;
+      for (unsigned i = 0; i < 8; ++i) {
+         expected[n++] = pairs[i].ranges[0];
+         expected[n++] = pairs[i].ranges[1];
+      }
+      expected[n++] = copy_ranges[0];
+      expected[n++] = copy_ranges[1];
+      verify_split_submit("multi-blit-8-plus-trailing-copy-image", log_path,
+                          expected, n);
+   }
+
    vkDestroyBuffer(dev, fill_buf, NULL);
    vkFreeMemory(dev, fill_mem, NULL);
    vkDestroyImage(dev, copy_src, NULL);

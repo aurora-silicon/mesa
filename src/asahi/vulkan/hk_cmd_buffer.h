@@ -4304,6 +4304,21 @@ hk_compute_attachment_limit(const struct hk_device *dev)
                HK_DRM_MAX_FRAGMENT_ATTACHMENTS);
 }
 
+void hk_cmd_reserve_compute_attachments(struct hk_cmd_buffer *cmd,
+                                        const struct drm_asahi_attachment *spans,
+                                        uint32_t count);
+
+static inline void
+hk_cmd_reserve_compute_attachment(struct hk_cmd_buffer *cmd,
+                                  uint64_t pointer, uint64_t size)
+{
+   const struct drm_asahi_attachment span = {
+      .pointer = pointer,
+      .size = size,
+   };
+   hk_cmd_reserve_compute_attachments(cmd, &span, 1);
+}
+
 static void
 hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd)
 {
