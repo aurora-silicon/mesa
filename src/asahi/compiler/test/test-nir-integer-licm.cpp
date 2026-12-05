@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <gtest/gtest.h>
 #include "compiler/nir/nir_builder.h"
 extern "C" {
+#include "asahi/isa/disasm.h"
 #include "agx_compiler.h"
 #include "agx_nir.h"
 }
@@ -355,6 +359,179 @@ TEST(AGX2PureNirOpts, Unrolls64IterAndRuntimeCountedLoops)
          ralloc_free(post_opt);
          free(part.binary);
          ralloc_free(s);
+      }
+   }
+}
+
+static unsigned
+count_substring(const char *haystack, const char *needle)
+{
+   unsigned count = 0;
+   size_t nlen = strlen(needle);
+   for (const char *p = haystack; (p = strstr(p, needle)) != nullptr; p += nlen)
+      count++;
+   return count;
+}
+
+static char *
+disassemble_agx2_main(const agx_shader_part *part)
+{
+   char *disasm = nullptr;
+   size_t disasm_len = 0;
+   FILE *fp = open_memstream(&disasm, &disasm_len);
+   if (!fp)
+      return nullptr;
+   bool err = agx2_disassemble(
+      static_cast<uint8_t *>(part->binary) + part->info.main_offset,
+      part->info.main_size, fp);
+   fclose(fp);
+   EXPECT_FALSE(err);
+   return disasm;
+}
+
+static nir_shader *
+build_agx2_single_lane_select_shader(bool ray_queries)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx2-single-lane-select");
+   b.shader->info.internal = false;
+   b.shader->info.ray_queries = ray_queries;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *y = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 4);
+
+   nir_def *acc = x;
+   for (unsigned i = 0; i < 16; i++)
+      acc = nir_ffma(&b, acc, y, nir_imm_float(&b, (float)(i + 1) * 0.25f));
+
+   nir_def *sel =
+      nir_bcsel(&b, nir_ieq_imm(&b, tid, 0), acc, nir_imm_float(&b, 0.0f));
+   nir_store_global(&b, sel,
+                    nir_iadd(&b, out_addr, nir_u2u64(&b, nir_ishl_imm(&b, tid, 2))),
+                    .align_mul = 4);
+   return b.shader;
+}
+
+static nir_shader *
+build_agx2_shared_flat_phase_cse_shader(bool ray_queries, bool closing_barrier)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx2-shared-flat-cse");
+   b.shader->info.internal = false;
+   b.shader->info.ray_queries = ray_queries;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 256;
+
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *bounded = nir_iand_imm(&b, tid, 0x1f);
+   nir_def *base_off = nir_ishl_imm(&b, bounded, 2);
+   /* Distinct expressions during nir_opt_load_store_vectorize(), then both
+    * fold to (bounded << 2) in agx_nir_opt_bitfield_slices() before
+    * agx_nir_opt_shared_flat_phase_cse(). */
+   nir_def *off1 = nir_ushr_imm(&b, nir_ishl_imm(&b, bounded, 5), 3);
+   nir_def *off2 = nir_ushr_imm(&b, nir_ishl_imm(&b, bounded, 4), 2);
+   nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 4);
+
+   nir_store_shared(&b, tid, base_off, .base = 0, .write_mask = 0x1, .align_mul = 4);
+   nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared);
+
+   nir_def *a = nir_load_shared(&b, 1, 32, off1, .base = 0, .align_mul = 4);
+   nir_def *dup = nir_load_shared(&b, 1, 32, off2, .base = 0, .align_mul = 4);
+   nir_def *res = nir_ffma(&b, a, nir_imm_float(&b, 1.5f), dup);
+
+   if (closing_barrier) {
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+   }
+
+   /* Keep the closing barrier live so barrier-elimination cannot drop it. */
+   nir_store_shared(&b, res, base_off, .base = 128, .write_mask = 0x1, .align_mul = 4);
+   nir_store_global(&b, res, nir_iadd(&b, out_addr, nir_u2u64(&b, base_off)),
+                    .align_mul = 4);
+   return b.shader;
+}
+
+TEST(AGX2PureNirOpts, ComputeSelectSinkAndSharedCseSkipRayQueries)
+{
+   for (bool soft_fault : {false, true}) {
+      agx_shader_key key = {};
+      key.dev.chip = soft_fault ? AGX_CHIP_G13G : AGX_CHIP_G14G;
+      key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+      key.dev.soft_fault = soft_fault;
+      key.no_preamble = true;
+
+      /* Single-lane select sinking runs on non-ray-query AGX2 compute shaders
+       * (introducing an if/pop_exec branch) and is skipped when ray_queries is
+       * set. */
+      for (bool ray_queries : {false, true}) {
+         nir_shader *s = build_agx2_single_lane_select_shader(ray_queries);
+         agx_preprocess_nir_for_encoding(s, AGX_ISA_ENCODING_AGX2);
+
+         agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(s, &key, &part));
+         ASSERT_GT(part.info.main_size, 0u);
+
+         char *disasm = disassemble_agx2_main(&part);
+         ASSERT_NE(disasm, nullptr);
+         bool has_branch = strstr(disasm, " if ") != nullptr &&
+                           strstr(disasm, "pop_exec") != nullptr;
+         if (!ray_queries)
+            EXPECT_TRUE(has_branch) << disasm;
+         else
+            EXPECT_FALSE(has_branch) << disasm;
+
+         free(disasm);
+         free(part.binary);
+         ralloc_free(s);
+      }
+
+      /* Shared flat-phase CSE matches plain access==0 scalar shared loads
+       * (soft_fault sets ACCESS_CAN_SPECULATE on loads). On soft_fault=false
+       * AGX2 compute shaders it deduplicates matching loads between workgroup
+       * shared barriers, refuses without a closing barrier, and is skipped
+       * when ray_queries is set. */
+      if (!soft_fault) {
+         struct {
+            bool ray_queries;
+            bool closing_barrier;
+            unsigned expect_lloads;
+         } cse_cases[] = {
+            {false, true, 1u},
+            {false, false, 2u},
+            {true, true, 2u},
+         };
+         for (const auto &c : cse_cases) {
+            nir_shader *s = build_agx2_shared_flat_phase_cse_shader(
+               c.ray_queries, c.closing_barrier);
+            agx_preprocess_nir_for_encoding(s, AGX_ISA_ENCODING_AGX2);
+
+            agx_shader_part part = {};
+            ASSERT_TRUE(agx_compile_shader_nir(s, &key, &part));
+            ASSERT_GT(part.info.main_size, 0u);
+
+            char *disasm = disassemble_agx2_main(&part);
+            ASSERT_NE(disasm, nullptr);
+            EXPECT_EQ(count_substring(disasm, "lload"), c.expect_lloads)
+               << "soft_fault=" << soft_fault << " ray_queries=" << c.ray_queries
+               << " closing_barrier=" << c.closing_barrier << "\n"
+               << disasm;
+
+            free(disasm);
+            free(part.binary);
+            ralloc_free(s);
+         }
       }
    }
 }
