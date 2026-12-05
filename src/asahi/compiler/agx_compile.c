@@ -22648,7 +22648,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
        key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
       !key->dev.emit_agx3d;
 
-   if (!key->dev.emit_agx3d &&
+   if ((agx3_native_compute || agx2_compute_post) &&
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
        !key->secondary) {
       bool reduced = false;
@@ -22662,7 +22662,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
-   if (!key->dev.emit_agx3d &&
+   if ((agx3_native_compute || agx2_compute_post) &&
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
        nir->info.shared_size && !key->secondary) {
       /* Match 32x32 FP32 shared-memory GEMM tiles whose K-chain ffmads carry
