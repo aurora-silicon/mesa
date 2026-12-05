@@ -14659,7 +14659,8 @@ pre_preamble:
       progress = false;
    } while (progress);
 
-   if ((!g18_scans) && nir->info.stage == MESA_SHADER_COMPUTE) {
+   if ((agx2_late || byte_indices || m5) &&
+       nir->info.stage == MESA_SHADER_COMPUTE) {
       bool conv_opt = false;
       NIR_PASS(conv_opt, nir, agx_nir_opt_dw_conv_3x3);
       if (conv_opt) {
