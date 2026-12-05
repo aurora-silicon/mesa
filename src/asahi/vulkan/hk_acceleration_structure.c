@@ -2473,6 +2473,7 @@ static const struct vk_acceleration_structure_build_ops hk_native_as_build_ops =
    .init_update_scratch = hk_init_update_scratch,
    .encode = hk_encode,
    .build_leaves = hk_gen1_build_leaves_batched,
+   .allow_fused_leaf_morton = true,
 };
 
 /* PLOC merges clusters in rounds that workgroups wait on each other to
