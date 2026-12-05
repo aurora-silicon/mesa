@@ -774,17 +774,17 @@ hk_sync_barrier(struct hk_cmd_buffer *cmd, uint8_t src_kinds,
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    barrier_source_dependencies(cmd, src_kinds, dep);
 
-   /* M5 and G17P: of the renders this dependency orders pre-rasterization
-    * work after, graphics or transfer, only those that wrote memory other
-    * than their attachments (HK_SYNC_GFX_MEM) can hand that work anything it
-    * reads without an image. Order the vertex half (HK_SYNC_GFX) after the
-    * latest of them; the fragment half and image-reading vertex work keep the
-    * whole dependency. The compute subqueue's requirement is unchanged: the
-    * kernel orders both halves after compute work either way. */
+   /* Native AGX3 and M5: of the renders this dependency orders
+    * pre-rasterization work after, graphics or transfer, only those that wrote
+    * memory other than their attachments (HK_SYNC_GFX_MEM) can hand that work
+    * anything it reads without an image. Order the vertex half (HK_SYNC_GFX)
+    * after the latest of them; the fragment half and image-reading vertex work
+    * keep the whole dependency. The compute subqueue's requirement is
+    * unchanged: the kernel orders both halves after compute work either way. */
    const uint8_t render_kinds = HK_SYNC_GFX | HK_SYNC_XFER;
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    if ((src_kinds & render_kinds) && (dst_kinds & HK_SYNC_GFX) &&
-       agx_chip_g17p_or_m5(chip)) {
+       agx_chip_native_or_m5(chip)) {
       struct hk_sync_dep vtx = dep[HK_SYNC_VDM];
       vtx.cut = memory_cut(vtx.cut);
       if (vtx.prior & render_kinds)
@@ -3051,8 +3051,12 @@ hk_sync_stamp_event(struct hk_cmd_buffer *cmd, struct agx_timestamp_req req,
    if (tail->type == HK_CS_CDM) {
       /* A compute command has a start and an end slot: the event takes the
        * end, after any start-stamp query, or shares it with an earlier set
-       * of the same event. */
-      if (tail->oq_avail_deferred)
+       * of the same event. Only a closed stream carries it: the open one
+       * takes the status store itself (hk_event_write()), with no command
+       * of its own, and the GPU writes the status when the stream ends. A
+       * retirement stamp is written only once the kernel has retired the
+       * command and published it on the host (stamps_host_published()). */
+      if (tail == cmd->current_cs.cs || tail->oq_avail_deferred)
          return false;
       if (tail->timestamp.end.handle &&
           (tail->timestamp.end.handle != req.handle ||
@@ -3067,10 +3071,6 @@ hk_sync_stamp_event(struct hk_cmd_buffer *cmd, struct agx_timestamp_req req,
       st->last[stamp_k][HK_SYNC_CDM] =
          hk_sync_later(st->last[stamp_k][HK_SYNC_CDM], tail);
       st->epoch++;
-      if (tail == cmd->current_cs.cs) {
-         stamp_carrier_launch(cmd);
-         hk_cmd_buffer_end_compute(cmd);
-      }
       return true;
    }
 

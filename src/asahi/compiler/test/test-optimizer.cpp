@@ -2869,18 +2869,21 @@ TEST_F(Optimizer, AGX3BFoldsAlignedUniformDeviceLoadBase)
        1, 0x1, false, false, false, false, false, 4u, true},
       {"compute-i32-vec4", MESA_SHADER_COMPUTE, AGX_FORMAT_I32, AGX_SIZE_32, 4,
        0xf, false, false, false, false, false, 8u, true},
-      /* Unaligned or high uniform file -> refuse */
+      /* High uniform file 256..508 -> fold; >=512 or unaligned -> refuse */
       {"unaligned-u2", MESA_SHADER_COMPUTE, AGX_FORMAT_I32, AGX_SIZE_32, 1,
        0x1, false, false, false, false, false, 2u, false},
       {"unaligned-f16-u2", MESA_SHADER_COMPUTE, AGX_FORMAT_F16, AGX_SIZE_16, 1,
        0x1, false, false, false, false, false, 2u, false},
       {"high-file-u256", MESA_SHADER_COMPUTE, AGX_FORMAT_I16, AGX_SIZE_16, 4,
-       0xf, false, false, false, false, false, 256u, false},
-      /* Non-compute, coherent, internal, secondary, preamble, invalid shape -> refuse */
+       0xf, false, false, false, false, false, 256u, true},
+      {"high-file-u508", MESA_SHADER_COMPUTE, AGX_FORMAT_I32, AGX_SIZE_32, 1,
+       0x1, false, false, false, false, false, 508u, true},
+      /* Graphics stages also fold aligned uniform device load bases */
       {"vertex-i32", MESA_SHADER_VERTEX, AGX_FORMAT_I32, AGX_SIZE_32, 1, 0x1,
-       false, false, false, false, false, 4u, false},
+       false, false, false, false, false, 4u, true},
       {"fragment-i32", MESA_SHADER_FRAGMENT, AGX_FORMAT_I32, AGX_SIZE_32, 1,
-       0x1, false, false, false, false, false, 4u, false},
+       0x1, false, false, false, false, false, 4u, true},
+      /* Coherent, internal, secondary, preamble, invalid shape -> refuse */
       {"coherent-i32", MESA_SHADER_COMPUTE, AGX_FORMAT_I32, AGX_SIZE_32, 1,
        0x1, false, true, false, false, false, 4u, false},
       {"internal-i32", MESA_SHADER_COMPUTE, AGX_FORMAT_I32, AGX_SIZE_32, 1,
@@ -3397,7 +3400,7 @@ TEST_F(Optimizer, Agx2ConvertByteMask)
       {"agx2-u16-to-f-0xff", AGX_ISA_ENCODING_AGX2, AGX_CONVERT_U16_TO_F, 0xff,
        false},
       {"agx3-s8-to-f-0xff", AGX_ISA_ENCODING_AGX3B, AGX_CONVERT_S8_TO_F, 0xff,
-       false},
+       true},
    };
 
    for (const auto &c : cases) {
@@ -3720,24 +3723,23 @@ TEST_F(Optimizer, ConvertU8MaskFoldAGX3C)
        AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, true},
       {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_U16_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, true},
-      /* Wider mask still preserves low 8 bits for native byte converts on AGX3C */
+      /* Wider mask still preserves low 8 bits for native byte converts on AGX3B/AGX3C */
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_32, 0x3ff, false, AGX_ROUND_RTE, true},
-      /* Negative cases: U8_TO_F f16, U16_TO_F with >8-bit mask, AGX3D, new
-       * S8_TO_F / wider-mask cases scoped out of AGX3B, narrow mask,
-       * sat/round */
+      {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
+       AGX_SIZE_32, 0x3ff, false, AGX_ROUND_RTE, true},
+      {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_S8_TO_F, AGX_CONVERT_S8_TO_F,
+       AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, true},
+      {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_S8_TO_F, AGX_CONVERT_S8_TO_F,
+       AGX_SIZE_16, 0xff, false, AGX_ROUND_RTE, true},
+      /* Negative cases: U8_TO_F f16, U16_TO_F with >8-bit mask, AGX3D,
+       * narrow mask, sat/round */
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_16, 0xff, false, AGX_ROUND_RTE, false},
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_U16_TO_F, AGX_CONVERT_U16_TO_F,
        AGX_SIZE_32, 0x3ff, false, AGX_ROUND_RTE, false},
       {AGX_ISA_ENCODING_AGX3C, true, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, false},
-      {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
-       AGX_SIZE_32, 0x3ff, false, AGX_ROUND_RTE, false},
-      {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_S8_TO_F, AGX_CONVERT_S8_TO_F,
-       AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, false},
-      {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_S8_TO_F, AGX_CONVERT_S8_TO_F,
-       AGX_SIZE_16, 0xff, false, AGX_ROUND_RTE, false},
       {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_16, 0xff, false, AGX_ROUND_RTE, false},
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
@@ -3802,4 +3804,18 @@ TEST_F(Optimizer, ConvertU8MaskFoldAGX3BSharedMaskParity)
       agx_dce(expected->shader, true);
       ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
    }
+}
+
+TEST_F(Optimizer, SaturatingIaddDoesNotNegateImmediate)
+{
+   /* Folding a high unsigned constant like 0xfffffff0 into agx_neg(imm(16))
+    * on a saturating unsigned add would turn uadd_sat(x, 0xfffffff0) into
+    * usub_sat(x, 16). Keep the constant in its register. */
+   NEGCASE32({
+      agx_index imm = agx_mov_imm(b, 32, 0xfffffff0u);
+      agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *I = agx_iadd_to(b, out, agx_abs(wx), agx_abs(imm), 0);
+      I->saturate = true;
+      agx_unit_test(b, out);
+   });
 }

@@ -2227,7 +2227,9 @@ agx_pack_32_4x8_zero_copy_load(const struct agx_device_key *dev,
                                const nir_intrinsic_instr *ld,
                                const nir_alu_instr *pack)
 {
-   if (dev->encoding != AGX_ISA_ENCODING_AGX3C || dev->emit_agx3d ||
+   if ((dev->encoding != AGX_ISA_ENCODING_AGX3B &&
+        dev->encoding != AGX_ISA_ENCODING_AGX3C) ||
+       dev->emit_agx3d ||
        ld->def.num_components != 4 || ld->def.bit_size != 8 ||
        !list_is_singular(&ld->def.uses))
       return false;
@@ -8240,24 +8242,26 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          }
       }
 
-      /* The shared 32-bit saturating IADD path takes two registers.
-       * Robust buffer bounds checks naturally produce uadd_sat(offset, #size),
-       * where an immediate is implicitly unsigned and therefore lacks the ABS
-       * modifier carried by the register operand. Materialize the immediate
-       * before RA and copy the operation's signedness onto the new register so
-       * the existing register/register iadd_sat/uadd_sat encoding applies. */
+      /* The shared 32-bit saturating IADD path takes two registers on AGX3B
+       * and AGX3C (and 16-bit saturating IADD likewise requires two half
+       * registers). Robust buffer bounds checks produce uadd_sat(offset, #k),
+       * and signed saturating adds such as iadd_sat(x, #k) also arrive with an
+       * inlined immediate. Materialize any immediate before RA and copy the
+       * operation's signedness onto the new register so the register/register
+       * iadd_sat/uadd_sat/isub_sat/usub_sat encodings apply. */
       if (I->op == AGX_OPCODE_IADD && I->saturate && I->nr_dests == 1 &&
-          I->nr_srcs == 2 && I->dest[0].size == AGX_SIZE_32 &&
+          I->nr_srcs == 2 &&
+          (I->dest[0].size == AGX_SIZE_32 || I->dest[0].size == AGX_SIZE_16) &&
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-            (I->src[0].abs || I->src[1].abs)))) {
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)) {
+         const unsigned bits = I->dest[0].size == AGX_SIZE_16 ? 16 : 32;
          for (unsigned s = 0; s < 2; ++s) {
             if (I->src[s].type != AGX_INDEX_IMMEDIATE)
                continue;
 
             const bool negate = I->src[s].neg;
             const bool absolute = I->src[s].abs || I->src[s ^ 1].abs;
-            agx_index value = agx_mov_imm(&b, 32, I->src[s].value);
+            agx_index value = agx_mov_imm(&b, bits, I->src[s].value);
             value.abs = absolute;
             value.neg = negate;
             I->src[s] = value;
@@ -15303,7 +15307,8 @@ agx3_merge_m5_word_loads(agx_context *ctx)
    /* Vertex and compute shaders often run just below an occupancy step,
     * which the vectors' wider register alignment can cross.
     */
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+   if ((ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
+        ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C) ||
        ctx->stage != MESA_SHADER_FRAGMENT)
       return false;
 
@@ -22515,7 +22520,9 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(_, nir, nir_opt_dce);
 
    /* G18G (emit_agx3d) is gated out until verified on G18G hardware. */
-   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d) {
+   if ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+        key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+       !key->dev.emit_agx3d) {
       bool u8_hsum = false;
       NIR_PASS(u8_hsum, nir, agx_nir_opt_u8x4_hsum);
       if (u8_hsum) {

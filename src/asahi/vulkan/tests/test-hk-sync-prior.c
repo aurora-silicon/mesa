@@ -1525,11 +1525,36 @@ test_g17p_vertex_after_memory_writers(void)
         after_alias->sync.resolved.ta_split == !stale);
    }
 
-   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G15S, true);
+   /* All native AGX3 chips (G15G, G15S, G15C, G16G, and G17P above) share the
+    * vertex/fragment split for render-to-render barriers. */
+   const enum agx_chip native_chips[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(native_chips); ++i) {
+      struct hk_cmd_buffer *ncmd = timestamp_cmd(native_chips[i], true);
+      struct hk_cs *nwriter = add(ncmd, false);
+      hk_sync_note_memory_write(ncmd, nwriter);
+      hk_sync_barrier(ncmd, HK_SYNC_ALL, HK_SYNC_ALL);
+      struct hk_cs *nplain = add(ncmd, false);
+      hk_sync_barrier(ncmd, HK_SYNC_ALL, HK_SYNC_ALL);
+      struct hk_cs *nnext = add(ncmd, false);
+      T("native AGX3 fragment half waits on the previous render",
+        nnext->sync.dep[HK_SYNC_VDM].cut == nplain);
+      T("native AGX3 vertex half waits on the latest memory writer",
+        nnext->sync.dep_ta[HK_SYNC_VDM].cut == nwriter);
+      struct hk_queue *nqueue = new_queue(true);
+      T("native AGX3 memory-writer submit", submit(nqueue, ncmd));
+      T("native AGX3 resolved vertex half",
+        nnext->sync.resolved.barrier[HK_SYNC_VDM] == 2 &&
+        nnext->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+        nnext->sync.resolved.ta_split);
+   }
+
+   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G14G, true);
    struct hk_cs *plain = add(cmd, false);
    hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
    struct hk_cs *next = add(cmd, false);
-   T("other chips: vertex half keeps the whole dependency",
+   T("AGX2 chips: vertex half keeps the whole dependency",
      next->sync.dep_ta[HK_SYNC_VDM].cut == plain);
 }
 
@@ -4227,6 +4252,38 @@ main(void)
         hk_sync_resolve_submit(tq, &probe_nm, 1, false, false, 40, NULL));
       T("recent-fast non-monotonic detects conflict",
         pnm->sync.resolved.prior[HK_SYNC_VDM] > 0);
+   }
+   {
+      /* Serialized AGX2 queue with stage_overlap: fragment-only end-of-render
+       * and fragment-only pipeline barriers keep the next render's tiling half
+       * free of render-subqueue dependencies (so DRM_ASAHI_RENDER_FRAGMENT_BARRIERS
+       * fires), while a vertex-destination barrier still blocks tiling. */
+      struct hk_queue *sq = new_queue(false);
+      sq->sync.serialize = true;
+      sq->sync.stage_overlap = true;
+
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *r0 = add(cmd, false);
+      (void)r0;
+      /* End-of-render implicit fragment ordering (hk_cmd_draw.c). */
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+      /* Fragment-only application barrier (e.g. COLOR_ATTACHMENT_OUTPUT -> FRAGMENT_SHADER). */
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+      struct hk_cs *r1 = add(cmd, false);
+      /* Vertex-reading application barrier (e.g. COLOR_ATTACHMENT_OUTPUT -> VERTEX_SHADER). */
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX);
+      struct hk_cs *r2 = add(cmd, false);
+
+      T("agx2 stage_overlap resolve",
+        hk_sync_resolve_submit(sq, &cmd, 1, false, false, 0, NULL));
+      T("agx2 stage_overlap r1 keeps fragment dep on r0",
+        r1->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+      T("agx2 stage_overlap r1 tiling stays clear for fragment barriers",
+        r1->sync.resolved.ta_split &&
+        r1->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r1->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+      T("agx2 stage_overlap r2 vertex barrier blocks tiling",
+        r2->sync.resolved.barrier_ta[HK_SYNC_VDM] == 2);
    }
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
