@@ -892,8 +892,8 @@ reuse_correctness(struct fixture *f)
       CHECK(hk_root_upload_needs_growth(desc->uploaded_root_size,
                                         hk_gfx_root_descriptor_size(cmd)));
    }
-   /* Native AGX3B (including M3 G15G/G15S) trims graphics root uploads too;
-    * AGX2 and G18G keep full graphics root uploads. */
+   /* Native AGX3B (including M3 G15G/G15S) and AGX2 (M1/M2) trim graphics
+    * root uploads too; G18G keeps full graphics root uploads. */
    f->vs_api->variants[HK_VS_VARIANT_HW].root_descriptor_size = gfx_small_B;
    f->fs_api->variants[0].root_descriptor_size = gfx_small_B;
    f->dev.dev.chip = AGX_CHIP_G15G;
@@ -903,6 +903,12 @@ reuse_correctness(struct fixture *f)
    CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
    CHECK(desc->uploaded_root_size == gfx_small_B);
    f->dev.dev.chip = AGX_CHIP_G13G;
+   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
+   CHECK(desc->uploaded_root_size == gfx_small_B);
+   f->dev.dev.chip = AGX_CHIP_G14G;
+   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
+   CHECK(desc->uploaded_root_size == gfx_small_B);
+   f->dev.dev.chip = AGX_CHIP_G18G;
    CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
    CHECK(desc->uploaded_root_size == sizeof(desc->root));
 
@@ -965,8 +971,8 @@ reuse_correctness(struct fixture *f)
    f->fs_api->variants[0].info.agx3_combined_sampler_valid = false;
 
    const enum agx_chip upload_reuse_chips[] = {
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S,
-      AGX_CHIP_G17C,
+      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
+      AGX_CHIP_G17S, AGX_CHIP_G17C,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(upload_reuse_chips); ++i) {
       f->dev.dev.chip = upload_reuse_chips[i];
@@ -1014,8 +1020,8 @@ reuse_correctness(struct fixture *f)
       f->vs.constant_data_id = 1;
    }
 
-   /* Non-AGX3 chips (G13G, G14G) do not use the native upload reuse caches. */
-   const enum agx_chip non_reuse_chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G};
+   /* G18G keeps uncached upload allocations. */
+   const enum agx_chip non_reuse_chips[] = {AGX_CHIP_G18G};
    for (unsigned i = 0; i < ARRAY_SIZE(non_reuse_chips); ++i) {
       f->dev.dev.chip = non_reuse_chips[i];
       reset(f);
