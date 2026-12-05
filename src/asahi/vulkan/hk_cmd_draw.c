@@ -21486,6 +21486,11 @@ fallback_err:
    return true;
 }
 
+static uint32_t
+hk_agx2_emit_indirect_multi(struct hk_cmd_buffer *cmd, uint64_t base,
+                            uint32_t stride, uint32_t first,
+                            uint32_t draw_count, bool indexed);
+
 static void
 hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
                        uint32_t drawCount, uint32_t stride,
@@ -21525,6 +21530,8 @@ hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
    }
 
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
+                     AGX_CS_GENERATION_AGX2;
    int eligible =
       agx_chip_native_or_m5(dev->dev.chip) ? -1 : 0;
    unsigned fast_attempts = 0;
@@ -21532,6 +21539,13 @@ hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
       uint64_t addr = base + (uint64_t)stride * draw_id;
       hk_draw_indirect_record(cmd, draw_id, agx_draw_indirect(addr),
                               &eligible);
+      if (agx2 && draw_id == 0 && drawCount > 1 &&
+          !vk_command_buffer_has_error(&cmd->vk)) {
+         const uint32_t next =
+            hk_agx2_emit_indirect_multi(cmd, base, stride, 1, drawCount, false);
+         draw_id = next - 1;
+         continue;
+      }
       if (eligible > 0 && draw_id >= 1 && draw_id + 1 < drawCount &&
           fast_attempts < 2 && !vk_command_buffer_has_error(&cmd->vk)) {
          struct agx_draw tpl = agx_draw_indirect(base);
@@ -21690,6 +21704,8 @@ hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
    }
 
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
+                     AGX_CS_GENERATION_AGX2;
    int eligible =
       agx_chip_native_or_m5(dev->dev.chip) ? -1 : 0;
    unsigned fast_attempts = 0;
@@ -21701,6 +21717,13 @@ hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
          cmd, draw_id,
          agx_draw_indexed_indirect(addr, buf.addr, buf.range, 0, 0),
          &eligible);
+      if (agx2 && draw_id == 0 && drawCount > 1 &&
+          !vk_command_buffer_has_error(&cmd->vk)) {
+         const uint32_t next = hk_agx2_emit_indirect_multi(
+            cmd, buffer, stride, 1, drawCount, true);
+         draw_id = next - 1;
+         continue;
+      }
       if (eligible > 0 && draw_id >= 1 && draw_id + 1 < drawCount &&
           fast_attempts < 2 && !vk_command_buffer_has_error(&cmd->vk)) {
          struct hk_addr_range tpl_buf = cmd->state.gfx.index.buffer;
@@ -22017,6 +22040,67 @@ hk_agx2_emit_indirect_count_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->stats.cmds += count;
    hk_upload_stat(cmd, draws, count);
    return true;
+}
+
+static uint32_t
+hk_agx2_emit_indirect_multi(struct hk_cmd_buffer *cmd, uint64_t base,
+                            uint32_t stride, uint32_t first,
+                            uint32_t draw_count, bool indexed)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   struct hk_cs *cs = cmd->current_cs.gfx;
+
+   if (first >= draw_count || !cs || dev->frame_anatomy ||
+       hk_attachmentless_render(cs) || dyn->rs.rasterizer_discard_enable ||
+       gfx->shaders[MESA_SHADER_MESH] || gfx->shaders[MESA_SHADER_TASK])
+      return first;
+
+   const uint64_t last_addr = base + (uint64_t)stride * (draw_count - 1u);
+   if ((base & 3u) || (stride & 3u) || last_addr < base ||
+       last_addr >= (UINT64_C(1) << 48))
+      return first;
+
+   struct hk_addr_range ib = gfx->index.buffer;
+   struct agx_draw draw =
+      indexed ? agx_draw_indexed_indirect(base + (uint64_t)first * stride,
+                                          ib.addr, ib.range, gfx->index.size,
+                                          dyn->ia.primitive_restart_enable)
+              : agx_draw_indirect(base + (uint64_t)first * stride);
+
+   if (!hk_g17p_indirect_records_eligible(cmd, &draw, false))
+      return first;
+
+   const enum agx_chip records = agx_vdm_index_list_record_chip(dev->dev.chip);
+   uint32_t record_size = agx_vdm_draw_size(records, draw);
+   struct hk_agx2_vertex_state state, *vertex = NULL;
+   if (hk_gfx_republishes_render_state(cmd)) {
+      state = hk_agx2_pack_vertex_state(cmd, hk_bound_hw_vs(gfx));
+      vertex = &state;
+      record_size += sizeof(state);
+   }
+
+   while (first < draw_count) {
+      hk_ensure_cs_has_space(cmd, cs, record_size);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         break;
+
+      const size_t available = cs->end - cs->current -
+         AGX_VDM_STREAM_LINK_LENGTH - HK_CS_SPACE_PADDING;
+      const uint32_t count =
+         MIN2(draw_count - first, (uint32_t)(available / record_size));
+      assert(count > 0);
+
+      draw.b.ptr = base + (uint64_t)first * stride;
+      if (!hk_agx2_emit_indirect_count_chunk(cmd, cs, draw, first, count,
+                                            stride, vertex))
+         break;
+      first += count;
+   }
+
+   return first;
 }
 
 /*
