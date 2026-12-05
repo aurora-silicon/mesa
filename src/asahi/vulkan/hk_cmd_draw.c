@@ -22069,6 +22069,7 @@ hk_agx2_emit_indirect_multi(struct hk_cmd_buffer *cmd, uint64_t base,
                                           ib.addr, ib.range, gfx->index.size,
                                           dyn->ia.primitive_restart_enable)
               : agx_draw_indirect(base + (uint64_t)first * stride);
+   hk_g17p_normalize_indirect_draw(cmd, &draw);
 
    if (!hk_g17p_indirect_records_eligible(cmd, &draw, false))
       return first;
@@ -22382,6 +22383,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
                                              gfx->index.size,
                                              dyn->ia.primitive_restart_enable)
                  : agx_draw_indirect(in + stride);
+      hk_g17p_normalize_indirect_draw(cmd, &draw);
 
       if (hk_g17p_indirect_records_eligible(cmd, &draw, false)) {
          const enum agx_chip records =
