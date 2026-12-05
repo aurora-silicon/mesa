@@ -76,6 +76,12 @@ jobs:
           read -ra opts <<< "$EXTRA"
           for o in "${opts[@]}"; do
             [[ "$o" =~ ^-D[A-Za-z0-9_-]+=[A-Za-z0-9_.,/+-]*$ ]] || { echo "::error::bad meson option $o"; exit 1; }
+            case "${o%%=*}" in
+              -Dprefix|-Dlibdir|-Dsysconfdir|-Dbuildtype|-Dgallium-drivers|-Dvulkan-drivers|-Dplatforms)
+                echo "::error::overlay build sets ${o%%=*}"
+                exit 1
+                ;;
+            esac
           done
           # Follow the driver rename (src/asahi -> src/aurora) if this ref has it.
           drv=asahi
