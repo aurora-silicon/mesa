@@ -376,12 +376,13 @@ check_compiles_both_agx3(nir_shader *proto)
    const struct {
       enum agx_chip chip;
       enum agx_isa_encoding encoding;
-   } targets[2] = {
+   } targets[3] = {
+      {AGX_CHIP_G13G, AGX_ISA_ENCODING_AGX2},
       {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B},
       {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C},
    };
 
-   for (unsigned t = 0; t < 2; ++t) {
+   for (unsigned t = 0; t < ARRAY_SIZE(targets); ++t) {
       nir_shader *clone = nir_shader_clone(NULL, proto);
       clone->info.io_lowered = true;
       struct agx_shader_key key = {
@@ -396,7 +397,9 @@ check_compiles_both_agx3(nir_shader *proto)
       CHECK(ok);
       CHECK(part.info.binary_size > 0);
       CHECK(part.info.scratch_size == 0);
-      CHECK(part.info.nr_gprs <= 104);
+      const unsigned max_gprs =
+         targets[t].encoding == AGX_ISA_ENCODING_AGX2 ? 192 : 104;
+      CHECK(part.info.nr_gprs <= max_gprs);
       free(part.binary);
       ralloc_free(clone);
    }
