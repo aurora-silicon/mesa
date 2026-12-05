@@ -7749,8 +7749,16 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       susp->valid = true;
    }
 
-   if (continuable && !need_resolve && cs->end == end_before &&
-       !vk_command_buffer_has_error(&cmd->vk)) {
+   /* hk_cmd_buffer_end_graphics() may have destroyed an empty VDM stream via
+    * hk_optimize_empty_vdm() or emitted a trailing post-graphics heap-reset
+    * stream. Keep strict last-stream candidacy for intra-CB pass merge, and
+    * allow a matching post-graphics heap reset for cross-CB render packing. */
+   const bool cs_alive =
+      cs && !list_is_empty(&cmd->control_streams) &&
+      list_last_entry(&cmd->control_streams, struct hk_cs, node) == cs;
+   const bool cs_deferred = cmd->state.deferred_clear_count != 0;
+   if (continuable && !need_resolve && cs_alive && !cs_deferred &&
+       cs->end == end_before && !vk_command_buffer_has_error(&cmd->vk)) {
       merge->cs = cs;
       merge->resume_current = resume_current;
       merge->after_current = cs->current;
@@ -7765,10 +7773,14 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       merge->att_available = false;
       merge->valid = true;
    }
+   const bool rpack_cs_alive =
+      cs_alive || hk_render_pack_tail_cs_alive(cmd, cs);
    /* The render state is cleared by now; the candidate kept a copy. */
-   hk_render_pack_end(cmd, cs, &merge->render,
+   hk_render_pack_end(cmd, rpack_cs_alive ? cs : NULL, &merge->render,
                       rpack_refusal                 ? rpack_refusal
                       : need_resolve                ? "resolve"
+                      : !rpack_cs_alive             ? "no draws"
+                      : cs_deferred                 ? "deferred clear"
                       : cs->end != end_before ||
                             vk_command_buffer_has_error(&cmd->vk)
                          ? "stream"
