@@ -2491,3 +2491,492 @@ agx_nir_opt_bitfield_slices(nir_shader *shader)
    _mesa_hash_table_destroy(state.ranges, NULL);
    return progress;
 }
+
+/* Exact conservative unsigned [lo, hi] interval for a 16/32-bit NIR scalar. */
+static void
+u32_interval(const nir_shader *shader, nir_scalar s, unsigned depth,
+             uint64_t *lo, uint64_t *hi)
+{
+   const unsigned bits = s.def->bit_size;
+   if (bits != 16 && bits != 32) {
+      *lo = 0;
+      *hi = UINT32_MAX;
+      return;
+   }
+   const uint64_t maxv = bits == 32 ? UINT32_MAX : UINT16_MAX;
+   *lo = 0;
+   *hi = maxv;
+   if (depth == 0)
+      return;
+
+   if (nir_scalar_is_const(s)) {
+      uint64_t c = nir_scalar_as_uint(s) & maxv;
+      *lo = c;
+      *hi = c;
+      return;
+   }
+
+   nir_instr *instr = nir_def_instr(s.def);
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_local_invocation_id:
+         if (!shader->info.workgroup_size_variable && s.comp < 3 &&
+             shader->info.workgroup_size[s.comp] > 0) {
+            *lo = 0;
+            *hi = MIN2((uint64_t)shader->info.workgroup_size[s.comp] - 1, maxv);
+         }
+         return;
+      case nir_intrinsic_load_local_invocation_index:
+         if (!shader->info.workgroup_size_variable) {
+            uint64_t wg = (uint64_t)shader->info.workgroup_size[0] *
+                          shader->info.workgroup_size[1] *
+                          shader->info.workgroup_size[2];
+            if (wg > 0) {
+               *lo = 0;
+               *hi = MIN2(wg - 1, maxv);
+            }
+         }
+         return;
+      case nir_intrinsic_load_subgroup_invocation:
+         *lo = 0;
+         *hi = MIN2(31ull, maxv);
+         return;
+      default:
+         return;
+      }
+   }
+
+   if (instr->type != nir_instr_type_alu)
+      return;
+
+   nir_op op = nir_scalar_alu_op(s);
+   switch (op) {
+   case nir_op_mov:
+      u32_interval(shader, nir_scalar_chase_alu_src(s, 0), depth - 1, lo, hi);
+      return;
+   case nir_op_u2u16:
+   case nir_op_u2u32: {
+      uint64_t a, b;
+      u32_interval(shader, nir_scalar_chase_alu_src(s, 0), depth - 1, &a, &b);
+      if (b <= maxv) {
+         *lo = a;
+         *hi = b;
+      }
+      return;
+   }
+   case nir_op_iand: {
+      uint64_t a0, b0, a1, b1;
+      u32_interval(shader, nir_scalar_chase_alu_src(s, 0), depth - 1, &a0, &b0);
+      u32_interval(shader, nir_scalar_chase_alu_src(s, 1), depth - 1, &a1, &b1);
+      *lo = 0;
+      *hi = MIN2(b0, b1);
+      return;
+   }
+   case nir_op_ushr: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh))
+         return;
+      unsigned k = (unsigned)(nir_scalar_as_uint(sh) & (bits - 1));
+      uint64_t a, b;
+      u32_interval(shader, nir_scalar_chase_alu_src(s, 0), depth - 1, &a, &b);
+      *lo = a >> k;
+      *hi = b >> k;
+      return;
+   }
+   case nir_op_ishl: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh))
+         return;
+      unsigned k = (unsigned)(nir_scalar_as_uint(sh) & (bits - 1));
+      uint64_t a, b;
+      u32_interval(shader, nir_scalar_chase_alu_src(s, 0), depth - 1, &a, &b);
+      if (b <= (maxv >> k)) {
+         *lo = a << k;
+         *hi = b << k;
+      }
+      return;
+   }
+   case nir_op_iadd: {
+      uint64_t a0, b0, a1, b1;
+      u32_interval(shader, nir_scalar_chase_alu_src(s, 0), depth - 1, &a0, &b0);
+      u32_interval(shader, nir_scalar_chase_alu_src(s, 1), depth - 1, &a1, &b1);
+      if (b0 <= maxv - b1) {
+         *lo = a0 + a1;
+         *hi = b0 + b1;
+      }
+      return;
+   }
+   case nir_op_imul:
+   case nir_op_amul: {
+      uint64_t a0, b0, a1, b1;
+      u32_interval(shader, nir_scalar_chase_alu_src(s, 0), depth - 1, &a0, &b0);
+      u32_interval(shader, nir_scalar_chase_alu_src(s, 1), depth - 1, &a1, &b1);
+      if (b0 == 0 || b1 <= maxv / b0) {
+         *lo = a0 * a1;
+         *hi = b0 * b1;
+      }
+      return;
+   }
+   case nir_op_imadshl_agx: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 3);
+      if (!nir_scalar_is_const(sh))
+         return;
+      unsigned k = (unsigned)(nir_scalar_as_uint(sh) & (bits - 1));
+      uint64_t a0, b0, a1, b1, a2, b2;
+      u32_interval(shader, nir_scalar_chase_alu_src(s, 0), depth - 1, &a0, &b0);
+      u32_interval(shader, nir_scalar_chase_alu_src(s, 1), depth - 1, &a1, &b1);
+      u32_interval(shader, nir_scalar_chase_alu_src(s, 2), depth - 1, &a2, &b2);
+      if (b0 != 0 && b1 > maxv / b0)
+         return;
+      uint64_t plo = a0 * a1;
+      uint64_t phi = b0 * b1;
+      if (b2 > (maxv >> k))
+         return;
+      uint64_t slo = a2 << k;
+      uint64_t shi = b2 << k;
+      if (phi <= maxv - shi) {
+         *lo = plo + slo;
+         *hi = phi + shi;
+      }
+      return;
+   }
+   case nir_op_ubitfield_extract: {
+      nir_scalar w = nir_scalar_chase_alu_src(s, 2);
+      if (!nir_scalar_is_const(w))
+         return;
+      unsigned nbits = (unsigned)nir_scalar_as_uint(w);
+      if (nbits == 0) {
+         *lo = 0;
+         *hi = 0;
+      } else if (nbits < bits) {
+         *lo = 0;
+         *hi = (1ull << nbits) - 1ull;
+      }
+      return;
+   }
+   case nir_op_bcsel: {
+      uint64_t a1, b1, a2, b2;
+      u32_interval(shader, nir_scalar_chase_alu_src(s, 1), depth - 1, &a1, &b1);
+      u32_interval(shader, nir_scalar_chase_alu_src(s, 2), depth - 1, &a2, &b2);
+      *lo = MIN2(a1, a2);
+      *hi = MAX2(b1, b2);
+      return;
+   }
+   default:
+      return;
+   }
+}
+
+static bool
+store_shared_byte_range(const nir_shader *shader, nir_intrinsic_instr *intr,
+                        uint64_t *byte_lo, uint64_t *byte_hi)
+{
+   nir_def *val = intr->src[0].ssa;
+   unsigned elem_bytes = val->bit_size / 8;
+   unsigned store_bytes = elem_bytes * val->num_components;
+   if (elem_bytes == 0 || store_bytes == 0)
+      return false;
+
+   /* A volatile store keeps its place. A negative base would wrap byte_lo
+    * above byte_hi. */
+   if ((nir_intrinsic_access(intr) & ACCESS_VOLATILE) ||
+       nir_intrinsic_base(intr) < 0)
+      return false;
+
+   uint64_t idx_lo = 0, idx_hi = UINT32_MAX;
+   u32_interval(shader, nir_scalar_resolved(intr->src[1].ssa, 0), 8, &idx_lo,
+                &idx_hi);
+   if (idx_hi >= UINT32_MAX)
+      return false;
+
+   unsigned scale = shader->info.shared_element_index_agx ? elem_bytes : 1;
+   uint64_t base = nir_intrinsic_base(intr);
+   *byte_lo = base + idx_lo * scale;
+   *byte_hi = base + idx_hi * scale + store_bytes - 1;
+   /* Reject ranges that reach or exceed shared_size so an unbounded index with
+    * a non-zero base cannot wrap and falsely look disjoint from prefix stores. */
+   if (*byte_hi >= shader->info.shared_size)
+      return false;
+   return true;
+}
+
+static bool
+instr_movable_across_disjoint_shared(nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_alu:
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      return true;
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_global_constant:
+      case nir_intrinsic_load_global_constant_offset:
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_load_preamble:
+         return true;
+      case nir_intrinsic_load_global:
+      case nir_intrinsic_load_agx:
+      case nir_intrinsic_load_ssbo: {
+         enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+         return (acc & ACCESS_NON_WRITEABLE) != 0 &&
+                (acc & ACCESS_VOLATILE) == 0;
+      }
+      case nir_intrinsic_load_shared:
+         return false;
+      default:
+         return (nir_intrinsic_infos[intr->intrinsic].flags &
+                 (NIR_INTRINSIC_CAN_ELIMINATE | NIR_INTRINSIC_CAN_REORDER)) ==
+                (NIR_INTRINSIC_CAN_ELIMINATE | NIR_INTRINSIC_CAN_REORDER);
+      }
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+instr_allowed_in_shared_interleave_prefix(nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_phi:
+   case nir_instr_type_alu:
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      return true;
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_global:
+      case nir_intrinsic_load_agx:
+      case nir_intrinsic_load_ssbo:
+         return (nir_intrinsic_access(intr) & ACCESS_VOLATILE) == 0;
+      default:
+         return instr_movable_across_disjoint_shared(instr);
+      }
+   }
+   default:
+      return false;
+   }
+}
+
+struct shared_interleave_ctx {
+   nir_block *block;
+   unsigned target_idx;
+   struct set *visited;
+   struct util_dynarray *list;
+   bool ok;
+   bool saw_global_load;
+};
+
+static bool
+collect_shared_store_closure(nir_src *src, void *state)
+{
+   struct shared_interleave_ctx *c = state;
+   if (!c->ok)
+      return false;
+
+   nir_instr *def = nir_def_instr(src->ssa);
+   if (def->block != c->block || def->index <= c->target_idx)
+      return true;
+
+   if (_mesa_set_search(c->visited, def))
+      return true;
+
+   if (def->type == nir_instr_type_phi ||
+       !instr_movable_across_disjoint_shared(def)) {
+      c->ok = false;
+      return false;
+   }
+
+   if (def->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_op op = nir_instr_as_intrinsic(def)->intrinsic;
+      if (op == nir_intrinsic_load_global ||
+          op == nir_intrinsic_load_global_constant ||
+          op == nir_intrinsic_load_global_constant_offset ||
+          op == nir_intrinsic_load_agx ||
+          op == nir_intrinsic_load_constant_agx ||
+          op == nir_intrinsic_load_ssbo)
+         c->saw_global_load = true;
+   }
+
+   /* Cap hoisted closures at 24 instructions to avoid inflating register
+    * pressure across the prefix unpack chain; stop walking once exceeded. */
+   if (c->visited->entries >= 24) {
+      c->ok = false;
+      return false;
+   }
+
+   _mesa_set_add(c->visited, def);
+   nir_foreach_src(def, collect_shared_store_closure, c);
+   if (!c->ok)
+      return false;
+
+   util_dynarray_append(c->list, def);
+   return true;
+}
+
+static bool
+interleave_disjoint_shared_stores_block(nir_shader *shader, nir_block *block,
+                                        void *mem_ctx)
+{
+   /* Bounded to 24 stores per pre-barrier block to keep pairwise disjointness
+    * checks small while covering tiled GEMM A/B staging stages. */
+   struct {
+      nir_instr *instr;
+      uint64_t lo, hi;
+   } stores[24];
+   unsigned nst = 0;
+   bool saw_barrier = false;
+
+   nir_foreach_instr(instr, block) {
+      if (instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_barrier) {
+            if (nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP) {
+               saw_barrier = true;
+               break;
+            }
+            return false;
+         }
+         if (intr->intrinsic == nir_intrinsic_store_shared) {
+            if (nst >= ARRAY_SIZE(stores))
+               return false;
+            uint64_t lo = 0, hi = 0;
+            if (!store_shared_byte_range(shader, intr, &lo, &hi))
+               return false;
+            stores[nst].instr = instr;
+            stores[nst].lo = lo;
+            stores[nst].hi = hi;
+            nst++;
+            continue;
+         }
+      }
+      if (!instr_allowed_in_shared_interleave_prefix(instr))
+         return false;
+   }
+
+   if (!saw_barrier || nst < 4)
+      return false;
+
+   /* Find a suffix of B-stores [split..nst-1] whose byte ranges are provably
+    * disjoint from every prefix A-store [0..split-1], with at least 5 A-stores
+    * and 1 <= nb < na B-stores. */
+   unsigned split = 0;
+   for (unsigned k = nst - 1; k >= 3; k--) {
+      bool disjoint = true;
+      for (unsigned a = 0; a < k && disjoint; a++) {
+         for (unsigned b = k; b < nst; b++) {
+            if (!(stores[a].hi < stores[b].lo || stores[b].hi < stores[a].lo)) {
+               disjoint = false;
+               break;
+            }
+         }
+      }
+      if (disjoint) {
+         split = k;
+         /* Keep extending suffix backwards if possible, bounded by nb < na. */
+         if (nst - (k - 1) >= k - 1)
+            break;
+      } else if (split != 0) {
+         break;
+      }
+   }
+
+   /* Require at least 5 prefix A-stores so the prefix unpack chain is long
+    * enough for hoisted B-tile loads to hide latency, and nb < na so every
+    * hoisted B-store pairs with a distinct prefix A-store anchor. */
+   if (split < 5)
+      return false;
+   unsigned na = split;
+   unsigned nb = nst - split;
+   if (nb == 0 || nb >= na)
+      return false;
+
+   nir_function_impl *impl = nir_cf_node_get_function(&block->cf_node);
+   bool moved_any = false;
+   for (unsigned j = 0; j < nb; j++) {
+      nir_metadata_require(impl, nir_metadata_instr_index);
+
+      nir_instr *anchor = stores[j].instr;
+      nir_instr *b_st = stores[split + j].instr;
+      if (b_st->index <= anchor->index)
+         break;
+
+      struct set *visited = _mesa_pointer_set_create(mem_ctx);
+      struct util_dynarray closure = UTIL_DYNARRAY_INIT;
+      struct shared_interleave_ctx c = {
+         .block = block,
+         .target_idx = anchor->index,
+         .visited = visited,
+         .list = &closure,
+         .ok = true,
+         .saw_global_load = false,
+      };
+      nir_foreach_src(b_st, collect_shared_store_closure, &c);
+      if (!c.ok || !c.saw_global_load ||
+          util_dynarray_num_elements(&closure, nir_instr *) > 24) {
+         util_dynarray_fini(&closure);
+         _mesa_set_destroy(visited, NULL);
+         /* Stop here so later suffix stores cannot overtake an unmoved
+          * earlier suffix store that may alias them. */
+         break;
+      }
+
+      nir_cursor cur = nir_after_instr(anchor);
+      util_dynarray_foreach(&closure, nir_instr *, ip) {
+         nir_instr_remove(*ip);
+         nir_instr_insert(cur, *ip);
+         cur = nir_after_instr(*ip);
+      }
+      nir_instr_remove(b_st);
+      nir_instr_insert(cur, b_st);
+      moved_any = true;
+
+      /* The moved instructions' indices are stale. */
+      nir_progress(true, impl, nir_metadata_control_flow);
+
+      util_dynarray_fini(&closure);
+      _mesa_set_destroy(visited, NULL);
+   }
+
+   return moved_any;
+}
+
+bool
+agx_nir_interleave_disjoint_shared_stores(nir_shader *shader)
+{
+   if (shader->info.stage != MESA_SHADER_COMPUTE ||
+       shader->info.shared_size == 0)
+      return false;
+
+   bool progress = false;
+   void *mem_ctx = ralloc_context(NULL);
+   nir_foreach_function_impl(impl, shader) {
+      bool impl_progress = false;
+      nir_foreach_block(block, impl) {
+         bool in_loop = false;
+         for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+            if (n->type == nir_cf_node_loop) {
+               in_loop = true;
+               break;
+            }
+         }
+         if (!in_loop)
+            continue;
+         impl_progress |=
+            interleave_disjoint_shared_stores_block(shader, block, mem_ctx);
+      }
+      if (impl_progress) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      } else {
+         nir_no_progress(impl);
+      }
+   }
+   ralloc_free(mem_ctx);
+   return progress;
+}
