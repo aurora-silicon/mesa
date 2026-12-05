@@ -1538,15 +1538,29 @@ bool agx_chip_needs_scheduling_stalls(enum agx_chip chip);
 
 /* AGX2 (G13/G14 via simd_matrix_fmadd and software fallback for partial
  * subgroups; G15P is an uncharacterized A16 part), every AGX3B part
- * (8x8 matmad), and M5 (AGX3C matrix16/matmad8) support subgroup-scope
- * cooperative matrices. */
+ * (8x8 matmad), M5 (AGX3C matrix16/matmad8), and G18G (AGX3D
+ * iGeMM16x16x16, reached through the AGX3C->AGX3D re-encode) support
+ * subgroup-scope cooperative matrices. On AGX3D only the INT8/UINT8 path
+ * is grounded: the float matrix forms' AGX3C input-type fields have no
+ * AGX3D encoding, so those shaders refuse at re-encode. */
 static inline bool
 agx_chip_cooperative_matrix_supported(enum agx_chip chip)
 {
    const enum agx_isa_encoding enc = agx_chip_isa_encoding(chip);
    return (enc == AGX_ISA_ENCODING_AGX2 && chip != AGX_CHIP_G15P) ||
-          enc == AGX_ISA_ENCODING_AGX3B ||
+          enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3D ||
           agx_chip_g17_m5(chip);
+}
+
+/* Where FLOAT cooperative-matrix inputs have a grounded encoding: every
+ * part agx_chip_cooperative_matrix_supported() covers except AGX3D, whose
+ * float matrix forms dropped the AGX3C input-type fields (f10/f21 on
+ * fGeMM16x16x16, f26/f43 on the matmads) pending a native G18G witness. */
+static inline bool
+agx_chip_float_cooperative_matrix_supported(enum agx_chip chip)
+{
+   return agx_chip_cooperative_matrix_supported(chip) &&
+          agx_chip_isa_encoding(chip) != AGX_ISA_ENCODING_AGX3D;
 }
 
 /* Hardware ray-query opcodes (intersect_ray, continue_ray, inc_stk) share one
