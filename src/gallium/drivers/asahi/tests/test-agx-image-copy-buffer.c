@@ -3,7 +3,7 @@
  */
 
 /* Verify HAL200/AGX3B image_copy_buffer format mapping, alignment/tiling
- * geometry planners, and live drm-shim compute dispatch. */
+ * geometry planners, and both upload paths under drm-shim. */
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,32 +31,44 @@
 static void
 check_block_buf2img_formats(void)
 {
-   /* Supported 8-bit 1/4-channel (UNORM8 PBE) and 32-bit 1-channel (R32_UINT
-    * PBE) formats map to their canonical PBE view format. */
+   /* Supported 8-bit 1/4-channel (UINT8 PBE matching imgwblk AGX_FORMAT_I8
+    * lane_class 0) and 32-bit 1-channel (R32_UINT PBE matching AGX_FORMAT_I32
+    * lane_class 2) formats map to their canonical integer PBE view format. */
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8_UNORM) ==
-         PIPE_FORMAT_R8_UNORM);
+         PIPE_FORMAT_R8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8_UINT) ==
-         PIPE_FORMAT_R8_UNORM);
+         PIPE_FORMAT_R8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8_SNORM) ==
-         PIPE_FORMAT_R8_UNORM);
+         PIPE_FORMAT_R8_UINT);
+   CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8_SINT) ==
+         PIPE_FORMAT_R8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8G8B8A8_UNORM) ==
-         PIPE_FORMAT_R8G8B8A8_UNORM);
+         PIPE_FORMAT_R8G8B8A8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8G8B8A8_SRGB) ==
-         PIPE_FORMAT_R8G8B8A8_UNORM);
+         PIPE_FORMAT_R8G8B8A8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_B8G8R8A8_UNORM) ==
-         PIPE_FORMAT_R8G8B8A8_UNORM);
+         PIPE_FORMAT_R8G8B8A8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8G8B8A8_SNORM) ==
-         PIPE_FORMAT_R8G8B8A8_UNORM);
+         PIPE_FORMAT_R8G8B8A8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8G8B8A8_SINT) ==
-         PIPE_FORMAT_R8G8B8A8_UNORM);
+         PIPE_FORMAT_R8G8B8A8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8G8B8A8_UINT) ==
-         PIPE_FORMAT_R8G8B8A8_UNORM);
+         PIPE_FORMAT_R8G8B8A8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R32_FLOAT) ==
          PIPE_FORMAT_R32_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R32_SINT) ==
          PIPE_FORMAT_R32_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R32_UINT) ==
          PIPE_FORMAT_R32_UINT);
+
+   /* Every selected PBE format must carry the same ISA format class as the
+    * compute block store shader (I8 for 8-bit formats, I32 for 32-bit). */
+   CHECK(ail_pixel_format[agx_g17p_block_buf2img_format(PIPE_FORMAT_R8_UNORM)]
+            .renderable == (enum pipe_format)AIL_ISA_FORMAT_I8);
+   CHECK(ail_pixel_format[agx_g17p_block_buf2img_format(PIPE_FORMAT_R8G8B8A8_UNORM)]
+            .renderable == (enum pipe_format)AIL_ISA_FORMAT_I8);
+   CHECK(ail_pixel_format[agx_g17p_block_buf2img_format(PIPE_FORMAT_R32_FLOAT)]
+            .renderable == (enum pipe_format)AIL_ISA_FORMAT_I32);
 
    /* Formats without an AGX3B explicit tile-store encoding, depth/stencil,
     * block-compressed, 16-byte, and packed formats decline cleanly. */
@@ -159,7 +171,7 @@ check_shim_paths(void)
    CHECK(pctx != NULL);
    struct agx_context *ctx = agx_context(pctx);
 
-   /* 1. Verify image_copy_buffer is wired on HAL200 and dispatches compute. */
+   /* Verify compressed and uncompressed uploads on native AGX3. */
    if (agx_chip_native_agx3(dev->chip)) {
       CHECK(pctx->image_copy_buffer != NULL);
 
@@ -175,6 +187,7 @@ check_shim_paths(void)
       };
       struct pipe_resource *tex = screen->resource_create(screen, &tex_templ);
       CHECK(tex != NULL);
+      CHECK(agx_resource(tex)->layout.compressed);
 
       struct pipe_resource buf_templ = {
          .target = PIPE_BUFFER,
@@ -188,19 +201,59 @@ check_shim_paths(void)
       struct pipe_resource *pbo = screen->resource_create(screen, &buf_templ);
       CHECK(pbo != NULL);
 
-      /* Full aligned upload */
+      /* A18 Pro stages compressed uploads through a render blit. The other
+       * native AGX3B test chip still uses an imageblock compute dispatch. */
+      const bool staging = dev->params.chip_id == AGX_CHIP_ID_A18_PRO;
       struct pipe_box full = {.width = 256, .height = 256, .depth = 1};
       pctx->image_copy_buffer(pctx, tex, pbo, 0, 256 * 4, 0, 0, &full);
-      CHECK(ctx->batch != NULL && agx_batch_is_compute(ctx->batch));
-      uint8_t *cdm_after_full = ctx->batch->cdm.current;
-      CHECK(cdm_after_full > (uint8_t *)agx_bo_map(ctx->batch->cdm.bo));
+      struct agx_batch *writer = agx_writer_get(ctx, agx_resource(tex)->bo->handle);
+      CHECK(writer != NULL);
+      uint8_t *cdm_after_full = NULL;
+      if (staging) {
+         CHECK(!agx_batch_is_compute(writer) && writer->draws > 0);
+         pctx->flush(pctx, NULL, 0);
+      } else {
+         CHECK(agx_batch_is_compute(writer));
+         cdm_after_full = writer->cdm.current;
+         CHECK(cdm_after_full > (uint8_t *)agx_bo_map(writer->cdm.bo));
+      }
       CHECK(agx_resource_valid(agx_resource(tex), 0));
 
       /* Partial unaligned sub-rect upload into valid compressed texture */
       struct pipe_box partial = {.x = 7, .y = 9, .width = 45, .height = 37, .depth = 1};
       pctx->image_copy_buffer(pctx, tex, pbo, 0, 45 * 4, 0, 0, &partial);
-      CHECK(ctx->batch != NULL && agx_batch_is_compute(ctx->batch));
-      CHECK(ctx->batch->cdm.current > cdm_after_full);
+      writer = agx_writer_get(ctx, agx_resource(tex)->bo->handle);
+      CHECK(writer != NULL);
+      if (staging) {
+         CHECK(!agx_batch_is_compute(writer) && writer->draws > 0);
+      } else {
+         CHECK(agx_batch_is_compute(writer));
+         CHECK(!writer->native_rejected);
+         CHECK(writer->cdm.current > cdm_after_full);
+      }
+      CHECK(agx_resource_valid(agx_resource(tex), 0));
+      CHECK(agx_resource(tex)->layout.compressed);
+      pctx->flush(pctx, NULL, 0);
+
+      /* Also verify 1-channel 8-bit compressed upload (R8_UNORM -> R8_UINT PBE). */
+      struct pipe_resource tex_r8_templ = tex_templ;
+      tex_r8_templ.format = PIPE_FORMAT_R8_UNORM;
+      struct pipe_resource *tex_r8 = screen->resource_create(screen, &tex_r8_templ);
+      CHECK(tex_r8 != NULL);
+      CHECK(agx_resource(tex_r8)->layout.compressed);
+      pctx->image_copy_buffer(pctx, tex_r8, pbo, 0, 256, 0, 0, &full);
+      writer = agx_writer_get(ctx, agx_resource(tex_r8)->bo->handle);
+      CHECK(writer != NULL);
+      if (staging) {
+         CHECK(!agx_batch_is_compute(writer) && writer->draws > 0);
+      } else {
+         CHECK(agx_batch_is_compute(writer));
+         CHECK(!writer->native_rejected);
+         CHECK(writer->cdm.current > (uint8_t *)agx_bo_map(writer->cdm.bo));
+      }
+      CHECK(agx_resource_valid(agx_resource(tex_r8), 0));
+      pctx->flush(pctx, NULL, 0);
+      pipe_resource_reference(&tex_r8, NULL);
 
       /* A 3D texture also bound as a shader image stays uncompressed and
        * GPU-tiled, so it takes the Morton compute path. */
@@ -218,11 +271,11 @@ check_shim_paths(void)
       CHECK(tex3d != NULL);
       CHECK(agx_resource(tex3d)->layout.tiling == AIL_TILING_GPU);
       CHECK(!agx_resource(tex3d)->layout.compressed);
-      uint8_t *cdm_before_3d = ctx->batch->cdm.current;
       struct pipe_box box3d = {.width = 64, .height = 64, .depth = 2};
       pctx->image_copy_buffer(pctx, tex3d, pbo, 0, 64 * 4, 64 * 64 * 4, 0, &box3d);
       CHECK(ctx->batch != NULL && agx_batch_is_compute(ctx->batch));
-      CHECK(ctx->batch->cdm.current > cdm_before_3d);
+      CHECK(ctx->batch->cdm.current >
+            (uint8_t *)agx_bo_map(ctx->batch->cdm.bo));
       CHECK(agx_resource_valid(agx_resource(tex3d), 0));
 
       pctx->flush(pctx, NULL, 0);

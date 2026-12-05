@@ -2634,6 +2634,33 @@ struct hk_uploader {
 
    /* Current backing BO is mapped CPU write-back (AGX_BO_WRITEBACK). */
    bool cpu_cached;
+
+   /* Contiguous writes deferred their per-upload cache cleans to
+    * vkEndCommandBuffer() (root uploader). */
+   bool needs_clean;
+};
+
+#define HK_G17P_COMPUTE_MAX_RANGES (4u + 2u * AGX3_UNIFORM_DMA_MAX_SPANS)
+
+/* Per-command-buffer steady-state compute launch cache: when consecutive
+ * native AGX3 dispatches reuse the same shader and non-push descriptor state,
+ * reuse the published Ioto program directly (exact root hit) or patch the
+ * cached loader inline on push-constant-only root updates. */
+struct hk_g17p_compute_launch_cache {
+   bool valid;
+   uint8_t kind;
+   uint16_t range_count;
+   uint16_t program_length;
+   uint32_t root_range_mask;
+   const struct hk_shader *s;
+   const struct hk_linked_shader *linked;
+   const void *loader;
+   const uint8_t *program_bytes;
+   uint64_t root_ptr;
+   uint64_t texture_pointers;
+   uint64_t non_push_generation;
+   struct agx3_compute_program launch;
+   struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
 };
 
 /*
@@ -2684,6 +2711,9 @@ struct hk_cmd_buffer {
     * state.gfx (g17p_ioto..g17p_spilled_rt_descs) is populated, so AGX2 and
     * compute-only recordings skip clearing their 8.5 KiB on reset. */
    bool g17p_gfx_caches_used;
+
+   struct hk_g17p_compute_launch_cache g17p_cs_cache;
+   bool g17p_cs_cache_used;
 
    /* Ray-tracing bind point state lives outside `state` so graphics and
     * compute recordings skip clearing and tearing down its descriptors. */
@@ -4593,7 +4623,7 @@ static inline bool
 hk_sync_image_class(const struct hk_cmd_buffer *cmd)
 {
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   return agx_chip_g17p_or_m5(chip);
+   return agx_chip_native_or_m5(chip);
 }
 
 /* AGX2 returns its shader-base-relative USC offset.  G17P returns the absolute
@@ -4636,6 +4666,23 @@ uint64_t hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd,
                                       bool task);
 uint64_t hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                              struct hk_linked_shader *linked);
+
+struct hk_agx2_vs_usc_template {
+   uint8_t *buf;
+   size_t size;
+   size_t draw_params_off;
+   size_t draw_id_off;
+   unsigned vbo_count;
+   bool has_draw_params;
+   bool has_draw_id;
+};
+
+bool hk_agx2_build_vs_usc_template(struct hk_cmd_buffer *cmd,
+                                   struct hk_shader *s,
+                                   struct hk_linked_shader *linked,
+                                   bool uses_base_param, bool uses_draw_id,
+                                   uint8_t *stack_buf, size_t stack_buf_size,
+                                   struct hk_agx2_vs_usc_template *out);
 uint64_t hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd,
                                           struct hk_shader *s,
                                           struct hk_linked_shader *linked);

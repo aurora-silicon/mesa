@@ -714,11 +714,21 @@ agx_dev_g15_spill_launch(const struct agx_device *dev)
 
 /* Whether this device may form native preambles/constant programs for
  * COMPUTE work: the chips qualified in the chip table, plus G15 whose
- * firmware takes the spill-carrying compute launch. The kernel bit says
- * nothing about render work, so render-side constant programs, fragment
- * preambles and epilog uniform exports stay on agx_chip_native_preamble(). */
+ * firmware takes the spill-carrying compute launch. */
 static inline bool
 agx_dev_native_compute_preamble(const struct agx_device *dev)
+{
+   return agx_chip_native_preamble(dev->chip) || agx_dev_g15_spill_launch(dev);
+}
+
+/* Whether this device may form native preambles/constant programs for
+ * graphics work (vertex constant programs, fragment constant programs, and
+ * epilog uniform-export constant programs): the chips qualified in the chip
+ * table, plus G15 running the 27.2-era firmware identified by
+ * agx_dev_g15_spill_launch(). Legacy G15 firmware (RTKit 2419) stays on
+ * no-preamble. */
+static inline bool
+agx_dev_native_graphics_preamble(const struct agx_device *dev)
 {
    return agx_chip_native_preamble(dev->chip) || agx_dev_g15_spill_launch(dev);
 }
@@ -806,6 +816,13 @@ agx_m5_render_resources(const struct agx_device *dev)
 {
    return agx_chip_g17_m5(dev->chip) &&
           (dev->params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES);
+}
+
+static inline bool
+agx_m5_compute_takes_scratch(const struct agx_device *dev)
+{
+   return agx_m5_render_resources(dev) &&
+          (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES);
 }
 
 /* Size of the render command passed to the kernel. drm_asahi_cmd_render grew

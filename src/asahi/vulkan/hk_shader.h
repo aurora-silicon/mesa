@@ -1116,7 +1116,7 @@ hk_agx3_compute_cprog_supported(enum agx_chip chip, bool native_preamble,
           tex_sampler_ok &&
           (agx_chip_g17_m5(chip) ||
            (hk_g17p_native_cprog_qualified(info) &&
-            !info->uses_ray_traversal && !info->uses_resource_info_query));
+            !info->uses_resource_info_query));
 }
 
 /* Whether a hardware vertex shader should attempt a native vertex constant
@@ -1259,6 +1259,10 @@ hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness,
 
 bool hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage,
                         unsigned nr_vbos, unsigned uniform_base);
+
+bool hk_nir_version_aligned_robust_loops(
+   nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
+   VkPipelineRobustnessBufferBehaviorEXT ubo_robust, bool soft_fault);
 
 bool hk_nir_g16_version_aligned_robust_loops(
    nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,

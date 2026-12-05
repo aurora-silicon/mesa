@@ -542,6 +542,7 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    cmd->uploader.root.offset = 0;
    cmd->uploader.root.capacity = 0;
    cmd->uploader.root.cpu_cached = false;
+   cmd->uploader.root.needs_clean = false;
    cmd->uploader.vdm.map = NULL;
    cmd->uploader.vdm.base = 0;
    cmd->uploader.vdm.offset = 0;
@@ -628,6 +629,10 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
       cmd->g17p_bg_eot_cache_next = 0;
       cmd->g17p_bg_eot_cache_used = false;
    }
+   if (cmd->g17p_cs_cache_used) {
+      cmd->g17p_cs_cache.valid = false;
+      cmd->g17p_cs_cache_used = false;
+   }
    if (unlikely(cmd->used_rt)) {
       memset(&cmd->rt, 0, sizeof(cmd->rt));
       cmd->used_rt = false;
@@ -682,6 +687,7 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
    hk_flush_deferred_clears(cmd);
    cmd->state.cs.cdm_barrier_full_needed = true;
    cmd->state.cs.cdm_stream_has_images = true;
+   cmd->g17p_cs_cache.valid = false;
 
    /* Secondary command buffers are materialized by replaying their common
     * command queues into the primary.  Their last bound state is therefore
@@ -1288,6 +1294,18 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
       }
    }
    cleaned |= hk_ioto_arena_clean(cmd);
+   if (cmd->uploader.root.needs_clean) {
+      list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.root.bos, link) {
+         size_t size = bo->size;
+         if (cmd->uploader.root.map == bo->map)
+            size = MIN2(size, cmd->uploader.root.offset);
+         if (size) {
+            util_flush_range_no_fence(bo->map, size);
+            cleaned = true;
+         }
+      }
+      cmd->uploader.root.needs_clean = false;
+   }
    if (!cleaned && list_is_empty(&cmd->uploader.root.bos))
       return false;
 
@@ -1706,23 +1724,29 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * the previous launch's trailing barrier word in place (hk_cmd_dispatch.c).
        * Non-AGX2 command streams (such as G18G/HAL300), fullcdmbarrier, and
        * open graphics batches still end the compute stream as on the base. */
-      if (cmd->current_cs.cs && cmd->current_cs.cs->imm_writes.size) {
-         uint8_t src_kinds, dst_kinds;
-         hk_sync_dependency_kinds(pDependencyInfo, false, &src_kinds,
-                                  &dst_kinds);
-         if (src_kinds & HK_SYNC_XFER)
-            hk_dispatch_imm_writes(cmd, cmd->current_cs.cs);
-      }
+      uint8_t src_kinds, dst_kinds;
+      hk_sync_dependency_kinds(pDependencyInfo, hk_sync_image_class(cmd),
+                               &src_kinds, &dst_kinds);
+      if (cmd->current_cs.cs && cmd->current_cs.cs->imm_writes.size &&
+          (src_kinds & HK_SYNC_XFER))
+         hk_dispatch_imm_writes(cmd, cmd->current_cs.cs);
       if (hk_cdm_record_pipeline_barrier(cmd, pDependencyInfo))
          hk_cmd_buffer_end_compute(cmd);
 
       hk_cmd_buffer_end_graphics(cmd);
-      /* Preserve the same conservative ordering in the shared submit graph,
-       * including kernels that advertise exact prior barriers on AGX2. */
+      /* On serialized AGX2 queues, the submit wire header preserves full
+       * prefix ordering on both engines; record the barrier's exact stage
+       * classes so queue->sync.stage_overlap can keep fragment-only
+       * dependencies out of the tiling prefix. Other non-native chips keep
+       * the conservative HK_SYNC_ALL barrier. */
       uint8_t init_dst;
       const bool init =
          brl_discard_init_prepare(cmd, pDependencyInfo, &init_dst);
-      hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
+      if (agx_chip_command_stream_generation(dev->dev.chip) ==
+          AGX_CS_GENERATION_AGX2)
+         hk_sync_barrier(cmd, src_kinds, dst_kinds);
+      else
+         hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
       if (init)
          brl_discard_init_record(cmd, pDependencyInfo, init_dst);
       return;
@@ -4251,8 +4275,7 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, struct hk_g17p_launch *launch,
    uint16_t push_min_B = HK_MAX_PUSH_SIZE;
    uint16_t push_max_B = 0;
    bool all_inline_push =
-      (agx_chip_native_hal200(dev->dev.chip) ||
-       agx_chip_g17_m5(dev->dev.chip)) &&
+      agx_chip_native_or_m5(dev->dev.chip) &&
       s->info.stage == MESA_SHADER_VERTEX && !s->b.info.has_preamble &&
       !s->info.agx3_gen1_fragment_rq && !gfx->g17p_hoisted_preamble_va &&
       count > 0;
@@ -5666,19 +5689,8 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
          bool ok_patch = true;
          for (unsigned r = 0; r < range_count; ++r) {
             uint32_t want = (uint32_t)ranges[r].address;
-            unsigned matches = 0;
-            for (unsigned o = 0; o + 6 <= published_size; o += 2) {
-               uint8_t op = cb[o] & 0x7fu;
-               if (op != 0x11u && op != 0x51u)
-                  continue;
-               uint32_t v;
-               memcpy(&v, cb + o + 2, 4);
-               if (v == want) {
-                  lo_off[r] = (uint16_t)(o + 2);
-                  matches++;
-               }
-            }
-            if (matches != 1) {
+            if (agx3d_ioto_find_ldimm_u32(cb, published_size, want,
+                                          &lo_off[r]) != 1) {
                ok_patch = false;
                break;
             }
@@ -5788,6 +5800,105 @@ hk_agx3_upload_graphics_program_slow(
    return 0;
 }
 
+static size_t
+hk_agx2_vs_usc_max_size(const struct hk_shader *s)
+{
+   unsigned constant_push_ranges = DIV_ROUND_UP(s->b.info.rodata.size_16, 64);
+   unsigned push_ranges = 2;
+   unsigned stage_ranges = 3;
+
+   return agx_usc_size(constant_push_ranges + push_ranges + stage_ranges + 4);
+}
+
+static size_t
+hk_agx2_pack_vs_usc_into(uint8_t *dst, size_t dst_size,
+                         const struct hk_shader *s,
+                         const struct hk_linked_shader *linked,
+                         uint64_t root_ptr, uint64_t draw_params,
+                         uint64_t draw_id_ptr, size_t *draw_params_off_out,
+                         size_t *draw_id_off_out, unsigned *vbo_count_out)
+{
+   struct agx_usc_builder b = agx_usc_builder(dst, dst_size);
+   unsigned count =
+      DIV_ROUND_UP(BITSET_LAST_BIT(s->info.vs.attrib_components_read), 4);
+
+   if (vbo_count_out)
+      *vbo_count_out = count;
+
+   if (count) {
+      /* One USC uniform record covers at most 64 halves: 16 attribute
+       * bases or 32 clamps. Beyond 16 attributes, split like
+       * agx_usc_immediates() does for rodata. */
+      hk_usc_uniform_split(
+         &b, AGX_ABI_VUNI_VBO_BASE(0), 4 * count,
+         root_ptr + hk_root_descriptor_offset(draw.attrib_base));
+
+      hk_usc_uniform_split(
+         &b, AGX_ABI_VUNI_VBO_CLAMP(count, 0), 2 * count,
+         root_ptr + hk_root_descriptor_offset(draw.attrib_clamps));
+   }
+
+   if (draw_params) {
+      if (draw_params_off_out)
+         *draw_params_off_out = (size_t)(b.head - dst);
+      agx_usc_uniform(&b, AGX_ABI_VUNI_FIRST_VERTEX(count), 4, draw_params);
+   }
+
+   if (draw_id_ptr) {
+      if (draw_id_off_out)
+         *draw_id_off_out = (size_t)(b.head - dst);
+      agx_usc_uniform(&b, AGX_ABI_VUNI_DRAW_ID(count), 1, draw_id_ptr);
+   }
+
+   if (linked->sw_indexing) {
+      agx_usc_uniform(&b, AGX_ABI_VUNI_VERTEX_PARAMS(count), 4,
+                      root_ptr + hk_root_descriptor_offset(draw.vertex_params));
+   }
+
+   unsigned root_unif = AGX_ABI_VUNI_COUNT_VK(count);
+   agx_usc_uniform(&b, root_unif, 4 * (1 + s->info.set_count), root_ptr);
+   agx_usc_push_blob(&b, linked->usc.data, linked->usc.size);
+   return (size_t)(b.head - dst);
+}
+
+bool
+hk_agx2_build_vs_usc_template(struct hk_cmd_buffer *cmd, struct hk_shader *s,
+                              struct hk_linked_shader *linked,
+                              bool uses_base_param, bool uses_draw_id,
+                              uint8_t *stack_buf, size_t stack_buf_size,
+                              struct hk_agx2_vs_usc_template *out)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (agx_chip_command_stream_generation(dev->dev.chip) !=
+       AGX_CS_GENERATION_AGX2) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return false;
+   }
+
+   assert(s->info.stage == MESA_SHADER_VERTEX);
+   const size_t max_size = hk_agx2_vs_usc_max_size(s);
+   uint8_t *buf = max_size <= stack_buf_size ? stack_buf : malloc(max_size);
+   if (!buf) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return false;
+   }
+
+   *out = (struct hk_agx2_vs_usc_template){
+      .buf = buf,
+      .has_draw_params = uses_base_param,
+      .has_draw_id = uses_draw_id,
+   };
+
+   /* Non-zero aligned placeholders force emission of the per-draw uniform
+    * records at deterministic offsets; each draw overwrites them before
+    * copying to WC USC memory. */
+   out->size = hk_agx2_pack_vs_usc_into(
+      buf, max_size, s, linked, cmd->state.gfx.root,
+      uses_base_param ? 4 : 0, uses_draw_id ? 4 : 0,
+      &out->draw_params_off, &out->draw_id_off, &out->vbo_count);
+   return true;
+}
+
 static ATTRIBUTE_NOINLINE uint64_t
 hk_agx2_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_device *dev,
                          struct hk_shader *s, struct hk_linked_shader *linked)
@@ -5800,65 +5911,40 @@ hk_agx2_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_device *dev,
 
    mesa_shader_stage sw_stage = s->info.stage;
 
-   unsigned constant_push_ranges = DIV_ROUND_UP(s->b.info.rodata.size_16, 64);
-   unsigned push_ranges = 2;
-   unsigned stage_ranges = 3;
-
-   size_t usc_size =
-      agx_usc_size(constant_push_ranges + push_ranges + stage_ranges + 4);
+   size_t usc_size = hk_agx2_vs_usc_max_size(s);
    struct agx_ptr t = hk_pool_usc_alloc(cmd, usc_size, 64);
    if (!t.cpu)
       return 0;
 
-   struct agx_usc_builder b = agx_usc_builder(t.cpu, usc_size);
+   static_assert(offsetof(struct hk_root_descriptor_table, root_desc_addr) == 0,
+                 "self-reflective");
 
+   if (sw_stage == MESA_SHADER_VERTEX) {
+      hk_agx2_pack_vs_usc_into(t.cpu, usc_size, s, linked, cmd->state.gfx.root,
+                               cmd->state.gfx.draw_params,
+                               cmd->state.gfx.draw_id_ptr, NULL, NULL, NULL);
+      return agx_usc_addr(&dev->dev, t.gpu);
+   }
+
+   struct agx_usc_builder b = agx_usc_builder(t.cpu, usc_size);
    uint64_t root_ptr;
 
    if (sw_stage == MESA_SHADER_COMPUTE) {
+      const uint64_t constant_data =
+         hk_cmd_upload_constants(cmd, s, MESA_SHADER_COMPUTE);
+      if (s->data_size && !constant_data)
+         return 0;
+      if (cmd->state.cs.descriptors.root.cs.constant_data_addr != constant_data) {
+         cmd->state.cs.descriptors.root.cs.constant_data_addr = constant_data;
+         hk_root_mark_dirty(&cmd->state.cs.descriptors);
+      }
       root_ptr = hk_cmd_buffer_upload_compute_root(cmd, s);
    } else {
       root_ptr = cmd->state.gfx.root;
    }
 
-   static_assert(offsetof(struct hk_root_descriptor_table, root_desc_addr) == 0,
-                 "self-reflective");
-
    unsigned root_unif = 0;
-   if (sw_stage == MESA_SHADER_VERTEX) {
-      unsigned count =
-         DIV_ROUND_UP(BITSET_LAST_BIT(s->info.vs.attrib_components_read), 4);
-
-      if (count) {
-         /* One USC uniform record covers at most 64 halves: 16 attribute
-          * bases or 32 clamps. Beyond 16 attributes, split like
-          * agx_usc_immediates() does for rodata. */
-         hk_usc_uniform_split(
-            &b, AGX_ABI_VUNI_VBO_BASE(0), 4 * count,
-            root_ptr + hk_root_descriptor_offset(draw.attrib_base));
-
-         hk_usc_uniform_split(
-            &b, AGX_ABI_VUNI_VBO_CLAMP(count, 0), 2 * count,
-            root_ptr + hk_root_descriptor_offset(draw.attrib_clamps));
-      }
-
-      if (cmd->state.gfx.draw_params) {
-         agx_usc_uniform(&b, AGX_ABI_VUNI_FIRST_VERTEX(count), 4,
-                         cmd->state.gfx.draw_params);
-      }
-
-      if (cmd->state.gfx.draw_id_ptr) {
-         agx_usc_uniform(&b, AGX_ABI_VUNI_DRAW_ID(count), 1,
-                         cmd->state.gfx.draw_id_ptr);
-      }
-
-      if (linked->sw_indexing) {
-         agx_usc_uniform(
-            &b, AGX_ABI_VUNI_VERTEX_PARAMS(count), 4,
-            root_ptr + hk_root_descriptor_offset(draw.vertex_params));
-      }
-
-      root_unif = AGX_ABI_VUNI_COUNT_VK(count);
-   } else if (sw_stage == MESA_SHADER_FRAGMENT) {
+   if (sw_stage == MESA_SHADER_FRAGMENT) {
       if (agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer)) {
          hk_usc_upload_spilled_rt_descs(&b, cmd);
       }
