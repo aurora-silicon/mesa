@@ -3181,7 +3181,8 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    agx_scratch_init(agx_device(screen), &ctx->scratch_cs);
 
    if (!(flags & PIPE_CONTEXT_PREFER_THREADED) ||
-       (flags & PIPE_CONTEXT_COMPUTE_ONLY))
+       (flags & PIPE_CONTEXT_COMPUTE_ONLY) ||
+       dev->chip == AGX_CHIP_G16G)
       return pctx;
 
    struct pipe_context *tc = threaded_context_create(
