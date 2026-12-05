@@ -3062,6 +3062,14 @@ hk_g17p_block_mip_region(struct hk_cmd_buffer *cmd, struct hk_image *src,
       DIV_ROUND_UP((uint32_t)region->dstOffsets[1].x, HK_G17P_BLOCK_MIP_TILE),
       DIV_ROUND_UP((uint32_t)region->dstOffsets[1].y, HK_G17P_BLOCK_MIP_TILE),
       1);
+   if (cmd->current_cs.cs) {
+      hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
+                                hk_image_base_address(src, 0),
+                                src->planes[0].layout.size_B);
+      hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
+                                hk_image_base_address(dst, 0),
+                                dst->planes[0].layout.size_B);
+   }
 }
 
 /*
@@ -3689,6 +3697,14 @@ hk_compressed_mip_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
                              sizeof(push), &push);
 
       disp->CmdDispatch(handle, groups_x, groups_y, 1);
+      if (cmd->current_cs.cs) {
+         hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
+                                   hk_image_base_address(src, 0),
+                                   src->planes[0].layout.size_B);
+         hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
+                                   hk_image_base_address(dst, 0),
+                                   dst->planes[0].layout.size_B);
+      }
    }
 }
 
@@ -4157,36 +4173,42 @@ hk_g17p_compute_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
 
          libagx_mipmap_unorm8x4_odd_struct(
             cmd, agx_2d(width, height), AGX_BARRIER_ALL, args);
-         if (vk_command_buffer_has_error(&cmd->vk))
-            return;
-         continue;
+      } else {
+         const struct libagx_mipmap_unorm8x4_args args = {
+            .dest = hk_image_base_address(dst, 0) +
+                    ail_get_layer_level_B(dst_layout,
+                                          region->dstSubresource.baseArrayLayer,
+                                          dst_level),
+            .src = hk_image_base_address(src, 0) +
+                   ail_get_layer_level_B(src_layout,
+                                         region->srcSubresource.baseArrayLayer,
+                                         src_level),
+            .dest_width_px = width,
+            .dest_height_px = height,
+            .src_scale_x = src_width == width ? 1 : 2,
+            .src_scale_y = src_height == height ? 1 : 2,
+            .dest_tiles_per_row = dst_tile_config.tiles_per_row,
+            .src_tiles_per_row = src_tile_config.tiles_per_row,
+            .dest_tile_width_log2 = dst_tile_config.tile_width_log2,
+            .dest_tile_height_log2 = dst_tile_config.tile_height_log2,
+            .src_tile_width_log2 = src_tile_config.tile_width_log2,
+            .src_tile_height_log2 = src_tile_config.tile_height_log2,
+         };
+
+         libagx_mipmap_unorm8x4_struct(cmd, agx_2d(width, height),
+                                       AGX_BARRIER_ALL, args);
       }
-
-      const struct libagx_mipmap_unorm8x4_args args = {
-         .dest = hk_image_base_address(dst, 0) +
-                 ail_get_layer_level_B(dst_layout,
-                                       region->dstSubresource.baseArrayLayer,
-                                       dst_level),
-         .src = hk_image_base_address(src, 0) +
-                ail_get_layer_level_B(src_layout,
-                                      region->srcSubresource.baseArrayLayer,
-                                      src_level),
-         .dest_width_px = width,
-         .dest_height_px = height,
-         .src_scale_x = src_width == width ? 1 : 2,
-         .src_scale_y = src_height == height ? 1 : 2,
-         .dest_tiles_per_row = dst_tile_config.tiles_per_row,
-         .src_tiles_per_row = src_tile_config.tiles_per_row,
-         .dest_tile_width_log2 = dst_tile_config.tile_width_log2,
-         .dest_tile_height_log2 = dst_tile_config.tile_height_log2,
-         .src_tile_width_log2 = src_tile_config.tile_width_log2,
-         .src_tile_height_log2 = src_tile_config.tile_height_log2,
-      };
-
-      libagx_mipmap_unorm8x4_struct(cmd, agx_2d(width, height),
-                                    AGX_BARRIER_ALL, args);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
+
+      if (cmd->current_cs.cs) {
+         hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
+                                   hk_image_base_address(src, 0),
+                                   src->planes[0].layout.size_B);
+         hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
+                                   hk_image_base_address(dst, 0),
+                                   dst->planes[0].layout.size_B);
+      }
    }
 }
 
