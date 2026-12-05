@@ -1329,12 +1329,15 @@ agx_chip_gen9_color_compression(enum agx_chip chip)
 
 /*
  * Whether extended Gen9 compressed shapes (2x/4x attachments, layered/cube/3D,
- * 16-byte texels) are enabled: shared across all admitted AGX3B / Gen9 parts.
+ * 16-byte texels, arbitrary mip chains) are enabled. Scoped to G17P
+ * (A18 Pro / M4 Pro / M4 Max); G16G keeps single-sample 2D <= 8-byte colour
+ * compression plus UNORM8x4 compute-generated mip chains via
+ * agx_chip_gen9_color_compression().
  */
 static inline bool
 agx_chip_gen9_extended_compression(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip);
+   return chip == AGX_CHIP_G17P;
 }
 
 /*
