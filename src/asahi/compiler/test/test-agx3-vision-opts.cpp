@@ -3266,3 +3266,53 @@ TEST(AGX3VisionOpts, MergeWordLoadsVectorsAndAcrossIcmpsel)
       ralloc_free(mem);
    }
 }
+
+TEST(AGX3VisionOpts, MergeWordLoadsPreservesScalarG18gDistance)
+{
+   for (bool emit_agx3d : {false, true}) {
+      SCOPED_TRACE(emit_agx3d);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.emit_agx3d = emit_agx3d;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index idx = agx_mov_imm(b, 32, 3);
+      auto load_word = [&](int32_t byte_offset) {
+         agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *load =
+            agx_device_load_to(b, dst, base, idx, AGX_FORMAT_I32, 1, 2, false);
+         load->memory_byte_offset = byte_offset;
+         return dst;
+      };
+
+      agx_index acc = load_word(0);
+      /* The first pair spans five instructions. G18G stops there, while the
+       * full four-word run fits M5's distance budget. */
+      for (unsigned i = 0; i < 4; ++i)
+         acc = agx_iadd(b, acc, idx, 0);
+      agx_index word1 = load_word(4);
+      agx_index word2 = load_word(8);
+      agx_index word3 = load_word(12);
+      acc = agx_iadd(b, acc, word1, 0);
+      acc = agx_iadd(b, acc, word2, 0);
+      agx_unit_test(b, agx_iadd(b, acc, word3, 0));
+
+      EXPECT_TRUE(agx3_merge_m5_word_loads(b->shader));
+      std::vector<unsigned> masks;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            masks.push_back(I->mask);
+      }
+
+      const std::vector<unsigned> expected =
+         emit_agx3d ? std::vector<unsigned>{0x1, 0x3, 0x1}
+                    : std::vector<unsigned>{0xf};
+      EXPECT_EQ(masks, expected);
+      agx_validate(b->shader, "merge word load distances");
+      ralloc_free(mem);
+   }
+}

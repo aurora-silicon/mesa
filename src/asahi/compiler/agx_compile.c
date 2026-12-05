@@ -15262,6 +15262,7 @@ static bool
 agx3_merge_word_window(agx_context *ctx, agx_instr **window,
                        const unsigned *position, unsigned n)
 {
+   const bool expanded = !ctx->key->dev.emit_agx3d;
    bool progress = false;
    BITSET_DECLARE(done, 64) = {0};
    assert(n <= 64);
@@ -15292,19 +15293,28 @@ agx3_merge_word_window(agx_context *ctx, agx_instr **window,
          unsigned run_loads = 0;
          unsigned total_words = agx_channels(group[a].load->dest[0]);
          run[run_loads++] = a;
+         unsigned legacy_lo = group[a].order, legacy_hi = legacy_lo;
 
          for (unsigned k = a + 1; k < m && total_words < 4; ++k) {
             if (BITSET_TEST(used, k))
                continue;
             const int off = group[k].load->memory_byte_offset;
             const int want = base + 4 * (int)total_words;
-            if (off < want)
+            if (expanded && off < want)
                continue;
-            if (off > want)
+            if (off != want)
                break;
             const unsigned comps = agx_channels(group[k].load->dest[0]);
             if (total_words + comps > 4)
                continue;
+            /* Preserve the scalar path's per-prefix distance check. */
+            if (!expanded) {
+               const unsigned order = group[k].order;
+               legacy_lo = MIN2(legacy_lo, order);
+               legacy_hi = MAX2(legacy_hi, order);
+               if (legacy_hi - legacy_lo > 2u * (total_words + 1))
+                  break;
+            }
             run[run_loads++] = k;
             total_words += comps;
          }
