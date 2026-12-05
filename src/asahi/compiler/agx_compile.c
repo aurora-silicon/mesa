@@ -14065,9 +14065,12 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
 
    /* Fuse nested guards, hoist independent load/test prefixes across pure
     * ifs to overlap memory latency, and coalesce adjacent expensive
-    * divergent ifs under a combined fast-path guard. Runs across AGX2
-    * compute, AGX3B and AGX3C (excluding G18G). */
-   if (!single_block && runtime_loop_opts) {
+    * divergent ifs under a combined fast-path guard. Runs across AGX3B and
+    * AGX3C (excluding G18G). Not on AGX2: the combined guard adds divergent
+    * branches there (FAST-16 corner detector: 12 -> 16 if_icmp, 12 -> 21
+    * pop_exec, +10 instructions, 2% slower on G14G) and the dense ring
+    * kernel is smaller without it. */
+   if (!single_block && (byte_indices || m5) && !g18_scans) {
       bool guarded = false;
       NIR_PASS(guarded, nir, agx_nir_opt_guard_chains);
       if (guarded) {
