@@ -761,6 +761,15 @@ typedef struct {
    /* M5 CEM owns halves 8..15, beyond CF/shuffle/parallel-copy scratch. */
    bool agx3_cem_low_scratch;
 
+   /* Speculative occupancy-tier cap and compute split-remat controls for
+    * near-tier AGX3C rematerialization retries. */
+   unsigned occupancy_remat_cap;
+   bool compute_split_remat;
+   enum agx_m5_sample_sched_mode {
+      AGX_M5_SAMPLE_SCHED_DEFAULT = 0,
+      AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
+   } sample_sched_mode;
+
    /* A remat-only spill pass left a value in memory. The remat-only spiller
     * keeps every value it cannot rematerialize in a register, so this is a
     * backstop for memory values that other paths create; when set, register
@@ -794,6 +803,8 @@ typedef struct {
     * how many loop entries kept results in flight, and how many wait
     * carriers it emitted inside loops (agx3_pack_program()). */
    bool agx3_loop_entry_drain_all;
+   /* Try keeping the state carried out of a proven all-break footer. */
+   bool agx3_join_all_break_footers;
    unsigned agx3_kept_loop_entries;
    unsigned agx3_loop_carriers;
    /* Pack with an if's arms draining at their ends instead of joining, and
@@ -1497,6 +1508,26 @@ agx_reserved_registers(const agx_context *ctx)
       return 0;
 }
 
+/* In a pressure trial, a killed split can transfer the vector's
+ * registers to its lanes without keeping two copies live at once. The trial
+ * fails if a lane's physical constraints prevent coalescing.
+ */
+static inline bool
+agx_trial_coalesces_split(const agx_context *ctx, const agx_instr *I)
+{
+   return ((ctx->occupancy_remat_cap && ctx->stage == MESA_SHADER_FRAGMENT) ||
+           (ctx->compute_split_remat && ctx->stage == MESA_SHADER_COMPUTE)) &&
+          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          !ctx->key->dev.emit_agx3d && I->op == AGX_OPCODE_SPLIT &&
+          I->src[0].kill;
+}
+
+bool agx_remat_high_pressure_chains(agx_context *ctx);
+bool agx_m5_sampled_sched_better(const struct agx_shader_info *base,
+                                 const struct agx_shader_info *cand);
+bool agx_m5_fragment_remat_better(const struct agx_shader_info *base,
+                                  const struct agx_shader_info *cand);
+
 void agx_spill(agx_context *ctx, unsigned k, bool remat_only);
 bool agx_fold_agx3_spill_constant_phis(agx_context *ctx);
 void agx_repair_ssa(agx_context *ctx);
@@ -1750,6 +1781,9 @@ bool agx_nir_coalesce_preamble_half_exports(nir_shader *s, unsigned reserved,
  */
 #define AGX3_SMP_HANDLE_MAX_HALF 252
 
+bool agx_nir_shrink_high_zero_hi_preamble_exports(nir_shader *s, unsigned reserved,
+                                                  unsigned exports_end,
+                                                  unsigned *allocated_inout);
 bool agx_nir_place_preamble_handles_low(nir_shader *s, unsigned reserved,
                                          unsigned exports_end,
                                          unsigned *allocated,
