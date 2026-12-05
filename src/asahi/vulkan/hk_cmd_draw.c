@@ -6705,6 +6705,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
 
    if (likely(bg_eot_cache && bg_eot_cache->valid_variants == 0xfu &&
               !dev->frame_anatomy)) {
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+
       render->cr.bg.main = bg_eot_cache->program[0];
       render->cr.bg.partial = bg_eot_cache->program[1];
       render->cr.eot.main = bg_eot_cache->program[2];
