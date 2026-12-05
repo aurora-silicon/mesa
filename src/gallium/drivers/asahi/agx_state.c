@@ -16934,7 +16934,47 @@ agx_get_passthrough_gs(struct agx_context *ctx,
    }
    ralloc_free(prev);
 
-   struct agx_uncompiled_shader *cso = pipe_shader_from_nir(&ctx->base, gs);
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = gs,
+   };
+   if (gs->xfb_info) {
+      /* Compact output driver locations so register_index matches both
+       * nir_to_tgsi() and nir_tgsi_scan_shader() when agx_swtnl executes this
+       * passthrough geometry stage on the CPU. */
+      nir_assign_io_var_locations(gs, nir_var_shader_out);
+      const nir_xfb_info *xfb = gs->xfb_info;
+      const unsigned count = MIN2(xfb->output_count, PIPE_MAX_SO_OUTPUTS);
+      state.stream_output.num_outputs = count;
+      for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; ++i) {
+         state.stream_output.stride[i] =
+            gs->info.xfb_stride[i] ? gs->info.xfb_stride[i]
+                                   : xfb->buffers[i].stride / 4;
+      }
+      for (unsigned i = 0; i < count; ++i) {
+         struct pipe_stream_output *out = &state.stream_output.output[i];
+         unsigned reg = util_bitcount64(
+            gs->info.outputs_written & BITFIELD64_MASK(xfb->outputs[i].location));
+         nir_foreach_shader_out_variable(var, gs) {
+            const unsigned slots = glsl_count_attribute_slots(var->type, false);
+            if (xfb->outputs[i].location >= var->data.location &&
+                xfb->outputs[i].location < var->data.location + slots) {
+               reg = var->data.driver_location +
+                     (xfb->outputs[i].location - var->data.location);
+               break;
+            }
+         }
+         out->register_index = reg;
+         out->start_component = xfb->outputs[i].component_offset;
+         out->num_components = util_bitcount(xfb->outputs[i].component_mask);
+         out->output_buffer = xfb->outputs[i].buffer;
+         out->dst_offset = xfb->outputs[i].offset / 4;
+         out->stream = xfb->buffer_to_stream[out->output_buffer];
+      }
+   }
+
+   struct agx_uncompiled_shader *cso =
+      ctx->base.create_gs_state(&ctx->base, &state);
    cso->is_xfb_passthrough = xfb_passthrough;
    prev_cso->passthrough_progs[mode][poly_mode][edgeflags] = cso;
    return cso;
