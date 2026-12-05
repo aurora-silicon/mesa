@@ -2,12 +2,20 @@
 # SPDX-License-Identifier: MIT
 
 inc_include = [include_directories('.')]
+inc_winddk = include_directories('winddk')
 
 # Most things assume that Android headers are in the default include
 # path when compiling for Android so add the stub headers to
 # inc_include when using the stub.
 if with_android_stub
   inc_include += [include_directories('android_stub')]
+endif
+
+# drm-uapi/drm.h and sync_file.h include <sys/ioccom.h> off Linux; Windows
+# has none, so carry a stand-in (only the _IO* encoders) on every target's
+# include path.
+if host_machine.system() == 'windows'
+  inc_include += [include_directories('win32_stub')]
 endif
 
 if not with_glvnd and host_machine.system() != 'windows'

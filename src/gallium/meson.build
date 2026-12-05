@@ -237,6 +237,10 @@ endif
 if with_platform_haiku
   subdir('frontends/hgl')
 endif
+if with_gallium_st_d3d10umd
+  subdir('frontends/d3d10umd')
+  subdir('targets/d3d10umd')
+endif
 if with_platform_windows
   if with_gallium_asahi and get_option('aurora-d3d11-winddk-dir') != ''
     subdir('frontends/aurora_d3d11')

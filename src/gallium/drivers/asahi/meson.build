@@ -52,8 +52,8 @@ endif
 libasahi = static_library(
   'asahi',
   [files_asahi],
-  include_directories : [inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
-  c_args : [c_msvc_compat_args, '-Wno-c2x-extensions'],
+  include_directories : [inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, libasahi_lib_inc_win],
+  c_args : [c_msvc_compat_args, '-Wno-c2x-extensions', asahi_win_c_args],
   gnu_symbol_visibility : 'hidden',
   dependencies : asahi_gallium_deps,
 )

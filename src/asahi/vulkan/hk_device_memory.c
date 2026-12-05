@@ -327,10 +327,15 @@ hk_GetMemoryHostPointerPropertiesEXT(
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
    /* The application's own mapping is cacheable, and the GPU coherent with
-    * it: offer the cached types. */
+    * it: offer the cached types. The G18 render node has none (its maps are
+    * write-combined); its imports are the D3D UMD's WDDM allocations, so it
+    * offers the host-visible ones. */
+   const VkMemoryPropertyFlags host_flags =
+      pdev->g18 ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                : VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
    uint32_t type_bits = 0;
    for (unsigned t = 0; t < pdev->mem_type_count; t++) {
-      if (pdev->mem_types[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+      if (pdev->mem_types[t].propertyFlags & host_flags)
          type_bits |= 1u << t;
    }
 
@@ -784,17 +789,21 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    }
 
    /* Shadow map in case this is used for a sparse resident buffer. When sparse
-    * binding is not enabled on this device, or for a dedicated image allocation
-    * (which can never be bound to a buffer or accessed via BDA), nothing ever
-    * addresses the RO shadow VA, so skip the extra synchronous VM_BIND + paging
+    * binding is not enabled on this device, for a dedicated image allocation
+    * (which can never be bound to a buffer or accessed via BDA), or for a G18
+    * host import (which never backs sparse residency: its one range of leaves
+    * lets the render node tell an old import's leaves from a newer import of
+    * the same pages in agx_bo_free()), skip the RO shadow VM_BIND + paging
     * fence wait. */
    const VkMemoryDedicatedAllocateInfo *dedicated_info =
       vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
    const bool dedicated_image =
       dedicated_info && dedicated_info->image != VK_NULL_HANDLE;
+   const bool g18_host_import =
+      pdev->g18 && host_info && host_info->handleType;
    int ret = 0;
    if (dev->vk.enabled_features.sparseBinding && !dedicated_image &&
-       !mem->bo->has_ro_shadow) {
+       !g18_host_import && !mem->bo->has_ro_shadow) {
       ret = agx_bo_bind(&dev->dev, mem->bo,
                         agx_rw_addr_to_ro(&dev->dev, mem->bo->va->addr),
                         mem->bo->size, 0, DRM_ASAHI_BIND_READ);
