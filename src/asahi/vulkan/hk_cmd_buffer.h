@@ -1861,6 +1861,10 @@ struct hk_cs {
    /* G18G: a terminated M5 dispatch owns this stream; no record may follow
     * it, and the submission carries the stream's compute resources. */
    bool g18_dispatch_sealed;
+   /* Mandatory CDM stream boundary from a HOST-access barrier or
+    * FULLCDMBARRIER; do not merge a following CDM stream into this one at
+    * EndCommandBuffer or pack across it at submit time. */
+   bool cdm_barrier_split;
    struct drm_asahi_g18_compute_resources g18_compute_resources;
 
    /* Whether the sampler heap is required. Although we always must maintain the
@@ -4193,6 +4197,8 @@ hk_cmd_note_imm_write_query_range(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (hk_cmd_tracks_query_ranges(cmd))
       hk_cs_note_imm_write_query_range(cs, handle, start_B, size_B);
 }
+
+void hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd);
 
 static inline void
 hk_cs_destroy(struct hk_cs *cs)

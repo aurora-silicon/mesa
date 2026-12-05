@@ -643,6 +643,11 @@ test_boundary(void)
      !hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
                          false));
    g18_cs->g18_dispatch_sealed = false;
+   g18_cs->cdm_barrier_split = true;
+   T("G18G rejects cdm_barrier_split stream",
+     !hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
+                         false));
+   g18_cs->cdm_barrier_split = false;
    g18_cs->strong_flush_end = NULL;
    T("G18G rejects stream without strong-flush tail",
      !hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
@@ -1692,6 +1697,8 @@ test_compute_pair_stream_safety(void)
 
    cs = base; cs.g18_dispatch_sealed = true;
    T("compute_pair rejects g18_dispatch_sealed", !hk_compute_pair_stream_eligible(&cs));
+   cs = base; cs.cdm_barrier_split = true;
+   T("compute_pair rejects cdm_barrier_split", !hk_compute_pair_stream_eligible(&cs));
 
    cs = base; cs.imm_writes.size = 16;
    T("compute_pair rejects imm_writes", !hk_compute_pair_stream_eligible(&cs));

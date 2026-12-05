@@ -1156,8 +1156,8 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
  * does not wait for stays separate (hk_sync_merge_delays()): merged, the
  * earlier work would wait for that render too.
  */
-static void
-merge_control_streams(struct hk_cmd_buffer *cmd)
+void
+hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool g18 = dev->dev.chip == AGX_CHIP_G18G;
@@ -1178,6 +1178,7 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
                            AGX_CDM_STREAM_LINK_LENGTH));
       if (cs->type == HK_CS_CDM && last && last->type == HK_CS_CDM &&
           g18_merge_ok &&
+          !last->cdm_barrier_split &&
           !last->g18_dispatch_sealed && !cs->g18_dispatch_sealed &&
           !last->timestamp.end.handle &&
           !(last->timestamp.start.handle && cs->g17p_timestamp_query) &&
@@ -1192,6 +1193,7 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
 
          hk_sync_merge(cmd, last, cs);
          hk_cs_merge_cdm(last, cs);
+         last->cdm_barrier_split |= cs->cdm_barrier_split;
          list_del(&cs->node);
          hk_cs_destroy(cs);
       } else {
@@ -1347,7 +1349,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
       cmd->render_pack.tail_open &&
       cmd->render_pack.tail_epoch == cmd->sync.epoch;
    if (likely(!(dev->dev.debug & AGX_DBG_NOMERGE))) {
-      merge_control_streams(cmd);
+      hk_cmd_buffer_merge_control_streams(cmd);
    }
    if (rpack_tail_clean)
       cmd->render_pack.tail_epoch = cmd->sync.epoch;

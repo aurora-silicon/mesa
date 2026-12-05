@@ -942,11 +942,19 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
     * submit boundary; hk_sync_check_cs() still splits the stream if a later
     * dependency orders it after later work. */
    struct hk_cs *cs = cmd->current_cs.cs;
-   if (cs_gen == AGX_CS_GENERATION_HAL300 && !HK_PERF(dev, FULLCDMBARRIER) &&
-       !gfx_open && cs && cs->stats.cmds > 0 && !cs->g18_dispatch_sealed &&
-       !cs->imm_writes.size && !cs->query_reset_pending &&
-       !cs->timestamp.end.handle && !hk_sync_dependency_has_host_access(dep))
-      return false;
+   const bool host_barrier = hk_sync_dependency_has_host_access(dep);
+   const bool full_cdm_barrier = HK_PERF(dev, FULLCDMBARRIER);
+   if (cs_gen == AGX_CS_GENERATION_HAL300) {
+      if (cs && cs->stats.cmds > 0 && (host_barrier || full_cdm_barrier)) {
+         cs->cdm_barrier_split = true;
+         return true;
+      }
+      if (!full_cdm_barrier && !gfx_open && cs && cs->stats.cmds > 0 &&
+          !cs->g18_dispatch_sealed && !cs->imm_writes.size &&
+          !cs->query_reset_pending && !cs->timestamp.end.handle &&
+          !host_barrier)
+         return false;
+   }
 
    return !track || gfx_open;
 }
