@@ -24,11 +24,24 @@
 #include "vk_drm_syncobj.h"
 
 #include <sched.h>
+#ifdef HAVE_LIBDRM
 #include <xf86drm.h>
+#endif
 
 #include "drm-uapi/drm.h"
 
+/*
+ * honeykrisp-h1-execution.md SS3.3: libsync.h needs <poll.h>/<sys/ioctl.h>/
+ * <unistd.h> (util/libsync.h:33-40), none of which exist on Windows. Only
+ * the two fd/dma-buf-only fallback paths below (spin_wait_for_sync_file,
+ * vk_drm_copy_sync_file_payloads) use it -- both unreachable through the
+ * ntagx provider (it always advertises timeline support unconditionally,
+ * so vk_device_has_timeline_syncobj() is always true for it, VERIFIED
+ * these two are only called from the has-no-timeline branches below).
+ */
+#ifdef HAVE_LIBDRM
 #include "util/libsync.h"
+#endif
 #include "util/os_time.h"
 #include "util/u_sync_provider.h"
 
@@ -208,6 +221,18 @@ vk_drm_syncobj_reset_many(struct vk_device *device,
    return VK_SUCCESS;
 }
 
+/*
+ * honeykrisp-h1-execution.md SS3.3: sync_has_sync_file/spin_wait_for_sync_file
+ * are the "no timeline support" fd-spin fallback (only caller,
+ * vk_drm_syncobj_wait_many below, takes this path only when
+ * !VK_SYNC_FEATURE_TIMELINE) -- unreachable through the ntagx provider
+ * (SS3.1: timeline_signal/timeline_wait are unconditionally non-NULL
+ * there), and needs util/libsync.h's close()/sync_merge() POSIX surface.
+ * The !HAVE_LIBDRM stub keeps the call site in vk_drm_syncobj_wait_many
+ * unconditional (same rationale as agx_bo_import's Windows stub,
+ * agx_device.c SS2.1 row ":266...").
+ */
+#ifdef HAVE_LIBDRM
 static VkResult
 sync_has_sync_file(struct vk_device *device, struct vk_sync *sync)
 {
@@ -277,6 +302,19 @@ spin_wait_for_sync_file(struct vk_device *device,
 
    return VK_SUCCESS;
 }
+#else /* !HAVE_LIBDRM */
+static VkResult
+spin_wait_for_sync_file(struct vk_device *device,
+                        uint32_t wait_count,
+                        const struct vk_sync_wait *waits,
+                        enum vk_sync_wait_flags wait_flags,
+                        uint64_t abs_timeout_ns)
+{
+   return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
+                    "non-timeline WAIT_PENDING sync-file spin-wait "
+                    "unsupported (no libdrm)");
+}
+#endif /* HAVE_LIBDRM */
 
 static VkResult
 vk_drm_syncobj_wait_many(struct vk_device *device,
@@ -285,6 +323,9 @@ vk_drm_syncobj_wait_many(struct vk_device *device,
                          enum vk_sync_wait_flags wait_flags,
                          uint64_t abs_timeout_ns)
 {
+   if (vk_device_is_lost(device))
+      return VK_ERROR_DEVICE_LOST;
+
    if ((wait_flags & VK_SYNC_WAIT_PENDING) &&
        !(waits[0].sync->type->features & VK_SYNC_FEATURE_TIMELINE)) {
       /* Sadly, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE was never implemented
@@ -325,7 +366,8 @@ vk_drm_syncobj_wait_many(struct vk_device *device,
    if (!(wait_flags & VK_SYNC_WAIT_ANY))
       syncobj_wait_flags |= DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
 
-   int err;
+   int err = 0;
+   VkResult result = VK_SUCCESS;
    if (wait_count == 0) {
       err = 0;
    } else if (wait_flags & VK_SYNC_WAIT_PENDING) {
@@ -333,11 +375,25 @@ vk_drm_syncobj_wait_many(struct vk_device *device,
        * syncobjs because the non-timeline wait doesn't support
        * DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE.
        */
-      err = device->sync->timeline_wait(device->sync, handles, wait_values,
-                                        wait_count, abs_timeout_ns,
-                                        syncobj_wait_flags |
-                                        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
-                                        NULL /* first_signaled */);
+      while (true) {
+         /* A submit thread may lose the device without ever publishing this
+          * payload. Periodically check device loss while retaining the
+          * caller's deadline; a healthy pending wait must not be shortened. */
+         if (vk_device_is_lost(device)) {
+            result = VK_ERROR_DEVICE_LOST;
+            break;
+         }
+
+         uint64_t wait_timeout_ns = MIN2(abs_timeout_ns,
+            os_time_get_absolute_timeout(100000000));
+         err = device->sync->timeline_wait(device->sync, handles, wait_values,
+                                           wait_count, wait_timeout_ns,
+                                           syncobj_wait_flags |
+                                           DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+                                           NULL /* first_signaled */);
+         if (!err || errno != ETIME || wait_timeout_ns == abs_timeout_ns)
+            break;
+      }
    } else if (has_timeline) {
       err = device->sync->timeline_wait(device->sync, handles, wait_values,
                                         wait_count, abs_timeout_ns,
@@ -353,8 +409,15 @@ vk_drm_syncobj_wait_many(struct vk_device *device,
    STACK_ARRAY_FINISH(handles);
    STACK_ARRAY_FINISH(wait_values);
 
+   if (result != VK_SUCCESS)
+      return result;
+
    if (err && errno == ETIME) {
       return VK_TIMEOUT;
+   } else if (err && errno == EIO) {
+      return vk_device_set_lost(
+         device,
+         "GPU output fence completed with a failed KMD outcome");
    } else if (err) {
       return vk_errorf(device, VK_ERROR_UNKNOWN,
                        "DRM_IOCTL_SYNCOBJ_WAIT failed: %m");
@@ -467,6 +530,14 @@ vk_drm_syncobj_move(struct vk_device *device,
    }
 }
 
+/*
+ * honeykrisp-h1-execution.md SS3.3: the sync-file merge path (sync_merge(),
+ * util/libsync.h-only). Only caller, vk_drm_syncobj_copy_payloads below,
+ * takes this branch only when !vk_device_has_timeline_syncobj(device) --
+ * unreachable through the ntagx provider (same reasoning as
+ * spin_wait_for_sync_file above). !HAVE_LIBDRM stub for the same reason.
+ */
+#ifdef HAVE_LIBDRM
 static VkResult
 vk_drm_copy_sync_file_payloads(struct vk_device *device,
                                uint32_t wait_count,
@@ -527,6 +598,19 @@ fail:
 
    return result;
 }
+#else /* !HAVE_LIBDRM */
+static VkResult
+vk_drm_copy_sync_file_payloads(struct vk_device *device,
+                               uint32_t wait_count,
+                               const struct vk_sync_wait *waits,
+                               uint32_t signal_count,
+                               const struct vk_sync_signal *signals)
+{
+   return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
+                    "non-timeline sync-file payload copy unsupported "
+                    "(no libdrm)");
+}
+#endif /* HAVE_LIBDRM */
 
 static VkResult
 vk_drm_syncobj_transfer_payloads(struct vk_device *device,

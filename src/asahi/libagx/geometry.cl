@@ -12,30 +12,71 @@
 #include "util/macros.h"
 #include "util/u_math.h"
 
-KERNEL(1)
+KERNEL(256)
 libagx_increment_ia(global uint32_t *ia_vertices,
                     global uint32_t *ia_primitives,
                     global uint32_t *vs_invocations, global uint32_t *c_prims,
                     global uint32_t *c_invs, constant uint32_t *draw,
-                    enum mesa_prim prim, unsigned verts_per_patch)
+                    enum mesa_prim prim, unsigned verts_per_patch,
+                    uint32_t stride_B, uint32_t draw_count)
 {
-   poly_increment_ia(ia_vertices, ia_primitives, vs_invocations, c_prims,
-                     c_invs, draw, prim, verts_per_patch);
+   uint tid = cl_global_id.x;
+   if (draw_count <= 1) {
+      if (tid == 0 && draw_count == 1) {
+         poly_increment_ia(ia_vertices, ia_primitives, vs_invocations, c_prims,
+                           c_invs, draw, prim, verts_per_patch);
+      }
+      return;
+   }
+
+   local uint scratch_v;
+   local uint scratch_p;
+   uint verts = 0;
+   uint prims = 0;
+   constant uint8_t *base = (constant uint8_t *)draw;
+
+   for (uint i = tid; i < draw_count; i += 256) {
+      constant uint32_t *d =
+         (constant uint32_t *)(base + (uint64_t)stride_B * i);
+      uint count = d[0];
+      uint inst = d[1];
+      verts += count * inst;
+      prims +=
+         poly_decomposed_prims_for_vertices_with_tess(prim, count,
+                                                      verts_per_patch) *
+         inst;
+   }
+
+   if (tid == 0) {
+      scratch_v = 0;
+      scratch_p = 0;
+   }
+   barrier(CLK_LOCAL_MEM_FENCE);
+   if (verts)
+      atomic_add(&scratch_v, verts);
+   if (prims)
+      atomic_add(&scratch_p, prims);
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   if (tid == 0) {
+      poly_increment_counters(ia_vertices, vs_invocations, NULL, scratch_v);
+      poly_increment_counters(ia_primitives, c_prims, c_invs, scratch_p);
+   }
 }
 
-KERNEL(1024)
-libagx_increment_ia_restart(global uint32_t *ia_vertices,
-                            global uint32_t *ia_primitives,
-                            global uint32_t *vs_invocations,
-                            global uint32_t *c_prims, global uint32_t *c_invs,
-                            constant uint32_t *draw, uint64_t index_buffer,
-                            uint32_t index_buffer_range_el,
-                            uint32_t restart_index, uint32_t index_size_B,
-                            enum mesa_prim prim, unsigned verts_per_patch)
+static inline void
+increment_ia_restart(global uint32_t *ia_vertices,
+                     global uint32_t *ia_primitives,
+                     global uint32_t *vs_invocations,
+                     global uint32_t *c_prims, global uint32_t *c_invs,
+                     constant uint32_t *draw, uint64_t index_buffer,
+                     uint32_t index_buffer_range_el, uint32_t restart_index,
+                     uint32_t index_size_B, enum mesa_prim prim,
+                     unsigned verts_per_patch, bool pointers_nonnull,
+                     local uint *scratch)
 {
    uint tid = cl_global_id.x;
    unsigned count = draw[0];
-   local uint scratch;
 
    uint start = draw[2];
    uint partial = 0;
@@ -50,19 +91,24 @@ libagx_increment_ia_restart(global uint32_t *ia_vertices,
    }
 
    /* Accumulate the partials across the workgroup */
-   scratch = 0;
+   *scratch = 0;
    barrier(CLK_LOCAL_MEM_FENCE);
-   atomic_add(&scratch, partial);
+   atomic_add(scratch, partial);
    barrier(CLK_LOCAL_MEM_FENCE);
 
    /* Elect a single thread from the workgroup to increment the counters */
    if (tid == 0) {
-      poly_increment_counters(ia_vertices, vs_invocations, NULL,
-                              scratch * draw[1]);
+      uint count = *scratch * draw[1];
+      if (pointers_nonnull) {
+         *ia_vertices += count;
+         *vs_invocations += count;
+      } else {
+         poly_increment_counters(ia_vertices, vs_invocations, NULL, count);
+      }
    }
 
    /* TODO: We should vectorize this */
-   if ((ia_primitives || c_prims || c_invs) && tid == 0) {
+   if ((pointers_nonnull || ia_primitives || c_prims || c_invs) && tid == 0) {
       uint accum = 0;
       int last_restart = -1;
       for (uint i = 0; i < count; ++i) {
@@ -81,8 +127,51 @@ libagx_increment_ia_restart(global uint32_t *ia_vertices,
             prim, count - last_restart - 1, verts_per_patch);
       }
 
-      poly_increment_counters(ia_primitives, c_prims, c_invs, accum * draw[1]);
+      uint count = accum * draw[1];
+      if (pointers_nonnull) {
+         *ia_primitives += count;
+         *c_prims += count;
+         *c_invs += count;
+      } else {
+         poly_increment_counters(ia_primitives, c_prims, c_invs, count);
+      }
    }
+}
+
+KERNEL(1024)
+libagx_increment_ia_restart(global uint32_t *ia_vertices,
+                            global uint32_t *ia_primitives,
+                            global uint32_t *vs_invocations,
+                            global uint32_t *c_prims, global uint32_t *c_invs,
+                            constant uint32_t *draw, uint64_t index_buffer,
+                            uint32_t index_buffer_range_el,
+                            uint32_t restart_index, uint32_t index_size_B,
+                            enum mesa_prim prim, unsigned verts_per_patch)
+{
+   local uint scratch;
+   increment_ia_restart(ia_vertices, ia_primitives, vs_invocations, c_prims,
+                        c_invs, draw, index_buffer, index_buffer_range_el,
+                        restart_index, index_size_B, prim, verts_per_patch,
+                        false, &scratch);
+}
+
+/* Honeykrisp's native G17P path passes the scratch page for every disabled
+ * counter and does not expose geometry or tessellation.  All five addresses
+ * are therefore valid and non-null, allowing this specialization to avoid
+ * pointer-presence reductions while preserving the exact restart accounting. */
+KERNEL(1024)
+libagx_increment_ia_restart_nonnull(
+   global uint32_t *ia_vertices, global uint32_t *ia_primitives,
+   global uint32_t *vs_invocations, global uint32_t *c_prims,
+   global uint32_t *c_invs, constant uint32_t *draw, uint64_t index_buffer,
+   uint32_t index_buffer_range_el, uint32_t restart_index,
+   uint32_t index_size_B, enum mesa_prim prim, unsigned verts_per_patch)
+{
+   local uint scratch;
+   increment_ia_restart(ia_vertices, ia_primitives, vs_invocations, c_prims,
+                        c_invs, draw, index_buffer, index_buffer_range_el,
+                        restart_index, index_size_B, prim, verts_per_patch,
+                        true, &scratch);
 }
 
 KERNEL(1024)
@@ -128,7 +217,8 @@ libagx_prefix_sum_geom(constant struct poly_geometry_params *p)
 
 KERNEL(1024)
 libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
-                       global uint *c_invs, uint increment_stats__2)
+                       global uint *c_invs, global uint *prims_generated,
+                       uint increment_stats__2)
 {
    local uint scratch[32];
    poly_prefix_sum(scratch, p->counts, p->nr_patches, 1 /* words */,
@@ -169,6 +259,6 @@ libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
                    : p->isolines  ? (total / 2)
                                   : (total / 3);
 
-      poly_increment_counters(c_prims, c_invs, NULL, prims);
+      poly_increment_counters(c_prims, c_invs, prims_generated, prims);
    }
 }

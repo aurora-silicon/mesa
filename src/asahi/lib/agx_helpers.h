@@ -7,6 +7,7 @@
 
 #include <stdbool.h>
 #include "asahi/compiler/agx_compile.h"
+#include "agx_zls_pixels.h"
 #include "asahi/layout/layout.h"
 #include "agx_abi.h"
 #include "agx_pack.h"
@@ -88,6 +89,8 @@ agx_translate_layout(enum ail_tiling tiling)
       return AGX_LAYOUT_TWIDDLED;
    case AIL_TILING_LINEAR:
       return AGX_LAYOUT_LINEAR;
+   case AIL_TILING_INTERCHANGE:
+      return AGX_LAYOUT_INTERCHANGE;
    }
 
    UNREACHABLE("Invalid tiling");
@@ -149,6 +152,8 @@ agx_translate_sample_count(unsigned samples)
       return AGX_SAMPLE_COUNT_2;
    case 4:
       return AGX_SAMPLE_COUNT_4;
+   case 8:
+      return AGX_SAMPLE_COUNT_8;
    default:
       UNREACHABLE("Invalid sample count");
    }

@@ -23,6 +23,628 @@
 
 #ifdef ENABLE_SHADER_CACHE
 
+#include "util/detect_os.h"
+
+#if DETECT_OS_WINDOWS
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "util/crc32.h"
+#include "util/mesa-blake3.h"
+#include "util/ralloc.h"
+#include "util/u_atomic.h"
+#include "util/u_debug.h"
+#include "util/u_queue.h"
+#include "disk_cache.h"
+
+#define WIN_CACHE_MAGIC   0x31435341u /* "ASC1" */
+#define WIN_CACHE_VERSION 1u
+#define WIN_CACHE_MAX_ENTRY_BYTES (16u * 1024u * 1024u)
+
+struct win_cache_header {
+   uint32_t magic;
+   uint32_t version;
+   uint32_t driver_blob_size;
+   uint32_t payload_size;
+   uint32_t crc32;
+   uint32_t reserved;
+};
+
+struct disk_cache {
+   WCHAR root_dir[MAX_PATH];
+   bool has_disk;
+   SRWLOCK queue_lock;
+   struct util_queue cache_queue;
+   bool queue_init;
+   uint8_t *driver_keys_blob;
+   size_t driver_keys_blob_size;
+   disk_cache_put_cb blob_put_cb;
+   disk_cache_get_cb blob_get_cb;
+};
+
+struct win_put_job {
+   struct disk_cache *cache;
+   cache_key key;
+   void *data;
+   size_t size;
+   bool free_data;
+};
+
+static bool
+win_cache_disabled(void)
+{
+   const char *v = getenv("MESA_SHADER_CACHE_DISABLE");
+   if (v && (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "TRUE") == 0))
+      return true;
+   v = getenv("MESA_GLSL_CACHE_DISABLE");
+   if (v && (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "TRUE") == 0))
+      return true;
+   return false;
+}
+
+static PSECURITY_DESCRIPTOR
+win_create_shared_dir_sd(void)
+{
+   typedef BOOL (WINAPI *pfn_convert_sddl_t)(LPCWSTR, DWORD, PSECURITY_DESCRIPTOR *, PULONG);
+   HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+   if (!adv)
+      adv = LoadLibraryW(L"advapi32.dll");
+   if (!adv)
+      return NULL;
+   pfn_convert_sddl_t conv =
+      (pfn_convert_sddl_t)(void *)GetProcAddress(adv, "ConvertStringSecurityDescriptorToSecurityDescriptorW");
+   if (!conv)
+      return NULL;
+   /* Grant SYSTEM, Administrators, Authenticated Users, and ALL APPLICATION
+    * PACKAGES (AppContainer/UWP/WinUI 3) inherited full access so sandboxed
+    * apps share the pre-warmed ProgramData shader cache with DWM. */
+   PSECURITY_DESCRIPTOR sd = NULL;
+   if (!conv(L"D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AU)(A;OICI;FA;;;AC)",
+             1 /* SDDL_REVISION_1 */, &sd, NULL))
+      return NULL;
+   return sd;
+}
+
+static bool
+win_mkdir_recursive_sa(const WCHAR *dir, LPSECURITY_ATTRIBUTES sa)
+{
+   WCHAR tmp[MAX_PATH];
+   size_t len = wcslen(dir);
+   if (len == 0 || len >= MAX_PATH)
+      return false;
+   memcpy(tmp, dir, (len + 1) * sizeof(WCHAR));
+   for (size_t i = 0; i < len; ++i) {
+      if (tmp[i] == L'/')
+         tmp[i] = L'\\';
+   }
+   for (size_t i = 3; i < len; ++i) {
+      if (tmp[i] == L'\\') {
+         tmp[i] = L'\0';
+         CreateDirectoryW(tmp, sa);
+         tmp[i] = L'\\';
+      }
+   }
+   if (CreateDirectoryW(tmp, sa))
+      return true;
+   DWORD err = GetLastError();
+   if (err == ERROR_ALREADY_EXISTS) {
+      DWORD attr = GetFileAttributesW(tmp);
+      return (attr != INVALID_FILE_ATTRIBUTES) && (attr & FILE_ATTRIBUTE_DIRECTORY);
+   }
+   return false;
+}
+
+static bool
+win_mkdir_recursive(const WCHAR *dir)
+{
+   return win_mkdir_recursive_sa(dir, NULL);
+}
+
+static bool
+win_dir_writable_ex(const WCHAR *dir, bool shared_appcontainer)
+{
+   PSECURITY_DESCRIPTOR sd = shared_appcontainer ? win_create_shared_dir_sd() : NULL;
+   SECURITY_ATTRIBUTES sa;
+   LPSECURITY_ATTRIBUTES psa = NULL;
+   if (sd) {
+      sa.nLength = sizeof(sa);
+      sa.lpSecurityDescriptor = sd;
+      sa.bInheritHandle = FALSE;
+      psa = &sa;
+   }
+   bool created = win_mkdir_recursive_sa(dir, psa);
+   if (sd)
+      LocalFree(sd);
+   if (!created)
+      return false;
+   WCHAR probe[MAX_PATH];
+   int n = _snwprintf(probe, MAX_PATH, L"%ls\\.probe_%lu_%lu",
+                      dir, (unsigned long)GetCurrentProcessId(),
+                      (unsigned long)GetCurrentThreadId());
+   if (n <= 0 || n >= MAX_PATH)
+      return false;
+   HANDLE h = CreateFileW(probe, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+   if (h == INVALID_HANDLE_VALUE)
+      return false;
+   CloseHandle(h);
+   return true;
+}
+
+static bool
+win_dir_writable(const WCHAR *dir)
+{
+   return win_dir_writable_ex(dir, false);
+}
+
+static bool
+win_pick_cache_dir(WCHAR out[MAX_PATH], const char *custom_name)
+{
+   const WCHAR *leaf = L"AuroraShaderCache";
+   WCHAR custom_w[96];
+   if (custom_name && custom_name[0]) {
+      int cn = MultiByteToWideChar(CP_UTF8, 0, custom_name, -1, custom_w, 96);
+      if (cn > 1)
+         leaf = custom_w;
+   }
+
+   WCHAR env_dir[MAX_PATH];
+   DWORD n = GetEnvironmentVariableW(L"MESA_SHADER_CACHE_DIR", env_dir, MAX_PATH);
+   if (n > 0 && n < MAX_PATH - 40) {
+      if (win_dir_writable(env_dir)) {
+         wcscpy(out, env_dir);
+         return true;
+      }
+   }
+
+   /* Prefer %LOCALAPPDATA% for normal user apps; fall back to
+    * C:\ProgramData\AuroraSilicon\<leaf> for system/DWM and AppContainer apps
+    * (with ALL APPLICATION PACKAGES ACL so UWP/WinUI 3 share the cache), and
+    * finally to GetTempPathW() which Windows automatically redirects to
+    * Packages\<PFN>\AC\Temp inside AppContainers. */
+   n = GetEnvironmentVariableW(L"LOCALAPPDATA", env_dir, MAX_PATH);
+   if (n > 0 && n < MAX_PATH - 64) {
+      WCHAR cand[MAX_PATH];
+      int wn = _snwprintf(cand, MAX_PATH, L"%ls\\%ls", env_dir, leaf);
+      if (wn > 0 && wn < MAX_PATH - 80 && win_dir_writable(cand)) {
+         wcscpy(out, cand);
+         return true;
+      }
+   }
+
+   WCHAR progdata[MAX_PATH];
+   n = GetEnvironmentVariableW(L"ProgramData", progdata, MAX_PATH);
+   if (n > 0 && n < MAX_PATH - 80) {
+      WCHAR cand[MAX_PATH];
+      int wn = _snwprintf(cand, MAX_PATH, L"%ls\\AuroraSilicon\\%ls", progdata, leaf);
+      if (wn > 0 && wn < MAX_PATH - 80 && win_dir_writable_ex(cand, true)) {
+         wcscpy(out, cand);
+         return true;
+      }
+   }
+
+   if (win_dir_writable_ex(L"C:\\ProgramData\\AuroraSilicon\\ShaderCache", true)) {
+      wcscpy(out, L"C:\\ProgramData\\AuroraSilicon\\ShaderCache");
+      return true;
+   }
+
+   WCHAR temp_dir[MAX_PATH];
+   n = GetTempPathW(MAX_PATH, temp_dir);
+   if (n > 0 && n < MAX_PATH - 80) {
+      while (n > 0 && (temp_dir[n - 1] == L'\\' || temp_dir[n - 1] == L'/'))
+         temp_dir[--n] = L'\0';
+      WCHAR cand[MAX_PATH];
+      int wn = _snwprintf(cand, MAX_PATH, L"%ls\\%ls", temp_dir, leaf);
+      if (wn > 0 && wn < MAX_PATH - 80 && win_dir_writable(cand)) {
+         wcscpy(out, cand);
+         return true;
+      }
+   }
+   return false;
+}
+
+static bool
+win_key_path(const struct disk_cache *cache, const cache_key key,
+             WCHAR bucket_out[MAX_PATH], WCHAR file_out[MAX_PATH])
+{
+   static const WCHAR hex[16] = L"0123456789abcdef";
+   WCHAR khex[CACHE_KEY_SIZE * 2 + 1];
+   for (size_t i = 0; i < CACHE_KEY_SIZE; ++i) {
+      khex[i * 2]     = hex[(key[i] >> 4) & 0xf];
+      khex[i * 2 + 1] = hex[key[i] & 0xf];
+   }
+   khex[CACHE_KEY_SIZE * 2] = L'\0';
+
+   if (bucket_out) {
+      int bn = _snwprintf(bucket_out, MAX_PATH, L"%ls\\%lc%lc",
+                          cache->root_dir, khex[0], khex[1]);
+      if (bn <= 0 || bn >= MAX_PATH)
+         return false;
+   }
+   int fn = _snwprintf(file_out, MAX_PATH, L"%ls\\%lc%lc\\%ls.bin",
+                       cache->root_dir, khex[0], khex[1], khex + 2);
+   return fn > 0 && fn < MAX_PATH - 32;
+}
+
+static bool
+win_write_all(HANDLE h, const void *buf, size_t size)
+{
+   const uint8_t *p = (const uint8_t *)buf;
+   while (size > 0) {
+      DWORD chunk = (size > 0x40000000u) ? 0x40000000u : (DWORD)size;
+      DWORD written = 0;
+      if (!WriteFile(h, p, chunk, &written, NULL) || written == 0)
+         return false;
+      p += written;
+      size -= written;
+   }
+   return true;
+}
+
+static bool
+win_read_all(HANDLE h, void *buf, size_t size)
+{
+   uint8_t *p = (uint8_t *)buf;
+   while (size > 0) {
+      DWORD chunk = (size > 0x40000000u) ? 0x40000000u : (DWORD)size;
+      DWORD got = 0;
+      if (!ReadFile(h, p, chunk, &got, NULL) || got == 0)
+         return false;
+      p += got;
+      size -= got;
+   }
+   return true;
+}
+
+static void
+win_cache_put_exec(void *job, void *gdata, int thread_index)
+{
+   (void)gdata;
+   (void)thread_index;
+   struct win_put_job *j = (struct win_put_job *)job;
+   struct disk_cache *cache = j->cache;
+
+   if (cache->blob_put_cb) {
+      cache->blob_put_cb(j->key, CACHE_KEY_SIZE, j->data, (signed long)j->size);
+      return;
+   }
+   if (!cache->has_disk || j->size == 0 || j->size > WIN_CACHE_MAX_ENTRY_BYTES)
+      return;
+
+   WCHAR bucket[MAX_PATH], dst_path[MAX_PATH], tmp_path[MAX_PATH];
+   if (!win_key_path(cache, j->key, bucket, dst_path))
+      return;
+   CreateDirectoryW(bucket, NULL);
+
+   int tn = _snwprintf(tmp_path, MAX_PATH, L"%ls.%lu.%lu.tmp",
+                       dst_path, (unsigned long)GetCurrentProcessId(),
+                       (unsigned long)GetCurrentThreadId());
+   if (tn <= 0 || tn >= MAX_PATH)
+      return;
+
+   struct win_cache_header hdr;
+   hdr.magic = WIN_CACHE_MAGIC;
+   hdr.version = WIN_CACHE_VERSION;
+   hdr.driver_blob_size = (uint32_t)cache->driver_keys_blob_size;
+   hdr.payload_size = (uint32_t)j->size;
+   hdr.crc32 = util_hash_crc32(j->data, j->size);
+   hdr.reserved = 0u;
+
+   HANDLE h = CreateFileW(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                          FILE_ATTRIBUTE_NORMAL, NULL);
+   if (h == INVALID_HANDLE_VALUE)
+      return;
+
+   bool ok = win_write_all(h, &hdr, sizeof(hdr)) &&
+             (cache->driver_keys_blob_size == 0 ||
+              win_write_all(h, cache->driver_keys_blob, cache->driver_keys_blob_size)) &&
+             win_write_all(h, j->data, j->size);
+   CloseHandle(h);
+
+   if (ok) {
+      if (!MoveFileExW(tmp_path, dst_path, MOVEFILE_REPLACE_EXISTING))
+         DeleteFileW(tmp_path);
+   } else {
+      DeleteFileW(tmp_path);
+   }
+}
+
+static void
+win_cache_put_cleanup(void *job, void *gdata, int thread_index)
+{
+   (void)gdata;
+   (void)thread_index;
+   struct win_put_job *j = (struct win_put_job *)job;
+   if (j->free_data)
+      free(j->data);
+   free(j);
+}
+
+static bool
+win_cache_ensure_queue(struct disk_cache *cache)
+{
+   if (p_atomic_read(&cache->queue_init))
+      return true;
+   AcquireSRWLockExclusive(&cache->queue_lock);
+   if (!p_atomic_read(&cache->queue_init)) {
+      bool ok = util_queue_init(&cache->cache_queue, "disk$", 64, 2,
+                                UTIL_QUEUE_INIT_RESIZE_IF_FULL |
+                                UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
+                                NULL);
+      if (ok)
+         p_atomic_set(&cache->queue_init, true);
+   }
+   bool ok = p_atomic_read(&cache->queue_init);
+   ReleaseSRWLockExclusive(&cache->queue_lock);
+   return ok;
+}
+
+struct disk_cache *
+disk_cache_create_custom(const char *gpu_name, const char *driver_id,
+                         uint64_t driver_flags, const char *cache_dir_name,
+                         uint32_t max_size)
+{
+   (void)max_size;
+   if (win_cache_disabled())
+      return NULL;
+
+   struct disk_cache *cache = rzalloc(NULL, struct disk_cache);
+   if (!cache)
+      return NULL;
+   InitializeSRWLock(&cache->queue_lock);
+
+   const char *gpu = gpu_name ? gpu_name : "";
+   const char *drv = driver_id ? driver_id : "";
+   size_t gpu_sz = strlen(gpu) + 1;
+   size_t drv_sz = strlen(drv) + 1;
+   uint8_t ver = 1;
+   uint8_t ptr_sz = (uint8_t)sizeof(void *);
+   size_t blob_sz = sizeof(ver) + sizeof(ptr_sz) + gpu_sz + drv_sz + sizeof(driver_flags);
+   cache->driver_keys_blob = ralloc_size(cache, blob_sz);
+   if (!cache->driver_keys_blob) {
+      ralloc_free(cache);
+      return NULL;
+   }
+   uint8_t *p = cache->driver_keys_blob;
+   *p++ = ver;
+   *p++ = ptr_sz;
+   memcpy(p, gpu, gpu_sz); p += gpu_sz;
+   memcpy(p, drv, drv_sz); p += drv_sz;
+   memcpy(p, &driver_flags, sizeof(driver_flags));
+   cache->driver_keys_blob_size = blob_sz;
+
+   cache->has_disk = win_pick_cache_dir(cache->root_dir, cache_dir_name);
+   /* Defer cache_queue thread creation until the first disk_cache_put() so
+    * read-only tools (e.g. vulkaninfo / furmark --vkinfo) spawn zero extra
+    * threads that could race DLL_PROCESS_DETACH on abrupt process exit. */
+   return cache;
+}
+
+struct disk_cache *
+disk_cache_create(const char *gpu_name, const char *driver_id,
+                  uint64_t driver_flags)
+{
+   return disk_cache_create_custom(gpu_name, driver_id, driver_flags, NULL, 0);
+}
+
+void
+disk_cache_destroy(struct disk_cache *cache)
+{
+   if (!cache)
+      return;
+   if (cache->queue_init) {
+      util_queue_finish(&cache->cache_queue);
+      util_queue_destroy(&cache->cache_queue);
+      cache->queue_init = false;
+   }
+   ralloc_free(cache);
+}
+
+void
+disk_cache_wait_for_idle(struct disk_cache *cache)
+{
+   if (cache && cache->queue_init)
+      util_queue_finish(&cache->cache_queue);
+}
+
+void
+disk_cache_remove(struct disk_cache *cache, const cache_key key)
+{
+   if (!cache || !cache->has_disk)
+      return;
+   WCHAR dst_path[MAX_PATH];
+   if (win_key_path(cache, key, NULL, dst_path))
+      DeleteFileW(dst_path);
+}
+
+static void
+win_cache_put_common(struct disk_cache *cache, const cache_key key,
+                     void *data, size_t size, bool take_ownership)
+{
+   if (!cache || !data || size == 0 || (!cache->has_disk && !cache->blob_put_cb)) {
+      if (take_ownership)
+         free(data);
+      return;
+   }
+   if (!win_cache_ensure_queue(cache)) {
+      if (take_ownership)
+         free(data);
+      return;
+   }
+   struct win_put_job *j = (struct win_put_job *)malloc(
+      sizeof(*j) + (take_ownership ? 0 : size));
+   if (!j) {
+      if (take_ownership)
+         free(data);
+      return;
+   }
+   j->cache = cache;
+   memcpy(j->key, key, CACHE_KEY_SIZE);
+   j->size = size;
+   if (take_ownership) {
+      j->data = data;
+      j->free_data = true;
+   } else {
+      j->data = (void *)(j + 1);
+      memcpy(j->data, data, size);
+      j->free_data = false;
+   }
+   util_queue_add_job(&cache->cache_queue, j, NULL,
+                      win_cache_put_exec, win_cache_put_cleanup, size);
+}
+
+void
+disk_cache_put(struct disk_cache *cache, const cache_key key,
+               const void *data, size_t size,
+               struct cache_item_metadata *cache_item_metadata)
+{
+   (void)cache_item_metadata;
+   win_cache_put_common(cache, key, (void *)data, size, false);
+}
+
+void
+disk_cache_put_nocopy(struct disk_cache *cache, const cache_key key,
+                      void *data, size_t size,
+                      struct cache_item_metadata *cache_item_metadata)
+{
+   (void)cache_item_metadata;
+   win_cache_put_common(cache, key, data, size, true);
+}
+
+void *
+disk_cache_get(struct disk_cache *cache, const cache_key key, size_t *size)
+{
+   if (size)
+      *size = 0;
+   if (!cache)
+      return NULL;
+
+   if (cache->blob_get_cb) {
+      signed long sz = cache->blob_get_cb(key, CACHE_KEY_SIZE, NULL, 0);
+      if (sz <= 0 || (size_t)sz > WIN_CACHE_MAX_ENTRY_BYTES)
+         return NULL;
+      void *buf = malloc((size_t)sz);
+      if (!buf)
+         return NULL;
+      if (cache->blob_get_cb(key, CACHE_KEY_SIZE, buf, sz) != sz) {
+         free(buf);
+         return NULL;
+      }
+      if (size)
+         *size = (size_t)sz;
+      return buf;
+   }
+
+   if (!cache->has_disk)
+      return NULL;
+
+   WCHAR dst_path[MAX_PATH];
+   if (!win_key_path(cache, key, NULL, dst_path))
+      return NULL;
+
+   HANDLE h = CreateFileW(dst_path, GENERIC_READ,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+   if (h == INVALID_HANDLE_VALUE)
+      return NULL;
+
+   struct win_cache_header hdr;
+   if (!win_read_all(h, &hdr, sizeof(hdr)) ||
+       hdr.magic != WIN_CACHE_MAGIC ||
+       hdr.version != WIN_CACHE_VERSION ||
+       hdr.driver_blob_size != cache->driver_keys_blob_size ||
+       hdr.payload_size == 0 ||
+       hdr.payload_size > WIN_CACHE_MAX_ENTRY_BYTES) {
+      CloseHandle(h);
+      return NULL;
+   }
+
+   if (hdr.driver_blob_size > 0) {
+      uint8_t stack_blob[256];
+      uint8_t *blob_buf = (hdr.driver_blob_size <= sizeof(stack_blob))
+                             ? stack_blob
+                             : (uint8_t *)malloc(hdr.driver_blob_size);
+      if (!blob_buf) {
+         CloseHandle(h);
+         return NULL;
+      }
+      bool ok = win_read_all(h, blob_buf, hdr.driver_blob_size) &&
+                memcmp(blob_buf, cache->driver_keys_blob, hdr.driver_blob_size) == 0;
+      if (blob_buf != stack_blob)
+         free(blob_buf);
+      if (!ok) {
+         CloseHandle(h);
+         return NULL;
+      }
+   }
+
+   void *payload = malloc(hdr.payload_size);
+   if (!payload) {
+      CloseHandle(h);
+      return NULL;
+   }
+   bool ok = win_read_all(h, payload, hdr.payload_size);
+   CloseHandle(h);
+   if (!ok || util_hash_crc32(payload, hdr.payload_size) != hdr.crc32) {
+      free(payload);
+      return NULL;
+   }
+
+   if (size)
+      *size = hdr.payload_size;
+   return payload;
+}
+
+void
+disk_cache_put_key(struct disk_cache *cache, const cache_key key)
+{
+   static const uint8_t marker = 1u;
+   disk_cache_put(cache, key, &marker, sizeof(marker), NULL);
+}
+
+bool
+disk_cache_has_key(struct disk_cache *cache, const cache_key key)
+{
+   if (!cache || !cache->has_disk)
+      return false;
+   WCHAR dst_path[MAX_PATH];
+   if (!win_key_path(cache, key, NULL, dst_path))
+      return false;
+   return GetFileAttributesW(dst_path) != INVALID_FILE_ATTRIBUTES;
+}
+
+void
+disk_cache_compute_key(struct disk_cache *cache, const void *data, size_t size,
+                       cache_key key)
+{
+   blake3_hasher ctx;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, cache->driver_keys_blob,
+                       cache->driver_keys_blob_size);
+   _mesa_blake3_update(&ctx, data, size);
+   _mesa_blake3_final(&ctx, key);
+}
+
+void
+disk_cache_set_callbacks(struct disk_cache *cache, disk_cache_put_cb put,
+                         disk_cache_get_cb get)
+{
+   if (!cache)
+      return;
+   cache->blob_put_cb = put;
+   cache->blob_get_cb = get;
+   win_cache_ensure_queue(cache);
+}
+
+#else /* !DETECT_OS_WINDOWS */
+
 #include <ctype.h>
 #include <ftw.h>
 #include <string.h>
@@ -701,5 +1323,7 @@ disk_cache_set_callbacks(struct disk_cache *cache, disk_cache_put_cb put,
    cache->blob_get_cb = get;
    disk_cache_init_queue(cache);
 }
+
+#endif /* !DETECT_OS_WINDOWS */
 
 #endif /* ENABLE_SHADER_CACHE */

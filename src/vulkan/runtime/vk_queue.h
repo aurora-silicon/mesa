@@ -192,6 +192,13 @@ vk_queue_init(struct vk_queue *queue, struct vk_device *device,
 void
 vk_queue_finish(struct vk_queue *queue);
 
+/** Wait for host-side submission cleanup on a lost device. Not a GPU wait.
+ * Must not be called from a submission callback. Concurrent API submission
+ * using the objects being destroyed must already have stopped.
+ */
+void
+vk_queue_wait_lost_submissions(struct vk_queue *queue);
+
 /** Mark a queue as an emulated alias of another queue.
  *
  * The emulated queue shares the same underlying hardware queue as the
@@ -296,6 +303,9 @@ struct vk_queue_submit {
    VkSparseImageMemoryBind *_image_bind_entries;
 
    bool _has_binary_permanent_semaphore_wait;
+   /* Set once the signals of a submission that never reached the driver were
+    * signalled on the CPU (lost queue); see vk_queue_submit_signal_dropped. */
+   bool _signals_dropped;
    struct vk_sync **_wait_temps;
    struct vk_sync_timeline_point **_wait_points;
    struct vk_sync_timeline_point **_signal_points;

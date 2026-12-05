@@ -39,19 +39,33 @@ poly_tcs_output_stride(const nir_shader *nir)
 }
 
 static nir_def *
-tcs_out_addr(nir_builder *b, nir_intrinsic_instr *intr, nir_def *vertex_id)
+tcs_out_addr(nir_builder *b, nir_intrinsic_instr *intr, nir_def *vertex_id,
+             bool compact_levels)
 {
    nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
 
    nir_def *offset = nir_get_io_offset_src(intr)->ssa;
+   /* Tessellation levels are compact scalar arrays. An indirect index left
+    * by nir_lower_io is a component offset, not a varying-slot offset.
+    * Adding it to the location turns outer[1] into inner[0], and outer[2:3]
+    * into per-vertex outputs, leaving outer factors unwritten and culling the
+    * patch before its evaluation shader can run. Constant indices have
+    * already been folded into component by nir_lower_io.
+    */
+   bool tess_level = compact_levels &&
+      (sem.location == VARYING_SLOT_TESS_LEVEL_OUTER ||
+       sem.location == VARYING_SLOT_TESS_LEVEL_INNER);
    nir_def *addr = poly_tcs_out_address(
       b, nir_load_tess_param_buffer_poly(b), tcs_unrolled_id(b), vertex_id,
-      nir_iadd_imm(b, offset, sem.location),
+      tess_level ? nir_imm_int(b, sem.location)
+                 : nir_iadd_imm(b, offset, sem.location),
       nir_imm_int(b, util_last_bit(b->shader->info.patch_outputs_written)),
       nir_imm_int(b, b->shader->info.tess.tcs_vertices_out),
       nir_imm_int64(b, poly_tcs_per_vertex_outputs(b->shader)));
 
    addr = nir_iadd_imm(b, addr, nir_intrinsic_component(intr) * 4);
+   if (tess_level)
+      addr = nir_iadd(b, addr, nir_u2u64(b, nir_ishl_imm(b, offset, 2)));
 
    return addr;
 }
@@ -75,8 +89,11 @@ lower_tes_load(nir_builder *b, nir_intrinsic_instr *intr)
    if (nir_intrinsic_has_component(intr))
       addr = nir_iadd_imm(b, addr, nir_intrinsic_component(intr) * 4);
 
-   return nir_load_global_constant(b, intr->def.num_components,
-                                   intr->def.bit_size, addr, .align_mul = 4);
+   /* Tessellation buffers have one raw word per component, including narrow
+    * interfaces. */
+   nir_def *value = nir_load_global_constant(b, intr->def.num_components, 32,
+                                             addr, .align_mul = 4);
+   return nir_u2uN(b, value, intr->def.bit_size);
 }
 
 static nir_def *
@@ -92,7 +109,7 @@ tcs_load_input(nir_builder *b, nir_intrinsic_instr *intr)
 
 static nir_def *
 lower_tcs_impl(nir_builder *b, nir_intrinsic_instr *intr,
-               bool can_ignore_shader_out_barriers)
+               bool can_ignore_shader_out_barriers, bool compact_levels)
 {
    switch (intr->intrinsic) {
    case nir_intrinsic_barrier: {
@@ -102,6 +119,29 @@ lower_tcs_impl(nir_builder *b, nir_intrinsic_instr *intr,
        * a patch fits in a subgroup. */
       nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
 
+      if (!can_ignore_shader_out_barriers) {
+         /* A patch fits in a subgroup, so a pure execution rendezvous is
+          * redundant.  Memory barriers still order the global TCS output
+          * buffer between the control-point and patch-constant phases. */
+         if (nir_intrinsic_memory_scope(intr) == SCOPE_NONE)
+            return NIR_LOWER_INSTR_PROGRESS_REPLACE;
+
+         /* Skip barriers that don't handle shader outputs */
+         if (!(modes & nir_var_shader_out))
+            return NULL;
+
+         /* Output loads/stores below become global accesses.  Their barriers
+          * must follow that address-space change while preserving scopes,
+          * acquire/release semantics and ordering for any other memory
+          * modes. */
+         nir_barrier(b, .execution_scope = nir_intrinsic_execution_scope(intr),
+                     .memory_scope = nir_intrinsic_memory_scope(intr),
+                     .memory_semantics = nir_intrinsic_memory_semantics(intr),
+                     .memory_modes =
+                        (modes & ~nir_var_shader_out) | nir_var_mem_global);
+         return NIR_LOWER_INSTR_PROGRESS_REPLACE;
+      }
+
       /* Skip barriers that don't handle shader outputs */
       if (!(modes & nir_var_shader_out))
          return NULL;
@@ -110,22 +150,13 @@ lower_tcs_impl(nir_builder *b, nir_intrinsic_instr *intr,
 
       /* A barrier that only targeted shader outputs can be dropped entirely by
        * drivers that don't need it. */
-      if (can_ignore_shader_out_barriers && !modes)
+      if (!modes)
          return NIR_LOWER_INSTR_PROGRESS_REPLACE;
 
-      /* Keep the original scopes while the barrier still targets other modes;
-       * otherwise a subgroup scope suffices since a patch fits in a subgroup.
-       * Drivers that can't ignore the shader-output barrier must preserve it
-       * against the lowered global memory. */
-      mesa_scope execution_scope =
-         modes ? nir_intrinsic_execution_scope(intr) : SCOPE_SUBGROUP;
-      mesa_scope memory_scope =
-         modes ? nir_intrinsic_memory_scope(intr) : SCOPE_SUBGROUP;
-      if (!can_ignore_shader_out_barriers)
-         modes |= nir_var_mem_global;
-
-      nir_barrier(b, .execution_scope = execution_scope,
-                  .memory_scope = memory_scope,
+      /* Keep the original scopes while the barrier still targets other modes.
+       */
+      nir_barrier(b, .execution_scope = nir_intrinsic_execution_scope(intr),
+                  .memory_scope = nir_intrinsic_memory_scope(intr),
                   .memory_semantics = nir_intrinsic_memory_semantics(intr),
                   .memory_modes = modes);
       return NIR_LOWER_INSTR_PROGRESS_REPLACE;
@@ -138,7 +169,10 @@ lower_tcs_impl(nir_builder *b, nir_intrinsic_instr *intr,
       return nir_channel(b, nir_load_workgroup_id(b), 1);
 
    case nir_intrinsic_load_invocation_id:
-      if (b->shader->info.tess.tcs_vertices_out == 1)
+      /* A DXBC hull shader may have one output control point but wider
+       * fork/join phases. In that case the workgroup still needs distinct
+       * phase invocation IDs even though the control-point phase is scalar. */
+      if (b->shader->info.workgroup_size[0] == 1)
          return nir_imm_int(b, 0);
       else
          return nir_channel(b, nir_load_local_invocation_id(b), 0);
@@ -158,15 +192,17 @@ lower_tcs_impl(nir_builder *b, nir_intrinsic_instr *intr,
                                            nir_load_tess_param_buffer_poly(b));
 
    case nir_intrinsic_load_output: {
-      nir_def *addr = tcs_out_addr(b, intr, nir_undef(b, 1, 32));
-      return nir_load_global(b, intr->def.num_components, intr->def.bit_size,
-                             addr, .align_mul = 4);
+      nir_def *addr = tcs_out_addr(b, intr, nir_undef(b, 1, 32), compact_levels);
+      nir_def *value = nir_load_global(b, intr->def.num_components, 32, addr,
+                                       .align_mul = 4);
+      return nir_u2uN(b, value, intr->def.bit_size);
    }
 
    case nir_intrinsic_load_per_vertex_output: {
-      nir_def *addr = tcs_out_addr(b, intr, intr->src[0].ssa);
-      return nir_load_global(b, intr->def.num_components, intr->def.bit_size,
-                             addr, .align_mul = 4);
+      nir_def *addr = tcs_out_addr(b, intr, intr->src[0].ssa, compact_levels);
+      nir_def *value = nir_load_global(b, intr->def.num_components, 32, addr,
+                                       .align_mul = 4);
+      return nir_u2uN(b, value, intr->def.bit_size);
    }
 
    case nir_intrinsic_store_output: {
@@ -175,15 +211,15 @@ lower_tcs_impl(nir_builder *b, nir_intrinsic_instr *intr,
              nir_intrinsic_io_semantics(intr).location !=
                 VARYING_SLOT_TESS_LEVEL_INNER);
 
-      nir_store_global(b, intr->src[0].ssa,
-                       tcs_out_addr(b, intr, nir_undef(b, 1, 32)),
+      nir_store_global(b, nir_u2u32(b, intr->src[0].ssa),
+                       tcs_out_addr(b, intr, nir_undef(b, 1, 32), compact_levels),
                        .write_mask = nir_intrinsic_write_mask(intr));
       return NIR_LOWER_INSTR_PROGRESS_REPLACE;
    }
 
    case nir_intrinsic_store_per_vertex_output: {
-      nir_store_global(b, intr->src[0].ssa,
-                       tcs_out_addr(b, intr, intr->src[1].ssa),
+      nir_store_global(b, nir_u2u32(b, intr->src[0].ssa),
+                       tcs_out_addr(b, intr, intr->src[1].ssa, compact_levels),
                        .write_mask = nir_intrinsic_write_mask(intr));
       return NIR_LOWER_INSTR_PROGRESS_REPLACE;
    }
@@ -193,12 +229,19 @@ lower_tcs_impl(nir_builder *b, nir_intrinsic_instr *intr,
    }
 }
 
+struct tcs_options {
+   bool ignore_barriers;
+   bool compact_levels;
+};
+
 static bool
 lower_tcs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    b->cursor = nir_before_instr(&intr->instr);
 
-   nir_def *repl = lower_tcs_impl(b, intr, !!(uintptr_t)data);
+   const struct tcs_options *options = data;
+   nir_def *repl = lower_tcs_impl(b, intr, options->ignore_barriers,
+                                 options->compact_levels);
    if (!repl)
       return false;
 
@@ -210,11 +253,20 @@ lower_tcs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 bool
+poly_nir_lower_tcs_with_options(nir_shader *tcs,
+                                bool can_ignore_shader_out_barriers,
+                                bool compact_levels)
+{
+   struct tcs_options options = {can_ignore_shader_out_barriers, compact_levels};
+   return nir_shader_intrinsics_pass(tcs, lower_tcs, nir_metadata_control_flow,
+                                     &options);
+}
+
+bool
 poly_nir_lower_tcs(nir_shader *tcs, bool can_ignore_shader_out_barriers)
 {
-   return nir_shader_intrinsics_pass(
-      tcs, lower_tcs, nir_metadata_control_flow,
-      (void *)(uintptr_t)can_ignore_shader_out_barriers);
+   return poly_nir_lower_tcs_with_options(tcs, can_ignore_shader_out_barriers,
+                                         false);
 }
 
 static nir_def *
@@ -275,6 +327,19 @@ poly_nir_lower_tes(nir_shader *tes, bool to_hw_vs)
 {
    nir_lower_tess_coord_z(
       tes, tes->info.tess._primitive_mode == TESS_PRIMITIVE_TRIANGLES);
+
+   /* A geometry shader after tessellation reads the patch's primitive ID, not
+    * the index of the tessellated primitive. Hand it the patch ID with each
+    * vertex; see gs_api_primitive_id(). */
+   if (!to_hw_vs) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(tes);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+      nir_store_output(&b, nir_load_primitive_id(&b), nir_imm_int(&b, 0),
+                       .write_mask = 1, .src_type = nir_type_uint32,
+                       .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
+                       .io_semantics.num_slots = 1);
+      tes->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
+   }
 
    nir_shader_intrinsics_pass(tes, lower_tes, nir_metadata_control_flow, NULL);
 

@@ -370,7 +370,9 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_abort_buffer_address:
    case nir_intrinsic_load_abort_buffer_size:
    case nir_intrinsic_load_samples_log2_agx:
+   case nir_intrinsic_load_sample_positions_agx:
    case nir_intrinsic_load_active_subgroup_count_agx:
+   case nir_intrinsic_load_depth_never_agx:
    case nir_intrinsic_load_root_agx:
    case nir_intrinsic_load_descriptor_set_agx:
    case nir_intrinsic_load_sm_count_nv:
@@ -684,6 +686,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_global_2x32:
    case nir_intrinsic_load_global_offset:
    case nir_intrinsic_load_global_nv:
+   case nir_intrinsic_load_agx:
    case nir_intrinsic_load_deref: {
       if (load_may_tear(state, instr)) {
          is_divergent = true;
@@ -706,6 +709,10 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_deref_buffer_address:
       is_divergent = src_divergent(instr->src[0], state) &&
                      (nir_intrinsic_access(instr) & ACCESS_NON_UNIFORM);
+      break;
+
+   case nir_intrinsic_deref_buffer_offset:
+      is_divergent = src_divergent(instr->src[0], state);
       break;
 
    case nir_intrinsic_image_samples_identical:
@@ -970,6 +977,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_raw_vertex_id:
    case nir_intrinsic_load_local_invocation_id:
    case nir_intrinsic_load_local_invocation_index:
+   case nir_intrinsic_load_scs_thread_index_agx:
    case nir_intrinsic_load_global_invocation_id:
    case nir_intrinsic_load_global_invocation_index:
    case nir_intrinsic_load_subgroup_invocation:
@@ -980,6 +988,11 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_subgroup_lt_mask:
    case nir_intrinsic_load_helper_invocation:
    case nir_intrinsic_is_helper_invocation:
+   case nir_intrinsic_load_scs_agx:
+   case nir_intrinsic_load_scs_indexed_agx:
+   case nir_intrinsic_load_scs_uniform_agx:
+   case nir_intrinsic_load_scs_base_agx:
+   case nir_intrinsic_load_scs_register_agx:
    case nir_intrinsic_load_scratch:
    case nir_intrinsic_load_scratch_nv:
    case nir_intrinsic_load_scratch_intel:
@@ -1087,6 +1100,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_cmat_extract:
    case nir_intrinsic_cmat_muladd_amd:
    case nir_intrinsic_cmat_muladd_pan:
+   case nir_intrinsic_cmat_muladd_agx:
    case nir_intrinsic_dpas_intel:
    case nir_intrinsic_convert_cmat_intel:
    case nir_intrinsic_load_coverage_mask_intel:
@@ -1111,18 +1125,20 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_tcs_header_ir3:
    case nir_intrinsic_load_rel_patch_id_ir3:
    case nir_intrinsic_brcst_active_ir3:
+   case nir_intrinsic_load_mesh_primitive_storage_agx:
    case nir_intrinsic_load_helper_op_id_agx:
    case nir_intrinsic_load_helper_arg_lo_agx:
    case nir_intrinsic_load_helper_arg_hi_agx:
    case nir_intrinsic_stack_map_agx:
    case nir_intrinsic_stack_unmap_agx:
+   case nir_intrinsic_enter_query_agx:
    case nir_intrinsic_load_exported_agx:
    case nir_intrinsic_load_local_pixel_agx:
    case nir_intrinsic_load_coefficients_agx:
    case nir_intrinsic_load_active_subgroup_invocation_agx:
    case nir_intrinsic_load_sample_mask:
+   case nir_intrinsic_load_active_samples_agx:
    case nir_intrinsic_quad_ballot_agx:
-   case nir_intrinsic_load_agx:
    case nir_intrinsic_load_shared_lock_nv:
    case nir_intrinsic_store_shared_unlock_nv:
    case nir_intrinsic_match_any_nv:

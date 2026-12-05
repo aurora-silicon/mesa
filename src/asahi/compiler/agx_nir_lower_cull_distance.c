@@ -39,7 +39,8 @@
 static bool
 lower_write(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
 {
-   if (intr->intrinsic != nir_intrinsic_store_output)
+   const bool mesh = intr->intrinsic == nir_intrinsic_store_per_vertex_output;
+   if (intr->intrinsic != nir_intrinsic_store_output && !mesh)
       return false;
 
    nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
@@ -47,15 +48,17 @@ lower_write(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
        sem.location != VARYING_SLOT_CLIP_DIST1)
       return false;
 
-   signed loc = sem.location + nir_src_as_uint(intr->src[1]);
+   signed loc = sem.location + nir_src_as_uint(intr->src[mesh ? 2 : 1]);
    unsigned total_component =
-      (loc - VARYING_SLOT_CLIP_DIST0) * 4 + nir_intrinsic_component(intr);
+      (loc - VARYING_SLOT_CLIP_DIST0) * 4 +
+      nir_intrinsic_component(intr);
 
    unsigned base = b->shader->info.clip_distance_array_size;
    if (total_component < base)
       return false;
 
    unsigned component = total_component - base;
+
    if (component >= b->shader->info.cull_distance_array_size)
       return false;
 
@@ -65,10 +68,19 @@ lower_write(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
    nir_def *offs = nir_imm_int(b, component / 4);
    nir_def *v = nir_b2f32(b, nir_fge_imm(b, intr->src[0].ssa, 0.0));
 
-   nir_store_output(b, v, offs, .component = component % 4,
-                    .src_type = nir_type_float32,
-                    .io_semantics.location = VARYING_SLOT_CULL_PRIMITIVE,
-                    .io_semantics.num_slots = 2);
+   if (mesh) {
+      nir_store_per_vertex_output(b, v, intr->src[1].ssa, offs,
+                                 .component = component % 4,
+                                 .src_type = nir_type_float32,
+                                 .io_semantics.location = VARYING_SLOT_CULL_PRIMITIVE,
+                                 .io_semantics.num_slots = 2);
+   } else {
+      nir_store_output(b, v, offs, .component = component % 4,
+                       .src_type = nir_type_float32,
+                       .io_semantics.location = VARYING_SLOT_CULL_PRIMITIVE,
+                       .io_semantics.num_slots = 2);
+   }
+
    return true;
 }
 
@@ -76,7 +88,8 @@ bool
 agx_nir_lower_cull_distance_vs(nir_shader *s)
 {
    assert(s->info.stage == MESA_SHADER_VERTEX ||
-          s->info.stage == MESA_SHADER_TESS_EVAL);
+          s->info.stage == MESA_SHADER_TESS_EVAL ||
+          s->info.stage == MESA_SHADER_MESH);
 
    nir_shader_intrinsics_pass(s, lower_write, nir_metadata_control_flow, NULL);
 
@@ -106,14 +119,35 @@ agx_nir_lower_cull_distance_fs(nir_shader *s, unsigned nr_distances)
       nir_def *cf = nir_load_coefficients_agx(
          b, nir_imm_int(b, 0), .component = i & 3,
          .io_semantics.location = VARYING_SLOT_CULL_PRIMITIVE + (i / 4),
-         .io_semantics.num_slots = nr_distances / 4,
+         .io_semantics.num_slots = DIV_ROUND_UP(nr_distances, 4),
          .interp_mode = INTERP_MODE_NOPERSPECTIVE);
 
       /* If the coefficients are identically zero, then the quantity is
        * zero across the primtive <==> cull distance is negative across the
        * primitive <==> the primitive is culled.
        */
-      culled = nir_ior(b, culled, nir_ball(b, nir_feq_imm(b, cf, 0)));
+      nir_def *zero = nir_ball(b, nir_feq_imm(b, cf, 0));
+
+      /* A constant plane may carry a marker in A instead of a zero
+       * derivative: a nonzero significand with exponent 0 or 1, C holding the
+       * constant (the rule cf_valid() and cf_constant_marker() in
+       * interpolation lowering use). Comparing the marker with floating zero
+       * would leave an all-negative cull half-space visible. The test is exact
+       * whether or not a GPU tags its constant planes: an untagged constant
+       * plane has A == 0 and falls through to the zero test, and a real
+       * derivative of this 0/1 quantity across a primitive inside the
+       * viewport can never be that small. So it is not a per-chip option.
+       */
+      nir_def *a = nir_channel(b, cf, 0);
+      nir_def *small_exponent =
+         nir_ult_imm(b, nir_iand_imm(b, a, 0x7f800000), 0x01000000);
+      nir_def *significand =
+         nir_ine_imm(b, nir_iand_imm(b, a, 0x007fffff), 0);
+      nir_def *constant = nir_iand(b, small_exponent, significand);
+      zero = nir_bcsel(b, constant,
+                       nir_feq_imm(b, nir_channel(b, cf, 2), 0), zero);
+
+      culled = nir_ior(b, culled, zero);
    }
 
    /* Emulate primitive culling by discarding fragments */

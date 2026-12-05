@@ -37,6 +37,39 @@ enum agx_bo_flags {
    /* BO is read-only from the GPU side
     */
    AGX_BO_READONLY = 1 << 5,
+
+   /* Fresh kernel allocations are already zeroed. If a BO is recycled from
+    * the userspace cache, clear it before returning it to the caller. */
+   AGX_BO_ZERO_ON_REUSE = 1 << 6,
+
+   /* Short-lived backing whose release must immediately close the GEM handle,
+    * including objects which fail before their first successful export. */
+   AGX_BO_NO_CACHE = 1 << 7,
+
+   /* BO over memory the application owns (DRM_IOCTL_ASAHI_GEM_USERPTR): _map
+    * is the application's pointer, which is never unmapped or moved, and the
+    * BO is never cached. Implies AGX_BO_NO_CACHE. */
+   AGX_BO_HOST_PTR = 1 << 8,
+
+   /* Windows D3DKMT only: this BO is Aurora's tight-linear scanout image and
+    * offers itself to the KMD as the content DONOR for the desktop primary
+    * the same process creates immediately afterwards (AppleAgxWddm
+    * agxw_contract.h AGXW_ALLOC_SCANOUT_DONOR).  Ignored by every other
+    * winsys. Bit 9: upstream took bit 8 for AGX_BO_HOST_PTR.
+    */
+   AGX_BO_SCANOUT_DONOR = 1 << 9,
+
+   /* Windows D3DKMT only: KMD-authoritative primary/direct-scanout flag
+    * (AGXW_ALLOC_PRIMARY | AGXW_ALLOC_DIRECT_SCANOUT) used by the v6
+    * primary-write contract to track only actual primaries without overflowing
+    * read/write range caps on non-primary shared surfaces.
+    */
+   AGX_BO_PRIMARY = 1 << 10,
+
+   /* Windows D3DKMT only: allocation is in a non-CPU-visible segment
+    * (AGXW_ALLOC_NO_CPU_MAP), so CPU maps/subdata must stage via GPU blit.
+    */
+   AGX_BO_NO_CPU_MAP = 1 << 11,
 };
 
 enum agx_va_flags {
@@ -45,6 +78,12 @@ enum agx_va_flags {
 
    /* VA must be fixed, otherwise allocated by the driver. */
    AGX_VA_FIXED = (1 << 1),
+
+   /* Ordinary allocations never occupy the capture/replay address region. */
+   AGX_VA_CAPTURE_REPLAY = (1 << 2),
+
+   /* Take the lowest free address instead of the heap's default end. */
+   AGX_VA_LOW = (1 << 3),
 };
 
 struct agx_va {
@@ -74,6 +113,11 @@ struct agx_bo {
    /* The time this BO was used last, so we can evict stale BOs. */
    time_t last_used;
 
+   /* When the BO entered the cache, and whether the kernel was since told
+    * it is not needed (GEM_MADVISE). */
+   int64_t cached_ns;
+   bool purgeable;
+
    /* Creation attributes */
    enum agx_bo_flags flags;
    size_t size;
@@ -81,9 +125,22 @@ struct agx_bo {
 
    /* Mapping */
    struct agx_va *va;
+   bool has_ro_shadow;
+
+   /* Gallium's compact G17P command address. Protected by vma_lock and
+    * retained through BO-cache reuse; released with the final GEM handle. */
+   uint64_t g17p_vdm_alias;
 
    /* Suffixed to force agx_bo_map access */
    void *_map;
+
+   /* Bytes actually mapped at `_map`, which is NOT always `size`.  A placed
+    * map (VK_EXT_map_memory_placed) covers only the VkDeviceMemory's
+    * allocationSize, while the BO behind it comes from the cache and is
+    * routinely larger; unmapping `size` would reach into address space the
+    * application owns.  Zero means "the whole BO", the ordinary non-placed
+    * case. */
+   size_t _map_size;
 
    /* Process-local index */
    uint32_t handle;
@@ -124,18 +181,44 @@ agx_bo_writer(uint32_t queue, uint32_t syncobj)
    return (((uint64_t)queue) << 32) | syncobj;
 }
 
+#if AGX_GPU_DIAG >= 2
+bool ntagx_bo_log_enabled(void);
+#else
+#define ntagx_bo_log_enabled() false
+#endif
+
 struct agx_bo *agx_bo_create(struct agx_device *dev, size_t size,
                              unsigned align, enum agx_bo_flags flags,
                              const char *label);
 
 void agx_bo_reference(struct agx_bo *bo);
 void agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo);
+
 struct agx_bo *agx_bo_import(struct agx_device *dev, int fd);
+/* Which application memory agx_bo_import_host_ptr() takes. */
+enum agx_host_ptr_access {
+   /* Memory the kernel can pin for writing, bound read-write. */
+   AGX_HOST_PTR_WRITABLE,
+   /* That, or else memory it can pin for reading, bound read-only. */
+   AGX_HOST_PTR_ANY,
+   /* Only memory the kernel cannot pin for writing, bound read-only. */
+   AGX_HOST_PTR_READ_ONLY,
+};
+
+struct agx_bo *agx_bo_import_host_ptr(struct agx_device *dev, void *ptr,
+                                      size_t size,
+                                      enum agx_host_ptr_access access);
+int agx_bo_set_resident(struct agx_device *dev, struct agx_bo *bo, bool keep);
 int agx_bo_export(struct agx_device *dev, struct agx_bo *bo);
-void agx_bo_make_shared(struct agx_device *dev, struct agx_bo *bo);
+bool agx_bo_make_shared(struct agx_device *dev, struct agx_bo *bo);
 
 void agx_bo_free(struct agx_device *dev, struct agx_bo *bo);
+uint64_t agx_bo_get_g17p_vdm_alias(struct agx_device *dev, struct agx_bo *bo);
 struct agx_bo *agx_bo_cache_fetch(struct agx_device *dev, size_t size,
                                   size_t align, uint32_t flags,
                                   const bool dontwait);
+bool agx_bo_cache_has(struct agx_device *dev, size_t size, size_t align,
+                      uint32_t flags);
 void agx_bo_cache_evict_all(struct agx_device *dev);
+void agx_bo_cache_start_idle_trim(struct agx_device *dev);
+void agx_bo_cache_stop_idle_trim(struct agx_device *dev);

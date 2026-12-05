@@ -384,6 +384,12 @@ zink_blit(struct pipe_context *pctx,
    const struct util_format_description *src_desc = util_format_description(info->src.format);
    const struct util_format_description *dst_desc = util_format_description(info->dst.format);
 
+   /* a blit within one level reads texels of the image it writes */
+   if (unlikely(zink_screen(pctx->screen)->driver_workarounds.lazy_feedback_loop_usage) &&
+       !ctx->blitting && info->src.resource == info->dst.resource &&
+       info->src.level == info->dst.level)
+      zink_resource_object_init_feedback_loop(ctx, zink_resource(info->dst.resource));
+
    struct zink_resource *src = zink_resource(info->src.resource);
    if (src->unflushed_transient)
       src = src->transient;
@@ -595,7 +601,6 @@ zink_blit(struct pipe_context *pctx,
       ctx->gfx_pipeline_state.dirty |= (ctx->gfx_pipeline_state.rp_state != rp_state);
       ctx->gfx_pipeline_state.rp_state = rp_state;
       ctx->rp_changed = rp_changed;
-      ctx->rp_tc_info_updated |= rp_tc_info_updated;
       ctx->queries_disabled = queries_disabled;
       ctx->dynamic_fb.tc_info.data = tc_data;
       ctx->bs->cmdbuf = cmdbuf;
@@ -606,6 +611,10 @@ zink_blit(struct pipe_context *pctx,
       ctx->zsbuf_unused = zsbuf_unused;
       zink_select_draw_vbo(ctx);
    }
+   /* Restoring the blitter framebuffer must not suppress the next refresh of
+    * application renderpass metadata, even when this blit was ordered.
+    */
+   ctx->rp_tc_info_updated |= rp_tc_info_updated;
    ctx->unordered_blitting = false;
 end:
    if (needs_present_readback) {

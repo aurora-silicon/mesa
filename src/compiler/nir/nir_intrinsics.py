@@ -253,6 +253,7 @@ index("nir_resource_type", "resource_type")
 
 # The nir_alu_type of input data to a store or conversion
 index("nir_alu_type", "src_type")
+index("nir_alu_type", "src_type2")
 
 # The nir_alu_type of the data output from a load or conversion
 index("nir_alu_type", "dest_type")
@@ -313,6 +314,9 @@ index("struct nir_io_xfb", "io_xfb", size = 2)
 
 # Ray query values accessible from the RayQueryKHR object
 index("nir_ray_query_value", "ray_query_value")
+
+# Hit object values accessible from a HitObjectEXT object
+index("nir_hit_object_value", "hit_object_value")
 
 # Select between committed and candidate ray queriy intersections
 index("bool", "committed")
@@ -478,6 +482,11 @@ intrinsic("deref_buffer_array_length", src_comp=[-1], dest_comp=1,
 # Gets the address of a buffer
 intrinsic("deref_buffer_address", src_comp=[-1], dest_comp=0,
           indices=[ACCESS], flags=[CAN_ELIMINATE, CAN_REORDER])
+
+# Gets the 32-bit byte offset of a buffer deref in its binding, as its
+# address holds it (zero in address formats that hold no such offset)
+intrinsic("deref_buffer_offset", src_comp=[-1], dest_comp=1,
+          flags=[CAN_ELIMINATE, CAN_REORDER])
 
 # Gets the length of an unsized array
 intrinsic("deref_implicit_array_length", src_comp=[-1], dest_comp=1,
@@ -764,6 +773,34 @@ intrinsic("rq_generate_intersection", src_comp=[-1, 1])
 intrinsic("rq_confirm_intersection", src_comp=[-1])
 # src[] = { query }
 intrinsic("rq_load", src_comp=[-1], dest_comp=0, indices=[RAY_QUERY_VALUE,COMMITTED,COLUMN])
+
+# Hit objects (SPV_EXT_shader_invocation_reorder). src[0] is the hit object.
+#   0. Hit Object
+#   1. Acceleration Structure
+#   2. Ray Flags
+#   3. Cull Mask
+#   4. SBT Offset and SBT Stride
+#   5. Miss Index
+#   6. Ray Origin
+#   7. Ray Tmin
+#   8. Ray Direction
+#   9. Ray Tmax
+#   10. Payload
+intrinsic("hit_object_trace_ray", src_comp=[-1, -1, 1, 1, 2, 1, 3, 1, 3, 1, -1])
+# src[] = { hit_object, ray_flags, miss_index, origin, tmin, direction, tmax }
+intrinsic("hit_object_record_miss", src_comp=[-1, 1, 1, 3, 1, 3, 1])
+# src[] = { hit_object }
+intrinsic("hit_object_record_empty", src_comp=[-1])
+# src[] = { hit_object, ray_query, sbt_record_index, hit_kind, attributes }
+intrinsic("hit_object_record_from_query", src_comp=[-1, -1, 1, 1, 0])
+# src[] = { hit_object, payload }
+intrinsic("hit_object_execute_shader", src_comp=[-1, -1])
+# src[] = { hit_object }
+intrinsic("hit_object_load", src_comp=[-1], dest_comp=0, indices=[HIT_OBJECT_VALUE, COLUMN], bit_sizes=[1, 32])
+# src[] = { hit_object }
+intrinsic("hit_object_load_attributes", src_comp=[-1], dest_comp=0, bit_sizes=[32])
+# src[] = { hit_object, sbt_record_index }
+intrinsic("hit_object_set_sbt_record_index", src_comp=[-1, 1])
 
 # Driver independent raytracing helpers
 
@@ -1539,6 +1576,8 @@ intrinsic("cmat_insert", src_comp=[-1, 1, -1, 1])
 intrinsic("cmat_copy", src_comp=[-1, -1])
 intrinsic("cmat_transpose", src_comp=[-1, -1], indices=[SATURATE, CMAT_SIGNED_MASK, FP_MATH_CTRL])
 intrinsic("cmat_get_coordinate", src_comp=[1], dest_comp=2, indices=[CMAT_DESC], bit_sizes=[32])
+intrinsic("cmat_muladd_agx", src_comp=[0, 0, 0], dest_comp=0, bit_sizes=[32], indices=[SRC_TYPE, SRC_TYPE2],
+          flags=[CAN_ELIMINATE, SUBGROUP])
 
 # src[] = { deref }.
 load("buffer_ptr_deref", [-1], [ACCESS, RESOURCE_TYPE],
@@ -2498,6 +2537,24 @@ intrinsic("load_texture_handle_agx", [1], 1, [],
           flags=[CAN_ELIMINATE, CAN_REORDER],
           bit_sizes=[32])
 
+# Load the first 32-bit word of the native texture descriptor bound to a
+# texture deref (source 0), before descriptor lowering resolves the deref.
+intrinsic("load_texture_descriptor_word_agx", [1], 1, [],
+          flags=[CAN_ELIMINATE, CAN_REORDER],
+          bit_sizes=[32])
+
+# Same for the read (texture) half of a storage image deref (source 0).
+intrinsic("load_image_descriptor_word_agx", [1], 1, [],
+          flags=[CAN_ELIMINATE, CAN_REORDER],
+          bit_sizes=[32])
+
+# Byte size of a texel in the actual bound Gallium image view (source 0 is
+# the API image index). Lowered from validated software layout metadata,
+# before native descriptor lowering; it is not a hardware descriptor field.
+intrinsic("load_image_block_size_agx", [1], 1, [],
+          flags=[CAN_ELIMINATE, CAN_REORDER],
+          bit_sizes=[32])
+
 # Load descriptor set address
 intrinsic("load_descriptor_set_agx", [], 1, [DESC_SET],
           flags=[CAN_ELIMINATE, CAN_REORDER],
@@ -2552,17 +2609,22 @@ intrinsic("load_uvs_index_agx", dest_comp = 1, bit_sizes=[16],
 #   (((((y * tile_width) + x) * nr_samples) + sample) * sample_stride) + offset
 #
 # src[] = { sample mask }
-# base = offset
-load("local_pixel_agx", [1], [BASE, FORMAT], [CAN_REORDER, CAN_ELIMINATE])
+# base = byte offset, target = logical colour attachment index. The latter
+# remains unchanged when inactive attachments compact the physical layout.
+load("local_pixel_agx", [1], [BASE, FORMAT, TARGET], [CAN_REORDER, CAN_ELIMINATE])
 # src[] = { value, sample mask, coordinates }
-# base = offset
-store("local_pixel_agx", [1, -1], [BASE, WRITE_MASK, FORMAT, EXPLICIT_COORD], [CAN_REORDER])
+# base = byte offset, target = logical colour attachment index
+store("local_pixel_agx", [1, -1], [BASE, WRITE_MASK, FORMAT, EXPLICIT_COORD, TARGET], [CAN_REORDER])
 
 # Combined depth/stencil emit, applying to a mask of samples. base indicates
 # which to write (1 = depth, 2 = stencil, 3 = both).
 #
 # src[] = { sample mask, depth, stencil }
 intrinsic("store_zs_agx", [1, 1, 1], indices=[BASE], flags=[])
+
+# M5: open (FLAGS = 0) or close (FLAGS = 1) the depth/coverage pixel
+# transaction around a loop of store_zs_agx carrying AGX_ZS_COVERED_SAMPLE.
+intrinsic("zs_transaction_agx", indices=[FLAGS])
 
 # Store a block from local memory into a bound image. Used to write out render
 # targets within the end-of-tile shader, although it is valid in general compute
@@ -2624,7 +2686,10 @@ load("sysval_agx", [], [DESC_SET, BINDING, FLAGS], [CAN_REORDER, CAN_ELIMINATE])
 # Write out a sample mask for a targeted subset of samples, specified in the two
 # masks. Maps to the corresponding AGX instruction, the actual workings are
 # documented elsewhere as they are too complicated for this comment.
-intrinsic("sample_mask_agx", src_comp=[1, 1])
+#
+# FLAGS (AGX G17P one-sample coverage words): bit i set means source i is
+# already reduced to bit 0 (0 or 1), so the backend need not mask it.
+intrinsic("sample_mask_agx", src_comp=[1, 1], indices=[FLAGS])
 
 # For a given row of the polygon stipple given as an integer source in [0, 31],
 # load the 32-bit stipple pattern for that row.
@@ -2633,6 +2698,11 @@ intrinsic("load_polygon_stipple_agx", src_comp=[1], dest_comp=1, bit_sizes=[32],
 
 # The fixed-function sample mask specified in the API (e.g. glSampleMask)
 system_value("api_sample_mask_agx", 1, bit_sizes=[16])
+
+# Nonzero when alpha-to-coverage is enabled for the draw. Read by fragment
+# shaders that write the sample mask, which apply alpha-to-coverage themselves
+# ahead of their own coverage update instead of in the epilog.
+system_value("alpha_to_coverage_agx", 1, bit_sizes=[16])
 
 # Bit mask of samples currently being shaded. For API-level sample shading, this
 # will usually equal (1 << sample_id). Multiple bits can be set when sample
@@ -2644,6 +2714,9 @@ system_value("active_samples_agx", 1, bit_sizes=[16])
 
 # Loads the sample position array as fixed point packed into a 32-bit word
 system_value("sample_positions_agx", 1, bit_sizes=[32])
+
+# Upper four fixed-point sample positions on an eight-sample framebuffer.
+system_value("sample_positions_hi_agx", 1, bit_sizes=[32])
 
 # In a non-monolithic fragment shader part, returns whether this shader part is
 # responsible for Z/S testing after its final discard. ~0/0 boolean.
@@ -2681,6 +2754,33 @@ barrier("fence_pbe_to_tex_pixel_agx")
 
 # Unknown fence used in the helper program on exit.
 barrier("fence_helper_exit_agx")
+
+intrinsic("intersect_ray_gen1_agx", src_comp=[1, 1, 1, 1], indices=[BASE])
+intrinsic("continue_ray_gen1_agx", src_comp=[1], indices=[BASE])
+
+intrinsic("load_scs_agx", [], dest_comp=0, bit_sizes=[16, 32], indices=[BASE])
+intrinsic("store_scs_agx", [0], indices=[BASE])
+intrinsic("load_scs_indexed_agx", [1, 1], dest_comp=0, bit_sizes=[16, 32],
+          indices=[BASE, COMPONENT, FLAGS])
+intrinsic("store_scs_indexed_agx", [0, 1, 1],
+          indices=[BASE, COMPONENT])
+intrinsic("load_scs_uniform_agx", [1, 1], dest_comp=0, bit_sizes=[16, 32],
+          indices=[BASE, FORMAT, COMPONENT, FLAGS])
+intrinsic("store_scs_uniform_agx", [0, 1, 1], indices=[BASE, FORMAT, COMPONENT])
+intrinsic("load_scs_base_agx", [1], dest_comp=0, bit_sizes=[16, 32],
+          indices=[BASE, FORMAT, COMPONENT, FLAGS])
+intrinsic("store_scs_base_agx", [0, 1], indices=[BASE, FORMAT, COMPONENT])
+intrinsic("load_scs_register_agx", [1, 1], dest_comp=0, bit_sizes=[16, 32],
+          indices=[BASE, FORMAT, COMPONENT, FLAGS])
+
+# Two 64-bit native operands followed by the three 32-bit launch words
+# published to staging halves 0/2/4. Completion is observed through SCS.
+intrinsic("intersect_ray_agx", [1, 1, 1, 1, 1])
+intrinsic("continue_ray_agx", [1])
+# Native query stack entry. The hardware writes a 32-bit query pointer to the
+# f2 register; BASE is the native allocation index (f24, witnessed 4/5).
+intrinsic("enter_query_agx", [], dest_comp=1, bit_sizes=[32], indices=[BASE])
+
 
 # Helper shader intrinsics
 # src[] = { value }.
@@ -3332,3 +3432,37 @@ system_value("is_depth_clamp_emulated_kk", 1, bit_sizes=[1])
 system_value("is_viewport_z_transform_emulated_kk", 1, bit_sizes=[1])
 # Loads the viewport Z range for a given viewport index.
 load("viewport_z_range_kk", [1], [], [CAN_ELIMINATE, CAN_REORDER])
+
+system_value("scs_thread_index_agx", 1, bit_sizes=[32])
+
+# Deferred guarded global read. Source0 is the64-bit base, source1 the32-bit
+# byte offset, and source2 the exact frontend bounds predicate. False returns
+# zero without a memory access. AGX lowers this after all speculation passes.
+load("global_predicated_agx", [1, 1, 1],
+     indices=[ACCESS, ALIGN_MUL, ALIGN_OFFSET], flags=[CAN_ELIMINATE])
+# Native mesh allocation consumes two scalar 16-bit operands. UVST reads
+# a contiguous vec2-u32 descriptor; FLAGS selects the witnessed primitive leaf.
+intrinsic("allocate_mesh_uvb_agx", [1, 1])
+intrinsic("store_mesh_uvb_agx", [2], indices=[FLAGS])
+# G17P exporter phase boundary. BASE is enum agx_mesh_export_fence: complete
+# the index phase, or the preceding 32-vertex batch. Kept outside the export
+# predicates, including zero/partial counts. Not an API memory barrier or a
+# descriptor-lifetime annotation; no payload or SSA lifetime is introduced.
+intrinsic("fence_mesh_uvb_agx", indices=[BASE])
+# Object invocation0/1/2 publishes one child-grid dimension through UVSW.
+intrinsic("store_object_childcount_agx", [1])
+
+# Native object/mesh payload pointer from witnessed SR62 low32/SR63 high16.
+intrinsic("load_mesh_payload_address_agx", dest_comp=2, bit_sizes=[32],
+          flags=[CAN_ELIMINATE, CAN_REORDER])
+
+# Native per-workgroup mesh per-primitive record base: SR64 low32 / SR65 high16
+# (primitive_color and primitive_id witnesses, main and write_uvb helper).
+intrinsic("load_mesh_primitive_storage_agx", dest_comp=2, bit_sizes=[32],
+          flags=[CAN_ELIMINATE, CAN_REORDER])
+
+# Exact captured native mesh payload entry barrier; anonymous selector fields.
+intrinsic("mesh_payload_entry_barrier_agx")
+
+# Native object.write_childcount payload publication barrier.
+intrinsic("object_payload_exit_barrier_agx")

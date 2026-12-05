@@ -3,6 +3,31 @@ Asahi
 
 The Asahi driver aims to provide an OpenGL implementation for the Apple M1.
 
+Borealis
+--------
+
+Borealis is Aurora Silicon's Vulkan driver for Apple GPUs. It is derived from
+Honeykrisp, the Vulkan driver written by Asahi Linux, and keeps its code and
+credits. It reports ``Borealis`` as its driver name on every GPU it supports,
+from M1 to M5 and the A18 Pro, with the driver ID
+``VK_DRIVER_ID_AURORA_BOREALIS`` (35) that Khronos registered for Aurora
+Silicon. Borealis has not made a conformance submission under that ID yet, so
+it reports a ``conformanceVersion`` of 0.0.0.0.
+
+DXVK and vkd3d-proton pick their tiler handling by driver ID and do not know
+the Borealis ID yet, so Borealis reports ``VK_DRIVER_ID_MESA_HONEYKRISP`` to
+them. The ``hk_report_honeykrisp_driver_id`` driconf option does this, and can
+be set for other applications that need it.
+
+The sources stay in ``src/asahi/vulkan`` with the ``hk_`` prefix, and the
+library is still ``libvulkan_asahi.so``, so packaging and upstream syncs keep
+working as before.
+
+.. toctree::
+   :maxdepth: 1
+
+   asahi-barriers
+
 Wrap (macOS only)
 -----------------
 
@@ -352,6 +377,61 @@ Within a layer, the table works purely at an address level. It maps pages to
 pages, rather than tiles to tiles. It is not a spatial data structure in itself.
 Rather, it inherits the tiling of the image by virtue of the addresses mapped.
 This presumably simplifies the hardware implementation.
+
+G17P sparse 3D images use the same slice layout as 2D arrays. Their Vulkan
+sparse blocks contain a 2x2 group of hardware tiles in a single Z slice,
+totalling 64 KiB. These are nonstandard 3D block dimensions, reported with
+``VK_SPARSE_IMAGE_FORMAT_NONSTANDARD_BLOCK_SIZE_BIT``; they do not imply
+support for the standard 3D block shape. Residency is limited to optimal
+tiling and one sample. Block-compressed coordinates in sparse binds are
+measured in format blocks, including when selecting a tile in a Z slice.
+
+Gallium performance counters
+----------------------------
+
+``ASAHI_MESA_DEBUG=perf`` prints a per-context line at each Gallium
+``PIPE_FLUSH_END_OF_FRAME`` boundary, for example::
+
+   [Queue 1 Frame 0] draws=120 vs_emits=8 query_waits=0
+
+``draws`` counts encoded raster draws, including internal draws. ``vs_emits``
+counts VDM vertex state updates and their vertex-program uploads, including
+uniform-only updates. ``query_waits`` counts batch synchronizations needed by
+CPU query operations after a nonblocking readiness check; this includes query
+reads, reuse and occlusion-query destruction. It counts attempted blocking
+synchronizations, rather than measuring time spent sleeping. All three counters
+reset at the frame boundary; ordinary flushes keep accumulating. Applications
+that do not issue an end-of-frame flush do not produce frame lines. Counters
+are disabled unless ``perf`` is set.
+
+On G17P, the VDM retains vertex state independently of the native bind tail and
+draw selector. An unchanged VS therefore survives fragment fixed-function
+updates and state-clean indirect draws. Shader, vertex-resource, varying and
+rasterizer changes still update VS state. Draw parameters consumed by the VS
+and changes to root ranges consumed by the VS also require a new vertex program.
+Fragment-only root changes can retain the VS's previous immutable uniform
+snapshot; a consumed root-table pointer moving still requires an update.
+Geometry copy and tessellation evaluation programs use this same hardware
+vertex path.
+
+CPU query reads with ``wait=false`` use zero-timeout polls for submitted writers.
+An unsubmitted writer is submitted once for progress, returning not-ready without
+waiting on the CPU or changing the result. Pending submitted writers do not
+flush again. This necessary submission preserves the `GL requirement that
+repeated availability polling eventually succeeds
+<https://registry.khronos.org/OpenGL/specs/gl/glspec46.core.pdf>`_ (section 4.2.3).
+Completed writers retire their CPU timestamp bookkeeping before reading the
+result. Blocking reads synchronize only writers that remain busy. Conditional
+rendering with ``NO_WAIT`` only polls and renders conservatively if unavailable,
+without submitting an active writer. CPU query-buffer fallbacks also honor
+``PIPE_QUERY_WAIT`` and leave an unavailable nonwaiting result untouched.
+
+For offline regression coverage, configure with ``-Dbuild-tests=true`` and
+``-Dtools=drm-shim``, then run the ``asahi`` Meson test suite. The
+``asahi-<chip>-gallium-vs`` and ``asahi-<chip>-gallium-query`` tests exercise
+G13G, G15C, G15S and G17P using controlled fence completion. These tests verify
+command construction and CPU synchronization behavior; the shim does not
+execute shaders or establish hardware performance.
 
 drm-shim (Linux only)
 ---------------------

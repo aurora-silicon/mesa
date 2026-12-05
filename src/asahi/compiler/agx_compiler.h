@@ -23,8 +23,20 @@ extern "C" {
 /* r0-r127 inclusive, as pairs of 16-bits, gives 256 registers */
 #define AGX_NUM_REGS (256)
 
+
+/* G17G/S native allocation ends at r125; r126/r127 are not GPRs. */
+#define AGX3C_NUM_REGS (252)
+
+/* G18G's ordinary register file ends at r125 (half 251). */
+#define AGX3D_NUM_REGS (252)
+
 /* u0-u255 inclusive, as pairs of 16-bits */
 #define AGX_NUM_UNIFORMS (512)
+
+/* Where an AGX3 fragment shader's uniforms must end. A spilling epilog places
+ * its eMRT heap pointer after them, and the spill store's heap operand names
+ * uniform halves up to 252 (agx3_tex_plain_uniform64). */
+#define AGX3_FRAGMENT_UNIFORM_END (252)
 
 /* Semi-arbitrary limit for spill slot allocation */
 #define AGX_NUM_MODELED_REGS_LOG2 (11)
@@ -40,6 +52,8 @@ enum agx_index_type {
    AGX_INDEX_UNIFORM = 3,
    AGX_INDEX_REGISTER = 4,
    AGX_INDEX_UNDEF = 5,
+   /* Post-RA value in the sampler-private file, independent of GPRs. */
+   AGX_INDEX_RESOURCE = 6,
 };
 
 enum agx_size { AGX_SIZE_16 = 0, AGX_SIZE_32 = 1, AGX_SIZE_64 = 2 };
@@ -368,6 +382,7 @@ typedef struct {
       uint64_t imm;
       uint32_t writeout;
       uint32_t truth_table;
+      uint32_t matrix_type;
       uint32_t component;
       uint32_t channels;
       uint32_t bfi_mask;
@@ -396,6 +411,22 @@ typedef struct {
    /* Invert icond/fcond */
    bool invert_cond : 1;
 
+   /*
+    * G17P carries a texture coordinate offset as an immediate field in the
+    * sample instruction (f43), while the depth comparator is a staged
+    * register. agx_emit_tex() cannot hand the packer both through src[5],
+    * which is one operand, so the offset rides here instead.
+    *
+    * Signed x/y/z nibbles, exactly as agx_nir_lower_texture()
+    * packs nir_tex_src_offset. Only meaningful when `offset` is set.
+    *
+    * NOTE: agx_opt_cse.c's instrs_equal() is hand-written and enumerates
+    * fields one at a time. This field is compared there. Anything added
+    * beside it must be too, or two samples differing only in their offset
+    * will CSE into one.
+    */
+   uint16_t offset_xyz;
+
    /* TODO: Handle tex ops more efficient */
    enum agx_dim dim       : 4;
    bool offset            : 1;
@@ -407,11 +438,35 @@ typedef struct {
    /* TODO: Handle tilebuffer ops more efficient */
    bool explicit_coords : 1;
 
+   /* Logical attachment identity, independent of the physical pixel_offset. */
+   uint8_t colour_target;
+
    /* TODO: Handle iter ops more efficient */
    enum agx_interpolation interpolation : 2;
+   bool perspective                    : 1;
 
    /* TODO: Handle loads more efficiently */
    bool coherent : 1;
+   /* M5 image load from memory no store of this shader can write (NIR
+    * ACCESS_CAN_REORDER and ACCESS_RESTRICT, not coherent): the M5 copy
+    * schedule may move it across memory stores. */
+   bool memory_can_reorder : 1;
+   /* AGX3 memory index scale excludes the access-format size. */
+   bool memory_index_is_bytes : 1;
+   /* Raw subword memory elements use packed payloads (device loads use
+    * 32-bit SSA words; byte stores and shared loads use 16-bit halves). */
+   bool memory_is_packed : 1;
+   /* AGX3C device memory: signed byte offset added after scaling the index. */
+   int16_t memory_byte_offset;
+
+   /* Explicit AGX3 SCS load semantics.  These stay on the internal SCS pseudo
+    * and are never inferred from generic memory IR. */
+   bool scs_zero_extend : 1;
+   bool scs_c_load_marker : 1;
+   bool scs_c_status_load : 1;
+   bool scs_rt_wait : 1;
+   bool scs_rt_completion : 1;
+   uint8_t scs_address_selector;
 
    /* Final st_vary op */
    bool last : 1;
@@ -423,12 +478,65 @@ typedef struct {
     * scoreboarding (everything but memory load/store and texturing). */
    unsigned scoreboard : 1;
 
+   /* NIR permits either sign for a zero result of this floating add. */
+   bool no_signed_zero : 1;
+
+   /* M5 FCMPSEL: a selected immediate is a minifloat (native fself32), not
+    * raw integer bits. */
+   bool fcmpsel_minifloat_select : 1;
+
    /* Output modifiers */
    bool saturate : 1;
    unsigned mask : 4;
 
-   unsigned padding : 8;
+   /* G17P implicit fragment samples do not copy their coordinates into the
+    * texture staging file after the arithmetic is complete.  Apple's compiler
+    * writes the final scalar operations directly to staging so helper lanes
+    * survive an odd-aligned hardware scissor.  The pre-RA sink pass marks the
+    * two scalar producers and their consuming sample here; the packer assigns
+    * their shared scoreboard slot after physical register allocation. */
+   bool agx3_tex_coord_stage : 1;
+   bool agx3_tex_coord_component : 1;
+   bool agx3_tex_coord_start : 1;
+   bool agx3_tex_coords_staged : 1;
+   bool agx3_cube_scalar_coords  : 1;
+
+   /* M5 texel fetch or 2D sample with independent scalar coordinates:
+    * src[0] is x, src[6] is y and src[7] is the sample index of a
+    * multisampled read or the layer of an array read (null otherwise). The
+    * staging COPYs read each component where it lives, so no contiguous
+    * coordinate vector has to be collected for the read. */
+   bool agx3_split_coords : 1;
+
 } agx_instr;
+
+static inline uint32_t
+agx_texture_resource(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->nr_srcs &&
+          I->src[0].type == AGX_INDEX_RESOURCE ? I->src[0].value : 0;
+}
+
+static inline bool
+agx_is_texture_publication(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_PUBLISH_TEXTURE_AGX3 ||
+          I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3;
+}
+
+static inline uint32_t
+agx_publication_resource(const agx_instr *I)
+{
+   return agx_is_texture_publication(I) ? I->imm : 0;
+}
+
+static inline bool
+agx_is_vertex_store(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_ST_VARY ||
+          I->op == AGX_OPCODE_ST_VARY_MUL_AGX3 ||
+          I->op == AGX_OPCODE_ST_VARY_FMA_AGX3;
+}
 
 static inline void
 agx_replace_src(agx_instr *I, unsigned src_index, agx_index replacement)
@@ -456,6 +564,12 @@ typedef struct agx_block {
    /* Could there be masked execution? */
    bool divergent;
 
+   /* Some enclosing if or loop may diverge within the subgroup (NIR
+    * divergence analysis on AGX3; equal to divergent on AGX2). Used only for
+    * register-cache discard hints.
+    */
+   bool cf_divergent;
+
    /* Liveness analysis results */
    struct u_sparse_bitset live_in;
    struct u_sparse_bitset live_out;
@@ -474,8 +588,10 @@ typedef struct agx_block {
     */
    bool loop_header;
 
-   /* Offset of the block in the emitted binary */
-   off_t offset, last_offset;
+   /* Offsets of the block in the emitted binary.  On AGX3, loop_exit_offset
+    * names the first CNDEND after a loop backedge, before any enclosing-scope
+    * CNDENDs that happen to share the block. */
+   off_t offset, last_offset, loop_exit_offset;
 
    /** Available for passes to use for metadata */
    uint8_t pass_flags;
@@ -484,8 +600,26 @@ typedef struct agx_block {
 typedef struct {
    nir_shader *nir;
    mesa_shader_stage stage;
+   struct util_dynarray collect_split_hints;
    bool is_preamble;
+
+   /* G17G second attempt after a packer refusal: keep float constants in
+    * registers instead of inlining them as minifloat immediates. The
+    * register forms of the float ALU, compare-select and compare-branch are
+    * grounded; many immediate shapes are not. */
+   bool agx3_reg_float_consts;
+   bool uniforms_written;
+   /* The spiller reloaded a value by repeating its device load */
+   bool spilled_by_load;
    unsigned scratch_size_B;
+   /* The input mask/compact ranks are frozen before native import selection.
+    * Later DCE may remove a read without changing this external interface. */
+   bool agx3_cprog_inputs_lowered;
+
+   /* AGX3b: thread-private storage half a returned device atomic publishes
+    * its old value to, above the spill frame.
+    */
+   unsigned agx3_atomic_return_tps_half;
 
    struct list_head blocks; /* list of agx_block */
    struct agx_shader_info *out;
@@ -500,14 +634,25 @@ typedef struct {
    /* Does the shader statically use scratch memory? */
    bool any_scratch;
 
+   /* Interlock waits guard memory, not the tilebuffer, so keep them. */
+   bool any_interlock;
+
    /* Mask of pixel fences we've definitely already waited for. */
    uint16_t already_pixel_waited;
+
+   /* G17P depth/stencil writes not yet emitted. Every sample's write shares
+    * one class-1 transaction, released after the last. */
+   unsigned zs_writes_left;
+
+   /* The first coverage update in an explicit-early fragment is the one
+    * per-pixel Z/S test.  It has a distinct G17P acquire/retain protocol. */
+   bool force_early_tests_pending;
 
    /* Has r0l been zeroed yet due to control flow? */
    bool any_cf;
 
-   /* Do we need r0h zero throughout the program to handle quad-divergent
-    * shuffle?
+   /* Do we need a reserved zero register throughout the program to handle
+    * quad-divergent shuffle?
     */
    bool any_quad_divergent_shuffle;
 
@@ -518,6 +663,9 @@ typedef struct {
 
    /* Total nesting across all loops, to determine if we need push_exec */
    unsigned total_nesting;
+
+   /* Enclosing ifs/loops that may diverge; see agx_block::cf_divergent. */
+   unsigned divergent_nesting;
 
    /* During instruction selection, for inserting control flow */
    agx_block *current_block;
@@ -534,6 +682,21 @@ typedef struct {
     */
    agx_index preloaded[AGX_NUM_REGS];
 
+   /* AGX3B pixel-centre 1/W, computed once in the start block. */
+   agx_index agx3_center_rcp_w;
+
+   /* AGX_G17P_SR32_PIXEL_COORD: the 32-bit native pixel-coordinate special
+    * registers read by load_pixel_coord and the 16-bit halves NIR sees, so a
+    * zero extension of a half can reuse the register (Apple reads SR80/81 as
+    * zero-extended 32-bit values: native fragment 0x40/0x48 feed 32-bit XORs
+    * directly). Null unless the pixel coordinate was loaded. */
+   agx_index agx3_pixel_coord_native[2];
+   agx_index agx3_pixel_coord_half[2];
+
+   /* AGX_G17P_SHARED_RHW: the centre-interpolated projective 1/W computed in
+    * the entry block by the first perspective input load, reused by later
+    * loads instead of a fresh RHW f32interp + f32rcp pair. Null until then. */
+
    /* Beginning of our stack allocation used for spilling, below that is
     * NIR-level scratch.
     */
@@ -541,14 +704,52 @@ typedef struct {
 
    /* Beginning of stack allocation used for parallel copy lowering */
    bool has_spill_pcopy_reserved;
+
+   /* M5 CEM owns halves 8..15, beyond CF/shuffle/parallel-copy scratch. */
+   bool agx3_cem_low_scratch;
+
+   /* The remat-only spiller had to spill a value to scratch; register
+    * allocation must finish with real spilling under the full budget. */
+   bool remat_fallback_spilled;
    unsigned spill_pcopy_base;
 
    /* Stats for shader-db */
    unsigned loop_count;
    unsigned max_reg;
 
+   /* Half of the AGX3 compiler staging footprint. Unlike max_reg, this
+    * describes the separate file consumed by UVSW and texture inputs. */
+   unsigned agx3_staging_halfs;
+   bool agx3_staging_known;
+   bool agx3_fltnorm_start;
+   bool agx3_mrt_tile_ops_ordered;
+   /* The packer emitted this fragment's tile accesses through the native1130
+    * mixed-format protocol, inside its 0x200 entry and final release (run
+    * 1139); its reads then take the long LLDCol form. */
+   bool agx3_g18_mixed_protocol;
+   struct agx3_colour_link_info agx3_colour_link;
+
+   /* Byte-packed struct agx3_uvs_reloc entries the packer records for a
+    * relocatable vertex program (agx_shader_key::g17p_uvs_reloc_size), their
+    * offsets from the start of the emission, and how many it recorded. */
+   struct util_dynarray agx3_uvs_relocs;
+   unsigned agx3_uvs_reloc_count;
+
    /* Promoted constants. These will be appended to the binary at the end. */
    uint16_t rodata[512];
+   /* An intrinsic or ALU op this backend does not implement reached
+    * instruction selection; the compile is refused right after emission. */
+   bool unsupported_instruction;
+   /* Register allocation found no legal placement for a constrained value
+    * (agx_register_allocate.c); the compile is refused after agx_ra(). */
+   bool ra_failed;
+   /* Halves taken off the spill budget after a failed allocation, so the
+    * live-range shuffle gets free room (agx_compile_function_nir retries). */
+   unsigned ra_budget_cut;
+   /* Set by agx_ra_impl() while it assigns registers: a failed allocation
+    * that has no legal region left at all leaves RA through it (a
+    * jmp_buf *), see find_best_region_to_evict(). */
+   void *ra_abort;
 } agx_context;
 
 static inline void
@@ -850,6 +1051,19 @@ enum agx_cursor_option {
    agx_cursor_after_instr
 };
 
+/* The stages whose AGX3 samples take an explicit level the vertex way: the
+ * packer's vertex_explicit_lod (agx3_pack_binary.c), which also lets an array
+ * comparison keep an immediate level (agx_optimizer_inline_imm). A G17P mesh
+ * program is VDM-launched like a vertex program. */
+static inline bool
+agx3_vertex_explicit_lod_stage(mesa_shader_stage stage,
+                               enum agx_isa_encoding enc)
+{
+   return stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_GEOMETRY ||
+          stage == MESA_SHADER_TESS_CTRL || stage == MESA_SHADER_TESS_EVAL ||
+          (enc == AGX_ISA_ENCODING_AGX3B && stage == MESA_SHADER_MESH);
+}
+
 typedef struct {
    enum agx_cursor_option option;
 
@@ -1012,7 +1226,17 @@ agx_builder_insert(agx_cursor *cursor, agx_instr *I)
    UNREACHABLE("Invalid cursor option");
 }
 
-bool agx_instr_accepts_uniform(enum agx_opcode op, unsigned src_index,
+bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
+                                       const agx_instr *I, agx_index texture,
+                                       agx_index sampler);
+/* Whether replacing source s of an M5 main-program FADD/FMUL/FFMA with
+ * `uniform` gives a native uniform-operand form (agx3_uniform_float_encode). */
+bool agx3_m5_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
+                                   unsigned s, unsigned uniform,
+                                   enum agx_size size);
+
+bool agx_instr_accepts_uniform(enum agx_isa_encoding encoding,
+                               enum agx_opcode op, unsigned src_index,
                                unsigned value, enum agx_size size);
 
 /* Routines defined for AIR */
@@ -1021,20 +1245,99 @@ void agx_print_instr(const agx_instr *I, FILE *fp);
 void agx_print_block(const agx_block *block, FILE *fp);
 void agx_print_shader(const agx_context *ctx, FILE *fp);
 void agx_optimizer_forward(agx_context *ctx);
+bool agx_eval_immediate_icond(agx_context *ctx, enum agx_icond icond,
+                              agx_index x, agx_index y, bool *result);
 void agx_optimizer_backward(agx_context *ctx);
 void agx_lower_divergent_shuffle(agx_context *ctx);
 void agx_lower_pseudo(agx_context *ctx);
 void agx_lower_spill(agx_context *ctx);
+void agx3_split_vector_stack_access(agx_context *ctx);
+bool agx3_lower_texture_publications(agx_context *ctx);
+bool agx3_fuse_fma_texture_publications(agx_context *ctx);
+bool agx3_lower_scalar_texture_publications(agx_context *ctx);
+bool agx3_lower_scalar_cube_coordinates(agx_context *ctx);
+bool agx3_split_texture_coordinates(agx_context *ctx);
+bool agx3_reserve_cube_scratch(agx_context *ctx);
 void agx_lower_uniform_sources(agx_context *ctx);
+void agx_lower_agx3_fma_sources(agx_context *ctx);
+void agx_lower_agx3_immediates(agx_context *ctx);
+void agx_materialize_agx3_cf_constants(agx_context *ctx);
 void agx_opt_cse(agx_context *ctx);
+bool agx_opt_collect_split(agx_context *ctx);
+void agx_opt_cse_pressure(agx_context *ctx);
+void agx_opt_cse_bounded(agx_context *ctx);
+bool agx_can_rematerialize_uniform(const agx_context *ctx, const agx_instr *I);
+bool agx_has_uniform_store(const agx_context *ctx);
 void agx_opt_compact_constants(agx_context *ctx);
 void agx_opt_promote_constants(agx_context *ctx);
+void agx_opt_promote_m5_float_constants(agx_context *ctx);
 void agx_dce(agx_context *ctx, bool partial);
 void agx_pressure_schedule(agx_context *ctx);
+void agx_ilp_schedule(agx_context *ctx);
+int agx_ilp_m5_device_load_cap(int program_peak);
+bool agx3_lower_uniform_program(agx_context *ctx);
+/* Success/refusal, not a progress flag. Call only for AGX3B preambles. */
+bool agx3_lower_cprog_inputs(agx_context *ctx);
+bool agx3_cprog_spill_provenance(const agx_context *ctx);
+bool agx3_cprog_certify_static_spill(const agx_context *ctx,
+                                      bool imports_only_before_ra);
+bool agx3_lower_uniform_half_exports(agx_context *ctx);
+bool agx3_analyze_preamble_uniform_inputs(agx_context *ctx, bool *has_inputs);
+/* UVSW carries the UVS index and the staging address in two independent
+ * eight-bit operands, so the hardware addresses 256 vertex outputs while only
+ * 128 distinct staging pairs exist.
+ *
+ * Apple's G17P compiler emits position plus thirty-one float4 user locations
+ * as 128 UVSWs for UVS indices 0..127, and __GPU_LD_MD root.field1.field3 is
+ * 128; a thirty-second float4 exceeds the fragment's 127 coefficients. Each
+ * of those outputs stages at half 2k, and that scheme is kept verbatim for
+ * the first AGX3_G17P_STAGING_OUTPUTS of any program.
+ *
+ * GL asks for more than Apple's own compiler ever emits: a points geometry
+ * shader may write the full 128 interleaved transform-feedback components as
+ * thirty-one float4 locations and still need position (four) and point size
+ * (one), which is 129 outputs. Those past the staging capacity reuse the
+ * addresses of batches that have already drained -- every batch boundary
+ * waits on all six scoreboard slots, so the COPY/UVSW pair that last owned a
+ * staging half has retired long before it is written again, twenty-one
+ * batches later. Nothing about the UVS index itself wraps. */
+#define AGX3_MAX_VERTEX_OUTPUTS 256u
+#define AGX3_G17P_STAGING_OUTPUTS 128u
+
+/* UVS_POSITION is the first group in the hardware's UVS order (see
+ * agx_uvs.h) and agx_nir_lower_uvs.c gives it four entries whether or not
+ * the shader writes gl_Position. A vertex program that writes no position
+ * therefore starts its outputs here, and nowhere else. */
+#define AGX3_UVS_POSITION_ENTRIES 4u
+
+/* Number of 16-bit registers RA keeps reserved at the bottom of the register
+ * file for the whole shader.
+ */
+static inline unsigned
+agx_reserved_registers(const agx_context *ctx)
+{
+   if (ctx->agx3_cem_low_scratch)
+      return 16;
+   else if (ctx->has_spill_pcopy_reserved)
+      return 8;
+   else if (ctx->any_quad_divergent_shuffle)
+      return ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 ? 2 : 4;
+   else if (ctx->any_cf)
+      return 1;
+   else
+      return 0;
+}
+
 void agx_spill(agx_context *ctx, unsigned k, bool remat_only);
+bool agx_fold_m5_spill_constant_phis(agx_context *ctx);
 void agx_repair_ssa(agx_context *ctx);
 void agx_reindex_ssa(agx_context *ctx);
 void agx_ra(agx_context *ctx);
+void agx_ra_without_remat(agx_context *ctx);
+bool agx3_is_async(const agx_instr *I);
+unsigned agx_calc_register_demand(agx_context *ctx, bool remat);
+unsigned agx3_tile_store_bank(agx_context *ctx);
+
 void agx_lower_64bit_postra(agx_context *ctx);
 void agx_insert_waits(agx_context *ctx);
 void agx_opt_empty_else(agx_context *ctx);
@@ -1042,6 +1345,16 @@ void agx_opt_register_cache(agx_context *ctx);
 void agx_opt_break_if(agx_context *ctx);
 void agx_opt_jmp_none(agx_context *ctx);
 void agx_pack_binary(agx_context *ctx, struct util_dynarray *emission);
+
+/* AGX3 (M3/M4/M5) binary emission. Returns false -- failing the shader,
+ * never aborting -- on any op or operand outside the grounded subset.
+ * The AGX2 path above is unaffected; callers select on the device
+ * encoding. */
+bool agx3_g17p_interleaved_zs(const agx_context *ctx);
+bool agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission);
+bool agx3_interp_coords_from_itrcoords(const agx_context *ctx);
+bool agx3_merge_unread_pixel_waits(agx_context *ctx);
+const char *agx3_last_pack_refusal(void);
 
 #ifndef NDEBUG
 void agx_validate(agx_context *ctx, const char *after_str);
@@ -1072,6 +1385,50 @@ agx_is_float_src(const agx_instr *I, unsigned s)
    return info.is_float || (s < 2 && fcmp);
 }
 
+/* The M5 select with a uniform first comparand that native G17G
+ * fragments use (agx3_alu_fcmp_select32_gpu1 cmp0_uniform): a 32-bit
+ * result choosing a zero immediate or a 32-bit register after comparing an
+ * aligned 32-bit uniform with a 32-bit register, by GE or LE once the
+ * NaN-ignoring conditions are normalized as the packer does. Returns the
+ * normalized condition and whether the selected operands are exchanged. */
+static inline bool
+agx3_m5_fcmpsel_uniform_cmp0(const agx_instr *I, unsigned *condition,
+                             bool *swap)
+{
+   if (I->op != AGX_OPCODE_FCMPSEL || I->nr_dests != 1 || I->nr_srcs != 4 ||
+       I->saturate || I->dest[0].size != AGX_SIZE_32 ||
+       agx_channels(I->dest[0]) != 1)
+      return false;
+   const agx_index u = I->src[0], r = I->src[1];
+   if (u.type != AGX_INDEX_UNIFORM || u.size != AGX_SIZE_32 || (u.value & 1) ||
+       u.value >= 256 || u.abs || u.neg || u.memory ||
+       r.type == AGX_INDEX_UNIFORM || r.type == AGX_INDEX_IMMEDIATE ||
+       r.size != AGX_SIZE_32 || agx_channels(r) != 1 || r.abs || r.neg ||
+       r.memory)
+      return false;
+   unsigned cond = I->fcond;
+   bool exchanged = I->invert_cond;
+   if (cond == AGX_FCOND_LTN) {
+      cond = AGX_FCOND_GE;
+      exchanged = !exchanged;
+   } else if (cond == AGX_FCOND_GTN) {
+      cond = AGX_FCOND_LE;
+      exchanged = !exchanged;
+   }
+   if (cond != AGX_FCOND_GE && cond != AGX_FCOND_LE)
+      return false;
+   const agx_index imm = I->src[exchanged ? 3 : 2];
+   const agx_index reg = I->src[exchanged ? 2 : 3];
+   if (imm.type != AGX_INDEX_IMMEDIATE || imm.value != 0 || imm.abs ||
+       imm.neg || reg.type == AGX_INDEX_UNIFORM ||
+       reg.type == AGX_INDEX_IMMEDIATE || reg.size != AGX_SIZE_32 ||
+       agx_channels(reg) != 1 || reg.abs || reg.neg || reg.memory)
+      return false;
+   *condition = cond;
+   *swap = exchanged;
+   return true;
+}
+
 struct agx_copy {
    /* Base register destination of the copy */
    unsigned dest;
@@ -1089,14 +1446,42 @@ struct agx_copy {
 void agx_emit_parallel_copies(agx_builder *b, struct agx_copy *copies,
                               unsigned n);
 
+/* As above, with an optional free 32-bit GPR (two aligned halves that no
+ * copy reads or writes and that holds no live value at this point).  Register
+ * cycles are then broken with one move through it instead of a three-XOR
+ * swap per element.  Pass agx_null() when no such register is known. */
+void agx_emit_parallel_copies_temp(agx_builder *b, struct agx_copy *copies,
+                                   unsigned num_copies, agx_index temp);
+
 void agx_compute_liveness(agx_context *ctx);
 void agx_liveness_ins_update(struct u_sparse_bitset *live, agx_instr *I);
 
-bool agx_nir_opt_preamble(nir_shader *s, unsigned *sizes);
+bool agx_nir_opt_preamble(nir_shader *s, unsigned *sizes, bool g17p,
+                          bool agx3c,
+                          const nir_opt_peephole_select_options *flatten);
+bool agx_nir_export_select_flags_as_halves(nir_shader *s, bool branches);
+bool agx_nir_remove_unused_preamble_exports(nir_shader *s, unsigned reserved);
+bool agx_nir_coalesce_preamble_half_exports(nir_shader *s, unsigned reserved,
+                                          unsigned allocated);
+/* Highest uniform half a G17P sample can name directly as its texture or
+ * sampler handle (agx_instr_accepts_uniform): handles above it are copied to
+ * registers before every sample.
+ */
+#define AGX3_SMP_HANDLE_MAX_HALF 252
+
+bool agx_nir_place_preamble_handles_low(nir_shader *s, unsigned reserved,
+                                         unsigned exports_end,
+                                         unsigned *allocated,
+                                        bool load_bases);
+agx_block *agx_reconverged_mrt_tail(agx_context *ctx);
 bool agx_nir_lower_load_mask(nir_shader *shader);
 bool agx_nir_lower_ubo(nir_shader *shader);
-bool agx_nir_lower_shared_bitsize(nir_shader *shader);
-bool agx_nir_lower_frag_sidefx(nir_shader *s);
+bool agx_nir_lower_shared_bitsize(nir_shader *shader, bool element_indices);
+bool agx_nir_lower_frag_sidefx(nir_shader *s, bool g17p);
+void agx_lower_agx3_fma_sources(agx_context *ctx);
+void agx_materialize_agx3_alu_constants(agx_context *ctx);
+void agx_lower_agx3_mixed_width_unary(agx_context *ctx);
+bool agx_lower_g17g_retry_float_operands(agx_context *ctx);
 
 struct agx_cycle_estimate {
    /* ALU throughput */
@@ -1116,6 +1501,14 @@ struct agx_cycle_estimate agx_estimate_cycles(agx_context *ctx);
 bool agx_is_alu(const agx_instr *I);
 
 extern int agx_compiler_debug;
+
+bool agx_instrs_equal_for_cse(const agx_instr *i1, const agx_instr *i2);
+
+bool agx3_sink_vertex_outputs(agx_context *ctx);
+
+bool agx3_coalesce_uniform_half_stores(agx_context *ctx);
+
+bool agx_lower_agx3_device_atomic_sources(agx_context *ctx);
 
 #ifdef __cplusplus
 } /* extern C */

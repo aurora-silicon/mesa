@@ -7,6 +7,7 @@
 #include "compiler/libcl/libcl.h"
 #include "compiler/libcl/libcl_vk.h"
 #include "query.h"
+#include "query_copy.h"
 
 static inline global uint64_t *
 query_report(global uint64_t *results, global uint16_t *oq_index,
@@ -16,6 +17,8 @@ query_report(global uint64_t *results, global uint16_t *oq_index,
     * need to remap indices according to the query pool's allocation.
     */
    uint result_index = oq_index ? oq_index[query] : query;
+   if (oq_index && result_index == LIBAGX_QUERY_INDEX_UNUSED)
+      return 0;
 
    return results + (result_index * reports_per_query);
 }
@@ -24,7 +27,8 @@ KERNEL(32)
 libagx_copy_query(global uint32_t *availability, global uint64_t *results,
                   global uint16_t *oq_index, uint64_t dst_addr,
                   uint64_t dst_stride, uint32_t first_query,
-                  VkQueryResultFlagBits flags, uint16_t reports_per_query)
+                  VkQueryResultFlagBits flags, uint16_t reports_per_query,
+                  uint16_t availability_shift)
 {
    uint i = cl_global_id.x;
    uint64_t dst = dst_addr + (((uint64_t)i) * dst_stride);
@@ -32,7 +36,8 @@ libagx_copy_query(global uint32_t *availability, global uint64_t *results,
 
    bool available;
    if (availability)
-      available = availability[query];
+      available = libagx_query_available(availability, availability_shift,
+                                         query);
    else
       available = (results[query] != LIBAGX_QUERY_UNAVAILABLE);
 
@@ -41,7 +46,7 @@ libagx_copy_query(global uint32_t *availability, global uint64_t *results,
 
    if (available || (flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
       for (unsigned i = 0; i < reports_per_query; ++i) {
-         vk_write_query(dst, i, flags, report[i]);
+         vk_write_query(dst, i, flags, report ? report[i] : 0);
       }
    }
 
@@ -50,20 +55,40 @@ libagx_copy_query(global uint32_t *availability, global uint64_t *results,
    }
 }
 
+/* G17P uses a single range dispatch, including WAIT polling. Keep the AGX2
+ * entry point above unchanged: no timestamp-copy UAPI is involved here. */
+KERNEL(32)
+libagx_copy_query_g17p(global uint32_t *availability, global uint64_t *results,
+                       global uint16_t *oq_index, uint64_t dst_addr,
+                       uint64_t dst_stride, uint32_t first_query,
+                       VkQueryResultFlagBits flags, uint16_t reports_per_query,
+                       uint16_t availability_shift)
+{
+   libagx_copy_query_g17p_result(availability, results, oq_index, dst_addr,
+                                dst_stride, first_query, flags,
+                                reports_per_query, availability_shift,
+                                cl_global_id.x);
+}
+
 /**
  * Goes through a series of consecutive query indices in the given pool,
- * setting all element values to 0 and emitting them as available.
+ * setting all element values to 0 and emitting them as available. With
+ * availability_shift 1, each availability slot is 64 bits wide.
  */
 KERNEL(32)
 libagx_reset_query(global uint32_t *availability, global uint64_t *results,
                    global uint16_t *oq_index, uint32_t first_query,
-                   uint16_t reports_per_query, int set_available)
+                   uint16_t reports_per_query, int set_available,
+                   uint16_t availability_shift)
 {
    uint32_t query = first_query + cl_global_id.x;
 
    uint64_t value = 0;
    if (availability) {
-      availability[query] = set_available;
+      uint32_t word = query << availability_shift;
+      availability[word] = set_available;
+      if (availability_shift)
+         availability[word + 1] = 0;
    } else {
       value = set_available ? 0 : LIBAGX_QUERY_UNAVAILABLE;
    }
@@ -72,8 +97,9 @@ libagx_reset_query(global uint32_t *availability, global uint64_t *results,
       query_report(results, oq_index, reports_per_query, query);
 
    /* XXX: is this supposed to happen on the begin? */
-   for (unsigned j = 0; j < reports_per_query; ++j) {
-      report[j] = value;
+   if (report) {
+      for (unsigned j = 0; j < reports_per_query; ++j)
+         report[j] = value;
    }
 }
 
@@ -128,6 +154,26 @@ libagx_increment_cs_invocations(global uint *grid, global uint32_t *statistic,
                                 uint32_t local_size_threads)
 {
    *statistic += local_size_threads * grid[0] * grid[1] * grid[2];
+}
+
+/*
+ * G17P launches an indirect dispatch from a six-word grid -- three GLOBAL
+ * thread counts then the three local sizes -- not from the API's three
+ * workgroup counts. Expand one into the other, exactly as the tessellator's
+ * setup kernel does for its own indirect launches, so the indirect path uses
+ * the same grounded launch record as the direct one.
+ */
+KERNEL(1)
+libagx_setup_indirect_dispatch(global uint *api_grid, global uint *grid,
+                               uint32_t local_x, uint32_t local_y,
+                               uint32_t local_z)
+{
+   grid[0] = api_grid[0] * local_x;
+   grid[1] = api_grid[1] * local_y;
+   grid[2] = api_grid[2] * local_z;
+   grid[3] = local_x;
+   grid[4] = local_y;
+   grid[5] = local_z;
 }
 
 KERNEL(32)

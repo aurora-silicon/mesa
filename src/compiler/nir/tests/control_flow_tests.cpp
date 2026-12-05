@@ -22,6 +22,9 @@
  */
 
 #include "nir_test.h"
+#include <csignal>
+#include <cstdlib>
+#include <vector>
 
 class nir_cf_test : public nir_test {
 protected:
@@ -35,6 +38,14 @@ class nir_loop_simplify_test : public nir_test {
 protected:
    nir_loop_simplify_test()
       : nir_test::nir_test("nir_loop_simplify_test")
+   {
+   }
+};
+
+class nir_lower_continue_constructs_test : public nir_test {
+protected:
+   nir_lower_continue_constructs_test()
+      : nir_test::nir_test("nir_lower_continue_constructs_test")
    {
    }
 };
@@ -358,27 +369,27 @@ TEST_F(nir_loop_simplify_test, move_inner)
                                  @store_reg (%7, %0) (base=0, wrmask=x, legacy_fsat=0)
                                  // succs: b5
                   }
-                  block b5:   // preds: b3 b4
-                  32     %8 = @load_reg (%0) (base=0, legacy_fabs=0, legacy_fneg=0)
-                              // succs: b7
+                  block b5:  // preds: b3 b4, succs: b7
             } else {
-                  block b6:  // preds: b1, succs: b7
+                  block b6:// preds: b1
+                  @store_reg (%2, %0) (base=0, wrmask=x, legacy_fsat=0)
+                  // succs: b7
             }
             block b7:   // preds: b5 b6
-            32     %9 = phi b5: %8, b6: %2
-            1     %10 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
+            1      %8 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
                         // succs: b8 b9
-            if %10 {
+            if %8 {
                   block b8:  // preds: b7, succs: b10
             } else {
-                  block b9:// preds: b7
-                  @use (%9)
-                  // succs: b10
+                  block b9:   // preds: b7
+                  32     %9 = @load_reg (%0) (base=0, legacy_fabs=0, legacy_fneg=0)
+                              @use (%9)
+                              // succs: b10
             }
             block b10:  // preds: b8 b9
-            1     %11 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
+            1     %10 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
                         // succs: b11 b12
-            if %11 {
+            if %10 {
                   block b11:// preds: b10
                   break
                   // succs: b14
@@ -461,27 +472,27 @@ TEST_F(nir_loop_simplify_test, predicate_inner)
                                  @store_reg (%9, %0) (base=0, wrmask=x, legacy_fsat=0)
                                  // succs: b11
                   }
-                  block b11:  // preds: b9 b10
-                  32    %10 = @load_reg (%0) (base=0, legacy_fabs=0, legacy_fneg=0)
-                              // succs: b13
+                  block b11:  // preds: b9 b10, succs: b13
             } else {
-                  block b12:  // preds: b1, succs: b13
+                  block b12:// preds: b1
+                  @store_reg (%2, %0) (base=0, wrmask=x, legacy_fsat=0)
+                  // succs: b13
             }
             block b13:  // preds: b11 b12
-            32    %11 = phi b11: %10, b12: %2
-            1     %12 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
+            1     %10 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
                         // succs: b14 b15
-            if %12 {
+            if %10 {
                   block b14:  // preds: b13, succs: b16
             } else {
-                  block b15:// preds: b13
-                  @use (%11)
-                  // succs: b16
+                  block b15:  // preds: b13
+                  32    %11 = @load_reg (%0) (base=0, legacy_fabs=0, legacy_fneg=0)
+                              @use (%11)
+                              // succs: b16
             }
             block b16:  // preds: b14 b15
-            1     %13 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
+            1     %12 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
                         // succs: b17 b18
-            if %13 {
+            if %12 {
                   block b17:// preds: b16
                   break
                   // succs: b20
@@ -523,48 +534,445 @@ TEST_F(nir_loop_simplify_test, predicate_phis)
       decl_function main () (entrypoint)
 
       impl main {
-         block b0:  // preds:
-         32    %0 = @decl_reg (num_components=1, num_array_elems=0, bit_size=1, divergent=1)
-         32    %1 = undefined
-         32    %2 = undefined
+         block b0:   // preds:
+         32     %0 = @decl_reg (num_components=1, num_array_elems=0, bit_size=32, divergent=1)
+         32     %1 = @decl_reg (num_components=1, num_array_elems=0, bit_size=1, divergent=1)
+         32     %2 = undefined
+         32     %3 = undefined
                      // succs: b1
          loop {
-            block b1:  // preds: b0 b10
-            1     %3 = load_const (false)
-                        @store_reg (%3 (false), %0) (base=0, wrmask=x, legacy_fsat=0)
-            1     %4 = @unit_test_uniform_input (base=0)
+            block b1:   // preds: b0 b13
+            1      %4 = load_const (false)
+                        @store_reg (%4 (false), %1) (base=0, wrmask=x, legacy_fsat=0)
+            1      %5 = @unit_test_uniform_input (base=0)
                         // succs: b2 b6
-            if %4 {
-                  block b2:  // preds: b1
-                  1     %5 = @unit_test_uniform_input (base=1)
+            if %5 {
+                  block b2:   // preds: b1
+                  1      %6 = @unit_test_uniform_input (base=1)
                            // succs: b3 b4
-                  if %5 {
-                     block b3:  // preds: b2
-                     1     %6 = load_const (true)
-                                 @store_reg (%6 (true), %0) (base=0, wrmask=x, legacy_fsat=0)
+                  if %6 {
+                     block b3:   // preds: b2
+                     1      %7 = load_const (true)
+                                 @store_reg (%7 (true), %1) (base=0, wrmask=x, legacy_fsat=0)
                                  // succs: b5
                   } else {
-                     block b4:  // preds: b2, succs: b5
+                     block b4:// preds: b2
+                     @store_reg (%2, %0) (base=0, wrmask=x, legacy_fsat=0)
+                     // succs: b5
                   }
                   block b5:  // preds: b3 b4, succs: b7
             } else {
-                  block b6:  // preds: b1, succs: b7
+                  block b6:// preds: b1
+                  @store_reg (%3, %0) (base=0, wrmask=x, legacy_fsat=0)
+                  // succs: b7
             }
-            block b7:  // preds: b5 b6
-            32    %7 = phi b5: %1, b6: %2
-            1     %8 = @load_reg (%0) (base=0, legacy_fabs=0, legacy_fneg=0)
+            block b7:   // preds: b5 b6
+            1      %8 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
                         // succs: b8 b9
             if %8 {
-                  block b8:// preds: b7
-                  break
-                  // succs: b11
+                  block b8:  // preds: b7, succs: b10
             } else {
-                  block b9:  // preds: b7, succs: b10
+                  block b9:   // preds: b7
+                  32     %9 = @load_reg (%0) (base=0, legacy_fabs=0, legacy_fneg=0)
+                           // succs: b10
             }
-            block b10:  // preds: b9, succs: b1
+            block b10:  // preds: b8 b9
+            1     %10 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
+                        // succs: b11 b12
+            if %10 {
+                  block b11:// preds: b10
+                  break
+                  // succs: b14
+            } else {
+                  block b12:  // preds: b10, succs: b13
+            }
+            block b13:  // preds: b12, succs: b1
          }
-         block b11:  // preds: b8, succs: b12
-         block b12:
+         block b14:  // preds: b11, succs: b15
+         block b15:
       }
    )"));
 }
+
+TEST_F(nir_lower_continue_constructs_test, nested_continue_unreachable_phi_predecessor)
+{
+   nir_loop *loop = nir_push_loop(b);
+   nir_loop_add_continue_construct(loop);
+   nir_push_if(b, nir_unit_test_uniform_input(b, 1, 1));
+   nir_push_if(b, nir_unit_test_uniform_input(b, 1, 1, 1));
+   nir_def *value = nir_unit_test_uniform_input(b, 1, 32, 2);
+   nir_push_else(b, NULL);
+   nir_push_if(b, nir_unit_test_uniform_input(b, 1, 1, 3));
+   nir_jump(b, nir_jump_continue);
+   nir_push_else(b, NULL);
+   nir_jump(b, nir_jump_break);
+   nir_pop_if(b, NULL);
+   nir_pop_if(b, NULL);
+   nir_push_else(b, NULL);
+   nir_def *other = nir_unit_test_uniform_input(b, 1, 32, 4);
+   nir_pop_if(b, NULL);
+   nir_use(b, nir_if_phi(b, value, other));
+   nir_break_if(b, nir_unit_test_uniform_input(b, 1, 1, 5));
+   nir_pop_loop(b, NULL);
+
+   nir_validate_shader(b->shader, "before lowering continue constructs");
+   ASSERT_TRUE(nir_lower_continue_constructs(b->shader));
+   nir_validate_shader(b->shader, "after lowering continue constructs");
+
+   check_nir_string(NIR_REFERENCE_SHADER(R"(
+      shader: MESA_SHADER_COMPUTE
+      name: nir_lower_continue_constructs_test
+      workgroup_size: 1, 1, 1
+      max_subgroup_size: 128
+      min_subgroup_size: 1
+      decl_function main () (entrypoint)
+
+      impl main {
+          block b0:   // preds:
+          32     %0 = undefined
+                      // succs: b1
+          loop {
+              block b1:   // preds: b0 b16
+              32     %1 = phi b0: %0, b16: %12
+              1      %2 = load_const (false)
+              1      %3 = @unit_test_uniform_input (base=0)
+                          // succs: b2 b9
+              if %3 {
+                  block b2:   // preds: b1
+                  1      %4 = @unit_test_uniform_input (base=1)
+                              // succs: b3 b4
+                  if %4 {
+                      block b3:   // preds: b2
+                      32     %5 = @unit_test_uniform_input (base=2)
+                                  // succs: b8
+                  } else {
+                      block b4:   // preds: b2
+                      1      %6 = @unit_test_uniform_input (base=3)
+                                  // succs: b5 b6
+                      if %6 {
+                          block b5:   // preds: b4
+                          1      %7 = load_const (true)
+                                      // succs: b7
+                      } else {
+                          block b6:// preds: b4
+                          break
+                          // succs: b17
+                      }
+                      block b7:  // preds: b5, succs: b8
+                  }
+                  block b8:   // preds: b3 b7
+                  1      %8 = phi b3: %2 (false), b7: %7 (true)
+                  32     %9 = phi b3: %5, b7: %1
+                              // succs: b10
+              } else {
+                  block b9:   // preds: b1
+                  32    %10 = @unit_test_uniform_input (base=4)
+                              // succs: b10
+              }
+              block b10:  // preds: b8 b9
+              1     %11 = phi b8: %8, b9: %2 (false)
+              32    %12 = phi b8: %9, b9: %10
+                          // succs: b11 b12
+              if %11 {
+                  block b11:  // preds: b10, succs: b16
+              } else {
+                  block b12:  // preds: b10
+                              @use (%12)
+                  1     %13 = @unit_test_uniform_input (base=5)
+                              // succs: b13 b14
+                  if %13 {
+                      block b13:// preds: b12
+                      break
+                      // succs: b17
+                  } else {
+                      block b14:  // preds: b12, succs: b15
+                  }
+                  block b15:  // preds: b14, succs: b16
+              }
+              block b16:  // preds: b11 b15, succs: b1
+          }
+          block b17:  // preds: b6 b13, succs: b18
+          block b18:
+      }
+   )"));
+}
+
+TEST_F(nir_lower_continue_constructs_test, nested_continue_unreachable_value)
+{
+   nir_loop *loop = nir_push_loop(b);
+   nir_loop_add_continue_construct(loop);
+   nir_push_if(b, nir_unit_test_uniform_input(b, 1, 1));
+   nir_push_if(b, nir_unit_test_uniform_input(b, 1, 1, 1));
+   nir_def *value = nir_unit_test_uniform_input(b, 1, 32, 2);
+   nir_push_else(b, NULL);
+   nir_push_if(b, nir_unit_test_uniform_input(b, 1, 1, 3));
+   nir_jump(b, nir_jump_continue);
+   nir_push_else(b, NULL);
+   nir_jump(b, nir_jump_break);
+   nir_pop_if(b, NULL);
+   nir_pop_if(b, NULL);
+   nir_use(b, value);
+   nir_push_else(b, NULL);
+   nir_def *other = nir_unit_test_uniform_input(b, 1, 32, 4);
+   nir_pop_if(b, NULL);
+   nir_use(b, nir_if_phi(b, value, other));
+   nir_break_if(b, nir_unit_test_uniform_input(b, 1, 1, 5));
+   nir_pop_loop(b, NULL);
+
+   nir_validate_shader(b->shader, "before lowering continue constructs");
+   ASSERT_TRUE(nir_lower_continue_constructs(b->shader));
+   nir_validate_shader(b->shader, "after lowering continue constructs");
+
+   check_nir_string(NIR_REFERENCE_SHADER(R"(
+      shader: MESA_SHADER_COMPUTE
+      name: nir_lower_continue_constructs_test
+      workgroup_size: 1, 1, 1
+      max_subgroup_size: 128
+      min_subgroup_size: 1
+      decl_function main () (entrypoint)
+
+      impl main {
+          block b0:   // preds:
+          32     %0 = undefined
+                      // succs: b1
+          loop {
+              block b1:   // preds: b0 b16
+              32     %1 = phi b0: %0, b16: %12
+              1      %2 = load_const (false)
+              1      %3 = @unit_test_uniform_input (base=0)
+                          // succs: b2 b9
+              if %3 {
+                  block b2:   // preds: b1
+                  1      %4 = @unit_test_uniform_input (base=1)
+                              // succs: b3 b4
+                  if %4 {
+                      block b3:   // preds: b2
+                      32     %5 = @unit_test_uniform_input (base=2)
+                                  @use (%5)
+                                  // succs: b8
+                  } else {
+                      block b4:   // preds: b2
+                      1      %6 = @unit_test_uniform_input (base=3)
+                                  // succs: b5 b6
+                      if %6 {
+                          block b5:   // preds: b4
+                          1      %7 = load_const (true)
+                                      // succs: b7
+                      } else {
+                          block b6:// preds: b4
+                          break
+                          // succs: b17
+                      }
+                      block b7:  // preds: b5, succs: b8
+                  }
+                  block b8:   // preds: b3 b7
+                  1      %8 = phi b3: %2 (false), b7: %7 (true)
+                  32     %9 = phi b3: %5, b7: %1
+                              // succs: b10
+              } else {
+                  block b9:   // preds: b1
+                  32    %10 = @unit_test_uniform_input (base=4)
+                              // succs: b10
+              }
+              block b10:  // preds: b8 b9
+              1     %11 = phi b8: %8, b9: %2 (false)
+              32    %12 = phi b8: %9, b9: %10
+                          // succs: b11 b12
+              if %11 {
+                  block b11:  // preds: b10, succs: b16
+              } else {
+                  block b12:  // preds: b10
+                              @use (%12)
+                  1     %13 = @unit_test_uniform_input (base=5)
+                              // succs: b13 b14
+                  if %13 {
+                      block b13:// preds: b12
+                      break
+                      // succs: b17
+                  } else {
+                      block b14:  // preds: b12, succs: b15
+                  }
+                  block b15:  // preds: b14, succs: b16
+              }
+              block b16:  // preds: b11 b15, succs: b1
+          }
+          block b17:  // preds: b6 b13, succs: b18
+          block b18:
+      }
+   )"));
+}
+
+#ifndef NDEBUG
+static nir_if *
+validation_snapshot_diamond(nir_builder *b)
+{
+   nir_if *nif = nir_push_if(b, nir_imm_bool(b, true));
+   nir_imm_int(b, 1);
+   nir_push_else(b, nif);
+   nir_imm_int(b, 2);
+   nir_pop_if(b, nif);
+   nir_metadata_require(b->impl, nir_metadata_dominance);
+   return nif;
+}
+
+TEST_F(nir_cf_test, validator_rejects_stale_frontier_inline_and_heap)
+{
+   for (bool heap : {false, true}) {
+      SCOPED_TRACE(heap);
+      EXPECT_EXIT({
+         std::signal(SIGABRT, +[](int) { std::_Exit(77); });
+         nir_if *nif = validation_snapshot_diamond(b);
+         nir_block *then_block = nir_if_first_then_block(nif);
+         nir_block *else_block = nir_if_first_else_block(nif);
+         if (then_block->dom_frontier.entries != 1 ||
+             then_block->dom_frontier.table != then_block->dom_frontier._initial_storage)
+            std::_Exit(91);
+         if (heap) {
+            _mesa_set_resize(&then_block->dom_frontier, 64);
+            if (then_block->dom_frontier.table == then_block->dom_frontier._initial_storage)
+               std::_Exit(91);
+         }
+         _mesa_set_clear(&then_block->dom_frontier, NULL);
+         _mesa_set_add(&then_block->dom_frontier, else_block);
+         nir_validate_shader(b->shader, "stale frontier snapshot test");
+         std::_Exit(0);
+      }, ::testing::ExitedWithCode(77), "dom_frontier");
+   }
+}
+
+TEST_F(nir_cf_test, validator_rejects_stale_children_inline_and_heap)
+{
+   for (bool heap : {false, true}) {
+      SCOPED_TRACE(heap);
+      EXPECT_EXIT({
+         std::signal(SIGABRT, +[](int) { std::_Exit(77); });
+         validation_snapshot_diamond(b);
+         nir_block *entry = nir_start_block(b->impl);
+         if (entry->num_dom_children < 2 || entry->num_dom_children > 3 ||
+             entry->dom_children != entry->_dom_children_storage)
+            std::_Exit(91);
+         if (heap) {
+            nir_block **copy = ralloc_array(entry, nir_block *, entry->num_dom_children);
+            memcpy(copy, entry->dom_children, entry->num_dom_children * sizeof(*copy));
+            entry->dom_children = copy;
+         }
+         nir_block *tmp = entry->dom_children[0];
+         entry->dom_children[0] = entry->dom_children[1];
+         entry->dom_children[1] = tmp;
+         nir_validate_shader(b->shader, "stale child snapshot test");
+         std::_Exit(0);
+      }, ::testing::ExitedWithCode(77), "dom_children");
+   }
+}
+
+TEST_F(nir_cf_test, validator_preserves_invalidated_inline_metadata)
+{
+   nir_if *nif = validation_snapshot_diamond(b);
+   nir_block *entry = nir_start_block(b->impl);
+   nir_block *then_block = nir_if_first_then_block(nif);
+   nir_block *else_block = nir_if_first_else_block(nif);
+   ASSERT_GE(entry->num_dom_children, 2u);
+   ASSERT_LE(entry->num_dom_children, ARRAY_SIZE(entry->_dom_children_storage));
+   ASSERT_EQ(entry->dom_children, entry->_dom_children_storage);
+   nir_block *tmp = entry->dom_children[0];
+   entry->dom_children[0] = entry->dom_children[1];
+   entry->dom_children[1] = tmp;
+   std::vector<nir_block *> children(entry->dom_children,
+                                    entry->dom_children + entry->num_dom_children);
+   _mesa_set_clear(&then_block->dom_frontier, NULL);
+   _mesa_set_add(&then_block->dom_frontier, else_block);
+   nir_metadata saved = static_cast<nir_metadata>(b->impl->valid_metadata &
+                                                 ~nir_metadata_dominance);
+   b->impl->valid_metadata = saved;
+   nir_validate_shader(b->shader, "invalidated metadata preservation test");
+   EXPECT_EQ(b->impl->valid_metadata, saved);
+   ASSERT_EQ(entry->dom_children, entry->_dom_children_storage);
+   ASSERT_EQ(entry->num_dom_children, children.size());
+   for (unsigned i = 0; i < children.size(); ++i)
+      EXPECT_EQ(entry->dom_children[i], children[i]);
+   ASSERT_EQ(then_block->dom_frontier.table, then_block->dom_frontier._initial_storage);
+   EXPECT_EQ(then_block->dom_frontier.entries, 1u);
+   EXPECT_NE(_mesa_set_search(&then_block->dom_frontier, else_block), nullptr);
+}
+
+TEST_F(nir_cf_test, validator_rejects_stale_empty_frontier_cardinality)
+{
+   for (bool heap : {false, true}) {
+      SCOPED_TRACE(heap);
+      EXPECT_EXIT({
+         std::signal(SIGABRT, +[](int) { std::_Exit(77); });
+         nir_if *nif = validation_snapshot_diamond(b);
+         nir_block *entry = nir_start_block(b->impl);
+         if (entry->dom_frontier.entries)
+            std::_Exit(91);
+         if (heap) {
+            _mesa_set_resize(&entry->dom_frontier, 64);
+            if (entry->dom_frontier.table == entry->dom_frontier._initial_storage)
+               std::_Exit(91);
+         }
+         _mesa_set_add(&entry->dom_frontier, nir_if_first_then_block(nif));
+         nir_validate_shader(b->shader, "stale empty frontier test");
+         std::_Exit(0);
+      }, ::testing::ExitedWithCode(77), "dom_frontier.entries");
+   }
+}
+
+TEST_F(nir_cf_test, validator_uses_collected_blocks_with_stale_indices)
+{
+   for (unsigned i = 0; i < 40; ++i)
+      validation_snapshot_diamond(b);
+   std::vector<nir_block *> blocks;
+   nir_foreach_block(block, b->impl)
+      blocks.push_back(block);
+   blocks.push_back(b->impl->end_block);
+   ASSERT_GT(blocks.size(), 19u);
+   for (nir_block *block : blocks)
+      block->index = UINT32_MAX;
+   b->impl->num_blocks = 1;
+   b->impl->valid_metadata = nir_metadata_none;
+   nir_validate_shader(b->shader, "untrusted block index test");
+   EXPECT_EQ(b->impl->valid_metadata, nir_metadata_none);
+   for (nir_block *block : blocks)
+      EXPECT_EQ(block->index, UINT32_MAX);
+}
+
+TEST_F(nir_cf_test, validator_preserves_invalidated_heap_metadata)
+{
+   nir_if *nif = validation_snapshot_diamond(b);
+   nir_block *entry = nir_start_block(b->impl);
+   nir_block *then_block = nir_if_first_then_block(nif);
+   nir_block *else_block = nir_if_first_else_block(nif);
+   ASSERT_GE(entry->num_dom_children, 2u);
+   nir_block **saved_pointer = ralloc_array(entry, nir_block *, entry->num_dom_children);
+   memcpy(saved_pointer, entry->dom_children,
+          entry->num_dom_children * sizeof(*saved_pointer));
+   entry->dom_children = saved_pointer;
+   nir_block *tmp = saved_pointer[0];
+   saved_pointer[0] = saved_pointer[1];
+   saved_pointer[1] = tmp;
+   std::vector<nir_block *> children(saved_pointer,
+                                    saved_pointer + entry->num_dom_children);
+   _mesa_set_resize(&then_block->dom_frontier, 64);
+   ASSERT_NE(then_block->dom_frontier.table, then_block->dom_frontier._initial_storage);
+   _mesa_set_clear(&then_block->dom_frontier, NULL);
+   _mesa_set_add(&then_block->dom_frontier, else_block);
+   set_entry *saved_table = then_block->dom_frontier.table;
+   unsigned saved_size = then_block->dom_frontier.size;
+   std::vector<set_entry> entries(saved_table, saved_table + saved_size);
+   nir_metadata saved = static_cast<nir_metadata>(b->impl->valid_metadata &
+                                                 ~nir_metadata_dominance);
+   b->impl->valid_metadata = saved;
+   nir_validate_shader(b->shader, "invalidated heap metadata preservation test");
+   EXPECT_EQ(b->impl->valid_metadata, saved);
+   ASSERT_EQ(entry->dom_children, saved_pointer);
+   ASSERT_EQ(entry->num_dom_children, children.size());
+   for (unsigned i = 0; i < children.size(); ++i)
+      EXPECT_EQ(entry->dom_children[i], children[i]);
+   ASSERT_EQ(then_block->dom_frontier.table, saved_table);
+   ASSERT_EQ(then_block->dom_frontier.size, saved_size);
+   for (unsigned i = 0; i < saved_size; ++i) {
+      EXPECT_EQ(saved_table[i].key, entries[i].key);
+      EXPECT_EQ(saved_table[i].hash, entries[i].hash);
+   }
+}
+#endif

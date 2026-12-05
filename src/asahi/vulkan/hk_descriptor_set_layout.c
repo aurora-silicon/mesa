@@ -5,12 +5,14 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_descriptor_set_layout.h"
+#include "asahi/lib/agx_abi.h"
 
 #include "hk_descriptor_set.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_physical_device.h"
 #include "hk_sampler.h"
+#include "hk_native_descriptor.h"
 
 #include "vk_pipeline_layout.h"
 
@@ -33,20 +35,62 @@ hk_descriptor_stride_align_for_type(
    const VkMutableDescriptorTypeListEXT *type_list, uint32_t *stride,
    uint32_t *alignment)
 {
+   const unsigned generation = agx_chip_descriptor_generation(pdev->dev.chip);
+   const bool agx2 = hk_descriptor_generation_is_agx2(generation);
+
    switch (type) {
    case VK_DESCRIPTOR_TYPE_SAMPLER:
    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
       /* TODO: How do samplers work? */
    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-      *stride = *alignment = sizeof(struct hk_sampled_image_descriptor);
+      *stride = hk_sampled_image_descriptor_layout(generation).stride;
+      /* Preserve the upstream AGX2 descriptor-set ABI. The native AGX3
+       * layout uses a smaller alignment, which must not change G13/G14
+       * binding offsets or the alignment inferred by descriptor lowering.
+       */
+      *alignment = agx2 ? *stride : 8;
       break;
 
    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+      *stride = hk_storage_image_descriptor_layout(
+                   agx_chip_descriptor_generation(pdev->dev.chip)).stride;
+      /* G18G uses the same 96-byte record: without it the image-atomic
+       * sideband (+72) did not fit the bare 64-byte texture/PBE pair, the
+       * shader read zero tile geometry there, and atomics addressed the
+       * twiddled image row-major. */
+      if (agx_native_graphics(&pdev->dev) || agx_chip_g17_m5(pdev->dev.chip) ||
+          pdev->dev.chip == AGX_CHIP_G18G) {
+         *stride += HK_G17P_STORAGE_SW_SIZE;
+         /* imgwci addresses PBE records in a heap, and stores treat the
+          * descriptor set as that heap. The PBE descriptor starts 32 bytes
+          * into the combined texture/PBE record, so both the binding offset
+          * and every array stride must keep it on a record boundary. Without
+          * this, an SSBO followed by a storage image places the PBE at +48
+          * and stores silently target the wrong block. */
+         *alignment = HK_G17P_STORAGE_ALIGNMENT;
+         *stride = HK_G17P_STORAGE_STRIDE;
+      } else {
+         *alignment = 8;
+      }
+      break;
+
    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-      *stride = sizeof(struct hk_storage_image_descriptor);
-      *alignment = 8;
+      *stride = hk_storage_image_descriptor_layout(
+                   agx_chip_descriptor_generation(pdev->dev.chip)).stride;
+      /* Native texture/PBE records occupy 64 bytes, followed by the two
+       * heap indices and 24 bytes of buffer size/offset/address metadata.
+       * The shader must never decode AGX2 software fields from Gen9 bytes.
+       */
+      if (agx_native_graphics(&pdev->dev) || agx_chip_g17_m5(pdev->dev.chip)) {
+         *stride = AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE;
+         /* Texel-buffer stores address the PBE through the set's PBE heap,
+          * like storage images. */
+         *alignment = HK_G17P_STORAGE_ALIGNMENT;
+      } else {
+         *alignment = 8;
+      }
       break;
 
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
@@ -59,6 +103,13 @@ hk_descriptor_stride_align_for_type(
       *stride = *alignment = 0; /* These don't take up buffer space */
       break;
 
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+      /* An acceleration structure descriptor is nothing but the address of
+       * its BVH: the traversal walks it with plain global loads, so there is
+       * no hardware descriptor and no bounds information to carry. */
+      *stride = *alignment = sizeof(uint64_t);
+      break;
+
    case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
       *stride = 1; /* Array size is bytes */
       *alignment = HK_MIN_UBO_ALIGNMENT;
@@ -66,8 +117,18 @@ hk_descriptor_stride_align_for_type(
 
    case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
       *stride = *alignment = 0;
-      if (type_list == NULL)
-         *stride = *alignment = HK_MAX_DESCRIPTOR_SIZE;
+      if (type_list == NULL || type_list->descriptorTypeCount == 0) {
+         if (agx2) {
+            *stride = *alignment =
+               hk_sampled_image_descriptor_layout(generation).stride;
+         } else {
+            *stride = HK_MAX_DESCRIPTOR_SIZE;
+            *alignment = (agx_native_graphics(&pdev->dev) ||
+                          agx_chip_g17_m5(pdev->dev.chip))
+                            ? HK_G17P_STORAGE_ALIGNMENT
+                            : 8;
+         }
+      }
       for (unsigned i = 0; type_list && i < type_list->descriptorTypeCount;
            i++) {
          /* This shouldn't recurse */
@@ -88,6 +149,113 @@ hk_descriptor_stride_align_for_type(
    }
 
    assert(*stride <= HK_MAX_DESCRIPTOR_SIZE);
+}
+
+/* Applications place descriptor buffer arrays at the reported descriptor
+ * sizes and copy descriptors of those sizes themselves. vkd3d-proton copies
+ * only 4, 8, 16, 32, 48, 64 and 128 bytes: for the G17P 72- and 96-byte
+ * records it has no copy, never maps its sampler and resource heaps, and
+ * writes the first descriptor through NULL. So descriptor buffers take every
+ * record at the next power of two, which the reported sizes and the strides
+ * of descriptor buffer layouts both use. A push layout's memory is the
+ * driver's own, so it keeps the packed stride.
+ */
+static uint32_t
+hk_descriptor_buffer_stride(uint32_t stride)
+{
+   return stride > 1 ? util_next_power_of_two(stride) : stride;
+}
+
+void
+hk_descriptor_stride_align_for_layout(
+   const struct hk_physical_device *pdev, VkDescriptorSetLayoutCreateFlags flags,
+   VkDescriptorType type, const VkMutableDescriptorTypeListEXT *type_list,
+   uint32_t *stride, uint32_t *alignment)
+{
+   hk_descriptor_stride_align_for_type(pdev, type, type_list, stride,
+                                       alignment);
+
+   /* In a descriptor buffer, element i of a mutable binding sits at i times
+    * the largest descriptor size of its types (VK_EXT_descriptor_buffer),
+    * with no padding to their largest alignment. The alignment the hardware
+    * needs, the 32-byte PBE record of storage images and texel buffers,
+    * belongs to types of the largest size, so every element keeps it.
+    */
+   if ((flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
+       type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT && type_list != NULL &&
+       type_list->descriptorTypeCount > 0) {
+      uint32_t max_stride = 0;
+      for (unsigned i = 0; i < type_list->descriptorTypeCount; i++) {
+         uint32_t desc_stride, desc_align;
+         hk_descriptor_stride_align_for_type(pdev,
+                                             type_list->pDescriptorTypes[i],
+                                             NULL, &desc_stride, &desc_align);
+         max_stride = MAX2(max_stride, desc_stride);
+      }
+      *stride = max_stride;
+   }
+
+   if ((flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
+       !(flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR))
+      *stride = hk_descriptor_buffer_stride(*stride);
+}
+
+uint32_t
+hk_descriptor_buffer_size(const struct agx_device *dev, VkDescriptorType type)
+{
+   const struct hk_physical_device *pdev =
+      container_of(dev, struct hk_physical_device, dev);
+   uint32_t stride, alignment;
+   hk_descriptor_stride_align_for_type(pdev, type, NULL, &stride, &alignment);
+   return hk_descriptor_buffer_stride(stride);
+}
+
+static void
+hk_descriptor_set_layout_destroy(struct vk_device *vk_dev,
+                                 struct vk_descriptor_set_layout *vk_layout)
+{
+   struct hk_descriptor_set_layout *layout =
+      vk_to_hk_descriptor_set_layout(vk_layout);
+
+   vk_free(&vk_dev->alloc, layout->embedded_samplers);
+   vk_descriptor_set_layout_destroy(vk_dev, vk_layout);
+}
+
+/* Embedded immutable samplers have no descriptor buffer: keep their
+ * descriptors with the layout for the command buffer to upload at bind. */
+static VkResult
+hk_descriptor_set_layout_embed_samplers(struct hk_device *dev,
+                                        struct hk_descriptor_set_layout *layout)
+{
+   const uint32_t size =
+      MAX2(layout->non_variable_descriptor_buffer_size, HK_MIN_UBO_ALIGNMENT);
+   layout->embedded_samplers = vk_zalloc(&dev->vk.alloc, size, 8,
+                                         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!layout->embedded_samplers)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   for (uint32_t b = 0; b < layout->binding_count; b++) {
+      const struct hk_descriptor_set_binding_layout *binding =
+         &layout->binding[b];
+      if (binding->type != VK_DESCRIPTOR_TYPE_SAMPLER ||
+          binding->immutable_samplers == NULL)
+         continue;
+
+      for (uint32_t i = 0; i < binding->array_size; i++) {
+         const VkSampler sampler =
+            hk_sampler_to_handle(binding->immutable_samplers[i]);
+         const VkDescriptorGetInfoEXT info = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+            .type = VK_DESCRIPTOR_TYPE_SAMPLER,
+            .data.pSampler = &sampler,
+         };
+         hk_GetDescriptorEXT(
+            hk_device_to_handle(dev), &info, binding->stride,
+            (uint8_t *)layout->embedded_samplers + binding->offset +
+               i * binding->stride);
+      }
+   }
+   return VK_SUCCESS;
 }
 
 static const VkMutableDescriptorTypeListEXT *
@@ -145,6 +313,10 @@ hk_CreateDescriptorSetLayout(VkDevice device,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    layout->binding_count = num_bindings;
+   layout->descriptor_generation =
+      agx_chip_descriptor_generation(pdev->dev.chip);
+   layout->native_sampler_indices = agx_native_graphics(&pdev->dev) ||
+                                    agx_chip_g17_m5(pdev->dev.chip);
 
    for (uint32_t j = 0; j < pCreateInfo->bindingCount; j++) {
       const VkDescriptorSetLayoutBinding *binding = &pCreateInfo->pBindings[j];
@@ -164,6 +336,7 @@ hk_CreateDescriptorSetLayout(VkDevice device,
                            MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT);
 
    uint32_t buffer_size = 0;
+   uint32_t max_variable_size = 0;
    uint8_t dynamic_buffer_count = 0;
    for (uint32_t b = 0; b < num_bindings; b++) {
       /* We stashed the pCreateInfo->pBindings[] index (plus one) in the
@@ -201,8 +374,9 @@ hk_CreateDescriptorSetLayout(VkDevice device,
                                      info_idx);
 
       uint32_t stride, alignment;
-      hk_descriptor_stride_align_for_type(pdev, binding->descriptorType,
-                                          type_list, &stride, &alignment);
+      hk_descriptor_stride_align_for_layout(pdev, pCreateInfo->flags,
+                                            binding->descriptorType,
+                                            type_list, &stride, &alignment);
 
       uint8_t max_plane_count = 1;
 
@@ -225,7 +399,7 @@ hk_CreateDescriptorSetLayout(VkDevice device,
       stride *= max_plane_count;
 
       if (stride > 0) {
-         assert(stride <= UINT8_MAX);
+         assert(stride <= UINT16_MAX);
          assert(util_is_power_of_two_nonzero(alignment));
 
          buffer_size = align64(buffer_size, alignment);
@@ -246,6 +420,7 @@ hk_CreateDescriptorSetLayout(VkDevice device,
              * In other words, it has to be the last binding.
              */
             assert(b == num_bindings - 1);
+            max_variable_size = stride * binding->descriptorCount;
          } else {
             /* the allocation size will be computed at descriptor allocation,
              * but the buffer size will be already aligned as this binding will
@@ -257,39 +432,20 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    }
 
    layout->non_variable_descriptor_buffer_size = buffer_size;
+   layout->max_buffer_size = buffer_size + max_variable_size;
    layout->vk.dynamic_descriptor_count = dynamic_buffer_count;
+   layout->vk.destroy = hk_descriptor_set_layout_destroy;
 
-   struct mesa_blake3 blake3_ctx;
-   _mesa_blake3_init(&blake3_ctx);
+   hk_descriptor_set_layout_hash(layout);
 
-#define BLAKE3_UPDATE_VALUE(x)                                                 \
-   _mesa_blake3_update(&blake3_ctx, &(x), sizeof(x));
-   BLAKE3_UPDATE_VALUE(layout->non_variable_descriptor_buffer_size);
-   BLAKE3_UPDATE_VALUE(layout->vk.dynamic_descriptor_count);
-   BLAKE3_UPDATE_VALUE(layout->binding_count);
-
-   for (uint32_t b = 0; b < num_bindings; b++) {
-      BLAKE3_UPDATE_VALUE(layout->binding[b].type);
-      BLAKE3_UPDATE_VALUE(layout->binding[b].flags);
-      BLAKE3_UPDATE_VALUE(layout->binding[b].array_size);
-      BLAKE3_UPDATE_VALUE(layout->binding[b].offset);
-      BLAKE3_UPDATE_VALUE(layout->binding[b].stride);
-      BLAKE3_UPDATE_VALUE(layout->binding[b].dynamic_buffer_index);
-
-      if (layout->binding[b].immutable_samplers != NULL) {
-         for (uint32_t i = 0; i < layout->binding[b].array_size; i++) {
-            const struct hk_sampler *sampler =
-               layout->binding[b].immutable_samplers[i];
-
-            /* We zalloc the object, so it's safe to hash the whole thing */
-            if (sampler != NULL && sampler->vk.ycbcr_conversion != NULL)
-               BLAKE3_UPDATE_VALUE(sampler->vk.ycbcr_conversion->state);
-         }
+   if (pCreateInfo->flags &
+       VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT) {
+      VkResult result = hk_descriptor_set_layout_embed_samplers(dev, layout);
+      if (result != VK_SUCCESS) {
+         vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+         return result;
       }
    }
-#undef BLAKE3_UPDATE_VALUE
-
-   _mesa_blake3_final(&blake3_ctx, layout->vk.blake3);
 
    *pSetLayout = hk_descriptor_set_layout_to_handle(layout);
 
@@ -322,8 +478,9 @@ hk_GetDescriptorSetLayoutSupport(
          hk_descriptor_get_type_list(binding->descriptorType, mutable_info, i);
 
       uint32_t stride, alignment;
-      hk_descriptor_stride_align_for_type(pdev, binding->descriptorType,
-                                          type_list, &stride, &alignment);
+      hk_descriptor_stride_align_for_layout(pdev, pCreateInfo->flags,
+                                            binding->descriptorType,
+                                            type_list, &stride, &alignment);
       max_align = MAX2(max_align, alignment);
    }
 
@@ -347,11 +504,12 @@ hk_GetDescriptorSetLayoutSupport(
          hk_descriptor_get_type_list(binding->descriptorType, mutable_info, i);
 
       uint32_t stride, alignment;
-      hk_descriptor_stride_align_for_type(pdev, binding->descriptorType,
-                                          type_list, &stride, &alignment);
+      hk_descriptor_stride_align_for_layout(pdev, pCreateInfo->flags,
+                                            binding->descriptorType,
+                                            type_list, &stride, &alignment);
 
       if (stride > 0) {
-         assert(stride <= UINT8_MAX);
+         assert(stride <= UINT16_MAX);
          assert(util_is_power_of_two_nonzero(alignment));
 
          if (flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) {
@@ -421,4 +579,25 @@ hk_GetDescriptorSetLayoutSupport(
          break;
       }
    }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_GetDescriptorSetLayoutSizeEXT(VkDevice device,
+                                 VkDescriptorSetLayout _layout,
+                                 VkDeviceSize *pLayoutSizeInBytes)
+{
+   VK_FROM_HANDLE(hk_descriptor_set_layout, layout, _layout);
+
+   *pLayoutSizeInBytes = layout->max_buffer_size;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_GetDescriptorSetLayoutBindingOffsetEXT(VkDevice device,
+                                          VkDescriptorSetLayout _layout,
+                                          uint32_t binding,
+                                          VkDeviceSize *pOffset)
+{
+   VK_FROM_HANDLE(hk_descriptor_set_layout, layout, _layout);
+
+   *pOffset = layout->binding[binding].offset;
 }

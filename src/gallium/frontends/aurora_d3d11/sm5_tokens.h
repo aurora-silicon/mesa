@@ -1,0 +1,582 @@
+/*
+ * Copyright 2026 Aurora Silicon contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Portable Shader Model 4.0 / 4.1 / 5.0 tokenized bytecode constants & decoders.
+ * Bit layouts pinned directly against WDK 26100.6584
+ * (d3d10TokenizedProgramFormat.hpp / d3d11TokenizedProgramFormat.hpp).
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+enum sm5_program_type {
+   SM5_PROG_PS = 0,
+   SM5_PROG_VS = 1,
+   SM5_PROG_GS = 2,
+   SM5_PROG_HS = 3,
+   SM5_PROG_DS = 4,
+   SM5_PROG_CS = 5,
+};
+
+static inline enum sm5_program_type
+sm5_decode_prog_type(uint32_t ver_tok)
+{
+   return (enum sm5_program_type)((ver_tok >> 16) & 0xffffu);
+}
+
+static inline uint32_t
+sm5_decode_major_ver(uint32_t ver_tok)
+{
+   return (ver_tok >> 4) & 0xfu;
+}
+
+static inline uint32_t
+sm5_decode_minor_ver(uint32_t ver_tok)
+{
+   return ver_tok & 0xfu;
+}
+
+enum sm5_opcode {
+   SM5_OP_ADD = 0,
+   SM5_OP_AND,
+   SM5_OP_BREAK,
+   SM5_OP_BREAKC,
+   SM5_OP_CALL,
+   SM5_OP_CALLC,
+   SM5_OP_CASE,
+   SM5_OP_CONTINUE,
+   SM5_OP_CONTINUEC,
+   SM5_OP_CUT,
+   SM5_OP_DEFAULT,
+   SM5_OP_DERIV_RTX,
+   SM5_OP_DERIV_RTY,
+   SM5_OP_DISCARD,
+   SM5_OP_DIV,
+   SM5_OP_DP2,
+   SM5_OP_DP3,
+   SM5_OP_DP4,
+   SM5_OP_ELSE,
+   SM5_OP_EMIT,
+   SM5_OP_EMITTHENCUT,
+   SM5_OP_ENDIF,
+   SM5_OP_ENDLOOP,
+   SM5_OP_ENDSWITCH,
+   SM5_OP_EQ,
+   SM5_OP_EXP,
+   SM5_OP_FRC,
+   SM5_OP_FTOI,
+   SM5_OP_FTOU,
+   SM5_OP_GE,
+   SM5_OP_IADD,
+   SM5_OP_IF,
+   SM5_OP_IEQ,
+   SM5_OP_IGE,
+   SM5_OP_ILT,
+   SM5_OP_IMAD,
+   SM5_OP_IMAX,
+   SM5_OP_IMIN,
+   SM5_OP_IMUL,
+   SM5_OP_INE,
+   SM5_OP_INEG,
+   SM5_OP_ISHL,
+   SM5_OP_ISHR,
+   SM5_OP_ITOF,
+   SM5_OP_LABEL,
+   SM5_OP_LD,
+   SM5_OP_LD_MS,
+   SM5_OP_LOG,
+   SM5_OP_LOOP,
+   SM5_OP_LT,
+   SM5_OP_MAD,
+   SM5_OP_MIN,
+   SM5_OP_MAX,
+   SM5_OP_CUSTOMDATA,
+   SM5_OP_MOV,
+   SM5_OP_MOVC,
+   SM5_OP_MUL,
+   SM5_OP_NE,
+   SM5_OP_NOP,
+   SM5_OP_NOT,
+   SM5_OP_OR,
+   SM5_OP_RESINFO,
+   SM5_OP_RET,
+   SM5_OP_RETC,
+   SM5_OP_ROUND_NE,
+   SM5_OP_ROUND_NI,
+   SM5_OP_ROUND_PI,
+   SM5_OP_ROUND_Z,
+   SM5_OP_RSQ,
+   SM5_OP_SAMPLE,
+   SM5_OP_SAMPLE_C,
+   SM5_OP_SAMPLE_C_LZ,
+   SM5_OP_SAMPLE_L,
+   SM5_OP_SAMPLE_D,
+   SM5_OP_SAMPLE_B,
+   SM5_OP_SQRT,
+   SM5_OP_SWITCH,
+   SM5_OP_SINCOS,
+   SM5_OP_UDIV,
+   SM5_OP_ULT,
+   SM5_OP_UGE,
+   SM5_OP_UMUL,
+   SM5_OP_UMAD,
+   SM5_OP_UMAX,
+   SM5_OP_UMIN,
+   SM5_OP_USHR,
+   SM5_OP_UTOF,
+   SM5_OP_XOR,
+   SM5_OP_DCL_RESOURCE,
+   SM5_OP_DCL_CONSTANT_BUFFER,
+   SM5_OP_DCL_SAMPLER,
+   SM5_OP_DCL_INDEX_RANGE,
+   SM5_OP_DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY,
+   SM5_OP_DCL_GS_INPUT_PRIMITIVE,
+   SM5_OP_DCL_MAX_OUTPUT_VERTEX_COUNT,
+   SM5_OP_DCL_INPUT,
+   SM5_OP_DCL_INPUT_SGV,
+   SM5_OP_DCL_INPUT_SIV,
+   SM5_OP_DCL_INPUT_PS,
+   SM5_OP_DCL_INPUT_PS_SGV,
+   SM5_OP_DCL_INPUT_PS_SIV,
+   SM5_OP_DCL_OUTPUT,
+   SM5_OP_DCL_OUTPUT_SGV,
+   SM5_OP_DCL_OUTPUT_SIV,
+   SM5_OP_DCL_TEMPS,
+   SM5_OP_DCL_INDEXABLE_TEMP,
+   SM5_OP_DCL_GLOBAL_FLAGS,
+   SM5_OP_RESERVED0,
+   /* SM 4.1 */
+   SM5_OP_LOD,
+   SM5_OP_GATHER4,
+   SM5_OP_SAMPLE_POS,
+   SM5_OP_SAMPLE_INFO,
+   SM5_OP_RESERVED1,
+   /* SM 5.0 */
+   SM5_OP_HS_DECLS,
+   SM5_OP_HS_CONTROL_POINT_PHASE,
+   SM5_OP_HS_FORK_PHASE,
+   SM5_OP_HS_JOIN_PHASE,
+   SM5_OP_EMIT_STREAM,
+   SM5_OP_CUT_STREAM,
+   SM5_OP_EMITTHENCUT_STREAM,
+   SM5_OP_INTERFACE_CALL,
+   SM5_OP_BUFINFO,
+   SM5_OP_DERIV_RTX_COARSE,
+   SM5_OP_DERIV_RTX_FINE,
+   SM5_OP_DERIV_RTY_COARSE,
+   SM5_OP_DERIV_RTY_FINE,
+   SM5_OP_GATHER4_C,
+   SM5_OP_GATHER4_PO,
+   SM5_OP_GATHER4_PO_C,
+   SM5_OP_RCP,
+   SM5_OP_F32TOF16,
+   SM5_OP_F16TOF32,
+   SM5_OP_UADDC,
+   SM5_OP_USUBB,
+   SM5_OP_COUNTBITS,
+   SM5_OP_FIRSTBIT_HI,
+   SM5_OP_FIRSTBIT_LO,
+   SM5_OP_FIRSTBIT_SHI,
+   SM5_OP_UBFE,
+   SM5_OP_IBFE,
+   SM5_OP_BFI,
+   SM5_OP_BFREV,
+   SM5_OP_SWAPC,
+   SM5_OP_DCL_STREAM,
+   SM5_OP_DCL_FUNCTION_BODY,
+   SM5_OP_DCL_FUNCTION_TABLE,
+   SM5_OP_DCL_INTERFACE,
+   SM5_OP_DCL_INPUT_CONTROL_POINT_COUNT,
+   SM5_OP_DCL_OUTPUT_CONTROL_POINT_COUNT,
+   SM5_OP_DCL_TESS_DOMAIN,
+   SM5_OP_DCL_TESS_PARTITIONING,
+   SM5_OP_DCL_TESS_OUTPUT_PRIMITIVE,
+   SM5_OP_DCL_HS_MAX_TESSFACTOR,
+   SM5_OP_DCL_HS_FORK_PHASE_INSTANCE_COUNT,
+   SM5_OP_DCL_HS_JOIN_PHASE_INSTANCE_COUNT,
+   SM5_OP_DCL_THREAD_GROUP,
+   SM5_OP_DCL_UNORDERED_ACCESS_VIEW_TYPED,
+   SM5_OP_DCL_UNORDERED_ACCESS_VIEW_RAW,
+   SM5_OP_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED,
+   SM5_OP_DCL_THREAD_GROUP_SHARED_MEMORY_RAW,
+   SM5_OP_DCL_THREAD_GROUP_SHARED_MEMORY_STRUCTURED,
+   SM5_OP_DCL_RESOURCE_RAW,
+   SM5_OP_DCL_RESOURCE_STRUCTURED,
+   SM5_OP_LD_UAV_TYPED,
+   SM5_OP_STORE_UAV_TYPED,
+   SM5_OP_LD_RAW,
+   SM5_OP_STORE_RAW,
+   SM5_OP_LD_STRUCTURED,
+   SM5_OP_STORE_STRUCTURED,
+   SM5_OP_ATOMIC_AND,
+   SM5_OP_ATOMIC_OR,
+   SM5_OP_ATOMIC_XOR,
+   SM5_OP_ATOMIC_CMP_STORE,
+   SM5_OP_ATOMIC_IADD,
+   SM5_OP_ATOMIC_IMAX,
+   SM5_OP_ATOMIC_IMIN,
+   SM5_OP_ATOMIC_UMAX,
+   SM5_OP_ATOMIC_UMIN,
+   SM5_OP_IMM_ATOMIC_ALLOC,
+   SM5_OP_IMM_ATOMIC_CONSUME,
+   SM5_OP_IMM_ATOMIC_IADD,
+   SM5_OP_IMM_ATOMIC_AND,
+   SM5_OP_IMM_ATOMIC_OR,
+   SM5_OP_IMM_ATOMIC_XOR,
+   SM5_OP_IMM_ATOMIC_EXCH,
+   SM5_OP_IMM_ATOMIC_CMP_EXCH,
+   SM5_OP_IMM_ATOMIC_IMAX,
+   SM5_OP_IMM_ATOMIC_IMIN,
+   SM5_OP_IMM_ATOMIC_UMAX,
+   SM5_OP_IMM_ATOMIC_UMIN,
+   SM5_OP_SYNC,
+   SM5_OP_DADD,
+   SM5_OP_DMAX,
+   SM5_OP_DMIN,
+   SM5_OP_DMUL,
+   SM5_OP_DEQ,
+   SM5_OP_DGE,
+   SM5_OP_DLT,
+   SM5_OP_DNE,
+   SM5_OP_DMOV,
+   SM5_OP_DMOVC,
+   SM5_OP_DTOF,
+   SM5_OP_FTOD,
+   SM5_OP_EVAL_SNAPPED,
+   SM5_OP_EVAL_SAMPLE_INDEX,
+   SM5_OP_EVAL_CENTROID,
+   SM5_OP_DCL_GS_INSTANCE_COUNT,
+   SM5_OP_ABORT,
+   SM5_OP_DEBUG_BREAK,
+   SM5_OP_RESERVED2,
+   /* SM 5.0 / D3D11.1 */
+   SM5_OP_DDIV,
+   SM5_OP_DFMA,
+   SM5_OP_DRCP,
+   SM5_OP_MSAD,
+   SM5_OP_DTOI,
+   SM5_OP_DTOU,
+   SM5_OP_ITOD,
+   SM5_OP_UTOD,
+   SM5_OP_RESERVED3,
+   /* WDDM 1.3 tiled feedback */
+   SM5_OP_GATHER4_FEEDBACK,
+   SM5_OP_GATHER4_C_FEEDBACK,
+   SM5_OP_GATHER4_PO_FEEDBACK,
+   SM5_OP_GATHER4_PO_C_FEEDBACK,
+   SM5_OP_LD_FEEDBACK,
+   SM5_OP_LD_MS_FEEDBACK,
+   SM5_OP_LD_UAV_TYPED_FEEDBACK,
+   SM5_OP_LD_RAW_FEEDBACK,
+   SM5_OP_LD_STRUCTURED_FEEDBACK,
+   SM5_OP_SAMPLE_L_FEEDBACK,
+   SM5_OP_SAMPLE_C_LZ_FEEDBACK,
+   SM5_OP_SAMPLE_CLAMP_FEEDBACK,
+   SM5_OP_SAMPLE_B_CLAMP_FEEDBACK,
+   SM5_OP_SAMPLE_D_CLAMP_FEEDBACK,
+   SM5_OP_SAMPLE_C_CLAMP_FEEDBACK,
+   SM5_OP_CHECK_ACCESS_FULLY_MAPPED,
+   SM5_OP_NUM_OPCODES
+};
+
+enum sm5_ext_opcode_type {
+   SM5_EXT_OP_EMPTY = 0,
+   SM5_EXT_OP_SAMPLE_CONTROLS = 1,
+   SM5_EXT_OP_RESOURCE_DIM = 2,
+   SM5_EXT_OP_RESOURCE_RETURN_TYPE = 3,
+};
+
+enum sm5_customdata_class {
+   SM5_CUSTOMDATA_COMMENT = 0,
+   SM5_CUSTOMDATA_DEBUGINFO = 1,
+   SM5_CUSTOMDATA_OPAQUE = 2,
+   SM5_CUSTOMDATA_DCL_IMMEDIATE_CONSTANT_BUFFER = 3,
+   SM5_CUSTOMDATA_SHADER_MESSAGE = 4,
+   SM5_CUSTOMDATA_SHADER_CLIP_PLANE_MAPPINGS = 5,
+};
+
+enum sm5_operand_type {
+   SM5_OPERAND_TEMP = 0,
+   SM5_OPERAND_INPUT = 1,
+   SM5_OPERAND_OUTPUT = 2,
+   SM5_OPERAND_INDEXABLE_TEMP = 3,
+   SM5_OPERAND_IMMEDIATE32 = 4,
+   SM5_OPERAND_IMMEDIATE64 = 5,
+   SM5_OPERAND_SAMPLER = 6,
+   SM5_OPERAND_RESOURCE = 7,
+   SM5_OPERAND_CONSTANT_BUFFER = 8,
+   SM5_OPERAND_IMMEDIATE_CONSTANT_BUFFER = 9,
+   SM5_OPERAND_LABEL = 10,
+   SM5_OPERAND_INPUT_PRIMITIVEID = 11,
+   SM5_OPERAND_OUTPUT_DEPTH = 12,
+   SM5_OPERAND_NULL = 13,
+   SM5_OPERAND_RASTERIZER = 14,
+   SM5_OPERAND_OUTPUT_COVERAGE_MASK = 15,
+   SM5_OPERAND_STREAM = 16,
+   SM5_OPERAND_FUNCTION_BODY = 17,
+   SM5_OPERAND_FUNCTION_TABLE = 18,
+   SM5_OPERAND_INTERFACE = 19,
+   SM5_OPERAND_FUNCTION_INPUT = 20,
+   SM5_OPERAND_FUNCTION_OUTPUT = 21,
+   SM5_OPERAND_OUTPUT_CONTROL_POINT_ID = 22,
+   SM5_OPERAND_INPUT_FORK_INSTANCE_ID = 23,
+   SM5_OPERAND_INPUT_JOIN_INSTANCE_ID = 24,
+   SM5_OPERAND_INPUT_CONTROL_POINT = 25,
+   SM5_OPERAND_OUTPUT_CONTROL_POINT = 26,
+   SM5_OPERAND_INPUT_PATCH_CONSTANT = 27,
+   SM5_OPERAND_INPUT_DOMAIN_POINT = 28,
+   SM5_OPERAND_THIS_POINTER = 29,
+   SM5_OPERAND_UNORDERED_ACCESS_VIEW = 30,
+   SM5_OPERAND_THREAD_GROUP_SHARED_MEMORY = 31,
+   SM5_OPERAND_INPUT_THREAD_ID = 32,
+   SM5_OPERAND_INPUT_THREAD_GROUP_ID = 33,
+   SM5_OPERAND_INPUT_THREAD_ID_IN_GROUP = 34,
+   SM5_OPERAND_INPUT_COVERAGE_MASK = 35,
+   SM5_OPERAND_INPUT_THREAD_ID_IN_GROUP_FLATTENED = 36,
+   SM5_OPERAND_INPUT_GS_INSTANCE_ID = 37,
+   SM5_OPERAND_OUTPUT_DEPTH_GREATER_EQUAL = 38,
+   SM5_OPERAND_OUTPUT_DEPTH_LESS_EQUAL = 39,
+   SM5_OPERAND_CYCLE_COUNTER = 40,
+};
+
+enum sm5_num_components {
+   SM5_COMP_0 = 0,
+   SM5_COMP_1 = 1,
+   SM5_COMP_4 = 2,
+   SM5_COMP_N = 3,
+};
+
+enum sm5_sel_mode {
+   SM5_SEL_MASK = 0,
+   SM5_SEL_SWIZZLE = 1,
+   SM5_SEL_SELECT1 = 2,
+};
+
+enum sm5_index_rep {
+   SM5_INDEX_IMM32 = 0,
+   SM5_INDEX_IMM64 = 1,
+   SM5_INDEX_REL = 2,
+   SM5_INDEX_IMM32_PLUS_REL = 3,
+   SM5_INDEX_IMM64_PLUS_REL = 4,
+};
+
+enum sm5_operand_mod {
+   SM5_MOD_NONE = 0,
+   SM5_MOD_NEG = 1,
+   SM5_MOD_ABS = 2,
+   SM5_MOD_ABSNEG = 3,
+};
+
+enum sm5_interp_mode {
+   SM5_INTERP_UNDEFINED = 0,
+   SM5_INTERP_CONSTANT = 1,
+   SM5_INTERP_LINEAR = 2,
+   SM5_INTERP_LINEAR_CENTROID = 3,
+   SM5_INTERP_LINEAR_NOPERSPECTIVE = 4,
+   SM5_INTERP_LINEAR_NOPERSPECTIVE_CENTROID = 5,
+   SM5_INTERP_LINEAR_SAMPLE = 6,
+   SM5_INTERP_LINEAR_NOPERSPECTIVE_SAMPLE = 7,
+};
+
+enum sm5_sysval_name {
+   SM5_NAME_UNDEFINED = 0,
+   SM5_NAME_POSITION = 1,
+   SM5_NAME_CLIP_DISTANCE = 2,
+   SM5_NAME_CULL_DISTANCE = 3,
+   SM5_NAME_RENDER_TARGET_ARRAY_INDEX = 4,
+   SM5_NAME_VIEWPORT_ARRAY_INDEX = 5,
+   SM5_NAME_VERTEX_ID = 6,
+   SM5_NAME_PRIMITIVE_ID = 7,
+   SM5_NAME_INSTANCE_ID = 8,
+   SM5_NAME_IS_FRONT_FACE = 9,
+   SM5_NAME_SAMPLE_INDEX = 10,
+   SM5_NAME_FINAL_QUAD_U_EQ_0_EDGE_TESSFACTOR = 11,
+   SM5_NAME_FINAL_QUAD_V_EQ_0_EDGE_TESSFACTOR = 12,
+   SM5_NAME_FINAL_QUAD_U_EQ_1_EDGE_TESSFACTOR = 13,
+   SM5_NAME_FINAL_QUAD_V_EQ_1_EDGE_TESSFACTOR = 14,
+   SM5_NAME_FINAL_QUAD_U_INSIDE_TESSFACTOR = 15,
+   SM5_NAME_FINAL_QUAD_V_INSIDE_TESSFACTOR = 16,
+   SM5_NAME_FINAL_TRI_U_EQ_0_EDGE_TESSFACTOR = 17,
+   SM5_NAME_FINAL_TRI_V_EQ_0_EDGE_TESSFACTOR = 18,
+   SM5_NAME_FINAL_TRI_W_EQ_0_EDGE_TESSFACTOR = 19,
+   SM5_NAME_FINAL_TRI_INSIDE_TESSFACTOR = 20,
+   SM5_NAME_FINAL_LINE_DETAIL_TESSFACTOR = 21,
+   SM5_NAME_FINAL_LINE_DENSITY_TESSFACTOR = 22,
+};
+
+enum sm5_tess_domain {
+   SM5_TESS_DOMAIN_UNDEFINED = 0,
+   SM5_TESS_DOMAIN_ISOLINE = 1,
+   SM5_TESS_DOMAIN_TRI = 2,
+   SM5_TESS_DOMAIN_QUAD = 3,
+};
+
+enum sm5_tess_partitioning {
+   SM5_TESS_PART_UNDEFINED = 0,
+   SM5_TESS_PART_INTEGER = 1,
+   SM5_TESS_PART_POW2 = 2,
+   SM5_TESS_PART_FRACTIONAL_ODD = 3,
+   SM5_TESS_PART_FRACTIONAL_EVEN = 4,
+};
+
+enum sm5_tess_output_primitive {
+   SM5_TESS_OUT_UNDEFINED = 0,
+   SM5_TESS_OUT_POINT = 1,
+   SM5_TESS_OUT_LINE = 2,
+   SM5_TESS_OUT_TRIANGLE_CW = 3,
+   SM5_TESS_OUT_TRIANGLE_CCW = 4,
+};
+
+enum sm5_primitive {
+   SM5_PRIM_UNDEFINED = 0,
+   SM5_PRIM_POINT = 1,
+   SM5_PRIM_LINE = 2,
+   SM5_PRIM_TRIANGLE = 3,
+   SM5_PRIM_LINE_ADJ = 6,
+   SM5_PRIM_TRIANGLE_ADJ = 7,
+   SM5_PRIM_1_CP_PATCH = 8,
+   SM5_PRIM_32_CP_PATCH = 39,
+};
+
+enum sm5_primitive_topology {
+   SM5_PRIM_TOPO_UNDEFINED = 0,
+   SM5_PRIM_TOPO_POINTLIST = 1,
+   SM5_PRIM_TOPO_LINELIST = 2,
+   SM5_PRIM_TOPO_LINESTRIP = 3,
+   SM5_PRIM_TOPO_TRIANGLELIST = 4,
+   SM5_PRIM_TOPO_TRIANGLESTRIP = 5,
+   SM5_PRIM_TOPO_LINELIST_ADJ = 10,
+   SM5_PRIM_TOPO_LINESTRIP_ADJ = 11,
+   SM5_PRIM_TOPO_TRIANGLELIST_ADJ = 12,
+   SM5_PRIM_TOPO_TRIANGLESTRIP_ADJ = 13,
+};
+
+enum sm5_resource_dim {
+   SM5_DIM_UNKNOWN = 0,
+   SM5_DIM_BUFFER = 1,
+   SM5_DIM_TEXTURE1D = 2,
+   SM5_DIM_TEXTURE2D = 3,
+   SM5_DIM_TEXTURE2DMS = 4,
+   SM5_DIM_TEXTURE3D = 5,
+   SM5_DIM_TEXTURECUBE = 6,
+   SM5_DIM_TEXTURE1DARRAY = 7,
+   SM5_DIM_TEXTURE2DARRAY = 8,
+   SM5_DIM_TEXTURE2DMSARRAY = 9,
+   SM5_DIM_TEXTURECUBEARRAY = 10,
+   SM5_DIM_RAW_BUFFER = 11,
+   SM5_DIM_STRUCTURED_BUFFER = 12,
+};
+
+enum sm5_return_type {
+   SM5_RET_UNORM = 1,
+   SM5_RET_SNORM = 2,
+   SM5_RET_SINT = 3,
+   SM5_RET_UINT = 4,
+   SM5_RET_FLOAT = 5,
+   SM5_RET_MIXED = 6,
+   SM5_RET_DOUBLE = 7,
+};
+
+enum sm5_resinfo_ret_type {
+   SM5_RESINFO_FLOAT = 0,
+   SM5_RESINFO_RCPFLOAT = 1,
+   SM5_RESINFO_UINT = 2,
+};
+
+#define SM5_SYNC_THREADS_IN_GROUP           0x00000800u
+#define SM5_SYNC_TGSM                       0x00001000u
+#define SM5_SYNC_UAV_GROUP                  0x00002000u
+#define SM5_SYNC_UAV_GLOBAL                 0x00004000u
+
+static inline enum sm5_opcode
+sm5_decode_opcode(uint32_t tok)
+{
+   return (enum sm5_opcode)(tok & 0x7ffu);
+}
+
+static inline uint32_t
+sm5_decode_inst_len(uint32_t tok)
+{
+   return (tok >> 24) & 0x7fu;
+}
+
+static inline bool
+sm5_decode_extended(uint32_t tok)
+{
+   return (tok >> 31) != 0;
+}
+
+static inline bool
+sm5_decode_saturate(uint32_t tok)
+{
+   return (tok & 0x00002000u) != 0;
+}
+
+static inline bool
+sm5_decode_test_nz(uint32_t tok)
+{
+   return ((tok >> 18) & 1u) != 0;
+}
+
+static inline enum sm5_interp_mode
+sm5_decode_interp_mode(uint32_t tok)
+{
+   return (enum sm5_interp_mode)((tok >> 11) & 0xfu);
+}
+
+static inline enum sm5_resource_dim
+sm5_decode_dcl_res_dim(uint32_t tok)
+{
+   return (enum sm5_resource_dim)((tok >> 11) & 0x1fu);
+}
+
+static inline enum sm5_resinfo_ret_type
+sm5_decode_resinfo_ret(uint32_t tok)
+{
+   return (enum sm5_resinfo_ret_type)((tok >> 11) & 0x3u);
+}
+
+static inline int
+sm5_sign_extend_4(uint32_t v)
+{
+   v &= 0xfu;
+   return (v & 0x8u) ? (int)(v | ~0xfu) : (int)v;
+}
+
+static inline uint32_t
+sm5_decode_cp_count(uint32_t tok)
+{
+   return (tok >> 11) & 0x3fu;
+}
+
+static inline enum sm5_tess_domain
+sm5_decode_tess_domain(uint32_t tok)
+{
+   return (enum sm5_tess_domain)((tok >> 11) & 0x3u);
+}
+
+static inline enum sm5_tess_partitioning
+sm5_decode_tess_partitioning(uint32_t tok)
+{
+   return (enum sm5_tess_partitioning)((tok >> 11) & 0x7u);
+}
+
+static inline enum sm5_tess_output_primitive
+sm5_decode_tess_output_prim(uint32_t tok)
+{
+   return (enum sm5_tess_output_primitive)((tok >> 11) & 0x7u);
+}
+
+static inline enum sm5_primitive
+sm5_decode_gs_input_prim(uint32_t tok)
+{
+   return (enum sm5_primitive)((tok >> 11) & 0x3fu);
+}
+
+static inline enum sm5_primitive_topology
+sm5_decode_gs_output_topo(uint32_t tok)
+{
+   return (enum sm5_primitive_topology)((tok >> 11) & 0x7fu);
+}

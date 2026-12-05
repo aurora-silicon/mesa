@@ -4,9 +4,100 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdlib.h>
 #include "util/bitset.h"
+#include "util/lut.h"
+#include "util/u_debug.h"
 #include "agx_compiler.h"
+#include "agx_debug.h"
 #include "shader_enums.h"
+
+
+/* Remove bit-identical overwrites only after allocation, without extending
+ * allocation live ranges. The cache pass below recomputes all use hints. */
+static void
+agx3_remove_redundant_physical_copies(agx_context *ctx)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble)
+      return;
+
+   uint32_t serial = 0;
+   agx_foreach_block(ctx, block) {
+      uint32_t value[AGX_NUM_REGS] = {0};
+      agx_foreach_instr_in_block_safe(block, I) {
+         const struct agx_opcode_info *info = &agx_opcodes_info[I->op];
+         if (!info->can_eliminate || !info->can_reorder ||
+             info->schedule_class != AGX_SCHEDULE_CLASS_NONE ||
+             !I->nr_dests) {
+            memset(value, 0, sizeof(value));
+            continue;
+         }
+
+         uint32_t copied[4] = {0}, old_value[4] = {0};
+         bool copy = false;
+         const agx_index dst = I->nr_dests == 1 ? I->dest[0] : agx_null();
+         const unsigned count = agx_is_null(dst) ? 0 : agx_index_size_16(dst);
+         const bool plain_dst = dst.type == AGX_INDEX_REGISTER && !dst.memory &&
+            !dst.abs && !dst.neg && !I->saturate && !I->shift &&
+            !I->invert_cond && !I->memory_is_packed &&
+            count >= 1 && count <= 4 && dst.value + count <= AGX_NUM_REGS;
+         if (plain_dst) {
+            for (unsigned c = 0; c < count; ++c)
+               old_value[c] = value[dst.value + c];
+         }
+         if (plain_dst && I->op == AGX_OPCODE_MOV_IMM && count <= 2) {
+            for (unsigned c = 0; c < count; ++c)
+               copied[c] = UINT32_C(0x80000000) |
+                           ((I->imm >> (16 * c)) & 0xffff);
+            copy = true;
+         } else if (plain_dst && I->op == AGX_OPCODE_BITOP &&
+                    I->truth_table == UTIL_LUT2(a) && I->nr_srcs == 2) {
+            const agx_index src = I->src[0];
+            if (!src.memory && !src.abs && !src.neg && src.size == dst.size &&
+                agx_index_size_16(src) == count) {
+               if (src.type == AGX_INDEX_REGISTER &&
+                   src.value + count <= AGX_NUM_REGS) {
+                  for (unsigned c = 0; c < count; ++c) {
+                     if (!value[src.value + c])
+                        value[src.value + c] = ++serial;
+                     copied[c] = value[src.value + c];
+                  }
+                  copy = true;
+               } else if (src.type == AGX_INDEX_UNIFORM &&
+                          src.value + count <= 512) {
+                  for (unsigned c = 0; c < count; ++c)
+                     copied[c] = UINT32_C(0x40000000) | (src.value + c);
+                  copy = true;
+               }
+            }
+         }
+         if (copy) {
+            bool redundant = true;
+            for (unsigned c = 0; c < count; ++c)
+               redundant &= old_value[c] == copied[c];
+            if (redundant) {
+               agx_remove_instruction(I);
+               continue;
+            }
+            for (unsigned c = 0; c < count; ++c)
+               value[dst.value + c] = copied[c];
+         } else {
+            agx_foreach_dest(I, d) {
+               const agx_index dest = I->dest[d];
+               const unsigned n = agx_index_size_16(dest);
+               if (dest.type != AGX_INDEX_REGISTER || dest.memory ||
+                   dest.value + n > AGX_NUM_REGS) {
+                  memset(value, 0, sizeof(value));
+                  break;
+               }
+               for (unsigned c = 0; c < n; ++c)
+                  value[dest.value + c] = ++serial;
+            }
+         }
+      }
+   }
+}
 
 static void
 postra_liveness_ins(BITSET_WORD *live, agx_instr *I)
@@ -94,6 +185,8 @@ writes_reg(const agx_instr *I, unsigned reg)
 void
 agx_opt_register_cache(agx_context *ctx)
 {
+   agx3_remove_redundant_physical_copies(ctx);
+
    /* Analyze the shader globally */
    postra_liveness(ctx);
 
@@ -124,16 +217,25 @@ agx_opt_register_cache(agx_context *ctx)
             uint64_t reg = I->src[s].value;
             unsigned nr = agx_index_size_16(I->src[s]);
 
-            /* If the register dead after this instruction, it's the last use.
-             * That includes if the register is overwritten this cycle, but that
-             * won't show up in the liveness analysis.
+            /* If the register is dead after this instruction, it's the last use.
+             * That includes any 16-bit half overwritten by this instruction,
+             * which won't show up in liveness analysis. A multi-half source
+             * cannot be discarded if another half remains live and unwritten
+             * (e.g. writing r0l while reading 32-bit r0 with r0h still live).
              */
-            bool lu = !BITSET_TEST_COUNT(live, reg, nr) || writes_reg(I, reg);
+            bool lu = true;
+            for (unsigned c = 0; c < nr; ++c) {
+               if (BITSET_TEST(live, reg + c) && !writes_reg(I, reg + c)) {
+                  lu = false;
+                  break;
+               }
+            }
 
             /* Handling divergent blocks would require physical CFG awareness.
              * Just bail for now, skipping this pass won't affect correctness.
+             * Subgroup-uniform ifs/loops have no physical divergence.
              */
-            I->src[s].discard = lu && !block->divergent;
+            I->src[s].discard = lu && !block->cf_divergent;
 
             /* Mark any source read by an ALU instruction in the same block as
              * wanting a .cache hint. This is better than just marking
@@ -148,7 +250,81 @@ agx_opt_register_cache(agx_context *ctx)
             assert(!(I->src[s].discard && I->src[s].cache));
          }
 
+         /* M5 (AGX3C): a register read by more than one source of the same
+          * instruction is not discarded by any of them. With both sources
+          * discarding, allocate_uvb with the primitive and vertex counts in
+          * one register (point meshes) read the wrong vertex count; the
+          * discard appears to take effect before the later read. Not
+          * setting a discard is always safe: it only gives up a register
+          * cache saving. */
+         if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+            agx_foreach_reg_src(I, s) {
+               if (!I->src[s].discard)
+                  continue;
+               const unsigned a = I->src[s].value;
+               const unsigned an = agx_index_size_16(I->src[s]);
+               agx_foreach_reg_src(I, t) {
+                  if (t == s)
+                     continue;
+                  const unsigned b = I->src[t].value;
+                  const unsigned bn = agx_index_size_16(I->src[t]);
+                  if (a < b + bn && b < a + an) {
+                     I->src[s].discard = false;
+                     break;
+                  }
+               }
+            }
+         }
+
          postra_liveness_ins(live, I);
+      }
+   }
+
+   /* Apple's G17P fragment loop test keeps
+    * its counter operand in the register cache (the f11 hint on the icmp's
+    * counter source). The block-local analysis above cannot: the counter's next
+    * reads are at the top of the loop, across the back edge. Cache a loop
+    * compare's register source when the loop header reads it with an ALU
+    * instruction before writing it, unless this read is its last use. */
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding))
+      return;
+
+   agx_foreach_block(ctx, block) {
+      agx_block *header = NULL;
+      agx_foreach_successor(block, succ) {
+         if (succ->loop_header && succ->index <= block->index)
+            header = succ;
+      }
+      if (!header)
+         continue;
+
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op != AGX_OPCODE_IF_ICMP && I->op != AGX_OPCODE_WHILE_ICMP &&
+             I->op != AGX_OPCODE_BREAK_IF_ICMP)
+            continue;
+         agx_foreach_reg_src(I, s) {
+            if (I->src[s].discard || I->src[s].cache ||
+                I->src[s].type != AGX_INDEX_REGISTER)
+               continue;
+            const unsigned reg = I->src[s].value;
+            const unsigned nr = agx_index_size_16(I->src[s]);
+            bool read = false;
+            agx_foreach_instr_in_block(header, H) {
+               bool reads = false;
+               agx_foreach_reg_src(H, hs) {
+                  const unsigned r = H->src[hs].value;
+                  const unsigned rn = agx_index_size_16(H->src[hs]);
+                  reads |= r < reg + nr && reg < r + rn;
+               }
+               if (reads) {
+                  read = agx_is_alu(H);
+                  break;
+               }
+               if (writes_reg(H, reg))
+                  break;
+            }
+            I->src[s].cache = read;
+         }
       }
    }
 }

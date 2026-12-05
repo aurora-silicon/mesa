@@ -31,9 +31,13 @@ spirv_execution_mode(extensions = ["SPV_KHR_float_controls"],
 
 layout(local_size_x_id = SUBGROUP_SIZE_ID, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef VK_BATCH_LEAVES
+leaf_args args;
+#else
 layout(push_constant) uniform CONSTS {
    leaf_args args;
 };
+#endif
 
 bool
 build_triangle(inout vk_aabb bounds, VOID_REF dst_ptr, vk_bvh_geometry_data geom_data, uint32_t global_id)
@@ -158,10 +162,11 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
 
    AccelerationStructureInstance instance = DEREF(REF(AccelerationStructureInstance)(src_ptr));
 
-   /* An inactive instance is one whose acceleration structure handle is VK_NULL_HANDLE. Since the active terminology is
-    * only relevant for BVH updates, which we do not implement, we can also skip instances with mask == 0.
+   /* A null reference is inactive even when retaining updateable topology.
+    * A masked instance remains active and can be unmasked by an update.
     */
-   if (instance.accelerationStructureReference == 0 || instance.custom_instance_and_mask < (1u << 24u))
+   if (instance.accelerationStructureReference == 0 ||
+       (!VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE && instance.custom_instance_and_mask < (1u << 24u)))
       return false;
 
    DEREF(node).base_ptr = instance.accelerationStructureReference;
@@ -190,8 +195,16 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
       bounds = CALCULATE_FINE_INSTANCE_NODE_BOUNDS(instance.accelerationStructureReference, mat3x4(transform));
 #endif
 
-   if (any(isnan(bounds.min)) || any(isnan(bounds.max)))
-      return false;
+   if (any(isnan(bounds.min)) || any(isnan(bounds.max))) {
+      if (!VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE)
+         return false;
+
+      /* An instance of an empty BLAS is degenerate, not inactive. Retain
+       * its origin so an update can replace it with a non-empty BLAS.
+       */
+      bounds.min = vec4(0.0, 0.0, 0.0, 1.0) * mat3x4(transform);
+      bounds.max = bounds.min;
+   }
 
    DEREF(node).base.aabb = bounds;
    DEREF(node).custom_instance_and_mask = instance.custom_instance_and_mask;
@@ -219,13 +232,31 @@ main(void)
    uint32_t global_id = gl_GlobalInvocationID.x;
    uint32_t primitive_id = args.geom_data.first_id + global_id;
 
-   uint32_t src_offset = global_id * args.geom_data.stride;
+   vk_bvh_geometry_data geom_data = args.geom_data;
+   bool in_range = true;
+   if (uint64_t(args.indirect) != 0) {
+      vk_build_range_info range = DEREF(args.indirect);
+      in_range = global_id < range.primitive_count;
+      if (geom_data.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+         geom_data.data = OFFSET(geom_data.data, range.first_vertex * geom_data.stride);
+         if (geom_data.index_format == VK_INDEX_TYPE_NONE_KHR)
+            geom_data.data = OFFSET(geom_data.data, range.primitive_offset);
+         else
+            geom_data.indices = OFFSET(geom_data.indices, range.primitive_offset);
+         if (geom_data.transform != NULL)
+            geom_data.transform = OFFSET(geom_data.transform, range.transform_offset);
+      } else {
+         geom_data.data = OFFSET(geom_data.data, range.primitive_offset);
+      }
+   }
 
-   uint32_t dst_stride = vk_ir_node_size(args.geom_data.geometry_type);
+   uint32_t src_offset = global_id * geom_data.stride;
+
+   uint32_t dst_stride = vk_ir_node_size(geom_data.geometry_type);
    uint32_t node_type;
-   if (args.geom_data.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+   if (geom_data.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR)
       node_type = vk_ir_node_triangle;
-   else if (args.geom_data.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR)
+   else if (geom_data.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR)
       node_type = vk_ir_node_aabb;
    else
       node_type = vk_ir_node_instance;
@@ -234,23 +265,26 @@ main(void)
    VOID_REF dst_ptr = OFFSET(args.bvh, dst_offset);
 
    vk_aabb bounds;
-   bool is_active;
-   if (args.geom_data.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
-      is_active = build_triangle(bounds, dst_ptr, args.geom_data, global_id);
-   } else if (args.geom_data.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR) {
-      VOID_REF src_ptr = OFFSET(args.geom_data.data, src_offset);
-      is_active = build_aabb(bounds, src_ptr, dst_ptr, args.geom_data.geometry_id, global_id);
+   bool is_active = false;
+   if (!in_range) {
+      is_active = false;
+   } else if (geom_data.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+      is_active = build_triangle(bounds, dst_ptr, geom_data, global_id);
+   } else if (geom_data.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR) {
+      VOID_REF src_ptr = OFFSET(geom_data.data, src_offset);
+      is_active = build_aabb(bounds, src_ptr, dst_ptr, geom_data.geometry_id, global_id);
    } else {
-      VOID_REF src_ptr = OFFSET(args.geom_data.data, src_offset);
+      VOID_REF src_ptr = OFFSET(geom_data.data, src_offset);
       /* arrayOfPointers */
-      if (args.geom_data.stride == 8) {
+      if (geom_data.stride == 8) {
          src_ptr = DEREF(REF(VOID_REF)(src_ptr));
       }
 
       is_active = build_instance(bounds, src_ptr, dst_ptr, global_id);
    }
 
-   if (VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE)
+   if (VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE && in_range &&
+       geom_data.geometry_type != VK_GEOMETRY_TYPE_INSTANCES_KHR)
       is_active = true;
 
    uint32_t id = is_active ? pack_ir_node_id(dst_offset, node_type) : VK_BVH_INVALID_NODE;
@@ -260,7 +294,9 @@ main(void)
    if (subgroupElect())
       atomicAdd(DEREF(args.header).active_leaf_count, subgroupBallotBitCount(ballot));
 
-   if (is_active) {
+   /* Uniform-address atomics are issued per lane where the compiler does not
+    * combine them, so a refit, which never reads these bounds, skips them. */
+   if (is_active && !VK_TEST_BUILD_FLAG_NO_HEADER_BOUNDS) {
       atomicMin(DEREF(args.header).min_bounds[0], to_emulated_float(bounds.min.x));
       atomicMin(DEREF(args.header).min_bounds[1], to_emulated_float(bounds.min.y));
       atomicMin(DEREF(args.header).min_bounds[2], to_emulated_float(bounds.min.z));

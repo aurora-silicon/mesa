@@ -18,6 +18,8 @@ struct nir_def *poly_load_per_vertex_input(struct nir_builder *b,
 
 nir_def *poly_nir_load_vertex_id(struct nir_builder *b, nir_def *id);
 
+nir_def *poly_nir_load_instance_offset(struct nir_builder *b);
+
 bool poly_nir_lower_sw_vs(struct nir_shader *s);
 
 bool poly_nir_lower_vs_before_gs(struct nir_shader *vs);
@@ -48,12 +50,37 @@ struct poly_gs_info {
    uint8_t topology[64];
 };
 
+/* Optional driver pass that removes dead work NIR DCE keeps, such as a
+ * lowered ray query, so the API side effects it guarded can be stripped. */
+typedef bool (*poly_nir_remove_dead_fn)(struct nir_shader *shader);
+
 bool poly_nir_lower_gs(struct nir_shader *gs, struct nir_shader **gs_count,
                        struct nir_shader **gs_copy, struct nir_shader **pre_gs,
                        struct poly_gs_info *info);
 
+/* G17P native GS replay may discard unobserved invocation-local queries.
+ *
+ * With main_side_effects, the main kernel performs the API stores and atomics
+ * once per invocation and the count and raster variants drop them, together
+ * with what only fed them; remove_dead is then an optional driver pass for
+ * work NIR DCE keeps (M5). Otherwise the raster variant performs them, as
+ * poly_nir_lower_gs() does. */
+bool poly_nir_lower_gs_with_options(struct nir_shader *gs,
+                                    struct nir_shader **gs_count,
+                                    struct nir_shader **gs_copy,
+                                    struct nir_shader **pre_gs,
+                                    struct poly_gs_info *info,
+                                    bool eliminate_local_ray_queries,
+                                    bool main_side_effects,
+                                    poly_nir_remove_dead_fn remove_dead);
+
 bool poly_nir_lower_tcs(struct nir_shader *tcs,
                         bool can_ignore_shader_out_barriers);
+
+/* Compact factor addressing is qualified only on G17P. */
+bool poly_nir_lower_tcs_with_options(struct nir_shader *tcs,
+                                     bool can_ignore_shader_out_barriers,
+                                     bool compact_levels);
 
 bool poly_nir_lower_tes(struct nir_shader *tes, bool to_hw_vs);
 

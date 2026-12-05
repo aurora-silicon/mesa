@@ -93,6 +93,24 @@ enum drm_asahi_ioctl_id {
 
 	/** @DRM_ASAHI_SUBMIT: Submit commands to a queue. */
 	DRM_ASAHI_SUBMIT,
+
+	/** @DRM_ASAHI_GEM_MADVISE: Mark a VM-private object purgeable or needed. */
+	DRM_ASAHI_GEM_MADVISE,
+
+	/**
+	 * @DRM_ASAHI_GEM_USERPTR: Create a buffer object over the caller's own
+	 * memory (DRM_ASAHI_FEATURE_USERPTR).
+	 */
+	DRM_ASAHI_GEM_USERPTR,
+
+	/**
+	 * @DRM_ASAHI_GEM_RESIDENCY: Ask the kernel to release an object's
+	 * memory after that of the other objects of its VM when it reclaims
+	 * the VM's idle memory, or withdraw that request
+	 * (DRM_ASAHI_FEATURE_GEM_RESIDENCY). A hint, see struct
+	 * drm_asahi_gem_residency.
+	 */
+	DRM_ASAHI_GEM_RESIDENCY,
 };
 
 #define DRM_ASAHI_MAX_CLUSTERS	64
@@ -191,6 +209,51 @@ struct drm_asahi_params_global {
 	 * seconds, rather than hardcoding a particular firmware's rate.
 	 */
 	__u64 command_timestamp_frequency_hz;
+
+	/**
+	 * @usc_generation: Unified shader core (USC) ISA generation.
+	 *
+	 * This is 2 for G13/G14 and 3 for G15/G16/G17. It does not
+	 * distinguish the binary encoding groups within AGX3.
+	 */
+	__u32 usc_generation;
+
+	/**
+	 * @gpu_hal_generation: Apple GPU HAL/command-stream generation.
+	 *
+	 * This is DRM_ASAHI_GPU_HAL_LEGACY for G13-G15,
+	 * DRM_ASAHI_GPU_HAL_200 for G16 and G17P/G17A, and
+	 * DRM_ASAHI_GPU_HAL_300 for G17G/G17S/G17C.
+	 */
+	__u32 gpu_hal_generation;
+
+	/**
+	 * @memory_limit: Device-wide limit on user committed plus kernel
+	 * resident bytes. Zero means no driver limit. This is a capacity,
+	 * not current free memory; other clients share it.
+	 */
+	__u64 memory_limit;
+
+	/**
+	 * @client_memory_limit: Per-DRM-file limit on user committed bytes.
+	 * Zero means no driver limit. Userspace must zero-initialize the reply
+	 * buffer: older kernels leave these optional tail fields untouched.
+	 */
+	__u64 client_memory_limit;
+};
+
+/**
+ * enum drm_asahi_gpu_hal_generation - GPU HAL/command-stream generation
+ */
+enum drm_asahi_gpu_hal_generation {
+	/** @DRM_ASAHI_GPU_HAL_LEGACY: GPU predates Apple's numbered HALs. */
+	DRM_ASAHI_GPU_HAL_LEGACY = 0,
+
+	/** @DRM_ASAHI_GPU_HAL_200: Apple HAL200 command stream. */
+	DRM_ASAHI_GPU_HAL_200 = 200,
+
+	/** @DRM_ASAHI_GPU_HAL_300: Apple HAL300 command stream. */
+	DRM_ASAHI_GPU_HAL_300 = 300,
 };
 
 /**
@@ -213,13 +276,261 @@ enum drm_asahi_feature {
 	 * userspace can speculate memory accesses more aggressively.
 	 */
 	DRM_ASAHI_FEATURE_SOFT_FAULTS = (1UL) << 0,
+	/** @DRM_ASAHI_FEATURE_VM_STATUS: GET_PARAMS supports sticky VM status. */
+	DRM_ASAHI_FEATURE_VM_STATUS = (1UL) << 1,
+	/** @DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES: Reserved independent queues and limits. */
+	DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES = (1UL) << 2,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS: Every hardware command in
+	 * a submit waits on all of that ioctl's input syncs, including errors.
+	 * Independent commands need no extra dependency on the first command.
+	 * Userspace splitting a batch across ioctls must supply its input syncs
+	 * to every chunk relying on this guarantee.
+	 */
+	/*
+	 * Bits 3 to 9 belong to the M3 (G15S) and J613 runtimes:
+	 * SCHEDULED_QUEUES, RENDER_TIMESTAMP_COPIES, COMPUTE_TIMESTAMP_COPIES,
+	 * FRAGMENT_DEPENDENCY, FRAGMENT_DEPENDENCY_COMPUTE,
+	 * COMPUTE_WIDE_VISIBILITY and CACHED_PROGRAM_PROBE.
+	 */
+	DRM_ASAHI_FEATURE_SCHEDULED_QUEUES = (1UL) << 3,
+	DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES = (1UL) << 4,
+	DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES = (1UL) << 5,
+	DRM_ASAHI_FEATURE_FRAGMENT_DEPENDENCY = (1UL) << 6,
+	DRM_ASAHI_FEATURE_FRAGMENT_DEPENDENCY_COMPUTE = (1UL) << 7,
+	DRM_ASAHI_FEATURE_COMPUTE_WIDE_VISIBILITY = (1UL) << 8,
+	DRM_ASAHI_FEATURE_CACHED_PROGRAM_PROBE = (1UL) << 9,
+	DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS = (1UL) << 10,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_VM_STATUS_MIRROR: GET_PARAMS group
+	 * DRM_ASAHI_PARAM_GROUP_VM_STATUS_MIRROR registers a userspace word that
+	 * always holds the VM's sticky status (the value group VM_STATUS would
+	 * return). The kernel stores a failure there before signalling any fence
+	 * of the failed job, so after a successful syncobj wait a load of the word
+	 * replaces the VM_STATUS query. Registration may still be refused.
+	 */
+	DRM_ASAHI_FEATURE_VM_STATUS_MIRROR = (1UL) << 11,
+	/** Exact queue-local prior hardware command prefixes in extended payloads. */
+	DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS = (1UL) << 12,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_FEW_PRIMITIVES: Render commands accept
+	 * DRM_ASAHI_RENDER_FEW_PRIMITIVES.
+	 */
+	DRM_ASAHI_FEATURE_FEW_PRIMITIVES = (1UL) << 13,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS: Render commands accept
+	 * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS.
+	 */
+	DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS = (1UL) << 14,
+	DRM_ASAHI_FEATURE_RENDER_RAY_QUERY = (1UL) << 15,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD: Compute commands accept
+	 * DRM_ASAHI_COMPUTE_AS_BUILD for a bounded long execution allowance.
+	 */
+	DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD = (1UL) << 16,
+
+	/*
+	 * Bits 17 to 28 are reported only by the M5 (G17G/G17S) runtime. They
+	 * follow the numbering above, so one userspace reads every kernel's
+	 * features the same way. Bits 25 and 27 are reserved for that runtime.
+	 */
+
+	/** @DRM_ASAHI_FEATURE_RENDER_RESOURCES: Per-program render storage declarations. */
+	DRM_ASAHI_FEATURE_RENDER_RESOURCES = (1UL) << 17,
+	/** @DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2: Versioned SCS and mesh storage. */
+	DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2 = (1UL) << 18,
+	/** @DRM_ASAHI_FEATURE_SPARSE_TILES: DRM_ASAHI_BIND_SPARSE_TILE accepted. */
+	DRM_ASAHI_FEATURE_SPARSE_TILES = (1UL) << 19,
+	/** @DRM_ASAHI_FEATURE_COMPUTE_MATRIX: Native compute matrix instructions. */
+	DRM_ASAHI_FEATURE_COMPUTE_MATRIX = (1UL) << 20,
+	/*
+	 * Render programs accept DRM_ASAHI_RENDER_PROGRAM_TASK; task kicks get the
+	 * TA mesh rendering buffer that backs the object payload address.
+	 */
+	DRM_ASAHI_FEATURE_TASK_MESH_STORAGE = (1UL) << 21,
+	/** @DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES: Per-render external shader writes. */
+	DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES = (1UL) << 22,
+	/** @DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION: D32 2x/4x compressed depth and copy admission. */
+	DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION = (1UL) << 23,
+	/**
+	 * @DRM_ASAHI_FEATURE_COMPUTE_STAGE_BARRIERS: A render may carry a
+	 * separate compute prefix for its tiling half
+	 * (DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS,
+	 * struct drm_asahi_cmd_render_with_stage_prior).
+	 */
+	DRM_ASAHI_FEATURE_COMPUTE_STAGE_BARRIERS = (1UL) << 24,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES: Render commands accept
+	 * DRM_ASAHI_RENDER_STAGE_PREFIXES (struct
+	 * drm_asahi_cmd_render_with_stage_prefixes).
+	 */
+	DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES = (1UL) << 25,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS: Render commands accept
+	 * DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS.
+	 */
+	DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS = (1UL) << 27,
+	/** @DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION: single-layer 2x/4x compressed stencil in the native ZLS form. */
+	DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION = (1UL) << 26,
+	/** @DRM_ASAHI_FEATURE_COMPUTE_RESOURCES: Per-dispatch storage declarations. */
+	DRM_ASAHI_FEATURE_COMPUTE_RESOURCES = (1UL) << 28,
+	/**
+	 * @DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS: SUBMIT accepts one
+	 * DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE output. All outputs
+	 * include the earlier points of that timeline without adding GPU waits.
+	 */
+	DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS = (1UL) << 29,
+	/**
+	 * @DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS: Compute commands accept
+	 * DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS.
+	 */
+	DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS = (1UL) << 30,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH: G18 render commands accept
+	 * DRM_ASAHI_RENDER_G18_RESOURCES. The kernel sizes the shared TA/3D
+	 * private-memory pool and both launch pairs from that suffix.
+	 */
+	DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH = (1ULL) << 31,
+};
+
+/*
+ * DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES: G18: single-sample,
+ * single-layer renders with 32x32 utiles also accept 40-, 56- and 72-byte
+ * samples (the hardware's native layouts), besides tiles of at most 32 KiB
+ * and 48..128-byte samples in steps of 16. A feature bit like those of enum
+ * drm_asahi_feature; a 64-bit enumerator would widen that enum's type.
+ */
+#define DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES ((1ULL) << 32)
+
+/*
+ * DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2: render commands accept
+ * DRM_ASAHI_RENDER_STAGE_PREFIXES as the complete struct
+ * drm_asahi_cmd_render_staged: the 448-byte render command (priors and
+ * ray-query stages included), then struct drm_asahi_render_stage_prefixes.
+ * The kernel's drm_asahi_cmd_render_m5 has the same layout. A feature bit
+ * like those of enum drm_asahi_feature.
+ */
+#define DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 ((1ULL) << 33)
+
+/*
+ * DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION: M5: compute commands accept
+ * DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION. A feature bit like those of enum
+ * drm_asahi_feature, defined outside it so that the enum keeps its 32-bit type.
+ */
+#define DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION ((1ULL) << 34)
+
+/*
+ * DRM_ASAHI_FEATURE_GEM_RESIDENCY: DRM_IOCTL_ASAHI_GEM_RESIDENCY is
+ * available. A feature bit like those of enum drm_asahi_feature, defined
+ * here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_GEM_RESIDENCY ((1ULL) << 35)
+
+/*
+ * DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT: drm_asahi_queue_create::compute_timeout_ms
+ * sets the watchdog allowance of the queue's compute commands. A feature bit
+ * like those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT ((1ULL) << 36)
+
+/*
+ * DRM_ASAHI_FEATURE_USERPTR: DRM_IOCTL_ASAHI_GEM_USERPTR is available. A
+ * feature bit like those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_USERPTR ((1ULL) << 37)
+
+/*
+ * DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT: render commands accept
+ * DRM_ASAHI_RENDER_MESH_OUTPUT. A feature bit like those of enum
+ * drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT ((1ULL) << 38)
+
+/*
+ * DRM_ASAHI_FEATURE_GPU_TIMESTAMPS_PUBLISHED: J813 Windows kernel, a private
+ * reservation of that driver line (its contract names the same bit
+ * AGXW_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED): GPU-written timestamps are
+ * published to the {handle, offset} targets of a command, in nanoseconds, in
+ * the DRM_IOCTL_ASAHI_GET_TIME domain. Without it userspace asks for no
+ * timestamp.
+ */
+#define DRM_ASAHI_FEATURE_GPU_TIMESTAMPS_PUBLISHED ((1ULL) << 63)
+
+#define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
+#define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
+#define DRM_ASAHI_PARAM_GROUP_VM_STATUS_MIRROR 3
+
+/* GET_PARAMS group VM_STATUS_MIRROR (input only; feature bit 4).
+ * handle names a GEM object (at most 64 KiB) of the calling file; offset is a 4-byte-aligned
+ * byte offset of a __s32 inside it; flags is zero. The kernel keeps its own
+ * reference to the object for the VM status lifetime, zeroes the word, then
+ * keeps it equal to the sticky VM error (0 or a negative errno). One
+ * registration per VM. EOPNOTSUPP means "keep using group VM_STATUS".
+ */
+struct drm_asahi_vm_status_mirror {
+   __u32 vm_id;
+   __u32 handle;
+   __u32 offset;
+   __u32 flags;
+};
+
+/* GET_PARAMS group VM_STATUS is an in/out query on the calling file's VM.
+ * Set pointer to this structure and size to sizeof(structure).
+ * vm_id selects the VM; flags and pad must be zero. error is output only.
+ * error == 0 means no observed submission error; a negative Linux errno is
+ * sticky for this VM's lifetime. The first error is retained. Creating a new
+ * queue or successfully waiting another fence does not clear it.
+ * An execution-domain failure also marks other queried VMs lost when their
+ * hardware owner cannot progress. A query never recovers/resets firmware.
+ * The driver publishes an accepted job's failure before signaling its fence.
+ * Thus userspace must query after a successful DRM syncobj wait/poll before
+ * treating that fence as successful execution. Syncobj signal alone is not
+ * an execution-success indication.
+ * The feature bit is the availability contract; older kernels leave it zero.
+ * Kernel errors for invalid requests: EINVAL flags/pad/size, ENOENT foreign or
+ * missing vm_id, EFAULT inaccessible pointer. No output on invalid request.
+ */
+struct drm_asahi_vm_status {
+   __u32 vm_id;
+   __u32 flags;
+   __s32 error;
+   __u32 pad;
+};
+
+/**
+ * struct drm_asahi_queue_limits - GET_PARAMS group2 output, feature bit2.
+ * @max_queues: Maximum independent DRM queues on the physical device. This is
+ * a hardware resource bound, shared by all files/VMs; it is not a promise that
+ * all slots are currently free. QUEUE_CREATE reserves a queue's hardware state
+ * and execution context, returning an allocation error if resources run out.
+ * @max_in_flight_per_queue: Hardware scheduler credits per queue. Software
+ * may enqueue additional jobs, which wait behind preceding work/dependencies.
+ * @flags: Reserved, zero.
+ * @pad: Reserved, zero.
+ *
+ * Independent compute execution is supported. Graphics work retains its own
+ * engine scheduling constraints. Query does not allocate or reset anything.
+ */
+struct drm_asahi_queue_limits {
+    __u32 max_queues;
+    __u32 max_in_flight_per_queue;
+    __u32 flags;
+    __u32 pad;
 };
 
 /**
  * struct drm_asahi_get_params - Arguments passed to DRM_IOCTL_ASAHI_GET_PARAMS
  */
 struct drm_asahi_get_params {
-	/** @param_group: Parameter group to fetch (MBZ) */
+	/** @param_group: 0 global params, 1 VM status, 2 queue limits. */
 	__u32 param_group;
 
 	/** @pad: MBZ */
@@ -295,6 +606,12 @@ enum drm_asahi_gem_flags {
 	 * @DRM_ASAHI_GEM_VM_PRIVATE: BO is private to this GPU VM (no exports).
 	 */
 	DRM_ASAHI_GEM_VM_PRIVATE = (1L << 1),
+
+	/**
+	 * @DRM_ASAHI_GEM_USERPTR_READ_ONLY: The GPU only reads the memory of a
+	 * DRM_IOCTL_ASAHI_GEM_USERPTR object. Only that ioctl accepts it.
+	 */
+	DRM_ASAHI_GEM_USERPTR_READ_ONLY = (1L << 2),
 };
 
 /**
@@ -305,6 +622,75 @@ struct drm_asahi_gem_create {
 	__u64 size;
 
 	/** @flags: Combination of drm_asahi_gem_flags flags. */
+	__u32 flags;
+
+	/**
+	 * @vm_id: VM ID to assign to the BO, if DRM_ASAHI_GEM_VM_PRIVATE is set
+	 */
+	__u32 vm_id;
+
+	/** @handle: Returned GEM handle for the BO */
+	__u32 handle;
+
+	/** @pad: MBZ */
+	__u32 pad;
+};
+
+/**
+ * struct drm_asahi_gem_userptr - Arguments passed to
+ * DRM_IOCTL_ASAHI_GEM_USERPTR
+ *
+ * Creates a buffer object whose backing is the caller's memory at
+ * [@userptr, @userptr + @size), without a copy: the CPU accesses it through
+ * the caller's own mapping, and the GPU through VM_BIND mappings of the
+ * object, as for any other object. Available when DRM_ASAHI_FEATURE_USERPTR
+ * is set; otherwise the ioctl fails with EOPNOTSUPP or EINVAL.
+ *
+ * The pages of the range are pinned when the object is created and stay
+ * pinned until it is freed: all of them or, on failure, none. They are the
+ * pages the range maps at creation; later changes to the caller's mappings
+ * (munmap, mremap, a new mapping over the range, truncating a mapped file)
+ * leave the object on those pages, which stay allocated until it is freed.
+ * After fork(), the child gets copies of the pinned anonymous pages; the
+ * object stays the parent's memory. The CPU and GPU views are coherent
+ * without cache maintenance.
+ *
+ * The pinned pages count against the caller's RLIMIT_MEMLOCK, together with
+ * its other long-term pins, unless it has CAP_IPC_LOCK (ENOMEM otherwise),
+ * and their size against the client and device limits of
+ * drm_asahi_params_global::client_memory_limit and
+ * drm_asahi_params_global::memory_limit (ENOMEM). They are never released by
+ * memory-pressure reclaim.
+ *
+ * Without DRM_ASAHI_GEM_USERPTR_READ_ONLY, the whole range must be mapped
+ * writable, and not be a shared mapping of a file whose filesystem tracks
+ * writes. With it, any readable mapping is accepted, and the object takes
+ * only GPU read-only VM_BIND mappings (a mapping with DRM_ASAHI_BIND_WRITE
+ * fails with EACCES). Pages of private mappings, file mappings included, are
+ * pinned as the caller's own copies, as a write would make them: a private
+ * file mapping is copied out of the page cache. A read-only shared file
+ * mapping pins the page-cache pages themselves, which then stay resident
+ * while the object lives. Device and PFN mappings, including CPU mappings of
+ * other buffer objects, are refused (EFAULT).
+ *
+ * The object cannot be mapped with DRM_IOCTL_ASAHI_GEM_MMAP_OFFSET, exported,
+ * given advice with DRM_IOCTL_ASAHI_GEM_MADVISE, bound with
+ * DRM_IOCTL_ASAHI_GEM_BIND_OBJECT or registered as a VM status mirror (all
+ * EINVAL).
+ */
+struct drm_asahi_gem_userptr {
+	/**
+	 * @userptr: Start of the range, aligned to both the CPU page size and
+	 * the GPU page size (16 KiB).
+	 */
+	__u64 userptr;
+
+	/** @size: Size of the range, a non-zero multiple of both page sizes. */
+	__u64 size;
+
+	/**
+	 * @flags: DRM_ASAHI_GEM_VM_PRIVATE and DRM_ASAHI_GEM_USERPTR_READ_ONLY.
+	 */
 	__u32 flags;
 
 	/**
@@ -335,6 +721,103 @@ struct drm_asahi_gem_mmap_offset {
 };
 
 /**
+ * enum drm_asahi_gem_madv - Advice for DRM_IOCTL_ASAHI_GEM_MADVISE
+ */
+enum drm_asahi_gem_madv {
+	/** @DRM_ASAHI_GEM_MADV_WILLNEED: The object's contents are needed. */
+	DRM_ASAHI_GEM_MADV_WILLNEED = 0,
+	/**
+	 * @DRM_ASAHI_GEM_MADV_DONTNEED: The object is not referenced by any
+	 * pending or future GPU work until the next WILLNEED. The kernel may
+	 * discard its contents under memory pressure.
+	 */
+	DRM_ASAHI_GEM_MADV_DONTNEED = 1,
+};
+
+/**
+ * struct drm_asahi_gem_madvise - Arguments passed to
+ * DRM_IOCTL_ASAHI_GEM_MADVISE
+ *
+ * Only VM-private objects accept advice. A purged object keeps its handle
+ * and mappings but has no contents; userspace must not use it again.
+ */
+struct drm_asahi_gem_madvise {
+	/** @handle: Handle of the object. */
+	__u32 handle;
+
+	/** @madv: One of enum drm_asahi_gem_madv. */
+	__u32 madv;
+
+	/** @retained: Set by the kernel: 1 if the contents are retained, 0 if purged. */
+	__u32 retained;
+
+	/** @pad: Must be zero. */
+	__u32 pad;
+};
+
+/**
+ * enum drm_asahi_gem_residency_flags - Flags for DRM_IOCTL_ASAHI_GEM_RESIDENCY
+ */
+enum drm_asahi_gem_residency_flags {
+	/**
+	 * @DRM_ASAHI_GEM_RESIDENCY_KEEP: When reclaim releases idle memory of
+	 * the object's VM, release this object's memory after that of the
+	 * VM's objects without the flag, and only if theirs was not enough.
+	 * Without the flag, the object returns to the default policy.
+	 */
+	DRM_ASAHI_GEM_RESIDENCY_KEEP = (1L << 0),
+};
+
+/**
+ * struct drm_asahi_gem_residency - Arguments passed to
+ * DRM_IOCTL_ASAHI_GEM_RESIDENCY
+ *
+ * When the system reclaims memory, the kernel may release the memory of the
+ * VM-private objects of an idle VM. It brings the memory back before the
+ * VM's next job runs, which then waits for it.
+ * DRM_ASAHI_GEM_RESIDENCY_KEEP is a priority among the objects that may be
+ * released this way. It changes the order in which they go, not whether
+ * reclaim gets to them:
+ *
+ * - Only reclaim on behalf of the whole system releases GPU memory. Reclaim
+ *   inside a memory cgroup below the root, such as that of a cgroup at its
+ *   memory limit, releases none, kept or not.
+ * - Reclaim releases memory of a VM only while the VM is idle: no job,
+ *   binding change or other use of the VM is in progress, the last one (or
+ *   the VM's creation) is at least two seconds back, and after a job had to
+ *   wait for released memory, a pause that grows with the time that took
+ *   (between 1 and 30 seconds) is over. The memory of a VM that is not idle
+ *   stays, kept or not.
+ * - Of an idle VM's objects, a reclaim pass releases those without the flag
+ *   first, and kept objects only if that left the amount the pass set out
+ *   to free unmet.
+ * - Contents userspace gave up with DRM_ASAHI_GEM_MADV_DONTNEED are purged
+ *   as before, kept or not.
+ *
+ * The request is therefore a hint. Userspace must not rely on a kept object
+ * being resident, and a client that stays active, or whose memory cgroup is
+ * the one that runs out of memory, keeps its GPU memory whether it asked or
+ * not.
+ *
+ * The request applies once this ioctl returns; memory already released stays
+ * so until the VM's next job or binding brings it back. Other objects
+ * (shared, imported or GEM_USERPTR ones) are never released and accept the
+ * flag without effect on them.
+ *
+ * Kept objects still count against the memory limits as before; the device
+ * total of their sizes is reported as user_kept in the GPU's gpu_memory
+ * sysfs file. Available when DRM_ASAHI_FEATURE_GEM_RESIDENCY is set;
+ * otherwise the ioctl fails with EOPNOTSUPP or EINVAL.
+ */
+struct drm_asahi_gem_residency {
+	/** @handle: Handle of the object. */
+	__u32 handle;
+
+	/** @flags: Combination of drm_asahi_gem_residency_flags flags. */
+	__u32 flags;
+};
+
+/**
  * enum drm_asahi_bind_flags - Flags for GEM binding
  */
 enum drm_asahi_bind_flags {
@@ -358,6 +841,15 @@ enum drm_asahi_bind_flags {
 	 * It is intended as a mechanism to accelerate sparse.
 	 */
 	DRM_ASAHI_BIND_SINGLE_PAGE = (1L << 3),
+
+	/**
+	 * @DRM_ASAHI_BIND_SPARSE_TILE: With DRM_ASAHI_BIND_SINGLE_PAGE, fill
+	 * the range from kernel-owned, physically contiguous tiles instead of
+	 * repeating the BO's first page: read-only binds read zeroes, writable
+	 * binds target a sink; both tile pools are private to the VM. The BO
+	 * only anchors the mapping. Requires DRM_ASAHI_FEATURE_SPARSE_TILES.
+	 */
+	DRM_ASAHI_BIND_SPARSE_TILE = (1L << 4),
 };
 
 /**
@@ -519,6 +1011,18 @@ enum drm_asahi_cmd_type {
 	 * Followed by (possibly multiple) @drm_asahi_attachment payloads.
 	 */
 	DRM_ASAHI_SET_COMPUTE_ATTACHMENTS = 4,
+
+	/**
+	 * @DRM_ASAHI_SET_RENDER_RESOURCES: Replace linked render program storage.
+	 * Followed by zero or more drm_asahi_render_program entries. This software
+	 * command has no barriers and does not advance either command index.
+	 */
+	DRM_ASAHI_SET_RENDER_RESOURCES = 5,
+
+	/** @DRM_ASAHI_SET_COMPUTE_RESOURCES: Replace compute storage declarations. */
+	DRM_ASAHI_SET_COMPUTE_RESOURCES = 6,
+	/** Replace the render list with drm_asahi_render_program_v2 entries. */
+	DRM_ASAHI_SET_RENDER_RESOURCES_V2 = 7,
 };
 
 /**
@@ -582,6 +1086,60 @@ struct drm_asahi_queue_create {
 	 * fix a 4GiB VA carveout for USC memory and pass its base address here.
 	 */
 	__u64 usc_exec_base;
+	__u64 render_scs_layout[2];
+
+	/**
+	 * @compute_timeout_ms: Watchdog allowance of each compute command of
+	 * this queue, in milliseconds. Zero keeps the driver's default.
+	 * Requires DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT; zero otherwise.
+	 *
+	 * The driver's watchdog polls a queue every two seconds. By default it
+	 * takes a compute command that a poll finds still running at the head
+	 * of the queue (every earlier compute command of the queue has
+	 * completed) to have hung, and fails it, and the queue's VM with it.
+	 * With an allowance, the watchdog lets the command run on at each poll
+	 * until the allowance has passed. For a nonzero request the driver
+	 * raises a shorter allowance to its default of one poll, lowers a
+	 * longer one to the maximum the system allows, and returns the
+	 * allowance in effect here; a request of 0 is returned unchanged.
+	 *
+	 * This is an allowance, not a deadline:
+	 *
+	 * - The watchdog acts at its polls only, so a command may run up to
+	 *   one poll longer than its allowance.
+	 * - The start of a command is known only approximately. The time is
+	 *   counted from one poll before the first poll that finds the command
+	 *   at the head of the queue. That is no earlier than the command got
+	 *   there and may be later: commands submitted to the queue in the
+	 *   meantime postpone that poll.
+	 * - Once the allowance has passed, the deferrals the watchdog grants
+	 *   any command still apply, as they do by default: a command it takes
+	 *   to be waiting behind other clients' work, or one of a kind it
+	 *   gives extra polls, runs on until those are used up as well. The
+	 *   polls it renews any command for while the GPU keeps completing
+	 *   other work (up to 30 s in all, on the GPUs where it does that)
+	 *   run alongside the allowance, not after it: a command is renewed
+	 *   for the longer of the two.
+	 *
+	 * The allowance is per command, and nothing bounds the sum: a queue
+	 * that is kept full of long commands occupies the GPU for as long as
+	 * it is fed. The driver does not shield the other clients from such a
+	 * queue: they share the GPU with it as the firmware schedules them,
+	 * and a command of another client may have to wait until a long
+	 * command ends. The watchdog does not fail such a waiting command,
+	 * render or compute, while the earlier command it waits behind runs
+	 * inside its allowance; afterwards the usual deferrals apply. A
+	 * waiting command is excused this way for at most the longest
+	 * allowance the system permits in total, so a command that keeps
+	 * waiting behind other clients' work longer than that and its own
+	 * deferrals is still failed. Userspace should ask for an allowance
+	 * only for queues whose commands need one, and keep those commands as
+	 * short as it can.
+	 */
+	__u32 compute_timeout_ms;
+
+	/** @pad: MBZ */
+	__u32 pad;
 };
 
 /**
@@ -605,6 +1163,16 @@ enum drm_asahi_sync_type {
 
 	/** @DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ: Timeline sync object */
 	DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ = 1,
+
+	/**
+	 * @DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE: Output-only queue
+	 * timeline anchor, requiring CUMULATIVE_SIGNALS and a nonzero point.
+	 * At most one is allowed. All outputs receive completion of this submit
+	 * and the earlier anchor points.
+	 * Other outputs must not alias the anchor. No execution dependency is
+	 * added. Calls updating this private anchor must be externally serialized.
+	 */
+	DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE = 2,
 };
 
 /**
@@ -629,6 +1197,87 @@ struct drm_asahi_sync {
  * should not wait on any previous work.
  */
 #define DRM_ASAHI_BARRIER_NONE (0xFFFFu)
+
+/**
+ * struct drm_asahi_compute_program - Storage of one linked compute dispatch.
+ *
+ * SET_COMPUTE_RESOURCES replaces the list for subsequent compute commands.
+ * Include each distinct dispatch profile in the command stream. The kernel
+ * combines their requirements before publishing work. All sizes are bytes.
+ */
+struct drm_asahi_compute_program {
+	/** @primary_bytes: Per-thread primary storage. */
+	__u32 primary_bytes;
+	/** @secondary_bytes: Per-thread secondary storage. */
+	__u32 secondary_bytes;
+	/** @linked_bytes: Additional primary storage after linking. */
+	__u32 linked_bytes;
+	/** @minimum_primary_bytes: Minimum primary storage across variants. */
+	__u32 minimum_primary_bytes;
+	/** @threadgroup_bytes: Storage shared by a workgroup. */
+	__u32 threadgroup_bytes;
+	/** @threads: Number of invocations in a workgroup. */
+	__u32 threads;
+	/** @flags: Reserved; must be zero. */
+	__u32 flags;
+};
+
+/**
+ * struct drm_asahi_render_program - Storage of one linked render program.
+ *
+ * SET_RENDER_RESOURCES replaces the list for subsequent renders in this submit.
+ * Include every vertex and fragment program, including background and end-of-tile
+ * programs. Sizes describe the final linked program, in bytes. Each entry is
+ * evaluated separately before taking the maximum demand across the pass.
+ */
+struct drm_asahi_render_program {
+	/** @stage: 0 for vertex, 1 for fragment (including background/end-of-tile). */
+	__u32 stage;
+	/** @primary_bytes: Primary per-thread storage after linking. */
+	__u32 primary_bytes;
+	/** @secondary_bytes: Secondary per-thread storage after linking. */
+	__u32 secondary_bytes;
+	/** @linked_bytes: Additional primary storage from linked programs. */
+	__u32 linked_bytes;
+	/** @minimum_primary_bytes: Minimum primary storage across linked variants. */
+	__u32 minimum_primary_bytes;
+	/** @auxiliary_count: Fragment auxiliary entries; zero for vertex programs. */
+	__u32 auxiliary_count;
+	/** @threadgroup_bytes: Fragment threadgroup storage; zero for vertex. */
+	__u32 threadgroup_bytes;
+	/** @imageblock_bytes: Fragment imageblock storage; zero for vertex. */
+	__u32 imageblock_bytes;
+	/** @multisample_bytes: Fragment multisample storage; zero for vertex. */
+	__u32 multisample_bytes;
+	/** @flags: MBZ. */
+	__u32 flags;
+};
+/** Version 2 linked render storage. Version 1 remains exactly 40 bytes. */
+#define DRM_ASAHI_RENDER_PROGRAM_SCS (1U << 0)
+#define DRM_ASAHI_RENDER_PROGRAM_MESH (1U << 1)
+#define DRM_ASAHI_RENDER_PROGRAM_OBJECT (1U << 2)
+/* With OBJECT: the object program is an API task stage. The kernel binds the
+ * TA mesh rendering buffer (the backing of the object payload address) to
+ * such kicks only. Requires DRM_ASAHI_FEATURE_TASK_MESH_STORAGE. */
+#define DRM_ASAHI_RENDER_PROGRAM_TASK (1U << 3)
+struct drm_asahi_render_program_v2 {
+	struct drm_asahi_render_program legacy;
+	/** @threads: Mesh/object workgroup invocation count; zero otherwise. */
+	__u32 threads;
+	/** @usage_flags: DRM_ASAHI_RENDER_PROGRAM_* bits. */
+	__u32 usage_flags;
+	/** @scs_layout: Packed depth/levels/cliques/user/driver SCS layout. */
+	__u64 scs_layout;
+	/** @auxiliary_allocation: Stage native auxiliary allocation word. */
+	__u32 auxiliary_allocation;
+	__u32 reserved;
+	__u64 intersection_pool;
+	__u64 intersection_pool_bytes;
+	__u32 intersection_first;
+	__u32 intersection_count;
+	__u64 intersection_default_program;
+	__u64 intersection_default_control;
+};
 
 /**
  * struct drm_asahi_cmd_header - Top level command structure
@@ -790,6 +1439,13 @@ enum drm_asahi_render_flags {
 	DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING = (1U << 2),
 
 	/**
+	 * @DRM_ASAHI_RENDER_RSRC_SPEC_HI: The appended resource-specifier high
+	 * dwords are present. This flag lets old kernels report an unsupported
+	 * render payload instead of silently truncating 64-bit G17 values.
+	 */
+	DRM_ASAHI_RENDER_RSRC_SPEC_HI = (1U << 4),
+
+	/**
 	 * @DRM_ASAHI_RENDER_DBIAS_IS_INT: Use integer depth bias formula.
 	 *
 	 * Graphics specifications contain two alternate formulas for depth
@@ -802,6 +1458,97 @@ enum drm_asahi_render_flags {
 	 * so we match that here for efficiency.
 	 */
 	DRM_ASAHI_RENDER_DBIAS_IS_INT = (1U << 18),
+
+	/**
+	 * @DRM_ASAHI_RENDER_FEW_PRIMITIVES: The render pass is known to rasterize
+	 * at most four primitives in total.
+	 *
+	 * The count includes every primitive the pass generates: topology-derived
+	 * primitive counts of all draws multiplied by their instance counts, plus
+	 * internal work (clears, visibility, scissor/state generated work). Passes
+	 * with indirect draws, mesh work or any work whose primitive count is not
+	 * known at record time must not set this flag. The flag sets bit 0 of the
+	 * auxiliary framebuffer control word for the fragment stage; the hardware
+	 * effect is an optimization for small known passes and its omission is
+	 * always safe. Requires DRM_ASAHI_FEATURE_FEW_PRIMITIVES.
+	 */
+	DRM_ASAHI_RENDER_FEW_PRIMITIVES = (1U << 19),
+
+	/**
+	 * @DRM_ASAHI_RENDER_FRAGMENT_BARRIERS: Only the fragment stage waits for
+	 * this command's barriers.
+	 *
+	 * The render dependencies resolved from @vdm_barrier and @prior_vdm are
+	 * attached to the fragment half of the render instead of its vertex
+	 * (tiling) half, so vertex processing may start while the renders this
+	 * command depends on are still executing their fragment work. The
+	 * fragment half still waits for its own vertex half and for the previous
+	 * fragment work of its physical queue; the compute dependencies from
+	 * @cdm_barrier and @prior_cdm keep ordering the vertex half. Set this
+	 * only when every render dependency into the command is consumed by
+	 * fragment-stage or attachment accesses alone: nothing the vertex stage
+	 * reads (vertex/index/indirect buffers, vertex, tessellation or geometry
+	 * shader resources, transform feedback, conditional-rendering predicates)
+	 * may depend on it. Requires DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS.
+	 */
+	DRM_ASAHI_RENDER_FRAGMENT_BARRIERS = (1U << 20),
+
+
+	/**
+	 * @DRM_ASAHI_RENDER_SHADER_WRITES: A graphics program in this command
+	 * writes external memory, including buffer/image stores or atomic RMW.
+	 * Ordinary raster outputs and compiler-private transport do not count.
+	 * Requires DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES. Omission retains the
+	 * existing encoding, allowing older userspace to submit unchanged.
+	 */
+	DRM_ASAHI_RENDER_SHADER_WRITES = (1U << 21),
+
+	/**
+	 * @DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS: The command is a struct
+	 * drm_asahi_cmd_render_with_stage_prior. Its tiling half waits only on
+	 * the compute prefix named by ta_cdm_barrier and ta_prior_cdm, which must
+	 * not exceed the command's own compute prefix; its fragment half waits on
+	 * the whole one. Requires DRM_ASAHI_FEATURE_COMPUTE_STAGE_BARRIERS.
+	 */
+	DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS = (1U << 22),
+
+	/**
+	 * @DRM_ASAHI_RENDER_STAGE_PREFIXES: The command is a struct
+	 * drm_asahi_cmd_render_with_stage_prefixes. Its tiling half waits only on
+	 * the render and compute prefixes of the tail, each no later than the
+	 * command's own prefix of that subqueue; its fragment half waits on the
+	 * whole ones. Earlier renders in the tiling prefix are waited on to
+	 * completion. Not combined with DRM_ASAHI_RENDER_FRAGMENT_BARRIERS or
+	 * DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS. Requires
+	 * DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES.
+	 */
+	DRM_ASAHI_RENDER_STAGE_PREFIXES = (1U << 23),
+
+	/**
+	 * @DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS: The render area covers the full
+	 * extent of every attachment, so the render's tile stores write no pixel
+	 * outside it. The kernel need not order such a render against another
+	 * one that writes the same attachments without a dependency between
+	 * them: any overlap is the application's own race. Requires
+	 * DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS.
+	 */
+	DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS = (1U << 24),
+
+	/**
+	 * @DRM_ASAHI_RENDER_G18_RESOURCES: G18 only, requires
+	 * DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH. The payload is a
+	 * drm_asahi_cmd_render_g18: the complete render command, including the
+	 * prior and ray-query space, followed by drm_asahi_g18_render_resources.
+	 */
+	DRM_ASAHI_RENDER_G18_RESOURCES = (1U << 25),
+
+	/**
+	 * @DRM_ASAHI_RENDER_MESH_OUTPUT: The render contains mesh shading. The
+	 * kernel may size the render's tiler heap for mesh output ahead of it.
+	 * A hint only: a render without the flag is still correct to submit.
+	 * Requires DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT.
+	 */
+	DRM_ASAHI_RENDER_MESH_OUTPUT = (1U << 26),
 };
 
 /**
@@ -1107,7 +1854,134 @@ struct drm_asahi_cmd_render {
 
 	/** @ts_frag: Timestamps for the fragment portion of the render */
 	struct drm_asahi_timestamps ts_frag;
+
+	/** @bg_eot_rsrc_spec_hi: High dword of @eot.rsrc_spec */
+	__u32 bg_eot_rsrc_spec_hi;
+
+	/** @bg_eot_partial_rsrc_spec_hi: High dword of @partial_eot.rsrc_spec */
+	__u32 bg_eot_partial_rsrc_spec_hi;
+
+	/** @bg_rsrc_spec_hi: High dword of @bg.rsrc_spec */
+	__u32 bg_rsrc_spec_hi;
+
+	/** @bg_partial_rsrc_spec_hi: High dword of @partial_bg.rsrc_spec */
+	__u32 bg_partial_rsrc_spec_hi;
+
+	/**
+	 * @ts_frag_end_copies: Timestamp copies used by the M3 (J613) runtime.
+	 * Must be zero for G17P.
+	 */
+	struct drm_asahi_timestamp ts_frag_end_copies[8];
 };
+
+/* Feature-gated extensions preserve the legacy packet sizes used by other
+ * clients. Ordinals are 1-based per logical queue and hardware command type,
+ * counting every submitted hardware command including maintenance commands.
+ * Zero means absent. Nonzero values must not exceed that engine's sequence
+ * at the beginning of this ioctl; they merge with the header's relative
+ * barrier prefix. NONE in the header does not disable these dependencies.
+ */
+struct drm_asahi_cmd_render_with_prior {
+	struct drm_asahi_cmd_render legacy;
+	__u64 prior_vdm;
+	__u64 prior_cdm;
+};
+
+/* DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS: the tiling half's compute prefix,
+ * a command index like drm_asahi_cmd_header::cdm_barrier and an exact prior
+ * ordinal like prior_cdm. Its tail takes the place of the ray-query stage
+ * state of struct drm_asahi_cmd_render_with_ray_query, so a command carries
+ * one of the two. */
+struct drm_asahi_cmd_render_with_stage_prior {
+	struct drm_asahi_cmd_render_with_prior legacy;
+	__u16 ta_cdm_barrier;
+	__u16 reserved0;
+	__u32 reserved1;
+	__u64 ta_prior_cdm;
+};
+
+/* DRM_ASAHI_RENDER_STAGE_PREFIXES: the tiling half's render and compute
+ * prefixes, each a command index like the header barriers plus an exact prior
+ * ordinal. The reserved fields are zero. */
+struct drm_asahi_cmd_render_with_stage_prefixes {
+	struct drm_asahi_cmd_render_with_prior legacy;
+	__u16 ta_cdm_barrier;
+	__u16 reserved0;
+	__u32 reserved1;
+	__u64 ta_prior_cdm;
+	__u16 ta_vdm_barrier;
+	__u16 reserved2;
+	__u32 reserved3;
+	__u64 ta_prior_vdm;
+};
+
+struct drm_asahi_render_ray_query_stage {
+	__u64 scs_layout;
+	__u32 intersection_aux;
+	__u32 intersection_pad;
+	__u64 intersection_pool;
+	__u64 intersection_pool_bytes;
+	__u32 intersection_first;
+	__u32 intersection_count;
+	__u64 intersection_default;
+	__u64 intersection_default_control;
+};
+
+struct drm_asahi_cmd_render_with_ray_query {
+	struct drm_asahi_cmd_render_with_prior legacy;
+	struct drm_asahi_render_ray_query_stage ray_query[2];
+};
+
+/* The tiling half's render and compute prefixes of a staged render
+ * (DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2), each a command index like the
+ * header barriers plus an exact prior ordinal. The reserved fields are zero. */
+struct drm_asahi_render_stage_prefixes {
+	__u16 ta_cdm_barrier;
+	__u16 reserved0;
+	__u32 reserved1;
+	__u64 ta_prior_cdm;
+	__u16 ta_vdm_barrier;
+	__u16 reserved2;
+	__u32 reserved3;
+	__u64 ta_prior_vdm;
+};
+
+/* A render with DRM_ASAHI_RENDER_STAGE_PREFIXES under
+ * DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2: 480 bytes. */
+struct drm_asahi_cmd_render_staged {
+	struct drm_asahi_cmd_render_with_ray_query render;
+	struct drm_asahi_render_stage_prefixes stage_prefixes;
+};
+
+/* G18 per-render program demand, maximized over every draw of the render:
+ * 16-bit registers, the static thread-private (TPS) frame in bytes as
+ * programmed in SPECTPR (a multiple of 16), and IPR/staging halfwords. Tile
+ * programs are background, end-of-tile, partial background and partial
+ * end-of-tile; a zero register count marks an absent program, and tile
+ * programs never carry scratch. flags must be 3 (vertex and fragment
+ * present); reserved must be zero. Tile storage comes from the command. */
+struct drm_asahi_g18_render_resources {
+	__u32 version;
+	__u32 flags;
+	__u32 vertex_registers_16;
+	__u32 vertex_scratch_bytes;
+	__u32 vertex_staging_16;
+	__u32 fragment_registers_16;
+	__u32 fragment_scratch_bytes;
+	__u32 fragment_staging_16;
+	__u32 tile_registers_16[4];
+	__u32 tile_staging_16[4];
+	__u32 reserved[4];
+};
+
+/* DRM_ASAHI_RENDER_G18_RESOURCES payload: the complete render command
+ * (448 bytes: drm_asahi_cmd_render, prior_vdm/prior_cdm and the ray-query
+ * stages, all zero when absent) followed by the suffix at offset 448. */
+struct drm_asahi_cmd_render_g18 {
+	struct drm_asahi_cmd_render_with_ray_query legacy;
+	struct drm_asahi_g18_render_resources resources;
+};
+
 
 /**
  * struct drm_asahi_cmd_compute - Command to submit compute
@@ -1117,7 +1991,12 @@ struct drm_asahi_cmd_render {
  * single compute command, although timestamps are at command granularity.
  */
 struct drm_asahi_cmd_compute {
-	/** @flags: MBZ */
+	/**
+	 * @flags: Combination of drm_asahi_compute_flags.
+	 *
+	 * The G17P add3 proof flag is a bring-up-only contract. It treats exactly
+	 * three compute attachments as input A, input B, and output respectively.
+	 */
 	__u32 flags;
 
 	/** @sampler_count: Number of samplers in the sampler heap. */
@@ -1144,6 +2023,146 @@ struct drm_asahi_cmd_compute {
 
 	/** @ts: Timestamps for the compute command */
 	struct drm_asahi_timestamps ts;
+
+	/**
+	 * @ts_end_copies: Timestamp copies used by the M3 (J613) runtime.
+	 * Must be zero for G17P.
+	 */
+	struct drm_asahi_timestamp ts_end_copies[8];
+};
+
+/* G18 per-dispatch metadata. Counts are compiler halfwords or bytes as named;
+ * the kernel converts them to native units. Both versions are exactly 64 bytes.
+ * Version 1 scales local_bytes + variable_shared_bytes by four for legacy
+ * shaders using byte offsets in element-index fields. Version 2 uses actual
+ * byte footprints for shaders with correctly lowered shared element indices.
+ * Flags: bit0 main staging known, bit1 constant program present, bit2 constant
+ * staging known, bit3 local geometry unknown (local_size must then be zero).
+ * All other flag bits and reserved must be zero. */
+struct drm_asahi_g18_compute_resources {
+	__u32 version;
+	__u32 flags;
+	__u32 registers_16;
+	__u32 scratch_bytes;
+	__u32 spectpr_scratch_bytes;
+	__u32 staging_16;
+	__u32 constant_registers_16;
+	__u32 constant_scratch_bytes;
+	__u32 constant_staging_16;
+	__u32 local_bytes;
+	__u32 imageblock_stride;
+	__u32 variable_shared_bytes;
+	__u32 local_size[3];
+	__u32 reserved;
+};
+
+struct drm_asahi_cmd_compute_with_prior {
+	struct drm_asahi_cmd_compute legacy;
+	/* Canonical kernel compute payload already has scs_layout at byte64.
+	 * Mesa's legacy compute packet ends before it. Keep this zero until the
+	 * shader-context scratch contract is implemented here. */
+	__u64 scs_layout;
+	__u64 prior_vdm;
+	__u64 prior_cdm;
+	/* Native M5 compute allocation word, independent of scs_layout.
+	 * Zero preserves the legacy path. Older kernels reject a nonzero tail. */
+	__u32 cdm_auxiliary_allocation;
+	__u32 reserved;
+	/** @intersection_pool: M5 intersection-table pool, 16 KiB aligned. */
+	__u64 intersection_pool;
+	/** @intersection_pool_bytes: Mapped size, a multiple of 16 KiB. */
+	__u64 intersection_pool_bytes;
+	/** @intersection_first: First 128-byte driver table block. */
+	__u32 intersection_first;
+	/** @intersection_count: Number of driver table blocks (1..262143). */
+	__u32 intersection_count;
+	/**
+	 * @intersection_default_program: Native default program descriptor.
+	 * Low 48 bits are the 64-byte aligned program address; upper 16 bits
+	 * contain the low resource-specification bits.
+	 */
+	__u64 intersection_default_program;
+	/**
+	 * @intersection_default_control: Native default program control word.
+	 * Bits 13:0 and 46:32 are defined by the M5 program descriptor. All
+	 * other bits must be zero. A nonzero default program requires bit 40.
+	 * An all-zero intersection extension preserves the ordinary compute path.
+	 */
+	__u64 intersection_default_control;
+};
+
+/* DRM_ASAHI_COMPUTE_G18_RESOURCES payload: the complete compute command
+ * (200 bytes: drm_asahi_cmd_compute, scs_layout, prior_vdm/prior_cdm,
+ * cdm_auxiliary_allocation and the intersection fields, all zero on G18)
+ * followed by the suffix at offset 200. */
+struct drm_asahi_cmd_compute_g18 {
+	struct drm_asahi_cmd_compute_with_prior base;
+	struct drm_asahi_g18_compute_resources resources;
+};
+
+/**
+ * enum drm_asahi_compute_flags - Compute command flags
+ */
+enum drm_asahi_compute_flags {
+	/**
+	 * @DRM_ASAHI_COMPUTE_G17P_ADD3_PROOF: Populate the retained G17P
+	 * three-buffer table from this command's three compute attachments.
+	 */
+	DRM_ASAHI_COMPUTE_G17P_ADD3_PROOF = (1L << 0),
+
+	/**
+	 * @DRM_ASAHI_COMPUTE_AS_BUILD: Acceleration-structure build work,
+	 * including compute-based transfers. Requires BOUNDED_AS_BUILD.
+	 * This is an execution hint, not proof of progress or permission to
+	 * access additional memory. The kernel validates the command normally
+	 * and caps its execution allowance at ten seconds (four extra 2s polls).
+	 * Other commands in the same submission receive the same allowance so
+	 * ordered helpers cannot time out while waiting for the build.
+	 */
+	DRM_ASAHI_COMPUTE_AS_BUILD = (1L << 2),
+
+	/*
+	 * Bits 16 and up are accepted only by the M5 (G17G/G17S) runtime.
+	 */
+
+	/**
+	 * @DRM_ASAHI_COMPUTE_USES_MATRIX: The command's dispatches use native
+	 * matrix instructions. Requires DRM_ASAHI_FEATURE_COMPUTE_MATRIX.
+	 */
+	DRM_ASAHI_COMPUTE_USES_MATRIX = (1L << 16),
+
+	/**
+	 * @DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS: The command neither copies nor
+	 * resets queries, so it cannot observe timestamps the kernel publishes
+	 * for earlier commands and need not wait for that publication. Requires
+	 * DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS.
+	 */
+	DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS = (1L << 17),
+
+	/**
+	 * @DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE: G18G only. The command's
+	 * dispatch binds texture or image state (a texture table, a sampled
+	 * texture, a storage image). The kernel selects the compute mode the
+	 * native driver uses for such commands (desc+0x62a, register 0x1a458
+	 * 0x14c08a60 instead of 0x10c08860). Other kernels refuse the bit.
+	 */
+	DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE = (1L << 18),
+
+	/**
+	 * @DRM_ASAHI_COMPUTE_G18_RESOURCES: G18 only. The payload is a
+	 * drm_asahi_cmd_compute_g18: the complete compute command followed by
+	 * the versioned drm_asahi_g18_compute_resources suffix.
+	 */
+	DRM_ASAHI_COMPUTE_G18_RESOURCES = (1L << 19),
+
+	/**
+	 * @DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION: M5: the command's control
+	 * stream ends with a strong, memory-scoped cache flush, so its writes
+	 * are visible once it completes. A compute command of another queue may
+	 * then wait for it in firmware rather than on the host. Requires
+	 * DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION.
+	 */
+	DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION = (1L << 20),
 };
 
 /**
@@ -1185,6 +2204,9 @@ enum {
 	DRM_IOCTL_ASAHI_QUEUE_CREATE     = DRM_IOCTL_ASAHI(WR, QUEUE_CREATE, queue_create),
 	DRM_IOCTL_ASAHI_QUEUE_DESTROY    = DRM_IOCTL_ASAHI(W, QUEUE_DESTROY, queue_destroy),
 	DRM_IOCTL_ASAHI_SUBMIT           = DRM_IOCTL_ASAHI(W, SUBMIT, submit),
+	DRM_IOCTL_ASAHI_GEM_MADVISE      = DRM_IOCTL_ASAHI(WR, GEM_MADVISE, gem_madvise),
+	DRM_IOCTL_ASAHI_GEM_USERPTR      = DRM_IOCTL_ASAHI(WR, GEM_USERPTR, gem_userptr),
+	DRM_IOCTL_ASAHI_GEM_RESIDENCY    = DRM_IOCTL_ASAHI(W, GEM_RESIDENCY, gem_residency),
 };
 
 #if defined(__cplusplus)

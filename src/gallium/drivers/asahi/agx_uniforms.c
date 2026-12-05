@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: MIT
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include "pipe/p_state.h"
+#include "util/format/u_format.h"
 #include "util/half_float.h"
 #include "util/macros.h"
 #include "agx_device.h"
@@ -15,7 +17,7 @@ agx_const_buffer_ptr(struct agx_batch *batch, struct pipe_constant_buffer *cb)
 {
    if (cb->buffer) {
       struct agx_resource *rsrc = agx_resource(cb->buffer);
-      agx_batch_reads(batch, rsrc);
+      agx_batch_reads_range(batch, rsrc, cb->buffer_offset, cb->buffer_size);
       return agx_map_gpu(rsrc) + cb->buffer_offset;
    } else {
       return 0;
@@ -57,7 +59,8 @@ agx_upload_vbos(struct agx_batch *batch)
 }
 
 void
-agx_upload_uniforms(struct agx_batch *batch)
+agx_upload_uniforms(struct agx_batch *batch,
+                    struct agx_compiled_shader *hw_vs)
 {
    struct agx_context *ctx = batch->ctx;
 
@@ -76,6 +79,34 @@ agx_upload_uniforms(struct agx_batch *batch)
          ? ctx->rast->base.sprite_coord_enable
          : 0;
 
+   struct agx_device *dev = agx_device(ctx->base.screen);
+   if (hw_vs && (agx_native_graphics(dev) || agx_chip_g17_m5(dev->chip))) {
+      /* Keep the old immutable upload for unchanged vertex inputs, including
+       * fragment-only root updates. The unconditional native VS update used
+       * to cover root inputs not represented by VS dirty bits. Compare the
+       * ranges actually consumed by the hardware VS so query/statistic and
+       * indirect table pointer changes cannot leave it reading stale data.
+       * Use cached CPU memory: GPU pool mappings are write-combined. */
+      if (!(ctx->dirty & AGX_DIRTY_VS) && batch->vs_root_valid) {
+         for (unsigned i = 0; i < hw_vs->push_range_count; ++i) {
+            const struct agx_push_range *push = &hw_vs->push[i];
+            if (push->table != AGX_SYSVAL_TABLE_ROOT)
+               continue;
+
+            assert((size_t)push->offset + push->length * 2 <=
+                   sizeof(batch->uniforms));
+            if (memcmp((const uint8_t *)&batch->vs_root + push->offset,
+                       (const uint8_t *)&batch->uniforms + push->offset,
+                       push->length * 2) != 0) {
+               ctx->dirty |= AGX_DIRTY_VS;
+               break;
+            }
+         }
+      }
+      batch->vs_root = batch->uniforms;
+      batch->vs_root_valid = true;
+   }
+
    memcpy(root_ptr.cpu, &batch->uniforms, sizeof(batch->uniforms));
 }
 
@@ -87,17 +118,75 @@ agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
    struct agx_stage_uniforms *unif = &batch->stage_uniforms[stage];
    struct agx_device *dev = agx_device(ctx->base.screen);
 
-   u_foreach_bit(s, st->valid_samplers) {
-      unif->lod_bias[s] = st->samplers[s]->lod_bias_as_fp16;
+   const bool custom_border = agx_native_graphics(dev) ||
+                              dev->chip == AGX_CHIP_G18G || agx_chip_g17_m5(dev->chip);
+   if (custom_border) {
+      for (unsigned s = 0; s < PIPE_MAX_SAMPLERS; ++s) {
+         unif->custom_border_sampler_handle[s] = -1;
+         memset(unif->custom_border[s], 0, sizeof(unif->custom_border[s]));
+         if (dev->chip == AGX_CHIP_G18G)
+            unif->custom_border_compare[s] = 0;
+      }
    }
 
-   /* If we use bindless samplers, insert sampler into the heap */
+   u_foreach_bit(s, st->valid_samplers) {
+      unif->lod_bias[s] = st->samplers[s]->lod_bias_as_fp16;
+
+      if (custom_border && st->samplers[s]->uses_custom_border) {
+         uint16_t handle;
+         if (!agx_gallium_g17p_custom_border_handle(dev->chip, s, &handle))
+            UNREACHABLE("G17P custom-border sampler index outside table");
+
+         unif->custom_border_sampler_handle[s] = handle;
+         memcpy(unif->custom_border[s], st->samplers[s]->custom_border,
+                sizeof(unif->custom_border[s]));
+
+         if (agx_shadow_gather_custom_border(dev->chip)) {
+            const struct pipe_sampler_state *sampler = &st->samplers[s]->base;
+            const struct util_format_description *desc =
+               util_format_description(sampler->border_color_format);
+            unif->custom_border_compare_func[s] = sampler->compare_func;
+            if (util_format_has_depth(desc) &&
+                desc->channel[0].type != UTIL_FORMAT_TYPE_FLOAT)
+               unif->custom_border_compare_func[s] |= AGX_BORDER_COMPARE_CLAMP_REF;
+         }
+
+         if (dev->chip == AGX_CHIP_G18G) {
+            const struct pipe_sampler_state *state = &st->samplers[s]->base;
+            const bool fixed_depth =
+               util_format_is_depth_or_stencil(state->border_color_format) &&
+               state->border_color_format != PIPE_FORMAT_Z32_FLOAT &&
+               state->border_color_format != PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+            unif->custom_border_compare[s] = state->compare_func |
+                                            (fixed_depth ? 8 : 0);
+         }
+      }
+   }
+
+   /* Materialize indirect sampler handles. AGX2 uses its global heap; G17P
+    * and G17G index the native per-stage table uploaded with the graphics
+    * program (G17G's sixteenth API sampler, handle 16, is past the
+    * immediate field and read the heap handle's empty entry instead:
+    * GLES3 texture.units.all_units). */
    if (st->shader && st->shader->uses_bindless_samplers) {
       u_foreach_bit(s, st->valid_samplers) {
-         unif->sampler_handle[s] =
-            28 +
-            agx_sampler_heap_add(dev, &batch->sampler_heap,
-                                 &st->samplers[s]->desc_without_custom_border);
+         if (agx_native_graphics(dev) || dev->chip == AGX_CHIP_G18G || agx_chip_g17_m5(dev->chip)) {
+            /* The G17P graphics Ioto program publishes the per-stage HAL200
+             * table directly. Indirect operands therefore name the same
+             * i+1 entries as immediate operands; the old 28+index handle
+             * belongs to AGX2's separate 8-byte global heap. */
+            uint16_t native_handle;
+            if (!agx_gallium_g17p_sampler_handle(dev->chip, s,
+                                                  &native_handle))
+               UNREACHABLE("G17P sampler index outside the native table");
+            unif->sampler_handle[s] = native_handle;
+         } else {
+            unif->sampler_handle[s] =
+               28 +
+               agx_sampler_heap_add(
+                  dev, &batch->sampler_heap,
+                  &st->samplers[s]->desc_without_custom_border);
+         }
       }
    }
 }
@@ -138,7 +227,8 @@ agx_set_ssbo_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
                                    sb->buffer_size);
             batch->incoherent_writes = true;
          } else {
-            agx_batch_reads(batch, rsrc);
+            agx_batch_reads_range(batch, rsrc, sb->buffer_offset,
+                                  sb->buffer_size);
          }
 
          unif->ssbo_base[cb] = agx_map_gpu(rsrc) + sb->buffer_offset;

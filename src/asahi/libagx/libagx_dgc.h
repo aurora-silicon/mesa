@@ -7,6 +7,9 @@
 
 #include "compiler/libcl/libcl.h"
 #include "compiler/shader_enums.h"
+#include "lib/agx_chip.h"
+#include "lib/agx_vdm_barrier_core.h"
+#include "lib/agx_vdm_index_list_core.h"
 #include "agx_pack.h"
 
 #define agx_push(ptr, T, cfg)                                                  \
@@ -15,7 +18,8 @@
       agx_pack(ptr, T, cfg)
 
 #define agx_push_packed(ptr, src, T)                                           \
-   static_assert(sizeof(src) == AGX_##T##_LENGTH);                             \
+   static_assert(sizeof(src) == AGX_##T##_LENGTH,                             \
+                 "packed AGX command size must match the hardware ABI");     \
    memcpy(ptr, &src, sizeof(src));                                             \
    ptr = (GLOBAL void *)(((uintptr_t)ptr) + sizeof(src));
 
@@ -23,9 +27,12 @@ static inline enum agx_index_size
 agx_translate_index_size(uint8_t size_B)
 {
    /* Index sizes are encoded logarithmically */
-   static_assert(__builtin_ctz(1) == AGX_INDEX_SIZE_U8);
-   static_assert(__builtin_ctz(2) == AGX_INDEX_SIZE_U16);
-   static_assert(__builtin_ctz(4) == AGX_INDEX_SIZE_U32);
+   static_assert(__builtin_ctz(1) == AGX_INDEX_SIZE_U8,
+                 "8-bit index size encoding must match the hardware ABI");
+   static_assert(__builtin_ctz(2) == AGX_INDEX_SIZE_U16,
+                 "16-bit index size encoding must match the hardware ABI");
+   static_assert(__builtin_ctz(4) == AGX_INDEX_SIZE_U32,
+                 "32-bit index size encoding must match the hardware ABI");
 
    assert((size_B == 1) || (size_B == 2) || (size_B == 4));
    return __builtin_ctz(size_B);
@@ -57,6 +64,19 @@ static inline unsigned
 agx_workgroup_threads(struct agx_workgroup wg)
 {
    return wg.x * wg.y * wg.z;
+}
+
+/* VK_EXT_transform_feedback converts the byte counter written by streamout
+ * into a non-indexed indirect draw count.  Keep the arithmetic shared by the
+ * GPU helper and host oracle, including the saturating subtraction required
+ * when counterOffset is larger than the captured byte count. */
+static inline uint32_t
+agx_xfb_vertex_count(uint32_t byte_count, uint32_t counter_offset,
+                     uint32_t vertex_stride)
+{
+   return vertex_stride && byte_count > counter_offset
+             ? (byte_count - counter_offset) / vertex_stride
+             : 0;
 }
 
 struct agx_grid {
@@ -187,6 +207,17 @@ agx_draw_index_range_B(struct agx_draw d)
    return range_B;
 }
 
+/* Bytes of the hardware index fetch window for `span_B` bytes of indices
+ * starting at `ib`. The window is whole dwords from the dword that holds the
+ * first index. The bound range is exact and may end inside a dword, so count
+ * to the dword holding its last byte. With a dword-aligned binding this is
+ * the old rounding of the range itself. */
+static inline uint64_t
+agx_index_fetch_window_B(uint64_t ib, uint64_t span_B)
+{
+   return (span_B + (ib & 3) + 3) & ~(uint64_t)3;
+}
+
 static inline unsigned
 agx_draw_index_range_el(struct agx_draw d)
 {
@@ -206,19 +237,80 @@ agx_draw_index_buffer(struct agx_draw d)
    return ib;
 }
 
+/* Apple's AGX3 indirect indexed record stores the available index-buffer
+ * range in dwords minus one.  Use a widened intermediate so a range near the
+ * u32 ceiling cannot wrap while rounding up. */
+static inline bool
+agx_draw_indirect_index_buffer_size_word(struct agx_draw d,
+                                         uint32_t *size_word)
+{
+   assert(d.indexed && agx_is_indirect(d.b));
+
+   const uint64_t dwords = agx_index_fetch_window_B(
+                              agx_draw_index_buffer(d),
+                              agx_draw_index_range_B(d)) >> 2;
+   if (dwords == 0 || dwords > (uint64_t)0xffffffffu)
+      return false;
+
+   *size_word = (uint32_t)(dwords - 1);
+   return true;
+}
+
+static inline uint32_t
+agx_primitive_restart_index(enum agx_index_size index_size)
+{
+   return BITFIELD_MASK(8 * agx_index_size_to_B(index_size));
+}
+
 static bool
 agx_direct_draw_overreads_indices(struct agx_draw d)
 {
-   uint32_t range_B = agx_indices_to_B(d.start + d.b.count[0], d.index_size);
+   uint64_t range_B = ((uint64_t)d.start + d.b.count[0]) << d.index_size;
    return range_B > d.index_buffer_range_B;
 }
 
-enum agx_chip {
-   AGX_CHIP_G13G,
-   AGX_CHIP_G13X,
-   AGX_CHIP_G14G,
-   AGX_CHIP_G14X,
-};
+static inline bool
+agx_vdm_draw_supported(enum agx_chip chip, struct agx_draw draw,
+                       enum agx_primitive topology)
+{
+   switch (chip) {
+   case AGX_CHIP_G13G:
+   case AGX_CHIP_G13X:
+   case AGX_CHIP_G14G:
+   case AGX_CHIP_G14X:
+   case AGX_CHIP_G15P:
+      return true;
+   default:
+      break;
+   }
+
+   if (!agx_vdm_index_list_direct_target_supported_inline(chip))
+      return false;
+
+   const uint64_t ib = draw.indexed ? agx_draw_index_buffer(draw) : 0;
+   if (agx_is_indirect(draw.b)) {
+      uint32_t size_word = 0;
+      if (draw.indexed &&
+          !agx_draw_indirect_index_buffer_size_word(draw, &size_word))
+         return false;
+
+      struct agx_vdm_index_list_indirect_words words;
+      return agx_vdm_index_list_indirect_pack_words(
+         chip, (uint8_t)topology, draw.indexed, draw.restart,
+         (uint8_t)draw.index_size, ib, draw.b.ptr,
+         draw.indexed ? agx_primitive_restart_index(draw.index_size) : 0,
+         size_word, &words);
+   }
+
+   struct agx_vdm_index_list_direct_words words;
+   return agx_vdm_index_list_direct_pack_words(
+      chip, (uint8_t)topology, draw.indexed, draw.restart,
+      (uint8_t)draw.index_size, ib, draw.b.count[0], draw.b.count[1],
+      draw.indexed ? draw.index_bias : draw.start,
+      draw.indexed ? (uint32_t)(agx_index_fetch_window_B(
+                               ib, agx_draw_index_range_B(draw)) >> 2)
+                         : 0, &words);
+}
 
 static inline GLOBAL uint32_t *
 agx_cdm_launch(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_grid grid,
@@ -269,11 +361,59 @@ agx_cdm_launch(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_grid grid,
    return out;
 }
 
+/* `restart_index` is the value an indexed draw's indices are compared with
+ * when draw.restart is set. Index List records that carry their own restart
+ * State Update write it there; older records take it from the separate
+ * VDM_STATE_RESTART_INDEX the caller emits. */
 static inline GLOBAL uint32_t *
 agx_vdm_draw(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_draw draw,
-             enum agx_primitive topology)
+             enum agx_primitive topology, uint32_t restart_index)
 {
    uint64_t ib = draw.indexed ? agx_draw_index_buffer(draw) : 0;
+
+   if (agx_vdm_index_list_direct_target_supported_inline(chip)) {
+      if (agx_is_indirect(draw.b)) {
+         uint32_t size_word = 0;
+         const bool size_valid =
+            !draw.indexed ||
+            agx_draw_indirect_index_buffer_size_word(draw, &size_word);
+         struct agx_vdm_index_list_indirect_words words;
+         const bool valid =
+            size_valid && agx_vdm_index_list_indirect_pack_words(
+                             chip, (uint8_t)topology, draw.indexed,
+                             draw.restart, (uint8_t)draw.index_size, ib,
+                             draw.b.ptr, draw.indexed ? restart_index : 0,
+                             size_word, &words);
+         assert(valid);
+         if (!valid)
+            return out;
+
+         for (unsigned i = 0; i < words.count; ++i)
+            *out++ = words.words[i];
+         return out;
+      } else {
+         struct agx_vdm_index_list_direct_words words;
+         const bool valid = agx_vdm_index_list_direct_pack_words(
+            chip, (uint8_t)topology, draw.indexed, draw.restart,
+            (uint8_t)draw.index_size, ib, draw.b.count[0], draw.b.count[1],
+            draw.indexed ? draw.index_bias : draw.start,
+            draw.indexed ? (uint32_t)(agx_index_fetch_window_B(
+                               ib, agx_draw_index_range_B(draw)) >> 2)
+                         : 0,
+            &words);
+         assert(valid);
+         if (!valid)
+            return out;
+
+         for (unsigned i = 0; i < words.count; ++i)
+            *out++ = words.words[i];
+         return out;
+      }
+   }
+
+   assert(agx_vdm_draw_supported(chip, draw, topology));
+   if (!agx_vdm_draw_supported(chip, draw, topology))
+      return out;
 
    agx_push(out, INDEX_LIST, cfg) {
       cfg.primitive = topology;
@@ -323,7 +463,118 @@ agx_vdm_draw(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_draw draw,
 
    if (draw.indexed) {
       agx_push(out, INDEX_LIST_BUFFER_SIZE, cfg) {
-         cfg.size = align(agx_draw_index_range_B(draw), 4);
+         cfg.size =
+            agx_index_fetch_window_B(ib, agx_draw_index_range_B(draw));
+      }
+   }
+
+   return out;
+}
+
+/* agx_vdm_draw for G18G's callers, which also accepts AGX_CHIP_G18G (packed
+ * as G17G's records). `unk2` is the HAL300 Index List word the pipeline
+ * selects (agx_vdm_index_list_hal300_unk2); other generations ignore it. */
+static inline GLOBAL uint32_t *
+agx_vdm_draw_unk2(GLOBAL uint32_t *out, enum agx_chip chip,
+                  struct agx_draw draw, enum agx_primitive topology,
+                  uint32_t restart_index, uint32_t unk2)
+{
+   uint64_t ib = draw.indexed ? agx_draw_index_buffer(draw) : 0;
+
+   if (agx_vdm_index_list_indexed_or_indirect_supported_inline(chip)) {
+      if (agx_is_indirect(draw.b)) {
+         uint32_t size_word = 0;
+         const bool size_valid =
+            !draw.indexed ||
+            agx_draw_indirect_index_buffer_size_word(draw, &size_word);
+         struct agx_vdm_index_list_indirect_words words;
+         const bool valid =
+            size_valid && agx_vdm_index_list_indirect_pack_words_unk2(
+                             chip, (uint8_t)topology, draw.indexed,
+                             draw.restart, (uint8_t)draw.index_size, ib,
+                             draw.b.ptr, draw.indexed ? restart_index : 0,
+                             size_word, unk2, &words);
+         assert(valid);
+         if (!valid)
+            return out;
+
+         for (unsigned i = 0; i < words.count; ++i)
+            *out++ = words.words[i];
+         return out;
+      } else {
+         struct agx_vdm_index_list_direct_words words;
+         const bool valid = agx_vdm_index_list_direct_pack_words_unk2(
+            chip, (uint8_t)topology, draw.indexed, draw.restart,
+            (uint8_t)draw.index_size, ib, draw.b.count[0], draw.b.count[1],
+            draw.indexed ? draw.index_bias : draw.start,
+            draw.indexed ? (uint32_t)(agx_index_fetch_window_B(
+                               ib, agx_draw_index_range_B(draw)) >> 2)
+                         : 0,
+            unk2, &words);
+         assert(valid);
+         if (!valid)
+            return out;
+
+         for (unsigned i = 0; i < words.count; ++i)
+            *out++ = words.words[i];
+         return out;
+      }
+   }
+
+   assert(agx_vdm_draw_supported(chip, draw, topology));
+   if (!agx_vdm_draw_supported(chip, draw, topology))
+      return out;
+
+   agx_push(out, INDEX_LIST, cfg) {
+      cfg.primitive = topology;
+
+      if (agx_is_indirect(draw.b)) {
+         cfg.indirect_buffer_present = true;
+      } else {
+         cfg.instance_count_present = true;
+         cfg.index_count_present = true;
+         cfg.start_present = true;
+      }
+
+      if (draw.indexed) {
+         cfg.restart_enable = draw.restart;
+         cfg.index_buffer_hi = ib >> 32;
+         cfg.index_size = draw.index_size;
+
+         cfg.index_buffer_present = true;
+         cfg.index_buffer_size_present = true;
+      }
+   }
+
+   if (draw.indexed) {
+      agx_push(out, INDEX_LIST_BUFFER_LO, cfg) {
+         cfg.buffer_lo = ib;
+      }
+   }
+
+   if (agx_is_indirect(draw.b)) {
+      agx_push(out, INDEX_LIST_INDIRECT_BUFFER, cfg) {
+         cfg.address_hi = draw.b.ptr >> 32;
+         cfg.address_lo = draw.b.ptr & BITFIELD_MASK(32);
+      }
+   } else {
+      agx_push(out, INDEX_LIST_COUNT, cfg) {
+         cfg.count = draw.b.count[0];
+      }
+
+      agx_push(out, INDEX_LIST_INSTANCES, cfg) {
+         cfg.count = draw.b.count[1];
+      }
+
+      agx_push(out, INDEX_LIST_START, cfg) {
+         cfg.start = draw.indexed ? draw.index_bias : draw.start;
+      }
+   }
+
+   if (draw.indexed) {
+      agx_push(out, INDEX_LIST_BUFFER_SIZE, cfg) {
+         cfg.size =
+            agx_index_fetch_window_B(ib, agx_draw_index_range_B(draw));
       }
    }
 
@@ -333,6 +584,60 @@ agx_vdm_draw(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_draw draw,
 static inline uint32_t
 agx_vdm_draw_size(enum agx_chip chip, struct agx_draw draw)
 {
+   if (agx_vdm_index_list_direct_target_supported_inline(chip)) {
+      const uint64_t ib = draw.indexed ? agx_draw_index_buffer(draw) : 0;
+      if (agx_is_indirect(draw.b)) {
+         uint32_t size_word = 0;
+         if (draw.indexed &&
+             !agx_draw_indirect_index_buffer_size_word(draw, &size_word))
+            return 0;
+
+         struct agx_vdm_index_list_indirect_words words;
+         if (!agx_vdm_index_list_indirect_pack_words(
+                chip, 0, draw.indexed, draw.restart,
+                (uint8_t)draw.index_size, ib, draw.b.ptr,
+                draw.indexed
+                   ? agx_primitive_restart_index(draw.index_size)
+                   : 0,
+                size_word, &words))
+            return 0;
+
+         return words.count * 4;
+      } else {
+         struct agx_vdm_index_list_direct_words words;
+         if (!agx_vdm_index_list_direct_pack_words(
+                chip, 0, draw.indexed, draw.restart,
+                (uint8_t)draw.index_size, ib, draw.b.count[0], draw.b.count[1],
+                draw.indexed ? draw.index_bias : draw.start,
+                draw.indexed
+                   ? (align(agx_draw_index_range_B(draw), 4) >> 2)
+                   : 0,
+                &words))
+            return 0;
+
+         return words.count * 4;
+      }
+   }
+
+   switch (chip) {
+   case AGX_CHIP_G15G:
+   case AGX_CHIP_G15S:
+   case AGX_CHIP_G15C:
+   case AGX_CHIP_G15D:
+   case AGX_CHIP_G16P:
+   case AGX_CHIP_G16G:
+   case AGX_CHIP_G16S:
+   case AGX_CHIP_G16C:
+   case AGX_CHIP_G17P:
+   case AGX_CHIP_G17A:
+   case AGX_CHIP_G17G:
+   case AGX_CHIP_G17S:
+   case AGX_CHIP_G17C:
+      return 0;
+   default:
+      break;
+   }
+
    uint32_t size = AGX_INDEX_LIST_LENGTH;
 
    if (agx_is_indirect(draw.b)) {
@@ -354,6 +659,39 @@ agx_vdm_draw_size(enum agx_chip chip, struct agx_draw draw)
 static inline GLOBAL uint32_t *
 agx_vdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip)
 {
+   /* The AGX3 encoding uses this exact type-1 memory-barrier word on every
+    * byte-witnessed G15--G17 identity.  Do not feed those chips through the
+    * legacy genxml packet below: that packet is AGX2 and has a different
+    * opcode/field layout.  Keep the unwitnessed G16P/G17A identities closed
+    * instead of guessing from their neighbouring families.  G18G memory
+    * barriers use the same word. */
+   switch (chip) {
+   case AGX_CHIP_G15G:
+   case AGX_CHIP_G15S:
+   case AGX_CHIP_G15C:
+   case AGX_CHIP_G15D:
+   case AGX_CHIP_G16G:
+   case AGX_CHIP_G16S:
+   case AGX_CHIP_G16C:
+   case AGX_CHIP_G17P:
+   case AGX_CHIP_G17G:
+   case AGX_CHIP_G17S:
+   case AGX_CHIP_G17C:
+   case AGX_CHIP_G18G:
+      /* With the USC cache invalidate where the kernel admits it
+       * (agx_vdm_barrier_core.h). */
+      *out++ = agx_vdm_barrier_core_word(chip);
+      return out;
+
+   case AGX_CHIP_G16P:
+   case AGX_CHIP_G17A:
+   case AGX_CHIP_UNKNOWN:
+      return out;
+
+   default:
+      break;
+   }
+
    agx_push(out, VDM_BARRIER, cfg) {
       cfg.unk_4 = (chip == AGX_CHIP_G13X);
       cfg.unk_5 = true;
@@ -607,13 +945,300 @@ agx_usc_words_precomp(GLOBAL uint32_t *out, CONST struct agx_shader *s,
    agx_usc_push_blob(&b, s->usc.data, s->usc.size);
 }
 
-/* This prototype is sufficient for sizing the output */
-static inline unsigned
-libagx_draw_robust_index_vdm_size()
+static inline uint32_t
+agx_robust_index_available(uint32_t first, uint32_t range_B,
+                           enum agx_index_size index_size)
 {
-   struct agx_draw draw = agx_draw_indexed(0, 0, 0, 0, 0, 0, 0, 0, 0);
-   return agx_vdm_draw_size(0, draw);
+   const uint64_t start_B = (uint64_t)first << index_size;
+   return start_B < range_B ? (range_B - start_B) >> index_size : 0;
 }
+
+/* Also used by host tests: copy exactly the accessible bytes, including a
+ * short or unaligned source, and zero every byte of the extension. A uint32
+ * index can require 128 bytes of padding, more than one byte per lane. */
+static inline void
+agx_robust_index_copy(GLOBAL uint8_t *dst, CONST uint8_t *src,
+                      uint32_t available_B, uint32_t output_B, uint32_t lane)
+{
+   for (uint64_t i = lane; i < output_B; i += 32)
+      dst[i] = i < available_B ? src[i] : 0;
+}
+
+static inline uint32_t
+agx_robust_index_clamped_count(uint32_t requested, uint32_t available,
+                                enum agx_primitive topology)
+{
+   /* Repeated zero indices are visible points, not degenerate primitives. */
+   if (topology == AGX_PRIMITIVE_POINTS)
+      return requested;
+
+   const uint32_t limit =
+      available > 0xffffffffu - 32
+         ? 0xffffffffu
+         : available + 32;
+   return requested < limit ? requested : limit;
+}
+
+static inline bool
+agx_robust_index_shadow_sizes(uint32_t count, enum agx_index_size index_size,
+                              uint32_t *payload_B, uint32_t *allocation_B)
+{
+   if (index_size > AGX_INDEX_SIZE_U32 ||
+       count > (0xffffffffu - 15) >> index_size)
+      return false;
+
+   *payload_B = agx_indices_to_B(count, index_size);
+   *allocation_B = align(*payload_B, 16);
+   return true;
+}
+
+/*
+ * Robust indexed draws are generated on the GPU after the indirect argument
+ * record is visible.  G17P's HAL200 direct indexed body is not just the
+ * generic Index List: it always starts with the native restart State Update,
+ * and a freshly emitted render state additionally requires its context-
+ * relative draw-state selector immediately before that body.
+ *
+ * Keep the exact construction shared between the OpenCL producer and host
+ * tests.  Older command-stream generations retain their existing generic
+ * body unchanged.
+ */
+static inline GLOBAL uint32_t *
+agx_vdm_draw_robust_index_unk2(GLOBAL uint32_t *out, enum agx_chip chip,
+                               struct agx_draw draw,
+                               enum agx_primitive topology,
+                               uint32_t restart_index,
+                               uint32_t draw_state_context_offset,
+                               bool render_state_emitted,
+                               uint64_t empty_draw_jump,
+                               uint32_t unk2)
+{
+   /* `chip` names the record family: every native AGX3 chip encodes these
+    * records as G17P does, and passes agx_chip_record_family() so that one
+    * precompiled kernel serves them all. */
+   /* G17P's native direct indexed packet requires both counts to be nonzero.
+    * Indirect-count predication deliberately zeros records above the runtime
+    * count, so those slots cannot contain a direct packet. Jump over the
+    * fixed-size GPU-generated slot instead. The host supplies the compact
+    * context-relative address immediately after this reservation, matching
+    * the same non-returning Stream Link used when a CPU-authored VDM chunk
+    * fills. A freshly emitted bind tail still requires its selector before
+    * any other VDM block. Emit that selector before the link so the link
+    * header is not decoded as a context-relative state address. No draw
+    * executes and the following CPU-authored command remains the only parser
+    * target.
+    */
+   if (agx_vdm_index_list_direct_is_hal300_inline(chip) &&
+       (draw.b.count[0] == 0 || draw.b.count[1] == 0)) {
+      /* HAL300 (M5) TA faults when an indirect-count pass executes tens of
+       * thousands of VDM Stream Links (~65k+) jumping over predicated-out draw
+       * slots. Fill the 32-byte slot linearly with four grounded 8-byte
+       * restart-index VDM State Updates instead: zero stream links, zero stale
+       * trailing words, and restart state preserved. */
+      for (unsigned i = 0; i < 4; ++i) {
+         *out++ = 0x40000001u;
+         *out++ = restart_index;
+      }
+      return out;
+   }
+
+   if (chip == AGX_CHIP_G17P &&
+       (draw.b.count[0] == 0 || draw.b.count[1] == 0)) {
+      if (render_state_emitted)
+         *out++ = draw_state_context_offset;
+
+      *out++ = 0x80000000u | (uint32_t)(empty_draw_jump >> 32);
+      *out++ = (uint32_t)empty_draw_jump;
+      return out;
+   }
+
+   const uint64_t ib =
+      draw.index_buffer + agx_indices_to_B(draw.start, draw.index_size);
+   const uint32_t range_B =
+      draw.index_buffer_range_B -
+      agx_indices_to_B(draw.start, draw.index_size);
+
+   if (agx_vdm_index_list_direct_target_supported_inline(chip)) {
+      struct agx_vdm_index_list_direct_words words;
+      if (!agx_vdm_index_list_direct_pack_words_unk2(
+             chip, (uint8_t)topology, true, draw.restart,
+             (uint8_t)draw.index_size, ib, draw.b.count[0], draw.b.count[1],
+             draw.index_bias,
+             (uint32_t)(agx_index_fetch_window_B(ib, range_B) >> 2),
+             unk2, &words))
+         return out;
+
+      if (chip == AGX_CHIP_G17P) {
+         if (render_state_emitted)
+            *out++ = draw_state_context_offset;
+
+         *out++ = 0x40000001u;
+         *out++ = restart_index;
+      }
+
+      for (unsigned i = 0; i < words.count; ++i)
+         *out++ = words.words[i];
+      return out;
+   }
+
+   /* This producer receives a host-validated direct indexed draw. Keep its
+    * failure path free of the printf/abort ABI: G17P precompiled machine code
+    * is cacheable and cannot embed a process-local diagnostic-buffer address. */
+   *out++ = 0x61f00000u | ((uint32_t)(ib >> 32) & 0xffu) |
+            ((uint32_t)topology << 8) |
+            ((uint32_t)draw.index_size << 17) |
+            (draw.restart ? 1u << 16 : 0);
+   *out++ = (uint32_t)ib;
+   *out++ = draw.b.count[0];
+   *out++ = draw.b.count[1];
+   *out++ = draw.index_bias;
+   *out++ = align(range_B, 4) >> 2;
+   return out;
+}
+
+static inline GLOBAL uint32_t *
+agx_vdm_draw_robust_index(GLOBAL uint32_t *out, enum agx_chip chip,
+                          struct agx_draw draw,
+                          enum agx_primitive topology,
+                          uint32_t restart_index,
+                          uint32_t draw_state_context_offset,
+                          bool render_state_emitted,
+                          uint64_t empty_draw_jump)
+{
+   return agx_vdm_draw_robust_index_unk2(
+      out, chip, draw, topology, restart_index, draw_state_context_offset,
+      render_state_emitted, empty_draw_jump, 7u);
+}
+
+static inline unsigned
+libagx_draw_robust_index_vdm_size(enum agx_chip chip,
+                                  bool render_state_emitted)
+{
+   struct agx_draw draw =
+      agx_draw_indexed(0, 1, 0, 0, 0, 0, 4, AGX_INDEX_SIZE_U16, false);
+   unsigned size_B = agx_vdm_draw_size(chip, draw);
+
+   if (chip == AGX_CHIP_G17P)
+      size_B += 8 + (render_state_emitted ? 4 : 0);
+
+   return size_B;
+}
+
+/* A batch shares its index binding, topology and heap. Every record keeps its
+ * own source arguments, VDM destination and native state/empty-draw link. */
+struct libagx_robust_index_draw {
+   uint64_t vdm;
+   uint64_t command;
+   uint64_t empty_draw_jump;
+   uint32_t draw_state_offset;
+   uint32_t render_state_emitted;
+};
+static_assert(sizeof(struct libagx_robust_index_draw) == 32,
+              "robust index batch host/device ABI");
+
+struct libagx_m5_ioto_reloc {
+   uint64_t dest0;
+   uint64_t dest1;
+   uint32_t delta;
+   uint16_t offset;
+   uint8_t short_mask;
+   uint8_t pad;
+};
+static_assert(sizeof(struct libagx_m5_ioto_reloc) == 24,
+              "M5 indirect ioto reloc host/device ABI");
+
+struct libagx_m5_indirect_ring_cursors {
+   uint32_t ioto_cursor;
+   uint32_t vdm_cursor;
+};
+static_assert(sizeof(struct libagx_m5_indirect_ring_cursors) == 8,
+              "M5 indirect ring cursors host/device ABI");
+
+struct libagx_m5_indirect_state {
+   uint32_t dispatch_grid[3];
+   uint32_t draw_count;
+   uint64_t ioto_exec_base;
+   uint64_t ioto_rw_base;
+   uint64_t vdm_base;
+};
+static_assert(sizeof(struct libagx_m5_indirect_state) == 40,
+              "M5 indirect state host/device ABI");
+
+struct libagx_m5_indirect_params {
+   uint64_t in_buf_va;
+   uint64_t count_va;
+   uint64_t index_buf_va;
+   uint64_t entry_gate_vdm;
+   uint64_t return_vdm_compact;
+   uint64_t ioto_ring_exec_va;
+   uint64_t ioto_ring_rw_va;
+   uint64_t vdm_ring_va;
+   uint64_t ioto_tmpl_va;
+   uint64_t driver_base;
+   uint64_t stat_ia_verts;
+   uint64_t stat_ia_prims;
+   uint64_t stat_vs_inv;
+   uint64_t stat_c_prims;
+   uint64_t stat_c_inv;
+   uint32_t ioto_ring_size;
+   uint32_t vdm_ring_size;
+   uint32_t max_draw_count;
+   uint32_t in_stride_B;
+   uint32_t index_buf_range_B;
+   uint32_t restart_index;
+   uint32_t ioto_len;
+   uint32_t ioto_stride;
+   uint32_t vdm_slot_bytes;
+   uint32_t vdm_tmpl_words;
+   uint32_t vdm_raw_template;
+   uint32_t dp_reloc_count;
+   uint32_t unk2;
+   uint32_t chip;
+   uint32_t topology;
+   uint32_t index_size;
+   uint32_t restart;
+   uint32_t uses_base;
+   uint32_t has_ia_stats;
+   uint32_t mesa_prim;
+   uint32_t verts_per_patch;
+   uint32_t pad0;
+   uint32_t vdm_tmpl[16];
+   struct libagx_m5_ioto_reloc dp_relocs[4];
+};
+static_assert(sizeof(struct libagx_m5_indirect_params) == 368,
+              "M5 indirect params host/device ABI");
+
+static inline uint64_t
+agx_ioto_ldimm_long_imm_inline(uint32_t immediate)
+{
+   return ((uint64_t)((immediate & 0x7fu) << 8)) |
+          (((uint64_t)(((immediate >> 25) & 0x7fu) << 9)) << 16) |
+          (((uint64_t)((((immediate >> 7) & 0xfu) << 1) |
+                       (((immediate >> 11) & 3u) << 10))) << 32) |
+          (((uint64_t)(((immediate >> 13) & 0xfu) |
+                       (((immediate >> 17) & 0xffu) << 4))) << 48);
+}
+
+/* Software task stage (G17P): one record per task draw. The task kernel
+ * stores each workgroup's child grid and payload in its entry, and raises
+ * max_children to its child count; the mesh object and mesh shader read them
+ * back. An entry is the child grid (16 B) followed by the payload.
+ */
+struct libagx_task_record {
+   uint32_t max_children;
+   uint32_t task_count;
+   uint32_t stride_B;
+   /* Invocations per mesh workgroup, for the mesh invocation statistic. */
+   uint32_t mesh_threads;
+   uint64_t entries;
+   /* Task kernel grid in workgroups, for indirect launches. */
+   uint32_t dispatch[3];
+   uint32_t pad2;
+};
+static_assert(sizeof(struct libagx_task_record) == 40,
+              "task record host/device ABI");
+
+#define LIBAGX_TASK_ENTRY_PAYLOAD_B 16
 
 static inline unsigned
 libagx_remap_adj_count(unsigned count, enum mesa_prim prim)

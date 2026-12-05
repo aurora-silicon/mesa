@@ -106,3 +106,68 @@ TEST_F(RepairSSA, IfElse)
       agx_unit_test(b, agx_fadd(b, x, y3));
    });
 }
+
+TEST_F(RepairSSA, UseModifiersDoNotLeakIntoPhi)
+{
+   for (unsigned modifiers = 1; modifiers <= 3; ++modifiers) {
+      CASE({
+         agx_block *A = agx_start_block(b->shader);
+         agx_block *B = agx_test_block(b->shader);
+         agx_block *C = agx_test_block(b->shader);
+         agx_block *D = agx_test_block(b->shader);
+         agx_block_add_successor(A, B);
+         agx_block_add_successor(A, C);
+         agx_block_add_successor(B, D);
+         agx_block_add_successor(C, D);
+
+         b->cursor = agx_after_block(B);
+         agx_index x = agx_mov_imm(b, 32, 1);
+         b->cursor = agx_after_block(C);
+         agx_index x2 = repaired ? agx_temp(b->shader, AGX_SIZE_32) : x;
+         agx_mov_imm_to(b, x2, 2);
+
+         b->cursor = agx_after_block(D);
+         if (repaired)
+            x = agx_phi_2(b, x, x2);
+
+         agx_index modified = x;
+         modified.abs = modifiers & 1;
+         modified.neg = modifiers & 2;
+         agx_unit_test(b, modifiers == 2
+                            ? agx_iadd(b, agx_immediate(10), modified, 0)
+                            : agx_fadd(b, modified, agx_negzero()));
+         agx_unit_test(b, x);
+      });
+   }
+}
+
+/* A value defined before a join and read after it gets a phi of itself from
+ * the repair. The repair removes that trivial phi on every chip. */
+TEST_F(RepairSSA, RemovesTrivialJoinPhi)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+      agx_shader_key key = {};
+      key.dev.encoding = chip == AGX_CHIP_G17S ? AGX_ISA_ENCODING_AGX3C
+                         : chip == AGX_CHIP_G17P ? AGX_ISA_ENCODING_AGX3B
+                                                 : AGX_ISA_ENCODING_AGX2;
+      key.dev.chip = chip;
+
+      CASE({
+         b->shader->key = &key;
+         agx_block *A = agx_start_block(b->shader);
+         agx_block *B = agx_test_block(b->shader);
+         agx_block *C = agx_test_block(b->shader);
+         agx_block *D = agx_test_block(b->shader);
+         agx_block_add_successor(A, B);
+         agx_block_add_successor(A, C);
+         agx_block_add_successor(B, D);
+         agx_block_add_successor(C, D);
+
+         b->cursor = agx_after_block(A);
+         agx_index x = agx_mov_imm(b, 32, 0xcafe);
+
+         b->cursor = agx_after_block(D);
+         agx_unit_test(b, x);
+      });
+   }
+}

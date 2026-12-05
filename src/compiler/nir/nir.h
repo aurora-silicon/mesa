@@ -249,8 +249,30 @@ typedef enum {
    nir_ray_query_value_flags,
    nir_ray_query_value_world_ray_direction,
    nir_ray_query_value_world_ray_origin,
-   nir_ray_query_value_intersection_triangle_vertex_positions
+   nir_ray_query_value_intersection_triangle_vertex_positions,
+   nir_ray_query_value_intersection_instance_address
 } nir_ray_query_value;
+
+typedef enum {
+   nir_hit_object_value_kind,
+   nir_hit_object_value_ray_flags,
+   nir_hit_object_value_sbt_record_index,
+   nir_hit_object_value_world_ray_origin,
+   nir_hit_object_value_tmin,
+   nir_hit_object_value_world_ray_direction,
+   nir_hit_object_value_tmax,
+   nir_hit_object_value_primitive_index,
+   nir_hit_object_value_geometry_index,
+   nir_hit_object_value_instance_id,
+   nir_hit_object_value_instance_custom_index,
+   nir_hit_object_value_hit_kind,
+   nir_hit_object_value_object_ray_origin,
+   nir_hit_object_value_object_ray_direction,
+   nir_hit_object_value_object_to_world,
+   nir_hit_object_value_world_to_object,
+   nir_hit_object_value_shader_record_buffer_handle,
+   nir_hit_object_value_triangle_vertex_positions
+} nir_hit_object_value;
 
 /**
  * Intel resource flags
@@ -559,6 +581,8 @@ typedef struct nir_variable {
        * Is the variable a ray query?
        */
       unsigned ray_query : 1;
+
+      unsigned hit_object : 1;
 
       /**
        * Precision qualifier.
@@ -3821,7 +3845,9 @@ typedef struct nir_loop_info {
    /* Estimated cost (in number of instructions) of the loop */
    unsigned instr_cost;
 
-   /* Contains fp64 ops that will be lowered */
+   /* Contains fp64 ops that will be lowered, or constant local initializers
+    * which can expose their inputs before software lowering.
+    */
    bool has_soft_fp64;
 
    /* Guessed trip count based on array indexing */
@@ -5962,6 +5988,18 @@ bool nir_lower_mem_access_bit_sizes(nir_shader *shader,
 bool nir_lower_robust_access(nir_shader *s,
                              nir_intrin_filter_cb filter, const void *data);
 
+/* Alpha component of the out-of-bounds value of an image load whose format
+ * is unknown at compile time (robustImageAccess2 inserts one for formats
+ * without an alpha channel). Returns a scalar of the load's destination type
+ * and bit size, holding either zero or one. */
+typedef nir_def *(*nir_robust_image_oob_alpha_cb)(nir_builder *b,
+                                                  nir_intrinsic_instr *load,
+                                                  const void *data);
+
+bool nir_lower_robust_access_cb(nir_shader *s, nir_intrin_filter_cb filter,
+                                nir_robust_image_oob_alpha_cb oob_alpha,
+                                const void *data);
+
 /* clang-format off */
 typedef bool (*nir_should_vectorize_mem_func)(unsigned align_mul,
                                               unsigned align_offset,
@@ -6541,6 +6579,13 @@ typedef struct nir_lower_tex_options {
     */
    bool lower_sampler_lod_bias;
 
+   /**
+    * Leave depth comparisons alone when folding the sampler's bias above. A
+    * driver whose comparison lookup has no per-lane level form keeps their
+    * bias in the sampler descriptor, where the hardware applies it.
+    */
+   bool keep_sampler_lod_bias_for_shadow;
+
    /* Turns nir_op_tex and other ops with an implicit derivative, in stages
     * without implicit derivatives (like the vertex shader) to have an explicit
     * LOD with a value of 0.
@@ -7012,6 +7057,10 @@ bool nir_opt_dce_impl(nir_function_impl *impl);
 bool nir_opt_dce(nir_shader *shader);
 
 bool nir_opt_dead_cf(nir_shader *shader);
+/* Opt in only when local ray-query mutations in dead control flow may be
+ * discarded. The default entrypoint keeps the original side-effect rules. */
+bool nir_opt_dead_cf_with_options(nir_shader *shader,
+                                  bool eliminate_local_ray_queries);
 
 bool nir_opt_dead_write_vars(nir_shader *shader);
 
@@ -7037,6 +7086,8 @@ typedef enum {
 } nir_opt_if_options;
 
 bool nir_opt_if(nir_shader *shader, nir_opt_if_options options);
+bool nir_opt_if_empty_then(nir_shader *shader);
+bool nir_opt_if_merge(nir_shader *shader);
 
 bool nir_opt_intrinsics(nir_shader *shader);
 
@@ -7050,6 +7101,7 @@ typedef bool (*nir_opt_licm_filter_cb)(nir_instr *instr, nir_loop *loop,
 bool nir_opt_licm(nir_shader *shader,
                   nir_opt_licm_filter_cb filter);
 bool nir_opt_loop(nir_shader *shader);
+bool nir_opt_loop_rotate(nir_shader *shader, bool uniform_only);
 
 bool nir_opt_loop_unroll(nir_shader *shader);
 
@@ -7141,6 +7193,10 @@ typedef struct nir_opt_peephole_select_options {
    unsigned limit; /* Set to max to flatten all control flow. */
    bool indirect_load_ok;
    bool expensive_alu_ok;
+   /* With expensive_alu_ok, flatten an if holding expensive ALU only up to
+    * this many instructions. Zero means no such limit.
+    */
+   unsigned expensive_limit;
    bool discard_ok;
 } nir_opt_peephole_select_options;
 
@@ -7161,6 +7217,14 @@ typedef enum {
     * ALU, since non-divergence is a decent proxy for uniformity.
     */
    nir_reassociate_scalar_math = (1 << 1),
+
+   /* Within each of the classes above, rank sources that are invariant in
+    * the innermost loop around a chain below the sources varying with it.
+    * The invariant part of the chain is then computed first and can leave
+    * the loop through nir_opt_preamble or loop-invariant code motion, for
+    * example the per-iteration constants of an accumulation.
+    */
+   nir_reassociate_loop_invariant = (1 << 2),
 } nir_reassociate_options;
 
 bool nir_opt_reassociate(nir_shader *shader, nir_reassociate_options opts);
@@ -7313,6 +7377,10 @@ typedef struct nir_opt_preamble_options {
    /* True if load_workgroup_size is supported in the preamble. */
    bool load_workgroup_size_allowed;
 
+   /* Keep texture instructions in the main program, including when they are
+    * dependencies of another candidate. Default false. */
+   bool no_textures;
+
    /* size/align/class for load/store_preamble.
     *
     * Defs with class "general" will always be allocated as general. Other
@@ -7347,6 +7415,13 @@ typedef struct nir_opt_preamble_options {
     * automatically included by the pass.
     */
    nir_instr_filter_cb avoid_instr_cb;
+
+   /* Give candidates that compute the same value one storage slot. Equal
+    * movable expressions in blocks that do not dominate each other (for
+    * example the two arms of an if, or two guarded uses of one descriptor)
+    * survive CSE, and would otherwise each consume preamble storage.
+    */
+   bool share_equal_values;
 
    const void *cb_data;
 } nir_opt_preamble_options;
@@ -7609,6 +7684,11 @@ struct nir_calc_tensor_info {
    nir_tensor_clamp_mode clamp_mode;
    nir_if *clipped_if;
    nir_def *do_clamp;
+   /* Where the element must not be accessed, and a load's value there (NULL
+    * with the clamp mode undefined).
+    */
+   nir_def *skip;
+   nir_def *skip_value;
    nir_function *decode_fnptr;
 };
 
@@ -7617,6 +7697,8 @@ void nir_calc_tensor_derefs_init(nir_builder *b, struct nir_calc_tensor_info *in
 nir_def *nir_calc_tensor_derefs(nir_builder *b, struct nir_calc_tensor_info *info,
                                 nir_def *row, nir_def *col,
                                 nir_deref_instr **iter_deref_p);
+nir_def *nir_cap_tensor_index(nir_builder *b, nir_deref_instr *ptr,
+                              nir_def *idx, unsigned bytes, unsigned count);
 
 #include "nir_inline_helpers.h"
 

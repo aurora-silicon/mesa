@@ -78,6 +78,10 @@ agx_print_index(agx_index index, bool is_float, FILE *fp)
       fprintf(fp, "undef");
       break;
 
+   case AGX_INDEX_RESOURCE:
+      fprintf(fp, "resource%u:%uh", index.value, agx_index_size_16(index));
+      return;
+
    case AGX_INDEX_UNIFORM:
       agx_print_sized('u', index.value, index.size, fp);
       break;
@@ -198,6 +202,11 @@ agx_print_instr(const agx_instr *I, FILE *fp)
       }
    }
 
+   /* The shift is its own field, not I->imm, which the generic immediate above
+    * prints. */
+   if ((info.immediates & AGX_IMMEDIATE_SHIFT) && I->shift)
+      fprintf(fp, ", shift=%u", I->shift);
+
    if (info.immediates & AGX_IMMEDIATE_DIM) {
       if (print_comma)
          fprintf(fp, ", ");
@@ -214,6 +223,15 @@ agx_print_instr(const agx_instr *I, FILE *fp)
          print_comma = true;
 
       fprintf(fp, "slot %u", I->scoreboard);
+   }
+
+   if (I->memory_byte_offset) {
+      if (print_comma)
+         fprintf(fp, ", ");
+      else
+         print_comma = true;
+
+      fprintf(fp, "+%dB", I->memory_byte_offset);
    }
 
    if (info.immediates & AGX_IMMEDIATE_NEST) {

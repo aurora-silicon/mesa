@@ -39,6 +39,10 @@ agx_disk_cache_compute_key(struct disk_cache *cache,
       key_size = sizeof(shader_key->vs);
    else if (uncompiled->type == MESA_SHADER_FRAGMENT)
       key_size = sizeof(shader_key->fs);
+   else if (uncompiled->type == MESA_SHADER_COMPUTE)
+      key_size = sizeof(shader_key->cs);
+   else if (uncompiled->type == MESA_SHADER_GEOMETRY)
+      key_size = sizeof(shader_key->gs);
    else
       key_size = 0;
 
@@ -54,6 +58,11 @@ static void
 write_shader(struct blob *blob, const struct agx_compiled_shader *binary,
              bool is_root_gs)
 {
+   /* Geometry variants contain a pre-GS compute helper with no API shader
+    * owner. Preserve each component's identity instead of inheriting the
+    * parent geometry stage and its resource bindings on a cache hit. */
+   blob_write_uint8(blob, binary->stage);
+   blob_write_uint8(blob, binary->so != NULL);
    blob_write_bytes(blob, &binary->b.info, sizeof(binary->b.info));
 
    if (binary->b.info.binary_size) {
@@ -64,6 +73,10 @@ write_shader(struct blob *blob, const struct agx_compiled_shader *binary,
    blob_write_bytes(blob, &binary->attrib_components_read,
                     sizeof(binary->attrib_components_read));
    blob_write_bytes(blob, &binary->epilog_key, sizeof(binary->epilog_key));
+   blob_write_uint8(blob, binary->g17p_texture_resources);
+   blob_write_uint8(blob, binary->g17p_storage_write);
+   blob_write_uint8(blob, binary->g17p_custom_border_emulation);
+   blob_write_uint8(blob, binary->g17g_samples_unrolled);
    blob_write_uint32(blob, binary->push_range_count);
    blob_write_bytes(blob, binary->push,
                     sizeof(binary->push[0]) * binary->push_range_count);
@@ -87,8 +100,8 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
             const struct agx_uncompiled_shader *uncompiled, bool is_root)
 {
    struct agx_compiled_shader *binary = CALLOC_STRUCT(agx_compiled_shader);
-   binary->stage = uncompiled->type;
-   binary->so = uncompiled;
+   binary->stage = blob_read_uint8(blob);
+   binary->so = blob_read_uint8(blob) ? uncompiled : NULL;
 
    blob_copy_bytes(blob, &binary->b.info, sizeof(binary->b.info));
    size_t size = binary->b.info.binary_size;
@@ -106,16 +119,39 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
          memcpy(agx_bo_map(binary->bo), binary->b.binary, size);
       }
    } else if (size) {
+      /* G17P's native compute Ioto program is built from the shader bytes at
+       * dispatch time, so a cached compute shader needs the CPU copy as well
+       * as its executable BO.  Keeping only the BO made the uncached dispatch
+       * work and the identical cached dispatch fail descriptor validation. */
       binary->bo = agx_bo_create(&screen->dev, size, 0,
                                  AGX_BO_EXEC | AGX_BO_LOW_VA, "Executable");
-      blob_copy_bytes(blob, agx_bo_map(binary->bo), size);
+      if (agx_native_graphics(&screen->dev) ||
+          agx_chip_g17_m5(screen->dev.chip)) {
+         /* Native compute Ioto programs need the cached CPU shader bytes. */
+         binary->b.binary = malloc(size);
+         blob_copy_bytes(blob, binary->b.binary, size);
+         memcpy(agx_bo_map(binary->bo), binary->b.binary, size);
+      } else {
+         blob_copy_bytes(blob, agx_bo_map(binary->bo), size);
+      }
    }
 
    blob_copy_bytes(blob, &binary->uvs, sizeof(binary->uvs));
    blob_copy_bytes(blob, &binary->attrib_components_read,
                    sizeof(binary->attrib_components_read));
    blob_copy_bytes(blob, &binary->epilog_key, sizeof(binary->epilog_key));
+   binary->g17p_texture_resources = blob_read_uint8(blob);
+   binary->g17p_storage_write = blob_read_uint8(blob);
+   binary->g17p_custom_border_emulation = blob_read_uint8(blob);
+   binary->g17g_samples_unrolled = blob_read_uint8(blob);
    binary->push_range_count = blob_read_uint32(blob);
+   if (blob->overrun || binary->push_range_count > AGX_MAX_PUSH_RANGES) {
+      if (binary->bo)
+         agx_bo_unreference(&screen->dev, binary->bo);
+      free(binary->b.binary);
+      free(binary);
+      return NULL;
+   }
    blob_copy_bytes(blob, binary->push,
                    sizeof(binary->push[0]) * binary->push_range_count);
 
@@ -203,11 +239,25 @@ void
 agx_disk_cache_init(struct agx_screen *screen)
 {
 #ifdef ENABLE_SHADER_CACHE
-   if (agx_get_compiler_debug() || (screen->dev.debug & ~ALLOWED_FLAGS))
+   /* G18G keeps j873's persistent cache off: its compiler A/B gate
+    * (agx_get_fs_structure_flags()) selects code paths that must never share
+    * persistent shader entries. */
+   if (agx_get_compiler_debug() || (screen->dev.debug & ~ALLOWED_FLAGS) ||
+       screen->dev.chip == AGX_CHIP_G18G)
       return;
 
    const char *renderer = screen->pscreen.get_name(&screen->pscreen);
 
+   char timestamp[BLAKE3_HEX_LEN];
+#ifdef _WIN32
+   blake3_hasher b3;
+   blake3_hash b3_out;
+   _mesa_blake3_init(&b3);
+   if (!disk_cache_get_function_identifier((void *)&agx_disk_cache_init, &b3))
+      return;
+   _mesa_blake3_final(&b3, b3_out);
+   _mesa_blake3_format(timestamp, b3_out);
+#else
    const struct build_id_note *note =
       build_id_find_nhdr_for_addr(agx_disk_cache_init);
    assert(note && build_id_length(note) == BUILD_ID_EXPECTED_HASH_LENGTH);
@@ -215,8 +265,8 @@ agx_disk_cache_init(struct agx_screen *screen)
    const uint8_t *id_sha1 = build_id_data(note);
    assert(id_sha1);
 
-   char timestamp[BLAKE3_HEX_LEN];
    _mesa_sha1_format(timestamp, id_sha1);
+#endif
 
    uint64_t driver_flags = screen->dev.debug;
    screen->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
