@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  *
  * Native Direct3D 11 / WDDM 2.0 / DXGI 1.5 User-Mode Display Driver
- * directly backed by Mesa Gallium Asahi (Apple Silicon G17G / M5).
+ * directly backed by Mesa Gallium Asahi (Apple Silicon AGX3+).
  */
 #pragma once
 
@@ -76,7 +76,7 @@ extern "C" {
 #define AURORA_AGXW_CONTEXT_FLAG_VA_INTERLOCK (1u << 0)
 #define AURORA_AGXW_PRIORITY_MEDIUM           1u
 #define AURORA_AGXW_VM_USER_START             UINT64_C(0x0000000100000000)
-#define AURORA_AGXW_J813_USC_EXEC_BASE        UINT64_C(0x0000004c00000000)
+#define AURORA_AGXW_42BIT_USC_EXEC_BASE       UINT64_C(0x0000004c00000000)
 
 #define AURORA_AGXW_SWITCH_ON                 0x4631334Au /* 'J13F' */
 

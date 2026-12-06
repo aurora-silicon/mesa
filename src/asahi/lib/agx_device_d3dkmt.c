@@ -801,20 +801,16 @@ static int d3dkmt_query_allocation(struct agx_d3dkmt_winsys *ws,
 
 /* Normalize BO creation flags before BO-cache lookup and allocation so cached
  * BOs match caller queries instead of missing 100% on AGX_BO_EXEC pools.
- * On G17+, KMD Local Segment 2 maps non-primary UMD BOs write-combined anyway,
- * so keeping EXEC write-combined avoids unnecessary D3DKMTInvalidateCache
- * syscalls on both Local Segment 2 and aperture fallback. */
+ * On 42-bit unified AGX3+ adapters (gpu_generation >= 15), KMD Local Segment 2
+ * maps non-primary UMD BOs write-combined anyway, so keeping EXEC
+ * write-combined avoids unnecessary D3DKMTInvalidateCache syscalls on both
+ * Local Segment 2 and aperture fallback. */
 static inline bool
 agx_d3dkmt_identity_is_unified_v6(const struct agxw_adapter_identity *id)
 {
-   if (id->chip_id == AGXW_AGREE_J813_CHIP_ID &&
-       id->gpu_generation == AGXW_AGREE_J813_GPU_GENERATION &&
-       id->gpu_variant == AGXW_AGREE_J813_GPU_VARIANT)
-      return true;
-   if (id->chip_id == 0x6031u && id->gpu_generation == 15u &&
-       id->gpu_variant == (uint32_t)'C')
-      return true;
-   return false;
+   return id != NULL &&
+          id->gpu_generation >= 15u &&
+          id->submit_private_max_version >= AGXW_AGREE_SUBMIT_VERSION;
 }
 
 static enum agx_bo_flags
@@ -3747,54 +3743,27 @@ d3dkmt_vm_create(struct agx_device *dev, struct drm_asahi_vm_create *vm)
       guard_count = 1;
    }
 
-   if (dev->chip == AGX_CHIP_G15C) {
+   if (agx_chip_native_agx3(dev->chip) ||
+       agx_chip_g17_m5(dev->chip) || dev->chip == AGX_CHIP_G18G) {
       struct agx_d3dkmt_vm_plan plan;
-      if (agx_d3dkmt_plan_g15c_vm(&ws->policy.layout, dev->params.vm_start,
-                                  dev->params.vm_end, dev->shader_base,
-                                  vm->kernel_start, vm->kernel_end,
-                                  &plan) != AGX_D3DKMT_OK) {
+      const bool native_agx3 = agx_chip_native_agx3(dev->chip);
+      const int plan_rc = native_agx3
+         ? agx_d3dkmt_plan_native_agx3_vm(&ws->policy.layout,
+                                          dev->params.vm_start,
+                                          dev->params.vm_end, dev->shader_base,
+                                          vm->kernel_start, vm->kernel_end,
+                                          &plan)
+         : agx_d3dkmt_plan_m5_vm(&ws->policy.layout, dev->params.vm_start,
+                                 dev->params.vm_end,
+                                 dev->params.vm_kernel_min_size,
+                                 dev->shader_base, vm->kernel_start,
+                                 vm->kernel_end, &plan);
+      if (plan_rc != AGX_D3DKMT_OK) {
          d3dkmt_log_flushed(
-                 "D3DKMT: the G15C address layout (USC 0x%llx, driver range "
+                 "D3DKMT: the %s address layout (USC 0x%llx, driver range "
                  "[0x%llx, 0x%llx)) does not fit the adapter's VM [0x%llx, "
                  "0x%llx)\n",
-                 (unsigned long long)dev->shader_base,
-                 (unsigned long long)vm->kernel_start,
-                 (unsigned long long)vm->kernel_end,
-                 (unsigned long long)ws->policy.layout.user_start,
-                 (unsigned long long)ws->policy.layout.user_end);
-         errno = EINVAL;
-         return -1;
-      }
-      for (uint32_t i = 0; i < plan.outside_count; ++i) {
-         d3dkmt_log_flushed(
-                 "D3DKMT: Honeykrisp binds [0x%llx, 0x%llx) but the adapter's "
-                 "user VA is [0x%llx, 0x%llx); those binds will fail\n",
-                 (unsigned long long)plan.outside[i].base,
-                 (unsigned long long)(plan.outside[i].base +
-                                      plan.outside[i].size),
-                 (unsigned long long)ws->policy.layout.user_start,
-                 (unsigned long long)ws->policy.layout.user_end);
-      }
-      memcpy(ranges + guard_count, plan.ranges,
-             plan.count * sizeof(ranges[0]));
-      n = guard_count + plan.count;
-   } else if (agx_chip_g17_m5(dev->chip) || dev->chip == AGX_CHIP_G18G) {
-      /*
-       * The M5 layout keeps the driver range VM_CREATE names at
-       * [0x10_0000_0000, ...) between the heaps, so [vm_start, kernel_start)
-       * is empty. Reserve the windows the layout actually binds instead
-       * (agx_d3dkmt_plan_m5_vm), never the driver range.
-       */
-      struct agx_d3dkmt_vm_plan plan;
-      if (agx_d3dkmt_plan_m5_vm(&ws->policy.layout, dev->params.vm_start,
-                                dev->params.vm_end,
-                                dev->params.vm_kernel_min_size,
-                                dev->shader_base, vm->kernel_start,
-                                vm->kernel_end, &plan) != AGX_D3DKMT_OK) {
-         d3dkmt_log_flushed(
-                 "D3DKMT: the M5 address layout (USC 0x%llx, driver range "
-                 "[0x%llx, 0x%llx)) does not fit the adapter's VM [0x%llx, "
-                 "0x%llx)\n",
+                 native_agx3 ? "AGX3" : "M5",
                  (unsigned long long)dev->shader_base,
                  (unsigned long long)vm->kernel_start,
                  (unsigned long long)vm->kernel_end,
@@ -4505,14 +4474,14 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
    }
 
    /* Every bind, read range, USC window and context/submit record is checked
-    * against the user VA this reply publishes: the 42-bit J813 window minus
-    * its fixed driver range, or the fixed G14 window before G17. */
+    * against the user VA this reply publishes: the 42-bit AGX3+ window minus
+    * its fixed driver range, or the fixed G14 window before G15. */
    if (agxw_va_layout_from_params(params->gpu_generation, params->vm_start,
                                   params->vm_end, params->vm_kernel_min_size,
                                   &ws->policy.layout) != 0) {
       d3dkmt_report_unusable(
          3, "GET_PARAMS VM window [0x%llx, 0x%llx) with a 0x%llx-byte driver "
-            "range is not a well-formed J813 layout",
+            "range is not a well-formed 42-bit AGX layout",
          (unsigned long long)params->vm_start,
          (unsigned long long)params->vm_end,
          (unsigned long long)params->vm_kernel_min_size);
@@ -4525,21 +4494,21 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
     * from the same params agx_open_device() derives dev->chip from;
     * d3dkmt_vm_create() refuses if the two ever disagree. */
    const enum agx_chip opened_chip = agx_chip_from_params(params);
+   const bool is_agx3_42bit = (params->gpu_generation >= 15u);
    ws->m5_guard_required = agx_chip_g17_m5(opened_chip);
-   /* This current-Mesa runtime port audits the 42-bit unified J813/J516c
-    * layout (v6 primary-write contract, fixed KMD driver reservations). */
+   /* Runtime-bridge mode requires a 42-bit unified AGX3+ adapter implementing
+    * the v6 primary-write contract. */
    if ((rt_bridge != NULL || agx_d3dkmt_bridge_enabled()) &&
-       ((!ws->m5_guard_required && opened_chip != AGX_CHIP_G15C) ||
-        !agx_d3dkmt_identity_is_unified_v6(&identity)))
+       (!is_agx3_42bit || !agx_d3dkmt_identity_is_unified_v6(&identity)))
       goto fail_params;
 
 
    /* Hide every feature whose interface this winsys does not translate, so
     * the driver takes the paths that only need the verbatim command stream.
-    * VM_STATUS stays when a G17 KMD advertises it: d3dkmt_simple_ioctl
-    * answers its GET_PARAMS group through the VM_STATUS escape. */
+    * VM_STATUS stays when a 42-bit unified KMD advertises it:
+    * d3dkmt_simple_ioctl answers its GET_PARAMS group via VM_STATUS escape. */
    params->features = agx_d3dkmt_published_features(
-      params->features, ws->m5_guard_required || opened_chip == AGX_CHIP_G15C);
+      params->features, is_agx3_42bit);
    /* max_commands_per_submission is the KMD's, unmodified: like the M5
     * Linux kernel, the G17 KMD publishes 1, and hk's queue_submit_looped()
     * then issues one SubmitCommand per hardware command in stream order,
@@ -4591,13 +4560,19 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
    dev->write_set_contract = true;
    /* agxw_agreement.h, section 2 (WHEN v6) and section 3: the shader window
     * this driver lays out is the one the kernel and our D3D11 DLL use. */
+#ifdef AGXW_42BIT_USC_EXEC_BASE
+   static_assert(AGX_M5_SHADER_BASE == AGXW_42BIT_USC_EXEC_BASE,
+                 "agreement: 42-bit shader window base");
+   static_assert(AGX_G17P_USC_WINDOW_BASE == AGXW_42BIT_USC_EXEC_BASE,
+                 "agreement: AGX3 USC window base");
+#else
    static_assert(AGX_M5_SHADER_BASE == AGXW_J813_USC_EXEC_BASE,
-                 "agreement: J813 shader window base");
+                 "agreement: 42-bit shader window base");
    static_assert(AGX_G17P_USC_WINDOW_BASE == AGXW_J813_USC_EXEC_BASE,
-                 "agreement: G17 USC window base");
+                 "agreement: AGX3 USC window base");
+#endif
    dev->primary_write_contract =
-      agx_d3dkmt_identity_is_unified_v6(&identity) &&
-      identity.submit_private_max_version == AGXW_AGREE_SUBMIT_VERSION;
+      agx_d3dkmt_identity_is_unified_v6(&identity);
    {
       const char *v6_env = getenv("AGX_D3DKMT_V6_LOG");
       ws->v6_log = dev->primary_write_contract && v6_env && v6_env[0] && v6_env[0] != '0';

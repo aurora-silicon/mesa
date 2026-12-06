@@ -603,11 +603,21 @@ int agx_d3dkmt_plan_m5_vm(const struct agxw_va_layout *layout,
                           uint64_t vm_kernel_min_size, uint64_t shader_base,
                           uint64_t kernel_start, uint64_t kernel_end,
                           struct agx_d3dkmt_vm_plan *plan);
-int agx_d3dkmt_plan_g15c_vm(const struct agxw_va_layout *layout,
-                            uint64_t vm_start, uint64_t vm_end,
-                            uint64_t shader_base, uint64_t kernel_start,
-                            uint64_t kernel_end,
-                            struct agx_d3dkmt_vm_plan *plan);
+int agx_d3dkmt_plan_native_agx3_vm(const struct agxw_va_layout *layout,
+                                   uint64_t vm_start, uint64_t vm_end,
+                                   uint64_t shader_base, uint64_t kernel_start,
+                                   uint64_t kernel_end,
+                                   struct agx_d3dkmt_vm_plan *plan);
+static inline int
+agx_d3dkmt_plan_g15c_vm(const struct agxw_va_layout *layout,
+                        uint64_t vm_start, uint64_t vm_end,
+                        uint64_t shader_base, uint64_t kernel_start,
+                        uint64_t kernel_end,
+                        struct agx_d3dkmt_vm_plan *plan)
+{
+   return agx_d3dkmt_plan_native_agx3_vm(layout, vm_start, vm_end, shader_base,
+                                         kernel_start, kernel_end, plan);
+}
 
 /* -------------------------------------------------------------------------
  * Imported allocation geometry.
@@ -764,9 +774,9 @@ _Static_assert(offsetof(struct agx_d3dkmt_vm_status, vm_id) ==
 #endif
 
 /* The GET_PARAMS features word the winsys publishes for the KMD's: the bits
- * in AGX_D3DKMT_SUPPORTED_FEATURES, plus VM_STATUS when a G17 KMD advertises
- * it. Every other bit is dropped. */
-uint64_t agx_d3dkmt_published_features(uint64_t kmd_features, bool g17);
+ * in AGX_D3DKMT_SUPPORTED_FEATURES, plus VM_STATUS and AGX3 features when a
+ * 42-bit unified KMD advertises them. Every other bit is dropped. */
+uint64_t agx_d3dkmt_published_features(uint64_t kmd_features, bool unified_42bit);
 
 /* Zero the escape and set its header and vm_id. */
 void agx_d3dkmt_vm_status_escape_init(struct agx_d3dkmt_vm_status_escape *esc,
