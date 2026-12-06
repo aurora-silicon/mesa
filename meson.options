@@ -922,3 +922,24 @@ option(
   value : '',
   description : 'Path to staged Windows WDK DDI headers for building native AuroraD3D11.dll'
 )
+
+option(
+  'aurora-d3d12-winddk-dir',
+  type : 'string',
+  value : '',
+  description : 'Path to staged Windows WDK D3D12 DDI headers for building native AuroraD3D12.dll'
+)
+
+option(
+  'aurora-d3d12-dxil-spirv-inc',
+  type : 'string',
+  value : '',
+  description : 'Include directory containing dxil_spirv_c.h for native AuroraD3D12.dll'
+)
+
+option(
+  'aurora-d3d12-dxil-spirv-libdir',
+  type : 'string',
+  value : '',
+  description : 'Directory containing cross-built libdxil-spirv.a/libdxbc_spv*.a for AuroraD3D12.dll'
+)
