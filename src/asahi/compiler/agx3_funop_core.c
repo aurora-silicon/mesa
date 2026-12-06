@@ -110,11 +110,27 @@ is_b(enum agx_isa_encoding e)
    return e == AGX_ISA_ENCODING_AGX3B;
 }
 
+static bool
+funop_spans_overlap(const void *a, size_t a_len, const void *b, size_t b_len)
+{
+   if (a_len == 0 || b_len == 0)
+      return false;
+
+   const uintptr_t a_start = (uintptr_t)a;
+   const uintptr_t b_start = (uintptr_t)b;
+   if (a_start <= b_start)
+      return (b_start - a_start) < a_len;
+   return (a_start - b_start) < b_len;
+}
+
 bool
 agx3_funop_carries_wait(enum agx_isa_encoding enc, enum agx3_funop op)
 {
-   return agx_isa_is_agx3(enc) &&
-          op < AGX3_FUNOP_COUNT && forms[op].wait_ok;
+   if ((unsigned)op >= AGX3_FUNOP_COUNT || !forms[op].wait_ok)
+      return false;
+   if (is_b(enc))
+      return forms[op].base_b != NULL;
+   return agx_encoding_is_g17_class(enc) && forms[op].base_c != NULL;
 }
 
 static bool
@@ -124,10 +140,13 @@ agx3_funop_encode_impl(enum agx_isa_encoding enc, enum agx3_funop op, uint16_t d
                   uint8_t out[AGX3_FUNOP_MAX_LENGTH],
                   uint8_t *len)
 {
-   if (out == NULL || len == NULL)
+   if (out == NULL || len == NULL ||
+       funop_spans_overlap(out, AGX3_FUNOP_MAX_LENGTH, len, sizeof(*len)) ||
+       (runtime != NULL &&
+        (funop_spans_overlap(runtime, sizeof(*runtime), out,
+                             AGX3_FUNOP_MAX_LENGTH) ||
+         funop_spans_overlap(runtime, sizeof(*runtime), len, sizeof(*len)))))
       return false;
-   memset(out, 0, AGX3_FUNOP_MAX_LENGTH);
-   *len = 0;
 
    /*
     * G18G (agx3d) takes the G17G runtime field vectors unchanged: the
@@ -139,7 +158,8 @@ agx3_funop_encode_impl(enum agx_isa_encoding enc, enum agx3_funop op, uint16_t d
     * lifetimes and waits are the caller's, is admitted for agx3d.
     */
    if ((enc != AGX_ISA_ENCODING_AGX3B && !agx_encoding_is_g17_class(enc)) ||
-        op >= AGX3_FUNOP_COUNT || (enc == AGX_ISA_ENCODING_AGX3D && !runtime))
+        (unsigned)op >= AGX3_FUNOP_COUNT ||
+        (enc == AGX_ISA_ENCODING_AGX3D && !runtime))
       return false;
 
    const bool root = op == AGX3_FUNOP_RSQRT || op == AGX3_FUNOP_SQRT_STEP;
@@ -242,12 +262,17 @@ agx3_funop_encode_impl(enum agx_isa_encoding enc, enum agx3_funop op, uint16_t d
    const struct agx3_field_kv *base = is_b(enc) ? F->base_b : F->base_c;
    const unsigned nbase = is_b(enc) ? F->nbase_b : F->nbase_c;
 
+   uint8_t staged[2 * AGX3_MAX_WORDS] = {0};
+   uint8_t staged_len = 0;
    if (!agx3_bind_compose(enc, F->mnemonic, agx3_bind_ep(enc, 0), base, nbase,
-                          ov, n, out, len)) {
-      memset(out, 0, AGX3_FUNOP_MAX_LENGTH);
-      *len = 0;
+                          ov, n, staged, &staged_len) ||
+       staged_len == 0 || staged_len > AGX3_FUNOP_MAX_LENGTH)
       return false;
-   }
+
+   memcpy(out, staged, staged_len);
+   if (staged_len < AGX3_FUNOP_MAX_LENGTH)
+      memset(out + staged_len, 0, AGX3_FUNOP_MAX_LENGTH - staged_len);
+   *len = staged_len;
    return true;
 }
 
