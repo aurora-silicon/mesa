@@ -1354,7 +1354,10 @@ aurora_ResourceUnmap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
          dev->pctx->buffer_unmap(dev->pctx, xfer);
       else
          dev->pctx->texture_unmap(dev->pctx, xfer);
-      dev->has_unflushed_work = true;
+      /* Pure CPU staging unmaps do not record GPU commands; avoid defeating
+       * D3D11_1DDI_FLUSH_UNLESS_NO_COMMANDS on subsequent idle flushes. */
+      if (r->usage != D3D10_DDI_USAGE_STAGING)
+         dev->has_unflushed_work = true;
    }
    aurora_unlock(dev);
 }
@@ -1363,8 +1366,21 @@ BOOL APIENTRY
 aurora_ResourceIsStagingBusy(D3D10DDI_HDEVICE hDevice,
                              D3D10DDI_HRESOURCE hResource)
 {
-   (void)hDevice; (void)hResource;
-   return FALSE;
+   struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
+   struct aurora_resource *r = (struct aurora_resource *)hResource.pDrvPrivate;
+   if (!dev || !r || !dev->screen)
+      return FALSE;
+   aurora_lock(dev);
+   BOOL busy = FALSE;
+   if (dev->has_unflushed_work) {
+      busy = TRUE;
+   } else if (dev->last_flush_fence &&
+              !dev->screen->fence_finish(dev->screen, dev->pctx,
+                                         dev->last_flush_fence, 0)) {
+      busy = TRUE;
+   }
+   aurora_unlock(dev);
+   return busy;
 }
 
 static void

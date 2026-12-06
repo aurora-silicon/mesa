@@ -25,8 +25,8 @@
  * back-to-back chunks (8 + 8 = 16) within hardware pipeline depth without
  * stalling in PendingQueue. */
 #define AGX_D3DKMT_DEFER_MAX_CMDS 16u
-#define AGX_D3DKMT_DEFER_KICK_CMDS 8u
-#define AGX_D3DKMT_DEFER_MAX_BYTES (16384u - 64u)
+#define AGX_D3DKMT_DEFER_KICK_CMDS 12u
+#define AGX_D3DKMT_DEFER_MAX_BYTES (32768u - 64u)
 #define AGX_D3DKMT_DEFER_MAX_OUT_SYNCS 48u
 #define AGX_D3DKMT_DEFER_MAX_WAITS 8u
 
