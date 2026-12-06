@@ -16638,6 +16638,13 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                   hk_nir_match_pointwise_clamp(nir, &pair.clamp))
             pair.role = HK_COMPUTE_PAIR_CLAMP;
 
+         if (getenv("M2BM_PAIR_DEBUG"))
+            fprintf(stderr, "M2BM-PAIR compile ssbos=%u wg=%ux%ux%u role=%d gemm_cmat_valid=%d identity_copy4=%d tensor_op=%d buffers=%d\n",
+                    nir->info.num_ssbos, nir->info.workgroup_size[0],
+                    nir->info.workgroup_size[1], nir->info.workgroup_size[2],
+                    (int)pair.role, pair.role == HK_COMPUTE_PAIR_GEMM ? (int)pair.gemm.cmat_valid : -1,
+                    identity_copy4 != NULL, tensor_op_primary != NULL,
+                    hk_set_layouts_use_buffers(info->set_layout_count, info->set_layouts));
          if (pair.role) {
             compute_pair_info = pair;
             has_compute_pair = true;

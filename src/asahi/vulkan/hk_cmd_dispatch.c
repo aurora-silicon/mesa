@@ -5222,6 +5222,10 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
 {
    const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (getenv("M2BM_PAIR_DEBUG") && api->compute_pair)
+      fprintf(stderr, "M2BM-PAIR select role=%d cmat16=%d cmat32=%d cmat64=%d mode=%d gz=%u\n",
+              (int)api->compute_pair->role, api->gemm_cmat16 != NULL, api->gemm_cmat32 != NULL,
+              api->gemm_cmat64 != NULL, (int)grid->mode, grid->count[2]);
    if ((!api->gemm_cmat16 && !api->gemm_cmat32 && !api->gemm_cmat64) ||
        !api->compute_pair ||
        api->compute_pair->role != HK_COMPUTE_PAIR_GEMM)
