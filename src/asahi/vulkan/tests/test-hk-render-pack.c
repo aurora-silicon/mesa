@@ -631,6 +631,32 @@ test_member(void)
    c = split(4);
    c->vk.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
    T("a secondary command buffer is not", !hk_render_pack_member(c));
+
+   /* Render and auxiliary CDM streams carrying untracked or ranged query
+    * access must never be mistaken for query-free members or heap resets. */
+   c = split(4);
+   first_cs(c)->query_access_untracked = true;
+   T("render with query_access_untracked refuses",
+     !strcmp(hk_render_pack_member_refusal(c) ?: "", "query"));
+
+   c = split(4);
+   first_cs(c)->imm_write_query_untracked = true;
+   T("render with imm_write_query_untracked refuses",
+     !strcmp(hk_render_pack_member_refusal(c) ?: "", "query"));
+
+   c = split(4);
+   struct hk_cs *pre_q = add_stream(c, true);
+   list_del(&pre_q->node);
+   list_add(&pre_q->node, &c->control_streams);
+   pre_q->stats.cmds = 1;
+   pre_q->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   pre_q->query_access_untracked = true;
+   T("aux pre-graphics CDM with query_access_untracked refuses",
+     !strcmp(hk_render_pack_member_refusal(c) ?: "", "aux query"));
+   pre_q->query_access_untracked = false;
+   pre_q->imm_write_query_untracked = true;
+   T("aux pre-graphics CDM with imm_write_query_untracked refuses",
+     !strcmp(hk_render_pack_member_refusal(c) ?: "", "aux query"));
 }
 
 /* hk_render_pack_boundary() for a run of A alone, as the submission starts
@@ -1004,6 +1030,91 @@ wait_of(const struct hk_cs *cs, unsigned sq, uint64_t base, bool exact)
    if (b != DRM_ASAHI_BARRIER_NONE)
       return base + b;
    return exact ? cs->sync.resolved.prior[sq] : 0;
+}
+
+static void
+test_cdm_tail_cuts(void)
+{
+   const unsigned compute = util_logbase2(HK_SYNC_COMPUTE);
+   const unsigned xfer = util_logbase2(HK_SYNC_XFER);
+   const unsigned gfx = util_logbase2(HK_SYNC_GFX);
+   const unsigned gfx_frag = util_logbase2(HK_SYNC_GFX_FRAG);
+   const unsigned gfx_img = util_logbase2(HK_SYNC_GFX_IMG);
+   struct hk_cmd_buffer *a = split(2), *b = split(3);
+   struct hk_cs *a_render = first_cs(a), *b_render = first_cs(b);
+   struct hk_cs *a_pre = add_stream(a, true), *a_post = add_stream(a, true);
+   struct hk_cs *b_pre = add_stream(b, true), *b_post = add_stream(b, true);
+   list_del(&a_pre->node);
+   list_del(&b_pre->node);
+   list_add(&a_pre->node, &a->control_streams);
+   list_add(&b_pre->node, &b->control_streams);
+
+   a->sync.req[compute][HK_SYNC_CDM].cut = a_pre;
+   a->sync.req[xfer][HK_SYNC_CDM].cut = a_post;
+   b->sync.req[gfx_frag][HK_SYNC_CDM].prior = HK_SYNC_COMPUTE;
+   b->sync.req[gfx][HK_SYNC_CDM].prior = HK_SYNC_GFX;
+   b->sync.req[xfer][HK_SYNC_CDM].cut = b_pre;
+   b->sync.req[gfx_img][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+
+   struct hk_cmd_buffer *members[] = {a, b};
+   struct hk_cmd_buffer *packet = new_cmd();
+   struct hk_cs *render = test_alloc(sizeof(*render));
+   util_dynarray_init(&render->render_resources, NULL);
+   hk_render_pack_init(packet, render, members, ARRAY_SIZE(members));
+   uint8_t preceding = 0;
+   T("fold both members with their CDM tails",
+     hk_render_pack_add(packet, render, a, a_render, true, false, &preceding) &&
+     hk_render_pack_add(packet, render, b, b_render, false, true, &preceding));
+   hk_render_pack_finish(packet, render);
+
+   struct hk_cs *pre0 = add_stream(packet, true), *pre1 = add_stream(packet, true);
+   struct hk_cs *post0 = add_stream(packet, true), *post1 = add_stream(packet, true);
+   list_del(&pre0->node);
+   list_del(&pre1->node);
+   list_add(&pre1->node, &packet->control_streams);
+   list_add(&pre0->node, &packet->control_streams);
+   pre0->sync.kind = HK_SYNC_COMPUTE;
+   pre1->sync.kind = post0->sync.kind = post1->sync.kind = HK_SYNC_GFX;
+   pre0->sync.seq = 1;
+   pre1->sync.seq = 2;
+   render->sync.seq = 3;
+   post0->sync.seq = 4;
+   post1->sync.seq = 5;
+
+   struct hk_cs *last[HK_SYNC_NUM_KINDS] = {0};
+   hk_render_pack_add_cdm_tail(packet, a, a_pre, a_post, pre0, post0, last);
+   hk_render_pack_add_cdm_tail(packet, b, b_pre, b_post, pre1, post1, last);
+
+   T("explicit and prior-only pre cuts stop before unrelated CDM work",
+     packet->sync.req[compute][HK_SYNC_CDM].cut == pre0 &&
+     packet->sync.req[gfx_frag][HK_SYNC_CDM].cut == pre0);
+   T("an earlier post cut dominates a later hoisted pre cut",
+     packet->sync.req[xfer][HK_SYNC_CDM].cut == post0);
+   T("a prior kind names the earlier matching post without including the current post",
+     packet->sync.req[gfx][HK_SYNC_CDM].cut == post0);
+   T("a prior kind with no packed producer is left for the submit resolver",
+     !packet->sync.req[gfx_img][HK_SYNC_CDM].cut &&
+     packet->sync.req[gfx_img][HK_SYNC_CDM].prior == HK_SYNC_XFER);
+
+   struct hk_cs *later_pre = test_alloc(sizeof(*later_pre));
+   later_pre->sync.kind = HK_SYNC_COMPUTE;
+   T("a hoisted pre stream inherits the earlier pre cut, skipping unrelated CDM",
+     hk_render_pack_pre_cdm_cut(packet, later_pre, last) == pre0);
+   later_pre->sync.dep[HK_SYNC_CDM].prior = HK_SYNC_COMPUTE;
+   T("a direct compute dependency also names the exact pre stream",
+     hk_render_pack_pre_cdm_cut(packet, later_pre, last) == pre0);
+   later_pre->sync.dep[HK_SYNC_CDM].prior = 0;
+   later_pre->sync.kind = HK_SYNC_XFER;
+   T("a pre stream ordered after a post exposes the cut that prevents hoisting",
+     hk_render_pack_pre_cdm_cut(packet, later_pre, last) == post0);
+
+   struct hk_cmd_buffer *consumer = new_cmd();
+   struct hk_cs *dispatch = add_stream(consumer, true);
+   struct hk_cmd_buffer *submit[] = {packet, consumer};
+   T("the exact resolver carries the packed pre cut to the next command buffer",
+     hk_sync_resolve_submit(new_queue(true), submit, 2, false, false, 0, NULL) &&
+     dispatch->sync.resolved.barrier[HK_SYNC_CDM] ==
+        pre0->sync.resolved.index);
 }
 
 static void
@@ -1502,6 +1613,163 @@ test_vtx_img_bloom(void)
      (pcs->sync.dep_ta[HK_SYNC_VDM].prior & HK_SYNC_XFER));
 }
 
+static void
+test_note_image_unique(void)
+{
+   const struct vk_image *list[HK_RENDER_PACK_TRANSITIONS];
+   uint8_t count = 0;
+   uint8_t undef_alias_mask = 0;
+   bool overflow = false;
+   bool undef_alias_overflow = false;
+   uintptr_t fake[HK_RENDER_PACK_TRANSITIONS + 2];
+   for (unsigned i = 0; i < ARRAY_SIZE(fake); ++i)
+      fake[i] = i + 1;
+
+   /* Repeated subresource barriers on the same images never overflow. */
+   for (unsigned r = 0; r < 8; ++r) {
+      for (unsigned i = 0; i < HK_RENDER_PACK_TRANSITIONS; ++i)
+         hk_render_pack_note_image_unique(
+            list, &count, ARRAY_SIZE(list), &overflow, &undef_alias_mask,
+            &undef_alias_overflow, false, (const struct vk_image *)&fake[i]);
+   }
+   T("note_image_unique: repeated barriers on tracked images deduplicate",
+     count == HK_RENDER_PACK_TRANSITIONS && !overflow && !undef_alias_mask &&
+     !undef_alias_overflow);
+
+   /* A later UNDEFINED ALIAS_BIT barrier on an already-tracked image upgrades
+    * its bit in undef_alias_mask without overflowing. */
+   hk_render_pack_note_image_unique(
+      list, &count, ARRAY_SIZE(list), &overflow, &undef_alias_mask,
+      &undef_alias_overflow, true, (const struct vk_image *)&fake[1]);
+   T("note_image_unique: duplicate undef_alias barrier updates mask without overflow",
+     count == HK_RENDER_PACK_TRANSITIONS && !overflow &&
+     undef_alias_mask == BITFIELD_BIT(1) && !undef_alias_overflow);
+
+   /* A distinct image past capacity sets overflow (and undef_alias_overflow). */
+   hk_render_pack_note_image_unique(
+      list, &count, ARRAY_SIZE(list), &overflow, &undef_alias_mask,
+      &undef_alias_overflow, true,
+      (const struct vk_image *)&fake[HK_RENDER_PACK_TRANSITIONS]);
+   T("note_image_unique: extra distinct image sets overflow",
+     count == HK_RENDER_PACK_TRANSITIONS && overflow && undef_alias_overflow);
+}
+
+static void
+test_stamp_compatibility(void)
+{
+   T("stamps_compatible: empty run accepts any slot",
+     hk_render_pack_stamps_compatible(0, 0) &&
+     hk_render_pack_stamps_compatible(0, 1) &&
+     hk_render_pack_stamps_compatible(0, 2) &&
+     hk_render_pack_stamps_compatible(0, 3));
+   T("stamps_compatible: vtx_end followed by none or frag_end allowed",
+     hk_render_pack_stamps_compatible(1, 0) &&
+     hk_render_pack_stamps_compatible(1, 2));
+   T("stamps_compatible: duplicate vtx_end rejected",
+     !hk_render_pack_stamps_compatible(1, 1) &&
+     !hk_render_pack_stamps_compatible(1, 3));
+   T("stamps_compatible: frag_end followed by none allowed",
+     hk_render_pack_stamps_compatible(2, 0));
+   T("stamps_compatible: frag_end followed by vtx_end or frag_end rejected",
+     !hk_render_pack_stamps_compatible(2, 1) &&
+     !hk_render_pack_stamps_compatible(2, 2) &&
+     !hk_render_pack_stamps_compatible(2, 3));
+   T("stamps_compatible: both slots taken only allows unstamped tail",
+     hk_render_pack_stamps_compatible(3, 0) &&
+     !hk_render_pack_stamps_compatible(3, 1) &&
+     !hk_render_pack_stamps_compatible(3, 2) &&
+     !hk_render_pack_stamps_compatible(3, 3));
+}
+
+static void
+test_tail_cs_alive(void)
+{
+   struct hk_cmd_buffer *c = new_cmd();
+   struct hk_cs *vdm = add_stream(c, false);
+   vdm->sync.heap_slot = 1;
+   T("tail_cs_alive: render at tail of control_streams",
+     hk_render_pack_tail_cs_alive(c, vdm));
+
+   struct hk_cs *post = add_stream(c, true);
+   post->stats.cmds = 1;
+   post->sync.heap_slot = 1;
+   post->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   T("tail_cs_alive: render followed by its own post-graphics heap reset",
+     hk_render_pack_tail_cs_alive(c, vdm));
+
+   post->sync.heap_slot = 2;
+   T("tail_cs_alive: mismatched heap slot rejected",
+     !hk_render_pack_tail_cs_alive(c, vdm));
+   post->sync.heap_slot = 1;
+
+   post->stats.calls = 1;
+   T("tail_cs_alive: API compute post-graphics rejected",
+     !hk_render_pack_tail_cs_alive(c, vdm));
+   post->stats.calls = 0;
+
+   post->query_access_untracked = true;
+   T("tail_cs_alive: post-graphics with query_access_untracked rejected",
+     !hk_render_pack_tail_cs_alive(c, vdm));
+   post->query_access_untracked = false;
+
+   post->imm_write_query_untracked = true;
+   T("tail_cs_alive: post-graphics with imm_write_query_untracked rejected",
+     !hk_render_pack_tail_cs_alive(c, vdm));
+   post->imm_write_query_untracked = false;
+
+   vdm->sync.heap_slot = 0;
+   T("tail_cs_alive: render without heap slot rejected when post follows",
+     !hk_render_pack_tail_cs_alive(c, vdm));
+   vdm->sync.heap_slot = 1;
+
+   add_stream(c, true);
+   T("tail_cs_alive: extra compute stream after post_gfx rejected",
+     !hk_render_pack_tail_cs_alive(c, vdm));
+
+   struct hk_cmd_buffer *empty = new_cmd();
+   T("tail_cs_alive: NULL candidate rejected",
+     !hk_render_pack_tail_cs_alive(c, NULL));
+   T("tail_cs_alive: empty control_streams rejects candidate",
+     !hk_render_pack_tail_cs_alive(empty, vdm));
+
+   /* Discarded/freed VDM while another live control stream remains in
+    * cmd->control_streams: must check list ownership without dereferencing
+    * the candidate pointer (catches UAF under ASAN and faults on unmapped
+    * pointers). */
+   struct hk_cmd_buffer *with_other = new_cmd();
+   add_stream(with_other, true);
+   struct hk_cs *discarded = calloc(1, sizeof(*discarded));
+   if (!discarded)
+      exit(EXIT_FAILURE);
+   discarded->type = HK_CS_VDM;
+   discarded->cmd = with_other;
+   discarded->sync.heap_slot = 1;
+   list_addtail(&discarded->node, &with_other->control_streams);
+   list_del(&discarded->node);
+   const uintptr_t freed_addr = (uintptr_t)discarded;
+   free(discarded);
+   T("tail_cs_alive: freed VDM rejected while another stream remains",
+     !hk_render_pack_tail_cs_alive(with_other,
+                                   (const struct hk_cs *)freed_addr));
+
+   const struct hk_cs *sentinel = (const struct hk_cs *)(uintptr_t)0x1000;
+   T("tail_cs_alive: non-dereferenceable sentinel rejected while live stream remains",
+     !hk_render_pack_tail_cs_alive(with_other, sentinel) &&
+     !hk_render_pack_tail_cs_alive(c, sentinel));
+
+   /* Pre-graphics CDM + VDM + matching post-graphics heap reset stays alive. */
+   struct hk_cmd_buffer *with_pre = new_cmd();
+   add_stream(with_pre, true);
+   struct hk_cs *pre_vdm = add_stream(with_pre, false);
+   pre_vdm->sync.heap_slot = 2;
+   struct hk_cs *pre_post = add_stream(with_pre, true);
+   pre_post->stats.cmds = 1;
+   pre_post->sync.heap_slot = 2;
+   pre_post->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   T("tail_cs_alive: pre-graphics CDM + VDM + matching heap reset accepted",
+     hk_render_pack_tail_cs_alive(with_pre, pre_vdm));
+}
+
 int
 main(void)
 {
@@ -1509,7 +1777,12 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(views); ++i)
       views[i] = test_alloc(64);
 
-   static const enum agx_chip chips[] = {AGX_CHIP_G17S, AGX_CHIP_G16G};
+   static const enum agx_chip chips[] = {
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S,
+   };
+   test_tail_cs_alive();
+   test_stamp_compatibility();
+   test_note_image_unique();
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       chip = chips[i];
       printf("# %s\n", agx_chip_name(chip));
@@ -1521,6 +1794,7 @@ main(void)
       test_boundary();
       test_run_hazard();
       test_tails();
+      test_cdm_tail_cuts();
       test_fold(false);
       test_fold(true);
       test_pregfx_and_union_elision();

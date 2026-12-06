@@ -385,6 +385,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_sample_positions_agx:
    case nir_intrinsic_load_active_subgroup_count_agx:
    case nir_intrinsic_load_depth_never_agx:
+   case nir_intrinsic_load_is_first_fan_agx:
    case nir_intrinsic_load_root_agx:
    case nir_intrinsic_load_descriptor_set_agx:
    case nir_intrinsic_load_sm_count_nv:
@@ -991,6 +992,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_local_invocation_id:
    case nir_intrinsic_load_local_invocation_index:
    case nir_intrinsic_load_scs_thread_index_agx:
+   case nir_intrinsic_load_scs_batch_index_agx:
+   case nir_intrinsic_load_scs_ray_index_agx:
    case nir_intrinsic_load_global_invocation_id:
    case nir_intrinsic_load_global_invocation_index:
    case nir_intrinsic_load_subgroup_invocation:

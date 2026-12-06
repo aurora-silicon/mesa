@@ -207,8 +207,10 @@ struct agx_device {
    uint32_t queue_flags;
    enum drm_asahi_priority queue_priority;
 
-   /* VMA heaps */
+   /* VMA heaps: usc_heap uses its own lock so concurrent shader code uploads
+    * do not contend with main buffer/image/command-pool VA allocations. */
    simple_mtx_t vma_lock;
+   simple_mtx_t usc_vma_lock;
    uint64_t shader_base;
 
    /* G17P only: the resident page bound at shader_base, so USC_EXEC_BASE_CP
@@ -216,15 +218,18 @@ struct agx_device {
    struct agx_bo *usc_base_bo;
    struct agx_bo *g17p_render_context_bo;
    struct util_vma_heap main_heap;
+   struct util_vma_heap extra_heap;
    struct util_vma_heap usc_heap;
    struct util_vma_heap replay_heap;
    /* Heap selection must stay stable when replay_heap.free_size reaches 0. */
    bool replay_heap_initialized;
+   bool extra_heap_initialized;
    /* Native command-pool BO aliases with representable 32-bit context offsets.
     * Protected by vma_lock like the other heaps. */
    struct util_vma_heap g17p_vdm_alias_heap;
    uint64_t main_heap_base;
    uint64_t main_heap_size;
+   uint64_t extra_heap_size;
    uint64_t guard_size;
 
    /* To emulate sparse-resident buffers, we map buffers in both the bottom half
@@ -712,13 +717,35 @@ agx_dev_g15_spill_launch(const struct agx_device *dev)
 
 /* Whether this device may form native preambles/constant programs for
  * COMPUTE work: the chips qualified in the chip table, plus G15 whose
- * firmware takes the spill-carrying compute launch. The kernel bit says
- * nothing about render work, so render-side constant programs, fragment
- * preambles and epilog uniform exports stay on agx_chip_native_preamble(). */
+ * firmware takes the spill-carrying compute launch. */
 static inline bool
 agx_dev_native_compute_preamble(const struct agx_device *dev)
 {
    return agx_chip_native_preamble(dev->chip) || agx_dev_g15_spill_launch(dev);
+}
+
+/* Whether this device may form native preambles/constant programs for
+ * graphics work (vertex constant programs, fragment constant programs, and
+ * epilog uniform-export constant programs): the chips qualified in the chip
+ * table, plus G15 running the 27.2-era firmware identified by
+ * agx_dev_g15_spill_launch(). Legacy G15 firmware (RTKit 2419) stays on
+ * no-preamble. */
+static inline bool
+agx_dev_native_graphics_preamble(const struct agx_device *dev)
+{
+   return agx_chip_native_preamble(dev->chip) || agx_dev_g15_spill_launch(dev);
+}
+
+/* Whether a shader that uses a resource-info query needs TI spill allocated
+ * in a native compute launch on this device: chips with native preambles
+ * (agx_chip_query_ti_spill()), plus G15 whose firmware accepts the
+ * spill-carrying compute launch (agx_dev_g15_spill_launch()). Legacy G15
+ * firmware (RTKit 2419) has no TI spill field in its direct CDM launch and
+ * rejects any non-zero launch_template.word1. */
+static inline bool
+agx_dev_query_ti_spill(const struct agx_device *dev)
+{
+   return agx_chip_query_ti_spill(dev->chip) || agx_dev_g15_spill_launch(dev);
 }
 
 struct agx_va *agx_va_alloc(struct agx_device *dev, uint64_t size_B,
@@ -804,6 +831,29 @@ agx_m5_render_resources(const struct agx_device *dev)
 {
    return agx_chip_g17_m5(dev->chip) &&
           (dev->params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES);
+}
+
+static inline bool
+agx_m5_compute_takes_scratch(const struct agx_device *dev)
+{
+   return agx_m5_render_resources(dev) &&
+          (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES);
+}
+
+/*
+ * Whether the kernel accepts the G18 compute resource suffix
+ * (DRM_ASAHI_COMPUTE_G18_RESOURCES, struct drm_asahi_cmd_compute_g18) and
+ * the paired command layout's G18 texture-state flag
+ * (DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE, bit 18).
+ * Only kernels advertising DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES parse
+ * the 264-byte payload and establish bit 18 for textured compute; without it,
+ * userspace sends the plain compute command and refuses compute launches that
+ * need private scratch frames or texture-state mode.
+ */
+static inline bool
+agx_g18_compute_resources(const struct agx_device *dev)
+{
+   return (dev->params.features & DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES) != 0;
 }
 
 /* Size of the render command passed to the kernel. drm_asahi_cmd_render grew

@@ -22,6 +22,7 @@
 #include "hk_buffer.h"
 #include "hk_buffer_view.h"
 #include "hk_descriptor_set_layout.h"
+#include "hk_device_memory.h"
 #include "hk_image_view.h"
 #include "hk_sampler.h"
 #include "hk_entrypoints.h"
@@ -29,6 +30,7 @@
 #include "hk_instance.h"
 #include "hk_agx3_as_format.h"
 #include "hk_m5_acceleration_structure.h"
+#include "hk_m5_rt.h"
 #include "hk_agx3_vdm_decode.h"
 #include "hk_native_descriptor.h"
 #include "hk_nir_lower_mesh.h"
@@ -429,13 +431,13 @@ hk_get_device_features(
 
       
       .taskShader = supported_extensions->EXT_mesh_shader &&
-                    (dev->chip == AGX_CHIP_G17P ||
+                    (agx_chip_gen1_mesh(dev->chip) ||
                      (agx_chip_g17_m5(dev->chip) &&
                       hk_m5_task_record(dev->params.features))),
       .meshShader = supported_extensions->EXT_mesh_shader,
       /* G17P and M5 replay a multiview mesh draw per view, as other draws,
        * with the view index as every vertex's layer (hk_lower_multiview). */
-      .multiviewMeshShader = (dev->chip == AGX_CHIP_G17P ||
+      .multiviewMeshShader = (agx_chip_gen1_mesh(dev->chip) ||
                               agx_chip_g17_m5(dev->chip)) &&
                              supported_extensions->EXT_mesh_shader,
       .primitiveFragmentShadingRateMeshShader = false,
@@ -1177,7 +1179,7 @@ hk_get_device_properties(const struct agx_device *dev,
       agx_chip_agx3_path(dev->chip);
    /* G17P: what agx_nir_lower_gen1_mesh accepts and the CTS runs there
     * (misc.maximize_invocations_256); no larger mesh workgroup was run. */
-   const uint32_t mesh_threads = dev->chip == AGX_CHIP_G17P ? 256 : 1024;
+   const uint32_t mesh_threads = agx_chip_gen1_mesh(dev->chip) ? 256 : 1024;
 
    /* Note: update nir_shader_compiler_options.max_samples when changing this. */
    const VkSampleCountFlagBits sample_counts =
@@ -1207,13 +1209,14 @@ hk_get_device_properties(const struct agx_device *dev,
     * giving a theoretical limit of 119. We round down to 116 to give a sensible
     * limit in vec4s.
     */
-   /* G17P's 8-bit UVS indices and native vertex-state counts also cover the
-    * fixed-function copies above and the unlinked shader's default Layer and
-    * PointSize. The API's 128 components include position; these defaults and
-    * fixed copies are internal reservations. Fragment coefficients retain
+   /* G17P and M5 8-bit UVS indices and native vertex-state counts also cover
+    * the fixed-function copies above and the unlinked shader's default Layer
+    * and PointSize. The API's 128 components include position; these defaults
+    * and fixed copies are internal reservations. Fragment coefficients retain
     * their independent bound. The 136-word clip boundary is hardware-tested.
     */
-   unsigned max_vgt_output_components = dev->chip == AGX_CHIP_G17P ? 128 : 116;
+   unsigned max_vgt_output_components =
+      agx_chip_max_vgt_output_components(dev->chip);
 
    *properties = (struct vk_properties){
       .cooperativeMatrixSupportedStages = features->cooperativeMatrix
@@ -1311,8 +1314,9 @@ hk_get_device_properties(const struct agx_device *dev,
        * maxRayDispatchInvocationCount is bounded by what one compute dispatch
        * can launch, since the launch is exactly a compute dispatch. */
       .shaderGroupHandleSize = HK_RAY_TRACING_GROUP_HANDLE_SIZE,
-      .maxRayRecursionDepth = hk_gen1_rt_chip(dev) ?
-         HK_G17P_MAX_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH,
+      .maxRayRecursionDepth =
+         (hk_gen1_rt_chip(dev) || hk_m5_rt_supported(dev)) ?
+            HK_G17P_MAX_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH,
       .maxShaderGroupStride = 16384,
       .shaderGroupBaseAlignment = 64,
       .shaderGroupHandleCaptureReplaySize = sizeof(uint32_t),
@@ -1501,7 +1505,7 @@ hk_get_device_properties(const struct agx_device *dev,
          VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR,
       .subgroupQuadOperationsInAllStages = true,
       .meshAndTaskShaderDerivatives =
-         (dev->chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->chip)) &&
+         (agx_chip_gen1_mesh(dev->chip) || agx_chip_g17_m5(dev->chip)) &&
          features->meshShader,
       .pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY,
       .maxMultiviewViewCount = HK_MAX_MULTIVIEW_VIEW_COUNT,
@@ -1594,7 +1598,7 @@ hk_get_device_properties(const struct agx_device *dev,
       .requiredSubgroupSizeStages =
          VK_SHADER_STAGE_COMPUTE_BIT |
          (features->rayTracingPipeline ? HK_RAY_TRACING_STAGES : 0) |
-         (dev->chip == AGX_CHIP_G17P && features->meshShader
+         (agx_chip_gen1_mesh(dev->chip) && features->meshShader
              ? VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT
              : 0),
       .maxInlineUniformBlockSize = HK_MAX_INLINE_UNIFORM_BLOCK_SIZE,
@@ -1683,9 +1687,12 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxSamplerDescriptorBufferRange = HK_MAX_DESCRIPTOR_SET_SIZE,
       .maxResourceDescriptorBufferRange = HK_MAX_DESCRIPTOR_SET_SIZE,
       /* Descriptor buffers may live anywhere in the application's VA. */
-      .samplerDescriptorBufferAddressSpaceSize = dev->main_heap_size,
-      .resourceDescriptorBufferAddressSpaceSize = dev->main_heap_size,
-      .descriptorBufferAddressSpaceSize = dev->main_heap_size,
+      .samplerDescriptorBufferAddressSpaceSize =
+         dev->main_heap_size + dev->extra_heap_size,
+      .resourceDescriptorBufferAddressSpaceSize =
+         dev->main_heap_size + dev->extra_heap_size,
+      .descriptorBufferAddressSpaceSize =
+         dev->main_heap_size + dev->extra_heap_size,
 
       /* VK_EXT_extended_dynamic_state3 */
       .dynamicPrimitiveTopologyUnrestricted = true,
@@ -2401,14 +2408,17 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       supported_extensions.KHR_ray_tracing_position_fetch = true;
    }
 
-   /* Devices that build the native M5 format (hk_agx3_as_format_for_chip())
-    * traverse it in software (hk_nir_lower_m5_ray_queries.c): shader ALU and
-    * global loads in every stage, with no kernel feature. Ray pipelines stay
-    * off. */
+   /* M5 structures have a software query lowering in every shader stage.
+    * With the compute traversal resources, trace-rays kernels can also lower
+    * their scene traversal through the M5 query path. */
    if (hk_agx3_as_format_for_chip(pdev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
       supported_extensions.KHR_ray_query = true;
+      supported_extensions.KHR_ray_tracing_pipeline =
+         hk_m5_rt_supported(&pdev->dev);
+      supported_extensions.KHR_ray_tracing_maintenance1 =
+         supported_extensions.KHR_ray_tracing_pipeline;
    }
    /* The implemented cooperative-matrix paths are selected by ISA, without
     * a process-wide feature opt-in. */
@@ -2441,8 +2451,8 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       agx_chip_sampler_generation(pdev->dev.chip) == AGX_SAMPLER_GENERATION_GEN5;
 
    struct vk_features supported_features;
-   /* G17P runs mesh shaders natively and task shaders in software. */
-   if (pdev->dev.chip == AGX_CHIP_G17P)
+   /* G16G shares the GEN1 mesh path when the kernel protects mesh output. */
+   if (hk_gen1_mesh_exposed(&pdev->dev))
       supported_extensions.EXT_mesh_shader = true;
    hk_get_device_features(&pdev->dev, instance, &supported_extensions,
                           &supported_features);
@@ -2763,7 +2773,8 @@ hk_GetPhysicalDeviceMemoryProperties2(
          for (unsigned i = 0; i < pdev->mem_heap_count; i++) {
             const struct hk_memory_heap *heap = &pdev->mem_heaps[i];
             uint64_t allocated = p_atomic_read(heap->used);
-            uint64_t used = allocated + p_atomic_read(&heap->cached->value);
+            uint64_t cached = p_atomic_read(&heap->cached->value);
+            uint64_t used = allocated + cached;
 
             /* From the Vulkan 1.3.278 spec:
              *
@@ -2791,15 +2802,26 @@ hk_GetPhysicalDeviceMemoryProperties2(
                /* Scale the budget the same way the heap was scaled. */
                percent *= pdev->sysmem_heap_percent;
 
-               budget = vk_physical_device_heap_budget_from_system(
-                  &pdev->vk, percent, heap->size, used);
+               /* vkAllocateMemory refuses what would leave less than
+                * hk_memory_reserve() free, after freeing the idle cached
+                * BOs. Count only free memory above the reserve, and the
+                * cached BOs once they make up any shortfall below it. */
+               uint64_t available;
+               budget = 0;
+               if (os_get_available_system_memory(&available)) {
+                  uint64_t reserve = hk_memory_reserve();
+                  uint64_t shortfall = reserve - MIN2(reserve, available);
+                  budget = vk_physical_device_heap_budget(
+                     available - MIN2(available, reserve), percent,
+                     heap->size, used - MIN2(cached, shortfall));
+               }
             }
 
-            /* On a failed query or a sub-MiB estimate, report only what the
-             * application already holds. Every advertised heap needs a
-             * positive budget, even when it is empty. */
-            if (budget == 0)
-               budget = allocated;
+            /* The budget includes what the application already holds, also
+             * on a failed query and when rounding down to MiB would drop
+             * below it. Every advertised heap needs a positive budget, even
+             * when it is empty. */
+            budget = MAX2(budget, allocated);
             p->heapBudget[i] = MAX2(1, MIN2(budget, heap->allocation_limit));
          }
 
@@ -2990,12 +3012,13 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
                 !pdev->vk.supported_features.shaderBFloat16CooperativeMatrix)
                continue;
             /* An 8x8 accumulator of the 16-bit input type takes half the
-             * registers of an f32 one. f16 is listed on AGX2 (simd_matrix_fmadd16)
-             * and AGX3B (f16matmad8x8): M5 (AGX3C) would widen it into an f32
-             * matmad not yet run with it. */
+             * registers of an f32 one. AGX2 uses simd_matrix_fmadd16, while
+             * AGX3B and M5 (AGX3C) use native f16matmad8x8 (with 16x16 f16
+             * accumulators on M5 widened through fGeMM16x16x16 and rounded). */
             const enum agx_isa_encoding enc = agx_chip_isa_encoding(pdev->dev.chip);
             const bool f16_accum = enc == AGX_ISA_ENCODING_AGX2 ||
-                                   enc == AGX_ISA_ENCODING_AGX3B;
+                                   enc == AGX_ISA_ENCODING_AGX3B ||
+                                   enc == AGX_ISA_ENCODING_AGX3C;
             unsigned modes = (types[i] == VK_COMPONENT_TYPE_BFLOAT16_KHR || f16_accum) ? 2 : 1;
             for (unsigned accum = 0; accum < modes; ++accum) {
                vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {

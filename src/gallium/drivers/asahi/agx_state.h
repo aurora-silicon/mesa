@@ -185,6 +185,11 @@ struct PACKED agx_draw_uniforms {
     * indices. This mapping must be compatible with the fragment shader.
     */
    uint16_t uvs_index[VARYING_SLOT_MAX];
+
+   /* Keep agx_draw_uniforms dword-sized so dword-aligned push ranges covering
+    * uvs_index[VARYING_SLOT_MAX - 1] never extend past sizeof(batch->uniforms).
+    */
+   uint16_t _pad_end;
 };
 
 struct PACKED agx_stage_uniforms {
@@ -632,6 +637,7 @@ struct agx_batch {
    struct agx_context *ctx;
    struct pipe_framebuffer_state key;
    uint64_t seqnum;
+   uint64_t submit_seq;
    uint32_t syncobj;
    /* A GL fence that took the private output of this exact submission. */
    struct pipe_fence_handle *exported_fence;
@@ -655,6 +661,13 @@ struct agx_batch {
    const struct agx_compiled_shader *g17p_latched_vs_shader;
    uint32_t g17p_latched_vs_word0;
    uint32_t g17p_latched_vs_outputs[2];
+
+   /* Batch-local upload of the stage texture and sampler table addresses. */
+   struct {
+      uint64_t texture_base;
+      uint64_t samplers;
+      uint64_t va;
+   } g17p_resource_pair[MESA_SHADER_STAGES];
 
    /* Native AGX3: the last direct draw, for agx_draw_vbo_repeat(). It may
     * replay that draw when at most the vertex constant buffers changed. */
@@ -739,6 +752,10 @@ struct agx_batch {
     * class, DRM_ASAHI_RENDER_SHADER_WRITES). */
    bool m5_shader_writes;
 
+   /* Primitive-count tracking for DRM_ASAHI_RENDER_FEW_PRIMITIVES. */
+   bool prims_unknown;
+   uint32_t known_prims;
+
    uint64_t uploaded_clear_color[PIPE_MAX_COLOR_BUFS];
    union pipe_color_union clear_color[PIPE_MAX_COLOR_BUFS];
 
@@ -786,6 +803,8 @@ struct agx_batch {
    struct {
       struct set *set;
       struct util_dynarray list; /* struct agx_bo * */
+      /* Subset of BOs written by this batch (subset of list; borrows its ref). */
+      struct util_dynarray written; /* struct agx_bo * */
       /* Byte ranges of buffer BOs this batch reads or writes, for buffers
        * accessed only through ranged bindings. A BO in the set without an
        * entry here counts as accessed in full. */
@@ -798,10 +817,18 @@ struct agx_batch {
       uint8_t recent_range_next;
    } bo_list;
 
+   /* Per-batch subqueue and barrier-tracking state retained while submitted. */
+   bool submitted_has_vdm;
+   bool submitted_has_cdm;
+   bool barrier_untracked;
+
    /* If true, this batch contains a shader with a potentially incoherent write
     * (e.g. image_write), needing a barrier later to access.
     */
    bool incoherent_writes;
+
+   /* If true, a compute dispatch in this batch accesses a query BO. */
+   bool query_access;
 
    /* Whether this batch wrote a resource other than through a shader storage
     * binding (SSBO, image or global buffer). Shader storage writes are
@@ -1080,6 +1107,15 @@ struct asahi_blitter {
    void *saved_cs;
 };
 
+struct agx_pending_batch {
+   struct agx_batch *batch;
+   struct drm_asahi_cmd_compute compute;
+   struct drm_asahi_cmd_render render;
+   bool has_compute;
+   bool has_render;
+   bool untracked;
+};
+
 struct agx_oq_heap;
 
 struct agx_context {
@@ -1136,10 +1172,17 @@ struct agx_context {
     */
    struct {
       uint64_t seqnum;
+      /* Batches with seqnum <= barrier_seqnum must be waited on by later
+       * submissions until they retire (explicit memory/texture/resource
+       * barriers). */
+      uint64_t barrier_seqnum;
       struct agx_batch slots[AGX_MAX_BATCHES];
 
       /** Set of active batches for faster traversal */
       BITSET_DECLARE(active, AGX_MAX_BATCHES);
+
+      /** Set of flushed batches queued for a coalesced multi-command submit */
+      BITSET_DECLARE(queued, AGX_MAX_BATCHES);
 
       /** Set of submitted batches for faster traversal */
       BITSET_DECLARE(submitted, AGX_MAX_BATCHES);
@@ -1162,6 +1205,12 @@ struct agx_context {
          bool has_vdm;
       } query_state[AGX_MAX_BATCHES];
    } batches;
+
+   /* Hazard-flushed batches awaiting a coalesced multi-command submit. */
+   struct {
+      struct util_dynarray batches; /* struct agx_pending_batch */
+      unsigned hw_cmds;
+   } pending;
 
    /* Queue handle */
    uint32_t queue_id, virt_ring_idx;
@@ -1546,6 +1595,7 @@ struct agx_query {
    unsigned index;
 
    uint64_t writer_generation[AGX_MAX_BATCHES];
+   uint64_t reader_generation[AGX_MAX_BATCHES];
    struct agx_bo *bo;
    struct agx_ptr ptr;
 };
@@ -1637,6 +1687,7 @@ struct agx_screen {
    struct slab_parent_pool transfer_pool;
 
    float heap_memory_percent;
+   char renderer_name[64];
 };
 
 static inline struct agx_screen *
@@ -1705,6 +1756,11 @@ struct agx_resource {
     */
    size_t shadowed_bytes;
 
+   /* Set once any render batch in this context writes this resource (as a
+    * render target or via fragment shader image/SSBO stores). Used to avoid
+    * overlapping a later batch's vertex stage ahead of a render it reads. */
+   bool render_written;
+
    /* Monotonic generation bumped whenever backing storage or layout changes
     * (e.g., shadowing, decompression/reallocation, or separate stencil update).
     * Initialized to 1 on creation; 0 is reserved as "not yet packed" on
@@ -1712,6 +1768,7 @@ struct agx_resource {
     */
    uint64_t desc_generation;
 };
+
 
 static inline struct agx_resource *
 agx_resource(struct pipe_resource *pctx)
@@ -1969,7 +2026,17 @@ struct agx_bo_range {
    uint64_t start, end;
 };
 
+static inline unsigned
+agx_build_timestamp_offset(struct agx_batch *batch, unsigned offset)
+{
+   return (agx_batch_idx(batch) * sizeof(struct agx_timestamps)) + offset;
+}
+
+#define agx_timestamp_offset(batch, offs)                                      \
+   agx_build_timestamp_offset(batch, offsetof(struct agx_timestamps, offs))
+
 bool agx_batch_is_active(struct agx_batch *batch);
+bool agx_batch_is_queued(struct agx_batch *batch);
 bool agx_batch_is_submitted(struct agx_batch *batch);
 
 /* BO pointers remain stable while the batch holds its reference. */
@@ -2064,6 +2131,10 @@ struct drm_asahi_cmd_render;
 void agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                       struct drm_asahi_cmd_compute *compute,
                       struct drm_asahi_cmd_render *render);
+void agx_batch_queue_or_submit(struct agx_context *ctx, struct agx_batch *batch,
+                               struct drm_asahi_cmd_compute *compute,
+                               struct drm_asahi_cmd_render *render);
+void agx_submit_pending(struct agx_context *ctx);
 
 void agx_flush_batch(struct agx_context *ctx, struct agx_batch *batch);
 bool agx_try_fast_clear_batch(struct agx_context *ctx, struct agx_batch *batch);
@@ -2170,6 +2241,9 @@ void agx_blitter_save(struct agx_context *ctx, struct blitter_context *blitter,
                       enum asahi_blitter_op op);
 
 void agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info);
+
+void agx_blit_render(struct pipe_context *pipe,
+                     const struct pipe_blit_info *info);
 
 bool agx_g18_msaa4_storage(const struct agx_device *dev,
                            const struct agx_resource *rsrc,

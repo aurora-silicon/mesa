@@ -55,6 +55,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_clip_m1_1.c',
   'agx_nir_lower_cull_distance.c',
   'agx_nir_lower_fminmax.c',
+  'agx_nir_lower_g18_ftz.c',
   'agx_nir_lower_word_bounds.c',
   'agx_nir_share_bounds.c',
   'agx_nir_lower_frag_sidefx.c',
@@ -236,7 +237,8 @@ libagx3_compose = static_library(
 libasahi_compiler = static_library(
   'asahi_compiler',
   [libasahi_agx_files, agx_opcodes_c, agx_nir_algebraic_c],
-  dependencies: [idep_nir, idep_agx_opcodes_h, idep_agx_builder_h, idep_mesautil, idep_libagx],
+  dependencies: [idep_nir, idep_agx_pack, idep_agx_opcodes_h, idep_agx_builder_h,
+                 idep_mesautil, idep_libagx],
   link_with : [libagx3_compose, libagx2_disasm, libagx3b_disasm, libagx3c_disasm,
                libagx3d_disasm],
   c_args : [no_override_init_args, '-Wno-c2x-extensions',
@@ -613,16 +615,24 @@ if with_tests
     suite : ['asahi'],
   )
 
+  agx3_compile_fail_closed_test = executable(
+    'agx3_compile_fail_closed_test',
+    files('test/test-agx3-compile-fail-closed.c'),
+    c_args : [c_msvc_compat_args, no_override_init_args],
+    gnu_symbol_visibility : 'hidden',
+    dependencies : [idep_nir, idep_mesautil],
+    link_with : [libasahi_compiler],
+  )
   test(
     'agx3_compile_fail_closed',
-    executable(
-      'agx3_compile_fail_closed_test',
-      files('test/test-agx3-compile-fail-closed.c'),
-      c_args : [c_msvc_compat_args, no_override_init_args],
-      gnu_symbol_visibility : 'hidden',
-      dependencies : [idep_nir, idep_mesautil],
-      link_with : [libasahi_compiler],
-    ),
+    agx3_compile_fail_closed_test,
+    suite : ['asahi'],
+  )
+  test(
+    'g18g_half_icmpsel',
+    agx3_compile_fail_closed_test,
+    args : ['--g18g-half-icmpsel-only'],
+    env : ['AGX_MESA_DEBUG=shaders'],
     suite : ['asahi'],
   )
 
@@ -803,10 +813,12 @@ if with_tests
          'test/test-compact-constants.cpp',
          'test/test-agx3-pack-binary.cpp',
          'test/test-lower-math.cpp',
+         'test/test-agx3c-first-pass-legalize.cpp',
          'test/test-minifloat.cpp',
          'test/test-optimizer.cpp',
          'test/test-pressure-cse.cpp',
          'test/test-ilp-cprog-cap.cpp',
+         'test/test-agx3b-compute-occupancy-schedule.cpp',
          'test/test-rte-fma.cpp',
          'test/test-image-atomic-metadata.cpp',
          'test/test-ballot-count.cpp',
@@ -884,11 +896,11 @@ if with_tests
          'test/test-g16-pixel-hoist.cpp',
          'test/test-agx3-fsel-uniform.cpp',
          'test/test-agx3-uniform-comparands.cpp',
-         'test/test-agx3-g17g-retry-select.cpp',
          'test/test-agx3-cube-scratch.cpp',
          'test/test-bg-shader-schedule.cpp',
          'test/test-fminmax-constant-denorm.cpp',
          'test/test-denorm-preserve-fma.cpp',
+         'test/test-g18g-icmpsel-uniform-ftz.cpp',
          'test/test-fminmax-signed-zero.cpp',
          'test/test-shared-byte-offsets.cpp',
          'test/test-agx3c-subgroup-reduce.cpp',
@@ -911,6 +923,7 @@ if with_tests
          'test/test-lower-address-wide-shift.cpp',
          'test/test-select-shifted-half.cpp',
          'test/test-m5-copy-schedule.cpp',
+         'test/test-m5-frag-sample-schedule.cpp',
          'test/test-preamble-flag-branches.cpp',
          'test/test-factor-const-mul.cpp',
          'test/test-nonneg-idiv.cpp',
@@ -1232,5 +1245,38 @@ if with_tests
       link_with : [libasahi_compiler],
     ),
     suite : ['asahi'],
+  )
+
+  test(
+    'agx_nir_opt_select_load',
+    executable(
+      'agx_nir_opt_select_load_test',
+      files('test/test-opt-select-load.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  # R75: random small-shader fuzz for the AGX3 packer (host-side, no GPU
+  # needed). Builder-level IR through agx3_pack_binary; a reject is a fail.
+  # The meson test runs strict in-domain mode (-x); edge probing stays
+  # available by hand via -s/-n/-e/-v.
+  test(
+    'agx3_pack_fuzz',
+    executable(
+      'agx3_fuzz',
+      files('test/fuzz-agx3-pack.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_agx_opcodes_h, idep_agx_builder_h,
+                      idep_mesautil, idep_libagx],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    args : ['-n', '4096', '-e', 'all', '-x'],
   )
 endif
