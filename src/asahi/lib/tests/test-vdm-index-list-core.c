@@ -858,14 +858,15 @@ check_enum_narrowing_and_aliasing(void)
             return 1;
 
          /* Partial overlap: raw bytes start inside output info struct. */
-         uint8_t buf[64];
-         memset(buf, 0x5a, sizeof(buf));
-         struct agx_vdm_index_list_direct_nonindexed_info *pinfo =
-            (struct agx_vdm_index_list_direct_nonindexed_info *)buf;
-         memcpy(buf + 4, ref_out.bytes, ref_out.length);
+         union {
+            struct agx_vdm_index_list_direct_nonindexed_info info;
+            uint8_t raw[64];
+         } partial;
+         memset(&partial, 0x5a, sizeof(partial));
+         memcpy(partial.raw + 4, ref_out.bytes, ref_out.length);
          CHECK(agx_vdm_index_list_direct_nonindexed_unpack(
-            chip, buf + 4, ref_out.length, pinfo));
-         if (check_nonindexed_info_equal(pinfo, &ref_in))
+            chip, partial.raw + 4, ref_out.length, &partial.info));
+         if (check_nonindexed_info_equal(&partial.info, &ref_in))
             return 1;
       }
 
@@ -901,14 +902,15 @@ check_enum_narrowing_and_aliasing(void)
             return 1;
 
          /* Partial overlap: raw bytes start at +8 inside info struct. */
-         uint8_t buf[96];
-         memset(buf, 0x5a, sizeof(buf));
-         struct agx_vdm_index_list_direct_indexed_info *pinfo =
-            (struct agx_vdm_index_list_direct_indexed_info *)buf;
-         memcpy(buf + 8, ref_out.bytes, ref_out.length);
+         union {
+            struct agx_vdm_index_list_direct_indexed_info info;
+            uint8_t raw[96];
+         } partial;
+         memset(&partial, 0x5a, sizeof(partial));
+         memcpy(partial.raw + 8, ref_out.bytes, ref_out.length);
          CHECK(agx_vdm_index_list_direct_indexed_unpack(
-            chip, buf + 8, ref_out.length, pinfo));
-         if (check_indexed_info_equal(pinfo, &ref_in))
+            chip, partial.raw + 8, ref_out.length, &partial.info));
+         if (check_indexed_info_equal(&partial.info, &ref_in))
             return 1;
       }
 
