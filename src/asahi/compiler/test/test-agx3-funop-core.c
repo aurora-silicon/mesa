@@ -55,6 +55,321 @@ expect_refused(const char *what, bool ok)
    }
 }
 
+static void
+expect_cond(const char *what, bool cond)
+{
+   checks++;
+   if (!cond) {
+      fprintf(stderr, "%s: failed\n", what);
+      failures++;
+   }
+}
+
+static bool
+runtime_eq(const struct agx3_funop_runtime *a,
+           const struct agx3_funop_runtime *b)
+{
+   return a->dest_cache == b->dest_cache && a->src_cache == b->src_cache &&
+          a->src_discard == b->src_discard && a->dest_16 == b->dest_16 &&
+          a->src_16 == b->src_16;
+}
+
+static void
+check_carries_wait_contract(void)
+{
+   static const enum agx3_funop ops[] = {
+      AGX3_FUNOP_FLOOR, AGX3_FUNOP_CEIL, AGX3_FUNOP_TRUNC, AGX3_FUNOP_RINT,
+      AGX3_FUNOP_LOG2,  AGX3_FUNOP_EXP2, AGX3_FUNOP_SINC,  AGX3_FUNOP_DFDX,
+      AGX3_FUNOP_DFDY,  AGX3_FUNOP_RSQRT, AGX3_FUNOP_SQRT_STEP,
+   };
+
+   for (unsigned i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
+      const enum agx3_funop op = ops[i];
+      const bool waitable_b = op <= AGX3_FUNOP_EXP2;
+      const bool waitable_g17 =
+         op <= AGX3_FUNOP_EXP2 || op == AGX3_FUNOP_RSQRT ||
+         op == AGX3_FUNOP_SQRT_STEP;
+
+      expect_cond("carries_wait AGX3B",
+                  agx3_funop_carries_wait(AGX_ISA_ENCODING_AGX3B, op) ==
+                     waitable_b);
+      expect_cond("carries_wait AGX3C",
+                  agx3_funop_carries_wait(AGX_ISA_ENCODING_AGX3C, op) ==
+                     waitable_g17);
+      expect_cond("carries_wait AGX3D",
+                  agx3_funop_carries_wait(AGX_ISA_ENCODING_AGX3D, op) ==
+                     waitable_g17);
+      expect_cond("carries_wait AGX2 refused",
+                  !agx3_funop_carries_wait(AGX_ISA_ENCODING_AGX2, op));
+   }
+
+   expect_cond("carries_wait COUNT refused",
+               !agx3_funop_carries_wait(AGX_ISA_ENCODING_AGX3C,
+                                        AGX3_FUNOP_COUNT));
+   expect_cond("carries_wait negative op refused",
+               !agx3_funop_carries_wait(AGX_ISA_ENCODING_AGX3C,
+                                        (enum agx3_funop)-1));
+}
+
+static void
+check_aliasing_and_failure_preservation(void)
+{
+   uint8_t ref_b[AGX3_FUNOP_MAX_LENGTH] = {0};
+   uint8_t ref_b_len = 0;
+   uint8_t ref_c[AGX3_FUNOP_MAX_LENGTH] = {0};
+   uint8_t ref_c_len = 0;
+   uint8_t ref_d[AGX3_FUNOP_MAX_LENGTH] = {0};
+   uint8_t ref_d_len = 0;
+   const struct agx3_funop_runtime rt_half = {
+      .dest_cache = true,
+      .src_cache = true,
+      .src_discard = false,
+      .dest_16 = true,
+      .src_16 = true,
+   };
+
+   expect_cond("ref AGX3B encode",
+               agx3_funop_encode(AGX_ISA_ENCODING_AGX3B, AGX3_FUNOP_FLOOR, 4,
+                                 6, false, false, false, 1u << 2, ref_b,
+                                 &ref_b_len) &&
+                  ref_b_len == AGX3_FUNOP_MAX_LENGTH);
+   expect_cond("ref AGX3C runtime encode",
+               agx3_funop_encode_g17g(AGX3_FUNOP_LOG2, 9, 0, false, false,
+                                      false, 128, &rt_half, ref_c,
+                                      &ref_c_len) &&
+                  ref_c_len == AGX3_FUNOP_MAX_LENGTH);
+   expect_cond("ref AGX3D runtime encode",
+               agx3_funop_encode_runtime(AGX_ISA_ENCODING_AGX3D,
+                                         AGX3_FUNOP_LOG2, 9, 0, false, false,
+                                         false, 128, &rt_half, ref_d,
+                                         &ref_d_len) &&
+                  ref_d_len == AGX3_FUNOP_MAX_LENGTH);
+
+   /* Adjacent non-overlapping layouts must succeed (off-by-one control). */
+   {
+      struct {
+         uint8_t out[AGX3_FUNOP_MAX_LENGTH];
+         uint8_t len;
+      } adj_after;
+      memset(&adj_after, 0xa5, sizeof(adj_after));
+      expect_cond("adjacent out then len",
+                  agx3_funop_encode(AGX_ISA_ENCODING_AGX3B, AGX3_FUNOP_FLOOR,
+                                    4, 6, false, false, false, 1u << 2,
+                                    adj_after.out, &adj_after.len) &&
+                     adj_after.len == ref_b_len &&
+                     memcmp(adj_after.out, ref_b, ref_b_len) == 0);
+
+      struct {
+         uint8_t len;
+         uint8_t out[AGX3_FUNOP_MAX_LENGTH];
+      } adj_before;
+      memset(&adj_before, 0xa5, sizeof(adj_before));
+      expect_cond("adjacent len then out",
+                  agx3_funop_encode(AGX_ISA_ENCODING_AGX3B, AGX3_FUNOP_FLOOR,
+                                    4, 6, false, false, false, 1u << 2,
+                                    adj_before.out, &adj_before.len) &&
+                     adj_before.len == ref_b_len &&
+                     memcmp(adj_before.out, ref_b, ref_b_len) == 0);
+
+      struct {
+         struct agx3_funop_runtime runtime;
+         uint8_t out[AGX3_FUNOP_MAX_LENGTH];
+         uint8_t len;
+      } adj_rt_first;
+      adj_rt_first.runtime = rt_half;
+      memset(adj_rt_first.out, 0xa5, sizeof(adj_rt_first.out));
+      adj_rt_first.len = 0x5a;
+      expect_cond("adjacent runtime then out then len",
+                  agx3_funop_encode_runtime(AGX_ISA_ENCODING_AGX3D,
+                                            AGX3_FUNOP_LOG2, 9, 0, false,
+                                            false, false, 128,
+                                            &adj_rt_first.runtime,
+                                            adj_rt_first.out,
+                                            &adj_rt_first.len) &&
+                     adj_rt_first.len == ref_d_len &&
+                     memcmp(adj_rt_first.out, ref_d, ref_d_len) == 0 &&
+                     runtime_eq(&adj_rt_first.runtime, &rt_half));
+
+      struct {
+         uint8_t len;
+         uint8_t out[AGX3_FUNOP_MAX_LENGTH];
+         struct agx3_funop_runtime runtime;
+      } adj_rt_last;
+      adj_rt_last.len = 0x5a;
+      memset(adj_rt_last.out, 0xa5, sizeof(adj_rt_last.out));
+      adj_rt_last.runtime = rt_half;
+      expect_cond("adjacent len then out then runtime",
+                  agx3_funop_encode_g17g(AGX3_FUNOP_LOG2, 9, 0, false, false,
+                                         false, 128, &adj_rt_last.runtime,
+                                         adj_rt_last.out, &adj_rt_last.len) &&
+                     adj_rt_last.len == ref_c_len &&
+                     memcmp(adj_rt_last.out, ref_c, ref_c_len) == 0 &&
+                     runtime_eq(&adj_rt_last.runtime, &rt_half));
+   }
+
+   /* Overlapping out/len at every byte offset across all 4 entry points must
+    * fail closed without mutating caller memory. */
+   for (unsigned off = 0; off < AGX3_FUNOP_MAX_LENGTH; ++off) {
+      uint8_t buf[AGX3_FUNOP_MAX_LENGTH];
+      uint8_t sentinel[AGX3_FUNOP_MAX_LENGTH];
+      for (unsigned i = 0; i < AGX3_FUNOP_MAX_LENGTH; ++i)
+         sentinel[i] = (uint8_t)(0x30u + off + i);
+
+      memcpy(buf, sentinel, sizeof(buf));
+      expect_cond("overlap out/len agx3_funop_encode refused",
+                  !agx3_funop_encode(AGX_ISA_ENCODING_AGX3B, AGX3_FUNOP_FLOOR,
+                                     4, 6, false, false, false, 0, buf,
+                                     &buf[off]) &&
+                     memcmp(buf, sentinel, sizeof(buf)) == 0);
+
+      memcpy(buf, sentinel, sizeof(buf));
+      expect_cond("overlap out/len source_lifetime refused",
+                  !agx3_funop_encode_source_lifetime(AGX_ISA_ENCODING_AGX3B,
+                                                     AGX3_FUNOP_LOG2, 4, 6,
+                                                     false, false, false, 0,
+                                                     true, buf, &buf[off]) &&
+                     memcmp(buf, sentinel, sizeof(buf)) == 0);
+
+      memcpy(buf, sentinel, sizeof(buf));
+      expect_cond("overlap out/len g17g refused",
+                  !agx3_funop_encode_g17g(AGX3_FUNOP_LOG2, 9, 0, false, false,
+                                          false, 128, &rt_half, buf,
+                                          &buf[off]) &&
+                     memcmp(buf, sentinel, sizeof(buf)) == 0);
+
+      memcpy(buf, sentinel, sizeof(buf));
+      expect_cond("overlap out/len runtime AGX3D refused",
+                  !agx3_funop_encode_runtime(AGX_ISA_ENCODING_AGX3D,
+                                             AGX3_FUNOP_LOG2, 9, 0, false,
+                                             false, false, 128, &rt_half, buf,
+                                             &buf[off]) &&
+                     memcmp(buf, sentinel, sizeof(buf)) == 0);
+   }
+
+   /* Overlapping runtime/out and runtime/len must fail closed without mutating
+    * runtime, out, or len (preventing pre-validation memset from wiping out
+    * *runtime or turning conflicting lifetime flags into valid {0}). */
+   {
+      union {
+         struct agx3_funop_runtime runtime;
+         uint8_t out[AGX3_FUNOP_MAX_LENGTH];
+         struct {
+            uint8_t pad[AGX3_FUNOP_MAX_LENGTH - 1];
+            struct agx3_funop_runtime runtime;
+         } rt_tail;
+         struct {
+            uint8_t pad[sizeof(struct agx3_funop_runtime) - 1];
+            uint8_t out[AGX3_FUNOP_MAX_LENGTH];
+         } out_tail;
+      } alias;
+      uint8_t len = 0x77;
+
+      /* Exact start overlap with valid half-width runtime. */
+      memset(&alias, 0x55, sizeof(alias));
+      alias.runtime = rt_half;
+      expect_cond("overlap runtime/out start refused",
+                  !agx3_funop_encode_g17g(AGX3_FUNOP_LOG2, 9, 0, false, false,
+                                          false, 128, &alias.runtime,
+                                          alias.out, &len) &&
+                     len == 0x77 && runtime_eq(&alias.runtime, &rt_half));
+
+      /* Exact start overlap with conflicting runtime (src_cache && src_discard):
+       * unmodified code zeroed alias.out before checking runtime and returned true! */
+      const struct agx3_funop_runtime bad_rt = {
+         .src_cache = true,
+         .src_discard = true,
+      };
+      memset(&alias, 0x55, sizeof(alias));
+      alias.runtime = bad_rt;
+      expect_cond("overlap bad runtime/out start refused",
+                  !agx3_funop_encode_g17g(AGX3_FUNOP_LOG2, 0, 2, false, false,
+                                          false, 0, &alias.runtime, alias.out,
+                                          &len) &&
+                     len == 0x77 && runtime_eq(&alias.runtime, &bad_rt));
+
+      /* Tail overlap: runtime begins at last byte of out. */
+      memset(&alias, 0x55, sizeof(alias));
+      alias.rt_tail.runtime = rt_half;
+      expect_cond("overlap runtime at tail of out refused",
+                  !agx3_funop_encode_runtime(AGX_ISA_ENCODING_AGX3D,
+                                             AGX3_FUNOP_LOG2, 9, 0, false,
+                                             false, false, 128,
+                                             &alias.rt_tail.runtime, alias.out,
+                                             &len) &&
+                     len == 0x77 &&
+                     runtime_eq(&alias.rt_tail.runtime, &rt_half));
+
+      /* Forward overlap: out begins at last byte of runtime. */
+      memset(&alias, 0x55, sizeof(alias));
+      alias.runtime = rt_half;
+      expect_cond("overlap out at tail of runtime refused",
+                  !agx3_funop_encode_g17g(AGX3_FUNOP_LOG2, 9, 0, false, false,
+                                          false, 128, &alias.runtime,
+                                          alias.out_tail.out, &len) &&
+                     len == 0x77 && runtime_eq(&alias.runtime, &rt_half));
+
+      /* Overlap between runtime and len. */
+      union {
+         struct agx3_funop_runtime runtime;
+         uint8_t bytes[sizeof(struct agx3_funop_runtime)];
+      } rt_len;
+      uint8_t out[AGX3_FUNOP_MAX_LENGTH];
+      uint8_t sentinel[AGX3_FUNOP_MAX_LENGTH];
+      memset(sentinel, 0xc3, sizeof(sentinel));
+      for (unsigned off = 0; off < sizeof(struct agx3_funop_runtime); ++off) {
+         memset(&rt_len, 0, sizeof(rt_len));
+         rt_len.runtime = rt_half;
+         memcpy(out, sentinel, sizeof(out));
+         expect_cond("overlap runtime/len refused",
+                     !agx3_funop_encode_g17g(AGX3_FUNOP_LOG2, 9, 0, false,
+                                             false, false, 128,
+                                             &rt_len.runtime, out,
+                                             &rt_len.bytes[off]) &&
+                        memcmp(out, sentinel, sizeof(out)) == 0 &&
+                        runtime_eq(&rt_len.runtime, &rt_half));
+      }
+   }
+
+   /* NULL pointers and validation failures must not clobber caller outputs. */
+   {
+      uint8_t out[AGX3_FUNOP_MAX_LENGTH];
+      uint8_t sentinel[AGX3_FUNOP_MAX_LENGTH];
+      memset(sentinel, 0x9b, sizeof(sentinel));
+      uint8_t len = 0x42;
+
+      memcpy(out, sentinel, sizeof(out));
+      expect_cond("NULL len preserves out",
+                  !agx3_funop_encode(AGX_ISA_ENCODING_AGX3B, AGX3_FUNOP_FLOOR,
+                                     0, 0, false, false, false, 0, out, NULL) &&
+                     memcmp(out, sentinel, sizeof(out)) == 0);
+
+      expect_cond("NULL out preserves len",
+                  !agx3_funop_encode(AGX_ISA_ENCODING_AGX3B, AGX3_FUNOP_FLOOR,
+                                     0, 0, false, false, false, 0, NULL,
+                                     &len) &&
+                     len == 0x42);
+
+      memcpy(out, sentinel, sizeof(out));
+      expect_cond("NULL runtime preserves out/len",
+                  !agx3_funop_encode_g17g(AGX3_FUNOP_LOG2, 0, 0, false, false,
+                                          false, 0, NULL, out, &len) &&
+                     len == 0x42 && memcmp(out, sentinel, sizeof(out)) == 0);
+
+      memcpy(out, sentinel, sizeof(out));
+      expect_cond("invalid encoding preserves out/len",
+                  !agx3_funop_encode(AGX_ISA_ENCODING_AGX2, AGX3_FUNOP_FLOOR,
+                                     0, 0, false, false, false, 0, out, &len) &&
+                     len == 0x42 && memcmp(out, sentinel, sizeof(out)) == 0);
+
+      memcpy(out, sentinel, sizeof(out));
+      expect_cond("negative op preserves out/len",
+                  !agx3_funop_encode(AGX_ISA_ENCODING_AGX3B,
+                                     (enum agx3_funop)-1, 0, 0, false, false,
+                                     false, 0, out, &len) &&
+                     len == 0x42 && memcmp(out, sentinel, sizeof(out)) == 0);
+   }
+}
+
 struct vec {
    const char *name;
    enum agx3_funop op;
@@ -365,6 +680,9 @@ main(void)
                   agx3_funop_encode_g17g(AGX3_FUNOP_FLOOR, 255, 0, false,
                     false, false, 0, &(struct agx3_funop_runtime){0}, b,
                     &len));
+
+   check_carries_wait_contract();
+   check_aliasing_and_failure_preservation();
 
    if (failures) {
       fprintf(stderr, "agx3_funop_core: %u/%u checks failed\n", failures,
