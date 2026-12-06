@@ -472,8 +472,7 @@ dest_minimum(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
 static bool
 ssa_has_bank_constraint(const struct ra_ctx *rctx, unsigned ssa)
 {
-   if (rctx->shader->key->dev.chip != AGX_CHIP_G17P ||
-       rctx->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX3B)
+   if (rctx->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX3B)
       return BITSET_TEST(rctx->low_gpr, ssa) ||
              BITSET_TEST(rctx->texture_gpr, ssa) ||
              BITSET_TEST(rctx->log2_gpr, ssa) ||
@@ -1156,12 +1155,12 @@ prefer_high_bank(const struct ra_ctx *rctx, const agx_instr *I, unsigned d,
                  enum ra_class cls, unsigned minimum, unsigned limit)
 {
    const enum agx_chip chip = rctx->shader->key->dev.chip;
-   if ((chip != AGX_CHIP_G17P && !agx_chip_g17_m5(chip)) ||
+   const bool agx3b = rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+   if ((!agx3b && !agx_chip_g17_m5(chip)) ||
        !rctx->shader->has_spill_pcopy_reserved || cls != RA_GPR ||
        minimum != 0 || limit != rctx->bound[cls] ||
        limit <= G17P_LOW_BANK_HALVES ||
-       (chip == AGX_CHIP_G17P &&
-        ssa_has_bank_constraint(rctx, I->dest[d].value)))
+       (agx3b && ssa_has_bank_constraint(rctx, I->dest[d].value)))
       return false;
 
    const agx_instr *use = rctx->src_to_collect_phi[I->dest[d].value];
@@ -1622,7 +1621,8 @@ pick_phi_source_agreement(struct ra_ctx *rctx, agx_instr *I, unsigned *out)
 {
    if (I->op != AGX_OPCODE_PHI ||
        (rctx->shader->key->dev.chip != AGX_CHIP_G17P &&
-        !agx_chip_g17_m5(rctx->shader->key->dev.chip)))
+        !agx_chip_g17_m5(rctx->shader->key->dev.chip) &&
+        rctx->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX3B))
       return false;
 
    enum ra_class cls = ra_class_for_index(I->dest[0]);
@@ -1660,7 +1660,8 @@ pick_phi_unclaimed(struct ra_ctx *rctx, agx_instr *I, unsigned d,
 {
    if (I->op != AGX_OPCODE_PHI ||
        (rctx->shader->key->dev.chip != AGX_CHIP_G17P &&
-        !agx_chip_g17_m5(rctx->shader->key->dev.chip)))
+        !agx_chip_g17_m5(rctx->shader->key->dev.chip) &&
+        rctx->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX3B))
       return false;
 
    enum ra_class cls = ra_class_for_index(I->dest[d]);

@@ -9698,13 +9698,13 @@ agx_lower_front_face(struct nir_builder *b, nir_intrinsic_instr *intr,
  * the latter run should be almost a no-op.
  */
 static void
-agx_optimize_loop_nir(nir_shader *nir, bool m5, bool g17p)
+agx_optimize_loop_nir(nir_shader *nir, bool m5, bool g17p, bool unroll64)
 {
    const nir_shader_compiler_options *saved_options = nir->options;
    nir_shader_compiler_options options;
-   /* Native M5 ALU throughput benefits from exposing its 64-iteration
-    * loops before scheduling. Keep earlier GPU generations unchanged. */
-   if (m5) {
+   /* AGX3 (G15C/G17P/M5) ALU throughput benefits from exposing 64-iteration
+    * loops before scheduling. Keep AGX2 generations unchanged. */
+   if (unroll64) {
       options = *saved_options;
       options.max_unroll_iterations = 64;
       nir->options = &options;
@@ -9723,7 +9723,7 @@ agx_optimize_loop_nir(nir_shader *nir, bool m5, bool g17p)
       nir_opt_peephole_select_options peephole_select_options = {
          .limit = 64,
          .expensive_alu_ok = true,
-         .expensive_limit = g17p ? AGX_G17P_EXPENSIVE_FLATTEN_LIMIT : 0,
+         .expensive_limit = (g17p || unroll64) ? AGX_G17P_EXPENSIVE_FLATTEN_LIMIT : 0,
       };
       NIR_PASS(progress, nir, nir_opt_peephole_select,
                &peephole_select_options);
@@ -10270,7 +10270,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
 
-   agx_optimize_loop_nir(nir, m5, g17p);
+   agx_optimize_loop_nir(nir, m5, g17p, m5 || byte_indices);
 
    /* Loops are unrolled now: a subgroup XOR shuffle whose mask is still not
     * a constant takes the general lowering (agx_nir_lower_subgroups.c).
@@ -10279,7 +10279,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       bool lowered = false;
       NIR_PASS(lowered, nir, agx_nir_lower_dynamic_shuffle_xor);
       if (lowered)
-         agx_optimize_loop_nir(nir, m5, g17p);
+         agx_optimize_loop_nir(nir, m5, g17p, m5 || byte_indices);
    }
 
    /* If soft fault is enabled, we can freely speculate everything. That lets us
@@ -10298,15 +10298,15 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    nir_opt_peephole_select_options peephole_select_options = {
       .limit = 64,
       .expensive_alu_ok = true,
-      .expensive_limit = g17p ? AGX_G17P_EXPENSIVE_FLATTEN_LIMIT : 0,
+      .expensive_limit = (g17p || byte_indices || m5) ? AGX_G17P_EXPENSIVE_FLATTEN_LIMIT : 0,
    };
    NIR_PASS(_, nir, nir_opt_peephole_select, &peephole_select_options);
 
    /* Small uniform ifs whose arms load from memory, which peephole select
-    * keeps: on M5 an if costs five control-flow instructions and a wait for
+    * keeps: on AGX3 an if costs five control-flow instructions and a wait for
     * every load in flight. Flattening one can expose another around it.
     * Not on G18G, which compiles as AGX3C with emit_agx3d (g18_scans). */
-   if (m5 && !g18_scans) {
+   if ((m5 || byte_indices) && !g18_scans) {
       bool flattened;
       do {
          flattened = false;
@@ -10406,10 +10406,10 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    progress = false;
    if (byte_indices)
       NIR_PASS(progress, nir, agx_nir_scalarize_int64);
-   /* G17P and M5: normalized 64-bit division instead of nir_lower_int64's
+   /* AGX3 (G15C/G17P/M5): normalized 64-bit division instead of nir_lower_int64's
     * fully unrolled 64-step division (agx_nir_lower_divmod64.c). M5 keeps
     * the loop's 64-bit add and subtract native. */
-   if (g17p || m5)
+   if (g17p || m5 || byte_indices)
       NIR_PASS(progress, nir, agx_nir_lower_divmod64, m5);
    NIR_PASS(progress, nir, nir_lower_int64);
 
@@ -10434,13 +10434,13 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     */
    nir_opt_reassociate_loop(
       nir, nir_reassociate_scalar_math | nir_reassociate_cse_heuristic |
-              (m5 ? nir_reassociate_loop_invariant : 0));
+              ((m5 || byte_indices) ? nir_reassociate_loop_invariant : 0));
 
    /* Lower fmin/fmax before optimizing preambles so we can see across uniform
     * expressions. Do it after nir_opt_reassociate because nir_opt_reassociate
     * should work on unlowered fmin/fmax.
     */
-   NIR_PASS(_, nir, agx_nir_lower_fminmax, g17p || m5);
+   NIR_PASS(_, nir, agx_nir_lower_fminmax, g17p || m5 || byte_indices);
 
    /* AGX_G17P_DISCARD_WORD: reduce one-sample coverage-update sources to bit
     * 0 after the algebraic loops and right before preamble formation, so the
@@ -10504,9 +10504,9 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
          }
       }
 
-      /* M5: let the main program's robust reads of one structure share their
-       * end computation (agx_nir_share_bounds.c). */
-      if (m5) {
+      /* AGX3 (M5/G15C/G17P): let the main program's robust reads of one
+       * structure share their end computation (agx_nir_share_bounds.c). */
+      if (m5 || byte_indices) {
          bool shared = false;
          NIR_PASS(shared, nir, agx_nir_share_bounds);
          if (shared) {
@@ -10570,7 +10570,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * GLES.
     */
    NIR_PASS(_, nir, nir_opt_algebraic_late);
-   NIR_PASS(_, nir, agx_nir_lower_fminmax, g17p || m5);
+   NIR_PASS(_, nir, agx_nir_lower_fminmax, g17p || m5 || byte_indices);
 
    /* The AGX3 byte-address backend cannot encode 64-bit shifted adds.
     * Lower remaining multiplies before fusion turns x * 3 into one; the
@@ -13079,10 +13079,7 @@ agx_compile_function_nir_attempt(nir_shader *nir, nir_function_impl *impl,
        * pressure within the shader's existing peak. */
       if (key->dev.encoding == AGX_ISA_ENCODING_AGX3B && !ctx->is_preamble &&
           ctx->stage != MESA_SHADER_VERTEX) {
-         if (key->dev.chip == AGX_CHIP_G17P)
-            AGX_PASS(ctx, agx_opt_cse_bounded);
-         else
-            AGX_PASS(ctx, agx_opt_cse_pressure);
+         AGX_PASS(ctx, agx_opt_cse_bounded);
       } else if (m5_bounded_cse) {
          AGX_PASS(ctx, agx_opt_cse_bounded);
       } else {
@@ -13879,7 +13876,8 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
     * will run through the loop later, once we have the shader key, but if we
     * run now, that run will ideally be almost a no-op.
     */
-   agx_optimize_loop_nir(nir, !g17p && native_fragment_depth, g17p);
+   agx_optimize_loop_nir(nir, !g17p && native_fragment_depth, g17p,
+                         g17p || (!g17p && native_fragment_depth));
 
    /* Lower idiv after an optimization loop so we can constant fold more before
     * nir_opt_idiv_const.
@@ -16183,10 +16181,11 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
    const mesa_shader_stage stage = nir->info.stage;
    const bool uniform_atomics =
       !is_agx3 ||
-      (is_g17p && (stage == MESA_SHADER_COMPUTE ||
-                   stage == MESA_SHADER_VERTEX ||
-                   stage == MESA_SHADER_TESS_CTRL ||
-                   stage == MESA_SHADER_FRAGMENT));
+      (key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       (stage == MESA_SHADER_COMPUTE ||
+        stage == MESA_SHADER_VERTEX ||
+        stage == MESA_SHADER_TESS_CTRL ||
+        stage == MESA_SHADER_FRAGMENT));
 
    /* Apple's G17P loops are a
     * guard plus a bottom-tested body (fragment and compute alike: the
@@ -16289,11 +16288,12 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
       assign_coefficient_regs(nir, &info->varyings.fs);
    }
 
-   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+   if (is_agx3) {
       /* Hoist only what the register file can hold through the loop: the
        * file a workgroup allows (agx_ra), less what spilling reserves.
        */
-      unsigned regs = ROUND_DOWN_TO(AGX3C_NUM_REGS, 8);
+      unsigned regs = ROUND_DOWN_TO(
+         key->dev.encoding == AGX_ISA_ENCODING_AGX3C ? AGX3C_NUM_REGS : AGX3B_NUM_REGS, 8);
       if (mesa_shader_stage_is_compute(nir->info.stage)) {
          const unsigned threads = nir->info.workgroup_size_variable
             ? 1024
@@ -16305,13 +16305,13 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(_, nir, agx_nir_opt_licm, regs - 8);
    }
 
-   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+   if (is_agx3) {
       NIR_PASS(_, nir, agx_nir_opt_shared_byte_offsets);
       NIR_PASS(_, nir, nir_opt_cse);
       NIR_PASS(_, nir, nir_opt_dce);
    }
 
-   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+   if (is_agx3) {
       NIR_PASS(_, nir, agx_nir_opt_canonical_minmax);
       NIR_PASS(_, nir, nir_opt_dce);
    }

@@ -91,6 +91,8 @@ struct agx_d3dkmt_ctx {
    uint8_t *defer_cmdbuf;
    uint32_t defer_cmdbuf_size;
    uint32_t defer_hw_cmds;
+   uint16_t defer_vdm_cmds;
+   uint16_t defer_cdm_cmds;
    uint32_t defer_flags;
    bool defer_flushing;
    struct agx_primary_write_set defer_primary_writes;
@@ -148,6 +150,18 @@ struct agx_d3dkmt_winsys {
       uint64_t min_ready;
    } sync_cache[AGX_D3DKMT_SYNC_CACHE_SIZE];
    uint32_t sync_cache_count;
+
+   /* Reusable Win32 manual-reset event pool for finite-timeout
+    * D3DKMTWaitForSynchronizationObjectFromCpu waits. Events live for the
+    * winsys lifetime (closed after DestroyDevice/CloseAdapter) and timed-out
+    * slots are never reused until dxgkrnl has signaled them, avoiding both
+    * handle-close races and 15.6 ms Sleep(1) scheduler-tick stalls. */
+#define AGX_D3DKMT_WAIT_EVENT_POOL 16u
+   struct {
+      HANDLE ev;
+      bool in_use;
+      bool timed_out;
+   } wait_events[AGX_D3DKMT_WAIT_EVENT_POOL];
 
    struct agx_d3dkmt_ctx *ctxs;
    uint32_t ctx_capacity;
@@ -255,6 +269,12 @@ int agx_d3dkmt_wait_fence(struct agx_d3dkmt_winsys *ws, agx_kmt_handle fence,
 
 int agx_d3dkmt_poll_cpu_fences(
    const volatile uint64_t *const *current, const uint64_t *wanted,
+   uint32_t count, bool wait_any, uint32_t timeout_ms,
+   uint32_t *first_signaled);
+
+int agx_d3dkmt_wait_cpu_event(
+   struct agx_d3dkmt_winsys *ws, const agx_kmt_handle *kmt,
+   const volatile uint64_t *const *current, const uint64_t *values,
    uint32_t count, bool wait_any, uint32_t timeout_ms,
    uint32_t *first_signaled);
 

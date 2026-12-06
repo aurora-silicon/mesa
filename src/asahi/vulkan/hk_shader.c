@@ -3337,7 +3337,8 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
     * nir_opt_sink never moves these into or out of a loop.
     */
    nir_move_options sink_opts = opts;
-   if (agx_chip_g17_m5(dev->dev.chip))
+   if (agx_chip_g17_m5(dev->dev.chip) ||
+       agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3B)
       sink_opts |= nir_move_load_global;
 
    NIR_PASS(progress, nir, nir_opt_sink, sink_opts);
@@ -3345,10 +3346,14 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
 
    struct global_load_lowering global_loads = {
       .soft_fault = agx_has_soft_fault(&dev->dev),
-      .storage_result_select = dev->dev.chip == AGX_CHIP_G17P ||
-                               agx_chip_g17_m5(dev->dev.chip),
+      .storage_result_select =
+         dev->dev.chip == AGX_CHIP_G17P ||
+         agx_chip_g17_m5(dev->dev.chip) ||
+         agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3B,
    };
-   if (agx_chip_g17_m5(dev->dev.chip) && global_loads.soft_fault) {
+   if ((agx_chip_g17_m5(dev->dev.chip) ||
+        agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3B) &&
+       global_loads.soft_fault) {
       /* Reads of one descriptor share its base and size only after CSE. */
       NIR_PASS(_, nir, nir_opt_cse);
       NIR_PASS(_, nir, m5_merge_buffer_words);
@@ -5579,7 +5584,8 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
     * (agx_nir_lower_workgroup_split, hk dispatch_grid). Measured on T6040
     * only, so A18 Pro keeps the API shape. */
    uint16_t launch_size[3] = {0};
-   if ((agx_is_m4_pro(&dev->dev) || agx_chip_g17_m5(dev->dev.chip)) &&
+   if ((agx_is_m4_pro(&dev->dev) || agx_chip_g17_m5(dev->dev.chip) ||
+        agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3B) &&
        sw_stage == MESA_SHADER_COMPUTE &&
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
        agx_workgroup_split_size(nir, launch_size))
