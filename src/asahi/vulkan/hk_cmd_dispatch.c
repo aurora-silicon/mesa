@@ -5229,57 +5229,57 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    if ((!api->gemm_cmat16 && !api->gemm_cmat32 && !api->gemm_cmat64) ||
        !api->compute_pair ||
        api->compute_pair->role != HK_COMPUTE_PAIR_GEMM)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
    if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
         !agx_chip_native_or_m5(dev->dev.chip)) ||
        !agx_chip_cooperative_matrix_supported(dev->dev.chip) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
    if (grid->mode != AGX_CDM_MODE_DIRECT || desc->root.cs.base_group[0] ||
        desc->root.cs.base_group[1] || desc->root.cs.base_group[2] ||
        grid->count[2] != 1)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
 
    const struct hk_nir_gemm_output *gemm = &api->compute_pair->gemm;
    if (!gemm->cmat_valid || gemm->push_bytes > HK_COMPUTE_OPT_PUSH_BYTES ||
        gemm->local_size[0] != normal->b.info.workgroup_size[0] ||
        gemm->local_size[1] != normal->b.info.workgroup_size[1] ||
        gemm->local_size[2] != normal->b.info.workgroup_size[2])
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
 
    int32_t m_i = 0, n_i = 0, k_i = 0, bias_mode = 2;
    if (!hk_read_push_i32(desc, gemm->n_offset_B, &n_i) ||
        !hk_read_push_i32(desc, gemm->k_offset_B, &k_i))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
    if (n_i <= 0 || k_i <= 0)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
 
    if (gemm->has_bias_mode) {
       if (!hk_read_push_i32(desc, gemm->bias_mode_offset_B, &bias_mode))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
       if (bias_mode < 0 || bias_mode > 2 ||
           !(gemm->bias_mode_mask & (1u << bias_mode)))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
    } else if (gemm->has_bias_buffer) {
       if (gemm->bias_mode_mask == (1u << 0))
          bias_mode = 0;
       else if (gemm->bias_mode_mask == (1u << 1))
          bias_mode = 1;
       else
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
    }
 
    uint64_t m_u = 0;
    if (gemm->is_guarded) {
       if (!hk_read_push_i32(desc, gemm->m_offset_B, &m_i) || m_i <= 0)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
       m_u = (uint32_t)m_i;
    } else {
       m_u = (uint64_t)grid->count[1] * 32;
    }
    if (!hk_gemm_cmat_dispatch_dims_ok(gemm->is_guarded, m_u, (uint32_t)n_i,
                                       (uint32_t)k_i, grid->count))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
 
    /* Tile-width selection (all 128t, 4 KiB shared A): see
     * hk_gemm_cmat_select_tile_n(). Exact N multiples pick the widest exact
@@ -5295,7 +5295,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
       tile_n == 64 ? api->gemm_cmat64 : NULL;
    if (!alt ||
        !hk_compute_alt_supported(dev, alt))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
 
    const uint64_t n_u = (uint32_t)n_i;
    const uint64_t k_u = (uint32_t)k_i;
@@ -5303,7 +5303,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    if (__builtin_mul_overflow(m_u, k_u, &a_elems) ||
        __builtin_mul_overflow(k_u, n_u, &b_elems) ||
        __builtin_mul_overflow(m_u, n_u, &c_elems))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
    const uint64_t a_bytes = a_elems * sizeof(uint32_t);
    const uint64_t b_bytes = b_elems * sizeof(uint32_t);
    const uint64_t c_bytes = c_elems * sizeof(uint32_t);
@@ -5314,12 +5314,12 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
        b_bytes > (uint64_t)INT32_MAX + 1 ||
        c_bytes > (uint64_t)INT32_MAX + 1 ||
        bias_bytes > (uint64_t)INT32_MAX + 1)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
 
    const uint32_t a_align = gemm->is_guarded ? 4 : 16;
    if ((gemm->reads[0].offset_B % a_align) || (gemm->reads[1].offset_B % 4) ||
        (bias_bytes && (gemm->reads[2].offset_B % 4)) || (gemm->output.offset_B % 4))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
 
    struct hk_storage_backing a_b, b_b, bs_b, c_b;
    if (!hk_check_storage_backing(desc, gemm->reads[0].set, gemm->reads[0].binding,
@@ -5328,11 +5328,11 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
                                  gemm->reads[1].offset_B, b_bytes, 4, &b_b) ||
        !hk_check_storage_backing(desc, gemm->output.set, gemm->output.binding,
                                  gemm->output.offset_B, c_bytes, 4, &c_b))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
    if (bias_bytes &&
        !hk_check_storage_backing(desc, gemm->reads[2].set, gemm->reads[2].binding,
                                  gemm->reads[2].offset_B, bias_bytes, 4, &bs_b))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
 
    if (!hk_intervals_disjoint(&a_b, gemm->reads[0].offset_B, a_bytes,
                               &c_b, gemm->output.offset_B, c_bytes) ||
@@ -5341,7 +5341,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
        (bias_bytes &&
         !hk_intervals_disjoint(&bs_b, gemm->reads[2].offset_B, bias_bytes,
                                &c_b, gemm->output.offset_B, c_bytes)))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
 
    enum hk_compute_pair_alt_kind chosen_kind =
       tile_n == 16 ? HK_COMPUTE_PAIR_ALT_GEMM_CMAT16 :
@@ -5463,7 +5463,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    const uint64_t gx = DIV_ROUND_UP(n_u, tile_n);
    const uint64_t gy = DIV_ROUND_UP(m_u, tile_m);
    if (gx > 65535 || gy > 65535)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-PAIR reject line %d\n", __LINE__); return normal; }
 
    grid->count[0] = (uint32_t)gx;
    grid->count[1] = (uint32_t)gy;
