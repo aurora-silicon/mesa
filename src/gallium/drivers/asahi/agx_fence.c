@@ -108,16 +108,10 @@ void
 agx_fence_reference(struct pipe_screen *pscreen, struct pipe_fence_handle **ptr,
                     struct pipe_fence_handle *fence)
 {
-   if (!ptr)
+   if (!ptr || !pscreen)
       return;
 
    struct pipe_fence_handle *old = *ptr;
-   if (!pscreen) {
-      if (!old)
-         *ptr = fence;
-      return;
-   }
-
    struct agx_device *dev = agx_device(pscreen);
 
    if (pipe_reference(old ? &old->reference : NULL,

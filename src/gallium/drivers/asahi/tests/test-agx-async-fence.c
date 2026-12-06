@@ -302,6 +302,14 @@ check_fence_null_args(struct pipe_screen *screen)
 
    struct pipe_fence_handle *f = NULL;
    agx_fence_reference(NULL, &f, NULL);
+   CHECK(f == NULL);
+   struct pipe_fence_handle *owner = agx_fence_create(ctx);
+   CHECK(owner);
+   agx_fence_reference(NULL, &f, owner);
+   CHECK(f == NULL);
+   CHECK(owner->reference.count == 1);
+   agx_fence_reference(screen, &owner, NULL);
+   CHECK(owner == NULL);
    agx_fence_reference(screen, NULL, NULL);
    CHECK(!agx_fence_finish(NULL, pctx, NULL, 0));
    CHECK(!agx_fence_finish(screen, pctx, NULL, 0));
