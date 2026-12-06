@@ -16617,7 +16617,6 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
           !nir->info.internal &&
           (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2 ||
            agx_chip_native_or_m5(dev->dev.chip))) {
-         const bool native_or_m5 = agx_chip_native_or_m5(dev->dev.chip);
          /* The queue fuses pairs wherever it can launch the fused shader
           * (hk_emit_fused_compute_dispatch()), AGX2 included. */
          const bool pair_chip = hk_compute_pair_fusion_chip(dev->dev.chip);
@@ -16657,12 +16656,12 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                      hk_nir_bind_depthwise_loop_bounds(depthwise_vec4_nir,
                                                        &pair.depthwise,
                                                        &depthwise_vec4_lb);
-               } else if (native_or_m5 && pair.role == HK_COMPUTE_PAIR_GEMM &&
+               } else if (pair.role == HK_COMPUTE_PAIR_GEMM &&
                           pair.gemm.cmat_valid &&
                           agx_chip_cooperative_matrix_supported(dev->dev.chip)) {
-                  /* Standalone cmat alternates are selected on native/M5
-                   * only (hk_select_gemm_cmat()): AGX2 would compile them
-                   * for nothing. */
+                  /* Standalone cmat alternates (hk_select_gemm_cmat()), on
+                   * AGX2 too: their only matrix op is the 8x8 f32
+                   * cmat_muladd_agx, which AGX2 emits. */
                   gemm_cmat16_nir = hk_nir_build_gemm_cmat_with_bound(
                      nir, &pair.gemm, 16, NULL, HK_COMPUTE_PAIR_DUAL_NONE,
                      NULL, false, NULL, NULL, &gemm_cmat16_lb);
