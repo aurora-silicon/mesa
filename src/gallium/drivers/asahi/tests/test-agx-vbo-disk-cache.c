@@ -470,6 +470,30 @@ test_disk_cache_validation(struct pipe_screen *pscreen, const char *submode)
       if (bad)
          destroy_cached_shader_test(&screen->dev, bad);
       CHECK(bad == NULL);
+
+      /* Signed negative MESA_SHADER_NONE (-1) must be rejected on both
+       * store (root and GS sub-shader) and retrieve. */
+      struct agx_uncompiled_shader neg_so = so;
+      neg_so.type = MESA_SHADER_NONE;
+      struct agx_compiled_shader neg_bin = orig;
+      neg_bin.stage = MESA_SHADER_NONE;
+      mem_cache_clear();
+      agx_disk_cache_store(cache, &neg_so, &key, &neg_bin);
+      disk_cache_wait_for_idle(cache);
+      CHECK(!mem_cache.valid);
+      CHECK(agx_disk_cache_retrieve(screen, &neg_so, &key) == NULL);
+
+      struct agx_uncompiled_shader gs_neg_so = so;
+      gs_neg_so.type = MESA_SHADER_GEOMETRY;
+      struct agx_compiled_shader gs_neg_pre = orig;
+      gs_neg_pre.stage = MESA_SHADER_NONE;
+      struct agx_compiled_shader gs_neg_bin = orig;
+      gs_neg_bin.stage = MESA_SHADER_GEOMETRY;
+      gs_neg_bin.pre_gs = &gs_neg_pre;
+      mem_cache_clear();
+      agx_disk_cache_store(cache, &gs_neg_so, &key, &gs_neg_bin);
+      disk_cache_wait_for_idle(cache);
+      CHECK(!mem_cache.valid);
    }
 
    /* 12. Corrupted push range (OOB table or offset+length past table size)
@@ -500,6 +524,32 @@ test_disk_cache_validation(struct pipe_screen *pscreen, const char *submode)
       bad_pr.table = AGX_SYSVAL_TABLE_ROOT;
       bad_pr.offset = (uint16_t)sizeof(struct agx_draw_uniforms);
       bad_pr.length = 8;
+      memcpy(corrupt + push_off, &bad_pr, sizeof(bad_pr));
+      disk_cache_put(cache, captured_key, corrupt, raw_size, NULL);
+      disk_cache_wait_for_idle(cache);
+      bad = agx_disk_cache_retrieve(screen, &so, &key);
+      if (bad)
+         destroy_cached_shader_test(&screen->dev, bad);
+      CHECK(bad == NULL);
+
+      /* Case C: push->uniform + push->length exceeding 512-half uniform file */
+      memcpy(corrupt, raw, raw_size);
+      bad_pr = orig.push[0];
+      bad_pr.uniform = AGX_MAX_PUSH_RANGES - 12;
+      bad_pr.length = 20;
+      memcpy(corrupt + push_off, &bad_pr, sizeof(bad_pr));
+      disk_cache_put(cache, captured_key, corrupt, raw_size, NULL);
+      disk_cache_wait_for_idle(cache);
+      bad = agx_disk_cache_retrieve(screen, &so, &key);
+      if (bad)
+         destroy_cached_shader_test(&screen->dev, bad);
+      CHECK(bad == NULL);
+
+      /* Case D: push->uniform == AGX_MAX_PUSH_RANGES (512) */
+      memcpy(corrupt, raw, raw_size);
+      bad_pr = orig.push[0];
+      bad_pr.uniform = AGX_MAX_PUSH_RANGES;
+      bad_pr.length = 2;
       memcpy(corrupt + push_off, &bad_pr, sizeof(bad_pr));
       disk_cache_put(cache, captured_key, corrupt, raw_size, NULL);
       disk_cache_wait_for_idle(cache);

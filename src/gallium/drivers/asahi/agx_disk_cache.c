@@ -90,7 +90,24 @@ push_ranges_valid(const struct agx_compiled_shader *binary)
          return false;
       if ((size_t)push->offset + (size_t)push->length * 2 > table_size)
          return false;
+      if ((uint32_t)push->uniform + (uint32_t)push->length >
+          AGX_MAX_PUSH_RANGES)
+         return false;
    }
+
+   return true;
+}
+
+static bool
+shader_info_valid(const struct agx_compiled_shader *binary)
+{
+   if (binary->b.info.agx3_uniform_dma_count > AGX3_UNIFORM_DMA_MAX_SPANS)
+      return false;
+
+   if (binary->stage == MESA_SHADER_FRAGMENT &&
+       binary->b.info.varyings.fs.nr_bindings >
+          ARRAY_SIZE(binary->b.info.varyings.fs.bindings))
+      return false;
 
    return true;
 }
@@ -98,7 +115,11 @@ push_ranges_valid(const struct agx_compiled_shader *binary)
 static bool
 can_serialize_shader(const struct agx_compiled_shader *binary, bool is_root_gs)
 {
-   if (!binary || binary->failed || binary->stage >= MESA_SHADER_STAGES)
+   if (!binary || binary->failed ||
+       (unsigned)binary->stage >= MESA_SHADER_STAGES)
+      return false;
+
+   if (!shader_info_valid(binary))
       return false;
 
    if (binary->b.info.binary_size && !binary->b.binary)
@@ -200,14 +221,15 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
 
    binary->stage = blob_read_uint8(blob);
    const uint8_t has_so = blob_read_uint8(blob);
-   if (blob->overrun || binary->stage >= MESA_SHADER_STAGES || has_so > 1)
+   if (blob->overrun || (unsigned)binary->stage >= MESA_SHADER_STAGES ||
+       has_so > 1)
       goto fail;
    if (is_root && binary->stage != uncompiled->type)
       goto fail;
    binary->so = has_so ? uncompiled : NULL;
 
    blob_copy_bytes(blob, &binary->b.info, sizeof(binary->b.info));
-   if (blob->overrun)
+   if (blob->overrun || !shader_info_valid(binary))
       goto fail;
 
    size_t size = binary->b.info.binary_size;
@@ -333,7 +355,7 @@ agx_disk_cache_store(struct disk_cache *cache,
 {
 #ifdef ENABLE_SHADER_CACHE
    if (!cache || !uncompiled || !key || !binary ||
-       uncompiled->type >= MESA_SHADER_STAGES)
+       (unsigned)uncompiled->type >= MESA_SHADER_STAGES)
       return;
 
    const bool is_root_gs = uncompiled->type == MESA_SHADER_GEOMETRY;
@@ -364,7 +386,8 @@ agx_disk_cache_retrieve(struct agx_screen *screen,
                         const union asahi_shader_key *key)
 {
 #ifdef ENABLE_SHADER_CACHE
-   if (!screen || !uncompiled || !key || uncompiled->type >= MESA_SHADER_STAGES)
+   if (!screen || !uncompiled || !key ||
+       (unsigned)uncompiled->type >= MESA_SHADER_STAGES)
       return NULL;
 
    struct disk_cache *cache = screen->disk_cache;
