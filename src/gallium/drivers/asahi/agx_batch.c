@@ -917,7 +917,15 @@ agx_get_batch_for_framebuffer(struct agx_context *ctx,
             submitted = cand_submitted;
          }
       }
-      assert(batch);
+      if (!batch) {
+         ctx->submit_quarantined = true;
+         p_atomic_set(&agx_screen(ctx->base.screen)->submit_quarantined, true);
+         const bool first_fault = !p_atomic_read(&ctx->any_faults);
+         p_atomic_set(&ctx->any_faults, true);
+         if (first_fault && ctx->reset.reset)
+            ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
+         return NULL;
+      }
 
       agx_sync_batch_for_reason(ctx, batch, "Too many batches");
    } while (batch->submit_quarantined);
@@ -935,6 +943,8 @@ agx_get_batch(struct agx_context *ctx)
 
    if (!ctx->batch || agx_batch_is_compute(ctx->batch)) {
       ctx->batch = agx_get_batch_for_framebuffer(ctx, &ctx->framebuffer);
+      if (unlikely(!ctx->batch))
+         return NULL;
       agx_dirty_all(ctx);
    }
 
@@ -2238,6 +2248,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_screen *screen = agx_screen(ctx->base.screen);
+
+   if (!batch)
+      return;
 
    /* Preserve strict FIFO ordering with any earlier coalesced batches. */
    if (ctx->pending.batches.size)

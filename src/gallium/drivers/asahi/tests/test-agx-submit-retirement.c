@@ -43,6 +43,7 @@ enum mode {
    SPLIT_REFUSED,
    POLL_WAIT_ERROR,
    SYNC_EINTR,
+   ALL_QUARANTINED,
    SUCCESS,
 };
 enum completion { ABSENT, PENDING, COMPLETE };
@@ -50,7 +51,7 @@ static struct {
    uint32_t handle;
    enum completion state;
    bool live;
-} fences[128];
+} fences[256];
 static unsigned fence_count, calls, blocking_waits, resets, interruptions;
 static enum mode mode;
 static bool split, wait_error;
@@ -112,12 +113,15 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout,
             return -EINVAL;
          if (fences[i].state == COMPLETE)
             continue;
-         CHECK(count == 1);
-         CHECK(probe && probe->refcnt == 1);
-         if (!during_wait) {
-            during_wait = agx_bo_create(device, probe_size, 0x4000, probe_flags,
-                                        "retirement allocation while pending");
-            CHECK(during_wait && during_wait != probe);
+         if (mode != ALL_QUARANTINED) {
+            CHECK(count == 1);
+            CHECK(probe && probe->refcnt == 1);
+            if (!during_wait) {
+               during_wait = agx_bo_create(device, probe_size, 0x4000,
+                                           probe_flags,
+                                           "retirement allocation while pending");
+               CHECK(during_wait && during_wait != probe);
+            }
          }
          if (!timeout) {
             if (mode == PROBE_WAIT_ERROR)
@@ -164,8 +168,10 @@ submit(struct agx_device *dev, struct drm_asahi_submit *s,
       CHECK(private_fence != out[0].handle);
       idx = track(private_fence);
    }
-   CHECK(fences[idx].state == ABSENT); /* fresh, never a prior generation */
-   if (mode == SUCCESS || mode == POLL_WAIT_ERROR || mode == SYNC_EINTR) {
+   CHECK(mode == ALL_QUARANTINED ||
+         fences[idx].state == ABSENT); /* fresh, never a prior generation */
+   if (mode == SUCCESS || mode == POLL_WAIT_ERROR || mode == SYNC_EINTR ||
+       mode == ALL_QUARANTINED) {
       enum completion st = mode == SUCCESS ? COMPLETE : PENDING;
       fences[idx].state = st;
       if (s->out_sync_count == 3)
@@ -597,6 +603,84 @@ check_sync_eintr(struct pipe_screen *screen)
 }
 
 static void
+check_all_quarantined(struct pipe_screen *screen)
+{
+   mode = ALL_QUARANTINED;
+   fence_count = calls = blocking_waits = resets = interruptions = 0;
+   compute_fence = private_fence = aggregate_batch = 0;
+   during_wait = NULL;
+   split = false;
+   wait_error = true;
+   device = agx_device(screen);
+   device->params.max_commands_per_submission = 64;
+   device->ops.submit = submit;
+
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   struct pipe_device_reset_callback cb = {.reset = reset};
+   pctx->set_device_reset_callback(pctx, &cb);
+
+   probe = agx_bo_create(device, probe_size, 0x4000, probe_flags,
+                         "all-quarantined probe");
+   CHECK(probe && probe->refcnt == 1);
+
+   /* Fill every batch slot with a submitted batch whose syncobj wait will fail
+    * permanently with -EIO. */
+   struct drm_asahi_cmd_render r = {0};
+   for (unsigned i = 0; i < AGX_MAX_BATCHES; ++i) {
+      struct agx_batch *batch = agx_get_batch(ctx);
+      CHECK(batch);
+      agx_batch_add_bo(batch, probe);
+      agx_batch_submit(ctx, batch, NULL, &r);
+      CHECK(agx_batch_is_submitted(batch));
+   }
+   agx_bo_unreference(device, probe);
+   CHECK(probe->refcnt == AGX_MAX_BATCHES);
+   unsigned submits_before = calls;
+
+   /* Acquiring another batch must quarantine every slot during eviction and
+    * return NULL without asserting, crashing, or reusing quarantined slots. */
+   CHECK(agx_get_batch(ctx) == NULL);
+   CHECK(agx_get_compute_batch(ctx) == NULL);
+   CHECK(ctx->submit_quarantined && ctx->any_faults && resets == 1);
+   CHECK(blocking_waits == AGX_MAX_BATCHES);
+   for (unsigned i = 0; i < AGX_MAX_BATCHES; ++i) {
+      CHECK(ctx->batches.slots[i].submit_quarantined);
+      CHECK(BITSET_TEST(ctx->batches.submitted, i));
+   }
+   CHECK(probe->refcnt == AGX_MAX_BATCHES);
+
+   /* Callers must propagate the fault cleanly without crashing or submitting. */
+   union pipe_color_union zero = {0};
+   pctx->clear(pctx, PIPE_CLEAR_COLOR0, 0xf, 0, NULL, &zero, 0.0, 0);
+   struct pipe_resource tmpl = {
+      .target = PIPE_BUFFER,
+      .format = PIPE_FORMAT_R8_UNORM,
+      .width0 = 64,
+      .height0 = 1,
+      .depth0 = 1,
+      .array_size = 1,
+      .bind = PIPE_BIND_CUSTOM,
+   };
+   struct pipe_resource *buf = screen->resource_create(screen, &tmpl);
+   CHECK(buf);
+   uint32_t fill = 0x12345678u;
+   pctx->clear_buffer(pctx, buf, 0, 64, &fill, sizeof(fill));
+   agx_copy_buffer_range(pctx, buf, 0, buf, 0, 64);
+   agx_batch_submit(ctx, agx_get_batch(ctx), NULL, &r);
+   CHECK(calls == submits_before && resets == 1);
+   CHECK(probe->refcnt == AGX_MAX_BATCHES);
+   pipe_resource_reference(&buf, NULL);
+
+   pctx->destroy(pctx);
+   CHECK(probe->refcnt == AGX_MAX_BATCHES);
+   probe = NULL;
+   wait_error = false;
+   mode = SUCCESS;
+}
+
+static void
 run_batch_hardening_checks(struct pipe_screen *screen)
 {
    check_split_refused(screen);
@@ -607,7 +691,8 @@ run_batch_hardening_checks(struct pipe_screen *screen)
    check_tile_prog_null(screen);
    check_poll_wait_err(screen);
    check_sync_eintr(screen);
-   printf("batch hardening checks: 8/8 PASS\n");
+   check_all_quarantined(screen);
+   printf("batch hardening checks: 9/9 PASS\n");
 }
 
 int
@@ -643,6 +728,8 @@ main(int argc, char **argv)
          check_poll_wait_err(screen);
       else if (strcmp(argv[1], "--check-sync-eintr") == 0)
          check_sync_eintr(screen);
+      else if (strcmp(argv[1], "--check-all-quarantined") == 0)
+         check_all_quarantined(screen);
       else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          return 2;
