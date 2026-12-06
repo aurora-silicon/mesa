@@ -216,6 +216,14 @@ main(void)
    test_native_mixed_epilog();
    test_pbe_queued_buffer_copy();
    test_gen9_interchange();
+   CHECK_CHIP(agx_chip_has_cap(AGX_CHIP_G16G, AGX_CAP_VARYING_OUTPUT_128),
+              AGX_CHIP_G16G);
+   CHECK_CHIP(agx_chip_max_vgt_output_components(AGX_CHIP_G16G) == 128,
+              AGX_CHIP_G16G);
+   CHECK_CHIP(agx_chip_max_uvs_user_words(AGX_CHIP_G16G) == 125,
+              AGX_CHIP_G16G);
+   CHECK_CHIP(agx_chip_max_uvs_words(AGX_CHIP_G16G) == 139,
+              AGX_CHIP_G16G);
 
    if (failures) {
       fprintf(stderr, "agx_chip_caps: %u of %u checks failed\n", failures,
