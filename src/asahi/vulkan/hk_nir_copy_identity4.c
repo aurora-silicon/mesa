@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <string.h>
 #include <stdlib.h>
 /* SPDX-License-Identifier: MIT */
 #include "hk_identity_copy4.h"
@@ -1068,6 +1069,22 @@ safe_nonunit_read(struct im2col_params *p, nir_scalar value, nir_scalar tap,
    return false;
 }
 
+static void
+m2bm_dump(nir_shader *nir, int line, const char *why)
+{
+   static int n;
+   const char *e = getenv("M2BM_IM2COL_DUMP");
+   if (!e || __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= atoi(e))
+      return;
+   fprintf(stderr, "M2BM-DUMP-BEGIN line %d %s wg=%ux%ux%u shared=%u ssbos=%u uniforms=%u\n",
+           line, why, nir->info.workgroup_size[0], nir->info.workgroup_size[1],
+           nir->info.workgroup_size[2], nir->info.shared_size, nir->info.num_ssbos,
+           nir->num_uniforms);
+   if (strcmp(why, "shape"))
+      nir_print_shader(nir, stderr);
+   fprintf(stderr, "M2BM-DUMP-END\n");
+}
+
 static bool
 match_im2col(nir_shader *nir, struct copy_buffer *src, struct copy_buffer *dst,
              struct im2col_params *params, bool *im2col_vec4_ok)
@@ -1078,7 +1095,7 @@ match_im2col(nir_shader *nir, struct copy_buffer *src, struct copy_buffer *dst,
        nir->info.shared_size != 0 ||
        nir->info.num_ssbos != 2 ||
        nir->num_uniforms > HK_COMPUTE_OPT_PUSH_BYTES)
-      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); m2bm_dump(nir, __LINE__, "shape"); return false; }
 
    nir_function_impl *impl = get_single_entrypoint_impl(nir);
    if (!impl || !acyclic(&impl->body, 16))
@@ -1086,13 +1103,13 @@ match_im2col(nir_shader *nir, struct copy_buffer *src, struct copy_buffer *dst,
 
    struct access_set ops = {0};
    if (!collect_accesses(impl, &ops))
-      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); m2bm_dump(nir, __LINE__, "rej"); return false; }
 
    nir_scalar dst_index;
    if (!match_buffer(ops.store, dst, &dst_index) ||
        dst->resource != nir_resource_type_read_write_storage_buffer ||
        !alu(dst_index, nir_op_iadd))
-      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); m2bm_dump(nir, __LINE__, "rej"); return false; }
 
    nir_scalar tap = {0}, row = {0};
    nir_scalar da = arg(dst_index, 0), db = arg(dst_index, 1);
@@ -1105,7 +1122,7 @@ match_im2col(nir_shader *nir, struct copy_buffer *src, struct copy_buffer *dst,
               coord(row, 1, nir->info.workgroup_size[1])) {
       tap = da;
    } else {
-      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); m2bm_dump(nir, __LINE__, "rej"); return false; }
    }
 
    nir_block *write_block = ops.store->instr.block;
