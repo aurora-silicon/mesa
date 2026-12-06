@@ -4104,10 +4104,14 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
                                uint8_t *ioto_map, uint64_t ioto_va,
                                size_t ioto_cap, size_t *ioto_used_out)
 {
-   if (dev && hk_fused_compute_agx2(dev))
-      return hk_emit_fused_compute_dispatch_agx2(dev, cs, s, p, ioto_map,
-                                                 ioto_va, ioto_cap,
-                                                 ioto_used_out);
+   if (dev && hk_fused_compute_agx2(dev)) {
+      bool ok = hk_emit_fused_compute_dispatch_agx2(dev, cs, s, p, ioto_map,
+                                                    ioto_va, ioto_cap,
+                                                    ioto_used_out);
+      if (getenv("M2BM_PAIR_DEBUG"))
+         fprintf(stderr, "M2BM-FUSE agx2 emit ok=%d\n", (int)ok);
+      return ok;
+   }
 
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
    size_t range_count = 0;
@@ -4424,7 +4428,7 @@ hk_select_im2col_vec4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
        !hk_compute_alt_supported(dev, alt) ||
        alt->b.info.workgroup_size[0] == 0 || alt->b.info.workgroup_size[1] == 0 ||
        alt->b.info.workgroup_size[2] == 0)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_im2col_vec4", __LINE__); return normal; }
 
    const bool has_border = info->border_width_offset != UINT16_MAX;
    int32_t bw = 0, bh = 0, iw = 0, ih = 0, kw = 0, pw = 0, ph = 0, sw = 0, sh = 0, ch = 0;
@@ -4439,12 +4443,12 @@ hk_select_im2col_vec4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
        !hk_read_push_i32(desc, info->stride_width_offset, &sw) ||
        !hk_read_push_i32(desc, info->stride_height_offset, &sh) ||
        !hk_read_push_i32(desc, info->channels_offset, &ch))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_im2col_vec4", __LINE__); return normal; }
    if ((has_border && (bw < 0 || bh < 0 || ih <= 0)) ||
        iw <= 0 || kw <= 0 || pw <= 0 || ph <= 0 || sw <= 0 || sh <= 0 || ch <= 0)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_im2col_vec4", __LINE__); return normal; }
    if ((iw % ch) != 0 || (kw % ch) != 0 || (pw % kw) != 0)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_im2col_vec4", __LINE__); return normal; }
    const bool use_vec4 =
       ((ch % 4) == 0 && (iw % 4) == 0 && (kw % 4) == 0 && (pw % 4) == 0);
    uint64_t bordered_iw = (uint32_t)iw;
@@ -4454,23 +4458,23 @@ hk_select_im2col_vec4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
       const uint64_t pad_x_tot = unit ? pad_x * 2 : pad_x;
       if (pad_x_tot > (uint64_t)INT32_MAX - (uint32_t)iw ||
           (uint32_t)bh > 0x3fffffffu || pad_x > 0x3fffffffu)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_im2col_vec4", __LINE__); return normal; }
       bordered_iw = (uint32_t)iw + pad_x_tot;
    }
    if (bordered_iw < (uint32_t)kw)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_im2col_vec4", __LINE__); return normal; }
    const uint64_t diff =
       bordered_iw / (uint32_t)ch - (uint32_t)kw / (uint32_t)ch;
    const uint64_t cols = diff / (uint32_t)sw + 1;
    if (cols == 0 || ((uint32_t)ph % cols) != 0)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_im2col_vec4", __LINE__); return normal; }
    const uint64_t rows_y = (uint32_t)ph / cols;
    const uint64_t kh = (uint32_t)pw / (uint32_t)kw;
    const uint64_t step_x = (uint64_t)(uint32_t)sw * (uint32_t)ch;
    if (rows_y == 0 || kh == 0 || step_x == 0 || step_x > (uint64_t)INT32_MAX ||
        (cols - 1) > ((uint64_t)INT32_MAX - (uint32_t)kw) / step_x ||
        (rows_y - 1) > ((uint64_t)INT32_MAX - kh) / (uint32_t)sh)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_im2col_vec4", __LINE__); return normal; }
    const uint64_t max_x = (cols - 1) * step_x + (uint32_t)kw;
    const uint64_t req_ih = (rows_y - 1) * (uint32_t)sh + kh;
 
@@ -4479,36 +4483,36 @@ hk_select_im2col_vec4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
        grid->count[1] < DIV_ROUND_UP((uint32_t)ph, info->local[1]) ||
        (uint64_t)grid->count[0] * info->local[0] > (uint64_t)INT32_MAX ||
        (uint64_t)grid->count[1] * info->local[1] > (uint64_t)INT32_MAX)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_im2col_vec4", __LINE__); return normal; }
 
    uint64_t src_bytes = 0;
    if (has_border) {
       src_bytes = (uint64_t)(uint32_t)iw * (uint32_t)ih * sizeof(uint32_t);
    } else {
       if (max_x > (uint64_t)(uint32_t)iw)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_im2col_vec4", __LINE__); return normal; }
       src_bytes = req_ih * (uint32_t)iw * sizeof(uint32_t);
    }
    const uint64_t dst_bytes = (uint64_t)(uint32_t)pw * (uint32_t)ph * sizeof(uint32_t);
    if (src_bytes > (uint64_t)INT32_MAX + 1 || dst_bytes > (uint64_t)INT32_MAX + 1)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_im2col_vec4", __LINE__); return normal; }
 
    const uint32_t align_B = use_vec4 ? 16 : 4;
    struct hk_storage_backing src_b, dst_b;
    if (!hk_check_storage_backing(desc, info->src_set, info->src_binding, 0, src_bytes, align_B, &src_b) ||
        !hk_check_storage_backing(desc, info->dst_set, info->dst_binding, 0, dst_bytes, align_B, &dst_b))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_im2col_vec4", __LINE__); return normal; }
 
    /* Reject overlap between source and destination buffers. */
    if (!hk_intervals_disjoint(&src_b, 0, src_bytes, &dst_b, 0, dst_bytes))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_im2col_vec4", __LINE__); return normal; }
 
    const uint32_t x_units = DIV_ROUND_UP((uint32_t)kw, 4u);
    const uint64_t gx = DIV_ROUND_UP(x_units, alt->b.info.workgroup_size[0]);
    const uint64_t gy = DIV_ROUND_UP(cols, alt->b.info.workgroup_size[1]);
    const uint64_t gz = DIV_ROUND_UP(DIV_ROUND_UP(rows_y, 4u), alt->b.info.workgroup_size[2]);
    if (gx > 65535 || gy > 65535 || gz > 65535)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_im2col_vec4", __LINE__); return normal; }
 
    grid->count[0] = (uint32_t)gx;
    grid->count[1] = (uint32_t)gy;
@@ -4637,11 +4641,11 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
        !hk_identity_copy4_supported_local(info->local) ||
        memcmp(info->local, normal->b.info.workgroup_size, sizeof(info->local)) ||
        grid->count[2] != 1)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
    if ((uint64_t)grid->count[0] * info->local[0] > (uint64_t)INT32_MAX ||
        (uint64_t)grid->count[1] * info->local[1] > (uint64_t)INT32_MAX)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
    struct hk_shader *alt = NULL;
    uint32_t new_grid[3] = {0, 0, 0};
@@ -4660,11 +4664,11 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
           !hk_read_push_i32(desc, info->dst_stride_q_off, &dst_sq) ||
           (info->dst_off_x_off != UINT16_MAX &&
            !hk_read_push_i32(desc, info->dst_off_x_off, &dst_ox)))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
       if (dim_n <= 0 || dim_h <= 0 || dim_q <= 0 || dim_c <= 0 ||
           dst_sy < 0 || dst_sq < 0 || dst_ox < 0)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
       uint64_t x_lim = 0, y_lim = 0, src_elems = 0;
       if (__builtin_mul_overflow((uint64_t)(uint32_t)dim_q, (uint64_t)(uint32_t)dim_c, &x_lim) ||
@@ -4672,17 +4676,17 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
           x_lim > (uint64_t)INT32_MAX || y_lim > (uint64_t)INT32_MAX ||
           __builtin_mul_overflow(y_lim, x_lim, &src_elems) ||
           src_elems > (uint64_t)INT32_MAX / 4u)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
       if (grid->count[0] < DIV_ROUND_UP((uint32_t)x_lim, info->local[0]) ||
           grid->count[1] < DIV_ROUND_UP((uint32_t)y_lim, info->local[1]))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
       /* Require distinct destination elements so vectorized stores match scalar order. */
       uint64_t q_span = 0, y_span = 0;
       if (__builtin_mul_overflow((uint64_t)(uint32_t)(dim_q - 1), (uint64_t)(uint32_t)dst_sq, &q_span) ||
           __builtin_mul_overflow(y_lim - 1, (uint64_t)(uint32_t)dst_sy, &y_span))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
       const bool non_overlap_qy =
          (dim_q == 1 || (uint64_t)(uint32_t)dst_sq >= (uint64_t)(uint32_t)dim_c) &&
          (y_lim == 1 || (uint64_t)(uint32_t)dst_sy >= q_span + (uint64_t)(uint32_t)dim_c);
@@ -4690,14 +4694,14 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
          (y_lim == 1 || (uint64_t)(uint32_t)dst_sy >= (uint64_t)(uint32_t)dim_c) &&
          (dim_q == 1 || (uint64_t)(uint32_t)dst_sq >= y_span + (uint64_t)(uint32_t)dim_c);
       if (!non_overlap_qy && !non_overlap_yq)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
       uint64_t dst_max = 0;
       if (__builtin_add_overflow(q_span, y_span, &dst_max) ||
           __builtin_add_overflow(dst_max, (uint64_t)(uint32_t)dst_ox, &dst_max) ||
           __builtin_add_overflow(dst_max, (uint64_t)(uint32_t)(dim_c - 1), &dst_max) ||
           dst_max >= (uint64_t)INT32_MAX / 4u)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
       const bool contig = (dst_sq == dim_c);
       if (contig || dim_c == 1 || dim_c == 2 || dim_c == 4) {
@@ -4711,7 +4715,7 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
          const uint32_t x_cnt = contig ? (uint32_t)(x_lim / vec) : (uint32_t)dim_q;
          if (!alt->b.info.workgroup_size[0] || !alt->b.info.workgroup_size[1] ||
              alt->b.info.workgroup_size[2] != 1)
-            return normal;
+            { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
          new_grid[0] = DIV_ROUND_UP(x_cnt, alt->b.info.workgroup_size[0]);
          new_grid[1] = DIV_ROUND_UP((uint32_t)y_lim, alt->b.info.workgroup_size[1]);
          new_grid[2] = 1;
@@ -4719,7 +4723,7 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
          alt = api->tensor_op_secondary;
          if (!alt || !alt->b.info.workgroup_size[0] || !alt->b.info.workgroup_size[1] ||
              !alt->b.info.workgroup_size[2])
-            return normal;
+            { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
          const uint32_t or_all =
             (uint32_t)dim_c | (uint32_t)dst_ox | (uint32_t)dst_sy | (uint32_t)dst_sq;
          const unsigned vec = ((or_all & 3u) == 0) ? 4u : (((or_all & 1u) == 0) ? 2u : 1u);
@@ -4744,11 +4748,11 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
           !hk_read_push_i32(desc, info->dst_stride_y_off, &dst_sn) ||
           (info->dst_off_x_off != UINT16_MAX &&
            !hk_read_push_i32(desc, info->dst_off_x_off, &dst_yo)))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
       if (dim_n <= 0 || dim_h <= 0 || dim_w <= 0 || dim_c <= 0 ||
           dst_sn < 0 || dst_yo < 0 || (dim_n > 1 && dst_sn < dim_h))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
       uint64_t x_lim = 0, y_lim = 0, src_elems = 0;
       if (__builtin_mul_overflow((uint64_t)(uint32_t)dim_w, (uint64_t)(uint32_t)dim_c, &x_lim) ||
@@ -4756,11 +4760,11 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
           x_lim > (uint64_t)INT32_MAX || y_lim > (uint64_t)INT32_MAX ||
           __builtin_mul_overflow(y_lim, x_lim, &src_elems) ||
           src_elems > (uint64_t)INT32_MAX / 4u)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
       if (grid->count[0] < DIV_ROUND_UP((uint32_t)x_lim, info->local[0]) ||
           grid->count[1] < DIV_ROUND_UP((uint32_t)y_lim, info->local[1]))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
       uint64_t dst_row_max = 0, dst_min_el = 0, dst_end_el = 0;
       if (__builtin_mul_overflow((uint64_t)(uint32_t)(dim_n - 1), (uint64_t)(uint32_t)dst_sn, &dst_row_max) ||
@@ -4769,7 +4773,7 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
           __builtin_mul_overflow((uint64_t)(uint32_t)dst_yo, x_lim, &dst_min_el) ||
           __builtin_mul_overflow(dst_row_max + 1u, x_lim, &dst_end_el) ||
           dst_end_el > (uint64_t)INT32_MAX / 4u)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
       bool use_1d = false;
       if (dim_n == 1 && ((src_elems & 3u) == 0) && ((dst_min_el & 3u) == 0) &&
@@ -4793,7 +4797,7 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
          alt = api->tensor_op_secondary;
          if (!alt || !alt->b.info.workgroup_size[0] || !alt->b.info.workgroup_size[1] ||
              !alt->b.info.workgroup_size[2])
-            return normal;
+            { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
          const unsigned vec = ((x_lim & 3u) == 0) ? 4u : (((x_lim & 1u) == 0) ? 2u : 1u);
          align = vec * 4u;
          const uint32_t x_units = (uint32_t)(x_lim / vec);
@@ -4814,7 +4818,7 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
           !hk_read_push_i32(desc, info->dst_stride_y_off, &in_w) ||
           !hk_read_push_i32(desc, info->dst_stride_q_off, &sx_bits) ||
           !hk_read_push_i32(desc, info->scale_y_off, &sy_bits))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
       float scale_x = 0.0f, scale_y = 0.0f;
       memcpy(&scale_x, &sx_bits, sizeof(scale_x));
@@ -4822,14 +4826,14 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
       if (out_w <= 0 || out_h <= 0 || ch <= 0 || in_w <= 0 ||
           !isfinite(scale_x) || !isfinite(scale_y) ||
           scale_x < 0.0f || scale_y < 0.0f)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
       const float max_sx_f = floorf((float)(out_w - 1) * scale_x);
       const float max_sy_f = floorf((float)(out_h - 1) * scale_y);
       if (!isfinite(max_sx_f) || !isfinite(max_sy_f) ||
           max_sx_f < 0.0f || max_sx_f >= (float)in_w ||
           max_sy_f < 0.0f || max_sy_f > (float)(INT32_MAX / 4))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
       uint64_t x_lim = 0, dst_elems = 0, src_px = 0, src_elems = 0;
       const uint64_t max_sx = (uint64_t)(int32_t)max_sx_f;
@@ -4842,16 +4846,16 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
           __builtin_add_overflow(src_px, max_sx + 1u, &src_px) ||
           __builtin_mul_overflow(src_px, (uint64_t)(uint32_t)ch, &src_elems) ||
           src_elems > (uint64_t)INT32_MAX / 4u)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
       if (grid->count[0] < DIV_ROUND_UP((uint32_t)x_lim, info->local[0]) ||
           grid->count[1] < DIV_ROUND_UP((uint32_t)out_h, info->local[1]))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
       alt = api->tensor_op_primary;
       if (!alt->b.info.workgroup_size[0] || !alt->b.info.workgroup_size[1] ||
           !alt->b.info.workgroup_size[2])
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
       const unsigned vec = ((ch & 3) == 0) ? 4u : (((ch & 1) == 0) ? 2u : 1u);
       align = vec * 4u;
       const uint32_t c_units = (uint32_t)ch / vec;
@@ -4863,20 +4867,20 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
       dst_start = 0;
       dst_bytes = dst_elems * sizeof(uint32_t);
    } else {
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
    }
 
    if (!hk_compute_alt_supported(dev, alt) ||
        !new_grid[0] || new_grid[0] > 65535u ||
        !new_grid[1] || new_grid[1] > 65535u ||
        !new_grid[2] || new_grid[2] > 65535u)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
    struct hk_storage_backing src_b, dst_b;
    if (!hk_check_storage_backing(desc, info->src_set, info->src_binding, 0, src_bytes, align, &src_b) ||
        !hk_check_storage_backing(desc, info->dst_set, info->dst_binding, dst_start, dst_bytes, align, &dst_b) ||
        !hk_intervals_disjoint(&src_b, 0, src_bytes, &dst_b, dst_start, dst_bytes))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_tensor_op", __LINE__); return normal; }
 
    grid->count[0] = new_grid[0];
    grid->count[1] = new_grid[1];
@@ -4897,16 +4901,16 @@ hk_select_identity_copy4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!copy)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
    if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
         !agx_chip_native_or_m5(dev->dev.chip)) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
    if (grid->mode != AGX_CDM_MODE_DIRECT || desc->root.cs.base_group[0] ||
        desc->root.cs.base_group[1] || desc->root.cs.base_group[2])
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
    if (!hk_compute_alt_supported(dev, copy))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
 
    const struct hk_identity_copy4 *info = &api->identity_copy4_info;
    if (!hk_identity_copy4_supported_local(info->local) ||
@@ -4914,7 +4918,7 @@ hk_select_identity_copy4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
        copy->b.info.workgroup_size[0] == 0 ||
        copy->b.info.workgroup_size[1] == 0 ||
        copy->b.info.workgroup_size[2] != 1)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
 
    if (info->kind == HK_IDENTITY_COPY4_PAD4) {
       int32_t in_s[4], out_s[4];
@@ -4922,20 +4926,20 @@ hk_select_identity_copy4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
          if (!hk_read_push_i32(desc, info->in_shape_off[d], &in_s[d]) ||
              !hk_read_push_i32(desc, info->out_shape_off[d], &out_s[d]) ||
              in_s[d] <= 0 || out_s[d] <= 0)
-            return normal;
+            { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
       }
       if ((in_s[3] % 4) != 0 || (out_s[3] % 4) != 0)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
       uint64_t in_elems = 1, out_elems = 1;
       for (unsigned d = 0; d < 4; ++d) {
          if (__builtin_mul_overflow(in_elems, (uint64_t)(uint32_t)in_s[d], &in_elems) ||
              __builtin_mul_overflow(out_elems, (uint64_t)(uint32_t)out_s[d], &out_elems))
-            return normal;
+            { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
       }
       const uint64_t in_bytes = in_elems * sizeof(uint32_t);
       const uint64_t out_bytes = out_elems * sizeof(uint32_t);
       if (in_elems > (uint64_t)INT32_MAX / 4 || out_elems > (uint64_t)INT32_MAX / 4)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
       const uint64_t orig_x = (uint64_t)(uint32_t)out_s[2] * (uint32_t)out_s[3];
       const uint64_t orig_y = (uint64_t)(uint32_t)out_s[0] * (uint32_t)out_s[1];
       if (grid->count[2] != 1 ||
@@ -4944,7 +4948,7 @@ hk_select_identity_copy4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
           grid->count[1] < DIV_ROUND_UP((uint32_t)orig_y, info->local[1]) ||
           (uint64_t)grid->count[0] * info->local[0] > (uint64_t)INT32_MAX ||
           (uint64_t)grid->count[1] * info->local[1] > (uint64_t)INT32_MAX)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
       uint32_t max_pad_idx = 0;
       for (unsigned d = 0; d < 4; ++d)
          max_pad_idx = MAX2(max_pad_idx, info->pad_idx[d]);
@@ -4953,15 +4957,15 @@ hk_select_identity_copy4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
       if (!hk_check_storage_backing(desc, info->src_set, info->src_binding, 0, in_bytes, 16, &src_b) ||
           !hk_check_storage_backing(desc, info->pad_set, info->pad_binding, 0, pad_bytes, 4, &pad_b) ||
           !hk_check_storage_backing(desc, info->dst_set, info->dst_binding, 0, out_bytes, 16, &dst_b))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
       if (!hk_intervals_disjoint(&src_b, 0, in_bytes, &dst_b, 0, out_bytes) ||
           !hk_intervals_disjoint(&pad_b, 0, pad_bytes, &dst_b, 0, out_bytes))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
 
       const uint64_t out_x = (uint64_t)(uint32_t)out_s[2] * ((uint32_t)out_s[3] / 4);
       const uint64_t out_y = (uint64_t)(uint32_t)out_s[0] * (uint32_t)out_s[1];
       if (out_x > UINT32_MAX || out_y > UINT32_MAX)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
       if (cert_out) {
          *cert_out = (struct hk_copy4_dispatch_cert){
             .role = HK_COMPUTE_PAIR_PAD4,
@@ -4986,7 +4990,7 @@ hk_select_identity_copy4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    }
 
    if (copy->b.info.workgroup_size[1] != 1)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
 
    uint64_t bytes = 0;
    uint64_t src_start = 0, dst_start = 0;
@@ -5001,35 +5005,35 @@ hk_select_identity_copy4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
               info->kind == HK_IDENTITY_COPY4_LINEAR_FADD) {
       int32_t count = 0;
       if (!hk_read_push_i32(desc, info->count_offset, &count))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
       if (count <= 0 || (count % 4) != 0)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
       if (grid->count[1] != 1 || grid->count[2] != 1 ||
           grid->count[0] < DIV_ROUND_UP((uint32_t)count, info->local[0]) ||
           (uint64_t)grid->count[0] * info->local[0] > (uint64_t)INT32_MAX)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
       bytes = (uint64_t)(uint32_t)count * sizeof(uint32_t);
       if (bytes > (uint64_t)INT32_MAX + 1)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
       if (info->kind == HK_IDENTITY_COPY4_LINEAR_OFFSET) {
          int32_t so = 0, doff = 0;
          if (!hk_read_push_i32(desc, info->src_offset_offset, &so) ||
              !hk_read_push_i32(desc, info->dst_offset_offset, &doff))
-            return normal;
+            { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
          if (so < 0 || doff < 0 || (so % 4) != 0 || (doff % 4) != 0 ||
              (uint64_t)(uint32_t)so + (uint32_t)count > (uint64_t)INT32_MAX ||
              (uint64_t)(uint32_t)doff + (uint32_t)count > (uint64_t)INT32_MAX)
-            return normal;
+            { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
          src_start = (uint64_t)(uint32_t)so * sizeof(uint32_t);
          dst_start = (uint64_t)(uint32_t)doff * sizeof(uint32_t);
       }
    } else {
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
    }
 
    const unsigned nsrc = info->src_count ? info->src_count : 1;
    if (nsrc > 2)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
    const uint8_t sets[3] = {info->src_set, info->src1_set, info->dst_set};
    const uint16_t bindings[3] = {info->src_binding, info->src1_binding, info->dst_binding};
    const uint64_t starts[3] = {src_start, src_start, dst_start};
@@ -5038,7 +5042,7 @@ hk_select_identity_copy4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
       if (i == 1 && nsrc < 2)
          continue;
       if (!hk_check_storage_backing(desc, sets[i], bindings[i], starts[i], bytes, 16, &backings[i]))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
    }
 
    const bool kind_allows_inplace =
@@ -5047,7 +5051,7 @@ hk_select_identity_copy4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    bool same_src0_dst = false;
    if (!hk_copy4_classify_intervals(kind_allows_inplace, nsrc, backings, src_start,
                                     dst_start, bytes, &same_src0_dst))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_identity_copy4", __LINE__); return normal; }
 
    if (cert_out && nsrc == 1) {
       *cert_out = (struct hk_copy4_dispatch_cert){
@@ -5093,26 +5097,26 @@ hk_select_depthwise_vec4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!alt || !api->compute_pair ||
        api->compute_pair->role != HK_COMPUTE_PAIR_DEPTHWISE)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_depthwise_vec4", __LINE__); return normal; }
    if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
         !agx_chip_native_or_m5(dev->dev.chip)) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_depthwise_vec4", __LINE__); return normal; }
    if (grid->mode != AGX_CDM_MODE_DIRECT ||
        !hk_nir_dispatch_zero_base(desc->root.cs.base_group))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_depthwise_vec4", __LINE__); return normal; }
    if (!hk_compute_alt_supported(dev, alt) ||
        alt->b.info.workgroup_size[0] == 0 || alt->b.info.workgroup_size[1] == 0 ||
        alt->b.info.workgroup_size[2] == 0)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_depthwise_vec4", __LINE__); return normal; }
 
    const struct hk_nir_depthwise_output *dw = &api->compute_pair->depthwise;
    if (!dw->vec4_valid || dw->push_bytes > HK_COMPUTE_OPT_PUSH_BYTES)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_depthwise_vec4", __LINE__); return normal; }
    if (dw->local_size[0] != normal->b.info.workgroup_size[0] ||
        dw->local_size[1] != normal->b.info.workgroup_size[1] ||
        dw->local_size[2] != normal->b.info.workgroup_size[2])
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_depthwise_vec4", __LINE__); return normal; }
 
    int32_t iw, ih, ow, oh, kw, kh, sx, sy, dx, dy, px, py, ch, has_bias = 0;
    if (!hk_read_push_i32(desc, dw->input_width_offset_B, &iw) ||
@@ -5128,12 +5132,12 @@ hk_select_depthwise_vec4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
        !hk_read_push_i32(desc, dw->pad_x_offset_B, &px) ||
        !hk_read_push_i32(desc, dw->pad_y_offset_B, &py) ||
        !hk_read_push_i32(desc, dw->channels_offset_B, &ch))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_depthwise_vec4", __LINE__); return normal; }
    if (dw->has_bias_buffer) {
       if (dw->has_bias_offset_B == UINT32_MAX)
          has_bias = 1;
       else if (!hk_read_push_i32(desc, dw->has_bias_offset_B, &has_bias))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_depthwise_vec4", __LINE__); return normal; }
    }
 
    if (iw <= 0 || ih <= 0 || ow <= 0 || oh <= 0 || kw <= 0 || kh <= 0 ||
@@ -5142,7 +5146,7 @@ hk_select_depthwise_vec4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
        (uint64_t)ow * (uint32_t)sx + (uint64_t)kw * (uint32_t)dx > 0x3fffffffu ||
        (uint64_t)oh * (uint32_t)sy + (uint64_t)kh * (uint32_t)dy > 0x3fffffffu ||
        ch <= 0 || (ch % 4) != 0 || (has_bias != 0 && has_bias != 1))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_depthwise_vec4", __LINE__); return normal; }
 
    const uint64_t orig_x = (uint64_t)(uint32_t)ow * (uint32_t)ch;
    if (orig_x > (uint64_t)INT32_MAX ||
@@ -5151,7 +5155,7 @@ hk_select_depthwise_vec4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
        grid->count[1] < DIV_ROUND_UP((uint32_t)oh, dw->local_size[1]) ||
        (uint64_t)grid->count[0] * dw->local_size[0] > (uint64_t)INT32_MAX ||
        (uint64_t)grid->count[1] * dw->local_size[1] > (uint64_t)INT32_MAX)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_depthwise_vec4", __LINE__); return normal; }
 
    const uint64_t in_bytes = (uint64_t)(uint32_t)iw * (uint32_t)ih * (uint32_t)ch * sizeof(uint32_t);
    const uint64_t wt_bytes = (uint64_t)(uint32_t)kw * (uint32_t)kh * (uint32_t)ch * sizeof(uint32_t);
@@ -5159,11 +5163,11 @@ hk_select_depthwise_vec4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    const uint64_t out_bytes = orig_x * (uint32_t)oh * sizeof(uint32_t);
    if (in_bytes > (uint64_t)INT32_MAX + 1 || wt_bytes > (uint64_t)INT32_MAX + 1 ||
        out_bytes > (uint64_t)INT32_MAX + 1)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_depthwise_vec4", __LINE__); return normal; }
 
    if ((dw->reads[0].offset_B | dw->reads[1].offset_B |
         (has_bias ? dw->reads[2].offset_B : 0) | dw->output.offset_B) % 16)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_depthwise_vec4", __LINE__); return normal; }
 
    struct hk_storage_backing in_b, wt_b, bs_b, out_b;
    if (!hk_check_storage_backing(desc, dw->reads[0].set, dw->reads[0].binding,
@@ -5172,11 +5176,11 @@ hk_select_depthwise_vec4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
                                  dw->reads[1].offset_B, wt_bytes, 16, &wt_b) ||
        !hk_check_storage_backing(desc, dw->output.set, dw->output.binding,
                                  dw->output.offset_B, out_bytes, 16, &out_b))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_depthwise_vec4", __LINE__); return normal; }
    if (has_bias &&
        !hk_check_storage_backing(desc, dw->reads[2].set, dw->reads[2].binding,
                                  dw->reads[2].offset_B, bs_bytes, 16, &bs_b))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_depthwise_vec4", __LINE__); return normal; }
 
    if (!hk_intervals_disjoint(&in_b, dw->reads[0].offset_B, in_bytes,
                               &out_b, dw->output.offset_B, out_bytes) ||
@@ -5185,16 +5189,16 @@ hk_select_depthwise_vec4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
        (has_bias &&
         !hk_intervals_disjoint(&bs_b, dw->reads[2].offset_B, bs_bytes,
                                &out_b, dw->output.offset_B, out_bytes)))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_depthwise_vec4", __LINE__); return normal; }
 
    const uint64_t out_pairs = DIV_ROUND_UP((uint64_t)(uint32_t)ow, 2);
    if (out_pairs > UINT32_MAX)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_depthwise_vec4", __LINE__); return normal; }
    const uint32_t gx = DIV_ROUND_UP((uint32_t)ch / 4, alt->b.info.workgroup_size[0]);
    const uint32_t gy = DIV_ROUND_UP((uint32_t)out_pairs, alt->b.info.workgroup_size[1]);
    const uint32_t gz = DIV_ROUND_UP((uint32_t)oh, alt->b.info.workgroup_size[2]);
    if (gx > 65535 || gy > 65535 || gz > 65535)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_depthwise_vec4", __LINE__); return normal; }
    grid->count[0] = gx;
    grid->count[1] = gy;
    grid->count[2] = gz;
@@ -5225,57 +5229,57 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    if ((!api->gemm_cmat16 && !api->gemm_cmat32 && !api->gemm_cmat64) ||
        !api->compute_pair ||
        api->compute_pair->role != HK_COMPUTE_PAIR_GEMM)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
    if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
         !agx_chip_native_or_m5(dev->dev.chip)) ||
        !agx_chip_cooperative_matrix_supported(dev->dev.chip) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
    if (grid->mode != AGX_CDM_MODE_DIRECT || desc->root.cs.base_group[0] ||
        desc->root.cs.base_group[1] || desc->root.cs.base_group[2] ||
        grid->count[2] != 1)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
 
    const struct hk_nir_gemm_output *gemm = &api->compute_pair->gemm;
    if (!gemm->cmat_valid || gemm->push_bytes > HK_COMPUTE_OPT_PUSH_BYTES ||
        gemm->local_size[0] != normal->b.info.workgroup_size[0] ||
        gemm->local_size[1] != normal->b.info.workgroup_size[1] ||
        gemm->local_size[2] != normal->b.info.workgroup_size[2])
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
 
    int32_t m_i = 0, n_i = 0, k_i = 0, bias_mode = 2;
    if (!hk_read_push_i32(desc, gemm->n_offset_B, &n_i) ||
        !hk_read_push_i32(desc, gemm->k_offset_B, &k_i))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
    if (n_i <= 0 || k_i <= 0)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
 
    if (gemm->has_bias_mode) {
       if (!hk_read_push_i32(desc, gemm->bias_mode_offset_B, &bias_mode))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
       if (bias_mode < 0 || bias_mode > 2 ||
           !(gemm->bias_mode_mask & (1u << bias_mode)))
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
    } else if (gemm->has_bias_buffer) {
       if (gemm->bias_mode_mask == (1u << 0))
          bias_mode = 0;
       else if (gemm->bias_mode_mask == (1u << 1))
          bias_mode = 1;
       else
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
    }
 
    uint64_t m_u = 0;
    if (gemm->is_guarded) {
       if (!hk_read_push_i32(desc, gemm->m_offset_B, &m_i) || m_i <= 0)
-         return normal;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
       m_u = (uint32_t)m_i;
    } else {
       m_u = (uint64_t)grid->count[1] * 32;
    }
    if (!hk_gemm_cmat_dispatch_dims_ok(gemm->is_guarded, m_u, (uint32_t)n_i,
                                       (uint32_t)k_i, grid->count))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
 
    /* Tile-width selection (all 128t, 4 KiB shared A): see
     * hk_gemm_cmat_select_tile_n(). Exact N multiples pick the widest exact
@@ -5291,7 +5295,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
       tile_n == 64 ? api->gemm_cmat64 : NULL;
    if (!alt ||
        !hk_compute_alt_supported(dev, alt))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
 
    const uint64_t n_u = (uint32_t)n_i;
    const uint64_t k_u = (uint32_t)k_i;
@@ -5299,7 +5303,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    if (__builtin_mul_overflow(m_u, k_u, &a_elems) ||
        __builtin_mul_overflow(k_u, n_u, &b_elems) ||
        __builtin_mul_overflow(m_u, n_u, &c_elems))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
    const uint64_t a_bytes = a_elems * sizeof(uint32_t);
    const uint64_t b_bytes = b_elems * sizeof(uint32_t);
    const uint64_t c_bytes = c_elems * sizeof(uint32_t);
@@ -5310,12 +5314,12 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
        b_bytes > (uint64_t)INT32_MAX + 1 ||
        c_bytes > (uint64_t)INT32_MAX + 1 ||
        bias_bytes > (uint64_t)INT32_MAX + 1)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
 
    const uint32_t a_align = gemm->is_guarded ? 4 : 16;
    if ((gemm->reads[0].offset_B % a_align) || (gemm->reads[1].offset_B % 4) ||
        (bias_bytes && (gemm->reads[2].offset_B % 4)) || (gemm->output.offset_B % 4))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
 
    struct hk_storage_backing a_b, b_b, bs_b, c_b;
    if (!hk_check_storage_backing(desc, gemm->reads[0].set, gemm->reads[0].binding,
@@ -5324,11 +5328,11 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
                                  gemm->reads[1].offset_B, b_bytes, 4, &b_b) ||
        !hk_check_storage_backing(desc, gemm->output.set, gemm->output.binding,
                                  gemm->output.offset_B, c_bytes, 4, &c_b))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
    if (bias_bytes &&
        !hk_check_storage_backing(desc, gemm->reads[2].set, gemm->reads[2].binding,
                                  gemm->reads[2].offset_B, bias_bytes, 4, &bs_b))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
 
    if (!hk_intervals_disjoint(&a_b, gemm->reads[0].offset_B, a_bytes,
                               &c_b, gemm->output.offset_B, c_bytes) ||
@@ -5337,7 +5341,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
        (bias_bytes &&
         !hk_intervals_disjoint(&bs_b, gemm->reads[2].offset_B, bias_bytes,
                                &c_b, gemm->output.offset_B, c_bytes)))
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
 
    enum hk_compute_pair_alt_kind chosen_kind =
       tile_n == 16 ? HK_COMPUTE_PAIR_ALT_GEMM_CMAT16 :
@@ -5459,7 +5463,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    const uint64_t gx = DIV_ROUND_UP(n_u, tile_n);
    const uint64_t gy = DIV_ROUND_UP(m_u, tile_m);
    if (gx > 65535 || gy > 65535)
-      return normal;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-REJ %s line %d\n", "hk_select_gemm_cmat", __LINE__); return normal; }
 
    grid->count[0] = (uint32_t)gx;
    grid->count[1] = (uint32_t)gy;
@@ -5581,6 +5585,13 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                                  selected->b.info.workgroup_size[1],
                                  selected->b.info.workgroup_size[2]);
    }
+   if (getenv("M2BM_PAIR_DEBUG") && api &&
+       (api->identity_copy4 || api->tensor_op_primary || api->compute_pair))
+      fprintf(stderr, "M2BM-SEL %s role=%d copy4=%d tensor=%d alt_kind=%d\n",
+              selected != s ? "ALT" : "normal",
+              api->compute_pair ? (int)api->compute_pair->role : -1,
+              api->identity_copy4 != NULL, api->tensor_op_primary != NULL,
+              (int)selected_alt_kind);
 
    if (!agx_is_indirect(grid) && !in_threads) {
       grid.count[0] *= local_size.x;
