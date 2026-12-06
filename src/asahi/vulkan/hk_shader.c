@@ -16317,8 +16317,13 @@ hk_compile_identity_copy4(struct hk_device *dev,
         !agx_chip_native_or_m5(dev->dev.chip)) ||
        info->stage != MESA_SHADER_COMPUTE || info->nir->info.internal ||
        hk_set_layouts_use_buffers(info->set_layout_count, info->set_layouts) ||
-       !hk_nir_copy_identity4_may_match(info->nir))
+       !hk_nir_copy_identity4_may_match(info->nir)) {
+      if (getenv("M2BM_PAIR_DEBUG") && info->stage == MESA_SHADER_COMPUTE)
+         fprintf(stderr, "M2BM-COPY4 early ssbos=%u may_match=%d buffers=%d\n",
+                 info->nir->info.num_ssbos, (int)hk_nir_copy_identity4_may_match(info->nir),
+                 (int)hk_set_layouts_use_buffers(info->set_layout_count, info->set_layouts));
       return NULL;
+   }
 
    nir_shader *candidate = nir_shader_clone(NULL, info->nir);
    if (!candidate)
@@ -16331,6 +16336,11 @@ hk_compile_identity_copy4(struct hk_device *dev,
 
    struct hk_identity_copy4 path = {0};
    nir_shader *copy = hk_nir_copy_identity4(candidate, &path);
+   if (getenv("M2BM_PAIR_DEBUG"))
+      fprintf(stderr, "M2BM-COPY4 compile wg=%ux%ux%u ssbos=%u copy=%d kind=%d im2col_vec4_ok=%d\n",
+              candidate->info.workgroup_size[0], candidate->info.workgroup_size[1],
+              candidate->info.workgroup_size[2], candidate->info.num_ssbos,
+              copy != NULL, (int)path.kind, (int)path.im2col_vec4_ok);
    nir_shader *im2col4 = NULL;
    struct hk_pack_loop_bound im2col4_lb = {0};
    nir_shader *fadd_dual_nir = NULL;

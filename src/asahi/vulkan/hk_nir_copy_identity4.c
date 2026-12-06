@@ -1,3 +1,5 @@
+#include <stdio.h>
+#include <stdlib.h>
 /* SPDX-License-Identifier: MIT */
 #include "hk_identity_copy4.h"
 #include "hk_nir_loop_bound.h"
@@ -1076,21 +1078,21 @@ match_im2col(nir_shader *nir, struct copy_buffer *src, struct copy_buffer *dst,
        nir->info.shared_size != 0 ||
        nir->info.num_ssbos != 2 ||
        nir->num_uniforms > HK_COMPUTE_OPT_PUSH_BYTES)
-      return false;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
 
    nir_function_impl *impl = get_single_entrypoint_impl(nir);
    if (!impl || !acyclic(&impl->body, 16))
-      return false;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
 
    struct access_set ops = {0};
    if (!collect_accesses(impl, &ops))
-      return false;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
 
    nir_scalar dst_index;
    if (!match_buffer(ops.store, dst, &dst_index) ||
        dst->resource != nir_resource_type_read_write_storage_buffer ||
        !alu(dst_index, nir_op_iadd))
-      return false;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
 
    nir_scalar tap = {0}, row = {0};
    nir_scalar da = arg(dst_index, 0), db = arg(dst_index, 1);
@@ -1103,7 +1105,7 @@ match_im2col(nir_shader *nir, struct copy_buffer *src, struct copy_buffer *dst,
               coord(row, 1, nir->info.workgroup_size[1])) {
       tap = da;
    } else {
-      return false;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
    }
 
    nir_block *write_block = ops.store->instr.block;
@@ -1111,7 +1113,7 @@ match_im2col(nir_shader *nir, struct copy_buffer *src, struct copy_buffer *dst,
    if (!bounds || bounds->cf_node.parent != &impl->cf_node ||
        write_block != nir_if_last_else_block(bounds) ||
        !out_of_bounds(params, scalar(bounds->condition.ssa), tap, row))
-      return false;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
 
    nir_scalar payload = scalar(ops.store->src[1].ssa);
    if (ops.load_count == 1) {
@@ -1122,7 +1124,7 @@ match_im2col(nir_shader *nir, struct copy_buffer *src, struct copy_buffer *dst,
           !match_buffer(ld, src, &src_index) ||
           same_binding(*src, *dst) ||
           !alu(src_index, nir_op_iadd))
-         return false;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
 
       nir_scalar ia = arg(src_index, 0), ib = arg(src_index, 1);
       nir_scalar x = {0}, y = {0};
@@ -1131,22 +1133,22 @@ match_im2col(nir_shader *nir, struct copy_buffer *src, struct copy_buffer *dst,
       } else if (bind_im2col_mul(params, IM2COL_INPUT_WIDTH, ib, &y)) {
          x = ia;
       } else {
-         return false;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
       }
 
       nir_scalar cols_s = {0};
       if (!original_coords(params, tap, row, x, y, &cols_s) ||
           !columns_borderless(params, cols_s))
-         return false;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
 
       for (unsigned i = 0; i < IM2COL_PARAM_COUNT; ++i) {
          if (i == IM2COL_BORDER_WIDTH || i == IM2COL_BORDER_HEIGHT ||
              i == IM2COL_INPUT_HEIGHT) {
             if (params->bound[i])
-               return false;
+               { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
             params->off[i] = UINT16_MAX;
          } else if (!params->bound[i]) {
-            return false;
+            { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
          }
       }
       if (im2col_vec4_ok)
@@ -1160,18 +1162,18 @@ match_im2col(nir_shader *nir, struct copy_buffer *src, struct copy_buffer *dst,
    if (!stride_branch || !inside_arm(&stride_branch->cf_node, bounds, false) ||
        !branch_value(payload, &is_unit, &unit_value, &other_value) ||
        !match_unit_strides(is_unit, &s0, &s1, &params->push_bytes))
-      return false;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
 
    nir_scalar discarded_cond, other_read;
    if (!zero_then(other_value, &discarded_cond, &other_read))
-      return false;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
    nir_intrinsic_instr *unused = intr(other_read.def, nir_intrinsic_load_deref);
    if (unused != ops.load[0] && unused != ops.load[1])
-      return false;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
    nir_intrinsic_instr *copy = unused == ops.load[0] ? ops.load[1] : ops.load[0];
    if (!inside_arm(&unused->instr.block->cf_node, stride_branch, false) ||
        !inside_arm(&copy->instr.block->cf_node, stride_branch, true))
-      return false;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
 
    struct copy_buffer other;
    nir_scalar src_index, unused_index;
@@ -1180,11 +1182,11 @@ match_im2col(nir_shader *nir, struct copy_buffer *src, struct copy_buffer *dst,
        same_binding(*src, *dst) ||
        !safe_unit_read(params, unit_value, tap, row, src_index, copy) ||
        !check_unit_stride_pair(params, s0, s1))
-      return false;
+      { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
 
    for (unsigned i = 0; i < IM2COL_PARAM_COUNT; ++i) {
       if (!params->bound[i])
-         return false;
+         { if (getenv("M2BM_PAIR_DEBUG")) fprintf(stderr, "M2BM-IM2COL reject line %d\n", __LINE__); return false; }
    }
 
    if (im2col_vec4_ok)
