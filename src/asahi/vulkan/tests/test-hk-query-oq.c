@@ -922,6 +922,20 @@ test_stamp_chips(void)
    dev->chip = AGX_CHIP_G14G;
    T("the feature alone cannot enable stamps",
      !hk_oq_render_stamps_supported(dev));
+
+   /* A kernel that publishes render stamps at retirement enables them on
+    * any chip, AGX2 included. */
+   const enum agx_chip agx2[] = {AGX_CHIP_G13G, AGX_CHIP_G13X, AGX_CHIP_G14G,
+                                 AGX_CHIP_G14X};
+   for (unsigned i = 0; i < ARRAY_SIZE(agx2); ++i) {
+      dev->chip = agx2[i];
+      dev->params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+      T("AGX2 without retired render stamps keeps the queued store",
+        !hk_oq_render_stamps_supported(dev));
+      dev->params.features |= DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+      T("AGX2 with retired render stamps uses them",
+        hk_oq_render_stamps_supported(dev));
+   }
 }
 
 static void
