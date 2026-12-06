@@ -666,6 +666,9 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
       else
          agx_preprocess_nir_m5_chip(nir, pre_chip);
    }
+   else if (nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal)
+      agx_preprocess_nir_for_encoding_defer_idiv(nir,
+                                                 agx_chip_isa_encoding(pre_chip));
    else
       agx_preprocess_nir_for_encoding(nir, agx_chip_isa_encoding(pre_chip));
 

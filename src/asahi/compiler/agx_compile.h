@@ -786,6 +786,11 @@ void agx_preprocess_nir(nir_shader *nir);
  * early branch-preservation and conditional-load-sinking policy. */
 void agx_preprocess_nir_for_encoding(nir_shader *nir,
                                      enum agx_isa_encoding encoding);
+/* As above, but leaves integer division unlowered (see defer_idiv in
+ * agx_preprocess_nir_internal) for the first preprocessing of a Vulkan compute
+ * shader; the second preprocessing in the driver lowers it. */
+void agx_preprocess_nir_for_encoding_defer_idiv(nir_shader *nir,
+                                                enum agx_isa_encoding encoding);
 void agx_preprocess_nir_g17p(nir_shader *nir);
 /* For any native AGX3 chip (agx_chip_native_agx3); passes validated on G17P
  * alone check chip. */

@@ -19934,6 +19934,14 @@ agx_preprocess_nir_for_encoding(nir_shader *nir, enum agx_isa_encoding encoding)
 }
 
 void
+agx_preprocess_nir_for_encoding_defer_idiv(nir_shader *nir,
+                                           enum agx_isa_encoding encoding)
+{
+   agx_preprocess_nir_internal(nir, false, false, false, false, false, false, false,
+                               true, encoding == AGX_ISA_ENCODING_AGX3B);
+}
+
+void
 agx_preprocess_nir(nir_shader *nir)
 {
    agx_preprocess_nir_for_encoding(nir, AGX_ISA_ENCODING_UNKNOWN);
