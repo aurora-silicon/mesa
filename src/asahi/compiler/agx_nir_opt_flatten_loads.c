@@ -64,6 +64,9 @@
  *    control-flow load-wait barriers with back-to-back overlapping loads
  *    without pushing register-heavy kernels past AGX3 occupancy cliffs.
  *
+ *  - Divergent ifs that skip their arm for one value of a loop's induction
+ *    variable (is_iv_exclusion_if()), within `limit` and `max_loads`.
+ *
  * agx_nir_opt_flatten_short_circuit_uniform_loads() handles one divergent
  * shape too, the second operand of a short-circuit && or || that reads
  * memory at a subgroup-uniform address (see there).
@@ -998,6 +1001,90 @@ collect_binary_tail_ifs(struct exec_list *cf_list, struct set *skip_ifs)
    }
 }
 
+/*
+ * A divergent if that excludes one value of a loop's induction variable:
+ *
+ *    loop {
+ *       j = phi(j0, j + step)
+ *       ...
+ *       if (j + c != y) { arm } else { }
+ *    }
+ *
+ * where j is a header phi of the innermost loop around the if, stepped by a
+ * nonzero constant on the back edge, c a constant (0 or the offsets of an
+ * unrolled copy, match_iv_step()), and y defined before the loop. Each lane's
+ * j + c takes a value at most once while the loop runs fewer than
+ * 2^32 / |step| iterations, so the arm is skipped in at most one iteration
+ * per lane: an all-pairs loop skipping the pair of an element with itself.
+ * The if costs every iteration a compare, an exec-mask push, a skip branch
+ * and a pop, and its control-flow boundary waits for the arm's loads, so the
+ * loads of consecutive iterations (or unrolled copies) never overlap.
+ * Flattening runs the arm in that one iteration too and discards it with the
+ * selects. Safety does not depend on this argument: the arm's loads are
+ * redirected or speculatable as for every flattened if (arm_is_flattenable,
+ * redirect_loads). It only decides that flattening pays.
+ */
+static bool
+is_iv_exclusion_if(nir_if *nif)
+{
+   nir_block *else_block = nir_if_first_else_block(nif);
+   if (nir_if_last_else_block(nif) != else_block)
+      return false;
+   nir_foreach_instr(instr, else_block) {
+      if (instr->type != nir_instr_type_load_const &&
+          instr->type != nir_instr_type_undef)
+         return false;
+   }
+
+   nir_instr *ci = nir_def_instr(nif->condition.ssa);
+   if (ci->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *cmp = nir_instr_as_alu(ci);
+   if (cmp->op != nir_op_ine || cmp->def.num_components != 1 ||
+       cmp->src[0].src.ssa->num_components != 1 ||
+       cmp->src[1].src.ssa->num_components != 1)
+      return false;
+
+   nir_loop *loop = NULL;
+   for (nir_cf_node *n = nif->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop) {
+         loop = nir_cf_node_as_loop(n);
+         break;
+      }
+   }
+   if (!loop || nir_loop_has_continue_construct(loop))
+      return false;
+   nir_block *header = nir_loop_first_block(loop);
+
+   for (unsigned side = 0; side < 2; ++side) {
+      nir_def *x = cmp->src[side].src.ssa;
+      nir_def *y = cmp->src[!side].src.ssa;
+
+      /* y is invariant: a constant, or defined before the loop. */
+      if (!nir_src_is_const(cmp->src[!side].src) &&
+          nir_def_block(y)->index >= header->index)
+         continue;
+
+      nir_foreach_phi(phi, header) {
+         if (phi->def.num_components != 1 || phi->def.bit_size != 32)
+            continue;
+         int64_t c = 0;
+         if (x != &phi->def && !match_iv_step(x, &phi->def, &c))
+            continue;
+
+         /* The back edge steps the phi by a nonzero constant. */
+         nir_foreach_phi_src(ps, phi) {
+            if (ps->pred->index < header->index)
+               continue;
+            int64_t step = 0;
+            if (match_iv_step(ps->src.ssa, &phi->def, &step))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 static bool
 flatten_block(nir_builder *b, nir_block *block,
               const struct flatten_options *options,
@@ -1020,7 +1107,10 @@ flatten_block(nir_builder *b, nir_block *block,
       return false;
 
    const bool in_burst = _mesa_set_search(burst_ifs, nif) != NULL;
-   if (nir_src_is_divergent(&nif->condition) && !in_burst)
+   const bool divergent = nir_src_is_divergent(&nif->condition);
+   const bool iv_exclusion =
+      divergent && !in_burst && is_iv_exclusion_if(nif);
+   if (divergent && !in_burst && !iv_exclusion)
       return false;
 
    nir_block *then_block = nir_if_first_then_block(nif);
@@ -1034,8 +1124,8 @@ flatten_block(nir_builder *b, nir_block *block,
        !arm_is_flattenable(b->shader, else_block, &cost))
       return false;
 
-   if ((!in_burst && cost.redirects == 0) || cost.loads > options->max_loads ||
-       cost.count > options->limit)
+   if ((!in_burst && !iv_exclusion && cost.redirects == 0) ||
+       cost.loads > options->max_loads || cost.count > options->limit)
       return false;
 
    nir_def *cond = nif->condition.ssa;

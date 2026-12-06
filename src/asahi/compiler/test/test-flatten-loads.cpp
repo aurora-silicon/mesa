@@ -1272,3 +1272,86 @@ TEST_F(FlattenLoadsKeeps, DivergentBurstLeavesMixedSpeculatableConstGlobalGuarde
    nir_validate_shader(b.shader, "burst_mixed_spec_const");
    ralloc_free(b.shader);
 }
+
+/* An all-pairs loop: for (j = lane; j < n; j += 32) if (j != self) acc += buf[j].
+ * `y_in_loop` makes the excluded value loop-variant, `x_not_iv` compares a
+ * loaded value instead of the induction variable. */
+static nir_shader *
+build_iv_exclusion(bool y_in_loop, bool x_not_iv)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "iv_exclusion");
+   nir_def *lane = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *self = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *buf = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_variable *jv =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "j");
+   nir_variable *av =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, jv, lane, 1);
+   nir_store_var(&b, av, nir_imm_int(&b, 0), 1);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *j = nir_load_var(&b, jv);
+      nir_break_if(&b, nir_uge(&b, j, n));
+      nir_def *acc = nir_load_var(&b, av);
+      nir_def *x = j;
+      if (x_not_iv) {
+         x = nir_load_global(
+            &b, 1, 32, nir_iadd(&b, out, nir_u2u64(&b, nir_ishl_imm(&b, j, 2))),
+            .align_mul = 4);
+      }
+      nir_def *y = self;
+      if (y_in_loop)
+         y = nir_iadd(&b, self, acc);
+      nir_if *nif = nir_push_if(&b, nir_ine(&b, x, y));
+      nir_def *v = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, buf, nir_u2u64(&b, nir_ishl_imm(&b, j, 2))),
+         .align_mul = 4);
+      nir_def *sum = nir_iadd(&b, acc, v);
+      nir_pop_if(&b, nif);
+      nir_store_var(&b, av, nir_if_phi(&b, sum, acc), 1);
+      nir_store_var(&b, jv, nir_iadd_imm(&b, j, 32), 1);
+   }
+   nir_pop_loop(&b, loop);
+   nir_store_global(&b, nir_load_var(&b, av), out, .align_mul = 4);
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_copy_prop(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "iv_exclusion");
+   return b.shader;
+}
+
+TEST_F(FlattenLoadsKeeps, FlattensIvExclusionIfInLoop)
+{
+   nir_shader *s = build_iv_exclusion(false, false);
+   EXPECT_EQ(count_ifs(s), 2u); /* the break and the exclusion */
+   EXPECT_TRUE(agx_nir_opt_flatten_loads(s, 64, 4));
+   nir_validate_shader(s, "iv_exclusion flattened");
+   EXPECT_EQ(count_ifs(s), 1u); /* the break */
+
+   /* The load now runs every iteration, at the zero page when j == self. */
+   nir_intrinsic_instr *load = find_load(s, nir_intrinsic_load_global);
+   ASSERT_NE(load, nullptr);
+   EXPECT_FALSE(nir_src_is_const(load->src[0]));
+   ralloc_free(s);
+}
+
+TEST_F(FlattenLoadsKeeps, KeepsExclusionOfLoopVariantValue)
+{
+   nir_shader *s = build_iv_exclusion(true, false);
+   EXPECT_FALSE(agx_nir_opt_flatten_loads(s, 64, 4));
+   EXPECT_EQ(count_ifs(s), 2u);
+   ralloc_free(s);
+}
+
+TEST_F(FlattenLoadsKeeps, KeepsInequalityOfNonInductionValue)
+{
+   nir_shader *s = build_iv_exclusion(false, true);
+   EXPECT_FALSE(agx_nir_opt_flatten_loads(s, 64, 4));
+   EXPECT_EQ(count_ifs(s), 2u);
+   ralloc_free(s);
+}
