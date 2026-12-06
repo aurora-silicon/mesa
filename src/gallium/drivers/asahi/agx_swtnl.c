@@ -2118,7 +2118,7 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    struct agx_uncompiled_shader *tcs = ctx->stage[MESA_SHADER_TESS_CTRL].shader;
    struct agx_uncompiled_shader *tes = ctx->stage[MESA_SHADER_TESS_EVAL].shader;
    struct agx_uncompiled_shader *gs = ctx->stage[MESA_SHADER_GEOMETRY].shader;
-   if (!vs || !ctx->rast)
+   if (!vs || !ctx->rast || !ctx->attributes)
       return;
 
    void *dvs = agx_swtnl_shader(ctx, vs);
