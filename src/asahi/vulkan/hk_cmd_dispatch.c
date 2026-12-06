@@ -5285,6 +5285,16 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
       m_u, (uint32_t)n_i, (uint32_t)k_i,
       api->gemm_cmat16 != NULL, api->gemm_cmat32 != NULL,
       api->gemm_cmat64 != NULL);
+   {
+      /* EXPERIMENT ONLY: M2BM_FORCE_TILE=16|32|64 overrides the tile width. */
+      const char *ft = getenv("M2BM_FORCE_TILE");
+      if (ft) {
+         const uint32_t f = (uint32_t)atoi(ft);
+         if ((f == 16 && api->gemm_cmat16) || (f == 32 && api->gemm_cmat32) ||
+             (f == 64 && api->gemm_cmat64))
+            tile_n = f;
+      }
+   }
    struct hk_shader *alt =
       tile_n == 16 ? api->gemm_cmat16 :
       tile_n == 32 ? api->gemm_cmat32 :
