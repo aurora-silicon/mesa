@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: MIT
  *
  * Native D3D11 / WDDM 2.0 Adapter & Device lifecycle, Caps, DeviceFuncs
- * table installation, in-process Gallium Asahi runtime bridge, and J813
- * driver-key admission gate.
+ * table installation, in-process Gallium Asahi runtime bridge, and active
+ * display-adapter driver-key admission gate.
  */
 #include "aurora_d3d11.h"
 #include "compiler/glsl_types.h"
@@ -21,11 +21,14 @@ _Static_assert(sizeof(struct aurora_gpu_bridge_v4) == 64,
 
 /* =========================================================================
  * Driver-Key Admission Gate & Diagnostics Log
- * Mirrors core/agxw_agreement.h section 5 (Enum\ACPI\AURA8171\0 -> Class key).
+ * Mirrors core/agxw_agreement.h section 5 (active display adapter Class key).
+ * Discovers the active AppleAgxWddm PnP instance dynamically so all Apple
+ * Silicon boards share one generic path without hardcoded ACPI HWIDs.
  * ========================================================================= */
-#define AURORA_DEVICE_KEY_J813 L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0"
-#define AURORA_DEVICE_KEY_J516C L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA6031\\0"
-#define AURORA_CLASS_ROOT L"SYSTEM\\CurrentControlSet\\Control\\Class\\"
+#define AURORA_DISPLAY_CLASS_KEY L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}"
+#define AURORA_CLASS_ROOT        L"SYSTEM\\CurrentControlSet\\Control\\Class\\"
+#define AURORA_ENUM_ROOT         L"SYSTEM\\CurrentControlSet\\Enum\\"
+#define AURORA_SERVICE_ENUM_KEY  L"SYSTEM\\CurrentControlSet\\Services\\AppleAgxWddm\\Enum"
 
 static INIT_ONCE g_gate_once = INIT_ONCE_STATIC_INIT;
 static bool g_gate_key_open = false;
@@ -50,28 +53,136 @@ read_reg_switch(HKEY key, const WCHAR *name)
            val == AURORA_AGXW_SWITCH_ON);
 }
 
+static bool
+wstr_contains_ci(const WCHAR *haystack, const WCHAR *needle)
+{
+   size_t nlen = wcslen(needle);
+   if (nlen == 0)
+      return true;
+   for (const WCHAR *p = haystack; *p != L'\0'; ++p) {
+      size_t i = 0;
+      for (; i < nlen && p[i] != L'\0'; ++i) {
+         WCHAR a = p[i], b = needle[i];
+         if (a >= L'A' && a <= L'Z') a = (WCHAR)(a + (L'a' - L'A'));
+         if (b >= L'A' && b <= L'Z') b = (WCHAR)(b + (L'a' - L'A'));
+         if (a != b)
+            break;
+      }
+      if (i == nlen)
+         return true;
+   }
+   return false;
+}
+
+static HKEY
+open_class_key_from_enum_instance(const WCHAR *instance_id)
+{
+   WCHAR enum_path[256] = {0}, drv[96] = {0}, class_path[256] = {0};
+   if (!instance_id || instance_id[0] == L'\0' ||
+       wcslen(AURORA_ENUM_ROOT) + wcslen(instance_id) >= ARRAY_SIZE(enum_path))
+      return NULL;
+
+   wcscpy(enum_path, AURORA_ENUM_ROOT);
+   wcscat(enum_path, instance_id);
+
+   HKEY enum_key = NULL;
+   if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, enum_path, 0, KEY_QUERY_VALUE,
+                     &enum_key) != ERROR_SUCCESS)
+      return NULL;
+
+   DWORD sz = sizeof(drv);
+   LONG st = RegGetValueW(enum_key, NULL, L"Driver", RRF_RT_REG_SZ, NULL,
+                          drv, &sz);
+   RegCloseKey(enum_key);
+   if (st != ERROR_SUCCESS || drv[0] != L'{' || wcschr(drv, L'\\') == NULL ||
+       wcslen(AURORA_CLASS_ROOT) + wcslen(drv) >= ARRAY_SIZE(class_path))
+      return NULL;
+
+   wcscpy(class_path, AURORA_CLASS_ROOT);
+   wcscat(class_path, drv);
+
+   HKEY class_key = NULL;
+   if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, class_path, 0, KEY_QUERY_VALUE,
+                     &class_key) != ERROR_SUCCESS)
+      return NULL;
+   return class_key;
+}
+
+static HKEY
+open_active_display_class_key(void)
+{
+   /* 1. Fast path: resolve active PnP instance from the unified AppleAgxWddm
+    *    service Enum key (works for any ACPI HWID without hardcoding boards). */
+   HKEY svc_enum = NULL;
+   if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, AURORA_SERVICE_ENUM_KEY, 0,
+                     KEY_QUERY_VALUE, &svc_enum) == ERROR_SUCCESS) {
+      WCHAR inst[160] = {0};
+      DWORD sz = sizeof(inst);
+      LONG st = RegGetValueW(svc_enum, NULL, L"0", RRF_RT_REG_SZ, NULL,
+                             inst, &sz);
+      RegCloseKey(svc_enum);
+      if (st == ERROR_SUCCESS && inst[0] != L'\0') {
+         HKEY key = open_class_key_from_enum_instance(inst);
+         if (key != NULL)
+            return key;
+      }
+   }
+
+   /* 2. Fallback: scan Display class subkeys (0000, 0001, ...) for an Aurora
+    *    adapter key, preferring one with active admission switches. */
+   HKEY cls = NULL;
+   if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, AURORA_DISPLAY_CLASS_KEY, 0,
+                     KEY_ENUMERATE_SUB_KEYS, &cls) != ERROR_SUCCESS)
+      return NULL;
+
+   HKEY fallback = NULL;
+   for (DWORD idx = 0; idx < 64u; ++idx) {
+      WCHAR subname[32] = {0};
+      DWORD nlen = ARRAY_SIZE(subname);
+      LONG st = RegEnumKeyExW(cls, idx, subname, &nlen, NULL, NULL, NULL, NULL);
+      if (st == ERROR_NO_MORE_ITEMS)
+         break;
+      if (st != ERROR_SUCCESS || nlen != 4u ||
+          subname[0] < L'0' || subname[0] > L'9')
+         continue;
+
+      HKEY sub = NULL;
+      if (RegOpenKeyExW(cls, subname, 0, KEY_QUERY_VALUE, &sub) != ERROR_SUCCESS)
+         continue;
+
+      if (read_reg_switch(sub, L"AgxwFirstDrawUmd") ||
+          read_reg_switch(sub, L"AgxwFirstDrawAll") ||
+          read_reg_switch(sub, L"AgxwFirstDrawTest")) {
+         if (fallback != NULL)
+            RegCloseKey(fallback);
+         RegCloseKey(cls);
+         return sub;
+      }
+
+      if (fallback == NULL) {
+         WCHAR match_id[128] = {0};
+         DWORD msz = sizeof(match_id);
+         if (RegGetValueW(sub, NULL, L"MatchingDeviceId", RRF_RT_REG_SZ, NULL,
+                          match_id, &msz) == ERROR_SUCCESS &&
+             (wstr_contains_ci(match_id, L"acpi\\aura") ||
+              wstr_contains_ci(match_id, L"acpi\\ntas0024"))) {
+            fallback = sub;
+            continue;
+         }
+      }
+      RegCloseKey(sub);
+   }
+
+   RegCloseKey(cls);
+   return fallback;
+}
+
 static BOOL CALLBACK
 gate_init_once(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
    (void)once; (void)param; (void)ctx;
-   WCHAR drv[64] = {0}, path[160] = {0};
-   DWORD sz = sizeof(drv);
-   HKEY key = NULL;
-
-   if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, AURORA_DEVICE_KEY_J813, 0,
-                     KEY_QUERY_VALUE, &key) != ERROR_SUCCESS &&
-       RegOpenKeyExW(HKEY_LOCAL_MACHINE, AURORA_DEVICE_KEY_J516C, 0,
-                     KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
-      return TRUE;
-   LONG st = RegGetValueW(key, NULL, L"Driver", RRF_RT_REG_SZ, NULL, drv, &sz);
-   RegCloseKey(key);
-   if (st != ERROR_SUCCESS || drv[0] != L'{' || wcschr(drv, L'\\') == NULL ||
-       wcslen(AURORA_CLASS_ROOT) + wcslen(drv) >= ARRAY_SIZE(path))
-      return TRUE;
-
-   wcscpy(path, AURORA_CLASS_ROOT);
-   wcscat(path, drv);
-   if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+   HKEY key = open_active_display_class_key();
+   if (key == NULL)
       return TRUE;
 
    g_gate_key_open = true;
@@ -314,7 +425,7 @@ aurora_ensure_present_context(struct aurora_device *dev)
       priv.usc_exec_base =
          (dev->adapter && dev->adapter->identity_valid &&
           dev->adapter->identity.gpu_generation >= 15u)
-            ? AURORA_AGXW_J813_USC_EXEC_BASE
+            ? AURORA_AGXW_42BIT_USC_EXEC_BASE
             : AURORA_AGXW_VM_USER_START;
 
       D3DDDICB_CREATECONTEXTVIRTUAL cc;
