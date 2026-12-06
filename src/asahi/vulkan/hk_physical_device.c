@@ -2328,13 +2328,13 @@ hk_physical_device_init_common(struct hk_instance *instance,
       supported_extensions.EXT_texture_compression_astc_hdr = true;
    }
 
-   if (agx_chip_g17_m5(pdev->dev.chip))
+   if (agx_chip_g17_m5(pdev->dev.chip) || agx_chip_native_g15(pdev->dev.chip))
       supported_extensions.KHR_compute_shader_derivatives = true;
 
-   /* AGX3C has no witnessed native float atomic; agx_nir_lower_atomics turns
-    * fp32 add/min/max on buffers, shared memory and (lowered) images into
-    * compare-and-swap loops, so the same feature set is exact on M5. */
-   if (agx_chip_g17_m5(pdev->dev.chip)) {
+   /* AGX3B/AGX3C have no witnessed native float atomic; agx_nir_lower_atomics
+    * turns fp32 add/min/max on buffers, shared memory and (lowered) images into
+    * compare-and-swap loops, so the same feature set is exact on G15 and M5. */
+   if (agx_chip_g17_m5(pdev->dev.chip) || agx_chip_native_g15(pdev->dev.chip)) {
       supported_extensions.EXT_shader_atomic_float = true;
       supported_extensions.EXT_shader_atomic_float2 = true;
    }

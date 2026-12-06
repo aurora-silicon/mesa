@@ -440,14 +440,9 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
       goto out;
    }
 
-   if (ms == 0) {
-      errno = ETIME;
-      ret = -1;
-      goto out;
-   }
-
-   /* Blocking wait: ensure any deferred multi-command batch that will signal
-    * one of these handles has been submitted to KMD before spinning/blocking. */
+   /* Ensure any deferred multi-command batch that will signal one of these
+    * handles has been submitted to KMD even on non-blocking (ms == 0) polls
+    * such as vkGetFenceStatus(). */
    d3dkmt_flush_deferred_for_handles(ws, handles, num_handles);
    state = agx_d3dkmt_cpu_wait_probe(current, values, num_handles, wait_any,
                                      first_signaled);
@@ -456,14 +451,22 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
       ret = 0;
       goto out;
    }
+   if (state == AGX_D3DKMT_CPU_WAIT_INVALID) {
+      errno = EIO;
+      goto out;
+   }
 
-   /* Spin briefly on both finite and infinite waits to catch fast microsecond
-    * kicks and packed compute roundtrips with zero syscall overhead:
-    * - Runtime-bridge devices (AuroraD3D11 / WinUI 3 / DWM) cap at 50 us to
-    *   avoid burning a CPU core on multi-millisecond render waits.
-    * - Standalone Vulkan on G15C spins up to 2500 us for compute kicks, packed
-    *   compute batches, and vkQueueWaitIdle roundtrips; other standalone
-    *   devices (M5/G17) spin up to 500 us. */
+   if (ms == 0) {
+      errno = ETIME;
+      ret = -1;
+      goto out;
+   }
+
+   /* Spin briefly on both finite and infinite waits to catch fast compute
+    * completions with zero syscall overhead, then sleep on a kernel event/sync
+    * wait for immediate GPU IRQ wakeup (avoiding 15.6 ms Sleep(1) tick stalls):
+    * - Runtime-bridge devices (AuroraD3D11 / WinUI 3 / DWM) cap at 50 us.
+    * - Standalone Vulkan spins up to 2500 us universally across Apple GPUs. */
    ULONGLONG start_ms = (ms != AGX_D3DKMT_INFINITE) ? GetTickCount64() : 0;
    static LONGLONG cached_qpc_freq = 0;
    LONGLONG freq = cached_qpc_freq;
@@ -477,12 +480,7 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
    if (freq > 0) {
       LARGE_INTEGER spin_start = {0};
       QueryPerformanceCounter(&spin_start);
-      LONGLONG spin_us = 50ll;
-      if (!agxw_bridge_is_sentinel(ws->device)) {
-         spin_us = (ws->dev != NULL && agx_chip_native_g15(ws->dev->chip))
-                      ? 2500ll
-                      : 500ll;
-      }
+      LONGLONG spin_us = agxw_bridge_is_sentinel(ws->device) ? 50ll : 2500ll;
       LONGLONG spin_budget = (freq * spin_us) / 1000000ll;
       for (;;) {
          state = agx_d3dkmt_cpu_wait_probe(current, values, num_handles,
@@ -513,12 +511,8 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
          goto out;
       }
       DWORD rem_ms = (DWORD)(ms - elapsed);
-      /* Avoid passing a temporary hAsyncEvent to WaitForSynchronizationObjectFromCpu
-       * for finite waits: dxgkrnl has no cancel API on timeout, so closing a
-       * timed-out event handle would race with a late kernel signal. Poll the
-       * monitored-fence CPU pointer after the QPC spin-wait instead. */
-      ret = agx_d3dkmt_poll_cpu_fences(current, values, num_handles, wait_any,
-                                       rem_ms, first_signaled);
+      ret = agx_d3dkmt_wait_cpu_event(ws, kmt, current, values, num_handles,
+                                      wait_any, rem_ms, first_signaled);
       goto out;
    }
 

@@ -302,10 +302,13 @@ agx_d3dkmt_poll_cpu_fences(const volatile uint64_t *const *current,
    bool spin_active = false;
    LONGLONG spin_budget = 0;
    unsigned yield_spins = 0;
+   HANDLE hr_timer = NULL;
+   bool hr_timer_tried = false;
+   int ret = -1;
    if (timeout_ms > 0 && QueryPerformanceFrequency(&qpc_freq) &&
        qpc_freq.QuadPart > 0) {
       QueryPerformanceCounter(&spin_start);
-      spin_budget = (qpc_freq.QuadPart * 250ll) / 1000000ll;
+      spin_budget = (qpc_freq.QuadPart * 500ll) / 1000000ll;
       spin_active = spin_budget > 0;
    }
    for (;;) {
@@ -313,16 +316,19 @@ agx_d3dkmt_poll_cpu_fences(const volatile uint64_t *const *current,
          current, wanted, count, wait_any, first_signaled);
       if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
          MemoryBarrier();
-         return 0;
+         ret = 0;
+         break;
       }
       if (state == AGX_D3DKMT_CPU_WAIT_INVALID) {
          errno = EIO;
-         return -1;
+         ret = -1;
+         break;
       }
 
       if (timeout_ms == 0 || GetTickCount64() - start >= timeout_ms) {
          errno = ETIME;
-         return -1;
+         ret = -1;
+         break;
       }
 
       if (spin_active) {
@@ -335,16 +341,134 @@ agx_d3dkmt_poll_cpu_fences(const volatile uint64_t *const *current,
          spin_active = false;
       }
 
-      if (yield_spins < 32u) {
+      if (yield_spins < 16u) {
          yield_spins++;
          if (!SwitchToThread())
             YieldProcessor();
          continue;
       }
 
-      if (!SwitchToThread())
+      if (!SwitchToThread()) {
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
+#endif
+         if (!hr_timer_tried) {
+            hr_timer_tried = true;
+            hr_timer = CreateWaitableTimerExW(
+               NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+               TIMER_ALL_ACCESS);
+         }
+         if (hr_timer != NULL) {
+            LARGE_INTEGER due;
+            due.QuadPart = -2500ll; /* 250 us high-res wait instead of 15.6 ms Sleep(1) */
+            if (SetWaitableTimer(hr_timer, &due, 0, NULL, NULL, FALSE)) {
+               WaitForSingleObject(hr_timer, 1);
+               continue;
+            }
+         }
          Sleep(1);
+      }
    }
+   if (hr_timer != NULL)
+      CloseHandle(hr_timer);
+   return ret;
+}
+
+int
+agx_d3dkmt_wait_cpu_event(struct agx_d3dkmt_winsys *ws,
+                          const agx_kmt_handle *kmt,
+                          const volatile uint64_t *const *current,
+                          const uint64_t *values, uint32_t count,
+                          bool wait_any, uint32_t timeout_ms,
+                          uint32_t *first_signaled)
+{
+   if (timeout_ms == AGX_D3DKMT_INFINITE) {
+      errno = EINVAL;
+      return -1;
+   }
+
+   int slot = -1;
+   HANDLE ev = NULL;
+   simple_mtx_lock(&ws->lock);
+   for (uint32_t i = 0; i < AGX_D3DKMT_WAIT_EVENT_POOL; i++) {
+      if (ws->wait_events[i].in_use)
+         continue;
+      if (ws->wait_events[i].timed_out) {
+         if (ws->wait_events[i].ev == NULL ||
+             WaitForSingleObject(ws->wait_events[i].ev, 0) != WAIT_OBJECT_0)
+            continue;
+         ws->wait_events[i].timed_out = false;
+      }
+      if (ws->wait_events[i].ev == NULL) {
+         ws->wait_events[i].ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+         if (ws->wait_events[i].ev == NULL)
+            break;
+      }
+      ResetEvent(ws->wait_events[i].ev);
+      ws->wait_events[i].in_use = true;
+      slot = (int)i;
+      ev = ws->wait_events[i].ev;
+      break;
+   }
+   simple_mtx_unlock(&ws->lock);
+
+   if (slot < 0)
+      return agx_d3dkmt_poll_cpu_fences(current, values, count, wait_any,
+                                        timeout_ms, first_signaled);
+
+   struct agx_kmt_waitsyncfromcpu wait = {
+      .hDevice = ws->device,
+      .ObjectCount = count,
+      .ObjectHandleArray = kmt,
+      .FenceValueArray = values,
+      .hAsyncEvent = ev,
+      .Flags = wait_any ? AGX_KMT_WAITCPU_WAITANY : 0,
+   };
+
+   agx_kmt_status st = ws->fns.WaitForSynchronizationObjectFromCpu(&wait);
+   if (!AGX_KMT_SUCCESS(st)) {
+      simple_mtx_lock(&ws->lock);
+      ws->wait_events[slot].in_use = false;
+      ws->wait_events[slot].timed_out = false;
+      simple_mtx_unlock(&ws->lock);
+      if ((uint32_t)st == 0xC00000BBu || (uint32_t)st == 0xC000000Du)
+         return agx_d3dkmt_poll_cpu_fences(current, values, count, wait_any,
+                                           timeout_ms, first_signaled);
+      return agx_d3dkmt_fail(st);
+   }
+
+   DWORD wr = WaitForSingleObject(ev, timeout_ms);
+   if (wr == WAIT_OBJECT_0) {
+      simple_mtx_lock(&ws->lock);
+      ws->wait_events[slot].in_use = false;
+      ws->wait_events[slot].timed_out = false;
+      simple_mtx_unlock(&ws->lock);
+
+      MemoryBarrier();
+      enum agx_d3dkmt_cpu_wait_state state = agx_d3dkmt_cpu_wait_probe(
+         current, values, count, wait_any, first_signaled);
+      if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED)
+         return 0;
+      errno = EIO;
+      return -1;
+   }
+
+   /* Timed out or unexpected wait failure: keep handle open and never reuse
+    * this slot until dxgkrnl signals it (or winsys teardown closes it after
+    * DestroyDevice). */
+   simple_mtx_lock(&ws->lock);
+   ws->wait_events[slot].in_use = false;
+   ws->wait_events[slot].timed_out = true;
+   simple_mtx_unlock(&ws->lock);
+
+   enum agx_d3dkmt_cpu_wait_state state = agx_d3dkmt_cpu_wait_probe(
+      current, values, count, wait_any, first_signaled);
+   if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
+      MemoryBarrier();
+      return 0;
+   }
+   errno = (wr == WAIT_TIMEOUT) ? ETIME : EIO;
+   return -1;
 }
 
 int
@@ -367,10 +491,12 @@ agx_d3dkmt_wait_fence(struct agx_d3dkmt_winsys *ws, agx_kmt_handle fence,
       return -1;
    }
 
-   if (timeout_ms != AGX_D3DKMT_INFINITE)
-      return agx_d3dkmt_poll_cpu_fences(current, values, 1, true, timeout_ms,
-                                        NULL);
+   if (timeout_ms == 0) {
+      errno = ETIME;
+      return -1;
+   }
 
+   ULONGLONG start_ms = (timeout_ms != AGX_D3DKMT_INFINITE) ? GetTickCount64() : 0;
    {
       static LONGLONG cached_qpc_freq = 0;
       LONGLONG freq = cached_qpc_freq;
@@ -384,7 +510,8 @@ agx_d3dkmt_wait_fence(struct agx_d3dkmt_winsys *ws, agx_kmt_handle fence,
       if (freq > 0) {
          LARGE_INTEGER spin_start = {0};
          QueryPerformanceCounter(&spin_start);
-         LONGLONG spin_budget = (freq * 25ll) / 1000000ll;
+         LONGLONG spin_us = agxw_bridge_is_sentinel(ws->device) ? 50ll : 500ll;
+         LONGLONG spin_budget = (freq * spin_us) / 1000000ll;
          for (;;) {
             state = agx_d3dkmt_cpu_wait_probe(current, values, 1, true, NULL);
             if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
@@ -402,6 +529,16 @@ agx_d3dkmt_wait_fence(struct agx_d3dkmt_winsys *ws, agx_kmt_handle fence,
             YieldProcessor();
          }
       }
+   }
+
+   if (timeout_ms != AGX_D3DKMT_INFINITE) {
+      ULONGLONG elapsed = GetTickCount64() - start_ms;
+      if (elapsed >= timeout_ms) {
+         errno = ETIME;
+         return -1;
+      }
+      return agx_d3dkmt_wait_cpu_event(ws, handles, current, values, 1, true,
+                                       (uint32_t)(timeout_ms - elapsed), NULL);
    }
 
    struct agx_kmt_waitsyncfromcpu wait = {
@@ -2595,6 +2732,8 @@ out:
    simple_mtx_lock(&ws->lock);
    ctx->defer_cmdbuf_size = 0;
    ctx->defer_hw_cmds = 0;
+   ctx->defer_vdm_cmds = 0;
+   ctx->defer_cdm_cmds = 0;
    ctx->defer_flags = 0;
    ctx->defer_sig_count = 0;
    ctx->defer_wait_count = 0;
@@ -2955,6 +3094,8 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          }
          if (dctx->defer_hw_cmds == 0) {
             dctx->defer_flags = submit->flags;
+            dctx->defer_vdm_cmds = 0;
+            dctx->defer_cdm_cmds = 0;
             dctx->defer_wait_count = dn_wait;
             if (dn_wait > 0) {
                memcpy(dctx->defer_waits, dwaits, dn_wait * sizeof(dwaits[0]));
@@ -2969,8 +3110,37 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                dctx->defer_cpu_reads, &dctx->defer_cpu_read_count,
                AGXW_MAX_READ_RANGES_PER_SUBMIT, creads, cread_count);
          }
-         memcpy(dctx->defer_cmdbuf + dctx->defer_cmdbuf_size,
+         const uint32_t append_off = dctx->defer_cmdbuf_size;
+         memcpy(dctx->defer_cmdbuf + append_off,
                 (const void *)(uintptr_t)submit->cmdbuf, submit->cmdbuf_size);
+         /* Rebase ioctl-relative VDM/CDM barrier indices for appended commands. */
+         {
+            const uint16_t base_vdm = dctx->defer_vdm_cmds;
+            const uint16_t base_cdm = dctx->defer_cdm_cmds;
+            uint16_t add_vdm = 0, add_cdm = 0;
+            for (uint32_t off = 0;
+                 off + sizeof(struct drm_asahi_cmd_header) <= submit->cmdbuf_size;) {
+               struct drm_asahi_cmd_header *hdr =
+                  (struct drm_asahi_cmd_header *)(dctx->defer_cmdbuf + append_off + off);
+               uint32_t step = (uint32_t)sizeof(*hdr) + hdr->size;
+               if (step > submit->cmdbuf_size - off)
+                  break;
+               if (hdr->cmd_type == DRM_ASAHI_CMD_RENDER ||
+                   hdr->cmd_type == DRM_ASAHI_CMD_COMPUTE) {
+                  if (base_vdm > 0 && hdr->vdm_barrier != DRM_ASAHI_BARRIER_NONE)
+                     hdr->vdm_barrier += base_vdm;
+                  if (base_cdm > 0 && hdr->cdm_barrier != DRM_ASAHI_BARRIER_NONE)
+                     hdr->cdm_barrier += base_cdm;
+                  if (hdr->cmd_type == DRM_ASAHI_CMD_RENDER)
+                     add_vdm++;
+                  else
+                     add_cdm++;
+               }
+               off += step;
+            }
+            dctx->defer_vdm_cmds += add_vdm;
+            dctx->defer_cdm_cmds += add_cdm;
+         }
          dctx->defer_cmdbuf_size += submit->cmdbuf_size;
          dctx->defer_hw_cmds += hw_cmds;
 
@@ -4690,6 +4860,13 @@ agx_d3dkmt_close_device(struct agx_device *dev)
       ws->fns.DestroySynchronizationObject(&ds);
    }
    ws->sync_cache_count = 0;
+
+   for (uint32_t i = 0; i < AGX_D3DKMT_WAIT_EVENT_POOL; ++i) {
+      if (ws->wait_events[i].ev != NULL) {
+         CloseHandle(ws->wait_events[i].ev);
+         ws->wait_events[i].ev = NULL;
+      }
+   }
 
    agx_d3dkmt_pool_finish(&ws->pool);
    agx_d3dkmt_sync_table_finish(&ws->syncs);

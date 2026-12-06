@@ -638,7 +638,8 @@ hk_v6_log_lost(const struct hk_device *dev, const char *why)
 static VkResult
 queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
                     unsigned ring_idx, struct hk_cmd_pending *pending,
-                    const struct agx_primary_write_set *writes)
+                    const struct agx_primary_write_set *writes,
+                    bool defer_submit)
 {
    /* Give each ioctl an independent binary completion fence. API signals
     * may be signalled on the CPU during error unwinding; timeline lookup
@@ -658,7 +659,11 @@ queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
       pinned.out_sync_count++;
       submit = &pinned;
    }
-   struct agx_submit_virt virt = {.ring_idx = ring_idx, .primary_writes = writes};
+   struct agx_submit_virt virt = {
+      .ring_idx = ring_idx,
+      .primary_writes = writes,
+      .defer_submit = defer_submit,
+   };
 
    /* Complete the cache cleans of CPU-cached descriptor writes
     * (hk_descriptor_set_publish()) before the GPU can read them. */
@@ -831,7 +836,7 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
       if (chunk_timelines)
          last_attempted_point = chunk_signal->timeline_value;
       VkResult result = queue_submit_single(dev, &submit_ioctl, ring_idx, pending,
-            writes ? &writes[chunk_index] : NULL);
+            writes ? &writes[chunk_index] : NULL, false);
       if (result != VK_SUCCESS) {
          if (chunk_timelines)
             queue->drm.timeline_value = last_attempted_point;
@@ -2524,9 +2529,13 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    if (command_count <= max_commands_per_submit(dev)) {
       if (unlikely(anatomy))
          hk_frame_anatomy_note_barriers(anatomy, payload.data, 0, payload.size);
+      const bool can_defer =
+         original->signal_count == 0 &&
+         command_count < max_commands_per_submit(dev);
       result =
          queue_submit_single(dev, &submit_ioctl, queue->drm.virt_ring_idx, pending,
-              dev->dev.primary_write_contract ? util_dynarray_begin(&primary_sets) : NULL);
+              dev->dev.primary_write_contract ? util_dynarray_begin(&primary_sets) : NULL,
+              can_defer);
    } else {
       result = queue_submit_looped(dev, queue, &submit_ioctl, command_count,
                                    queue->drm.virt_ring_idx, kq_base,
