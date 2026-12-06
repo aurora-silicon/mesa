@@ -799,8 +799,14 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
          return NULL;
       }
 
-      if (binding->array_size == 0)
+      if (binding->array_size == 0) {
+         if (binding->type || binding->stage_flags || binding->flags ||
+             binding->offset || binding->stride || binding->dynamic_buffer_index) {
+            vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+            return NULL;
+         }
          continue;
+      }
 
       if (!hk_descriptor_type_valid(binding->type)) {
          vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
@@ -814,7 +820,7 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
             vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
             return NULL;
          }
-      } else if (binding->stride > 0) {
+      } else {
          const uint64_t binding_size =
             (uint64_t)binding->stride * binding->array_size;
          const uint32_t limit =

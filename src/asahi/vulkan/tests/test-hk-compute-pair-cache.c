@@ -464,8 +464,9 @@ layout_blob_has_stage_flags(struct hk_device *dev)
    const size_t size = blob.size;
    blob_finish(&blob);
    vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
-   /* Header is 22 bytes; bindings are 23 bytes with stage_flags, 19 without. */
-   return size == 22u + 23u;
+   /* Header is 24 bytes (including 2 bytes uint32 alignment padding);
+    * bindings are 23 bytes with stage_flags, 19 without. */
+   return size == 24u + 23u;
 }
 
 static void
@@ -646,6 +647,29 @@ check_deserialize_binding_validation(void)
    const bool has_sf = layout_blob_has_stage_flags(dev);
    bool ok = true;
 
+   /* Positive control: valid binding built with the same helper must deserialize. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(&blob, AGX_CHIP_G17P, 0, 0, 64, 64, 1);
+      write_layout_binding(&blob, has_sf, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                           VK_SHADER_STAGE_COMPUTE_BIT, 0, 2, 0, 32, 0);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (!l || reader.current != reader.end || reader.overrun ||
+          l->binding_count != 1 ||
+          l->binding[0].type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+          (has_sf && l->binding[0].stage_flags != VK_SHADER_STAGE_COMPUTE_BIT)) {
+         fprintf(stderr, "FAIL: positive control binding failed to deserialize\n");
+         ok = false;
+      }
+      if (l)
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+      blob_finish(&blob);
+   }
+
    /* (a) Invalid VkDescriptorType on a non-empty binding. */
    {
       struct blob blob;
@@ -743,6 +767,44 @@ check_deserialize_binding_validation(void)
       blob_finish(&blob);
    }
 
+   /* (f) Non-dynamic binding with stride == 0 and offset > non_variable_size. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(&blob, AGX_CHIP_G17P, 0, 0, 64, 64, 1);
+      write_layout_binding(&blob, has_sf, VK_DESCRIPTOR_TYPE_SAMPLER,
+                           VK_SHADER_STAGE_FRAGMENT_BIT, 0, 1, 128, 0, 0);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (l) {
+         fprintf(stderr, "FAIL: accepted zero-stride binding with OOB offset\n");
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+         ok = false;
+      }
+      blob_finish(&blob);
+   }
+
+   /* (g) Empty binding (array_size == 0) with non-zero garbage fields. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(&blob, AGX_CHIP_G17P, 0, 0, 64, 64, 1);
+      write_layout_binding(&blob, has_sf, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                           VK_SHADER_STAGE_COMPUTE_BIT, 0, 0, 0, 32, 0);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (l) {
+         fprintf(stderr, "FAIL: accepted empty binding with non-zero fields\n");
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+         ok = false;
+      }
+      blob_finish(&blob);
+   }
+
    free(dev);
    free(pdev);
    return ok;
@@ -824,6 +886,24 @@ check_null_immutable_sampler_safe(void)
    if (handle != VK_NULL_HANDLE) {
       struct hk_descriptor_set_layout *layout =
          hk_descriptor_set_layout_from_handle(handle);
+      vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+   }
+
+   /* Also exercise hk_descriptor_set_layout_embed_samplers() with a NULL handle. */
+   const VkDescriptorSetLayoutCreateInfo embed_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT,
+      .bindingCount = 1,
+      .pBindings = &binding,
+   };
+   VkDescriptorSetLayout embed_handle = VK_NULL_HANDLE;
+   VkResult embed_res = hk_CreateDescriptorSetLayout(
+      hk_device_to_handle(dev), &embed_info, NULL, &embed_handle);
+   ok &= embed_res == VK_SUCCESS && embed_handle != VK_NULL_HANDLE;
+   if (embed_handle != VK_NULL_HANDLE) {
+      struct hk_descriptor_set_layout *layout =
+         hk_descriptor_set_layout_from_handle(embed_handle);
+      ok &= layout->embedded_samplers != NULL;
       vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
    }
 
