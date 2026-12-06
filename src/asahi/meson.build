@@ -723,6 +723,25 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
     )
   endforeach
 
+  # 64-bit image atomic loads, stores and RMWs on an R64_UINT image (the
+  # G17P lock-table lowering): compile and submit.
+  test(
+    'brl-g17p-image-atomic64',
+    prog_python,
+    args : [
+      files('../gallium/drivers/asahi/tests/run-shim.py'),
+      libasahi_noop_drm_shim,
+      brl_vulkan_image_atomic64,
+      '--shim',
+    ],
+    env : [
+      'ASAHI_SHIM_CHIP=g17p',
+      'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+    ],
+    depends : [_dev_icd, libvulkan_asahi],
+    suite : ['asahi'],
+  )
+
   # Strided SSBO word-field lowering: compile and submit across null,
   # mid-word, mid-record, last-word, >= 2^30 wraparound and nonzero-offset
   # storage-buffer bindings.

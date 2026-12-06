@@ -91,6 +91,22 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
    if (vk_format == VK_FORMAT_A8_UNORM_KHR)
       return 0;
 
+   /* 64-bit images exist for VK_EXT_shader_image_atomic_int64 alone, so
+    * they are storage and transfer only. Atomics need the tiled layout that
+    * the texel address lowering handles. */
+   if (vk_format == VK_FORMAT_R64_UINT || vk_format == VK_FORMAT_R64_SINT) {
+      if (!pdev->vk.supported_features.shaderImageInt64Atomics ||
+          tiling != VK_IMAGE_TILING_OPTIMAL)
+         return 0;
+      return VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+             VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT |
+             VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+             VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT |
+             VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+             VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+             VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT;
+   }
+
    enum pipe_format p_format = hk_format_to_pipe_format(vk_format);
    /* D16S8 uses the existing independent D16 and S8 planes, as D32S8 does
     * across all generations. */

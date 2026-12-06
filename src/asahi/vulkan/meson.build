@@ -1943,6 +1943,15 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  brl_vulkan_image_atomic64 = executable(
+    'brl-vulkan-image-atomic64',
+    files('tests/brl_vulkan_image_atomic64.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_queued_buffer_copies = executable(
     'hk-vulkan-queued-buffer-copies',
     files('tests/hk_vulkan_queued_buffer_copies.c'),

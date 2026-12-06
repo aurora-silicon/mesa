@@ -12,23 +12,46 @@ struct hk_robust_image_lowering {
    bool lower_loads_and_stores;
 };
 
+bool
+hk_image_access_is_atomic64(const nir_intrinsic_instr *intr)
+{
+   if (!nir_intrinsic_has_access(intr) ||
+       !(nir_intrinsic_access(intr) & ACCESS_ATOMIC))
+      return false;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_bindless_image_load:
+      return intr->def.bit_size == 64;
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_bindless_image_store:
+      return intr->src[3].ssa->bit_size == 64;
+   default:
+      return false;
+   }
+}
+
 static bool
 should_lower_robust_image(const nir_intrinsic_instr *intr, const void *data)
 {
    const struct hk_robust_image_lowering *options = data;
 
    /* Image atomics lower to raw memory and always need an explicit bounds
-    * predicate. Loads and stores follow the per-chip policy supplied by the
+    * predicate, as do 64-bit atomic loads and stores.
+    * Other loads and stores follow the per-chip policy supplied by the
     * driver. */
    switch (intr->intrinsic) {
    case nir_intrinsic_image_deref_load:
+      if (hk_image_access_is_atomic64(intr))
+         return true;
       /* A formatless load's out-of-bounds value depends on the bound view's
        * format, which the common lowering cannot see. The texture lowering
        * predicates it with the view's descriptor instead. */
       return options->lower_loads_and_stores &&
              nir_intrinsic_format(intr) != PIPE_FORMAT_NONE;
    case nir_intrinsic_image_deref_store:
-      return options->lower_loads_and_stores;
+      return options->lower_loads_and_stores ||
+             hk_image_access_is_atomic64(intr);
    case nir_intrinsic_image_deref_atomic:
    case nir_intrinsic_image_deref_atomic_swap:
       return true;

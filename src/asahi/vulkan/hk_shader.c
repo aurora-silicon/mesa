@@ -7444,6 +7444,85 @@ hk_lower_atomic64_nir(const struct hk_device *dev, nir_shader *nir)
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 }
 
+/* R64 images hold R32G32_UINT texels (hk_format_to_pipe_format()), so 64-bit
+ * image loads and stores move two words. Atomic ones must not tear against
+ * the locked 64-bit image atomics: an atomic store becomes an exchange and an
+ * atomic load reads the texel's memory, which hk_lower_atomic64() then puts
+ * under the lock. Both are bounds-checked and use the PBE handle like image
+ * atomics (hk_image_access_is_atomic64()).
+ */
+static bool
+hk_lower_image_64bit(nir_builder *b, nir_intrinsic_instr *intr,
+                     UNUSED void *data)
+{
+   const bool sparse =
+      intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
+   const bool load =
+      sparse || intr->intrinsic == nir_intrinsic_bindless_image_load;
+   if (!load && intr->intrinsic != nir_intrinsic_bindless_image_store)
+      return false;
+
+   nir_def *value = load ? &intr->def : intr->src[3].ssa;
+   if (value->bit_size != 64)
+      return false;
+
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   const bool array = nir_intrinsic_image_array(intr);
+
+   /* hk_nir_lower_descriptors() gave these the PBE handle. */
+   if (hk_image_access_is_atomic64(intr)) {
+      b->cursor = nir_before_instr(&intr->instr);
+      if (load) {
+         assert(!sparse);
+         nir_def *addr = nir_bindless_image_texel_address(
+            b, 64, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa,
+            .image_dim = dim, .image_array = array,
+            .format = PIPE_FORMAT_R64_UINT, .access = access);
+         nir_def *texel = nir_load_global(b, 1, 64, addr, .align_mul = 8,
+                                          .access = ACCESS_ATOMIC |
+                                                    ACCESS_COHERENT);
+         nir_def_replace(&intr->def,
+                         nir_vec4(b, texel, nir_imm_int64(b, 0),
+                                  nir_imm_int64(b, 0), nir_imm_int64(b, 1)));
+      } else {
+         nir_bindless_image_atomic(
+            b, 64, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa,
+            nir_channel(b, value, 0), .image_dim = dim, .image_array = array,
+            .format = PIPE_FORMAT_R64_UINT, .access = access,
+            .atomic_op = nir_atomic_op_xchg);
+         nir_instr_remove(&intr->instr);
+      }
+      return true;
+   }
+
+   nir_intrinsic_set_format(intr, PIPE_FORMAT_R32G32_UINT);
+   if (load) {
+      /* Keep the texture unit's w, which is 0 for a null descriptor. */
+      b->cursor = nir_after_instr(&intr->instr);
+      intr->def.bit_size = 32;
+      nir_intrinsic_set_dest_type(intr, nir_type_uint32);
+      nir_def *comps[5] = {
+         nir_pack_64_2x32(b, nir_channels(b, &intr->def, 0x3)),
+         nir_imm_int64(b, 0),
+         nir_imm_int64(b, 0),
+         nir_u2u64(b, nir_channel(b, &intr->def, 3)),
+      };
+      if (sparse)
+         comps[4] = nir_u2u64(b, nir_channel(b, &intr->def, 4));
+      nir_def_rewrite_uses_after(&intr->def,
+                                 nir_vec(b, comps, intr->def.num_components));
+   } else {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *words = nir_unpack_64_2x32(b, nir_channel(b, value, 0));
+      nir_src_rewrite(&intr->src[3],
+                      nir_pad_vector_imm_int(b, words, 0,
+                                             intr->num_components));
+      nir_intrinsic_set_src_type(intr, nir_type_uint32);
+   }
+   return true;
+}
+
 struct lower_ycbcr_state {
    uint32_t set_layout_count;
    struct vk_descriptor_set_layout *const *set_layouts;
@@ -9453,6 +9532,9 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                hk_device_physical(dev));
    }
 
+   NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
+            hk_lower_image_64bit, nir_metadata_control_flow, NULL);
+
    bool lowered_tex = false;
    if (agx_chip_agx3_path(dev->dev.chip)) {
       /* hk_nir_lower_robust_image_access() leaves formatless loads to this
@@ -9483,6 +9565,10 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
    }
    NIR_PASS(lowered_complex, nir, agx_nir_lower_multisampled_image_store);
    NIR_PASS(_, nir, hk_nir_opt_dead_tex_fences, dev);
+   /* Image atomics became global atomics above. A geometry shader waits for
+    * hk_nir_lower_gs(), as in hk_lower_nir_ex(). */
+   if (lowered_tex && nir->info.stage != MESA_SHADER_GEOMETRY)
+      hk_lower_atomic64_nir(dev, nir);
 
    /* Mesh adds its native UVB shared arena after this frontend lowering.
     * Keep application shared accesses byte addressed until that arena exists;
