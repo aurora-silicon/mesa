@@ -1866,8 +1866,8 @@ coalesce_adjacent_ifs_in_list(nir_builder *b, struct exec_list *list)
    return progress;
 }
 
-bool
-agx_nir_opt_guard_chains(nir_shader *shader)
+static bool
+guard_chains(nir_shader *shader, bool coalesce)
 {
    bool pre_progress = false;
 
@@ -1897,6 +1897,9 @@ agx_nir_opt_guard_chains(nir_shader *shader)
    if (pre_progress)
       nir_opt_cse(shader);
 
+   if (!coalesce)
+      return pre_progress;
+
    bool coalesce_progress = false;
    nir_foreach_function_impl(impl, shader) {
       nir_builder b = nir_builder_create(impl);
@@ -1912,4 +1915,18 @@ agx_nir_opt_guard_chains(nir_shader *shader)
    }
 
    return pre_progress || coalesce_progress;
+}
+
+bool
+agx_nir_opt_guard_chains(nir_shader *shader)
+{
+   return guard_chains(shader, true);
+}
+
+/* Steps 1 and 2 only (fusion and prefix hoisting), without step 3's
+ * combined fast-path guard, which adds divergent branches on AGX2. */
+bool
+agx_nir_opt_guard_chains_no_coalesce(nir_shader *shader)
+{
+   return guard_chains(shader, false);
 }
