@@ -532,14 +532,21 @@ hk_get_device_features(
       .cooperativeMatrix = supported_extensions->KHR_cooperative_matrix,
       .cooperativeMatrixRobustBufferAccess = false,
       .shaderBFloat16Type = supported_extensions->KHR_shader_bfloat16,
-      .shaderBFloat16CooperativeMatrix = supported_extensions->KHR_shader_bfloat16,
+      /* bf16 arithmetic lowers to f32 everywhere the extension is on, but a
+       * bf16 cooperative matrix needs a float matrix encoding; on G18G that
+       * is ungrounded (agx_chip_float_cooperative_matrix_supported()). */
+      .shaderBFloat16CooperativeMatrix =
+         supported_extensions->KHR_shader_bfloat16 &&
+         agx_chip_float_cooperative_matrix_supported(dev->chip),
       .shaderBFloat16DotProduct = false,
 
       /* VK_EXT_shader_float8 */
       .shaderFloat8 = supported_extensions->EXT_shader_float8,
+      /* FP8 cooperative-matrix inputs widen to FP16 matrix ops, so this
+       * follows the float path rather than cooperative matrix alone. */
       .shaderFloat8CooperativeMatrix =
          supported_extensions->EXT_shader_float8 &&
-         supported_extensions->KHR_cooperative_matrix,
+         agx_chip_float_cooperative_matrix_supported(dev->chip),
 
       /* VK_NV_cooperative_matrix2: each feature is enabled where it is
        * implemented. */
@@ -2423,15 +2430,19 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    /* The implemented cooperative-matrix paths are selected by ISA, without
     * a process-wide feature opt-in. */
    const bool m5_cmat = agx_chip_g17_m5(pdev->dev.chip);
+   /* Integer-only cooperative matrices use the kernel's matrix submit ABI. */
    supported_extensions.KHR_cooperative_matrix =
-      agx_chip_cooperative_matrix_supported(pdev->dev.chip);
+      agx_chip_float_cooperative_matrix_supported(pdev->dev.chip) ||
+      (agx_chip_cooperative_matrix_supported(pdev->dev.chip) &&
+       (pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX));
 
    /* bf16 inputs widen to f32: exact because every bf16 value is representable
     * in f32, so the accumulated f32 product matches bit for bit. bf16
-    * therefore follows the cooperative matrix paths across all supported
-    * encodings. */
+    * therefore follows the float cooperative matrix paths across all
+    * supported encodings; G18G stays off pending a float witness even
+    * though its INT8 iGeMM path is live. */
    supported_extensions.KHR_shader_bfloat16 =
-      agx_chip_cooperative_matrix_supported(pdev->dev.chip);
+      agx_chip_float_cooperative_matrix_supported(pdev->dev.chip);
 
    /* FP8 conversions are lowered in NIR across all encodings; FP8 cooperative
     * matrix inputs widen losslessly to FP16 on the hardware matrix paths. */
@@ -2923,30 +2934,40 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
    VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixPropertiesKHR, out, pProperties,
                           pPropertyCount);
    if (pdev->vk.supported_features.cooperativeMatrix) {
+      /* On AGX3D only the INT8/UINT8 iGeMM16x16x16 configurations compile:
+       * every float form (this first FP32 entry included) has no grounded
+       * G18G encoding and the shader refuses at re-encode, so none may be
+       * listed here until a native witness grounds it. */
+      const bool float_cmat =
+         agx_chip_float_cooperative_matrix_supported(pdev->dev.chip);
       /* The order of this list is implementation-defined. List the 8x8x8
        * FP32 x FP32 configuration first: CTS
        * cooperative_matrix.op_constant_null steps through the device's
        * configurations and, for the last one, needs it in its own table,
        * which has no FP32 A/B operands; when the last configuration is
        * missing there it builds a zero configuration and crashes. */
-      vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
-         *p = (VkCooperativeMatrixPropertiesKHR) {
-            .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
-            .MSize = 8, .NSize = 8, .KSize = 8,
-            .AType = VK_COMPONENT_TYPE_FLOAT32_KHR,
-            .BType = VK_COMPONENT_TYPE_FLOAT32_KHR,
-            .CType = VK_COMPONENT_TYPE_FLOAT32_KHR,
-            .ResultType = VK_COMPONENT_TYPE_FLOAT32_KHR,
-            .saturatingAccumulation = VK_FALSE,
-            .scope = VK_SCOPE_SUBGROUP_KHR,
-         };
+      if (float_cmat) {
+         vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
+            *p = (VkCooperativeMatrixPropertiesKHR) {
+               .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+               .MSize = 8, .NSize = 8, .KSize = 8,
+               .AType = VK_COMPONENT_TYPE_FLOAT32_KHR,
+               .BType = VK_COMPONENT_TYPE_FLOAT32_KHR,
+               .CType = VK_COMPONENT_TYPE_FLOAT32_KHR,
+               .ResultType = VK_COMPONENT_TYPE_FLOAT32_KHR,
+               .saturatingAccumulation = VK_FALSE,
+               .scope = VK_SCOPE_SUBGROUP_KHR,
+            };
+         }
       }
       /* The 16x16 GEMM form that the kernel COMPUTE_MATRIX feature unlocks is
-       * AGX3C (M5) only; AGX3B offers just the 8x8 matmad, so cap it at 8 even
-       * if a kernel were to report the feature there. */
+       * AGX3C (M5) and, for the INT8/UINT8 iGeMM16x16x16 configs only, AGX3D
+       * (G18G); AGX3B offers just the 8x8 matmad, so cap it at 8 even if a
+       * kernel were to report the feature there. */
       unsigned max_size =
          ((pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
-          agx_chip_isa_encoding(pdev->dev.chip) == AGX_ISA_ENCODING_AGX3C) ? 16 : 8;
+          (agx_chip_isa_encoding(pdev->dev.chip) == AGX_ISA_ENCODING_AGX3C ||
+           agx_chip_isa_encoding(pdev->dev.chip) == AGX_ISA_ENCODING_AGX3D)) ? 16 : 8;
       if (max_size == 16) {
          const struct {
             VkComponentTypeKHR a, b, c;
@@ -3004,7 +3025,7 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
             }
          }
       }
-      for (unsigned size = max_size; size >= 8; size /= 2) {
+      for (unsigned size = float_cmat ? max_size : 0; size >= 8; size /= 2) {
          const VkComponentTypeKHR types[] = {VK_COMPONENT_TYPE_FLOAT16_KHR,
             VK_COMPONENT_TYPE_BFLOAT16_KHR};
          for (unsigned i = 0; i < ARRAY_SIZE(types); ++i) {

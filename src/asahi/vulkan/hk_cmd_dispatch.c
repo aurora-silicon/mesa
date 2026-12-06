@@ -5075,7 +5075,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
        api->compute_pair->role != HK_COMPUTE_PAIR_GEMM)
       return normal;
    if (!agx_chip_native_or_m5(dev->dev.chip) ||
-       !agx_chip_cooperative_matrix_supported(dev->dev.chip) ||
+       !agx_chip_float_cooperative_matrix_supported(dev->dev.chip) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       return normal;
    if (grid->mode != AGX_CDM_MODE_DIRECT || desc->root.cs.base_group[0] ||

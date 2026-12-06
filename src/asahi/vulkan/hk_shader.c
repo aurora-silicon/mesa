@@ -8685,7 +8685,10 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       else
          NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat_sw);
    } else if (agx_chip_g17_m5(dev->dev.chip) ||
-              cmat_enc == AGX_ISA_ENCODING_AGX3B) {
+              cmat_enc == AGX_ISA_ENCODING_AGX3B ||
+              cmat_enc == AGX_ISA_ENCODING_AGX3D) {
+      /* AGX3D lowers as AGX3C (the iGeMM16x16x16 transcode path re-encodes
+       * it); only the INT8/UINT8 forms are listed on G18G. */
       NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat,
                cmat_enc == AGX_ISA_ENCODING_AGX3B ||
                cmat_enc == AGX_ISA_ENCODING_AGX3C, false);
@@ -16163,7 +16166,7 @@ hk_compute_pair_get_or_compile_fused(struct hk_device *dev,
    if (hk_compute_pair_alt_is_gemm_cmat(alt_kind) &&
        (prod->info.role != HK_COMPUTE_PAIR_GEMM ||
         !prod->info.gemm.cmat_valid ||
-        !agx_chip_cooperative_matrix_supported(dev->dev.chip)))
+        !agx_chip_float_cooperative_matrix_supported(dev->dev.chip)))
       return NULL;
    if (im2col_a && !hk_compute_pair_alt_is_gemm_cmat(alt_kind))
       return NULL;
@@ -16656,7 +16659,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                                        &depthwise_vec4_lb);
                } else if (pair.role == HK_COMPUTE_PAIR_GEMM &&
                           pair.gemm.cmat_valid &&
-                          agx_chip_cooperative_matrix_supported(dev->dev.chip)) {
+                          agx_chip_float_cooperative_matrix_supported(dev->dev.chip)) {
                   gemm_cmat16_nir = hk_nir_build_gemm_cmat_with_bound(
                      nir, &pair.gemm, 16, NULL, HK_COMPUTE_PAIR_DUAL_NONE,
                      NULL, false, NULL, NULL, &gemm_cmat16_lb);
@@ -17789,7 +17792,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
        (has_tensor_op && (has_identity_copy4 || has_compute_pair)) ||
        (has_depthwise_vec4 && !has_compute_pair) ||
        ((has_gemm_cmat16 || has_gemm_cmat32 || has_gemm_cmat64) &&
-        (!has_compute_pair || !agx_chip_cooperative_matrix_supported(dev->dev.chip))) ||
+        (!has_compute_pair || !agx_chip_float_cooperative_matrix_supported(dev->dev.chip))) ||
        ((has_compute_pair || has_identity_copy4 || has_tensor_op) &&
         (stage != MESA_SHADER_COMPUTE ||
          (!agx_chip_native_or_m5(dev->dev.chip) &&

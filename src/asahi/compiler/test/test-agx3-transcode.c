@@ -17,6 +17,7 @@
 #include "util/u_dynarray.h"
 #include "agx3_compose/agx3_decode.h"
 #include "asahi/isa/disasm.h"
+#include "agx3_matrix_core.h"
 #include "agx3_transcode.h"
 #include "agx3d_transcode_vectors.c"
 
@@ -273,6 +274,89 @@ main(void)
        !why || !strstr(why, "Ioto-only")) {
       fprintf(stderr, "shader-code cndcall was not refused as Ioto-only\n");
       failures++;
+   }
+
+   /* iGeMM16x16x16 is the one matrix op whose AGX3C field set maps 1:1 onto
+    * the agx3d table (its form adds only f41/f50, which the encoder leaves
+    * zero): an INT8 16x16x16 must re-encode through the generic path and
+    * decode to the same field vector. */
+   {
+      const struct agx3_matrix_gemm16_desc d = {
+         .dest = 16, .a = 32, .b = 64,
+         .input_type = AGX3_MATRIX_INPUT_S8,
+         .b_input_type = AGX3_MATRIX_INPUT_U8,
+         .saturate = true,
+      };
+      uint8_t igemm[10], ilen;
+      if (!agx3_matrix_encode_gemm16(AGX_ISA_ENCODING_AGX3C, &d, igemm,
+                                     &ilen)) {
+         fprintf(stderr, "iGeMM16x16x16 did not encode as AGX3C\n");
+         failures++;
+      } else {
+         why = NULL;
+         uint8_t mout[64];
+         unsigned mlen = 0;
+         if (!transcode(igemm, ilen, NULL, mout, &mlen, &why)) {
+            fprintf(stderr, "iGeMM16x16x16 refused: %s\n", why);
+            failures++;
+         } else {
+            uint64_t fin[AGX3_MAX_FIELDS], fout[AGX3_MAX_FIELDS];
+            if (mlen != 10 ||
+                agx3_decode(&agx3c_table, igemm, ilen,
+                            AGX3_MN_iGeMM16x16x16, fin) < 0 ||
+                agx3_decode(&agx3d_table, mout, mlen,
+                            AGX3_MN_iGeMM16x16x16, fout) < 0 ||
+                memcmp(fin, fout, sizeof(fin))) {
+               fprintf(stderr,
+                       "iGeMM16x16x16 re-encode changed the field vector\n");
+               failures++;
+            }
+         }
+      }
+   }
+
+   /* The float matrix forms dropped the AGX3C input-type fields on AGX3D:
+    * they must be refused, never re-encoded with the precision dropped. */
+   {
+      const struct agx3_matrix_gemm16_desc d = {
+         .dest = 16, .a = 48, .b = 96,
+         .input_type = AGX3_MATRIX_INPUT_F16,
+      };
+      uint8_t fgemm[10], flen;
+      if (!agx3_matrix_encode_gemm16(AGX_ISA_ENCODING_AGX3C, &d, fgemm,
+                                     &flen)) {
+         fprintf(stderr, "fGeMM16x16x16 did not encode as AGX3C\n");
+         failures++;
+      } else {
+         why = NULL;
+         uint8_t mout[64];
+         unsigned mlen = 0;
+         if (transcode(fgemm, flen, NULL, mout, &mlen, &why) || !why ||
+             !strstr(why, "matrix")) {
+            fprintf(stderr, "fGeMM16x16x16 was not refused\n");
+            failures++;
+         }
+      }
+   }
+   {
+      const struct agx3_matrix_mma8_desc d = {
+         .dest = 4, .a = 8, .b = 16, .c = 32,
+         .input_type = AGX3_MATRIX_INPUT_F32,
+      };
+      uint8_t mma[14], mlen2;
+      if (!agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3C, &d, mma, &mlen2)) {
+         fprintf(stderr, "f32matmad8x8 did not encode as AGX3C\n");
+         failures++;
+      } else {
+         why = NULL;
+         uint8_t mout[64];
+         unsigned mlen = 0;
+         if (transcode(mma, mlen2, NULL, mout, &mlen, &why) || !why ||
+             !strstr(why, "matrix")) {
+            fprintf(stderr, "f32matmad8x8 was not refused\n");
+            failures++;
+         }
+      }
    }
 
    failures += check_ioto_find_ldimm_u32();
