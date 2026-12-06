@@ -1077,9 +1077,9 @@ m2bm_dump(nir_shader *nir, int line, const char *why)
    const char *bl = getenv("M2BM_IM2COL_BLAKE");
    if (getenv("M2BM_PAIR_DEBUG"))
       fprintf(stderr, "M2BM-IM2COL-REJ line %d blake=0x%08x wg=%ux%u\n", line,
-              nir->info.source_blake3[0], nir->info.workgroup_size[0],
+              *(const uint32_t *)nir->info.source_blake3, nir->info.workgroup_size[0],
               nir->info.workgroup_size[1]);
-   if (bl && strtoul(bl, NULL, 16) != nir->info.source_blake3[0])
+   if (bl && strtoul(bl, NULL, 16) != nir->info.*(const uint32_t *)nir->info.source_blake3)
       return;
    if (!e || __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= atoi(e))
       return;
