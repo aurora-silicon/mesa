@@ -565,6 +565,24 @@ agx_is_vertex_store(const agx_instr *I)
           I->op == AGX_OPCODE_ST_VARY_FMA_AGX3;
 }
 
+static inline bool
+agx_is_shuffle(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_SHUFFLE:
+   case AGX_OPCODE_SHUFFLE_UP:
+   case AGX_OPCODE_SHUFFLE_DOWN:
+   case AGX_OPCODE_SHUFFLE_XOR:
+   case AGX_OPCODE_QUAD_SHUFFLE:
+   case AGX_OPCODE_QUAD_SHUFFLE_UP:
+   case AGX_OPCODE_QUAD_SHUFFLE_DOWN:
+   case AGX_OPCODE_QUAD_SHUFFLE_XOR:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static inline void
 agx_replace_src(agx_instr *I, unsigned src_index, agx_index replacement)
 {
@@ -638,12 +656,6 @@ typedef struct {
    mesa_shader_stage stage;
    struct util_dynarray collect_split_hints;
    bool is_preamble;
-
-   /* G17G second attempt after a packer refusal: keep float constants in
-    * registers instead of inlining them as minifloat immediates. The
-    * register forms of the float ALU, compare-select and compare-branch are
-    * grounded; many immediate shapes are not. */
-   bool agx3_reg_float_consts;
    bool uniforms_written;
    /* The spiller reloaded a value by repeating its device load */
    bool spilled_by_load;
@@ -749,6 +761,15 @@ typedef struct {
    /* M5 CEM owns halves 8..15, beyond CF/shuffle/parallel-copy scratch. */
    bool agx3_cem_low_scratch;
 
+   /* Speculative occupancy-tier cap and compute split-remat controls for
+    * near-tier AGX3C rematerialization retries. */
+   unsigned occupancy_remat_cap;
+   bool compute_split_remat;
+   enum agx_m5_sample_sched_mode {
+      AGX_M5_SAMPLE_SCHED_DEFAULT = 0,
+      AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
+   } sample_sched_mode;
+
    /* A remat-only spill pass left a value in memory. The remat-only spiller
     * keeps every value it cannot rematerialize in a register, so this is a
     * backstop for memory values that other paths create; when set, register
@@ -782,6 +803,8 @@ typedef struct {
     * how many loop entries kept results in flight, and how many wait
     * carriers it emitted inside loops (agx3_pack_program()). */
    bool agx3_loop_entry_drain_all;
+   /* Try keeping the state carried out of a proven all-break footer. */
+   bool agx3_join_all_break_footers;
    unsigned agx3_kept_loop_entries;
    unsigned agx3_loop_carriers;
    /* Pack with an if's arms draining at their ends instead of joining, and
@@ -1336,17 +1359,23 @@ agx3_tex_coord(const agx_instr *I, unsigned c)
 bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
                                        const agx_instr *I, agx_index texture,
                                        agx_index sampler);
+/* Whether an M5 main-program FADD/FMUL/FFMA is a native uniform-operand form
+ * (agx3_uniform_float_encode). */
+bool agx3_m5_float_native_uniform(const agx_context *ctx, const agx_instr *I);
+
 /* Whether replacing source s of an M5 main-program FADD/FMUL/FFMA with
  * `uniform` gives a native uniform-operand form (agx3_uniform_float_encode). */
 bool agx3_m5_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
                                    unsigned s, unsigned uniform,
                                    enum agx_size size);
 
-/* Whether replacing source s of an M5 main-program 32-bit ICMPSEL with
- * `uniform` gives a native uniform-operand form (agx3_isel_encode). */
-bool agx3_m5_isel_accepts_uniform(const agx_context *ctx, const agx_instr *I,
-                                  unsigned s, unsigned uniform,
-                                  enum agx_size size);
+/* Whether an M5 main-program 32-bit ICMPSEL is a native uniform-operand form
+ * (agx3_isel_encode). */
+bool agx3_m5_isel_native_uniform(const agx_context *ctx, const agx_instr *I);
+
+/* Whether an M5 main-program 32-bit FCMPSEL is a native uniform-operand form
+ * (agx3_alu_fcmp_select32_gpu1). */
+bool agx3_m5_fcmpsel_native_uniform(const agx_context *ctx, const agx_instr *I);
 
 bool agx_instr_accepts_uniform(enum agx_isa_encoding encoding,
                                enum agx_opcode op, unsigned src_index,
@@ -1377,6 +1406,10 @@ const agx_instr *agx3_m5_next_fetch_xy(const agx_block *block,
 const agx_instr *agx3_m5_next_sample_xy(const agx_block *block,
                                         const agx_instr *sample,
                                         bool allow_interleaved);
+const agx_instr *agx3_m5_next_grad_sample(const agx_block *block,
+                                          const agx_instr *sample,
+                                          bool allow_interleaved,
+                                          bool *reuse_grad_out);
 bool agx3_fuse_fma_texture_publications(agx_context *ctx);
 bool agx3_hoist_pixel_independent(agx_context *ctx);
 bool agx3_lower_scalar_texture_publications(agx_context *ctx);
@@ -1387,11 +1420,14 @@ void agx_lower_uniform_sources(agx_context *ctx);
 void agx3_lower_m5_live_scalar_lods(agx_context *ctx);
 void agx_lower_agx3_fma_sources(agx_context *ctx);
 void agx_lower_agx3_immediates(agx_context *ctx);
+bool agx3_merge_m5_word_loads(agx_context *ctx);
 bool agx_lower_agx3_cf_constants(agx_context *ctx);
 void agx_opt_cse(agx_context *ctx);
 bool agx_opt_collect_split(agx_context *ctx);
 void agx_opt_cse_pressure(agx_context *ctx);
 bool agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs);
+bool agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
+                             unsigned file_regs);
 unsigned agx_licm_demand_bound(agx_context *ctx, unsigned demand,
                                unsigned max_possible_regs);
 bool agx_opt_sink_immediates(agx_context *ctx);
@@ -1476,6 +1512,26 @@ agx_reserved_registers(const agx_context *ctx)
       return 0;
 }
 
+/* In a pressure trial, a killed split can transfer the vector's
+ * registers to its lanes without keeping two copies live at once. The trial
+ * fails if a lane's physical constraints prevent coalescing.
+ */
+static inline bool
+agx_trial_coalesces_split(const agx_context *ctx, const agx_instr *I)
+{
+   return ((ctx->occupancy_remat_cap && ctx->stage == MESA_SHADER_FRAGMENT) ||
+           (ctx->compute_split_remat && ctx->stage == MESA_SHADER_COMPUTE)) &&
+          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          !ctx->key->dev.emit_agx3d && I->op == AGX_OPCODE_SPLIT &&
+          I->src[0].kill;
+}
+
+bool agx_remat_high_pressure_chains(agx_context *ctx);
+bool agx_m5_sampled_sched_better(const struct agx_shader_info *base,
+                                 const struct agx_shader_info *cand);
+bool agx_m5_fragment_remat_better(const struct agx_shader_info *base,
+                                  const struct agx_shader_info *cand);
+
 void agx_spill(agx_context *ctx, unsigned k, bool remat_only);
 bool agx_fold_agx3_spill_constant_phis(agx_context *ctx);
 void agx_repair_ssa(agx_context *ctx);
@@ -1487,6 +1543,9 @@ bool agx_ra_find_regs_simple(const BITSET_WORD *used, unsigned count,
                              unsigned *out);
 bool agx3_is_async(const agx_instr *I);
 unsigned agx_calc_register_demand(agx_context *ctx, bool remat);
+unsigned agx_calc_register_demand_per_block(agx_context *ctx, bool remat,
+                                            unsigned *block_demand,
+                                            unsigned nr_blocks);
 unsigned agx3_tile_store_bank(agx_context *ctx);
 
 void agx_lower_64bit_postra(agx_context *ctx);
@@ -1726,10 +1785,14 @@ bool agx_nir_coalesce_preamble_half_exports(nir_shader *s, unsigned reserved,
  */
 #define AGX3_SMP_HANDLE_MAX_HALF 252
 
+bool agx_nir_shrink_high_zero_hi_preamble_exports(nir_shader *s, unsigned reserved,
+                                                  unsigned exports_end,
+                                                  unsigned *allocated_inout);
 bool agx_nir_place_preamble_handles_low(nir_shader *s, unsigned reserved,
                                          unsigned exports_end,
                                          unsigned *allocated,
-                                        bool load_bases);
+                                         bool load_bases, bool branch_flags,
+                                         bool select_flags);
 bool agx_nir_place_preamble_bases_low(nir_shader *nir, unsigned reserved,
                                       unsigned exports_end,
                                       unsigned *allocated_inout);
@@ -1748,7 +1811,8 @@ void agx_opt_agx3_normflt_byte_pairs(agx_context *ctx);
 void agx_materialize_agx3_alu_constants(agx_context *ctx);
 void agx_lower_agx3_mixed_width_unary(agx_context *ctx);
 void agx_lower_m5_alu_operands(agx_context *ctx);
-bool agx_lower_g17g_retry_float_operands(agx_context *ctx);
+bool agx_lower_agx3c_unsupported_operands(agx_context *ctx);
+bool agx_lower_agx3_g18g_half_icmpsel(agx_context *ctx);
 
 struct agx_cycle_estimate {
    /* ALU throughput */

@@ -411,13 +411,14 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
    if (dev->debug & AGX_DBG_NOCOMPRESS)
       return false;
 
-   /* A compute-only device copies and uploads into images only through
-    * compute, which cannot write a compressed multisampled layout: such a copy
-    * would take the graphics meta path (hk_copy_requires_gfx), and the kernel
-    * refuses render commands there.
+   /* A compute-only device has no graphics queue and the kernel refuses
+    * render commands. On AGX3, compressed layouts fall back to graphics meta
+    * render passes for image copies and unsupported buffer uploads, and
+    * compressed multisampled images require graphics copies on every
+    * generation. Keep all allocations uncompressed on compute-only devices.
     */
-   if (samples > 1 && agx_compute_only(dev)) {
-      perf_debug_dev(dev, "No compression: multisampled on a compute-only device");
+   if (agx_compute_only(dev)) {
+      perf_debug_dev(dev, "No compression: compute-only device");
       return false;
    }
 
@@ -494,12 +495,15 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
 
       if (!format_list || format_list->viewFormatCount == 0) {
          /* Without a list any compatible format may view the image, and
-          * compressed data only decodes through its own channel layout. The
-          * hk_mutable_format_srgb_pair application option asserts that only
-          * the format's sRGB/UNORM twin (same channels) will. */
+          * compressed data only decodes through its own channel layout. Admit
+          * formats whose entire supported Vulkan compatibility class shares
+          * one AIL channel layout (8-bit R8, 128-bit RGBA32, depth/stencil),
+          * or when hk_mutable_format_srgb_pair asserts only sRGB/UNORM twins
+          * will view the image. */
          const bool has_twin = util_format_srgb(p_format) != PIPE_FORMAT_NONE ||
                                util_format_is_srgb(p_format);
-         if (!srgb_pair_views || !has_twin)
+         if (!hk_format_mutable_class_always_compatible(api_format) &&
+             (!srgb_pair_views || !has_twin))
             return false;
       }
 
@@ -550,9 +554,9 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
  * the one- and two-channel 8-bit formats (vkd3d-proton's swapchain and
  * typeless R8/RG8 UAV targets); bit 14 selects the RG32 and RGBA32 integer
  * formats, whose image atomics would need 64-bit image atomics that the
- * B10G11R11 is not compressed: a compressed tile of its class reads a NaN
- * field back as zero. Use ASAHI_MESA_DEBUG=nocompress to disable compression
- * globally. */
+ * device does not expose. Use ASAHI_MESA_DEBUG=nocompress to disable
+ * compression globally. */
+
 static bool
 hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
                                  const VkImageCreateInfo *info,
@@ -623,6 +627,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                         VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
                         VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)))
       return false;
 
@@ -652,12 +657,22 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    case VK_FORMAT_R16G16_SINT: bit = 256; break;
    case VK_FORMAT_R8G8B8A8_SNORM:
    case VK_FORMAT_R8G8B8A8_UINT:
-   case VK_FORMAT_R8G8B8A8_SINT: bit = 512; break;
+   case VK_FORMAT_R8G8B8A8_SINT:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+   case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+   case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+   case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+   case VK_FORMAT_A2R10G10B10_UNORM_PACK32: bit = 512; break;
    case VK_FORMAT_R16_UNORM:
    case VK_FORMAT_R16_SNORM:
    case VK_FORMAT_R16_UINT:
    case VK_FORMAT_R16_SINT: bit = HK_M5_STORAGE_R16; break;
-   case VK_FORMAT_B8G8R8A8_UNORM: bit = 8192; break;
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB: bit = 8192; break;
    case VK_FORMAT_R8G8_UNORM:
    case VK_FORMAT_R8G8_SNORM:
    case VK_FORMAT_R8G8_UINT:
@@ -680,11 +695,15 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    case VK_FORMAT_R32G32_SINT:
    case VK_FORMAT_R32G32B32A32_UINT:
    case VK_FORMAT_R32G32B32A32_SINT: bit = 16384; break;
+   case VK_FORMAT_B10G11R11_UFLOAT_PACK32: bit = 2048; break;
    default: return false;
    }
    /* A mutable image's views may be FLOAT when the image is not: the list
-    * check in hk_can_compress() keeps them to the image's channel layout. */
-   if ((info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !format_list)
+    * check in hk_can_compress() keeps them to the image's channel layout, and
+    * single-channel-layout classes (R8, RGBA32) have no image atomics in any
+    * view format. */
+   if ((info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !format_list &&
+       !hk_format_mutable_class_always_compatible(info->format))
       return false;
    return (HK_M5_STORAGE_COMPRESSION_DEFAULT & bit) != 0;
 }
@@ -745,8 +764,11 @@ hk_g17p_shared_compression_supported(const struct agx_device *dev,
       const struct VkImageFormatListCreateInfo *list =
          pNext ? vk_find_struct_const(pNext, IMAGE_FORMAT_LIST_CREATE_INFO)
                : NULL;
-      if (!list || !list->viewFormatCount)
-         return false;
+      if (!list || !list->viewFormatCount) {
+         if (!hk_format_mutable_class_always_compatible(format))
+            return false;
+         return true;
+      }
       const enum pipe_format p_format = hk_format_to_pipe_format(format);
       for (unsigned i = 0; i < list->viewFormatCount; ++i) {
          if (list->pViewFormats[i] != VK_FORMAT_UNDEFINED &&
@@ -779,8 +801,8 @@ hk_can_compress_format(const struct agx_device *dev, VkFormat format)
 bool
 hk_interchange_format(const struct agx_device *dev, VkFormat format)
 {
-   if (!agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_2D_COMPRESSION) ||
-       (dev->debug & AGX_DBG_NOCOMPRESS))
+   if (!agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_INTERCHANGE) ||
+       (dev->debug & AGX_DBG_NOCOMPRESS) || agx_compute_only(dev))
       return false;
 
    switch (format) {
@@ -826,7 +848,8 @@ hk_interchange_supported(const struct agx_device *dev, VkFormat format,
          return false;
       const enum pipe_format p_format = hk_format_to_pipe_format(format);
       for (unsigned i = 0; i < list->viewFormatCount; ++i) {
-         if (!ail_formats_compatible(
+         if (list->pViewFormats[i] != VK_FORMAT_UNDEFINED &&
+             !ail_formats_compatible(
                 p_format, hk_format_to_pipe_format(list->pViewFormats[i])))
             return false;
       }
@@ -1626,6 +1649,11 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
                           mod_explicit_info->pPlaneLayouts[0].rowPitch, pitch_B);
    }
 
+   if (image->vk.drm_format_mod == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED &&
+       agx_compute_only(&dev->dev))
+      return vk_errorf(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT,
+                       "compressed modifier on a compute-only device");
+
    /* HAL200 and M5 share compressed colour images only in the shape both sides
     * allocate identically (hk_g17p_shared_compression_eligible()). */
    if (image->vk.drm_format_mod == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED &&
@@ -1766,7 +1794,7 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
 static struct agx_va *
 hk_image_replay_va(struct hk_device *dev, uint64_t size_B, uint64_t fixed_addr)
 {
-   enum agx_va_flags flags = fixed_addr ? AGX_VA_FIXED : 0;
+   enum agx_va_flags flags = AGX_VA_SPARSE_ALIAS | (fixed_addr ? AGX_VA_FIXED : 0);
    if (dev->dev.replay_heap_initialized)
       flags |= AGX_VA_CAPTURE_REPLAY;
    return agx_va_alloc(&dev->dev, size_B, AIL_PAGESIZE, flags, fixed_addr);
@@ -1790,7 +1818,8 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
       plane->va = capture_replay
                      ? hk_image_replay_va(dev, size,
                                           replay ? replay->plane_va[p] : 0)
-                     : agx_va_alloc(&dev->dev, size, AIL_PAGESIZE, 0, 0);
+                     : agx_va_alloc(&dev->dev, size, AIL_PAGESIZE,
+                                    AGX_VA_SPARSE_ALIAS, 0);
       if (!plane->va) {
          if (replay && replay->plane_va[p])
             return vk_errorf(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
@@ -2443,7 +2472,7 @@ hk_copy_memory_to_image(struct hk_device *device, struct hk_image *dst_image,
    src_height =
       DIV_ROUND_UP(src_height, util_format_get_blockheight(layout->format));
 
-   uint32_t src_pitch = src_width * blocksize_B;
+   uint64_t src_pitch = (uint64_t)src_width * blocksize_B;
 
    unsigned start_layer = (dst_image->vk.image_type == VK_IMAGE_TYPE_3D)
                              ? offset.z
@@ -2454,12 +2483,20 @@ hk_copy_memory_to_image(struct hk_device *device, struct hk_image *dst_image,
 
    unsigned level = info->imageSubresource.mipLevel;
    uint64_t image_offset = ail_get_layer_level_B(layout, start_layer, level);
-   uint32_t dst_layer_stride = layout->layer_stride_B;
-   uint32_t src_layer_stride = copy_memcpy
-                                  ? ail_get_level_size_B(layout, level)
-                                  : (src_width * src_height * blocksize_B);
+   uint64_t level_size = ail_get_level_size_B(layout, level);
+   uint64_t dst_layer_stride = layout->layer_stride_B;
+   uint64_t src_layer_stride = copy_memcpy
+                                  ? level_size
+                                  : (src_pitch * (uint64_t)src_height);
    bool tiled = ail_is_level_twiddled_uncompressed(
       layout, info->imageSubresource.mipLevel);
+
+   if ((tiled && !copy_memcpy &&
+        ((uint64_t)(size_t)src_pitch != src_pitch ||
+         (extent.height > 1 &&
+          src_pitch > (uint64_t)SIZE_MAX / (extent.height - 1)))) ||
+       (copy_memcpy && (uint64_t)(size_t)level_size != level_size))
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    char *dst = hk_image_plane_map(&dst_image->planes[plane]);
    if (!dst)
@@ -2470,17 +2507,19 @@ hk_copy_memory_to_image(struct hk_device *device, struct hk_image *dst_image,
    for (unsigned layer = 0; layer < layers;
         layer++, src += src_layer_stride, dst += dst_layer_stride) {
       if (copy_memcpy) {
-         memcpy(dst, src, ail_get_level_size_B(layout, level));
+         memcpy(dst, src, (size_t)level_size);
       } else if (!tiled) {
-         uint32_t dst_pitch = ail_get_linear_stride_B(layout, level);
+         uint64_t dst_pitch = ail_get_linear_stride_B(layout, level);
          /*TODO:comp*/
          for (unsigned y = 0; y < extent.height; y++) {
-            memcpy(dst + dst_pitch * (y + offset.y) + offset.x * blocksize_B,
-                   src + src_pitch * y, extent.width * blocksize_B);
+            memcpy(dst + dst_pitch * (uint64_t)(y + offset.y) +
+                      (uint64_t)offset.x * blocksize_B,
+                   src + src_pitch * (uint64_t)y,
+                   (size_t)extent.width * blocksize_B);
          }
       } else {
-         ail_tile(dst, (void *)src, layout, level, src_pitch, offset.x,
-                  offset.y, extent.width, extent.height);
+         ail_tile(dst, (void *)src, layout, level, (size_t)src_pitch,
+                  offset.x, offset.y, extent.width, extent.height);
       }
    }
 
@@ -2531,7 +2570,7 @@ hk_copy_image_to_memory(struct hk_device *device, struct hk_image *src_image,
    dst_height =
       DIV_ROUND_UP(dst_height, util_format_get_blockheight(layout->format));
 
-   uint32_t dst_pitch = dst_width * blocksize_B;
+   uint64_t dst_pitch = (uint64_t)dst_width * blocksize_B;
 
    unsigned start_layer = (src_image->vk.image_type == VK_IMAGE_TYPE_3D)
                              ? offset.z
@@ -2542,13 +2581,21 @@ hk_copy_image_to_memory(struct hk_device *device, struct hk_image *src_image,
    unsigned level = info->imageSubresource.mipLevel;
 
    uint64_t image_offset = ail_get_layer_level_B(layout, start_layer, level);
-   uint32_t src_layer_stride = layout->layer_stride_B;
-   uint32_t dst_layer_stride = copy_memcpy
-                                  ? ail_get_level_size_B(layout, level)
-                                  : (dst_width * dst_height * blocksize_B);
+   uint64_t level_size = ail_get_level_size_B(layout, level);
+   uint64_t src_layer_stride = layout->layer_stride_B;
+   uint64_t dst_layer_stride = copy_memcpy
+                                  ? level_size
+                                  : (dst_pitch * (uint64_t)dst_height);
 
    bool tiled = ail_is_level_twiddled_uncompressed(
       layout, info->imageSubresource.mipLevel);
+
+   if ((tiled && !copy_memcpy &&
+        ((uint64_t)(size_t)dst_pitch != dst_pitch ||
+         (extent.height > 1 &&
+          dst_pitch > (uint64_t)SIZE_MAX / (extent.height - 1)))) ||
+       (copy_memcpy && (uint64_t)(size_t)dst_layer_stride != dst_layer_stride))
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    const char *src = hk_image_plane_map(&src_image->planes[plane]);
    if (!src)
@@ -2560,18 +2607,20 @@ hk_copy_image_to_memory(struct hk_device *device, struct hk_image *src_image,
         layer++, src += src_layer_stride, dst += dst_layer_stride) {
 
       if (copy_memcpy) {
-         memcpy(dst, src, dst_layer_stride);
+         memcpy(dst, src, (size_t)dst_layer_stride);
       } else if (!tiled) {
          /* TODO: comp */
-         uint32_t src_pitch = ail_get_linear_stride_B(layout, level);
+         uint64_t src_pitch = ail_get_linear_stride_B(layout, level);
          for (unsigned y = 0; y < extent.height; y++) {
-            memcpy(dst + dst_pitch * y,
-                   src + src_pitch * (y + offset.y) + offset.x * blocksize_B,
-                   extent.width * blocksize_B);
+            memcpy(dst + dst_pitch * (uint64_t)y,
+                   src + src_pitch * (uint64_t)(y + offset.y) +
+                      (uint64_t)offset.x * blocksize_B,
+                   (size_t)extent.width * blocksize_B);
          }
       } else {
          ail_detile((void *)src, dst, layout, info->imageSubresource.mipLevel,
-                    dst_pitch, offset.x, offset.y, extent.width, extent.height);
+                    (size_t)dst_pitch, offset.x, offset.y, extent.width,
+                    extent.height);
       }
    }
 
@@ -2629,8 +2678,8 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
                                  ? dst_offset.z
                                  : info->dstSubresource.baseArrayLayer;
 
-   uint32_t src_layer_stride = src_layout->layer_stride_B;
-   uint32_t dst_layer_stride = dst_layout->layer_stride_B;
+   uint64_t src_layer_stride = src_layout->layer_stride_B;
+   uint64_t dst_layer_stride = dst_layout->layer_stride_B;
 
    uint32_t dst_block_B = util_format_get_blocksize(dst_layout->format);
    uint32_t src_block_B = util_format_get_blocksize(src_layout->format);
@@ -2645,6 +2694,16 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
    bool dst_tiled = ail_is_level_twiddled_uncompressed(
       dst_layout, info->dstSubresource.mipLevel);
 
+   if (copy_memcpy) {
+      uint64_t src_size =
+         ail_get_level_size_B(src_layout, info->srcSubresource.mipLevel);
+      uint64_t dst_size =
+         ail_get_level_size_B(dst_layout, info->dstSubresource.mipLevel);
+      assert(src_size == dst_size);
+      if (src_size != dst_size || (uint64_t)(size_t)src_size != src_size)
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
    const char *src = hk_image_plane_map(&src_image->planes[src_plane]);
    char *dst = hk_image_plane_map(&dst_image->planes[dst_plane]);
    if (!src || !dst)
@@ -2656,27 +2715,23 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
         layer++, src += src_layer_stride, dst += dst_layer_stride) {
 
       if (copy_memcpy) {
-         uint32_t src_size =
+         uint64_t src_size =
             ail_get_level_size_B(src_layout, info->srcSubresource.mipLevel);
-         uint32_t dst_size =
-            ail_get_level_size_B(dst_layout, info->dstSubresource.mipLevel);
-
-         assert(src_size == dst_size);
-         memcpy(dst, src, src_size);
+         memcpy(dst, src, (size_t)src_size);
       } else if (!src_tiled && !dst_tiled) {
          /* TODO comp */
-         uint32_t src_pitch =
+         uint64_t src_pitch =
             ail_get_linear_stride_B(src_layout, info->srcSubresource.mipLevel);
 
-         uint32_t dst_pitch =
+         uint64_t dst_pitch =
             ail_get_linear_stride_B(dst_layout, info->dstSubresource.mipLevel);
 
          for (unsigned y = 0; y < extent.height; y++) {
-            memcpy(dst + dst_pitch * (y + dst_offset.y) +
-                      dst_offset.x * dst_block_B,
-                   src + src_pitch * (y + src_offset.y) +
-                      src_offset.x * src_block_B,
-                   extent.width * src_block_B);
+            memcpy(dst + dst_pitch * (uint64_t)(y + dst_offset.y) +
+                      (uint64_t)dst_offset.x * dst_block_B,
+                   src + src_pitch * (uint64_t)(y + src_offset.y) +
+                      (uint64_t)src_offset.x * src_block_B,
+                   (size_t)extent.width * src_block_B);
          }
       } else if (!src_tiled) {
          UNREACHABLE("todo");
@@ -2709,13 +2764,18 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
             block_width = block_height = MIN2(block_width, 32);
          }
 
-         uint32_t temp_pitch = block_width * src_block_B;
-         size_t temp_tile_size = temp_pitch * (src_offset.y + extent.height);
+         uint64_t temp_pitch = (uint64_t)block_width * src_block_B;
+         if (temp_pitch == 0 || temp_pitch > UINT32_MAX ||
+             block_height > SIZE_MAX / temp_pitch)
+            return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         size_t temp_tile_size = (size_t)temp_pitch * block_height;
 
          /* Work tile-by-tile, holding the unswizzled tile in a temporary
           * buffer.
           */
          char *temp_tile = malloc(temp_tile_size);
+         if (!temp_tile)
+            return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
          for (unsigned by = src_offset.y / block_height;
               by * block_height < src_offset.y + extent.height; by++) {
@@ -2733,9 +2793,11 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
                   src_x_start;
 
                ail_detile((void *)src, temp_tile, src_layout, src_level,
-                          temp_pitch, src_x_start, src_y_start, width, height);
-               ail_tile(dst, temp_tile, dst_layout, dst_level, temp_pitch,
-                        dst_x_start, dst_y_start, width, height);
+                          (size_t)temp_pitch, src_x_start, src_y_start, width,
+                          height);
+               ail_tile(dst, temp_tile, dst_layout, dst_level,
+                        (size_t)temp_pitch, dst_x_start, dst_y_start, width,
+                        height);
             }
          }
 

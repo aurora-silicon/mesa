@@ -359,6 +359,10 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
    handle->format = rsrc->layout.format;
    handle->modifier = rsrc->modifier;
 
+   /* The frontend passes its context, which may be a u_threaded_context. */
+   if (ctx)
+      agx_submit_pending(agx_context(threaded_context_unwrap_sync(ctx)));
+
    return true;
 }
 
@@ -1330,7 +1334,7 @@ agx_blit_from_staging(struct pipe_context *pctx, struct agx_transfer *trans)
    blit.mask = util_format_get_mask(blit.src.format);
    blit.filter = PIPE_TEX_FILTER_NEAREST;
 
-   agx_blit(pctx, &blit);
+   agx_blit_render(pctx, &blit);
 }
 
 static void
@@ -1350,7 +1354,7 @@ agx_blit_to_staging(struct pipe_context *pctx, struct agx_transfer *trans)
    blit.mask = util_format_get_mask(blit.dst.format);
    blit.filter = PIPE_TEX_FILTER_NEAREST;
 
-   agx_blit(pctx, &blit);
+   agx_blit_render(pctx, &blit);
 }
 
 /*
@@ -1776,6 +1780,8 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
    }
 
    struct agx_batch *batch = agx_get_batch(ctx);
+   if (unlikely(!batch))
+      return;
 
    if (unlikely(!agx_render_condition_check(ctx)))
       return;
@@ -1962,16 +1968,11 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
       agx_flush_writer(agx_context(pctx), rsrc, "flush_resource");
    }
    rsrc->base.is_shared = true;
-}
 
-static unsigned
-build_timestamp_offset(struct agx_batch *batch, unsigned offset)
-{
-   return (agx_batch_idx(batch) * sizeof(struct agx_timestamps)) + offset;
+   agx_submit_pending(agx_context(pctx));
+   agx_context(pctx)->batches.barrier_seqnum =
+      agx_context(pctx)->batches.seqnum;
 }
-
-#define timestamp_offset(batch, offs)                                          \
-   build_timestamp_offset(batch, offsetof(struct agx_timestamps, offs))
 
 /* Native G18 ZLS arrays use either 16-KiB pages (bit 0) or 128-byte
  * cachelines. The upper field stores units minus one. In particular, a
@@ -2164,6 +2165,11 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
    if ((dev->debug & AGX_DBG_NOCLUSTER) && !agx_chip_native_hal200(dev->chip))
       c->flags |= DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING;
 
+   if (agx_chip_native_or_m5(dev->chip) &&
+       (dev->params.features & DRM_ASAHI_FEATURE_FEW_PRIMITIVES) &&
+       !batch->prims_unknown && batch->known_prims <= 4)
+      c->flags |= DRM_ASAHI_RENDER_FEW_PRIMITIVES;
+
    c->bg.rsrc_spec = (uint32_t)pipeline_clear.rsrc_spec;
    c->eot.rsrc_spec = (uint32_t)pipeline_store.rsrc_spec;
    c->partial_bg.rsrc_spec = (uint32_t)pipeline_load.rsrc_spec;
@@ -2257,8 +2263,8 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
         batch->ctx->timestamps)) {
       c->ts_vtx.start.handle = batch->ctx->timestamp_handle;
       c->ts_frag.end.handle = batch->ctx->timestamp_handle;
-      c->ts_vtx.start.offset = timestamp_offset(batch, vtx_start);
-      c->ts_frag.end.offset = timestamp_offset(batch, frag_end);
+      c->ts_vtx.start.offset = agx_timestamp_offset(batch, vtx_start);
+      c->ts_frag.end.offset = agx_timestamp_offset(batch, frag_end);
    }
 }
 
@@ -2273,6 +2279,14 @@ agx_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
    struct agx_screen *screen = agx_screen(ctx->base.screen);
 
    agx_flush_all(ctx, "Gallium flush");
+
+   /* On async-submit queues, retire any already-completed batches so fence
+    * error statuses are observed promptly even when a flush submits no new
+    * work. */
+   if (ctx->async_submit) {
+      while (agx_cleanup_batches(ctx) >= 0)
+         ;
+   }
 
    if ((flags & PIPE_FLUSH_END_OF_FRAME) &&
        unlikely(screen->dev.debug & AGX_DBG_PERF)) {
@@ -2412,11 +2426,11 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
    if (batch->timestamps.size > 0 || stats) {
       cmdbuf->ts.start.handle = ctx->timestamp_handle;
       cmdbuf->ts.end.handle = ctx->timestamp_handle;
-      cmdbuf->ts.start.offset = timestamp_offset(batch, comp_start);
+      cmdbuf->ts.start.offset = agx_timestamp_offset(batch, comp_start);
       /* Always write comp_end so GL_TIME_ELAPSED queries on compute-only
        * batches observe the real completion timestamp even without
        * AGX_DBG_STATS (agx_batch_submit/retire reads ts->comp_end). */
-      cmdbuf->ts.end.offset = timestamp_offset(batch, comp_end);
+      cmdbuf->ts.end.offset = agx_timestamp_offset(batch, comp_end);
    }
 }
 
@@ -2607,7 +2621,8 @@ agx_try_fast_clear_batch(struct agx_context *ctx, struct agx_batch *batch)
     * overwritten by its clear, matching agx_flush_render()'s
     * `batch->load & ~batch->clear`. */
    if (batch->cdm.bo || !batch->vdm.bo || !batch->initialized ||
-       batch->draws || batch->draw || !batch->clear ||
+       batch->draws || batch->draw || batch->known_prims ||
+       batch->prims_unknown || !batch->clear ||
        batch->resolve != batch->clear ||
        batch->key.resolve || batch->feedback || batch->native_rejected)
       return false;
@@ -2757,8 +2772,8 @@ agx_flush_batch(struct agx_context *ctx, struct agx_batch *batch)
       return;
    }
 
-   agx_batch_submit(ctx, batch, has_cdm ? &compute : NULL,
-                    has_vdm ? &render : NULL);
+   agx_batch_queue_or_submit(ctx, batch, has_cdm ? &compute : NULL,
+                             has_vdm ? &render : NULL);
 }
 
 static void
@@ -2961,6 +2976,8 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
 
       if (aligned_16) {
          struct agx_batch *batch = agx_get_compute_batch(agx_context(pipe));
+         if (unlikely(!batch))
+            return;
          agx_batch_init_state(batch);
          agx_batch_writes_range(batch, agx_resource(resource), offset, size);
          libagx_fill_uint4(batch, agx_2d(size / 16, 1), AGX_BARRIER_ALL,
@@ -2969,6 +2986,8 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
          return;
       } else if (aligned_4 && clear_value_size <= 4) {
          struct agx_batch *batch = agx_get_compute_batch(agx_context(pipe));
+         if (unlikely(!batch))
+            return;
          agx_batch_init_state(batch);
          agx_batch_writes_range(batch, agx_resource(resource), offset, size);
          libagx_fill(batch, agx_1d(size / 4), AGX_BARRIER_ALL,
@@ -3009,6 +3028,7 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    util_dynarray_init(&ctx->writer, ctx);
    util_dynarray_init(&ctx->global_buffers, ctx);
+   util_dynarray_init(&ctx->pending.batches, ctx);
 
    pctx->stream_uploader = u_upload_create_default(pctx);
    if (!pctx->stream_uploader) {
@@ -3212,9 +3232,12 @@ agx_get_device_vendor(struct pipe_screen *pscreen)
 static const char *
 agx_get_name(struct pipe_screen *pscreen)
 {
-   struct agx_device *dev = agx_device(pscreen);
+   struct agx_screen *screen = agx_screen(pscreen);
 
-   return dev->name;
+   if (screen->renderer_name[0])
+      return screen->renderer_name;
+
+   return screen->dev.name;
 }
 
 static void
@@ -3966,6 +3989,13 @@ agx_screen_create(int fd, struct renderonly *ro,
     */
    if (driQueryOptionb(config->options, "asahi_no_fp16"))
       agx_screen->dev.debug |= AGX_DBG_NO16;
+
+   if (driQueryOptionb(config->options, "asahi_hide_apple_renderer")) {
+      const struct agx_device *dev = &agx_screen->dev;
+      snprintf(agx_screen->renderer_name, sizeof(agx_screen->renderer_name),
+               "AGX G%u%c %02X", dev->params.gpu_generation,
+               dev->params.gpu_variant, dev->params.gpu_revision + 0xA0);
+   }
 
    /* G18G's packer has grounded half-precision forms for only part of what
     * mediump lowering produces (half FSEL/ADD/FMA with immediates or abs

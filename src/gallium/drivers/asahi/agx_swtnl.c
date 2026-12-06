@@ -128,15 +128,27 @@ swtnl_allocate_vertices(struct vbuf_render *render, uint16_t vertex_size,
    struct agx_swtnl_render *r = agx_swtnl_render(render);
    size_t size = (size_t)vertex_size * nr_vertices;
 
+   if (size == 0) {
+      r->vertex_size = vertex_size;
+      r->nr_vertices = nr_vertices;
+      return true;
+   }
+
    if (size > r->size) {
       free(r->vertices);
       r->vertices = malloc(size);
       r->size = r->vertices ? size : 0;
    }
 
+   if (!r->vertices) {
+      r->vertex_size = 0;
+      r->nr_vertices = 0;
+      return false;
+   }
+
    r->vertex_size = vertex_size;
    r->nr_vertices = nr_vertices;
-   return r->vertices != NULL;
+   return true;
 }
 
 static void *
@@ -152,9 +164,11 @@ swtnl_unmap_vertices(struct vbuf_render *render, uint16_t min_index,
    struct agx_swtnl_render *r = agx_swtnl_render(render);
 
    r->cur_base = r->acc_count;
-   util_dynarray_append_array(&r->acc_vertices, uint8_t, r->vertices,
-                              (size_t)r->vertex_size * r->nr_vertices);
-   r->acc_count += r->nr_vertices;
+   const size_t bytes = (size_t)r->vertex_size * r->nr_vertices;
+   if (r->vertices && bytes) {
+      util_dynarray_append_array(&r->acc_vertices, uint8_t, r->vertices, bytes);
+      r->acc_count += r->nr_vertices;
+   }
 }
 
 static void
@@ -174,6 +188,9 @@ swtnl_set_stream_output_info(struct vbuf_render *render, unsigned stream,
                              unsigned primitive_generated)
 {
    struct agx_swtnl_render *r = agx_swtnl_render(render);
+
+   if (stream >= ARRAY_SIZE(r->written))
+      return;
 
    r->written[stream] += primitive_count;
    r->generated[stream] += primitive_generated;
@@ -197,14 +214,22 @@ static void *
 agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
 {
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
+   agx_shader_wait_ready(fs);
    const uint64_t flat = fs ? fs->info.inputs_flat_shaded : 0;
    const uint64_t linear = fs ? fs->info.inputs_linear_shaded : 0;
+
+   /* The order of the emitted vertex: position, the varyings, point size. */
+   const unsigned nr_total = 1 + util_bitcount64(slots) + (psiz ? 1 : 0);
+   if (nr_total > MIN3(PIPE_MAX_ATTRIBS, AGX_MAX_ATTRIBS, VERT_ATTRIB_EDGEFLAG))
+      return NULL;
 
    /* slots and psiz identify the layout; flat and linear the linkage */
    const uint64_t key = _mesa_hash_data(&(uint64_t[]){slots, flat, linear, psiz},
                                         4 * sizeof(uint64_t));
    if (!ctx->swtnl_vs)
       ctx->swtnl_vs = _mesa_hash_table_u64_create(NULL);
+   if (!ctx->swtnl_vs)
+      return NULL;
 
    void *cso = _mesa_hash_table_u64_search(ctx->swtnl_vs, key);
    if (cso)
@@ -213,8 +238,7 @@ agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
                                                   &agx_nir_options,
                                                   "G17G CPU vertex passthrough");
-   /* The order of the emitted vertex: position, the varyings, point size. */
-   gl_varying_slot order[2 + 64];
+   gl_varying_slot order[PIPE_MAX_ATTRIBS];
    unsigned nr = 0;
    order[nr++] = VARYING_SLOT_POS;
    u_foreach_bit64(slot, slots)
@@ -230,7 +254,7 @@ agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
 
       nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in, type,
                                              "in");
-      in->data.location = VERT_ATTRIB_GENERIC0 + attrib;
+      in->data.location = VERT_ATTRIB_POS + attrib;
       in->data.driver_location = attrib;
 
       nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
@@ -258,6 +282,10 @@ static void
 swtnl_draw_list(struct agx_swtnl_render *r, const uint32_t *indices,
                 unsigned count, unsigned nr_vertices)
 {
+   const unsigned per_prim = mesa_vertices_per_prim(r->acc_prim);
+   if (!count || !nr_vertices || !per_prim)
+      return;
+
    struct pipe_context *pctx = &r->ctx->base;
    struct pipe_resource *ib_rsrc = NULL;
    unsigned ib_offset = 0;
@@ -281,7 +309,6 @@ swtnl_draw_list(struct agx_swtnl_render *r, const uint32_t *indices,
 
    /* At most AGX_G17G_RENDER_PRIMS primitives per draw, so the per-render
     * budget in agx_draw_vbo() can split a large output across renders. */
-   const unsigned per_prim = mesa_vertices_per_prim(r->acc_prim);
    const unsigned chunk = AGX_G17G_RENDER_PRIMS * per_prim;
    for (unsigned first = 0; first < count; first += chunk) {
       struct pipe_draw_start_count_bias part = draw;
@@ -302,7 +329,16 @@ agx_swtnl_flush(struct agx_swtnl_render *r)
    struct agx_context *ctx = r->ctx;
    struct pipe_context *pctx = &ctx->base;
 
-   if (!count || ctx->rast->base.rasterizer_discard)
+   if (!count || !nr_vertices || !ctx->rast ||
+       ctx->rast->base.rasterizer_discard)
+      goto reset;
+
+   /* The layer attribute is the CPU's alone: the passthrough never reads it. */
+   const unsigned layer_cnt = r->layer_attrib >= 0 ? 1 : 0;
+   if (r->vinfo.num_attribs <= layer_cnt)
+      goto reset;
+   const unsigned nr_attribs = r->vinfo.num_attribs - layer_cnt;
+   if (nr_attribs > MIN2(PIPE_MAX_ATTRIBS, AGX_MAX_ATTRIBS))
       goto reset;
 
    void *vs = agx_swtnl_passthrough_vs(ctx, r->slots, r->psiz);
@@ -318,9 +354,6 @@ agx_swtnl_flush(struct agx_swtnl_render *r)
       goto out;
 
    struct pipe_vertex_element elements[PIPE_MAX_ATTRIBS];
-   /* The layer attribute is the CPU's alone: the passthrough never reads it. */
-   const unsigned nr_attribs =
-      r->vinfo.num_attribs - (r->layer_attrib >= 0 ? 1 : 0);
    for (unsigned i = 0; i < nr_attribs; ++i) {
       elements[i] = (struct pipe_vertex_element){
          .src_offset = i * 16,
@@ -331,6 +364,8 @@ agx_swtnl_flush(struct agx_swtnl_render *r)
       };
    }
    void *velems = pctx->create_vertex_elements_state(pctx, nr_attribs, elements);
+   if (!velems)
+      goto out;
 
    /* Swap the application's vertex pipeline for the passthrough. */
    struct agx_uncompiled_shader *saved[MESA_SHADER_FRAGMENT];
@@ -365,30 +400,36 @@ agx_swtnl_flush(struct agx_swtnl_render *r)
    } else {
       /* Each primitive goes to the layer its provoking vertex names. */
       const unsigned per_prim = mesa_vertices_per_prim(r->acc_prim);
-      const unsigned provoking =
-         ctx->rast && ctx->rast->base.flatshade_first ? 0 : per_prim - 1;
-      const unsigned layers = util_framebuffer_get_num_layers(layered);
-      const uint8_t *vertices = r->acc_vertices.data;
-      uint32_t *subset = malloc(count * sizeof(uint32_t));
-      for (unsigned layer = 0; subset && layer < layers; ++layer) {
-         unsigned n = 0;
-         for (unsigned p = 0; p + per_prim <= count; p += per_prim) {
-            uint32_t value;
-            memcpy(&value,
-                   vertices + (size_t)indices[p + provoking] * r->vertex_size +
-                      r->layer_offset_B,
-                   sizeof(value));
-            if (value != layer)
+      if (per_prim > 0 &&
+          r->layer_offset_B + sizeof(uint32_t) <= r->vertex_size) {
+         const unsigned provoking =
+            ctx->rast && ctx->rast->base.flatshade_first ? 0 : per_prim - 1;
+         const unsigned layers = util_framebuffer_get_num_layers(layered);
+         const uint8_t *vertices = r->acc_vertices.data;
+         uint32_t *subset = malloc(count * sizeof(uint32_t));
+         for (unsigned layer = 0; subset && layer < layers; ++layer) {
+            unsigned n = 0;
+            for (unsigned p = 0; p + per_prim <= count; p += per_prim) {
+               const uint32_t vidx = indices[p + provoking];
+               if (vidx >= nr_vertices)
+                  continue;
+               uint32_t value;
+               memcpy(&value,
+                      vertices + (size_t)vidx * r->vertex_size +
+                         r->layer_offset_B,
+                      sizeof(value));
+               if (value != layer)
+                  continue;
+               memcpy(subset + n, indices + p, per_prim * sizeof(uint32_t));
+               n += per_prim;
+            }
+            if (!n)
                continue;
-            memcpy(subset + n, indices + p, per_prim * sizeof(uint32_t));
-            n += per_prim;
+            agx_g17g_bind_layer(ctx, layered, layer);
+            swtnl_draw_list(r, subset, n, nr_vertices);
          }
-         if (!n)
-            continue;
-         agx_g17g_bind_layer(ctx, layered, layer);
-         swtnl_draw_list(r, subset, n, nr_vertices);
+         free(subset);
       }
-      free(subset);
    }
    ctx->swtnl_inner = false;
 
@@ -577,13 +618,15 @@ swtnl_tgsi_get_dims(struct tgsi_sampler *sampler,
       return;
    }
 
+   if (t->first_level > t->last_level ||
+       t->last_level >= PIPE_MAX_TEXTURE_LEVELS)
+      return;
+
    dims[3] = t->last_level - t->first_level + 1;
-   if (level < 0)
+   if (level < 0 || (unsigned)level > t->last_level - t->first_level)
       return;
 
    unsigned lvl = t->first_level + (unsigned)level;
-   if (lvl > t->last_level)
-      return;
 
    dims[0] = u_minify(t->width0, lvl);
    switch (t->target) {
@@ -618,7 +661,8 @@ static bool
 swtnl_fetch_raw_texel(const struct swtnl_texture *t, unsigned lvl,
                       int x, int y, int z, uint32_t raw[4])
 {
-   if (lvl < t->first_level || lvl > t->last_level)
+   if (lvl < t->first_level || lvl > t->last_level ||
+       lvl >= PIPE_MAX_TEXTURE_LEVELS)
       return false;
 
    const int w = u_minify(t->width0, lvl);
@@ -736,11 +780,11 @@ swtnl_wrap_int(unsigned wrap, int idx, int size, bool *border)
       return r < 0 ? r + size : r;
    }
    case PIPE_TEX_WRAP_MIRROR_REPEAT: {
-      int p = 2 * size;
-      int r = idx % p;
+      int64_t p = 2 * (int64_t)size;
+      int64_t r = (int64_t)idx % p;
       if (r < 0)
          r += p;
-      return r >= size ? p - 1 - r : r;
+      return (int)(r >= size ? p - 1 - r : r);
    }
    case PIPE_TEX_WRAP_CLAMP:
    case PIPE_TEX_WRAP_CLAMP_TO_EDGE:
@@ -753,16 +797,16 @@ swtnl_wrap_int(unsigned wrap, int idx, int size, bool *border)
       return idx;
    case PIPE_TEX_WRAP_MIRROR_CLAMP:
    case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE: {
-      int a = idx < 0 ? -idx - 1 : idx;
-      return CLAMP(a, 0, size - 1);
+      int64_t a = idx < 0 ? -(int64_t)idx - 1 : (int64_t)idx;
+      return (int)CLAMP(a, 0, (int64_t)size - 1);
    }
    case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER: {
-      int a = idx < 0 ? -idx - 1 : idx;
+      int64_t a = idx < 0 ? -(int64_t)idx - 1 : (int64_t)idx;
       if (a >= size) {
          *border = true;
          return 0;
       }
-      return a;
+      return (int)a;
    }
    default:
       return CLAMP(idx, 0, size - 1);
@@ -996,7 +1040,8 @@ swtnl_tgsi_get_samples(struct tgsi_sampler *sampler,
 
    const struct swtnl_texture *tex = &ts->textures[sview_index];
    const struct pipe_sampler_state *samp = ts->samplers[sampler_index];
-   if (!tex->data)
+   if (!tex->data || tex->first_level > tex->last_level ||
+       tex->last_level >= PIPE_MAX_TEXTURE_LEVELS)
       return;
 
    const struct util_format_description *fdesc =
@@ -1010,7 +1055,8 @@ swtnl_tgsi_get_samples(struct tgsi_sampler *sampler,
                         tex->target == PIPE_TEXTURE_CUBE_ARRAY;
    const bool shadow = samp->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE;
    const bool gather = control == TGSI_SAMPLER_GATHER;
-   const unsigned gather_comp = (*(const uint32_t *)c1) & 3u;
+   const unsigned gather_comp =
+      (gather && c1) ? ((*(const uint32_t *)c1) & 3u) : 0u;
    const bool clamp_ref = util_format_is_unorm(tex->format) ||
                           (util_format_has_depth(fdesc) &&
                            !util_format_is_float(tex->format));
@@ -1025,9 +1071,9 @@ swtnl_tgsi_get_samples(struct tgsi_sampler *sampler,
        * fetches in vertex/geometry stages, so only explicit LOD/bias and
        * sampler lod_bias contribute here. */
       float lod = samp->lod_bias;
-      if (control == TGSI_SAMPLER_LOD_EXPLICIT)
+      if (control == TGSI_SAMPLER_LOD_EXPLICIT && c1)
          lod = c1[q] + samp->lod_bias;
-      else if (control == TGSI_SAMPLER_LOD_BIAS)
+      else if (control == TGSI_SAMPLER_LOD_BIAS && c1)
          lod = c1[q] + samp->lod_bias;
       else if (control == TGSI_SAMPLER_LOD_ZERO || gather)
          lod = 0.0f;
@@ -1046,7 +1092,8 @@ swtnl_tgsi_get_samples(struct tgsi_sampler *sampler,
          int face = 0;
          swtnl_cube_face(s[q], t_coord[q], r[q], &sc, &tc, &face);
          if (tex->target == PIPE_TEXTURE_CUBE_ARRAY) {
-            int cube_idx = CLAMP((int)floorf(c0[q] + 0.5f), 0,
+            const float cube_coord = c0 ? c0[q] : 0.0f;
+            int cube_idx = CLAMP((int)floorf(cube_coord + 0.5f), 0,
                                  MAX2((int)(tex->layers / 6) - 1, 0));
             layer = cube_idx * 6 + face;
          } else {
@@ -1063,9 +1110,9 @@ swtnl_tgsi_get_samples(struct tgsi_sampler *sampler,
       if (shadow) {
          if (tex->target == PIPE_TEXTURE_2D_ARRAY ||
              tex->target == PIPE_TEXTURE_CUBE)
-            ref = c0[q];
+            ref = c0 ? c0[q] : 0.0f;
          else if (tex->target == PIPE_TEXTURE_CUBE_ARRAY)
-            ref = c1[q];
+            ref = c1 ? c1[q] : 0.0f;
          else
             ref = r[q];
          if (clamp_ref)
@@ -1244,6 +1291,9 @@ agx_swtnl_init(struct agx_context *ctx)
 void
 agx_swtnl_destroy(struct agx_context *ctx)
 {
+   if (!ctx)
+      return;
+
    if (ctx->swtnl_vs) {
       hash_table_u64_foreach(ctx->swtnl_vs, entry)
          ctx->base.delete_vs_state(&ctx->base, entry.data);
@@ -1314,34 +1364,60 @@ strip16_extend(nir_builder *b, nir_def *raw, bool sign)
                : nir_iand_imm(b, raw, 0xffff);
 }
 
+struct strip16_val {
+   nir_def *def;
+   bool is_float;
+};
+
 static nir_def *
-strip16_src(nir_builder *b, nir_alu_instr *alu, unsigned i, nir_def **map)
+strip16_const(nir_builder *b, nir_alu_instr *alu, unsigned i,
+              nir_alu_type base_type)
+{
+   const unsigned num_comps = nir_ssa_alu_instr_src_components(alu, i);
+   nir_load_const_instr *lc =
+      nir_instr_as_load_const(nir_def_instr(alu->src[i].src.ssa));
+   nir_const_value vals[NIR_MAX_VEC_COMPONENTS];
+
+   for (unsigned c = 0; c < num_comps; ++c) {
+      const uint16_t v = lc->value[alu->src[i].swizzle[c]].u16;
+      if (base_type == nir_type_float)
+         vals[c] = nir_const_value_for_float(_mesa_half_to_float(v), 32);
+      else if (base_type == nir_type_int)
+         vals[c] = nir_const_value_for_int((int16_t)v, 32);
+      else
+         vals[c] = nir_const_value_for_uint(v, 32);
+   }
+   return nir_build_imm(b, num_comps, 32, vals);
+}
+
+static nir_def *
+strip16_src(nir_builder *b, nir_alu_instr *alu, unsigned i,
+            const struct strip16_val *map, unsigned map_cap,
+            bool typed_const, nir_alu_type const_type)
 {
    nir_def *src = nir_ssa_for_alu_src(b, alu, i);
    if (src->bit_size != 16)
       return src;
 
+   const unsigned num_comps = nir_ssa_alu_instr_src_components(alu, i);
    nir_def *def = alu->src[i].src.ssa;
    if (nir_def_instr(def)->type == nir_instr_type_load_const) {
-      nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(def));
-      /* only scalar 16-bit constants reach here in practice */
-      if (def->num_components != 1)
+      if (!typed_const)
          return NULL;
-      const uint16_t v = lc->value[alu->src[i].swizzle[0]].u16;
-      const nir_alu_type t = nir_alu_type_get_base_type(
-         nir_op_infos[alu->op].input_types[i]);
-      if (t == nir_type_float)
-         return nir_imm_float(b, _mesa_half_to_float(v));
-      return nir_imm_int(b, t == nir_type_int ? (int16_t)v : v);
+      return strip16_const(b, alu, i, const_type);
    }
 
-   nir_def *wide = map[def->index];
+   if (def->index >= map_cap)
+      return NULL;
+   nir_def *wide = map[def->index].def;
    if (!wide)
       return NULL;
+   if (typed_const && map[def->index].is_float != (const_type == nir_type_float))
+      return NULL;
    unsigned swizzle[NIR_MAX_VEC_COMPONENTS];
-   for (unsigned c = 0; c < alu->def.num_components; ++c)
+   for (unsigned c = 0; c < num_comps; ++c)
       swizzle[c] = alu->src[i].swizzle[c];
-   return nir_swizzle(b, wide, swizzle, alu->def.num_components);
+   return nir_swizzle(b, wide, swizzle, num_comps);
 }
 
 static bool
@@ -1351,7 +1427,10 @@ agx_swtnl_strip_16bit(nir_shader *nir)
 
    nir_foreach_function_impl(impl, nir) {
       nir_index_ssa_defs(impl);
-      nir_def **map = calloc(impl->ssa_alloc, sizeof(*map));
+      const unsigned map_cap = impl->ssa_alloc;
+      struct strip16_val *map = calloc(map_cap, sizeof(*map));
+      if (!map)
+         continue;
       nir_builder b = nir_builder_create(impl);
 
       nir_foreach_block(block, impl) {
@@ -1363,24 +1442,57 @@ agx_swtnl_strip_16bit(nir_shader *nir)
 
             /* Moves of 16-bit values: the same move of their 32-bit forms */
             if ((nir_op_is_vec(alu->op) || alu->op == nir_op_mov ||
-                 alu->op == nir_op_bcsel) && alu->def.bit_size == 16) {
+                 alu->op == nir_op_bcsel) && alu->def.bit_size == 16 &&
+                alu->def.index < map_cap) {
+               /* Infer whether the 16-bit lanes carry half-floats or integers
+                * from the mapped operands; never guess on constant-only ops or
+                * mixed float/int lanes. */
+               bool have_kind = false;
+               bool is_float = false;
+               bool kind_ok = true;
+               for (unsigned i = 0; i < info->num_inputs; ++i) {
+                  if (alu->op == nir_op_bcsel && i == 0)
+                     continue;
+                  nir_def *def = alu->src[i].src.ssa;
+                  if (def->bit_size != 16 ||
+                      nir_def_instr(def)->type == nir_instr_type_load_const)
+                     continue;
+                  if (def->index >= map_cap || !map[def->index].def) {
+                     kind_ok = false;
+                     break;
+                  }
+                  if (!have_kind) {
+                     have_kind = true;
+                     is_float = map[def->index].is_float;
+                  } else if (is_float != map[def->index].is_float) {
+                     kind_ok = false;
+                     break;
+                  }
+               }
+               if (!kind_ok || !have_kind)
+                  continue;
+
                b.cursor = nir_before_instr(instr);
                nir_def *srcs[NIR_MAX_VEC_COMPONENTS] = {0};
                bool ok = true;
+               const nir_alu_type const_t =
+                  is_float ? nir_type_float : nir_type_uint;
                for (unsigned i = 0; i < info->num_inputs && ok; ++i) {
                   if (alu->op == nir_op_bcsel && i == 0) {
                      srcs[0] = nir_ssa_for_alu_src(&b, alu, 0);
                      continue;
                   }
-                  srcs[i] = strip16_src(&b, alu, i, map);
+                  srcs[i] = strip16_src(&b, alu, i, map, map_cap, true,
+                                        const_t);
                   ok = srcs[i] != NULL;
                }
                if (!ok)
                   continue;
-               map[alu->def.index] =
+               map[alu->def.index].def =
                   alu->op == nir_op_bcsel ? nir_bcsel(&b, srcs[0], srcs[1], srcs[2])
                   : alu->op == nir_op_mov ? srcs[0]
                                           : nir_vec(&b, srcs, info->num_inputs);
+               map[alu->def.index].is_float = is_float;
                progress = true;
                continue;
             }
@@ -1392,14 +1504,27 @@ agx_swtnl_strip_16bit(nir_shader *nir)
             const bool src16 = nir_src_bit_size(alu->src[0].src) == 16;
             if (!dst16 && !src16)
                continue;
-
-            b.cursor = nir_before_instr(instr);
-            nir_def *src = strip16_src(&b, alu, 0, map);
-            if (!src)
+            if (dst16 && alu->def.index >= map_cap)
                continue;
 
             const nir_alu_type in_t = nir_alu_type_get_base_type(info->input_types[0]);
             const nir_alu_type out_t = nir_alu_type_get_base_type(info->output_type);
+            if (out_t == nir_type_bool)
+               continue;
+            if (!dst16 && out_t == nir_type_float &&
+                alu->def.bit_size != 32 && alu->def.bit_size != 64)
+               continue;
+            if (!dst16 && out_t != nir_type_float &&
+                alu->def.bit_size != 8 && alu->def.bit_size != 32 &&
+                alu->def.bit_size != 64)
+               continue;
+
+            b.cursor = nir_before_instr(instr);
+            nir_def *src =
+               strip16_src(&b, alu, 0, map, map_cap, true, in_t);
+            if (!src)
+               continue;
+
             /* A 16-bit integer source carries its low half; extend it. */
             if (src16 && in_t != nir_type_float)
                src = strip16_extend(&b, src, in_t == nir_type_int);
@@ -1414,8 +1539,6 @@ agx_swtnl_strip_16bit(nir_shader *nir)
                   f = nir_f2f32(&b, f);
                wide = dst16 ? strip16_quantize(&b, f)
                             : alu->def.bit_size == 64 ? nir_f2f64(&b, f) : f;
-            } else if (out_t == nir_type_bool) {
-               continue;
             } else {
                const bool sign = out_t == nir_type_int;
                nir_def *v = in_t == nir_type_float
@@ -1424,13 +1547,17 @@ agx_swtnl_strip_16bit(nir_shader *nir)
                                                     : src;
                if (v->bit_size == 64)
                   v = nir_u2u32(&b, v);
+               else if (v->bit_size < 32)
+                  v = in_t == nir_type_int ? nir_i2i32(&b, v) : nir_u2u32(&b, v);
                wide = alu->def.bit_size == 64
                          ? (sign ? nir_i2i64(&b, v) : nir_u2u64(&b, v))
-                         : v;
+                      : alu->def.bit_size == 8 ? nir_u2u8(&b, v)
+                                               : v;
             }
 
             if (dst16) {
-               map[alu->def.index] = wide;
+               map[alu->def.index].def = wide;
+               map[alu->def.index].is_float = out_t == nir_type_float;
             } else {
                nir_def_rewrite_uses(&alu->def, wide);
                nir_instr_remove(instr);
@@ -1576,6 +1703,9 @@ swtnl_drop_execution_barrier(nir_builder *b, nir_intrinsic_instr *intr,
 bool
 agx_swtnl_lower_for_draw(nir_shader *nir)
 {
+   if (!nir)
+      return false;
+
    bool progress = false;
    NIR_PASS(progress, nir, draw_nir_lower_opcodes);
 
@@ -1639,7 +1769,12 @@ agx_swtnl_lower_for_draw(nir_shader *nir)
    NIR_PASS(progress, nir, nir_lower_int64);
 
    /* gallivm sets up its 16- and 64-bit types from the gathered bit sizes */
-   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   nir_foreach_function_impl(impl, nir) {
+      if (impl->function->is_entrypoint) {
+         nir_shader_gather_info(nir, impl);
+         break;
+      }
+   }
    return progress;
 }
 
@@ -1647,13 +1782,26 @@ agx_swtnl_lower_for_draw(nir_shader *nir)
 static void *
 agx_swtnl_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
 {
+   if (!so)
+      return NULL;
+
+   agx_shader_wait_ready(so);
    if (so->swtnl_shader || so->swtnl_failed)
       return so->swtnl_shader;
+
+   if (!so->early_serialized_nir.data || !so->early_serialized_nir.size) {
+      so->swtnl_failed = true;
+      return NULL;
+   }
 
    struct blob_reader reader;
    blob_reader_init(&reader, so->early_serialized_nir.data,
                     so->early_serialized_nir.size);
    nir_shader *nir = nir_deserialize(NULL, &agx_nir_options, &reader);
+   if (!nir) {
+      so->swtnl_failed = true;
+      return NULL;
+   }
    agx_swtnl_lower_for_draw(nir);
 
    struct pipe_shader_state state = {
@@ -1679,6 +1827,8 @@ agx_swtnl_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
          state.type = PIPE_SHADER_IR_TGSI;
          state.tokens = nir_to_tgsi(nir, ctx->base.screen);
          nir = NULL;
+         if (!state.tokens)
+            break;
       }
       so->swtnl_shader = draw_create_geometry_shader(ctx->swtnl_draw, &state);
       if (state.type == PIPE_SHADER_IR_TGSI)
@@ -1699,20 +1849,28 @@ agx_swtnl_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
 void
 agx_swtnl_delete_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
 {
-   if (!so->swtnl_shader || !ctx->swtnl_draw)
+   if (!ctx || !so || !so->swtnl_shader || !ctx->swtnl_draw)
       return;
 
    switch (so->type) {
    case MESA_SHADER_VERTEX:
+      if (ctx->swtnl_draw->vs.vertex_shader == so->swtnl_shader)
+         draw_bind_vertex_shader(ctx->swtnl_draw, NULL);
       draw_delete_vertex_shader(ctx->swtnl_draw, so->swtnl_shader);
       break;
    case MESA_SHADER_TESS_CTRL:
+      if (ctx->swtnl_draw->tcs.tess_ctrl_shader == so->swtnl_shader)
+         draw_bind_tess_ctrl_shader(ctx->swtnl_draw, NULL);
       draw_delete_tess_ctrl_shader(ctx->swtnl_draw, so->swtnl_shader);
       break;
    case MESA_SHADER_TESS_EVAL:
+      if (ctx->swtnl_draw->tes.tess_eval_shader == so->swtnl_shader)
+         draw_bind_tess_eval_shader(ctx->swtnl_draw, NULL);
       draw_delete_tess_eval_shader(ctx->swtnl_draw, so->swtnl_shader);
       break;
    case MESA_SHADER_GEOMETRY:
+      if (ctx->swtnl_draw->gs.geometry_shader == so->swtnl_shader)
+         draw_bind_geometry_shader(ctx->swtnl_draw, NULL);
       draw_delete_geometry_shader(ctx->swtnl_draw, so->swtnl_shader);
       break;
    default:
@@ -1731,19 +1889,30 @@ agx_swtnl_delete_shader(struct agx_context *ctx, struct agx_uncompiled_shader *s
  * subsets drawn here. Without this, every primitive of such a draw (layered
  * clears and blits through u_blitter, layered PBO transfers in st/mesa,
  * gl_Layer from a vertex shader) lands in layer 0.
+ *
+ * When transform feedback is active on a vertex shader that writes gl_Layer
+ * and cannot use the capture-only CPU pass (vs->xfb_cpu_vs == NULL, e.g. due
+ * to SSBO or texture access), run the vertex shader directly here instead of
+ * synthesizing a passthrough geometry shader (which drops VARYING_SLOT_LAYER).
+ * Simple vertex shaders with vs->xfb_cpu_vs keep the capture-only pass so the
+ * original GPU vertex shader (clip distances, viewport index) stays intact for
+ * rasterization.
  */
 bool
 agx_swtnl_applies(struct agx_context *ctx)
 {
-   if (!agx_chip_g17_m5(agx_device(ctx->base.screen)->chip) ||
+   if (!ctx || !ctx->base.screen ||
+       !agx_chip_g17_m5(agx_device(ctx->base.screen)->chip) ||
        ctx->swtnl_inner)
       return false;
 
-   const struct agx_uncompiled_shader *vs =
+   struct agx_uncompiled_shader *vs =
       ctx->stage[MESA_SHADER_VERTEX].shader;
+   agx_shader_wait_ready(vs);
    const bool vs_layer =
       vs && vs->info.writes_layer &&
-      util_framebuffer_get_num_layers(&ctx->framebuffer) > 1;
+      (util_framebuffer_get_num_layers(&ctx->framebuffer) > 1 ||
+       (ctx->streamout.num_targets && vs->has_xfb_info && !vs->xfb_cpu_vs));
    if (!ctx->stage[MESA_SHADER_GEOMETRY].shader &&
        !ctx->stage[MESA_SHADER_TESS_EVAL].shader && !vs_layer)
       return false;
@@ -1756,6 +1925,7 @@ agx_swtnl_applies(struct agx_context *ctx)
 
    for (unsigned s = 0; s < MESA_SHADER_FRAGMENT; ++s) {
       struct agx_uncompiled_shader *so = ctx->stage[s].shader;
+      agx_shader_wait_ready(so);
       if (so && so->info.nr_bindful_images)
          return false;
    }
@@ -1773,6 +1943,9 @@ static bool
 swtnl_map_texture(struct agx_context *ctx, mesa_shader_stage s, unsigned i,
                   struct pipe_sampler_view *view, struct swtnl_texture *out)
 {
+   if (!view || !view->texture)
+      return false;
+
    struct pipe_context *pctx = &ctx->base;
    struct pipe_resource *tex = view->texture;
    uint32_t row_stride[PIPE_MAX_TEXTURE_LEVELS] = {0};
@@ -1829,12 +2002,23 @@ swtnl_map_texture(struct agx_context *ctx, mesa_shader_stage s, unsigned i,
       return true;
    }
 
+   if (!bs || !tex->width0 || !tex->height0 ||
+       (tex->target == PIPE_TEXTURE_3D && !tex->depth0))
+      return false;
+
    const unsigned first_level = view->u.tex.first_level;
    const unsigned last_level = view->u.tex.last_level;
+   if (first_level > last_level || last_level >= PIPE_MAX_TEXTURE_LEVELS ||
+       last_level > tex->last_level)
+      return false;
+
    const bool array = tex->target == PIPE_TEXTURE_1D_ARRAY ||
                       tex->target == PIPE_TEXTURE_2D_ARRAY ||
                       tex->target == PIPE_TEXTURE_CUBE ||
                       tex->target == PIPE_TEXTURE_CUBE_ARRAY;
+   if (array && (view->u.tex.first_layer > view->u.tex.last_layer ||
+                 view->u.tex.last_layer >= tex->array_size))
+      return false;
    const unsigned first_layer = array ? view->u.tex.first_layer : 0;
    const unsigned layers =
       array ? view->u.tex.last_layer - view->u.tex.first_layer + 1 : 1;
@@ -1845,15 +2029,19 @@ swtnl_map_texture(struct agx_context *ctx, mesa_shader_stage s, unsigned i,
       const unsigned d = tex->target == PIPE_TEXTURE_3D ? u_minify(tex->depth0, l)
                                                          : layers;
       const uint64_t row_B = util_format_get_stride(format, w);
-      const uint64_t img_B = row_B * util_format_get_nblocksy(format, h);
-
-      size += img_B * d;
-      if (size > AGX_SWTNL_MAX_TEXTURE_BYTES)
+      uint64_t img_B = 0, level_B = 0, next_size = 0;
+      if (__builtin_mul_overflow(row_B,
+                                 (uint64_t)util_format_get_nblocksy(format, h),
+                                 &img_B) ||
+          __builtin_mul_overflow(img_B, (uint64_t)d, &level_B) ||
+          __builtin_add_overflow(size, level_B, &next_size) ||
+          next_size > AGX_SWTNL_MAX_TEXTURE_BYTES)
          return false;
 
-      mip_offsets[l] = size - img_B * d;
+      mip_offsets[l] = size;
       row_stride[l] = row_B;
       img_stride[l] = img_B;
+      size = next_size;
    }
 
    uint8_t *data = calloc(1, size + 64);
@@ -1877,6 +2065,11 @@ swtnl_map_texture(struct agx_context *ctx, mesa_shader_stage s, unsigned i,
       }
       const unsigned rows = util_format_get_nblocksy(format, h);
       const unsigned row_bytes = util_format_get_nblocksx(format, w) * bs;
+      if (row_bytes > transfer->stride) {
+         pctx->texture_unmap(pctx, transfer);
+         free(data);
+         return false;
+      }
       for (unsigned z = 0; z < d; ++z) {
          for (unsigned y = 0; y < rows; ++y) {
             memcpy(data + mip_offsets[l] + (size_t)img_stride[l] * z +
@@ -1917,6 +2110,9 @@ static const void *
 map_buffer(struct agx_context *ctx, struct pipe_resource *prsc, unsigned usage,
            struct pipe_transfer **transfer)
 {
+   if (!prsc || !prsc->width0)
+      return NULL;
+
    return pipe_buffer_map_range(&ctx->base, prsc, 0, prsc->width0, usage,
                                 transfer);
 }
@@ -1942,6 +2138,9 @@ void
 agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
                const struct pipe_draw_start_count_bias *draw_info)
 {
+   if (!ctx || !info || !draw_info)
+      return;
+
    if (!agx_swtnl_init(ctx))
       return;
 
@@ -1964,6 +2163,8 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    struct agx_uncompiled_shader *tcs = ctx->stage[MESA_SHADER_TESS_CTRL].shader;
    struct agx_uncompiled_shader *tes = ctx->stage[MESA_SHADER_TESS_EVAL].shader;
    struct agx_uncompiled_shader *gs = ctx->stage[MESA_SHADER_GEOMETRY].shader;
+   if (!vs || !ctx->rast || !ctx->attributes)
+      return;
 
    void *dvs = agx_swtnl_shader(ctx, vs);
    void *dtcs = tcs ? agx_swtnl_shader(ctx, tcs) : NULL;
@@ -2000,6 +2201,7 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
 
    /* What the fragment shader reads, from the last stage's outputs. */
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
+   agx_shader_wait_ready(fs);
    const uint64_t slots =
       (fs ? fs->info.inputs_read : 0) & BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32);
    const bool points =
@@ -2010,12 +2212,14 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    int pos = draw_find_shader_output(draw, TGSI_SEMANTIC_POSITION, 0);
    draw_emit_vertex_attr(&r->vinfo, EMIT_4F, MAX2(pos, 0));
    u_foreach_bit64(slot, slots) {
+      if (r->vinfo.num_attribs >= ARRAY_SIZE(r->vinfo.attrib))
+         break;
       unsigned name, index;
       tgsi_get_gl_varying_semantic(slot, true, &name, &index);
       int out = draw_find_shader_output(draw, name, index);
       draw_emit_vertex_attr(&r->vinfo, EMIT_4F, MAX2(out, 0));
    }
-   if (points) {
+   if (points && r->vinfo.num_attribs < ARRAY_SIZE(r->vinfo.attrib)) {
       int psiz = draw_find_shader_output(draw, TGSI_SEMANTIC_PSIZE, 0);
       if (psiz >= 0)
          draw_emit_vertex_attr(&r->vinfo, EMIT_1F, psiz);
@@ -2027,7 +2231,8 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    r->slots = slots;
    r->psiz = points;
    r->layer_attrib = -1;
-   if (ctx->g17g_layered_fb) {
+   if (ctx->g17g_layered_fb &&
+       r->vinfo.num_attribs < ARRAY_SIZE(r->vinfo.attrib)) {
       int layer = draw_find_shader_output(draw, TGSI_SEMANTIC_LAYER, 0);
       if (layer >= 0) {
          r->layer_attrib = r->vinfo.num_attribs;
@@ -2037,9 +2242,14 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       }
    }
 
-   draw_set_vertex_elements(draw, ctx->attributes->num_attribs,
-                            ctx->attributes->pipe);
-   const unsigned nr_vbs = util_last_bit(ctx->vb_mask);
+   static const struct pipe_vertex_element empty_elem = {0};
+   unsigned nr_velems =
+      MIN2(ctx->attributes->num_attribs,
+           (unsigned)ARRAY_SIZE(ctx->attributes->pipe));
+   draw_set_vertex_elements(draw, nr_velems,
+                            nr_velems ? ctx->attributes->pipe : &empty_elem);
+   const unsigned nr_vbs =
+      MIN2(util_last_bit(ctx->vb_mask), (unsigned)ARRAY_SIZE(vb_transfers));
    draw_set_vertex_buffers(draw, nr_vbs, ctx->vertex_buffers);
    for (unsigned i = 0; i < nr_vbs; ++i) {
       const struct pipe_vertex_buffer *vb = &ctx->vertex_buffers[i];
@@ -2048,7 +2258,7 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
 
       if (vb->is_user_buffer) {
          ptr = vb->buffer.user;
-         size = ~0;
+         size = ptr ? ~(size_t)0 : 0;
       } else if (vb->buffer.resource) {
          ptr = map_buffer(ctx, vb->buffer.resource, PIPE_MAP_READ,
                           &vb_transfers[i]);
@@ -2060,16 +2270,26 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
 
    const void *indices = NULL;
    if (info->index_size) {
-      unsigned available = ~0;
-      if (info->has_user_indices) {
+      unsigned available = 0;
+      if (info->index_size != 1 && info->index_size != 2 &&
+          info->index_size != 4) {
+         mapped = false;
+      } else if (info->has_user_indices) {
          indices = info->index.user;
-      } else {
+         available = indices ? ~0u : 0;
+         mapped &= indices != NULL;
+      } else if (info->index.resource) {
          indices = map_buffer(ctx, info->index.resource, PIPE_MAP_READ,
                               &ib_transfer);
          available = indices ? info->index.resource->width0 : 0;
          mapped &= indices != NULL;
+      } else {
+         mapped = false;
       }
-      draw_set_indexes(draw, indices, info->index_size, available);
+      draw_set_indexes(draw, indices, indices ? info->index_size : 0,
+                       available);
+   } else {
+      draw_set_indexes(draw, NULL, 0, 0);
    }
 
    if (!draw->llvm) {
@@ -2092,7 +2312,7 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       const int tgsi_idx = s == MESA_SHADER_VERTEX ? 0
                          : s == MESA_SHADER_GEOMETRY ? 1 : -1;
 
-      cb_masks[s] = stage->cb_mask;
+      cb_masks[s] = stage->cb_mask & BITFIELD_MASK(ARRAY_SIZE(transfers[s]));
       u_foreach_bit(i, cb_masks[s]) {
          mapped &= agx_cpu_bind_constant_buffer(ctx, draw, s, i,
                                                 &transfers[s][i]);
@@ -2100,11 +2320,15 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
 
       /* Storage buffers: the executor's tessellation and geometry stages
        * read their inputs and write their results through them. */
-      u_foreach_bit(i, stage->ssbo_mask) {
-         /* The range bound, clamped to the buffer by
-          * agx_set_shader_buffers(). */
+      const uint32_t ssbo_mask =
+         stage->ssbo_mask & BITFIELD_MASK(ARRAY_SIZE(ssbo_transfers[s]));
+      u_foreach_bit(i, ssbo_mask) {
          const struct pipe_shader_buffer *sb = &stage->ssbo[i];
-         const unsigned size = sb->buffer ? sb->buffer_size : 0;
+         const unsigned size =
+            sb->buffer
+               ? agx_buffer_range_in_resource(sb->buffer, sb->buffer_offset,
+                                              sb->buffer_size)
+               : 0;
          uint8_t *ptr = NULL;
 
          if (size) {
@@ -2179,7 +2403,8 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       }
    }
 
-   const unsigned num_targets = ctx->streamout.num_targets;
+   const unsigned num_targets =
+      MIN2(ctx->streamout.num_targets, PIPE_MAX_SO_BUFFERS);
    struct agx_uncompiled_shader *last = gs ?: tes ?: vs;
    for (unsigned i = 0; i < num_targets && last->has_xfb_info; ++i) {
       struct pipe_stream_output_target *tgt = ctx->streamout.targets[i];
@@ -2187,18 +2412,26 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
          continue;
 
       struct agx_streamout_target *atgt = agx_so_target(tgt);
+      if (!tgt->buffer || !atgt->offset) {
+         mapped = false;
+         continue;
+      }
+
       uint32_t offset_B = 0;
       pipe_buffer_read(&ctx->base, atgt->offset, 0, 4, &offset_B);
 
+      struct pipe_stream_output_target clamped_tgt = *tgt;
+      clamped_tgt.buffer_size = agx_buffer_range_in_resource(
+         tgt->buffer, tgt->buffer_offset, tgt->buffer_size);
+
       targets[i] = (struct draw_so_target){
-         .target = *tgt,
+         .target = clamped_tgt,
          .mapping = (void *)map_buffer(ctx, tgt->buffer,
                                        PIPE_MAP_READ | PIPE_MAP_WRITE,
                                        &so_transfers[i]),
          .internal_offset = offset_B,
       };
       mapped &= targets[i].mapping != NULL;
-      atgt->stride = last->xfb_strides[i] * 4;
       target_ptrs[i] = &targets[i];
    }
    draw_set_mapped_so_targets(draw, last->has_xfb_info ? num_targets : 0,
@@ -2217,20 +2450,21 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    if (mapped) {
       draw_vbo(draw, info, 0, NULL, draw_info, 1, ctx->patch_vertices);
       draw_flush(draw);
-      agx_swtnl_flush(r);
    } else {
       mesa_loge_once("asahi: CPU vertex stages: a buffer or texture could "
                      "not be mapped, draw skipped");
    }
 
-   for (unsigned i = 0; i < num_targets; ++i) {
+   for (unsigned i = 0; mapped && i < num_targets; ++i) {
       if (!target_ptrs[i])
          continue;
 
+      struct agx_streamout_target *atgt =
+         agx_so_target(ctx->streamout.targets[i]);
+      if (i < ARRAY_SIZE(last->xfb_strides))
+         atgt->stride = last->xfb_strides[i];
       uint32_t offset_B = targets[i].internal_offset;
-      tc_buffer_write(&ctx->base,
-                      agx_so_target(ctx->streamout.targets[i])->offset, 0, 4,
-                      &offset_B);
+      tc_buffer_write(&ctx->base, atgt->offset, 0, 4, &offset_B);
    }
 
    draw_set_mapped_so_targets(draw, 0, NULL);
@@ -2263,8 +2497,8 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    }
    for (unsigned i = 0; i < nr_vbs; ++i)
       draw_set_mapped_vertex_buffer(draw, i, NULL, 0);
-   if (indices)
-      draw_set_indexes(draw, NULL, 0, 0);
+   draw_set_vertex_buffers(draw, 0, NULL);
+   draw_set_indexes(draw, NULL, 0, 0);
    for (unsigned s = 0; s < MESA_SHADER_FRAGMENT; ++s) {
       u_foreach_bit(i, cb_masks[s])
          draw_set_mapped_constant_buffer(draw, s, i, NULL, 0);
@@ -2274,7 +2508,8 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       }
       for (unsigned i = 0; i < PIPE_MAX_SHADER_BUFFERS; ++i) {
          if (ssbo_shadow[s][i]) {
-            memcpy(ssbo_mapped[s][i], ssbo_shadow[s][i], ssbo_size[s][i]);
+            if (mapped)
+               memcpy(ssbo_mapped[s][i], ssbo_shadow[s][i], ssbo_size[s][i]);
             free(ssbo_shadow[s][i]);
          }
          if (ssbo_transfers[s][i]) {
@@ -2283,6 +2518,11 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
          }
       }
    }
+   draw_bind_vertex_shader(draw, NULL);
+   draw_bind_tess_ctrl_shader(draw, NULL);
+   draw_bind_tess_eval_shader(draw, NULL);
+   draw_bind_geometry_shader(draw, NULL);
+   draw_set_rasterizer_state(draw, NULL, NULL);
    for (unsigned i = 0; i < ARRAY_SIZE(vb_transfers); ++i) {
       if (vb_transfers[i])
          pipe_buffer_unmap(&ctx->base, vb_transfers[i]);
@@ -2294,7 +2534,14 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    if (ib_transfer)
       pipe_buffer_unmap(&ctx->base, ib_transfer);
 
-   if (ctx->active_queries) {
+   /* Flush the accumulated primitives to the GPU only after CPU SSBO shadow
+    * writeback, streamout offset publication, and all buffer unmaps complete,
+    * so the fragment stage observes vertex/geometry memory writes and no late
+    * shadow writeback can overwrite GPU updates. */
+   if (mapped)
+      agx_swtnl_flush(r);
+
+   if (mapped && ctx->active_queries) {
       agx_query_increment_cpu(ctx, ctx->prims_generated[0], r->generated[0]);
       for (unsigned s = 0; s < ARRAY_SIZE(ctx->tf_prims_generated); ++s) {
          agx_query_increment_cpu(ctx, ctx->tf_prims_generated[s], r->written[s]);

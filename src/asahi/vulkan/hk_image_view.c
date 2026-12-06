@@ -448,7 +448,7 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
        * Either way we're okay.
        */
       if (plane->sparse_map && level < layout->mip_tail_first_lod) {
-         unsigned page = 0;
+         uint64_t page = 0;
          if (denom.x > 1) {
             page = ail_bytes_to_pages(layout->level_offsets_B[level]);
          }
@@ -456,7 +456,7 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
          cfg.mode = AGX_IMAGE_MODE_SPARSE;
          cfg.address = plane->sparse_map_addr +
                        ail_page_to_sparse_index_el(layout, layer, page) *
-                          AIL_SPARSE_ELSIZE_B;
+                          (uint64_t)AIL_SPARSE_ELSIZE_B;
       }
 
       cfg.srgb = (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB);
@@ -955,6 +955,7 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
       view->g17p_uscaled_normalized =
          hk_uscaled_normalized_format(logical) != PIPE_FORMAT_NONE;
    }
+   view->border_swizzle_word = hk_compute_border_swizzle_word(&view->vk.swizzle);
 
    /* First, figure out which image planes we need. For depth/stencil, we only
     * have one aspect viewed at a time.

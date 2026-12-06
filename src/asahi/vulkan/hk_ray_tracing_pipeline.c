@@ -3852,7 +3852,8 @@ hk_compile_rt_kernel(
       .pipeline = pipeline,
       .flags = vk_rt_pipeline_create_flags(create_info),
       .position_fetch = dev->vk.enabled_features.rayTracingPositionFetch,
-      .native_agx = dev->gen1_native_rq && dev->gen1_rq_instances,
+      .native_agx = dev->m5_rt.enabled ||
+                    (dev->gen1_native_rq && dev->gen1_rq_instances),
       .callable_dispatch = hk_callable_dispatch_needed(pipeline),
       .max_depth = create_info->maxPipelineRayRecursionDepth,
    };
@@ -3959,7 +3960,7 @@ hk_compile_rt_kernel(
     * a substitute for the advertised depth bound. Legacy generations are
     * unchanged.
     */
-   if (hk_gen1_rt_chip(&dev->dev) &&
+   if ((hk_gen1_rt_chip(&dev->dev) || agx_chip_g17_m5(dev->dev.chip)) &&
        !hk_rt_inlining_fits(b->shader, 1u << 20)) {
       ralloc_free(b->shader);
       return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
@@ -3986,19 +3987,33 @@ hk_compile_rt_kernel(
             nir_address_format_32bit_offset);
 
    /* Everything below the megakernel's own frame is the per-stage stack.
-    * Continuation frames move at run time, so keep them 16-byte aligned. */
-   if (compiler.continuation)
-      b->shader->scratch_size = ALIGN_POT(b->shader->scratch_size, 16);
-   NIR_PASS(_, b->shader, nir_inline_sysval,
-            nir_intrinsic_load_ray_tracing_stack_base_lvp,
-            b->shader->scratch_size);
-
-   /* Each kernel reserves exactly what its own raygen needs; the pipeline
+    * Continuation frames move at run time, so keep them 16-byte aligned.
+    * Each kernel reserves exactly what its own raygen needs; the pipeline
     * reports the maximum over its kernels. */
    const uint32_t stack_size = compiler.continuation ? compiler.cont_stack_size :
       hk_rt_pipeline_stack_size(
          &compiler.sizes, create_info->maxPipelineRayRecursionDepth);
-   b->shader->scratch_size += stack_size;
+   uint32_t stack_base = 0, total_scratch = 0;
+   if (!hk_rt_total_scratch_size(b->shader->scratch_size, stack_size,
+                                 compiler.continuation, &stack_base,
+                                 &total_scratch)) {
+      const uint32_t own_scratch = b->shader->scratch_size;
+      for (unsigned depth = 0; depth <= compiler.max_depth; ++depth)
+         _mesa_hash_table_destroy(compiler.functions[depth], NULL);
+      _mesa_hash_table_destroy(compiler.function_depths, NULL);
+      _mesa_hash_table_destroy(compiler.callable_parts, NULL);
+      _mesa_hash_table_destroy(compiler.callable_functions, NULL);
+      ralloc_free(b->shader);
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "RT pipeline scratch (%u) + stack (%u) exceeds 32-bit limit",
+                       own_scratch, stack_size);
+   }
+
+   b->shader->scratch_size = stack_base;
+   NIR_PASS(_, b->shader, nir_inline_sysval,
+            nir_intrinsic_load_ray_tracing_stack_base_lvp,
+            b->shader->scratch_size);
+   b->shader->scratch_size = total_scratch;
 
    pipeline->stack_sizes.raygen =
       MAX2(pipeline->stack_sizes.raygen, compiler.sizes.raygen);
@@ -4726,9 +4741,10 @@ hk_create_ray_tracing_pipeline(
       vk_rt_pipeline_create_flags(create_info);
 
    /* Keep the existing defensive ceiling before key construction or NIR
-    * cloning. G17P advertises 31 levels; legacy generations three. */
-   const uint32_t max_depth = hk_gen1_rt_chip(&dev->dev) ?
-      HK_G17P_MAX_REQUESTED_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH;
+    * cloning. G17P and M5 advertise 31 levels; legacy generations three. */
+   const uint32_t max_depth =
+      (hk_gen1_rt_chip(&dev->dev) || agx_chip_g17_m5(dev->dev.chip)) ?
+         HK_G17P_MAX_REQUESTED_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH;
    if (create_info->maxPipelineRayRecursionDepth > max_depth)
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
                        "maxPipelineRayRecursionDepth %u exceeds %u",

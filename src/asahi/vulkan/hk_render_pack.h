@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "asahi/lib/agx_chip.h"
 #include "util/u_dynarray.h"
@@ -110,8 +111,9 @@ struct hk_render_pack_edges {
    /* Head, while recording: nothing but pipeline barriers since
     * vkBeginCommandBuffer, as of sync epoch head_epoch, and their class
     * (enum hk_m5_merge_dep). Their layout transitions are remembered until
-    * the first instance's attachments are known (transitions[]), and so is
-    * whether one would end a multisampled instance (head_msaa_end). */
+    * the first instance's attachments are known (transitions[] at the tail,
+    * bounded by transition_count), and so is whether one would end a
+    * multisampled instance (head_msaa_end). */
    bool head_open;
    bool head_msaa_end;
    bool head_non_local_src;
@@ -123,13 +125,11 @@ struct hk_render_pack_edges {
    uint8_t transition_count;
    uint8_t head_undef_alias_mask;
    uint32_t head_epoch;
-   const struct vk_image *transitions[HK_RENDER_PACK_TRANSITIONS];
 
    /* The first render pass instance began the first stream with nothing but
     * those barriers before it: head_pass is how it began, head_dep their
     * class against its attachments. */
    bool head;
-   struct hk_render_pack_pass head_pass;
    /* The stream that instance left when it ended, and its recording number
     * (streams are recycled, so an address alone could be a later one). */
    bool head_ended;
@@ -154,14 +154,12 @@ struct hk_render_pack_edges {
    /* The last instance ended the only stream with nothing but those
     * barriers after it: tail_pass is how it ended. */
    bool tail;
-   struct hk_render_pack_pass tail_pass;
 
    /* Empty suspend/resume fixup command buffer: no control streams, barriers,
     * events, timestamps, or queries, holding only an empty RESUMING (closing)
     * or empty SUSPENDING (opening) render pass. */
    bool empty_resume;
    bool empty_suspend;
-   struct hk_render_pack_pass empty_pass;
 
    /* Frame anatomy only: why the command buffer has no head or tail, and,
     * as of its latest submission with frame anatomy on, why its tail did
@@ -175,7 +173,68 @@ struct hk_render_pack_edges {
     * terminate is in place). */
    uint8_t *terminate;
    uint64_t linked;
+
+   /* Guarded tail payloads skipped by hk_render_pack_reset(): read only when
+    * head / tail / empty_resume / empty_suspend / transition_count are set,
+    * and fully initialized before their guard becomes true. */
+   struct hk_render_pack_pass head_pass;
+   struct hk_render_pack_pass tail_pass;
+   struct hk_render_pack_pass empty_pass;
+   const struct vk_image *transitions[HK_RENDER_PACK_TRANSITIONS];
 };
+
+/* Record a transitioned image in a bounded head tracking list without
+ * duplicating repeated subresource barriers on the same VkImage. When an
+ * already-tracked image receives a later UNDEFINED transition on an ALIAS_BIT
+ * image, record its slot in `undef_alias_mask`. */
+static inline void
+hk_render_pack_note_image_unique(const struct vk_image **list, uint8_t *count,
+                                 unsigned cap, bool *overflow,
+                                 uint8_t *undef_alias_mask,
+                                 bool *undef_alias_overflow, bool undef_alias,
+                                 const struct vk_image *image)
+{
+   for (unsigned i = 0; i < *count; ++i) {
+      if (list[i] == image) {
+         if (undef_alias)
+            *undef_alias_mask |= BITFIELD_BIT(i);
+         return;
+      }
+   }
+   if (*count < cap) {
+      if (undef_alias)
+         *undef_alias_mask |= BITFIELD_BIT(*count);
+      list[(*count)++] = image;
+   } else {
+      *overflow = true;
+      if (undef_alias)
+         *undef_alias_overflow = true;
+   }
+}
+
+static inline void
+hk_render_pack_reset(struct hk_render_pack_edges *e)
+{
+   static_assert(offsetof(struct hk_render_pack_edges, head) <
+                    offsetof(struct hk_render_pack_edges, head_pass) &&
+                 offsetof(struct hk_render_pack_edges, tail) <
+                    offsetof(struct hk_render_pack_edges, head_pass) &&
+                 offsetof(struct hk_render_pack_edges, empty_resume) <
+                    offsetof(struct hk_render_pack_edges, head_pass) &&
+                 offsetof(struct hk_render_pack_edges, empty_suspend) <
+                    offsetof(struct hk_render_pack_edges, head_pass) &&
+                 offsetof(struct hk_render_pack_edges, transition_count) <
+                    offsetof(struct hk_render_pack_edges, head_pass),
+                 "guards must precede guarded render-pack payloads");
+   static_assert(offsetof(struct hk_render_pack_edges, tail_pass) >
+                    offsetof(struct hk_render_pack_edges, head_pass) &&
+                 offsetof(struct hk_render_pack_edges, empty_pass) >
+                    offsetof(struct hk_render_pack_edges, tail_pass) &&
+                 offsetof(struct hk_render_pack_edges, transitions) >
+                    offsetof(struct hk_render_pack_edges, empty_pass),
+                 "guarded render-pack payloads must stay at the tail");
+   memset(e, 0, offsetof(struct hk_render_pack_edges, head_pass));
+}
 
 /* Whether `b`, beginning, continues `a` as it ended, as two instances of one
  * command buffer continue (hk_m5_pass_merge_begin()). `ordered`: a recorded
@@ -235,6 +294,13 @@ const char *hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
  * compute, no query/timestamp/OQ work, and bound to a non-zero heap slot). */
 bool hk_render_pack_post_is_heap_reset(const struct hk_cs *post);
 
+/* Whether render stream `cs` survived hk_cmd_buffer_end_graphics() as a
+ * render-pack tail candidate: either it is still the last stream in
+ * `cmd->control_streams`, or it is immediately followed only by its own
+ * pure post-graphics geometry-heap reset stream. */
+bool hk_render_pack_tail_cs_alive(const struct hk_cmd_buffer *cmd,
+                                  const struct hk_cs *cs);
+
 /* Whether a later member's leading CDM stream `bs_pre` may be hoisted ahead of
  * earlier members already in `state`. Returns NULL if safe, or a refusal reason. */
 const char *hk_render_pack_pre_cs_refusal(
@@ -286,6 +352,18 @@ const struct hk_cs *hk_render_pack_member(const struct hk_cmd_buffer *cmd);
  * fragment end): a run holds at most one member timestamp of each. */
 unsigned hk_render_pack_stamp_slots(const struct hk_cs *cs);
 
+/* Whether appending a member carrying `next_stamps` (from
+ * hk_render_pack_stamp_slots()) to a packed run already carrying `run_stamps`
+ * fits without slot collision and preserves timestamp monotonicity: a
+ * fragment-end stamp (bit 1) on an earlier member must not precede a
+ * vertex-end stamp (bit 0) on a later member, since the merged render latches
+ * vertex-end before fragment-end. */
+static inline bool
+hk_render_pack_stamps_compatible(unsigned run_stamps, unsigned next_stamps)
+{
+   return !(run_stamps & next_stamps) && !((run_stamps & 2u) && next_stamps);
+}
+
 /* Why `cmd` is no member (hk_render_pack_member()), or NULL. */
 const char *hk_render_pack_member_refusal(const struct hk_cmd_buffer *cmd);
 const char *hk_render_pack_member_refusal_for(const struct hk_cmd_buffer *cmd,
@@ -329,6 +407,20 @@ bool hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                         const struct hk_cmd_buffer *source,
                         const struct hk_cs *item, bool first, bool last,
                         uint8_t *preceding_kinds);
+
+/* The exact CDM cut for a hoisted pre stream, including carried tail cuts.
+ * A cut on a post stream prevents hoisting. */
+struct hk_cs *hk_render_pack_pre_cdm_cut(
+   const struct hk_cmd_buffer *packet, const struct hk_cs *pre,
+   struct hk_cs *const last[HK_SYNC_NUM_KINDS]);
+
+/* Map this member's CDM tail cuts using the packed streams' relative order
+ * and the latest packed CDM stream of each kind from earlier members. */
+void hk_render_pack_add_cdm_tail(
+   struct hk_cmd_buffer *packet, const struct hk_cmd_buffer *source,
+   const struct hk_cs *pre, const struct hk_cs *post,
+   struct hk_cs *packed_pre, struct hk_cs *packed_post,
+   struct hk_cs *last[HK_SYNC_NUM_KINDS]);
 
 /* The packet's stream is its command buffer's latest of every kind it is. */
 void hk_render_pack_finish(struct hk_cmd_buffer *packet, struct hk_cs *cs);

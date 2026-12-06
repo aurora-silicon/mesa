@@ -230,6 +230,7 @@ static const struct drm_asahi_params_global params_g17p = {
                   DRM_ASAHI_FEATURE_VM_STATUS_MIRROR |                        \
                   DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |                    \
                   DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |                       \
+                  DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |               \
                   DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD |                        \
                   DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS,                       \
       .gpu_generation = 16, .gpu_variant = (variant), .gpu_revision = 0x11,   \
@@ -439,6 +440,7 @@ static const struct drm_asahi_params_global params_g17s_kernel = {
    .features = DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
                DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
+               DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |
                DRM_ASAHI_FEATURE_FEW_PRIMITIVES |
                DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
                DRM_ASAHI_FEATURE_RENDER_RESOURCES |
@@ -1593,6 +1595,8 @@ shim_features(void)
    const char *per_command = getenv("ASAHI_SHIM_PER_COMMAND_INPUT_SYNCS");
    if (per_command && !strcmp(per_command, "1"))
       features |= DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS;
+   if (shim_env_on("ASAHI_SHIM_COMPUTE_ONLY"))
+      features |= DRM_ASAHI_FEATURE_COMPUTE_ONLY;
    if (shim_env_on("ASAHI_SHIM_VM_STATUS"))
       features |= DRM_ASAHI_FEATURE_VM_STATUS;
    if (shim_env_on("ASAHI_SHIM_VM_STATUS_MIRROR"))
@@ -1620,6 +1624,9 @@ shim_features(void)
        * scratch paths; the shim executes nothing either way. */
       if (shim_env_on("ASAHI_SHIM_G18_GRAPHICS_SCRATCH"))
          features |= DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH;
+      /* Replays a kernel that accepts DRM_ASAHI_COMPUTE_G18_RESOURCES. */
+      if (shim_env_on("ASAHI_SHIM_G18_COMPUTE_RESOURCES"))
+         features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
       /* Replays a kernel that admits the native 40/56/72-byte 32x32 tiles. */
       if (shim_env_on("ASAHI_SHIM_G18_NATIVE_TILE_SAMPLES"))
          features |= DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES;
@@ -1974,6 +1981,20 @@ asahi_log_submit(const struct drm_asahi_submit *submit)
                     render.ts_frag.end.handle, render.ts_frag.end.offset);
          offset += sizeof(header) + header.size;
          continue;
+      } else if (header.cmd_type == DRM_ASAHI_SET_COMPUTE_ATTACHMENTS &&
+                 header.size % sizeof(struct drm_asahi_attachment) == 0) {
+         fprintf(log, "\n");
+         const unsigned count = header.size / sizeof(struct drm_asahi_attachment);
+         for (unsigned i = 0; i < count; ++i) {
+            struct drm_asahi_attachment att;
+            memcpy(&att, cmdbuf + offset + sizeof(header) + i * sizeof(att),
+                   sizeof(att));
+            fprintf(log, "    attachment %u ptr=0x%llx size=0x%llx\n", i,
+                    (unsigned long long)att.pointer,
+                    (unsigned long long)att.size);
+         }
+         offset += sizeof(header) + header.size;
+         continue;
       }
       fprintf(log, "\n");
 
@@ -2185,6 +2206,27 @@ asahi_ioctl_submit_unlocked(int fd, unsigned long request, void *arg)
    submit_calls++;
    asahi_log_submit(submit);
    dump_submit(fd, submit, submit_calls);
+
+   if (shim_features() & DRM_ASAHI_FEATURE_COMPUTE_ONLY) {
+      const uint8_t *scan = (const void *)(uintptr_t)submit->cmdbuf;
+      size_t at = 0;
+
+      while (at + sizeof(struct drm_asahi_cmd_header) <= submit->cmdbuf_size) {
+         const struct drm_asahi_cmd_header *header = (const void *)(scan + at);
+         const size_t command_size = sizeof(*header) + header->size;
+
+         if (command_size > submit->cmdbuf_size - at)
+            break;
+
+         if (header->cmd_type == DRM_ASAHI_CMD_RENDER) {
+            fprintf(stderr, "shim: compute-only profile rejects render submit %u\n",
+                    submit_calls);
+            errno = EOPNOTSUPP;
+            return -1;
+         }
+         at += command_size;
+      }
+   }
 
    if (shim_g15_kernel())
       return g15s_submit_gate(fd, submit);

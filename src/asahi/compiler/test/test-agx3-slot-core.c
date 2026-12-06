@@ -828,7 +828,7 @@ int main(void)
       bool drained[3] = {0};
       CHECK(agx3_slot_assign(p, 3, 6, r));
       CHECK(r[2].wait_mask == 0);
-      agx3_slot_retire_at_cf(p, 3, 0, r, drained);
+      agx3_slot_cf_drains(p, 3, r, drained);
       CHECK(r[2].wait_mask == 0);
       CHECK(!drained[0] && drained[1] && !drained[2]);
    }
@@ -840,7 +840,7 @@ int main(void)
       bool drained[3] = {0};
       CHECK(agx3_slot_assign(p, 3, 6, r));
       CHECK(r[1].wait_mask == (1u << (r[0].slot - 1)));
-      agx3_slot_retire_at_cf(p, 3, 0, r, drained);
+      agx3_slot_cf_drains(p, 3, r, drained);
       CHECK(!drained[1] && r[2].wait_mask == 0);
    }
    /* A non-draining boundary (a forward if) keeps the load in flight: its
@@ -850,7 +850,7 @@ int main(void)
       struct agx3_slot_instr p[] = { ld(10), branch, alu(12, 10, 10) };
       bool drained[3] = {0};
       CHECK(agx3_slot_assign(p, 3, 6, r));
-      agx3_slot_retire_at_cf(p, 3, 0, r, drained);
+      agx3_slot_cf_drains(p, 3, r, drained);
       CHECK(r[2].wait_mask == (1u << (r[0].slot - 1)));
       CHECK(!drained[1]);
    }
@@ -863,7 +863,6 @@ int main(void)
       struct agx3_slot_instr p[] = { ld(10), branch, ld(12), alu(14, 12, 10) };
       CHECK(agx3_slot_assign(p, 4, 6, r));
       CHECK(r[2].wait_mask == 0 && r[2].slot != 0);
-      agx3_slot_retire_at_cf(p, 4, 0, r, NULL);
       CHECK(r[3].wait_mask == (1u << (r[2].slot - 1)));
    }
    /* Six loads fill every AGX3B slot; after a drain, six more need no
@@ -1113,7 +1112,7 @@ int main(void)
       CHECK(r[2].wait_mask == 0);
       CHECK(r[3].wait_mask == (1u << (r[1].slot - 1)));
       CHECK(r[6].wait_mask == (1u << (r[1].slot - 1)));
-      agx3_slot_retire_at_cf(p, 7, 0, r, drained);
+      agx3_slot_cf_drains(p, 7, r, drained);
       for (unsigned i = 0; i < 7; ++i)
          CHECK(!drained[i]);
    }
@@ -1219,6 +1218,48 @@ int main(void)
       CHECK(!agx3_slot_assign(p, 3, 6, r));
       struct agx3_slot_instr q[] = { close };
       CHECK(!agx3_slot_assign(q, 1, 6, r));
+   }
+
+   /* Round-robin slot allocation must never overlap transient_slots (whether
+    * taking a free/waited slot, joining, or falling back to wait-and-reuse),
+    * must fail when transient_slots exhausts 1..cap, and transient_slots must
+    * still wait a pending unwaited generation with no live register aliases. */
+   {
+      struct agx3_slot_instr tex = ld(4);
+      tex.transient_slots = 1u << 0;
+      CHECK(agx3_slot_assign(&tex, 1, 6, r));
+      CHECK(r[0].slot != 0 && !(tex.transient_slots & (1u << (r[0].slot - 1))));
+      CHECK(r[0].slot == 2);
+
+      /* All non-transient slots live: fallback wait-and-reuse must skip the
+       * transient slot rather than picking it after transient retirement marks
+       * it waited. */
+      struct agx3_slot_instr busy_tex = ld(6);
+      busy_tex.transient_slots = 1u << 0;
+      struct agx3_slot_instr busy[] = { ld(0), ld(2), ld(4), busy_tex, st(6) };
+      CHECK(agx3_slot_assign(busy, 5, 3, r));
+      CHECK(r[0].slot == 1 && r[1].slot == 2 && r[2].slot == 3);
+      CHECK(r[3].slot != 1);
+      CHECK((r[3].wait_mask & (1u << 0)) != 0);
+      CHECK((r[3].wait_mask & (1u << (r[3].slot - 1))) != 0);
+      CHECK(r[4].wait_mask == (1u << (r[3].slot - 1)));
+
+      /* Exhausting all slots in 1..cap leaves no legal result slot. */
+      struct agx3_slot_instr no_slot = ld(0);
+      no_slot.transient_slots = 0x3;
+      CHECK(!agx3_slot_assign(&no_slot, 1, 2, r));
+      no_slot.max_slot = 2;
+      CHECK(!agx3_slot_assign(&no_slot, 1, 6, r));
+
+      /* A pending unwaited 0-dst async generation on a transient slot must be
+       * retired in wait_mask before the internal producer reuses that slot. */
+      struct agx3_slot_instr side_effect = { .is_async = true };
+      struct agx3_slot_instr reuse = st(0);
+      reuse.transient_slots = 1u << 0;
+      struct agx3_slot_instr p[] = { side_effect, reuse };
+      CHECK(agx3_slot_assign(p, 2, 6, r));
+      CHECK(r[0].slot == 1);
+      CHECK((r[1].wait_mask & (1u << 0)) != 0);
    }
 
    /* Malformed inputs. */
