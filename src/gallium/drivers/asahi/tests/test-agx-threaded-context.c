@@ -94,7 +94,10 @@ test_generate_mipmap(struct pipe_screen *screen, struct pipe_context *pctx)
 
       /* The driver hook itself, so that NDEBUG builds check it too. */
       if (renderable) {
-         struct pipe_context *raw = threaded_context_unwrap_sync(pctx);
+         struct pipe_context *raw =
+            agx_device(screen)->chip == AGX_CHIP_G16G
+               ? pctx
+               : threaded_context_unwrap_sync(pctx);
          CHECK(raw->generate_mipmap(raw, tex, format, 0, 4, 0, last_layer));
          CHECK(raw->generate_mipmap(raw, tex, format, 1, 3, 0, last_layer));
          agx_flush_all(agx_context(raw), "test generate_mipmap");
@@ -114,11 +117,21 @@ test_threaded_context(struct pipe_screen *screen)
    CHECK(agx_context(cctx)->tc == NULL);
    cctx->destroy(cctx);
 
-   /* Graphics contexts requesting PREFER_THREADED wrap in u_threaded_context. */
+   /* G16G keeps graphics contexts direct (unwrapped) even when
+    * PIPE_CONTEXT_PREFER_THREADED is requested. */
    struct pipe_context *pctx =
       screen->context_create(screen, NULL, PIPE_CONTEXT_PREFER_THREADED);
    CHECK(pctx);
 
+   if (agx_device(screen)->chip == AGX_CHIP_G16G) {
+      CHECK(agx_context(pctx)->tc == NULL);
+      CHECK(pctx->get_device_reset_status(pctx) == PIPE_NO_RESET);
+      test_generate_mipmap(screen, pctx);
+      pctx->destroy(pctx);
+      return;
+   }
+
+   /* Other chips requesting PREFER_THREADED wrap in u_threaded_context. */
    struct pipe_context *raw = threaded_context_unwrap_sync(pctx);
    CHECK(raw && raw != pctx);
    CHECK(agx_context(raw)->tc == threaded_context(pctx));
@@ -408,7 +421,9 @@ test_parallel_shader_compile(struct pipe_screen *screen)
    struct pipe_context *pctx =
       screen->context_create(screen, NULL, PIPE_CONTEXT_PREFER_THREADED);
    CHECK(pctx);
-   struct pipe_context *raw = threaded_context_unwrap_sync(pctx);
+   struct pipe_context *raw = agx_device(screen)->chip == AGX_CHIP_G16G
+                                 ? pctx
+                                 : threaded_context_unwrap_sync(pctx);
    CHECK(raw);
 
    /* Async compute create -> get_compute_state_info waits and reuses the
