@@ -479,7 +479,7 @@ hk_host_as_stage_geometry(VkAccelerationStructureGeometryKHR *g,
    }
 }
 
-void
+bool
 hk_host_as_stage_geometries(uint32_t count,
                             VkAccelerationStructureGeometryKHR *geometries,
                             VkAccelerationStructureBuildRangeInfoKHR *ranges,
@@ -487,24 +487,25 @@ hk_host_as_stage_geometries(uint32_t count,
                             uint8_t *map, uint64_t va, uint64_t size)
 {
    if (size > SIZE_MAX)
-      return;
+      return false;
 
    if (!count) {
-      if (size && map && hk_host_as_va_span_valid(va, size) &&
-          util_has_cache_ops())
+      if (size && (!map || !hk_host_as_va_span_valid(va, size)))
+         return false;
+      if (size && util_has_cache_ops())
          util_flush_range(map, (size_t)size);
-      return;
+      return true;
    }
 
    if (!geometries || !ranges || !layouts ||
        !hk_host_as_va_span_valid(va, size) || (size && !map))
-      return;
+      return false;
 
    size_t geom_bytes = 0, range_bytes = 0, layout_bytes = 0;
    if (__builtin_mul_overflow((size_t)count, sizeof(*geometries), &geom_bytes) ||
        __builtin_mul_overflow((size_t)count, sizeof(*ranges), &range_bytes) ||
        __builtin_mul_overflow((size_t)count, sizeof(*layouts), &layout_bytes))
-      return;
+      return false;
 
    if (ptr_ranges_overlap(geometries, geom_bytes, ranges, range_bytes) ||
        ptr_ranges_overlap(geometries, geom_bytes, layouts, layout_bytes) ||
@@ -512,12 +513,12 @@ hk_host_as_stage_geometries(uint32_t count,
        (size && (ptr_ranges_overlap(map, (size_t)size, geometries, geom_bytes) ||
                  ptr_ranges_overlap(map, (size_t)size, ranges, range_bytes) ||
                  ptr_ranges_overlap(map, (size_t)size, layouts, layout_bytes))))
-      return;
+      return false;
 
    for (uint32_t i = 0; i < count; ++i) {
       if (!hk_host_as_validate_staged_geometry(&geometries[i], &ranges[i],
                                                &layouts[i], map, size))
-         return;
+         return false;
    }
 
    for (uint32_t i = 0; i < count; ++i)
@@ -528,4 +529,5 @@ hk_host_as_stage_geometries(uint32_t count,
     * before the internal queue can launch the device builder. */
    if (size && util_has_cache_ops())
       util_flush_range(map, (size_t)size);
+   return true;
 }

@@ -69,7 +69,7 @@ static void instances(unsigned count, bool pointers)
    device_map = calloc(1, bytes);
    assert(device_map);
    published_size = 0;
-   hk_host_as_stage_geometries(1, &g, &r, &layout, map, va, bytes);
+   assert(hk_host_as_stage_geometries(1, &g, &r, &layout, map, va, bytes));
    assert(published_size == bytes);
    assert(!memcmp(map, device_map, bytes));
    free(device_map);
@@ -111,7 +111,7 @@ static void geometry_offsets(void)
       struct hk_host_as_staging l = {0}; uint64_t bytes = 0;
       assert(hk_host_as_stage_layout(&g, &r, &l, &bytes));
       memset(map, 0, sizeof(map));
-      hk_host_as_stage_geometries(1, &g, &r, &l, map, va, bytes);
+      assert(hk_host_as_stage_geometries(1, &g, &r, &l, map, va, bytes));
       normalized(&r);
       assert(!memcmp(map + l.vertices, (uint8_t *)input + 32 + (indexed ? 0 : 16),
                      (l.vertex_count - 1) * 16 + 12));
@@ -128,7 +128,7 @@ static void geometry_offsets(void)
    VkAccelerationStructureBuildRangeInfoKHR r = {.primitiveCount = 4, .primitiveOffset = 64};
    struct hk_host_as_staging l = {0}; uint64_t bytes = 256;
    assert(hk_host_as_stage_layout(&g, &r, &l, &bytes));
-   hk_host_as_stage_geometries(1, &g, &r, &l, map, va, bytes);
+   assert(hk_host_as_stage_geometries(1, &g, &r, &l, map, va, bytes));
    normalized(&r);
    assert(!memcmp(map + l.data, (uint8_t *)input + 64, 3 * 32 + 24));
 }
@@ -327,11 +327,21 @@ static void check_null_pointer_instance(void)
    uint8_t *map = malloc(bytes);
    assert(map);
    memset(map, 0xaa, bytes);
-   hk_host_as_stage_geometries(1, &g_inst, &r, &l, map, va, bytes);
+   assert(hk_host_as_stage_geometries(1, &g_inst, &r, &l, map, va, bytes));
    VkAccelerationStructureInstanceKHR zero_inst = {0};
    assert(!memcmp(map + l.data, &zero_inst, sizeof(zero_inst)));
    assert(!memcmp(map + l.data + sizeof(zero_inst), &valid_inst, sizeof(valid_inst)));
    free(map);
+}
+
+static bool staging_equal(const struct hk_host_as_staging *a,
+                          const struct hk_host_as_staging *b)
+{
+   return a->vertices == b->vertices &&
+          a->indices == b->indices &&
+          a->transform == b->transform &&
+          a->data == b->data &&
+          a->vertex_count == b->vertex_count;
 }
 
 static void check_zero_primitive_validation(void)
@@ -348,7 +358,7 @@ static void check_zero_primitive_validation(void)
    };
    VkAccelerationStructureBuildRangeInfoKHR empty_r = {.primitiveCount = 0};
    assert(!hk_host_as_stage_layout(&bad_g, &empty_r, &l, &bytes));
-   assert(!memcmp(&l, &dirty_snapshot, sizeof(l)));
+   assert(staging_equal(&l, &dirty_snapshot));
    assert(bytes == 512);
 
    /* Valid geometryType with primitiveCount == 0 must succeed, leave *offset
@@ -358,7 +368,7 @@ static void check_zero_primitive_validation(void)
    };
    const struct hk_host_as_staging zero_layout = {0};
    assert(hk_host_as_stage_layout(&ok_g, &empty_r, &l, &bytes));
-   assert(!memcmp(&l, &zero_layout, sizeof(l)));
+   assert(staging_equal(&l, &zero_layout));
    assert(bytes == 512);
 }
 
@@ -474,8 +484,8 @@ static void check_unaligned_staging(void)
    memset(raw_map, 0xcc, sizeof(raw_map));
    uint8_t *unaligned_map = raw_map + 1;
    published_size = 0;
-   hk_host_as_stage_geometries(1, &g_inst, &r_inst, &l_inst, unaligned_map, va,
-                               bytes);
+   assert(hk_host_as_stage_geometries(1, &g_inst, &r_inst, &l_inst,
+                                      unaligned_map, va, bytes));
    normalized(&r_inst);
    assert(!g_inst.geometry.instances.arrayOfPointers);
    assert(g_inst.geometry.instances.data.deviceAddress == va + l_inst.data);
@@ -503,8 +513,8 @@ static void check_unaligned_staging(void)
    bytes = 0;
    assert(hk_host_as_stage_layout(&g_tri, &r_tri, &l_tri, &bytes));
    memset(raw_map, 0xcc, sizeof(raw_map));
-   hk_host_as_stage_geometries(1, &g_tri, &r_tri, &l_tri, unaligned_map, va,
-                               bytes);
+   assert(hk_host_as_stage_geometries(1, &g_tri, &r_tri, &l_tri, unaligned_map,
+                                      va, bytes));
    normalized(&r_tri);
    const uint32_t expected_idx[3] = {0, 2, 1};
    assert(!memcmp(unaligned_map + l_tri.indices, expected_idx,
@@ -545,11 +555,12 @@ static void check_stage_geometries_guards(void)
 
    /* 1. NULL pointer guards must fail closed without crashing or flushing. */
    published_size = 0;
-   hk_host_as_stage_geometries(1, NULL, &base_r, &base_l, map, va, bytes);
-   hk_host_as_stage_geometries(1, &base_g, NULL, &base_l, map, va, bytes);
-   hk_host_as_stage_geometries(1, &base_g, &base_r, NULL, map, va, bytes);
-   hk_host_as_stage_geometries(1, &base_g, &base_r, &base_l, NULL, va, bytes);
-   hk_host_as_stage_geometries(0, NULL, NULL, NULL, NULL, va, bytes);
+   assert(!hk_host_as_stage_geometries(1, NULL, &base_r, &base_l, map, va, bytes));
+   assert(!hk_host_as_stage_geometries(1, &base_g, NULL, &base_l, map, va, bytes));
+   assert(!hk_host_as_stage_geometries(1, &base_g, &base_r, NULL, map, va, bytes));
+   assert(!hk_host_as_stage_geometries(1, &base_g, &base_r, &base_l, NULL, va, bytes));
+   assert(!hk_host_as_stage_geometries(0, NULL, NULL, NULL, NULL, va, bytes));
+   assert(hk_host_as_stage_geometries(0, NULL, NULL, NULL, NULL, va, 0));
    assert(published_size == 0);
 
    /* 2. Invalid 48-bit GPU VA spans (va == 0, va >= 1<<48, va + size > 1<<48)
@@ -566,7 +577,8 @@ static void check_stage_geometries_guards(void)
       r.primitiveOffset = 4;
       memset(map, 0x77, sizeof(map));
       published_size = 0;
-      hk_host_as_stage_geometries(1, &g, &r, &base_l, map, bad_vas[i], bytes);
+      assert(!hk_host_as_stage_geometries(1, &g, &r, &base_l, map, bad_vas[i],
+                                          bytes));
       assert(published_size == 0);
       assert(r.primitiveOffset == 4);
       assert(g.geometry.triangles.vertexData.hostAddress == verts);
@@ -582,7 +594,7 @@ static void check_stage_geometries_guards(void)
       r.firstVertex = 0;
       memset(map, 0x77, sizeof(map));
       published_size = 0;
-      hk_host_as_stage_geometries(1, &g, &r, &base_l, map, va, 128);
+      assert(!hk_host_as_stage_geometries(1, &g, &r, &base_l, map, va, 128));
       assert(published_size == 0);
       assert(g.geometry.triangles.vertexData.hostAddress == verts);
       for (unsigned i = 0; i < sizeof(map); ++i)
@@ -599,7 +611,7 @@ static void check_stage_geometries_guards(void)
       struct hk_host_as_staging ls[2] = {base_l, base_l};
       memset(map, 0x77, sizeof(map));
       published_size = 0;
-      hk_host_as_stage_geometries(2, gs, rs, ls, map, va, bytes);
+      assert(!hk_host_as_stage_geometries(2, gs, rs, ls, map, va, bytes));
       assert(published_size == 0);
       assert(rs[0].transformOffset == 16);
       assert(gs[0].geometry.triangles.vertexData.hostAddress == verts);
@@ -617,10 +629,10 @@ static void check_stage_geometries_guards(void)
       VkAccelerationStructureGeometryKHR g = base_g;
       VkAccelerationStructureBuildRangeInfoKHR r = base_r;
       published_size = 0;
-      hk_host_as_stage_geometries(1, &g, &r, &overlap.layout, overlap.map, va,
-                                  bytes);
+      assert(!hk_host_as_stage_geometries(1, &g, &r, &overlap.layout,
+                                          overlap.map, va, bytes));
       assert(published_size == 0);
-      assert(!memcmp(&overlap.layout, &base_l, sizeof(base_l)));
+      assert(staging_equal(&overlap.layout, &base_l));
       assert(g.geometry.triangles.vertexData.hostAddress == verts);
    }
 
@@ -632,7 +644,8 @@ static void check_stage_geometries_guards(void)
       const uint64_t max_va = (UINT64_C(1) << 48) - bytes;
       memset(map, 0, sizeof(map));
       published_size = 0;
-      hk_host_as_stage_geometries(1, &g, &r, &base_l, map, max_va, bytes);
+      assert(hk_host_as_stage_geometries(1, &g, &r, &base_l, map, max_va,
+                                         bytes));
       assert(published_size == bytes);
       normalized(&r);
       assert(g.geometry.triangles.vertexData.deviceAddress ==
@@ -653,7 +666,7 @@ static void check_stage_geometries_guards(void)
       struct hk_host_as_staging l = {0};
       const uint64_t edge_va = (UINT64_C(1) << 48) - 16;
       published_size = 0;
-      hk_host_as_stage_geometries(1, &g, &r, &l, NULL, edge_va, 0);
+      assert(hk_host_as_stage_geometries(1, &g, &r, &l, NULL, edge_va, 0));
       assert(published_size == 0);
       normalized(&r);
       assert(g.geometry.triangles.vertexData.deviceAddress == edge_va);
