@@ -23188,6 +23188,10 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(post_opt_progress, nir, agx_nir_opt_shared_byte_offsets);
       bool cse_progress = false;
       NIR_PASS(cse_progress, nir, nir_opt_cse);
+      if (is_agx3b && mesa_shader_stage_is_compute(nir->info.stage) &&
+          nir->info.shared_size > 0)
+         NIR_PASS(post_opt_progress, nir,
+                  agx_nir_interleave_disjoint_shared_stores);
       if (cse_progress || post_opt_progress)
          NIR_PASS(_, nir, nir_opt_dce);
    }
