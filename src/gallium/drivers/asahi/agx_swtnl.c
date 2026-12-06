@@ -2197,9 +2197,10 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       }
    }
 
-   draw_set_vertex_elements(draw,
-                            ctx->attributes ? ctx->attributes->num_attribs : 0,
-                            ctx->attributes ? ctx->attributes->pipe : NULL);
+   static const struct pipe_vertex_element empty_elem = {0};
+   unsigned nr_velems = ctx->attributes ? ctx->attributes->num_attribs : 0;
+   draw_set_vertex_elements(draw, nr_velems,
+                            nr_velems ? ctx->attributes->pipe : &empty_elem);
    const unsigned nr_vbs = util_last_bit(ctx->vb_mask);
    draw_set_vertex_buffers(draw, nr_vbs, ctx->vertex_buffers);
    for (unsigned i = 0; i < nr_vbs; ++i) {
