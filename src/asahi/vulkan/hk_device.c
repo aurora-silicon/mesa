@@ -1042,6 +1042,24 @@ hk_device_trace_alias_reasons(const struct hk_device *dev,
 DEBUG_GET_ONCE_BOOL_OPTION(m5_host_alias_static, "ASAHI_M5_HOST_ALIAS_STATIC",
                            false)
 
+#ifdef _WIN32
+static _Thread_local const void *hk_tls_rt_bridge = NULL;
+
+void
+hk_set_thread_rt_bridge(const void *rt_bridge)
+{
+   hk_tls_rt_bridge = rt_bridge;
+}
+
+static const void *
+hk_take_thread_rt_bridge(void)
+{
+   const void *b = hk_tls_rt_bridge;
+   hk_tls_rt_bridge = NULL;
+   return b;
+}
+#endif
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateDevice(VkPhysicalDevice physicalDevice,
                 const VkDeviceCreateInfo *pCreateInfo,
@@ -1198,7 +1216,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (pdev->g18) {
       /* agx_g18_open_device() above preset the operations. */
    } else if (pdev->d3dkmt) {
-      if (!agx_d3dkmt_open_device(&dev->dev, &pdev->adapter_luid)) {
+      if (!agx_d3dkmt_open_device_rt(&dev->dev, &pdev->adapter_luid,
+                                     hk_take_thread_rt_bridge())) {
          result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
                             "Failed to open D3DKMT adapter");
          goto fail_init;

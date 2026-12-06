@@ -3012,11 +3012,14 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          }
 
          const uint32_t kick_cmds = MIN2(max_cmds, AGX_D3DKMT_DEFER_KICK_CMDS);
-         const bool flush_now =
-            (dctx->defer_hw_cmds >= kick_cmds) ||
-            (dev->primary_write_contract && primary != NULL &&
-             ((virt && virt->has_primary_write) ||
-              (!(virt && virt->primary_reads) && primary->count > 0)));
+         /* Keep primary-writing render passes buffered up to kick_cmds so
+          * multi-pass compositors (DWM Mica/Acrylic/shadow -> primary backbuffer
+          * repeated 10-15x per frame) coalesce into 1-2 multi-command submits
+          * instead of 14 tiny 2-command submits 20 us apart. All primary write
+          * ranges merge in need_flush_first (bounded by AGXW_MAX_PRIMARY_WRITE_RANGES
+          * and AGXW_MAX_PRIMARY_WRITE_PAGES), and Present/Flush/SyncWait/Query
+          * always flush via agx_d3dkmt_flush_queue(). */
+         const bool flush_now = (dctx->defer_hw_cmds >= kick_cmds);
          simple_mtx_unlock(&ws->lock);
 
          if (flush_now)

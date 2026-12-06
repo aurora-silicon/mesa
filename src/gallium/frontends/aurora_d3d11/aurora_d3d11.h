@@ -52,6 +52,11 @@ extern "C" {
  * ========================================================================= */
 #define AURORA_AGXW_ADAPTER_IDENTITY_MAGIC    0x57584741u /* 'AGXW' */
 #define AURORA_AGXW_ADAPTER_IDENTITY_VERSION  1u
+#define AURORA_AGXW_FEAT_D3D11_TEST           (UINT64_C(1) << 59)
+#define AURORA_AGXW_FEAT_D3D11_PRESENT        (UINT64_C(1) << 60)
+#define AURORA_AGXW_FEAT_D3D11_ALL            (UINT64_C(1) << 61)
+#define AURORA_AGXW_FEAT_D3D11_UMD            (UINT64_C(1) << 62)
+#define AURORA_AGXW_FEAT_GATE_POLICY          (UINT64_C(1) << 63)
 #define AURORA_AGXW_RESOURCE_PRIVATE_VERSION  1u
 #define AURORA_AGXW_ALLOC_PRIVATE_VERSION     1u
 #define AURORA_AGXW_CONTEXT_PRIVATE_VERSION   1u

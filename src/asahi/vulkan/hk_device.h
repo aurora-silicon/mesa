@@ -766,3 +766,10 @@ void hk_g17p_bg_eot_dev_cache_finish(struct hk_device *dev);
  * agx_bo_unreference(). */
 struct agx_bo *hk_code_alloc(struct hk_device *dev, size_t size,
                              uint32_t *offset);
+
+#ifdef _WIN32
+/* Thread-local in-process runtime-device bridge override for native WDDM UMDs
+ * (e.g., AuroraD3D12.dll) creating an internal Honeykrisp VkDevice bound to
+ * the caller's hRTDevice. Consumed once by the next hk_CreateDevice() call. */
+void hk_set_thread_rt_bridge(const void *rt_bridge);
+#endif

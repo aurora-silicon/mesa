@@ -36,6 +36,12 @@ static bool g_sw_umd = false;
 static bool g_sw_test = false;
 static bool g_sw_all = false;
 static bool g_sw_present = false;
+static bool g_kmd_gate_valid = false;
+static bool g_kmd_sw_umd = false;
+static bool g_kmd_sw_test = false;
+static bool g_kmd_sw_all = false;
+static bool g_kmd_sw_present = false;
+static bool g_adapter_identity_seen = false;
 static WCHAR g_log_path[MAX_PATH];
 static bool g_verbose_log = false;
 static SRWLOCK g_log_lock = SRWLOCK_INIT;
@@ -233,11 +239,37 @@ wstr_basename_ieq(const WCHAR *path, size_t len, const char *ascii_name)
 }
 
 static bool
-gate_admit_current_process(void)
+gate_admit_current_process(const struct aurora_adapter *adapter)
 {
-   gate_ensure_loaded();
-   if (!g_gate_key_open)
-      return false;
+   bool sw_umd, sw_test, sw_all;
+
+   if (adapter && adapter->identity_valid &&
+       (adapter->identity.features & AURORA_AGXW_FEAT_GATE_POLICY)) {
+      sw_umd  = (adapter->identity.features & AURORA_AGXW_FEAT_D3D11_UMD) != 0;
+      sw_test = (adapter->identity.features & AURORA_AGXW_FEAT_D3D11_TEST) != 0;
+      sw_all  = (adapter->identity.features & AURORA_AGXW_FEAT_D3D11_ALL) != 0;
+   } else if (g_kmd_gate_valid) {
+      sw_umd  = g_kmd_sw_umd;
+      sw_test = g_kmd_sw_test;
+      sw_all  = g_kmd_sw_all;
+   } else {
+      gate_ensure_loaded();
+      if (g_gate_key_open) {
+         sw_umd  = g_sw_umd;
+         sw_test = g_sw_test;
+         sw_all  = g_sw_all;
+      } else if ((adapter && adapter->identity_valid) || g_adapter_identity_seen) {
+         /* Sandboxed AppContainer/UWP/WinUI3 processes cannot open HKLM
+          * Services\AppleAgxWddm\Enum or Display class subkeys (ERROR_ACCESS_DENIED),
+          * yet D3DKMTQueryAdapterInfo already proved the live AppleAgxWddm KMD.
+          * Admit on the native GPU instead of forcing software D3D10Warp.dll. */
+         sw_umd = true;
+         sw_test = true;
+         sw_all = true;
+      } else {
+         return false;
+      }
+   }
 
    WCHAR img[MAX_PATH] = {0};
    DWORD len = GetModuleFileNameW(NULL, img, ARRAY_SIZE(img));
@@ -247,19 +279,23 @@ gate_admit_current_process(void)
    if (wstr_basename_ieq(img, len, "aurora-offscreen-test.exe") ||
        wstr_basename_ieq(img, len, "aurora-gears-test.exe") ||
        wstr_basename_ieq(img, len, "d2dtext-probe.exe")) {
-      return g_sw_test || g_sw_all;
+      return sw_test || sw_all;
    }
    if (wstr_basename_ieq(img, len, "dwm.exe")) {
-      return g_sw_umd;
+      return sw_umd;
    }
-   return g_sw_all;
+   return sw_all;
 }
 
 bool
 aurora_gate_present_real(void)
 {
+   if (g_kmd_gate_valid)
+      return g_kmd_sw_present;
    gate_ensure_loaded();
-   return g_sw_present;
+   if (g_gate_key_open)
+      return g_sw_present;
+   return g_adapter_identity_seen;
 }
 
 static void
@@ -901,10 +937,10 @@ static HRESULT APIENTRY
 aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
                     D3D10DDIARG_CREATEDEVICE *pArgs)
 {
-   if (!gate_admit_current_process())
+   struct aurora_adapter *adapter = (struct aurora_adapter *)hAdapter.pDrvPrivate;
+   if (!gate_admit_current_process(adapter))
       return DXGI_ERROR_UNSUPPORTED;
 
-   struct aurora_adapter *adapter = (struct aurora_adapter *)hAdapter.pDrvPrivate;
    if (!adapter || !pArgs || !pArgs->hDrvDevice.pDrvPrivate || !pArgs->pKTCallbacks)
       return E_INVALIDARG;
 
@@ -1190,6 +1226,14 @@ adapter_create_common(D3D10DDIARG_OPENADAPTER *pOpenData)
           adapter->identity.version == AURORA_AGXW_ADAPTER_IDENTITY_VERSION &&
           adapter->identity.struct_size == sizeof(adapter->identity)) {
          adapter->identity_valid = true;
+         g_adapter_identity_seen = true;
+         if (adapter->identity.features & AURORA_AGXW_FEAT_GATE_POLICY) {
+            g_kmd_sw_umd     = (adapter->identity.features & AURORA_AGXW_FEAT_D3D11_UMD) != 0;
+            g_kmd_sw_all     = (adapter->identity.features & AURORA_AGXW_FEAT_D3D11_ALL) != 0;
+            g_kmd_sw_present = (adapter->identity.features & AURORA_AGXW_FEAT_D3D11_PRESENT) != 0;
+            g_kmd_sw_test    = (adapter->identity.features & AURORA_AGXW_FEAT_D3D11_TEST) != 0;
+            g_kmd_gate_valid = true;
+         }
       }
    }
    pOpenData->hAdapter.pDrvPrivate = adapter;

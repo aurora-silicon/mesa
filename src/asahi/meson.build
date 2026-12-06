@@ -34,6 +34,9 @@ endif
 
 if with_asahi_vk
    subdir('vulkan')
+   if host_machine.system() == 'windows' and get_option('aurora-d3d12-winddk-dir') != ''
+      subdir('aurora_d3d12')
+   endif
 endif
 
 if with_tools.contains('drm-shim')
