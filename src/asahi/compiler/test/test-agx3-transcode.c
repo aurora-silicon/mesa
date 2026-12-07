@@ -315,8 +315,8 @@ main(void)
       }
    }
 
-   /* The float matrix forms dropped the AGX3C input-type fields on AGX3D:
-    * they must be refused, never re-encoded with the precision dropped. */
+   /* The AGX3D fGeMM forms dropped the AGX3C input-type fields: they must be
+    * refused, never re-encoded with the precision dropped. */
    {
       const struct agx3_matrix_gemm16_desc d = {
          .dest = 16, .a = 48, .b = 96,
@@ -332,28 +332,53 @@ main(void)
          uint8_t mout[64];
          unsigned mlen = 0;
          if (transcode(fgemm, flen, NULL, mout, &mlen, &why) || !why ||
-             !strstr(why, "matrix")) {
+             !strstr(why, "GEMM")) {
             fprintf(stderr, "fGeMM16x16x16 was not refused\n");
             failures++;
          }
       }
    }
+
+   /* The matmads keep their field set on AGX3D (probe
+    * m6-simdgroup-matrix-reference): a float and a half 8x8 with a wait mask
+    * and the input-type fields set must re-encode through the generic path
+    * and decode to the same field vector. */
    {
-      const struct agx3_matrix_mma8_desc d = {
-         .dest = 4, .a = 8, .b = 16, .c = 32,
-         .input_type = AGX3_MATRIX_INPUT_F32,
+      const struct {
+         struct agx3_matrix_mma8_desc d;
+         enum agx3_mnemonic mn;
+         const char *name;
+      } cases[] = {
+         {{.dest = 4, .a = 8, .b = 16, .c = 32, .wait_mask = 0x2,
+           .input_type = AGX3_MATRIX_INPUT_BF16},
+          AGX3_MN_f32matmad8x8, "f32matmad8x8"},
+         {{.dest = 4, .a = 8, .b = 16, .c = 32, .wait_mask = 0x1,
+           .input_type = AGX3_MATRIX_INPUT_F16, .f16_accumulate = true},
+          AGX3_MN_f16matmad8x8, "f16matmad8x8"},
       };
-      uint8_t mma[14], mlen2;
-      if (!agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3C, &d, mma, &mlen2)) {
-         fprintf(stderr, "f32matmad8x8 did not encode as AGX3C\n");
-         failures++;
-      } else {
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         uint8_t mma[14], mlen2;
+         if (!agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3C, &cases[i].d, mma,
+                                      &mlen2)) {
+            fprintf(stderr, "%s did not encode as AGX3C\n", cases[i].name);
+            failures++;
+            continue;
+         }
          why = NULL;
          uint8_t mout[64];
          unsigned mlen = 0;
-         if (transcode(mma, mlen2, NULL, mout, &mlen, &why) || !why ||
-             !strstr(why, "matrix")) {
-            fprintf(stderr, "f32matmad8x8 was not refused\n");
+         if (!transcode(mma, mlen2, NULL, mout, &mlen, &why)) {
+            fprintf(stderr, "%s refused: %s\n", cases[i].name, why);
+            failures++;
+            continue;
+         }
+         uint64_t fin[AGX3_MAX_FIELDS], fout[AGX3_MAX_FIELDS];
+         if (mlen != 14 ||
+             agx3_decode(&agx3c_table, mma, mlen2, cases[i].mn, fin) < 0 ||
+             agx3_decode(&agx3d_table, mout, mlen, cases[i].mn, fout) < 0 ||
+             memcmp(fin, fout, sizeof(fin))) {
+            fprintf(stderr, "%s re-encode changed the field vector\n",
+                    cases[i].name);
             failures++;
          }
       }
