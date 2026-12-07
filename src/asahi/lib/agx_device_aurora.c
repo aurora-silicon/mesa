@@ -191,17 +191,12 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
    uint64_t f = DRM_ASAHI_FEATURE_VM_STATUS |
                 DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES |
                 DRM_ASAHI_FEATURE_SCHEDULED_QUEUES |
-                DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
-                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
                 DRM_ASAHI_FEATURE_FEW_PRIMITIVES |
                 DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
                 DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |
                 DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS |
                 DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD |
                 DRM_ASAHI_FEATURE_SPARSE_TILES |
-                DRM_ASAHI_FEATURE_COMPUTE_STAGE_BARRIERS |
-                DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES |
-                DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 |
                 DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS |
                 DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
                 DRM_ASAHI_FEATURE_GEM_RESIDENCY |
@@ -210,7 +205,6 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
                 DRM_ASAHI_FEATURE_USERPTR_NO_MEMLOCK |
                 DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED |
                 DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE |
-                DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL |
                 DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH;
 
    if (info.caps & DRM_AURORA_CAP_SOFT_FAULTS)
@@ -247,12 +241,21 @@ agx_aurora_v2_bo_alloc(struct agx_device *dev, size_t size, size_t align,
       return NULL;
    }
 
+   static int gpu_cached_env = -1;
+   if (gpu_cached_env < 0) {
+      const char *e = getenv("AURORA_GPU_CACHED");
+      gpu_cached_env = (e && e[0] == '1') ? 1 : 0;
+   }
+
    struct drm_aurora_gem_create gc = {
       .size = size,
       .vm_id = dev->vm_id,
       .bind_va = va->addr,
       .bind_prot = DRM_AURORA_VM_PROT_READ |
-                   ((flags & AGX_BO_READONLY) ? 0 : DRM_AURORA_VM_PROT_WRITE),
+                   ((flags & AGX_BO_READONLY) ? 0 : DRM_AURORA_VM_PROT_WRITE) |
+                   ((gpu_cached_env && !(flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)))
+                       ? DRM_AURORA_VM_PROT_CACHED
+                       : 0),
    };
 
    if (flags & AGX_BO_WRITEBACK)
@@ -337,6 +340,15 @@ agx_aurora_v2_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
          dst->prot |= DRM_AURORA_VM_PROT_READ;
       if (src->flags & DRM_ASAHI_BIND_WRITE)
          dst->prot |= DRM_AURORA_VM_PROT_WRITE;
+      if (dst->op != DRM_AURORA_VM_BIND_OP_UNMAP) {
+         static int bind_cached_env = -1;
+         if (bind_cached_env < 0) {
+            const char *e = getenv("AURORA_GPU_CACHED");
+            bind_cached_env = (e && e[0] == '1') ? 1 : 0;
+         }
+         if (bind_cached_env)
+            dst->prot |= DRM_AURORA_VM_PROT_CACHED;
+      }
    }
 
    struct drm_aurora_vm_bind bind = {
@@ -714,6 +726,29 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          pkt.body.stencil_comp_stride_bytes = r.stencil.comp_stride;
          pkt.body.depth_clear_value = r.isp_bgobjdepth;
          pkt.body.stencil_clear_value = (uint8_t)(r.isp_bgobjvals & 0xffU);
+         pkt.body.pad0[0] = (uint8_t)((r.isp_bgobjvals >> 8) & 0xffU);
+         pkt.body.pad0[1] = (uint8_t)((r.isp_bgobjvals >> 16) & 0xffU);
+         pkt.body.pad0[2] = (uint8_t)((r.isp_bgobjvals >> 24) & 0xffU);
+
+         uint32_t rflags = 0;
+         if (r.flags & DRM_ASAHI_RENDER_VERTEX_SCRATCH)
+            rflags |= DRM_AURORA_RENDER_VERTEX_SCRATCH;
+         if (r.flags & DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES)
+            rflags |= DRM_AURORA_RENDER_PROCESS_EMPTY_TILES;
+         if (r.flags & DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING)
+            rflags |= DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
+         if (r.flags & DRM_ASAHI_RENDER_DBIAS_IS_INT)
+            rflags |= DRM_AURORA_RENDER_DBIAS_IS_INT;
+         if (r.flags & DRM_ASAHI_RENDER_FEW_PRIMITIVES)
+            rflags |= DRM_AURORA_RENDER_FEW_PRIMITIVES;
+         if (r.flags & DRM_ASAHI_RENDER_SHADER_WRITES)
+            rflags |= DRM_AURORA_RENDER_SHADER_WRITES;
+         if (r.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS)
+            rflags |= DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
+         if (r.flags & DRM_ASAHI_RENDER_MESH_OUTPUT)
+            rflags |= DRM_AURORA_RENDER_MESH_OUTPUT;
+         pkt.body.render_flags = rflags;
+
          pkt.body.bg.usc_offset = r.bg.usc;
          pkt.body.bg.rsrc_spec =
             ((uint64_t)r.bg_rsrc_spec_hi << 32) | r.bg.rsrc_spec;
@@ -728,10 +763,19 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          pkt.body.partial_eot.rsrc_spec =
             ((uint64_t)r.bg_eot_partial_rsrc_spec_hi << 32) |
             r.partial_eot.rsrc_spec;
-         if (hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE)
-            pkt.body.frag_prior_render = pkt.body.seq - 1;
-         if (hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE)
-            pkt.body.frag_prior_compute = pkt.body.seq - 1;
+         if (hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE) {
+            if (r.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) {
+               pkt.body.frag_prior_render = pkt.body.seq;
+            } else {
+               pkt.body.ta_prior_render = pkt.body.seq;
+               pkt.body.frag_prior_render = pkt.body.seq;
+            }
+         }
+         if (hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE) {
+            /* Compute barrier orders vertex/tiling (and fragment) on prior compute. */
+            pkt.body.ta_prior_compute = pkt.body.seq;
+            pkt.body.frag_prior_compute = pkt.body.seq;
+         }
 
          if (!agx_aurora_v2_ring_has_space(q, sizeof(pkt))) {
             errno = ENOSPC;
@@ -757,10 +801,18 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          pkt.body.cdm_ctrl_stream_end = c.cdm_ctrl_stream_end;
          pkt.body.sampler_heap = c.sampler_heap;
          pkt.body.sampler_count = c.sampler_count;
+         uint32_t cflags = 0;
+         if (c.flags & DRM_ASAHI_COMPUTE_AS_BUILD)
+            cflags |= DRM_AURORA_COMPUTE_AS_BUILD;
+         if (c.flags & DRM_ASAHI_COMPUTE_USES_MATRIX)
+            cflags |= DRM_AURORA_COMPUTE_USES_MATRIX;
+         if (c.flags & DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION)
+            cflags |= DRM_AURORA_COMPUTE_VISIBLE_COMPLETION;
+         pkt.body.compute_flags = cflags;
          if (hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE)
-            pkt.body.prior_render = pkt.body.seq - 1;
+            pkt.body.prior_render = pkt.body.seq;
          if (hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE)
-            pkt.body.prior_compute = pkt.body.seq - 1;
+            pkt.body.prior_compute = pkt.body.seq;
 
          if (!agx_aurora_v2_ring_has_space(q, sizeof(pkt))) {
             errno = ENOSPC;
@@ -775,16 +827,37 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 
    if (!ret) {
       __atomic_thread_fence(__ATOMIC_RELEASE);
-      struct drm_aurora_kick kick = {
-         .queue_id = q->queue_id,
-         .prod_bytes = q->prod_bytes,
-         .in_sync_count = submit->in_sync_count,
-         .out_sync_count = submit->out_sync_count,
-         .syncs_ptr = (uintptr_t)v2_syncs,
-      };
-      ret = drmIoctl(dev->fd, DRM_IOCTL_AURORA_KICK, &kick);
-      if (ret)
-         q->prod_bytes = saved_prod;
+      bool first_kick = true;
+      for (;;) {
+         uint32_t cons = q->progress
+                            ? __atomic_load_n(&q->progress->ring_cons,
+                                              __ATOMIC_ACQUIRE)
+                            : q->prod_bytes;
+         uint32_t remaining = q->prod_bytes - cons;
+         /* Pass in_syncs on first kick; out_syncs on final draining kick. */
+         struct drm_aurora_kick kick = {
+            .queue_id = q->queue_id,
+            .prod_bytes = q->prod_bytes,
+            .in_sync_count = first_kick ? submit->in_sync_count : 0,
+            .out_sync_count = submit->out_sync_count,
+            .syncs_ptr = (uintptr_t)(first_kick
+                                        ? v2_syncs
+                                        : (v2_syncs + submit->in_sync_count)),
+         };
+         ret = drmIoctl(dev->fd, DRM_IOCTL_AURORA_KICK, &kick);
+         if (ret) {
+            if (first_kick)
+               q->prod_bytes = saved_prod;
+            break;
+         }
+         first_kick = false;
+         if (!q->progress || remaining == 0)
+            break;
+         uint32_t cons_after =
+            __atomic_load_n(&q->progress->ring_cons, __ATOMIC_ACQUIRE);
+         if (cons_after == q->prod_bytes || cons_after == cons)
+            break;
+      }
    } else {
       q->prod_bytes = saved_prod;
    }
