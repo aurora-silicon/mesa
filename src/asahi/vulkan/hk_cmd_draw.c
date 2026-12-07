@@ -17895,7 +17895,11 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   (dyn->rs.depth_bias.constant_factor != 0.0f ||
                    dyn->rs.depth_bias.slope_factor != 0.0f);
             }
+            /* hk_flush_vp_state() clears cs->m5_ppp_emitted_valid and requires
+             * the full HAL300 graphics core to be re-emitted after the
+             * viewport/scissor records. */
             m5_ppp_dyn_changed =
+               m5_vp_scissors_dirty ||
                ppp_fields.cull_mode != cs->m5_ppp_emitted.cull_mode ||
                ppp_fields.front_face_ccw != cs->m5_ppp_emitted.front_face_ccw ||
                ppp_fields.front_stencil_reference !=
