@@ -14139,11 +14139,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    unsigned k = 0;
    unsigned vertex_loads_scheduled = 0;
    const bool batch_device_loads =
-      enc == AGX_ISA_ENCODING_AGX3C && !ctx->is_preamble &&
-      ctx->nir && !ctx->nir->info.internal &&
-      (ctx->stage == MESA_SHADER_COMPUTE ||
-       ctx->stage == MESA_SHADER_FRAGMENT ||
-       (!ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_VERTEX));
+      !ctx->is_preamble && ctx->nir && !ctx->nir->info.internal &&
+      ((enc == AGX_ISA_ENCODING_AGX3B && ctx->stage == MESA_SHADER_COMPUTE) ||
+       (enc == AGX_ISA_ENCODING_AGX3C &&
+        (ctx->stage == MESA_SHADER_COMPUTE ||
+         ctx->stage == MESA_SHADER_FRAGMENT ||
+         (!ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_VERTEX))));
    agx_foreach_block(ctx, slot_block) {
       agx_foreach_instr_in_block(slot_block, I) {
          if (I->op == AGX_OPCODE_STOP)
