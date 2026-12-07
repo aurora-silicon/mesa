@@ -413,8 +413,8 @@ struct drm_aurora_pkt_render {
 	__u16 sample_size_bytes;
 	__u8  utile_width_px;
 	__u8  utile_height_px;
-	__u16 isp_merge_upper_x;
-	__u16 isp_merge_upper_y;
+	__u32 isp_merge_upper_x;
+	__u32 isp_merge_upper_y;
 	__u32 isp_zls_pixels;
 	__u32 depth_stride_bytes;
 	__u32 depth_comp_stride_bytes;
@@ -429,6 +429,10 @@ struct drm_aurora_pkt_render {
 	struct drm_aurora_usc_stage eot;
 	struct drm_aurora_usc_stage partial_bg;
 	struct drm_aurora_usc_stage partial_eot;
+
+	__u64 sampler_heap;		/* Optional (0 on bindless HAL300+) */
+	__u32 sampler_count;
+	__u32 pad_sampler;
 };
 
 enum drm_aurora_compute_flags {

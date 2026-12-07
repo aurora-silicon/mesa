@@ -724,8 +724,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          pkt.body.sample_size_bytes = r.sample_size_B;
          pkt.body.utile_width_px = r.utile_width_px;
          pkt.body.utile_height_px = r.utile_height_px;
-         pkt.body.isp_merge_upper_x = (uint16_t)r.isp_merge_upper_x;
-         pkt.body.isp_merge_upper_y = (uint16_t)r.isp_merge_upper_y;
+         pkt.body.isp_merge_upper_x = r.isp_merge_upper_x;
+         pkt.body.isp_merge_upper_y = r.isp_merge_upper_y;
          pkt.body.isp_zls_pixels = r.isp_zls_pixels;
          pkt.body.depth_stride_bytes = r.depth.stride;
          pkt.body.depth_comp_stride_bytes = r.depth.comp_stride;
@@ -770,6 +770,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          pkt.body.partial_eot.rsrc_spec =
             ((uint64_t)r.bg_eot_partial_rsrc_spec_hi << 32) |
             r.partial_eot.rsrc_spec;
+         pkt.body.sampler_heap = r.sampler_heap;
+         pkt.body.sampler_count = r.sampler_count;
          if (hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE) {
             if (r.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) {
                pkt.body.frag_prior_render = pkt.body.seq;
