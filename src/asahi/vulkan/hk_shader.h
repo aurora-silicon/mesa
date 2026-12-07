@@ -311,14 +311,18 @@ struct hk_fast_link_key_fs {
 };
 
 /* Bounded lock-free cache of drawn immutable fast-linked variants on
- * shader->linked. Four pointers (32 B, half a cache line alongside lock/ht)
- * cover typical per-shader dynamic state variants (e.g. color write mask,
- * blend, sample count, topology) while keeping the lock-free scan to at most
- * four acquire loads. Slots fill monotonically under shader->linked.lock only
- * when a variant is drawn (prelinks stay in ht until drawn), after every field
- * of the linked shader (including fast_key) is initialized, and remain live
- * until hk_shader_destroy(). */
-#define HK_SHADER_FAST_LINK_SLOTS 4
+ * shader->linked. Sixteen slots cover dynamic state / vertex-input prolog
+ * fan-out in uber shaders (e.g. Unity/Unreal vertex shaders with >4 input
+ * layouts) without falling back to shader->linked.lock and ht. Slots fill
+ * monotonically under shader->linked.lock only when a variant is drawn
+ * (prelinks stay in ht until drawn), after linked->fast_key,
+ * linked->fast_key_hash, fast_hash[slot], and fast[slot] are initialized, and
+ * are published via a release-store to fast_count. Lock-free readers
+ * acquire-load fast_count once, check slot 0 directly to avoid hashing the
+ * common single-variant hit, and otherwise compute the 32-bit key hash once to
+ * filter slots 1..count-1 via fast_hash[] before dereferencing fast[i] and
+ * comparing fast_key. Entries remain live until hk_shader_destroy(). */
+#define HK_SHADER_FAST_LINK_SLOTS 16
 
 struct hk_shader {
    struct agx_shader_part b;
@@ -365,10 +369,11 @@ struct hk_shader {
    /* Cache of fast linked variants */
    struct {
       simple_mtx_t lock;
-      struct hash_table *ht;
-      struct hk_linked_shader *fast[HK_SHADER_FAST_LINK_SLOTS];
       uint8_t fast_count;
       bool lazy_ht;
+      struct hk_linked_shader *fast[HK_SHADER_FAST_LINK_SLOTS];
+      uint32_t fast_hash[HK_SHADER_FAST_LINK_SLOTS];
+      struct hash_table *ht;
    } linked;
 
    /* The variant was compiled (hk_compile_nir) or deserialized from a
@@ -597,6 +602,10 @@ struct hk_api_shader {
 
    /* Native sample-count variants: three slots on G17P, four on M5. */
    uint8_t g17p_sample_variants;
+
+   /* Monotonic flag set whenever any published variant of this API shader
+    * uses CPU-decoded combined samplers (agx3_combined_sampler_valid). */
+   bool any_variant_combined_sampler;
 
    /* The one-sample binary compiles with the shader; the multisample ones
     * compile from this source on first use (hk_fs_build_sample_variant). */
@@ -922,6 +931,10 @@ struct hk_linked_shader {
     * (hk_fs_color_written()), cached once at link time. */
    uint8_t fs_color_written;
 
+   /* Cached 32-bit hash of fast_key (identical to shader->linked.ht's hash),
+    * initialized before publishing into shader->linked.fast[]. */
+   uint32_t fast_key_hash;
+
    /* Immutable fast-link key for lock-free lookups on shader->linked.
     * Initialized before publishing into shader->linked.fast[]. */
    union {
@@ -939,18 +952,57 @@ hk_fast_link_key_size(mesa_shader_stage stage)
    return sizeof(struct hk_fast_link_key_fs);
 }
 
-static inline struct hk_linked_shader *
-hk_shader_fast_link_lookup_lockfree(const struct hk_shader *shader,
-                                    const void *key, size_t key_size)
+static inline uint32_t
+hk_shader_fast_link_key_hash(const void *key, size_t key_size)
 {
-   for (unsigned i = 0; i < HK_SHADER_FAST_LINK_SLOTS; ++i) {
-      struct hk_linked_shader *cand = p_atomic_read(&shader->linked.fast[i]);
-      if (!cand)
-         break;
+   return _mesa_hash_data(key, key_size);
+}
+
+static inline struct hk_linked_shader *
+hk_shader_fast_link_lookup_lockfree_hashed(const struct hk_shader *shader,
+                                           const void *key, size_t key_size,
+                                           uint32_t *hash_out,
+                                           bool *hash_valid_out)
+{
+   if (hash_valid_out)
+      *hash_valid_out = false;
+
+   const uint8_t count =
+      __atomic_load_n(&shader->linked.fast_count, __ATOMIC_ACQUIRE);
+   if (!count)
+      return NULL;
+
+   /* Fast path for slot 0: avoids computing a full-key hash for single-variant
+    * shaders and dominant variants. */
+   struct hk_linked_shader *cand0 = shader->linked.fast[0];
+   if (memcmp(&cand0->fast_key, key, key_size) == 0)
+      return cand0;
+
+   if (count == 1)
+      return NULL;
+
+   const uint32_t key_hash = hk_shader_fast_link_key_hash(key, key_size);
+   if (hash_out && hash_valid_out) {
+      *hash_out = key_hash;
+      *hash_valid_out = true;
+   }
+
+   for (unsigned i = 1; i < count; ++i) {
+      if (shader->linked.fast_hash[i] != key_hash)
+         continue;
+      struct hk_linked_shader *cand = shader->linked.fast[i];
       if (memcmp(&cand->fast_key, key, key_size) == 0)
          return cand;
    }
    return NULL;
+}
+
+static inline struct hk_linked_shader *
+hk_shader_fast_link_lookup_lockfree(const struct hk_shader *shader,
+                                    const void *key, size_t key_size)
+{
+   return hk_shader_fast_link_lookup_lockfree_hashed(shader, key, key_size,
+                                                     NULL, NULL);
 }
 
 static inline void
@@ -958,14 +1010,36 @@ hk_shader_fast_link_promote_locked(struct hk_shader *shader,
                                    struct hk_linked_shader *linked)
 {
    simple_mtx_assert_locked(&shader->linked.lock);
-   if (shader->linked.fast_count >= HK_SHADER_FAST_LINK_SLOTS)
+   const uint8_t count = shader->linked.fast_count;
+   if (count >= HK_SHADER_FAST_LINK_SLOTS)
       return;
-   for (unsigned i = 0; i < shader->linked.fast_count; ++i) {
+   for (unsigned i = 0; i < count; ++i) {
       if (shader->linked.fast[i] == linked)
          return;
    }
-   p_atomic_set(&shader->linked.fast[shader->linked.fast_count], linked);
-   shader->linked.fast_count++;
+   shader->linked.fast_hash[count] = linked->fast_key_hash;
+   shader->linked.fast[count] = linked;
+   /* Release-store fast_count LAST so lock-free readers acquire-loading
+    * fast_count observe fast_hash[0..count], fast[0..count], and each
+    * linked->fast_key on weakly ordered architectures (ARM64). */
+   __atomic_store_n(&shader->linked.fast_count, (uint8_t)(count + 1),
+                    __ATOMIC_RELEASE);
+}
+
+static inline void
+hk_shader_fast_link_publish_locked_hashed(struct hk_shader *shader,
+                                          struct hk_linked_shader *linked,
+                                          const void *key, size_t key_size,
+                                          uint32_t key_hash, bool promote_fast)
+{
+   simple_mtx_assert_locked(&shader->linked.lock);
+   memcpy(&linked->fast_key, key, key_size);
+   linked->fast_key_hash = key_hash;
+   if (_mesa_hash_table_insert_pre_hashed(shader->linked.ht, key_hash,
+                                          &linked->fast_key, linked) &&
+       promote_fast) {
+      hk_shader_fast_link_promote_locked(shader, linked);
+   }
 }
 
 static inline void
@@ -974,12 +1048,9 @@ hk_shader_fast_link_publish_locked(struct hk_shader *shader,
                                    const void *key, size_t key_size,
                                    bool promote_fast)
 {
-   simple_mtx_assert_locked(&shader->linked.lock);
-   memcpy(&linked->fast_key, key, key_size);
-   if (_mesa_hash_table_insert(shader->linked.ht, &linked->fast_key, linked) &&
-       promote_fast) {
-      hk_shader_fast_link_promote_locked(shader, linked);
-   }
+   const uint32_t key_hash = hk_shader_fast_link_key_hash(key, key_size);
+   hk_shader_fast_link_publish_locked_hashed(shader, linked, key, key_size,
+                                             key_hash, promote_fast);
 }
 
 struct hk_linked_shader *hk_get_fast_linked(struct hk_device *dev,
@@ -1224,12 +1295,13 @@ hk_ubo_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
              : nir_address_format_64bit_bounded_global;
 }
 
-/* Gen10 descriptor sets carry the 5-component SSBO address format with the
- * sparse residency map slot (matching hk_nir_lower_descriptors()). */
+/* G17P and Gen10 descriptor sets carry the 5-component SSBO address format
+ * with the sparse residency map slot (matching hk_nir_lower_descriptors_ex()). */
 static inline bool
 hk_ssbo_addr_has_map(enum agx_chip chip)
 {
-   return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
+   return agx_chip_g17p_or_m5(chip) ||
+          agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
 }
 
 static inline nir_address_format
@@ -1280,12 +1352,18 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool sparse_buffer_residency,
                             bool sparse_soft_unmapped,
                             bool defer_sparse_ssbo,
+                            bool ssbo_addr_has_map,
                             uint64_t sparse_ro_offset, bool scaled_sampling,
                             bool sampler_has_lod_bias, bool d3d_nearest_mip,
                             bool coherent_images_in_memory,
                             bool m5_store_window,
                             bool lower_array_cube_lod_query,
                             bool gen5_shadow_gather_border);
+
+/* Whether hk_nir_lower_descriptors() clamps descriptor array indices to their
+ * binding. Code that relies on a handle staying inside its binding checks
+ * this. */
+bool hk_desc_index_clamped(const struct vk_pipeline_robustness_state *rs);
 
 bool
 hk_nir_lower_descriptors(nir_shader *nir,
@@ -1339,6 +1417,8 @@ bool hk_tes_ray_queries_in_compute(const struct hk_device *dev);
 /* Lower a G17P task shader, after hk_lower_nir(), to the compute kernel of
  * the software task stage. */
 void hk_g17p_lower_task_kernel(nir_shader *nir);
+nir_shader *hk_build_predicated_mesh_object(enum agx_chip chip);
+nir_shader *hk_build_task_mesh_object(enum agx_chip chip);
 
 /* Lower provably non-overflowing 32-bit scalar uadd_sat(term, k) to iadd.nuw. */
 bool hk_nir_lower_aligned_uadd_sat(nir_shader *nir);
@@ -1347,12 +1427,30 @@ bool hk_nir_lower_aligned_uadd_sat(nir_shader *nir);
  * element) bounds checks. */
 bool hk_lower_aligned_ubo_nir(nir_shader *nir, uint8_t static_set_mask);
 
+/* Pre-explicit-IO SSBO/UBO load/store vectorization. Preserves SSBO element
+ * bit size when robustness is active so explicit IO keeps exact bounds-check
+ * granularity, and guards sparse SSBO stores against crossing page boundaries. */
+bool hk_nir_pre_lower_vectorize(nir_shader *nir, nir_variable_mode modes,
+                                nir_variable_mode robust_modes,
+                                bool defer_sparse_store_guard,
+                                bool preserve_ssbo_bit_size);
+
+/* Lower bounded SSBO stores directly to vector store_global before
+ * nir_lower_explicit_io scalarizes them into per-component branches. */
+bool hk_nir_lower_bounded_ssbo_vector_stores(
+   nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
+   nir_address_format addr_format);
+
 /* Drop mem/PBE-to-texture fences with no later consumer in the shader, where
  * the command stream orders image writes between dispatches and passes. */
 bool hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev);
 
 /* Merge adjacent reorderable 32-bit buffer word reads into vector loads. */
 bool hk_nir_merge_buffer_words(nir_shader *nir);
+
+/* Canonicalize usub_sat(bound, 3) limits and rewrite sibling main-program
+ * bounds checks to reuse them so the raw descriptor size can die. */
+bool hk_nir_share_bound_limits(nir_shader *nir);
 
 /* Merge adjacent buffer loads on G16G without soft faults. */
 bool hk_nir_g16_merge_bounded_loads(

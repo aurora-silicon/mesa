@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <inttypes.h>
 #include <stdint.h>
 #include <string.h>
 #ifdef HAVE_LIBDRM
@@ -13,6 +14,8 @@
 #include "drm-uapi/asahi_drm.h"
 #include "util/ralloc.h"
 #include "util/cnd_monotonic.h"
+#include "util/log.h"
+#include "util/os_time.h"
 #include "util/u_thread.h"
 #include "util/simple_mtx.h"
 #include "util/sparse_array.h"
@@ -71,6 +74,8 @@ enum agx_dbg {
    AGX_DBG_VERIFY = BITFIELD_BIT(25),
    /* Vulkan: log compute packing and memory-alias scope decisions. */
    AGX_DBG_HKTRACE = BITFIELD_BIT(26),
+   /* Log every GPU VA bind and unbind and every BO create and free. */
+   AGX_DBG_BOTRACE = BITFIELD_BIT(27),
 };
 
 /* How many power-of-two levels in the BO cache do we want? 2^14 minimum chosen
@@ -156,6 +161,16 @@ int asahi_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req);
 void agx_drm_bo_munmap(struct agx_device *dev, struct agx_bo *bo);
 void agx_drm_bo_close(struct agx_device *dev, uint32_t handle);
 
+/* One AGX_DBG_BOTRACE line, prefixed with CLOCK_MONOTONIC nanoseconds so a
+ * GPU fault address in the kernel log can be tied to a buffer and its
+ * lifetime. */
+#define agx_bo_trace(dev, fmt, ...)                                            \
+   do {                                                                        \
+      if (unlikely((dev)->debug & AGX_DBG_BOTRACE))                            \
+         mesa_logi("botrace %" PRId64 " " fmt, os_time_get_nano(),             \
+                   ##__VA_ARGS__);                                             \
+   } while (0)
+
 struct agx_device {
    /* Optional allocator for linked executables: returns a referenced BO with
     * the allocation at *offset. Without it, each program gets its own BO. */
@@ -218,15 +233,18 @@ struct agx_device {
    struct agx_bo *usc_base_bo;
    struct agx_bo *g17p_render_context_bo;
    struct util_vma_heap main_heap;
+   struct util_vma_heap extra_heap;
    struct util_vma_heap usc_heap;
    struct util_vma_heap replay_heap;
    /* Heap selection must stay stable when replay_heap.free_size reaches 0. */
    bool replay_heap_initialized;
+   bool extra_heap_initialized;
    /* Native command-pool BO aliases with representable 32-bit context offsets.
     * Protected by vma_lock like the other heaps. */
    struct util_vma_heap g17p_vdm_alias_heap;
    uint64_t main_heap_base;
    uint64_t main_heap_size;
+   uint64_t extra_heap_size;
    uint64_t guard_size;
 
    /* To emulate sparse-resident buffers, we map buffers in both the bottom half
@@ -733,6 +751,18 @@ agx_dev_native_graphics_preamble(const struct agx_device *dev)
    return agx_chip_native_preamble(dev->chip) || agx_dev_g15_spill_launch(dev);
 }
 
+/* Whether a shader that uses a resource-info query needs TI spill allocated
+ * in a native compute launch on this device: chips with native preambles
+ * (agx_chip_query_ti_spill()), plus G15 whose firmware accepts the
+ * spill-carrying compute launch (agx_dev_g15_spill_launch()). Legacy G15
+ * firmware (RTKit 2419) has no TI spill field in its direct CDM launch and
+ * rejects any non-zero launch_template.word1. */
+static inline bool
+agx_dev_query_ti_spill(const struct agx_device *dev)
+{
+   return agx_chip_query_ti_spill(dev->chip) || agx_dev_g15_spill_launch(dev);
+}
+
 struct agx_va *agx_va_alloc(struct agx_device *dev, uint64_t size_B,
                             uint64_t align_B, enum agx_va_flags flags,
                             uint64_t fixed_va);
@@ -823,6 +853,22 @@ agx_m5_compute_takes_scratch(const struct agx_device *dev)
 {
    return agx_m5_render_resources(dev) &&
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES);
+}
+
+/*
+ * Whether the kernel accepts the G18 compute resource suffix
+ * (DRM_ASAHI_COMPUTE_G18_RESOURCES, struct drm_asahi_cmd_compute_g18) and
+ * the paired command layout's G18 texture-state flag
+ * (DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE, bit 18).
+ * Only kernels advertising DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES parse
+ * the 264-byte payload and establish bit 18 for textured compute; without it,
+ * userspace sends the plain compute command and refuses compute launches that
+ * need private scratch frames or texture-state mode.
+ */
+static inline bool
+agx_g18_compute_resources(const struct agx_device *dev)
+{
+   return (dev->params.features & DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES) != 0;
 }
 
 /* Size of the render command passed to the kernel. drm_asahi_cmd_render grew

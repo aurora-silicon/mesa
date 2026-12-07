@@ -113,7 +113,10 @@ libagx_copy_query_gl(global uint64_t *query, global uint64_t *dest,
       global uint32_t *dest32 = (global uint32_t *)dest;
       bool u32 = (value_type == PIPE_QUERY_TYPE_U32);
 
-      *dest32 = u32 ? convert_uint_sat(value) : convert_int_sat((int64_t)value);
+      *dest32 =
+         (uint32_t)min(value, u32 ? (uint64_t)UINT32_MAX : (uint64_t)INT32_MAX);
+   } else if (value_type == PIPE_QUERY_TYPE_I64) {
+      *dest = min(value, (uint64_t)INT64_MAX);
    } else {
       *dest = value;
    }
@@ -125,6 +128,19 @@ libagx_copy_xfb_counters(constant struct libagx_xfb_counter_copy *push)
    unsigned i = cl_local_id.x;
 
    *(push->dest[i]) = push->src[i] ? *(push->src[i]) : 0;
+}
+
+/* Add segment counters to the queries they cover, then clear them for the next
+ * submission of this command buffer. A merge is destination | source << 16. */
+KERNEL(1)
+libagx_merge_occlusion(global uint64_t *results, constant uint32_t *merges,
+                       uint32_t count)
+{
+   for (uint i = 0; i < count; ++i)
+      results[merges[i] & 0xffff] += results[merges[i] >> 16];
+
+   for (uint i = 0; i < count; ++i)
+      results[merges[i] >> 16] = 0;
 }
 
 KERNEL(1)
@@ -167,9 +183,12 @@ libagx_apply_imm_write(constant struct libagx_imm_write *entry)
    if (entry->kind == LIBAGX_IMM_WRITE_HEAP_RESET) {
       global struct poly_heap *heap = (global struct poly_heap *)address;
       if (heap->bottom > heap->size / POLY_HEAP_UNIT_B) {
+         /* Report the size of the slot that overflowed, in MiB (at least 1),
+          * so the driver can grow the slots past it
+          * (hk_device_grow_geometry_heap()). */
          volatile global atomic_uint *status =
             (volatile global atomic_uint *)((global uchar *)address + entry->value);
-         atomic_store(status, 1u);
+         atomic_fetch_max(status, max(heap->size >> 20, 1u));
       }
       heap->bottom = 0;
       heap->large_demand = 0;

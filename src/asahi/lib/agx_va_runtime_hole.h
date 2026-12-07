@@ -11,6 +11,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* T8140's per-VM kernel runtime-graph range, expressed as [start, end). */
 #define AGX_G17_RUNTIME_GRAPH_VA_START UINT64_C(0x7000000000)
 #define AGX_G17_RUNTIME_GRAPH_VA_END   UINT64_C(0x7100000000)
@@ -164,6 +168,10 @@ bool agx_g17p_vdm_alias_heap_init(struct util_vma_heap *heap);
 bool agx_capture_replay_heap_init(struct util_vma_heap *main_heap,
                                   struct util_vma_heap *replay_heap,
                                   uint64_t user_size);
+bool agx_extra_user_heap_init(enum agx_chip chip,
+                              struct util_vma_heap *extra_heap,
+                              uint64_t raw_start, uint64_t user_limit,
+                              uint64_t main_start, uint64_t main_size);
 bool agx_g17p_vdm_alias_range_valid(uint64_t addr, uint64_t size);
 /* True if [addr, addr + size) touches a kernel-reserved client-root range. */
 bool agx_g17p_vdm_alias_kernel_reserved(uint64_t addr, uint64_t size);
@@ -175,7 +183,7 @@ bool agx_g17p_vdm_alias_compact(uint64_t addr, uint32_t *offset);
 static inline bool
 agx_g17p_vdm_alias_compact_inline(uint64_t addr, uint32_t *offset)
 {
-   if (addr < AGX_G17P_VDM_ALIAS_BASE || addr == UINT64_MAX)
+   if (!offset || addr < AGX_G17P_VDM_ALIAS_BASE || addr == UINT64_MAX)
       return false;
 
    const uint64_t end = addr + 1;
@@ -209,3 +217,7 @@ bool agx_va_reserve_runtime_graph_hole(
    enum agx_chip chip, struct util_vma_heap *main_heap, uint64_t main_start,
    uint64_t main_size, uint64_t sparse_ro_offset,
    struct util_vma_heap *usc_heap, uint64_t usc_start, uint64_t usc_size);
+
+#ifdef __cplusplus
+}
+#endif

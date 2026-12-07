@@ -101,6 +101,8 @@ struct hk_pack_member {
 struct hk_pack_limits {
    /* Compute attachments one command may carry. */
    uint32_t max_attachments;
+   /* Per-packet launch count cap; 0 uses HK_PACK_MAX_DISPATCHES. */
+   uint32_t max_dispatches;
    /* Bytes a packet needs beyond its members' streams. */
    size_t overhead;
    /* Per-packet static thread-instruction budget; 0 uses
@@ -201,7 +203,11 @@ bool hk_pack_atomics_choice(bool serial_kernel, const char *opt,
  * participate as producer or consumer in submit-time compute pair fusion. */
 bool hk_compute_pair_stream_eligible(const struct hk_cs *cs);
 
-/* The single compute stream of `cmd` that a packet may copy, or NULL. */
+/* Whether copying bytes to a submission-owned stream preserves alias scope.
+ * Call under the shared alias patch lock when dynamic aliasing is enabled. */
+bool hk_pack_stream_copy_eligible(const struct hk_cs *cs, bool alias_scope);
+
+/* The single compute stream of `cmd` that a packet may pack, or NULL. */
 const struct hk_cs *hk_pack_run_member(const struct hk_device *dev,
                                        const struct hk_cmd_buffer *cmd,
                                        const uint8_t *terminate, bool atomics);

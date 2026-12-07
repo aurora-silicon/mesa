@@ -1170,6 +1170,20 @@ hk_supported_shader_stages(const struct vk_features *features)
    return stages;
 }
 
+static uint64_t
+hk_sparse_address_space_size(const struct agx_device *dev)
+{
+   /* Sparse buffers come out of main_heap, never extra_heap: report what is
+    * free there after the fixed reservations and the capture/replay heap.
+    * M5's SPTM scratch-fill budget caps each device lower still
+    * (hk_reserve_sparse_scratch()).
+    */
+   uint64_t size = dev->main_heap.free_size;
+   if (agx_chip_g17_m5(dev->chip))
+      size = MIN2(size, HK_M5_SPARSE_ADDR_SPACE_SIZE);
+   return size;
+}
+
 static void
 hk_get_device_properties(const struct agx_device *dev,
                          const struct hk_instance *instance,
@@ -1184,9 +1198,13 @@ hk_get_device_properties(const struct agx_device *dev,
    const bool texel_buffer_single_texel_alignment =
       hk_descriptor_generation_is_agx2(descriptor_generation) ||
       agx_chip_agx3_path(dev->chip);
-   /* G17P: what agx_nir_lower_gen1_mesh accepts and the CTS runs there
-    * (misc.maximize_invocations_256); no larger mesh workgroup was run. */
-   const uint32_t mesh_threads = agx_chip_gen1_mesh(dev->chip) ? 256 : 1024;
+   /* Gen1 mesh on G15C stays capped at 256 until larger workgroups
+    * are qualified there; G15G, G15S, G16G and G17P are qualified up to 1024
+    * invocations per workgroup. */
+   const uint32_t mesh_threads =
+      (agx_chip_gen1_mesh(dev->chip) && dev->chip != AGX_CHIP_G17P &&
+       dev->chip != AGX_CHIP_G15G && dev->chip != AGX_CHIP_G15S &&
+       dev->chip != AGX_CHIP_G16G) ? 256 : 1024;
 
    /* Note: update nir_shader_compiler_options.max_samples when changing this. */
    const VkSampleCountFlagBits sample_counts =
@@ -1244,12 +1262,12 @@ hk_get_device_properties(const struct agx_device *dev,
       /* Vulkan 1.0 limits */
       .maxImageDimension1D = 16384,
       .maxImageDimension2D = 16384,
-      /* G17P and G16G use a 2048 limit for 3D base dimensions, although the
-       * shared texture descriptor fields can encode larger arrays.
+      /* AGX3 and Gen10 (G15/G16/G17/G18) texture descriptors use a 2048 limit
+       * for 3D base dimensions, although the shared texture descriptor fields
+       * can encode larger arrays.
        */
       .maxImageDimension3D =
-         (dev->chip == AGX_CHIP_G17P || dev->chip == AGX_CHIP_G16G ||
-          agx_chip_g17_m5(dev->chip)) ? 2048 : 16384,
+         hk_descriptor_generation_is_agx3(descriptor_generation) ? 2048 : 16384,
       .maxImageDimensionCube = 16384,
       .maxImageArrayLayers = 2048,
       /* Every 2D texel-buffer texture/PBE with single-texel alignment includes
@@ -1277,12 +1295,17 @@ hk_get_device_properties(const struct agx_device *dev,
             ? UINT32_MAX
             : (INT32_MAX & ~15u),
       .maxPushConstantsSize = HK_MAX_PUSH_SIZE,
-      .maxMemoryAllocationCount = 4096,
+      /* Neither the Asahi DRM kernel driver nor Borealis enforces a fixed
+       * count limit on live BOs or VM mappings: GEM handles come from Linux
+       * DRM's per-file IDR, VM bindings live in drm_gpuvm, submissions use
+       * VM_BIND without a per-submit BO list, and userspace indexes BOs in a
+       * growable util_sparse_array. Allocations are bounded only by available
+       * memory and GPU VA space, matching radv/anv/tu/panvk.
+       */
+      .maxMemoryAllocationCount = UINT32_MAX,
       .maxSamplerAllocationCount = 1 << 20,
       .bufferImageGranularity = 0x400,
-      .sparseAddressSpaceSize = agx_chip_g17_m5(dev->chip)
-                                   ? HK_M5_SPARSE_ADDR_SPACE_SIZE
-                                   : HK_SPARSE_ADDR_SPACE_SIZE,
+      .sparseAddressSpaceSize = hk_sparse_address_space_size(dev),
       /* The classic AGX2 root upload has one USC uniform record, limited
        * to 64 halfwords, so it keeps upstream's eight-set limit. The native
        * root loader (hk_agx3_g17p_root_range()) takes all sixteen sets and
@@ -1601,13 +1624,12 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxComputeWorkgroupSubgroups = 1024 / 32,
       /* The only subgroup size is 32, so requiring it is always satisfied,
        * also in ray tracing stages, which are inlined into compute kernels,
-       * and in G17P task (compute) and mesh stages. */
+       * and in exposed task and mesh stages on GEN1 mesh and M5 chips. */
       .requiredSubgroupSizeStages =
          VK_SHADER_STAGE_COMPUTE_BIT |
          (features->rayTracingPipeline ? HK_RAY_TRACING_STAGES : 0) |
-         (agx_chip_gen1_mesh(dev->chip) && features->meshShader
-             ? VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT
-             : 0),
+         hk_required_subgroup_size_mesh_stages(
+            dev->chip, features->taskShader, features->meshShader),
       .maxInlineUniformBlockSize = HK_MAX_INLINE_UNIFORM_BLOCK_SIZE,
       .maxPerStageDescriptorInlineUniformBlocks = 32,
       .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 32,
@@ -1694,9 +1716,12 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxSamplerDescriptorBufferRange = HK_MAX_DESCRIPTOR_SET_SIZE,
       .maxResourceDescriptorBufferRange = HK_MAX_DESCRIPTOR_SET_SIZE,
       /* Descriptor buffers may live anywhere in the application's VA. */
-      .samplerDescriptorBufferAddressSpaceSize = dev->main_heap_size,
-      .resourceDescriptorBufferAddressSpaceSize = dev->main_heap_size,
-      .descriptorBufferAddressSpaceSize = dev->main_heap_size,
+      .samplerDescriptorBufferAddressSpaceSize =
+         dev->main_heap_size + dev->extra_heap_size,
+      .resourceDescriptorBufferAddressSpaceSize =
+         dev->main_heap_size + dev->extra_heap_size,
+      .descriptorBufferAddressSpaceSize =
+         dev->main_heap_size + dev->extra_heap_size,
 
       /* VK_EXT_extended_dynamic_state3 */
       .dynamicPrimitiveTopologyUnrestricted = true,
@@ -1850,18 +1875,29 @@ hk_get_device_properties(const struct agx_device *dev,
       .activeComputeUnitCount = agx_get_num_cores(dev),
    };
 
-   /* Strict residency on M5 relies on soft faults; see
-    * hk_sparse_buffer_unmapped(). */
-   if (agx_chip_g17_m5(dev->chip))
-      properties->sparseResidencyNonResidentStrict = agx_has_soft_fault(dev);
+   /* Strict residency on G17P and M5 relies on soft faults; see
+    * hk_sparse_buffer_unmapped(). On an older kernel without soft faults,
+    * G17P falls back to the driconf override (vkd3d-proton). */
+   if (agx_chip_g17p_or_m5(dev->chip))
+      properties->sparseResidencyNonResidentStrict =
+         agx_has_soft_fault(dev) ||
+         (dev->chip == AGX_CHIP_G17P &&
+          instance->drirc.misc.sparse_strict_residency);
 
-   /* G17P maps unbound pages to a zeroed fill page, so they read zero, but
-    * the page is writable: a store or copy into an unbound page is read back
-    * afterwards, which strict residency forbids. Report it only where the
+   /* G15S maps unbound pages to a zeroed fill page, so they read zero,
+    * but the page is writable: a store or copy into an unbound page is read
+    * back afterwards, which strict residency forbids. Report it only where the
     * driconf asks (vkd3d-proton, for tiled resources tier 2). */
-   if (dev->chip == AGX_CHIP_G17P)
+   if (dev->chip == AGX_CHIP_G15S)
       properties->sparseResidencyNonResidentStrict =
          instance->drirc.misc.sparse_strict_residency;
+
+   /* G15G and G16G map unbound pages to a writable fill page, so stores or
+    * copies into unbound pages can be read back and do not satisfy Vulkan
+    * sparseResidencyNonResidentStrict. Keep the property false regardless of
+    * drirc overrides until unbound writes are discarded. */
+   if (dev->chip == AGX_CHIP_G15G || dev->chip == AGX_CHIP_G16G)
+      properties->sparseResidencyNonResidentStrict = false;
 
    /* G13 and G14 back the writable alias of an unbound page with the shared
     * fill page, as G17P does: a store or copy into an unbound page is read
@@ -1957,7 +1993,8 @@ hk_codegen_env_hash(void)
    const char *list[512];
    unsigned n = 0;
    for (char **e = environ; e && *e && n < ARRAY_SIZE(list); ++e) {
-      if (strncmp(*e, "AGX_", 4) && strncmp(*e, "HK_", 3) &&
+      if (strncmp(*e, "AGX_", 4) && strncmp(*e, "AURORA_", 7) &&
+          strncmp(*e, "BRL_", 4) && strncmp(*e, "HK_", 3) &&
           strncmp(*e, "ASAHI_", 6))
          continue;
       const char *eq = strchr(*e, '=');
@@ -1968,11 +2005,17 @@ hk_codegen_env_hash(void)
          for (size_t o = 0; o + l <= name_len && !skip; ++o)
             skip = !strncmp(*e + o, runtime_only[i], l);
       }
-      /* HK_PERFTEST includes code-generation choices such as noborder.
-       * HK_FRAME_ANATOMY_DUMP writes NIR only for shaders it compiles, so a
-       * warm cache would leave the dump empty. */
-      if (!skip || (name_len == strlen("HK_PERFTEST") &&
-                    !strncmp(*e, "HK_PERFTEST", name_len)) ||
+      /* BRL_PERFTEST / HK_PERFTEST include code-generation choices such as
+       * noborder. BRL_FRAME_ANATOMY_DUMP / HK_FRAME_ANATOMY_DUMP write NIR
+       * only for shaders they compile, so a warm cache would leave the dump
+       * empty. */
+      if (!skip ||
+          (name_len == strlen("BRL_PERFTEST") &&
+           !strncmp(*e, "BRL_PERFTEST", name_len)) ||
+          (name_len == strlen("HK_PERFTEST") &&
+           !strncmp(*e, "HK_PERFTEST", name_len)) ||
+          (name_len == strlen("BRL_FRAME_ANATOMY_DUMP") &&
+           !strncmp(*e, "BRL_FRAME_ANATOMY_DUMP", name_len)) ||
           (name_len == strlen("HK_FRAME_ANATOMY_DUMP") &&
            !strncmp(*e, "HK_FRAME_ANATOMY_DUMP", name_len)))
          list[n++] = *e;
@@ -2537,8 +2580,13 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
 
    hk_physical_device_init_pipeline_cache(pdev);
 
-   const char *hk_sysmem = os_get_option("HK_SYSMEM");
-   if (hk_sysmem) {
+   /* Prefer BRL_SYSMEM; fall back to legacy HK_SYSMEM when unset
+    * (LEGACY-ASAHI(2027-02-28)). Explicit empty BRL_SYSMEM suppresses an
+    * inherited HK_SYSMEM without zeroing pdev->sysmem. */
+   const char *hk_sysmem = os_get_option("BRL_SYSMEM");
+   if (hk_sysmem == NULL)
+      hk_sysmem = os_get_option("HK_SYSMEM");
+   if (hk_sysmem && *hk_sysmem) {
       uint64_t sysmem = strtoll(hk_sysmem, NULL, 10);
       if (sysmem != LLONG_MIN && sysmem != LLONG_MAX) {
          pdev->sysmem = sysmem;
