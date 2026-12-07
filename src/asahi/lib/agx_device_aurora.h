@@ -1,0 +1,47 @@
+/*
+ * Copyright (C) Aurora Silicon Contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Mesa v2.0 UAPI backend for drivers/gpu/drm/aurora (aurora_drm.h).
+ */
+
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "drm-uapi/aurora_drm.h"
+#include "agx_device.h"
+
+#define AGX_AURORA_V2_MAX_QUEUES 128
+
+struct agx_aurora_v2_queue {
+   bool active;
+   uint32_t queue_id;
+   uint32_t ring_bytes;
+   uint32_t prod_bytes;
+   uint64_t next_seq;
+   uint8_t *ring_map;
+   uint8_t *ring_data;
+   const struct drm_aurora_queue_progress *progress;
+   simple_mtx_t lock;
+};
+
+struct agx_aurora_v2_state {
+   struct drm_aurora_device_info info;
+   const struct drm_aurora_vm_status_page *vm_status;
+   size_t vm_status_size;
+   simple_mtx_t queues_lock;
+   struct agx_aurora_v2_queue queues[AGX_AURORA_V2_MAX_QUEUES];
+};
+
+extern const agx_device_ops_t agx_aurora_v2_ops;
+
+bool agx_aurora_v2_open_device(struct agx_device *dev);
+void agx_aurora_v2_close_device(struct agx_device *dev);
+bool agx_aurora_v2_vm_failed(struct agx_device *dev, int32_t *error);
+int agx_aurora_v2_bo_userptr(struct agx_device *dev, void *ptr, size_t size,
+                             bool read_only, uint32_t *handle);
+int agx_aurora_v2_bo_set_resident(struct agx_device *dev, uint32_t handle,
+                                  bool keep);

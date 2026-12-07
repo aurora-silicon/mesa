@@ -24,6 +24,7 @@
 #include "agx_abi.h"
 #include "agx_bo.h"
 #include "agx_compile.h"
+#include "agx_device_aurora.h"
 #include "agx_device_virtio.h"
 #include "agx_scratch.h"
 #include "decode.h"
@@ -208,6 +209,9 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
 static bool
 agx_drm_vm_status(struct agx_device *dev, int32_t *error)
 {
+   if (dev->aurora_v2)
+      return agx_aurora_v2_vm_failed(dev, error);
+
    if (!(dev->params.features & DRM_ASAHI_FEATURE_VM_STATUS))
       return false;
 
@@ -504,6 +508,9 @@ static int
 agx_drm_bo_userptr(struct agx_device *dev, void *ptr, size_t size,
                    bool read_only, uint32_t *handle)
 {
+   if (dev->aurora_v2)
+      return agx_aurora_v2_bo_userptr(dev, ptr, size, read_only, handle);
+
    struct drm_asahi_gem_userptr args = {
       .userptr = (uintptr_t)ptr,
       .size = size,
@@ -610,6 +617,9 @@ agx_bo_set_resident(struct agx_device *dev, struct agx_bo *bo, bool keep)
 {
    if (!agx_has_residency_control(dev))
       return -EOPNOTSUPP;
+
+   if (dev->aurora_v2)
+      return agx_aurora_v2_bo_set_resident(dev, bo->uapi_handle, keep);
 
    struct drm_asahi_gem_residency args = {
       .handle = bo->uapi_handle,
@@ -1088,6 +1098,8 @@ agx_cleanup_partial_device(struct agx_device *dev, unsigned initialized)
       vdrm_device_close(dev->vdrm);
       dev->vdrm = NULL;
    }
+   if (dev->aurora_v2)
+      agx_aurora_v2_close_device(dev);
 }
 
 bool
@@ -1113,7 +1125,16 @@ agx_open_device(void *memctx, struct agx_device *dev)
          goto fail;
       }
 
-      if (agx_is_native_drm_driver(version->name)) {
+      if (!strcmp(version->name, "aurora") && version->version_major >= 2) {
+         dev->is_virtio = false;
+         dev->render_rsrc_spec_hi = true;
+         dev->ops = agx_aurora_v2_ops;
+         if (!agx_aurora_v2_open_device(dev)) {
+            fprintf(stderr, "Error initializing Aurora v2.0 DRM backend\n");
+            drmFreeVersion(version);
+            goto fail;
+         }
+      } else if (agx_is_native_drm_driver(version->name)) {
          dev->is_virtio = false;
          /* The 0.2 rule describes the "asahi" numbering only. The "aurora"
           * kernel versions its UAPI separately and gates the high dwords on
@@ -1793,6 +1814,9 @@ agx_close_device(struct agx_device *dev)
    if (agx_chip_native_agx3(dev->chip))
       util_vma_heap_finish(&dev->g17p_vdm_alias_heap);
    glsl_type_singleton_decref();
+
+   if (dev->aurora_v2)
+      agx_aurora_v2_close_device(dev);
 
    close(dev->fd);
    dev->fd = -1;

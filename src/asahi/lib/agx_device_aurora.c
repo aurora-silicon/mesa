@@ -1,0 +1,812 @@
+/*
+ * Copyright (C) Aurora Silicon Contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Clean-slate Mesa v2.0 UAPI backend for drivers/gpu/drm/aurora.
+ *
+ * Translates agx_device_ops_t onto the pure v2.0 aurora_drm.h UAPI:
+ * - Zero-copy shared-memory submission rings + 32-byte KICK doorbell
+ * - Zero-ioctl VM fault detection via RO vm_status_page mmap
+ * - Atomic GEM_CREATE + BIND_ON_CREATE (1 ioctl per BO)
+ * - Single-lock batched VM_BIND with native zero/scratch sparse tiles
+ */
+
+#include "agx_device_aurora.h"
+
+#include <errno.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <xf86drm.h>
+
+#include "agx_bo.h"
+#include "drm-uapi/asahi_drm.h"
+#include "util/macros.h"
+#include "util/os_mman.h"
+
+static inline struct agx_aurora_v2_queue *
+agx_aurora_v2_find_queue_locked(struct agx_aurora_v2_state *st,
+                                uint32_t queue_id)
+{
+   for (unsigned i = 0; i < AGX_AURORA_V2_MAX_QUEUES; i++) {
+      if (st->queues[i].active && st->queues[i].queue_id == queue_id)
+         return &st->queues[i];
+   }
+   return NULL;
+}
+
+static void
+agx_aurora_v2_ring_write(struct agx_aurora_v2_queue *q, const void *src,
+                         uint32_t len)
+{
+   uint32_t mask = q->ring_bytes - 1;
+   uint32_t pos = q->prod_bytes & mask;
+   uint32_t first = MIN2(len, q->ring_bytes - pos);
+
+   memcpy(q->ring_data + pos, src, first);
+   if (len > first)
+      memcpy(q->ring_data, (const uint8_t *)src + first, len - first);
+   q->prod_bytes += len;
+}
+
+static bool
+agx_aurora_v2_ring_has_space(const struct agx_aurora_v2_queue *q,
+                             uint32_t needed)
+{
+   uint32_t cons = q->progress
+                      ? __atomic_load_n(&q->progress->ring_cons,
+                                        __ATOMIC_ACQUIRE)
+                      : q->prod_bytes;
+   uint32_t used = q->prod_bytes - cons;
+   return needed <= q->ring_bytes && used + needed <= q->ring_bytes;
+}
+
+bool
+agx_aurora_v2_open_device(struct agx_device *dev)
+{
+   struct agx_aurora_v2_state *st = calloc(1, sizeof(*st));
+   if (!st)
+      return false;
+
+   simple_mtx_init(&st->queues_lock, mtx_plain);
+   for (unsigned i = 0; i < AGX_AURORA_V2_MAX_QUEUES; i++)
+      simple_mtx_init(&st->queues[i].lock, mtx_plain);
+
+   dev->aurora_v2 = st;
+   return true;
+}
+
+void
+agx_aurora_v2_close_device(struct agx_device *dev)
+{
+   struct agx_aurora_v2_state *st = dev->aurora_v2;
+   if (!st)
+      return;
+
+   simple_mtx_lock(&st->queues_lock);
+   for (unsigned i = 0; i < AGX_AURORA_V2_MAX_QUEUES; i++) {
+      struct agx_aurora_v2_queue *q = &st->queues[i];
+      if (!q->active)
+         continue;
+      if (q->progress)
+         munmap((void *)q->progress, st->info.vm_page_size ?: 16384);
+      if (q->ring_map)
+         munmap(q->ring_map, DRM_AURORA_RING_DATA_OFFSET + q->ring_bytes);
+      q->active = false;
+   }
+   simple_mtx_unlock(&st->queues_lock);
+
+   if (st->vm_status) {
+      munmap((void *)st->vm_status, st->vm_status_size);
+      st->vm_status = NULL;
+   }
+
+   for (unsigned i = 0; i < AGX_AURORA_V2_MAX_QUEUES; i++)
+      simple_mtx_destroy(&st->queues[i].lock);
+   simple_mtx_destroy(&st->queues_lock);
+
+   free(st);
+   dev->aurora_v2 = NULL;
+}
+
+bool
+agx_aurora_v2_vm_failed(struct agx_device *dev, int32_t *error)
+{
+   struct agx_aurora_v2_state *st = dev->aurora_v2;
+   if (!st || !st->vm_status)
+      return false;
+
+   uint32_t status =
+      __atomic_load_n(&st->vm_status->status, __ATOMIC_ACQUIRE);
+   if (status == DRM_AURORA_VM_STATUS_OK) {
+      if (error)
+         *error = 0;
+      return true;
+   }
+
+   if (error) {
+      switch (status) {
+      case DRM_AURORA_VM_STATUS_TIMEOUT:
+         *error = -ETIMEDOUT;
+         break;
+      case DRM_AURORA_VM_STATUS_LOST:
+         *error = -ENODEV;
+         break;
+      default:
+         *error = -EIO;
+         break;
+      }
+   }
+   return true;
+}
+
+static ssize_t
+agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
+{
+   struct agx_aurora_v2_state *st = dev->aurora_v2;
+   if (!st || size < sizeof(struct drm_asahi_params_global))
+      return -EINVAL;
+
+   struct drm_aurora_device_info info = {
+      .size = sizeof(info),
+   };
+   if (drmIoctl(dev->fd, DRM_IOCTL_AURORA_GET_INFO, &info)) {
+      fprintf(stderr, "DRM_IOCTL_AURORA_GET_INFO failed: %m\n");
+      return -errno;
+   }
+   st->info = info;
+
+   struct drm_asahi_params_global *p = buf;
+   memset(p, 0, size);
+
+   p->gpu_generation = info.gpu_generation;
+   p->gpu_variant = info.gpu_variant;
+   p->gpu_revision = info.gpu_revision;
+   p->chip_id = info.chip_id;
+   p->num_dies = info.num_dies;
+   p->num_clusters_total = info.num_clusters_total;
+   p->num_cores_per_cluster = info.num_cores_per_cluster;
+   p->max_frequency_khz = 1500000;
+   memcpy(p->core_masks, info.core_masks, sizeof(p->core_masks));
+
+   p->vm_start = info.vm_start;
+   p->vm_end = info.vm_end;
+   p->vm_kernel_min_size = info.vm_kernel_min_size;
+   p->max_commands_per_submission = 64;
+   p->max_attachments = 16;
+   p->command_timestamp_frequency_hz = info.timestamp_freq_hz;
+   p->usc_generation = (info.gpu_generation >= 15) ? 3 : 2;
+   if (info.hal_generation >= 300)
+      p->gpu_hal_generation = DRM_ASAHI_GPU_HAL_300;
+   else if (info.hal_generation >= 200)
+      p->gpu_hal_generation = DRM_ASAHI_GPU_HAL_200;
+   else
+      p->gpu_hal_generation = DRM_ASAHI_GPU_HAL_LEGACY;
+   p->memory_limit = info.memory_limit;
+   p->client_memory_limit = info.client_memory_limit;
+   p->max_mesh_workgroups = info.max_mesh_workgroups;
+
+   uint64_t f = DRM_ASAHI_FEATURE_VM_STATUS |
+                DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES |
+                DRM_ASAHI_FEATURE_SCHEDULED_QUEUES |
+                DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                DRM_ASAHI_FEATURE_FEW_PRIMITIVES |
+                DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
+                DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |
+                DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS |
+                DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD |
+                DRM_ASAHI_FEATURE_SPARSE_TILES |
+                DRM_ASAHI_FEATURE_COMPUTE_STAGE_BARRIERS |
+                DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES |
+                DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 |
+                DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS |
+                DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
+                DRM_ASAHI_FEATURE_GEM_RESIDENCY |
+                DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT |
+                DRM_ASAHI_FEATURE_USERPTR |
+                DRM_ASAHI_FEATURE_USERPTR_NO_MEMLOCK |
+                DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED |
+                DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE |
+                DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL |
+                DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH;
+
+   if (info.caps & DRM_AURORA_CAP_SOFT_FAULTS)
+      f |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
+   if (info.caps & DRM_AURORA_CAP_COMPUTE_ONLY)
+      f |= DRM_ASAHI_FEATURE_COMPUTE_ONLY;
+   if (info.caps & DRM_AURORA_CAP_RAY_TRAVERSAL)
+      f |= DRM_ASAHI_FEATURE_RENDER_RAY_QUERY;
+   if (info.max_tile_buffer_bytes >= 49152)
+      f |= DRM_ASAHI_FEATURE_TILE_BUFFER_48K;
+   if (info.hal_generation >= 300) {
+      f |= DRM_ASAHI_FEATURE_COMPUTE_MATRIX |
+           DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION |
+           DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES |
+           DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT;
+   }
+   p->features = f;
+
+   return sizeof(*p);
+}
+
+static struct agx_bo *
+agx_aurora_v2_bo_alloc(struct agx_device *dev, size_t size, size_t align,
+                       enum agx_bo_flags flags, struct agx_va *va)
+{
+   assert(!(flags & AGX_BO_EXEC) || (flags & AGX_BO_LOW_VA));
+
+   enum agx_va_flags va_flags = (flags & AGX_BO_LOW_VA) ? AGX_VA_USC : 0;
+   bool owned_va = (va == NULL);
+   if (!va)
+      va = agx_va_alloc(dev, size, align, va_flags, 0);
+   if (!va) {
+      fprintf(stderr, "aurora v2: failed to allocate BO VMA\n");
+      return NULL;
+   }
+
+   struct drm_aurora_gem_create gc = {
+      .size = size,
+      .vm_id = dev->vm_id,
+      .bind_va = va->addr,
+      .bind_prot = DRM_AURORA_VM_PROT_READ |
+                   ((flags & AGX_BO_READONLY) ? 0 : DRM_AURORA_VM_PROT_WRITE),
+   };
+
+   if (flags & AGX_BO_WRITEBACK)
+      gc.flags |= DRM_AURORA_GEM_WRITEBACK;
+   if (!(flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)))
+      gc.flags |= DRM_AURORA_GEM_VM_PRIVATE;
+   if (dev->vm_id)
+      gc.flags |= DRM_AURORA_GEM_BIND_ON_CREATE;
+
+   if (drmIoctl(dev->fd, DRM_IOCTL_AURORA_GEM_CREATE, &gc)) {
+      int32_t vm_err = 0;
+      if ((gc.flags & DRM_AURORA_GEM_BIND_ON_CREATE) &&
+          agx_aurora_v2_vm_failed(dev, &vm_err) && vm_err != 0) {
+         gc.flags &= ~DRM_AURORA_GEM_BIND_ON_CREATE;
+         gc.bind_va = 0;
+         gc.bind_prot = 0;
+         if (!drmIoctl(dev->fd, DRM_IOCTL_AURORA_GEM_CREATE, &gc))
+            goto create_ok;
+      }
+      fprintf(stderr, "DRM_IOCTL_AURORA_GEM_CREATE failed: %m\n");
+      if (owned_va)
+         agx_va_free(dev, va, false);
+      return NULL;
+   }
+
+create_ok:
+
+   simple_mtx_lock(&dev->bo_map_lock);
+   struct agx_bo *bo = agx_lookup_bo(dev, gc.handle);
+   agx_include_bo_handle(dev, gc.handle);
+   simple_mtx_unlock(&dev->bo_map_lock);
+
+   assert(!memcmp(bo, &((struct agx_bo){}), sizeof(*bo)));
+
+   bo->dev = dev;
+   bo->size = gc.size;
+   bo->align = align;
+   bo->flags = flags;
+   bo->handle = bo->uapi_handle = gc.handle;
+   bo->prime_fd = -1;
+   bo->va = va;
+   return bo;
+}
+
+static int
+agx_aurora_v2_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
+                      uint32_t count)
+{
+   if (!count)
+      return 0;
+
+   struct drm_aurora_vm_bind_op stack_ops[16];
+   struct drm_aurora_vm_bind_op *v2_ops =
+      count <= ARRAY_SIZE(stack_ops)
+         ? stack_ops
+         : calloc(count, sizeof(*v2_ops));
+   if (!v2_ops) {
+      errno = ENOMEM;
+      return -1;
+   }
+
+   for (uint32_t i = 0; i < count; i++) {
+      struct drm_aurora_vm_bind_op *dst = &v2_ops[i];
+      const struct drm_asahi_gem_bind_op *src = &ops[i];
+      memset(dst, 0, sizeof(*dst));
+
+      dst->va = src->addr;
+      dst->size = src->range;
+      dst->bo_offset = src->offset;
+      dst->handle = src->handle;
+
+      if (src->flags & DRM_ASAHI_BIND_UNBIND) {
+         dst->op = DRM_AURORA_VM_BIND_OP_UNMAP;
+         dst->handle = 0;
+      } else if (src->flags & DRM_ASAHI_BIND_SINGLE_PAGE) {
+         dst->op = DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE;
+      } else {
+         dst->op = DRM_AURORA_VM_BIND_OP_MAP;
+      }
+
+      if (src->flags & DRM_ASAHI_BIND_READ)
+         dst->prot |= DRM_AURORA_VM_PROT_READ;
+      if (src->flags & DRM_ASAHI_BIND_WRITE)
+         dst->prot |= DRM_AURORA_VM_PROT_WRITE;
+   }
+
+   struct drm_aurora_vm_bind bind = {
+      .vm_id = dev->vm_id,
+      .num_ops = count,
+      .op_stride = sizeof(*v2_ops),
+      .ops_ptr = (uintptr_t)v2_ops,
+   };
+
+   int ret = drmIoctl(dev->fd, DRM_IOCTL_AURORA_VM_BIND, &bind);
+   if (v2_ops != stack_ops)
+      free(v2_ops);
+   return ret;
+}
+
+static void
+agx_aurora_v2_bo_mmap(struct agx_device *dev, struct agx_bo *bo,
+                      void *fixed_addr, size_t length)
+{
+   assert(bo->_map == NULL && "not double mapped");
+
+   uint64_t offset;
+   if (likely(bo->has_mmap_offset)) {
+      offset = bo->mmap_offset;
+   } else {
+      struct drm_aurora_gem_mmap_offset args = {
+         .handle = bo->uapi_handle,
+      };
+      if (drmIoctl(dev->fd, DRM_IOCTL_AURORA_GEM_MMAP_OFFSET, &args)) {
+         fprintf(stderr, "DRM_IOCTL_AURORA_GEM_MMAP_OFFSET failed: %m\n");
+         return;
+      }
+      offset = args.offset;
+      bo->mmap_offset = offset;
+      bo->has_mmap_offset = true;
+   }
+
+   int flags = MAP_SHARED | (fixed_addr ? MAP_FIXED : 0);
+   bo->_map_size = length ?: bo->size;
+   bo->_map = os_mmap(fixed_addr, bo->_map_size, PROT_READ | PROT_WRITE, flags,
+                      dev->fd, offset);
+   if (bo->_map == MAP_FAILED) {
+      bo->_map = NULL;
+      bo->_map_size = 0;
+      fprintf(stderr, "aurora v2: mmap failed: size=0x%llx offset=0x%llx %m\n",
+              (unsigned long long)bo->size, (unsigned long long)offset);
+   }
+}
+
+static int
+agx_aurora_v2_bo_madvise(struct agx_device *dev, uint32_t handle, bool dontneed,
+                         bool *retained)
+{
+   struct drm_aurora_gem_control args = {
+      .handle = handle,
+      .op = dontneed ? DRM_AURORA_GEM_CTRL_MADVISE_DONTNEED
+                     : DRM_AURORA_GEM_CTRL_MADVISE_WILLNEED,
+   };
+   if (drmIoctl(dev->fd, DRM_IOCTL_AURORA_GEM_CONTROL, &args))
+      return -errno;
+   *retained = args.retained != 0;
+   return 0;
+}
+
+int
+agx_aurora_v2_bo_userptr(struct agx_device *dev, void *ptr, size_t size,
+                         bool read_only, uint32_t *handle)
+{
+   struct drm_aurora_gem_userptr args = {
+      .userptr = (uintptr_t)ptr,
+      .size = size,
+      .flags = DRM_AURORA_GEM_VM_PRIVATE |
+               (read_only ? DRM_AURORA_GEM_USERPTR_RO : 0),
+      .vm_id = dev->vm_id,
+   };
+   if (drmIoctl(dev->fd, DRM_IOCTL_AURORA_GEM_USERPTR, &args))
+      return -errno;
+   *handle = args.handle;
+   return 0;
+}
+
+int
+agx_aurora_v2_bo_set_resident(struct agx_device *dev, uint32_t handle,
+                              bool keep)
+{
+   struct drm_aurora_gem_control args = {
+      .handle = handle,
+      .op = keep ? DRM_AURORA_GEM_CTRL_RESIDENCY_KEEP
+                 : DRM_AURORA_GEM_CTRL_RESIDENCY_NORMAL,
+   };
+   return drmIoctl(dev->fd, DRM_IOCTL_AURORA_GEM_CONTROL, &args) ? -errno : 0;
+}
+
+static int
+agx_aurora_v2_bo_bind_object(struct agx_device *dev,
+                             struct drm_asahi_gem_bind_object *bind)
+{
+   /* v2.0 UAPI writes timestamps directly to GPU BO VAs; return synthetic ID */
+   bind->object_handle = bind->handle;
+   return 0;
+}
+
+static int
+agx_aurora_v2_bo_unbind_object(struct agx_device *dev, uint32_t object_handle)
+{
+   (void)dev;
+   (void)object_handle;
+   return 0;
+}
+
+static int
+agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
+{
+   struct agx_aurora_v2_state *st = dev->aurora_v2;
+   if (!st) {
+      errno = ENODEV;
+      return -1;
+   }
+
+   if (cmd == DRM_IOCTL_ASAHI_VM_CREATE) {
+      struct drm_asahi_vm_create *in = req;
+      struct drm_aurora_vm_create v2 = {
+         .kernel_start = in->kernel_start,
+         .kernel_end = in->kernel_end,
+      };
+      int ret = drmIoctl(dev->fd, DRM_IOCTL_AURORA_VM_CREATE, &v2);
+      if (ret)
+         return ret;
+      in->vm_id = v2.vm_id;
+      size_t pgsz = st->info.vm_page_size ?: 16384;
+      void *map = mmap(NULL, pgsz, PROT_READ, MAP_SHARED, dev->fd,
+                       (off_t)v2.status_mmap_offset);
+      if (map != MAP_FAILED) {
+         st->vm_status = map;
+         st->vm_status_size = pgsz;
+      }
+      return 0;
+   }
+
+   if (cmd == DRM_IOCTL_ASAHI_VM_DESTROY) {
+      struct drm_asahi_vm_destroy *in = req;
+      struct drm_aurora_vm_destroy v2 = { .vm_id = in->vm_id };
+      if (st->vm_status) {
+         munmap((void *)st->vm_status, st->vm_status_size);
+         st->vm_status = NULL;
+      }
+      return drmIoctl(dev->fd, DRM_IOCTL_AURORA_VM_DESTROY, &v2);
+   }
+
+   if (_IOC_TYPE(cmd) == DRM_IOCTL_BASE &&
+       _IOC_NR(cmd) == _IOC_NR(DRM_IOCTL_ASAHI_QUEUE_CREATE)) {
+      struct drm_asahi_queue_create *in = req;
+      unsigned sz = _IOC_SIZE(cmd);
+      uint32_t timeout_ms = 0;
+      if (sz >= offsetof(struct drm_asahi_queue_create, compute_timeout_ms) +
+                   sizeof(in->compute_timeout_ms))
+         timeout_ms = in->compute_timeout_ms;
+      struct drm_aurora_queue_create v2 = {
+         .vm_id = in->vm_id,
+         .priority = MIN2(in->priority, DRM_AURORA_PRIORITY_REALTIME),
+         .compute_timeout_ms = timeout_ms,
+         .usc_exec_base = in->usc_exec_base,
+         .ring_bytes = st->info.default_submit_ring_bytes,
+      };
+      int ret = drmIoctl(dev->fd, DRM_IOCTL_AURORA_QUEUE_CREATE, &v2);
+      if (ret)
+         return ret;
+
+      size_t pgsz = st->info.vm_page_size ?: 16384;
+      uint8_t *ring_map = mmap(NULL, DRM_AURORA_RING_DATA_OFFSET + v2.ring_bytes,
+                               PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
+                               (off_t)v2.ring_mmap_offset);
+      void *prog_map = mmap(NULL, pgsz, PROT_READ, MAP_SHARED, dev->fd,
+                            (off_t)v2.progress_mmap_offset);
+      if (ring_map == MAP_FAILED || prog_map == MAP_FAILED) {
+         if (ring_map != MAP_FAILED)
+            munmap(ring_map, DRM_AURORA_RING_DATA_OFFSET + v2.ring_bytes);
+         if (prog_map != MAP_FAILED)
+            munmap(prog_map, pgsz);
+         struct drm_aurora_queue_destroy qd = { .queue_id = v2.queue_id };
+         drmIoctl(dev->fd, DRM_IOCTL_AURORA_QUEUE_DESTROY, &qd);
+         errno = ENOMEM;
+         return -1;
+      }
+
+      simple_mtx_lock(&st->queues_lock);
+      struct agx_aurora_v2_queue *slot = NULL;
+      for (unsigned i = 0; i < AGX_AURORA_V2_MAX_QUEUES; i++) {
+         if (!st->queues[i].active) {
+            slot = &st->queues[i];
+            break;
+         }
+      }
+      if (!slot) {
+         simple_mtx_unlock(&st->queues_lock);
+         munmap(ring_map, DRM_AURORA_RING_DATA_OFFSET + v2.ring_bytes);
+         munmap(prog_map, pgsz);
+         struct drm_aurora_queue_destroy qd = { .queue_id = v2.queue_id };
+         drmIoctl(dev->fd, DRM_IOCTL_AURORA_QUEUE_DESTROY, &qd);
+         errno = ENOSPC;
+         return -1;
+      }
+
+      slot->active = true;
+      slot->queue_id = v2.queue_id;
+      slot->ring_bytes = v2.ring_bytes;
+      slot->prod_bytes = 0;
+      slot->next_seq = 1;
+      slot->ring_map = ring_map;
+      slot->ring_data = ring_map + DRM_AURORA_RING_DATA_OFFSET;
+      slot->progress = prog_map;
+      simple_mtx_unlock(&st->queues_lock);
+
+      in->queue_id = v2.queue_id;
+      return 0;
+   }
+
+   if (cmd == DRM_IOCTL_ASAHI_QUEUE_DESTROY) {
+      struct drm_asahi_queue_destroy *in = req;
+      size_t pgsz = st->info.vm_page_size ?: 16384;
+
+      simple_mtx_lock(&st->queues_lock);
+      struct agx_aurora_v2_queue *q =
+         agx_aurora_v2_find_queue_locked(st, in->queue_id);
+      if (q) {
+         if (q->progress)
+            munmap((void *)q->progress, pgsz);
+         if (q->ring_map)
+            munmap(q->ring_map, DRM_AURORA_RING_DATA_OFFSET + q->ring_bytes);
+         q->progress = NULL;
+         q->ring_map = NULL;
+         q->ring_data = NULL;
+         q->active = false;
+      }
+      simple_mtx_unlock(&st->queues_lock);
+
+      struct drm_aurora_queue_destroy v2 = { .queue_id = in->queue_id };
+      return drmIoctl(dev->fd, DRM_IOCTL_AURORA_QUEUE_DESTROY, &v2);
+   }
+
+   if (cmd == DRM_IOCTL_ASAHI_GET_TIME) {
+      struct drm_asahi_get_time *in = req;
+      struct drm_aurora_get_time v2 = { 0 };
+      int ret = drmIoctl(dev->fd, DRM_IOCTL_AURORA_GET_TIME, &v2);
+      if (!ret)
+         in->gpu_timestamp = v2.gpu_timestamp;
+      return ret;
+   }
+
+   if (cmd == DRM_IOCTL_ASAHI_GET_PARAMS) {
+      struct drm_asahi_get_params *gp = req;
+      if (gp->param_group == DRM_ASAHI_PARAM_GROUP_VM_STATUS &&
+          gp->size >= sizeof(struct drm_asahi_vm_status)) {
+         struct drm_asahi_vm_status *vs = (void *)(uintptr_t)gp->pointer;
+         int32_t err = 0;
+         agx_aurora_v2_vm_failed(dev, &err);
+         vs->error = err;
+         return 0;
+      }
+      if (gp->param_group == DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS &&
+          gp->size >= sizeof(struct drm_asahi_queue_limits)) {
+         struct drm_asahi_queue_limits *ql = (void *)(uintptr_t)gp->pointer;
+         ql->max_queues = st->info.max_queues;
+         ql->max_in_flight_per_queue = st->info.max_in_flight;
+         ql->flags = 0;
+         ql->pad = 0;
+         return 0;
+      }
+      if (gp->param_group == DRM_ASAHI_PARAM_GROUP_VM_STATUS_MIRROR) {
+         /* v2.0 exposes RO vm_status_page directly; mirror ioctl not needed */
+         errno = EOPNOTSUPP;
+         return -1;
+      }
+   }
+
+   return drmIoctl(dev->fd, cmd, req);
+}
+
+static int
+agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+                     struct agx_submit_virt *virt)
+{
+   (void)virt;
+   struct agx_aurora_v2_state *st = dev->aurora_v2;
+   if (!st) {
+      errno = ENODEV;
+      return -1;
+   }
+
+   simple_mtx_lock(&st->queues_lock);
+   struct agx_aurora_v2_queue *q =
+      agx_aurora_v2_find_queue_locked(st, submit->queue_id);
+   simple_mtx_unlock(&st->queues_lock);
+   if (!q) {
+      errno = ENOENT;
+      return -1;
+   }
+
+   uint32_t total_syncs = submit->in_sync_count + submit->out_sync_count;
+   struct drm_aurora_sync stack_syncs[16];
+   struct drm_aurora_sync *v2_syncs = NULL;
+   if (total_syncs) {
+      v2_syncs = total_syncs <= ARRAY_SIZE(stack_syncs)
+                    ? stack_syncs
+                    : calloc(total_syncs, sizeof(*v2_syncs));
+      if (!v2_syncs) {
+         errno = ENOMEM;
+         return -1;
+      }
+      const struct drm_asahi_sync *in_syncs =
+         (const struct drm_asahi_sync *)(uintptr_t)submit->syncs;
+      for (uint32_t i = 0; i < total_syncs; i++) {
+         v2_syncs[i].sync_type = in_syncs[i].sync_type;
+         v2_syncs[i].handle = in_syncs[i].handle;
+         v2_syncs[i].timeline_value = in_syncs[i].timeline_value;
+      }
+   }
+
+   simple_mtx_lock(&q->lock);
+
+   const uint8_t *ptr = (const uint8_t *)(uintptr_t)submit->cmdbuf;
+   const uint8_t *end = ptr + submit->cmdbuf_size;
+   uint32_t saved_prod = q->prod_bytes;
+   int ret = 0;
+
+   while (ptr + sizeof(struct drm_asahi_cmd_header) <= end) {
+      struct drm_asahi_cmd_header hdr;
+      memcpy(&hdr, ptr, sizeof(hdr));
+      ptr += sizeof(hdr);
+
+      if (ptr + hdr.size > end) {
+         errno = EINVAL;
+         ret = -1;
+         break;
+      }
+
+      if (hdr.cmd_type == DRM_ASAHI_CMD_RENDER) {
+         struct drm_asahi_cmd_render r;
+         memset(&r, 0, sizeof(r));
+         memcpy(&r, ptr, MIN2((size_t)hdr.size, sizeof(r)));
+
+         struct {
+            struct drm_aurora_pkt_hdr hdr;
+            struct drm_aurora_pkt_render body;
+         } pkt;
+         memset(&pkt, 0, sizeof(pkt));
+         pkt.hdr.type = DRM_AURORA_PKT_RENDER;
+         pkt.hdr.size_bytes = sizeof(pkt);
+
+         pkt.body.seq = q->next_seq++;
+         pkt.body.vdm_ctrl_stream_base = r.vdm_ctrl_stream_base;
+         pkt.body.isp_scissor_base = r.isp_scissor_base;
+         pkt.body.isp_dbias_base = r.isp_dbias_base;
+         pkt.body.isp_oclqry_base = r.isp_oclqry_base;
+         pkt.body.depth_base = r.depth.base;
+         pkt.body.depth_comp_base = r.depth.comp_base;
+         pkt.body.stencil_base = r.stencil.base;
+         pkt.body.stencil_comp_base = r.stencil.comp_base;
+         pkt.body.zls_ctrl = r.zls_ctrl;
+         pkt.body.ppp_ctrl = r.ppp_ctrl;
+         pkt.body.ppp_multisamplectl = r.ppp_multisamplectl;
+         pkt.body.width_px = r.width_px;
+         pkt.body.height_px = r.height_px;
+         pkt.body.layers = r.layers;
+         pkt.body.samples = r.samples;
+         pkt.body.sample_size_bytes = r.sample_size_B;
+         pkt.body.utile_width_px = r.utile_width_px;
+         pkt.body.utile_height_px = r.utile_height_px;
+         pkt.body.isp_merge_upper_x = (uint16_t)r.isp_merge_upper_x;
+         pkt.body.isp_merge_upper_y = (uint16_t)r.isp_merge_upper_y;
+         pkt.body.isp_zls_pixels = r.isp_zls_pixels;
+         pkt.body.depth_stride_bytes = r.depth.stride;
+         pkt.body.depth_comp_stride_bytes = r.depth.comp_stride;
+         pkt.body.stencil_stride_bytes = r.stencil.stride;
+         pkt.body.stencil_comp_stride_bytes = r.stencil.comp_stride;
+         pkt.body.depth_clear_value = r.isp_bgobjdepth;
+         pkt.body.stencil_clear_value = (uint8_t)(r.isp_bgobjvals & 0xffU);
+         pkt.body.bg.usc_offset = r.bg.usc;
+         pkt.body.bg.rsrc_spec =
+            ((uint64_t)r.bg_rsrc_spec_hi << 32) | r.bg.rsrc_spec;
+         pkt.body.eot.usc_offset = r.eot.usc;
+         pkt.body.eot.rsrc_spec =
+            ((uint64_t)r.bg_eot_rsrc_spec_hi << 32) | r.eot.rsrc_spec;
+         pkt.body.partial_bg.usc_offset = r.partial_bg.usc;
+         pkt.body.partial_bg.rsrc_spec =
+            ((uint64_t)r.bg_partial_rsrc_spec_hi << 32) |
+            r.partial_bg.rsrc_spec;
+         pkt.body.partial_eot.usc_offset = r.partial_eot.usc;
+         pkt.body.partial_eot.rsrc_spec =
+            ((uint64_t)r.bg_eot_partial_rsrc_spec_hi << 32) |
+            r.partial_eot.rsrc_spec;
+         if (hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE)
+            pkt.body.frag_prior_render = pkt.body.seq - 1;
+         if (hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE)
+            pkt.body.frag_prior_compute = pkt.body.seq - 1;
+
+         if (!agx_aurora_v2_ring_has_space(q, sizeof(pkt))) {
+            errno = ENOSPC;
+            ret = -1;
+            break;
+         }
+         agx_aurora_v2_ring_write(q, &pkt, sizeof(pkt));
+      } else if (hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE) {
+         struct drm_asahi_cmd_compute c;
+         memset(&c, 0, sizeof(c));
+         memcpy(&c, ptr, MIN2((size_t)hdr.size, sizeof(c)));
+
+         struct {
+            struct drm_aurora_pkt_hdr hdr;
+            struct drm_aurora_pkt_compute body;
+         } pkt;
+         memset(&pkt, 0, sizeof(pkt));
+         pkt.hdr.type = DRM_AURORA_PKT_COMPUTE;
+         pkt.hdr.size_bytes = sizeof(pkt);
+
+         pkt.body.seq = q->next_seq++;
+         pkt.body.cdm_ctrl_stream_base = c.cdm_ctrl_stream_base;
+         pkt.body.cdm_ctrl_stream_end = c.cdm_ctrl_stream_end;
+         pkt.body.sampler_heap = c.sampler_heap;
+         pkt.body.sampler_count = c.sampler_count;
+         if (hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE)
+            pkt.body.prior_render = pkt.body.seq - 1;
+         if (hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE)
+            pkt.body.prior_compute = pkt.body.seq - 1;
+
+         if (!agx_aurora_v2_ring_has_space(q, sizeof(pkt))) {
+            errno = ENOSPC;
+            ret = -1;
+            break;
+         }
+         agx_aurora_v2_ring_write(q, &pkt, sizeof(pkt));
+      }
+
+      ptr += hdr.size;
+   }
+
+   if (!ret) {
+      __atomic_thread_fence(__ATOMIC_RELEASE);
+      struct drm_aurora_kick kick = {
+         .queue_id = q->queue_id,
+         .prod_bytes = q->prod_bytes,
+         .in_sync_count = submit->in_sync_count,
+         .out_sync_count = submit->out_sync_count,
+         .syncs_ptr = (uintptr_t)v2_syncs,
+      };
+      ret = drmIoctl(dev->fd, DRM_IOCTL_AURORA_KICK, &kick);
+      if (ret)
+         q->prod_bytes = saved_prod;
+   } else {
+      q->prod_bytes = saved_prod;
+   }
+
+   simple_mtx_unlock(&q->lock);
+
+   if (v2_syncs && v2_syncs != stack_syncs)
+      free(v2_syncs);
+   return ret;
+}
+
+const agx_device_ops_t agx_aurora_v2_ops = {
+   .bo_alloc = agx_aurora_v2_bo_alloc,
+   .bo_bind = agx_aurora_v2_bo_bind,
+   .bo_mmap = agx_aurora_v2_bo_mmap,
+   .bo_mmap_independent = true,
+   .get_params = agx_aurora_v2_get_params,
+   .submit = agx_aurora_v2_submit,
+   .bo_bind_object = agx_aurora_v2_bo_bind_object,
+   .bo_unbind_object = agx_aurora_v2_bo_unbind_object,
+   .simple_ioctl = agx_aurora_v2_simple_ioctl,
+   .bo_munmap = agx_drm_bo_munmap,
+   .bo_free = agx_drm_bo_close,
+   .bo_madvise = agx_aurora_v2_bo_madvise,
+};
