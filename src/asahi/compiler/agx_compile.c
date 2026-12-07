@@ -20497,6 +20497,7 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
                             preserve_agx3_branches, g17p || m5);
    } else {
       NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_undef);
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dce);
 #ifndef NDEBUG
@@ -20526,8 +20527,11 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_all, NULL);
    nir->info.io_lowered = true;
 
-   if (!post_lower) {
-      /* Move before lowering */
+   /* Move before lowering. Keep this in post_lower as well because
+    * hk_lower_nir() introduces explicit buffer/descriptor loads that
+    * agx_optimize_nir()'s late move pass intentionally excludes
+    * (~nir_move_load_ssbo). */
+   {
       nir_move_options move_all = nir_move_const_undef | nir_move_load_ubo |
                                   nir_move_load_input | nir_move_load_frag_coord |
                                   nir_move_comparisons | nir_move_copies |
