@@ -8687,8 +8687,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    } else if (agx_chip_g17_m5(dev->dev.chip) ||
               cmat_enc == AGX_ISA_ENCODING_AGX3B ||
               cmat_enc == AGX_ISA_ENCODING_AGX3D) {
-      /* AGX3D lowers as AGX3C (the iGeMM16x16x16 transcode path re-encodes
-       * it); only the INT8/UINT8 forms are listed on G18G. */
+      /* AGX3D lowers as AGX3C and re-encodes: the 8x8 float matmads (f32
+       * accumulators) and iGeMM16x16x16 are listed on G18G, the 16x16
+       * float GEMM forms are not. */
       NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat,
                cmat_enc == AGX_ISA_ENCODING_AGX3B ||
                cmat_enc == AGX_ISA_ENCODING_AGX3C, false);

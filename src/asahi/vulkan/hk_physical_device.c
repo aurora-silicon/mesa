@@ -2427,11 +2427,10 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    /* The implemented cooperative-matrix paths are selected by ISA, without
     * a process-wide feature opt-in. */
    const bool m5_cmat = agx_chip_g17_m5(pdev->dev.chip);
-   /* Integer-only cooperative matrices use the kernel's matrix submit ABI. */
+   /* The 8x8 float matmads need no kernel feature; the 16x16 GEMM forms,
+    * integer ones included, use the kernel's matrix submit ABI. */
    supported_extensions.KHR_cooperative_matrix =
-      agx_chip_float_cooperative_matrix_supported(pdev->dev.chip) ||
-      (agx_chip_cooperative_matrix_supported(pdev->dev.chip) &&
-       (pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX));
+      agx_chip_float_matmad8_supported(pdev->dev.chip);
 
    /* bf16 inputs widen to f32: exact because every bf16 value is representable
     * in f32, so the accumulated f32 product matches bit for bit. bf16
@@ -2931,12 +2930,12 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
    VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixPropertiesKHR, out, pProperties,
                           pPropertyCount);
    if (pdev->vk.supported_features.cooperativeMatrix) {
-      /* On AGX3D only the INT8/UINT8 iGeMM16x16x16 configurations compile:
-       * every float form (this first FP32 entry included) has no grounded
-       * G18G encoding and the shader refuses at re-encode, so none may be
-       * listed here until a native witness grounds it. */
+      /* On AGX3D the 8x8 float matmads are witnessed (this first FP32 entry
+       * included) and the INT8/UINT8 iGeMM16x16x16 configurations compile;
+       * the 16x16 float GEMM forms have no grounded G18G encoding and the
+       * shader refuses at re-encode, so they are capped at 8 below. */
       const bool float_cmat =
-         agx_chip_float_cooperative_matrix_supported(pdev->dev.chip);
+         agx_chip_float_matmad8_supported(pdev->dev.chip);
       /* The order of this list is implementation-defined. List the 8x8x8
        * FP32 x FP32 configuration first: CTS
        * cooperative_matrix.op_constant_null steps through the device's
@@ -3022,7 +3021,9 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
             }
          }
       }
-      for (unsigned size = float_cmat ? max_size : 0; size >= 8; size /= 2) {
+      const unsigned float_max_size =
+         agx_chip_float_cooperative_matrix_supported(pdev->dev.chip) ? max_size : 8;
+      for (unsigned size = float_cmat ? float_max_size : 0; size >= 8; size /= 2) {
          const VkComponentTypeKHR types[] = {VK_COMPONENT_TYPE_FLOAT16_KHR,
             VK_COMPONENT_TYPE_BFLOAT16_KHR};
          for (unsigned i = 0; i < ARRAY_SIZE(types); ++i) {
