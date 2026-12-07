@@ -81,7 +81,7 @@ ring_tree(nir_builder *b, nir_def *idx, nir_def *const ring[16], unsigned lo,
  * negation out of that tree, so the add only becomes a subtract if a fold
  * runs after it. */
 nir_shader *
-build_arc_loop(bool negated)
+build_arc_loop(bool negated, bool conditional = false)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options, "arc");
@@ -92,6 +92,7 @@ build_arc_loop(bool negated)
    nir_def *src = agx_test_load_preamble(&b, 1, 64, 0);
    nir_def *dst = agx_test_load_preamble(&b, 1, 64, 4);
    nir_def *thr = agx_test_load_preamble(&b, 1, 32, 8);
+   nir_def *flip = nir_ine_imm(&b, agx_test_load_preamble(&b, 1, 32, 12), 0);
    nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
 
    nir_def *ring[16];
@@ -112,6 +113,8 @@ build_arc_loop(bool negated)
       nir_break_if(&b, nir_uge_imm(&b, i, 24));
       nir_def *v = ring_tree(&b, nir_iand_imm(&b, i, 15), ring, 0, 15, negated);
       nir_def *d = negated ? nir_iadd(&b, centre, v) : nir_isub(&b, centre, v);
+      if (conditional)
+         d = nir_bcsel(&b, flip, nir_ineg(&b, d), d);
       nir_store_var(&b, best, nir_imax(&b, nir_load_var(&b, best), d), 1);
 
       nir_def *hit = nir_ilt(&b, thr, d);
@@ -165,13 +168,13 @@ count_alu_in_loops(nir_shader *s, nir_op op)
 struct result {
    bool ok;
    unsigned instrs;
-   unsigned ubfe, ushr, ineg, isub;
+   unsigned ubfe, ushr, ineg, isub, bcsel;
 };
 
 result
-compile_arc_loop(const target &t, bool negated)
+compile_arc_loop(const target &t, bool negated, bool conditional = false)
 {
-   nir_shader *nir = build_arc_loop(negated);
+   nir_shader *nir = build_arc_loop(negated, conditional);
    agx_preprocess_nir(nir);
 
    agx_shader_key key = {};
@@ -189,6 +192,7 @@ compile_arc_loop(const target &t, bool negated)
    r.ushr = count_alu_in_loops(nir, nir_op_ushr);
    r.ineg = count_alu_in_loops(nir, nir_op_ineg);
    r.isub = count_alu_in_loops(nir, nir_op_isub);
+   r.bcsel = count_alu_in_loops(nir, nir_op_bcsel);
    free(part.binary);
    ralloc_free(nir);
    return r;
@@ -308,5 +312,21 @@ TEST(AGX3ByteLutExtract, OneExtractAndOneSubtractPerByte)
          EXPECT_EQ(r.ineg, 0u) << t.name << " negated " << negated;
          EXPECT_GE(r.isub, 1u) << t.name << " negated " << negated;
       }
+   }
+}
+
+TEST(AGX3ByteLutExtract, InvariantPolarityAudit)
+{
+   for (const target &t : targets) {
+      const result plain = compile_arc_loop(t, false);
+      const result conditional = compile_arc_loop(t, false, true);
+      ASSERT_TRUE(plain.ok && conditional.ok) << t.name;
+      printf("%s: plain %u instructions / %u extracts / %u negates / "
+             "%u subtracts / %u selects\n",
+             t.name, plain.instrs, plain.ubfe, plain.ineg, plain.isub, plain.bcsel);
+      printf("%s: conditional %u instructions / %u extracts / %u negates / "
+             "%u subtracts / %u selects\n",
+             t.name, conditional.instrs, conditional.ubfe, conditional.ineg,
+             conditional.isub, conditional.bcsel);
    }
 }
