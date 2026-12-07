@@ -330,6 +330,12 @@ agx_aurora_v2_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       if (src->flags & DRM_ASAHI_BIND_UNBIND) {
          dst->op = DRM_AURORA_VM_BIND_OP_UNMAP;
          dst->handle = 0;
+      } else if (src->flags & DRM_ASAHI_BIND_SPARSE_TILE) {
+         dst->op = (src->flags & DRM_ASAHI_BIND_WRITE)
+                      ? DRM_AURORA_VM_BIND_OP_MAP_SCRATCH
+                      : DRM_AURORA_VM_BIND_OP_MAP_ZERO;
+         dst->handle = 0;
+         dst->bo_offset = 0;
       } else if (src->flags & DRM_ASAHI_BIND_SINGLE_PAGE) {
          dst->op = DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE;
       } else {
@@ -672,6 +678,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    const uint8_t *ptr = (const uint8_t *)(uintptr_t)submit->cmdbuf;
    const uint8_t *end = ptr + submit->cmdbuf_size;
    uint32_t saved_prod = q->prod_bytes;
+   uint32_t pkts_written = 0;
    int ret = 0;
 
    while (ptr + sizeof(struct drm_asahi_cmd_header) <= end) {
@@ -783,6 +790,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             break;
          }
          agx_aurora_v2_ring_write(q, &pkt, sizeof(pkt));
+         pkts_written++;
       } else if (hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE) {
          struct drm_asahi_cmd_compute c;
          memset(&c, 0, sizeof(c));
@@ -820,6 +828,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             break;
          }
          agx_aurora_v2_ring_write(q, &pkt, sizeof(pkt));
+         pkts_written++;
       }
 
       ptr += hdr.size;
@@ -828,18 +837,18 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    if (!ret) {
       __atomic_thread_fence(__ATOMIC_RELEASE);
       bool first_kick = true;
+      uint32_t pkts_left = pkts_written;
       for (;;) {
          uint32_t cons = q->progress
                             ? __atomic_load_n(&q->progress->ring_cons,
                                               __ATOMIC_ACQUIRE)
                             : q->prod_bytes;
-         uint32_t remaining = q->prod_bytes - cons;
-         /* Pass in_syncs on first kick; out_syncs on final draining kick. */
+         bool final_kick = (pkts_left <= 32);
          struct drm_aurora_kick kick = {
             .queue_id = q->queue_id,
             .prod_bytes = q->prod_bytes,
             .in_sync_count = first_kick ? submit->in_sync_count : 0,
-            .out_sync_count = submit->out_sync_count,
+            .out_sync_count = final_kick ? submit->out_sync_count : 0,
             .syncs_ptr = (uintptr_t)(first_kick
                                         ? v2_syncs
                                         : (v2_syncs + submit->in_sync_count)),
@@ -851,7 +860,11 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             break;
          }
          first_kick = false;
-         if (!q->progress || remaining == 0)
+         if (pkts_left > 32)
+            pkts_left -= 32;
+         else
+            pkts_left = 0;
+         if (final_kick || !q->progress)
             break;
          uint32_t cons_after =
             __atomic_load_n(&q->progress->ring_cons, __ATOMIC_ACQUIRE);
