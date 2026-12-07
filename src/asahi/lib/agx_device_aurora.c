@@ -243,8 +243,14 @@ agx_aurora_v2_bo_alloc(struct agx_device *dev, size_t size, size_t align,
 
    static int gpu_cached_env = -1;
    if (gpu_cached_env < 0) {
-      const char *e = getenv("AURORA_GPU_CACHED");
-      gpu_cached_env = (e && e[0] == '1') ? 1 : 0;
+      const char *u = getenv("AURORA_GPU_UNCACHED");
+      const char *c = getenv("AURORA_GPU_CACHED");
+      if (u && u[0] == '1')
+         gpu_cached_env = 0;
+      else if (c && c[0] == '0')
+         gpu_cached_env = 0;
+      else
+         gpu_cached_env = 1;
    }
 
    struct drm_aurora_gem_create gc = {
@@ -349,8 +355,14 @@ agx_aurora_v2_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       if (dst->op != DRM_AURORA_VM_BIND_OP_UNMAP) {
          static int bind_cached_env = -1;
          if (bind_cached_env < 0) {
-            const char *e = getenv("AURORA_GPU_CACHED");
-            bind_cached_env = (e && e[0] == '1') ? 1 : 0;
+            const char *u = getenv("AURORA_GPU_UNCACHED");
+            const char *c = getenv("AURORA_GPU_CACHED");
+            if (u && u[0] == '1')
+               bind_cached_env = 0;
+            else if (c && c[0] == '0')
+               bind_cached_env = 0;
+            else
+               bind_cached_env = 1;
          }
          if (bind_cached_env)
             dst->prot |= DRM_AURORA_VM_PROT_CACHED;
