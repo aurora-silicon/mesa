@@ -4361,6 +4361,12 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          return NULL;
    }
 
+   if ((*ptr) != NULL && compute && ptr == &cmd->current_cs.post_gfx &&
+       (*ptr)->sync.heap_reset_only && !cmd->sync.heap_reset_recording &&
+       !cmd->sync.pin_cs) {
+      hk_sync_promote_heap_reset(cmd, *ptr);
+   }
+
    if ((*ptr) == NULL) {
       /* Close any earlier post-graphics stream before creating a new render
        * stream (for example, a resumed pass that recorded a marker before its

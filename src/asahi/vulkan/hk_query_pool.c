@@ -351,6 +351,18 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->imm_writes_need_flush = false;
    cs->imm_writes_ordered = false;
 
+   if (cs->sync.heap_reset_only) {
+      bool heap_only = !need_flush;
+      util_dynarray_foreach(&writes, struct libagx_imm_write, w) {
+         if (w->kind != LIBAGX_IMM_WRITE_HEAP_RESET) {
+            heap_only = false;
+            break;
+         }
+      }
+      if (!heap_only)
+         hk_sync_promote_heap_reset(cmd, cs);
+   }
+
    if (need_flush)
       hk_cdm_cache_flush(dev, cs);
 
@@ -473,10 +485,16 @@ void
 hk_queue_reset_heap(struct hk_cmd_buffer *cmd, uint64_t heap_addr)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool fresh_ring_reset =
+      !cmd->current_cs.post_gfx && cmd->sync.pass_heap_slot != 0;
+   cmd->sync.heap_reset_recording = fresh_ring_reset;
    struct hk_cs *cs =
       hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.post_gfx, true);
+   cmd->sync.heap_reset_recording = false;
    if (!cs)
       return;
+   if (!fresh_ring_reset && cs->sync.heap_reset_only)
+      hk_sync_promote_heap_reset(cmd, cs);
 
    /* Each slot reports into its own word, so the driver knows which slot
     * overflowed (hk_device_grow_geometry_heap()). */
