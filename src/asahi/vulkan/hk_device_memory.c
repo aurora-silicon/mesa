@@ -600,6 +600,11 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)
          flags |= AGX_BO_ZERO_ON_REUSE;
 
+      /* App VkDeviceMemory allocations are tracked in heap->used; exclude them
+       * from dev->live_bo_size_counter so that counter isolates driver-internal
+       * BOs without double-counting or self-import subtraction races. */
+      flags |= AGX_BO_UNCOUNTED;
+
       /* Capture/replay memory is never cached (agx_bo_create_at()). */
       const bool capture_replay =
          mem->vk.alloc_flags &

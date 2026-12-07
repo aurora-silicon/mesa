@@ -2345,6 +2345,15 @@ hk_heap_usage_put(struct hk_heap_usage *usage)
 }
 
 static uint64_t
+hk_memory_heap_allocated(const struct hk_memory_heap *heap)
+{
+   uint64_t allocated = p_atomic_read(heap->used);
+   uint64_t internal =
+      heap->internal ? p_atomic_read(&heap->internal->value) : 0;
+   return allocated + internal;
+}
+
+static uint64_t
 hk_get_sysmem_heap_available(struct hk_physical_device *pdev)
 {
    assert(pdev->sysmem);
@@ -2352,8 +2361,8 @@ hk_get_sysmem_heap_available(struct hk_physical_device *pdev)
    uint64_t total_used = 0;
    for (unsigned i = 0; i < pdev->mem_heap_count; i++) {
       const struct hk_memory_heap *heap = &pdev->mem_heaps[i];
-      uint64_t used = p_atomic_read(heap->used) +
-                         p_atomic_read(&heap->cached->value);
+      uint64_t used = hk_memory_heap_allocated(heap) +
+                      p_atomic_read(&heap->cached->value);
       total_used += used;
    }
 
@@ -2621,6 +2630,7 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       .size = sysmem_size_B,
       .allocation_limit = allocation_limit,
       .used = &pdev->heap_usage->used[sysmem_heap_idx],
+      .internal = &pdev->heap_usage->internal[sysmem_heap_idx],
       .cached = &pdev->heap_usage->cached[sysmem_heap_idx],
       .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
    };
@@ -2836,7 +2846,7 @@ hk_GetPhysicalDeviceMemoryProperties2(
 
          for (unsigned i = 0; i < pdev->mem_heap_count; i++) {
             const struct hk_memory_heap *heap = &pdev->mem_heaps[i];
-            uint64_t allocated = p_atomic_read(heap->used);
+            uint64_t allocated = hk_memory_heap_allocated(heap);
             uint64_t cached = p_atomic_read(&heap->cached->value);
             uint64_t used = allocated + cached;
 
@@ -2847,11 +2857,10 @@ hk_GetPhysicalDeviceMemoryProperties2(
              *    for each memory heap. A heap’s usage is an estimate of how
              *    much memory the process is currently using in that heap."
              *
-             * Idle BOs in the BO cache are reclaimable, and an allocation
-             * that reuses one must still raise the reported usage, so they
-             * only lower the budget below.
-             *
-             * TODO: Include internal allocations?
+             * Include live driver-internal BOs (command pools, slabs, shader
+             * code heaps, geometry heaps, descriptor tables) alongside
+             * VkDeviceMemory allocations. Idle BOs in the BO cache remain
+             * reclaimable and only lower the budget below.
              */
             p->heapUsage[i] = allocated;
 

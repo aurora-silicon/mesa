@@ -43,6 +43,7 @@ struct hk_heap_usage {
    dev_t render_dev;
    unsigned refcount;
    uint64_t used[3];
+   p_atomic_uint64_t internal[3];
    p_atomic_uint64_t cached[3];
 };
 
@@ -50,6 +51,7 @@ struct hk_memory_heap {
    uint64_t size, allocation_limit;
    /* Point into the physical device's hk_heap_usage. */
    uint64_t *used;
+   p_atomic_uint64_t *internal;
    p_atomic_uint64_t *cached;
    VkMemoryHeapFlags flags;
 };
