@@ -761,18 +761,22 @@ libagx_agx3_as_relink(global uint64_t *dst, global uint64_t *src,
 /* kind: 0 compacted/structure size, 1 serialization size, 2 pointer count. */
 KERNEL(1)
 libagx_agx3_as_property(global uint64_t *image, global uint64_t *report,
-                        uint32_t kind)
+                        global uint32_t *available, uint32_t kind)
 {
    uint32_t handles = agx3_as_instance_slots(image);
    if (kind == 2) {
       *report = handles;
-      return;
+   } else {
+      uint64_t bytes = agx3_as_bytes(image);
+      struct libagx_m5_as_metadata metadata = agx3_as_metadata(image, bytes);
+      uint64_t image_and_metadata_bytes = bytes + LIBAGX_M5_AS_METADATA_BYTES;
+      *report = kind == 1
+         ? agx3_as_serial_bytes(handles, image_and_metadata_bytes, metadata)
+         : agx3_as_storage_bytes(image_and_metadata_bytes, metadata);
    }
-
-   uint64_t bytes = agx3_as_bytes(image);
-   struct libagx_m5_as_metadata metadata = agx3_as_metadata(image, bytes);
-   uint64_t image_and_metadata_bytes = bytes + LIBAGX_M5_AS_METADATA_BYTES;
-   *report = kind == 1
-      ? agx3_as_serial_bytes(handles, image_and_metadata_bytes, metadata)
-      : agx3_as_storage_bytes(image_and_metadata_bytes, metadata);
+   if (available) {
+      atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acq_rel,
+                             memory_scope_device);
+      atomic_store((volatile global atomic_uint *)available, 1);
+   }
 }

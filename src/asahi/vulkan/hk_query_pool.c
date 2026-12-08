@@ -268,9 +268,16 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
             queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR ? 1 :
             queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR ? 2 : 3);
       } else {
-         libagx_agx3_as_property(cmd, agx_1d(1), AGX_BARRIER_ALL,
+         const enum agx_barrier barrier =
+            (i + 1 < accelerationStructureCount) ? AGX_BARRIER_OVERLAP
+                                                 : AGX_BARRIER_ALL;
+         libagx_agx3_as_property(cmd, agx_1d(1), barrier,
             ALIGN_POT(vk_acceleration_structure_get_va(as), UINT64_C(1024)),
-            hk_query_report_addr(dev, pool, firstQuery + i), kind);
+            hk_query_report_addr(dev, pool, firstQuery + i),
+            hk_query_available_addr(pool, firstQuery + i), kind);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+         continue;
       }
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
@@ -2695,7 +2702,16 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
    const unsigned variant = libagx_query_layout_variant(
       info.reports_per_query, info.availability != 0, info.oq_index != 0,
       info.availability_shift);
-   libagx_copy_query_struct(cmd, agx_1d(queryCount), AGX_BARRIER_ALL, info,
+   enum agx_barrier copy_barrier = AGX_BARRIER_ALL;
+   if (agx_chip_g17_m5(dev->dev.chip)) {
+      struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true);
+      if (!cs)
+         return;
+      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_cache_flush(dev, cs);
+      copy_barrier = AGX_BARRIER_NONE;
+   }
+   libagx_copy_query_struct(cmd, agx_1d(queryCount), copy_barrier, info,
                             variant);
    hk_note_query_access(cmd, pool, firstQuery, queryCount);
 }
