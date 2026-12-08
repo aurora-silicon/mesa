@@ -6603,10 +6603,12 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
          }
       }
 
-      /* On M5, narrowing two-immediate FFMA (agx3_falu_fma_two_imm_narrow_m5)
+      /* On M5, two-immediate FFMA (agx3_falu_fma_two_imm_m5 / _narrow_m5)
        * encodes src.abs directly via f30 once any negation has folded into the
        * multiplier immediate above. */
-      if (m5 && I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_16 &&
+      if (m5 && I->nr_dests == 1 &&
+          (I->dest[0].size == AGX_SIZE_32 ||
+           I->dest[0].size == AGX_SIZE_16) &&
           agx_channels(I->dest[0]) == 1 &&
           I->src[2].type == AGX_INDEX_IMMEDIATE &&
           (I->src[0].type == AGX_INDEX_IMMEDIATE) !=
@@ -6618,7 +6620,8 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
              I->src[2].value <= 0xff && !I->src[2].memory &&
              !I->src[2].abs && !I->src[2].neg &&
              reg.size == AGX_SIZE_32 && !reg.memory && !reg.neg &&
-             agx_channels(reg) == 1)
+             agx_channels(reg) == 1 &&
+             (!I->saturate || I->dest[0].size == AGX_SIZE_16))
             continue;
       }
 
