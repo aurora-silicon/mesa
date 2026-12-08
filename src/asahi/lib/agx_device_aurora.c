@@ -500,6 +500,8 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
       void *map = mmap(NULL, pgsz, PROT_READ, MAP_SHARED, dev->fd,
                        (off_t)v2.status_mmap_offset);
       if (map != MAP_FAILED) {
+         if (st->vm_status)
+            munmap((void *)st->vm_status, st->vm_status_size);
          st->vm_status = map;
          st->vm_status_size = pgsz;
       }
@@ -592,6 +594,7 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
       struct agx_aurora_v2_queue *q =
          agx_aurora_v2_find_queue_locked(st, in->queue_id);
       if (q) {
+         simple_mtx_lock(&q->lock);
          if (q->progress)
             munmap((void *)q->progress, pgsz);
          if (q->ring_map)
@@ -600,6 +603,7 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
          q->ring_map = NULL;
          q->ring_data = NULL;
          q->active = false;
+         simple_mtx_unlock(&q->lock);
       }
       simple_mtx_unlock(&st->queues_lock);
 
@@ -690,6 +694,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    const uint8_t *ptr = (const uint8_t *)(uintptr_t)submit->cmdbuf;
    const uint8_t *end = ptr + submit->cmdbuf_size;
    uint32_t saved_prod = q->prod_bytes;
+   uint64_t saved_seq = q->next_seq;
    uint32_t pkts_written = 0;
    int ret = 0;
 
@@ -869,8 +874,10 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          };
          ret = drmIoctl(dev->fd, DRM_IOCTL_AURORA_KICK, &kick);
          if (ret) {
-            if (first_kick)
+            if (first_kick) {
                q->prod_bytes = saved_prod;
+               q->next_seq = saved_seq;
+            }
             break;
          }
          first_kick = false;
@@ -887,6 +894,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       }
    } else {
       q->prod_bytes = saved_prod;
+      q->next_seq = saved_seq;
    }
 
    simple_mtx_unlock(&q->lock);
