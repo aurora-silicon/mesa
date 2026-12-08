@@ -444,7 +444,8 @@ static void
 agx_batch_clear_timestamps(struct agx_device *dev, struct agx_batch *batch)
 {
    util_dynarray_foreach(&batch->timestamps, struct agx_batch_timestamp, it) {
-      agx_bo_unreference(dev, it->bo);
+      if (it->bo)
+         agx_bo_unreference(dev, it->bo);
    }
    util_dynarray_clear(&batch->timestamps);
 }
@@ -662,9 +663,9 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
    assert(ctx->batch != batch);
 
    uint64_t begin_ts = ~0, end_ts = 0;
+   bool missing_end_ts = false;
    if (batch->timestamps.size) {
       struct agx_timestamps *ts = agx_batch_timestamps(batch);
-      bool missing_end_ts = false;
 
       if (batch->cdm.bo && !batch->compute_dropped) {
          if (ts && batch->has_cdm_end_ts) {
@@ -683,12 +684,9 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
             missing_end_ts = true;
          }
       }
-
-      if (missing_end_ts)
-         end_ts = MAX2(end_ts, agx_get_gpu_timestamp(dev));
    }
 
-   agx_finish_batch_queries(batch, begin_ts, end_ts);
+   agx_finish_batch_queries(batch, begin_ts, end_ts, missing_end_ts);
 
    /* Diagnostic CPU observation after retirement distinguishes an empty
     * multisample store from a later texture-fetch or resolve problem. */
@@ -1696,6 +1694,7 @@ agx_publish_batch_query_state(struct agx_context *ctx, struct agx_batch *batch,
 
    simple_mtx_lock(&ctx->query_lock);
    ctx->batches.query_state[idx].generation = ctx->batches.generation[idx];
+   ctx->batches.query_state[idx].fallback_end_ts = 0;
    if (!quarantined)
       ctx->batches.query_state[idx].syncobj = batch->syncobj;
    ctx->batches.query_state[idx].submitted = true;
@@ -1708,6 +1707,7 @@ agx_publish_batch_query_state(struct agx_context *ctx, struct agx_batch *batch,
       ctx->batches.query_state[idx].has_cdm && batch->has_cdm_end_ts;
    ctx->batches.query_state[idx].has_vdm_end_ts =
       ctx->batches.query_state[idx].has_vdm && batch->has_vdm_end_ts;
+   ctx->batches.query_state[idx].has_fallback_end_ts = false;
    simple_mtx_unlock(&ctx->query_lock);
 }
 

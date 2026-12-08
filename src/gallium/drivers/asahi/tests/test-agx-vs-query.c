@@ -1898,6 +1898,23 @@ check_query_free_oq_no_heap(struct pipe_context *pctx)
    return true;
 }
 
+static int (*saved_simple_ioctl_for_ts)(struct agx_device *, unsigned int,
+                                        void *);
+static uint64_t fake_gpu_clock_next;
+static uint64_t fake_gpu_clock_step;
+
+static int
+fake_get_time_ioctl(struct agx_device *dev, unsigned int request, void *arg)
+{
+   if (request == DRM_IOCTL_ASAHI_GET_TIME) {
+      struct drm_asahi_get_time *gt = arg;
+      gt->gpu_timestamp = fake_gpu_clock_next;
+      fake_gpu_clock_next += fake_gpu_clock_step;
+      return 0;
+   }
+   return saved_simple_ioctl_for_ts(dev, request, arg);
+}
+
 static bool
 check_query_timestamp_after_flush(struct pipe_context *pctx)
 {
@@ -2000,8 +2017,9 @@ check_query_timestamp_after_flush(struct pipe_context *pctx)
 
    /* 4. First-ever GL_TIMESTAMP issued after a batch was already flushed
     * without hardware timestamps still waits for completion, ignores any
-    * unwritten timestamp slot contents, and falls back to the completion-time
-    * GPU clock (0 under the no-op shim where GET_TIME is unhandled). */
+    * unwritten timestamp slot contents, and latches a single fallback GPU
+    * completion timestamp shared across repeated flushed TC reads and
+    * subsequent driver-thread retirement / QBO reads. */
    ctx->uses_timestamp_queries = false;
    draw(pctx);
    batch = ctx->batch;
@@ -2018,14 +2036,48 @@ check_query_timestamp_after_flush(struct pipe_context *pctx)
    CHECK(pctx->end_query(pctx, pq));
    CHECK(ctx->uses_timestamp_queries);
    CHECK(q->writer_generation[slot] == gen);
-   *(uint64_t *)q->ptr.cpu = 1;
+   *(uint64_t *)q->ptr.cpu = 100;
+
+   saved_simple_ioctl_for_ts = dev->ops.simple_ioctl;
+   dev->ops.simple_ioctl = fake_get_time_ioctl;
+   fake_gpu_clock_next = 200;
+   fake_gpu_clock_step = 100;
+
+   ctx->tc = &fake_tc;
+   q->base.flushed = true;
    CHECK(!pctx->get_query_result(pctx, pq, false, &res));
 
    busy = false;
-   CHECK(pctx->get_query_result(pctx, pq, false, &res));
+   union pipe_query_result res1 = {0}, res2 = {0}, res3 = {0};
+   CHECK(pctx->get_query_result(pctx, pq, false, &res1));
+   CHECK(pctx->get_query_result(pctx, pq, false, &res2));
+   CHECK(res1.u64 == agx_gpu_timestamp_to_ns(dev, 200));
+   CHECK(res2.u64 == res1.u64);
+
+   /* Retirement must fold the exact same latched timestamp (200), not sample
+    * the advancing GPU clock (300/400), so post-retirement and QBO reads agree
+    * with the earlier flushed TC reads. */
+   ctx->tc = saved_tc;
+   q->base.flushed = false;
+   while (agx_cleanup_batches(ctx) >= 0)
+      ;
    CHECK(ctx->batches.generation[slot] != gen);
-   CHECK(res.u64 != agx_gpu_timestamp_to_ns(dev, 0xfeedfaceULL));
-   CHECK(res.u64 >= agx_gpu_timestamp_to_ns(dev, 1));
+   CHECK(*(uint64_t *)q->ptr.cpu == 200);
+   CHECK(pctx->get_query_result(pctx, pq, false, &res3));
+   CHECK(res3.u64 == res1.u64);
+
+   struct pipe_resource *qbo =
+      pipe_buffer_create(pctx->screen, PIPE_BIND_QUERY_BUFFER,
+                         PIPE_USAGE_DEFAULT, sizeof(uint64_t));
+   CHECK(qbo);
+   uint64_t qbo_val = 0;
+   pctx->get_query_result_resource(pctx, pq, PIPE_QUERY_WAIT,
+                                   PIPE_QUERY_TYPE_U64, 0, qbo, 0);
+   pipe_buffer_read(pctx, qbo, 0, sizeof(qbo_val), &qbo_val);
+   pipe_resource_reference(&qbo, NULL);
+   CHECK(qbo_val == res1.u64);
+
+   dev->ops.simple_ioctl = saved_simple_ioctl_for_ts;
 
    /* 5. Destroying a timestamp query while its late-attached submitted batch
     * is still in flight must keep the query BO alive until batch retirement. */

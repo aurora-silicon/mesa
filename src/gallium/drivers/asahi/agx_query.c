@@ -784,8 +784,16 @@ agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
                   missing_end_ts = true;
                }
             }
-            if (missing_end_ts)
-               extra_end_ts = MAX2(extra_end_ts, agx_get_gpu_timestamp(dev));
+            if (missing_end_ts) {
+               if (!ctx->batches.query_state[i].has_fallback_end_ts) {
+                  ctx->batches.query_state[i].fallback_end_ts =
+                     agx_get_gpu_timestamp(dev);
+                  ctx->batches.query_state[i].has_fallback_end_ts = true;
+               }
+               extra_end_ts =
+                  MAX2(extra_end_ts,
+                       ctx->batches.query_state[i].fallback_end_ts);
+            }
          }
       }
 
@@ -1089,12 +1097,22 @@ agx_get_query_address(struct agx_batch *batch, struct agx_query *query)
 
 void
 agx_finish_batch_queries(struct agx_batch *batch, uint64_t begin_ts,
-                         uint64_t end_ts)
+                         uint64_t end_ts, bool missing_end_ts)
 {
    struct agx_context *ctx = batch->ctx;
+   struct agx_device *dev = agx_device(ctx->base.screen);
    unsigned idx = agx_batch_idx(batch);
 
    simple_mtx_lock(&ctx->query_lock);
+
+   if (missing_end_ts) {
+      if (!ctx->batches.query_state[idx].has_fallback_end_ts) {
+         ctx->batches.query_state[idx].fallback_end_ts =
+            agx_get_gpu_timestamp(dev);
+         ctx->batches.query_state[idx].has_fallback_end_ts = true;
+      }
+      end_ts = MAX2(end_ts, ctx->batches.query_state[idx].fallback_end_ts);
+   }
 
    /* Write out timestamps before advancing the batch generation so app-thread
     * readers observing the incremented generation see the final values.
@@ -1111,12 +1129,14 @@ agx_finish_batch_queries(struct agx_batch *batch, uint64_t begin_ts,
     */
    ctx->batches.generation[idx]++;
    ctx->batches.query_state[idx].generation = ctx->batches.generation[idx];
+   ctx->batches.query_state[idx].fallback_end_ts = 0;
    ctx->batches.query_state[idx].submitted = false;
    ctx->batches.query_state[idx].quarantined = false;
    ctx->batches.query_state[idx].has_cdm = false;
    ctx->batches.query_state[idx].has_vdm = false;
    ctx->batches.query_state[idx].has_cdm_end_ts = false;
    ctx->batches.query_state[idx].has_vdm_end_ts = false;
+   ctx->batches.query_state[idx].has_fallback_end_ts = false;
 
    simple_mtx_unlock(&ctx->query_lock);
 }

@@ -1209,6 +1209,7 @@ struct agx_context {
        */
       struct {
          uint64_t generation;
+         uint64_t fallback_end_ts;
          uint32_t syncobj;
          bool submitted;
          bool quarantined;
@@ -1216,6 +1217,7 @@ struct agx_context {
          bool has_vdm;
          bool has_cdm_end_ts;
          bool has_vdm_end_ts;
+         bool has_fallback_end_ts;
       } query_state[AGX_MAX_BATCHES];
    } batches;
 
@@ -2404,7 +2406,7 @@ uint64_t agx_get_query_address(struct agx_batch *batch,
 uint64_t agx_get_occlusion_heap(struct agx_batch *batch);
 
 void agx_finish_batch_queries(struct agx_batch *batch, uint64_t begin_ts,
-                              uint64_t end_ts);
+                              uint64_t end_ts, bool missing_end_ts);
 
 bool agx_render_condition_check_inner(struct agx_context *ctx);
 
