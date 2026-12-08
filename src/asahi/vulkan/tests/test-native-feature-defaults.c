@@ -247,6 +247,23 @@ main(void)
       assert(hk_cdm_alias_scope(&hkdev));
    }
 
+   /* VK_EXT_shader_atomic_float2 16-bit float atomics are qualified on native
+    * AGX3 (G15/G16/G17P) and stay off on AGX2 and HAL300 chips until qualified
+    * on their hardware. */
+   static const enum agx_chip fp16_atomic_on[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(fp16_atomic_on); ++i)
+      assert(agx_chip_has_shader_atomic_float16(fp16_atomic_on[i]));
+
+   static const enum agx_chip fp16_atomic_off[] = {
+      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15P, AGX_CHIP_G17G,
+      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(fp16_atomic_off); ++i)
+      assert(!agx_chip_has_shader_atomic_float16(fp16_atomic_off[i]));
+
    puts("native feature defaults: ok");
    return 0;
 }
