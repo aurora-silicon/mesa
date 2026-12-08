@@ -3934,8 +3934,12 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
          screen->resizable_bar = true;
    }
    if (!screen->resizable_bar) {
-      /* a small bar is scarce, so host allocations use it last */
-      sort_mem_types(screen, ZINK_HEAP_HOST_VISIBLE_COHERENT);
+      /* A small bar is scarce, so cached host allocations, which the CPU
+       * reads back, use it last.  Uncached coherent allocations are written
+       * by the CPU and read by the GPU, which is exactly what host-visible
+       * VRAM is good at, so they keep the driver's order and only fall back
+       * to host memory once the bar is full.
+       */
       sort_mem_types(screen, ZINK_HEAP_HOST_VISIBLE_COHERENT_CACHED);
    } else {
       /* coherent maps may only use host-visible VRAM if every memory type for it is coherent */
