@@ -60,7 +60,7 @@ agx_aurora_v2_ring_has_space(const struct agx_aurora_v2_queue *q,
                                         __ATOMIC_ACQUIRE)
                       : q->prod_bytes;
    uint32_t used = q->prod_bytes - cons;
-   return needed <= q->ring_bytes && used + needed <= q->ring_bytes;
+   return used <= q->ring_bytes && needed <= q->ring_bytes - used;
 }
 
 bool
@@ -369,14 +369,20 @@ agx_aurora_v2_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       }
    }
 
-   struct drm_aurora_vm_bind bind = {
-      .vm_id = dev->vm_id,
-      .num_ops = count,
-      .op_stride = sizeof(*v2_ops),
-      .ops_ptr = (uintptr_t)v2_ops,
-   };
-
-   int ret = drmIoctl(dev->fd, DRM_IOCTL_AURORA_VM_BIND, &bind);
+   int ret = 0;
+   const uint32_t max_chunk = 1024;
+   for (uint32_t off = 0; off < count; off += max_chunk) {
+      uint32_t chunk = MIN2(count - off, max_chunk);
+      struct drm_aurora_vm_bind bind = {
+         .vm_id = dev->vm_id,
+         .num_ops = chunk,
+         .op_stride = sizeof(*v2_ops),
+         .ops_ptr = (uintptr_t)(v2_ops + off),
+      };
+      ret = drmIoctl(dev->fd, DRM_IOCTL_AURORA_VM_BIND, &bind);
+      if (ret)
+         break;
+   }
    if (v2_ops != stack_ops)
       free(v2_ops);
    return ret;
