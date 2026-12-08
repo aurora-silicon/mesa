@@ -191,14 +191,19 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
    uint64_t f = DRM_ASAHI_FEATURE_VM_STATUS |
                 DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES |
                 DRM_ASAHI_FEATURE_SCHEDULED_QUEUES |
+                DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
                 DRM_ASAHI_FEATURE_FEW_PRIMITIVES |
                 DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
+                DRM_ASAHI_FEATURE_COMPUTE_STAGE_BARRIERS |
+                DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 |
                 DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |
                 DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS |
                 DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD |
                 DRM_ASAHI_FEATURE_SPARSE_TILES |
                 DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS |
                 DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
+                DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS |
                 DRM_ASAHI_FEATURE_GEM_RESIDENCY |
                 DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT |
                 DRM_ASAHI_FEATURE_USERPTR |
@@ -211,8 +216,6 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       f |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
    if (info.caps & DRM_AURORA_CAP_COMPUTE_ONLY)
       f |= DRM_ASAHI_FEATURE_COMPUTE_ONLY;
-   if (info.caps & DRM_AURORA_CAP_RAY_TRAVERSAL)
-      f |= DRM_ASAHI_FEATURE_RENDER_RAY_QUERY;
    if (info.max_tile_buffer_bytes >= 49152)
       f |= DRM_ASAHI_FEATURE_TILE_BUFFER_48K;
    if (info.hal_generation >= 300) {
@@ -804,19 +807,69 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             r.partial_eot.rsrc_spec;
          pkt.body.sampler_heap = r.sampler_heap;
          pkt.body.sampler_count = r.sampler_count;
-         if (hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE) {
-            if (r.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) {
-               pkt.body.frag_prior_render = pkt.body.seq;
-            } else {
-               pkt.body.ta_prior_render = pkt.body.seq;
-               pkt.body.frag_prior_render = pkt.body.seq;
+
+         uint64_t prior_vdm = 0, prior_cdm = 0;
+         if (hdr.size >= sizeof(struct drm_asahi_cmd_render_with_prior)) {
+            struct drm_asahi_cmd_render_with_prior rp;
+            memcpy(&rp, ptr, sizeof(rp));
+            prior_vdm = rp.prior_vdm;
+            prior_cdm = rp.prior_cdm;
+         }
+
+         bool has_frag_render =
+            (hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE) || (prior_vdm != 0);
+         bool has_frag_compute =
+            (hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE) || (prior_cdm != 0);
+         bool has_ta_render =
+            has_frag_render && !(r.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS);
+         bool has_ta_compute = has_frag_compute;
+         uint64_t ta_vdm_ord = prior_vdm;
+         uint64_t ta_cdm_ord = prior_cdm;
+
+         if (r.flags & DRM_ASAHI_RENDER_STAGE_PREFIXES) {
+            if (hdr.size >= sizeof(struct drm_asahi_cmd_render_staged)) {
+               struct drm_asahi_cmd_render_staged rs;
+               memcpy(&rs, ptr, sizeof(rs));
+               has_ta_render =
+                  (rs.stage_prefixes.ta_vdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
+                  (rs.stage_prefixes.ta_prior_vdm != 0);
+               has_ta_compute =
+                  (rs.stage_prefixes.ta_cdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
+                  (rs.stage_prefixes.ta_prior_cdm != 0);
+               ta_vdm_ord = rs.stage_prefixes.ta_prior_vdm;
+               ta_cdm_ord = rs.stage_prefixes.ta_prior_cdm;
+            } else if (hdr.size >=
+                       sizeof(struct drm_asahi_cmd_render_with_stage_prefixes)) {
+               struct drm_asahi_cmd_render_with_stage_prefixes rs;
+               memcpy(&rs, ptr, sizeof(rs));
+               has_ta_render =
+                  (rs.ta_vdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
+                  (rs.ta_prior_vdm != 0);
+               has_ta_compute =
+                  (rs.ta_cdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
+                  (rs.ta_prior_cdm != 0);
+               ta_vdm_ord = rs.ta_prior_vdm;
+               ta_cdm_ord = rs.ta_prior_cdm;
             }
+         } else if ((r.flags & DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS) &&
+                    hdr.size >=
+                       sizeof(struct drm_asahi_cmd_render_with_stage_prior)) {
+            struct drm_asahi_cmd_render_with_stage_prior rs;
+            memcpy(&rs, ptr, sizeof(rs));
+            has_ta_compute =
+               (rs.ta_cdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
+               (rs.ta_prior_cdm != 0);
+            ta_cdm_ord = rs.ta_prior_cdm;
          }
-         if (hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE) {
-            /* Compute barrier orders vertex/tiling (and fragment) on prior compute. */
-            pkt.body.ta_prior_compute = pkt.body.seq;
-            pkt.body.frag_prior_compute = pkt.body.seq;
-         }
+
+         if (has_frag_render)
+            pkt.body.frag_prior_render = prior_vdm ? prior_vdm : pkt.body.seq;
+         if (has_ta_render)
+            pkt.body.ta_prior_render = ta_vdm_ord ? ta_vdm_ord : pkt.body.seq;
+         if (has_frag_compute)
+            pkt.body.frag_prior_compute = prior_cdm ? prior_cdm : pkt.body.seq;
+         if (has_ta_compute)
+            pkt.body.ta_prior_compute = ta_cdm_ord ? ta_cdm_ord : pkt.body.seq;
 
          if (!agx_aurora_v2_ring_has_space(q, sizeof(pkt))) {
             errno = ENOSPC;
@@ -851,10 +904,21 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          if (c.flags & DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION)
             cflags |= DRM_AURORA_COMPUTE_VISIBLE_COMPLETION;
          pkt.body.compute_flags = cflags;
-         if (hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE)
-            pkt.body.prior_render = pkt.body.seq;
-         if (hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE)
-            pkt.body.prior_compute = pkt.body.seq;
+
+         uint64_t prior_vdm = 0, prior_cdm = 0;
+         if (hdr.size >=
+             offsetof(struct drm_asahi_cmd_compute_with_prior, prior_cdm) +
+                sizeof(uint64_t)) {
+            struct drm_asahi_cmd_compute_with_prior cp;
+            memset(&cp, 0, sizeof(cp));
+            memcpy(&cp, ptr, MIN2((size_t)hdr.size, sizeof(cp)));
+            prior_vdm = cp.prior_vdm;
+            prior_cdm = cp.prior_cdm;
+         }
+         if (hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE || prior_vdm != 0)
+            pkt.body.prior_render = prior_vdm ? prior_vdm : pkt.body.seq;
+         if (hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE || prior_cdm != 0)
+            pkt.body.prior_compute = prior_cdm ? prior_cdm : pkt.body.seq;
 
          if (!agx_aurora_v2_ring_has_space(q, sizeof(pkt))) {
             errno = ENOSPC;
@@ -907,8 +971,11 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             break;
          uint32_t cons_after =
             __atomic_load_n(&q->progress->ring_cons, __ATOMIC_ACQUIRE);
-         if (cons_after == q->prod_bytes || cons_after == cons)
+         if (cons_after == cons) {
+            errno = EIO;
+            ret = -1;
             break;
+         }
       }
    } else {
       q->prod_bytes = saved_prod;
