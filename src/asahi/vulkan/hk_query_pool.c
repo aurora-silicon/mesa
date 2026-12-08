@@ -298,6 +298,8 @@ hk_finish_dispatched_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                 struct util_dynarray *writes)
 {
    if (dst != cs) {
+      if (dst->sync.heap_reset_only)
+         hk_sync_promote_heap_reset(cmd, dst);
       hk_sync_inherit_stream(cmd, dst, cs);
       if (cmd->sync.in_pass_marker_cs == cs)
          cmd->sync.in_pass_marker_cs = dst;
@@ -421,6 +423,11 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       return;
    }
 
+   /* Preserve pure heap-reset classification while the helper reacquires
+    * post_gfx to emit this stream's own ring-heap-slot reset write. Any
+    * non-heap write or cache flush already promoted cs above. */
+   const bool saved_heap_rec = cmd->sync.heap_reset_recording;
+   cmd->sync.heap_reset_recording = cs->sync.heap_reset_only;
    if (ordered && count > 1) {
       libagx_write_u32s_ordered(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_POSTGFX,
                                 params, count);
@@ -428,6 +435,7 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       libagx_write_u32s(cmd, agx_1d(count), AGX_BARRIER_ALL | AGX_POSTGFX,
                         params);
    }
+   cmd->sync.heap_reset_recording = saved_heap_rec;
    struct hk_cs *dst = cmd->current_cs.post_gfx ? cmd->current_cs.post_gfx : cs;
    cmd->state.imm_write_recording = saved_imm_rec;
    cmd->state.deferred_clear_hold = saved_hold;

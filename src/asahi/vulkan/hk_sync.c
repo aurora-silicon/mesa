@@ -1569,7 +1569,8 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    const bool heap_reset_only =
-      post_gfx && st->heap_reset_recording && st->pass_heap_slot != 0;
+      post_gfx && st->heap_reset_recording && st->pass_heap_slot != 0 &&
+      !st->kind_override;
    cs->sync.heap_reset_only = heap_reset_only;
    cs->sync.kind = heap_reset_only ? 0 : stream_kind(cmd, slot, compute);
    if (compute && (cs->sync.kind & HK_SYNC_XFER)) {
@@ -3476,6 +3477,8 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
          if (!carrier)
             carrier = hk_cmd_buffer_get_cs_general(
                cmd, &cmd->current_cs.post_gfx, true);
+         else if (carrier->sync.heap_reset_only)
+            hk_sync_promote_heap_reset(cmd, carrier);
          if (carrier && carrier->imm_writes.size) {
             hk_dispatch_imm_writes(cmd, carrier);
             carrier = cmd->current_cs.post_gfx;
