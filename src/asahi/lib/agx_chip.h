@@ -1127,6 +1127,15 @@ agx_chip_g17p_or_m5(enum agx_chip chip)
    return chip == AGX_CHIP_G17P || agx_chip_g17_m5(chip);
 }
 
+/* EXPERIMENT (GPU-UNGATE): chips that take the soft-fault sparse scheme
+ * (unmapped writable alias, sparse-map SSBO word, SSTT flush). G16G added to
+ * probe whether its firmware soft-faults unmapped accesses. */
+static inline bool
+agx_chip_soft_fault_sparse(enum agx_chip chip)
+{
+   return agx_chip_g17p_or_m5(chip) || chip == AGX_CHIP_G16G;
+}
+
 /* Whether hardware/firmware orders command start stamps after a command's
  * waits. G17P and M5 (G17G/G17S/G17C) latch start stamps when firmware takes
  * the command, before barriers resolve, so Borealis places timestamps on

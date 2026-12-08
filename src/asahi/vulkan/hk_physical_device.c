@@ -1890,7 +1890,7 @@ hk_get_device_properties(const struct agx_device *dev,
    /* Strict residency on G17P and M5 relies on soft faults; see
     * hk_sparse_buffer_unmapped(). On an older kernel without soft faults,
     * G17P falls back to the driconf override (vkd3d-proton). */
-   if (agx_chip_g17p_or_m5(dev->chip))
+   if (agx_chip_soft_fault_sparse(dev->chip))
       properties->sparseResidencyNonResidentStrict =
          agx_has_soft_fault(dev) ||
          (dev->chip == AGX_CHIP_G17P &&
@@ -1908,7 +1908,7 @@ hk_get_device_properties(const struct agx_device *dev,
     * copies into unbound pages can be read back and do not satisfy Vulkan
     * sparseResidencyNonResidentStrict. Keep the property false regardless of
     * drirc overrides until unbound writes are discarded. */
-   if (dev->chip == AGX_CHIP_G15G || dev->chip == AGX_CHIP_G16G)
+   if (dev->chip == AGX_CHIP_G15G)
       properties->sparseResidencyNonResidentStrict = false;
 
    /* G13 and G14 back the writable alias of an unbound page with the shared

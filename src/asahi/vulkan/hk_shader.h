@@ -1299,7 +1299,7 @@ hk_ubo_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
 static inline bool
 hk_ssbo_addr_has_map(enum agx_chip chip)
 {
-   return agx_chip_g17p_or_m5(chip) ||
+   return agx_chip_soft_fault_sparse(chip) ||
           agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
 }
 

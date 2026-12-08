@@ -130,7 +130,7 @@ void hk_release_sparse_scratch(struct hk_device *dev, uint64_t size_B);
 static inline bool
 hk_sparse_buffer_unmapped(const struct agx_device *dev)
 {
-   return agx_chip_g17p_or_m5(dev->chip) && agx_has_soft_fault(dev);
+   return agx_chip_soft_fault_sparse(dev->chip) && agx_has_soft_fault(dev);
 }
 
 /* G13 and G14 build a texel buffer as a plain linear texture, which has no

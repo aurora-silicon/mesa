@@ -1034,7 +1034,7 @@ get_buffer_address(const VkDescriptorBufferInfo *const info, bool read_only)
     * is the address format's byte offset and must stay zero. */
    uint32_t sparse_map_page = 0;
    if (!read_only && buffer->sparse_map &&
-       agx_chip_g17p_or_m5(
+       agx_chip_soft_fault_sparse(
           ((const struct hk_device *)buffer->vk.base.device)->dev.chip)) {
       const uint64_t map_addr = hk_buffer_sparse_map_addr(buffer);
       assert((map_addr % AIL_PAGESIZE) == 0);
