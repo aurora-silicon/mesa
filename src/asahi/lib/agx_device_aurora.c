@@ -22,9 +22,66 @@
 #include <xf86drm.h>
 
 #include "agx_bo.h"
+#include "agx_va_runtime_hole.h"
 #include "drm-uapi/asahi_drm.h"
+#include "drm-uapi/drm.h"
 #include "util/macros.h"
 #include "util/os_mman.h"
+
+static inline int
+agx_aurora_v2_ioctl(struct agx_device *dev, unsigned long req, void *arg)
+{
+   struct agx_aurora_v2_state *st = dev->aurora_v2;
+   if (st && st->ioctl_fn)
+      return st->ioctl_fn(dev->fd, req, arg, st->ioctl_user);
+   return drmIoctl(dev->fd, req, arg);
+}
+
+static void
+agx_aurora_v2_signal_out_syncs(struct agx_device *dev,
+                               struct agx_aurora_v2_queue *q,
+                               uint32_t cons_now,
+                               const struct drm_aurora_sync *out_syncs,
+                               uint32_t out_sync_count)
+{
+   if (!out_sync_count || !out_syncs)
+      return;
+
+   /* First try a zero-packet flush KICK at prod_bytes == cons_now so the kernel
+    * attaches its cumulative fence covering already-committed work on this
+    * queue to every binary and timeline out-sync. */
+   struct drm_aurora_kick flush = {
+      .queue_id = q->queue_id,
+      .prod_bytes = cons_now,
+      .in_sync_count = 0,
+      .out_sync_count = out_sync_count,
+      .syncs_ptr = (uintptr_t)out_syncs,
+   };
+   if (agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_KICK, &flush) == 0)
+      return;
+
+   /* If the flush KICK itself fails (e.g. lost/faulted queue), signal each
+    * output syncobj directly so downstream waiters never hang. */
+   for (uint32_t i = 0; i < out_sync_count; i++) {
+      if (out_syncs[i].sync_type == DRM_AURORA_SYNC_TIMELINE_SYNCOBJ) {
+         uint32_t handle = out_syncs[i].handle;
+         uint64_t point = out_syncs[i].timeline_value;
+         struct drm_syncobj_timeline_array sig = {
+            .handles = (uintptr_t)&handle,
+            .points = (uintptr_t)&point,
+            .count_handles = 1,
+         };
+         (void)agx_aurora_v2_ioctl(dev, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &sig);
+      } else {
+         uint32_t handle = out_syncs[i].handle;
+         struct drm_syncobj_array sig = {
+            .handles = (uintptr_t)&handle,
+            .count_handles = 1,
+         };
+         (void)agx_aurora_v2_ioctl(dev, DRM_IOCTL_SYNCOBJ_SIGNAL, &sig);
+      }
+   }
+}
 
 static inline struct agx_aurora_v2_queue *
 agx_aurora_v2_find_queue_locked(struct agx_aurora_v2_state *st,
@@ -239,11 +296,17 @@ agx_aurora_v2_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    assert(!(flags & AGX_BO_EXEC) || (flags & AGX_BO_LOW_VA));
 
    enum agx_va_flags va_flags = (flags & AGX_BO_LOW_VA) ? AGX_VA_USC : 0;
-   bool owned_va = (va == NULL);
    if (!va)
       va = agx_va_alloc(dev, size, align, va_flags, 0);
    if (!va) {
       fprintf(stderr, "aurora v2: failed to allocate BO VMA\n");
+      return NULL;
+   }
+
+   if (dev->vm_id &&
+       agx_va_overlaps_runtime_graph_hole(dev->chip, va->addr, size)) {
+      agx_va_free(dev, va, false);
+      errno = EINVAL;
       return NULL;
    }
 
@@ -277,19 +340,18 @@ agx_aurora_v2_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    if (dev->vm_id)
       gc.flags |= DRM_AURORA_GEM_BIND_ON_CREATE;
 
-   if (drmIoctl(dev->fd, DRM_IOCTL_AURORA_GEM_CREATE, &gc)) {
+   if (agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_GEM_CREATE, &gc)) {
       int32_t vm_err = 0;
       if ((gc.flags & DRM_AURORA_GEM_BIND_ON_CREATE) &&
           agx_aurora_v2_vm_failed(dev, &vm_err) && vm_err != 0) {
          gc.flags &= ~DRM_AURORA_GEM_BIND_ON_CREATE;
          gc.bind_va = 0;
          gc.bind_prot = 0;
-         if (!drmIoctl(dev->fd, DRM_IOCTL_AURORA_GEM_CREATE, &gc))
+         if (!agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_GEM_CREATE, &gc))
             goto create_ok;
       }
       fprintf(stderr, "DRM_IOCTL_AURORA_GEM_CREATE failed: %m\n");
-      if (owned_va)
-         agx_va_free(dev, va, false);
+      agx_va_free(dev, va, false);
       return NULL;
    }
 
@@ -385,9 +447,34 @@ agx_aurora_v2_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
          .op_stride = sizeof(*v2_ops),
          .ops_ptr = (uintptr_t)(v2_ops + off),
       };
-      ret = drmIoctl(dev->fd, DRM_IOCTL_AURORA_VM_BIND, &bind);
-      if (ret)
+      ret = agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_VM_BIND, &bind);
+      if (ret) {
+         int saved_errno = errno;
+         /* Best-effort rollback of prior mapped chunks when a multi-chunk bind
+          * fails partway through. */
+         if (off > 0) {
+            for (uint32_t r = 0; r < off; r++) {
+               if (v2_ops[r].op != DRM_AURORA_VM_BIND_OP_UNMAP) {
+                  v2_ops[r].op = DRM_AURORA_VM_BIND_OP_UNMAP;
+                  v2_ops[r].handle = 0;
+                  v2_ops[r].bo_offset = 0;
+                  v2_ops[r].prot = 0;
+               }
+            }
+            for (uint32_t roff = 0; roff < off; roff += max_chunk) {
+               uint32_t rchunk = MIN2(off - roff, max_chunk);
+               struct drm_aurora_vm_bind undo = {
+                  .vm_id = dev->vm_id,
+                  .num_ops = rchunk,
+                  .op_stride = sizeof(*v2_ops),
+                  .ops_ptr = (uintptr_t)(v2_ops + roff),
+               };
+               (void)agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_VM_BIND, &undo);
+            }
+         }
+         errno = saved_errno;
          break;
+      }
    }
    if (v2_ops != stack_ops)
       free(v2_ops);
@@ -1020,12 +1107,48 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                                                  submit->in_sync_count))
                                         : NULL),
          };
-         ret = drmIoctl(dev->fd, DRM_IOCTL_AURORA_KICK, &kick);
+         ret = agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_KICK, &kick);
+         bool no_progress = false;
+         if (!ret && !final_kick && q->progress) {
+            uint32_t cons_after =
+               __atomic_load_n(&q->progress->ring_cons, __ATOMIC_ACQUIRE);
+            if (cons_after == cons) {
+               no_progress = true;
+               errno = EIO;
+               ret = -1;
+            }
+         }
          if (ret) {
-            if (first_kick) {
+            int saved_errno = errno;
+            uint32_t cons_now =
+               q->progress ? __atomic_load_n(&q->progress->ring_cons,
+                                             __ATOMIC_ACQUIRE)
+                           : saved_prod;
+            /* The kernel advances ring_cons per committed packet. Only rewind
+             * prod_bytes/next_seq if ZERO packets of this submission were
+             * committed; otherwise resync prod_bytes to ring_cons (discarding
+             * unconsumed tail packets so the next submit never replays them),
+             * attach/signal out_syncs, and never report a retryable refusal
+             * (ENOMEM/ENOSPC) after partial commit. */
+            bool committed_any =
+               !first_kick || no_progress ||
+               (q->progress && cons_now != saved_prod);
+            if (!committed_any) {
                q->prod_bytes = saved_prod;
                q->next_seq = saved_seq;
+            } else {
+               if (q->progress)
+                  q->prod_bytes = cons_now;
+               if (v2_syncs && submit->out_sync_count > 0) {
+                  agx_aurora_v2_signal_out_syncs(
+                     dev, q, q->prod_bytes,
+                     v2_syncs + submit->in_sync_count,
+                     submit->out_sync_count);
+               }
+               if (saved_errno == ENOMEM || saved_errno == ENOSPC)
+                  saved_errno = EIO;
             }
+            errno = saved_errno;
             break;
          }
          first_kick = false;
@@ -1035,13 +1158,6 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             pkts_left = 0;
          if (final_kick || !q->progress)
             break;
-         uint32_t cons_after =
-            __atomic_load_n(&q->progress->ring_cons, __ATOMIC_ACQUIRE);
-         if (cons_after == cons) {
-            errno = EIO;
-            ret = -1;
-            break;
-         }
       }
    } else {
       q->prod_bytes = saved_prod;

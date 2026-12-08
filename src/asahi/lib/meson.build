@@ -930,4 +930,15 @@ if with_tests
     ['tests/test-scs-layout.c', 'agx_scs_layout.c'],
     c_args: ['-UNDEBUG'],
     include_directories: include_directories('.')), suite: ['asahi'])
+  test('agx_aurora_submit', executable('agx_aurora_submit',
+    'tests/test-aurora-submit.c',
+    c_args: ['-UNDEBUG'],
+    include_directories: [
+      inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+      include_directories('../libagx'),
+    ],
+    dependencies: [
+      idep_nir, idep_agx_pack, idep_mesautil, dep_libdrm, idep_libagx_shaders_h,
+    ],
+    link_with: [libasahi_lib, libasahi_compiler, libasahi_layout]), suite: ['asahi'])
 endif

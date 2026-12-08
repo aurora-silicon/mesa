@@ -35,6 +35,9 @@ struct agx_aurora_v2_state {
    uint32_t vm_status_vm_id;
    simple_mtx_t queues_lock;
    struct agx_aurora_v2_queue queues[AGX_AURORA_V2_MAX_QUEUES];
+   /* Optional ioctl override for host unit tests (NULL uses drmIoctl). */
+   int (*ioctl_fn)(int fd, unsigned long req, void *arg, void *user);
+   void *ioctl_user;
 };
 
 extern const agx_device_ops_t agx_aurora_v2_ops;

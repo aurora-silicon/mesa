@@ -421,8 +421,8 @@ struct drm_aurora_pkt_render {
 	__u32 stencil_stride_bytes;
 	__u32 stencil_comp_stride_bytes;
 	__u32 depth_clear_value;
-	__u8  stencil_clear_value;
-	__u8  pad0[3];
+	__u8  stencil_clear_value;	/* isp_bgobjvals[7:0] */
+	__u8  pad0[3];			/* isp_bgobjvals[31:8] (little-endian) */
 	__u64 rt_hash;			/* Render-target identity hash for multi-pair affinity */
 
 	struct drm_aurora_usc_stage bg;
