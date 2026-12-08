@@ -9769,3 +9769,165 @@ TEST(NativeForms, SplitTextureCoordRespectsLow128UnderPressure)
    EXPECT_LT(sample->src[0].value, 128u);
    ralloc_free(mem);
 }
+
+TEST(NativeForms, M5NarrowingF32ToF16AndImmediateFalu)
+{
+   enum CaseKind {
+      PLAIN_F2F16,
+      FADD_IMM,
+      FADD_IMM_EXACT,
+      FFMA_ADDEND_IMM,
+      FFMA_MUL_IMM,
+      FFMA_TWO_IMM_ABS,
+   };
+
+   const struct {
+      const char *name;
+      CaseKind kind;
+      unsigned expect_m5_f32add;
+      unsigned expect_m5_f32fma;
+      bool expect_narrow_f32add;
+   } cases[] = {
+      {"plain_f2f16", PLAIN_F2F16, 1u, 0u, true},
+      {"fadd_imm", FADD_IMM, 1u, 0u, true},
+      {"fadd_imm_exact", FADD_IMM_EXACT, 2u, 0u, true},
+      {"ffma_addend_imm", FFMA_ADDEND_IMM, 0u, 1u, false},
+      {"ffma_mul_imm", FFMA_MUL_IMM, 0u, 1u, false},
+      {"ffma_two_imm_abs", FFMA_TWO_IMM_ABS, 0u, 1u, false},
+   };
+
+   for (const auto &c : cases) {
+      for (bool emit_agx3d : {false, true}) {
+         SCOPED_TRACE(std::string(c.name) + (emit_agx3d ? "_g18g" : "_m5"));
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "%s", c.name);
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+         nir_def *idx = nir_ishl_imm(&b, nir_load_local_invocation_index(&b), 2);
+         nir_def *v = _nir_build_load_agx(
+            &b, 2, 32, base, idx,
+            {.access = ACCESS_CAN_REORDER, .base = 2,
+             .format = PIPE_FORMAT_R32_UINT});
+         nir_def *x = nir_channel(&b, v, 0);
+         nir_def *y = nir_channel(&b, v, 1);
+         nir_def *f32 = NULL;
+         switch (c.kind) {
+         case PLAIN_F2F16:
+            f32 = x;
+            break;
+         case FADD_IMM:
+            f32 = nir_fadd_imm(&b, x, 1.0);
+            break;
+         case FADD_IMM_EXACT:
+            b.fp_math_ctrl = nir_fp_exact;
+            f32 = nir_fadd_imm(&b, x, 1.0);
+            b.fp_math_ctrl = nir_fp_fast_math;
+            break;
+         case FFMA_ADDEND_IMM:
+            f32 = nir_ffma(&b, x, y, nir_imm_float(&b, 1.0f));
+            break;
+         case FFMA_MUL_IMM:
+            f32 = nir_ffma(&b, x, nir_imm_float(&b, 0.5f), y);
+            break;
+         case FFMA_TWO_IMM_ABS:
+            f32 = nir_ffma(&b, nir_fabs(&b, x), nir_imm_float(&b, 0.5f),
+                           nir_imm_float(&b, 1.0f));
+            break;
+         }
+         nir_def *f16 = nir_f2f16(&b, f32);
+         _nir_build_store_agx(
+            &b, f16, base, nir_iadd_imm(&b, idx, 8),
+            {.access = ACCESS_COHERENT, .base = 1,
+             .format = PIPE_FORMAT_R16_FLOAT});
+
+         agx_preprocess_nir_m5(b.shader);
+
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+         key.dev.chip = emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17S;
+         key.dev.emit_agx3d = emit_agx3d;
+         key.reserved_preamble = 8;
+         agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+         ASSERT_NE(part.binary, nullptr);
+
+         const uint8_t *bin = (const uint8_t *)part.binary;
+         ASSERT_GT(part.info.main_size, 0u);
+         const agx3_table *table = emit_agx3d ? &agx3d_table : &agx3c_table;
+         unsigned f32add_count = 0, f32fma_count = 0, ldimm_count = 0;
+         unsigned narrow_add_count = 0, narrow_fma_count = 0;
+         unsigned matched_form_count = 0;
+         size_t off = 0;
+         while (off < part.info.main_size) {
+            const char *name = NULL;
+            const int len =
+               emit_agx3d
+                  ? agx3d_instr_length(bin + off, part.info.main_size - off,
+                                       &name)
+                  : agx3c_instr_length(bin + off, part.info.main_size - off,
+                                       &name);
+            ASSERT_GT(len, 0) << "failed to step instr at " << off;
+            uint64_t f[AGX3_MAX_FIELDS] = {0};
+            if (agx3_decode(table, bin + off, (unsigned)len, AGX3_MN_f32add,
+                            f) >= 0) {
+               f32add_count++;
+               if (f[10] == 1) {
+                  narrow_add_count++;
+                  if (c.kind == PLAIN_F2F16 && f[25] == 2 && f[42] == 1 &&
+                      f[34] == 0x80)
+                     matched_form_count++;
+                  else if (c.kind == FADD_IMM && f[25] == 2 && f[42] == 1 &&
+                           f[34] == 0x30)
+                     matched_form_count++;
+                  else if (c.kind == FADD_IMM_EXACT && f[25] == 2 &&
+                           f[42] == 1 && f[34] == 0x80)
+                     matched_form_count++;
+               }
+            } else if (agx3_decode(table, bin + off, (unsigned)len,
+                                   AGX3_MN_f32fma, f) >= 0) {
+               f32fma_count++;
+               if (f[10] == 1) {
+                  narrow_fma_count++;
+                  if (c.kind == FFMA_ADDEND_IMM && f[25] == 2 && f[42] == 2 &&
+                      f[59] == 1 && f[51] == 0x30)
+                     matched_form_count++;
+                  else if (c.kind == FFMA_MUL_IMM && f[25] == 2 &&
+                           f[42] == 1 && f[59] == 2 && f[34] == 0x20)
+                     matched_form_count++;
+                  else if (c.kind == FFMA_TWO_IMM_ABS && f[25] == 2 &&
+                           f[42] == 1 && f[59] == 1 && f[30] == 1 &&
+                           f[34] == 0x20 && f[51] == 0x30)
+                     matched_form_count++;
+               }
+            } else if (name && strstr(name, "ldimm")) {
+               ldimm_count++;
+            }
+            off += (size_t)len;
+         }
+
+         if (!emit_agx3d) {
+            EXPECT_EQ(f32add_count, c.expect_m5_f32add);
+            EXPECT_EQ(f32fma_count, c.expect_m5_f32fma);
+            EXPECT_EQ(ldimm_count, 0u);
+            EXPECT_EQ(matched_form_count, 1u);
+            if (c.expect_narrow_f32add)
+               EXPECT_EQ(narrow_add_count, 1u);
+            else
+               EXPECT_EQ(narrow_fma_count, 1u);
+         } else if (c.kind == PLAIN_F2F16) {
+            EXPECT_EQ(f32add_count, 1u);
+            EXPECT_EQ(narrow_add_count, 1u);
+            EXPECT_EQ(matched_form_count, 1u);
+         } else if (c.kind == FADD_IMM || c.kind == FADD_IMM_EXACT) {
+            EXPECT_EQ(f32add_count, 2u);
+            EXPECT_EQ(narrow_add_count, 1u);
+         }
+
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
+}
