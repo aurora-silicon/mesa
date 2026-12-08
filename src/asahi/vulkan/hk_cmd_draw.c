@@ -19635,6 +19635,16 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
 
+   if (empty_draw_jump) {
+      /* Empty draws overwrite this slot with a VDM_STREAM_LINK on the GPU;
+       * mark the slot's BO and stream as linked and invalidate the latched
+       * G17P bind tail so following draws never assume it survived the jump. */
+      hk_cmd_buffer_mark_stream_linked_gpu(cmd, target);
+      cs->stream_linked = true;
+      if (agx_chip_native_agx3(dev->dev.chip))
+         cs->g17p_bind_tail.valid = false;
+   }
+
    const struct libagx_robust_index_draw job = {
       .vdm = target,
       .command = draw.b.ptr,
@@ -19692,9 +19702,6 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          tail_emitted, empty_draw_jump, draw.index_size);
       cs->stats.robust_index_dispatches++;
    }
-   /* An empty robust-index draw overwrites the slot with a Stream Link. */
-   if (agx_chip_native_agx3(dev->dev.chip))
-      cs->g17p_bind_tail.valid = false;
 }
 
 /* G17P and M5: a draw whose pre-rasterization shaders may read images
@@ -22563,6 +22570,40 @@ hk_g17p_indirect_records_eligible(struct hk_cmd_buffer *cmd,
                   gfx->topology);
 }
 
+/* Re-emit the HAL200 bind tail (and optionally its 4-byte draw-state selector)
+ * into the current VDM chunk when a chunk rollover or prior VDM_STREAM_LINK
+ * invalidated cs->g17p_bind_tail.valid. */
+static bool
+hk_g17p_reemit_bind_tail_after_link(struct hk_cmd_buffer *cmd,
+                                    struct hk_cs *cs, bool emit_selector,
+                                    bool *tail_emitted_out)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (tail_emitted_out)
+      *tail_emitted_out = false;
+   if (!agx_chip_native_agx3(dev->dev.chip) || cs->g17p_bind_tail.valid)
+      return true;
+
+   uint8_t *out = cs->current;
+   bool tail_emitted = false;
+   uint32_t draw_state_offset = 0;
+   if (!hk_g17p_emit_native_bind_tail(cmd, cs, &out, false, false,
+                                      &tail_emitted) ||
+       (emit_selector && tail_emitted &&
+        !hk_g17p_draw_state_offset(cmd, cs, &draw_state_offset))) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return false;
+   }
+   if (emit_selector && tail_emitted) {
+      memcpy(out, &draw_state_offset, sizeof(draw_state_offset));
+      out += sizeof(draw_state_offset);
+   }
+   cs->current = out;
+   if (tail_emitted_out)
+      *tail_emitted_out = tail_emitted;
+   return !vk_command_buffer_has_error(&cmd->vk);
+}
+
 /* Emit one eligible record (see hk_g17p_indirect_records_eligible()). */
 static void
 hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
@@ -22658,6 +22699,9 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
       gfx->linked_dirty = 0;
       gfx->dirty = 0;
       hk_root_mark_clean(desc);
+   } else if (!hk_g17p_reemit_bind_tail_after_link(cmd, cs, false,
+                                                   &tail_emitted)) {
+      return;
    }
 
    if (vk_command_buffer_has_error(&cmd->vk))
@@ -22848,6 +22892,11 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
 
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const bool republishes = hk_gfx_republishes_render_state(cmd);
+   /* Batched robust-index draws can patch a VDM_STREAM_LINK on empty draws and
+    * omit the 4-byte selector when !republishes, so a non-republishing batch
+    * cannot keep a valid HAL200 bind tail across consecutive draws. */
+   if (batch && !republishes)
+      return start;
 
    struct hk_shader *hw_vs = NULL;
    bool uses_base_param = false;
@@ -23064,6 +23113,7 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
    }
 
    uint32_t emitted = 0;
+   const uint64_t initial_chunk_gpu = cs->chunk.gpu;
    uint64_t last_pipeline_program = fixed_pipeline_program;
    uint64_t last_draw_params = gfx->draw_params;
    uint64_t last_draw_id_ptr = gfx->draw_id_ptr;
@@ -23158,6 +23208,15 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
          last_pipeline_program = pipeline_program;
          last_draw_params = draw_params;
          last_draw_id_ptr = draw_id_ptr;
+      } else if (native_agx3 && !cs->g17p_bind_tail.valid) {
+         assert(!batch);
+         if (!hk_g17p_emit_native_bind_tail(cmd, cs, &out, false, false,
+                                            &tail_emitted) ||
+             (tail_emitted &&
+              !hk_g17p_draw_state_offset(cmd, cs, &draw_state_offset))) {
+            cs->g17p_bind_tail.valid = false;
+            break;
+         }
       }
 
       if (batch) {
@@ -23221,6 +23280,8 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
       }
 
       if (batch) {
+         hk_cmd_buffer_mark_stream_linked_gpu(cmd, initial_chunk_gpu);
+         cs->stream_linked = true;
          batch->draw.b.ptr = buffer + (uint64_t)stride * (start + emitted - 1);
          cs->stats.robust_index_draws += emitted;
          if (native_agx3)
@@ -24739,6 +24800,9 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
             if (vk_command_buffer_has_error(&cmd->vk))
                goto out;
 
+            if (!hk_g17p_reemit_bind_tail_after_link(cmd, cs, true, NULL))
+               goto out;
+
             const size_t rem = (size_t)((uint8_t *)cs->end - (uint8_t *)cs->current);
             assert(rem > reserve);
             assert(((uintptr_t)cs->current & 3u) == 0);
@@ -24889,6 +24953,13 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
    if ((uint8_t *)link_end != (uint8_t *)link_words + sizeof(link_words) ||
        vk_command_buffer_has_error(&cmd->vk))
       goto out;
+
+   /* link_words is on the stack, so hk_cmd_buffer_emit_cs_jump() only marked
+    * end_vdm_addr's BO. Mark every patchable span's BO and the control stream
+    * as linked. */
+   for (uint32_t s = 0; s < num_spans; ++s)
+      hk_cmd_buffer_mark_stream_linked_gpu(cmd, spans[s].base_addr);
+   cs->stream_linked = true;
 
    struct agx_ptr state =
       hk_pool_alloc(cmd, sizeof(struct libagx_vdm_truncate_state), 8);

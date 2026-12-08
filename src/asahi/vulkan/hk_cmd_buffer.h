@@ -2683,6 +2683,9 @@ hk_root_only_flush_supported(enum agx_chip chip, const struct hk_cs *cs)
           !hk_vertex_state_has_bind_tail(chip);
 }
 
+void hk_cmd_buffer_mark_stream_linked_gpu(struct hk_cmd_buffer *cmd,
+                                          uint64_t gpu);
+
 void *hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
                                  uint64_t target, bool vdm);
 

@@ -1147,7 +1147,7 @@ hk_cmd_buffer_mark_stream_linked_cpu(struct hk_cmd_buffer *cmd, const void *ptr)
    }
 }
 
-static void
+void
 hk_cmd_buffer_mark_stream_linked_gpu(struct hk_cmd_buffer *cmd, uint64_t gpu)
 {
    if (!gpu || !cmd->uploader.main.bos.next)
