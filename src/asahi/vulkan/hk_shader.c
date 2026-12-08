@@ -1091,10 +1091,11 @@ hk_lazy_border_min_lod_supported(enum agx_chip chip)
 }
 
 static void
-hk_hash_graphics_state(struct vk_physical_device *device,
-                       const struct vk_graphics_pipeline_state *state,
-                       const struct vk_features *features,
-                       VkShaderStageFlags stages, blake3_hash blake3_out)
+hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
+                                  const struct vk_graphics_pipeline_state *state,
+                                  const struct vk_features *features,
+                                  VkShaderStageFlags stages, uint32_t hints,
+                                  blake3_hash blake3_out)
 {
    struct mesa_blake3 blake3_ctx;
    _mesa_blake3_init(&blake3_ctx);
@@ -1116,6 +1117,18 @@ hk_hash_graphics_state(struct vk_physical_device *device,
       key.dynamic_zs_self_dep =
          !key.zs_self_dep &&
          hk_fs_zs_self_dep_dynamic(device, state, features);
+      /* static_tests/dynamic_tests only fold load_shader_part_tests_zs_agx
+       * (or build static_tests_variant) on shaders that discard without
+       * writing depth/stencil; static_a2c likewise requires a discarding
+       * shader (or zs_self_dep, which forces uses_discard). Drop these bits
+       * for non-discarding fragment shaders so depth-state variants share
+       * cached VS/MS and FS compilations. */
+      if (hints & VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT) {
+         key.static_tests = false;
+         key.dynamic_tests = false;
+         if (!key.zs_self_dep && !key.dynamic_zs_self_dep)
+            key.static_a2c = false;
+      }
       _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
    }
 
@@ -1171,6 +1184,16 @@ hk_hash_graphics_state(struct vk_physical_device *device,
    }
 
    _mesa_blake3_final(&blake3_ctx, blake3_out);
+}
+
+static void
+hk_hash_graphics_state(struct vk_physical_device *device,
+                       const struct vk_graphics_pipeline_state *state,
+                       const struct vk_features *features,
+                       VkShaderStageFlags stages, blake3_hash blake3_out)
+{
+   hk_hash_graphics_state_with_hints(device, state, features, stages, 0,
+                                     blake3_out);
 }
 
 static nir_def *
@@ -16855,6 +16878,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       key_tmp.fs.dynamic_zs_self_dep =
          !key_tmp.fs.zs_self_dep &&
          hk_fs_zs_self_dep_dynamic(dev->vk.physical, state, vk_features);
+      if (!nir->info.fs.uses_discard &&
+          !(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK))) {
+         key_tmp.fs.static_tests = false;
+         key_tmp.fs.dynamic_tests = false;
+         if (!key_tmp.fs.zs_self_dep && !key_tmp.fs.dynamic_zs_self_dep)
+            key_tmp.fs.static_a2c = false;
+      }
       has_key = true;
    } else if (info->stage == MESA_SHADER_VERTEX) {
       hk_populate_vs_key(&key_tmp.vs, state);
@@ -21645,6 +21675,7 @@ const struct vk_device_shader_ops hk_device_shader_ops = {
    .get_spirv_options = hk_get_spirv_options,
    .preprocess_nir = hk_preprocess_nir,
    .hash_state = hk_hash_graphics_state,
+   .hash_state_with_hints = hk_hash_graphics_state_with_hints,
    .compile = hk_compile_shaders,
    .deserialize = hk_deserialize_api_shader,
    .cmd_set_dynamic_graphics_state = vk_cmd_set_dynamic_graphics_state,
