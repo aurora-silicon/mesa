@@ -209,7 +209,8 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
                 DRM_ASAHI_FEATURE_USERPTR |
                 DRM_ASAHI_FEATURE_USERPTR_NO_MEMLOCK |
                 DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED |
-                DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE;
+                DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE |
+                DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
 
    if (info.caps & DRM_AURORA_CAP_SOFT_FAULTS)
       f |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
@@ -659,6 +660,17 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
    return drmIoctl(dev->fd, cmd, req);
 }
 
+static inline uint64_t
+agx_aurora_v2_ts_va(struct agx_device *dev, const struct drm_asahi_timestamp *ts)
+{
+   if (!ts->handle)
+      return 0;
+   struct agx_bo *bo = agx_lookup_bo(dev, ts->handle);
+   if (!bo || !bo->va || ts->offset + sizeof(uint64_t) > bo->size)
+      return 0;
+   return bo->va->addr + ts->offset;
+}
+
 static int
 agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                      struct agx_submit_virt *virt)
@@ -870,12 +882,39 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          if (has_ta_compute)
             pkt.body.ta_prior_compute = ta_cdm_ord ? ta_cdm_ord : pkt.body.seq;
 
-         if (!agx_aurora_v2_ring_has_space(q, sizeof(pkt))) {
+         struct {
+            struct drm_aurora_sub_hdr hdr;
+            struct drm_aurora_sub_timestamps ts;
+         } ts_sub;
+         bool emit_ts = (r.ts_vtx.start.handle | r.ts_vtx.end.handle |
+                         r.ts_frag.start.handle | r.ts_frag.end.handle) != 0;
+         size_t total_sz = sizeof(pkt);
+         if (emit_ts) {
+            memset(&ts_sub, 0, sizeof(ts_sub));
+            ts_sub.hdr.type = DRM_AURORA_SUB_TIMESTAMPS;
+            ts_sub.hdr.count = 1;
+            ts_sub.hdr.size_bytes = sizeof(ts_sub);
+            ts_sub.ts.ta_start_va = agx_aurora_v2_ts_va(dev, &r.ts_vtx.start);
+            ts_sub.ts.ta_end_va = agx_aurora_v2_ts_va(dev, &r.ts_vtx.end);
+            ts_sub.ts.frag_start_va = agx_aurora_v2_ts_va(dev, &r.ts_frag.start);
+            ts_sub.ts.frag_end_va = agx_aurora_v2_ts_va(dev, &r.ts_frag.end);
+            if (ts_sub.ts.ta_start_va | ts_sub.ts.ta_end_va |
+                ts_sub.ts.frag_start_va | ts_sub.ts.frag_end_va) {
+               total_sz += sizeof(ts_sub);
+               pkt.hdr.size_bytes = total_sz;
+            } else {
+               emit_ts = false;
+            }
+         }
+
+         if (!agx_aurora_v2_ring_has_space(q, total_sz)) {
             errno = ENOSPC;
             ret = -1;
             break;
          }
          agx_aurora_v2_ring_write(q, &pkt, sizeof(pkt));
+         if (emit_ts)
+            agx_aurora_v2_ring_write(q, &ts_sub, sizeof(ts_sub));
          pkts_written++;
       } else if (hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE) {
          struct drm_asahi_cmd_compute c;
@@ -919,12 +958,35 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          if (hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE || prior_cdm != 0)
             pkt.body.prior_compute = prior_cdm ? prior_cdm : pkt.body.seq;
 
-         if (!agx_aurora_v2_ring_has_space(q, sizeof(pkt))) {
+         struct {
+            struct drm_aurora_sub_hdr hdr;
+            struct drm_aurora_sub_timestamps ts;
+         } ts_sub;
+         bool emit_ts = (c.ts.start.handle | c.ts.end.handle) != 0;
+         size_t total_sz = sizeof(pkt);
+         if (emit_ts) {
+            memset(&ts_sub, 0, sizeof(ts_sub));
+            ts_sub.hdr.type = DRM_AURORA_SUB_TIMESTAMPS;
+            ts_sub.hdr.count = 1;
+            ts_sub.hdr.size_bytes = sizeof(ts_sub);
+            ts_sub.ts.compute_start_va = agx_aurora_v2_ts_va(dev, &c.ts.start);
+            ts_sub.ts.compute_end_va = agx_aurora_v2_ts_va(dev, &c.ts.end);
+            if (ts_sub.ts.compute_start_va | ts_sub.ts.compute_end_va) {
+               total_sz += sizeof(ts_sub);
+               pkt.hdr.size_bytes = total_sz;
+            } else {
+               emit_ts = false;
+            }
+         }
+
+         if (!agx_aurora_v2_ring_has_space(q, total_sz)) {
             errno = ENOSPC;
             ret = -1;
             break;
          }
          agx_aurora_v2_ring_write(q, &pkt, sizeof(pkt));
+         if (emit_ts)
+            agx_aurora_v2_ring_write(q, &ts_sub, sizeof(ts_sub));
          pkts_written++;
       }
 
