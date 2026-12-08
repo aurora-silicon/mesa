@@ -209,8 +209,7 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
                 DRM_ASAHI_FEATURE_USERPTR |
                 DRM_ASAHI_FEATURE_USERPTR_NO_MEMLOCK |
                 DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED |
-                DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE |
-                DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH;
+                DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE;
 
    if (info.caps & DRM_AURORA_CAP_SOFT_FAULTS)
       f |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
