@@ -1195,6 +1195,7 @@ static inline bool
 agx_chip_has_separate_ds_attachment_access(enum agx_chip chip)
 {
    return agx_chip_native_or_m5(chip);
+}
 
 /* Whether Borealis exposes VK_EXT_border_color_swizzle's
  * borderColorSwizzleFromImage. Descriptor generation 9 (native AGX3:
