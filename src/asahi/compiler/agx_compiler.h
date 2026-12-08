@@ -37,6 +37,12 @@ extern "C" {
  */
 #define AGX_M5_RT_REGISTER_BUDGET 160u
 
+/* Register budget, in halves, of AGX3B (G17P) compute kernels that use native
+ * ray traversal: 144 halves admits 704 resident threads/core (vs 512 at 192
+ * halves, +37.5% resident waves) to hide BVH traversal latency.
+ */
+#define AGX_AGX3B_RT_REGISTER_BUDGET 144u
+
 /* u0-u255 inclusive, as pairs of 16-bits */
 #define AGX_NUM_UNIFORMS (512)
 
@@ -504,6 +510,11 @@ typedef struct {
    /* NIR permits either sign for a zero result of this floating add. */
    bool no_signed_zero : 1;
 
+   /* NIR forbids contracting this floating operation with a consumer (e.g.
+    * SPIR-V NoContraction / nir_fp_exact); keep the intermediate f32 rounding
+    * step instead of fusing into a direct-to-bf16 instruction. */
+   bool no_contraction : 1;
+
    /* FCMPSEL: a selected immediate was folded as a minifloat by the optimizer
     * (AGX3C 32-bit fself or AGX3B tied min/max), rather than raw integer bits. */
    bool fcmpsel_minifloat_select : 1;
@@ -769,6 +780,9 @@ typedef struct {
       AGX_M5_SAMPLE_SCHED_DEFAULT = 0,
       AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
    } sample_sched_mode;
+
+   /* Run agx_hoist_loads on this M5 vertex or fragment program. */
+   bool m5_hoist_loads;
 
    /* A remat-only spill pass left a value in memory. The remat-only spiller
     * keeps every value it cannot rematerialize in a register, so this is a
@@ -1362,12 +1376,20 @@ bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
 /* Whether an M5 main-program FADD/FMUL/FFMA is a native uniform-operand form
  * (agx3_uniform_float_encode). */
 bool agx3_m5_float_native_uniform(const agx_context *ctx, const agx_instr *I);
+bool agx3_float_native_uniform(const agx_context *ctx, const agx_instr *I);
 
 /* Whether replacing source s of an M5 main-program FADD/FMUL/FFMA with
  * `uniform` gives a native uniform-operand form (agx3_uniform_float_encode). */
 bool agx3_m5_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
                                    unsigned s, unsigned uniform,
                                    enum agx_size size);
+
+/* Whether replacing source s of an AGX3B main-program float ALU op with
+ * `uniform` gives a native uniform-operand form (agx3_uniform_float_encode /
+ * agx3_uniform_half_encode). */
+bool agx3b_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
+                                 unsigned s, unsigned uniform,
+                                 enum agx_size size);
 
 /* Whether an M5 main-program 32-bit ICMPSEL is a native uniform-operand form
  * (agx3_isel_encode). */
@@ -1431,6 +1453,7 @@ unsigned agx_licm_demand_bound(agx_context *ctx, unsigned demand,
                                unsigned max_possible_regs);
 bool agx_opt_sink_immediates(agx_context *ctx);
 void agx_opt_cse_bounded(agx_context *ctx);
+bool agx_opt_cse_bounded_cap(agx_context *ctx, unsigned max_demand);
 bool agx_can_rematerialize_uniform(const agx_context *ctx, const agx_instr *I);
 bool agx_has_uniform_store(const agx_context *ctx);
 void agx_opt_compact_constants(agx_context *ctx);
@@ -1517,7 +1540,7 @@ agx_trial_coalesces_split(const agx_context *ctx, const agx_instr *I)
 {
    return ((ctx->occupancy_remat_cap && ctx->stage == MESA_SHADER_FRAGMENT) ||
            (ctx->compute_split_remat && ctx->stage == MESA_SHADER_COMPUTE)) &&
-          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          agx_isa_is_agx3(ctx->key->dev.encoding) &&
           !ctx->key->dev.emit_agx3d && I->op == AGX_OPCODE_SPLIT &&
           I->src[0].kill;
 }
@@ -1527,6 +1550,8 @@ bool agx_m5_sampled_sched_better(const struct agx_shader_info *base,
                                  const struct agx_shader_info *cand);
 bool agx_m5_fragment_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
+bool agx_unroll_tie_prefers_narrower(const struct agx_shader_info *base,
+                                     const struct agx_shader_info *cand);
 
 void agx_spill(agx_context *ctx, unsigned k, bool remat_only);
 bool agx_fold_agx3_spill_constant_phis(agx_context *ctx);

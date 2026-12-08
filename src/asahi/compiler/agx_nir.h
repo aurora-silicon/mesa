@@ -56,6 +56,7 @@ bool agx_nir_lower_divmod64(struct nir_shader *shader, bool native_add64);
 bool agx_nir_lower_algebraic_late(struct nir_shader *shader);
 bool agx_nir_avoid_square_overflow(struct nir_shader *shader);
 bool agx_nir_lower_f2bf_rtne(struct nir_shader *shader);
+bool agx_nir_lower_bf2f(struct nir_shader *shader);
 bool agx_nir_lower_float8(struct nir_shader *shader);
 bool agx_nir_lower_g17p_tile_samples(struct nir_shader *s, unsigned nr_samples);
 bool agx_nir_lower_g18_tile_samples(struct nir_shader *s, unsigned nr_samples);
@@ -132,8 +133,13 @@ bool agx_nir_opt_bitfield_slices(struct nir_shader *s);
 bool agx_nir_opt_redundant_shift_masks(struct nir_shader *shader);
 bool agx_nir_reassociate_loop_invariant_eq(struct nir_shader *shader);
 bool agx_nir_opt_sink_past_loops(struct nir_shader *shader);
+bool agx_nir_opt_sink_past_loops_for_encoding(struct nir_shader *shader,
+                                              enum agx_isa_encoding encoding);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
+bool agx_nir_opt_licm_for_encoding(struct nir_shader *shader,
+                                   enum agx_isa_encoding encoding,
+                                   unsigned budget, bool cap_rt_compute);
 bool agx_nir_opt_licm_agx2_integer(struct nir_shader *shader, unsigned budget);
 bool agx_nir_opt_licm_direct_sfu(struct nir_shader *shader, unsigned budget);
 bool agx_nir_opt_licm_direct_const_loads(struct nir_shader *shader,
@@ -146,6 +152,7 @@ bool agx_nir_opt_const_loop_unroll(struct nir_shader *shader,
 bool agx_nir_lower_fminmax(struct nir_shader *s, bool ftz_only);
 bool agx_nir_lower_fminmax_signed_zero(struct nir_shader *s, bool ftz_only);
 bool agx_nir_lower_g18_ftz(struct nir_shader *s);
+bool agx_nir_drop_operand_flushes(struct nir_shader *s);
 bool agx_nir_lower_word_bounds(struct nir_shader *s);
 bool agx_nir_share_bounds(struct nir_shader *s, bool size_below_u32_max);
 bool agx_nir_lower_atomics(struct nir_shader *s, bool native_fadd);
@@ -423,7 +430,7 @@ bool agx_nir_lower_monolithic_msaa_agx2(struct nir_shader *shader, uint8_t nr_sa
 bool agx_nir_lower_denorm_preserve(struct nir_shader *shader);
 bool agx_nir_lower_fma_rte(struct nir_shader *shader, enum agx_chip chip);
 bool agx_nir_lower_ffma_weak(struct nir_shader *shader);
-bool agx_nir_lower_bitfield_u2f(struct nir_shader *shader);
+bool agx_nir_lower_bitfield_u2f(struct nir_shader *shader, bool keep_u8_bytes);
 struct nir_def *agx_nir_fma_rte_fixup(struct nir_builder *b, struct nir_def *a,
                                     struct nir_def *c, struct nir_def *z,
                                     struct nir_def *native);

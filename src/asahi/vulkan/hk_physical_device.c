@@ -1178,6 +1178,20 @@ hk_image_view_min_lod_supported(const struct hk_instance *instance,
           agx_chip_native_or_m5(chip);
 }
 
+static uint64_t
+hk_sparse_address_space_size(const struct agx_device *dev)
+{
+   /* Sparse buffers come out of main_heap, never extra_heap: report what is
+    * free there after the fixed reservations and the capture/replay heap.
+    * M5's SPTM scratch-fill budget caps each device lower still
+    * (hk_reserve_sparse_scratch()).
+    */
+   uint64_t size = dev->main_heap.free_size;
+   if (agx_chip_g17_m5(dev->chip))
+      size = MIN2(size, HK_M5_SPARSE_ADDR_SPACE_SIZE);
+   return size;
+}
+
 static void
 hk_get_device_properties(const struct agx_device *dev,
                          const struct hk_instance *instance,
@@ -1192,10 +1206,13 @@ hk_get_device_properties(const struct agx_device *dev,
    const bool texel_buffer_single_texel_alignment =
       hk_descriptor_generation_is_agx2(descriptor_generation) ||
       agx_chip_agx3_path(dev->chip);
-   /* Gen1 mesh on G15/G16G stays capped at 256 until larger workgroups are
-    * qualified there; G17P is qualified up to 1024 invocations per workgroup. */
+   /* Gen1 mesh on G15C stays capped at 256 until larger workgroups
+    * are qualified there; G15G, G15S, G16G and G17P are qualified up to 1024
+    * invocations per workgroup. */
    const uint32_t mesh_threads =
-      (agx_chip_gen1_mesh(dev->chip) && dev->chip != AGX_CHIP_G17P) ? 256 : 1024;
+      (agx_chip_gen1_mesh(dev->chip) && dev->chip != AGX_CHIP_G17P &&
+       dev->chip != AGX_CHIP_G15G && dev->chip != AGX_CHIP_G15S &&
+       dev->chip != AGX_CHIP_G16G) ? 256 : 1024;
 
    /* Note: update nir_shader_compiler_options.max_samples when changing this. */
    const VkSampleCountFlagBits sample_counts =
@@ -1296,9 +1313,7 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxMemoryAllocationCount = UINT32_MAX,
       .maxSamplerAllocationCount = 1 << 20,
       .bufferImageGranularity = 0x400,
-      .sparseAddressSpaceSize = agx_chip_g17_m5(dev->chip)
-                                   ? HK_M5_SPARSE_ADDR_SPACE_SIZE
-                                   : HK_SPARSE_ADDR_SPACE_SIZE,
+      .sparseAddressSpaceSize = hk_sparse_address_space_size(dev),
       /* The classic AGX2 root upload has one USC uniform record, limited
        * to 64 halfwords, so it keeps upstream's eight-set limit. The native
        * root loader (hk_agx3_g17p_root_range()) takes all sixteen sets and
@@ -1986,7 +2001,8 @@ hk_codegen_env_hash(void)
    const char *list[512];
    unsigned n = 0;
    for (char **e = environ; e && *e && n < ARRAY_SIZE(list); ++e) {
-      if (strncmp(*e, "AGX_", 4) && strncmp(*e, "HK_", 3) &&
+      if (strncmp(*e, "AGX_", 4) && strncmp(*e, "AURORA_", 7) &&
+          strncmp(*e, "BRL_", 4) && strncmp(*e, "HK_", 3) &&
           strncmp(*e, "ASAHI_", 6))
          continue;
       const char *eq = strchr(*e, '=');
@@ -1997,11 +2013,17 @@ hk_codegen_env_hash(void)
          for (size_t o = 0; o + l <= name_len && !skip; ++o)
             skip = !strncmp(*e + o, runtime_only[i], l);
       }
-      /* HK_PERFTEST includes code-generation choices such as noborder.
-       * HK_FRAME_ANATOMY_DUMP writes NIR only for shaders it compiles, so a
-       * warm cache would leave the dump empty. */
-      if (!skip || (name_len == strlen("HK_PERFTEST") &&
-                    !strncmp(*e, "HK_PERFTEST", name_len)) ||
+      /* BRL_PERFTEST / HK_PERFTEST include code-generation choices such as
+       * noborder. BRL_FRAME_ANATOMY_DUMP / HK_FRAME_ANATOMY_DUMP write NIR
+       * only for shaders they compile, so a warm cache would leave the dump
+       * empty. */
+      if (!skip ||
+          (name_len == strlen("BRL_PERFTEST") &&
+           !strncmp(*e, "BRL_PERFTEST", name_len)) ||
+          (name_len == strlen("HK_PERFTEST") &&
+           !strncmp(*e, "HK_PERFTEST", name_len)) ||
+          (name_len == strlen("BRL_FRAME_ANATOMY_DUMP") &&
+           !strncmp(*e, "BRL_FRAME_ANATOMY_DUMP", name_len)) ||
           (name_len == strlen("HK_FRAME_ANATOMY_DUMP") &&
            !strncmp(*e, "HK_FRAME_ANATOMY_DUMP", name_len)))
          list[n++] = *e;
@@ -2563,8 +2585,13 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
 
    hk_physical_device_init_pipeline_cache(pdev);
 
-   const char *hk_sysmem = os_get_option("HK_SYSMEM");
-   if (hk_sysmem) {
+   /* Prefer BRL_SYSMEM; fall back to legacy HK_SYSMEM when unset
+    * (LEGACY-ASAHI(2027-02-28)). Explicit empty BRL_SYSMEM suppresses an
+    * inherited HK_SYSMEM without zeroing pdev->sysmem. */
+   const char *hk_sysmem = os_get_option("BRL_SYSMEM");
+   if (hk_sysmem == NULL)
+      hk_sysmem = os_get_option("HK_SYSMEM");
+   if (hk_sysmem && *hk_sysmem) {
       uint64_t sysmem = strtoll(hk_sysmem, NULL, 10);
       if (sysmem != LLONG_MIN && sysmem != LLONG_MAX) {
          pdev->sysmem = sysmem;

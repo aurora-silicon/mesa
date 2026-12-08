@@ -611,6 +611,13 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 }
 
 void
+hk_sync_promote_heap_reset(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+}
+
+void
 hk_flush_query_resets(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    (void)cmd;
@@ -621,6 +628,14 @@ hk_flush_query_resets(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 /* No robust-index repairs are queued here. */
 void
 hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    (void)cmd;
    (void)cs;

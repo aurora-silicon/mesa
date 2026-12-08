@@ -535,6 +535,7 @@ agx_batch_init(struct agx_context *ctx,
    batch->initialized = false;
    batch->native_rejected = false;
    batch->compute_dropped = false;
+   batch->render_dropped = false;
    batch->draws_refused = 0;
    batch->draws = 0;
    batch->g17g_prims = 0;
@@ -609,7 +610,7 @@ agx_batch_print_stats(struct agx_device *dev, struct agx_batch *batch)
                 (ts->comp_end - ts->comp_start) * 1e6 / hz);
    }
 
-   if (batch->vdm.bo && ts->frag_end > ts->vtx_start) {
+   if (batch->vdm.bo && !batch->render_dropped && ts->frag_end > ts->vtx_start) {
       char fmts[160] = "";
       for (unsigned i = 0; i < batch->key.nr_cbufs; i++) {
          const struct pipe_surface *cb = &batch->key.cbufs[i];
@@ -655,7 +656,7 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
             end_ts = MAX2(end_ts, ts->comp_end);
          }
 
-         if (batch->vdm.bo) {
+         if (batch->vdm.bo && !batch->render_dropped) {
             begin_ts = MIN2(begin_ts, ts->vtx_start);
             end_ts = MAX2(end_ts, ts->frag_end);
          }
@@ -1607,6 +1608,31 @@ agx_submit_ioctl(struct agx_device *dev, struct drm_asahi_submit *submit,
    return ret;
 }
 
+/* The first submission creates the context's kernel queue
+ * (agx_create_context). If the device has none left, the batch is lost
+ * like any refused submission and the context reports a reset. Returns 0 or
+ * the errno of the failed creation.
+ */
+static int
+agx_context_queue(struct agx_context *ctx)
+{
+   if (ctx->queue_id != UINT32_MAX || ctx->any_faults)
+      return 0;
+
+   struct agx_device *dev = agx_device(ctx->base.screen);
+   int error = 0;
+   ctx->queue_id = agx_create_async_command_queue(
+      dev, ctx->virt_ring_idx - 1, &ctx->async_submit);
+   if (ctx->queue_id == UINT32_MAX) {
+      error = errno ? errno : EIO;
+      mesa_loge("aurora: no kernel queue for this context: %s",
+                strerror(error));
+   }
+   /* The context's own queue is also sibling 0 (agx_batch_sibling_queue). */
+   ctx->sib.id[0] = ctx->queue_id;
+   return error;
+}
+
 static bool
 agx_wait_failed_submit(struct agx_device *dev, uint32_t syncobj, bool accepted)
 {
@@ -1651,7 +1677,7 @@ agx_publish_batch_query_state(struct agx_context *ctx, struct agx_batch *batch,
    ctx->batches.query_state[idx].has_cdm =
       !quarantined && batch->cdm.bo && !batch->compute_dropped;
    ctx->batches.query_state[idx].has_vdm =
-      !quarantined && batch->vdm.bo != NULL;
+      !quarantined && batch->vdm.bo && !batch->render_dropped;
    simple_mtx_unlock(&ctx->query_lock);
 }
 
@@ -2171,6 +2197,9 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
                 agx_batch_idx(batch), agx_chip_name(dev->chip));
       if (ctx->batch == batch)
          ctx->batch = NULL;
+      batch->compute_dropped = true;
+      batch->render_dropped = true;
+      util_dynarray_clear(&batch->timestamps);
       agx_batch_mark_submitted(batch);
       agx_batch_cleanup(ctx, batch, false);
       return false;
@@ -2184,11 +2213,12 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
     * the dispatches. A batch that simply has no draws (an ordinary clear)
     * has no refusals and still submits its render. */
    if (render && batch->draws_refused && !batch->draws &&
-       agx_chip_isa_encoding(dev->chip) == AGX_ISA_ENCODING_AGX3C) {
+       agx_chip_hal300_path(dev->chip)) {
       mesa_loge("aurora: dropping a render whose %u draws were all outside the "
                 "native profile on %s; the batch's compute work still runs",
                 batch->draws_refused, agx_chip_name(dev->chip));
       render = NULL;
+      batch->render_dropped = true;
       /* With no compute either, nothing is left to submit: an empty
        * command buffer is an EINVAL from the M5 kernel. */
       if (!compute)
@@ -2247,6 +2277,9 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
                 agx_batch_idx(batch), agx_chip_name(dev->chip));
       if (ctx->batch == batch)
          ctx->batch = NULL;
+      batch->compute_dropped = true;
+      batch->render_dropped = true;
+      util_dynarray_clear(&batch->timestamps);
       agx_batch_mark_submitted(batch);
       agx_batch_cleanup(ctx, batch, false);
       return false;
@@ -2297,10 +2330,13 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       malloc(MAX2(bo_count, 1) * sizeof(*shared_bos));
    struct util_dynarray cmdbuf = UTIL_DYNARRAY_INIT;
 
-   if (!syncs || !shared_bos || ctx->any_faults) {
+   int queue_error = agx_context_queue(ctx);
+
+   if (!syncs || !shared_bos || ctx->any_faults || queue_error) {
       agx_retire_failed_submit(ctx, batch, syncs, shared_bos, 0, NULL,
-                               &cmdbuf, ctx->any_faults ? EIO : ENOMEM, 0, 0,
-                               0);
+                               &cmdbuf,
+                               queue_error ? queue_error :
+                               ctx->any_faults ? EIO : ENOMEM, 0, 0, 0);
       return;
    }
 
@@ -3356,9 +3392,12 @@ agx_submit_pending(struct agx_context *ctx)
       malloc(MAX2(total_bo_count, 1) * sizeof(*shared_bos));
    struct util_dynarray cmdbuf = UTIL_DYNARRAY_INIT;
 
-   if (!syncs || !shared_bos || ctx->any_faults) {
+   const int queue_error = agx_context_queue(ctx);
+   if (!syncs || !shared_bos || ctx->any_faults || queue_error) {
       agx_retire_failed_pending(ctx, entries, count, syncs, shared_bos, 0, NULL,
-                                &cmdbuf, ctx->any_faults ? EIO : ENOMEM, 0);
+                                &cmdbuf,
+                                queue_error ? queue_error :
+                                ctx->any_faults ? EIO : ENOMEM, 0);
       util_dynarray_fini(&pending);
       return;
    }

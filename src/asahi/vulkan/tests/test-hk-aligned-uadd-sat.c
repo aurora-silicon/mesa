@@ -1347,6 +1347,659 @@ test_cleanup_amul_ushr_mask(void)
    ralloc_free(b.shader);
 }
 
+/* Unaligned bounded loads sharing a uadd_sat base (e.g. ByteAddressBuffer.Load4
+ * or stride-12 float3 arrays where hk_nir_lower_aligned_uadd_sat cannot prove
+ * alignment) merge into vec4 loads sharing one usub_sat(size, X) bound,
+ * including chained uadd_sat(uadd_sat(X, c1), c2) offsets. */
+static void
+test_merge_unaligned_uadd_sat_same_base(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "merge_unaligned_uadd_sat");
+   nir_def *base = make_input_u64(&b, 0);
+   nir_def *x = make_input_u32(&b, 8);
+   nir_def *size = make_input_u32(&b, 12);
+
+   nir_def *off4 = nir_uadd_sat(&b, x, nir_imm_int(&b, 4));
+   nir_def *off8 = nir_uadd_sat(&b, off4, nir_imm_int(&b, 4));
+   nir_def *off12 = nir_uadd_sat(&b, x, nir_imm_int(&b, 12));
+   nir_def *off16 = nir_uadd_sat(&b, x, nir_imm_int(&b, 16));
+   nir_def *off20 = nir_uadd_sat(&b, off16, nir_imm_int(&b, 4));
+   nir_def *off24 = nir_uadd_sat(&b, x, nir_imm_int(&b, 24));
+   nir_def *off28 = nir_uadd_sat(&b, off24, nir_imm_int(&b, 4));
+
+   nir_def *offs[8] = {x, off4, off8, off12, off16, off20, off24, off28};
+   nir_def *w[8];
+   for (unsigned i = 0; i < 8; i++) {
+      w[i] = nir_load_global_bounded(&b, 1, 32, base, offs[i], size,
+                                     .align_mul = 4,
+                                     .access = ACCESS_CAN_REORDER);
+   }
+   store_at(&b, 0x200000000ull, nir_vec4(&b, w[0], w[1], w[2], w[3]));
+   store_at(&b, 0x200000010ull, nir_vec4(&b, w[4], w[5], w[6], w[7]));
+
+   bool merged = false;
+   NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   CHECK(merged);
+   nir_validate_shader(b.shader, "merge_unaligned_uadd_sat");
+
+   struct shader_counts c = count_ops(b.shader);
+   CHECK(c.load_global_bounded == 0);
+   CHECK(c.load_global == 2);
+   CHECK(c.usub_sat == 1);
+   CHECK(c.uadd_sat == 1);
+   CHECK(c.bounds_agx == 8);
+
+   nir_intrinsic_instr *st0 = find_store_at(b.shader, 0x200000000ull);
+   nir_intrinsic_instr *st1 = find_store_at(b.shader, 0x200000010ull);
+   CHECK(st0 && st1);
+   nir_scalar rem0 =
+      nir_scalar_chase_alu_src(nir_scalar_resolved(st0->src[0].ssa, 0), 2);
+   CHECK(nir_scalar_is_alu(rem0) && nir_scalar_alu_op(rem0) == nir_op_usub_sat);
+   for (unsigned j = 0; j < 4; j++) {
+      nir_scalar l0 = nir_scalar_resolved(st0->src[0].ssa, j);
+      nir_scalar l1 = nir_scalar_resolved(st1->src[0].ssa, j);
+      CHECK(nir_scalar_is_alu(l0) && nir_scalar_alu_op(l0) == nir_op_bounds_agx);
+      CHECK(nir_scalar_is_alu(l1) && nir_scalar_alu_op(l1) == nir_op_bounds_agx);
+      CHECK(nir_scalar_as_uint(nir_scalar_chase_alu_src(l0, 1)) == 4u * (j + 1));
+      CHECK(nir_scalar_as_uint(nir_scalar_chase_alu_src(l1, 1)) ==
+            16u + 4u * (j + 1));
+      CHECK(nir_scalar_equal(nir_scalar_chase_alu_src(l0, 2), rem0));
+      CHECK(nir_scalar_equal(nir_scalar_chase_alu_src(l1, 2), rem0));
+   }
+   ralloc_free(b.shader);
+}
+
+/* Non-zero starting uadd_sat offset + reverse program order + narrow 16-bit
+ * elements, plus rejection of mixed uadd_sat and wrapping iadd on unaligned
+ * bases. */
+static void
+test_merge_unaligned_uadd_sat_edges(void)
+{
+   /* 1. Reverse program order with nonzero sat_k0 = 8. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "merge_sat_reverse");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *x = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+
+      nir_def *l1 = nir_load_global_bounded(&b, 1, 32, base,
+                                            nir_uadd_sat(&b, x, nir_imm_int(&b, 12)),
+                                            size, .align_mul = 4,
+                                            .access = ACCESS_CAN_REORDER);
+      nir_def *l0 = nir_load_global_bounded(&b, 1, 32, base,
+                                            nir_uadd_sat(&b, x, nir_imm_int(&b, 8)),
+                                            size, .align_mul = 4,
+                                            .access = ACCESS_CAN_REORDER);
+      store_at(&b, 0x200000000ull, nir_vec2(&b, l0, l1));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "merge_sat_reverse");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 1);
+      CHECK(c.usub_sat == 1);
+      CHECK(c.uadd_sat == 1);
+      CHECK(c.bounds_agx == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Narrow 16-bit unaligned uadd_sat loads merge to one 64-bit load. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "merge_sat_16bit");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *x = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+
+      nir_def *h[4];
+      for (unsigned i = 0; i < 4; i++) {
+         nir_def *off = i ? nir_uadd_sat(&b, x, nir_imm_int(&b, i * 2)) : x;
+         h[i] = nir_load_global_bounded(&b, 1, 16, base, off, size,
+                                        .align_mul = 2,
+                                        .access = ACCESS_CAN_REORDER);
+      }
+      store_at(&b, 0x200000000ull,
+               nir_pack_32_2x16_split(&b, nir_iadd(&b, h[0], h[1]),
+                                      nir_iadd(&b, h[2], h[3])));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "merge_sat_16bit");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 1);
+      CHECK(c.usub_sat == 1);
+      CHECK(c.uadd_sat == 0);
+      unsigned uge_checks = 0;
+      uint32_t seen_imms = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_uge) {
+               nir_scalar s1 = nir_scalar_resolved(alu->src[1].src.ssa,
+                                                   alu->src[1].swizzle[0]);
+               CHECK(nir_scalar_is_const(s1));
+               uint32_t imm = nir_scalar_as_uint(s1);
+               CHECK(imm == 2 || imm == 4 || imm == 6 || imm == 8);
+               seen_imms |= 1u << imm;
+               uge_checks++;
+            }
+         }
+      }
+      CHECK(uge_checks == 4);
+      CHECK(seen_imms == ((1u << 2) | (1u << 4) | (1u << 6) | (1u << 8)));
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Mixed uadd_sat and wrapping iadd must NOT merge without alignment. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "merge_sat_mixed_reject");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *x = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+
+      nir_def *l0 = nir_load_global_bounded(&b, 1, 32, base,
+                                            nir_uadd_sat(&b, x, nir_imm_int(&b, 4)),
+                                            size, .align_mul = 4,
+                                            .access = ACCESS_CAN_REORDER);
+      nir_def *l1 = nir_load_global_bounded(&b, 1, 32, base,
+                                            nir_iadd_imm(&b, x, 8), size,
+                                            .align_mul = 4,
+                                            .access = ACCESS_CAN_REORDER);
+      store_at(&b, 0x200000000ull, nir_vec2(&b, l0, l1));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(!merged);
+      nir_validate_shader(b.shader, "merge_sat_mixed_reject");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 2);
+      CHECK(c.load_global == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Exhaustive boundary-equivalence check for shared usub_sat(size, x_min)
+    * across near-overflow X, size == UINT32_MAX, and multi-unit deltas. */
+   const uint32_t anchors[] = {0, 4, 16, UINT32_MAX - 24};
+   const uint32_t deltas[] = {0, 16};
+   const uint32_t elem_Bs[] = {1, 2, 4};
+   for (unsigned a = 0; a < ARRAY_SIZE(anchors); a++) {
+      const uint32_t sat_k_anchor = anchors[a];
+      for (unsigned d = 0; d < ARRAY_SIZE(deltas); d++) {
+         const uint32_t delta = deltas[d];
+         if (sat_k_anchor > UINT32_MAX - delta)
+            continue;
+         const uint32_t sat_k_u = sat_k_anchor + delta;
+         for (unsigned e = 0; e < ARRAY_SIZE(elem_Bs); e++) {
+            const uint32_t elem_B = elem_Bs[e];
+            const uint32_t count = 4;
+            if (sat_k_u > UINT32_MAX - elem_B * (count - 1))
+               continue;
+            const uint32_t test_xs[] = {
+               0, 1, 4, 8, UINT32_MAX - sat_k_u - 8,
+               UINT32_MAX - sat_k_u - 4, UINT32_MAX - sat_k_u,
+               UINT32_MAX - sat_k_anchor - 4, UINT32_MAX - sat_k_anchor,
+               UINT32_MAX - 4, UINT32_MAX - 1, UINT32_MAX
+            };
+            const uint32_t test_sizes[] = {
+               0, 1, 4, 16, 32, UINT32_MAX - 16, UINT32_MAX - 4,
+               UINT32_MAX - 1, UINT32_MAX
+            };
+            for (unsigned xi = 0; xi < ARRAY_SIZE(test_xs); xi++) {
+               const uint32_t X = test_xs[xi];
+               const uint64_t x0_64 = (uint64_t)X + sat_k_anchor;
+               const uint32_t x_min = x0_64 > UINT32_MAX ? UINT32_MAX : (uint32_t)x0_64;
+               for (unsigned si = 0; si < ARRAY_SIZE(test_sizes); si++) {
+                  const uint32_t sz = test_sizes[si];
+                  const uint32_t rem = sz > x_min ? sz - x_min : 0;
+                  for (unsigned j = 0; j < count; j++) {
+                     const uint64_t off_64 = (uint64_t)X + sat_k_u + j * elem_B;
+                     const uint32_t off = off_64 > UINT32_MAX ? UINT32_MAX : (uint32_t)off_64;
+                     const bool scalar_ok = ((uint64_t)off + elem_B) <= sz;
+                     const bool merged_ok = (delta + (j + 1) * elem_B) <= rem;
+                     CHECK(scalar_ok == merged_ok);
+                  }
+               }
+            }
+         }
+      }
+   }
+}
+
+/* Redundant alignment masks, ByteAddressBuffer word-index roundtrips
+ * amul(iadd(ushr(x, s), k), 1<<s), and upper-bound no-wrap uadd_sat. */
+static void
+test_redundant_iand_word_roundtrip_and_ub_uadd_sat(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "iand_roundtrip_ub");
+   nir_def *x = make_input_u32(&b, 0);
+   nir_def *y = make_input_u32(&b, 4);
+
+   /* Redundant iand on 16B-aligned value strips completely. */
+   nir_def *aligned = nir_ishl_imm(&b, x, 4);
+   nir_def *r0 = nir_iand_imm(&b, aligned, 0xfffffffcu);
+
+   /* Non-redundant iand stays. */
+   nir_def *r1 = nir_iand_imm(&b, y, 0xfffffffcu);
+
+   /* Word-index roundtrip amul(iadd(ushr(x, 2), 3), 4) -> iadd(iand(x, ~3), 12). */
+   nir_def *r2 =
+      nir_amul_imm(&b, nir_iadd_imm(&b, nir_ushr_imm(&b, x, 2), 3), 4);
+
+   /* Upper-bound no-wrap: iand(y, 0x7ff0) + 0x14 cannot overflow uint32_t. */
+   nir_def *r3 =
+      nir_uadd_sat(&b, nir_iand_imm(&b, y, 0x7ff0u), nir_imm_int(&b, 0x14));
+
+   store_at(&b, 0x200000000ull, nir_vec4(&b, r0, r1, r2, r3));
+
+   bool progress = false;
+   NIR_PASS(progress, b.shader, hk_nir_lower_aligned_uadd_sat);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   CHECK(progress);
+   nir_validate_shader(b.shader, "iand_roundtrip_ub");
+
+   struct shader_counts c = count_ops(b.shader);
+   CHECK(c.uadd_sat == 0);
+   CHECK(c.iadd_nuw == 1);
+
+   unsigned amuls = 0, ushrs = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_op op = nir_instr_as_alu(instr)->op;
+         amuls += op == nir_op_amul;
+         ushrs += op == nir_op_ushr;
+      }
+   }
+   CHECK(amuls == 0);
+   CHECK(ushrs == 0);
+
+   nir_intrinsic_instr *st = find_store_at(b.shader, 0x200000000ull);
+   CHECK(st);
+   nir_scalar l0 = nir_scalar_resolved(st->src[0].ssa, 0);
+   CHECK(nir_scalar_is_alu(l0) && nir_scalar_alu_op(l0) == nir_op_ishl);
+   nir_scalar l1 = nir_scalar_resolved(st->src[0].ssa, 1);
+   CHECK(nir_scalar_is_alu(l1) && nir_scalar_alu_op(l1) == nir_op_iand);
+   ralloc_free(b.shader);
+}
+
+/* Multi-term offsets, RW (non-reorderable) SSBO merging + duplicate load
+ * deduplication, store-barrier safety, and shared rem_min with isolated
+ * count==1 sibling units. */
+static void
+test_merge_multi_term_rw_ssbo_dedup_and_sibling(void)
+{
+   /* 1. 2-term RW SSBO loads + duplicate load at +4 + isolated sibling at +24. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "merge_2term_rw_dedup");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *idx0 = make_input_u32(&b, 12);
+      nir_def *idx1 = make_input_u32(&b, 16);
+
+      /* 2-term 64-byte aligned base: (idx0 << 6) + (idx1 << 6). */
+      nir_def *t0 = nir_ishl_imm(&b, idx0, 6);
+      nir_def *t1 = nir_ishl_imm(&b, idx1, 6);
+      nir_def *off0 = nir_iadd(&b, t0, t1);
+      nir_def *off4 = nir_iadd_imm(&b, off0, 4);
+      nir_def *off8 = nir_iadd_imm(&b, off0, 8);
+      nir_def *off12 = nir_iadd_imm(&b, off0, 12);
+      nir_def *off24 = nir_iadd_imm(&b, off0, 24);
+
+      /* Non-reorderable RW SSBO loads (access = 0), including duplicate at +4
+       * and isolated word at +24 within 255B of x_min. */
+      nir_def *w0 = nir_load_global_bounded(&b, 1, 32, base, off0, size,
+                                            .align_mul = 4);
+      nir_def *w1 = nir_load_global_bounded(&b, 1, 32, base, off4, size,
+                                            .align_mul = 4);
+      nir_def *w1_dup = nir_load_global_bounded(&b, 1, 32, base, off4, size,
+                                                .align_mul = 4);
+      nir_def *w2 = nir_load_global_bounded(&b, 1, 32, base, off8, size,
+                                            .align_mul = 4);
+      nir_def *w3 = nir_load_global_bounded(&b, 1, 32, base, off12, size,
+                                            .align_mul = 4);
+      nir_def *w6 = nir_load_global_bounded(&b, 1, 32, base, off24, size,
+                                            .align_mul = 4);
+
+      store_at(&b, 0x200000000ull,
+               nir_vec4(&b, w0, nir_iadd(&b, w1, w1_dup), w2, nir_iadd(&b, w3, w6)));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "merge_2term_rw_dedup");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 2); /* one vec4 + one scalar sibling at +24 */
+      CHECK(c.load_global_max_comps == 4);
+      CHECK(c.usub_sat == 1);    /* shared across vec4 and +24 sibling */
+      CHECK(c.bounds_agx == 5);  /* dup reuses w1's checked result */
+      ralloc_free(b.shader);
+   }
+
+   /* 2. An intervening store prevents merging RW (non-reorderable) loads across it. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "merge_rw_store_barrier");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *idx = make_input_u32(&b, 12);
+      nir_def *off0 = nir_ishl_imm(&b, idx, 4);
+      nir_def *off4 = nir_iadd_imm(&b, off0, 4);
+
+      nir_def *w0 = nir_load_global_bounded(&b, 1, 32, base, off0, size,
+                                            .align_mul = 4);
+      store_at(&b, 0x200000000ull, w0);
+      nir_def *w1 = nir_load_global_bounded(&b, 1, 32, base, off4, size,
+                                            .align_mul = 4);
+      store_at(&b, 0x200000004ull, w1);
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(!merged);
+      nir_validate_shader(b.shader, "merge_rw_store_barrier");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 2);
+      CHECK(c.load_global == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Bounded reads with uadd_sat(x, 4) and wrapping iadd(x, 4) share the
+    * same normalized term and offset.constant (4), but diverge when x + 4 wraps
+    * 2^32. The duplicate pass must keep them distinct while still deduplicating
+    * identical uadd_sat(x, 4) reads. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "dedup_distinct_sat_wrap");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *x = make_input_u32(&b, 12);
+
+      nir_def *off_sat = nir_uadd_sat(&b, x, nir_imm_int(&b, 4));
+      nir_def *off_wrap = nir_iadd_imm(&b, x, 4);
+
+      nir_def *w_sat = nir_load_global_bounded(
+         &b, 1, 32, base, off_sat, size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w_wrap = nir_load_global_bounded(
+         &b, 1, 32, base, off_wrap, size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+
+      store_at(&b, 0x200000000ull, nir_vec2(&b, w_sat, w_wrap));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      CHECK(!merged);
+      nir_validate_shader(b.shader, "dedup_distinct_sat_wrap");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 2);
+      CHECK(c.load_global == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Identical uadd_sat(x, 4) bounded reads (matching both offset.constant
+    * and unsat_const) still deduplicate, while a wrapping iadd(x, 4) stays
+    * separate. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "dedup_same_sat_keep_wrap");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *x = make_input_u32(&b, 12);
+
+      nir_def *off_sat1 = nir_uadd_sat(&b, x, nir_imm_int(&b, 4));
+      nir_def *off_sat2 = nir_uadd_sat(&b, x, nir_imm_int(&b, 4));
+      nir_def *off_wrap = nir_iadd_imm(&b, x, 4);
+
+      nir_def *w_sat1 = nir_load_global_bounded(
+         &b, 1, 32, base, off_sat1, size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w_sat2 = nir_load_global_bounded(
+         &b, 1, 32, base, off_sat2, size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w_wrap = nir_load_global_bounded(
+         &b, 1, 32, base, off_wrap, size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+
+      store_at(&b, 0x200000000ull,
+               nir_vec2(&b, nir_iadd(&b, w_sat1, w_sat2), w_wrap));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "dedup_same_sat_keep_wrap");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 2);
+      CHECK(c.load_global == 0);
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+test_amul_ub_and_non_adjacent_rem_sharing(void)
+{
+   /* 1. amul(iand(idx, 0xff), 24) has exact upper bound 255*24 = 6120 (which
+    *    cannot wrap when adding 12 even though stride 24 is only 8-byte
+    *    aligned). Lower uadd_sat and merge all 4 words into a vec4. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "amul_ub_non_pow2");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *idx = nir_iand_imm(&b, make_input_u32(&b, 12), 0xff);
+      nir_def *off0 = nir_amul_imm(&b, idx, 24);
+
+      nir_def *w[4];
+      for (unsigned j = 0; j < 4; j++) {
+         nir_def *off = j ? nir_uadd_sat(&b, off0, nir_imm_int(&b, j * 4)) : off0;
+         w[j] = nir_load_global_bounded(
+            &b, 1, 32, base, off, size,
+            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      }
+      store_at(&b, 0x200000000ull, nir_vec4(&b, w[0], w[1], w[2], w[3]));
+
+      bool lowered = false;
+      NIR_PASS(lowered, b.shader, hk_nir_lower_aligned_uadd_sat);
+      CHECK(lowered);
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "amul_ub_non_pow2");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.uadd_sat == 0);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 1);
+      CHECK(c.load_global_max_comps == 4);
+      CHECK(c.usub_sat == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative: unbounded amul(idx, 24) can wrap 2^32 when adding 12
+    *    (24 is only 8-byte aligned), so uadd_sat(..., 12) must stay uadd_sat. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "amul_unbounded_wrap");
+      nir_def *off0 = nir_amul_imm(&b, make_input_u32(&b, 12), 24);
+      nir_def *sat12 = nir_uadd_sat(&b, off0, nir_imm_int(&b, 12));
+      store_at(&b, 0x200000000ull, sat12);
+
+      bool lowered = false;
+      NIR_PASS(lowered, b.shader, hk_nir_lower_aligned_uadd_sat);
+      CHECK(!lowered);
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.uadd_sat == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Purely scalar non-adjacent sibling fields (x+0, x+12, x+24) with no
+    *    merged vector unit stay load_global_bounded so soft-fault lowering can
+    *    hoist uniform usub_sat(size, 3) into the preamble instead of emitting
+    *    a dynamic per-thread usub_sat in the main program. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "scalar_only_keeps_bounded");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *x = nir_ishl_imm(&b, make_input_u32(&b, 12), 6);
+
+      nir_def *w0 = nir_load_global_bounded(
+         &b, 1, 32, base, x, size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w1 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 12), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w2 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 24), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      store_at(&b, 0x200000000ull, nir_vec3(&b, w0, w1, w2));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(!merged);
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 3);
+      CHECK(c.usub_sat == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Multi-window rem sharing past 255 bytes: two 256-byte-separated groups
+    *    of merged pairs (x+0/+4/+12/+16 and x+256/+260/+268/+272) share one
+    *    rem per window (2 usub_sat instead of 4). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "multi_window_rem_sharing");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *x = nir_ishl_imm(&b, make_input_u32(&b, 12), 9); /* 512B aligned */
+
+      const uint32_t offs[8] = { 0, 4, 12, 16, 256, 260, 268, 272 };
+      nir_def *w[8];
+      for (unsigned j = 0; j < 8; j++) {
+         nir_def *off = offs[j] ? nir_iadd_imm(&b, x, offs[j]) : x;
+         w[j] = nir_load_global_bounded(
+            &b, 1, 32, base, off, size,
+            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      }
+      store_at(&b, 0x200000000ull, nir_vec4(&b, w[0], w[1], w[2], w[3]));
+      store_at(&b, 0x200000010ull, nir_vec4(&b, w[4], w[5], w[6], w[7]));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "multi_window_rem_sharing");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 4);
+      CHECK(c.usub_sat == 2);
+      CHECK(c.bounds_agx == 8);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. A scalar unit BEFORE the first merged vector unit (x+0 scalar,
+    *    x+8/x+12 vec2) shares the same rem = usub_sat(size, x). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "pre_merged_unit_shares_rem");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *x = nir_ishl_imm(&b, make_input_u32(&b, 12), 6);
+
+      nir_def *w0 = nir_load_global_bounded(
+         &b, 1, 32, base, x, size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w1 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 8), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w2 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 12), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      store_at(&b, 0x200000000ull, nir_vec3(&b, w0, w1, w2));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "pre_merged_unit_shares_rem");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 2);
+      CHECK(c.usub_sat == 1);
+      CHECK(c.bounds_agx == 3);
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Negative: unaligned wrapping non-adjacent siblings must NOT share rem. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "non_adj_wrap_rejected");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *x = make_input_u32(&b, 12);
+
+      nir_def *w0 = nir_load_global_bounded(
+         &b, 1, 32, base, x, size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w1 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 12), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w2 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 24), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      store_at(&b, 0x200000000ull, nir_vec3(&b, w0, w1, w2));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(!merged);
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 3);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -1369,6 +2022,11 @@ main(void)
    test_merge_narrow_16bit_and_8bit_bounded_loads();
    test_pre_lower_vectorize_preserves_robust_ssbo_granularity();
    test_cleanup_amul_ushr_mask();
+   test_merge_unaligned_uadd_sat_same_base();
+   test_merge_unaligned_uadd_sat_edges();
+   test_redundant_iand_word_roundtrip_and_ub_uadd_sat();
+   test_merge_multi_term_rw_ssbo_dedup_and_sibling();
+   test_amul_ub_and_non_adjacent_rem_sharing();
    glsl_type_singleton_decref();
    return 0;
 }

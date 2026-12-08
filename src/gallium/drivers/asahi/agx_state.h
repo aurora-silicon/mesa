@@ -465,6 +465,9 @@ struct agx_uncompiled_shader {
       /* Number of bindful textures, images used */
       unsigned nr_bindful_textures, nr_bindful_images;
 
+      /* The shader may load from constant buffer 0 */
+      bool reads_cb0;
+
       /* Texture-table records per image: a texture and a PBE descriptor,
        * plus on G17P the software tail Honeykrisp's storage descriptor
        * carries (see AGX_G17P_IMAGE_ATOMIC_SW_OFFSET).
@@ -729,6 +732,11 @@ struct agx_batch {
    /* M5 left this batch's compute part out of the submission (it had no
     * dispatch), so the GPU wrote no compute timestamps. */
    bool compute_dropped;
+
+   /* HAL300 (M5/G18G) left this batch's render part out of the submission
+    * (all draws were refused, leaving only compute work), so the GPU wrote
+    * no render timestamps. */
+   bool render_dropped;
 
    /* Draws the G17G profile refused. A batch whose render carries none of its
     * draws has nothing valid to rasterize: its VDM stream never received

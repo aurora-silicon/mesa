@@ -907,6 +907,7 @@ struct hk_linked_shader {
     * the tilebuffer, blending, logic ops, partial channel/sample masks, or
     * spilling. Eligible for per-stream opaque/punch-through HSR promotion. */
    bool partial_mrt_opaque_eligible;
+   bool m5_cf_general_varyings_ok;
    uint8_t partial_mrt_written_mask;
 
    /* An inline-blend fragment program that forms its own constant program
@@ -1360,6 +1361,11 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool lower_array_cube_lod_query,
                             bool gen5_shadow_gather_border);
 
+/* Whether hk_nir_lower_descriptors() clamps descriptor array indices to their
+ * binding. Code that relies on a handle staying inside its binding checks
+ * this. */
+bool hk_desc_index_clamped(const struct vk_pipeline_robustness_state *rs);
+
 bool
 hk_nir_lower_descriptors(nir_shader *nir,
                          const struct vk_pipeline_robustness_state *rs,
@@ -1417,6 +1423,7 @@ nir_shader *hk_build_task_mesh_object(enum agx_chip chip);
 
 /* Lower provably non-overflowing 32-bit scalar uadd_sat(term, k) to iadd.nuw. */
 bool hk_nir_lower_aligned_uadd_sat(nir_shader *nir);
+bool hk_nir_merge_bounded_scalar_stores(nir_shader *nir);
 
 /* Lower naturally aligned robust2 UBO loads via 64-byte record (or vec4
  * element) bounds checks. */

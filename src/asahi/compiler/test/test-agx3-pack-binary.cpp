@@ -21061,7 +21061,7 @@ TEST_F(AGX3PackBinary, Agx3bGraphicsDeviceLoadBatchingFragmentAndVertex)
          {2,  AGX_SIZE_32, 2, AGX_FORMAT_I32, 0x3, 4},
          {6,  AGX_SIZE_16, 1, AGX_FORMAT_F16, 0x1, 12},
          {8,  AGX_SIZE_16, 2, AGX_FORMAT_I16, 0x3, 16},
-         {10, AGX_SIZE_16, 1, AGX_FORMAT_I8,  0x1, 20},
+         {10, AGX_SIZE_16, 1, AGX_FORMAT_I8,  0x1, 36},
          {12, AGX_SIZE_32, 4, AGX_FORMAT_I32, 0xf, 24},
          {20, AGX_SIZE_32, 1, AGX_FORMAT_I32, 0x1, 40},
          {22, AGX_SIZE_32, 1, AGX_FORMAT_I32, 0x1, 44},
@@ -21287,7 +21287,7 @@ TEST_F(AGX3PackBinary, Agx3bGraphicsDescriptorDiamondRetiresPriorJoinedBatch)
     * (9 loads => slots 1, 2, 3 each carry join_count = 2). */
    for (unsigned i = 0; i < 9; ++i) {
       agx_device_load_to(b, agx_register(20 + i * 2, AGX_SIZE_32),
-                         agx_uniform(8, AGX_SIZE_64), agx_immediate(10 + i),
+                         agx_uniform(12, AGX_SIZE_64), agx_immediate(10 + i),
                          AGX_FORMAT_I32, 1, 2, false);
    }
 
@@ -22149,5 +22149,308 @@ TEST_F(AGX3PackBinary, OnlyUnconditionalFooterCanCarryPendingResultsPastBackedge
 
       ASSERT_FALSE(pack(b).empty());
       EXPECT_EQ(agx3_native_stats.loop_cf_drains, unconditional ? 0u : 1u);
+   }
+}
+
+TEST_F(AGX3PackBinary, NativeBf16NarrowAndFusedPackWithWaits)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      for (enum agx_opcode op :
+           {AGX_OPCODE_F2BF_AGX3, AGX_OPCODE_FADD_BF16_AGX3,
+            AGX_OPCODE_FMUL_BF16_AGX3, AGX_OPCODE_FFMA_BF16_AGX3}) {
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_index dst = agx_register(1, AGX_SIZE_16);
+         dst.cache = true;
+         agx_index s0 = agx_register(4, AGX_SIZE_32);
+         s0.discard = true;
+         agx_index s1 = agx_register(6, AGX_SIZE_32);
+         s1.cache = true;
+         agx_index s2 = agx_register(8, AGX_SIZE_32);
+
+         if (op == AGX_OPCODE_F2BF_AGX3)
+            agx_f2bf_agx3_to(b, dst, s0);
+         else if (op == AGX_OPCODE_FADD_BF16_AGX3)
+            agx_fadd_bf16_agx3_to(b, dst, s0, s1);
+         else if (op == AGX_OPCODE_FMUL_BF16_AGX3)
+            agx_fmul_bf16_agx3_to(b, dst, s0, s1);
+         else
+            agx_ffma_bf16_agx3_to(b, dst, s0, s1, s2);
+         agx_stop(b);
+
+         agx3_native_stats = {};
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty())
+            << "enc=" << enc << " op=" << op << ": " << agx3_last_pack_refusal();
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u)
+            << "enc=" << enc << " op=" << op;
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, M5SameBaseLoadOrderingWaitsInScoreboard)
+{
+   auto decode_lddev_waits = [](const std::vector<uint8_t> &code) {
+      std::vector<std::pair<uint8_t, uint8_t>> out;
+      unsigned off = 0;
+      while (off < code.size()) {
+         const char *display = NULL;
+         int len = agx3c_instr_length(code.data() + off, code.size() - off,
+                                      &display);
+         EXPECT_GT(len, 0);
+         if (len <= 0)
+            break;
+         uint64_t f[AGX3_MAX_FIELDS] = {};
+         if (agx3_decode(&agx3c_table, code.data() + off, (unsigned)len,
+                         AGX3_MN_lddev, f) >= 0) {
+            uint8_t wait = 0;
+            for (unsigned s = 0; s < 8; ++s) {
+               if (f[60 + s])
+                  wait |= (uint8_t)(1u << s);
+            }
+            out.push_back({(uint8_t)f[12], wait});
+         }
+         off += (unsigned)len;
+      }
+      return out;
+   };
+
+   for (mesa_shader_stage stage :
+        {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
+      /* Ascending same-base pair: zero wait on second load. */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = stage;
+         agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(1),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_stop(b);
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty());
+         const auto lds = decode_lddev_waits(code);
+         ASSERT_EQ(lds.size(), 2u);
+         EXPECT_EQ(lds[1].second, 0u);
+      }
+
+      /* Descending same-base pair: second load waits on first load's slot. */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = stage;
+         agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_stop(b);
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty());
+         const auto lds = decode_lddev_waits(code);
+         ASSERT_EQ(lds.size(), 2u);
+         EXPECT_EQ(lds[1].second, (uint8_t)(1u << (lds[0].first - 1)));
+      }
+
+      /* Overlapping vector [0, 16) then scalar [4, 8): second load waits. */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = stage;
+         agx_index v0 = agx_register(0, AGX_SIZE_32);
+         v0.channels_m1 = 3;
+         agx_device_load_to(b, v0,
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 0xf, 0, false);
+         agx_device_load_to(b, agx_register(8, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(1),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_stop(b);
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty());
+         const auto lds = decode_lddev_waits(code);
+         ASSERT_EQ(lds.size(), 2u);
+         EXPECT_EQ(lds[1].second, (uint8_t)(1u << (lds[0].first - 1)));
+      }
+
+      /* Multi-slot descending wait: two higher-offset loads on distinct slots
+       * followed by a lower-offset load retires both slots in wait_mask. */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = stage;
+         agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(8),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_stop(b);
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty());
+         const auto lds = decode_lddev_waits(code);
+         ASSERT_EQ(lds.size(), 3u);
+         EXPECT_NE(lds[0].first, lds[1].first);
+         EXPECT_EQ(lds[1].second, 0u);
+         EXPECT_EQ(lds[2].second,
+                   (uint8_t)((1u << (lds[0].first - 1)) |
+                             (1u << (lds[1].first - 1))));
+      }
+
+      /* Same base with different dynamic index GPRs: zero wait. */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = stage;
+         agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64),
+                            agx_register(10, AGX_SIZE_32), AGX_FORMAT_I32, 1, 0,
+                            false);
+         agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64),
+                            agx_register(12, AGX_SIZE_32), AGX_FORMAT_I32, 1, 0,
+                            false);
+         agx_stop(b);
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty());
+         const auto lds = decode_lddev_waits(code);
+         ASSERT_EQ(lds.size(), 2u);
+         EXPECT_EQ(lds[1].second, 0u);
+      }
+
+      /* Different bases in descending offsets: zero wait on second load. */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = stage;
+         agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                            agx_uniform(4, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_stop(b);
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty());
+         const auto lds = decode_lddev_waits(code);
+         ASSERT_EQ(lds.size(), 2u);
+         EXPECT_EQ(lds[1].second, 0u);
+      }
+   }
+
+   /* Compute keeps its existing schedule without adding same-base waits. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64),
+                         agx_immediate(4), AGX_FORMAT_I32, 1, 0, false);
+      agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64),
+                         agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty());
+      const auto lds = decode_lddev_waits(code);
+      ASSERT_EQ(lds.size(), 2u);
+      EXPECT_EQ(lds[1].second, 0u);
+   }
+}
+
+TEST_F(AGX3PackBinary, WaitCarrierProtectsInflightR0AcrossEncodings)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      for (const agx_index r0_dst :
+           {agx_register(0, AGX_SIZE_32), agx_register(1, AGX_SIZE_16)}) {
+         SCOPED_TRACE(enc);
+         SCOPED_TRACE(r0_dst.value);
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+
+         /* Slot 1 writes r0 (or r0h); slot 2 writes an unrelated register r2.
+          * The second LDCF to r2 retires slot 2 via agx3_retire_slots_noop(),
+          * whose band(r0, r0, r0) carrier must also wait for slot 1 before
+          * reading and rewriting r0. */
+         agx_device_load_to(
+            b, r0_dst, agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+            r0_dst.size == AGX_SIZE_16 ? AGX_FORMAT_I16 : AGX_FORMAT_I32, 1, 0,
+            false);
+         agx_ldcf_to(b, agx_register(4, AGX_SIZE_32), agx_immediate(1), 1);
+         agx_ldcf_to(b, agx_register(4, AGX_SIZE_32), agx_immediate(2), 1);
+         agx_index live = r0_dst;
+         live.discard = true;
+         agx_iadd_to(b, agx_register(6, r0_dst.size), live, agx_immediate(1),
+                     0);
+         agx_stop(b);
+
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty());
+
+         uint8_t safe[AGX3_ALU_MAX_LENGTH], unsafe[AGX3_ALU_MAX_LENGTH];
+         uint8_t safe_len = 0, unsafe_len = 0;
+         ASSERT_TRUE(
+            agx3_alu_band_identity_wait(enc, 0, 0x3, safe, &safe_len));
+         ASSERT_TRUE(
+            agx3_alu_band_identity_wait(enc, 0, 0x2, unsafe, &unsafe_len));
+
+         EXPECT_NE(std::search(code.begin(), code.end(), safe, safe + safe_len),
+                   code.end());
+         EXPECT_EQ(
+            std::search(code.begin(), code.end(), unsafe, unsafe + unsafe_len),
+            code.end());
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, SplitWaitCarrierProtectsInflightR0)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      /* Slot 1 writes r0, slot 2 writes r1. The 2D LOD query consumes both
+       * registers (wait_mask = 0x3) without staged_sample and splits the wait,
+       * retiring slot 2 via agx3_retire_slots_noop() before the first
+       * coordinate COPY waits on slot 1. That split carrier must also wait on
+       * slot 1 so it cannot clobber r0 while slot 1 is still in flight. */
+      agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, 1, 0, false);
+      agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                         agx_uniform(4, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, 1, 0, false);
+      agx_index dest = agx_register(16, AGX_SIZE_32);
+      dest.channels_m1 = 3;
+      agx_index coord = agx_register(0, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      auto *I = agx_texture_sample_to(
+         b, dest, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0,
+         false, false, false, AGX_GATHER_NONE, false);
+      I->mask = 3;
+      I->query_lod = true;
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty());
+
+      uint8_t safe[AGX3_ALU_MAX_LENGTH], unsafe[AGX3_ALU_MAX_LENGTH];
+      uint8_t safe_len = 0, unsafe_len = 0;
+      ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 0, 0x3, safe, &safe_len));
+      ASSERT_TRUE(
+         agx3_alu_band_identity_wait(enc, 0, 0x2, unsafe, &unsafe_len));
+
+      EXPECT_NE(std::search(code.begin(), code.end(), safe, safe + safe_len),
+                code.end());
+      EXPECT_EQ(
+         std::search(code.begin(), code.end(), unsafe, unsafe + unsafe_len),
+         code.end());
    }
 }

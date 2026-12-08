@@ -1654,25 +1654,21 @@ agx3_emit_uvsw(agx_context *ctx, struct util_dynarray *emission,
 }
 
 /*
- * G18G retire carriers (run 1140). agx3_retire_slots_noop() waits through
- * `band(r0, r0, r0)`, and on AGX3c agx3_alu_band_identity_wait() composes it
- * from the `bit_and r0, ^r0, r0` specimen, whose first source is marked as its
- * last use. Two hazards follow whenever r0 is live across a carrier:
- *  - the carrier ends r0's lifetime (G17P's fix for the same specimen is in
- *    agx3_alu_band_identity_wait());
- *  - the carrier reads and rewrites r0 while an asynchronous result to r0 may
- *    still be in flight on a slot outside its mask (the slot pass never sees
- *    the carrier's r0 access), so the later consumer of r0, which waits that
- *    slot, can find the carrier's stale value instead of the result.
- * Apple's G18G code has no such carrier: its waits sit on the consumers.
- * On AGX3B the same wait hazard arises when a CProg import to r0h is
- * outstanding while an indexed gather retires its descriptor load. Both
- * encodings must wait for the producer of either half before rewriting r0.
+ * Wait-carrier protection for r0. agx3_retire_slots_noop() retires scoreboard
+ * slots through `band(r0, r0, r0)`, which reads and rewrites the full r0 word.
+ * Whenever an asynchronous producer targeting either half of r0 is still in
+ * flight on a slot outside the carrier's wait mask, the slot pass does not see
+ * the carrier's r0 access, so the carrier can read and write back a stale r0
+ * while that producer is still writing it. Both AGX3B and AGX3C must wait for
+ * any in-flight producer of r0 before rewriting r0.
+ *
+ * On AGX3C with emit_agx3d, the carrier also uses the live cached-source form
+ * (agx3_alu_band_identity_live_gpu1) so it does not end r0's lifetime.
  *
  * Both values belong to the agx3_pack_binary() call on this thread, as
  * agx_refusal does in agx_compile.c: shaders compile concurrently.
  */
-static __thread bool agx3_protect_r0_carriers;
+static __thread bool agx3_carrier_live_gpu1;
 static __thread uint16_t agx3_r0_inflight;
 
 __thread struct agx3_native_stats agx3_native_stats;
@@ -1681,7 +1677,7 @@ static bool
 agx3_band_carrier(enum agx_isa_encoding enc, uint16_t reg, uint16_t mask,
                   uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
-   const bool ok = agx3_protect_r0_carriers && enc == AGX_ISA_ENCODING_AGX3C
+   const bool ok = agx3_carrier_live_gpu1
              ? agx3_alu_band_identity_live_gpu1(reg, mask, out, len)
              : agx3_alu_band_identity_wait(enc, reg, mask, out, len);
    agx3_native_stats.wait_carriers += ok;
@@ -6370,6 +6366,40 @@ agx3_translate_mem(enum agx_isa_encoding enc, const agx_instr *I, bool is_store,
    return true;
 }
 
+/* Populate scoreboard ordering metadata for an AGX3 non-coherent device load
+ * using the exact address operands that agx3_translate_mem() encodes. */
+static void
+agx3_fill_slot_load_order(enum agx_isa_encoding enc, const agx_instr *I,
+                          struct agx3_slot_load_order *out)
+{
+   struct agx3_mem_desc d;
+   if (!agx3_translate_mem(enc, I, false, 1, 0, &d))
+      return;
+
+   const unsigned elem_bytes = 1u << (unsigned)d.width;
+   const unsigned span = (unsigned)util_last_bit(d.mask) * elem_bytes;
+   const int64_t start =
+      d.idx_kind == AGX3_MEM_IDX_IMM
+         ? (d.idx_scaled ? ((int64_t)d.elem_idx << d.shift)
+                         : (int64_t)d.byte_off)
+         : (int64_t)d.byte_off;
+   const int64_t end = start + (int64_t)span;
+   if (start < INT32_MIN || end > INT32_MAX || end < start)
+      return;
+
+   *out = (struct agx3_slot_load_order){
+      .active = true,
+      .base_is_uniform = d.base_is_uniform,
+      .has_idx_reg = d.idx_kind == AGX3_MEM_IDX_REG,
+      .idx_signed = d.idx_signed,
+      .idx_shift = d.shift,
+      .base_reg = d.base,
+      .idx_reg = d.idx_reg,
+      .byte_start = (int32_t)start,
+      .byte_end = (int32_t)end,
+   };
+}
+
 /* Translate the shared-memory shape Mesa currently emits. AGX3 preprocessing
  * converts byte offsets to scalar-element indices, matching Apple's grounded
  * ldtg/sttg register-index convention. */
@@ -8653,10 +8683,8 @@ agx3_retire_slots_noop(struct util_dynarray *emission, enum agx_isa_encoding enc
    /* Enforce the precondition above instead of trusting every caller: a
     * result still in flight to r0 joins the mask, so it lands before the
     * carrier reads and rewrites r0 (see agx3_r0_inflight). */
-   if (agx3_protect_r0_carriers) {
-      mask |= agx3_r0_inflight;
-      agx3_r0_inflight &= (uint16_t)~mask;
-   }
+   mask |= agx3_r0_inflight;
+   agx3_r0_inflight &= (uint16_t)~mask;
 
    /* Wait on every slot in the one instruction that reads r0. Retiring the
     * slots one instruction at a time reads and writes r0 while a later slot
@@ -9173,7 +9201,8 @@ agx3_try_control_flow(struct util_dynarray *emission,
     * merge or a backedge, which needs a predecessor-aware analysis this
     * backend does not have, so it is refused.
     */
-   const bool live_begin = enc == AGX_ISA_ENCODING_AGX3C &&
+   const bool live_begin =
+      (enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
       I->op == AGX_OPCODE_BEGIN_CF;
    if (outstanding != 0 &&
        ((!live_begin && I->op == AGX_OPCODE_BEGIN_CF) || is_if || is_while || is_break_if ||
@@ -12351,6 +12380,10 @@ agx3_early_compare_crossable(const agx_instr *I)
    case AGX_OPCODE_FADD:
    case AGX_OPCODE_FMUL:
    case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_F2BF_AGX3:
+   case AGX_OPCODE_FADD_BF16_AGX3:
+   case AGX_OPCODE_FMUL_BF16_AGX3:
+   case AGX_OPCODE_FFMA_BF16_AGX3:
       return true;
    default:
       return false;
@@ -12674,8 +12707,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    if (enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C)
       return false;
 
-   agx3_protect_r0_carriers =
-      enc == AGX_ISA_ENCODING_AGX3B || ctx->key->dev.emit_agx3d;
+   agx3_carrier_live_gpu1 =
+      enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d;
    agx3_r0_inflight = 0;
    agx3_native_stats = (struct agx3_native_stats){0};
 
@@ -14343,6 +14376,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             if (ctx->is_preamble)
                e->prefer_join = true;
          }
+         if (agx_isa_is_agx3(enc) && !ctx->key->dev.emit_agx3d &&
+             !ctx->is_preamble &&
+             (ctx->stage == MESA_SHADER_VERTEX ||
+              ctx->stage == MESA_SHADER_FRAGMENT) &&
+             I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent)
+            agx3_fill_slot_load_order(enc, I, &e->load_order);
          /* Native query-once +0x5fc reads the traversal completion byte on
           * slot8, waiting for the intersect/continue engine on that slot. */
          if (enc == AGX_ISA_ENCODING_AGX3C && I->scs_rt_completion)
@@ -15194,8 +15233,11 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          AGX3_PACK_FAIL();
    }
 
-   /* The previous instruction's asynchronous producer of r0, which joins
-    * agx3_r0_inflight once that instruction has been emitted. */
+   /* The previous instruction's retired wait mask and asynchronous producer
+    * of r0, applied to agx3_r0_inflight once that instruction has been emitted
+    * so split wait carriers inside an instruction still see r0 producers that
+    * the instruction itself has not retired yet. */
+   uint16_t r0_waited = 0;
    uint16_t r0_issued = 0;
 
    bool mesh_allocated = false, mesh_indices_fenced = false;
@@ -15266,6 +15308,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                    !agx3_retire_slots_noop(emission, enc, outstanding))
                   AGX3_REFUSE(I);
                outstanding = 0;
+               agx3_r0_inflight = 0;
+               r0_waited = 0;
+               r0_issued = 0;
                uint8_t bytes[AGX3_PIXEL_MAX_LENGTH], len = 0;
                if (!g17p_mrt_acquired ||
                    !agx3_pixel_release(enc, g17p_mrt.combined_classes, true, 0,
@@ -15318,13 +15363,16 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
 
          /* A wait retires its slots before this instruction issues its own. */
          outstanding &= (uint16_t)~wait;
-         /* r0's in-flight producers for agx3_retire_slots_noop(): the
-          * previous instruction's has issued, and this wait retires what it
-          * names. Tokens below 2 are r0's halves. */
+         /* r0's in-flight producers for agx3_retire_slots_noop(): apply the
+          * previous instruction's wait before its issued producer, and defer
+          * clearing this instruction's wait until after it has been emitted so
+          * any split wait carrier emitted ahead of its main wait still waits
+          * for an in-flight r0 producer. Tokens below 2 are r0's halves. */
+         agx3_r0_inflight &= (uint16_t)~r0_waited;
          agx3_r0_inflight |= r0_issued;
-         agx3_r0_inflight &= (uint16_t)~wait;
+         r0_waited = wait;
          r0_issued = 0;
-         if (agx3_protect_r0_carriers && slot) {
+         if (slot) {
             for (unsigned d = 0; d < sl[instr_index].nr_dsts; ++d) {
                if (sl[instr_index].dst[d] < 2)
                   r0_issued = (uint16_t)(1u << (slot - 1));
@@ -15379,6 +15427,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                AGX3_REFUSE(I);
             outstanding = 0;
             agx3_r0_inflight &= (uint16_t)~retire;
+            r0_waited = 0;
             image_write_slots &= (uint16_t)~retire;
             local_read_load_only_slots &= (uint16_t)~retire;
             agx3_staging_forget(&staging_banks, retire);
@@ -15698,6 +15747,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                (I->op == AGX_OPCODE_BREAK_IF_ICMP ||
                 I->op == AGX_OPCODE_BREAK_IF_FCMP) &&
                I->nest == 1;
+            r0_waited = 0;
             continue;
          }
          after_loop_backedge = false;
@@ -16516,6 +16566,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                if (!agx3_retire_slots_noop(emission, enc, consumer))
                   AGX3_REFUSE(I);
                outstanding &= (uint16_t)~consumer;
+               r0_issued &= (uint16_t)~consumer;
             }
             if (open_pixel_fetch) {
                ctx->agx3_colour_link.entry_emitted = true;
@@ -17049,6 +17100,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                if (!agx3_retire_slots_noop(emission, enc, live))
                   AGX3_REFUSE(I);
                outstanding &= (uint16_t)~live;
+               r0_issued &= (uint16_t)~live;
             }
             if (open_pixel) {
                ctx->agx3_colour_link.entry_emitted = true;
@@ -17384,6 +17436,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                         AGX3_REFUSE(I);
                      outstanding &= (uint16_t)~retire;
                      agx3_r0_inflight &= (uint16_t)~retire;
+                     r0_issued &= (uint16_t)~retire;
                      image_write_slots &= (uint16_t)~retire;
                      local_read_load_only_slots &= (uint16_t)~retire;
                      agx3_staging_forget(&staging_banks, retire);
@@ -18365,6 +18418,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                AGX3_REFUSE(I);
             outstanding &= (uint16_t)~retire;
             agx3_r0_inflight &= (uint16_t)~retire;
+            r0_waited = 0;
             image_write_slots &= (uint16_t)~retire;
             local_read_load_only_slots &= (uint16_t)~retire;
             agx3_staging_forget(&staging_banks, retire);
@@ -18788,6 +18842,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                retire | (texture_wait && !m5_texture ? 1u : 0);
             outstanding &= (uint16_t)~completed;
             agx3_r0_inflight &= (uint16_t)~completed;
+            r0_waited = 0;
             image_write_slots &= (uint16_t)~completed;
             local_read_load_only_slots &= (uint16_t)~completed;
             agx3_staging_forget(&staging_banks, completed);
@@ -22283,6 +22338,57 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   AGX3_REFUSE(I);
                continue;
             }
+         }
+
+         if ((enc == AGX_ISA_ENCODING_AGX3B ||
+              (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d)) &&
+             (I->op == AGX_OPCODE_F2BF_AGX3 ||
+              I->op == AGX_OPCODE_FADD_BF16_AGX3 ||
+              I->op == AGX_OPCODE_FMUL_BF16_AGX3 ||
+              I->op == AGX_OPCODE_FFMA_BF16_AGX3)) {
+            const unsigned expect_srcs =
+               I->op == AGX_OPCODE_F2BF_AGX3 ? 1 :
+               I->op == AGX_OPCODE_FFMA_BF16_AGX3 ? 3 : 2;
+            if (I->nr_dests != 1 || I->nr_srcs != expect_srcs || I->saturate ||
+                !agx3_src_is_register(I->dest[0]) || I->dest[0].memory ||
+                I->dest[0].size != AGX_SIZE_16 ||
+                agx_channels(I->dest[0]) != 1)
+               AGX3_REFUSE(I);
+            uint16_t src[3] = {0};
+            enum agx3_alu_hint hints[3] = {AGX3_ALU_HINT_NONE};
+            for (unsigned i = 0; i < expect_srcs; i++) {
+               const agx_index x = I->src[i];
+               if (!agx3_vary_reg32(x) || agx_channels(x) != 1 || x.abs ||
+                   x.neg || x.kill || (x.cache && x.discard))
+                  AGX3_REFUSE(I);
+               src[i] = x.value;
+               hints[i] = agx3_post_ra_hint(x);
+            }
+            uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+            bool encoded = false;
+            switch (I->op) {
+            case AGX_OPCODE_F2BF_AGX3:
+               encoded = agx3_alu_f2bf(enc, I->dest[0].value, src[0], hints[0],
+                                       I->dest[0].cache, wait, bytes, &len);
+               break;
+            case AGX_OPCODE_FADD_BF16_AGX3:
+               encoded = agx3_alu_fadd_bf16(enc, I->dest[0].value, src, hints,
+                                            I->dest[0].cache, wait, bytes, &len);
+               break;
+            case AGX_OPCODE_FMUL_BF16_AGX3:
+               encoded = agx3_alu_fmul_bf16(enc, I->dest[0].value, src, hints,
+                                            I->dest[0].cache, wait, bytes, &len);
+               break;
+            case AGX_OPCODE_FFMA_BF16_AGX3:
+               encoded = agx3_alu_ffma_bf16(enc, I->dest[0].value, src, hints,
+                                            I->dest[0].cache, wait, bytes, &len);
+               break;
+            default:
+               break;
+            }
+            if (!encoded || !agx3_append(emission, bytes, len))
+               AGX3_REFUSE(I);
+            continue;
          }
 
          if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
