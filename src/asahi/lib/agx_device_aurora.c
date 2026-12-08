@@ -510,6 +510,7 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
             munmap((void *)st->vm_status, st->vm_status_size);
          st->vm_status = map;
          st->vm_status_size = pgsz;
+         st->vm_status_vm_id = v2.vm_id;
       }
       return 0;
    }
@@ -517,9 +518,10 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
    if (cmd == DRM_IOCTL_ASAHI_VM_DESTROY) {
       struct drm_asahi_vm_destroy *in = req;
       struct drm_aurora_vm_destroy v2 = { .vm_id = in->vm_id };
-      if (st->vm_status) {
+      if (st->vm_status && st->vm_status_vm_id == in->vm_id) {
          munmap((void *)st->vm_status, st->vm_status_size);
          st->vm_status = NULL;
+         st->vm_status_vm_id = 0;
       }
       return drmIoctl(dev->fd, DRM_IOCTL_AURORA_VM_DESTROY, &v2);
    }
@@ -696,6 +698,13 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    }
 
    simple_mtx_lock(&q->lock);
+   if (!q->active || q->queue_id != submit->queue_id || !q->ring_data) {
+      simple_mtx_unlock(&q->lock);
+      if (v2_syncs && v2_syncs != stack_syncs)
+         free(v2_syncs);
+      errno = ENOENT;
+      return -1;
+   }
 
    const uint8_t *ptr = (const uint8_t *)(uintptr_t)submit->cmdbuf;
    const uint8_t *end = ptr + submit->cmdbuf_size;
@@ -874,9 +883,12 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             .prod_bytes = q->prod_bytes,
             .in_sync_count = first_kick ? submit->in_sync_count : 0,
             .out_sync_count = final_kick ? submit->out_sync_count : 0,
-            .syncs_ptr = (uintptr_t)(first_kick
-                                        ? v2_syncs
-                                        : (v2_syncs + submit->in_sync_count)),
+            .syncs_ptr = (uintptr_t)(v2_syncs
+                                        ? (first_kick
+                                              ? v2_syncs
+                                              : (v2_syncs +
+                                                 submit->in_sync_count))
+                                        : NULL),
          };
          ret = drmIoctl(dev->fd, DRM_IOCTL_AURORA_KICK, &kick);
          if (ret) {
