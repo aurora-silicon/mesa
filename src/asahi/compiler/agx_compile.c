@@ -14444,6 +14444,65 @@ agx_nir_fuse_all_imul_adds(nir_shader *nir)
 }
 
 static void
+agx_run_pre_unroll_nir(nir_shader *nir, bool byte_indices, bool m5,
+                       bool g18_scans, bool *shared_sort_opt_out)
+{
+   const bool agx3b = byte_indices;
+   const bool agx2_compute =
+      !agx3b && !m5 && mesa_shader_stage_is_compute(nir->info.stage) &&
+      !nir->info.ray_queries;
+   const bool agx3_compute_opts = (agx3b || m5) && !g18_scans &&
+                                  mesa_shader_stage_is_compute(nir->info.stage);
+   const bool loop_nir_opts = (agx3b || m5) || agx2_compute;
+   bool shared_sort_opt = false;
+
+   /* This runs only once up front since other optimizations don't affect it */
+   NIR_PASS(_, nir, nir_opt_shrink_stores, true);
+   NIR_PASS(_, nir, agx_nir_cleanup_amul);
+   NIR_PASS(_, nir, nir_opt_uub, &(nir_opt_uub_options){0});
+   NIR_PASS(_, nir, nir_opt_if_merge);
+   /* Do not run agx_nir_uniform_unit_global_id here: Borealis workgroup
+    * coalescing (hk_coalesce_workgroup_size_ex) checks eligibility before
+    * backend compile and widens size-1 axes at dispatch, so rewriting
+    * global_invocation_id[c] to workgroup_id[c] corrupts coalesced dispatches.
+    */
+
+   agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts, loop_nir_opts);
+
+   /* Loops are unrolled now: a subgroup relative shuffle whose mask/delta is
+    * still not a constant in 1..31 takes the general lowering
+    * (agx_nir_lower_subgroups.c).
+    */
+   if (byte_indices || (m5 && !g18_scans)) {
+      bool lowered = false;
+      NIR_PASS(lowered, nir, agx_nir_lower_dynamic_shuffle_xor);
+      if (lowered)
+         agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts,
+                               loop_nir_opts);
+   }
+
+   /* Eliminate tautological monotonic bit-insert guards, collapse top-2 min
+    * (argmin2) loop recurrences, and rewrite single-workgroup shared-memory
+    * indirect bitonic sorts into key-memoized + subgroup-shuffle passes before
+    * runtime-loop unrolling and vectorization, while induction variables are
+    * still unit-stepped. */
+   if (agx_nir_has_loop(nir)) {
+      bool pre_unroll = false;
+      NIR_PASS(pre_unroll, nir, agx_nir_opt_monotonic_bit_insert);
+      NIR_PASS(pre_unroll, nir, agx_nir_opt_top2_min);
+      if (agx3_compute_opts && !nir->info.internal &&
+          nir->info.shared_size > 0)
+         NIR_PASS(shared_sort_opt, nir, agx_nir_opt_shared_index_sort);
+      if (pre_unroll || shared_sort_opt)
+         agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts,
+                               loop_nir_opts);
+   }
+
+   if (shared_sort_opt_out)
+      *shared_sort_opt_out = shared_sort_opt;
+}
+
+static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                  bool byte_indices, bool discard_word, bool m5,
                  bool g18_scans, bool g18_ftz, bool checked_offsets,
@@ -14451,6 +14510,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                  const struct agx_shader_key *dma_key,
                  struct agx_shader_info *dma_info,
                  struct blob *pre_preamble_blob, bool pre_preamble_optimized,
+                 bool pre_unroll_optimized, bool pre_shared_sort_opt,
                  bool epilog_has_alu, bool preamble_newly_enabled,
                  unsigned m5_unroll_factor, unsigned *m5_unroll_widest,
                  bool shifted_index, bool *shifted_index_fired)
@@ -14508,53 +14568,15 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       goto pre_preamble;
    }
 
-   /* This runs only once up front since other optimizations don't affect it */
-   NIR_PASS(_, nir, nir_opt_shrink_stores, true);
-   NIR_PASS(_, nir, agx_nir_cleanup_amul);
-   NIR_PASS(_, nir, nir_opt_uub, &(nir_opt_uub_options){0});
-   NIR_PASS(_, nir, nir_opt_if_merge);
-   /* Do not run agx_nir_uniform_unit_global_id here: Borealis workgroup
-    * coalescing (hk_coalesce_workgroup_size_ex) checks eligibility before
-    * backend compile and widens size-1 axes at dispatch, so rewriting
-    * global_invocation_id[c] to workgroup_id[c] corrupts coalesced dispatches.
-    */
+   bool shared_sort_opt = pre_shared_sort_opt;
 
-   agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts, loop_nir_opts);
-
-   /* Loops are unrolled now: a subgroup relative shuffle whose mask/delta is
-    * still not a constant in 1..31 takes the general lowering
-    * (agx_nir_lower_subgroups.c).
-    */
-   if (byte_indices || (m5 && !g18_scans)) {
-      bool lowered = false;
-      NIR_PASS(lowered, nir, agx_nir_lower_dynamic_shuffle_xor);
-      if (lowered)
-         agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts,
-                               loop_nir_opts);
+   if (!pre_unroll_optimized) {
+      agx_run_pre_unroll_nir(nir, byte_indices, m5, g18_scans,
+                             &shared_sort_opt);
    }
 
    bool has_loops = agx_nir_has_loop(nir);
    bool single_block = !has_loops && agx_nir_is_single_block(nir);
-
-   /* Eliminate tautological monotonic bit-insert guards, collapse top-2 min
-    * (argmin2) loop recurrences, and rewrite single-workgroup shared-memory
-    * indirect bitonic sorts into key-memoized + subgroup-shuffle passes before
-    * runtime-loop unrolling and vectorization, while induction variables are
-    * still unit-stepped. */
-   bool shared_sort_opt = false;
-   if (has_loops) {
-      bool pre_unroll = false;
-      NIR_PASS(pre_unroll, nir, agx_nir_opt_monotonic_bit_insert);
-      NIR_PASS(pre_unroll, nir, agx_nir_opt_top2_min);
-      if (agx3_compute_opts && !nir->info.internal && nir->info.shared_size > 0)
-         NIR_PASS(shared_sort_opt, nir, agx_nir_opt_shared_index_sort);
-      if (pre_unroll || shared_sort_opt) {
-         agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts,
-                               loop_nir_opts);
-         has_loops = agx_nir_has_loop(nir);
-         single_block = !has_loops && agx_nir_is_single_block(nir);
-      }
-   }
 
    /* Factor loop-invariant MAC reductions and strength-reduce linear-IV MACs
     * before runtime-loop unrolling so the unrolled main loop (not just its
@@ -23508,21 +23530,85 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    return true;
 }
 
+struct agx_pre_unroll_state {
+   bool valid;
+   bool uses_scs;
+   bool source_iadd64;
+   bool source_imul64;
+   bool shared_sort_opt;
+};
+
 static bool
-agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
-                                struct agx_shader_part *out,
-                                struct blob *pre_preamble_blob,
-                                nir_shader **post_opt_nir_out,
-                                bool pre_preamble_optimized,
-                                bool post_opt_skip,
-                                bool epilog_has_alu,
-                                bool preamble_newly_enabled,
-                                unsigned m5_unroll_factor,
-                                unsigned *m5_unroll_widest,
-                                bool opt_select_shifted_half,
-                                bool shifted_index,
-                                bool *shifted_index_fired)
+agx3_cprog_preflight_ok(const struct agx_shader_key *key,
+                        const struct agx_shader_info *info)
 {
+   if (key->agx3_cprog_require_qualified && !agx3_native_cprog_qualified(info))
+      return false;
+
+   if (key->agx3_cprog_max_spill_B &&
+       (!info->agx3_preamble_staging_known ||
+        info->preamble_scratch_size > key->agx3_cprog_max_spill_B ||
+        info->preamble_scratch_size <
+           info->agx3_preamble_inputs.storage_bytes))
+      return false;
+
+   if (key->agx3_cprog_max_local_B &&
+       info->local_size > key->agx3_cprog_max_local_B)
+      return false;
+
+   if (key->agx3_cprog_reject_tex_state &&
+       (info->texture_state_count != 0 || info->uses_sampler_heap))
+      return false;
+
+   return true;
+}
+
+/* Configure per-compile NIR options without mutating the shared frontend
+ * options struct. */
+static void
+agx_configure_nir_options(const nir_shader *nir,
+                          const struct agx_shader_key *key, bool source_iadd64,
+                          bool source_imul64,
+                          nir_shader_compiler_options *agx3_options)
+{
+   const bool is_agx3 = key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+                        key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+   const bool is_agx3b = key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+
+   *agx3_options = *nir->options;
+   agx3_options->float_mul_add32 &= ~nir_float_muladd_support_keep_weak_ffma;
+
+   if (is_agx3) {
+      agx3_options->lower_bfloat16_conversions = !agx3_native_f2bf(nir, key);
+      if (is_agx3b) {
+         /* AGX3B's saturate form is a standalone f32add.ep2 operation. */
+         agx3_options->lower_fsat = false;
+      }
+      if (source_iadd64)
+         agx3_options->lower_int64_options |= nir_lower_iadd64;
+      if (source_imul64)
+         agx3_options->lower_int64_options &= ~nir_lower_imul64;
+   } else if (agx_is_g18g(&key->dev) && source_iadd64) {
+      /* G18G's generated geometry shaders also add full-width addresses.
+       * Apple G17G-family ulong addition uses low/add, carry and high/add;
+       * keep that lowering local instead of reaching an ungrounded IADD64. */
+      agx3_options->lower_int64_options |= nir_lower_iadd64;
+   } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2) {
+      agx3_options->lower_bfloat16_conversions = true;
+   }
+}
+
+/* Validate NIR and run the one-time backend lowering prelude shared by
+ * agx_prepare_nir_before_unroll() and agx_compile_shader_nir_internal(). On
+ * success nir->options points at agx3_options; the caller restores it. */
+static bool
+agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
+                    bool pre_preamble_optimized,
+                    struct agx_pre_unroll_state *state,
+                    nir_shader_compiler_options *agx3_options)
+{
+   memset(state, 0, sizeof(*state));
+
    /* Specialization or shader linking may gather info again after
     * preprocessing, clearing the operation-derived helper flags. Execution
     * modes survive that gather and must still reach the AGX3 entry protocol
@@ -23539,25 +23625,16 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    char *refusal = agx_refusal_buffer(false);
    if (refusal)
       refusal[0] = 0;
-   /* The native constant-program decision is per compile
-    * (agx_shader_key::g17p_native_uniforms, read through ctx); the global
-    * agx_compiler_debug is never modified here. */
-   struct agx_shader_info *info = &out->info;
 
-   struct util_dynarray binary = UTIL_DYNARRAY_INIT;
-
-   memset(out, 0, sizeof *out);
-
-   bool uses_scs;
-   if (!agx_validate_scs_nir(nir, key, &uses_scs))
+   if (!agx_validate_scs_nir(nir, key, &state->uses_scs))
       return false;
 
    /* Record API/source arithmetic before backend lowering introduces its own
     * 64-bit address and invocation-ID calculations. */
-   const bool source_iadd64 = agx_nir_has_alu64(nir, nir_op_iadd);
-   const bool source_imul64 = agx_nir_has_alu64(nir, nir_op_imul) ||
-                              agx_nir_has_alu64(nir, nir_op_umul_2x32_64) ||
-                              agx_nir_has_alu64(nir, nir_op_imul_2x32_64);
+   state->source_iadd64 = agx_nir_has_alu64(nir, nir_op_iadd);
+   state->source_imul64 = agx_nir_has_alu64(nir, nir_op_imul) ||
+                          agx_nir_has_alu64(nir, nir_op_umul_2x32_64) ||
+                          agx_nir_has_alu64(nir, nir_op_imul_2x32_64);
 
    if (!pre_preamble_optimized &&
        (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
@@ -23583,25 +23660,28 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       return false;
    }
 
-   /* If required, tag writes will be enabled by instruction selection */
-   if (nir->info.stage == MESA_SHADER_FRAGMENT)
-      info->tag_write_disable = !nir->info.writes_memory;
-
-   info->push_count = key->reserved_preamble;
    const bool form_preamble = !key->secondary && !key->no_preamble;
    const bool is_agx3 = key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-                       key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
-   const bool is_agx3b = key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+                        key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
    const bool native_wide_product = is_agx3 && !key->dev.emit_agx3d;
 
-   const nir_shader_compiler_options *original_options = nir->options;
-   nir_shader_compiler_options agx3_options = *original_options;
-   agx3_options.float_mul_add32 &= ~nir_float_muladd_support_keep_weak_ffma;
-   nir->options = &agx3_options;
+   /* AGX2 has native 64-bit add and 32x32->64 multiply forms, so the shared
+    * compiler options preserve them.  AGX3 has no grounded 64-bit add, so
+    * lower it to low/add, carry, high/add.
+    *
+    * Both AGX3B and non-G18G AGX3C have grounded 32x32->64 multiply forms
+    * (agx3_iadd_core.c, dest_64), so keep 32x32->64 products native and build
+    * 64x64->64 multiplies on them via agx_nir_lower_imul64.
+    *
+    * Keep the override local to this compile so the other encodings retain
+    * their paths and frontends continue sharing agx_nir_options. */
+   agx_configure_nir_options(nir, key, state->source_iadd64,
+                             state->source_imul64, agx3_options);
+   nir->options = agx3_options;
 
    if (!pre_preamble_optimized) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_printf_buffer,
-               nir_metadata_control_flow, &key->dev);
+               nir_metadata_control_flow, (void *)&key->dev);
 
       if (key->dev.encoding != AGX_ISA_ENCODING_AGX2 &&
           nir->info.stage == MESA_SHADER_FRAGMENT) {
@@ -23714,84 +23794,32 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       if (is_agx3 && nir->info.stage != MESA_SHADER_COMPUTE &&
           !nir->info.shared_element_index_agx)
          NIR_PASS(_, nir, agx_nir_lower_shared_element_index);
+
+      NIR_PASS(_, nir, agx_nir_lower_float8);
    }
 
-   if (!pre_preamble_optimized)
-      NIR_PASS(_, nir, agx_nir_lower_float8);
-
-   /* AGX2 has native 64-bit add and 32x32->64 multiply forms, so the shared
-    * compiler options preserve them.  AGX3 has no grounded 64-bit add, so
-    * lower it to low/add, carry, high/add.
-    *
-    * Both AGX3B and non-G18G AGX3C have grounded 32x32->64 multiply forms
-    * (agx3_iadd_core.c, dest_64), so keep 32x32->64 products native and build
-    * 64x64->64 multiplies on them via agx_nir_lower_imul64.
-    *
-    * Keep the override local to this compile so the other encodings retain
-    * their paths and frontends continue sharing agx_nir_options. */
    if (is_agx3) {
-      if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
-          key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
-         if (agx3_native_f2bf(nir, key)) {
-            /* Non-G18G AGX3C executes f32 -> bf16 directly via f32add with
-             * dest_type = 4 (bf16) and src1 = -0.0. Keep f2bf native for
-             * agx_emit_alu() and optimizer fusion; lower only bf2f (zero-pad
-             * low half). */
-            NIR_PASS(_, nir, agx_nir_lower_bf2f);
-            agx3_options.lower_bfloat16_conversions = false;
-         } else {
-            /* AGX3B, G18G, or FP32 DenormPreserve: f2bf rounds to nearest even
-             * in software; the shared lowering handles exact bf2f widening. */
-            if (!pre_preamble_optimized)
-               NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
-            agx3_options.lower_bfloat16_conversions = true;
-         }
+      if (agx3_native_f2bf(nir, key)) {
+         /* Non-G18G AGX3C executes f32 -> bf16 directly via f32add with
+          * dest_type = 4 (bf16) and src1 = -0.0. Keep f2bf native for
+          * agx_emit_alu() and optimizer fusion; lower only bf2f (zero-pad
+          * low half). */
+         NIR_PASS(_, nir, agx_nir_lower_bf2f);
+      } else if (!pre_preamble_optimized) {
+         /* AGX3B, G18G, or FP32 DenormPreserve: f2bf rounds to nearest even
+          * in software; the shared lowering handles exact bf2f widening. */
+         NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
       }
-      if (is_agx3b) {
-         /* AGX3B's saturate form is a standalone f32add.ep2 operation. */
-         agx3_options.lower_fsat = false;
-      }
-      if (source_iadd64)
-         agx3_options.lower_int64_options |= nir_lower_iadd64;
-      if (source_imul64)
-         agx3_options.lower_int64_options &= ~nir_lower_imul64;
 
       /* Lower the 64-bit multiply BEFORE agx_optimize_nir, not only after. */
-      if (source_imul64)
+      if (state->source_imul64)
          NIR_PASS(_, nir, agx_nir_lower_imul64, native_wide_product);
-   } else if (agx_is_g18g(&key->dev) && source_iadd64) {
-      /* G18G's generated geometry shaders also add full-width addresses.
-       * Apple G17G-family ulong addition uses low/add, carry and high/add;
-       * keep that lowering local instead of reaching an ungrounded IADD64. */
-      agx3_options.lower_int64_options |= nir_lower_iadd64;
-   } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2) {
+   } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+              !pre_preamble_optimized) {
       /* AGX2 has no bf16 conversion instructions. Round f2bf to nearest even;
        * the shared lowering handles exact bf2f widening. */
-      if (!pre_preamble_optimized)
-         NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
-      agx3_options.lower_bfloat16_conversions = true;
+      NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
    }
-
-   /* The AGX3B packer admits SR 34/36 in the stages below; AGX3C admits SR 34
-    * across non-fragment subgroup stages and lowers TOTAL_ACTIVE_THREADS via
-    * simd_reduce (fragment stays excluded because simd_reduce includes helper
-    * lanes after discard).
-    */
-   const mesa_shader_stage stage = nir->info.stage;
-   const bool uniform_atomics =
-      !is_agx3 ||
-      (is_agx3b && (stage == MESA_SHADER_COMPUTE ||
-                   stage == MESA_SHADER_VERTEX ||
-                   stage == MESA_SHADER_TESS_CTRL ||
-                   stage == MESA_SHADER_FRAGMENT)) ||
-      (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       !key->dev.emit_agx3d &&
-       (stage == MESA_SHADER_COMPUTE ||
-        stage == MESA_SHADER_VERTEX ||
-        stage == MESA_SHADER_TESS_CTRL ||
-        stage == MESA_SHADER_GEOMETRY ||
-        stage == MESA_SHADER_MESH ||
-        stage == MESA_SHADER_TASK));
 
    if (!pre_preamble_optimized) {
       /* Apple's G17P loops are a
@@ -23822,6 +23850,113 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(_, nir, nir_opt_if_empty_then);
    }
 
+   return true;
+}
+
+/* Run the lowering and pre-unroll NIR optimizations that are identical across
+ * all unroll-factor and shifted-index trials, so speculative retries reuse the
+ * prepared NIR instead of repeating full lowering and agx_optimize_loop_nir.
+ */
+static bool
+agx_prepare_nir_before_unroll(nir_shader *nir, const struct agx_shader_key *key,
+                              struct agx_pre_unroll_state *pre)
+{
+   const nir_shader_compiler_options *original_options = nir->options;
+   nir_shader_compiler_options agx3_options;
+
+   if (!agx_run_nir_prelude(nir, key, false, pre, &agx3_options))
+      return false;
+
+   agx_run_pre_unroll_nir(nir, key->dev.encoding == AGX_ISA_ENCODING_AGX3B,
+                          key->dev.encoding == AGX_ISA_ENCODING_AGX3C,
+                          key->dev.emit_agx3d, &pre->shared_sort_opt);
+
+   nir->options = original_options;
+   pre->valid = true;
+   return true;
+}
+
+static bool
+agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
+                                struct agx_shader_part *out,
+                                struct blob *pre_preamble_blob,
+                                nir_shader **post_opt_nir_out,
+                                bool pre_preamble_optimized,
+                                bool post_opt_skip,
+                                bool epilog_has_alu,
+                                bool preamble_newly_enabled,
+                                unsigned m5_unroll_factor,
+                                unsigned *m5_unroll_widest,
+                                bool opt_select_shifted_half,
+                                bool shifted_index,
+                                bool *shifted_index_fired,
+                                const struct agx_pre_unroll_state *pre_unroll,
+                                bool *cprog_rejected)
+{
+   const bool pre_unroll_ok = pre_unroll && pre_unroll->valid;
+   if (cprog_rejected)
+      *cprog_rejected = false;
+
+   /* The native constant-program decision is per compile
+    * (agx_shader_key::g17p_native_uniforms, read through ctx); the global
+    * agx_compiler_debug is never modified here. */
+   struct agx_shader_info *info = &out->info;
+   struct util_dynarray binary = UTIL_DYNARRAY_INIT;
+
+   memset(out, 0, sizeof *out);
+
+   const nir_shader_compiler_options *original_options = nir->options;
+   nir_shader_compiler_options agx3_options;
+   struct agx_pre_unroll_state state;
+   if (pre_unroll_ok) {
+      agx_compiler_debug = agx_get_compiler_debug();
+      char *refusal = agx_refusal_buffer(false);
+      if (refusal)
+         refusal[0] = 0;
+      state = *pre_unroll;
+      agx_configure_nir_options(nir, key, state.source_iadd64,
+                                state.source_imul64, &agx3_options);
+      nir->options = &agx3_options;
+   } else if (!agx_run_nir_prelude(nir, key, pre_preamble_optimized, &state,
+                                   &agx3_options)) {
+      return false;
+   }
+
+   const bool uses_scs = state.uses_scs;
+   const bool source_imul64 = state.source_imul64;
+
+   /* If required, tag writes will be enabled by instruction selection */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      info->tag_write_disable = !nir->info.writes_memory;
+
+   info->push_count = key->reserved_preamble;
+   const bool form_preamble = !key->secondary && !key->no_preamble;
+   const bool is_agx3 = key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+                        key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+   const bool is_agx3b = key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+   const bool native_wide_product = is_agx3 && !key->dev.emit_agx3d;
+
+   /* The AGX3B packer admits SR 34/36 in the stages below; AGX3C admits SR 34
+    * across non-fragment subgroup stages and lowers TOTAL_ACTIVE_THREADS via
+    * simd_reduce (fragment stays excluded because simd_reduce includes helper
+    * lanes after discard).
+    */
+   const mesa_shader_stage stage = nir->info.stage;
+   const bool uniform_atomics =
+      !is_agx3 ||
+      (is_agx3b && (stage == MESA_SHADER_COMPUTE ||
+                   stage == MESA_SHADER_VERTEX ||
+                   stage == MESA_SHADER_TESS_CTRL ||
+                   stage == MESA_SHADER_FRAGMENT)) ||
+      (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       !key->dev.emit_agx3d &&
+       (stage == MESA_SHADER_COMPUTE ||
+        stage == MESA_SHADER_VERTEX ||
+        stage == MESA_SHADER_TESS_CTRL ||
+        stage == MESA_SHADER_GEOMETRY ||
+        stage == MESA_SHADER_MESH ||
+        stage == MESA_SHADER_TASK));
+
    /* Only the one-sample AGX3B coverage path reads
     * bit 0 alone; sample loops and multisampled variants keep whole masks. */
    const bool discard_word =
@@ -23845,7 +23980,9 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          (form_preamble && key->promote_textures) ? &info->sampler_state_count
                                                  : NULL,
          form_preamble ? key : NULL, info, pre_preamble_blob,
-         pre_preamble_optimized, epilog_has_alu, preamble_newly_enabled,
+         pre_preamble_optimized, pre_unroll_ok,
+         pre_unroll_ok ? pre_unroll->shared_sort_opt : false,
+         epilog_has_alu, preamble_newly_enabled,
          m5_unroll_factor, m5_unroll_widest, shifted_index,
          shifted_index_fired);
       if (post_opt_nir_out && !form_preamble) {
@@ -24520,7 +24657,82 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
+   /* On AGX3, compile the constant program (preamble) before the main program
+    * so an unencodable or launch-disqualified preamble fails fast without
+    * paying for instruction selection, RA, spilling, and packing of the main
+    * shader body. The compiled preamble bytes are still appended after main so
+    * the final binary layout stays identical.
+    */
+   nir_function *preamble_fn = nir_shader_get_entrypoint(nir)->preamble;
+   struct util_dynarray preamble_binary = UTIL_DYNARRAY_INIT;
+   unsigned preamble_bin_offset = 0;
+   unsigned preamble_bin_size = 0;
+   bool have_compiled_preamble = false;
+
+   if (is_agx3 && preamble_fn && preamble_fn->impl) {
+      const struct agx_shader_info saved_info = out->info;
+      const struct agx_shader_key saved_key = *key;
+      bool folded_shifted_half = false;
+      bool compiled = agx_compile_function(
+         nir, preamble_fn->impl, key, &preamble_binary, &out->info,
+         &preamble_bin_offset, opt_select_shifted_half, &folded_shifted_half);
+
+      if (!compiled && folded_shifted_half) {
+         if (agx_compiler_debug & AGX_DBG_SHADERS)
+            fprintf(stderr,
+                    "AGX3: retrying without shifted-half select fold\n");
+         out->info = saved_info;
+         *key = saved_key;
+         preamble_binary.size = 0;
+         compiled = agx_compile_function(
+            nir, preamble_fn->impl, key, &preamble_binary, &out->info,
+            &preamble_bin_offset, false, NULL);
+      }
+
+      if (!compiled) {
+         util_dynarray_fini(&preamble_binary);
+         util_dynarray_fini(&binary);
+         memset(out, 0, sizeof(*out));
+         if (cprog_rejected)
+            *cprog_rejected = true;
+         return false;
+      }
+
+      preamble_bin_size = preamble_binary.size - preamble_bin_offset;
+      info->preamble_size = preamble_bin_size;
+      info->has_preamble = true;
+      info->stage = nir->info.stage;
+
+      if (!agx3_cprog_preflight_ok(key, info)) {
+         agx_set_refusal(NULL, "constant program failed launch preflight",
+                         __LINE__);
+         util_dynarray_fini(&preamble_binary);
+         util_dynarray_fini(&binary);
+         memset(out, 0, sizeof(*out));
+         if (cprog_rejected)
+            *cprog_rejected = true;
+         return false;
+      }
+
+      have_compiled_preamble = true;
+   }
+
    nir_foreach_function_with_impl(func, impl, nir) {
+      if (func->is_preamble && have_compiled_preamble) {
+         unsigned dest = agx_pad_binary(&binary, AGX_CODE_ALIGN);
+         if (preamble_bin_size) {
+            uint8_t *dst =
+               util_dynarray_grow_bytes(&binary, 1, preamble_bin_size);
+            memcpy(dst,
+                   (const uint8_t *)preamble_binary.data + preamble_bin_offset,
+                   preamble_bin_size);
+         }
+         info->preamble_offset = dest;
+         info->preamble_size = preamble_bin_size;
+         info->has_preamble = true;
+         continue;
+      }
+
       unsigned offset;
       const struct agx_shader_info saved_info = out->info;
       const struct agx_shader_key saved_key = *key;
@@ -24547,6 +24759,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
 
 
       if (!compiled) {
+         util_dynarray_fini(&preamble_binary);
          util_dynarray_fini(&binary);
          memset(out, 0, sizeof(*out));
          return false;
@@ -24567,8 +24780,10 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
-   /* The preamble may be compiled after main and legalize a final half-word
-    * export into a native dword. Report the complete physical footprint. */
+   util_dynarray_fini(&preamble_binary);
+
+   /* Either function may legalize a final half-word export into a native
+    * dword. Report the complete physical footprint. */
    info->stats.uniforms = info->push_count;
 
    if (hoistable_preamble.candidate && info->has_preamble &&
@@ -24734,16 +24949,24 @@ agx_unroll_tie_prefers_narrower(const struct agx_shader_info *base,
  * holds the NIR of the compile that is kept. */
 static bool
 agx_compile_shader_nir_unroll_choice(nir_shader *nir,
+                                     const nir_shader *pre_unroll_clone,
+                                     const struct agx_pre_unroll_state *pre,
                                      struct agx_shader_key *key,
                                      struct agx_shader_part *out,
                                      struct blob *pre_preamble_blob,
                                      nir_shader **post_opt_nir_out,
                                      bool opt_select_shifted_half,
                                      bool shifted_index,
-                                     bool *shifted_index_fired)
+                                     bool *shifted_index_fired,
+                                     bool *cprog_rejected)
 {
    if (post_opt_nir_out)
       *post_opt_nir_out = NULL;
+   if (shifted_index_fired)
+      *shifted_index_fired = false;
+   if (cprog_rejected)
+      *cprog_rejected = false;
+
    const unsigned factor = 8;
    const bool unroll_choice =
       ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
@@ -24756,7 +24979,7 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
       bool ok = agx_compile_shader_nir_internal(
          nir, key, out, pre_preamble_blob, post_opt_nir_out, false, false,
          false, false, unroll_choice ? factor : 4, NULL, opt_select_shifted_half,
-         shifted_index, shifted_index_fired);
+         shifted_index, shifted_index_fired, pre, cprog_rejected);
       if (!ok && post_opt_nir_out && *post_opt_nir_out) {
          ralloc_free(*post_opt_nir_out);
          *post_opt_nir_out = NULL;
@@ -24764,16 +24987,27 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
       return ok;
    }
 
-   nir_shader *clone = nir_shader_clone(NULL, nir);
+   nir_shader *owned_clone =
+      pre_unroll_clone ? NULL : nir_shader_clone(NULL, nir);
+   const nir_shader *clone_src = pre_unroll_clone ? pre_unroll_clone : owned_clone;
    const struct agx_shader_key saved_key = *key;
    const size_t blob_start = pre_preamble_blob ? pre_preamble_blob->size : 0;
    unsigned widest = 0;
    nir_shader *best_post_opt = NULL;
+   bool best_shifted = false;
+   bool rejected = false;
    bool ok = agx_compile_shader_nir_internal(
       nir, key, out, pre_preamble_blob,
       post_opt_nir_out ? &best_post_opt : NULL, false, false, false, false,
       factor, &widest, opt_select_shifted_half, shifted_index,
-      shifted_index_fired);
+      shifted_index_fired ? &best_shifted : NULL, pre, &rejected);
+   if (rejected) {
+      ralloc_free(best_post_opt);
+      ralloc_free(owned_clone);
+      if (cprog_rejected)
+         *cprog_rejected = true;
+      return false;
+   }
    const unsigned full = agx_occupancy_for_register_count(0).max_threads;
    const unsigned first =
       ok ? agx_occupancy_for_register_count(out->info.nr_gprs).max_threads : 0;
@@ -24783,11 +25017,12 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
    /* Also when the wider unroll did not compile at all, or exceeded half the
     * AGX3B register file (try factor 4 before falling back to factor 1). */
    if (widest > 4 && (first < full || agx3b_over_half)) {
-      nir_shader *narrow_nir = nir_shader_clone(NULL, clone);
+      nir_shader *narrow_nir = nir_shader_clone(NULL, clone_src);
       struct agx_shader_part narrow = {0};
       struct blob narrow_blob;
       blob_init(&narrow_blob);
       nir_shader *narrow_post_opt = NULL;
+      bool narrow_shifted = false;
       *key = saved_key;
       const bool narrow_ok =
          agx_compile_shader_nir_internal(
@@ -24795,7 +25030,7 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
             pre_preamble_blob ? &narrow_blob : NULL,
             post_opt_nir_out ? &narrow_post_opt : NULL, false, false, false,
             false, 4, NULL, opt_select_shifted_half, shifted_index,
-            shifted_index_fired);
+            shifted_index_fired ? &narrow_shifted : NULL, pre, NULL);
       const unsigned narrow_occ =
          narrow_ok
             ? agx_occupancy_for_register_count(narrow.info.nr_gprs).max_threads
@@ -24810,6 +25045,7 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
             free(out->binary);
          *out = narrow;
          ok = true;
+         best_shifted = narrow_shifted;
          ralloc_free(best_post_opt);
          best_post_opt = narrow_post_opt;
          narrow_post_opt = NULL;
@@ -24836,17 +25072,21 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
     * (un-unrolled) compilation when it saves registers on AGX3B. */
    if (key->dev.encoding == AGX_ISA_ENCODING_AGX3B && widest >= 2 &&
        (!ok || out->info.nr_gprs > AGX3B_NUM_REGS / 2)) {
+      nir_shader *compact_nir =
+         owned_clone ? owned_clone : nir_shader_clone(NULL, clone_src);
+      owned_clone = NULL;
       struct agx_shader_part compact = {0};
       struct blob compact_blob;
       blob_init(&compact_blob);
       nir_shader *compact_post_opt = NULL;
+      bool compact_shifted = false;
       *key = saved_key;
       if (agx_compile_shader_nir_internal(
-             clone, key, &compact,
+             compact_nir, key, &compact,
              pre_preamble_blob ? &compact_blob : NULL,
              post_opt_nir_out ? &compact_post_opt : NULL, false, false, false,
              false, 1, NULL, opt_select_shifted_half, shifted_index,
-             shifted_index_fired) &&
+             shifted_index_fired ? &compact_shifted : NULL, pre, NULL) &&
           (!ok || compact.info.nr_gprs < out->info.nr_gprs ||
            (compact.info.nr_gprs == out->info.nr_gprs &&
             agx_unroll_tie_prefers_narrower(&out->info, &compact.info)))) {
@@ -24854,6 +25094,7 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
             free(out->binary);
          *out = compact;
          ok = true;
+         best_shifted = compact_shifted;
          ralloc_free(best_post_opt);
          best_post_opt = compact_post_opt;
          compact_post_opt = NULL;
@@ -24868,9 +25109,12 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
          *key = saved_key;
       }
       ralloc_free(compact_post_opt);
+      ralloc_free(compact_nir);
       blob_finish(&compact_blob);
    }
-   ralloc_free(clone);
+   ralloc_free(owned_clone);
+   if (shifted_index_fired)
+      *shifted_index_fired = best_shifted;
    if (ok && post_opt_nir_out)
       *post_opt_nir_out = best_post_opt;
    else
@@ -24892,25 +25136,34 @@ agx_compile_shader_nir_unrolled(nir_shader *nir, struct agx_shader_key *key,
                                 nir_shader **post_opt_nir_out,
                                 bool opt_select_shifted_half)
 {
+   struct agx_pre_unroll_state pre;
+   if (!agx_prepare_nir_before_unroll(nir, key, &pre)) {
+      if (post_opt_nir_out)
+         *post_opt_nir_out = NULL;
+      memset(out, 0, sizeof(*out));
+      return false;
+   }
+
    if ((key->dev.encoding != AGX_ISA_ENCODING_AGX3C &&
         key->dev.encoding != AGX_ISA_ENCODING_AGX3B) ||
        key->dev.emit_agx3d || !agx_nir_has_loop(nir))
       return agx_compile_shader_nir_unroll_choice(
-         nir, key, out, pre_preamble_blob, post_opt_nir_out,
-         opt_select_shifted_half, true, NULL);
+         nir, NULL, &pre, key, out, pre_preamble_blob, post_opt_nir_out,
+         opt_select_shifted_half, true, NULL, NULL);
 
    nir_shader *clone = nir_shader_clone(NULL, nir);
    const struct agx_shader_key saved_key = *key;
    const size_t blob_start = pre_preamble_blob ? pre_preamble_blob->size : 0;
    bool fired = false;
+   bool cprog_rejected = false;
    bool ok = agx_compile_shader_nir_unroll_choice(
-      nir, key, out, pre_preamble_blob, post_opt_nir_out,
-      opt_select_shifted_half, true, &fired);
+      nir, clone, &pre, key, out, pre_preamble_blob, post_opt_nir_out,
+      opt_select_shifted_half, true, &fired, &cprog_rejected);
    const unsigned full = agx_occupancy_for_register_count(0).max_threads;
    const unsigned first =
       ok ? agx_occupancy_for_register_count(out->info.nr_gprs).max_threads : 0;
 
-   if (fired && first < full) {
+   if (!cprog_rejected && fired && first < full) {
       const struct agx_shader_key first_key = *key;
       struct agx_shader_part plain = {0};
       struct blob plain_blob;
@@ -24918,9 +25171,9 @@ agx_compile_shader_nir_unrolled(nir_shader *nir, struct agx_shader_key *key,
       nir_shader *plain_post_opt = NULL;
       *key = saved_key;
       const bool plain_ok = agx_compile_shader_nir_unroll_choice(
-         clone, key, &plain, pre_preamble_blob ? &plain_blob : NULL,
+         clone, NULL, &pre, key, &plain, pre_preamble_blob ? &plain_blob : NULL,
          post_opt_nir_out ? &plain_post_opt : NULL, opt_select_shifted_half,
-         false, NULL);
+         false, NULL, NULL);
       const unsigned plain_occ =
          plain_ok
             ? agx_occupancy_for_register_count(plain.info.nr_gprs).max_threads
@@ -24989,7 +25242,7 @@ agx_compile_shader_nir_preoptimized(nir_shader *nir, struct agx_shader_key *key,
    return agx_compile_shader_nir_internal(nir, key, out, NULL, NULL, true,
                                           false, epilog_has_alu,
                                           preamble_newly_enabled, 4, NULL,
-                                          true, true, NULL);
+                                          true, true, NULL, NULL, NULL);
 }
 
 /* Exposed for compiler tests comparing the exact same post-RA input with and
@@ -25007,7 +25260,7 @@ agx_compile_shader_nir_postopt(nir_shader *nir, struct agx_shader_key *key,
 {
    return agx_compile_shader_nir_internal(nir, key, out, NULL, NULL, true,
                                           true, false, false, 4, NULL, true,
-                                          true, NULL);
+                                          true, NULL, NULL, NULL);
 }
 
 void

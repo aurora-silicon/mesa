@@ -12457,6 +12457,8 @@ hk_g17p_compile_vs_cprog(struct hk_device *dev, nir_shader **nir,
    struct agx_shader_key cprog_key = *key;
    cprog_key.no_preamble = false;
    cprog_key.agx3_native_cprog = true;
+   cprog_key.agx3_cprog_require_qualified = true;
+   cprog_key.agx3_cprog_reject_tex_state = true;
 
    const char *declined = "compile";
    if (agx_compile_shader_nir(attempt, &cprog_key, &shader->b)) {
@@ -12606,8 +12608,12 @@ hk_g17p_compile_fs_cprog(nir_shader **nir, struct agx_shader_key *key,
    if (!attempt)
       return false;
 
+   struct agx_shader_key cprog_key = *key;
+   cprog_key.agx3_cprog_require_qualified = true;
+
    const char *declined = "compile";
-   if (agx_compile_shader_nir_capture(attempt, key, &shader->b, mono_blob)) {
+   if (agx_compile_shader_nir_capture(attempt, &cprog_key, &shader->b,
+                                      mono_blob)) {
       const struct agx_shader_info *info = &shader->b.info;
       if (!info->has_preamble || hk_g17p_native_cprog_qualified(info)) {
          ralloc_free(*nir);
@@ -14151,10 +14157,16 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * Kernels that compile with one are unchanged. */
    if (!compiled && compute_cprog && !backend_key.no_preamble) {
       nir_shader *attempt = nir_shader_clone(NULL, nir);
-      compiled = attempt &&
-                 agx_compile_shader_nir(attempt, &backend_key, &shader->b);
       const unsigned max_cprog_spill_B =
          g17p_compute_cprog ? AGX3_G17P_MAX_COMPUTE_SPILL_B : (1u << 16);
+      struct agx_shader_key cprog_key = backend_key;
+      cprog_key.agx3_cprog_max_spill_B = max_cprog_spill_B;
+      cprog_key.agx3_cprog_max_local_B = 32768;
+      cprog_key.agx3_cprog_reject_tex_state = true;
+      if (g17p_compute_cprog)
+         cprog_key.agx3_cprog_require_qualified = true;
+      compiled = attempt &&
+                 agx_compile_shader_nir(attempt, &cprog_key, &shader->b);
       const bool cprog_ok = hk_agx3_compute_cprog_supported(
          dev->dev.chip, agx_dev_native_compute_preamble(&dev->dev), sw_stage, &shader->info, &shader->b.info,
          max_cprog_spill_B);
