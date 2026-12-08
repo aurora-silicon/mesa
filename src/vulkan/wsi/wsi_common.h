@@ -150,6 +150,11 @@ struct wsi_device {
       /* Use zero-CPU-copy D3D11/DXGI FLIP_DISCARD swapchain presentation via
        * KMT-shared linear staging textures imported with VK_KHR_external_memory_win32. */
       bool use_d3d11_dxgi;
+      /* The Vulkan device's adapter LUID (VkPhysicalDeviceIDProperties). The
+       * D3D11 path shares textures with this device, so it creates its D3D11
+       * device on the DXGI adapter with this LUID and on no other one. */
+      bool luid_valid;
+      uint8_t luid[VK_LUID_SIZE];
    } win32;
 
    struct {

@@ -210,6 +210,8 @@ wsi_win32_surface_get_support(VkIcdSurfaceBase *surface,
    return VK_SUCCESS;
 }
 
+static bool wsi_win32_d3d11_usable(const struct wsi_device *wsi_device);
+
 static VkResult
 wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
                                    struct wsi_device *wsi_device,
@@ -229,7 +231,7 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
        * expose more than two image per swapchain.
        */
       caps->surfaceCapabilities.minImageCount = caps->surfaceCapabilities.maxImageCount = 2;
-   } else if (!wsi_device->sw && wsi_device->win32.use_d3d11_dxgi) {
+   } else if (wsi_win32_d3d11_usable(wsi_device)) {
       /* D3D11/DXGI hardware presentation copies per-image shared staging
        * textures into the FLIP_DISCARD swapchain, so 2..8 images (including
        * triple-buffered MAILBOX) are supported with zero CPU readback.
@@ -316,7 +318,7 @@ wsi_win32_surface_get_capabilities2(VkIcdSurfaceBase *surface,
       case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR: {
          VkSurfacePresentModeCompatibilityKHR *compat =
             (VkSurfacePresentModeCompatibilityKHR *)ext;
-         if (!wsi_device->sw && wsi_device->win32.use_d3d11_dxgi) {
+         if (wsi_win32_d3d11_usable(wsi_device)) {
             /* Our D3D11/DXGI FLIP_DISCARD + ALLOW_TEARING swapchain implements
              * set_present_mode dynamically with zero swapchain recreation. */
             static const VkPresentModeKHR dxgi_modes[] = {
@@ -483,7 +485,7 @@ wsi_win32_surface_get_present_modes(VkIcdSurfaceBase *surface,
    size_t array_size;
    if (wsi_device->sw ||
        (!wsi_device->win32.get_d3d12_command_queue &&
-        !wsi_device->win32.use_d3d11_dxgi)) {
+        !wsi_win32_d3d11_usable(wsi_device))) {
       array = present_modes_gdi;
       array_size = ARRAY_SIZE(present_modes_gdi);
    } else {
@@ -585,12 +587,53 @@ wsi_win32_d3d11_ensure_device(struct wsi_win32 *wsi)
       D3D_FEATURE_LEVEL_10_1,
       D3D_FEATURE_LEVEL_10_0,
    };
+   /* The swapchain textures are created on this D3D11 device and imported
+    * into the Vulkan device through their KMT handles, which only works when
+    * both are the same adapter. D3D11CreateDevice(NULL, HARDWARE) picks the
+    * default adapter, which on a system whose GPU is render-only (no D3D11
+    * driver of its own) is the Microsoft Basic Render Driver: every import
+    * then fails and swapchain creation fails with it. Use the DXGI adapter
+    * whose LUID is the Vulkan device's, and fall back to the GDI path when
+    * there is none or it has no D3D11 device. */
+   IDXGIAdapter1 *match = NULL;
+   const struct wsi_device *wsi_device = wsi->wsi;
+   if (wsi_device->win32.luid_valid) {
+      typedef HRESULT (WINAPI *PFN_CREATE_DXGI_FACTORY1)(REFIID, void **);
+      HMODULE dxgi_mod = GetModuleHandleA("dxgi.dll");
+      if (!dxgi_mod)
+         dxgi_mod = LoadLibraryA("dxgi.dll");
+      PFN_CREATE_DXGI_FACTORY1 create_factory1 = dxgi_mod ?
+         (PFN_CREATE_DXGI_FACTORY1)GetProcAddress(dxgi_mod, "CreateDXGIFactory1") : NULL;
+      IDXGIFactory1 *f1 = NULL;
+      if (create_factory1 && SUCCEEDED(create_factory1(IID_PPV_ARGS(&f1))) && f1) {
+         IDXGIAdapter1 *a = NULL;
+         for (UINT i = 0; f1->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
+            DXGI_ADAPTER_DESC1 desc;
+            if (SUCCEEDED(a->GetDesc1(&desc)) &&
+                memcmp(&desc.AdapterLuid, wsi_device->win32.luid,
+                       sizeof(desc.AdapterLuid)) == 0) {
+               match = a;
+               break;
+            }
+            a->Release();
+         }
+         f1->Release();
+      }
+   }
+   if (!match) {
+      FreeLibrary(d3d11_mod);
+      wsi->d3d11.init_failed = true;
+      mtx_unlock(&wsi->d3d11.lock);
+      return false;
+   }
+
    ID3D11Device *dev = NULL;
    ID3D11DeviceContext *ctx = NULL;
-   HRESULT hr = create_device(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+   HRESULT hr = create_device(match, D3D_DRIVER_TYPE_UNKNOWN, NULL,
                               D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                               fls, ARRAY_SIZE(fls), D3D11_SDK_VERSION,
                               &dev, NULL, &ctx);
+   match->Release();
    if (FAILED(hr) || !dev || !ctx) {
       if (ctx) ctx->Release();
       if (dev) dev->Release();
@@ -638,6 +681,19 @@ wsi_win32_d3d11_ensure_device(struct wsi_win32 *wsi)
    wsi->d3d11.allow_tearing = (allow_tearing != FALSE);
    mtx_unlock(&wsi->d3d11.lock);
    return true;
+}
+
+/* Whether this device presents through the D3D11/DXGI path: asked for by
+ * the driver, and a D3D11 device exists on the Vulkan device's own adapter.
+ * Otherwise the GDI path presents, and the surface queries report its limits. */
+static bool
+wsi_win32_d3d11_usable(const struct wsi_device *wsi_device)
+{
+   if (wsi_device->sw || !wsi_device->win32.use_d3d11_dxgi)
+      return false;
+   struct wsi_win32 *wsi =
+      (struct wsi_win32 *)wsi_device->wsi[VK_ICD_WSI_PLATFORM_WIN32];
+   return wsi_win32_d3d11_ensure_device(wsi);
 }
 
 static VkResult
