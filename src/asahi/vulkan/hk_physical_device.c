@@ -782,7 +782,8 @@ hk_get_device_features(
 
       /* VK_EXT_border_color_swizzle */
       .borderColorSwizzle = true,
-      .borderColorSwizzleFromImage = false,
+      .borderColorSwizzleFromImage =
+         agx_chip_has_border_color_swizzle_from_image(dev->chip),
 
       /* VK_EXT_buffer_device_address */
       .bufferDeviceAddressCaptureReplayEXT = true,
