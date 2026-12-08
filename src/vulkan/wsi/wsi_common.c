@@ -134,13 +134,20 @@ wsi_device_init(struct wsi_device *wsi,
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
       .pNext = &wsi->pci_bus_info,
    };
-   VkPhysicalDeviceProperties2 pdp2 = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+   VkPhysicalDeviceIDProperties id_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
       .pNext = supported_extensions->EXT_external_memory_host
                   ? (void *)&host_props
                   : (void *)&wsi->pci_bus_info,
    };
+   VkPhysicalDeviceProperties2 pdp2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+      .pNext = &id_props,
+   };
    GetPhysicalDeviceProperties2(pdevice, &pdp2);
+
+   wsi->win32.luid_valid = id_props.deviceLUIDValid;
+   memcpy(wsi->win32.luid, id_props.deviceLUID, VK_LUID_SIZE);
 
    wsi->maxImageDimension2D = pdp2.properties.limits.maxImageDimension2D;
    assert(pdp2.properties.limits.optimalBufferCopyRowPitchAlignment <= UINT32_MAX);
