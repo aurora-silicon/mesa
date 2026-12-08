@@ -23274,9 +23274,7 @@ hk_agx3_close_dangling_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!tail_emitted || !agx_chip_native_agx3(dev->dev.chip))
       return;
 
-   hk_ensure_cs_has_space(cmd, cs, 16);
-   if (vk_command_buffer_has_error(&cmd->vk))
-      return;
+   assert(cs->current + 16 <= cs->end);
 
    uint32_t draw_state_offset = 0;
    uint64_t next_compact = 0;
@@ -23298,6 +23296,9 @@ hk_agx3_close_dangling_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    memcpy(cs->current, link.bytes, link.length);
    cs->current += link.length;
    cs->stream_linked = true;
+   cs->restart_index_set = false;
+   hk_cs_invalidate_vdm_vertex_state(cs);
+   cs->g17p_bind_tail.valid = false;
    cmd->state.gfx.dirty |= HK_DIRTY_VARYINGS;
 }
 
@@ -23836,6 +23837,8 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
    cs->stream_linked = true;
    cs->restart_index_set = false;
    hk_cs_invalidate_vdm_vertex_state(cs);
+   if (g17p)
+      cs->g17p_bind_tail.valid = false;
    cs->g17p_primitive_bound = UINT64_MAX;
 
    if (unlikely(!cmd->state.gfx.render.first_draw_seen))
