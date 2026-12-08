@@ -36,6 +36,11 @@ static struct {
 } dispatched[MAX_DISPATCH];
 static unsigned ndispatched;
 static unsigned cs_allocs;
+static bool rotate_on_fill;
+static unsigned rotate_on_queue_write_call;
+static bool rotate_on_wait;
+
+static struct hk_cs *add(struct hk_cmd_buffer *c, bool compute);
 
 void
 hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
@@ -49,12 +54,29 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    ndispatched++;
 }
 
+/* No buffer copies are queued here. */
+void
+hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   abort();
+}
+
 /* hk_cmd_buffer_get_cs_general() serves every stream slot; fixtures never
  * open a graphics or pre-graphics stream through it. */
 void
 hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
 {
    (void)cmd;
+   abort();
+}
+
+/* No robust-index repairs are queued here. */
+void
+hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
    abort();
 }
 
@@ -110,9 +132,13 @@ void
 hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
                        uint64_t address, uint64_t size, uint32_t value)
 {
-   (void)cmd; (void)address; (void)size; (void)value;
+   (void)address; (void)size; (void)value;
    if (!target || !*target)
       abort();
+   if (rotate_on_fill) {
+      rotate_on_fill = false;
+      *target = add(cmd, true);
+   }
    (*target)->stats.cmds++;
 }
 
@@ -162,6 +188,8 @@ hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
    (void)value;
    if (after_gfx || !cmd->current_cs.cs)
       abort();
+   if (rotate_on_queue_write_call && --rotate_on_queue_write_call == 0)
+      cmd->current_cs.cs = add(cmd, true);
    cmd->current_cs.cs->stats.cmds++;
 }
 
@@ -169,14 +197,19 @@ void
 hk_g17p_meta_wait_addr(struct hk_cmd_buffer *cmd, uint64_t address,
                       uint32_t value)
 {
+   if (rotate_on_wait) {
+      rotate_on_wait = false;
+      cmd->current_cs.cs = add(cmd, true);
+   }
    hk_queue_write(cmd, address, value, false);
 }
 
 bool
 brl_discard_init_prepare(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
-                         uint8_t *dst_kinds)
+                         uint8_t ax03_src, uint8_t *dst_kinds)
 {
    (void)cmd;
+   (void)ax03_src;
    (void)dst_kinds;
    if (info->imageMemoryBarrierCount)
       abort();
@@ -268,6 +301,9 @@ new_cmd(void)
    util_dynarray_init(&c->sync_pass_records, NULL);
    ndispatched = 0;
    cs_allocs = 0;
+   rotate_on_fill = false;
+   rotate_on_queue_write_call = 0;
+   rotate_on_wait = false;
    return c;
 }
 
@@ -904,6 +940,20 @@ test_stamp_chips(void)
    dev->chip = AGX_CHIP_G14G;
    T("the feature alone cannot enable stamps",
      !hk_oq_render_stamps_supported(dev));
+
+   /* A kernel that publishes render stamps at retirement enables them on
+    * any chip, AGX2 included. */
+   const enum agx_chip agx2[] = {AGX_CHIP_G13G, AGX_CHIP_G13X, AGX_CHIP_G14G,
+                                 AGX_CHIP_G14X};
+   for (unsigned i = 0; i < ARRAY_SIZE(agx2); ++i) {
+      dev->chip = agx2[i];
+      dev->params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+      T("AGX2 without retired render stamps keeps the queued store",
+        !hk_oq_render_stamps_supported(dev));
+      dev->params.features |= DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+      T("AGX2 with retired render stamps uses them",
+        hk_oq_render_stamps_supported(dev));
+   }
 }
 
 static void
@@ -1058,6 +1108,36 @@ test_no_query_access_and_m5_reverse(void)
    T("nqa-uncovered: CDM-only waiter without VDM edge keeps post",
      r1->oq_stamp[1].handle == 0 && listed(c, p1) && ndispatched == 1);
 
+   test_chip = AGX_CHIP_G17P;
+}
+
+static void
+test_retired_render_stamps_inline(void)
+{
+   /* An AGX2 kernel with RETIRED_RENDER_STAMPS publishes a render's stamps
+    * before any later compute command starts: inline pending OQ stamps stay
+    * on the render at EndCommandBuffer even when a tail barrier names it.
+    * Without the bit the store is kept. */
+   test_chip = AGX_CHIP_G14G;
+   struct hk_cmd_buffer *c = new_cmd();
+   const uint64_t saved_features = hk_cmd_buffer_device(c)->dev.params.features;
+   hk_cmd_buffer_device(c)->dev.params.features =
+      DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+   struct hk_cs *r1 = add_inline_render(c, 1);
+   c->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].cut = r1;
+   hk_resolve_pending_oq_available(c);
+   T("rrs-inline: tail barrier still stamps inline on render",
+     slot_is(r1, 1, 1) && cs_allocs == 0 && !c->state.oq_pending_render);
+
+   c = new_cmd();
+   hk_cmd_buffer_device(c)->dev.params.features = 0;
+   r1 = add_inline_render(c, 1);
+   c->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].cut = r1;
+   hk_resolve_pending_oq_available(c);
+   T("rrs-inline: without the bit a tail barrier keeps the store",
+     r1->oq_stamp[1].handle == 0 && !c->state.oq_pending_render);
+
+   hk_cmd_buffer_device(c)->dev.params.features = saved_features;
    test_chip = AGX_CHIP_G17P;
 }
 
@@ -1797,6 +1877,308 @@ test_oq_narrow_sync_and_compute_fold(void)
    }
 }
 
+static bool
+cs_has_query_range(const struct hk_cs *cs, uint32_t handle, uint64_t start_B,
+                   uint64_t size_B)
+{
+   util_dynarray_foreach(&cs->query_access_ranges, struct hk_query_access_range,
+                         r) {
+      if (r->handle == handle && r->start_B == start_B &&
+          r->end_B == start_B + size_B)
+         return true;
+   }
+   return false;
+}
+
+static void
+test_event_stream_rotation_tracking(void)
+{
+   /* 1. Native AGX3 event fill rotating cmd->current_cs.cs (e.g. attachment
+    *    cap or M5 SCS window split) records untracked query access and the
+    *    event slot range on the rotated stream. */
+   {
+      test_chip = AGX_CHIP_G16G;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      struct hk_cs *c1 = add(cmd, true);
+      c1->stats.cmds = 1;
+      cmd->current_cs.cs = c1;
+
+      uint64_t status = 0;
+      struct agx_va va = {.addr = 0xb1000};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event event = test_event(&status, &bo, 89, 40);
+
+      rotate_on_fill = true;
+      hk_CmdResetEvent2(hk_cmd_buffer_to_handle(cmd), hk_event_to_handle(&event),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      struct hk_cs *c2 = cmd->current_cs.cs;
+      T("native AGX3 event fill rotation notes query tracking on rotated stream",
+        c2 != NULL && c2 != c1 && c2->stats.cmds == 1 &&
+           c2->query_access_untracked &&
+           cs_has_query_range(c2, 89, 40, sizeof(uint64_t)) &&
+           !c1->query_access_untracked && !c1->query_access_ranges.size);
+   }
+
+   /* 2. Non-native-AGX3 64-bit stamped event reset (upper word then lower
+    *    word, as on G18G where the first precomp write seals the stream)
+    *    rotating between the two hk_queue_write() calls records query
+    *    tracking on both streams that wrote the event slot. */
+   {
+      test_chip = AGX_CHIP_G18G;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      struct hk_cs *c1 = add(cmd, true);
+      c1->stats.cmds = 1;
+      cmd->current_cs.cs = c1;
+
+      uint64_t status = 0;
+      struct agx_va va = {.addr = 0xb2000};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event event = test_event(&status, &bo, 90, 48);
+
+      rotate_on_queue_write_call = 2;
+      hk_CmdResetEvent2(hk_cmd_buffer_to_handle(cmd), hk_event_to_handle(&event),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      struct hk_cs *c2 = cmd->current_cs.cs;
+      T("two-word event reset rotation notes query tracking on both streams",
+        c2 != NULL && c2 != c1 && c1->stats.cmds == 2 && c2->stats.cmds == 1 &&
+           c1->query_access_untracked &&
+           cs_has_query_range(c1, 90, 48, sizeof(uint64_t)) &&
+           c2->query_access_untracked &&
+           cs_has_query_range(c2, 90, 48, sizeof(uint64_t)));
+   }
+
+   /* 3. Unstamped event write rotating inside hk_queue_write() with a
+    *    non-empty source scope sets query_access_untracked on the rotated
+    *    stream rather than only the pre-rotation stream. */
+   {
+      test_chip = AGX_CHIP_G18G;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      struct hk_cs *c1 = add(cmd, true);
+      c1->stats.cmds = 1;
+      cmd->current_cs.cs = c1;
+
+      uint64_t status = 0;
+      struct agx_va va = {.addr = 0xb2800};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event event = test_event(&status, &bo, 0, 0);
+
+      rotate_on_queue_write_call = 1;
+      hk_CmdResetEvent2(hk_cmd_buffer_to_handle(cmd), hk_event_to_handle(&event),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      struct hk_cs *c2 = cmd->current_cs.cs;
+      T("unstamped event write rotation marks rotated stream untracked",
+        c2 != NULL && c2 != c1 && c2->stats.cmds == 1 &&
+           c2->query_access_untracked && !c1->query_access_untracked);
+   }
+
+   /* 4. Polling WaitEvents2 rotating cmd->current_cs.cs inside
+    *    hk_g17p_meta_wait_addr() notes the event query range on the rotated
+    *    poll stream rather than only the pre-dispatch stream. */
+   {
+      test_chip = AGX_CHIP_G17P;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      struct hk_cs *c1 = add(cmd, true);
+      c1->stats.cmds = 1;
+      cmd->current_cs.cs = c1;
+
+      uint64_t status = 0;
+      struct agx_va va = {.addr = 0xb3000};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event event = test_event(&status, &bo, 91, 56);
+      const VkMemoryBarrier2 bar = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      };
+      const VkDependencyInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &bar,
+      };
+      const VkEvent eh = hk_event_to_handle(&event);
+
+      rotate_on_wait = true;
+      hk_CmdWaitEvents2(hk_cmd_buffer_to_handle(cmd), 1, &eh, &info);
+      struct hk_cs *c2 = last_cs(cmd);
+      T("polling WaitEvents2 rotation notes query range on rotated poll stream",
+        c2 != NULL && c2 != c1 && c2->stats.cmds == 1 &&
+           cs_has_query_range(c2, 91, 56, sizeof(uint64_t)) &&
+           !c1->query_access_ranges.size);
+   }
+
+   test_chip = AGX_CHIP_G17P;
+}
+
+static void
+test_oq_query_range_and_event_poll_guards(void)
+{
+   /* 1. Under COMPUTE_NO_QUERY_ACCESS, a following compute stream with tracked
+    *    query_access_ranges (e.g. a timestamp copy or stamped event stream)
+    *    waiting on the render/post must keep post_gfx standalone rather than
+    *    stamping the render. */
+   {
+      test_chip = AGX_CHIP_G17S;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      struct hk_cs *r1 = add(cmd, false);
+      struct hk_cs *p1 = add_post(cmd, r1, 1, 21);
+      T("nqa-qrange: post defers", deferred(cmd, p1));
+      struct hk_cs *qrange = add(cmd, true);
+      qrange->stats.cmds = 1;
+      qrange->sync.dep[HK_SYNC_VDM].cut = r1;
+      qrange->sync.dep[HK_SYNC_CDM].cut = p1;
+      hk_cmd_note_query_range(cmd, qrange, 77, 16, sizeof(uint64_t));
+
+      ndispatched = 0;
+      hk_resolve_deferred_oq_available(cmd);
+      T("nqa-qrange: compute stream with query_access_ranges keeps post",
+        r1->oq_stamp[1].handle == 0 && listed(cmd, p1) && ndispatched == 1 &&
+           dispatched[0].cs == p1);
+   }
+
+   /* 2. Pending imm_write_query_ranges or imm_write_query_untracked on a
+    *    following compute stream likewise keeps post_gfx standalone. */
+   for (unsigned untracked = 0; untracked < 2; ++untracked) {
+      test_chip = AGX_CHIP_G17S;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      struct hk_cs *r1 = add(cmd, false);
+      struct hk_cs *p1 = add_post(cmd, r1, 1, 22 + untracked);
+      T("nqa-immq: post defers", deferred(cmd, p1));
+      struct hk_cs *immq = add(cmd, true);
+      immq->stats.cmds = 1;
+      immq->sync.dep[HK_SYNC_VDM].cut = r1;
+      immq->sync.dep[HK_SYNC_CDM].cut = p1;
+      if (untracked)
+         immq->imm_write_query_untracked = true;
+      else
+         hk_cmd_note_imm_write_query_range(cmd, immq, 78, 24, sizeof(uint64_t));
+
+      ndispatched = 0;
+      hk_resolve_deferred_oq_available(cmd);
+      T(untracked ? "nqa-immq: imm_write_query_untracked keeps post"
+                  : "nqa-immq: imm_write_query_ranges keeps post",
+        r1->oq_stamp[1].handle == 0 && listed(cmd, p1) && ndispatched == 1 &&
+           dispatched[0].cs == p1);
+   }
+
+   /* 3. Non-stampable (>3 OQs) post_gfx must NOT fold into (or past) a
+    *    following compute stream with tracked query_access_ranges. */
+   {
+      test_chip = AGX_CHIP_G17S;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      struct hk_cs *r1 = add(cmd, false);
+      struct hk_cs *post = add_post(cmd, r1, 4, false);
+      if (!hk_defer_oq_available(cmd, post))
+         abort();
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+      struct hk_cs *qrange = add(cmd, true);
+      qrange->stats.cmds = 1;
+      hk_cmd_note_query_range(cmd, qrange, 79, 32, sizeof(uint64_t));
+      struct hk_cs *later = add(cmd, true);
+      later->stats.cmds = 1;
+      later->sync.dep[HK_SYNC_VDM].cut = r1;
+
+      ndispatched = 0;
+      hk_resolve_deferred_oq_available(cmd);
+      T("fold-qrange: compute stream with query_access_ranges keeps post standalone",
+        nstreams(cmd) == 4 && ndispatched == 1 && dispatched[0].cs == post &&
+           dispatched[0].writes == 4 && !qrange->imm_writes.size &&
+           !later->imm_writes.size);
+   }
+
+   /* 4. Unstamped polling vkCmdWaitEvents2() on G17P spins waiting for an
+    *    external vkSetEvent(): deferred non-stampable OQ availability must
+    *    NEVER fold into the poll stream (which would deadlock a host waiting
+    *    on vkGetQueryPoolResults(WAIT) before vkSetEvent()), and a stampable
+    *    OQ must not be dropped across a waiting poll either, while keeping
+    *    NO_QUERY_ACCESS unaffected (no untracked flag or range added). */
+   {
+      test_chip = AGX_CHIP_G17P;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      struct hk_cs *r1 = add(cmd, false);
+      struct hk_cs *post = add_post(cmd, r1, 4, false);
+      if (!hk_defer_oq_available(cmd, post))
+         abort();
+
+      uint64_t status = 0;
+      struct agx_va va = {.addr = 0xb4000};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event event = test_event(&status, &bo, 0, 0);
+      const VkMemoryBarrier2 bar = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      };
+      const VkDependencyInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &bar,
+      };
+      const VkEvent eh = hk_event_to_handle(&event);
+      hk_CmdWaitEvents2(hk_cmd_buffer_to_handle(cmd), 1, &eh, &info);
+      struct hk_cs *poll = last_cs(cmd);
+      T("unstamped poll: waits on render without setting query_access_untracked",
+        poll != post && poll->sync.dep[HK_SYNC_VDM].cut == r1 &&
+           poll->sync.dep[HK_SYNC_CDM].cut == NULL &&
+           !poll->query_access_untracked && !poll->query_access_ranges.size);
+
+      ndispatched = 0;
+      hk_resolve_deferred_oq_available(cmd);
+      T("unstamped poll: non-stampable OQ post_gfx does not fold into event poll",
+        nstreams(cmd) == 3 && ndispatched == 1 && dispatched[0].cs == post &&
+           dispatched[0].writes == 4 && !poll->imm_writes.size);
+   }
+
+   /* 5. Unstamped vkCmdResetEvent2(TOP_OF_PIPE) after a render+barrier marks
+    *    query_access so it does not absorb deferred OQ availability, without
+    *    withholding NO_QUERY_ACCESS. */
+   {
+      test_chip = AGX_CHIP_G17P;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      struct hk_cs *r1 = add(cmd, false);
+      struct hk_cs *post = add_post(cmd, r1, 4, false);
+      if (!hk_defer_oq_available(cmd, post))
+         abort();
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_ALL);
+
+      uint64_t status = 0;
+      struct agx_va va = {.addr = 0xb5000};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event event = test_event(&status, &bo, 0, 0);
+      hk_CmdResetEvent2(hk_cmd_buffer_to_handle(cmd), hk_event_to_handle(&event),
+                        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
+      struct hk_cs *reset_cs = last_cs(cmd);
+      T("unstamped ResetEvent(TOP_OF_PIPE): keeps NO_QUERY_ACCESS intact",
+        reset_cs != post && !reset_cs->query_access_untracked &&
+           !reset_cs->query_access_ranges.size);
+
+      ndispatched = 0;
+      hk_resolve_deferred_oq_available(cmd);
+      T("unstamped ResetEvent(TOP_OF_PIPE): does not absorb deferred OQ post_gfx",
+        nstreams(cmd) == 3 && ndispatched == 1 && dispatched[0].cs == post &&
+           dispatched[0].writes == 4 && !reset_cs->imm_writes.size);
+   }
+
+   test_chip = AGX_CHIP_G17P;
+}
+
 int
 main(void)
 {
@@ -1818,6 +2200,7 @@ main(void)
    test_stamp_chips();
    test_join_moves_query_access_ranges();
    test_no_query_access_and_m5_reverse();
+   test_retired_render_stamps_inline();
    test_oq_post_gfx_stamp_kind();
    test_oq_post_gfx_heap_promotion();
    test_event_retirement_stamping();
@@ -1825,6 +2208,8 @@ main(void)
    test_event_after_render_query();
    test_event_carrier_keeps_prior_submission();
    test_oq_narrow_sync_and_compute_fold();
+   test_event_stream_rotation_tracking();
+   test_oq_query_range_and_event_poll_guards();
    ralloc_free(test_context);
    printf("%u tests, %u failures\n", tests, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

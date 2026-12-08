@@ -56,8 +56,46 @@ main(void)
    dev.params.features = DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT;
    assert(hk_gen1_mesh_exposed(&dev) && !hk_g17p_rt_enabled(&dev));
 
+   /* G15 parts (G15G, G15S, G15C) expose GEN1 mesh shaders iff the kernel
+    * advertises DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT. */
+   static const enum agx_chip g15_mesh_chips[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(g15_mesh_chips); ++i) {
+      dev = (struct agx_device){0};
+      dev.chip = g15_mesh_chips[i];
+      dev.params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+      assert(!hk_gen1_mesh_exposed(&dev));
+      dev.params.features = DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT;
+      assert(hk_gen1_mesh_exposed(&dev));
+   }
+
    assert(!hk_m5_task_record(0));
    assert(hk_m5_task_record(DRM_ASAHI_FEATURE_TASK_MESH_STORAGE));
+
+   /* requiredSubgroupSizeStages includes TASK/MESH for both GEN1 mesh chips
+    * and M5 when the corresponding feature bit is enabled, and omits TASK on
+    * M5 when meshShader is exposed without taskShader. */
+   const VkShaderStageFlags task_and_mesh =
+      VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
+   static const enum agx_chip subgroup_mesh_chips[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+      AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G17D,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(subgroup_mesh_chips); ++i) {
+      assert(hk_required_subgroup_size_mesh_stages(subgroup_mesh_chips[i],
+                                                   false, false) == 0);
+      assert(hk_required_subgroup_size_mesh_stages(subgroup_mesh_chips[i],
+                                                   false, true) ==
+             VK_SHADER_STAGE_MESH_BIT_EXT);
+      assert(hk_required_subgroup_size_mesh_stages(subgroup_mesh_chips[i],
+                                                   true, true) ==
+             task_and_mesh);
+   }
+   assert(hk_required_subgroup_size_mesh_stages(AGX_CHIP_G13G, true, true) == 0);
+   assert(hk_required_subgroup_size_mesh_stages(AGX_CHIP_G14X, true, true) == 0);
+   assert(hk_required_subgroup_size_mesh_stages(AGX_CHIP_G18G, true, true) == 0);
 
    /* Application compute dispatch barrier elision defaults on for every chip
     * sharing the native AGX3 CDM dispatch paths (G15, G16G/G17P HAL200, and

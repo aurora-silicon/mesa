@@ -265,6 +265,13 @@ struct hk_agx3_refit_args {
 TYPE(hk_agx3_refit_args, 8);
 #endif
 
+struct hk_agx3_refit_save_batch_args {
+   REF(hk_agx3_refit_args) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t task_count;
+   uint32_t phase;
+};
+
 struct hk_agx3_refit_prepare_batch_args {
    REF(hk_agx3_refit_args) tasks;
    REF(uint32_t) group_ends;
@@ -275,7 +282,6 @@ struct hk_agx3_refit_prepare_batch_args {
 struct hk_agx3_refit_top_batch_args {
    REF(hk_agx3_refit_top_args) tasks;
 };
-
 /* The separate M5 backend keeps its qualified IR-topology refit protocol.
  * GEN1 uses hk_agx3_refit_args and the current retained-job protocol.
  *
@@ -711,6 +717,16 @@ struct hk_agx3_envelope_args {
    uint32_t refit;
 };
 
+#ifdef VULKAN
+TYPE(hk_agx3_envelope_args, 8);
+#endif
+
+struct hk_agx3_envelope_batch_args {
+   REF(hk_agx3_envelope_args) tasks;
+   uint32_t task_count;
+   uint32_t pad;
+};
+
 struct hk_m5_envelope_args {
    REF(hk_agx3_envelope_job) jobs;
    REF(uint32_t) status;
@@ -786,7 +802,10 @@ struct hk_agx3_plan_args {
    /* Nonzero to encode sibling triangle leaves that share an edge as one
     * native record (see hk_agx3_shared_edge); triangle geometry only. */
    uint32_t pairs;
-   uint32_t padding;
+   /* Nonzero when all triangle geometries in the build share the same
+    * VK_GEOMETRY_OPAQUE_BIT_KHR flag, letting count_leaves() skip per-triangle
+    * opacity reads. */
+   uint32_t homogeneous_opacity;
 };
 
 /* Bytes of an M5 native bounding-box record (record class 4 in root word0

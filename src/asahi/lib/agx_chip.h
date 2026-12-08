@@ -981,7 +981,7 @@ agx_chip_has_native_render_context(enum agx_chip chip)
 static inline bool
 agx_chip_gen1_mesh(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G;
+   return agx_chip_native_agx3(chip);
 }
 
 /* Whether the chip can run the GEN1 hardware ray-tracing runtime: the AGX3B
@@ -1234,18 +1234,19 @@ agx_chip_usc_base_page_fill_returns_for(enum agx_chip chip,
  * layout has no field there, Gallium's G17G buffer textures keep their
  * element count in it (AGX_GEN10_BUFFER_TEXTURE_SIZE_OFFSET), and G17C views
  * carry the extent.
- * AGX2 descriptors are 24 bytes and have no such word. Nothing shows that
- * the Gen9 texture unit (G15, G16, G17P) or G18G's ignores it: no producer
- * writes a nonzero value there on either (G17P keeps its buffer metadata in
- * a separate record past the descriptor, and Gallium's Gen10 word is written
- * on M5 only), so they stay off until that is measured.
+ * AGX2 descriptors are 24 bytes and have no such word. G15G (M3), G15S
+ * (M3 Pro), G16G (M4) and G17P (A18 Pro) are measured to ignore bytes 28-31 of
+ * their 32-byte Gen9 texture descriptor; other G15/G16 parts and G18G stay off
+ * until measured on hardware.
  */
 static inline bool
 agx_chip_texture_descriptor_spare_word(enum agx_chip chip)
 {
-   return agx_chip_descriptor_generation(chip) ==
-             AGX_DESCRIPTOR_GENERATION_10 &&
-          chip != AGX_CHIP_G18G;
+   return chip == AGX_CHIP_G15G || chip == AGX_CHIP_G15S ||
+          chip == AGX_CHIP_G16G || chip == AGX_CHIP_G17P ||
+          (agx_chip_descriptor_generation(chip) ==
+              AGX_DESCRIPTOR_GENERATION_10 &&
+           chip != AGX_CHIP_G18G);
 }
 
 /* Robust image accesses on native chips need explicit Vulkan view bounds:
@@ -1352,19 +1353,22 @@ agx_chip_uncovered_tile_ms_defect(enum agx_chip chip)
 
 /*
  * Whether that defect also reaches a reloaded attachment, which must then
- * spill. On M4 Pro and M4 Max (chip ids 0x6040, 0x6041) a 2x reload keeps the whole sample:
- * kept in the tilebuffer, 149 runs of 12- and 16-byte samples passed (64x64
- * to 3456x2234, 1 to 16 layers, partly drawn tiles, every empty tile
- * processed), where the same runs at 4x lost the upper bytes in 40 of 102.
- * A18 Pro, measured to lose them at 2x as well, keeps the spill.
+ * spill. On M3 Pro (G15S), M4 (G16G), M4 Pro and M4 Max (chip ids 0x6040,
+ * 0x6041) a 2x reload keeps the whole sample: kept in the tilebuffer, 149 runs
+ * of 12- and 16-byte samples passed (64x64 to 3456x2234, 1 to 16 layers,
+ * partly drawn tiles, every empty tile processed), where the same runs at 4x
+ * lost the upper bytes in 40 of 102. A18 Pro, measured to lose them at 2x as
+ * well, keeps the spill.
  */
 static inline bool
 agx_chip_uncovered_tile_ms_reload_defect(enum agx_chip chip, uint32_t chip_id,
                                          unsigned samples)
 {
-   if (chip == AGX_CHIP_G17P &&
-       (chip_id == AGX_CHIP_ID_M4_PRO || chip_id == AGX_CHIP_ID_M4_MAX) &&
-       samples == 2)
+   if (samples == 2 &&
+       (chip == AGX_CHIP_G15S ||
+        chip == AGX_CHIP_G16G ||
+        (chip == AGX_CHIP_G17P &&
+         (chip_id == AGX_CHIP_ID_M4_PRO || chip_id == AGX_CHIP_ID_M4_MAX))))
       return false;
    return agx_chip_uncovered_tile_ms_defect(chip);
 }
@@ -1551,21 +1555,22 @@ agx_chip_cooperative_matrix_supported(enum agx_chip chip)
           agx_chip_g17_m5(chip);
 }
 
-/* Where the 8x8 FLOAT cooperative-matrix shapes have a grounded encoding:
- * every part above. On AGX3D, Apple's G18G compiler emits f16matmad8x8 and
- * f32matmad8x8 (half, float, half->float and bfloat->float inputs) with
- * the G17G field vector (compiler/test/native/g17g/
- * m6-simdgroup-matrix-reference.md), so they re-encode exactly. */
+/* Where the 8x8 FLOAT cooperative-matrix shapes, and the GEMM cmat
+ * alternates whose only matrix op is the 8x8 f32 cmat_muladd_agx, have a
+ * grounded encoding: every part above. On AGX3D, Apple's G18G compiler
+ * emits f16matmad8x8 and f32matmad8x8 (half, float, half->float and
+ * bfloat->float inputs) with the G17G field vector (compiler/test/native/
+ * g17g/m6-simdgroup-matrix-reference.md), so they re-encode exactly. */
 static inline bool
 agx_chip_float_matmad8_supported(enum agx_chip chip)
 {
    return agx_chip_cooperative_matrix_supported(chip);
 }
 
-/* Where every FLOAT cooperative-matrix shape, the 16x16 fGeMM forms and
- * the GEMM cmat alternates built on them included, has a grounded encoding:
- * every part except AGX3D, whose fGeMM16x16x16 dropped the AGX3C input-type
- * fields f10/f21 and has no native G18G witness. */
+/* Where every FLOAT cooperative-matrix shape, the 16x16 fGeMM forms
+ * included, has a grounded encoding: every part except AGX3D, whose
+ * fGeMM16x16x16 dropped the AGX3C input-type fields f10/f21 and has no
+ * native G18G witness. */
 static inline bool
 agx_chip_float_cooperative_matrix_supported(enum agx_chip chip)
 {

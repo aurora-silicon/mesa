@@ -376,6 +376,7 @@ agx_calc_register_demand_per_block(agx_context *ctx, bool remat,
          /* Handle late-kill registers from last instruction */
          demand -= late_kill_count;
          late_kill_count = 0;
+         const bool split = agx_trial_coalesces_split(ctx, I);
 
          /* Late-kill sources the first time we see them. This simplifies RA. We
           * could optimize to early-kill in some situations if we wanted.
@@ -396,8 +397,12 @@ agx_calc_register_demand_per_block(agx_context *ctx, bool remat,
                }
             }
 
-            if (!skip)
-               late_kill_count += widths[I->src[s].value];
+            if (!skip) {
+               if (split)
+                  demand -= widths[I->src[s].value];
+               else
+                  late_kill_count += widths[I->src[s].value];
+            }
          }
 
          /* Make destinations live */
@@ -576,8 +581,10 @@ dest_limit(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
       limit = MIN2(limit, AGX3_COPY_REG16_DEST_HALVES);
    /* So does the move a phi reading the uniform file becomes on that edge.
     * G17P's 32-bit uniform copy also names the upper registers; its 16-bit
-    * one, like G18G's at both widths, does not. */
-   if (I->op == AGX_OPCODE_PHI && phi_reads_uniform(I) &&
+    * one, like G18G's at both widths, does not. A spilled phi gets the
+    * uniform through a scratch register instead, and the memory file cannot
+    * split live ranges to make room under the bound. */
+   if (I->op == AGX_OPCODE_PHI && cls == RA_GPR && phi_reads_uniform(I) &&
        (agx_is_g18g(&rctx->shader->key->dev) ||
         (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
          I->dest[d].size == AGX_SIZE_16)))
@@ -2303,6 +2310,12 @@ pick_phi_source_agreement(struct ra_ctx *rctx, agx_instr *I, unsigned *out)
    unsigned reg = ~0u;
 
    agx_foreach_ssa_src(I, s) {
+      /* Direct GPR sources on a spilled phi cannot coalesce with any scratch
+       * slot (like immediates/uniforms); ignore them so agreeing memory
+       * sources can still claim their slot in the pre-pass. */
+      if (cls == RA_MEM && ra_class_for_index(I->src[s]) != RA_MEM)
+         continue;
+
       if (!I->src[s].has_reg || ra_class_for_index(I->src[s]) != cls ||
           (reg != ~0u && I->src[s].reg != reg))
          return false;
@@ -2484,6 +2497,9 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
       if (pick_phi_edge_affinity(rctx, I, d, count, align, &edge_reg))
          return edge_reg;
       agx_foreach_ssa_src(I, s) {
+         if (ra_class_for_index(I->src[s]) != cls)
+            continue;
+
          /* Loop headers have phis with a source preceding the definition */
          bool may_be_unvisited = rctx->block->loop_header;
 
@@ -2549,11 +2565,14 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
       return collect_reg;
 
    /* Try to allocate phi sources compatibly with their phis */
-   if (collect_phi && collect_phi->op == AGX_OPCODE_PHI) {
+   if (collect_phi && collect_phi->op == AGX_OPCODE_PHI &&
+       ra_class_for_index(collect_phi->dest[0]) == cls) {
       agx_instr *phi = collect_phi;
       unsigned out;
 
       agx_foreach_ssa_src(phi, s) {
+         if (ra_class_for_index(phi->src[s]) != cls)
+            continue;
          if (try_coalesce_with(rctx, phi->src[s], count, true, &out))
             return out;
       }
@@ -3104,6 +3123,10 @@ agx_ra_assign_local(struct ra_ctx *rctx)
                break;
             }
          }
+      }
+      if (!coalesce_split && agx_trial_coalesces_split(rctx->shader, I)) {
+         rctx->shader->ra_failed = true;
+         return;
       }
       if (coalesce_split) {
          assert(ra_class_for_index(I->src[0]) == RA_GPR);
@@ -3725,13 +3748,18 @@ agx3_tile_store_bank(agx_context *ctx)
       return prefix + payload_halves > 32 ? 64 : 32;
    }
 
+   const bool monolithic_mrt =
+      ctx->agx3_mrt_tile_ops_ordered ||
+      (!ctx->key->no_stop && !ctx->key->fs.ignore_tib_dependencies &&
+       ctx->key->fs.nr_samples <= 1 &&
+       (agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND));
    const bool mrt_bank =
       agx_isa_is_agx3(ctx->key->dev.encoding) &&
       ctx->stage == MESA_SHADER_FRAGMENT &&
       (!tile_loads || targets >= 3) &&
       targets >= (ctx->key->g17p_mrt_bg ? 2 : 3) &&
       targets <= AGX_MAX_RTS &&
-      (ctx->key->secondary || ctx->key->g17p_mrt_bg);
+      (ctx->key->secondary || ctx->key->g17p_mrt_bg || monolithic_mrt);
    const bool sample_bank =
       agx_isa_is_agx3(ctx->key->dev.encoding) &&
       ctx->stage == MESA_SHADER_FRAGMENT && ctx->key->secondary &&
@@ -3747,6 +3775,28 @@ agx3_tile_store_bank(agx_context *ctx)
  * operand of a plain cube sample both have seven-bit source fields.
  * Keep the allocation budget aligned to the largest SSA vector, so rounding
  * demand for live-range splitting cannot exceed the reduced file. */
+/* Non-cube texture instructions that reserve agx3_pack_binary's 2-half
+ * ms_array_scratch transient word above observed_max_reg on AGX3B (leaving at
+ * most 184 aligned halves below the 190-half packer ceiling). */
+static bool
+agx3b_instr_needs_packed_array_scratch(const agx_instr *I)
+{
+   if ((I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD) &&
+       I->dim == AGX_DIM_2D_MS_ARRAY)
+      return true;
+   if (I->op != AGX_OPCODE_TEXTURE_SAMPLE)
+      return false;
+   if (I->dim == AGX_DIM_2D_ARRAY &&
+       ((I->offset && !I->offset_xyz) ||
+        (I->shadow && I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN)))
+      return true;
+   if (I->dim == AGX_DIM_3D &&
+       I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN && I->offset &&
+       !I->offset_xyz)
+      return true;
+   return false;
+}
+
 static unsigned
 agx3_cube_register_budget(agx_context *ctx)
 {
@@ -3757,6 +3807,11 @@ agx3_cube_register_budget(agx_context *ctx)
       agx_foreach_ssa_dest(I, d)
          alignment = MAX2(alignment,
                          util_next_power_of_two(agx_index_size_16(I->dest[d])));
+      if (agx3b_instr_needs_packed_array_scratch(I)) {
+         budget = MIN2(budget, AGX3B_NUM_REGS - 8);
+         packed_layer = true;
+         continue;
+      }
       if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->nr_srcs < 6 ||
           (I->dim != AGX_DIM_CUBE && I->dim != AGX_DIM_CUBE_ARRAY))
          continue;
@@ -3768,27 +3823,67 @@ agx3_cube_register_budget(agx_context *ctx)
        * (agx3_reserve_cube_scratch) where it has one. The bias with
        * minimum also places a packed word above the allocation. */
       const bool bias_min = I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
-      /* With its own scratch, nothing of a cube sample sits above the
-       * allocation but a cube array's packed layer word. Its budget keeps
-       * the shader at 576 threads: Counter-Strike 2's register-heavy
-       * cube-array material passes ran faster at 177 halves than at 185
-       * (512 threads), though they spill a little more. */
       const bool own_scratch = !I->agx3_cube_scalar_coords && I->nr_srcs == 7;
+      const bool packed_layer_i =
+         own_scratch && I->dim == AGX_DIM_CUBE_ARRAY &&
+         I->src[1].type != AGX_INDEX_IMMEDIATE &&
+         (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+          I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS);
+      /* With its own scratch, nothing sits above the allocation unless a
+       * cube-array register-LOD sample packs its layer word above
+       * observed_max_reg (2 halves <= 190, leaving 184 aligned halves). */
       budget = MIN2(budget,
                     ((I->dim == AGX_DIM_CUBE_ARRAY && !own_scratch) || bias_min)
                        ? AGX3B_CUBE_ARRAY_MAX_REGS
-                       : own_scratch ? AGX3B_NUM_REGS - 16
-                                     : AGX3B_CUBE_MAX_REGS);
+                       : own_scratch
+                          ? (packed_layer_i ? AGX3B_NUM_REGS - 8 : AGX3B_NUM_REGS)
+                          : AGX3B_CUBE_MAX_REGS);
       shared_cem |= !own_scratch;
-      packed_layer |= own_scratch && I->src[1].type != AGX_INDEX_IMMEDIATE &&
-                      (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
-                       I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS);
+      packed_layer |= packed_layer_i;
    }
-   /* The shared CEM scratch and a cube array's prepacked layer word both sit
+   /* The shared CEM scratch and any prepacked array/layer word both sit
     * above the allocation, below half 191. */
    if (shared_cem && packed_layer)
       budget = MIN2(budget, AGX3B_NUM_REGS - 16);
    return ROUND_DOWN_TO(budget, alignment);
+}
+
+/* Optional 576-thread occupancy cap for AGX3B own-scratch cube/cube-array
+ * shaders. Keeps moderate-spill passes at <= 184 total halves (including any
+ * 2-half ms_array_scratch transient word), while letting heavy-spilling shaders
+ * fall back to agx3_cube_register_budget()'s full hardware file via
+ * agx_sampled_cap_spills_excessive(). */
+static unsigned
+agx3_cube_optional_cap(agx_context *ctx)
+{
+   unsigned alignment = 8;
+   bool has_cube_own = false, has_packed_layer = false;
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_dest(I, d)
+         alignment = MAX2(alignment,
+                         util_next_power_of_two(agx_index_size_16(I->dest[d])));
+      if (agx3b_instr_needs_packed_array_scratch(I)) {
+         has_packed_layer = true;
+         continue;
+      }
+      if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->nr_srcs < 6 ||
+          (I->dim != AGX_DIM_CUBE && I->dim != AGX_DIM_CUBE_ARRAY))
+         continue;
+      const bool bias_min = I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
+      const bool own_scratch = !I->agx3_cube_scalar_coords && I->nr_srcs == 7;
+      if (!own_scratch || bias_min)
+         continue;
+      has_cube_own = true;
+      has_packed_layer |=
+         I->dim == AGX_DIM_CUBE_ARRAY &&
+         I->src[1].type != AGX_INDEX_IMMEDIATE &&
+         (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+          I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS);
+   }
+   if (!has_cube_own)
+      return 0;
+   return ROUND_DOWN_TO(
+      has_packed_layer ? AGX3B_NUM_REGS - 16 : AGX3B_NUM_REGS - 8, alignment);
 }
 
 static bool
@@ -4222,6 +4317,24 @@ agx_ra(agx_context *ctx)
     */
    agx_compute_liveness(ctx);
    unsigned effective_demand = agx_calc_register_demand(ctx, false);
+
+   /* Optional 576-thread occupancy cap for moderate-pressure AGX3B cube/cube-array
+    * shaders (preserving CS2's 177-half tier while avoiding wasted double-compiles
+    * and spill storms on heavy-spilling shaders whose demand far exceeds the cap). */
+   if (!force_spilling && !budget_cut && !ctx->sampled_cap_applied &&
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       sampled_cap_level < AGX_SAMPLED_CAP_OFF &&
+       !ctx->is_preamble && !ctx->key->is_helper && ctx->key->has_scratch &&
+       ctx->key->optional_spills) {
+      unsigned cube_cap = agx3_cube_optional_cap(ctx);
+      if (cube_cap && cube_cap < max_possible_regs &&
+          effective_demand <= cube_cap + 24) {
+         max_possible_regs = cube_cap;
+         ctx->sampled_cap_applied = true;
+         ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_LOOSE;
+      }
+   }
+
    bool spilling = (effective_demand > max_possible_regs);
 
    /* A program that fits can keep loop-invariant operands out of its loops,
@@ -4254,8 +4367,23 @@ agx_ra(agx_context *ctx)
       agx_has_static_register_split(ctx) ||
       (agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->is_preamble &&
        !ctx->key->is_helper && !has_loop);
-   if (try_remat_occupancy &&
-       effective_demand > agx_round_registers(1) && !spilling) {
+   if (ctx->occupancy_remat_cap) {
+      /* The normal remat heuristic leaves room for several constants to be
+       * live together. Here the caller can discard the trial, so only reject
+       * when even the estimate without rematerializable values cannot fit. */
+      const unsigned target = ROUND_DOWN_TO(
+         MIN2(max_possible_regs, ctx->occupancy_remat_cap),
+         ra_file_alignment(ctx));
+      if (spilling || (effective_demand > target &&
+                       agx_calc_register_demand(ctx, true) >= target)) {
+         ctx->ra_failed = true;
+         return;
+      }
+
+      remat = effective_demand > target;
+      max_possible_regs = target;
+   } else if (try_remat_occupancy &&
+              effective_demand > agx_round_registers(1) && !spilling) {
       unsigned effective_demand_remat = agx_calc_register_demand(ctx, true);
 
       /* Worst-case assume we need 6 16-bit registers for constants, for a
@@ -4307,6 +4435,11 @@ agx_ra(agx_context *ctx)
 
       if (remat && (ctx->remat_fallback_spilled ||
                     effective_demand > max_possible_regs)) {
+         if (ctx->occupancy_remat_cap) {
+            ctx->ra_failed = true;
+            return;
+         }
+
          /* The reduced budget is only an occupancy optimization. The
           * remat-only pass keeps every value it cannot rematerialize in a
           * register (agx_spill.c keep_in_registers()), so it can miss that
@@ -4335,6 +4468,15 @@ agx_ra(agx_context *ctx)
       }
 
       /* The resulting program can now be assigned registers */
+      /* Spill/reload insertion may extend the source of a split we
+       * expected to coalesce. Keep the ordinary allocation if that makes
+       * the trial exceed its register budget.
+       */
+      if (effective_demand > max_possible_regs && ctx->compute_split_remat &&
+          ctx->stage == MESA_SHADER_COMPUTE) {
+         ctx->ra_failed = true;
+         return;
+      }
       assert(effective_demand <= max_possible_regs && "spiller post-condition");
 
       /* Spilling skipped the pre-spill LICM and dominator uniform-CSE passes
@@ -4366,6 +4508,9 @@ agx_ra(agx_context *ctx)
             }
             if (effective_demand <= licm_demand &&
                 agx_opt_cse_uniform_dom(ctx, licm_demand, licm_file))
+               effective_demand = agx_calc_register_demand(ctx, false);
+            if (effective_demand <= licm_demand &&
+                agx_opt_cse_bounded_cap(ctx, licm_demand))
                effective_demand = agx_calc_register_demand(ctx, false);
          }
          assert(effective_demand <= max_possible_regs &&
@@ -4472,7 +4617,8 @@ agx_ra(agx_context *ctx)
 
          for (unsigned s = 0; s < max_srcs; ++s) {
             agx_foreach_phi_in_block(block, phi) {
-               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL)
+               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL ||
+                   phi->src[s].memory != phi->dest[0].memory)
                   continue;
                const uint32_t owner = phi->dest[0].value + 1;
                const unsigned v = phi->src[s].value;
@@ -4483,7 +4629,8 @@ agx_ra(agx_context *ctx)
             }
 
             agx_foreach_phi_in_block(block, phi) {
-               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL)
+               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL ||
+                   phi->src[s].memory != phi->dest[0].memory)
                   continue;
                const unsigned v = phi->src[s].value;
                if (phi_edge_owner[v] != UINT32_MAX)
@@ -4491,7 +4638,8 @@ agx_ra(agx_context *ctx)
             }
 
             agx_foreach_phi_in_block(block, phi) {
-               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL)
+               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL ||
+                   phi->src[s].memory != phi->dest[0].memory)
                   continue;
                phi_edge_owner[phi->src[s].value] = 0;
             }
@@ -5002,6 +5150,9 @@ agx_ra(agx_context *ctx)
       if (I->op == AGX_OPCODE_COLLECT || I->op == AGX_OPCODE_PHI ||
           I->op == AGX_OPCODE_EXPORT || I->op == AGX_OPCODE_SPLIT) {
          agx_foreach_ssa_src(I, s) {
+            if (I->op == AGX_OPCODE_PHI &&
+                I->src[s].memory != I->dest[0].memory)
+               continue;
             src_to_collect_phi[I->src[s].value] = I;
          }
       }

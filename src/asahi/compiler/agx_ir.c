@@ -99,9 +99,18 @@ agx_reconverged_mrt_tail(agx_context *ctx)
                return NULL;
             }
             break;
+         case AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3:
          case AGX_OPCODE_PUBLISH_TEXTURE_AGX3:
             /* RA publishes the prefix's texture results into the staging
              * file. This compiler-generated operation has no pixel class. */
+            if (tile)
+               return NULL;
+            break;
+         case AGX_OPCODE_STACK_STORE:
+            /* Thread-private scratch and RA spill stores have no pixel-class,
+             * tilebuffer, or cross-invocation side effects, so they may
+             * precede the reconverged colour transaction just like
+             * STACK_LOAD and PUBLISH_TEXTURE_AGX3. */
             if (tile)
                return NULL;
             break;
