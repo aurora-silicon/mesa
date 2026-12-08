@@ -1898,6 +1898,164 @@ check_query_free_oq_no_heap(struct pipe_context *pctx)
    return true;
 }
 
+static bool
+check_query_timestamp_after_flush(struct pipe_context *pctx)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_device *dev = agx_device(pctx->screen);
+   if (!pctx->screen->caps.query_timestamp || !ctx->timestamps)
+      return true;
+
+   struct draw_state s;
+   CHECK(setup_draw(pctx, &s));
+   struct agx_timestamps *timestamps = agx_bo_map(ctx->timestamps);
+   CHECK(timestamps);
+
+   struct pipe_query *pq = pctx->create_query(pctx, PIPE_QUERY_TIMESTAMP, 0);
+   CHECK(pq && ctx->uses_timestamp_queries);
+   struct agx_query *q = (void *)pq;
+
+   /* 1. Render batch flushed before glQueryCounter(GL_TIMESTAMP) must record
+    * frag_end and keep the query busy until that submitted batch completes. */
+   draw(pctx);
+   struct agx_batch *batch = ctx->batch;
+   CHECK(batch && agx_batch_is_active(batch));
+   unsigned slot = agx_batch_idx(batch);
+   uint64_t gen = ctx->batches.generation[slot];
+   busy = true;
+   pctx->flush(pctx, NULL, 0);
+   CHECK(agx_batch_is_submitted(batch));
+   CHECK(batch->has_vdm_end_ts && ctx->batches.query_state[slot].has_vdm_end_ts);
+
+   CHECK(pctx->end_query(pctx, pq));
+   CHECK(q->writer_generation[slot] == gen);
+   union pipe_query_result res = {0};
+   CHECK(!pctx->get_query_result(pctx, pq, false, &res));
+
+   uint64_t expected_raw = *(uint64_t *)q->ptr.cpu + 500000ULL;
+   timestamps[slot].frag_end = expected_raw;
+   busy = false;
+   CHECK(pctx->get_query_result(pctx, pq, false, &res));
+   CHECK(res.u64 == agx_gpu_timestamp_to_ns(dev, expected_raw));
+   CHECK(ctx->batches.generation[slot] != gen);
+
+   /* 2. Compute-only batch flushed before glQueryCounter(GL_TIMESTAMP) must
+    * record comp_end and fold it on completion. */
+   struct pipe_resource *cbuf =
+      pipe_buffer_create(pctx->screen, PIPE_BIND_SHADER_BUFFER,
+                         PIPE_USAGE_DEFAULT, 256);
+   CHECK(cbuf);
+   const uint32_t fill = 0x12345678u;
+   pctx->clear_buffer(pctx, cbuf, 0, 256, &fill, sizeof(fill));
+   batch = ctx->batch;
+   CHECK(batch && agx_batch_is_active(batch));
+   slot = agx_batch_idx(batch);
+   gen = ctx->batches.generation[slot];
+   busy = true;
+   pctx->flush(pctx, NULL, 0);
+   CHECK(agx_batch_is_submitted(batch));
+   CHECK(batch->has_cdm_end_ts && ctx->batches.query_state[slot].has_cdm_end_ts);
+
+   CHECK(pctx->end_query(pctx, pq));
+   CHECK(q->writer_generation[slot] == gen);
+   CHECK(!pctx->get_query_result(pctx, pq, false, &res));
+
+   expected_raw = *(uint64_t *)q->ptr.cpu + 750000ULL;
+   timestamps[slot].comp_end = expected_raw;
+   busy = false;
+   CHECK(pctx->get_query_result(pctx, pq, false, &res));
+   CHECK(res.u64 == agx_gpu_timestamp_to_ns(dev, expected_raw));
+   pipe_resource_reference(&cbuf, NULL);
+
+   /* 3. Flushed TC app-thread fast path must observe the late-attached writer,
+    * stay busy until signaled, and fold frag_end before driver retirement. */
+   draw(pctx);
+   batch = ctx->batch;
+   CHECK(batch);
+   slot = agx_batch_idx(batch);
+   gen = ctx->batches.generation[slot];
+   busy = true;
+   pctx->flush(pctx, NULL, 0);
+   CHECK(agx_batch_is_submitted(batch));
+   CHECK(pctx->end_query(pctx, pq));
+   CHECK(q->writer_generation[slot] == gen);
+
+   struct threaded_context fake_tc = {0};
+   struct threaded_context *saved_tc = ctx->tc;
+   ctx->tc = &fake_tc;
+   q->base.flushed = true;
+   CHECK(!pctx->get_query_result(pctx, pq, false, &res));
+
+   expected_raw = *(uint64_t *)q->ptr.cpu + 900000ULL;
+   timestamps[slot].frag_end = expected_raw;
+   busy = false;
+   CHECK(pctx->get_query_result(pctx, pq, false, &res));
+   CHECK(res.u64 == agx_gpu_timestamp_to_ns(dev, expected_raw));
+
+   ctx->tc = saved_tc;
+   q->base.flushed = false;
+   while (agx_cleanup_batches(ctx) >= 0)
+      ;
+   CHECK(ctx->batches.generation[slot] != gen);
+
+   /* 4. First-ever GL_TIMESTAMP issued after a batch was already flushed
+    * without hardware timestamps still waits for completion, ignores any
+    * unwritten timestamp slot contents, and falls back to the completion-time
+    * GPU clock (0 under the no-op shim where GET_TIME is unhandled). */
+   ctx->uses_timestamp_queries = false;
+   draw(pctx);
+   batch = ctx->batch;
+   CHECK(batch);
+   slot = agx_batch_idx(batch);
+   gen = ctx->batches.generation[slot];
+   busy = true;
+   pctx->flush(pctx, NULL, 0);
+   CHECK(agx_batch_is_submitted(batch));
+   CHECK(!batch->has_vdm_end_ts &&
+         !ctx->batches.query_state[slot].has_vdm_end_ts);
+   timestamps[slot].frag_end = 0xfeedfaceULL;
+
+   CHECK(pctx->end_query(pctx, pq));
+   CHECK(ctx->uses_timestamp_queries);
+   CHECK(q->writer_generation[slot] == gen);
+   *(uint64_t *)q->ptr.cpu = 1;
+   CHECK(!pctx->get_query_result(pctx, pq, false, &res));
+
+   busy = false;
+   CHECK(pctx->get_query_result(pctx, pq, false, &res));
+   CHECK(ctx->batches.generation[slot] != gen);
+   CHECK(res.u64 != agx_gpu_timestamp_to_ns(dev, 0xfeedfaceULL));
+   CHECK(res.u64 >= agx_gpu_timestamp_to_ns(dev, 1));
+
+   /* 5. Destroying a timestamp query while its late-attached submitted batch
+    * is still in flight must keep the query BO alive until batch retirement. */
+   draw(pctx);
+   batch = ctx->batch;
+   CHECK(batch);
+   slot = agx_batch_idx(batch);
+   gen = ctx->batches.generation[slot];
+   busy = true;
+   pctx->flush(pctx, NULL, 0);
+   CHECK(agx_batch_is_submitted(batch));
+
+   struct pipe_query *pq2 = pctx->create_query(pctx, PIPE_QUERY_TIMESTAMP, 0);
+   CHECK(pq2 && pctx->end_query(pctx, pq2));
+   struct agx_query *q2 = (void *)pq2;
+   CHECK(q2->writer_generation[slot] == gen);
+   CHECK(q2->bo && p_atomic_read(&q2->bo->refcnt) >= 2);
+   pctx->destroy_query(pctx, pq2);
+
+   timestamps[slot].frag_end = 0x9999999ULL;
+   busy = false;
+   while (agx_cleanup_batches(ctx) >= 0)
+      ;
+   CHECK(ctx->batches.generation[slot] != gen);
+
+   pctx->destroy_query(pctx, pq);
+   finish_draw(pctx, &s);
+   return true;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1938,7 +2096,8 @@ main(int argc, char **argv)
               check_query_fresh_zero_init(pctx) &&
               check_query_qbo_batch_fallback(pctx) &&
               check_query_flushed_null_ts(pctx) &&
-              check_query_free_oq_no_heap(pctx);
+              check_query_free_oq_no_heap(pctx) &&
+              check_query_timestamp_after_flush(pctx);
       } else if (strcmp(argv[1], "query-qbo-clamp") == 0) {
          ok = check_query_qbo_clamp(pctx);
       } else if (strcmp(argv[1], "query-oob-index") == 0) {
@@ -1973,6 +2132,8 @@ main(int argc, char **argv)
          ok = check_query_flushed_null_ts(pctx);
       } else if (strcmp(argv[1], "query-free-oq-no-heap") == 0) {
          ok = check_query_free_oq_no_heap(pctx);
+      } else if (strcmp(argv[1], "query-timestamp-after-flush") == 0) {
+         ok = check_query_timestamp_after_flush(pctx);
       }
    }
    busy = false;
