@@ -195,11 +195,9 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
                 DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
                 DRM_ASAHI_FEATURE_FEW_PRIMITIVES |
                 DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
-                DRM_ASAHI_FEATURE_COMPUTE_STAGE_BARRIERS |
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 |
                 DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |
                 DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS |
-                DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD |
                 DRM_ASAHI_FEATURE_SPARSE_TILES |
                 DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS |
                 DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
@@ -209,20 +207,25 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
                 DRM_ASAHI_FEATURE_USERPTR |
                 DRM_ASAHI_FEATURE_USERPTR_NO_MEMLOCK |
                 DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED |
-                DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE |
-                DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+                DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE;
 
+   if (info.hal_generation < 200)
+      f |= DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+   if (info.hal_generation < 300) {
+      f |= DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD |
+           DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT;
+      if (info.max_tile_buffer_bytes >= 49152)
+         f |= DRM_ASAHI_FEATURE_TILE_BUFFER_48K;
+   }
    if (info.caps & DRM_AURORA_CAP_SOFT_FAULTS)
       f |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
    if (info.caps & DRM_AURORA_CAP_COMPUTE_ONLY)
       f |= DRM_ASAHI_FEATURE_COMPUTE_ONLY;
-   if (info.max_tile_buffer_bytes >= 49152)
-      f |= DRM_ASAHI_FEATURE_TILE_BUFFER_48K;
    if (info.hal_generation >= 300) {
       f |= DRM_ASAHI_FEATURE_COMPUTE_MATRIX |
-           DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION |
-           DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES |
-           DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT;
+           DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES;
+      if (info.num_dies > 1)
+         f |= DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
    }
    p->features = f;
 
@@ -832,7 +835,9 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          bool has_frag_compute =
             (hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE) || (prior_cdm != 0);
          bool has_ta_render =
-            has_frag_render && !(r.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS);
+            has_frag_render &&
+            (st->info.hal_generation >= 300 ||
+             !(r.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS));
          bool has_ta_compute = has_frag_compute;
          uint64_t ta_vdm_ord = prior_vdm;
          uint64_t ta_cdm_ord = prior_cdm;
