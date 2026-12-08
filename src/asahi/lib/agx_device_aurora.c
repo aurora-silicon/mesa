@@ -172,7 +172,17 @@ bool
 agx_aurora_v2_vm_failed(struct agx_device *dev, int32_t *error)
 {
    struct agx_aurora_v2_state *st = dev->aurora_v2;
-   if (!st || !st->vm_status)
+   if (!st)
+      return false;
+
+   int32_t local_err = __atomic_load_n(&st->local_vm_err, __ATOMIC_ACQUIRE);
+   if (local_err != 0) {
+      if (error)
+         *error = local_err;
+      return true;
+   }
+
+   if (!st->vm_status)
       return false;
 
    uint32_t status =
@@ -868,6 +878,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          pkt.body.stencil_stride_bytes = r.stencil.stride;
          pkt.body.stencil_comp_stride_bytes = r.stencil.comp_stride;
          pkt.body.depth_clear_value = r.isp_bgobjdepth;
+         /* Kernel cmd.rs unpacks isp_bgobjvals[31:8] from pad0[0..2] (LE). */
          pkt.body.stencil_clear_value = (uint8_t)(r.isp_bgobjvals & 0xffU);
          pkt.body.pad0[0] = (uint8_t)((r.isp_bgobjvals >> 8) & 0xffU);
          pkt.body.pad0[1] = (uint8_t)((r.isp_bgobjvals >> 16) & 0xffU);
@@ -1139,6 +1150,12 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             } else {
                if (q->progress)
                   q->prod_bytes = cons_now;
+               /* Tail packets were dropped after earlier packets already
+                * executed; userspace syncobj signal ioctls cannot attach a
+                * negative dma_fence error, so mark the VM/device lost here so
+                * callers never consume partially-produced outputs while
+                * signalling out_syncs to avoid teardown deadlocks. */
+               __atomic_store_n(&st->local_vm_err, -EIO, __ATOMIC_RELEASE);
                if (v2_syncs && submit->out_sync_count > 0) {
                   agx_aurora_v2_signal_out_syncs(
                      dev, q, q->prod_bytes,

@@ -250,6 +250,8 @@ test_first_kick_pure_refusal(void)
 
    assert(submit_n(&dev, 4, syncs, 0, 2) == -1);
    assert(errno == ENOMEM);
+   int32_t vm_err = 0;
+   assert(!agx_aurora_v2_vm_failed(&dev, &vm_err));
    assert(dev.aurora_v2->queues[0].prod_bytes == 0);
    assert(dev.aurora_v2->queues[0].next_seq == 1);
    assert(m.flush_kick_calls == 0);
@@ -288,6 +290,8 @@ test_first_kick_partial_commit(bool fail_flush)
 
    assert(submit_n(&dev, 6, syncs, 0, 2) == -1);
    assert(errno == EIO); /* ENOMEM after partial commit must not be retryable */
+   int32_t vm_err = 0;
+   assert(agx_aurora_v2_vm_failed(&dev, &vm_err) && vm_err == -EIO);
    assert(m.executed_count == 3);
    assert(dev.aurora_v2->queues[0].prod_bytes == progress.ring_cons);
    assert(dev.aurora_v2->queues[0].prod_bytes > 0);
@@ -338,6 +342,8 @@ test_later_kick_partial_commit(bool fail_flush)
 
    assert(submit_n(&dev, 40, syncs, 1, 2) == -1);
    assert(errno == EIO);
+   int32_t vm_err = 0;
+   assert(agx_aurora_v2_vm_failed(&dev, &vm_err) && vm_err == -EIO);
    assert(m.kick_calls == 2);
    assert(m.executed_count == 35);
    assert(dev.aurora_v2->queues[0].prod_bytes == progress.ring_cons);
@@ -380,6 +386,8 @@ test_no_progress_eio(void)
 
    assert(submit_n(&dev, 40, syncs, 0, 1) == -1);
    assert(errno == EIO);
+   int32_t vm_err = 0;
+   assert(agx_aurora_v2_vm_failed(&dev, &vm_err) && vm_err == -EIO);
    assert(dev.aurora_v2->queues[0].prod_bytes == progress.ring_cons);
    assert(m.binary_signal_calls == 1 && m.binary_signal_handles[0] == 55);
 

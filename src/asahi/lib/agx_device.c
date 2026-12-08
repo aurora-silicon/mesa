@@ -1125,7 +1125,13 @@ agx_open_device(void *memctx, struct agx_device *dev)
          goto fail;
       }
 
-      if (!strcmp(version->name, "aurora") && version->version_major >= 2) {
+      if (!strcmp(version->name, "aurora") && version->version_major > 2) {
+         fprintf(stderr, "Unsupported Aurora DRM UAPI major version %d\n",
+                 version->version_major);
+         drmFreeVersion(version);
+         goto fail;
+      } else if (!strcmp(version->name, "aurora") &&
+                 version->version_major == 2) {
          dev->is_virtio = false;
          dev->render_rsrc_spec_hi = true;
          dev->ops = agx_aurora_v2_ops;

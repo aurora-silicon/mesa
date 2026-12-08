@@ -33,6 +33,8 @@ struct agx_aurora_v2_state {
    const struct drm_aurora_vm_status_page *vm_status;
    size_t vm_status_size;
    uint32_t vm_status_vm_id;
+   /* Sticky negative errno set if a partial-commit KICK fails (marks VM lost). */
+   int32_t local_vm_err;
    simple_mtx_t queues_lock;
    struct agx_aurora_v2_queue queues[AGX_AURORA_V2_MAX_QUEUES];
    /* Optional ioctl override for host unit tests (NULL uses drmIoctl). */
