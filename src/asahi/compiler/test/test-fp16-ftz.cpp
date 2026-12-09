@@ -234,4 +234,103 @@ TEST(Fp16Ftz, TextureSampleFlushesButTxfAndSparseDoNot)
    ralloc_free(b.shader);
 }
 
+static uint16_t
+eval_combined_ftz16_rtz16(nir_op op, uint32_t a, uint32_t b_val)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "fp16_ftz_rtz");
+   b.shader->info.float_controls_execution_mode =
+      FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16 |
+      FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16;
+   nir_def *p = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *r = NULL;
+   if (op == nir_op_f2f16)
+      r = nir_f2f16(&b, nir_imm_int(&b, a));
+   else if (op == nir_op_fmul)
+      r = nir_fmul(&b, nir_imm_intN_t(&b, a, 16), nir_imm_intN_t(&b, b_val, 16));
+   else
+      r = nir_fadd(&b, nir_imm_intN_t(&b, a, 16), nir_imm_intN_t(&b, b_val, 16));
+   nir_store_global(&b, r, p, .align_mul = 2);
+
+   /* Match agx_compile.c order: RTZ(16) first, then FTZ(16). */
+   EXPECT_TRUE(agx_nir_lower_fp16_rtz(b.shader));
+   agx_nir_lower_fp16_ftz(b.shader);
+   nir_validate_shader(b.shader, "fp16_ftz_rtz");
+   nir_opt_constant_folding(b.shader);
+
+   uint16_t out = 0xffffu;
+   bool found = false;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_store_global) {
+               nir_intrinsic_instr *st = nir_instr_as_intrinsic(instr);
+               EXPECT_TRUE(nir_src_is_const(st->src[0]));
+               out = (uint16_t)nir_src_as_uint(st->src[0]);
+               found = true;
+            }
+         }
+      }
+   }
+   EXPECT_TRUE(found);
+   ralloc_free(b.shader);
+   return out;
+}
+
+TEST(Fp16Ftz, CombinedFtz16AndRtz16FlushesStepBackAndInputs)
+{
+   /* 2^-14 (0x0400) * (1 - 2^-11) (0x3bff) = 2^-14 - 2^-25: RTNE rounds up to
+    * 0x0400, RTZ steps back to denormal 0x03ff, and FTZ16 must flush to +0.0h
+    * (0x0000) / -0.0h (0x8000) rather than letting 0x03ff reach stores. */
+   EXPECT_EQ(eval_combined_ftz16_rtz16(nir_op_fmul, 0x0400u, 0x3bffu), 0x0000u);
+   EXPECT_EQ(eval_combined_ftz16_rtz16(nir_op_fmul, 0x8400u, 0x3bffu), 0x8000u);
+
+   /* Denormal input 0x0200 (2^-15) + 0x0400 (2^-14): FTZ16 flushes the f2f32
+    * input of RTZ lowering so 0x0200 becomes 0 and the sum stays 0x0400. */
+   EXPECT_EQ(eval_combined_ftz16_rtz16(nir_op_fadd, 0x0200u, 0x0400u), 0x0400u);
+
+   /* Narrowing fp32 2^-15 (0x38000000) under RTZ16+FTZ16 flushes to +0.0h. */
+   EXPECT_EQ(eval_combined_ftz16_rtz16(nir_op_f2f16, 0x38000000u, 0u), 0x0000u);
+
+   /* End-to-end compile across AGX2, AGX3B, and AGX3C with both modes active. */
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G16G, AGX_CHIP_G17C}) {
+      SCOPED_TRACE(chip);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fp16_ftz_rtz_e2e");
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16 |
+         FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *p = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *x = nir_load_global(&b, 1, 16, p, .align_mul = 2);
+      nir_def *y = nir_load_global(&b, 1, 16, nir_iadd_imm(&b, p, 2), .align_mul = 2);
+      nir_def *r = nir_fadd(&b, nir_fmul(&b, x, y), x);
+      nir_store_global(&b, r, nir_iadd_imm(&b, p, 4), .align_mul = 2);
+
+      agx_shader_key key = {};
+      key.dev.chip = chip;
+      key.dev.encoding = (chip == AGX_CHIP_G13G) ? AGX_ISA_ENCODING_AGX2
+                       : (chip == AGX_CHIP_G17C) ? AGX_ISA_ENCODING_AGX3C
+                                                 : AGX_ISA_ENCODING_AGX3B;
+      key.no_preamble = true;
+      key.reserved_preamble = 32;
+      if (chip == AGX_CHIP_G17C)
+         agx_preprocess_nir_m5(b.shader);
+      else if (chip == AGX_CHIP_G16G)
+         agx_preprocess_nir_native(b.shader, chip);
+      else
+         agx_preprocess_nir(b.shader);
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.main_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 } // namespace
