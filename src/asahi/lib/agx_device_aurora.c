@@ -219,7 +219,7 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
    struct drm_aurora_device_info info = {
       .size = sizeof(info),
    };
-   if (drmIoctl(dev->fd, DRM_IOCTL_AURORA_GET_INFO, &info)) {
+   if (agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_GET_INFO, &info)) {
       fprintf(stderr, "DRM_IOCTL_AURORA_GET_INFO failed: %m\n");
       return -errno;
    }
@@ -294,6 +294,10 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       if (info.num_dies > 1)
          f |= DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
    }
+   /* Per-dispatch storage: the kernel sizes the compute pool from the
+    * program list carried in DRM_AURORA_SUB_RESOURCES. */
+   if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_RESOURCES)
+      f |= DRM_ASAHI_FEATURE_COMPUTE_RESOURCES;
    p->features = f;
 
    return sizeof(*p);
@@ -827,6 +831,12 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    uint32_t pkts_written = 0;
    int ret = 0;
 
+   /* DRM_ASAHI_SET_COMPUTE_RESOURCES replaces the program list for the
+    * following compute commands of this submit (an empty list clears it).
+    * Each compute packet carries the current list as DRM_AURORA_SUB_RESOURCES. */
+   const uint8_t *res_progs = NULL;
+   uint32_t res_count = 0;
+
    while (ptr + sizeof(struct drm_asahi_cmd_header) <= end) {
       struct drm_asahi_cmd_header hdr;
       memcpy(&hdr, ptr, sizeof(hdr));
@@ -838,7 +848,17 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          break;
       }
 
-      if (hdr.cmd_type == DRM_ASAHI_CMD_RENDER) {
+      if (hdr.cmd_type == DRM_ASAHI_SET_COMPUTE_RESOURCES) {
+         if (hdr.size % sizeof(struct drm_asahi_compute_program) ||
+             (hdr.size && !(st->info.feat_compat &
+                            DRM_AURORA_FEAT_COMPUTE_RESOURCES))) {
+            errno = EINVAL;
+            ret = -1;
+            break;
+         }
+         res_progs = hdr.size ? ptr : NULL;
+         res_count = hdr.size / sizeof(struct drm_asahi_compute_program);
+      } else if (hdr.cmd_type == DRM_ASAHI_CMD_RENDER) {
          struct drm_asahi_cmd_render r;
          memset(&r, 0, sizeof(r));
          memcpy(&r, ptr, MIN2((size_t)hdr.size, sizeof(r)));
@@ -1070,13 +1090,37 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             ts_sub.hdr.size_bytes = sizeof(ts_sub);
             ts_sub.ts.compute_start_va = agx_aurora_v2_ts_va(dev, &c.ts.start);
             ts_sub.ts.compute_end_va = agx_aurora_v2_ts_va(dev, &c.ts.end);
-            if (ts_sub.ts.compute_start_va | ts_sub.ts.compute_end_va) {
+            if (ts_sub.ts.compute_start_va | ts_sub.ts.compute_end_va)
                total_sz += sizeof(ts_sub);
-               pkt.hdr.size_bytes = total_sz;
-            } else {
+            else
                emit_ts = false;
-            }
          }
+
+         struct {
+            struct drm_aurora_sub_hdr hdr;
+            struct drm_aurora_sub_resources res;
+         } res_sub;
+         size_t res_sz = 0;
+         if (res_count) {
+            res_sz = sizeof(res_sub) +
+                     (size_t)res_count * sizeof(struct drm_aurora_compute_program);
+            memset(&res_sub, 0, sizeof(res_sub));
+            res_sub.hdr.type = DRM_AURORA_SUB_RESOURCES;
+            res_sub.hdr.count = res_count;
+            res_sub.hdr.size_bytes = res_sz;
+            res_sub.res.program_count = res_count;
+            total_sz += res_sz;
+         }
+         if (total_sz > DRM_AURORA_MAX_PKT_BYTES) {
+            fprintf(stderr,
+                    "aurora: compute packet with %u resource programs exceeds "
+                    "%u bytes\n",
+                    res_count, (unsigned)DRM_AURORA_MAX_PKT_BYTES);
+            errno = EINVAL;
+            ret = -1;
+            break;
+         }
+         pkt.hdr.size_bytes = total_sz;
 
          if (!agx_aurora_v2_ring_has_space(q, total_sz)) {
             errno = ENOSPC;
@@ -1086,6 +1130,23 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          agx_aurora_v2_ring_write(q, &pkt, sizeof(pkt));
          if (emit_ts)
             agx_aurora_v2_ring_write(q, &ts_sub, sizeof(ts_sub));
+         if (res_sz) {
+            agx_aurora_v2_ring_write(q, &res_sub, sizeof(res_sub));
+            for (uint32_t i = 0; i < res_count; i++) {
+               struct drm_asahi_compute_program in;
+               memcpy(&in, res_progs + (size_t)i * sizeof(in), sizeof(in));
+               const struct drm_aurora_compute_program out = {
+                  .primary_bytes = in.primary_bytes,
+                  .secondary_bytes = in.secondary_bytes,
+                  .linked_bytes = in.linked_bytes,
+                  .minimum_primary_bytes = in.minimum_primary_bytes,
+                  .threadgroup_bytes = in.threadgroup_bytes,
+                  .threads = in.threads,
+                  .flags = in.flags,
+               };
+               agx_aurora_v2_ring_write(q, &out, sizeof(out));
+            }
+         }
          pkts_written++;
       }
 

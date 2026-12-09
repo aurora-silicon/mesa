@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: MIT
  *
  * Host unit tests for agx_aurora_v2_submit() error recovery against the
- * drm/aurora per-packet consumer advance model.
+ * drm/aurora per-packet consumer advance model, and for the translation of
+ * DRM_ASAHI_SET_COMPUTE_RESOURCES into DRM_AURORA_SUB_RESOURCES.
  */
 
 #include <assert.h>
@@ -44,6 +45,9 @@ struct mock_kick_ctx {
 
    uint64_t executed_seqs[128];
    unsigned executed_count;
+
+   /* DRM_IOCTL_AURORA_GET_INFO reply. */
+   struct drm_aurora_device_info info;
 };
 
 static bool
@@ -107,6 +111,11 @@ mock_ioctl(int fd, unsigned long req, void *arg, void *user)
          m->timeline_signal_points[m->timeline_signal_calls] = points[i];
          m->timeline_signal_calls++;
       }
+      return 0;
+   }
+
+   if (req == DRM_IOCTL_AURORA_GET_INFO) {
+      memcpy(arg, &m->info, sizeof(m->info));
       return 0;
    }
 
@@ -399,6 +408,268 @@ test_no_progress_eio(void)
    teardown_device_and_queue(&dev);
 }
 
+
+/* Command-stream builder for mixed SET_COMPUTE_RESOURCES / COMPUTE streams. */
+struct cmd_stream {
+   uint8_t buf[16384];
+   size_t size;
+};
+
+static void
+stream_push(struct cmd_stream *cs, uint16_t type, const void *payload,
+            uint16_t size)
+{
+   struct drm_asahi_cmd_header hdr = {
+      .cmd_type = type,
+      .size = size,
+      .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+   };
+   assert(cs->size + sizeof(hdr) + size <= sizeof(cs->buf));
+   memcpy(cs->buf + cs->size, &hdr, sizeof(hdr));
+   cs->size += sizeof(hdr);
+   if (size)
+      memcpy(cs->buf + cs->size, payload, size);
+   cs->size += size;
+}
+
+static void
+stream_compute(struct cmd_stream *cs, unsigned i)
+{
+   struct drm_asahi_cmd_compute c = {
+      .cdm_ctrl_stream_base = 0x10000ull + i * 0x100ull,
+      .cdm_ctrl_stream_end = 0x10080ull + i * 0x100ull,
+   };
+   stream_push(cs, DRM_ASAHI_CMD_COMPUTE, &c, sizeof(c));
+}
+
+static int
+submit_stream(struct agx_device *dev, const struct cmd_stream *cs)
+{
+   struct drm_asahi_submit sub = {
+      .queue_id = 7,
+      .cmdbuf_size = (uint32_t)cs->size,
+      .cmdbuf = (uintptr_t)cs->buf,
+   };
+   return agx_aurora_v2_ops.submit(dev, &sub, NULL);
+}
+
+static struct drm_asahi_compute_program
+test_program(unsigned i)
+{
+   return (struct drm_asahi_compute_program){
+      .primary_bytes = 256 * (i + 1),
+      .secondary_bytes = 16 * i,
+      .linked_bytes = 8 * i,
+      .minimum_primary_bytes = 64 * i,
+      .threadgroup_bytes = 1024 * i,
+      .threads = 32 * (i + 1),
+   };
+}
+
+/* Decoded view of one compute packet in the (unwrapped) test ring. */
+struct ring_compute {
+   uint32_t size;
+   bool has_resources;
+   struct drm_aurora_sub_hdr sub;
+   struct drm_aurora_sub_resources res;
+   struct drm_aurora_compute_program progs[128];
+};
+
+static uint32_t
+ring_read_compute(const uint8_t *ring, uint32_t off, struct ring_compute *out)
+{
+   struct drm_aurora_pkt_hdr hdr;
+   memset(out, 0, sizeof(*out));
+   memcpy(&hdr, ring + off, sizeof(hdr));
+   assert(hdr.type == DRM_AURORA_PKT_COMPUTE && hdr.flags == 0);
+   assert(hdr.size_bytes % 8 == 0 && hdr.size_bytes <= DRM_AURORA_MAX_PKT_BYTES);
+   out->size = hdr.size_bytes;
+   uint32_t p = off + sizeof(hdr) + sizeof(struct drm_aurora_pkt_compute);
+   while (p < off + hdr.size_bytes) {
+      struct drm_aurora_sub_hdr sub;
+      memcpy(&sub, ring + p, sizeof(sub));
+      assert(sub.size_bytes % 8 == 0 && p + sub.size_bytes <= off + hdr.size_bytes);
+      if (sub.type == DRM_AURORA_SUB_RESOURCES) {
+         assert(!out->has_resources);
+         out->has_resources = true;
+         out->sub = sub;
+         memcpy(&out->res, ring + p + sizeof(sub), sizeof(out->res));
+         assert(out->res.program_count <= 128);
+         memcpy(out->progs, ring + p + sizeof(sub) + sizeof(out->res),
+                out->res.program_count * sizeof(out->progs[0]));
+      }
+      p += sub.size_bytes;
+   }
+   assert(p == off + hdr.size_bytes);
+   return off + hdr.size_bytes;
+}
+
+static void
+check_resources(const struct ring_compute *rc, unsigned count)
+{
+   assert(rc->has_resources);
+   assert(rc->sub.count == count);
+   assert(rc->sub.size_bytes == sizeof(struct drm_aurora_sub_hdr) +
+                                   sizeof(struct drm_aurora_sub_resources) +
+                                   count * sizeof(struct drm_aurora_compute_program));
+   assert(rc->res.sma_units == 0 && rc->res.mesh_storage_bytes == 0 &&
+          rc->res.task_storage_bytes == 0 && rc->res.scratch_bytes == 0);
+   assert(rc->res.program_count == count);
+   for (unsigned i = 0; i < count; i++) {
+      const struct drm_asahi_compute_program want = test_program(i);
+      const struct drm_aurora_compute_program *got = &rc->progs[i];
+      assert(got->primary_bytes == want.primary_bytes);
+      assert(got->secondary_bytes == want.secondary_bytes);
+      assert(got->linked_bytes == want.linked_bytes);
+      assert(got->minimum_primary_bytes == want.minimum_primary_bytes);
+      assert(got->threadgroup_bytes == want.threadgroup_bytes);
+      assert(got->threads == want.threads);
+      assert(got->flags == 0 && got->pad == 0);
+   }
+}
+
+/* 5. SET_COMPUTE_RESOURCES applies to every following compute command of the
+ *    submit until the next one replaces it; an empty list clears it. */
+static void
+test_compute_resources_emission(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.feat_compat = DRM_AURORA_FEAT_COMPUTE_RESOURCES;
+
+   static struct cmd_stream cs;
+   memset(&cs, 0, sizeof(cs));
+   struct drm_asahi_compute_program progs[3] = {
+      test_program(0), test_program(1), test_program(2)};
+   stream_push(&cs, DRM_ASAHI_SET_COMPUTE_RESOURCES, progs, 2 * sizeof(progs[0]));
+   stream_compute(&cs, 0);
+   stream_compute(&cs, 1);
+   stream_push(&cs, DRM_ASAHI_SET_COMPUTE_RESOURCES, progs, sizeof(progs));
+   stream_compute(&cs, 2);
+   stream_push(&cs, DRM_ASAHI_SET_COMPUTE_RESOURCES, NULL, 0);
+   stream_compute(&cs, 3);
+
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.executed_count == 4);
+   for (unsigned i = 0; i < 4; i++)
+      assert(m.executed_seqs[i] == i + 1);
+
+   struct ring_compute rc;
+   uint32_t off = 0;
+   const uint32_t base = sizeof(struct drm_aurora_pkt_hdr) +
+                         sizeof(struct drm_aurora_pkt_compute);
+   for (unsigned i = 0; i < 2; i++) {
+      off = ring_read_compute(ring_buf, off, &rc);
+      check_resources(&rc, 2);
+      assert(rc.size == base + rc.sub.size_bytes);
+   }
+   off = ring_read_compute(ring_buf, off, &rc);
+   check_resources(&rc, 3);
+   off = ring_read_compute(ring_buf, off, &rc);
+   assert(!rc.has_resources && rc.size == base);
+   assert(off == dev.aurora_v2->queues[0].prod_bytes);
+   assert(off == progress.ring_cons);
+
+   teardown_device_and_queue(&dev);
+}
+
+/* 6. Program lists the kernel cannot take are refused before anything is
+ *    written: no feature bit, a malformed list, or more programs than one
+ *    packet holds. The largest list that fits is accepted. */
+static void
+test_compute_resources_refusals(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+   static struct drm_asahi_compute_program many[130];
+   for (unsigned i = 0; i < 130; i++)
+      many[i] = test_program(i);
+
+   /* Without DRM_AURORA_FEAT_COMPUTE_RESOURCES. An empty list is a no-op. */
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_SET_COMPUTE_RESOURCES, many, sizeof(many[0]));
+   stream_compute(&cs, 0);
+   assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
+   assert(dev.aurora_v2->queues[0].prod_bytes == 0);
+   assert(dev.aurora_v2->queues[0].next_seq == 1);
+   assert(m.kick_calls == 0);
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_SET_COMPUTE_RESOURCES, NULL, 0);
+   stream_compute(&cs, 0);
+   assert(submit_stream(&dev, &cs) == 0 && m.executed_count == 1);
+   teardown_device_and_queue(&dev);
+
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.feat_compat = DRM_AURORA_FEAT_COMPUTE_RESOURCES;
+
+   /* A list that is not a whole number of programs. */
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_SET_COMPUTE_RESOURCES, many, sizeof(many[0]) + 4);
+   stream_compute(&cs, 0);
+   assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
+   assert(dev.aurora_v2->queues[0].prod_bytes == 0 && m.kick_calls == 0);
+
+   /* The most programs one packet holds, then one more. */
+   const unsigned fit =
+      (DRM_AURORA_MAX_PKT_BYTES - sizeof(struct drm_aurora_pkt_hdr) -
+       sizeof(struct drm_aurora_pkt_compute) - sizeof(struct drm_aurora_sub_hdr) -
+       sizeof(struct drm_aurora_sub_resources)) /
+      sizeof(struct drm_aurora_compute_program);
+   assert(fit == 124 && fit < 130);
+   memset(&cs, 0, sizeof(cs));
+   stream_compute(&cs, 0);
+   stream_push(&cs, DRM_ASAHI_SET_COMPUTE_RESOURCES, many, (fit + 1) * sizeof(many[0]));
+   stream_compute(&cs, 1);
+   assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
+   assert(dev.aurora_v2->queues[0].prod_bytes == 0 && m.kick_calls == 0);
+   assert(dev.aurora_v2->queues[0].next_seq == 1);
+
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_SET_COMPUTE_RESOURCES, many, fit * sizeof(many[0]));
+   stream_compute(&cs, 0);
+   assert(submit_stream(&dev, &cs) == 0 && m.executed_count == 1);
+   struct ring_compute rc;
+   assert(ring_read_compute(ring_buf, 0, &rc) == dev.aurora_v2->queues[0].prod_bytes);
+   check_resources(&rc, fit);
+   assert(rc.size <= DRM_AURORA_MAX_PKT_BYTES);
+
+   teardown_device_and_queue(&dev);
+}
+
+/* 7. DRM_ASAHI_FEATURE_COMPUTE_RESOURCES follows the kernel's feat_compat bit. */
+static void
+test_compute_resources_feature(void)
+{
+   for (unsigned with = 0; with < 2; with++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      m.info.size = sizeof(m.info);
+      m.info.gpu_generation = 17;
+      m.info.gpu_variant = 'S';
+      m.info.hal_generation = 300;
+      m.info.feat_compat = with ? DRM_AURORA_FEAT_COMPUTE_RESOURCES : 0;
+
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      assert(!!(params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES) == with);
+      assert(!!(dev.aurora_v2->info.feat_compat &
+                DRM_AURORA_FEAT_COMPUTE_RESOURCES) == with);
+      teardown_device_and_queue(&dev);
+   }
+}
+
 int
 main(void)
 {
@@ -408,6 +679,9 @@ main(void)
    test_later_kick_partial_commit(false);
    test_later_kick_partial_commit(true);
    test_no_progress_eio();
+   test_compute_resources_emission();
+   test_compute_resources_refusals();
+   test_compute_resources_feature();
    printf("ok\n");
    return 0;
 }
