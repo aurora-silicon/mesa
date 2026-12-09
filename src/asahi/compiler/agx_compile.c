@@ -15194,6 +15194,13 @@ pre_preamble:
    /* G18G fp32 arithmetic preserves denorms and nothing in the encoding
     * flushes them, so DenormFlushToZero(32) shaders need the flush in
     * software. Runs after the last float-changing optimization. */
+   /* AGX fp32 arithmetic and 32-bit int->fp32 conversions round to nearest
+    * even on every generation, so shaders declaring RoundingModeRTZ(32) lower
+    * them in software after the last float-changing optimization. Passes below
+    * must not introduce new 32-bit float arithmetic relying on RTZ(32). */
+   if (nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 32))
+      NIR_PASS(_, nir, agx_nir_lower_fp32_rtz);
+
    if (g18_ftz)
       NIR_PASS(_, nir, agx_nir_lower_g18_ftz);
 
