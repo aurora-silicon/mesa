@@ -984,8 +984,10 @@ hk_get_device_features(
       .shaderSharedFloat64AtomicAdd = false,
       .shaderImageFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderImageFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
-      .sparseImageFloat32Atomics = false,
-      .sparseImageFloat32AtomicAdd = false,
+      .sparseImageFloat32Atomics =
+         supported_extensions->EXT_shader_atomic_float && sparse,
+      .sparseImageFloat32AtomicAdd =
+         supported_extensions->EXT_shader_atomic_float && sparse,
 
       /* VK_EXT_shader_atomic_float2 */
       .shaderBufferFloat16Atomics = false,
@@ -999,7 +1001,8 @@ hk_get_device_features(
       .shaderSharedFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .shaderSharedFloat64AtomicMinMax = false,
       .shaderImageFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
-      .sparseImageFloat32AtomicMinMax = false,
+      .sparseImageFloat32AtomicMinMax =
+         supported_extensions->EXT_shader_atomic_float2 && sparse,
 
       /* VK_EXT_shader_image_atomic_int64 */
       .shaderImageInt64Atomics = false,
