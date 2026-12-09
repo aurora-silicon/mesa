@@ -539,7 +539,8 @@ hk_get_device_features(
       .shaderSharedInt64Atomics = false,
       .shaderFloat16 = true,
       .cooperativeMatrix = supported_extensions->KHR_cooperative_matrix,
-      .cooperativeMatrixRobustBufferAccess = false,
+      .cooperativeMatrixRobustBufferAccess =
+         supported_extensions->KHR_cooperative_matrix,
       .shaderBFloat16Type = supported_extensions->KHR_shader_bfloat16,
       .shaderBFloat16CooperativeMatrix = supported_extensions->KHR_shader_bfloat16,
       .shaderBFloat16DotProduct = false,

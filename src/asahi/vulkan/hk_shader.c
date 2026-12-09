@@ -11451,6 +11451,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     * - AGX3B and M5 (AGX3C) use agx_nir_lower_cmat.
     */
    const enum agx_isa_encoding cmat_enc = agx_chip_isa_encoding(dev->dev.chip);
+   const bool robust_cmat_ssbo =
+      rs->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
+      rs->null_storage_buffer_descriptor;
    bool cmat_lowered = false;
    if (cmat_enc == AGX_ISA_ENCODING_AGX2) {
       const bool full_subgroups =
@@ -11462,14 +11465,15 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
               nir->info.workgroup_size[1] * nir->info.workgroup_size[2]) %
           32) == 0;
       if (full_subgroups)
-         NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat, true, true);
+         NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat, true, true,
+                  robust_cmat_ssbo);
       else
-         NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat_sw);
+         NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat_sw, robust_cmat_ssbo);
    } else if (agx_chip_g17_m5(dev->dev.chip) ||
               cmat_enc == AGX_ISA_ENCODING_AGX3B) {
       NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat,
                cmat_enc == AGX_ISA_ENCODING_AGX3B ||
-               cmat_enc == AGX_ISA_ENCODING_AGX3C, false);
+               cmat_enc == AGX_ISA_ENCODING_AGX3C, false, robust_cmat_ssbo);
    }
 
    /* A matrix load becomes per-element loads, and a shader that loads one
