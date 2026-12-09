@@ -195,9 +195,6 @@ agx_aurora_v2_vm_failed(struct agx_device *dev, int32_t *error)
 
    if (error) {
       switch (status) {
-      case DRM_AURORA_VM_STATUS_TIMEOUT:
-         *error = -ETIMEDOUT;
-         break;
       case DRM_AURORA_VM_STATUS_LOST:
          *error = -ENODEV;
          break;
@@ -286,8 +283,6 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
    }
    if (info.caps & DRM_AURORA_CAP_SOFT_FAULTS)
       f |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
-   if (info.caps & DRM_AURORA_CAP_COMPUTE_ONLY)
-      f |= DRM_ASAHI_FEATURE_COMPUTE_ONLY;
    if (info.hal_generation >= 300) {
       f |= DRM_ASAHI_FEATURE_COMPUTE_MATRIX |
            DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES;

@@ -473,7 +473,7 @@ struct ring_compute {
    bool has_resources;
    struct drm_aurora_sub_hdr sub;
    struct drm_aurora_sub_resources res;
-   struct drm_aurora_compute_program progs[128];
+   struct drm_aurora_compute_program progs[512];
 };
 
 static uint32_t
@@ -495,7 +495,7 @@ ring_read_compute(const uint8_t *ring, uint32_t off, struct ring_compute *out)
          out->has_resources = true;
          out->sub = sub;
          memcpy(&out->res, ring + p + sizeof(sub), sizeof(out->res));
-         assert(out->res.program_count <= 128);
+         assert(out->res.program_count <= 512);
          memcpy(out->progs, ring + p + sizeof(sub) + sizeof(out->res),
                 out->res.program_count * sizeof(out->progs[0]));
       }
@@ -588,8 +588,8 @@ test_compute_resources_refusals(void)
    uint8_t ring_buf[TEST_RING_BYTES];
    struct mock_kick_ctx m;
    static struct cmd_stream cs;
-   static struct drm_asahi_compute_program many[130];
-   for (unsigned i = 0; i < 130; i++)
+   static struct drm_asahi_compute_program many[512];
+   for (unsigned i = 0; i < 512; i++)
       many[i] = test_program(i);
 
    /* Without DRM_AURORA_FEAT_COMPUTE_RESOURCES. An empty list is a no-op. */
@@ -623,7 +623,7 @@ test_compute_resources_refusals(void)
        sizeof(struct drm_aurora_pkt_compute) - sizeof(struct drm_aurora_sub_hdr) -
        sizeof(struct drm_aurora_sub_resources)) /
       sizeof(struct drm_aurora_compute_program);
-   assert(fit == 124 && fit < 130);
+   assert(fit == 508);
    memset(&cs, 0, sizeof(cs));
    stream_compute(&cs, 0);
    stream_push(&cs, DRM_ASAHI_SET_COMPUTE_RESOURCES, many, (fit + 1) * sizeof(many[0]));
