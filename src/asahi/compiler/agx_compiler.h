@@ -1894,7 +1894,7 @@ agx3c_narrow_reg_src_ok(agx_index src, bool allow_half)
  *    (agx3_falu_fma_{addend,mul,two}_imm_narrow_m5).
  */
 static inline bool
-agx3c_native_narrow_imm_falu(const agx_instr *I, bool g18g)
+agx3c_native_narrow_imm_falu(const agx_instr *I, bool emit_agx3d)
 {
    if (I->op == AGX_OPCODE_FADD && I->nr_srcs == 2) {
       const bool imm0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
@@ -1910,10 +1910,10 @@ agx3c_native_narrow_imm_falu(const agx_instr *I, bool g18g)
          return false;
       if (plain_f2f16)
          return true;
-      return !g18g && !I->no_contraction;
+      return !emit_agx3d && !I->no_contraction;
    }
 
-   if (!g18g && !I->no_contraction && I->op == AGX_OPCODE_FFMA &&
+   if (!emit_agx3d && !I->no_contraction && I->op == AGX_OPCODE_FFMA &&
        I->nr_srcs == 3) {
       const bool imm0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
       const bool imm1 = I->src[1].type == AGX_INDEX_IMMEDIATE;

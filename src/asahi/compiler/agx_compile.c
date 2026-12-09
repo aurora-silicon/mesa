@@ -18782,7 +18782,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
     * remaining ungrounded shapes (e.g. two-immediate-multiplier FFMA, or
     * non-fmov immediate narrowing on G18G). */
    if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
-      const bool g18g = agx_is_g18g(&key->dev);
+      const bool agx3d = key->dev.emit_agx3d;
       agx_foreach_instr_global_safe(ctx, I) {
          if ((I->op != AGX_OPCODE_FFMA && I->op != AGX_OPCODE_FADD) ||
              I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_16 ||
@@ -18797,7 +18797,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                      I->src[s].size == AGX_SIZE_32)
                wide = true;
          }
-         if (!(wide && immediate) || agx3c_native_narrow_imm_falu(I, g18g))
+         if (!(wide && immediate) || agx3c_native_narrow_imm_falu(I, agx3d))
             continue;
 
          agx_index narrow = I->dest[0];
