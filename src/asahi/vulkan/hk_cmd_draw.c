@@ -21716,6 +21716,9 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
       if (adj) {
          assert(!geom && "geometry shaders handle adj directly");
          enum mesa_prim prim = vk_topology_to_mesa(dyn->ia.primitive_topology);
+         const bool flatshade_first =
+            dyn->rs.provoking_vertex !=
+            VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
 
          if (draw.restart) {
             draw = hk_draw_without_restart(cmd, draw, 1);
@@ -21745,7 +21748,7 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
                   draw.indexed ? draw.index_buffer : 0,
                   draw.indexed ? agx_draw_index_range_el(draw) : 0,
                   draw.indexed ? agx_index_size_to_B(draw.index_size) : 0,
-                  prim);
+                  prim, flatshade_first);
 
                draw = agx_draw_indexed_indirect(out_draw, hk_heap_base(cmd),
                                                 hk_heap_size(cmd),
@@ -21786,7 +21789,8 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
                   draw.indexed ? agx_draw_index_buffer(draw) : 0,
                   draw.indexed ? agx_draw_index_range_el(draw) : 0, count,
                   draw.indexed ? agx_index_size_to_B(draw.index_size) : 0,
-                  draw.indexed ? draw.index_bias : draw.start, prim);
+                  draw.indexed ? draw.index_bias : draw.start, prim,
+                  flatshade_first);
 
                draw = agx_draw_indexed(count, draw.b.count[1], 0, 0,
                                        draw.start_instance, ib, ib_B,

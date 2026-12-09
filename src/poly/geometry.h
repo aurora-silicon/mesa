@@ -613,6 +613,26 @@ poly_map_adj_vertex(unsigned id, enum mesa_prim prim)
    }
 }
 
+/* poly_map_adj_vertex() for a draw whose provoking vertex is the first
+ * (flatshade_first) or the last. poly_map_adj_vertex() orders the odd
+ * triangles of a strip (2p, 2p + 4, 2p + 2), Vulkan's order with the first
+ * vertex provoking. With the last vertex provoking Vulkan orders them
+ * (2p + 2, 2p, 2p + 4), the same winding with 2p + 4 last, which flat shading
+ * and pervertexEXT fragment inputs observe.
+ */
+static inline unsigned
+poly_map_adj_vertex_provoking(unsigned id, enum mesa_prim prim,
+                              bool flatshade_first)
+{
+   if (prim == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY && !flatshade_first &&
+       ((id / 3) % 2) == 1) {
+      /* (a, b, c) -> (c, a, b) */
+      id = (id % 3) == 0 ? id + 2 : id - 1;
+   }
+
+   return poly_map_adj_vertex(id, prim);
+}
+
 #ifdef __OPENCL_VERSION__
 /*
  * Returns (work_group_scan_inclusive_add(x), work_group_sum(x)). Implemented
