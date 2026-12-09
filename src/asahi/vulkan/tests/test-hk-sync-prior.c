@@ -13,6 +13,7 @@
 #include "hk_drm_prior_core.h"
 #include "hk_queue.h"
 #include "agx_chip_caps.h"
+#include "agx_vdm_barrier_core.h"
 _Static_assert(sizeof(struct drm_asahi_cmd_render) == 320, "legacy render");
 _Static_assert(sizeof(struct drm_asahi_cmd_compute) == 128,
                "legacy Mesa compute");
@@ -4624,6 +4625,282 @@ test_color_att_only_barrier_narrowing(void)
    }
 }
 
+static struct hk_cs *
+add_vdm_with_barrier(struct hk_cmd_buffer *c, uint32_t *barrier_word)
+{
+   *barrier_word = AGX_VDM_BARRIER_CORE_PLAIN | AGX_VDM_BARRIER_CORE_USC_INVAL;
+   struct hk_cs *s = test_alloc(sizeof(*s));
+   s->type = HK_CS_VDM;
+   s->agx3_vdm_barrier_ptr = barrier_word;
+   list_addtail(&s->node, &c->control_streams);
+   hk_sync_stream_created(c, s, &c->current_cs.gfx, false);
+   return s;
+}
+
+static void
+test_usc_inval_elision(void)
+{
+   const uint32_t word_inval =
+      AGX_VDM_BARRIER_CORE_PLAIN | AGX_VDM_BARRIER_CORE_USC_INVAL;
+   const uint32_t word_plain = AGX_VDM_BARRIER_CORE_PLAIN;
+   const VkMemoryBarrier2 frag_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo frag_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &frag_mb,
+   };
+
+   /* 1. G17C with load_hazard_frag: ordered consecutive clean renders elide
+    * render-start USC invalidate once the anchor covers the same prior waits. */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
+      uint32_t b1 = 0, b2 = 0, b3 = 0;
+
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r1 = add_vdm_with_barrier(cmd, &b1);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r3 = add_vdm_with_barrier(cmd, &b3);
+
+      T("g17c anchor r1 keeps USC inval",
+        b1 == word_inval && !r1->sync.usc_inval_elided &&
+        cmd->sync.usc_inval_vdm == r1);
+      T("g17c ordered r2 elides USC inval",
+        b2 == word_plain && r2->sync.usc_inval_elided &&
+        cmd->sync.has_usc_inval_elided);
+      T("g17c ordered r3 elides USC inval",
+        b3 == word_plain && r3->sync.usc_inval_elided);
+   }
+
+   /* 2. G17G and G17P and !load_hazard_frag never elide. */
+   {
+      const enum agx_chip blocked[] = {AGX_CHIP_G17G, AGX_CHIP_G17P};
+      for (unsigned i = 0; i < ARRAY_SIZE(blocked); ++i) {
+         struct hk_cmd_buffer *cmd = timestamp_cmd(blocked[i], true);
+         hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
+         uint32_t b1 = 0, b2 = 0;
+         add_vdm_with_barrier(cmd, &b1);
+         hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+         struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+         T("blocked chip never elides USC inval",
+           b1 == word_inval && b2 == word_inval && !r2->sync.usc_inval_elided &&
+           !cmd->sync.has_usc_inval_elided);
+      }
+
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = false;
+      uint32_t b1 = 0, b2 = 0;
+      add_vdm_with_barrier(cmd, &b1);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+      T("missing load_hazard_frag never elides USC inval",
+        b2 == word_inval && !r2->sync.usc_inval_elided);
+   }
+
+   /* 3. Unordered second render does not elide, and becomes new anchor. */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
+      uint32_t b1 = 0, b2 = 0, b3 = 0;
+
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      add_vdm_with_barrier(cmd, &b1);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r3 = add_vdm_with_barrier(cmd, &b3);
+
+      T("unordered r2 keeps USC inval and becomes anchor",
+        b2 == word_inval && !r2->sync.usc_inval_elided &&
+        cmd->sync.usc_inval_vdm == r2);
+      T("ordered r3 after unordered r2 elides USC inval",
+        b3 == word_plain && r3->sync.usc_inval_elided);
+   }
+
+   /* 4. Intervening CDM stream clears anchor. */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
+      uint32_t b1 = 0, b2 = 0;
+
+      add_vdm_with_barrier(cmd, &b1);
+      add(cmd, true);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+
+      T("intervening CDM forces USC inval on r2",
+        b2 == word_inval && !r2->sync.usc_inval_elided);
+   }
+
+   /* 5. HK_SYNC_GFX_MEM on anchor or retroactive memory write / pre_gfx /
+    * vtx_images on elided render restores USC inval. */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
+      uint32_t b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0;
+
+      struct hk_cs *r1 = add_vdm_with_barrier(cmd, &b1);
+      hk_sync_note_memory_write(cmd, r1);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+      T("gfx-mem r1 prevents elision on r2",
+        b2 == word_inval && !r2->sync.usc_inval_elided);
+
+      /* r2 is now a clean anchor; r3 elides, then note_memory_write restores. */
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r3 = add_vdm_with_barrier(cmd, &b3);
+      T("r3 initially elides USC inval", b3 == word_plain && r3->sync.usc_inval_elided);
+      hk_sync_note_memory_write(cmd, r3);
+      T("retroactive memory write restores USC inval on r3",
+        b3 == word_inval && !r3->sync.usc_inval_elided &&
+        !cmd->sync.usc_inval_vdm);
+
+      /* Re-anchor on r4, elide r5, then attach pre_gfx to r5 -> restores. */
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      add_vdm_with_barrier(cmd, &b4);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r5 = add_vdm_with_barrier(cmd, &b5);
+      cmd->current_cs.gfx = r5;
+      T("r5 initially elides USC inval", b5 == word_plain && r5->sync.usc_inval_elided);
+      struct hk_cs *pre = test_alloc(sizeof(*pre));
+      pre->type = HK_CS_CDM;
+      list_addtail(&pre->node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, pre, &cmd->current_cs.pre_gfx, true);
+      cmd->current_cs.gfx = NULL;
+      T("retroactive pre_gfx restores USC inval on r5",
+        b5 == word_inval && !r5->sync.usc_inval_elided &&
+        !cmd->sync.usc_inval_vdm);
+   }
+
+   /* 6. Retroactive vtx_images, HOST src barrier, forget_stream, and
+    * SIMULTANEOUS_USE_BIT all stay safe. */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
+      uint32_t b1 = 0, b2 = 0, b3 = 0;
+
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r1 = add_vdm_with_barrier(cmd, &b1);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+      T("r2 initially elides before vtx_images", b2 == word_plain);
+      hk_sync_vertex_images_bloom(cmd, r2, 1u);
+      T("vtx_images_bloom restores USC inval on r2",
+        b2 == word_inval && !r2->sync.usc_inval_elided);
+
+      const VkMemoryBarrier2 host_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT |
+                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo host_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &host_mb,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &host_dep, true);
+      struct hk_cs *r3 = add_vdm_with_barrier(cmd, &b3);
+      T("HOST src barrier clears anchor and keeps USC inval on r3",
+        b3 == word_inval && !r3->sync.usc_inval_elided);
+      (void)r1;
+   }
+
+   /* 7. Forgetting anchor restores USC inval on later elided renders. */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
+      uint32_t b1 = 0, b2 = 0;
+
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r1 = add_vdm_with_barrier(cmd, &b1);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+      T("r2 elided before anchor forgotten",
+        b2 == word_plain && r2->sync.usc_inval_elided);
+      hk_sync_forget_stream(cmd, r1);
+      T("forgetting anchor restores USC inval on r2",
+        b2 == word_inval && !r2->sync.usc_inval_elided &&
+        !cmd->sync.usc_inval_vdm);
+   }
+
+   /* 8. SIMULTANEOUS_USE_BIT never elides. */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
+      cmd->usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+      uint32_t b1 = 0, b2 = 0;
+
+      add_vdm_with_barrier(cmd, &b1);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+      T("simultaneous-use CB never elides USC inval",
+        b2 == word_inval && !r2->sync.usc_inval_elided &&
+        !cmd->sync.has_usc_inval_elided);
+   }
+
+   /* 9. Clean render unordered after an earlier GFX_MEM render must not
+    * become an anchor that lets a later waiting render elide USC inval. */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
+      uint32_t bg = 0, ba = 0, bb = 0;
+
+      struct hk_cs *g = add_vdm_with_barrier(cmd, &bg);
+      hk_sync_note_memory_write(cmd, g);
+      /* Render A does not wait on G, so A's USC inval can race with G. */
+      struct hk_cs *a = add_vdm_with_barrier(cmd, &ba);
+      T("unordered clean render after GFX_MEM does not become anchor",
+        cmd->sync.usc_inval_vdm == NULL);
+      /* Render B waits on G and A; B must keep its USC inval. */
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *b = add_vdm_with_barrier(cmd, &bb);
+      T("render B waiting on earlier GFX_MEM keeps USC inval",
+        bb == word_inval && !b->sync.usc_inval_elided);
+      (void)a;
+   }
+
+   /* 10. Later render with wider prior wait than anchor keeps USC inval. */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
+      uint32_t b1 = 0, b2 = 0;
+
+      /* r1 runs with no prior waits and becomes anchor. */
+      struct hk_cs *r1 = add_vdm_with_barrier(cmd, &b1);
+      T("r1 becomes anchor with no prior waits",
+        cmd->sync.usc_inval_vdm == r1);
+      /* Barrier introduces a prior CDM wait that r1 never waited on. */
+      const VkMemoryBarrier2 cdm_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo cdm_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &cdm_mb,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &cdm_dep, true);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+      T("r2 with wider prior CDM wait than anchor keeps USC inval",
+        b2 == word_inval && !r2->sync.usc_inval_elided);
+   }
+}
+
 int
 main(void)
 {
@@ -6110,6 +6387,7 @@ main(void)
       }
    }
    test_color_att_only_barrier_narrowing();
+   test_usc_inval_elision();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
