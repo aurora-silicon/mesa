@@ -878,11 +878,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          pkt.body.stencil_stride_bytes = r.stencil.stride;
          pkt.body.stencil_comp_stride_bytes = r.stencil.comp_stride;
          pkt.body.depth_clear_value = r.isp_bgobjdepth;
-         /* Kernel cmd.rs unpacks isp_bgobjvals[31:8] from pad0[0..2] (LE). */
-         pkt.body.stencil_clear_value = (uint8_t)(r.isp_bgobjvals & 0xffU);
-         pkt.body.pad0[0] = (uint8_t)((r.isp_bgobjvals >> 8) & 0xffU);
-         pkt.body.pad0[1] = (uint8_t)((r.isp_bgobjvals >> 16) & 0xffU);
-         pkt.body.pad0[2] = (uint8_t)((r.isp_bgobjvals >> 24) & 0xffU);
+         pkt.body.isp_bgobjvals = r.isp_bgobjvals;
 
          uint32_t rflags = 0;
          if (r.flags & DRM_ASAHI_RENDER_VERTEX_SCRATCH)
