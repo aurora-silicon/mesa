@@ -735,6 +735,12 @@ lower_image_load_from_memory(nir_builder *b, nir_intrinsic_instr *intr,
                                            .image_dim = dim,
                                            .image_array = array);
    nir_def *in_bounds = nir_ball(b, nir_ult(b, coord, size));
+   if (dim == GLSL_SAMPLER_DIM_MS) {
+      nir_def *samples = nir_bindless_image_samples(b, 32, texture,
+                                                    .image_dim = dim,
+                                                    .image_array = array);
+      in_bounds = nir_iand(b, in_bounds, nir_ult(b, intr->src[2].ssa, samples));
+   }
    nir_def *zero = nir_imm_zero(b, channels, 32);
 
    nir_push_if(b, in_bounds);
@@ -788,7 +794,14 @@ lower_image_store_to_memory(nir_builder *b, nir_intrinsic_instr *intr,
                                            nir_imm_int(b, 0),
                                            .image_dim = dim,
                                            .image_array = array);
-   nir_push_if(b, nir_ball(b, nir_ult(b, coord, size)));
+   nir_def *in_bounds = nir_ball(b, nir_ult(b, coord, size));
+   if (dim == GLSL_SAMPLER_DIM_MS) {
+      nir_def *samples = nir_bindless_image_samples(b, 32, texture,
+                                                    .image_dim = dim,
+                                                    .image_array = array);
+      in_bounds = nir_iand(b, in_bounds, nir_ult(b, intr->src[2].ssa, samples));
+   }
+   nir_push_if(b, in_bounds);
    nir_def *address = nir_bindless_image_texel_address(
       b, 64, pbe, intr->src[1].ssa, intr->src[2].ssa, .image_dim = dim,
       .image_array = array, .format = format, .access = access);
@@ -2173,6 +2186,7 @@ is_buffer_deref_access(nir_intrinsic_op op)
    case nir_intrinsic_deref_atomic:
    case nir_intrinsic_deref_atomic_swap:
    case nir_intrinsic_deref_buffer_array_length:
+   case nir_intrinsic_deref_buffer_offset:
       return true;
    default:
       return false;
@@ -2224,12 +2238,14 @@ binding_in(const struct util_dynarray *bindings, int64_t binding)
 /* A store dropped by an unmapped page stays visible in the cache to later
  * reads of the same address, so a store needs a residency guard when the
  * shader can read its binding back. Collect those stores before descriptor
- * lowering hides the binding. */
-static void
+ * lowering hides the binding, or with stores == NULL only report whether
+ * there is one. */
+static bool
 collect_sparse_guarded_stores(nir_shader *nir, struct set *stores)
 {
    struct util_dynarray read = UTIL_DYNARRAY_INIT;
    bool read_unknown = false;
+   bool found = false;
 
    for (unsigned pass = 0; pass < 2; ++pass) {
       nir_foreach_function_impl(impl, nir) {
@@ -2263,6 +2279,9 @@ collect_sparse_guarded_stores(nir_shader *nir, struct set *stores)
                } else if (pass == 1 && store &&
                           (read_unknown || binding < 0 ||
                            binding_in(&read, binding))) {
+                  found = true;
+                  if (!stores)
+                     goto out;
                   _mesa_set_add(stores, intr);
                }
             }
@@ -2270,7 +2289,15 @@ collect_sparse_guarded_stores(nir_shader *nir, struct set *stores)
       }
    }
 
+out:
    util_dynarray_fini(&read);
+   return found;
+}
+
+bool
+hk_nir_has_sparse_guarded_ssbo_stores(nir_shader *nir)
+{
+   return collect_sparse_guarded_stores(nir, NULL);
 }
 
 /* Rebuild the derefs from root to deref on top of lowered.
