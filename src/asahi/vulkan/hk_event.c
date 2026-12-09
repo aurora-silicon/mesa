@@ -349,6 +349,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    }
 
    hk_flush_deferred_clears(cmd);
+   hk_sync_fold_att_barrier(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
 
    cmd->state.uses_events = true;
@@ -406,6 +407,7 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
    hk_flush_deferred_clears(cmd);
+   hk_sync_fold_att_barrier(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
 
    cmd->state.uses_events = true;
@@ -458,6 +460,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
+   hk_sync_fold_att_barrier(cmd);
 
    /* Range barriers are folded per event; every other dependency is used as
     * given. */

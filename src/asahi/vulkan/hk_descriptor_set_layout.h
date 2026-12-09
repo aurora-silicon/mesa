@@ -70,6 +70,10 @@ struct hk_descriptor_set_layout {
     * permits UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */
    bool has_uab_vs_images;
 
+   /* Precomputed at layout creation: true if any graphics-visible image
+    * binding permits UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */
+   bool has_uab_gfx_images;
+
    /* Size of the descriptor buffer for this descriptor set */
    /* Does not contain the size needed for variable count descriptors */
    uint32_t non_variable_descriptor_buffer_size;
