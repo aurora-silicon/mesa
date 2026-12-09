@@ -3688,8 +3688,12 @@ impl<'a> ShaderFromNir<'a> {
                     };
                     b.push_op(OpMemBar { scope: mem_scope });
                 }
-                let global_modes =
-                    nir_var_mem_global | nir_var_mem_ssbo | nir_var_image;
+                // Before Volta, SSBO and image loads may also hit the
+                // non-coherent L1, so acquires on them must invalidate it.
+                let mut global_modes = nir_var_mem_global;
+                if self.sm.sm() < 70 {
+                    global_modes |= nir_var_mem_ssbo | nir_var_image;
+                }
                 if (modes & global_modes) != 0
                     && (semantics & NIR_MEMORY_ACQUIRE) != 0
                 {
