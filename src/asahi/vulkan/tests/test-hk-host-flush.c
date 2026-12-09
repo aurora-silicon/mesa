@@ -216,6 +216,7 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
 
 /* The depth value tracking counts here; nothing reads the counters. */
 uint32_t hk_zclear_stats[HK_ZCLEAR_STAT_COUNT];
+bool hk_zclear_stats_enabled;
 
 /* No robust-index repairs are queued here. */
 void

@@ -13,6 +13,7 @@
 #include "vk_device_memory.h"
 
 #include "util/list.h"
+#include "util/simple_mtx.h"
 
 struct hk_device;
 struct hk_image_plane;
@@ -20,10 +21,11 @@ struct hk_image_plane;
 /* What a shader can write in a memory object through a binding it is given:
  * the BO byte ranges of the buffers and storage images bound there. A range
  * is never taken out again, and ranges that touch are kept as one. Guarded
- * by one lock for all memory objects (hk_device_memory_note_binding()). */
+ * by this memory object's lock (hk_device_memory_note_binding()). */
 #define HK_MEMORY_SHADER_RANGES 16
 
 struct hk_memory_shader_reach {
+   simple_mtx_t lock;
    /* More ranges than are kept: the whole memory. */
    bool all;
    /* A binding maps the memory at a GPU address that is not the memory's
@@ -94,6 +96,7 @@ void hk_device_memory_note_binding(struct hk_device_memory *mem, uint64_t lo,
 bool hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
                                           uint64_t lo, uint64_t hi,
                                           bool shaders);
+bool hk_zclear_device_enabled(const struct hk_device *dev);
 
 /* The free system memory vkAllocateMemory keeps, max(1 GiB, 2% of RAM). */
 uint64_t hk_memory_reserve(void);

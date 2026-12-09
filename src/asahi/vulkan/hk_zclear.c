@@ -7,7 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "c11/threads.h"
+#include "asahi/lib/agx_chip_caps.h"
 #include "util/os_misc.h"
+#include "util/set.h"
 #include "util/u_atomic.h"
 
 #include "hk_cmd_buffer.h"
@@ -17,29 +20,44 @@
 #include "hk_image_view.h"
 
 uint32_t hk_zclear_stats[HK_ZCLEAR_STAT_COUNT];
+bool hk_zclear_stats_enabled;
 
-/* HK_ZCLEAR_LOAD: 0 turns the tracking off. 2 relies on the rule that a
- * write through a buffer or an image of other parameters leaves a depth
- * image undefined, and so lets a layer keep its value over a compute shader
- * that could reach its memory; by default (1) such a layer loads. */
-static int
-hk_zclear_mode(void)
+static once_flag hk_zclear_env_once = ONCE_FLAG_INIT;
+static bool hk_zclear_env_enabled;
+static const char *hk_zclear_stats_path;
+static uint32_t hk_zclear_stats_every;
+
+/* HK_ZCLEAR_LOAD: 0 turns the tracking off; enabled by default on chips
+ * carrying AGX_CAP_ZCLEAR_DEPTH_LOAD.
+ * HK_ZCLEAR_STATS=<file>: append the counters to the file every
+ * HK_ZCLEAR_STATS_EVERY submissions (1024 unless given). */
+static void
+hk_zclear_env_init(void)
 {
-   static int mode = -1;
-   if (unlikely(mode < 0)) {
-      const char *opt = os_get_option("HK_ZCLEAR_LOAD");
-      mode = !opt ? 1 : !strcmp(opt, "0") ? 0 : !strcmp(opt, "2") ? 2 : 1;
-   }
-   return mode;
+   const char *opt = os_get_option("HK_ZCLEAR_LOAD");
+   hk_zclear_env_enabled = !opt || strcmp(opt, "0") != 0;
+
+   const char *every = os_get_option("HK_ZCLEAR_STATS_EVERY");
+   hk_zclear_stats_every = every ? MAX2(atoi(every), 1) : 1024;
+   hk_zclear_stats_path = os_get_option("HK_ZCLEAR_STATS");
+   hk_zclear_stats_enabled = hk_zclear_stats_path != NULL;
 }
 
-/* Depth layers that hold one value (struct hk_zclear_state). HAL300 only,
- * where the ZLS word and the background depth were verified against
- * readback. */
+static bool
+hk_zclear_enabled_env(void)
+{
+   call_once(&hk_zclear_env_once, hk_zclear_env_init);
+   return hk_zclear_env_enabled;
+}
+
+/* Depth layers that hold one value (struct hk_zclear_state). Gated by
+ * AGX_CAP_ZCLEAR_DEPTH_LOAD so only hardware-verified HAL300 chips with the
+ * render-resource draw-write hook opt in. */
 bool
 hk_zclear_device_enabled(const struct hk_device *dev)
 {
-   return hk_zclear_mode() && agx_chip_g17_m5(dev->dev.chip);
+   return agx_chip_has_cap(dev->dev.chip, AGX_CAP_ZCLEAR_DEPTH_LOAD) &&
+          hk_zclear_enabled_env();
 }
 
 static inline bool
@@ -73,7 +91,7 @@ hk_zclear_write(struct hk_cmd_buffer *cmd, uint64_t lo, uint64_t hi)
          return;
    }
    if (z->range_count == HK_ZCLEAR_RANGES) {
-      p_atomic_inc(&hk_zclear_stats[HK_ZCLEAR_STAT_ALL_RANGES]);
+      hk_zclear_stat_inc(HK_ZCLEAR_STAT_ALL_RANGES);
       z->wrote_unknown = true;
       return;
    }
@@ -200,14 +218,11 @@ hk_zclear_describe(const struct hk_image *image, unsigned layer,
  * every GPU write its bytes can get was one a recording noted
  * (hk_device_memory_writes_are_recorded()). */
 static bool
-hk_zclear_layer_intact(const struct hk_zclear_layer *layer, bool exposed,
-                       int mode)
+hk_zclear_layer_intact(const struct hk_zclear_layer *layer, bool exposed)
 {
    const uint64_t base = hk_device_memory_addr(layer->mem);
    if (layer->data.lo < base)
       return false;
-   if (mode == 2)
-      exposed = false;
 
    bool intact = hk_device_memory_writes_are_recorded(
       layer->mem, layer->data.lo - base, layer->data.hi - base, exposed);
@@ -218,7 +233,7 @@ hk_zclear_layer_intact(const struct hk_zclear_layer *layer, bool exposed,
                   exposed);
    }
    if (!intact)
-      p_atomic_inc(&hk_zclear_stats[HK_ZCLEAR_STAT_SUBMIT_REACHED]);
+      hk_zclear_stat_inc(HK_ZCLEAR_STAT_SUBMIT_REACHED);
    return intact;
 }
 
@@ -293,7 +308,7 @@ hk_zclear_set(struct hk_cmd_buffer *cmd, const struct hk_image *image,
       layer.value = value;
       hk_zclear_add(z->layers, &z->layer_count, &layer);
    }
-   p_atomic_inc(&hk_zclear_stats[HK_ZCLEAR_STAT_SET]);
+   hk_zclear_stat_inc(HK_ZCLEAR_STAT_SET);
 }
 
 /* A pass begins: decide whether its depth tiles may start from a value its
@@ -303,9 +318,9 @@ hk_zclear_begin_rendering(struct hk_cmd_buffer *cmd,
                           const VkRenderingInfo *info)
 {
    struct hk_zclear_state *z = &cmd->zclear;
-   z->pending = (struct hk_zclear_pass){0};
    if (!z->enabled)
       return;
+   z->pending = (struct hk_zclear_pass){0};
    if (z->pass_depth != UINT8_MAX)
       z->pass_depth++;
 
@@ -360,10 +375,10 @@ hk_zclear_begin_rendering(struct hk_cmd_buffer *cmd,
             }
          }
 
-         p_atomic_inc(&hk_zclear_stats[
+         hk_zclear_stat_inc(
             z->pending.use == HK_ZCLEAR_USE_LOCAL   ? HK_ZCLEAR_STAT_PASS_LOCAL
             : z->pending.use == HK_ZCLEAR_USE_ENTRY ? HK_ZCLEAR_STAT_PASS_ENTRY
-                                                    : HK_ZCLEAR_STAT_PASS_NONE]);
+                                                    : HK_ZCLEAR_STAT_PASS_NONE);
       }
    }
 
@@ -394,15 +409,33 @@ hk_zclear_begin_rendering(struct hk_cmd_buffer *cmd,
 void
 hk_zclear_resolve_mode(struct hk_device *dev,
                        struct vk_command_buffer *const *cmds, unsigned count,
-                       int mode)
+                       bool enabled)
 {
-   if (!agx_chip_g17_m5(dev->dev.chip))
+   if (!agx_chip_has_cap(dev->dev.chip, AGX_CAP_ZCLEAR_DEPTH_LOAD))
       return;
 
    /* A sparse binding can map the same memory at another address. */
-   const bool allowed = mode != 0 && p_atomic_read(&dev->sparse_used) == 0;
+   const bool allowed = enabled && p_atomic_read(&dev->sparse_used) == 0;
    struct hk_zclear_layer live[HK_ZCLEAR_LAYERS];
    uint8_t live_count = 0;
+
+   /* For large submissions, detect duplicate command buffers in O(n) via
+    * pointer sets instead of an O(n^2) scan; typical batches (<= 16) stay
+    * allocation-free on the stack. */
+   struct set *seen = NULL;
+   struct set *dups = NULL;
+   if (unlikely(allowed && count > 16)) {
+      seen = _mesa_pointer_set_create(NULL);
+      dups = _mesa_pointer_set_create(NULL);
+      if (seen && dups) {
+         for (unsigned c = 0; c < count; ++c) {
+            if (_mesa_set_search(seen, cmds[c]))
+               _mesa_set_add(dups, cmds[c]);
+            else
+               _mesa_set_add(seen, cmds[c]);
+         }
+      }
+   }
 
    for (unsigned c = 0; c < count; ++c) {
       struct hk_cmd_buffer *cmd = (struct hk_cmd_buffer *)cmds[c];
@@ -416,8 +449,14 @@ hk_zclear_resolve_mode(struct hk_device *dev,
          /* One decision per stream: a command buffer submitted twice at
           * once gets none. */
          bool once = allowed && z->enabled && !cmd->state.uses_events;
-         for (unsigned o = 0; o < count && once; ++o)
-            once = o == c || cmds[o] != cmds[c];
+         if (once && count > 1) {
+            if (unlikely(count > 16)) {
+               once = (seen && dups) ? !_mesa_set_search(dups, cmds[c]) : false;
+            } else {
+               for (unsigned o = 0; o < count && once; ++o)
+                  once = o == c || cmds[o] != cmds[c];
+            }
+         }
 
          list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
             if (cs->type != HK_CS_VDM || !cs->zclear.use)
@@ -441,11 +480,10 @@ hk_zclear_resolve_mode(struct hk_device *dev,
                }
             }
             cs->zclear.start_from_value =
-               filled &&
-               hk_zclear_layer_intact(&cs->zclear.layer, exposed, mode);
-            p_atomic_inc(&hk_zclear_stats[cs->zclear.start_from_value
-                                             ? HK_ZCLEAR_STAT_SUBMIT_VALUE
-                                             : HK_ZCLEAR_STAT_SUBMIT_LOAD]);
+               filled && hk_zclear_layer_intact(&cs->zclear.layer, exposed);
+            hk_zclear_stat_inc(cs->zclear.start_from_value
+                                  ? HK_ZCLEAR_STAT_SUBMIT_VALUE
+                                  : HK_ZCLEAR_STAT_SUBMIT_LOAD);
          }
       }
 
@@ -478,21 +516,16 @@ hk_zclear_resolve_mode(struct hk_device *dev,
       }
    }
 
-   /* HK_ZCLEAR_STATS=<file>: append the counters to the file every
-    * HK_ZCLEAR_STATS_EVERY submissions (1024 unless given). */
-   static const char *stats_path;
-   static uint32_t stats_every;
-   static int stats_checked;
-   if (unlikely(!stats_checked)) {
-      const char *every = os_get_option("HK_ZCLEAR_STATS_EVERY");
-      stats_every = every ? MAX2(atoi(every), 1) : 1024;
-      stats_path = os_get_option("HK_ZCLEAR_STATS");
-      stats_checked = 1;
-   }
-   if (unlikely(stats_path)) {
+   if (seen)
+      _mesa_set_destroy(seen, NULL);
+   if (dups)
+      _mesa_set_destroy(dups, NULL);
+
+   call_once(&hk_zclear_env_once, hk_zclear_env_init);
+   if (unlikely(hk_zclear_stats_path)) {
       static uint32_t calls;
-      if ((p_atomic_inc_return(&calls) % stats_every) == 0) {
-         FILE *f = fopen(stats_path, "a");
+      if ((p_atomic_inc_return(&calls) % hk_zclear_stats_every) == 0) {
+         FILE *f = fopen(hk_zclear_stats_path, "a");
          if (f) {
             static const char *const names[HK_ZCLEAR_STAT_COUNT] = {
                "set", "pass_local", "pass_entry", "pass_none", "submit_value",
@@ -515,5 +548,5 @@ void
 hk_zclear_resolve(struct hk_device *dev, struct vk_command_buffer *const *cmds,
                   unsigned count)
 {
-   hk_zclear_resolve_mode(dev, cmds, count, hk_zclear_mode());
+   hk_zclear_resolve_mode(dev, cmds, count, hk_zclear_enabled_env());
 }

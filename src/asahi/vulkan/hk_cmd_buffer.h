@@ -2199,6 +2199,14 @@ enum hk_zclear_stat {
    HK_ZCLEAR_STAT_COUNT,
 };
 extern uint32_t hk_zclear_stats[HK_ZCLEAR_STAT_COUNT];
+extern bool hk_zclear_stats_enabled;
+
+static inline void
+hk_zclear_stat_inc(enum hk_zclear_stat stat)
+{
+   if (unlikely(hk_zclear_stats_enabled))
+      p_atomic_inc(&hk_zclear_stats[stat]);
+}
 
 struct hk_cs {
    struct list_head node;
@@ -3891,7 +3899,7 @@ void hk_zclear_begin_rendering(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *info);
 void hk_zclear_resolve_mode(struct hk_device *dev,
                             struct vk_command_buffer *const *cmds,
-                            unsigned count, int mode);
+                            unsigned count, bool enabled);
 void hk_zclear_resolve(struct hk_device *dev,
                        struct vk_command_buffer *const *cmds, unsigned count);
 
@@ -3899,13 +3907,15 @@ static inline void
 hk_zclear_write_all(struct hk_cmd_buffer *cmd, enum hk_zclear_stat why)
 {
    struct hk_zclear_state *z = &cmd->zclear;
+   if (!z->enabled)
+      return;
    /* Unknown pre-graphics work runs ahead of the open render pass: do not
     * let that pass skip its depth load. */
    if (why == HK_ZCLEAR_STAT_ALL_PRE_GFX && cmd->current_cs.gfx)
       cmd->current_cs.gfx->zclear.use = HK_ZCLEAR_USE_NONE;
-   if (!z->enabled || (z->wrote_unknown && !z->layer_count))
+   if (z->wrote_unknown && !z->layer_count)
       return;
-   p_atomic_inc(&hk_zclear_stats[why]);
+   hk_zclear_stat_inc(why);
    z->wrote_unknown = true;
    z->layer_count = 0;
 }
@@ -3919,7 +3929,7 @@ hk_zclear_write_shader(struct hk_cmd_buffer *cmd)
    if (!z->enabled)
       return;
    if (!z->wrote_shader)
-      p_atomic_inc(&hk_zclear_stats[HK_ZCLEAR_STAT_SHADER]);
+      hk_zclear_stat_inc(HK_ZCLEAR_STAT_SHADER);
    z->wrote_shader = true;
    for (unsigned i = 0; i < z->layer_count; ++i)
       z->layers[i].exposed = true;
@@ -3977,7 +3987,11 @@ hk_sync_xfer_begin_dst_bloom(struct hk_cmd_buffer *cmd, uint64_t lo,
 {
    struct hk_sync_xfer_dst *dst = &cmd->sync.xfer_dst;
    /* The destination is written now in recording order, whenever the
-    * streams that write it run. */
+    * streams that write it run. A nested transfer keeps the outer transfer's
+    * destination range for sync tracking, and notes its own range here when
+    * lo < hi; an unknown-destination inner transfer falls back via the
+    * outermost transfer or write_all when it does not write inside the outer
+    * destination. */
    if (lo < hi)
       hk_zclear_write(cmd, lo, hi);
    if (cmd->sync.xfer_depth++ == 0) {

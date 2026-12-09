@@ -30,13 +30,14 @@ init_fixture(struct test_fixture *f)
 {
    memset(f, 0, sizeof(*f));
    f->dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
-   f->dev.dev.chip = AGX_CHIP_G17S;
+   f->dev.dev.chip = AGX_CHIP_G17C;
 
    f->mem_va.addr = UINT64_C(0x100000000);
    f->mem_bo.va = &f->mem_va;
    f->mem_bo.size = UINT64_C(0x10000000); /* 256 MiB */
    f->mem.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
    f->mem.bo = &f->mem_bo;
+   simple_mtx_init(&f->mem.shader_reach.lock, mtx_plain);
 
    /* Compressed 4096x4096x4 Z16_UNORM shadow cascade array at BO offset 0:
     * 4 layers x 32 MiB texels = 128 MiB; metadata at +128 MiB, 4 x 512 KiB. */
@@ -176,33 +177,29 @@ test_cross_cb_cascades_and_shader_reach(void)
       cbs[i + 1].zclear.pass_depth--;
    }
 
-   hk_zclear_resolve_mode(&f.dev, submit, 5, 1);
+   hk_zclear_resolve_mode(&f.dev, submit, 5, true);
    for (unsigned i = 0; i < 4; ++i) {
       assert(passes[i].zclear.start_from_value);
       assert(passes[i].zclear.value == 0xffff);
       assert(hk_zclear_stream_starts(&passes[i]));
    }
 
-   /* Now bind a buffer overlapping layer 2's metadata: mode 1 must fall back
-    * to load on layer 2 while keeping layers 0, 1, 3 enabled. Mode 2 allows
-    * shader-exposed layers under API aliasing rules. */
+   /* Now bind a buffer overlapping layer 2's metadata: layer 2 must fall back
+    * to load while keeping layers 0, 1, 3 enabled. */
    const uint64_t l2_meta_off =
       f.img.planes[0].layout.metadata_offset_B +
       2 * f.img.planes[0].layout.compression_layer_stride_B;
    hk_device_memory_note_binding(&f.mem, l2_meta_off, l2_meta_off + 4096,
                                  false);
 
-   hk_zclear_resolve_mode(&f.dev, submit, 5, 1);
+   hk_zclear_resolve_mode(&f.dev, submit, 5, true);
    assert(passes[0].zclear.start_from_value);
    assert(passes[1].zclear.start_from_value);
    assert(!passes[2].zclear.start_from_value);
    assert(passes[3].zclear.start_from_value);
 
-   hk_zclear_resolve_mode(&f.dev, submit, 5, 2);
-   assert(passes[2].zclear.start_from_value);
-
-   /* Mode 0 must clear any previous submission's start_from_value. */
-   hk_zclear_resolve_mode(&f.dev, submit, 5, 0);
+   /* Disabling must clear any previous submission's start_from_value. */
+   hk_zclear_resolve_mode(&f.dev, submit, 5, false);
    for (unsigned i = 0; i < 4; ++i)
       assert(!passes[i].zclear.start_from_value);
 }
@@ -228,21 +225,19 @@ test_other_address_and_shared_memory_rejected(void)
    cb.zclear.pass_depth--;
 
    struct vk_command_buffer *submit[1] = {&cb.vk};
-   hk_zclear_resolve_mode(&f.dev, submit, 1, 1);
+   hk_zclear_resolve_mode(&f.dev, submit, 1, true);
    assert(pass.zclear.start_from_value);
 
    /* Any binding with a separate GPU VA (even non-storage, even unexposed)
-    * must reject both mode 1 and mode 2. */
+    * must reject. */
    hk_device_memory_note_binding(&f.mem, 0, 0, true);
-   hk_zclear_resolve_mode(&f.dev, submit, 1, 1);
-   assert(!pass.zclear.start_from_value);
-   hk_zclear_resolve_mode(&f.dev, submit, 1, 2);
+   hk_zclear_resolve_mode(&f.dev, submit, 1, true);
    assert(!pass.zclear.start_from_value);
 
    /* Shared / exported / imported BOs must also reject. */
    init_fixture(&f);
    f.mem_bo.flags = AGX_BO_SHARED;
-   hk_zclear_resolve_mode(&f.dev, submit, 1, 1);
+   hk_zclear_resolve_mode(&f.dev, submit, 1, true);
    assert(!pass.zclear.start_from_value);
 }
 
@@ -282,7 +277,7 @@ test_second_pass_and_transfer_invalidation(void)
    cb1.zclear.pass_depth--;
 
    struct vk_command_buffer *submit[2] = {&cb0.vk, &cb1.vk};
-   hk_zclear_resolve_mode(&f.dev, submit, 2, 1);
+   hk_zclear_resolve_mode(&f.dev, submit, 2, true);
    assert(p0.zclear.start_from_value);
    assert(p0.zclear.value == 0x1234);
    assert(!p1.zclear.start_from_value);
@@ -313,7 +308,7 @@ test_pre_gfx_and_stream_starts_guards(void)
    cb.zclear.pass_depth--;
 
    struct vk_command_buffer *submit[1] = {&cb.vk};
-   hk_zclear_resolve_mode(&f.dev, submit, 1, 1);
+   hk_zclear_resolve_mode(&f.dev, submit, 1, true);
    assert(!pass.zclear.start_from_value);
 
    /* Verify hk_zclear_stream_starts() guards. */
@@ -322,7 +317,7 @@ test_pre_gfx_and_stream_starts_guards(void)
    hk_zclear_begin_rendering(&cb, &info);
    attach_vdm_pass(&cb, &pass, &f, 0);
    cb.zclear.pass_depth--;
-   hk_zclear_resolve_mode(&f.dev, submit, 1, 1);
+   hk_zclear_resolve_mode(&f.dev, submit, 1, true);
    assert(hk_zclear_stream_starts(&pass));
 
    pass.m5_continued_pass = true;
@@ -394,25 +389,52 @@ test_set_guards_events_duplicates_and_sparse(void)
 
    /* Duplicate CB in one submission must disable start_from_value. */
    struct vk_command_buffer *dup[3] = {&cb0.vk, &cb1.vk, &cb1.vk};
-   hk_zclear_resolve_mode(&f.dev, dup, 3, 1);
+   hk_zclear_resolve_mode(&f.dev, dup, 3, true);
    assert(!pass.zclear.start_from_value);
 
    /* Normal 2-CB submission works. */
    struct vk_command_buffer *ok[2] = {&cb0.vk, &cb1.vk};
-   hk_zclear_resolve_mode(&f.dev, ok, 2, 1);
+   hk_zclear_resolve_mode(&f.dev, ok, 2, true);
    assert(pass.zclear.start_from_value);
    assert(pass.zclear.value == 0x2222);
 
    /* Events on CB1 disable start_from_value. */
    cb1.state.uses_events = true;
-   hk_zclear_resolve_mode(&f.dev, ok, 2, 1);
+   hk_zclear_resolve_mode(&f.dev, ok, 2, true);
    assert(!pass.zclear.start_from_value);
    cb1.state.uses_events = false;
 
    /* Active sparse bindings disable start_from_value. */
    p_atomic_set(&f.dev.sparse_used, 1);
-   hk_zclear_resolve_mode(&f.dev, ok, 2, 1);
+   hk_zclear_resolve_mode(&f.dev, ok, 2, true);
    assert(!pass.zclear.start_from_value);
+   p_atomic_set(&f.dev.sparse_used, 0);
+
+   /* Large batch (> 16 CBs) duplicate detection via pointer set. */
+   struct hk_cmd_buffer extra[18];
+   struct vk_command_buffer *large[20];
+   large[0] = &cb0.vk;
+   large[1] = &cb1.vk;
+   for (unsigned i = 0; i < 18; ++i) {
+      init_cmd(&extra[i], &f.dev, true);
+      large[2 + i] = &extra[i].vk;
+   }
+   hk_zclear_resolve_mode(&f.dev, large, 20, true);
+   assert(pass.zclear.start_from_value);
+
+   large[19] = &cb1.vk;
+   hk_zclear_resolve_mode(&f.dev, large, 20, true);
+   assert(!pass.zclear.start_from_value);
+
+   /* Chips without AGX_CAP_ZCLEAR_DEPTH_LOAD stay disabled. */
+   f.dev.dev.chip = AGX_CHIP_G17P;
+   assert(!hk_zclear_device_enabled(&f.dev));
+   f.dev.dev.chip = AGX_CHIP_G18G;
+   assert(!hk_zclear_device_enabled(&f.dev));
+   f.dev.dev.chip = AGX_CHIP_G17S;
+   assert(!hk_zclear_device_enabled(&f.dev));
+   f.dev.dev.chip = AGX_CHIP_G17C;
+   assert(hk_zclear_device_enabled(&f.dev));
 }
 
 static void

@@ -780,11 +780,16 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
       }
 
       /* A shader can write the memory through the buffer, whatever its
-       * usage says (struct hk_memory_shader_reach). */
+       * usage says (struct hk_memory_shader_reach). Only tracked on devices
+       * where zclear load elision is enabled. */
       if (mem) {
-         hk_device_memory_note_binding(
-            mem, pBindInfos[i].memoryOffset,
-            pBindInfos[i].memoryOffset + buffer->vk.size, buffer->va != NULL);
+         VK_FROM_HANDLE(hk_device, dev, device);
+         if (hk_zclear_device_enabled(dev)) {
+            hk_device_memory_note_binding(
+               mem, pBindInfos[i].memoryOffset,
+               pBindInfos[i].memoryOffset + buffer->vk.size,
+               buffer->va != NULL);
+         }
       }
 
       if (buffer->va) {
