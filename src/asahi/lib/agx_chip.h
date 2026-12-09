@@ -1248,6 +1248,16 @@ agx_chip_has_cooperative_matrix_robust_buffer_access(enum agx_chip chip)
    return agx_chip_native_agx3(chip);
 }
 
+/* Whether Borealis exposes VK_EXT_primitive_topology_list_restart's
+ * primitiveTopologyPatchListRestart via libagx_unroll_restart_patches before
+ * software tessellation. Qualified on native AGX3 (G15/G16/G17P); AGX2 and
+ * HAL300 chips (M5, G18G) stay off until qualified on their hardware. */
+static inline bool
+agx_chip_has_patch_list_restart(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
 /* Whether hardware ASTC HDR decode is qualified on this chip: AGX2, native
  * AGX3, and M5 (AGX3C/HAL300: G17G/G17S/G17C). Other HAL300 encodings such as
  * AGX3D (G18G) stay off until qualified on their hardware. */
@@ -1255,6 +1265,25 @@ static inline bool
 agx_chip_has_astc_hdr(enum agx_chip chip)
 {
    return !agx_chip_hal300_path(chip) || agx_chip_g17_m5(chip);
+}
+
+/*
+ * Whether Borealis exposes
+ * VkPhysicalDeviceVulkan12Features::vulkanMemoryModelAvailabilityVisibilityChains.
+ * SPIR-V MakeAvailable / MakeVisible semantics lower via
+ * vtn_split_barrier_semantics() to NIR_MEMORY_MAKE_AVAILABLE /
+ * NIR_MEMORY_MAKE_VISIBLE barriers, and AGX3B barrier lowering in
+ * agx_compile.c emits core-wide AGX3_BARRIER_SCOPE_DEVICE_FENCE and
+ * AGX3_BARRIER_SCOPE_TEXTURE_FENCE[_WAIT] fences (plus
+ * AGX3_BARRIER_SCOPE_THREADGROUP_FENCE for shared memory) so availability and
+ * visibility operations compose transitively across invocations and scopes.
+ * Qualified on native AGX3 (G15/G16/G17P); AGX2 and HAL300 chips (M5, G18G)
+ * stay off until qualified on their hardware.
+ */
+static inline bool
+agx_chip_has_vmm_avail_vis_chains(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
 }
 
 /* Number of helper-table slots in the USC code-container lead block.  G15
