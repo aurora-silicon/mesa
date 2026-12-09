@@ -1224,6 +1224,19 @@ agx_chip_has_border_color_swizzle_from_image(enum agx_chip chip)
    return agx_chip_native_agx3(chip);
 }
 
+/* Whether Borealis exposes shaderStorageImageMultisample and multisampled
+ * storageImageSampleCounts. Multisampled storage views read via the native
+ * multisampled texture descriptor and write via a linear 2D buffer PBE paired
+ * with the Gen9 software tile-geometry sideband (atomic_sw + aligned width
+ * and sample layer stride). Qualified on native AGX3 (G15/G16/G17P); AGX2
+ * keeps its existing gate and HAL300 chips (M5, G18G) stay off until
+ * qualified on their hardware. */
+static inline bool
+agx_chip_has_storage_image_multisample(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
 /* Whether Borealis exposes Vulkan 1.0 variableMultisampleRate. Attachmentless
  * render passes bind the rasterization sample count per render control stream
  * and split the control stream in hk_flush_gfx_state() whenever a subsequent
@@ -1232,6 +1245,28 @@ agx_chip_has_border_color_swizzle_from_image(enum agx_chip chip)
  * their boards. */
 static inline bool
 agx_chip_has_variable_multisample_rate(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
+/* Whether Borealis exposes VK_KHR_cooperative_matrix
+ * cooperativeMatrixRobustBufferAccess. Exposed on native AGX3 (G15/G16/G17P),
+ * where agx_nir_lower_cmat() has been hardware-verified with CTS and OOB
+ * probes; AGX2 (M1/M2, including the agx_nir_lower_cmat_sw() partial-subgroup
+ * path) and HAL300 chips (M5, G18G) stay gated off until verified on their
+ * hardware. */
+static inline bool
+agx_chip_has_cooperative_matrix_robust_buffer_access(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
+/* Whether Borealis exposes VK_EXT_primitive_topology_list_restart's
+ * primitiveTopologyPatchListRestart via libagx_unroll_restart_patches before
+ * software tessellation. Qualified on native AGX3 (G15/G16/G17P); AGX2 and
+ * HAL300 chips (M5, G18G) stay off until qualified on their hardware. */
+static inline bool
+agx_chip_has_patch_list_restart(enum agx_chip chip)
 {
    return agx_chip_native_agx3(chip);
 }
@@ -1260,6 +1295,21 @@ agx_chip_has_astc_hdr(enum agx_chip chip)
  */
 static inline bool
 agx_chip_has_vmm_avail_vis_chains(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
+/*
+ * Whether Borealis exposes VK_EXT_shader_atomic_float2 16-bit float atomics
+ * (shaderBufferFloat16Atomics/AtomicAdd/AtomicMinMax and
+ * shaderSharedFloat16Atomics/AtomicAdd/AtomicMinMax). 16-bit atomic exchange,
+ * add, min, and max lower in agx_nir_lower_atomics() to 32-bit aligned
+ * compare-exchange loops, while 16-bit atomic load/store use native 16-bit
+ * accesses. Qualified on native AGX3 (G15/G16/G17P); AGX2 and HAL300 chips
+ * (M5, G18G) stay off until qualified on their hardware.
+ */
+static inline bool
+agx_chip_has_shader_atomic_float16(enum agx_chip chip)
 {
    return agx_chip_native_agx3(chip);
 }

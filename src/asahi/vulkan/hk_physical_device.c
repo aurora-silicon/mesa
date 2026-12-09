@@ -475,8 +475,13 @@ hk_get_device_features(
       .shaderTessellationAndGeometryPointSize = true,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
-      /* TODO: hitting the vertex shader timeout in CTS, but should work */
-      .shaderStorageImageMultisample = false,
+      /* Multisampled storage images use the native multisampled texture for
+       * reads and a linear 2D buffer PBE with Gen9 tile-geometry sideband for
+       * writes on native AGX3 (G15/G16/G17P). AGX2 keeps its existing gate
+       * (vertex shader CTS timeout) and HAL300 chips (M5, G18G) stay off until
+       * qualified on their hardware. */
+      .shaderStorageImageMultisample =
+         agx_chip_has_storage_image_multisample(dev->chip),
       .shaderStorageImageReadWithoutFormat = true,
       .shaderStorageImageWriteWithoutFormat = true,
       .shaderUniformBufferArrayDynamicIndexing = true,
@@ -540,7 +545,9 @@ hk_get_device_features(
       .shaderSharedInt64Atomics = false,
       .shaderFloat16 = true,
       .cooperativeMatrix = supported_extensions->KHR_cooperative_matrix,
-      .cooperativeMatrixRobustBufferAccess = false,
+      .cooperativeMatrixRobustBufferAccess =
+         supported_extensions->KHR_cooperative_matrix &&
+         agx_chip_has_cooperative_matrix_robust_buffer_access(dev->chip),
       .shaderBFloat16Type = supported_extensions->KHR_shader_bfloat16,
       .shaderBFloat16CooperativeMatrix = supported_extensions->KHR_shader_bfloat16,
       .shaderBFloat16DotProduct = supported_extensions->KHR_shader_bfloat16,
@@ -872,7 +879,8 @@ hk_get_device_features(
       .extendedDynamicState3ExtraPrimitiveOverestimationSize = false,
       .extendedDynamicState3DepthClipEnable = true,
       .extendedDynamicState3SampleLocationsEnable = true,
-      .extendedDynamicState3ColorBlendAdvanced = false,
+      .extendedDynamicState3ColorBlendAdvanced =
+         supported_extensions->EXT_blend_operation_advanced,
       .extendedDynamicState3ProvokingVertexMode = true,
       .extendedDynamicState3LineRasterizationMode = true,
       .extendedDynamicState3LineStippleEnable = false,
@@ -954,7 +962,8 @@ hk_get_device_features(
 
       /* VK_EXT_primitive_topology_list_restart */
       .primitiveTopologyListRestart = true,
-      .primitiveTopologyPatchListRestart = false,
+      .primitiveTopologyPatchListRestart =
+         agx_chip_has_patch_list_restart(dev->chip),
 
       /* VK_EXT_primitives_generated_query: counted in the pre-graphics
        * helpers (assembled, tessellated or geometry-shader primitives per
@@ -986,22 +995,43 @@ hk_get_device_features(
       .shaderSharedFloat64AtomicAdd = false,
       .shaderImageFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderImageFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
-      .sparseImageFloat32Atomics = false,
-      .sparseImageFloat32AtomicAdd = false,
+      /* Sparse R32_SFLOAT image atomics are qualified on AGX3/M5
+       * (libagx_image_texel_address_gen9()); AGX2 (libagx_image_texel_address())
+       * stays gated off until verified on M1/M2 hardware. */
+      .sparseImageFloat32Atomics =
+         supported_extensions->EXT_shader_atomic_float && sparse &&
+         agx_chip_native_or_m5(dev->chip),
+      .sparseImageFloat32AtomicAdd =
+         supported_extensions->EXT_shader_atomic_float && sparse &&
+         agx_chip_native_or_m5(dev->chip),
 
       /* VK_EXT_shader_atomic_float2 */
-      .shaderBufferFloat16Atomics = false,
-      .shaderBufferFloat16AtomicAdd = false,
-      .shaderBufferFloat16AtomicMinMax = false,
+      .shaderBufferFloat16Atomics =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
+      .shaderBufferFloat16AtomicAdd =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
+      .shaderBufferFloat16AtomicMinMax =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
       .shaderBufferFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .shaderBufferFloat64AtomicMinMax = false,
-      .shaderSharedFloat16Atomics = false,
-      .shaderSharedFloat16AtomicAdd = false,
-      .shaderSharedFloat16AtomicMinMax = false,
+      .shaderSharedFloat16Atomics =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
+      .shaderSharedFloat16AtomicAdd =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
+      .shaderSharedFloat16AtomicMinMax =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
       .shaderSharedFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .shaderSharedFloat64AtomicMinMax = false,
       .shaderImageFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
-      .sparseImageFloat32AtomicMinMax = false,
+      .sparseImageFloat32AtomicMinMax =
+         supported_extensions->EXT_shader_atomic_float2 && sparse &&
+         agx_chip_native_or_m5(dev->chip),
 
       /* VK_EXT_shader_image_atomic_int64 */
       .shaderImageInt64Atomics = false,
@@ -1241,12 +1271,12 @@ hk_get_device_properties(const struct agx_device *dev,
 
    /* Integer colour attachments and sampled multisample images use the same
     * native tile store/reload and texel-fetch paths as other colour formats.
-    * Storage-image multisampling is an independent capability: keep its
-    * G17P/G18G restriction until that image descriptor path is qualified.
+    * Multisampled storage images use the Gen9 sideband path on native AGX3
+    * (G15/G16/G17P); AGX2 and M5 keep their existing counts and G18G stays
+    * restricted to single-sample until qualified.
     */
    const VkSampleCountFlagBits storage_sample_counts =
-      agx_chip_native_or_g18g(dev->chip) ? VK_SAMPLE_COUNT_1_BIT
-                                         : sample_counts;
+      dev->chip == AGX_CHIP_G18G ? VK_SAMPLE_COUNT_1_BIT : sample_counts;
 
    uint64_t os_page_size = 16384;
    os_get_page_size(&os_page_size);
@@ -1615,7 +1645,9 @@ hk_get_device_properties(const struct agx_device *dev,
       /* agx_nir_lower_fp16_rtz() lowers fp16 RTZ rounding in software. Keep
        * AGX2 and G18G off until qualified on their hardware. */
       .shaderRoundingModeRTZFloat16 = agx_chip_native_or_m5(dev->chip),
-      .shaderRoundingModeRTZFloat32 = false,
+      /* agx_nir_lower_fp32_rtz() lowers fp32 RTZ rounding in software. Keep
+       * AGX2 and G18G off until qualified on their hardware. */
+      .shaderRoundingModeRTZFloat32 = agx_chip_native_or_m5(dev->chip),
       .shaderRoundingModeRTZFloat64 = false,
       .maxUpdateAfterBindDescriptorsInAllPools = UINT32_MAX,
       .shaderUniformBufferArrayNonUniformIndexingNative = true,
