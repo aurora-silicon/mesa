@@ -1609,7 +1609,9 @@ hk_get_device_properties(const struct agx_device *dev,
       .shaderRoundingModeRTEFloat32 = true,
       .shaderRoundingModeRTEFloat64 = false,
       .shaderRoundingModeRTZFloat16 = false,
-      .shaderRoundingModeRTZFloat32 = false,
+      /* agx_nir_lower_fp32_rtz() lowers fp32 RTZ rounding in software. Keep
+       * AGX2 and G18G off until qualified on their hardware. */
+      .shaderRoundingModeRTZFloat32 = agx_chip_native_or_m5(dev->chip),
       .shaderRoundingModeRTZFloat64 = false,
       .maxUpdateAfterBindDescriptorsInAllPools = UINT32_MAX,
       .shaderUniformBufferArrayNonUniformIndexingNative = true,
