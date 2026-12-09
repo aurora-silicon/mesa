@@ -283,6 +283,11 @@ struct hk_sync_footprint {
     * a sparse view mask skips. A footprint that preserves only because it
     * loads its attachment covers whole tiles of every layer it names. */
    bool partial;
+   /* True when [va_start, va_end) covers this attachment plane's complete GPU
+    * VA span (data and metadata) with no sparse/external/swapchain/linear/3D
+    * aliasing outside it, allowing exact overlap checks for attachment-only
+    * barriers. */
+   bool va_exact;
    /* Identity of the written image; compared, never dereferenced. */
    const void *image;
    uint32_t level;
@@ -290,6 +295,8 @@ struct hk_sync_footprint {
    uint32_t layer0, layer1;
    /* Inclusive 32x32 cell bounds. */
    int32_t cx0, cx1, cy0, cy1;
+   /* Complete attachment plane GPU VA span [va_start, va_end) when va_exact. */
+   uint64_t va_start, va_end;
 };
 
 /* A pass footprint and its first and last attachment-producing streams. */
@@ -440,6 +447,15 @@ struct hk_sync_stream {
     * work, queries, markers, or timestamps, so barriers do not wait on it and
     * submission can defer it behind disjoint-slot CDM work. */
    bool heap_reset_only;
+   /* Render stream whose attachment footprints have exact VA coverage and no
+    * non-attachment writes, queries, or events, so a pure
+    * COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT memory barrier only
+    * orders later renders whose attachments overlap. */
+   bool att_exact;
+   /* Watermark deferred from pure color-attachment-only barriers when this
+    * render started, applied retroactively if an in-pass query/timestamp
+    * requires execution ordering. */
+   struct hk_cs *att_barrier_fallback;
    /* A render packet can use several disjoint slots in one VDM stream. */
    uint8_t packed_heap_slots;
 };
@@ -619,11 +635,22 @@ struct hk_sync_state {
     * render stream it shares a tile with. The command buffer keeps the
     * recorded instances (hk_cmd_buffer::sync_pass_records). */
    uint8_t pass_fp_count;
+   bool pass_fp_exact;
    struct hk_cs *pass_tile_wait[HK_SYNC_NUM_SQ];
    /* The latest earlier render that only the fragment half waits for: it
     * shares only whole tiles with the instance, which loads them
     * (hk_sync_queue::load_hazard_frag). */
    struct hk_cs *pass_tile_wait_frag;
+   /* Latest earlier VDM render whose attachment overlaps this pass instance
+    * across a deferred COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT
+    * memory barrier. */
+   struct hk_cs *pass_att_wait;
+   /* Latest intra-CB VDM render covered only by pure
+    * COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT memory barriers,
+    * resolved against exact attachment overlap on later renders and folded
+    * into req[HK_SYNC_GFX_FRAG][VDM] on non-attachment barriers, timestamps,
+    * events, and command buffer end. */
+   struct hk_cs *att_barrier_vdm;
    /* Attachment producers, including a compute replacement of a clear. */
    struct hk_cs *pass_tile_first, *pass_tile_last;
    /* The last attachment producer of a suspended pass instance, which the
@@ -1082,6 +1109,15 @@ void hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
                             uint32_t level_width, uint32_t level_height,
                             VkRect2D area, bool preserve_layers,
                             bool preserve_load);
+void hk_sync_pass_footprint_va(struct hk_cmd_buffer *cmd, const void *image,
+                               uint32_t level, uint32_t layer0, uint32_t layer1,
+                               uint32_t level_width, uint32_t level_height,
+                               VkRect2D area, bool preserve_layers,
+                               bool preserve_load, bool va_exact,
+                               uint64_t va_start, uint64_t va_end);
+void hk_sync_pass_footprint_inexact(struct hk_cmd_buffer *cmd);
+void hk_sync_fold_att_barrier(struct hk_cmd_buffer *cmd);
+void hk_sync_note_pass_query(struct hk_cmd_buffer *cmd);
 void hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd);
 /* The open pass instance's clear of the layers [layer0, layer1) of this
  * attachment level is done as a compute fill, before

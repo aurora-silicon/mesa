@@ -3750,12 +3750,41 @@ hk_note_render_footprint(struct hk_cmd_buffer *cmd,
       return;
 
    const struct vk_image *image = view->vk.image;
+   const struct hk_image *hk_img = container_of(image, struct hk_image, vk);
    const uint32_t level = view->vk.base_mip_level;
    const uint32_t first_layer = view->vk.base_array_layer;
-   hk_sync_pass_footprint(cmd, image, level, first_layer, first_layer + layers,
-                          u_minify(image->extent.width, level),
-                          u_minify(image->extent.height, level), area,
-                          preserve_layers, preserve_load);
+   const VkImageCreateFlags sparse_flags =
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+   bool va_exact = !hk_img->swapchain_memory && !hk_img->ax03 &&
+                   !hk_img->disjoint && !image->external_handle_types &&
+                   image->tiling != VK_IMAGE_TILING_LINEAR &&
+                   image->image_type == VK_IMAGE_TYPE_2D &&
+                   !(image->create_flags & sparse_flags) &&
+                   hk_img->plane_count > 0;
+   uint64_t lo = UINT64_MAX, hi = 0;
+   if (va_exact) {
+      for (unsigned p = 0; p < hk_img->plane_count; ++p) {
+         const struct hk_image_plane *plane = &hk_img->planes[p];
+         if (plane->va || plane->ax03.enabled || !plane->addr ||
+             !plane->layout.size_B ||
+             plane->addr + plane->layout.size_B <= plane->addr) {
+            va_exact = false;
+            break;
+         }
+         lo = MIN2(lo, plane->addr);
+         hi = MAX2(hi, plane->addr + plane->layout.size_B);
+      }
+      if (hi <= lo)
+         va_exact = false;
+   }
+   hk_sync_pass_footprint_va(cmd, image, level, first_layer,
+                             first_layer + layers,
+                             u_minify(image->extent.width, level),
+                             u_minify(image->extent.height, level), area,
+                             preserve_layers, preserve_load, va_exact,
+                             va_exact ? lo : 0, va_exact ? hi : 0);
 }
 
 static void
@@ -6606,6 +6635,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    hk_note_render_footprint(cmd, stencil->iview, render->area, footprint_layers,
                             preserve_layers,
                             stencil->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+   if (depth->resolve_iview || stencil->resolve_iview)
+      hk_sync_pass_footprint_inexact(cmd);
    hk_sync_pass_footprints_done(cmd);
 
    /* Infer for attachmentless. samples is inferred at draw-time. */
