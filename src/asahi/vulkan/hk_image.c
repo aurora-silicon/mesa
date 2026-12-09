@@ -1152,11 +1152,6 @@ hk_GetPhysicalDeviceImageFormatProperties2(
       sampleCounts &= attachmentSampleCounts;
    }
 
-   if ((pImageFormatInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
-       !(pImageFormatInfo->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) &&
-       pdev->vk.properties.storageImageSampleCounts)
-      sampleCounts &= pdev->vk.properties.storageImageSampleCounts;
-
    /* Residency sample counts must agree with the feature bits. The sparse
     * format query delegates to this query too.
     */
@@ -1173,6 +1168,10 @@ hk_GetPhysicalDeviceImageFormatProperties2(
          if (supported->sparseResidency16Samples)
             sparse_samples |= VK_SAMPLE_COUNT_16_BIT;
       }
+      if ((pImageFormatInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+          !(pImageFormatInfo->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) &&
+          pdev->vk.properties.storageImageSampleCounts)
+         sparse_samples &= pdev->vk.properties.storageImageSampleCounts;
       sampleCounts &= sparse_samples;
    }
 
