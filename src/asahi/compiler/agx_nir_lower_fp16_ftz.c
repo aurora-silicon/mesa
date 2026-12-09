@@ -88,8 +88,15 @@ flush_fp16(nir_builder *b, nir_def *x)
 static bool
 already_flushed(struct set *flushed, nir_def *def)
 {
-   return _mesa_set_search(flushed, def) != NULL ||
+   return (flushed && _mesa_set_search(flushed, def) != NULL) ||
           is_const_without_fp16_denorm(def);
+}
+
+static void
+mark_flushed(struct set *flushed, nir_def *def)
+{
+   if (flushed)
+      _mesa_set_add(flushed, def);
 }
 
 static bool
@@ -196,7 +203,7 @@ agx_lower_fp16_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
             already_flushed(flushed, alu->src[0].src.ssa)
                ? src
                : flush_fp16(b, src);
-         _mesa_set_add(flushed, res);
+         mark_flushed(flushed, res);
          nir_def_replace(&alu->def, res);
          return true;
       }
@@ -229,19 +236,19 @@ agx_lower_fp16_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
          return progress;
 
       if (sign_op && already_flushed(flushed, alu->src[0].src.ssa)) {
-         _mesa_set_add(flushed, &alu->def);
+         mark_flushed(flushed, &alu->def);
          return progress;
       }
 
       if (!sign_op &&
           op_output_cannot_be_denorm_with_flushed_inputs(alu->op)) {
-         _mesa_set_add(flushed, &alu->def);
+         mark_flushed(flushed, &alu->def);
          return progress;
       }
 
       b->cursor = nir_after_instr(&alu->instr);
       nir_def *res = flush_fp16(b, &alu->def);
-      _mesa_set_add(flushed, res);
+      mark_flushed(flushed, res);
       nir_def_rewrite_uses_after(&alu->def, res);
       return true;
    }
@@ -254,7 +261,7 @@ agx_lower_fp16_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
           fp16_type(tex->dest_type, tex->def.bit_size)) {
          b->cursor = nir_after_instr(&tex->instr);
          nir_def *res = flush_fp16(b, &tex->def);
-         _mesa_set_add(flushed, res);
+         mark_flushed(flushed, res);
          nir_def_rewrite_uses_after(&tex->def, res);
          return true;
       }
@@ -274,6 +281,7 @@ agx_nir_lower_fp16_ftz(nir_shader *nir)
    bool progress = nir_shader_instructions_pass(
       nir, agx_lower_fp16_ftz_instr,
       nir_metadata_block_index | nir_metadata_dominance, flushed);
-   _mesa_set_destroy(flushed, NULL);
+   if (flushed)
+      _mesa_set_destroy(flushed, NULL);
    return progress;
 }
