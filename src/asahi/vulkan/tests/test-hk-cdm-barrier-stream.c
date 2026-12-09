@@ -620,6 +620,7 @@ test_agx3_war_and_layout_barrier_flushes(void)
       {AGX_CHIP_G16G, 16},
       {AGX_CHIP_G17P, 17},
       {AGX_CHIP_G17S, 17},
+      {AGX_CHIP_G17C, 17},
    };
 
    for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
@@ -1162,6 +1163,14 @@ test_m5_indirect_refit_visibility(void)
 
    hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd),
                           hk_m5_update_barrier_info());
+
+   /* On G17C with AGX_CAP_CDM_PURE_SSBO_WEAK, the pure compute barrier defers
+    * the visibility flush until the indirect refit dispatch calls
+    * hk_agx3_prepare_cdm_dispatch_ex(..., needs_flush=true, ...), which
+    * upgrades the barrier word in place before the indirect grid fetch. */
+   assert(f.cs.pending_ssbo_barrier_end == f.cs.current);
+   assert(f.cs.pending_ssbo_image_flush);
+   hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, false);
 
    uint8_t flush[AGX3_CDM_BARRIER_SIZE];
    assert(hk_cdm_pack_visibility_flush(&f.dev, false, flush));
