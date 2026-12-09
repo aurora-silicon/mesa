@@ -51,6 +51,10 @@ vk_drm_syncobj_init(struct vk_device *device,
 {
    struct vk_drm_syncobj *sobj = to_drm_syncobj(sync);
 
+   sobj->host_seq_src = NULL;
+   sobj->host_seq_value = 0;
+   sobj->host_seq = 0;
+
    uint32_t flags = 0;
    if (!(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) && initial_value)
       flags |= DRM_SYNCOBJ_CREATE_SIGNALED;
@@ -152,6 +156,143 @@ vk_drm_syncobj_signal_many(struct vk_device *device,
    return VK_SUCCESS;
 }
 
+/* After a run out of spin budget, this many waits skip the spin (they still
+ * check the sequence once) so long GPU jobs don't burn a CPU core each.
+ */
+#define VK_DRM_SYNCOBJ_HOST_SEQ_MISS_SKIP 64
+
+/* Upper bound on distinct sequence sources (queues) in one fast wait */
+#define VK_DRM_SYNCOBJ_HOST_SEQ_MAX_SRCS 4
+
+static void
+vk_drm_syncobj_clear_host_seq(struct vk_device *device,
+                              struct vk_drm_syncobj *sobj)
+{
+   simple_mtx_lock(&device->host_seq_mtx);
+   sobj->host_seq_src = NULL;
+   sobj->host_seq_value = 0;
+   sobj->host_seq = 0;
+   simple_mtx_unlock(&device->host_seq_mtx);
+}
+
+/** Records that timeline \p sync reaches \p value once host-visible
+ * sequence \p seq of \p src has passed (see vk_device::host_seq_passed).
+ *
+ * Call it after the submit that signals \p value is queued.  Binary syncs
+ * and non-syncobj syncs are ignored.
+ */
+void
+vk_drm_syncobj_set_host_seq(struct vk_device *device, struct vk_sync *sync,
+                            const void *src, uint32_t seq, uint64_t value)
+{
+   if (!vk_sync_type_is_drm_syncobj(sync->type) ||
+       !(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE))
+      return;
+
+   struct vk_drm_syncobj *sobj = to_drm_syncobj(sync);
+
+   simple_mtx_lock(&device->host_seq_mtx);
+   if (sobj->host_seq_src == NULL || value >= sobj->host_seq_value) {
+      sobj->host_seq_src = src;
+      sobj->host_seq_value = value;
+      sobj->host_seq = seq;
+   }
+   simple_mtx_unlock(&device->host_seq_mtx);
+}
+
+struct host_seq_target {
+   const void *src;
+   uint32_t seq;
+};
+
+static bool
+host_seq_targets_passed(struct vk_device *device,
+                        const struct host_seq_target *targets, uint32_t count)
+{
+   for (uint32_t i = 0; i < count; i++) {
+      if (!device->host_seq_passed(device, targets[i].src, targets[i].seq))
+         return false;
+   }
+   return true;
+}
+
+/* Returns true if the host sequence records prove every wait complete,
+ * spinning for up to vk_device::host_seq_spin_us (bounded by the caller's
+ * deadline).  False means "unknown": the caller does the kernel wait.
+ */
+static bool
+vk_drm_syncobj_host_seq_wait(struct vk_device *device, uint32_t wait_count,
+                             const struct vk_sync_wait *waits,
+                             uint64_t abs_timeout_ns)
+{
+   struct host_seq_target targets[VK_DRM_SYNCOBJ_HOST_SEQ_MAX_SRCS];
+   uint32_t target_count = 0;
+
+   simple_mtx_lock(&device->host_seq_mtx);
+   for (uint32_t i = 0; i < wait_count; i++) {
+      if (!(vk_sync_get_flags(waits[i].sync) & VK_SYNC_IS_TIMELINE))
+         goto unknown;
+
+      /* Waiting for 0 on a timeline is a no-op */
+      if (waits[i].wait_value == 0)
+         continue;
+
+      const struct vk_drm_syncobj *sobj = to_drm_syncobj(waits[i].sync);
+      if (sobj->host_seq_src == NULL ||
+          waits[i].wait_value > sobj->host_seq_value)
+         goto unknown;
+
+      uint32_t t;
+      for (t = 0; t < target_count; t++) {
+         if (targets[t].src == sobj->host_seq_src)
+            break;
+      }
+      if (t == target_count) {
+         if (target_count == ARRAY_SIZE(targets))
+            goto unknown;
+         targets[target_count++] = (struct host_seq_target) {
+            .src = sobj->host_seq_src,
+            .seq = sobj->host_seq,
+         };
+      } else if ((int32_t)(sobj->host_seq - targets[t].seq) > 0) {
+         targets[t].seq = sobj->host_seq;
+      }
+   }
+   simple_mtx_unlock(&device->host_seq_mtx);
+
+   if (host_seq_targets_passed(device, targets, target_count))
+      return true;
+
+   if (device->host_seq_spin_us == 0)
+      return false;
+
+   /* Skip the spin for a while after one ran out of budget */
+   uint32_t skip = p_atomic_read(&device->host_seq_spin_skip);
+   while (skip > 0) {
+      uint32_t prev = p_atomic_cmpxchg(&device->host_seq_spin_skip,
+                                       skip, skip - 1);
+      if (prev == skip)
+         return false;
+      skip = prev;
+   }
+
+   const uint64_t deadline =
+      MIN2(os_time_get_nano() + device->host_seq_spin_us * 1000ull,
+           abs_timeout_ns);
+   while (os_time_get_nano() < deadline) {
+      if (host_seq_targets_passed(device, targets, target_count))
+         return true;
+   }
+
+   p_atomic_set(&device->host_seq_spin_skip,
+                VK_DRM_SYNCOBJ_HOST_SEQ_MISS_SKIP);
+   return false;
+
+unknown:
+   simple_mtx_unlock(&device->host_seq_mtx);
+   return false;
+}
+
 static VkResult
 vk_drm_syncobj_get_value(struct vk_device *device,
                          struct vk_sync *sync,
@@ -163,6 +304,21 @@ vk_drm_syncobj_get_value(struct vk_device *device,
    if (err) {
       return vk_errorf(device, VK_ERROR_UNKNOWN,
                        "DRM_IOCTL_SYNCOBJ_QUERY failed: %m");
+   }
+
+   /* A host wait may already have returned on the host sequence before the
+    * kernel signaled the syncobj; never report less than that wait saw.
+    */
+   if (device->host_seq_passed != NULL) {
+      simple_mtx_lock(&device->host_seq_mtx);
+      const void *src = sobj->host_seq_src;
+      const uint64_t seq_value = sobj->host_seq_value;
+      const uint32_t seq = sobj->host_seq;
+      simple_mtx_unlock(&device->host_seq_mtx);
+
+      if (src != NULL && seq_value > *value &&
+          device->host_seq_passed(device, src, seq))
+         *value = seq_value;
    }
 
    return VK_SUCCESS;
@@ -287,6 +443,11 @@ vk_drm_syncobj_wait_many(struct vk_device *device,
 {
    if (vk_device_is_lost(device))
       return VK_ERROR_DEVICE_LOST;
+
+   if (device->host_seq_passed != NULL &&
+       !(wait_flags & (VK_SYNC_WAIT_PENDING | VK_SYNC_WAIT_ANY)) &&
+       vk_drm_syncobj_host_seq_wait(device, wait_count, waits, abs_timeout_ns))
+      return VK_SUCCESS;
 
    if ((wait_flags & VK_SYNC_WAIT_PENDING) &&
        !(waits[0].sync->type->features & VK_SYNC_FEATURE_TIMELINE)) {
@@ -430,6 +591,7 @@ vk_drm_syncobj_import_opaque_fd(struct vk_device *device,
    assert(!err);
 
    sobj->syncobj = new_handle;
+   vk_drm_syncobj_clear_host_seq(device, sobj);
 
    return VK_SUCCESS;
 }
@@ -462,6 +624,7 @@ vk_drm_syncobj_import_sync_file(struct vk_device *device,
       return vk_errorf(device, VK_ERROR_UNKNOWN,
                        "DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE failed: %m");
    }
+   vk_drm_syncobj_clear_host_seq(device, sobj);
 
    return VK_SUCCESS;
 }
@@ -490,6 +653,10 @@ vk_drm_syncobj_move(struct vk_device *device,
    struct vk_drm_syncobj *dst_sobj = to_drm_syncobj(dst);
    struct vk_drm_syncobj *src_sobj = to_drm_syncobj(src);
    VkResult result;
+
+   /* The payload moves; neither record describes it any more */
+   vk_drm_syncobj_clear_host_seq(device, dst_sobj);
+   vk_drm_syncobj_clear_host_seq(device, src_sobj);
 
    if (!(vk_sync_get_flags(dst) & VK_SYNC_IS_SHARED) &&
        !(vk_sync_get_flags(src) & VK_SYNC_IS_SHARED)) {
