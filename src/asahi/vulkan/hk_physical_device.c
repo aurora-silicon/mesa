@@ -506,7 +506,8 @@ hk_get_device_features(
        * as for 2D arrays (nonstandard, one-slice block shape). */
       .sparseResidencyImage3D =
          agx_chip_has_cap(dev->chip, AGX_CAP_SPARSE_RESIDENCY_3D),
-      .variableMultisampleRate = false,
+      .variableMultisampleRate =
+         agx_chip_has_variable_multisample_rate(dev->chip),
       .inheritedQueries = true,
 
       /* Vulkan 1.1 */
@@ -543,7 +544,7 @@ hk_get_device_features(
          supported_extensions->KHR_cooperative_matrix,
       .shaderBFloat16Type = supported_extensions->KHR_shader_bfloat16,
       .shaderBFloat16CooperativeMatrix = supported_extensions->KHR_shader_bfloat16,
-      .shaderBFloat16DotProduct = false,
+      .shaderBFloat16DotProduct = supported_extensions->KHR_shader_bfloat16,
 
       /* VK_EXT_shader_float8 */
       .shaderFloat8 = supported_extensions->EXT_shader_float8,
