@@ -7,6 +7,8 @@
 
 #include "asahi/lib/agx_abi.h"
 #include "agx_nir.h"
+#include "agx_debug.h"
+#include "agx3_matrix_core.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/hash_table.h"
 #include "util/set.h"
@@ -99,10 +101,54 @@ store_matrix(nir_builder *b, nir_src dst, nir_def *value)
    nir_build_store_deref(b, dst.ssa, value, .write_mask = BITFIELD_MASK(value->num_components));
 }
 
+static bool
+k_relabel_candidate(struct glsl_cmat_description desc)
+{
+   return (desc.use == GLSL_CMAT_USE_A || desc.use == GLSL_CMAT_USE_B) &&
+          desc.rows == 16 && desc.cols == 16 && desc.scope == SCOPE_SUBGROUP &&
+          glsl_base_type_bit_size(desc.element_type) == 16;
+}
+
+/* Whether K is relabelled in the 16x16 16-bit A and B operands
+ * (k_relabel_candidate()) of the shader agx_nir_lower_cmat() is lowering,
+ * which k_relabel_legal() decides, and whether its B operands also take the
+ * transpose_b layout (b_transposed()). Set only while that shader is lowered;
+ * every other pass sees the usual layouts.
+ */
+static _Thread_local struct {
+   bool active;
+   bool b_transposed;
+} cmatk;
+
+static bool
+k_relabelled(struct glsl_cmat_description desc)
+{
+   return cmatk.active && k_relabel_candidate(desc);
+}
+
+/* Whether a K-relabelled B operand is kept in the register layout a 16x16
+ * GEMM with transpose_b reads (layout_16_btk), where K is placed as in A.
+ */
+static bool
+b_transposed(struct glsl_cmat_description desc)
+{
+   return cmatk.b_transposed && k_relabelled(desc) &&
+          desc.use == GLSL_CMAT_USE_B;
+}
+
+struct cmat_layout;
+static const struct cmat_layout *
+matrix_layout(struct glsl_cmat_description desc);
+static nir_def *
+layout_coord(nir_builder *b, const struct cmat_layout *l, nir_def *lane,
+             unsigned element, bool col);
+
 static nir_def *
 matrix_row(nir_builder *b, nir_def *lane,
            struct glsl_cmat_description desc, unsigned element)
 {
+   if (k_relabelled(desc))
+      return layout_coord(b, matrix_layout(desc), lane, element, false);
    if (desc.rows == 16) {
       nir_def *base = nir_ior(b, nir_iand_imm(b, lane, 6),
                               nir_iand_imm(b, nir_ushr_imm(b, lane, 1), 8));
@@ -116,6 +162,8 @@ static nir_def *
 matrix_col(nir_builder *b, nir_def *lane,
            struct glsl_cmat_description desc, unsigned element)
 {
+   if (k_relabelled(desc))
+      return layout_coord(b, matrix_layout(desc), lane, element, true);
    if (desc.cols == 16) {
       if (desc.use == GLSL_CMAT_USE_A) {
          nir_def *base = nir_ior(b,
@@ -159,6 +207,36 @@ static const struct cmat_layout layout_16_a = {
 static const struct cmat_layout layout_16 = {
    3, {COL(0), COL(1), ROW(0)}, {COL(2), ROW(1), ROW(2), COL(3), ROW(3)},
 };
+/*
+ * The B operand of a 16x16 GEMM with transpose_b set holds, in element e of
+ * lane l,
+ *
+ *    k = ((l >> 3) & 1) | ((e & 3) << 1) | ((l & 1) << 3)
+ *    n = ((l >> 1) & 3) | ((l >> 2) & 4) | ((e >> 2) << 3)
+ *
+ * that is {ROW(1), ROW(2), COL(3)}, {ROW(3), COL(0), COL(1), ROW(0), COL(2)}:
+ * K is placed exactly as layout_16_a places it, and N where layout_16_a has
+ * its rows, rotated by one. A lane holds K = k0, k0 + 2, k0 + 4, k0 + 6 of
+ * columns n0 and n0 + 8, so a column-major B is read like a row-major A.
+ * The GEMM reads B the usual way (layout_16) without transpose_b.
+ *
+ * The layouts with K relabelled (k_relabelled()): the GEMM pairs the K of
+ * A's column bits with the K of B's row bits register by register, so
+ * renaming the bits of K the same way in both operands leaves every product
+ * as it was. Bits 1, 2, 0 and 3 of K become bits 0, 1, 2 and 3, which puts a
+ * lane's four K at four consecutive places: a row of a row-major A, a column
+ * of a column-major B with transpose_b (layout_16_btk) and a row of a
+ * row-major B without it (layout_16_bk) are each one four-element load.
+ */
+static const struct cmat_layout layout_16_ak = {
+   3, {COL(0), COL(1), ROW(0)}, {COL(3), ROW(1), ROW(2), COL(2), ROW(3)},
+};
+static const struct cmat_layout layout_16_bk = {
+   3, {COL(0), COL(1), ROW(2)}, {COL(2), ROW(0), ROW(1), COL(3), ROW(3)},
+};
+static const struct cmat_layout layout_16_btk = {
+   3, {ROW(0), ROW(1), COL(3)}, {ROW(3), COL(0), COL(1), ROW(2), COL(2)},
+};
 static const struct cmat_layout layout_8 = {
    1, {COL(0)}, {COL(1), ROW(0), ROW(1), COL(2), ROW(2)},
 };
@@ -169,6 +247,11 @@ matrix_layout(struct glsl_cmat_description desc)
    assert((desc.rows == 8 || desc.rows == 16) && desc.cols == desc.rows);
    if (desc.rows == 8)
       return &layout_8;
+   if (k_relabelled(desc)) {
+      if (desc.use == GLSL_CMAT_USE_A)
+         return &layout_16_ak;
+      return b_transposed(desc) ? &layout_16_btk : &layout_16_bk;
+   }
    return desc.use == GLSL_CMAT_USE_A ? &layout_16_a : &layout_16;
 }
 
@@ -327,7 +410,7 @@ permute_matrix(nir_builder *b, nir_def *value, struct cmat_layout from,
  */
 static nir_deref_instr *
 matrix_memory_at(nir_builder *b, nir_intrinsic_instr *intr, unsigned element,
-                 unsigned skip)
+                 unsigned skip, bool robust_ssbo)
 {
    const bool store = intr->intrinsic == nir_intrinsic_cmat_store;
    struct glsl_cmat_description desc = matrix_desc(intr->src[store ? 1 : 0]);
@@ -338,16 +421,58 @@ matrix_memory_at(nir_builder *b, nir_intrinsic_instr *intr, unsigned element,
    if (nir_intrinsic_matrix_layout(intr) == GLSL_MATRIX_LAYOUT_COLUMN_MAJOR) {
       nir_def *tmp = row; row = col; col = tmp;
    }
-   unsigned bits = ptr->def.bit_size;
+   const unsigned bits = ptr->def.bit_size;
+   const unsigned ptr_elem_bytes =
+      glsl_get_vector_elements(ptr->type) * glsl_get_bit_size(ptr->type) / 8;
+   const unsigned elem_bytes = glsl_base_type_bit_size(desc.element_type) / 8;
+
+   /* Storage-buffer bounded addresses carry a 32-bit byte offset; plain 32-bit
+    * row * stride * ptr_elem_bytes + col * elem_bytes + base arithmetic can
+    * wrap back into bounds for large strides or offsets. Compute the byte
+    * offset in 64 bits and saturate overflows to UINT32_MAX - (elem_bytes - 1),
+    * which always fails both load and store bounds checks. */
+   if (robust_ssbo && bits == 32 && nir_deref_mode_is(ptr, nir_var_mem_ssbo)) {
+      nir_def *base32 = nir_deref_buffer_offset(b, 32, &ptr->def);
+      nir_def *base64 = nir_u2u64(b, base32);
+      nir_def *stride_src = intr->src[2].ssa;
+      nir_def *stride64 = nir_u2u64(b, stride_src);
+      nir_def *stride_ok =
+         stride_src->bit_size > 32
+            ? nir_ior(b, nir_ieq_imm(b, row, 0),
+                      nir_ule_imm(b, stride64, UINT32_MAX))
+            : nir_imm_true(b);
+      nir_def *row_bytes =
+         nir_imul_imm(b, nir_imul(b, nir_u2u64(b, row), stride64),
+                      ptr_elem_bytes);
+      nir_def *col_bytes =
+         nir_imul_imm(b, nir_u2u64(b, nir_iadd_imm(b, col, skip)), elem_bytes);
+      nir_def *delta64 = nir_iadd(b, row_bytes, col_bytes);
+      nir_def *total64 = nir_iadd(b, base64, delta64);
+      const uint32_t oob_off = UINT32_MAX - (elem_bytes - 1);
+      nir_def *in_u32 =
+         nir_iand(b, stride_ok, nir_ule_imm(b, total64, oob_off));
+      /* base32 <= oob_off holds for any valid storage-buffer binding offset,
+       * so oob_off - base32 does not underflow and lands at exactly oob_off
+       * after nir_lower_explicit_io adds base32 back. */
+      nir_def *delta32 =
+         nir_bcsel(b, in_u32, nir_u2u32(b, delta64),
+                   nir_isub(b, nir_imm_int(b, oob_off), base32));
+      ptr = nir_build_deref_cast(b, &ptr->def, ptr->modes, glsl_uint8_t_type(),
+                                 1);
+      ptr = nir_build_deref_ptr_as_array(b, ptr, delta32);
+      return nir_build_deref_cast_with_alignment(
+         b, &ptr->def, ptr->modes, glsl_scalar_type(desc.element_type), 0,
+         elem_bytes, 0);
+   }
+
    nir_def *stride = nir_u2uN(b, intr->src[2].ssa, bits);
    nir_def *row_offset = nir_imul(b, nir_u2uN(b, row, bits), stride);
    ptr = nir_build_deref_cast(b, &ptr->def, ptr->modes, ptr->type,
-                              glsl_get_vector_elements(ptr->type) *
-                              glsl_get_bit_size(ptr->type) / 8);
+                              ptr_elem_bytes);
    ptr = nir_build_deref_ptr_as_array(b, ptr, row_offset);
    ptr = nir_build_deref_cast(b, &ptr->def, ptr->modes,
                               glsl_scalar_type(desc.element_type),
-                              glsl_base_type_bit_size(desc.element_type) / 8);
+                              elem_bytes);
    return nir_build_deref_ptr_as_array(
       b, ptr, nir_u2uN(b, nir_iadd_imm(b, col, skip), bits));
 }
@@ -385,30 +510,170 @@ matrix_rows_aligned(nir_shader *nir, nir_intrinsic_instr *intr, unsigned bytes)
 }
 
 static nir_deref_instr *
-matrix_memory(nir_builder *b, nir_intrinsic_instr *intr, unsigned element)
+matrix_memory(nir_builder *b, nir_intrinsic_instr *intr, unsigned element,
+              bool robust_ssbo)
 {
-   return matrix_memory_at(b, intr, element, 0);
+   return matrix_memory_at(b, intr, element, 0, robust_ssbo);
 }
 
 static nir_def *
 convert_matrix_value(nir_builder *b, nir_def *value,
-                     enum glsl_base_type src, enum glsl_base_type dst)
+                     enum glsl_base_type src, enum glsl_base_type dst,
+                     bool sat)
 {
    if (src == dst)
       return value;
    if (src == GLSL_TYPE_BFLOAT16) {
       value = nir_bf2f(b, value);
       src = GLSL_TYPE_FLOAT;
+   } else if (src == GLSL_TYPE_FLOAT_E4M3FN) {
+      value = nir_e4m3fn2f(b, value);
+      src = GLSL_TYPE_FLOAT;
+   } else if (src == GLSL_TYPE_FLOAT_E5M2) {
+      value = nir_e5m22f(b, value);
+      src = GLSL_TYPE_FLOAT;
    }
+   if (src == dst)
+      return value;
    if (dst == GLSL_TYPE_BFLOAT16) {
       if (src != GLSL_TYPE_FLOAT)
-         value = convert_matrix_value(b, value, src, GLSL_TYPE_FLOAT);
+         value = convert_matrix_value(b, value, src, GLSL_TYPE_FLOAT, false);
       return nir_f2bf(b, value);
+   }
+   if (dst == GLSL_TYPE_FLOAT_E4M3FN) {
+      if (src != GLSL_TYPE_FLOAT)
+         value = convert_matrix_value(b, value, src, GLSL_TYPE_FLOAT, false);
+      return sat ? nir_f2e4m3fn_sat(b, value) : nir_f2e4m3fn(b, value);
+   }
+   if (dst == GLSL_TYPE_FLOAT_E5M2) {
+      if (src != GLSL_TYPE_FLOAT)
+         value = convert_matrix_value(b, value, src, GLSL_TYPE_FLOAT, false);
+      return sat ? nir_f2e5m2_sat(b, value) : nir_f2e5m2(b, value);
    }
    nir_op op = nir_type_conversion_op(nir_get_nir_type_for_glsl_base_type(src),
                                       nir_get_nir_type_for_glsl_base_type(dst),
                                       nir_rounding_mode_undef);
    return nir_build_alu1(b, op, value);
+}
+
+/* The run of a lane's elements along memory of a K-relabelled layout: the
+ * element bit that holds bit 0 of the coordinate memory runs along, and the
+ * next one if it holds bit 1, as `width` elements `step` apart.
+ */
+static void
+layout_run(const struct cmat_layout *l, bool row_major, unsigned *width,
+           unsigned *step)
+{
+   const unsigned inner = row_major ? COL(0) : ROW(0);
+   *width = 1;
+   *step = 1;
+   int i = find_element_bit(l, inner);
+   if (i < 0)
+      return;
+   *width = 2;
+   *step = 1 << i;
+   if (i == 0 && l->element[1] == inner + 1)
+      *width = 4;
+}
+
+static bool
+type_has_k_candidate(const struct glsl_type *type)
+{
+   type = glsl_without_array(type);
+   if (glsl_type_is_struct(type)) {
+      for (unsigned i = 0; i < glsl_get_length(type); ++i) {
+         if (type_has_k_candidate(glsl_get_struct_field(type, i)))
+            return true;
+      }
+      return false;
+   }
+   return glsl_type_is_cmat(type) &&
+          k_relabel_candidate(*glsl_get_cmat_description(type));
+}
+
+static bool
+src_has_k_candidate(nir_src *src, void *data)
+{
+   if (nir_src_is_deref(*src) &&
+       type_has_k_candidate(nir_src_as_deref(*src)->type)) {
+      *(bool *)data = true;
+      return false;
+   }
+   return true;
+}
+
+/*
+ * Whether K may be relabelled in the 16x16 16-bit A and B operands of a
+ * shader (k_relabelled()), and whether its B operands are then better in the
+ * transpose_b layout (*b_bt).
+ *
+ * A relabelling of K is a renaming of the bits of K in the layouts, so every
+ * access that goes through matrix_layout() still finds each element where it
+ * is. What the layouts cannot carry is the pairing of A's columns with B's
+ * rows inside the GEMM: that holds only where every product's A and B are
+ * relabelled alike, so the shader takes the relabelling for all of its
+ * candidates or for none. Beyond that it is taken only where a candidate is
+ * reached by nothing but coopMatLoad, products, construction, copies and
+ * elementwise operations, none of which tells K order: no store, element
+ * access, conversion, transpose, bitcast, reduction, tensor access or call,
+ * and every product has both operands candidates or neither.
+ *
+ * B takes the transpose_b layout, where a column is four consecutive K like
+ * a row of A, where all of its loads are column-major; otherwise the usual
+ * layout, where a row is four consecutive N.
+ */
+static bool
+k_relabel_legal(nir_shader *nir, bool *b_bt)
+{
+   bool any = false, b_col = false, b_row = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            bool touches = false;
+            if (instr->type == nir_instr_type_deref)
+               continue;
+            nir_foreach_src(instr, src_has_k_candidate, &touches);
+            if (!touches)
+               continue;
+            any = true;
+            if (instr->type != nir_instr_type_intrinsic)
+               return false;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_cmat_load: {
+               struct glsl_cmat_description d = matrix_desc(intr->src[0]);
+               if (d.use == GLSL_CMAT_USE_B) {
+                  if (nir_intrinsic_matrix_layout(intr) ==
+                      GLSL_MATRIX_LAYOUT_COLUMN_MAJOR)
+                     b_col = true;
+                  else
+                     b_row = true;
+               }
+               break;
+            }
+            case nir_intrinsic_cmat_muladd:
+               if (k_relabel_candidate(matrix_desc(intr->src[1])) !=
+                   k_relabel_candidate(matrix_desc(intr->src[2])))
+                  return false;
+               break;
+            case nir_intrinsic_cmat_construct:
+            case nir_intrinsic_cmat_copy:
+            case nir_intrinsic_cmat_length:
+            case nir_intrinsic_cmat_unary_op:
+            case nir_intrinsic_cmat_binary_op:
+            case nir_intrinsic_cmat_scalar_op:
+            case nir_intrinsic_load_deref:
+            case nir_intrinsic_store_deref:
+            case nir_intrinsic_copy_deref:
+               break;
+            default:
+               return false;
+            }
+         }
+      }
+   }
+   *b_bt = b_col && !b_row;
+   return any;
 }
 
 static nir_def *
@@ -423,7 +688,8 @@ pack_8x8_to_2x32(nir_builder *b, nir_def *v)
 
 static bool
 lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
-                   bool native_f16_accum8, bool widen_bf16_inputs)
+                   bool native_f16_accum8, bool widen_bf16_inputs,
+                   bool robust_ssbo)
 {
    if (instr->type == nir_instr_type_deref) {
       nir_deref_instr *deref = nir_instr_as_deref(instr);
@@ -445,13 +711,41 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
    case nir_intrinsic_cmat_store: {
       bool store = intr->intrinsic == nir_intrinsic_cmat_store;
       struct glsl_cmat_description desc = matrix_desc(intr->src[store ? 1 : 0]);
+      nir_deref_instr *mem_ptr = nir_src_as_deref(intr->src[store ? 0 : 1]);
+      const bool ssbo_robust =
+         robust_ssbo && nir_deref_mode_is(mem_ptr, nir_var_mem_ssbo);
       nir_def *data = store ? load_matrix(b, intr->src[1]) : NULL;
       nir_def *values[8];
       unsigned count = desc.rows * desc.cols / 32;
       bool row_major = nir_intrinsic_matrix_layout(intr) == GLSL_MATRIX_LAYOUT_ROW_MAJOR;
+      /* A lane's elements of a row of a row-major 16x16 A operand are every
+       * other one of seven consecutive columns (the loads below), unless K
+       * is relabelled.
+       */
+      const bool alternate = desc.rows == 16 && row_major &&
+                             desc.use == GLSL_CMAT_USE_A && !k_relabelled(desc);
       unsigned width = desc.rows == 8 ? (row_major ? 2 : 1)
          : (!row_major ? 2 : desc.use == GLSL_CMAT_USE_A ? 1 : 4);
       unsigned component_step = desc.rows == 16 && !row_major ? 4 : 1;
+      /* A K-relabelled layout (k_relabelled()) loads its runs along memory
+       * as they are: four consecutive elements of each of two rows of a
+       * row-major A, of each of two columns of a column-major B with
+       * transpose_b, and of each of two rows of a row-major B in the usual
+       * layout. The runs start a multiple of their length into a row
+       * (column), and coopMatLoad's pointer and stride are aligned to 16
+       * bytes, so each run is aligned to its size, as the loop below already
+       * takes for a row-major B in the usual layout.
+       */
+      if (k_relabelled(desc))
+         layout_run(matrix_layout(desc), row_major, &width, &component_step);
+      /* With robust storage buffer access, keep every SSBO load/store scalar
+       * in the matrix element type so nir_lower_explicit_io bounds-checks each
+       * element individually and never widens a 16-bit pair to a 32-bit word
+       * check across an odd 2-byte buffer end. */
+      if (ssbo_robust) {
+         width = 1;
+         component_step = 1;
+      }
       unsigned component_mask = (width - 1) * component_step;
       /* Where rows start 4-byte aligned, the seven columns a lane reads of a
        * row (below) are among the eight elements of four 32-bit words that
@@ -462,13 +756,12 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
        * the order of the operand registers: half the loads of the 16-bit
        * loads below.
        */
-      if (!store && desc.rows == 16 && row_major &&
-          desc.use == GLSL_CMAT_USE_A &&
+      if (!store && alternate && !ssbo_robust &&
           glsl_base_type_bit_size(desc.element_type) == 16 &&
           matrix_rows_aligned(b->shader, intr, 4)) {
          nir_def *lane = nir_load_subgroup_invocation(b);
          for (unsigned i = 0; i < count; i += 4) {
-            nir_deref_instr *first = matrix_memory(b, intr, i);
+            nir_deref_instr *first = matrix_memory(b, intr, i, false);
             nir_def *col = matrix_col(b, lane, desc, i);
             /* Index the row in words, so the byte offset is a multiple of
              * the word size term by term: the shared offset then divides
@@ -503,12 +796,11 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
        * Neither reads outside the lane's seven columns. A store cannot
        * overlap its neighbours' columns and stays scalar.
        */
-      if (!store && desc.rows == 16 && row_major &&
-          desc.use == GLSL_CMAT_USE_A) {
+      if (!store && alternate && !ssbo_robust) {
          unsigned bytes = glsl_base_type_bit_size(desc.element_type) / 8;
          for (unsigned i = 0; i < count; i += 4) {
             for (unsigned half = 0; half < 2; ++half) {
-               nir_deref_instr *ptr = matrix_memory_at(b, intr, i, half * 3);
+               nir_deref_instr *ptr = matrix_memory_at(b, intr, i, half * 3, false);
                ptr = nir_build_deref_cast_with_alignment(
                   b, &ptr->def, ptr->modes,
                   glsl_vector_type(desc.element_type, 4), 0, bytes, 0);
@@ -524,7 +816,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       for (unsigned i = 0; i < count; ++i) {
          if (i & component_mask)
             continue;
-         nir_deref_instr *ptr = matrix_memory(b, intr, i);
+         nir_deref_instr *ptr = matrix_memory(b, intr, i, ssbo_robust);
          if (width > 1) {
             unsigned align = width * glsl_base_type_bit_size(desc.element_type) / 8;
             ptr = nir_build_deref_cast_with_alignment(b, &ptr->def, ptr->modes,
@@ -579,6 +871,22 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
          break;
       }
       assert(!nir_intrinsic_saturate(intr));
+      nir_def *a = load_matrix(b, intr->src[1]);
+      nir_def *bb = load_matrix(b, intr->src[2]);
+      /* Every E4M3FN and E5M2 value is exactly representable in FP16, so widen
+       * FP8 operands to FP16 and execute on the native FP16 matrix hardware. */
+      if (input == GLSL_TYPE_FLOAT_E4M3FN || input == GLSL_TYPE_FLOAT_E5M2) {
+         b->fp_math_ctrl = nir_fp_exact;
+         a = convert_matrix_value(b, a, input, GLSL_TYPE_FLOAT16, false);
+         b->fp_math_ctrl = nir_fp_fast_math;
+         input = GLSL_TYPE_FLOAT16;
+      }
+      if (input_b == GLSL_TYPE_FLOAT_E4M3FN || input_b == GLSL_TYPE_FLOAT_E5M2) {
+         b->fp_math_ctrl = nir_fp_exact;
+         bb = convert_matrix_value(b, bb, input_b, GLSL_TYPE_FLOAT16, false);
+         b->fp_math_ctrl = nir_fp_fast_math;
+         input_b = GLSL_TYPE_FLOAT16;
+      }
       /* 8x8 matmad has a single input-type field, so mixed A/B types
        * cannot be encoded. f16 and bf16 both widen to f32 exactly;
        * promote both operands to f32 and use that form. 16x16 gemm
@@ -593,18 +901,17 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
                 ((input == GLSL_TYPE_FLOAT16 && input_b == GLSL_TYPE_BFLOAT16) ||
                  (input == GLSL_TYPE_BFLOAT16 && input_b == GLSL_TYPE_FLOAT16)))) &&
              (accum == GLSL_TYPE_FLOAT || accum == GLSL_TYPE_FLOAT16 ||
-              accum == GLSL_TYPE_BFLOAT16) && result == accum);
-      nir_def *a = load_matrix(b, intr->src[1]);
-      nir_def *bb = load_matrix(b, intr->src[2]);
+              accum == GLSL_TYPE_BFLOAT16 || accum == GLSL_TYPE_FLOAT_E4M3FN ||
+              accum == GLSL_TYPE_FLOAT_E5M2) && result == accum);
       const bool widen_bf16 =
          widen_bf16_inputs && rows == 8 &&
          (input == GLSL_TYPE_BFLOAT16 || input_b == GLSL_TYPE_BFLOAT16);
       if (mixed_8x8 || widen_bf16) {
-         a = convert_matrix_value(b, a, input, GLSL_TYPE_FLOAT);
-         bb = convert_matrix_value(b, bb, input_b, GLSL_TYPE_FLOAT);
+         a = convert_matrix_value(b, a, input, GLSL_TYPE_FLOAT, false);
+         bb = convert_matrix_value(b, bb, input_b, GLSL_TYPE_FLOAT, false);
          input = input_b = GLSL_TYPE_FLOAT;
       }
-      /* f32matmad8x8 and the 16x16 GEMM accumulate in f32: a 16-bit
+      /* f32matmad8x8 and the 16x16 GEMM accumulate in f32: a narrower
        * accumulator is widened into them and the result rounded back once
        * per product. The rounding is the accumulator's type, so keep it
        * exact: fast-math folding of f2f32(f2f16(x)) to x would carry f32
@@ -618,14 +925,16 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
                           accum == GLSL_TYPE_FLOAT16;
       nir_def *c = load_matrix(b, intr->src[3]);
       if (!native)
-         c = convert_matrix_value(b, c, accum, GLSL_TYPE_FLOAT);
+         c = convert_matrix_value(b, c, accum, GLSL_TYPE_FLOAT, false);
       nir_def *value = nir_cmat_muladd_agx(b, a, bb, c, .src_type =
          input == GLSL_TYPE_BFLOAT16 ? nir_type_uint16 :
          input == GLSL_TYPE_FLOAT ? nir_type_float32 : nir_type_float16,
          .src_type2 = input_b == GLSL_TYPE_BFLOAT16 ? nir_type_uint16 :
-         input_b == GLSL_TYPE_FLOAT ? nir_type_float32 : nir_type_float16);
+         input_b == GLSL_TYPE_FLOAT ? nir_type_float32 : nir_type_float16,
+         .saturate = b_transposed(matrix_desc(intr->src[2]))
+                        ? AGX3_CMAT_MULADD_TRANSPOSE_B : 0);
       if (!native)
-         value = convert_matrix_value(b, value, GLSL_TYPE_FLOAT, result);
+         value = convert_matrix_value(b, value, GLSL_TYPE_FLOAT, result, false);
       store_matrix(b, intr->src[0], value);
       b->fp_math_ctrl = nir_fp_fast_math;
       break;
@@ -636,21 +945,24 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
       nir_op op = nir_intrinsic_alu_op(intr);
       enum glsl_base_type type = matrix_desc(intr->src[1]).element_type;
+      const bool widen_f32 = type == GLSL_TYPE_BFLOAT16 ||
+                             type == GLSL_TYPE_FLOAT_E4M3FN ||
+                             type == GLSL_TYPE_FLOAT_E5M2;
       nir_def *a = load_matrix(b, intr->src[1]);
-      if (type == GLSL_TYPE_BFLOAT16)
-         a = nir_bf2f(b, a);
+      if (widen_f32)
+         a = convert_matrix_value(b, a, type, GLSL_TYPE_FLOAT, false);
       nir_def *value;
       if (intr->intrinsic == nir_intrinsic_cmat_unary_op) {
          value = nir_build_alu1(b, op, a);
       } else {
          nir_def *bb = intr->intrinsic == nir_intrinsic_cmat_scalar_op
             ? intr->src[2].ssa : load_matrix(b, intr->src[2]);
-         if (type == GLSL_TYPE_BFLOAT16)
-            bb = nir_bf2f(b, bb);
+         if (widen_f32)
+            bb = convert_matrix_value(b, bb, type, GLSL_TYPE_FLOAT, false);
          value = nir_build_alu2(b, op, a, bb);
       }
-      if (type == GLSL_TYPE_BFLOAT16)
-         value = nir_f2bf(b, value);
+      if (widen_f32)
+         value = convert_matrix_value(b, value, GLSL_TYPE_FLOAT, type, false);
       store_matrix(b, intr->src[0], value);
       b->fp_math_ctrl = nir_fp_fast_math;
       break;
@@ -673,6 +985,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       bool convert_first = glsl_base_type_bit_size(dst.element_type) <
                            glsl_base_type_bit_size(src.element_type);
       const nir_cmat_signed signed_mask = nir_intrinsic_cmat_signed_mask(intr);
+      const bool sat = nir_intrinsic_saturate(intr);
       enum glsl_base_type src_type = glsl_apply_signedness_to_base_type(
          src.element_type, signed_mask & NIR_CMAT_A_SIGNED);
       enum glsl_base_type dst_type = glsl_apply_signedness_to_base_type(
@@ -680,11 +993,11 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
       nir_def *value = load_matrix(b, intr->src[1]);
       if (convert_first)
-         value = convert_matrix_value(b, value, src_type, dst_type);
+         value = convert_matrix_value(b, value, src_type, dst_type, sat);
       if (move)
          value = permute_matrix(b, value, from, to);
       if (!convert_first)
-         value = convert_matrix_value(b, value, src_type, dst_type);
+         value = convert_matrix_value(b, value, src_type, dst_type, sat);
       store_matrix(b, intr->src[0], value);
       b->fp_math_ctrl = nir_fp_fast_math;
       break;
@@ -711,10 +1024,14 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
 
 bool
 agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
-                   bool widen_bf16_inputs)
+                   bool widen_bf16_inputs, bool robust_ssbo)
 {
    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.cs.has_cooperative_matrix)
       return false;
+   bool b_bt = false;
+   cmatk.active = !(agx_get_compiler_debug() & AGX_DBG_NOCMATK) &&
+                  k_relabel_legal(nir, &b_bt);
+   cmatk.b_transposed = cmatk.active && b_bt;
    struct hash_table *types = _mesa_pointer_hash_table_create(NULL);
    nir_foreach_variable_with_modes(var, nir, nir_var_shader_temp)
       var->type = remap_matrix_type(types, var->type);
@@ -725,10 +1042,12 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
       nir_foreach_block_reverse_safe(block, impl) {
          nir_foreach_instr_reverse_safe(instr, block)
             lower_matrix_instr(&b, instr, types, native_f16_accum8,
-                               widen_bf16_inputs);
+                               widen_bf16_inputs, robust_ssbo);
       }
       nir_progress(true, impl, nir_metadata_control_flow);
    }
+   cmatk.active = false;
+   cmatk.b_transposed = false;
    _mesa_hash_table_destroy(types, NULL);
    return true;
 }

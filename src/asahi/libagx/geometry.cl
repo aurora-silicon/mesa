@@ -49,10 +49,14 @@ increment_ia_restart(global uint32_t *ia_vertices,
          partial++;
    }
 
-   /* Accumulate the partials across the workgroup */
+   /* Reduce within each subgroup first, then accumulate across subgroups
+    * with a single atomic per subgroup instead of one per thread. */
+   uint sg_partial = sub_group_scan_exclusive_add(partial) + partial;
+   sg_partial = sub_group_broadcast(sg_partial, get_sub_group_size() - 1u);
    *scratch = 0;
    barrier(CLK_LOCAL_MEM_FENCE);
-   atomic_add(scratch, partial);
+   if (get_sub_group_local_id() == 0)
+      atomic_add(scratch, sg_partial);
    barrier(CLK_LOCAL_MEM_FENCE);
 
    /* Elect a single thread from the workgroup to increment the counters */
@@ -149,6 +153,97 @@ libagx_unroll_restart(global struct poly_heap *heap, uint64_t index_buffer,
                        flatshade_first, mode, scratch);
 }
 
+/* Unroll primitive restart for MESA_PRIM_PATCHES: each contiguous non-restart
+ * run emits floor(subcount / verts_per_patch) complete patches and discards
+ * any trailing incomplete control points before a restart or end of draw. */
+KERNEL(1024)
+libagx_unroll_restart_patches(global struct poly_heap *heap,
+                              uint64_t index_buffer, constant uint *in_draw,
+                              global uint32_t *out_draw, uint32_t restart_index,
+                              uint32_t index_buffer_size_el,
+                              uint32_t index_size_log2,
+                              uint32_t verts_per_patch)
+{
+   uint tid = cl_local_id.x;
+   uint count = in_draw[0];
+   uint index_size_B = 1u << index_size_log2;
+
+   POLY_DECL_UNROLL_RESTART_SCRATCH(scratch, 1024);
+
+   uintptr_t out_ptr = 0;
+   if (tid == 0) {
+      uint max_patches = verts_per_patch ? (count / verts_per_patch) : 0;
+      uint64_t max_verts = (uint64_t)max_patches * verts_per_patch;
+      uint old_heap_bottom_B = 0;
+      if (poly_heap_try_alloc_offs(heap, max_verts * index_size_B,
+                                   &old_heap_bottom_B)) {
+         out_draw[1] = in_draw[1];                       /* instance count */
+         out_draw[2] = old_heap_bottom_B / index_size_B; /* index offset */
+         out_draw[3] = in_draw[3];                       /* index bias */
+         out_draw[4] = in_draw[4];                       /* base instance */
+         out_ptr = (uintptr_t)((global uchar *)heap->base + old_heap_bottom_B);
+      } else {
+         out_draw[0] = 0;
+         out_draw[1] = 0;
+         out_draw[2] = 0;
+         out_draw[3] = 0;
+         out_draw[4] = 0;
+      }
+      if (get_num_sub_groups() > 1)
+         *(uintptr_t *)scratch = out_ptr;
+   }
+
+   if (get_num_sub_groups() > 1) {
+      barrier(CLK_LOCAL_MEM_FENCE);
+      out_ptr = *(uintptr_t *)scratch;
+   } else {
+      out_ptr = sub_group_broadcast(out_ptr, 0);
+   }
+
+   if (out_ptr == 0)
+      return;
+
+   uintptr_t in_ptr = (uintptr_t)(poly_index_buffer(
+      index_buffer, index_buffer_size_el, in_draw[2], index_size_B));
+   uint in_range_el =
+      poly_index_buffer_range_el(index_buffer_size_el, in_draw[2]);
+
+   uint out_verts = 0;
+   uint needle = 0;
+   while (needle < count) {
+      uint next_restart = needle;
+      for (;;) {
+         uint idx = next_restart + tid;
+         bool restart =
+            idx >= count || poly_load_index(in_ptr, in_range_el, idx,
+                                            index_size_B) == restart_index;
+
+         uint next_offs = poly_work_group_first_true(restart, scratch);
+
+         next_restart += next_offs;
+         if (next_offs < cl_local_size.x)
+            break;
+      }
+
+      uint subcount = next_restart - needle;
+      uint subverts =
+         verts_per_patch ? ((subcount / verts_per_patch) * verts_per_patch) : 0;
+      for (uint i = tid; i < subverts; i += cl_local_size.x) {
+         uint idx = poly_load_index(in_ptr, in_range_el, needle + i,
+                                    index_size_B);
+         poly_store_index(out_ptr, index_size_B, out_verts + i, idx);
+      }
+
+      out_verts += subverts;
+      if (next_restart >= count)
+         break;
+      needle = next_restart + 1;
+   }
+
+   if (tid == 0)
+      out_draw[0] = out_verts;
+}
+
 KERNEL(1)
 libagx_gs_setup_indirect(
    uint64_t index_buffer, constant uint *draw,
@@ -180,33 +275,39 @@ libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
                        uint increment_stats__2)
 {
    local uint scratch[32];
-   poly_prefix_sum(scratch, p->counts, p->nr_patches, 1 /* words */,
-                   0 /* word */, 1024);
+   /* Each workgroup sums at most 1024 patches of bounded tessellation
+    * output. Across groups the index count can exceed 32 bits. */
+   uint64_t total = poly_prefix_sum(scratch, p->counts, p->nr_patches,
+                                    1 /* words */, 0 /* word */, 1024);
 
    /* After prefix summing, we know the total # of indices, so allocate the
     * index buffer now. Elect a thread for the allocation.
     */
-   barrier(CLK_LOCAL_MEM_FENCE);
    if (cl_local_id.x != 0)
       return;
 
-   /* The last element of an inclusive prefix sum is the total sum */
-   uint total = p->nr_patches > 0 ? p->counts[p->nr_patches - 1] : 0;
-
    /* Allocate 4-byte indices */
    uint32_t elsize_B = sizeof(uint32_t);
-   uint32_t size_B = total * elsize_B;
-   uint alloc_B = poly_heap_alloc_offs(p->heap, size_B);
+   uint64_t size_B = total * elsize_B;
+   uint alloc_B = 0;
+   bool allocated = poly_heap_try_alloc_offs(p->heap, size_B, &alloc_B);
+   if (!allocated) {
+      total = 0;
+      p->nr_patches = 0;
+   }
    p->index_buffer = (global uint32_t *)(((uintptr_t)p->heap->base) + alloc_B);
 
    /* ...and now we can generate the API indexed draw */
    global uint32_t *desc = p->out_draws;
 
-   desc[0] = total;              /* count */
+   desc[0] = (uint)total;        /* count fits the allocated index buffer */
    desc[1] = 1;                  /* instance_count */
    desc[2] = alloc_B / elsize_B; /* start */
    desc[3] = 0;                  /* index_bias */
    desc[4] = 0;                  /* start_instance */
+
+   if (!allocated)
+      abort();
 
    /* If necessary, increment clipper statistics too. This is only used when
     * there's no geometry shader following us. See poly_nir_lower_gs.c for more

@@ -355,6 +355,14 @@ struct agx_shader_info {
 
    struct agx2_stats stats;
 
+   /* Register-allocator spill summary for the main program (excluding NIR
+    * explicit scratch below spill_base_B and non-spill TPS reservations). */
+   uint32_t ra_spill_ops;
+   uint32_t innermost_loop_ra_spill_ops;
+   uint32_t ra_spill_bytes;
+   uint32_t device_loads;
+   uint32_t shared_loads;
+
    /* G17P vertex program with a relocatable UVS layout: the immediate-index
     * UVSWs the linker rewrites, agx3_uvs_reloc_count byte-packed
     * struct agx3_uvs_reloc entries (agx3_vary_core.h) stored in the binary at
@@ -850,9 +858,12 @@ bool agx_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
  * its last spill word. Hardware qualification is required before publication. */
 #define AGX3_CPROG_STATIC_SPILL_MAX_B 360u
 #define AGX3_CPROG_STATIC_SPILL_VERSION 1u
-/* Fragment TI resources have a separate hardware qualification scope. Keep
- * the published vertex version/range unchanged and never cross-admit tags. */
-#define AGX3_CPROG_FS_STATIC_SPILL_MAX_B 192u
+/* Fragment: the HAL200 PPP fragment record carries the thread-invariant spill
+ * quad count in an 18-bit field (agx_ppp_hal200_fragment_ti_resources()), and
+ * the compiler bounds G17P graphics scratch frames to AGX3_G17P_MAX_SPILL_B
+ * (4 KiB). Keep the published vertex version/range unchanged and never
+ * cross-admit tags. */
+#define AGX3_CPROG_FS_STATIC_SPILL_MAX_B 4096u
 #define AGX3_CPROG_FS_STATIC_SPILL_VERSION 2u
 bool agx3_cprog_static_spill_info_valid(const struct agx_shader_info *info);
 
@@ -894,6 +905,18 @@ unsigned agx_register_file_halves(const struct agx_device_key *dev);
  * from the register file and the occupancy steps; 0 means no cap. */
 unsigned agx_sampled_compute_register_cap(const struct agx_device_key *dev);
 
+/* A tighter budget tried before agx_sampled_compute_register_cap(), one
+ * occupancy step further; 0 means no tighter step. */
+unsigned
+agx_sampled_compute_register_cap_tight(const struct agx_device_key *dev);
+
+enum agx_sampled_cap_level {
+   AGX_SAMPLED_CAP_DENSE = 0,
+   AGX_SAMPLED_CAP_TIGHT = 1,
+   AGX_SAMPLED_CAP_LOOSE = 2,
+   AGX_SAMPLED_CAP_OFF = 3,
+};
+
 /* Vertex attributes a vertex prolog can hand to the main shader on this
  * device through the register ABI (AGX_ABI_VIN_ATTRIB): component i of the
  * compacted attribute slots occupies half-registers 2 * (8 + i) and the one
@@ -917,7 +940,12 @@ agx_round_registers(unsigned halfregs)
 
 static const nir_shader_compiler_options agx_nir_options = {
    .float_mul_add16 = nir_float_muladd_support_has_ffma | nir_float_muladd_support_fuse,
-   .float_mul_add32 = nir_float_muladd_support_has_ffma | nir_float_muladd_support_fuse,
+   /* Frontends such as Rusticl run nir_opt_algebraic before the driver's
+    * explicit-RTE FMA repair. ffma_weak (OpenCL mad(), GLSL fma()) must reach
+    * that repair as ffma_weak; agx_nir_lower_ffma_weak() lowers it after. */
+   .float_mul_add32 = nir_float_muladd_support_has_ffma |
+                      nir_float_muladd_support_fuse |
+                      nir_float_muladd_support_keep_weak_ffma,
    .lower_flrp16 = true,
    .lower_flrp32 = true,
    .lower_flrp64 = true,

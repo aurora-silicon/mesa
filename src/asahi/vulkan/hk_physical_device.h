@@ -47,7 +47,7 @@ struct hk_heap_usage {
 };
 
 struct hk_memory_heap {
-   uint64_t size;
+   uint64_t size, allocation_limit;
    /* Point into the physical device's hk_heap_usage. */
    uint64_t *used;
    p_atomic_uint64_t *cached;
@@ -98,15 +98,24 @@ struct hk_physical_device {
    /* Set once a device of this GPU creates a sampler whose border colour G17P
     * shaders must emulate (hk_CreateSampler). Shaders compiled before then
     * leave the emulation out and are replaced by emulating twins when bound
-    * (hk_border_twin); the shader cache key carries it. Per physical device
-    * because the cache key is computed from it (hk_hash_graphics_state). */
+    * (hk_border_twin); hk_deserialize_api_shader_impl() eagerly promotes
+    * deferred-twin entries (reusing promoted twins from disk_cache) and rejects
+    * demotions while shaders without border-eligible sampling stay cached. */
    uint32_t border_emulation;
 
    /* Set once a device of this GPU creates an image view with a non-zero
     * relative minLod (hk_image_view_init). Shaders compiled before then leave
     * image-view minLod emulation out and are replaced by emulating twins when
-    * bound (hk_min_lod_twin); the shader cache key carries it. */
+    * bound (hk_min_lod_twin); hk_deserialize_api_shader_impl() eagerly promotes
+    * deferred-twin entries (reusing promoted twins from disk_cache) and rejects
+    * demotions while shaders without minLod-eligible sampling stay cached. */
    uint32_t min_lod_emulation;
+
+   /* Set once a device of this GPU creates a sparse-residency buffer
+    * (hk_CreateBuffer). M5 shaders compiled before then leave sparse-buffer
+    * guards out and are replaced by guarded twins when bound or
+    * dispatched/drawn (hk_sparse_bda_twin); the shader cache key carries it. */
+   uint32_t sparse_bda_residency;
 };
 
 VK_DEFINE_HANDLE_CASTS(hk_physical_device, vk.base, VkPhysicalDevice,
@@ -141,9 +150,14 @@ void hk_cache_identity(const uint8_t build_sha[32],
 void hk_border_emulation_recall(struct hk_physical_device *pdev);
 void hk_border_emulation_remember(struct hk_physical_device *pdev);
 void hk_min_lod_emulation_recall(struct hk_physical_device *pdev);
+struct hk_instance;
+bool hk_image_view_min_lod_supported(const struct hk_instance *instance,
+                                     enum agx_chip chip);
 void hk_min_lod_emulation_remember(struct hk_physical_device *pdev);
+void hk_sparse_bda_residency_recall(struct hk_physical_device *pdev);
+void hk_sparse_bda_residency_remember(struct hk_physical_device *pdev);
 
-uint64_t hk_get_sysmem_heap_size(struct hk_physical_device *pdev);
+uint64_t hk_get_sysmem_heap_size(struct hk_physical_device *pdev, uint64_t *allocation_limit);
 
 /* Size Borealis's UMA system-memory heap from the kernel's exported memacct
  * admission capacities (drm_asahi_params_global::memory_limit and
@@ -158,8 +172,11 @@ uint64_t hk_get_sysmem_heap_size(struct hk_physical_device *pdev);
  *   heap never exceeds kernel admission (and able to raise the heap above 50%
  *   when driver limits are disabled).
  * - With OS_GPU_HEAP_SIZE_HEURISTIC (0.0f), use kernel_limit_B when non-zero,
- *   or cap at 50% of total_ram_B when kernel_limit_B is 0 (both driver limits
- *   disabled, legacy 600-byte kernels, and virtio) to avoid swapping.
+ *   else all of total_ram_B (both driver limits disabled, legacy 600-byte
+ *   kernels, and virtio). The heap is the memory a device can address, not
+ *   what it can get: VK_EXT_memory_budget's heapBudget follows free memory,
+ *   and the kernel refuses what the system or the client's memory cgroup
+ *   cannot back.
  */
 static inline uint64_t
 hk_resolve_uma_sysmem_heap(uint64_t total_ram_B, float driconf_pct,
@@ -192,7 +209,7 @@ hk_resolve_uma_sysmem_heap(uint64_t total_ram_B, float driconf_pct,
    } else if (kernel_limit_B > 0) {
       heap_B = ROUND_DOWN_TO(MIN2(kernel_limit_B, total_ram_B), 1ull << 20);
    } else {
-      heap_B = ROUND_DOWN_TO(total_ram_B / 2, 1ull << 20);
+      heap_B = total_aligned_B;
    }
 
    if (percent_out) {

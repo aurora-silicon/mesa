@@ -63,6 +63,7 @@ struct vk_queue {
 
    /* Link in vk_device::queues */
    struct list_head link;
+   bool listed;
 
    /* VkDeviceQueueCreateInfo::flags */
    VkDeviceQueueCreateFlags flags;
@@ -92,7 +93,8 @@ struct vk_queue {
     * Only used when the device submit mode is
     * `VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND`. It is called from
     * vkQueueSubmit() on the calling thread, before the submission is queued:
-    * while the queue has no submit thread, to ask whether to start one, and
+    * while the queue has no submit thread and nothing parked, and the
+    * submission's waits are pending, to ask whether to start one, and
     * while its submit thread is idle, to ask whether to submit inline
     * instead. A submission goes inline only once the thread has finished
     * everything queued before it and every wait of the submission already
@@ -126,6 +128,10 @@ struct vk_queue {
       cnd_t pop;
 
       struct list_head submits;
+
+      uint32_t deferred_count;
+      bool flushing;
+      bool flush_needed;
 
       bool thread_run;
       thrd_t thread;
@@ -229,6 +235,12 @@ vk_queue_init(struct vk_queue *queue, struct vk_device *device,
               const VkDeviceQueueCreateInfo *pCreateInfo,
               uint32_t index_in_family);
 
+/* A driver-owned queue, excluded from device-wide queue walks. */
+VkResult
+vk_queue_init_unlisted(struct vk_queue *queue, struct vk_device *device,
+                       const VkDeviceQueueCreateInfo *pCreateInfo,
+                       uint32_t index_in_family);
+
 void
 vk_queue_finish(struct vk_queue *queue);
 
@@ -270,6 +282,28 @@ vk_queue_is_empty(struct vk_queue *queue)
    return list_is_empty(&queue->submit.submits);
 }
 
+/* The handoff publishes THREADED before its release store of a zero count.
+ * Read the count with acquire ordering before sampling the mode.
+ */
+static inline bool
+vk_queue_has_deferred_submit(const struct vk_queue *queue)
+{
+#if defined(PIPE_ATOMIC_MSVC_INTRINSIC) || \
+    (defined(PIPE_ATOMIC_GCC_INTRINSIC) && !defined(USE_GCC_ATOMIC_BUILTINS))
+   /* These backends lack an acquire load. Use a full-barrier read. */
+   return p_atomic_cmpxchg((uint32_t *)&queue->submit.deferred_count, 0, 0) != 0;
+#else
+   return p_atomic_read(&queue->submit.deferred_count) != 0;
+#endif
+}
+
+static inline bool
+vk_queue_has_immediate_submit(const struct vk_queue *queue)
+{
+   return !vk_queue_has_deferred_submit(queue) &&
+          p_atomic_read(&queue->submit.mode) == VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
+}
+
 static inline void
 vk_queue_lock(struct vk_queue *queue)
 {
@@ -294,6 +328,8 @@ vk_queue_unlock(struct vk_queue *queue)
 VkResult vk_queue_enable_submit_thread(struct vk_queue *queue);
 
 VkResult vk_queue_flush(struct vk_queue *queue, uint32_t *submit_count_out);
+VkResult vk_queue_flush_deferred(struct vk_queue *queue, uint32_t *submit_count_out);
+VkResult vk_queue_escalate_deferred(struct vk_queue *queue);
 
 VkResult PRINTFLIKE(4, 5)
 _vk_queue_set_lost(struct vk_queue *queue,
@@ -346,6 +382,7 @@ struct vk_queue_submit {
    /* Set once the signals of a submission that never reached the driver were
     * signalled on the CPU (lost queue); see vk_queue_submit_signal_dropped. */
    bool _signals_dropped;
+   struct vk_sync *_idle_sync;
    struct vk_sync **_wait_temps;
    struct vk_sync_timeline_point **_wait_points;
    struct vk_sync_timeline_point **_signal_points;

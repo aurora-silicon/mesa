@@ -25,6 +25,9 @@ struct hk_buffer {
    /** Reserved VA for sparse buffers, NULL otherwise. */
    struct agx_va *va;
 
+   /** Capture/replay address the application asked for, 0 for none. */
+   uint64_t opaque_capture_address;
+
    /** Bytes of that VA counted in hk_device::sparse_scratch_B. */
    uint64_t sparse_scratch_B;
 
@@ -120,14 +123,14 @@ hk_buffer_addr_range(const struct hk_buffer *buffer, uint64_t offset,
 VkResult hk_reserve_sparse_scratch(struct hk_device *dev, uint64_t size_B);
 void hk_release_sparse_scratch(struct hk_device *dev, uint64_t size_B);
 
-/* On M5, the writable alias of an unbound sparse buffer page is left
+/* On G17P and M5, the writable alias of an unbound sparse buffer page is left
  * unmapped: soft faults read it as zero and drop stores. The shared scratch
  * page would instead return whatever any other unbound page received. The
  * read-only alias still maps the zero page. */
 static inline bool
 hk_sparse_buffer_unmapped(const struct agx_device *dev)
 {
-   return agx_chip_g17_m5(dev->chip) && agx_has_soft_fault(dev);
+   return agx_chip_g17p_or_m5(dev->chip) && agx_has_soft_fault(dev);
 }
 
 /* G13 and G14 build a texel buffer as a plain linear texture, which has no
@@ -136,8 +139,8 @@ hk_sparse_buffer_unmapped(const struct agx_device *dev)
 static inline bool
 hk_sparse_texel_residency_from_map(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G13G || dev->chip == AGX_CHIP_G13X ||
-          dev->chip == AGX_CHIP_G14G || dev->chip == AGX_CHIP_G14X;
+   return agx_chip_command_stream_generation(dev->chip) ==
+          AGX_CS_GENERATION_AGX2;
 }
 
 /* Whether the buffer's unbound pages are published to the device-wide map. */

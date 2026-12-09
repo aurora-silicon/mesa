@@ -24,7 +24,9 @@
 #include "nir_range_analysis.h"
 #include <float.h>
 #include <math.h>
+#include "util/bitscan.h"
 #include "util/hash_table.h"
+#include "util/u_call_once.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "c99_alloca.h"
@@ -39,9 +41,20 @@ struct analysis_query {
    uint32_t result_index;
 };
 
+/* The defs one phi/bcsel walk (search_phi_bcsel()) has visited, by def index.
+ * A walk can cover a large part of a shader's phi webs; marking defs in a
+ * bitset kept for the whole analysis, and clearing only the marked bits,
+ * replaces a pointer set created, grown and destroyed for every walk. */
+struct phi_walk {
+   BITSET_WORD *visited;
+   unsigned size;
+   struct util_dynarray marked;
+};
+
 struct analysis_state {
    nir_shader *shader;
    void *range_ht;
+   struct phi_walk walk;
 
    struct util_dynarray query_stack;
    struct util_dynarray result_stack;
@@ -110,6 +123,8 @@ perform_analysis(struct analysis_state *state)
    uint32_t res = util_dynarray_top(&state->result_stack, uint32_t);
    util_dynarray_fini(&state->query_stack);
    util_dynarray_fini(&state->result_stack);
+   free(state->walk.visited);
+   util_dynarray_fini(&state->walk.marked);
 
    return res;
 }
@@ -185,33 +200,6 @@ push_fp_query(struct analysis_state *state, const nir_def *def)
    pushed_q->def = def;
 }
 
-static uint32_t
-get_fp_key(struct analysis_query *q)
-{
-   return ((struct fp_query *)q)->def->index;
-}
-
-static bool
-fp_lookup(void *table, uint32_t key, uint32_t *value)
-{
-   nir_fp_analysis_state *state = table;
-   if (BITSET_TEST(state->bitset, key)) {
-      *value = state->arr[key];
-      return true;
-   } else {
-      return false;
-   }
-}
-
-static void
-fp_insert(void *table, uint32_t key, uint32_t value)
-{
-   nir_fp_analysis_state *state = table;
-   BITSET_SET(state->bitset, key);
-   state->max = MAX2(state->max, (int)key);
-   state->arr[key] = value;
-}
-
 static fp_class_mask
 fneg_fp_class(fp_class_mask src)
 {
@@ -235,12 +223,8 @@ fneg_fp_class(fp_class_mask src)
 }
 
 static fp_class_mask
-fmul_fp_class(fp_class_mask left, fp_class_mask right, bool mulz, bool src_eq, bool src_neg_eq)
+fmul_fp_class_core(fp_class_mask left, fp_class_mask right, bool mulz)
 {
-   /* For runtime performance, shortcut the common completely unknown case. */
-   if (left == FP_CLASS_UNKNOWN && right == FP_CLASS_UNKNOWN && !src_eq && !src_neg_eq)
-      return FP_CLASS_UNKNOWN;
-
    fp_class_mask result = 0;
 
    if (left & FP_CLASS_NAN) {
@@ -409,37 +393,12 @@ fmul_fp_class(fp_class_mask left, fp_class_mask right, bool mulz, bool src_eq, b
       }
    }
 
-   if (src_eq || src_neg_eq) {
-      /* This case can't create new ones. */
-      if (!(left & (FP_CLASS_POS_ONE | FP_CLASS_NEG_ONE)))
-         result &= ~(FP_CLASS_POS_ONE | FP_CLASS_NEG_ONE);
-
-      if (src_eq)
-         result &= ~(FP_CLASS_ANY_NEG | FP_CLASS_NEG_ZERO);
-      else if (src_neg_eq && mulz)
-         result &= ~FP_CLASS_ANY_POS;
-      else if (src_neg_eq)
-         result &= ~(FP_CLASS_ANY_POS | FP_CLASS_POS_ZERO);
-   }
-
-   if ((left | right) & FP_CLASS_NON_INTEGRAL) {
-      if (result & (FP_CLASS_LT_NEG_ONE | FP_CLASS_LT_ZERO_GT_NEG_ONE |
-                    FP_CLASS_GT_ZERO_LT_POS_ONE | FP_CLASS_GT_POS_ONE))
-         result |= FP_CLASS_NON_INTEGRAL;
-   } else {
-      result &= ~(FP_CLASS_LT_ZERO_GT_NEG_ONE | FP_CLASS_GT_ZERO_LT_POS_ONE);
-   }
-
    return result;
 }
 
 static fp_class_mask
-fadd_fp_class(fp_class_mask left, fp_class_mask right)
+fadd_fp_class_core(fp_class_mask left, fp_class_mask right)
 {
-   /* For runtime performance, shortcut the common completely unknown case. */
-   if (left == FP_CLASS_UNKNOWN && right == FP_CLASS_UNKNOWN)
-      return FP_CLASS_UNKNOWN;
-
    fp_class_mask result = (left | right) & FP_CLASS_NAN;
    /* X + Y is NaN if either operand is NaN or if one operand is +Inf and
     * the other is -Inf.
@@ -587,6 +546,118 @@ fadd_fp_class(fp_class_mask left, fp_class_mask right)
       if (right & FP_CLASS_NEG_ZERO)
          result |= FP_CLASS_POS_ZERO;
    }
+
+   return result;
+}
+
+static once_flag fp_class_tables_once = ONCE_FLAG_INIT;
+static uint16_t fmul_fp_lo[2][11][64];
+static uint16_t fmul_fp_hi[2][11][32];
+static uint16_t fadd_fp_lo[10][64];
+static uint16_t fadd_fp_hi[10][32];
+
+static void
+init_fp_class_tables(void)
+{
+   for (unsigned mulz = 0; mulz < 2; ++mulz) {
+      for (unsigned b = 0; b < 11; ++b) {
+         const fp_class_mask lb = (fp_class_mask)(1u << b);
+         for (unsigned rlo = 1; rlo < 64; ++rlo)
+            fmul_fp_lo[mulz][b][rlo] = fmul_fp_class_core(lb, (fp_class_mask)rlo, mulz);
+         for (unsigned rhi = 1; rhi < 32; ++rhi)
+            fmul_fp_hi[mulz][b][rhi] = fmul_fp_class_core(lb, (fp_class_mask)(rhi << 6), mulz);
+      }
+   }
+   for (unsigned b = 0; b < 10; ++b) {
+      const fp_class_mask lb = (fp_class_mask)(1u << b);
+      for (unsigned rlo = 1; rlo < 64; ++rlo)
+         fadd_fp_lo[b][rlo] = fadd_fp_class_core(lb, (fp_class_mask)rlo);
+      for (unsigned rhi = 1; rhi < 32; ++rhi)
+         fadd_fp_hi[b][rhi] = fadd_fp_class_core(lb, (fp_class_mask)(rhi << 6));
+   }
+}
+
+static fp_class_mask
+fmul_fp_class(fp_class_mask left, fp_class_mask right, bool mulz, bool src_eq, bool src_neg_eq)
+{
+   /* For runtime performance, shortcut the common completely unknown case. */
+   if (left == FP_CLASS_UNKNOWN && right == FP_CLASS_UNKNOWN && !src_eq && !src_neg_eq)
+      return FP_CLASS_UNKNOWN;
+
+   uint32_t lm = left & 0x7ffu;
+   uint32_t rm = right & 0x7ffu;
+   if (util_bitcount(rm) < util_bitcount(lm)) {
+      uint32_t tmp = lm;
+      lm = rm;
+      rm = tmp;
+   }
+
+   const unsigned rlo = rm & 0x3fu;
+   const unsigned rhi = (rm >> 6) & 0x1fu;
+   fp_class_mask result = 0;
+   while (lm) {
+      const unsigned b = u_bit_scan(&lm);
+      result |= fmul_fp_lo[mulz][b][rlo] | fmul_fp_hi[mulz][b][rhi];
+   }
+   /* The tables only see the number classes of one operand.  The +/-1 terms
+    * pass the other operand's NON_INTEGRAL bit through, and with mulz a
+    * zero on the left gives +0.0 whatever the right is.  Both depend on the
+    * original operand order.
+    */
+   if (left & (FP_CLASS_POS_ONE | FP_CLASS_NEG_ONE))
+      result |= right & FP_CLASS_NON_INTEGRAL;
+   if (mulz && (left & FP_CLASS_ANY_ZERO))
+      result |= FP_CLASS_POS_ZERO;
+
+   if (src_eq || src_neg_eq) {
+      /* This case can't create new ones. */
+      if (!(left & (FP_CLASS_POS_ONE | FP_CLASS_NEG_ONE)))
+         result &= ~(FP_CLASS_POS_ONE | FP_CLASS_NEG_ONE);
+
+      if (src_eq)
+         result &= ~(FP_CLASS_ANY_NEG | FP_CLASS_NEG_ZERO);
+      else if (src_neg_eq && mulz)
+         result &= ~FP_CLASS_ANY_POS;
+      else if (src_neg_eq)
+         result &= ~(FP_CLASS_ANY_POS | FP_CLASS_POS_ZERO);
+   }
+
+   if ((left | right) & FP_CLASS_NON_INTEGRAL) {
+      if (result & (FP_CLASS_LT_NEG_ONE | FP_CLASS_LT_ZERO_GT_NEG_ONE |
+                    FP_CLASS_GT_ZERO_LT_POS_ONE | FP_CLASS_GT_POS_ONE))
+         result |= FP_CLASS_NON_INTEGRAL;
+   } else {
+      result &= ~(FP_CLASS_LT_ZERO_GT_NEG_ONE | FP_CLASS_GT_ZERO_LT_POS_ONE);
+   }
+
+   return result;
+}
+
+static fp_class_mask
+fadd_fp_class(fp_class_mask left, fp_class_mask right)
+{
+   /* For runtime performance, shortcut the common completely unknown case. */
+   if (left == FP_CLASS_UNKNOWN && right == FP_CLASS_UNKNOWN)
+      return FP_CLASS_UNKNOWN;
+
+   uint32_t lm = left & 0x3ffu;
+   uint32_t rm = right & 0x3ffu;
+   if (util_bitcount(rm) < util_bitcount(lm)) {
+      uint32_t tmp = lm;
+      lm = rm;
+      rm = tmp;
+   }
+
+   const unsigned rlo = rm & 0x3fu;
+   const unsigned rhi = (rm >> 6) & 0x1fu;
+   fp_class_mask result = (left | right) & FP_CLASS_NAN;
+   while (lm) {
+      const unsigned b = u_bit_scan(&lm);
+      result |= fadd_fp_lo[b][rlo] | fadd_fp_hi[b][rhi];
+   }
+   /* The +/-0 terms pass the right operand's NON_INTEGRAL bit through. */
+   if (left & FP_CLASS_ANY_ZERO)
+      result |= right & FP_CLASS_NON_INTEGRAL;
 
    if ((left | right) & FP_CLASS_NON_INTEGRAL) {
       if (result & (FP_CLASS_LT_NEG_ONE | FP_CLASS_LT_ZERO_GT_NEG_ONE |
@@ -1411,9 +1482,11 @@ process_fp_query(struct analysis_state *state, struct analysis_query *aq, uint32
    *result = r;
 }
 
-fp_class_mask
-nir_analyze_fp_class(nir_fp_analysis_state *fp_state, const nir_def *def)
+static ATTRIBUTE_NOINLINE fp_class_mask
+nir_analyze_fp_class_slow(nir_fp_analysis_state *fp_state, const nir_def *def)
 {
+   call_once(&fp_class_tables_once, init_fp_class_tables);
+
    if (unlikely(!fp_state->bitset)) {
       /* Over-allocate, so that we can keep using the allocated table memory
        * even when new SSA values are added. */
@@ -1425,19 +1498,66 @@ nir_analyze_fp_class(nir_fp_analysis_state *fp_state, const nir_def *def)
    struct fp_query query_alloc[64];
    uint32_t result_alloc[64];
 
-   struct analysis_state state;
+   struct analysis_state state = {0};
    state.range_ht = fp_state;
    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
    util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
    state.query_size = sizeof(struct fp_query);
-   state.get_key = &get_fp_key;
-   state.lookup = &fp_lookup;
-   state.insert = &fp_insert;
-   state.process_query = &process_fp_query;
 
    push_fp_query(&state, def);
 
-   return perform_analysis(&state);
+   while (state.query_stack.size) {
+      struct fp_query *cur =
+         (struct fp_query *)((char *)util_dynarray_end(&state.query_stack) - sizeof(struct fp_query));
+      uint32_t *result =
+         util_dynarray_element(&state.result_stack, uint32_t, cur->head.result_index);
+
+      const uint32_t key = cur->def->index;
+      if (cur->head.pushed_queries == 0 && BITSET_TEST(fp_state->bitset, key)) {
+         *result = fp_state->arr[key];
+         state.query_stack.size -= sizeof(struct fp_query);
+         continue;
+      }
+
+      uint32_t *src =
+         (uint32_t *)util_dynarray_end(&state.result_stack) - cur->head.pushed_queries;
+      state.result_stack.size -= sizeof(uint32_t) * cur->head.pushed_queries;
+
+      const uint32_t prev_num_queries = state.query_stack.size;
+      process_fp_query(&state, &cur->head, result, src);
+
+      const uint32_t num_queries = state.query_stack.size;
+      if (num_queries > prev_num_queries) {
+         cur = (struct fp_query *)util_dynarray_element(&state.query_stack, char,
+                                                        prev_num_queries - sizeof(struct fp_query));
+         cur->head.pushed_queries = (num_queries - prev_num_queries) / sizeof(struct fp_query);
+         continue;
+      }
+
+      BITSET_SET(fp_state->bitset, key);
+      fp_state->max = MAX2(fp_state->max, (int)key);
+      fp_state->arr[key] = *result;
+
+      state.query_stack.size -= sizeof(struct fp_query);
+   }
+
+   assert(state.result_stack.size == sizeof(uint32_t));
+
+   const uint32_t res = util_dynarray_top(&state.result_stack, uint32_t);
+   util_dynarray_fini(&state.query_stack);
+   util_dynarray_fini(&state.result_stack);
+
+   return res;
+}
+
+fp_class_mask
+nir_analyze_fp_class(nir_fp_analysis_state *fp_state, const nir_def *def)
+{
+   if (likely(fp_state->bitset && def->index < fp_state->size &&
+              BITSET_TEST(fp_state->bitset, def->index)))
+      return fp_state->arr[def->index];
+
+   return nir_analyze_fp_class_slow(fp_state, def);
 }
 
 nir_fp_analysis_state
@@ -1493,13 +1613,46 @@ mul_clamp(uint32_t a, uint32_t b)
       return a * b;
 }
 
+/* Mark def visited by this walk; return whether it already was. */
+static bool
+phi_walk_visit(struct phi_walk *walk, const nir_def *def)
+{
+   /* Only defs inserted in an impl, which have an index, are analyzed. */
+   assert(def->index != UINT_MAX);
+   if (def->index >= walk->size) {
+      const unsigned words = BITSET_WORDS(walk->size);
+      const unsigned size = MAX2(def->index + 1, walk->size * 2);
+      BITSET_WORD *visited =
+         realloc(walk->visited, BITSET_WORDS(size) * sizeof(BITSET_WORD));
+      if (!visited)
+         abort();
+      memset(visited + words, 0, (BITSET_WORDS(size) - words) * sizeof(BITSET_WORD));
+      walk->visited = visited;
+      walk->size = size;
+   }
+
+   if (BITSET_TEST(walk->visited, def->index))
+      return true;
+
+   BITSET_SET(walk->visited, def->index);
+   util_dynarray_append_typed(&walk->marked, unsigned, def->index);
+   return false;
+}
+
+static void
+phi_walk_reset(struct phi_walk *walk)
+{
+   util_dynarray_foreach(&walk->marked, unsigned, index)
+      BITSET_CLEAR(walk->visited, *index);
+   util_dynarray_clear(&walk->marked);
+}
+
 /* recursively gather at most "buf_size" phi/bcsel sources */
 static unsigned
-search_phi_bcsel(nir_scalar scalar, nir_scalar *buf, unsigned buf_size, struct set *visited)
+search_phi_bcsel(nir_scalar scalar, nir_scalar *buf, unsigned buf_size, struct phi_walk *visited)
 {
-   if (_mesa_set_search(visited, scalar.def))
+   if (phi_walk_visit(visited, scalar.def))
       return 0;
-   _mesa_set_add(visited, scalar.def);
 
    if (nir_def_instr_type(scalar.def) == nir_instr_type_phi) {
       nir_phi_instr *phi = nir_def_as_phi(scalar.def);
@@ -1633,12 +1786,11 @@ get_phi_query(struct analysis_state *state, struct scalar_query q, uint32_t *res
    nir_cf_node *prev = nir_cf_node_prev(&phi->instr.block->cf_node);
    if (!prev || prev->type == nir_cf_node_block) {
       /* Resolve cycles by inserting safe_value into range_ht. */
-      scalar_insert(state->range_ht, get_scalar_key(&q.head), safe_value);
+      state->insert(state->range_ht, get_scalar_key(&q.head), safe_value);
 
-      struct set *visited = _mesa_pointer_set_create(NULL);
       nir_scalar *defs = alloca(sizeof(nir_scalar) * 64);
-      unsigned def_count = search_phi_bcsel(q.scalar, defs, 64, visited);
-      _mesa_set_destroy(visited, NULL);
+      unsigned def_count = search_phi_bcsel(q.scalar, defs, 64, &state->walk);
+      phi_walk_reset(&state->walk);
 
       for (unsigned i = 0; i < def_count; i++)
          push_scalar_query(state, defs[i]);
@@ -2225,7 +2377,7 @@ nir_unsigned_upper_bound(nir_shader *shader, struct hash_table *range_ht,
    struct scalar_query query_alloc[16];
    uint32_t result_alloc[16];
 
-   struct analysis_state state;
+   struct analysis_state state = {0};
    state.shader = shader;
    state.range_ht = range_ht;
    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
@@ -2745,26 +2897,121 @@ process_num_lsb_query(struct analysis_state *state, struct analysis_query *aq, u
    }
 }
 
-unsigned
-nir_def_num_lsb_zero(struct hash_table *numlsb_ht, nir_scalar def)
+static unsigned
+num_lsb_zero(void *table, bool (*lookup)(void *table, uint32_t key, uint32_t *value),
+             void (*insert)(void *table, uint32_t key, uint32_t value), nir_scalar def)
 {
    struct scalar_query query_alloc[16];
    uint32_t result_alloc[16];
 
-   struct analysis_state state;
+   struct analysis_state state = {0};
    state.shader = NULL;
-   state.range_ht = numlsb_ht;
+   state.range_ht = table;
    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
    util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
    state.query_size = sizeof(struct scalar_query);
    state.get_key = &get_scalar_key;
-   state.lookup = &scalar_lookup,
-   state.insert = &scalar_insert,
+   state.lookup = lookup;
+   state.insert = insert;
    state.process_query = &process_num_lsb_query;
 
    push_scalar_query(&state, nir_scalar_chase_movs(def));
 
    return perform_analysis(&state);
+}
+
+unsigned
+nir_def_num_lsb_zero(struct hash_table *numlsb_ht, nir_scalar def)
+{
+   return num_lsb_zero(numlsb_ht, scalar_lookup, scalar_insert, def);
+}
+
+/* get_scalar_key() is (def index + 1) << shift | component. */
+#define NUM_LSB_KEY_SHIFT (ffs(NIR_MAX_VEC_COMPONENTS) - 1)
+
+static bool
+num_lsb_cache_slot(uint32_t key, uint32_t *slot)
+{
+   const uint32_t comp = key & BITFIELD_MASK(NUM_LSB_KEY_SHIFT);
+   *slot = ((key >> NUM_LSB_KEY_SHIFT) - 1) * 4 + comp;
+   return comp < 4;
+}
+
+static bool
+num_lsb_cache_lookup(void *table, uint32_t key, uint32_t *value)
+{
+   nir_num_lsb_cache *cache = table;
+   uint32_t slot;
+   if (!num_lsb_cache_slot(key, &slot))
+      return cache->wide.table && scalar_lookup(&cache->wide, key, value);
+
+   if (slot >= cache->size || !BITSET_TEST(cache->valid, slot))
+      return false;
+   *value = cache->value[slot];
+   return true;
+}
+
+static void
+num_lsb_cache_insert(void *table, uint32_t key, uint32_t value)
+{
+   nir_num_lsb_cache *cache = table;
+   uint32_t slot;
+   if (!num_lsb_cache_slot(key, &slot)) {
+      if (!cache->wide.table)
+         _mesa_pointer_hash_table_init(&cache->wide, NULL);
+      scalar_insert(&cache->wide, key, value);
+      return;
+   }
+
+   if (slot >= cache->size) {
+      const uint32_t size = MAX2(slot + 1, cache->size * 2);
+      const uint32_t words = BITSET_WORDS(cache->size);
+      uint8_t *values = realloc(cache->value, size);
+      BITSET_WORD *valid =
+         realloc(cache->valid, BITSET_WORDS(size) * sizeof(BITSET_WORD));
+      if (values)
+         cache->value = values;
+      if (valid)
+         cache->valid = valid;
+      if (!values || !valid)
+         abort();
+      memset(valid + words, 0, (BITSET_WORDS(size) - words) * sizeof(BITSET_WORD));
+      cache->size = size;
+   }
+
+   /* A loop header phi's cycle-resolving value is replaced once it is done. */
+   assert(value <= UINT8_MAX);
+   cache->value[slot] = value;
+   if (!BITSET_TEST(cache->valid, slot)) {
+      BITSET_SET(cache->valid, slot);
+      util_dynarray_append_typed(&cache->set_slots, uint32_t, slot);
+   }
+}
+
+unsigned
+nir_def_num_lsb_zero_cached(nir_num_lsb_cache *cache, nir_scalar def)
+{
+   return num_lsb_zero(cache, num_lsb_cache_lookup, num_lsb_cache_insert, def);
+}
+
+void
+nir_num_lsb_cache_clear(nir_num_lsb_cache *cache)
+{
+   util_dynarray_foreach(&cache->set_slots, uint32_t, slot)
+      BITSET_CLEAR(cache->valid, *slot);
+   util_dynarray_clear(&cache->set_slots);
+   if (cache->wide.table && cache->wide.entries)
+      _mesa_hash_table_clear(&cache->wide, NULL);
+}
+
+void
+nir_num_lsb_cache_fini(nir_num_lsb_cache *cache)
+{
+   free(cache->value);
+   free(cache->valid);
+   util_dynarray_fini(&cache->set_slots);
+   if (cache->wide.table)
+      _mesa_hash_table_fini(&cache->wide, NULL);
 }
 
 /* Return the following:

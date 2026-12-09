@@ -206,6 +206,8 @@ agx_resource_from_handle(struct pipe_screen *pscreen,
    if (!rsc)
       return NULL;
 
+   rsc->desc_generation = 1;
+
    rsc->modifier = whandle->modifier == DRM_FORMAT_MOD_INVALID
                       ? DRM_FORMAT_MOD_LINEAR
                       : whandle->modifier;
@@ -244,6 +246,14 @@ agx_resource_from_handle(struct pipe_screen *pscreen,
    prsc->bind |= PIPE_BIND_SHARED | PIPE_BIND_SCANOUT;
 
    agx_resource_setup(dev, rsc);
+
+   /* An import can never move to another BO, so binding it as a writable
+    * shader image must not need the reallocation in agx_decompress(). That
+    * would leave the dma-buf behind. An uncompressed layout can be written as
+    * is, so mark it writeable up front, as the Vulkan driver marks every
+    * uncompressed image.
+    */
+   rsc->layout.writeable_image = !rsc->layout.compressed;
 
    if (rsc->layout.tiling == AIL_TILING_LINEAR) {
       rsc->layout.linear_stride_B = whandle->stride;
@@ -357,7 +367,22 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
    handle->format = rsrc->layout.format;
    handle->modifier = rsrc->modifier;
 
+   /* The frontend passes its context, which may be a u_threaded_context. */
+   if (ctx)
+      agx_submit_pending(agx_context(threaded_context_unwrap_sync(ctx)));
+
    return true;
+}
+
+static bool
+agx_prefer_pbo_upload_draw(struct pipe_screen *screen, struct pipe_resource *dst)
+{
+   /* M4 Pro benefits from the draw even for compressed uploads. A18 Pro
+    * shares its G17P profile, but direct copies win on compressed textures.
+    * A storage transition on the driver thread can change the modifier.
+    */
+   return agx_device(screen)->params.chip_id != AGX_CHIP_ID_A18_PRO ||
+          !ail_is_drm_modifier_compressed(p_atomic_read(&agx_resource(dst)->modifier));
 }
 
 static bool
@@ -465,12 +490,9 @@ agx_twiddled_allowed(const struct agx_resource *pres)
 
 /* G17P depth: a private, single-level Z32_FLOAT or Z16_UNORM depth buffer,
  * including the separated Z32_FLOAT plane of Z32F_S8 and Z24S8. Single-layer
- * 1x/2x/4x 2D targets are admitted across AGX_CHIP_G17P (matching Borealis for
- * Z16/Z32F 2D). Single-sample 2D arrays are currently gated to A18 Pro
- * (AGX_CHIP_ID_A18_PRO), where the layered ZLS, Gen9 compressed 2D-array
- * texture, and per-layer compressed 2D PBE paths have been verified on
- * hardware (Borealis currently gates depth arrays to M4 Pro; M4 Pro/Max can be
- * enabled here once their Gallium layered runs are collected).
+ * 1x/2x/4x 2D targets and single-sample 2D arrays are admitted across chips
+ * with AGX_CAP_GEN9_2D_COMPRESSION (where layered ZLS, Gen9 compressed 2D
+ * textures, and per-layer compressed 2D PBE paths are qualified).
  *
  * The width0/height0 >= 16 check is intentionally in pixels (stricter than
  * ail_can_compress(), which measures in samples at 2x/4x) so sub-16px
@@ -485,8 +507,7 @@ agx_g17p_private_depth_compression_allowed(const struct agx_device *dev,
       (templ->target == PIPE_TEXTURE_2D && templ->array_size <= 1 &&
        (templ->nr_samples <= 1 || templ->nr_samples == 2 ||
         templ->nr_samples == 4)) ||
-      (dev->params.chip_id == AGX_CHIP_ID_A18_PRO &&
-       templ->target == PIPE_TEXTURE_2D_ARRAY && templ->array_size >= 1 &&
+      (templ->target == PIPE_TEXTURE_2D_ARRAY && templ->array_size >= 1 &&
        templ->nr_samples <= 1);
 
    return agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_2D_COMPRESSION) &&
@@ -603,7 +624,7 @@ agx_gen10_private_compression_allowed(const struct agx_device *dev,
 {
    const bool msaa = templ->nr_samples > 1;
 
-   return agx_chip_has_cap(dev->chip, AGX_CAP_GEN10_2D_COMPRESSION) &&
+   return agx_chip_g17_m5(dev->chip) &&
           templ->target == PIPE_TEXTURE_2D && templ->depth0 == 1 &&
           templ->array_size <= 1 && templ->last_level == 0 &&
           (!msaa || templ->nr_samples == 2 || templ->nr_samples == 4) &&
@@ -638,7 +659,7 @@ agx_gen10_private_depth_compression_allowed(const struct agx_device *dev,
               (dev->params.features &
                DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION);
 
-   return agx_chip_has_cap(dev->chip, AGX_CAP_GEN10_2D_COMPRESSION) &&
+   return agx_chip_g17_m5(dev->chip) &&
           templ->target == PIPE_TEXTURE_2D && templ->depth0 == 1 &&
           templ->array_size <= 1 && templ->last_level == 0 && format_ok &&
           templ->width0 >= 16 && templ->height0 >= 16 &&
@@ -791,6 +812,8 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
    nresource = CALLOC_STRUCT(agx_resource);
    if (!nresource)
       return NULL;
+
+   nresource->desc_generation = 1;
 
    nresource->base.b = *templ;
    nresource->base.b.screen = screen;
@@ -1024,6 +1047,7 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
    /* Swap the pointers, dropping a reference */
    agx_bo_unreference(dev, rsrc->bo);
    rsrc->bo = new_;
+   agx_resource_bump_desc_generation(rsrc);
    BITSET_ZERO(rsrc->invalidated_levels);
 
    /* Reemit descriptors using this resource */
@@ -1101,6 +1125,7 @@ agx_replace_buffer_storage(struct pipe_context *pctx,
    dst->layout = src->layout;
    dst->modifier = src->modifier;
    dst->shadowed_bytes = 0;
+   agx_resource_bump_desc_generation(dst);
 
    BITSET_SET(dst->data_valid, 0);
    agx_valid_buffer_range_add(dst, 0, pdst->width0);
@@ -1314,7 +1339,7 @@ agx_blit_from_staging(struct pipe_context *pctx, struct agx_transfer *trans)
    blit.mask = util_format_get_mask(blit.src.format);
    blit.filter = PIPE_TEX_FILTER_NEAREST;
 
-   agx_blit(pctx, &blit);
+   agx_blit_render(pctx, &blit);
 }
 
 static void
@@ -1334,7 +1359,7 @@ agx_blit_to_staging(struct pipe_context *pctx, struct agx_transfer *trans)
    blit.mask = util_format_get_mask(blit.dst.format);
    blit.filter = PIPE_TEX_FILTER_NEAREST;
 
-   agx_blit(pctx, &blit);
+   agx_blit_render(pctx, &blit);
 }
 
 /*
@@ -1511,9 +1536,24 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
       simple_mtx_unlock(&range->write_mutex);
    }
 
+   struct pipe_resource *staging_rsrc = NULL;
+   if (staging_blit) {
+      /* Should never happen for buffers, and it's not safe */
+      assert(resource->target != PIPE_BUFFER);
+
+      struct agx_resource *staging =
+         agx_alloc_staging(pctx->screen, rsrc, level, box);
+      if (!staging)
+         return NULL;
+
+      staging_rsrc = &staging->base.b;
+   }
+
    struct agx_transfer *transfer = agx_alloc_transfer(ctx, usage);
-   if (!transfer)
+   if (!transfer) {
+      pipe_resource_reference(&staging_rsrc, NULL);
       return NULL;
+   }
    transfer->base.b.level = level;
    transfer->base.b.usage = usage;
    transfer->base.b.box = *box;
@@ -1522,12 +1562,7 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
    *out_transfer = &transfer->base.b;
 
    if (staging_blit) {
-      /* Should never happen for buffers, and it's not safe */
-      assert(resource->target != PIPE_BUFFER);
-
-      struct agx_resource *staging =
-         agx_alloc_staging(pctx->screen, rsrc, level, box);
-      assert(staging);
+      struct agx_resource *staging = agx_resource(staging_rsrc);
 
       /* Staging resources have one LOD: level 0. Query the strides
        * on this LOD.
@@ -1750,6 +1785,8 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
    }
 
    struct agx_batch *batch = agx_get_batch(ctx);
+   if (unlikely(!batch))
+      return;
 
    if (unlikely(!agx_render_condition_check(ctx)))
       return;
@@ -1830,14 +1867,19 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
    assert((batch->draw & slowclear) == slowclear);
 }
 
-static void
+/* False without memory for the new layout: rsrc keeps its old one, the same
+ * state as a shared resource agx_decompress() refuses to reallocate. */
+static bool
 transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
                     struct pipe_resource *templ)
 {
    struct agx_resource *new_res =
       agx_resource(pctx->screen->resource_create(pctx->screen, templ));
 
-   assert(new_res);
+   if (!new_res) {
+      mesa_loge("aurora: no memory to reallocate a resource");
+      return false;
+   }
    assert(!(rsrc->base.b.bind & PIPE_BIND_SHARED) &&
           !agx_resource_is_shared_interchange(rsrc) &&
           "cannot swap BOs if shared");
@@ -1861,9 +1903,10 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
    struct agx_bo *old = rsrc->bo;
    rsrc->base.b.bind = new_res->base.b.bind;
    rsrc->layout = new_res->layout;
-   rsrc->modifier = new_res->modifier;
+   p_atomic_set(&rsrc->modifier, new_res->modifier);
    rsrc->bo = new_res->bo;
    new_res->bo = old;
+   agx_resource_bump_desc_generation(rsrc);
 
    /* Any sampler view or image already bound to a stage keeps pointing at rsrc,
     * so force descriptor re-upload after the BO/layout swap. */
@@ -1873,6 +1916,7 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
 
    /* Free the new resource, which now owns the old BO */
    pipe_resource_reference((struct pipe_resource **)&new_res, NULL);
+   return true;
 }
 
 void
@@ -1921,23 +1965,19 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
 
       struct pipe_resource templ = *pres;
       templ.bind |= PIPE_BIND_SHARED;
-      transition_resource(pctx, rsrc, &templ);
+      if (!transition_resource(pctx, rsrc, &templ))
+         return;
    } else {
       /* Otherwise just claim it's already shared */
       pres->bind |= PIPE_BIND_SHARED;
       agx_flush_writer(agx_context(pctx), rsrc, "flush_resource");
    }
    rsrc->base.is_shared = true;
-}
 
-static unsigned
-build_timestamp_offset(struct agx_batch *batch, unsigned offset)
-{
-   return (agx_batch_idx(batch) * sizeof(struct agx_timestamps)) + offset;
+   agx_submit_pending(agx_context(pctx));
+   agx_context(pctx)->batches.barrier_seqnum =
+      agx_context(pctx)->batches.seqnum;
 }
-
-#define timestamp_offset(batch, offs)                                          \
-   build_timestamp_offset(batch, offsetof(struct agx_timestamps, offs))
 
 /* Native G18 ZLS arrays use either 16-KiB pages (bit 0) or 128-byte
  * cachelines. The upper field stores units minus one. In particular, a
@@ -2116,11 +2156,10 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
 
    /* Neither AGX3 generation publishes the ISP's depth/stencil dimensions the
     * way AGX2 does, and the two do not agree with each other either, so take
-    * the packing from the shared witness rather than the AGX2 struct. The
-    * Gallium path had been publishing G17P's 15-bit pair on G17G, which the
-    * kernel's M5 depth admission refused as soon as a render actually carried
-    * a depth attachment. */
-   if (dev->chip == AGX_CHIP_G18G || dev->chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->chip)) {
+    * the packing from the shared witness rather than the AGX2 struct. Every
+    * AGX3 path (native AGX3 including G15/G16/G17P, HAL300 M5, and G18G)
+    * shares agx_zls_pixels(), matching Honeykrisp. */
+   if (agx_chip_agx3_path(dev->chip)) {
       c->isp_zls_pixels =
          agx_zls_pixels(dev->chip, c->width_px, c->height_px, c->depth.base,
                         c->depth.comp_base, c->stencil.base,
@@ -2129,6 +2168,11 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
 
    if ((dev->debug & AGX_DBG_NOCLUSTER) && !agx_chip_native_hal200(dev->chip))
       c->flags |= DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING;
+
+   if (agx_chip_native_or_m5(dev->chip) &&
+       (dev->params.features & DRM_ASAHI_FEATURE_FEW_PRIMITIVES) &&
+       !batch->prims_unknown && batch->known_prims <= 4)
+      c->flags |= DRM_ASAHI_RENDER_FEW_PRIMITIVES;
 
    c->bg.rsrc_spec = (uint32_t)pipeline_clear.rsrc_spec;
    c->eot.rsrc_spec = (uint32_t)pipeline_store.rsrc_spec;
@@ -2217,14 +2261,21 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
       c->fragment_helper.binary = agx_helper_program(&batch->ctx->bg_eot);
    }
 
-   /* ASAHI_MESA_DEBUG=stats times every render (agx_batch_print_stats()). */
-   if (batch->timestamps.size > 0 ||
-       ((agx_device(batch->ctx->base.screen)->debug & AGX_DBG_STATS) &&
-        batch->ctx->timestamps)) {
+   /* ASAHI_MESA_DEBUG=stats times every render (agx_batch_print_stats()). Once
+    * a context uses PIPE_QUERY_TIMESTAMP, record frag_end on every render so a
+    * glQueryCounter(GL_TIMESTAMP) issued after glFlush() can still fold the
+    * flushed batch's GPU completion time. */
+   const bool stats = (dev->debug & AGX_DBG_STATS) && batch->ctx->timestamps;
+   if ((batch->timestamps.size > 0 && batch->ctx->timestamps) || stats) {
       c->ts_vtx.start.handle = batch->ctx->timestamp_handle;
       c->ts_frag.end.handle = batch->ctx->timestamp_handle;
-      c->ts_vtx.start.offset = timestamp_offset(batch, vtx_start);
-      c->ts_frag.end.offset = timestamp_offset(batch, frag_end);
+      c->ts_vtx.start.offset = agx_timestamp_offset(batch, vtx_start);
+      c->ts_frag.end.offset = agx_timestamp_offset(batch, frag_end);
+      batch->has_vdm_end_ts = true;
+   } else if (batch->ctx->uses_timestamp_queries && batch->ctx->timestamps) {
+      c->ts_frag.end.handle = batch->ctx->timestamp_handle;
+      c->ts_frag.end.offset = agx_timestamp_offset(batch, frag_end);
+      batch->has_vdm_end_ts = true;
    }
 }
 
@@ -2239,6 +2290,14 @@ agx_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
    struct agx_screen *screen = agx_screen(ctx->base.screen);
 
    agx_flush_all(ctx, "Gallium flush");
+
+   /* On async-submit queues, retire any already-completed batches so fence
+    * error statuses are observed promptly even when a flush submits no new
+    * work. */
+   if (ctx->async_submit) {
+      while (agx_cleanup_batches(ctx) >= 0)
+         ;
+   }
 
    if ((flags & PIPE_FLUSH_END_OF_FRAME) &&
        unlikely(screen->dev.debug & AGX_DBG_PERF)) {
@@ -2373,16 +2432,20 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
       cmdbuf->helper.binary = agx_helper_program(&batch->ctx->bg_eot);
    }
 
-   const bool stats = (agx_device(ctx->base.screen)->debug & AGX_DBG_STATS) &&
-                      ctx->timestamps;
-   if (batch->timestamps.size > 0 || stats) {
+   const bool stats = (dev->debug & AGX_DBG_STATS) && ctx->timestamps;
+   if ((batch->timestamps.size > 0 && ctx->timestamps) || stats) {
       cmdbuf->ts.start.handle = ctx->timestamp_handle;
       cmdbuf->ts.end.handle = ctx->timestamp_handle;
-      cmdbuf->ts.start.offset = timestamp_offset(batch, comp_start);
+      cmdbuf->ts.start.offset = agx_timestamp_offset(batch, comp_start);
       /* Always write comp_end so GL_TIME_ELAPSED queries on compute-only
        * batches observe the real completion timestamp even without
        * AGX_DBG_STATS (agx_batch_submit/retire reads ts->comp_end). */
-      cmdbuf->ts.end.offset = timestamp_offset(batch, comp_end);
+      cmdbuf->ts.end.offset = agx_timestamp_offset(batch, comp_end);
+      batch->has_cdm_end_ts = true;
+   } else if (ctx->uses_timestamp_queries && ctx->timestamps) {
+      cmdbuf->ts.end.handle = ctx->timestamp_handle;
+      cmdbuf->ts.end.offset = agx_timestamp_offset(batch, comp_end);
+      batch->has_cdm_end_ts = true;
    }
 }
 
@@ -2573,7 +2636,8 @@ agx_try_fast_clear_batch(struct agx_context *ctx, struct agx_batch *batch)
     * overwritten by its clear, matching agx_flush_render()'s
     * `batch->load & ~batch->clear`. */
    if (batch->cdm.bo || !batch->vdm.bo || !batch->initialized ||
-       batch->draws || batch->draw || !batch->clear ||
+       batch->draws || batch->draw || batch->known_prims ||
+       batch->prims_unknown || !batch->clear ||
        batch->resolve != batch->clear ||
        batch->key.resolve || batch->feedback || batch->native_rejected)
       return false;
@@ -2703,6 +2767,11 @@ agx_flush_batch(struct agx_context *ctx, struct agx_batch *batch)
 
    agx_try_fast_clear_batch(ctx, batch);
 
+   if (unlikely(agx_batch_alloc_failed(batch))) {
+      agx_batch_drop_alloc_failed(ctx, batch);
+      return;
+   }
+
    if (batch->cdm.bo) {
       agx_flush_compute(ctx, batch, &compute);
       has_cdm = true;
@@ -2718,8 +2787,8 @@ agx_flush_batch(struct agx_context *ctx, struct agx_batch *batch)
       return;
    }
 
-   agx_batch_submit(ctx, batch, has_cdm ? &compute : NULL,
-                    has_vdm ? &render : NULL);
+   agx_batch_queue_or_submit(ctx, batch, has_cdm ? &compute : NULL,
+                             has_vdm ? &render : NULL);
 }
 
 static void
@@ -2793,7 +2862,8 @@ agx_destroy_context(struct pipe_context *pctx)
    agx_scratch_fini(&ctx->scratch_fs);
    agx_scratch_fini(&ctx->scratch_cs);
 
-   agx_destroy_command_queue(dev, ctx->queue_id);
+   if (ctx->queue_id != UINT32_MAX)
+      agx_destroy_command_queue(dev, ctx->queue_id);
    for (unsigned i = 1; i < ARRAY_SIZE(ctx->sib.id); ++i) {
       if (ctx->sib.id[i] != UINT32_MAX)
          agx_destroy_command_queue(dev, ctx->sib.id[i]);
@@ -2922,6 +2992,8 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
 
       if (aligned_16) {
          struct agx_batch *batch = agx_get_compute_batch(agx_context(pipe));
+         if (unlikely(!batch))
+            return;
          agx_batch_init_state(batch);
          agx_batch_writes_range(batch, agx_resource(resource), offset, size);
          libagx_fill_uint4(batch, agx_2d(size / 16, 1), AGX_BARRIER_ALL,
@@ -2930,6 +3002,8 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
          return;
       } else if (aligned_4 && clear_value_size <= 4) {
          struct agx_batch *batch = agx_get_compute_batch(agx_context(pipe));
+         if (unlikely(!batch))
+            return;
          agx_batch_init_state(batch);
          agx_batch_writes_range(batch, agx_resource(resource), offset, size);
          libagx_fill(batch, agx_1d(size / 4), AGX_BARRIER_ALL,
@@ -2970,6 +3044,7 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    util_dynarray_init(&ctx->writer, ctx);
    util_dynarray_init(&ctx->global_buffers, ctx);
+   util_dynarray_init(&ctx->pending.batches, ctx);
 
    pctx->stream_uploader = u_upload_create_default(pctx);
    if (!pctx->stream_uploader) {
@@ -2978,6 +3053,23 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    }
    pctx->const_uploader = pctx->stream_uploader;
 
+   struct agx_device *dev = agx_device(screen);
+   if (screen->caps.query_timestamp || screen->caps.query_time_elapsed) {
+      size_t timestamps_size = sizeof(struct agx_timestamps) * AGX_MAX_BATCHES;
+
+      /* The kernel requires that timestamp buffers are SHARED. */
+      ctx->timestamps =
+         agx_bo_create(dev, timestamps_size, 0,
+                       AGX_BO_WRITEBACK | AGX_BO_SHARED, "Timestamp buffer");
+      if (!ctx->timestamps ||
+          agx_bind_timestamps(dev, ctx->timestamps, &ctx->timestamp_handle)) {
+         agx_bo_unreference(dev, ctx->timestamps);
+         u_upload_destroy(pctx->stream_uploader);
+         ralloc_free(ctx);
+         return NULL;
+      }
+   }
+
    enum drm_asahi_priority priority = DRM_ASAHI_PRIORITY_MEDIUM;
 
    if (flags & PIPE_CONTEXT_LOW_PRIORITY)
@@ -2985,21 +3077,33 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    else if (flags & (PIPE_CONTEXT_HIGH_PRIORITY | PIPE_CONTEXT_REALTIME_PRIORITY))
       priority = DRM_ASAHI_PRIORITY_HIGH;
 
-   ctx->queue_id = agx_create_async_command_queue(agx_device(screen), priority,
-                                                  &ctx->async_submit);
-
-   /* HIGH requires backend support and CAP_SYS_NICE or DRM master;
-    * otherwise fall back to MEDIUM.
+   /* Kernel queues come from a device-wide pool shared by every client, and
+    * many contexts never submit (share-group roots, probes). Create the
+    * queue at the first submission (agx_batch_submit), as Borealis does.
+    * HIGH needs backend support and CAP_SYS_NICE or DRM master, which only
+    * creating a queue tells; settle it now so the reported priority is the
+    * one the context gets, falling back to MEDIUM. The debug shared queue
+    * keeps its creator's priority, so it is created here too.
     */
-   if (ctx->queue_id == UINT32_MAX && priority == DRM_ASAHI_PRIORITY_HIGH) {
-      priority = DRM_ASAHI_PRIORITY_MEDIUM;
+   ctx->queue_id = UINT32_MAX;
+   if (priority == DRM_ASAHI_PRIORITY_HIGH ||
+       (agx_device(screen)->debug & AGX_DBG_1QUEUE)) {
       ctx->queue_id = agx_create_async_command_queue(
          agx_device(screen), priority, &ctx->async_submit);
-   }
-   if (ctx->queue_id == UINT32_MAX) {
-      u_upload_destroy(pctx->stream_uploader);
-      ralloc_free(ctx);
-      return NULL;
+      if (ctx->queue_id == UINT32_MAX && priority == DRM_ASAHI_PRIORITY_HIGH) {
+         priority = DRM_ASAHI_PRIORITY_MEDIUM;
+         ctx->queue_id = agx_create_async_command_queue(
+            agx_device(screen), priority, &ctx->async_submit);
+      }
+      if (ctx->queue_id == UINT32_MAX) {
+         if (ctx->timestamps) {
+            dev->ops.bo_unbind_object(dev, ctx->timestamp_handle);
+            agx_bo_unreference(dev, ctx->timestamps);
+         }
+         u_upload_destroy(pctx->stream_uploader);
+         ralloc_free(ctx);
+         return NULL;
+      }
    }
    if (agx_device(screen)->debug & AGX_DBG_1QUEUE)
       priority = agx_device(screen)->queue_priority;
@@ -3013,8 +3117,9 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    /* Sibling kernel queues are created on first use (agx_batch.c). Without
     * the private cumulative anchor that keeps completion ordered across
-    * them, the context keeps to its own queue. A kernel that overlaps
-    * independent compute on the context's own queue needs the anchor alone. */
+    * them, the context keeps to its own queue. Sibling 0 is the context's
+    * own queue: UINT32_MAX until the first submission creates it, unless
+    * created above. */
    ctx->sib.id[0] = ctx->queue_id;
    for (unsigned i = 1; i < ARRAY_SIZE(ctx->sib.id); ++i)
       ctx->sib.id[i] = UINT32_MAX;
@@ -3082,20 +3187,6 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    ctx->blitter = util_blitter_create(pctx);
    ctx->compute_blitter.blit_cs = asahi_blit_key_table_create(ctx);
-
-   struct agx_device *dev = agx_device(screen);
-   if (screen->caps.query_timestamp || screen->caps.query_time_elapsed) {
-      size_t timestamps_size = sizeof(struct agx_timestamps) * AGX_MAX_BATCHES;
-
-      /* The kernel requires that timestamp buffers are SHARED. */
-      ctx->timestamps =
-         agx_bo_create(dev, timestamps_size, 0, AGX_BO_WRITEBACK | AGX_BO_SHARED,
-                       "Timestamp buffer");
-      assert(ctx->timestamps);
-
-      ret = agx_bind_timestamps(dev, ctx->timestamps, &ctx->timestamp_handle);
-      assert(!ret);
-   }
 
    /* Sync object/FD used for NATIVE_FENCE_FD. */
    ctx->in_sync_fd = -1;
@@ -3166,9 +3257,12 @@ agx_get_device_vendor(struct pipe_screen *pscreen)
 static const char *
 agx_get_name(struct pipe_screen *pscreen)
 {
-   struct agx_device *dev = agx_device(pscreen);
+   struct agx_screen *screen = agx_screen(pscreen);
 
-   return dev->name;
+   if (screen->renderer_name[0])
+      return screen->renderer_name;
+
+   return screen->dev.name;
 }
 
 static void
@@ -3375,10 +3469,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
     */
    struct agx_device *dev = agx_device(pscreen);
    const bool timestamps =
-      agx_params_g18g_bringup_supported(&dev->params) ||
-            dev->chip == AGX_CHIP_G17S || dev->chip == AGX_CHIP_G17C
-         ? agx_kernel_binds_timestamps(dev)
-         : !agx_params_m5_supported(&dev->params);
+      agx_chip_hal300_path(dev->chip) ? agx_kernel_binds_timestamps(dev) : true;
    caps->query_timestamp = timestamps;
    caps->query_time_elapsed = timestamps;
    caps->query_so_overflow = true;
@@ -3785,7 +3876,9 @@ static void
 agx_resource_set_stencil(struct pipe_resource *prsrc,
                          struct pipe_resource *stencil)
 {
-   agx_resource(prsrc)->separate_stencil = agx_resource(stencil);
+   struct agx_resource *rsrc = agx_resource(prsrc);
+   rsrc->separate_stencil = agx_resource(stencil);
+   agx_resource_bump_desc_generation(rsrc);
 }
 
 static struct pipe_resource *
@@ -3869,7 +3962,7 @@ agx_get_cl_cts_version(struct pipe_screen *pscreen)
    /* https://www.khronos.org/conformance/adopters/conformant-products/opencl#submission_433
     * https://www.khronos.org/conformance/adopters/conformant-products/opencl#submission_471
     */
-   if (dev->params.gpu_generation < 15)
+   if (agx_chip_isa(dev->chip) == AGX_ISA_AGX2)
       return "v2026-03-25-00";
 
    return NULL;
@@ -3918,9 +4011,19 @@ agx_screen_create(int fd, struct renderonly *ro,
 
    /* Forward no16 flag from driconf. This must happen after opening the device,
     * since agx_open_device sets debug.
+    * LEGACY-ASAHI(2027-02-28): accept asahi_* driconf names alongside aurora_*.
     */
-   if (driQueryOptionb(config->options, "asahi_no_fp16"))
+   if (driQueryOptionb(config->options, "aurora_no_fp16") ||
+       driQueryOptionb(config->options, "asahi_no_fp16"))
       agx_screen->dev.debug |= AGX_DBG_NO16;
+
+   if (driQueryOptionb(config->options, "aurora_hide_apple_renderer") ||
+       driQueryOptionb(config->options, "asahi_hide_apple_renderer")) {
+      const struct agx_device *dev = &agx_screen->dev;
+      snprintf(agx_screen->renderer_name, sizeof(agx_screen->renderer_name),
+               "AGX G%u%c %02X", dev->params.gpu_generation,
+               dev->params.gpu_variant, dev->params.gpu_revision + 0xA0);
+   }
 
    /* G18G's packer has grounded half-precision forms for only part of what
     * mediump lowering produces (half FSEL/ADD/FMA with immediates or abs
@@ -3958,6 +4061,7 @@ agx_screen_create(int fd, struct renderonly *ro,
    screen->resource_from_handle = agx_resource_from_handle;
    screen->resource_get_handle = agx_resource_get_handle;
    screen->resource_get_param = agx_resource_get_param;
+   screen->prefer_pbo_upload_draw = agx_prefer_pbo_upload_draw;
    screen->resource_create_with_modifiers = agx_resource_create_with_modifiers;
    screen->set_damage_region = agx_resource_set_damage_region;
    screen->get_timestamp = agx_get_timestamp;
@@ -4007,6 +4111,12 @@ agx_screen_create(int fd, struct renderonly *ro,
    {
       struct agx_bo *bo =
          agx_bo_create(&agx_screen->dev, 16384, 0, 0, "Rodata");
+      if (!bo) {
+         /* The caller keeps renderonly when screen creation fails. */
+         agx_screen->dev.ro = NULL;
+         agx_destroy_screen(screen);
+         return NULL;
+      }
 
       agx_pack_txf_sampler((struct agx_sampler_packed *)agx_bo_map(bo));
 
