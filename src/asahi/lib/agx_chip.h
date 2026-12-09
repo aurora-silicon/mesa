@@ -1246,6 +1246,25 @@ agx_chip_has_astc_hdr(enum agx_chip chip)
 }
 
 /*
+ * Whether Borealis exposes
+ * VkPhysicalDeviceVulkan12Features::vulkanMemoryModelAvailabilityVisibilityChains.
+ * SPIR-V MakeAvailable / MakeVisible semantics lower via
+ * vtn_split_barrier_semantics() to NIR_MEMORY_MAKE_AVAILABLE /
+ * NIR_MEMORY_MAKE_VISIBLE barriers, and AGX3B barrier lowering in
+ * agx_compile.c emits core-wide AGX3_BARRIER_SCOPE_DEVICE_FENCE and
+ * AGX3_BARRIER_SCOPE_TEXTURE_FENCE[_WAIT] fences (plus
+ * AGX3_BARRIER_SCOPE_THREADGROUP_FENCE for shared memory) so availability and
+ * visibility operations compose transitively across invocations and scopes.
+ * Qualified on native AGX3 (G15/G16/G17P); AGX2 and HAL300 chips (M5, G18G)
+ * stay off until qualified on their hardware.
+ */
+static inline bool
+agx_chip_has_vmm_avail_vis_chains(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
+/*
  * Whether Borealis exposes VK_EXT_shader_atomic_float2 16-bit float atomics
  * (shaderBufferFloat16Atomics/AtomicAdd/AtomicMinMax and
  * shaderSharedFloat16Atomics/AtomicAdd/AtomicMinMax). 16-bit atomic exchange,
