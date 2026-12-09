@@ -14,6 +14,7 @@
 #include "hk_physical_device.h"
 
 #include "asahi/lib/agx_bo.h"
+#include "util/simple_mtx.h"
 #include "util/u_atomic.h"
 #include "vk_common_entrypoints.h"
 
@@ -1032,4 +1033,73 @@ hk_GetDeviceMemoryOpaqueCaptureAddress(
    VK_FROM_HANDLE(hk_device_memory, memory, pInfo->memory);
 
    return hk_device_memory_addr(memory);
+}
+
+static simple_mtx_t hk_memory_shader_reach_lock = SIMPLE_MTX_INITIALIZER;
+
+/* A buffer or a storage image is bound to bytes [lo, hi) of the memory's BO:
+ * a shader can write them from now on (struct hk_memory_shader_reach).
+ * other_address: the binding has a GPU address of its own. */
+void
+hk_device_memory_note_binding(struct hk_device_memory *mem, uint64_t lo,
+                              uint64_t hi, bool other_address)
+{
+   struct hk_memory_shader_reach *r = &mem->shader_reach;
+
+   simple_mtx_lock(&hk_memory_shader_reach_lock);
+   if (other_address)
+      r->other_address = true;
+   if (!r->all && lo < hi) {
+      /* The kept ranges neither overlap nor touch, so the ones the new range
+       * takes in are found in one pass. */
+      unsigned kept = 0;
+      for (unsigned i = 0; i < r->count; ++i) {
+         if (r->ranges[i].lo <= hi && lo <= r->ranges[i].hi) {
+            lo = MIN2(lo, r->ranges[i].lo);
+            hi = MAX2(hi, r->ranges[i].hi);
+         } else {
+            r->ranges[kept++] = r->ranges[i];
+         }
+      }
+      if (kept == HK_MEMORY_SHADER_RANGES) {
+         r->all = true;
+      } else {
+         r->ranges[kept].lo = lo;
+         r->ranges[kept].hi = hi;
+         kept++;
+      }
+      r->count = kept;
+   }
+   simple_mtx_unlock(&hk_memory_shader_reach_lock);
+}
+
+/* Whether the writes command buffers record by GPU address are all the GPU
+ * writes bytes [lo, hi) of the memory's BO can get: false when the bytes are
+ * mapped at a second address or outside this device, and, with `shaders`,
+ * when a shader whose bindings are not known could write them. Only what is
+ * bound when this is asked counts, so it is asked when the work is
+ * submitted. */
+bool
+hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
+                                     uint64_t lo, uint64_t hi, bool shaders)
+{
+   const struct hk_memory_shader_reach *r = &mem->shader_reach;
+
+   if ((mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR)) ||
+       mem->vk.import_handle_type || mem->vk.export_handle_types ||
+       mem->vk.host_ptr || mem->alias_import || mem->host_alias_tracked ||
+       mem->alias_fd)
+      return false;
+
+   bool recorded = true;
+   simple_mtx_lock(&hk_memory_shader_reach_lock);
+   if (r->other_address) {
+      recorded = false;
+   } else if (shaders) {
+      recorded = !r->all;
+      for (unsigned i = 0; i < r->count && recorded; ++i)
+         recorded = !(r->ranges[i].lo < hi && lo < r->ranges[i].hi);
+   }
+   simple_mtx_unlock(&hk_memory_shader_reach_lock);
+   return recorded;
 }
