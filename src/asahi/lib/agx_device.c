@@ -1125,18 +1125,18 @@ agx_open_device(void *memctx, struct agx_device *dev)
          goto fail;
       }
 
-      if (!strcmp(version->name, "aurora") && version->version_major > 2) {
+      /* aurora_drm.h describes UAPI 3 (DRM driver "aurora" 3.x) only. */
+      if (!strcmp(version->name, "aurora") && version->version_major != 3) {
          fprintf(stderr, "Unsupported Aurora DRM UAPI major version %d\n",
                  version->version_major);
          drmFreeVersion(version);
          goto fail;
-      } else if (!strcmp(version->name, "aurora") &&
-                 version->version_major == 2) {
+      } else if (!strcmp(version->name, "aurora")) {
          dev->is_virtio = false;
          dev->render_rsrc_spec_hi = true;
          dev->ops = agx_aurora_v2_ops;
          if (!agx_aurora_v2_open_device(dev)) {
-            fprintf(stderr, "Error initializing Aurora v2.0 DRM backend\n");
+            fprintf(stderr, "Error initializing Aurora DRM backend\n");
             drmFreeVersion(version);
             goto fail;
          }

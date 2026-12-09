@@ -2,9 +2,10 @@
  * Copyright (C) Aurora Silicon Contributors
  * SPDX-License-Identifier: MIT
  *
- * Host unit tests for agx_aurora_v2_submit() error recovery against the
- * drm/aurora per-packet consumer advance model, and for the translation of
- * DRM_ASAHI_SET_COMPUTE_RESOURCES into DRM_AURORA_SUB_RESOURCES.
+ * Host unit tests for agx_aurora_v2_submit() against the drm/aurora KICK
+ * contract (struct drm_aurora_kick: one KICK per submission, retries go on,
+ * refusals change nothing, other failures resync to ring_cons), and for the
+ * translation of DRM_ASAHI_SET_COMPUTE_RESOURCES into DRM_AURORA_SUB_RESOURCES.
  */
 
 #include <assert.h>
@@ -17,70 +18,62 @@
 #include "agx_device_aurora.h"
 #include "drm-uapi/asahi_drm.h"
 #include "drm-uapi/drm.h"
+#include "util/macros.h"
 
 #define TEST_RING_BYTES 16384u
 
 struct mock_kick_ctx {
    struct drm_aurora_queue_progress *progress;
-   const uint8_t *ring_data;
+   const uint8_t *ring;
    uint32_t ring_bytes;
 
-   /* Per-kick script: for call index `i`, commit `commit_pkts[i]` packets,
-    * then either succeed (`fail_errno[i] == 0`) or fail with `fail_errno[i]`.
-    * Any call past `script_len` commits all remaining packets (up to 32) and
-    * succeeds unless `fail_flush_kick` is set for 0-packet kicks. */
+   /* Per-call script: call `i` commits up to `commit_pkts[i]` packets, then
+    * fails with `fail_errno[i]` (0: commits the rest and succeeds). Calls past
+    * `script_len` commit everything and succeed. */
    unsigned script_len;
    unsigned commit_pkts[4];
    int fail_errno[4];
-   bool fail_flush_kick;
 
    unsigned kick_calls;
-   unsigned flush_kick_calls;
-   unsigned flush_out_sync_count;
-   unsigned binary_signal_calls;
-   uint32_t binary_signal_handles[8];
-   unsigned timeline_signal_calls;
-   uint32_t timeline_signal_handles[8];
-   uint64_t timeline_signal_points[8];
+   uint32_t last_in_sync_count;
+   uint32_t last_out_sync_count;
+   uint64_t last_syncs_ptr;
 
-   uint64_t executed_seqs[128];
+   /* Index of each committed compute packet (from its stream base). */
+   unsigned executed_ids[128];
    unsigned executed_count;
 
    /* DRM_IOCTL_AURORA_GET_INFO reply. */
    struct drm_aurora_device_info info;
 };
 
+static void
+mock_ring_copy(const struct mock_kick_ctx *m, uint32_t off, void *dst,
+               uint32_t len)
+{
+   uint32_t pos = off & (m->ring_bytes - 1);
+   uint32_t first = MIN2(len, m->ring_bytes - pos);
+   memcpy(dst, m->ring + pos, first);
+   if (len > first)
+      memcpy((uint8_t *)dst + first, m->ring, len - first);
+}
+
 static bool
 mock_ring_read_pkt(const struct mock_kick_ctx *m, uint32_t *cons, uint32_t prod,
-                   uint64_t *seq_out)
+                   unsigned *id_out)
 {
    if (*cons == prod)
       return false;
-   uint32_t mask = m->ring_bytes - 1;
-   uint32_t pos = *cons & mask;
    struct drm_aurora_pkt_hdr hdr;
-   uint32_t first = (sizeof(hdr) <= m->ring_bytes - pos)
-                       ? (uint32_t)sizeof(hdr)
-                       : (m->ring_bytes - pos);
-   memcpy(&hdr, m->ring_data + pos, first);
-   if (sizeof(hdr) > first)
-      memcpy((uint8_t *)&hdr + first, m->ring_data, sizeof(hdr) - first);
-
+   mock_ring_copy(m, *cons, &hdr, sizeof(hdr));
    assert(hdr.size_bytes >= sizeof(hdr));
    assert(hdr.size_bytes <= prod - *cons);
 
+   *id_out = UINT32_MAX;
    if (hdr.type == DRM_AURORA_PKT_COMPUTE) {
       struct drm_aurora_pkt_compute body;
-      uint32_t bpos = (*cons + (uint32_t)sizeof(hdr)) & mask;
-      uint32_t bfirst = (sizeof(body) <= m->ring_bytes - bpos)
-                           ? (uint32_t)sizeof(body)
-                           : (m->ring_bytes - bpos);
-      memcpy(&body, m->ring_data + bpos, bfirst);
-      if (sizeof(body) > bfirst)
-         memcpy((uint8_t *)&body + bfirst, m->ring_data, sizeof(body) - bfirst);
-      *seq_out = body.seq;
-   } else {
-      *seq_out = 0;
+      mock_ring_copy(m, *cons + sizeof(hdr), &body, sizeof(body));
+      *id_out = (unsigned)((body.cdm_ctrl_stream_base - 0x10000ull) / 0x100ull);
    }
    *cons += hdr.size_bytes;
    return true;
@@ -92,60 +85,33 @@ mock_ioctl(int fd, unsigned long req, void *arg, void *user)
    (void)fd;
    struct mock_kick_ctx *m = user;
 
-   if (req == DRM_IOCTL_SYNCOBJ_SIGNAL) {
-      const struct drm_syncobj_array *a = arg;
-      const uint32_t *handles = (const uint32_t *)(uintptr_t)a->handles;
-      for (uint32_t i = 0; i < a->count_handles; i++) {
-         assert(m->binary_signal_calls < 8);
-         m->binary_signal_handles[m->binary_signal_calls++] = handles[i];
-      }
-      return 0;
-   }
-   if (req == DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL) {
-      const struct drm_syncobj_timeline_array *a = arg;
-      const uint32_t *handles = (const uint32_t *)(uintptr_t)a->handles;
-      const uint64_t *points = (const uint64_t *)(uintptr_t)a->points;
-      for (uint32_t i = 0; i < a->count_handles; i++) {
-         assert(m->timeline_signal_calls < 8);
-         m->timeline_signal_handles[m->timeline_signal_calls] = handles[i];
-         m->timeline_signal_points[m->timeline_signal_calls] = points[i];
-         m->timeline_signal_calls++;
-      }
-      return 0;
-   }
-
    if (req == DRM_IOCTL_AURORA_GET_INFO) {
       memcpy(arg, &m->info, sizeof(m->info));
       return 0;
    }
 
+   /* Nothing else, the syncobj signal ioctls in particular, is expected. */
    assert(req == DRM_IOCTL_AURORA_KICK);
    const struct drm_aurora_kick *k = arg;
    uint32_t cons =
       __atomic_load_n(&m->progress->ring_cons, __ATOMIC_ACQUIRE);
-   uint32_t pending = k->prod_bytes - cons;
-   assert(pending <= m->ring_bytes);
-
-   if (pending == 0) {
-      m->flush_kick_calls++;
-      m->flush_out_sync_count += k->out_sync_count;
-      if (m->fail_flush_kick) {
-         errno = EIO;
-         return -1;
-      }
-      return 0;
-   }
+   assert(k->prod_bytes - cons <= m->ring_bytes);
 
    unsigned idx = m->kick_calls++;
-   unsigned limit = (idx < m->script_len) ? m->commit_pkts[idx] : 32u;
+   m->last_in_sync_count = k->in_sync_count;
+   m->last_out_sync_count = k->out_sync_count;
+   m->last_syncs_ptr = k->syncs_ptr;
+   unsigned limit = (idx < m->script_len) ? m->commit_pkts[idx] : UINT32_MAX;
    int err = (idx < m->script_len) ? m->fail_errno[idx] : 0;
+   if (!err)
+      limit = UINT32_MAX;
 
    for (unsigned i = 0; i < limit; i++) {
-      uint64_t seq = 0;
-      if (!mock_ring_read_pkt(m, &cons, k->prod_bytes, &seq))
+      unsigned id;
+      if (!mock_ring_read_pkt(m, &cons, k->prod_bytes, &id))
          break;
       assert(m->executed_count < 128);
-      m->executed_seqs[m->executed_count++] = seq;
+      m->executed_ids[m->executed_count++] = id;
       __atomic_store_n(&m->progress->ring_cons, cons, __ATOMIC_RELEASE);
    }
 
@@ -153,6 +119,7 @@ mock_ioctl(int fd, unsigned long req, void *arg, void *user)
       errno = err;
       return -1;
    }
+   assert(cons == k->prod_bytes);
    return 0;
 }
 
@@ -176,12 +143,11 @@ setup_device_and_queue(struct agx_device *dev,
    q->queue_id = 7;
    q->ring_bytes = TEST_RING_BYTES;
    q->prod_bytes = 0;
-   q->next_seq = 1;
-   q->ring_data = ring_buf;
+   q->ring = ring_buf;
    q->progress = progress;
 
    m->progress = progress;
-   m->ring_data = ring_buf;
+   m->ring = ring_buf;
    m->ring_bytes = TEST_RING_BYTES;
 }
 
@@ -190,7 +156,7 @@ teardown_device_and_queue(struct agx_device *dev)
 {
    /* Avoid munmap on stack-allocated test buffers. */
    dev->aurora_v2->queues[0].active = false;
-   dev->aurora_v2->queues[0].ring_map = NULL;
+   dev->aurora_v2->queues[0].ring = NULL;
    dev->aurora_v2->queues[0].progress = NULL;
    agx_aurora_v2_close_device(dev);
 }
@@ -238,10 +204,57 @@ submit_n(struct agx_device *dev, unsigned count,
    return agx_aurora_v2_ops.submit(dev, &sub, NULL);
 }
 
-/* 1. First-kick pure refusal (0 of 4 committed, ENOMEM): rewinds cleanly,
- *    leaves out_syncs untouched, preserves ENOMEM, queue stays usable. */
+/* The next submission runs its own packets only: ids 0..count-1 appended
+ * after `before` executed ones. */
 static void
-test_first_kick_pure_refusal(void)
+check_next_submit_runs_alone(struct agx_device *dev, struct mock_kick_ctx *m,
+                             struct drm_asahi_sync *syncs, uint32_t in_count,
+                             uint32_t out_count)
+{
+   const unsigned before = m->executed_count;
+   assert(submit_n(dev, 2, syncs, in_count, out_count) == 0);
+   assert(m->executed_count == before + 2);
+   assert(m->executed_ids[before] == 0 && m->executed_ids[before + 1] == 1);
+   assert(dev->aurora_v2->queues[0].prod_bytes == m->progress->ring_cons);
+}
+
+/* 1. One KICK carries a whole submission, however many packets, with its in-
+ *    and out-syncs. */
+static void
+test_single_kick(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+
+   struct drm_asahi_sync syncs[3] = {
+      {.sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = 10},
+      {.sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = 11},
+      {.sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ, .handle = 12, .timeline_value = 3},
+   };
+   assert(submit_n(&dev, 40, syncs, 1, 2) == 0);
+   assert(m.kick_calls == 1);
+   assert(m.last_in_sync_count == 1 && m.last_out_sync_count == 2);
+   assert(m.executed_count == 40);
+   for (unsigned i = 0; i < 40; i++)
+      assert(m.executed_ids[i] == i);
+   assert(dev.aurora_v2->queues[0].prod_bytes == progress.ring_cons);
+
+   /* A submission without commands still kicks, for its syncs. */
+   assert(submit_n(&dev, 0, syncs, 1, 2) == 0);
+   assert(m.kick_calls == 2 && m.executed_count == 40);
+   assert(m.last_in_sync_count == 1 && m.last_out_sync_count == 2);
+
+   teardown_device_and_queue(&dev);
+}
+
+/* 2. A refusal (ENOMEM, ENOSPC) commits nothing: the producer offset rewinds,
+ *    the errno is kept, nothing signals the out-syncs, the VM is not marked
+ *    failed and the queue stays usable. */
+static void
+test_refusal(int err)
 {
    struct agx_device dev;
    struct drm_aurora_queue_progress progress;
@@ -255,81 +268,27 @@ test_first_kick_pure_refusal(void)
    };
    m.script_len = 1;
    m.commit_pkts[0] = 0;
-   m.fail_errno[0] = ENOMEM;
+   m.fail_errno[0] = err;
 
    assert(submit_n(&dev, 4, syncs, 0, 2) == -1);
-   assert(errno == ENOMEM);
+   assert(errno == err);
+   assert(m.kick_calls == 1);
    int32_t vm_err = 0;
    assert(!agx_aurora_v2_vm_failed(&dev, &vm_err));
    assert(dev.aurora_v2->queues[0].prod_bytes == 0);
-   assert(dev.aurora_v2->queues[0].next_seq == 1);
-   assert(m.flush_kick_calls == 0);
-   assert(m.binary_signal_calls == 0);
-   assert(m.timeline_signal_calls == 0);
+   assert(m.executed_count == 0);
 
-   /* Queue remains usable and executes new submit starting at seq 1. */
-   assert(submit_n(&dev, 2, syncs, 0, 2) == 0);
-   assert(m.executed_count == 2);
-   assert(m.executed_seqs[0] == 1 && m.executed_seqs[1] == 2);
-
+   check_next_submit_runs_alone(&dev, &m, syncs, 0, 2);
    teardown_device_and_queue(&dev);
 }
 
-/* 2. First-kick partial commit (3 of 6 committed, then fails with ENOMEM):
- *    prod_bytes resyncs to ring_cons (no wrap/ENOSPC), ENOMEM -> EIO,
- *    out_syncs flushed via 0-pkt kick (and fallback syncobj signal when flush
- *    fails), unconsumed packets 4..6 are never replayed by next submit. */
+/* 3. A failure after part of the submission committed: the producer offset
+ *    resyncs to ring_cons so the dropped packets never run, and a refusal
+ *    errno becomes EIO (the kernel already reports it so; Mesa holds to it
+ *    whatever the kernel says). The out-syncs carry the kernel's failed fence:
+ *    Mesa signals nothing itself. */
 static void
-test_first_kick_partial_commit(bool fail_flush)
-{
-   struct agx_device dev;
-   struct drm_aurora_queue_progress progress;
-   uint8_t ring_buf[TEST_RING_BYTES];
-   struct mock_kick_ctx m;
-   setup_device_and_queue(&dev, &progress, ring_buf, &m);
-
-   struct drm_asahi_sync syncs[2] = {
-      {.sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = 31},
-      {.sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ, .handle = 32, .timeline_value = 9},
-   };
-   m.script_len = 1;
-   m.commit_pkts[0] = 3;
-   m.fail_errno[0] = ENOMEM;
-   m.fail_flush_kick = fail_flush;
-
-   assert(submit_n(&dev, 6, syncs, 0, 2) == -1);
-   assert(errno == EIO); /* ENOMEM after partial commit must not be retryable */
-   int32_t vm_err = 0;
-   assert(agx_aurora_v2_vm_failed(&dev, &vm_err) && vm_err == -EIO);
-   assert(m.executed_count == 3);
-   assert(dev.aurora_v2->queues[0].prod_bytes == progress.ring_cons);
-   assert(dev.aurora_v2->queues[0].prod_bytes > 0);
-   assert(m.flush_kick_calls == 1);
-   assert(m.flush_out_sync_count == 2);
-   if (fail_flush) {
-      assert(m.binary_signal_calls == 1 && m.binary_signal_handles[0] == 31);
-      assert(m.timeline_signal_calls == 1 &&
-             m.timeline_signal_handles[0] == 32 &&
-             m.timeline_signal_points[0] == 9);
-   } else {
-      assert(m.binary_signal_calls == 0 && m.timeline_signal_calls == 0);
-   }
-
-   /* Next submit must succeed (no ENOSPC wrap) and run ONLY its 2 packets
-    * (seq 7, 8), never replaying abandoned packets 4..6. */
-   assert(submit_n(&dev, 2, syncs, 0, 2) == 0);
-   assert(m.executed_count == 5);
-   assert(m.executed_seqs[3] == 7 && m.executed_seqs[4] == 8);
-   assert(dev.aurora_v2->queues[0].prod_bytes == progress.ring_cons);
-
-   teardown_device_and_queue(&dev);
-}
-
-/* 3. Multi-kick (>32 packets: 40 total): kick 1 commits 32 packets, kick 2
- *    commits 3 of 8 then fails with E2BIG (or ENOMEM -> EIO). Unconsumed tail
- *    packets 36..40 must be discarded, out_syncs signalled, queue usable. */
-static void
-test_later_kick_partial_commit(bool fail_flush)
+test_partial_failure(int err, unsigned total, unsigned committed)
 {
    struct agx_device dev;
    struct drm_aurora_queue_progress progress;
@@ -338,46 +297,31 @@ test_later_kick_partial_commit(bool fail_flush)
    setup_device_and_queue(&dev, &progress, ring_buf, &m);
 
    struct drm_asahi_sync syncs[3] = {
-      {.sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = 10}, /* in_sync */
-      {.sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = 41}, /* out_sync 0 */
+      {.sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = 10},
+      {.sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = 41},
       {.sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ, .handle = 42, .timeline_value = 12},
    };
-   m.script_len = 2;
-   m.commit_pkts[0] = 32;
-   m.fail_errno[0] = 0;
-   m.commit_pkts[1] = 3;
-   m.fail_errno[1] = ENOMEM;
-   m.fail_flush_kick = fail_flush;
+   m.script_len = 1;
+   m.commit_pkts[0] = committed;
+   m.fail_errno[0] = err;
 
-   assert(submit_n(&dev, 40, syncs, 1, 2) == -1);
-   assert(errno == EIO);
-   int32_t vm_err = 0;
-   assert(agx_aurora_v2_vm_failed(&dev, &vm_err) && vm_err == -EIO);
-   assert(m.kick_calls == 2);
-   assert(m.executed_count == 35);
+   assert(submit_n(&dev, total, syncs, 1, 2) == -1);
+   assert(errno == ((err == ENOMEM || err == ENOSPC) ? EIO : err));
+   assert(m.kick_calls == 1);
+   assert(m.last_in_sync_count == 1 && m.last_out_sync_count == 2);
+   assert(m.executed_count == committed);
    assert(dev.aurora_v2->queues[0].prod_bytes == progress.ring_cons);
-   assert(m.flush_kick_calls == 1);
-   assert(m.flush_out_sync_count == 2);
-   if (fail_flush) {
-      assert(m.binary_signal_calls == 1 && m.binary_signal_handles[0] == 41);
-      assert(m.timeline_signal_calls == 1 &&
-             m.timeline_signal_handles[0] == 42 &&
-             m.timeline_signal_points[0] == 12);
-   }
+   assert((progress.ring_cons > 0) == (committed > 0));
 
-   /* Next submit runs ONLY its 2 new packets (seq 41, 42); abandoned 36..40
-    * are overwritten and never executed. */
-   assert(submit_n(&dev, 2, syncs, 1, 2) == 0);
-   assert(m.executed_count == 37);
-   assert(m.executed_seqs[35] == 41 && m.executed_seqs[36] == 42);
-
+   check_next_submit_runs_alone(&dev, &m, syncs, 1, 2);
    teardown_device_and_queue(&dev);
 }
 
-/* 4. Multi-kick no-progress EIO: kick 1 returns 0 without advancing ring_cons.
- *    Must resync prod_bytes, signal out_syncs, return EIO, and keep queue usable. */
+/* 4. EAGAIN after a partial commit is retried with the same arguments and
+ *    goes on from ring_cons: every packet runs once and the syncs travel
+ *    with each call. */
 static void
-test_no_progress_eio(void)
+test_retry_goes_on(void)
 {
    struct agx_device dev;
    struct drm_aurora_queue_progress progress;
@@ -385,29 +329,26 @@ test_no_progress_eio(void)
    struct mock_kick_ctx m;
    setup_device_and_queue(&dev, &progress, ring_buf, &m);
 
-   struct drm_asahi_sync syncs[1] = {
+   struct drm_asahi_sync syncs[2] = {
+      {.sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = 10},
       {.sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = 55},
    };
-   m.script_len = 1;
-   m.commit_pkts[0] = 0;
-   m.fail_errno[0] = 0; /* succeeds without advancing cons -> triggers EIO */
-   m.fail_flush_kick = true;
+   m.script_len = 2;
+   m.commit_pkts[0] = 32;
+   m.fail_errno[0] = EAGAIN;
+   m.commit_pkts[1] = 0;
+   m.fail_errno[1] = EINTR;
 
-   assert(submit_n(&dev, 40, syncs, 0, 1) == -1);
-   assert(errno == EIO);
-   int32_t vm_err = 0;
-   assert(agx_aurora_v2_vm_failed(&dev, &vm_err) && vm_err == -EIO);
+   assert(submit_n(&dev, 40, syncs, 1, 1) == 0);
+   assert(m.kick_calls == 3);
+   assert(m.last_in_sync_count == 1 && m.last_out_sync_count == 1);
+   assert(m.executed_count == 40);
+   for (unsigned i = 0; i < 40; i++)
+      assert(m.executed_ids[i] == i);
    assert(dev.aurora_v2->queues[0].prod_bytes == progress.ring_cons);
-   assert(m.binary_signal_calls == 1 && m.binary_signal_handles[0] == 55);
-
-   /* Queue stays usable for subsequent submits. */
-   assert(submit_n(&dev, 2, syncs, 0, 1) == 0);
-   assert(m.executed_count == 2);
-   assert(m.executed_seqs[0] == 41 && m.executed_seqs[1] == 42);
 
    teardown_device_and_queue(&dev);
 }
-
 
 /* Command-stream builder for mixed SET_COMPUTE_RESOURCES / COMPUTE streams. */
 struct cmd_stream {
@@ -472,7 +413,6 @@ struct ring_compute {
    uint32_t size;
    bool has_resources;
    struct drm_aurora_sub_hdr sub;
-   struct drm_aurora_sub_resources res;
    struct drm_aurora_compute_program progs[512];
 };
 
@@ -494,10 +434,10 @@ ring_read_compute(const uint8_t *ring, uint32_t off, struct ring_compute *out)
          assert(!out->has_resources);
          out->has_resources = true;
          out->sub = sub;
-         memcpy(&out->res, ring + p + sizeof(sub), sizeof(out->res));
-         assert(out->res.program_count <= 512);
-         memcpy(out->progs, ring + p + sizeof(sub) + sizeof(out->res),
-                out->res.program_count * sizeof(out->progs[0]));
+         assert(sub.count <= 512);
+         assert(sub.size_bytes == sizeof(sub) + sub.count * sizeof(out->progs[0]));
+         memcpy(out->progs, ring + p + sizeof(sub),
+                sub.count * sizeof(out->progs[0]));
       }
       p += sub.size_bytes;
    }
@@ -511,11 +451,7 @@ check_resources(const struct ring_compute *rc, unsigned count)
    assert(rc->has_resources);
    assert(rc->sub.count == count);
    assert(rc->sub.size_bytes == sizeof(struct drm_aurora_sub_hdr) +
-                                   sizeof(struct drm_aurora_sub_resources) +
                                    count * sizeof(struct drm_aurora_compute_program));
-   assert(rc->res.sma_units == 0 && rc->res.mesh_storage_bytes == 0 &&
-          rc->res.task_storage_bytes == 0 && rc->res.scratch_bytes == 0);
-   assert(rc->res.program_count == count);
    for (unsigned i = 0; i < count; i++) {
       const struct drm_asahi_compute_program want = test_program(i);
       const struct drm_aurora_compute_program *got = &rc->progs[i];
@@ -556,7 +492,7 @@ test_compute_resources_emission(void)
    assert(submit_stream(&dev, &cs) == 0);
    assert(m.executed_count == 4);
    for (unsigned i = 0; i < 4; i++)
-      assert(m.executed_seqs[i] == i + 1);
+      assert(m.executed_ids[i] == i);
 
    struct ring_compute rc;
    uint32_t off = 0;
@@ -599,7 +535,6 @@ test_compute_resources_refusals(void)
    stream_compute(&cs, 0);
    assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
    assert(dev.aurora_v2->queues[0].prod_bytes == 0);
-   assert(dev.aurora_v2->queues[0].next_seq == 1);
    assert(m.kick_calls == 0);
    memset(&cs, 0, sizeof(cs));
    stream_push(&cs, DRM_ASAHI_SET_COMPUTE_RESOURCES, NULL, 0);
@@ -620,17 +555,15 @@ test_compute_resources_refusals(void)
    /* The most programs one packet holds, then one more. */
    const unsigned fit =
       (DRM_AURORA_MAX_PKT_BYTES - sizeof(struct drm_aurora_pkt_hdr) -
-       sizeof(struct drm_aurora_pkt_compute) - sizeof(struct drm_aurora_sub_hdr) -
-       sizeof(struct drm_aurora_sub_resources)) /
+       sizeof(struct drm_aurora_pkt_compute) - sizeof(struct drm_aurora_sub_hdr)) /
       sizeof(struct drm_aurora_compute_program);
-   assert(fit == 508);
+   assert(fit == 509);
    memset(&cs, 0, sizeof(cs));
    stream_compute(&cs, 0);
    stream_push(&cs, DRM_ASAHI_SET_COMPUTE_RESOURCES, many, (fit + 1) * sizeof(many[0]));
    stream_compute(&cs, 1);
    assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
    assert(dev.aurora_v2->queues[0].prod_bytes == 0 && m.kick_calls == 0);
-   assert(dev.aurora_v2->queues[0].next_seq == 1);
 
    memset(&cs, 0, sizeof(cs));
    stream_push(&cs, DRM_ASAHI_SET_COMPUTE_RESOURCES, many, fit * sizeof(many[0]));
@@ -673,12 +606,14 @@ test_compute_resources_feature(void)
 int
 main(void)
 {
-   test_first_kick_pure_refusal();
-   test_first_kick_partial_commit(false);
-   test_first_kick_partial_commit(true);
-   test_later_kick_partial_commit(false);
-   test_later_kick_partial_commit(true);
-   test_no_progress_eio();
+   test_single_kick();
+   test_refusal(ENOMEM);
+   test_refusal(ENOSPC);
+   test_partial_failure(ENOMEM, 6, 3);
+   test_partial_failure(ENOSPC, 40, 35);
+   test_partial_failure(EIO, 40, 0);
+   test_partial_failure(EINVAL, 40, 33);
+   test_retry_goes_on();
    test_compute_resources_emission();
    test_compute_resources_refusals();
    test_compute_resources_feature();

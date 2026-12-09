@@ -2,10 +2,10 @@
  * Copyright (C) Aurora Silicon Contributors
  * SPDX-License-Identifier: MIT
  *
- * Clean-slate Mesa v2.0 UAPI backend for drivers/gpu/drm/aurora.
+ * Mesa backend for drivers/gpu/drm/aurora (aurora_drm.h, UAPI 3).
  *
- * Translates agx_device_ops_t onto the pure v2.0 aurora_drm.h UAPI:
- * - Zero-copy shared-memory submission rings + 32-byte KICK doorbell
+ * Translates agx_device_ops_t onto the aurora_drm.h UAPI:
+ * - Zero-copy shared-memory submission rings + one 32-byte KICK per submission
  * - Zero-ioctl VM fault detection via RO vm_status_page mmap
  * - Atomic GEM_CREATE + BIND_ON_CREATE (1 ioctl per BO)
  * - Single-lock batched VM_BIND with native zero/scratch sparse tiles
@@ -32,55 +32,15 @@ static inline int
 agx_aurora_v2_ioctl(struct agx_device *dev, unsigned long req, void *arg)
 {
    struct agx_aurora_v2_state *st = dev->aurora_v2;
-   if (st && st->ioctl_fn)
-      return st->ioctl_fn(dev->fd, req, arg, st->ioctl_user);
-   return drmIoctl(dev->fd, req, arg);
-}
+   if (!st || !st->ioctl_fn)
+      return drmIoctl(dev->fd, req, arg);
 
-static void
-agx_aurora_v2_signal_out_syncs(struct agx_device *dev,
-                               struct agx_aurora_v2_queue *q,
-                               uint32_t cons_now,
-                               const struct drm_aurora_sync *out_syncs,
-                               uint32_t out_sync_count)
-{
-   if (!out_sync_count || !out_syncs)
-      return;
-
-   /* First try a zero-packet flush KICK at prod_bytes == cons_now so the kernel
-    * attaches its cumulative fence covering already-committed work on this
-    * queue to every binary and timeline out-sync. */
-   struct drm_aurora_kick flush = {
-      .queue_id = q->queue_id,
-      .prod_bytes = cons_now,
-      .in_sync_count = 0,
-      .out_sync_count = out_sync_count,
-      .syncs_ptr = (uintptr_t)out_syncs,
-   };
-   if (agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_KICK, &flush) == 0)
-      return;
-
-   /* If the flush KICK itself fails (e.g. lost/faulted queue), signal each
-    * output syncobj directly so downstream waiters never hang. */
-   for (uint32_t i = 0; i < out_sync_count; i++) {
-      if (out_syncs[i].sync_type == DRM_AURORA_SYNC_TIMELINE_SYNCOBJ) {
-         uint32_t handle = out_syncs[i].handle;
-         uint64_t point = out_syncs[i].timeline_value;
-         struct drm_syncobj_timeline_array sig = {
-            .handles = (uintptr_t)&handle,
-            .points = (uintptr_t)&point,
-            .count_handles = 1,
-         };
-         (void)agx_aurora_v2_ioctl(dev, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &sig);
-      } else {
-         uint32_t handle = out_syncs[i].handle;
-         struct drm_syncobj_array sig = {
-            .handles = (uintptr_t)&handle,
-            .count_handles = 1,
-         };
-         (void)agx_aurora_v2_ioctl(dev, DRM_IOCTL_SYNCOBJ_SIGNAL, &sig);
-      }
-   }
+   /* Retried like drmIoctl() does. */
+   int ret;
+   do {
+      ret = st->ioctl_fn(dev->fd, req, arg, st->ioctl_user);
+   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+   return ret;
 }
 
 static inline struct agx_aurora_v2_queue *
@@ -102,9 +62,9 @@ agx_aurora_v2_ring_write(struct agx_aurora_v2_queue *q, const void *src,
    uint32_t pos = q->prod_bytes & mask;
    uint32_t first = MIN2(len, q->ring_bytes - pos);
 
-   memcpy(q->ring_data + pos, src, first);
+   memcpy(q->ring + pos, src, first);
    if (len > first)
-      memcpy(q->ring_data, (const uint8_t *)src + first, len - first);
+      memcpy(q->ring, (const uint8_t *)src + first, len - first);
    q->prod_bytes += len;
 }
 
@@ -112,10 +72,7 @@ static bool
 agx_aurora_v2_ring_has_space(const struct agx_aurora_v2_queue *q,
                              uint32_t needed)
 {
-   uint32_t cons = q->progress
-                      ? __atomic_load_n(&q->progress->ring_cons,
-                                        __ATOMIC_ACQUIRE)
-                      : q->prod_bytes;
+   uint32_t cons = __atomic_load_n(&q->progress->ring_cons, __ATOMIC_ACQUIRE);
    uint32_t used = q->prod_bytes - cons;
    return used <= q->ring_bytes && needed <= q->ring_bytes - used;
 }
@@ -149,8 +106,8 @@ agx_aurora_v2_close_device(struct agx_device *dev)
          continue;
       if (q->progress)
          munmap((void *)q->progress, st->info.vm_page_size ?: 16384);
-      if (q->ring_map)
-         munmap(q->ring_map, DRM_AURORA_RING_DATA_OFFSET + q->ring_bytes);
+      if (q->ring)
+         munmap(q->ring, q->ring_bytes);
       q->active = false;
    }
    simple_mtx_unlock(&st->queues_lock);
@@ -174,13 +131,6 @@ agx_aurora_v2_vm_failed(struct agx_device *dev, int32_t *error)
    struct agx_aurora_v2_state *st = dev->aurora_v2;
    if (!st)
       return false;
-
-   int32_t local_err = __atomic_load_n(&st->local_vm_err, __ATOMIC_ACQUIRE);
-   if (local_err != 0) {
-      if (error)
-         *error = local_err;
-      return true;
-   }
 
    if (!st->vm_status)
       return false;
@@ -266,7 +216,7 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
                 DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS |
                 DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
                 DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS |
-                DRM_ASAHI_FEATURE_GEM_RESIDENCY |
+                DRM_ASAHI_FEATURE_GEM_RESIDENCY | /* everything stays resident */
                 DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT |
                 DRM_ASAHI_FEATURE_USERPTR |
                 DRM_ASAHI_FEATURE_USERPTR_NO_MEMLOCK |
@@ -524,21 +474,6 @@ agx_aurora_v2_bo_mmap(struct agx_device *dev, struct agx_bo *bo,
    }
 }
 
-static int
-agx_aurora_v2_bo_madvise(struct agx_device *dev, uint32_t handle, bool dontneed,
-                         bool *retained)
-{
-   struct drm_aurora_gem_control args = {
-      .handle = handle,
-      .op = dontneed ? DRM_AURORA_GEM_CTRL_MADVISE_DONTNEED
-                     : DRM_AURORA_GEM_CTRL_MADVISE_WILLNEED,
-   };
-   if (drmIoctl(dev->fd, DRM_IOCTL_AURORA_GEM_CONTROL, &args))
-      return -errno;
-   *retained = args.retained != 0;
-   return 0;
-}
-
 int
 agx_aurora_v2_bo_userptr(struct agx_device *dev, void *ptr, size_t size,
                          bool read_only, uint32_t *handle)
@@ -556,23 +491,23 @@ agx_aurora_v2_bo_userptr(struct agx_device *dev, void *ptr, size_t size,
    return 0;
 }
 
+/* drm/aurora has no shrinker: every BO stays resident, so a request to keep
+ * one resident always holds. */
 int
 agx_aurora_v2_bo_set_resident(struct agx_device *dev, uint32_t handle,
                               bool keep)
 {
-   struct drm_aurora_gem_control args = {
-      .handle = handle,
-      .op = keep ? DRM_AURORA_GEM_CTRL_RESIDENCY_KEEP
-                 : DRM_AURORA_GEM_CTRL_RESIDENCY_NORMAL,
-   };
-   return drmIoctl(dev->fd, DRM_IOCTL_AURORA_GEM_CONTROL, &args) ? -errno : 0;
+   (void)dev;
+   (void)handle;
+   (void)keep;
+   return 0;
 }
 
 static int
 agx_aurora_v2_bo_bind_object(struct agx_device *dev,
                              struct drm_asahi_gem_bind_object *bind)
 {
-   /* v2.0 UAPI writes timestamps directly to GPU BO VAs; return synthetic ID */
+   /* The UAPI writes timestamps directly to GPU BO VAs; return synthetic ID */
    bind->object_handle = bind->handle;
    return 0;
 }
@@ -648,14 +583,13 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
          return ret;
 
       size_t pgsz = st->info.vm_page_size ?: 16384;
-      uint8_t *ring_map = mmap(NULL, DRM_AURORA_RING_DATA_OFFSET + v2.ring_bytes,
-                               PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
-                               (off_t)v2.ring_mmap_offset);
+      uint8_t *ring_map = mmap(NULL, v2.ring_bytes, PROT_READ | PROT_WRITE,
+                               MAP_SHARED, dev->fd, (off_t)v2.ring_mmap_offset);
       void *prog_map = mmap(NULL, pgsz, PROT_READ, MAP_SHARED, dev->fd,
                             (off_t)v2.progress_mmap_offset);
       if (ring_map == MAP_FAILED || prog_map == MAP_FAILED) {
          if (ring_map != MAP_FAILED)
-            munmap(ring_map, DRM_AURORA_RING_DATA_OFFSET + v2.ring_bytes);
+            munmap(ring_map, v2.ring_bytes);
          if (prog_map != MAP_FAILED)
             munmap(prog_map, pgsz);
          struct drm_aurora_queue_destroy qd = { .queue_id = v2.queue_id };
@@ -674,7 +608,7 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
       }
       if (!slot) {
          simple_mtx_unlock(&st->queues_lock);
-         munmap(ring_map, DRM_AURORA_RING_DATA_OFFSET + v2.ring_bytes);
+         munmap(ring_map, v2.ring_bytes);
          munmap(prog_map, pgsz);
          struct drm_aurora_queue_destroy qd = { .queue_id = v2.queue_id };
          drmIoctl(dev->fd, DRM_IOCTL_AURORA_QUEUE_DESTROY, &qd);
@@ -686,9 +620,7 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
       slot->queue_id = v2.queue_id;
       slot->ring_bytes = v2.ring_bytes;
       slot->prod_bytes = 0;
-      slot->next_seq = 1;
-      slot->ring_map = ring_map;
-      slot->ring_data = ring_map + DRM_AURORA_RING_DATA_OFFSET;
+      slot->ring = ring_map;
       slot->progress = prog_map;
       simple_mtx_unlock(&st->queues_lock);
 
@@ -707,11 +639,10 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
          simple_mtx_lock(&q->lock);
          if (q->progress)
             munmap((void *)q->progress, pgsz);
-         if (q->ring_map)
-            munmap(q->ring_map, DRM_AURORA_RING_DATA_OFFSET + q->ring_bytes);
+         if (q->ring)
+            munmap(q->ring, q->ring_bytes);
          q->progress = NULL;
-         q->ring_map = NULL;
-         q->ring_data = NULL;
+         q->ring = NULL;
          q->active = false;
          simple_mtx_unlock(&q->lock);
       }
@@ -750,7 +681,7 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
          return 0;
       }
       if (gp->param_group == DRM_ASAHI_PARAM_GROUP_VM_STATUS_MIRROR) {
-         /* v2.0 exposes RO vm_status_page directly; mirror ioctl not needed */
+         /* The RO vm_status_page is mapped directly; mirror ioctl not needed */
          errno = EOPNOTSUPP;
          return -1;
       }
@@ -811,7 +742,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    }
 
    simple_mtx_lock(&q->lock);
-   if (!q->active || q->queue_id != submit->queue_id || !q->ring_data) {
+   if (!q->active || q->queue_id != submit->queue_id || !q->ring) {
       simple_mtx_unlock(&q->lock);
       if (v2_syncs && v2_syncs != stack_syncs)
          free(v2_syncs);
@@ -822,13 +753,12 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    const uint8_t *ptr = (const uint8_t *)(uintptr_t)submit->cmdbuf;
    const uint8_t *end = ptr + submit->cmdbuf_size;
    uint32_t saved_prod = q->prod_bytes;
-   uint64_t saved_seq = q->next_seq;
-   uint32_t pkts_written = 0;
    int ret = 0;
 
    /* DRM_ASAHI_SET_COMPUTE_RESOURCES replaces the program list for the
     * following compute commands of this submit (an empty list clears it).
-    * Each compute packet carries the current list as DRM_AURORA_SUB_RESOURCES. */
+    * Each compute packet carries the current list as DRM_AURORA_SUB_RESOURCES,
+    * which describes that packet only. */
    const uint8_t *res_progs = NULL;
    uint32_t res_count = 0;
 
@@ -866,7 +796,6 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          pkt.hdr.type = DRM_AURORA_PKT_RENDER;
          pkt.hdr.size_bytes = sizeof(pkt);
 
-         pkt.body.seq = q->next_seq++;
          pkt.body.vdm_ctrl_stream_base = r.vdm_ctrl_stream_base;
          pkt.body.isp_scissor_base = r.isp_scissor_base;
          pkt.body.isp_dbias_base = r.isp_dbias_base;
@@ -896,22 +825,14 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          pkt.body.isp_bgobjvals = r.isp_bgobjvals;
 
          uint32_t rflags = 0;
-         if (r.flags & DRM_ASAHI_RENDER_VERTEX_SCRATCH)
-            rflags |= DRM_AURORA_RENDER_VERTEX_SCRATCH;
          if (r.flags & DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES)
             rflags |= DRM_AURORA_RENDER_PROCESS_EMPTY_TILES;
-         if (r.flags & DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING)
-            rflags |= DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
          if (r.flags & DRM_ASAHI_RENDER_DBIAS_IS_INT)
             rflags |= DRM_AURORA_RENDER_DBIAS_IS_INT;
          if (r.flags & DRM_ASAHI_RENDER_FEW_PRIMITIVES)
             rflags |= DRM_AURORA_RENDER_FEW_PRIMITIVES;
          if (r.flags & DRM_ASAHI_RENDER_SHADER_WRITES)
             rflags |= DRM_AURORA_RENDER_SHADER_WRITES;
-         if (r.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS)
-            rflags |= DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
-         if (r.flags & DRM_ASAHI_RENDER_MESH_OUTPUT)
-            rflags |= DRM_AURORA_RENDER_MESH_OUTPUT;
          pkt.body.render_flags = rflags;
 
          pkt.body.bg.usc_offset = r.bg.usc;
@@ -948,8 +869,6 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             (st->info.hal_generation >= 300 ||
              !(r.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS));
          bool has_ta_compute = has_frag_compute;
-         uint64_t ta_vdm_ord = prior_vdm;
-         uint64_t ta_cdm_ord = prior_cdm;
 
          if (r.flags & DRM_ASAHI_RENDER_STAGE_PREFIXES) {
             if (hdr.size >= sizeof(struct drm_asahi_cmd_render_staged)) {
@@ -961,8 +880,6 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                has_ta_compute =
                   (rs.stage_prefixes.ta_cdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
                   (rs.stage_prefixes.ta_prior_cdm != 0);
-               ta_vdm_ord = rs.stage_prefixes.ta_prior_vdm;
-               ta_cdm_ord = rs.stage_prefixes.ta_prior_cdm;
             } else if (hdr.size >=
                        sizeof(struct drm_asahi_cmd_render_with_stage_prefixes)) {
                struct drm_asahi_cmd_render_with_stage_prefixes rs;
@@ -973,8 +890,6 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                has_ta_compute =
                   (rs.ta_cdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
                   (rs.ta_prior_cdm != 0);
-               ta_vdm_ord = rs.ta_prior_vdm;
-               ta_cdm_ord = rs.ta_prior_cdm;
             }
          } else if ((r.flags & DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS) &&
                     hdr.size >=
@@ -984,17 +899,12 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             has_ta_compute =
                (rs.ta_cdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
                (rs.ta_prior_cdm != 0);
-            ta_cdm_ord = rs.ta_prior_cdm;
          }
 
-         if (has_frag_render)
-            pkt.body.frag_prior_render = prior_vdm ? prior_vdm : pkt.body.seq;
-         if (has_ta_render)
-            pkt.body.ta_prior_render = ta_vdm_ord ? ta_vdm_ord : pkt.body.seq;
-         if (has_frag_compute)
-            pkt.body.frag_prior_compute = prior_cdm ? prior_cdm : pkt.body.seq;
-         if (has_ta_compute)
-            pkt.body.ta_prior_compute = ta_cdm_ord ? ta_cdm_ord : pkt.body.seq;
+         pkt.body.frag_prior_render = has_frag_render;
+         pkt.body.ta_prior_render = has_ta_render;
+         pkt.body.frag_prior_compute = has_frag_compute;
+         pkt.body.ta_prior_compute = has_ta_compute;
 
          struct {
             struct drm_aurora_sub_hdr hdr;
@@ -1029,7 +939,6 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          agx_aurora_v2_ring_write(q, &pkt, sizeof(pkt));
          if (emit_ts)
             agx_aurora_v2_ring_write(q, &ts_sub, sizeof(ts_sub));
-         pkts_written++;
       } else if (hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE) {
          struct drm_asahi_cmd_compute c;
          memset(&c, 0, sizeof(c));
@@ -1043,14 +952,11 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          pkt.hdr.type = DRM_AURORA_PKT_COMPUTE;
          pkt.hdr.size_bytes = sizeof(pkt);
 
-         pkt.body.seq = q->next_seq++;
          pkt.body.cdm_ctrl_stream_base = c.cdm_ctrl_stream_base;
          pkt.body.cdm_ctrl_stream_end = c.cdm_ctrl_stream_end;
          pkt.body.sampler_heap = c.sampler_heap;
          pkt.body.sampler_count = c.sampler_count;
          uint32_t cflags = 0;
-         if (c.flags & DRM_ASAHI_COMPUTE_AS_BUILD)
-            cflags |= DRM_AURORA_COMPUTE_AS_BUILD;
          if (c.flags & DRM_ASAHI_COMPUTE_USES_MATRIX)
             cflags |= DRM_AURORA_COMPUTE_USES_MATRIX;
          if (c.flags & DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION)
@@ -1067,10 +973,10 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             prior_vdm = cp.prior_vdm;
             prior_cdm = cp.prior_cdm;
          }
-         if (hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE || prior_vdm != 0)
-            pkt.body.prior_render = prior_vdm ? prior_vdm : pkt.body.seq;
-         if (hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE || prior_cdm != 0)
-            pkt.body.prior_compute = prior_cdm ? prior_cdm : pkt.body.seq;
+         pkt.body.prior_render =
+            hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE || prior_vdm != 0;
+         pkt.body.prior_compute =
+            hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE || prior_cdm != 0;
 
          struct {
             struct drm_aurora_sub_hdr hdr;
@@ -1091,19 +997,15 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                emit_ts = false;
          }
 
-         struct {
-            struct drm_aurora_sub_hdr hdr;
-            struct drm_aurora_sub_resources res;
-         } res_sub;
+         struct drm_aurora_sub_hdr res_sub;
          size_t res_sz = 0;
          if (res_count) {
             res_sz = sizeof(res_sub) +
                      (size_t)res_count * sizeof(struct drm_aurora_compute_program);
             memset(&res_sub, 0, sizeof(res_sub));
-            res_sub.hdr.type = DRM_AURORA_SUB_RESOURCES;
-            res_sub.hdr.count = res_count;
-            res_sub.hdr.size_bytes = res_sz;
-            res_sub.res.program_count = res_count;
+            res_sub.type = DRM_AURORA_SUB_RESOURCES;
+            res_sub.count = res_count;
+            res_sub.size_bytes = res_sz;
             total_sz += res_sz;
          }
          if (total_sz > DRM_AURORA_MAX_PKT_BYTES) {
@@ -1142,7 +1044,6 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                agx_aurora_v2_ring_write(q, &out, sizeof(out));
             }
          }
-         pkts_written++;
       }
 
       ptr += hdr.size;
@@ -1150,87 +1051,31 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 
    if (!ret) {
       __atomic_thread_fence(__ATOMIC_RELEASE);
-      bool first_kick = true;
-      uint32_t pkts_left = pkts_written;
-      for (;;) {
-         uint32_t cons = q->progress
-                            ? __atomic_load_n(&q->progress->ring_cons,
-                                              __ATOMIC_ACQUIRE)
-                            : q->prod_bytes;
-         bool final_kick = (pkts_left <= 32);
-         struct drm_aurora_kick kick = {
-            .queue_id = q->queue_id,
-            .prod_bytes = q->prod_bytes,
-            .in_sync_count = first_kick ? submit->in_sync_count : 0,
-            .out_sync_count = final_kick ? submit->out_sync_count : 0,
-            .syncs_ptr = (uintptr_t)(v2_syncs
-                                        ? (first_kick
-                                              ? v2_syncs
-                                              : (v2_syncs +
-                                                 submit->in_sync_count))
-                                        : NULL),
-         };
-         ret = agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_KICK, &kick);
-         bool no_progress = false;
-         if (!ret && !final_kick && q->progress) {
-            uint32_t cons_after =
-               __atomic_load_n(&q->progress->ring_cons, __ATOMIC_ACQUIRE);
-            if (cons_after == cons) {
-               no_progress = true;
-               errno = EIO;
-               ret = -1;
-            }
-         }
-         if (ret) {
-            int saved_errno = errno;
-            uint32_t cons_now =
-               q->progress ? __atomic_load_n(&q->progress->ring_cons,
-                                             __ATOMIC_ACQUIRE)
-                           : saved_prod;
-            /* The kernel advances ring_cons per committed packet. Only rewind
-             * prod_bytes/next_seq if ZERO packets of this submission were
-             * committed; otherwise resync prod_bytes to ring_cons (discarding
-             * unconsumed tail packets so the next submit never replays them),
-             * attach/signal out_syncs, and never report a retryable refusal
-             * (ENOMEM/ENOSPC) after partial commit. */
-            bool committed_any =
-               !first_kick || no_progress ||
-               (q->progress && cons_now != saved_prod);
-            if (!committed_any) {
-               q->prod_bytes = saved_prod;
-               q->next_seq = saved_seq;
-            } else {
-               if (q->progress)
-                  q->prod_bytes = cons_now;
-               /* Tail packets were dropped after earlier packets already
-                * executed; userspace syncobj signal ioctls cannot attach a
-                * negative dma_fence error, so mark the VM/device lost here so
-                * callers never consume partially-produced outputs while
-                * signalling out_syncs to avoid teardown deadlocks. */
-               __atomic_store_n(&st->local_vm_err, -EIO, __ATOMIC_RELEASE);
-               if (v2_syncs && submit->out_sync_count > 0) {
-                  agx_aurora_v2_signal_out_syncs(
-                     dev, q, q->prod_bytes,
-                     v2_syncs + submit->in_sync_count,
-                     submit->out_sync_count);
-               }
-               if (saved_errno == ENOMEM || saved_errno == ENOSPC)
-                  saved_errno = EIO;
-            }
-            errno = saved_errno;
-            break;
-         }
-         first_kick = false;
-         if (pkts_left > 32)
-            pkts_left -= 32;
-         else
-            pkts_left = 0;
-         if (final_kick || !q->progress)
-            break;
+      /* One KICK takes the whole submission with its in- and out-syncs
+       * (struct drm_aurora_kick); EAGAIN and EINTR are retried and go on
+       * where they stopped. */
+      struct drm_aurora_kick kick = {
+         .queue_id = q->queue_id,
+         .prod_bytes = q->prod_bytes,
+         .in_sync_count = submit->in_sync_count,
+         .out_sync_count = submit->out_sync_count,
+         .syncs_ptr = (uintptr_t)v2_syncs,
+      };
+      ret = agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_KICK, &kick);
+      if (ret) {
+         int err = errno;
+         /* Packets from ring_cons on were not submitted. A refusal (ENOMEM,
+          * ENOSPC) committed none of them and changed no out-sync; any other
+          * failure left a fence carrying it in every out-sync. */
+         uint32_t cons =
+            __atomic_load_n(&q->progress->ring_cons, __ATOMIC_ACQUIRE);
+         if ((err == ENOMEM || err == ENOSPC) && cons != saved_prod)
+            err = EIO;
+         q->prod_bytes = cons;
+         errno = err;
       }
    } else {
       q->prod_bytes = saved_prod;
-      q->next_seq = saved_seq;
    }
 
    simple_mtx_unlock(&q->lock);
@@ -1252,5 +1097,4 @@ const agx_device_ops_t agx_aurora_v2_ops = {
    .simple_ioctl = agx_aurora_v2_simple_ioctl,
    .bo_munmap = agx_drm_bo_munmap,
    .bo_free = agx_drm_bo_close,
-   .bo_madvise = agx_aurora_v2_bo_madvise,
 };
