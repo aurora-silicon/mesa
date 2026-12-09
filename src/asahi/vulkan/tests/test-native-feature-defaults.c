@@ -354,6 +354,14 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(patch_restart_off); ++i)
       assert(!agx_chip_has_patch_list_restart(patch_restart_off[i]));
 
+   /* sparseResidency2Samples / sparseResidency4Samples are qualified on native
+    * AGX3 (G15/G16/G17P) and stay off on AGX2 and HAL300 chips until
+    * qualified on their hardware. */
+   for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_on); ++i)
+      assert(agx_chip_has_sparse_residency_msaa(lr_ds_on[i]));
+   for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_off); ++i)
+      assert(!agx_chip_has_sparse_residency_msaa(lr_ds_off[i]));
+
    puts("native feature defaults: ok");
    return 0;
 }
