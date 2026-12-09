@@ -3839,10 +3839,12 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
  * (g17_uapi.rs partial_depth_flags), which would otherwise store tile depth
  * that was never loaded. Not eligible: CLEAR load ops (the clear itself
  * changes the attachment), resolves, suspended/resumed passes and passes
- * recorded in secondaries. Depth/stencil input-attachment reads inside the
- * pass cannot see the dropped tile contents, but G17P does not expose
- * dynamicRenderingLocalReadDepthStencilAttachments, and a separate subpass
- * reads the (unchanged) image from memory. */
+ * recorded in secondaries. Depth/stencil input-attachment reads always read
+ * from memory rather than on-chip tile storage (hk_barrier_classify_ex()
+ * splits on depth/stencil barriers and hk_local_read_descriptors_match()
+ * admits only color views), so an untouched elidable attachment leaves memory
+ * unchanged for both dynamicRenderingLocalReadDepthStencilAttachments and
+ * separate subpasses. */
 
 static bool
 hk_g17p_zls_attachment_elidable(const VkRenderingAttachmentInfo *att)
@@ -7579,8 +7581,14 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       suspending_pass ? 0 : render->g17p_zls_elide_mask & ~render->g17p_zls_touched;
 
    if (cs) {
-      if (!suspending_pass)
+      if (!suspending_pass) {
          cs->cr.eot.main = render->cr.eot.main;
+         /* A split continuation stream's final direct-resolve EOT must still
+          * process tiles that only earlier streams drew into, so those stored
+          * MSAA samples are loaded and resolved. */
+         if (!cs->g17p_pass_begins && render->g17p_direct_color_resolve)
+            cs->cr.process_empty_tiles = true;
+      }
       cs->g17p_pass_ends = !suspending_pass;
       hk_g17p_elide_untouched_color(cmd, cs);
 
@@ -11690,11 +11698,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
                                                       promote_fast);
             return mono_linked;
          }
-         if (layout) {
-            free(layout->b.binary);
-            agx_bo_unreference(&dev->dev, layout->bo);
-            free(layout);
-         }
+         hk_g17p_layout_shader_destroy(dev, layout);
       }
    }
 
@@ -11736,11 +11740,8 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
          ralloc_free(mono);
          if (mono_linked)
             mono_linked->g17p_layout = layout;
-         else if (layout) {
-            free(layout->b.binary);
-            agx_bo_unreference(&dev->dev, layout->bo);
-            free(layout);
-         }
+         else
+            hk_g17p_layout_shader_destroy(dev, layout);
          if (mono_linked) {
             mono_linked->g17p_blend_constant_base =
                key->epilog.blend_constant_base;
@@ -12579,9 +12580,6 @@ hk_m5_emit_restart_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return out;
 }
 
-static float hk_depth_bias_factor(VkFormat format, bool exact,
-                                  bool force_unorm);
-
 /* Every refusal below is a real capability gap that silently drops the draw.
  * Report the exact check that refused, once per site, so a failing
  * application names a specific unimplemented G17P bind-tail field
@@ -13067,13 +13065,11 @@ hk_g17p_draw_state_viewports(struct hk_cmd_buffer *cmd,
    state->depth_bias_enable = dyn->rs.depth_bias.enable &&
                               gfx->object_type == AGX_OBJECT_TYPE_TRIANGLE;
    if (state->depth_bias_enable) {
-      const bool force_unorm =
-         dyn->rs.depth_bias.representation ==
-         VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
       state->depth_bias_raw =
          fui(dyn->rs.depth_bias.constant_factor /
              hk_depth_bias_factor(render->depth_att.vk_format,
-                                  dyn->rs.depth_bias.exact, force_unorm));
+                                  dyn->rs.depth_bias.exact,
+                                  dyn->rs.depth_bias.representation));
       state->slope_scale_raw = fui(dyn->rs.depth_bias.slope_factor);
       state->depth_bias_clamp_raw = fui(dyn->rs.depth_bias.clamp);
    }
@@ -14251,6 +14247,14 @@ hk_pack_ppp_multisamplectrl(const struct vk_sample_locations_state *sl)
    return ctrl;
 }
 
+static inline uint64_t
+hk_draw_sample_locations_ctrl(const struct vk_dynamic_graphics_state *dyn)
+{
+   return dyn->ms.sample_locations_enable
+             ? hk_pack_ppp_multisamplectrl(dyn->ms.sample_locations)
+             : hk_default_sample_positions(dyn->ms.rasterization_samples);
+}
+
 /*
  * Return the standard sample positions, prepacked as above for efficiency.
  */
@@ -15285,22 +15289,6 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       mesa_loge("no grounded legacy PPP payload/finalizer for %s",
                 agx_chip_name(dev->dev.chip));
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-   }
-}
-
-/*
- * Based somewhat on the calculation in the PowerVR driver, and mostly trial &
- * error to pass CTS. This is a mess.
- */
-static float
-hk_depth_bias_factor(VkFormat format, bool exact, bool force_unorm)
-{
-   if (hk_depth_stencil_plane_format(format, 0) == VK_FORMAT_D16_UNORM) {
-      return exact ? (1 << 16) : (1 << 15);
-   } else if (force_unorm) {
-      return exact ? (1ull << 24) : (1ull << 23);
-   } else {
-      return 1.0;
    }
 }
 
@@ -16853,6 +16841,23 @@ hk_agx2_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return true;
 }
 
+static inline bool
+hk_render_has_attachments(const struct hk_rendering_state *render)
+{
+   return render->active_color_mask != 0 || render->active_depth ||
+          render->active_stencil;
+}
+
+static inline bool
+hk_render_needs_attachmentless_samples_update(
+   const struct hk_graphics_state *gfx,
+   const struct vk_dynamic_graphics_state *dyn)
+{
+   return !hk_render_has_attachments(&gfx->render) &&
+          dyn->ms.rasterization_samples != 0 &&
+          gfx->render.tilebuffer.nr_samples != dyn->ms.rasterization_samples;
+}
+
 static bool
 hk_g17p_fill_mesh_state(const struct hk_shader *hw_vs, uint64_t object_program,
                         uint64_t mesh_program,
@@ -17187,42 +17192,17 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
 
-   /* With attachmentless rendering, we don't know the sample count until draw
-    * time, so we do a late tilebuffer fix up. But with rasterizer discard,
-    * rasterization_samples might be 0.
-    *
-    * Note that we ignore dyn->ms.rasterization_samples when we do have a sample
-    * count from an attachment. In Vulkan, these have to match anyway, but DX12
-    * drivers are robust against this scenarios and vkd3d-proton will go out of
-    * spec here. No reason we can't be robust here too.
+   /* Attachmentless sample count initialization and variableMultisampleRate
+    * mid-pass transitions are handled early in hk_flush_gfx_state(), before
+    * shaders are flushed or dynamic state is emitted.
     */
-   if (dyn->ms.rasterization_samples && !gfx->render.tilebuffer.nr_samples) {
-      agx_tilebuffer_set_samples(&gfx->render.tilebuffer,
-                                 dyn->ms.rasterization_samples);
-
-      /* The provisional attachmentless layout was admitted at begin time;
-       * enforce the hardware contract again once the sample count is known.
-       */
-      if (agx_chip_native_agx3(dev->dev.chip) &&
-          !(gfx->render.g17p_rt0_layout_supported =
-               hk_agx3_g17p_rt0_tile_layout_supported(
-                  &gfx->render.tilebuffer))) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-         return;
-      }
-
-      cs->tib = gfx->render.tilebuffer;
-   }
+   assert(cmd->in_meta ||
+          !hk_render_needs_attachmentless_samples_update(gfx, dyn));
 
    if (IS_DIRTY(MS_SAMPLE_LOCATIONS) || IS_DIRTY(MS_SAMPLE_LOCATIONS_ENABLE) ||
        IS_DIRTY(MS_RASTERIZATION_SAMPLES)) {
 
-      uint64_t ctrl;
-      if (dyn->ms.sample_locations_enable) {
-         ctrl = hk_pack_ppp_multisamplectrl(dyn->ms.sample_locations);
-      } else {
-         ctrl = hk_default_sample_positions(dyn->ms.rasterization_samples);
-      }
+      const uint64_t ctrl = hk_draw_sample_locations_ctrl(dyn);
 
       bool dont_commit = cmd->in_meta || dyn->ms.rasterization_samples == 0;
 
@@ -17549,16 +17529,13 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    if (!g17p_native_ppp_handled && IS_DIRTY(RS_DEPTH_BIAS_FACTORS)) {
-      bool exact = dyn->rs.depth_bias.exact;
-      bool force_unorm =
-         dyn->rs.depth_bias.representation ==
-         VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
-
       const float slope_scale = dyn->rs.depth_bias.slope_factor;
       const float clamp = dyn->rs.depth_bias.clamp;
       const float depth_bias =
          dyn->rs.depth_bias.constant_factor /
-         hk_depth_bias_factor(render->depth_att.vk_format, exact, force_unorm);
+         hk_depth_bias_factor(render->depth_att.vk_format,
+                              dyn->rs.depth_bias.exact,
+                              dyn->rs.depth_bias.representation);
       uint8_t record[AGX_DEPTH_BIAS_LENGTH];
 
       static_assert(AGX_DEPTH_BIAS_LENGTH ==
@@ -18049,7 +18026,7 @@ hk_agx2_flush_root(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           AGX_CS_GENERATION_AGX2 ||
        gfx->dirty || gfx->shaders_dirty || gfx->linked_dirty ||
        vk_dynamic_graphics_state_any_dirty(dyn) || dev->frame_anatomy ||
-       (dyn->ms.rasterization_samples && !gfx->render.tilebuffer.nr_samples))
+       hk_render_needs_attachmentless_samples_update(gfx, dyn))
       return false;
 
    if (!gfx->shaders[MESA_SHADER_VERTEX] || gfx->shaders[MESA_SHADER_MESH] ||
@@ -18133,8 +18110,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
               gfx->fast_link_vs.valid && gfx->fast_link_fs.valid &&
               gfx->fast_link_vs.key.prolog.hw &&
               !gfx->fast_link_vs.key.prolog.adjacency &&
-              !(dyn->ms.rasterization_samples &&
-                !gfx->render.tilebuffer.nr_samples) &&
+              !hk_render_needs_attachmentless_samples_update(gfx, dyn) &&
               gfx->linked[MESA_SHADER_VERTEX] &&
               !gfx->linked[MESA_SHADER_VERTEX]->sw_indexing &&
               gfx->linked[MESA_SHADER_FRAGMENT])) {
@@ -18711,9 +18687,39 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       }
    }
 
-   struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
+
+   /* Attachmentless rendering defers its sample count until draw time, and
+    * with variableMultisampleRate draws in the same attachmentless pass may
+    * switch rasterizationSamples. Hardware binds the sample count per render
+    * control stream, so end the current stream before updating the tilebuffer
+    * layout whenever the sample count changes mid-pass. */
+   if (!cmd->in_meta &&
+       hk_render_needs_attachmentless_samples_update(gfx, dyn)) {
+      if (gfx->render.tilebuffer.nr_samples != 0) {
+         perf_debug(cmd, "Splitting control stream for variable multisample rate");
+         hk_end_graphics_for_draw(cmd, batch);
+         agx_tilebuffer_reset_samples(&gfx->render.tilebuffer,
+                                      dyn->ms.rasterization_samples);
+      } else {
+         agx_tilebuffer_set_samples(&gfx->render.tilebuffer,
+                                    dyn->ms.rasterization_samples);
+      }
+
+      if (agx_chip_native_agx3(dev->dev.chip) &&
+          !(gfx->render.g17p_rt0_layout_supported =
+               hk_agx3_g17p_rt0_tile_layout_supported(
+                  &gfx->render.tilebuffer))) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return NULL;
+      }
+
+      if (cmd->current_cs.gfx)
+         cmd->current_cs.gfx->tib = gfx->render.tilebuffer;
+   }
+
+   struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
 
    if (cs)
       cs->m5_shader_writes_memory |=
@@ -18735,14 +18741,15 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    if (!cs)
       return NULL;
 
-   /* Annoyingly,
-    * VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT is
-    * render pass state on Imaginapple but draw state in Vulkan. In practice,
-    * Proton never changes it within a render pass, but we technically need to
-    * handle the switch regardless. Do so early since `cs` will be invalidated
-    * if we need to split the render pass to switch representation mid-frame.
+   /* Annoyingly, D16_UNORM (all representations) as well as
+    * VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT
+    * and VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT map to render-pass direct-add
+    * depth bias state (DBIAS_IS_INT) on AGX, whereas representation is draw
+    * state in Vulkan. Handle mid-pass switches early since `cs` will be
+    * invalidated if we need to split the render pass to switch representation
+    * mid-frame.
     *
-    * Note we only do this dance with depth bias is actually enabled to avoid
+    * Note we only do this dance when depth bias is actually enabled to avoid
     * senseless control stream splits with DXVK.
     */
    /* A split later in this function may need to reapply unchanged API state
@@ -18750,10 +18757,8 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    const bool dbias_selected = dyn->rs.depth_bias.enable;
    const bool dbias_is_int =
       dbias_selected &&
-      ((dyn->rs.depth_bias.representation ==
-        VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT) ||
-       (hk_depth_stencil_plane_format(gfx->render.depth_att.vk_format, 0) ==
-        VK_FORMAT_D16_UNORM));
+      hk_depth_bias_is_int(gfx->render.depth_att.vk_format,
+                           dyn->rs.depth_bias.representation);
 
    if (dbias_selected) {
       /* Attempt to set dbias_is_int per the draw requirement. If this fails,
@@ -18773,18 +18778,15 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       }
    }
 
-   /* A render pass instance continued in the previous instance's stream
-    * (hk_m5_pass_merge_begin()) may commit other sample locations than that
-    * stream already holds; a stream holds one set. Such a draw goes to a
-    * continuation stream, as it would have in the instance's own stream. */
-   if (unlikely(cs->m5_continued_pass) && cs->has_sample_locations &&
-       !cmd->in_meta && dyn->ms.rasterization_samples != 0) {
-      const uint64_t ctrl =
-         dyn->ms.sample_locations_enable
-            ? hk_pack_ppp_multisamplectrl(dyn->ms.sample_locations)
-            : hk_default_sample_positions(dyn->ms.rasterization_samples);
+   /* Sample locations are render-pass state (ppp_multisamplectl) on AGX but
+    * draw state under variableSampleLocations (and across continued passes).
+    * Split into a continuation control stream whenever a draw commits
+    * different sample locations than the current stream already holds. */
+   if (cs->has_sample_locations && !cmd->in_meta &&
+       dyn->ms.rasterization_samples != 0) {
+      const uint64_t ctrl = hk_draw_sample_locations_ctrl(dyn);
       if (cs->ppp_multisamplectl != ctrl) {
-         perf_debug(cmd, "Splitting continued render for sample locations");
+         perf_debug(cmd, "Splitting render for sample locations");
 
          hk_end_graphics_for_draw(cmd, batch);
          cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
@@ -22887,7 +22889,7 @@ hk_g17p_indirect_records_eligible(struct hk_cmd_buffer *cmd,
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)) ||
        hk_prims_generated_active(cmd) || dyn->rs.depth_bias.enable ||
-       (dyn->ms.rasterization_samples && !gfx->render.tilebuffer.nr_samples))
+       hk_render_needs_attachmentless_samples_update(gfx, dyn))
       return false;
 
    /* hk_draw_impl()'s index validation, and the general path's refusals. */
@@ -23758,7 +23760,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)) ||
        hk_prims_generated_active(cmd) ||
-       (dyn->ms.rasterization_samples && !gfx->render.tilebuffer.nr_samples))
+       hk_render_needs_attachmentless_samples_update(gfx, dyn))
       return false;
 
    bool can_compact_empty = false;
@@ -24923,7 +24925,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)) ||
        hk_prims_generated_active(cmd) || gfx->xfb_enabled ||
        gfx->render.view_mask ||
-       (dyn->ms.rasterization_samples && !gfx->render.tilebuffer.nr_samples))
+       hk_render_needs_attachmentless_samples_update(gfx, dyn))
       return false;
 
    /* Draws with depthBiasEnable can split the graphics control stream on a
@@ -24959,6 +24961,10 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
     * reuse the same tail. */
    struct hk_cs *existing = cmd->current_cs.gfx;
    if (existing) {
+      if (existing->has_sample_locations && !cmd->in_meta &&
+          dyn->ms.rasterization_samples != 0 &&
+          existing->ppp_multisamplectl != hk_draw_sample_locations_ctrl(dyn))
+         return false;
       const unsigned ppp_margin =
          2 * (AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS + 1);
       if (existing->m5_continued_pass ||

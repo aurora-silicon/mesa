@@ -15195,11 +15195,22 @@ pre_preamble:
    if (g18_ftz)
       NIR_PASS(_, nir, agx_nir_lower_g18_ftz);
 
+   /* AGX fp16 arithmetic rounds to nearest even on every generation, so shaders
+    * declaring RoundingModeRTZ(16) lower fp16 arithmetic and conversions in
+    * software after the last float-changing optimization. Run RTZ(16) before
+    * FTZ(16) so agx_nir_lower_fp16_ftz() flushes the fp16 inputs widened by
+    * f2f32 in RTZ lowering (while RTZ lowering itself flushes its own step-back
+    * outputs when DenormFlushToZero(16) is also active). */
+   if (nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 16))
+      NIR_PASS(_, nir, agx_nir_lower_fp16_rtz);
+
    /* AGX fp16 hardware preserves denormals on every generation, so shaders
     * requesting DenormFlushToZero(16) flush fp16 operands and results in
-    * software after the last float-changing optimization. */
+    * software after the last float-changing optimization and after RTZ(16). */
    if (nir_is_denorm_flush_to_zero(nir->info.float_controls_execution_mode, 16))
       NIR_PASS(_, nir, agx_nir_lower_fp16_ftz);
+   /* Passes below must not introduce new 16-bit float arithmetic or
+    * conversions that rely on RoundingModeRTZ(16) or DenormFlushToZero(16). */
 
    /* The AGX3 byte-address backend cannot encode 64-bit shifted adds.
     * Lower remaining 64x64 multiplies before fusion turns x * 3 into one; the
@@ -23070,6 +23081,7 @@ agx_prepare_preoptimized_epilog_nir(nir_shader *nir,
    NIR_PASS(_, nir, nir_lower_bit_size, lower_bit_size_callback, NULL);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+   NIR_PASS(_, nir, agx_nir_lower_bf_alu);
    NIR_PASS(_, nir, agx_nir_lower_fdiv_late);
    NIR_PASS(_, nir, agx_nir_lower_denorm_preserve);
    if (agx3_native_f2bf(nir, key)) {
@@ -23699,6 +23711,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
        * lower both before denorm-preserve so emitted multiplies and FMAs get
        * the preserve expansion -- the ordering nir_opt_algebraic had.
        */
+      NIR_PASS(_, nir, agx_nir_lower_bf_alu);
       NIR_PASS(_, nir, agx_nir_lower_ffma_weak);
       NIR_PASS(_, nir, agx_nir_lower_fdiv_late);
       NIR_PASS(_, nir, agx_nir_lower_denorm_preserve);
