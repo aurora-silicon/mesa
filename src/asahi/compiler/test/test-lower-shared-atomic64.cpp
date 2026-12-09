@@ -268,5 +268,92 @@ TEST(SharedAtomic64, TaskAndMeshPreprocessAndCompile)
    }
 }
 
+
+TEST(SharedAtomic64, SkipsFloat64SharedAtomics)
+{
+   nir_builder b = make_cs(64);
+   nir_def *off = nir_imm_int(&b, 0);
+   nir_def *v = nir_imm_double(&b, 1.0);
+   nir_def *a = nir_shared_atomic(&b, 64, off, v, .base = 0,
+                                  .atomic_op = nir_atomic_op_fadd);
+   nir_def *c = nir_shared_atomic_swap(&b, 64, off, a, v, .base = 0,
+                                       .atomic_op = nir_atomic_op_fcmpxchg);
+   nir_store_global(&b, c, nir_imm_int64(&b, 0x1000), .write_mask = 1,
+                    .align_mul = 8);
+
+   EXPECT_FALSE(agx_nir_lower_shared_atomic64(b.shader));
+   EXPECT_EQ(b.shader->info.shared_size, 64u);
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shared_atomic, 64), 1u);
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shared_atomic_swap, 64), 1u);
+   nir_validate_shader(b.shader, "skip_fp64");
+   ralloc_free(b.shader);
+}
+
+TEST(SharedAtomic64, OverflowUsesDeviceLockAtFull32KiB)
+{
+   static const struct {
+      const char *name;
+      enum agx_chip chip;
+      enum agx_isa_encoding enc;
+   } targets[] = {
+      {"G15S_AGX3B", AGX_CHIP_G15S, AGX_ISA_ENCODING_AGX3B},
+      {"G16G_AGX3B", AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B},
+      {"G17P_AGX3B", AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B},
+      {"G17S_AGX3C", AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C},
+   };
+
+   for (unsigned user_B : {32765u, 32768u}) {
+      for (const auto &t : targets) {
+         nir_builder b = make_cs(user_B, 64);
+         nir_def *idx = nir_load_local_invocation_index(&b);
+         nir_def *off = nir_ishl_imm(&b, nir_iand_imm(&b, idx, 31), 3);
+         nir_def *old = nir_shared_atomic(&b, 64, off, nir_u2u64(&b, idx),
+                                          .base = 0,
+                                          .atomic_op = nir_atomic_op_iadd);
+         nir_store_global(&b, old, nir_imm_int64(&b, 0x40000), .write_mask = 1,
+                          .align_mul = 8);
+
+         EXPECT_TRUE(agx_nir_lower_shared_atomic64_ex(b.shader, 0x400u))
+            << t.name << " user_B=" << user_B;
+         EXPECT_EQ(b.shader->info.shared_size, user_B) << t.name;
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shared_atomic, 64), 0u);
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_root_agx), 1u);
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic_swap, 32), 1u);
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic, 32), 1u);
+         nir_validate_shader(b.shader, "overflow_32k");
+
+         /* Simulate lower_uniforms replacing load_root_agx with a uniform load
+          * so agx_compile_shader_nir() compiles end-to-end. */
+         nir_foreach_function_impl(impl, b.shader) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr_safe(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic == nir_intrinsic_load_root_agx) {
+                     nir_builder rb = nir_builder_at(nir_before_instr(instr));
+                     nir_def_replace(&intr->def,
+                                     nir_load_preamble(&rb, 1, 64, .base = 0));
+                  }
+               }
+            }
+         }
+
+         struct agx_shader_key key = {};
+         key.dev.chip = t.chip;
+         key.dev.encoding = t.enc;
+         key.reserved_preamble = 4;
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << t.name << " user_B=" << user_B;
+         ASSERT_NE(part.binary, nullptr) << t.name;
+         EXPECT_EQ(part.info.local_size, user_B) << t.name;
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 } // namespace
+
 

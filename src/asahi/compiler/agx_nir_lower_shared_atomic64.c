@@ -11,10 +11,18 @@
 
 /*
  * AGX threadgroup atomics (atomictg) are 32-bit only.  To support Vulkan 1.2
- * shaderSharedInt64Atomics without touching device memory or the root
- * descriptor table, lower 64-bit shared atomics and 64-bit atomic shared
- * loads/stores to a workgroup-private striped 32-bit spinlock array appended
- * to threadgroup memory.
+ * shaderSharedInt64Atomics, lower 64-bit integer shared atomics and 64-bit
+ * ACCESS_ATOMIC shared loads/stores to a striped 32-bit spinlock array:
+ *
+ * - Normal path (align(shared_size, 4) + 4 <= 32768): append up to 64 dwords
+ *   (256 B) of workgroup-private locks to threadgroup memory, clamped to the
+ *   static workgroup size and remaining headroom inside 32 KiB, and zero them
+ *   at shader entry followed by a workgroup shared barrier.
+ * - Overflow path (align(shared_size, 4) + 4 > 32768 with a nonzero root
+ *   descriptor offset): leave shared_size untouched (preserving full 32 KiB
+ *   user storage) and lock via 1024 striped 32-bit slots (4 KiB) in the
+ *   zero-initialized device overflow lock buffer loaded through the root
+ *   descriptor table.
  *
  * SIMT deadlock freedom: each lane loops until its 32-bit cmpxchg acquires
  * its lock slot (0 -> 1).  The acquire fence, 2x32-bit critical section,
@@ -24,8 +32,29 @@
  * after the winner unlocks and breaks out.
  */
 
-#define AGX_SHARED_ATOMIC64_MAX_LOCKS 64u
-#define AGX_SHARED_ATOMIC64_MAX_SHARED_B 32768u
+#define AGX_SHARED_ATOMIC64_MAX_LOCKS      64u
+#define AGX_SHARED_ATOMIC64_MAX_SHARED_B   32768u
+#define AGX_SHARED_ATOMIC64_OVERFLOW_LOCKS 1024u
+
+static bool
+is_int_atomic_op(nir_atomic_op op)
+{
+   switch (op) {
+   case nir_atomic_op_iadd:
+   case nir_atomic_op_imin:
+   case nir_atomic_op_umin:
+   case nir_atomic_op_imax:
+   case nir_atomic_op_umax:
+   case nir_atomic_op_iand:
+   case nir_atomic_op_ior:
+   case nir_atomic_op_ixor:
+   case nir_atomic_op_xchg:
+   case nir_atomic_op_cmpxchg:
+      return true;
+   default:
+      return false;
+   }
+}
 
 static bool
 is_shared_atomic64(const nir_intrinsic_instr *intr)
@@ -33,7 +62,8 @@ is_shared_atomic64(const nir_intrinsic_instr *intr)
    switch (intr->intrinsic) {
    case nir_intrinsic_shared_atomic:
    case nir_intrinsic_shared_atomic_swap:
-      return intr->def.bit_size == 64;
+      return intr->def.bit_size == 64 &&
+             is_int_atomic_op(nir_intrinsic_atomic_op(intr));
    case nir_intrinsic_load_shared:
       return intr->def.bit_size == 64 &&
              (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
@@ -66,9 +96,7 @@ choose_lock_count(const nir_shader *shader, uint32_t lock_base)
    }
 
    /* Shrink lock stripes as needed to stay within the 32 KiB threadgroup
-    * memory limit.  If fewer than 4 bytes remain, keep 1 slot so shared_size
-    * exceeds the 32 KiB limit and dispatch rejects cleanly rather than
-    * aliasing user shared memory. */
+    * memory limit. */
    if (lock_base + 4u <= AGX_SHARED_ATOMIC64_MAX_SHARED_B) {
       const uint32_t avail_locks =
          (AGX_SHARED_ATOMIC64_MAX_SHARED_B - lock_base) / 4u;
@@ -159,9 +187,36 @@ emit_lock_array_init(nir_shader *shader, nir_function_impl *impl,
                .memory_modes = nir_var_mem_shared);
 }
 
+static nir_def *
+build_overflow_lock_va(nir_builder *b, nir_def *addr,
+                       uint32_t overflow_root_offset)
+{
+   nir_def *root_ptr =
+      nir_iadd_imm(b, nir_load_root_agx(b), overflow_root_offset);
+   nir_def *table_va = nir_load_global(
+      b, 1, 64, root_ptr, .align_mul = 8,
+      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                ACCESS_CAN_SPECULATE);
+
+   /* Spread concurrent workgroups across the 1024-slot (4 KiB) device lock
+    * table while mapping every thread in the same workgroup at the same shared
+    * offset to the identical lock slot. */
+   nir_def *wg = nir_load_workgroup_id(b);
+   nir_def *wg_hash = nir_ixor(
+      b, nir_channel(b, wg, 0),
+      nir_ixor(b, nir_imul_imm(b, nir_channel(b, wg, 1), 0x9e3779b1u),
+               nir_imul_imm(b, nir_channel(b, wg, 2), 0x85ebca6bu)));
+   nir_def *slot = nir_iand_imm(
+      b, nir_ixor(b, nir_imul_imm(b, wg_hash, 17u), nir_ushr_imm(b, addr, 3)),
+      AGX_SHARED_ATOMIC64_OVERFLOW_LOCKS - 1u);
+   return nir_iadd(b, table_va, nir_u2u64(b, nir_ishl_imm(b, slot, 2)));
+}
+
 static void
 lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
-                           uint32_t lock_base, uint32_t num_locks)
+                           uint32_t lock_base, uint32_t num_locks,
+                           bool use_overflow_locks,
+                           uint32_t overflow_root_offset)
 {
    b->cursor = nir_before_instr(&intr->instr);
 
@@ -173,7 +228,9 @@ lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
       addr = nir_iadd_imm(b, addr, base);
 
    nir_def *lock_addr;
-   if (num_locks == 1u) {
+   if (use_overflow_locks) {
+      lock_addr = build_overflow_lock_va(b, addr, overflow_root_offset);
+   } else if (num_locks == 1u) {
       lock_addr = nir_imm_int(b, lock_base);
    } else {
       nir_def *slot = nir_iand_imm(b, nir_ushr_imm(b, addr, 3), num_locks - 1u);
@@ -184,10 +241,18 @@ lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
 
    nir_loop *loop = nir_push_loop(b);
    {
-      nir_def *prev = nir_shared_atomic_swap(
-         b, 32, lock_addr, nir_imm_int(b, 0), nir_imm_int(b, 1), .base = 0,
-         .atomic_op = nir_atomic_op_cmpxchg,
-         .access = ACCESS_COHERENT | ACCESS_VOLATILE);
+      nir_def *prev;
+      if (use_overflow_locks) {
+         prev = nir_global_atomic_swap(
+            b, 32, lock_addr, nir_imm_int(b, 0), nir_imm_int(b, 1),
+            .atomic_op = nir_atomic_op_cmpxchg,
+            .access = ACCESS_COHERENT | ACCESS_VOLATILE);
+      } else {
+         prev = nir_shared_atomic_swap(
+            b, 32, lock_addr, nir_imm_int(b, 0), nir_imm_int(b, 1), .base = 0,
+            .atomic_op = nir_atomic_op_cmpxchg,
+            .access = ACCESS_COHERENT | ACCESS_VOLATILE);
+      }
 
       nir_if *acquired = nir_push_if(b, nir_ieq_imm(b, prev, 0));
       {
@@ -245,9 +310,15 @@ lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
 
          emit_shared_fence(b, NIR_MEMORY_RELEASE | NIR_MEMORY_MAKE_AVAILABLE);
 
-         nir_shared_atomic(b, 32, lock_addr, nir_imm_int(b, 0), .base = 0,
-                           .atomic_op = nir_atomic_op_xchg,
-                           .access = ACCESS_COHERENT | ACCESS_VOLATILE);
+         if (use_overflow_locks) {
+            nir_global_atomic(b, 32, lock_addr, nir_imm_int(b, 0),
+                              .atomic_op = nir_atomic_op_xchg,
+                              .access = ACCESS_COHERENT | ACCESS_VOLATILE);
+         } else {
+            nir_shared_atomic(b, 32, lock_addr, nir_imm_int(b, 0), .base = 0,
+                              .atomic_op = nir_atomic_op_xchg,
+                              .access = ACCESS_COHERENT | ACCESS_VOLATILE);
+         }
 
          nir_jump(b, nir_jump_break);
       }
@@ -263,7 +334,8 @@ lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
 }
 
 bool
-agx_nir_lower_shared_atomic64(nir_shader *shader)
+agx_nir_lower_shared_atomic64_ex(nir_shader *shader,
+                                 uint32_t overflow_root_offset)
 {
    if (shader->info.stage != MESA_SHADER_COMPUTE &&
        shader->info.stage != MESA_SHADER_TASK &&
@@ -290,22 +362,35 @@ agx_nir_lower_shared_atomic64(nir_shader *shader)
    }
 
    const uint32_t lock_base = align(shader->info.shared_size, 4);
-   const uint32_t num_locks = choose_lock_count(shader, lock_base);
-   shader->info.shared_size = lock_base + num_locks * 4u;
+   const bool use_overflow_locks =
+      lock_base + 4u > AGX_SHARED_ATOMIC64_MAX_SHARED_B &&
+      overflow_root_offset != 0;
+   const uint32_t num_locks =
+      use_overflow_locks ? 0u : choose_lock_count(shader, lock_base);
+   if (!use_overflow_locks)
+      shader->info.shared_size = lock_base + num_locks * 4u;
 
    util_dynarray_foreach(&targets, nir_intrinsic_instr *, intr_ptr) {
       nir_intrinsic_instr *intr = *intr_ptr;
-      nir_function_impl *impl = nir_cf_node_get_function(&intr->instr.block->cf_node);
+      nir_function_impl *impl =
+         nir_cf_node_get_function(&intr->instr.block->cf_node);
       nir_builder b = nir_builder_create(impl);
-      lower_shared_atomic64_intr(&b, intr, lock_base, num_locks);
+      lower_shared_atomic64_intr(&b, intr, lock_base, num_locks,
+                                 use_overflow_locks, overflow_root_offset);
    }
    util_dynarray_fini(&targets);
 
    nir_foreach_function_impl(impl, shader) {
-      if (impl->function->is_entrypoint)
+      if (!use_overflow_locks && impl->function->is_entrypoint)
          emit_lock_array_init(shader, impl, lock_base, num_locks);
       nir_progress(true, impl, nir_metadata_none);
    }
 
    return true;
+}
+
+bool
+agx_nir_lower_shared_atomic64(nir_shader *shader)
+{
+   return agx_nir_lower_shared_atomic64_ex(shader, 0);
 }
