@@ -1236,6 +1236,18 @@ agx_chip_has_variable_multisample_rate(enum agx_chip chip)
    return agx_chip_native_agx3(chip);
 }
 
+/* Whether Borealis exposes VK_KHR_cooperative_matrix
+ * cooperativeMatrixRobustBufferAccess. Exposed on native AGX3 (G15/G16/G17P),
+ * where agx_nir_lower_cmat() has been hardware-verified with CTS and OOB
+ * probes; AGX2 (M1/M2, including the agx_nir_lower_cmat_sw() partial-subgroup
+ * path) and HAL300 chips (M5, G18G) stay gated off until verified on their
+ * hardware. */
+static inline bool
+agx_chip_has_cooperative_matrix_robust_buffer_access(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
 /* Whether hardware ASTC HDR decode is qualified on this chip: AGX2, native
  * AGX3, and M5 (AGX3C/HAL300: G17G/G17S/G17C). Other HAL300 encodings such as
  * AGX3D (G18G) stay off until qualified on their hardware. */

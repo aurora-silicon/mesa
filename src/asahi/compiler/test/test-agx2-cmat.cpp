@@ -397,8 +397,10 @@ TEST(AGX2Cmat, RobustSSBOSkipsWordPackingAndGuardsOverflow)
    EXPECT_EQ(bounded_loads, 8u);
    ralloc_free(robust);
 
-   /* Non-robust mode: keeps the 32-bit word-packing fast path with zero
-    * deref_buffer_offset overhead. */
+   /* Pipeline storage-buffer robustness active (64bit_bounded_global SSBO),
+    * but cooperativeMatrixRobustBufferAccess feature off (robust_ssbo=false):
+    * keeps the 32-bit word-packing fast path with zero deref_buffer_offset
+    * overhead and lowers cleanly through bounded explicit IO. */
    nir_shader *fast = build_cmat_ssbo_load_store_shader(
       16, 16, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_A, 32);
    ASSERT_TRUE(agx_nir_lower_cmat(fast, false, false, false));
@@ -426,6 +428,26 @@ TEST(AGX2Cmat, RobustSSBOSkipsWordPackingAndGuardsOverflow)
    }
    EXPECT_EQ(fast_deref_offsets, 0u);
    EXPECT_EQ(packed_word_loads, 2u);
+
+   NIR_PASS(_, fast, nir_lower_explicit_io, nir_var_mem_ssbo,
+            nir_address_format_64bit_bounded_global);
+   nir_validate_shader(fast, "after explicit io robust-but-feature-off");
+
+   unsigned fast_bounded_u32_loads = 0;
+   nir_foreach_function_impl(impl, fast) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_bounded) {
+               EXPECT_EQ(intr->def.bit_size, 32u);
+               ++fast_bounded_u32_loads;
+            }
+         }
+      }
+   }
+   EXPECT_GT(fast_bounded_u32_loads, 0u);
    ralloc_free(fast);
 
    glsl_type_singleton_decref();

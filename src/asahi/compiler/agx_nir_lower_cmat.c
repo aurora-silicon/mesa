@@ -451,6 +451,9 @@ matrix_memory_at(nir_builder *b, nir_intrinsic_instr *intr, unsigned element,
       const uint32_t oob_off = UINT32_MAX - (elem_bytes - 1);
       nir_def *in_u32 =
          nir_iand(b, stride_ok, nir_ule_imm(b, total64, oob_off));
+      /* base32 <= oob_off holds for any valid storage-buffer binding offset,
+       * so oob_off - base32 does not underflow and lands at exactly oob_off
+       * after nir_lower_explicit_io adds base32 back. */
       nir_def *delta32 =
          nir_bcsel(b, in_u32, nir_u2u32(b, delta64),
                    nir_isub(b, nir_imm_int(b, oob_off), base32));

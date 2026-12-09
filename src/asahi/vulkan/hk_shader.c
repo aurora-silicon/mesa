@@ -958,6 +958,10 @@ enum hk_feature_key {
    /* G18G skips record-time descriptor snapshots for compute combined tables
     * when storage images can be updated after bind. */
    HK_FEAT_STORAGE_IMAGE_UPDATE_AFTER_BIND = BITFIELD_BIT(10),
+
+   /* Cooperative matrix SSBO loads and stores only pay per-element scalar
+    * bounds checks and 64-bit offset saturation when this feature is enabled. */
+   HK_FEAT_COOPERATIVE_MATRIX_ROBUST_BUFFER_ACCESS = BITFIELD_BIT(11),
 };
 
 /* What a dynamic-sample-count G17P fragment shader needs to compile its
@@ -1109,7 +1113,8 @@ hk_make_feature_key(const struct vk_features *feats)
     * assume every state they can draw with. */
    if (!feats)
       return HK_FEAT_CUSTOM_BORDER | HK_FEAT_DEPTH_CLIP_CONTROL |
-             HK_FEAT_IMAGE_VIEW_MIN_LOD;
+             HK_FEAT_IMAGE_VIEW_MIN_LOD |
+             HK_FEAT_COOPERATIVE_MATRIX_ROBUST_BUFFER_ACCESS;
 
    return (feats->customBorderColors ? HK_FEAT_CUSTOM_BORDER : 0) |
           (feats->descriptorBindingSampledImageUpdateAfterBind
@@ -1124,7 +1129,10 @@ hk_make_feature_key(const struct vk_features *feats)
           (hk_rt_features_enabled(feats) ? HK_FEAT_RAY_TRACING : 0) |
           (feats->nullDescriptor ? HK_FEAT_NULL_DESCRIPTOR : 0) |
           (feats->depthClipControl ? HK_FEAT_DEPTH_CLIP_CONTROL : 0) |
-          (feats->minLod ? HK_FEAT_IMAGE_VIEW_MIN_LOD : 0);
+          (feats->minLod ? HK_FEAT_IMAGE_VIEW_MIN_LOD : 0) |
+          (feats->cooperativeMatrixRobustBufferAccess
+              ? HK_FEAT_COOPERATIVE_MATRIX_ROBUST_BUFFER_ACCESS
+              : 0);
 }
 
 /*
@@ -11451,9 +11459,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     * - AGX3B and M5 (AGX3C) use agx_nir_lower_cmat.
     */
    const enum agx_isa_encoding cmat_enc = agx_chip_isa_encoding(dev->dev.chip);
-   const bool robust_cmat_ssbo =
-      rs->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
-      rs->null_storage_buffer_descriptor;
+   const bool robust_cmat_ssbo = hk_cmat_robust_ssbo(
+      (features & HK_FEAT_COOPERATIVE_MATRIX_ROBUST_BUFFER_ACCESS) != 0, rs);
    bool cmat_lowered = false;
    if (cmat_enc == AGX_ISA_ENCODING_AGX2) {
       const bool full_subgroups =

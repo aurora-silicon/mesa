@@ -541,7 +541,8 @@ hk_get_device_features(
       .shaderFloat16 = true,
       .cooperativeMatrix = supported_extensions->KHR_cooperative_matrix,
       .cooperativeMatrixRobustBufferAccess =
-         supported_extensions->KHR_cooperative_matrix,
+         supported_extensions->KHR_cooperative_matrix &&
+         agx_chip_has_cooperative_matrix_robust_buffer_access(dev->chip),
       .shaderBFloat16Type = supported_extensions->KHR_shader_bfloat16,
       .shaderBFloat16CooperativeMatrix = supported_extensions->KHR_shader_bfloat16,
       .shaderBFloat16DotProduct = supported_extensions->KHR_shader_bfloat16,
