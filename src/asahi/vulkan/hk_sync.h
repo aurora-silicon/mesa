@@ -428,6 +428,11 @@ struct hk_sync_stream {
    uint64_t att_bloom;
    uint64_t vtx_img_bloom;
    uint64_t xfer_img_bloom;
+   /* Bloom of images read by graphics shaders in this render stream (or
+    * UINT64_MAX when descriptor buffers, update-after-bind images, or
+    * potentially aliased/unsafe images are read), used to preserve WAR
+    * execution ordering across narrowed COLOR_ATTACHMENT_OUTPUT barriers. */
+   uint64_t read_img_bloom;
 
    /* A layout transition the driver records as work
     * (brl_sync_transition_begin()), or a stream one was merged into: a
@@ -450,7 +455,8 @@ struct hk_sync_stream {
    /* Render stream whose attachment footprints have exact VA coverage and no
     * non-attachment writes, queries, or events, so a pure
     * COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT memory barrier only
-    * orders later renders whose attachments overlap. */
+    * orders later renders whose attachments overlap its attachments or read
+    * images. */
    bool att_exact;
    /* Watermark deferred from pure color-attachment-only barriers when this
     * render started, applied retroactively if an in-pass query/timestamp
@@ -655,6 +661,10 @@ struct hk_sync_state {
     * into req[HK_SYNC_GFX_FRAG][VDM] on non-attachment barriers, timestamps,
     * events, and command buffer end. */
    struct hk_cs *att_barrier_vdm;
+   /* Watermark of the latest graphics VDM stream whose writes or footprints
+    * are not att_exact (HK_SYNC_GFX_MEM, inexact footprint, out-of-pass VDM,
+    * in-pass query, or folded resolve), for O(1) must_vdm resolution. */
+   struct hk_cs *last_non_exact_gfx_vdm;
    /* Latest intra-CB VDM render that executed a render-start USC cache
     * invalidate with no intervening compute stream, HK_SYNC_GFX_MEM write,
     * host-source barrier, or event since. */

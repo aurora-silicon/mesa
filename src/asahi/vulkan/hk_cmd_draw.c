@@ -19896,16 +19896,55 @@ static inline void
 hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   if (!hk_sync_image_class(cmd) ||
-       (cs->sync.vtx_img_unsafe && cs->sync.vtx_images_epoch == cmd->sync.epoch))
+   if (!hk_sync_image_class(cmd))
       return;
 
    const struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
-   if (!hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled ||
-       gfx->shaders[MESA_SHADER_TESS_CTRL] ||
-       gfx->shaders[MESA_SHADER_TESS_EVAL] ||
-       gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_TASK] ||
-       gfx->shaders[MESA_SHADER_MESH]) {
+   const struct hk_shader *fs = hk_bound_fs(cmd);
+   const bool non_vs_pre_raster =
+      !hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled ||
+      gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+      gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+      gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_TASK] ||
+      gfx->shaders[MESA_SHADER_MESH];
+   const struct hk_descriptor_state *desc = &gfx->descriptors;
+
+   /* Record the bloom of images read by any graphics stage of this render so
+    * narrowed COLOR_ATTACHMENT_OUTPUT barriers preserve WAR execution order
+    * when a later render writes one of those images as an attachment. */
+   if (cs->sync.read_img_bloom != UINT64_MAX &&
+       (non_vs_pre_raster || hw_vs->info.reads_images ||
+        (fs && fs->info.reads_images))) {
+      if (non_vs_pre_raster || desc->buffer_active) {
+         cs->sync.read_img_bloom = UINT64_MAX;
+      } else {
+         uint64_t gfx_bloom = 0;
+         for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+            if (desc->push_active & BITFIELD_BIT(s)) {
+               if (!desc->push[s] || desc->push[s]->gfx_img_unsafe) {
+                  gfx_bloom = UINT64_MAX;
+                  break;
+               }
+               gfx_bloom |= desc->push[s]->gfx_img_bloom;
+            } else if (desc->sets[s]) {
+               const struct hk_descriptor_set *set = desc->sets[s];
+               if (!set->layout || set->layout->has_uab_gfx_images ||
+                   __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
+                  gfx_bloom = UINT64_MAX;
+                  break;
+               }
+               gfx_bloom |=
+                  __atomic_load_n(&set->gfx_img_bloom, __ATOMIC_RELAXED);
+            }
+         }
+         cs->sync.read_img_bloom |= gfx_bloom;
+      }
+   }
+
+   if (cs->sync.vtx_img_unsafe && cs->sync.vtx_images_epoch == cmd->sync.epoch)
+      return;
+
+   if (non_vs_pre_raster) {
       hk_sync_vertex_images(cmd, cs);
       return;
    }
@@ -19913,7 +19952,6 @@ hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (!hw_vs->info.reads_images)
       return;
 
-   const struct hk_descriptor_state *desc = &gfx->descriptors;
    if (desc->buffer_active) {
       hk_sync_vertex_images(cmd, cs);
       return;

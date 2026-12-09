@@ -4623,6 +4623,173 @@ test_color_att_only_barrier_narrowing(void)
         r1->sync.resolved.index == 1 &&
         r2->sync.resolved.barrier[HK_SYNC_VDM] == 1);
    }
+
+   /* 11. Sampled-then-rendered WAR execution dependency: R1 renders X and
+    * samples Y; color-att barrier; R2 renders Y -> R2 must wait on R1,
+    * while R3 rendering unrelated Z does not. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
+                                false, false, true, 0x100000, 0x180000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r1 = add(cmd, false);
+      /* R1's fragment shader samples img2 (VA 0x200000). */
+      r1->sync.read_img_bloom |= hk_sync_image_bloom(0x200000);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, true);
+
+      /* R3 renders unrelated Z (VA 0x300000): disjoint attachment & read bloom. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img3_obj, 0, 0, 1, 256, 128, area_full,
+                                false, false, true, 0x300000, 0x380000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r3 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      /* R2 renders Y (VA 0x200000), which R1 sampled: must wait on R1. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img2_obj, 0, 0, 1, 256, 128, area_full,
+                                false, false, true, 0x200000, 0x280000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      T("sampled-then-rendered WAR resolves", submit(q, cmd));
+      T("unrelated Z after sampled-Y render does not wait on R1",
+        waits_on_nothing(r3, HK_SYNC_VDM));
+      T("render to sampled Y waits on R1 for WAR execution order",
+        r2->sync.resolved.barrier[HK_SYNC_VDM] == r1->sync.resolved.index);
+   }
+
+   /* 12. Consumer whose attachments reach buffer memory
+    * (m5_attachments_reach_memory) takes full att_barrier_vdm. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
+                                false, false, true, 0x100000, 0x180000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, true);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img2_obj, 0, 0, 1, 256, 128, area_full,
+                                false, false, true, 0x200000, 0x280000);
+      hk_sync_pass_footprints_done(cmd);
+      cmd->state.gfx.render.m5_attachments_reach_memory = true;
+      struct hk_cs *r2 = add(cmd, false);
+      cmd->state.gfx.render.m5_attachments_reach_memory = false;
+      hk_sync_end_rendering(cmd, false);
+
+      T("memory-reaching consumer resolves", submit(q, cmd));
+      T("memory-reaching consumer takes full att_barrier_vdm",
+        r2->sync.resolved.barrier[HK_SYNC_VDM] == r1->sync.resolved.index);
+   }
+
+   /* 13. Pre-graphics stream of a depth-only pass does not inherit
+    * pass_att_wait (which belongs to HK_SYNC_GFX_FRAG). */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
+                                false, false, true, 0x100000, 0x180000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, true);
+
+      hk_sync_begin_rendering(cmd, false);
+      /* Overlapping depth attachment so pass_att_wait == r1. */
+      hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
+                                false, false, true, 0x100000, 0x180000);
+      hk_sync_pass_footprints_done(cmd);
+      T("depth pass has pass_att_wait == r1", cmd->sync.pass_att_wait == r1);
+
+      cmd->state.gfx.render.color_att_count = 0;
+      cmd->state.gfx.render.depth_att.iview =
+         (struct hk_image_view *)(uintptr_t)1;
+      struct hk_cs *r2 = add(cmd, false);
+      cmd->current_cs.gfx = r2;
+      struct hk_cs *pre = test_alloc(sizeof(*pre));
+      pre->type = HK_CS_CDM;
+      list_addtail(&pre->node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, pre, &cmd->current_cs.pre_gfx, true);
+      cmd->current_cs.gfx = NULL;
+      cmd->state.gfx.render.depth_att.iview = NULL;
+      hk_sync_end_rendering(cmd, false);
+
+      T("depth-only pre_gfx skips pass_att_wait",
+        pre->sync.depth_only_pre_gfx && pre->sync.dep[HK_SYNC_VDM].cut == NULL);
+   }
+
+   /* 14. Query begun outside pass folds att_barrier_vdm; pass with one exact
+    * and one inexact attachment takes full att_barrier_vdm. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
+                                false, false, true, 0x100000, 0x180000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, true);
+      /* Query started outside any render pass folds deferred att_barrier_vdm. */
+      hk_sync_note_pass_query(cmd);
+      T("out-of-pass query folds att_barrier_vdm",
+        cmd->sync.att_barrier_vdm == NULL);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img2_obj, 0, 0, 1, 256, 128, area_full,
+                                false, false, true, 0x200000, 0x280000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      T("out-of-pass query wait resolves", submit(q, cmd));
+      T("pass after out-of-pass query waits on r1",
+        r2->sync.resolved.barrier[HK_SYNC_VDM] == r1->sync.resolved.index);
+   }
+
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
+                                false, false, true, 0x100000, 0x180000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, true);
+
+      /* One exact disjoint attachment + one inexact attachment -> full wait. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img2_obj, 0, 0, 1, 256, 128, area_full,
+                                false, false, true, 0x200000, 0x280000);
+      hk_sync_pass_footprint(cmd, &img3_obj, 0, 0, 1, 256, 128, area_full,
+                             false, false);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      T("mixed exact/inexact pass resolves", submit(q, cmd));
+      T("mixed exact/inexact pass takes full att_barrier_vdm",
+        r2->sync.resolved.barrier[HK_SYNC_VDM] == r1->sync.resolved.index);
+   }
 }
 
 static struct hk_cs *
@@ -4680,9 +4847,11 @@ test_usc_inval_elision(void)
         b3 == word_plain && r3->sync.usc_inval_elided);
    }
 
-   /* 2. G17G and G17P and !load_hazard_frag never elide. */
+   /* 2. Chips without AGX_CAP_VDM_USC_INVAL_ELIDE and !load_hazard_frag never
+    * elide. */
    {
-      const enum agx_chip blocked[] = {AGX_CHIP_G17G, AGX_CHIP_G17P};
+      const enum agx_chip blocked[] = {
+         AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17D, AGX_CHIP_G17P};
       for (unsigned i = 0; i < ARRAY_SIZE(blocked); ++i) {
          struct hk_cmd_buffer *cmd = timestamp_cmd(blocked[i], true);
          hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
@@ -4746,14 +4915,37 @@ test_usc_inval_elision(void)
       hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
       uint32_t b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0;
 
+      const VkMemoryBarrier2 all_gfx_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+         .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+      };
+      const VkDependencyInfo all_gfx_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &all_gfx_mb,
+      };
+
       struct hk_cs *r1 = add_vdm_with_barrier(cmd, &b1);
       hk_sync_note_memory_write(cmd, r1);
+      /* Fragment-only barrier after GFX_MEM does not order r2's VDM-start
+       * invalidate after r1, so r2 must not become the anchor. */
       hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
-      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
-      T("gfx-mem r1 prevents elision on r2",
-        b2 == word_inval && !r2->sync.usc_inval_elided);
+      struct hk_cs *r2_frag = add_vdm_with_barrier(cmd, &b2);
+      T("gfx-mem r1 with frag-only wait prevents r2 from becoming anchor",
+        b2 == word_inval && !r2_frag->sync.usc_inval_elided &&
+        !cmd->sync.usc_inval_vdm);
 
-      /* r2 is now a clean anchor; r3 elides, then note_memory_write restores. */
+      /* Full ALL_GRAPHICS barrier orders r2's VDM/TA after r1, making r2 a
+       * valid anchor; r3 elides, then note_memory_write restores. */
+      hk_sync_pipeline_barrier_info(cmd, &all_gfx_dep, true);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+      T("gfx-mem r1 prevents elision on r2 but full TA wait makes r2 anchor",
+        b2 == word_inval && !r2->sync.usc_inval_elided &&
+        cmd->sync.usc_inval_vdm == r2);
+
       hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
       struct hk_cs *r3 = add_vdm_with_barrier(cmd, &b3);
       T("r3 initially elides USC inval", b3 == word_plain && r3->sync.usc_inval_elided);
@@ -4762,8 +4954,9 @@ test_usc_inval_elision(void)
         b3 == word_inval && !r3->sync.usc_inval_elided &&
         !cmd->sync.usc_inval_vdm);
 
-      /* Re-anchor on r4, elide r5, then attach pre_gfx to r5 -> restores. */
-      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      /* Re-anchor on r4 (after ALL_GRAPHICS wait on r3), elide r5, then attach
+       * pre_gfx to r5 -> restores. */
+      hk_sync_pipeline_barrier_info(cmd, &all_gfx_dep, true);
       add_vdm_with_barrier(cmd, &b4);
       hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
       struct hk_cs *r5 = add_vdm_with_barrier(cmd, &b5);
@@ -4898,6 +5091,39 @@ test_usc_inval_elision(void)
       struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
       T("r2 with wider prior CDM wait than anchor keeps USC inval",
         b2 == word_inval && !r2->sync.usc_inval_elided);
+   }
+
+   /* 11. Anchor waiting on compute C0 in fragment half only does NOT order its
+    * VDM-start USC invalidate after C0: later render waiting on C0 in fragment
+    * must keep its USC invalidate. */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
+      uint32_t ba = 0, br = 0;
+
+      struct hk_cs *c0 = add(cmd, true);
+      const VkMemoryBarrier2 c0_frag_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_UNIFORM_READ_BIT,
+      };
+      const VkDependencyInfo c0_frag_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &c0_frag_mb,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &c0_frag_dep, true);
+      struct hk_cs *a = add_vdm_with_barrier(cmd, &ba);
+      T("anchor waits on c0 in fragment only (dep_ta CDM is NULL)",
+        a->sync.dep[HK_SYNC_CDM].cut == c0 &&
+        a->sync.dep_ta[HK_SYNC_CDM].cut == NULL);
+
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r1 = add_vdm_with_barrier(cmd, &br);
+      T("r1 waiting on c0 after frag-only CDM anchor keeps USC inval",
+        br == word_inval && !r1->sync.usc_inval_elided);
    }
 }
 
