@@ -2537,6 +2537,10 @@ system_value("clip_z_coeff", 1)
 # This affects flatshading, which is defined weirdly for fans with first.
 system_value("is_first_fan_agx", 1, bit_sizes=[1])
 
+# Number of vertices of the primitive a fragment shader runs for: 1 for points,
+# 2 for lines and 3 for triangles. Selects the vertices of pervertexEXT inputs.
+system_value("primitive_vertices_agx", 1, bit_sizes=[32])
+
 # Root descriptor address
 system_value("root_agx", 1, bit_sizes=[64])
 # A direct refit versions its reads on the execution-time sparse page count.

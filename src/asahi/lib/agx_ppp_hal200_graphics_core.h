@@ -381,12 +381,14 @@ agx_ppp_hal200_output_size_pack(uint32_t count_0, uint32_t count_2,
 }
 
 /* Merge the compiler's vertex OUTPUT_SELECT word with the fragment-owned
- * varying/depth inputs consumed by the HAL200 OUTPUT record. */
+ * varying/depth/barycentric inputs consumed by the HAL200 OUTPUT record. */
 static inline bool
 agx_ppp_hal200_output_select_pack(enum agx_chip chip,
                                   uint32_t vertex_output_select,
                                   bool fragment_varyings,
-                                  bool fragment_reads_z, uint32_t *out)
+                                  bool fragment_reads_z,
+                                  bool fragment_reads_barycentric,
+                                  uint32_t *out)
 {
    const uint32_t clip_distances = UINT32_C(0xffff);
    const uint32_t point_size = UINT32_C(1) << 18;
@@ -403,7 +405,8 @@ agx_ppp_hal200_output_select_pack(enum agx_chip chip,
 
    *out = vertex_output_select |
           (fragment_varyings ? UINT32_C(1) << 16 : 0) |
-          (fragment_reads_z ? UINT32_C(1) << 21 : 0);
+          (fragment_reads_z ? UINT32_C(1) << 21 : 0) |
+          (fragment_reads_barycentric ? UINT32_C(1) << 22 : 0);
    return true;
 }
 

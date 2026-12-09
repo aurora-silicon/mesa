@@ -49,6 +49,7 @@ widen_16bit_varying(nir_builder *b, nir_intrinsic_instr *intr,
    case nir_intrinsic_load_per_vertex_input:
    case nir_intrinsic_load_per_primitive_input:
    case nir_intrinsic_load_interpolated_input:
+   case nir_intrinsic_load_input_vertex:
    case nir_intrinsic_load_output:
    case nir_intrinsic_load_per_vertex_output:
    case nir_intrinsic_load_per_primitive_output: {

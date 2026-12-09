@@ -52,6 +52,11 @@ struct agx_cf_binding {
    /* Perspective correct interpolation */
    bool perspective : 1;
 
+   /* pervertexEXT input: the coefficient register holds the input's value at
+    * each vertex of the primitive instead of a plane. Implies !smooth.
+    */
+   bool per_vertex : 1;
+
    uint8_t pad;
 };
 
@@ -59,6 +64,19 @@ struct agx_cf_binding {
  * coefficient register aliasing?)
  */
 #define AGX_MAX_CF_BINDINGS (VARYING_SLOT_MAX * 4)
+
+/* VK_KHR_fragment_shader_barycentric weights are a coefficient binding with
+ * the hardware barycentric source. It takes a varying slot that never reaches
+ * a fragment shader as an input, so the ordinary interpolation paths
+ * (centroid, sample, offset) apply to it unchanged.
+ */
+#define AGX_BARYCENTRIC_SLOT VARYING_SLOT_TESS_LEVEL_OUTER
+
+static inline bool
+agx_is_barycentric_slot(gl_varying_slot slot)
+{
+   return slot == AGX_BARYCENTRIC_SLOT;
+}
 
 struct agx_varyings_fs {
    /* Number of coefficient registers used */
@@ -69,6 +87,9 @@ struct agx_varyings_fs {
 
    /* Whether gl_FragCoord.z is read */
    bool reads_z;
+
+   /* Whether a binding takes the hardware barycentric source */
+   bool reads_barycentric;
 
    /* Coefficient register bindings */
    struct agx_cf_binding bindings[AGX_MAX_CF_BINDINGS];
@@ -840,6 +861,7 @@ bool agx_nir_lower_sample_mask_one_update(nir_shader *s);
 bool agx_nir_lower_sample_mask_one_update_m5(nir_shader *s);
 bool agx_nir_lower_sample_mask_deferred_g17p(nir_shader *s, bool *a2c_in_main);
 bool agx_nir_lower_sample_mask_deferred_m5(nir_shader *s, bool early_update);
+bool agx_nir_lower_barycentric(nir_shader *s);
 bool agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying);
 
 bool agx_nir_lower_clip_m1_1(struct nir_shader *s);

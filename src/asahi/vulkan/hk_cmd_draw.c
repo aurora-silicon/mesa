@@ -12898,6 +12898,7 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
    state->fragment_control = fc_packed.opaque[0];
    state->nr_bindings = linked_fs->b.cf.nr_bindings;
    state->fragment_reads_z = linked_fs->b.cf.reads_z;
+   state->fragment_reads_barycentric = linked_fs->b.cf.reads_barycentric;
 
    /* UNCHANGED permits early depth rejection. DEPTHF shaders must publish
     * their actual depth contract here, including the forced-ANY contract of
@@ -14649,7 +14650,10 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
                   ((b->offset == 3 && i == 0) ||
                    (b->offset == 2 && cf->reads_z));
             } else {
-               color_varying &= b->slot < ARRAY_SIZE(uvs->components) &&
+               /* The single interpolation mode cannot name a vertex per
+                * pervertexEXT binding. */
+               color_varying &= !b->per_vertex &&
+                  b->slot < ARRAY_SIZE(uvs->components) &&
                   b->count && b->offset + b->count <= uvs->components[b->slot] &&
                   b->smooth == color->smooth && b->perspective == color->perspective;
             }
@@ -17203,8 +17207,23 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (provoking != gfx->provoking) {
          gfx->provoking = provoking;
          gfx->dirty |= HK_DIRTY_PROVOKING;
+      }
+   }
 
-         gfx->descriptors.root.draw.provoking = provoking;
+   {
+      const unsigned vertices =
+         gfx->topology == AGX_PRIMITIVE_POINTS ? 1
+         : (gfx->topology == AGX_PRIMITIVE_LINES ||
+            gfx->topology == AGX_PRIMITIVE_LINE_STRIP ||
+            gfx->topology == AGX_PRIMITIVE_LINE_LOOP)
+            ? 2
+            : 3;
+      const uint16_t root_provoking =
+         gfx->provoking |
+         ((vertices - 1) << HK_ROOT_PROVOKING_VERTICES_SHIFT);
+
+      if (gfx->descriptors.root.draw.provoking != root_provoking) {
+         gfx->descriptors.root.draw.provoking = root_provoking;
          hk_root_mark_dirty(&gfx->descriptors);
       }
    }

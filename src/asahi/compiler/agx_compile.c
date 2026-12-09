@@ -200,6 +200,7 @@ struct coefficient_info {
    BITSET_DECLARE(smooth, VARYING_NUM_COMPONENTS);
    BITSET_DECLARE(flat, VARYING_NUM_COMPONENTS);
    BITSET_DECLARE(noperspective, VARYING_NUM_COMPONENTS);
+   BITSET_DECLARE(per_vertex, VARYING_NUM_COMPONENTS);
 };
 
 static BITSET_WORD *
@@ -211,6 +212,7 @@ bitset_for_interp(struct coefficient_info *info, enum glsl_interp_mode mode)
    case INTERP_MODE_SMOOTH:         return info->smooth;
    case INTERP_MODE_NOPERSPECTIVE:  return info->noperspective;
    case INTERP_MODE_FLAT:           return info->flat;
+   case INTERP_MODE_EXPLICIT:       return info->per_vertex;
    default:                         UNREACHABLE("invalid interp mode");
    }
    /* clang-format on */
@@ -319,8 +321,9 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
       bool smooth = BITSET_TEST_COUNT(info.smooth, i * 4, 4);
       bool flat = BITSET_TEST_COUNT(info.flat, i * 4, 4);
       bool noperspective = BITSET_TEST_COUNT(info.noperspective, i * 4, 4);
+      bool per_vertex = BITSET_TEST_COUNT(info.per_vertex, i * 4, 4);
 
-      if (!(smooth || flat || noperspective))
+      if (!(smooth || flat || noperspective || per_vertex))
          continue;
 
       /* From the GLSL 4.60 spec ("Input Layout Qualifiers"):
@@ -332,12 +335,13 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
        *
        * SPIR-V should obey this as well although the spec text is muddier.
        */
-      assert((smooth + flat + noperspective) == 1 &&
+      assert((smooth + flat + noperspective + per_vertex) == 1 &&
              "slots must have consistent interpolation");
 
-      BITSET_WORD *set = smooth ? info.smooth
-                         : flat ? info.flat
-                                : info.noperspective;
+      BITSET_WORD *set = smooth       ? info.smooth
+                         : flat       ? info.flat
+                         : per_vertex ? info.per_vertex
+                                      : info.noperspective;
 
       /* Find the start offset */
       unsigned offset = 0;
@@ -355,13 +359,22 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
       }
       assert(count >= 1 && (count + offset) <= 4);
 
+      /* The barycentric source fills its registers from the weight of the
+       * first vertex on, whatever the components read. */
+      if (agx_is_barycentric_slot(i)) {
+         count += offset;
+         offset = 0;
+         var->reads_barycentric = true;
+      }
+
       var->bindings[var->nr_bindings++] = (struct agx_cf_binding){
          .cf_base = var->nr_cf,
          .slot = i,
          .offset = offset,
          .count = count,
-         .smooth = !flat,
+         .smooth = !flat && !per_vertex,
          .perspective = smooth,
+         .per_vertex = per_vertex,
       };
 
       var->nr_cf += count;

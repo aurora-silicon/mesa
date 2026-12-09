@@ -283,6 +283,75 @@ TEST(Packing, CfBindingsSelectPerspective)
    EXPECT_EQ(packed[2].opaque[0] & ~BITFIELD_RANGE(2, 3), 0x789u << 5);
 }
 
+/* Barycentric weights take the hardware barycentric source with the input's
+ * interpolation and its two slots after W, ahead of the user varyings; a
+ * pervertexEXT input takes Flat vertex 1, which holds every vertex's value,
+ * whatever the provoking vertex. */
+TEST(Packing, LinkBarycentricAndPerVertex)
+{
+   struct agx_varyings_vs vs = {};
+   vs.slots[VARYING_SLOT_VAR0] = 4;
+   vs.slots[VARYING_SLOT_VAR1] = 7;
+
+   struct agx_varyings_fs fs = {};
+   fs.nr_bindings = 4;
+   fs.nr_cf = 7;
+   fs.reads_barycentric = true;
+   fs.bindings[0] = { .cf_base = 0, .slot = VARYING_SLOT_POS, .offset = 3,
+                      .count = 1, .smooth = true };
+   fs.bindings[1] = { .cf_base = 1, .slot = AGX_BARYCENTRIC_SLOT,
+                      .count = 2, .smooth = true, .perspective = true };
+   fs.bindings[2] = { .cf_base = 3, .slot = VARYING_SLOT_VAR0, .count = 3,
+                      .per_vertex = true };
+   fs.bindings[3] = { .cf_base = 6, .slot = VARYING_SLOT_VAR1, .offset = 1,
+                      .count = 1 };
+
+   for (unsigned provoking = 0; provoking <= 2; ++provoking) {
+      uint8_t buf[AGX_CF_BINDING_HEADER_LENGTH + 4 * AGX_CF_BINDING_LENGTH] = {};
+      bool generate_primitive_id = true;
+      agx_link_varyings_vs_fs(buf, &vs, 6, &fs, provoking, 0,
+                              &generate_primitive_id);
+      EXPECT_FALSE(generate_primitive_id);
+
+      struct agx_cf_binding_packed *packed =
+         (struct agx_cf_binding_packed *)(buf + AGX_CF_BINDING_HEADER_LENGTH);
+      struct agx_cf_binding_header_packed *header =
+         (struct agx_cf_binding_header_packed *)buf;
+      agx_unpack(NULL, header->opaque, CF_BINDING_HEADER, h);
+      agx_unpack(NULL, packed[1].opaque, CF_BINDING, bary);
+      agx_unpack(NULL, packed[2].opaque, CF_BINDING, pv);
+      agx_unpack(NULL, packed[3].opaque, CF_BINDING, flat);
+
+      EXPECT_EQ(h.number_of_32_bit_slots, 1u + 2u + 6u);
+      EXPECT_EQ(h.number_of_coefficient_registers, 7u);
+
+      EXPECT_EQ(bary.source, AGX_COEFFICIENT_SOURCE_BARYCENTRIC_COORD);
+      EXPECT_EQ(bary.shade_model, AGX_SHADE_MODEL_PERSPECTIVE);
+      EXPECT_EQ(bary.components, 2u);
+      EXPECT_EQ(bary.base_coefficient_register, 1u);
+      EXPECT_EQ(bary.base_slot, 1u);
+
+      EXPECT_EQ(pv.source, AGX_COEFFICIENT_SOURCE_VARYING);
+      EXPECT_EQ(pv.shade_model, AGX_SHADE_MODEL_FLAT_VERTEX_1);
+      EXPECT_EQ(pv.components, 3u);
+      EXPECT_EQ(pv.base_slot, 3u);
+      EXPECT_EQ(pv.base_coefficient_register, 3u);
+
+      /* An ordinary flat input still follows the provoking vertex. */
+      EXPECT_EQ(flat.shade_model,
+                provoking == 1 ? AGX_SHADE_MODEL_FLAT_VERTEX_1
+                               : (enum agx_shade_model)provoking);
+      EXPECT_EQ(flat.base_slot, 3u + 3u + 1u);
+
+      /* HAL300 perspective weights take shade model 5 like any perspective
+       * input. */
+      agx_cf_bindings_select_perspective(buf, &fs);
+      EXPECT_EQ((packed[1].opaque[0] >> 2) & 0x7u, 5u);
+      EXPECT_EQ((packed[2].opaque[0] >> 2) & 0x7u,
+                (unsigned)AGX_SHADE_MODEL_FLAT_VERTEX_1);
+   }
+}
+
 TEST(Border, InverseSwizzleNonSelfInverseAndReplicated)
 {
    const float r = 0.25f, g = 0.50f, b = 0.75f, a = 1.0f;

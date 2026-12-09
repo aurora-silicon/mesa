@@ -12244,6 +12244,7 @@ hk_g17p_lower_is_first_fan(nir_builder *b, nir_intrinsic_instr *intr,
       b, nir_load_root_agx(b), nir_imm_int64(b, offset));
    nir_def *provoking = nir_load_global_constant(
       b, 1, 16, addr, .align_mul = 2, .access = ACCESS_CAN_SPECULATE);
+   provoking = nir_iand_imm(b, provoking, HK_ROOT_PROVOKING_SELECTOR_MASK);
    nir_def_replace(&intr->def, nir_ieq_imm(b, provoking, 1));
    return true;
 }
@@ -14027,6 +14028,10 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       shader->info.fs.interp.flat =
          ~(nir->info.linear_varyings | nir->info.perspective_varyings);
 
+      /* Usually lowered already (hk_compile_shader_impl()); a deferred
+       * variant may reach here directly. */
+      NIR_PASS(_, nir, agx_nir_lower_barycentric);
+
       /* Before the depth store becomes store_zs_agx, and before the root
        * footprint is measured below. */
       NIR_PASS(_, nir, hk_nir_clamp_frag_depth);
@@ -15657,6 +15662,7 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    }
 
    nir->info.fs.uses_sample_shading |= force_samples;
+   NIR_PASS(_, nir, agx_nir_lower_barycentric);
    if (lr_samples == 1)
       NIR_PASS(_, nir, agx_nir_lower_g17p_1x_sample_shading);
    if (agx_chip_g17_m5(dev->dev.chip) && lr_samples > 4)
@@ -15949,6 +15955,8 @@ hk_compile_fs_sample_variant(struct hk_device *dev,
    key.fs.g17p_samples = samples;
    if (agx_chip_hal300_path(dev->dev.chip))
       key.fs.m5_position_samples = samples;
+
+   NIR_PASS(_, nir, agx_nir_lower_barycentric);
 
    if (samples > 1 && nir->info.fs.uses_sample_shading &&
        !hk_native_sample_shading_supported(nir, &key.fs, dev->dev.chip)) {
@@ -17580,6 +17588,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    if (sw_stage == MESA_SHADER_FRAGMENT) {
       key = &key_tmp;
 
+      /* Barycentric weights and pervertexEXT inputs become ordinary input
+       * loads, ahead of the sample interpolation lowerings below. */
+      NIR_PASS(_, nir, agx_nir_lower_barycentric);
+
       nir->info.fs.uses_sample_shading |= key->fs.force_sample_shading;
 
       /* Fixed-count fragments unroll in hk_compile_nir. Dynamic sample-rate
@@ -18993,6 +19005,7 @@ hk_widen_integer_io(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       break;
    case nir_intrinsic_load_input:
    case nir_intrinsic_load_per_vertex_input:
+   case nir_intrinsic_load_input_vertex:
       if (b->shader->info.stage == MESA_SHADER_VERTEX)
          return false;
       store = false;
@@ -23139,7 +23152,8 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
             b->slot == VARYING_SLOT_CULL_PRIMITIVE + 1;
          if (!(b->slot == VARYING_SLOT_POS || user ||
                b->slot == VARYING_SLOT_PNTC ||
-               b->slot == VARYING_SLOT_PRIMITIVE_ID)) {
+               b->slot == VARYING_SLOT_PRIMITIVE_ID ||
+               agx_is_barycentric_slot(b->slot))) {
             gv_ok = false;
             break;
          }

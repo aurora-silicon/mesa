@@ -3398,7 +3398,10 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
       const struct agx_cf_binding *b = &cf->bindings[i];
       if (b->count == 0 || b->count > 4 || b->cf_base != next_cf)
          return false;
-      if (!b->smooth) {
+      /* A pervertexEXT binding holds every vertex of the primitive and the
+       * fragment shader picks one, whatever the topology and provoking
+       * vertex (agx_nir_lower_barycentric()). */
+      if (!b->smooth && !b->per_vertex) {
          const bool point = gfx->topology == AGX_PRIMITIVE_POINTS &&
                             gfx->provoking == 0;
          const bool line =
@@ -3489,6 +3492,16 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
           * gl_PointCoord undefined. Refusing there would turn a legal draw
           * into VK_ERROR_FEATURE_NOT_PRESENT for no conformance gain. */
          if (b->slot == VARYING_SLOT_PNTC) {
+            if (b->offset != 0 || b->count > 2 || !b->smooth ||
+                (b->perspective && !has_rhw))
+               return false;
+            ++user_bindings;
+            next_cf += b->count;
+            continue;
+         }
+         /* Barycentric weights are the fourth hardware coefficient source:
+          * like gl_PointCoord they index no vertex output. */
+         if (agx_is_barycentric_slot(b->slot)) {
             if (b->offset != 0 || b->count > 2 || !b->smooth ||
                 (b->perspective && !has_rhw))
                return false;

@@ -243,6 +243,8 @@ struct hk_root_descriptor_table {
          uint16_t _pad2;
          uint16_t force_never_in_shader;
          uint16_t _pad3;
+         /* The provoking selector (hk_provoking_selector()) and the vertex
+          * count of the rasterized primitive, see HK_ROOT_PROVOKING_*. */
          uint16_t provoking;
          uint16_t _pad4;
 
@@ -387,6 +389,13 @@ struct hk_root_descriptor_table {
 static_assert(sizeof(((struct hk_root_descriptor_table *)0)->cs) <=
                  sizeof(((struct hk_root_descriptor_table *)0)->draw),
               "compute root fields must not grow the root descriptor table");
+
+/* draw.provoking: the provoking selector in bits 0-1, and the number of
+ * vertices of the rasterized primitive minus one in bits 2-3, which
+ * pervertexEXT fragment inputs read (load_primitive_vertices_agx).
+ */
+#define HK_ROOT_PROVOKING_SELECTOR_MASK  0x3
+#define HK_ROOT_PROVOKING_VERTICES_SHIFT 2
 
 /* helper macro for computing root descriptor byte offsets */
 #define hk_root_descriptor_offset(member)                                      \

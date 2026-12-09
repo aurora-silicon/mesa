@@ -495,7 +495,11 @@ agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
    struct agx_cf_binding_header_packed *header = out;
    struct agx_cf_binding_packed *bindings = (void *)(header + 1);
 
-   unsigned user_base = 1 + (fs->reads_z ? 1 : 0);
+   /* Slot 0 is W, then Z and the two barycentric slots when selected (see
+    * the OUTPUT_SELECT agx_fast_link() packs), then the user varyings.
+    */
+   unsigned barycentric_base = 1 + (fs->reads_z ? 1 : 0);
+   unsigned user_base = barycentric_base + (fs->reads_barycentric ? 2 : 0);
    unsigned nr_slots = user_base + nr_user_indices;
 
    agx_pack(header, CF_BINDING_HEADER, cfg) {
@@ -513,11 +517,38 @@ agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
          if (b.smooth) {
             cfg.shade_model = b.perspective ? AGX_SHADE_MODEL_PERSPECTIVE
                                             : AGX_SHADE_MODEL_LINEAR;
+         } else if (b.per_vertex) {
+            /* Flat vertex 1 holds the input at the primitive's hardware
+             * vertices 0, 1 and 2 in coefficients A, B and C -- the reason a
+             * first-provoking fan reads its flat value from B -- with 0 for
+             * the vertices a line or point lacks. G16G: (h0, h1, h2) for
+             * triangle lists, strips and fans; (h0, h1, 0) for lines;
+             * (h0, 0, 0) for points. Flat vertex 0 and 2 give (0, 0, h0) and
+             * (0, 0, h2). agx_nir_lower_barycentric() picks the vertex.
+             */
+            cfg.shade_model = AGX_SHADE_MODEL_FLAT_VERTEX_1;
          } else {
             cfg.shade_model = translate_flat_shade_model(provoking_vertex);
          }
 
-         if (b.slot == VARYING_SLOT_PNTC ||
+         if (agx_is_barycentric_slot(b.slot)) {
+            /* The barycentric source gives the weights of hardware vertices
+             * 0 and 1 of the primitive as drawn: the coefficients of a
+             * varying that is 1 at that vertex and 0 at the others, so the
+             * shade model selects perspective or linear weights like any
+             * other input. OUTPUT_SELECT's Barycentric coordinates bit adds
+             * two words after Z to each vertex, which the clipper fills for
+             * the vertices it generates and the source then reads. Measured
+             * on G16G: without the bit the weights are exact until a
+             * primitive crosses the guard band (about 1.5 times the clip
+             * volume) and are then relative to its clipped pieces; with it
+             * they stay exact.
+             */
+            assert(b.smooth && b.offset == 0 && b.count <= 2);
+            assert(fs->reads_barycentric);
+            cfg.source = AGX_COEFFICIENT_SOURCE_BARYCENTRIC_COORD;
+            cfg.base_slot = barycentric_base;
+         } else if (b.slot == VARYING_SLOT_PNTC ||
              (b.slot >= VARYING_SLOT_TEX0 && b.slot <= VARYING_SLOT_TEX7 &&
               (sprite_coord_enable &
                BITFIELD_BIT(b.slot - VARYING_SLOT_TEX0)))) {

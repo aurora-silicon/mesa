@@ -1141,6 +1141,7 @@ lower_uvs_index(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
       unsigned offset = hk_root_descriptor_offset(draw.provoking);
       b->cursor = nir_instr_remove(&intrin->instr);
       nir_def *val = load_root(b, 1, 16, nir_imm_int(b, offset), 2);
+      val = nir_iand_imm(b, val, HK_ROOT_PROVOKING_SELECTOR_MASK);
       nir_def_rewrite_uses(&intrin->def, nir_ieq_imm(b, val, 1));
       return true;
    }
@@ -1149,7 +1150,18 @@ lower_uvs_index(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
       unsigned offset = hk_root_descriptor_offset(draw.provoking);
       b->cursor = nir_instr_remove(&intrin->instr);
       nir_def *val = load_root(b, 1, 16, nir_imm_int(b, offset), 2);
+      val = nir_iand_imm(b, val, HK_ROOT_PROVOKING_SELECTOR_MASK);
       nir_def_rewrite_uses(&intrin->def, nir_b2b32(b, nir_ieq_imm(b, val, 2)));
+      return true;
+   }
+
+   case nir_intrinsic_load_primitive_vertices_agx: {
+      unsigned offset = hk_root_descriptor_offset(draw.provoking);
+      b->cursor = nir_instr_remove(&intrin->instr);
+      nir_def *val = load_root(b, 1, 16, nir_imm_int(b, offset), 2);
+      val = nir_ubitfield_extract_imm(b, nir_u2u32(b, val),
+                                      HK_ROOT_PROVOKING_VERTICES_SHIFT, 2);
+      nir_def_rewrite_uses(&intrin->def, nir_iadd_imm(b, val, 1));
       return true;
    }
 
