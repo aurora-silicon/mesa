@@ -39,6 +39,15 @@
 #include "agx_nir.h"
 
 static nir_def *
+fmax_nonneg_f32(nir_builder *b, nir_def *a, nir_def *c)
+{
+   /* Avoid emitting nir_op_fmax after agx_nir_lower_fminmax() under
+    * nir_fp_no_fast_math (signed-zero-preserve triggers agx_fminmax_to's
+    * assertion). Both inputs are fabs() magnitudes so signed zero cannot occur. */
+   return nir_bcsel(b, nir_flt(b, a, c), c, a);
+}
+
+static nir_def *
 is_finite_f32(nir_builder *b, nir_def *x)
 {
    return nir_flt(b, nir_fabs(b, x), nir_imm_float(b, INFINITY));
@@ -173,7 +182,7 @@ lower_fp32_rtz_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
       /* Scale both operands by 2^64 when max(|x|, |y|) < 2^-32 so TwoSum
        * residuals (which can be as small as 2^-149 for small normals) stay
        * >= 2^-85 and never flush under hardware FTZ32. */
-      nir_def *max_xy = nir_fmax(b, nir_fabs(b, x), nir_fabs(b, y));
+      nir_def *max_xy = fmax_nonneg_f32(b, nir_fabs(b, x), nir_fabs(b, y));
       nir_def *scale_up = nir_flt(b, max_xy, nir_imm_float(b, 0x1p-32f));
       nir_def *scale = nir_imm_float(b, 0x1p64f);
       nir_def *xs = nir_bcsel(b, scale_up, nir_fmul(b, x, scale), x);
@@ -222,7 +231,7 @@ lower_fp32_rtz_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
       nir_def *abs_y = nir_fabs(b, y);
       nir_def *abs_p = nir_fabs(b, p_raw);
       nir_def *abs_z = nir_fabs(b, z);
-      nir_def *max_pz = nir_fmax(b, abs_p, abs_z);
+      nir_def *max_pz = fmax_nonneg_f32(b, abs_p, abs_z);
 
       /* Three disjoint scaling regimes keep every TwoProd/TwoSum intermediate
        * well above FLT_MIN (no FTZ32 flush) and below FLT_MAX (no overflow):
