@@ -492,28 +492,50 @@ TEST(M5FragSampleSchedule, SpillingFragSubPeakLightLoopBatchesDeviceLoads)
    /* A spilling M5 fragment shader (g=247 in entry block) with a lower-pressure
     * light-loop block doing 6 device_loads should batch 2..4 device_loads in
     * flight strictly below the spill threshold without adding spills. */
+   auto build_spilling_loop = [](frag_schedule_shader *sh) {
+      frag_shader_init(sh, true);
+      sh->key.has_scratch = true;
+      agx_builder *b = sh->b;
+
+      b->cursor = agx_after_block(sh->entry);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      agx_index pressure[128];
+      for (unsigned i = 0; i < ARRAY_SIZE(pressure); ++i)
+         pressure[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < ARRAY_SIZE(pressure); ++i)
+         acc = agx_fadd(b, acc, pressure[i]);
+
+      b->cursor = agx_after_block(sh->body);
+      for (unsigned i = 0; i < 6; ++i) {
+         agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, v, base, agx_immediate(i * 4), AGX_FORMAT_I32,
+                            0x1, 0, 0);
+         acc = agx_fadd(b, acc, v);
+      }
+      agx_unit_test(b, acc);
+   };
+
+   auto count_stack_ops = [](agx_context *ctx) {
+      unsigned n = 0;
+      agx_foreach_instr_global(ctx, I) {
+         n += (I->op == AGX_OPCODE_STACK_LOAD ||
+               I->op == AGX_OPCODE_STACK_STORE);
+      }
+      return n;
+   };
+
+   frag_schedule_shader base_s;
+   build_spilling_loop(&base_s);
+   agx_ra(base_s.b->shader);
+   EXPECT_FALSE(base_s.b->shader->ra_failed);
+   const unsigned base_scratch = base_s.b->shader->scratch_size_B;
+   const unsigned base_stack_ops = count_stack_ops(base_s.b->shader);
+   ralloc_free(base_s.mem);
+
    frag_schedule_shader s;
-   frag_shader_init(&s, true);
-   s.key.has_scratch = true;
+   build_spilling_loop(&s);
    agx_builder *b = s.b;
-
-   b->cursor = agx_after_block(s.entry);
-   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
-   agx_index pressure[128];
-   for (unsigned i = 0; i < ARRAY_SIZE(pressure); ++i)
-      pressure[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
-   agx_index acc = agx_mov_imm(b, 32, 0);
-   for (unsigned i = 0; i < ARRAY_SIZE(pressure); ++i)
-      acc = agx_fadd(b, acc, pressure[i]);
-
-   b->cursor = agx_after_block(s.body);
-   for (unsigned i = 0; i < 6; ++i) {
-      agx_index v = agx_temp(b->shader, AGX_SIZE_32);
-      agx_device_load_to(b, v, base, agx_immediate(i * 4), AGX_FORMAT_I32, 0x1,
-                         0, 0);
-      acc = agx_fadd(b, acc, v);
-   }
-   agx_unit_test(b, acc);
 
    auto dev_loads_before_fadd = [](agx_block *blk) {
       unsigned n = 0;
@@ -533,5 +555,7 @@ TEST(M5FragSampleSchedule, SpillingFragSubPeakLightLoopBatchesDeviceLoads)
 
    agx_ra(b->shader);
    EXPECT_FALSE(b->shader->ra_failed);
+   EXPECT_LE(b->shader->scratch_size_B, base_scratch);
+   EXPECT_LE(count_stack_ops(b->shader), base_stack_ops);
    ralloc_free(s.mem);
 }

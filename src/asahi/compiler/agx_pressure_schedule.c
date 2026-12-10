@@ -3539,7 +3539,7 @@ agx_ilp_schedule(agx_context *ctx)
    signed m5_frag_subpeak_cap = 0;
    if (m5_fragment_ilp && !dynamic) {
       const signed max_ra_ceil =
-         (signed)agx3_register_budget(ctx) - AGX_ILP_M5_OCCUPANCY_MARGIN;
+         (signed)agx3_register_budget(ctx) - AGX_ILP_M5_LOAD_HEADROOM;
       signed occ_step_top = 0, ra_step_top = 0;
       if (program_peak >= 0) {
          const int eff_peak = MIN2(program_peak, AGX_ILP_M5_MAX_HALVES);
@@ -3884,9 +3884,14 @@ agx_ilp_schedule(agx_context *ctx)
                 * RA demand (`cs_strict_ra`) so vector rounding cannot grow
                 * allocator pressure. */
                bool scheduled = false;
+               const bool m5_small_sample_only_entry =
+                  m5_small_compute_samples &&
+                  samples + loads < AGX_ILP_FS_MIN_SAMPLES &&
+                  !small_loop_loads;
                const bool skip_load_windows =
-                  dynamic && dyn_growth <= 0 && !agx3b_coop_load_loop &&
-                  !agx3_loop_zero_growth && !m5_subpeak_load_mode;
+                  m5_small_sample_only_entry ||
+                  (dynamic && dyn_growth <= 0 && !agx3b_coop_load_loop &&
+                   !agx3_loop_zero_growth && !m5_subpeak_load_mode);
                if (agx3_loop_zero_growth && dynamic && dyn_growth <= 0 &&
                    !m5_subpeak_load_mode && !cs_strict_ra && ra_size16) {
                   cs_cap_sizes = ra_size16;
@@ -4097,10 +4102,9 @@ agx_ilp_schedule(agx_context *ctx)
             m5_fragment_ilp && !dynamic &&
             samples >= AGX_ILP_FS_MIN_SAMPLES &&
             (samples <= 6 ||
-             (samples <= 16 && (!m5_frag_has_headroom || occupancy_cap == 0))) &&
+             (samples <= 16 && !m5_frag_has_headroom && !ctx->any_interlock &&
+              !ilp_block_has_wait_pix_before_sample(block))) &&
             gfx_device_loads >= 4 &&
-            !ctx->any_interlock &&
-            !ilp_block_has_wait_pix_before_sample(block) &&
             ilp_block_has_chained_loads(ctx, block, memctx, true);
          if (gfx_device_loads >= 2 &&
              (!gfx_fs_need_chained || gfx_fs_chained)) {
