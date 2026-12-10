@@ -3707,6 +3707,11 @@ agx_ilp_schedule(agx_context *ctx)
          samples + loads < AGX_ILP_FS_MIN_SAMPLES &&
          (device_load_cap > 0 || m5_cs_subpeak_small) &&
          (!ctx->nir || !ctx->nir->info.cs.has_cooperative_matrix);
+      const bool m5_subpeak_nonloop_loads =
+         compute_loads && !in_loop[block->index] && m5_cs_subpeak_small &&
+         !ctx->ra_budget_cut && device_loads >= AGX_ILP_M5_LOOP_MIN_SAMPLES &&
+         samples + loads < AGX_ILP_FS_MIN_SAMPLES &&
+         (!ctx->nir || !ctx->nir->info.cs.has_cooperative_matrix);
       const bool m5_small_compute_samples =
          m5_compute && !ctx->key->dev.emit_agx3d && dynamic && !copy &&
          !ctx->ra_budget_cut &&
@@ -3717,7 +3722,8 @@ agx_ilp_schedule(agx_context *ctx)
          (dynamic && shared_compute_loads &&
           samples >= AGX_ILP_FS_MIN_SAMPLES) ||
          (compute_loads && (!in_loop[block->index] || loads) &&
-          (samples + loads >= AGX_ILP_FS_MIN_SAMPLES || small_loop_loads));
+          (samples + loads >= AGX_ILP_FS_MIN_SAMPLES || small_loop_loads ||
+           m5_subpeak_nonloop_loads));
       if (take_compute_hoist) {
          if ((!in_loop[block->index] || copy || loop_samples || loads ||
               (dynamic && samples >= AGX_ILP_FS_MIN_SAMPLES) ||
@@ -3725,7 +3731,8 @@ agx_ilp_schedule(agx_context *ctx)
              (samples + loads >=
                  (loop_samples ? AGX_ILP_M5_LOOP_MIN_SAMPLES
                                : AGX_ILP_FS_MIN_SAMPLES) ||
-              small_loop_loads || m5_small_compute_samples)) {
+              small_loop_loads || m5_subpeak_nonloop_loads ||
+              m5_small_compute_samples)) {
             const signed peak = ilp_block_peak(ctx, block, size16, memctx);
             const unsigned sample_halves = dynamic || loop_samples
                ? ilp_block_sample_halves(ctx, block) : 0;
@@ -3848,7 +3855,8 @@ agx_ilp_schedule(agx_context *ctx)
                   device_loads >= 2 && !(agx3_loop_zero_growth && m5_load_loop) &&
                   ra_size16 && m5_cs_step_ra_cap > cs_ra_peak &&
                   (dyn_growth <= 0 ||
-                   (small_loop_loads && device_load_cap == 0));
+                   (small_loop_loads && device_load_cap == 0) ||
+                   m5_subpeak_nonloop_loads);
                const signed load_growth =
                   agx3b_coop_load_loop
                      ? MAX2(loop_load_cap - peak, 0)
@@ -3952,9 +3960,10 @@ agx_ilp_schedule(agx_context *ctx)
                const bool m5_small_sample_only_entry =
                   m5_small_compute_samples &&
                   samples + loads < AGX_ILP_FS_MIN_SAMPLES &&
-                  !small_loop_loads;
+                  !small_loop_loads && !m5_subpeak_nonloop_loads;
                const bool skip_load_windows =
                   m5_small_sample_only_entry ||
+                  (m5_subpeak_nonloop_loads && !m5_subpeak_load_mode) ||
                   (dynamic && dyn_growth <= 0 && !agx3b_coop_load_loop &&
                    !agx3_loop_zero_growth && !m5_subpeak_load_mode);
                if (agx3_loop_zero_growth && dynamic && dyn_growth <= 0 &&
@@ -4027,7 +4036,8 @@ agx_ilp_schedule(agx_context *ctx)
                      }
                   }
                }
-               if (!scheduled && !skip_load_windows) {
+               if (!scheduled && !skip_load_windows &&
+                   !m5_subpeak_nonloop_loads) {
                   const signed w_growth =
                      small_loop_loads
                         ? MIN2(load_growth, MAX2(step_cap - peak, 0))

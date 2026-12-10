@@ -4174,3 +4174,55 @@ TEST(M5CopySchedule, ComputeSubPeakLoopDeviceLoadsBatchWhenOtherBlockAtStepTop)
       ralloc_free(s.mem);
    }
 }
+
+TEST(M5CopySchedule, ComputeSubPeakNonLoopSmallDeviceLoadsBatchInsideStepCap)
+{
+   /* A non-loop sub-peak M5 compute block with 2-3 device_loads (samples +
+    * loads < 4) in a shader whose entry block sits near step_top must still
+    * batch those loads in flight strictly inside m5_cs_step_ra_cap with zero
+    * occupancy drops and zero spills. */
+   for (unsigned nloads : {2u, 3u}) {
+      SCOPED_TRACE(nloads);
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.has_scratch = true;
+      s.key.optional_spills = true;
+      s.b->shader->nir->info.workgroup_size[0] = 4;
+      s.b->shader->nir->info.workgroup_size[1] = 4;
+      s.b->shader->nir->info.workgroup_size[2] = 4;
+
+      agx_builder *b = s.b;
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *body = agx_test_block(b->shader);
+      agx_block_add_successor(entry, body);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      /* Push entry block peak near 128 halves (832-thread step top). */
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      agx_index pressure[58];
+      for (unsigned i = 0; i < ARRAY_SIZE(pressure); ++i)
+         pressure[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+      for (unsigned i = 0; i < ARRAY_SIZE(pressure); ++i)
+         acc = agx_fadd(b, acc, pressure[i]);
+
+      b->cursor = agx_after_block(body);
+      for (unsigned i = 0; i < nloads; ++i) {
+         agx_index val = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, val, base, agx_immediate(i * 4),
+                            AGX_FORMAT_I32, 0x1, 0, 0);
+         acc = agx_fadd(b, acc, val);
+      }
+      agx_unit_test(b, acc);
+
+      EXPECT_EQ(max_device_loads_in_flight(body), 1u);
+      agx_ilp_schedule(b->shader);
+      EXPECT_GE(max_device_loads_in_flight(body), nloads);
+
+      agx_ra(b->shader);
+      EXPECT_FALSE(b->shader->ra_failed);
+      EXPECT_LE(b->shader->max_reg + 1u, 128u);
+      EXPECT_EQ(b->shader->out->stats.spills, 0u);
+      ralloc_free(s.mem);
+   }
+}
