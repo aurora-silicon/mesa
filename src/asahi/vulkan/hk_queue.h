@@ -172,8 +172,11 @@ struct hk_queue {
       struct util_dynarray commands;
       struct util_dynarray runs;
       struct util_dynarray targets;
+      struct util_dynarray slice_cs;
       struct hk_render_packet *packets;
       unsigned packets_cap;
+      struct hk_cmd_buffer *slices;
+      unsigned slices_cap;
    } rpack;
 
    /* Compute kick (hk_compute_kick.c). watched is set at device creation
@@ -311,7 +314,7 @@ hk_queue_kernel_cumulative_supported(const struct agx_device *dev,
 static inline VkResult
 hk_queue_finish_submit_signals(
    struct hk_device *dev, struct hk_queue *queue, struct vk_queue_submit *submit,
-   uint64_t gpu_waits_token, VkResult result, bool binary_eligible,
+   uint64_t gpu_waits_token, VkResult result, unsigned ordered,
    uint64_t queue_point,
    VkResult (*forward)(struct hk_device *, struct hk_queue *,
                        struct vk_queue_submit *))
@@ -332,8 +335,7 @@ hk_queue_finish_submit_signals(
    }
 
    hk_gpu_waits_end_submit(dev, queue, gpu_waits_token, submit->signal_count,
-                           submit->signals, result, binary_eligible,
-                           queue_point);
+                           submit->signals, result, ordered, queue_point);
    return result;
 }
 
@@ -384,3 +386,9 @@ enum drm_asahi_priority hk_queue_resolve_drm_priority(
    uint32_t index_in_family);
 
 void hk_queue_share(struct hk_device *dev, struct hk_queue *queue);
+
+void hk_queue_rpack_free_packets(struct hk_queue *queue);
+
+bool hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
+                         const struct vk_queue_submit *submit,
+                         struct vk_queue_submit *effective);

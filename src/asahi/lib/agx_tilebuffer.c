@@ -568,6 +568,30 @@ agx_tilebuffer_set_samples(struct agx_tilebuffer_layout *tib,
       tib->max_samples_per_tile);
 }
 
+/*
+ * With variableMultisampleRate in an attachmentless render pass, a later draw
+ * may switch to a different rasterization sample count after an earlier draw
+ * already initialized the layout. Rebuild the attachmentless tilebuffer layout
+ * for the new sample count (tile size and limits may change).
+ */
+void
+agx_tilebuffer_reset_samples(struct agx_tilebuffer_layout *tib,
+                             unsigned nr_samples)
+{
+#ifndef NDEBUG
+   for (unsigned rt = 0; rt < ARRAY_SIZE(tib->logical_format); ++rt) {
+      assert(tib->logical_format[rt] == PIPE_FORMAT_NONE &&
+             "only attachmentless layouts may vary");
+   }
+#endif
+
+   *tib = (tib->native_imageblock ? agx_build_tilebuffer_layout_for_imageblock
+                                  : agx_build_tilebuffer_layout_with_limits)(
+      tib->logical_format, ARRAY_SIZE(tib->logical_format), nr_samples,
+      tib->layered, tib->max_sample_size_B, tib->max_bytes_per_tile,
+      tib->max_samples_per_tile);
+}
+
 enum pipe_format
 agx_tilebuffer_physical_format(const struct agx_tilebuffer_layout *tib,
                                unsigned rt)
@@ -803,6 +827,8 @@ agx_g18g_native_mixed_format(enum pipe_format format)
    case PIPE_FORMAT_R16_SINT:
    case PIPE_FORMAT_R16G16_SINT:
    case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_R16_FLOAT:
+   case PIPE_FORMAT_R16G16_FLOAT:
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
    case PIPE_FORMAT_R10G10B10A2_UINT:
    case PIPE_FORMAT_B5G6R5_UNORM:

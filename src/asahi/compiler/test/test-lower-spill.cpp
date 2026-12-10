@@ -127,6 +127,54 @@ TEST_F(LowerSpill, ScalarFill64)
                           i32, BITFIELD_MASK(2)));
 }
 
+/* A 64-bit component is two 32-bit words, so a 64-bit vec3 or vec4 is split
+ * into vec2 chunks to keep each mask within the 4-word limit.
+ */
+TEST_F(LowerSpill, Vec4Spill64)
+{
+   CASE(
+      {
+         agx_index mvec4 = agx_memory_register(16, AGX_SIZE_64);
+         agx_index vec4 = agx_register(8, AGX_SIZE_64);
+         vec4.channels_m1 = 4 - 1;
+         mvec4.channels_m1 = 4 - 1;
+
+         agx_mov_to(b, mvec4, vec4);
+      },
+      {
+         agx_index lo = agx_register(8, AGX_SIZE_64);
+         agx_index hi = agx_register(8 + (2 * 4), AGX_SIZE_64);
+         lo.channels_m1 = 2 - 1;
+         hi.channels_m1 = 2 - 1;
+
+         agx_stack_store(b, lo, agx_immediate(32), i32, BITFIELD_MASK(4));
+         agx_stack_store(b, hi, agx_immediate(32 + 2 * 8), i32,
+                         BITFIELD_MASK(4));
+      });
+}
+
+TEST_F(LowerSpill, Vec3Fill64)
+{
+   CASE(
+      {
+         agx_index mvec3 = agx_memory_register(16, AGX_SIZE_64);
+         agx_index vec3 = agx_register(8, AGX_SIZE_64);
+         vec3.channels_m1 = 3 - 1;
+         mvec3.channels_m1 = 3 - 1;
+
+         agx_mov_to(b, vec3, mvec3);
+      },
+      {
+         agx_index lo = agx_register(8, AGX_SIZE_64);
+         agx_index hi = agx_register(8 + (2 * 4), AGX_SIZE_64);
+         lo.channels_m1 = 2 - 1;
+
+         agx_stack_load_to(b, lo, agx_immediate(32), i32, BITFIELD_MASK(4));
+         agx_stack_load_to(b, hi, agx_immediate(32 + 2 * 8), i32,
+                           BITFIELD_MASK(2));
+      });
+}
+
 TEST_F(LowerSpill, Vec6Spill)
 {
    CASE(
@@ -762,6 +810,44 @@ TEST_F(Agx3SpillConstantPhi, Agx3bFoldsAndAgx2OrPreambleUnchanged)
    ASSERT_TRUE(agx_fold_agx3_spill_constant_phis(b->shader));
    EXPECT_EQ(definition(out)->op, AGX_OPCODE_MOV_IMM);
    EXPECT_EQ(definition(out)->imm, 1u);
+}
+
+TEST_F(Agx3SpillConstantPhi, SameUniformAndGetSrCopiesJoin)
+{
+   /* Identical immutable uniform copies and GET_SR copies fold like literals,
+    * while distinct uniforms/SRs or shaders with uniform stores remain PHIs. */
+   agx_index u0 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+   agx_index u1 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+   agx_index u_other = agx_mov(b, agx_uniform(10, AGX_SIZE_32));
+   agx_index sr0 = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_index sr1 = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_index sr_other = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_Y);
+   join();
+   agx_index out_u = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index out_u_diff = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index out_sr = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index out_sr_diff = agx_temp(b->shader, AGX_SIZE_32);
+   phi(u0, u1, out_u);
+   phi(u0, u_other, out_u_diff);
+   phi(sr0, sr1, out_sr);
+   phi(sr0, sr_other, out_sr_diff);
+
+   /* When uniforms_written is set, uniform PHIs must not fold (only GET_SR). */
+   b->shader->uniforms_written = true;
+   ASSERT_TRUE(agx_fold_agx3_spill_constant_phis(b->shader));
+   EXPECT_EQ(definition(out_u)->op, AGX_OPCODE_PHI);
+   EXPECT_EQ(definition(out_u_diff)->op, AGX_OPCODE_PHI);
+   ASSERT_EQ(definition(out_sr)->op, AGX_OPCODE_GET_SR);
+   EXPECT_EQ(definition(out_sr)->sr, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   EXPECT_EQ(definition(out_sr_diff)->op, AGX_OPCODE_PHI);
+
+   /* Without uniform writes, identical uniform copies fold cleanly. */
+   b->shader->uniforms_written = false;
+   ASSERT_TRUE(agx_fold_agx3_spill_constant_phis(b->shader));
+   ASSERT_EQ(definition(out_u)->op, AGX_OPCODE_MOV);
+   EXPECT_EQ(definition(out_u)->src[0].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(definition(out_u)->src[0].value, 8u);
+   EXPECT_EQ(definition(out_u_diff)->op, AGX_OPCODE_PHI);
 }
 
 TEST(SpillSlots, Agx2SpillBoundHonorsImmediateOffsetCeiling)
