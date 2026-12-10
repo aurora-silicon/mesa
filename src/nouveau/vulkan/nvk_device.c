@@ -505,6 +505,26 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    vk_free(&dev->vk.alloc, dev);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL
+nvk_DeviceWaitIdle(VkDevice _device)
+{
+   VK_FROM_HANDLE(nvk_device, dev, _device);
+
+   VkResult result = vk_common_DeviceWaitIdle(_device);
+   if (result != VK_SUCCESS)
+      return result;
+
+   simple_mtx_lock(&dev->wsi_blit_mtx);
+   struct nvk_queue *blit_queue = dev->wsi_blit_queue;
+   simple_mtx_unlock(&dev->wsi_blit_mtx);
+
+   if (blit_queue != NULL)
+      result = dev->vk.dispatch_table.QueueWaitIdle(
+         vk_queue_to_handle(&blit_queue->vk));
+
+   return result;
+}
+
 VkResult
 nvk_device_ensure_slm(struct nvk_device *dev,
                       uint32_t slm_bytes_per_lane,
