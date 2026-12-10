@@ -2306,6 +2306,9 @@ hk_get_sysmem_heap_available(struct hk_physical_device *pdev)
 static bool
 hk_cached_binds_supported(struct agx_device *dev)
 {
+   if (dev->is_virtio)
+      return false;
+
    struct agx_va *va = agx_va_alloc(dev, 16384, 16384, 0, 0);
    if (!va)
       return false;
@@ -2317,9 +2320,11 @@ hk_cached_binds_supported(struct agx_device *dev)
       return false;
    }
 
+   dev->quiet_vm_bind_errors = true;
    bool supported =
       agx_bo_bind(dev, bo, va->addr, 16384, 0,
                   DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_CACHED) == 0;
+   dev->quiet_vm_bind_errors = false;
 
    agx_bo_unreference(dev, bo);
    agx_va_free(dev, va, supported);
