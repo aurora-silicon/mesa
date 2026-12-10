@@ -2251,6 +2251,106 @@ agx_pack_32_4x8_zero_copy_load(const struct agx_device_key *dev,
           pack->src[0].swizzle[2] == 2 && pack->src[0].swizzle[3] == 3;
 }
 
+/* Match when every use of an AGX3 normalized/packed load (U8NORM, S8NORM,
+ * U16NORM, S16NORM, RGB10A2, RG11B10F) is a scalar 32-bit bcsel zeroing the
+ * lane under the exact same dominating 1-bit condition. Every such format maps
+ * raw 0 bits to +0.0f bit-exactly (and missing channels such as alpha=1 are
+ * inserted by swizzle after the load), so selecting once per packed 32-bit
+ * word before normflt/unpack collapses up to 4 icmpsels into 1 (or 2 for
+ * 3/4-channel norm16). */
+static bool
+agx_match_packed_zero_bcsels(agx_context *ctx, nir_intrinsic_instr *load,
+                             unsigned packed_selects, agx_index *cond_out,
+                             bool *zero_if_true_out)
+{
+   if (load->def.bit_size != 32 || packed_selects == 0)
+      return false;
+
+   nir_def *cond_def = NULL;
+   nir_src *cond_src = NULL;
+   bool zero_if_true = false;
+   unsigned nr_uses = 0;
+
+   nir_foreach_use_including_if(use, &load->def) {
+      if (nir_src_is_if(use))
+         return false;
+      nir_instr *ui = nir_src_use_instr(use);
+      if (ui->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(ui);
+      if (alu->op != nir_op_bcsel || alu->def.num_components != 1 ||
+          alu->def.bit_size != 32)
+         return false;
+
+      bool z_true;
+      nir_alu_src *other;
+      if (use == &alu->src[2].src) {
+         z_true = true;
+         other = &alu->src[1];
+      } else if (use == &alu->src[1].src) {
+         z_true = false;
+         other = &alu->src[2];
+      } else {
+         return false;
+      }
+
+      if (!nir_src_is_const(other->src) ||
+          nir_src_comp_as_uint(other->src, other->swizzle[0]) != 0)
+         return false;
+
+      nir_def *cdef = alu->src[0].src.ssa;
+      if (cdef->num_components != 1 || cdef->bit_size != 1 ||
+          alu->src[0].swizzle[0] != 0)
+         return false;
+
+      if (!cond_def) {
+         cond_def = cdef;
+         cond_src = &alu->src[0].src;
+         zero_if_true = z_true;
+      } else if (cdef != cond_def || z_true != zero_if_true) {
+         return false;
+      }
+      nr_uses++;
+   }
+
+   if (!cond_def || nr_uses <= packed_selects)
+      return false;
+
+   nir_instr *ci = nir_def_instr(cond_def);
+   if (ci->type == nir_instr_type_load_const ||
+       ci->type == nir_instr_type_undef)
+      return false;
+
+   if (ci->block == load->instr.block) {
+      if (ci->index >= load->instr.index)
+         return false;
+   } else if (!nir_block_dominates(ci->block, load->instr.block)) {
+      return false;
+   }
+
+   if (!ctx->folded_norm_bcsels)
+      ctx->folded_norm_bcsels = _mesa_pointer_set_create(ctx);
+
+   nir_foreach_use(use, &load->def) {
+      _mesa_set_add(ctx->folded_norm_bcsels, nir_src_use_instr(use));
+   }
+
+   *cond_out = agx_src_index(cond_src);
+   *zero_if_true_out = zero_if_true;
+   return true;
+}
+
+static agx_index
+agx_emit_packed_zero_select(agx_builder *b, agx_index raw, agx_index cond,
+                            bool zero_if_true)
+{
+   agx_index dst = agx_temp(b->shader, raw.size);
+   agx_icmpsel_to(b, dst, cond, agx_zero(),
+                  zero_if_true ? raw : agx_zero(),
+                  zero_if_true ? agx_zero() : raw, AGX_ICOND_UEQ);
+   return dst;
+}
+
 static void
 agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
 {
@@ -2286,6 +2386,23 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
       assert(nr >= 1 && nr <= 4 && packed_count == 0);
       assert(dest.size == AGX_SIZE_16 || dest.size == AGX_SIZE_32);
 
+      /* Vertex fetch (agx_nir_lower_vbo, the only producer of normalized
+       * constant loads) converts only the lanes the shader reads. */
+      const bool vertex_fetch =
+         instr->intrinsic == nir_intrinsic_load_constant_agx;
+      const unsigned read_mask =
+         vertex_fetch ? nir_def_components_read(&instr->def)
+                      : BITFIELD_MASK(nr);
+      const unsigned packed_selects =
+         norm8 ? 1u
+               : (((read_mask & 0x3u) != 0) + ((read_mask & 0xcu) != 0));
+      agx_index cond = agx_null();
+      bool zero_if_true = false;
+      const bool pre_select =
+         dest.size == AGX_SIZE_32 &&
+         agx_match_packed_zero_bcsels(b->shader, instr, packed_selects, &cond,
+                                      &zero_if_true);
+
       /* Device memory provides raw bytes/halves, with no format conversion:
        * agx3_fmt_to_width() has no normalized device witness, so a load left
        * carrying one is refused at the packer and the draw is dropped. Keep
@@ -2296,32 +2413,54 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
        * SNORM16 unpack uses the same scalar/pair operand footprint.
        * Byte loads reserve an aligned 32-bit payload even for a single
        * channel. */
-      agx_index packed = norm8 ? agx_temp(b->shader, AGX_SIZE_32)
-                              : agx_vec_temp(b->shader, AGX_SIZE_16, nr);
-      agx_instr *load = agx_device_load_to(
-         b, packed, addr, offset, norm8 ? AGX_FORMAT_I8 : AGX_FORMAT_I16,
-         BITFIELD_MASK(nr), shift, nir_is_coherent(instr));
-      load->memory_index_is_bytes = index_bytes;
-      load->memory_byte_offset = byte_offset;
-      load->memory_is_packed = norm8 && nr > 1;
-
       agx_index halves[4] = {agx_null()};
       if (norm8) {
+         agx_index packed = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *load = agx_device_load_to(
+            b, packed, addr, offset, AGX_FORMAT_I8, BITFIELD_MASK(nr), shift,
+            nir_is_coherent(instr));
+         load->memory_index_is_bytes = index_bytes;
+         load->memory_byte_offset = byte_offset;
+         load->memory_is_packed = nr > 1;
+         if (pre_select)
+            packed = agx_emit_packed_zero_select(b, packed, cond, zero_if_true);
          for (unsigned i = 0; i < DIV_ROUND_UP(nr, 2); ++i) {
             halves[i] = agx_temp(b->shader, AGX_SIZE_16);
             agx_subdivide_to(b, halves[i], packed, i);
          }
+      } else if (pre_select) {
+         const unsigned nr_words = DIV_ROUND_UP(nr, 2);
+         agx_index raw_words = agx_vec_temp(b->shader, AGX_SIZE_32, nr_words);
+         agx_instr *load = agx_device_load_to(
+            b, raw_words, addr, offset, AGX_FORMAT_I16, BITFIELD_MASK(nr),
+            shift, nir_is_coherent(instr));
+         load->memory_index_is_bytes = index_bytes;
+         load->memory_byte_offset = byte_offset;
+         load->memory_is_packed = true;
+
+         agx_index words[2] = {agx_null(), agx_null()};
+         agx_emit_split(b, words, raw_words, nr_words);
+         for (unsigned w = 0; w < nr_words; ++w) {
+            agx_index word =
+               (read_mask & (0x3u << (2 * w)))
+                  ? agx_emit_packed_zero_select(b, words[w], cond, zero_if_true)
+                  : words[w];
+            for (unsigned c = 0; c < 2 && 2 * w + c < nr; ++c) {
+               halves[2 * w + c] = agx_temp(b->shader, AGX_SIZE_16);
+               agx_subdivide_to(b, halves[2 * w + c], word, c);
+            }
+         }
       } else {
+         agx_index packed = agx_vec_temp(b->shader, AGX_SIZE_16, nr);
+         agx_instr *load = agx_device_load_to(
+            b, packed, addr, offset, AGX_FORMAT_I16, BITFIELD_MASK(nr), shift,
+            nir_is_coherent(instr));
+         load->memory_index_is_bytes = index_bytes;
+         load->memory_byte_offset = byte_offset;
          agx_emit_split(b, halves, packed, nr);
       }
-      /* Vertex fetch (agx_nir_lower_vbo, the only producer of normalized
-       * constant loads) converts only the lanes the shader reads. */
-      const bool vertex_fetch =
-         instr->intrinsic == nir_intrinsic_load_constant_agx;
-      agx_unpack_normalized_halves_agx3(
-         b, dest, halves, fmt, nr,
-         vertex_fetch ? nir_def_components_read(&instr->def)
-                      : BITFIELD_MASK(nr));
+
+      agx_unpack_normalized_halves_agx3(b, dest, halves, fmt, nr, read_mask);
       return;
    }
 
@@ -2331,11 +2470,17 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
        fmt == AGX_FORMAT_RGB10A2) {
       assert(dest.size == AGX_SIZE_32 && instr->def.num_components == 4);
       assert(packed_count == 0);
+      agx_index cond = agx_null();
+      bool zero_if_true = false;
+      const bool pre_select =
+         agx_match_packed_zero_bcsels(b->shader, instr, 1, &cond, &zero_if_true);
       agx_index packed = agx_temp(b->shader, AGX_SIZE_32);
       agx_instr *load = agx_device_load_to(b, packed, addr, offset,
          AGX_FORMAT_I32, 1, shift, nir_is_coherent(instr));
       load->memory_index_is_bytes = index_bytes;
       load->memory_byte_offset = byte_offset;
+      if (pre_select)
+         packed = agx_emit_packed_zero_select(b, packed, cond, zero_if_true);
       agx_unpack_rgb10a2_agx3_to(b, dest, packed);
       agx_emit_cached_split(b, dest, 4);
       return;
@@ -2347,11 +2492,17 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
        fmt == AGX_FORMAT_RG11B10F) {
       assert(dest.size == AGX_SIZE_32 && instr->def.num_components == 3);
       assert(packed_count == 0);
+      agx_index cond = agx_null();
+      bool zero_if_true = false;
+      const bool pre_select =
+         agx_match_packed_zero_bcsels(b->shader, instr, 1, &cond, &zero_if_true);
       agx_index packed = agx_temp(b->shader, AGX_SIZE_32);
       agx_instr *load = agx_device_load_to(b, packed, addr, offset,
          AGX_FORMAT_I32, 1, shift, nir_is_coherent(instr));
       load->memory_index_is_bytes = index_bytes;
       load->memory_byte_offset = byte_offset;
+      if (pre_select)
+         packed = agx_emit_packed_zero_select(b, packed, cond, zero_if_true);
       agx_unpack_rgb10a2_agx3_to(b, dest, packed)->format = fmt;
       agx_emit_cached_split(b, dest, 3);
       return;
@@ -10418,6 +10569,11 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
    }
 
    case nir_op_bcsel:
+      if (b->shader->folded_norm_bcsels &&
+          _mesa_set_search(b->shader->folded_norm_bcsels, instr)) {
+         agx_index val = nir_src_is_const(instr->src[1].src) ? s2 : s1;
+         return agx_mov_to(b, dst, val);
+      }
       return agx_icmpsel_to(b, dst, s0, i0, s2, s1, AGX_ICOND_UEQ);
 
    case nir_op_i2i32: {
@@ -18762,8 +18918,71 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    ctx->alloc = impl->ssa_alloc;
    /* AGX3 uniform control-flow hints need divergence metadata for this final
     * IR. AGX2 keeps upstream's conservative hints. */
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2)
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2) {
       nir_divergence_analysis(nir);
+      nir_metadata_require(impl,
+                           nir_metadata_dominance | nir_metadata_block_index);
+      nir_index_instrs(impl);
+
+      /* Move pure 1-bit comparison conditions that were sunk after a
+       * normalized/packed VBO load back before the load when their operands
+       * already precede it, so agx_emit_load() can zero-select the packed
+       * raw word(s) before normflt/unpack. */
+      bool moved_cond = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *ld = nir_instr_as_intrinsic(instr);
+            if ((ld->intrinsic != nir_intrinsic_load_constant_agx &&
+                 ld->intrinsic != nir_intrinsic_load_agx) ||
+                ld->def.bit_size != 32 || ld->def.num_components < 2 ||
+                (nir_intrinsic_base(ld) & AGX_NIR_MEMORY_PACKED_COUNT_MASK))
+               continue;
+            enum agx_format fmt =
+               agx_format_for_pipe(nir_intrinsic_format(ld));
+            if (fmt != AGX_FORMAT_U8NORM && fmt != AGX_FORMAT_S8NORM &&
+                fmt != AGX_FORMAT_U16NORM && fmt != AGX_FORMAT_S16NORM &&
+                fmt != AGX_FORMAT_RGB10A2 && fmt != AGX_FORMAT_RG11B10F)
+               continue;
+            if (list_is_empty(&ld->def.uses))
+               continue;
+            nir_src *u0 = list_first_entry(&ld->def.uses, nir_src, use_link);
+            if (nir_src_is_if(u0) ||
+                nir_src_use_instr(u0)->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *bcsel = nir_instr_as_alu(nir_src_use_instr(u0));
+            if (bcsel->op != nir_op_bcsel)
+               continue;
+            nir_instr *ci = nir_def_instr(bcsel->src[0].src.ssa);
+            if (ci->block != block || ci->index <= instr->index ||
+                ci->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *calu = nir_instr_as_alu(ci);
+            if (calu->def.bit_size != 1 || calu->def.num_components != 1)
+               continue;
+            bool srcs_before = true;
+            for (unsigned s = 0; s < nir_op_infos[calu->op].num_inputs; ++s) {
+               nir_instr *si = nir_def_instr(calu->src[s].src.ssa);
+               if (si->block == block) {
+                  if (si->index >= instr->index) {
+                     srcs_before = false;
+                     break;
+                  }
+               } else if (!nir_block_dominates(si->block, block)) {
+                  srcs_before = false;
+                  break;
+               }
+            }
+            if (srcs_before) {
+               nir_instr_move(nir_before_instr(instr), ci);
+               moved_cond = true;
+            }
+         }
+      }
+      if (moved_cond)
+         nir_index_instrs(impl);
+   }
    emit_cf_list(ctx, &impl->body);
    if (ctx->unsupported_instruction) {
       agx_set_refusal(ctx, "unsupported instruction", __LINE__);

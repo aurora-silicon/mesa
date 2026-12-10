@@ -10224,6 +10224,77 @@ test_agx3_native_interpolate_at_offset_pixel_coord(void)
    return true;
 }
 
+/* Verify AGX3C folds post-load robustness bcsel(oob, 0, val.c) onto packed raw
+ * word(s) before normflt/unpack: 1 icmpsel for R8G8B8A8_UNORM, R10G10B10A2_UNORM,
+ * and R11G11B10_FLOAT; 2 icmpsels for R16G16B16A16_SNORM. */
+static bool
+test_agx3c_vbo_packed_zero_select(void)
+{
+   const struct {
+      enum pipe_format fmt;
+      unsigned load_comps;
+      unsigned max_ic;
+   } cases[] = {
+      {PIPE_FORMAT_R8_UNORM, 4, 1},
+      {PIPE_FORMAT_R16_SNORM, 4, 2},
+      {PIPE_FORMAT_R10G10B10A2_UNORM, 4, 1},
+      {PIPE_FORMAT_R11G11B10_FLOAT, 3, 1},
+   };
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(cases); ++ci) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "agx3c-vbo-packed-bcsel");
+      b.shader->info.io_lowered = true;
+      b.shader->info.outputs_written = VARYING_BIT_POS;
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *bound = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *vid = nir_load_vertex_id(&b);
+      nir_def *raw = nir_load_constant_agx(&b, cases[ci].load_comps, 32, base,
+                                           vid, .format = cases[ci].fmt,
+                                           .base = 0);
+      /* Deliberately place ult AFTER the load to exercise condition hoisting. */
+      nir_def *oob = nir_ult(&b, bound, vid);
+      nir_def *val =
+         nir_bcsel(&b, oob, nir_imm_zero(&b, cases[ci].load_comps, 32), raw);
+
+      for (unsigned c = 0; c < 4; ++c) {
+         nir_def *ch = c < cases[ci].load_comps
+                          ? nir_channel(&b, val, c)
+                          : nir_imm_float(&b, 1.0f);
+         nir_store_uvs_agx(&b, ch, nir_imm_intN_t(&b, c, 16));
+      }
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {0};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      key.reserved_preamble = 8;
+      key.agx3_native_cprog = true;
+      key.g17p_native_uniforms = true;
+
+      struct agx_shader_part part = {0};
+      bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      ralloc_free(b.shader);
+      if (!ok || part.info.binary_size == 0) {
+         fprintf(stderr, "agx3c packed zero-select case %u failed to compile\n",
+                 ci);
+         free(part.binary);
+         return false;
+      }
+      unsigned ic = part.info.stats.ic;
+      free(part.binary);
+      if (ic > cases[ci].max_ic) {
+         fprintf(stderr,
+                 "agx3c packed zero-select case %u: expected ic <= %u, got %u\n",
+                 ci, cases[ci].max_ic, ic);
+         return false;
+      }
+   }
+
+   return true;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -10715,6 +10786,7 @@ main(int argc, char **argv)
    RUN(test_agx3_native_interpolate_at_offset_pixel_coord);
    RUN(test_agx3d_texture_early_lowering);
    RUN(test_g17p_buffer_image_bounds);
+   RUN(test_agx3c_vbo_packed_zero_select);
 #undef RUN
 
    for (unsigned e = 0; e < ARRAY_SIZE(encodings); ++e) {

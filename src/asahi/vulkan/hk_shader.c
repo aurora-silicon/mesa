@@ -744,6 +744,13 @@ hk_populate_vs_key(struct hk_vs_key *key,
       if (!key->static_strides) {
          for (unsigned i = 0; i < ARRAY_SIZE(key->attribs); ++i) {
             key->attribs[i].stride = 0;
+            if (state->vi->attributes_valid & BITFIELD_BIT(i)) {
+               unsigned binding = state->vi->attributes[i].binding;
+               if (binding < 32) {
+                  key->attribs[i].has_binding = true;
+                  key->attribs[i].binding = binding;
+               }
+            }
          }
       }
    }
