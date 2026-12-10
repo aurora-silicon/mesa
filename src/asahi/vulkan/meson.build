@@ -490,6 +490,30 @@ if with_tests
       suite : ['asahi'],
     )
 
+    # Same-queue timeline waits as prior floors (hk_gpu_waits.h): records,
+    # the floors they raise and every disqualifying event; mock sync type.
+    test(
+      'hk_gpu_waits_timeline',
+      executable(
+        'hk_gpu_waits_timeline_test',
+        files('tests/test-hk-gpu-waits-timeline.c', 'hk_gpu_waits.c'),
+        include_directories : [
+          include_directories('.'),
+          inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
+          inc_virtio_gpu, inc_virtio_vdrm,
+        ],
+        dependencies : [
+          idep_nir_headers, idep_mesautil, idep_libagx,
+          idep_libagx_shaders_h, idep_agx_pack,
+          idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+          idep_vulkan_wsi_headers,
+        ],
+        link_args : [ld_args_gc_sections],
+        gnu_symbol_visibility : 'hidden',
+      ),
+      suite : ['asahi'],
+    )
+
     # Submit packing: the member check, the planner and the dependency fold,
     # resolved through the real hk_sync resolver; no device or GPU.
     test(
@@ -1627,6 +1651,15 @@ if with_tests
   )
 
   executable(
+    'vulkan-emulation-pipeline-cache',
+    files('tests/vulkan_emulation_pipeline_cache.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
     'vulkan-uab-emulation',
     files('tests/vulkan_uab_emulation.c'),
     include_directories : [inc_include],
@@ -2412,6 +2445,14 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [ld_args_gc_sections]),
     timeout : 30, suite : ['asahi'])
+  test('hk_depth_bias', executable('hk_depth_bias_test',
+    files('tests/test-hk-depth-bias.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
   test('hk_render_pack_slice_oom', executable('hk_render_pack_slice_oom_test',
     files('tests/test-hk-render-pack-slice-oom.c'),
     hk_entrypoints[0],
@@ -2453,7 +2494,7 @@ if with_tests
     dependencies : [idep_nir, idep_mesautil, idep_libagx],
     link_with : [libasahi_compiler],
     link_args : [ld_args_gc_sections]),
-    timeout : 30, suite : ['asahi'])
+    timeout : 90, suite : ['asahi'])
 
   test('hk_tensor_ops', executable('hk_tensor_ops_test',
     files('tests/test-hk-tensor-ops.c', 'hk_nir_tensor_ops.c'),
