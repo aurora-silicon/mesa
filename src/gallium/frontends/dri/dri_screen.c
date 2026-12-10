@@ -534,6 +534,8 @@ dri_get_egl_image(struct pipe_frontend_screen *fscreen,
    pipe_resource_reference(&stimg->texture, img->texture);
    map = dri2_get_mapping_by_fourcc(img->dri_fourcc);
    stimg->format = map ? map->pipe_format : img->texture->format;
+   if (img->p030_as_p010)
+      stimg->format = PIPE_FORMAT_P010;
    stimg->level = img->level;
    stimg->layer = img->layer;
    stimg->imported_dmabuf = img->imported_dmabuf;
@@ -624,6 +626,10 @@ dri_init_screen(struct dri_screen *screen,
                 bool has_multibuffer)
 {
    screen->base.screen = pscreen;
+   /* EGL, GLX and GBM require a graphics-capable Gallium screen. */
+   if (!pscreen->caps.graphics)
+      return NULL;
+
    screen->base.get_egl_image = dri_get_egl_image;
    screen->base.get_param = dri_get_param;
    screen->base.set_background_context = dri_set_background_context;

@@ -209,9 +209,6 @@ nir_def *
 agx_nir_gen1_wait_traversal(nir_builder *b, nir_def *query_base, nir_def *lane,
                            unsigned status_uniform)
 {
-   nir_variable *completed = nir_local_variable_create(b->impl,
-      glsl_bool_type(), "rq_traversal_completed");
-   nir_store_var(b, completed, nir_imm_true(b), 1);
    nir_def *pending = nir_load_scs_base_agx(b,1,16,
       nir_iadd(b,query_base,nir_ishl_imm(b,lane,3)),
       .base=263,.format=PIPE_FORMAT_R8_UINT,.component=4,.flags=8);
@@ -233,10 +230,8 @@ agx_nir_gen1_wait_traversal(nir_builder *b, nir_def *query_base, nir_def *lane,
    nir_continue_ray_gen1_agx(b, nir_load_scs_thread_index_agx(b));
    status=nir_load_scs_base_agx(b,1,16,status_address,
       .base=7,.format=PIPE_FORMAT_R8_UINT,.component=4,.flags=8);
-   nir_def *done = nir_ieq_imm(b,nir_iand_imm(b,status,64),0);
-   nir_store_var(b, completed, done, 1);
-   nir_break_if(b, done);
+   nir_break_if(b,nir_ieq_imm(b,nir_iand_imm(b,status,64),0));
    nir_pop_loop(b,NULL);
    nir_pop_if(b,NULL);
-   return nir_load_var(b, completed);
+   return nir_imm_true(b);
 }

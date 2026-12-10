@@ -12,9 +12,11 @@
  * launches of whole rows: launch k publishes (X, rows, 1) children, and row
  * r = workgroup y + k * hk_mesh_launch_rows(X). */
 #define HK_MESH_LAUNCH_WGS ((1u << 19) - 1)
-/* Launches for a grid only the GPU knows: enough for the 2^22 workgroups of
- * maxMeshWorkGroupTotalCount at any row width up to 65535. */
-#define HK_MESH_LAUNCHES_MAX 10
+/* Launches for a grid only the GPU knows: single launch matches
+ * HK_MESH_LAUNCH_WGS (524,287 workgroups, 67M+ vertices per draw) when
+ * maxMeshWorkGroupTotalCount is bounded to HK_MESH_LAUNCH_WGS, avoiding 9
+ * redundant empty VDM object+mesh launches per indirect draw on G15/G17P. */
+#define HK_MESH_LAUNCHES_MAX 1
 
 /* A launch publishes its rows as y rows by z slices: a child grid's y is at
  * most this, a larger one launches nothing. */
@@ -62,6 +64,10 @@ struct hk_mesh_info {
    uint64_t primitive_outputs;
    bool writes_cull_primitive;
 
+   /* G17P and M5: bytes of the spill pool slot each workgroup holds while
+    * its API body runs (agx_mesh_spill_claim()), 0 for none. */
+   uint32_t spill_B;
+
    
 
    bool reads_draw_id;
@@ -81,5 +87,11 @@ struct hk_mesh_info {
    bool m5_no_grid_record;
 
    
+   /* Task payload slot footprint in bytes:
+    * - G17P: software-task ring entry stride
+    *   (LIBAGX_TASK_ENTRY_PAYLOAD_B + ALIGN_POT(task_payload_size, 16)).
+    * - G17S: hardware TA mesh storage slot size
+    *   ((grid_record ? AGX_M5_TASK_RECORD_PAYLOAD_BYTES : 0) +
+    *    task_payload_size), passed to agx_vdm_m5_mesh_set_task_payload(). */
    uint32_t payload_size_B;
 };

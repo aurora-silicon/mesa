@@ -267,6 +267,16 @@ in_usc(const struct agx_d3dkmt_policy *p, uint64_t addr, uint64_t range)
    if (p->usc_size == 0)
       return false;
 
+   /* Gen1 hardware ray tracing places its GPU-writable vertex directory table
+    * at fixed VA 0x100_4000_0000 (32 MiB) inside the 1 TiB native AGX3 USC
+    * window; it is data (written by hk_write_buffer_cp), never USC code, so
+    * keep it non-executable and writable to satisfy VidMm W^X. */
+   if (p->usc_base == UINT64_C(0x10000000000) &&
+       addr >= UINT64_C(0x10040000000) &&
+       addr < UINT64_C(0x10042000000) &&
+       range <= UINT64_C(0x10042000000) - addr)
+      return false;
+
    return addr >= p->usc_base && (addr - p->usc_base) < p->usc_size &&
           range <= p->usc_size - (addr - p->usc_base);
 }

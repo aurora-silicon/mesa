@@ -500,6 +500,7 @@ if with_tests
     'tests/u_debug_stack_test.cpp',
     'tests/u_debug_test.cpp',
     'tests/u_dl_test.cpp',
+    'tests/u_idalloc_test.cpp',
     'tests/u_memstream_test.cpp',
     'tests/u_printf_test.cpp',
     'tests/u_qsort_test.cpp',
@@ -517,6 +518,12 @@ if with_tests
   if with_shader_cache
     files_util_tests += files(
       'tests/cache_test.cpp',
+    )
+  endif
+
+  if host_machine.system() == 'linux'
+    files_util_tests += files(
+      'tests/u_thread_util_clamp_test.cpp',
     )
   endif
 

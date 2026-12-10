@@ -166,7 +166,7 @@ ntagx_ioctl(void *hdev, uint32_t drm_cmd, void *req)
 
 static struct agx_bo *
 win_bo_alloc(struct agx_device *dev, size_t size, size_t align,
-             enum agx_bo_flags flags)
+             enum agx_bo_flags flags, struct agx_va *va)
 {
    struct agx_bo *bo;
    unsigned handle = 0;
@@ -187,6 +187,7 @@ win_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    int ret = ntagx_ioctl(dev->hdev, DRM_IOCTL_ASAHI_GEM_CREATE, &gem_create);
    if (ret) {
       fprintf(stderr, "DRM_IOCTL_ASAHI_GEM_CREATE failed\n");
+      agx_va_free(dev, va, false);
       return NULL;
    }
 
@@ -194,7 +195,7 @@ win_bo_alloc(struct agx_device *dev, size_t size, size_t align,
 
    simple_mtx_lock(&dev->bo_map_lock);
    bo = agx_lookup_bo(dev, handle);
-   dev->max_handle = MAX2(dev->max_handle, handle);
+   agx_include_bo_handle(dev, handle);
    simple_mtx_unlock(&dev->bo_map_lock);
 
    /* Fresh handle */
@@ -208,7 +209,7 @@ win_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    bo->prime_fd = -1;
 
    enum agx_va_flags va_flags = flags & AGX_BO_LOW_VA ? AGX_VA_USC : 0;
-   bo->va = agx_va_alloc(dev, size, bo->align, va_flags, 0);
+   bo->va = va ?: agx_va_alloc(dev, size, bo->align, va_flags, 0);
    if (!bo->va) {
       fprintf(stderr, "Failed to allocate BO VMA\n");
       agx_bo_free(dev, bo);
@@ -389,8 +390,8 @@ win_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
       return;
    }
 
-   bo->_map = (void *)(uintptr_t)gem_mmap.user_va;
    bo->_map_size = bo->size;
+   p_atomic_set(&bo->_map, (void *)(uintptr_t)gem_mmap.user_va);
 
    if (ntagx_bo_log_enabled()) {
       fprintf(stderr,

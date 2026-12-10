@@ -38,8 +38,15 @@
 #include "libagx_shaders.h"
 
 #include <fcntl.h>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
 #ifdef HAVE_LIBDRM
 #include <xf86drm.h>
+#endif
+#include "util/os_misc.h"
+#include "agx_userptr_limits.h"
+#ifdef HAVE_LIBDRM
 #include "drm-uapi/dma-buf.h"
 #include "vdrm.h"
 #endif
@@ -64,8 +71,9 @@
 
 /*
  * The Linux DRM / virtio-gpu backend bodies. A non-libdrm backend (the
- * Windows winsys in agx_device_win.c / agx_device_d3dkmt.c) installs its own
- * agx_device_ops_t before agx_open_device() runs and never reaches these.
+ * Windows winsys in agx_device_win.c / agx_device_d3dkmt.c / win/agx_device_g18.c)
+ * installs its own agx_device_ops_t before agx_open_device() runs and never
+ * reaches these.
  */
 #ifdef HAVE_LIBDRM
 int
@@ -138,6 +146,8 @@ static const struct debug_named_value agx_debug_options[] = {
    {"asynctrace",AGX_DBG_ASYNCTRACE,"Trace command streams without waiting"},
    {"verify",    AGX_DBG_VERIFY,   "Check cached launch programs against fresh ones"},
    {"bodumpverbose", AGX_DBG_BODUMPVERBOSE,   "Include extra info with dumps"},
+   {"hktrace",   AGX_DBG_HKTRACE,  "Vulkan: log compute packing and memory-alias scope decisions"},
+   {"botrace",   AGX_DBG_BOTRACE,  "Log GPU VA binds and BO lifetimes"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -146,6 +156,10 @@ void
 agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
 {
    const uint64_t handle = bo->handle;
+
+   agx_bo_trace(dev, "D handle=%u va=%#" PRIx64 " size=%#zx label=%s",
+                bo->uapi_handle, bo->va ? bo->va->addr : 0, bo->size,
+                bo->label ? bo->label : "-");
 
    /* The application owns the mapping of a host-pointer BO. */
    if (bo->_map && !(bo->flags & AGX_BO_HOST_PTR))
@@ -201,10 +215,12 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
          {
             .flags = DRM_ASAHI_BIND_UNBIND,
             .range = bo->size,
-            .addr = agx_rw_addr_to_ro(dev, bo->va->addr),
+            .addr = bo->ro_shadow_bound
+                       ? agx_rw_addr_to_ro(dev, bo->va->addr)
+                       : 0,
          },
       };
-      if (!dev->ops.bo_bind(dev, ops, bo->has_ro_shadow ? 2 : 1))
+      if (!dev->ops.bo_bind(dev, ops, bo->ro_shadow_bound ? 2 : 1))
          agx_va_free(dev, bo->va, false);
    } else {
       agx_va_free(dev, bo->va, false);
@@ -284,8 +300,16 @@ agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
    };
 
    int ret = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_VM_BIND, &vm_bind);
+   /* Before the trace, whose logging may change errno. */
+   const int saved_errno = errno;
+   for (uint32_t i = 0; i < count; ++i) {
+      agx_bo_trace(dev, "%c addr=%#" PRIx64 " range=%#" PRIx64 " handle=%u "
+                   "offset=%#" PRIx64 " flags=%#x ret=%d",
+                   (ops[i].flags & DRM_ASAHI_BIND_UNBIND) ? 'U' : 'B',
+                   (uint64_t)ops[i].addr, (uint64_t)ops[i].range, ops[i].handle,
+                   (uint64_t)ops[i].offset, ops[i].flags, ret);
+   }
    if (ret) {
-      const int saved_errno = errno;
       fprintf(stderr, "DRM_IOCTL_ASAHI_VM_BIND failed: %s (vm=%u, ops=%u)",
               strerror(saved_errno), vm_bind.vm_id, vm_bind.num_binds);
       for (uint32_t i = 0; i < count; ++i) {
@@ -537,6 +561,13 @@ agx_g17p_bind_render_context_low_slots(struct agx_device *dev,
 int
 agx_bind_timestamps(struct agx_device *dev, struct agx_bo *bo, uint32_t *handle)
 {
+   if ((dev->params.features & DRM_ASAHI_FEATURE_GPU_TIMESTAMPS_PUBLISHED) &&
+       bo->va && (bo->va->addr & 0x3fff) == 0 && (bo->va->addr >> 14) != 0 &&
+       (bo->va->addr >> 14) <= UINT32_MAX) {
+      *handle = (uint32_t)(bo->va->addr >> 14);
+      return 0;
+   }
+
    struct drm_asahi_gem_bind_object bind = {
       .op = DRM_ASAHI_BIND_OBJECT_OP_BIND,
       .flags = DRM_ASAHI_BIND_OBJECT_USAGE_TIMESTAMPS,
@@ -552,7 +583,7 @@ agx_bind_timestamps(struct agx_device *dev, struct agx_bo *bo, uint32_t *handle)
 #ifdef HAVE_LIBDRM
 static struct agx_bo *
 agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
-             enum agx_bo_flags flags)
+             enum agx_bo_flags flags, struct agx_va *va)
 {
    struct agx_bo *bo;
    unsigned handle = 0;
@@ -573,6 +604,7 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    int ret = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_GEM_CREATE, &gem_create);
    if (ret) {
       fprintf(stderr, "DRM_IOCTL_ASAHI_GEM_CREATE failed: %m\n");
+      agx_va_free(dev, va, false);
       return NULL;
    }
 
@@ -594,7 +626,7 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    bo->prime_fd = -1;
 
    enum agx_va_flags va_flags = flags & AGX_BO_LOW_VA ? AGX_VA_USC : 0;
-   bo->va = agx_va_alloc(dev, size, bo->align, va_flags, 0);
+   bo->va = va ?: agx_va_alloc(dev, size, bo->align, va_flags, 0);
    if (!bo->va) {
       fprintf(stderr, "Failed to allocate BO VMA\n");
       agx_bo_free(dev, bo);
@@ -663,12 +695,18 @@ agx_drm_bo_userptr(struct agx_device *dev, void *ptr, size_t size,
  */
 struct agx_bo *
 agx_bo_import_host_ptr(struct agx_device *dev, void *ptr, size_t size,
-                       enum agx_host_ptr_access access)
+                       unsigned align, enum agx_host_ptr_access access)
 {
    if (!agx_has_userptr(dev)) {
       errno = EOPNOTSUPP;
       return NULL;
    }
+
+   if (align && !util_is_power_of_two_nonzero(align)) {
+      errno = EINVAL;
+      return NULL;
+   }
+   align = MAX2(align, AIL_PAGESIZE);
 
    enum agx_bo_flags flags = AGX_BO_HOST_PTR | AGX_BO_NO_CACHE;
    uint32_t handle = 0;
@@ -697,7 +735,7 @@ agx_bo_import_host_ptr(struct agx_device *dev, void *ptr, size_t size,
 
    bo->dev = dev;
    bo->size = size;
-   bo->align = AIL_PAGESIZE;
+   bo->align = align;
    bo->flags = flags;
    bo->handle = bo->uapi_handle = handle;
    bo->prime_fd = -1;
@@ -754,27 +792,36 @@ agx_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
 {
    assert(bo->_map == NULL && "not double mapped");
 
-   struct drm_asahi_gem_mmap_offset gem_mmap_offset = {.handle =
-                                                          bo->uapi_handle};
-   int ret, flags;
+   uint64_t offset;
+   if (likely(bo->has_mmap_offset)) {
+      offset = bo->mmap_offset;
+   } else {
+      struct drm_asahi_gem_mmap_offset gem_mmap_offset = {
+         .handle = bo->uapi_handle,
+      };
+      int ret =
+         drmIoctl(dev->fd, DRM_IOCTL_ASAHI_GEM_MMAP_OFFSET, &gem_mmap_offset);
+      if (ret) {
+         fprintf(stderr, "DRM_IOCTL_ASAHI_MMAP_BO failed: %m\n");
+         assert(0);
+         return;
+      }
 
-   ret = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_GEM_MMAP_OFFSET, &gem_mmap_offset);
-   if (ret) {
-      fprintf(stderr, "DRM_IOCTL_ASAHI_MMAP_BO failed: %m\n");
-      assert(0);
+      offset = gem_mmap_offset.offset;
+      bo->mmap_offset = offset;
+      bo->has_mmap_offset = true;
    }
 
-   flags = MAP_SHARED | (fixed_addr ? MAP_FIXED : 0);
+   int flags = MAP_SHARED | (fixed_addr ? MAP_FIXED : 0);
    bo->_map_size = length ?: bo->size;
    bo->_map = os_mmap(fixed_addr, bo->_map_size, PROT_READ | PROT_WRITE,
-                      flags, dev->fd, gem_mmap_offset.offset);
+                      flags, dev->fd, offset);
    if (bo->_map == MAP_FAILED) {
       bo->_map = NULL;
       bo->_map_size = 0;
       fprintf(stderr,
               "mmap failed: result=%p size=0x%llx fd=%i offset=0x%llx %m\n",
-              bo->_map, (long long)bo->size, dev->fd,
-              (long long)gem_mmap_offset.offset);
+              bo->_map, (long long)bo->size, dev->fd, (long long)offset);
    }
 }
 
@@ -1024,10 +1071,35 @@ agx_get_params(struct agx_device *dev, void *buf, size_t size)
 
    memset(buf, 0, size);
 
+   /* DRM_IOCTL_ASAHI_GET_PARAMS is _IOW, so the kernel does not write back
+    * get_param.size; older kernels simply leave optional tail fields
+    * untouched. Stamp the capacity tail before the ioctl so a 600-byte legacy
+    * reply is distinguishable from an explicit (0, 0) "no driver limit",
+    * while still returning zeroed fields on legacy kernels.
+    */
+   const size_t limits_end =
+      offsetof(struct drm_asahi_params_global, client_memory_limit) +
+      sizeof(((struct drm_asahi_params_global *)0)->client_memory_limit);
+   if (size >= limits_end) {
+      struct drm_asahi_params_global *p = buf;
+      p->memory_limit = UINT64_MAX;
+      p->client_memory_limit = UINT64_MAX;
+   }
+
    int ret = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_GET_PARAMS, &get_param);
    if (ret) {
       fprintf(stderr, "DRM_IOCTL_ASAHI_GET_PARAMS failed: %m\n");
       return -EINVAL;
+   }
+
+   if (size >= limits_end) {
+      struct drm_asahi_params_global *p = buf;
+      if (p->memory_limit == UINT64_MAX &&
+          p->client_memory_limit == UINT64_MAX) {
+         p->memory_limit = 0;
+         p->client_memory_limit = 0;
+         return offsetof(struct drm_asahi_params_global, memory_limit);
+      }
    }
 
    return get_param.size;
@@ -1133,6 +1205,42 @@ agx_device_vm_failed(struct agx_device *dev)
 }
 #endif /* HAVE_LIBDRM */
 
+/* The RLIMIT_MEMLOCK soft limit in bytes, UINT64_MAX if unlimited, 0 if it
+ * cannot be read. Windows has no POSIX RLIMIT_MEMLOCK cap. */
+static uint64_t
+agx_memlock_limit(void)
+{
+#ifdef _WIN32
+   return UINT64_MAX;
+#else
+   struct rlimit lim;
+   if (getrlimit(RLIMIT_MEMLOCK, &lim))
+      return 0;
+   return lim.rlim_cur == RLIM_INFINITY ? UINT64_MAX : (uint64_t)lim.rlim_cur;
+#endif
+}
+
+/* See agx_userptr_imports_any_size(). */
+static bool
+agx_check_userptr_any_size(const struct agx_device *dev)
+{
+   if (!agx_has_userptr(dev))
+      return false;
+
+   const bool no_memlock = !agx_userptr_charges_memlock(dev);
+   if (no_memlock)
+      return true;
+
+   uint64_t gpu_limit_B = dev->params.client_memory_limit;
+   if (!gpu_limit_B)
+      gpu_limit_B = dev->params.memory_limit;
+   if (!gpu_limit_B && !os_get_total_physical_memory(&gpu_limit_B))
+      gpu_limit_B = UINT64_MAX;
+
+   return agx_userptr_imports_any_size(no_memlock, agx_memlock_limit(),
+                                       gpu_limit_B);
+}
+
 static uint64_t
 gcd(uint64_t n, uint64_t m)
 {
@@ -1175,7 +1283,7 @@ agx_create_fixed_bo(struct agx_device *dev, size_t size,
       memset(zero, 0, size);
    }
    int bind_ret = agx_bridge_vma_bootstrap_bind(dev, bo, address, size, 0,
-                                               bind_flags, label);
+                                                bind_flags, label);
 #else
    int bind_ret = agx_bo_bind(dev, bo, address, size, 0, bind_flags);
 #endif
@@ -1227,17 +1335,21 @@ agx_cleanup_partial_device(struct agx_device *dev, unsigned initialized)
 #endif
    if (dev->replay_heap_initialized)
       util_vma_heap_finish(&dev->replay_heap);
+   if (dev->extra_heap_initialized)
+      util_vma_heap_finish(&dev->extra_heap);
    if (initialized & AGX_INIT_ALIAS_HEAP)
       util_vma_heap_finish(&dev->g17p_vdm_alias_heap);
    if (initialized & AGX_INIT_HEAPS) {
       util_vma_heap_finish(&dev->usc_heap);
       util_vma_heap_finish(&dev->main_heap);
+      simple_mtx_destroy(&dev->usc_vma_lock);
       simple_mtx_destroy(&dev->vma_lock);
    }
    if (initialized & AGX_INIT_BO_MAP) {
       util_sparse_array_finish(&dev->bo_map);
       simple_mtx_destroy(&dev->bo_cache.lock);
       simple_mtx_destroy(&dev->bo_map_lock);
+      simple_mtx_destroy(&dev->bo_mmap_lock);
       agxdecode_destroy_context(dev->agxdecode);
    }
 #ifdef HAVE_LIBDRM
@@ -1253,8 +1365,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
 {
    unsigned initialized = 0;
 
-   dev->debug =
-      debug_get_flags_option("ASAHI_MESA_DEBUG", agx_debug_options, 0);
+   /* Prefer AURORA_MESA_DEBUG; fall back to upstream ASAHI_MESA_DEBUG when unset. */
+   const char *debug_env =
+      os_get_option("AURORA_MESA_DEBUG") != NULL ? "AURORA_MESA_DEBUG" : "ASAHI_MESA_DEBUG";
+   dev->debug = debug_get_flags_option(debug_env, agx_debug_options, 0);
 
    ssize_t params_size = -1;
 
@@ -1285,7 +1399,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
          if (!agx_virtio_open_device(dev)) {
             fprintf(
                stderr,
-               "Error opening virtio-gpu device for Asahi native context\n");
+               "Error opening virtio-gpu device for Aurora native context\n");
             drmFreeVersion(version);
             goto fail;
          }
@@ -1317,6 +1431,12 @@ agx_open_device(void *memctx, struct agx_device *dev)
               params_size, required_params_size);
       goto fail;
    }
+   const size_t limits_params_size =
+      offsetof(struct drm_asahi_params_global, client_memory_limit) +
+      sizeof(dev->params.client_memory_limit);
+   dev->has_memory_limits =
+      !dev->is_virtio && (size_t)params_size >= limits_params_size;
+   dev->userptr_any_size = agx_check_userptr_any_size(dev);
 
    dev->chip = agx_chip_from_params(&dev->params);
 
@@ -1332,7 +1452,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
     * (agx_gather_device_key). */
    const bool g18g_bringup =
       agx_params_g18g_bringup_supported(&dev->params);
-   if (g18g_bringup)
+   if (g18g_bringup && (dev->debug & AGX_DBG_FAULTTRACE))
       fprintf(stderr, "Experimental M6 G18G integration enabled (M5 paths, agx3d code); rendering is unqualified\n");
    if (!agx_params_driver_supported(&dev->params) && !m5 && !g18g_bringup) {
       if (dev->chip == AGX_CHIP_UNKNOWN) {
@@ -1495,7 +1615,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
     * a practical limit. */
    if (agx_chip_native_agx3(dev->chip))
       dev->shader_base = AGX_G17P_USC_WINDOW_BASE;
-   else if (agx_chip_g17_m5(dev->chip) || dev->chip == AGX_CHIP_G18G)
+   else if (agx_chip_hal300_path(dev->chip))
       dev->shader_base = AGX_M5_SHADER_BASE;
 
    if (dev->shader_base < reservation) {
@@ -1533,9 +1653,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
     * robustness carveout untouched while making every ordinary VDM payload
     * directly representable, with no per-run alias option.
     */
-   const bool heap_below_usc = agx_chip_native_agx3(dev->chip) ||
-                               agx_chip_g17_m5(dev->chip) ||
-                               dev->chip == AGX_CHIP_G18G;
+   const bool heap_below_usc = agx_chip_agx3_path(dev->chip);
 
    /*
     * Start the low heap as high as it can go rather than at the reservation.
@@ -1547,6 +1665,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
     */
    uint64_t low_floor =
       ALIGN_POT(MAX2(dev->params.vm_start, reservation), 0x100000000ull);
+   uint64_t raw_user_start;
    uint64_t user_start;
    if (heap_below_usc) {
       /* Bound by the NARROWER of the two G17P pointers, not by the USC
@@ -1556,9 +1675,11 @@ agx_open_device(void *memctx, struct agx_device *dev)
        * allows -- it needs size < start, and the sparse alias needs a second
        * window of the same size -- and lands the alias exactly on the limit.
        */
+      raw_user_start = low_floor;
       user_start = MAX2(low_floor, AGX_G17P_USER_LIMIT / 2);
    } else {
-      user_start = dev->shader_base + shader_size;
+      raw_user_start = dev->shader_base + shader_size;
+      user_start = raw_user_start;
    }
 
    /* Checked rather than asserted: the base is settable at runtime and these
@@ -1589,7 +1710,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
    /* G17P is bounded by the narrower of the compact VDM aperture and the
     * absolute USC texture/sampler table pointer, both of which sit below the
     * USC window. Other chips retain the kernel-reported user limit. */
-   if (agx_chip_g17_m5(dev->chip) || dev->chip == AGX_CHIP_G18G) {
+   if (agx_chip_hal300_path(dev->chip)) {
       struct agx_m5_va_layout layout;
       if (!agx_m5_va_layout(dev->params.vm_start, dev->params.vm_end,
                             dev->params.vm_kernel_min_size, dev->shader_base,
@@ -1599,10 +1720,11 @@ agx_open_device(void *memctx, struct agx_device *dev)
       }
       vm_create.kernel_start = layout.driver_start;
       vm_create.kernel_end = layout.driver_end;
+      raw_user_start = layout.data_start;
       user_start = layout.data_start;
    }
    const uint64_t user_limit =
-      agx_chip_g17_m5(dev->chip) || dev->chip == AGX_CHIP_G18G
+      agx_chip_hal300_path(dev->chip)
          ? AGX_M5_DATA_END
          : agx_va_user_limit(dev->chip, heap_below_usc,
                              vm_create.kernel_start);
@@ -1615,14 +1737,14 @@ agx_open_device(void *memctx, struct agx_device *dev)
    const uint64_t uat_leaf_span = UINT64_C(0x02000000);
    if (!agx_device_is_g18(dev) &&
        ((AGX_ZERO_PAGE_ADDRESS & (uat_leaf_span - 1)) != 0 ||
-       (dev->shader_base & (uat_leaf_span - 1)) != 0 ||
-       (user_start & (uat_leaf_span - 1)) != 0 ||
-       (AGX_ZERO_PAGE_ADDRESS / uat_leaf_span) ==
-          (dev->shader_base / uat_leaf_span) ||
-       (AGX_ZERO_PAGE_ADDRESS / uat_leaf_span) ==
-          (user_start / uat_leaf_span) ||
-       (dev->shader_base / uat_leaf_span) ==
-          (user_start / uat_leaf_span))) {
+        (dev->shader_base & (uat_leaf_span - 1)) != 0 ||
+        (user_start & (uat_leaf_span - 1)) != 0 ||
+        (AGX_ZERO_PAGE_ADDRESS / uat_leaf_span) ==
+           (dev->shader_base / uat_leaf_span) ||
+        (AGX_ZERO_PAGE_ADDRESS / uat_leaf_span) ==
+           (user_start / uat_leaf_span) ||
+        (dev->shader_base / uat_leaf_span) ==
+           (user_start / uat_leaf_span))) {
       fprintf(stderr, "D3DKMT VA heaps do not occupy distinct UAT leaves\n");
       goto fail;
    }
@@ -1640,6 +1762,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
 
    util_sparse_array_init(&dev->bo_map, sizeof(struct agx_bo), 512);
    simple_mtx_init(&dev->bo_map_lock, mtx_plain);
+   simple_mtx_init(&dev->bo_mmap_lock, mtx_plain);
 
    simple_mtx_init(&dev->bo_cache.lock, mtx_plain);
    list_inithead(&dev->bo_cache.lru);
@@ -1703,14 +1826,15 @@ agx_open_device(void *memctx, struct agx_device *dev)
    dev->main_heap_size = user_size;
 
    simple_mtx_init(&dev->vma_lock, mtx_plain);
+   simple_mtx_init(&dev->usc_vma_lock, mtx_plain);
    uint64_t local_main_start = user_start;
    uint64_t local_main_size = user_size;
    uint64_t local_usc_start = dev->shader_base;
    uint64_t local_usc_size = shader_size;
 #ifdef _WIN32
    /* Keep standalone D3DKMT devices (vulkan_asahi.dll) in the upper 3/4 of
-    * the process GPU VA windows, disjoint from AuroraD3D11's lower 1/4 in
-    * agx_bridge_vma.c so Win32 WSI DXGI and Vulkan coexist in one TTBR0. */
+    * the process GPU VA windows, disjoint from AuroraD3D11/D3D12's lower 1/4
+    * in agx_bridge_vma.c so Win32 WSI DXGI and Vulkan coexist in one TTBR0. */
    if (dev->is_d3dkmt && user_size >= (UINT64_C(4) << 30) &&
        shader_size >= (UINT64_C(2) << 30)) {
       local_main_start = user_start + user_size / 4;
@@ -1721,6 +1845,17 @@ agx_open_device(void *memctx, struct agx_device *dev)
 #endif
    util_vma_heap_init(&dev->main_heap, local_main_start, local_main_size);
    util_vma_heap_init(&dev->usc_heap, local_usc_start, local_usc_size);
+#ifdef _WIN32
+   /* Expose the fixed Gen1 RT runtime code window [0x100_1000_0000, 0x100_2c00_0000)
+    * in standalone Vulkan's USC heap (reserved out of AuroraD3D11/D3D12 partitions
+    * in agx_bridge_vma.c). Dynamic shaders allocate top-down from 0x101_0000_0000
+    * while AGX_VA_FIXED claims 0x100_1000_0000 cleanly. */
+   if (dev->is_d3dkmt && dev->shader_base == UINT64_C(0x10000000000) &&
+       local_usc_start >= UINT64_C(0x10040000000)) {
+      util_vma_heap_free(&dev->usc_heap, UINT64_C(0x10010000000),
+                         UINT64_C(0x1c000000));
+   }
+#endif
    initialized |= AGX_INIT_HEAPS;
    if (agx_chip_native_agx3(dev->chip) &&
        !agx_g17p_vdm_alias_heap_init(&dev->g17p_vdm_alias_heap)) {
@@ -1752,14 +1887,29 @@ agx_open_device(void *memctx, struct agx_device *dev)
     * capture and replay, on every chip that uses the common allocator: on
     * G13/G14 too, a captured address freed by the application is otherwise
     * handed to the next ordinary allocation, and replaying it fails.
-    * Reserve after all fixed firmware/alias holes; virtio owns its VA. */
-   if (!dev->is_virtio) {
+    * Reserve only when the caller enabled capture/replay (GL and ordinary
+    * Vulkan devices keep that VA in main_heap), after all fixed
+    * firmware/alias holes; virtio owns its VA. */
+   if (dev->reserve_capture_replay && !dev->is_virtio) {
       dev->replay_heap_initialized = agx_capture_replay_heap_init(
          &dev->main_heap, &dev->replay_heap, local_main_size);
       if (!dev->replay_heap_initialized) {
          fprintf(stderr, "Failed to reserve capture/replay GPU VA\n");
          goto fail;
       }
+   }
+
+   /* Ordinary non-sparse BOs do not bind a +sparse_ro_offset shadow, so
+    * expose the remaining user VA outside [user_start, user_start + 2 *
+    * user_size) as an overflow heap once main_heap is exhausted. Skip on
+    * virtio and on D3DKMT where VA windows are explicitly reserved and
+    * partitioned disjointly across UMDs in the shared process TTBR0. */
+   if (!dev->is_virtio && !dev->is_d3dkmt) {
+      dev->extra_heap_initialized = agx_extra_user_heap_init(
+         dev->chip, &dev->extra_heap, raw_user_start, user_limit, user_start,
+         user_size);
+      dev->extra_heap_size =
+         dev->extra_heap_initialized ? dev->extra_heap.free_size : 0;
    }
 
 #ifdef _WIN32
@@ -1836,10 +1986,19 @@ agx_open_device(void *memctx, struct agx_device *dev)
       memset(map, 0xCA, AIL_PAGESIZE);
    }
 
+#ifdef _WIN32
+   /* On Windows WDDM, user UAT leaves are non-snooping (AttrIndex 2, SH=0).
+    * Keep CPU-initialized fixed runtime BOs write-combined and explicitly
+    * drain the store buffer so the GPU never reads stale or cached lines. */
+   const enum agx_bo_flags fixed_wb_flag = 0;
+#else
+   const enum agx_bo_flags fixed_wb_flag = AGX_BO_WRITEBACK;
+#endif
+
    if (agx_chip_has_native_render_context(dev->chip)) {
       struct agx_bo *context = agx_create_fixed_bo(
          dev, AGX_G17P_RENDER_CONTEXT_SIZE,
-         AGX_BO_WRITEBACK | AGX_BO_SHAREABLE,
+         fixed_wb_flag | AGX_BO_SHAREABLE,
          AGX_G17P_RENDER_CONTEXT_BASE,
          DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
          "G17P native render context");
@@ -1860,21 +2019,49 @@ agx_open_device(void *memctx, struct agx_device *dev)
       if (!agx_g17p_bind0_initialize(context_map, AGX_G17P_RENDER_CONTEXT_SIZE))
          goto fail;
       agx_bo_assert_range(context, 0, AGX_G17P_RENDER_CONTEXT_SIZE);
+#ifdef _WIN32
+      agx_bo_sync_for_device(context, 0, AGX_G17P_RENDER_CONTEXT_SIZE);
+#endif
 
       if (!agx_g17p_bind_render_context_low_slots(dev, context))
          goto fail;
       initialized |= AGX_INIT_CONTEXT_SLOTS;
    }
+#ifdef _WIN32
+   else if (agx_chip_native_g15(dev->chip)) {
+      /* Match 26B123 g16/vm.rs: every G15C/G16 client VM owns a zeroed 64 KiB
+       * WC context store at G15_COMPACT_BASE (0x10_0000_0000). Without it,
+       * dVDM_SSD takes unmapped reads at 0x10_0000_0100/0x10_0000_0340 under
+       * heavy 3D mesh/render workloads. */
+      const size_t g15_ctx_size = 0x10000u;
+      struct agx_bo *context = agx_create_fixed_bo(
+         dev, g15_ctx_size, fixed_wb_flag,
+         AGX_G17P_RENDER_CONTEXT_BASE,
+         DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
+         "G15C client context store");
+      if (context == NULL) {
+         fprintf(stderr, "Failed to bind G15C client context store\n");
+         goto fail;
+      }
+      dev->g17p_render_context_bo = context;
+      void *context_map = agx_bo_map(context);
+      if (context_map == NULL) {
+         fprintf(stderr, "Failed to map G15C client context store\n");
+         goto fail;
+      }
+      memset(context_map, 0, g15_ctx_size);
+      agx_bo_assert_range(context, 0, g15_ctx_size);
+      agx_bo_sync_for_device(context, 0, g15_ctx_size);
+   }
+#endif
 
-   const bool dynamic_printf = agx_chip_native_agx3(dev->chip) ||
-                               agx_chip_g17_m5(dev->chip) ||
-                               dev->chip == AGX_CHIP_G18G;
+   const bool dynamic_printf = agx_chip_agx3_path(dev->chip);
    struct agx_bo *bo =
       dynamic_printf
-         ? agx_bo_create(dev, LIBAGX_PRINTF_BUFFER_SIZE, 0, AGX_BO_WRITEBACK,
+         ? agx_bo_create(dev, LIBAGX_PRINTF_BUFFER_SIZE, 0, fixed_wb_flag,
                          "Printf/abort")
          : agx_create_fixed_bo(
-              dev, LIBAGX_PRINTF_BUFFER_SIZE, AGX_BO_WRITEBACK,
+              dev, LIBAGX_PRINTF_BUFFER_SIZE, fixed_wb_flag,
               LIBAGX_PRINTF_BUFFER_ADDRESS,
               DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE, "Printf/abort");
    if (bo == NULL) {
@@ -1904,15 +2091,14 @@ agx_open_device(void *memctx, struct agx_device *dev)
    initialized |= AGX_INIT_PRINTF;
 
    /* Map the stage helper tables at the USC execution-window base. */
-   if (agx_chip_native_agx3(dev->chip) || agx_chip_g17_m5(dev->chip) ||
-       dev->chip == AGX_CHIP_G18G) {
+   if (agx_chip_agx3_path(dev->chip)) {
       const size_t usc_base_size = AIL_PAGESIZE;
 
-      simple_mtx_lock(&dev->vma_lock);
+      simple_mtx_lock(&dev->usc_vma_lock);
       bool reserved = (local_usc_start > dev->shader_base) ||
                       util_vma_heap_alloc_addr(&dev->usc_heap, dev->shader_base,
                                                usc_base_size + dev->guard_size);
-      simple_mtx_unlock(&dev->vma_lock);
+      simple_mtx_unlock(&dev->usc_vma_lock);
 
       if (!reserved) {
          fprintf(stderr, "Failed to reserve the USC window base page\n");
@@ -1921,15 +2107,16 @@ agx_open_device(void *memctx, struct agx_device *dev)
 
       struct agx_bo *usc_base;
 #ifdef _WIN32
-      const bool bridge_usc = agx_bridge_vma_registered(dev);
-      if (bridge_usc)
-         usc_base = agx_bo_create(dev, usc_base_size, 0, AGX_BO_WRITEBACK,
-                                  "G17P USC window base");
-      else
+      /* Always populate the USC base page before publishing it into the shared
+       * process TTBR0 (both bridge and standalone Vulkan), so a live sibling
+       * never observes a transient zeroed page during a replacing bind. */
+      usc_base = agx_bo_create(dev, usc_base_size, 0, fixed_wb_flag,
+                               "G17P USC window base");
+#else
+      usc_base = agx_create_fixed_bo(
+         dev, usc_base_size, fixed_wb_flag, dev->shader_base,
+         DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE, "G17P USC window base");
 #endif
-         usc_base = agx_create_fixed_bo(
-            dev, usc_base_size, AGX_BO_WRITEBACK, dev->shader_base,
-            DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE, "G17P USC window base");
       if (usc_base == NULL) {
          fprintf(stderr, "Failed to bind the USC window base page\n");
          goto fail;
@@ -1942,25 +2129,32 @@ agx_open_device(void *memctx, struct agx_device *dev)
          goto fail;
       }
 
+      const size_t usc_init_size =
+#ifdef _WIN32
+         usc_base->size;
+#else
+         usc_base_size;
+#endif
       if (dev->chip == AGX_CHIP_G18G) {
-         memset(map, 0, usc_base_size);
+         memset(map, 0, usc_init_size);
          if (!agx3_build_g18g_container_lead(map, usc_base_size))
             goto fail;
       } else if (agx_chip_g17_m5(dev->chip)) {
-         memset(map, 0, usc_base_size);
+         memset(map, 0, usc_init_size);
          if (!agx3_build_m5_container_lead(map, usc_base_size,
                                           dev->params.num_clusters_total))
             goto fail;
       } else {
-         agx3_build_usc_base_page(map, usc_base_size, dev->chip,
+         agx3_build_usc_base_page(map, usc_init_size, dev->chip,
                                   dev->params.num_cores_per_cluster,
                                   dev->params.num_clusters_total);
       }
-      agx_bo_assert_range(usc_base, 0, usc_base_size);
+      agx_bo_assert_range(usc_base, 0, usc_init_size);
 #ifdef _WIN32
+      agx_bo_sync_for_device(usc_base, 0, usc_init_size);
       /* Claim only a fully initialized backing: a concurrent sibling may
        * immediately use or inherit the fixed process-root alias. */
-      if (bridge_usc && agx_bridge_vma_bootstrap_bind(
+      if (agx_bridge_vma_bootstrap_bind(
              dev, usc_base, dev->shader_base, usc_base_size, 0,
              DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE, "USC stage helpers"))
          goto fail;
@@ -1986,7 +2180,8 @@ agx_close_device(struct agx_device *dev)
    agx_bo_cache_stop_idle_trim(dev);
    agx_bo_unreference(dev, dev->printf.bo);
    agx_bo_unreference(dev, dev->usc_base_bo);
-   if (dev->g17p_render_context_bo) {
+   if (dev->g17p_render_context_bo &&
+       agx_chip_has_native_render_context(dev->chip)) {
       agx_g17p_unbind_render_context_low_slots(
          dev, ARRAY_SIZE(agx_g17p_render_context_low_slots));
    }
@@ -1998,7 +2193,7 @@ agx_close_device(struct agx_device *dev)
 #ifdef _WIN32
    if (agx_device_d3dkmt_ops.simple_ioctl != NULL &&
        dev->ops.simple_ioctl == agx_device_d3dkmt_ops.simple_ioctl) {
-      for (uint32_t h = 1; h <= dev->max_handle; ++h) {
+      for (uint32_t h = 1; h < dev->max_handle; ++h) {
          struct agx_bo *bo = agx_lookup_bo(dev, h);
          if (bo && bo->size != 0)
             agx_bo_free(dev, bo);
@@ -2013,6 +2208,8 @@ agx_close_device(struct agx_device *dev)
 #endif
    if (dev->replay_heap_initialized)
       util_vma_heap_finish(&dev->replay_heap);
+   if (dev->extra_heap_initialized)
+      util_vma_heap_finish(&dev->extra_heap);
    util_vma_heap_finish(&dev->main_heap);
    util_vma_heap_finish(&dev->usc_heap);
    if (agx_chip_native_agx3(dev->chip))
@@ -2067,9 +2264,10 @@ agx_create_command_queue(struct agx_device *dev,
    return agx_create_command_queue_with_render_scs(dev, priority, layouts);
 }
 
-uint32_t
-agx_create_command_queue_with_render_scs(struct agx_device *dev,
-   enum drm_asahi_priority priority, const uint64_t layouts[2])
+static uint32_t
+agx_create_queue(struct agx_device *dev, enum drm_asahi_priority priority,
+                 const uint64_t layouts[2], uint32_t flags,
+                 uint32_t *created_flags)
 {
    if (dev->debug & AGX_DBG_1QUEUE) {
       // Abuse this lock for this, it's debug only anyway
@@ -2077,15 +2275,21 @@ agx_create_command_queue_with_render_scs(struct agx_device *dev,
       if (dev->queue_id) {
          /* The shared queue serves a later caller only if it was created with
           * every render SCS layout that caller needs (Vulkan's first queue
-          * brings the ray-query layout; GL needs none). */
+          * brings the ray-query layout; GL needs none) and with no flag the
+          * caller did not ask for (an async queue for a caller that reads
+          * results right after a submission). */
          const bool covered =
             (!layouts[0] || layouts[0] == dev->queue_layouts[0]) &&
-            (!layouts[1] || layouts[1] == dev->queue_layouts[1]);
+            (!layouts[1] || layouts[1] == dev->queue_layouts[1]) &&
+            !(dev->queue_flags & ~flags);
+         const uint32_t shared_flags = dev->queue_flags;
          simple_mtx_unlock(&dev->vma_lock);
          if (!covered) {
             errno = EINVAL;
             return UINT32_MAX;
          }
+         if (created_flags)
+            *created_flags = shared_flags;
          return dev->queue_id;
       }
    }
@@ -2093,6 +2297,7 @@ agx_create_command_queue_with_render_scs(struct agx_device *dev,
    const bool timeout = dev->compute_timeout_ms &&
                         (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT);
    struct drm_asahi_queue_create queue_create = {
+      .flags = flags,
       .vm_id = dev->vm_id,
       .priority = priority,
       .usc_exec_base = dev->shader_base,
@@ -2122,10 +2327,34 @@ agx_create_command_queue_with_render_scs(struct agx_device *dev,
       dev->queue_priority = priority;
       dev->queue_layouts[0] = layouts[0];
       dev->queue_layouts[1] = layouts[1];
+      dev->queue_flags = flags;
       simple_mtx_unlock(&dev->vma_lock);
    }
 
+   if (created_flags)
+      *created_flags = flags;
    return queue_create.queue_id;
+}
+
+uint32_t
+agx_create_command_queue_with_render_scs(struct agx_device *dev,
+   enum drm_asahi_priority priority, const uint64_t layouts[2])
+{
+   return agx_create_queue(dev, priority, layouts, 0, NULL);
+}
+
+uint32_t
+agx_create_async_command_queue(struct agx_device *dev,
+                               enum drm_asahi_priority priority, bool *async)
+{
+   const uint64_t layouts[2] = {0};
+   const bool offered = dev->params.features & DRM_ASAHI_FEATURE_ASYNC_SUBMIT;
+   uint32_t flags = 0;
+   const uint32_t id =
+      agx_create_queue(dev, priority, layouts,
+                       offered ? DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT : 0, &flags);
+   *async = id != UINT32_MAX && (flags & DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT);
+   return id;
 }
 
 int
@@ -2330,22 +2559,17 @@ agx_get_num_cores(const struct agx_device *dev)
 }
 
 struct agx_device_key
-agx_gather_device_key(struct agx_device *dev)
+agx_gather_device_key(const struct agx_device *dev)
 {
    bool g13x_coh = (dev->params.gpu_generation == 13 &&
                     dev->params.num_clusters_total > 1) ||
                    dev->params.num_dies > 1;
 
-   /* G18G compiles as G17G and re-encodes as agx3d; see emit_agx3d. */
-   const bool g18g = dev->chip == AGX_CHIP_G18G;
-   const enum agx_chip chip = g18g ? AGX_CHIP_G17G : dev->chip;
-
-   return (struct agx_device_key){
-      .chip = chip,
-      .encoding = agx_chip_isa_encoding(chip),
+   struct agx_device_key key = {
       .needs_g13x_coherency = u_tristate_make(g13x_coh),
       .soft_fault = agx_has_soft_fault(dev),
-      .emit_agx3d = g18g,
-      .shader_quad_control = dev->chip == AGX_CHIP_G17P,
    };
+   agx_device_key_set_target(&key, dev->chip);
+   key.shader_quad_control = agx_chip_agx3_shader_quad_control(key.chip);
+   return key;
 }

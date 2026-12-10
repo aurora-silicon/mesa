@@ -10,12 +10,14 @@
 #include <errno.h>
 
 #include "agx_bo.h"
+#include "agx_chip_caps.h"
 #include "agx_device.h"
 #include "hk_device.h"
 #include "hk_queue.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
 #include "hk_physical_device.h"
+#include "util/cache_ops.h"
 #include "util/u_atomic.h"
 
 VkResult
@@ -70,8 +72,9 @@ hk_buffer_sparse_texel_word(const struct hk_buffer *buffer,
        !util_is_power_of_two_nonzero(blocksize_B))
       return 0;
 
-   const uint64_t map_page = buffer->sparse_map->va->addr / AIL_PAGESIZE;
-   assert((buffer->sparse_map->va->addr % AIL_PAGESIZE) == 0);
+   const uint64_t map_addr = hk_buffer_sparse_map_addr(buffer);
+   const uint64_t map_page = map_addr / AIL_PAGESIZE;
+   assert((map_addr % AIL_PAGESIZE) == 0);
    /* The packed field leaves 28 bits for the map page.  Fail loudly rather
     * than silently truncating if the VA layout ever outgrows it; a wrong map
     * address would read residency from arbitrary memory. */
@@ -83,6 +86,38 @@ hk_buffer_sparse_texel_word(const struct hk_buffer *buffer,
           (uint32_t)util_logbase2(blocksize_B);
 }
 
+/* The sparse buffer that holds address. Call with hk_device::sparse_buffers.lock
+ * held. */
+static const struct hk_buffer *
+hk_sparse_buffer_at_locked(struct hk_device *dev, uint64_t address)
+{
+   list_for_each_entry(struct hk_buffer, buffer, &dev->sparse_buffers.list,
+                       sparse_link) {
+      if (address - buffer->va->addr < buffer->vk.size)
+         return buffer;
+   }
+   return NULL;
+}
+
+static inline bool
+hk_sparse_map_may_contain(const struct hk_device *dev, uint64_t address)
+{
+   if (!__atomic_load_n(&dev->sparse_buffers.count, __ATOMIC_ACQUIRE))
+      return false;
+
+   if (!__atomic_load_n(&dev->sparse_buffers.map_bounds_valid, __ATOMIC_ACQUIRE))
+      return true;
+
+   if (!__atomic_load_n(&dev->sparse_buffers.map_count, __ATOMIC_ACQUIRE))
+      return false;
+
+   const uint64_t lo =
+      __atomic_load_n(&dev->sparse_buffers.map_min_va, __ATOMIC_ACQUIRE);
+   const uint64_t hi =
+      __atomic_load_n(&dev->sparse_buffers.map_max_end, __ATOMIC_ACQUIRE);
+   return address >= lo && address < hi;
+}
+
 uint32_t
 hk_sparse_texel_word_at(struct hk_device *dev, uint64_t address,
                         unsigned blocksize_B)
@@ -90,42 +125,68 @@ hk_sparse_texel_word_at(struct hk_device *dev, uint64_t address,
    /* A buffer joins the list before vkCreateBuffer() returns it and leaves
     * it in vkDestroyBuffer(), so a buffer an application can name an address
     * of is already counted. */
-   if (!p_atomic_read(&dev->sparse_buffers.count))
+   if (!hk_sparse_map_may_contain(dev, address))
       return 0;
 
-   uint32_t word = 0;
-   simple_mtx_lock(&dev->sparse_buffers.lock);
-   list_for_each_entry(struct hk_buffer, buffer, &dev->sparse_buffers.list,
-                       sparse_link) {
-      if (address - buffer->va->addr < buffer->vk.size) {
-         word = hk_buffer_sparse_texel_word(buffer, blocksize_B);
-         break;
-      }
-   }
-   simple_mtx_unlock(&dev->sparse_buffers.lock);
+   u_rwlock_rdlock(&dev->sparse_buffers.lock);
+   const uint32_t word = hk_buffer_sparse_texel_word(
+      hk_sparse_buffer_at_locked(dev, address), blocksize_B);
+   u_rwlock_rdunlock(&dev->sparse_buffers.lock);
    return word;
 }
 
 uint32_t
 hk_sparse_map_page_at(struct hk_device *dev, uint64_t address)
 {
-   if (!p_atomic_read(&dev->sparse_buffers.count))
+   /* G17P and M5 lower storage buffers through this word (hk_ssbo_addr_has_map).
+    * Elsewhere it is the address format's byte offset and must stay zero. */
+   if (!agx_chip_g17p_or_m5(dev->dev.chip) ||
+       !hk_sparse_map_may_contain(dev, address))
       return 0;
 
    uint32_t page = 0;
-   simple_mtx_lock(&dev->sparse_buffers.lock);
-   list_for_each_entry(struct hk_buffer, buffer, &dev->sparse_buffers.list,
-                       sparse_link) {
-      if (address - buffer->va->addr < buffer->vk.size && buffer->sparse_map) {
-         const uint64_t map_addr = buffer->sparse_map->va->addr;
-         assert((map_addr % AIL_PAGESIZE) == 0);
-         assert((map_addr / AIL_PAGESIZE) <= UINT32_MAX);
-         page = map_addr / AIL_PAGESIZE;
-         break;
-      }
+   u_rwlock_rdlock(&dev->sparse_buffers.lock);
+   const struct hk_buffer *buffer = hk_sparse_buffer_at_locked(dev, address);
+   if (buffer && buffer->sparse_map) {
+      const uint64_t map_addr = hk_buffer_sparse_map_addr(buffer);
+      assert((map_addr % AIL_PAGESIZE) == 0);
+      assert((map_addr / AIL_PAGESIZE) <= UINT32_MAX);
+      page = map_addr / AIL_PAGESIZE;
    }
-   simple_mtx_unlock(&dev->sparse_buffers.lock);
+   u_rwlock_rdunlock(&dev->sparse_buffers.lock);
    return page;
+}
+
+const struct hk_buffer *
+hk_sparse_buffer_at(struct hk_device *dev, uint64_t address)
+{
+   if (!__atomic_load_n(&dev->sparse_buffers.count, __ATOMIC_ACQUIRE))
+      return NULL;
+
+   u_rwlock_rdlock(&dev->sparse_buffers.lock);
+   const struct hk_buffer *buffer = hk_sparse_buffer_at_locked(dev, address);
+   u_rwlock_rdunlock(&dev->sparse_buffers.lock);
+   return buffer;
+}
+
+bool
+hk_sparse_address_is_sparse(struct hk_device *dev, uint64_t address)
+{
+   if (!__atomic_load_n(&dev->sparse_buffers.count, __ATOMIC_ACQUIRE))
+      return false;
+
+   u_rwlock_rdlock(&dev->sparse_buffers.lock);
+   const bool sparse = hk_sparse_buffer_at_locked(dev, address) != NULL;
+   u_rwlock_rdunlock(&dev->sparse_buffers.lock);
+   return sparse;
+}
+
+static bool
+hk_buffer_in_sparse_list(const struct hk_buffer *buffer)
+{
+   return buffer->sparse_map != NULL ||
+          (buffer->va != NULL &&
+           (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT));
 }
 
 static uint32_t
@@ -163,21 +224,20 @@ hk_get_buffer_alignment(const struct hk_physical_device *pdev,
    return alignment;
 }
 
-static uint64_t
-hk_get_bda_replay_addr(const VkBufferCreateInfo *pCreateInfo)
+static void
+hk_get_buffer_replay_addrs(const VkBufferCreateInfo *pCreateInfo,
+                           uint64_t *bda_addr_out,
+                           uint64_t *sparse_map_addr_out)
 {
    uint64_t addr = 0;
+   uint64_t sparse_map_addr = 0;
    vk_foreach_struct_const(sType, ext, pCreateInfo->pNext) {
       switch (sType) {
       case VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO: {
          const VkBufferOpaqueCaptureAddressCreateInfo *bda = ext;
          if (bda->opaqueCaptureAddress != 0) {
-#ifdef NDEBUG
-            return bda->opaqueCaptureAddress;
-#else
             assert(addr == 0 || bda->opaqueCaptureAddress == addr);
             addr = bda->opaqueCaptureAddress;
-#endif
          }
          break;
       }
@@ -185,28 +245,32 @@ hk_get_bda_replay_addr(const VkBufferCreateInfo *pCreateInfo)
       case VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_CREATE_INFO_EXT: {
          const VkBufferDeviceAddressCreateInfoEXT *bda = ext;
          if (bda->deviceAddress != 0) {
-#ifdef NDEBUG
-            return bda->deviceAddress;
-#else
             assert(addr == 0 || bda->deviceAddress == addr);
             addr = bda->deviceAddress;
-#endif
          }
          break;
       }
 
       case VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT: {
          /* VK_EXT_descriptor_buffer replay: hk_GetBufferOpaqueCapture-
-          * DescriptorDataEXT() recorded the buffer's own VA. */
+          * DescriptorDataEXT() recorded the buffer's VA and, for sparse-
+          * resident buffers, its residency map's VA. */
          if (!(pCreateInfo->flags &
                VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT))
             break;
          const VkOpaqueCaptureDescriptorDataCreateInfoEXT *info = ext;
+         if (!info->opaqueCaptureDescriptorData)
+            break;
          struct hk_buffer_capture capture;
          memcpy(&capture, info->opaqueCaptureDescriptorData, sizeof(capture));
          if (capture.va != 0) {
             assert(addr == 0 || capture.va == addr);
             addr = capture.va;
+         }
+         if (capture.sparse_map_va != 0) {
+            assert(sparse_map_addr == 0 ||
+                   capture.sparse_map_va == sparse_map_addr);
+            sparse_map_addr = capture.sparse_map_va;
          }
          break;
       }
@@ -216,7 +280,8 @@ hk_get_bda_replay_addr(const VkBufferCreateInfo *pCreateInfo)
       }
    }
 
-   return addr;
+   *bda_addr_out = addr;
+   *sparse_map_addr_out = sparse_map_addr;
 }
 
 VkResult
@@ -301,10 +366,29 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
    if (!buffer)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
+      p_atomic_set(&dev->sparse_used, 1);
+
+   if (buffer->vk.create_flags &
+       VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) {
+      uint64_t sparse_map_addr;
+      hk_get_buffer_replay_addrs(pCreateInfo, &buffer->opaque_capture_address,
+                                 &sparse_map_addr);
+   }
+
+   /* A sparse buffer has an address of its own, and so has a capture/replay
+    * buffer of VK_EXT_buffer_device_address, whose memory need not replay
+    * and whose address may be asked before the bind
+    * (VUID-vkGetBufferDeviceAddress-bufferDeviceAddress-03324).
+    * Any other buffer takes its memory's address plus the offset, which
+    * replays with capture/replay memory
+    * (VUID-VkBindBufferMemoryInfo-bufferDeviceAddressCaptureReplay-09200,
+    * VUID-VkBindBufferMemoryInfo-buffer-09201). */
    if (buffer->vk.size > 0 &&
-       (buffer->vk.create_flags &
-        (VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
-         VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT))) {
+       ((buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) ||
+        ((buffer->vk.create_flags &
+          VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) &&
+         dev->vk.enabled_features.bufferDeviceAddressCaptureReplayEXT))) {
 
       const uint32_t alignment = hk_get_buffer_alignment(
          hk_device_physical(dev), buffer->vk.usage, buffer->vk.create_flags);
@@ -312,17 +396,22 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       uint64_t vma_size_B = align64(buffer->vk.size, alignment);
 
       /* A buffer with its own VA replays it for descriptor buffers too. */
-      const bool bda_capture_replay =
+      const bool desc_capture_replay =
          buffer->vk.create_flags &
-         (VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT |
-          VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT);
+         VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
+      const bool bda_capture_replay =
+         desc_capture_replay ||
+         (buffer->vk.create_flags &
+          VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT);
 
-      enum agx_va_flags flags = 0;
+      enum agx_va_flags flags = AGX_VA_SPARSE_ALIAS;
       uint64_t bda_fixed_addr = 0;
+      uint64_t sparse_map_fixed_addr = 0;
       if (bda_capture_replay) {
          if (dev->dev.replay_heap_initialized)
             flags |= AGX_VA_CAPTURE_REPLAY;
-         bda_fixed_addr = hk_get_bda_replay_addr(pCreateInfo);
+         hk_get_buffer_replay_addrs(pCreateInfo, &bda_fixed_addr,
+                                    &sparse_map_fixed_addr);
          if (bda_fixed_addr != 0)
             flags |= AGX_VA_FIXED;
       }
@@ -344,12 +433,12 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       buffer->vk.device_address = buffer->va->addr;
 
       /* Binding-only sparse buffers must be fully bound before GPU use.
-       * On M5, reserve their VA without eagerly populating both views with
+       * On G17P and M5, reserve their VA without eagerly populating both views with
        * scratch pages through SPTM. Partially resident buffers still need
        * safe unbound accesses.
        */
       const bool binding_only =
-         agx_chip_g17_m5(dev->dev.chip) &&
+         agx_chip_g17p_or_m5(dev->dev.chip) &&
          (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) &&
          !(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT);
       if (!binding_only) {
@@ -372,8 +461,8 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
          }
       }
 
-      if ((dev->dev.chip == AGX_CHIP_G17P ||
-           agx_chip_g17_m5(dev->dev.chip)) &&
+      if (agx_chip_native_or_m5(dev->dev.chip) &&
+          agx_chip_has_cap(dev->dev.chip, AGX_CAP_SPARSE_BINDING) &&
           (buffer->vk.create_flags &
            VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
          const uint64_t entries = DIV_ROUND_UP(vma_size_B, AIL_PAGESIZE);
@@ -397,7 +486,8 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
 
          buffer->sparse_map = agx_bo_create(
             &dev->dev, map_size_B, AIL_PAGESIZE,
-            AGX_BO_WRITEBACK | AGX_BO_ZERO_ON_REUSE,
+            (util_has_cache_ops() ? AGX_BO_WRITEBACK : 0) |
+               AGX_BO_ZERO_ON_REUSE | AGX_BO_READONLY,
             "Vulkan sparse buffer residency map");
          if (!buffer->sparse_map || !agx_bo_map(buffer->sparse_map)) {
             agx_bo_unreference(&dev->dev, buffer->sparse_map);
@@ -418,6 +508,61 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
          map->page_count = entries;
 
          agx_bo_assert_range(buffer->sparse_map, 0, map_size_B);
+
+         if (desc_capture_replay) {
+            if (sparse_map_fixed_addr % AIL_PAGESIZE != 0) {
+               agx_bo_unreference(&dev->dev, buffer->sparse_map);
+               buffer->sparse_map = NULL;
+               hk_release_sparse_scratch(dev, buffer->sparse_scratch_B);
+               agx_va_free(&dev->dev, buffer->va, true);
+               buffer->va = NULL;
+               vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
+               return vk_errorf(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
+                                "Misaligned sparse map capture/replay address %#llx",
+                                (unsigned long long)sparse_map_fixed_addr);
+            }
+
+            enum agx_va_flags map_flags =
+               sparse_map_fixed_addr ? AGX_VA_FIXED : 0;
+            if (dev->dev.replay_heap_initialized)
+               map_flags |= AGX_VA_CAPTURE_REPLAY;
+
+            /* Reserve the deterministic map_size_B span rather than
+             * buffer->sparse_map->size so BO-cache over-allocation cannot
+             * change the VA footprint between capture and replay. */
+            buffer->sparse_map_va = agx_va_alloc(
+               &dev->dev, map_size_B, AIL_PAGESIZE, map_flags,
+               sparse_map_fixed_addr);
+            if (!buffer->sparse_map_va) {
+               agx_bo_unreference(&dev->dev, buffer->sparse_map);
+               buffer->sparse_map = NULL;
+               hk_release_sparse_scratch(dev, buffer->sparse_scratch_B);
+               agx_va_free(&dev->dev, buffer->va, true);
+               buffer->va = NULL;
+               vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
+               if (sparse_map_fixed_addr != 0)
+                  return vk_errorf(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
+                                   "Sparse map capture/replay address %#llx is in use",
+                                   (unsigned long long)sparse_map_fixed_addr);
+               return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                                "Sparse map capture/replay VA allocation failed");
+            }
+
+            if (agx_bo_bind(&dev->dev, buffer->sparse_map,
+                            buffer->sparse_map_va->addr, map_size_B, 0,
+                            DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE)) {
+               agx_va_free(&dev->dev, buffer->sparse_map_va, false);
+               buffer->sparse_map_va = NULL;
+               agx_bo_unreference(&dev->dev, buffer->sparse_map);
+               buffer->sparse_map = NULL;
+               hk_release_sparse_scratch(dev, buffer->sparse_scratch_B);
+               agx_va_free(&dev->dev, buffer->va, true);
+               buffer->va = NULL;
+               vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
+               return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                                "Sparse map capture/replay bind failed");
+            }
+         }
       }
    }
 
@@ -427,6 +572,10 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       if (result != VK_SUCCESS) {
          hk_update_physical_sparse_map(dev, buffer->va->addr,
             align64(buffer->vk.size, AIL_PAGESIZE), false);
+         if (buffer->sparse_map_va) {
+            agx_va_free(&dev->dev, buffer->sparse_map_va, true);
+            buffer->sparse_map_va = NULL;
+         }
          agx_bo_unreference(&dev->dev, buffer->sparse_map);
          hk_release_sparse_scratch(dev, buffer->sparse_scratch_B);
          agx_va_free(&dev->dev, buffer->va, true);
@@ -444,11 +593,32 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
                                      ? HK_ALIAS_CAUSE_SPARSE
                                      : HK_ALIAS_CAUSE_CAPTURE_REPLAY);
 
-   if (buffer->sparse_map) {
-      simple_mtx_lock(&dev->sparse_buffers.lock);
+   if (hk_buffer_in_sparse_list(buffer)) {
+      u_rwlock_wrlock(&dev->sparse_buffers.lock);
       list_addtail(&buffer->sparse_link, &dev->sparse_buffers.list);
-      p_atomic_inc(&dev->sparse_buffers.count);
-      simple_mtx_unlock(&dev->sparse_buffers.lock);
+      if (buffer->sparse_map) {
+         const uint64_t lo = buffer->va->addr;
+         const uint64_t hi = lo + buffer->vk.size;
+         if (!dev->sparse_buffers.map_count || lo < dev->sparse_buffers.map_min_va)
+            __atomic_store_n(&dev->sparse_buffers.map_min_va, lo,
+                             __ATOMIC_RELEASE);
+         if (!dev->sparse_buffers.map_count || hi > dev->sparse_buffers.map_max_end)
+            __atomic_store_n(&dev->sparse_buffers.map_max_end, hi,
+                             __ATOMIC_RELEASE);
+         __atomic_fetch_add(&dev->sparse_buffers.map_count, 1, __ATOMIC_RELEASE);
+      }
+      __atomic_store_n(&dev->sparse_buffers.map_bounds_valid, true,
+                       __ATOMIC_RELEASE);
+      __atomic_fetch_add(&dev->sparse_buffers.count, 1, __ATOMIC_RELEASE);
+      u_rwlock_wrunlock(&dev->sparse_buffers.lock);
+   }
+
+   if (agx_chip_g17p_or_m5(dev->dev.chip) &&
+       (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
+      struct hk_physical_device *pdev = hk_device_physical(dev);
+      if (!p_atomic_read(&pdev->sparse_bda_residency) &&
+          p_atomic_cmpxchg(&pdev->sparse_bda_residency, 0, 1) == 0)
+         hk_sparse_bda_residency_remember(pdev);
    }
 
    *pBuffer = hk_buffer_to_handle(buffer);
@@ -468,11 +638,21 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
 
    hk_device_quiesce_lost_submissions(dev);
 
-   if (buffer->sparse_map) {
-      simple_mtx_lock(&dev->sparse_buffers.lock);
+   if (hk_buffer_in_sparse_list(buffer)) {
+      u_rwlock_wrlock(&dev->sparse_buffers.lock);
       list_del(&buffer->sparse_link);
-      p_atomic_dec(&dev->sparse_buffers.count);
-      simple_mtx_unlock(&dev->sparse_buffers.lock);
+      if (buffer->sparse_map) {
+         const uint32_t left = __atomic_sub_fetch(
+            &dev->sparse_buffers.map_count, 1, __ATOMIC_RELEASE);
+         if (left == 0) {
+            __atomic_store_n(&dev->sparse_buffers.map_min_va, UINT64_MAX,
+                             __ATOMIC_RELEASE);
+            __atomic_store_n(&dev->sparse_buffers.map_max_end, 0,
+                             __ATOMIC_RELEASE);
+         }
+      }
+      __atomic_fetch_sub(&dev->sparse_buffers.count, 1, __ATOMIC_RELEASE);
+      u_rwlock_wrunlock(&dev->sparse_buffers.lock);
    }
 
    if (hk_buffer_in_physical_sparse_map(dev, buffer))
@@ -485,6 +665,10 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
    }
    hk_release_sparse_scratch(dev, buffer->sparse_scratch_B);
 
+   if (buffer->sparse_map_va) {
+      agx_va_free(&dev->dev, buffer->sparse_map_va, true);
+      buffer->sparse_map_va = NULL;
+   }
    agx_bo_unreference(&dev->dev, buffer->sparse_map);
 
    vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
@@ -603,6 +787,14 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
       VK_FROM_HANDLE(hk_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(hk_buffer, buffer, pBindInfos[i].buffer);
 
+      if (mem && !p_atomic_read(&mem->has_buffer_binding)) {
+         VK_FROM_HANDLE(hk_device, dev, device);
+         p_atomic_set(&mem->has_buffer_binding, true);
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+         if (p_atomic_read(&mem->has_image_binding))
+            p_atomic_inc(&dev->buffer_alias_mem_gen);
+      }
+
       if (buffer->va) {
          VK_FROM_HANDLE(hk_device, dev, device);
          /* The VA allocation includes an overread guard, not backed by this
@@ -631,6 +823,11 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          buffer->primary_private =
             mem != NULL && mem->bo != NULL &&
             (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) == 0;
+         if (!(mem->bo->flags &
+               (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))) {
+            buffer->storage_backing_handle = mem->bo->handle;
+            buffer->storage_backing_offset = pBindInfos[i].memoryOffset;
+         }
       }
 
       VK_FROM_HANDLE(hk_device, dev, device);
@@ -665,9 +862,12 @@ hk_GetBufferOpaqueCaptureDescriptorDataEXT(
    VK_FROM_HANDLE(hk_buffer, buffer, pInfo->buffer);
 
    /* A buffer bound to memory takes the memory's (replayed) address; only a
-    * VA of its own needs replaying. */
+    * VA of its own (and, for sparse-resident buffers, its residency map's VA)
+    * needs replaying. */
    const struct hk_buffer_capture capture = {
       .va = buffer->va ? buffer->va->addr : 0,
+      .sparse_map_va =
+         buffer->sparse_map_va ? buffer->sparse_map_va->addr : 0,
    };
    memcpy(pData, &capture, sizeof(capture));
    return VK_SUCCESS;
@@ -678,6 +878,15 @@ hk_GetBufferOpaqueCaptureAddress(UNUSED VkDevice device,
                                  const VkBufferDeviceAddressInfo *pInfo)
 {
    VK_FROM_HANDLE(hk_buffer, buffer, pInfo->buffer);
+
+   /* The address asked for is the answer (vkGetBufferOpaqueCaptureAddress),
+    * also before the bind, which this query does not need. A KHR
+    * capture/replay buffer has no address of its own until then: 0 is no
+    * specific address. */
+   if (buffer->opaque_capture_address)
+      return buffer->opaque_capture_address;
+   if (!buffer->vk.device_address)
+      return 0;
 
    return hk_buffer_address_rw(buffer, 0);
 }

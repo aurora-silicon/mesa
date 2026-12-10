@@ -5,6 +5,8 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include "util/u_dynarray.h"
 
 /*
@@ -48,3 +50,25 @@ struct agx3_transcode_ioto {
 bool agx3_transcode_agx3d_ioto(struct util_dynarray *binary, unsigned start,
                                const struct agx3_transcode_ioto *ioto,
                                const char **why, unsigned *fail_offset);
+
+/* As agx3_transcode_agx3d_ioto(), relocating the instruction offsets in
+ * offsets[0, count) (relative to start) as agx3_transcode_agx3d_with_offsets()
+ * does; they change only on success. */
+bool agx3_transcode_agx3d_ioto_with_offsets(struct util_dynarray *binary,
+                                            unsigned start,
+                                            const struct agx3_transcode_ioto *ioto,
+                                            unsigned *offsets, unsigned count,
+                                            const char **why,
+                                            unsigned *fail_offset);
+
+/* Scan an agx3d Ioto program along decoded instruction boundaries for 6- or
+ * 10-byte ldimm instructions whose 32-bit immediate (stored verbatim at
+ * instruction offset + 2) equals want.
+ *
+ * Returns the number of matching instructions (>= 0). When the return value
+ * is 1 and out_offset is non-NULL, *out_offset receives the byte offset of
+ * the 4-byte immediate. Returns -1 if the stream contains a malformed or
+ * truncated instruction, an unpatchable matching ldimm, or a match whose
+ * immediate offset does not fit in uint16_t. */
+int agx3d_ioto_find_ldimm_u32(const uint8_t *code, size_t len, uint32_t want,
+                              uint16_t *out_offset);

@@ -65,7 +65,7 @@ vk_drm_syncobj_init(struct vk_device *device,
    struct vk_drm_syncobj *sobj = to_drm_syncobj(sync);
 
    uint32_t flags = 0;
-   if (!(sync->flags & VK_SYNC_IS_TIMELINE) && initial_value)
+   if (!(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) && initial_value)
       flags |= DRM_SYNCOBJ_CREATE_SIGNALED;
 
    int err = device->sync->create(device->sync, flags, &sobj->syncobj);
@@ -74,7 +74,7 @@ vk_drm_syncobj_init(struct vk_device *device,
                        "DRM_IOCTL_SYNCOBJ_CREATE failed: %m");
    }
 
-   if ((sync->flags & VK_SYNC_IS_TIMELINE) && initial_value) {
+   if ((vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) && initial_value) {
       err = device->sync->timeline_signal(device->sync, &sobj->syncobj,
                                           &initial_value, 1);
       if (err < 0) {
@@ -105,7 +105,7 @@ vk_drm_syncobj_signal(struct vk_device *device,
    struct vk_drm_syncobj *sobj = to_drm_syncobj(sync);
 
    int err;
-   if (sync->flags & VK_SYNC_IS_TIMELINE)
+   if (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE)
       err = device->sync->timeline_signal(device->sync, &sobj->syncobj, &value, 1);
    else
       err = device->sync->signal(device->sync, &sobj->syncobj, 1);
@@ -133,7 +133,7 @@ vk_drm_syncobj_signal_many(struct vk_device *device,
    for (uint32_t i = 0; i < signal_count; i++) {
       struct vk_drm_syncobj *signal_sobj = to_drm_syncobj(signals[i].sync);
 
-      if (signal_sobj->base.flags & VK_SYNC_IS_TIMELINE) {
+      if (vk_sync_get_flags(&signal_sobj->base) & VK_SYNC_IS_TIMELINE) {
          timeline_handles[timeline_count] = signal_sobj->syncobj;
          timeline_values[timeline_count] = signals[i].signal_value;
          timeline_count++;
@@ -348,7 +348,7 @@ vk_drm_syncobj_wait_many(struct vk_device *device,
       /* The syncobj API doesn't like wait values of 0 but it's safe to skip
        * them because a wait for 0 is a no-op.
        */
-      if (waits[i].sync->flags & VK_SYNC_IS_TIMELINE) {
+      if (vk_sync_get_flags(waits[i].sync) & VK_SYNC_IS_TIMELINE) {
          if (waits[i].wait_value == 0)
             continue;
 
@@ -370,40 +370,68 @@ vk_drm_syncobj_wait_many(struct vk_device *device,
    VkResult result = VK_SUCCESS;
    if (wait_count == 0) {
       err = 0;
-   } else if (wait_flags & VK_SYNC_WAIT_PENDING) {
-      /* We always use a timeline wait for WAIT_PENDING, even for binary
-       * syncobjs because the non-timeline wait doesn't support
-       * DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE.
-       */
-      while (true) {
-         /* A submit thread may lose the device without ever publishing this
-          * payload. Periodically check device loss while retaining the
-          * caller's deadline; a healthy pending wait must not be shortened. */
-         if (vk_device_is_lost(device)) {
-            result = VK_ERROR_DEVICE_LOST;
+   } else {
+      const uint64_t poll_budget_ns =
+         (uint64_t)device->sync_wait_poll_us * 1000;
+      uint64_t poll_deadline_ns = 0;
+      if (poll_budget_ns &&
+          os_time_get_nano() >=
+          p_atomic_read(&device->sync_poll_miss_expire_ns))
+         poll_deadline_ns = MIN2(os_time_get_nano() + poll_budget_ns,
+                                 abs_timeout_ns);
+      while (wait_count > 0) {
+         const bool poll =
+            poll_deadline_ns && os_time_get_nano() < poll_deadline_ns;
+         uint64_t timeout_ns = poll ? 0 : abs_timeout_ns;
+         if (wait_flags & VK_SYNC_WAIT_PENDING) {
+            if (vk_device_is_lost(device)) {
+               result = VK_ERROR_DEVICE_LOST;
+               break;
+            }
+            if (!poll) {
+               timeout_ns = MIN2(abs_timeout_ns,
+                  os_time_get_absolute_timeout(100000000));
+            }
+            err = device->sync->timeline_wait(device->sync, handles, wait_values,
+                                              wait_count, timeout_ns,
+                                              syncobj_wait_flags |
+                                              DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+                                              NULL /* first_signaled */);
+         } else if (has_timeline) {
+            err = device->sync->timeline_wait(device->sync, handles, wait_values,
+                                              wait_count, timeout_ns,
+                                              syncobj_wait_flags,
+                                              NULL /* first_signaled */);
+         } else {
+            err = device->sync->wait(device->sync, handles,
+                                     wait_count, timeout_ns,
+                                     syncobj_wait_flags,
+                                     NULL /* first_signaled */);
+         }
+         if (err == 0) {
+            if (poll) {
+               p_atomic_set(&device->sync_poll_misses, 0);
+               p_atomic_set(&device->sync_poll_miss_expire_ns, 0);
+            }
             break;
          }
-
-         uint64_t wait_timeout_ns = MIN2(abs_timeout_ns,
-            os_time_get_absolute_timeout(100000000));
-         err = device->sync->timeline_wait(device->sync, handles, wait_values,
-                                           wait_count, wait_timeout_ns,
-                                           syncobj_wait_flags |
-                                           DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
-                                           NULL /* first_signaled */);
-         if (!err || errno != ETIME || wait_timeout_ns == abs_timeout_ns)
+         if (!poll) {
+            if (!(wait_flags & VK_SYNC_WAIT_PENDING) || errno != ETIME ||
+                timeout_ns == abs_timeout_ns)
+               break;
+            continue;
+         }
+         if (errno != ETIME)
             break;
+         if (os_time_get_nano() >= poll_deadline_ns) {
+            const uint32_t misses =
+               (uint32_t)p_atomic_inc_return(&device->sync_poll_misses);
+            const uint64_t backoff_ns =
+               poll_budget_ns << MIN2(misses, 10);
+            p_atomic_set(&device->sync_poll_miss_expire_ns,
+                         os_time_get_nano() + backoff_ns);
+         }
       }
-   } else if (has_timeline) {
-      err = device->sync->timeline_wait(device->sync, handles, wait_values,
-                                        wait_count, abs_timeout_ns,
-                                        syncobj_wait_flags,
-                                        NULL /* first_signaled */);
-   } else {
-      err = device->sync->wait(device->sync, handles,
-                               wait_count, abs_timeout_ns,
-                               syncobj_wait_flags,
-                               NULL /* first_signaled */);
    }
 
    STACK_ARRAY_FINISH(handles);
@@ -505,8 +533,8 @@ vk_drm_syncobj_move(struct vk_device *device,
    struct vk_drm_syncobj *src_sobj = to_drm_syncobj(src);
    VkResult result;
 
-   if (!(dst->flags & VK_SYNC_IS_SHARED) &&
-       !(src->flags & VK_SYNC_IS_SHARED)) {
+   if (!(vk_sync_get_flags(dst) & VK_SYNC_IS_SHARED) &&
+       !(vk_sync_get_flags(src) & VK_SYNC_IS_SHARED)) {
       result = vk_drm_syncobj_reset(device, dst);
       if (unlikely(result != VK_SUCCESS))
          return result;
@@ -549,7 +577,7 @@ vk_drm_copy_sync_file_payloads(struct vk_device *device,
    int merged = -1;
 
    for (uint32_t i = 0; i < wait_count; i++) {
-      assert(!(waits[i].sync->flags & VK_SYNC_IS_TIMELINE));
+      assert(!(vk_sync_get_flags(waits[i].sync) & VK_SYNC_IS_TIMELINE));
       assert(waits[i].wait_value == 0);
 
       int wait_fd = -1;
@@ -584,7 +612,7 @@ vk_drm_copy_sync_file_payloads(struct vk_device *device,
       return vk_drm_syncobj_signal_many(device, signal_count, signals);
 
    for (uint32_t i = 0; i < signal_count; i++) {
-      assert(!(signals[i].sync->flags & VK_SYNC_IS_TIMELINE));
+      assert(!(vk_sync_get_flags(signals[i].sync) & VK_SYNC_IS_TIMELINE));
       assert(signals[i].signal_value == 0);
 
       result = vk_drm_syncobj_import_sync_file(device, signals[i].sync, merged);
@@ -632,7 +660,7 @@ vk_drm_syncobj_transfer_payloads(struct vk_device *device,
 
          /* It's possible that we're waiting and signaling the same syncobj */
          if (signal_sobj == wait_sobj) {
-            if (wait_sobj->base.flags & VK_SYNC_IS_TIMELINE) {
+            if (vk_sync_get_flags(&wait_sobj->base) & VK_SYNC_IS_TIMELINE) {
                /* We have to be signaling a higher value */
                assert(signal_value > wait_value);
             } else {

@@ -104,6 +104,11 @@ agx_primary_write_merge(struct agx_primary_write_set *a,
    a->observed |= b->observed;
    a->incomplete |= b->incomplete;
    a->causes |= b->causes;
+   if (a->conservative_primaries || b->conservative_primaries) {
+      a->conservative_primaries = true;
+      a->count = 0;
+      return;
+   }
    for (uint32_t i = 0; i < b->count; i++)
       agx_primary_write_add(a, b->ranges[i].address, b->ranges[i].size);
 }

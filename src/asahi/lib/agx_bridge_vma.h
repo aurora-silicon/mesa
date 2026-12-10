@@ -77,6 +77,12 @@ void agx_bridge_valog(const char *fmt, ...);
  * exhaustion, invalid root identity, or heap-bound mismatch). Non-bridge
  * devices return true without registering.
  */
+/* Select this DLL's disjoint sub-slice inside the bridge quarter of TTBR0:
+ * 0 = AuroraD3D11 ([0, 1/8)), 1 = AuroraD3D12 ([1/8, 1/4)), while standalone
+ * vulkan_asahi.dll owns [1/4, 1). Prevents VA/SINGLE_PAGE collisions when one
+ * process (e.g. Taskmgr.exe) loads both d3d11.dll and d3d12.dll. */
+void agx_bridge_vma_set_partition(uint32_t slot);
+
 bool agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
                              uint64_t main_size, uint64_t usc_start,
                              uint64_t usc_size);

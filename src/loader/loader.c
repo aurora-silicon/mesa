@@ -54,6 +54,8 @@
 #include "util/u_debug.h"
 #include "git_sha1.h"
 
+#include "asahi/lib/agx_chip.h"
+#include "asahi/lib/agx_drm_names.h"
 #include "drm-uapi/nouveau_drm.h"
 
 #define MAX_DRM_DEVICES 64
@@ -160,7 +162,14 @@ nouveau_zink_predicate(int fd, const char *driver)
    bool prefer_zink = false;
    bool require_zink = false;
 
-   /* Enable Zink by default on Turing and later GPUs
+   /* Enable Zink by default on Turing and later GPUs, and on discrete Pascal
+    * when this build provides Zink and NVK is installed.
+    *
+    * On Pascal, Zink on NVK passes more of the GLES CTS than the nvc0 driver
+    * and is faster in every glmark2 scene measured on a GP104.  nvc0 still
+    * works there, so a build without Zink or an install without NVK keeps it
+    * rather than falling back to software rendering.  GP10B (Tegra) and older
+    * GPUs keep nvc0.
     *
     * We only use Zink if if the kernel supports VMA_TILEMODE, which is needed
     * for DRM format modifiers.  This also doubles as a check for a new enough
@@ -175,6 +184,15 @@ nouveau_zink_predicate(int fd, const char *driver)
       if (ret == 0 && r.value >= 0x160) {
          prefer_zink = true;
       }
+#ifdef NVK_LIBRARY_PATH
+      /* Distributions may package NVK apart from the GL drivers, so only
+       * prefer Zink on Pascal when NVK is actually installed.
+       */
+      if (ret == 0 && r.value >= 0x130 && r.value <= 0x138 &&
+          access(NVK_LIBRARY_PATH, R_OK) == 0) {
+         prefer_zink = true;
+      }
+#endif
       /* Nouveau GL isn't enabled on anything after Ada */
       if (ret == 0 && r.value >= 0x1a0) {
          require_zink = true;
@@ -208,6 +226,42 @@ nouveau_zink_predicate(int fd, const char *driver)
 #endif
 }
 
+/* GL on the GPUs whose chip table row says so (agx_chip_gl_through_zink(),
+ * the M5 Ultra today) runs through zink over Borealis; the asahi Gallium
+ * screen refuses them by the same bit. Such a GPU is one whose device tree
+ * node has a compatible naming that chip ("apple,agx-g17d",
+ * agx_chip_from_compatible()). libdrm reads the compatibles from sysfs
+ * without opening the device, so a GL stack (EGL, GBM, the DRI frontends) on
+ * the GPU's render node needs no MESA_LOADER_DRIVER_OVERRIDE. The display
+ * controller's fd needs nothing here: kmsro tries the asahi screen, which
+ * refuses such a GPU, and falls back to zink. Every other device, the other
+ * M5 members included, keeps its driver.
+ */
+static bool
+asahi_zink_predicate(int fd, const char *kernel_driver)
+{
+#ifndef HAVE_LIBDRM
+   return false;
+#else
+   if (!agx_is_native_drm_driver(kernel_driver))
+      return false;
+
+   drmDevicePtr dev;
+   if (drmGetDevice2(fd, 0, &dev) != 0)
+      return false;
+
+   bool zink = false;
+   if (dev->bustype == DRM_BUS_PLATFORM &&
+       (dev->available_nodes & (1 << DRM_NODE_RENDER)) &&
+       dev->deviceinfo.platform && dev->deviceinfo.platform->compatible) {
+      for (char **c = dev->deviceinfo.platform->compatible; *c && !zink; c++)
+         zink = agx_chip_gl_through_zink(agx_chip_from_compatible(*c));
+   }
+
+   drmFreeDevice(&dev);
+   return zink;
+#endif
+}
 
 /**
  * Goes through all the platform devices whose driver is on the given list and
@@ -801,6 +855,11 @@ loader_get_driver_for_fd(int fd)
    driver = loader_get_pci_driver(fd);
    if (!driver)
       driver = loader_get_kernel_driver_name(fd);
+
+   if (driver && asahi_zink_predicate(fd, driver)) {
+      free(driver);
+      driver = strdup("zink");
+   }
 
    return driver;
 }

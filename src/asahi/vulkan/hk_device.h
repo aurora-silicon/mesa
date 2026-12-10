@@ -25,9 +25,11 @@
 #include "hk_private.h"
 
 #include "hk_descriptor_table.h"
+#include "hk_gpu_waits.h"
 #include "hk_host_alias.h"
 #include "hk_native_sampler.h"
 #include "hk_queue.h"
+#include "hk_m5_rt.h"
 #include "vk_device.h"
 #include "vk_acceleration_structure.h"
 #include "vk_meta.h"
@@ -38,7 +40,7 @@ struct hk_shader_binary_cache_entry;
 struct vk_command_buffer;
 struct vk_pipeline_cache;
 
-#define HK_SHADER_BINARY_CACHE_MAX 16
+#define HK_SHADER_BINARY_CACHE_MAX 64
 #define HK_CMD_SYNCOBJ_POOL 64
 
 typedef void (*hk_internal_builder_t)(struct nir_builder *b, const void *key);
@@ -130,34 +132,59 @@ struct hk_gen1_as_window {
 struct hk_frame_anatomy;
 struct hk_compute_kick;
 
+/* Initial size of a geometry heap slot (hk_cmd_draw.c). A pass that needs
+ * more grows the slots of a single-backing-queue device; see
+ * hk_device_grow_geometry_heap(). */
+#define HK_GEOMETRY_HEAP_SIZE_B (128ull * 1024 * 1024)
+
+/* Largest slot: poly_heap::size is a 32-bit byte count. */
+#define HK_GEOMETRY_HEAP_MAX_SIZE_B (2048ull * 1024 * 1024)
+
 struct hk_device {
    struct vk_device vk;
    struct agx_device dev;
+   /* Same-queue binary semaphore waits ordered on the GPU. */
+   struct hk_gpu_waits gpu_waits;
    /* Scratch-filled sparse VA (M5: bounded by sparseAddressSpaceSize). */
    uint64_t sparse_scratch_B;
-   /* Live buffers and image planes with a GPU virtual address of their own
-    * (sparse binding, capture/replay buffers), and memory mapped again for
-    * descriptor buffer capture/replay, atomic (hk_device_va_alias_get()).
-    * Their memory is also mapped at another address, see
-    * hk_cdm_alias_scope(). */
+   /* Live resources through which memory has or may have a second GPU virtual
+    * address, on every chip: buffers and image planes with an address of
+    * their own (hk_device_va_alias_get()), fd/dma-buf imports, and host
+    * imports that may alias (hk_host_import_track()). Atomic. Read by the
+    * compute paths that take disjoint addresses for disjoint memory; barrier
+    * scope follows alias_live instead (hk_cdm_alias_scope()). */
    uint32_t va_alias_resources;
    /* Whether anything this device enabled can map memory at a second GPU
     * virtual address at any time, decided at creation
-    * (hk_device_may_alias_memory()). M5 uses it in place of
-    * va_alias_resources, see hk_cdm_alias_scope(). */
+    * (hk_device_may_alias_memory()). Left false with host_alias.dynamic,
+    * see hk_cdm_alias_scope(). */
    bool may_alias_memory;
-   /* M5 with host_alias.dynamic: live resources through which memory has or
-    * may have a second GPU address (hk_device_alias_get()), atomic:
-    * va_alias_resources, fd and dma-buf imports, and host imports that may
-    * alias. hk_cdm_alias_scope() asks for memory scope while it is not 0. */
+   /* The kernel runs a render's fragment work after the previous render's
+    * on a queue, partial renders included
+    * (DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS): a render that only loads
+    * whole tiles an earlier render stores waits for it in its fragment half
+    * alone (hk_sync.h, tile hazards). */
+   bool load_hazard_frag;
+   /* With host_alias.dynamic: live resources through which memory has or
+    * may have a second GPU address (hk_device_alias_get()), atomic: buffers
+    * and image planes with an address of their own, fd and dma-buf imports,
+    * and host imports that may alias. hk_cdm_alias_scope() asks for memory
+    * scope while it is not 0. */
    uint32_t alias_live;
+
+   /* Monotonic counter incremented atomically whenever a buffer is first bound
+    * to an hk_device_memory that already has an image binding. Checked at
+    * submit time so command buffers recorded before a post-record buffer bind
+    * conservatively upgrade their aliased attachment renders to
+    * HK_SYNC_GFX_MEM. */
+   uint32_t buffer_alias_mem_gen;
    struct {
-      /* M5: the device enabled a feature through which memory can get a
-       * second address, so the scope follows alias_live instead of
-       * may_alias_memory, which was left false
+      /* VA-tagged caches (hk_va_tagged_caches()): the device enabled a
+       * feature through which memory can get a second address, so the scope
+       * follows alias_live instead of may_alias_memory, which was left false
        * (hk_device_may_alias_memory()). */
       bool dynamic;
-      /* ASAHI_M5_HOST_ALIAS_TRACE=1. */
+      /* ASAHI_MESA_DEBUG=hktrace. */
       bool trace;
       /* The memory-scoped strong flush, written over every patch site
        * (struct hk_alias_site). */
@@ -175,16 +202,27 @@ struct hk_device {
        * it exclusively (taken after cmd_lock). */
       struct u_rwlock patch_lock;
    } host_alias;
+   /* Monotonic generation counter bumped on vkEndCommandBuffer and when a
+    * command buffer's alias/sparse patch sites are rewritten; validates
+    * per-queue cached packed compute submissions by (pointer, pack_gen). */
+   uint64_t next_pack_gen;
    /* One bit per main-heap page: only unbound sparse buffer pages are set. */
    struct agx_bo *physical_sparse_map;
    /* The buffers with a residency map (hk_buffer::sparse_map), for texel
     * buffer descriptors that name only an address (VK_EXT_descriptor_buffer,
     * hk_sparse_texel_word_at()). */
    struct {
-      simple_mtx_t lock;
+      struct u_rwlock lock;
       struct list_head list;
       /* Entries in list, read without the lock */
       uint32_t count;
+      /* Entries in list with a non-NULL sparse_map, plus monotonic VA bounds
+       * covering all such entries so vkGetDescriptorEXT skips locking for
+       * non-sparse or binding-only buffers. */
+      uint32_t map_count;
+      bool map_bounds_valid;
+      uint64_t map_min_va;
+      uint64_t map_max_end;
    } sparse_buffers;
    /* The zeroed page every unbound sparse page maps, read-write (the
     * read-only shadow maps the zero page). It is no write sink of the
@@ -193,13 +231,18 @@ struct hk_device {
     * here and later reads of unbound pages see it; guard stores with the
     * residency map if that ever matters. */
    struct agx_bo *sparse_fill;
+   /* Zero-initialized 4 KiB+ lock page for 64-bit shared atomics when
+    * user shared memory leaves < 4 B below the 32 KiB hardware limit. */
+   struct agx_bo *shared_atomic64_locks;
    struct agxdecode_ctx *decode_ctx;
    /* Opt-in frame anatomy profiler (hk_frame_anatomy.h); NULL unless the
     * HK_FRAME_ANATOMY environment variable is set. */
    struct hk_frame_anatomy *frame_anatomy;
    /* Compute kick (hk_compute_kick.h); NULL unless G17C with
-    * hk_compute_kick_ms set. */
+    * hk_compute_kick_ms set. compute_kick_queues counts priority classes whose
+    * kick queue has been activated (0 while dormant). */
    struct hk_compute_kick *compute_kick;
+   uint32_t compute_kick_queues;
 
    /* The last timestamp query value handed out while the kernel does not
     * publish GPU-written timestamps (hk_soft_timestamp_next()), atomic. */
@@ -226,6 +269,9 @@ struct hk_device {
    /* Parameters for Mesa's common acceleration-structure builder. */
    struct vk_acceleration_structure_build_args accel_struct_args;
    bool g17p_native_as;
+   /* GEN1 triangle leaves put their records before their quantized blocks
+    * (G15, hk_agx3_gen1_records_first()). */
+   bool gen1_records_first;
    bool gen1_native_rq;
    bool gen1_native_fragment_rq;
    bool gen1_native_graphics_rq;
@@ -233,6 +279,9 @@ struct hk_device {
    simple_mtx_t gen1_as_lock;
    struct util_dynarray gen1_ases; /* struct hk_gen1_as_slot */
    uint32_t gen1_as_free_head;
+   uint32_t gen1_as_free_tail;
+   uint32_t gen1_as_free_count;
+   struct agx_bo *gen1_as_empty_bo;
    struct hash_table *gen1_as_ids;
    struct hk_gen1_sparse_table gen1_as_table_pages;
    struct hk_gen1_sparse_table gen1_as_metadata_pages;
@@ -260,6 +309,8 @@ struct hk_device {
       VkCommandPool pool;
    } host_as;
    bool m5_native_as;
+   /* Hardware intersector back end of ray queries (hk_m5_rt.c). */
+   struct hk_m5_rt m5_rt;
    simple_mtx_t m5_as_lock;
    struct util_dynarray m5_ases;
    /* Stable native AS-ID -> address table. VA is reserved once; backing
@@ -315,6 +366,10 @@ struct hk_device {
        * every G17P background reload program, so nothing that any subsystem
        * writes at draw time may share this buffer object. */
       struct agx_bo *bo;
+      /* G17P mesh launch indices {0..HK_MESH_LAUNCHES_MAX-1} inside rodata.bo,
+       * bound as a 2-half uniform range so multi-launch mesh draws never dirty
+       * or re-upload the root descriptor table. */
+      uint64_t mesh_launch_indices;
 
       /* G17P texture and sampler heaps are allocated at full capacity during
        * device creation, so their VAs never move.  Keep the pair in immutable
@@ -330,6 +385,11 @@ struct hk_device {
        * mutation cannot reach the sampler table above. */
       struct agx_bo *heap_bo;
       uint64_t heap;
+      /* After the heap descriptors, one word per slot: raised by the GPU to
+       * the slot's size in MiB when a pass ran past it
+       * (hk_queue_reset_heap()), read by hk_check_status(). */
+      uint64_t heap_overflow_addr;
+      uint32_t *heap_overflow;
    } rodata;
 
    struct hk_internal_shaders prolog_epilog;
@@ -340,7 +400,8 @@ struct hk_device {
     * Every API create still gets a distinct vk_shader wrapper and distinct
     * mutable link caches. */
    struct {
-      simple_mtx_t lock;
+      struct u_rwlock lock;
+      uint32_t count;
       struct hk_shader_binary_cache_entry
          *entries[HK_SHADER_BINARY_CACHE_MAX];
    } shader_binary_cache;
@@ -358,32 +419,57 @@ struct hk_device {
    } vdm;
 
    bool cmd_pending_ready;
+   /* Number of queues currently linked into cmd_pending_queues. */
+   int cmd_pending_active;
    simple_mtx_t cmd_pending_lock;
    /* Queues with pending submissions (hk_queue::cmd_link). */
    struct list_head cmd_pending_queues;
    /* Submissions that completed with an error: kept until destruction. */
    struct list_head cmd_pending_failed;
+   /* Recycled single-chunk hk_cmd_pending records (protected by cmd_pending_lock). */
+   struct list_head cmd_pending_free;
+   unsigned cmd_pending_free_count;
+   /* Recording memory quarantined after device loss. */
+   struct list_head cmd_lost_bos;
+   struct list_head cmd_lost_spans;
+   struct list_head cmd_lost_large_bos;
    /* Completion syncobjs of retired submissions, for reuse. */
    uint32_t cmd_syncobjs[HK_CMD_SYNCOBJ_POOL];
    unsigned cmd_syncobj_count;
 
-   /* Large completed ONE_TIME_SUBMIT primary command buffers whose standalone
-    * large_bos (Ioto program arenas and large pool buffers) can be released as
-    * soon as their submission finishes on the GPU, rather than pinning GiBs of
-    * resident memory across multi-frame swapchain rings. */
+   /* In-flight kernel host writes to bound timestamp buffers (timestamp
+    * queries and stamped occlusion availability slots), used to emit
+    * DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS on compute commands whose query
+    * accesses are disjoint from every pending host write. */
+   struct {
+      bool ready;
+      bool oom;
+      /* Atomic mirror of pending element count for lock-free empty checks. */
+      uint32_t pending_count;
+      simple_mtx_t lock;
+      struct util_dynarray pending;
+      /* Open-addressed index into pending[] keyed on (handle, offset_B, queue):
+       * 0 is empty, value is pending index + 1. Power-of-two size when non-empty. */
+      uint32_t *slot_index;
+      size_t slot_cap;
+      size_t prune_threshold;
+      size_t updates_since_prune;
+   } query_stamps;
+
+   /* Device-wide slab allocator for VkEvent status words, bound once per slab
+    * as a kernel timestamp buffer on HAL200/M5 so vkCmdSetEvent2 can ride on
+    * the producing stream's retirement timestamp without a CDM store. */
    struct {
       bool ready;
       simple_mtx_t lock;
-      struct list_head list;
-      unsigned count;
-      uint64_t total_bytes;
-   } one_time_reclaim;
+      struct list_head slabs;
+   } events;
 
    /* Native G17P indirect compute grid helper.  A compact indirect helper
     * record carries no dimensions and no resource table, so the only way a
     * runtime grid can reach the main record is for this program to publish
     * the six-u32 geometry block.  Compiled once, from NIR, through the same
-    * path as any other Honeykrisp compute shader, so it uses the driver's own
+    * path as any other Borealis compute shader, so it uses the driver's own
     * proven root/uniform ABI rather than a replayed one.  NULL on chips
     * without native indirect compute; on those that have it, device creation
     * fails if it does not compile. */
@@ -403,28 +489,60 @@ struct hk_device {
    /* Indirected for common secondary emulation */
    struct vk_device_dispatch_table cmd_dispatch;
 
-   /* Heap used for GPU-side memory allocation for geometry/tessellation.
-    *
-    * Control streams accessing the heap must be serialized. This is not
-    * expected to be a legitimate problem. If it is, we can rework later.
+   /* Heaps used for GPU-side memory allocation for geometry/tessellation and
+    * software index robustness. Each ring slot is a full 128 MiB buffer, so
+    * per-pass capacity is never reduced while distinct slots execute without
+    * global serialization. On a single backing graphics queue, slots are
+    * leased to command buffers and idle slots other than 0 can be trimmed.
+    * Multiple backing graphics queues retain the round-robin ring.
     */
-   struct agx_bo *heap;
-   util_once_flag heap_init_once;
-
-   struct {
-      struct agx_bo *ioto_bo;
-      struct agx_va *ioto_rw_va;
-      struct agx_bo *vdm_bo;
-      struct agx_bo *cursor_bo;
-      util_once_flag init_once;
-   } m5_indirect_ring;
+   bool heap_slot_reuse_enabled;
+   /* Allocation, cursor updates, and lease bookkeeping use heap_lock. */
+   struct agx_bo *heap_slots[HK_HEAP_SLOTS];
+   uint32_t heap_next_slot;
+   /* Live command buffers holding each slot. */
+   uint32_t heap_leases[HK_HEAP_SLOTS];
+   /* When each slot's last lease ended. */
+   int64_t heap_idle_ns[HK_HEAP_SLOTS];
+   /* Allocated slots other than 0 that no command buffer holds; read without
+    * the lock to skip trimming on command buffer reset. */
+   uint32_t heap_idle_extra;
+   /* Size of slots allocated from now on: HK_GEOMETRY_HEAP_SIZE_B at first,
+    * doubled up to heap_slot_max_B each time a pass overflows a slot of the
+    * current size (hk_device_grow_geometry_heap()). Idle smaller slots are
+    * replaced when next leased. Under heap_lock. */
+   uint32_t heap_slot_size_B;
+   uint32_t heap_slot_max_B;
+   /* Size of each allocated slot as its descriptor holds it (the BO may be
+    * larger: the BO cache hands out up to twice the request). Under
+    * heap_lock; stable while the slot is leased. */
+   uint32_t heap_slot_bytes[HK_HEAP_SLOTS];
+   /* Submissions of command buffers that lease each slot (hk_queue_submit(),
+    * atomic). */
+   uint32_t heap_slot_submits[HK_HEAP_SLOTS];
+   /* For a leased slot smaller than heap_slot_size_B that reported an
+    * overflow: 1 + heap_slot_submits[] when it first did, else 0. Cleared
+    * when its last lease ends. Under heap_lock. */
+   uint32_t heap_slot_stale_submits[HK_HEAP_SLOTS];
+   simple_mtx_t heap_lock;
 
    struct {
       struct agx_scratch vs, fs, cs;
       simple_mtx_t lock;
    } scratch;
 
+   /* Set once the device creates a sparse buffer or image; the CDM barrier
+    * then keeps the full word (hk_cdm_cache_flush). */
+   uint32_t sparse_used;
+
    uint32_t perftest;
+   /* drirc hk_submit_batch_size: at most this many commands per kernel
+    * submission (0: the kernel and batching limits alone). */
+   unsigned submit_batch_size;
+   /* The AGX2 CDM_BARRIER flag word emitted at a tracked dependency on
+    * this chip (agx2_cdm_barrier_default_word()): the reduced word on the
+    * dies it was measured on, the full word elsewhere. */
+   uint32_t cdm_barrier_default_mask;
 
    struct {
       struct u_rwlock lock;
@@ -451,147 +569,137 @@ enum hk_perftest {
     * upgrading it to a strong cache flush, when memory is unaliased and no
     * host or pending graphics transfer dependency is involved. */
    HK_PERF_WEAKBARRIER = BITFIELD_BIT(5),
+   /* Force the full CDM barrier word on every chip (perftest only). */
+   HK_PERF_FULLCDMBARRIER = BITFIELD_BIT(11),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)
 
-/* G17P and M5 GPU caches are tagged by virtual address: a strong CDM flush
- * makes a write visible only to reads through the same mapping. While memory
- * may be read through a second address, an application dependency between
- * compute or transfer work needs the memory-scope flush
- * (hk_cdm_visibility_flush()). Devices without such memory keep the ordinary
- * strong flush.
+/* Whether the GPU caches are tagged by virtual address (G16G, G17P and M5): a
+ * plain strong CDM flush (0x60001560) then makes a write visible only to reads
+ * through the same mapping, and a read through a second address of the same
+ * memory needs the memory-scope flush (hk_cdm_alias_scope()). */
+static inline bool
+hk_va_tagged_caches(enum agx_chip chip)
+{
+   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G ||
+          agx_chip_g17_m5(chip);
+}
+
+/* With VA-tagged caches, when memory may be mapped at more than one GPU VA an
+ * application compute/transfer barrier needs the memory-scoped strong flush
+ * (hk_cdm_visibility_flush()).
  *
- * On M5 the features through which memory can get a second GPU address are
- * looked at once, when the device is created (hk_device_may_alias_memory()):
- * sparse binding and residency, buffer device address, descriptor buffer
- * and acceleration structure capture/replay, fd and dma-buf memory, and
- * writable host imports. A device that enabled none of them never has such
- * memory and keeps the plain flushes. On any other M5 device
- * (host_alias.dynamic) the scope follows the resources that exist: memory
- * scope while alias_live is not 0, the count of
+ * Devices whose barriers always take memory scope
+ * (agx_cdm_ordering_memory_scope(), multi-die M5) take it on every barrier
+ * and in every launch's ordering record. Other devices that enable
+ * aliasing-capable features (sparse, VK_EXT_buffer_device_address
+ * capture/replay, fd/dma-buf, writable host imports) track live aliasing
+ * resources in alias_live under host_alias.dynamic (or force memory scope via
+ * may_alias_memory / on M5 ASAHI_M5_HOST_ALIAS_STATIC=1). Barriers recorded
+ * while alias_live == 0 record patch sites (struct hk_alias_site): the 4-byte
+ * barrier record, upgraded in place when alias_live leaves 0 or at
+ * submission. A command buffer that waits for an event the host may set keeps
+ * memory scope throughout while dynamic mode is active.
  *
- * - live buffers and image planes with a GPU address of their own over
- *   other memory: sparse buffers and images, buffers with a capture/replay
- *   address, and memory mapped again in the capture/replay region for
- *   descriptor buffers (va_alias_resources, which G17P reads alone). Each
- *   counts from its creation, before memory can be bound to it. On M5 an
- *   acceleration structure's address is its buffer's (also on replay,
- *   vk_common_CreateAccelerationStructureKHR()), and image views and
- *   samplers replay only descriptor indices, so their capture/replay adds
- *   no address;
- * - live fd and dma-buf imports, each for its lifetime: another import, of
- *   this device or another, may map the same pages;
- * - live host imports that may alias (hk_host_import_aliases()): not all
- *   private anonymous memory of this process, or overlapping another live
- *   import of which one of the two is GPU-writable. Not seen: pages moved by
- *   mremap after an import and imported again (hk_host_alias.h).
+ * M5 compute streams end with the memory-scoped flush while dynamic mode is
+ * active. G17P streams end without it: the end of a G17P command already
+ * publishes its writes to every address.
  *
- * Every count goes through hk_device_alias_add(); the add that takes the
- * count from 0 runs the patch below for all live command buffers
- * (hk_device_alias_began()) before the call that creates the resource
- * returns. The count never wraps (hk_device_alias_add()). Memory gets its second GPU address
- * only when such a resource is created, so the work recorded or submitted
- * before then is given memory scope at that point:
- *
- * - Each application dependency between compute and transfer work that this
- *   rule recorded without memory scope is a patch site
- *   (hk_cdm_note_alias_site()): the stream word of its barrier record, over
- *   which the memory-scoped strong flush is written (struct hk_alias_site).
- * - A command buffer's sites are written at submission while the scope is
- *   on, before its streams are packed or handed to the kernel
- *   (hk_queue_submit()). Work behind a semaphore the host signals reaches
- *   the driver only once that signal is submitted (the runtime submits it
- *   from a thread that waits for VK_SYNC_WAIT_PENDING), so after every
- *   resource the work may reach; work already with the kernel can reach no
- *   later resource, which no host signal orders before it.
- * - When alias_live leaves 0, the sites of every executable command buffer
- *   are written as well (hk_device_patch_alias_sites()).
- * - Writes only add memory scope, and a written command buffer keeps it
- *   until it is reset or freed.
- * - Every compute stream holding launches ends with the memory-scoped strong
- *   flush (vkEndCommandBuffer), so what it wrote is in memory by its end.
- *   Graphics commands, including transfers done through a render pass, get
- *   no such flush, as under the per-device rule, which never gave M5
- *   graphics memory scope either. Sites cover reads by work recorded before
- *   a resource that aliases; this covers writes made before it, by work that
- *   already ran, read later through the new address, through a resource that
- *   replaced a freed one, or through another device's, process's or API's
- *   mapping of the same pages: an fd export or a host import elsewhere, which
- *   Vulkan orders after this work only at a submission boundary. Submit
- *   packing keeps that flush only at a packet's end while alias_live is 0.
- * - What records no site keeps memory scope while the mode is on: the
- *   dependencies of graphics paths (transfers ordered before a draw, task
- *   launches), and all of a command buffer that uses events, since an event
- *   the host sets could let an execution that already started reach memory
- *   aliased after it started (hk_cmd_alias_scope()).
- *
- * ASAHI_M5_HOST_ALIAS_STATIC=1 restores the per-device rule for every one
- * of these features (A/B and fallback).
- *
- * On G17P the state is read when a barrier is recorded: live sparse and
- * capture/replay resources, and live fd imports and host imports the GPU may
- * write (another import can map the same pages at a second address). A
- * resource the command buffer references exists by then, and it counts from
- * creation, so later sparse binds are covered. Not covered on G17P: a
- * resource or import created after the command buffer was recorded and
- * reached through a path recording did not see, that is a device address the
- * command buffer reads indirectly, or a descriptor set bound at recording and
- * updated after it (descriptorBinding*UpdateAfterBind).
- *
- * The flush goes into the open compute stream, and only when that stream
- * already holds work (hk_cdm_visibility_flush_needed()). It writes back every
- * dirty line, so the writes it covers include those of earlier streams and
- * earlier command buffers. A barrier recorded with no open compute stream
- * holding work records no flush. This includes the first barrier of a
- * command buffer and barriers after the stream was closed, for example by a
- * timestamp or query copy; the compute and transfer writes before it were
- * flushed with memory scope at the end of their stream
- * (hk_cdm_end_stream_flush()). When the open stream holds work unrelated to
- * the source, the flush goes at its end, but a graphics destination is still
- * ordered only after the source's stream, so it can start before the flush.
- * Graphics-only sources also do not request memory scope: attachment or
- * shader writes through a sparse image followed by transfer or compute reads
- * through a plain alias receive the ordinary post-graphics strong flush. That
- * case has not been hardware-tested. */
+ * Not covered: graphics-only sources writing through a sparse image read via
+ * a plain alias receive only the ordinary post-graphics strong flush
+ * (untested).
+ */
 static inline bool
 hk_cdm_alias_scope(const struct hk_device *dev)
 {
-   if (agx_chip_g17_m5(dev->dev.chip))
-      return dev->may_alias_memory || p_atomic_read(&dev->alias_live);
-
-   return dev->dev.chip == AGX_CHIP_G17P &&
-          p_atomic_read(&dev->va_alias_resources) != 0;
+   return hk_va_tagged_caches(dev->dev.chip) &&
+          (agx_cdm_ordering_memory_scope(&dev->dev) ||
+           dev->may_alias_memory || p_atomic_read(&dev->alias_live));
 }
 
 /* Whether the CDM strong flush has a memory-scoped form, which memory
- * reached through a second address needs (hk_cdm_alias_scope()): on G17P
- * and M5. G16 has only the plain strong flush; G17A's caches are not known
- * (hk_cdm_caches_pending()). */
+ * reached through a second address needs (hk_cdm_alias_scope()). Keyed on
+ * AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY (G17P and M5, 0x6000157c) and on G16G
+ * the grounded AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY record (0x600215fe).
+ * G17A's caches are not known (hk_cdm_caches_pending()). */
 static inline bool
 hk_cdm_memory_scope_form(const struct hk_device *dev)
 {
-   return dev->dev.chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->dev.chip);
+   return agx_chip_has_record(dev->dev.chip,
+                              AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY) ||
+          dev->dev.chip == AGX_CHIP_G16G;
+}
+
+/* Whether host-availability dependencies require a memory-scoped CDM flush
+ * (either appended to an open compute stream or deferred to a standalone
+ * host-flush compute command at the end of the submission,
+ * hk_sync_host_flush() / hk_sync_defer_host_flush()).
+ *
+ * Needed on G17P and M5 (AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY), where
+ * command completion alone does not reliably write GPU caches back for the
+ * host when render and compute share a queue.
+ *
+ * Off on G16G: G16G command completion already publishes writes to host
+ * memory (only intra-stream VA-aliased accesses need 0x600215fe via
+ * hk_cdm_alias_scope()), and submitting a standalone shader-less flush
+ * stream ([barrier, terminate], no compute launch) hangs G16G compute
+ * pipe 0 (no completion-stamp progress -> G16 fail-stop ETIMEDOUT). */
+static inline bool
+hk_cdm_host_flush_needed(const struct hk_device *dev)
+{
+   return agx_chip_has_record(dev->dev.chip,
+                              AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY);
+}
+
+/* Whether hk_cdm_flush_impl() records a flush for a dependency. G18G has no
+ * grounded standalone strong flush, so its stream is left as it is. */
+static inline bool
+hk_cdm_flush_recorded(const struct hk_device *dev)
+{
+   return agx_chip_command_stream_generation(dev->dev.chip) ==
+             AGX_CS_GENERATION_AGX2 ||
+          agx_chip_has_record(dev->dev.chip, AGX_RECORD_CDM_STANDALONE_FLUSH);
+}
+
+/* Whether that flush is known to make a dispatch's image writes visible to
+ * texture reads in the next dispatch or render pass, so that a shader need
+ * not end with a fence of its own (hk_nir_opt_dead_tex_fences()).
+ *
+ * It is not where no flush is recorded, nor on AGX2 with more than one
+ * cluster: on G13S the flush after the last dispatch did not order its PBE
+ * stores before the next render pass (libagx_decompress()), and no other
+ * multi-cluster AGX2 result says that it does. */
+static inline bool
+hk_cdm_flush_orders_image_writes(const struct hk_device *dev)
+{
+   if (!hk_cdm_flush_recorded(dev))
+      return false;
+
+   return agx_chip_command_stream_generation(dev->dev.chip) !=
+             AGX_CS_GENERATION_AGX2 ||
+          dev->dev.params.num_clusters_total == 1;
+}
+
+/* Whether a compute command whose stream ends with the strong memory-scoped
+ * flush says so (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION), so the kernel can
+ * let another queue's kick wait for its completion in firmware. */
+static inline bool
+hk_cdm_visible_completion(const struct hk_device *dev)
+{
+   return agx_chip_g17_m5(dev->dev.chip) &&
+          (dev->dev.params.features &
+           DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION);
 }
 
 /* Whether it is still unknown if the GPU's caches are tagged by virtual
- * address, as on G17P and M5, so that a plain strong flush may not make
+ * address, as on G16G, G17P and M5, so that a plain strong flush may not make
  * memory visible through a second address. G17A sits between those two and
- * its caches have not been checked: it is pending until they are. G16 is
- * known to be untagged. */
+ * its caches have not been checked: it is pending until they are. */
 static inline bool
 hk_cdm_caches_pending(const struct hk_device *dev)
 {
    return dev->dev.chip == AGX_CHIP_G17A;
-}
-
-/* As hk_cdm_alias_scope(), for an application dependency recorded without a
- * patch site (struct hk_alias_site): with host_alias.dynamic always, since
- * nothing would give the record memory scope once a resource may alias. */
-static inline bool
-hk_cdm_alias_scope_unpatched(const struct hk_device *dev)
-{
-   return hk_cdm_alias_scope(dev) || dev->host_alias.dynamic;
 }
 
 /* Writes the patch sites of every executable command buffer that has
@@ -599,7 +707,7 @@ hk_cdm_alias_scope_unpatched(const struct hk_device *dev)
  * alias appears. Returns how many command buffers it wrote. */
 unsigned hk_device_patch_alias_sites(struct hk_device *dev);
 
-/* What made alias_live leave 0 (ASAHI_M5_HOST_ALIAS_TRACE). */
+/* What made alias_live leave 0 (ASAHI_MESA_DEBUG=hktrace). */
 enum hk_alias_cause {
    HK_ALIAS_CAUSE_IMPORT,
    HK_ALIAS_CAUSE_SPARSE,
@@ -653,8 +761,8 @@ hk_device_alias_put(struct hk_device *dev, uint32_t n)
       p_atomic_add(&dev->alias_live, -(int32_t)n);
 }
 
-/* A buffer, image plane or memory object that maps memory at a GPU address
- * of its own (va_alias_resources), from its creation to its destruction. */
+/* A buffer or image plane that maps memory at a GPU address of its own
+ * (va_alias_resources), from its creation to its destruction. */
 static inline void
 hk_device_va_alias_get(struct hk_device *dev, enum hk_alias_cause cause)
 {
@@ -706,6 +814,9 @@ bool hk_own_timestamps(struct hk_device *dev);
 static inline enum agx_bo_flags
 hk_query_pool_bo_flags(bool timestamp, bool stamped, bool own_timestamps)
 {
+   /* Query pools use CPU RMW atomics (p_atomic_cmpxchg / casalh in
+    * hk_ensure_occlusion_query), which fault on non-cacheable WC memory on
+    * AArch64; keep them write-back. */
    enum agx_bo_flags flags = AGX_BO_WRITEBACK;
    if ((timestamp || stamped) && !own_timestamps)
       flags |= AGX_BO_SHARED;
@@ -718,6 +829,20 @@ void hk_device_finish_meta(struct hk_device *dev);
 /* Force the geometry/tessellation heap to exist now rather than inside the
  * first draw that needs it.  Idempotent and safe to call from any thread. */
 VkResult hk_device_ensure_geometry_heap(struct hk_device *dev);
+
+struct hk_cmd_buffer;
+/* Whether all application graphics queues share a single backing queue. */
+bool hk_device_has_single_heap_queue(struct hk_device *dev);
+bool hk_cmd_ensure_geometry_heap(struct hk_cmd_buffer *cmd);
+/* Return the geometry heap ring slots a command buffer leases. Called when it
+ * is reset or freed, so no submission of it is pending. */
+void hk_cmd_release_heap_slots(struct hk_cmd_buffer *cmd);
+VkResult hk_upload_rodata(struct hk_device *dev);
+bool hk_device_grow_geometry_heap(struct hk_device *dev);
+void hk_submit_count_heap_slots(struct hk_device *dev,
+                                struct vk_command_buffer *const *cmds,
+                                uint32_t count);
+uint32_t hk_geometry_heap_max_size_B(uint64_t sysmem_B);
 
 VkResult hk_sampler_heap_add(struct hk_device *dev,
                              const struct hk_native_sampler_descriptor *desc,
@@ -747,19 +872,31 @@ hk_device_scratch_locked(struct hk_device *dev, mesa_shader_stage stage)
    }
 }
 
-static inline void
+static inline bool
 hk_device_alloc_scratch(struct hk_device *dev, mesa_shader_stage stage,
                         unsigned size)
 {
    simple_mtx_lock(&dev->scratch.lock);
-   agx_scratch_alloc(hk_device_scratch_locked(dev, stage), size, 0);
+   bool ok = agx_scratch_alloc(hk_device_scratch_locked(dev, stage), size, 0);
    simple_mtx_unlock(&dev->scratch.lock);
+   return ok;
 }
 
 /* frg-codegen v4: device-lifetime cache of single-attachment G17P BG/EOT
  * launch programs (hk_cmd_draw.c). */
 void hk_g17p_bg_eot_dev_cache_init(struct hk_device *dev);
 void hk_g17p_bg_eot_dev_cache_finish(struct hk_device *dev);
+
+static inline bool
+hk_device_lost_or_vm_error(struct hk_device *dev)
+{
+   if (unlikely(vk_device_is_lost_no_report(&dev->vk)))
+      return true;
+
+   return unlikely(dev->vm_status_mirror.word &&
+                   __atomic_load_n(dev->vm_status_mirror.word,
+                                   __ATOMIC_ACQUIRE) != 0);
+}
 
 /* Allocate size bytes of executable memory. Returns a reference to the chunk
  * BO holding it, with the allocation at *offset; release it with

@@ -262,12 +262,24 @@ main()
 
    if (id == 0) {
       REF(hk_bvh_header) header = REF(hk_bvh_header)(args.output_bvh);
-      REF(vk_ir_box_node) ir_root = REF(vk_ir_box_node)(
-         OFFSET(args.intermediate_bvh,
-                args.root_offset +
-                   (internal_count - 1) * SIZEOF(vk_ir_box_node)));
-
-      DEREF(header).bounds = DEREF(ir_root).base.aabb;
+      if (internal_count > 0) {
+         REF(vk_ir_box_node) ir_root = REF(vk_ir_box_node)(
+            OFFSET(args.intermediate_bvh,
+                   args.root_offset +
+                      (internal_count - 1) * SIZEOF(vk_ir_box_node)));
+         DEREF(header).bounds = DEREF(ir_root).base.aabb;
+      } else {
+         vk_aabb empty_aabb;
+         empty_aabb.min = vec3(0.0);
+         empty_aabb.max = vec3(0.0);
+         DEREF(header).bounds = empty_aabb;
+         REF(hk_bvh_box_node) root = REF(hk_bvh_box_node)(
+            OFFSET(args.output_bvh, SIZEOF(hk_bvh_header)));
+         DEREF(root).bounds[0] = empty_aabb;
+         DEREF(root).bounds[1] = empty_aabb;
+         DEREF(root).children[0] = HK_BVH_INVALID_NODE;
+         DEREF(root).children[1] = HK_BVH_INVALID_NODE;
+      }
       DEREF(header).compacted_size = args.as_size;
       DEREF(header).instance_count =
          args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? leaf_count : 0;

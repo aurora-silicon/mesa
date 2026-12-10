@@ -8,6 +8,7 @@
  */
 
 #include "aurora_d3d12.h"
+#include "agx_bridge_vma.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -408,7 +409,10 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
       .ppEnabledExtensionNames = exts,
    };
 
-   /* First attempt: direct runtime-device bridge sharing D3D12Core's WDDM VM. */
+   /* First attempt: direct runtime-device bridge sharing D3D12Core's WDDM VM.
+    * Claim bridge VMA partition 1 ([1/8, 1/4)) so AuroraD3D12 never collides
+    * with AuroraD3D11 ([0, 1/8)) in processes loading both (e.g. Taskmgr). */
+   agx_bridge_vma_set_partition(1u);
    hk_set_thread_rt_bridge(&dev->bridge);
    res = hk_pdev->vk.dispatch_table.CreateDevice(dev->vk_pdev, &dci, NULL,
                                                  &dev->vk_device);
