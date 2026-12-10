@@ -870,10 +870,8 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
    }
 
    util_dynarray_foreach(&queries, struct gen1_rq_state, state) {
-      if (state->flags_always_no_opaque) {
-         state->cand_fields &= ~GEN1_RQ_CAND_OPAQUE;
-      } else if (!state->all_hw_commits || !state->flags_all_const ||
-                 (state->flags_const_or & 0xc0)) {
+      if (!state->all_hw_commits || !state->flags_all_const ||
+          (state->flags_const_or & 0xc0)) {
          state->cand_fields |= GEN1_RQ_CAND_GEO | GEN1_RQ_CAND_NODE |
                                GEN1_RQ_CAND_OPAQUE;
       }

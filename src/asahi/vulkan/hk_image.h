@@ -151,7 +151,8 @@ hk_primary_image_ambiguous(const struct hk_image *image)
 {
    return image->vk.create_flags &
       (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
-       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_DISJOINT_BIT);
+       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_ALIAS_BIT |
+       VK_IMAGE_CREATE_DISJOINT_BIT);
 }
 
 /* The GPU VA range [*lo, *hi) covering every bound plane of the image. Empty

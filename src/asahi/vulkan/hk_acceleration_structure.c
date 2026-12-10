@@ -244,8 +244,14 @@ hk_gen1_as_free_slot(struct hk_device *dev, uint32_t index)
    struct hk_gen1_as_slot *slot =
       util_dynarray_element(&dev->gen1_ases, struct hk_gen1_as_slot, index);
    slot->as = NULL;
+   if (!dev->dev.is_d3dkmt) {
+      slot->next_free = dev->gen1_as_free_head;
+      dev->gen1_as_free_head = index;
+      return;
+   }
    slot->next_free = UINT32_MAX;
-   if (dev->gen1_as_free_tail != UINT32_MAX) {
+   if (dev->gen1_as_free_head != UINT32_MAX &&
+       dev->gen1_as_free_tail != UINT32_MAX) {
       struct hk_gen1_as_slot *tail = util_dynarray_element(
          &dev->gen1_ases, struct hk_gen1_as_slot, dev->gen1_as_free_tail);
       tail->next_free = index;
@@ -837,10 +843,11 @@ hk_gen1_register_as(VkDevice device, const VkAllocationCallbacks *alloc,
    }
    bool inserted = false;
    simple_mtx_lock(&dev->gen1_as_lock);
-   /* Quarantine destroyed AS IDs & trampoline slots (FIFO >= 4096) so in-flight
-    * or deferred-flush RT kicks never alias a freshly destroyed BLAS ID. */
+   /* On Windows D3DKMT, quarantine destroyed AS IDs & trampoline slots
+    * (FIFO >= 4096) so in-flight or deferred-flush RT kicks never alias a
+    * freshly destroyed BLAS ID. */
    const bool reuse = dev->gen1_as_free_head != UINT32_MAX &&
-                      dev->gen1_as_free_count >= 4096u;
+                      (!dev->dev.is_d3dkmt || dev->gen1_as_free_count >= 4096u);
    const uint32_t index = reuse ? dev->gen1_as_free_head :
       util_dynarray_num_elements(&dev->gen1_ases, struct hk_gen1_as_slot);
    const uint32_t id = hk_gen1_as_index_to_id(index);
@@ -854,10 +861,12 @@ hk_gen1_register_as(VkDevice device, const VkAllocationCallbacks *alloc,
       if (slot) {
          if (reuse) {
             dev->gen1_as_free_head = slot->next_free;
-            if (dev->gen1_as_free_head == UINT32_MAX)
-               dev->gen1_as_free_tail = UINT32_MAX;
-            dev->gen1_as_free_count--;
-            hk_gen1_as_window_release(dev, slot);
+            if (dev->dev.is_d3dkmt) {
+               if (dev->gen1_as_free_head == UINT32_MAX)
+                  dev->gen1_as_free_tail = UINT32_MAX;
+               dev->gen1_as_free_count--;
+               hk_gen1_as_window_release(dev, slot);
+            }
          }
          *slot = (struct hk_gen1_as_slot){.as = as, .window = UINT32_MAX};
          inserted = true;
@@ -914,10 +923,16 @@ hk_DestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStructureKHR h
          struct hk_gen1_as_slot *slot = util_dynarray_element(&dev->gen1_ases,
                      struct hk_gen1_as_slot, index);
          assert(slot->as == as);
-         struct agx_bo *empty_bo = hk_gen1_as_empty_bo(dev);
-         const uint64_t empty_va = (empty_bo && empty_bo->va) ? empty_bo->va->addr : 0;
-         hk_gen1_as_publish_address(dev, id, 0, empty_va);
-         hk_gen1_as_window_quiesce(dev, slot);
+         if (dev->dev.is_d3dkmt) {
+            struct agx_bo *empty_bo = hk_gen1_as_empty_bo(dev);
+            const uint64_t empty_va =
+               (empty_bo && empty_bo->va) ? empty_bo->va->addr : 0;
+            hk_gen1_as_publish_address(dev, id, 0, empty_va);
+            hk_gen1_as_window_quiesce(dev, slot);
+         } else {
+            hk_gen1_as_publish_address(dev, id, 0, 0);
+            hk_gen1_as_window_release(dev, slot);
+         }
          hk_gen1_as_free_slot(dev, index);
          _mesa_hash_table_remove(dev->gen1_as_ids, entry);
       }

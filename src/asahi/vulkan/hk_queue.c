@@ -1976,9 +1976,7 @@ hk_QueueWaitIdle(VkQueue _queue)
       do {
          err = hk_syncobj_timeline_wait(
             dev, &queue->drm.syncobj, &target, 1, INT64_MAX,
-            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
-               DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
-            NULL);
+            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
       } while (err == -EINTR || (err == -1 && errno == EINTR));
 
       if (err) {
