@@ -31,11 +31,13 @@ extern "C" {
 #define AGX3D_NUM_REGS (252)
 
 /* Register budget, in halves, of M5 compute kernels that use native ray
- * traversal. Value from 7c91dddf53f (the M5 userspace snapshot), measured on
- * M5 hardware with the full-resolution RT workload: 160 halves was faster
- * than 128 and 192. Not derived; the snapshot records no numbers.
+ * traversal. 7c91dddf53f (the M5 userspace snapshot) measured 160 halves
+ * faster than 128 and 192 with the full-resolution RT workload; the steps in
+ * between were not measured. 136 halves keeps 768 threads resident instead
+ * of 640. GTA V Enhanced's heaviest ray-query kernel fits it with 2% more
+ * instructions and 20 bytes of scratch, and the game runs faster on M5 Pro.
  */
-#define AGX_M5_RT_REGISTER_BUDGET 160u
+#define AGX_M5_RT_REGISTER_BUDGET 136u
 
 /* Register budget, in halves, of AGX3B (G17P) compute kernels that use native
  * ray traversal: 144 halves admits 704 resident threads/core (vs 512 at 192
