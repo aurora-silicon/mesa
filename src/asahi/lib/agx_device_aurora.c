@@ -265,11 +265,17 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
    if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_RESOURCES)
       f |= DRM_ASAHI_FEATURE_COMPUTE_RESOURCES;
    /* Per-render storage: the kernel programs each render stage from the
-    * program list carried in DRM_AURORA_SUB_RESOURCES. The first version of
-    * the list only: drm/aurora runs no mesh stage, which needs
-    * DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2. */
+    * program list carried in DRM_AURORA_SUB_RESOURCES. */
    if (info.feat_compat & DRM_AURORA_FEAT_RENDER_RESOURCES)
       f |= DRM_ASAHI_FEATURE_RENDER_RESOURCES;
+   /* Its second version, with mesh and object stages
+    * (DRM_AURORA_SUB_RENDER_PROGRAMS_V2), and the mesh rendering buffer of an
+    * API task stage: Borealis exposes VK_EXT_mesh_shader with the first and
+    * taskShader with the second, as on stock. */
+   if (info.feat_compat & DRM_AURORA_FEAT_RENDER_RESOURCES_V2)
+      f |= DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2;
+   if (info.feat_compat & DRM_AURORA_FEAT_TASK_MESH_STORAGE)
+      f |= DRM_ASAHI_FEATURE_TASK_MESH_STORAGE;
    /* Compressed multisample depth and stencil, which stock reports on M5 as
     * two bits under one admission rule (g17/mod.rs M5_MSAA_COMPRESSION_FEATURES). */
    if (info.feat_compat & DRM_AURORA_FEAT_MSAA_ZLS_COMPRESSION)
@@ -849,9 +855,12 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    const uint8_t *res_progs = NULL;
    uint32_t res_count = 0;
    /* DRM_ASAHI_SET_RENDER_RESOURCES does the same for the following render
-    * commands, whose packets carry it as DRM_AURORA_SUB_RESOURCES. */
+    * commands, whose packets carry it as DRM_AURORA_SUB_RESOURCES, and
+    * DRM_ASAHI_SET_RENDER_RESOURCES_V2 (rres_v2) as
+    * DRM_AURORA_SUB_RENDER_PROGRAMS_V2. */
    const uint8_t *rres_progs = NULL;
    uint32_t rres_count = 0;
+   bool rres_v2 = false;
 
    while (ptr + sizeof(struct drm_asahi_cmd_header) <= end) {
       struct drm_asahi_cmd_header hdr;
@@ -884,6 +893,39 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          }
          rres_progs = hdr.size ? ptr : NULL;
          rres_count = hdr.size / sizeof(struct drm_asahi_render_program);
+         rres_v2 = false;
+      } else if (hdr.cmd_type == DRM_ASAHI_SET_RENDER_RESOURCES_V2) {
+         if (hdr.size % sizeof(struct drm_asahi_render_program_v2) ||
+             (hdr.size && !(st->info.feat_compat &
+                            DRM_AURORA_FEAT_RENDER_RESOURCES_V2))) {
+            errno = EINVAL;
+            ret = -1;
+            break;
+         }
+         /* drm/aurora runs no ray query in a render stage: an entry with
+          * render-stage scratch or intersection tables is refused with
+          * EOPNOTSUPP, one with its reserved word set with EINVAL. */
+         const uint32_t n = hdr.size / sizeof(struct drm_asahi_render_program_v2);
+         bool scs = false, reserved = false;
+         for (uint32_t i = 0; i < n; i++) {
+            struct drm_asahi_render_program_v2 in;
+            memcpy(&in, ptr + (size_t)i * sizeof(in), sizeof(in));
+            scs |= (in.usage_flags & DRM_ASAHI_RENDER_PROGRAM_SCS) ||
+                   in.scs_layout || in.auxiliary_allocation ||
+                   in.intersection_pool || in.intersection_pool_bytes ||
+                   in.intersection_first || in.intersection_count ||
+                   in.intersection_default_program ||
+                   in.intersection_default_control;
+            reserved |= in.reserved != 0;
+         }
+         if (scs || reserved) {
+            errno = scs ? EOPNOTSUPP : EINVAL;
+            ret = -1;
+            break;
+         }
+         rres_progs = hdr.size ? ptr : NULL;
+         rres_count = n;
+         rres_v2 = true;
       } else if (hdr.cmd_type == DRM_ASAHI_CMD_RENDER) {
          struct drm_asahi_cmd_render r;
          memset(&r, 0, sizeof(r));
@@ -1046,10 +1088,13 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          struct drm_aurora_sub_hdr rres_sub;
          size_t rres_sz = 0;
          if (rres_count) {
-            rres_sz = sizeof(rres_sub) + (size_t)rres_count *
-                                            sizeof(struct drm_aurora_render_program);
+            rres_sz = sizeof(rres_sub) +
+                      (size_t)rres_count *
+                         (rres_v2 ? sizeof(struct drm_aurora_render_program_v2)
+                                  : sizeof(struct drm_aurora_render_program));
             memset(&rres_sub, 0, sizeof(rres_sub));
-            rres_sub.type = DRM_AURORA_SUB_RESOURCES;
+            rres_sub.type = rres_v2 ? DRM_AURORA_SUB_RENDER_PROGRAMS_V2
+                                    : DRM_AURORA_SUB_RESOURCES;
             rres_sub.count = rres_count;
             rres_sub.size_bytes = rres_sz;
             total_sz += rres_sz;
@@ -1075,7 +1120,28 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             agx_aurora_v2_ring_write(q, &ts_sub, sizeof(ts_sub));
          if (rres_sz) {
             agx_aurora_v2_ring_write(q, &rres_sub, sizeof(rres_sub));
-            for (uint32_t i = 0; i < rres_count; i++) {
+            for (uint32_t i = 0; rres_v2 && i < rres_count; i++) {
+               struct drm_asahi_render_program_v2 in;
+               memcpy(&in, rres_progs + (size_t)i * sizeof(in), sizeof(in));
+               const struct drm_aurora_render_program_v2 out = {
+                  .legacy = {
+                     .stage = in.legacy.stage,
+                     .primary_bytes = in.legacy.primary_bytes,
+                     .secondary_bytes = in.legacy.secondary_bytes,
+                     .linked_bytes = in.legacy.linked_bytes,
+                     .minimum_primary_bytes = in.legacy.minimum_primary_bytes,
+                     .auxiliary_count = in.legacy.auxiliary_count,
+                     .threadgroup_bytes = in.legacy.threadgroup_bytes,
+                     .imageblock_bytes = in.legacy.imageblock_bytes,
+                     .multisample_bytes = in.legacy.multisample_bytes,
+                     .flags = in.legacy.flags,
+                  },
+                  .threads = in.threads,
+                  .usage_flags = in.usage_flags,
+               };
+               agx_aurora_v2_ring_write(q, &out, sizeof(out));
+            }
+            for (uint32_t i = 0; !rres_v2 && i < rres_count; i++) {
                struct drm_asahi_render_program in;
                memcpy(&in, rres_progs + (size_t)i * sizeof(in), sizeof(in));
                const struct drm_aurora_render_program out = {

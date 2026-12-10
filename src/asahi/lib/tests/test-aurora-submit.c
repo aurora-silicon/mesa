@@ -874,6 +874,9 @@ struct ring_render {
    bool has_resources;
    struct drm_aurora_sub_hdr sub;
    struct drm_aurora_render_program progs[400];
+   /* A DRM_AURORA_SUB_RENDER_PROGRAMS_V2 list instead. */
+   bool has_v2;
+   struct drm_aurora_render_program_v2 progs_v2[64];
 };
 
 static uint32_t
@@ -898,6 +901,15 @@ ring_read_render(const uint8_t *ring, uint32_t off, struct ring_render *out)
          assert(sub.size_bytes == sizeof(sub) + sub.count * sizeof(out->progs[0]));
          memcpy(out->progs, ring + p + sizeof(sub),
                 sub.count * sizeof(out->progs[0]));
+      } else if (sub.type == DRM_AURORA_SUB_RENDER_PROGRAMS_V2) {
+         assert(!out->has_resources && !out->has_v2);
+         out->has_v2 = true;
+         out->sub = sub;
+         assert(sub.count <= 64);
+         assert(sub.size_bytes ==
+                sizeof(sub) + sub.count * sizeof(out->progs_v2[0]));
+         memcpy(out->progs_v2, ring + p + sizeof(sub),
+                sub.count * sizeof(out->progs_v2[0]));
       }
       p += sub.size_bytes;
    }
@@ -990,7 +1002,7 @@ test_render_resources(void)
 }
 
 /* 13. DRM_ASAHI_FEATURE_RENDER_RESOURCES follows the kernel's feat_compat bit,
- *     never its V2: drm/aurora runs no mesh stage. */
+ *     never its V2, which has a bit of its own (16). */
 static void
 test_render_resources_feature(void)
 {
@@ -1082,6 +1094,123 @@ test_vm_error_word(void)
    }
 }
 
+/* 16. Version-2 render programs (mesh, object and task stages): the features
+ *     follow the kernel's bits; SET_RENDER_RESOURCES_V2 reaches the following
+ *     render packets as DRM_AURORA_SUB_RENDER_PROGRAMS_V2 entries until a
+ *     version-1 list replaces it; without the bit it is refused, and an entry
+ *     with render-stage ray-query scratch or intersection tables is refused
+ *     with EOPNOTSUPP, before any packet is written. */
+static void
+test_render_resources_v2(void)
+{
+   for (unsigned bits = 0; bits < 4; bits++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      m.info.size = sizeof(m.info);
+      m.info.gpu_generation = 17;
+      m.info.gpu_variant = 'S';
+      m.info.hal_generation = 300;
+      m.info.feat_compat =
+         ((bits & 1) ? DRM_AURORA_FEAT_RENDER_RESOURCES_V2 : 0) |
+         ((bits & 2) ? DRM_AURORA_FEAT_TASK_MESH_STORAGE : 0);
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      assert(!!(params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2) ==
+             !!(bits & 1));
+      assert(!!(params.features & DRM_ASAHI_FEATURE_TASK_MESH_STORAGE) ==
+             !!(bits & 2));
+      teardown_device_and_queue(&dev);
+   }
+
+   struct drm_asahi_render_program_v2 progs[3] = {
+      {.legacy = test_render_program(1)},
+      {.legacy = {.stage = 0, .primary_bytes = 256, .threadgroup_bytes = 4096},
+       .threads = 64,
+       .usage_flags = DRM_ASAHI_RENDER_PROGRAM_MESH},
+      {.legacy = {.stage = 0, .primary_bytes = 128},
+       .threads = 32,
+       .usage_flags = DRM_ASAHI_RENDER_PROGRAM_OBJECT |
+                      DRM_ASAHI_RENDER_PROGRAM_TASK},
+   };
+   struct drm_asahi_render_program legacy[2] = {test_render_program(0),
+                                                test_render_program(1)};
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.feat_compat = DRM_AURORA_FEAT_RENDER_RESOURCES;
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_SET_RENDER_RESOURCES_V2, progs, sizeof(progs));
+   stream_render(&cs, 0);
+   assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
+   assert(dev.aurora_v2->queues[0].prod_bytes == 0 && m.kick_calls == 0);
+   teardown_device_and_queue(&dev);
+
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.feat_compat = DRM_AURORA_FEAT_RENDER_RESOURCES |
+                                     DRM_AURORA_FEAT_RENDER_RESOURCES_V2 |
+                                     DRM_AURORA_FEAT_TASK_MESH_STORAGE;
+   struct drm_asahi_render_program_v2 rq = progs[1];
+   rq.usage_flags |= DRM_ASAHI_RENDER_PROGRAM_SCS;
+   rq.scs_layout = 0x1234;
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_SET_RENDER_RESOURCES_V2, &rq, sizeof(rq));
+   stream_render(&cs, 0);
+   assert(submit_stream(&dev, &cs) == -1 && errno == EOPNOTSUPP);
+   assert(dev.aurora_v2->queues[0].prod_bytes == 0 && m.kick_calls == 0);
+   struct drm_asahi_render_program_v2 table = progs[2];
+   table.intersection_pool = 0x40000;
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_SET_RENDER_RESOURCES_V2, &table, sizeof(table));
+   stream_render(&cs, 0);
+   assert(submit_stream(&dev, &cs) == -1 && errno == EOPNOTSUPP);
+   assert(dev.aurora_v2->queues[0].prod_bytes == 0 && m.kick_calls == 0);
+
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_SET_RENDER_RESOURCES_V2, progs, sizeof(progs));
+   stream_render(&cs, 0);
+   stream_render(&cs, 1);
+   stream_push(&cs, DRM_ASAHI_SET_RENDER_RESOURCES, legacy, sizeof(legacy));
+   stream_render(&cs, 2);
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.executed_count == 3);
+
+   struct ring_render rr;
+   uint32_t off = 0;
+   for (unsigned r = 0; r < 2; r++) {
+      off = ring_read_render(ring_buf, off, &rr);
+      assert(rr.has_v2 && !rr.has_resources && rr.sub.count == 3);
+      for (unsigned i = 0; i < 3; i++) {
+         const struct drm_aurora_render_program_v2 *got = &rr.progs_v2[i];
+         const struct drm_asahi_render_program *want = &progs[i].legacy;
+         assert(got->legacy.stage == want->stage);
+         assert(got->legacy.primary_bytes == want->primary_bytes);
+         assert(got->legacy.secondary_bytes == want->secondary_bytes);
+         assert(got->legacy.linked_bytes == want->linked_bytes);
+         assert(got->legacy.minimum_primary_bytes == want->minimum_primary_bytes);
+         assert(got->legacy.auxiliary_count == want->auxiliary_count);
+         assert(got->legacy.threadgroup_bytes == want->threadgroup_bytes);
+         assert(got->legacy.imageblock_bytes == want->imageblock_bytes);
+         assert(got->legacy.multisample_bytes == want->multisample_bytes);
+         assert(got->legacy.flags == 0);
+         assert(got->threads == progs[i].threads);
+         assert(got->usage_flags == progs[i].usage_flags);
+      }
+   }
+   off = ring_read_render(ring_buf, off, &rr);
+   check_render_resources(&rr, 2);
+   assert(!rr.has_v2);
+   assert(off == dev.aurora_v2->queues[0].prod_bytes);
+   teardown_device_and_queue(&dev);
+}
+
 int
 main(void)
 {
@@ -1104,6 +1233,7 @@ main(void)
    test_render_resources_feature();
    test_msaa_zls_compression_feature();
    test_vm_error_word();
+   test_render_resources_v2();
    printf("ok\n");
    return 0;
 }
