@@ -2180,9 +2180,6 @@ static bool
 d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
                               struct agx_d3dkmt_winsys *ws)
 {
-   (void)dev;
-   (void)ws;
-   return false;
    uint64_t gen = __atomic_load_n(&dev->bo_table_gen, __ATOMIC_ACQUIRE);
    if (ws->bo_cache_valid && ws->bo_cache_gen == gen)
       return true;
@@ -3484,6 +3481,25 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                      else if (elided_self_wait)
                         hdr->cdm_barrier = base_cdm;
                   }
+                  if (hdr->cmd_type == DRM_ASAHI_CMD_RENDER &&
+                      hdr->size >= sizeof(struct drm_asahi_cmd_render_staged)) {
+                     struct drm_asahi_cmd_render_staged *staged =
+                        (struct drm_asahi_cmd_render_staged *)(hdr + 1);
+                     if (staged->render.legacy.legacy.flags & DRM_ASAHI_RENDER_STAGE_PREFIXES) {
+                        if (base_vdm > 0) {
+                           if (staged->stage_prefixes.ta_vdm_barrier != DRM_ASAHI_BARRIER_NONE)
+                              staged->stage_prefixes.ta_vdm_barrier += base_vdm;
+                           else if (elided_self_wait)
+                              staged->stage_prefixes.ta_vdm_barrier = base_vdm;
+                        }
+                        if (base_cdm > 0) {
+                           if (staged->stage_prefixes.ta_cdm_barrier != DRM_ASAHI_BARRIER_NONE)
+                              staged->stage_prefixes.ta_cdm_barrier += base_cdm;
+                           else if (elided_self_wait)
+                              staged->stage_prefixes.ta_cdm_barrier = base_cdm;
+                        }
+                     }
+                  }
                   if (hdr->cmd_type == DRM_ASAHI_CMD_RENDER)
                      add_vdm++;
                   else
@@ -3558,9 +3574,34 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    }
 
    /* Direct submit path: flush any prior deferred commands on this context first
-    * to preserve strict FIFO ordering. */
+    * to preserve strict FIFO ordering, and flush any foreign deferred contexts
+    * that signaled our input or output syncobjs before issuing WDDM waits. */
    if (d3dkmt_flush_ctx(dev, submit->queue_id) != 0)
       return -1;
+   if (__atomic_load_n(&ws->deferred_ctxs, __ATOMIC_ACQUIRE) != 0 &&
+       (n_in + n_out) > 0) {
+      for (unsigned attempt = 0; attempt < 8; ++attempt) {
+         agx_kmt_handle foreign_to_flush = 0;
+         simple_mtx_lock(&ws->lock);
+         struct agx_d3dkmt_ctx *c0 = ctx_get(ws, submit->queue_id);
+         agx_kmt_handle self_ctx = c0 ? c0->hContext : 0;
+         for (uint32_t i = 0; i < n_in + n_out; ++i) {
+            struct agx_d3dkmt_sync *s =
+               agx_d3dkmt_sync_table_get(&ws->syncs, syncs[i].handle);
+            if (s != NULL && s->last_signal_ctx != 0 &&
+                s->last_signal_ctx != self_ctx &&
+                agx_d3dkmt_hcontext_has_deferred_locked(ws, s->last_signal_ctx)) {
+               foreign_to_flush = s->last_signal_ctx;
+               break;
+            }
+         }
+         simple_mtx_unlock(&ws->lock);
+         if (foreign_to_flush == 0)
+            break;
+         if (agx_d3dkmt_flush_hcontext(ws, foreign_to_flush) != 0)
+            return -1;
+      }
+   }
 
    simple_mtx_lock(&ws->lock);
    struct agx_d3dkmt_ctx *ctx = ctx_get(ws, submit->queue_id);

@@ -43,6 +43,12 @@ struct vk_pipeline_cache;
 #define HK_SHADER_BINARY_CACHE_MAX 64
 #define HK_CMD_SYNCOBJ_POOL 64
 
+#ifdef _WIN32
+#define HK_SYNCOBJ_QUERY_NO_FLUSH (1u << 31)
+#else
+#define HK_SYNCOBJ_QUERY_NO_FLUSH 0u
+#endif
+
 typedef void (*hk_internal_builder_t)(struct nir_builder *b, const void *key);
 
 struct hk_internal_key {

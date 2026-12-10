@@ -2113,7 +2113,8 @@ hk_queue_query_done(struct hk_device *dev, struct hk_queue *queue,
    }
 
    uint64_t done = 0;
-   if (dev->vk.sync->query(dev->vk.sync, &queue->drm.syncobj, &done, 1, 0) != 0)
+   if (dev->vk.sync->query(dev->vk.sync, &queue->drm.syncobj, &done, 1,
+                           HK_SYNCOBJ_QUERY_NO_FLUSH) != 0)
       return false;
 
    hk_queue_note_signalled(queue, done);
@@ -4134,7 +4135,8 @@ hk_pack_obs_retire(struct hk_device *dev, struct hk_queue *queue)
    }
    if (need_query && queue->drm.syncobj) {
       uint64_t pt = 0;
-      if (dev->vk.sync->query(dev->vk.sync, &queue->drm.syncobj, &pt, 1, 0) == 0 &&
+      if (dev->vk.sync->query(dev->vk.sync, &queue->drm.syncobj, &pt, 1,
+                              HK_SYNCOBJ_QUERY_NO_FLUSH) == 0 &&
           pt > signalled) {
          hk_queue_note_signalled(queue, pt);
          signalled = p_atomic_read(&queue->drm.signalled_value);
@@ -4273,7 +4275,8 @@ hk_pack_ring_reap(struct hk_device *dev, struct hk_queue *queue)
    if (!queue->pack_ring.count)
       return;
    uint64_t reached = 0;
-   if (dev->vk.sync->query(dev->vk.sync, &queue->drm.syncobj, &reached, 1, 0))
+   if (dev->vk.sync->query(dev->vk.sync, &queue->drm.syncobj, &reached, 1,
+                           HK_SYNCOBJ_QUERY_NO_FLUSH))
       return;
    while (queue->pack_ring.count > 0 &&
           queue->pack_ring.slots[queue->pack_ring.tail].point <= reached) {

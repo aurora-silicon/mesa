@@ -201,10 +201,62 @@ d3dkmt_flush_deferred_for_handles(struct agx_d3dkmt_winsys *ws,
    if (__atomic_load_n(&ws->deferred_ctxs, __ATOMIC_ACQUIRE) == 0)
       return;
 
-   /* Flush every deferred context before a CPU wait or syncobj destroy: a
+   /* Flush every deferred context before a CPU wait or syncobj transfer: a
     * GPU queue waiting on a foreign deferred queue (e.g. copy -> compute ->
     * CPU wait) does not show up in the waited syncobj's last_signal_ctx. */
    (void)agx_d3dkmt_flush_queue(ws->dev, 0);
+}
+
+/* Flush Wave C deferred batches only when at least one handle in `handles`
+ * has an unsubmitted deferred signal (last_request > submitted), or — when
+ * `check_waits` is true (destroy/reset) — is referenced by a deferred
+ * context's wait/signal list. Avoids breaking Wave C coalescing on unrelated
+ * syncobj queries, resets, and destroys. */
+static void
+d3dkmt_flush_deferred_if_referenced(struct agx_d3dkmt_winsys *ws,
+                                    const uint32_t *handles, unsigned count,
+                                    bool check_waits)
+{
+   if (__atomic_load_n(&ws->deferred_ctxs, __ATOMIC_ACQUIRE) == 0 ||
+       count == 0)
+      return;
+
+   bool need_flush = false;
+   simple_mtx_lock(&ws->lock);
+   for (unsigned i = 0; i < count && !need_flush; ++i) {
+      struct agx_d3dkmt_sync *s =
+         agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
+      if (s == NULL)
+         continue;
+      if (s->last_request > s->submitted) {
+         need_flush = true;
+         break;
+      }
+      if (check_waits) {
+         for (uint32_t c = 0; c < ws->ctx_capacity && !need_flush; ++c) {
+            struct agx_d3dkmt_ctx *ctx = &ws->ctxs[c];
+            if (ctx->hContext == 0 ||
+                (ctx->defer_hw_cmds == 0 && !ctx->defer_flushing))
+               continue;
+            for (uint32_t j = 0; j < ctx->defer_sig_count; ++j) {
+               if (ctx->defer_sigs[j].kmt == s->kmt) {
+                  need_flush = true;
+                  break;
+               }
+            }
+            for (uint32_t j = 0; j < ctx->defer_wait_count && !need_flush; ++j) {
+               if (ctx->defer_waits[j] == s->kmt) {
+                  need_flush = true;
+                  break;
+               }
+            }
+         }
+      }
+   }
+   simple_mtx_unlock(&ws->lock);
+
+   if (need_flush)
+      (void)agx_d3dkmt_flush_queue(ws->dev, 0);
 }
 
 static int
@@ -213,7 +265,7 @@ d3dkmt_syncobj_destroy(struct util_sync_provider *p, uint32_t handle)
    struct agx_d3dkmt_winsys *ws = ws_of(p);
    agx_kmt_handle kmt = 0;
 
-   d3dkmt_flush_deferred_for_handles(ws, &handle, 1);
+   d3dkmt_flush_deferred_if_referenced(ws, &handle, 1, true);
 
    simple_mtx_lock(&ws->lock);
    struct agx_d3dkmt_sync *s = agx_d3dkmt_sync_table_get(&ws->syncs, handle);
@@ -754,7 +806,7 @@ d3dkmt_syncobj_reset(struct util_sync_provider *p, const uint32_t *handles,
 {
    struct agx_d3dkmt_winsys *ws = ws_of(p);
 
-   d3dkmt_flush_deferred_for_handles(ws, handles, handle_count);
+   d3dkmt_flush_deferred_if_referenced(ws, handles, handle_count, true);
 
    simple_mtx_lock(&ws->lock);
    if (ws->device_lost) {
@@ -979,9 +1031,12 @@ d3dkmt_syncobj_query(struct util_sync_provider *p, uint32_t *handles,
 
    /* Polling GPU completion (vkGetSemaphoreCounterValue / GetCompletedValue)
     * must flush any Wave C deferred batch that will signal these handles,
-    * otherwise a spinning poller deadlocks waiting for an unsubmitted batch. */
-   if (!(flags & DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED))
-      d3dkmt_flush_deferred_for_handles(ws, handles, handle_count);
+    * otherwise a spinning poller deadlocks waiting for an unsubmitted batch.
+    * Internal progress/reap polls pass AGX_D3DKMT_SYNCOBJ_QUERY_NO_FLUSH so
+    * reading already-retired queue progress never breaks Wave C coalescing. */
+   if (!(flags & (DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED |
+                  AGX_D3DKMT_SYNCOBJ_QUERY_NO_FLUSH)))
+      d3dkmt_flush_deferred_if_referenced(ws, handles, handle_count, false);
 
    simple_mtx_lock(&ws->lock);
    if (ws->device_lost) {

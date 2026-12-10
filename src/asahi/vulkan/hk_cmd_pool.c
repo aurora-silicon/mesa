@@ -971,7 +971,7 @@ hk_cmd_pending_reap_queue(struct hk_device *dev, struct hk_queue *queue,
    } else if (reached < query_point) {
       uint64_t queried = 0;
       if (dev->vk.sync->query(dev->vk.sync, &queue->drm.syncobj, &queried, 1,
-                              0) == 0) {
+                              HK_SYNCOBJ_QUERY_NO_FLUSH) == 0) {
          hk_queue_note_signalled(queue, queried);
          reached = MAX2(reached, queried);
          if (cached_queue == queue && cached_valid && cached_done) {

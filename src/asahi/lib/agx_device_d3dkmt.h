@@ -160,6 +160,11 @@ int agx_d3dkmt_bo_export_external(
  */
 struct util_sync_provider *util_sync_provider_d3dkmt(struct agx_device *dev);
 
+/* Windows-only query flag for internal progress/reap polls (hk_queue_query_done,
+ * pack-ring/cmd-pending reaping): read the already-retired GPU monitored fence
+ * without forcing a Wave C deferred-submit flush on every submission. */
+#define AGX_D3DKMT_SYNCOBJ_QUERY_NO_FLUSH (1u << 31)
+
 /* Query the per-context monitored fence for the most recent submit on
  * `queue_id`. Returns true if GPU work is still in flight (CPU VA < value)
  * so callers (e.g. DXGI Present on a separate context) can queue an async

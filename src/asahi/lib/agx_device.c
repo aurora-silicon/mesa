@@ -1005,6 +1005,7 @@ agx_bo_make_shared(struct agx_device *dev, struct agx_bo *bo)
    }
 
    bo->flags |= AGX_BO_SHARED;
+   __atomic_add_fetch(&dev->bo_table_gen, 1u, __ATOMIC_RELEASE);
    success = true;
    goto out;
 
@@ -1164,8 +1165,9 @@ agx_bo_make_shared(struct agx_device *dev, struct agx_bo *bo)
  */
 struct agx_bo *
 agx_bo_import_host_ptr(struct agx_device *dev, void *ptr, size_t size,
-                       enum agx_host_ptr_access access)
+                       unsigned align, enum agx_host_ptr_access access)
 {
+   (void)align;
 #ifdef _WIN32
    if (agx_device_is_g18(dev) && agx_has_userptr(dev))
       return agx_g18_bo_import_host_ptr(dev, ptr, size, access);

@@ -283,7 +283,8 @@ hk_compute_kick_thread(void *data)
             continue;
 
          uint64_t value = 0;
-         if (sync->query(sync, &queue->drm.syncobj, &value, 1, 0)) {
+         if (sync->query(sync, &queue->drm.syncobj, &value, 1,
+                         HK_SYNCOBJ_QUERY_NO_FLUSH)) {
             queue->kick.pending = 0;
             queue->kick.due_ns = 0;
             queue->kick.packed_atomics_point = 0;
