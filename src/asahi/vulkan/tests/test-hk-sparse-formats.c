@@ -9,6 +9,7 @@
 #include "hk_image.h"
 #include "hk_physical_device.h"
 #include "hk_sparse.h"
+#include "asahi/lib/agx_chip_caps.h"
 
 static void
 check_queries(struct hk_physical_device *pdev)
@@ -98,6 +99,55 @@ check_queries(struct hk_physical_device *pdev)
       }
    }
 
+   /* VK_KHR_maintenance9 image2DViewOf3DSparse relaxes VUID 09403 for 3D
+    * images with 2D_ARRAY_COMPATIBLE or 2D_VIEW_COMPATIBLE_EXT + sparse
+    * flags only when the property is advertised. */
+   const VkImageCreateFlags compat_flags[] = {
+      VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT,
+      VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT,
+      VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+         VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT,
+   };
+   const VkImageCreateFlags sparse_flags[] = {
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT,
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+         VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT,
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+         VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+         VK_IMAGE_CREATE_SPARSE_ALIASED_BIT,
+   };
+   const bool saved_2d_of_3d_sparse = pdev->vk.properties.image2DViewOf3DSparse;
+   for (unsigned enabled = 0; enabled < 2; ++enabled) {
+      pdev->vk.properties.image2DViewOf3DSparse = enabled != 0;
+      for (unsigned c = 0; c < ARRAY_SIZE(compat_flags); ++c) {
+         for (unsigned sf = 0; sf < ARRAY_SIZE(sparse_flags); ++sf) {
+            VkPhysicalDeviceImageFormatInfo2 cinfo = {
+               .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+               .format = VK_FORMAT_R8G8B8A8_UNORM,
+               .type = VK_IMAGE_TYPE_3D,
+               .tiling = VK_IMAGE_TILING_OPTIMAL,
+               .usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                        VK_IMAGE_USAGE_STORAGE_BIT |
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+               .flags = compat_flags[c] | sparse_flags[sf],
+            };
+            VkImageFormatProperties2 cprops = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+            };
+            VkResult cres = hk_GetPhysicalDeviceImageFormatProperties2(
+               handle, &cinfo, &cprops);
+            assert(cres == (enabled ? VK_SUCCESS
+                                    : VK_ERROR_FORMAT_NOT_SUPPORTED));
+
+            /* Non-3D images must still reject 2D-of-3D compat + sparse flags. */
+            cinfo.type = VK_IMAGE_TYPE_2D;
+            assert(hk_GetPhysicalDeviceImageFormatProperties2(
+                      handle, &cinfo, &cprops) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+         }
+      }
+   }
+   pdev->vk.properties.image2DViewOf3DSparse = saved_2d_of_3d_sparse;
+
    /* Withdrawing an optional feature must close both query paths, while
     * ordinary images and opaque sparse binding remain available. */
    pdev->vk.supported_features.sparseResidencyImage3D = false;
@@ -135,7 +185,7 @@ check_queries(struct hk_physical_device *pdev)
 }
 
 static void
-check_tiles_and_tails(void)
+check_tiles_and_tails(enum agx_chip chip)
 {
    struct hk_device *dev = calloc(1, sizeof(*dev));
    assert(dev);
@@ -182,15 +232,14 @@ check_tiles_and_tails(void)
              * compressed coordinates used to get divided by the block twice. */
             for (unsigned z = 0; z < u_minify(5, l); ++z) {
                uint64_t actual = hk_sparse_image_tile_offset_B(
-                  AGX_CHIP_G17P, layout, l, tile.width_el, tile.height_el, z);
+                  chip, layout, l, tile.width_el, tile.height_el, z);
                uint64_t expected = z * layout->layer_stride_B +
                                    layout->level_offsets_B[l] +
                                    (w + 1) * AIL_PAGESIZE;
                assert(actual == expected);
-               if (f < 5)
-                  assert(hk_sparse_image_tile_offset_B(
-                            AGX_CHIP_G13G, layout, l, tile.width_el,
-                            tile.height_el, z) == expected);
+               assert(hk_sparse_image_tile_offset_B(
+                         AGX_CHIP_G13G, layout, l, tile.width_el,
+                         tile.height_el, z) == expected);
             }
          }
          VkImageSparseMemoryRequirementsInfo2 info = {
@@ -238,18 +287,28 @@ check_tiles_and_tails(void)
 int
 main(void)
 {
-   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
-   assert(pdev);
-   pdev->vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
-   pdev->dev.chip = AGX_CHIP_G17P;
-   pdev->vk.supported_features.sparseBinding = true;
-   pdev->vk.supported_features.sparseResidencyImage2D = true;
-   pdev->vk.supported_features.sparseResidencyImage3D = true;
-   pdev->vk.properties.maxImageDimension3D = 2048;
-   pdev->vk.properties.framebufferColorSampleCounts = 1 | 2 | 4;
-   check_queries(pdev);
-   check_tiles_and_tails();
-   free(pdev);
-   puts("G17P sparse query, block addressing and mip-tail checks passed");
+   static const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17S,
+                                         AGX_CHIP_G17D};
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
+      struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+      assert(pdev);
+      pdev->vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+      pdev->dev.chip = chips[i];
+      pdev->vk.supported_features.sparseBinding = true;
+      pdev->vk.supported_features.sparseResidencyImage2D = true;
+      pdev->vk.supported_features.sparseResidencyImage3D =
+         agx_chip_has_cap(chips[i], AGX_CAP_SPARSE_RESIDENCY_3D);
+      assert(pdev->vk.supported_features.sparseResidencyImage3D);
+      pdev->vk.properties.image2DViewOf3DSparse =
+         pdev->vk.supported_features.sparseBinding &&
+         pdev->vk.supported_features.sparseResidencyImage3D;
+      assert(pdev->vk.properties.image2DViewOf3DSparse);
+      pdev->vk.properties.maxImageDimension3D = 2048;
+      pdev->vk.properties.framebufferColorSampleCounts = 1 | 2 | 4;
+      check_queries(pdev);
+      check_tiles_and_tails(chips[i]);
+      free(pdev);
+   }
+   puts("G17P and M5 sparse query, block addressing and mip-tail checks passed");
    return 0;
 }

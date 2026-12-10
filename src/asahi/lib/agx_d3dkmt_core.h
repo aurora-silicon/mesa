@@ -395,6 +395,8 @@ struct agx_d3dkmt_sync {
    uint64_t timeline_offset; /* raw offset when recycling a pooled monitored fence */
    agx_kmt_handle last_signal_ctx; /* WDDM context that queued last_signal_val */
    uint64_t last_signal_val;       /* raw value queued by last_signal_ctx */
+   uint64_t foreign_signal_val;    /* highest raw value queued by a different ctx */
+   uint32_t waiter_count;          /* active CPU waiters (under ws->lock) */
    /* CONTRACT.md SS6.3: guaranteed non-NULL by the miniport. Kept optional
     * here so the degradation is explicit rather than a crash if it ever
     * isn't. */
@@ -699,16 +701,44 @@ _Static_assert(sizeof(struct agx_d3dkmt_allocation_info) == 32,
  * ------------------------------------------------------------------------- */
 #define AGX_D3DKMT_ESC_VM_STATUS            3u
 #define AGX_D3DKMT_G17_FEATURE_VM_STATUS    (UINT64_C(1) << 1)
+#define AGX_D3DKMT_G17_FEATURE_EXACT_PRIOR_BARRIERS (UINT64_C(1) << 12)
+#define AGX_D3DKMT_G17_FEATURE_FEW_PRIMITIVES (UINT64_C(1) << 13)
+#define AGX_D3DKMT_G17_FEATURE_FRAGMENT_BARRIERS (UINT64_C(1) << 14)
+#define AGX_D3DKMT_G17_FEATURE_RENDER_RAY_QUERY (UINT64_C(1) << 15)
+#define AGX_D3DKMT_G17_FEATURE_BOUNDED_AS_BUILD (UINT64_C(1) << 16)
 #define AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES (UINT64_C(1) << 17)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_MATRIX (UINT64_C(1) << 20)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES (UINT64_C(1) << 28)
+#define AGX_D3DKMT_G17_FEATURE_COMPUTE_NO_QUERY_ACCESS (UINT64_C(1) << 30)
+#define AGX_D3DKMT_G17_FEATURE_RENDER_STAGE_PREFIXES_V2 (UINT64_C(1) << 33)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION (UINT64_C(1) << 34)
+#define AGX_D3DKMT_G17_FEATURE_RENDER_MESH_OUTPUT (UINT64_C(1) << 38)
+#define AGX_D3DKMT_G17_FEATURE_VDM_USC_INVALIDATE (UINT64_C(1) << 40)
+#define AGX_D3DKMT_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS (UINT64_C(1) << 44)
+#define AGX_D3DKMT_G17_FEATURE_ORDERED_PARTIAL_RENDERS (UINT64_C(1) << 45)
+#define AGX_D3DKMT_G17_FEATURE_TILE_BUFFER_48K (UINT64_C(1) << 46)
+#define AGX_D3DKMT_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH (UINT64_C(1) << 47)
+#define AGX_D3DKMT_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED (UINT64_C(1) << 63)
 #define AGX_D3DKMT_G17_SUPPORTED_FEATURES                                      \
    (AGX_D3DKMT_G17_FEATURE_VM_STATUS |                                         \
+    AGX_D3DKMT_G17_FEATURE_EXACT_PRIOR_BARRIERS |                              \
+    AGX_D3DKMT_G17_FEATURE_FEW_PRIMITIVES |                                    \
+    AGX_D3DKMT_G17_FEATURE_FRAGMENT_BARRIERS |                                 \
+    AGX_D3DKMT_G17_FEATURE_RENDER_RAY_QUERY |                                  \
+    AGX_D3DKMT_G17_FEATURE_BOUNDED_AS_BUILD |                                  \
     AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES |                                  \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_MATRIX |                                    \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES |                                 \
-    AGX_D3DKMT_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION)
+    AGX_D3DKMT_G17_FEATURE_COMPUTE_NO_QUERY_ACCESS |                           \
+    AGX_D3DKMT_G17_FEATURE_RENDER_STAGE_PREFIXES_V2 |                          \
+    AGX_D3DKMT_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION |                        \
+    AGX_D3DKMT_G17_FEATURE_RENDER_MESH_OUTPUT |                                \
+    AGX_D3DKMT_G17_FEATURE_VDM_USC_INVALIDATE |                                \
+    AGX_D3DKMT_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS |                         \
+    AGX_D3DKMT_G17_FEATURE_ORDERED_PARTIAL_RENDERS |                           \
+    AGX_D3DKMT_G17_FEATURE_TILE_BUFFER_48K |                                   \
+    AGX_D3DKMT_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH |                           \
+    AGX_D3DKMT_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED)
 /* DRM_ASAHI_PARAM_GROUP_VM_STATUS (agx_device_d3dkmt.c static_asserts it). */
 #define AGX_D3DKMT_PARAM_GROUP_VM_STATUS    1u
 

@@ -7,17 +7,20 @@
  * buffer out of submit packing (timestamps, renders, events, indirect
  * dispatches). The GPU result is compared word for word, guards included,
  * with a CPU model of the same operations. Run it once with
- * HK_PACK_CDM_SUBMIT=0 and once with =1 (HK_PACK_CDM_TRACE=1 prints what was
- * packed) to cover both paths. Plain dispatches run a program without loops,
+ * HK_PACK_CDM_SUBMIT=0 and once with =1 (ASAHI_MESA_DEBUG=hktrace prints what
+ * was packed) to cover both paths. Plain dispatches run a program without loops,
  * heavy ones a looping program, which a packet holds at most one of.
  *
- * The driver's packing trace (HK_PACK_CDM_TRACE, turned on here) passes
+ * The driver's packing trace (ASAHI_MESA_DEBUG=hktrace, added here) passes
  * through to stderr as it is written, and each case reports how many command
  * buffers it says were packed. With HK_PACK_CDM_SUBMIT=1 a case that must
  * pack fails if nothing was packed, and with HK_PACK_CDM_SUBMIT=0 any case
  * fails if something was.
  *
  * usage: aurora-packtest ITERATIONS [CASE...]
+ *
+ * submit_to_fence_us times the iterations after the first two, which warm up;
+ * a run of two or fewer iterations reports it untimed.
  */
 #include <errno.h>
 #include <inttypes.h>
@@ -33,6 +36,8 @@
 #include <vulkan/vulkan.h>
 
 #include "aurora_packtest_shaders.h"
+
+#define WARMUP_ITERATIONS 2u
 
 #define LANES 1024u
 #define GUARD 64u
@@ -765,7 +770,7 @@ run_case(const char *name, unsigned iterations)
       }
       CHECK(vkWaitForFences(g.dev, 1, &fence, VK_TRUE, 10000000000ull));
       const uint64_t dt = now_ns() - t0;
-      if (it >= 2) {
+      if (it >= WARMUP_ITERATIONS) {
          best = dt < best ? dt : best;
          sum += dt;
          timed++;
@@ -781,9 +786,11 @@ run_case(const char *name, unsigned iterations)
          }
       }
    }
-   printf("%s %s cbs=%u iterations=%u submit_to_fence_us best=%.1f mean=%.1f\n",
-          bad ? "FAIL" : "PASS", name, T.ncb, iterations, best / 1e3,
-          timed ? sum / 1e3 / timed : 0.0);
+   printf("%s %s cbs=%u iterations=%u ", bad ? "FAIL" : "PASS", name, T.ncb, iterations);
+   if (timed)
+      printf("submit_to_fence_us best=%.1f mean=%.1f\n", best / 1e3, sum / 1e3 / timed);
+   else
+      printf("submit_to_fence_us untimed (iterations <= %u)\n", WARMUP_ITERATIONS);
    vkDestroyFence(g.dev, fence, NULL);
    if (sem)
       vkDestroySemaphore(g.dev, sem, NULL);
@@ -914,7 +921,12 @@ trace_end(void)
 static void
 trace_begin(void)
 {
-   setenv("HK_PACK_CDM_TRACE", "1", 1);
+   /* Keep any flags the caller set. */
+   const char *flags = getenv("ASAHI_MESA_DEBUG");
+   char with_trace[256];
+   snprintf(with_trace, sizeof(with_trace), "%s%shktrace", flags ? flags : "",
+            flags && *flags ? "," : "");
+   setenv("ASAHI_MESA_DEBUG", with_trace, 1);
    int fds[2];
    if (pipe(fds) < 0)
       return;
@@ -993,8 +1005,9 @@ check_case(const char *name, unsigned iterations)
    const unsigned packed = trace_sync() - before;
    const bool must = must_pack(name);
    rendered |= has_render(&T) && !needs_feature(&T);
-   const char *mode = getenv("HK_PACK_CDM_SUBMIT");
-   const bool on = mode && mode[0] == '1', off = mode && mode[0] == '0';
+   const char *dbg = getenv("ASAHI_MESA_DEBUG");
+   const bool off = dbg && strstr(dbg, "nomerge") != NULL;
+   const bool on = !off;
    if (!tr.on) {
       /* Nothing to count: a must-pack check cannot pass. */
       const bool fail = on && must;

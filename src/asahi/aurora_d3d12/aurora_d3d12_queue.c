@@ -115,33 +115,44 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
 
    struct aurora_d3d12_device *dev = q->dev;
    VkCommandBufferSubmitInfo cbs[64];
-   UINT n = 0;
-
-   for (UINT i = 0; i < Count && n < 64; i++) {
-      struct aurora_d3d12_cmdlist *cmd =
-         (struct aurora_d3d12_cmdlist *)pCmdLists[i].pDrvPrivate;
-      if (cmd && cmd->vk_cmd && cmd->has_commands) {
-         memset(&cbs[n], 0, sizeof(cbs[n]));
-         cbs[n].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-         cbs[n].commandBuffer = cmd->vk_cmd;
-         n++;
-      }
-   }
-   if (n == 0)
-      return;
+   bool submitted_any = false;
+   VkResult vr = VK_SUCCESS;
 
    AcquireSRWLockExclusive(&dev->queue_lock);
 
-   VkSubmitInfo2 si = {
-      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-      .commandBufferInfoCount = n,
-      .pCommandBufferInfos = cbs,
-   };
-   VkResult vr = dev->vkt->QueueSubmit2(dev->vk_queue, 1, &si, VK_NULL_HANDLE);
-   if (vr != VK_SUCCESS) {
-      aurora_d3d12_log("ExecuteCommandLists QueueSubmit2 failed vr=%d count=%u",
-                       (int)vr, n);
-   } else {
+   UINT idx = 0;
+   while (idx < Count) {
+      UINT n = 0;
+      while (idx < Count && n < 64) {
+         struct aurora_d3d12_cmdlist *cmd =
+            (struct aurora_d3d12_cmdlist *)pCmdLists[idx++].pDrvPrivate;
+         if (cmd && cmd->vk_cmd && cmd->has_commands) {
+            memset(&cbs[n], 0, sizeof(cbs[n]));
+            cbs[n].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+            cbs[n].commandBuffer = cmd->vk_cmd;
+            n++;
+         }
+      }
+      if (n == 0)
+         continue;
+      VkSubmitInfo2 si = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+         .commandBufferInfoCount = n,
+         .pCommandBufferInfos = cbs,
+      };
+      vr = dev->vkt->QueueSubmit2(dev->vk_queue, 1, &si, VK_NULL_HANDLE);
+      if (vr != VK_SUCCESS) {
+         aurora_d3d12_log("ExecuteCommandLists QueueSubmit2 failed vr=%d count=%u",
+                          (int)vr, n);
+         break;
+      }
+      submitted_any = true;
+   }
+   if (!submitted_any) {
+      ReleaseSRWLockExclusive(&dev->queue_lock);
+      return;
+   }
+   if (vr == VK_SUCCESS) {
       struct hk_device *hk_dev = hk_device_from_handle(dev->vk_device);
       struct hk_queue *hk_q = container_of(vk_queue_from_handle(dev->vk_queue),
                                            struct hk_queue, vk);

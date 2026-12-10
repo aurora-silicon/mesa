@@ -22,7 +22,7 @@ hk_ioto_arena_finish(struct hk_cmd_buffer *cmd)
 {
    struct hk_ioto_arena *arena = &cmd->ioto;
 
-   hk_device_free_span(hk_cmd_buffer_device(cmd), arena->span);
+   hk_cmd_pool_free_ioto_span(hk_cmd_buffer_pool(cmd), arena->span);
    memset(arena, 0, sizeof(*arena));
 }
 
@@ -34,14 +34,17 @@ hk_ioto_arena_finish(struct hk_cmd_buffer *cmd)
 /* With cached command memory, programs are cleaned per chunk rather than per
  * program: everything below the cursor, which also covers reservations that
  * were never published. */
-void
+bool
 hk_ioto_arena_clean(struct hk_cmd_buffer *cmd)
 {
    struct hk_ioto_arena *arena = &cmd->ioto;
 
    if (arena->map && arena->cursor &&
-       hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev))
+       hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev)) {
       util_flush_range_no_fence(arena->map, arena->cursor);
+      return true;
+   }
+   return false;
 }
 
 static bool
@@ -56,9 +59,8 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
    if (!arena->map && size <= HK_CMD_SPAN_SIZE &&
        hk_g17p_cached_cmd_memory(&dev->dev)) {
       struct agx_ptr ptr;
-      if (hk_cmd_pool_alloc_span(hk_cmd_buffer_pool(cmd), HK_CMD_SLAB_IOTO,
-                                 HK_CMD_SPAN_SIZE, HK_CMD_SPAN_SIZE, &ptr,
-                                 &arena->span) != VK_SUCCESS)
+      if (hk_cmd_pool_alloc_ioto_span(hk_cmd_buffer_pool(cmd), &ptr,
+                                      &arena->span) != VK_SUCCESS)
          return false;
 
       arena->map = ptr.cpu;
@@ -69,47 +71,17 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
       return true;
    }
 
-   const size_t min_chunk =
+   const size_t chunk =
       hk_ioto_arena_chunk_size(size, AGX_IOTO_PROGRAM_ALIGNMENT);
-   if (min_chunk == 0)
+   if (chunk == 0)
       return false;
 
-   /* Grow geometrically (128 KiB -> 256 KiB -> ... -> 4 MiB) for large
-    * recordings: small command buffers keep a single 128 KiB chunk, while
-    * multi-million-draw indirect frames avoid 50% guard-page USC-window
-    * overhead (64 KiB guard per 128 KiB BO on Windows) and ~30x BO churn. */
-   size_t chunk = min_chunk;
-   if (arena->capacity >= HK_IOTO_ARENA_CHUNK_SIZE) {
-      size_t grown = (size_t)arena->capacity * 2u;
-      if (grown > HK_IOTO_ARENA_MAX_CHUNK_SIZE)
-         grown = HK_IOTO_ARENA_MAX_CHUNK_SIZE;
-      if (grown > chunk)
-         chunk = grown;
-   }
-
-   if (arena->chunk_bytes >= (32u * 1024u * 1024u))
-      hk_cmd_one_time_reclaim_budget(dev);
-
-   const enum agx_bo_flags bo_flags =
-      AGX_BO_EXEC | AGX_BO_LOW_VA |
-      (hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK : 0);
    struct agx_bo *bo =
-      agx_bo_create(&dev->dev, chunk, AGX_IOTO_PROGRAM_ALIGNMENT, bo_flags,
+      agx_bo_create(&dev->dev, chunk, AGX_IOTO_PROGRAM_ALIGNMENT,
+                    AGX_BO_EXEC | AGX_BO_LOW_VA |
+                       (hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK
+                                                             : 0),
                     "G17P Ioto program arena");
-   if (!bo) {
-      hk_cmd_pending_reap(dev);
-      bo = agx_bo_create(&dev->dev, chunk, AGX_IOTO_PROGRAM_ALIGNMENT, bo_flags,
-                         "G17P Ioto program arena");
-      while (!bo && hk_cmd_one_time_reclaim(dev, true)) {
-         bo = agx_bo_create(&dev->dev, chunk, AGX_IOTO_PROGRAM_ALIGNMENT,
-                            bo_flags, "G17P Ioto program arena");
-      }
-      if (!bo && chunk > min_chunk) {
-         chunk = min_chunk;
-         bo = agx_bo_create(&dev->dev, chunk, AGX_IOTO_PROGRAM_ALIGNMENT,
-                            bo_flags, "G17P Ioto program arena");
-      }
-   }
    if (!bo)
       return false;
 

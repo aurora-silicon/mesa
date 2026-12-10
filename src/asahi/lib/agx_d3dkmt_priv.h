@@ -24,9 +24,9 @@
  * depth-16 GPU pipeline while the CPU encodes subsequent passes, keeping two
  * back-to-back chunks (8 + 8 = 16) within hardware pipeline depth without
  * stalling in PendingQueue. */
-#define AGX_D3DKMT_DEFER_MAX_CMDS 16u
-#define AGX_D3DKMT_DEFER_KICK_CMDS 12u
-#define AGX_D3DKMT_DEFER_MAX_BYTES (32768u - 64u)
+#define AGX_D3DKMT_DEFER_MAX_CMDS 64u
+#define AGX_D3DKMT_DEFER_KICK_CMDS 16u
+#define AGX_D3DKMT_DEFER_MAX_BYTES (65536u - 64u)
 #define AGX_D3DKMT_DEFER_MAX_OUT_SYNCS 48u
 #define AGX_D3DKMT_DEFER_MAX_WAITS 8u
 
@@ -172,6 +172,7 @@ struct agx_d3dkmt_winsys {
    } *wb_track;
    uint32_t wb_track_cap;
    uint32_t active_submits;
+   uint32_t deferred_ctxs; /* atomic count of ctxs with deferred work/flushing */
    bool device_lost;
 
    /* Lazily created SynchronizationOnly context used to implement DRM
@@ -205,6 +206,28 @@ struct agx_d3dkmt_winsys {
    uint32_t v6_submits;      /* submits seen (bounds the per-submit lines) */
    uint32_t v6_kinds_logged; /* AGX_D3DKMT_V6_* first-of-kind bits already logged */
    uint32_t primary_bo_count; /* live AGX_BO_PRIMARY BOs; 0 skips v6 read-set scan */
+
+   /* Cached live BO interval snapshots protected by dev->bo_map_lock, keyed
+    * by dev->bo_table_gen so steady-state submits avoid scanning 0..max_handle. */
+   bool bo_cache_valid;
+   uint64_t bo_cache_gen;
+   struct agxw_submit_read_range *cached_primaries;
+   uint32_t cached_primary_count;
+   uint32_t cached_primary_cap;
+   struct agx_d3dkmt_cached_wb {
+      uint64_t gpu_va;
+      uint64_t length;
+      uint32_t handle;
+      bool private_wb;
+   } *cached_mappable_wb;
+   uint32_t cached_mappable_wb_count;
+   uint32_t cached_mappable_wb_cap;
+   struct agxw_submit_read_range *cached_mappable_wc;
+   uint32_t cached_mappable_wc_count;
+   uint32_t cached_mappable_wc_cap;
+   struct agxw_submit_read_range *cached_writable_cpu;
+   uint32_t cached_writable_cpu_count;
+   uint32_t cached_writable_cpu_cap;
 };
 
 /* First-of-kind refusal lines of the version-6 path. */

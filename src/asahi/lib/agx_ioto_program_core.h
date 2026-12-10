@@ -30,11 +30,8 @@ extern "C" {
 #define AGX_IOTO_G17P_DEFAULT_PROFILE_SUFFIX_SIZE  10u
 #define AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE     90u
 #define AGX_IOTO_G17P_FRAGMENT_NO_RESOURCE_PROGRAM_SIZE 86u
-/* Two root LDIMMs, two high-uniform carrier COPYs, state/profile, and the
- * external request prelude plus long branch currently occupy 124 bytes. */
 #define AGX_IOTO_G17G_VERTEX_NO_RESOURCE_PROGRAM_SIZE 84u
 #define AGX_IOTO_G17G_FRAGMENT_NO_RESOURCE_PROGRAM_SIZE 90u
-#define AGX_IOTO_G17P_EXTERNAL_LAUNCHER_MAX_SIZE   128u
 #define AGX_IOTO_G17P_RT0_CLEAR_PROGRAM_SIZE       140u
 #define AGX_IOTO_G17P_WBOIT_MRT_CLEAR_PROGRAM_SIZE 158u
 #define AGX_IOTO_G17P_RGBA8_MRT_CLEAR_PROGRAM_SIZE 170u
@@ -242,28 +239,17 @@ bool agx_ioto_g17s_minimal_compute_program_compose_resources(
    const struct agx_ioto_g17s_minimal_compute_resources *resources,
    void *output, size_t capacity, size_t *written);
 
-/* Split form of the same G17P graphics resource program. The launcher owns
- * the draw-varying root prefix and shader-state records, then enters one
- * immutable external constant-calculation suffix. The suffix owns the
- * linked-shader setup body and the exact stage terminal protocol. Neither
- * function publishes partial output on failure. */
-bool agx_ioto_g17p_external_setup_suffix_compose(
-   const void *body, size_t body_size, bool fragment, bool coverage,
-   unsigned colour_classes, void *output, size_t capacity, size_t *written);
-
-bool agx_ioto_g17p_external_setup_launcher_compose_trusted(
-   uint64_t program_va, const void *root_prefix, size_t root_prefix_size,
-   const struct agx_ioto_state_tail_output *packed_tail, uint64_t setup_va,
-   void *output, size_t capacity, size_t *written);
-
 bool agx_ioto_program_copy_suffix_offset(enum agx_chip chip, const void *body,
                                         size_t body_size, size_t *offset);
 /* M5 state must precede copies from every loader allocation round. */
 bool agx_ioto_program_first_copy_offset(enum agx_chip chip, const void *body,
                                        size_t body_size, size_t *offset);
 
+/* usc_clusters: the cluster count the USC window's lead was built for
+ * (agx3_m5_container_group_offset()), the kernel's num_clusters_total. */
 bool agx_ioto_m5_resource_program_compose_classes(
-   enum agx_chip chip, uint64_t program_va, const void *body, size_t body_size,
+   enum agx_chip chip, unsigned usc_clusters, uint64_t program_va,
+   const void *body, size_t body_size,
    const struct agx_ioto_state_tail_output *packed_tail,
    enum agx_ioto_g17g_program_stage stage, unsigned colour_classes,
    void *output, size_t capacity, size_t *written);

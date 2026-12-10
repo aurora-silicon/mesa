@@ -10,6 +10,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <errno.h>
+#include <inttypes.h>
 #ifndef _WIN32
 #include <xf86drm.h>
 #include "util/libsync.h"
@@ -48,58 +50,200 @@ agx_win_abs_timeout(uint64_t timeout)
 }
 #endif
 
+static int
+agx_drm_error(int ret)
+{
+   if (ret >= 0)
+      return 0;
+   if (ret == -1)
+      return errno ? errno : EIO;
+   return -ret;
+}
+
+static int
+agx_syncobj_wait_eintr(struct agx_screen *screen, uint32_t *handles,
+                       unsigned count, int64_t timeout, unsigned flags,
+                       uint32_t *first_signaled)
+{
+   int ret;
+   do {
+      errno = 0;
+      ret = agx_syncobj_wait(screen, handles, count, timeout, flags,
+                             first_signaled);
+   } while (ret < 0 && agx_drm_error(ret) == EINTR);
+   return ret;
+}
+
+#ifndef _WIN32
+static void
+agx_fence_mark_context_fault(struct agx_context *ctx)
+{
+   const bool first_fault = !p_atomic_xchg(&ctx->any_faults, true);
+   if (first_fault && ctx->reset.reset)
+      ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
+}
+#endif
+
+int
+agx_acquire_submit_syncobj(struct agx_screen *screen, uint32_t *handle)
+{
+   if (!screen || !handle)
+      return -EINVAL;
+
+   const unsigned capacity = ARRAY_SIZE(screen->submit_syncobjs.handles);
+   uint32_t *handles = screen->submit_syncobjs.handles;
+
+   simple_mtx_lock(&screen->submit_syncobjs.lock);
+   if (screen->submit_syncobjs.returned == capacity) {
+      /* An empty output distinguishes failure before publication from a
+       * newly published fence. Reset all returned handles before reuse.
+       */
+      if (agx_syncobj_reset(screen, handles, capacity) == 0) {
+         screen->submit_syncobjs.ready = capacity;
+      } else {
+         for (unsigned i = 0; i < capacity; ++i)
+            agx_syncobj_destroy(screen, handles[i]);
+      }
+      screen->submit_syncobjs.returned = 0;
+   }
+
+   if (screen->submit_syncobjs.ready) {
+      *handle = handles[--screen->submit_syncobjs.ready];
+      simple_mtx_unlock(&screen->submit_syncobjs.lock);
+      return 0;
+   }
+   simple_mtx_unlock(&screen->submit_syncobjs.lock);
+   return agx_syncobj_create(screen, 0, handle);
+}
+
+void
+agx_recycle_submit_syncobj(struct agx_screen *screen, uint32_t handle)
+{
+   if (!screen || !handle)
+      return;
+
+   const unsigned capacity = ARRAY_SIZE(screen->submit_syncobjs.handles);
+   simple_mtx_lock(&screen->submit_syncobjs.lock);
+   if (screen->submit_syncobjs.ready + screen->submit_syncobjs.returned < capacity) {
+      unsigned index = capacity - ++screen->submit_syncobjs.returned;
+      screen->submit_syncobjs.handles[index] = handle;
+      simple_mtx_unlock(&screen->submit_syncobjs.lock);
+      return;
+   }
+   simple_mtx_unlock(&screen->submit_syncobjs.lock);
+   agx_syncobj_destroy(screen, handle);
+}
+
 void
 agx_fence_reference(struct pipe_screen *pscreen, struct pipe_fence_handle **ptr,
                     struct pipe_fence_handle *fence)
 {
-   struct agx_screen *screen = agx_screen(pscreen);
+   if (!ptr || !pscreen)
+      return;
+
    struct pipe_fence_handle *old = *ptr;
+   struct agx_screen *screen = agx_screen(pscreen);
 
    if (pipe_reference(old ? &old->reference : NULL,
                       fence ? &fence->reference : NULL)) {
-      if (!old->is_timeline && old->syncobj)
-         agx_syncobj_destroy(screen, old->syncobj);
+      tc_unflushed_batch_token_reference(&old->tc_token, NULL);
+      util_queue_fence_destroy(&old->ready);
+#ifdef _WIN32
+      if (!old->is_timeline)
+#endif
+      {
+         if (old->owns_private_handle && old->syncobj)
+            agx_recycle_submit_syncobj(screen, old->syncobj);
+         else if (old->syncobj)
+            agx_syncobj_destroy(screen, old->syncobj);
+      }
       free(old);
    }
 
    *ptr = fence;
 }
 
+static bool
+agx_fence_wait_ready(struct pipe_context *ctx, struct pipe_fence_handle *fence,
+                     uint64_t timeout, int64_t abs_timeout)
+{
+   if (util_queue_fence_is_signalled(&fence->ready))
+      return true;
+
+   if (fence->tc_token && ctx)
+      threaded_context_flush(ctx, fence->tc_token, timeout == 0);
+
+   if (!timeout)
+      return util_queue_fence_is_signalled(&fence->ready);
+
+   if (timeout == OS_TIMEOUT_INFINITE) {
+      util_queue_fence_wait(&fence->ready);
+      return true;
+   }
+
+   return util_queue_fence_wait_timeout(&fence->ready, abs_timeout);
+}
+
 bool
 agx_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
                  struct pipe_fence_handle *fence, uint64_t timeout)
 {
+   if (!pscreen || !fence)
+      return false;
+
    struct agx_screen *screen = agx_screen(pscreen);
    int ret;
 
-   if (fence->signaled)
+   int64_t abs_timeout = os_time_get_absolute_timeout(timeout);
+   if (!agx_fence_wait_ready(ctx, fence, timeout, abs_timeout))
+      return false;
+
+   /* Preserve pre-TC NULL fence semantics for faulted fences so glClientWaitSync
+    * completes instead of timing out forever; the reset is reported on the
+    * faulting context itself.
+    */
+   if (fence->faulted)
       return true;
 
 #ifdef _WIN32
-   int64_t abs_timeout = agx_win_abs_timeout(timeout);
+   if (!fence->is_timeline && !fence->syncobj)
+      return true;
 #else
-   uint64_t abs_timeout = os_time_get_absolute_timeout(timeout);
-   if (abs_timeout == OS_TIMEOUT_INFINITE)
-      abs_timeout = INT64_MAX;
+   if (!fence->syncobj)
+      return true;
 #endif
 
+   if (p_atomic_read(&fence->signaled))
+      return true;
+
+#ifdef _WIN32
+   int64_t drm_timeout = agx_win_abs_timeout(timeout);
    if (fence->is_timeline) {
       uint32_t handle = screen->flush_syncobj;
       uint64_t point = fence->timeline_value;
-      ret = agx_syncobj_timeline_wait(screen, &handle, &point, 1, abs_timeout,
+      ret = agx_syncobj_timeline_wait(screen, &handle, &point, 1, drm_timeout,
                                       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
    } else {
-      ret = agx_syncobj_wait(screen, &fence->syncobj, 1, abs_timeout,
-                             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+      ret = agx_syncobj_wait_eintr(screen, &fence->syncobj, 1, drm_timeout,
+                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
    }
+#else
+   uint64_t drm_timeout =
+      (uint64_t)abs_timeout == OS_TIMEOUT_INFINITE ? INT64_MAX : abs_timeout;
 
-   if (ret < 0 && ret != -ETIME) {
-      agx_msg("fence wait failed: %s\n", strerror(-ret));
+   ret = agx_syncobj_wait_eintr(screen, &fence->syncobj, 1, drm_timeout,
+                                DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+#endif
+
+   if (ret < 0) {
+      const int err = agx_drm_error(ret);
+      if (err != ETIME)
+         agx_msg("fence wait failed: %s\n", strerror(err));
       return false;
    }
 
-   fence->signaled = (ret >= 0);
-   return fence->signaled;
+   p_atomic_set(&fence->signaled, true);
+   return true;
 }
 
 int
@@ -110,11 +254,22 @@ agx_fence_get_fd(struct pipe_screen *pscreen, struct pipe_fence_handle *f)
    (void)f;
    return -1;
 #else
+   if (!pscreen || !f)
+      return -1;
+
    struct agx_screen *screen = agx_screen(pscreen);
    int fd = -1;
 
+   if (!util_queue_fence_is_signalled(&f->ready))
+      util_queue_fence_wait(&f->ready);
+
+   if (f->faulted || !f->syncobj)
+      return -1;
+
    int ret = agx_syncobj_export_sync_file(screen, f->syncobj, &fd);
    if (ret || fd < 0) {
+      if (fd >= 0)
+         close(fd);
       agx_msg("fence export failed\n");
       return -1;
    }
@@ -132,6 +287,14 @@ agx_fence_from_fd(struct agx_context *ctx, int fd, enum pipe_fd_type type)
    (void)type;
    return NULL;
 #else
+   if (!ctx || !ctx->base.screen || fd < 0)
+      return NULL;
+
+   if (type != PIPE_FD_TYPE_NATIVE_SYNC && type != PIPE_FD_TYPE_SYNCOBJ) {
+      agx_msg("unsupported fence fd type %d\n", type);
+      return NULL;
+   }
+
    struct agx_screen *screen = agx_screen(ctx->base.screen);
    int ret;
 
@@ -152,7 +315,6 @@ agx_fence_from_fd(struct agx_context *ctx, int fd, enum pipe_fd_type type)
          goto err_destroy_syncobj;
       }
    } else {
-      assert(type == PIPE_FD_TYPE_SYNCOBJ);
       ret = agx_syncobj_fd_to_handle(screen, fd, &f->syncobj);
       if (ret) {
          agx_msg("import syncobj FD failed\n");
@@ -161,6 +323,7 @@ agx_fence_from_fd(struct agx_context *ctx, int fd, enum pipe_fd_type type)
    }
 
    pipe_reference_init(&f->reference, 1);
+   util_queue_fence_init(&f->ready);
 
    return f;
 
@@ -172,45 +335,93 @@ err_free_fence:
 #endif
 }
 
-struct pipe_fence_handle *
-agx_fence_create(struct agx_context *ctx)
+static bool
+agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
 {
-   struct agx_screen *screen = agx_screen(ctx->base.screen);
+   if (!ctx || !ctx->base.screen || !f)
+      return false;
 
    /* A failed submission must not export an earlier rendering success. */
-   if (ctx->any_faults)
-      return NULL;
+   if (p_atomic_read(&ctx->any_faults))
+      return false;
+
+   /* Ensure ctx->syncobj / ctx->flush_last_seqid reflects any queued work
+    * before snapshotting it. */
+   agx_submit_pending(ctx);
+   if (ctx->async_submit) {
+      while (agx_cleanup_batches(ctx) >= 0)
+         ;
+   }
+   if (p_atomic_read(&ctx->any_faults))
+      return false;
 
 #ifdef _WIN32
    /* Snapshot the screen's monotonic timeline point for this context's last
     * submission. Avoids sync-file export/import and extra kernel syncobjs:
     * waiting checks the monitored fence's CPU VA directly. */
-   struct pipe_fence_handle *f = calloc(1, sizeof(*f));
-   if (!f)
-      return NULL;
-   pipe_reference_init(&f->reference, 1);
    f->is_timeline = true;
    f->timeline_value = ctx->flush_last_seqid;
-   f->signaled = (ctx->flush_last_seqid == 0);
-   (void)screen;
-   return f;
+   p_atomic_set(&f->signaled, ctx->flush_last_seqid == 0);
+   return true;
 #else
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
    int fd = -1, ret;
 
-   /* Snapshot the last rendering out fence. We'd rather have another
-    * syncobj instead of a sync file, but this is all we get.
-    * (HandleToFD/FDToHandle just gives you another syncobj ID for the
-    * same syncobj).
-    */
-   ret = agx_syncobj_export_sync_file(screen, ctx->syncobj, &fd);
-   if (ret || fd == -1) {
-      agx_msg("export failed\n");
-      return NULL;
+   /* Common path with no deferred server-wait fence: snapshot ctx->syncobj
+    * without allocating a sync_file. */
+   if (ctx->in_sync_fd < 0) {
+      /* The private submit output already contains an immutable snapshot.
+       * Further fences on the same batch can snapshot its reusable syncobj. */
+      if (ctx->last_submit_fence) {
+         f->syncobj = ctx->last_submit_fence;
+         /* Both outputs were attached to the same successful submit.
+          * Only its private snapshot may share this batch's completion.
+          */
+         if (ctx->last_submit_batch) {
+            agx_fence_reference(ctx->base.screen,
+                                &ctx->last_submit_batch->exported_fence, f);
+         } else if (ctx->last_submit_complete) {
+            p_atomic_set(&f->signaled, true);
+         }
+         ctx->last_submit_batch = NULL;
+         ctx->last_submit_fence = 0;
+         return true;
+      }
+
+      uint32_t syncobj = 0;
+
+      ret = agx_syncobj_create(screen, 0, &syncobj);
+      if (ret) {
+         agx_msg("create syncobj failed\n");
+         return false;
+      }
+
+      ret = agx_syncobj_transfer(screen, syncobj, 0, ctx->syncobj, 0, 0);
+      if (!ret) {
+         f->syncobj = syncobj;
+         return true;
+      }
+
+      int err = ret == -1 ? errno : -ret;
+      agx_syncobj_destroy(screen, syncobj);
+
+      if (err != EOPNOTSUPP && err != ENOSYS) {
+         agx_msg("syncobj transfer failed: %s\n", strerror(err));
+         return false;
+      }
    }
 
-   /* fence_server_sync() defers an imported native fence until the next GPU
-    * submission.  A fence-only flush has no batch to consume that dependency,
-    * but the newly exported fence is still ordered after the server wait.  In
+   /* Fallback path (or pending deferred server-wait): export a sync_file. */
+   ret = agx_syncobj_export_sync_file(screen, ctx->syncobj, &fd);
+   if (ret || fd < 0) {
+      if (fd >= 0)
+         close(fd);
+      agx_msg("export failed\n");
+      return false;
+   }
+
+   /* A fence-only flush can have a server wait that has yet to reach a GPU
+    * submission. The newly exported fence must still follow that wait. In
     * particular, Wayland explicit-sync clients use exactly this sequence when
     * forwarding an acquire fence to a release fence without drawing.
     *
@@ -220,8 +431,8 @@ agx_fence_create(struct agx_context *ctx)
     * real submission must wait on it too.
     */
    if (ctx->in_sync_fd >= 0) {
-      ret = agx_syncobj_wait(screen, &ctx->syncobj, 1, 0,
-                             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+      ret = agx_syncobj_wait_eintr(screen, &ctx->syncobj, 1, 0,
+                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
 
       if (ret == 0) {
          int pending = os_dupfd_cloexec(ctx->in_sync_fd);
@@ -232,8 +443,8 @@ agx_fence_create(struct agx_context *ctx)
             close(fd);
             fd = -1;
          }
-      } else if (ret == -ETIME) {
-         int merged = sync_merge("asahi-fence", fd, ctx->in_sync_fd);
+      } else if (agx_drm_error(ret) == ETIME) {
+         int merged = sync_merge("aurora-fence", fd, ctx->in_sync_fd);
          if (merged >= 0) {
             close(fd);
             fd = merged;
@@ -249,17 +460,89 @@ agx_fence_create(struct agx_context *ctx)
 
       if (fd < 0) {
          agx_msg("failed to snapshot pending server wait\n");
-         return NULL;
+         return false;
       }
    }
 
-   struct pipe_fence_handle *f =
-      agx_fence_from_fd(ctx, fd, PIPE_FD_TYPE_NATIVE_SYNC);
+   uint32_t syncobj = 0;
+   ret = agx_syncobj_create(screen, 0, &syncobj);
+   if (ret) {
+      agx_msg("create syncobj failed\n");
+      close(fd);
+      return false;
+   }
 
+   ret = agx_syncobj_import_sync_file(screen, syncobj, fd);
    close(fd);
+   if (ret) {
+      agx_msg("import syncfile failed\n");
+      agx_syncobj_destroy(screen, syncobj);
+      return false;
+   }
 
-   return f;
+   f->syncobj = syncobj;
+   return true;
 #endif
+}
+
+struct pipe_fence_handle *
+agx_fence_create(struct agx_context *ctx)
+{
+   if (!ctx || !ctx->base.screen)
+      return NULL;
+
+   struct pipe_fence_handle *f = calloc(1, sizeof(*f));
+   if (!f)
+      return NULL;
+
+   pipe_reference_init(&f->reference, 1);
+   util_queue_fence_init(&f->ready);
+   if (!agx_fence_snapshot_syncobj(ctx, f)) {
+      util_queue_fence_destroy(&f->ready);
+      free(f);
+      return NULL;
+   }
+
+#ifdef _WIN32
+   f->owns_private_handle = !f->is_timeline;
+#else
+   f->owns_private_handle = true;
+#endif
+   return f;
+}
+
+struct pipe_fence_handle *
+agx_fence_create_unflushed(struct pipe_context *pctx,
+                           struct tc_unflushed_batch_token *token)
+{
+   struct pipe_fence_handle *f = calloc(1, sizeof(*f));
+   if (!f)
+      return NULL;
+
+   pipe_reference_init(&f->reference, 1);
+   util_queue_fence_init(&f->ready);
+   util_queue_fence_reset(&f->ready);
+   tc_unflushed_batch_token_reference(&f->tc_token, token);
+   return f;
+}
+
+void
+agx_fence_populate(struct agx_context *ctx, struct pipe_fence_handle *f)
+{
+   if (!f)
+      return;
+
+   if (ctx && agx_fence_snapshot_syncobj(ctx, f)) {
+#ifdef _WIN32
+      f->owns_private_handle = !f->is_timeline;
+#else
+      f->owns_private_handle = true;
+#endif
+   } else {
+      f->faulted = true;
+   }
+
+   util_queue_fence_signal(&f->ready);
 }
 
 void
@@ -267,6 +550,14 @@ agx_create_fence_fd(struct pipe_context *pctx,
                     struct pipe_fence_handle **pfence, int fd,
                     enum pipe_fd_type type)
 {
+   if (!pfence)
+      return;
+
+   if (!pctx) {
+      *pfence = NULL;
+      return;
+   }
+
    *pfence = agx_fence_from_fd(agx_context(pctx), fd, type);
 }
 
@@ -279,29 +570,50 @@ agx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f,
    (void)f;
    (void)value;
 #else
+   if (!pctx || !pctx->screen || !f)
+      return;
+
    struct agx_screen *screen = agx_screen(pctx->screen);
    struct agx_context *ctx = agx_context(pctx);
    int fd = -1, ret;
-   assert(!value);
 
-   ret = agx_syncobj_export_sync_file(screen, f->syncobj, &fd);
-   if (ret || fd < 0) {
-      agx_msg("server-wait fence export failed\n");
-      ctx->any_faults = true;
+   if (value) {
+      agx_msg("unsupported non-zero server-wait fence value %" PRIu64 "\n",
+              value);
+      agx_fence_mark_context_fault(ctx);
       return;
    }
 
-   ret = sync_accumulate("asahi", &ctx->in_sync_fd, fd);
+   if (!util_queue_fence_is_signalled(&f->ready))
+      util_queue_fence_wait(&f->ready);
+
+   /* Preserve pre-TC NULL fence semantics: server-waiting on a faulted fence
+    * is a no-op and must not mark an innocent waiting context as faulted.
+    */
+   if (f->faulted || !f->syncobj)
+      return;
+
+   /* Batches queued before this server wait must not depend on the incoming
+    * acquire fence (which may even depend on those earlier batches). */
+   agx_submit_pending(ctx);
+
+   ret = agx_syncobj_export_sync_file(screen, f->syncobj, &fd);
+   if (ret || fd < 0) {
+      if (fd >= 0)
+         close(fd);
+      agx_msg("server-wait fence export failed\n");
+      agx_fence_mark_context_fault(ctx);
+      return;
+   }
+
+   ret = sync_accumulate("aurora", &ctx->in_sync_fd, fd);
    if (ret || ctx->in_sync_fd < 0) {
       /* Keep the previous accumulated fence and consume this dependency on
        * the CPU if the kernel cannot allocate a merged sync file. Dropping it
        * would let the next GPU submission run before the acquire fence. */
       if (agx_fallback_wait(fd, "fence accumulation failed")) {
          agx_msg("server-wait fence accumulation and fallback wait failed\n");
-         const bool first_fault = !ctx->any_faults;
-         ctx->any_faults = true;
-         if (first_fault && ctx->reset.reset)
-            ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
+         agx_fence_mark_context_fault(ctx);
       }
    }
    close(fd);

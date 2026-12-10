@@ -51,6 +51,7 @@
 #include "agx_device_d3dkmt.h"
 #include "agx_d3dkmt_priv.h"
 #include "agxw_bridge_core.h"
+#include "drm-uapi/asahi_drm.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -138,6 +139,7 @@ d3dkmt_syncobj_create(struct util_sync_provider *p, uint32_t flags,
          s->submitted = cur;
          s->last_signal_ctx = 0;
          s->last_signal_val = 0;
+         s->foreign_signal_val = 0;
          simple_mtx_unlock(&ws->lock);
          *handle = h;
          return 0;
@@ -194,31 +196,67 @@ static void
 d3dkmt_flush_deferred_for_handles(struct agx_d3dkmt_winsys *ws,
                                   const uint32_t *handles, unsigned count)
 {
-   agx_kmt_handle to_flush[8];
-   unsigned n = 0;
+   (void)handles;
+   (void)count;
+   if (__atomic_load_n(&ws->deferred_ctxs, __ATOMIC_ACQUIRE) == 0)
+      return;
 
+   /* Flush every deferred context before a CPU wait or syncobj transfer: a
+    * GPU queue waiting on a foreign deferred queue (e.g. copy -> compute ->
+    * CPU wait) does not show up in the waited syncobj's last_signal_ctx. */
+   (void)agx_d3dkmt_flush_queue(ws->dev, 0);
+}
+
+/* Flush Wave C deferred batches only when at least one handle in `handles`
+ * has an unsubmitted deferred signal (last_request > submitted), or — when
+ * `check_waits` is true (destroy/reset) — is referenced by a deferred
+ * context's wait/signal list. Avoids breaking Wave C coalescing on unrelated
+ * syncobj queries, resets, and destroys. */
+static void
+d3dkmt_flush_deferred_if_referenced(struct agx_d3dkmt_winsys *ws,
+                                    const uint32_t *handles, unsigned count,
+                                    bool check_waits)
+{
+   if (__atomic_load_n(&ws->deferred_ctxs, __ATOMIC_ACQUIRE) == 0 ||
+       count == 0)
+      return;
+
+   bool need_flush = false;
    simple_mtx_lock(&ws->lock);
-   for (unsigned i = 0; i < count; ++i) {
+   for (unsigned i = 0; i < count && !need_flush; ++i) {
       struct agx_d3dkmt_sync *s =
          agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
-      if (s == NULL || s->last_signal_ctx == 0)
+      if (s == NULL)
          continue;
-      if (!agx_d3dkmt_hcontext_has_deferred_locked(ws, s->last_signal_ctx))
-         continue;
-      bool dup = false;
-      for (unsigned j = 0; j < n; ++j) {
-         if (to_flush[j] == s->last_signal_ctx) {
-            dup = true;
-            break;
+      if (s->last_request > s->submitted) {
+         need_flush = true;
+         break;
+      }
+      if (check_waits) {
+         for (uint32_t c = 0; c < ws->ctx_capacity && !need_flush; ++c) {
+            struct agx_d3dkmt_ctx *ctx = &ws->ctxs[c];
+            if (ctx->hContext == 0 ||
+                (ctx->defer_hw_cmds == 0 && !ctx->defer_flushing))
+               continue;
+            for (uint32_t j = 0; j < ctx->defer_sig_count; ++j) {
+               if (ctx->defer_sigs[j].kmt == s->kmt) {
+                  need_flush = true;
+                  break;
+               }
+            }
+            for (uint32_t j = 0; j < ctx->defer_wait_count && !need_flush; ++j) {
+               if (ctx->defer_waits[j] == s->kmt) {
+                  need_flush = true;
+                  break;
+               }
+            }
          }
       }
-      if (!dup && n < ARRAY_SIZE(to_flush))
-         to_flush[n++] = s->last_signal_ctx;
    }
    simple_mtx_unlock(&ws->lock);
 
-   for (unsigned i = 0; i < n; ++i)
-      (void)agx_d3dkmt_flush_hcontext(ws, to_flush[i]);
+   if (need_flush)
+      (void)agx_d3dkmt_flush_queue(ws->dev, 0);
 }
 
 static int
@@ -227,7 +265,7 @@ d3dkmt_syncobj_destroy(struct util_sync_provider *p, uint32_t handle)
    struct agx_d3dkmt_winsys *ws = ws_of(p);
    agx_kmt_handle kmt = 0;
 
-   d3dkmt_flush_deferred_for_handles(ws, &handle, 1);
+   d3dkmt_flush_deferred_if_referenced(ws, &handle, 1, true);
 
    simple_mtx_lock(&ws->lock);
    struct agx_d3dkmt_sync *s = agx_d3dkmt_sync_table_get(&ws->syncs, handle);
@@ -307,6 +345,8 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
    agx_kmt_handle *kmt = stack_kmt;
    uint64_t *values = stack_values;
    const volatile uint64_t **current = stack_current;
+   bool registered_waiter = false;
+   unsigned registered_count = 0;
    int ret = -1;
 
    if (num_handles == 0)
@@ -335,8 +375,41 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
     * forces the submit thread on every in-flight timeline semaphore.
     */
    if (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) {
-      d3dkmt_flush_deferred_for_handles(ws, handles, num_handles);
+      /* Register as an active waiter BEFORE flushing deferred submits so any
+       * concurrent producer entering Wave C sees waiter_count > 0 and flushes
+       * immediately instead of deferring a signal we are sleeping on. */
+      simple_mtx_lock(&ws->lock);
+      if (ws->device_lost) {
+         simple_mtx_unlock(&ws->lock);
+         errno = EIO;
+         ret = -1;
+         goto out;
+      }
+      for (unsigned i = 0; i < num_handles; ++i) {
+         struct agx_d3dkmt_sync *s =
+            agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
+         if (s == NULL) {
+            for (unsigned j = 0; j < i; ++j) {
+               struct agx_d3dkmt_sync *prev =
+                  agx_d3dkmt_sync_table_get(&ws->syncs, handles[j]);
+               if (prev != NULL && prev->kmt == kmt[j] && prev->waiter_count > 0)
+                  prev->waiter_count--;
+            }
+            simple_mtx_unlock(&ws->lock);
+            errno = EINVAL;
+            ret = -1;
+            goto out;
+         }
+         kmt[i] = s->kmt;
+         s->waiter_count++;
+      }
+      registered_waiter = true;
+      registered_count = num_handles;
+      simple_mtx_unlock(&ws->lock);
+
       for (;;) {
+         d3dkmt_flush_deferred_for_handles(ws, handles, num_handles);
+
          AcquireSRWLockExclusive(&ws->sync_avail_lock);
          uint64_t seq = ws->sync_avail_seq;
          ReleaseSRWLockExclusive(&ws->sync_avail_lock);
@@ -440,6 +513,23 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
       goto out;
    }
 
+   /* For blocking waits (including wait-before-signal timeline waits), register
+    * waiter_count BEFORE flushing deferred batches so any producer that submits
+    * the awaited signal afterwards flushes Wave C immediately instead of
+    * buffering it while we block in the kernel. */
+   if (ms != 0) {
+      simple_mtx_lock(&ws->lock);
+      for (unsigned i = 0; i < num_handles; ++i) {
+         struct agx_d3dkmt_sync *s =
+            agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
+         if (s != NULL && s->kmt == kmt[i])
+            s->waiter_count++;
+      }
+      registered_waiter = true;
+      registered_count = num_handles;
+      simple_mtx_unlock(&ws->lock);
+   }
+
    /* Ensure any deferred multi-command batch that will signal one of these
     * handles has been submitted to KMD even on non-blocking (ms == 0) polls
     * such as vkGetFenceStatus(). */
@@ -511,8 +601,119 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
          goto out;
       }
       DWORD rem_ms = (DWORD)(ms - elapsed);
+      if (rem_ms > 50u) {
+         if (agx_d3dkmt_wait_cpu_event(ws, kmt, current, values, num_handles,
+                                       wait_any, 50u, first_signaled) == 0) {
+            ret = 0;
+            goto out;
+         }
+         if (errno != ETIME) {
+            ret = -1;
+            goto out;
+         }
+         d3dkmt_flush_deferred_for_handles(ws, handles, num_handles);
+         elapsed = GetTickCount64() - start_ms;
+         if (elapsed >= ms) {
+            errno = ETIME;
+            ret = -1;
+            goto out;
+         }
+         rem_ms = (DWORD)(ms - elapsed);
+      }
       ret = agx_d3dkmt_wait_cpu_event(ws, kmt, current, values, num_handles,
                                       wait_any, rem_ms, first_signaled);
+      goto out;
+   }
+
+   /* Wait up to 50 ms first; if still blocked and another thread queued a
+    * deferred batch on any context (e.g. copy/async compute -> graphics), flush
+    * all deferred contexts so indirect multi-queue chains never deadlock. */
+   if (agx_d3dkmt_wait_cpu_event(ws, kmt, current, values, num_handles,
+                                 wait_any, 50u, first_signaled) == 0) {
+      ret = 0;
+      goto out;
+   }
+   if (errno != ETIME) {
+      ret = -1;
+      goto out;
+   }
+   d3dkmt_flush_deferred_for_handles(ws, handles, num_handles);
+
+   /* For infinite waits, wait up to 5 s next; if still blocked, emit a
+    * one-shot diagnostic with stack RVAs and syncobj state so any deadlock
+    * identifies its exact caller and fence, flush again, then resume. */
+   if (agx_d3dkmt_wait_cpu_event(ws, kmt, current, values, num_handles,
+                                 wait_any, 5000u, first_signaled) == 0) {
+      ret = 0;
+      goto out;
+   }
+   if (errno == ETIME) {
+      d3dkmt_flush_deferred_for_handles(ws, handles, num_handles);
+      static uint32_t stall_logs;
+      if (__atomic_fetch_add(&stall_logs, 1u, __ATOMIC_RELAXED) < 8u) {
+         void *frames[8] = {0};
+         USHORT nf = CaptureStackBackTrace(0, 8, frames, NULL);
+         HMODULE self_mod = NULL;
+         GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)(uintptr_t)&d3dkmt_wait_common, &self_mod);
+         uintptr_t base = (uintptr_t)self_mod;
+         simple_mtx_lock(&ws->lock);
+         fprintf(stderr,
+                 "agxw-stall5s: tid=%lu handles=%u wait_any=%d flags=0x%x "
+                 "deferred_ctxs=%u active_submits=%u lost=%d\n",
+                 (unsigned long)GetCurrentThreadId(), num_handles,
+                 (int)wait_any, flags,
+                 __atomic_load_n(&ws->deferred_ctxs, __ATOMIC_RELAXED),
+                 ws->active_submits, (int)ws->device_lost);
+         fprintf(stderr, "agxw-stall5s:   bt(mod=0x%llx):",
+                 (unsigned long long)base);
+         for (USHORT fi = 0; fi < nf; ++fi) {
+            uintptr_t ip = (uintptr_t)frames[fi];
+            if (base && ip >= base && ip < base + 0x10000000ull)
+               fprintf(stderr, " +0x%llx", (unsigned long long)(ip - base));
+            else
+               fprintf(stderr, " 0x%llx", (unsigned long long)ip);
+         }
+         fprintf(stderr, "\n");
+         for (unsigned i = 0; i < num_handles && i < 8u; ++i) {
+            struct agx_d3dkmt_sync *s =
+               agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
+            uint64_t cur_v = current[i] ? *current[i] : 0ull;
+            if (s) {
+               fprintf(stderr,
+                       "agxw-stall5s:   h[%u]=%u kmt=0x%x want=%llu cur=%llu "
+                       "sub=%llu req=%llu off=%llu base=%llu ctx=0x%x val=%llu waiters=%u\n",
+                       i, handles[i], (unsigned)kmt[i],
+                       (unsigned long long)values[i], (unsigned long long)cur_v,
+                       (unsigned long long)s->submitted,
+                       (unsigned long long)s->last_request,
+                       (unsigned long long)s->timeline_offset,
+                       (unsigned long long)s->base,
+                       (unsigned)s->last_signal_ctx,
+                       (unsigned long long)s->last_signal_val,
+                       s->waiter_count);
+            }
+         }
+         for (uint32_t ci = 0; ci < ws->ctx_capacity; ++ci) {
+            if (ws->ctxs[ci].hContext != 0 &&
+                (ws->ctxs[ci].defer_hw_cmds > 0 || ws->ctxs[ci].defer_flushing ||
+                 ws->ctxs[ci].submit_refs > 0 ||
+                 (ws->ctxs[ci].fence_cpu && *ws->ctxs[ci].fence_cpu < ws->ctxs[ci].fence_next))) {
+               fprintf(stderr,
+                       "agxw-stall5s:   ctx[%u]=0x%x defer=%u flush=%d refs=%u fence=%llu/%llu\n",
+                       ci + 1, (unsigned)ws->ctxs[ci].hContext,
+                       ws->ctxs[ci].defer_hw_cmds, (int)ws->ctxs[ci].defer_flushing,
+                       ws->ctxs[ci].submit_refs,
+                       ws->ctxs[ci].fence_cpu ? (unsigned long long)*ws->ctxs[ci].fence_cpu : 0ull,
+                       (unsigned long long)ws->ctxs[ci].fence_next);
+            }
+         }
+         fflush(stderr);
+         simple_mtx_unlock(&ws->lock);
+      }
+   } else {
+      ret = -1;
       goto out;
    }
 
@@ -542,6 +743,16 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
    ret = 0;
 
 out:
+   if (registered_waiter) {
+      simple_mtx_lock(&ws->lock);
+      for (unsigned i = 0; i < registered_count; ++i) {
+         struct agx_d3dkmt_sync *s =
+            agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
+         if (s != NULL && s->kmt == kmt[i] && s->waiter_count > 0)
+            s->waiter_count--;
+      }
+      simple_mtx_unlock(&ws->lock);
+   }
    /* Version-6 diagnostics: the first CPU fence wait that took over 2 s
     * (QueryPerformanceCounter, monotonic), once per winsys. */
    if (ws->v6_log && wait_start_ns > 0) {
@@ -595,7 +806,7 @@ d3dkmt_syncobj_reset(struct util_sync_provider *p, const uint32_t *handles,
 {
    struct agx_d3dkmt_winsys *ws = ws_of(p);
 
-   d3dkmt_flush_deferred_for_handles(ws, handles, handle_count);
+   d3dkmt_flush_deferred_if_referenced(ws, handles, handle_count, true);
 
    simple_mtx_lock(&ws->lock);
    if (ws->device_lost) {
@@ -614,6 +825,7 @@ d3dkmt_syncobj_reset(struct util_sync_provider *p, const uint32_t *handles,
       s->base = agx_d3dkmt_binary_reset_base(s);
       s->last_signal_ctx = 0;
       s->last_signal_val = 0;
+      s->foreign_signal_val = 0;
    }
    simple_mtx_unlock(&ws->lock);
 
@@ -677,6 +889,7 @@ d3dkmt_syncobj_signal(struct util_sync_provider *p, const uint32_t *handles,
       s->last_request = v;
       s->last_signal_ctx = 0;
       s->last_signal_val = 0;
+      s->foreign_signal_val = 0;
       n++;
    }
    simple_mtx_unlock(&ws->lock);
@@ -767,6 +980,7 @@ d3dkmt_syncobj_timeline_signal(struct util_sync_provider *p,
          s->last_request = raw;
       s->last_signal_ctx = 0;
       s->last_signal_val = 0;
+      s->foreign_signal_val = 0;
    }
    simple_mtx_unlock(&ws->lock);
 
@@ -814,6 +1028,15 @@ d3dkmt_syncobj_query(struct util_sync_provider *p, uint32_t *handles,
                      uint64_t *points, uint32_t handle_count, uint32_t flags)
 {
    struct agx_d3dkmt_winsys *ws = ws_of(p);
+
+   /* Polling GPU completion (vkGetSemaphoreCounterValue / GetCompletedValue)
+    * must flush any Wave C deferred batch that will signal these handles,
+    * otherwise a spinning poller deadlocks waiting for an unsubmitted batch.
+    * Internal progress/reap polls pass AGX_D3DKMT_SYNCOBJ_QUERY_NO_FLUSH so
+    * reading already-retired queue progress never breaks Wave C coalescing. */
+   if (!(flags & (DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED |
+                  AGX_D3DKMT_SYNCOBJ_QUERY_NO_FLUSH)))
+      d3dkmt_flush_deferred_if_referenced(ws, handles, handle_count, false);
 
    simple_mtx_lock(&ws->lock);
    if (ws->device_lost) {
@@ -935,6 +1158,9 @@ d3dkmt_syncobj_transfer(struct util_sync_provider *p, uint32_t dst_handle,
    if (ctx != 0 && dst_value > dst->last_request)
       dst->last_request = dst_value;
    if (ctx != 0) {
+      if (dst->last_signal_ctx != 0 && dst->last_signal_ctx != ctx &&
+          dst->last_signal_val > dst->foreign_signal_val)
+         dst->foreign_signal_val = dst->last_signal_val;
       dst->last_signal_ctx = ctx;
       dst->last_signal_val = dst_value;
    }

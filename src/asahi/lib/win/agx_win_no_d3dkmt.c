@@ -183,6 +183,12 @@ agx_bridge_valog(const char *fmt, ...)
    (void)fmt;
 }
 
+void
+agx_bridge_vma_set_partition(uint32_t slot)
+{
+   (void)slot;
+}
+
 bool
 agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
                         uint64_t main_size, uint64_t usc_start,

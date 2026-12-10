@@ -91,6 +91,7 @@ bool zink_tracing = false;
 
 #ifdef HAVE_LIBDRM
 #include "drm-uapi/dma-buf.h"
+#include "drm-uapi/drm_fourcc.h"
 #include <xf86drm.h>
 #endif
 
@@ -148,6 +149,7 @@ struct zink_device {
    VkDevice dev;
    struct zink_device_info *info;
    simple_mtx_t queue_lock;
+   VkQueueGlobalPriorityKHR global_priority;
 };
 
 static simple_mtx_t device_lock = SIMPLE_MTX_INITIALIZER;
@@ -193,7 +195,7 @@ zink_set_driver_strings(struct zink_screen *screen)
       VK_VERSION_MAJOR(screen->info.device_version),
       VK_VERSION_MINOR(screen->info.device_version),
       screen->info.props.deviceName,
-      strstr(vk_DriverId_to_str(zink_driverid(screen)), "VK_DRIVER_ID_") ? driver_name: "Driver Unknown"
+      strstr(vk_DriverId_to_str(zink_driverid(screen)), "VK_DRIVER_ID_") ? driver_name : "Driver Unknown"
    );
    if (written < 0)
       return written;
@@ -328,7 +330,7 @@ disk_cache_init(struct zink_screen *screen)
    *  cached pipelines).
    *
    * "Although they have identical descriptions, VkPhysicalDeviceIDProperties
-   *::deviceUUID may differ from
+   *  ::deviceUUID may differ from
    *  VkPhysicalDeviceProperties2::pipelineCacheUUID. The former is intended to
    *  identify and correlate devices across API and driver boundaries, while the
    *  latter is used to identify a compatible device and driver combination to
@@ -433,7 +435,7 @@ cache_get_job(void *data, void *gdata, int thread_index)
    VkPipelineCacheCreateInfo pcci;
    pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
    pcci.pNext = NULL;
-   pcci.flags = screen->info.have_EXT_pipeline_creation_cache_control ? VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT: 0;
+   pcci.flags = screen->info.have_EXT_pipeline_creation_cache_control ? VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT : 0;
    pcci.initialDataSize = 0;
    pcci.pInitialData = NULL;
 
@@ -734,12 +736,65 @@ zink_borealis_g17p(const struct zink_screen *screen)
            screen->info.props.deviceID == 0x6041);
 }
 
+/* Query Borealis's image-layout contract: when a 2D colour render target uses
+ * a compressed device layout without ATTACHMENT_FEEDBACK_LOOP usage
+ * (identicalMemoryLayout == VK_FALSE against host-transfer) and drops back to
+ * a plain layout once ATTACHMENT_FEEDBACK_LOOP is added
+ * (identicalMemoryLayout == VK_TRUE), keeping feedback-loop usage lazy lets
+ * ordinary GL colour render targets stay compressed without hardcoding chip
+ * deviceIDs.
+ */
+static bool
+zink_borealis_color_feedback_disables_compression(const struct zink_screen *screen)
+{
+   if (zink_driverid(screen) != VK_DRIVER_ID_AURORA_BOREALIS ||
+       !screen->info.have_EXT_host_image_copy ||
+       !VKSCR(GetPhysicalDeviceImageFormatProperties2))
+      return false;
+
+   const VkImageUsageFlags base_usage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_SAMPLED_BIT |
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+      VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
+
+   VkHostImageCopyDevicePerformanceQueryEXT plain_hic = {
+      .sType = VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY_EXT,
+   };
+   VkImageFormatProperties2 props = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+      .pNext = &plain_hic,
+   };
+   VkPhysicalDeviceImageFormatInfo2 info = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .type = VK_IMAGE_TYPE_2D,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = base_usage,
+   };
+   if (VKSCR(GetPhysicalDeviceImageFormatProperties2)(screen->pdev, &info, &props) != VK_SUCCESS)
+      return false;
+   if (plain_hic.identicalMemoryLayout)
+      return false;
+
+   VkHostImageCopyDevicePerformanceQueryEXT feedback_hic = {
+      .sType = VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY_EXT,
+   };
+   props.pNext = &feedback_hic;
+   info.usage = base_usage | VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+   if (VKSCR(GetPhysicalDeviceImageFormatProperties2)(screen->pdev, &info, &props) != VK_SUCCESS)
+      return false;
+
+   return feedback_hic.identicalMemoryLayout;
+}
+
 static void
 zink_init_screen_caps(struct zink_screen *screen)
 {
    struct pipe_caps *caps = (struct pipe_caps *)&screen->base.caps;
 
-   u_init_pipe_screen_caps(&screen->base, screen->is_cpu ? 0: 1);
+   u_init_pipe_screen_caps(&screen->base, screen->is_cpu ? 0 : 1);
 
    /* Vulkan spec says the builtins count, so make GL count them towards
     * link-failing.
@@ -813,6 +868,14 @@ zink_init_screen_caps(struct zink_screen *screen)
       screen->info.have_KHR_external_semaphore_fd;
    caps->resource_from_user_memory = screen->info.have_EXT_external_memory_host;
 
+   /* All contexts share the screen's queue and its global priority. Only
+    * advertise context priorities when that queue got HIGH: a context that
+    * asks for HIGH or MEDIUM then gets at least what it asked for.
+    */
+   if (screen->queue_global_priority == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR)
+      caps->context_priority_mask = PIPE_CONTEXT_PRIORITY_MEDIUM |
+                                    PIPE_CONTEXT_PRIORITY_HIGH;
+
    caps->surface_reinterpret_blocks =
       screen->info.have_vulkan11 || screen->info.have_KHR_maintenance2;
    caps->compressed_surface_reinterpret_blocks_layered = caps->surface_reinterpret_blocks &&
@@ -855,7 +918,18 @@ zink_init_screen_caps(struct zink_screen *screen)
 
    caps->draw_vertex_state = screen->info.have_EXT_vertex_input_dynamic_state;
 
-   caps->surface_sample_count = screen->vk_version >= VK_MAKE_VERSION(1,2,0);
+   /* Without VK_EXT_multisampled_render_to_single_sampled, MSRTT is emulated by
+    * replicating the single-sampled image into a transient with the blitter while the
+    * renderpass begins. A queued scissored clear on that attachment is flushed by the
+    * blitter's framebuffer bind, which begins the same renderpass again until the stack
+    * overflows. Leave EXT_multisampled_render_to_texture off on Borealis until it has
+    * the extension; applications fall back to multisampled renderbuffers.
+    */
+   bool emulated_msrtt_broken = zink_driverid(screen) == VK_DRIVER_ID_MESA_HONEYKRISP ||
+                                zink_driverid(screen) == VK_DRIVER_ID_AURORA_BOREALIS;
+   caps->surface_sample_count = screen->vk_version >= VK_MAKE_VERSION(1,2,0) &&
+                                (!emulated_msrtt_broken ||
+                                 screen->info.have_EXT_multisampled_render_to_single_sampled);
 
    caps->shader_group_vote =
       (screen->info.have_vulkan11 &&
@@ -874,8 +948,8 @@ zink_init_screen_caps(struct zink_screen *screen)
       screen->info.feats.features.pipelineStatisticsQuery;
 
    caps->robust_buffer_access_behavior =
-      screen->info.feats.features.robustBufferAccess &&
-      (screen->info.rb2_feats.robustImageAccess2 ||
+      screen->pdev_robustness.buffer_access &&
+      (screen->pdev_robustness.image_access2 ||
        screen->driver_compiler_workarounds.lower_robustImageAccess2);
 
    caps->multi_draw_indirect = screen->info.feats.features.multiDrawIndirect;
@@ -908,7 +982,7 @@ zink_init_screen_caps(struct zink_screen *screen)
 
    caps->max_dual_source_render_targets =
       screen->info.feats.features.dualSrcBlend ?
-      screen->info.props.limits.maxFragmentDualSrcAttachments: 0;
+      screen->info.props.limits.maxFragmentDualSrcAttachments : 0;
 
    caps->max_render_targets = screen->info.props.limits.maxColorAttachments;
 
@@ -944,7 +1018,7 @@ zink_init_screen_caps(struct zink_screen *screen)
 
    caps->vertex_input_alignment =
       screen->info.have_EXT_legacy_vertex_attributes ?
-      PIPE_VERTEX_INPUT_ALIGNMENT_NONE: PIPE_VERTEX_INPUT_ALIGNMENT_ELEMENT;
+      PIPE_VERTEX_INPUT_ALIGNMENT_NONE : PIPE_VERTEX_INPUT_ALIGNMENT_ELEMENT;
 
    caps->gl_clamp = false;
 
@@ -985,7 +1059,7 @@ zink_init_screen_caps(struct zink_screen *screen)
 
    caps->max_stream_output_buffers =
       screen->info.have_EXT_transform_feedback ?
-      screen->info.tf_props.maxTransformFeedbackBuffers: 0;
+      screen->info.tf_props.maxTransformFeedbackBuffers : 0;
    caps->stream_output_pause_resume =
    caps->stream_output_interleave_buffers = screen->info.have_EXT_transform_feedback;
 
@@ -1121,18 +1195,18 @@ zink_init_screen_caps(struct zink_screen *screen)
    caps->cull_distance = screen->info.feats.features.shaderCullDistance;
 
    caps->sparse_buffer_page_size =
-      screen->info.feats.features.sparseResidencyBuffer ? ZINK_SPARSE_BUFFER_PAGE_SIZE: 0;
+      screen->info.feats.features.sparseResidencyBuffer ? ZINK_SPARSE_BUFFER_PAGE_SIZE : 0;
 
    /* Sparse texture */
    caps->max_sparse_texture_size =
       screen->info.feats.features.sparseResidencyImage2D ?
-      caps->max_texture_2d_size: 0;
+      caps->max_texture_2d_size : 0;
    caps->max_sparse_3d_texture_size =
       screen->info.feats.features.sparseResidencyImage3D ?
-      (1 << (caps->max_texture_3d_levels - 1)): 0;
+      (1 << (caps->max_texture_3d_levels - 1)) : 0;
    caps->max_sparse_array_texture_layers =
       screen->info.feats.features.sparseResidencyImage2D ?
-      caps->max_texture_array_layers: 0;
+      caps->max_texture_array_layers : 0;
    caps->sparse_texture_full_array_cube_mipmaps =
       screen->info.feats.features.sparseResidencyImage2D;
    caps->query_sparse_texture_residency =
@@ -1203,12 +1277,26 @@ zink_init_screen_caps(struct zink_screen *screen)
       caps->max_varyings = 16;
    }
 
+   /* Borealis reports 116 or 128 output components (29 or 32 locations),
+    * depending on the GPU, after its own clip/cull and viewport reservations.
+    * Halving 116 for streamout gives 14 varyings, below the 15 that GLES 3.0
+    * and WebGL 2 require, and WebGL content written for the ~30 varyings of
+    * other platforms fails to link. Keep 4 locations as headroom for position
+    * and outputs that only streamout captures, and expose the rest: 25 or 28
+    * varyings. Captured varyings reuse their existing output locations.
+    */
+   if ((zink_driverid(screen) == VK_DRIVER_ID_MESA_HONEYKRISP ||
+        zink_driverid(screen) == VK_DRIVER_ID_AURORA_BOREALIS) &&
+       screen->info.props.limits.maxVertexOutputComponents >= 116)
+      caps->max_varyings =
+         MIN2(screen->info.props.limits.maxVertexOutputComponents / 4 - 4, MAX_VARYING);
+
    caps->dmabuf =
 #if defined(HAVE_LIBDRM) && (DETECT_OS_LINUX || DETECT_OS_BSD)
       screen->info.have_KHR_external_memory_fd &&
       screen->info.have_EXT_external_memory_dma_buf &&
       screen->info.have_EXT_queue_family_foreign
-      ? DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT: 0;
+      ? DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT : 0;
 #else
       0;
 #endif
@@ -1236,34 +1324,34 @@ zink_init_screen_caps(struct zink_screen *screen)
    caps->min_line_width =
    caps->min_line_width_aa =
       screen->info.feats.features.wideLines ?
-      MAX2(screen->info.props.limits.lineWidthRange[0], 0.01): 1.0f;
+      MAX2(screen->info.props.limits.lineWidthRange[0], 0.01) : 1.0f;
 
    caps->min_point_size =
    caps->min_point_size_aa =
       screen->info.feats.features.largePoints ?
-      MAX2(screen->info.props.limits.pointSizeRange[0], 0.01): 1.0f;
+      MAX2(screen->info.props.limits.pointSizeRange[0], 0.01) : 1.0f;
 
    caps->line_width_granularity =
       screen->info.feats.features.wideLines ?
-      screen->info.props.limits.lineWidthGranularity: 0.1f;
+      screen->info.props.limits.lineWidthGranularity : 0.1f;
 
    caps->point_size_granularity =
       screen->info.feats.features.largePoints ?
-      screen->info.props.limits.pointSizeGranularity: 0.1f;
+      screen->info.props.limits.pointSizeGranularity : 0.1f;
 
    caps->max_line_width =
    caps->max_line_width_aa =
       screen->info.feats.features.wideLines ?
-      screen->info.props.limits.lineWidthRange[1]: 1.0f;
+      screen->info.props.limits.lineWidthRange[1] : 1.0f;
 
    caps->max_point_size =
    caps->max_point_size_aa =
       screen->info.feats.features.largePoints ?
-      screen->info.props.limits.pointSizeRange[1]: 1.0f;
+      screen->info.props.limits.pointSizeRange[1] : 1.0f;
 
    caps->max_texture_anisotropy =
       screen->info.feats.features.samplerAnisotropy ?
-      screen->info.props.limits.maxSamplerAnisotropy: 1.0f;
+      screen->info.props.limits.maxSamplerAnisotropy : 1.0f;
 
    caps->max_texture_lod_bias = screen->info.props.limits.maxSamplerLodBias;
 
@@ -1399,7 +1487,7 @@ zink_is_format_supported(struct pipe_screen *pscreen,
    }
 
    /* always use superset to determine feature support */
-   VkFormat vkformat = zink_get_format(screen, format == PIPE_FORMAT_A8_UNORM ? zink_format_get_emulated_alpha(format): format);
+   VkFormat vkformat = zink_get_format(screen, format == PIPE_FORMAT_A8_UNORM ? zink_format_get_emulated_alpha(format) : format);
    if (vkformat == VK_FORMAT_UNDEFINED)
       return false;
 
@@ -1462,7 +1550,7 @@ zink_is_format_supported(struct pipe_screen *pscreen,
          bool need_2D = false;
          if (util_format_is_depth_or_stencil(format))
             need_2D |= screen->need_2D_zs;
-         info.type = need_2D ? VK_IMAGE_TYPE_2D: VK_IMAGE_TYPE_1D;
+         info.type = need_2D ? VK_IMAGE_TYPE_2D : VK_IMAGE_TYPE_1D;
          break;
       }
 
@@ -1760,6 +1848,7 @@ zink_destroy_screen(struct pipe_screen *pscreen)
       close(screen->drm_fd);
 
    slab_destroy_parent(&screen->transfer_pool);
+   simple_mtx_destroy(&screen->mfences_lock);
    ralloc_free(screen);
    glsl_type_singleton_decref();
 }
@@ -2260,6 +2349,89 @@ zink_internal_setup_moltenvk(struct zink_screen *screen)
    return true;
 }
 
+#ifdef DRM_FORMAT_MOD_APPLE_INTERCHANGE
+static const VkDrmFormatModifierPropertiesEXT *
+find_modifier_props(const struct zink_modifier_props *props, uint64_t modifier)
+{
+   for (unsigned i = 0; i < props->drmFormatModifierCount; i++) {
+      if (props->pDrmFormatModifierProperties[i].drmFormatModifier == modifier)
+         return &props->pDrmFormatModifierProperties[i];
+   }
+   return NULL;
+}
+#endif
+
+/* P010 and P030 have no Vulkan format here, so DRI imports them as one R16
+ * and one R16G16 image (dri2_yuv_dma_buf_supported()). Their modifier list
+ * is empty, which leaves non-linear dma-bufs of them unimportable. List
+ * DRM_FORMAT_MOD_APPLE_INTERCHANGE for them when both plane formats take it,
+ * with LINEAR first for P010 when both take that too. Drivers without the
+ * Interchange modifier keep the empty list.
+ *
+ * Runs once at screen creation, before the screen is published, so the
+ * tables are immutable afterwards and never replaced under a reader.
+ */
+static bool
+init_lowered_yuv_modifier_props(struct zink_screen *screen,
+                                enum pipe_format pformat)
+{
+#ifndef DRM_FORMAT_MOD_APPLE_INTERCHANGE
+   return false;
+#else
+   assert(pformat == PIPE_FORMAT_P010 || pformat == PIPE_FORMAT_P030);
+   assert(!screen->format_props_init[pformat]);
+   if (!screen->info.have_EXT_image_drm_format_modifier)
+      return false;
+
+   const struct zink_modifier_props *y =
+      zink_get_modifier_props(screen, PIPE_FORMAT_R16_UNORM);
+   const struct zink_modifier_props *uv =
+      zink_get_modifier_props(screen, PIPE_FORMAT_R16G16_UNORM);
+   const uint64_t mods[] = {DRM_FORMAT_MOD_LINEAR,
+                            DRM_FORMAT_MOD_APPLE_INTERCHANGE};
+   VkDrmFormatModifierPropertiesEXT out[ARRAY_SIZE(mods)];
+   unsigned count = 0;
+   bool interchange = false;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(mods); i++) {
+      /* LINEAR only for P010: the R16/RG16 lowering reads a 16-bit
+       * container, which linear P030 (three 10-bit samples in 32 bits) is
+       * not. Interchange P030 is decoded to P010 samples by the driver.
+       */
+      if (mods[i] == DRM_FORMAT_MOD_LINEAR && pformat != PIPE_FORMAT_P010)
+         continue;
+      const VkDrmFormatModifierPropertiesEXT *py = find_modifier_props(y, mods[i]);
+      const VkDrmFormatModifierPropertiesEXT *puv = find_modifier_props(uv, mods[i]);
+      if (!py || !puv)
+         continue;
+      VkFormatFeatureFlags feats = py->drmFormatModifierTilingFeatures &
+                                   puv->drmFormatModifierTilingFeatures;
+      if (!(feats & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+         continue;
+      out[count++] = (VkDrmFormatModifierPropertiesEXT){
+         .drmFormatModifier = mods[i],
+         .drmFormatModifierPlaneCount = 2,
+         .drmFormatModifierTilingFeatures = feats,
+      };
+      interchange |= mods[i] == DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+   }
+   if (!interchange)
+      return false;
+
+   screen->modifier_props[pformat].pDrmFormatModifierProperties =
+      ralloc_array(screen, VkDrmFormatModifierPropertiesEXT, count);
+   if (!screen->modifier_props[pformat].pDrmFormatModifierProperties) {
+      screen->modifier_props[pformat].drmFormatModifierCount = 0;
+      return false;
+   }
+   memcpy(screen->modifier_props[pformat].pDrmFormatModifierProperties, out,
+          count * sizeof(out[0]));
+   screen->modifier_props[pformat].drmFormatModifierCount = count;
+   screen->format_props_init[pformat] = true;
+   return true;
+#endif
+}
+
 void
 zink_init_format_props(struct zink_screen *screen, enum pipe_format pformat)
 {
@@ -2428,6 +2600,8 @@ static void
 populate_format_props(struct zink_screen *screen)
 {
    zink_init_format_props(screen, PIPE_FORMAT_A8_UNORM);
+   init_lowered_yuv_modifier_props(screen, PIPE_FORMAT_P010);
+   init_lowered_yuv_modifier_props(screen, PIPE_FORMAT_P030);
    check_vertex_formats(screen);
    VkImageFormatProperties image_props;
    VkResult ret = VKSCR(GetPhysicalDeviceImageFormatProperties)(screen->pdev, VK_FORMAT_D32_SFLOAT,
@@ -2524,14 +2698,14 @@ zink_create_exportable_semaphore(struct zink_screen *screen)
    if (sem)
       return sem;
    VkResult ret = VKSCR(CreateSemaphore)(screen->dev, &sci, NULL, &sem);
-   return ret == VK_SUCCESS ? sem: VK_NULL_HANDLE;
+   return ret == VK_SUCCESS ? sem : VK_NULL_HANDLE;
 }
 
 #if defined(HAVE_LIBDRM) && (DETECT_OS_LINUX || DETECT_OS_BSD)
 static int
 zink_resource_get_dma_buf(struct zink_screen *screen, struct zink_resource *res)
 {
-   if (res->obj->is_aux) {
+   if (res->obj->is_aux || res->obj->kept_dmabuf) {
       return os_dupfd_cloexec(res->obj->handle);
    } else {
       VkMemoryGetFdInfoKHR fd_info = {0};
@@ -2728,7 +2902,10 @@ zink_query_dmabuf_modifiers(struct pipe_screen *pscreen, enum pipe_format format
 {
    struct zink_screen *screen = zink_screen(pscreen);
    const struct zink_modifier_props *props = zink_get_modifier_props(screen, format);
+   /* max == 0 asks for the count; otherwise report what was written */
    *count = props->drmFormatModifierCount;
+   if (max > 0)
+      *count = MIN2(max, *count);
    for (int i = 0; i < MIN2(max, *count); i++) {
       modifiers[i] = props->pDrmFormatModifierProperties[i].drmFormatModifier;
       if (external_only)
@@ -2741,9 +2918,15 @@ zink_is_dmabuf_modifier_supported(struct pipe_screen *pscreen, uint64_t modifier
 {
    struct zink_screen *screen = zink_screen(pscreen);
    const struct zink_modifier_props *props = zink_get_modifier_props(screen, format);
-   for (unsigned i = 0; i < props->drmFormatModifierCount; i++)
-      if (props->pDrmFormatModifierProperties[i].drmFormatModifier == modifier)
+   for (unsigned i = 0; i < props->drmFormatModifierCount; i++) {
+      const VkDrmFormatModifierPropertiesEXT *mp = &props->pDrmFormatModifierProperties[i];
+      if (mp->drmFormatModifier == modifier) {
+         /* same rule as zink_query_dmabuf_modifiers */
+         if (external_only)
+            *external_only = !(mp->drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
          return true;
+      }
+   }
    return false;
 }
 
@@ -2795,7 +2978,7 @@ zink_get_sparse_texture_virtual_page_size(struct pipe_screen *pscreen,
    switch (target) {
    case PIPE_TEXTURE_1D:
    case PIPE_TEXTURE_1D_ARRAY:
-      type = (screen->need_2D_sparse || (screen->need_2D_zs && is_zs)) ? VK_IMAGE_TYPE_2D: VK_IMAGE_TYPE_1D;
+      type = (screen->need_2D_sparse || (screen->need_2D_zs && is_zs)) ? VK_IMAGE_TYPE_2D : VK_IMAGE_TYPE_1D;
       break;
 
    case PIPE_TEXTURE_2D:
@@ -2819,7 +3002,7 @@ zink_get_sparse_texture_virtual_page_size(struct pipe_screen *pscreen,
 
    VkImageUsageFlags use_flags = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                  VK_IMAGE_USAGE_STORAGE_BIT;
-   use_flags |= is_zs ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   use_flags |= is_zs ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
    VkImageUsageFlags flags = zink_get_format_props(screen, pformat)->optimalTilingFeatures & use_flags;
    if (zink_borealis_g17p(screen)) {
       /* Admit sparse textures per target/format. A missing page size is
@@ -2842,13 +3025,13 @@ zink_get_sparse_texture_virtual_page_size(struct pipe_screen *pscreen,
          &image_props);
       if (result != VK_SUCCESS ||
           !(image_props.sampleCounts &
-            (multi_sample ? VK_SAMPLE_COUNT_2_BIT: VK_SAMPLE_COUNT_1_BIT)))
+            (multi_sample ? VK_SAMPLE_COUNT_2_BIT : VK_SAMPLE_COUNT_1_BIT)))
          return 0;
    }
    VkSparseImageFormatProperties props[4]; //planar?
    unsigned prop_count = ARRAY_SIZE(props);
    VKSCR(GetPhysicalDeviceSparseImageFormatProperties)(screen->pdev, format, type,
-                                                       multi_sample ? VK_SAMPLE_COUNT_2_BIT: VK_SAMPLE_COUNT_1_BIT,
+                                                       multi_sample ? VK_SAMPLE_COUNT_2_BIT : VK_SAMPLE_COUNT_1_BIT,
                                                        flags,
                                                        VK_IMAGE_TILING_OPTIMAL,
                                                        &prop_count, props);
@@ -2857,7 +3040,7 @@ zink_get_sparse_texture_virtual_page_size(struct pipe_screen *pscreen,
       flags &= ~VK_IMAGE_USAGE_STORAGE_BIT;
       prop_count = ARRAY_SIZE(props);
       VKSCR(GetPhysicalDeviceSparseImageFormatProperties)(screen->pdev, format, type,
-                                                         multi_sample ? VK_SAMPLE_COUNT_2_BIT: VK_SAMPLE_COUNT_1_BIT,
+                                                         multi_sample ? VK_SAMPLE_COUNT_2_BIT : VK_SAMPLE_COUNT_1_BIT,
                                                          flags,
                                                          VK_IMAGE_TILING_OPTIMAL,
                                                          &prop_count, props);
@@ -2877,7 +3060,7 @@ zink_get_sparse_texture_virtual_page_size(struct pipe_screen *pscreen,
    return 1;
 hack_it_up:
    {
-      const int (*page_sizes)[3] = target == PIPE_TEXTURE_3D ? page_size_3d: page_size_2d;
+      const int (*page_sizes)[3] = target == PIPE_TEXTURE_3D ? page_size_3d : page_size_2d;
       int blk_size = util_format_get_blocksize(pformat);
 
       if (size) {
@@ -2909,18 +3092,79 @@ get_device(struct zink_screen *screen, VkDeviceCreateInfo *dci)
       return zdev;
    }
 
+   bool high_requested = false;
+   for (unsigned i = 0; i < dci->queueCreateInfoCount; i++)
+      high_requested |= dci->pQueueCreateInfos[i].pNext != NULL;
+   /* every context runs on the graphics queue, pQueueCreateInfos[0] */
+   VkQueueGlobalPriorityKHR global_priority =
+      dci->pQueueCreateInfos[0].pNext ? VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR :
+                                        VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
    VkResult result = VKSCR(CreateDevice)(screen->pdev, dci, NULL, &dev);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS && high_requested) {
+      /* The driver refused the HIGH global priority. NOT_PERMITTED is the
+       * expected answer for a caller without the privilege for it, so only
+       * report other errors. Retry with the default priority.
+       */
+      if (result != VK_ERROR_NOT_PERMITTED_KHR)
+         mesa_logw("ZINK: vkCreateDevice failed with the HIGH global queue "
+                   "priority (%s), retrying with the default",
+                   vk_Result_to_str(result));
+      VkDeviceQueueCreateInfo *qci = (VkDeviceQueueCreateInfo *)dci->pQueueCreateInfos;
+      for (unsigned i = 0; i < dci->queueCreateInfoCount; i++)
+         qci[i].pNext = NULL;
+      global_priority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+      result = VKSCR(CreateDevice)(screen->pdev, dci, NULL, &dev);
+   }
+   if (result != VK_SUCCESS) {
       mesa_loge("ZINK: vkCreateDevice failed (%s)", vk_Result_to_str(result));
+      /* do not cache the failure: a later screen may still succeed */
+      simple_mtx_unlock(&device_lock);
+      return NULL;
+   }
 
    struct zink_device *zdev = malloc(sizeof(struct zink_device));
    zdev->refcount = 1;
    zdev->pdev = screen->pdev;
    zdev->dev = dev;
+   zdev->global_priority = global_priority;
    simple_mtx_init(&zdev->queue_lock, mtx_plain);
    _mesa_set_add(&device_table, zdev);
    simple_mtx_unlock(&device_lock);
    return zdev;
+}
+
+/* Whether the queue family offers the HIGH global priority. */
+static bool
+queue_family_has_high_global_priority(struct zink_screen *screen, uint32_t family)
+{
+   if ((!screen->info.have_vulkan14 && !screen->info.have_KHR_global_priority) ||
+       !VKSCR(GetPhysicalDeviceQueueFamilyProperties2))
+      return false;
+
+   uint32_t num_families = 0;
+   VKSCR(GetPhysicalDeviceQueueFamilyProperties2)(screen->pdev, &num_families, NULL);
+   if (family >= num_families)
+      return false;
+
+   VkQueueFamilyProperties2 *props = calloc(num_families, sizeof(*props));
+   VkQueueFamilyGlobalPriorityPropertiesKHR *prios = calloc(num_families, sizeof(*prios));
+   bool high = false;
+   if (props && prios) {
+      for (uint32_t i = 0; i < num_families; i++) {
+         props[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+         props[i].pNext = &prios[i];
+         prios[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR;
+      }
+      VKSCR(GetPhysicalDeviceQueueFamilyProperties2)(screen->pdev, &num_families, props);
+
+      const VkQueueFamilyGlobalPriorityPropertiesKHR *prio = &prios[family];
+      for (uint32_t j = 0; j < MIN2(prio->priorityCount, VK_MAX_GLOBAL_PRIORITY_SIZE_KHR); j++)
+         high |= prio->priorities[j] == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
+   }
+
+   free(props);
+   free(prios);
+   return high;
 }
 
 static struct zink_device*
@@ -2931,17 +3175,45 @@ zink_create_logical_device(struct zink_screen *screen)
       screen->gfx_queue,
       screen->sparse_queue,
    };
-   float dummy = 0.0f;
-   for (unsigned i = 0; i < ARRAY_SIZE(qci); i++) {
-      qci[i].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-      qci[i].queueFamilyIndex = queues[i];
-      qci[i].queueCount = 1;
-      qci[i].pQueuePriorities = &dummy;
-   }
+   /* Vulkan reads 0.0 as the lowest relative priority, and a driver may map
+    * it to its lowest scheduling class, which puts every zink client (a
+    * compositor too) below plain Vulkan applications. Ask for the top
+    * relative priority instead; it is only a hint within the class.
+    */
+   float queue_priority = 1.0f;
 
    unsigned num_queues = 1;
    if (screen->sparse_queue != screen->gfx_queue)
       num_queues++;
+
+   /* zink has one queue for all contexts of a screen, so a compositor and
+    * its clients only get scheduled apart through the global priority
+    * class. Vulkan has no capability bit for whether the kernel restricts
+    * HIGH to privileged callers, and where any client may get it, asking
+    * for it on every screen puts ordinary clients in the compositor's
+    * class. Borealis passes the request to the kernel, which grants HIGH
+    * only to a caller with CAP_SYS_NICE, the DRM master, or the active KMS
+    * master on a split display card, and returns
+    * VK_ERROR_NOT_PERMITTED_KHR to everyone else; get_device() then
+    * retries with the default priority. So ask for HIGH only on Borealis,
+    * and only in the queue families that offer it.
+    */
+   VkDeviceQueueGlobalPriorityCreateInfoKHR gprio = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
+      .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR,
+   };
+   bool kernel_gates_high = zink_driverid(screen) == VK_DRIVER_ID_AURORA_BOREALIS ||
+                            zink_driverid(screen) == VK_DRIVER_ID_MESA_HONEYKRISP;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(qci); i++) {
+      qci[i].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+      if (kernel_gates_high && i < num_queues &&
+          queue_family_has_high_global_priority(screen, queues[i]))
+         qci[i].pNext = &gprio;
+      qci[i].queueFamilyIndex = queues[i];
+      qci[i].queueCount = 1;
+      qci[i].pQueuePriorities = &queue_priority;
+   }
 
    VkDeviceCreateInfo dci = {0};
    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -3027,6 +3299,8 @@ init_driver_workarounds(struct zink_screen *screen)
    case VK_DRIVER_ID_MESA_NVK:
    case VK_DRIVER_ID_MESA_KOSMICKRISP:
    case VK_DRIVER_ID_QUALCOMM_PROPRIETARY:
+   case VK_DRIVER_ID_MESA_HONEYKRISP:
+   case VK_DRIVER_ID_AURORA_BOREALIS:
       screen->driver_workarounds.implicit_sync = false;
       break;
    default:
@@ -3037,9 +3311,9 @@ init_driver_workarounds(struct zink_screen *screen)
        zink_debug & (ZINK_DEBUG_COMPACT | ZINK_DEBUG_NOSHOBJ))
       screen->info.have_EXT_shader_object = false;
    /* G6 track H: G18_ZINK_OFF=<name,...> stops zink from using these
-    * extensions (the device keeps them), to find which path loses the D3D11 triangle on the M6 */
+    * extensions (the device keeps them), for bisecting Windows D3D10/11 UMD paths */
    {
-      const char *off = getenv("G18_ZINK_OFF");
+      const char *off = os_get_option("G18_ZINK_OFF");
       if (off) {
 #define G18_OFF(n, f) if (strstr(off, n)) { screen->info.f = false; mesa_logw("G18_ZINK_OFF: %s off", n); }
          G18_OFF("vids", have_EXT_vertex_input_dynamic_state)
@@ -3331,11 +3605,14 @@ init_driver_workarounds(struct zink_screen *screen)
     * it and recreate an image with it before a draw or copy first reads the
     * image while writing it (zink_update_lazy_feedback_loops()).
     *
-    * Only G17P compresses on this rule; other Borealis parts keep the
-    * usage on every render target.
+    * Follow the driver's own host-image-copy layout query so every Borealis
+    * device with unified image layouts whose colour compression is disabled by
+    * ATTACHMENT_FEEDBACK_LOOP usage selects lazy feedback-loop usage, while
+    * devices without unified layouts (AGX2, G15) or without colour compression
+    * (G16) keep the usage on every render target.
     */
    screen->driver_workarounds.lazy_feedback_loop_usage =
-      zink_borealis_g17p(screen) &&
+      zink_borealis_color_feedback_disables_compression(screen) &&
       screen->driver_workarounds.general_layout &&
       screen->info.have_EXT_attachment_feedback_loop_layout;
 
@@ -3364,6 +3641,36 @@ static void
 disable_features(struct zink_screen *screen)
 {
    screen->info.mesh_feats.primitiveFragmentShadingRateMeshShader = false;
+
+   screen->pdev_robustness.buffer_access = screen->info.feats.features.robustBufferAccess;
+   screen->pdev_robustness.buffer_access2 = screen->info.rb2_feats.robustBufferAccess2;
+   screen->pdev_robustness.image_access = screen->info.rb_image_feats.robustImageAccess ||
+                                          (screen->info.have_vulkan13 && screen->info.feats13.robustImageAccess);
+   screen->pdev_robustness.image_access2 = screen->info.rb2_feats.robustImageAccess2;
+
+   /* Use VK_EXT_pipeline_robustness (promoted to Vulkan 1.4) to keep robustness
+    * disabled at device scope and enable it only on pipelines created for robust
+    * contexts. When descriptor buffers are enabled, ensure non-robust and robust
+    * descriptor sizes match so descriptor buffer allocation stays uniform.
+    */
+   bool db_robust_sizes_match =
+      !screen->info.have_EXT_descriptor_buffer ||
+      (screen->info.db_props.uniformBufferDescriptorSize ==
+       screen->info.db_props.robustUniformBufferDescriptorSize &&
+       screen->info.db_props.storageBufferDescriptorSize ==
+       screen->info.db_props.robustStorageBufferDescriptorSize &&
+       screen->info.db_props.uniformTexelBufferDescriptorSize ==
+       screen->info.db_props.robustUniformTexelBufferDescriptorSize &&
+       screen->info.db_props.storageTexelBufferDescriptorSize ==
+       screen->info.db_props.robustStorageTexelBufferDescriptorSize);
+   if (screen->info.have_EXT_pipeline_robustness && db_robust_sizes_match) {
+      screen->have_pipeline_robustness = true;
+      screen->info.feats.features.robustBufferAccess = VK_FALSE;
+      screen->info.rb2_feats.robustBufferAccess2 = VK_FALSE;
+      screen->info.rb_image_feats.robustImageAccess = VK_FALSE;
+      screen->info.feats13.robustImageAccess = VK_FALSE;
+      screen->info.rb2_feats.robustImageAccess2 = VK_FALSE;
+   }
 }
 
 static void
@@ -3457,7 +3764,7 @@ zink_create_semaphore(struct zink_screen *screen)
    if (sem)
       return sem;
    VkResult ret = VKSCR(CreateSemaphore)(screen->dev, &sci, NULL, &sem);
-   return ret == VK_SUCCESS ? sem: VK_NULL_HANDLE;
+   return ret == VK_SUCCESS ? sem : VK_NULL_HANDLE;
 }
 
 void
@@ -3556,6 +3863,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
 
    screen->driver_name_is_inferred = config && config->driver_name_is_inferred;
    screen->drm_fd = -1;
+   simple_mtx_init(&screen->mfences_lock, mtx_plain);
 
    glsl_type_singleton_init_or_ref();
    zink_debug = debug_get_option_zink_debug();
@@ -3576,10 +3884,10 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
     * vk_icdGetInstanceProcAddr; vkGetDeviceProcAddr is resolved once the instance exists. */
    const char *icd_path = os_get_option("ZINK_VULKAN_ICD");
    bool direct_icd = icd_path && *icd_path;
-   screen->loader_lib = util_dl_open(direct_icd ? icd_path: VK_LIBNAME);
+   screen->loader_lib = util_dl_open(direct_icd ? icd_path : VK_LIBNAME);
    if (!screen->loader_lib) {
       if (!screen->driver_name_is_inferred)
-         mesa_loge("ZINK: failed to load %s", direct_icd ? icd_path: VK_LIBNAME);
+         mesa_loge("ZINK: failed to load %s", direct_icd ? icd_path : VK_LIBNAME);
       goto fail;
    }
 
@@ -3774,10 +4082,12 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    disable_features(screen);
 
    struct zink_device *zdev = zink_create_logical_device(screen);
-   if (!zdev->dev)
+   if (!zdev)
       goto fail;
    screen->dev = zdev->dev;
    screen->queue_lock = &zdev->queue_lock;
+   /* a device reused from device_table keeps the priority it was made with */
+   screen->queue_global_priority = zdev->global_priority;
 
    vk_device_uncompacted_dispatch_table_load(&screen->vk.device,
                                              screen->vk_GetDeviceProcAddr,
@@ -3960,7 +4270,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
          zink_descriptor_mode = ZINK_DESCRIPTOR_MODE_LAZY;
 	 break;
       default:
-         zink_descriptor_mode = can_db ? ZINK_DESCRIPTOR_MODE_DB: ZINK_DESCRIPTOR_MODE_LAZY;
+         zink_descriptor_mode = can_db ? ZINK_DESCRIPTOR_MODE_DB : ZINK_DESCRIPTOR_MODE_LAZY;
       }
    }
    if (zink_descriptor_mode == ZINK_DESCRIPTOR_MODE_DB) {
@@ -3983,6 +4293,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
 
    simple_mtx_init(&screen->free_batch_states_lock, mtx_plain);
    simple_mtx_init(&screen->active_batch_states_lock, mtx_plain);
+   simple_mtx_init(&screen->submit_lock, mtx_plain);
    simple_mtx_init(&screen->dt_lock, mtx_plain);
 
    util_idalloc_mt_init_tc(&screen->buffer_ids);
@@ -4126,7 +4437,7 @@ struct pipe_screen *
 zink_win32_create_screen(uint64_t adapter_luid)
 {
    struct zink_screen *ret = zink_internal_create_screen(NULL, -1, -1, adapter_luid);
-   return ret ? &ret->base: NULL;
+   return ret ? &ret->base : NULL;
 }
 
 void VKAPI_PTR zink_stub_function_not_loaded()

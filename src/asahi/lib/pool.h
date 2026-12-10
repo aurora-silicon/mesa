@@ -16,8 +16,14 @@
  * batch for transient structures. In Vulkan, it may be owned by e.g. the
  * command pool */
 
-/* Backing slab size used by agx_pool_init(prealloc=true) and new slabs. */
+/* Backing slab size used by agx_pool_init(prealloc=true) and new slabs.
+ * Windows D3DKMT uses 1 MiB slabs to reduce allocation churn; other platforms
+ * keep upstream's 256 KiB slab size. */
+#ifdef _WIN32
 #define AGX_POOL_SLAB_SIZE (1024 * 1024)
+#else
+#define AGX_POOL_SLAB_SIZE (256 * 1024)
+#endif
 
 struct agx_pool {
    /* Parent device for allocation */
@@ -30,7 +36,7 @@ struct agx_pool {
    struct agx_bo *transient_bo;
 
    /* Within the topmost transient BO, how much has been used? */
-   unsigned transient_offset;
+   size_t transient_offset;
 
    /* BO flags to use in the pool */
    unsigned create_flags;
@@ -40,6 +46,14 @@ struct agx_pool {
 
    /* Label for pool allocations */
    const char *label;
+
+   /* Set when an allocation could not get GPU memory (agx_pool_fail), or by
+    * the owner when its own GPU allocation failed. The owner must not let the
+    * GPU see anything recorded since. Cleared only by the owner. */
+   bool failed;
+
+   /* Host memory handed out after a failure, freed by agx_pool_cleanup */
+   struct util_dynarray host;
 };
 
 void agx_pool_init_size(struct agx_pool *pool, struct agx_device *dev,
@@ -50,6 +64,8 @@ void agx_pool_init(struct agx_pool *pool, struct agx_device *dev,
                    const char *label, unsigned create_flags, bool prealloc);
 
 void agx_pool_cleanup(struct agx_pool *pool);
+
+void *agx_pool_fail(struct agx_pool *pool, size_t sz);
 
 struct agx_ptr agx_pool_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
                                               unsigned alignment,

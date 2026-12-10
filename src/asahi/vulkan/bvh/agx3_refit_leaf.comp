@@ -29,17 +29,38 @@ spirv_execution_mode(extensions = ["SPV_KHR_float_controls"],
                      SpvExecutionModeSignedZeroInfNanPreserve, 32);
 
 layout(local_size_x = 64) in;
+#ifdef HK_AGX3_REFIT_BATCHED
+layout(push_constant) uniform CONSTS { hk_agx3_refit_leaf_batch_args batch; };
+#else
 layout(push_constant) uniform CONSTS { hk_agx3_refit_leaf_args args; };
+#endif
 
 void
 main()
 {
+#ifdef HK_AGX3_REFIT_BATCHED
+   uint wg, wg_count;
+   uint task = hk_agx3_batch_find_task(batch.group_ends, batch.count,
+                                       batch.base_group + gl_WorkGroupID.x,
+                                       wg, wg_count);
+   hk_agx3_refit_leaf_args args =
+      DEREF(INDEX(hk_agx3_refit_leaf_args, batch.tasks, task));
+   uint id = wg * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+#else
    uint id = gl_GlobalInvocationID.x;
+#endif
    if (id >= args.primitive_count)
       return;
-   hk_agx3_refit_state refit = DEREF(REF(hk_agx3_refit_state)(args.refit));
-   uint64_t slots = refit.retained +
-                    uint64_t(HK_AGX3_RETAINED_SLOTS(refit.job_count, args.leaf_bound));
+   libagx_gen1_as_metadata live =
+      DEREF(REF(libagx_gen1_as_metadata)(args.metadata));
+   if (live.retained_bytes == 0ul || live.native_base == 0ul)
+      return;
+   uint64_t source = live.native_base + live.retained_offset;
+   uint jobs = DEREF(REF(hk_agx3_retained_state)(source)).job_count;
+   if (jobs == 0u || jobs > live.node_bound)
+      return;
+   uint64_t slots = source +
+                    uint64_t(HK_AGX3_RETAINED_SLOTS(jobs, args.leaf_bound));
    uint slot = DEREF(INDEX(uint32_t, slots, args.geometry.first_id + id));
    if (slot == ~0u)
       return;

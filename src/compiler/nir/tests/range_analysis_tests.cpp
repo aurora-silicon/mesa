@@ -298,6 +298,70 @@ TEST_F(unsigned_upper_bound_test, loop_phi_bcsel)
    _mesa_hash_table_destroy(range_ht, NULL);
 }
 
+TEST_F(unsigned_upper_bound_test, global_invocation_id_overflow)
+{
+   options.max_workgroup_invocations = 1024;
+   options.max_workgroup_count[0] = 0x7fffffffu;
+   options.max_workgroup_count[1] = 65535u;
+   options.max_workgroup_count[2] = 65535u;
+
+   nir_def *gid = nir_load_global_invocation_id(b, 32);
+   nir_store_global(b, gid, nir_undef(b, 1, 64));
+   nir_validate_shader(b->shader, NULL);
+
+   /* Fixed odd workgroup_size[0] = 3 with max_workgroup_count[0] = 0x7fffffff
+    * must saturate to UINT32_MAX rather than wrapping 3 * 0x7fffffff - 1 to
+    * 0x7ffffffc (<= INT32_MAX). */
+   b->shader->info.workgroup_size_variable = false;
+   b->shader->info.workgroup_size[0] = 3;
+   b->shader->info.workgroup_size[1] = 3;
+   b->shader->info.workgroup_size[2] = 1;
+   {
+      struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
+      EXPECT_EQ(nir_unsigned_upper_bound(b->shader, range_ht,
+                                         nir_get_scalar(gid, 0)),
+                UINT32_MAX);
+      EXPECT_EQ(nir_unsigned_upper_bound(b->shader, range_ht,
+                                         nir_get_scalar(gid, 1)),
+                3u * 65535u - 1u);
+      EXPECT_EQ(nir_unsigned_upper_bound(b->shader, range_ht,
+                                         nir_get_scalar(gid, 2)),
+                65534u);
+      _mesa_hash_table_destroy(range_ht, NULL);
+   }
+
+   /* Non-overflowing fixed workgroup sizes remain tight. */
+   b->shader->info.workgroup_size[0] = 1;
+   {
+      struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
+      EXPECT_EQ(nir_unsigned_upper_bound(b->shader, range_ht,
+                                         nir_get_scalar(gid, 0)),
+                0x7ffffffeu);
+      _mesa_hash_table_destroy(range_ht, NULL);
+   }
+   b->shader->info.workgroup_size[0] = 2;
+   {
+      struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
+      EXPECT_EQ(nir_unsigned_upper_bound(b->shader, range_ht,
+                                         nir_get_scalar(gid, 0)),
+                0xfffffffdu);
+      _mesa_hash_table_destroy(range_ht, NULL);
+   }
+
+   /* Variable workgroup size saturates on X and remains tight on Y. */
+   b->shader->info.workgroup_size_variable = true;
+   {
+      struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
+      EXPECT_EQ(nir_unsigned_upper_bound(b->shader, range_ht,
+                                         nir_get_scalar(gid, 0)),
+                UINT32_MAX);
+      EXPECT_EQ(nir_unsigned_upper_bound(b->shader, range_ht,
+                                         nir_get_scalar(gid, 1)),
+                1024u * 65535u - 1u);
+      _mesa_hash_table_destroy(range_ht, NULL);
+   }
+}
+
 TEST_F(ssa_def_bits_used_test, ubfe_ibfe)
 {
    nir_def *load1 = nir_load_global(b, 1, 32, nir_undef(b, 1, 64));
@@ -478,4 +542,44 @@ TEST_F(num_lsb_zero_test, address_multiply)
       }
    }
    ralloc_free(cache);
+}
+
+/* The array cache nir_opt_algebraic uses answers like a hash table: through a
+ * loop phi's cycle, for components above 3, and after a clear. */
+TEST_F(num_lsb_zero_test, cache_matches_hash_table)
+{
+   nir_def *four = nir_imm_int(b, 4);
+   nir_def *wide = nir_load_global(b, 8, 32, nir_imm_int64(b, 0x10000));
+
+   nir_phi_instr *const phi = nir_phi_instr_create(b->shader);
+   nir_def_init(&phi->instr, &phi->def, 1, 32);
+
+   nir_push_loop(b);
+   nir_def *next = nir_iadd_imm(b, &phi->def, 8);
+   nir_pop_loop(b, NULL);
+
+   nir_phi_instr_add_src(phi, nir_def_block(four), four);
+   nir_phi_instr_add_src(phi, nir_def_block(next), next);
+   b->cursor = nir_before_instr(nir_def_instr(next));
+   nir_builder_instr_insert(b, &phi->instr);
+   nir_def *shifted = nir_ishl_imm(b, nir_channel(b, wide, 6), 3);
+
+   nir_validate_shader(b->shader, NULL);
+
+   nir_scalar scalars[] = {
+      nir_get_scalar(&phi->def, 0), nir_get_scalar(next, 0),
+      nir_get_scalar(wide, 1), nir_get_scalar(wide, 5),
+      nir_get_scalar(shifted, 0),
+   };
+
+   nir_num_lsb_cache cache = {};
+   for (unsigned round = 0; round < 2; round++) {
+      struct hash_table *ht = _mesa_pointer_hash_table_create(NULL);
+      for (nir_scalar s : scalars)
+         EXPECT_EQ(nir_def_num_lsb_zero_cached(&cache, s), nir_def_num_lsb_zero(ht, s));
+      EXPECT_EQ(nir_def_num_lsb_zero_cached(&cache, scalars[4]), 3);
+      _mesa_hash_table_destroy(ht, NULL);
+      nir_num_lsb_cache_clear(&cache);
+   }
+   nir_num_lsb_cache_fini(&cache);
 }
