@@ -184,6 +184,18 @@ enum agx_chip_record {
    /* The strong CDM flush (flags 5) as a record of its own, not only as the
     * tail of a launch (hk_cdm_flush_recorded()). */
    AGX_RECORD_CDM_STANDALONE_FLUSH = 1 << 25,
+   /* A compute command whose whole stream is the plain strong barrier
+    * (flags 5, 0x60001560) and the terminator, with no launch: the bare
+    * timestamp carrier of stamp_carrier_launch_cs(), and queue->ts_carrier_bo,
+    * which carries unordered start stamps and the render packer's overflow
+    * stamps. Hardware results on G17P (J616C, mesa#2119) and on the M5
+    * parts, whose unordered start stamps have always used ts_carrier_bo. On
+    * G15S that command never completes: the compute pipe makes no
+    * completion-stamp progress and the kernel fail-stops the GPU
+    * (mesa#2233). The other native chips have no result with it, so their
+    * carriers keep a launch and the render packer gives them no overflow
+    * stamps. */
+   AGX_RECORD_CDM_BARRIER_ONLY_COMMAND = 1 << 26,
 };
 
 /* AGX2 chips that use the genxml 8-byte non-returning VDM_STREAM_LINK. */
@@ -205,7 +217,8 @@ enum agx_chip_record {
 #define AGX_RECORDS_M5                                                         \
    (AGX_RECORDS_G15_G17 | AGX_RECORD_PPP_HAL300_DEPTH_STENCIL |                \
     AGX_RECORD_PPP_HAL300_DEPTH_BIAS_SCISSOR |                                 \
-    AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY | AGX_RECORD_CDM_SECONDARY_BARRIER)
+    AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY | AGX_RECORD_CDM_SECONDARY_BARRIER |   \
+    AGX_RECORD_CDM_BARRIER_ONLY_COMMAND)
 
 /* G18G has the records its J873 native captures contain plus the direct 8-byte
  * HAL300 VDM stream link verified on J873g hardware. The tessellate codec
@@ -333,7 +346,8 @@ enum agx_chip_quirk {
    X(G16C, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, DUAL, NONE,              \
      AGX_RECORDS_G15_G17, 0, __VA_ARGS__)                                      \
    X(G17P, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, DUAL, NATIVE_AGX3,       \
-     AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY,                \
+     AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY |               \
+        AGX_RECORD_CDM_BARRIER_ONLY_COMMAND,                                   \
      AGX_QUIRKS_G17P, __VA_ARGS__)                                             \
    X(G17A, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, NONE, UNKNOWN, NONE, 0, 0,     \
      __VA_ARGS__)                                                              \
@@ -1186,12 +1200,12 @@ agx_chip_has_feedback_loop_dynamic_state(enum agx_chip chip)
 /* Whether VK_EXT_depth_clip_control (and
  * extendedDynamicState3DepthClipNegativeOneToOne) is qualified on this chip.
  * Lowered in NIR (agx_nir_lower_clip_m1_1) via the shared root table across
- * AGX2, native AGX3, and AGX3C/HAL300 (M5: G17G/G17S/G17C). Other HAL300
- * encodings such as AGX3D (G18G) stay off until qualified on their hardware. */
+ * AGX2, native AGX3, M5 (G17G/G17S/G17C/G17D), and AGX3D (G18G). */
 static inline bool
 agx_chip_has_depth_clip_control(enum agx_chip chip)
 {
-   return !agx_chip_hal300_path(chip) || agx_chip_g17_m5(chip);
+   return !agx_chip_hal300_path(chip) || agx_chip_g17_m5(chip) ||
+          chip == AGX_CHIP_G18G;
 }
 
 /* Whether Borealis enables shader-reconstructed single-plane packed 4:2:2
@@ -1287,7 +1301,8 @@ agx_chip_has_patch_list_restart(enum agx_chip chip)
 static inline bool
 agx_chip_has_astc_hdr(enum agx_chip chip)
 {
-   return !agx_chip_hal300_path(chip) || agx_chip_g17_m5(chip);
+   return !agx_chip_hal300_path(chip) || agx_chip_g17_m5(chip) ||
+          chip == AGX_CHIP_G18G;
 }
 
 /*
