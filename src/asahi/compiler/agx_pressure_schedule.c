@@ -4087,32 +4087,41 @@ agx_ilp_schedule(agx_context *ctx)
                         AGX_ILP_FS_SAMPLE_SLACK);
                   if (m5_compute && !ctx->key->dev.emit_agx3d &&
                       !m5_small_compute_samples && !ctx->ra_budget_cut &&
+                      !(ctx->out && ctx->out->uses_ray_traversal) &&
                       load_budget < budget && load_budget > 4) {
-                     /* When a sampled compute cap constrains load_budget
-                      * (e.g. 144 halves), ilp_dynamic_growth() subtracts
-                      * AGX_ILP_FS_SAMPLE_SLACK (16) down to 128, leaving loops
-                      * near ~108 halves without enough room for even a 2-3
-                      * sample window. Allow the bounded sample ladder up to
-                      * load_budget - 4 under strict modeled RA demand so
-                      * texture gathers overlap without spilling. */
-                     const signed tight_sample_cap = (signed)load_budget - 4;
-                     const signed ra_peak =
-                        ra_size16 ? ilp_block_ra_demand(ctx, block, ra_size16,
-                                                        memctx)
-                                  : peak;
-                     if (tight_sample_cap > ra_peak && tight_sample_cap > peak) {
-                        const signed tight_growth = MIN2(
-                           MIN2(tight_sample_cap - peak,
-                                tight_sample_cap - ra_peak),
-                           (signed)(MIN2(sample_halves,
-                                         AGX_ILP_FS_SAMPLE_HALVES) +
-                                    AGX_ILP_FS_SAMPLE_SLACK));
-                        if (tight_growth > sample_growth) {
-                           sample_growth = tight_growth;
-                           if (ra_size16) {
-                              sample_cap = tight_sample_cap;
-                              sample_sizes = ra_size16;
-                              sample_strict_ra = true;
+                     /* When a TIGHT/LOOSE sampled compute cap constrains
+                      * load_budget (e.g. 144 halves), ilp_dynamic_growth()
+                      * subtracts AGX_ILP_FS_SAMPLE_SLACK (16) down to 128,
+                      * leaving loops near ~108 halves without enough room for
+                      * even a 2-3 sample window. Allow the bounded sample
+                      * ladder up to load_budget - 4 under strict modeled RA
+                      * demand so texture gathers overlap without spilling,
+                      * while leaving DENSE (136-half) trials untouched so they
+                      * do not spill down a tier. */
+                     unsigned cap_level = ctx->sampled_cap_level;
+                     const unsigned actual_cap =
+                        agx_sampled_compute_cap_for_ctx(ctx, &cap_level);
+                     if (actual_cap && cap_level != AGX_SAMPLED_CAP_DENSE) {
+                        const signed tight_sample_cap = (signed)load_budget - 4;
+                        const signed ra_peak =
+                           ra_size16 ? ilp_block_ra_demand(ctx, block,
+                                                           ra_size16, memctx)
+                                     : peak;
+                        if (tight_sample_cap > ra_peak &&
+                            tight_sample_cap > peak) {
+                           const signed tight_growth = MIN2(
+                              MIN2(tight_sample_cap - peak,
+                                   tight_sample_cap - ra_peak),
+                              (signed)(MIN2(sample_halves,
+                                            AGX_ILP_FS_SAMPLE_HALVES) +
+                                       AGX_ILP_FS_SAMPLE_SLACK));
+                           if (tight_growth > sample_growth) {
+                              sample_growth = tight_growth;
+                              if (ra_size16) {
+                                 sample_cap = tight_sample_cap;
+                                 sample_sizes = ra_size16;
+                                 sample_strict_ra = true;
+                              }
                            }
                         }
                      }

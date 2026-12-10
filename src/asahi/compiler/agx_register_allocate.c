@@ -5602,6 +5602,7 @@ cleanup:
 #define AGX_SAMPLED_CAP_MAX_SPILL_B        192u
 #define AGX_SAMPLED_CAP_MAX_SCALAR_SPILLS  48u
 #define AGX_SAMPLED_CAP_MAX_SCALAR_FILLS   48u
+#define AGX_SAMPLED_CAP_IN_LOOP_WEIGHT     4u
 #define AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE 8u
 
 static uint8_t *
@@ -5763,18 +5764,22 @@ agx_sampled_cap_spills_excessive(const agx_context *ctx)
                continue;
 
             const unsigned comps = util_bitcount(I->mask);
-            /* An optional occupancy cap never pays for hot-loop TPS spills or
-             * reloads: reject any RA spill/fill inside a loop so the shader
-             * retries at the next looser cap (e.g. 160 halves / 640 threads)
-             * where loop-resident values fit in registers. */
-            if (depth > 0) {
+            /* An optional tight occupancy cap never pays for hot-loop TPS
+             * spills or reloads: reject any RA spill/fill inside a loop on
+             * DENSE/TIGHT caps so the shader retries at LOOSE (160 halves /
+             * 640 threads), while LOOSE keeps its weighted spill ceiling
+             * instead of dropping all the way to OFF. */
+            if (depth > 0 &&
+                ctx->sampled_cap_applied_level < AGX_SAMPLED_CAP_LOOSE) {
                free(loop_depth);
                return true;
             }
+            const unsigned scalar_weight =
+               depth ? AGX_SAMPLED_CAP_IN_LOOP_WEIGHT : 1u;
             if (is_store)
-               scalar_spills += comps;
+               scalar_spills += comps * scalar_weight;
             else
-               scalar_fills += comps;
+               scalar_fills += comps * scalar_weight;
             weighted_spill_ops += (uint64_t)comps * weight;
          }
       }
