@@ -3406,8 +3406,7 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
    const bool compact_img =
       masked &&
       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       (b->shader->stage == MESA_SHADER_COMPUTE &&
-        b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
         !agx_is_g18g(&b->shader->key->dev))) &&
       !sparse && dst.size == AGX_SIZE_32 &&
       img_channels >= 1 && img_channels <= 3;
@@ -11277,7 +11276,7 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    if (is_txf)
       masked = agx_fetch_masked(b, &instr->def, masked);
 
-   /* On AGX3B and non-G18G AGX3C compute, a masked 32-bit texture sample or
+   /* On AGX3B and non-G18G AGX3C, a masked 32-bit texture sample or
     * fetch writes its requested components contiguously at the destination
     * without clobbering the following registers, so reserve only those
     * components instead of four. */
@@ -11286,8 +11285,7 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    const bool compact_sample =
       masked &&
       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       (b->shader->stage == MESA_SHADER_COMPUTE &&
-        b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
         !agx_is_g18g(&b->shader->key->dev))) &&
       instr->op != nir_texop_tg4 && instr->op != nir_texop_lod &&
       !instr->is_sparse && dst.size == AGX_SIZE_32 &&
@@ -12805,7 +12803,9 @@ set_speculate(nir_builder *b, nir_instr *instr, UNUSED void *_)
    if (instr->type == nir_instr_type_intrinsic &&
        nir_intrinsic_has_access(nir_instr_as_intrinsic(instr))) {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-      if (intr->intrinsic == nir_intrinsic_load_global_predicated_agx)
+      if (intr->intrinsic == nir_intrinsic_load_global_predicated_agx ||
+          (nir_intrinsic_access(intr) &
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
          return false;
       nir_intrinsic_set_access(
          intr, ACCESS_CAN_SPECULATE | nir_intrinsic_access(intr));
@@ -13342,8 +13342,6 @@ agx_alu_constructs_vector(const nir_alu_instr *alu)
    case nir_op_pack_snorm_4x8:
    case nir_op_pack_uint_2x16:
    case nir_op_pack_sint_2x16:
-   case nir_op_pack_uvec2_to_uint:
-   case nir_op_pack_uvec4_to_uint:
       return true;
    default:
       return false;
@@ -13472,7 +13470,8 @@ agx_shrink_memory_load_target_comps(nir_intrinsic_instr *intr)
     * never drop volatile memory reads. */
    if (nir_intrinsic_has_access(intr) &&
        (nir_intrinsic_access(intr) &
-        (ACCESS_BUFFER_DESCRIPTOR_AGX | ACCESS_VOLATILE)))
+        (ACCESS_BUFFER_DESCRIPTOR_AGX | ACCESS_VOLATILE | ACCESS_COHERENT |
+         ACCESS_ATOMIC)))
       return orig;
 
    /* Leave non-ALU uses (intrinsics, phis, texture ops, ifs) and vector
@@ -13583,7 +13582,8 @@ agx_shrink_memory_load_start(nir_builder *b, nir_intrinsic_instr *intr)
       return false;
 
    if (nir_intrinsic_access(intr) &
-       (ACCESS_BUFFER_DESCRIPTOR_AGX | ACCESS_VOLATILE))
+       (ACCESS_BUFFER_DESCRIPTOR_AGX | ACCESS_VOLATILE | ACCESS_COHERENT |
+        ACCESS_ATOMIC))
       return false;
 
    if (!agx_def_only_scalar_alu_uses(&intr->def, 0))
@@ -13938,6 +13938,107 @@ agx_nir_opt_redundant_shift_masks(nir_shader *shader)
    return progress;
 }
 
+/* Replace 32-bit bitwise ANDs with contiguous masks > 255 (which cannot be
+ * inlined into BITOP and would otherwise require a separate mov_imm):
+ *  - Low contiguous masks (1 << w) - 1 (9 <= w <= 31) are value-identical to
+ *    ubfe(x, 0, w).
+ *  - Shifted contiguous masks ((1 << w) - 1) << k (k >= 1) whose uses are all
+ *    scalar == 0 / != 0 tests have identical zero-ness to ubfe(x, k, w) (or
+ *    ushr(x, k) when k + w == 32).
+ */
+static bool
+agx_nir_opt_bitmask_to_ubfe_instr(nir_builder *b, nir_alu_instr *alu,
+                                  UNUSED void *data)
+{
+   if (alu->op != nir_op_iand || alu->def.bit_size != 32 ||
+       alu->def.num_components != 1)
+      return false;
+
+   int const_src = -1;
+   for (unsigned s = 0; s < 2; ++s) {
+      if (nir_src_is_const(alu->src[s].src)) {
+         const_src = (int)s;
+         break;
+      }
+   }
+   if (const_src < 0 || nir_src_is_const(alu->src[1 - const_src].src))
+      return false;
+
+   const uint32_t mask =
+      (uint32_t)nir_src_comp_as_uint(alu->src[const_src].src,
+                                     alu->src[const_src].swizzle[0]);
+   if (mask <= 255u || mask == UINT32_MAX)
+      return false;
+
+   const unsigned k = ffs(mask) - 1;
+   const uint32_t shifted = mask >> k;
+   if ((shifted & (shifted + 1u)) != 0)
+      return false;
+
+   const unsigned w = util_bitcount(shifted);
+   if (w == 0 || w >= 32)
+      return false;
+
+   /* Avoid trading one shared mov_imm + many SCIB ANDs for many larger
+    * IC-pipe BFEILs (which increases IC contention and can trigger ILP
+    * live-range stretching). For offset-0 masks, require the constant mask to
+    * be single-use across the shader so rewriting is guaranteed to eliminate
+    * the mov_imm. */
+   nir_def *cdef = alu->src[const_src].src.ssa;
+   if (k == 0) {
+      if (!list_is_singular(&cdef->uses))
+         return false;
+   } else {
+      unsigned block_uses = 0;
+      nir_foreach_use_including_if(use, cdef) {
+         if (!nir_src_is_if(use) &&
+             nir_src_use_instr(use)->block == alu->instr.block) {
+            if (++block_uses > 2u)
+               return false;
+         }
+      }
+   }
+
+   if (k > 0) {
+      bool any_use = false;
+      nir_foreach_use_including_if(use, &alu->def) {
+         if (nir_src_is_if(use))
+            return false;
+         nir_instr *parent = nir_src_use_instr(use);
+         if (parent->type != nir_instr_type_alu)
+            return false;
+         nir_alu_instr *cmp = nir_instr_as_alu(parent);
+         if ((cmp->op != nir_op_ieq && cmp->op != nir_op_ine) ||
+             cmp->def.num_components != 1)
+            return false;
+         const unsigned other = use == &cmp->src[0].src ? 1 : 0;
+         if (!nir_src_is_const(cmp->src[other].src) ||
+             nir_src_comp_as_uint(cmp->src[other].src,
+                                  cmp->src[other].swizzle[0]) != 0)
+            return false;
+         any_use = true;
+      }
+      if (!any_use)
+         return false;
+   }
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *x = nir_mov_alu(b, alu->src[1 - const_src], 1);
+   nir_def *repl = (k + w == 32)
+                      ? nir_ushr_imm(b, x, k)
+                      : nir_ubfe(b, x, nir_imm_int(b, k), nir_imm_int(b, w));
+   nir_def_rewrite_uses(&alu->def, repl);
+   nir_instr_remove(&alu->instr);
+   return true;
+}
+
+bool
+agx_nir_opt_bitmask_to_ubfe(nir_shader *nir)
+{
+   return nir_shader_alu_pass(nir, agx_nir_opt_bitmask_to_ubfe_instr,
+                              nir_metadata_control_flow, NULL);
+}
+
 static void
 agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
                            bool agx3b, bool m5, bool g18_scans,
@@ -14005,6 +14106,13 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+
+   bool bitmask_ubfe = false;
+   NIR_PASS(bitmask_ubfe, nir, agx_nir_opt_bitmask_to_ubfe);
+   if (bitmask_ubfe) {
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
 
    /* Cleanup optimizations */
    nir_move_options move_all = nir_move_const_undef | nir_move_load_ubo |
@@ -20602,7 +20710,6 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
          agx3_nir_lower_scratch_words(nir);
       NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
                nir_var_function_temp, ~0);
-      NIR_PASS(_, nir, nir_split_var_copies);
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
       NIR_PASS(_, nir, nir_lower_var_copies);
    }

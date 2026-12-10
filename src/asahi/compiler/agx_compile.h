@@ -55,6 +55,10 @@ struct agx_cf_binding {
    uint8_t pad;
 };
 
+/* Internal flat varying slot carrying per-line Bresenham stipple setup
+ * ({start_coord, (s0 << 1) | is_y_major}) from VS/GS/Mesh to the FS prolog. */
+#define AGX_LINE_STIPPLE_SLOT VARYING_SLOT_BFC0
+
 /* Conservative bound, * 4 due to offsets (TODO: maybe worth eliminating
  * coefficient register aliasing?)
  */
@@ -956,8 +960,6 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_bitfield_insert = true,
    .lower_ifind_msb = true,
    .lower_find_lsb = true,
-   .lower_uadd_carry = true,
-   .lower_usub_borrow = true,
    .lower_fisnormal = true,
    .lower_scmp = true,
    .lower_isign = true,
@@ -982,6 +984,7 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_unpack_unorm_4x8 = true,
    .lower_unpack_snorm_4x8 = true,
    .lower_extract_byte = true,
+   .keep_masked_nibble_bytes = true,
    .lower_insert_byte = true,
    .lower_insert_word = true,
    .has_cs_global_id = true,
