@@ -1872,7 +1872,7 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
          b, 1, 16, nir_src_as_deref(nir_src_for_ssa(sampler)),
          plane_offset_B + offs, ctx);
 
-      if (tex->backend_flags & HK_TEXTURE_FLAG_RGBA4_EMU_CLAMP_1) {
+      if (tex->backend_flags & AGX_TEXTURE_FLAG_BORDER_EMU_SAMPLER) {
          nir_def_replace(
             &tex->def,
             nir_ine_imm(b, nir_iand_imm(b, res, HK_BORDER_IS_LAZY_RGBA4_BIT),
@@ -1989,7 +1989,7 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
    if (sampler != NULL) {
       unsigned offs = native.sampler_index;
       bool clamp_to_0 = tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0;
-      bool rgba4_emu = tex->backend_flags & HK_TEXTURE_FLAG_RGBA4_EMU_CLAMP_1;
+      bool rgba4_emu = tex->backend_flags & AGX_TEXTURE_FLAG_BORDER_EMU_SAMPLER;
       bool combined_bias =
          (ctx->descriptor_generation == 9 ||
           ctx->descriptor_generation == 10) &&
@@ -2040,10 +2040,11 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
       nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle, index);
    }
 
-   /* The HK descriptor selection is complete; do not leak private flags
-    * into shared native texture-shape validation. */
-   tex->backend_flags &=
-      ~(HK_TEXTURE_FLAG_COMBINED_BIAS | HK_TEXTURE_FLAG_RGBA4_EMU_CLAMP_1);
+   /* The HK descriptor selection is complete; do not leak a private flag
+    * into shared native texture-shape validation. Keep
+    * AGX_TEXTURE_FLAG_BORDER_EMU_SAMPLER so agx_nir_lower_g17p_combined_sampler
+    * lowers its 16-bit heap index just like AGX_TEXTURE_FLAG_CLAMP_TO_0. */
+   tex->backend_flags &= ~HK_TEXTURE_FLAG_COMBINED_BIAS;
    return true;
 }
 

@@ -583,6 +583,9 @@ hk_CreateSampler(VkDevice device,
       }
    }
 
+   if (lazy_rgba4_only)
+      p_atomic_set(&pdev->lazy_rgba4_sampler, 1);
+
    *pSampler = hk_sampler_to_handle(sampler);
 
    return VK_SUCCESS;

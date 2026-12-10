@@ -6,10 +6,6 @@
 
 /* HK-only flag, disjoint from the shared AGX texture flags. */
 #define HK_TEXTURE_FLAG_COMBINED_BIAS (1u << 3)
-/* Marks a custom-border query or clamp-to-1 sample that targets the lazy RGBA4
- * OPAQUE_WHITE emulation sampler slot carried in sw.border[0]. Cleared during
- * descriptor lowering before shared native texture validation. */
-#define HK_TEXTURE_FLAG_RGBA4_EMU_CLAMP_1 (1u << 6)
 
 /* A sample's sampler, when the shader's pipeline layout fixes it (an
  * immutable sampler). */

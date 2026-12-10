@@ -713,6 +713,12 @@ struct hk_descriptor_state {
    uint64_t push_written_dwords;
 };
 
+static inline bool
+hk_descriptor_state_has_late_bindings(const struct hk_descriptor_state *desc)
+{
+   return desc->uab_sets_mask != 0 || desc->buffer_active != 0;
+}
+
 /* Reset a descriptor state whose unwritten regions are still zero:
  * - root.dynamic_buffers[dynamic_buffer_end..] (dynamic_buffer_end is monotonic)
  * - root.push[] when push_written_dwords == 0

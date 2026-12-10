@@ -28,6 +28,12 @@
  * consumes this before backend2 can represent offsets for a native 2D fetch. */
 #define AGX_TEXTURE_FLAG_BUFFER_METADATA (1 << 5)
 
+/* Marks a custom-border query or clamp-to-1 sample that targets the lazy RGBA4
+ * OPAQUE_WHITE emulation sampler slot carried in sw.border[0]. Like
+ * AGX_TEXTURE_FLAG_CLAMP_TO_0, the lowered texture carries a 16-bit sampler
+ * heap index directly for agx_nir_lower_g17p_combined_sampler(). */
+#define AGX_TEXTURE_FLAG_BORDER_EMU_SAMPLER (1 << 6)
+
 /* Texel buffers lowered to (at most) 16384x16384 2D textures */
 #define AGX_TEXTURE_BUFFER_WIDTH      16384
 #define AGX_TEXTURE_BUFFER_MAX_HEIGHT 16384

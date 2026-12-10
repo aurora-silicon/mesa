@@ -711,7 +711,9 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
    }
 
    if (shader && unlikely(shader->border_source) &&
-       p_atomic_read(&hk_device_physical(dev)->border_emulation)) {
+       hk_pdev_needs_border_emulation(
+          hk_device_physical(dev),
+          hk_descriptor_state_has_late_bindings(&cmd->state.cs.descriptors))) {
       struct hk_api_shader *twin = hk_border_twin(dev, shader);
       if (twin)
          cmd->state.cs.shader = twin;
@@ -7217,7 +7219,9 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
       const struct hk_api_shader *api = fast->api_shader;
       if ((api->sparse_bda_source && p_atomic_read(&pdev->sparse_bda_residency)) ||
           (api->min_lod_source && p_atomic_read(&pdev->min_lod_emulation)) ||
-          (api->border_source && p_atomic_read(&pdev->border_emulation)))
+          (api->border_source &&
+           hk_pdev_needs_border_emulation(
+              pdev, hk_descriptor_state_has_late_bindings(desc))))
          return false;
    }
 

@@ -9678,9 +9678,12 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
    }
 
    /* A shader compiled without custom-border emulation is replaced by its
-    * emulating twin once the device has created a sampler that needs it. */
+    * emulating twin once the device needs it (or once a deferred lazy RGBA4
+    * sampler exists and an update-after-bind / descriptor-buffer set is bound). */
    if (shader && unlikely(shader->border_source) &&
-       p_atomic_read(&hk_device_physical(dev)->border_emulation)) {
+       hk_pdev_needs_border_emulation(
+          hk_device_physical(dev),
+          hk_descriptor_state_has_late_bindings(&cmd->state.gfx.descriptors))) {
       struct hk_api_shader *twin = hk_border_twin(dev, shader);
       if (twin)
          shader = twin;
@@ -18940,7 +18943,9 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
    }
    if (unlikely(gfx->border_free_stages) &&
-       p_atomic_read(&hk_device_physical(dev)->border_emulation)) {
+       hk_pdev_needs_border_emulation(
+          hk_device_physical(dev),
+          hk_descriptor_state_has_late_bindings(&gfx->descriptors))) {
       u_foreach_bit(stage, gfx->border_free_stages)
          hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
    }
@@ -21271,7 +21276,9 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                 p_atomic_read(&hk_device_physical(dev)->min_lod_emulation)))
       return false;
    if (unlikely(fast->border_free_stages &&
-                p_atomic_read(&hk_device_physical(dev)->border_emulation)))
+                hk_pdev_needs_border_emulation(
+                   hk_device_physical(dev),
+                   hk_descriptor_state_has_late_bindings(&gfx->descriptors))))
       return false;
 
    if (fast->is_native_agx3) {

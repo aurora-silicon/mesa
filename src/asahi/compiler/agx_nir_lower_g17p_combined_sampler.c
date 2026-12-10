@@ -178,9 +178,13 @@ g17p_sample_shape(const nir_tex_instr *tex, bool m5, bool g17p)
                                 cube_array ? 4 :
                                 (tex->is_array || three_d || cube) ? 3 : 2) ||
        (tex->backend_flags & ~(AGX_TEXTURE_FLAG_CLAMP_TO_0 |
+                               AGX_TEXTURE_FLAG_BORDER_EMU_SAMPLER |
                                AGX_TEXTURE_FLAG_NO_CLAMP)) != 0 ||
-       tex->backend_flags == (AGX_TEXTURE_FLAG_CLAMP_TO_0 |
-                              AGX_TEXTURE_FLAG_NO_CLAMP) ||
+       ((tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP) &&
+        (tex->backend_flags & (AGX_TEXTURE_FLAG_CLAMP_TO_0 |
+                               AGX_TEXTURE_FLAG_BORDER_EMU_SAMPLER))) ||
+       ((tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0) &&
+        (tex->backend_flags & AGX_TEXTURE_FLAG_BORDER_EMU_SAMPLER)) ||
        (tex->dest_type != nir_type_float32 &&
         tex->dest_type != nir_type_uint32 &&
         tex->dest_type != nir_type_int32) ||
@@ -743,7 +747,8 @@ g17p_sample_heap_index(const nir_tex_instr *tex)
    nir_def *value = NULL;
    if (sampler && sampler->intrinsic == nir_intrinsic_bindless_sampler_agx)
       value = sampler->src[1].ssa;
-   else if (tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0)
+   else if (tex->backend_flags & (AGX_TEXTURE_FLAG_CLAMP_TO_0 |
+                                  AGX_TEXTURE_FLAG_BORDER_EMU_SAMPLER))
       value = handle.ssa;
 
    return value && value->num_components == 1 && value->bit_size == 16

@@ -3105,6 +3105,22 @@ test_lazy_rgba4_separate_slot(enum agx_chip chip, bool gen10)
    assert(ss->sw.border[0] == (20u | (21u << 16)));
    assert(ss->sw.border[1] == 0x1u);
 
+   /* 4. Update-after-bind / descriptor-buffer recording promotion: once a
+    * deferred FLOAT_OPAQUE_BLACK sampler exists (lazy_rgba4_sampler == 1),
+    * dispatches/draws with late bindings promote to the border-emulating twin
+    * at recording time even while border_emulation == 0, while static layouts
+    * stay border-free. */
+   p_atomic_set(&e->pdev.border_emulation, 0);
+   p_atomic_set(&e->pdev.lazy_rgba4_sampler, 0);
+   assert(!hk_pdev_needs_border_emulation(&e->pdev, true));
+   assert(!hk_pdev_needs_border_emulation(&e->pdev, false));
+   p_atomic_set(&e->pdev.lazy_rgba4_sampler, 1);
+   assert(hk_pdev_needs_border_emulation(&e->pdev, true));
+   assert(!hk_pdev_needs_border_emulation(&e->pdev, false));
+   p_atomic_set(&e->pdev.border_emulation, 1);
+   assert(hk_pdev_needs_border_emulation(&e->pdev, false));
+   assert(hk_pdev_needs_border_emulation(&e->pdev, true));
+
    destroy_env(e);
 }
 

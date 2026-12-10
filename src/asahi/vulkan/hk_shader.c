@@ -9618,7 +9618,7 @@ is_lazy_rgba4_border(nir_builder *b, nir_tex_instr *tex)
       nir_build_texture_query(b, tex, nir_texop_has_custom_border_color_agx, 1,
                               nir_type_bool1, false, false);
    nir_instr_as_tex(nir_def_instr(res))->backend_flags |=
-      HK_TEXTURE_FLAG_RGBA4_EMU_CLAMP_1;
+      AGX_TEXTURE_FLAG_BORDER_EMU_SAMPLER;
    return res;
 }
 
@@ -10019,7 +10019,7 @@ hk_lower_custom_border_cf_list(nir_builder *b, struct exec_list *cf_list,
                   nir_instr_clone(b->shader, &group[i]->instr);
                nir_builder_instr_insert(b, clone_1);
                nir_tex_instr *tex_1 = nir_instr_as_tex(clone_1);
-               tex_1->backend_flags |= HK_TEXTURE_FLAG_RGBA4_EMU_CLAMP_1;
+               tex_1->backend_flags |= AGX_TEXTURE_FLAG_BORDER_EMU_SAMPLER;
                lazy_orig[i] = &tex_1->def;
             }
             nir_pop_if(b, lazy_if);

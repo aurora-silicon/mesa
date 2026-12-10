@@ -107,6 +107,14 @@ struct hk_physical_device {
     * demotions while shaders without border-eligible sampling stay cached. */
    uint32_t border_emulation;
 
+   /* Set once a device of this GPU creates a deferred FLOAT_OPAQUE_BLACK
+    * sampler (hk_CreateSampler, lazy_rgba4) before border_emulation is set.
+    * Dispatches and draws with update-after-bind or descriptor-buffer bindings
+    * promote to their border-emulating twin at recording time once this flag
+    * is set, so an already-recorded command buffer that receives its first
+    * RGBA4 view through a late descriptor update still emulates the border. */
+   uint32_t lazy_rgba4_sampler;
+
    /* Set once a device of this GPU creates an image view with a non-zero
     * relative minLod (hk_image_view_init). Shaders compiled before then leave
     * image-view minLod emulation out and are replaced by emulating twins when
@@ -129,6 +137,15 @@ static inline struct hk_instance *
 hk_physical_device_instance(struct hk_physical_device *pdev)
 {
    return (struct hk_instance *)pdev->vk.instance;
+}
+
+static inline bool
+hk_pdev_needs_border_emulation(struct hk_physical_device *pdev,
+                               bool late_descriptors)
+{
+   if (p_atomic_read(&pdev->border_emulation))
+      return true;
+   return late_descriptors && p_atomic_read(&pdev->lazy_rgba4_sampler);
 }
 
 VkResult hk_create_drm_physical_device(struct vk_instance *vk_instance,
