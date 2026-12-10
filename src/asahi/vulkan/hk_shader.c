@@ -9056,9 +9056,13 @@ hk_lower_image_64bit(nir_builder *b, nir_intrinsic_instr *intr,
          nir_def *texel = nir_load_global(b, 1, 64, addr, .align_mul = 8,
                                           .access = ACCESS_ATOMIC |
                                                     ACCESS_COHERENT);
-         nir_def_replace(&intr->def,
-                         nir_vec4(b, texel, nir_imm_int64(b, 0),
-                                  nir_imm_int64(b, 0), nir_imm_int64(b, 1)));
+         /* Earlier passes may have shrunk the load below vec4. */
+         nir_def_replace(
+            &intr->def,
+            nir_trim_vector(b,
+                            nir_vec4(b, texel, nir_imm_int64(b, 0),
+                                     nir_imm_int64(b, 0), nir_imm_int64(b, 1)),
+                            intr->def.num_components));
       } else {
          nir_bindless_image_atomic(
             b, 64, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa,
@@ -9072,8 +9076,11 @@ hk_lower_image_64bit(nir_builder *b, nir_intrinsic_instr *intr,
 
    nir_intrinsic_set_format(intr, PIPE_FORMAT_R32G32_UINT);
    if (load) {
-      /* Keep the texture unit's w, which is 0 for a null descriptor. */
+      /* Keep the texture unit's w, which is 0 for a null descriptor. The
+       * load may have been shrunk below vec4; the words need x, y and w. */
+      const unsigned comps_64 = intr->def.num_components - sparse;
       b->cursor = nir_after_instr(&intr->instr);
+      intr->num_components = intr->def.num_components = 4 + sparse;
       intr->def.bit_size = 32;
       nir_intrinsic_set_dest_type(intr, nir_type_uint32);
       nir_def *comps[5] = {
@@ -9083,15 +9090,15 @@ hk_lower_image_64bit(nir_builder *b, nir_intrinsic_instr *intr,
          nir_u2u64(b, nir_channel(b, &intr->def, 3)),
       };
       if (sparse)
-         comps[4] = nir_u2u64(b, nir_channel(b, &intr->def, 4));
+         comps[comps_64] = nir_u2u64(b, nir_channel(b, &intr->def, 4));
       nir_def_rewrite_uses_after(&intr->def,
-                                 nir_vec(b, comps, intr->def.num_components));
+                                 nir_vec(b, comps, comps_64 + sparse));
    } else {
       b->cursor = nir_before_instr(&intr->instr);
+      /* nir_opt_shrink_stores() may have left one 64-bit component. */
       nir_def *words = nir_unpack_64_2x32(b, nir_channel(b, value, 0));
-      nir_src_rewrite(&intr->src[3],
-                      nir_pad_vector_imm_int(b, words, 0,
-                                             intr->num_components));
+      nir_src_rewrite(&intr->src[3], nir_pad_vector_imm_int(b, words, 0, 4));
+      intr->num_components = 4;
       nir_intrinsic_set_src_type(intr, nir_type_uint32);
    }
    return true;

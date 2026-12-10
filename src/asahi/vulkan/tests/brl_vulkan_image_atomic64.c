@@ -7,7 +7,9 @@
  *     read back by imageAtomicLoad and by a buffer copy: both words of each;
  *   - stores, adds, exchanges and loads racing on four cleared texels of the
  *     last row: every value written keeps the texel's two words equal, so a
- *     load that sees them differ read a torn texel.
+ *     load that sees them differ read a torn texel;
+ *   - a plain imageLoad and imageStore of every texel but the last row, read
+ *     back by a second buffer copy.
  *
  * usage: brl-vulkan-image-atomic64 [--shim]
  *   --shim   no-op DRM shim: compile, bind, record and submit without
@@ -46,7 +48,7 @@ static VkPipelineLayout pipe_layout;
 static VkPipeline pipe;
 static VkDescriptorSet desc_set;
 static VkImage image;
-static VkBuffer out_buf, copy_buf;
+static VkBuffer out_buf, copy_buf, plain_buf;
 
 static uint32_t
 memory_type(uint32_t bits, VkMemoryPropertyFlags flags)
@@ -96,8 +98,10 @@ create_host_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer *out)
 static void
 barrier(VkCommandBuffer cmd, VkPipelineStageFlags dst, VkAccessFlags dst_access)
 {
+   /* Also after any copy: later dispatches overwrite texels copies read. */
    vkCmdPipelineBarrier(
-      cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst, 0, 1,
+      cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+      dst, 0, 1,
       &(VkMemoryBarrier){
          .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
          .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
@@ -355,6 +359,9 @@ main(int argc, char **argv)
    uint64_t *copy = create_host_buffer(TEXELS * 8,
                                        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                        &copy_buf);
+   uint64_t *plain = create_host_buffer(TEXELS * 8,
+                                        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                        &plain_buf);
    bind_out(out_buf);
 
    VkCommandBuffer cmd;
@@ -413,6 +420,16 @@ main(int argc, char **argv)
    barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
    dispatch(cmd, 2, TEXELS);
+   barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+   dispatch(cmd, 3, OWN);
+   barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+   vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL, plain_buf, 1,
+                          &(VkBufferImageCopy){
+                             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,
+                                                  0, 0, 1},
+                             .imageExtent = {WIDTH, HEIGHT, 1},
+                          });
    vkCmdPipelineBarrier(
       cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
       VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
@@ -442,12 +459,15 @@ main(int argc, char **argv)
    const uint64_t *vals = (const uint64_t *)(out + 2);
    for (uint32_t i = 0; i < OWN; i++) {
       const uint64_t expect = pattern(i + 1) ^ 0xa5a5000000000000ull;
-      if ((vals[i] != expect || copy[i] != expect) && failures++ < 16) {
+      if ((vals[i] != expect || copy[i] != expect || plain[i] != ~expect) &&
+          failures++ < 16) {
          fprintf(stderr,
                  "FAIL texel %u: atomic load %#018llx, copy %#018llx, "
-                 "expected %#018llx\n",
+                 "expected %#018llx; plain load/store %#018llx, expected "
+                 "%#018llx\n",
                  i, (unsigned long long)vals[i], (unsigned long long)copy[i],
-                 (unsigned long long)expect);
+                 (unsigned long long)expect, (unsigned long long)plain[i],
+                 (unsigned long long)~expect);
       }
    }
    if (out[0]) {

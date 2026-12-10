@@ -8,7 +8,9 @@
  * mode 2: all invocations hammer HOT texels of the last row, which the host
  *         cleared and modes 0 and 1 leave alone: stores, adds and exchanges
  *         keep the two words of each texel equal, and atomic loads count
- *         reads whose words differ (torn). */
+ *         reads whose words differ (torn).
+ * mode 3: every invocation reads its own texel with a plain load and writes
+ *         back its complement with a plain store. */
 layout(local_size_x = 64) in;
 
 layout(r64ui, set = 0, binding = 0) uniform u64image2D img;
@@ -41,6 +43,8 @@ main()
                        gl_ScopeDevice, 0, 0);
    } else if (mode == 1) {
       vals[i] = imageAtomicLoad(img, own, gl_ScopeDevice, 0, 0);
+   } else if (mode == 3) {
+      imageStore(img, own, u64vec4(~imageLoad(img, own).x));
    } else {
       ivec2 hot = ivec2(i % HOT, width - 1);
       for (uint k = 0; k < 32; k++) {
