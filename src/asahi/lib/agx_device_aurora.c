@@ -125,6 +125,20 @@ agx_aurora_v2_close_device(struct agx_device *dev)
    dev->aurora_v2 = NULL;
 }
 
+/* The word drm/aurora keeps equal to this device's VM error
+ * (DRM_AURORA_FEAT_VM_STATUS_ERROR): what DRM_ASAHI_FEATURE_VM_STATUS_MIRROR
+ * registers on stock, valid until the VM is destroyed. NULL without it. */
+const int32_t *
+agx_aurora_v2_vm_status_word(struct agx_device *dev)
+{
+   struct agx_aurora_v2_state *st = dev->aurora_v2;
+   if (!st || !st->vm_status || st->vm_status_vm_id != dev->vm_id ||
+       !(st->info.feat_compat & DRM_AURORA_FEAT_VM_STATUS_ERROR))
+      return NULL;
+
+   return &st->vm_status->error;
+}
+
 bool
 agx_aurora_v2_vm_failed(struct agx_device *dev, int32_t *error)
 {
@@ -261,6 +275,10 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
    if (info.feat_compat & DRM_AURORA_FEAT_MSAA_ZLS_COMPRESSION)
       f |= DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION |
            DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION;
+   /* The status page's error word is the word stock's mirror keeps
+    * (agx_aurora_v2_vm_status_word()); no registration is needed. */
+   if (info.feat_compat & DRM_AURORA_FEAT_VM_STATUS_ERROR)
+      f |= DRM_ASAHI_FEATURE_VM_STATUS_MIRROR;
    p->features = f;
 
    return sizeof(*p);
@@ -699,7 +717,8 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
          return 0;
       }
       if (gp->param_group == DRM_ASAHI_PARAM_GROUP_VM_STATUS_MIRROR) {
-         /* The RO vm_status_page is mapped directly; mirror ioctl not needed */
+         /* The status page's error word is mapped already
+          * (agx_vm_status_word()); nothing registers another. */
          errno = EOPNOTSUPP;
          return -1;
       }

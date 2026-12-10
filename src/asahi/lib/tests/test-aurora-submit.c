@@ -1044,6 +1044,44 @@ test_msaa_zls_compression_feature(void)
    }
 }
 
+/* 15. The VM error word stands for stock's VM status mirror: with
+ *     DRM_AURORA_FEAT_VM_STATUS_ERROR the backend reports
+ *     DRM_ASAHI_FEATURE_VM_STATUS_MIRROR, and the word is the error of this
+ *     device's VM status page. */
+static void
+test_vm_error_word(void)
+{
+   for (unsigned with = 0; with < 2; with++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      m.info.size = sizeof(m.info);
+      m.info.gpu_generation = 17;
+      m.info.gpu_variant = 'S';
+      m.info.hal_generation = 300;
+      m.info.feat_compat = with ? DRM_AURORA_FEAT_VM_STATUS_ERROR
+                                : DRM_AURORA_FEAT_MSAA_ZLS_COMPRESSION;
+
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      assert(!!(params.features & DRM_ASAHI_FEATURE_VM_STATUS_MIRROR) == with);
+
+      struct drm_aurora_vm_status_page page = {0};
+      dev.vm_id = 3;
+      dev.aurora_v2->vm_status = &page;
+      dev.aurora_v2->vm_status_vm_id = 3;
+      assert(agx_vm_status_word(&dev) == (with ? &page.error : NULL));
+      /* Another VM's page is not this device's. */
+      dev.aurora_v2->vm_status_vm_id = 4;
+      assert(agx_vm_status_word(&dev) == NULL);
+      dev.aurora_v2->vm_status = NULL;
+      teardown_device_and_queue(&dev);
+   }
+}
+
 int
 main(void)
 {
@@ -1065,6 +1103,7 @@ main(void)
    test_render_resources();
    test_render_resources_feature();
    test_msaa_zls_compression_feature();
+   test_vm_error_word();
    printf("ok\n");
    return 0;
 }

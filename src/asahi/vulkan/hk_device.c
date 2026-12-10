@@ -521,6 +521,15 @@ hk_init_vm_status_mirror(struct hk_device *dev)
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_VM_STATUS_MIRROR))
       return;
 
+   /* drm/aurora keeps the word in the status page every VM maps: read it
+    * there. hk_finish_vm_status_mirror() drops it before agx_close_device()
+    * destroys the VM and unmaps the page. */
+   const int32_t *direct = agx_vm_status_word(&dev->dev);
+   if (direct) {
+      dev->vm_status_mirror.word = (int32_t *)direct;
+      return;
+   }
+
    struct agx_bo *bo =
       agx_bo_create(&dev->dev, 16384, 0, AGX_BO_WRITEBACK, "VM status mirror");
    if (!bo)

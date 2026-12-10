@@ -240,6 +240,15 @@ agx_device_vm_failed(struct agx_device *dev)
    return agx_drm_vm_status(dev, &error) && error != 0;
 }
 
+/* A word the kernel keeps equal to this device's VM error and that is mapped
+ * without registration, read as DRM_ASAHI_FEATURE_VM_STATUS_MIRROR's: the
+ * status page drm/aurora maps for every VM. NULL where there is none. */
+const int32_t *
+agx_vm_status_word(struct agx_device *dev)
+{
+   return dev->aurora_v2 ? agx_aurora_v2_vm_status_word(dev) : NULL;
+}
+
 static int
 agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                 uint32_t count)
