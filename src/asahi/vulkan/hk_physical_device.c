@@ -523,9 +523,9 @@ hk_get_device_features(
       .storagePushConstant16 = true,
       /* Interpolation uses 32-bit UVS slots; hk_nir_widen_16bit_varyings()
        * and hk_widen_integer_io() perform matching type-correct widening on
-       * outputs and narrowing on inputs across AGX2, native AGX3, and M5. */
-      .storageInputOutput16 =
-         !agx_chip_hal300_path(dev->chip) || agx_chip_g17_m5(dev->chip),
+       * outputs and narrowing on inputs across AGX2, native AGX3, M5, and
+       * G18G. */
+      .storageInputOutput16 = agx_chip_has_storage_input_output_16(dev->chip),
       .multiview = true,
       /* ViewIndex is lowered into the layer output of the last
        * pre-rasterization stage and the draw is duplicated per view, so
@@ -1285,12 +1285,11 @@ hk_get_device_properties(const struct agx_device *dev,
 
    /* Integer colour attachments and sampled multisample images use the same
     * native tile store/reload and texel-fetch paths as other colour formats.
-    * Multisampled storage images use the Gen9 sideband path on native AGX3
-    * (G15/G16/G17P); AGX2 and M5 keep their existing counts and G18G stays
-    * restricted to single-sample until qualified.
+    * Multisampled storage images use the Gen9/Gen10 sideband path on native
+    * AGX3 (G15/G16/G17P), G17G (M5), and G18G (M6), and AGX2 keeps its
+    * existing counts.
     */
-   const VkSampleCountFlagBits storage_sample_counts =
-      dev->chip == AGX_CHIP_G18G ? VK_SAMPLE_COUNT_1_BIT : sample_counts;
+   const VkSampleCountFlagBits storage_sample_counts = sample_counts;
 
    uint64_t os_page_size = 16384;
    os_get_page_size(&os_page_size);

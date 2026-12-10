@@ -1292,13 +1292,13 @@ agx_chip_has_border_color_swizzle_from_image(enum agx_chip chip)
  * multisampled texture descriptor and write via a linear 2D buffer PBE paired
  * with the AGX2 PBE words 4/5 or Gen9/Gen10 software tile-geometry sideband
  * (atomic_sw + aligned width and sample layer stride). Qualified on native
- * AGX3 (G15/G16/G17P), G17G (M5), and G13G (M1); other AGX2 and HAL300 chips
- * (G17S/C/D, G18G) stay off until qualified on their hardware. */
+ * AGX3 (G15/G16/G17P), G17G (M5), G18G (M6), and G13G (M1); other AGX2 and
+ * HAL300 chips (G17S/C/D) stay off until qualified on their hardware. */
 static inline bool
 agx_chip_has_storage_image_multisample(enum agx_chip chip)
 {
    return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G ||
-          chip == AGX_CHIP_G13G;
+          chip == AGX_CHIP_G18G || chip == AGX_CHIP_G13G;
 }
 
 /* Whether Borealis exposes VK_EXT_conditional_rendering (predicated graphics
@@ -1836,15 +1836,15 @@ agx_chip_local_read_tilebuffer(enum agx_chip chip)
  * hk_local_read_descriptors_match() requires a color attachment view), and
  * hk_barrier_classify_ex() splits the pass on any depth/stencil BY_REGION
  * barrier so DRAM holds the rendered values before the consumer draw.
- * Qualified on native AGX3 (G15/G16/G17P), G17G (M5), and G13G (M1); other
- * AGX2 and HAL300 chips (G17S/C/D, G18G) stay off until qualified on their
- * hardware.
+ * Qualified on native AGX3 (G15/G16/G17P), G17G (M5), G13G (M1), and G18G
+ * (M6); other AGX2 and HAL300 chips (G17S/C/D) stay off until qualified on
+ * their hardware.
  */
 static inline bool
 agx_chip_has_local_read_depth_stencil(enum agx_chip chip)
 {
    return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G ||
-          chip == AGX_CHIP_G13G;
+          chip == AGX_CHIP_G13G || chip == AGX_CHIP_G18G;
 }
 
 /*
@@ -1882,6 +1882,17 @@ agx_chip_has_shared_float64_atomics(enum agx_chip chip)
 {
    return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G ||
           chip == AGX_CHIP_G13G;
+}
+
+/* Whether Borealis exposes Vulkan 1.1 storageInputOutput16 (16-bit shader
+ * interface varyings widened into 32-bit UVS words via
+ * hk_nir_widen_16bit_varyings() and hk_widen_integer_io()). Qualified on AGX2,
+ * native AGX3 (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), and G18G (M6). */
+static inline bool
+agx_chip_has_storage_input_output_16(enum agx_chip chip)
+{
+   return !agx_chip_hal300_path(chip) || agx_chip_g17_m5(chip) ||
+          chip == AGX_CHIP_G18G;
 }
 
 /* Stable name for diagnostics, e.g. "G15G". Never NULL. */

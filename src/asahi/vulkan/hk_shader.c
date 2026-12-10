@@ -11445,7 +11445,8 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(lowered_tex, nir, agx_nir_lower_texture_for_generation,
                agx_chip_descriptor_generation(dev->dev.chip));
    }
-   if (agx_chip_native_agx3(dev->dev.chip) || dev->dev.chip == AGX_CHIP_G17G) {
+   if (agx_chip_agx3_path(dev->dev.chip) &&
+       agx_chip_has_storage_image_multisample(dev->dev.chip)) {
       unsigned ms_gen = agx_chip_descriptor_generation(dev->dev.chip);
       if (ms_gen == 10)
          ms_gen |= AGX_NIR_TEXTURE_IMAGE_SIDEBAND;
@@ -20214,8 +20215,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                   hk_fs_mesh_builtin_per_primitive, nir_metadata_control_flow,
                   NULL);
 
-      if (!agx_chip_hal300_path(dev->dev.chip) ||
-          agx_chip_g17_m5(dev->dev.chip)) {
+      if (agx_chip_has_storage_input_output_16(dev->dev.chip)) {
          enum hk_nir_widen_16bit_varyings_mode mode = 0;
 
          if (nir->info.stage == MESA_SHADER_FRAGMENT) {
@@ -20250,8 +20250,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          nir_io_add_intrinsic_xfb_info(nir);
       }
 
-      if (!agx_chip_hal300_path(dev->dev.chip) ||
-          agx_chip_g17_m5(dev->dev.chip))
+      if (agx_chip_has_storage_input_output_16(dev->dev.chip))
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_widen_integer_io,
                   nir_metadata_control_flow, NULL);
 

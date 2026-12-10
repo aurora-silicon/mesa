@@ -200,11 +200,11 @@ main(void)
 
    /* Multisampled storage images use the AGX2 PBE words 4/5 or Gen9/Gen10
     * linear buffer PBE and tile-geometry sideband on native AGX3
-    * (G15/G16/G17P), G17G (M5), and G13G (M1); other AGX2 and HAL300 chips
-    * (G17S/C/D, G18G) stay off until qualified on their hardware. */
+    * (G15/G16/G17P), G17G (M5), G18G (M6), and G13G (M1); other AGX2 and
+    * HAL300 chips (G17S/C/D) stay off until qualified on their hardware. */
    static const enum agx_chip native_ms_storage_chips[] = {
       AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(native_ms_storage_chips); ++i)
       assert(agx_chip_has_storage_image_multisample(native_ms_storage_chips[i]));
@@ -213,7 +213,6 @@ main(void)
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17S));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17C));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17D));
-   assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G18G));
 
    /* VK_EXT_conditional_rendering is enabled on native AGX3 (G15/G16/G17P),
     * M5 (G17G/S/C/D), G18G (M6), and G13G (M1); other AGX2 parts stay off
@@ -494,18 +493,18 @@ main(void)
    assert(!agx_chip_has_sparse_image_float32_atomics(AGX_CHIP_G15P));
 
    /* dynamicRenderingLocalReadDepthStencilAttachments is qualified on native
-    * AGX3 (G15/G16/G17P), G17G (M5), and G13G (M1); other AGX2 and HAL300
-    * chips stay off until qualified on their hardware. */
+    * AGX3 (G15/G16/G17P), G17G (M5), G13G (M1), and G18G (M6); other AGX2 and
+    * HAL300 chips stay off until qualified on their hardware. */
    static const enum agx_chip lr_ds_on[] = {
       AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_on); ++i)
       assert(agx_chip_has_local_read_depth_stencil(lr_ds_on[i]));
 
    static const enum agx_chip lr_ds_off[] = {
       AGX_CHIP_G14X, AGX_CHIP_G15P,
-      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G,
+      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_off); ++i)
       assert(!agx_chip_has_local_read_depth_stencil(lr_ds_off[i]));
@@ -607,6 +606,12 @@ main(void)
    assert(agx_has_descriptor_buffer(&g18_db_on));
    assert(agx_has_descriptor_buffer(&g17g_db));
    assert(agx_has_descriptor_buffer(&g13g_db));
+
+   /* storageInputOutput16 is enabled on AGX2, native AGX3, M5, and G18G. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_storage_input_output_16(elide_chips[i]));
+   assert(agx_chip_has_storage_input_output_16(AGX_CHIP_G13G));
+   assert(agx_chip_has_storage_input_output_16(AGX_CHIP_G18G));
 
    puts("native feature defaults: ok");
    return 0;
