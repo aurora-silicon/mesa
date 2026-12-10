@@ -1015,6 +1015,35 @@ test_render_resources_feature(void)
    }
 }
 
+/* 14. Compressed multisample depth and stencil follow the kernel's
+ *     DRM_AURORA_FEAT_MSAA_ZLS_COMPRESSION, both of stock's bits at once. */
+static void
+test_msaa_zls_compression_feature(void)
+{
+   const uint64_t msaa = DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION |
+                         DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION;
+
+   for (unsigned with = 0; with < 2; with++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      m.info.size = sizeof(m.info);
+      m.info.gpu_generation = 17;
+      m.info.gpu_variant = 'S';
+      m.info.hal_generation = 300;
+      m.info.feat_compat = with ? DRM_AURORA_FEAT_MSAA_ZLS_COMPRESSION
+                                : DRM_AURORA_FEAT_RENDER_RESOURCES;
+
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      assert((params.features & msaa) == (with ? msaa : 0));
+      teardown_device_and_queue(&dev);
+   }
+}
+
 int
 main(void)
 {
@@ -1035,6 +1064,7 @@ main(void)
    test_no_query_access();
    test_render_resources();
    test_render_resources_feature();
+   test_msaa_zls_compression_feature();
    printf("ok\n");
    return 0;
 }

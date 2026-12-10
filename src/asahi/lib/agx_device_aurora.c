@@ -256,6 +256,11 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
     * DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2. */
    if (info.feat_compat & DRM_AURORA_FEAT_RENDER_RESOURCES)
       f |= DRM_ASAHI_FEATURE_RENDER_RESOURCES;
+   /* Compressed multisample depth and stencil, which stock reports on M5 as
+    * two bits under one admission rule (g17/mod.rs M5_MSAA_COMPRESSION_FEATURES). */
+   if (info.feat_compat & DRM_AURORA_FEAT_MSAA_ZLS_COMPRESSION)
+      f |= DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION |
+           DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION;
    p->features = f;
 
    return sizeof(*p);
