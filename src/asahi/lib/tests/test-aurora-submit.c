@@ -604,20 +604,23 @@ test_compute_resources_feature(void)
    }
 }
 
-/* 8. DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION on the single-die M5 parts
- * only, as stock advertises it: not on the M5 Ultra (G17D) or a HAL300 part
- * of another generation. */
+/* 8. DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION follows the kernel's
+ * DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION, whatever the part: the kernel
+ * reports it where stock does (Board::firmware_cross_waits). */
 static void
 test_visible_completion_feature(void)
 {
    static const struct {
       uint32_t generation, variant, dies;
+      uint64_t feat_compat;
       bool with;
    } cases[] = {
-      {17, 'S', 1, true},  /* M5 Pro */
-      {17, 'C', 1, true},  /* M5 Max */
-      {17, 'D', 2, false}, /* M5 Ultra */
-      {18, 'G', 1, false},
+      {17, 'S', 1, DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION, true}, /* M5 Pro */
+      {17, 'C', 1, DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION, true}, /* M5 Max */
+      {17, 'D', 2, 0, false},                                         /* M5 Ultra */
+      {17, 'S', 1, 0, false}, /* a kernel that waits on the host */
+      {17, 'S', 1, DRM_AURORA_FEAT_COMPUTE_RESOURCES, false},
+      {18, 'G', 1, DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION, true},
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
@@ -631,6 +634,7 @@ test_visible_completion_feature(void)
       m.info.gpu_variant = cases[i].variant;
       m.info.hal_generation = 300;
       m.info.num_dies = cases[i].dies;
+      m.info.feat_compat = cases[i].feat_compat;
 
       struct drm_asahi_params_global params;
       assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==

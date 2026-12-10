@@ -239,14 +239,13 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       f |= DRM_ASAHI_FEATURE_COMPUTE_MATRIX |
            DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES |
            DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS;
-      /* Where stock advertises it (Board::firmware_cross_waits): on the
-       * single-die M5 parts, whose kicks wait for other kicks in firmware once
-       * a compute stream ends with the memory-scoped flush. Not on the M5
-       * Ultra (G17D), whose waits take the pipelined class. Without it the
-       * kernel waits on the host before a render that follows compute. */
-      if (info.gpu_generation == 17 && info.num_dies == 1)
-         f |= DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
    }
+   /* Where the kernel's kicks wait in firmware for other queues' compute once
+    * its stream ends with the memory-scoped flush, which the kernel reports
+    * from the board property stock reports it from
+    * (Board::firmware_cross_waits). Elsewhere those waits stay on the host. */
+   if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION)
+      f |= DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
    /* Per-dispatch storage: the kernel sizes the compute pool from the
     * program list carried in DRM_AURORA_SUB_RESOURCES. */
    if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_RESOURCES)
