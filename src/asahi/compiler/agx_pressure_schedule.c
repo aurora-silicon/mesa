@@ -3332,6 +3332,16 @@ agx_ilp_schedule(agx_context *ctx)
    const bool dynamic = ilp_dynamic_caching(ctx);
    const bool m5_compute =
       m5 && ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble;
+   const bool pf_subpeak_only =
+      ctx->sample_sched_mode == AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
+      !ctx->is_preamble;
+   if (pf_subpeak_only &&
+       (!dynamic || !m5_compute || ctx->key->dev.emit_agx3d ||
+        ctx->ra_budget_cut ||
+        agx_ilp_effective_register_budget(ctx) >= agx3_register_budget(ctx))) {
+      ralloc_free(memctx);
+      return;
+   }
    const bool shared_compute_loads =
       !ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE &&
       !ctx->key->dev.emit_agx3d;
@@ -3347,8 +3357,9 @@ agx_ilp_schedule(agx_context *ctx)
       return;
    }
    bool any_copy = false;
-   if (geometry_copy || m5_compute ||
-       (dynamic && ctx->stage == MESA_SHADER_COMPUTE)) {
+   if (!pf_subpeak_only &&
+       (geometry_copy || m5_compute ||
+        (dynamic && ctx->stage == MESA_SHADER_COMPUTE))) {
       agx_foreach_block(ctx, block) {
          if (block->index < nr_blocks &&
              (geometry_copy || in_loop[block->index]) &&
@@ -3440,7 +3451,9 @@ agx_ilp_schedule(agx_context *ctx)
          }
       }
    }
-   if ((m5_fragment_ilp || agx3b_fragment_ilp) && ra_size16) {
+   if ((m5_fragment_ilp || agx3b_fragment_ilp ||
+        (m5_compute && !ctx->key->dev.emit_agx3d && dynamic)) &&
+       ra_size16) {
       frag_step_ra_size16 = ralloc_array(memctx, uint8_t, MAX2(ctx->alloc, 1));
       bool *is_vec4_tex = rzalloc_array(memctx, bool, MAX2(ctx->alloc, 1));
       if (frag_step_ra_size16 && is_vec4_tex) {
@@ -3668,6 +3681,8 @@ agx_ilp_schedule(agx_context *ctx)
    agx_foreach_block(ctx, block) {
       if (block->index >= nr_blocks)
          continue;
+      if (pf_subpeak_only && in_loop[block->index])
+         continue;
       /* M5 compute: only the occupancy-capped sample-issue schedule. Other
        * stages and generations hoist compute device/local loads inside their
        * occupancy step, while pure-ALU compute loops still take ALU ILP
@@ -3884,6 +3899,56 @@ agx_ilp_schedule(agx_context *ctx)
                 * RA demand (`cs_strict_ra`) so vector rounding cannot grow
                 * allocator pressure. */
                bool scheduled = false;
+               if (dynamic && !agx3b_coop_load_loop &&
+                   !agx3_loop_zero_growth && m5_compute &&
+                   !ctx->key->dev.emit_agx3d && !ctx->ra_budget_cut &&
+                   !in_loop[block->index] && load_budget < budget &&
+                   samples >= AGX_ILP_FS_MIN_SAMPLES && device_loads >= 2 &&
+                   ctx->key->has_scratch &&
+                   (!ctx->nir || !ctx->nir->info.internal) &&
+                   ilp_block_has_chained_loads(ctx, block, memctx, true)) {
+                  /* On sampled-cap-limited M5 compute shaders, allow
+                   * low-pressure non-loop blocks with bindless
+                   * device_load -> texture_load/sample chains (such as
+                   * pre-loop G-buffer fetches) to batch strictly below
+                   * load_budget - margin with vec4-aware RA sizing even when a
+                   * hot loop pushes program_peak past load_budget (making
+                   * dyn_growth == 0) or the flat load window caps at 4, so
+                   * peak occupancy and spill counts stay unchanged. */
+                  const uint8_t *chain_sizes =
+                     frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
+                  signed subpeak_cap =
+                     (signed)load_budget - AGX_ILP_M5_OCCUPANCY_MARGIN;
+                  if (chained_step_cap > 0)
+                     subpeak_cap = MIN2(subpeak_cap, chained_step_cap);
+                  if (m5_cs_ra_cap > 4)
+                     subpeak_cap = MIN2(subpeak_cap, m5_cs_ra_cap - 4);
+                  else if (m5_cs_ra_cap == 0 && program_ra_peak > 0)
+                     subpeak_cap = MIN2(subpeak_cap, program_ra_peak);
+                  if (subpeak_cap > 0 && chain_sizes) {
+                     const signed chain_ra_peak =
+                        ilp_block_ra_demand(ctx, block, chain_sizes, memctx);
+                     const signed chain_growth = MIN2(
+                        MAX2(subpeak_cap - peak, 0),
+                        MAX2(subpeak_cap - chain_ra_peak, 0));
+                     if (chain_growth >= AGX_ILP_M5_FRAG_SAMPLE_MIN_HEADROOM) {
+                        static const unsigned subpeak_windows[] = {12, 8, 6, 4};
+                        for (unsigned w = 0;
+                             w < ARRAY_SIZE(subpeak_windows) && !scheduled;
+                             ++w) {
+                           scheduled = ilp_schedule_block(
+                              ctx, block, memctx, native_uniforms, alu_latency,
+                              16 * alu_latency, chain_growth, subpeak_cap,
+                              chain_sizes, false, true,
+                              AGX_ILP_FS_SAMPLE_HALVES, subpeak_windows[w],
+                              false, true, true, false, false, true, true,
+                              false, false, true, false, &dag_state);
+                        }
+                     }
+                  }
+               }
+               if (pf_subpeak_only)
+                  continue;
                const bool m5_small_sample_only_entry =
                   m5_small_compute_samples &&
                   samples + loads < AGX_ILP_FS_MIN_SAMPLES &&
@@ -3979,6 +4044,8 @@ agx_ilp_schedule(agx_context *ctx)
                      }
                   }
                }
+            } else if (pf_subpeak_only) {
+               continue;
             } else if (!dynamic || growth > 0 || m5_small_compute_samples) {
                bool scheduled = false;
                if (!m5_small_compute_samples && (!dynamic || growth > 0)) {
