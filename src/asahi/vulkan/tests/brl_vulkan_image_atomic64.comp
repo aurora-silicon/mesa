@@ -17,6 +17,7 @@ layout(r64ui, set = 0, binding = 0) uniform u64image2D img;
 layout(std430, set = 0, binding = 1) buffer Out {
    uint torn;
    uint pad;
+   uint64_t sum; /* brl_vulkan_image_atomic64_buffer.comp */
    uint64_t vals[];
 };
 layout(push_constant) uniform Push {

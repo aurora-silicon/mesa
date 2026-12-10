@@ -1,0 +1,27 @@
+#version 460
+#extension GL_EXT_shader_atomic_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+/* A 64-bit storage-buffer atomic in a shader without image operations, so no
+ * texture lowering follows the buffer lowering: every invocation adds
+ * 0xffffffff to sum, whose low word carries into the high one. The buffer is
+ * picked by a push-constant index (0), as vkd3d-proton picks descriptors, so
+ * its descriptor address leaves nothing for later passes to constant-fold. */
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 1) buffer Out {
+   uint torn;
+   uint pad;
+   uint64_t sum;
+   uint64_t vals[];
+} outs[1];
+
+layout(push_constant) uniform Push {
+   uint index;
+};
+
+void
+main()
+{
+   atomicAdd(outs[index].sum, 0xfffffffful);
+}

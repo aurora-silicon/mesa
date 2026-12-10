@@ -758,6 +758,7 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
     ],
     env : [
       'ASAHI_SHIM_CHIP=g17p',
+      'MESA_SHADER_CACHE_DISABLE=true',
       'VK_DRIVER_FILES=' + _dev_icd.full_path(),
     ],
     depends : [_dev_icd, libvulkan_asahi],

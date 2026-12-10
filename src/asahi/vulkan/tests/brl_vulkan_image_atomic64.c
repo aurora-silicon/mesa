@@ -9,7 +9,12 @@
  *     last row: every value written keeps the texel's two words equal, so a
  *     load that sees them differ read a torn texel;
  *   - a plain imageLoad and imageStore of every texel but the last row, read
- *     back by a second buffer copy.
+ *     back by a second buffer copy;
+ *   - a 64-bit storage-buffer atomicAdd per invocation, from a shader without
+ *     image operations that indexes its buffer as vkd3d-proton does.
+ * The device enables what vkd3d-proton enables where supported: 64-bit buffer
+ * atomics and sparse buffer residency (which defers storage-buffer lowering
+ * past the first lock pass).
  *
  * usage: brl-vulkan-image-atomic64 [--shim]
  *   --shim   no-op DRM shim: compile, bind, record and submit without
@@ -45,7 +50,7 @@ static VkDevice dev;
 static VkQueue queue;
 static VkCommandPool cmd_pool;
 static VkPipelineLayout pipe_layout;
-static VkPipeline pipe;
+static VkPipeline pipe, buffer_pipe;
 static VkDescriptorSet desc_set;
 static VkImage image;
 static VkBuffer out_buf, copy_buf, plain_buf;
@@ -119,6 +124,36 @@ dispatch(VkCommandBuffer cmd, uint32_t mode, uint32_t invocations)
    vkCmdDispatch(cmd, invocations / 64, 1, 1);
 }
 
+static VkPipeline
+create_pipeline(const uint32_t *code, size_t size)
+{
+   VkShaderModule module;
+   CHECK(vkCreateShaderModule(dev,
+                              &(VkShaderModuleCreateInfo){
+                                 .sType =
+                                    VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                 .codeSize = size,
+                                 .pCode = code,
+                              },
+                              NULL, &module));
+   VkPipeline pipeline;
+   CHECK(vkCreateComputePipelines(
+      dev, VK_NULL_HANDLE, 1,
+      &(VkComputePipelineCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .stage =
+            {
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+               .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+               .module = module,
+               .pName = "main",
+            },
+         .layout = pipe_layout,
+      },
+      NULL, &pipeline));
+   return pipeline;
+}
+
 static void
 setup(void)
 {
@@ -145,24 +180,38 @@ setup(void)
       .sType =
          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT,
    };
-   VkPhysicalDeviceFeatures2 feats2 = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+   VkPhysicalDeviceVulkan12Features v12 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
       .pNext = &ia64,
    };
+   VkPhysicalDeviceFeatures2 feats2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+      .pNext = &v12,
+   };
    vkGetPhysicalDeviceFeatures2(pdev, &feats2);
-   if (!feats2.features.shaderInt64 || !ia64.shaderImageInt64Atomics) {
-      printf("SKIP: shaderImageInt64Atomics not supported\n");
+   if (!feats2.features.shaderInt64 || !ia64.shaderImageInt64Atomics ||
+       !v12.shaderBufferInt64Atomics ||
+       !feats2.features.shaderStorageBufferArrayDynamicIndexing) {
+      printf("SKIP: 64-bit image and buffer atomics not supported\n");
       exit(77);
    }
 
    const float prio = 1.0f;
-   ia64.sparseImageInt64Atomics = false;
-   ia64.pNext = NULL;
+   ia64 = (VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT){
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT,
+      .shaderImageInt64Atomics = true,
+   };
+   v12 = (VkPhysicalDeviceVulkan12Features){
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .pNext = &ia64,
+      .shaderBufferInt64Atomics = true,
+   };
    CHECK(vkCreateDevice(
       pdev,
       &(VkDeviceCreateInfo){
          .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-         .pNext = &ia64,
+         .pNext = &v12,
          .queueCreateInfoCount = 1,
          .pQueueCreateInfos =
             &(VkDeviceQueueCreateInfo){
@@ -173,7 +222,13 @@ setup(void)
          .enabledExtensionCount = 1,
          .ppEnabledExtensionNames =
             (const char *[]){VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME},
-         .pEnabledFeatures = &(VkPhysicalDeviceFeatures){.shaderInt64 = true},
+         .pEnabledFeatures =
+            &(VkPhysicalDeviceFeatures){
+               .shaderInt64 = true,
+               .shaderStorageBufferArrayDynamicIndexing = true,
+               .sparseBinding = feats2.features.sparseResidencyBuffer,
+               .sparseResidencyBuffer = feats2.features.sparseResidencyBuffer,
+            },
       },
       NULL, &dev));
    vkGetDeviceQueue(dev, 0, 0, &queue);
@@ -246,29 +301,9 @@ setup(void)
       },
       NULL, &pipe_layout));
 
-   VkShaderModule module;
-   CHECK(vkCreateShaderModule(
-      dev,
-      &(VkShaderModuleCreateInfo){
-         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-         .codeSize = sizeof(image_atomic64_comp),
-         .pCode = image_atomic64_comp,
-      },
-      NULL, &module));
-   CHECK(vkCreateComputePipelines(
-      dev, VK_NULL_HANDLE, 1,
-      &(VkComputePipelineCreateInfo){
-         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-         .stage =
-            {
-               .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-               .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-               .module = module,
-               .pName = "main",
-            },
-         .layout = pipe_layout,
-      },
-      NULL, &pipe));
+   pipe = create_pipeline(image_atomic64_comp, sizeof(image_atomic64_comp));
+   buffer_pipe =
+      create_pipeline(buffer_atomic64_comp, sizeof(buffer_atomic64_comp));
 
    VkDescriptorPool pool;
    CHECK(vkCreateDescriptorPool(
@@ -352,8 +387,8 @@ main(int argc, char **argv)
 
    setup();
 
-   /* Out: torn counter, pad, then one value per texel. */
-   uint32_t *out = create_host_buffer(8 + TEXELS * 8,
+   /* Out: torn counter, pad, 64-bit sum, then one value per texel. */
+   uint32_t *out = create_host_buffer(16 + TEXELS * 8,
                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                       &out_buf);
    uint64_t *copy = create_host_buffer(TEXELS * 8,
@@ -403,9 +438,11 @@ main(int argc, char **argv)
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
       },
       0, NULL, 0, NULL);
-   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout,
                            0, 1, &desc_set, 0, NULL);
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, buffer_pipe);
+   dispatch(cmd, 0, OWN);
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
    dispatch(cmd, 0, OWN);
    barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                    VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -456,7 +493,7 @@ main(int argc, char **argv)
    }
 
    unsigned failures = 0;
-   const uint64_t *vals = (const uint64_t *)(out + 2);
+   const uint64_t *vals = (const uint64_t *)(out + 4);
    for (uint32_t i = 0; i < OWN; i++) {
       const uint64_t expect = pattern(i + 1) ^ 0xa5a5000000000000ull;
       if ((vals[i] != expect || copy[i] != expect || plain[i] != ~expect) &&
@@ -472,6 +509,13 @@ main(int argc, char **argv)
    }
    if (out[0]) {
       fprintf(stderr, "FAIL: %u torn 64-bit atomic loads\n", out[0]);
+      failures++;
+   }
+   const uint64_t sum = *(const uint64_t *)(out + 2);
+   if (sum != OWN * 0xffffffffull) {
+      fprintf(stderr, "FAIL: 64-bit buffer atomicAdd sum %#018llx, expected "
+                      "%#018llx\n",
+              (unsigned long long)sum, (unsigned long long)(OWN * 0xffffffffull));
       failures++;
    }
 

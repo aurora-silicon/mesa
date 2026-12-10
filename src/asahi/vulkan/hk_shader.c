@@ -11308,6 +11308,12 @@ hk_lower_nir_post_sparse(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo, ssbo_addr_format);
 
    hk_lower_nir_buffer_bounds(dev, nir, rs, true, false);
+
+   /* Storage-buffer and global atomics only became global atomics here, after
+    * hk_lower_nir_ex()'s lock pass. A geometry shader waits for
+    * hk_nir_lower_gs(), as there. */
+   if (nir->info.stage != MESA_SHADER_GEOMETRY)
+      hk_lower_atomic64_nir(dev, nir);
 }
 
 struct hk_pre_lower_vectorize_state {
