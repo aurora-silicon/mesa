@@ -709,6 +709,48 @@ agx_aurora_v2_ts_va(struct agx_device *dev, const struct drm_asahi_timestamp *ts
    return bo->va->addr + ts->offset;
 }
 
+static bool
+agx_aurora_v2_helper_is_empty(const struct drm_asahi_helper_program *helper)
+{
+   return !helper->binary && !helper->cfg && !helper->data;
+}
+
+/* Whether a render or compute command of the submission names a helper
+ * program. The drm/aurora packets carry none, and stock drm/asahi refuses
+ * one on every tier aurora runs (g15/command.rs:511-512 and :579,
+ * g16/command.rs:550-559 and :1413-1421, g17/command.rs:897 and :1018):
+ * dropping it would run the shader against scratch that nothing set up. A
+ * malformed stream is left to the translation loop, which refuses it. */
+static bool
+agx_aurora_v2_names_helper(const uint8_t *ptr, const uint8_t *end)
+{
+   while (ptr + sizeof(struct drm_asahi_cmd_header) <= end) {
+      struct drm_asahi_cmd_header hdr;
+      memcpy(&hdr, ptr, sizeof(hdr));
+      ptr += sizeof(hdr);
+      if (ptr + hdr.size > end)
+         return false;
+
+      if (hdr.cmd_type == DRM_ASAHI_CMD_RENDER) {
+         struct drm_asahi_cmd_render r;
+         memset(&r, 0, sizeof(r));
+         memcpy(&r, ptr, MIN2((size_t)hdr.size, sizeof(r)));
+         if (!agx_aurora_v2_helper_is_empty(&r.vertex_helper) ||
+             !agx_aurora_v2_helper_is_empty(&r.fragment_helper))
+            return true;
+      } else if (hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE) {
+         struct drm_asahi_cmd_compute c;
+         memset(&c, 0, sizeof(c));
+         memcpy(&c, ptr, MIN2((size_t)hdr.size, sizeof(c)));
+         if (!agx_aurora_v2_helper_is_empty(&c.helper))
+            return true;
+      }
+
+      ptr += hdr.size;
+   }
+   return false;
+}
+
 static int
 agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                      struct agx_submit_virt *virt)
@@ -717,6 +759,14 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    struct agx_aurora_v2_state *st = dev->aurora_v2;
    if (!st) {
       errno = ENODEV;
+      return -1;
+   }
+
+   /* Refuse the whole submission before anything reaches the ring, with
+    * stock's errno for render helpers. */
+   const uint8_t *cmds = (const uint8_t *)(uintptr_t)submit->cmdbuf;
+   if (agx_aurora_v2_names_helper(cmds, cmds + submit->cmdbuf_size)) {
+      errno = EOPNOTSUPP;
       return -1;
    }
 

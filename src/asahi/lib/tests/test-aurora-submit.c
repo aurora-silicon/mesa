@@ -6,7 +6,7 @@
  * contract (struct drm_aurora_kick: one KICK per submission, retries go on,
  * refusals change nothing, other failures resync to ring_cons), and for the
  * translation of DRM_ASAHI_SET_COMPUTE_RESOURCES into DRM_AURORA_SUB_RESOURCES
- * and of the render and compute flags.
+ * and of the render and compute flags, and the refusal of helper programs.
  */
 
 #include <assert.h>
@@ -734,6 +734,68 @@ test_flags_and_features(void)
    teardown_device_and_queue(&dev);
 }
 
+/* 9. A render naming a vertex or fragment helper program, or a compute
+ *    command naming a helper, refuses the whole submission with EOPNOTSUPP:
+ *    no packet reaches the ring, even one before it, no KICK is issued and
+ *    the queue stays usable. Any nonzero word names a helper. */
+static void
+test_helper_refused(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   static const uint8_t zero_ring[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+
+   const struct drm_asahi_helper_program helpers[] = {
+      {.binary = 0x4001},
+      {.cfg = 1 << 16},
+      {.data = 0x200000},
+   };
+
+   for (unsigned kind = 0; kind < 3; kind++) {
+      for (unsigned i = 0; i < ARRAY_SIZE(helpers); i++) {
+         memset(&cs, 0, sizeof(cs));
+         stream_compute(&cs, 0);
+         if (kind < 2) {
+            struct drm_asahi_cmd_render r = {
+               .width_px = 64,
+               .height_px = 64,
+               .layers = 1,
+               .samples = 1,
+            };
+            if (kind == 0)
+               r.vertex_helper = helpers[i];
+            else
+               r.fragment_helper = helpers[i];
+            stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+         } else {
+            struct drm_asahi_cmd_compute c = {
+               .cdm_ctrl_stream_base = 0x10100,
+               .cdm_ctrl_stream_end = 0x10180,
+               .helper = helpers[i],
+            };
+            stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c, sizeof(c));
+         }
+         stream_compute(&cs, 2);
+
+         errno = 0;
+         assert(submit_stream(&dev, &cs) == -1 && errno == EOPNOTSUPP);
+         assert(m.kick_calls == 0 && m.executed_count == 0);
+         assert(dev.aurora_v2->queues[0].prod_bytes == 0);
+         assert(!memcmp(ring_buf, zero_ring, sizeof(ring_buf)));
+      }
+   }
+
+   struct drm_asahi_sync syncs[1] = {
+      {.sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = 10},
+   };
+   check_next_submit_runs_alone(&dev, &m, syncs, 0, 1);
+   teardown_device_and_queue(&dev);
+}
+
 int
 main(void)
 {
@@ -750,6 +812,7 @@ main(void)
    test_compute_resources_feature();
    test_visible_completion_feature();
    test_flags_and_features();
+   test_helper_refused();
    printf("ok\n");
    return 0;
 }
