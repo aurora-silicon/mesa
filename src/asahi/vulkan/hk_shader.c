@@ -2414,20 +2414,59 @@ g16_emit_global_load(nir_builder *b, bool constant, unsigned comps,
                      unsigned bit_size, nir_def *addr, unsigned align_mul,
                      unsigned align_offset, enum gl_access_qualifier access);
 
-#define M5_DYN_CLUSTER_MIN_READS   6u
-#define M5_DYN_CLUSTER_MAX_READS   32u
-#define M5_DYN_CLUSTER_MAX_SPAN_B  256u
+#define M5_DYN_CLUSTER_MIN_READS           6u
+#define M5_DYN_CLUSTER_MAX_READS           32u
+#define M5_DYN_CLUSTER_MAX_SPAN_B          256u
+#define M5_DYN_CLUSTER_CS_MAX_READS        12u
+#define M5_DYN_CLUSTER_CS_MAX_SPAN_B       64u
+#define M5_DYN_CLUSTER_CS_MAX_INTERVENING  32u
+
+static bool
+m5_block_in_loop(const nir_block *block)
+{
+   for (const nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return true;
+   }
+   return false;
+}
+
+static unsigned
+m5_count_intervening_compute_instrs(nir_instr *first, nir_instr *last)
+{
+   unsigned cnt = 0;
+   for (nir_instr *instr = nir_instr_next(first); instr != last;
+        instr = nir_instr_next(instr)) {
+      if (instr->type == nir_instr_type_load_const)
+         continue;
+      if (instr->type == nir_instr_type_intrinsic) {
+         const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic == nir_intrinsic_load_global_bounded ||
+             in->intrinsic == nir_intrinsic_load_global_constant_bounded)
+            continue;
+      }
+      if (instr->type == nir_instr_type_alu) {
+         const nir_op op = nir_instr_as_alu(instr)->op;
+         if (op == nir_op_iadd || op == nir_op_uadd_sat || op == nir_op_mov)
+            continue;
+      }
+      cnt++;
+   }
+   return cnt;
+}
 
 struct m5_dyn_cluster {
    nir_intrinsic_instr *first_load;
    unsigned first_instr_index;
-   uint32_t first_offset_const;
-   uint32_t min_offset_const;
+   uint32_t first_unsat_const;
+   uint32_t min_unsat_const;
    uint32_t span_bytes;
    bool grp_constant;
    unsigned nr_reads;
    nir_intrinsic_instr *loads[M5_DYN_CLUSTER_MAX_READS];
    uint32_t deltas[M5_DYN_CLUSTER_MAX_READS];
+   uint32_t unsat_deltas[M5_DYN_CLUSTER_MAX_READS];
+   uint32_t sat_ks[M5_DYN_CLUSTER_MAX_READS];
 };
 
 static int
@@ -2439,9 +2478,10 @@ m5_dyn_cluster_cmp(const void *pa, const void *pb)
    return 0;
 }
 
-/* Version clusters of >= 6 dynamic-base 32-bit robust buffer loads that failed
- * static no-wrap merging (for example 3x4 bone matrices at 4-byte-aligned
- * dynamic offsets) with one exact range guard:
+/* Version vertex and compute clusters of >= 6 dynamic-base 32-bit robust
+ * buffer loads that failed static no-wrap merging (for example 3x4 bone
+ * matrices or compute light/volume structs at 4-byte-aligned dynamic offsets)
+ * with one exact range guard:
  *
  *    X < usub_sat(bound, span_bytes - 1)
  *
@@ -2456,6 +2496,8 @@ static bool
 m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
 {
    bool versioned = false;
+   const bool is_compute =
+      impl->function->shader->info.stage == MESA_SHADER_COMPUTE;
    nir_index_ssa_defs(impl);
    nir_index_instrs(impl);
 
@@ -2497,9 +2539,9 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
          uint32_t sat_k = 0;
          r.offset = m5_peel_uadd_sat_offset(nir_scalar_resolved(offset_def, 0),
                                             12, &r.unsat_base, &sat_k);
-         if (!r.offset.valid || sat_k != 0 || m5_offset_is_const(&r.offset))
+         if (!r.offset.valid || m5_offset_is_const(&r.offset))
             continue;
-         r.unsat_const = r.offset.constant;
+         r.unsat_const = r.offset.constant - sat_k;
          util_dynarray_append(&reads, r);
       }
 
@@ -2521,14 +2563,43 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
             grp_constant ||
             (nir_intrinsic_access(r[g].load) & ACCESS_NON_WRITEABLE) != 0;
 
-         for (unsigned c_start = g; c_start < g_end;) {
+         const unsigned max_reads =
+            is_compute ? M5_DYN_CLUSTER_CS_MAX_READS : M5_DYN_CLUSTER_MAX_READS;
+         const uint32_t max_span =
+            is_compute ? M5_DYN_CLUSTER_CS_MAX_SPAN_B : M5_DYN_CLUSTER_MAX_SPAN_B;
+
+         /* On compute shaders, drop isolated non-adjacent scalar loads before
+          * clustering so distant single-word reads never stretch live ranges
+          * across peak-pressure ALU without vectorizing. */
+         unsigned fg_end = g_end;
+         if (is_compute) {
+            unsigned dst = g;
+            uint32_t prev_off = 0;
+            bool has_prev = false;
+            for (unsigned k = g; k < g_end; k++) {
+               const uint32_t cur_off = r[k].offset.constant;
+               const bool adj_prev = has_prev && cur_off == prev_off + 4;
+               const bool adj_next =
+                  k + 1 < g_end && r[k + 1].offset.constant == cur_off + 4;
+               prev_off = cur_off;
+               has_prev = true;
+               if (adj_prev || adj_next)
+                  r[dst++] = r[k];
+            }
+            fg_end = dst;
+         }
+
+         for (unsigned c_start = g; c_start < fg_end;) {
+            uint32_t min_unsat = r[c_start].unsat_const;
             unsigned c_end = c_start + 1;
-            while (c_end < g_end &&
-                   c_end - c_start < M5_DYN_CLUSTER_MAX_READS &&
-                   r[c_end].offset.constant > r[c_end - 1].offset.constant &&
-                   (uint64_t)(r[c_end].offset.constant -
-                              r[c_start].offset.constant) + 4 <=
-                      M5_DYN_CLUSTER_MAX_SPAN_B) {
+            while (c_end < fg_end &&
+                   c_end - c_start < max_reads &&
+                   r[c_end].offset.constant > r[c_end - 1].offset.constant) {
+               uint32_t next_min = MIN2(min_unsat, r[c_end].unsat_const);
+               if ((uint64_t)(r[c_end].offset.constant - next_min) + 4 >
+                   max_span)
+                  break;
+               min_unsat = next_min;
                c_end++;
             }
 
@@ -2550,7 +2621,7 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
             }
 
             const uint32_t span_bytes =
-               (r[c_end - 1].offset.constant - r[c_start].offset.constant) + 4;
+               (r[c_end - 1].offset.constant - min_unsat) + 4;
             if (nr_vec * 2 > nr ||
                 (nir_def_is_const(r[c_start].bound) &&
                  nir_instr_as_load_const(nir_def_instr(r[c_start].bound))
@@ -2568,8 +2639,21 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
                   last = k;
             }
 
+            if (is_compute &&
+                m5_count_intervening_compute_instrs(&r[first].load->instr,
+                                                    &r[last].load->instr) >
+                   M5_DYN_CLUSTER_CS_MAX_INTERVENING) {
+               c_start = c_end;
+               continue;
+            }
+
+            /* On compute shaders, refuse to reorder across any global/SSBO
+             * store (even for ACCESS_NON_WRITEABLE bindings that could alias
+             * another descriptor) as well as barriers, atomics, and coherent
+             * or volatile accesses. */
             if (!g16_bounded_can_move(&r[first].load->instr,
-                                      &r[last].load->instr, grp_readonly)) {
+                                      &r[last].load->instr,
+                                      is_compute ? false : grp_readonly)) {
                c_start = c_end;
                continue;
             }
@@ -2577,16 +2661,18 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
             struct m5_dyn_cluster c = {
                .first_load = r[first].load,
                .first_instr_index = r[first].load->instr.index,
-               .first_offset_const = r[first].offset.constant,
-               .min_offset_const = r[c_start].offset.constant,
+               .first_unsat_const = r[first].unsat_const,
+               .min_unsat_const = min_unsat,
                .span_bytes = span_bytes,
                .grp_constant = grp_constant,
                .nr_reads = nr,
             };
             for (unsigned k = 0; k < nr; k++) {
                c.loads[k] = r[c_start + k].load;
-               c.deltas[k] = r[c_start + k].offset.constant -
-                             r[c_start].offset.constant;
+               c.deltas[k] = r[c_start + k].offset.constant - min_unsat;
+               c.unsat_deltas[k] = r[c_start + k].unsat_const - min_unsat;
+               c.sat_ks[k] =
+                  r[c_start + k].offset.constant - r[c_start + k].unsat_const;
             }
             util_dynarray_append(&clusters, c);
             c_start = c_end;
@@ -2598,6 +2684,8 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
       unsigned nr_clusters =
          util_dynarray_num_elements(&clusters, struct m5_dyn_cluster);
       if (!nr_clusters)
+         continue;
+      if (is_compute && nr_clusters > 1 && !m5_block_in_loop(block))
          continue;
 
       /* Process clusters in strictly increasing program order of first_load:
@@ -2613,12 +2701,18 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
          nir_def *bound = c->first_load->src[2].ssa;
 
          nir_builder b = nir_builder_at(nir_before_instr(&c->first_load->instr));
+         nir_scalar first_unsat_s;
+         uint32_t first_sat_k = 0;
+         m5_peel_uadd_sat_offset(nir_scalar_resolved(first_off, 0), 12,
+                                 &first_unsat_s, &first_sat_k);
+         nir_def *first_unsat =
+            first_sat_k ? nir_mov_scalar(&b, first_unsat_s) : first_off;
          nir_def *x =
-            c->min_offset_const != c->first_offset_const
+            c->min_unsat_const != c->first_unsat_const
                ? nir_iadd_imm(
-                    &b, first_off,
-                    (uint32_t)(c->min_offset_const - c->first_offset_const))
-               : first_off;
+                    &b, first_unsat,
+                    (uint32_t)(c->min_unsat_const - c->first_unsat_const))
+               : first_unsat;
          nir_def *limit =
             nir_usub_sat(&b, bound, nir_imm_int(&b, c->span_bytes - 1));
          nir_def *in_bounds = nir_ult(&b, x, limit);
@@ -2657,8 +2751,13 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
          nir_push_else(&b, nif);
          for (unsigned k = 0; k < c->nr_reads; k++) {
             nir_intrinsic_instr *orig = c->loads[k];
-            nir_def *k_off = c->deltas[k] ? nir_iadd_imm(&b, x, c->deltas[k])
-                                          : x;
+            nir_def *u_off = c->unsat_deltas[k]
+                                ? nir_iadd_imm(&b, x, c->unsat_deltas[k])
+                                : x;
+            nir_def *k_off = c->sat_ks[k]
+                                ? nir_uadd_sat(&b, u_off,
+                                               nir_imm_int(&b, c->sat_ks[k]))
+                                : u_off;
             slow_vals[k] =
                c->grp_constant
                   ? nir_load_global_constant_bounded(
@@ -3128,7 +3227,8 @@ hk_nir_merge_buffer_words(nir_shader *nir)
             nir_def_replace(&rep->load->def, rep->word);
          }
       }
-      bool versioned = nir->info.stage == MESA_SHADER_VERTEX &&
+      bool versioned = (nir->info.stage == MESA_SHADER_VERTEX ||
+                        nir->info.stage == MESA_SHADER_COMPUTE) &&
                        has_unmerged_dynamic_cluster &&
                        m5_version_dynamic_buffer_clusters(impl);
       any |= nir_progress(progress || versioned, impl,
@@ -3506,11 +3606,15 @@ g16_bounded_can_move(nir_instr *first, nir_instr *last, bool readonly)
              in->intrinsic == nir_intrinsic_store_scratch)
             continue;
          /* A readonly (non-writeable) buffer cannot be modified by ordinary
-          * stores in this invocation; barriers/atomics/calls/jumps still stop it. */
+          * non-coherent stores in this invocation; barriers/atomics/calls/jumps
+          * and coherent/volatile stores still stop it. */
          if (readonly &&
              (in->intrinsic == nir_intrinsic_store_global ||
               in->intrinsic == nir_intrinsic_store_ssbo ||
-              in->intrinsic == nir_intrinsic_store_deref))
+              in->intrinsic == nir_intrinsic_store_deref) &&
+             (!nir_intrinsic_has_access(in) ||
+              !(nir_intrinsic_access(in) &
+                (ACCESS_VOLATILE | ACCESS_COHERENT))))
             continue;
          return false;
       }
@@ -3661,6 +3765,7 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
    struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
    nir_foreach_function_impl(impl, nir) {
       bool progress = false;
+      bool has_unmerged_dynamic_cluster = false;
       nir_index_ssa_defs(impl);
       nir_index_instrs(impl);
 
@@ -3742,6 +3847,10 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
             const bool grp_per_comp =
                r[g].w.bound != NULL &&
                grp_rob != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+            const bool grp_dyn32 =
+               bit_size == 32 && r[g].w.bound != NULL &&
+               !m5_offset_is_const(&r[g].w.offset);
+            unsigned unmerged_dyn = 0;
 
             for (unsigned i = g; i < g_end;) {
                const unsigned align = nir_intrinsic_align(r[i].w.load);
@@ -3800,9 +3909,13 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                      .page_safe = page_safe,
                   };
                   util_dynarray_append(&planned, u);
+               } else if (grp_dyn32) {
+                  unmerged_dyn++;
                }
                i += count;
             }
+            if (unmerged_dyn >= M5_DYN_CLUSTER_MIN_READS)
+               has_unmerged_dynamic_cluster = true;
             g = g_end;
          }
 
@@ -3927,7 +4040,12 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
             nir_def_replace(&rep->load->def, rep->word);
          }
       }
-      any |= nir_progress(progress, impl, nir_metadata_control_flow);
+      bool versioned = nir->info.stage == MESA_SHADER_COMPUTE &&
+                       has_unmerged_dynamic_cluster &&
+                       m5_version_dynamic_buffer_clusters(impl);
+      any |= nir_progress(progress || versioned, impl,
+                          versioned ? nir_metadata_none
+                                    : nir_metadata_control_flow);
    }
    _mesa_hash_table_destroy(ranges, NULL);
    util_dynarray_fini(&replacements);
