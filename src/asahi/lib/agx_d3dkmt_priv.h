@@ -165,6 +165,12 @@ struct agx_d3dkmt_winsys {
 
    struct agx_d3dkmt_ctx *ctxs;
    uint32_t ctx_capacity;
+   struct {
+      bool cpu_producer;
+      uint32_t flush_gen;
+      uint32_t synced_gen;
+   } *wb_track;
+   uint32_t wb_track_cap;
    uint32_t active_submits;
    bool device_lost;
 

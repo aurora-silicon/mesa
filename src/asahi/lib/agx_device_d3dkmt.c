@@ -946,7 +946,7 @@ static inline bool
 agx_d3dkmt_identity_is_unified_v6(const struct agxw_adapter_identity *id)
 {
    return id != NULL &&
-          id->gpu_generation >= 15u &&
+          (id->gpu_generation >= 15u || id->gpu_generation == 13u) &&
           id->submit_private_max_version >= AGXW_AGREE_SUBMIT_VERSION;
 }
 
@@ -1790,13 +1790,12 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
    agx_kmt_status st = ws->fns.UpdateGpuVirtualAddress(&update);
    if (AGX_KMT_SUCCESS(st)) {
       ws->va_fence_next = completion_value;
+      __atomic_store_n(&ws->pending_va_fence, completion_value,
+                       __ATOMIC_RELEASE);
       if (!wait_now) {
          const uint64_t done = *ws->va_fence_cpu;
          if (completion_value > done && completion_value - done >= 32u)
             wait_now = true;
-         else
-            __atomic_store_n(&ws->pending_va_fence, completion_value,
-                             __ATOMIC_RELEASE);
       }
    }
    simple_mtx_unlock(&ws->lock);
@@ -2114,12 +2113,128 @@ d3dkmt_cpu_reads_merge_inplace(struct agx_primary_write_range *dst,
 }
 
 static int
+d3dkmt_read_range_add_coalescing(const struct agxw_va_layout *layout,
+                                 struct agxw_submit_read_range *ranges,
+                                 uint32_t *count, uint32_t capacity,
+                                 uint64_t gpu_va, uint64_t length)
+{
+   int rc = agx_d3dkmt_read_range_add_layout(layout, ranges, count, capacity,
+                                             gpu_va, length);
+   if (rc != AGX_D3DKMT_ERR_NOSPACE || *count < 2u)
+      return rc;
+
+   uint32_t best = UINT32_MAX;
+   uint64_t best_gap = UINT64_MAX;
+   for (uint32_t i = 0; i + 1u < *count; ++i) {
+      uint64_t end0 = ranges[i].gpu_va + ranges[i].length;
+      uint64_t end1 = ranges[i + 1u].gpu_va + ranges[i + 1u].length;
+      if (ranges[i + 1u].gpu_va < end0)
+         continue;
+      uint64_t gap = ranges[i + 1u].gpu_va - end0;
+      uint64_t merged_len = end1 - ranges[i].gpu_va;
+      if (gap < best_gap &&
+          agxw_va_layout_range_is_user(layout, ranges[i].gpu_va, merged_len)) {
+         best_gap = gap;
+         best = i;
+      }
+   }
+   if (best == UINT32_MAX)
+      return rc;
+
+   uint64_t end1 = ranges[best + 1u].gpu_va + ranges[best + 1u].length;
+   ranges[best].length = end1 - ranges[best].gpu_va;
+   memmove(&ranges[best + 1u], &ranges[best + 2u],
+           (size_t)(*count - best - 2u) * sizeof(*ranges));
+   (*count)--;
+   return agx_d3dkmt_read_range_add_layout(layout, ranges, count, capacity,
+                                           gpu_va, length);
+}
+
+struct d3dkmt_wb_sync_entry {
+   uint32_t handle;
+   uint32_t gen;
+};
+
+void agx_d3dkmt_bo_set_cpu_producer(struct agx_device *dev, struct agx_bo *bo,
+                                    bool enable);
+void agx_d3dkmt_bo_flush_cpu_producer(struct agx_device *dev, struct agx_bo *bo);
+
+void
+agx_d3dkmt_bo_set_cpu_producer(struct agx_device *dev, struct agx_bo *bo,
+                               bool enable)
+{
+   if (dev == NULL || bo == NULL || dev->hdev == NULL)
+      return;
+   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+   const uint32_t h = bo->handle;
+   simple_mtx_lock(&dev->bo_map_lock);
+   if (enable) {
+      if (h >= ws->wb_track_cap) {
+         uint32_t ncap = ws->wb_track_cap ? ws->wb_track_cap : 256u;
+         while (ncap <= h)
+            ncap *= 2u;
+         void *p = realloc(ws->wb_track, ncap * sizeof(*ws->wb_track));
+         if (p == NULL) {
+            simple_mtx_unlock(&dev->bo_map_lock);
+            return;
+         }
+         memset((char *)p + ws->wb_track_cap * sizeof(*ws->wb_track), 0,
+                (ncap - ws->wb_track_cap) * sizeof(*ws->wb_track));
+         ws->wb_track = p;
+         ws->wb_track_cap = ncap;
+      }
+      ws->wb_track[h].cpu_producer = true;
+      ws->wb_track[h].flush_gen = 1u;
+      ws->wb_track[h].synced_gen = 0u;
+   } else if (h < ws->wb_track_cap) {
+      ws->wb_track[h].cpu_producer = false;
+      ws->wb_track[h].flush_gen = 1u;
+      ws->wb_track[h].synced_gen = 0u;
+   }
+   simple_mtx_unlock(&dev->bo_map_lock);
+}
+
+void
+agx_d3dkmt_bo_flush_cpu_producer(struct agx_device *dev, struct agx_bo *bo)
+{
+   if (dev == NULL || bo == NULL || dev->hdev == NULL)
+      return;
+   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+   const uint32_t h = bo->handle;
+   simple_mtx_lock(&dev->bo_map_lock);
+   if (h < ws->wb_track_cap && ws->wb_track[h].cpu_producer)
+      ws->wb_track[h].flush_gen++;
+   simple_mtx_unlock(&dev->bo_map_lock);
+}
+
+static void
+d3dkmt_wb_sync_commit(struct agx_device *dev,
+                      const struct d3dkmt_wb_sync_entry *entries,
+                      uint32_t count)
+{
+   if (count == 0u)
+      return;
+   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+   simple_mtx_lock(&dev->bo_map_lock);
+   for (uint32_t i = 0; i < count; i++) {
+      uint32_t h = entries[i].handle;
+      if (h >= ws->wb_track_cap || !ws->wb_track[h].cpu_producer)
+         continue;
+      if ((int32_t)(entries[i].gen - ws->wb_track[h].synced_gen) > 0)
+         ws->wb_track[h].synced_gen = entries[i].gen;
+   }
+   simple_mtx_unlock(&dev->bo_map_lock);
+}
+
+static int
 d3dkmt_build_read_set(struct agx_device *dev, struct agx_bo *staging,
                       const struct agx_primary_write_set *primary_reads,
                       const struct agx_primary_write_range *cpu_reads,
                       uint32_t cpu_read_count,
                       struct agxw_submit_read_range *ranges,
-                      uint32_t *range_count, uint32_t *named_bos)
+                      uint32_t *range_count, uint32_t *named_bos,
+                      struct d3dkmt_wb_sync_entry *wb_syncs,
+                      uint32_t *wb_sync_count, uint32_t wb_sync_cap)
 {
    const bool v6 = dev->primary_write_contract;
    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
@@ -2186,10 +2301,27 @@ d3dkmt_build_read_set(struct agx_device *dev, struct agx_bo *staging,
             if (bo->_map == NULL &&
                 (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) == 0)
                continue;
+            bool wb_tracked = false;
+            uint32_t wb_fgen = 0;
+            if (handle < ws->wb_track_cap && ws->wb_track[handle].cpu_producer &&
+                (bo->flags & (AGX_BO_WRITEBACK | AGX_BO_SHARED | AGX_BO_SHAREABLE)) ==
+                   AGX_BO_WRITEBACK) {
+               wb_fgen = ws->wb_track[handle].flush_gen;
+               if (wb_fgen == ws->wb_track[handle].synced_gen)
+                  continue;
+               wb_tracked = true;
+            }
             if (d3dkmt_try_add_nonprimary_read(
                    &ws->policy.layout, ranges, &count, &read_pages,
-                   bo->va->addr, bo->size))
+                   bo->va->addr, bo->size)) {
+               if (wb_tracked && wb_syncs != NULL && wb_sync_count != NULL &&
+                   *wb_sync_count < wb_sync_cap) {
+                  wb_syncs[*wb_sync_count].handle = handle;
+                  wb_syncs[*wb_sync_count].gen = wb_fgen;
+                  (*wb_sync_count)++;
+               }
                named++;
+            }
          }
          simple_mtx_unlock(&dev->bo_map_lock);
       }
@@ -2217,14 +2349,30 @@ d3dkmt_build_read_set(struct agx_device *dev, struct agx_bo *staging,
              v6, bo->_map != NULL,
              (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) != 0))
          continue;
+      bool wb_tracked = false;
+      uint32_t wb_fgen = 0;
+      if (handle < ws->wb_track_cap && ws->wb_track[handle].cpu_producer &&
+          (bo->flags & (AGX_BO_WRITEBACK | AGX_BO_SHARED | AGX_BO_SHAREABLE)) ==
+             AGX_BO_WRITEBACK) {
+         wb_fgen = ws->wb_track[handle].flush_gen;
+         if (wb_fgen == ws->wb_track[handle].synced_gen)
+            continue;
+         wb_tracked = true;
+      }
       gpu_va = bo->va->addr;
-      if (agx_d3dkmt_read_range_add_layout(
+      if (d3dkmt_read_range_add_coalescing(
              &ws->policy.layout, ranges, &count,
              AGXW_MAX_READ_RANGES_PER_SUBMIT,
              gpu_va, bo->size) != AGX_D3DKMT_OK) {
          simple_mtx_unlock(&dev->bo_map_lock);
          errno = ENOSPC;
          return -1;
+      }
+      if (wb_tracked && wb_syncs != NULL && wb_sync_count != NULL &&
+          *wb_sync_count < wb_sync_cap) {
+         wb_syncs[*wb_sync_count].handle = handle;
+         wb_syncs[*wb_sync_count].gen = wb_fgen;
+         (*wb_sync_count)++;
       }
       named++;
    }
@@ -2505,7 +2653,9 @@ d3dkmt_count_hw_cmds(const uint8_t *cmdbuf, uint32_t size)
          hw++;
       } else if (hdr.cmd_type != DRM_ASAHI_SET_RENDER_RESOURCES &&
                  hdr.cmd_type != DRM_ASAHI_SET_COMPUTE_RESOURCES &&
-                 hdr.cmd_type != DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS) {
+                 hdr.cmd_type != DRM_ASAHI_SET_VERTEX_ATTACHMENTS &&
+                 hdr.cmd_type != DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS &&
+                 hdr.cmd_type != DRM_ASAHI_SET_COMPUTE_ATTACHMENTS) {
          return 0;
       }
       off += (uint32_t)sizeof(hdr) + hdr.size;
@@ -2630,10 +2780,13 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
    struct agxw_submit_read_range *read_ranges =
       (struct agxw_submit_read_range *)(priv + 1);
    uint32_t named_bos = 0;
+   struct d3dkmt_wb_sync_entry wb_syncs[64];
+   uint32_t wb_sync_count = 0;
    if (d3dkmt_build_read_set(
           dev, staging, primary_reads.observed ? &primary_reads : NULL,
           ctx->defer_cpu_reads, cpu_read_count,
-          read_ranges, &priv->read_range_count, &named_bos) != 0) {
+          read_ranges, &priv->read_range_count, &named_bos,
+          wb_syncs, &wb_sync_count, 64u) != 0) {
       if (agx_d3dkmt_v6_first(ws, AGX_D3DKMT_V6_READ_SET))
          d3dkmt_log_flushed("agxw-v6: refused kind=read-set errno=%d (more than %u ranges, "
                             "or a range outside the user window)\n",
@@ -2652,7 +2805,7 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
    if (dev->primary_write_contract) {
       struct agxw_submit_private_v6 *v6 = (void *)priv;
       v6->base.version = AGXW_AGREE_SUBMIT_VERSION;
-      v6->base.flags = AGXW_AGREE_V6_FLAGS;
+      v6->base.flags = AGXW_AGREE_V6_FLAGS | AGXW_SUBMIT_HOST_WRITES_RELEASED;
       v6->primary_write_range_count = primary_writes.count;
       struct agxw_submit_read_range *writes = read_ranges + v6->read_range_count;
       for (unsigned i = 0; i < primary_writes.count; i++)
@@ -2702,6 +2855,7 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
       agx_d3dkmt_mark_device_lost(ws, ctx);
       goto out;
    }
+   d3dkmt_wb_sync_commit(dev, wb_syncs, wb_sync_count);
 
    struct agx_kmt_signalsyncfromgpu signal = {
       .hContext = hContext,
@@ -3285,11 +3439,14 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    struct agxw_submit_read_range *read_ranges =
       (struct agxw_submit_read_range *)(priv + 1);
    uint32_t named_bos = 0;
+   struct d3dkmt_wb_sync_entry wb_syncs[64];
+   uint32_t wb_sync_count = 0;
    if (d3dkmt_build_read_set(
           dev, staging, virt ? virt->primary_reads : NULL,
           virt ? virt->cpu_read_ranges : NULL,
           virt ? virt->cpu_read_count : 0u,
-          read_ranges, &priv->read_range_count, &named_bos) != 0) {
+          read_ranges, &priv->read_range_count, &named_bos,
+          wb_syncs, &wb_sync_count, 64u) != 0) {
       if (agx_d3dkmt_v6_first(ws, AGX_D3DKMT_V6_READ_SET))
          d3dkmt_log_flushed("agxw-v6: refused kind=read-set errno=%d (more than %u ranges, "
                             "or a range outside the user window)\n",
@@ -3317,7 +3474,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       struct agxw_submit_private_v6 *v6 = (void *)priv;
       /* drivers/AppleAgxWddm/core/agxw_agreement.h, section 2. */
       v6->base.version = AGXW_AGREE_SUBMIT_VERSION;
-      v6->base.flags = AGXW_AGREE_V6_FLAGS;
+      v6->base.flags = AGXW_AGREE_V6_FLAGS | AGXW_SUBMIT_HOST_WRITES_RELEASED;
       v6->primary_write_range_count = primary->count;
       struct agxw_submit_read_range *writes = read_ranges + v6->read_range_count;
       for (unsigned i = 0; i < primary->count; i++)
@@ -3476,6 +3633,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       agx_d3dkmt_mark_device_lost(ws, ctx);
       goto out;
    }
+   d3dkmt_wb_sync_commit(dev, wb_syncs, wb_sync_count);
 
    struct agx_kmt_signalsyncfromgpu signal = {
       .hContext = ctx->hContext,
@@ -4672,6 +4830,7 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
    /* Runtime-bridge mode requires a 42-bit unified AGX3+ adapter implementing
     * the v6 primary-write contract. */
    if ((rt_bridge != NULL || agx_d3dkmt_bridge_enabled()) &&
+       params->gpu_generation != 13u &&
        (!is_agx3_42bit || !agx_d3dkmt_identity_is_unified_v6(&identity)))
       goto fail_params;
 
@@ -4831,6 +4990,9 @@ agx_d3dkmt_close_device(struct agx_device *dev)
       struct agx_kmt_destroysyncobj ds = {.hSyncObject = ws->ctxs[i].fence};
       ws->fns.DestroySynchronizationObject(&ds);
    }
+   free(ws->wb_track);
+   ws->wb_track = NULL;
+   ws->wb_track_cap = 0;
    free(ws->ctxs);
 
    if (ws->va_context != 0) {

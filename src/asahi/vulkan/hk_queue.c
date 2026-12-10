@@ -2530,6 +2530,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       if (unlikely(anatomy))
          hk_frame_anatomy_note_barriers(anatomy, payload.data, 0, payload.size);
       const bool can_defer =
+         dev->dev.params.gpu_generation != 13u &&
          original->signal_count == 0 &&
          command_count < max_commands_per_submit(dev);
       result =

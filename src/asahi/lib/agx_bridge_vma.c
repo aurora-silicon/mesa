@@ -234,8 +234,8 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
     * share the process TTBR0 across every D3D11 device in the process. */
    const void *rt =
       agx_d3dkmt_bridge_rtdevice((const struct agx_d3dkmt_winsys *)dev->hdev);
-   if (rt == NULL)
-      return !agx_d3dkmt_bridge_enabled();
+   if (rt == NULL && agx_d3dkmt_bridge_enabled())
+      return false;
    const uint64_t vm_key = agx_d3dkmt_bridge_vm_key(
       (const struct agx_d3dkmt_winsys *)dev->hdev);
    if (vm_key == 0 || main_size == 0 || usc_size == 0) {
@@ -301,7 +301,7 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
        * owns the upper three quarters (96 GiB / 3 GiB). */
       uint64_t part_main_size = main_size;
       uint64_t part_usc_size = usc_size;
-      if (main_size >= (UINT64_C(4) << 30) && usc_size >= (UINT64_C(2) << 30)) {
+      if (rt != NULL && main_size >= (UINT64_C(4) << 30) && usc_size >= (UINT64_C(2) << 30)) {
          part_main_size = main_size / 4;
          part_usc_size = usc_size / 4;
       }
@@ -637,6 +637,7 @@ agx_bridge_vma_bootstrap_bind(struct agx_device *dev, struct agx_bo *bo,
 
    const void *rt = agx_d3dkmt_bridge_rtdevice(
       (const struct agx_d3dkmt_winsys *)dev->hdev);
+   const void *claim_rt = rt != NULL ? rt : (const void *)dev;
    const struct agx_bridge_bootstrap_mapping *conflict = NULL;
 
    if (!bootstrap_begin(a))
@@ -647,7 +648,7 @@ agx_bridge_vma_bootstrap_bind(struct agx_device *dev, struct agx_bo *bo,
       return -1;
    }
    enum agx_bridge_bootstrap_claim_result claim = agx_bridge_bootstrap_claim(
-      &a->bootstrap, dev, rt, bo != NULL ? bo->uapi_handle : 0, bo, addr,
+      &a->bootstrap, dev, claim_rt, bo != NULL ? bo->uapi_handle : 0, bo, addr,
       size_B, bind_flags, &conflict);
    if (claim == AGX_BRIDGE_BOOTSTRAP_CLAIM_COLLISION) {
       /* Three distinct causes, named so one boot adjudicates:

@@ -542,9 +542,13 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    /* Private DXVK/Triton ownership handoff. The runtime owns sharing and its
     * hRTResource; this tag never supplies trusted allocation geometry. */
    bool aurora_runtime_resource = false;
-   for (const VkBaseInStructure *bs = pAllocateInfo->pNext; bs; bs = bs->pNext)
+   bool aurora_cpu_producer = false;
+   for (const VkBaseInStructure *bs = pAllocateInfo->pNext; bs; bs = bs->pNext) {
       if ((unsigned)bs->sType == 0x7ff84159u)
          aurora_runtime_resource = true;
+      else if ((unsigned)bs->sType == 0x7ff8415au)
+         aurora_cpu_producer = true;
+   }
 #endif
 
 
@@ -858,6 +862,19 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    if (mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED))
       hk_add_ext_bo(dev, mem->bo);
 
+#ifdef _WIN32
+   {
+      extern void agx_d3dkmt_bo_set_cpu_producer(struct agx_device *dev,
+                                                 struct agx_bo *bo,
+                                                 bool enable);
+      bool track_wb =
+         aurora_cpu_producer && mem->bo != NULL &&
+         (mem->bo->flags & (AGX_BO_WRITEBACK | AGX_BO_SHARED | AGX_BO_SHAREABLE)) ==
+            AGX_BO_WRITEBACK;
+      agx_d3dkmt_bo_set_cpu_producer(&dev->dev, mem->bo, track_wb);
+   }
+#endif
+
    if (mem->alias_import)
       p_atomic_inc(&dev->va_alias_resources);
 
@@ -924,6 +941,15 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
 
    if (mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED))
       hk_remove_ext_bo(dev, mem->bo);
+
+#ifdef _WIN32
+   {
+      extern void agx_d3dkmt_bo_set_cpu_producer(struct agx_device *dev,
+                                                 struct agx_bo *bo,
+                                                 bool enable);
+      agx_d3dkmt_bo_set_cpu_producer(&dev->dev, mem->bo, false);
+   }
+#endif
 
    /* Freeing a mapped memory object unmaps it. The shared mapping goes with
     * the BO; an owned one belongs to this object alone. */
@@ -1116,6 +1142,16 @@ VKAPI_ATTR VkResult VKAPI_CALL
 hk_FlushMappedMemoryRanges(VkDevice device, uint32_t memoryRangeCount,
                            const VkMappedMemoryRange *pMemoryRanges)
 {
+#ifdef _WIN32
+   VK_FROM_HANDLE(hk_device, dev, device);
+   extern void agx_d3dkmt_bo_flush_cpu_producer(struct agx_device *dev,
+                                                struct agx_bo *bo);
+   for (uint32_t i = 0; i < memoryRangeCount; i++) {
+      VK_FROM_HANDLE(hk_device_memory, mem, pMemoryRanges[i].memory);
+      if (mem != NULL && mem->bo != NULL)
+         agx_d3dkmt_bo_flush_cpu_producer(&dev->dev, mem->bo);
+   }
+#endif
    return VK_SUCCESS;
 }
 
