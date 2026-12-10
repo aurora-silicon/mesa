@@ -6,6 +6,12 @@
 #include "agx_builder.h"
 #include "agx_compiler.h"
 #include "agx_test.h"
+extern "C" {
+#include "compiler/nir/nir_builder.h"
+#include "agx_compile.h"
+#include "agx_debug.h"
+#include "agx_nir.h"
+}
 
 #include <gtest/gtest.h>
 
@@ -785,4 +791,114 @@ TEST_F(HoistLoads, Agx3BHoistsExplicitLodSampleAndImageLoadAboveAlu)
          agx_unit_test(b, v);
          agx_unit_test(b, y);
       });
+}
+
+TEST_F(HoistLoads, ReturnsMovedStatus)
+{
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &m5_key;
+      agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+      agx_index off = agx_mov_imm(b, AGX_SIZE_32, 4);
+      agx_index y = agx_fadd(b, x, x);
+      agx_index v = load(b, off, false);
+      agx_unit_test(b, v);
+      agx_unit_test(b, y);
+      EXPECT_TRUE(agx_hoist_loads(b->shader));
+   }
+
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &m5_key;
+      agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+      agx_index off = agx_mov_imm(b, AGX_SIZE_32, 4);
+      agx_index y = agx_fadd(b, x, x);
+      agx_index v = load(b, off, true);
+      agx_unit_test(b, v);
+      agx_unit_test(b, y);
+      EXPECT_FALSE(agx_hoist_loads(b->shader));
+   }
+}
+
+static void
+compile_m5_chained_loads(mesa_shader_stage stage, unsigned num_loads,
+                         agx_shader_info *info_out)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      stage, &agx_nir_options, "M5 hoist occupancy/spill guard test");
+
+   nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *out = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *idx;
+   if (stage == MESA_SHADER_VERTEX) {
+      idx = nir_load_vertex_id(&b);
+   } else {
+      nir_def *fc = nir_load_frag_coord(&b);
+      idx = nir_f2u32(&b, nir_channel(&b, fc, 0));
+   }
+
+   /* Build a chain of independent vec4 global loads each immediately consumed
+    * into an accumulator. Hoisting all loads ahead of their consumers inflates
+    * live-value pressure across occupancy tiers (and into spilling for large
+    * num_loads); keeping them unhoisted holds only one vec4 load at a time. */
+   nir_def *acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+   nir_def *stride = nir_u2u64(&b, nir_imul_imm(&b, idx, num_loads * 16));
+   nir_def *row_base = nir_iadd(&b, base, stride);
+   for (unsigned i = 0; i < num_loads; ++i) {
+      nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)i * 16);
+      nir_def *val = nir_load_global(&b, 4, 32, addr);
+      nir_intrinsic_set_align(nir_def_as_intrinsic(val), 16, 0);
+      /* Mix lanes with non-linear ops so NIR won't reassociate/eliminate loads. */
+      nir_def *scaled = nir_fmul(&b, val, nir_imm_float(&b, 1.0f + 0.01f * i));
+      acc = nir_fadd(&b, acc, nir_fmax(&b, scaled, acc));
+   }
+
+   nir_intrinsic_instr *store =
+      nir_store_global(&b, acc, nir_iadd(&b, out, nir_u2u64(&b, nir_imul_imm(&b, idx, 16))));
+   nir_intrinsic_set_align(store, 16, 0);
+
+   agx_preprocess_nir_m5(b.shader);
+
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17S;
+   key.no_preamble = true;
+   key.reserved_preamble = 8;
+   key.has_scratch = true;
+
+   agx_shader_part part = {};
+   const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+   ASSERT_TRUE(ok) << agx_last_compile_refusal();
+   ASSERT_NE(part.binary, nullptr);
+
+   *info_out = part.info;
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+TEST_F(HoistLoads, M5FragmentHoistGuardPreservesOccupancy)
+{
+   /* 20 hoisted vec4 loads would require >160 halves (below the 832-thread
+    * threshold); the M5 fragment unhoist guard falls back to the unhoisted
+    * schedule, keeping 1024 threads and zero spills/scratch without adding
+    * wait carriers. */
+   agx_shader_info info = {};
+   compile_m5_chained_loads(MESA_SHADER_FRAGMENT, 20, &info);
+   EXPECT_EQ(info.stats.spills, 0u);
+   EXPECT_EQ(info.stats.fills, 0u);
+   EXPECT_EQ(info.stats.scratch, 0u);
+   EXPECT_EQ(info.stats.carriers, 0u);
+   EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads, 1024u);
+}
+
+TEST_F(HoistLoads, M5FragmentHoistKeepsHighOccupancyShader)
+{
+   /* When hoisting stays at or above 832 threads, the M5 fragment guard leaves
+    * the hoisted schedule intact. */
+   agx_shader_info info = {};
+   compile_m5_chained_loads(MESA_SHADER_FRAGMENT, 4, &info);
+   EXPECT_EQ(info.stats.spills, 0u);
+   EXPECT_EQ(info.stats.fills, 0u);
+   EXPECT_EQ(info.stats.scratch, 0u);
+   EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads, 1024u);
 }

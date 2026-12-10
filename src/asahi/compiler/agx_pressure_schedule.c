@@ -4720,7 +4720,7 @@ hoist_is_explicit_lod_sample(const agx_instr *I)
            I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN);
 }
 
-void
+bool
 agx_hoist_loads(agx_context *ctx)
 {
    const bool agx3 = ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding);
@@ -4729,6 +4729,7 @@ agx_hoist_loads(agx_context *ctx)
       agx3 && ctx->stage != MESA_SHADER_VERTEX;
    const bool hoist_tex = agx3_non_3d && !ctx->is_preamble;
    const unsigned chain_limit = agx3_non_3d ? 8u : 4u;
+   bool moved = false;
 
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block_safe(block, I) {
@@ -4792,6 +4793,7 @@ agx_hoist_loads(agx_context *ctx)
          }
 
          if (best_target) {
+            moved = true;
             for (int ci = (int)best_chain_len - 1; ci >= 0; --ci) {
                agx_remove_instruction(chain[ci]);
                list_addtail(&chain[ci]->link, &best_target->link);
@@ -4799,6 +4801,8 @@ agx_hoist_loads(agx_context *ctx)
          }
       }
    }
+
+   return moved;
 }
 
 static signed
