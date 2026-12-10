@@ -4008,3 +4008,79 @@ TEST(M5CopySchedule, ComputeMixedLoadsAndSamplesFallBackToSampleLadder)
    EXPECT_EQ(b->shader->out->stats.spills, 0u);
    ralloc_free(s.mem);
 }
+
+TEST(M5CopySchedule, ComputeSubPeakLoopDeviceLoadsBatchWhenOtherBlockAtStepTop)
+{
+   /* When another block pushes program_peak to step_top - 1 (e.g. 142 under
+    * the 144-half sampled compute cap, making agx_ilp_m5_device_load_cap() == 0
+    * and dyn_growth == 0), a lower-pressure compute loop with 3 or 5
+    * device_loads must still batch up to 4 loads in flight strictly inside
+    * step_top with zero occupancy drops and zero spills. */
+   for (unsigned nloads : {3u, 5u}) {
+      SCOPED_TRACE(nloads);
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.has_scratch = true;
+      s.key.optional_spills = true;
+      s.b->shader->nir->info.workgroup_size[0] = 8;
+      s.b->shader->nir->info.workgroup_size[1] = 8;
+      s.b->shader->nir->info.workgroup_size[2] = 1;
+
+      agx_builder *b = s.b;
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *body = agx_test_block(b->shader);
+      agx_block *latch = agx_test_block(b->shader);
+      agx_block *exit = agx_test_block(b->shader);
+      body->loop_header = true;
+      agx_block_add_successor(entry, body);
+      agx_block_add_successor(body, latch);
+      agx_block_add_successor(body, exit);
+      agx_block_add_successor(latch, body);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_index cx = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index cy = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      agx_instr *cc = agx_collect_to(b, coords, 2);
+      cc->src[0] = cx;
+      cc->src[1] = cy;
+
+      /* Include one texture sample so sampled compute cap (144) applies, and
+       * push entry block peak right under 144 halves. */
+      agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, texel, coords, agx_immediate(0),
+                            agx_immediate(0), agx_uniform(18, AGX_SIZE_64),
+                            agx_uniform(14, AGX_SIZE_64), agx_null(),
+                            AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false,
+                            false, false, AGX_GATHER_NONE, false);
+      agx_instr *sp = agx_split(b, 4, texel);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index acc = sp->dest[0];
+      agx_index pressure[64];
+      for (unsigned i = 0; i < ARRAY_SIZE(pressure); ++i)
+         pressure[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+      for (unsigned i = 0; i < ARRAY_SIZE(pressure); ++i)
+         acc = agx_fadd(b, acc, pressure[i]);
+
+      b->cursor = agx_after_block(body);
+      for (unsigned i = 0; i < nloads; ++i) {
+         agx_index val = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, val, base, agx_immediate(i * 4),
+                            AGX_FORMAT_I32, 0x1, 0, 0);
+         acc = agx_fadd(b, acc, val);
+      }
+      agx_unit_test(b, acc);
+
+      EXPECT_EQ(max_device_loads_in_flight(body), 1u);
+      agx_ilp_schedule(b->shader);
+      EXPECT_GE(max_device_loads_in_flight(body), MIN2(nloads, 4u));
+
+      agx_ra(b->shader);
+      EXPECT_FALSE(b->shader->ra_failed);
+      EXPECT_LE(b->shader->max_reg + 1u, 144u);
+      EXPECT_EQ(b->shader->out->stats.spills, 0u);
+      ralloc_free(s.mem);
+   }
+}
