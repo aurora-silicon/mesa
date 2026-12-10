@@ -5,7 +5,8 @@
  * Regression tests for G17P VDM stream-link / HAL200 bind-tail invariants:
  * 1. hk_agx3_close_dangling_bind_tail() emits the 4-byte draw_state_offset and
  *    8-byte VDM_STREAM_LINK in place without rolling the CS chunk and
- *    invalidates cached bind-tail, restart-index, and VDM vertex state.
+ *    invalidates cached bind-tail, restart-index, and VDM vertex state; with
+ *    less than 16 bytes left it records an error and writes nothing.
  * 2. hk_g17p_emit_indirect_record(..., republishes=false),
  *    hk_agx3_emit_indirect_multi(..., republishes=false), and
  *    hk_g17p_reemit_bind_tail_after_link() (hk_draw_indirect_count2()) all
@@ -195,6 +196,24 @@ test_close_dangling_bind_tail(void)
 }
 
 static void
+test_close_dangling_bind_tail_full_stream(void)
+{
+   struct bind_tail_fixture f;
+   /* 8 bytes left: too few for the selector and the link. */
+   fixture_init(&f, 256, 256 - 8);
+
+   uint8_t *before = f.cs.current;
+   hk_agx3_close_dangling_bind_tail(&f.cmd, &f.cs, true);
+
+   CHECK(vk_command_buffer_has_error(&f.cmd.vk));
+   CHECK(f.cs.chunk.cpu == f.stream_mem);
+   CHECK(f.cs.current == before);
+   CHECK(!f.cs.stream_linked);
+
+   fixture_fini(&f);
+}
+
+static void
 test_indirect_record_rollover_reemits_bind_tail(void)
 {
    struct bind_tail_fixture f;
@@ -329,6 +348,7 @@ int
 main(void)
 {
    test_close_dangling_bind_tail();
+   test_close_dangling_bind_tail_full_stream();
    test_indirect_record_rollover_reemits_bind_tail();
    test_indirect_multi_rollover_reemits_bind_tail();
    test_indirect_count2_rollover_reemits_bind_tail_and_selector();
