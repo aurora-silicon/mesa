@@ -4526,11 +4526,11 @@ hoist_uniform_store_conflict(const agx_instr *store, const agx_instr *instr)
 }
 
 /* Compute the comparable byte interval [start, end) of a non-coherent device
- * load relative to its base (plus optional SSA index). Returns false when the
- * format, mask, or immediate shift is outside the comparable domain. */
-static bool
-hoist_load_byte_range(const agx_instr *I, int64_t *start_out, int64_t *end_out,
-                      unsigned *total_shift_out)
+ * load relative to its base (plus optional SSA/physical index). Returns false
+ * when the format, mask, or immediate shift is outside the comparable domain. */
+bool
+agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
+                            int64_t *end_out, unsigned *total_shift_out)
 {
    unsigned w;
    switch (I->format) {
@@ -4563,7 +4563,9 @@ hoist_load_byte_range(const agx_instr *I, int64_t *start_out, int64_t *end_out,
          return false;
       start = ((int64_t)I->src[1].value << (I->src[1].value ? shift : 0)) +
               I->memory_byte_offset;
-   } else if (I->src[1].type == AGX_INDEX_NORMAL && !I->src[1].memory) {
+   } else if ((I->src[1].type == AGX_INDEX_NORMAL ||
+               I->src[1].type == AGX_INDEX_REGISTER) &&
+              !I->src[1].memory) {
       start = I->memory_byte_offset;
    } else {
       return false;
@@ -4576,25 +4578,27 @@ hoist_load_byte_range(const agx_instr *I, int64_t *start_out, int64_t *end_out,
 }
 
 /* True when non-coherent load A accesses strictly lower, non-overlapping bytes
- * than non-coherent load B from the same base, so placing A before B forms an
- * ascending pair that needs no AGX3 scoreboard wait. */
-static bool
-hoist_load_strictly_below(const agx_instr *A, const agx_instr *B)
+ * than non-coherent load B from the same base/index, so placing A before B
+ * forms an ascending pair that needs no AGX3 scoreboard wait. */
+bool
+agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B)
 {
    if (!agx_is_equiv(A->src[0], B->src[0]))
       return false;
 
    int64_t a_start, a_end, b_start, b_end;
    unsigned a_shift, b_shift;
-   if (!hoist_load_byte_range(A, &a_start, &a_end, &a_shift) ||
-       !hoist_load_byte_range(B, &b_start, &b_end, &b_shift))
+   if (!agx3_device_load_byte_range(A, &a_start, &a_end, &a_shift) ||
+       !agx3_device_load_byte_range(B, &b_start, &b_end, &b_shift))
       return false;
 
    if (A->src[1].type != B->src[1].type)
       return false;
 
-   if (A->src[1].type == AGX_INDEX_NORMAL &&
+   if ((A->src[1].type == AGX_INDEX_NORMAL ||
+        A->src[1].type == AGX_INDEX_REGISTER) &&
        (A->src[1].value != B->src[1].value ||
+        A->src[1].size != B->src[1].size ||
         A->src[1].abs != B->src[1].abs ||
         A->src[1].neg != B->src[1].neg ||
         a_shift != b_shift))
@@ -4604,7 +4608,8 @@ hoist_load_strictly_below(const agx_instr *A, const agx_instr *B)
 }
 
 static bool
-hoist_can_cross(const agx_instr *P, const agx_instr *instr, bool agx3)
+hoist_can_cross(const agx_instr *P, const agx_instr *instr, bool agx3,
+                bool keep_other_base_order)
 {
    /* Non-coherent device_loads may cross threadgroup_barrier without checking
     * P->memory_can_reorder (unlike agx_insert_waits): any NIR barrier with
@@ -4623,13 +4628,17 @@ hoist_can_cross(const agx_instr *P, const agx_instr *instr, bool agx3)
     * scoreboard assignment can keep them in flight together without waits: a
     * strictly lower disjoint load may cross a higher one (turning descending
     * into ascending), while higher/overlapping/incomparable loads stay behind.
-    * Any remaining non-ascending pair is retired by the scoreboard pass. */
+    * Non-same-base loads also stay behind earlier loads so hoisting a sequence
+    * of loads (e.g. separate bounds-checked pointers) preserves earliest-use
+    * issue order instead of reversing it. */
    if (P->op == AGX_OPCODE_DEVICE_LOAD) {
       if (P->coherent)
          return false;
-      if (agx3 && instr->op == AGX_OPCODE_DEVICE_LOAD &&
-          agx_is_equiv(P->src[0], instr->src[0]))
-         return hoist_load_strictly_below(instr, P);
+      if (agx3 && instr->op == AGX_OPCODE_DEVICE_LOAD) {
+         if (agx_is_equiv(P->src[0], instr->src[0]))
+            return agx3_device_load_strictly_below(instr, P);
+         return !keep_other_base_order;
+      }
       return true;
    }
 
@@ -4716,6 +4725,8 @@ agx_hoist_loads(agx_context *ctx)
 {
    const bool agx3 = ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding);
    const bool agx3_non_3d = agx3 && !ctx->key->dev.emit_agx3d;
+   const bool keep_other_base_order =
+      agx3 && ctx->stage != MESA_SHADER_VERTEX;
    const bool hoist_tex = agx3_non_3d && !ctx->is_preamble;
    const unsigned chain_limit = agx3_non_3d ? 8u : 4u;
 
@@ -4767,7 +4778,8 @@ agx_hoist_loads(agx_context *ctx)
 
             bool can_cross_all = true;
             for (unsigned ci = 0; ci < chain_len; ++ci) {
-               if (!hoist_can_cross(P, chain[ci], agx3)) {
+               if (!hoist_can_cross(P, chain[ci], agx3,
+                                    keep_other_base_order)) {
                   can_cross_all = false;
                   break;
                }
