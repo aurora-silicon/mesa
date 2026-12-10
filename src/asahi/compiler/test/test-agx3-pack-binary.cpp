@@ -9228,6 +9228,43 @@ TEST_F(AGX3PackBinary, ReturnedAtomicRetiresBeforeThePopThatEndsItsArm)
    EXPECT_NE(memcmp(bin.data() + pop->offset, cndend, len), 0);
 }
 
+/* G16G (mesa#2338): a branch on an asynchronous SR read, with a stack store
+ * issued just before it. The store retires before the branch
+ * (retire_before_cf), and the compare already waits for its operand. An
+ * AGX3B instruction carries one scoreboard wait, so the branch drains
+ * through a carrier instead of a compare waiting on both slots. */
+TEST_F(AGX3PackBinary, BranchWaitingOnTwoSlotsDrainsThroughACarrier)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   key.dev.chip = AGX_CHIP_G16G;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *arm = agx_test_block(b->shader);
+   agx_block *pop = agx_test_block(b->shader);
+   agx_index lane = agx_register(12, AGX_SIZE_16);
+   agx_get_sr_coverage_to(b, lane, AGX_SR_ACTIVE_THREAD_INDEX_IN_SUBGROUP);
+   agx_begin_cf(b);
+   agx_stack_store(b, agx_register(10, AGX_SIZE_32), agx_immediate(0),
+                   AGX_FORMAT_I32, 1);
+   agx_if_icmp(b, lane, agx_zero(), 1, AGX_ICOND_UEQ, true, pop);
+   agx_jmp_exec_none(b, pop);
+   agx_block_add_successor(entry, arm);
+   agx_block_add_successor(entry, pop);
+
+   agx_builder ab = agx_init_builder(b->shader, agx_after_block(arm));
+   agx_device_store(&ab, agx_register(4, AGX_SIZE_32),
+                    agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                    AGX_FORMAT_I32, 1, 0, false);
+   agx_block_add_successor(arm, pop);
+
+   agx_builder pb = agx_init_builder(b->shader, agx_after_block(pop));
+   agx_pop_exec(&pb, 1);
+   agx_stop(&pb);
+
+   ASSERT_FALSE(pack(b).empty());
+   EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+}
+
 /* The skip jump lands at the pop block's start, which is now its cndend: the
  * joined pop emits no carrier, and nothing drains. */
 TEST_F(AGX3PackBinary, SkippedArmLandsOnTheJoinedPop)

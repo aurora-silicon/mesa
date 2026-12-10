@@ -9208,6 +9208,13 @@ agx3_cf_compare_can_wait(enum agx_isa_encoding enc, const agx_instr *I,
    if (g18g || wait_mask == 0 || agx3_is_loop_guard_push(I) ||
        agx3_is_loop_entry_push(I))
       return false;
+   /* An AGX3B instruction carries one scoreboard wait, like every form
+    * applegpu_g17p emits (agx3_retire_extra_waits()). A branch compare that
+    * waited both for its operand, an asynchronous SR read, and for a stack
+    * store retired before the branch (retire_before_cf) gave wrong results
+    * on G16G (mesa#2338). Drain such a branch through a carrier instead. */
+   if (enc == AGX_ISA_ENCODING_AGX3B && util_bitcount(wait_mask) > 1)
+      return false;
    const bool is_if =
       I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_IF_FCMP;
    const bool is_while =
