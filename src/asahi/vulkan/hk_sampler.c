@@ -362,13 +362,25 @@ hk_CreateSampler(VkDevice device,
       is_border_color_custom(info->borderColor, workaround_rgba4,
                              int_border_custom);
 
+   /* On chips with lazy border emulation (native AGX3 and M5), a
+    * FLOAT_OPAQUE_BLACK sampler only needs custom-border emulation to work
+    * around the RGBA4 UNORM opaque-black quirk. Keep its plane-0 hardware
+    * descriptor on native AGX_BORDER_COLOUR_OPAQUE_BLACK until an RGBA4 image
+    * view or a genuine custom-border sampler activates border emulation
+    * (hk_device_enable_border_emulation()), so non-RGBA4 workloads avoid the
+    * shader-wide border emulation branch while still returning opaque black. */
+   const bool lazy_rgba4_only =
+      agx_chip_native_or_m5(dev->dev.chip) && !HK_PERF(dev, NOBORDER) &&
+      custom_border &&
+      info->borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK &&
+      !p_atomic_read(&pdev->border_emulation);
+
    /* Shaders compiled from now on emulate the border colour, and shaders
     * compiled before switch to their emulating twins when bound or drawn
     * with. Publish before the sampler can reach a descriptor. */
-   if (custom_border && !HK_PERF(dev, NOBORDER) &&
-       !p_atomic_read(&pdev->border_emulation) &&
-       p_atomic_cmpxchg(&pdev->border_emulation, 0, 1) == 0)
-      hk_border_emulation_remember(pdev);
+   if (custom_border && !lazy_rgba4_only && !HK_PERF(dev, NOBORDER) &&
+       !p_atomic_read(&pdev->border_emulation))
+      hk_device_enable_border_emulation(dev);
 
    /* Sanity check the noborder setting. There's no way to recover from it being
     * wrong but at least we can make noise to lint for errors in the driconf.
@@ -405,8 +417,30 @@ hk_CreateSampler(VkDevice device,
          ? _mesa_float_to_half(info->mipLodBias)
          : _mesa_float_to_half(0.0f);
 
-   result = hk_sampler_add(dev, replay, capture, sampler->plane_count, false,
-                           &samp, &sampler->planes[sampler->plane_count].hw);
+   if (lazy_rgba4_only) {
+      struct hk_native_sampler_descriptor native_samp;
+      if (!pack_sampler(pdev, info, false, false, int_border_custom,
+                        reduction_mode, &native_samp)) {
+         hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+         return hk_sampler_pack_error(dev, info, reduction_mode,
+                                      "lazy rgba4 native plane");
+      }
+      uint32_t replay_idx = 0;
+      if (replay) {
+         if (!replay->hw[sampler->plane_count]) {
+            hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+            return vk_errorf(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
+                             "sampler replay data lacks slot");
+         }
+         replay_idx = replay->hw[sampler->plane_count] - 1;
+      }
+      result = hk_sampler_heap_add_lazy_rgba4(
+         dev, replay != NULL, capture, replay_idx, &native_samp, &samp,
+         &sampler->planes[sampler->plane_count].hw);
+   } else {
+      result = hk_sampler_add(dev, replay, capture, sampler->plane_count, false,
+                              &samp, &sampler->planes[sampler->plane_count].hw);
+   }
    if (result != VK_SUCCESS) {
       hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
       return result;
@@ -525,8 +559,30 @@ hk_CreateSampler(VkDevice device,
                                          "unbiased plane");
          }
 
-         result = hk_sampler_add(dev, replay, capture, plane, true, &samp,
-                                 &sampler->planes[plane].unbiased);
+         if (lazy_rgba4_only && plane == 0) {
+            struct hk_native_sampler_descriptor native_samp;
+            if (!pack_sampler(pdev, &unbiased_info, false, false,
+                              int_border_custom, reduction_mode, &native_samp)) {
+               hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+               return hk_sampler_pack_error(dev, &unbiased_info, reduction_mode,
+                                            "lazy rgba4 unbiased plane");
+            }
+            uint32_t replay_idx = 0;
+            if (replay) {
+               if (!replay->unbiased[plane]) {
+                  hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+                  return vk_errorf(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
+                                   "sampler replay data lacks slot");
+               }
+               replay_idx = replay->unbiased[plane] - 1;
+            }
+            result = hk_sampler_heap_add_lazy_rgba4(
+               dev, replay != NULL, capture, replay_idx, &native_samp, &samp,
+               &sampler->planes[plane].unbiased);
+         } else {
+            result = hk_sampler_add(dev, replay, capture, plane, true, &samp,
+                                    &sampler->planes[plane].unbiased);
+         }
          if (result != VK_SUCCESS) {
             hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
             return result;

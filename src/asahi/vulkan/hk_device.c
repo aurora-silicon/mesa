@@ -329,6 +329,7 @@ hk_init_sampler_heap(struct hk_device *dev, struct hk_sampler_heap *h)
       }
       assert(index == 0);
    }
+   list_inithead(&h->lazy_rgba4_samplers);
    simple_mtx_init(&h->lock, mtx_plain);
    return VK_SUCCESS;
 }
@@ -476,6 +477,96 @@ hk_sampler_heap_add_at(struct hk_device *dev,
    return VK_SUCCESS;
 }
 
+/* Allocate a FLOAT_OPAQUE_BLACK plane-0 sampler lazily: while border emulation
+ * is still off on the physical device, pack native AGX_BORDER_COLOUR_OPAQUE_BLACK
+ * into a dedicated heap slot and remember the OPAQUE_WHITE patched descriptor so
+ * hk_device_enable_border_emulation() can promote it in place before any shader
+ * switches to its emulating twin. */
+VkResult
+hk_sampler_heap_add_lazy_rgba4(
+   struct hk_device *dev, bool replay, bool capture, uint32_t replay_index,
+   const struct hk_native_sampler_descriptor *native_desc,
+   const struct hk_native_sampler_descriptor *patched_desc,
+   struct hk_rc_sampler **out)
+{
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   struct hk_sampler_heap *h = &dev->samplers;
+
+   simple_mtx_lock(&h->lock);
+   if (p_atomic_read(&pdev->border_emulation) != 0) {
+      simple_mtx_unlock(&h->lock);
+      if (replay)
+         return hk_sampler_heap_add_at(dev, patched_desc, replay_index, out);
+      return capture ? hk_sampler_heap_add_capture(dev, patched_desc, out)
+                     : hk_sampler_heap_add(dev, patched_desc, out);
+   }
+
+   struct hk_rc_sampler *rc = ralloc(h->ht, struct hk_rc_sampler);
+   if (!rc) {
+      simple_mtx_unlock(&h->lock);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
+   uint32_t index = replay_index;
+   VkResult result;
+   if (replay) {
+      result = hk_descriptor_table_add_at(dev, &h->table, native_desc,
+                                          h->table.desc_size, index);
+   } else if (capture) {
+      result = hk_descriptor_table_add_replay(dev, &h->table, native_desc,
+                                              h->table.desc_size, &index);
+   } else {
+      result = hk_descriptor_table_add(dev, &h->table, native_desc,
+                                       h->table.desc_size, &index);
+   }
+   if (result != VK_SUCCESS) {
+      ralloc_free(rc);
+      simple_mtx_unlock(&h->lock);
+      return result;
+   }
+
+   struct agx_sampler_packed key;
+   memcpy(&key, native_desc, sizeof(key));
+   *rc = (struct hk_rc_sampler){
+      .key = key,
+      .refcount = 1,
+      .index = index,
+      .replay = replay || capture,
+      .lazy_rgba4 = true,
+      .lazy_rgba4_desc = *patched_desc,
+   };
+   list_addtail(&rc->lazy_rgba4_link, &h->lazy_rgba4_samplers);
+   *out = rc;
+
+   simple_mtx_unlock(&h->lock);
+   return VK_SUCCESS;
+}
+
+void
+hk_device_enable_border_emulation(struct hk_device *dev)
+{
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   struct hk_sampler_heap *h = &dev->samplers;
+
+   simple_mtx_lock(&h->lock);
+   if (!list_is_empty(&h->lazy_rgba4_samplers)) {
+      simple_mtx_lock(&h->table.mutex);
+      list_for_each_entry_safe(struct hk_rc_sampler, rc,
+                               &h->lazy_rgba4_samplers, lazy_rgba4_link) {
+         void *dst = hk_descriptor_table_entry(&h->table, rc->index);
+         if (dst)
+            memcpy(dst, &rc->lazy_rgba4_desc, h->table.desc_size);
+         rc->lazy_rgba4 = false;
+         list_del(&rc->lazy_rgba4_link);
+      }
+      simple_mtx_unlock(&h->table.mutex);
+   }
+   if (!p_atomic_read(&pdev->border_emulation) &&
+       p_atomic_cmpxchg(&pdev->border_emulation, 0, 1) == 0)
+      hk_border_emulation_remember(pdev);
+   simple_mtx_unlock(&h->lock);
+}
+
 static void
 hk_sampler_heap_remove_locked(struct hk_device *dev, struct hk_sampler_heap *h,
                               struct hk_rc_sampler *rc)
@@ -484,11 +575,15 @@ hk_sampler_heap_remove_locked(struct hk_device *dev, struct hk_sampler_heap *h,
    rc->refcount--;
 
    if (rc->refcount == 0) {
+      if (rc->lazy_rgba4) {
+         list_del(&rc->lazy_rgba4_link);
+         rc->lazy_rgba4 = false;
+      }
       if (rc->replay)
          hk_descriptor_table_remove_replay(dev, &h->table, rc->index);
       else
          hk_descriptor_table_remove(dev, &h->table, rc->index);
-      /* A replayed sampler may share its key with the dedup entry. */
+      /* A replayed or lazy_rgba4 sampler may not be in the dedup table. */
       struct hash_entry *ent = _mesa_hash_table_search(h->ht, &rc->key);
       if (ent != NULL && ent->data == rc)
          _mesa_hash_table_remove(h->ht, ent);

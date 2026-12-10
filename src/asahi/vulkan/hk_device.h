@@ -82,6 +82,13 @@ struct hk_rc_sampler {
    /* A VK_EXT_descriptor_buffer capture/replay sampler uses it: the index
     * goes back to the replay pool (hk_descriptor_table_remove_replay()). */
    bool replay;
+
+   /* Dedicated FLOAT_OPAQUE_BLACK plane-0 sampler initially packed with native
+    * AGX_BORDER_COLOUR_OPAQUE_BLACK; patched in place to OPAQUE_WHITE before
+    * pdev->border_emulation transitions 0 -> 1 (hk_device_enable_border_emulation). */
+   bool lazy_rgba4;
+   struct list_head lazy_rgba4_link;
+   struct hk_native_sampler_descriptor lazy_rgba4_desc;
 };
 
 struct hk_sampler_heap {
@@ -91,6 +98,9 @@ struct hk_sampler_heap {
 
    /* Map of agx_sampler_packed to hk_rc_sampler */
    struct hash_table *ht;
+
+   /* Live lazy_rgba4 samplers awaiting potential in-place promotion. */
+   struct list_head lazy_rgba4_samplers;
 };
 
 /* Executable memory for shader binaries and launch setups, bump-allocated
@@ -814,6 +824,12 @@ hk_sampler_heap_add_capture(struct hk_device *dev,
 VkResult hk_sampler_heap_add_at(struct hk_device *dev,
                                 const struct hk_native_sampler_descriptor *desc,
                                 uint32_t index, struct hk_rc_sampler **out);
+VkResult hk_sampler_heap_add_lazy_rgba4(
+   struct hk_device *dev, bool replay, bool capture, uint32_t replay_index,
+   const struct hk_native_sampler_descriptor *native_desc,
+   const struct hk_native_sampler_descriptor *patched_desc,
+   struct hk_rc_sampler **out);
+void hk_device_enable_border_emulation(struct hk_device *dev);
 void hk_sampler_heap_remove(struct hk_device *dev, struct hk_rc_sampler *rc);
 
 static inline struct agx_scratch *
