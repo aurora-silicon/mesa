@@ -139,17 +139,26 @@ agx_mesh_spill_claim(nir_builder *b, unsigned root_B, unsigned word_B,
    nir_variable *slot = nir_local_variable_create(b->impl, glsl_uint_type(), "spill_slot");
    nir_push_if(b, nir_ieq_imm(b, nir_load_local_invocation_index(b), 0));
    {
-      /* Start apart from the other workgroups of the draw. */
+      /* Start apart from the other workgroups of the draw using a mixed hash
+       * and a test-and-test-and-set (TTAS) spinloop to reduce L2 atomic contention. */
       nir_def *id = nir_load_workgroup_id(b);
-      nir_store_var(b, slot, nir_umod(b, nir_iadd(b, nir_channel(b, id, 0),
-         nir_iadd(b, nir_channel(b, id, 1), nir_channel(b, id, 2))), slots), 1);
+      nir_def *h = nir_ixor(b, nir_channel(b, id, 0),
+         nir_ixor(b, nir_imul_imm(b, nir_channel(b, id, 1), 0x9e3779b1u),
+                     nir_imul_imm(b, nir_channel(b, id, 2), 0x85ebca6bu)));
+      nir_store_var(b, slot, nir_umod(b, h, slots), 1);
       nir_push_loop(b);
       {
          nir_def *i = nir_load_var(b, slot);
-         nir_def *held = nir_global_atomic(b, 32,
-            nir_iadd(b, locks, nir_u2u64(b, nir_imul_imm(b, i, 4))),
-            nir_imm_int(b, 1), .atomic_op = nir_atomic_op_xchg);
-         nir_break_if(b, nir_ieq_imm(b, held, 0));
+         nir_def *addr = nir_iadd(b, locks, nir_u2u64(b, nir_imul_imm(b, i, 4)));
+         nir_def *cur = nir_load_global(b, 1, 32, addr,
+            .access = ACCESS_COHERENT | ACCESS_VOLATILE, .align_mul = 4);
+         nir_push_if(b, nir_ieq_imm(b, cur, 0));
+         {
+            nir_def *held = nir_global_atomic(b, 32, addr,
+               nir_imm_int(b, 1), .atomic_op = nir_atomic_op_xchg);
+            nir_break_if(b, nir_ieq_imm(b, held, 0));
+         }
+         nir_pop_if(b, NULL);
          nir_def *next = nir_iadd_imm(b, i, 1);
          nir_store_var(b, slot, nir_bcsel(b, nir_uge(b, next, slots),
                                           nir_imm_int(b, 0), next), 1);
@@ -572,30 +581,55 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
    if (spill && layout.bytes > 32768) {
       /* The arena alone does not fit threadgroup memory (the API's output
        * budget does not count the index bytes, the counts or the duplicate
-       * clip distance words). Leave the fewest trailing user-word planes in
+       * clip distance words). Leave the fewest trailing unpinned planes in
        * the slot that make it fit, with their staging window and the
-       * layer/viewport words of primitives. Only the export reads user
-       * words after the API body. */
-      unsigned user_first = ~0u, user_end = 0, user_words = 0;
-      for (unsigned slot = VARYING_SLOT_VAR0; slot < 64; ++slot) {
-         if (!varyings->components[slot])
-            continue;
-         user_first = MIN2(user_first, varyings->first[slot]);
-         user_end = MAX2(user_end, varyings->first[slot] + varyings->components[slot]);
-         user_words += varyings->components[slot];
+       * layer/viewport words of primitives. Only the export reads unpinned
+       * planes after the API body (including user varyings and clip-distance
+       * planes sorted between them by interpolation mode). */
+      bool pinned[4 + 128] = {false};
+      for (unsigned p = 0; p < 4 && p < ARRAY_SIZE(pinned); ++p)
+         pinned[p] = true;
+      const unsigned clip_sz = s->info.clip_distance_array_size;
+      const unsigned cull_sz = s->info.cull_distance_array_size;
+      for (unsigned d = clip_sz; d < clip_sz + cull_sz; ++d) {
+         unsigned p = varyings->first[VARYING_SLOT_CLIP_DIST0 + d / 4] + d % 4;
+         if (p < ARRAY_SIZE(pinned))
+            pinned[p] = true;
       }
-      if (!user_words || user_end - user_first != user_words)
+      if (primitive_lv && varyings->lv_first < ARRAY_SIZE(pinned))
+         pinned[varyings->lv_first] = true;
+      if (varyings->primitive_stride_B) {
+         for (unsigned c = 0; c < PAGE_CARRIER_WORDS; ++c) {
+            unsigned p = varyings->first[AGX_MESH_PRIMITIVE_PAGE_SLOT] + c;
+            if (p < ARRAY_SIZE(pinned))
+               pinned[p] = true;
+         }
+      }
+      unsigned best_first = 0, best_len = 0, cur_first = 0, cur_len = 0;
+      for (unsigned p = 4; p < varyings->size && p < ARRAY_SIZE(pinned); ++p) {
+         if (!pinned[p]) {
+            if (!cur_len)
+               cur_first = p;
+            if (++cur_len > best_len) {
+               best_first = cur_first;
+               best_len = cur_len;
+            }
+         } else {
+            cur_len = 0;
+         }
+      }
+      if (!best_len)
          M5_REFUSE();
       const unsigned lv_need =
          primitive_lv ? ALIGN_POT(4 * s->info.mesh.max_primitives_out, 64) : 0;
       unsigned n = 1;
-      while (n <= user_words &&
+      while (n <= best_len &&
              ALIGN_POT(layout.bytes - n * layout.plane_stride + lv_need, 64) +
                 128 * n > 32768)
          ++n;
-      if (n > user_words)
+      if (n > best_len)
          M5_REFUSE();
-      layout.split_first = user_end - n;
+      layout.split_first = best_first + best_len - n;
       layout.split_count = n;
       split_B = n * layout.plane_stride;
       window_B = 128 * n;

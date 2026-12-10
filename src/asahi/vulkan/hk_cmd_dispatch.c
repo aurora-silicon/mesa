@@ -2138,12 +2138,18 @@ hk_agx3_shader_uses_images_for_cdm(const struct hk_cmd_buffer *cmd,
                                    const struct hk_shader *s,
                                    const struct hk_linked_shader *linked)
 {
-   return cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-          s->info.reads_images || s->info.writes_images ||
-          s->b.info.texture_state_count != 0 ||
-          s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
-          s->b.info.uses_txf || s->b.info.uses_ray_traversal ||
-          (linked && linked->b.uses_txf);
+   if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+       s->info.reads_images || s->info.writes_images ||
+       s->b.info.uses_txf || s->b.info.uses_ray_traversal ||
+       (linked && linked->b.uses_txf))
+      return true;
+   /* Ordinary sampled 2D/3D textures cannot alias SSBO writes; only flush
+    * texture caches if prior dispatches in this CDM stream actually wrote
+    * images (cdm_stream_has_images). */
+   if (!cmd->state.cs.cdm_stream_has_images)
+      return false;
+   return s->b.info.texture_state_count != 0 ||
+          s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap;
 }
 
 __attribute__((hot)) static bool
@@ -6202,10 +6208,9 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    const bool is_gen1_rq =
       hk_cmd_buffer_device(cmd)->gen1_native_rq &&
       selected->b.info.uses_ray_traversal;
-   if (is_gen1_rq &&
+   if (cs->stats.cmds > 0 && cs->gen1_native_rq != is_gen1_rq &&
        !cmd->sync.pin_cs && !cmd->sync.brl_transition_active &&
-       cs == cmd->current_cs.cs &&
-       cs->stats.cmds > 0) {
+       cs == cmd->current_cs.cs) {
       cs->cdm_barrier_split = true;
       hk_cmd_buffer_end_compute(cmd);
       cs = hk_cmd_buffer_get_cs(cmd, true);

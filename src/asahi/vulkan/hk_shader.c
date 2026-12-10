@@ -10436,6 +10436,9 @@ hk_lower_native_robust_txf(nir_builder *b, nir_tex_instr *tex, UNUSED void *data
 {
    if (tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms)
       return false;
+   /* Texel buffers are already bounds-checked in lower_buffer_texture(). */
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+      return false;
 
    b->cursor = nir_before_instr(&tex->instr);
    const int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
@@ -10452,7 +10455,9 @@ hk_lower_native_robust_txf(nir_builder *b, nir_tex_instr *tex, UNUSED void *data
       nir_src_rewrite(&query->src[query_lod].src, tex->src[lod_idx].src.ssa);
    }
    nir_def *valid = nir_ball(b, nir_ult(b, coord, size));
-   if (lod_idx >= 0 && tex->sampler_dim != GLSL_SAMPLER_DIM_BUF) {
+   if (lod_idx >= 0 &&
+       !(nir_src_is_const(tex->src[lod_idx].src) &&
+         nir_src_as_uint(tex->src[lod_idx].src) == 0)) {
       nir_def *levels = nir_build_texture_query(b, tex, nir_texop_query_levels,
                                                1, nir_type_uint32, false, false);
       nir_def *lod = tex->src[lod_idx].src.ssa;
@@ -10470,6 +10475,10 @@ hk_lower_native_robust_txf(nir_builder *b, nir_tex_instr *tex, UNUSED void *data
    }
    nir_src_rewrite(&tex->src[coord_idx].src,
                    nir_bcsel(b, valid, coord, nir_imm_zero(b, components, 32)));
+   /* Coordinates, LOD, and sample are now proven in-bounds: prevent
+    * agx_nir_lower_texture from running libagx_lower_txf_robustness_gen9 a
+    * second time. */
+   tex->backend_flags |= AGX_TEXTURE_FLAG_NO_CLAMP;
    /* robustImageAccess2: an invalid fetch returns (0,0,0,1) for a view whose
     * format has no alpha channel and (0,0,0,0) otherwise. The descriptor's
     * alpha swizzle is the constant one exactly for alpha-less formats. */
@@ -10496,17 +10505,42 @@ hk_lower_native_robust_txf(nir_builder *b, nir_tex_instr *tex, UNUSED void *data
 static bool
 should_lower_robust(const nir_intrinsic_instr *intr, const void *data)
 {
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
+      return false;
+
    /* The hardware is robust, but our software image atomics are not. Unlike the
     * GL driver, we don't use the common buffer image lowering, using the
     * agx_nir_lower_texture lowering for robustImageAccess2 semantics.
+    * Ordinary 2D non-array Gen9 PBE stores are already hardware bounds-safe
+    * (agx_nir_lower_texture.c:2175), so skip wrapping them in divergent CFG.
     */
-   if (data && *(const bool *)data &&
-       (intr->intrinsic == nir_intrinsic_image_deref_load ||
-        intr->intrinsic == nir_intrinsic_image_deref_store))
-      return true;
+   if (data && *(const bool *)data) {
+      if (intr->intrinsic == nir_intrinsic_image_deref_load)
+         return true;
+      if (intr->intrinsic == nir_intrinsic_image_deref_store) {
+         if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_2D &&
+             !nir_intrinsic_image_array(intr))
+            return false;
+         return true;
+      }
+   }
 
    return intr->intrinsic == nir_intrinsic_image_deref_atomic ||
           intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
+}
+
+static bool
+hk_mark_robust_images_in_bounds(UNUSED nir_builder *b,
+                                nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_image_deref_load &&
+       intr->intrinsic != nir_intrinsic_image_deref_store)
+      return false;
+   if (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS)
+      return false;
+   nir_intrinsic_set_access(intr, nir_intrinsic_access(intr) | ACCESS_IN_BOUNDS);
+   return true;
 }
 
 /* robustImageAccess2 returns (0,0,0,1) out of bounds for a view whose format
@@ -11550,6 +11584,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(lowered_complex, nir, nir_lower_robust_access_cb,
                should_lower_robust, hk_native_robust_oob_alpha,
                &native_robust_images);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               hk_mark_robust_images_in_bounds, nir_metadata_all, NULL);
    }
    if (native_robust_images) {
       const nir_lower_tex_options offsets = {.lower_txf_offset = true};
