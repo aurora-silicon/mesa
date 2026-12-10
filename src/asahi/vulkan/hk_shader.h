@@ -1378,6 +1378,8 @@ bool hk_nir_g16_version_aligned_robust_loops(
    nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
    VkPipelineRobustnessBufferBehaviorEXT ubo_robust);
 
+bool hk_nir_version_bounded_ubo_loops(nir_shader *nir);
+
 bool hk_nir_layout_has_descriptors(
    const nir_shader *nir, uint32_t set_layout_count,
    struct vk_descriptor_set_layout *const *set_layouts);
