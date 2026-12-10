@@ -7578,8 +7578,8 @@ TEST(NativeForms, UnaryBitopMovIgnoresUnreadSecondSourceOnMultiSlotWait)
    ralloc_free(mem);
 }
 
-/* The implemented cooperative-matrix path is enabled for AGX2, every AGX3B
- * encoding, and M5. */
+/* Cooperative-matrix support follows the implemented integer and float
+ * encodings. */
 TEST(NativeForms, CooperativeMatrixDefaultsFollowTheImplementedEncoding)
 {
    /* G16S and the other AGX3B parts use the same 8x8 path. */
@@ -7595,9 +7595,11 @@ TEST(NativeForms, CooperativeMatrixDefaultsFollowTheImplementedEncoding)
       EXPECT_TRUE(agx_chip_cooperative_matrix_supported(chip));
    }
 
-   /* M5 has the AGX3C path; G18G has no cooperative-matrix implementation. */
+   /* M5 supports float matrices. G18G currently supports integer matrices. */
    EXPECT_TRUE(agx_chip_cooperative_matrix_supported(AGX_CHIP_G17G));
-   EXPECT_FALSE(agx_chip_cooperative_matrix_supported(AGX_CHIP_G18G));
+   EXPECT_TRUE(agx_chip_float_cooperative_matrix_supported(AGX_CHIP_G17G));
+   EXPECT_TRUE(agx_chip_cooperative_matrix_supported(AGX_CHIP_G18G));
+   EXPECT_FALSE(agx_chip_float_cooperative_matrix_supported(AGX_CHIP_G18G));
 }
 
 /* An AGX3B 2D-array comparison keeps a nonzero constant level or bias in a
