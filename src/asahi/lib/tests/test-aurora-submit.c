@@ -6,7 +6,8 @@
  * contract (struct drm_aurora_kick: one KICK per submission, retries go on,
  * refusals change nothing, other failures resync to ring_cons), and for the
  * translation of DRM_ASAHI_SET_COMPUTE_RESOURCES and
- * DRM_ASAHI_SET_RENDER_RESOURCES into DRM_AURORA_SUB_RESOURCES and of the
+ * DRM_ASAHI_SET_RENDER_RESOURCES into DRM_AURORA_SUB_RESOURCES, of
+ * DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS into DRM_AURORA_SUB_ATTACHMENTS, and of the
  * render and compute flags, and the refusal of helper programs.
  */
 
@@ -877,6 +878,8 @@ struct ring_render {
    /* A DRM_AURORA_SUB_RENDER_PROGRAMS_V2 list instead. */
    bool has_v2;
    struct drm_aurora_render_program_v2 progs_v2[64];
+   uint32_t att_count;
+   struct drm_aurora_attachment att[DRM_AURORA_MAX_ATTACHMENTS];
 };
 
 static uint32_t
@@ -910,6 +913,13 @@ ring_read_render(const uint8_t *ring, uint32_t off, struct ring_render *out)
                 sizeof(sub) + sub.count * sizeof(out->progs_v2[0]));
          memcpy(out->progs_v2, ring + p + sizeof(sub),
                 sub.count * sizeof(out->progs_v2[0]));
+      } else if (sub.type == DRM_AURORA_SUB_ATTACHMENTS) {
+         assert(!out->att_count && sub.count >= 1 &&
+                sub.count <= DRM_AURORA_MAX_ATTACHMENTS);
+         assert(sub.size_bytes == sizeof(sub) + sub.count * sizeof(out->att[0]));
+         out->att_count = sub.count;
+         memcpy(out->att, ring + p + sizeof(sub),
+                sub.count * sizeof(out->att[0]));
       }
       p += sub.size_bytes;
    }
@@ -1211,6 +1221,77 @@ test_render_resources_v2(void)
    teardown_device_and_queue(&dev);
 }
 
+/* 17. SET_FRAGMENT_ATTACHMENTS applies to every following render command of
+ *     the submit until the next one replaces it, carried as
+ *     DRM_AURORA_SUB_ATTACHMENTS only with DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
+ *     without it nothing is sent, as before. More attachments than the kernel
+ *     takes are refused. */
+static void
+test_render_attachments(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+   struct drm_asahi_attachment att[DRM_AURORA_MAX_ATTACHMENTS + 1];
+   for (unsigned i = 0; i < ARRAY_SIZE(att); i++) {
+      att[i] = (struct drm_asahi_attachment){
+         .pointer = 0x100000ull * (i + 1),
+         .size = 0x1000ull * (i + 1),
+      };
+   }
+   const uint32_t base = sizeof(struct drm_aurora_pkt_hdr) +
+                         sizeof(struct drm_aurora_pkt_render);
+
+   for (unsigned with = 0; with < 2; with++) {
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      dev.aurora_v2->info.feat_compat =
+         with ? DRM_AURORA_FEAT_RENDER_ATTACHMENTS : 0;
+      memset(&cs, 0, sizeof(cs));
+      stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, att,
+                  2 * sizeof(att[0]));
+      stream_render(&cs, 0);
+      stream_compute(&cs, 1);
+      stream_render(&cs, 2);
+      stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, NULL, 0);
+      stream_render(&cs, 3);
+      assert(submit_stream(&dev, &cs) == 0);
+      assert(m.executed_count == 4);
+
+      struct ring_render rr;
+      struct ring_compute rc;
+      uint32_t off = 0;
+      for (unsigned i = 0; i < 3; i++) {
+         off = ring_read_render(ring_buf, off, &rr);
+         const unsigned want = (with && i < 2) ? 2 : 0;
+         assert(rr.att_count == want);
+         assert(rr.size ==
+                base + (want ? sizeof(struct drm_aurora_sub_hdr) +
+                                  want * sizeof(rr.att[0])
+                             : 0));
+         for (unsigned a = 0; a < want; a++) {
+            assert(rr.att[a].pointer == att[a].pointer);
+            assert(rr.att[a].size == att[a].size);
+            assert(rr.att[a].pad == 0 && rr.att[a].flags == 0);
+         }
+         if (i == 0)
+            off = ring_read_compute(ring_buf, off, &rc);
+      }
+      assert(off == dev.aurora_v2->queues[0].prod_bytes);
+      teardown_device_and_queue(&dev);
+   }
+
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.feat_compat = DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, att, sizeof(att));
+   stream_render(&cs, 0);
+   assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
+   assert(dev.aurora_v2->queues[0].prod_bytes == 0 && m.kick_calls == 0);
+   teardown_device_and_queue(&dev);
+}
+
 int
 main(void)
 {
@@ -1234,6 +1315,7 @@ main(void)
    test_msaa_zls_compression_feature();
    test_vm_error_word();
    test_render_resources_v2();
+   test_render_attachments();
    printf("ok\n");
    return 0;
 }
