@@ -12,11 +12,9 @@
  * launches of whole rows: launch k publishes (X, rows, 1) children, and row
  * r = workgroup y + k * hk_mesh_launch_rows(X). */
 #define HK_MESH_LAUNCH_WGS ((1u << 19) - 1)
-/* Launches for a grid only the GPU knows: single launch matches
- * HK_MESH_LAUNCH_WGS (524,287 workgroups, 67M+ vertices per draw) when
- * maxMeshWorkGroupTotalCount is bounded to HK_MESH_LAUNCH_WGS, avoiding 9
- * redundant empty VDM object+mesh launches per indirect draw on G15/G17P. */
-#define HK_MESH_LAUNCHES_MAX 1
+/* Launches for a grid only the GPU knows: enough for the 2^22 workgroups of
+ * maxMeshWorkGroupTotalCount at any row width up to 65535. */
+#define HK_MESH_LAUNCHES_MAX 10
 
 /* A launch publishes its rows as y rows by z slices: a child grid's y is at
  * most this, a larger one launches nothing. */

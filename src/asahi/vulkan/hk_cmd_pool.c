@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_cmd_pool.h"
+#include "hk_syncobj.h"
 #include "asahi/lib/agx_bo.h"
 #include "asahi/lib/agx_device.h"
 #include "asahi/lib/agx_va_runtime_hole.h"
@@ -828,7 +829,7 @@ hk_cmd_pending_release(struct hk_device *dev, struct hk_cmd_pending *p,
    }
 
    for (unsigned i = 0; i < p->chunks; ++i)
-      dev->vk.sync->destroy(dev->vk.sync, p->signals[i]);
+      hk_syncobj_destroy(dev, p->signals[i]);
 
    if (p->pooled && !teardown && dev->cmd_pending_ready) {
       simple_mtx_lock(&dev->cmd_pending_lock);
@@ -880,8 +881,8 @@ hk_cmd_pending_poll(struct hk_device *dev, struct hk_cmd_pending *p, bool wait)
    }
 
    if (unknown_count &&
-       dev->vk.sync->wait(dev->vk.sync, p->unknown, unknown_count, 0,
-                          DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL)) {
+       hk_syncobj_wait(dev, p->unknown, unknown_count, 0,
+                       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL)) {
       /* A syncobj without any fence never gets one: keep the memory, but
        * stop polling it.
        */
@@ -901,8 +902,8 @@ hk_cmd_pending_poll(struct hk_device *dev, struct hk_cmd_pending *p, bool wait)
          p->unknown[unknown_count++] = p->signals[i];
    }
    if (!wait && unknown_count &&
-       dev->vk.sync->wait(dev->vk.sync, p->unknown, unknown_count, 0,
-                          DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL))
+       hk_syncobj_wait(dev, p->unknown, unknown_count, 0,
+                       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL))
       return errno == EINVAL ? HK_PENDING_FAILED : HK_PENDING_BUSY;
    if (unknown_count && vk_device_check_status(&dev->vk) != VK_SUCCESS)
       return HK_PENDING_FAILED;
@@ -914,7 +915,7 @@ hk_cmd_pending_poll(struct hk_device *dev, struct hk_cmd_pending *p, bool wait)
          continue;
 
       int fd = -1;
-      if (dev->vk.sync->export_sync_file(dev->vk.sync, p->signals[i], &fd))
+      if (hk_syncobj_export_sync_file(dev, p->signals[i], &fd))
          return errno == EINVAL ? HK_PENDING_FAILED : HK_PENDING_BUSY;
 
       struct sync_file_info info = {0};
@@ -970,8 +971,8 @@ hk_cmd_pending_reap_queue(struct hk_device *dev, struct hk_queue *queue,
       reached = MAX2(reached, *cached_done);
    } else if (reached < query_point) {
       uint64_t queried = 0;
-      if (dev->vk.sync->query(dev->vk.sync, &queue->drm.syncobj, &queried, 1,
-                              HK_SYNCOBJ_QUERY_NO_FLUSH) == 0) {
+      if (hk_syncobj_query(dev, &queue->drm.syncobj, &queried, 1,
+                           HK_SYNCOBJ_QUERY_NO_FLUSH) == 0) {
          hk_queue_note_signalled(queue, queried);
          reached = MAX2(reached, queried);
          if (cached_queue == queue && cached_valid && cached_done) {
@@ -1155,7 +1156,7 @@ hk_cmd_pending_begin(struct hk_device *dev, unsigned chunks,
    }
 
    for (; p->chunks < chunks; ++p->chunks) {
-      if (dev->vk.sync->create(dev->vk.sync, 0, &p->signals[p->chunks])) {
+      if (hk_syncobj_create(dev, 0, &p->signals[p->chunks])) {
          simple_mtx_lock(&dev->cmd_pending_lock);
          hk_cmd_pending_recycle(dev, p);
          simple_mtx_unlock(&dev->cmd_pending_lock);
@@ -1254,6 +1255,8 @@ hk_cmd_pending_retain_lost(struct hk_device *dev, struct hk_cmd_buffer *cmd)
 
    simple_mtx_lock(&dev->cmd_pending_lock);
    for (unsigned i = 0; i < ARRAY_SIZE(lists); ++i) {
+      if (!lists[i]->next)
+         continue;
       list_splicetail(lists[i], &dev->cmd_lost_bos);
       list_inithead(lists[i]);
    }
@@ -1344,6 +1347,6 @@ hk_cmd_pending_finish(struct hk_device *dev)
    }
 
    for (unsigned i = 0; i < dev->cmd_syncobj_count; ++i)
-      dev->vk.sync->destroy(dev->vk.sync, dev->cmd_syncobjs[i]);
+      hk_syncobj_destroy(dev, dev->cmd_syncobjs[i]);
    dev->cmd_syncobj_count = 0;
 }

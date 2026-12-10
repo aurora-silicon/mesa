@@ -68,6 +68,18 @@
 #include "asahi/lib/win/agx_device_g18.h"
 #endif
 
+static int
+hk_device_simple_ioctl(struct hk_device *dev, unsigned cmd, void *req)
+{
+   if (dev->dev.ops.simple_ioctl)
+      return dev->dev.ops.simple_ioctl(&dev->dev, cmd, req);
+#ifdef HAVE_LIBDRM
+   return drmIoctl(dev->dev.fd, cmd, req);
+#else
+   return -1;
+#endif
+}
+
 static bool
 hk_g17p_prewarm_poly_kernels(struct hk_device *dev)
 {
@@ -558,7 +570,7 @@ hk_init_vm_status_mirror(struct hk_device *dev)
       .pointer = (uintptr_t)&mirror,
       .size = sizeof(mirror),
    };
-   if (dev->dev.ops.simple_ioctl(&dev->dev, DRM_IOCTL_ASAHI_GET_PARAMS, &query)) {
+   if (hk_device_simple_ioctl(dev, DRM_IOCTL_ASAHI_GET_PARAMS, &query)) {
       agx_bo_unreference(&dev->dev, bo);
       return;
    }
@@ -704,7 +716,7 @@ hk_check_status(struct vk_device *device)
       };
       /* A DRM syncobj can signal an error fence successfully. The kernel
        * publishes this sticky VM error before signaling such a fence. */
-      if (dev->dev.ops.simple_ioctl(&dev->dev, DRM_IOCTL_ASAHI_GET_PARAMS, &query))
+      if (hk_device_simple_ioctl(dev, DRM_IOCTL_ASAHI_GET_PARAMS, &query))
          return vk_device_set_lost(&dev->vk, "VM status query failed: %m");
       if (status.error)
          return vk_device_set_lost(&dev->vk, "GPU VM %u failed: %s",
@@ -748,7 +760,7 @@ hk_GetSemaphoreCounterValue(VkDevice device, VkSemaphore semaphore,
 bool
 hk_own_timestamps(struct hk_device *dev)
 {
-   return hk_device_physical(dev)->d3dkmt && !hk_stamps_published(dev);
+   return dev->dev.is_d3dkmt && !hk_stamps_published(dev);
 }
 
 static VkResult

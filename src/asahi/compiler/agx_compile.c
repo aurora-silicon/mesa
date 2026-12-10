@@ -15044,7 +15044,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       bool unswitched = false;
       NIR_PASS(unswitched, nir, agx_nir_opt_unswitch_affine_bounds);
       if (unswitched) {
-         agx_optimize_loop_nir(nir, agx3b || m5, agx3b || m5, m5);
+         agx_optimize_loop_nir(nir, agx3b || m5, agx3b || m5, agx3b || m5);
          has_loops = agx_nir_has_loop(nir);
          single_block = !has_loops && agx_nir_is_single_block(nir);
       }
@@ -20928,7 +20928,7 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
       if (preserve_agx3_branches)
          NIR_PASS(_, nir, agx_nir_opt_sink_conditional_loads);
       agx_optimize_loop_nir(nir, g17p || native_fragment_depth,
-                            preserve_agx3_branches, m5);
+                            preserve_agx3_branches, g17p || m5);
    } else {
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_constant_folding);
@@ -23696,11 +23696,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    const bool retry_unhoist_spill =
       hoist_loads && compiled && agx3b_main &&
       (agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0);
-   bool unhoist_tested = false;
-   bool unhoist_reduced_gprs = false;
    if ((hoist_loads && !compiled) || check_compute_hoist ||
        retry_unhoist_spill) {
-      unhoist_tested = true;
       struct util_dynarray trial = {0};
       bool ok = true;
       if (prefix) {
@@ -23721,8 +23718,6 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          AGX_M5_SAMPLE_SCHED_DEFAULT, false);
       bool take_unhoist = ok && !compiled;
       if (ok && compiled) {
-         unhoist_reduced_gprs = info.nr_gprs < out->nr_gprs ||
-                                agx_spill_ops(&info.stats) < agx_spill_ops(&out->stats);
          if (check_compute_hoist) {
             const unsigned hoisted_threads =
                agx_occupancy_for_register_count(out->nr_gprs).max_threads;
@@ -23838,8 +23833,6 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          m5_compute && remat_cap != 0 &&
          (out->stats.texture_operations > 0 || out->uses_ray_traversal) &&
          selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
-      const bool try_unhoist_remat =
-         hoist_loads && agx3b_main && (!unhoist_tested || unhoist_reduced_gprs);
       const struct {
          unsigned cap;
          bool split_remat;
@@ -23850,11 +23843,11 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          {remat_cap, false, remat_cap != 0 && !spilling, false, false},
          {remat_cap, true, remat_cap != 0 && m5_compute, false, false},
          {remat_cap, true, try_compute_pf, true, false},
-         {remat_cap, false, remat_cap != 0 && !spilling && try_unhoist_remat, false, true},
-         {remat_cap, true, remat_cap != 0 && m5_compute && try_unhoist_remat, false, true},
-         {remat_cap, true, try_compute_pf && try_unhoist_remat, true, true},
+         {remat_cap, false, remat_cap != 0 && !spilling && hoist_loads && agx3b_main, false, true},
+         {remat_cap, true, remat_cap != 0 && m5_compute && hoist_loads && agx3b_main, false, true},
+         {remat_cap, true, try_compute_pf && hoist_loads && agx3b_main, true, true},
          {0, true, compute_spill_remat, false, false},
-         {0, true, compute_spill_remat && try_unhoist_remat, false, true},
+         {0, true, compute_spill_remat && hoist_loads && agx3b_main, false, true},
          {0, true,
           compute_spill_remat &&
              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
@@ -23890,7 +23883,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             trials[i].unhoist ? false : hoist_loads;
          const bool ok = agx_compile_function_nir(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
-            (target || spilling) ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE,
+            target ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE,
             opt_select_shifted_half, &shifted, target, split_remat,
             trials[i].pressure_first ? AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST
                                      : selected_sched_mode,
@@ -23963,9 +23956,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             const bool cleared_spills =
                target == 0 && spilling && !agx_spill_ops(&out->stats) &&
                !agx_effective_scratch_B(out);
-            /* Only run step == 1 after step == 0 cleared spills; a second
-             * consecutive non-spill tier-lift rarely fits air_slack. */
-            lifted_tier = cleared_spills;
+            lifted_tier = cleared_spills ||
+               (target != 0 &&
+                agx_occupancy_for_register_count(out->nr_gprs).max_threads >
+                   threads);
             if (target != 0 || cleared_spills)
                break;
             continue;
@@ -25436,13 +25430,7 @@ agx_compile_shader_nir_unrolled_impl(nir_shader *nir, struct agx_shader_key *key
    const unsigned first =
       ok ? agx_occupancy_for_register_count(out->info.nr_gprs).max_threads : 0;
 
-   const unsigned next_tier_gprs =
-      (ok && first < full) ? agx_max_registers_for_occupancy(first + 1) : 0;
-   const bool plain_worthwhile =
-      !ok || agx_spill_ops(&out->info.stats) != 0 ||
-      (out->info.nr_gprs > next_tier_gprs &&
-       out->info.nr_gprs - next_tier_gprs <= 24u);
-   if (fired && first < full && plain_worthwhile) {
+   if (fired && first < full) {
       const struct agx_shader_key first_key = *key;
       struct agx_shader_part plain = {0};
       struct blob plain_blob;

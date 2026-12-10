@@ -5010,22 +5010,6 @@ remat_extract_pair(agx_context *ctx, agx_instr *I, agx_block *block,
  * cloning the chain right before the post-gap uses kills y before the peak
  * without increasing pressure anywhere in the block.
  */
-static inline bool
-cb_v_used_in_block(const uint32_t *csr, uint32_t lo, uint32_t hi, unsigned bi)
-{
-   while (lo < hi) {
-      const uint32_t mid = lo + ((hi - lo) >> 1);
-      const unsigned mbi = csr[mid] >> 1;
-      if (mbi == bi)
-         return true;
-      if (mbi < bi)
-         lo = mid + 1;
-      else
-         hi = mid;
-   }
-   return false;
-}
-
 bool
 agx_remat_high_pressure_chains(agx_context *ctx)
 {
@@ -5605,67 +5589,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
             }
          }
 
-         uint32_t *use_off = NULL;
-         uint32_t *use_blks_csr = NULL;
-         if (nr_targets > 0) {
-            uint32_t *seen_blk = malloc(orig_alloc * sizeof(*seen_blk));
-            use_off = calloc((size_t)orig_alloc + 1u, sizeof(*use_off));
-            if (seen_blk && use_off) {
-               memset(seen_blk, 0xff, orig_alloc * sizeof(*seen_blk));
-               for (unsigned bi = 0; bi < nr_blocks; ++bi) {
-                  agx_block *B = blk_by_idx[bi];
-                  if (!B)
-                     continue;
-                  agx_foreach_instr_in_block(B, BI) {
-                     agx_foreach_ssa_src(BI, s) {
-                        const unsigned sv = BI->src[s].value;
-                        if (sv < orig_alloc && seen_blk[sv] != bi) {
-                           seen_blk[sv] = bi;
-                           use_off[sv + 1u]++;
-                        }
-                     }
-                  }
-               }
-               for (unsigned uv = 0; uv < orig_alloc; ++uv)
-                  use_off[uv + 1u] += use_off[uv];
-               const uint32_t total_uses = use_off[orig_alloc];
-               uint32_t *cursor = malloc(orig_alloc * sizeof(*cursor));
-               use_blks_csr =
-                  malloc(MAX2(total_uses, 1u) * sizeof(*use_blks_csr));
-               if (cursor && use_blks_csr) {
-                  memcpy(cursor, use_off, orig_alloc * sizeof(*cursor));
-                  memset(seen_blk, 0xff, orig_alloc * sizeof(*seen_blk));
-                  for (unsigned bi = 0; bi < nr_blocks; ++bi) {
-                     agx_block *B = blk_by_idx[bi];
-                     if (!B)
-                        continue;
-                     agx_foreach_instr_in_block(B, BI) {
-                        const uint32_t phi_bit =
-                           (BI->op == AGX_OPCODE_PHI) ? 1u : 0u;
-                        agx_foreach_ssa_src(BI, s) {
-                           const unsigned sv = BI->src[s].value;
-                           if (sv >= orig_alloc)
-                              continue;
-                           if (seen_blk[sv] != bi) {
-                              seen_blk[sv] = bi;
-                              use_blks_csr[cursor[sv]++] =
-                                 (bi << 1) | phi_bit;
-                           } else if (phi_bit) {
-                              use_blks_csr[cursor[sv] - 1u] |= 1u;
-                           }
-                        }
-                     }
-                  }
-               } else {
-                  free(use_blks_csr);
-                  use_blks_csr = NULL;
-               }
-               free(cursor);
-            }
-            free(seen_blk);
-         }
-
-         for (unsigned ti = 0; ti < nr_targets && use_blks_csr; ++ti) {
+         for (unsigned ti = 0; ti < nr_targets; ++ti) {
             const signed target = targets[ti];
             memset(cb_locked, 0, orig_alloc * sizeof(*cb_locked));
             memset(cb_split, 0, orig_alloc * sizeof(*cb_split));
@@ -5704,10 +5628,6 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                   unsigned v;
                   BITSET_FOREACH_SET(v, cand_set, orig_alloc) {
                      if (cb_locked[v] || cb_split[v])
-                        continue;
-                     const uint32_t u_lo = use_off[v];
-                     const uint32_t u_hi = use_off[v + 1u];
-                     if (u_lo == u_hi)
                         continue;
                      agx_instr *I = def_instr[v];
                      agx_block *def_b = def_block[v];
@@ -5757,8 +5677,18 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                             !u_sparse_bitset_test(&H->live_out, v))
                            continue;
 
-                        if (cb_v_used_in_block(use_blks_csr, u_lo, u_hi,
-                                               H->index))
+                        bool used_in_H = false;
+                        agx_foreach_instr_in_block(H, HI) {
+                           agx_foreach_ssa_src(HI, s) {
+                              if (HI->src[s].value == v) {
+                                 used_in_H = true;
+                                 break;
+                              }
+                           }
+                           if (used_in_H)
+                              break;
+                        }
+                        if (used_in_H)
                            continue;
 
                         hits_hot++;
@@ -5797,16 +5727,42 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                      struct cb_cand cand = {.v = v, .nr_use_blks = 0};
                      const unsigned def_depth = loop_depth[def_b->index];
 
-                     for (uint32_t ue = u_lo; ue < u_hi; ++ue) {
-                        const unsigned bi = use_blks_csr[ue] >> 1;
-                        if (!BITSET_TEST(reach, bi))
+                     unsigned bi;
+                     BITSET_FOREACH_SET(bi, reach, nr_blocks) {
+                        agx_block *U = blk_by_idx[bi];
+                        if (!U)
                            continue;
-                        if (use_blks_csr[ue] & 1u) {
+
+                        bool phi_use = false;
+                        int32_t first_v_pos = -1;
+                        int32_t last_src_pos[3] = {-1, -1, -1};
+                        int32_t pos = 0;
+
+                        agx_foreach_instr_in_block(U, UI) {
+                           if (UI->op == AGX_OPCODE_PHI) {
+                              agx_foreach_ssa_src(UI, s) {
+                                 if (UI->src[s].value == v)
+                                    phi_use = true;
+                              }
+                           } else {
+                              agx_foreach_ssa_src(UI, s) {
+                                 const unsigned sv = UI->src[s].value;
+                                 if (sv == v && first_v_pos < 0)
+                                    first_v_pos = pos;
+                                 for (unsigned k = 0; k < nr_ssa_srcs; ++k) {
+                                    if (sv == ssa_srcs[k])
+                                       last_src_pos[k] = pos;
+                                 }
+                              }
+                           }
+                           pos++;
+                        }
+
+                        if (phi_use) {
                            reach_ok = false;
                            break;
                         }
-                        agx_block *U = blk_by_idx[bi];
-                        if (!U)
+                        if (first_v_pos < 0)
                            continue;
 
                         if (loop_depth[bi] > def_depth ||
@@ -5816,57 +5772,27 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                            break;
                         }
 
-                        bool need_pos = false;
                         for (unsigned k = 0; k < nr_ssa_srcs; ++k) {
                            const unsigned sv = ssa_srcs[k];
                            if (!u_sparse_bitset_test(&U->live_in, sv)) {
                               reach_ok = false;
                               break;
                            }
-                           if (!u_sparse_bitset_test(&U->live_out, sv) &&
+                           const bool sv_still_live =
+                              u_sparse_bitset_test(&U->live_out, sv) ||
+                              last_src_pos[k] >= first_v_pos;
+                           /* A live source overlaps the clone. A dead source
+                            * can be replaced only by one result that is no wider.
+                            */
+                           if (!sv_still_live &&
                                !(nr_ssa_srcs == 1 &&
-                                 ra_size16[sv] <= ra_size16[v]))
-                              need_pos = true;
+                                 ra_size16[sv] <= ra_size16[v])) {
+                              reach_ok = false;
+                              break;
+                           }
                         }
                         if (!reach_ok)
                            break;
-
-                        if (need_pos) {
-                           int32_t first_v_pos = -1;
-                           int32_t last_src_pos[3] = {-1, -1, -1};
-                           int32_t pos = 0;
-                           agx_foreach_instr_in_block(U, UI) {
-                              if (UI->op != AGX_OPCODE_PHI) {
-                                 agx_foreach_ssa_src(UI, s) {
-                                    const unsigned sv = UI->src[s].value;
-                                    if (sv == v && first_v_pos < 0)
-                                       first_v_pos = pos;
-                                    for (unsigned k = 0; k < nr_ssa_srcs; ++k) {
-                                       if (sv == ssa_srcs[k])
-                                          last_src_pos[k] = pos;
-                                    }
-                                 }
-                              }
-                              pos++;
-                           }
-                           for (unsigned k = 0; k < nr_ssa_srcs; ++k) {
-                              const unsigned sv = ssa_srcs[k];
-                              const bool sv_still_live =
-                                 u_sparse_bitset_test(&U->live_out, sv) ||
-                                 last_src_pos[k] >= first_v_pos;
-                              /* A live source overlaps the clone. A dead source
-                               * can be replaced only by one result that is no
-                               * wider. */
-                              if (!sv_still_live &&
-                                  !(nr_ssa_srcs == 1 &&
-                                    ra_size16[sv] <= ra_size16[v])) {
-                                 reach_ok = false;
-                                 break;
-                              }
-                           }
-                           if (!reach_ok)
-                              break;
-                        }
 
                         cand.use_blks[cand.nr_use_blks++] = U;
                      }
@@ -5885,8 +5811,18 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                         if (rem_over[H->index] > 0 &&
                             u_sparse_bitset_test(&H->live_in, v) &&
                             u_sparse_bitset_test(&H->live_out, v)) {
-                           if (!cb_v_used_in_block(use_blks_csr, u_lo, u_hi,
-                                                   H->index))
+                           bool used_in_H = false;
+                           agx_foreach_instr_in_block(H, HI) {
+                              agx_foreach_ssa_src(HI, s) {
+                                 if (HI->src[s].value == v) {
+                                    used_in_H = true;
+                                    break;
+                                 }
+                              }
+                              if (used_in_H)
+                                 break;
+                           }
+                           if (!used_in_H)
                               rem_over[H->index] -= (signed)ra_size16[v];
                         }
                         if (rem_over[H->index] > 0)
@@ -5984,8 +5920,6 @@ agx_remat_high_pressure_chains(agx_context *ctx)
             if (committed_this_target)
                break;
          }
-         free(use_off);
-         free(use_blks_csr);
       }
 
       ralloc_free(cb_mem);

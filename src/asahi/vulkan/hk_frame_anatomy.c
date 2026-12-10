@@ -18,6 +18,7 @@
  * userspace-visible split of an API render pass into several streams.
  */
 #include "hk_frame_anatomy.h"
+#include "hk_syncobj.h"
 #include "nir.h"
 
 #include <errno.h>
@@ -309,12 +310,12 @@ hk_fa_flush(struct hk_frame_anatomy *fa, struct hk_device *dev, bool wait)
             uint32_t syncobj = rec->syncobj;
             if (wait) {
                uint64_t point = rec->point;
-               dev->vk.sync->timeline_wait(
-                  dev->vk.sync, &syncobj, &point, 1,
+               hk_syncobj_timeline_wait(
+                  dev, &syncobj, &point, 1,
                   os_time_get_nano() + HK_FA_FINISH_WAIT_NS, 0, NULL);
             }
             uint64_t value = 0;
-            if (dev->vk.sync->query(dev->vk.sync, &syncobj, &value, 1, 0))
+            if (hk_syncobj_query(dev, &syncobj, &value, 1, 0))
                value = 0;
             cached_syncobj = rec->syncobj;
             cached_value = value;

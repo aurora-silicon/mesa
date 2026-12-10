@@ -3805,16 +3805,12 @@ hk_sync_xfer_begin_dst_primary(struct hk_cmd_buffer *cmd, uint64_t lo,
          .primary_private = primary_private,
       };
    } else {
-      dst->device_address |= device_address;
-      dst->primary_ambiguous |= primary_ambiguous;
-      dst->primary_private &= primary_private;
-      if (dst->valid) {
-         if (lo < hi) {
-            dst->lo = MIN2(dst->lo, lo);
-            dst->hi = MAX2(dst->hi, hi);
-         } else {
-            dst->valid = false;
-         }
+      if (dst->valid && lo < hi) {
+         dst->lo = MIN2(dst->lo, lo);
+         dst->hi = MAX2(dst->hi, hi);
+         dst->device_address |= device_address;
+         dst->primary_ambiguous |= primary_ambiguous;
+         dst->primary_private &= primary_private;
       }
       dst->img_bloom = (dst->img_bloom_known && img_bloom_known)
                           ? (dst->img_bloom | img_bloom)
@@ -3858,6 +3854,7 @@ hk_primary_image_flags_ambiguous(VkImageCreateFlags create_flags)
            (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
             VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
             VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
+            VK_IMAGE_CREATE_ALIAS_BIT |
             VK_IMAGE_CREATE_DISJOINT_BIT)) != 0;
 }
 

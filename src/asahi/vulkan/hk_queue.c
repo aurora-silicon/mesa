@@ -65,6 +65,7 @@
 
 #include "hk_private.h"
 #include "hk_queue_empty.h"
+#include "hk_syncobj.h"
 #include "layout.h"
 #include "vk_common_entrypoints.h"
 #include "vk_drm_syncobj.h"
@@ -91,8 +92,8 @@ queue_signal_timeline(struct hk_device *dev, struct hk_queue *queue,
       const struct vk_drm_syncobj *syncobj =
          vk_sync_as_drm_syncobj(signal->sync);
 
-      int ret = dev->vk.sync->transfer(
-         dev->vk.sync, syncobj->syncobj, signal->signal_value,
+      int ret = hk_syncobj_transfer(
+         dev, syncobj->syncobj, signal->signal_value,
          queue->drm.syncobj, queue->drm.timeline_value, 0);
       if (ret)
          return vk_errorf(dev, VK_ERROR_UNKNOWN,
@@ -136,8 +137,8 @@ queue_signal_empty_on_cpu(struct hk_device *dev, struct hk_queue *queue,
    uint32_t queue_syncobj = queue->drm.syncobj;
    uint64_t queue_point = queue->drm.timeline_value;
 
-   if (dev->vk.sync->timeline_wait(
-          dev->vk.sync, &queue_syncobj, &queue_point, 1, INT64_MAX,
+   if (hk_syncobj_timeline_wait(
+          dev, &queue_syncobj, &queue_point, 1, INT64_MAX,
           DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
              DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
           NULL))
@@ -157,9 +158,9 @@ queue_signal_empty_on_cpu(struct hk_device *dev, struct hk_queue *queue,
 
       if (signal->sync->flags & VK_SYNC_IS_TIMELINE) {
          uint64_t point = signal->signal_value;
-         ret = dev->vk.sync->timeline_signal(dev->vk.sync, &output, &point, 1);
+         ret = hk_syncobj_timeline_signal(dev, &output, &point, 1);
       } else {
-         ret = dev->vk.sync->signal(dev->vk.sync, &output, 1);
+         ret = hk_syncobj_signal(dev, &output, 1);
       }
       if (ret)
          return vk_error(dev, VK_ERROR_DEVICE_LOST);
@@ -220,8 +221,8 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       assert(vk_sync_type_is_drm_syncobj(wait->sync->type));
       const struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(wait->sync);
 
-      int ret = dev->vk.sync->transfer(
-         dev->vk.sync, queue->drm.syncobj, ++queue->drm.timeline_value,
+      int ret = hk_syncobj_transfer(
+         dev, queue->drm.syncobj, ++queue->drm.timeline_value,
          syncobj->syncobj, wait->wait_value, 0);
       if (ret)
          return vk_errorf(dev, VK_ERROR_UNKNOWN,
@@ -1692,9 +1693,9 @@ hk_queue_ensure_drm(struct hk_device *dev, struct hk_queue *queue,
     */
    const bool had_queue = queue->drm.id != UINT32_MAX;
    if (had_queue) {
-      if (dev->vk.sync->timeline_wait(dev->vk.sync, &queue->drm.syncobj,
-                                      &queue->drm.timeline_value, 1, INT64_MAX,
-                                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+      if (hk_syncobj_timeline_wait(dev, &queue->drm.syncobj,
+                                   &queue->drm.timeline_value, 1, INT64_MAX,
+                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
                                       NULL))
          return vk_errorf(dev, VK_ERROR_DEVICE_LOST,
                           "Waiting for the replaced kernel queue failed: %s",
@@ -1973,8 +1974,8 @@ hk_QueueWaitIdle(VkQueue _queue)
        */
       int err;
       do {
-         err = dev->vk.sync->timeline_wait(
-            dev->vk.sync, &queue->drm.syncobj, &target, 1, INT64_MAX,
+         err = hk_syncobj_timeline_wait(
+            dev, &queue->drm.syncobj, &target, 1, INT64_MAX,
             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
                DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
             NULL);
@@ -2113,8 +2114,8 @@ hk_queue_query_done(struct hk_device *dev, struct hk_queue *queue,
    }
 
    uint64_t done = 0;
-   if (dev->vk.sync->query(dev->vk.sync, &queue->drm.syncobj, &done, 1,
-                           HK_SYNCOBJ_QUERY_NO_FLUSH) != 0)
+   if (hk_syncobj_query(dev, &queue->drm.syncobj, &done, 1,
+                        HK_SYNCOBJ_QUERY_NO_FLUSH) != 0)
       return false;
 
    hk_queue_note_signalled(queue, done);
@@ -2270,8 +2271,8 @@ static bool
 hk_queue_point_published(struct hk_device *dev, struct hk_queue *queue,
                          uint64_t point)
 {
-   int ret = dev->vk.sync->timeline_wait(
-      dev->vk.sync, &queue->drm.syncobj, &point, 1, 0,
+   int ret = hk_syncobj_timeline_wait(
+      dev, &queue->drm.syncobj, &point, 1, 0,
       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, NULL);
    return ret != -ETIME && !(ret == -1 && errno == ETIME);
 }
@@ -2888,10 +2889,10 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          if (is_timeline) {
             uint64_t point = 0;
             timeline++;
-            done = !dev->vk.sync->query(dev->vk.sync, &handle, &point, 1, 0) &&
+            done = !hk_syncobj_query(dev, &handle, &point, 1, 0) &&
                    point >= submit->waits[i].wait_value;
          } else {
-            done = !dev->vk.sync->wait(dev->vk.sync, &handle, 1, 0, 0, NULL);
+            done = !hk_syncobj_wait(dev, &handle, 1, 0, 0, NULL);
          }
          if (!done) {
             pending++;
@@ -4135,8 +4136,8 @@ hk_pack_obs_retire(struct hk_device *dev, struct hk_queue *queue)
    }
    if (need_query && queue->drm.syncobj) {
       uint64_t pt = 0;
-      if (dev->vk.sync->query(dev->vk.sync, &queue->drm.syncobj, &pt, 1,
-                              HK_SYNCOBJ_QUERY_NO_FLUSH) == 0 &&
+      if (hk_syncobj_query(dev, &queue->drm.syncobj, &pt, 1,
+                           HK_SYNCOBJ_QUERY_NO_FLUSH) == 0 &&
           pt > signalled) {
          hk_queue_note_signalled(queue, pt);
          signalled = p_atomic_read(&queue->drm.signalled_value);
@@ -4275,8 +4276,8 @@ hk_pack_ring_reap(struct hk_device *dev, struct hk_queue *queue)
    if (!queue->pack_ring.count)
       return;
    uint64_t reached = 0;
-   if (dev->vk.sync->query(dev->vk.sync, &queue->drm.syncobj, &reached, 1,
-                           HK_SYNCOBJ_QUERY_NO_FLUSH))
+   if (hk_syncobj_query(dev, &queue->drm.syncobj, &reached, 1,
+                        HK_SYNCOBJ_QUERY_NO_FLUSH))
       return;
    while (queue->pack_ring.count > 0 &&
           queue->pack_ring.slots[queue->pack_ring.tail].point <= reached) {
@@ -4354,8 +4355,8 @@ hk_pack_ring_reserve(struct hk_device *dev, struct hk_queue *queue,
 
       uint64_t wait_point =
          queue->pack_ring.slots[queue->pack_ring.tail].point;
-      if (dev->vk.sync->timeline_wait(dev->vk.sync, &queue->drm.syncobj,
-                                      &wait_point, 1, INT64_MAX, 0, NULL))
+      if (hk_syncobj_timeline_wait(dev, &queue->drm.syncobj,
+                                   &wait_point, 1, INT64_MAX, 0, NULL))
          return NULL;
    }
 }
@@ -10696,8 +10697,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
    if (dev->dev.debug & AGX_DBG_SYNC) {
       /* Wait for completion */
-      int err = dev->vk.sync->timeline_wait(
-         dev->vk.sync, &queue->drm.syncobj, &queue->drm.timeline_value, 1,
+      int err = hk_syncobj_timeline_wait(
+         dev, &queue->drm.syncobj, &queue->drm.timeline_value, 1,
          INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
 
       if (err) {
@@ -10735,15 +10736,15 @@ hk_device_wait_submitted(struct hk_device *dev, uint64_t timeout_ns)
       /* The last point the kernel accepted, which has a fence: the cursor
        * may sit past it on a point a failed submission skipped. Failed work
        * carries an error fence and does not delay this. */
-      if (dev->vk.sync->query(dev->vk.sync, &queue->drm.syncobj, &point, 1,
-                              DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED) ||
+      if (hk_syncobj_query(dev, &queue->drm.syncobj, &point, 1,
+                           DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED) ||
           !point)
          continue;
 
       int ret;
       do {
-         ret = dev->vk.sync->timeline_wait(dev->vk.sync, &queue->drm.syncobj,
-                                           &point, 1, abs_timeout, 0, NULL);
+         ret = hk_syncobj_timeline_wait(dev, &queue->drm.syncobj,
+                                        &point, 1, abs_timeout, 0, NULL);
       } while (ret == -EINTR || (ret == -1 && errno == EINTR));
       if ((ret == -ETIME || (ret == -1 && errno == ETIME)) && !warned) {
          mesa_logw("hk: device destroyed while its GPU work was still running");
@@ -11006,7 +11007,7 @@ hk_queue_create(struct hk_device *dev,
    queue->drm.render_rq = 0;
    queue->drm.virt_ring_idx = drm_priority + 1;
 
-   if (dev->vk.sync->create(dev->vk.sync, 0, &queue->drm.syncobj)) {
+   if (hk_syncobj_create(dev, 0, &queue->drm.syncobj)) {
       mesa_loge("drmSyncobjCreate() failed %d\n", errno);
       vk_queue_finish(&queue->vk);
       vk_free(&dev->vk.alloc, queue);
@@ -11016,8 +11017,8 @@ hk_queue_create(struct hk_device *dev,
    }
 
    uint64_t initial_value = 1;
-   if (dev->vk.sync->timeline_signal(dev->vk.sync, &queue->drm.syncobj,
-                                     &initial_value, 1)) {
+   if (hk_syncobj_timeline_signal(dev, &queue->drm.syncobj,
+                                  &initial_value, 1)) {
       hk_queue_finish(dev, queue);
       return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
                        "DRM_IOCTL_TIMELINE_SYNCOBJ_SIGNAL failed: %m");
@@ -11145,15 +11146,15 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
             (queue->pack_ring.head + HK_WIN32_PACK_RING_SLOTS - 1u) %
             HK_WIN32_PACK_RING_SLOTS;
          uint64_t wait_point = queue->pack_ring.slots[last].point;
-         (void)dev->vk.sync->timeline_wait(dev->vk.sync, &queue->drm.syncobj,
-                                           &wait_point, 1, INT64_MAX, 0, NULL);
+         (void)hk_syncobj_timeline_wait(dev, &queue->drm.syncobj,
+                                        &wait_point, 1, INT64_MAX, 0, NULL);
       }
       agx_bo_unreference(&dev->dev, queue->pack_ring.bo);
       queue->pack_ring.bo = NULL;
       queue->pack_ring.map = NULL;
    }
 #endif
-   dev->vk.sync->destroy(dev->vk.sync, queue->drm.syncobj);
+   hk_syncobj_destroy(dev, queue->drm.syncobj);
    if (queue->drm.id != UINT32_MAX)
       agx_destroy_command_queue(&dev->dev, queue->drm.id);
    for (unsigned i = 1; i < HK_QUEUE_SIBLINGS_MAX; ++i) {

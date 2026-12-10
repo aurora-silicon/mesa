@@ -141,6 +141,8 @@ hk_g17p_vdm_lookup(struct hk_cmd_buffer *cmd, uint64_t primary, bool bind)
          &cmd->uploader.streams.bos,
       };
       for (unsigned l = 0; l < ARRAY_SIZE(bo_lists); ++l) {
+         if (!bo_lists[l]->next)
+            continue;
          list_for_each_entry(struct hk_cmd_bo, bo, bo_lists[l], link) {
             const uint64_t start = bo->addr;
             if (bo->span || primary < start || primary - start >= bo->size)
@@ -448,7 +450,8 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    hk_cmd_pool_free_bo_list(pool, HK_CMD_BO_MAIN, &cmd->uploader.main.bos);
    hk_cmd_pool_free_bo_list(pool, HK_CMD_BO_USC, &cmd->uploader.usc.bos);
    hk_cmd_pool_free_bo_list(pool, HK_CMD_BO_ROOT, &cmd->uploader.root.bos);
-   hk_cmd_pool_free_bo_list(pool, HK_CMD_BO_STREAM, &cmd->uploader.streams.bos);
+   if (cmd->uploader.streams.bos.next)
+      hk_cmd_pool_free_bo_list(pool, HK_CMD_BO_STREAM, &cmd->uploader.streams.bos);
    list_for_each_entry_safe(struct hk_vdm_allocation, allocation,
                             &cmd->vdm_allocations, link) {
       list_del(&allocation->link);
@@ -567,7 +570,8 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       assert(list_is_empty(&cmd->uploader.main.bos));
       assert(list_is_empty(&cmd->uploader.usc.bos));
       assert(list_is_empty(&cmd->uploader.root.bos));
-      assert(list_is_empty(&cmd->uploader.streams.bos));
+      assert(!cmd->uploader.streams.bos.next ||
+             list_is_empty(&cmd->uploader.streams.bos));
       assert(list_is_empty(&cmd->vdm_allocations));
       vk_command_buffer_reset(&cmd->vk);
       if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) {
@@ -882,9 +886,11 @@ hk_cmd_buffer_alloc_bo(struct hk_cmd_buffer *cmd,
       list_addtail(&(*bo_out)->link, &cmd->uploader.usc.bos);
    else if (type == HK_CMD_BO_ROOT)
       list_addtail(&(*bo_out)->link, &cmd->uploader.root.bos);
-   else if (type == HK_CMD_BO_STREAM)
+   else if (type == HK_CMD_BO_STREAM) {
+      if (!cmd->uploader.streams.bos.next)
+         list_inithead(&cmd->uploader.streams.bos);
       list_addtail(&(*bo_out)->link, &cmd->uploader.streams.bos);
-   else
+   } else
       list_addtail(&(*bo_out)->link, &cmd->uploader.main.bos);
 
    return VK_SUCCESS;
@@ -1561,6 +1567,8 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
    bool cleaned = false;
    for (unsigned l = 0; l < ARRAY_SIZE(bo_lists); ++l) {
       struct list_head *bos = bo_lists[l];
+      if (!bos->next)
+         continue;
       list_for_each_entry(struct hk_cmd_bo, bo, bos, link) {
          if (bo->stream_only && !bo->stream_linked &&
              hk_cmd_bo_clean_unlinked_streams(cmd, bo, &cleaned))
@@ -1637,7 +1645,8 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
       assert(list_is_empty(&cmd->uploader.main.bos));
       assert(list_is_empty(&cmd->uploader.usc.bos));
       assert(list_is_empty(&cmd->uploader.root.bos));
-      assert(list_is_empty(&cmd->uploader.streams.bos));
+      assert(!cmd->uploader.streams.bos.next ||
+             list_is_empty(&cmd->uploader.streams.bos));
       assert(list_is_empty(&cmd->vdm_allocations));
       assert(cmd->current_cs.gfx == NULL && cmd->current_cs.pre_gfx == NULL &&
              cmd->current_cs.cs == NULL && cmd->current_cs.post_gfx == NULL);

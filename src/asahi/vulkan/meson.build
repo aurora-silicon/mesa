@@ -142,6 +142,7 @@ hk_files = files(
   'hk_shader.h',
   'hk_sync.c',
   'hk_sync.h',
+  'hk_syncobj.h',
   'hk_tess_batch.c',
   'hk_tess_batch.h',
   'hk_wsi.c',

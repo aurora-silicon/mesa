@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_query_pool.h"
+#include "hk_syncobj.h"
 #include "hk_query_oq.h"
 #include "hk_frame_anatomy.h"
 
@@ -2074,8 +2075,7 @@ hk_query_stamp_done_locked(struct hk_device *dev,
       return false;
 
    uint64_t reached = 0;
-   if (dev->vk.sync->query(dev->vk.sync, &e->queue->drm.syncobj, &reached, 1,
-                           0) == 0) {
+   if (hk_syncobj_query(dev, &e->queue->drm.syncobj, &reached, 1, 0) == 0) {
       hk_queue_note_signalled(e->queue, reached);
       if (e->point <= reached)
          return true;
@@ -2491,8 +2491,8 @@ hk_oq_submission_done(struct hk_device *dev, struct hk_query_pool *pool,
       int64_t timeout = wait ? (int64_t)os_time_get_absolute_timeout(100000000)
                              : 0;
       /* WAIT_FOR_SUBMIT: the point is noted just before the submit ioctl. */
-      int ret = dev->vk.sync->timeline_wait(
-         dev->vk.sync, &syncobj, &point, 1, timeout,
+      int ret = hk_syncobj_timeline_wait(
+         dev, &syncobj, &point, 1, timeout,
          DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
       if (ret == 0) {
          hk_queue_note_signalled(queue, point);
@@ -2532,7 +2532,7 @@ hk_queues_idle(struct hk_device *dev)
 
       uint64_t point = 0;
       if (!queue->drm.syncobj ||
-          dev->vk.sync->query(dev->vk.sync, &queue->drm.syncobj, &point, 1, 0))
+          hk_syncobj_query(dev, &queue->drm.syncobj, &point, 1, 0))
          return false;
       hk_queue_note_signalled(queue, point);
       if (point < submitted)

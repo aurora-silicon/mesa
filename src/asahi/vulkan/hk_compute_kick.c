@@ -45,6 +45,7 @@
  */
 
 #include "hk_compute_kick.h"
+#include "hk_syncobj.h"
 
 #include <errno.h>
 #include <strings.h>
@@ -254,7 +255,6 @@ static int
 hk_compute_kick_thread(void *data)
 {
    struct hk_compute_kick *k = data;
-   struct util_sync_provider *sync = k->dev->vk.sync;
 
    unsigned pending_kicks = 0;
    u_thread_setname("hk-compute-kick");
@@ -283,8 +283,8 @@ hk_compute_kick_thread(void *data)
             continue;
 
          uint64_t value = 0;
-         if (sync->query(sync, &queue->drm.syncobj, &value, 1,
-                         HK_SYNCOBJ_QUERY_NO_FLUSH)) {
+         if (hk_syncobj_query(k->dev, &queue->drm.syncobj, &value, 1,
+                              HK_SYNCOBJ_QUERY_NO_FLUSH)) {
             queue->kick.pending = 0;
             queue->kick.due_ns = 0;
             queue->kick.packed_atomics_point = 0;
@@ -353,10 +353,10 @@ hk_compute_kick_thread(void *data)
 
       /* Until one of the queues completes its compute work or a kick is
        * due. Work submitted meanwhile is seen at the latest then. */
-      int ret = sync->timeline_wait(sync, k->handles, k->points, count,
-                                    deadline,
-                                    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
-                                    NULL);
+      int ret = hk_syncobj_timeline_wait(k->dev, k->handles, k->points, count,
+                                         deadline,
+                                         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+                                         NULL);
       const bool timed_out = ret == -ETIME || (ret && errno == ETIME);
       mtx_lock(&k->lock);
 

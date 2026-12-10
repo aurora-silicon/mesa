@@ -138,9 +138,10 @@ hk_cache_identity(const uint8_t build_sha[32], const struct agx_device *dev,
     * kernel's features is never served on a kernel with others. They do not
     * change the image layout, so they stay out of optimalTilingLayoutUUID.
     */
+#ifdef _WIN32
    /* Non-codegen runtime submission/timestamp features do not affect compiled
-    * shader binaries; exclude them so enabling KMD timestamp/query/submission
-    * features preserves existing pipeline caches. */
+    * shader binaries; exclude them on Windows D3DKMT so enabling KMD
+    * timestamp/query/submission features preserves existing pipeline caches. */
    const uint64_t features = dev->params.features &
       ~(DRM_ASAHI_FEATURE_FEW_PRIMITIVES |
         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS |
@@ -151,6 +152,9 @@ hk_cache_identity(const uint8_t build_sha[32], const struct agx_device *dev,
         DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS |
         DRM_ASAHI_FEATURE_TILE_BUFFER_48K |
         DRM_ASAHI_FEATURE_GPU_TIMESTAMPS_PUBLISHED);
+#else
+   const uint64_t features = dev->params.features;
+#endif
    _mesa_blake3_update(&blake3_ctx, &features, sizeof(features));
    /* Mesh shaders whose shared memory and outputs do not fit together
     * compile only when the kernel reports the bound their slot pool needs. */

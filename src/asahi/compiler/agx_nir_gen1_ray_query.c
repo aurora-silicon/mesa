@@ -270,7 +270,7 @@ gen1_candidate_packet(nir_builder *b, nir_def *query, nir_def *lane,
       nir_def *ids_ld = nir_load_global_constant(b, 2, 32, nir_iadd_imm(b, node, 96),
                                                  .align_mul = 4);
       nir_pop_if(b, NULL);
-      ids = nir_if_phi(b, ids_ld, nir_imm_ivec2(b, 0, 0));
+      ids = nir_if_phi(b, ids_ld, ids);
    }
    if (cand_fields & GEN1_RQ_CAND_OPAQUE) {
       nir_push_if(b, has_addr);
@@ -431,7 +431,7 @@ gen1_rq_merge_hw_commit(nir_builder *b, nir_def *id, nir_def *query,
       nir_def *ids_ld = nir_load_global_constant(b, 2, 32, nir_iadd_imm(b, node, 96),
                                                  .align_mul = 4);
       nir_pop_if(b, NULL);
-      ids = nir_if_phi(b, ids_ld, nir_imm_ivec2(b, 0, 0));
+      ids = nir_if_phi(b, ids_ld, ids);
    }
    nir_def *uv = (fields & GEN1_RQ_HW_UV) ?
       nir_load_scs_indexed_agx(b, 2, 32, query, lane, .base = 512, .component = 3) : nir_imm_ivec2(b, 0, 0);
@@ -1391,6 +1391,10 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             nir_def *node = nir_pack_64_2x32(&b,
                nir_channels(&b, nir_load_deref(&b, result[0]), 3));
             const nir_ray_query_value field = nir_intrinsic_ray_query_value(intr);
+            nir_def *fallback =
+               field == nir_ray_query_value_intersection_instance_sbt_index
+                  ? nir_imm_int(&b, 0)
+                  : nir_imm_ivec3(&b, 0, 0, 0);
             nir_push_if(&b, nir_ine_imm(&b, node, 0));
             nir_def *ld_val = NULL;
             if (field == nir_ray_query_value_intersection_instance_sbt_index ||
@@ -1431,10 +1435,6 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
                ld_val = nir_vec3(&b, component[0], component[1], component[2]);
             }
             nir_pop_if(&b, NULL);
-            nir_def *fallback =
-               field == nir_ray_query_value_intersection_instance_sbt_index
-                  ? nir_imm_int(&b, 0)
-                  : nir_imm_ivec3(&b, 0, 0, 0);
             value = nir_if_phi(&b, ld_val, fallback);
             break;
          }
