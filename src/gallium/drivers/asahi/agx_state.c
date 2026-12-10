@@ -6494,8 +6494,10 @@ agx_fs_launch_shader(const struct agx_context *ctx)
  * switches on transfer-function uniforms. Each level of such an if-ladder costs
  * every pixel a compare, jump and exec-mask pop, so compile the current values
  * in, as radeonsi and zink do with the same NIR passes. The values come from
- * constant buffer 0 as bound for this draw: mesa/st binds a fresh upload for
- * every uniform change, which raises AGX_STAGE_DIRTY_CONST.
+ * constant buffer 0 as bound for this draw, and only when it is upload memory
+ * (PIPE_RESOURCE_FLAG_DRV_PRIV, agx_create_context): mesa/st writes every
+ * uniform change into a fresh upload and binds it, which raises
+ * AGX_STAGE_DIRTY_CONST. Any other buffer can change while it stays bound.
  */
 static void
 agx_fs_inline_uniforms(struct agx_context *ctx,
@@ -6506,15 +6508,14 @@ agx_fs_inline_uniforms(struct agx_context *ctx,
    const struct pipe_constant_buffer *cb = &s->cb[0];
    unsigned n = so->info.nr_inlinable_uniforms;
 
-   if (!n || !(s->cb_mask & BITFIELD_BIT(0)) || !cb->buffer)
+   if (!n || !(s->cb_mask & BITFIELD_BIT(0)) || !cb->buffer ||
+       !(cb->buffer->flags & PIPE_RESOURCE_FLAG_DRV_PRIV))
       return;
 
+   /* Upload memory is always CPU-mapped */
    struct agx_resource *rsrc = agx_resource(cb->buffer);
-   const uint8_t *map = rsrc->bo ? agx_bo_map(rsrc->bo) : NULL;
-   if (!map)
-      return;
-
-   map += rsrc->layout.level_offsets_B[0] + cb->buffer_offset;
+   const uint8_t *map = (const uint8_t *)agx_bo_map(rsrc->bo) +
+                        rsrc->layout.level_offsets_B[0] + cb->buffer_offset;
    uint32_t values[MAX_INLINABLE_UNIFORMS];
    for (unsigned i = 0; i < n; ++i) {
       unsigned offset_B = so->info.inlinable_uniform_dw_offsets[i] * 4;
