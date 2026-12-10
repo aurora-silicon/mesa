@@ -263,6 +263,9 @@ hk_graphics_max_scratch_B(const struct agx_device *dev, mesa_shader_stage stage)
        (dev->params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES))
       return 2u * AGX_NUM_MODELED_REGS;
 
+   if (agx_g18_graphics_scratch(dev))
+      return 2u * AGX_NUM_MODELED_REGS;
+
    return AGX3_G17P_MAX_SPILL_B;
 }
 
@@ -594,7 +597,6 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
 
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
 
    /* G17P has no legacy USC constant-data upload.  Lower compute, vertex and
@@ -11487,6 +11489,69 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                nir_opt_if_avoid_64bit_phis);
 }
 
+
+/* Lower 64-bit float add/min/max on shared and task payload memory to a load
+ * and a 64-bit compare-exchange loop. hk_nir_lower_softfloat64() then lowers
+ * the float operation in the loop with the rest of the shader's 64-bit float
+ * math, and the load and compare-exchange take the same paths as 64-bit
+ * integer atomics (agx_nir_lower_shared_atomic64_ex() for shared memory). */
+static bool
+hk_lower_float64_atomic(nir_builder *b, nir_intrinsic_instr *intr,
+                        UNUSED void *data)
+{
+   const bool shared = intr->intrinsic == nir_intrinsic_shared_atomic;
+   if ((!shared && intr->intrinsic != nir_intrinsic_task_payload_atomic) ||
+       intr->def.bit_size != 64)
+      return false;
+
+   const nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+   if (op != nir_atomic_op_fadd && op != nir_atomic_op_fmin &&
+       op != nir_atomic_op_fmax)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *offset = intr->src[0].ssa;
+   nir_def *value = intr->src[1].ssa;
+   const unsigned base = nir_intrinsic_base(intr);
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+
+   /* A torn task payload read only costs a retry: the compare-exchange checks
+    * the whole 64-bit value. */
+   nir_def *init =
+      shared ? nir_load_shared(b, 1, 64, offset, .base = base, .align_mul = 8,
+                               .access = access | ACCESS_ATOMIC)
+             : nir_load_task_payload(b, 1, 64, offset, .base = base,
+                                     .align_mul = 8);
+
+   nir_loop *loop = nir_push_loop(b);
+   nir_phi_instr *phi = nir_phi_instr_create(b->shader);
+   nir_def_init(&phi->instr, &phi->def, 1, 64);
+   nir_phi_instr_add_src(phi, nir_def_block(init), init);
+
+   nir_def *before = &phi->def;
+   nir_def *after =
+      nir_build_alu2(b, nir_atomic_op_to_alu(op), before, value);
+   nir_alu_instr *alu = nir_def_as_alu(after);
+   alu->fp_math_ctrl =
+      nir_op_valid_fp_math_ctrl(alu->op, nir_fp_no_fast_math);
+
+   nir_def *seen =
+      shared ? nir_shared_atomic_swap(b, 64, offset, before, after,
+                                      .base = base, .access = access,
+                                      .atomic_op = nir_atomic_op_cmpxchg)
+             : nir_task_payload_atomic_swap(b, 64, offset, before, after,
+                                            .base = base, .access = access,
+                                            .atomic_op = nir_atomic_op_cmpxchg);
+   nir_break_if(b, nir_ieq(b, seen, before));
+   nir_phi_instr_add_src(phi, nir_loop_last_block(loop), seen);
+   b->cursor = nir_before_block(nir_loop_first_block(loop));
+   nir_builder_instr_insert(b, &phi->instr);
+   nir_pop_loop(b, loop);
+
+   nir_def_replace(&intr->def, seen);
+   return true;
+}
+
 static void
 hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                 const struct vk_pipeline_robustness_state *rs,
@@ -11569,7 +11634,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             lookup_ycbcr_conversion, &ycbcr_state);
    NIR_PASS(lowered_complex, nir, nir_shader_tex_pass,
             lower_ycbcr_chroma_blend, nir_metadata_none, (void *)&ycbcr_state);
-   if (agx_chip_has_packed_ycbcr(dev->dev.chip)) {
+   if (agx_chip_has_ycbcr_2plane_444(dev->dev.chip)) {
       NIR_PASS(lowered_complex, nir, nir_shader_tex_pass,
                lower_ycbcr_plane_range, nir_metadata_control_flow,
                (void *)&ycbcr_state);
@@ -12033,6 +12098,11 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(lowered_viewport, nir, nir_shader_intrinsics_pass,
                lower_viewport_fs, nir_metadata_control_flow, NULL);
    }
+
+   /* Before softfloat lowering, so the float operation in each loop is
+    * lowered with the rest of the shader's 64-bit float math. */
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_lower_float64_atomic,
+            nir_metadata_none, NULL);
 
    if (hk_nir_lower_softfloat64(dev, nir))
       lowered_complex = true;
@@ -17272,6 +17342,17 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    /* We consume the NIR, regardless of success or failure */
    nir_shader *nir = info->nir;
 
+   /* The common BVH build pipelines are created with
+    * VK_SHADER_CREATE_DRIVER_INTERNAL_BIT_MESA, which makes the runtime set
+    * info.internal on their SPIR-V NIR. Here info.internal means NIR built by
+    * the driver itself (background/EOT programs, meta, AS refit): such shaders
+    * get no scratch and skip several compute paths, which breaks the BVH
+    * builders (the GPU hangs). They are ordinary SPIR-V compute shaders, so
+    * compile them as such. Only the BVH builder passes that flag.
+    */
+   if (info->internal_flags & VK_SHADER_CREATE_DRIVER_INTERNAL_BIT_MESA)
+      nir->info.internal = false;
+
    if (!twin_of && !nir->info.io_lowered &&
        !hk_nir_layout_has_descriptors(nir, info->set_layout_count,
                                       info->set_layouts)) {
@@ -18673,6 +18754,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
    struct hk_2d_stencil_candidate *s2d_ptr = NULL;
    struct hk_compute_opt_candidate co_cand = {0};
    struct hk_compute_opt_candidate *co_ptr = NULL;
+
    if (info && info->nir) {
       if (hk_maybe_build_byte_stencil(dev, info->nir, info, &bs_cand))
          bs_ptr = &bs_cand;
@@ -20229,7 +20311,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 
    if (!any_lr)
       nir_opt_varyings_bulk(shaders, shader_count, true, UINT32_MAX, UINT32_MAX,
-                            nir_opts, NULL);
+                            nir_opts, NULL, NULL);
 
    /* A fragment shader compiled together with its mesh shader reads the
     * per-primitive records with that mesh shader's record layout. */

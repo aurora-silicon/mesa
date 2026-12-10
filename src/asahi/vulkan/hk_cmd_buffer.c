@@ -6791,6 +6791,30 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
    }
 
    if (dev->dev.chip == AGX_CHIP_G18G) {
+      if (desc.scratch_size) {
+         desc.scratch_size = ALIGN_POT(desc.scratch_size, 16u);
+         const struct agx_tilebuffer_layout *tib =
+            &cmd->state.gfx.render.tilebuffer;
+         const bool tps_envelope_ok =
+            agx_g18_graphics_scratch(&dev->dev) &&
+            desc.scratch_size <= (uint32_t)UINT16_MAX * 4u &&
+            tib->nr_samples <= 1u &&
+            cmd->state.gfx.render.cr.layers <= 1u &&
+            tib->tile_size == 32u * 32u &&
+            tib->sample_size_B > 0u &&
+            tib->sample_size_B <= 8u;
+         if (!tps_envelope_ok) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return 0;
+         }
+      }
+      if (cmd->current_cs.gfx) {
+         hk_g18_note_render_stage_resources(
+            &cmd->current_cs.gfx->g18_render_resources, desc.fragment,
+            desc.nr_gprs, desc.scratch_size,
+            DIV_ROUND_UP(desc.compiler_d, 2u));
+      }
+
       struct g18_gfx_cache_key {
          uint64_t shader_va;
          uint32_t shader_binary_size;
@@ -6872,9 +6896,12 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
       }
 
       struct hk_agx3_g17p_graphics_program program;
-      if (!hk_agx3_g17g_basic_graphics_program_generate(dev->dev.chip, &desc,
-                                                        &program) ||
-          program.length > capacity) {
+      const bool generated =
+         desc.scratch_size
+            ? hk_agx3_g18g_graphics_program_generate_tps(&desc, &program)
+            : hk_agx3_g17g_basic_graphics_program_generate(dev->dev.chip, &desc,
+                                                           &program);
+      if (!generated || program.length > capacity) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return 0;
       }
@@ -8371,6 +8398,10 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          return false;
       }
 
+      if (agx_chip_has_cap(dev->dev.chip, AGX_CAP_VDM_USC_INVAL_ELIDE) &&
+          (agx_vdm_barrier_core_word(dev->dev.chip, admits_inval) &
+           AGX_VDM_BARRIER_CORE_USC_INVAL))
+         cs->agx3_vdm_barrier_ptr = (uint32_t *)map;
       memcpy(map, barrier.bytes, barrier.length);
       map += barrier.length;
       break;
