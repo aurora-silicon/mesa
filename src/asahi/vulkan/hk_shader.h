@@ -1522,6 +1522,7 @@ VkResult hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
 struct hk_descriptor_set_layout;
 struct vk_descriptor_set_layout;
 bool hk_shader_reads_texel_buffers(const nir_shader *nir);
+bool hk_shader_writes_images(const nir_shader *nir);
 
 bool hk_sampler_deref_known_no_custom_border(
    const nir_deref_instr *deref,

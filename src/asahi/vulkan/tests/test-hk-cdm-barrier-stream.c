@@ -1918,6 +1918,130 @@ test_agx3_cdm_narrowing_refinements(void)
    }
 }
 
+/* Image atomics reach hk_shader_writes_images() already lowered to global
+ * atomics on a raw texel address, with no image intrinsic left. A dispatch
+ * that writes an optimal image only through atomics must still mark the
+ * stream as writing images, so a same-layout image barrier or a memory
+ * barrier after it flushes before a texture read of that image. */
+static void
+test_agx3_lowered_image_atomic_flushes(void)
+{
+   static const nir_shader_compiler_options nir_opts = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &nir_opts, "img_atomic");
+   nir_bindless_image_atomic(&b, 32, nir_imm_int64(&b, 0),
+                             nir_imm_ivec4(&b, 0, 0, 0, 0), nir_imm_int(&b, 0),
+                             nir_imm_int(&b, 1),
+                             .image_dim = GLSL_SAMPLER_DIM_2D,
+                             .format = PIPE_FORMAT_R32_UINT,
+                             .atomic_op = nir_atomic_op_iadd);
+   assert(hk_shader_writes_images(b.shader));
+
+   /* The lowering agx_nir_lower_texture*() runs, followed by its texel
+    * address lowering, modelled here as a plain 64-bit address. */
+   assert(nir_lower_image_atomics_to_global(b.shader, NULL, NULL));
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_bindless_image_texel_address)
+               continue;
+            b.cursor = nir_before_instr(instr);
+            nir_def_replace(&intr->def, nir_imm_int64(&b, 0x10000));
+         }
+      }
+   }
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               const char *name = nir_intrinsic_infos[
+                  nir_instr_as_intrinsic(instr)->intrinsic].name;
+               assert(!strstr(name, "image"));
+            }
+         }
+      }
+   }
+   assert(hk_shader_writes_images(b.shader));
+
+   struct hk_shader atomic_writer = {0};
+   atomic_writer.info.stage = MESA_SHADER_COMPUTE;
+   atomic_writer.info.writes_images = hk_shader_writes_images(b.shader);
+   ralloc_free(b.shader);
+
+   struct hk_shader ro_tex = {0};
+   ro_tex.info.stage = MESA_SHADER_COMPUTE;
+   ro_tex.info.reads_images = true;
+   ro_tex.b.info.texture_state_count = 1;
+
+   struct hk_image img = {0};
+   img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   const VkImageMemoryBarrier2 same_layout = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = hk_image_to_handle(&img),
+   };
+   const VkMemoryBarrier2 memory = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   const VkDependencyInfo deps[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &same_layout,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &memory,
+      },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(deps); ++i) {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G17P, 16, 0);
+      f.dev.dev.params.num_clusters_total = 2;
+      f.dev.host_alias.dynamic = true;
+      f.dev.host_alias.flush_word = 0x6000157cu;
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      list_inithead(&f.cmd.control_streams);
+
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = false;
+      hk_agx3_prepare_cdm_dispatch_ex(
+         &f.cmd, &f.cs,
+         hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &atomic_writer, NULL),
+         atomic_writer.info.writes_images);
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &deps[i]);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.stats.flushes == 1);
+      assert(!f.cs.pending_ssbo_image_flush);
+
+      assert(!hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &ro_tex, NULL));
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+      assert(f.cs.stats.flushes == 1);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      fixture_fini(&f);
+   }
+}
+
 int
 main(void)
 {
@@ -1937,6 +2061,7 @@ main(void)
    test_defer_flush_g13(AGX_CHIP_G14X);
    test_agx3_war_and_layout_barrier_flushes();
    test_agx3_cdm_narrowing_refinements();
+   test_agx3_lowered_image_atomic_flushes();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

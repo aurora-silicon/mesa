@@ -13434,10 +13434,16 @@ hk_shader_reads_images(const nir_shader *nir)
 
 /* Whether a shader may write or atomically modify image texel data (PBE stores
  * or image atomics/texel-address ops). Read-only texture/image loads and
- * size/sample/descriptor queries return false. */
-static bool
+ * size/sample/descriptor queries return false. Image atomics are lowered to
+ * global atomics on raw texel addresses before the callers run, and that
+ * leaves no image intrinsic behind, so the flag the lowering sets counts as
+ * an image write too. */
+bool
 hk_shader_writes_images(const nir_shader *nir)
 {
+   if (nir->info.use_lowered_image_to_global)
+      return true;
+
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
