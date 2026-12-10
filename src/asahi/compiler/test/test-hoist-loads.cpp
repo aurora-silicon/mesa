@@ -902,3 +902,57 @@ TEST_F(HoistLoads, M5FragmentHoistKeepsHighOccupancyShader)
    EXPECT_EQ(info.stats.scratch, 0u);
    EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads, 1024u);
 }
+
+TEST_F(HoistLoads, RespectsHoistWindowCapAndTracksMaxDist)
+{
+   /* Build a block with 4 independent ALU ops before a device load.
+    * With m5_hoist_window == 2, the load moves across only 2 ops and records
+    * m5_hoist_max_dist == 2; with default window, it moves across all 4. */
+   agx_builder *b1 = agx_test_builder(mem_ctx);
+   b1->shader->m5_hoist_window = 2;
+   agx_index x0 = agx_mov_imm(b1, AGX_SIZE_32, 1);
+   agx_index x1 = agx_mov_imm(b1, AGX_SIZE_32, 2);
+   agx_index x2 = agx_mov_imm(b1, AGX_SIZE_32, 3);
+   agx_index x3 = agx_mov_imm(b1, AGX_SIZE_32, 4);
+   agx_index v1 = load(b1, agx_immediate(0), false);
+   agx_unit_test(b1, v1);
+   agx_unit_test(b1, x0);
+   agx_unit_test(b1, x1);
+   agx_unit_test(b1, x2);
+   agx_unit_test(b1, x3);
+
+   agx_hoist_loads(b1->shader);
+   EXPECT_EQ(b1->shader->m5_hoist_max_dist, 2u);
+
+   unsigned load_pos_capped = 0, idx = 0;
+   agx_foreach_instr_global(b1->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         load_pos_capped = idx;
+      idx++;
+   }
+   EXPECT_EQ(load_pos_capped, 2u);
+
+   agx_builder *b2 = agx_test_builder(mem_ctx);
+   agx_index y0 = agx_mov_imm(b2, AGX_SIZE_32, 1);
+   agx_index y1 = agx_mov_imm(b2, AGX_SIZE_32, 2);
+   agx_index y2 = agx_mov_imm(b2, AGX_SIZE_32, 3);
+   agx_index y3 = agx_mov_imm(b2, AGX_SIZE_32, 4);
+   agx_index v2 = load(b2, agx_immediate(0), false);
+   agx_unit_test(b2, v2);
+   agx_unit_test(b2, y0);
+   agx_unit_test(b2, y1);
+   agx_unit_test(b2, y2);
+   agx_unit_test(b2, y3);
+
+   agx_hoist_loads(b2->shader);
+   EXPECT_EQ(b2->shader->m5_hoist_max_dist, 4u);
+
+   unsigned load_pos_full = 0;
+   idx = 0;
+   agx_foreach_instr_global(b2->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         load_pos_full = idx;
+      idx++;
+   }
+   EXPECT_EQ(load_pos_full, 0u);
+}

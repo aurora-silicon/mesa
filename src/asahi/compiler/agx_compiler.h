@@ -781,8 +781,11 @@ typedef struct {
       AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
    } sample_sched_mode;
 
-   /* Run agx_hoist_loads on this M5 vertex or fragment program. */
-   bool m5_hoist_loads;
+   /* Run agx_hoist_loads on this M5 vertex, fragment, or compute program with
+    * this instruction-window cap (0 disables M5 load hoisting). */
+   unsigned m5_hoist_window;
+   /* Maximum hoist distance applied by agx_hoist_loads(), for retry gating. */
+   unsigned m5_hoist_max_dist;
 
    /* A remat-only spill pass left a value in memory. The remat-only spiller
     * keeps every value it cannot rematerialize in a register, so this is a
@@ -1461,6 +1464,7 @@ void agx_opt_promote_constants(agx_context *ctx);
 void agx_opt_promote_m5_float_constants(agx_context *ctx);
 void agx_dce(agx_context *ctx, bool partial);
 void agx_pressure_schedule(agx_context *ctx);
+#define AGX_HOIST_WINDOW 64
 bool agx_hoist_loads(agx_context *ctx);
 bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
                                  int64_t *end_out, unsigned *total_shift_out);
