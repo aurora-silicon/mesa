@@ -297,7 +297,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_border_color_swizzle = true,
       .EXT_buffer_device_address = true,
       .EXT_calibrated_timestamps = true,
-      .EXT_conditional_rendering = native_agx3 || dev->chip == AGX_CHIP_G18G,
+      .EXT_conditional_rendering = agx_chip_has_conditional_rendering(dev->chip),
       .EXT_color_write_enable = true,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
@@ -307,11 +307,10 @@ hk_get_device_extensions(const struct agx_device *dev,
        * AGX2, native AGX3, M5 (G17G/G17S/G17C/G17D), and AGX3D (G18G). */
       .EXT_depth_clip_control = agx_chip_has_depth_clip_control(dev->chip),
       .EXT_depth_clip_enable = true,
-      /* Descriptor buffers use AGX_CAP_DESCRIPTOR_BUFFER (agx_chip_caps.h):
-       * AGX2, native AGX3, and M5 are qualified; G18G still uses AGX2-biased
-       * sampler indices and record-time compute image lowering. */
-      .EXT_descriptor_buffer =
-         agx_chip_has_cap(dev->chip, AGX_CAP_DESCRIPTOR_BUFFER),
+      /* Descriptor buffers use AGX_CAP_DESCRIPTOR_BUFFER (agx_chip_caps.h);
+       * G18G additionally requires DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH for
+       * spilling graphics shaders (agx_has_descriptor_buffer). */
+      .EXT_descriptor_buffer = agx_has_descriptor_buffer(dev),
       .EXT_descriptor_indexing = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control = false,
@@ -403,11 +402,11 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_vertex_input_dynamic_state = true,
       /* Multi-plane 2-plane 4:4:4 formats (8/10/12/16-bit) and 2D array YCbCr
        * views reuse the existing multi-plane descriptor, is_array lowering,
-       * and 10/12-bit plane UNORM range restoration paths gated by
-       * agx_chip_has_packed_ycbcr() (native AGX3, M5, and G18G); AGX2 stays
-       * off until qualified on its hardware. */
-      .EXT_ycbcr_2plane_444_formats = agx_chip_has_packed_ycbcr(dev->chip),
-      .EXT_ycbcr_image_arrays = agx_chip_has_packed_ycbcr(dev->chip),
+       * and 10/12-bit plane UNORM range restoration paths (native AGX3, M5,
+       * G18G, and hardware-verified G13G); other AGX2 parts stay off until
+       * qualified on their hardware. */
+      .EXT_ycbcr_2plane_444_formats = agx_chip_has_ycbcr_2plane_444(dev->chip),
+      .EXT_ycbcr_image_arrays = agx_chip_has_ycbcr_image_arrays(dev->chip),
       .EXT_zero_initialize_device_memory = true,
       .GOOGLE_decorate_string = true,
 #ifdef HK_USE_WSI_PLATFORM
@@ -524,9 +523,9 @@ hk_get_device_features(
       .storagePushConstant16 = true,
       /* Interpolation uses 32-bit UVS slots; hk_nir_widen_16bit_varyings()
        * and hk_widen_integer_io() perform matching type-correct widening on
-       * outputs and narrowing on inputs across AGX2, native AGX3, and M5. */
-      .storageInputOutput16 =
-         !agx_chip_hal300_path(dev->chip) || agx_chip_g17_m5(dev->chip),
+       * outputs and narrowing on inputs across AGX2, native AGX3, M5, and
+       * G18G. */
+      .storageInputOutput16 = agx_chip_has_storage_input_output_16(dev->chip),
       .multiview = true,
       /* ViewIndex is lowered into the layer output of the last
        * pre-rasterization stage and the draw is duplicated per view, so
@@ -1008,15 +1007,15 @@ hk_get_device_features(
          agx_chip_has_shared_float64_atomics(dev->chip),
       .shaderImageFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderImageFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
-      /* Sparse R32_SFLOAT image atomics are qualified on AGX3/M5
-       * (libagx_image_texel_address_gen9()); AGX2 (libagx_image_texel_address())
-       * stays gated off until verified on M1/M2 hardware. */
+      /* Sparse R32_SFLOAT image atomics are qualified on native AGX3, M5,
+       * G13G (M1), and G18G (M6); other AGX2 parts stay off until verified on
+       * hardware. */
       .sparseImageFloat32Atomics =
          supported_extensions->EXT_shader_atomic_float && sparse &&
-         agx_chip_native_or_m5(dev->chip),
+         agx_chip_has_sparse_image_float32_atomics(dev->chip),
       .sparseImageFloat32AtomicAdd =
          supported_extensions->EXT_shader_atomic_float && sparse &&
-         agx_chip_native_or_m5(dev->chip),
+         agx_chip_has_sparse_image_float32_atomics(dev->chip),
 
       /* VK_EXT_shader_atomic_float2 */
       .shaderBufferFloat16Atomics =
@@ -1046,7 +1045,7 @@ hk_get_device_features(
       .shaderImageFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .sparseImageFloat32AtomicMinMax =
          supported_extensions->EXT_shader_atomic_float2 && sparse &&
-         agx_chip_native_or_m5(dev->chip),
+         agx_chip_has_sparse_image_float32_atomics(dev->chip),
 
       /* VK_EXT_shader_image_atomic_int64 */
       .shaderImageInt64Atomics = false,
@@ -1223,8 +1222,8 @@ hk_supported_shader_stages(const struct vk_features *features)
 }
 
 /* VK_EXT_image_view_min_lod is emulated, at the cost of every texture
- * operation of a shader that has the emulation. Native AGX3 and M5 keep it
- * out of every shader until the process creates a view that needs it
+ * operation of a shader that has the emulation. Native AGX3, M5, and G18G
+ * keep it out of every shader until the process creates a view that needs it
  * (hk_lazy_min_lod_enabled()), so they always offer the extension. AGX2
  * compiles it in up front where sampled descriptors can change after
  * recording, so there it stays behind the hk_image_view_min_lod option. */
@@ -1233,7 +1232,7 @@ hk_image_view_min_lod_supported(const struct hk_instance *instance,
                                 enum agx_chip chip)
 {
    return instance->drirc.misc.image_view_min_lod ||
-          agx_chip_native_or_m5(chip);
+          agx_chip_agx3_path(chip);
 }
 
 static uint64_t
@@ -1286,12 +1285,11 @@ hk_get_device_properties(const struct agx_device *dev,
 
    /* Integer colour attachments and sampled multisample images use the same
     * native tile store/reload and texel-fetch paths as other colour formats.
-    * Multisampled storage images use the Gen9 sideband path on native AGX3
-    * (G15/G16/G17P); AGX2 and M5 keep their existing counts and G18G stays
-    * restricted to single-sample until qualified.
+    * Multisampled storage images use the Gen9/Gen10 sideband path on native
+    * AGX3 (G15/G16/G17P), G17G (M5), and G18G (M6), and AGX2 keeps its
+    * existing counts.
     */
-   const VkSampleCountFlagBits storage_sample_counts =
-      dev->chip == AGX_CHIP_G18G ? VK_SAMPLE_COUNT_1_BIT : sample_counts;
+   const VkSampleCountFlagBits storage_sample_counts = sample_counts;
 
    uint64_t os_page_size = 16384;
    os_get_page_size(&os_page_size);
@@ -1651,10 +1649,11 @@ hk_get_device_properties(const struct agx_device *dev,
        * which only gives the right root for normal inputs. Flushing a
        * subnormal input to zero is allowed without denorm preserve. */
       .shaderDenormPreserveFloat64 = false,
-      /* agx_nir_lower_fp16_ftz() flushes fp16 denormals in software. Keep AGX2
-       * and unverified targets off until qualified on their hardware. */
+      /* agx_nir_lower_fp16_ftz() flushes fp16 denormals in software. Keep
+       * unverified AGX2 targets off until qualified on their hardware. */
       .shaderDenormFlushToZeroFloat16 =
-         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G,
+         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G ||
+         dev->chip == AGX_CHIP_G13G,
       .shaderDenormFlushToZeroFloat32 = true,
       .shaderDenormFlushToZeroFloat64 = false,
       .shaderRoundingModeRTEFloat16 = true,
@@ -1668,13 +1667,15 @@ hk_get_device_properties(const struct agx_device *dev,
        * even. */
       .shaderRoundingModeRTEFloat64 = true,
       /* agx_nir_lower_fp16_rtz() lowers fp16 RTZ rounding in software. Keep
-       * AGX2 off until qualified on its hardware. */
+       * unverified AGX2 targets off until qualified on their hardware. */
       .shaderRoundingModeRTZFloat16 =
-         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G,
+         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G ||
+         dev->chip == AGX_CHIP_G13G,
       /* agx_nir_lower_fp32_rtz() lowers fp32 RTZ rounding in software. Keep
-       * AGX2 off until qualified on its hardware. */
+       * unverified AGX2 targets off until qualified on their hardware. */
       .shaderRoundingModeRTZFloat32 =
-         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G,
+         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G ||
+         dev->chip == AGX_CHIP_G13G,
       .shaderRoundingModeRTZFloat64 = false,
       .maxUpdateAfterBindDescriptorsInAllPools = UINT32_MAX,
       .shaderUniformBufferArrayNonUniformIndexingNative = true,
@@ -1920,10 +1921,10 @@ hk_get_device_properties(const struct agx_device *dev,
       .sampleLocationCoordinateRange[0] = 0.0f,
       .sampleLocationCoordinateRange[1] = 0.9375f,
       .sampleLocationSubPixelBits = 4,
-      /* Qualified on AGX3B and AGX3C (M5); AGX2 uses agx2_resolve_mask and
-       * stays off until qualified on AGX2 hardware; G18G has no
-       * EXT_sample_locations. */
-      .variableSampleLocations = agx_chip_native_or_m5(dev->chip),
+      /* Qualified on native AGX3, M5, and G13G (AGX2); other AGX2 parts stay
+       * off until qualified on hardware; G18G has no EXT_sample_locations. */
+      .variableSampleLocations =
+         agx_chip_has_variable_sample_locations(dev->chip),
 
       /* VK_EXT_shader_object */
       .shaderBinaryVersion = hk_shader_binary_version(dev->chip),

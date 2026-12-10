@@ -8602,6 +8602,86 @@ TEST_F(AGX3PackBinary, PackedSharedByteVectorsUsePhysicalHalves)
    }
 }
 
+/* G16G (mesa#2338): a threadgroup store issued while a spill store was still
+ * in flight left wrong data under forced spilling. On AGX3B the threadgroup
+ * store waits for the spill store's slot; AGX3C keeps them overlapped. */
+TEST_F(AGX3PackBinary, LocalStoreWaitsForSpillStoreInFlight)
+{
+   for (int e = 0; e < 2; ++e) {
+      const enum agx_isa_encoding enc =
+         e ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      agx_builder *b = builder(enc);
+      agx_stack_store(b, agx_register(10, AGX_SIZE_32), agx_immediate(0),
+                      AGX_FORMAT_I32, 1);
+      agx_local_store(b, agx_register(0, AGX_SIZE_32),
+                      agx_uniform(8, AGX_SIZE_16), agx_immediate(4),
+                      AGX_FORMAT_I32, 0xf);
+      agx_stop(b);
+
+      uint8_t bytes[AGX3_STATIC_SPILL_MAX_LENGTH], length = 0;
+      std::vector<uint8_t> want;
+      const struct agx3_static_spill_store_desc spill = {
+         .tps_half = 0, .src = 10, .width = AGX3_MEM_W32, .slot = 1,
+      };
+      ASSERT_TRUE(agx3_static_spill_encode_store(enc, &spill, bytes, &length));
+      append(want, bytes, length);
+
+      struct agx3_local_desc st = {};
+      st.data = 0;
+      st.width = AGX3_MEM_W32;
+      st.mask = 0xf;
+      st.shift = 2;
+      st.base_kind = AGX3_LOCAL_BASE_UNIFORM;
+      st.base = 8;
+      st.index = 4;
+      st.wait_mask = enc == AGX_ISA_ENCODING_AGX3B ? 1 : 0;
+      uint8_t sb[AGX3_LOCAL_TPS_MAX_LENGTH];
+      uint8_t sl = 0;
+      ASSERT_TRUE(agx3_local_encode_store(enc, &st, sb, &sl));
+      append(want, sb, sl);
+
+      struct agx3_encoded_end end;
+      ASSERT_TRUE(agx3_pack_end(enc, &end));
+      append(want, end.bytes, end.length);
+      EXPECT_EQ(pack(b), want) << "enc=" << enc;
+   }
+}
+
+/* A device load still in flight does not hold back a threadgroup store it
+ * does not feed (mesa#2338's wait covers stack accesses only), so a kernel
+ * that prefetches from device memory while it fills threadgroup memory keeps
+ * the overlap. */
+TEST_F(AGX3PackBinary, LocalStoreDoesNotWaitForUnrelatedDeviceLoad)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   agx_device_load_to(b, agx_register(20, AGX_SIZE_32),
+                      agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                      AGX_FORMAT_I32, 1, 0, false);
+   agx_local_store(b, agx_register(0, AGX_SIZE_32),
+                   agx_uniform(8, AGX_SIZE_16), agx_immediate(4),
+                   AGX_FORMAT_I32, 0xf);
+   agx_stop(b);
+   const std::vector<uint8_t> got = pack(b);
+
+   struct agx3_local_desc st = {};
+   st.data = 0;
+   st.width = AGX3_MEM_W32;
+   st.mask = 0xf;
+   st.shift = 2;
+   st.base_kind = AGX3_LOCAL_BASE_UNIFORM;
+   st.base = 8;
+   st.index = 4;
+   uint8_t sb[AGX3_LOCAL_TPS_MAX_LENGTH];
+   uint8_t sl = 0;
+   ASSERT_TRUE(agx3_local_encode_store(AGX_ISA_ENCODING_AGX3B, &st, sb, &sl));
+   struct agx3_encoded_end end;
+   ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3B, &end));
+   std::vector<uint8_t> tail(sb, sb + sl);
+   tail.insert(tail.end(), end.bytes, end.bytes + end.length);
+   ASSERT_GE(got.size(), tail.size());
+   EXPECT_TRUE(std::equal(tail.begin(), tail.end(), got.end() - tail.size()));
+}
+
 TEST_F(AGX3PackBinary, LocalVectorUsesScalarElementIndex)
 {
    for (int e = 0; e < 2; ++e) {
@@ -9146,6 +9226,86 @@ TEST_F(AGX3PackBinary, ForwardIfKeepsLoadsInFlightIntoTheArm)
          EXPECT_EQ(agx3_native_stats.cf_drains, 0u);
       }
    }
+}
+
+enum arm_result { ARM_DEVICE_LOAD, ARM_STACK_RELOAD, ARM_RETURNED_ATOMIC };
+
+/* Build: if (r0 < r2) { r4 = <device load, stack reload or returned device
+ * atomic> } pop; store r4, with the arm's exec-none skip jumping to the pop
+ * block. */
+static agx_block *
+build_arm_load_then_pop(agx_builder *b, enum arm_result kind)
+{
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *arm = agx_test_block(b->shader);
+   agx_block *pop = agx_test_block(b->shader);
+   agx_index loaded = agx_register(4, AGX_SIZE_32);
+   agx_begin_cf(b);
+   agx_if_icmp(b, agx_register(0, AGX_SIZE_32), agx_register(2, AGX_SIZE_32),
+               1, AGX_ICOND_ULT, false, pop);
+   agx_jmp_exec_none(b, pop);
+   agx_block_add_successor(entry, arm);
+   agx_block_add_successor(entry, pop);
+
+   agx_builder ab = agx_init_builder(b->shader, agx_after_block(arm));
+   if (kind == ARM_STACK_RELOAD)
+      agx_stack_load_to(&ab, loaded, agx_immediate(32), AGX_FORMAT_I32, 1);
+   else if (kind == ARM_RETURNED_ATOMIC) {
+      /* An arm runs under a partial mask: the masked, in-place form. */
+      arm->divergent = true;
+      agx_atomic_to(&ab, loaded, loaded,
+                    agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                    AGX_ATOMIC_OPC_ADD);
+   } else
+      agx_device_load_to(&ab, loaded, agx_uniform(0, AGX_SIZE_64),
+                         agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+   agx_block_add_successor(arm, pop);
+
+   agx_builder pb = agx_init_builder(b->shader, agx_after_block(pop));
+   agx_pop_exec(&pb, 1);
+   agx_device_store(&pb, loaded, agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                    AGX_FORMAT_I32, 1, 0, false);
+   agx_stop(&pb);
+   return pop;
+}
+
+/* A stack reload still in flight at the pop that ends its arm retires before
+ * the pop, which then no longer starts the pop block; a device load stays in
+ * flight across the joined pop (mesa#2029). */
+TEST_F(AGX3PackBinary, StackReloadRetiresBeforeThePopThatEndsItsArm)
+{
+   for (int e = 0; e < 2; ++e) {
+      const enum agx_isa_encoding enc =
+         e ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      for (bool stack : {false, true}) {
+         agx_builder *b = builder(enc);
+         agx_block *pop = build_arm_load_then_pop(
+            b, stack ? ARM_STACK_RELOAD : ARM_DEVICE_LOAD);
+         std::vector<uint8_t> bin = pack(b);
+         ASSERT_FALSE(bin.empty());
+         uint8_t cndend[AGX3_CF_MAX_LENGTH], len = 0;
+         ASSERT_TRUE(agx3_cf_cndend(enc, 1, cndend, &len));
+         ASSERT_LE((size_t)pop->offset + len, bin.size());
+         EXPECT_EQ(memcmp(bin.data() + pop->offset, cndend, len) == 0, !stack)
+            << "enc=" << enc << " stack=" << stack;
+      }
+   }
+}
+
+/* A returned G17P device atomic reads its old value back with the same TPS
+ * reload, so it too retires before the pop that ends its arm. */
+TEST_F(AGX3PackBinary, ReturnedAtomicRetiresBeforeThePopThatEndsItsArm)
+{
+   const enum agx_isa_encoding enc = AGX_ISA_ENCODING_AGX3B;
+   agx_builder *b = builder(enc);
+   agx_block *pop = build_arm_load_then_pop(b, ARM_RETURNED_ATOMIC);
+   std::vector<uint8_t> bin = pack(b);
+   ASSERT_FALSE(bin.empty());
+   uint8_t cndend[AGX3_CF_MAX_LENGTH], len = 0;
+   ASSERT_TRUE(agx3_cf_cndend(enc, 1, cndend, &len));
+   ASSERT_LE((size_t)pop->offset + len, bin.size());
+   EXPECT_NE(memcmp(bin.data() + pop->offset, cndend, len), 0);
 }
 
 /* The skip jump lands at the pop block's start, which is now its cndend: the
@@ -23112,5 +23272,124 @@ TEST_F(AGX3PackBinary, AGX3BCompactMaskedTextureDestinations)
       I->mask = 0x3; /* 2 bits */
       agx_stop(b);
       EXPECT_TRUE(pack(b, false).empty());
+   }
+}
+
+TEST_F(AGX3PackBinary, G18GMultisampleRetiresStagingSlotBeforeSmp)
+{
+   /* G18G staged 2D_MS and 2D_MS_ARRAY fetches publish X/Y and sample/layer on
+    * staging_slot and must emit an explicit slot-retire noop immediately before
+    * SMP so SMP cannot read unwritten staging halves. */
+   for (enum agx_dim dim : {AGX_DIM_2D_MS_ARRAY, AGX_DIM_2D_MS}) {
+      for (bool prior_r0_load : {false, true}) {
+         SCOPED_TRACE(dim);
+         SCOPED_TRACE(prior_r0_load);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         key.dev.chip = AGX_CHIP_G18G;
+         key.dev.emit_agx3d = true;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->max_reg = 63;
+
+         if (prior_r0_load) {
+            agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                               agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                               AGX_FORMAT_I32, 1, 0, false);
+         }
+
+         agx_index dest = agx_register(16, AGX_SIZE_32);
+         dest.channels_m1 = 3;
+         agx_index coord = agx_register(0, AGX_SIZE_32);
+         coord.channels_m1 = 2;
+         agx_instr *I = agx_image_load_to(
+            b, dest, coord, agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_immediate(0), agx_null(), dim,
+            AGX_LOD_MODE_AUTO_LOD, 15, false, false, false);
+         I->format = AGX_FORMAT_I32;
+         agx_stop(b);
+
+         const std::vector<uint8_t> code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+         /* When a prior load was in flight, it used slot 1 and was retired by
+          * g18_fixed_fetch_record before staging; the fetch then uses slot 2
+          * (or slot 1 when no prior load ran). Build the exact SMP bytes and
+          * verify the matching slot-retire noop immediately precedes SMP. */
+         const uint8_t slot = prior_r0_load ? 2 : 1;
+         struct agx3_tex_fetch_desc d = {};
+         d.dest = 16;
+         d.coord = AGX3_TEX_G18G_ARRAY_X;
+         d.width = AGX3_TEX_W32;
+         d.mask = 15;
+         d.texture = 0;
+         d.slot = slot;
+         d.wait_mask = (uint16_t)(1u << (slot - 1));
+         d.coord_kill = true;
+         d.final = true;
+         d.array = dim == AGX_DIM_2D_MS_ARRAY;
+         d.multisample = true;
+         d.staged_sample = true;
+         d.g18g_ms = true;
+         d.texture_kind = AGX3_TEX_OPERAND_IMMEDIATE;
+         d.sampler_value = 0;
+         uint8_t smp[AGX3_TEX_MAX_LENGTH], smp_len = 0;
+         ASSERT_TRUE(
+            agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &d, smp, &smp_len));
+
+         uint8_t retire[AGX3_ALU_MAX_LENGTH], retire_len = 0;
+         ASSERT_TRUE(agx3_alu_band_identity_live_gpu1(
+            0, (uint16_t)(1u << (slot - 1)), retire, &retire_len));
+
+         std::vector<uint8_t> expected;
+         expected.insert(expected.end(), retire, retire + retire_len);
+         expected.insert(expected.end(), smp, smp + smp_len);
+         EXPECT_NE(std::search(code.begin(), code.end(),
+                               expected.begin(), expected.end()),
+                   code.end());
+      }
+   }
+}
+
+/* On AGX3C (G17/G18), COPY staging instructions require complementary cache
+ * and discard hints (cache != discard). When a G18G vertex/fragment gradient
+ * sample reuses a gradient vector (cache=false, discard=false), agx3_emit_tex_sample
+ * must derive cache = !discard rather than passing both false and refusing. */
+TEST_F(AGX3PackBinary, G18GGradientSampleWithReusedOperandsEncodesCacheHint)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   b->shader->stage = MESA_SHADER_VERTEX;
+   key.dev.emit_agx3d = true;
+   key.no_stop = true;
+
+   agx_index dst = agx_register(32, AGX_SIZE_32);
+   dst.channels_m1 = 3;
+   agx_index coord = agx_register(32, AGX_SIZE_32);
+   coord.channels_m1 = 1;
+   coord.discard = false;
+   coord.cache = false;
+   agx_index grad = agx_register(48, AGX_SIZE_32);
+   grad.channels_m1 = 3;
+   grad.discard = false;
+   grad.cache = false;
+   agx_index tex = agx_register(0, AGX_SIZE_64);
+   tex.cache = true;
+   agx_index smp = agx_register(16, AGX_SIZE_64);
+   smp.cache = true;
+
+   agx_instr *I = agx_texture_sample_to(
+      b, dst, coord, grad, agx_immediate(0), tex, smp, agx_null(), AGX_DIM_2D,
+      AGX_LOD_MODE_LOD_GRAD, 15, false, false, false, AGX_GATHER_NONE, false);
+   I->mask = 15;
+   agx_stop(b);
+
+   const std::vector<uint8_t> code = pack(b);
+   ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+   for (unsigned i = 0; i < 4; ++i) {
+      uint8_t copy[AGX3_STAGE_MAX_LENGTH], len = 0;
+      ASSERT_TRUE(agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3C, 4 + 2 * i,
+                                            48 + 2 * i, 1, 0, true, false, copy,
+                                            &len));
+      EXPECT_NE(std::search(code.begin(), code.end(), copy, copy + len),
+                code.end());
    }
 }

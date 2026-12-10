@@ -8,6 +8,7 @@
  */
 #include "hk_early_reject.h"
 #include "hk_shader.h"
+#include "hk_vertex_scratch.h"
 #include "hk_nir_loop_bound.h"
 #include "hk_compute_pair.h"
 #include "hk_identity_copy4.h"
@@ -261,6 +262,9 @@ hk_graphics_max_scratch_B(const struct agx_device *dev, mesa_shader_stage stage)
     */
    if (stage == MESA_SHADER_VERTEX && agx_chip_g17_m5(dev->chip) &&
        (dev->params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES))
+      return 2u * AGX_NUM_MODELED_REGS;
+
+   if (agx_g18_graphics_scratch(dev))
       return 2u * AGX_NUM_MODELED_REGS;
 
    return AGX3_G17P_MAX_SPILL_B;
@@ -1228,7 +1232,7 @@ hk_mesh_clip_m1_1(bool enabled, const struct vk_graphics_pipeline_state *state)
 static inline bool
 hk_lazy_border_min_lod_supported(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip) ||
+   return agx_chip_agx3_path(chip) ||
           agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2;
 }
 
@@ -11421,6 +11425,8 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
    if (lower_min_lod) {
       NIR_PASS(lowered_complex, nir, hk_nir_lower_image_view_min_lod_post_desc,
                agx_chip_descriptor_generation(dev->dev.chip));
+      if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D)
+         NIR_PASS(lowered_complex, nir, agx_nir_lower_agx3d_min_lod);
    }
 
    const bool hw_txf_bounds =
@@ -11473,7 +11479,8 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(lowered_tex, nir, agx_nir_lower_texture_for_generation,
                agx_chip_descriptor_generation(dev->dev.chip));
    }
-   if (agx_chip_native_agx3(dev->dev.chip) || dev->dev.chip == AGX_CHIP_G17G) {
+   if (agx_chip_agx3_path(dev->dev.chip) &&
+       agx_chip_has_storage_image_multisample(dev->dev.chip)) {
       unsigned ms_gen = agx_chip_descriptor_generation(dev->dev.chip);
       if (ms_gen == 10)
          ms_gen |= AGX_NIR_TEXTURE_IMAGE_SIDEBAND;
@@ -11665,7 +11672,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             lookup_ycbcr_conversion, &ycbcr_state);
    NIR_PASS(lowered_complex, nir, nir_shader_tex_pass,
             lower_ycbcr_chroma_blend, nir_metadata_none, (void *)&ycbcr_state);
-   if (agx_chip_has_packed_ycbcr(dev->dev.chip)) {
+   if (agx_chip_has_ycbcr_2plane_444(dev->dev.chip)) {
       NIR_PASS(lowered_complex, nir, nir_shader_tex_pass,
                lower_ycbcr_plane_range, nir_metadata_control_flow,
                (void *)&ycbcr_state);
@@ -11681,7 +11688,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     *   all 32 lanes of every subgroup are guaranteed active, and falls back to
     *   software subgroup shuffles + FMA otherwise (e.g. non-32-multiple or
     *   variable workgroup sizes).
-    * - AGX3B and M5 (AGX3C) use agx_nir_lower_cmat.
+    * - AGX3B, M5 (AGX3C), and G18G (AGX3D) use agx_nir_lower_cmat.
     */
    const enum agx_isa_encoding cmat_enc = agx_chip_isa_encoding(dev->dev.chip);
    const bool robust_cmat_ssbo = hk_cmat_robust_ssbo(
@@ -11701,8 +11708,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                   robust_cmat_ssbo);
       else
          NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat_sw, robust_cmat_ssbo);
-   } else if (agx_chip_g17_m5(dev->dev.chip) ||
-              cmat_enc == AGX_ISA_ENCODING_AGX3B) {
+   } else if (agx_chip_cooperative_matrix_supported(dev->dev.chip)) {
       NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat,
                cmat_enc == AGX_ISA_ENCODING_AGX3B ||
                cmat_enc == AGX_ISA_ENCODING_AGX3C, false, robust_cmat_ssbo);
@@ -11823,6 +11829,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
        hk_image_view_min_lod_supported(instance, dev->dev.chip) &&
        (features & HK_FEAT_IMAGE_VIEW_MIN_LOD)) {
       NIR_PASS(lowered_complex, nir, hk_nir_lower_image_view_min_lod);
+      if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D)
+         NIR_PASS(lowered_complex, nir, agx_nir_lower_agx3d_min_lod);
    }
 
    const bool lower_custom_border =
@@ -14716,7 +14724,10 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                                  !shader->info.agx3_storage_image.write_only,
       .dev = agx_gather_device_key(&dev->dev),
       .no_stop = nir->info.stage == MESA_SHADER_FRAGMENT,
-      .has_scratch = !nir->info.internal,
+      .has_scratch = !nir->info.internal &&
+                     !hk_vertex_program_lacks_scratch(
+                        nir->info.stage, sw_stage,
+                        hk_queue_lacks_vertex_scratch(&dev->dev)),
       .max_scratch_B = max_scratch_B,
       .optional_spills =
          !nir->info.internal && sw_stage == MESA_SHADER_COMPUTE &&
@@ -20237,8 +20248,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                   hk_fs_mesh_builtin_per_primitive, nir_metadata_control_flow,
                   NULL);
 
-      if (!agx_chip_hal300_path(dev->dev.chip) ||
-          agx_chip_g17_m5(dev->dev.chip)) {
+      if (agx_chip_has_storage_input_output_16(dev->dev.chip)) {
          enum hk_nir_widen_16bit_varyings_mode mode = 0;
 
          if (nir->info.stage == MESA_SHADER_FRAGMENT) {
@@ -20273,8 +20283,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          nir_io_add_intrinsic_xfb_info(nir);
       }
 
-      if (!agx_chip_hal300_path(dev->dev.chip) ||
-          agx_chip_g17_m5(dev->dev.chip))
+      if (agx_chip_has_storage_input_output_16(dev->dev.chip))
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_widen_integer_io,
                   nir_metadata_control_flow, NULL);
 

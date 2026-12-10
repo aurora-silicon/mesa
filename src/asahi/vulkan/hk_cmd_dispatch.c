@@ -36,6 +36,7 @@
 #include "asahi/compiler/agx3_compute_program.h"
 #include "asahi/compiler/agx3_graphics_program.h"
 #include "asahi/compiler/agx3_transcode.h"
+#include "hk_native_sampler.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "libagx_dgc.h"
@@ -3583,6 +3584,52 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->stats.cmds++;
 }
 
+bool
+hk_g18g_descriptor_set_slice(enum agx_chip chip,
+                             const struct hk_descriptor_state *descriptors,
+                             unsigned set_idx, uint32_t offset_B,
+                             uint32_t size_B, const uint8_t **out_ptr,
+                             bool *out_native_sampler_indices)
+{
+   if (set_idx >= HK_MAX_SETS ||
+       (descriptors->buffer_active & BITFIELD_BIT(set_idx)))
+      return false;
+
+   const uint8_t *base = NULL;
+   uint32_t total_size = 0;
+   bool native_sampler_indices = false;
+
+   if ((descriptors->push_active & BITFIELD_BIT(set_idx)) &&
+       descriptors->push[set_idx]) {
+      const struct hk_push_descriptor_set *push = descriptors->push[set_idx];
+      if (push->layout_flags &
+          VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)
+         return false;
+      base = push->data;
+      total_size = MIN2(push->size, (uint32_t)sizeof(push->data));
+      native_sampler_indices = agx_chip_agx3_path(chip);
+   } else if (descriptors->sets[set_idx]) {
+      const struct hk_descriptor_set *set = descriptors->sets[set_idx];
+      if (!set->mapped_ptr || !set->layout ||
+          (set->layout->vk.flags &
+           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
+         return false;
+      base = set->mapped_ptr;
+      total_size = set->size;
+      native_sampler_indices = set->layout->native_sampler_indices;
+   } else {
+      return false;
+   }
+
+   if (offset_B > total_size || total_size - offset_B < size_B)
+      return false;
+
+   *out_ptr = base + offset_B;
+   if (out_native_sampler_indices)
+      *out_native_sampler_indices = native_sampler_indices;
+   return true;
+}
+
 void
 hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         struct hk_shader *s, struct agx_grid grid,
@@ -3675,12 +3722,21 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (g18 && s->info.agx3_storage_image_valid &&
        s->info.agx3_g18_tables_valid) {
       /* Textures + storage images: build the texture-state and sampler
-       * tables from the bound sets (agx_nir_lower_g18g_combined_tables). */
+       * tables from the bound sets (agx_nir_lower_g18g_combined_tables).
+       * Entry 0 of the sampler table is the Gen5 texel-fetch sampler
+       * (clamp-to-border transparent black) so out-of-bounds image_load and
+       * texture_load return (0, 0, 0, 1) instead of clamping to edge. */
       const struct agx_g18g_table_binding *t = &s->info.agx3_g18_tables;
       uint8_t tex[AGX_G18G_TABLE_MAX_TEXTURES][32];
       uint8_t smp[AGX_G18G_TABLE_MAX_SAMPLERS][32];
+      struct hk_native_sampler_descriptor txf;
+      if (!hk_pack_native_txf_sampler(dev->dev.chip, &txf)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      STATIC_ASSERT(sizeof(txf) == sizeof(smp[0]));
       memset(smp, 0, sizeof(smp));
-      memcpy(smp[0], hk_g18g_write_state1, sizeof(hk_g18g_write_state1));
+      memcpy(smp[0], &txf, sizeof(txf));
       bool ok =
          t->texture_count && t->texture_count <= AGX_G18G_TABLE_MAX_TEXTURES &&
          t->sampler_count < AGX_G18G_TABLE_MAX_SAMPLERS &&
@@ -3688,39 +3744,35 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           (dev->samplers.table.map && dev->samplers.table.desc_size == 32));
       for (unsigned i = 0; ok && i < t->texture_count; ++i) {
          const struct agx_g18g_table_entry *e = &t->textures[i];
-         const struct hk_descriptor_set *set =
-            e->set < HK_MAX_SETS ? descriptors->sets[e->set] : NULL;
+         const uint8_t *src;
          /* The tables snapshot set memory when the dispatch is recorded:
-          * refuse sets that may legally change after binding. */
-         if (!set || !set->mapped_ptr || e->offset_B > set->size ||
-             set->size - e->offset_B < 32 ||
-             (set->layout->vk.flags &
-              VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
+          * accept bound sets (non-UAB) and inline push descriptor sets,
+          * refusing sets that may legally change after binding. */
+         if (!hk_g18g_descriptor_set_slice(dev->dev.chip, descriptors, e->set,
+                                           e->offset_B, 32, &src, NULL))
             ok = false;
          else
-            memcpy(tex[i], (const uint8_t *)set->mapped_ptr + e->offset_B, 32);
+            memcpy(tex[i], src, 32);
       }
       for (unsigned i = 0; ok && i < t->sampler_count; ++i) {
          const struct agx_g18g_table_entry *e = &t->samplers[i];
-         const struct hk_descriptor_set *set =
-            e->set < HK_MAX_SETS ? descriptors->sets[e->set] : NULL;
+         const uint8_t *src;
+         bool native_sampler_indices;
          uint16_t published;
-         if (!set || !set->mapped_ptr || e->offset_B > set->size ||
-             set->size - e->offset_B < sizeof(published) ||
-             (set->layout->vk.flags &
-              VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)) {
+         if (!hk_g18g_descriptor_set_slice(dev->dev.chip, descriptors, e->set,
+                                           e->offset_B, sizeof(published), &src,
+                                           &native_sampler_indices)) {
             ok = false;
             break;
          }
-         memcpy(&published, (const uint8_t *)set->mapped_ptr + e->offset_B,
-                sizeof(published));
+         memcpy(&published, src, sizeof(published));
          if (e->clamp_0) {
             if ((int16_t)published < 0)
                continue;
             published &= HK_BORDER_INDEX_MASK;
          }
-         const uint16_t native = hk_sampler_heap_index(
-            set->layout->native_sampler_indices, published);
+         const uint16_t native =
+            hk_sampler_heap_index(native_sampler_indices, published);
          if (native >= dev->samplers.table.alloc) {
             ok = false;
             break;
@@ -3769,8 +3821,22 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
-      const uint64_t write_state = hk_pool_upload(
-         cmd, hk_g18g_write_state1, sizeof(hk_g18g_write_state1), 32);
+      /* Use the Gen5 texel-fetch sampler (clamp-to-border transparent black)
+       * for shaders that perform image loads so out-of-bounds reads return
+       * (0, 0, 0, 1) rather than clamping to the edge texel; write-only
+       * storage images retain the native write-state record. */
+      struct hk_native_sampler_descriptor txf;
+      const void *state1 = hk_g18g_write_state1;
+      size_t state1_size = sizeof(hk_g18g_write_state1);
+      if (!s->info.agx3_storage_image.write_only) {
+         if (!hk_pack_native_txf_sampler(dev->dev.chip, &txf)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return;
+         }
+         state1 = &txf;
+         state1_size = sizeof(txf);
+      }
+      const uint64_t write_state = hk_pool_upload(cmd, state1, state1_size, 32);
       const uint64_t pointers[2] = {set_address + pbe_offset, write_state};
       texture_pointers =
          write_state ? hk_pool_upload(cmd, pointers, sizeof(pointers), 8) : 0;

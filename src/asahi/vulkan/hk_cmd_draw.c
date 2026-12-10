@@ -2332,6 +2332,33 @@ hk_m5_note_render_resources_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    util_dynarray_append_array(&cs->render_resources, uint8_t, values, bytes);
 }
 
+static void
+hk_g18_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_shader *vs = hk_bound_hw_vs(gfx);
+   struct hk_linked_shader *linked_vs =
+      vs && vs->only_linked ? vs->only_linked : gfx->linked[MESA_SHADER_VERTEX];
+   struct hk_linked_shader *linked_fs = gfx->linked[MESA_SHADER_FRAGMENT];
+
+   if (linked_vs) {
+      const uint32_t raw_scratch =
+         MAX2(linked_vs->b.scratch_size, linked_vs->b.agx3_spectpr_scratch_size);
+      const uint32_t scratch = raw_scratch ? ALIGN_POT(raw_scratch, 16u) : 0u;
+      hk_g18_note_render_stage_resources(
+         &cs->g18_render_resources, false, linked_vs->b.nr_gprs, scratch,
+         DIV_ROUND_UP(linked_vs->b.g17p_compiler_d, 2u));
+   }
+   if (linked_fs) {
+      const uint32_t raw_scratch =
+         MAX2(linked_fs->b.scratch_size, linked_fs->b.agx3_spectpr_scratch_size);
+      const uint32_t scratch = raw_scratch ? ALIGN_POT(raw_scratch, 16u) : 0u;
+      hk_g18_note_render_stage_resources(
+         &cs->g18_render_resources, true, linked_fs->b.nr_gprs, scratch,
+         DIV_ROUND_UP(linked_fs->b.g17p_compiler_d, 2u));
+   }
+}
+
 static inline void
 hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -2343,6 +2370,10 @@ hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
                    gfx->render.m5_attachments_reach_memory))
          hk_sync_note_memory_write(cmd, cs);
+      return;
+   }
+   if (dev->dev.chip == AGX_CHIP_G18G) {
+      hk_g18_note_render_resources(cmd, cs);
       return;
    }
    if (!agx_chip_g17_m5(dev->dev.chip))
@@ -2966,6 +2997,7 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
       .usc = published,
       .primary_storage_B = desc.scratch_size,
       .staging_storage_B = desc.compiler_d,
+      .nr_gprs = desc.nr_gprs,
       .rsrc_spec = store ? 0 : loads && key->tib.nr_samples > 1
          ? UINT64_C(0xffff800000000000) : UINT64_C(0xffff800000000040),
    };
@@ -3276,6 +3308,7 @@ hk_build_m5_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
       .usc = published,
       .primary_storage_B = desc.scratch_size,
       .staging_storage_B = desc.compiler_d,
+      .nr_gprs = desc.nr_gprs,
       .rsrc_spec = store ? 0 : multisample && op == AGX_BG_LOAD
          ? UINT64_C(0xffff800000000000) : UINT64_C(0xffff800000000040),
    };
@@ -3819,10 +3852,13 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
  *    stores per storeOp/resolve.
  *
  * Suspending passes keep the forced store (a later command buffer reloads).
- * Firmware partial renders (TVB overflow) are unaffected: the G17 kernel
- * derives their ZLS word with both load and store forced
- * (g17_uapi.rs partial_depth_flags). Stencil follows the same rule. The
- * CTS failure in hk_pack_zls_control()'s TODO
+ * Firmware partial renders (TVB overflow) are unaffected on native AGX3 / M5:
+ * the G17/M5 kernel derives their ZLS word with both load and store forced
+ * (g17_uapi.rs partial_depth_flags). On G18G, programs.store copies
+ * p.depth_flags verbatim for depth (only forcing stencil store bit 18), so
+ * zls_precise stays gated on agx_chip_native_or_m5() until the G18 kernel
+ * forces depth store bit 19 on partial stores too. Stencil follows the same
+ * rule. The CTS failure in hk_pack_zls_control()'s TODO
  * (renderpass ... d32_sfloat_s8_uint.input.dont_care.store.
  * self_dep_clear_draw_use_input_aspect) is the store of a stream that does
  * not end its pass: its self-dependency splits the pass, and the next stream
@@ -3840,13 +3876,16 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
  * having touched depth/stencil, drop the attachment from every control
  * stream of the pass: no ZLS load/store, and no depth base for the kernel,
  * whose partial-render word forces Z/S load+store whenever a base is present
- * (g17_uapi.rs partial_depth_flags), which would otherwise store tile depth
- * that was never loaded. Not eligible: CLEAR load ops (the clear itself
- * changes the attachment), resolves, suspended/resumed passes and passes
- * recorded in secondaries. Depth/stencil input-attachment reads always read
- * from memory rather than on-chip tile storage (hk_barrier_classify_ex()
- * splits on depth/stencil barriers and hk_local_read_descriptors_match()
- * admits only color views), so an untouched elidable attachment leaves memory
+ * (g17_uapi.rs / g18 uapi partial_depth_flags), which would otherwise store
+ * tile depth that was never loaded. On G18G, zeroing an untouched plane's
+ * base/stride/compression and ZLS bits (and depth_dimensions when both planes
+ * are absent, via hk_drm_m5_zls_pixels()) satisfies validate_m5_reference_depth
+ * and leaves all three partial-render programs without that plane. Not
+ * eligible: CLEAR load ops (the clear itself changes the attachment),
+ * resolves, suspended/resumed passes and passes recorded in secondaries.
+ * Depth/stencil input-attachment reads always read from memory rather than
+ * on-chip tile storage (hk_barrier_classify_ex() splits on depth/stencil
+ * barriers and hk_local_read_descriptors_match() admits only color views), so an untouched elidable attachment leaves memory
  * unchanged for both dynamicRenderingLocalReadDepthStencilAttachments and
  * separate subpasses. */
 
@@ -3950,8 +3989,9 @@ hk_g17p_zls_elide(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
  * changed holds, at the end of the pass, exactly what the pass loaded or what
  * memory already held: drop its store from every stream. Earlier streams of
  * a split pass then reload from memory that still holds the same values, and
- * a firmware partial render, which forces load and store, writes back the
- * unchanged tile. */
+ * a firmware partial render either writes back the unchanged tile (when the
+ * kernel forces store, as on G17/M5 and G18G stencil) or skips storing the
+ * unchanged tile and reloads the unmodified memory on resume (G18G depth). */
 static void
 hk_g17p_zls_elide_store(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
 {
@@ -6879,7 +6919,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          render->cr.depth.meta_stride = (stride_lines - 1) << 14;
       }
 
-      float clear_depth = attach_z->clearValue.depthStencil.depth;
+      float clear_depth = attach_z->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR
+                             ? attach_z->clearValue.depthStencil.depth
+                             : 1.0f;
 
       if (z_layout->format == PIPE_FORMAT_Z16_UNORM) {
          render->cr.isp_bgobjdepth = _mesa_float_to_unorm(clear_depth, 16);
@@ -6944,7 +6986,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          render->cr.stencil.meta_stride = (stride_lines - 1) << 14;
       }
 
-      render->cr.isp_bgobjvals |= attach_s->clearValue.depthStencil.stencil;
+      if (attach_s->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         render->cr.isp_bgobjvals |=
+            attach_s->clearValue.depthStencil.stencil & 0xff;
    }
 
    hk_pack_zls_control(&render->cr.zls_control, z_layout, s_layout, attach_z,
@@ -6953,8 +6997,15 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    hk_pack_zls_control(&render->cr.zls_control_partial, z_layout, s_layout,
                        attach_z, attach_s, incomplete_render_area, true);
 
-   const bool agx3 = agx_chip_native_or_m5(dev->dev.chip);
-   render->zls_precise = agx3 && (z_layout != NULL || s_layout != NULL);
+   /* Per-aspect ZLS elision (untouched plane removal and read-only store
+    * elision) is safe across all agx3_path chips including G18G. Precise
+    * final stores (hk_pack_zls_control_final() and pending_zs_store_mask)
+    * remain gated on native AGX3 / M5 because G18's partial store program
+    * copies p.depth_flags verbatim for depth rather than forcing z_store. */
+   const bool ds_precise =
+      agx_chip_has_separate_ds_attachment_access(dev->dev.chip);
+   render->zls_precise = agx_chip_native_or_m5(dev->dev.chip) &&
+                         (z_layout != NULL || s_layout != NULL);
    render->g17p_zls_touched = 0;
    render->g17p_zls_written = 0;
    render->m5_attachments_reach_memory = false;
@@ -7014,7 +7065,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       }
    }
    render->g17p_zls_elide_mask = 0;
-   if (agx3 && !(render->flags & VK_RENDERING_RESUMING_BIT)) {
+   if (ds_precise && !(render->flags & VK_RENDERING_RESUMING_BIT)) {
       if (z_layout && hk_g17p_zls_attachment_elidable(attach_z))
          render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
       if (s_layout && hk_g17p_zls_attachment_elidable(attach_s))
@@ -7335,11 +7386,11 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
        attach_s->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
       clear_att[clear_count].aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
       clear_att[clear_count].clearValue.depthStencil.stencil =
-         attach_s->clearValue.depthStencil.stencil;
+         attach_s->clearValue.depthStencil.stencil & 0xff;
 
       render->stencil_att.clear = true;
       render->stencil_att.clear_colour[1] =
-         attach_s->clearValue.depthStencil.stencil;
+         attach_s->clearValue.depthStencil.stencil & 0xff;
 
       resolved_clear_s = suspending || is_attachment_stored(attach_s);
    }
@@ -7584,13 +7635,23 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    const VkImageAspectFlags zls_elided =
       suspending_pass ? 0 : render->g17p_zls_elide_mask & ~render->g17p_zls_touched;
 
+   if (!cs && !suspending_pass && render->agx2_resolve_mask &&
+       render->zls_first_cs && !vk_command_buffer_has_error(&cmd->vk)) {
+      /* An earlier stream ended mid-pass with partial MSAA stores (e.g. an
+       * in-pass barrier or query) and no draw ran before EndRendering. Open a
+       * final continuation stream so the AGX2 direct-resolve EOT still loads
+       * and resolves those stored MSAA samples. */
+      cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
+   }
+
    if (cs) {
       if (!suspending_pass) {
          cs->cr.eot.main = render->cr.eot.main;
          /* A split continuation stream's final direct-resolve EOT must still
           * process tiles that only earlier streams drew into, so those stored
           * MSAA samples are loaded and resolved. */
-         if (!cs->g17p_pass_begins && render->g17p_direct_color_resolve)
+         if (!cs->g17p_pass_begins &&
+             (render->g17p_direct_color_resolve || render->agx2_resolve_mask))
             cs->cr.process_empty_tiles = true;
       }
       cs->g17p_pass_ends = !suspending_pass;
@@ -8063,6 +8124,7 @@ hk_build_agx3_store_and_resolve_eot(
          .usc = published,
          .primary_storage_B = desc.scratch_size,
          .staging_storage_B = desc.compiler_d,
+         .nr_gprs = desc.nr_gprs,
          .rsrc_spec = 0,
       };
    }
