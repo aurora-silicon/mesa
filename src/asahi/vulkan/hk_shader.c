@@ -2326,6 +2326,15 @@ m5_word_read_delta_no_wrap(nir_shader *nir, struct hash_table *ranges,
    return false;
 }
 
+/* Components of the one 32-bit vector load that covers r[i..i + count), unused
+ * hole words between the reads included. The reads are sorted by offset and
+ * 4-byte aligned, and their span is at most 12 bytes, so this is at most 4. */
+static inline unsigned
+m5_word_span_comps(const struct m5_word_read *r, unsigned i, unsigned count)
+{
+   return (r[i + count - 1].offset.constant - r[i].offset.constant) / 4u + 1u;
+}
+
 static void
 g16_choose_load_shape(unsigned elem_bits, unsigned align, unsigned *count_inout,
                       unsigned *load_bits_out, unsigned *load_comps_out);
@@ -2527,8 +2536,7 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                   if (count > 1) {
                      if (bit_size == 32) {
                         load_bits = 32;
-                        load_comps =
-                           (r[i + count - 1].offset.constant - r[i].offset.constant) / 4u + 1u;
+                        load_comps = m5_word_span_comps(r, i, count);
                      } else {
                         g16_choose_load_shape(bit_size, align, &count, &load_bits,
                                               &load_comps);
@@ -2538,8 +2546,7 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                   bool same_sat_base = false;
                   while (count > 1) {
                      if (bit_size == 32) {
-                        load_comps =
-                           (r[i + count - 1].offset.constant - r[i].offset.constant) / 4u + 1u;
+                        load_comps = m5_word_span_comps(r, i, count);
                         /* Allow bridging at most one unused 32-bit hole word
                          * within a <= 16B load (e.g. [0, 8], [0, 4, 12],
                          * [0, 8, 12]); keep sparse 2-hole pairs ([0, 12])
@@ -2564,6 +2571,9 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                         break;
                      same_sat_base = false;
                      count--;
+                     /* 32-bit runs skip the reshape: count <= 4 already keeps
+                      * them within one vec4, and the next iteration takes
+                      * load_comps from the shrunk span. */
                      if (count > 1 && bit_size != 32)
                         g16_choose_load_shape(bit_size, align, &count,
                                               &load_bits, &load_comps);
@@ -2725,8 +2735,7 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                   if (count > 1) {
                      if (bit_size == 32) {
                         load_bits = 32;
-                        load_comps =
-                           (r[i + count - 1].offset.constant - r[i].offset.constant) / 4u + 1u;
+                        load_comps = m5_word_span_comps(r, i, count);
                         unpack_count = load_comps;
                      } else {
                         g16_choose_load_shape(bit_size, align, &count, &load_bits,
