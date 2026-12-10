@@ -247,7 +247,10 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
-   if (!accelerationStructureCount || !hk_query_command_cs(cmd))
+   if (!accelerationStructureCount)
+      return;
+   hk_cmd_split_compute_before_query_access(cmd, pool->handle);
+   if (!hk_query_command_cs(cmd))
       return;
    for (uint32_t i = 0; i < accelerationStructureCount; ++i) {
       VK_FROM_HANDLE(vk_acceleration_structure, as, pAccelerationStructures[i]);
@@ -298,6 +301,8 @@ hk_finish_dispatched_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                 struct util_dynarray *writes)
 {
    if (dst != cs) {
+      if (dst->sync.heap_reset_only)
+         hk_sync_promote_heap_reset(cmd, dst);
       hk_sync_inherit_stream(cmd, dst, cs);
       if (cmd->sync.in_pass_marker_cs == cs)
          cmd->sync.in_pass_marker_cs = dst;
@@ -342,6 +347,8 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * updates) do not set imm_writes_need_flush and avoid the redundant flush.
     */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (unlikely(cs->pending_indirect.size))
+      hk_flush_pending_indirect(cmd, cs);
    /* Detach the queued writes before emitting so recursive lookups or error
     * paths cannot re-enter or double-drain this stream. */
    struct util_dynarray writes = cs->imm_writes;
@@ -350,6 +357,18 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    const bool ordered = cs->imm_writes_ordered;
    cs->imm_writes_need_flush = false;
    cs->imm_writes_ordered = false;
+
+   if (cs->sync.heap_reset_only) {
+      bool heap_only = !need_flush;
+      util_dynarray_foreach(&writes, struct libagx_imm_write, w) {
+         if (w->kind != LIBAGX_IMM_WRITE_HEAP_RESET) {
+            heap_only = false;
+            break;
+         }
+      }
+      if (!heap_only)
+         hk_sync_promote_heap_reset(cmd, cs);
+   }
 
    if (need_flush)
       hk_cdm_cache_flush(dev, cs);
@@ -409,6 +428,11 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       return;
    }
 
+   /* Preserve pure heap-reset classification while the helper reacquires
+    * post_gfx to emit this stream's own ring-heap-slot reset write. Any
+    * non-heap write or cache flush already promoted cs above. */
+   const bool saved_heap_rec = cmd->sync.heap_reset_recording;
+   cmd->sync.heap_reset_recording = cs->sync.heap_reset_only;
    if (ordered && count > 1) {
       libagx_write_u32s_ordered(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_POSTGFX,
                                 params, count);
@@ -416,6 +440,7 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       libagx_write_u32s(cmd, agx_1d(count), AGX_BARRIER_ALL | AGX_POSTGFX,
                         params);
    }
+   cmd->sync.heap_reset_recording = saved_heap_rec;
    struct hk_cs *dst = cmd->current_cs.post_gfx ? cmd->current_cs.post_gfx : cs;
    cmd->state.imm_write_recording = saved_imm_rec;
    cmd->state.deferred_clear_hold = saved_hold;
@@ -473,10 +498,16 @@ void
 hk_queue_reset_heap(struct hk_cmd_buffer *cmd, uint64_t heap_addr)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool fresh_ring_reset =
+      !cmd->current_cs.post_gfx && cmd->sync.pass_heap_slot != 0;
+   cmd->sync.heap_reset_recording = fresh_ring_reset;
    struct hk_cs *cs =
       hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.post_gfx, true);
+   cmd->sync.heap_reset_recording = false;
    if (!cs)
       return;
+   if (!fresh_ring_reset && cs->sync.heap_reset_only)
+      hk_sync_promote_heap_reset(cmd, cs);
 
    /* Each slot reports into its own word, so the driver knows which slot
     * overflowed (hk_device_grow_geometry_heap()). */
@@ -1291,6 +1322,8 @@ hk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    /* Additions recorded before the reset must not land after it. */
    if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION)
       hk_flush_oq_merges(cmd);
+
+   hk_cmd_split_compute_before_query_access(cmd, pool->handle);
 
    const bool stamps = pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP;
    cmd->sync.kind_override = stamps ? HK_SYNC_QRESET : HK_SYNC_ALL;
@@ -2581,6 +2614,8 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
       hk_cmd_buffer_end_graphics(cmd);
       hk_cmd_buffer_end_compute(cmd);
    }
+
+   hk_cmd_split_compute_before_query_access(cmd, pool->handle);
 
    /* The copy reads results and availability every earlier stream may still
     * be producing. Ordering the destination buffer against later use is the

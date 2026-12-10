@@ -343,6 +343,17 @@ void hk_render_pack_run_join(struct hk_render_pack_run_state *run,
 const char *hk_render_pack_streams_match(const struct hk_cs *a,
                                          const struct hk_cs *b);
 
+/* Whether packed member streams may carry scissor or depth-bias arrays that
+ * are not prefixes of each other. They may when every draw points at its own
+ * records (agx_chip_inline_vp_state_pointers(), the same test that makes
+ * hk_flush_vp_state() take the HAL300 emitter), so nothing reads the render
+ * pass's isp_scissor_base / isp_dbias_base tables. */
+static inline bool
+hk_render_pack_inline_scissor_dbias(enum agx_chip chip)
+{
+   return agx_chip_inline_vp_state_pointers(chip);
+}
+
 /* Whether one of two staged arrays (scissor or depth bias) is a prefix of the
  * other, so the longer serves the draws of both. *longer gets that one. */
 bool hk_render_pack_array_prefix(const struct util_dynarray *a,
@@ -408,14 +419,15 @@ const char *hk_render_pack_edge_refusal(const struct hk_cmd_buffer *cmd,
  * `source->sync.req` cuts pointing into this slice must carry out before the
  * trailing packed run. `head_vdm`/`head_pre` name streams already emitted in a
  * preceding packet (if `source` also donated its head edge) so cuts to them
- * turn into `prior` kind waits. Returns the number of streams written into
- * `cs_storage`. */
-unsigned hk_render_pack_build_slice(
+ * turn into `prior` kind waits. Returns false without modifying `slice` or
+ * `cs_storage` on invalid arguments or allocation failure; otherwise writes
+ * the stream count to `*count_out` (if non-NULL) and returns true. */
+bool hk_render_pack_build_slice(
    struct hk_cmd_buffer *slice, struct hk_cs *cs_storage,
    const struct hk_cmd_buffer *source, const struct hk_cs *first_orig,
    const struct hk_cs *last_orig, bool carry_tail_req,
    bool carry_in_slice_req, const struct hk_cs *head_vdm,
-   const struct hk_cs *head_pre);
+   const struct hk_cs *head_pre, unsigned *count_out);
 
 /* The only stream of `cmd` if it may be a member of a packed run (a render
  * stream with draws and no query, start timestamp, event or in-buffer

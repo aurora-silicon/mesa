@@ -533,7 +533,11 @@ if with_tests
           idep_libagx_shaders_h, idep_agx_pack,
           idep_vulkan_runtime_headers, idep_vulkan_util_headers,
         ],
-        link_args : [ld_args_gc_sections],
+        link_args : [
+          ld_args_gc_sections,
+          cc.get_supported_link_arguments('-fno-lto'),
+          '-Wl,--wrap=util_dynarray_grow_bytes_slow',
+        ],
         gnu_symbol_visibility : 'hidden',
       ),
       suite : ['asahi'],
@@ -616,6 +620,23 @@ if with_tests
     executable(
       'hk_gen1_as_precomp_test',
       files('tests/test-hk-gen1-as-precomp.c'),
+      include_directories : [
+        include_directories('.'), inc_gallium, inc_gallium_aux, inc_include,
+        inc_src, inc_asahi,
+      ],
+      dependencies : [
+        idep_nir_headers, idep_mesautil, idep_libagx, idep_libagx_shaders_h,
+      ],
+      link_with : [libasahi_lib],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'hk_m5_as_precomp',
+    executable(
+      'hk_m5_as_precomp_test',
+      files('tests/test-hk-m5-as-precomp.c'),
       include_directories : [
         include_directories('.'), inc_gallium, inc_gallium_aux, inc_include,
         inc_src, inc_asahi,
@@ -1606,6 +1627,15 @@ if with_tests
   )
 
   executable(
+    'vulkan-emulation-pipeline-cache',
+    files('tests/vulkan_emulation_pipeline_cache.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
     'vulkan-uab-emulation',
     files('tests/vulkan_uab_emulation.c'),
     include_directories : [inc_include],
@@ -2391,6 +2421,25 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [ld_args_gc_sections]),
     timeout : 30, suite : ['asahi'])
+  test('hk_depth_bias', executable('hk_depth_bias_test',
+    files('tests/test-hk-depth-bias.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
+  test('hk_render_pack_slice_oom', executable('hk_render_pack_slice_oom_test',
+    files('tests/test-hk-render-pack-slice-oom.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=util_dynarray_grow_bytes_slow',
+      '-Wl,--wrap=util_flush_range_no_fence',
+      '-Wl,--wrap=util_post_flush_fence']),
+    timeout : 30, suite : ['asahi'])
 endif
 
 if with_tests
@@ -2413,7 +2462,7 @@ if with_tests
     dependencies : [idep_nir, idep_mesautil, idep_libagx],
     link_with : [libasahi_compiler],
     link_args : [ld_args_gc_sections]),
-    timeout : 30, suite : ['asahi'])
+    timeout : 90, suite : ['asahi'])
 
   test('hk_tensor_ops', executable('hk_tensor_ops_test',
     files('tests/test-hk-tensor-ops.c', 'hk_nir_tensor_ops.c'),

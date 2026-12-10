@@ -196,13 +196,13 @@ TEST(SpillLoopHeader, LiveThroughValueStaysSpilledAcrossLoop)
    /* None of the values is rematerializable (rcp is excluded from
     * repeatable ALU rematerialization on AGX3). */
    b->cursor = agx_after_block(entry);
-   agx_index through = agx_rcp(b, agx_uniform(0, AGX_SIZE_32));
+   agx_index through = agx_dfdx(b, agx_uniform(0, AGX_SIZE_32));
 
    /* Eight 32-bit values fill the sixteen halves left to values */
    b->cursor = agx_after_block(body);
    agx_index values[8];
    for (unsigned i = 0; i < ARRAY_SIZE(values); ++i) {
-      values[i] = agx_rcp(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
+      values[i] = agx_dfdx(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
    }
    for (agx_index value : values)
       agx_unit_test(b, value);
@@ -261,19 +261,19 @@ TEST(SpillLoopHeader, SkippedSpilledLiveThroughDoesNotConsumeRoom)
     * then define resident_through so resident_through is in pre_W while
     * spilled_through is already spilled and not in pre_W. */
    b->cursor = agx_after_block(entry);
-   agx_index spilled_through = agx_rcp(b, agx_uniform(0, AGX_SIZE_32));
+   agx_index spilled_through = agx_dfdx(b, agx_uniform(0, AGX_SIZE_32));
    agx_index spike[8];
    for (unsigned i = 0; i < ARRAY_SIZE(spike); ++i)
-      spike[i] = agx_rcp(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
+      spike[i] = agx_dfdx(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
    for (agx_index v : spike)
       agx_unit_test(b, v);
-   agx_index resident_through = agx_rcp(b, agx_uniform(2, AGX_SIZE_32));
+   agx_index resident_through = agx_dfdx(b, agx_uniform(2, AGX_SIZE_32));
 
    /* Seven 32-bit values in body leave 2 halves of live-through room (16 - 14). */
    b->cursor = agx_after_block(body);
    agx_index values[7];
    for (unsigned i = 0; i < ARRAY_SIZE(values); ++i)
-      values[i] = agx_rcp(b, agx_uniform(24 + 2 * i, AGX_SIZE_32));
+      values[i] = agx_dfdx(b, agx_uniform(24 + 2 * i, AGX_SIZE_32));
    for (agx_index v : values)
       agx_unit_test(b, v);
 
@@ -392,7 +392,7 @@ TEST(SpillLoopHeader, ManyLiveValuesGrowNextUsesAndValidate)
    /* rcp is excluded from repeatable ALU rematerialization on AGX3, so the
     * values spill instead of rematerializing. */
    for (unsigned i = 0; i < N; ++i)
-      live[i] = agx_rcp(b, agx_uniform(2 * i, AGX_SIZE_32));
+      live[i] = agx_dfdx(b, agx_uniform(2 * i, AGX_SIZE_32));
 
    b->cursor = agx_after_block(body);
    agx_index acc = agx_fadd(b, live[0], live[1]);
@@ -448,7 +448,7 @@ TEST(SpillLoopHeader, Agx3bRematerializesRepeatableAlu)
    b->cursor = agx_after_block(body);
    agx_index values[8];
    for (unsigned i = 0; i < ARRAY_SIZE(values); ++i) {
-      values[i] = agx_rcp(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
+      values[i] = agx_dfdx(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
    }
    for (agx_index value : values)
       agx_unit_test(b, value);
@@ -508,7 +508,7 @@ TEST(SpillLoopHeader, RematRemovesDeadLoopHeaderPhi)
    b->cursor = agx_after_block(body);
    agx_index values[8];
    for (unsigned i = 0; i < ARRAY_SIZE(values); ++i) {
-      values[i] = agx_rcp(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
+      values[i] = agx_dfdx(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
    }
    for (agx_index value : values)
       agx_unit_test(b, value);
@@ -569,7 +569,7 @@ TEST(SpillLoopHeader, AGX3BRepeatsUniformFaddInsteadOfSpilling)
    b->cursor = agx_after_block(body);
    agx_index values[8];
    for (unsigned i = 0; i < ARRAY_SIZE(values); ++i)
-      values[i] = agx_rcp(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
+      values[i] = agx_dfdx(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
    for (agx_index value : values)
       agx_unit_test(b, value);
 
@@ -629,7 +629,7 @@ TEST(SpillLoopHeader, AGX3BRepeatsReorderableDeviceLoadInsteadOfSpilling)
    b->cursor = agx_after_block(body);
    agx_index values[8];
    for (unsigned i = 0; i < ARRAY_SIZE(values); ++i)
-      values[i] = agx_rcp(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
+      values[i] = agx_dfdx(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
    for (agx_index value : values)
       agx_unit_test(b, value);
 
@@ -734,7 +734,7 @@ TEST(SpillFallback, NoScratchSpillFailsClosed)
 
       agx_index values[20];
       for (unsigned i = 0; i < ARRAY_SIZE(values); ++i)
-         values[i] = agx_rcp(b, agx_uniform(2 * i, AGX_SIZE_32));
+         values[i] = agx_dfdx(b, agx_uniform(2 * i, AGX_SIZE_32));
       for (agx_index value : values)
          agx_unit_test(b, value);
 
@@ -789,7 +789,7 @@ TEST(SpillFallback, Agx3OccupancyCliffRematerializesWithoutScratch)
       agx_index seed = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
       agx_index live[46];
       for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
-         live[i] = agx_rcp(b, agx_iadd(b, seed, agx_immediate(i + 1), 0));
+         live[i] = agx_dfdx(b, agx_iadd(b, seed, agx_immediate(i + 1), 0));
       agx_index imm[10];
       for (unsigned i = 0; i < ARRAY_SIZE(imm); ++i)
          imm[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
@@ -843,7 +843,7 @@ TEST(SpillPhi, SpilledPhiWithUniformSourceTakesAnySlot)
    b->cursor = agx_after_block(entry);
    agx_index values[200];
    for (unsigned i = 0; i < ARRAY_SIZE(values); ++i)
-      values[i] = agx_rcp(b, agx_uniform(2 * (i % 64), AGX_SIZE_32));
+      values[i] = agx_dfdx(b, agx_uniform(2 * (i % 64), AGX_SIZE_32));
 
    b->cursor = agx_after_block(right);
    agx_index computed = agx_fadd(b, agx_uniform(140, AGX_SIZE_16),
@@ -904,13 +904,13 @@ TEST(SpillPhi, PureMergePhiUsesSpareEntryRoom)
    agx_block_add_successor(join, use_blk);
 
    b->cursor = agx_after_block(entry);
-   agx_index v = agx_rcp(b, agx_uniform(0, AGX_SIZE_32));
+   agx_index v = agx_dfdx(b, agx_uniform(0, AGX_SIZE_32));
 
    /* left evicts v under pressure so v is missing from W_exit(left). */
    b->cursor = agx_after_block(left);
    agx_index spike[8];
    for (unsigned i = 0; i < ARRAY_SIZE(spike); ++i)
-      spike[i] = agx_rcp(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
+      spike[i] = agx_dfdx(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
    for (agx_index s : spike)
       agx_unit_test(b, s);
 
@@ -970,13 +970,13 @@ TEST(SpillPhi, InLoopMergePhiUsesSpareEntryRoom)
       agx_block_add_successor(latch, exit_blk);
 
       b->cursor = agx_after_block(entry);
-      agx_index v = agx_rcp(b, agx_uniform(0, AGX_SIZE_32));
+      agx_index v = agx_dfdx(b, agx_uniform(0, AGX_SIZE_32));
 
       /* left evicts v under pressure so v is missing from W_exit(left). */
       b->cursor = agx_after_block(left);
       agx_index spike[8];
       for (unsigned i = 0; i < ARRAY_SIZE(spike); ++i)
-         spike[i] = agx_rcp(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
+         spike[i] = agx_dfdx(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
       for (agx_index s : spike)
          agx_unit_test(b, s);
 
@@ -988,7 +988,7 @@ TEST(SpillPhi, InLoopMergePhiUsesSpareEntryRoom)
       phi->src[agx_predecessor_index(join, left)] = v;
       phi->src[agx_predecessor_index(join, right)] = agx_immediate(0);
       b->cursor = agx_after_block(join);
-      agx_index local_body = agx_rcp(b, agx_uniform(2, AGX_SIZE_32));
+      agx_index local_body = agx_dfdx(b, agx_uniform(2, AGX_SIZE_32));
       agx_unit_test(b, local_body);
 
       if (use_inside_loop) {
@@ -1007,4 +1007,98 @@ TEST(SpillPhi, InLoopMergePhiUsesSpareEntryRoom)
       }
       ralloc_free(mem);
    }
+}
+
+static agx_builder *
+build_wide_explicit_lod_sample_shader(void *mem, agx_shader_key *key,
+                                      bool remat_sources)
+{
+   agx_builder *b = agx_test_builder(mem);
+   *key = {};
+   key->dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key->dev.chip = AGX_CHIP_G16G;
+   key->has_scratch = true;
+   b->shader->key = key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->nir->info.workgroup_size[0] = 32;
+   b->shader->nir->info.workgroup_size[1] = 1;
+   b->shader->nir->info.workgroup_size[2] = 1;
+
+   agx_index tex =
+      remat_sources ? agx_mov_imm(b, 64, 1) : agx_dfdx(b, agx_uniform(0, AGX_SIZE_64));
+   agx_index smp =
+      remat_sources ? agx_mov_imm(b, 64, 2) : agx_dfdx(b, agx_uniform(4, AGX_SIZE_64));
+   agx_index coords_x =
+      remat_sources ? agx_mov_imm(b, 32, 3) : agx_dfdx(b, agx_uniform(8, AGX_SIZE_32));
+   agx_index coords_y =
+      remat_sources ? agx_mov_imm(b, 32, 4) : agx_dfdx(b, agx_uniform(10, AGX_SIZE_32));
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *col = agx_collect_to(b, coords, 2);
+   col->src[0] = coords_x;
+   col->src[1] = coords_y;
+   agx_index lod =
+      remat_sources ? agx_mov_imm(b, 16, 0) : agx_dfdx(b, agx_uniform(12, AGX_SIZE_16));
+
+   /* Evict tex and smp under tight spill budgets so texture_sample reloads
+    * multiple sources while its late-kill sources (13 halves) plus vec4 dest
+    * (8 halves) exceed the legacy 24 - 8 = 16 half budget. */
+   agx_index spike[6];
+   for (unsigned i = 0; i < ARRAY_SIZE(spike); ++i)
+      spike[i] = agx_dfdx(b, agx_uniform(16 + 2 * i, AGX_SIZE_32));
+   for (agx_index s : spike)
+      agx_unit_test(b, s);
+
+   agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_texture_sample_to(b, dst, coords, lod, agx_immediate(0), tex, smp,
+                         agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf,
+                         false, false, false, AGX_GATHER_NONE, false);
+   agx_instr *sp = agx_split(b, 4, dst);
+   for (unsigned c = 0; c < 4; ++c) {
+      sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_unit_test(b, sp->dest[c]);
+   }
+   return b;
+}
+
+TEST(SpillBudget, ForceSpillingFitsWideExplicitLodTextureSample)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key;
+   agx_builder *b = build_wide_explicit_lod_sample_shader(mem, &key, false);
+
+   EXPECT_EQ(agx_spill_min_registers(b->shader), 13u + 8u + 8u);
+
+   const unsigned saved_debug = agx_compiler_debug;
+   agx_compiler_debug |= AGX_DBG_SPILL;
+   agx_ra(b->shader);
+   agx_compiler_debug = saved_debug;
+
+   EXPECT_FALSE(b->shader->ra_failed);
+   ralloc_free(mem);
+}
+
+TEST(SpillBudget, InfeasibleBudgetFailsCleanlyWithoutEvictingSources)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key;
+   agx_builder *b = build_wide_explicit_lod_sample_shader(mem, &key, false);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 24, false);
+   EXPECT_TRUE(b->shader->ra_failed);
+   ralloc_free(mem);
+}
+
+TEST(SpillBudget, RematOnlyKeepsCurrentInstrRematSources)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key;
+   agx_builder *b = build_wide_explicit_lod_sample_shader(mem, &key, true);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 16, true);
+   EXPECT_FALSE(b->shader->ra_failed);
+   ralloc_free(mem);
 }

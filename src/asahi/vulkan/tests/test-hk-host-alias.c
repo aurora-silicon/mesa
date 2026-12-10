@@ -1,6 +1,9 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #undef NDEBUG
 #include "hk_host_alias.h"
 #include <assert.h>
@@ -87,6 +90,27 @@ test_maps(void)
 }
 
 static void
+assert_fd_parity(uintptr_t start, uintptr_t end, enum hk_host_map_class expected)
+{
+   int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+   assert(fd >= 0);
+   assert(hk_host_maps_classify_fd(fd, start, end) == expected);
+   close(fd);
+
+   fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+   assert(fd >= 0);
+   assert(hk_host_maps_classify_fd_text(fd, start, end) == expected);
+   close(fd);
+
+   fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+   assert(fd >= 0);
+   enum hk_host_map_class ioctl_cls = HK_HOST_MAP_OTHER;
+   if (hk_host_maps_classify_fd_procmap(fd, start, end, &ioctl_cls))
+      assert(ioctl_cls == expected);
+   close(fd);
+}
+
+static void
 test_self(void)
 {
    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
@@ -99,28 +123,72 @@ test_self(void)
    uint8_t *anon = mmap(NULL, size, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
    assert(anon != MAP_FAILED);
-   fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-   assert(hk_host_maps_classify_fd(fd, (uintptr_t)anon,
-                                   (uintptr_t)anon + size) ==
-          HK_HOST_MAP_PRIVATE_ANON);
-   close(fd);
+   assert_fd_parity((uintptr_t)anon, (uintptr_t)anon + size,
+                    HK_HOST_MAP_PRIVATE_ANON);
+
+   /* Split into two adjacent private anonymous VMAs with different perms. */
+   assert(!mprotect(anon + 2 * page, 2 * page, PROT_READ));
+   assert_fd_parity((uintptr_t)anon, (uintptr_t)anon + size,
+                    HK_HOST_MAP_PRIVATE_ANON);
+   assert(!mprotect(anon + 2 * page, 2 * page, PROT_READ | PROT_WRITE));
 
    uint8_t *shared = mmap(NULL, size, PROT_READ | PROT_WRITE,
                           MAP_SHARED | MAP_ANONYMOUS, -1, 0);
    assert(shared != MAP_FAILED);
-   fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-   assert(hk_host_maps_classify_fd(fd, (uintptr_t)shared,
-                                   (uintptr_t)shared + size) ==
-          HK_HOST_MAP_OTHER);
-   close(fd);
+   assert_fd_parity((uintptr_t)shared, (uintptr_t)shared + size,
+                    HK_HOST_MAP_OTHER);
+
+   /* Private and shared mappings of a regular file. */
+   char tmpl[] = "/tmp/hk-host-alias-XXXXXX";
+   int tfd = mkstemp(tmpl);
+   if (tfd >= 0) {
+      unlink(tmpl);
+      assert(ftruncate(tfd, (off_t)size) == 0);
+      uint8_t *fpriv = mmap(NULL, size, PROT_READ, MAP_PRIVATE, tfd, 0);
+      uint8_t *fshr = mmap(NULL, size, PROT_READ, MAP_SHARED, tfd, 0);
+      assert(fpriv != MAP_FAILED && fshr != MAP_FAILED);
+      assert_fd_parity((uintptr_t)fpriv, (uintptr_t)fpriv + size,
+                       HK_HOST_MAP_PRIVATE);
+      assert_fd_parity((uintptr_t)fshr, (uintptr_t)fshr + size,
+                       HK_HOST_MAP_OTHER);
+      munmap(fpriv, size);
+      munmap(fshr, size);
+      close(tfd);
+   }
+
+   /* /dev/zero private mapping must classify as OTHER. */
+   int zfd = open("/dev/zero", O_RDONLY | O_CLOEXEC);
+   if (zfd >= 0) {
+      uint8_t *zmap = mmap(NULL, size, PROT_READ, MAP_PRIVATE, zfd, 0);
+      if (zmap != MAP_FAILED) {
+         assert_fd_parity((uintptr_t)zmap, (uintptr_t)zmap + size,
+                          HK_HOST_MAP_OTHER);
+         munmap(zmap, size);
+      }
+      close(zfd);
+   }
+
+   /* Stack variable sits in [stack] -> OTHER. */
+   volatile uint8_t stack_var = 0;
+   const uintptr_t sp_page = (uintptr_t)&stack_var & ~(uintptr_t)(page - 1);
+   assert_fd_parity(sp_page, sp_page + page, HK_HOST_MAP_OTHER);
 
    /* A hole punched into the private mapping. */
    assert(!munmap(anon + page, page));
-   fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-   assert(hk_host_maps_classify_fd(fd, (uintptr_t)anon,
-                                   (uintptr_t)anon + size) ==
-          HK_HOST_MAP_OTHER);
-   close(fd);
+   assert_fd_parity((uintptr_t)anon, (uintptr_t)anon + size,
+                    HK_HOST_MAP_OTHER);
+
+   /* Non-procfs fd falls back from PROCMAP_QUERY to text parsing cleanly. */
+   int pipefd[2];
+   assert(pipe(pipefd) == 0);
+   assert(write(pipefd[1], maps, sizeof(maps) - 1) == (ssize_t)(sizeof(maps) - 1));
+   close(pipefd[1]);
+   enum hk_host_map_class dummy_cls = HK_HOST_MAP_OTHER;
+   assert(!hk_host_maps_classify_fd_procmap(pipefd[0], 0xb0000000, 0xb0100000,
+                                           &dummy_cls));
+   assert(hk_host_maps_classify_fd(pipefd[0], 0xb0000000, 0xb0100000) ==
+          HK_HOST_MAP_PRIVATE_ANON);
+   close(pipefd[0]);
 
    munmap(anon, size);
    munmap(shared, size);
@@ -372,6 +440,12 @@ check_null_guards(void)
    assert(hk_host_maps_classify_text(NULL, 0, 0x1000, 0x2000) ==
           HK_HOST_MAP_OTHER);
    assert(hk_host_maps_classify_fd(-1, 0x1000, 0x2000) == HK_HOST_MAP_OTHER);
+   assert(hk_host_maps_classify_fd_text(-1, 0x1000, 0x2000) ==
+          HK_HOST_MAP_OTHER);
+   enum hk_host_map_class out_cls = HK_HOST_MAP_PRIVATE;
+   assert(!hk_host_maps_classify_fd_procmap(-1, 0x1000, 0x2000, &out_cls));
+   assert(!hk_host_maps_classify_fd_procmap(0, 0x1000, 0x2000, NULL));
+   assert(!hk_host_maps_classify_fd_procmap(0, 0x2000, 0x1000, &out_cls));
 
    assert(!hk_host_import_aliases(NULL));
 
@@ -384,6 +458,216 @@ check_null_guards(void)
    assert(hk_host_imports_remove(&set, NULL) == 0);
    hk_host_imports_fini(NULL);
    hk_host_imports_fini(&set);
+}
+
+static void
+assert_inspect_memfd_parity(uintptr_t start, uintptr_t end,
+                            bool expected_tracked, uint32_t expected_extents)
+{
+   struct hk_host_map_info info_fd = {0}, info_text = {0}, info_proc = {0};
+
+   int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+   assert(fd >= 0);
+   hk_host_maps_inspect_fd(fd, start, end, &info_fd);
+   close(fd);
+   assert(info_fd.memfd_tracked == expected_tracked);
+   assert(info_fd.extent_count == expected_extents);
+
+   fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+   assert(fd >= 0);
+   hk_host_maps_inspect_fd_text(fd, start, end, &info_text);
+   close(fd);
+   assert(info_text.cls == info_fd.cls);
+   assert(info_text.memfd_tracked == expected_tracked);
+   assert(info_text.extent_count == expected_extents);
+   if (expected_tracked)
+      assert(hk_host_map_extents_equal(&info_fd, &info_text));
+
+   fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+   assert(fd >= 0);
+   if (hk_host_maps_inspect_fd_procmap(fd, start, end, &info_proc)) {
+      assert(info_proc.cls == info_fd.cls);
+      assert(info_proc.memfd_tracked == expected_tracked);
+      assert(info_proc.extent_count == expected_extents);
+      if (expected_tracked)
+         assert(hk_host_map_extents_equal(&info_fd, &info_proc));
+   }
+   close(fd);
+
+   hk_host_map_info_fini(&info_fd);
+   hk_host_map_info_fini(&info_text);
+   hk_host_map_info_fini(&info_proc);
+}
+
+static void
+test_memfd_extents(void)
+{
+   static const char mmaps[] =
+      "10000000-10020000 rw-s 00040000 00:01 777                 /memfd:wine-mapping (deleted)\n"
+      "10020000-10040000 rw-s 00060000 00:01 777                 /memfd:wine-mapping (deleted)\n"
+      "10040000-10060000 rw-s 00000000 00:01 777                 /memfd:wine-mapping (deleted)\n"
+      "10060000-10080000 rw-p 00000000 00:00 0\n"
+      "20000000-20020000 rw-s 00050000 00:01 777                 /memfd:wine-mapping (deleted)\n"
+      "30000000-30020000 rw-s 00000000 00:01 777                 /memfd:wine-mapping (deleted)\n"
+      "30020000-30040000 rw-s 00000000 00:01 777                 /memfd:wine-mapping (deleted)\n"
+      "40000000-40020000 rw-s 00000000 00:01 888                 /SYSV00000000 (deleted)\n"
+      "50000000-50020000 rw-p 00050000 00:01 777                 /memfd:wine-mapping (deleted)\n";
+
+   /* Adjacent contiguous file offsets coalesce; non-contiguous sort cleanly;
+    * trailing private-anon VMA mixes cleanly. */
+   struct hk_host_map_info a = {0}, b = {0}, c = {0};
+   hk_host_maps_inspect_text(mmaps, strlen(mmaps), 0x10000000, 0x10080000, &a);
+   assert(a.cls == HK_HOST_MAP_OTHER);
+   assert(a.memfd_tracked);
+   assert(a.extent_count == 2);
+   assert(a.extents[0].inode == 777 && a.extents[0].file_start == 0x00000 &&
+          a.extents[0].file_end == 0x20000);
+   assert(a.extents[1].inode == 777 && a.extents[1].file_start == 0x40000 &&
+          a.extents[1].file_end == 0x80000);
+
+   /* Disjoint sub-slice clamped within the first VMA does not alias 0x10040000. */
+   hk_host_maps_inspect_text(mmaps, strlen(mmaps), 0x10004000, 0x10010000, &b);
+   assert(b.memfd_tracked && b.extent_count == 1);
+   assert(b.extents[0].file_start == 0x44000 && b.extents[0].file_end == 0x50000);
+   assert(!hk_host_map_extents_equal(&a, &b));
+
+   /* Second mapping at a different VA [0x20000000, 0x20020000) maps file
+    * [0x50000, 0x70000) which overlaps a's [0x40000, 0x80000). */
+   hk_host_maps_inspect_text(mmaps, strlen(mmaps), 0x20000000, 0x20020000, &c);
+   assert(c.memfd_tracked && c.extent_count == 1);
+
+   /* Self-aliasing mirror ring inside a single import must fail tracking. */
+   struct hk_host_map_info ring = {0};
+   hk_host_maps_inspect_text(mmaps, strlen(mmaps), 0x30000000, 0x30040000, &ring);
+   assert(!ring.memfd_tracked && ring.extent_count == 0);
+   hk_host_map_info_fini(&ring);
+
+   /* Non-memfd shared mapping (/SYSV) must fail tracking. */
+   struct hk_host_map_info sysv = {0};
+   hk_host_maps_inspect_text(mmaps, strlen(mmaps), 0x40000000, 0x40020000, &sysv);
+   assert(!sysv.memfd_tracked && sysv.extent_count == 0);
+   hk_host_map_info_fini(&sysv);
+
+   /* Private mapping of memfd records its extent so RO/RW aliasing is caught. */
+   struct hk_host_map_info priv_mfd = {0};
+   hk_host_maps_inspect_text(mmaps, strlen(mmaps), 0x50000000, 0x50020000,
+                             &priv_mfd);
+   assert(priv_mfd.memfd_tracked && priv_mfd.extent_count == 1);
+   assert(priv_mfd.extents[0].file_start == 0x50000 &&
+          priv_mfd.extents[0].file_end == 0x70000);
+
+   /* Set tracking: disjoint memfd slices -> 0 aliasing; overlapping slices at
+    * distinct VAs -> both alias, then clear on removal. */
+   struct hk_host_imports set = {0};
+   int o1, o2, o3, o4;
+   struct hk_host_map_info d0 = {0}, d1 = {0};
+   hk_host_maps_inspect_text(mmaps, strlen(mmaps), 0x10040000, 0x10060000, &d0);
+   hk_host_maps_inspect_text(mmaps, strlen(mmaps), 0x10000000, 0x10020000, &d1);
+   const struct hk_host_import imp_d0 = {
+      0x10040000, 0x10060000, &o1, true, false, 0, d0.extents, d0.extent_count
+   };
+   const struct hk_host_import imp_d1 = {
+      0x10000000, 0x10020000, &o2, true, false, 0, d1.extents, d1.extent_count
+   };
+   assert(hk_host_imports_add(&set, &imp_d0) == 0);
+   assert(hk_host_imports_add(&set, &imp_d1) == 0);
+
+   /* Aliasing slice at distinct VA 0x20000000 (file 0x50000..0x70000 overlaps
+    * imp_d1's file 0x40000..0x60000): both imp_d1 and imp_c begin aliasing. */
+   const struct hk_host_import imp_c = {
+      0x20000000, 0x20020000, &o3, true, false, 0, c.extents, c.extent_count
+   };
+   assert(hk_host_imports_add(&set, &imp_c) == 2);
+
+   /* Adding read-only private memfd alias at 0x50000000 overlaps imp_d1 & imp_c. */
+   const struct hk_host_import imp_p = {
+      0x50000000, 0x50020000, &o4, false, false, 0,
+      priv_mfd.extents, priv_mfd.extent_count
+   };
+   assert(hk_host_imports_add(&set, &imp_p) == 1);
+   assert(hk_host_imports_remove(&set, &o4) == 1);
+   assert(hk_host_imports_remove(&set, &o3) == 2);
+   assert(hk_host_imports_remove(&set, &o2) == 0);
+   assert(hk_host_imports_remove(&set, &o1) == 0);
+
+   /* Validation: bad extent array or inverted file range rejected cleanly. */
+   const struct hk_host_import bad_null = {
+      0x60000000, 0x60010000, &o1, true, false, 0, NULL, 1
+   };
+   assert(hk_host_imports_add(&set, &bad_null) == -1);
+   struct hk_host_extent bad_ext = { 0, 1, 777, 0x2000, 0x1000 };
+   const struct hk_host_import bad_inv = {
+      0x60000000, 0x60010000, &o1, true, false, 0, &bad_ext, 1
+   };
+   assert(hk_host_imports_add(&set, &bad_inv) == -1);
+   assert(set.count == 0);
+
+   hk_host_imports_fini(&set);
+   hk_host_map_info_fini(&a);
+   hk_host_map_info_fini(&b);
+   hk_host_map_info_fini(&c);
+   hk_host_map_info_fini(&d0);
+   hk_host_map_info_fini(&d1);
+   hk_host_map_info_fini(&priv_mfd);
+
+   /* Live kernel memfd_create() parity between PROCMAP_QUERY and text parser. */
+   int mfd = memfd_create("hk-host-alias-test", MFD_CLOEXEC);
+   if (mfd >= 0) {
+      const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+      if (ftruncate(mfd, (off_t)(4 * page)) == 0) {
+         uint8_t *m0 = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                            MAP_SHARED, mfd, 0);
+         uint8_t *m1 = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                            MAP_SHARED, mfd, (off_t)(2 * page));
+         uint8_t *m_dup = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                               MAP_SHARED, mfd, 0);
+         if (m0 != MAP_FAILED && m1 != MAP_FAILED && m_dup != MAP_FAILED) {
+            assert_inspect_memfd_parity((uintptr_t)m0, (uintptr_t)m0 + 2 * page,
+                                        true, 1);
+            assert_inspect_memfd_parity((uintptr_t)m1, (uintptr_t)m1 + 2 * page,
+                                        true, 1);
+            struct hk_host_map_info i0 = {0}, i1 = {0}, idup = {0};
+            int pfd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+            assert(pfd >= 0);
+            hk_host_maps_inspect_fd(pfd, (uintptr_t)m0, (uintptr_t)m0 + 2 * page, &i0);
+            close(pfd);
+            pfd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+            hk_host_maps_inspect_fd(pfd, (uintptr_t)m1, (uintptr_t)m1 + 2 * page, &i1);
+            close(pfd);
+            pfd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+            hk_host_maps_inspect_fd(pfd, (uintptr_t)m_dup, (uintptr_t)m_dup + 2 * page, &idup);
+            close(pfd);
+            assert(i0.memfd_tracked && i1.memfd_tracked && idup.memfd_tracked);
+            assert(!hk_host_map_extents_equal(&i0, &i1));
+            assert(hk_host_map_extents_equal(&i0, &idup));
+            struct hk_host_imports live_set = {0};
+            const struct hk_host_import k0 = {
+               (uintptr_t)m0, (uintptr_t)m0 + 2 * page, m0, true, false, 0,
+               i0.extents, i0.extent_count
+            };
+            const struct hk_host_import k1 = {
+               (uintptr_t)m1, (uintptr_t)m1 + 2 * page, m1, true, false, 0,
+               i1.extents, i1.extent_count
+            };
+            const struct hk_host_import kd = {
+               (uintptr_t)m_dup, (uintptr_t)m_dup + 2 * page, m_dup, true, false, 0,
+               idup.extents, idup.extent_count
+            };
+            assert(hk_host_imports_add(&live_set, &k0) == 0);
+            assert(hk_host_imports_add(&live_set, &k1) == 0);
+            assert(hk_host_imports_add(&live_set, &kd) == 2);
+            assert(hk_host_imports_remove(&live_set, m_dup) == 2);
+            hk_host_imports_fini(&live_set);
+            hk_host_map_info_fini(&i0);
+            hk_host_map_info_fini(&i1);
+            hk_host_map_info_fini(&idup);
+         }
+         if (m0 != MAP_FAILED) munmap(m0, 2 * page);
+         if (m1 != MAP_FAILED) munmap(m1, 2 * page);
+         if (m_dup != MAP_FAILED) munmap(m_dup, 2 * page);
+      }
+      close(mfd);
+   }
 }
 
 int
@@ -406,6 +690,10 @@ main(int argc, char **argv)
          check_null_guards();
          return 0;
       }
+      if (!strcmp(argv[1], "--check-memfd-extents")) {
+         test_memfd_extents();
+         return 0;
+      }
       fprintf(stderr, "unknown check: %s\n", argv[1]);
       return 2;
    }
@@ -413,6 +701,7 @@ main(int argc, char **argv)
    test_maps();
    test_self();
    test_imports();
+   test_memfd_extents();
    check_imports_capacity_and_validation();
    check_imports_remove_underflow();
    check_maps_parse_boundaries();
