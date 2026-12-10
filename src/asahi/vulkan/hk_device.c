@@ -1300,7 +1300,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       }
    }
 
-   if (dev->vk.enabled_features.shaderBufferInt64Atomics) {
+   /* hk_lower_atomic64() locks buffer and image 64-bit atomics alike, and
+    * either feature may be enabled without the other. */
+   if (dev->vk.enabled_features.shaderBufferInt64Atomics ||
+       dev->vk.enabled_features.shaderImageInt64Atomics) {
       const size_t bytes = HK_ATOMIC64_LOCKS * sizeof(uint32_t);
       dev->atomic64_locks = agx_bo_create(&dev->dev, bytes, 0,
                                           AGX_BO_ZERO_ON_REUSE,

@@ -763,6 +763,19 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
     depends : [_dev_icd, libvulkan_asahi],
     suite : ['asahi'],
   )
+  # The 64-bit atomic lock table follows buffer and image 64-bit atomics,
+  # each enabled on its own.
+  test(
+    'hk-g17p-atomic64-locks',
+    prog_python,
+    args : [
+      files('../gallium/drivers/asahi/tests/run-shim.py'),
+      libasahi_noop_drm_shim,
+      hk_atomic64_locks_test,
+    ],
+    env : ['ASAHI_SHIM_CHIP=g17p'],
+    suite : ['asahi'],
+  )
 
   # Strided SSBO word-field lowering: compile and submit across null,
   # mid-word, mid-record, last-word, >= 2^30 wraparound and nonzero-offset

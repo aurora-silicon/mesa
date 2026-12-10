@@ -390,7 +390,8 @@ struct hk_root_descriptor_table {
     * user shared memory leaves < 4 B below the 32 KiB threadgroup limit. */
    uint64_t shared_atomic64_locks;
 
-   /* hk_device::atomic64_locks, or 0 without 64-bit buffer atomics. */
+   /* hk_device::atomic64_locks, or 0 without 64-bit buffer or image
+    * atomics. */
    uint64_t atomic64_locks;
 };
 
