@@ -32,16 +32,48 @@ static void *test_ctx;
       }                                                                        \
    } while (0)
 
-static struct hk_cs *precomp_target_cs;
-static unsigned precomp_calls;
+static unsigned stamp_copy_calls;
 
 /* Stubs required only by unused paths in hk_sync.c. */
-struct hk_cs *
-hk_cmd_buffer_new_cs(struct hk_cmd_buffer *cmd, bool compute)
+void
+hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    (void)cmd;
-   (void)compute;
+   (void)cs;
    abort();
+}
+
+void
+hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_record_stamp_copies(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                       const struct hk_stamp_copy *copies, unsigned count)
+{
+   bool proven = true;
+   for (unsigned i = 0; i < count; ++i) {
+      if (!hk_primary_private_proof(copies[i].dst.bo, copies[i].dst.addr,
+                                    sizeof(uint64_t)))
+         proven = false;
+   }
+   stamp_copy_calls++;
+   hk_primary_private_begin(cmd, proven);
+   hk_primary_note_compute(cmd, cs);
+   cs->stats.cmds++;
+   hk_primary_private_end(cmd);
 }
 
 void
@@ -144,14 +176,13 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                     enum agx_barrier barrier, enum libagx_program idx,
                     void *data, size_t data_size)
 {
+   (void)cmd;
    (void)grid;
    (void)barrier;
    (void)idx;
    (void)data;
    (void)data_size;
-   precomp_calls++;
-   if (precomp_target_cs)
-      hk_primary_note_compute(cmd, precomp_target_cs);
+   abort();
 }
 
 static struct hk_cmd_buffer *
@@ -208,9 +239,9 @@ test_bda_buffer_transfer_accepted(void)
     * pages declared, while hk_sync_note_xfer_write still treats it as BDA. */
    for (unsigned i = 0; i < AGX_PRIMARY_WRITE_RANGES + 5; ++i) {
       const uint64_t off = (uint64_t)i * 0x10000u;
-      hk_sync_xfer_begin_dst(cmd, base + off, base + off + 0x4000u,
-                             device_address, ambiguous,
-                             !ambiguous && bda_private.primary_private);
+      hk_sync_xfer_begin_dst_primary(cmd, base + off, base + off + 0x4000u,
+                                     device_address, 0, true, ambiguous,
+                                     !ambiguous && bda_private.primary_private);
       hk_sync_note_xfer_write(cmd, cs);
       hk_primary_note_compute(cmd, cs);
       hk_sync_xfer_end(cmd);
@@ -226,9 +257,10 @@ test_bda_buffer_transfer_accepted(void)
    struct hk_cs *cs_shared = new_cdm_cs(cmd);
    struct hk_buffer bda_shared = bda_private;
    bda_shared.primary_private = false;
-   hk_sync_xfer_begin_dst(cmd, base + 0x4000u, base + 0x14000u, true,
-                          hk_primary_buffer_ambiguous(&bda_shared),
-                          bda_shared.primary_private);
+   hk_sync_xfer_begin_dst_primary(cmd, base + 0x4000u, base + 0x14000u, true,
+                                  0, true,
+                                  hk_primary_buffer_ambiguous(&bda_shared),
+                                  bda_shared.primary_private);
    hk_primary_note_compute(cmd, cs_shared);
    hk_sync_xfer_end(cmd);
    CHECK(cs_shared->primary_writes.observed);
@@ -257,8 +289,10 @@ test_sparse_and_ambiguous_transfers_refused(void)
    };
    CHECK(hk_primary_buffer_ambiguous(&sparse_va_buf));
    struct hk_cs *cs1 = new_cdm_cs(cmd);
-   hk_sync_xfer_begin_dst(cmd, dummy_va.addr, dummy_va.addr + 0x4000u, true,
-                          hk_primary_buffer_ambiguous(&sparse_va_buf), false);
+   hk_sync_xfer_begin_dst_primary(cmd, dummy_va.addr, dummy_va.addr + 0x4000u,
+                                  true, 0, true,
+                                  hk_primary_buffer_ambiguous(&sparse_va_buf),
+                                  false);
    hk_primary_note_compute(cmd, cs1);
    hk_sync_xfer_end(cmd);
    CHECK(cs1->primary_writes.incomplete);
@@ -281,8 +315,9 @@ test_sparse_and_ambiguous_transfers_refused(void)
       };
       CHECK(hk_primary_buffer_ambiguous(&sb));
       struct hk_cs *cs = new_cdm_cs(cmd);
-      hk_sync_xfer_begin_dst(cmd, 0x1610000000ull, 0x1610004000ull, false,
-                             hk_primary_buffer_ambiguous(&sb), false);
+      hk_sync_xfer_begin_dst_primary(cmd, 0x1610000000ull, 0x1610004000ull,
+                                     false, 0, true,
+                                     hk_primary_buffer_ambiguous(&sb), false);
       hk_primary_note_compute(cmd, cs);
       hk_sync_xfer_end(cmd);
       CHECK(cs->primary_writes.incomplete);
@@ -295,8 +330,10 @@ test_sparse_and_ambiguous_transfers_refused(void)
    };
    CHECK(hk_primary_image_ambiguous(&alias_img));
    struct hk_cs *cs_img = new_cdm_cs(cmd);
-   hk_sync_xfer_begin_dst(cmd, 0x1700000000ull, 0x1700010000ull, false,
-                          hk_primary_image_ambiguous(&alias_img), false);
+   hk_sync_xfer_begin_dst_primary(cmd, 0x1700000000ull, 0x1700010000ull, false,
+                                  0, true,
+                                  hk_primary_image_ambiguous(&alias_img),
+                                  false);
    hk_primary_note_compute(cmd, cs_img);
    hk_sync_xfer_end(cmd);
    CHECK(cs_img->primary_writes.incomplete);
@@ -416,8 +453,9 @@ test_query_pool_own_timestamps_and_helpers(void)
    CHECK(cmd->primary_private.depth == 0);
    CHECK(!cmd->primary_private.unproven);
 
-   /* Real hk_sync_write_timestamp() second end-stamp in a render pass must
-    * bracket libagx_copy_timestamp with a proven private scope using req.bo. */
+   /* Real hk_sync_write_timestamp() second end-stamp in a render pass queues
+    * a stamp copy preserving req.bo and hk_sync_flush_stamp_copies() launches
+    * it via hk_record_stamp_copies() inside a proven private scope. */
    cmd = new_v6_cmd();
    struct hk_cs *gfx = rzalloc(test_ctx, struct hk_cs);
    gfx->cmd = cmd;
@@ -433,9 +471,6 @@ test_query_pool_own_timestamps_and_helpers(void)
       .offset_B = 0,
    };
 
-   struct hk_cs *ts_cs = new_cdm_cs(cmd);
-   precomp_target_cs = ts_cs;
-   precomp_calls = 0;
    const struct agx_timestamp_req second = {
       .addr = pool_va.addr + 8,
       .bo = &private_pool_bo,
@@ -443,8 +478,19 @@ test_query_pool_own_timestamps_and_helpers(void)
       .offset_B = 8,
    };
    hk_sync_write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, second);
-   precomp_target_cs = NULL;
-   CHECK(precomp_calls == 1);
+   CHECK(cmd->sync.stamp_copy_count == 1);
+   CHECK(cmd->sync.stamp_copies[0].dst.bo == &private_pool_bo);
+   CHECK(cmd->sync.stamp_copies[0].dst.addr == pool_va.addr + 8);
+
+   struct hk_cs *ts_cs = new_cdm_cs(cmd);
+   ts_cs->sync.kind = HK_SYNC_STAMP;
+   cmd->current_cs.cs = ts_cs;
+   cmd->sync.pin_cs = true;
+   stamp_copy_calls = 0;
+   hk_sync_flush_stamp_copies(cmd);
+   cmd->sync.pin_cs = false;
+   CHECK(stamp_copy_calls == 1);
+   CHECK(cmd->sync.stamp_copy_count == 0);
    CHECK(ts_cs->primary_writes.observed);
    CHECK(!ts_cs->primary_writes.incomplete);
    CHECK(ts_cs->primary_writes.causes == 0);

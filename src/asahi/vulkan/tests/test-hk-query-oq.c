@@ -210,6 +210,16 @@ hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
 }
 
 void
+hk_queue_write_bo(struct hk_cmd_buffer *cmd, const struct agx_bo *bo,
+                  uint64_t address, uint32_t value, bool after_gfx)
+{
+   hk_primary_private_begin(
+      cmd, hk_primary_private_proof(bo, address, sizeof(value)));
+   hk_queue_write(cmd, address, value, after_gfx);
+   hk_primary_private_end(cmd);
+}
+
+void
 hk_g17p_meta_wait_addr(struct hk_cmd_buffer *cmd, uint64_t address,
                       uint32_t value)
 {
