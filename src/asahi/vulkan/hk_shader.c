@@ -9611,6 +9611,17 @@ has_custom_border(nir_builder *b, nir_tex_instr *tex)
                                   1, nir_type_bool1, false, false);
 }
 
+static nir_def *
+is_lazy_rgba4_border(nir_builder *b, nir_tex_instr *tex)
+{
+   nir_def *res =
+      nir_build_texture_query(b, tex, nir_texop_has_custom_border_color_agx, 1,
+                              nir_type_bool1, false, false);
+   nir_instr_as_tex(nir_def_instr(res))->backend_flags |=
+      HK_TEXTURE_FLAG_RGBA4_EMU_CLAMP_1;
+   return res;
+}
+
 static nir_deref_instr *
 hk_tex_sampler_deref(const nir_tex_instr *tex)
 {
@@ -9994,6 +10005,29 @@ hk_lower_custom_border_cf_list(nir_builder *b, struct exec_list *cf_list,
 
             b->cursor = nir_after_instr(&group[count - 1]->instr);
             nir_if *nif = nir_push_if(b, has_custom);
+
+            /* Lazy RGBA4 FLOAT_OPAQUE_BLACK descriptors keep native
+             * OPAQUE_BLACK in sw.sampler_index for non-emulating shaders and
+             * carry the OPAQUE_WHITE emulation slot in sw.border[0]. Inside
+             * the emulating branch only, re-sample with OPAQUE_WHITE when
+             * HK_BORDER_IS_LAZY_RGBA4_BIT is set. */
+            nir_def *is_lazy = is_lazy_rgba4_border(b, group[0]);
+            nir_if *lazy_if = nir_push_if(b, is_lazy);
+            nir_def *lazy_orig[HK_BORDER_COALESCE_MAX];
+            for (unsigned i = 0; i < count; ++i) {
+               nir_instr *clone_1 =
+                  nir_instr_clone(b->shader, &group[i]->instr);
+               nir_builder_instr_insert(b, clone_1);
+               nir_tex_instr *tex_1 = nir_instr_as_tex(clone_1);
+               tex_1->backend_flags |= HK_TEXTURE_FLAG_RGBA4_EMU_CLAMP_1;
+               lazy_orig[i] = &tex_1->def;
+            }
+            nir_pop_if(b, lazy_if);
+
+            nir_def *orig_1[HK_BORDER_COALESCE_MAX];
+            for (unsigned i = 0; i < count; ++i)
+               orig_1[i] = nir_if_phi(b, lazy_orig[i], orig[i]);
+
             nir_def *replaced[HK_BORDER_COALESCE_MAX];
             for (unsigned i = 0; i < count; ++i) {
                nir_tex_instr *tex = group[i];
@@ -10025,7 +10059,7 @@ hk_lower_custom_border_cf_list(nir_builder *b, struct exec_list *cf_list,
                    *
                    * Linear filtering is linear (duh), so lerping is compatible.
                    */
-                  replaced[i] = nir_flrp(b, clamp_to_0, orig[i], border);
+                  replaced[i] = nir_flrp(b, clamp_to_0, orig_1[i], border);
                   b->shader->info.flrp_lowered = false;
                } else {
                   /* For integers, just select componentwise since there is no
@@ -10033,7 +10067,7 @@ hk_lower_custom_border_cf_list(nir_builder *b, struct exec_list *cf_list,
                    * unfiltered in each component.
                    */
                   replaced[i] = nir_bcsel(
-                     b, nir_ieq(b, clamp_to_0, orig[i]), clamp_to_0, border);
+                     b, nir_ieq(b, clamp_to_0, orig_1[i]), clamp_to_0, border);
                }
             }
             nir_pop_if(b, nif);
@@ -10095,7 +10129,7 @@ hk_is_border_emulation_if(nir_if *nif, nir_tex_instr *tex_0,
    nir_scalar mask = nir_scalar_chase_alu_src(index, 1);
    nir_scalar c = nir_scalar_chase_alu_src(index, 0);
    if (!nir_scalar_is_const(mask) ||
-       nir_scalar_as_uint(mask) != HK_BORDER_IS_INT_BIT - 1)
+       nir_scalar_as_uint(mask) != HK_BORDER_INDEX_MASK)
       return false;
 
    nir_scalar cond =

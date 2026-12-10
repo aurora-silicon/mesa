@@ -2168,9 +2168,12 @@ g18g_const_clamp0_sampler(const nir_tex_instr *tex, nir_src *src, uint8_t *set,
 
    nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
    nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
-   if (nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) == 0x3fff)
+   if (nir_scalar_is_const(s0) &&
+       (nir_scalar_as_uint(s0) == 0x3fff || nir_scalar_as_uint(s0) == 0x1fff))
       s = s1;
-   else if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) == 0x3fff)
+   else if (nir_scalar_is_const(s1) &&
+            (nir_scalar_as_uint(s1) == 0x3fff ||
+             nir_scalar_as_uint(s1) == 0x1fff))
       s = s0;
    else
       return false;

@@ -1708,6 +1708,9 @@ lower_gen5_custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex,
 
       nir_def *border = load_resource_deref_desc(
          b, 1, 32, sampler, plane_offset_B + native.border, ctx);
+      nir_def *is_lazy = nir_ine_imm(
+         b, nir_iand_imm(b, clamp_0, HK_BORDER_IS_LAZY_RGBA4_BIT), 0);
+      border = nir_bcsel(b, is_lazy, nir_imm_int(b, 0), border);
       nir_def *tex_word0 = load_resource_deref_desc(
          b, 1, 32, texture, plane_offset_B + native.texture, ctx);
       nir_def *tex_type = nir_iand_imm(b, nir_ushr_imm(b, tex_word0, 13), 7);
@@ -1758,8 +1761,11 @@ lower_gen5_custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex,
 
       nir_def *border_val = nir_b2fN(b, compared, tex->def.bit_size);
       nir_def *is_interior = nir_ieq(b, &raw_zero->def, &raw_one->def);
-      replaced = nir_bcsel(b, is_interior, &ordinary_tex->def,
-                           nir_replicate(b, border_val, 4));
+      /* Lazy RGBA4 FLOAT_OPAQUE_BLACK samplers keep native OPAQUE_BLACK on
+       * ordinary_tex; shadow gather only targets depth formats (never RGBA4),
+       * so ordinary_tex is already exact when is_lazy is set. */
+      replaced = nir_bcsel(b, nir_ior(b, is_interior, is_lazy),
+                           &ordinary_tex->def, nir_replicate(b, border_val, 4));
    }
    nir_pop_if(b, NULL);
 
@@ -1866,7 +1872,14 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
          b, 1, 16, nir_src_as_deref(nir_src_for_ssa(sampler)),
          plane_offset_B + offs, ctx);
 
-      nir_def_replace(&tex->def, nir_ige_imm(b, res, 0));
+      if (tex->backend_flags & HK_TEXTURE_FLAG_RGBA4_EMU_CLAMP_1) {
+         nir_def_replace(
+            &tex->def,
+            nir_ine_imm(b, nir_iand_imm(b, res, HK_BORDER_IS_LAZY_RGBA4_BIT),
+                        0));
+      } else {
+         nir_def_replace(&tex->def, nir_ige_imm(b, res, 0));
+      }
       return true;
    }
 
@@ -1876,6 +1889,19 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
       nir_def *border = load_resource_deref_desc(
          b, 4, 32, nir_src_as_deref(nir_src_for_ssa(sampler)),
          plane_offset_B + offs, ctx);
+      nir_def *clamp_0 = load_resource_deref_desc(
+         b, 1, 16, nir_src_as_deref(nir_src_for_ssa(sampler)),
+         plane_offset_B + native.clamp_0_sampler_index, ctx);
+      nir_def *is_lazy = nir_ine_imm(
+         b, nir_iand_imm(b, clamp_0, HK_BORDER_IS_LAZY_RGBA4_BIT), 0);
+      nir_def *one_mask = nir_channel(b, border, 1);
+      nir_def *lazy_ch[4];
+      for (unsigned c = 0; c < 4; ++c) {
+         lazy_ch[c] = nir_bcsel(
+            b, nir_ine_imm(b, nir_iand_imm(b, one_mask, 1u << c), 0),
+            nir_imm_int(b, fui(1.0f)), nir_imm_int(b, 0));
+      }
+      border = nir_bcsel(b, is_lazy, nir_vec(b, lazy_ch, 4), border);
 
       nir_alu_type T = nir_alu_type_get_base_type(tex->dest_type);
       nir_def *kind = NULL;
@@ -1885,9 +1911,6 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
           * names the texel value, so it is converted rather than
           * reinterpreted; on a scaled view that is before the scale
           * division below. */
-         nir_def *clamp_0 = load_resource_deref_desc(
-            b, 1, 16, nir_src_as_deref(nir_src_for_ssa(sampler)),
-            plane_offset_B + native.clamp_0_sampler_index, ctx);
          nir_def *is_int = nir_ine_imm(
             b, nir_iand_imm(b, clamp_0, HK_BORDER_IS_INT_BIT), 0);
          nir_def *as_int = nir_u2f32(b, border);
@@ -1966,29 +1989,33 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
    if (sampler != NULL) {
       unsigned offs = native.sampler_index;
       bool clamp_to_0 = tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0;
+      bool rgba4_emu = tex->backend_flags & HK_TEXTURE_FLAG_RGBA4_EMU_CLAMP_1;
+      bool combined_bias =
+         (ctx->descriptor_generation == 9 ||
+          ctx->descriptor_generation == 10) &&
+         (tex->backend_flags & HK_TEXTURE_FLAG_COMBINED_BIAS);
 
-      if (clamp_to_0) {
-         offs = native.clamp_0_sampler_index;
-      }
-
-      if ((ctx->descriptor_generation == 9 ||
-           ctx->descriptor_generation == 10) &&
-          (tex->backend_flags & HK_TEXTURE_FLAG_COMBINED_BIAS)) {
+      if (rgba4_emu) {
+         offs = native.border + (combined_bias ? 2 : 0);
+      } else if (clamp_to_0) {
+         offs = combined_bias
+                   ? native.sampler +
+                        offsetof(struct hk_sampled_image_descriptor_sw,
+                                 g17p.unbiased_clamp_0_sampler_index)
+                   : native.clamp_0_sampler_index;
+      } else if (combined_bias) {
          offs = native.sampler +
-                (clamp_to_0
-                    ? offsetof(struct hk_sampled_image_descriptor_sw,
-                               g17p.unbiased_clamp_0_sampler_index)
-                    : offsetof(struct hk_sampled_image_descriptor_sw,
-                               g17p.unbiased_sampler_index));
+                offsetof(struct hk_sampled_image_descriptor_sw,
+                         g17p.unbiased_sampler_index);
       }
 
       nir_def *index = load_resource_deref_desc(
          b, 1, 16, nir_src_as_deref(nir_src_for_ssa(sampler)),
          plane_offset_B + offs, ctx);
       if (clamp_to_0)
-         index = nir_iand_imm(b, index, HK_BORDER_IS_INT_BIT - 1);
+         index = nir_iand_imm(b, index, HK_BORDER_INDEX_MASK);
 
-      if (!clamp_to_0) {
+      if (!clamp_to_0 && !rgba4_emu) {
          uint32_t set, binding;
          nir_def *idx;
          get_resource_deref_binding(b,
@@ -2013,9 +2040,10 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
       nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle, index);
    }
 
-   /* The HK descriptor selection is complete; do not leak a private flag
+   /* The HK descriptor selection is complete; do not leak private flags
     * into shared native texture-shape validation. */
-   tex->backend_flags &= ~HK_TEXTURE_FLAG_COMBINED_BIAS;
+   tex->backend_flags &=
+      ~(HK_TEXTURE_FLAG_COMBINED_BIAS | HK_TEXTURE_FLAG_RGBA4_EMU_CLAMP_1);
    return true;
 }
 

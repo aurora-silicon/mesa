@@ -3052,8 +3052,11 @@ test_lazy_rgba4_separate_slot(enum agx_chip chip, bool gen10)
       .data.pSampler = &sh,
    };
 
-   /* 1. Before any RGBA4 view: border_emulation == 0 -> native OPAQUE_BLACK
-    * slot with clamp_0 = -1. */
+   /* 1. Before any RGBA4 view (border_emulation == 0): descriptor carries BOTH
+    * slots -- native OPAQUE_BLACK in sw.sampler_index for non-emulating shaders
+    * and OPAQUE_WHITE in sw.border[0] with HK_BORDER_IS_LAZY_RGBA4_BIT in
+    * clamp_0 for emulating shaders (including separate samplers written before
+    * the first RGBA4 view). */
    p_atomic_set(&e->pdev.border_emulation, 0);
    uint8_t comb_before[256], samp_before[256];
    memset(comb_before, 0xaa, sizeof(comb_before));
@@ -3064,21 +3067,23 @@ test_lazy_rgba4_separate_slot(enum agx_chip chip, bool gen10)
    const struct hk_sampled_image_descriptor *db = (const void *)comb_before;
    const struct hk_sampled_image_descriptor *sb = (const void *)samp_before;
    assert(db->sw.sampler_index == 10);
-   assert(db->sw.clamp_0_sampler_index_or_negative == -1);
+   assert(db->sw.clamp_0_sampler_index_or_negative ==
+          (int16_t)(30 | HK_BORDER_IS_LAZY_RGBA4_BIT));
    assert(db->sw.g17p.unbiased_sampler_index == 11);
-   assert(db->sw.g17p.unbiased_clamp_0_sampler_index == 0);
+   assert(db->sw.g17p.unbiased_clamp_0_sampler_index == 31);
+   assert(db->sw.border[0] == (20u | (21u << 16)));
+   assert(db->sw.border[1] == 0x8u);
    assert(sb->sw.sampler_index == 10);
-   assert(sb->sw.clamp_0_sampler_index_or_negative == -1);
+   assert(sb->sw.clamp_0_sampler_index_or_negative ==
+          (int16_t)(30 | HK_BORDER_IS_LAZY_RGBA4_BIT));
+   assert(sb->sw.border[0] == (20u | (21u << 16)));
+   assert(sb->sw.border[1] == 0x8u);
 
-   uint8_t comb_before_snap[256];
-   memcpy(comb_before_snap, comb_before, sizeof(comb_before_snap));
-
-   /* 2. Mid-run RGBA4 view flips border_emulation 0 -> 1: the native slot is
-    * never patched in place, so prerecorded descriptors stay unchanged, while
-    * new descriptor writes pick up the separate OPAQUE_WHITE emulation slot. */
+   /* 2. Mid-run RGBA4 view flips border_emulation 0 -> 1: descriptors are
+    * creation-order invariant (byte-for-byte identical), so prerecorded CBs,
+    * combined samplers, and pre-flip separate samplers all remain valid. */
    p_atomic_set(&e->pdev.border_emulation, 1);
    assert(s.planes[0].hw == &rc_native && rc_native.index == 10);
-   assert(memcmp(comb_before, comb_before_snap, sizeof(comb_before)) == 0);
 
    uint8_t comb_after[256], samp_after[256];
    memset(comb_after, 0xaa, sizeof(comb_after));
@@ -3086,16 +3091,19 @@ test_lazy_rgba4_separate_slot(enum agx_chip chip, bool gen10)
    hk_GetDescriptorEXT(dev, &get_comb, sizeof(comb_after), comb_after);
    hk_GetDescriptorEXT(dev, &get_samp, sizeof(samp_after), samp_after);
 
-   const struct hk_sampled_image_descriptor *da = (const void *)comb_after;
-   const struct hk_sampled_image_descriptor *sa = (const void *)samp_after;
-   assert(da->sw.sampler_index == 20);
-   assert(da->sw.clamp_0_sampler_index_or_negative == 30);
-   assert(da->sw.g17p.unbiased_sampler_index == 21);
-   assert(da->sw.g17p.unbiased_clamp_0_sampler_index == 31);
-   assert(da->sw.border[0] == 0 && da->sw.border[1] == 0 &&
-          da->sw.border[2] == 0 && da->sw.border[3] == fui(1.0f));
-   assert(sa->sw.sampler_index == 20);
-   assert(sa->sw.clamp_0_sampler_index_or_negative == 30);
+   assert(memcmp(comb_before, comb_after, sizeof(comb_before)) == 0);
+   assert(memcmp(samp_before, samp_after, sizeof(samp_before)) == 0);
+
+   /* 3. Swizzled FLOAT_OPAQUE_BLACK (e.g. A4R4G4B4 mapping alpha to R):
+    * one_mask in sw.border[1] preserves the swizzled 1.0f channel. */
+   s.custom_border.float32[0] = 1.0f;
+   s.custom_border.float32[3] = 0.0f;
+   uint8_t samp_swiz[256];
+   memset(samp_swiz, 0xaa, sizeof(samp_swiz));
+   hk_GetDescriptorEXT(dev, &get_samp, sizeof(samp_swiz), samp_swiz);
+   const struct hk_sampled_image_descriptor *ss = (const void *)samp_swiz;
+   assert(ss->sw.border[0] == (20u | (21u << 16)));
+   assert(ss->sw.border[1] == 0x1u);
 
    destroy_env(e);
 }

@@ -300,27 +300,13 @@ unbiased_sampler_index(const struct hk_sampler *sampler, unsigned plane)
 }
 
 static void
-write_g17p_sampler_bias_mode(struct hk_sampled_image_descriptor_sw *sw,
-                             const struct hk_sampler *sampler, unsigned plane,
-                             bool use_rgba4_emu, bool emit_border)
-{
-   sw->g17p.lod_bias = sampler->mip_lod_bias;
-   if (plane == 0 && use_rgba4_emu && sampler->rgba4_emu_hw) {
-      sw->g17p.unbiased_sampler_index = sampler->rgba4_emu_unbiased
-                                           ? sampler->rgba4_emu_unbiased->index
-                                           : sampler->rgba4_emu_hw->index;
-   } else {
-      sw->g17p.unbiased_sampler_index = unbiased_sampler_index(sampler, plane);
-   }
-   sw->g17p.unbiased_clamp_0_sampler_index =
-      emit_border ? unbiased_sampler_index(sampler, 1) : 0;
-}
-
-static void
 write_g17p_sampler_bias(struct hk_sampled_image_descriptor_sw *sw,
                        const struct hk_sampler *sampler, unsigned plane)
 {
-   write_g17p_sampler_bias_mode(sw, sampler, plane, false, sampler->has_border);
+   sw->g17p.lod_bias = sampler->mip_lod_bias;
+   sw->g17p.unbiased_sampler_index = unbiased_sampler_index(sampler, plane);
+   sw->g17p.unbiased_clamp_0_sampler_index =
+      sampler->has_border ? unbiased_sampler_index(sampler, 1) : 0;
 }
 
 /* The G17P descriptor of a single-plane view, optionally with a single-plane
@@ -631,16 +617,11 @@ write_sampled_image_view_desc_general(
             plane_count =
                MIN2(plane_count, binding_layout->stride / native.stride);
 
-         const bool use_rgba4_emu =
-            sampler->lazy_rgba4 && sampler->rgba4_emu_hw &&
-            sampler->vk.base.device &&
-            p_atomic_read(&hk_device_physical(
-                             container_of(sampler->vk.base.device,
-                                          struct hk_device, vk))
-                             ->border_emulation) != 0;
-         const bool emit_border =
-            sampler->has_border && (!sampler->lazy_rgba4 || use_rgba4_emu);
-
+         /* Lazy RGBA4 FLOAT_OPAQUE_BLACK descriptors are creation-order
+          * invariant: planes[0] stays on native OPAQUE_BLACK for non-emulating
+          * shaders, while clamp_0 carries HK_BORDER_IS_LAZY_RGBA4_BIT and
+          * sw.border[0..1] carry the OPAQUE_WHITE emulation slot and 4-bit
+          * swizzled 1.0f mask for emulating shaders. */
          bool hw_valid = true;
          for (uint8_t plane = 0; plane < plane_count; plane++) {
             /* We need to replicate the last sampler plane out to all image
@@ -648,10 +629,7 @@ write_sampled_image_view_desc_general(
              * hk_CreateSampler in hk_sampler.c for more details.
              */
             uint8_t sampler_plane = MIN2(plane, sampler->plane_count - 1);
-            const struct hk_rc_sampler *hw =
-               (sampler_plane == 0 && use_rgba4_emu)
-                  ? sampler->rgba4_emu_hw
-                  : sampler->planes[sampler_plane].hw;
+            const struct hk_rc_sampler *hw = sampler->planes[sampler_plane].hw;
             if (!hw || hw->index >= (1 << 12)) {
                hw_valid = false;
                continue;
@@ -662,20 +640,21 @@ write_sampled_image_view_desc_general(
             desc[plane].sw.sampler_index =
                hk_sampler_descriptor_index(layout, hw->index);
             if (generation == 9 || generation == 10)
-               write_g17p_sampler_bias_mode(&desc[plane].sw, sampler,
-                                            sampler_plane, use_rgba4_emu,
-                                            emit_border);
+               write_g17p_sampler_bias(&desc[plane].sw, sampler, sampler_plane);
             else
                desc[plane].sw.sampler = hw->key;
             desc[plane].sw.lod_bias_fp16 = sampler->lod_bias_fp16;
             desc[plane].sw.clamp_0_sampler_index_or_negative = -1;
          }
 
-         if (hw_valid && emit_border) {
+         if (hw_valid && sampler->has_border) {
+            const uint16_t clamp_0_idx = hk_sampler_descriptor_index(
+               layout, sampler->planes[1].hw->index);
+            assert((clamp_0_idx & ~HK_BORDER_INDEX_MASK) == 0);
             desc[0].sw.clamp_0_sampler_index_or_negative =
-               hk_sampler_descriptor_index(layout,
-                                           sampler->planes[1].hw->index) |
-               (sampler->border_is_int ? HK_BORDER_IS_INT_BIT : 0);
+               clamp_0_idx |
+               (sampler->border_is_int ? HK_BORDER_IS_INT_BIT : 0) |
+               (sampler->lazy_rgba4 ? HK_BORDER_IS_LAZY_RGBA4_BIT : 0);
 
             assert(desc[0].sw.clamp_0_sampler_index_or_negative >= 0 &&
                    "we have a border colour");
@@ -684,8 +663,9 @@ write_sampled_image_view_desc_general(
                              sizeof(sampler->custom_border),
                           "fixed format");
 
-            memcpy(desc[0].sw.border, sampler->custom_border.uint32,
-                   sizeof(sampler->custom_border));
+            uint32_t border_words[4];
+            memcpy(border_words, sampler->custom_border.uint32,
+                   sizeof(border_words));
 
             if ((generation == 9 || layout->border_swizzle_from_image) &&
                 descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
@@ -695,12 +675,33 @@ write_sampled_image_view_desc_general(
 
                for (unsigned c = 0; c < 4; ++c) {
                   const unsigned code = (word >> (3 * c)) & 7;
-                  desc[0].sw.border[c] =
+                  border_words[c] =
                      code < 4
                         ? sampler->custom_border.uint32[code]
                         : code == 4 ? 0
                         : sampler->border_is_int ? 1 : fui(1.0f);
                }
+            }
+
+            if (sampler->lazy_rgba4 && sampler->rgba4_emu_hw) {
+               const uint16_t emu_hw = hk_sampler_descriptor_index(
+                  layout, sampler->rgba4_emu_hw->index);
+               const uint16_t emu_unbiased =
+                  sampler->rgba4_emu_unbiased
+                     ? sampler->rgba4_emu_unbiased->index
+                     : sampler->rgba4_emu_hw->index;
+               uint32_t one_mask = 0;
+               for (unsigned c = 0; c < 4; ++c) {
+                  if (border_words[c] == fui(1.0f))
+                     one_mask |= 1u << c;
+               }
+               desc[0].sw.border[0] =
+                  (uint32_t)emu_hw | ((uint32_t)emu_unbiased << 16);
+               desc[0].sw.border[1] = one_mask;
+               desc[0].sw.border[2] = 0;
+               desc[0].sw.border[3] = 0;
+            } else {
+               memcpy(desc[0].sw.border, border_words, sizeof(border_words));
             }
          }
       }
