@@ -3812,13 +3812,46 @@ agx_ilp_schedule(agx_context *ctx)
                   }
                }
             } else if (!dynamic || growth > 0) {
-               ilp_schedule_block(ctx, block, memctx, native_uniforms,
-                                  alu_latency, 16 * alu_latency, growth, 0,
-                                  NULL, false, true, AGX_ILP_FS_SAMPLE_HALVES,
-                                  copy ? AGX_ILP_M5_COPY_SAMPLES
-                                       : AGX_ILP_FS_HOIST_SAMPLES,
-                                  copy, loads > 0, false, false, false, false,
-                                  false, false, false, false, false, &dag_state);
+               bool scheduled = ilp_schedule_block(
+                  ctx, block, memctx, native_uniforms, alu_latency,
+                  16 * alu_latency, growth, 0, NULL, false, true,
+                  AGX_ILP_FS_SAMPLE_HALVES,
+                  copy ? AGX_ILP_M5_COPY_SAMPLES : AGX_ILP_FS_HOIST_SAMPLES,
+                  copy, loads > 0, false, false, false, false, false, false,
+                  false, false, false, &dag_state);
+               if (!scheduled && !copy && dynamic &&
+                   (m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d &&
+                   samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES) {
+                  /* When hoisting all samples together exceeds the growth
+                   * slack, fall back to a bounded in-flight sample window
+                   * inside the effective compute register budget so loop-body
+                   * texture gathers overlap instead of serializing 1-by-1. */
+                  static const unsigned sample_windows[] = {
+                     AGX_ILP_FS_HOIST_SAMPLES, 4, 3, 2,
+                  };
+                  signed sample_growth = ilp_dynamic_growth(
+                     program_peak, peak, load_budget,
+                     MIN2(sample_halves, AGX_ILP_FS_SAMPLE_HALVES) +
+                        AGX_ILP_FS_SAMPLE_SLACK);
+                  if (in_loop[block->index]) {
+                     const unsigned vec4_halves =
+                        4 * agx_size_align_16(AGX_SIZE_32);
+                     sample_growth = MIN2(
+                        sample_growth,
+                        (signed)(AGX_ILP_FS_HOIST_SAMPLES * vec4_halves));
+                  }
+                  if (sample_growth > 0) {
+                     for (unsigned w = 0;
+                          w < ARRAY_SIZE(sample_windows) && !scheduled; ++w) {
+                        scheduled = ilp_schedule_block(
+                           ctx, block, memctx, native_uniforms, alu_latency,
+                           16 * alu_latency, sample_growth, 0, NULL, false,
+                           true, AGX_ILP_FS_SAMPLE_HALVES, sample_windows[w],
+                           false, false, true, false, false, false, false,
+                           false, false, false, false, &dag_state);
+                     }
+                  }
+               }
             }
          }
          continue;
