@@ -217,13 +217,13 @@ TEST(M5FragSampleSchedule, ZeroHeadroomSkipsHoisting)
    ralloc_free(s.mem);
 }
 
-TEST(M5FragSampleSchedule, ShaderWideTightPeakBlocksLoopHoisting)
+TEST(M5FragSampleSchedule, LowerPressureLoopHoistsWhenOtherBlockNearStepTop)
 {
    /* Entry block peaks near the 104-half ceiling (35 live 32-bit values = 70
-    * halves + coords(4) + reserved(12) + 8-half texel = 94 halves), leaving
-    * < 8 halves of shader-wide headroom below the 96-half step cap, while the
-    * subsequent loop block itself has low local pressure. Hoisting must still
-    * be skipped across the shader. */
+    * halves + coords(4) + reserved(12) + 8-half texel = 94 halves), while the
+    * subsequent loop block itself has low local pressure. Per-block headroom
+    * lets the loop body hoist its 4 texture loads strictly inside the 104-half
+    * occupancy tier without dropping occupancy. */
    frag_schedule_shader s;
    frag_shader_init(&s, true);
 
@@ -268,7 +268,7 @@ TEST(M5FragSampleSchedule, ShaderWideTightPeakBlocksLoopHoisting)
 
    EXPECT_EQ(loads_before_first_fadd(s.body), 1u);
    agx_ilp_schedule(s.b->shader);
-   EXPECT_EQ(loads_before_first_fadd(s.body), 1u);
+   EXPECT_GE(loads_before_first_fadd(s.body), 4u);
 
    agx_ra(s.b->shader);
    EXPECT_FALSE(s.b->shader->ra_failed);
@@ -381,4 +381,108 @@ TEST(M5FragSampleSchedule, ChainedBindlessBatchesWhenOtherBlockAtStepTop)
    EXPECT_FALSE(s.b->shader->ra_failed);
    EXPECT_LE(s.b->shader->max_reg + 1u, 112u);
    ralloc_free(s.mem);
+}
+
+TEST(M5FragSampleSchedule, ChainedBindless12TapBatchInsideStepCap)
+{
+   /* 12-tap bindless descriptor-to-sample block (e.g. PCF shadow filter /
+    * multi-layer PBR) with another block near the 112-half step ceiling:
+    * lifting the samples <= 6 cap lets bounded windows batch >= 2 samples
+    * ahead of the first consumer without crossing the 112-half step. */
+   frag_schedule_shader s;
+   frag_shader_init(&s, false, true);
+   agx_builder *b = s.b;
+
+   b->cursor = agx_after_block(s.entry);
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index desc_base = agx_preload(b, agx_register(4, AGX_SIZE_64));
+   agx_instr *cc = agx_collect_to(b, coords, 2);
+   cc->src[0] = cx;
+   cc->src[1] = cy;
+
+   agx_index pressure[48];
+   for (unsigned i = 0; i < 48; ++i)
+      pressure[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 48; ++i)
+      acc = agx_fadd(b, acc, pressure[i]);
+
+   b->cursor = agx_after_block(s.body);
+   for (unsigned i = 0; i < 12; ++i) {
+      agx_index desc = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, desc, desc_base, agx_immediate(i * 4),
+                         AGX_FORMAT_I32, 0x1, 0, 0);
+      agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_load_to(b, texel, coords, agx_immediate(0),
+                          agx_immediate(0), desc, agx_zero(),
+                          agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
+                          0xf, false, false);
+      agx_instr *sp = agx_split(b, 4, texel);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+      acc = agx_fadd(b, acc, sp->dest[0]);
+   }
+   agx_unit_test(b, acc);
+
+   EXPECT_EQ(loads_before_first_fadd(s.body), 1u);
+   agx_ilp_schedule(s.b->shader);
+   EXPECT_GE(loads_before_first_fadd(s.body), 2u);
+
+   agx_ra(s.b->shader);
+   EXPECT_FALSE(s.b->shader->ra_failed);
+   EXPECT_LE(s.b->shader->max_reg + 1u, 112u);
+   ralloc_free(s.mem);
+}
+
+TEST(M5FragSampleSchedule, LoopWithNonCoherentDeviceLoadHoistsSamples)
+{
+   for (bool coherent : {false, true}) {
+      SCOPED_TRACE(coherent);
+      frag_schedule_shader s;
+      frag_shader_init(&s, true);
+      agx_builder *b = s.b;
+
+      b->cursor = agx_after_block(s.entry);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index ubo_base = agx_preload(b, agx_register(4, AGX_SIZE_64));
+      agx_instr *cc = agx_collect_to(b, coords, 2);
+      cc->src[0] = cx;
+      cc->src[1] = cy;
+
+      b->cursor = agx_after_block(s.body);
+      agx_index weight = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *ld = agx_device_load_to(b, weight, ubo_base, agx_immediate(0),
+                                         AGX_FORMAT_I32, 0x1, 0, 0);
+      ld->coherent = coherent;
+
+      agx_index sum = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_texture_load_to(b, texel, coords, agx_immediate(0),
+                             agx_immediate(0), agx_immediate(i), agx_zero(),
+                             agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
+                             0xf, false, false);
+         agx_instr *sp = agx_split(b, 4, texel);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+         sum = agx_fadd(b, sum, agx_fmul(b, sp->dest[0], weight));
+      }
+      agx_unit_test(b, sum);
+
+      EXPECT_EQ(loads_before_first_fadd(s.body), 1u);
+      agx_ilp_schedule(s.b->shader);
+      if (coherent)
+         EXPECT_EQ(loads_before_first_fadd(s.body), 1u);
+      else
+         EXPECT_GE(loads_before_first_fadd(s.body), 4u);
+
+      agx_ra(s.b->shader);
+      EXPECT_FALSE(s.b->shader->ra_failed);
+      EXPECT_LE(s.b->shader->max_reg + 1u, 104u);
+      ralloc_free(s.mem);
+   }
 }
