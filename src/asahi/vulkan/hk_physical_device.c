@@ -366,9 +366,9 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
       .EXT_robustness2 = true,
-      /* The G18G kernel admission only accepts standard MSAA sample
-       * positions; custom sample locations are rejected with ENOTSUPP. */
-      .EXT_sample_locations = dev->chip != AGX_CHIP_G18G,
+      /* G18G requires DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS so older G18G
+       * kernels that refuse non-default sample positions stay gated off. */
+      .EXT_sample_locations = hk_dev_has_sample_locations(dev),
       .EXT_sampler_filter_minmax = false,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
@@ -1920,10 +1920,10 @@ hk_get_device_properties(const struct agx_device *dev,
       .sampleLocationCoordinateRange[0] = 0.0f,
       .sampleLocationCoordinateRange[1] = 0.9375f,
       .sampleLocationSubPixelBits = 4,
-      /* Qualified on native AGX3, M5, and G13G (AGX2); other AGX2 parts stay
-       * off until qualified on hardware; G18G has no EXT_sample_locations. */
-      .variableSampleLocations =
-         agx_chip_has_variable_sample_locations(dev->chip),
+      /* Qualified on native AGX3, M5, G13G (AGX2), and G18G kernels
+       * advertising DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS; other AGX2 parts
+       * stay off until qualified on hardware. */
+      .variableSampleLocations = hk_dev_has_variable_sample_locations(dev),
 
       /* VK_EXT_shader_object */
       .shaderBinaryVersion = hk_shader_binary_version(dev->chip),
