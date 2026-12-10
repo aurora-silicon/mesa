@@ -4075,6 +4075,38 @@ agx_ilp_schedule(agx_context *ctx)
                      program_peak, peak, load_budget,
                      MIN2(sample_halves, AGX_ILP_FS_SAMPLE_HALVES) +
                         AGX_ILP_FS_SAMPLE_SLACK);
+                  if (m5_compute && !ctx->key->dev.emit_agx3d &&
+                      !m5_small_compute_samples && !ctx->ra_budget_cut &&
+                      load_budget < budget && load_budget > 4) {
+                     /* When a sampled compute cap constrains load_budget
+                      * (e.g. 144 halves), ilp_dynamic_growth() subtracts
+                      * AGX_ILP_FS_SAMPLE_SLACK (16) down to 128, leaving loops
+                      * near ~108 halves without enough room for even a 2-3
+                      * sample window. Allow the bounded sample ladder up to
+                      * load_budget - 4 under strict modeled RA demand so
+                      * texture gathers overlap without spilling. */
+                     const signed tight_sample_cap = (signed)load_budget - 4;
+                     const signed ra_peak =
+                        ra_size16 ? ilp_block_ra_demand(ctx, block, ra_size16,
+                                                        memctx)
+                                  : peak;
+                     if (tight_sample_cap > ra_peak && tight_sample_cap > peak) {
+                        const signed tight_growth = MIN2(
+                           MIN2(tight_sample_cap - peak,
+                                tight_sample_cap - ra_peak),
+                           (signed)(MIN2(sample_halves,
+                                         AGX_ILP_FS_SAMPLE_HALVES) +
+                                    AGX_ILP_FS_SAMPLE_SLACK));
+                        if (tight_growth > sample_growth) {
+                           sample_growth = tight_growth;
+                           if (ra_size16) {
+                              sample_cap = tight_sample_cap;
+                              sample_sizes = ra_size16;
+                              sample_strict_ra = true;
+                           }
+                        }
+                     }
+                  }
                   if (m5_small_compute_samples) {
                      sample_growth = 0;
                      if (m5_cs_step_ra_cap > 0 && ra_size16) {
