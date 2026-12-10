@@ -232,13 +232,16 @@ agx_resource_from_handle(struct pipe_screen *pscreen,
       return NULL;
    }
 
-   /* On legacy G15 kernels, compressed shared Z/S imports cannot be
-    * decompressed in place if bound for depth/stencil rendering (stencil or
-    * layered/MSAA depth would trip EOPNOTSUPP/ENOTSUPP). Reject
-    * PIPE_BIND_DEPTH_STENCIL at import while preserving sample-only imports. */
+   /* On legacy G15 kernels, a compressed shared Z/S import cannot be
+    * decompressed in place, and the kernel refuses compressed stencil and
+    * layered or multisampled compressed depth (EOPNOTSUPP/ENOTSUPP). Reject
+    * those layouts when bound for depth/stencil rendering. Single-sample,
+    * single-layer depth-only imports and sample-only imports stay. */
    if (agx_dev_g15_legacy_zls_compression_restricted(dev) &&
        rsc->modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED &&
-       (templat->bind & PIPE_BIND_DEPTH_STENCIL)) {
+       (templat->bind & PIPE_BIND_DEPTH_STENCIL) &&
+       (util_format_has_stencil(util_format_description(templat->format)) ||
+        templat->nr_samples > 1 || templat->array_size > 1)) {
       FREE(rsc);
       return NULL;
    }

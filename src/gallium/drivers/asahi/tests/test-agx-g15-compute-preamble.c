@@ -712,9 +712,10 @@ main(void)
    pipe_resource_reference(&c2, NULL);
    pipe_resource_reference(&z1, NULL);
 
-   /* On legacy G15, GPU_TILED_COMPRESSED dma-buf imports reject
-    * PIPE_BIND_DEPTH_STENCIL while preserving sample-only imports; 27.2 G15
-    * stays unchanged. */
+   /* On legacy G15, GPU_TILED_COMPRESSED dma-buf imports bound for
+    * depth/stencil reject stencil and layered or multisampled depth, while
+    * single-sample, single-layer depth and sample-only imports stay
+    * compressed; 27.2 G15 stays unchanged. */
    FILE *tmp = tmpfile();
    CHECK(tmp);
    int prime_fd = fileno(tmp);
@@ -746,13 +747,22 @@ main(void)
       };
       struct pipe_resource *ds_imp =
          screen->resource_from_handle(screen, &templ, &wh, 0);
-      if (expect_spill) {
+      if (expect_spill || import_fmts[i] == PIPE_FORMAT_Z32_FLOAT) {
          CHECK(ds_imp && agx_resource(ds_imp)->layout.compressed);
          pipe_resource_reference(&ds_imp, NULL);
       } else {
          CHECK(!ds_imp);
          struct drm_gem_close close_req = {.handle = gem_ds.handle};
          drmIoctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_req);
+      }
+
+      if (!expect_spill && import_fmts[i] == PIPE_FORMAT_Z32_FLOAT) {
+         struct pipe_resource layered = templ, msaa = templ;
+         layered.target = PIPE_TEXTURE_2D_ARRAY;
+         layered.array_size = 2;
+         msaa.nr_samples = msaa.nr_storage_samples = 4;
+         CHECK(!screen->resource_from_handle(screen, &layered, &wh, 0));
+         CHECK(!screen->resource_from_handle(screen, &msaa, &wh, 0));
       }
 
       struct drm_asahi_gem_create gem_s = {.size = 65536};
