@@ -117,7 +117,7 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
    const uint64_t previous_point = queue->drm.timeline_value;
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       struct vk_sync_wait *wait = &submit->waits[i];
-      if (hk_gpu_waits_take(dev, NULL, wait->sync, NULL))
+      if (hk_gpu_waits_take(dev, NULL, wait->sync, wait->wait_value, NULL))
          continue;
 
       assert(vk_sync_type_is_drm_syncobj(wait->sync->type));
@@ -140,9 +140,19 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
    if (queue->drm.timeline_value != previous_point)
       queue->drm.empty_wait_point = queue->drm.timeline_value;
 
-   /* The signals also cover these waits, which no ordinal names. */
+   /* The signals also cover these waits, which no ordinal names: binary
+    * signals get no record. Any wait transferred above is enforced by
+    * queue->drm.empty_wait_point, which every later submission on this queue
+    * carries as a kernel input sync until hk_queue_query_progress() observes
+    * it complete. Combined with the queue's current ordinals for earlier
+    * work, a timeline signal here stays ordered on this queue instead of
+    * permanently marking the timeline foreign (hk_gpu_waits.h). */
+   const unsigned ordered =
+      queue->sync.exact_prior && !queue->sib.used
+         ? HK_GPU_WAITS_ORDERED_TIMELINE
+         : 0;
    return hk_queue_finish_submit_signals(dev, queue, submit, 0, VK_SUCCESS,
-                                         false, 0, queue_signal_timeline);
+                                         ordered, 0, queue_signal_timeline);
 }
 
 /* The ray-query stage state of a G17P render whose vertex or fragment
@@ -2487,7 +2497,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    queue->drm.timeline_value += point_count;
    unsigned wait_count = 0;
 
-   /* Same-queue binary waits become prior floors (hk_gpu_waits.h). Only while
+   /* Same-queue waits become prior floors (hk_gpu_waits.h). Only while
     * every earlier submission stayed on the primary kernel queue with exact
     * ordinals continuing from the signal: not across a kernel queue
     * replacement, not after a sibling kernel queue has run, and not on
@@ -2526,7 +2536,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
 
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       /* The kernel rejects the submission if we try to wait on the same
-       * timeline semaphore at multiple points.
+       * timeline semaphore at multiple points: only the largest value of
+       * a timeline is waited for, which covers the others.
        *
        * TODO: Can we relax the UAPI?
        *
@@ -2547,10 +2558,15 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
 
          if (skip)
             continue;
-      } else if (hk_gpu_waits_take(dev, gpu_waits ? queue : NULL,
-                                   submit->waits[i].sync, wait_floor)) {
-         continue;
       }
+
+      /* Same-queue waits become prior floors. Without gpu_waits a binary
+       * wait still consumes its record, and needs no input sync once its
+       * producer has been observed complete. */
+      if (hk_gpu_waits_take(dev, gpu_waits ? queue : NULL,
+                            submit->waits[i].sync, submit->waits[i].wait_value,
+                            wait_floor))
+         continue;
 
       asahi_fill_sync(&syncs[wait_count++], submit->waits[i].sync,
                       submit->waits[i].wait_value);
@@ -3429,7 +3445,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const bool has_signals = submit->signal_count > 0;
    const bool forward_signals = has_signals && cumulative_signals &&
                                 !kernel_cumulative;
-   const bool binary_eligible = gpu_waits_ok && !sib_target;
+   /* The ordinals cover the signals on the primary kernel queue. */
+   const unsigned signals_ordered =
+      gpu_waits_ok && !sib_target ? HK_GPU_WAITS_ORDERED_ALL : 0;
    const bool completion_eligible =
       (cumulative_signals || queue->sync.serialize) &&
       (!sib_target || kernel_cumulative);
@@ -3487,7 +3505,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    }
    if (has_signals && !forward_signals) {
       result = hk_queue_finish_submit_signals(
-         dev, queue, submit, gpu_waits_token, result, binary_eligible,
+         dev, queue, submit, gpu_waits_token, result, signals_ordered,
          completion_eligible ? queue->drm.timeline_value : 0, NULL);
    }
    hk_cmd_pending_end(dev, pending, queue, result);
@@ -3516,7 +3534,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
     * forward, and the outputs keep their payloads. */
    if (forward_signals && !*untouched) {
       result = hk_queue_finish_submit_signals(
-         dev, queue, submit, 0, result, binary_eligible,
+         dev, queue, submit, 0, result, signals_ordered,
          completion_eligible ? queue->drm.timeline_value : 0,
          queue_signal_timeline);
    }
@@ -8561,16 +8579,19 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
  * command buffer that runs a packed run of render command buffers as one
  * render command. */
 #define HK_RENDER_PACK_MAX_PRE 16
+#define HK_RENDER_PACK_MAX_STAMPS 16
 
 struct hk_render_packet {
    struct hk_cmd_buffer cmd;
    struct hk_cs cs;
    struct hk_cs pre_cs[HK_RENDER_PACK_MAX_PRE];
    struct hk_cs post_cs[HK_HEAP_SLOTS];
+   struct hk_cs stamp_cs[HK_RENDER_PACK_MAX_STAMPS];
 };
 
 struct hk_render_pack_run {
    unsigned first, count, real_count;
+   unsigned overflow_stamps;
    bool ends_pass;
    bool first_multi;
    bool last_multi;
@@ -8807,6 +8828,15 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       if (first)
          hk_render_pack_run_start(&state, cmds[i], first);
       unsigned stamps = first ? hk_render_pack_stamp_slots(first) : 0;
+      /* An overflow stamp rides on queue->ts_carrier_bo, a compute command
+       * that holds only a barrier (AGX_RECORD_CDM_BARRIER_ONLY_COMMAND).
+       * Elsewhere the run stops at a member whose stamp has no slot. */
+      const bool overflow_stamps_ok =
+         agx_chip_native_or_m5(dev->dev.chip) &&
+         agx_chip_has_record(dev->dev.chip,
+                             AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) &&
+         !dev->dev.is_virtio &&
+         (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS);
       if (unlikely(dev->frame_anatomy))
          cmds[i]->render_pack.next_why = NULL;
       if (!first && i + 1 < n)
@@ -8869,7 +8899,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          if (!why && bs_post && run_post >= HK_HEAP_SLOTS)
             why = "post-graphics count";
          const struct util_dynarray *scissor = NULL, *zbias = NULL;
-         if (!why &&
+         if (!why && !hk_render_pack_inline_scissor_dbias(dev->dev.chip) &&
              (!hk_render_pack_array_prefix(&run.scissor->scissor,
                                            &bs->scissor, &scissor) ||
               !hk_render_pack_array_prefix(&run.zbias->depth_bias,
@@ -8882,9 +8912,31 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          if (!why && resources + bs->render_resources.size >
                         UINT16_MAX - sizeof(struct drm_asahi_render_program_v2))
             why = "render resources";
-         if (!why && !hk_render_pack_stamps_compatible(
-                        stamps, hk_render_pack_stamp_slots(bs)))
-            why = "timestamp slot";
+         const unsigned bs_stamps = hk_render_pack_stamp_slots(bs);
+         unsigned extra_stamps = 0;
+         unsigned next_stamps = stamps;
+         if (!why && bs_stamps) {
+            if (bs_stamps & 1u) {
+               /* Vertex-end precedes fragment-end: only bind onto p->cs when
+                * neither vtx_end nor end has been claimed by an earlier
+                * member and no stamp has overflowed yet. */
+               if (!(next_stamps & 3u) && !run.overflow_stamps)
+                  next_stamps |= 1u;
+               else
+                  extra_stamps++;
+            }
+            if (bs_stamps & 2u) {
+               if (!(next_stamps & 2u) && !run.overflow_stamps && !extra_stamps)
+                  next_stamps |= 2u;
+               else
+                  extra_stamps++;
+            }
+            if (extra_stamps &&
+                (!overflow_stamps_ok ||
+                 run.overflow_stamps + extra_stamps >
+                    HK_RENDER_PACK_MAX_STAMPS))
+               why = "timestamp slot";
+         }
          const uint64_t target =
             why ? 0 : hk_render_pack_link_target(dev, cmds[b], bs);
          if (!why && !target)
@@ -8930,7 +8982,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          }
          resources += bs->render_resources.size;
          hk_render_pack_run_join(&state, cmds[prev], cmds[b], bs);
-         stamps |= hk_render_pack_stamp_slots(bs);
+         stamps = next_stamps;
+         run.overflow_stamps += extra_stamps;
          prev = b;
          run.count += step;
          run.real_count++;
@@ -9040,6 +9093,17 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    struct vk_command_buffer **commands = NULL;
    struct hk_cs *slice_cs_buf = NULL;
    if (run_count) {
+      bool need_ts_carrier = false;
+      for (unsigned r = 0; r < run_count; ++r) {
+         if (runs[r].overflow_stamps) {
+            need_ts_carrier = true;
+            break;
+         }
+      }
+      if (need_ts_carrier && hk_queue_ensure_ts_carrier(dev, queue) != VK_SUCCESS)
+         run_count = 0;
+   }
+   if (run_count) {
       commands = hk_queue_pack_scratch(&queue->rpack.commands, total_commands,
                                        sizeof(*commands));
       if (total_slice_cs)
@@ -9131,7 +9195,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       unsigned added = 0;
       struct hk_cs *last_cdm[HK_SYNC_NUM_KINDS] = {0};
       uint8_t carried_req[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ] = {0};
-      unsigned n_pre = 0, n_post = 0;
+      unsigned n_pre = 0, n_post = 0, n_stamps = 0;
+      struct agx_timestamp_req overflow_reqs[HK_RENDER_PACK_MAX_STAMPS];
       bool ok = true;
       for (unsigned m = 0; ok && m < run->count; ++m) {
          const struct hk_cmd_buffer *source = cmds[run->first + m];
@@ -9227,8 +9292,26 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
              * The final list below assigns the actual sequence numbers. */
             dst->sync.seq = HK_RENDER_PACK_MAX_PRE + 1 + n_post;
          }
+         const struct agx_timestamp_req saved_vtx_end = p->cs.timestamp.vtx_end;
+         const struct agx_timestamp_req saved_end = p->cs.timestamp.end;
+         bool overflow_vtx = false, overflow_end = false;
+         if (item->timestamp.vtx_end.handle &&
+             (saved_vtx_end.handle || saved_end.handle || n_stamps)) {
+            assert(n_stamps < HK_RENDER_PACK_MAX_STAMPS);
+            overflow_reqs[n_stamps++] = item->timestamp.vtx_end;
+            overflow_vtx = true;
+         }
+         if (item->timestamp.end.handle && (saved_end.handle || n_stamps)) {
+            assert(n_stamps < HK_RENDER_PACK_MAX_STAMPS);
+            overflow_reqs[n_stamps++] = item->timestamp.end;
+            overflow_end = true;
+         }
          ok = hk_render_pack_add(&p->cmd, &p->cs, source, item, added == 0,
                                  added + 1 == run->real_count, &preceding);
+         if (overflow_vtx)
+            p->cs.timestamp.vtx_end = saved_vtx_end;
+         if (overflow_end)
+            p->cs.timestamp.end = saved_end;
          added++;
          const bool skip_tail_req = (m + 1 == run->count && run->last_multi);
          if (!skip_tail_req) {
@@ -9258,12 +9341,15 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          run_count = 0;
          break;
       }
+      /* The carriers are exactly the overflow stamps the run was planned
+       * with, which only overflow_stamps_ok admits. */
+      assert(n_stamps == run->overflow_stamps);
       if (run->ends_pass)
          p->cs.g17p_pass_ends = true;
       p->cs.uploaded_scissor = run->scissor->uploaded_scissor;
       p->cs.uploaded_zbias = run->zbias->uploaded_zbias;
       hk_render_pack_finish(&p->cmd, &p->cs);
-      if (n_pre || n_post) {
+      if (n_pre || n_post || n_stamps) {
          list_inithead(&p->cmd.control_streams);
          uint32_t seq = 0;
          for (unsigned j = 0; j < n_pre; ++j) {
@@ -9274,7 +9360,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             p->cmd.sync.last_any[HK_SYNC_CDM] = &p->pre_cs[j];
          }
          p->cs.sync.seq = ++seq;
-         p->cs.sync.heap_slot = 0;
+         if (n_pre || n_post)
+            p->cs.sync.heap_slot = 0;
          if (n_pre) {
             p->cs.sync.dep[HK_SYNC_CDM].cut = &p->pre_cs[n_pre - 1];
             p->cs.sync.dep_ta[HK_SYNC_CDM].cut = &p->pre_cs[n_pre - 1];
@@ -9289,6 +9376,35 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                u_foreach_bit(k, p->post_cs[j].sync.kind)
                   p->cmd.sync.last[k][HK_SYNC_CDM] = &p->post_cs[j];
                p->cmd.sync.last_any[HK_SYNC_CDM] = &p->post_cs[j];
+            }
+         }
+         if (n_stamps) {
+            assert(queue->ts_carrier_bo);
+            const size_t carrier_len =
+               AGX3_CDM_BARRIER_SIZE + AGX3_CDM_STREAM_TERMINATE_SIZE;
+            void *carrier_cpu = agx_bo_map(queue->ts_carrier_bo);
+            for (unsigned j = 0; j < n_stamps; ++j) {
+               struct hk_cs *scs = &p->stamp_cs[j];
+               memset(scs, 0, sizeof(*scs));
+               scs->type = HK_CS_CDM;
+               scs->cmd = &p->cmd;
+               scs->addr = queue->ts_carrier_bo->va->addr;
+               scs->start = carrier_cpu;
+               scs->current = (uint8_t *)carrier_cpu + carrier_len;
+               scs->end = scs->current;
+               scs->timestamp.end = overflow_reqs[j];
+               scs->sync.seq = ++seq;
+               scs->sync.kind = HK_SYNC_STAMP;
+               scs->sync.dep[HK_SYNC_VDM].cut = &p->cs;
+               scs->sync.dep_ta[HK_SYNC_VDM].cut = &p->cs;
+               if (j > 0) {
+                  scs->sync.dep[HK_SYNC_CDM].cut = &p->stamp_cs[j - 1];
+                  scs->sync.dep_ta[HK_SYNC_CDM].cut = &p->stamp_cs[j - 1];
+               }
+               list_addtail(&scs->node, &p->cmd.control_streams);
+               u_foreach_bit(k, scs->sync.kind)
+                  p->cmd.sync.last[k][HK_SYNC_CDM] = scs;
+               p->cmd.sync.last_any[HK_SYNC_CDM] = scs;
             }
          }
       }

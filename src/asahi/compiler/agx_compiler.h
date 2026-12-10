@@ -37,6 +37,12 @@ extern "C" {
  */
 #define AGX_M5_RT_REGISTER_BUDGET 160u
 
+/* Register budget, in halves, of AGX3B (G17P) compute kernels that use native
+ * ray traversal: 144 halves admits 704 resident threads/core (vs 512 at 192
+ * halves, +37.5% resident waves) to hide BVH traversal latency.
+ */
+#define AGX_AGX3B_RT_REGISTER_BUDGET 144u
+
 /* u0-u255 inclusive, as pairs of 16-bits */
 #define AGX_NUM_UNIFORMS (512)
 
@@ -1370,12 +1376,20 @@ bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
 /* Whether an M5 main-program FADD/FMUL/FFMA is a native uniform-operand form
  * (agx3_uniform_float_encode). */
 bool agx3_m5_float_native_uniform(const agx_context *ctx, const agx_instr *I);
+bool agx3_float_native_uniform(const agx_context *ctx, const agx_instr *I);
 
 /* Whether replacing source s of an M5 main-program FADD/FMUL/FFMA with
  * `uniform` gives a native uniform-operand form (agx3_uniform_float_encode). */
 bool agx3_m5_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
                                    unsigned s, unsigned uniform,
                                    enum agx_size size);
+
+/* Whether replacing source s of an AGX3B main-program float ALU op with
+ * `uniform` gives a native uniform-operand form (agx3_uniform_float_encode /
+ * agx3_uniform_half_encode). */
+bool agx3b_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
+                                 unsigned s, unsigned uniform,
+                                 enum agx_size size);
 
 /* Whether an M5 main-program 32-bit ICMPSEL is a native uniform-operand form
  * (agx3_isel_encode). */
@@ -1448,6 +1462,10 @@ void agx_opt_promote_m5_float_constants(agx_context *ctx);
 void agx_dce(agx_context *ctx, bool partial);
 void agx_pressure_schedule(agx_context *ctx);
 void agx_hoist_loads(agx_context *ctx);
+bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
+                                 int64_t *end_out, unsigned *total_shift_out);
+bool agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B);
+bool agx3_order_fragment_device_loads(agx_context *ctx);
 void agx_ilp_schedule(agx_context *ctx);
 int agx_ilp_m5_device_load_cap(int program_peak);
 unsigned agx3_register_budget(agx_context *ctx);
@@ -1539,6 +1557,7 @@ bool agx_m5_fragment_remat_better(const struct agx_shader_info *base,
 bool agx_unroll_tie_prefers_narrower(const struct agx_shader_info *base,
                                      const struct agx_shader_info *cand);
 
+unsigned agx_spill_min_registers(const agx_context *ctx);
 void agx_spill(agx_context *ctx, unsigned k, bool remat_only);
 bool agx_fold_agx3_spill_constant_phis(agx_context *ctx);
 void agx_repair_ssa(agx_context *ctx);
@@ -1781,6 +1800,9 @@ void agx_liveness_ins_update(struct u_sparse_bitset *live, agx_instr *I);
 bool agx_nir_opt_preamble(nir_shader *s, unsigned *sizes, bool g17p,
                           bool agx3c,
                           const nir_opt_peephole_select_options *flatten);
+bool agx_nir_opt_preamble_ex(nir_shader *s, unsigned *sizes, bool g17p,
+                             bool agx3c, bool agx3d,
+                             const nir_opt_peephole_select_options *flatten);
 bool agx_nir_export_select_flags_as_halves(nir_shader *s, bool branches);
 bool agx_nir_cancel_preamble_fneg(nir_shader *s, unsigned reserved);
 bool agx_nir_remove_unused_preamble_exports(nir_shader *s, unsigned reserved);
@@ -1798,8 +1820,9 @@ bool agx_nir_shrink_high_zero_hi_preamble_exports(nir_shader *s, unsigned reserv
 bool agx_nir_place_preamble_handles_low(nir_shader *s, unsigned reserved,
                                          unsigned exports_end,
                                          unsigned *allocated,
-                                         bool load_bases, bool branch_flags,
-                                         bool select_flags);
+                                         bool load_bases, bool store_bases,
+                                         bool branch_flags, bool select_flags,
+                                         bool reg_cmp_flags);
 bool agx_nir_place_preamble_bases_low(nir_shader *nir, unsigned reserved,
                                       unsigned exports_end,
                                       unsigned *allocated_inout);
@@ -1820,6 +1843,8 @@ void agx_lower_agx3_mixed_width_unary(agx_context *ctx);
 void agx_lower_m5_alu_operands(agx_context *ctx);
 bool agx_lower_agx3c_unsupported_operands(agx_context *ctx);
 bool agx_lower_agx3_g18g_half_icmpsel(agx_context *ctx);
+unsigned agx_sampled_compute_cap_for_ctx(const agx_context *ctx,
+                                         unsigned *level_inout);
 
 struct agx_cycle_estimate {
    /* ALU throughput */

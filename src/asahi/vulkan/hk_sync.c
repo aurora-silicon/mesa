@@ -2317,10 +2317,32 @@ static void
 stamp_carrier_launch_cs(struct hk_cmd_buffer *cmd, struct hk_cs **slot)
 {
    struct hk_cs *cs = *slot;
-   if (!agx_chip_native_or_g18g(hk_cmd_buffer_device(cmd)->dev.chip) || !cs ||
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!agx_chip_native_or_g18g(dev->dev.chip) || !cs ||
        (!cs->timestamp.start.handle && !cs->timestamp.end.handle) ||
        cs->stats.cmds || cs->stats.flushes || cs->imm_writes.size)
       return;
+
+   /* Where the chip completes a compute command that holds nothing but a
+    * strong CDM barrier (flags=0x5) and the stream terminate (emitted at
+    * command buffer end), that is the carrier (matching
+    * queue->ts_carrier_bo), avoiding a 64-thread meta-fill shader dispatch and
+    * scratch pool allocation per stamp. Elsewhere the carrier keeps the
+    * launch: on G15S the barrier-only command never completes
+    * (AGX_RECORD_CDM_BARRIER_ONLY_COMMAND). */
+   if (agx_chip_has_record(dev->dev.chip,
+                           AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) &&
+       cs->current && cs->end &&
+       (size_t)(cs->end - cs->current) >= AGX3_CDM_BARRIER_SIZE) {
+      const struct agx3_cdm_barrier_info barrier = {
+         .chip = dev->dev.chip,
+         .flags = 0x5,
+      };
+      if (agx3_cdm_barrier_pack(&barrier, cs->current)) {
+         cs->current += AGX3_CDM_BARRIER_SIZE;
+         return;
+      }
+   }
 
    struct agx_ptr scratch = hk_pool_alloc(cmd, 16, 16);
    if (!scratch.gpu)
@@ -2661,6 +2683,11 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
       into->sync.brl_transition = true;
    }
    into->sync.kind |= from->sync.kind;
+   /* A pure ring-heap-slot reset that takes in other work, such as the query
+    * availability written after its render or a query copy, is no longer
+    * pure: submission must not defer it behind later CDM work, which may
+    * wait for what the other work writes (a WAIT copy polls availability). */
+   into->sync.heap_reset_only &= from->sync.heap_reset_only;
    into->sync.depth_only_pre_gfx &= from->sync.depth_only_pre_gfx;
    if (from->sync.heap_slot) {
       assert(!into->sync.heap_slot ||
@@ -3616,6 +3643,8 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
    /* Drain queued immediate writes before choosing the timestamp carrier so a
     * G18G stream rotation during drain cannot leave the end stamp on an
     * earlier stream before the writes execute. */
+   if (cmd->current_cs.cs && unlikely(cmd->current_cs.cs->pending_indirect.size))
+      hk_flush_pending_indirect(cmd, cmd->current_cs.cs);
    if (cmd->current_cs.cs && cmd->current_cs.cs->imm_writes.size)
       hk_dispatch_imm_writes(cmd, cmd->current_cs.cs);
 
@@ -3706,6 +3735,10 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
    if (!tail && !start_stamps_ordered(cmd)) {
       st->lead_ts = req;
       st->lead_scope = src_kinds ? scope : HK_SYNC_QRESET;
+      if (cmd->render_pack.head_open &&
+          cmd->render_pack.head_epoch + 1 == cmd->sync.epoch) {
+         cmd->render_pack.head_epoch = cmd->sync.epoch;
+      }
       return;
    }
 
@@ -4734,6 +4767,9 @@ resolve_exact_vdm_ta_bloom(const struct submit_state *ss,
    uint64_t v_base = resolve_absolute(ss, t, HK_SYNC_VDM);
    u_foreach_bit(k, kind)
       v_base = MAX2(v_base, ss->carry_abs[k][HK_SYNC_VDM]);
+   /* A semaphore wait lowered to the floor (hk_gpu_waits.h) orders the vertex
+    * half too: no input sync holds it, and no image barrier need name it. */
+   v_base = MAX2(v_base, q->wait_floor[HK_SYNC_VDM]);
 
    uint64_t v_img_cap =
       ss->carry_abs[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_VDM];
