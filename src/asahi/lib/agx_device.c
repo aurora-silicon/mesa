@@ -1131,12 +1131,12 @@ agx_open_device(void *memctx, struct agx_device *dev)
          goto fail;
       }
 
-      /* Two kernels report the DRM name "aurora": stock drm/asahi (aurora.ko,
-       * majors below 3), which takes the native asahi_drm.h path below, and
-       * drm/aurora, whose UAPI 3 aurora_drm.h describes from 3.1 (3.0 refuses
-       * its render and compute flags). A later major is neither. */
-      const bool aurora_v2 = !strcmp(version->name, "aurora") &&
-                             version->version_major >= 3;
+      /* drm/aurora reports "aurora-agx" and takes UAPI 3 (aurora_drm.h) from
+       * 3.1 (3.0 refuses its render and compute flags); a later major is
+       * refused. Stock drm/asahi reports "aurora" (or "asahi") at any major
+       * and takes the native asahi_drm.h path below. */
+      const bool aurora_v2 =
+         !strcmp(version->name, AGX_DRM_DRIVER_NAME_AURORA);
       if (aurora_v2 &&
           (version->version_major != 3 || version->version_minor < 1)) {
          fprintf(stderr, "Unsupported Aurora DRM UAPI version %d.%d\n",
