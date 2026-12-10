@@ -633,9 +633,11 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
        * larger. Refuse only a smaller BO. The borrowed local path keeps
        * exact equality: its BO size is this very call's rounded request,
        * so any difference there is a caller bug, not granularity. */
+      const unsigned required_flags =
+         local_allocation ? (flags & ~AGX_BO_SHAREABLE) : flags;
       if (mem->bo == NULL || mem->bo->size < aligned_size ||
           (local_allocation && mem->bo->size != aligned_size) ||
-          (flags & ~mem->bo->flags)) {
+          (required_flags & ~mem->bo->flags)) {
          if (mem->bo != NULL)
             agx_bo_unreference(&dev->dev, mem->bo);
          result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);

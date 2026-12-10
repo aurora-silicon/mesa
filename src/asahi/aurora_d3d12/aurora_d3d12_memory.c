@@ -161,12 +161,19 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
    byte_size = align_up_u64(byte_size, 65536u);
    heap->size = byte_size;
 
-   /* Every WDDM heap backing is zero-copy imported into Honeykrisp via
-    * AGX_D3DKMT_LOCAL_ALLOCATION_TAG, which requires AGXW_ALLOC_SHAREABLE. */
-   uint32_t kmd_flags = AURORA_AGXW_ALLOC_SHAREABLE;
+   bool want_primary = hdesc && (hdesc->Flags & D3D12DDI_HEAP_FLAG_PRIMARY);
+   bool want_shared =
+      want_primary ||
+      (rdesc && (rdesc->Flags & D3D12DDI_RESOURCE_FLAG_0003_CROSS_ADAPTER)) ||
+      (hdesc && (hdesc->Flags & D3D12DDI_HEAP_FLAG_COHERENT_SYSTEMWIDE));
+   bool cpu_mappable =
+      hdesc && (hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE ||
+                hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK);
+   uint32_t kmd_flags = (cpu_mappable && !want_shared)
+      ? AURORA_AGXW_ALLOC_VM_PRIVATE
+      : AURORA_AGXW_ALLOC_SHAREABLE;
    if (hdesc && hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK)
       kmd_flags |= AURORA_AGXW_ALLOC_WRITEBACK;
-   bool want_primary = hdesc && (hdesc->Flags & D3D12DDI_HEAP_FLAG_PRIMARY);
    if (want_primary) {
       heap->is_primary = true;
       bool bgra_primary = rdesc && rdesc->ResourceType == D3D12DDI_RT_TEXTURE2D &&
@@ -188,10 +195,6 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
          heap->size = byte_size;
       }
    }
-   if (rdesc && (rdesc->Flags & D3D12DDI_RESOURCE_FLAG_0003_CROSS_ADAPTER))
-      kmd_flags |= AURORA_AGXW_ALLOC_SHAREABLE;
-   if (hdesc && (hdesc->Flags & D3D12DDI_HEAP_FLAG_COHERENT_SYSTEMWIDE))
-      kmd_flags |= AURORA_AGXW_ALLOC_SHAREABLE;
    heap->kmd_flags = kmd_flags;
 
    /* Pack standard_desc for shareable/primary 2D textures (DWM/DXGI scanout). */
