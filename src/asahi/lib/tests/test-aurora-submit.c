@@ -5,8 +5,9 @@
  * Host unit tests for agx_aurora_v2_submit() against the drm/aurora KICK
  * contract (struct drm_aurora_kick: one KICK per submission, retries go on,
  * refusals change nothing, other failures resync to ring_cons), and for the
- * translation of DRM_ASAHI_SET_COMPUTE_RESOURCES into DRM_AURORA_SUB_RESOURCES
- * and of the render and compute flags, and the refusal of helper programs.
+ * translation of DRM_ASAHI_SET_COMPUTE_RESOURCES and
+ * DRM_ASAHI_SET_RENDER_RESOURCES into DRM_AURORA_SUB_RESOURCES and of the
+ * render and compute flags, and the refusal of helper programs.
  */
 
 #include <assert.h>
@@ -838,6 +839,182 @@ test_no_query_access(void)
    }
 }
 
+static void
+stream_render(struct cmd_stream *cs, unsigned i)
+{
+   struct drm_asahi_cmd_render r = {
+      .vdm_ctrl_stream_base = 0x20000ull + i * 0x100ull,
+      .width_px = 64,
+      .height_px = 64,
+      .layers = 1,
+      .samples = 1,
+   };
+   stream_push(cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+}
+
+static struct drm_asahi_render_program
+test_render_program(unsigned i)
+{
+   return (struct drm_asahi_render_program){
+      .stage = i & 1,
+      .primary_bytes = 128 * (i + 1),
+      .secondary_bytes = 16 * i,
+      .linked_bytes = 8 * i,
+      .minimum_primary_bytes = 32 * i,
+      .auxiliary_count = (i & 1) ? i : 0,
+      .threadgroup_bytes = (i & 1) ? 256 * i : 0,
+      .imageblock_bytes = (i & 1) ? 1024 * i : 0,
+      .multisample_bytes = (i & 1) ? 64 * i : 0,
+   };
+}
+
+/* Decoded view of one render packet in the (unwrapped) test ring. */
+struct ring_render {
+   uint32_t size;
+   bool has_resources;
+   struct drm_aurora_sub_hdr sub;
+   struct drm_aurora_render_program progs[400];
+};
+
+static uint32_t
+ring_read_render(const uint8_t *ring, uint32_t off, struct ring_render *out)
+{
+   struct drm_aurora_pkt_hdr hdr;
+   memset(out, 0, sizeof(*out));
+   memcpy(&hdr, ring + off, sizeof(hdr));
+   assert(hdr.type == DRM_AURORA_PKT_RENDER && hdr.flags == 0);
+   assert(hdr.size_bytes % 8 == 0 && hdr.size_bytes <= DRM_AURORA_MAX_PKT_BYTES);
+   out->size = hdr.size_bytes;
+   uint32_t p = off + sizeof(hdr) + sizeof(struct drm_aurora_pkt_render);
+   while (p < off + hdr.size_bytes) {
+      struct drm_aurora_sub_hdr sub;
+      memcpy(&sub, ring + p, sizeof(sub));
+      assert(sub.size_bytes % 8 == 0 && p + sub.size_bytes <= off + hdr.size_bytes);
+      if (sub.type == DRM_AURORA_SUB_RESOURCES) {
+         assert(!out->has_resources);
+         out->has_resources = true;
+         out->sub = sub;
+         assert(sub.count <= 400);
+         assert(sub.size_bytes == sizeof(sub) + sub.count * sizeof(out->progs[0]));
+         memcpy(out->progs, ring + p + sizeof(sub),
+                sub.count * sizeof(out->progs[0]));
+      }
+      p += sub.size_bytes;
+   }
+   assert(p == off + hdr.size_bytes);
+   return off + hdr.size_bytes;
+}
+
+static void
+check_render_resources(const struct ring_render *rr, unsigned count)
+{
+   assert(rr->has_resources);
+   assert(rr->sub.count == count);
+   for (unsigned i = 0; i < count; i++) {
+      const struct drm_asahi_render_program want = test_render_program(i);
+      const struct drm_aurora_render_program *got = &rr->progs[i];
+      assert(got->stage == want.stage);
+      assert(got->primary_bytes == want.primary_bytes);
+      assert(got->secondary_bytes == want.secondary_bytes);
+      assert(got->linked_bytes == want.linked_bytes);
+      assert(got->minimum_primary_bytes == want.minimum_primary_bytes);
+      assert(got->auxiliary_count == want.auxiliary_count);
+      assert(got->threadgroup_bytes == want.threadgroup_bytes);
+      assert(got->imageblock_bytes == want.imageblock_bytes);
+      assert(got->multisample_bytes == want.multisample_bytes);
+      assert(got->flags == 0);
+   }
+}
+
+/* 12. SET_RENDER_RESOURCES applies to every following render command of the
+ *     submit until the next one replaces it; an empty list clears it. It is
+ *     refused without DRM_AURORA_FEAT_RENDER_RESOURCES, or when malformed. */
+static void
+test_render_resources(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+   struct drm_asahi_render_program progs[3] = {
+      test_render_program(0), test_render_program(1), test_render_program(2)};
+
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_SET_RENDER_RESOURCES, progs, sizeof(progs[0]));
+   stream_render(&cs, 0);
+   assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
+   assert(dev.aurora_v2->queues[0].prod_bytes == 0 && m.kick_calls == 0);
+   teardown_device_and_queue(&dev);
+
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.feat_compat = DRM_AURORA_FEAT_RENDER_RESOURCES;
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_SET_RENDER_RESOURCES, progs, sizeof(progs[0]) + 4);
+   stream_render(&cs, 0);
+   assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
+   assert(dev.aurora_v2->queues[0].prod_bytes == 0 && m.kick_calls == 0);
+
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_SET_RENDER_RESOURCES, progs, 2 * sizeof(progs[0]));
+   stream_render(&cs, 0);
+   stream_compute(&cs, 1);
+   stream_render(&cs, 2);
+   stream_push(&cs, DRM_ASAHI_SET_RENDER_RESOURCES, progs, sizeof(progs));
+   stream_render(&cs, 3);
+   stream_push(&cs, DRM_ASAHI_SET_RENDER_RESOURCES, NULL, 0);
+   stream_render(&cs, 4);
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.executed_count == 5);
+
+   const uint32_t base = sizeof(struct drm_aurora_pkt_hdr) +
+                         sizeof(struct drm_aurora_pkt_render);
+   struct ring_render rr;
+   struct ring_compute rc;
+   uint32_t off = ring_read_render(ring_buf, 0, &rr);
+   check_render_resources(&rr, 2);
+   assert(rr.size == base + rr.sub.size_bytes);
+   /* Compute packets keep their own list: none here. */
+   off = ring_read_compute(ring_buf, off, &rc);
+   assert(!rc.has_resources);
+   off = ring_read_render(ring_buf, off, &rr);
+   check_render_resources(&rr, 2);
+   off = ring_read_render(ring_buf, off, &rr);
+   check_render_resources(&rr, 3);
+   off = ring_read_render(ring_buf, off, &rr);
+   assert(!rr.has_resources && rr.size == base);
+   assert(off == dev.aurora_v2->queues[0].prod_bytes);
+
+   teardown_device_and_queue(&dev);
+}
+
+/* 13. DRM_ASAHI_FEATURE_RENDER_RESOURCES follows the kernel's feat_compat bit,
+ *     never its V2: drm/aurora runs no mesh stage. */
+static void
+test_render_resources_feature(void)
+{
+   for (unsigned with = 0; with < 2; with++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      m.info.size = sizeof(m.info);
+      m.info.gpu_generation = 17;
+      m.info.gpu_variant = 'S';
+      m.info.hal_generation = 300;
+      m.info.feat_compat = with ? DRM_AURORA_FEAT_RENDER_RESOURCES : 0;
+
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      assert(!!(params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES) == with);
+      assert(!(params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2));
+      teardown_device_and_queue(&dev);
+   }
+}
+
 int
 main(void)
 {
@@ -856,6 +1033,8 @@ main(void)
    test_flags_and_features();
    test_helper_refused();
    test_no_query_access();
+   test_render_resources();
+   test_render_resources_feature();
    printf("ok\n");
    return 0;
 }
