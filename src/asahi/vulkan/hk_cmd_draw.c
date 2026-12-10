@@ -4328,7 +4328,8 @@ hk_tilebuffer_layout(const struct hk_device *dev, const VkFormat *vk_formats,
             formats, count, samples, layered, max_sample_size_B,
             AGX_NATIVE_TILE_BUFFER_48K_BYTES, max_samples_per_tile,
             resident_mask);
-      if (wide.nr_samples == 4 && wide.tile_size == 32 * 16 &&
+      if (((wide.nr_samples == 4 && wide.tile_size == 32 * 16) ||
+           (wide.nr_samples == 1 && wide.tile_size == 32 * 32 && count <= 4)) &&
           !agx_tilebuffer_spills(&wide))
          return wide;
    }

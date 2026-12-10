@@ -146,23 +146,23 @@ static unsigned checks;
    ROW(agx_chip_native_imageblock(c), "0000 01110 0100 100000 0 0")             \
    ROW(agx_chip_uncovered_tile_ms_defect(c), "0000 01110 0100 100000 0 0")      \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6030, 2),                 \
-       "0000 01010 0000 100000 0 0")                                            \
+       "0000 01000 0000 100000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6030, 4),                 \
        "0000 01110 0100 100000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x8132, 2),                 \
-       "0000 01010 0000 100000 0 0")                                            \
+       "0000 01000 0000 100000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x8132, 4),                 \
        "0000 01110 0100 100000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x8140, 2),                 \
-       "0000 01010 0000 100000 0 0")                                            \
+       "0000 01000 0000 100000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x8140, 4),                 \
        "0000 01110 0100 100000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6040, 2),                 \
-       "0000 01010 0000 000000 0 0")                                            \
+       "0000 01000 0000 000000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6040, 4),                 \
        "0000 01110 0100 100000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6041, 2),                 \
-       "0000 01010 0000 000000 0 0")                                            \
+       "0000 01000 0000 000000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6041, 4),                 \
        "0000 01110 0100 100000 0 0")                                            \
    ROW(agx_chip_tri_merge_across_side_effects(c), "0000 01110 0100 101110 0 0") \

@@ -117,7 +117,11 @@ enum agx_chip_cap {
         AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |          \
         AGX_CAP_CDM_BATCHED_INDIRECT | AGX_CAP_CDM_PURE_SSBO_WEAK,             \
      __VA_ARGS__)                                                              \
-   X(G15C, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
+   X(G15C,                                                                     \
+     AGX_CAPS_NATIVE | AGX_CAP_VARYING_OUTPUT_128 |                            \
+        AGX_CAP_PBE_QUEUED_BUFFER_COPY | AGX_CAP_CDM_BATCHED_INDIRECT |        \
+        AGX_CAP_CDM_PURE_SSBO_WEAK,                                            \
+     __VA_ARGS__)                                                              \
    X(G15D, 0, __VA_ARGS__)                                                     \
    X(G16P, 0, __VA_ARGS__)                                                     \
    X(G16G,                                                                     \

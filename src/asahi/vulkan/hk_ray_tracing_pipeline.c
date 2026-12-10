@@ -4118,7 +4118,7 @@ hk_rt_per_raygen_kernels(const struct hk_device *dev)
 {
    return agx_chip_g17p_or_m5(dev->dev.chip) ||
           dev->dev.chip == AGX_CHIP_G15G || dev->dev.chip == AGX_CHIP_G15S ||
-          dev->dev.chip == AGX_CHIP_G16G;
+          dev->dev.chip == AGX_CHIP_G15C || dev->dev.chip == AGX_CHIP_G16G;
 }
 
 /*
