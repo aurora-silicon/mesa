@@ -3003,6 +3003,103 @@ test_linear_descriptor_pool_and_freelist(void)
    destroy_env(e);
 }
 
+static void
+test_lazy_rgba4_separate_slot(enum agx_chip chip, bool gen10)
+{
+   struct test_env *e = create_env(chip, gen10);
+   VkDevice dev = hk_device_to_handle(&e->dev);
+
+   struct hk_sampler s = e->samplers_1p[0];
+   s.vk.base.device = &e->dev.vk;
+   s.plane_count = 2;
+   s.has_border = true;
+   s.lazy_rgba4 = true;
+   s.border_is_int = false;
+   s.mip_lod_bias = 0.5f;
+   s.custom_border.float32[0] = 0.0f;
+   s.custom_border.float32[1] = 0.0f;
+   s.custom_border.float32[2] = 0.0f;
+   s.custom_border.float32[3] = 1.0f;
+
+   /* Distinct deduped slots: native OPAQUE_BLACK (10/11), emulation
+    * OPAQUE_WHITE (20/21), clamp-to-0 TRANSPARENT_BLACK (30/31). */
+   struct hk_rc_sampler rc_native = {.index = 10, .refcount = 1};
+   struct hk_rc_sampler rc_native_u = {.index = 11, .refcount = 1};
+   struct hk_rc_sampler rc_emu = {.index = 20, .refcount = 1};
+   struct hk_rc_sampler rc_emu_u = {.index = 21, .refcount = 1};
+   struct hk_rc_sampler rc_c0 = {.index = 30, .refcount = 1};
+   struct hk_rc_sampler rc_c0_u = {.index = 31, .refcount = 1};
+   s.planes[0].hw = &rc_native;
+   s.planes[0].unbiased = &rc_native_u;
+   s.rgba4_emu_hw = &rc_emu;
+   s.rgba4_emu_unbiased = &rc_emu_u;
+   s.planes[1].hw = &rc_c0;
+   s.planes[1].unbiased = &rc_c0_u;
+
+   VkDescriptorImageInfo img_info = {
+      .sampler = hk_sampler_to_handle(&s),
+      .imageView = hk_image_view_to_handle(&e->views_1p[0]),
+   };
+   const VkDescriptorGetInfoEXT get_comb = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+      .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .data.pCombinedImageSampler = &img_info,
+   };
+   const VkSampler sh = hk_sampler_to_handle(&s);
+   const VkDescriptorGetInfoEXT get_samp = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+      .type = VK_DESCRIPTOR_TYPE_SAMPLER,
+      .data.pSampler = &sh,
+   };
+
+   /* 1. Before any RGBA4 view: border_emulation == 0 -> native OPAQUE_BLACK
+    * slot with clamp_0 = -1. */
+   p_atomic_set(&e->pdev.border_emulation, 0);
+   uint8_t comb_before[256], samp_before[256];
+   memset(comb_before, 0xaa, sizeof(comb_before));
+   memset(samp_before, 0xaa, sizeof(samp_before));
+   hk_GetDescriptorEXT(dev, &get_comb, sizeof(comb_before), comb_before);
+   hk_GetDescriptorEXT(dev, &get_samp, sizeof(samp_before), samp_before);
+
+   const struct hk_sampled_image_descriptor *db = (const void *)comb_before;
+   const struct hk_sampled_image_descriptor *sb = (const void *)samp_before;
+   assert(db->sw.sampler_index == 10);
+   assert(db->sw.clamp_0_sampler_index_or_negative == -1);
+   assert(db->sw.g17p.unbiased_sampler_index == 11);
+   assert(db->sw.g17p.unbiased_clamp_0_sampler_index == 0);
+   assert(sb->sw.sampler_index == 10);
+   assert(sb->sw.clamp_0_sampler_index_or_negative == -1);
+
+   uint8_t comb_before_snap[256];
+   memcpy(comb_before_snap, comb_before, sizeof(comb_before_snap));
+
+   /* 2. Mid-run RGBA4 view flips border_emulation 0 -> 1: the native slot is
+    * never patched in place, so prerecorded descriptors stay unchanged, while
+    * new descriptor writes pick up the separate OPAQUE_WHITE emulation slot. */
+   p_atomic_set(&e->pdev.border_emulation, 1);
+   assert(s.planes[0].hw == &rc_native && rc_native.index == 10);
+   assert(memcmp(comb_before, comb_before_snap, sizeof(comb_before)) == 0);
+
+   uint8_t comb_after[256], samp_after[256];
+   memset(comb_after, 0xaa, sizeof(comb_after));
+   memset(samp_after, 0xaa, sizeof(samp_after));
+   hk_GetDescriptorEXT(dev, &get_comb, sizeof(comb_after), comb_after);
+   hk_GetDescriptorEXT(dev, &get_samp, sizeof(samp_after), samp_after);
+
+   const struct hk_sampled_image_descriptor *da = (const void *)comb_after;
+   const struct hk_sampled_image_descriptor *sa = (const void *)samp_after;
+   assert(da->sw.sampler_index == 20);
+   assert(da->sw.clamp_0_sampler_index_or_negative == 30);
+   assert(da->sw.g17p.unbiased_sampler_index == 21);
+   assert(da->sw.g17p.unbiased_clamp_0_sampler_index == 31);
+   assert(da->sw.border[0] == 0 && da->sw.border[1] == 0 &&
+          da->sw.border[2] == 0 && da->sw.border[3] == fui(1.0f));
+   assert(sa->sw.sampler_index == 20);
+   assert(sa->sw.clamp_0_sampler_index_or_negative == 30);
+
+   destroy_env(e);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3084,6 +3181,8 @@ main(int argc, char **argv)
    test_desc_set_copy_transactional_backing();
    test_desc_set_null_and_pool_guards();
    test_linear_descriptor_pool_and_freelist();
+   test_lazy_rgba4_separate_slot(AGX_CHIP_G17P, false);
+   test_lazy_rgba4_separate_slot(AGX_CHIP_G17S, true);
    printf("PASS: batched descriptor array publication, vkGetDescriptorEXT, and 8e288e5db parity across AGX2, Gen9, and Gen10\n");
    return 0;
 }

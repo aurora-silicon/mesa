@@ -27,6 +27,12 @@ struct hk_sampler {
    /* The recorded border is VkBorderColor integer data. A float-typed
     * sample of a scaled view converts it to the texel value. */
    bool border_is_int;
+   /* FLOAT_OPAQUE_BLACK on a lazy-border chip created while border_emulation
+    * was 0: planes[0] stays native AGX_BORDER_COLOUR_OPAQUE_BLACK forever so
+    * descriptors and prerecorded command buffers keep working without border
+    * emulation; rgba4_emu_* hold the deduped OPAQUE_WHITE emulation slot picked
+    * up by new descriptor writes once pdev->border_emulation becomes 1. */
+   bool lazy_rgba4;
 
    /* Shader-visible immutable sampling state for explicit reconstruction. */
    struct vk_ycbcr_conversion_state ycbcr;
@@ -46,6 +52,9 @@ struct hk_sampler {
       /* G17P explicit-bias samples combine both biases before quantization. */
       struct hk_rc_sampler *unbiased;
    } planes[2];
+
+   struct hk_rc_sampler *rgba4_emu_hw;
+   struct hk_rc_sampler *rgba4_emu_unbiased;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_sampler, vk.base, VkSampler,

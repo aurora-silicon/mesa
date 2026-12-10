@@ -300,13 +300,27 @@ unbiased_sampler_index(const struct hk_sampler *sampler, unsigned plane)
 }
 
 static void
+write_g17p_sampler_bias_mode(struct hk_sampled_image_descriptor_sw *sw,
+                             const struct hk_sampler *sampler, unsigned plane,
+                             bool use_rgba4_emu, bool emit_border)
+{
+   sw->g17p.lod_bias = sampler->mip_lod_bias;
+   if (plane == 0 && use_rgba4_emu && sampler->rgba4_emu_hw) {
+      sw->g17p.unbiased_sampler_index = sampler->rgba4_emu_unbiased
+                                           ? sampler->rgba4_emu_unbiased->index
+                                           : sampler->rgba4_emu_hw->index;
+   } else {
+      sw->g17p.unbiased_sampler_index = unbiased_sampler_index(sampler, plane);
+   }
+   sw->g17p.unbiased_clamp_0_sampler_index =
+      emit_border ? unbiased_sampler_index(sampler, 1) : 0;
+}
+
+static void
 write_g17p_sampler_bias(struct hk_sampled_image_descriptor_sw *sw,
                        const struct hk_sampler *sampler, unsigned plane)
 {
-   sw->g17p.lod_bias = sampler->mip_lod_bias;
-   sw->g17p.unbiased_sampler_index = unbiased_sampler_index(sampler, plane);
-   sw->g17p.unbiased_clamp_0_sampler_index =
-      sampler->has_border ? unbiased_sampler_index(sampler, 1) : 0;
+   write_g17p_sampler_bias_mode(sw, sampler, plane, false, sampler->has_border);
 }
 
 /* The G17P descriptor of a single-plane view, optionally with a single-plane
@@ -617,6 +631,16 @@ write_sampled_image_view_desc_general(
             plane_count =
                MIN2(plane_count, binding_layout->stride / native.stride);
 
+         const bool use_rgba4_emu =
+            sampler->lazy_rgba4 && sampler->rgba4_emu_hw &&
+            sampler->vk.base.device &&
+            p_atomic_read(&hk_device_physical(
+                             container_of(sampler->vk.base.device,
+                                          struct hk_device, vk))
+                             ->border_emulation) != 0;
+         const bool emit_border =
+            sampler->has_border && (!sampler->lazy_rgba4 || use_rgba4_emu);
+
          bool hw_valid = true;
          for (uint8_t plane = 0; plane < plane_count; plane++) {
             /* We need to replicate the last sampler plane out to all image
@@ -624,25 +648,30 @@ write_sampled_image_view_desc_general(
              * hk_CreateSampler in hk_sampler.c for more details.
              */
             uint8_t sampler_plane = MIN2(plane, sampler->plane_count - 1);
-            if (!sampler->planes[sampler_plane].hw ||
-                sampler->planes[sampler_plane].hw->index >= (1 << 12)) {
+            const struct hk_rc_sampler *hw =
+               (sampler_plane == 0 && use_rgba4_emu)
+                  ? sampler->rgba4_emu_hw
+                  : sampler->planes[sampler_plane].hw;
+            if (!hw || hw->index >= (1 << 12)) {
                hw_valid = false;
                continue;
             }
 
             /* Publish the device's sampler-index ABI, including every replicated
              * image plane. G17P consumes the native heap index directly. */
-            desc[plane].sw.sampler_index = hk_sampler_descriptor_index(
-               layout, sampler->planes[sampler_plane].hw->index);
+            desc[plane].sw.sampler_index =
+               hk_sampler_descriptor_index(layout, hw->index);
             if (generation == 9 || generation == 10)
-               write_g17p_sampler_bias(&desc[plane].sw, sampler, sampler_plane);
+               write_g17p_sampler_bias_mode(&desc[plane].sw, sampler,
+                                            sampler_plane, use_rgba4_emu,
+                                            emit_border);
             else
-               desc[plane].sw.sampler = sampler->planes[sampler_plane].hw->key;
+               desc[plane].sw.sampler = hw->key;
             desc[plane].sw.lod_bias_fp16 = sampler->lod_bias_fp16;
             desc[plane].sw.clamp_0_sampler_index_or_negative = -1;
          }
 
-         if (hw_valid && sampler->has_border) {
+         if (hw_valid && emit_border) {
             desc[0].sw.clamp_0_sampler_index_or_negative =
                hk_sampler_descriptor_index(layout,
                                            sampler->planes[1].hw->index) |

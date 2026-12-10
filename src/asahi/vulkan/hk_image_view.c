@@ -1261,17 +1261,20 @@ hk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
    if (!pCreateInfo || !pCreateInfo->image || !pView)
       return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
 
-   if (agx_chip_native_or_m5(dev->dev.chip) && !HK_PERF(dev, NOBORDER) &&
-       !p_atomic_read(&hk_device_physical(dev)->border_emulation)) {
-      switch (pCreateInfo->format) {
-      case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
-      case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
-      case VK_FORMAT_A4R4G4B4_UNORM_PACK16:
-      case VK_FORMAT_A4B4G4R4_UNORM_PACK16:
-         hk_device_enable_border_emulation(dev);
-         break;
-      default:
-         break;
+   if (agx_chip_native_or_m5(dev->dev.chip) && !HK_PERF(dev, NOBORDER)) {
+      struct hk_physical_device *pdev = hk_device_physical(dev);
+      if (!p_atomic_read(&pdev->border_emulation)) {
+         switch (pCreateInfo->format) {
+         case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
+         case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
+         case VK_FORMAT_A4R4G4B4_UNORM_PACK16:
+         case VK_FORMAT_A4B4G4R4_UNORM_PACK16:
+            if (p_atomic_cmpxchg(&pdev->border_emulation, 0, 1) == 0)
+               hk_border_emulation_remember(pdev);
+            break;
+         default:
+            break;
+         }
       }
    }
 
