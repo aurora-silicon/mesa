@@ -1269,7 +1269,7 @@ agx_chip_has_ycbcr_image_arrays(enum agx_chip chip)
 static inline bool
 agx_chip_has_separate_ds_attachment_access(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
+   return agx_chip_agx3_path(chip);
 }
 
 /* Whether Borealis exposes VK_EXT_border_color_swizzle's
