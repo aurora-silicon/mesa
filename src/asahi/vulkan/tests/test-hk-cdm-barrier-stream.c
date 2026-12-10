@@ -19,6 +19,8 @@
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_m5_acceleration_structure.h"
+#include "hk_shader.h"
+#include "nir_builder.h"
 
 static bool force_next_chunk_switch;
 static uint8_t alt_chunk[0x4000];
@@ -998,14 +1000,17 @@ test_agx3_war_and_layout_barrier_flushes(void)
          assert(!f.cs.pending_ssbo_image_flush);
       }
 
-      /* With pending transfer work, COPY/TRANSFER barrier MUST flush immediately. */
+      /* With an unflushed transfer write on the stream, barrier MUST flush
+       * immediately and clear has_unflushed_xfer_write. */
       agx3_reset_cs_with_weak_barrier(&f);
       f.cmd.state.cs.cdm_stream_has_images = false;
       f.cmd.sync.xfer_any = &f.cs;
+      f.cs.has_unflushed_xfer_write = true;
       hk_CmdPipelineBarrier2(cb, &cs_ind_dep);
       assert(f.cs.strong_flush_end == f.cs.current);
       assert(f.cs.pending_ssbo_barrier_end == NULL);
       assert(!f.cs.pending_ssbo_image_flush);
+      assert(!f.cs.has_unflushed_xfer_write);
       f.cmd.sync.xfer_any = NULL;
 
       /* An unrelated SSBO-only dispatch between a narrowed SSBO barrier and a
@@ -1575,6 +1580,344 @@ test_g15s_flush_pending_indirect(void)
    fixture_fini(&f);
 }
 
+
+static void
+test_agx3_cdm_narrowing_refinements(void)
+{
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G17P, 16, 0);
+   f.dev.dev.params.num_clusters_total = 2;
+   f.dev.host_alias.dynamic = true;
+   f.dev.host_alias.flush_word = 0x6000157cu;
+   f.dev.vk.enabled_extensions.EXT_descriptor_buffer = true;
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+   list_inithead(&f.cmd.control_streams);
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+   const VkMemoryBarrier2 cs_raw = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   const VkDependencyInfo cs_raw_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &cs_raw,
+   };
+
+   /* 1. Read-only optimal 2D texture dispatch does not flush pending SSBO
+    *    writes when !had_linear_shader_image, retains pending_ssbo_image_flush
+    *    for subsequent texel-buffer / storage-image / ray-traversal / meta /
+    *    stream-end consumers, and marks linear_img_deferred_ro_tex so late
+    *    linear-image creation patches the recorded weak barrier site. */
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cmd.state.cs.cdm_stream_has_images = false;
+   f.cmd.linear_img_deferred_ro_tex = false;
+   hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
+   assert(f.cs.strong_flush_end == NULL);
+   assert(f.cs.pending_ssbo_image_flush);
+   assert(f.cs.stats.flushes == 0);
+   assert(f.cmd.alias_sites.size > 0);
+
+   struct hk_shader ro_tex = {0};
+   ro_tex.info.stage = MESA_SHADER_COMPUTE;
+   ro_tex.info.reads_images = true;
+   ro_tex.b.info.texture_state_count = 1;
+   ro_tex.b.info.uses_txf = true;
+   assert(!hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &ro_tex, NULL));
+   assert(f.cmd.linear_img_deferred_ro_tex);
+   hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+   assert(f.cs.strong_flush_end == NULL);
+   assert(f.cs.stats.flushes == 0);
+   assert(f.cs.pending_ssbo_image_flush);
+   assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+   /* Late linear shader image creation patches the deferred weak barrier site. */
+   p_atomic_set(&f.dev.had_linear_shader_image, 1);
+   struct vk_command_buffer *cmd_ptr = &f.cmd.vk;
+   hk_submit_patch_linear_image_sites(&f.dev, &cmd_ptr, 1);
+   assert(p_atomic_read(&f.cmd.alias_patched) == 1);
+   uint32_t patched_word = 0;
+   memcpy(&patched_word, (uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE,
+          sizeof(patched_word));
+   assert(patched_word == 0x6000157cu);
+
+   /* While had_linear_shader_image != 0, read-only texture shader MUST flush. */
+   assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &ro_tex, NULL));
+   p_atomic_set(&f.dev.had_linear_shader_image, 0);
+
+   /* Texel-buffer reader, storage-image writer, ray traversal, and meta MUST
+    * flush even when had_linear_shader_image == 0. */
+   struct hk_shader texel_buf = ro_tex;
+   texel_buf.info.reads_texel_buffers = true;
+   assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &texel_buf, NULL));
+   hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, false);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(!f.cs.pending_ssbo_image_flush);
+   assert(!f.cmd.state.cs.cdm_stream_has_images);
+   assert(f.cs.stats.flushes == 1);
+
+   struct hk_shader rw_img = {0};
+   rw_img.info.stage = MESA_SHADER_COMPUTE;
+   rw_img.info.writes_images = true;
+   assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rw_img, NULL));
+
+   struct hk_shader rq_shader = {0};
+   rq_shader.info.stage = MESA_SHADER_COMPUTE;
+   rq_shader.b.info.uses_ray_traversal = true;
+   assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_shader, NULL));
+
+   f.cmd.in_meta = true;
+   assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &ro_tex, NULL));
+   f.cmd.in_meta = false;
+
+   /* Without host_alias.dynamic, stay conservative when EXT_descriptor_buffer
+    * or update-after-bind can bind a post-record linear image; allow skipping
+    * when neither is enabled. */
+   f.dev.host_alias.dynamic = false;
+   assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &ro_tex, NULL));
+   f.dev.vk.enabled_extensions.EXT_descriptor_buffer = false;
+   assert(!hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &ro_tex, NULL));
+   f.dev.vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind = true;
+   assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &ro_tex, NULL));
+   f.dev.vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind = false;
+   f.dev.host_alias.dynamic = true;
+
+   /* 2. Sticky xfer_pending isolation: a retired transfer write on an earlier
+    *    barrier (or earlier closed stream) keeps hk_sync_xfer_pending() true
+    *    for later graphics, but does not poison subsequent pure-SSBO compute
+    *    barriers. */
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cmd.state.cs.cdm_stream_has_images = false;
+   f.cmd.sync.xfer_dst.valid = false;
+   hk_sync_note_xfer_write(&f.cmd, &f.cs);
+   assert(f.cs.has_unflushed_xfer_write);
+   assert(hk_sync_xfer_pending(&f.cmd.sync));
+
+   /* First barrier after the transfer flushes and retires has_unflushed_xfer_write. */
+   hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(!f.cs.has_unflushed_xfer_write);
+   assert(f.cs.stats.flushes == 1);
+   assert(hk_sync_xfer_pending(&f.cmd.sync));
+
+   /* Subsequent pure-SSBO compute barrier stays weak even while xfer_pending is true. */
+   f.cs.current = f.stream + 128;
+   f.cs.weak_barrier_end = f.cs.current;
+   f.cs.stats.cmds++;
+   hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
+   assert(f.cs.strong_flush_end != f.cs.current);
+   assert(f.cs.pending_ssbo_image_flush);
+   assert(f.cs.stats.flushes == 1);
+
+   /* TRANSFER -> GFX barrier (xfer_forgets_to_gfx) still flushes. */
+   VkMemoryBarrier2 xfer_to_gfx = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                       VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
+   };
+   const VkDependencyInfo xfer_to_gfx_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &xfer_to_gfx,
+   };
+   hk_CmdPipelineBarrier2(cb, &xfer_to_gfx_dep);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(f.cs.stats.flushes == 2);
+
+   /* Stream close flushes an unflushed transfer write. */
+   agx3_reset_cs_with_weak_barrier(&f);
+   hk_sync_note_xfer_write(&f.cmd, &f.cs);
+   assert(f.cs.has_unflushed_xfer_write);
+   hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(!f.cs.has_unflushed_xfer_write);
+   assert(f.cs.stats.flushes == 1);
+   f.cmd.sync.xfer_any = NULL;
+   f.cmd.sync.xfer_write_count = 0;
+
+   /* 3. Batched same-layout VkImageMemoryBarrier2 end-to-end. */
+   struct hk_image img = {0};
+   img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   VkImageMemoryBarrier2 ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                       VK_ACCESS_2_SHADER_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = hk_image_to_handle(&img),
+   };
+   VkDependencyInfo batched_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &cs_raw,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &ib,
+   };
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cmd.state.cs.cdm_stream_has_images = false;
+   hk_CmdPipelineBarrier2(cb, &batched_dep);
+   assert(f.cs.strong_flush_end == NULL);
+   assert(f.cs.pending_ssbo_image_flush);
+   assert(f.cs.stats.flushes == 0);
+
+   /* With cdm_stream_has_images == true, same batched barrier MUST flush. */
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cmd.state.cs.cdm_stream_has_images = true;
+   hk_CmdPipelineBarrier2(cb, &batched_dep);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(!f.cmd.state.cs.cdm_stream_has_images);
+   assert(f.cs.stats.flushes == 1);
+
+   /* With alias_live > 0, same batched barrier MUST emit memory-scoped flush. */
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cmd.state.cs.cdm_stream_has_images = false;
+   p_atomic_set(&f.dev.alias_live, 1);
+   hk_CmdPipelineBarrier2(cb, &batched_dep);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(f.cs.memory_flush_end == f.cs.current);
+   p_atomic_set(&f.dev.alias_live, 0);
+
+   /* With layout change (UNDEFINED -> GENERAL), MUST emit strong flush. */
+   agx3_reset_cs_with_weak_barrier(&f);
+   ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   hk_CmdPipelineBarrier2(cb, &batched_dep);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(f.cs.stats.flushes == 1);
+
+   util_dynarray_fini(&f.cmd.alias_sites);
+   fixture_fini(&f);
+
+   /* 4. NIR hk_shader_reads_texel_buffers() scanner checks. */
+   static const nir_shader_compiler_options nir_opts = {0};
+
+   /* 2D texture fetch -> false */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &nir_opts, "tex2d");
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        nir_imm_ivec2(&b, 0, 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      assert(!hk_shader_reads_texel_buffers(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* Buffer texture size query (txs) -> false */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &nir_opts, "txs_buf");
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 0);
+      tex->op = nir_texop_txs;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+      tex->dest_type = nir_type_int32;
+      nir_def_init(&tex->instr, &tex->def, 1, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      assert(!hk_shader_reads_texel_buffers(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* Buffer texture fetch (txf, GLSL_SAMPLER_DIM_BUF) -> true */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &nir_opts, "txf_buf");
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 1;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        nir_imm_int(&b, 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      assert(hk_shader_reads_texel_buffers(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* bindless_image_load 2D -> false; BUF -> true; bindless_image_size BUF -> false */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &nir_opts, "img_2d");
+      nir_bindless_image_load(&b, 4, 32, nir_imm_int64(&b, 0),
+                              nir_imm_ivec4(&b, 0, 0, 0, 0),
+                              nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                              .image_dim = GLSL_SAMPLER_DIM_2D);
+      assert(!hk_shader_reads_texel_buffers(b.shader));
+      ralloc_free(b.shader);
+   }
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &nir_opts, "img_buf");
+      nir_bindless_image_load(&b, 4, 32, nir_imm_int64(&b, 0),
+                              nir_imm_ivec4(&b, 0, 0, 0, 0),
+                              nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                              .image_dim = GLSL_SAMPLER_DIM_BUF);
+      assert(hk_shader_reads_texel_buffers(b.shader));
+      ralloc_free(b.shader);
+   }
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &nir_opts, "img_buf_sz");
+      nir_bindless_image_size(&b, 1, 32, nir_imm_int64(&b, 0),
+                              nir_imm_int(&b, 0),
+                              .image_dim = GLSL_SAMPLER_DIM_BUF);
+      assert(!hk_shader_reads_texel_buffers(b.shader));
+      ralloc_free(b.shader);
+   }
+   /* image_deref_load 2D -> false; BUF -> true */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &nir_opts, "deref_2d");
+      nir_variable *var = nir_variable_create(
+         b.shader, nir_var_image,
+         glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), "img");
+      nir_deref_instr *d = nir_build_deref_var(&b, var);
+      nir_image_deref_load(&b, 4, 32, &d->def, nir_imm_ivec4(&b, 0, 0, 0, 0),
+                           nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+      assert(!hk_shader_reads_texel_buffers(b.shader));
+      ralloc_free(b.shader);
+   }
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &nir_opts, "deref_buf");
+      nir_variable *var = nir_variable_create(
+         b.shader, nir_var_image,
+         glsl_image_type(GLSL_SAMPLER_DIM_BUF, false, GLSL_TYPE_FLOAT), "buf");
+      nir_deref_instr *d = nir_build_deref_var(&b, var);
+      nir_image_deref_load(&b, 4, 32, &d->def, nir_imm_ivec4(&b, 0, 0, 0, 0),
+                           nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+      assert(hk_shader_reads_texel_buffers(b.shader));
+      ralloc_free(b.shader);
+   }
+   /* Pre-lowered marker in nir->info.texture_buffers survives DIM_BUF->2D lowering */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &nir_opts, "prelowered_buf");
+      BITSET_SET(b.shader->info.texture_buffers, 0);
+      assert(hk_shader_reads_texel_buffers(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -1593,6 +1936,7 @@ main(void)
    test_defer_flush_g13(AGX_CHIP_G14G);
    test_defer_flush_g13(AGX_CHIP_G14X);
    test_agx3_war_and_layout_barrier_flushes();
+   test_agx3_cdm_narrowing_refinements();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }
