@@ -39,7 +39,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define AGX_BRIDGE_BOOTSTRAP_MAX 3u
+#define AGX_BRIDGE_BOOTSTRAP_MAX 8u
 /* Sibling devices per alias per process root. DWM was measured at 14 live
  * Honeykrisp devices in one process (0.1.336); registration capacity upstream
  * is 256, so match it and fail gracefully past that. */

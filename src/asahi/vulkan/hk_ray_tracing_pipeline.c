@@ -13,20 +13,22 @@
  * (hk_nir_ray_tracing.c) is already a port of lavapipe's, so the two halves fit
  * without reinterpretation.
  *
- * On M5, two departures from lavapipe's single megakernel, both for
- * throughput:
+ * Two departures from lavapipe's single megakernel, both for throughput:
  *
- *  - One kernel is compiled PER RAY-GENERATION GROUP rather than one for the
- *    whole pipeline.  A trace runs exactly one raygen, so inlining every raygen
- *    into one kernel only makes each dispatch pay for the union: its code
- *    size, its register count (the occupancy of every trace was that of the
- *    worst raygen) and its scratch (the stack was sized for the largest raygen
- *    frame).  hk_cmd_trace_rays.c selects the kernel on the GPU from the SBT.
+ *  - On G17P and M5, one kernel is compiled PER RAY-GENERATION GROUP rather
+ *    than one for the whole pipeline.  A trace runs exactly one raygen, so
+ *    inlining every raygen into one kernel only makes each dispatch pay for the
+ *    union: its code size, its register count (the occupancy of every trace was
+ *    that of the worst raygen) and its scratch (the stack was sized for the
+ *    largest raygen frame).  hk_cmd_trace_rays.c selects the kernel on the GPU
+ *    from the SBT.
  *
- *  - A stage that several groups name (a hit group with and without an
- *    any-hit shader commonly share one closest-hit) is inlined once per call
- *    site, guarded by the disjunction of the groups' handle tests, instead of
- *    once per group.
+ *  - On all chips, a stage that several groups name (a hit group with and
+ *    without an any-hit shader commonly share one closest-hit) is inlined once
+ *    per call site, guarded by the disjunction of the groups' handle tests,
+ *    instead of once per group.  This is pure NIR control flow with no
+ *    chip-specific encoding requirement; the shader record pointer is loaded
+ *    from the SBT entry before the group dispatch.
  *
  * The one real divergence is how the trace-rays record reaches the shader.
  * lavapipe binds it as an internal SSBO; hk has no internal descriptor set, so
@@ -170,20 +172,25 @@ hk_load_sbt_entry(nir_builder *b, nir_def *index, uint32_t command_offset)
    }
 
    /* A record is only aligned to shaderGroupHandleAlignment. Read the aligned
-    * eight bytes holding the index and shift it out, without control flow:
-    * callers build around this load while other passes rewrite the shader,
-    * so it must not split their blocks. The second word is still inside the
-    * 32-byte handle. */
+    * eight bytes holding the index and extract the 32-bit word with a 32-bit
+    * funnel shift (shift is 0, 8, 16 or 24, avoiding 64-bit shift lowering)
+    * without control flow: callers build around this load while other passes
+    * rewrite the shader, so it must not split their blocks. The second word is
+    * still inside the 32-byte handle. */
    nir_def *handle_addr = nir_iadd_imm(
       b, addr, offsetof(struct hk_ray_tracing_group_handle, index));
    nir_def *words = nir_load_global_constant(
       b, 2, 32, nir_iand_imm(b, handle_addr, ~UINT64_C(3)), .align_mul = 4);
    nir_def *shift = nir_ishl_imm(
       b, nir_iand_imm(b, nir_unpack_64_2x32_split_x(b, handle_addr), 3), 3);
+   nir_def *lo = nir_channel(b, words, 0);
+   nir_def *hi = nir_channel(b, words, 1);
+   nir_def *shifted = nir_ior(b, nir_ushr(b, lo, shift),
+                              nir_ishl(b, hi, nir_isub_imm(b, 32, shift)));
+   nir_def *value = nir_bcsel(b, nir_ieq_imm(b, shift, 0), lo, shifted);
 
    return (struct hk_sbt_entry){
-      .value = nir_unpack_64_2x32_split_x(
-         b, nir_ushr(b, nir_pack_64_2x32(b, words), shift)),
+      .value = value,
       .shader_record_ptr =
          nir_iadd_imm(b, addr, HK_RAY_TRACING_GROUP_HANDLE_SIZE),
    };
@@ -301,6 +308,8 @@ struct hk_rt_shader_state {
    nir_variable *tmax;
 
    nir_variable *instance_addr;
+   nir_variable *instance_id;
+   nir_variable *instance_custom_index;
    nir_variable *primitive_addr;
    nir_variable *primitive_id;
    nir_variable *geometry_id_and_flags;
@@ -339,10 +348,6 @@ struct hk_rt_compiler {
    VkPipelineCreateFlags2KHR flags;
    bool position_fetch;
    bool native_agx;
-   /* M5 compiles one kernel per ray-generation group and shares a stage's
-    * call site between the groups naming it. Other chips keep the single
-    * megakernel with one call site per group. */
-   bool m5;
    bool callable_dispatch;
 
    struct hk_rt_shader_state state;
@@ -423,6 +428,10 @@ hk_ray_tracing_state_init(nir_shader *nir, struct hk_rt_compiler *compiler)
 
    if (compiler->position_fetch)
       VAR(primitive_addr, glsl_uint64_t_type(), "primitive_addr");
+   if (compiler->native_agx) {
+      VAR(instance_id, glsl_uint_type(), "instance_id");
+      VAR(instance_custom_index, glsl_uint_type(), "instance_custom_index");
+   }
 
 #undef VAR
 }
@@ -623,10 +632,6 @@ struct hk_rt_stage_call {
     * reportIntersectionEXT lowering binds it to the intersection body. */
    nir_shader *ahit;
    nir_def *cond;
-   /* Without merged call sites (cond == NULL), the group's handle test is
-    * emitted where the call is. */
-   nir_def *handle;
-   uint32_t handle_index;
 };
 
 /*
@@ -663,14 +668,6 @@ hk_rt_collect_stage_calls(nir_builder *b, struct hk_rt_compiler *compiler,
       if (which == HK_RT_GROUP_ISEC && group->ahit_index != VK_SHADER_UNUSED_KHR)
          ahit = compiler->pipeline->stages[group->ahit_index]->nir;
 
-      if (!compiler->m5) {
-         calls[count++] = (struct hk_rt_stage_call){
-            .stage = stage, .ahit = ahit, .handle = handle,
-            .handle_index = group->handle.index,
-         };
-         continue;
-      }
-
       nir_def *test = nir_ieq_imm(b, handle, group->handle.index);
 
       unsigned j;
@@ -691,18 +688,11 @@ hk_rt_collect_stage_calls(nir_builder *b, struct hk_rt_compiler *compiler,
    return count;
 }
 
-static nir_def *
-hk_rt_stage_call_cond(nir_builder *b, const struct hk_rt_stage_call *call)
-{
-   return call->cond ? call->cond
-                     : nir_ieq_imm(b, call->handle, call->handle_index);
-}
-
 /* Preserve invocation state across nested calls. SSA/DCE eliminates fields
  * that the caller never reads after the return; no fixed spill frame is added. */
 struct hk_rt_saved_state {
-   nir_variable *vars[22];
-   nir_def *values[22];
+   nir_variable *vars[24];
+   nir_def *values[24];
    unsigned count;
 };
 
@@ -722,6 +712,8 @@ hk_rt_save_state(nir_builder *b, struct hk_rt_shader_state *state)
       state->dir,
       state->tmax,
       state->instance_addr,
+      state->instance_id,
+      state->instance_custom_index,
       state->primitive_id,
       state->geometry_id_and_flags,
       state->hit_kind,
@@ -734,6 +726,8 @@ hk_rt_save_state(nir_builder *b, struct hk_rt_shader_state *state)
       state->opaque,
       state->primitive_addr,
    };
+   static_assert(ARRAY_SIZE(vars) <= ARRAY_SIZE(saved.vars),
+                 "hk_rt_saved_state capacity");
    for (unsigned i = 0; i < ARRAY_SIZE(vars); ++i) {
       if (!vars[i])
          continue;
@@ -780,7 +774,7 @@ hk_execute_callable_inline(nir_builder *b, struct hk_rt_compiler *compiler,
       b, compiler, callable_entry.value, HK_RT_GROUP_RECURSIVE,
       MESA_SHADER_CALLABLE, calls);
    for (unsigned i = 0; i < count; i++) {
-      nir_push_if(b, hk_rt_stage_call_cond(b, &calls[i]));
+      nir_push_if(b, calls[i].cond);
       hk_call_ray_tracing_stage(b, compiler, calls[i].stage, false);
       nir_pop_if(b, NULL);
    }
@@ -1132,7 +1126,7 @@ hk_handle_aabb_intersection(nir_builder *b,
    const unsigned count = hk_rt_collect_stage_calls(
       b, compiler, isec_entry.value, HK_RT_GROUP_ISEC, MESA_SHADER_NONE, calls);
    for (unsigned i = 0; i < count; i++) {
-      nir_push_if(b, hk_rt_stage_call_cond(b, &calls[i]));
+      nir_push_if(b, calls[i].cond);
       hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
       nir_pop_if(b, NULL);
 
@@ -1221,7 +1215,7 @@ hk_handle_triangle_intersection(nir_builder *b,
          b, compiler, ahit_entry.value, HK_RT_GROUP_AHIT, MESA_SHADER_NONE,
          calls);
       for (unsigned i = 0; i < count; i++) {
-         nir_push_if(b, hk_rt_stage_call_cond(b, &calls[i]));
+         nir_push_if(b, calls[i].cond);
          hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
          nir_pop_if(b, NULL);
       }
@@ -1250,22 +1244,23 @@ hk_handle_triangle_intersection(nir_builder *b,
    nir_pop_if(b, NULL);
 }
 
-/* Candidate and committed state use the same native instance pointer table.
- * Any-hit must see the candidate state before application acceptance. */
+/* Load native hit state straight from the ray query so we reuse the instance
+ * node pointer and IDs traversal already fetched instead of chasing the TLAS
+ * instance pointer table again.  Any-hit must see candidate state before
+ * application acceptance. */
 static void
 hk_rt_native_load_hit_state(nir_builder *b, struct hk_rt_shader_state *state,
-                        nir_def *q, nir_def *as, bool committed)
+                            nir_def *q, bool committed, bool triangle_only)
 {
-   nir_def *instance_id = nir_rq_load(b, 1, 32, q, .committed = committed,
-      .ray_query_value = nir_ray_query_value_intersection_instance_id);
-   /* Native pointer table entries contain record-relative-offset +4. */
-   nir_def *table = nir_load_global(b, 1, 64, nir_iadd_imm(b, as, 128),
-                                    .align_mul = 8);
-   nir_def *entry = nir_load_global(b, 1, 64,
-      nir_iadd(b, nir_iadd(b, as, table), nir_u2u64(b, nir_ishl_imm(b, instance_id, 4))),
-      .align_mul = 8);
-   nir_def *instance = nir_iadd_imm(b, nir_iadd(b, as, entry), -4);
+   nir_def *instance = nir_rq_load(b, 1, 64, q, .committed = committed,
+      .ray_query_value = nir_ray_query_value_intersection_instance_address);
    nir_store_var(b, state->instance_addr, instance, 1);
+   nir_store_var(b, state->instance_id,
+      nir_rq_load(b, 1, 32, q, .committed = committed,
+         .ray_query_value = nir_ray_query_value_intersection_instance_id), 1);
+   nir_store_var(b, state->instance_custom_index,
+      nir_rq_load(b, 1, 32, q, .committed = committed,
+         .ray_query_value = nir_ray_query_value_intersection_instance_custom_index), 1);
    nir_def *primitive = nir_rq_load(b, 1, 32, q, .committed = committed,
       .ray_query_value = nir_ray_query_value_intersection_primitive_index);
    nir_store_var(b, state->primitive_id, primitive, 1);
@@ -1278,9 +1273,11 @@ hk_rt_native_load_hit_state(nir_builder *b, struct hk_rt_shader_state *state,
    nir_def *distance = nir_rq_load(b, 1, 32, q, .committed = committed,
       .ray_query_value = nir_ray_query_value_intersection_t);
    nir_store_var(b, state->tmax, distance, 1);
-   nir_def *type = nir_rq_load(b, 1, 32, q, .committed = committed,
-      .ray_query_value = nir_ray_query_value_intersection_type);
-   nir_push_if(b, nir_ieq_imm(b, type, committed ? 1 : 0));
+   if (!triangle_only) {
+      nir_def *type = nir_rq_load(b, 1, 32, q, .committed = committed,
+         .ray_query_value = nir_ray_query_value_intersection_type);
+      nir_push_if(b, nir_ieq_imm(b, type, committed ? 1 : 0));
+   }
    nir_def *front = nir_rq_load(b, 1, 1, q, .committed = committed,
       .ray_query_value = nir_ray_query_value_intersection_front_face);
    nir_store_var(b, state->hit_kind,
@@ -1289,23 +1286,61 @@ hk_rt_native_load_hit_state(nir_builder *b, struct hk_rt_shader_state *state,
       .ray_query_value = nir_ray_query_value_intersection_barycentrics);
    nir_store_scratch(b, bary, nir_load_var(b, state->stack_ptr),
                      .align_mul = 8, .write_mask = 3);
-   nir_pop_if(b, NULL);
-   nir_def *otw = nir_iadd(b, instance,
-      nir_load_global(b, 1, 64, nir_iadd_imm(b, instance, 104), .align_mul = 8));
-   nir_def *sbt = nir_load_global(b, 1, 32, nir_iadd_imm(b, otw, 48), .align_mul = 4);
+   if (!triangle_only)
+      nir_pop_if(b, NULL);
+   nir_def *sbt = nir_rq_load(b, 1, 32, q, .committed = committed,
+      .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index);
    nir_store_var(b, state->traversal.sbt_offset_and_flags, sbt, 1);
    nir_store_var(b, state->sbt_index,
                  hk_hit_sbt_index(b, state, geometry), 1);
 }
 
+enum hk_native_commit_mode {
+   HK_NATIVE_COMMIT_LOAD_ALL,
+   HK_NATIVE_COMMIT_LOAD_FOR_CHIT,
+   HK_NATIVE_COMMIT_DISPATCH_CHIT,
+};
+
+static void hk_rt_dispatch_closest_hit(nir_builder *, struct hk_rt_compiler *);
+static void hk_rt_dispatch_miss(nir_builder *, struct hk_rt_compiler *,
+                                nir_def *);
+
 /* Native AS buffers use the captured Apple layout. Reuse the Vulkan query
  * lowering for traversal; software hk_bvh traversal cannot interpret them. */
 static void
 hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
-                nir_def *as, nir_def *flags, nir_def *mask,
-                nir_def *origin, nir_def *tmin, nir_def *dir, nir_def *tmax)
+                    nir_def *as, nir_def *flags, nir_def *mask,
+                    nir_def *origin, nir_def *tmin, nir_def *dir,
+                    nir_def *tmax, enum hk_native_commit_mode commit_mode)
 {
    struct hk_rt_shader_state *state = &compiler->state;
+   bool has_isec = false, has_ahit = false;
+   if (!(compiler->flags &
+         VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR)) {
+      for (uint32_t i = 0; i < compiler->pipeline->group_count; ++i) {
+         if (compiler->pipeline->groups[i].isec_index != VK_SHADER_UNUSED_KHR) {
+            has_isec = true;
+            break;
+         }
+      }
+   }
+   if (!(compiler->flags &
+         VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR)) {
+      for (uint32_t i = 0; i < compiler->pipeline->group_count; ++i) {
+         if (compiler->pipeline->groups[i].ahit_index != VK_SHADER_UNUSED_KHR) {
+            has_ahit = true;
+            break;
+         }
+      }
+   }
+   /* RayFlagsOpaqueKHR forces every hit opaque, so any-hit shaders cannot run. */
+   if (has_ahit && nir_def_instr(flags)->type == nir_instr_type_load_const &&
+       (nir_const_value_as_uint(
+           nir_instr_as_load_const(nir_def_instr(flags))->value[0],
+           flags->bit_size) & SpvRayFlagsOpaqueKHRMask)) {
+      has_ahit = false;
+   }
+
    /* Each generated traversal drains/terminates its native queue and copies
     * the committed hit into state before invoking closest-hit or miss code.
     * Those stages therefore reuse this context for their subsequent traces.
@@ -1315,6 +1350,8 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
       compiler->native_query = nir_variable_create(b->shader, nir_var_shader_temp,
          glsl_uint64_t_type(), "rt.query");
       compiler->native_query->data.ray_query = true;
+   }
+   if (has_isec && !compiler->native_hit_kind) {
       compiler->native_hit_kind = nir_variable_create(b->shader,
          nir_var_shader_temp, glsl_uint_type(), "rt.procedural_hit_kind");
       compiler->native_hit_attribs = nir_variable_create(b->shader,
@@ -1333,82 +1370,166 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
    if (compiler->flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR)
       query_flags = nir_ior_imm(b, query_flags, SpvRayFlagsSkipTrianglesKHRMask);
    nir_rq_initialize(b, q, as, query_flags, mask, origin, tmin, dir, tmax);
-   nir_push_loop(b);
-   nir_break_if(b, nir_inot(b, nir_rq_proceed(b, 1, q)));
-   {
-      nir_def *candidate_type = nir_rq_load(b, 1, 32, q, .committed = false,
-         .ray_query_value = nir_ray_query_value_intersection_type);
-      nir_def *best = nir_rq_load(b, 1, 32, q, .committed = true,
-         .ray_query_value = nir_ray_query_value_intersection_t);
-      hk_rt_native_load_hit_state(b, state, q, as, false);
-      nir_store_var(b, state->terminate,
-         nir_test_mask(b, flags, SpvRayFlagsTerminateOnFirstHitKHRMask), 1);
-      struct hk_sbt_entry hit_entry = hk_load_sbt_entry(
-         b, nir_load_var(b, state->sbt_index), HK_RT_CMD_HIT_ADDRESS);
-      nir_store_var(b, state->shader_record_ptr, hit_entry.shader_record_ptr, 1);
-      nir_push_if(b, nir_ieq_imm(b, candidate_type, 1));
+   if (!has_isec && !has_ahit) {
+      nir_push_loop(b);
+      nir_break_if(b, nir_inot(b, nir_rq_proceed(b, 1, q)));
       {
-         nir_store_var(b, state->accept, nir_imm_false(b), 1);
-         nir_store_var(b, state->tmax, best, 1);
-         nir_store_var(b, state->opaque, nir_rq_load(b, 1, 1, q,
-            .committed = false,
-            .ray_query_value = nir_ray_query_value_intersection_candidate_aabb_opaque), 1);
-         for (uint32_t i = 0; i < compiler->pipeline->group_count; ++i) {
-            struct hk_ray_tracing_group *group = compiler->pipeline->groups + i;
-            if (group->isec_index == VK_SHADER_UNUSED_KHR)
-               continue;
-            nir_shader *stage = compiler->pipeline->stages[group->isec_index]->nir;
-            nir_push_if(b, nir_ieq_imm(b, hit_entry.value, group->handle.index));
-            hk_call_ray_tracing_stage(b, compiler, stage, true);
-            nir_pop_if(b, NULL);
-            struct hk_lower_isec_state isec_state = {
-               .compiler = compiler,
-               .ahit = group->ahit_index == VK_SHADER_UNUSED_KHR ? NULL :
-                  compiler->pipeline->stages[group->ahit_index]->nir,
-            };
-            nir_shader_intrinsics_pass(b->shader, hk_lower_isec_intrinsic,
-                                       nir_metadata_none, &isec_state);
+         nir_def *confirm = nir_imm_true(b);
+         if (!(compiler->flags &
+               VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR)) {
+            nir_def *candidate_type = nir_rq_load(b, 1, 32, q, .committed = false,
+               .ray_query_value = nir_ray_query_value_intersection_type);
+            confirm = nir_ieq_imm(b, candidate_type, 0);
          }
+         nir_push_if(b, confirm);
+         {
+            nir_rq_confirm_intersection(b, q);
+            nir_push_if(b, nir_test_mask(b, flags,
+                                         SpvRayFlagsTerminateOnFirstHitKHRMask));
+            nir_rq_terminate(b, q);
+            nir_pop_if(b, NULL);
+         }
+         nir_pop_if(b, NULL);
       }
-      nir_push_else(b, NULL);
+      nir_pop_loop(b, NULL);
+   } else if (!has_isec) {
+      nir_push_loop(b);
+      nir_break_if(b, nir_inot(b, nir_rq_proceed(b, 1, q)));
       {
+         const bool guard_aabb =
+            !(compiler->flags &
+              VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR);
+         if (guard_aabb) {
+            nir_def *candidate_type = nir_rq_load(b, 1, 32, q, .committed = false,
+               .ray_query_value = nir_ray_query_value_intersection_type);
+            nir_push_if(b, nir_ieq_imm(b, candidate_type, 0));
+         }
+         hk_rt_native_load_hit_state(b, state, q, false, true);
+         nir_store_var(b, state->terminate,
+            nir_test_mask(b, flags, SpvRayFlagsTerminateOnFirstHitKHRMask), 1);
+         struct hk_sbt_entry hit_entry = hk_load_sbt_entry(
+            b, nir_load_var(b, state->sbt_index), HK_RT_CMD_HIT_ADDRESS);
+         nir_store_var(b, state->shader_record_ptr,
+                       hit_entry.shader_record_ptr, 1);
          nir_store_var(b, state->accept, nir_imm_true(b), 1);
-         for (uint32_t i = 0; i < compiler->pipeline->group_count; ++i) {
-            struct hk_ray_tracing_group *group = compiler->pipeline->groups + i;
-            if (group->ahit_index == VK_SHADER_UNUSED_KHR)
-               continue;
-            nir_shader *stage = compiler->pipeline->stages[group->ahit_index]->nir;
-            nir_push_if(b, nir_ieq_imm(b, hit_entry.value, group->handle.index));
-            hk_call_ray_tracing_stage(b, compiler, stage, true);
+         struct hk_rt_stage_call calls[compiler->pipeline->group_count];
+         const unsigned count = hk_rt_collect_stage_calls(
+            b, compiler, hit_entry.value, HK_RT_GROUP_AHIT, MESA_SHADER_NONE,
+            calls);
+         for (unsigned i = 0; i < count; ++i) {
+            nir_push_if(b, calls[i].cond);
+            hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
             nir_pop_if(b, NULL);
          }
          nir_push_if(b, nir_load_var(b, state->accept));
-         nir_rq_confirm_intersection(b, q);
+         {
+            nir_rq_confirm_intersection(b, q);
+            nir_push_if(b, nir_load_var(b, state->terminate));
+            nir_rq_terminate(b, q);
+            nir_pop_if(b, NULL);
+         }
+         nir_pop_if(b, NULL);
+         if (guard_aabb)
+            nir_pop_if(b, NULL);
+      }
+      nir_pop_loop(b, NULL);
+   } else {
+      nir_push_loop(b);
+      nir_break_if(b, nir_inot(b, nir_rq_proceed(b, 1, q)));
+      {
+         nir_def *candidate_type = nir_rq_load(b, 1, 32, q, .committed = false,
+            .ray_query_value = nir_ray_query_value_intersection_type);
+         nir_def *best = nir_rq_load(b, 1, 32, q, .committed = true,
+            .ray_query_value = nir_ray_query_value_intersection_t);
+         hk_rt_native_load_hit_state(b, state, q, false, false);
+         nir_store_var(b, state->terminate,
+            nir_test_mask(b, flags, SpvRayFlagsTerminateOnFirstHitKHRMask), 1);
+         struct hk_sbt_entry hit_entry = hk_load_sbt_entry(
+            b, nir_load_var(b, state->sbt_index), HK_RT_CMD_HIT_ADDRESS);
+         nir_store_var(b, state->shader_record_ptr, hit_entry.shader_record_ptr, 1);
+         nir_push_if(b, nir_ieq_imm(b, candidate_type, 1));
+         {
+            nir_store_var(b, state->accept, nir_imm_false(b), 1);
+            nir_store_var(b, state->tmax, best, 1);
+            nir_store_var(b, state->opaque, nir_rq_load(b, 1, 1, q,
+               .committed = false,
+               .ray_query_value = nir_ray_query_value_intersection_candidate_aabb_opaque), 1);
+            struct hk_rt_stage_call calls[compiler->pipeline->group_count];
+            const unsigned count = hk_rt_collect_stage_calls(
+               b, compiler, hit_entry.value, HK_RT_GROUP_ISEC,
+               MESA_SHADER_NONE, calls);
+            for (unsigned i = 0; i < count; ++i) {
+               nir_push_if(b, calls[i].cond);
+               hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
+               nir_pop_if(b, NULL);
+               struct hk_lower_isec_state isec_state = {
+                  .compiler = compiler,
+                  .ahit = calls[i].ahit,
+               };
+               nir_shader_intrinsics_pass(b->shader, hk_lower_isec_intrinsic,
+                                          nir_metadata_none, &isec_state);
+            }
+         }
+         nir_push_else(b, NULL);
+         {
+            nir_store_var(b, state->accept, nir_imm_true(b), 1);
+            if (has_ahit) {
+               struct hk_rt_stage_call calls[compiler->pipeline->group_count];
+               const unsigned count = hk_rt_collect_stage_calls(
+                  b, compiler, hit_entry.value, HK_RT_GROUP_AHIT,
+                  MESA_SHADER_NONE, calls);
+               for (unsigned i = 0; i < count; ++i) {
+                  nir_push_if(b, calls[i].cond);
+                  hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
+                  nir_pop_if(b, NULL);
+               }
+            }
+            nir_push_if(b, nir_load_var(b, state->accept));
+            nir_rq_confirm_intersection(b, q);
+            nir_pop_if(b, NULL);
+         }
+         nir_pop_if(b, NULL);
+         nir_push_if(b, nir_iand(b, nir_load_var(b, state->accept),
+                                 nir_load_var(b, state->terminate)));
+         nir_rq_terminate(b, q);
          nir_pop_if(b, NULL);
       }
-      nir_pop_if(b, NULL);
-      nir_push_if(b, nir_iand(b, nir_load_var(b, state->accept),
-                              nir_load_var(b, state->terminate)));
-      nir_rq_terminate(b, q);
-      nir_pop_if(b, NULL);
+      nir_pop_loop(b, NULL);
    }
-   nir_pop_loop(b, NULL);
    /* A miss after rejected candidates keeps the original ray maximum. */
    nir_store_var(b, state->tmax, tmax, 1);
    nir_def *type = nir_rq_load(b, 1, 32, q, .committed = true,
                                .ray_query_value = nir_ray_query_value_intersection_type);
-   nir_store_var(b, state->traversal.hit, nir_ine_imm(b, type, 0), 1);
-   nir_push_if(b, nir_ine_imm(b, type, 0));
-   hk_rt_native_load_hit_state(b, state, q, as, true);
-   nir_push_if(b, nir_ieq_imm(b, type, 2));
-   nir_store_var(b, state->hit_kind, nir_load_var(b, compiler->native_hit_kind), 1);
-   nir_def *frame = nir_load_var(b, state->stack_ptr);
-   for (unsigned i = 0; i < HK_RAY_HIT_ATTRIBS_SIZE / 4; ++i) {
-      nir_store_scratch(b, nir_load_deref(b, hk_native_hit_attrib(b, compiler, i)),
-                        nir_iadd_imm(b, frame, 4 * i), .align_mul = 4,
-                        .write_mask = 0x1);
+   nir_def *hit = nir_ine_imm(b, type, 0);
+   nir_store_var(b, state->traversal.hit, hit, 1);
+   nir_def *load_hit = hit;
+   if (commit_mode != HK_NATIVE_COMMIT_LOAD_ALL) {
+      load_hit = nir_iand(b, hit,
+         nir_inot(b, nir_test_mask(b, flags,
+                                   SpvRayFlagsSkipClosestHitShaderKHRMask)));
    }
-   nir_pop_if(b, NULL);
+   nir_push_if(b, load_hit);
+   {
+      hk_rt_native_load_hit_state(b, state, q, true, !has_isec);
+      if (has_isec) {
+         nir_push_if(b, nir_ieq_imm(b, type, 2));
+         nir_store_var(b, state->hit_kind,
+                       nir_load_var(b, compiler->native_hit_kind), 1);
+         nir_def *frame = nir_load_var(b, state->stack_ptr);
+         for (unsigned i = 0; i < HK_RAY_HIT_ATTRIBS_SIZE / 4; ++i) {
+            nir_store_scratch(b,
+               nir_load_deref(b, hk_native_hit_attrib(b, compiler, i)),
+               nir_iadd_imm(b, frame, 4 * i), .align_mul = 4,
+               .write_mask = 0x1);
+         }
+         nir_pop_if(b, NULL);
+      }
+      /* Dispatching closest-hit here keeps committed hit state and attributes
+       * dominated by the load above, so neither leaks across the enclosing
+       * accel_struct guard or any-hit loop as dead PHIs. */
+      if (commit_mode == HK_NATIVE_COMMIT_DISPATCH_CHIT)
+         hk_rt_dispatch_closest_hit(b, compiler);
+   }
    nir_pop_if(b, NULL);
 }
 
@@ -1426,7 +1547,7 @@ hk_rt_emit_traversal(nir_builder *b, struct hk_rt_compiler *compiler,
                      nir_def *accel_struct, nir_def *flags, nir_def *cull_mask,
                      nir_def *sbt_offset, nir_def *sbt_stride,
                      nir_def *miss_index, nir_def *origin, nir_def *tmin,
-                     nir_def *dir, nir_def *tmax)
+                     nir_def *dir, nir_def *tmax, bool dispatch_native_chit)
 {
    struct hk_rt_shader_state *state = &compiler->state;
 
@@ -1492,7 +1613,9 @@ hk_rt_emit_traversal(nir_builder *b, struct hk_rt_compiler *compiler,
    nir_push_if(b, nir_ine_imm(b, accel_struct, 0));
    if (compiler->native_agx)
       hk_trace_ray_native(b, compiler, accel_struct, flags, cull_mask,
-                      origin, tmin, dir, tmax);
+                          origin, tmin, dir, tmax,
+                          dispatch_native_chit ? HK_NATIVE_COMMIT_DISPATCH_CHIT
+                                               : HK_NATIVE_COMMIT_LOAD_FOR_CHIT);
    else
       hk_build_ray_traversal(b, &args);
    nir_pop_if(b, NULL);
@@ -1528,9 +1651,15 @@ hk_trace_ray(nir_builder *b, struct hk_rt_compiler *compiler,
 
    hk_rt_emit_traversal(b, compiler, accel_struct, flags, cull_mask,
                         sbt_offset, sbt_stride, miss_index, origin, tmin, dir,
-                        tmax);
+                        tmax, compiler->native_agx);
 
-   hk_rt_dispatch_hit_or_miss(b, compiler, flags, miss_index);
+   if (compiler->native_agx) {
+      nir_push_if(b, nir_inot(b, nir_load_var(b, state->traversal.hit)));
+      hk_rt_dispatch_miss(b, compiler, miss_index);
+      nir_pop_if(b, NULL);
+   } else {
+      hk_rt_dispatch_hit_or_miss(b, compiler, flags, miss_index);
+   }
 
    hk_rt_restore_state(b, &saved);
 }
@@ -1546,13 +1675,57 @@ hk_rt_load_wto(nir_builder *b, const struct hk_rt_compiler *compiler,
    nir_def *cols[4];
    for (unsigned c = 0; c < 4; ++c)
       cols[c] = nir_load_global(b, 3, 32,
-         nir_iadd_imm(b, instance, 16 + c*12), .align_mul = 4);
+         nir_iadd_imm(b, instance, 16 + c*12), .align_mul = 4,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
    for (unsigned r = 0; r < 3; ++r)
       rows[r] = nir_vec4(b, nir_channel(b, cols[0], r),
          nir_channel(b, cols[1], r), nir_channel(b, cols[2], r),
          nir_channel(b, cols[3], r));
 }
 
+
+static void
+hk_rt_dispatch_closest_hit(nir_builder *b, struct hk_rt_compiler *compiler)
+{
+   struct hk_rt_shader_state *state = &compiler->state;
+
+   struct hk_sbt_entry chit_entry = hk_load_sbt_entry(
+      b, nir_load_var(b, state->sbt_index), HK_RT_CMD_HIT_ADDRESS);
+   nir_store_var(b, state->shader_record_ptr,
+                 chit_entry.shader_record_ptr, 0x1);
+
+   struct hk_rt_stage_call calls[compiler->pipeline->group_count];
+   const unsigned count = hk_rt_collect_stage_calls(
+      b, compiler, chit_entry.value, HK_RT_GROUP_RECURSIVE,
+      MESA_SHADER_CLOSEST_HIT, calls);
+   for (unsigned i = 0; i < count; i++) {
+      nir_push_if(b, calls[i].cond);
+      hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
+      nir_pop_if(b, NULL);
+   }
+}
+
+static void
+hk_rt_dispatch_miss(nir_builder *b, struct hk_rt_compiler *compiler,
+                    nir_def *miss_index)
+{
+   struct hk_rt_shader_state *state = &compiler->state;
+
+   struct hk_sbt_entry miss_entry =
+      hk_load_sbt_entry(b, miss_index, HK_RT_CMD_MISS_ADDRESS);
+   nir_store_var(b, state->shader_record_ptr,
+                 miss_entry.shader_record_ptr, 0x1);
+
+   struct hk_rt_stage_call calls[compiler->pipeline->group_count];
+   const unsigned count = hk_rt_collect_stage_calls(
+      b, compiler, miss_entry.value, HK_RT_GROUP_RECURSIVE,
+      MESA_SHADER_MISS, calls);
+   for (unsigned i = 0; i < count; i++) {
+      nir_push_if(b, calls[i].cond);
+      hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
+      nir_pop_if(b, NULL);
+   }
+}
 
 static void
 hk_rt_dispatch_hit_or_miss(nir_builder *b, struct hk_rt_compiler *compiler,
@@ -1565,40 +1738,12 @@ hk_rt_dispatch_hit_or_miss(nir_builder *b, struct hk_rt_compiler *compiler,
       nir_def *skip_chit =
          nir_test_mask(b, flags, SpvRayFlagsSkipClosestHitShaderKHRMask);
       nir_push_if(b, nir_inot(b, skip_chit));
-
-      struct hk_sbt_entry chit_entry = hk_load_sbt_entry(
-         b, nir_load_var(b, state->sbt_index), HK_RT_CMD_HIT_ADDRESS);
-      nir_store_var(b, state->shader_record_ptr,
-                    chit_entry.shader_record_ptr, 0x1);
-
-      struct hk_rt_stage_call calls[compiler->pipeline->group_count];
-      const unsigned count = hk_rt_collect_stage_calls(
-         b, compiler, chit_entry.value, HK_RT_GROUP_RECURSIVE,
-         MESA_SHADER_CLOSEST_HIT, calls);
-      for (unsigned i = 0; i < count; i++) {
-         nir_push_if(b, hk_rt_stage_call_cond(b, &calls[i]));
-         hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
-         nir_pop_if(b, NULL);
-      }
-
+      hk_rt_dispatch_closest_hit(b, compiler);
       nir_pop_if(b, NULL);
    }
    nir_push_else(b, NULL);
    {
-      struct hk_sbt_entry miss_entry =
-         hk_load_sbt_entry(b, miss_index, HK_RT_CMD_MISS_ADDRESS);
-      nir_store_var(b, state->shader_record_ptr,
-                    miss_entry.shader_record_ptr, 0x1);
-
-      struct hk_rt_stage_call calls[compiler->pipeline->group_count];
-      const unsigned count = hk_rt_collect_stage_calls(
-         b, compiler, miss_entry.value, HK_RT_GROUP_RECURSIVE,
-         MESA_SHADER_MISS, calls);
-      for (unsigned i = 0; i < count; i++) {
-         nir_push_if(b, hk_rt_stage_call_cond(b, &calls[i]));
-         hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
-         nir_pop_if(b, NULL);
-      }
+      hk_rt_dispatch_miss(b, compiler, miss_index);
    }
    nir_pop_if(b, NULL);
 }
@@ -1826,7 +1971,7 @@ hk_hit_object_trace(nir_builder *b, struct hk_rt_compiler *compiler,
    nir_push_if(b, nir_ine_imm(b, accel_struct, 0));
    if (compiler->native_agx)
       hk_trace_ray_native(b, compiler, accel_struct, flags, cull_mask,
-                          origin, tmin, dir, tmax);
+                          origin, tmin, dir, tmax, HK_NATIVE_COMMIT_LOAD_ALL);
    else
       hk_build_ray_traversal(b, &args);
    nir_pop_if(b, NULL);
@@ -1900,8 +2045,18 @@ hk_hit_object_execute(nir_builder *b, struct hk_rt_compiler *compiler,
       nir_store_var(b, state->tmin, hk_hobj_load(b, hobj, HK_HOBJ_TMIN), 0x1);
       nir_store_var(b, state->dir, hk_hobj_load(b, hobj, HK_HOBJ_DIR), 0x7);
       nir_store_var(b, state->tmax, hk_hobj_load(b, hobj, HK_HOBJ_TMAX), 0x1);
-      nir_store_var(b, state->instance_addr,
-                    hk_hobj_load(b, hobj, HK_HOBJ_INSTANCE_ADDR), 0x1);
+      nir_def *instance_addr = hk_hobj_load(b, hobj, HK_HOBJ_INSTANCE_ADDR);
+      nir_store_var(b, state->instance_addr, instance_addr, 0x1);
+      if (state->instance_id) {
+         nir_push_if(b, nir_ieq_imm(b, kind, HK_HOBJ_HIT));
+         nir_def *ids = nir_load_global(b, 2, 32,
+            nir_iadd_imm(b, instance_addr, 96), .align_mul = 4,
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         nir_store_var(b, state->instance_id, nir_channel(b, ids, 1), 0x1);
+         nir_store_var(b, state->instance_custom_index,
+                       nir_iand_imm(b, nir_channel(b, ids, 0), 0xFFFFFF), 0x1);
+         nir_pop_if(b, NULL);
+      }
       nir_store_var(b, state->primitive_id,
                     hk_hobj_load(b, hobj, HK_HOBJ_PRIMITIVE_ID), 0x1);
       nir_store_var(b, state->geometry_id_and_flags,
@@ -2046,13 +2201,15 @@ hk_hit_object_load(nir_builder *b, struct hk_rt_compiler *compiler,
    case nir_hit_object_value_instance_id: {
       nir_def *instance = hk_hobj_load(b, hobj, HK_HOBJ_INSTANCE_ADDR);
       return nir_load_global(b, 1, 32, nir_iadd_imm(b, instance,
-         compiler->native_agx ? 100 : offsetof(struct hk_bvh_instance_node, instance_id)));
+         compiler->native_agx ? 100 : offsetof(struct hk_bvh_instance_node, instance_id)),
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
    }
    case nir_hit_object_value_instance_custom_index: {
       nir_def *instance = hk_hobj_load(b, hobj, HK_HOBJ_INSTANCE_ADDR);
       nir_def *custom = nir_load_global(b, 1, 32, nir_iadd_imm(b, instance,
          compiler->native_agx ? 96 :
-            offsetof(struct hk_bvh_instance_node, custom_instance_and_mask)));
+            offsetof(struct hk_bvh_instance_node, custom_instance_and_mask)),
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
       return nir_iand_imm(b, custom, 0xFFFFFF);
    }
    case nir_hit_object_value_hit_kind:
@@ -2080,10 +2237,11 @@ hk_hit_object_load(nir_builder *b, struct hk_rt_compiler *compiler,
       nir_def *instance = hk_hobj_load(b, hobj, HK_HOBJ_INSTANCE_ADDR);
       if (compiler->native_agx) {
          nir_def *relative = nir_load_global(b, 1, 64,
-            nir_iadd_imm(b, instance, 104), .align_mul = 8);
+            nir_iadd_imm(b, instance, 104), .align_mul = 8,
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
          return nir_load_global(b, 3, 32,
             nir_iadd_imm(b, nir_iadd(b, instance, relative), column * 12),
-            .align_mul = 4);
+            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
       }
       nir_def *rows[3];
       for (unsigned r = 0; r < 3; ++r)
@@ -2236,11 +2394,19 @@ hk_rt_cont_objects_local(nir_shader *part, unsigned pc, struct hash_table *seen)
  * then keeps the inlined megakernel.
  */
 static bool
-hk_rt_cont_split(struct hk_rt_compiler *compiler, void *mem_ctx)
+hk_rt_cont_split(struct hk_rt_compiler *compiler, void *mem_ctx,
+                 const struct hk_ray_tracing_group *raygen_group)
 {
    struct hk_ray_tracing_pipeline *pipeline = compiler->pipeline;
+   const nir_shader *only_raygen =
+      raygen_group ? pipeline->stages[raygen_group->recursive_index]->nir
+                   : NULL;
 
    for (unsigned i = 0; i < pipeline->stage_count; ++i) {
+      if (only_raygen &&
+          pipeline->stages[i]->nir->info.stage == MESA_SHADER_RAYGEN &&
+          pipeline->stages[i]->nir != only_raygen)
+         continue;
       if (hk_rt_cont_has_intrinsic(pipeline->stages[i]->nir,
                                    nir_intrinsic_hit_object_execute_shader))
          return false;
@@ -2273,7 +2439,9 @@ hk_rt_cont_split(struct hk_rt_compiler *compiler, void *mem_ctx)
       } else if (stage->info.stage == MESA_SHADER_ANY_HIT) {
          frames.any_hit = MAX2(frames.any_hit, own);
          continue;
-      } else if (!hk_rt_cont_splits(stage) ||
+      } else if ((only_raygen && stage->info.stage == MESA_SHADER_RAYGEN &&
+                  stage != only_raygen) ||
+                 !hk_rt_cont_splits(stage) ||
                  _mesa_hash_table_search(ctx->entries, stage)) {
          continue;
       }
@@ -2555,7 +2723,7 @@ hk_rt_cont_traverse(nir_builder *b, struct hk_rt_compiler *compiler,
    hk_rt_emit_traversal(b, compiler, intr->src[0].ssa, flags, intr->src[2].ssa,
                         intr->src[3].ssa, intr->src[4].ssa, miss_index,
                         intr->src[6].ssa, intr->src[7].ssa, intr->src[8].ssa,
-                        intr->src[9].ssa);
+                        intr->src[9].ssa, false);
 
    nir_variable *target_var = nir_local_variable_create(
       b->impl, glsl_uint_type(), "rt.target");
@@ -2811,9 +2979,27 @@ hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
       break;
 
    /* Ray tracing system values */
-   case nir_intrinsic_load_ray_launch_id:
-      def = nir_load_global_invocation_id(b, 32);
+   case nir_intrinsic_load_ray_launch_id: {
+      nir_def *launch_size_y = nir_channel(
+         b, hk_load_trace_ray_command_field(b, HK_RT_CMD_WIDTH, 3, 32), 1);
+      nir_def *wg = nir_load_workgroup_id(b);
+      nir_def *lid = nir_load_local_invocation_index(b);
+      nir_def *tile_2d = nir_ugt_imm(b, launch_size_y, 1);
+      nir_def *x_2d = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, wg, 0),
+                                               HK_RT_TILE_2D_X_LOG2),
+                               nir_iand_imm(b, lid, HK_RT_TILE_2D_X - 1));
+      nir_def *y_2d = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, wg, 1),
+                                               HK_RT_TILE_2D_Y_LOG2),
+                               nir_ushr_imm(b, lid, HK_RT_TILE_2D_X_LOG2));
+      nir_def *x_1d = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, wg, 0),
+                                               HK_RT_WORKGROUP_SIZE_X_LOG2),
+                               lid);
+      nir_def *y_1d = nir_channel(b, wg, 1);
+      def = nir_vec3(b, nir_bcsel(b, tile_2d, x_2d, x_1d),
+                     nir_bcsel(b, tile_2d, y_2d, y_1d),
+                     nir_channel(b, wg, 2));
       break;
+   }
    case nir_intrinsic_load_ray_launch_size:
       def = hk_load_trace_ray_command_field(b, HK_RT_CMD_WIDTH, 3, 32);
       break;
@@ -2833,13 +3019,18 @@ hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
       def = nir_load_var(b, state->dir);
       break;
    case nir_intrinsic_load_ray_instance_custom_index: {
+      if (state->instance_custom_index) {
+         def = nir_load_var(b, state->instance_custom_index);
+         break;
+      }
       nir_def *instance_node_addr = nir_load_var(b, state->instance_addr);
       nir_def *custom_instance_and_mask = nir_load_global(
          b, 1, 32,
          nir_iadd_imm(b, instance_node_addr,
                       compiler->native_agx ? 96 :
                          offsetof(struct hk_bvh_instance_node,
-                                  custom_instance_and_mask)));
+                                  custom_instance_and_mask)),
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
       def = nir_iand_imm(b, custom_instance_and_mask, 0xFFFFFF);
       break;
    }
@@ -2851,12 +3042,17 @@ hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
                          0xFFFFFFF);
       break;
    case nir_intrinsic_load_instance_id: {
+      if (state->instance_id) {
+         def = nir_load_var(b, state->instance_id);
+         break;
+      }
       nir_def *instance_node_addr = nir_load_var(b, state->instance_addr);
       def = nir_load_global(
          b, 1, 32,
          nir_iadd_imm(b, instance_node_addr,
                       compiler->native_agx ? 100 :
-                         offsetof(struct hk_bvh_instance_node, instance_id)));
+                         offsetof(struct hk_bvh_instance_node, instance_id)),
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
       break;
    }
    case nir_intrinsic_load_ray_flags:
@@ -2883,10 +3079,11 @@ hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
       nir_def *instance_node_addr = nir_load_var(b, state->instance_addr);
       if (compiler->native_agx) {
          nir_def *relative = nir_load_global(b, 1, 64,
-            nir_iadd_imm(b, instance_node_addr, 104), .align_mul = 8);
+            nir_iadd_imm(b, instance_node_addr, 104), .align_mul = 8,
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
          def = nir_load_global(b, 3, 32,
             nir_iadd_imm(b, nir_iadd(b, instance_node_addr, relative), c*12),
-            .align_mul = 4);
+            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
          break;
       }
       nir_def *rows[3];
@@ -3023,7 +3220,8 @@ hk_ray_tracing_pipeline_cmd_bind(struct vk_command_buffer *vk_cmd,
    struct hk_cmd_buffer *cmd =
       container_of(vk_cmd, struct hk_cmd_buffer, vk);
 
-   cmd->state.rt.pipeline =
+   cmd->used_rt = true;
+   cmd->rt.pipeline =
       vk_pipeline ? hk_pipeline_to_ray_tracing(vk_pipeline) : NULL;
 }
 
@@ -3037,10 +3235,10 @@ hk_ray_tracing_pipeline_get_shader(struct vk_pipeline *vk_pipeline,
    return NULL;
 }
 
-/* All RT stages are inlined into a single compute megakernel, except on M5,
- * which compiles one kernel per ray-generation group. Report each executable
- * with the API stages it implements rather than COMPUTE. A library only
- * retains stage NIR and has no executable to enumerate.
+/* All RT stages are inlined into a single compute megakernel, except on G17P
+ * and M5, which compile one kernel per ray-generation group. Report each
+ * executable with the API stages it implements rather than COMPUTE. A library
+ * only retains stage NIR and has no executable to enumerate.
  */
 static VkResult
 hk_rt_pipeline_get_executable_properties(
@@ -3464,7 +3662,10 @@ hk_rt_library_handles_record(struct hk_device *dev, const uint8_t *key,
       if (entry) {
          memcpy(entry->key, key, sizeof(entry->key));
          entry->count = count;
-         _mesa_hash_table_insert(table, entry->key, entry);
+         if (!_mesa_hash_table_insert(table, entry->key, entry)) {
+            free(entry);
+            entry = NULL;
+         }
       }
    }
    if (entry) {
@@ -3525,14 +3726,9 @@ hk_init_ray_tracing_groups(
       /* Library stages are appended to the local stage array before group
        * initialization. Newly declared groups may reference any stage in
        * that combined array, including a shader-only library's stages. */
-      const struct hk_ray_tracing_group *g = pipeline->groups + i;
       const uint32_t total_stage_count = pipeline->stage_count;
-      if ((g->recursive_index != VK_SHADER_UNUSED_KHR &&
-           g->recursive_index >= total_stage_count) ||
-          (g->ahit_index != VK_SHADER_UNUSED_KHR &&
-           g->ahit_index >= total_stage_count) ||
-          (g->isec_index != VK_SHADER_UNUSED_KHR &&
-           g->isec_index >= total_stage_count)) {
+      if (!hk_rt_group_indices_valid(pipeline->groups + i,
+                                     total_stage_count)) {
          return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
                           "ray tracing group %u names a shader index past "
                           "combined stageCount %u",
@@ -3659,8 +3855,8 @@ hk_compile_rt_kernel(
       .pipeline = pipeline,
       .flags = vk_rt_pipeline_create_flags(create_info),
       .position_fetch = dev->vk.enabled_features.rayTracingPositionFetch,
-      .native_agx = dev->gen1_native_rq && dev->gen1_rq_instances,
-      .m5 = agx_chip_g17_m5(dev->dev.chip),
+      .native_agx = dev->m5_rt.enabled ||
+                    (dev->gen1_native_rq && dev->gen1_rq_instances),
       .callable_dispatch = hk_callable_dispatch_needed(pipeline),
       .max_depth = create_info->maxPipelineRayRecursionDepth,
    };
@@ -3683,7 +3879,7 @@ hk_compile_rt_kernel(
    /* Deeper pipelines run as continuations unless a ray query or hit object
     * lives across a call; those keep the inlined megakernel. */
    if (compiler.max_depth > HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH &&
-       hk_rt_cont_split(&compiler, b->shader)) {
+       hk_rt_cont_split(&compiler, b->shader, raygen_group)) {
       if (compiler.cont_stack_size > HK_RT_CONT_MAX_STACK_SIZE) {
          ralloc_free(b->shader);
          return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
@@ -3767,7 +3963,7 @@ hk_compile_rt_kernel(
     * a substitute for the advertised depth bound. Legacy generations are
     * unchanged.
     */
-   if (dev->dev.chip == AGX_CHIP_G17P &&
+   if ((hk_gen1_rt_chip(&dev->dev) || agx_chip_g17_m5(dev->dev.chip)) &&
        !hk_rt_inlining_fits(b->shader, 1u << 20)) {
       ralloc_free(b->shader);
       return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
@@ -3794,19 +3990,33 @@ hk_compile_rt_kernel(
             nir_address_format_32bit_offset);
 
    /* Everything below the megakernel's own frame is the per-stage stack.
-    * Continuation frames move at run time, so keep them 16-byte aligned. */
-   if (compiler.continuation)
-      b->shader->scratch_size = ALIGN_POT(b->shader->scratch_size, 16);
-   NIR_PASS(_, b->shader, nir_inline_sysval,
-            nir_intrinsic_load_ray_tracing_stack_base_lvp,
-            b->shader->scratch_size);
-
-   /* Each kernel reserves exactly what its own raygen needs; the pipeline
+    * Continuation frames move at run time, so keep them 16-byte aligned.
+    * Each kernel reserves exactly what its own raygen needs; the pipeline
     * reports the maximum over its kernels. */
    const uint32_t stack_size = compiler.continuation ? compiler.cont_stack_size :
       hk_rt_pipeline_stack_size(
          &compiler.sizes, create_info->maxPipelineRayRecursionDepth);
-   b->shader->scratch_size += stack_size;
+   uint32_t stack_base = 0, total_scratch = 0;
+   if (!hk_rt_total_scratch_size(b->shader->scratch_size, stack_size,
+                                 compiler.continuation, &stack_base,
+                                 &total_scratch)) {
+      const uint32_t own_scratch = b->shader->scratch_size;
+      for (unsigned depth = 0; depth <= compiler.max_depth; ++depth)
+         _mesa_hash_table_destroy(compiler.functions[depth], NULL);
+      _mesa_hash_table_destroy(compiler.function_depths, NULL);
+      _mesa_hash_table_destroy(compiler.callable_parts, NULL);
+      _mesa_hash_table_destroy(compiler.callable_functions, NULL);
+      ralloc_free(b->shader);
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "RT pipeline scratch (%u) + stack (%u) exceeds 32-bit limit",
+                       own_scratch, stack_size);
+   }
+
+   b->shader->scratch_size = stack_base;
+   NIR_PASS(_, b->shader, nir_inline_sysval,
+            nir_intrinsic_load_ray_tracing_stack_base_lvp,
+            b->shader->scratch_size);
+   b->shader->scratch_size = total_scratch;
 
    pipeline->stack_sizes.raygen =
       MAX2(pipeline->stack_sizes.raygen, compiler.sizes.raygen);
@@ -3825,7 +4035,7 @@ hk_compile_rt_kernel(
    hk_rt_optimize_nir(b->shader);
 
    if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3C ||
-       dev->dev.chip == AGX_CHIP_G17P) {
+       hk_gen1_rt_chip(&dev->dev)) {
       bool indirect = false;
       nir_foreach_function_impl(impl, b->shader) {
          nir_foreach_block(block, impl) {
@@ -3900,9 +4110,21 @@ hk_compile_rt_kernel(
 }
 
 /*
- * On M5, one kernel per ray-generation group.  A pipeline whose groups name no
- * raygen (only a library can be created that way) has nothing to compile;
- * hk_cmd_trace_rays.c refuses to trace with it.
+ * On G15G, G15S, G16G, G17P, and M5, one kernel per ray-generation group;
+ * elsewhere the pipeline is compiled as a single megakernel.
+ */
+static bool
+hk_rt_per_raygen_kernels(const struct hk_device *dev)
+{
+   return agx_chip_g17p_or_m5(dev->dev.chip) ||
+          dev->dev.chip == AGX_CHIP_G15G || dev->dev.chip == AGX_CHIP_G15S ||
+          dev->dev.chip == AGX_CHIP_G15C || dev->dev.chip == AGX_CHIP_G16G;
+}
+
+/*
+ * On G17P and M5, one kernel per ray-generation group.  A pipeline whose groups
+ * name no raygen has nothing to compile; hk_cmd_trace_rays.c refuses to trace
+ * with it.
  */
 static VkResult
 hk_compile_ray_tracing_pipeline(
@@ -3910,9 +4132,7 @@ hk_compile_ray_tracing_pipeline(
    const VkRayTracingPipelineCreateInfoKHR *create_info,
    const VkAllocationCallbacks *pAllocator)
 {
-   /* Only M5 compiles one kernel per ray-generation group; elsewhere the
-    * pipeline is one megakernel. */
-   if (!agx_chip_g17_m5(dev->dev.chip)) {
+   if (!hk_rt_per_raygen_kernels(dev)) {
       struct hk_rt_kernel kernel = {0};
       VkResult result = hk_compile_rt_kernel(dev, pipeline, create_info,
                                              pAllocator, NULL, &kernel);
@@ -3959,9 +4179,9 @@ hk_compile_ray_tracing_pipeline(
    return VK_SUCCESS;
 }
 
-/* The common binary entrypoints own vk_rt_pipeline objects.  Honeykrisp's
- * megakernel (or, on M5, per-raygen kernels) and retained library NIR have a
- * different layout and lifetime. */
+/* The common binary entrypoints own vk_rt_pipeline objects.  Borealis's
+ * megakernel (or, on G17P and M5, per-raygen kernels) and retained library NIR
+ * have a different layout and lifetime. */
 #define HK_RT_BINARY_MAGIC   0x42524b48u
 #define HK_RT_BINARY_VERSION 1u
 
@@ -3969,13 +4189,69 @@ hk_compile_ray_tracing_pipeline(
 enum hk_rt_binary_executable {
    HK_RT_BINARY_LIBRARY = 0,
    HK_RT_BINARY_MEGAKERNEL = 1,
-   HK_RT_BINARY_RAYGEN_KERNELS = 2, /* M5 */
+   HK_RT_BINARY_RAYGEN_KERNELS = 2, /* G15G, G15S, G16G, G17P, and M5 */
 };
 
 static bool
 hk_rt_binaries_native(const struct hk_device *dev)
 {
-   return dev->dev.chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->dev.chip);
+   return hk_gen1_rt_chip(&dev->dev) || agx_chip_g17_m5(dev->dev.chip);
+}
+
+static VkResult
+hk_rt_validate_create_info(struct hk_device *dev,
+                           const VkRayTracingPipelineCreateInfoKHR *info,
+                           uint32_t *total_stages_out,
+                           uint32_t *total_groups_out)
+{
+   if (!info)
+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+
+   if ((info->stageCount && !info->pStages) ||
+       (info->groupCount && !info->pGroups))
+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+
+   const VkPipelineCreateFlags2KHR flags = vk_rt_pipeline_create_flags(info);
+   if (flags &
+       VK_PIPELINE_CREATE_2_RAY_TRACING_SHADER_GROUP_HANDLE_CAPTURE_REPLAY_BIT_KHR) {
+      for (uint32_t i = 0; i < info->groupCount; ++i) {
+         const void *replay_ptr =
+            info->pGroups[i].pShaderGroupCaptureReplayHandle;
+         if (replay_ptr &&
+             (uintptr_t)replay_ptr < HK_RT_MIN_REPLAY_HANDLE_ADDRESS) {
+            return vk_errorf(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
+                             "ray tracing group %u: capture/replay handle "
+                             "pointer %p is in the zero page",
+                             i, replay_ptr);
+         }
+      }
+   }
+
+   uint32_t total_stages = info->stageCount;
+   uint32_t total_groups = info->groupCount;
+   if (info->pLibraryInfo && info->pLibraryInfo->libraryCount) {
+      if (!info->pLibraryInfo->pLibraries)
+         return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+      for (uint32_t i = 0; i < info->pLibraryInfo->libraryCount; ++i) {
+         VK_FROM_HANDLE(vk_pipeline, vk_library,
+                        info->pLibraryInfo->pLibraries[i]);
+         if (!vk_library || vk_library->ops != &hk_ray_tracing_pipeline_ops)
+            return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+         const struct hk_ray_tracing_pipeline *library =
+            hk_pipeline_to_ray_tracing(vk_library);
+         if (__builtin_add_overflow(total_stages, library->stage_count,
+                                    &total_stages) ||
+             __builtin_add_overflow(total_groups, library->group_count,
+                                    &total_groups))
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   if (total_stages_out)
+      *total_stages_out = total_stages;
+   if (total_groups_out)
+      *total_groups_out = total_groups;
+   return VK_SUCCESS;
 }
 
 static void
@@ -4023,15 +4299,28 @@ hk_rt_pipeline_key(struct hk_device *dev,
       vk_pipeline_hash_shader_stage(flags, &info->pStages[i], &rs, stage);
       _mesa_blake3_update(&hash, stage, sizeof(stage));
    }
+   const bool capture_replay =
+      (flags &
+       VK_PIPELINE_CREATE_2_RAY_TRACING_SHADER_GROUP_HANDLE_CAPTURE_REPLAY_BIT_KHR) !=
+      0;
    _mesa_blake3_update(&hash, &info->groupCount, sizeof(uint32_t));
    for (uint32_t i = 0; i < info->groupCount; ++i) {
       const VkRayTracingShaderGroupCreateInfoKHR *g = &info->pGroups[i];
       const uint32_t fields[] = {g->type, g->generalShader, g->closestHitShader,
                                  g->anyHitShader, g->intersectionShader};
       _mesa_blake3_update(&hash, fields, sizeof(fields));
-      if (g->pShaderGroupCaptureReplayHandle)
-         _mesa_blake3_update(&hash, g->pShaderGroupCaptureReplayHandle,
-                             HK_RAY_TRACING_GROUP_HANDLE_SIZE);
+      const bool has_replay =
+         capture_replay && g->pShaderGroupCaptureReplayHandle &&
+         (uintptr_t)g->pShaderGroupCaptureReplayHandle >=
+            HK_RT_MIN_REPLAY_HANDLE_ADDRESS;
+      const uint8_t replay_tag = has_replay ? 1 : 0;
+      _mesa_blake3_update(&hash, &replay_tag, sizeof(replay_tag));
+      if (has_replay) {
+         uint32_t replay_handle = 0;
+         memcpy(&replay_handle, g->pShaderGroupCaptureReplayHandle,
+                sizeof(replay_handle));
+         _mesa_blake3_update(&hash, &replay_handle, sizeof(replay_handle));
+      }
    }
    uint32_t libraries =
       info->pLibraryInfo ? info->pLibraryInfo->libraryCount : 0;
@@ -4057,9 +4346,12 @@ hk_rt_binary_serialize(struct hk_device *dev,
    blob_write_uint32(blob, pipeline->stage_count);
    blob_write_uint32(blob, pipeline->group_count);
    blob_write_uint32(blob, pipeline->base.stages);
-   blob_write_uint32(blob, pipeline->kernel_count ? HK_RT_BINARY_RAYGEN_KERNELS
-                           : pipeline->shader ? HK_RT_BINARY_MEGAKERNEL
-                                              : HK_RT_BINARY_LIBRARY);
+   const bool is_library =
+      !!(pipeline->base.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR);
+   const uint32_t kind = is_library ? HK_RT_BINARY_LIBRARY
+                       : pipeline->shader ? HK_RT_BINARY_MEGAKERNEL
+                                          : HK_RT_BINARY_RAYGEN_KERNELS;
+   blob_write_uint32(blob, kind);
    blob_write_bytes(blob, &pipeline->stack_sizes,
                     sizeof(pipeline->stack_sizes));
    blob_write_uint32(blob, pipeline->stack_size);
@@ -4076,10 +4368,11 @@ hk_rt_binary_serialize(struct hk_device *dev,
       if (!ok)
          return false;
    }
-   if (pipeline->shader && !pipeline->shader->vk.ops->serialize(
-                              &dev->vk, &pipeline->shader->vk, blob))
+   if (kind == HK_RT_BINARY_MEGAKERNEL &&
+       !pipeline->shader->vk.ops->serialize(&dev->vk, &pipeline->shader->vk,
+                                            blob))
       return false;
-   if (pipeline->kernel_count) {
+   if (kind == HK_RT_BINARY_RAYGEN_KERNELS) {
       blob_write_uint32(blob, pipeline->kernel_count);
       for (uint32_t i = 0; i < pipeline->kernel_count; ++i) {
          const struct vk_shader *shader = &pipeline->kernels[i].shader->vk;
@@ -4091,11 +4384,12 @@ hk_rt_binary_serialize(struct hk_device *dev,
    return !blob->out_of_memory;
 }
 
-/* RT pipelines use the pipeline cache on G17P, where they are tested. */
+/* RT pipelines use the pipeline cache on G17P, where they are tested, and on
+ * an opted-in G16G, which compiles them the same way. */
 static bool
 hk_rt_cache_supported(const struct hk_device *dev)
 {
-   return dev->dev.chip == AGX_CHIP_G17P;
+   return hk_gen1_rt_chip(&dev->dev);
 }
 
 static struct vk_pipeline_cache *
@@ -4169,6 +4463,8 @@ hk_CreatePipelineBinariesKHR(VkDevice device,
                              VkPipelineBinaryHandlesInfoKHR *out)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
+   if (!dev || !info || !out)
+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
    if (!hk_rt_binaries_native(dev))
       return vk_common_CreatePipelineBinariesKHR(device, info, alloc, out);
 
@@ -4178,6 +4474,11 @@ hk_CreatePipelineBinariesKHR(VkDevice device,
                                 RAY_TRACING_PIPELINE_CREATE_INFO_KHR)
          : NULL;
    if (rt) {
+      VkResult valid = hk_rt_validate_create_info(dev, rt, NULL, NULL);
+      if (valid != VK_SUCCESS) {
+         out->pipelineBinaryCount = 0;
+         return valid;
+      }
       /* The internal cache is the device's memory cache, as for the common
        * graphics and compute binaries. */
       struct vk_pipeline_cache_object *object = NULL;
@@ -4234,18 +4535,52 @@ VKAPI_ATTR VkResult VKAPI_CALL
 hk_GetPipelineKeyKHR(VkDevice device, const VkPipelineCreateInfoKHR *info,
                      VkPipelineBinaryKeyKHR *key)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
+   if (!dev || !key)
+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
    if (!info ||
        !vk_find_struct_const(info->pNext, RAY_TRACING_PIPELINE_CREATE_INFO_KHR))
       return vk_common_GetPipelineKeyKHR(device, info, key);
-   VK_FROM_HANDLE(hk_device, dev, device);
    if (!hk_rt_binaries_native(dev))
       return vk_common_GetPipelineKeyKHR(device, info, key);
 
    const VkRayTracingPipelineCreateInfoKHR *rt =
       vk_find_struct_const(info->pNext, RAY_TRACING_PIPELINE_CREATE_INFO_KHR);
+   VkResult valid = hk_rt_validate_create_info(dev, rt, NULL, NULL);
+   if (valid != VK_SUCCESS)
+      return valid;
    hk_rt_pipeline_key(dev, rt, key->key);
    key->keySize = BLAKE3_OUT_LEN;
    return VK_SUCCESS;
+}
+
+/* The groups of a loaded pipeline are the stored data's, not groups built
+ * from create info: hold them to the index bounds creation applies, and to
+ * shaders of the stages their slots take. */
+static bool
+hk_rt_loaded_groups_valid(const struct hk_ray_tracing_pipeline *pipeline)
+{
+   VkShaderStageFlagBits *stages =
+      malloc(MAX2(pipeline->stage_count, 1) * sizeof(*stages));
+   if (!stages)
+      return false;
+   for (uint32_t i = 0; i < pipeline->stage_count; ++i) {
+      /* The stored NIR names its own stage; only the six ray tracing stages
+       * belong in the pipeline, and the conversion needs a valid enum. */
+      const mesa_shader_stage stage = pipeline->stages[i]->nir->info.stage;
+      if (!mesa_shader_stage_is_rt(stage)) {
+         free(stages);
+         return false;
+      }
+      stages[i] = mesa_to_vk_shader_stage(stage);
+   }
+
+   bool valid = true;
+   for (uint32_t i = 0; valid && i < pipeline->group_count; ++i)
+      valid = hk_rt_group_stages_valid(&pipeline->groups[i],
+                                       pipeline->stage_count, stages);
+   free(stages);
+   return valid;
 }
 
 /* Fill a newly allocated pipeline from hk_rt_binary_serialize() data. On
@@ -4272,7 +4607,7 @@ hk_rt_binary_load(struct hk_device *dev, struct hk_ray_tracing_pipeline *pipelin
    uint32_t groups = blob_read_uint32(&blob);
    pipeline->base.stages = blob_read_uint32(&blob);
    const uint32_t executable = blob_read_uint32(&blob);
-   const uint32_t kernels_kind = agx_chip_g17_m5(dev->dev.chip)
+   const uint32_t kernels_kind = hk_rt_per_raygen_kernels(dev)
                                     ? HK_RT_BINARY_RAYGEN_KERNELS
                                     : HK_RT_BINARY_MEGAKERNEL;
    if (blob.overrun ||
@@ -4316,39 +4651,61 @@ hk_rt_binary_load(struct hk_device *dev, struct hk_ray_tracing_pipeline *pipelin
          goto done;
       }
    }
+   if (!hk_rt_loaded_groups_valid(pipeline))
+      goto done;
    if (executable == HK_RT_BINARY_MEGAKERNEL) {
+      if (!dev->vk.shader_ops || !dev->vk.shader_ops->deserialize)
+         goto done;
       struct vk_shader *shader = NULL;
       result = dev->vk.shader_ops->deserialize(
          &dev->vk, &blob, dev->vk.physical->properties.shaderBinaryVersion,
          alloc, &shader);
-      if (result != VK_SUCCESS)
-         goto done;
-      pipeline->shader = container_of(shader, struct hk_api_shader, vk);
-   } else if (executable == HK_RT_BINARY_RAYGEN_KERNELS) {
-      const uint32_t kernel_count = blob_read_uint32(&blob);
-      if (blob.overrun || kernel_count == 0 || kernel_count > groups)
-         goto done;
-      pipeline->kernels = calloc(kernel_count, sizeof(*pipeline->kernels));
-      if (!pipeline->kernels) {
-         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      if (result != VK_SUCCESS || !shader) {
+         if (result == VK_SUCCESS)
+            result = VK_ERROR_UNKNOWN;
          goto done;
       }
-      for (uint32_t i = 0; i < kernel_count; ++i) {
-         const uint32_t handle = blob_read_uint32(&blob);
-         struct vk_shader *shader = NULL;
-         if (blob.overrun) {
-            result = VK_ERROR_UNKNOWN;
+      pipeline->shader = container_of(shader, struct hk_api_shader, vk);
+   } else if (executable == HK_RT_BINARY_RAYGEN_KERNELS) {
+      uint32_t expected_raygen = 0;
+      for (uint32_t i = 0; i < pipeline->group_count; ++i) {
+         const struct hk_ray_tracing_group *g = &pipeline->groups[i];
+         if (g->recursive_index != VK_SHADER_UNUSED_KHR &&
+             pipeline->stages[g->recursive_index]->nir->info.stage ==
+                MESA_SHADER_RAYGEN)
+            expected_raygen++;
+      }
+      const uint32_t kernel_count = blob_read_uint32(&blob);
+      if (blob.overrun || kernel_count != expected_raygen)
+         goto done;
+      if (kernel_count) {
+         if (!dev->vk.shader_ops || !dev->vk.shader_ops->deserialize)
+            goto done;
+         pipeline->kernels = calloc(kernel_count, sizeof(*pipeline->kernels));
+         if (!pipeline->kernels) {
+            result = VK_ERROR_OUT_OF_HOST_MEMORY;
             goto done;
          }
-         result = dev->vk.shader_ops->deserialize(
-            &dev->vk, &blob, dev->vk.physical->properties.shaderBinaryVersion,
-            alloc, &shader);
-         if (result != VK_SUCCESS)
-            goto done;
-         pipeline->kernels[i].shader =
-            container_of(shader, struct hk_api_shader, vk);
-         pipeline->kernels[i].raygen_handle_index = handle;
-         pipeline->kernel_count++;
+         for (uint32_t i = 0; i < kernel_count; ++i) {
+            const uint32_t handle = blob_read_uint32(&blob);
+            struct vk_shader *shader = NULL;
+            if (blob.overrun || !handle) {
+               result = VK_ERROR_UNKNOWN;
+               goto done;
+            }
+            result = dev->vk.shader_ops->deserialize(
+               &dev->vk, &blob, dev->vk.physical->properties.shaderBinaryVersion,
+               alloc, &shader);
+            if (result != VK_SUCCESS || !shader) {
+               if (result == VK_SUCCESS)
+                  result = VK_ERROR_UNKNOWN;
+               goto done;
+            }
+            pipeline->kernels[i].shader =
+               container_of(shader, struct hk_api_shader, vk);
+            pipeline->kernels[i].raygen_handle_index = handle;
+            pipeline->kernel_count++;
+         }
       }
    }
    result =
@@ -4424,7 +4781,9 @@ hk_rt_cache_loaded_handles(struct hk_device *dev,
    for (uint32_t l = 0; l < libs; ++l) {
       VK_FROM_HANDLE(hk_ray_tracing_pipeline, lib,
                      info->pLibraryInfo->pLibraries[l]);
-      group_count += lib->group_count;
+      if (!lib || __builtin_add_overflow(group_count, lib->group_count,
+                                         &group_count))
+         return false;
    }
    if (group_count != pipeline->group_count)
       return false;
@@ -4488,9 +4847,10 @@ hk_create_ray_tracing_pipeline(
       vk_rt_pipeline_create_flags(create_info);
 
    /* Keep the existing defensive ceiling before key construction or NIR
-    * cloning. G17P advertises 31 levels; legacy generations three. */
-   const uint32_t max_depth = dev->dev.chip == AGX_CHIP_G17P ?
-      HK_G17P_MAX_REQUESTED_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH;
+    * cloning. G17P and M5 advertise 31 levels; legacy generations three. */
+   const uint32_t max_depth =
+      (hk_gen1_rt_chip(&dev->dev) || agx_chip_g17_m5(dev->dev.chip)) ?
+         HK_G17P_MAX_REQUESTED_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH;
    if (create_info->maxPipelineRayRecursionDepth > max_depth)
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
                        "maxPipelineRayRecursionDepth %u exceeds %u",
@@ -4504,7 +4864,8 @@ hk_create_ray_tracing_pipeline(
    const VkPipelineBinaryInfoKHR *binaries =
       vk_find_struct_const(create_info->pNext, PIPELINE_BINARY_INFO_KHR);
    if (hk_rt_binaries_native(dev) && binaries && binaries->binaryCount) {
-      if (binaries->binaryCount != 1) {
+      if (binaries->binaryCount != 1 || !binaries->pPipelineBinaries ||
+          binaries->pPipelineBinaries[0] == VK_NULL_HANDLE) {
          result = VK_ERROR_UNKNOWN;
          goto fail;
       }
@@ -4515,6 +4876,13 @@ hk_create_ray_tracing_pipeline(
       *out_pipeline = vk_pipeline_to_handle(&pipeline->base);
       return VK_SUCCESS;
    }
+
+   uint32_t total_stages = 0, total_groups = 0;
+   result = hk_rt_validate_create_info(dev, create_info, &total_stages,
+                                       &total_groups);
+   if (result != VK_SUCCESS)
+      goto fail;
+
    if (hk_rt_binaries_native(dev))
       hk_rt_pipeline_key(dev, create_info, pipeline->binary_key);
 
@@ -4547,20 +4915,8 @@ hk_create_ray_tracing_pipeline(
       }
    }
 
-   pipeline->stage_count = create_info->stageCount;
-   pipeline->group_count = create_info->groupCount;
-
-   if (create_info->pLibraryInfo) {
-      for (uint32_t i = 0; i < create_info->pLibraryInfo->libraryCount; i++) {
-         VK_FROM_HANDLE(vk_pipeline, vk_library,
-                        create_info->pLibraryInfo->pLibraries[i]);
-         struct hk_ray_tracing_pipeline *library =
-            hk_pipeline_to_ray_tracing(vk_library);
-
-         pipeline->stage_count += library->stage_count;
-         pipeline->group_count += library->group_count;
-      }
-   }
+   pipeline->stage_count = total_stages;
+   pipeline->group_count = total_groups;
 
    if (pipeline->stage_count) {
       pipeline->stages =
@@ -4636,6 +4992,8 @@ hk_CreateRayTracingPipelinesKHR(
    const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
+   if (!dev || (createInfoCount && (!pCreateInfos || !pPipelines)))
+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
    VkResult result = VK_SUCCESS;
 
    uint32_t i = 0;
@@ -4669,17 +5027,34 @@ hk_GetRayTracingShaderGroupHandlesKHR(VkDevice _device, VkPipeline _pipeline,
                                       uint32_t firstGroup, uint32_t groupCount,
                                       size_t dataSize, void *pData)
 {
+   VK_FROM_HANDLE(hk_device, dev, _device);
    VK_FROM_HANDLE(vk_pipeline, vk_pipeline, _pipeline);
+   if (!vk_pipeline || vk_pipeline->ops != &hk_ray_tracing_pipeline_ops)
+      return vk_error(dev, VK_ERROR_UNKNOWN);
+
    struct hk_ray_tracing_pipeline *pipeline =
       hk_pipeline_to_ray_tracing(vk_pipeline);
 
+   if (firstGroup > pipeline->group_count ||
+       groupCount > pipeline->group_count - firstGroup)
+      return vk_error(dev, VK_ERROR_UNKNOWN);
+
+   size_t required_size = 0;
+   if (__builtin_mul_overflow((size_t)groupCount,
+                              (size_t)HK_RAY_TRACING_GROUP_HANDLE_SIZE,
+                              &required_size) ||
+       dataSize < required_size)
+      return vk_error(dev, VK_ERROR_UNKNOWN);
+
+   if (groupCount && (!pData || !pipeline->groups))
+      return vk_error(dev, VK_ERROR_UNKNOWN);
+
    uint8_t *data = pData;
 
-   assert(dataSize >= (size_t)groupCount * HK_RAY_TRACING_GROUP_HANDLE_SIZE);
-
    for (uint32_t i = 0; i < groupCount; i++) {
-      hk_rt_write_group_handle(data + i * HK_RAY_TRACING_GROUP_HANDLE_SIZE,
-                               pipeline->groups[firstGroup + i].handle);
+      hk_rt_write_group_handle(
+         data + (size_t)i * HK_RAY_TRACING_GROUP_HANDLE_SIZE,
+         pipeline->groups[firstGroup + i].handle);
    }
 
    return VK_SUCCESS;
@@ -4690,16 +5065,32 @@ hk_GetRayTracingCaptureReplayShaderGroupHandlesKHR(
    VkDevice _device, VkPipeline _pipeline, uint32_t firstGroup,
    uint32_t groupCount, size_t dataSize, void *pData)
 {
+   VK_FROM_HANDLE(hk_device, dev, _device);
    VK_FROM_HANDLE(vk_pipeline, vk_pipeline, _pipeline);
+   if (!vk_pipeline || vk_pipeline->ops != &hk_ray_tracing_pipeline_ops)
+      return vk_error(dev, VK_ERROR_UNKNOWN);
+
    struct hk_ray_tracing_pipeline *pipeline =
       hk_pipeline_to_ray_tracing(vk_pipeline);
-   uint8_t *data = pData;
 
-   assert(dataSize >= (size_t)groupCount * sizeof(uint32_t));
+   if (firstGroup > pipeline->group_count ||
+       groupCount > pipeline->group_count - firstGroup)
+      return vk_error(dev, VK_ERROR_UNKNOWN);
+
+   size_t required_size = 0;
+   if (__builtin_mul_overflow((size_t)groupCount, sizeof(uint32_t),
+                              &required_size) ||
+       dataSize < required_size)
+      return vk_error(dev, VK_ERROR_UNKNOWN);
+
+   if (groupCount && (!pData || !pipeline->groups))
+      return vk_error(dev, VK_ERROR_UNKNOWN);
+
+   uint8_t *data = pData;
 
    for (uint32_t i = 0; i < groupCount; i++) {
       const uint32_t index = pipeline->groups[firstGroup + i].handle.index;
-      memcpy(data + i * sizeof(uint32_t), &index, sizeof(index));
+      memcpy(data + (size_t)i * sizeof(uint32_t), &index, sizeof(index));
    }
 
    return VK_SUCCESS;
@@ -4711,16 +5102,22 @@ hk_GetRayTracingShaderGroupStackSizeKHR(VkDevice _device, VkPipeline _pipeline,
                                         VkShaderGroupShaderKHR groupShader)
 {
    VK_FROM_HANDLE(vk_pipeline, vk_pipeline, _pipeline);
+   if (!vk_pipeline || vk_pipeline->ops != &hk_ray_tracing_pipeline_ops)
+      return 0;
+
    struct hk_ray_tracing_pipeline *pipeline =
       hk_pipeline_to_ray_tracing(vk_pipeline);
 
-   if (group >= pipeline->group_count)
+   if (group >= pipeline->group_count || !pipeline->groups)
       return 0;
 
    const struct hk_ray_tracing_group *g = pipeline->groups + group;
    uint32_t recursive_size = 0;
 
-   if (g->recursive_index != VK_SHADER_UNUSED_KHR) {
+   if (g->recursive_index != VK_SHADER_UNUSED_KHR &&
+       g->recursive_index < pipeline->stage_count && pipeline->stages &&
+       pipeline->stages[g->recursive_index] &&
+       pipeline->stages[g->recursive_index]->nir) {
       switch (pipeline->stages[g->recursive_index]->nir->info.stage) {
       case MESA_SHADER_RAYGEN:
          recursive_size = pipeline->stack_sizes.raygen;

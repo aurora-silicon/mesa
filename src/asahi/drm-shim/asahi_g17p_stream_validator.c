@@ -26,7 +26,7 @@
 #define G17P_CONTEXT_BASE UINT64_C(0x1000000000)
 #define G17P_USC_BASE UINT64_C(0x10000000000)
 #define MAX_RECORDS 65536
-#define MAX_IOTO_PROGRAM_SIZE 6144
+#define MAX_IOTO_PROGRAM_SIZE 12288
 #define G17P_CDM_DIRECT_LAUNCH_SIZE 40
 
 static uint32_t
@@ -666,6 +666,7 @@ asahi_g17p_compute_validate(
             return fail_at(cursor, "invalid compact compute launch ordering");
 
          local.launches++;
+         local.indirect_launches++;
          need_barrier = true;
          direct_tail = false;
          cursor += AGX3_CDM_INDIRECT_LAUNCH_SIZE;
@@ -731,6 +732,8 @@ asahi_g17p_compute_validate(
 
          local.barriers++;
          local.strong_barriers += record.data.barrier.flags == 0x5;
+         local.indirect_strong_barriers +=
+            !direct_tail && record.data.barrier.flags == 0x5;
          need_barrier = false;
          break;
 
@@ -1054,7 +1057,9 @@ validate_slot(const struct asahi_g17p_stream_memory *memory, unsigned slot,
 static bool
 validate_bind_tail(const struct asahi_g17p_stream_memory *memory,
                    uint64_t address,
-                   struct asahi_g17p_stream_stats *stats)
+                   struct asahi_g17p_stream_stats *stats,
+                   uint8_t fs_slot_out[AGX_PPP_HAL200_FS_LENGTH],
+                   uint8_t cull_slot_out[AGX_PPP_HAL200_CULL_LENGTH])
 {
    uint32_t controls[8] = {
       0x700, 0x500, 0x700, 0x500, 0, 0x300, 0x200, 0x200,
@@ -1133,6 +1138,82 @@ validate_bind_tail(const struct asahi_g17p_stream_memory *memory,
          return false;
    }
 
+   if (fs_slot_out &&
+       !read_owned(memory, compact_address(decoded[1].context_offset),
+                   fs_slot_out, AGX_PPP_HAL200_FS_LENGTH))
+      return fail_at(address, "fragment bind slot is not readable");
+   if (cull_slot_out)
+      memcpy(cull_slot_out, cull_record, sizeof(cull_record));
+
+   return true;
+}
+
+static bool
+validate_draw_state_selector(const struct asahi_g17p_stream_memory *memory,
+                             const struct asahi_g17p_stream_config *config,
+                             uint64_t record_addr, uint32_t selector_offset,
+                             struct asahi_g17p_stream_stats *local)
+{
+   const uint64_t selector = compact_address(selector_offset);
+   uint8_t indices[8];
+   /* Zero is not a selector. Every CPU-side packer refuses it outright
+    * (agx_vdm_hal200_{direct,indexed,indirect}_draw_pack all reject
+    * draw_state_context_offset == 0), but a GPU-side record builder can
+    * still be handed 0 -- hk_cmd_draw.c's robust-index path initialises
+    * draw_state_offset to 0 and only fills it when the native bind tail
+    * was emitted. Say that plainly: compact_address(0) resolves to the
+    * render context base, which is mapped, so the walk would otherwise
+    * read the context BO and report a meaningless flag mismatch. */
+   if (selector_offset == 0)
+      return fail_at(record_addr,
+                     "draw record carries a null draw-state selector "
+                     "offset, which every CPU-side packer refuses");
+   if ((selector_offset & 3) ||
+       !read_owned(memory, selector, indices, sizeof(indices)))
+      return fail_at(record_addr, "draw-state selector is not owned");
+   if (load_le32(indices) != AGX_G17P_DRAW_STATE_SELECTOR_WORD0) {
+      /* The expectation is the encoder's own constant, not a restated
+       * one: agx_g17p_ppp_indices_pack() and its base variant are the
+       * only writers of this record and both emit it unconditionally.
+       *
+       * Print what was actually read. A mismatch here is either a driver
+       * that stopped emitting the selector the encoder defines, or a
+       * walk that resolved something which is not a selector at all, and
+       * a bare "flags are invalid" cannot tell those apart -- which is
+       * why a batch of these rejections could not be adjudicated. */
+      fprintf(stderr,
+              "shim: G17P draw-state selector at %#llx has word0 %#x, "
+              "encoder emits %#x\n",
+              (unsigned long long)selector, load_le32(indices),
+              AGX_G17P_DRAW_STATE_SELECTOR_WORD0);
+      return fail_at(selector, "draw-state selector flags are invalid");
+   }
+   if (local->viewport_count == 0 ||
+       local->viewport_count > AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS)
+      return fail_at(selector, "selector has no bounded viewport state");
+   const uint64_t scissor_base =
+      config->scissor_base + (uint64_t)load_le16(indices + 4) * 16;
+   const uint64_t depth_bias_base =
+      config->depth_bias_base + (uint64_t)load_le16(indices + 6) * 12;
+   for (unsigned i = 0; i < local->viewport_count; ++i) {
+      const uint64_t scissor = scissor_base + (uint64_t)i * 16;
+      const uint64_t depth_bias = depth_bias_base + (uint64_t)i * 12;
+      uint8_t scissor_record[16], depth_bias_record[12];
+      if (!read_owned(memory, scissor, scissor_record,
+                      sizeof(scissor_record)) ||
+          !read_owned(memory, depth_bias, depth_bias_record,
+                      sizeof(depth_bias_record)))
+         return fail_at(selector, "selected raster array is not fully owned");
+      if (load_le16(scissor_record) < load_le16(scissor_record + 2) ||
+          load_le16(scissor_record + 4) < load_le16(scissor_record + 6))
+         return fail_at(scissor, "selected scissor extents are inverted");
+      if (i == 0) {
+         local->scissor_changed |= load_le16(scissor_record) == 30 &&
+                                   load_le16(scissor_record + 2) == 7 &&
+                                   load_le16(scissor_record + 4) == 28 &&
+                                   load_le16(scissor_record + 6) == 9;
+      }
+   }
    return true;
 }
 
@@ -1160,6 +1241,11 @@ asahi_g17p_stream_validate(const struct asahi_g17p_stream_memory *memory,
    struct asahi_g17p_stream_stats local = {0};
    bool pending_selector = false;
    bool have_state = false;
+   bool bind_tail_latched = false;
+   bool have_latched_vs = false;
+   struct agx_vdm_state_update_info latched_vs = {0};
+   uint8_t latched_fs_slot[AGX_PPP_HAL200_FS_LENGTH] = {0};
+   uint8_t latched_cull_slot[AGX_PPP_HAL200_CULL_LENGTH] = {0};
    bool tessellation_state_seen = false;
    bool restart_seen = false;
    /* Honeykrisp re-emits the restart State Update only when the restart
@@ -1189,69 +1275,11 @@ asahi_g17p_stream_validate(const struct asahi_g17p_stream_memory *memory,
 
       if (pending_selector) {
          const uint32_t selector_offset = load_le32(bytes);
-         const uint64_t selector = compact_address(selector_offset);
-         uint8_t indices[8];
-         /* Zero is not a selector. Every CPU-side packer refuses it outright
-          * (agx_vdm_hal200_{direct,indexed,indirect}_draw_pack all reject
-          * draw_state_context_offset == 0), but a GPU-side record builder can
-          * still be handed 0 -- hk_cmd_draw.c's robust-index path initialises
-          * draw_state_offset to 0 and only fills it when the native bind tail
-          * was emitted. Say that plainly: compact_address(0) resolves to the
-          * render context base, which is mapped, so the walk would otherwise
-          * read the context BO and report a meaningless flag mismatch. */
-         if (selector_offset == 0)
-            return fail_at(cursor,
-                           "draw record carries a null draw-state selector "
-                           "offset, which every CPU-side packer refuses");
-         if ((selector_offset & 3) ||
-             !read_owned(memory, selector, indices, sizeof(indices)))
-            return fail_at(cursor, "draw-state selector is not owned");
-         if (load_le32(indices) != AGX_G17P_DRAW_STATE_SELECTOR_WORD0) {
-            /* The expectation is the encoder's own constant, not a restated
-             * one: agx_g17p_ppp_indices_pack() and its base variant are the
-             * only writers of this record and both emit it unconditionally.
-             *
-             * Print what was actually read. A mismatch here is either a driver
-             * that stopped emitting the selector the encoder defines, or a
-             * walk that resolved something which is not a selector at all, and
-             * a bare "flags are invalid" cannot tell those apart -- which is
-             * why a batch of these rejections could not be adjudicated. */
-            fprintf(stderr,
-                    "shim: G17P draw-state selector at %#llx has word0 %#x, "
-                    "encoder emits %#x\n",
-                    (unsigned long long)selector, load_le32(indices),
-                    AGX_G17P_DRAW_STATE_SELECTOR_WORD0);
-            return fail_at(selector, "draw-state selector flags are invalid");
-         }
-         if (local.viewport_count == 0 ||
-             local.viewport_count > AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS)
-            return fail_at(selector, "selector has no bounded viewport state");
-         const uint64_t scissor_base =
-            config->scissor_base + (uint64_t)load_le16(indices + 4) * 16;
-         const uint64_t depth_bias_base =
-            config->depth_bias_base + (uint64_t)load_le16(indices + 6) * 12;
-         for (unsigned i = 0; i < local.viewport_count; ++i) {
-            const uint64_t scissor = scissor_base + (uint64_t)i * 16;
-            const uint64_t depth_bias = depth_bias_base + (uint64_t)i * 12;
-            uint8_t scissor_record[16], depth_bias_record[12];
-            if (!read_owned(memory, scissor, scissor_record,
-                            sizeof(scissor_record)) ||
-                !read_owned(memory, depth_bias, depth_bias_record,
-                            sizeof(depth_bias_record)))
-               return fail_at(selector,
-                              "selected raster array is not fully owned");
-            if (load_le16(scissor_record) < load_le16(scissor_record + 2) ||
-                load_le16(scissor_record + 4) < load_le16(scissor_record + 6))
-               return fail_at(scissor,
-                              "selected scissor extents are inverted");
-            if (i == 0) {
-               local.scissor_changed |= load_le16(scissor_record) == 30 &&
-                                        load_le16(scissor_record + 2) == 7 &&
-                                        load_le16(scissor_record + 4) == 28 &&
-                                        load_le16(scissor_record + 6) == 9;
-            }
-         }
+         if (!validate_draw_state_selector(memory, config, cursor,
+                                           selector_offset, &local))
+            return false;
          pending_selector = false;
+         bind_tail_latched = true;
          cursor += 4;
          continue;
       }
@@ -1264,7 +1292,8 @@ asahi_g17p_stream_validate(const struct asahi_g17p_stream_memory *memory,
        * without a preceding VS update. Do not decode its first bind pair as
        * the separate initial 12-byte PPP record. */
       if (have_state && load_le32(bytes) == UINT32_C(0x00000500)) {
-         if (!validate_bind_tail(memory, cursor, &local))
+         if (!validate_bind_tail(memory, cursor, &local, latched_fs_slot,
+                                 latched_cull_slot))
             return false;
          cursor += AGX_VDM_HAL200_BIND_TAIL_LENGTH;
          pending_selector = true;
@@ -1293,10 +1322,99 @@ asahi_g17p_stream_validate(const struct asahi_g17p_stream_memory *memory,
          break;
 
       case AGX_VDM_RECORD_PPP_STATE_UPDATE:
-         if (!validate_initial_ppp(memory,
-                                   record.data.ppp_state_update.pointer,
-                                   record.data.ppp_state_update.size_words))
-            return false;
+         if (record.data.ppp_state_update.size_words ==
+             AGX_PPP_HAL200_FS_LENGTH / 4) {
+            if (!bind_tail_latched)
+               return fail_at(cursor,
+                              "standalone FS PPP update without latched bind tail");
+            const uint64_t ptr = record.data.ppp_state_update.pointer;
+            if (!ptr || ptr > UINT32_MAX || (ptr & 63) != 0)
+               return fail_at(cursor,
+                              "standalone FS PPP update has invalid/unaligned pointer");
+            const uint64_t fs_addr = compact_address((uint32_t)ptr);
+            uint8_t fs_bytes[AGX_PPP_HAL200_FS_LENGTH];
+            if (!validate_slot(memory, 1, fs_addr, AGX_PPP_HAL200_FS_LENGTH,
+                               &local) ||
+                !read_owned(memory, fs_addr, fs_bytes, sizeof(fs_bytes)))
+               return false;
+            /* Standalone FS updates may only move the 48-bit stage_program
+             * address; header, resource counts, VIT, unknown_0c, template
+             * bits and flags must match the latched bind tail's slot 1. */
+            if (memcmp(fs_bytes, latched_fs_slot, 16) != 0 ||
+                (load_le32(fs_bytes + 16) & UINT32_C(0x003fffff)) !=
+                   (load_le32(latched_fs_slot + 16) & UINT32_C(0x003fffff)) ||
+                load_le32(fs_bytes + 24) != load_le32(latched_fs_slot + 24))
+               return fail_at(cursor,
+                              "standalone FS PPP update changed non-program "
+                              "state without full bind tail");
+            local.incremental_fs_ppp_updates++;
+         } else if (record.data.ppp_state_update.size_words ==
+                    AGX_PPP_HAL200_CULL_LENGTH / 4) {
+            if (!bind_tail_latched)
+               return fail_at(cursor,
+                              "standalone 8-byte PPP update without latched bind tail");
+            const uint64_t ptr = record.data.ppp_state_update.pointer;
+            if (!ptr || ptr > UINT32_MAX || (ptr & 3) != 0)
+               return fail_at(cursor,
+                              "standalone 8-byte PPP update has invalid/unaligned pointer");
+            const uint64_t slot_addr = compact_address((uint32_t)ptr);
+            uint8_t slot_bytes[AGX_PPP_HAL200_CULL_LENGTH];
+            if (!read_owned(memory, slot_addr, slot_bytes, sizeof(slot_bytes)))
+               return fail_at(cursor, "standalone 8-byte PPP payload is not owned");
+            if (load_le32(slot_bytes) == AGX_G17P_DRAW_STATE_SELECTOR_WORD0) {
+               if (!validate_draw_state_selector(memory, config, cursor,
+                                                 (uint32_t)ptr, &local))
+                  return false;
+            } else {
+               if ((ptr & 63) != 0)
+                  return fail_at(cursor,
+                                 "standalone CULL PPP update has invalid/unaligned pointer");
+               if (!validate_slot(memory, 7, slot_addr,
+                                  AGX_PPP_HAL200_CULL_LENGTH, &local))
+                  return false;
+               /* Standalone CULL updates may only change cull mode and
+                * front-face winding (bits 0..1 and 16); provoking vertex,
+                * depth clip, primitive MSAA, and rasterizer discard must match
+                * the latched bind tail's CULL slot. */
+               if (load_le32(slot_bytes) != load_le32(latched_cull_slot) ||
+                   (load_le32(slot_bytes + 4) & ~UINT32_C(0x10003)) !=
+                      (load_le32(latched_cull_slot + 4) & ~UINT32_C(0x10003)))
+                  return fail_at(cursor,
+                                 "standalone CULL PPP update changed non-cull "
+                                 "state without full bind tail");
+               local.incremental_cull_ppp_updates++;
+            }
+         } else if (record.data.ppp_state_update.size_words * 4 >=
+                       AGX_PPP_VIEWPORT_PAYLOAD_MIN_LENGTH &&
+                    record.data.ppp_state_update.size_words * 4 <=
+                       AGX_PPP_VIEWPORT_PAYLOAD_MAX_LENGTH &&
+                    ((record.data.ppp_state_update.size_words * 4 - 8) % 32) ==
+                       0) {
+            if (!bind_tail_latched)
+               return fail_at(cursor,
+                              "standalone viewport PPP update without latched bind tail");
+            const uint64_t ptr = record.data.ppp_state_update.pointer;
+            if (!ptr || ptr > UINT32_MAX || (ptr & 63) != 0)
+               return fail_at(cursor,
+                              "standalone viewport PPP update has invalid/unaligned pointer");
+            const size_t vp_size =
+               (size_t)record.data.ppp_state_update.size_words * 4;
+            const unsigned prev_vp_count = local.viewport_count;
+            if (!validate_slot(memory, 5, compact_address((uint32_t)ptr),
+                               vp_size, &local))
+               return false;
+            if (local.viewport_count != prev_vp_count)
+               return fail_at(cursor,
+                              "standalone viewport PPP update changed viewport "
+                              "count without full bind tail");
+            local.incremental_viewport_ppp_updates++;
+         } else {
+            if (!validate_initial_ppp(
+                   memory, record.data.ppp_state_update.pointer,
+                   record.data.ppp_state_update.size_words))
+               return false;
+            bind_tail_latched = false;
+         }
          cursor += record.length;
          break;
 
@@ -1316,11 +1434,48 @@ asahi_g17p_stream_validate(const struct asahi_g17p_stream_memory *memory,
             return false;
          }
          cursor += record.length;
-         if (!validate_bind_tail(memory, cursor, &local))
-            return false;
-         cursor += AGX_VDM_HAL200_BIND_TAIL_LENGTH;
-         pending_selector = true;
-         have_state = true;
+         if (!have_state || !bind_tail_latched) {
+            if (!validate_bind_tail(memory, cursor, &local, latched_fs_slot,
+                                    latched_cull_slot))
+               return false;
+            cursor += AGX_VDM_HAL200_BIND_TAIL_LENGTH;
+            pending_selector = true;
+            have_state = true;
+            latched_vs = record.data.state_update;
+            have_latched_vs = true;
+         } else {
+            uint8_t next_word[4];
+            if (read_owned(memory, cursor, next_word, sizeof(next_word)) &&
+                load_le32(next_word) == UINT32_C(0x00000500)) {
+               if (!validate_bind_tail(memory, cursor, &local, latched_fs_slot,
+                                       latched_cull_slot))
+                  return false;
+               cursor += AGX_VDM_HAL200_BIND_TAIL_LENGTH;
+               pending_selector = true;
+               latched_vs = record.data.state_update;
+               have_latched_vs = true;
+            } else {
+               /* Eliding the bind tail is only legal when a bind tail is
+                * latched in this chunk and every non-pipeline VDM state word
+                * (vertex outputs, template, provoking/primitive flags) matches
+                * the latched vertex state. */
+               if (!have_latched_vs ||
+                   record.data.state_update.raw_vertex_shader_word0 !=
+                      latched_vs.raw_vertex_shader_word0 ||
+                   record.data.state_update.raw_pipeline_template !=
+                      latched_vs.raw_pipeline_template ||
+                   record.data.state_update.raw_vertex_outputs[0] !=
+                      latched_vs.raw_vertex_outputs[0] ||
+                   record.data.state_update.raw_vertex_outputs[1] !=
+                      latched_vs.raw_vertex_outputs[1] ||
+                   record.data.state_update.raw_vertex_unknown !=
+                      latched_vs.raw_vertex_unknown)
+                  return fail_at(cursor,
+                                 "VDM state update changed vertex output or "
+                                 "template state without bind tail");
+               local.elided_bind_tails++;
+            }
+         }
          local.state_updates++;
          if (local.draws > 0 && !barrier_since_last_draw)
             local.unbarriered_state_republications++;
@@ -1376,6 +1531,8 @@ asahi_g17p_stream_validate(const struct asahi_g17p_stream_memory *memory,
          cursor = target;
          local.links++;
          restart_held = false;
+         bind_tail_latched = false;
+         have_latched_vs = false;
          break;
       }
 

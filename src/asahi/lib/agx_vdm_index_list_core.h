@@ -119,29 +119,22 @@ struct agx_vdm_index_list_indirect_words {
 static inline bool
 agx_vdm_index_list_direct_target_supported_inline(enum agx_chip chip)
 {
-   switch (chip) {
-   case AGX_CHIP_G15G:
-   case AGX_CHIP_G15S:
-   case AGX_CHIP_G15C:
-   case AGX_CHIP_G15D:
-   case AGX_CHIP_G16G:
-   case AGX_CHIP_G16S:
-   case AGX_CHIP_G16C:
-   case AGX_CHIP_G17P:
-   case AGX_CHIP_G17G:
-   case AGX_CHIP_G17S:
-   case AGX_CHIP_G17C:
-      return true;
-   default:
-      return false;
-   }
+   return agx_chip_has_record(chip, AGX_RECORD_VDM_INDEX_LIST);
 }
+
+/* The HAL300 Index List form, with its Unk 2 word: the chips on the HAL300
+ * path that take this record (agx_vdm_index_list_record_chip() gives G18G
+ * G17G's). An expansion of the chip table, so the precompiled kernels can
+ * call it (AGX_CHIP_ROW_TEST). */
+#define AGX_VDM_INDEX_LIST_ROW_HAL300(path, records, unused)                   \
+   ((path) == AGX_CHIP_PATH_HAL300 &&                                          \
+    ((records) & AGX_RECORD_VDM_INDEX_LIST) != 0)
 
 static inline bool
 agx_vdm_index_list_direct_is_hal300_inline(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17G || chip == AGX_CHIP_G17S ||
-          chip == AGX_CHIP_G17C;
+   return false AGX_CHIPS(AGX_CHIP_ROW_TEST, chip,
+                          AGX_VDM_INDEX_LIST_ROW_HAL300, 0);
 }
 
 static inline bool
@@ -311,15 +304,14 @@ agx_vdm_index_list_indirect_pack_words(
 /* HAL300's extra Index List word ("Unk 2", gated by header bit 27). It is a
  * per-pipeline value taken from word 4 of the UVS record {0x0c280000, ...}:
  * n = byte 0 + byte 2, the vertex output count (the same on G18G and G17G).
- * Both G18G and M5 G17G derive this batching cap from the vertex output count
- * so high-varying passes (n > 9) do not overflow TA's UVS batching budget. */
+ * Every J873 capture has n <= 9 and 7. Only G18G takes the derived value; the
+ * other HAL300 chips keep the constant their captures show. */
 static inline uint32_t
 agx_vdm_index_list_hal300_unk2(enum agx_chip chip, uint32_t uvs_word4)
 {
    const uint32_t n = (uvs_word4 & 0xffu) + ((uvs_word4 >> 16) & 0xffu);
 
-   if (chip != AGX_CHIP_G18G &&
-       !agx_vdm_index_list_direct_is_hal300_inline(chip))
+   if (chip != AGX_CHIP_G18G)
       return 7u;
 
    return n <= 9    ? 7u

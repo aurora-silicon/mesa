@@ -548,6 +548,7 @@ hk_nir_lower_ray_queries(struct nir_shader *shader)
          continue;
 
       lower_ray_query(shader, var, query_ht);
+      var->data.ray_query = false;
 
       progress = true;
    }
@@ -563,6 +564,7 @@ hk_nir_lower_ray_queries(struct nir_shader *shader)
             continue;
 
          lower_ray_query(shader, var, query_ht);
+         var->data.ray_query = false;
 
          progress = true;
       }
@@ -646,6 +648,9 @@ hk_nir_lower_ray_queries(struct nir_shader *shader)
       NIR_PASS(_, shader, nir_opt_constant_folding);
       NIR_PASS(_, shader, nir_opt_cse);
       NIR_PASS(_, shader, nir_opt_dce);
+      NIR_PASS(_, shader, nir_remove_dead_variables,
+               nir_var_function_temp | nir_var_shader_temp, NULL);
+      shader->info.ray_queries = 0;
    }
 
    return progress;

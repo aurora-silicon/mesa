@@ -6,11 +6,12 @@
  */
 #include "hk_sampler.h"
 
+#include <math.h>
+
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_instance.h"
 #include "hk_image.h"
-#include "hk_native_descriptor.h"
 #include "hk_native_sampler.h"
 #include "hk_physical_device.h"
 
@@ -105,11 +106,11 @@ is_border_color_custom(VkBorderColor color, bool workaround_rgba4,
    case VK_BORDER_COLOR_INT_OPAQUE_WHITE:
    case VK_BORDER_COLOR_INT_OPAQUE_BLACK:
       /* Native scaled views sample a normalized twin and rescale in the
-       * shader; the hardware's opaque white there is the format maximum,
-       * while the integer border means the texel value one
-       * (pipeline.*.sampler.*.a2r10g10b10_uscaled_pack32.*clamp_to_border*).
-       * Emulate like a custom border so the shader applies the recorded
-       * integer value. */
+       * shader; hardware opaque white would rescale to the format maximum
+       * instead of integer 1
+       * (pipeline.*.sampler.*.a2r10g10b10_uscaled_pack32.*clamp_to_border*),
+       * so emulate integer borders like custom borders.
+       */
       return int_border_custom;
 
    case VK_BORDER_COLOR_INT_CUSTOM_EXT:
@@ -164,6 +165,18 @@ translate_reduction_mode(VkSamplerReductionMode mode)
    }
 }
 
+static uint32_t
+translate_max_anisotropy(bool enable, float max_anisotropy)
+{
+   if (!enable)
+      return 1;
+   if (!isfinite(max_anisotropy) || max_anisotropy > 16.0f)
+      return 0;
+   if (max_anisotropy <= 1.0f)
+      return 1;
+   return util_next_power_of_two((unsigned)max_anisotropy);
+}
+
 static bool
 pack_sampler(const struct hk_physical_device *pdev,
              const struct VkSamplerCreateInfo *info, bool custom_to_1,
@@ -176,12 +189,15 @@ pack_sampler(const struct hk_physical_device *pdev,
       .maximum_lod = info->maxLod,
       .lod_bias = info->mipLodBias,
       .maximum_anisotropy =
-         info->anisotropyEnable
-            ? util_next_power_of_two(MAX2(info->maxAnisotropy, 1))
-            : 1,
+         translate_max_anisotropy(info->anisotropyEnable, info->maxAnisotropy),
       .magnify = translate_filter(info->magFilter),
       .minify = translate_filter(info->minFilter),
-      .mip_filter = translate_mipfilter(info->mipmapMode),
+      .mip_filter =
+         (info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+          info->minLod == 0.0f && info->maxLod == 0.0f &&
+          info->mipLodBias == 0.0f)
+            ? AGX_MIP_FILTER_NONE
+            : translate_mipfilter(info->mipmapMode),
       .wrap_s = translate_address_mode(info->addressModeU),
       .wrap_t = translate_address_mode(info->addressModeV),
       .wrap_r = translate_address_mode(info->addressModeW),
@@ -238,10 +254,13 @@ hk_sampler_add(struct hk_device *dev, const struct hk_sampler_capture *replay,
                const struct hk_native_sampler_descriptor *desc,
                struct hk_rc_sampler **out)
 {
-   const uint16_t index =
-      replay ? (unbiased ? replay->unbiased[plane] : replay->hw[plane]) : 0;
-   if (index)
+   if (replay) {
+      const uint16_t index =
+         unbiased ? replay->unbiased[plane] : replay->hw[plane];
+      if (!index)
+         return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
       return hk_sampler_heap_add_at(dev, desc, index - 1, out);
+   }
    if (capture)
       return hk_sampler_heap_add_capture(dev, desc, out);
    return hk_sampler_heap_add(dev, desc, out);
@@ -253,13 +272,18 @@ hk_CreateSampler(VkDevice device,
                  const VkAllocationCallbacks *pAllocator, VkSampler *pSampler)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
+   if (!info || !pSampler)
+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
    struct hk_physical_device *pdev = hk_device_physical(dev);
    struct hk_sampler *sampler;
    VkResult result;
 
    VkSamplerCreateInfo d3d_info;
-   if (hk_physical_device_instance(pdev)->drirc.misc.d3d_nearest_mip &&
-       info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST) {
+   const float api_mip_lod_bias = info->mipLodBias;
+   const bool d3d_nearest_mip =
+      hk_physical_device_instance(pdev)->drirc.misc.d3d_nearest_mip &&
+      info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST;
+   if (d3d_nearest_mip) {
       d3d_info = *info;
       d3d_info.mipLodBias += HK_D3D_NEAREST_MIP_BIAS;
       info = &d3d_info;
@@ -269,15 +293,22 @@ hk_CreateSampler(VkDevice device,
    if (!sampler)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   const VkSamplerReductionMode reduction_mode = sampler->vk.reduction_mode;
+
    const VkOpaqueCaptureDescriptorDataCreateInfoEXT *replay_info =
       (info->flags & VK_SAMPLER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT)
          ? vk_find_struct_const(info->pNext,
                                 OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT)
          : NULL;
    struct hk_sampler_capture replay_data;
-   if (replay_info)
+   if (replay_info) {
+      if (!replay_info->opaqueCaptureDescriptorData) {
+         hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+         return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+      }
       memcpy(&replay_data, replay_info->opaqueCaptureDescriptorData,
              sizeof(replay_data));
+   }
    const struct hk_sampler_capture *replay = replay_info ? &replay_data : NULL;
    const bool capture =
       info->flags & VK_SAMPLER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
@@ -285,30 +316,30 @@ hk_CreateSampler(VkDevice device,
    sampler->min_filter = info->minFilter;
    sampler->mag_filter = info->magFilter;
    sampler->mip_lod_bias = info->mipLodBias;
+   /* With nearest-mip filtering and zero API bias, hk_d3d_nearest_mip's +1/64
+    * moves explicit level 0 to +1/64. Under any sampler [minLod, maxLod] and
+    * view minLod clamp, both clamp either to the same value or into [0, 1/64],
+    * which always selects mip level 0. When magnification and minification
+    * share one isotropic, non-comparison, normalized, weighted-average filter
+    * without YCbCr conversion, sampling at 0 and +1/64 is identical. */
+   sampler->d3d_nearest_mip_noop_at_zero =
+      d3d_nearest_mip && api_mip_lod_bias == 0.0f &&
+      info->magFilter == info->minFilter &&
+      !info->anisotropyEnable &&
+      !info->compareEnable &&
+      !info->unnormalizedCoordinates &&
+      sampler->vk.ycbcr_conversion == NULL &&
+      sampler->vk.reduction_mode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
    if (sampler->vk.ycbcr_conversion) {
       sampler->ycbcr = sampler->vk.ycbcr_conversion->state;
-      /* This is a lowering switch on our private copy of the conversion
-       * state, not an echo of the API's forceExplicitReconstruction, and it
-       * stays even though G17P no longer advertises either
-       * CHROMA_RECONSTRUCTION_EXPLICIT bit for these formats.
-       *
-       * On G17P a packed 4:2:2 view is programmed as a plain four-component
-       * word texture -- R8G8B8A8_UNORM or R16G16B16A16_UNORM, see
-       * hk_image_view.c -- because the texture unit does not reconstruct
-       * these formats for us.  Every luma and chroma sample therefore comes
-       * out of hk_shader.c's lowering, and that lowering is reached only
-       * through lower_ycbcr_explicit(), which this flag gates:
-       * lower_packed_ycbcr_center() fires on the txl taps that pass emits,
-       * and the common nir_vk_lower_ycbcr_tex() deliberately skips packed
-       * formats.  Clear the flag and an application's texture() would sample
-       * raw packed words as RGBA with no conversion at all.
-       *
-       * Withdrawing the format features is therefore not a promise that we
-       * stopped reconstructing at luma texel centres; it is a statement that
-       * we no longer guarantee it, which is what "reconstruction is
-       * implementation-defined" means.
+      /* Packed 4:2:2 views on native AGX3 and M5 are backed by plain RGBA word
+       * textures (see hk_image_view.c) and lowered via lower_ycbcr_explicit() /
+       * lower_packed_ycbcr_center(), since nir_vk_lower_ycbcr_tex() skips
+       * packed formats. Keep this internal lowering flag enabled regardless of
+       * advertised CHROMA_RECONSTRUCTION_EXPLICIT format features.
        */
-      if (agx_native_graphics(&dev->dev) && hk_packed_ycbcr_bits(sampler->ycbcr.format))
+      if (agx_chip_has_packed_ycbcr(dev->dev.chip) &&
+          hk_packed_ycbcr_bits(sampler->ycbcr.format))
          sampler->ycbcr.force_explicit_reconstruction = true;
       /* Explicit nearest chroma maps luma (i,j) to (i/2,j/2), independent
        * of chroma location. Linear reconstruction retains the offset. */
@@ -317,11 +348,15 @@ hk_CreateSampler(VkDevice device,
          sampler->ycbcr.chroma_reconstruction = false;
    }
 
+   /* Hardware probe on M4 Pro (G16S/G17P) confirms native
+    * AGX_BORDER_COLOUR_OPAQUE_BLACK still returns (1,0,0,0) on R4G4B4A4_UNORM
+    * and (0,0,1,0) on B4G4R4A4_UNORM, so workaround_rgba4 stays required.
+    * Native INT_OPAQUE_BLACK/WHITE returns exact integer borders on all
+    * UINT/SINT formats, so int_border_custom is only needed when scaled image
+    * formats are sampleable. */
    bool workaround_rgba4 = dev->vk.enabled_features.customBorderColors ||
-                           agx_native_graphics(&dev->dev) ||
-                           agx_chip_g17_m5(dev->dev.chip);
-   bool int_border_custom = agx_native_graphics(&dev->dev) ||
-                            agx_chip_g17_m5(dev->dev.chip);
+                           agx_chip_native_agx3(dev->dev.chip);
+   bool int_border_custom = pdev->scaled_sampling;
    bool custom_border =
       uses_border(info) &&
       is_border_color_custom(info->borderColor, workaround_rgba4,
@@ -356,15 +391,14 @@ hk_CreateSampler(VkDevice device,
 
    struct hk_native_sampler_descriptor samp;
    if (!pack_sampler(pdev, info, true, workaround_rgba4, int_border_custom,
-                     sampler->vk.reduction_mode, &samp)) {
+                     reduction_mode, &samp)) {
       hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
-      return hk_sampler_pack_error(dev, info, sampler->vk.reduction_mode,
-                                   "base plane");
+      return hk_sampler_pack_error(dev, info, reduction_mode, "base plane");
    }
 
    /* Gen4 has no bias field, so shaders fetch it from the descriptor set.
-    * HAL200 and Gen5 carry bias in the sampler descriptor and use the combined
-    * bias path (hk_lower_g17p_sampler_bias) for txb/txl. */
+    * G17P explicit-bias samples use the separate full-precision software
+    * field, to avoid losing precision when the two biases cancel. */
    sampler->lod_bias_fp16 =
       agx_chip_sampler_generation(pdev->dev.chip) ==
             AGX_SAMPLER_GENERATION_GEN4
@@ -392,7 +426,8 @@ hk_CreateSampler(VkDevice device,
    /* Packed conversion fetches raw words; chroma filtering runs in the
     * shader and does not consume a second sampler/descriptor plane. */
    if (sampler->vk.ycbcr_conversion &&
-       !(agx_native_graphics(&dev->dev) && hk_packed_ycbcr_bits(sampler->ycbcr.format))) {
+       !(agx_chip_has_packed_ycbcr(dev->dev.chip) &&
+         hk_packed_ycbcr_bits(sampler->ycbcr.format))) {
       assert(!uses_border(info) &&
              "consequence of VUID-VkSamplerCreateInfo-addressModeU-01646");
 
@@ -405,12 +440,10 @@ hk_CreateSampler(VkDevice device,
          plane2_info.minFilter = chroma_filter;
 
          if (!pack_sampler(pdev, &plane2_info, false, workaround_rgba4,
-                          int_border_custom,
-                           sampler->vk.reduction_mode, &samp)) {
+                          int_border_custom, reduction_mode, &samp)) {
             hk_DestroySampler(device, hk_sampler_to_handle(sampler),
                               pAllocator);
-            return hk_sampler_pack_error(dev, &plane2_info,
-                                         sampler->vk.reduction_mode,
+            return hk_sampler_pack_error(dev, &plane2_info, reduction_mode,
                                          "chroma plane");
          }
          result = hk_sampler_add(dev, replay, capture, sampler->plane_count,
@@ -430,9 +463,9 @@ hk_CreateSampler(VkDevice device,
        * and clamp-to-0 variants. We treat these as planes.
        */
       if (!pack_sampler(pdev, info, false, workaround_rgba4, int_border_custom,
-                        sampler->vk.reduction_mode, &samp)) {
+                        reduction_mode, &samp)) {
          hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
-         return hk_sampler_pack_error(dev, info, sampler->vk.reduction_mode,
+         return hk_sampler_pack_error(dev, info, reduction_mode,
                                       "custom border clamp-to-0 plane");
       }
       result = hk_sampler_add(dev, replay, capture, sampler->plane_count,
@@ -458,13 +491,12 @@ hk_CreateSampler(VkDevice device,
             info->pNext,
             SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT);
 
-      /* Descriptor generations 9 and 10 apply the image view's component
-       * mapping to the border when the descriptor is written or sampled (see
+      /* Descriptor generation 9 applies the image view's component mapping
+       * to the border when the descriptor is written or sampled (see
        * hk_border_swizzle_word()), and the mapping given here must match
        * the view's, so swizzling here as well would apply it twice. */
       if (swiz_info &&
-          !hk_descriptor_generation_is_agx3(
-             agx_chip_descriptor_generation(pdev->dev.chip))) {
+          agx_chip_descriptor_generation(pdev->dev.chip) != 9) {
          const bool is_int = vk_border_color_is_int(info->borderColor);
          bc = vk_swizzle_color_value(bc, swiz_info->components, is_int);
       }
@@ -487,10 +519,9 @@ hk_CreateSampler(VkDevice device,
 
          if (!pack_sampler(pdev, &unbiased_info, plane == 0,
                            workaround_rgba4, int_border_custom,
-                           sampler->vk.reduction_mode, &samp)) {
+                           reduction_mode, &samp)) {
             hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
-            return hk_sampler_pack_error(dev, &unbiased_info,
-                                         sampler->vk.reduction_mode,
+            return hk_sampler_pack_error(dev, &unbiased_info, reduction_mode,
                                          "unbiased plane");
          }
 
@@ -532,11 +563,17 @@ hk_GetSamplerOpaqueCaptureDescriptorDataEXT(
    VkDevice device, const VkSamplerCaptureDescriptorDataInfoEXT *pInfo,
    void *pData)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
+   if (!pInfo || !pData)
+      return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
    VK_FROM_HANDLE(hk_sampler, sampler, pInfo->sampler);
+   if (!sampler)
+      return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
 
    struct hk_sampler_capture capture = {0};
    for (unsigned p = 0; p < sampler->plane_count; ++p) {
-      capture.hw[p] = sampler->planes[p].hw->index + 1;
+      if (sampler->planes[p].hw)
+         capture.hw[p] = sampler->planes[p].hw->index + 1;
       if (sampler->planes[p].unbiased)
          capture.unbiased[p] = sampler->planes[p].unbiased->index + 1;
    }

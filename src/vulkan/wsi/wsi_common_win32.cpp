@@ -145,6 +145,7 @@ struct wsi_win32_swapchain {
    uint64_t                     flip_sequence;
    VkResult                     status;
    VkExtent2D                 extent;
+   bool                       sw_rb_swap;
    HWND wnd;
    HDC chain_dc;
    struct wsi_win32_image     images[0];
@@ -1536,10 +1537,24 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
    char *ptr = (char *)image->base.cpu_map;
    char *dptr = (char *)image->sw.ppvBits;
 
-   for (unsigned h = 0; h < chain->extent.height; h++) {
-      memcpy(dptr, ptr, chain->extent.width * 4);
-      dptr += image->sw.bmp_row_pitch;
-      ptr += image->base.row_pitches[0];
+   if (chain->sw_rb_swap) {
+      for (unsigned h = 0; h < chain->extent.height; h++) {
+         const uint32_t *src = (const uint32_t *)ptr;
+         uint32_t *dst = (uint32_t *)dptr;
+         for (unsigned w = 0; w < chain->extent.width; w++) {
+            uint32_t px = src[w];
+            dst[w] = (px & 0xff00ff00u) | ((px & 0x00ff0000u) >> 16) |
+                     ((px & 0x000000ffu) << 16);
+         }
+         dptr += image->sw.bmp_row_pitch;
+         ptr += image->base.row_pitches[0];
+      }
+   } else {
+      for (unsigned h = 0; h < chain->extent.height; h++) {
+         memcpy(dptr, ptr, chain->extent.width * 4);
+         dptr += image->sw.bmp_row_pitch;
+         ptr += image->base.row_pitches[0];
+      }
    }
    if (chain->chain_dc && image->sw.dc) {
       StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height,
@@ -1652,7 +1667,7 @@ wsi_win32_surface_create_swapchain_d3d11(
    scd.Stereo = FALSE;
    scd.SampleDesc.Count = 1;
    scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-   scd.BufferCount = MAX2(MIN2(create_info->minImageCount, 4u), 2u);
+   scd.BufferCount = MAX2(MIN2(create_info->minImageCount, 8u), 2u);
    scd.Scaling = DXGI_SCALING_STRETCH;
    scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
    scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -1790,6 +1805,9 @@ wsi_win32_surface_create_swapchain(
    chain->base.wait_for_present2 = wsi_win32_wait_for_present;
    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, create_info);
    chain->extent = create_info->imageExtent;
+   chain->sw_rb_swap =
+      create_info->imageFormat == VK_FORMAT_R8G8B8A8_UNORM ||
+      create_info->imageFormat == VK_FORMAT_R8G8B8A8_SRGB;
 
    chain->wsi = wsi;
    chain->status = VK_SUCCESS;

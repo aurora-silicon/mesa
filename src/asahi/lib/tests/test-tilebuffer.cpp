@@ -685,6 +685,34 @@ TEST(Tilebuffer, IndependentNativeStorageAndSampleLimits)
    EXPECT_EQ(deferred.sample_size_B, native.sample_size_B);
    EXPECT_FALSE(agx_tilebuffer_spills(&deferred));
 
+   /* Attachmentless variableMultisampleRate resets sample count mid-pass while
+    * preserving tilebuffer limits and native-imageblock mode. */
+   enum pipe_format empty[AGX_MAX_RENDER_TARGETS] = {PIPE_FORMAT_NONE};
+   auto attless = agx_build_tilebuffer_layout_with_limits(
+      empty, 0, 0, false, AGX_G17P_MAX_BYTES_PER_SAMPLE, 32768, 2048);
+   agx_tilebuffer_set_samples(&attless, 1);
+   EXPECT_EQ(attless.nr_samples, 1u);
+   EXPECT_EQ(attless.sample_size_B, 0u);
+   EXPECT_EQ(attless.tile_size, 32u * 32u);
+   for (unsigned next_samples : {4u, 2u, 1u, 4u}) {
+      agx_tilebuffer_reset_samples(&attless, next_samples);
+      EXPECT_EQ(attless.nr_samples, next_samples);
+      EXPECT_EQ(attless.sample_size_B, next_samples > 1 ? 8u : 0u);
+      EXPECT_EQ(attless.max_bytes_per_tile, 32768u);
+      EXPECT_EQ(attless.max_samples_per_tile, 2048u);
+      EXPECT_LE(attless.nr_samples * attless.tile_size, 2048u);
+   }
+   auto native_attless = agx_build_tilebuffer_layout_for_imageblock(
+      empty, 0, 0, false, AGX_G17P_MAX_BYTES_PER_SAMPLE, 32768, 2048);
+   agx_tilebuffer_set_samples(&native_attless, 1);
+   for (unsigned next_samples : {4u, 2u, 1u}) {
+      agx_tilebuffer_reset_samples(&native_attless, next_samples);
+      EXPECT_TRUE(native_attless.native_imageblock);
+      EXPECT_EQ(native_attless.nr_samples, next_samples);
+      EXPECT_EQ(native_attless.sample_size_B, next_samples > 1 ? 8u : 0u);
+      EXPECT_LE(native_attless.nr_samples * native_attless.tile_size, 2048u);
+   }
+
    /* True over-capacity layouts still spill. */
    enum pipe_format wide[AGX_MAX_RENDER_TARGETS] = {
       PIPE_FORMAT_R32G32B32A32_UINT,
@@ -696,6 +724,68 @@ TEST(Tilebuffer, IndependentNativeStorageAndSampleLimits)
    EXPECT_TRUE(spilling.spilled[2]);
    EXPECT_FALSE(spilling.spilled[0]);
    EXPECT_FALSE(spilling.spilled[1]);
+}
+
+/* hk_tilebuffer_layout() builds a layout with the 48 KiB budget when the
+ * kernel reports DRM_ASAHI_FEATURE_TILE_BUFFER_48K, and keeps it only when it
+ * is 4x, 32x16 and spills nothing; otherwise it builds with 32 KiB. These are
+ * the layouts it chooses between.
+ */
+TEST(Tilebuffer, NativeTileBuffer48KLayouts)
+{
+   const auto build = [](const enum pipe_format *formats, unsigned count,
+                         unsigned samples, uint32_t budget) {
+      return agx_build_tilebuffer_layout_with_limits_resident(
+         formats, count, samples, false, AGX_G17P_MAX_BYTES_PER_SAMPLE, budget,
+         2048, 0);
+   };
+
+   /* A deferred G-buffer pass and its lighting target: 24-byte samples. */
+   enum pipe_format gbuffer[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R32_FLOAT,
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+   };
+   for (unsigned count : {4u, 5u}) {
+      const auto narrow =
+         build(gbuffer, count, 4, AGX_NATIVE_TILE_BUFFER_BYTES);
+      EXPECT_FALSE(agx_tilebuffer_spills(&narrow));
+      EXPECT_EQ(narrow.sample_size_B, 24u);
+      EXPECT_EQ(narrow.tile_size, 16u * 16u);
+
+      /* The shape the 48 KiB budget is taken for. */
+      const auto wide =
+         build(gbuffer, count, 4, AGX_NATIVE_TILE_BUFFER_48K_BYTES);
+      EXPECT_FALSE(agx_tilebuffer_spills(&wide));
+      EXPECT_EQ(wide.nr_samples, 4u);
+      EXPECT_EQ(wide.sample_size_B, 24u);
+      EXPECT_EQ(wide.tile_size, 32u * 16u);
+      EXPECT_EQ(wide.sample_size_B * wide.nr_samples * wide.tile_size,
+                AGX_NATIVE_TILE_BUFFER_48K_BYTES);
+   }
+
+   /* Eight 2x RGBA32 targets spill under either budget, so they keep the
+    * 32 KiB layout: with 48 KiB six would stay resident, and the native
+    * background and end-of-tile programs take four raw 32-bit targets.
+    */
+   enum pipe_format rgba32[AGX_MAX_RENDER_TARGETS];
+   for (unsigned i = 0; i < AGX_MAX_RENDER_TARGETS; ++i)
+      rgba32[i] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+
+   const auto narrow =
+      build(rgba32, AGX_MAX_RENDER_TARGETS, 2, AGX_NATIVE_TILE_BUFFER_BYTES);
+   const auto wide =
+      build(rgba32, AGX_MAX_RENDER_TARGETS, 2, AGX_NATIVE_TILE_BUFFER_48K_BYTES);
+   EXPECT_TRUE(agx_tilebuffer_spills(&narrow));
+   EXPECT_TRUE(agx_tilebuffer_spills(&wide));
+
+   unsigned narrow_resident = 0, wide_resident = 0;
+   for (unsigned i = 0; i < AGX_MAX_RENDER_TARGETS; ++i) {
+      narrow_resident += !narrow.spilled[i];
+      wide_resident += !wide.spilled[i];
+   }
+   EXPECT_EQ(narrow_resident, 4u);
+   EXPECT_EQ(wide_resident, 6u);
 }
 
 TEST(Tilebuffer, ResidentAttachmentsStayInTheTilebuffer)
@@ -777,6 +867,51 @@ TEST(Tilebuffer, G17PCompressedTwoSampleTargetsStayResident)
       32768, 2048, 0x21);
    EXPECT_FALSE(multiview.spilled[0]);
    EXPECT_TRUE(multiview.spilled[5]);
+}
+
+TEST(Tilebuffer, M5CompressedFourSampleInputAttachmentStaysResident)
+{
+   /* M5 at 4x: a 64 KiB tile holds 64 bytes per sample. Seven RGBA32F
+    * uncompressed attachments (112 B/sample) plus a compressed RGBA16F MSAA4
+    * input attachment on RT7 exceed the tilebuffer; plain descending-alignment
+    * order spills RT7. Pinning RT7 via resident_mask keeps it resident and
+    * spills wider uncompressed RGBA32F targets instead. */
+   enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT,
+   };
+   const auto plain = agx_build_tilebuffer_layout_resident(
+      formats, 8, 4, false, AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+   EXPECT_TRUE(plain.spilled[7]);
+   EXPECT_FALSE(plain.spilled[0]);
+   EXPECT_FALSE(plain.spilled[3]);
+   EXPECT_TRUE(plain.spilled[4]);
+
+   const auto resident = agx_build_tilebuffer_layout_resident(
+      formats, 8, 4, false, AGX_MAX_RENDER_TARGETS * 16, 65536, 2048,
+      BITFIELD_BIT(7));
+   EXPECT_FALSE(resident.spilled[7]);
+   EXPECT_EQ(resident._offset_B[7], 0u);
+   EXPECT_FALSE(resident.spilled[0]);
+   EXPECT_FALSE(resident.spilled[1]);
+   EXPECT_FALSE(resident.spilled[2]);
+   EXPECT_TRUE(resident.spilled[3]);
+   EXPECT_TRUE(resident.spilled[4]);
+   EXPECT_TRUE(resident.spilled[5]);
+   EXPECT_TRUE(resident.spilled[6]);
+   EXPECT_EQ(resident.resident_mask, BITFIELD_BIT(7));
+   EXPECT_EQ(resident.sample_size_B, 56u);
+
+   /* All eight 8-byte compressed MSAA4 targets fit without spilling. */
+   enum pipe_format rgba16f[AGX_MAX_RENDER_TARGETS];
+   for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt)
+      rgba16f[rt] = PIPE_FORMAT_R16G16B16A16_FLOAT;
+   const auto eight = agx_build_tilebuffer_layout_resident(
+      rgba16f, 8, 4, false, AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0xff);
+   EXPECT_FALSE(agx_tilebuffer_spills(&eight));
+   EXPECT_EQ(eight.sample_size_B, 64u);
 }
 
 class SampleDepthOrder : public ::testing::Test {
@@ -866,11 +1001,13 @@ g17p_single_sample_layout(const enum pipe_format *formats, unsigned count,
       formats, count, 1, layered, AGX_G17P_MAX_BYTES_PER_SAMPLE, 32768, 2048);
 }
 
-/* A spilled compressed render target needs in-place decompression, which
- * has no G17P build, so no compressed G17P colour format may ever spill.
- * Every renderable format takes at most 16 bytes of a sample and every
- * compressed one at most 8, so eight targets need at most 7 * 16 + 8 = 120
- * bytes, the G17P per-sample limit. Check the bound and every placement.
+/* At single-sample (1x), every renderable format takes at most 16 bytes of a
+ * sample and every compressed G17P colour format at most 8, so eight targets
+ * need at most 7 * 16 + 8 = 120 bytes, the G17P per-sample limit, and never
+ * spill. Check the 1x bound and every placement. (At 2x/4x MSAA, wide MRT
+ * framebuffers can exceed the tilebuffer byte budget and spill; Gallium
+ * pre-decompresses those targets via agx_decompress() in
+ * agx_set_framebuffer_state() instead of using in-place decompression.)
  */
 TEST(Tilebuffer, G17PCompressedColourNeverSpills)
 {
@@ -977,4 +1114,394 @@ TEST(Tilebuffer, G17PCompressedColourNeverSpills)
    for (enum pipe_format format : refused)
       EXPECT_FALSE(agx_g17p_compression_color_format(format))
          << util_format_name(format);
+
+   /* 16-byte RGBA32 colour formats live in their own helper so wide-MRT spill
+    * invariants on the <=8-byte set stay explicit. */
+   unsigned admitted_16b = 0;
+   for (unsigned f = 1; f < PIPE_FORMAT_COUNT; ++f) {
+      const enum pipe_format format = (enum pipe_format)f;
+      if (!agx_g17p_compression_color_format_16b(format))
+         continue;
+
+      ++admitted_16b;
+      const char *name = util_format_name(format);
+      EXPECT_FALSE(agx_g17p_compression_color_format(format)) << name;
+      EXPECT_NE(ail_pixel_format[format].renderable, PIPE_FORMAT_NONE) << name;
+      EXPECT_FALSE(util_format_is_depth_or_stencil(format)) << name;
+      EXPECT_EQ(util_format_get_blocksize(format), 16u) << name;
+      EXPECT_TRUE(ail_can_compress(format, 16, 16, 1)) << name;
+      EXPECT_FALSE(ail_can_compress(format, 15, 16, 1)) << name;
+      EXPECT_TRUE(ail_formats_compatible(
+         format, agx_g17p_rt0_pbe_format(util_format_linear(format))))
+         << name;
+
+      enum pipe_format one[AGX_MAX_RENDER_TARGETS] = {format};
+      const auto tib1 = g17p_single_sample_layout(one, 1, false);
+      EXPECT_FALSE(tib1.spilled[0]) << name;
+      EXPECT_EQ(tib1.sample_size_B, 16u) << name;
+
+      /* Eight 16-byte targets exceed G17P's 120-byte budget and spill the
+       * eighth target, which agx_set_framebuffer_state() pre-decompresses. */
+      enum pipe_format eight[AGX_MAX_RENDER_TARGETS];
+      for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt)
+         eight[rt] = format;
+      const auto tib8 =
+         g17p_single_sample_layout(eight, AGX_MAX_RENDER_TARGETS, false);
+      EXPECT_TRUE(agx_tilebuffer_spills(&tib8)) << name;
+      EXPECT_TRUE(tib8.spilled[AGX_MAX_RENDER_TARGETS - 1]) << name;
+   }
+   EXPECT_EQ(admitted_16b, 6u);
+
+   static const enum pipe_format x_variants_16b[][2] = {
+      {PIPE_FORMAT_R32G32B32X32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT},
+      {PIPE_FORMAT_R32G32B32X32_UINT, PIPE_FORMAT_R32G32B32A32_UINT},
+      {PIPE_FORMAT_R32G32B32X32_SINT, PIPE_FORMAT_R32G32B32A32_SINT},
+   };
+   for (const auto &pair : x_variants_16b) {
+      const char *name = util_format_name(pair[0]);
+      EXPECT_TRUE(agx_g17p_compression_color_format_16b(pair[0])) << name;
+      EXPECT_TRUE(agx_g17p_compression_color_format_16b(pair[1])) << name;
+      EXPECT_EQ(ail_pixel_format[pair[0]].channels,
+                ail_pixel_format[pair[1]].channels) << name;
+      EXPECT_EQ(ail_pixel_format[pair[0]].type,
+                ail_pixel_format[pair[1]].type) << name;
+      EXPECT_EQ(ail_pixel_format[pair[0]].renderable,
+                ail_pixel_format[pair[1]].renderable) << name;
+   }
+}
+
+TEST(Tilebuffer, PackFirstIfFitsMovesClearedRTIntoFirst8Bytes)
+{
+   /* Default descending-alignment order puts 16B RGBA32F at [0, 16) and
+    * 4B RGBA8 at [16, 20). Packing RT1 first moves it into [0, 4) without
+    * changing sample_size_B, tile_size, or spilling. */
+   enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+   };
+   auto tib = agx_build_tilebuffer_layout_with_limits(
+      formats, 2, 4, false, AGX_G17P_MAX_BYTES_PER_SAMPLE, 32768, 2048);
+   EXPECT_EQ(agx_tilebuffer_offset_B(&tib, 0), 0u);
+   EXPECT_EQ(agx_tilebuffer_offset_B(&tib, 1), 16u);
+   EXPECT_EQ(agx_tilebuffer_format_size_B(PIPE_FORMAT_R32G32B32A32_FLOAT), 16u);
+   EXPECT_EQ(agx_tilebuffer_format_size_B(PIPE_FORMAT_R8G8B8A8_UNORM), 4u);
+
+   const uint16_t orig_tile = tib.tile_size;
+   EXPECT_TRUE(agx_tilebuffer_pack_first_if_fits(&tib, BITFIELD_BIT(1), 8));
+   EXPECT_EQ(tib.first_mask, BITFIELD_BIT(1));
+   EXPECT_EQ(agx_tilebuffer_offset_B(&tib, 1), 0u);
+   EXPECT_EQ(agx_tilebuffer_offset_B(&tib, 0), 4u);
+   EXPECT_EQ(tib.tile_size, orig_tile);
+   EXPECT_FALSE(agx_tilebuffer_spills(&tib));
+
+   /* Rebuilding + applying first_mask reproduces the layout byte-for-byte. */
+   auto rebuilt = agx_build_tilebuffer_layout_with_limits(
+      formats, 2, 4, false, AGX_G17P_MAX_BYTES_PER_SAMPLE, 32768, 2048);
+   agx_tilebuffer_apply_first_mask(&rebuilt, tib.first_mask);
+   EXPECT_EQ(memcmp(&rebuilt, &tib, sizeof(tib)), 0);
+
+   /* Already within [0, 8): no-op and first_mask stays 0. */
+   enum pipe_format fits_formats[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+   };
+   auto already = agx_build_tilebuffer_layout_with_limits(
+      fits_formats, 2, 4, false, AGX_G17P_MAX_BYTES_PER_SAMPLE, 32768, 2048);
+   EXPECT_FALSE(agx_tilebuffer_pack_first_if_fits(&already, BITFIELD_BIT(0), 8));
+   EXPECT_EQ(already.first_mask, 0u);
+
+   /* Moving RT1 (4B) ahead of RT0 (8B) fits RT1 into [0, 4). */
+   EXPECT_TRUE(agx_tilebuffer_pack_first_if_fits(&already, BITFIELD_BIT(1), 8));
+   EXPECT_EQ(already.first_mask, BITFIELD_BIT(1));
+   EXPECT_EQ(agx_tilebuffer_offset_B(&already, 1), 0u);
+   EXPECT_EQ(agx_tilebuffer_offset_B(&already, 0), 4u);
+
+   /* Combined cleared size > 8B: refused and layout stays untouched. */
+   auto wide = agx_build_tilebuffer_layout_with_limits(
+      fits_formats, 2, 4, false, AGX_G17P_MAX_BYTES_PER_SAMPLE, 32768, 2048);
+   const auto wide_orig = wide;
+   EXPECT_FALSE(agx_tilebuffer_pack_first_if_fits(
+      &wide, BITFIELD_BIT(0) | BITFIELD_BIT(1), 8));
+   EXPECT_EQ(memcmp(&wide, &wide_orig, sizeof(wide)), 0);
+
+   /* Deferred MSAA4 tile pass: 3 transient G-buffer targets (DONT_CARE) plus
+    * 1 stored RGBA8 lighting output at RT3. Packing only the stored RT3 puts
+    * it at offset 0 within the 8B uncovered-tile limit without spilling. */
+   enum pipe_format deferred_formats[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+   };
+   auto def = agx_build_tilebuffer_layout_with_limits(
+      deferred_formats, 4, 4, false, AGX_G17P_MAX_BYTES_PER_SAMPLE, 32768,
+      2048);
+   EXPECT_GT(def.sample_size_B, 8u);
+   EXPECT_GT(agx_tilebuffer_offset_B(&def, 3), 8u);
+   EXPECT_TRUE(agx_tilebuffer_pack_first_if_fits(&def, BITFIELD_BIT(3), 8));
+   EXPECT_EQ(agx_tilebuffer_offset_B(&def, 3), 0u);
+   EXPECT_FALSE(agx_tilebuffer_spills(&def));
+}
+
+/* Interchange is advertised exactly where the shared Gen9 2D compression
+ * capability is enabled, and for the eight plain 32-bit 8-bit and 10-bit
+ * RGB/RGBA formats. Every other chip and format (including FP16 and 10-bit
+ * UINT) keeps the modifier list it had before. */
+TEST(Interchange, ModifierSupport)
+{
+   static const uint64_t all_modifiers[] = {
+      DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+      DRM_FORMAT_MOD_APPLE_GPU_TILED,
+      DRM_FORMAT_MOD_APPLE_INTERCHANGE,
+      DRM_FORMAT_MOD_LINEAR,
+   };
+   const std::vector<uint64_t> base_list = {
+      DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+      DRM_FORMAT_MOD_APPLE_GPU_TILED,
+      DRM_FORMAT_MOD_LINEAR,
+   };
+   const std::vector<uint64_t> interchange_list = {
+      DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+      DRM_FORMAT_MOD_APPLE_GPU_TILED,
+      DRM_FORMAT_MOD_APPLE_INTERCHANGE,
+      DRM_FORMAT_MOD_LINEAR,
+   };
+
+   /* Explicit sanity checks: AGX2 (M1/M2), unmeasured Gen9 parts (G15P/C),
+    * and Gen10 (M5/M6) refuse Interchange; G15G, G15S, G16G, and G17P admit
+    * it via AGX_CAP_GEN9_INTERCHANGE. */
+   EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G13G));
+   EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G14G));
+   EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G15P));
+   EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G15G));
+   EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G15S));
+   EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G15C));
+   EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G16G));
+   EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G17P));
+   EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G17G));
+   EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G18G));
+   EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_UNKNOWN));
+
+   /* Explicit negative checks for unsupported display/HDR formats. */
+   EXPECT_FALSE(agx_interchange_modifier_supported(AGX_CHIP_G17P,
+                                                   PIPE_FORMAT_R16G16B16A16_FLOAT));
+   EXPECT_FALSE(agx_interchange_modifier_supported(AGX_CHIP_G17P,
+                                                   PIPE_FORMAT_R10G10B10A2_UINT));
+   EXPECT_FALSE(agx_interchange_modifier_supported(AGX_CHIP_G17P,
+                                                   PIPE_FORMAT_B10G10R10A2_UINT));
+   EXPECT_FALSE(agx_interchange_modifier_supported(AGX_CHIP_G17P,
+                                                   PIPE_FORMAT_R11G11B10_FLOAT));
+   EXPECT_FALSE(agx_interchange_modifier_supported(AGX_CHIP_G17P,
+                                                   PIPE_FORMAT_B8G8R8A8_SRGB));
+
+   for (unsigned c = 0; c <= AGX_CHIP_UNKNOWN; ++c) {
+      const enum agx_chip chip = (enum agx_chip)c;
+      const bool capable = agx_chip_has_cap(chip, AGX_CAP_GEN9_INTERCHANGE);
+
+      EXPECT_EQ(agx_chip_supports_interchange(chip), capable) << c;
+
+      for (unsigned f = 1; f < PIPE_FORMAT_COUNT; ++f) {
+         const enum pipe_format format = (enum pipe_format)f;
+         const bool supported = format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+                                format == PIPE_FORMAT_B8G8R8X8_UNORM ||
+                                format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+                                format == PIPE_FORMAT_R8G8B8X8_UNORM ||
+                                format == PIPE_FORMAT_B10G10R10A2_UNORM ||
+                                format == PIPE_FORMAT_B10G10R10X2_UNORM ||
+                                format == PIPE_FORMAT_R10G10B10A2_UNORM ||
+                                format == PIPE_FORMAT_R10G10B10X2_UNORM;
+
+         EXPECT_EQ(agx_interchange_modifier_supported(chip, format),
+                   capable && supported)
+            << c << " " << util_format_name(format);
+
+         for (bool nocompress : {false, true}) {
+            std::vector<uint64_t> advertised;
+            for (uint64_t mod : all_modifiers) {
+               if (agx_dmabuf_modifier_supported(chip, nocompress, mod, format))
+                  advertised.push_back(mod);
+            }
+            EXPECT_EQ(advertised,
+                      (capable && supported && !nocompress) ? interchange_list
+                                                            : base_list)
+               << c << " " << util_format_name(format) << " " << nocompress;
+         }
+      }
+   }
+}
+
+TEST(Tilebuffer, G18GNativeMixedEpilogMask)
+{
+   enum pipe_format rgba8[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+   };
+   struct agx_tilebuffer_layout tib =
+      agx_build_tilebuffer_layout_resident(rgba8, 3, 1, false, 64, 65536, 2048,
+                                           0);
+   EXPECT_EQ(agx_g18g_word_mrt_mask(&tib), 0x7u);
+   EXPECT_EQ(agx_g18g_native_mixed_mask(&tib), 0u);
+   EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&tib), 0x7u);
+
+   /* Non-native1130 formats (e.g. sRGB) stay excluded. */
+   enum pipe_format srgb[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8G8B8A8_SRGB,
+      PIPE_FORMAT_R8G8B8A8_SRGB,
+      PIPE_FORMAT_R8G8B8A8_SRGB,
+   };
+   struct agx_tilebuffer_layout srgb_tib =
+      agx_build_tilebuffer_layout_resident(srgb, 3, 1, false, 64, 65536, 2048,
+                                           0);
+   EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&srgb_tib), 0u);
+
+   /* Layered and multisample layouts stay excluded. */
+   struct agx_tilebuffer_layout layered_tib =
+      agx_build_tilebuffer_layout_resident(rgba8, 3, 1, true, 32, 32768, 2048,
+                                           0);
+   EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&layered_tib), 0u);
+
+   struct agx_tilebuffer_layout msaa_tib =
+      agx_build_tilebuffer_layout_resident(rgba8, 3, 4, false, 64, 65536, 2048,
+                                           0);
+   EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&msaa_tib), 0u);
+
+   /* Genuine mixed layouts match both masks. */
+   enum pipe_format mixed[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+   };
+   struct agx_tilebuffer_layout mixed_tib =
+      agx_build_tilebuffer_layout_g18_mixed(mixed, 2);
+   EXPECT_EQ(agx_g18g_native_mixed_mask(&mixed_tib), 0x3u);
+   EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&mixed_tib), 0x3u);
+}
+
+static void
+verify_tilebuffer_invariants(const struct agx_tilebuffer_layout *tib,
+                             unsigned nr_cbufs)
+{
+   BITSET_DECLARE(occupied, AGX_G17P_MAX_BYTES_PER_SAMPLE) = {0};
+   for (unsigned rt = 0; rt < nr_cbufs; ++rt) {
+      if (tib->logical_format[rt] == PIPE_FORMAT_NONE || tib->spilled[rt])
+         continue;
+      const enum pipe_format phys = agx_tilebuffer_physical_format(tib, rt);
+      const unsigned align_B = MAX2(util_format_get_blocksize(phys), 1u);
+      const unsigned size_B = agx_tilebuffer_format_size_B(tib->logical_format[rt]);
+      const unsigned off_B = agx_tilebuffer_offset_B(tib, rt);
+      EXPECT_EQ(off_B % align_B, 0u) << "rt " << rt;
+      EXPECT_LE(off_B + size_B, tib->sample_size_B) << "rt " << rt;
+      EXPECT_FALSE(BITSET_TEST_RANGE(occupied, off_B, off_B + size_B - 1))
+         << "overlap at rt " << rt;
+      BITSET_SET_RANGE(occupied, off_B, off_B + size_B - 1);
+   }
+}
+
+TEST(Tilebuffer, SpilledTargetDoesNotLeakAlignmentPadding)
+{
+   /* Pin RT0 (R8_UNORM, 1B) with first_mask under an 8-byte sample budget.
+    * RT1 (RGBA32F, align=4, size=16) spills and must not advance offset_B from
+    * 1 to 4; otherwise RT2 (RGBA8, 4B) would be pushed to [4, 8) and RT3
+    * (R8G8_UNORM, 2B) would needlessly spill. */
+   enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8_UNORM,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_R8G8_UNORM,
+   };
+   struct agx_tilebuffer_layout tib = agx_build_tilebuffer_layout_with_limits(
+      formats, 4, 2, false, 8, 32768, 2048);
+   agx_tilebuffer_apply_first_mask(&tib, BITFIELD_BIT(0));
+
+   verify_tilebuffer_invariants(&tib, 4);
+   EXPECT_FALSE(tib.spilled[0]);
+   EXPECT_TRUE(tib.spilled[1]);
+   EXPECT_FALSE(tib.spilled[2]);
+   EXPECT_FALSE(tib.spilled[3]);
+   EXPECT_EQ(tib.sample_size_B, 8u);
+}
+
+TEST(Tilebuffer, FirstMaskBackfillsAlignmentHole)
+{
+   /* RT0 (R16_FLOAT, 2B) pinned first at [0, 2); RT1 (R11G11B10_FLOAT, align=4)
+    * jumps to [4, 8) opening a 2-byte hole [2, 4). Backfilling RT2 (R16_FLOAT,
+    * 2B) into [2, 4) lets RT3 (RGBA16F, 8B) sit at [8, 16) -> sample_size_B=16
+    * instead of 24, doubling the 4x MSAA tile size from 16x16 to 32x16 on 32 KiB. */
+   enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R16_FLOAT,
+      PIPE_FORMAT_R11G11B10_FLOAT,
+      PIPE_FORMAT_R16_FLOAT,
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+   };
+   struct agx_tilebuffer_layout tib = agx_build_tilebuffer_layout_with_limits(
+      formats, 4, 4, false, AGX_G17P_MAX_BYTES_PER_SAMPLE, 32768, 2048);
+   agx_tilebuffer_apply_first_mask(&tib, BITFIELD_BIT(0));
+
+   verify_tilebuffer_invariants(&tib, 4);
+   EXPECT_FALSE(agx_tilebuffer_spills(&tib));
+   EXPECT_EQ(agx_tilebuffer_offset_B(&tib, 0), 0u);
+   EXPECT_EQ(agx_tilebuffer_offset_B(&tib, 2), 2u);
+   EXPECT_EQ(agx_tilebuffer_offset_B(&tib, 1), 4u);
+   EXPECT_EQ(agx_tilebuffer_offset_B(&tib, 3), 8u);
+   EXPECT_EQ(tib.sample_size_B, 16u);
+   EXPECT_EQ(tib.tile_size, 32u * 16u);
+
+   /* 3-byte hole [1, 4) split into align-2 [2, 4) and align-1 [1, 2). */
+   enum pipe_format split_hole[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8_UNORM,
+      PIPE_FORMAT_R32_FLOAT,
+      PIPE_FORMAT_R16_FLOAT,
+      PIPE_FORMAT_R8_UNORM,
+   };
+   struct agx_tilebuffer_layout tib2 = agx_build_tilebuffer_layout_with_limits(
+      split_hole, 4, 1, false, AGX_G17P_MAX_BYTES_PER_SAMPLE, 32768, 2048);
+   agx_tilebuffer_apply_first_mask(&tib2, BITFIELD_BIT(0));
+   verify_tilebuffer_invariants(&tib2, 4);
+   EXPECT_FALSE(agx_tilebuffer_spills(&tib2));
+   EXPECT_EQ(tib2.sample_size_B, 8u);
+}
+
+TEST(Tilebuffer, SpillingMRTMaximizesResidentBytes)
+{
+   /* 4x MSAA on 32 KiB (G15/G16/G17P) or 8x MSAA on 64 KiB (M5): 32 B/sample cap.
+    * Greedy descending alignment places 16+8+4 = 28 B and spills RGBA16F (8 B).
+    * Optimal resident-set packing places 16+8+8 = 32 B and spills only R11G11B10F
+    * (4 B), cutting DRAM spill traffic by 50%. */
+   enum pipe_format gbuf32[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32_FLOAT,
+      PIPE_FORMAT_R11G11B10_FLOAT,
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+   };
+   const auto tib32 = agx_build_tilebuffer_layout_with_limits(
+      gbuf32, 4, 4, false, AGX_G17P_MAX_BYTES_PER_SAMPLE, 32768, 2048);
+   verify_tilebuffer_invariants(&tib32, 4);
+   EXPECT_FALSE(tib32.spilled[0]);
+   EXPECT_FALSE(tib32.spilled[1]);
+   EXPECT_TRUE(tib32.spilled[2]);
+   EXPECT_FALSE(tib32.spilled[3]);
+   EXPECT_EQ(tib32.sample_size_B, 32u);
+
+   /* 4x MSAA on 64 KiB (M5 / G17S): 64 B/sample cap.
+    * Greedy descending alignment places 16+16+16+8+4 = 60 B and spills RGBA16F
+    * (8 B). Optimal packing keeps 16+16+16+8+8 = 64 B resident and spills only
+    * R32F (4 B). */
+   enum pipe_format gbuf64[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32_FLOAT,
+      PIPE_FORMAT_R32_FLOAT,
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+   };
+   const auto tib64 = agx_build_tilebuffer_layout_resident(
+      gbuf64, 6, 4, false, AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+   verify_tilebuffer_invariants(&tib64, 6);
+   EXPECT_FALSE(tib64.spilled[0]);
+   EXPECT_FALSE(tib64.spilled[1]);
+   EXPECT_FALSE(tib64.spilled[2]);
+   EXPECT_FALSE(tib64.spilled[3]);
+   EXPECT_TRUE(tib64.spilled[4]);
+   EXPECT_FALSE(tib64.spilled[5]);
+   EXPECT_EQ(tib64.sample_size_B, 64u);
 }

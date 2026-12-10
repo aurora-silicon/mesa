@@ -80,16 +80,19 @@ int main(void)
     * 0x200. */
    static const struct { unsigned flags; uint32_t control; } cases[] = {
       /* Nothing software has to decide for an opaque triangle: the hardware
-       * commits those and queues the rest. */
+       * commits those and queues the rest. Facing culls (0x10/0x20) are
+       * applied in RayCore word 7, and CullNoOpaque (0x80) commits opaque
+       * hits in hardware while queuing non-opaque hits for software. */
       {0, 0x0142}, {4, 0x0142}, {8, 0x0142}, {0x200, 0x0142}, {0x20c, 0x0142},
+      {0x10, 0x0142}, {0x20, 0x0142}, {0x80, 0x0142},
       /* Opaque rays commit every triangle hit: the hardware commits them
        * all and queues none. */
       {1, 0x4942}, {5, 0x4942}, {9, 0x4942}, {0x201, 0x4942}, {0x20d, 0x4942},
-      /* Software has to see every triangle hit. */
-      {2, 0x9142}, {3, 0x9142}, {0x10, 0x9142}, {0x11, 0x9142},
-      {0x20, 0x9142}, {0x21, 0x9142}, {0x40, 0x9142}, {0x41, 0x9142},
-      {0x80, 0x9142}, {0x81, 0x9142}, {0x100, 0x9142}, {0x101, 0x9142},
-      {0x15, 0x9142}, {0x3ff, 0x9142},
+      {0x11, 0x4942}, {0x21, 0x4942}, {0x81, 0x4942}, {0x15, 0x4942},
+      /* Software has to see every triangle hit (NoOpaque, CullOpaque,
+       * SkipTriangles). */
+      {2, 0x9142}, {3, 0x9142}, {0x40, 0x9142}, {0x41, 0x9142},
+      {0x100, 0x9142}, {0x101, 0x9142}, {0x3ff, 0x9142},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i)
       CHECK(control_word(cases[i].flags) == cases[i].control);

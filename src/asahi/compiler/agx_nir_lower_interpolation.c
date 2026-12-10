@@ -62,37 +62,9 @@ static nir_def *
 interpolate_at_offset(nir_builder *b, nir_def *cf, nir_def *offset,
                       bool perspective, bool native)
 {
-   /* Get the coordinate of the pixel within the tile.
-    *
-    * On G17P the pixel-coordinate special register disagrees with the
-    * interpolated fragment position once the framebuffer is multisampled, so
-    * every offset interpolation lands somewhere other than the pixel it is
-    * being evaluated for.  Measured on hardware: sourcing the coordinate from
-    * the register fails all 28 cases of
-    * dEQP-VK.pipeline.*.multisample_interpolation.offset_interpolate_at_pixel_center
-    * at 2x and 4x, and sourcing it from the interpolated position passes all
-    * 28 with no other multisample interpolation case changing.  Only that
-    * family compares this path against a hardware-interpolated value; the
-    * others compare two results that share the error, which is why they never
-    * caught it.
-    *
-    * What the register actually holds under multisampling is NOT established.
-    * Sample-unit readings were tested and refuted: halving X, halving Y and
-    * halving both still fail all 28 cases at both sample counts, so it is not
-    * a power-of-two scale.  Until it is understood, take the coordinate from
-    * the position varying, which is the value the hardware interpolator
-    * itself agrees with.  Gated on the same flag the native constant-plane
-    * marker uses, which hk sets for AGX_CHIP_G17P; AGX2 is conformant on the
-    * register path and keeps it, as do the host-test callers.
-    */
-   nir_def *tile_offs;
-   if (native) {
-      nir_def *fc = nir_trim_vector(b, nir_load_frag_coord(b), 2);
-      tile_offs = nir_u2u16(b, nir_umod_imm(b, nir_f2u32(b, nir_ffloor(b, fc)), 32));
-   } else {
-      nir_def *pixel_coords = nir_load_pixel_coord(b);
-      tile_offs = nir_umod_imm(b, pixel_coords, 32);
-   }
+   /* Get the coordinate of the pixel within the tile */
+   nir_def *pixel_coords = nir_load_pixel_coord(b);
+   nir_def *tile_offs = nir_umod_imm(b, pixel_coords, 32);
 
    /* Convert to float, getting the center of the pixel */
    nir_def *center = nir_fadd_imm(b, nir_u2f32(b, tile_offs), 0.5);
@@ -167,6 +139,13 @@ needs_lower(const nir_instr *instr, UNUSED const void *_)
               nir_intrinsic_load_barycentric_at_offset);
    }
 
+   if (load->intrinsic == nir_intrinsic_load_barycentric_coord_at_offset)
+      return true;
+
+   if (load->intrinsic == nir_intrinsic_load_input_vertex) {
+      return !nir_src_is_const(load->src[0]) || load->def.bit_size != 32;
+   }
+
    /* Flat shading always lowered */
    return (load->intrinsic == nir_intrinsic_load_input);
 }
@@ -222,6 +201,71 @@ lower(nir_builder *b, nir_instr *instr, void *data)
 {
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
    const bool layer_as_varying = *(const bool *)data;
+
+   if (intr->intrinsic == nir_intrinsic_load_barycentric_coord_at_offset) {
+      enum glsl_interp_mode mode = nir_intrinsic_interp_mode(intr);
+      bool perspective = mode != INTERP_MODE_NOPERSPECTIVE;
+      nir_io_semantics sem = {
+         .location = VARYING_SLOT_POS,
+         .num_slots = 1,
+      };
+      nir_def *cf0 = nir_load_coefficients_agx(
+         b, nir_imm_int(b, 0), .component = 0, .interp_mode = mode,
+         .io_semantics = sem);
+      nir_def *cf1 = nir_load_coefficients_agx(
+         b, nir_imm_int(b, 0), .component = 1, .interp_mode = mode,
+         .io_semantics = sem);
+      nir_def *x = interpolate_at_offset(b, cf0, intr->src[0].ssa, perspective,
+                                         layer_as_varying);
+      nir_def *y = interpolate_at_offset(b, cf1, intr->src[0].ssa, perspective,
+                                         layer_as_varying);
+      nir_def *z = nir_fsub(b, nir_imm_float(b, 1.0f), nir_fadd(b, x, y));
+      return nir_vec3(b, x, y, z);
+   }
+
+   if (intr->intrinsic == nir_intrinsic_load_input_vertex) {
+      nir_alu_type dest_type = nir_intrinsic_dest_type(intr);
+      nir_alu_type base_type = nir_alu_type_get_base_type(dest_type);
+      nir_def *offset = intr->src[1].ssa;
+      nir_def *res;
+
+      if (nir_src_is_const(intr->src[0])) {
+         res = nir_load_input_vertex(
+            b, intr->def.num_components, 32, intr->src[0].ssa, offset,
+            .base = nir_intrinsic_base(intr),
+            .component = nir_intrinsic_component(intr),
+            .dest_type = base_type | 32,
+            .io_semantics = nir_intrinsic_io_semantics(intr));
+      } else {
+         nir_def *vidx = intr->src[0].ssa;
+         nir_def *v0 = nir_load_input_vertex(
+            b, intr->def.num_components, 32, nir_imm_int(b, 0), offset,
+            .base = nir_intrinsic_base(intr),
+            .component = nir_intrinsic_component(intr),
+            .dest_type = base_type | 32,
+            .io_semantics = nir_intrinsic_io_semantics(intr));
+         nir_def *v1 = nir_load_input_vertex(
+            b, intr->def.num_components, 32, nir_imm_int(b, 1), offset,
+            .base = nir_intrinsic_base(intr),
+            .component = nir_intrinsic_component(intr),
+            .dest_type = base_type | 32,
+            .io_semantics = nir_intrinsic_io_semantics(intr));
+         nir_def *v2 = nir_load_input_vertex(
+            b, intr->def.num_components, 32, nir_imm_int(b, 2), offset,
+            .base = nir_intrinsic_base(intr),
+            .component = nir_intrinsic_component(intr),
+            .dest_type = base_type | 32,
+            .io_semantics = nir_intrinsic_io_semantics(intr));
+         res = nir_bcsel(b, nir_ieq_imm(b, vidx, 0), v0,
+                         nir_bcsel(b, nir_ieq_imm(b, vidx, 1), v1, v2));
+      }
+
+      if (intr->def.bit_size != 32) {
+         assert(intr->def.bit_size == 16);
+         res = nir_convert_to_bit_size(b, res, base_type, intr->def.bit_size);
+      }
+      return res;
+   }
 
    /* Each component is loaded separated */
    nir_def *values[NIR_MAX_VEC_COMPONENTS] = {NULL};

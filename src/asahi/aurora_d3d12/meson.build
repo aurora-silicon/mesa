@@ -58,7 +58,7 @@ aurora_d3d12_files = files(
 
 libaurora_d3d12 = static_library(
   'aurora_d3d12',
-  [aurora_d3d12_files, hk_entrypoints[0]],
+  [aurora_d3d12_files, hk_entrypoints[0], libagx_shaders[0]],
   include_directories : [
     inc_gallium,
     inc_gallium_aux,

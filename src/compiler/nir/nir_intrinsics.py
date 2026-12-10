@@ -662,6 +662,17 @@ intrinsic("inclusive_scan", src_comp=[0], dest_comp=0, bit_sizes=src0,
 intrinsic("exclusive_scan", src_comp=[0], dest_comp=0, bit_sizes=src0,
           indices=[REDUCTION_OP], flags=SUBGROUP_FLAGS)
 
+# Partitioned subgroup operations from SPV_NV_shader_subgroup_partitioned /
+# SPV_EXT_shader_subgroup_partitioned.
+intrinsic("subgroup_partition_nv", src_comp=[0], dest_comp=4, bit_sizes=[32],
+          indices=[SRC_TYPE], flags=SUBGROUP_FLAGS)
+intrinsic("partitioned_reduce_nv", src_comp=[0, 4], dest_comp=0, bit_sizes=src0,
+          indices=[REDUCTION_OP], flags=SUBGROUP_FLAGS)
+intrinsic("partitioned_inclusive_scan_nv", src_comp=[0, 4], dest_comp=0, bit_sizes=src0,
+          indices=[REDUCTION_OP], flags=SUBGROUP_FLAGS)
+intrinsic("partitioned_exclusive_scan_nv", src_comp=[0, 4], dest_comp=0, bit_sizes=src0,
+          indices=[REDUCTION_OP], flags=SUBGROUP_FLAGS)
+
 # AMD shader ballot operations
 intrinsic("quad_swizzle_amd", src_comp=[0], dest_comp=0, bit_sizes=src0,
           indices=[SWIZZLE_MASK, FETCH_INACTIVE],
@@ -1576,7 +1587,9 @@ intrinsic("cmat_insert", src_comp=[-1, 1, -1, 1])
 intrinsic("cmat_copy", src_comp=[-1, -1])
 intrinsic("cmat_transpose", src_comp=[-1, -1], indices=[SATURATE, CMAT_SIGNED_MASK, FP_MATH_CTRL])
 intrinsic("cmat_get_coordinate", src_comp=[1], dest_comp=2, indices=[CMAT_DESC], bit_sizes=[32])
-intrinsic("cmat_muladd_agx", src_comp=[0, 0, 0], dest_comp=0, bit_sizes=[32], indices=[SRC_TYPE, SRC_TYPE2],
+# AGX matmad: src[] = { A, B, C }; the result has C's width (f32, or f16 for an
+# f16 accumulator the hardware sums natively).
+intrinsic("cmat_muladd_agx", src_comp=[-1, -1, 0], dest_comp=0, bit_sizes=('src', 2), indices=[SRC_TYPE, SRC_TYPE2, SATURATE],
           flags=[CAN_ELIMINATE, SUBGROUP])
 
 # src[] = { deref }.
@@ -2526,6 +2539,8 @@ system_value("is_first_fan_agx", 1, bit_sizes=[1])
 
 # Root descriptor address
 system_value("root_agx", 1, bit_sizes=[64])
+# A direct refit versions its reads on the execution-time sparse page count.
+system_value("physical_sparse_nonempty_agx", 1, bit_sizes=[1])
 
 # Load a bindless sampler handle mapping a binding table sampler.
 intrinsic("load_sampler_handle_agx", [1], 1, [],
@@ -2611,10 +2626,29 @@ intrinsic("load_uvs_index_agx", dest_comp = 1, bit_sizes=[16],
 # src[] = { sample mask }
 # base = byte offset, target = logical colour attachment index. The latter
 # remains unchanged when inactive attachments compact the physical layout.
-load("local_pixel_agx", [1], [BASE, FORMAT, TARGET], [CAN_REORDER, CAN_ELIMINATE])
+load("local_pixel_agx", [1], [BASE, FORMAT, TARGET], [CAN_ELIMINATE])
 # src[] = { value, sample mask, coordinates }
 # base = byte offset, target = logical colour attachment index
-store("local_pixel_agx", [1, -1], [BASE, WRITE_MASK, FORMAT, EXPLICIT_COORD, TARGET], [CAN_REORDER])
+store("local_pixel_agx", [1, -1], [BASE, WRITE_MASK, FORMAT, EXPLICIT_COORD, TARGET], [])
+# AGX3B: the sample groups of the fragment's pixel, as PIXINFO returns them for
+# its W16 SR39 coverage word. The hardware keeps track of which samples of a
+# pixel hold the same tilebuffer contents; nibble k of the result holds the
+# samples of group k, from the lowest nibble, and the nibbles after the last
+# group are zero. A shader that reads the tilebuffer without depending on the
+# sample index can shade one sample per group: load with the remaining group
+# word as the sample mask and store to the coverage ANDed with it.
+#
+# src[] = { coverage word }
+intrinsic("load_sample_groups_agx", src_comp=[1], dest_comp=1, bit_sizes=[16],
+          flags=[CAN_ELIMINATE])
+
+# Decode one raw 32-bit tilebuffer word, as read by load_local_pixel_agx with
+# a 32-bit integer format, into the channels a load_local_pixel_agx of FORMAT
+# at the same offset returns.
+#
+# src[] = { raw word }
+intrinsic("unpack_local_pixel_agx", src_comp=[1], dest_comp=0,
+          indices=[FORMAT], flags=[CAN_ELIMINATE, CAN_REORDER])
 
 # Combined depth/stencil emit, applying to a mask of samples. base indicates
 # which to write (1 = depth, 2 = stencil, 3 = both).
@@ -3434,6 +3468,9 @@ system_value("is_viewport_z_transform_emulated_kk", 1, bit_sizes=[1])
 load("viewport_z_range_kk", [1], [], [CAN_ELIMINATE, CAN_REORDER])
 
 system_value("scs_thread_index_agx", 1, bit_sizes=[32])
+system_value("scs_batch_index_agx", 1, bit_sizes=[32])
+system_value("scs_ray_index_agx", 1, bit_sizes=[32])
+intrinsic("rt_scs_barrier_agx", src_comp=[], flags=[])
 
 # Deferred guarded global read. Source0 is the64-bit base, source1 the32-bit
 # byte offset, and source2 the exact frontend bounds predicate. False returns

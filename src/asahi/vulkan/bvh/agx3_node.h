@@ -7,6 +7,8 @@
 #ifndef HK_AGX3_NODE_H
 #define HK_AGX3_NODE_H
 
+TYPE(uvec3, 4);
+
 bool
 finite(float x)
 {
@@ -28,6 +30,14 @@ step(uint exponent)
    return uintBitsToFloat(exponent << 23);
 }
 
+float
+inv_step(uint exponent)
+{
+   /* Exact reciprocal of step(exponent) = 2^(exponent - 127) for 1 <= exponent <= 254. */
+   float s = uintBitsToFloat((254u - min(exponent, 253u)) << 23);
+   return exponent == 254u ? s * 0.5 : s;
+}
+
 bool
 fit_root(vec3 lo, vec3 hi, out vec3 base, out uvec3 exponent)
 {
@@ -36,13 +46,15 @@ fit_root(vec3 lo, vec3 hi, out vec3 base, out uvec3 exponent)
       precise float extent = hi[a] - base[a];
       if (!finite(base[a]) || !finite(extent))
          return false;
-      precise float unit = extent / 127.0;
+      precise float unit = extent * (1.0 / 127.0);
       uint bits = floatBitsToUint(unit);
       uint e = (bits >> 23) & 255u;
       if (e != 0 && (bits & 0x7fffffu) != 0)
          ++e;
       e = max(e, 1u);
-      while (e < 255u && ceil(extent / step(e)) > 127.0)
+      /* step(e) is an exact power of two, so 127.0 * step(e) is exact in f32
+       * (or +inf for e >= 249, where any finite extent satisfies <= 127 * step(e)). */
+      while (e < 255u && extent > 127.0 * step(e))
          ++e;
       if (e == 255u)
          return false;
@@ -66,6 +78,12 @@ store_word64(uint64_t address, uint64_t value)
 }
 
 void
+store96(uint64_t address, uvec3 value)
+{
+   DEREF(REF(uvec3)(address)) = value;
+}
+
+void
 store128(uint64_t address, uvec4 value)
 {
    DEREF(REF(uvec4)(address)) = value;
@@ -81,6 +99,26 @@ store_aabb(uint64_t address, vec3 lo, vec3 hi)
 /* Bounds a refit leaves for a job that failed: its ancestors fail too. */
 #define HK_AGX3_FAILED_BOUNDS vec3(uintBitsToFloat(0x7fc00000u))
 
+/* Fallback 1-child inverted-box internal node (qlo=127, qhi=0): never hit by
+ * any ray and carries a strictly forward child slot, so a failed node encode
+ * or refit never leaves stale/zeroed memory in output_bvh[root_slot]. */
+uint64_t
+empty_root_word(uint t, uint child_slot, uint slot_bias)
+{
+   uint cs = max(child_slot, 3u) + slot_bias;
+   if (t == 0u)
+      return packUint2x32(uvec2(0x000001a0u, 0xfffff800u));
+   if (t <= 3u)
+      return 0ul;
+   if (t == 4u)
+      return 0x0101ul;
+   if (t == 5u)
+      return uint64_t(cs >> 16);
+   if (t == 6u)
+      return uint64_t(cs & 65535u);
+   return 0x1f01ul;
+}
+
 /* Root word t of a node with `count` children: its header bits, then the
  * bounds of child t (lo, hi) quantized against the node's base and
  * exponent. Clears `ok` when the bounds do not fit. */
@@ -91,49 +129,60 @@ root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
    bool leaf = kind == HK_AGX3_NODE_LEAF, instances = kind == HK_AGX3_NODE_INSTANCES;
    bool aabbs = kind == HK_AGX3_NODE_AABBS;
    uint capacity = max(min(count, 4u), 1u);
-   uint64_t word = uint64_t(0);
+   uint word = 0u;
+   uint high = 0u;
    if (t == 0)
-      word = uint64_t((instances ? 0xe1u : 0xa0u) |
-                      (leaf ? capacity << 1 : 0u) | (exponent.x << 8));
+      word = (instances ? 0xe1u : 0xa0u) |
+             (leaf ? capacity << 1 : 0u) | (exponent.x << 8);
    else if (t <= 3)
-      word = uint64_t(floatBitsToUint(base[t - 1u]) >> 16);
+      word = floatBitsToUint(base[t - 1u]) >> 16;
    else if (t == 4)
-      word = uint64_t((exponent.y << 8) | exponent.z);
+      word = (exponent.y << 8) | exponent.z;
    else if (t == 5)
-      word = uint64_t((child_slot + slot_bias) >> 16);
+      word = (child_slot + slot_bias) >> 16;
    else if (t == 6)
-      word = uint64_t((child_slot + slot_bias) & 65535u);
+      word = (child_slot + slot_bias) & 65535u;
    else
-      word = instances ? uint64_t(0x1a00u | (count == 8u ? 0x3fu : count << 3))
-             : aabbs ? uint64_t(0x18c0u | (count == 8u ? 0x3fu : count << 3))
-             : leaf ? uint64_t(0x40c0u | (triangle_type0 << 8) |
-                                       (count == 8u ? 0x3fu : count << 3))
-                    : uint64_t(0x1f00u | (count == 8u ? 0u : count));
+      word = instances ? (0x1a00u | (count == 8u ? 0x3fu : count << 3))
+             : aabbs ? (0x18c0u | (count == 8u ? 0x3fu : count << 3))
+             : leaf ? (0x40c0u | (triangle_type0 << 8) |
+                                 (count == 8u ? 0x3fu : count << 3))
+                    : (0x1f00u | (count == 8u ? 0u : count));
    if (t < count) {
-      const uint shifts[6] = uint[6](57, 50, 43, 36, 29, 22);
       if (leaf || instances || aabbs)
-         word |= uint64_t((t << 16) | (1u << 20));
-      for (uint a = 0; a < 3; ++a) {
-         float s = step(exponent[a]);
-         uint qlo = uint(clamp(floor((lo[a] - base[a]) / s), 0.0, 127.0));
-         uint qhi = uint(clamp(ceil((hi[a] - base[a]) / s), 0.0, 127.0));
-         precise float rlo = base[a] + float(qlo) * s;
-         precise float rhi = base[a] + float(qhi) * s;
-         while (rlo > lo[a] && qlo > 0u) {
-            --qlo;
-            rlo = base[a] + float(qlo) * s;
+         word |= (t << 16) | (1u << 20);
+      bool empty_child = !finite(lo.x) || !finite(lo.y) || !finite(lo.z) ||
+                         !finite(hi.x) || !finite(hi.y) || !finite(hi.z) ||
+                         lo.x > hi.x || lo.y > hi.y || lo.z > hi.z;
+      if (empty_child) {
+         high = 0xfffff800u; /* inverted qlo=(127,127,127), qhi=(0,0,0) */
+      } else {
+         uvec3 qlo, qhi;
+         for (uint a = 0; a < 3; ++a) {
+            float s = step(exponent[a]);
+            float inv_s = inv_step(exponent[a]);
+            uint lo_q = uint(clamp(floor((lo[a] - base[a]) * inv_s), 0.0, 127.0));
+            uint hi_q = uint(clamp(ceil((hi[a] - base[a]) * inv_s), 0.0, 127.0));
+            precise float rlo = base[a] + float(lo_q) * s;
+            precise float rhi = base[a] + float(hi_q) * s;
+            while (rlo > lo[a] && lo_q > 0u) {
+               --lo_q;
+               rlo = base[a] + float(lo_q) * s;
+            }
+            while (rhi < hi[a] && hi_q < 127u) {
+               ++hi_q;
+               rhi = base[a] + float(hi_q) * s;
+            }
+            if (rlo > lo[a] || rhi < hi[a])
+               ok = false;
+            qlo[a] = lo_q;
+            qhi[a] = hi_q;
          }
-         while (rhi < hi[a] && qhi < 127u) {
-            ++qhi;
-            rhi = base[a] + float(qhi) * s;
-         }
-         if (rlo > lo[a] || rhi < hi[a])
-            ok = false;
-         word |= uint64_t(qlo) << shifts[a];
-         word |= uint64_t(qhi) << shifts[a + 3];
+         word |= HK_AGX3_M5_ROOT_BOUNDS_LO(qhi);
+         high = HK_AGX3_M5_ROOT_BOUNDS_HI(qlo, qhi);
       }
    }
-   return word;
+   return packUint2x32(uvec2(word, high));
 }
 
 #endif /* HK_AGX3_NODE_H */

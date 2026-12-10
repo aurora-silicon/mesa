@@ -40,13 +40,36 @@ VkResult hk_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
  * GEN1 also has a triangle-pair encoder, M5 a batched one. */
 const uint32_t *hk_agx3_node_encoder_spirv(enum agx_chip chip, size_t *size_B);
 const uint32_t *hk_agx3_refit_spirv(enum agx_chip chip, size_t *size_B);
+const uint32_t *hk_gen1_agx3_plan_spirv(bool fused, bool pairs, size_t *size_B);
 const uint32_t *hk_gen1_agx3_node_encoder_spirv(bool pairs, size_t *size_B);
+/* A GEN1 leaf or refit encoder program and its pipeline name. */
+struct hk_gen1_program {
+   const char *name;
+   const uint32_t *code;
+   size_t size_B;
+};
+/* The GEN1 encoders that place triangle leaf records: quantized blocks first
+ * (G16, G17), or records first (G15, hk_agx3_gen1_records_first(); HK_AGX3_LEAF_RECORD_SLOT_*). */
+struct hk_gen1_leaf_programs {
+   struct hk_gen1_program node, node_pairs, refit_encode,
+      refit_encode_triangles, refit_encode_triangles_batched,
+      refit_encode_direct, refit_encode_direct_batched;
+};
+const struct hk_gen1_leaf_programs *hk_gen1_leaf_programs(bool records_first);
 const uint32_t *hk_gen1_agx3_refit_spirv(size_t *size_B);
+const uint32_t *hk_gen1_agx3_refit_top_spirv(size_t *size_B);
+const uint32_t *hk_gen1_agx3_refit_encode_direct_spirv(size_t *size_B);
 const uint32_t *hk_m5_agx3_node_encoder_spirv(size_t *size_B);
 const uint32_t *hk_m5_agx3_refit_spirv(size_t *size_B);
 
 uint64_t hk_gen1_ray_query_scs_layout(const struct hk_device *dev);
 uint64_t hk_gen1_query_state(struct hk_cmd_buffer *cmd,
                             const struct agx_scs_layout_gen2 *scs);
+
+/* Writes one 64-bit property of a software-format (M1-M4) acceleration
+ * structure to dst on the GPU (VkQueryType selects which). */
+void hk_soft_as_write_property(VkCommandBuffer commandBuffer,
+                               struct vk_acceleration_structure *as,
+                               VkQueryType type, uint64_t dst);
 
 #endif /* HK_ACCELERATION_STRUCTURE_H */
