@@ -838,8 +838,8 @@ agx_d3dkmt_create_flags_external(
  * page and covers what was requested).
  */
 static bool
-import_reply_valid(const struct agx_d3dkmt_allocation_info *kmd,
-                   uint32_t allocation)
+import_reply_geometry_valid(const struct agx_d3dkmt_allocation_info *kmd,
+                            uint32_t allocation)
 {
    if (kmd == NULL || allocation == 0)
       return false;
@@ -852,6 +852,15 @@ import_reply_valid(const struct agx_d3dkmt_allocation_info *kmd,
       return false;
    if (kmd->requested_size == 0 ||
        kmd->requested_size > kmd->allocation_size)
+      return false;
+   return true;
+}
+
+static bool
+import_reply_valid(const struct agx_d3dkmt_allocation_info *kmd,
+                   uint32_t allocation)
+{
+   if (!import_reply_geometry_valid(kmd, allocation))
       return false;
    if (!(kmd->flags & AGXW_ALLOC_SHAREABLE) ||
        (kmd->flags & AGXW_ALLOC_VM_PRIVATE))
@@ -908,7 +917,8 @@ agx_d3dkmt_borrowed_import_size(uint64_t claimed_size,
 {
    uint64_t size;
 
-   if (size_out == NULL || !import_reply_valid(kmd, allocation) ||
+   if (size_out == NULL || !import_reply_geometry_valid(kmd, allocation) ||
+       ((kmd->flags & AGXW_ALLOC_SHAREABLE) && (kmd->flags & AGXW_ALLOC_VM_PRIVATE)) ||
        !import_aligned_size(claimed_size, kmd, &size))
       return AGX_D3DKMT_ERR_INVAL;
 

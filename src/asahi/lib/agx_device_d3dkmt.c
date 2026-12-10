@@ -1426,7 +1426,11 @@ agx_d3dkmt_bo_import_local(struct agx_device *dev,
       return NULL;
    }
 
-   enum agx_bo_flags flags = AGX_BO_SHARED | AGX_BO_SHAREABLE;
+   enum agx_bo_flags flags = AGX_BO_SHARED;
+   if (kmd.flags & AGXW_ALLOC_SHAREABLE)
+      flags |= AGX_BO_SHAREABLE;
+   if (kmd.flags & AGXW_ALLOC_WRITEBACK)
+      flags |= AGX_BO_WRITEBACK;
    if (kmd.flags & (AGXW_ALLOC_PRIMARY | AGXW_ALLOC_DIRECT_SCANOUT))
       flags |= AGX_BO_PRIMARY;
    struct agx_bo *bo = d3dkmt_adopt_allocation(
