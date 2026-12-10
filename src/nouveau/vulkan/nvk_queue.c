@@ -498,10 +498,12 @@ get_queue_global_priority(const VkDeviceQueueCreateInfo *pCreateInfo)
    return priority_info->globalPriority;
 }
 
-VkResult
-nvk_queue_create(struct nvk_device *dev,
-                 const VkDeviceQueueCreateInfo *pCreateInfo,
-                 uint32_t index_in_family)
+static VkResult
+nvk_queue_create_impl(struct nvk_device *dev,
+                      const VkDeviceQueueCreateInfo *pCreateInfo,
+                      uint32_t index_in_family,
+                      bool listed,
+                      struct nvk_queue **queue_out)
 {
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
    VkResult result;
@@ -533,7 +535,10 @@ nvk_queue_create(struct nvk_device *dev,
    if (!queue)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   result = vk_queue_init(&queue->vk, &dev->vk, pCreateInfo, index_in_family);
+   if (listed)
+      result = vk_queue_init(&queue->vk, &dev->vk, pCreateInfo, index_in_family);
+   else
+      result = vk_queue_init_unlisted(&queue->vk, &dev->vk, pCreateInfo, index_in_family);
    if (result != VK_SUCCESS)
       goto fail_alloc;
 
@@ -589,6 +594,9 @@ nvk_queue_create(struct nvk_device *dev,
 
    queue->vk.driver_submit = nvk_queue_submit;
 
+   if (queue_out != NULL)
+      *queue_out = queue;
+
    return VK_SUCCESS;
 
 fail_push_stream:
@@ -612,6 +620,24 @@ fail_alloc:
    vk_free(&dev->vk.alloc, queue);
 
    return result;
+}
+
+VkResult
+nvk_queue_create(struct nvk_device *dev,
+                 const VkDeviceQueueCreateInfo *pCreateInfo,
+                 uint32_t index_in_family)
+{
+   return nvk_queue_create_impl(dev, pCreateInfo, index_in_family, true, NULL);
+}
+
+VkResult
+nvk_queue_create_unlisted(struct nvk_device *dev,
+                          const VkDeviceQueueCreateInfo *pCreateInfo,
+                          uint32_t index_in_family,
+                          struct nvk_queue **queue_out)
+{
+   return nvk_queue_create_impl(dev, pCreateInfo, index_in_family, false,
+                                queue_out);
 }
 
 void

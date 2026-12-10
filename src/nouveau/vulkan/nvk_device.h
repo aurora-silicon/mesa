@@ -50,6 +50,10 @@ struct nvk_device {
 
    struct nvk_upload_queue upload;
 
+   simple_mtx_t wsi_blit_mtx;
+   struct nvk_queue *wsi_blit_queue;
+   bool wsi_blit_tried;
+
    struct nvk_layer_dispatch_tables layer_dispatch;
    struct nvkmd_mem *zero_page;
    struct nvk_descriptor_table images;
