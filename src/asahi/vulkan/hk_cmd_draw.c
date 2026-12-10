@@ -3897,6 +3897,21 @@ hk_g17p_zls_attachment_elidable(const VkRenderingAttachmentInfo *att)
            att->resolveMode == VK_RESOLVE_MODE_NONE);
 }
 
+/* A CLEAR + DONT_CARE attachment with no resolve leaves memory contents
+ * undefined at the end of the pass, so if no draw or clear ever touches that
+ * aspect, eliding the whole plane is exact (and drops dead stencil buffers on
+ * D32S8 depth-only passes). If any draw tests it, keep the plane and do not
+ * elide intermediate split-stream stores, because later streams reload the
+ * cleared tile from memory. */
+static bool
+hk_g17p_zls_attachment_clear_discard(const VkRenderingAttachmentInfo *att)
+{
+   return att && att->imageView &&
+          att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+          att->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE &&
+          att->resolveMode == VK_RESOLVE_MODE_NONE;
+}
+
 /* A NONE/NONE attachment that no draw touches must retain its memory
  * contents. In particular, a full-area pass must not run the forced ZLS
  * store with an uninitialized tile. Drop such an attachment after recording
@@ -4337,13 +4352,19 @@ hk_tilebuffer_layout(const struct hk_device *dev, const VkFormat *vk_formats,
    const unsigned max_samples_per_tile =
       agx_chip_native_agx3(dev->dev.chip) ? 2048 : 0;
 
-   /* A kernel that admits 48 KiB tile buffers lets a 4x layout of 24-byte
-    * samples take 32x16 tiles instead of 16x16, with every target resident.
-    * Take the larger budget for that shape only. Elsewhere it would mostly
-    * keep more targets of a spilling layout resident, in shapes the native
-    * background and end-of-tile programs refuse: eight 2x RGBA32 targets
-    * would keep six, and they take four.
-    */
+   const struct agx_tilebuffer_layout narrow =
+      agx_build_tilebuffer_layout_with_limits_resident(
+         formats, count, samples, layered, max_sample_size_B,
+         imageblock ? AGX_NATIVE_TILE_BUFFER_BYTES : 0, max_samples_per_tile,
+         resident_mask);
+
+   /* A kernel that admits 48 KiB tile buffers lets non-spilling 1x G-buffers
+    * (40-48 B/px) keep 32x32 tiles instead of 32x16, and 2x/4x passes keep
+    * larger tiles (e.g. 2x 24 B/px at 32x32, 4x 24 B/px at 32x16), cutting
+    * tile count in half. Only take the larger budget when nothing spills and
+    * the tile actually grows; spilling layouts keep 32 KiB so native BG/EOT
+    * programs keep their supported resident target counts (e.g. eight 2x
+    * RGBA32 targets keep four resident, not six). */
    if (imageblock &&
        (dev->dev.params.features & DRM_ASAHI_FEATURE_TILE_BUFFER_48K)) {
       const struct agx_tilebuffer_layout wide =
@@ -4351,15 +4372,11 @@ hk_tilebuffer_layout(const struct hk_device *dev, const VkFormat *vk_formats,
             formats, count, samples, layered, max_sample_size_B,
             AGX_NATIVE_TILE_BUFFER_48K_BYTES, max_samples_per_tile,
             resident_mask);
-      if (wide.nr_samples == 4 && wide.tile_size == 32 * 16 &&
-          !agx_tilebuffer_spills(&wide))
+      if (!agx_tilebuffer_spills(&wide) && wide.tile_size > narrow.tile_size)
          return wide;
    }
 
-   return agx_build_tilebuffer_layout_with_limits_resident(
-      formats, count, samples, layered, max_sample_size_B,
-      imageblock ? AGX_NATIVE_TILE_BUFFER_BYTES : 0, max_samples_per_tile,
-      resident_mask);
+   return narrow;
 }
 
 /* M5 compressed multisample colour attachments stay in the tilebuffer: a
@@ -5633,6 +5650,16 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
       hk_pack_zls_control_final(&render->zls_control_last, z_layout, s_layout,
                                 attach_z, attach_s, incomplete_render_area,
                                 true);
+      if (z_layout && !hk_g17p_zls_attachment_elidable(attach_z)) {
+         render->g17p_zls_elide_store_mask &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
+         if (!hk_g17p_zls_attachment_clear_discard(attach_z))
+            render->g17p_zls_elide_mask &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
+      }
+      if (s_layout && !hk_g17p_zls_attachment_elidable(attach_s)) {
+         render->g17p_zls_elide_store_mask &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
+         if (!hk_g17p_zls_attachment_clear_discard(attach_s))
+            render->g17p_zls_elide_mask &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
+      }
       render->pending_zs_store_mask = 0;
    }
 
@@ -7065,11 +7092,24 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       }
    }
    render->g17p_zls_elide_mask = 0;
+   render->g17p_zls_elide_store_mask = 0;
    if (ds_precise && !(render->flags & VK_RENDERING_RESUMING_BIT)) {
-      if (z_layout && hk_g17p_zls_attachment_elidable(attach_z))
-         render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
-      if (s_layout && hk_g17p_zls_attachment_elidable(attach_s))
-         render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      if (z_layout) {
+         if (hk_g17p_zls_attachment_elidable(attach_z)) {
+            render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            render->g17p_zls_elide_store_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         } else if (hk_g17p_zls_attachment_clear_discard(attach_z)) {
+            render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         }
+      }
+      if (s_layout) {
+         if (hk_g17p_zls_attachment_elidable(attach_s)) {
+            render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            render->g17p_zls_elide_store_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+         } else if (hk_g17p_zls_attachment_clear_discard(attach_s)) {
+            render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+         }
+      }
    }
    if (render->zls_precise) {
       hk_pack_zls_control_final(&render->zls_control_only, z_layout,
@@ -7672,8 +7712,8 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    /* Apply after the final control word, including already closed streams. */
    const VkImageAspectFlags zls_elided_store =
       suspending_pass ? 0
-                      : render->g17p_zls_elide_mask & render->g17p_zls_touched &
-                           ~render->g17p_zls_written;
+                      : render->g17p_zls_elide_store_mask &
+                           render->g17p_zls_touched & ~render->g17p_zls_written;
    hk_g17p_zls_elide(cmd, zls_elided);
    hk_g17p_zls_elide_store(cmd, zls_elided_store);
 
@@ -11944,7 +11984,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
     * any refusal falls through to the split link below, unchanged. */
    const bool agx2 =
       agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2;
-   const bool uniform_blend = (agx2 || agx_chip_g17_m5(dev->dev.chip)) &&
+   const bool uniform_blend = (agx2 || agx_chip_native_or_m5(dev->dev.chip)) &&
                               !shader->info.fs.m5_inline_sample_shading &&
                               !shader->g17p_mono_preoptimized &&
                               hk_uniform_blend_key(&key->epilog);
@@ -18945,6 +18985,15 @@ struct hk_robust_index_batch;
 static void hk_flush_robust_index_batch(struct hk_cmd_buffer *cmd,
                                         struct hk_robust_index_batch *batch);
 
+static inline bool
+hk_draw_depth_bias_is_int(const struct hk_graphics_state *gfx,
+                          const struct vk_dynamic_graphics_state *dyn)
+{
+   return dyn->rs.depth_bias.enable &&
+          hk_depth_bias_is_int(gfx->render.depth_att.vk_format,
+                               dyn->rs.depth_bias.representation);
+}
+
 static void
 hk_end_graphics_for_draw(struct hk_cmd_buffer *cmd,
                          struct hk_robust_index_batch *batch)
@@ -19101,10 +19150,7 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    /* A split later in this function may need to reapply unchanged API state
     * to a fresh render. */
    const bool dbias_selected = dyn->rs.depth_bias.enable;
-   const bool dbias_is_int =
-      dbias_selected &&
-      hk_depth_bias_is_int(gfx->render.depth_att.vk_format,
-                           dyn->rs.depth_bias.representation);
+   const bool dbias_is_int = hk_draw_depth_bias_is_int(gfx, dyn);
 
    if (dbias_selected) {
       /* Attempt to set dbias_is_int per the draw requirement. If this fails,
@@ -19888,10 +19934,10 @@ hk_queue_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *gfx,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   /* Only on the AGX3C/HAL300 helper dispatch path
-    * (hk_dispatch_precomp_m5()): the stream window and native queue handling
-    * below are that path's. The other paths keep a launch per draw. */
-   if (!agx_chip_g17_m5(dev->dev.chip))
+   /* Enabled on the native AGX3 (G15/G16/G17P) and M5 HAL300 helper dispatch
+    * paths (hk_dispatch_precomp_g17p() / hk_dispatch_precomp_m5()). Other
+    * paths keep a launch per draw. */
+   if (!agx_chip_native_or_m5(dev->dev.chip))
       return false;
 
    /* The first use in a render queues the heap's reset. */
@@ -21264,10 +21310,34 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
    struct hk_cs *cs = cmd->current_cs.gfx;
    struct hk_descriptor_state *desc = &gfx->descriptors;
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
-   const uint8_t dirty_mask = desc->root_change.dirty_mask;
    const bool dyn_moved =
       dyn->generation != fast->dyn_generation ||
       vk_dynamic_graphics_state_any_dirty(dyn);
+
+   /* Flush pending push descriptors inline when descriptor rebind is armed so
+    * push-descriptor root CBV updates stay on the fast direct-draw path. */
+   if (unlikely(desc->push_dirty != 0)) {
+      if (!fast->desc_rebind_ready || dyn_moved ||
+          (desc->root_change.dirty_mask & HK_ROOT_DIRTY_BLEND_CONST) ||
+          cs != fast->cs || cs->chunk.gpu != fast->cs_chunk_gpu ||
+          gfx->root != fast->root || cmd->sync.epoch != fast->sync_epoch ||
+          hk_sync_xfer_pending(&cmd->sync) ||
+          ((gfx->dirty & ~HK_DIRTY_VB) | gfx->shaders_dirty |
+           gfx->linked_dirty) != 0 ||
+          cmd->in_meta || cmd->state.conditional.active ||
+          gfx->occlusion.pending_pool != NULL ||
+          gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE ||
+          gfx->xfb_enabled || desc->root.draw.pipeline_stats_flags != 0 ||
+          gfx->prims_generated_query[0] != 0 || cs->m5_ordered ||
+          dev->frame_anatomy || vk_command_buffer_has_error(&cmd->vk) ||
+          !hk_agx3_push_dirty_flushable(desc))
+         return false;
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+      if (unlikely(vk_command_buffer_has_error(&cmd->vk)))
+         return false;
+   }
+
+   const uint8_t dirty_mask = desc->root_change.dirty_mask;
    const bool vb_dirty =
       (gfx->dirty & HK_DIRTY_VB) != 0 ||
       gfx->vertex_buffer_generation != fast->vertex_buffer_generation;
@@ -21291,15 +21361,11 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       need_desc_rebind && fast->desc_rebind_ready && !dyn_moved &&
       !(dirty_mask & HK_ROOT_DIRTY_BLEND_CONST);
 
-   /* Pushed descriptor sets are uploaded, and non_dynbuf_generation advanced,
-    * only when hk_draw_impl() flushes them. A pending push must take that
-    * path, or the draw reads the previously uploaded set. */
    if (unlikely(cs != fast->cs || cs->chunk.gpu != fast->cs_chunk_gpu ||
                 (dyn_moved && (!fast->is_native_agx3 ||
                                !vk_dynamic_graphics_state_any_dirty(dyn) ||
                                !hk_dyn_g17p_fast_dirty(dyn))) ||
                 (need_desc_rebind && !desc_rebind_allowed) ||
-                desc->push_dirty != 0 ||
                 gfx->root != fast->root ||
                 cmd->sync.epoch != fast->sync_epoch ||
                 hk_sync_xfer_pending(&cmd->sync) ||
@@ -23238,7 +23304,12 @@ hk_g17p_indirect_records_eligible(struct hk_cmd_buffer *cmd,
          VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)) ||
-       hk_prims_generated_active(cmd) || dyn->rs.depth_bias.enable ||
+       hk_prims_generated_active(cmd) ||
+       !libagx_vdm_dbias_locked(
+          cmd->current_cs.gfx,
+          cmd->current_cs.gfx ? cmd->current_cs.gfx->cr.dbias_is_int
+                              : U_TRISTATE_UNSET,
+          dyn->rs.depth_bias.enable, hk_draw_depth_bias_is_int(gfx, dyn)) ||
        hk_render_needs_attachmentless_samples_update(gfx, dyn))
       return false;
 
@@ -24096,7 +24167,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
 
    if (!gfx->shaders[MESA_SHADER_VERTEX] ||
        !gfx->shaders[MESA_SHADER_FRAGMENT] || gfx->render.view_mask ||
-       dyn->rs.depth_bias.enable || dyn->rs.line.stipple.enable ||
+       dyn->rs.line.stipple.enable ||
        gfx->shaders[MESA_SHADER_GEOMETRY] ||
        gfx->shaders[MESA_SHADER_TESS_CTRL] ||
        gfx->shaders[MESA_SHADER_TESS_EVAL] ||
@@ -25279,15 +25350,6 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
        hk_render_needs_attachmentless_samples_update(gfx, dyn))
       return false;
 
-   /* Draws with depthBiasEnable can split the graphics control stream on a
-    * dbias_is_int transition inside hk_flush_gfx_state(); keep them on the
-    * O(maxDrawCount) predicate pass. */
-   if (dyn->rs.depth_bias.enable) {
-      perf_debug(cmd, "DrawIndirectCount: depthBiasEnable falls back to "
-                      "O(maxDrawCount) predicate pass");
-      return false;
-   }
-
    if (indexed) {
       struct hk_addr_range ib = gfx->index.buffer;
       struct agx_draw probe =
@@ -25309,13 +25371,21 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
 
    /* Rule out mid-draw graphics stream splits in hk_flush_gfx_state(), leaving
     * margin for draw 0's own scissor/depth-bias records before subsequent draws
-    * reuse the same tail. */
+    * reuse the same tail, and rejecting only on an actual dbias_is_int
+    * representation mismatch with the open stream. */
    struct hk_cs *existing = cmd->current_cs.gfx;
    if (existing) {
       if (existing->has_sample_locations && !cmd->in_meta &&
           dyn->ms.rasterization_samples != 0 &&
           existing->ppp_multisamplectl != hk_draw_sample_locations_ctrl(dyn))
          return false;
+      if (!libagx_vdm_truncate_dbias_compatible(
+             existing, existing->cr.dbias_is_int, dyn->rs.depth_bias.enable,
+             hk_draw_depth_bias_is_int(gfx, dyn))) {
+         perf_debug(cmd, "DrawIndirectCount: depthBiasEnable representation "
+                         "mismatch falls back to O(maxDrawCount) predicate pass");
+         return false;
+      }
       const unsigned ppp_margin =
          2 * (AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS + 1);
       if (existing->m5_continued_pass ||

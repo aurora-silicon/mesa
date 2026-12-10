@@ -436,8 +436,10 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
          nir_def_is_const(index) &&
          (binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
           binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) &&
-         !(ctx->set_layouts[set]->vk.flags &
-           VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
+         !((ctx->set_layouts[set]->vk.flags &
+            VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
+           !(ctx->set_layouts[set]->vk.flags &
+             VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR)) &&
          !(binding_layout->flags &
            (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
             VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT |
@@ -1866,7 +1868,13 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
          b, 1, 16, nir_src_as_deref(nir_src_for_ssa(sampler)),
          plane_offset_B + offs, ctx);
 
-      nir_def_replace(&tex->def, nir_ige_imm(b, res, 0));
+      if (tex->backend_flags & HK_TEXTURE_FLAG_CLAMP_TO_1_ALT) {
+         nir_def_replace(
+            &tex->def,
+            nir_ine_imm(b, nir_iand_imm(b, res, HK_BORDER_CLAMP_1_ALT_BIT), 0));
+      } else {
+         nir_def_replace(&tex->def, nir_ige_imm(b, res, 0));
+      }
       return true;
    }
 
@@ -1966,27 +1974,38 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
    if (sampler != NULL) {
       unsigned offs = native.sampler_index;
       bool clamp_to_0 = tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0;
+      bool clamp_to_1_alt = tex->backend_flags & HK_TEXTURE_FLAG_CLAMP_TO_1_ALT;
 
       if (clamp_to_0) {
          offs = native.clamp_0_sampler_index;
+      } else if (clamp_to_1_alt) {
+         offs = native.lod_bias;
       }
 
       if ((ctx->descriptor_generation == 9 ||
            ctx->descriptor_generation == 10) &&
           (tex->backend_flags & HK_TEXTURE_FLAG_COMBINED_BIAS)) {
-         offs = native.sampler +
-                (clamp_to_0
-                    ? offsetof(struct hk_sampled_image_descriptor_sw,
-                               g17p.unbiased_clamp_0_sampler_index)
-                    : offsetof(struct hk_sampled_image_descriptor_sw,
-                               g17p.unbiased_sampler_index));
+         if (clamp_to_1_alt) {
+            offs = native.min_lod;
+         } else {
+            offs = native.sampler +
+                   (clamp_to_0
+                       ? offsetof(struct hk_sampled_image_descriptor_sw,
+                                  g17p.unbiased_clamp_0_sampler_index)
+                       : offsetof(struct hk_sampled_image_descriptor_sw,
+                                  g17p.unbiased_sampler_index));
+         }
       }
 
       nir_def *index = load_resource_deref_desc(
          b, 1, 16, nir_src_as_deref(nir_src_for_ssa(sampler)),
          plane_offset_B + offs, ctx);
-      if (clamp_to_0)
-         index = nir_iand_imm(b, index, HK_BORDER_IS_INT_BIT - 1);
+      if (clamp_to_0) {
+         const uint32_t mask = ctx->descriptor_generation == 9
+                                  ? HK_BORDER_INDEX_MASK
+                                  : HK_BORDER_IS_INT_BIT - 1;
+         index = nir_iand_imm(b, index, mask);
+      }
 
       if (!clamp_to_0) {
          uint32_t set, binding;
@@ -2013,9 +2032,10 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
       nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle, index);
    }
 
-   /* The HK descriptor selection is complete; do not leak a private flag
+   /* The HK descriptor selection is complete; do not leak private flags
     * into shared native texture-shape validation. */
-   tex->backend_flags &= ~HK_TEXTURE_FLAG_COMBINED_BIAS;
+   tex->backend_flags &=
+      ~(HK_TEXTURE_FLAG_COMBINED_BIAS | HK_TEXTURE_FLAG_CLAMP_TO_1_ALT);
    return true;
 }
 

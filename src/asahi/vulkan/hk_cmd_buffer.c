@@ -2901,14 +2901,29 @@ hk_bind_embedded_samplers(struct hk_cmd_buffer *cmd,
       vk_to_hk_descriptor_set_layout(pipeline_layout->set_layouts[info->set]);
    assert(set_layout->embedded_samplers != NULL);
 
-   /* Uploaded per bind, so the descriptors outlive the layout for as long as
-    * the command buffer needs them. */
    const uint32_t size = MAX2(set_layout->non_variable_descriptor_buffer_size,
                               HK_MIN_UBO_ALIGNMENT);
-   const uint64_t addr = hk_pool_upload(cmd, set_layout->embedded_samplers,
-                                        size, HK_MIN_UBO_ALIGNMENT);
+   uint64_t addr;
+   if (likely(set_layout->embedded_samplers_bo != NULL)) {
+      /* Retain the device-lifetime BO on the command buffer so the descriptors
+       * remain valid even if the layout is destroyed before submission. */
+      hk_cmd_buffer_retain_bo(cmd, set_layout->embedded_samplers_bo);
+      addr = set_layout->embedded_samplers_bo->va->addr;
+   } else {
+      addr = hk_pool_upload(cmd, set_layout->embedded_samplers,
+                            size, HK_MIN_UBO_ALIGNMENT);
+   }
 
-   hk_bind_buffer_set(desc, pipeline_layout, info->set, addr, size);
+   const uint32_t s = info->set;
+   const uint32_t bit = BITFIELD_BIT(s);
+   if ((desc->buffer_active & bit) && !(desc->push_active & bit) &&
+       desc->sets[s] == NULL && desc->root.sets[s] == addr &&
+       desc->set_sizes[s] == size &&
+       desc->root.set_dynamic_buffer_start[s] ==
+          pipeline_layout->dynamic_descriptor_offset[s])
+      return;
+
+   hk_bind_buffer_set(desc, pipeline_layout, s, addr, size);
    hk_root_mark_sets_dirty(desc);
    desc->generation++;
    desc->non_push_generation++;
@@ -3156,12 +3171,13 @@ hk_cmd_buffer_flush_push_descriptors(struct hk_cmd_buffer *cmd,
           desc->set_sizes[set_idx] != size) {
          desc->root.sets[set_idx] = push_set_addr;
          desc->set_sizes[set_idx] = size;
+         desc->fast_sets_dirty |= (uint16_t)BITFIELD_BIT(set_idx);
          root_changed = true;
       }
    }
 
    if (root_changed) {
-      hk_root_mark_dirty(desc);
+      hk_root_mark_sets_dirty(desc);
       desc->generation++;
       desc->non_push_generation++;
       desc->non_dynbuf_generation++;
@@ -3421,8 +3437,12 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
             (gfx->provoking == 0 || gfx->provoking == 2);
          const bool fan = gfx->topology == AGX_PRIMITIVE_TRIANGLE_FAN &&
                           (gfx->provoking == 1 || gfx->provoking == 2);
-         if (b->perspective || (!point && !line && !triangle && !fan))
+         if (b->perspective || b->barycentric ||
+             (b->explicit_vertex && b->vertex > 2) ||
+             (!point && !line && !triangle && !fan))
             return false;
+      } else if (b->explicit_vertex) {
+         return false;
       }
       if (b->slot == VARYING_SLOT_POS) {
          /* System coefficients precede user coefficients: optional W,
@@ -3498,6 +3518,14 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
           * the same fragment shader for a triangle draw, where Vulkan leaves
           * gl_PointCoord undefined. Refusing there would turn a legal draw
           * into VK_ERROR_FEATURE_NOT_PRESENT for no conformance gain. */
+         if (b->barycentric) {
+            if (b->offset != 0 || b->count != 2 || !b->smooth ||
+                b->explicit_vertex || (b->perspective && !has_rhw))
+               return false;
+            ++user_bindings;
+            next_cf += b->count;
+            continue;
+         }
          if (b->slot == VARYING_SLOT_PNTC) {
             if (b->offset != 0 || b->count > 2 || !b->smooth ||
                 (b->perspective && !has_rhw))
@@ -3799,7 +3827,7 @@ hk_g17p_dma_set_base(const struct hk_cmd_buffer *cmd,
  * `set` holds it. The shader was compiled for a static layout of that set
  * (agx_shader_key::g17p_dma_static_set_mask), so its contents cannot change
  * before the launch runs. An unbound set reads as a null buffer. */
-static bool
+bool
 hk_g17p_dma_buffer_in(const struct hk_descriptor_state *desc, int set,
                       unsigned descriptor_B, struct hk_buffer_address *buffer)
 {
@@ -3817,6 +3845,8 @@ hk_g17p_dma_buffer_in(const struct hk_descriptor_state *desc, int set,
       /* Descriptor buffers are never static (hk_static_set_mask()). */
       return false;
    } else if (desc->push_active & BITFIELD_BIT(set)) {
+      if (!desc->push[set])
+         return false;
       table = desc->push[set]->data;
       table_B = sizeof(desc->push[set]->data);
    } else if (desc->sets[set]) {
@@ -8962,10 +8992,11 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
        !(render->agx2_resolve_mask && cs->cr.process_empty_tiles))
       return false;
 
-   /* HAL300: a multisample clear-only pass stays a render. As compute it is a
-    * separate job that every later render's vertex half must wait for; as a
-    * render that writes only its attachments it is not. */
-   const bool m5_ms_clear = agx_chip_hal300_path(dev->dev.chip) &&
+   /* Native AGX3 / HAL300: a multisample clear-only pass stays a render. As
+    * compute it is a separate job that every later render's vertex half must
+    * wait for; as a render that writes only its attachments it is not. */
+   const bool m5_ms_clear = (agx_chip_hal300_path(dev->dev.chip) ||
+                             agx_chip_native_or_m5(dev->dev.chip)) &&
                             cs->cr.process_empty_tiles && cs->tib.nr_samples > 1;
    if ((cs->cr.process_empty_tiles && output_only_through_eot) ||
        (native_eot &&
