@@ -800,6 +800,44 @@ test_helper_refused(void)
    teardown_device_and_queue(&dev);
 }
 
+/* 11. DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS reaches the kernel only when it takes
+ *     the flag. */
+static void
+test_no_query_access(void)
+{
+   for (unsigned with = 0; with < 2; with++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      static struct cmd_stream cs;
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      dev.aurora_v2->info.feat_compat =
+         with ? DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS : 0;
+      memset(&cs, 0, sizeof(cs));
+      struct drm_asahi_cmd_compute c = {
+         .flags = DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS,
+         .cdm_ctrl_stream_base = 0x10000ull,
+         .cdm_ctrl_stream_end = 0x10080ull,
+      };
+      stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c, sizeof(c));
+      stream_compute(&cs, 1);
+      assert(submit_stream(&dev, &cs) == 0 && m.executed_count == 2);
+
+      struct drm_aurora_pkt_compute body[2];
+      uint32_t off = 0;
+      for (unsigned i = 0; i < 2; i++) {
+         struct drm_aurora_pkt_hdr hdr;
+         memcpy(&hdr, ring_buf + off, sizeof(hdr));
+         memcpy(&body[i], ring_buf + off + sizeof(hdr), sizeof(body[i]));
+         off += hdr.size_bytes;
+      }
+      assert(!!(body[0].compute_flags & DRM_AURORA_COMPUTE_NO_QUERY_ACCESS) == with);
+      assert(!(body[1].compute_flags & DRM_AURORA_COMPUTE_NO_QUERY_ACCESS));
+      teardown_device_and_queue(&dev);
+   }
+}
+
 int
 main(void)
 {
@@ -817,6 +855,7 @@ main(void)
    test_visible_completion_feature();
    test_flags_and_features();
    test_helper_refused();
+   test_no_query_access();
    printf("ok\n");
    return 0;
 }

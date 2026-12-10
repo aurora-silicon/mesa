@@ -1031,6 +1031,11 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             cflags |= DRM_AURORA_COMPUTE_VISIBLE_COMPLETION;
          if (c.flags & DRM_ASAHI_COMPUTE_AS_BUILD)
             cflags |= DRM_AURORA_COMPUTE_AS_BUILD;
+         /* The kernel shares a work state among the command and those before
+          * it only when it touches no query, as stock does. */
+         if ((c.flags & DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS) &&
+             (st->info.feat_compat & DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS))
+            cflags |= DRM_AURORA_COMPUTE_NO_QUERY_ACCESS;
          pkt.body.compute_flags = cflags;
 
          uint64_t prior_vdm = 0, prior_cdm = 0;
