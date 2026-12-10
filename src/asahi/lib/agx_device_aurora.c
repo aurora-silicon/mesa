@@ -213,7 +213,6 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
                 DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |
                 DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS |
                 DRM_ASAHI_FEATURE_SPARSE_TILES |
-                DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS |
                 DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
                 DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS |
                 DRM_ASAHI_FEATURE_GEM_RESIDENCY | /* everything stays resident */
@@ -225,6 +224,9 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
 
    if (info.hal_generation < 200)
       f |= DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+   /* As stock reports them: AS builds and mesh output where the kernel takes
+    * AS_BUILD and keeps mesh renders apart (Classic, HAL200), whole-attachment
+    * renders on HAL300. */
    if (info.hal_generation < 300) {
       f |= DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD |
            DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT;
@@ -235,7 +237,8 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       f |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
    if (info.hal_generation >= 300) {
       f |= DRM_ASAHI_FEATURE_COMPUTE_MATRIX |
-           DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES;
+           DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES |
+           DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS;
       /* Where stock advertises it (Board::firmware_cross_waits): on the
        * single-die M5 parts, whose kicks wait for other kicks in firmware once
        * a compute stream ends with the memory-scoped flush. Not on the M5
@@ -838,6 +841,17 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             rflags |= DRM_AURORA_RENDER_FEW_PRIMITIVES;
          if (r.flags & DRM_ASAHI_RENDER_SHADER_WRITES)
             rflags |= DRM_AURORA_RENDER_SHADER_WRITES;
+         /* The kernel refuses vertex scratch as stock does: the packet carries
+          * no helper program. Neither driver sets it on an aurora chip, whose
+          * vertex spills go to firmware thread-private storage. */
+         if (r.flags & DRM_ASAHI_RENDER_VERTEX_SCRATCH)
+            rflags |= DRM_AURORA_RENDER_VERTEX_SCRATCH;
+         if (r.flags & DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING)
+            rflags |= DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
+         if (r.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS)
+            rflags |= DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
+         if (r.flags & DRM_ASAHI_RENDER_MESH_OUTPUT)
+            rflags |= DRM_AURORA_RENDER_MESH_OUTPUT;
          pkt.body.render_flags = rflags;
 
          pkt.body.bg.usc_offset = r.bg.usc;
@@ -966,6 +980,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             cflags |= DRM_AURORA_COMPUTE_USES_MATRIX;
          if (c.flags & DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION)
             cflags |= DRM_AURORA_COMPUTE_VISIBLE_COMPLETION;
+         if (c.flags & DRM_ASAHI_COMPUTE_AS_BUILD)
+            cflags |= DRM_AURORA_COMPUTE_AS_BUILD;
          pkt.body.compute_flags = cflags;
 
          uint64_t prior_vdm = 0, prior_cdm = 0;

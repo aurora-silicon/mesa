@@ -2,7 +2,7 @@
 /*
  * Copyright (C) Aurora Silicon Contributors
  *
- * Aurora GPU UAPI 3 (DRM driver "aurora" 3.0) — clean-slate Apple Silicon AGX DRM UAPI.
+ * Aurora GPU UAPI 3 (DRM driver "aurora" 3.1) — clean-slate Apple Silicon AGX DRM UAPI.
  *
  * Design invariants (always-on, never feature-negotiated):
  * - Async shared-memory submission rings mapped per queue (zero payload copy_from_user).
@@ -245,13 +245,17 @@ struct drm_aurora_gem_mmap_offset {
  * ========================================================================= */
 
 /*
- * Every queue runs at one firmware priority: LOW and NORMAL are accepted, HIGH
- * and REALTIME are refused with EINVAL (as stock refuses HIGH on a GPU that
- * does not support it).
+ * Queue priorities. On SKSM a queue's priority is its firmware priority class
+ * (HIGH 1, MEDIUM 2, LOW 3). Classic firmware has one class for every queue and
+ * each kick is published at once, so there it orders nothing.
+ *
+ * HIGH needs CAP_SYS_NICE, DRM master on this device, or DRM master on an active
+ * KMS display device; otherwise QUEUE_CREATE fails with EACCES, and userspace
+ * may fall back to MEDIUM. REALTIME is reserved and refused with EINVAL.
  */
 enum drm_aurora_queue_priority {
 	DRM_AURORA_PRIORITY_LOW		= 0,
-	DRM_AURORA_PRIORITY_NORMAL	= 1,
+	DRM_AURORA_PRIORITY_MEDIUM	= 1,
 	DRM_AURORA_PRIORITY_HIGH	= 2,
 	DRM_AURORA_PRIORITY_REALTIME	= 3,
 };
@@ -358,11 +362,28 @@ struct drm_aurora_usc_stage {
 	__u64 rsrc_spec;
 };
 
+/*
+ * Render flags each tier takes; any other is refused with EINVAL:
+ * - PROCESS_EMPTY_TILES, DBIAS_IS_INT, FEW_PRIMITIVES and MESH_OUTPUT: every tier;
+ * - SHADER_WRITES and WHOLE_ATTACHMENTS: HAL300;
+ * - NO_VERTEX_CLUSTERING: Classic GPUs of generation 15 (M3 Pro), whose renders run
+ *   vertex work on one cluster anyway.
+ * VERTEX_SCRATCH is never taken (EOPNOTSUPP on Classic): the packet carries no vertex
+ * helper program to set up the scratch.
+ *
+ * On Classic, a MESH_OUTPUT render never runs on the GPU beside a render of another VM. On
+ * HAL200, MESH_OUTPUT renders run for one VM at a time, and another VM's compute waits for
+ * them.
+ */
 enum drm_aurora_render_flags {
 	DRM_AURORA_RENDER_PROCESS_EMPTY_TILES	= 1U << 0,
 	DRM_AURORA_RENDER_DBIAS_IS_INT		= 1U << 1,
 	DRM_AURORA_RENDER_FEW_PRIMITIVES	= 1U << 2,
 	DRM_AURORA_RENDER_SHADER_WRITES		= 1U << 3,
+	DRM_AURORA_RENDER_VERTEX_SCRATCH	= 1U << 4, /* A vertex-stage shader spills */
+	DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING	= 1U << 5,
+	DRM_AURORA_RENDER_WHOLE_ATTACHMENTS	= 1U << 6, /* The render area is whole attachments */
+	DRM_AURORA_RENDER_MESH_OUTPUT		= 1U << 7, /* The render contains mesh shading */
 };
 
 /**
@@ -425,9 +446,15 @@ struct drm_aurora_pkt_render {
 	__u32 pad_sampler;
 };
 
+/*
+ * Compute flags each tier takes; any other is refused with EINVAL: USES_MATRIX and
+ * VISIBLE_COMPLETION on HAL300, AS_BUILD on Classic and HAL200. The driver puts no time
+ * limit on a command, so an acceleration-structure build runs as long as it needs.
+ */
 enum drm_aurora_compute_flags {
 	DRM_AURORA_COMPUTE_USES_MATRIX		= 1U << 0,
 	DRM_AURORA_COMPUTE_VISIBLE_COMPLETION	= 1U << 1,
+	DRM_AURORA_COMPUTE_AS_BUILD		= 1U << 2, /* Acceleration-structure build work */
 };
 
 /**

@@ -5,7 +5,8 @@
  * Host unit tests for agx_aurora_v2_submit() against the drm/aurora KICK
  * contract (struct drm_aurora_kick: one KICK per submission, retries go on,
  * refusals change nothing, other failures resync to ring_cons), and for the
- * translation of DRM_ASAHI_SET_COMPUTE_RESOURCES into DRM_AURORA_SUB_RESOURCES.
+ * translation of DRM_ASAHI_SET_COMPUTE_RESOURCES into DRM_AURORA_SUB_RESOURCES
+ * and of the render and compute flags.
  */
 
 #include <assert.h>
@@ -640,6 +641,99 @@ test_visible_completion_feature(void)
    }
 }
 
+/* 9. The render and compute flags the kernel takes reach the packets, and the
+ *    backend reports the features that set them where stock's kernels do. */
+static void
+test_flags_and_features(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+
+   uint8_t cmdbuf[2 * sizeof(struct drm_asahi_cmd_header) +
+                  sizeof(struct drm_asahi_cmd_render) +
+                  sizeof(struct drm_asahi_cmd_compute)];
+   size_t off = 0;
+   struct drm_asahi_cmd_header rh = {
+      .cmd_type = DRM_ASAHI_CMD_RENDER,
+      .size = sizeof(struct drm_asahi_cmd_render),
+      .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+   };
+   struct drm_asahi_cmd_render r = {
+      .flags = DRM_ASAHI_RENDER_VERTEX_SCRATCH |
+               DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING |
+               DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS |
+               DRM_ASAHI_RENDER_MESH_OUTPUT,
+      .width_px = 64,
+      .height_px = 64,
+   };
+   struct drm_asahi_cmd_header ch = {
+      .cmd_type = DRM_ASAHI_CMD_COMPUTE,
+      .size = sizeof(struct drm_asahi_cmd_compute),
+      .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+   };
+   struct drm_asahi_cmd_compute c = {
+      .flags = DRM_ASAHI_COMPUTE_AS_BUILD,
+      .cdm_ctrl_stream_base = 0x10000,
+      .cdm_ctrl_stream_end = 0x10080,
+   };
+   memcpy(cmdbuf + off, &rh, sizeof(rh));
+   off += sizeof(rh);
+   memcpy(cmdbuf + off, &r, sizeof(r));
+   off += sizeof(r);
+   memcpy(cmdbuf + off, &ch, sizeof(ch));
+   off += sizeof(ch);
+   memcpy(cmdbuf + off, &c, sizeof(c));
+   off += sizeof(c);
+   struct drm_asahi_submit sub = {
+      .queue_id = 7,
+      .cmdbuf_size = (uint32_t)off,
+      .cmdbuf = (uintptr_t)cmdbuf,
+   };
+   assert(agx_aurora_v2_ops.submit(&dev, &sub, NULL) == 0);
+
+   struct drm_aurora_pkt_hdr hdr;
+   struct drm_aurora_pkt_render rp;
+   memcpy(&hdr, ring_buf, sizeof(hdr));
+   memcpy(&rp, ring_buf + sizeof(hdr), sizeof(rp));
+   assert(hdr.type == DRM_AURORA_PKT_RENDER);
+   assert(rp.render_flags ==
+          (DRM_AURORA_RENDER_VERTEX_SCRATCH |
+           DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING |
+           DRM_AURORA_RENDER_WHOLE_ATTACHMENTS | DRM_AURORA_RENDER_MESH_OUTPUT));
+   struct drm_aurora_pkt_hdr chdr;
+   struct drm_aurora_pkt_compute cp;
+   memcpy(&chdr, ring_buf + hdr.size_bytes, sizeof(chdr));
+   memcpy(&cp, ring_buf + hdr.size_bytes + sizeof(chdr), sizeof(cp));
+   assert(chdr.type == DRM_AURORA_PKT_COMPUTE);
+   assert(cp.compute_flags == DRM_AURORA_COMPUTE_AS_BUILD);
+
+   /* Bounded AS builds and mesh output below HAL300, whole-attachment renders
+    * on HAL300 only. */
+   const uint64_t below = DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD |
+                          DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT;
+   const unsigned hals[] = {100, 200, 300};
+   for (unsigned i = 0; i < ARRAY_SIZE(hals); i++) {
+      m.info.size = sizeof(m.info);
+      m.info.gpu_generation = hals[i] == 100 ? 15 : 17;
+      m.info.hal_generation = hals[i];
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      const bool m5 = hals[i] >= 300;
+      assert((params.features & below) == (m5 ? 0 : below));
+      assert(!!(params.features & DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS) ==
+             m5);
+      assert(!(params.features & DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH));
+   }
+
+   teardown_device_and_queue(&dev);
+}
+
 int
 main(void)
 {
@@ -655,6 +749,7 @@ main(void)
    test_compute_resources_refusals();
    test_compute_resources_feature();
    test_visible_completion_feature();
+   test_flags_and_features();
    printf("ok\n");
    return 0;
 }
