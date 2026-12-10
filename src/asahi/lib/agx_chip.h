@@ -1395,7 +1395,8 @@ static inline bool
 agx_chip_texture_descriptor_spare_word(enum agx_chip chip)
 {
    return chip == AGX_CHIP_G15G || chip == AGX_CHIP_G15S ||
-          chip == AGX_CHIP_G16G || chip == AGX_CHIP_G17P ||
+          chip == AGX_CHIP_G15C || chip == AGX_CHIP_G16G ||
+          chip == AGX_CHIP_G17P ||
           agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
 }
 
@@ -1516,6 +1517,7 @@ agx_chip_uncovered_tile_ms_reload_defect(enum agx_chip chip, uint32_t chip_id,
 {
    if (samples == 2 &&
        (chip == AGX_CHIP_G15S ||
+        chip == AGX_CHIP_G15C ||
         chip == AGX_CHIP_G16G ||
         (chip == AGX_CHIP_G17P &&
          (chip_id == AGX_CHIP_ID_M4_PRO || chip_id == AGX_CHIP_ID_M4_MAX))))

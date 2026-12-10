@@ -911,6 +911,10 @@ hk_render_pack_member_refusal_streams(const struct hk_cmd_buffer *cmd,
    if (cs->gen1_native_rq || cs->gen1_native_fragment_rq ||
        cs->gen1_native_vertex_rq)
       return "ray query";
+   if (cs->g17p_mesh_output &&
+       (hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15C ||
+        hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15S))
+      return "gen1 mesh";
    if (cs->alias_sites || cs->sparse_sites)
       return "submission patch";
    if (cs->as_build)
@@ -1061,6 +1065,10 @@ hk_render_pack_vdm_stream_refusal(const struct hk_cmd_buffer *cmd,
    if (cs->gen1_native_rq || cs->gen1_native_fragment_rq ||
        cs->gen1_native_vertex_rq)
       return "ray query";
+   if (cs->g17p_mesh_output &&
+       (hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15C ||
+        hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15S))
+      return "gen1 mesh";
    if (cs->alias_sites || cs->sparse_sites)
       return "submission patch";
    if (cs->as_build)
