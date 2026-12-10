@@ -286,32 +286,29 @@ TEST(M5FragSampleSchedule, ChainedBindlessDescriptorSampleBatch)
    agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
    agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
    agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index desc_base = agx_preload(b, agx_register(4, AGX_SIZE_64));
+   agx_index mat_base = agx_preload(b, agx_register(8, AGX_SIZE_64));
    agx_instr *cc = agx_collect_to(b, coords, 2);
    cc->src[0] = cx;
    cc->src[1] = cy;
-
-   agx_index desc_base = agx_preload(b, agx_register(4, AGX_SIZE_64));
-   agx_index mat_base = agx_preload(b, agx_register(8, AGX_SIZE_64));
 
    b->cursor = agx_after_block(s.body);
    agx_index sum = agx_mov_imm(b, 32, 0);
    for (unsigned i = 0; i < 4; ++i) {
       /* Bindless descriptor fetch -> texture load interleaved with an
        * independent material device_load and ALU consumer. */
-      agx_index desc = agx_device_load(b, desc_base, agx_immediate(i * 4),
-                                       AGX_FORMAT_I32, 0x1, 0, 0);
-      agx_index bindless = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
-      agx_instr *bc = agx_collect_to(b, bindless, 2);
-      bc->src[0] = desc;
-      bc->src[1] = agx_zero();
+      agx_index desc = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, desc, desc_base, agx_immediate(i * 4),
+                         AGX_FORMAT_I32, 0x1, 0, 0);
 
       agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
       agx_texture_load_to(b, texel, coords, agx_immediate(0),
-                          agx_immediate(0), bindless, agx_zero(),
+                          agx_immediate(0), desc, agx_zero(),
                           agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
                           0xf, false, false);
-      agx_index mat = agx_device_load(b, mat_base, agx_immediate(i * 4),
-                                      AGX_FORMAT_I32, 0x1, 0, 0);
+      agx_index mat = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, mat, mat_base, agx_immediate(i * 4),
+                         AGX_FORMAT_I32, 0x1, 0, 0);
       agx_instr *sp = agx_split(b, 4, texel);
       for (unsigned c = 0; c < 4; ++c)
          sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
@@ -342,11 +339,11 @@ TEST(M5FragSampleSchedule, ChainedBindlessBatchesWhenOtherBlockAtStepTop)
    agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
    agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
    agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index desc_base = agx_preload(b, agx_register(4, AGX_SIZE_64));
+   agx_index mat_base = agx_preload(b, agx_register(8, AGX_SIZE_64));
    agx_instr *cc = agx_collect_to(b, coords, 2);
    cc->src[0] = cx;
    cc->src[1] = cy;
-   agx_index desc_base = agx_preload(b, agx_register(4, AGX_SIZE_64));
-   agx_index mat_base = agx_preload(b, agx_register(8, AGX_SIZE_64));
 
    agx_index pressure[48];
    for (unsigned i = 0; i < 48; ++i)
@@ -357,20 +354,18 @@ TEST(M5FragSampleSchedule, ChainedBindlessBatchesWhenOtherBlockAtStepTop)
 
    b->cursor = agx_after_block(s.body);
    for (unsigned i = 0; i < 4; ++i) {
-      agx_index desc = agx_device_load(b, desc_base, agx_immediate(i * 4),
-                                       AGX_FORMAT_I32, 0x1, 0, 0);
-      agx_index bindless = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
-      agx_instr *bc = agx_collect_to(b, bindless, 2);
-      bc->src[0] = desc;
-      bc->src[1] = agx_zero();
+      agx_index desc = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, desc, desc_base, agx_immediate(i * 4),
+                         AGX_FORMAT_I32, 0x1, 0, 0);
 
       agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
       agx_texture_load_to(b, texel, coords, agx_immediate(0),
-                          agx_immediate(0), bindless, agx_zero(),
+                          agx_immediate(0), desc, agx_zero(),
                           agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
                           0xf, false, false);
-      agx_index mat = agx_device_load(b, mat_base, agx_immediate(i * 4),
-                                      AGX_FORMAT_I32, 0x1, 0, 0);
+      agx_index mat = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, mat, mat_base, agx_immediate(i * 4),
+                         AGX_FORMAT_I32, 0x1, 0, 0);
       agx_instr *sp = agx_split(b, 4, texel);
       for (unsigned c = 0; c < 4; ++c)
          sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
