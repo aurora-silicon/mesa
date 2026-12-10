@@ -603,6 +603,43 @@ test_compute_resources_feature(void)
    }
 }
 
+/* 8. DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION on the single-die M5 parts
+ * only, as stock advertises it: not on the M5 Ultra (G17D) or a HAL300 part
+ * of another generation. */
+static void
+test_visible_completion_feature(void)
+{
+   static const struct {
+      uint32_t generation, variant, dies;
+      bool with;
+   } cases[] = {
+      {17, 'S', 1, true},  /* M5 Pro */
+      {17, 'C', 1, true},  /* M5 Max */
+      {17, 'D', 2, false}, /* M5 Ultra */
+      {18, 'G', 1, false},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      m.info.size = sizeof(m.info);
+      m.info.gpu_generation = cases[i].generation;
+      m.info.gpu_variant = cases[i].variant;
+      m.info.hal_generation = 300;
+      m.info.num_dies = cases[i].dies;
+
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      assert(!!(params.features &
+                DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION) == cases[i].with);
+      teardown_device_and_queue(&dev);
+   }
+}
+
 int
 main(void)
 {
@@ -617,6 +654,7 @@ main(void)
    test_compute_resources_emission();
    test_compute_resources_refusals();
    test_compute_resources_feature();
+   test_visible_completion_feature();
    printf("ok\n");
    return 0;
 }
