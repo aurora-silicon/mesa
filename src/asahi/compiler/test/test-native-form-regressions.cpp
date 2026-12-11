@@ -10009,6 +10009,115 @@ TEST(NativeForms, AGX3CDeviceLoadByteRangeAndOrdering)
    }
 }
 
+/* 16-bit BFI/BFEIL with an immediate value operand (such as `1u16 << count`
+ * from 16-bit bitfield mask generation) must materialize src[1] before RA
+ * whenever the target encoding does not match the scalar-half `1 << count32`
+ * immediate-one form. On G18G, half shifts subdivide the shift count to
+ * AGX_SIZE_16 and pack via agx3_alu_{sll,srl}_reg_g18g, which requires a
+ * register value operand. */
+TEST(AGX3NativeFormRegressions, Materialize16BitShiftImmediateSrc1)
+{
+   /* 1. G18G all-half BFI(0, #1, h) and BFEIL(0, #0xffff, h) materialize src[1]. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->key = &key;
+
+      agx_index count = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_instr *shl = agx_bfi_to(b, agx_temp(b->shader, AGX_SIZE_16),
+                                  agx_immediate(0), agx_immediate(1), count, 0);
+      agx_instr *shr = agx_bfeil_to(b, agx_temp(b->shader, AGX_SIZE_16),
+                                    agx_immediate(0), agx_immediate(0xffff),
+                                    count, 0);
+      agx_unit_test(b, shl->dest[0]);
+      agx_unit_test(b, shr->dest[0]);
+
+      agx_materialize_agx3_alu_constants(b->shader);
+      EXPECT_EQ(shl->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(shl->src[1].size, AGX_SIZE_16);
+      EXPECT_EQ(shr->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(shr->src[1].size, AGX_SIZE_16);
+      ralloc_free(mem);
+   }
+
+   /* 2. G17P and G17G preserve immediate #1 for `1u16 << count32`
+    * (agx3_alu_sll_one_{reg32,m5}), while materializing other 16-bit
+    * immediates and BFEIL. */
+   for (bool g17g : {false, true}) {
+      SCOPED_TRACE(g17g ? "g17g" : "g17p");
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding =
+         g17g ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = g17g ? AGX_CHIP_G17G : AGX_CHIP_G17P;
+      b->shader->key = &key;
+
+      agx_index count32 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_instr *shl_one = agx_bfi_to(b, agx_temp(b->shader, AGX_SIZE_16),
+                                      agx_immediate(0), agx_immediate(1),
+                                      count32, 0);
+      agx_instr *shl_three = agx_bfi_to(b, agx_temp(b->shader, AGX_SIZE_16),
+                                        agx_immediate(0), agx_immediate(3),
+                                        count32, 0);
+      agx_instr *shr_mask = agx_bfeil_to(b, agx_temp(b->shader, AGX_SIZE_16),
+                                         agx_immediate(0),
+                                         agx_immediate(0xffff), count32, 0);
+      agx_unit_test(b, shl_one->dest[0]);
+      agx_unit_test(b, shl_three->dest[0]);
+      agx_unit_test(b, shr_mask->dest[0]);
+
+      agx_materialize_agx3_alu_constants(b->shader);
+      EXPECT_EQ(shl_one->src[1].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(shl_one->src[1].value, 1u);
+      EXPECT_EQ(shl_three->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(shl_three->src[1].size, AGX_SIZE_16);
+      EXPECT_EQ(shr_mask->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(shr_mask->src[1].size, AGX_SIZE_16);
+      ralloc_free(mem);
+   }
+
+   /* 3. End-to-end G18G NIR compute shader compiling 16-bit `1u16 << count`
+    * and `0xffffu16 >> count` through packing and AGX3D transcoding. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "g18g imm16 shift");
+      b.shader->info.workgroup_size[0] = 64;
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *cnt = _nir_build_load_agx(
+         &b, 1, 32, base, gid,
+         {.access = ACCESS_CAN_REORDER, .base = 2,
+          .format = PIPE_FORMAT_R32_UINT});
+      nir_def *shl = nir_ishl(&b, nir_imm_intN_t(&b, 1, 16), cnt);
+      nir_def *shr = nir_ushr(&b, nir_imm_intN_t(&b, 0xffff, 16), cnt);
+      nir_def *out = nir_u2u32(&b, nir_ixor(&b, shl, shr));
+      _nir_build_store_agx(
+         &b, out, base, gid,
+         {.access = ACCESS_COHERENT, .base = 2,
+          .format = PIPE_FORMAT_R32_UINT});
+
+      agx_preprocess_nir_m5(b.shader);
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.reserved_preamble = 8;
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_NE(part.binary, nullptr);
+      EXPECT_GT(part.info.main_size, 0u);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(NativeForms, G18GSecondaryFragmentLayerIdUsesBackgroundSR)
 {
    for (bool secondary : {true, false}) {
