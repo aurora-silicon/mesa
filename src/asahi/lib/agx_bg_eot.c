@@ -447,7 +447,8 @@ agx_compile_background_shader(const struct agx_device *dev,
     * attachment once with its lane form (agx3_g17p_multi_background_protocol). */
    compiler_key.g18_native_mixed =
       dev->chip == AGX_CHIP_G18G &&
-      agx_g18g_native_mixed_mask(&key->tib) != 0;
+      (key->mixed_mrt ? agx_g18g_native_mixed_layered_mask(&key->tib) != 0
+                      : agx_g18g_native_mixed_mask(&key->tib) != 0);
    /* Native464's resident multi-target MS background owns a combined
     * class252 transaction. The packer validates every sample/partition and
     * emits its single acquire, without generic per-store class12 releases.
@@ -668,9 +669,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
                               ? agx_g18g_word_mrt_mask(&key->tib) |
                                    agx_g18g_raw32_mrt_mask(&key->tib) |
                                    agx_g18g_ms_mrt_mask(&key->tib) |
-                                   (!key->tib.layered
-                                       ? agx_g18g_native_mixed_mask(&key->tib)
-                                       : 0)
+                                   agx_g18g_native_mixed_mask(&key->tib)
                                  : 0;
    /* msaa163: G18G's four-sample tile is resolved at end of tile into the
     * single-sample PBE target, the shape Apple's G18 4x render uses: its

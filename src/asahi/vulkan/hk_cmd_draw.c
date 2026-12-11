@@ -4321,8 +4321,9 @@ hk_tilebuffer_layout(const struct hk_device *dev, const VkFormat *vk_formats,
       }
       const bool kernel_native_samples =
          !!(dev->dev.params.features & DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES);
-      if (agx_g18g_native_mixed_tile_bytes(formats, count, samples, layered,
-                                           kernel_native_samples)) {
+      if (agx_g18g_native_mixed_layered_tile_bytes(formats, count, samples,
+                                                   layered,
+                                                   kernel_native_samples)) {
          return agx_build_tilebuffer_layout_g18_mixed_layered(formats, count,
                                                               layered);
       }
@@ -16239,9 +16240,9 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
     * stores on 3+ targets. */
    key->epilog.g18_native_mixed =
       agx_chip_has_cap(dev->dev.chip, AGX_CAP_NATIVE_MIXED_EPILOG) &&
-      (agx_g18g_native_mixed_mask(in->tib) != 0 ||
+      (agx_g18g_native_mixed_layered_mask(in->tib) != 0 ||
        (has_masked_rt && agx_g18g_word_mrt_mask(in->tib) != 0 &&
-        agx_g18g_native_mixed_epilog_mask(in->tib) != 0));
+        agx_g18g_native_mixed_layered_epilog_mask(in->tib) != 0));
 
    if (fs && fs->local_read_nir && hk_local_read_tilebuffer(dev->dev.chip) &&
        !key->epilog.native_spills && !key->epilog.blend.logicop_enable &&

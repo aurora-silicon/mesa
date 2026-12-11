@@ -3108,11 +3108,26 @@ test_g18g_layered_native_mixed_bg(void)
       },
    };
    for (unsigned s = 0; s < ARRAY_SIZE(sets); ++s) {
-      CHECK(agx_g18g_native_mixed_tile_bytes(sets[s], 4, 1, true, false) > 0);
+      CHECK(agx_g18g_native_mixed_tile_bytes(sets[s], 4, 1, true, false) == 0);
+      CHECK(agx_g18g_native_mixed_layered_tile_bytes(sets[s], 4, 1, true,
+                                                     false) > 0);
       struct agx_tilebuffer_layout tib =
          agx_build_tilebuffer_layout_g18_mixed_layered(sets[s], 4, true);
       CHECK(tib.layered && tib.sample_size_B <= 32);
-      CHECK(agx_g18g_native_mixed_mask(&tib) == 0xfu);
+      CHECK(agx_g18g_native_mixed_mask(&tib) == 0u);
+      CHECK(agx_g18g_native_mixed_layered_mask(&tib) == 0xfu);
+
+      /* Unflagged (non-mixed_mrt) layered background stays refused. */
+      struct agx_bg_eot_key unflagged = {
+         .tib = tib,
+         .mixed_mrt = false,
+      };
+      for (unsigned rt = 0; rt < 4; ++rt)
+         unflagged.op[rt] = AGX_BG_LOAD;
+      struct agx_shader_part refused = {0};
+      CHECK(!agx_compile_background_shader(&dev, &unflagged, &refused));
+      free(refused.binary);
+
       for (unsigned mode = 0; mode < 3; ++mode) {
          struct agx_bg_eot_key bg = {
             .tib = tib,

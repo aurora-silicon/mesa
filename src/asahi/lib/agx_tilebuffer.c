@@ -1021,12 +1021,13 @@ agx_g18g_owned_by_existing_path(const enum pipe_format *formats,
    return agx_g18g_word_mrt_mask(&sorted) || agx_g18g_raw32_mrt_mask(&sorted);
 }
 
-unsigned
-agx_g18g_native_mixed_tile_bytes(const enum pipe_format *formats,
-                                 unsigned nr_cbufs, unsigned nr_samples,
-                                 bool layered, bool kernel_native_samples)
+static unsigned
+agx_g18g_native_mixed_tile_bytes_impl(const enum pipe_format *formats,
+                                      unsigned nr_cbufs, unsigned nr_samples,
+                                      bool layered, bool allow_layered,
+                                      bool kernel_native_samples)
 {
-   if (nr_samples != 1)
+   if (nr_samples != 1 || (layered && !allow_layered))
       return 0;
 
    for (unsigned rt = 0; rt < nr_cbufs && rt < AGX_MAX_RENDER_TARGETS; ++rt) {
@@ -1050,11 +1051,31 @@ agx_g18g_native_mixed_tile_bytes(const enum pipe_format *formats,
    return sample_B * 32 * 32;
 }
 
+unsigned
+agx_g18g_native_mixed_tile_bytes(const enum pipe_format *formats,
+                                 unsigned nr_cbufs, unsigned nr_samples,
+                                 bool layered, bool kernel_native_samples)
+{
+   return agx_g18g_native_mixed_tile_bytes_impl(
+      formats, nr_cbufs, nr_samples, layered, false, kernel_native_samples);
+}
+
+unsigned
+agx_g18g_native_mixed_layered_tile_bytes(const enum pipe_format *formats,
+                                         unsigned nr_cbufs,
+                                         unsigned nr_samples, bool layered,
+                                         bool kernel_native_samples)
+{
+   return agx_g18g_native_mixed_tile_bytes_impl(
+      formats, nr_cbufs, nr_samples, layered, true, kernel_native_samples);
+}
+
 static unsigned
-agx_g18g_native_mixed_layout_mask(const struct agx_tilebuffer_layout *tib)
+agx_g18g_native_mixed_layout_mask(const struct agx_tilebuffer_layout *tib,
+                                  bool allow_layered)
 {
    if (!tib || tib->nr_samples != 1 || tib->tile_size != 32 * 32 ||
-       (tib->layered && tib->sample_size_B > 32) ||
+       (tib->layered && (!allow_layered || tib->sample_size_B > 32)) ||
        agx_tilebuffer_spills(tib))
       return 0;
 
@@ -1085,7 +1106,18 @@ agx_g18g_native_mixed_layout_mask(const struct agx_tilebuffer_layout *tib)
 unsigned
 agx_g18g_native_mixed_mask(const struct agx_tilebuffer_layout *tib)
 {
-   const unsigned mask = agx_g18g_native_mixed_layout_mask(tib);
+   const unsigned mask = agx_g18g_native_mixed_layout_mask(tib, false);
+   if (!mask || agx_g18g_owned_by_existing_path(tib->logical_format,
+                                                AGX_MAX_RENDER_TARGETS,
+                                                false))
+      return 0;
+   return mask;
+}
+
+unsigned
+agx_g18g_native_mixed_layered_mask(const struct agx_tilebuffer_layout *tib)
+{
+   const unsigned mask = agx_g18g_native_mixed_layout_mask(tib, true);
    if (!mask || agx_g18g_owned_by_existing_path(tib->logical_format,
                                                 AGX_MAX_RENDER_TARGETS,
                                                 tib->layered))
@@ -1096,7 +1128,14 @@ agx_g18g_native_mixed_mask(const struct agx_tilebuffer_layout *tib)
 unsigned
 agx_g18g_native_mixed_epilog_mask(const struct agx_tilebuffer_layout *tib)
 {
-   return agx_g18g_native_mixed_layout_mask(tib);
+   return agx_g18g_native_mixed_layout_mask(tib, false);
+}
+
+unsigned
+agx_g18g_native_mixed_layered_epilog_mask(
+   const struct agx_tilebuffer_layout *tib)
+{
+   return agx_g18g_native_mixed_layout_mask(tib, true);
 }
 
 unsigned

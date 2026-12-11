@@ -2028,8 +2028,7 @@ agx_gallium_tilebuffer_layout(const struct agx_device *dev,
    if (g18_native && !raw32 &&
        agx_g18g_native_mixed_tile_bytes(formats, nr_cbufs, nr_samples, layered,
                                         kernel_native_samples))
-      return agx_build_tilebuffer_layout_g18_mixed_layered(formats, nr_cbufs,
-                                                           layered);
+      return agx_build_tilebuffer_layout_g18_mixed(formats, nr_cbufs);
 
    return agx_build_tilebuffer_layout_with_limits(
       formats, nr_cbufs, nr_samples, layered, raw32 ? 128 : 0,
