@@ -11633,12 +11633,36 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
       return agx3_g17p_mrt_refused();
 
    if (p.multisample) {
-      for (unsigned sample = 0; sample < stores_per_partition; ++sample) {
-         unsigned at = sample * loaded_partitions;
-         for (unsigned index = 0; index < p.count; ++index) {
-            const unsigned partition = g18_ms ? index : p.count - 1 - index;
-            if (p.loads[partition] && load_order[at++] != partition)
+      if (g18_ms && stored_partitions == p.count) {
+         /* G18 MSAA MRT holds the combined colour classes across the entire
+          * unrolled sample loop; blend/preserve epilogs may load targets in
+          * logical RT order rather than tile-offset order. Require each sample
+          * to load every loaded partition once without duplicates. */
+         uint8_t expected_mask = 0;
+         for (unsigned partition = 0; partition < p.count; ++partition) {
+            if (p.loads[partition])
+               expected_mask |= BITFIELD_BIT(partition);
+         }
+         for (unsigned sample = 0; sample < stores_per_partition; ++sample) {
+            unsigned at = sample * loaded_partitions;
+            uint8_t seen_mask = 0;
+            for (unsigned i = 0; i < loaded_partitions; ++i) {
+               const uint8_t partition = load_order[at++];
+               if (seen_mask & BITFIELD_BIT(partition))
+                  return agx3_g17p_mrt_refused();
+               seen_mask |= BITFIELD_BIT(partition);
+            }
+            if (seen_mask != expected_mask)
                return agx3_g17p_mrt_refused();
+         }
+      } else {
+         for (unsigned sample = 0; sample < stores_per_partition; ++sample) {
+            unsigned at = sample * loaded_partitions;
+            for (unsigned index = 0; index < p.count; ++index) {
+               const unsigned partition = g18_ms ? index : p.count - 1 - index;
+               if (p.loads[partition] && load_order[at++] != partition)
+                  return agx3_g17p_mrt_refused();
+            }
          }
       }
    }
@@ -17732,8 +17756,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                 * retire any incoming dependency explicitly so multi-block MSAA
                 * local-read loads never race a live producer or WAW slot. */
                uint16_t tile_wait = wait;
-               if (g17p_mrt.local_read_combined && load &&
-                   g17p_mrt.multisample && tile_wait != 0) {
+               if ((g17p_mrt.local_read_combined ||
+                    agx3_g18_msaa4_tile_shader(ctx)) &&
+                   load && g17p_mrt.multisample && tile_wait != 0) {
                   if (!agx3_retire_slots_noop(emission, enc, tile_wait))
                      AGX3_REFUSE(I);
                   tile_wait = 0;

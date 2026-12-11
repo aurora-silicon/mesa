@@ -2960,6 +2960,55 @@ test_g18g_ms_mrt_mixed_and_octa(void)
       ralloc_free(b.shader);
    }
 
+   /* 4. Mixed-format 3-target MSAA2 blend/preserve epilog loading partitions
+    * in logical RT order (offsets 16, 0, 8) and storing descending compiles
+    * and packs cleanly on G18G. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options,
+         "g18g_ms2_mixed_mrt_reordered_loads");
+      nir_def *cov = nir_load_active_samples_agx(&b);
+      for (unsigned s = 0; s < 2; ++s) {
+         nir_def *smask = nir_iand_imm(&b, cov, 1u << s);
+         nir_def *d0 = nir_load_local_pixel_agx(
+            &b, 4, 32, smask, .base = 16,
+            .format = PIPE_FORMAT_R8_UNORM, .target = 0);
+         nir_def *d1 = nir_load_local_pixel_agx(
+            &b, 4, 16, smask, .base = 0,
+            .format = PIPE_FORMAT_R16_FLOAT, .target = 1);
+         nir_def *d2 = nir_load_local_pixel_agx(
+            &b, 4, 16, smask, .base = 8,
+            .format = PIPE_FORMAT_R16_UINT, .target = 2);
+         nir_store_local_pixel_agx(&b, d0, smask, nir_undef(&b, 2, 16),
+                                   .base = 16, .write_mask = 0xf,
+                                   .format = PIPE_FORMAT_R8_UNORM,
+                                   .target = 0);
+         nir_store_local_pixel_agx(&b, d2, smask, nir_undef(&b, 2, 16),
+                                   .base = 8, .write_mask = 0xf,
+                                   .format = PIPE_FORMAT_R16_UINT,
+                                   .target = 2);
+         nir_store_local_pixel_agx(&b, d1, smask, nir_undef(&b, 2, 16),
+                                   .base = 0, .write_mask = 0xf,
+                                   .format = PIPE_FORMAT_R16_FLOAT,
+                                   .target = 1);
+      }
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {
+         .dev = agx_gather_device_key(&dev),
+         .secondary = true,
+         .no_preamble = true,
+         .fs.nr_samples = 2,
+      };
+      BITSET_SET(key.g17p_tile_partitions, 0);
+      BITSET_SET(key.g17p_tile_partitions, 8);
+      BITSET_SET(key.g17p_tile_partitions, 16);
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+      CHECK(part.info.binary_size > 0);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
    return 0;
 }
 
