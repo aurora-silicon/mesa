@@ -14803,11 +14803,10 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       !agx3b && !m5 && mesa_shader_stage_is_compute(nir->info.stage) &&
       !nir->info.ray_queries;
    const bool compute_opts =
-      ((agx3b || m5) && !g18_scans &&
-       mesa_shader_stage_is_compute(nir->info.stage)) ||
+      ((agx3b || m5) && mesa_shader_stage_is_compute(nir->info.stage)) ||
       agx2_compute;
-   const bool agx3_compute_opts = (agx3b || m5) && !g18_scans &&
-                                  mesa_shader_stage_is_compute(nir->info.stage);
+   const bool agx3_compute_opts =
+      (agx3b || m5) && mesa_shader_stage_is_compute(nir->info.stage);
    const bool runtime_loop_opts = (agx3b || m5) || agx2_compute;
    const bool loop_nir_opts = (agx3b || m5) || agx2_compute;
    nir_opt_peephole_select_options peephole_select_options = {
