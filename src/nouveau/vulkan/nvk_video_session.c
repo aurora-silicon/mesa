@@ -275,8 +275,8 @@ nvk_GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice physicalDevice,
       pCapabilities->maxCodedExtent.width = 8192;
       pCapabilities->maxCodedExtent.height = 8192;
       pCapabilities->flags = VK_VIDEO_CAPABILITY_SEPARATE_REFERENCE_IMAGES_BIT_KHR;
-      pCapabilities->maxDpbSlots = 17;
-      pCapabilities->maxActiveReferencePictures = 16;
+      pCapabilities->maxDpbSlots = 16;
+      pCapabilities->maxActiveReferencePictures = 15;
       if (ext)
          ext->maxLevelIdc = STD_VIDEO_H265_LEVEL_IDC_6_1;
       strcpy(pCapabilities->stdHeaderVersion.extensionName,

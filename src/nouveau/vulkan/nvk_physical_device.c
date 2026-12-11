@@ -1925,6 +1925,7 @@ nvk_GetPhysicalDeviceQueueFamilyProperties2(
 
             case VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR: {
                VkQueueFamilyVideoPropertiesKHR *p = (void *)ext;
+               p->videoCodecOperations = 0;
                if (queue_family->queue_flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) {
                   if (VIDEO_CODEC_H264DEC)
                      p->videoCodecOperations |=

@@ -337,7 +337,7 @@ impl Default for Decoder {
         Self {
             slots: FxHashMap::default(),
             frame_num: 0,
-            free_pic_slots: 0x1ffff,
+            free_pic_slots: 0xffff,
         }
     }
 }
@@ -396,8 +396,8 @@ impl Decoder {
 
         self.slots.retain(|key, _| keep.contains(key));
 
-        // HEVC picture slots are 0..=16.
-        self.free_pic_slots = 0x1ffff;
+        // HEVC reference-capable DPB picture slots are 0..=15.
+        self.free_pic_slots = 0xffff;
         for frame_slot in self.slots.values() {
             if let Some(pic_idx) = frame_slot.pic_idx {
                 self.free_pic_slots &= !(1 << pic_idx);
@@ -946,15 +946,17 @@ impl VideoDecoder for Decoder {
             slot_to_pic.insert(vk_ref_slot.slotIndex, pic_u8);
             used_mask |= 1 << pic_idx;
 
-            let diff_poc = (std_pic_info.PicOrderCntVal
-                - vk_ref_info.PicOrderCntVal)
+            let diff_poc = (i64::from(std_pic_info.PicOrderCntVal)
+                - i64::from(vk_ref_info.PicOrderCntVal))
                 .clamp(-128, 127);
             let diff_poc_i16 = i16::try_from(diff_poc).unwrap();
-            if pic_usize < nvh265.RefDiffPicOrderCnts.len() {
-                nvh265.RefDiffPicOrderCnts[pic_usize] = diff_poc_i16;
-                if vk_ref_info.flags.used_for_long_term_reference() != 0 {
-                    nvh265.longtermflag |= 1u16 << (15 - pic_usize);
-                }
+            assert!(
+                pic_usize < nvh265.RefDiffPicOrderCnts.len(),
+                "HEVC reference picture slot {pic_usize} out of range 0..16"
+            );
+            nvh265.RefDiffPicOrderCnts[pic_usize] = diff_poc_i16;
+            if vk_ref_info.flags.used_for_long_term_reference() != 0 {
+                nvh265.longtermflag |= 1u16 << (15 - pic_usize);
             }
 
             let img =
@@ -980,11 +982,15 @@ impl VideoDecoder for Decoder {
                 slot_to_pic
                     .insert(setup_slot.slotIndex, u8::try_from(idx).unwrap());
                 idx
-            } else {
+            } else if self.free_pic_slots != 0 {
                 self.free_pic_slots.trailing_zeros()
+            } else {
+                16
             }
-        } else {
+        } else if self.free_pic_slots != 0 {
             self.free_pic_slots.trailing_zeros()
+        } else {
+            16
         };
         assert!(cur_pic_idx < 17, "Invalid HEVC current picture slot");
         let cur_usize = usize::try_from(cur_pic_idx).unwrap();
