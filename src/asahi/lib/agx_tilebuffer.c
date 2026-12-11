@@ -827,6 +827,8 @@ agx_g18g_native_mixed_format(enum pipe_format format)
    case PIPE_FORMAT_R16_SINT:
    case PIPE_FORMAT_R16G16_SINT:
    case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_R16_FLOAT:
+   case PIPE_FORMAT_R16G16_FLOAT:
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
    case PIPE_FORMAT_R10G10B10A2_UINT:
    case PIPE_FORMAT_B5G6R5_UNORM:
@@ -1035,30 +1037,45 @@ agx_g18g_native_mixed_epilog_mask(const struct agx_tilebuffer_layout *tib)
 unsigned
 agx_g18g_ms_mrt_mask(const struct agx_tilebuffer_layout *tib)
 {
-   /* Native G18 retains three RGBA32 attachments in a 96-KiB tile.
-    * Native513 also grounds scalar R32Sint/R32Uint MS partitions. Keep
-    * each layout homogeneous: every target occupies either sixteen or
-    * four consecutive bytes per sample, with eight-byte sample padding. */
+   /* Native G18 retains two or three homogeneous attachments in a resident MS
+    * tile: RGBA32 (16B/target, Native464), scalar R32Sint/R32Uint (4B/target,
+    * Native513), or RGBA8-family (4B/target). Keep each layout homogeneous in
+    * both byte width and tile format class, with eight-byte sample padding. */
    if (!tib || (tib->nr_samples != 2 && tib->nr_samples != 4) ||
        tib->tile_size != (tib->nr_samples == 2 ? 32 * 32 : 32 * 16) ||
        tib->layered || agx_tilebuffer_spills(tib))
       return 0;
 
-   unsigned mask = 0, count = 0, stride = 0;
+   unsigned mask = 0, count = 0, stride = 0, kind = 0;
    for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt) {
       const enum pipe_format format = tib->logical_format[rt];
       if (format == PIPE_FORMAT_NONE)
          continue;
-      const unsigned bytes =
-         (format == PIPE_FORMAT_R32_SINT || format == PIPE_FORMAT_R32_UINT)
-            ? 4
-            : (format == PIPE_FORMAT_R32G32B32A32_FLOAT ||
-               format == PIPE_FORMAT_R32G32B32A32_SINT ||
-               format == PIPE_FORMAT_R32G32B32A32_UINT) ? 16 : 0;
-      if (!bytes || (stride && stride != bytes) ||
+      unsigned bytes = 0, rt_kind = 0;
+      if (format == PIPE_FORMAT_R32_SINT || format == PIPE_FORMAT_R32_UINT) {
+         bytes = 4;
+         rt_kind = 1;
+      } else if (format == PIPE_FORMAT_R32G32B32A32_FLOAT ||
+                 format == PIPE_FORMAT_R32G32B32A32_SINT ||
+                 format == PIPE_FORMAT_R32G32B32A32_UINT) {
+         bytes = 16;
+         rt_kind = 2;
+      } else if (format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+                 format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+                 format == PIPE_FORMAT_R8G8B8X8_UNORM ||
+                 format == PIPE_FORMAT_B8G8R8X8_UNORM ||
+                 format == PIPE_FORMAT_R8G8B8A8_SRGB ||
+                 format == PIPE_FORMAT_B8G8R8A8_SRGB ||
+                 format == PIPE_FORMAT_R8G8B8X8_SRGB ||
+                 format == PIPE_FORMAT_B8G8R8X8_SRGB) {
+         bytes = 4;
+         rt_kind = 3;
+      }
+      if (!bytes || (stride && stride != bytes) || (kind && kind != rt_kind) ||
           tib->_offset_B[rt] != bytes * count)
          return 0;
       stride = bytes;
+      kind = rt_kind;
       mask |= BITFIELD_BIT(rt);
       count++;
    }

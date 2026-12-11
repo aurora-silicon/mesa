@@ -448,12 +448,13 @@ agx_compile_background_shader(const struct agx_device *dev,
    compiler_key.g18_native_mixed =
       dev->chip == AGX_CHIP_G18G &&
       agx_g18g_native_mixed_mask(&key->tib) != 0;
-   /* Native464's resident three-target MS background owns a combined
+   /* Native464's resident multi-target MS background owns a combined
     * class252 transaction. The packer validates every sample/partition and
     * emits its single acquire, without generic per-store class12 releases.
     * Preserve the established single-target MS dependency path above. */
-   if (dev->chip == AGX_CHIP_G18G && background_targets == 3 &&
-       util_bitcount(agx_g18g_ms_mrt_mask(&key->tib)) == 3)
+   if (dev->chip == AGX_CHIP_G18G && background_targets >= 2 &&
+       background_targets <= 3 &&
+       util_bitcount(agx_g18g_ms_mrt_mask(&key->tib)) == background_targets)
       compiler_key.fs.ignore_tib_dependencies = true;
    /* A reload binds texture/sampler pointers in u0..7. A mixed G18
     * background must place clear values after both pointers. */

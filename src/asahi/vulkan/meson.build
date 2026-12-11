@@ -105,6 +105,8 @@ hk_files = files(
   'hk_nir_ray_tracing.h',
   'hk_nir_widen_16bit_varyings.c',
   'hk_nir_widen_16bit_varyings.h',
+  'hk_nir_lower_softfloat64.c',
+  'hk_nir_lower_softfloat64.h',
   'hk_native_descriptor.h',
   'hk_native_vertex_template.h',
   'hk_native_descriptor_pack.h',
@@ -176,7 +178,7 @@ hk_entrypoints = custom_target(
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'hk',
-    '--beta', with_vulkan_beta.to_string(),
+    vulkan_gen_beta_arg,
   ],
   depend_files : vk_entrypoints_gen_depend_files,
 )
@@ -218,6 +220,12 @@ if with_tests
         inc_src, inc_asahi,
       ],
       dependencies : [idep_nir, idep_mesautil]),
+    suite : ['asahi'])
+
+  test('hk_vertex_scratch',
+    executable('hk_vertex_scratch_test',
+      files('tests/test-hk-vertex-scratch.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src]),
     suite : ['asahi'])
 
   test('hk_fragment_main_tests',
@@ -1085,11 +1093,27 @@ if host_machine.system() == 'windows'
   endif
 endif
 
+hk_float64_spv = custom_target(
+  'float64_spv.h',
+  input : [glsl2spirv, float64_glsl_file],
+  output : 'float64_spv.h',
+  command : [
+    prog_python, '@INPUT@', '@OUTPUT@',
+    prog_glslang,
+    '--vn', 'float64_spv_source',
+    '--glsl-version', '450',
+    '-Olib',
+    glslang_depfile,
+  ],
+  depfile : 'float64_spv.h.d',
+)
+
 libhk = static_library(
   'hk',
   [
     hk_entrypoints,
     hk_drirc,
+    hk_float64_spv,
     hk_files,
     hk_bvh_spv,
     sha1_h,
@@ -1170,6 +1194,21 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections]),
     suite : ['asahi'])
+  test('hk_line_stipple', executable('hk_line_stipple_test',
+    files('tests/test-hk-line-stipple.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib, libasahi_compiler],
+    link_args : [ld_args_gc_sections]),
+    suite : ['asahi'])
+  test('hk_line_stipple_twins', executable('hk_line_stipple_twins_test',
+    files('tests/test-hk-line-stipple-twins.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
   test('hk_descriptor_crawl', executable('hk_descriptor_crawl_test',
     files('tests/test-hk-descriptor-crawl.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1878,6 +1917,25 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  # Serves Wayland itself, so it needs the linux-dmabuf server code.
+  if with_platform_wayland
+    # The loader names the protocol 'linux-dmabuf-v1' once it uses the stable XML.
+    _hk_dmabuf_xml = wp_protos.get('linux-dmabuf-v1',
+                                   wp_protos.get('linux-dmabuf-unstable-v1', ''))
+    hk_wsi_wayland_formats = executable(
+      'hk-wsi-wayland-formats',
+      files('tests/hk_wsi_wayland_formats.c'),
+      mod_wl.scan_xml(_hk_dmabuf_xml,
+                      client : false, server : true,
+                      include_core_only : false),
+      include_directories : [inc_include],
+      dependencies : [cc.find_library('vulkan'), dep_wayland_client,
+                      dep_wayland_server, dep_thread],
+      c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    )
+  endif
+
   g17p_vulkan_indirect_multi = executable(
     'g17p-vulkan-indirect-multi',
     files('tests/g17p_vulkan_indirect_multi.c'),
@@ -2466,6 +2524,24 @@ if with_tests
       '-Wl,--wrap=drmSyncobjQuery2',
       '-Wl,--wrap=drmSyncobjWait']),
     timeout : 30, suite : ['asahi'])
+  test('hk_empty_wait_syncobj', executable('hk_empty_wait_syncobj_test',
+    files('tests/test-hk-empty-wait-syncobj.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_bo_unreference',
+      '-Wl,--wrap=drmSyncobjCreate',
+      '-Wl,--wrap=drmSyncobjDestroy',
+      '-Wl,--wrap=drmSyncobjTimelineSignal',
+      '-Wl,--wrap=drmSyncobjTimelineWait',
+      '-Wl,--wrap=drmSyncobjTransfer',
+      '-Wl,--wrap=drmSyncobjQuery',
+      '-Wl,--wrap=drmSyncobjQuery2',
+      '-Wl,--wrap=drmSyncobjWait']),
+    timeout : 30, suite : ['asahi'])
   test('hk_draw_ppp_dedup', executable('hk_draw_ppp_dedup_test',
     files('tests/test-hk-draw-ppp-dedup.c'),
     hk_entrypoints[0],
@@ -2578,4 +2654,16 @@ if with_tests
     link_with : [libasahi_compiler],
     link_args : [ld_args_gc_sections]),
     timeout : 30, suite : ['asahi'])
+
+  test('hk_softfloat64', executable('hk_softfloat64_test',
+    files('tests/test-hk-softfloat64.c', 'hk_nir_lower_softfloat64.c'),
+    hk_float64_spv,
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [idep_nir, idep_mesautil, idep_libagx, idep_libagx_shaders_h,
+      idep_vtn, idep_agx_pack, idep_vulkan_runtime_headers,
+      idep_vulkan_util_headers, idep_vulkan_wsi_headers, dep_m],
+    link_with : [libasahi_compiler, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 60, suite : ['asahi'])
 endif

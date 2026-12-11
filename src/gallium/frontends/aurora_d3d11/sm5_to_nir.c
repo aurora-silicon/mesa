@@ -2789,10 +2789,12 @@ sm5_translate_inst(struct sm5_ctx *c)
          return false;
       nir_def *a = sm5_load_src(c, &s0, true);
       nir_def *bv = sm5_load_src(c, &s1, true);
+      nir_def *sum = nir_iadd(b, a, bv);
       if (d0.type != SM5_OPERAND_NULL)
-         sm5_store_dst(c, &d0, nir_iadd(b, a, bv), false);
+         sm5_store_dst(c, &d0, sum, false);
       if (d1.type != SM5_OPERAND_NULL)
-         sm5_store_dst(c, &d1, nir_uadd_carry(b, a, bv), false);
+         sm5_store_dst(c, &d1, nir_b2iN(b, nir_ult(b, sum, a), a->bit_size),
+                       false);
       break;
    }
    case SM5_OP_USUBB: {
@@ -2804,7 +2806,8 @@ sm5_translate_inst(struct sm5_ctx *c)
       if (d0.type != SM5_OPERAND_NULL)
          sm5_store_dst(c, &d0, nir_isub(b, a, bv), false);
       if (d1.type != SM5_OPERAND_NULL)
-         sm5_store_dst(c, &d1, nir_usub_borrow(b, a, bv), false);
+         sm5_store_dst(c, &d1, nir_b2iN(b, nir_ult(b, a, bv), a->bit_size),
+                       false);
       break;
    }
    case SM5_OP_IMIN:

@@ -115,6 +115,7 @@ struct hk_g17p_bind_tail_dyn_state {
    uint8_t depth_compare_op;
    uint8_t domain_origin;
    uint8_t rasterization_samples;
+   bool line_stipple_enable;
    bool depth_clip_negative_one_to_one;
    bool rasterizer_discard_enable;
    bool depth_clamp_enable;
@@ -276,6 +277,16 @@ struct hk_root_descriptor_table {
           * bound vertex and fragment shaders, or zero if they have none. */
          uint64_t vs_constant_data_addr;
          uint64_t fs_constant_data_addr;
+
+         /* Stippled Bresenham line setup table and stipple state. Sits outside
+          * HK_ROOT_FRAGMENT_HIDDEN_SPANS so fragment-root caching observes it. */
+         uint64_t line_stipple_buf;
+         uint32_t line_stipple_params; /* [15:0]=pattern, [23:16]=factor-1 */
+         uint32_t line_stipple_recip;  /* factor==1 ? 0 : ceil(2^32 / factor) */
+         /* Viewport transform and flags for native mesh OutputLinesEXT stipple. */
+         float line_stipple_vp[4];     /* scale_x, scale_y, trans_x, trans_y */
+         uint32_t line_stipple_flags;  /* bit 0: depth_clip, 1: neg1_to_1, 2: even_width */
+         uint32_t _pad_line_stipple;
 
          /* Vertex attribute base addresses, indexed by compacted slot. */
          uint64_t attrib_base[AGX_MAX_VBUFS];
@@ -703,6 +714,16 @@ struct hk_descriptor_state {
    uint64_t push_written_dwords;
 };
 
+/* Snapshot a descriptor-table byte slice for G18G compute texture/sampler
+ * table materialization (agx3_g18_tables). Supports ordinary bound sets
+ * (excluding update-after-bind) and inline push descriptor sets; refuses
+ * descriptor-buffer sets whose memory may change after recording. */
+bool hk_g18g_descriptor_set_slice(enum agx_chip chip,
+                                  const struct hk_descriptor_state *descriptors,
+                                  unsigned set_idx, uint32_t offset_B,
+                                  uint32_t size_B, const uint8_t **out_ptr,
+                                  bool *out_native_sampler_indices);
+
 /* Reset a descriptor state whose unwritten regions are still zero:
  * - root.dynamic_buffers[dynamic_buffer_end..] (dynamic_buffer_end is monotonic)
  * - root.push[] when push_written_dwords == 0
@@ -996,6 +1017,7 @@ struct hk_bg_eot {
    uint64_t usc;
    uint32_t primary_storage_B;
    uint32_t staging_storage_B;
+   uint16_t nr_gprs;
    union {
       struct agx_counts_packed counts;
       uint64_t rsrc_spec;
@@ -2174,6 +2196,9 @@ struct hk_cs {
    /* Active-context selector consumed by AGX3 VertexProgramVariant. */
    bool agx3_active_context_selector_valid;
    uint32_t agx3_raw_active_context_selector;
+   /* Render-start AGX3 VDM barrier word in the mapped control stream BO when
+    * AGX_VDM_BARRIER_CORE_USC_INVAL was emitted on an eligible M5 chip. */
+   uint32_t *agx3_vdm_barrier_ptr;
    /* G18G: a terminated M5 dispatch owns this stream; no record may follow
     * it, and the submission carries the stream's compute resources. */
    bool g18_dispatch_sealed;
@@ -2524,6 +2549,7 @@ struct hk_cs {
    /* ---- Section 2: graphics-only state, zeroed only for VDM streams ---- */
    struct agx_tilebuffer_layout tib;
    struct drm_asahi_render_program tile_resources;
+   struct drm_asahi_g18_render_resources g18_render_resources;
 
    /* Per-render-stream memo of hoisted AGX3 vertex preamble outputs already
     * computed by a PREGFX dispatch for a given (vertex shader, root VA). */
@@ -2810,6 +2836,58 @@ hk_g18_merge_compute_resources(struct drm_asahi_g18_compute_resources *dst,
       dst->local_size[0] = src->local_size[0];
       dst->local_size[1] = src->local_size[1];
       dst->local_size[2] = src->local_size[2];
+   }
+}
+
+static inline void
+hk_g18_note_render_stage_resources(struct drm_asahi_g18_render_resources *dst,
+                                   bool fragment, uint32_t registers_16,
+                                   uint32_t scratch_bytes, uint32_t staging_16)
+{
+   dst->version = 1u;
+   if (fragment) {
+      dst->flags |= 2u;
+      dst->fragment_registers_16 = MAX2(dst->fragment_registers_16, registers_16);
+      dst->fragment_scratch_bytes =
+         MAX2(dst->fragment_scratch_bytes, scratch_bytes);
+      dst->fragment_staging_16 = MAX2(dst->fragment_staging_16, staging_16);
+   } else {
+      dst->flags |= 1u;
+      dst->vertex_registers_16 = MAX2(dst->vertex_registers_16, registers_16);
+      dst->vertex_scratch_bytes = MAX2(dst->vertex_scratch_bytes, scratch_bytes);
+      dst->vertex_staging_16 = MAX2(dst->vertex_staging_16, staging_16);
+   }
+}
+
+static inline void
+hk_g18_merge_render_resources(struct drm_asahi_g18_render_resources *dst,
+                              const struct drm_asahi_g18_render_resources *src)
+{
+   if (!src->version)
+      return;
+   if (!dst->version) {
+      *dst = *src;
+      return;
+   }
+
+   dst->version = MAX2(dst->version, src->version);
+   dst->flags |= src->flags;
+   dst->vertex_registers_16 =
+      MAX2(dst->vertex_registers_16, src->vertex_registers_16);
+   dst->vertex_scratch_bytes =
+      MAX2(dst->vertex_scratch_bytes, src->vertex_scratch_bytes);
+   dst->vertex_staging_16 = MAX2(dst->vertex_staging_16, src->vertex_staging_16);
+   dst->fragment_registers_16 =
+      MAX2(dst->fragment_registers_16, src->fragment_registers_16);
+   dst->fragment_scratch_bytes =
+      MAX2(dst->fragment_scratch_bytes, src->fragment_scratch_bytes);
+   dst->fragment_staging_16 =
+      MAX2(dst->fragment_staging_16, src->fragment_staging_16);
+   for (unsigned i = 0; i < 4u; ++i) {
+      dst->tile_registers_16[i] =
+         MAX2(dst->tile_registers_16[i], src->tile_registers_16[i]);
+      dst->tile_staging_16[i] =
+         MAX2(dst->tile_staging_16[i], src->tile_staging_16[i]);
    }
 }
 
@@ -4118,7 +4196,7 @@ hk_bound_sw_vs(struct hk_graphics_state *gfx)
    if (hw_vs == &vs->variants[HK_VS_VARIANT_HW])
       return hw_vs;
    else
-      return &vs->variants[HK_VS_VARIANT_SW];
+      return hk_api_shader_sw_vs(vs);
 }
 
 static inline struct hk_shader *
@@ -4132,7 +4210,7 @@ hk_bound_sw_vs_before_gs(struct hk_graphics_state *gfx)
    if (!api)
       return NULL;
 
-   return &api->variants[HK_VS_VARIANT_SW];
+   return hk_api_shader_sw_vs(api);
 }
 
 struct agx_ptr hk_pool_alloc_from_slow(struct hk_cmd_buffer *cmd,
@@ -5675,11 +5753,11 @@ hk_reserve_scratch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
         s->info.writes_external_memory))
       cs->fs_reads_images = true;
 
-   /* G17P and M5 publish a shader's spill frame as thread-private storage in their
-    * SPECTPR. There is no helper-program stack, and the kernel rejects a
-    * command that names one. */
+   /* G17P, M5, and G18G publish a shader's spill frame as thread-private
+    * storage in their SPECTPR. There is no helper-program stack, and the
+    * kernel rejects a command that names one. */
    if ((s->b.info.scratch_size == 0 && s->b.info.preamble_scratch_size == 0) ||
-       agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip))
+       agx_chip_agx3_path(hk_cmd_buffer_device(cmd)->dev.chip))
       return;
 
    hk_reserve_scratch_slow(cmd, cs, s);
