@@ -24490,7 +24490,6 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
                    stage == MESA_SHADER_TESS_CTRL ||
                    stage == MESA_SHADER_FRAGMENT)) ||
       (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       !key->dev.emit_agx3d &&
        (stage == MESA_SHADER_COMPUTE ||
         stage == MESA_SHADER_VERTEX ||
         stage == MESA_SHADER_TESS_CTRL ||
