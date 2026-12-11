@@ -1655,6 +1655,19 @@ wsi_DestroySwapchainKHR(VkDevice _device,
    else
      alloc = &device->alloc;
 
+   /* Idle on the presenting queue does not cover a separate blit queue.
+    * Wait only for work using this swapchain before the backend frees it.
+    */
+   if (swapchain->blit.queue != NULL) {
+      for (uint32_t i = 0; i < swapchain->image_count; i++) {
+         struct wsi_image *image = swapchain->get_wsi_image(swapchain, i);
+         if (image->blit_fence_submitted &&
+             swapchain->wsi->WaitForFences(_device, 1, &swapchain->fences[i],
+                                          true, UINT64_MAX) == VK_ERROR_DEVICE_LOST)
+            break;
+      }
+   }
+
    swapchain->destroy(swapchain, alloc);
 }
 
@@ -2675,6 +2688,10 @@ wsi_common_queue_present(const struct wsi_device *wsi,
          if (results[i] != VK_SUCCESS)
             continue;
 
+         struct wsi_image *image =
+            swapchain->get_wsi_image(swapchain, image_index);
+         image->blit_fence_submitted = false;
+
          results[i] = wsi->ResetFences(vk_device_to_handle(dev),
                                        1, &swapchain->fences[image_index]);
          if (results[i] != VK_SUCCESS)
@@ -3084,8 +3101,13 @@ wsi_common_queue_present(const struct wsi_device *wsi,
          image_signal_infos[i].fence_count,
          image_signal_infos[i].fences, &main_submit_succeeded,
          &submitted_fence_count);
-      if (submitted_fence_count > 0)
+      /* The throttle fence is first and covers the blit even if submitting
+       * a later present fence fails.
+       */
+      if (submitted_fence_count > 0) {
          throttle_fence_submitted[i] = true;
+         image->blit_fence_submitted = true;
+      }
    }
 
    /* Finally, we can present */
@@ -3214,6 +3236,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
                            swapchain->fences[image_index],
                            &swapchain->alloc);
          swapchain->fences[image_index] = VK_NULL_HANDLE;
+         image->blit_fence_submitted = false;
       }
 
       if (cleanup_result != VK_SUCCESS)

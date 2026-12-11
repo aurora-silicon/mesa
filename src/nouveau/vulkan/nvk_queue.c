@@ -766,6 +766,9 @@ nvk_queue_create_impl(struct nvk_device *dev,
 
    queue->vk.driver_submit = nvk_queue_submit;
 
+   if (!listed)
+      vk_queue_register_internal(&queue->vk);
+
    if (queue_out != NULL)
       *queue_out = queue;
 

@@ -680,17 +680,18 @@ vk_common_GetDeviceQueue2(VkDevice _device,
     *    VkDeviceQueueCreateInfo instance. If no matching flags were specified
     *    at device creation time then pQueue will return VK_NULL_HANDLE."
     */
-   struct vk_queue *queue = NULL;
+   *pQueue = VK_NULL_HANDLE;
+   vk_device_begin_queue_walk(device);
    vk_foreach_queue(iter, device) {
-      if (iter->queue_family_index == pQueueInfo->queueFamilyIndex &&
+      if (!iter->internal &&
+          iter->queue_family_index == pQueueInfo->queueFamilyIndex &&
           iter->index_in_family == pQueueInfo->queueIndex &&
           iter->flags == pQueueInfo->flags) {
-         queue = iter;
+         *pQueue = vk_queue_to_handle(iter);
          break;
       }
    }
-
-   *pQueue = queue ? vk_queue_to_handle(queue) : VK_NULL_HANDLE;
+   vk_device_end_queue_walk(device);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -829,13 +830,16 @@ vk_common_DeviceWaitIdle(VkDevice _device)
    VK_FROM_HANDLE(vk_device, device, _device);
    const struct vk_device_dispatch_table *disp = &device->dispatch_table;
 
+   VkResult result = VK_SUCCESS;
+   vk_device_begin_queue_walk(device);
    vk_foreach_queue(queue, device) {
-      VkResult result = disp->QueueWaitIdle(vk_queue_to_handle(queue));
+      result = disp->QueueWaitIdle(vk_queue_to_handle(queue));
       if (result != VK_SUCCESS)
-         return result;
+         break;
    }
+   vk_device_end_queue_walk(device);
 
-   return VK_SUCCESS;
+   return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
