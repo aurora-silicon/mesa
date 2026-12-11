@@ -165,6 +165,11 @@ struct util_sync_provider *util_sync_provider_d3dkmt(struct agx_device *dev);
  * without forcing a Wave C deferred-submit flush on every submission. */
 #define AGX_D3DKMT_SYNCOBJ_QUERY_NO_FLUSH (1u << 31)
 
+/* Windows-only wait flag for internal non-blocking retirement polls
+ * (agx_cleanup_batches, agx_poll_batch): probe already-retired monitored fences
+ * without flushing pending Wave C deferred submits. */
+#define AGX_D3DKMT_SYNCOBJ_WAIT_NO_FLUSH (1u << 31)
+
 /* Query the per-context monitored fence for the most recent submit on
  * `queue_id`. Returns true if GPU work is still in flight (CPU VA < value)
  * so callers (e.g. DXGI Present on a separate context) can queue an async

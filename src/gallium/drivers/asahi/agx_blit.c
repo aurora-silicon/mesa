@@ -1082,7 +1082,9 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
    }
 
    /* Handle self-blits */
-   agx_flush_writer(ctx, agx_resource(info->dst.resource), "Blit");
+   if (agx_resource(info->src.resource)->bo ==
+       agx_resource(info->dst.resource)->bo)
+      agx_flush_writer(ctx, agx_resource(info->dst.resource), "Blit");
 
    agx_blitter_save(
       ctx, ctx->blitter,

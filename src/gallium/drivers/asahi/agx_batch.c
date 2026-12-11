@@ -18,6 +18,7 @@
 #include <windows.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include "asahi/lib/agx_device_d3dkmt.h"
 #include "asahi/lib/agx_primary_write.h"
 #include "drm-uapi/drm.h"
 #endif
@@ -907,7 +908,12 @@ agx_cleanup_batches(struct agx_context *ctx)
    if (!count)
       return -1;
 
-   int ret = agx_syncobj_wait_retry(screen, syncobjs, count, 0, 0, &first);
+   unsigned wait_flags = 0;
+#ifdef _WIN32
+   if (screen->dev.is_d3dkmt)
+      wait_flags |= AGX_D3DKMT_SYNCOBJ_WAIT_NO_FLUSH;
+#endif
+   int ret = agx_syncobj_wait_retry(screen, syncobjs, count, 0, wait_flags, &first);
    if (ret || first >= count)
       return -1;
    uint64_t seq = batches[first]->submit_seq;
@@ -986,6 +992,20 @@ agx_get_batch_for_framebuffer(struct agx_context *ctx,
          return batch;
       }
    }
+#ifdef _WIN32
+   {
+      struct agx_device *dev = agx_device(ctx->base.screen);
+      if (dev->is_d3dkmt && ctx->queue_id != UINT32_MAX) {
+         agx_d3dkmt_flush_queue(dev, ctx->queue_id);
+         freed = agx_cleanup_batches(ctx);
+         if (freed >= 0) {
+            struct agx_batch *batch = &ctx->batches.slots[freed];
+            agx_batch_init(ctx, state, batch);
+            return batch;
+         }
+      }
+   }
+#endif
 
    /* Else, evict something */
    struct agx_batch *batch = NULL;
@@ -4449,7 +4469,12 @@ agx_poll_batch(struct agx_context *ctx, struct agx_batch *batch)
       return true;
 
    struct agx_screen *screen = agx_screen(ctx->base.screen);
-   int ret = agx_syncobj_wait_retry(screen, &batch->syncobj, 1, 0, 0, NULL);
+   unsigned wait_flags = 0;
+#ifdef _WIN32
+   if (screen->dev.is_d3dkmt)
+      wait_flags |= AGX_D3DKMT_SYNCOBJ_WAIT_NO_FLUSH;
+#endif
+   int ret = agx_syncobj_wait_retry(screen, &batch->syncobj, 1, 0, wait_flags, NULL);
    if (ret)
       return false;
 

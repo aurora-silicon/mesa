@@ -530,10 +530,25 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
       simple_mtx_unlock(&ws->lock);
    }
 
+   /* Internal non-blocking retirement/poll probes (agx_cleanup_batches,
+    * agx_poll_batch) must never break Wave C coalescing on unsatisfied
+    * handles; return ETIME directly after the CPU-VA probe above. */
+   if (ms == 0 && (flags & AGX_D3DKMT_SYNCOBJ_WAIT_NO_FLUSH)) {
+      errno = ETIME;
+      ret = -1;
+      goto out;
+   }
+
    /* Ensure any deferred multi-command batch that will signal one of these
     * handles has been submitted to KMD even on non-blocking (ms == 0) polls
-    * such as vkGetFenceStatus(). */
-   d3dkmt_flush_deferred_for_handles(ws, handles, num_handles);
+    * such as vkGetFenceStatus(). For non-blocking binary fence polls, only
+    * flush if one of the polled handles actually has an unsubmitted deferred
+    * signal so polling an older frame's fence does not break coalescing on
+    * newer deferred work. */
+   if (ms == 0 && points == NULL)
+      d3dkmt_flush_deferred_if_referenced(ws, handles, num_handles, false);
+   else
+      d3dkmt_flush_deferred_for_handles(ws, handles, num_handles);
    state = agx_d3dkmt_cpu_wait_probe(current, values, num_handles, wait_any,
                                      first_signaled);
    if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {

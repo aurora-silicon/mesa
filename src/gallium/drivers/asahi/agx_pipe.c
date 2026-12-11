@@ -1288,8 +1288,15 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
       struct agx_batch *writer = agx_writer_get(ctx, rsrc->bo->handle);
       if (writer && (agx_batch_is_active(writer) ||
                      agx_batch_is_queued(writer) ||
-                     agx_batch_is_submitted(writer)))
+                     agx_batch_is_submitted(writer))) {
+#ifdef _WIN32
+         struct agx_device *dev = agx_device(ctx->base.screen);
+         if (dev->is_d3dkmt && ctx->queue_id != UINT32_MAX &&
+             agx_batch_is_submitted(writer))
+            agx_d3dkmt_flush_queue(dev, ctx->queue_id);
+#endif
          return false;
+      }
       if (!(usage & PIPE_MAP_WRITE))
          return true;
       if (!agx_any_batch_uses_resource(ctx, rsrc)) {
@@ -1302,6 +1309,13 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
           !(usage & TC_TRANSFER_MAP_NO_INVALIDATE) &&
           agx_shadow(ctx, rsrc, true))
          return true;
+#ifdef _WIN32
+      {
+         struct agx_device *dev = agx_device(ctx->base.screen);
+         if (dev->is_d3dkmt && ctx->queue_id != UINT32_MAX)
+            agx_d3dkmt_flush_queue(dev, ctx->queue_id);
+      }
+#endif
       return false;
    }
 

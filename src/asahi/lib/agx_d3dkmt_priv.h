@@ -27,7 +27,8 @@
 #define AGX_D3DKMT_DEFER_MAX_CMDS 64u
 #define AGX_D3DKMT_DEFER_KICK_CMDS 16u
 #define AGX_D3DKMT_DEFER_MAX_BYTES (65536u - 64u)
-#define AGX_D3DKMT_DEFER_MAX_OUT_SYNCS 48u
+/* Cap at 31 so +1 for ctx->fence stays <= D3DDDI_MAX_OBJECT_SIGNALED (32). */
+#define AGX_D3DKMT_DEFER_MAX_OUT_SYNCS 31u
 #define AGX_D3DKMT_DEFER_MAX_WAITS 8u
 
 struct agx_d3dkmt_deferred_sig {

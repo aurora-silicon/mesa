@@ -2103,15 +2103,21 @@ d3dkmt_cpu_reads_can_merge(const struct agx_primary_write_range *dst,
          continue;
       const uint64_t s = src[i].address;
       const uint64_t e = s + src[i].size;
+      bool covered = false;
       bool overlaps = false;
       for (uint32_t j = 0; j < dst_count; ++j) {
          const uint64_t ds = dst[j].address;
          const uint64_t de = ds + dst[j].size;
-         if (s <= de && e >= ds) {
-            overlaps = true;
+         if (s >= ds && e <= de) {
+            covered = true;
             break;
          }
+         if (s <= de && e >= ds) {
+            overlaps = true;
+         }
       }
+      if (covered)
+         continue;
       if (!overlaps) {
          extra++;
          total_pages += ((e - 1u) >> 14) - (s >> 14) + 1u;
