@@ -8,7 +8,7 @@
  * translation of DRM_ASAHI_SET_COMPUTE_RESOURCES and
  * DRM_ASAHI_SET_RENDER_RESOURCES into DRM_AURORA_SUB_RESOURCES, of
  * DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS into DRM_AURORA_SUB_ATTACHMENTS, and of the
- * render and compute flags, and the refusal of helper programs.
+ * render and compute flags, helper program refusal and GPU cache attributes.
  */
 
 #include <assert.h>
@@ -17,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "agx_device_aurora.h"
 #include "drm-uapi/asahi_drm.h"
@@ -48,6 +50,11 @@ struct mock_kick_ctx {
 
    /* DRM_IOCTL_AURORA_GET_INFO reply. */
    struct drm_aurora_device_info info;
+
+   /* The ops of the last DRM_IOCTL_AURORA_VM_BIND. */
+   unsigned bind_calls;
+   unsigned bind_count;
+   struct drm_aurora_vm_bind_op bind_ops[4];
 };
 
 static void
@@ -90,6 +97,17 @@ mock_ioctl(int fd, unsigned long req, void *arg, void *user)
 
    if (req == DRM_IOCTL_AURORA_GET_INFO) {
       memcpy(arg, &m->info, sizeof(m->info));
+      return 0;
+   }
+
+   if (req == DRM_IOCTL_AURORA_VM_BIND) {
+      const struct drm_aurora_vm_bind *b = arg;
+      assert(b->op_stride == sizeof(struct drm_aurora_vm_bind_op));
+      assert(b->num_ops <= ARRAY_SIZE(m->bind_ops));
+      m->bind_calls++;
+      m->bind_count = b->num_ops;
+      memcpy(m->bind_ops, (const void *)(uintptr_t)b->ops_ptr,
+             b->num_ops * sizeof(m->bind_ops[0]));
       return 0;
    }
 
@@ -1292,6 +1310,67 @@ test_render_attachments(void)
    teardown_device_and_queue(&dev);
 }
 
+/* 22. User mappings default to uncached. AURORA_GPU_UNCACHED takes
+ * precedence over AURORA_GPU_CACHED and unmaps carry no protection. */
+static void
+check_bind_cached(const char *cached_env, const char *uncached_env,
+                  bool expect_cached)
+{
+   pid_t pid = fork();
+   assert(pid >= 0);
+   if (pid == 0) {
+      if (cached_env)
+         setenv("AURORA_GPU_CACHED", cached_env, 1);
+      else
+         unsetenv("AURORA_GPU_CACHED");
+      if (uncached_env)
+         setenv("AURORA_GPU_UNCACHED", uncached_env, 1);
+      else
+         unsetenv("AURORA_GPU_UNCACHED");
+
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      dev.vm_id = 3;
+
+      struct drm_asahi_gem_bind_op ops[] = {
+         {.flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
+          .handle = 5, .addr = 0x100000, .range = 0x4000},
+         {.flags = DRM_ASAHI_BIND_READ, .handle = 6, .addr = 0x200000,
+          .range = 0x4000},
+         {.flags = DRM_ASAHI_BIND_UNBIND, .addr = 0x300000, .range = 0x4000},
+      };
+      assert(agx_aurora_v2_ops.bo_bind(&dev, ops, ARRAY_SIZE(ops)) == 0);
+      assert(m.bind_calls == 1 && m.bind_count == 3);
+      const uint32_t cached = expect_cached ? DRM_AURORA_VM_PROT_CACHED : 0;
+      assert(m.bind_ops[0].op == DRM_AURORA_VM_BIND_OP_MAP);
+      assert(m.bind_ops[0].prot ==
+             (DRM_AURORA_VM_PROT_READ | DRM_AURORA_VM_PROT_WRITE | cached));
+      assert(m.bind_ops[1].prot == (DRM_AURORA_VM_PROT_READ | cached));
+      assert(m.bind_ops[2].op == DRM_AURORA_VM_BIND_OP_UNMAP);
+      assert(m.bind_ops[2].prot == 0);
+      teardown_device_and_queue(&dev);
+      _exit(0);
+   }
+
+   int status;
+   assert(waitpid(pid, &status, 0) == pid);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void
+test_bind_cached_default(void)
+{
+   check_bind_cached(NULL, NULL, false);
+   check_bind_cached("0", NULL, false);
+   check_bind_cached("1", NULL, true);
+   check_bind_cached("1", "1", false);
+   check_bind_cached(NULL, "1", false);
+   check_bind_cached(NULL, "0", false);
+}
+
 int
 main(void)
 {
@@ -1316,6 +1395,7 @@ main(void)
    test_vm_error_word();
    test_render_resources_v2();
    test_render_attachments();
+   test_bind_cached_default();
    printf("ok\n");
    return 0;
 }
