@@ -57,6 +57,7 @@ bool agx_nir_lower_algebraic_late(struct nir_shader *shader);
 bool agx_nir_avoid_square_overflow(struct nir_shader *shader);
 bool agx_nir_lower_f2bf_rtne(struct nir_shader *shader);
 bool agx_nir_lower_bf2f(struct nir_shader *shader);
+bool agx_nir_lower_bf_alu(struct nir_shader *shader);
 bool agx_nir_lower_float8(struct nir_shader *shader);
 bool agx_nir_lower_g17p_tile_samples(struct nir_shader *s, unsigned nr_samples);
 bool agx_nir_lower_g18_tile_samples(struct nir_shader *s, unsigned nr_samples);
@@ -152,10 +153,17 @@ bool agx_nir_opt_const_loop_unroll(struct nir_shader *shader,
 bool agx_nir_lower_fminmax(struct nir_shader *s, bool ftz_only);
 bool agx_nir_lower_fminmax_signed_zero(struct nir_shader *s, bool ftz_only);
 bool agx_nir_lower_g18_ftz(struct nir_shader *s);
+bool agx_nir_lower_fp16_rtz(struct nir_shader *s);
+bool agx_nir_lower_fp16_ftz_early(struct nir_shader *s);
+bool agx_nir_lower_fp16_ftz(struct nir_shader *s);
+bool agx_nir_lower_fp32_rtz(struct nir_shader *s);
 bool agx_nir_drop_operand_flushes(struct nir_shader *s);
 bool agx_nir_lower_word_bounds(struct nir_shader *s);
 bool agx_nir_share_bounds(struct nir_shader *s, bool size_below_u32_max);
 bool agx_nir_lower_atomics(struct nir_shader *s, bool native_fadd);
+bool agx_nir_lower_shared_atomic64(struct nir_shader *s);
+bool agx_nir_lower_shared_atomic64_ex(struct nir_shader *s,
+                                      uint32_t overflow_root_offset);
 bool agx_nir_opt_canonical_minmax(struct nir_shader *s);
 bool agx_nir_opt_fminmax_neg(struct nir_shader *s);
 bool agx_nir_opt_fmulz_abs_min(struct nir_shader *s);
@@ -175,6 +183,7 @@ bool agx_nir_lower_g17p_texture_early(struct nir_shader *s,
 bool agx_nir_lower_agx3d_texture_early(struct nir_shader *s,
                                       bool support_lod_bias,
                                       bool sampler_has_lod_bias);
+bool agx_nir_lower_agx3d_min_lod(struct nir_shader *s);
 bool agx_nir_lower_texture(struct nir_shader *s);
 /* G18G (M6) shares the G17G family's Gen10 descriptors, but keeps the texture
  * lowering forms the J873 GL 4.6 campaign qualified. A G18G caller ORs this
@@ -435,8 +444,9 @@ struct nir_def *agx_nir_fma_rte_fixup(struct nir_builder *b, struct nir_def *a,
                                     struct nir_def *c, struct nir_def *z,
                                     struct nir_def *native);
 bool agx_nir_lower_cmat(struct nir_shader *s, bool native_f16_accum8,
-                        bool widen_bf16_inputs);
-bool agx_nir_lower_cmat_sw(struct nir_shader *s);
+                        bool widen_bf16_inputs, bool gemm16,
+                        bool robust_ssbo);
+bool agx_nir_lower_cmat_sw(struct nir_shader *s, bool robust_ssbo);
 bool agx_nir_lower_cmat_calls(struct nir_shader *s);
 bool agx_nir_cmat_supported(struct nir_shader *s);
 bool agx_nir_lower_cmat_workgroup(struct nir_shader *s, unsigned *sg_m_out,

@@ -402,7 +402,7 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
    if (ycbcr_info) {
       format = ycbcr_info->planes[plane].format;
       width /= ycbcr_info->planes[plane].denominator_scales[0];
-      height /= ycbcr_info->planes[plane].denominator_scales[0];
+      height /= ycbcr_info->planes[plane].denominator_scales[1];
    } else if (hk_split_depth_stencil(format)) {
       format = hk_depth_stencil_plane_format(format, plane);
    }
@@ -449,6 +449,16 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
                 VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                 VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) {
       perf_debug_dev(dev, "No compression: sparse");
+      return false;
+   }
+
+   /* A single-plane image aliasing a plane of a multi-planar image uses
+    * VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_DISJOINT_BIT (and the
+    * multi-planar image uses DISJOINT_BIT as well). AGX3 policies already
+    * exclude DISJOINT_BIT; keep AGX2 consistent so aliased R8 planes agree
+    * on an uncompressed layout with the multi-planar YCbCr image. */
+   if (flags & VK_IMAGE_CREATE_DISJOINT_BIT) {
+      perf_debug_dev(dev, "No compression: disjoint");
       return false;
    }
 
@@ -1021,16 +1031,21 @@ hk_GetPhysicalDeviceImageFormatProperties2(
         pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-   /* From the Vulkan 1.3.279 spec:
+   /* From the Vulkan 1.4 / VK_KHR_maintenance9 spec:
     *
     *    VUID-VkImageCreateInfo-flags-09403
     *
-    *    "If flags contains VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, flags
-    *    must not include VK_IMAGE_CREATE_SPARSE_ALIASED_BIT,
-    *    VK_IMAGE_CREATE_SPARSE_BINDING_BIT, or
-    *    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT"
+    *    "If the image2DViewOf3DSparse property is VK_FALSE, and flags contains
+    *    VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT or
+    *    VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, flags must not include
+    *    VK_IMAGE_CREATE_SPARSE_ALIASED_BIT, VK_IMAGE_CREATE_SPARSE_BINDING_BIT,
+    *    or VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT"
     */
-   if ((pImageFormatInfo->flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) &&
+   if ((!pdev->vk.properties.image2DViewOf3DSparse ||
+        pImageFormatInfo->type != VK_IMAGE_TYPE_3D) &&
+       (pImageFormatInfo->flags &
+        (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+         VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT)) &&
        (pImageFormatInfo->flags & (VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
                                    VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                                    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)))

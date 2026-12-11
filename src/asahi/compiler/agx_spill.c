@@ -1574,8 +1574,9 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
 
       if ((new_weight + comps) <= m) {
          new_weight += comps;
-      } else if (keep_in_registers(ctx, v) &&
-                 candidates[i].dist < DIST_INFINITY) {
+      } else if (candidates[i].dist == 0 ||
+                 (keep_in_registers(ctx, v) &&
+                  candidates[i].dist < DIST_INFINITY)) {
          new_weight += comps;
       } else {
          /* Insert a spill if we haven't spilled before and there is
@@ -2350,7 +2351,7 @@ min_algorithm(struct spill_ctx *ctx)
          dest_size -= MIN2(dest_size, node_size(ctx, I->src[0].value));
 
       /* Limit W to make space for the destinations. */
-      limit(ctx, I, ctx->k - dest_size);
+      limit(ctx, I, ctx->k > dest_size ? ctx->k - dest_size : 0);
 
       /* W now holds what is in registers at I. Repeated reloads that read
        * another repeated reload of I are emitted in topological order so each
@@ -4079,18 +4080,229 @@ hoist_anticipated_spills(agx_context *ctx, void *memctx,
    ralloc_free(tmpctx);
 }
 
+/* Braun and Hack store a value where it is evicted and on each edge whose
+ * successor expects it in memory, so one value can be stored on several
+ * partial paths that hoist_anticipated_spills() does not cover. A spilled SSA
+ * value never changes, so one store right after its definition serves every
+ * reload. Use it for values still stored at least twice, unless the definition
+ * is asynchronous (a load or sample, whose latency the eviction-point stores
+ * could overlap) or in a loop that does not hold every store (where the single
+ * store would run on each iteration instead).
+ */
+static void
+store_multiply_spilled_at_definition(agx_context *ctx, unsigned n)
+{
+   if (!n)
+      return;
+
+   void *memctx = ralloc_context(NULL);
+   unsigned *stores = rzalloc_array(memctx, unsigned, n);
+   agx_instr **defs = rzalloc_array(memctx, agx_instr *, n);
+   agx_instr **kept = rzalloc_array(memctx, agx_instr *, n);
+   agx_block **def_blocks = rzalloc_array(memctx, agx_block *, n);
+   BITSET_WORD *move = rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (is_direct_spill_mov(I, n)) {
+            stores[I->src[0].value]++;
+         } else if (I->op != AGX_OPCODE_MOV || !I->src[0].memory) {
+            agx_foreach_ssa_dest(I, d) {
+               unsigned v = I->dest[d].value;
+               if (v < n && !I->dest[d].memory && !defs[v]) {
+                  defs[v] = I;
+                  def_blocks[v] = block;
+               }
+            }
+         }
+      }
+   }
+
+   /* Not after an asynchronous definition (a load or a sample, including a
+    * scalar channel split from a vector load/sample): the store would wait for
+    * the result right there, where the spill points it replaces could overlap
+    * that latency with other work. */
+   bool any_move = false;
+   for (unsigned v = 0; v < n; ++v) {
+      if (stores[v] < 2 || !defs[v])
+         continue;
+
+      const agx_instr *origin = defs[v];
+      while (origin && origin->op == AGX_OPCODE_SPLIT &&
+             origin->src[0].type == AGX_INDEX_NORMAL &&
+             !origin->src[0].memory && origin->src[0].value < n) {
+         origin = defs[origin->src[0].value];
+      }
+
+      if (!origin || !agx3_is_async(origin)) {
+         BITSET_SET(move, v);
+         any_move = true;
+      }
+   }
+
+   if (!any_move) {
+      ralloc_free(memctx);
+      return;
+   }
+
+   struct loop {
+      unsigned start, end;
+   };
+   struct util_dynarray loops;
+   util_dynarray_init(&loops, memctx);
+   agx_foreach_block(ctx, block) {
+      if (!block->loop_header)
+         continue;
+      unsigned last = block->index;
+      bool has_backedge = false;
+      agx_foreach_predecessor(block, P) {
+         if ((*P)->index >= block->index) {
+            last = MAX2(last, (*P)->index);
+            has_backedge = true;
+         }
+      }
+      if (has_backedge) {
+         struct loop l = {block->index, last};
+         util_dynarray_append(&loops, l);
+      }
+   }
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (!is_direct_spill_mov(I, n) || !BITSET_TEST(move, I->src[0].value))
+            continue;
+
+         unsigned d = def_blocks[I->src[0].value]->index;
+         util_dynarray_foreach(&loops, struct loop, l) {
+            if (l->start <= d && d <= l->end &&
+                !(l->start <= block->index && block->index <= l->end))
+               BITSET_CLEAR(move, I->src[0].value);
+         }
+      }
+   }
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block_safe(block, I) {
+         if (!is_direct_spill_mov(I, n) || !BITSET_TEST(move, I->src[0].value))
+            continue;
+
+         agx_remove_instruction(I);
+         if (!kept[I->src[0].value])
+            kept[I->src[0].value] = I;
+      }
+   }
+
+   unsigned v;
+   BITSET_FOREACH_SET(v, move, n) {
+      agx_instr *def = defs[v];
+      agx_cursor cursor = agx_after_instr(def);
+
+      /* Preloads stay together at the start of the program */
+      if (def->op == AGX_OPCODE_PRELOAD)
+         cursor = agx_before_function(ctx);
+
+      /* After the phis and the else that opens the block */
+      if (def->op == AGX_OPCODE_PHI) {
+         cursor = agx_after_block(def_blocks[v]);
+         agx_foreach_instr_in_block(def_blocks[v], I) {
+            if (I->op != AGX_OPCODE_PHI && I->op != AGX_OPCODE_ELSE_ICMP &&
+                I->op != AGX_OPCODE_ELSE_FCMP) {
+               cursor = agx_before_instr(I);
+               break;
+            }
+         }
+      }
+
+      agx_builder_insert(&cursor, kept[v]);
+   }
+
+   ralloc_free(memctx);
+}
+
+static unsigned
+instr_min_spill_k(const agx_context *ctx, const agx_instr *I,
+                  const uint8_t *widths)
+{
+   if (I->op == AGX_OPCODE_PHI)
+      return 0;
+
+   unsigned src_size = 0;
+   agx_foreach_ssa_src(I, s) {
+      if (I->src[s].memory)
+         continue;
+      unsigned v = I->src[s].value;
+      bool dup = false;
+      for (unsigned prev = 0; prev < s; ++prev) {
+         if (I->src[prev].type == AGX_INDEX_NORMAL && !I->src[prev].memory &&
+             I->src[prev].value == v) {
+            dup = true;
+            break;
+         }
+      }
+      if (!dup)
+         src_size += widths[v];
+   }
+
+   unsigned dest_size = 0;
+   agx_foreach_ssa_dest(I, d) {
+      if (!I->dest[d].memory)
+         dest_size += widths[I->dest[d].value];
+   }
+   if (ctx->key && agx_trial_coalesces_split(ctx, I) &&
+       I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory)
+      dest_size -= MIN2(dest_size, widths[I->src[0].value]);
+
+   return src_size + dest_size;
+}
+
+unsigned
+agx_spill_min_registers(const agx_context *ctx)
+{
+   uint8_t stack_widths[1024];
+   uint8_t *widths =
+      ctx->alloc <= 1024 ? stack_widths : calloc(ctx->alloc, sizeof(uint8_t));
+   if (ctx->alloc <= 1024)
+      memset(widths, 0, ctx->alloc * sizeof(uint8_t));
+
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_dest(I, d) {
+         unsigned v = I->dest[d].value;
+         assert(v < ctx->alloc);
+         widths[v] = util_next_power_of_two(agx_index_size_16(I->dest[d]));
+      }
+   }
+
+   unsigned max_k = 0;
+   agx_foreach_instr_global(ctx, I) {
+      max_k = MAX2(max_k, instr_min_spill_k(ctx, I, widths));
+   }
+
+   if (widths != stack_widths)
+      free(widths);
+
+   return max_k + MAX2(agx_reserved_registers(ctx), 8);
+}
+
 void
 agx_spill(agx_context *ctx, unsigned k, bool remat_only)
 {
+   /* Spilling needs extra registers for memory-memory swaps, plus enough
+    * register budget to hold every instruction's simultaneous late-kill
+    * sources and destinations without evicting an operand of the current
+    * instruction. Rematerializing inserts no swaps, but must still leave room
+    * for the registers RA reserves at the bottom of the file, which is four
+    * for an AGX3 divergent shuffle.
+    */
+   const unsigned reserved = remat_only ? MAX2(agx_reserved_registers(ctx), 2)
+                                        : MAX2(agx_reserved_registers(ctx), 8);
+   if (!remat_only && k < agx_spill_min_registers(ctx)) {
+      ctx->ra_failed = true;
+      return;
+   }
+   k = k > reserved ? k - reserved : 0;
+
    ctx->uniforms_written = agx_has_uniform_store(ctx);
    void *memctx = ralloc_context(NULL);
-
-   /* Spilling needs extra registers for memory-memory swaps. Rematerializing
-    * inserts none, but must still leave room for the registers RA reserves at
-    * the bottom of the file, which is four for an AGX3 divergent shuffle.
-    */
-   k -= remat_only ? MAX2(agx_reserved_registers(ctx), 2)
-                   : MAX2(agx_reserved_registers(ctx), 8);
 
    uint8_t *channels = rzalloc_array(memctx, uint8_t, ctx->alloc);
    dist_t *next_uses = rzalloc_array(memctx, dist_t, ctx->alloc);
@@ -4408,9 +4620,11 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       }
    }
 
-   if (!remat_only)
+   if (!remat_only) {
       hoist_anticipated_spills(ctx, memctx, blocks, channels, sizes, def_blk,
                                n);
+      store_multiply_spilled_at_definition(ctx, n);
+   }
 
    ralloc_free(memctx);
 
