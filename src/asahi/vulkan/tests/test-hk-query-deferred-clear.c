@@ -280,11 +280,20 @@ test_g18g_deferred_clear_and_empty_render(void)
       .color = {.float32 = {0.25f, 0.5f, 0.75f, 1.0f}},
    };
 
-   /* 1. AGX2 (G13G) stays off; G18G defers whole-image clears. */
+   /* 1. AGX2 (G13G) stays off; M5 (G17G/G17S) and G18G defer whole-image clears. */
    dev.dev.chip = AGX_CHIP_G13G;
    assert(!hk_defer_clear(&cmd, &color_img, VK_IMAGE_ASPECT_COLOR_BIT,
                           &color_val, 1, &color_range));
    assert(cmd.state.deferred_clear_count == 0);
+
+   static const enum agx_chip m5_chips[] = { AGX_CHIP_G17G, AGX_CHIP_G17S };
+   for (unsigned i = 0; i < ARRAY_SIZE(m5_chips); ++i) {
+      dev.dev.chip = m5_chips[i];
+      assert(hk_defer_clear(&cmd, &color_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                            &color_val, 1, &color_range));
+      assert(cmd.state.deferred_clear_count == 1);
+      cmd.state.deferred_clear_count = 0;
+   }
 
    dev.dev.chip = AGX_CHIP_G18G;
    assert(hk_defer_clear(&cmd, &color_img, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -350,6 +359,23 @@ test_g18g_deferred_clear_and_empty_render(void)
    taken = hk_take_deferred_clears(&cmd, &info, &copy, copy_col, &copy_z, &copy_s);
    assert(taken == &copy);
    assert(taken->pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+   assert(cmd.state.deferred_clear_count == 0);
+   assert(list_is_empty(&cmd.control_streams));
+
+   /* 4. M5 (G17G) empty clear-only VDM render pass remains eligible as well. */
+   dev.dev.chip = AGX_CHIP_G17G;
+   struct hk_cs *m5_cs = record_render(&cmd);
+   m5_cs->g17p_pass_ends = true;
+   m5_cs->cr.width = 64;
+   m5_cs->cr.height = 64;
+   m5_cs->tib.nr_samples = 1;
+   cmd.current_cs.gfx = m5_cs;
+   cmd.sync.pass_vdm = m5_cs;
+   assert(!hk_optimize_empty_vdm(&cmd));
+   assert(cmd.state.deferred_clear_count == 1);
+   assert(cmd.state.deferred_clear[0].vdm_cs == m5_cs);
+   taken = hk_take_deferred_clears(&cmd, &info, &copy, copy_col, &copy_z, &copy_s);
+   assert(taken == &copy);
    assert(cmd.state.deferred_clear_count == 0);
    assert(list_is_empty(&cmd.control_streams));
 
