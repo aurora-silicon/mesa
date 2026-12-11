@@ -19041,6 +19041,41 @@ hk_end_graphics_for_draw(struct hk_cmd_buffer *cmd,
    hk_cmd_buffer_end_graphics(cmd);
 }
 
+/* Record-time pool budget for non-heap robust-index fallback buffers
+ * (hk_queue_robust_index()). Small non-point index bindings reserve their
+ * bounded zero-padded shadow copy from the command buffer pool so the draw
+ * never leases the geometry heap or schedules a post-graphics heap reset. */
+#define HK_ROBUST_INDEX_INLINE_MAX_B        4096u
+#define HK_ROBUST_INDEX_INLINE_CB_BUDGET_B (64u * 1024u)
+
+static bool
+hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
+                                const struct agx_draw *draw,
+                                enum agx_primitive topology,
+                                uint32_t *alloc_B)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!agx_chip_g17_m5(dev->dev.chip) || cmd->uses_heap ||
+       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
+       (cmd->current_cs.pre_gfx && cmd->current_cs.pre_gfx->m5_native_rq) ||
+       draw->index_buffer_range_B > HK_ROBUST_INDEX_INLINE_MAX_B)
+      return false;
+
+   uint32_t size_B = 0;
+   if (!agx_robust_index_max_shadow_B(draw->index_buffer_range_B,
+                                      draw->index_size, topology, &size_B))
+      return false;
+
+   if (size_B > HK_ROBUST_INDEX_INLINE_CB_BUDGET_B ||
+       cmd->robust_index_inline_used_B >
+          HK_ROBUST_INDEX_INLINE_CB_BUDGET_B - size_B)
+      return false;
+
+   if (alloc_B)
+      *alloc_B = size_B;
+   return true;
+}
+
 static __attribute__((hot)) struct hk_cs *
 hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                    struct agx_draw *draw, bool *needs_idx_robust,
@@ -19293,7 +19328,15 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    *needs_idx_robust =
       draw->indexed ? hk_needs_index_robustness(cmd, draw, conditional_direct)
                     : false;
-   const bool needs_heap = geom || tess || (*needs_idx_robust && !adj) ||
+   const enum agx_primitive ia_prim =
+      dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+         ? AGX_PRIMITIVE_POINTS
+         : AGX_PRIMITIVE_TRIANGLES;
+   const bool robust_uses_inline =
+      *needs_idx_robust && !adj && !batch &&
+      hk_robust_index_inline_eligible(cmd, draw, ia_prim, NULL);
+   const bool needs_heap = geom || tess ||
+      (*needs_idx_robust && !adj && !robust_uses_inline) ||
       (adj && (draw->restart ||
                (agx_chip_agx3_path(dev->dev.chip) &&
                 agx_is_indirect(draw->b))));
@@ -19989,10 +20032,24 @@ hk_queue_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *gfx,
    if (!agx_chip_g17_m5(dev->dev.chip))
       return false;
 
-   /* The first use in a render queues the heap's reset. */
-   const uint64_t heap = hk_heap(cmd);
-   if (vk_command_buffer_has_error(&cmd->vk))
-      return true;
+   if (cmd->current_cs.pre_gfx && cmd->current_cs.pre_gfx->m5_native_rq)
+      return false;
+
+   struct libagx_robust_index_job local_job = *job;
+   local_job.scratch = 0;
+
+   uint64_t heap = 0;
+   uint32_t inline_alloc_B = 0;
+   const bool use_inline =
+      hk_robust_index_inline_eligible(cmd, &draw, topology, &inline_alloc_B);
+   if (!use_inline) {
+      if (!hk_cmd_ensure_geometry_heap(cmd))
+         return true;
+      /* The first use in a render queues the heap's reset. */
+      heap = hk_heap(cmd);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return true;
+   }
 
    struct hk_cs *pre;
    for (;;) {
@@ -20028,9 +20085,19 @@ hk_queue_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *gfx,
          return true;
    }
 
+   if (use_inline) {
+      struct agx_ptr scratch = hk_pool_alloc(cmd, inline_alloc_B, 16);
+      if (!scratch.cpu) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return true;
+      }
+      local_job.scratch = scratch.gpu;
+      cmd->robust_index_inline_used_B += inline_alloc_B;
+   }
+
    if (!pre->robust_index_pending.capacity) {
       pre->robust_index_pending.jobs = hk_pool_alloc(
-         cmd, HK_ROBUST_INDEX_PENDING_JOBS * sizeof(*job), 8);
+         cmd, HK_ROBUST_INDEX_PENDING_JOBS * sizeof(local_job), 8);
       if (!pre->robust_index_pending.jobs.cpu) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return true;
@@ -20048,7 +20115,7 @@ hk_queue_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *gfx,
       gfx->stats.robust_index_batches++;
    }
    ((struct libagx_robust_index_job *)pre->robust_index_pending.jobs.cpu)
-      [pre->robust_index_pending.count++] = *job;
+      [pre->robust_index_pending.count++] = local_job;
    return true;
 }
 
@@ -20201,6 +20268,8 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                  draw, topology, restart_index)) {
       /* Launched with the repairs of the draws around it. */
    } else {
+      if (!hk_cmd_ensure_geometry_heap(cmd))
+         return;
       /* As hk_flush_robust_index_batch(): driver memory only. */
       hk_zclear_internal_begin(cmd);
       libagx_draw_robust_index(

@@ -613,6 +613,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->uses_heap = false;
    cmd->heap_slot_assigned = false;
    cmd->heap_slot = 0;
+   cmd->robust_index_inline_used_B = 0;
    hk_sync_reset(cmd);
    if (cmd->m5_pushed_images)
       _mesa_set_clear(cmd->m5_pushed_images, NULL);
