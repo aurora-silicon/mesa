@@ -175,6 +175,12 @@ struct agx_d3dkmt_winsys {
 
    struct agx_d3dkmt_ctx *ctxs;
    uint32_t ctx_capacity;
+   struct {
+      bool cpu_producer;
+      uint32_t flush_gen;
+      uint32_t synced_gen;
+   } *wb_track;
+   uint32_t wb_track_cap;
    uint32_t active_submits;
    uint32_t deferred_ctxs; /* atomic count of ctxs with deferred work/flushing */
    bool device_lost;
@@ -218,7 +224,12 @@ struct agx_d3dkmt_winsys {
    struct agxw_submit_read_range *cached_primaries;
    uint32_t cached_primary_count;
    uint32_t cached_primary_cap;
-   struct agxw_submit_read_range *cached_mappable_wb;
+   struct agx_d3dkmt_cached_wb {
+      uint64_t gpu_va;
+      uint64_t length;
+      uint32_t handle;
+      bool private_wb;
+   } *cached_mappable_wb;
    uint32_t cached_mappable_wb_count;
    uint32_t cached_mappable_wb_cap;
    struct agxw_submit_read_range *cached_mappable_wc;

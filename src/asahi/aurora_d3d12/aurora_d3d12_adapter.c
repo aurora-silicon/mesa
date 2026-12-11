@@ -482,6 +482,11 @@ chain_pnext(VkBaseOutStructure *head, void *node)
 static bool
 aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
 {
+   /* Claim AuroraD3D12's slot-1 VMA partition BEFORE hk_CreateInstance so
+    * EnumeratePhysicalDevices's internal pdev->dev and CreateDevice's dev->dev
+    * share the exact same slot-1 arena ([1/8, 1/4) + rq_hole + vdir_hole). */
+   agx_bridge_vma_set_partition(1u);
+
    VkApplicationInfo app_info = {
       .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
       .pApplicationName = "AuroraD3D12",
@@ -1563,6 +1568,25 @@ aurora_d3d12_dxr_supported(const struct aurora_d3d12_adapter *adapter,
    return ok;
 }
 
+static bool
+aurora_d3d12_mesh_supported(const struct aurora_d3d12_adapter *adapter,
+                            uint32_t gpu_gen)
+{
+   if (gpu_gen < 15u)
+      return false;
+
+   bool ok = true;
+   AcquireSRWLockShared(&g_dev_table_lock);
+   for (uint32_t i = 0; i < AURORA_MAX_DEVICES; i++) {
+      const struct aurora_d3d12_device *dev = g_dev_table[i];
+      if (dev && dev->adapter == adapter && dev->hk_ready &&
+          !dev->vk_caps.ext_mesh_shader)
+         ok = false;
+   }
+   ReleaseSRWLockShared(&g_dev_table_lock);
+   return ok;
+}
+
 static HRESULT APIENTRY
 aurora_d3d12_GetCaps(
    D3D12DDI_HADAPTER hAdapter,
@@ -1630,7 +1654,8 @@ aurora_d3d12_GetCaps(
       full.Native16BitOps = TRUE;
       full.AtomicInt64OnTypedResource = FALSE;
       full.AtomicInt64OnGroupShared = is_agx3 ? TRUE : FALSE;
-      full.DerivativesInMeshAndAmplificationShaders = is_agx3 ? TRUE : FALSE;
+      full.DerivativesInMeshAndAmplificationShaders =
+         aurora_d3d12_mesh_supported(adapter, gpu_gen) ? TRUE : FALSE;
       full.WaveMMATier = D3D12DDI_WAVE_MMA_TIER_NOT_SUPPORTED;
       full.AtomicInt64OnDescriptorHeapResource = FALSE;
 
@@ -1711,7 +1736,7 @@ aurora_d3d12_GetCaps(
       o.AdditionalShadingRatesSupported = FALSE;
       o.ShadingRateImageTileSize = 0;
       o.BackgroundProcessingSupported = FALSE;
-      o.MeshShaderTier = is_agx3
+      o.MeshShaderTier = aurora_d3d12_mesh_supported(adapter, gpu_gen)
                             ? D3D12DDI_MESH_SHADER_TIER_1
                             : D3D12DDI_MESH_SHADER_TIER_NOT_SUPPORTED;
       o.SamplerFeedbackTier = D3D12DDI_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
