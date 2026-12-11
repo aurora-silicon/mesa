@@ -1214,6 +1214,12 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('hk_rt_nan_checks', executable('hk_rt_nan_checks_test',
+    files('tests/test-hk-rt-nan-checks.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
   test('brl_aligned_ubo', executable('brl_aligned_ubo_test',
     files('tests/test-brl-aligned-ubo.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
