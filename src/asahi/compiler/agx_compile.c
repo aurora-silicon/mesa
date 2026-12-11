@@ -25383,8 +25383,6 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          util_dynarray_fini(&preamble_binary);
          util_dynarray_fini(&binary);
          memset(out, 0, sizeof(*out));
-         if (cprog_rejected)
-            *cprog_rejected = true;
          return false;
       }
 
