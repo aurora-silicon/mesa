@@ -24817,9 +24817,8 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
-   if (((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-         key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-        !key->dev.emit_agx3d) ||
+   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+       key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
        agx2_compute_post) {
       bool forward_merged = false;
       NIR_PASS(forward_merged, nir, agx_nir_opt_forward_merge_loads);
