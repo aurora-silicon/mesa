@@ -500,7 +500,7 @@ agx_compile_background_shader(const struct agx_device *dev,
          continue;
       }
 
-      if (agx_chip_native_or_m5(dev->chip) && key->op[rt] == AGX_BG_CLEAR &&
+      if (agx_chip_agx3_path(dev->chip) && key->op[rt] == AGX_BG_CLEAR &&
           (key->packed_clear_mask & BITFIELD_BIT(rt)) &&
           agx_m5_packed_clear_rt_ok(&key->tib, rt)) {
          enum pipe_format fmt = key->tib.logical_format[rt];
@@ -524,7 +524,7 @@ agx_compile_background_shader(const struct agx_device *dev,
          continue;
       }
 
-      if (agx_chip_native_or_m5(dev->chip) && key->op[rt] == AGX_BG_LOAD &&
+      if (agx_chip_agx3_path(dev->chip) && key->op[rt] == AGX_BG_LOAD &&
           (key->raw32_load_mask & BITFIELD_BIT(rt)) && !msaa &&
           !key->tib.spilled[rt] && !key->preserve_resolve_outside &&
           (agx_tilebuffer_offset_B(&key->tib, rt) & 3) == 0) {
