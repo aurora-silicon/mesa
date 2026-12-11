@@ -19,6 +19,16 @@
  *
  * where k_mul and k_add are uniform expressions (selected by u_cond) that
  * agx_nir_opt_preamble() hoists into the constant program (0 main ALU, 0 GPRs).
+ * An arm without an addend contributes -0.0 to k_add, the IEEE additive
+ * identity: x + -0.0 == x for every non-NaN x, including -0.0.
+ *
+ * An arm that is x itself has no float instruction whose relaxed controls
+ * permit changing its bits, and x need not be a float at all. The replacement
+ * still runs x through an fadd, fmul or ffma on that arm, which may quiet or
+ * canonicalize a NaN and flush a denormal. Such a select is folded only when
+ * every use provably cannot observe that (identity_arm_uses_are_relaxed_fp) or
+ * when x is an integer conversion, whose values the identity op returns bit for
+ * bit (identity_arm_is_exact_int_to_float).
  *
  * Also absorbs a following uniform scale:
  *
@@ -37,7 +47,7 @@
 struct affine_form {
    nir_scalar base;
    nir_scalar mul;        /* def == NULL means implicit 1.0f */
-   nir_scalar add;        /* def == NULL means implicit 0.0f */
+   nir_scalar add;        /* def == NULL means implicit -0.0f */
    bool add_before_mul;   /* true => (base + add) * mul */
    unsigned ops;          /* number of divergent ALU ops matched */
    nir_def *single_use_def; /* outer divergent ALU def, if any */
@@ -157,9 +167,10 @@ collect_affine_forms(nir_scalar raw, struct affine_form out[3],
    if (!scalar_is_main_f32(s, cache))
       return 0;
 
-   /* Depth 0: identity x. Under fast-math (no float controls preserving signed
-    * zero / denormals), folding identity x with an affine fast-math peer into
-    * ffma(x, 1.0, 0.0) matches upstream nir_opt_algebraic assumptions. */
+   /* Depth 0: identity x. No instruction on this arm licenses a change to x,
+    * so try_fold_uniform_affine_bcsel() pairs it only under the proofs at
+    * identity_arm_uses_are_relaxed_fp() and identity_arm_is_exact_int_to_float().
+    */
    out[n++] = (struct affine_form){
       .base = s,
       .ops = 0,
@@ -330,7 +341,8 @@ emit_uniform_add_coeff(nir_builder *b, const struct affine_form *f,
                        nir_def *mul_def)
 {
    if (!f->add.def) {
-      nir_def *z = nir_imm_float(b, 0.0f);
+      /* -0.0, not +0.0: x + +0.0 turns x == -0.0 into +0.0. */
+      nir_def *z = nir_imm_float(b, -0.0f);
       z->divergent = false;
       return z;
    }
@@ -341,6 +353,74 @@ emit_uniform_add_coeff(nir_builder *b, const struct affine_form *f,
       return p;
    }
    return a;
+}
+
+/* Whether every use of `def`, through moves, vecs and the data sources of
+ * selects, is a source of fadd, fmul or ffma with no float controls set. Such a
+ * user's own controls already let it treat a zero input as either sign and
+ * leave its result undefined for an Inf or NaN input. These ops may flush
+ * denormal operands unless the shader preserves fp32 denormals, and under
+ * preservation x + -0.0, x * 1.0 and fma(x, 1.0, -0.0) return a denormal x
+ * unchanged. So a user cannot tell x from the identity op applied to x, and the
+ * replacement can keep relaxed controls itself.
+ *
+ * Anything else may observe the raw bits and fails: stores, other intrinsics,
+ * texture sources, phis, if conditions, integer ops, conversions, comparisons,
+ * and float ops that pass bits through rather than round (fneg, fabs, fmin...).
+ */
+static bool
+identity_arm_uses_are_relaxed_fp(nir_def *def, unsigned depth)
+{
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src))
+         return false;
+
+      nir_instr *user = nir_src_use_instr(src);
+      if (user->type != nir_instr_type_alu)
+         return false;
+
+      nir_alu_instr *alu = nir_instr_as_alu(user);
+      unsigned index = (nir_alu_src *)container_of(src, nir_alu_src, src) -
+                       alu->src;
+
+      switch (alu->op) {
+      case nir_op_fadd:
+      case nir_op_fmul:
+      case nir_op_ffma:
+         if (alu->fp_math_ctrl != nir_fp_fast_math)
+            return false;
+         break;
+      case nir_op_bcsel:
+         if (index == 0)
+            return false;
+         FALLTHROUGH;
+      default:
+         if (alu->op != nir_op_bcsel && !nir_op_is_vec_or_mov(alu->op))
+            return false;
+         if (depth == 0 || !identity_arm_uses_are_relaxed_fp(&alu->def,
+                                                              depth - 1))
+            return false;
+         break;
+      }
+   }
+
+   return true;
+}
+
+/* Whether x is u2f32 or i2f32. Every value they produce is finite, not NaN and
+ * not denormal: zero or at least 1.0 in magnitude, for any source size. The
+ * identity op on such an x, x + -0.0, x * 1.0 or fma(x, 1.0, -0.0), returns
+ * x bit for bit, including either sign of zero. The replacement must then not
+ * relax its own result, so it is built with signed zeros preserved and exact.
+ */
+static bool
+identity_arm_is_exact_int_to_float(nir_scalar x)
+{
+   if (!nir_scalar_is_alu(x))
+      return false;
+
+   nir_op op = nir_scalar_alu_op(x);
+   return op == nir_op_u2f32 || op == nir_op_i2f32;
 }
 
 static bool
@@ -396,6 +476,19 @@ try_fold_uniform_affine_bcsel(nir_builder *b, nir_alu_instr *sel,
    if (!frees_div_op)
       return false;
 
+   /* An identity arm needs one of the two proofs. Decide before emitting
+    * anything so a rejected select is left untouched. */
+   uint32_t res_fp_math_ctrl = nir_fp_fast_math;
+   if (ft->ops == 0 || ff_sel->ops == 0) {
+      if (identity_arm_uses_are_relaxed_fp(&sel->def, 8)) {
+         /* Keep relaxed controls: later folds rely on them. */
+      } else if (identity_arm_is_exact_int_to_float(ft->base)) {
+         res_fp_math_ctrl = nir_fp_preserve_signed_zero | nir_fp_exact;
+      } else {
+         return false;
+      }
+   }
+
    b->cursor = nir_before_instr(&sel->instr);
 
    nir_def *cond_def = nir_mov_scalar(b, cond);
@@ -429,14 +522,19 @@ try_fold_uniform_affine_bcsel(nir_builder *b, nir_alu_instr *sel,
    nir_def *x = nir_mov_scalar(b, ft->base);
    _mesa_hash_table_insert(cache, x, (void *)(uintptr_t)0);
 
+   /* Dropping a +0.0 addend changes -0.0 results, which only two relaxed
+    * arithmetic arms permit; an identity arm contributes -0.0. */
+   uint32_t saved_fp_math_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl = res_fp_math_ctrl;
    nir_def *res;
    if (is_const_float(k_mul, 1.0f)) {
       res = nir_fadd(b, x, k_add);
-   } else if (is_const_float(k_add, 0.0f)) {
+   } else if (is_const_float(k_add, -0.0f) || is_const_float(k_add, 0.0f)) {
       res = nir_fmul(b, x, k_mul);
    } else {
       res = nir_ffma(b, x, k_mul, k_add);
    }
+   b->fp_math_ctrl = saved_fp_math_ctrl;
    _mesa_hash_table_insert(cache, res, (void *)(uintptr_t)0);
 
    nir_def_replace(&sel->def, res);
