@@ -56,6 +56,12 @@ struct mock_kick_ctx {
    uint64_t render_ord;
    uint64_t compute_prior[128];
    unsigned compute_count;
+   /* Likewise the ta_prior_render and frag_prior_render of each render
+    * packet it took (DRM_AURORA_FEAT_EXACT_RENDER_PRIOR), whose prefixes
+    * must end at a render before it. */
+   uint64_t render_ta[128];
+   uint64_t render_frag[128];
+   unsigned render_count;
 
    /* DRM_IOCTL_AURORA_GET_INFO reply. */
    struct drm_aurora_device_info info;
@@ -102,6 +108,19 @@ mock_ring_read_pkt(struct mock_kick_ctx *m, uint32_t *cons, uint32_t prod,
       assert(m->compute_count < ARRAY_SIZE(m->compute_prior));
       m->compute_prior[m->compute_count++] = pr;
    } else if (hdr.type == DRM_AURORA_PKT_RENDER) {
+      struct drm_aurora_pkt_render body;
+      mock_ring_copy(m, *cons + sizeof(hdr), &body, sizeof(body));
+      const uint64_t priors[] = {body.ta_prior_render, body.frag_prior_render};
+      for (unsigned i = 0; i < ARRAY_SIZE(priors); ++i) {
+         if (priors[i] > 1) {
+            assert(priors[i] & DRM_AURORA_PRIOR_ORDINAL);
+            const uint64_t n = priors[i] & ~DRM_AURORA_PRIOR_ORDINAL;
+            assert(n >= 1 && n <= m->render_ord);
+         }
+      }
+      assert(m->render_count < ARRAY_SIZE(m->render_ta));
+      m->render_ta[m->render_count] = body.ta_prior_render;
+      m->render_frag[m->render_count++] = body.frag_prior_render;
       m->render_ord++;
    }
    *cons += hdr.size_bytes;
@@ -1595,6 +1614,124 @@ test_exact_prefix_ambiguous_failure(void)
    }
 }
 
+/* A render command with its render barrier and exact prior
+ * (drm_asahi_cmd_render_with_prior), and `flags`. */
+static void
+stream_render_prior(struct cmd_stream *cs, unsigned i, uint32_t flags,
+                    uint16_t vdm_barrier, uint64_t prior_vdm)
+{
+   struct drm_asahi_cmd_render_with_prior r;
+   memset(&r, 0, sizeof(r));
+   r.legacy.vdm_ctrl_stream_base = 0x20000ull + i * 0x100ull;
+   r.legacy.width_px = 64;
+   r.legacy.height_px = 64;
+   r.legacy.layers = 1;
+   r.legacy.samples = 1;
+   r.legacy.flags = flags;
+   r.prior_vdm = prior_vdm;
+   struct drm_asahi_cmd_header hdr = {
+      .cmd_type = DRM_ASAHI_CMD_RENDER,
+      .size = sizeof(r),
+      .vdm_barrier = vdm_barrier,
+      .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+   };
+   assert(cs->size + sizeof(hdr) + sizeof(r) <= sizeof(cs->buf));
+   memcpy(cs->buf + cs->size, &hdr, sizeof(hdr));
+   cs->size += sizeof(hdr);
+   memcpy(cs->buf + cs->size, &r, sizeof(r));
+   cs->size += sizeof(r);
+}
+
+/* A render with DRM_ASAHI_RENDER_STAGE_PREFIXES: its whole render prefix
+ * (vdm_barrier, prior_vdm) and its tiling half's (ta_vdm_barrier,
+ * ta_prior_vdm), as struct drm_asahi_cmd_render_with_stage_prefixes or, with
+ * `v2`, struct drm_asahi_cmd_render_staged. */
+static void
+stream_render_staged(struct cmd_stream *cs, unsigned i, bool v2,
+                     uint16_t vdm_barrier, uint64_t prior_vdm,
+                     uint16_t ta_vdm_barrier, uint64_t ta_prior_vdm)
+{
+   union {
+      struct drm_asahi_cmd_render_with_stage_prefixes v1;
+      struct drm_asahi_cmd_render_staged v2;
+   } u;
+   memset(&u, 0, sizeof(u));
+   struct drm_asahi_cmd_render_with_prior *rp =
+      v2 ? &u.v2.render.legacy : &u.v1.legacy;
+   rp->legacy.vdm_ctrl_stream_base = 0x20000ull + i * 0x100ull;
+   rp->legacy.width_px = 64;
+   rp->legacy.height_px = 64;
+   rp->legacy.layers = 1;
+   rp->legacy.samples = 1;
+   rp->legacy.flags = DRM_ASAHI_RENDER_STAGE_PREFIXES |
+                      DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS;
+   rp->prior_vdm = prior_vdm;
+   if (v2) {
+      u.v2.stage_prefixes.ta_vdm_barrier = ta_vdm_barrier;
+      u.v2.stage_prefixes.ta_prior_vdm = ta_prior_vdm;
+      u.v2.stage_prefixes.ta_cdm_barrier = DRM_ASAHI_BARRIER_NONE;
+   } else {
+      u.v1.ta_vdm_barrier = ta_vdm_barrier;
+      u.v1.ta_prior_vdm = ta_prior_vdm;
+      u.v1.ta_cdm_barrier = DRM_ASAHI_BARRIER_NONE;
+   }
+   const uint16_t size = v2 ? sizeof(u.v2) : sizeof(u.v1);
+   struct drm_asahi_cmd_header hdr = {
+      .cmd_type = DRM_ASAHI_CMD_RENDER,
+      .size = size,
+      .vdm_barrier = vdm_barrier,
+      .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+   };
+   assert(cs->size + sizeof(hdr) + size <= sizeof(cs->buf));
+   memcpy(cs->buf + cs->size, &hdr, sizeof(hdr));
+   cs->size += sizeof(hdr);
+   memcpy(cs->buf + cs->size, &u, size);
+   cs->size += size;
+}
+
+/* Narrow a render wait only with a disjoint same-submit suffix. */
+static void
+test_render_prior_encoding(void)
+{
+   for (unsigned supported = 0; supported <= 1; supported++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      static struct cmd_stream cs;
+      setup_exact(&dev, &progress, ring_buf, &m, true);
+      dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
+      if (supported)
+         dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_EXACT_RENDER_PRIOR;
+      dev.cross_pair_spans = supported;
+      memset(&cs, 0, sizeof(cs));
+      const uint32_t whole = DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS;
+      struct drm_asahi_attachment a = {.pointer = 0x20000, .size = 4096};
+      stream_render_prior(&cs, 0, whole, NONE, 0);
+      stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, &a, sizeof(a));
+      stream_render_prior(&cs, 1, whole, 1, 0);
+      a.pointer += a.size;
+      stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, &a, sizeof(a));
+      stream_render_staged(&cs, 2, false, 1, 0, 1, 0);
+      /* Reusing the range of the preceding render forces a broad wait. */
+      stream_render_staged(&cs, 3, true, 1, 0, 1, 0);
+      a.pointer += a.size;
+      stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, &a, sizeof(a));
+      stream_render_staged(&cs, 4, true, 2, 0, 1, 0);
+      stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, NULL, 0);
+      stream_render_prior(&cs, 5, whole, 1, 0);
+      assert(submit_stream(&dev, &cs) == 0);
+      assert(m.render_count == 6);
+      assert(m.render_ta[2] == (supported ? ORD(1) : 1));
+      assert(m.render_frag[2] == (supported ? ORD(1) : 1));
+      assert(m.render_ta[3] == 1 && m.render_frag[3] == 1);
+      assert(m.render_ta[4] == (supported ? ORD(1) : 1));
+      assert(m.render_frag[4] == (supported ? ORD(2) : 1));
+      assert(m.render_frag[5] == 1);
+      teardown_device_and_queue(&dev);
+   }
+}
+
 #undef ORD
 #undef NONE
 /* 26. User mappings default to uncached. AURORA_GPU_UNCACHED takes
@@ -1658,6 +1795,32 @@ test_bind_cached_default(void)
    check_bind_cached(NULL, "0", false);
 }
 
+static void
+test_disjoint_suffix(void)
+{
+   const uint64_t p = DRM_AURORA_PRIOR_ORDINAL;
+   struct drm_asahi_attachment a[2] = {
+      {.pointer = 0x2000, .size = 0x1000},
+      {.pointer = 0x1000, .size = 0x1000},
+   };
+   struct drm_asahi_attachment cur = {.pointer = 0x3000, .size = 0x800};
+   /* Ordinals 4 and 5 occupy indices 1 and 0, respectively. */
+   assert(agx_aurora_disjoint_suffix(a, 2, &cur, 3, 5, p | 3, 0));
+   assert(!agx_aurora_disjoint_suffix(a, 2, &cur, 3, 5, p | 3, 1));
+   assert(!agx_aurora_disjoint_suffix(a, 2, &cur, 4, 5, p | 3, 0));
+   assert(!agx_aurora_disjoint_suffix(a, 2, &cur, 1, 5, p | 2, 0));
+   assert(!agx_aurora_disjoint_suffix(a, 2, &cur, 2, 5, p | 2, 0));
+   assert(agx_aurora_disjoint_suffix(a, 2, &cur, 3, 5, p | 2, p | 3));
+   cur.pointer--;
+   assert(!agx_aurora_disjoint_suffix(a, 2, &cur, 3, 5, p | 3, 0));
+   cur.pointer = UINT64_MAX;
+   assert(!agx_aurora_disjoint_suffix(a, 2, &cur, 3, 5, p | 3, 0));
+   cur.pointer = 0x3000;
+   a[1].size = 0;
+   assert(!agx_aurora_disjoint_suffix(a, 2, &cur, 3, 5, p | 3, 0));
+   assert(agx_aurora_disjoint_suffix(a, 2, &cur, 3, 5, p | 3, p | 4));
+}
+
 int
 main(void)
 {
@@ -1686,6 +1849,8 @@ main(void)
    test_exact_prefix_encoding();
    test_exact_prefix_rollback();
    test_exact_prefix_ambiguous_failure();
+   test_disjoint_suffix();
+   test_render_prior_encoding();
    test_bind_cached_default();
    printf("ok\n");
    return 0;

@@ -16,6 +16,32 @@
 
 #define AGX_AURORA_V2_MAX_QUEUES 128
 
+/* The kernel does not check two whole-attachment renders for overlap.
+ * Require a known range for every write after the later of the two
+ * prefixes, all from this submission. Entry i describes ordinal i + 1.
+ */
+static inline bool
+agx_aurora_disjoint_suffix(const struct drm_asahi_attachment *recent,
+                           unsigned capacity, const struct drm_asahi_attachment *cur,
+                           uint64_t base, uint64_t ord, uint64_t ta, uint64_t frag)
+{
+   if (ta == 1 || frag == 1 || !(ta | frag) || !cur->size ||
+       cur->pointer > UINT64_MAX - cur->size)
+      return false;
+
+   uint64_t n = (ta > frag ? ta : frag) & ~DRM_AURORA_PRIOR_ORDINAL;
+   if (n < base || n >= ord || ord - n > capacity)
+      return false;
+   for (uint64_t i = n; i < ord; ++i) {
+      const struct drm_asahi_attachment *a = &recent[i % capacity];
+      if (!a->size || a->pointer > UINT64_MAX - a->size ||
+          (a->pointer < cur->pointer + cur->size &&
+           cur->pointer < a->pointer + a->size))
+         return false;
+   }
+   return true;
+}
+
 struct agx_aurora_v2_queue {
    bool active;
    uint32_t queue_id;
