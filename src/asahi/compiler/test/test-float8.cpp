@@ -256,10 +256,12 @@ TEST(AGXFloat8, FloatToE4M3RoundTripAndBorders)
 /* e4m3fn2f(op(x)) through agx_nir_lower_float8; *fused is whether the FP8
  * encoding of x is gone from the lowered shader. With rtz32 the shader
  * requests RoundingModeRTZ(32), and the f32 RTZ lowering the compiler runs
- * after agx_nir_lower_float8 is applied too. */
+ * after agx_nir_lower_float8 is applied too. With inf_fixup, x goes through
+ * isinf(x) ? NaN : x first, as vkd3d-proton emits it, and nir_opt_algebraic
+ * runs before the lowering; the fix-up must be gone too. */
 static uint32_t
 eval_e4m3fn_round_trip(nir_op op, uint32_t input, bool *fused,
-                       bool rtz32 = false)
+                       bool rtz32 = false, bool inf_fixup = false)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "float8_round_trip_eval");
@@ -270,11 +272,17 @@ eval_e4m3fn_round_trip(nir_op op, uint32_t input, bool *fused,
    nir_variable *in = nir_local_variable_create(b.impl, glsl_uint_type(), "in");
    nir_store_var(&b, in, nir_imm_int(&b, input), 1);
    nir_def *x = nir_load_var(&b, in);
+   if (inf_fixup) {
+      nir_def *inf = nir_feq_imm(&b, nir_fabs(&b, x), INFINITY);
+      x = nir_bcsel(&b, inf, nir_imm_int(&b, 0x7fc00000), x);
+   }
    nir_def *res = nir_e4m3fn2f(&b, nir_build_alu1(&b, op, x));
    nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
                                            glsl_uint_type(), "out");
    nir_store_var(&b, out, res, 1);
 
+   if (inf_fixup)
+      nir_opt_algebraic(b.shader);
    EXPECT_TRUE(agx_nir_lower_float8(b.shader));
    nir_validate_shader(b.shader, "after agx_nir_lower_float8");
    nir_opt_dce(b.shader);
@@ -282,7 +290,8 @@ eval_e4m3fn_round_trip(nir_op op, uint32_t input, bool *fused,
    nir_foreach_block(block, b.impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_alu &&
-             nir_instr_as_alu(instr)->def.bit_size == 8)
+             (nir_instr_as_alu(instr)->def.bit_size == 8 ||
+              nir_instr_as_alu(instr)->op == nir_op_feq))
             *fused = false;
       }
    }
@@ -364,6 +373,19 @@ TEST(AGXFloat8, E4M3RoundTripFused)
                                       << std::hex << " " << bits;
             }
          }
+
+         /* f2e4m3fn_sat behind the infinity fix-up rounds as _satfn. */
+         uint8_t fp8 = std::isinf(f) ? 0x7f : _mesa_float_to_e4m3fn_sat(f);
+         uint32_t exp = fui(_mesa_e4m3fn_to_float(fp8));
+         bool fused;
+         uint32_t got =
+            eval_e4m3fn_round_trip(nir_op_f2e4m3fn_sat, bits, &fused, false,
+                                   true);
+         EXPECT_TRUE(fused) << "inf fix-up " << std::hex << bits;
+         if (is_f32_nan(exp))
+            EXPECT_TRUE(is_f32_nan(got)) << "inf fix-up " << std::hex << bits;
+         else
+            EXPECT_EQ(got, exp) << "inf fix-up " << std::hex << bits;
       }
    }
    glsl_type_singleton_decref();
