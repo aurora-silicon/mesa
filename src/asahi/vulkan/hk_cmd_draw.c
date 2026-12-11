@@ -3857,10 +3857,12 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
  * Suspending passes keep the forced store (a later command buffer reloads).
  * Firmware partial renders (TVB overflow) are unaffected on native AGX3 / M5:
  * the G17/M5 kernel derives their ZLS word with both load and store forced
- * (g17_uapi.rs partial_depth_flags). On G18G, programs.store copies
- * p.depth_flags verbatim for depth (only forcing stencil store bit 18), so
- * zls_precise stays gated on agx_chip_native_or_m5() until the G18 kernel
- * forces depth store bit 19 on partial stores too. Stencil follows the same
+ * (g17_uapi.rs partial_depth_flags). On G18G, kernels advertising
+ * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE force depth store bit 19 on
+ * partial stores (and depth load bit 15 on partial loads) just like stencil;
+ * older G18 kernels copy p.depth_flags verbatim for depth, so zls_precise
+ * stays gated on agx_chip_native_or_m5() ||
+ * hk_dev_has_g18_partial_depth_store(). Stencil follows the same
  * rule. The CTS failure in hk_pack_zls_control()'s TODO
  * (renderpass ... d32_sfloat_s8_uint.input.dont_care.store.
  * self_dep_clear_draw_use_input_aspect) is the store of a stream that does
@@ -7024,11 +7026,12 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    /* Per-aspect ZLS elision (untouched plane removal and read-only store
     * elision) is safe across all agx3_path chips including G18G. Precise
     * final stores (hk_pack_zls_control_final() and pending_zs_store_mask)
-    * remain gated on native AGX3 / M5 because G18's partial store program
-    * copies p.depth_flags verbatim for depth rather than forcing z_store. */
+    * run on native AGX3 / M5 and on G18G kernels advertising
+    * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE. */
    const bool ds_precise =
       agx_chip_has_separate_ds_attachment_access(dev->dev.chip);
-   render->zls_precise = agx_chip_native_or_m5(dev->dev.chip) &&
+   render->zls_precise = (agx_chip_native_or_m5(dev->dev.chip) ||
+                          hk_dev_has_g18_partial_depth_store(&dev->dev)) &&
                          (z_layout != NULL || s_layout != NULL);
    render->g17p_zls_touched = 0;
    render->g17p_zls_written = 0;

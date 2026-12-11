@@ -755,8 +755,10 @@ static struct agx_tilebuffer_layout
 empty_tilebuffer_for_chip(enum agx_chip chip)
 {
    if (agx_chip_hal300_path(chip)) {
+      const uint8_t max_sample_size_B =
+         agx_chip_g17_m5(chip) ? AGX_MAX_RENDER_TARGETS * 16 : 64;
       return agx_build_tilebuffer_layout_resident(
-         NULL, 0, 1, false, AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+         NULL, 0, 1, false, max_sample_size_B, 65536, 2048, 0);
    }
    if (agx_chip_native_agx3(chip)) {
       return agx_build_tilebuffer_layout_with_limits_resident(
@@ -1133,6 +1135,105 @@ test_stencil_only_zls_precise(void)
          CHECK(f.cmd.state.pending_z_store.cs == NULL);
          fixture_fini(&f);
       }
+   }
+
+   /* 7. G18G precise ZLS store elision is gated on
+    * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE: without the kernel feature
+    * bit zls_precise stays off and s_store remains forced; with bit 56 set,
+    * STORE_OP_DONT_CARE drops s_store at EndRendering and STORE_OP_STORE arms
+    * pending_zs_store_mask for cross-pass dead-store elision. */
+   for (unsigned with_feat = 0; with_feat < 2; ++with_feat) {
+      struct test_fixture f;
+      fixture_init(&f);
+      f.dev.dev.chip = AGX_CHIP_G18G;
+      f.dev.dev.params.features =
+         with_feat ? DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE : 0;
+      const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      VkRenderingAttachmentInfo s_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&s_view),
+         .imageLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      };
+      VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_RESUMING_BIT,
+         .renderArea = {.extent = {128, 128}},
+         .layerCount = 1,
+         .pStencilAttachment = &s_att,
+      };
+      struct hk_rendering_state *render = &f.cmd.state.gfx.render;
+      if (seed_empty_bg_eot_cache(&f, &info))
+         return 1;
+
+      hk_CmdBeginRendering(cb, &info);
+      CHECK(f.cmd.vk.record_result == VK_SUCCESS);
+      CHECK(render->zls_precise == (with_feat != 0));
+      CHECK(render->pending_zs_store_mask == 0);
+
+      f.cs.cr.zls_control = render->cr.zls_control;
+      f.cs.uploaded_scissor = 1;
+      f.cs.uploaded_zbias = 1;
+      f.cmd.current_cs.gfx = &f.cs;
+      render->zls_first_cs = &f.cs;
+      render->flags = 0;
+
+      hk_CmdEndRendering2KHR(cb, &end);
+      agx_unpack(NULL, &f.cs.cr.zls_control, ZLS_CONTROL, g18_zls);
+      CHECK(g18_zls.s_store == (with_feat == 0));
+      fixture_fini(&f);
+   }
+
+   {
+      struct test_fixture f;
+      fixture_init(&f);
+      f.dev.dev.chip = AGX_CHIP_G18G;
+      f.dev.dev.params.features = DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE;
+      const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      VkRenderingAttachmentInfo s_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&s_view),
+         .imageLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_RESUMING_BIT,
+         .renderArea = {.extent = {128, 128}},
+         .layerCount = 1,
+         .pStencilAttachment = &s_att,
+      };
+      struct hk_rendering_state *render = &f.cmd.state.gfx.render;
+      if (seed_empty_bg_eot_cache(&f, &info))
+         return 1;
+
+      hk_CmdBeginRendering(cb, &info);
+      CHECK(f.cmd.vk.record_result == VK_SUCCESS);
+      CHECK(render->zls_precise);
+      CHECK(render->pending_zs_store_mask == VK_IMAGE_ASPECT_STENCIL_BIT);
+
+      f.cs.cr.zls_control = render->cr.zls_control;
+      f.cs.uploaded_scissor = 1;
+      f.cs.uploaded_zbias = 1;
+      f.cmd.current_cs.gfx = &f.cs;
+      render->zls_first_cs = &f.cs;
+      render->flags = 0;
+      render->g17p_zls_touched = VK_IMAGE_ASPECT_STENCIL_BIT;
+      render->g17p_zls_written = VK_IMAGE_ASPECT_STENCIL_BIT;
+
+      hk_CmdEndRendering2KHR(cb, &end);
+      CHECK(f.cmd.state.pending_z_store.cs == &f.cs);
+      CHECK(f.cmd.state.pending_z_store.aspects == VK_IMAGE_ASPECT_STENCIL_BIT);
+      agx_unpack(NULL, &f.cs.cr.zls_control, ZLS_CONTROL, stored_zls);
+      CHECK(stored_zls.s_store);
+
+      hk_kill_pending_z_store_aspects(&f.cmd, VK_IMAGE_ASPECT_STENCIL_BIT);
+      CHECK(f.cmd.state.pending_z_store.cs == NULL);
+      agx_unpack(NULL, &f.cs.cr.zls_control, ZLS_CONTROL, killed_zls);
+      CHECK(!killed_zls.s_store);
+      fixture_fini(&f);
    }
 
    return 0;

@@ -248,3 +248,14 @@ hk_dev_has_g18_layered_msaa_48b(const struct agx_device *dev)
    return dev->chip == AGX_CHIP_G18G &&
           (dev->params.features & DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B) != 0;
 }
+
+/* G18G precise final depth/stencil store elision (zls_precise) requires a
+ * kernel whose partial-render store program forces depth store (bit 19) on
+ * TVB overflow even when zls_control clears depth store
+ * (DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE). */
+static inline bool
+hk_dev_has_g18_partial_depth_store(const struct agx_device *dev)
+{
+   return dev->chip == AGX_CHIP_G18G &&
+          (dev->params.features & DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE) != 0;
+}
