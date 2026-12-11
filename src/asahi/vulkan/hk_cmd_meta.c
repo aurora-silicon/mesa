@@ -4652,7 +4652,33 @@ hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
 
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
-   vk_meta_resolve_rendering(&cmd->vk, &dev->meta, pRenderingInfo);
+
+   /* On AGX2, zs_emit with z = NaN discards the fragment even under
+    * AGX_ZS_FUNC_ALWAYS (the depth-NEVER side-effect workaround relies on
+    * this). When a combined D32_SFLOAT_S8_UINT pass resolves both depth and
+    * stencil in one draw, a NaN depth sample -- including an uninitialized
+    * compressed D32_SFLOAT tile -- kills the fragment and drops the stencil
+    * resolve. Split combined depth/stencil resolves on AGX2 so the stencil
+    * resolve runs without a depth export.
+    */
+   if (agx_chip_is_agx2(dev->dev.chip) &&
+       pRenderingInfo->pDepthAttachment &&
+       pRenderingInfo->pDepthAttachment->resolveMode != VK_RESOLVE_MODE_NONE &&
+       pRenderingInfo->pStencilAttachment &&
+       pRenderingInfo->pStencilAttachment->resolveMode != VK_RESOLVE_MODE_NONE) {
+      VkRenderingInfo depth_info = *pRenderingInfo;
+      depth_info.pStencilAttachment = NULL;
+      vk_meta_resolve_rendering(&cmd->vk, &dev->meta, &depth_info);
+
+      VkRenderingInfo stencil_info = *pRenderingInfo;
+      stencil_info.colorAttachmentCount = 0;
+      stencil_info.pColorAttachments = NULL;
+      stencil_info.pDepthAttachment = NULL;
+      vk_meta_resolve_rendering(&cmd->vk, &dev->meta, &stencil_info);
+   } else {
+      vk_meta_resolve_rendering(&cmd->vk, &dev->meta, pRenderingInfo);
+   }
+
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
 }
 
