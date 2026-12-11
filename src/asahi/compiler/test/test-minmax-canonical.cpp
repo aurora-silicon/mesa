@@ -589,6 +589,8 @@ TEST(MinmaxCanonical, G18GFminmaxNegAndFmulzAbsMinCompile)
    key.dev.chip = AGX_CHIP_G18G;
    key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
    key.dev.emit_agx3d = true;
+   key.no_preamble = true;
+   key.reserved_preamble = 16;
 
    /* fneg(fmin_agx(fneg(a), fneg(b))) should fold via agx_nir_opt_fminmax_neg
     * on G18G so the redundant negation is eliminated compared to FTZ mode
@@ -610,6 +612,7 @@ TEST(MinmaxCanonical, G18GFminmaxNegAndFmulzAbsMinCompile)
       nir_def *n = nir_fneg(&nb, m);
       nir_store_global(&nb, n, nir_iadd_imm(&nb, base, 8));
 
+      agx_preprocess_nir(nb.shader);
       struct agx_shader_part part = {};
       EXPECT_TRUE(agx_compile_shader_nir(nb.shader, &key, &part));
       unsigned size = part.info.main_size;
@@ -637,6 +640,7 @@ TEST(MinmaxCanonical, G18GFminmaxNegAndFmulzAbsMinCompile)
                                nir_imm_float(&nb, 0.0f), nir_fmul(&nb, a, a));
       nir_store_global(&nb, sel, nir_iadd_imm(&nb, base, 4));
 
+      agx_preprocess_nir(nb.shader);
       struct agx_shader_part part = {};
       EXPECT_TRUE(agx_compile_shader_nir(nb.shader, &key, &part));
       EXPECT_GT(part.info.main_size, 0u);
