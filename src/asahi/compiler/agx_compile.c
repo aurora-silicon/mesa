@@ -2235,9 +2235,8 @@ nir_is_coherent(nir_intrinsic_instr *instr)
 
 /* Shared predicate for agx_emit_load(), agx_emit_local_load(), and
  * agx_emit_alu() so both sites agree on when pack_32_4x8(load 8x4) consumes
- * the raw packed W8 payload directly. Scoped to AGX3C (non-G18G) to match
- * agx_nir_opt_u8x4_hsum(); G18G (emit_agx3d) stays excluded until verified on
- * G18G hardware. */
+ * the raw packed W8 payload directly across AGX3B, AGX3C (M5), and AGX3D
+ * (G18G). */
 static bool
 agx_pack_32_4x8_zero_copy_load(const struct agx_device_key *dev,
                                const nir_intrinsic_instr *ld,
@@ -2245,7 +2244,6 @@ agx_pack_32_4x8_zero_copy_load(const struct agx_device_key *dev,
 {
    if ((dev->encoding != AGX_ISA_ENCODING_AGX3B &&
         dev->encoding != AGX_ISA_ENCODING_AGX3C) ||
-       dev->emit_agx3d ||
        ld->def.num_components != 4 || ld->def.bit_size != 8 ||
        !list_is_singular(&ld->def.uses))
       return false;
@@ -24805,10 +24803,8 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(_, nir, nir_opt_dce);
    }
 
-   /* G18G (emit_agx3d) is gated out until verified on G18G hardware. */
-   if ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-       !key->dev.emit_agx3d) {
+   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+       key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
       bool u8_hsum = false;
       NIR_PASS(u8_hsum, nir, agx_nir_opt_u8x4_hsum);
       if (u8_hsum) {
