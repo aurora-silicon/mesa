@@ -4046,16 +4046,17 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
-   const bool m5 = agx_chip_g17_m5(dev->dev.chip);
-   const bool direct_resolve = !m5 && render->g17p_direct_color_resolve;
-   /* The rebuilt programs may drop every colour store; M5 has an empty
-    * end-of-tile program only for single-layer, non-spilling colour tiles
-    * (hk_build_m5_empty_bg_eot()), multisampled ones included. */
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   const bool hal300 = agx_chip_hal300_path(dev->dev.chip);
+   const bool direct_resolve = !hal300 && render->g17p_direct_color_resolve;
+   /* The rebuilt programs may drop every colour store; HAL300 (M5, G18G) has
+    * an empty end-of-tile program only for single-layer, non-spilling colour
+    * tiles (hk_build_m5_empty_bg_eot()), multisampled ones included. */
+   if ((!agx_chip_native_or_m5(dev->dev.chip) &&
+        dev->dev.chip != AGX_CHIP_G18G) ||
        cs != render->zls_first_cs || cmd->in_meta || render->color_read ||
        render->view_mask || render->layer_count > 1 ||
-       (m5 ? !hk_m5_color_imageblock_supported(&render->tilebuffer)
-           : agx_tilebuffer_spills(&render->tilebuffer)) ||
+       (hal300 ? !hk_m5_color_imageblock_supported(&render->tilebuffer)
+               : agx_tilebuffer_spills(&render->tilebuffer)) ||
        (render->flags & (VK_RENDERING_SUSPENDING_BIT |
                          VK_RENDERING_RESUMING_BIT)))
       return;
@@ -4075,7 +4076,7 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    for (uint32_t i = 0; i < render->color_att_count; ++i) {
       const struct hk_attachment *att = &render->color_att[i];
       if (att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR || att->flags ||
-          (m5 && att->resolve_mode != VK_RESOLVE_MODE_NONE))
+          (hal300 && att->resolve_mode != VK_RESOLVE_MODE_NONE))
          return;
 
       atts[i] = (VkRenderingAttachmentInfo){
@@ -4139,7 +4140,8 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       hk_build_bg_eot(cmd, &info, true, true, incomplete_render_area, NULL);
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
-   assert(!(render->resumed_in_cb && !m5 && render->g17p_direct_color_resolve));
+   assert(!(render->resumed_in_cb && !hal300 &&
+            render->g17p_direct_color_resolve));
 
    cs->render_pack_full_bg_main = cs->cr.bg.main;
    cs->render_pack_full_eot_main = cs->cr.eot.main;
@@ -4177,7 +4179,8 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    render->first_draw_seen = true;
    render->color_covered = 0;
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if ((!agx_chip_native_or_m5(dev->dev.chip) &&
+        dev->dev.chip != AGX_CHIP_G18G) ||
        cmd->in_meta ||
        cs != render->zls_first_cs || cs->stats.cmds || cs->m5_continued_pass ||
        hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
