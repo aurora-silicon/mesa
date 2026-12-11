@@ -14355,7 +14355,7 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
     */
    NIR_PASS(_, nir, nir_opt_sink,
             (agx3b || m5) ? move_all : move_all & ~nir_move_load_ssbo);
-   if (!late_single_block && (agx3b || m5) && !g18_scans)
+   if (!late_single_block && (agx3b || m5))
       NIR_PASS(_, nir, agx_nir_opt_sink_conditional_loads);
    /* Do not move inputs/UBOs down into the tilebuffer interlock critical
     * section (load_local_pixel_agx / wait_pix #8 .. pixrel). */
@@ -14808,8 +14808,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       agx2_compute;
    const bool agx3_compute_opts = (agx3b || m5) && !g18_scans &&
                                   mesa_shader_stage_is_compute(nir->info.stage);
-   const bool runtime_loop_opts =
-      ((agx3b || m5) && !g18_scans) || agx2_compute;
+   const bool runtime_loop_opts = (agx3b || m5) || agx2_compute;
    const bool loop_nir_opts = (agx3b || m5) || agx2_compute;
    nir_opt_peephole_select_options peephole_select_options = {
       .limit = 64,
@@ -15032,7 +15031,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
        * performs, and after merging words, which would otherwise merge the
        * reads of different unrolled iterations into wide loads that stay
        * live across the whole loop body. */
-      if ((agx3b || m5) && !g18_scans && shifted_index) {
+      if ((agx3b || m5) && shifted_index) {
          /* (x + 256 * k) & 31 is x & 31: one term for every iteration. */
          bool masks;
          do {
@@ -15075,8 +15074,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * and waits for every load in flight. AGX3 flattens small uniform ifs and
     * the divergent if of a short-circuit operand that reads a uniform address
     * (agx_nir_opt_flatten_loads.c). Flattening one can expose another around
-    * it, and peephole select reruns only then.
-    * Not on G18G, which compiles as AGX3C with emit_agx3d (g18_scans). */
+    * it, and peephole select reruns only then. */
    bool any_flattened = false;
    if (!single_block && runtime_loop_opts) {
       bool flattened, selected = false;
@@ -15104,11 +15102,11 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    /* Fuse nested guards, hoist independent load/test prefixes across pure
     * ifs to overlap memory latency, and coalesce adjacent expensive
     * divergent ifs under a combined fast-path guard. Runs across AGX3B and
-    * AGX3C (excluding G18G). Not on AGX2: the combined guard adds divergent
+    * AGX3C (including G18G). Not on AGX2: the combined guard adds divergent
     * branches there (FAST-16 corner detector: 12 -> 16 if_icmp, 12 -> 21
     * pop_exec, +10 instructions, 2% slower on G14G) and the dense ring
     * kernel is smaller without it. */
-   if (!single_block && (byte_indices || m5) && !g18_scans) {
+   if (!single_block && (byte_indices || m5)) {
       bool guarded = false;
       NIR_PASS(guarded, nir, agx_nir_opt_guard_chains);
       if (guarded) {
@@ -15202,7 +15200,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * bindings), pass full_u32_range = true so only provably non-wrapping
     * scaled array elements (stride >= 4 any sign, stride == 2 sibling groups
     * and non-negative lone offsets) are folded. */
-   if ((agx3b || m5) && !g18_scans && !checked_offsets) {
+   if ((agx3b || m5) && !checked_offsets) {
       bool folded = false;
       NIR_PASS(folded, nir, agx_nir_fold_m5_offsets_ex, soft_fault, agx3b);
       if (folded)
@@ -25447,9 +25445,8 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
       *post_opt_nir_out = NULL;
    const unsigned factor = 8;
    const bool unroll_choice =
-      ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-       !key->dev.emit_agx3d) ||
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
       (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
        mesa_shader_stage_is_compute(nir->info.stage) &&
        !nir->info.ray_queries);
@@ -25595,7 +25592,7 @@ agx_compile_shader_nir_unrolled(nir_shader *nir, struct agx_shader_key *key,
 {
    if ((key->dev.encoding != AGX_ISA_ENCODING_AGX3C &&
         key->dev.encoding != AGX_ISA_ENCODING_AGX3B) ||
-       key->dev.emit_agx3d || !agx_nir_has_loop(nir))
+       !agx_nir_has_loop(nir))
       return agx_compile_shader_nir_unroll_choice(
          nir, key, out, pre_preamble_blob, post_opt_nir_out,
          opt_select_shifted_half, true, NULL);
