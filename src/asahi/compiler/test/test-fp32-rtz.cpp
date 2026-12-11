@@ -4,7 +4,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <gtest/gtest.h>
 #include "agx_test.h"
@@ -133,6 +135,21 @@ eval_lowered_shader(const nir_shader *s, const uint32_t *inputs, bool ftz32)
                   float b = get_alu_f32(alu->src[1]);
                   float c = get_alu_f32(alu->src[2]);
                   out = f2u(ftz32_val(fmaf(a, b, c), ftz32));
+                  /* The hardware FMA detects tininess before rounding, so
+                   * it also flushes a result that RTNE rounds up to
+                   * FLT_MIN. */
+                  if (ftz32 && (out & 0x7fffffffu) == 0x00800000u) {
+                     int saved = std::fegetround();
+                     std::fesetround(FE_TOWARDZERO);
+                     asm volatile("" ::: "memory");
+                     volatile float va = a, vb = b, vc = c;
+                     volatile float t = fmaf(va, vb, vc);
+                     uint32_t tu = f2u(t);
+                     asm volatile("" ::: "memory");
+                     std::fesetround(saved);
+                     if ((tu & 0x7f800000u) == 0)
+                        out &= 0x80000000u;
+                  }
                   break;
                }
                case nir_op_fneg:
@@ -451,6 +468,11 @@ TEST(Fp32Rtz, DifferentialAddMulFmaAndIntWithFtz32Emulation)
       test_add(0x80000000u, 0x80000000u);
       test_add(0x00800000u, 0x80000001u); /* FLT_MIN - tiny subnormal */
       test_add(0x00800000u, 0x80800000u);
+      /* mesa#2229: ties against FLT_MAX in [2^127, 2^128). */
+      test_add(0x7ed408b7u, 0xff7fffffu);
+      test_add(0xfed408b7u, 0x7f7fffffu);
+      test_add(0xff7fffffu, 0x7ed408b7u);
+      test_add(0x7ed408b5u, 0xff7ffffeu);
 
       /* Explicit |p| = 2^-83 in [2^-90, 2^-78]: (1 + 2^-23)*2^-42 * (2 - 2^-22)*2^-42
        * = 2^-83 - 2^-129 -> residual -2^-129 flushes under FTZ32 unless scaled!
@@ -735,6 +757,342 @@ TEST(Fp32Rtz, CompilesEndToEndAcrossEncodings)
       EXPECT_GT(part.info.main_size, 0u);
       free(part.binary);
       ralloc_free(b.shader);
+   }
+}
+
+/* Positive special values of VK-GL-CTS vktSpvAsmFmaTests.cpp (fp32), which
+ * the opfma "directed" and "float_controls" cases combine with their
+ * negations into every (a, b, c). */
+static const float cts_fma_special[] = {
+   std::numeric_limits<float>::quiet_NaN(),
+   std::numeric_limits<float>::infinity(),
+   std::numeric_limits<float>::max(),
+   0x1.000002p64f, 0x1.0p64f, 0x1.fffffep63f, 0x1.000002p63f, 0x1.0p63f,
+   0x1.fffffep62f, 0x1.800002p1f, 3.0f, 0x1.7ffffep1f, 2.5f, 2.0f, 1.75f,
+   0x1.800002p0f, 1.5f, 0x1.7ffffep0f, 1.25f, 0x1.003p0f, 0x1.001p0f,
+   0x1.000004p0f, 0x1.000002p0f, 1.0f, 0x1.fffffep-1f, 0x1.000002p-126f,
+   std::numeric_limits<float>::min(),
+   0x0.fffffep-126f, 0x0.000ffep-126f, 0x0.0000fep-126f, 0x0.00000ep-126f,
+   0x0.00000cp-126f, 0x0.00000ap-126f, 0x0.000008p-126f, 0x0.000006p-126f,
+   0x0.000004p-126f, 0x0.000002p-126f, 0.0f};
+
+static bool
+is_denorm_u32(uint32_t u)
+{
+   return (u & 0x7f800000u) == 0 && (u & 0x007fffffu) != 0;
+}
+
+static bool
+is_inf_nan_u32(uint32_t u)
+{
+   return (u & 0x7f800000u) == 0x7f800000u;
+}
+
+static uint32_t
+fma_rounded(uint32_t a, uint32_t b, uint32_t c, int round)
+{
+   int saved = std::fegetround();
+   std::fesetround(round);
+   asm volatile("" ::: "memory");
+   volatile float va = u2f(a), vb = u2f(b), vc = u2f(c);
+   volatile float r = fmaf(va, vb, vc);
+   uint32_t out = f2u(r);
+   asm volatile("" ::: "memory");
+   std::fesetround(saved);
+   return out;
+}
+
+enum cts_denorm_mode { CTS_DENORM_PRESERVE, CTS_DENORM_FLUSH, CTS_DENORM_NONE };
+
+enum cts_verdict { CTS_PASS, CTS_FAIL, CTS_SKIP };
+
+/* The acceptance rule of vktSpvAsmFmaTests.cpp (getRefValues() and
+ * verifyResult()) for RoundingModeRTZ: unless DenormPreserve, any denormal
+ * input may be flushed to either signed zero, and a result that may have
+ * underflowed may be flushed to either signed zero. Without
+ * SignedZeroInfNanPreserve, a zero result may take either sign, and cases
+ * with an infinite or NaN input or result are not checked. */
+static cts_verdict
+cts_fma_rtz_verdict(uint32_t a, uint32_t b, uint32_t c, uint32_t got,
+                    cts_denorm_mode d, bool sz_inf_nan)
+{
+   std::vector<uint32_t> in[3] = {{a}, {b}, {c}};
+   for (auto &v : in) {
+      if (is_denorm_u32(v[0]) && d != CTS_DENORM_PRESERVE) {
+         v.push_back(0u);
+         v.push_back(0x80000000u);
+      }
+   }
+
+   std::vector<uint32_t> refs;
+   for (uint32_t ia : in[0]) {
+      for (uint32_t ib : in[1]) {
+         for (uint32_t ic : in[2]) {
+            uint32_t r = fma_rounded(ia, ib, ic, FE_TOWARDZERO);
+            bool tiny_after = is_denorm_u32(r);
+            uint32_t up = fma_rounded(ia, ib, ic, FE_UPWARD);
+            uint32_t down = fma_rounded(ia, ib, ic, FE_DOWNWARD);
+            bool tiny_before = is_denorm_u32(up) || is_denorm_u32(down);
+            if (d != CTS_DENORM_FLUSH || !tiny_after)
+               refs.push_back(r);
+            if (d != CTS_DENORM_PRESERVE && tiny_before) {
+               refs.push_back(0u);
+               refs.push_back(0x80000000u);
+            }
+            if ((r & 0x7fffffffu) == 0 && !sz_inf_nan)
+               refs.push_back(r ^ 0x80000000u);
+         }
+      }
+   }
+
+   if (!sz_inf_nan) {
+      bool inf_nan =
+         is_inf_nan_u32(a) || is_inf_nan_u32(b) || is_inf_nan_u32(c);
+      for (uint32_t r : refs)
+         inf_nan |= is_inf_nan_u32(r);
+      if (inf_nan)
+         return CTS_SKIP;
+   }
+
+   for (uint32_t r : refs) {
+      if (got == r || (is_nan_u32(got) && is_nan_u32(r)))
+         return CTS_PASS;
+   }
+   return CTS_FAIL;
+}
+
+/* dEQP-VK.spirv_assembly.instruction.compute.opfma.fp32.*.rtz.*: each
+ * RoundingModeRTZ(32) denorm variant against the native operations this pass
+ * builds on. The fp32 ALU flushes denormal operands and results with or
+ * without DenormFlushToZero(32). Without any fp32 denorm mode, an ffma of
+ * FLT_MAX, a denormal and -3.0 returned -3.0 stepped toward zero: the native
+ * ffma had flushed the denormal factor, but the tiny-product sign test still
+ * read it as nonzero. Under DenormPreserve(32), the native operations reach
+ * this pass with normal or zero operands only, as
+ * agx_nir_lower_denorm_preserve() has already taken the rest down its exact
+ * path (DenormPreserveFMA.RoundTowardZero checks that composition); this
+ * variant checks the pass alone with exact native operations. */
+TEST(Fp32Rtz, CtsDirectedFmaAcrossDenormModes)
+{
+   ASSERT_EQ(std::fegetround(), FE_TONEAREST);
+
+   std::vector<uint32_t> vals;
+   for (float f : cts_fma_special) {
+      vals.push_back(f2u(f));
+      vals.push_back(f2u(f) ^ 0x80000000u);
+   }
+
+   const struct {
+      const char *name;
+      unsigned denorm_mode;
+      cts_denorm_mode cts;
+      bool hw_flushes;
+   } variants[] = {
+      {"denorm_preserve", FLOAT_CONTROLS_DENORM_PRESERVE_FP32,
+       CTS_DENORM_PRESERVE, false},
+      {"denorm_flush", FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32,
+       CTS_DENORM_FLUSH, true},
+      {"denorm_none", 0, CTS_DENORM_NONE, true},
+   };
+
+   for (const auto &v : variants) {
+      SCOPED_TRACE(v.name);
+      nir_shader *s = build_lowered_op(
+         nir_op_ffma, FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32 | v.denorm_mode);
+      unsigned checked = 0, failed = 0;
+
+      auto check = [&](uint32_t a, uint32_t b, uint32_t c) {
+         uint32_t in[3] = {a, b, c};
+         uint32_t got = eval_lowered_shader(s, in, v.hw_flushes);
+         /* "directed" (no SignedZeroInfNanPreserve), then "float_controls". */
+         for (bool sz_inf_nan : {false, true}) {
+            cts_verdict verdict =
+               cts_fma_rtz_verdict(a, b, c, got, v.cts, sz_inf_nan);
+            if (verdict == CTS_SKIP)
+               continue;
+            checked++;
+            if (verdict == CTS_FAIL && failed++ < 8) {
+               ADD_FAILURE() << std::hexfloat << "sz_inf_nan=" << sz_inf_nan
+                             << " fma(" << u2f(a) << ", " << u2f(b) << ", "
+                             << u2f(c) << ") got " << u2f(got) << ", RTZ "
+                             << u2f(fma_rounded(a, b, c, FE_TOWARDZERO));
+            }
+         }
+      };
+
+      for (uint32_t a : vals) {
+         for (uint32_t b : vals) {
+            for (uint32_t c : vals)
+               check(a, b, c);
+         }
+      }
+
+      /* The test's cancellation cases (a, b, -(a * b)) with a and b in
+       * [0.0001, 10000]. */
+      Rng rng;
+      for (int i = 0; i < 4000; i++) {
+         float a = 0.0001f + (rng.next32() / 4294967296.0f) * 10000.0f;
+         float b = 0.0001f + (rng.next32() / 4294967296.0f) * 10000.0f;
+         check(f2u(a), f2u(b), f2u(-(a * b)));
+      }
+
+      EXPECT_GT(checked, 800000u);
+      EXPECT_EQ(failed, 0u) << "of " << checked;
+      ralloc_free(s);
+   }
+}
+
+/* Lower a constant fp32 fadd in the order agx_compile_shader_nir_internal()
+ * runs the passes, agx_nir_lower_denorm_preserve() and then
+ * agx_nir_lower_fp32_rtz(), and fold it the way the AGX3B and AGX3C fp32 ALU
+ * computes: to nearest even, with denormal operands and results flushed
+ * whatever the shader's denorm mode. */
+static uint32_t
+fold_lowered_fadd(uint32_t x, uint32_t y, unsigned exec_mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fp32 rtz fadd");
+   b.shader->info.float_controls_execution_mode = exec_mode;
+   nir_def *r = nir_fadd(&b, nir_imm_int(&b, x), nir_imm_int(&b, y));
+   nir_intrinsic_instr *store = agx_test_store_output(
+      &b, r, nir_imm_int(&b, 0), nir_type_float32, FRAG_RESULT_DATA0);
+   agx_nir_lower_denorm_preserve(b.shader);
+   EXPECT_TRUE(agx_nir_lower_fp32_rtz(b.shader));
+
+   b.shader->info.float_controls_execution_mode =
+      FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+   bool progress;
+   do {
+      progress = nir_opt_constant_folding(b.shader);
+      progress |= nir_opt_copy_prop(b.shader);
+      progress |= nir_opt_dead_cf(b.shader);
+      progress |= nir_opt_dce(b.shader);
+      progress |= nir_opt_remove_phis(b.shader);
+   } while (progress);
+   nir_validate_shader(b.shader, "fp32 rtz fadd");
+
+   uint32_t result = 0;
+   EXPECT_TRUE(nir_src_is_const(store->src[0]));
+   if (nir_src_is_const(store->src[0]))
+      result = nir_src_as_uint(store->src[0]);
+   ralloc_free(b.shader);
+   return result;
+}
+
+/* mesa#2229: x + -FLT_MAX that falls exactly halfway between two floats in
+ * [2^127, 2^128) and rounds to nearest away from zero. TwoSum's v = s - x is
+ * then the tie FLT_MAX + 2^103, which rounds to infinity, and the residual is
+ * NaN. Whether the NaN's sign hid the step back depends on the ALU's default
+ * NaN, so both signs are checked, along with non-tie neighbours, other ties
+ * near FLT_MAX, and large and far-apart operands. */
+TEST(Fp32Rtz, FaddTieAgainstFltMax)
+{
+   ASSERT_EQ(std::fegetround(), FE_TONEAREST);
+
+   EXPECT_EQ(fold_lowered_fadd(0x7ed408b7u, 0xff7fffffu,
+                               FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32),
+             0xff15fba3u);
+   EXPECT_EQ(fold_lowered_fadd(0xfed408b7u, 0x7f7fffffu,
+                               FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32),
+             0x7f15fba3u);
+
+   std::vector<std::pair<uint32_t, uint32_t>> cases = {
+      {0x7ed408b7u, 0xff7fffffu}, /* mesa#2229: tie, nearest is away */
+      {0x7ed408b5u, 0xff7fffffu}, /* tie, nearest is toward zero */
+      {0x7ed408b6u, 0xff7fffffu}, /* exact neighbours */
+      {0x7ed408b8u, 0xff7fffffu},
+      {0x7ed408b5u, 0xff7ffffeu}, /* ties against FLT_MAX - 1 ulp */
+      {0x7ed408b7u, 0xff7ffffeu},
+      {0x7e800003u, 0xff7fffffu}, /* ties at the ends of x's binade */
+      {0x7e800001u, 0xff7fffffu},
+      {0x7ec00001u, 0xff7fffffu},
+      {0x7e7fffffu, 0xff7fffffu},
+      {0x7effffffu, 0xff7fffffu}, /* exact, a binade lower */
+      {0x73000000u, 0xff7fffffu}, /* 2^103: tie */
+      {0x72ffffffu, 0xff7fffffu},
+      {0x75000000u, 0xff7fffffu},
+      {0x7f000000u, 0xff7fffffu},
+      {0x7f7fffffu, 0xff7fffffu},
+      {0x7f7fffffu, 0x7f7fffffu},
+      {0x7f7fffffu, 0x7f7ffffeu},
+      {0x7f7fffffu, 0x73000000u}, /* FLT_MAX + 2^103: nearest overflows */
+      {0x7f7fffffu, 0x3f800000u},
+      {0x7f7fffffu, 0xbf800000u},
+      {0x7f7fffffu, 0x80800000u},
+      {0x7f7fffffu, 0x80000001u},
+      {0x7f7fffffu, 0x807fffffu},
+      {0x7f7fffffu, 0x00000001u},
+      {0x7f7fffffu, 0x00000000u},
+      {0x7f7fffffu, 0x80000000u},
+      {0x7f7fffffu, 0x7f800000u},
+      {0x7f7fffffu, 0xff800000u},
+      {0x7f7fffffu, 0x7fc00000u},
+      /* DifferentialAddMulFmaAndIntWithFtz32Emulation's fadd inputs. */
+      {f2u(0x1p-123f - 0x1p-147f), 0x0dc00000u},
+      {0x3f800000u, 0xb0800000u},
+      {0x3f800000u, 0x30800000u},
+      {0x7f800000u, 0x3f800000u},
+      {0x3f800000u, 0xbf800000u},
+      {0x80000000u, 0x80000000u},
+      {0x00800000u, 0x80000001u},
+      {0x00800000u, 0x80800000u},
+   };
+
+   /* Every exponent in which x can tie against FLT_MAX: x == 2^103 modulo
+    * 2^104, so FLT_MAX - x is an odd multiple of 2^103 in [2^127, 2^128). */
+   Rng rng;
+   for (uint32_t e = 231; e <= 253; e++) {
+      for (int i = 0; i < 8; i++) {
+         uint32_t tie_bit = 1u << (253 - e);
+         uint32_t m = (rng.next32() & 0x7fffffu & ~(2 * tie_bit - 1)) | tie_bit;
+         uint32_t x = (e << 23) | m;
+         cases.push_back({x, 0xff7fffffu});
+         cases.push_back({x + 1, 0xff7fffffu});
+         cases.push_back({x - 1, 0xff7fffffu});
+      }
+   }
+   /* Large operands of both signs near FLT_MAX. */
+   for (int i = 0; i < 300; i++) {
+      uint32_t x =
+         rng.make_f32(100 + (int)(rng.next32() % 28), rng.rand_mant(), false);
+      uint32_t y =
+         rng.make_f32(120 + (int)(rng.next32() % 8), rng.rand_mant(), true);
+      cases.push_back({x, y});
+   }
+
+   const struct {
+      const char *name;
+      unsigned mode;
+      bool flushes;
+   } variants[] = {
+      {"denorm_none", 0, true},
+      {"denorm_flush", FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32, true},
+      {"denorm_preserve", FLOAT_CONTROLS_DENORM_PRESERVE_FP32, false},
+   };
+
+   for (const auto &v : variants) {
+      SCOPED_TRACE(v.name);
+      const unsigned mode = FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32 | v.mode;
+      unsigned failed = 0;
+      for (const auto &c : cases) {
+         /* Both operand orders and both signs. */
+         for (uint32_t neg : {0u, 0x80000000u}) {
+            const uint32_t x = c.first ^ neg, y = c.second ^ neg;
+            for (const auto &in :
+                 {std::make_pair(x, y), std::make_pair(y, x)}) {
+               uint32_t got = fold_lowered_fadd(in.first, in.second, mode);
+               uint32_t exp =
+                  ref_op_rtz(nir_op_fadd, in.first, in.second, 0, v.flushes);
+               bool ok = got == exp || (is_nan_u32(got) && is_nan_u32(exp));
+               if (!ok && failed++ < 8) {
+                  ADD_FAILURE()
+                     << std::hex << "0x" << in.first << " + 0x" << in.second
+                     << " got 0x" << got << ", RTZ 0x" << exp;
+               }
+            }
+         }
+      }
+      EXPECT_EQ(failed, 0u) << "of " << cases.size() * 4;
    }
 }
 
