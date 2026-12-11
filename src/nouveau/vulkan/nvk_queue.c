@@ -819,6 +819,9 @@ nvk_queue_create_unlisted(struct nvk_device *dev,
 void
 nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
 {
+   /* Stop runtime traversal and submit workers while the driver state is live. */
+   vk_queue_finish(&queue->vk);
+
    nvk_mem_stream_sync(dev, &queue->push_stream, queue->exec_ctx);
    nvk_mem_stream_finish(dev, &queue->push_stream);
    if (queue->draw_cb0 != NULL) {
@@ -833,6 +836,5 @@ nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
       nvkmd_ctx_destroy(queue->bind_ctx);
    if (queue->exec_ctx != NULL)
       nvkmd_ctx_destroy(queue->exec_ctx);
-   vk_queue_finish(&queue->vk);
    vk_free(&dev->vk.alloc, queue);
 }
