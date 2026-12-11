@@ -1387,16 +1387,57 @@ TEST(Tilebuffer, G18GNativeMixedEpilogMask)
    EXPECT_EQ(agx_g18g_native_mixed_eot_class(PIPE_FORMAT_B10G10R10A2_UNORM), 3);
    EXPECT_EQ(agx_g18g_native_mixed_eot_class(PIPE_FORMAT_A4R4G4B4_UNORM), 1);
 
-   /* Layered and multisample layouts stay excluded. */
+   /* Default (Gallium-shared) native-mixed helpers keep layered layouts
+    * excluded; Borealis's layered helpers admit 1x layered layouts up to
+    * 32 B/sample (32 KiB at 32x32) and exclude >32 B/sample and MSAA. */
    struct agx_tilebuffer_layout layered_tib =
       agx_build_tilebuffer_layout_resident(rgba8, 3, 1, true, 32, 32768, 2048,
                                            0);
+   EXPECT_EQ(agx_g18g_native_mixed_mask(&layered_tib), 0u);
    EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&layered_tib), 0u);
+   EXPECT_EQ(agx_g18g_native_mixed_layered_mask(&layered_tib), 0u);
+   EXPECT_EQ(agx_g18g_native_mixed_layered_epilog_mask(&layered_tib), 0x7u);
+
+   enum pipe_format layered_uint[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8G8B8A8_UINT,
+      PIPE_FORMAT_R8G8B8A8_UINT,
+      PIPE_FORMAT_R8G8B8A8_UINT,
+      PIPE_FORMAT_R8G8B8A8_UINT,
+   };
+   EXPECT_EQ(agx_g18g_native_mixed_tile_bytes(layered_uint, 4, 1, true, false),
+             0u);
+   EXPECT_EQ(
+      agx_g18g_native_mixed_layered_tile_bytes(layered_uint, 4, 1, true, false),
+      16u * 32u * 32u);
+   struct agx_tilebuffer_layout layered_uint_tib =
+      agx_build_tilebuffer_layout_g18_mixed_layered(layered_uint, 4, true);
+   EXPECT_TRUE(layered_uint_tib.layered);
+   EXPECT_EQ(agx_g18g_native_mixed_mask(&layered_uint_tib), 0u);
+   EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&layered_uint_tib), 0u);
+   EXPECT_EQ(agx_g18g_native_mixed_layered_mask(&layered_uint_tib), 0xfu);
+   EXPECT_EQ(agx_g18g_native_mixed_layered_epilog_mask(&layered_uint_tib),
+             0xfu);
+
+   enum pipe_format layered_wide[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+   };
+   EXPECT_EQ(
+      agx_g18g_native_mixed_layered_tile_bytes(layered_wide, 5, 1, true, true),
+      0u);
+   struct agx_tilebuffer_layout layered_wide_tib =
+      agx_build_tilebuffer_layout_g18_mixed_layered(layered_wide, 5, true);
+   EXPECT_EQ(agx_g18g_native_mixed_layered_mask(&layered_wide_tib), 0u);
+   EXPECT_EQ(agx_g18g_native_mixed_layered_epilog_mask(&layered_wide_tib), 0u);
 
    struct agx_tilebuffer_layout msaa_tib =
       agx_build_tilebuffer_layout_resident(rgba8, 3, 4, false, 64, 65536, 2048,
                                            0);
    EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&msaa_tib), 0u);
+   EXPECT_EQ(agx_g18g_native_mixed_layered_epilog_mask(&msaa_tib), 0u);
 
    /* Genuine mixed layouts match both masks. */
    enum pipe_format mixed[AGX_MAX_RENDER_TARGETS] = {

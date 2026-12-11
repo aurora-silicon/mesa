@@ -3083,6 +3083,81 @@ test_g18g_ms_mrt_mixed_and_octa(void)
 }
 
 static int
+test_g18g_layered_native_mixed_bg(void)
+{
+   const struct agx_device dev = {
+      .chip = AGX_CHIP_G18G,
+      .params = {
+         .gpu_generation = 18,
+         .gpu_variant = 'G',
+      },
+   };
+
+   const enum pipe_format sets[2][4] = {
+      {
+         PIPE_FORMAT_R8G8B8A8_UINT,
+         PIPE_FORMAT_R8G8B8A8_UINT,
+         PIPE_FORMAT_R8G8B8A8_UINT,
+         PIPE_FORMAT_R8G8B8A8_UINT,
+      },
+      {
+         PIPE_FORMAT_R8G8B8A8_UINT,
+         PIPE_FORMAT_R16G16B16A16_FLOAT,
+         PIPE_FORMAT_R32_FLOAT,
+         PIPE_FORMAT_R8G8B8A8_SRGB,
+      },
+   };
+   for (unsigned s = 0; s < ARRAY_SIZE(sets); ++s) {
+      CHECK(agx_g18g_native_mixed_tile_bytes(sets[s], 4, 1, true, false) == 0);
+      CHECK(agx_g18g_native_mixed_layered_tile_bytes(sets[s], 4, 1, true,
+                                                     false) > 0);
+      struct agx_tilebuffer_layout tib =
+         agx_build_tilebuffer_layout_g18_mixed_layered(sets[s], 4, true);
+      CHECK(tib.layered && tib.sample_size_B <= 32);
+      CHECK(agx_g18g_native_mixed_mask(&tib) == 0u);
+      CHECK(agx_g18g_native_mixed_layered_mask(&tib) == 0xfu);
+
+      /* Unflagged (non-mixed_mrt) layered background stays refused. */
+      struct agx_bg_eot_key unflagged = {
+         .tib = tib,
+         .mixed_mrt = false,
+      };
+      for (unsigned rt = 0; rt < 4; ++rt)
+         unflagged.op[rt] = AGX_BG_LOAD;
+      struct agx_shader_part refused = {0};
+      CHECK(!agx_compile_background_shader(&dev, &unflagged, &refused));
+      free(refused.binary);
+
+      for (unsigned mode = 0; mode < 3; ++mode) {
+         struct agx_bg_eot_key bg = {
+            .tib = tib,
+            .mixed_mrt = true,
+         };
+         for (unsigned rt = 0; rt < 4; ++rt) {
+            if (mode == 0)
+               bg.op[rt] = AGX_BG_LOAD;
+            else if (mode == 1)
+               bg.op[rt] = AGX_BG_CLEAR;
+            else
+               bg.op[rt] = (rt & 1) ? AGX_BG_LOAD : AGX_BG_CLEAR;
+         }
+         const bool expect_txf = mode != 1;
+         if (mode != 0)
+            bg.reserved_preamble = (expect_txf ? 8 : 4) + 8 * 4;
+         struct agx_shader_part part = {0};
+         CHECK(agx_compile_background_shader(&dev, &bg, &part));
+         CHECK(part.info.binary_size > 0 && part.info.agx3_staging_known &&
+               !part.info.has_preamble &&
+               part.info.push_count == bg.reserved_preamble &&
+               part.info.uses_txf == expect_txf);
+         free(part.binary);
+      }
+   }
+
+   return 0;
+}
+
+static int
 test_g18g_ms_mrt_rgb565(void)
 {
    const struct agx_device dev = {
@@ -3179,6 +3254,7 @@ main(void)
        test_g18g_ms_mrt_rgba8_and_sparse() ||
        test_g18g_ms_mrt_mixed_and_octa() ||
        test_g18g_native_mixed_norm16_eot() ||
+       test_g18g_layered_native_mixed_bg() ||
        test_g18g_ms_mrt_rgb565())
       return 1;
 
