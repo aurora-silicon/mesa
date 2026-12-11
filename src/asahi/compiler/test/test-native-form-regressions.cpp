@@ -10117,3 +10117,59 @@ TEST(AGX3NativeFormRegressions, Materialize16BitShiftImmediateSrc1)
       ralloc_free(b.shader);
    }
 }
+
+TEST(NativeForms, G18GSecondaryFragmentLayerIdUsesBackgroundSR)
+{
+   for (bool secondary : {true, false}) {
+      SCOPED_TRACE(secondary);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "g18g_frag_layer_id");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *layer = nir_u2u32(&b, nir_load_layer_id(&b));
+      nir_store_global(&b, layer, base, .align_mul = 4);
+      agx_preprocess_nir_m5(b.shader);
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.emit_agx3d = true;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.no_preamble = true;
+      key.secondary = secondary;
+      key.g17p_emrt = false;
+      key.fs.nr_samples = 2;
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+
+      const uint8_t *code = static_cast<const uint8_t *>(part.binary);
+      unsigned off = 0;
+      bool saw_bg_layer_sr = false;
+      bool saw_grid_z_sr = false;
+      while (off < part.info.main_size) {
+         const int len =
+            agx3d_instr_length(code + off, part.info.main_size - off, NULL);
+         ASSERT_GT(len, 0) << "failed to step AGX3D instruction at " << off;
+         uint64_t f[AGX3_MAX_FIELDS] = {};
+         if (agx3_decode(&agx3d_table, code + off, (unsigned)len,
+                         AGX3_MN_rld, f) >= 0) {
+            if (f[21] == 12)
+               saw_bg_layer_sr = true;
+            else if (f[21] == 28)
+               saw_grid_z_sr = true;
+         }
+         off += (unsigned)len;
+      }
+
+      if (secondary) {
+         EXPECT_TRUE(saw_bg_layer_sr);
+         EXPECT_FALSE(saw_grid_z_sr);
+      } else {
+         EXPECT_FALSE(saw_bg_layer_sr);
+         EXPECT_TRUE(saw_grid_z_sr);
+      }
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}

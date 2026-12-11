@@ -452,13 +452,16 @@ agx_compile_background_shader(const struct agx_device *dev,
    /* Native464's resident multi-target MS background owns a combined
     * class252 transaction. The packer validates every sample/partition and
     * emits its single acquire, without generic per-store class12 releases.
-    * Preserve the established single-target MS dependency path above. */
+    * Borealis (key->mixed_mrt) uses the same resident background protocol
+    * for layered 2x/4x MSAA passes within the 48-byte / 96 KiB MSAA tile
+    * budget; Gallium (mixed_mrt=false) stays on the existing non-layered MS
+    * MRT mask. Preserve the established single-target MS dependency path above. */
    if (dev->chip == AGX_CHIP_G18G && background_targets >= 2 &&
        ((background_targets <= 3 &&
          util_bitcount(agx_g18g_ms_mrt_mask(&key->tib)) == background_targets) ||
         (key->mixed_mrt &&
          (key->tib.nr_samples == 2 || key->tib.nr_samples == 4) &&
-         !key->tib.layered && !agx_tilebuffer_spills(&key->tib))))
+         !agx_tilebuffer_spills(&key->tib))))
       compiler_key.fs.ignore_tib_dependencies = true;
    /* A reload binds texture/sampler pointers in u0..7. A mixed G18
     * background must place clear values after both pointers. */
