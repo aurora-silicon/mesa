@@ -15340,6 +15340,19 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    if (has_loops)
       agx_factor_loop_mac(nir);
 
+   if (m5 && !g18_scans) {
+      bool affine_sel = false;
+      NIR_PASS(affine_sel, nir, agx_nir_opt_uniform_affine_bcsel);
+      if (affine_sel) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
    /* Lower fmin/fmax before optimizing preambles so we can see across uniform
     * expressions. Do it after nir_opt_reassociate because nir_opt_reassociate
     * should work on unlowered fmin/fmax.
