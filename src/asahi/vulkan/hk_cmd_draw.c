@@ -7421,7 +7421,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       clear_count++;
 
    const bool clear_spills =
-      agx_chip_native_or_m5(dev->dev.chip) &&
+      hk_chip_clears_spilled_attachments_by_draw(dev->dev.chip) &&
       agx_tilebuffer_spills(&render->tilebuffer);
 
    /* A G17P multisample tilebuffer wider than eight bytes per sample cannot

@@ -114,6 +114,12 @@ struct hk_addr_range {
 #define HK_G17P_RT_KERNEL_FEATURES                                             \
    (DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS | DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)
 
+static inline bool
+hk_chip_clears_spilled_attachments_by_draw(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}
+
 /* Whether the device exposes VK_EXT_mesh_shader on the GEN1 native mesh path
  * (native mesh, software task). On G15/G16G this requires the kernel to
  * advertise DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT so tiler-heap and cross-client

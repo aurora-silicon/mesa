@@ -215,6 +215,16 @@ main(void)
    assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G14X));
    assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G15P));
 
+   /* Background programs skip spilled attachment clears on every AGX3 path
+    * (including G18G), so hk_begin_rendering() must emit draw-based clears
+    * for spilled attachments on those exact same chips. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(hk_chip_clears_spilled_attachments_by_draw(elide_chips[i]));
+   assert(hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G18G));
+   assert(!hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G13G));
+   assert(!hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G14X));
+   assert(!hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G15P));
+
    /* Native AGX3 (Gen9: G15/G16/G17P), G17G (M5), and G18G (M6) derive
     * border color swizzling from the VkImageView without requiring a sampler
     * component mapping; AGX2 and other HAL300 chips (G17S/C/D) stay false. */
