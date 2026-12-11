@@ -7249,8 +7249,10 @@ hk_agx3_predict_compute_root_va(struct hk_cmd_buffer *cmd,
       return false;
 
    const struct hk_uploader *up =
-      agx_chip_is_agx3_single_die(dev->dev.chip) ? &cmd->uploader.root
-                                                 : &cmd->uploader.main;
+      (agx_chip_is_agx3_single_die(dev->dev.chip) ||
+       dev->dev.chip == AGX_CHIP_G18G)
+         ? &cmd->uploader.root
+         : &cmd->uploader.main;
    const uint32_t off = align(up->offset, 8u);
    if (up->map != NULL && off <= up->capacity &&
        root_size <= up->capacity - off) {

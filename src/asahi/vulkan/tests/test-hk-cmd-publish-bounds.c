@@ -580,6 +580,46 @@ test_root_bo_small_hole_deferred_bounds(void)
    printf("PASS test_root_bo_small_hole_deferred_bounds\n");
 }
 
+static void
+test_g18g_cached_cmd_memory_and_uploaders(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+   f.dev.dev.chip = AGX_CHIP_G18G;
+
+   assert(hk_g17p_cached_cmd_memory(&f.dev.dev));
+
+   /* Control-stream roots allocate from uploader.streams (stream_only BO). */
+   struct agx_ptr s_ptr = hk_pool_cs_alloc(&f.cmd, 4096, 1024);
+   assert(s_ptr.cpu != NULL && s_ptr.gpu != 0);
+   struct hk_cmd_bo *s_bo = f.cmd.uploader.streams.current_bo;
+   assert(s_bo && s_bo->stream_only && !s_bo->stream_linked);
+   assert(f.cmd.uploader.main.current_bo == NULL);
+
+   /* Root descriptor tables allocate from CPU-cached uploader.root and reuse
+    * identical uploads without allocating a second root. */
+   reset_flushes();
+   f.cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS;
+   f.cmd.state.cs.descriptors.generation = 1;
+   uint64_t r1 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r1 != 0);
+   struct hk_cmd_bo *root_bo = f.cmd.uploader.root.current_bo;
+   assert(root_bo != NULL && f.cmd.uploader.root.cpu_cached);
+   assert(f.cmd.uploader.root.needs_clean);
+   assert(flush_count == 0);
+
+   uint64_t r2 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r2 == r1);
+
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1);
+   assert(flush_count >= 1);
+   assert(!f.cmd.uploader.root.needs_clean);
+
+   fixture_fini(&f);
+   printf("PASS test_g18g_cached_cmd_memory_and_uploaders\n");
+}
+
 int
 main(void)
 {
@@ -588,5 +628,6 @@ main(void)
    test_per_bo_stream_linked_isolation();
    test_root_bo_inline_vs_deferred_bounds();
    test_root_bo_small_hole_deferred_bounds();
+   test_g18g_cached_cmd_memory_and_uploaders();
    return 0;
 }

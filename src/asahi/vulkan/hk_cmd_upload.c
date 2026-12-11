@@ -10,7 +10,7 @@
 static inline bool
 hk_upload_caches_enabled(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip) ||
+   return agx_chip_agx3_path(chip) ||
           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
 }
 
@@ -54,7 +54,8 @@ hk_pool_root_alloc(struct hk_cmd_buffer *cmd, uint32_t size,
                    uint32_t alignment, bool *cpu_cached_out)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_is_agx3_single_die(dev->dev.chip))
+   if (!agx_chip_is_agx3_single_die(dev->dev.chip) &&
+       dev->dev.chip != AGX_CHIP_G18G)
       return hk_pool_alloc_from_cached(cmd, &cmd->uploader.main, size,
                                        alignment, HK_CMD_BO_MAIN,
                                        cpu_cached_out);
