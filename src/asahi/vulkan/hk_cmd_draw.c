@@ -16235,17 +16235,20 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       }
    }
 
-   /* Single-sample G18 word-MRT layouts whose formats all belong to the
-    * native1130 set share the exact same tile layout (offsets and sample size)
-    * as native1130. When a draw carries a partial or empty write mask (for
-    * example dynamic colorWriteEnable=false alongside a partial channel mask),
-    * use the native1130 epilog path so empty-mask targets are skipped instead
-    * of emitting preserve_zero_mask reloads that mix loads with partial
-    * stores on 3+ targets. */
+   /* Single-sample G18 word-MRT and raw32-MRT layouts whose formats all belong
+    * to the native1130 set share the exact same tile layout (offsets and sample
+    * size) as native1130. When a draw carries a partial or empty write mask
+    * (for example dynamic colorWriteEnable=false alongside a partial channel
+    * mask), use the native1130 epilog path so empty-mask targets are skipped
+    * and partial-mask stores use native1130 tile forms instead of emitting
+    * preserve_zero_mask reloads that mix loads with partial stores on 3+
+    * targets. */
    key->epilog.g18_native_mixed =
       agx_chip_has_cap(dev->dev.chip, AGX_CAP_NATIVE_MIXED_EPILOG) &&
       (agx_g18g_native_mixed_layered_mask(in->tib) != 0 ||
-       (has_masked_rt && agx_g18g_word_mrt_mask(in->tib) != 0 &&
+       (has_masked_rt &&
+        (agx_g18g_word_mrt_mask(in->tib) != 0 ||
+         agx_g18g_raw32_mrt_mask(in->tib) != 0) &&
         agx_g18g_native_mixed_layered_epilog_mask(in->tib) != 0));
 
    if (fs && fs->local_read_nir && hk_local_read_tilebuffer(dev->dev.chip) &&
