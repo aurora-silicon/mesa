@@ -190,6 +190,10 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       fprintf(stderr, "DRM_IOCTL_AURORA_GET_INFO failed: %m\n");
       return -errno;
    }
+   const uint64_t span_caps = DRM_AURORA_FEAT_EXACT_RENDER_PREFIX |
+                              DRM_AURORA_FEAT_EXACT_RENDER_PRIOR |
+                              DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
+   dev->cross_pair_spans = (info.feat_compat & span_caps) == span_caps;
    st->info = info;
 
    struct drm_asahi_params_global *p = buf;
@@ -645,6 +649,8 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
       slot->queue_id = v2.queue_id;
       slot->ring_bytes = v2.ring_bytes;
       slot->prod_bytes = 0;
+      slot->render_ord = 0;
+      slot->render_ord_lost = false;
       slot->ring = ring_map;
       slot->progress = prog_map;
       simple_mtx_unlock(&st->queues_lock);
@@ -769,6 +775,44 @@ agx_aurora_v2_names_helper(const uint8_t *ptr, const uint8_t *end)
    return false;
 }
 
+/* A compute command's prior_render, or a render command's frag_prior_render
+ * or ta_prior_render, from its render barrier (vdm_barrier, ta_vdm_barrier)
+ * and exact prior (prior_vdm, ta_prior_vdm): 0 waits for no render, 1 for
+ * every earlier render of the queue, and with
+ * DRM_AURORA_FEAT_EXACT_RENDER_PREFIX for a compute command, or
+ * DRM_AURORA_FEAT_EXACT_RENDER_PRIOR for a render command (`exact`),
+ * DRM_AURORA_PRIOR_ORDINAL | n for the queue's renders 1 to n only.
+ *
+ * `base` is the queue's render ordinal before this submission and `cur` the
+ * one before this command, both as the kernel numbers the ring. A barrier N
+ * names this submission's first N renders, ordinal base + N; 0 names every
+ * render of earlier submissions and stays 1, as before. prior_vdm is the
+ * kernel queue's ordinal Borealis counts with DRM_ASAHI_FEATURE_EXACT_PRIOR_
+ * BARRIERS, and names only renders of earlier submissions (hk_sync.c
+ * resolve_one(), hk_drm_rebase_prior()): one past `base` does not match this
+ * count, and the command waits for every earlier render. So does a prefix of
+ * every earlier render, an empty one, or one past `cur`, which the kernel
+ * refuses. */
+uint64_t
+agx_aurora_v2_prior_render(bool exact, uint64_t base, uint64_t cur,
+                           uint16_t barrier, uint64_t prior)
+{
+   if (barrier == DRM_ASAHI_BARRIER_NONE && prior == 0)
+      return 0;
+   if (!exact || barrier == 0 || prior > base)
+      return 1;
+
+   uint64_t target = prior;
+   if (barrier != DRM_ASAHI_BARRIER_NONE) {
+      if (base > UINT64_MAX - barrier)
+         return 1;
+      target = MAX2(target, base + barrier);
+   }
+   if (target == 0 || target >= cur || (target & DRM_AURORA_PRIOR_ORDINAL))
+      return 1;
+   return DRM_AURORA_PRIOR_ORDINAL | target;
+}
+
 static int
 agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                      struct agx_submit_virt *virt)
@@ -831,6 +875,21 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    uint32_t saved_prod = q->prod_bytes;
    int ret = 0;
 
+   /* The kernel numbers the queue's render packets in ring order
+    * (DRM_AURORA_FEAT_EXACT_RENDER_PREFIX): render_ord counts those written
+    * before saved_prod, and `ord` this submission's on top. */
+   const bool exact_prefix =
+      (st->info.feat_compat & DRM_AURORA_FEAT_EXACT_RENDER_PREFIX) &&
+      !q->render_ord_lost;
+   /* drm/aurora 3.3 takes the same prefixes in a render packet's
+    * ta_prior_render and frag_prior_render
+    * (DRM_AURORA_FEAT_EXACT_RENDER_PRIOR). Without the bit, those keep the
+    * booleans of before: a 3.2 kernel refuses a prefix there. */
+   const bool exact_render_prior =
+      exact_prefix && dev->cross_pair_spans;
+   const uint64_t base_ord = q->render_ord;
+   uint64_t ord = base_ord;
+
    /* DRM_ASAHI_SET_COMPUTE_RESOURCES replaces the program list for the
     * following compute commands of this submit (an empty list clears it).
     * Each compute packet carries the current list as DRM_AURORA_SUB_RESOURCES,
@@ -853,6 +912,9 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       st->info.feat_compat & DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
    const uint8_t *fatt = NULL;
    uint32_t fatt_count = 0;
+   /* Only a bounded suffix is worth scanning. Longer gaps keep the broad
+    * dependency. Every element we consult was written in this submission. */
+   struct drm_asahi_attachment recent[8];
 
    while (ptr + sizeof(struct drm_asahi_cmd_header) <= end) {
       struct drm_asahi_cmd_header hdr;
@@ -1017,23 +1079,28 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             prior_cdm = rp.prior_cdm;
          }
 
-         bool has_frag_render =
-            (hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE) || (prior_vdm != 0);
+         /* The renders before this one in the ring are base_ord + the ones
+          * this submission wrote so far, `ord`: a prefix names some of
+          * them, never this render. */
+         const uint64_t frag_render = agx_aurora_v2_prior_render(
+            exact_render_prior, base_ord, ord, hdr.vdm_barrier, prior_vdm);
+         uint64_t ta_render =
+            (st->info.hal_generation >= 300 ||
+             !(r.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS))
+               ? frag_render
+               : 0;
          bool has_frag_compute =
             (hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE) || (prior_cdm != 0);
-         bool has_ta_render =
-            has_frag_render &&
-            (st->info.hal_generation >= 300 ||
-             !(r.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS));
          bool has_ta_compute = has_frag_compute;
 
          if (r.flags & DRM_ASAHI_RENDER_STAGE_PREFIXES) {
             if (hdr.size >= sizeof(struct drm_asahi_cmd_render_staged)) {
                struct drm_asahi_cmd_render_staged rs;
                memcpy(&rs, ptr, sizeof(rs));
-               has_ta_render =
-                  (rs.stage_prefixes.ta_vdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
-                  (rs.stage_prefixes.ta_prior_vdm != 0);
+               ta_render = agx_aurora_v2_prior_render(
+                  exact_render_prior, base_ord, ord,
+                  rs.stage_prefixes.ta_vdm_barrier,
+                  rs.stage_prefixes.ta_prior_vdm);
                has_ta_compute =
                   (rs.stage_prefixes.ta_cdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
                   (rs.stage_prefixes.ta_prior_cdm != 0);
@@ -1041,9 +1108,9 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                        sizeof(struct drm_asahi_cmd_render_with_stage_prefixes)) {
                struct drm_asahi_cmd_render_with_stage_prefixes rs;
                memcpy(&rs, ptr, sizeof(rs));
-               has_ta_render =
-                  (rs.ta_vdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
-                  (rs.ta_prior_vdm != 0);
+               ta_render = agx_aurora_v2_prior_render(
+                  exact_render_prior, base_ord, ord, rs.ta_vdm_barrier,
+                  rs.ta_prior_vdm);
                has_ta_compute =
                   (rs.ta_cdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
                   (rs.ta_prior_cdm != 0);
@@ -1058,8 +1125,25 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                (rs.ta_prior_cdm != 0);
          }
 
-         pkt.body.frag_prior_render = has_frag_render;
-         pkt.body.ta_prior_render = has_ta_render;
+         /* M5 orders the tiling kick behind the union of the two, so its
+          * tiling never waits for fewer renders than either names. */
+         pkt.body.frag_prior_render = frag_render;
+         pkt.body.ta_prior_render = ta_render;
+         if (exact_render_prior) {
+            struct drm_asahi_attachment cur = {0};
+            if (fatt_count == 1 && (r.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS) &&
+                !(r.flags & DRM_ASAHI_RENDER_SHADER_WRITES))
+               memcpy(&cur, fatt, sizeof(cur));
+
+            /* Only omit renders proved disjoint in this ioctl. A missing
+             * range breaks the proof, including across an ioctl boundary. */
+            if (!agx_aurora_disjoint_suffix(recent, ARRAY_SIZE(recent), &cur,
+                                           base_ord, ord, ta_render, frag_render)) {
+               pkt.body.ta_prior_render = !!ta_render;
+               pkt.body.frag_prior_render = !!frag_render;
+            }
+            recent[ord % ARRAY_SIZE(recent)] = cur;
+         }
          pkt.body.frag_prior_compute = has_frag_compute;
          pkt.body.ta_prior_compute = has_ta_compute;
 
@@ -1130,6 +1214,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             break;
          }
          agx_aurora_v2_ring_write(q, &pkt, sizeof(pkt));
+         ord++;
          if (emit_ts)
             agx_aurora_v2_ring_write(q, &ts_sub, sizeof(ts_sub));
          if (rres_sz) {
@@ -1228,8 +1313,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             prior_vdm = cp.prior_vdm;
             prior_cdm = cp.prior_cdm;
          }
-         pkt.body.prior_render =
-            hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE || prior_vdm != 0;
+         pkt.body.prior_render = agx_aurora_v2_prior_render(
+            exact_prefix, base_ord, ord, hdr.vdm_barrier, prior_vdm);
          pkt.body.prior_compute =
             hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE || prior_cdm != 0;
 
@@ -1326,8 +1411,15 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             __atomic_load_n(&q->progress->ring_cons, __ATOMIC_ACQUIRE);
          if ((err == ENOMEM || err == ENOSPC) && cons != saved_prod)
             err = EIO;
+         /* A refusal took none of the submission's renders: the count stays
+          * at base_ord. After any other failure, the kernel may have taken
+          * some, and the queue gives up exact prefixes. */
+         if (err != ENOMEM && err != ENOSPC)
+            q->render_ord_lost = true;
          q->prod_bytes = cons;
          errno = err;
+      } else {
+         q->render_ord = ord;
       }
    } else {
       q->prod_bytes = saved_prod;

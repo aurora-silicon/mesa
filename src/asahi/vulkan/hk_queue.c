@@ -583,6 +583,25 @@ asahi_append_fragment_attachments(struct hk_device *dev,
                                   struct util_dynarray *payload,
                                   const struct hk_cs *cs)
 {
+   if (dev->dev.cross_pair_spans) {
+      const bool full = cs->target_size && cs->cr.whole_attachments &&
+         cs->g17p_pass_begins && cs->g17p_pass_ends && !cs->m5_continued_pass &&
+         !cs->render_pack_members && cs->stats.cmds == 1;
+      const struct drm_asahi_attachment range = {
+         .pointer = cs->target_start, .size = cs->target_size,
+      };
+      const struct drm_asahi_cmd_header header = {
+         .cmd_type = DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS,
+         .size = full ? sizeof(range) : 0,
+         .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+         .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      };
+      util_dynarray_append(payload, header);
+      if (full)
+         util_dynarray_append(payload, range);
+      return;
+   }
+
    /* See asahi_append_compute_attachments(). */
    if (!agx_chip_native_or_g18g(dev->dev.chip))
       return;
@@ -2203,7 +2222,10 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                                  (has_g18_render_res
                                      ? sizeof(struct drm_asahi_cmd_render_g18)
                                      : sizeof(struct drm_asahi_cmd_render_staged));
-            if (native_attachments) {
+            if (dev->dev.cross_pair_spans) {
+               est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
+                                    sizeof(struct drm_asahi_attachment);
+            } else if (native_attachments) {
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
                   MIN2(cs->fragment_attachments.count,

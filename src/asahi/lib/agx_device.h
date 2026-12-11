@@ -203,6 +203,7 @@ struct agx_device {
    struct vdrm_device *vdrm;
    /* Pure v2.0 UAPI state (drivers/gpu/drm/aurora, aurora_drm.h) */
    struct agx_aurora_v2_state *aurora_v2;
+   bool cross_pair_spans;
    /* virtio: the host's count of failed commands (asahi_shmem::async_error),
     * NULL if the host doesn't publish it. */
    const uint32_t *async_errors;
