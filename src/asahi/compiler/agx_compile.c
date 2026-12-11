@@ -15519,9 +15519,16 @@ pre_preamble:
     * first nir_lower_int64 pass.
     */
    const bool late_single_block = agx_nir_is_single_block(nir);
-   if (!late_single_block)
+   if (!late_single_block) {
       NIR_PASS(pre_fuse_dirty, nir, nir_opt_peephole_select,
                &peephole_select_options);
+      bool undef_folded = false;
+      NIR_PASS(undef_folded, nir, nir_opt_undef);
+      if (undef_folded) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
    if (byte_indices)
       NIR_PASS(pre_fuse_dirty, nir, agx_nir_scalarize_int64);
    NIR_PASS(pre_fuse_dirty, nir, nir_lower_int64);
