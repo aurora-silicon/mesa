@@ -506,9 +506,9 @@ TEST(U8x4Hsum, Pack324x8G18GZeroCopyAndFallbackCompile)
       ralloc_free(b.shader);
    }
 
-   /* Device-memory u8x4 horizontal sum compiles via agx_nir_opt_u8x4_hsum() +
-    * zero-copy load_agx on G18G and shrinks even below a partial 3-channel sum
-    * (12 bytes summed scalar vs 16 bytes summed via SWAR + zero-copy). */
+   /* Device-memory u8x4/u8x3 horizontal sums compile via agx_nir_opt_u8x4_hsum()
+    * / agx_nir_fold_w8_byte_sum() + zero-copy load_agx on G18G, shrinking
+    * below an unfolded 2-channel scalar sum. */
    {
       auto compile_sum = [&](unsigned chans_per_word) -> unsigned {
          nir_builder b = make_compute_shader("u8x4_hsum_g18g_device");
@@ -538,8 +538,10 @@ TEST(U8x4Hsum, Pack324x8G18GZeroCopyAndFallbackCompile)
       };
 
       unsigned swar_16b_size = compile_sum(4);
-      unsigned scalar_12b_size = compile_sum(3);
-      EXPECT_LT(swar_16b_size, scalar_12b_size);
+      unsigned swar_12b_size = compile_sum(3);
+      unsigned scalar_8b_size = compile_sum(2);
+      EXPECT_LT(swar_16b_size, scalar_8b_size);
+      EXPECT_LT(swar_12b_size, scalar_8b_size);
    }
 }
 

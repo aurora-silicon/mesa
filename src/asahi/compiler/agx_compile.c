@@ -24942,9 +24942,8 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          }
       }
 
-      if ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-          !key->dev.emit_agx3d) {
+      if (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+          key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
          bool swar = false;
          NIR_PASS(swar, nir, agx_nir_fold_w8_byte_sum);
          if (swar) {
@@ -24964,16 +24963,17 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
                   nir_metadata_control_flow, NULL);
    }
 
+   const bool agx3_compute_opt =
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
    const bool agx3_native_compute =
-      (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-      !key->dev.emit_agx3d;
+      agx3_compute_opt && !key->dev.emit_agx3d;
 
-   if ((agx3_native_compute || agx2_compute_post) &&
+   if ((agx3_compute_opt || agx2_compute_post) &&
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
        !key->secondary) {
       bool reduced = false;
-      if (agx3_native_compute && nir->info.shared_size)
+      if (agx3_compute_opt && nir->info.shared_size)
          NIR_PASS(reduced, nir, agx_nir_opt_shared_tree_reduce);
       bool sunk = false;
       NIR_PASS(sunk, nir, agx_nir_opt_sink_single_lane_select);
@@ -24983,7 +24983,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
-   if ((agx3_native_compute || agx2_compute_post) &&
+   if ((agx3_compute_opt || agx2_compute_post) &&
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
        nir->info.shared_size && !key->secondary) {
       /* Match 32x32 FP32 shared-memory GEMM tiles whose K-chain ffmads carry
@@ -24998,7 +24998,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
 
       NIR_PASS(_, nir, agx_nir_opt_shared_flat_phase_cse);
 
-      if (agx3_native_compute) {
+      if (agx3_compute_opt) {
          bool packed = false;
          NIR_PASS(packed, nir, agx_nir_opt_shared_vec2);
          if (packed) {
