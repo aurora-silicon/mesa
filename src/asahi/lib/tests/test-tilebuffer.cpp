@@ -1486,6 +1486,65 @@ TEST(Tilebuffer, G18GNativeMixedEpilogMask)
       agx_build_tilebuffer_layout_g18_mixed(mixed_f16, 3);
    EXPECT_EQ(agx_g18g_native_mixed_mask(&mixed_f16_tib), 0x7u);
    EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&mixed_f16_tib), 0x7u);
+
+   /* Wide single-sample mixed layouts whose natural byte end is 88, 104, or
+    * 120 pad sample_size_B up to the next 16-byte wide_single step (96, 112,
+    * 128) so they remain admitted on the native1130 path without needing new
+    * kernel sample sizes (dEQP-VK.renderpasses.*.attachment.8.675). */
+   enum pipe_format mixed_88[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8G8B8A8_SRGB,
+      PIPE_FORMAT_R16G16_UINT,
+      PIPE_FORMAT_R16G16B16A16_SINT,
+      PIPE_FORMAT_R32G32B32A32_SINT,
+      PIPE_FORMAT_R32G32_UINT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   EXPECT_EQ(agx_g18g_native_mixed_tile_bytes(mixed_88, 8, 1, false, false),
+             96u * 32u * 32u);
+   EXPECT_EQ(agx_g18g_native_mixed_layered_tile_bytes(mixed_88, 8, 1, false,
+                                                      false),
+             96u * 32u * 32u);
+   struct agx_tilebuffer_layout mixed_88_tib =
+      agx_build_tilebuffer_layout_g18_mixed(mixed_88, 8);
+   EXPECT_EQ(mixed_88_tib.sample_size_B, 96u);
+   EXPECT_EQ(mixed_88_tib.tile_size, 32u * 32u);
+   EXPECT_EQ(agx_g18g_native_mixed_mask(&mixed_88_tib), 0xffu);
+   EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&mixed_88_tib), 0xffu);
+
+   enum pipe_format mixed_104[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   EXPECT_EQ(agx_g18g_native_mixed_tile_bytes(mixed_104, 7, 1, false, false),
+             112u * 32u * 32u);
+   struct agx_tilebuffer_layout mixed_104_tib =
+      agx_build_tilebuffer_layout_g18_mixed(mixed_104, 7);
+   EXPECT_EQ(mixed_104_tib.sample_size_B, 112u);
+   EXPECT_EQ(agx_g18g_native_mixed_mask(&mixed_104_tib), 0x7fu);
+
+   enum pipe_format mixed_120[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   EXPECT_EQ(agx_g18g_native_mixed_tile_bytes(mixed_120, 8, 1, false, false),
+             128u * 32u * 32u);
+   struct agx_tilebuffer_layout mixed_120_tib =
+      agx_build_tilebuffer_layout_g18_mixed(mixed_120, 8);
+   EXPECT_EQ(mixed_120_tib.sample_size_B, 128u);
+   EXPECT_EQ(agx_g18g_native_mixed_mask(&mixed_120_tib), 0xffu);
 }
 
 static void
