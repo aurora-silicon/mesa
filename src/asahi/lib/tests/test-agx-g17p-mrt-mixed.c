@@ -3009,6 +3009,40 @@ test_g18g_ms_mrt_mixed_and_octa(void)
       ralloc_free(b.shader);
    }
 
+   /* 5. Broadcast 2-target MSAA2/MSAA4 epilog with a leading class-1 depth
+    * export (wait_pix #1 -> zs_emit_agx3 -> signal_pix #1) before color stores
+    * compiles and packs cleanly on G18G. */
+   for (unsigned samples = 2; samples <= 4; samples += 2) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options,
+         "g18g_ms_mrt_broadcast_leading_zs");
+      nir_def *c0 = nir_load_exported_agx(&b, 4, 32, .base = 0);
+      nir_def *c1 = nir_load_exported_agx(&b, 4, 32, .base = 8);
+      nir_def *z = nir_load_exported_agx(&b, 1, 32, .base = 16);
+      nir_def *cov = nir_load_active_samples_agx(&b);
+      nir_store_zs_agx(&b, cov, z, nir_undef(&b, 1, 16), .base = 1);
+      nir_store_local_pixel_agx(&b, c0, cov, nir_undef(&b, 2, 16),
+                                .base = 0, .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R8_UNORM, .target = 0);
+      nir_store_local_pixel_agx(&b, c1, cov, nir_undef(&b, 2, 16),
+                                .base = 4, .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R8_UNORM, .target = 1);
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {
+         .dev = agx_gather_device_key(&dev),
+         .secondary = true,
+         .no_preamble = true,
+         .fs.nr_samples = samples,
+      };
+      BITSET_SET(key.g17p_tile_partitions, 0);
+      BITSET_SET(key.g17p_tile_partitions, 4);
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+      CHECK(part.info.binary_size > 0 && part.info.writes_sample_mask);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
    return 0;
 }
 
