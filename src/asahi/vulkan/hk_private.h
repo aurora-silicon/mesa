@@ -230,3 +230,15 @@ hk_dev_has_variable_sample_locations(const struct agx_device *dev)
           (dev->chip == AGX_CHIP_G18G &&
            (dev->params.features & DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS) != 0);
 }
+
+/* G18G layered 2x/4x MSAA 48-byte (96 KiB tile) renders require kernel
+ * admission support (DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B); older G18G
+ * kernels only admit 8- and 16-byte layered MSAA tiles, where a layout like
+ * 2x RGB565 + 1x RGBA8 stays 16 bytes (6+6+4) under the 32 KiB allocator
+ * instead of widening to 8+8+4 -> 24 -> 48 bytes. */
+static inline bool
+hk_dev_has_g18_layered_msaa_48b(const struct agx_device *dev)
+{
+   return dev->chip == AGX_CHIP_G18G &&
+          (dev->params.features & DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B) != 0;
+}

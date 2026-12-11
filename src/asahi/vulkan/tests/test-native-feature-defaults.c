@@ -1,6 +1,7 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  */
+#include "agx_tilebuffer.h"
 #include "hk_device.h"
 #include "hk_private.h"
 #include "hk_queue.h"
@@ -286,6 +287,45 @@ main(void)
       assert(hk_dev_has_variable_sample_locations(&g18_new));
       assert(hk_dev_has_sample_locations(&g14x_bit));
       assert(!hk_dev_has_variable_sample_locations(&g14x_bit));
+   }
+
+   /* G18G layered 48-byte MSAA tile budget is gated on kernel feature bit 55
+    * so older G18G kernels preserve 16-byte layouts (e.g. 2x RGB565 + RGBA8
+    * packs as 6+6+4 = 16B under 32B/32 KiB instead of 8+8+4 -> 24B -> 48B). */
+   static_assert(DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B == (1ULL << 55),
+                 "DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B matches kernel UAPI");
+   {
+      struct agx_device g18_old = {
+         .chip = AGX_CHIP_G18G,
+         .params.features = 0,
+      };
+      struct agx_device g18_new = {
+         .chip = AGX_CHIP_G18G,
+         .params.features = DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B,
+      };
+      struct agx_device g17g_bit = {
+         .chip = AGX_CHIP_G17G,
+         .params.features = DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B,
+      };
+      assert(!hk_dev_has_g18_layered_msaa_48b(&g18_old));
+      assert(hk_dev_has_g18_layered_msaa_48b(&g18_new));
+      assert(!hk_dev_has_g18_layered_msaa_48b(&g17g_bit));
+
+      const enum pipe_format mixed_565[3] = {
+         PIPE_FORMAT_R5G6B5_UNORM,
+         PIPE_FORMAT_R5G6B5_UNORM,
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+      };
+      for (unsigned samples = 2; samples <= 4; samples += 2) {
+         struct agx_tilebuffer_layout old_tib =
+            agx_build_tilebuffer_layout_resident(mixed_565, 3, samples, true,
+                                                 32, 32768, 2048, 0);
+         struct agx_tilebuffer_layout new_tib =
+            agx_build_tilebuffer_layout_resident(mixed_565, 3, samples, true,
+                                                 48, 98304, 2048, 0);
+         assert(!agx_tilebuffer_spills(&old_tib) && old_tib.sample_size_B == 16);
+         assert(!agx_tilebuffer_spills(&new_tib) && new_tib.sample_size_B == 24);
+      }
    }
 
    /* Hardware ASTC HDR decode is enabled across AGX2, native AGX3, M5,
