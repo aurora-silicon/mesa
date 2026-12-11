@@ -4328,13 +4328,13 @@ hk_tilebuffer_layout(const struct hk_device *dev, const VkFormat *vk_formats,
                                                               layered);
       }
    }
-   if (dev->dev.chip == AGX_CHIP_G18G && (samples == 2 || samples == 4) &&
-       !layered) {
+   if (dev->dev.chip == AGX_CHIP_G18G && (samples == 2 || samples == 4)) {
       struct agx_tilebuffer_layout tib =
-         agx_build_tilebuffer_layout_resident(formats, count, samples, false,
+         agx_build_tilebuffer_layout_resident(formats, count, samples, layered,
                                               48, 98304, 2048, resident_mask);
       /* The G18G kernel admits 8-, 16- and 48-byte MSAA samples (native464
-       * uses 48-byte samples in a 96 KiB tile at 32x32 2x / 32x16 4x). Pad
+       * uses 48-byte samples in a 96 KiB tile at 32x32 2x / 32x16 4x, and
+       * layered 2x/4x MSAA shares the same 8/16/48-byte envelope). Pad
        * intermediate 24-, 32- and 40-byte resident layouts up to 48 bytes. */
       if (!agx_tilebuffer_spills(&tib) && tib.sample_size_B > 16 &&
           tib.sample_size_B < 48) {

@@ -3228,7 +3228,76 @@ test_g18g_layered_msaa_mrt_bg(void)
          }
       }
 
-      /* Spilling layered MSAA layout stays refused for mixed_mrt BG. */
+      /* Resident 48-byte layered 2x/4x MSAA layouts (both 32-byte padded up to
+       * 48 and native 48-byte) compile cleanly for Borealis mixed_mrt BG. */
+      static const struct {
+         enum pipe_format fmts[AGX_MAX_RENDER_TARGETS];
+         unsigned count;
+         unsigned raw_sample_B;
+      } wide_sets[] = {
+         {
+            {
+               PIPE_FORMAT_R16G16B16A16_FLOAT,
+               PIPE_FORMAT_R16G16B16A16_FLOAT,
+               PIPE_FORMAT_R16G16B16A16_FLOAT,
+               PIPE_FORMAT_R16G16B16A16_FLOAT,
+            },
+            4,
+            32,
+         },
+         {
+            {
+               PIPE_FORMAT_R32G32B32A32_FLOAT,
+               PIPE_FORMAT_R32G32B32A32_FLOAT,
+               PIPE_FORMAT_R32G32B32A32_FLOAT,
+            },
+            3,
+            48,
+         },
+      };
+      for (unsigned w = 0; w < ARRAY_SIZE(wide_sets); ++w) {
+         struct agx_tilebuffer_layout wtib =
+            agx_build_tilebuffer_layout_resident(wide_sets[w].fmts,
+                                                 wide_sets[w].count, samples,
+                                                 true, 48, 98304, 2048, 0);
+         CHECK(wtib.layered && wtib.nr_samples == samples &&
+               !agx_tilebuffer_spills(&wtib) &&
+               wtib.sample_size_B == wide_sets[w].raw_sample_B &&
+               wtib.tile_size == (samples == 2 ? 32 * 32 : 32 * 16));
+         if (wtib.sample_size_B > 16 && wtib.sample_size_B < 48) {
+            wtib.sample_size_B = 48;
+            agx_tilebuffer_pack_usc(&wtib);
+         }
+         CHECK(wtib.sample_size_B == 48);
+
+         for (unsigned mode = 0; mode < 3; ++mode) {
+            struct agx_bg_eot_key bg = {
+               .tib = wtib,
+               .mixed_mrt = true,
+            };
+            for (unsigned rt = 0; rt < wide_sets[w].count; ++rt) {
+               if (mode == 0)
+                  bg.op[rt] = AGX_BG_LOAD;
+               else if (mode == 1)
+                  bg.op[rt] = AGX_BG_CLEAR;
+               else
+                  bg.op[rt] = (rt & 1) ? AGX_BG_LOAD : AGX_BG_CLEAR;
+            }
+            const bool expect_txf = mode != 1;
+            if (mode != 0)
+               bg.reserved_preamble = (expect_txf ? 8 : 4) + 8 * wide_sets[w].count;
+            struct agx_shader_part part = {0};
+            CHECK(agx_compile_background_shader(&dev, &bg, &part));
+            CHECK(part.info.binary_size > 0 && part.info.agx3_staging_known &&
+                  !part.info.has_preamble &&
+                  part.info.push_count == bg.reserved_preamble &&
+                  part.info.uses_txf == expect_txf);
+            free(part.binary);
+         }
+      }
+
+      /* Spilling layered MSAA layout stays refused for mixed_mrt BG even under
+       * the 48-byte / 96 KiB layered MSAA tile budget. */
       static const enum pipe_format spill_fmts[AGX_MAX_RENDER_TARGETS] = {
          PIPE_FORMAT_R32G32B32A32_FLOAT,
          PIPE_FORMAT_R32G32B32A32_FLOAT,
@@ -3237,7 +3306,7 @@ test_g18g_layered_msaa_mrt_bg(void)
       };
       struct agx_tilebuffer_layout spill_tib =
          agx_build_tilebuffer_layout_resident(spill_fmts, 4, samples, true,
-                                              32, 32768, 2048, 0);
+                                              48, 98304, 2048, 0);
       CHECK(spill_tib.layered && agx_tilebuffer_spills(&spill_tib));
       struct agx_bg_eot_key spill_bg = {
          .tib = spill_tib,
