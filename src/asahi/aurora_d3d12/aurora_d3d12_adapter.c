@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: MIT
  *
  * AuroraD3D12 adapter entry point (OpenAdapter12), capability reporting,
- * DDI table dispatch, WDDM 2.1 callback trampolines, and in-process
- * Honeykrisp device initialization sharing the D3D12 runtime's WDDM VM.
+ * DDI 0025..0094 table dispatch, WDDM 2.x callback trampolines, and in-process
+ * Honeykrisp Vulkan 1.4 multi-queue initialization sharing D3D12's WDDM VM.
  */
 
 #include "aurora_d3d12.h"
@@ -14,6 +14,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Verify exact WDK table layouts & strict size uniqueness across advertised DDI versions */
+_Static_assert(sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0025) == 92u * sizeof(void *), "DEVICE_CORE_0025 ptr count");
+_Static_assert(sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0040) == 96u * sizeof(void *), "DEVICE_CORE_0040 ptr count");
+_Static_assert(sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0054) == 114u * sizeof(void *), "DEVICE_CORE_0054 ptr count");
+_Static_assert(sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0075) == 121u * sizeof(void *), "DEVICE_CORE_0075 ptr count");
+_Static_assert(sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0088) == 122u * sizeof(void *), "DEVICE_CORE_0088 ptr count");
+
+_Static_assert(sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0025) == 53u * sizeof(void *), "CMDLIST_3D_0025 ptr count");
+_Static_assert(sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0040) == 58u * sizeof(void *), "CMDLIST_3D_0040 ptr count");
+_Static_assert(sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0054) == 65u * sizeof(void *), "CMDLIST_3D_0054 ptr count");
+_Static_assert(sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074) == 68u * sizeof(void *), "CMDLIST_3D_0074 ptr count");
+_Static_assert(sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094) == 70u * sizeof(void *), "CMDLIST_3D_0094 ptr count");
+
+_Static_assert(sizeof(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001) == 7u * sizeof(void *), "CMDQUEUE_0001 ptr count");
+_Static_assert(sizeof(D3D12DDI_RENDER_PASS_FUNCS_0043) == 2u * sizeof(void *), "RENDER_PASS_0043 ptr count");
+_Static_assert(sizeof(D3D12DDI_RENDER_PASS_FUNCS_0053) == 2u * sizeof(void *), "RENDER_PASS_0053 ptr count");
+_Static_assert(sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0089) == 124u, "OPTIONS_DATA_0089 size");
+_Static_assert(sizeof(D3D12DDI_SHADER_CAPS_0084) == 64u, "SHADER_CAPS_0084 size");
+_Static_assert(sizeof(D3D12DDIARG_BARRIER_0094) == 72u, "BARRIER_0094 stride");
 
 /* =========================================================================
  * Bounded diagnostic logger (C:\Windows\Temp\aurora_d3d12.log)
@@ -283,8 +303,181 @@ tramp_DestroyPagingQueueCb(HANDLE hDevice, CONST D3DDDI_DESTROYPAGINGQUEUE *pDat
    return dev->rt_callbacks.pfnDestroyPagingQueueCb(q, pData);
 }
 
+/* Thread-local GPU-side wait injected right before Honeykrisp's next WDDM
+ * SubmitCommand on this thread so D3D12 Queue::Wait(fence) orders Honeykrisp
+ * submissions strictly after D3D12Core's queue WDDM context. */
+static _Thread_local struct aurora_d3d12_device *g_tls_wait_dev;
+static _Thread_local D3DKMT_HANDLE g_tls_wait_sync;
+static _Thread_local uint64_t g_tls_wait_val;
+static _Thread_local HANDLE g_tls_wait_last_ctx;
+static _Thread_local bool g_tls_wait_consumed;
+static _Thread_local struct aurora_d3d12_device *g_tls_cap_dev;
+static _Thread_local HANDLE g_tls_cap_ctxs[8];
+static _Thread_local uint32_t g_tls_cap_count;
+
+void
+aurora_d3d12_set_pending_submit_wait(struct aurora_d3d12_device *dev,
+                                     D3DKMT_HANDLE sync_obj,
+                                     uint64_t value)
+{
+   g_tls_wait_dev = dev;
+   g_tls_wait_sync = sync_obj;
+   g_tls_wait_val = value;
+   g_tls_wait_last_ctx = NULL;
+   g_tls_wait_consumed = false;
+}
+
+bool
+aurora_d3d12_clear_pending_submit_wait(void)
+{
+   bool consumed = g_tls_wait_consumed;
+   g_tls_wait_dev = NULL;
+   g_tls_wait_sync = 0;
+   g_tls_wait_val = 0;
+   g_tls_wait_last_ctx = NULL;
+   g_tls_wait_consumed = false;
+   return consumed;
+}
+
+void
+aurora_d3d12_begin_submit_ctx_capture(struct aurora_d3d12_device *dev)
+{
+   g_tls_cap_dev = dev;
+   g_tls_cap_count = 0;
+}
+
+uint32_t
+aurora_d3d12_end_submit_ctx_capture(HANDLE *out_ctxs, uint32_t max_ctxs)
+{
+   uint32_t n = g_tls_cap_count;
+   if (n > max_ctxs)
+      n = max_ctxs;
+   if (out_ctxs && n > 0)
+      memcpy(out_ctxs, g_tls_cap_ctxs, n * sizeof(HANDLE));
+   g_tls_cap_dev = NULL;
+   g_tls_cap_count = 0;
+   return n;
+}
+
+static HRESULT APIENTRY CALLBACK
+tramp_SubmitCommandCb(HANDLE hDevice, CONST D3DDDICB_SUBMITCOMMAND *pData)
+{
+   struct aurora_d3d12_device *dev = lookup_device(hDevice);
+   if (!dev || !dev->kt_callbacks.pfnSubmitCommandCb)
+      return E_INVALIDARG;
+
+   HANDLE ctx = (pData && pData->BroadcastContextCount > 0)
+                   ? pData->BroadcastContext[0] : NULL;
+
+   if (g_tls_wait_dev == dev && g_tls_wait_sync != 0 &&
+       ctx && ctx != g_tls_wait_last_ctx &&
+       dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb) {
+      D3DKMT_HANDLE sync_arr[1] = { g_tls_wait_sync };
+      UINT64 val_arr[1] = { g_tls_wait_val };
+      D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU w;
+      memset(&w, 0, sizeof(w));
+      w.hContext = ctx;
+      w.ObjectCount = 1;
+      w.ObjectHandleArray = sync_arr;
+      w.MonitoredFenceValueArray = val_arr;
+      HRESULT whr = dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb(
+         dev->rt_device.handle, &w);
+      if (FAILED(whr)) {
+         aurora_d3d12_log("tramp_SubmitCommandCb WaitForSyncFromGpu failed hr=0x%08x",
+                          (unsigned)whr);
+      }
+      g_tls_wait_last_ctx = ctx;
+      g_tls_wait_consumed = true;
+   }
+
+   HRESULT hr = dev->kt_callbacks.pfnSubmitCommandCb(hDevice, pData);
+   if (SUCCEEDED(hr) && g_tls_cap_dev == dev && ctx) {
+      bool dup = false;
+      for (uint32_t i = 0; i < g_tls_cap_count; i++) {
+         if (g_tls_cap_ctxs[i] == ctx) {
+            dup = true;
+            break;
+         }
+      }
+      if (!dup && g_tls_cap_count < ARRAY_SIZE(g_tls_cap_ctxs))
+         g_tls_cap_ctxs[g_tls_cap_count++] = ctx;
+   }
+   return hr;
+}
+
 /* =========================================================================
- * In-process Honeykrisp bring-up
+ * Helper: dynamic extension matching & pNext feature chaining
+ * ========================================================================= */
+static bool
+has_ext(const VkExtensionProperties *avail, uint32_t avail_count,
+        const char *name)
+{
+   for (uint32_t i = 0; i < avail_count; i++) {
+      if (strcmp(avail[i].extensionName, name) == 0)
+         return true;
+   }
+   return false;
+}
+
+static bool
+try_enable_ext(const VkExtensionProperties *avail, uint32_t avail_count,
+               const char **out_exts, uint32_t *out_count, uint32_t max_exts,
+               const char *name)
+{
+   if (*out_count >= max_exts)
+      return false;
+   if (!has_ext(avail, avail_count, name))
+      return false;
+   for (uint32_t i = 0; i < *out_count; i++) {
+      if (strcmp(out_exts[i], name) == 0)
+         return true;
+   }
+   out_exts[(*out_count)++] = name;
+   return true;
+}
+
+/* DXR stays opt-in (AURORA_D3D12_DXR=1) until hardware runs prove it. The
+ * Vulkan ray-tracing extensions are enabled on the device only then: on G15
+ * an RT-enabled Honeykrisp device sets up the Gen1 ray-query program image,
+ * whose fixed USC alias (0x100_1000_0000) and 630 code binds cost every
+ * CreateDevice and, before agx_bridge_vma.c learned to grant that window,
+ * failed the runtime-bridge device with VK_ERROR_INITIALIZATION_FAILED. A
+ * failed bridge device falls back to the standalone winsys, where every
+ * runtime heap import is refused and heaps get a second, private backing. */
+/* "0" turns a default-on device feature off, "1" turns a default-off one on;
+ * read once per process. */
+static bool
+aurora_d3d12_env_bool(const char *name, bool dflt)
+{
+   char env[8];
+   DWORD len = GetEnvironmentVariableA(name, env, sizeof(env));
+   if (len == 1 && (env[0] == '0' || env[0] == '1'))
+      return env[0] == '1';
+   return dflt;
+}
+
+static bool
+aurora_d3d12_dxr_env_enabled(void)
+{
+   static volatile LONG enabled = -1;
+   LONG en = InterlockedCompareExchange(&enabled, -1, -1);
+   if (en < 0) {
+      en = aurora_d3d12_env_bool("AURORA_D3D12_DXR", true) ? 1 : 0;
+      InterlockedExchange(&enabled, en);
+   }
+   return en != 0;
+}
+
+static void
+chain_pnext(VkBaseOutStructure *head, void *node)
+{
+   VkBaseOutStructure *n = (VkBaseOutStructure *)node;
+   n->pNext = head->pNext;
+   head->pNext = n;
+}
+
+/* =========================================================================
+ * In-process Honeykrisp Vulkan 1.4 Multi-Queue Bring-up
  * ========================================================================= */
 static bool
 aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
@@ -295,7 +488,7 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
       .applicationVersion = 1,
       .pEngineName = "AuroraD3D12",
       .engineVersion = 1,
-      .apiVersion = VK_API_VERSION_1_3,
+      .apiVersion = VK_API_VERSION_1_4,
    };
    VkInstanceCreateInfo inst_ci = {
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -304,8 +497,12 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
 
    VkResult res = hk_CreateInstance(&inst_ci, NULL, &dev->vk_instance);
    if (res != VK_SUCCESS) {
-      aurora_d3d12_log("hk_CreateInstance failed: %d", (int)res);
-      return false;
+      app_info.apiVersion = VK_API_VERSION_1_3;
+      res = hk_CreateInstance(&inst_ci, NULL, &dev->vk_instance);
+      if (res != VK_SUCCESS) {
+         aurora_d3d12_log("hk_CreateInstance failed: %d", (int)res);
+         return false;
+      }
    }
 
    struct hk_instance *hk_inst = hk_instance_from_handle(dev->vk_instance);
@@ -320,34 +517,109 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
       return false;
    }
    dev->vk_pdev = pds[0];
-   dev->vk_queue_family = 0;
-
-   float prio = 1.0f;
-   VkDeviceQueueCreateInfo qci = {
-      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-      .queueFamilyIndex = dev->vk_queue_family,
-      .queueCount = 1,
-      .pQueuePriorities = &prio,
-   };
-
-   const char *wanted_exts[] = {
-      VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
-      VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
-      VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
-      VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
-      VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME,
-      VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
-      VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
-      VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
-      VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
-      VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME,
-   };
 
    struct hk_physical_device *hk_pdev = hk_physical_device_from_handle(dev->vk_pdev);
 
-   /* Query supported extensions and enable only what Honeykrisp advertises. */
-   const char *exts[16];
-   uint32_t ext_count = 0;
+   /* Query physical device properties (Vulkan version, subgroup, RT, AS). */
+   VkPhysicalDeviceProperties base_props;
+   memset(&base_props, 0, sizeof(base_props));
+   hk_pdev->vk.dispatch_table.GetPhysicalDeviceProperties(dev->vk_pdev, &base_props);
+   struct aurora_d3d12_vk_caps *caps = &dev->vk_caps;
+   memset(caps, 0, sizeof(*caps));
+   caps->api_version = base_props.apiVersion;
+   caps->max_sampler_anisotropy =
+      (uint32_t)base_props.limits.maxSamplerAnisotropy;
+   caps->timestamp_period = base_props.limits.timestampPeriod;
+   caps->subgroup_size = 32u;
+
+   /* Discover all available Honeykrisp queue families (Direct / Compute / Copy). */
+   uint32_t qf_count = 0;
+   hk_pdev->vk.dispatch_table.GetPhysicalDeviceQueueFamilyProperties(
+      dev->vk_pdev, &qf_count, NULL);
+   if (qf_count > 8) qf_count = 8;
+   VkQueueFamilyProperties qf_props[8];
+   memset(qf_props, 0, sizeof(qf_props));
+   if (qf_count > 0) {
+      hk_pdev->vk.dispatch_table.GetPhysicalDeviceQueueFamilyProperties(
+         dev->vk_pdev, &qf_count, qf_props);
+   }
+
+   uint32_t fam_direct = 0;
+   uint32_t fam_compute = UINT32_MAX;
+   uint32_t fam_copy = UINT32_MAX;
+   for (uint32_t i = 0; i < qf_count; i++) {
+      VkQueueFlags fl = qf_props[i].queueFlags;
+      if (fl & VK_QUEUE_GRAPHICS_BIT)
+         fam_direct = i;
+      else if ((fl & VK_QUEUE_COMPUTE_BIT) && fam_compute == UINT32_MAX)
+         fam_compute = i;
+      else if ((fl & VK_QUEUE_TRANSFER_BIT) && !(fl & VK_QUEUE_COMPUTE_BIT) &&
+               fam_copy == UINT32_MAX)
+         fam_copy = i;
+   }
+   if (fam_compute == UINT32_MAX) fam_compute = fam_direct;
+   if (fam_copy == UINT32_MAX) fam_copy = fam_compute;
+
+   dev->vk_queue_family = fam_direct;
+   dev->qfam[AURORA_QCLASS_DIRECT] = fam_direct;
+   dev->qfam[AURORA_QCLASS_COMPUTE] = fam_compute;
+   dev->qfam[AURORA_QCLASS_COPY] = fam_copy;
+   dev->qfam[AURORA_QCLASS_VIDEO_DECODE] = fam_copy;
+   dev->qfam[AURORA_QCLASS_VIDEO_ENCODE] = fam_copy;
+
+   /* Request queues across all distinct families (total <= 8 so every queue gets
+    * a dedicated hardware WDDM context in Honeykrisp without emulated sharing). */
+   static const float prios[AURORA_D3D12_MAX_QUEUES_PER_FAM] = {
+      1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f
+   };
+   VkDeviceQueueCreateInfo qcis[AURORA_QCLASS_COUNT];
+   uint32_t qci_count = 0;
+   uint32_t fam_counts[8] = { 0 };
+
+   if (qf_count > 0) {
+      bool distinct_comp = (fam_compute != fam_direct);
+      bool distinct_copy = (fam_copy != fam_direct && fam_copy != fam_compute);
+      uint32_t want_dir = (distinct_comp || distinct_copy) ? 4u : 8u;
+      uint32_t want_comp = distinct_comp ? 2u : 0u;
+      uint32_t want_copy = distinct_copy ? 2u : 0u;
+
+      fam_counts[fam_direct] = qf_props[fam_direct].queueCount < want_dir
+                                  ? qf_props[fam_direct].queueCount : want_dir;
+      if (fam_counts[fam_direct] == 0) fam_counts[fam_direct] = 1;
+
+      if (distinct_comp) {
+         fam_counts[fam_compute] = qf_props[fam_compute].queueCount < want_comp
+                                      ? qf_props[fam_compute].queueCount : want_comp;
+         if (fam_counts[fam_compute] == 0) fam_counts[fam_compute] = 1;
+      }
+      if (distinct_copy) {
+         fam_counts[fam_copy] = qf_props[fam_copy].queueCount < want_copy
+                                   ? qf_props[fam_copy].queueCount : want_copy;
+         if (fam_counts[fam_copy] == 0) fam_counts[fam_copy] = 1;
+      }
+
+      for (uint32_t f = 0; f < qf_count && qci_count < AURORA_QCLASS_COUNT; f++) {
+         if (fam_counts[f] > 0) {
+            qcis[qci_count++] = (VkDeviceQueueCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+               .queueFamilyIndex = f,
+               .queueCount = fam_counts[f],
+               .pQueuePriorities = prios,
+            };
+         }
+      }
+   }
+   if (qci_count == 0) {
+      fam_counts[0] = 1;
+      qcis[qci_count++] = (VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueFamilyIndex = 0,
+         .queueCount = 1,
+         .pQueuePriorities = prios,
+      };
+   }
+
+   /* Query supported device extensions and enable every supported Honeykrisp ext. */
    uint32_t avail_count = 0;
    hk_pdev->vk.dispatch_table.EnumerateDeviceExtensionProperties(
       dev->vk_pdev, NULL, &avail_count, NULL);
@@ -357,37 +629,355 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
    if (avail) {
       hk_pdev->vk.dispatch_table.EnumerateDeviceExtensionProperties(
          dev->vk_pdev, NULL, &avail_count, avail);
-      for (uint32_t i = 0; i < sizeof(wanted_exts) / sizeof(wanted_exts[0]); i++) {
-         for (uint32_t j = 0; j < avail_count; j++) {
-            if (strcmp(avail[j].extensionName, wanted_exts[i]) == 0) {
-               exts[ext_count++] = wanted_exts[i];
-               break;
-            }
-         }
-      }
-      free(avail);
    }
 
-   /* Query exact supported Vulkan 1.0/1.2/1.3/EDS features so CreateDevice
-    * never fails with VK_ERROR_FEATURE_NOT_PRESENT (-8) on any AGX gen. */
-   VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds1 = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT,
+   const char *exts[64];
+   uint32_t ext_count = 0;
+   const uint32_t max_exts = (uint32_t)(sizeof(exts) / sizeof(exts[0]));
+
+   try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                  VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+
+   caps->ext_robustness2 =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_KHR_ROBUSTNESS_2_EXTENSION_NAME) ||
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+   caps->ext_custom_border_color =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+   caps->ext_vertex_attribute_divisor =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME) ||
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+   caps->ext_eds1 = try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                                   VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+   caps->ext_eds2 = try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                                   VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+   caps->ext_eds3 = try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                                   VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+   caps->ext_transform_feedback =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
+   caps->ext_conditional_rendering =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);
+   caps->ext_sample_locations =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
+   caps->ext_buffer_marker =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+   caps->ext_barycentric =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+   caps->ext_descriptor_buffer =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+   caps->ext_unified_image_layouts =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME);
+   caps->ext_image_format_list =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
+   caps->ext_dynamic_rendering_local_read =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
+   caps->ext_depth_stencil_resolve =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
+   caps->ext_nested_cmd_buffer =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_NESTED_COMMAND_BUFFER_EXTENSION_NAME);
+   caps->ext_mesh_shader =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_MESH_SHADER_EXTENSION_NAME);
+   const bool is_g15 =
+      !dev->adapter || !dev->adapter->has_identity ||
+      dev->adapter->identity.gpu_generation == 15u;
+   const bool want_rt = is_g15 && aurora_d3d12_dxr_env_enabled();
+   caps->ext_deferred_host_ops =
+      want_rt &&
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+   caps->ext_accel_struct =
+      caps->ext_deferred_host_ops &&
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+   caps->ext_ray_query =
+      caps->ext_accel_struct &&
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_KHR_RAY_QUERY_EXTENSION_NAME);
+   caps->ext_ray_tracing_pipeline =
+      caps->ext_accel_struct &&
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+   caps->ext_rt_maintenance1 =
+      caps->ext_accel_struct &&
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME);
+   caps->ext_int_dot_product =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
+   caps->ext_float_controls2 =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME);
+   caps->ext_compute_derivatives =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+   caps->ext_quad_control =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME);
+   caps->ext_maximal_reconvergence =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
+   caps->ext_list_restart =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME);
+   caps->ext_depth_clip_enable =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+   caps->ext_depth_bias_control =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
+   caps->ext_color_write_enable =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME);
+   caps->ext_image_2d_view_of_3d =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_IMAGE_2D_VIEW_OF_3D_EXTENSION_NAME);
+   caps->ext_sliced_view_of_3d =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_IMAGE_SLICED_VIEW_OF_3D_EXTENSION_NAME);
+   caps->ext_4444_formats =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_4444_FORMATS_EXTENSION_NAME);
+   caps->ext_shader_stencil_export =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
+   caps->ext_image_view_min_lod =
+      try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                     VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
+   /* Ensure core 1.2/1.3 extensions are also listed if advertised */
+   try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                  VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+   try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                  VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+   try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                  VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+   try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                  VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME);
+   try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                  VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+   try_enable_ext(avail, avail_count, exts, &ext_count, max_exts,
+                  VK_KHR_SPIRV_1_4_EXTENSION_NAME);
+   free(avail);
+
+   /* Query extended properties (RT handles, AS alignment, sample locations, subgroups) */
+   VkPhysicalDeviceProperties2 props2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
    };
-   VkPhysicalDeviceVulkan13Features f13 = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-      .pNext = &eds1,
+   VkPhysicalDeviceSubgroupProperties sg_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+   };
+   chain_pnext((VkBaseOutStructure *)&props2, &sg_props);
+
+   VkPhysicalDeviceRayTracingPipelinePropertiesKHR rt_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR,
+   };
+   if (caps->ext_ray_tracing_pipeline)
+      chain_pnext((VkBaseOutStructure *)&props2, &rt_props);
+
+   VkPhysicalDeviceAccelerationStructurePropertiesKHR as_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR,
+   };
+   if (caps->ext_accel_struct)
+      chain_pnext((VkBaseOutStructure *)&props2, &as_props);
+
+   VkPhysicalDeviceSampleLocationsPropertiesEXT sl_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT,
+   };
+   if (caps->ext_sample_locations)
+      chain_pnext((VkBaseOutStructure *)&props2, &sl_props);
+
+   hk_pdev->vk.dispatch_table.GetPhysicalDeviceProperties2(dev->vk_pdev, &props2);
+   if (sg_props.subgroupSize > 0)
+      caps->subgroup_size = sg_props.subgroupSize;
+   if (caps->ext_ray_tracing_pipeline) {
+      caps->rt_shader_group_handle_size = rt_props.shaderGroupHandleSize;
+      caps->rt_shader_group_base_alignment = rt_props.shaderGroupBaseAlignment;
+      caps->rt_shader_group_handle_alignment = rt_props.shaderGroupHandleAlignment;
+   }
+   if (caps->ext_accel_struct)
+      caps->as_min_scratch_alignment = as_props.minAccelerationStructureScratchOffsetAlignment;
+   if (caps->ext_sample_locations)
+      caps->variable_sample_locations = sl_props.variableSampleLocations != VK_FALSE;
+
+   /* Query ALL supported features dynamically via GetPhysicalDeviceFeatures2 */
+   VkPhysicalDeviceFeatures2 f2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+   };
+   VkPhysicalDeviceVulkan11Features f11 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
    };
    VkPhysicalDeviceVulkan12Features f12 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-      .pNext = &f13,
    };
-   VkPhysicalDeviceFeatures2 f2 = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-      .pNext = &f12,
+   VkPhysicalDeviceVulkan13Features f13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
    };
+   VkPhysicalDeviceVulkan14Features f14 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
+   };
+   bool has_vk14 = (caps->api_version >= VK_API_VERSION_1_4);
+   chain_pnext((VkBaseOutStructure *)&f2, &f11);
+   chain_pnext((VkBaseOutStructure *)&f2, &f12);
+   chain_pnext((VkBaseOutStructure *)&f2, &f13);
+   if (has_vk14)
+      chain_pnext((VkBaseOutStructure *)&f2, &f14);
+
+   /* Extension feature structs (only non-1.4-promoted ones when has_vk14 is true) */
+   VkPhysicalDeviceRobustness2FeaturesEXT f_rob2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+   };
+   VkPhysicalDeviceCustomBorderColorFeaturesEXT f_cbc = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT,
+   };
+   VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR f_vad = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR,
+   };
+   VkPhysicalDeviceExtendedDynamicStateFeaturesEXT f_eds1 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT,
+   };
+   VkPhysicalDeviceExtendedDynamicState2FeaturesEXT f_eds2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT,
+   };
+   VkPhysicalDeviceExtendedDynamicState3FeaturesEXT f_eds3 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
+   };
+   VkPhysicalDeviceTransformFeedbackFeaturesEXT f_xfb = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
+   };
+   VkPhysicalDeviceConditionalRenderingFeaturesEXT f_cond = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
+   };
+   VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR f_bary = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR,
+   };
+   VkPhysicalDeviceDescriptorBufferFeaturesEXT f_dbuf = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+   };
+   VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR f_uil = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR,
+   };
+   VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR f_drlr = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR,
+   };
+   VkPhysicalDeviceNestedCommandBufferFeaturesEXT f_nested = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NESTED_COMMAND_BUFFER_FEATURES_EXT,
+   };
+   VkPhysicalDeviceMeshShaderFeaturesEXT f_mesh = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
+   };
+   VkPhysicalDeviceAccelerationStructureFeaturesKHR f_as = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+   };
+   VkPhysicalDeviceRayQueryFeaturesKHR f_rq = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
+   };
+   VkPhysicalDeviceRayTracingPipelineFeaturesKHR f_rtp = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
+   };
+   VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR f_rtm1 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR,
+   };
+   VkPhysicalDeviceShaderFloatControls2FeaturesKHR f_fc2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR,
+   };
+   VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR f_csd = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR,
+   };
+   VkPhysicalDeviceShaderQuadControlFeaturesKHR f_quad = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR,
+   };
+   VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR f_maxr = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR,
+   };
+   VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT f_lr = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT,
+   };
+   VkPhysicalDeviceDepthClipEnableFeaturesEXT f_dce = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT,
+   };
+   VkPhysicalDeviceDepthBiasControlFeaturesEXT f_dbc = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT,
+   };
+   VkPhysicalDeviceColorWriteEnableFeaturesEXT f_cwe = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT,
+   };
+   VkPhysicalDeviceImage2DViewOf3DFeaturesEXT f_2d3d = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT,
+   };
+   VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT f_s3d = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT,
+   };
+   VkPhysicalDevice4444FormatsFeaturesEXT f_4444 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT,
+   };
+   VkPhysicalDeviceImageViewMinLodFeaturesEXT f_min_lod = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT,
+   };
+
+   if (caps->ext_robustness2) chain_pnext((VkBaseOutStructure *)&f2, &f_rob2);
+   if (caps->ext_custom_border_color) chain_pnext((VkBaseOutStructure *)&f2, &f_cbc);
+   if (!has_vk14 && caps->ext_vertex_attribute_divisor)
+      chain_pnext((VkBaseOutStructure *)&f2, &f_vad);
+   if (caps->ext_eds1) chain_pnext((VkBaseOutStructure *)&f2, &f_eds1);
+   if (caps->ext_eds2) chain_pnext((VkBaseOutStructure *)&f2, &f_eds2);
+   if (caps->ext_eds3) chain_pnext((VkBaseOutStructure *)&f2, &f_eds3);
+   if (caps->ext_transform_feedback) chain_pnext((VkBaseOutStructure *)&f2, &f_xfb);
+   if (caps->ext_conditional_rendering) chain_pnext((VkBaseOutStructure *)&f2, &f_cond);
+   if (caps->ext_barycentric) chain_pnext((VkBaseOutStructure *)&f2, &f_bary);
+   if (caps->ext_descriptor_buffer) chain_pnext((VkBaseOutStructure *)&f2, &f_dbuf);
+   if (caps->ext_unified_image_layouts) chain_pnext((VkBaseOutStructure *)&f2, &f_uil);
+   if (!has_vk14 && caps->ext_dynamic_rendering_local_read)
+      chain_pnext((VkBaseOutStructure *)&f2, &f_drlr);
+   if (caps->ext_nested_cmd_buffer) chain_pnext((VkBaseOutStructure *)&f2, &f_nested);
+   if (caps->ext_mesh_shader) chain_pnext((VkBaseOutStructure *)&f2, &f_mesh);
+   if (caps->ext_accel_struct) chain_pnext((VkBaseOutStructure *)&f2, &f_as);
+   if (caps->ext_ray_query) chain_pnext((VkBaseOutStructure *)&f2, &f_rq);
+   if (caps->ext_ray_tracing_pipeline) chain_pnext((VkBaseOutStructure *)&f2, &f_rtp);
+   if (caps->ext_rt_maintenance1) chain_pnext((VkBaseOutStructure *)&f2, &f_rtm1);
+   if (!has_vk14 && caps->ext_float_controls2)
+      chain_pnext((VkBaseOutStructure *)&f2, &f_fc2);
+   if (caps->ext_compute_derivatives) chain_pnext((VkBaseOutStructure *)&f2, &f_csd);
+   if (caps->ext_quad_control) chain_pnext((VkBaseOutStructure *)&f2, &f_quad);
+   if (caps->ext_maximal_reconvergence) chain_pnext((VkBaseOutStructure *)&f2, &f_maxr);
+   if (caps->ext_list_restart) chain_pnext((VkBaseOutStructure *)&f2, &f_lr);
+   if (caps->ext_depth_clip_enable) chain_pnext((VkBaseOutStructure *)&f2, &f_dce);
+   if (caps->ext_depth_bias_control) chain_pnext((VkBaseOutStructure *)&f2, &f_dbc);
+   if (caps->ext_color_write_enable) chain_pnext((VkBaseOutStructure *)&f2, &f_cwe);
+   if (caps->ext_image_2d_view_of_3d) chain_pnext((VkBaseOutStructure *)&f2, &f_2d3d);
+   if (caps->ext_sliced_view_of_3d) chain_pnext((VkBaseOutStructure *)&f2, &f_s3d);
+   if (caps->ext_4444_formats) chain_pnext((VkBaseOutStructure *)&f2, &f_4444);
+   if (caps->ext_image_view_min_lod) chain_pnext((VkBaseOutStructure *)&f2, &f_min_lod);
+
    hk_pdev->vk.dispatch_table.GetPhysicalDeviceFeatures2(dev->vk_pdev, &f2);
-   /* Disable sparse/robustness/variable-rate features that might add overhead */
-   f2.features.robustBufferAccess = VK_FALSE;
+
+   /* D3D12 defines out-of-bounds view access: reads return zero, writes are
+    * dropped (test_buffers_oob_behavior*, test_uav_robustness_*), and
+    * vkd3d-proton gets that from robustness2. Keep both on unless
+    * AURORA_D3D12_ROBUST_BUFFERS=0 / AURORA_D3D12_ROBUST_IMAGES=0 asks for the
+    * overhead-free behavior. robustBufferAccess2 requires robustBufferAccess. */
+   const bool rob_buf = caps->ext_robustness2 && f_rob2.robustBufferAccess2 &&
+                        f2.features.robustBufferAccess &&
+                        aurora_d3d12_env_bool("AURORA_D3D12_ROBUST_BUFFERS", true);
+   const bool rob_img = caps->ext_robustness2 && f_rob2.robustImageAccess2 &&
+                        aurora_d3d12_env_bool("AURORA_D3D12_ROBUST_IMAGES", true);
+
+   /* Disable sparse / capture-replay bits */
+   f2.features.robustBufferAccess = rob_buf ? VK_TRUE : VK_FALSE;
    f2.features.sparseBinding = VK_FALSE;
    f2.features.sparseResidencyBuffer = VK_FALSE;
    f2.features.sparseResidencyImage2D = VK_FALSE;
@@ -399,26 +989,182 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
    f2.features.sparseResidencyAliased = VK_FALSE;
    f12.bufferDeviceAddressCaptureReplay = VK_FALSE;
    f12.bufferDeviceAddressMultiDevice = VK_FALSE;
+   f13.robustImageAccess = rob_img ? f13.robustImageAccess : VK_FALSE;
+   f_rob2.robustBufferAccess2 = rob_buf ? VK_TRUE : VK_FALSE;
+   f_rob2.robustImageAccess2 = rob_img ? VK_TRUE : VK_FALSE;
+   aurora_d3d12_log("robustness2: buffers=%d images=%d null_descriptor=%d",
+                    rob_buf, rob_img,
+                    caps->ext_robustness2 && f_rob2.nullDescriptor);
+   f_dbuf.descriptorBufferCaptureReplay = VK_FALSE;
+   f_as.accelerationStructureCaptureReplay = VK_FALSE;
+   /* rayTracingPipelineShaderGroupHandleCaptureReplay stays as queried:
+    * aurora_d3d12_rt_pipeline.c gives every DXR shader identifier a
+    * process-unique replay handle so collections and the pipelines built
+    * from them return the same identifier. */
+   f_rtp.rayTracingPipelineShaderGroupHandleCaptureReplayMixed = VK_FALSE;
+
+   /* Record verified capabilities */
+   caps->shader_float16 = f12.shaderFloat16 != VK_FALSE;
+   caps->shader_int16 = f2.features.shaderInt16 != VK_FALSE;
+   caps->shader_int8 = f12.shaderInt8 != VK_FALSE;
+   caps->shader_int64 = f2.features.shaderInt64 != VK_FALSE;
+   caps->storage_16bit = f11.storageBuffer16BitAccess != VK_FALSE &&
+                         f11.uniformAndStorageBuffer16BitAccess != VK_FALSE;
+   caps->storage_io_16bit = f11.storageInputOutput16 != VK_FALSE;
+   caps->multiview = f11.multiview != VK_FALSE;
+   caps->draw_indirect_count = f12.drawIndirectCount != VK_FALSE;
+   caps->scalar_block_layout = f12.scalarBlockLayout != VK_FALSE;
+   caps->buffer_device_address = f12.bufferDeviceAddress != VK_FALSE;
+   caps->descriptor_indexing = f12.descriptorIndexing != VK_FALSE;
+   caps->timeline_semaphore = f12.timelineSemaphore != VK_FALSE;
+   caps->host_query_reset = f12.hostQueryReset != VK_FALSE;
+   caps->separate_depth_stencil_layouts = f12.separateDepthStencilLayouts != VK_FALSE;
+   caps->imageless_framebuffer = f12.imagelessFramebuffer != VK_FALSE;
+   caps->subgroup_extended_types = f12.shaderSubgroupExtendedTypes != VK_FALSE;
+   caps->shared_int64_atomics = f12.shaderSharedInt64Atomics != VK_FALSE;
+   caps->dynamic_rendering = f13.dynamicRendering != VK_FALSE;
+   caps->synchronization2 = f13.synchronization2 != VK_FALSE;
+   caps->demote_to_helper = f13.shaderDemoteToHelperInvocation != VK_FALSE;
+   caps->inline_uniform_block = f13.inlineUniformBlock != VK_FALSE;
+   caps->maintenance4 = f13.maintenance4 != VK_FALSE;
+   caps->depth_bounds = f2.features.depthBounds != VK_FALSE;
+   caps->logic_op = f2.features.logicOp != VK_FALSE;
+   caps->dual_src_blend = f2.features.dualSrcBlend != VK_FALSE;
+   caps->independent_blend = f2.features.independentBlend != VK_FALSE;
+   caps->geometry_shader = f2.features.geometryShader != VK_FALSE;
+   caps->tessellation_shader = f2.features.tessellationShader != VK_FALSE;
+   caps->sampler_anisotropy = f2.features.samplerAnisotropy != VK_FALSE;
+   caps->image_cube_array = f2.features.imageCubeArray != VK_FALSE;
+   caps->multi_draw_indirect = f2.features.multiDrawIndirect != VK_FALSE;
+   caps->draw_indirect_first_instance = f2.features.drawIndirectFirstInstance != VK_FALSE;
+   caps->occlusion_query_precise = f2.features.occlusionQueryPrecise != VK_FALSE;
+   caps->pipeline_statistics_query = f2.features.pipelineStatisticsQuery != VK_FALSE;
+   caps->fragment_stores_and_atomics = f2.features.fragmentStoresAndAtomics != VK_FALSE;
+   caps->vertex_stores_and_atomics = f2.features.vertexPipelineStoresAndAtomics != VK_FALSE;
+   caps->storage_image_read_without_format =
+      f2.features.shaderStorageImageReadWithoutFormat != VK_FALSE;
+   caps->storage_image_write_without_format =
+      f2.features.shaderStorageImageWriteWithoutFormat != VK_FALSE;
+
+   caps->null_descriptor = caps->ext_robustness2 && f_rob2.nullDescriptor != VK_FALSE;
+   caps->ext_custom_border_color =
+      caps->ext_custom_border_color && f_cbc.customBorderColors != VK_FALSE;
+   caps->ext_vertex_attribute_divisor =
+      has_vk14 ? (f14.vertexAttributeInstanceRateDivisor != VK_FALSE)
+               : (caps->ext_vertex_attribute_divisor &&
+                  f_vad.vertexAttributeInstanceRateDivisor != VK_FALSE);
+   caps->ext_transform_feedback =
+      caps->ext_transform_feedback && f_xfb.transformFeedback != VK_FALSE;
+   caps->ext_conditional_rendering =
+      caps->ext_conditional_rendering && f_cond.conditionalRendering != VK_FALSE;
+   caps->ext_barycentric =
+      caps->ext_barycentric && f_bary.fragmentShaderBarycentric != VK_FALSE;
+   caps->ext_descriptor_buffer =
+      caps->ext_descriptor_buffer && f_dbuf.descriptorBuffer != VK_FALSE;
+   caps->ext_eds2_patch_control_points =
+      caps->ext_eds2 && f_eds2.extendedDynamicState2PatchControlPoints != VK_FALSE;
+   caps->ext_mesh_shader = caps->ext_mesh_shader && f_mesh.meshShader != VK_FALSE;
+   caps->ext_task_shader = caps->ext_mesh_shader && f_mesh.taskShader != VK_FALSE;
+   caps->mesh_shader_queries =
+      caps->ext_mesh_shader && f_mesh.meshShaderQueries != VK_FALSE;
+   caps->ext_accel_struct = caps->ext_accel_struct && f_as.accelerationStructure != VK_FALSE;
+   caps->ext_ray_query = caps->ext_ray_query && f_rq.rayQuery != VK_FALSE;
+   caps->ext_ray_tracing_pipeline =
+      caps->ext_ray_tracing_pipeline && f_rtp.rayTracingPipeline != VK_FALSE;
+   caps->ext_float_controls2 =
+      has_vk14 ? (f14.shaderFloatControls2 != VK_FALSE)
+               : (caps->ext_float_controls2 && f_fc2.shaderFloatControls2 != VK_FALSE);
+   caps->ext_compute_derivatives =
+      caps->ext_compute_derivatives &&
+      (f_csd.computeDerivativeGroupQuads != VK_FALSE ||
+       f_csd.computeDerivativeGroupLinear != VK_FALSE);
+   caps->ext_quad_control =
+      caps->ext_quad_control && f_quad.shaderQuadControl != VK_FALSE;
+   caps->ext_maximal_reconvergence =
+      caps->ext_maximal_reconvergence && f_maxr.shaderMaximalReconvergence != VK_FALSE;
+   caps->ext_list_restart =
+      caps->ext_list_restart && f_lr.primitiveTopologyListRestart != VK_FALSE;
+   caps->ext_depth_clip_enable =
+      caps->ext_depth_clip_enable && f_dce.depthClipEnable != VK_FALSE;
+   caps->ext_depth_bias_control =
+      caps->ext_depth_bias_control && f_dbc.depthBiasControl != VK_FALSE;
+   caps->ext_image_2d_view_of_3d =
+      caps->ext_image_2d_view_of_3d && f_2d3d.image2DViewOf3D != VK_FALSE;
+   caps->ext_sliced_view_of_3d =
+      caps->ext_sliced_view_of_3d && f_s3d.imageSlicedViewOf3D != VK_FALSE;
+   caps->ext_4444_formats =
+      caps->ext_4444_formats && f_4444.formatA4R4G4B4 != VK_FALSE;
+   caps->ext_image_view_min_lod =
+      caps->ext_image_view_min_lod && f_min_lod.minLod != VK_FALSE;
 
    VkDeviceCreateInfo dci = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &f2,
-      .queueCreateInfoCount = 1,
-      .pQueueCreateInfos = &qci,
+      .queueCreateInfoCount = qci_count,
+      .pQueueCreateInfos = qcis,
       .enabledExtensionCount = ext_count,
       .ppEnabledExtensionNames = exts,
    };
 
-   /* First attempt: direct runtime-device bridge sharing D3D12Core's WDDM VM.
-    * Claim bridge VMA partition 1 ([1/8, 1/4)) so AuroraD3D12 never collides
-    * with AuroraD3D11 ([0, 1/8)) in processes loading both (e.g. Taskmgr). */
+   /* First attempt: direct runtime-device bridge sharing D3D12Core's WDDM VM. */
    agx_bridge_vma_set_partition(1u);
    hk_set_thread_rt_bridge(&dev->bridge);
    res = hk_pdev->vk.dispatch_table.CreateDevice(dev->vk_pdev, &dci, NULL,
                                                  &dev->vk_device);
+   if (res != VK_SUCCESS &&
+       (caps->ext_deferred_host_ops || caps->ext_accel_struct ||
+        caps->ext_ray_query || caps->ext_ray_tracing_pipeline ||
+        caps->ext_rt_maintenance1)) {
+      /* Another live device in this process may already own the single fixed
+       * ray-query / vertex-directory VA window (agx_bridge_vma). Retry on the
+       * direct runtime bridge WITHOUT RT extensions before falling back to
+       * standalone winsys so multi-device apps never lose shared VM heaps. */
+      uint32_t filtered_count = 0;
+      for (uint32_t i = 0; i < ext_count; i++) {
+         if (strcmp(exts[i], VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0 ||
+             strcmp(exts[i], VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) == 0 ||
+             strcmp(exts[i], VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0 ||
+             strcmp(exts[i], VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) == 0 ||
+             strcmp(exts[i], VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME) == 0)
+            continue;
+         exts[filtered_count++] = exts[i];
+      }
+      ext_count = filtered_count;
+      dci.enabledExtensionCount = ext_count;
+
+      /* Unlink RT feature structs from f2's pNext chain. */
+      VkBaseOutStructure *prev = (VkBaseOutStructure *)&f2;
+      while (prev && prev->pNext) {
+         VkBaseOutStructure *cur = prev->pNext;
+         if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR ||
+             cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR ||
+             cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR ||
+             cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR) {
+            prev->pNext = cur->pNext;
+         } else {
+            prev = cur;
+         }
+      }
+      caps->ext_deferred_host_ops = false;
+      caps->ext_accel_struct = false;
+      caps->ext_ray_query = false;
+      caps->ext_ray_tracing_pipeline = false;
+      caps->ext_rt_maintenance1 = false;
+
+      aurora_d3d12_log("hk_CreateDevice bridge with RT failed (%d); "
+                       "retrying direct RT bridge without RT extensions",
+                       (int)res);
+      agx_bridge_vma_set_partition(1u);
+      hk_set_thread_rt_bridge(&dev->bridge);
+      res = hk_pdev->vk.dispatch_table.CreateDevice(dev->vk_pdev, &dci, NULL,
+                                                    &dev->vk_device);
+   }
    if (res == VK_SUCCESS) {
       dev->hk_using_rt_bridge = true;
-      aurora_d3d12_log("hk_CreateDevice SUCCEEDED via direct RT bridge!");
+      aurora_d3d12_log("hk_CreateDevice SUCCEEDED (vk 0x%x, exts=%u, qfams=%u, rt=%d, mesh=%d)",
+                       caps->api_version, ext_count, qci_count,
+                       caps->ext_ray_tracing_pipeline ? 1 : 0,
+                       caps->ext_mesh_shader ? 1 : 0);
    } else {
       aurora_d3d12_log("hk_CreateDevice via direct RT bridge failed (%d); "
                        "retrying standalone D3DKMT winsys", (int)res);
@@ -430,18 +1176,30 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
          return false;
       }
       dev->hk_using_rt_bridge = false;
-      aurora_d3d12_log("hk_CreateDevice SUCCEEDED via standalone D3DKMT winsys");
    }
 
    struct hk_device *hk_dev = hk_device_from_handle(dev->vk_device);
    dev->vkt = &hk_dev->vk.dispatch_table;
-   dev->vkt->GetDeviceQueue(dev->vk_device, dev->vk_queue_family, 0,
-                            &dev->vk_queue);
+
+   /* Retrieve handles for ALL created queues across Direct / Compute / Copy families */
+   for (uint32_t c = 0; c < AURORA_QCLASS_COUNT; c++) {
+      uint32_t fam = dev->qfam[c];
+      uint32_t cnt = fam_counts[fam];
+      if (cnt == 0) cnt = 1;
+      if (cnt > AURORA_D3D12_MAX_QUEUES_PER_FAM)
+         cnt = AURORA_D3D12_MAX_QUEUES_PER_FAM;
+      dev->qcount[c] = cnt;
+      dev->qnext[c] = 0;
+      for (uint32_t q = 0; q < cnt; q++) {
+         InitializeSRWLock(&dev->vk_queue_locks[c][q]);
+         dev->vkt->GetDeviceQueue(dev->vk_device, fam, q, &dev->vk_queues[c][q]);
+      }
+   }
+   dev->vk_queue = dev->vk_queues[AURORA_QCLASS_DIRECT][0];
 
    VkPhysicalDeviceMemoryProperties mp;
    memset(&mp, 0, sizeof(mp));
-   hk_pdev->vk.dispatch_table.GetPhysicalDeviceMemoryProperties(dev->vk_pdev,
-                                                                &mp);
+   hk_pdev->vk.dispatch_table.GetPhysicalDeviceMemoryProperties(dev->vk_pdev, &mp);
 
    dev->mem_type_local_import = 0;
    dev->mem_type_device = 0;
@@ -453,8 +1211,6 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
    bool found_readback = false;
    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
       VkMemoryPropertyFlags pf = mp.memoryTypes[i].propertyFlags;
-      aurora_d3d12_log("  vk memType[%u]: flags=0x%x heap=%u",
-                       i, (unsigned)pf, mp.memoryTypes[i].heapIndex);
       if (!found_import &&
           (pf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
           !(pf & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
@@ -506,25 +1262,70 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
    dev->vkt->CreatePipelineCache(dev->vk_device, &pc_ci, NULL,
                                  &dev->pipeline_cache);
 
-   VkDescriptorPoolSize pool_sizes[] = {
-      { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 512 },
-      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024 },
-      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 512 },
-      { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 512 },
-      { VK_DESCRIPTOR_TYPE_SAMPLER, 256 },
-      { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 256 },
-      { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 256 },
+   VkDescriptorPoolSize pool_sizes[8] = {
+      { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1024 },
+      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048 },
+      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024 },
+      { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024 },
+      { VK_DESCRIPTOR_TYPE_SAMPLER, 512 },
+      { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 512 },
+      { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 512 },
+      { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 64 },
    };
+   uint32_t ps_count = caps->ext_accel_struct ? 8u : 7u;
    VkDescriptorPoolCreateInfo dp_ci = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-      .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-      .maxSets = 512,
-      .poolSizeCount = (uint32_t)(sizeof(pool_sizes) / sizeof(pool_sizes[0])),
+      .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT |
+               VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+      .maxSets = 1024,
+      .poolSizeCount = ps_count,
       .pPoolSizes = pool_sizes,
    };
    dev->vkt->CreateDescriptorPool(dev->vk_device, &dp_ci, NULL,
                                   &dev->fallback_desc_pool);
 
+   /* Zeroed 256-byte dummy buffer for null VBVs (test_null_vbv) and fallback reads */
+   VkBufferCreateInfo zb_ci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 256u,
+      .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+               VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+               VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+               VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+               VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+               VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+   if (dev->vkt->CreateBuffer(dev->vk_device, &zb_ci, NULL, &dev->zero_buf) == VK_SUCCESS) {
+      VkMemoryRequirements zmr;
+      dev->vkt->GetBufferMemoryRequirements(dev->vk_device, dev->zero_buf, &zmr);
+      VkMemoryAllocateInfo zmai = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = zmr.size < 4096u ? 4096u : zmr.size,
+         .memoryTypeIndex = dev->mem_type_upload,
+      };
+      if (dev->vkt->AllocateMemory(dev->vk_device, &zmai, NULL, &dev->zero_buf_mem) == VK_SUCCESS) {
+         dev->vkt->BindBufferMemory(dev->vk_device, dev->zero_buf, dev->zero_buf_mem, 0);
+         void *zptr = NULL;
+         if (dev->vkt->MapMemory(dev->vk_device, dev->zero_buf_mem, 0, 256u, 0, &zptr) == VK_SUCCESS && zptr) {
+            memset(zptr, 0, 256u);
+            aurora_d3d12_cpu_dsb();
+            dev->vkt->UnmapMemory(dev->vk_device, dev->zero_buf_mem);
+         }
+         VkBufferViewCreateInfo bvci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+            .buffer = dev->zero_buf,
+            .format = VK_FORMAT_R32_UINT,
+            .offset = 0,
+            .range = 256u,
+         };
+         dev->vkt->CreateBufferView(dev->vk_device, &bvci, NULL, &dev->zero_buf_view_r32u);
+      }
+   }
+
+   InitializeSRWLock(&dev->uav_clear.lock);
    dev->hk_ready = true;
    return true;
 }
@@ -558,55 +1359,31 @@ aurora_d3d12_CreateDevice(
    memset(dev, 0, sizeof(*dev));
    dev->adapter = adapter;
    dev->rt_device = pArgs->hRTDevice;
+   dev->ddi_version = ((uint64_t)pArgs->Interface << 32) | (uint64_t)pArgs->Version;
+   adapter->negotiated_ddi_version = dev->ddi_version;
    dev->kt_callbacks = *pArgs->pKTCallbacks;
    dev->bridge_kt_callbacks = *pArgs->pKTCallbacks;
-   dev->rt_callbacks = *pArgs->p12UMCallbacks_0022;
+
+   /* Copy CoreLayer callbacks safely according to negotiated DDI version */
+   if (dev->ddi_version >= D3D12DDI_SUPPORTED_0062 && pArgs->p12UMCallbacks_0062) {
+      dev->rt_callbacks = *pArgs->p12UMCallbacks_0062;
+   } else if (dev->ddi_version >= D3D12DDI_SUPPORTED_0050 && pArgs->p12UMCallbacks_0050) {
+      memcpy(&dev->rt_callbacks, pArgs->p12UMCallbacks_0050,
+             sizeof(D3D12DDI_CORELAYER_DEVICECALLBACKS_0050));
+   } else {
+      memcpy(&dev->rt_callbacks, pArgs->p12UMCallbacks_0022,
+             sizeof(D3D12DDI_CORELAYER_DEVICECALLBACKS_0022));
+   }
+
    InitializeSRWLock(&dev->res_lock);
+   InitializeSRWLock(&dev->as_lock);
    InitializeSRWLock(&dev->queue_lock);
 
-   const D3DDDI_DEVICECALLBACKS *kt = pArgs->pKTCallbacks;
-   const D3D12DDI_CORELAYER_DEVICECALLBACKS_0022 *um =
-      pArgs->p12UMCallbacks_0022;
-
-   uint32_t kt_mask = 0;
-   if (kt->pfnAllocateCb) kt_mask |= (1u << 0);
-   if (kt->pfnDeallocate2Cb) kt_mask |= (1u << 1);
-   if (kt->pfnCreateContextVirtualCb) kt_mask |= (1u << 2);
-   if (kt->pfnDestroyContextCb) kt_mask |= (1u << 3);
-   if (kt->pfnCreatePagingQueueCb) kt_mask |= (1u << 4);
-   if (kt->pfnDestroyPagingQueueCb) kt_mask |= (1u << 5);
-   if (kt->pfnMakeResidentCb) kt_mask |= (1u << 6);
-   if (kt->pfnEvictCb) kt_mask |= (1u << 7);
-   if (kt->pfnCreateSynchronizationObject2Cb) kt_mask |= (1u << 8);
-   if (kt->pfnDestroySynchronizationObjectCb) kt_mask |= (1u << 9);
-   if (kt->pfnEscapeCb) kt_mask |= (1u << 10);
-   if (kt->pfnReserveGpuVirtualAddressCb) kt_mask |= (1u << 11);
-   if (kt->pfnFreeGpuVirtualAddressCb) kt_mask |= (1u << 12);
-   if (kt->pfnMapGpuVirtualAddressCb) kt_mask |= (1u << 13);
-   if (kt->pfnUpdateGpuVirtualAddressCb) kt_mask |= (1u << 14);
-   if (kt->pfnLock2Cb) kt_mask |= (1u << 15);
-   if (kt->pfnUnlock2Cb) kt_mask |= (1u << 16);
-   if (kt->pfnInvalidateCacheCb) kt_mask |= (1u << 17);
-   if (kt->pfnSubmitCommandCb) kt_mask |= (1u << 18);
-   if (kt->pfnSignalSynchronizationObjectFromCpuCb) kt_mask |= (1u << 19);
-   if (kt->pfnSignalSynchronizationObjectFromGpuCb) kt_mask |= (1u << 20);
-   if (kt->pfnWaitForSynchronizationObjectFromCpuCb) kt_mask |= (1u << 21);
-   if (kt->pfnWaitForSynchronizationObjectFromGpuCb) kt_mask |= (1u << 22);
-
-   uint32_t um_mask = 0;
-   if (um->pfnAllocateCb) um_mask |= (1u << 0);
-   if (um->pfnDeallocateCb) um_mask |= (1u << 1);
-   if (um->pfnCreateContextVirtualCb) um_mask |= (1u << 2);
-   if (um->pfnDestroyContextCb) um_mask |= (1u << 3);
-   if (um->pfnCreatePagingQueueCb) um_mask |= (1u << 4);
-   if (um->pfnDestroyPagingQueueCb) um_mask |= (1u << 5);
-   if (um->pfnMakeResidentCb) um_mask |= (1u << 6);
-   if (um->pfnEvictCb) um_mask |= (1u << 7);
-
-   aurora_d3d12_log("CreateDevice iface=0x%x ver=0x%x flags=0x%x hRTDev=%p "
-                    "kt_mask=0x%06x um_mask=0x%02x",
-                    pArgs->Interface, pArgs->Version, (unsigned)pArgs->Flags,
-                    dev->rt_device.handle, kt_mask, um_mask);
+   const D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 *um = &dev->rt_callbacks;
+   aurora_d3d12_log("CreateDevice iface=0x%x ver=0x%x full=0x%016llx hRTDev=%p",
+                    pArgs->Interface, pArgs->Version,
+                    (unsigned long long)dev->ddi_version,
+                    dev->rt_device.handle);
 
    /* Fill any NULL slots in bridge_kt_callbacks via D3D12 CoreLayer trampolines. */
    if (!dev->bridge_kt_callbacks.pfnAllocateCb && um->pfnAllocateCb)
@@ -631,6 +1408,9 @@ aurora_d3d12_CreateDevice(
        um->pfnDestroyPagingQueueCb)
       dev->bridge_kt_callbacks.pfnDestroyPagingQueueCb =
          tramp_DestroyPagingQueueCb;
+   /* Always intercept SubmitCommandCb to inject inbound WDDM->HK waits. */
+   if (dev->kt_callbacks.pfnSubmitCommandCb)
+      dev->bridge_kt_callbacks.pfnSubmitCommandCb = tramp_SubmitCommandCb;
 
    register_device(dev);
 
@@ -652,6 +1432,10 @@ aurora_d3d12_CreateDevice(
       return E_FAIL;
    }
 
+   /* Best-effort preopen of \\.\AppleAvd and \\.\AppleAve before any LPAC
+    * sandbox lowers its token; completely non-fatal if drivers are stopped. */
+   aurora_d3d12_video_preopen_devices();
+
    aurora_d3d12_log("CreateDevice DONE hk_ready=%d rt_bridge=%d",
                     dev->hk_ready ? 1 : 0, dev->hk_using_rt_bridge ? 1 : 0);
    return S_OK;
@@ -669,6 +1453,14 @@ aurora_d3d12_DestroyDevice(D3D12DDI_HDEVICE hDevice)
 
    if (dev->hk_ready && dev->vk_device && dev->vkt) {
       dev->vkt->DeviceWaitIdle(dev->vk_device);
+      aurora_d3d12_destroy_all_accel_structs(dev);
+      aurora_d3d12_destroy_uav_clear_state(dev);
+      if (dev->zero_buf_view_r32u)
+         dev->vkt->DestroyBufferView(dev->vk_device, dev->zero_buf_view_r32u, NULL);
+      if (dev->zero_buf)
+         dev->vkt->DestroyBuffer(dev->vk_device, dev->zero_buf, NULL);
+      if (dev->zero_buf_mem)
+         dev->vkt->FreeMemory(dev->vk_device, dev->zero_buf_mem, NULL);
       if (dev->fallback_desc_pool)
          dev->vkt->DestroyDescriptorPool(dev->vk_device,
                                          dev->fallback_desc_pool, NULL);
@@ -713,7 +1505,18 @@ aurora_d3d12_GetSupportedVersions(
    UINT64 *pSupportedDDIInterfaceVersions)
 {
    (void)hAdapter;
+   /* Strictly distinct table sizes across every advertised DDI version:
+    *   0094: DEVICE_0088 (122 ptrs), CMDLIST_0094 (70 ptrs)
+    *   0075: DEVICE_0075 (121 ptrs), CMDLIST_0074 (68 ptrs)
+    *   0054: DEVICE_0054 (114 ptrs), CMDLIST_0054 (65 ptrs)
+    *   0040: DEVICE_0040 ( 96 ptrs), CMDLIST_0040 (58 ptrs)
+    *   0025: DEVICE_0025 ( 92 ptrs), CMDLIST_0025 (53 ptrs)
+    */
    static const UINT64 kVersions[] = {
+      D3D12DDI_SUPPORTED_0094,
+      D3D12DDI_SUPPORTED_0075,
+      D3D12DDI_SUPPORTED_0054,
+      D3D12DDI_SUPPORTED_0040,
       D3D12DDI_SUPPORTED_0025,
    };
    const UINT32 count = (UINT32)(sizeof(kVersions) / sizeof(kVersions[0]));
@@ -729,9 +1532,35 @@ aurora_d3d12_GetSupportedVersions(
    UINT32 to_copy = *puEntries < count ? *puEntries : count;
    memcpy(pSupportedDDIInterfaceVersions, kVersions, to_copy * sizeof(UINT64));
    *puEntries = count;
-   aurora_d3d12_log("GetSupportedVersions -> 0x%016llx (count=%u)",
+   aurora_d3d12_log("GetSupportedVersions -> top=0x%016llx (count=%u)",
                     (unsigned long long)kVersions[0], count);
    return S_OK;
+}
+
+/* DXR Tier 1.1 (aurora_d3d12_rt.c, aurora_d3d12_rt_pipeline.c): gen 15
+ * only, and opt-in with AURORA_D3D12_DXR=1 until hardware runs prove it.
+ * GetCaps can run before CreateDevice, so with no device yet the adapter
+ * reports what Honeykrisp exposes on G15; once a device of this adapter is
+ * up without the Vulkan ray tracing pipeline, ray query or ray tracing
+ * maintenance1 (indirect DispatchRays) features, DXR is not reported. */
+static bool
+aurora_d3d12_dxr_supported(const struct aurora_d3d12_adapter *adapter,
+                           uint32_t gpu_gen)
+{
+   if (!aurora_d3d12_dxr_env_enabled() || gpu_gen != 15u)
+      return false;
+
+   bool ok = true;
+   AcquireSRWLockShared(&g_dev_table_lock);
+   for (uint32_t i = 0; i < AURORA_MAX_DEVICES; i++) {
+      const struct aurora_d3d12_device *dev = g_dev_table[i];
+      if (dev && dev->adapter == adapter && dev->hk_ready &&
+          !(dev->vk_caps.ext_ray_tracing_pipeline && dev->vk_caps.ext_ray_query &&
+            dev->vk_caps.ext_rt_maintenance1))
+         ok = false;
+   }
+   ReleaseSRWLockShared(&g_dev_table_lock);
+   return ok;
 }
 
 static HRESULT APIENTRY
@@ -741,7 +1570,10 @@ aurora_d3d12_GetCaps(
 {
    struct aurora_d3d12_adapter *adapter =
       (struct aurora_d3d12_adapter *)hAdapter.pDrvPrivate;
-   (void)adapter;
+   uint32_t gpu_gen = (adapter && adapter->has_identity)
+                         ? adapter->identity.gpu_generation : 15u;
+   bool is_agx3 = (gpu_gen >= 15u);
+   bool is_native_agx3 = (gpu_gen == 15u || gpu_gen == 16u);
 
    if (!pArgs || !pArgs->pData)
       return E_INVALIDARG;
@@ -752,12 +1584,19 @@ aurora_d3d12_GetCaps(
       if (pArgs->DataSize < sizeof(D3D12DDI_MEMORY_ARCHITECTURE_CAPS)) {
          hr = E_INVALIDARG; break;
       }
+      memset(pArgs->pData, 0, pArgs->DataSize);
       D3D12DDI_MEMORY_ARCHITECTURE_CAPS *c =
          (D3D12DDI_MEMORY_ARCHITECTURE_CAPS *)pArgs->pData;
-      memset(c, 0, pArgs->DataSize);
       c->UMA = TRUE;
       c->IOCoherent = TRUE;
-      c->CacheCoherent = TRUE;
+      /* Apple Silicon UAT AttrIndex-2 is NOT CPU-cache-snooping */
+      c->CacheCoherent = FALSE;
+      if (pArgs->DataSize >= sizeof(D3D12DDI_MEMORY_ARCHITECTURE_CAPS_0041)) {
+         D3D12DDI_MEMORY_ARCHITECTURE_CAPS_0041 *c41 =
+            (D3D12DDI_MEMORY_ARCHITECTURE_CAPS_0041 *)pArgs->pData;
+         c41->HeapSerializationTier = D3D12DDI_HEAP_SERIALIZATION_TIER_0041_0;
+         c41->ResourceSerializationTier = D3D12DDI_RESOURCE_SERIALIZATION_TIER_0041_0;
+      }
       break;
    }
 
@@ -772,22 +1611,31 @@ aurora_d3d12_GetCaps(
    }
 
    case D3D12DDICAPS_TYPE_SHADER: {
-      if (pArgs->DataSize >= sizeof(D3D12DDI_SHADER_CAPS_0012)) {
-         D3D12DDI_SHADER_CAPS_0012 *c =
-            (D3D12DDI_SHADER_CAPS_0012 *)pArgs->pData;
-         memset(c, 0, pArgs->DataSize);
-         c->MinPrecision = D3D12DDI_SHADER_MIN_PRECISION_16_BIT;
-         c->Doubles = FALSE;
-         c->ShaderSpecifiedStencilRef = TRUE;
-         c->TypedUAVLoadAdditionalFormats = TRUE;
-         c->ROVs = FALSE;
-         c->WaveOps = TRUE;
-         c->WaveLaneCountMin = 32;
-         c->WaveLaneCountMax = 32;
-         c->TotalLaneCount = 1024;
-         break;
+      if (pArgs->DataSize < sizeof(D3D12DDI_SHADER_CAPS_0003)) {
+         hr = E_INVALIDARG; break;
       }
       memset(pArgs->pData, 0, pArgs->DataSize);
+      D3D12DDI_SHADER_CAPS_0084 full;
+      memset(&full, 0, sizeof(full));
+      full.MinPrecision = D3D12DDI_SHADER_MIN_PRECISION_16_BIT;
+      full.DoubleOps = FALSE;
+      full.ShaderSpecifiedStencilRef = TRUE;
+      full.TypedUAVLoadAdditionalFormats = TRUE;
+      full.ROVs = FALSE;
+      full.WaveOps = TRUE;
+      full.WaveLaneCountMin = 32;
+      full.WaveLaneCountMax = 32;
+      full.TotalLaneCount = 1024;
+      full.Int64Ops = TRUE;
+      full.Native16BitOps = TRUE;
+      full.AtomicInt64OnTypedResource = FALSE;
+      full.AtomicInt64OnGroupShared = is_agx3 ? TRUE : FALSE;
+      full.DerivativesInMeshAndAmplificationShaders = is_agx3 ? TRUE : FALSE;
+      full.WaveMMATier = D3D12DDI_WAVE_MMA_TIER_NOT_SUPPORTED;
+      full.AtomicInt64OnDescriptorHeapResource = FALSE;
+
+      SIZE_T copy_sz = pArgs->DataSize < sizeof(full) ? pArgs->DataSize : sizeof(full);
+      memcpy(pArgs->pData, &full, copy_sz);
       break;
    }
 
@@ -800,6 +1648,12 @@ aurora_d3d12_GetCaps(
       static const D3D12DDI_SHADER_MODEL kModels[] = {
          D3D12DDI_SHADER_MODEL_5_1_RELEASE_0011,
          D3D12DDI_SHADER_MODEL_6_0_RELEASE_0011,
+         D3D12DDI_SHADER_MODEL_6_1_RELEASE_0033,
+         D3D12DDI_SHADER_MODEL_6_2_RELEASE_0042,
+         D3D12DDI_SHADER_MODEL_6_3_RELEASE_0054,
+         D3D12DDI_SHADER_MODEL_6_4_RELEASE_0062,
+         D3D12DDI_SHADER_MODEL_6_5_RELEASE_0071,
+         D3D12DDI_SHADER_MODEL_6_6_RELEASE_0082,
       };
       const UINT count = (UINT)(sizeof(kModels) / sizeof(kModels[0]));
       if (!m->pNumShaderModelsSupported) { hr = E_INVALIDARG; break; }
@@ -816,21 +1670,91 @@ aurora_d3d12_GetCaps(
    }
 
    case D3D12DDICAPS_TYPE_D3D12_OPTIONS: {
-      if (pArgs->DataSize < sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0025)) {
+      if (pArgs->DataSize < sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0003)) {
          hr = E_INVALIDARG; break;
       }
-      D3D12DDI_D3D12_OPTIONS_DATA_0025 *o =
-         (D3D12DDI_D3D12_OPTIONS_DATA_0025 *)pArgs->pData;
-      memset(o, 0, pArgs->DataSize);
-      o->ResourceBindingTier = D3D12DDI_RESOURCE_BINDING_TIER_3;
-      o->ConservativeRasterizationTier =
+      memset(pArgs->pData, 0, pArgs->DataSize);
+      D3D12DDI_D3D12_OPTIONS_DATA_0089 o;
+      memset(&o, 0, sizeof(o));
+      o.ResourceBindingTier = D3D12DDI_RESOURCE_BINDING_TIER_3;
+      o.ConservativeRasterizationTier =
          D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
-      o->TiledResourcesTier = D3D12DDI_TILED_RESOURCES_TIER_NOT_SUPPORTED;
-      o->CrossNodeSharingTier = D3D12DDI_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
-      o->VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = TRUE;
-      o->OutputMergerLogicOp = TRUE;
-      o->ResourceHeapTier = D3D12DDI_RESOURCE_HEAP_TIER_2;
-      o->DepthBoundsTestSupported = TRUE;
+      o.TiledResourcesTier = D3D12DDI_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+      o.CrossNodeSharingTier = D3D12DDI_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
+      o.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = TRUE;
+      o.OutputMergerLogicOp = TRUE;
+      o.ResourceHeapTier = D3D12DDI_RESOURCE_HEAP_TIER_2;
+      /* Truthful: Honeykrisp does NOT support depthBounds */
+      o.DepthBoundsTestSupported = FALSE;
+      /* Honeykrisp reports maxSampleLocationGridSize = {1, 1} (Tier 1; Tier 2 requires 2x2) */
+      o.ProgrammableSamplePositionsTier = D3D12DDI_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1;
+      o.CopyQueueTimestampQueriesSupported = TRUE;
+      o.WriteBufferImmediateQueueFlags =
+         D3D12DDI_COMMAND_QUEUE_FLAG_3D |
+         D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE |
+         D3D12DDI_COMMAND_QUEUE_FLAG_COPY;
+      o.ViewInstancingTier = D3D12DDI_VIEW_INSTANCING_TIER_1;
+      o.BarycentricsSupported = is_native_agx3 ? TRUE : FALSE;
+      o.ReservedBufferPlacementSupported = FALSE;
+      o.Deterministic64KBUndefinedSwizzle = FALSE;
+      o.SRVOnlyTiledResourceTier3 = FALSE;
+      o.RenderPassTier = D3D12DDI_RENDER_PASS_TIER_2;
+      /* Acceleration structures (aurora_d3d12_rt.c), state objects,
+       * DispatchRays, indirect DispatchRays, AddToStateObject and inline
+       * RayQuery (aurora_d3d12_rt_pipeline.c, dxil-spirv): Tier 1.1 when
+       * aurora_d3d12_dxr_supported() allows it. */
+      o.RaytracingTier = aurora_d3d12_dxr_supported(adapter, gpu_gen)
+                            ? D3D12DDI_RAYTRACING_TIER_1_1
+                            : D3D12DDI_RAYTRACING_TIER_NOT_SUPPORTED;
+      o.VariableShadingRateTier = D3D12DDI_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
+      o.PerPrimitiveShadingRateSupportedWithViewportIndexing = FALSE;
+      o.AdditionalShadingRatesSupported = FALSE;
+      o.ShadingRateImageTileSize = 0;
+      o.BackgroundProcessingSupported = FALSE;
+      o.MeshShaderTier = is_agx3
+                            ? D3D12DDI_MESH_SHADER_TIER_1
+                            : D3D12DDI_MESH_SHADER_TIER_NOT_SUPPORTED;
+      o.SamplerFeedbackTier = D3D12DDI_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
+      o.DriverManagedShaderCachePresent = FALSE;
+      o.MeshShaderSupportsFullRangeRenderTargetArrayIndex = FALSE;
+      o.VariableRateShadingSumCombinerSupported = FALSE;
+      o.MeshShaderPerPrimitiveShadingRateSupported = FALSE;
+      o.MSPrimitivesPipelineStatisticIncludesCulledPrimitives = FALSE;
+      o.EnhancedBarriersSupported = TRUE;
+
+      SIZE_T copy_sz = pArgs->DataSize < sizeof(o) ? pArgs->DataSize : sizeof(o);
+      memcpy(pArgs->pData, &o, copy_sz);
+      if (adapter && pArgs->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0053))
+         adapter->runtime_supports_render_pass = true;
+      if (adapter && pArgs->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0083))
+         adapter->runtime_supports_video = true;
+      break;
+   }
+
+   case D3D12DDICAPS_TYPE_OPTIONS_0090: {
+      if (pArgs->DataSize < sizeof(D3D12DDI_OPTIONS_DATA_0090)) {
+         hr = E_INVALIDARG; break;
+      }
+      D3D12DDI_OPTIONS_DATA_0090 *o90 = (D3D12DDI_OPTIONS_DATA_0090 *)pArgs->pData;
+      o90->RelaxedFormatCastingSupported = TRUE;
+      break;
+   }
+
+   case D3D12DDICAPS_TYPE_OPTIONS_0091: {
+      if (pArgs->DataSize < sizeof(D3D12DDI_OPTIONS_DATA_0091)) {
+         hr = E_INVALIDARG; break;
+      }
+      D3D12DDI_OPTIONS_DATA_0091 *o91 = (D3D12DDI_OPTIONS_DATA_0091 *)pArgs->pData;
+      memset(o91, 0, sizeof(*o91));
+      break;
+   }
+
+   case D3D12DDICAPS_TYPE_OPTIONS_0093: {
+      if (pArgs->DataSize < sizeof(D3D12DDI_OPTIONS_DATA_0093)) {
+         hr = E_INVALIDARG; break;
+      }
+      D3D12DDI_OPTIONS_DATA_0093 *o93 = (D3D12DDI_OPTIONS_DATA_0093 *)pArgs->pData;
+      memset(o93, 0, sizeof(*o93));
       break;
    }
 
@@ -865,21 +1789,24 @@ aurora_d3d12_GetCaps(
    case D3D12DDICAPS_TYPE_TEXTURE_LAYOUT1:
    case D3D12DDICAPS_TYPE_0022_TEXTURE_LAYOUT: {
       if (pArgs->pInfo == NULL) {
+         if (pArgs->DataSize >= sizeof(D3D12DDI_TEXTURE_LAYOUT_CAPS_0026)) {
+            D3D12DDI_TEXTURE_LAYOUT_CAPS_0026 *tl =
+               (D3D12DDI_TEXTURE_LAYOUT_CAPS_0026 *)pArgs->pData;
+            memset(tl, 0, pArgs->DataSize);
+            tl->SupportsRowMajorTexture = TRUE;
+            break;
+         }
          if (pArgs->DataSize >= sizeof(D3D12DDI_TEXTURE_LAYOUT_CAPS_0001)) {
             D3D12DDI_TEXTURE_LAYOUT_CAPS_0001 *tl =
                (D3D12DDI_TEXTURE_LAYOUT_CAPS_0001 *)pArgs->pData;
-            tl->DeviceDependentLayoutCount = 0;
-            tl->DeviceDependentSwizzleCount = 0;
-            tl->Supports64KStandardSwizzle = FALSE;
-            tl->SupportsRowMajorTexture = FALSE;
+            memset(tl, 0, pArgs->DataSize);
+            tl->SupportsRowMajorTexture = TRUE;
             break;
          }
          if (pArgs->DataSize >= sizeof(D3D12DDI_TEXTURE_LAYOUT_CAPS)) {
             D3D12DDI_TEXTURE_LAYOUT_CAPS *tl =
                (D3D12DDI_TEXTURE_LAYOUT_CAPS *)pArgs->pData;
-            tl->DeviceDependentLayoutCount = 0;
-            tl->DeviceDependentSwizzleCount = 0;
-            tl->Supports64KStandardSwizzle = FALSE;
+            memset(tl, 0, pArgs->DataSize);
             break;
          }
          hr = E_INVALIDARG; break;
@@ -891,16 +1818,9 @@ aurora_d3d12_GetCaps(
       if (pArgs->DataSize < sizeof(D3D12DDI_ROW_MAJOR_LAYOUT_CAPS)) {
          hr = E_INVALIDARG; break;
       }
-      const UINT *info = (const UINT *)pArgs->pInfo;
-      if (info) {
-         aurora_d3d12_log("  TEXTURE_LAYOUT_SETS layout=%u funcUnit=%u",
-                          info[0], info[1]);
-      }
       D3D12DDI_ROW_MAJOR_LAYOUT_CAPS *rm =
          (D3D12DDI_ROW_MAJOR_LAYOUT_CAPS *)pArgs->pData;
       memset(rm, 0, sizeof(*rm));
-      /* Single tier covering all element sizes up to 16 bytes; SubCaps[1]
-       * MUST remain zeroed (D3D12Core rejects non-increasing MaxElementSize). */
       rm->SubCaps[0].MaxElementSize = 16;
       rm->SubCaps[0].BaseOffsetAlignment = 64;
       rm->SubCaps[0].PitchAlignment = 64;
@@ -930,6 +1850,64 @@ aurora_d3d12_GetCaps(
       break;
    }
 
+   case D3D12DDICAPS_TYPE_0030_PROTECTED_RESOURCE_SESSION_SUPPORT: {
+      if (pArgs->DataSize <
+          sizeof(D3D12DDI_PROTECTED_RESOURCE_SESSION_SUPPORT_DATA_0030)) {
+         hr = E_INVALIDARG; break;
+      }
+      D3D12DDI_PROTECTED_RESOURCE_SESSION_SUPPORT_DATA_0030 *p =
+         (D3D12DDI_PROTECTED_RESOURCE_SESSION_SUPPORT_DATA_0030 *)pArgs->pData;
+      p->Support = D3D12DDI_PROTECTED_RESOURCE_SESSION_SUPPORT_FLAG_0030_NONE;
+      break;
+   }
+
+   case D3D12DDICAPS_TYPE_0033_ADAPTER_COMPUTE_ONLY: {
+      if (pArgs->DataSize < sizeof(BOOL)) { hr = E_INVALIDARG; break; }
+      *(BOOL *)pArgs->pData = FALSE;
+      break;
+   }
+
+   case D3D12DDICAPS_TYPE_0050_HARDWARE_SCHEDULING_CAPS: {
+      if (pArgs->DataSize < sizeof(D3D12DDICAPS_HARDWARE_SCHEDULING_CAPS_0050)) {
+         hr = E_INVALIDARG; break;
+      }
+      D3D12DDICAPS_HARDWARE_SCHEDULING_CAPS_0050 *p =
+         (D3D12DDICAPS_HARDWARE_SCHEDULING_CAPS_0050 *)pArgs->pData;
+      p->ComputeQueuesPer3DQueue = 0u;
+      break;
+   }
+
+   case D3D12DDICAPS_TYPE_EXECUTECOMMANDLISTS_PARALLELISM: {
+      if (pArgs->DataSize < sizeof(BOOL)) { hr = E_INVALIDARG; break; }
+      *(BOOL *)pArgs->pData = TRUE;
+      break;
+   }
+
+   case D3D12DDICAPS_TYPE_0073_SUPPORT_BATCHED_MARKERS: {
+      if (pArgs->DataSize < sizeof(BOOL)) { hr = E_INVALIDARG; break; }
+      *(BOOL *)pArgs->pData = FALSE;
+      break;
+   }
+
+   case D3D12DDICAPS_TYPE_0074_PROTECTED_RESOURCE_SESSION_TYPE_COUNT: {
+      if (pArgs->DataSize <
+          sizeof(D3D12DDI_PROTECTED_RESOURCE_SESSION_TYPE_COUNT_DATA_0074)) {
+         hr = E_INVALIDARG; break;
+      }
+      D3D12DDI_PROTECTED_RESOURCE_SESSION_TYPE_COUNT_DATA_0074 *p =
+         (D3D12DDI_PROTECTED_RESOURCE_SESSION_TYPE_COUNT_DATA_0074 *)pArgs->pData;
+      p->Count = 0;
+      break;
+   }
+
+   case D3D12DDICAPS_TYPE_0074_PROTECTED_RESOURCE_SESSION_TYPES: {
+      if (pArgs->DataSize <
+          sizeof(D3D12DDI_PROTECTED_RESOURCE_SESSION_TYPES_DATA_0074)) {
+         hr = E_INVALIDARG; break;
+      }
+      break;
+   }
+
    default:
       hr = E_INVALIDARG;
       break;
@@ -947,13 +1925,46 @@ aurora_d3d12_GetOptionalDDITables(
    UINT32 *puEntries,
    D3D12DDI_TABLE_REQUEST *pTableRequests)
 {
-   (void)hAdapter;
-   (void)pTableRequests;
+   struct aurora_d3d12_adapter *adapter =
+      (struct aurora_d3d12_adapter *)hAdapter.pDrvPrivate;
    if (!puEntries)
       return E_INVALIDARG;
-   aurora_d3d12_log("GetOptionalDDITables pReq=%p in=%u",
-                    pTableRequests, *puEntries);
-   *puEntries = 0;
+
+   D3D12DDI_TABLE_REQUEST reqs[8];
+   UINT32 count = 0u;
+   if (adapter &&
+       (adapter->runtime_supports_render_pass ||
+        adapter->negotiated_ddi_version >= D3D12DDI_SUPPORTED_0054)) {
+      reqs[count].tableType = D3D12DDI_TABLE_TYPE_0043_RENDER_PASS;
+      reqs[count].numTables = 1u;
+      count++;
+   }
+   if (adapter &&
+       (adapter->runtime_supports_video ||
+        adapter->enabled_video_version != 0u ||
+        adapter->negotiated_ddi_version >= D3D12DDI_SUPPORTED_0094)) {
+      reqs[count].tableType = D3D12DDI_TABLE_TYPE_0020_DEVICE_VIDEO;
+      reqs[count].numTables = 1u;
+      count++;
+      reqs[count].tableType = D3D12DDI_TABLE_TYPE_0022_COMMAND_QUEUE_VIDEO_DECODE;
+      reqs[count].numTables = 1u;
+      count++;
+      reqs[count].tableType = D3D12DDI_TABLE_TYPE_0022_COMMAND_LIST_VIDEO_DECODE;
+      reqs[count].numTables = 1u;
+      count++;
+      reqs[count].tableType = D3D12DDI_TABLE_TYPE_0053_COMMAND_QUEUE_VIDEO_ENCODE;
+      reqs[count].numTables = 1u;
+      count++;
+      reqs[count].tableType = D3D12DDI_TABLE_TYPE_0053_COMMAND_LIST_VIDEO_ENCODE;
+      reqs[count].numTables = 1u;
+      count++;
+   }
+
+   if (pTableRequests && count > 0u) {
+      UINT32 to_copy = *puEntries < count ? *puEntries : count;
+      memcpy(pTableRequests, reqs, to_copy * sizeof(reqs[0]));
+   }
+   *puEntries = count;
    return S_OK;
 }
 
@@ -962,9 +1973,21 @@ aurora_d3d12_GetSupportedExtendedFeatures(
    D3D12DDI_HDEVICE hDevice, UINT32 *puFeatures,
    D3D12DDI_FEATURE_0020 *pFeatures)
 {
-   (void)hDevice; (void)pFeatures;
-   aurora_d3d12_log("GetSupportedExtendedFeatures pFeat=%p", pFeatures);
-   if (puFeatures) *puFeatures = 0;
+   (void)hDevice;
+   if (!puFeatures)
+      return E_INVALIDARG;
+   static const D3D12DDI_FEATURE_0020 kFeats[] = {
+      D3D12DDI_FEATURE_0043_RENDER_PASS,
+      D3D12DDI_FEATURE_0020_VIDEO,
+   };
+   const UINT32 count = (UINT32)(sizeof(kFeats) / sizeof(kFeats[0]));
+   if (!pFeatures) {
+      *puFeatures = count;
+      return S_OK;
+   }
+   UINT32 n = *puFeatures < count ? *puFeatures : count;
+   memcpy(pFeatures, kFeats, n * sizeof(kFeats[0]));
+   *puFeatures = count;
    return S_OK;
 }
 
@@ -973,9 +1996,41 @@ aurora_d3d12_GetSupportedExtendedFeatureVersions(
    D3D12DDI_HDEVICE hDevice, D3D12DDI_FEATURE_0020 Feature,
    UINT32 *puVersions, UINT32 *pVersions)
 {
-   (void)hDevice; (void)pVersions;
-   aurora_d3d12_log("GetSupportedExtendedFeatureVersions feat=%u", (unsigned)Feature);
-   if (puVersions) *puVersions = 0;
+   struct aurora_d3d12_device *dev =
+      (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
+   if (!puVersions)
+      return E_INVALIDARG;
+   if (Feature == D3D12DDI_FEATURE_0043_RENDER_PASS) {
+      static const UINT32 kVers[] = {
+         D3D12DDI_FEATURE_VERSION_RENDER_PASS_0053_0,
+         D3D12DDI_FEATURE_VERSION_RENDER_PASS_0043_0,
+      };
+      const UINT32 count = 2u;
+      if (!pVersions) {
+         *puVersions = count;
+         return S_OK;
+      }
+      UINT32 n = *puVersions < count ? *puVersions : count;
+      memcpy(pVersions, kVers, n * sizeof(UINT32));
+      *puVersions = count;
+      return S_OK;
+   }
+   if (Feature == D3D12DDI_FEATURE_0020_VIDEO) {
+      UINT32 vers[2];
+      UINT32 count = 0u;
+      if (dev && dev->ddi_version >= D3D12DDI_SUPPORTED_0094)
+         vers[count++] = D3D12DDI_FEATURE_VERSION_VIDEO_0094_0;
+      vers[count++] = D3D12DDI_FEATURE_VERSION_VIDEO_0083_0;
+      if (!pVersions) {
+         *puVersions = count;
+         return S_OK;
+      }
+      UINT32 n = *puVersions < count ? *puVersions : count;
+      memcpy(pVersions, vers, n * sizeof(UINT32));
+      *puVersions = count;
+      return S_OK;
+   }
+   *puVersions = 0;
    return S_OK;
 }
 
@@ -983,8 +2038,15 @@ static HRESULT APIENTRY
 aurora_d3d12_EnableExtendedFeature(
    D3D12DDI_HDEVICE hDevice, D3D12DDI_FEATURE_0020 Feature, UINT32 Version)
 {
-   (void)hDevice;
+   struct aurora_d3d12_device *dev =
+      (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
    aurora_d3d12_log("EnableExtendedFeature feat=%u ver=%u", (unsigned)Feature, Version);
+   if (dev && dev->adapter) {
+      if (Feature == D3D12DDI_FEATURE_0043_RENDER_PASS)
+         dev->adapter->enabled_render_pass_version = Version;
+      else if (Feature == D3D12DDI_FEATURE_0020_VIDEO)
+         dev->adapter->enabled_video_version = Version;
+   }
    return S_OK;
 }
 
@@ -999,20 +2061,113 @@ aurora_d3d12_SetExtendedFeatureCallbacks(
    return S_OK;
 }
 
+/* =========================================================================
+ * Auxiliary Device Core Callbacks (0052 MetaCommands, 0063 BgProc, 0080 Cache)
+ * ========================================================================= */
+static HRESULT APIENTRY
+aurora_d3d12_EnumerateMetaCommands(D3D12DDI_HDEVICE hDevice,
+                                   UINT *pNumMetaCommands,
+                                   D3D12DDIARG_META_COMMAND_DESC *pDescs)
+{
+   (void)hDevice; (void)pDescs;
+   if (pNumMetaCommands) *pNumMetaCommands = 0;
+   return S_OK;
+}
+
+static HRESULT APIENTRY
+aurora_d3d12_EnumerateMetaCommandParameters(
+   D3D12DDI_HDEVICE hDevice, GUID CommandId,
+   D3D12DDI_META_COMMAND_PARAMETER_STAGE Stage,
+   UINT *pParameterCount,
+   D3D12DDIARG_META_COMMAND_PARAMETER_DESC *pParameterDescs)
+{
+   (void)hDevice; (void)CommandId; (void)Stage; (void)pParameterDescs;
+   if (pParameterCount) *pParameterCount = 0;
+   return E_INVALIDARG;
+}
+
+static SIZE_T APIENTRY
+aurora_d3d12_CalcPrivateMetaCommandSize(D3D12DDI_HDEVICE hDevice, GUID CommandId,
+                                        UINT NodeMask, CONST void *pParams,
+                                        SIZE_T ParamsSize)
+{
+   (void)hDevice; (void)CommandId; (void)NodeMask; (void)pParams; (void)ParamsSize;
+   return 16;
+}
+
+static HRESULT APIENTRY
+aurora_d3d12_CreateMetaCommand(D3D12DDI_HDEVICE hDevice, GUID CommandId,
+                               UINT NodeMask, CONST void *pParams,
+                               SIZE_T ParamsSize, D3D12DDI_HMETACOMMAND_0052 hMC,
+                               D3D12DDI_HRTMETACOMMAND_0052 hRTMC)
+{
+   (void)hDevice; (void)CommandId; (void)NodeMask; (void)pParams;
+   (void)ParamsSize; (void)hMC; (void)hRTMC;
+   return E_NOTIMPL;
+}
+
+static VOID APIENTRY
+aurora_d3d12_DestroyMetaCommand(D3D12DDI_HDEVICE hDevice,
+                                D3D12DDI_HMETACOMMAND_0052 hMC)
+{
+   (void)hDevice; (void)hMC;
+}
+
+static VOID APIENTRY
+aurora_d3d12_GetMetaCommandRequiredParameterInfo(
+   D3D12DDI_HMETACOMMAND_0052 hMC,
+   D3D12DDI_META_COMMAND_PARAMETER_STAGE Stage,
+   UINT ParameterIndex,
+   D3D12DDIARG_META_COMMAND_REQUIRED_PARAMETER_INFO *pInfo)
+{
+   (void)hMC; (void)Stage; (void)ParameterIndex;
+   if (pInfo) memset(pInfo, 0, sizeof(*pInfo));
+}
+
+static VOID APIENTRY
+aurora_d3d12_SetBackgroundProcessingMode_0063(
+   D3D12DDI_HDEVICE hDevice,
+   D3D12DDI_BACKGROUND_PROCESSING_MODE_0062 Mode,
+   D3D12DDI_MEASUREMENTS_ACTION_0062 Action,
+   BOOL *pbFurtherMeasurementsDesired)
+{
+   (void)hDevice; (void)Mode; (void)Action;
+   if (pbFurtherMeasurementsDesired) *pbFurtherMeasurementsDesired = FALSE;
+}
+
+static VOID APIENTRY
+aurora_d3d12_ImplicitShaderCacheControl_0080(
+   D3D12DDI_HDEVICE hDevice,
+   D3D12DDI_IMPLICIT_SHADER_CACHE_CONTROL_FLAGS_0080 Flags)
+{
+   (void)hDevice; (void)Flags;
+}
+
+static void
+verify_no_null_slots(const char *name, const void *table, size_t size)
+{
+   const void *const *ptrs = (const void *const *)table;
+   size_t nptrs = size / sizeof(void *);
+   for (size_t i = 0; i < nptrs; i++) {
+      if (ptrs[i] == NULL)
+         aurora_d3d12_log("WARNING: %s slot %zu is NULL!", name, i);
+   }
+}
+
 static HRESULT APIENTRY
 aurora_d3d12_FillDDITable(
    D3D12DDI_HADAPTER hAdapter,
    D3D12DDI_TABLE_TYPE tableType,
    VOID *pTable,
    SIZE_T tableSize,
-   UINT ddiVersion,
+   UINT tableIndex,
    D3D12DDI_HRTTABLE hRTTable)
 {
    struct aurora_d3d12_adapter *adapter =
       (struct aurora_d3d12_adapter *)hAdapter.pDrvPrivate;
 
-   aurora_d3d12_log("FillDDITable type=%u size=%zu ver=0x%x hRTTbl=%p",
-                    (unsigned)tableType, tableSize, ddiVersion,
+   aurora_d3d12_log("FillDDITable type=%u size=%zu idx=%u hRTTbl=%p",
+                    (unsigned)tableType, tableSize, tableIndex,
                     hRTTable.handle);
 
    if (!pTable)
@@ -1020,54 +2175,151 @@ aurora_d3d12_FillDDITable(
 
    switch (tableType) {
    case D3D12DDI_TABLE_TYPE_DEVICE_CORE: {
-      if (tableSize < sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0025)) {
-         aurora_d3d12_log("FillDDITable DEVICE_CORE too small (%zu < %zu)",
-                          tableSize, sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0025));
-         return E_INVALIDARG;
+      memset(pTable, 0, tableSize);
+      if (tableSize == sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0088)) {
+         D3D12DDI_DEVICE_FUNCS_CORE_0088 *f =
+            (D3D12DDI_DEVICE_FUNCS_CORE_0088 *)pTable;
+         f->pfnCheckFormatSupport = aurora_d3d12_CheckFormatSupport;
+         f->pfnCheckMultisampleQualityLevels = aurora_d3d12_CheckMultisampleQualityLevels;
+         f->pfnGetMipPacking = aurora_d3d12_GetMipPacking;
+         aurora_d3d12_fill_memory_funcs_0088(f);
+         aurora_d3d12_fill_descriptor_funcs_0088(f);
+         aurora_d3d12_fill_shader_pso_funcs_0088(f);
+         aurora_d3d12_fill_cmdpool_funcs_0088(f);
+         aurora_d3d12_fill_queue_device_funcs_0088(f);
+         aurora_d3d12_fill_rt_device_funcs_0088(f);
+         f->pfnEnumerateMetaCommands = aurora_d3d12_EnumerateMetaCommands;
+         f->pfnEnumerateMetaCommandParameters = aurora_d3d12_EnumerateMetaCommandParameters;
+         f->pfnCalcPrivateMetaCommandSize = aurora_d3d12_CalcPrivateMetaCommandSize;
+         f->pfnCreateMetaCommand = aurora_d3d12_CreateMetaCommand;
+         f->pfnDestroyMetaCommand = aurora_d3d12_DestroyMetaCommand;
+         f->pfnGetMetaCommandRequiredParameterInfo =
+            aurora_d3d12_GetMetaCommandRequiredParameterInfo;
+         f->pfnSetBackgroundProcessingMode = aurora_d3d12_SetBackgroundProcessingMode_0063;
+         f->pfnImplicitShaderCacheControl = aurora_d3d12_ImplicitShaderCacheControl_0080;
+         verify_no_null_slots("DEVICE_CORE_0088", f, sizeof(*f));
+         return S_OK;
       }
-      D3D12DDI_DEVICE_FUNCS_CORE_0025 *f =
-         (D3D12DDI_DEVICE_FUNCS_CORE_0025 *)pTable;
-      memset(f, 0, tableSize);
-      f->pfnCheckFormatSupport = aurora_d3d12_CheckFormatSupport;
-      f->pfnCheckMultisampleQualityLevels =
-         aurora_d3d12_CheckMultisampleQualityLevels;
-      f->pfnGetMipPacking = aurora_d3d12_GetMipPacking;
-      aurora_d3d12_fill_memory_funcs(f);
-      aurora_d3d12_fill_descriptor_funcs(f);
-      aurora_d3d12_fill_shader_pso_funcs(f);
-      aurora_d3d12_fill_cmdalloc_funcs(f);
-      aurora_d3d12_fill_queue_device_funcs(f);
-
-      /* Verify no NULL slots remain in DEVICE_CORE_0025. */
-      const void *const *ptrs = (const void *const *)f;
-      size_t nptrs = sizeof(*f) / sizeof(void *);
-      for (size_t i = 0; i < nptrs; i++) {
-         if (ptrs[i] == NULL)
-            aurora_d3d12_log("WARNING: DEVICE_CORE_0025 slot %zu is NULL!", i);
+      if (tableSize == sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0075)) {
+         D3D12DDI_DEVICE_FUNCS_CORE_0075 *f =
+            (D3D12DDI_DEVICE_FUNCS_CORE_0075 *)pTable;
+         f->pfnCheckFormatSupport = aurora_d3d12_CheckFormatSupport;
+         f->pfnCheckMultisampleQualityLevels = aurora_d3d12_CheckMultisampleQualityLevels;
+         f->pfnGetMipPacking = aurora_d3d12_GetMipPacking;
+         aurora_d3d12_fill_memory_funcs_0075(f);
+         aurora_d3d12_fill_descriptor_funcs_0075(f);
+         aurora_d3d12_fill_shader_pso_funcs_0075(f);
+         aurora_d3d12_fill_cmdpool_funcs_0075(f);
+         aurora_d3d12_fill_queue_device_funcs_0075(f);
+         aurora_d3d12_fill_rt_device_funcs_0075(f);
+         f->pfnEnumerateMetaCommands = aurora_d3d12_EnumerateMetaCommands;
+         f->pfnEnumerateMetaCommandParameters = aurora_d3d12_EnumerateMetaCommandParameters;
+         f->pfnCalcPrivateMetaCommandSize = aurora_d3d12_CalcPrivateMetaCommandSize;
+         f->pfnCreateMetaCommand = aurora_d3d12_CreateMetaCommand;
+         f->pfnDestroyMetaCommand = aurora_d3d12_DestroyMetaCommand;
+         f->pfnGetMetaCommandRequiredParameterInfo =
+            aurora_d3d12_GetMetaCommandRequiredParameterInfo;
+         f->pfnSetBackgroundProcessingMode = aurora_d3d12_SetBackgroundProcessingMode_0063;
+         verify_no_null_slots("DEVICE_CORE_0075", f, sizeof(*f));
+         return S_OK;
       }
-      return S_OK;
+      if (tableSize == sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0054)) {
+         D3D12DDI_DEVICE_FUNCS_CORE_0054 *f =
+            (D3D12DDI_DEVICE_FUNCS_CORE_0054 *)pTable;
+         f->pfnCheckFormatSupport = aurora_d3d12_CheckFormatSupport;
+         f->pfnCheckMultisampleQualityLevels = aurora_d3d12_CheckMultisampleQualityLevels;
+         f->pfnGetMipPacking = aurora_d3d12_GetMipPacking;
+         aurora_d3d12_fill_memory_funcs_0054(f);
+         aurora_d3d12_fill_descriptor_funcs_0054(f);
+         aurora_d3d12_fill_shader_pso_funcs_0054(f);
+         aurora_d3d12_fill_cmdpool_funcs_0054(f);
+         aurora_d3d12_fill_queue_device_funcs_0054(f);
+         aurora_d3d12_fill_rt_device_funcs_0054(f);
+         f->pfnEnumerateMetaCommands = aurora_d3d12_EnumerateMetaCommands;
+         f->pfnEnumerateMetaCommandParameters = aurora_d3d12_EnumerateMetaCommandParameters;
+         f->pfnCalcPrivateMetaCommandSize = aurora_d3d12_CalcPrivateMetaCommandSize;
+         f->pfnCreateMetaCommand = aurora_d3d12_CreateMetaCommand;
+         f->pfnDestroyMetaCommand = aurora_d3d12_DestroyMetaCommand;
+         f->pfnGetMetaCommandRequiredParameterInfo =
+            aurora_d3d12_GetMetaCommandRequiredParameterInfo;
+         verify_no_null_slots("DEVICE_CORE_0054", f, sizeof(*f));
+         return S_OK;
+      }
+      if (tableSize == sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0040)) {
+         D3D12DDI_DEVICE_FUNCS_CORE_0040 *f =
+            (D3D12DDI_DEVICE_FUNCS_CORE_0040 *)pTable;
+         f->pfnCheckFormatSupport = aurora_d3d12_CheckFormatSupport;
+         f->pfnCheckMultisampleQualityLevels = aurora_d3d12_CheckMultisampleQualityLevels;
+         f->pfnGetMipPacking = aurora_d3d12_GetMipPacking;
+         aurora_d3d12_fill_memory_funcs_0040(f);
+         aurora_d3d12_fill_descriptor_funcs_0040(f);
+         aurora_d3d12_fill_shader_pso_funcs_0040(f);
+         aurora_d3d12_fill_cmdpool_funcs_0040(f);
+         aurora_d3d12_fill_queue_device_funcs_0040(f);
+         verify_no_null_slots("DEVICE_CORE_0040", f, sizeof(*f));
+         return S_OK;
+      }
+      if (tableSize >= sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0025)) {
+         D3D12DDI_DEVICE_FUNCS_CORE_0025 *f =
+            (D3D12DDI_DEVICE_FUNCS_CORE_0025 *)pTable;
+         f->pfnCheckFormatSupport = aurora_d3d12_CheckFormatSupport;
+         f->pfnCheckMultisampleQualityLevels = aurora_d3d12_CheckMultisampleQualityLevels;
+         f->pfnGetMipPacking = aurora_d3d12_GetMipPacking;
+         aurora_d3d12_fill_memory_funcs_0025(f);
+         aurora_d3d12_fill_descriptor_funcs_0025(f);
+         aurora_d3d12_fill_shader_pso_funcs_0025(f);
+         aurora_d3d12_fill_cmdalloc_funcs_0025(f);
+         aurora_d3d12_fill_queue_device_funcs_0025(f);
+         verify_no_null_slots("DEVICE_CORE_0025", f, sizeof(*f));
+         return S_OK;
+      }
+      return E_INVALIDARG;
    }
 
    case D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D: {
-      if (tableSize < sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0025)) {
-         aurora_d3d12_log("FillDDITable CMDLIST_3D too small (%zu < %zu)",
-                          tableSize,
-                          sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0025));
-         return E_INVALIDARG;
+      memset(pTable, 0, tableSize);
+      if (adapter && tableIndex < 4)
+         adapter->cmdlist_rt_table[tableIndex] = hRTTable;
+
+      if (tableSize == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094)) {
+         D3D12DDI_COMMAND_LIST_FUNCS_3D_0094 *f =
+            (D3D12DDI_COMMAND_LIST_FUNCS_3D_0094 *)pTable;
+         aurora_d3d12_fill_cmdlist_table_0094(f);
+         aurora_d3d12_fill_rt_cmdlist_funcs_0094(f);
+         verify_no_null_slots("CMDLIST_3D_0094", f, sizeof(*f));
+         return S_OK;
       }
-      D3D12DDI_COMMAND_LIST_FUNCS_3D_0025 *f =
-         (D3D12DDI_COMMAND_LIST_FUNCS_3D_0025 *)pTable;
-      memset(f, 0, tableSize);
-      aurora_d3d12_fill_cmdlist_table(f);
-      if (adapter && ddiVersion < 4)
-         adapter->cmdlist_rt_table[ddiVersion] = hRTTable;
-      const void *const *ptrs = (const void *const *)f;
-      size_t nptrs = sizeof(*f) / sizeof(void *);
-      for (size_t i = 0; i < nptrs; i++) {
-         if (ptrs[i] == NULL)
-            aurora_d3d12_log("WARNING: CMDLIST_3D_0025 slot %zu is NULL!", i);
+      if (tableSize == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074)) {
+         D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *f =
+            (D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *)pTable;
+         aurora_d3d12_fill_cmdlist_table_0074(f);
+         aurora_d3d12_fill_rt_cmdlist_funcs_0074(f);
+         verify_no_null_slots("CMDLIST_3D_0074", f, sizeof(*f));
+         return S_OK;
       }
-      return S_OK;
+      if (tableSize == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0054)) {
+         D3D12DDI_COMMAND_LIST_FUNCS_3D_0054 *f =
+            (D3D12DDI_COMMAND_LIST_FUNCS_3D_0054 *)pTable;
+         aurora_d3d12_fill_cmdlist_table_0054(f);
+         aurora_d3d12_fill_rt_cmdlist_funcs_0054(f);
+         verify_no_null_slots("CMDLIST_3D_0054", f, sizeof(*f));
+         return S_OK;
+      }
+      if (tableSize == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0040)) {
+         D3D12DDI_COMMAND_LIST_FUNCS_3D_0040 *f =
+            (D3D12DDI_COMMAND_LIST_FUNCS_3D_0040 *)pTable;
+         aurora_d3d12_fill_cmdlist_table_0040(f);
+         verify_no_null_slots("CMDLIST_3D_0040", f, sizeof(*f));
+         return S_OK;
+      }
+      if (tableSize >= sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0025)) {
+         D3D12DDI_COMMAND_LIST_FUNCS_3D_0025 *f =
+            (D3D12DDI_COMMAND_LIST_FUNCS_3D_0025 *)pTable;
+         aurora_d3d12_fill_cmdlist_table_0025(f);
+         verify_no_null_slots("CMDLIST_3D_0025", f, sizeof(*f));
+         return S_OK;
+      }
+      return E_INVALIDARG;
    }
 
    case D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D: {
@@ -1081,7 +2333,8 @@ aurora_d3d12_FillDDITable(
    }
 
    case D3D12DDI_TABLE_TYPE_DXGI:
-      return aurora_d3d12_fill_dxgi_table(pTable, tableSize);
+      return aurora_d3d12_fill_dxgi_table(
+         pTable, tableSize, adapter ? adapter->negotiated_ddi_version : 0);
 
    case D3D12DDI_TABLE_TYPE_0020_EXTENDED_FEATURES: {
       if (tableSize >= sizeof(D3D12DDI_EXTENDED_FEATURES_FUNCS_0021)) {
@@ -1104,6 +2357,112 @@ aurora_d3d12_FillDDITable(
          f->pfnGetSupportedExtendedFeatureVersions =
             aurora_d3d12_GetSupportedExtendedFeatureVersions;
          f->pfnEnableExtendedFeature = aurora_d3d12_EnableExtendedFeature;
+         return S_OK;
+      }
+      return E_INVALIDARG;
+   }
+
+   case D3D12DDI_TABLE_TYPE_0043_RENDER_PASS: {
+      if (tableSize < sizeof(D3D12DDI_RENDER_PASS_FUNCS_0043))
+         return E_INVALIDARG;
+      memset(pTable, 0, tableSize);
+      if (adapter)
+         adapter->renderpass_rt_table = hRTTable;
+      if (adapter &&
+          adapter->enabled_render_pass_version ==
+             D3D12DDI_FEATURE_VERSION_RENDER_PASS_0043_0) {
+         aurora_d3d12_fill_render_pass_table_0043(
+            (D3D12DDI_RENDER_PASS_FUNCS_0043 *)pTable);
+      } else {
+         aurora_d3d12_fill_render_pass_table_0053(
+            (D3D12DDI_RENDER_PASS_FUNCS_0053 *)pTable);
+      }
+      return S_OK;
+   }
+
+   case D3D12DDI_TABLE_TYPE_0020_DEVICE_VIDEO: {
+      memset(pTable, 0, tableSize);
+      if (tableSize == sizeof(D3D12DDI_DEVICE_FUNCS_VIDEO_0082_0)) {
+         D3D12DDI_DEVICE_FUNCS_VIDEO_0082_0 *f =
+            (D3D12DDI_DEVICE_FUNCS_VIDEO_0082_0 *)pTable;
+         aurora_d3d12_fill_device_video_table_0082_0(f);
+         verify_no_null_slots("DEVICE_VIDEO_0082_0", f, sizeof(*f));
+         return S_OK;
+      }
+      return E_INVALIDARG;
+   }
+
+   case D3D12DDI_TABLE_TYPE_0022_COMMAND_QUEUE_VIDEO_DECODE:
+   case D3D12DDI_TABLE_TYPE_0053_COMMAND_QUEUE_VIDEO_ENCODE:
+   case D3D12DDI_TABLE_TYPE_0022_COMMAND_QUEUE_VIDEO_PROCESS: {
+      if (tableSize < sizeof(D3D12DDI_COMMAND_QUEUE_FUNCS_VIDEO_0020))
+         return E_INVALIDARG;
+      D3D12DDI_COMMAND_QUEUE_FUNCS_VIDEO_0020 *f =
+         (D3D12DDI_COMMAND_QUEUE_FUNCS_VIDEO_0020 *)pTable;
+      memset(f, 0, tableSize);
+      aurora_d3d12_fill_video_queue_table(f);
+      verify_no_null_slots("CMDQUEUE_VIDEO_0020", f, sizeof(*f));
+      return S_OK;
+   }
+
+   case D3D12DDI_TABLE_TYPE_0022_COMMAND_LIST_VIDEO_DECODE: {
+      memset(pTable, 0, tableSize);
+      if (adapter)
+         adapter->video_decode_cmdlist_rt_table = hRTTable;
+      if (tableSize == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0094)) {
+         D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0094 *f =
+            (D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0094 *)pTable;
+         aurora_d3d12_fill_cmdlist_video_decode_0094(f);
+         verify_no_null_slots("CMDLIST_VIDEO_DECODE_0094", f, sizeof(*f));
+         return S_OK;
+      }
+      if (tableSize == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0063)) {
+         D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0063 *f =
+            (D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0063 *)pTable;
+         aurora_d3d12_fill_cmdlist_video_decode_0063(f);
+         verify_no_null_slots("CMDLIST_VIDEO_DECODE_0063", f, sizeof(*f));
+         return S_OK;
+      }
+      return E_INVALIDARG;
+   }
+
+   case D3D12DDI_TABLE_TYPE_0053_COMMAND_LIST_VIDEO_ENCODE: {
+      memset(pTable, 0, tableSize);
+      if (adapter)
+         adapter->video_encode_cmdlist_rt_table = hRTTable;
+      if (tableSize == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0094)) {
+         D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0094 *f =
+            (D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0094 *)pTable;
+         aurora_d3d12_fill_cmdlist_video_encode_0094(f);
+         verify_no_null_slots("CMDLIST_VIDEO_ENCODE_0094", f, sizeof(*f));
+         return S_OK;
+      }
+      if (tableSize == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0082_0)) {
+         D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0082_0 *f =
+            (D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0082_0 *)pTable;
+         aurora_d3d12_fill_cmdlist_video_encode_0082_0(f);
+         verify_no_null_slots("CMDLIST_VIDEO_ENCODE_0082_0", f, sizeof(*f));
+         return S_OK;
+      }
+      return E_INVALIDARG;
+   }
+
+   case D3D12DDI_TABLE_TYPE_0022_COMMAND_LIST_VIDEO_PROCESS: {
+      memset(pTable, 0, tableSize);
+      if (adapter)
+         adapter->video_process_cmdlist_rt_table = hRTTable;
+      if (tableSize == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0094)) {
+         D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0094 *f =
+            (D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0094 *)pTable;
+         aurora_d3d12_fill_cmdlist_video_process_0094(f);
+         verify_no_null_slots("CMDLIST_VIDEO_PROCESS_0094", f, sizeof(*f));
+         return S_OK;
+      }
+      if (tableSize == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0063)) {
+         D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0063 *f =
+            (D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0063 *)pTable;
+         aurora_d3d12_fill_cmdlist_video_process_0063(f);
+         verify_no_null_slots("CMDLIST_VIDEO_PROCESS_0063", f, sizeof(*f));
          return S_OK;
       }
       return E_INVALIDARG;
@@ -1150,9 +2509,6 @@ OpenAdapter12(D3D12DDIARG_OPENADAPTER *pOpenData)
                           adapter->identity.gpu_generation,
                           adapter->identity.gpu_variant,
                           adapter->identity.gpu_revision);
-      } else {
-         aurora_d3d12_log("OpenAdapter12 QueryAdapterInfoCb hr=0x%08x magic=0x%08x",
-                          (unsigned)hr, adapter->identity.magic);
       }
    }
 
@@ -1167,7 +2523,6 @@ OpenAdapter12(D3D12DDIARG_OPENADAPTER *pOpenData)
    af->pfnDestroyDevice = aurora_d3d12_DestroyDevice;
 
    pOpenData->hAdapter.pDrvPrivate = adapter;
-   aurora_d3d12_log("OpenAdapter12 OK adapter=%p", adapter);
    return S_OK;
 }
 

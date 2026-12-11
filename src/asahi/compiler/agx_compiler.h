@@ -879,6 +879,9 @@ typedef struct {
     * that has no legal region left at all leaves RA through it (a
     * jmp_buf *), see find_best_region_to_evict(). */
    void *ra_abort;
+   /* nir_alu_instr * (bcsel) already folded onto packed raw word(s) before
+    * AGX3 normflt/unpack in agx_emit_load(). */
+   struct set *folded_norm_bcsels;
 } agx_context;
 
 static inline void
@@ -1831,6 +1834,7 @@ bool agx_should_place_preamble_bases_low(const nir_shader *nir,
                                          bool form_preamble,
                                          unsigned push_count);
 agx_block *agx_reconverged_mrt_tail(agx_context *ctx);
+bool agx_nir_opt_bitmask_to_ubfe(nir_shader *shader);
 bool agx_nir_lower_load_mask(nir_shader *shader);
 bool agx_nir_lower_ubo(nir_shader *shader);
 bool agx_nir_lower_shared_bitsize(nir_shader *shader, bool element_indices);

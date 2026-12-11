@@ -3314,6 +3314,7 @@ hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
           states[i].fused_leaf_morton ||
           (states[i].config.build_flags & VK_LEAF_BUILD_FLAGS) != build_flags)
          continue;
+      states[i].leaf_node_count = 0;
       const VkAccelerationStructureBuildGeometryInfoKHR *info = states[i].build_info;
       uint64_t scratch = info->scratchData.deviceAddress;
       struct leaf_args leaf = {
@@ -3497,16 +3498,7 @@ hk_gen1_rq_finish(struct hk_device *dev)
       _mesa_hash_table_destroy(dev->gen1_vertex_tables, NULL);
       dev->gen1_vertex_tables = NULL;
    }
-   if (dev->host_as.pool) {
-      dev->vk.dispatch_table.DestroyCommandPool(hk_device_to_handle(dev),
-                                                dev->host_as.pool, NULL);
-      dev->host_as.pool = VK_NULL_HANDLE;
-   }
-   dev->host_as.queue = NULL;
-   if (dev->host_as.lock_ready) {
-      simple_mtx_destroy(&dev->host_as.lock);
-      dev->host_as.lock_ready = false;
-   }
+   hk_host_as_device_finish(dev);
    if (dev->gen1_as_lock_ready) {
       util_dynarray_fini(&dev->gen1_ases);
       if (dev->gen1_as_ids) {
@@ -3690,8 +3682,19 @@ fail:
 VkResult
 hk_device_init_accel_struct_state(struct hk_device *dev)
 {
-   if (hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5)
-      return hk_m5_backend_device_init_accel_struct_state(dev);
+   if (hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
+      VkResult result = hk_m5_backend_device_init_accel_struct_state(dev);
+      if (result != VK_SUCCESS)
+         return result;
+      if (dev->vk.enabled_features.accelerationStructureHostCommands) {
+         result = hk_host_as_init(dev);
+         if (result != VK_SUCCESS) {
+            hk_device_finish_accel_struct_state(dev);
+            return result;
+         }
+      }
+      return VK_SUCCESS;
+   }
 
    /* The native state below is large and lives as long as the device: the
     * ray query program image with its fixed binds, the AS tables, and, through
@@ -3970,9 +3973,12 @@ hk_cmd_build_acceleration_structures(
    }
 
    /* A build binds its own compute pipelines and push constants, so the
-    * application's compute state has to survive it. */
+    * application's compute state has to survive it. AS builds only write to
+    * AS/scratch buffers and driver-private metadata/vertex-directory BOs,
+    * never to WDDM scanout primary images. */
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   hk_primary_private_begin(cmd, true);
 
    if (empty_count) {
       uint32_t n = 0;
@@ -4038,6 +4044,7 @@ hk_cmd_build_acceleration_structures(
       }
    }
 
+   hk_primary_private_end(cmd);
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    cmd->state.as_build_recording = was_as_build;
    cmd->sync.as_build = was_sync_as_build;
@@ -4080,6 +4087,13 @@ hk_CmdBuildAccelerationStructuresIndirectKHR(
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
+      hk_m5_backend_CmdBuildAccelerationStructuresIndirectKHR(
+         commandBuffer, infoCount, pInfos, pIndirectDeviceAddresses,
+         pIndirectStrides, ppMaxPrimitiveCounts);
+      return;
+   }
    uint32_t geometry_count = 0;
    for (uint32_t i = 0; i < infoCount; ++i)
       geometry_count += pInfos[i].geometryCount;
@@ -4275,9 +4289,11 @@ hk_CmdCopyAccelerationStructureKHR(
    if (!dev->g17p_native_as &&
        (info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR ||
         info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR)) {
+      hk_primary_private_begin(cmd, true);
       hk_soft_as_copy(commandBuffer, vk_acceleration_structure_get_va(src),
                       vk_acceleration_structure_get_va(dst), src->size,
                       HK_SOFT_COPY_CLONE);
+      hk_primary_private_end(cmd);
       return;
    }
    if (!dev->g17p_native_as ||
@@ -4296,6 +4312,7 @@ hk_CmdCopyAccelerationStructureKHR(
    uint64_t src_metadata = hk_gen1_as_metadata_addr(cmd, src);
    if (!dst_metadata || !src_metadata)
       return;
+   hk_primary_private_begin(cmd, true);
    const uint32_t copy_threads =
       (uint32_t)MIN2(DIV_ROUND_UP(src->size, 16),
                      (uint64_t)HK_GEN1_AS_COPY_MAX_THREADS);
@@ -4332,6 +4349,7 @@ hk_CmdCopyAccelerationStructureKHR(
       if (found && table.offset + table.bytes <= dst->size)
          hk_vertex_table_publish(commandBuffer, dev, dst, &table);
    }
+   hk_primary_private_end(cmd);
 }
 
 static uint64_t
@@ -4397,9 +4415,11 @@ hk_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!dev->g17p_native_as &&
        info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_SERIALIZE_KHR) {
+      hk_primary_private_begin(cmd, true);
       hk_soft_as_copy(commandBuffer, vk_acceleration_structure_get_va(src),
                       info->dst.deviceAddress, src->size,
                       HK_SOFT_COPY_SERIALIZE);
+      hk_primary_private_end(cmd);
       return;
    }
    if (!dev->g17p_native_as || info->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_SERIALIZE_KHR) {
@@ -4414,6 +4434,7 @@ hk_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
    uint64_t metadata = hk_gen1_as_metadata_addr(cmd, src);
    uint64_t uuid = hk_gen1_as_serial_uuid(cmd);
    if (!metadata || !uuid) return;
+   hk_primary_private_begin(cmd, true);
    const uint32_t ser_threads =
       (uint32_t)MIN2(DIV_ROUND_UP(src->size, 16),
                      (uint64_t)HK_GEN1_AS_COPY_MAX_THREADS);
@@ -4424,6 +4445,7 @@ hk_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
    hk_gen1_as_rebase(cmd, info->dst.deviceAddress, true, src->size,
                      -hk_gen1_as_slot_bias(dev, src), hk_as_native_va(src),
                      false, metadata);
+   hk_primary_private_end(cmd);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -4443,9 +4465,11 @@ hk_CmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!dev->g17p_native_as &&
        info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_DESERIALIZE_KHR) {
+      hk_primary_private_begin(cmd, true);
       hk_soft_as_copy(commandBuffer, info->src.deviceAddress,
                       vk_acceleration_structure_get_va(dst), dst->size,
                       HK_SOFT_COPY_DESERIALIZE);
+      hk_primary_private_end(cmd);
       return;
    }
    if (!dev->g17p_native_as || info->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_DESERIALIZE_KHR) {
@@ -4462,6 +4486,7 @@ hk_CmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer,
    uint64_t uuid = hk_gen1_as_serial_uuid(cmd);
    uint64_t map = hk_gen1_as_address_map(cmd, &map_count);
    if (!metadata || !uuid || !map) return;
+   hk_primary_private_begin(cmd, true);
    uint32_t invocations =
       (uint32_t)MIN2(DIV_ROUND_UP(dst->size, 16),
                      (uint64_t)HK_GEN1_AS_COPY_MAX_THREADS);
@@ -4483,6 +4508,7 @@ hk_CmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer,
    hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, dst->size,
                      hk_gen1_as_slot_bias(dev, dst), info->src.deviceAddress,
                      true, metadata);
+   hk_primary_private_end(cmd);
 }
 
 #define HK_HOST_AS_QUEUE_INDEX 0xffffu
@@ -4539,6 +4565,21 @@ hk_host_as_init(struct hk_device *dev)
       hk_device_to_handle(dev), &pool_info, NULL, &dev->host_as.pool);
 }
 
+void
+hk_host_as_device_finish(struct hk_device *dev)
+{
+   if (dev->host_as.pool) {
+      dev->vk.dispatch_table.DestroyCommandPool(hk_device_to_handle(dev),
+                                                dev->host_as.pool, NULL);
+      dev->host_as.pool = VK_NULL_HANDLE;
+   }
+   dev->host_as.queue = NULL;
+   if (dev->host_as.lock_ready) {
+      simple_mtx_destroy(&dev->host_as.lock);
+      dev->host_as.lock_ready = false;
+   }
+}
+
 static void
 hk_host_as_finish(struct hk_host_as_run *run)
 {
@@ -4566,7 +4607,8 @@ hk_host_as_begin(struct hk_device *dev, struct hk_host_as_run *run)
    const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
    *run = (struct hk_host_as_run){.dev = dev};
    util_dynarray_init(&run->bos, NULL);
-   if (!dev->g17p_native_as || !dev->host_as.queue || !dev->host_as.pool)
+   if (!(dev->g17p_native_as || dev->m5_native_as) ||
+       !dev->host_as.queue || !dev->host_as.pool)
       return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
 
    /* Recording command buffers also accesses the shared pool's free BO
@@ -4661,10 +4703,6 @@ hk_BuildAccelerationStructuresKHR(
    const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
    const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
 {
-   VK_FROM_HANDLE(hk_device, m5_dispatch_dev, _device);
-   if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5)
-      return hk_m5_backend_BuildAccelerationStructuresKHR(_device, deferredOperation, infoCount, pInfos, ppBuildRangeInfos);
-
    VK_FROM_HANDLE(hk_device, dev, _device);
    struct hk_host_as_run run;
    VkResult result = hk_host_as_begin(dev, &run);
@@ -4737,8 +4775,7 @@ hk_BuildAccelerationStructuresKHR(
       infos[i].scratchData.deviceAddress = scratch->va->addr;
    }
 
-   hk_cmd_build_acceleration_structures(run.cmd, infoCount, infos, range_ptrs,
-                                        NULL, NULL);
+   hk_CmdBuildAccelerationStructuresKHR(run.cmd, infoCount, infos, range_ptrs);
    result = hk_host_as_execute(&run);
 
 out:
@@ -4757,10 +4794,6 @@ hk_CopyAccelerationStructureKHR(VkDevice _device,
                                 VkDeferredOperationKHR deferredOperation,
                                 const VkCopyAccelerationStructureInfoKHR *pInfo)
 {
-   VK_FROM_HANDLE(hk_device, m5_dispatch_dev, _device);
-   if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5)
-      return hk_m5_backend_CopyAccelerationStructureKHR(_device, deferredOperation, pInfo);
-
    VK_FROM_HANDLE(hk_device, dev, _device);
    struct hk_host_as_run run;
    VkResult result = hk_host_as_begin(dev, &run);
@@ -4777,10 +4810,6 @@ hk_CopyMemoryToAccelerationStructureKHR(
    VkDevice _device, VkDeferredOperationKHR deferredOperation,
    const VkCopyMemoryToAccelerationStructureInfoKHR *pInfo)
 {
-   VK_FROM_HANDLE(hk_device, m5_dispatch_dev, _device);
-   if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5)
-      return hk_m5_backend_CopyMemoryToAccelerationStructureKHR(_device, deferredOperation, pInfo);
-
    VK_FROM_HANDLE(hk_device, dev, _device);
    uint64_t bytes;
    memcpy(&bytes, (const uint8_t *)pInfo->src.hostAddress + 32, sizeof(bytes));
@@ -4816,10 +4845,6 @@ hk_CopyAccelerationStructureToMemoryKHR(
    VkDevice _device, VkDeferredOperationKHR deferredOperation,
    const VkCopyAccelerationStructureToMemoryInfoKHR *pInfo)
 {
-   VK_FROM_HANDLE(hk_device, m5_dispatch_dev, _device);
-   if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5)
-      return hk_m5_backend_CopyAccelerationStructureToMemoryKHR(_device, deferredOperation, pInfo);
-
    VK_FROM_HANDLE(hk_device, dev, _device);
    VK_FROM_HANDLE(vk_acceleration_structure, src, pInfo->src);
    struct hk_host_as_run run;
@@ -4864,10 +4889,6 @@ hk_WriteAccelerationStructuresPropertiesKHR(
    const VkAccelerationStructureKHR *pAccelerationStructures,
    VkQueryType queryType, size_t dataSize, void *pData, size_t stride)
 {
-   VK_FROM_HANDLE(hk_device, m5_dispatch_dev, _device);
-   if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5)
-      return hk_m5_backend_WriteAccelerationStructuresPropertiesKHR(_device, accelerationStructureCount, pAccelerationStructures, queryType, dataSize, pData, stride);
-
    VK_FROM_HANDLE(hk_device, dev, _device);
    const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
    if (!accelerationStructureCount)

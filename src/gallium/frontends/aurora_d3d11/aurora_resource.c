@@ -82,6 +82,14 @@ allocate_runtime_surface(struct aurora_device *dev,
    alloc.pAllocationInfo2 = &info;
 
    HRESULT hr = dev->kt_callbacks.pfnAllocateCb(dev->hRTDevice.handle, &alloc);
+   if (unlikely(agx_perfstats_on) && SUCCEEDED(hr)) {
+      const unsigned site = agx_perf_site();
+      AGX_PERF_INC(runtime_alloc);
+      AGX_PERF_INC(kalloc[site][AGX_PERF_KIND_RUNTIME]);
+      AGX_PERF_ADD(kalloc_bytes[site][AGX_PERF_KIND_RUNTIME], alloc_size);
+      AGX_PERF_INC(kalloc_size[AGX_PERF_KIND_RUNTIME]
+                              [agx_perf_size_class(alloc_size)]);
+   }
    if (FAILED(hr) || info.hAllocation == 0u) {
       if (SUCCEEDED(hr)) {
          D3DDDICB_DEALLOCATE dealloc;
@@ -128,12 +136,17 @@ build_pipe_template(const D3D11DDIARG_CREATERESOURCE *args,
       templ->last_level = args->MipLevels > 0u ? args->MipLevels - 1u : 0u;
       break;
    case D3D10DDIRESOURCE_TEXTURE2D:
-      templ->target = (args->ArraySize > 1u) ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D;
+      if (args->MiscFlags & 0x4u /* D3D11_RESOURCE_MISC_TEXTURECUBE */) {
+         templ->target = (args->ArraySize > 6u) ? PIPE_TEXTURE_CUBE_ARRAY : PIPE_TEXTURE_CUBE;
+         templ->array_size = MAX2(args->ArraySize, 6u);
+      } else {
+         templ->target = (args->ArraySize > 1u) ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D;
+         templ->array_size = MAX2(args->ArraySize, 1u);
+      }
       templ->format = aurora_dxgi_to_pipe_format(args->Format);
       templ->width0 = w;
       templ->height0 = h;
       templ->depth0 = 1;
-      templ->array_size = MAX2(args->ArraySize, 1u);
       templ->last_level = args->MipLevels > 0u ? args->MipLevels - 1u : 0u;
       templ->nr_samples = args->SampleDesc.Count > 1u ? args->SampleDesc.Count : 0u;
       templ->nr_storage_samples = templ->nr_samples;
@@ -167,9 +180,20 @@ build_pipe_template(const D3D11DDIARG_CREATERESOURCE *args,
    }
 
    /* Depth/stencil typeless parent needs depth format when BIND_DEPTH_STENCIL is set. */
+   bool is_ds = (args->BindFlags & D3D10_DDI_BIND_DEPTH_STENCIL) != 0u ||
+                util_format_is_depth_or_stencil(templ->format);
    if (args->BindFlags & D3D10_DDI_BIND_DEPTH_STENCIL) {
       templ->format = aurora_dxgi_to_pipe_format_dsv(args->Format);
       templ->bind |= PIPE_BIND_DEPTH_STENCIL;
+   } else if (is_ds) {
+      /* Keep staging/non-DSV depth textures twiddled so AGX ZLS blit/copy
+       * paths never see a linear depth resource. */
+      templ->bind |= PIPE_BIND_DEPTH_STENCIL;
+   }
+   if (is_ds) {
+      /* Force AGX_BO_WRITEBACK on depth/stencil BOs so Windows KMD shadow-IO
+       * tracking always flushes GPU writes back to CPU-visible pages. */
+      templ->flags |= PIPE_RESOURCE_FLAG_MAP_COHERENT;
    }
    if (args->BindFlags & D3D10_DDI_BIND_RENDER_TARGET)
       templ->bind |= PIPE_BIND_RENDER_TARGET;
@@ -187,24 +211,35 @@ build_pipe_template(const D3D11DDIARG_CREATERESOURCE *args,
       templ->bind |= PIPE_BIND_STREAM_OUTPUT;
    if (args->BindFlags & D3D10_DDI_BIND_PRESENT)
       templ->bind |= PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET;
+
+   /* Asahi only allows PIPE_BIND_LINEAR on single-mip, single-slice, 1x,
+    * non-depth, non-compressed, non-image 2D textures. Setting it on mipmapped,
+    * array, cube, 3D, compressed, or depth resources causes agx_resource_create
+    * to fail with NULL (E_OUTOFMEMORY). */
+   bool can_be_linear_2d =
+      templ->target == PIPE_TEXTURE_2D &&
+      templ->last_level == 0u &&
+      templ->array_size == 1u &&
+      templ->depth0 == 1u &&
+      templ->nr_samples <= 1u &&
+      templ->format != PIPE_FORMAT_NONE &&
+      !is_ds &&
+      !util_format_is_compressed(templ->format) &&
+      !(templ->bind & (PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SHADER_IMAGE));
+
    /* D3D11_RESOURCE_MISC_GDI_COMPATIBLE (0x200): keep linear so IDXGISurface1::GetDC()
     * / Map(READWRITE) maps directly without per-frame staging texture alloc + GPU blit
     * or CPU ail_detile/ail_tile (critical for Notepad RichEdit / D2D GDI interop). */
-   if ((args->MiscFlags & 0x200u) != 0u &&
-       args->ResourceDimension != D3D10DDIRESOURCE_BUFFER &&
-       templ->format != PIPE_FORMAT_NONE &&
-       !util_format_is_depth_or_stencil(templ->format) &&
-       !util_format_is_compressed(templ->format)) {
+   if ((args->MiscFlags & 0x200u) != 0u && can_be_linear_2d) {
       templ->bind |= PIPE_BIND_LINEAR;
    }
 
    if (args->Usage == D3D10_DDI_USAGE_STAGING) {
       templ->usage = PIPE_USAGE_STAGING;
-      templ->bind |= PIPE_BIND_LINEAR;
-      if (args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
-          templ->format != PIPE_FORMAT_NONE &&
-          !util_format_is_depth_or_stencil(templ->format) &&
-          !util_format_is_compressed(templ->format)) {
+      /* Do NOT force PIPE_BIND_LINEAR unconditionally: agx_select_best_modifier()
+       * automatically selects LINEAR whenever legal for PIPE_USAGE_STAGING and
+       * cleanly falls back to twiddled for mipmapped/array/cube/3D/BC/depth. */
+      if (can_be_linear_2d) {
          /* Allow GPU-side blit into/from 2D staging textures when copying
           * from non-CPU-visible shared or direct-scanout allocations. */
          templ->bind |= PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
@@ -214,11 +249,8 @@ build_pipe_template(const D3D11DDIARG_CREATERESOURCE *args,
       /* Keep CPU-written dynamic 2D textures (DWrite/D2D glyph & UI atlases)
        * linear so Map(WRITE_DISCARD) writes directly to a shadowed BO without
        * allocating a heap staging buffer + running CPU ail_tile() on Unmap. */
-      if (args->ResourceDimension != D3D10DDIRESOURCE_BUFFER &&
-          !(args->BindFlags & (D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_DEPTH_STENCIL)) &&
-          templ->format != PIPE_FORMAT_NONE &&
-          !util_format_is_depth_or_stencil(templ->format) &&
-          !util_format_is_compressed(templ->format)) {
+      if (can_be_linear_2d &&
+          !(args->BindFlags & (D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_DEPTH_STENCIL))) {
          templ->bind |= PIPE_BIND_LINEAR;
       }
    } else if (args->Usage == D3D10_DDI_USAGE_IMMUTABLE) {
@@ -445,6 +477,224 @@ aurora_yuv_sync_gpu_to_cpu_locked(struct aurora_device *dev,
    r->yuv_gpu_dirty = false;
 }
 
+/* DXGI D24_UNORM_S8_UINT-family textures are backed by
+ * PIPE_FORMAT_Z32_FLOAT_S8X24_UINT (see aurora_format.c). Gallium's CPU view
+ * of that format is 8 bytes/texel (float depth, then stencil in the low byte
+ * of the second dword); D3D11 callers expect 4 bytes/texel with 24-bit unorm
+ * depth in bits 0-23 and stencil in bits 24-31. Only CPU-visible paths
+ * (Map/Unmap, initial data, UpdateSubresource) repack; GPU state and copies
+ * are unchanged. */
+static bool
+aurora_res_is_d24s8_on_z32s8(const struct aurora_resource *r)
+{
+   if (!r || !r->prsrc || r->dim == D3D10DDIRESOURCE_BUFFER ||
+       r->prsrc->format != PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
+      return false;
+   switch (r->dxgi_format) {
+   case DXGI_FORMAT_R24G8_TYPELESS:
+   case DXGI_FORMAT_D24_UNORM_S8_UINT:
+   case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+   case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static inline uint32_t
+aurora_float_to_unorm24(float z)
+{
+   if (!(z > 0.0f)) /* also NaN */
+      return 0u;
+   if (z >= 1.0f)
+      return 0xffffffu;
+   return (uint32_t)((double)z * 16777215.0 + 0.5);
+}
+
+static void
+aurora_z32s8_to_d24s8(uint8_t *dst, size_t dst_stride,
+                      const uint8_t *src, size_t src_stride,
+                      unsigned width, unsigned height)
+{
+   for (unsigned y = 0; y < height; ++y) {
+      const uint8_t *s = src + (size_t)y * src_stride;
+      uint8_t *d = dst + (size_t)y * dst_stride;
+      for (unsigned x = 0; x < width; ++x) {
+         float z;
+         uint32_t st, v;
+         memcpy(&z, s + (size_t)x * 8u, 4u);
+         memcpy(&st, s + (size_t)x * 8u + 4u, 4u);
+         v = aurora_float_to_unorm24(z) | ((st & 0xffu) << 24);
+         memcpy(d + (size_t)x * 4u, &v, 4u);
+      }
+   }
+}
+
+static void
+aurora_d24s8_to_z32s8(uint8_t *dst, size_t dst_stride,
+                      const uint8_t *src, size_t src_stride,
+                      unsigned width, unsigned height)
+{
+   for (unsigned y = 0; y < height; ++y) {
+      const uint8_t *s = src + (size_t)y * src_stride;
+      uint8_t *d = dst + (size_t)y * dst_stride;
+      for (unsigned x = 0; x < width; ++x) {
+         uint32_t v, st;
+         float z;
+         memcpy(&v, s + (size_t)x * 4u, 4u);
+         z = (float)((double)(v & 0xffffffu) / 16777215.0);
+         st = v >> 24;
+         memcpy(d + (size_t)x * 8u, &z, 4u);
+         memcpy(d + (size_t)x * 8u + 4u, &st, 4u);
+      }
+   }
+}
+
+/* texture_subdata for caller data in the D3D D24S8 layout. */
+static void
+aurora_d24s8_texture_subdata(struct pipe_context *pctx,
+                             struct pipe_resource *prsrc, unsigned level,
+                             unsigned usage, const struct pipe_box *box,
+                             const void *data, size_t stride,
+                             size_t layer_stride)
+{
+   if (box->width <= 0 || box->height <= 0 || box->depth <= 0)
+      return;
+   size_t dst_stride = (size_t)box->width * 8u;
+   size_t dst_layer = dst_stride * (size_t)box->height;
+   uint8_t *tmp = (uint8_t *)malloc(dst_layer * (size_t)box->depth);
+   if (!tmp)
+      return;
+   for (int z = 0; z < box->depth; ++z) {
+      aurora_d24s8_to_z32s8(tmp + (size_t)z * dst_layer, dst_stride,
+                            (const uint8_t *)data + (size_t)z * layer_stride,
+                            stride, (unsigned)box->width,
+                            (unsigned)box->height);
+   }
+   pctx->texture_subdata(pctx, prsrc, level, usage, box, tmp,
+                         (unsigned)dst_stride, dst_layer);
+   free(tmp);
+}
+
+static inline bool
+aurora_is_bc7_pipe_format(enum pipe_format pf)
+{
+   return pf == PIPE_FORMAT_BPTC_RGBA_UNORM || pf == PIPE_FORMAT_BPTC_SRGBA;
+}
+
+static bool
+aurora_bc7_data_has_reserved(const void *data, const struct pipe_box *box,
+                             unsigned stride, uintptr_t layer_stride)
+{
+   if (!data || box->width <= 0 || box->height <= 0 || box->depth <= 0)
+      return false;
+   const unsigned bw = DIV_ROUND_UP((unsigned)box->width, 4u);
+   const unsigned bh = DIV_ROUND_UP((unsigned)box->height, 4u);
+   const unsigned bd = (unsigned)box->depth;
+   const uint8_t *src = (const uint8_t *)data;
+   for (unsigned z = 0; z < bd; ++z) {
+      for (unsigned y = 0; y < bh; ++y) {
+         const uint8_t *row =
+            src + (size_t)z * layer_stride + (size_t)y * stride;
+         for (unsigned x = 0; x < bw; ++x) {
+            if (row[(size_t)x * 16u] == 0u)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static void
+aurora_mark_bc7_srv_dirty_locked(struct aurora_device *dev,
+                                 struct aurora_resource *r)
+{
+   r->bc7_sample_dirty = true;
+   for (unsigned st = 0; st < AURORA_STAGE_COUNT; ++st) {
+      UINT lim = MIN2(dev->max_srv_slot[st], AURORA_MAX_SRVS);
+      for (UINT i = 0; i < lim; ++i) {
+         if (dev->srvs[st][i] && dev->srvs[st][i]->res == r) {
+            dev->srv_dirty[st] = true;
+            break;
+         }
+      }
+   }
+}
+
+void
+aurora_sync_bc7_sample_locked(struct aurora_device *dev,
+                              struct aurora_resource *r)
+{
+   if (!dev || !dev->pctx || !dev->screen || !r || !r->prsrc ||
+       !aurora_is_bc7_pipe_format(r->prsrc->format)) {
+      if (r)
+         r->bc7_sample_dirty = false;
+      return;
+   }
+
+   if (!r->bc7_sample_prsrc) {
+      struct pipe_resource templ = *r->prsrc;
+      templ.bind = PIPE_BIND_SAMPLER_VIEW;
+      templ.usage = PIPE_USAGE_DEFAULT;
+      templ.flags &= ~PIPE_RESOURCE_FLAG_MAP_COHERENT;
+      r->bc7_sample_prsrc = dev->screen->resource_create(dev->screen, &templ);
+      if (!r->bc7_sample_prsrc)
+         return;
+   }
+
+   UINT mips = MAX2(r->prsrc->last_level + 1u, 1u);
+   for (UINT m = 0; m < mips; ++m) {
+      UINT w = u_minify(r->prsrc->width0, m);
+      UINT h = u_minify(r->prsrc->height0, m);
+      UINT d = (r->prsrc->target == PIPE_TEXTURE_3D)
+                  ? u_minify(r->prsrc->depth0, m)
+                  : MAX2(r->prsrc->array_size, 1u);
+      struct pipe_box box = {
+         .x = 0, .y = 0, .z = 0,
+         .width = (int)w, .height = (int)h, .depth = (int)d,
+      };
+      struct pipe_transfer *xfer = NULL;
+      void *ptr = dev->pctx->texture_map(dev->pctx, r->prsrc, m, PIPE_MAP_READ,
+                                         &box, &xfer);
+      if (!ptr || !xfer)
+         continue;
+      const unsigned bw = DIV_ROUND_UP(w, 4u);
+      const unsigned bh = DIV_ROUND_UP(h, 4u);
+      const size_t row_bytes = (size_t)bw * 16u;
+      const size_t slice_bytes = row_bytes * bh;
+      uint8_t *tmp = (uint8_t *)malloc(slice_bytes * d);
+      if (tmp) {
+         const uint8_t *src = (const uint8_t *)ptr;
+         for (UINT z = 0; z < d; ++z) {
+            for (unsigned y = 0; y < bh; ++y) {
+               uint8_t *drow =
+                  tmp + (size_t)z * slice_bytes + (size_t)y * row_bytes;
+               memcpy(drow,
+                      src + (size_t)z * xfer->layer_stride +
+                         (size_t)y * xfer->stride,
+                      row_bytes);
+               for (unsigned x = 0; x < bw; ++x) {
+                  uint8_t *blk = drow + (size_t)x * 16u;
+                  if (blk[0] == 0u) {
+                     memset(blk, 0, 16u);
+                     blk[0] = 0x40u; /* mode 6, all zero -> transparent black */
+                  }
+               }
+            }
+         }
+         dev->pctx->texture_unmap(dev->pctx, xfer);
+         dev->pctx->texture_subdata(dev->pctx, r->bc7_sample_prsrc, m,
+                                    PIPE_MAP_WRITE, &box, tmp,
+                                    (unsigned)row_bytes, slice_bytes);
+         free(tmp);
+      } else {
+         dev->pctx->texture_unmap(dev->pctx, xfer);
+      }
+   }
+   r->bc7_sample_dirty = false;
+   dev->has_unflushed_work = true;
+}
+
 static void
 upload_initial_data(struct aurora_device *dev, struct aurora_resource *r,
                     const D3D10_DDIARG_SUBRESOURCE_UP *init)
@@ -483,10 +733,26 @@ upload_initial_data(struct aurora_device *dev, struct aurora_resource *r,
             .depth = (r->dim == D3D10DDIRESOURCE_TEXTURE3D)
                         ? (int)u_minify(r->depth, m) : 1,
          };
-         dev->pctx->texture_subdata(dev->pctx, r->prsrc, m, PIPE_MAP_WRITE,
-                                    &box, init[sub].pSysMem,
-                                    init[sub].SysMemPitch,
-                                    init[sub].SysMemSlicePitch);
+         if (aurora_res_is_d24s8_on_z32s8(r))
+            aurora_d24s8_texture_subdata(dev->pctx, r->prsrc, m,
+                                         PIPE_MAP_WRITE, &box,
+                                         init[sub].pSysMem,
+                                         init[sub].SysMemPitch,
+                                         init[sub].SysMemSlicePitch);
+         else {
+            dev->pctx->texture_subdata(dev->pctx, r->prsrc, m, PIPE_MAP_WRITE,
+                                       &box, init[sub].pSysMem,
+                                       init[sub].SysMemPitch,
+                                       init[sub].SysMemSlicePitch);
+            if (aurora_is_bc7_pipe_format(r->prsrc->format) &&
+                (r->bc7_has_reserved ||
+                 aurora_bc7_data_has_reserved(init[sub].pSysMem, &box,
+                                              init[sub].SysMemPitch,
+                                              init[sub].SysMemSlicePitch))) {
+               r->bc7_has_reserved = true;
+               r->bc7_sample_dirty = true;
+            }
+         }
          dev->has_unflushed_work = true;
       }
    }
@@ -514,6 +780,7 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
                       D3D10DDI_HRESOURCE hResource,
                       D3D10DDI_HRTRESOURCE hRTResource)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_CREATE);
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    struct aurora_resource *r = (struct aurora_resource *)hResource.pDrvPrivate;
    if (!dev || !dev->screen || !dev->pctx || !pArgs || !r) {
@@ -870,6 +1137,18 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
 
    if (pArgs->pInitialDataUP)
       upload_initial_data(dev, r, pArgs->pInitialDataUP);
+   else if ((pArgs->BindFlags & D3D10_DDI_BIND_RENDER_TARGET) &&
+            !(pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) &&
+            r->usage != D3D10_DDI_USAGE_STAGING &&
+            !is_shared && !is_presentable && !is_primary &&
+            /* Private resources only: anything shared, presented, remote,
+             * keyed-mutex, GDI-compatible, cross-adapter, tiled or protected
+             * keeps its contents exactly as allocated, since a deferred clear
+             * could land after another device's writes. */
+            (pArgs->MiscFlags & ~(UINT)(D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP |
+                                        0x4u /* TEXTURECUBE */ |
+                                        D3D11_DDI_RESOURCE_MISC_RESOURCE_CLAMP)) == 0u)
+      aurora_zero_init_render_target_locked(dev, r);
 
    aurora_unlock(dev);
 }
@@ -880,6 +1159,7 @@ aurora_OpenResource(D3D10DDI_HDEVICE hDevice,
                     D3D10DDI_HRESOURCE hResource,
                     D3D10DDI_HRTRESOURCE hRTResource)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_CREATE);
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    struct aurora_resource *r = (struct aurora_resource *)hResource.pDrvPrivate;
    if (!dev || !dev->screen || !pArgs || !r ||
@@ -1057,6 +1337,7 @@ aurora_OpenResource(D3D10DDI_HDEVICE hDevice,
 void APIENTRY
 aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_DESTROY);
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    struct aurora_resource *r = (struct aurora_resource *)hResource.pDrvPrivate;
    if (!dev || !r)
@@ -1077,6 +1358,14 @@ aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
    }
    free(r->transfers);
    r->transfers = NULL;
+   if (r->d24_shadow) {
+      for (UINT i = 0; i < MAX2(r->num_subresources, 1u); ++i)
+         free(r->d24_shadow[i]);
+   }
+   free(r->d24_shadow);
+   free(r->d24_gpu_ptr);
+   r->d24_shadow = NULL;
+   r->d24_gpu_ptr = NULL;
 
    /* Unbind if currently referenced as index buffer, vertex buffer, CB,
     * RTV/DSV, SRV, or UAV. */
@@ -1146,7 +1435,7 @@ aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
       if (dev->fb_dirty)
          aurora_sync_framebuffer(dev);
       for (unsigned st = 0; st < AURORA_STAGE_COUNT; ++st) {
-         if (dev->srv_dirty[st] || dev->uav_dirty[st])
+         if (dev->srv_dirty[st] || dev->uav_dirty[st] || dev->ssbo_dirty[st])
             aurora_sync_stage_resources(dev, (enum aurora_stage)st);
       }
       if (dev->vb_dirty) {
@@ -1161,6 +1450,7 @@ aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
 
    /* Drop Gallium pipe_resource FIRST (unmaps GPU VA + evicts residency),
     * THEN deallocate the runtime allocation if we own it. */
+   pipe_resource_reference(&r->bc7_sample_prsrc, NULL);
    pipe_resource_reference(&r->yuv_uv_prsrc, NULL);
    pipe_resource_reference(&r->prsrc, NULL);
    aurora_unlock(dev);
@@ -1175,6 +1465,7 @@ aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
          dealloc.HandleList = &r->hKMAllocation;
       }
       dev->kt_callbacks.pfnDeallocateCb(dev->hRTDevice.handle, &dealloc);
+      AGX_PERF_INC(runtime_dealloc);
       r->owns_km_resource = false;
       r->hKMAllocation = 0u;
       r->hKMResource = 0u;
@@ -1186,6 +1477,7 @@ aurora_ResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
                    UINT Subresource, D3D10_DDI_MAP DDIMap, UINT Flags,
                    D3D10DDI_MAPPED_SUBRESOURCE *pMapped)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_MAP);
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    struct aurora_resource *r = (struct aurora_resource *)hResource.pDrvPrivate;
    if (!dev || !dev->pctx || !r || (!r->prsrc && !r->cb_cpu && !r->yuv_cpu) || !pMapped) {
@@ -1247,6 +1539,7 @@ aurora_ResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
       break;
    case D3D10_DDI_MAP_WRITE_DISCARD:
       usage = PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE;
+      AGX_PERF_INC(discard[AGX_PERF_SITE_MAP][AGX_PERF_DISCARD_MAPS]);
       break;
    case D3D10_DDI_MAP_WRITE_NOOVERWRITE:
       usage = PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED;
@@ -1258,8 +1551,31 @@ aurora_ResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
    if (Flags & D3D10_DDI_MAP_FLAG_DONOTWAIT)
       usage |= PIPE_MAP_DONTBLOCK;
 
+   const bool d24_shadow = aurora_res_is_d24s8_on_z32s8(r);
+   if (d24_shadow && !(usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE)) {
+      /* The whole shadow is written back on Unmap, so it must start with
+       * the current contents even for MAP_WRITE. */
+      usage |= PIPE_MAP_READ;
+      usage &= ~PIPE_MAP_UNSYNCHRONIZED;
+   }
+
    aurora_lock(dev);
    aurora_flush_pending_clears_for_res_locked(dev, r);
+   if (d24_shadow && !r->d24_shadow) {
+      r->d24_shadow = (uint8_t **)calloc(MAX2(r->num_subresources, 1u),
+                                         sizeof(uint8_t *));
+      r->d24_gpu_ptr = (uint8_t **)calloc(MAX2(r->num_subresources, 1u),
+                                          sizeof(uint8_t *));
+      if (!r->d24_shadow || !r->d24_gpu_ptr) {
+         free(r->d24_shadow);
+         free(r->d24_gpu_ptr);
+         r->d24_shadow = NULL;
+         r->d24_gpu_ptr = NULL;
+         aurora_unlock(dev);
+         aurora_set_error(dev, E_OUTOFMEMORY);
+         return;
+      }
+   }
    if (!r->transfers) {
       r->transfers = (struct pipe_transfer **)calloc(
          MAX2(r->num_subresources, 1u), sizeof(struct pipe_transfer *));
@@ -1299,6 +1615,37 @@ aurora_ResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
       return;
    }
 
+   if (d24_shadow) {
+      unsigned w = (unsigned)MAX2(xfer->box.width, 1);
+      unsigned h = (unsigned)MAX2(xfer->box.height, 1);
+      unsigned d = (unsigned)MAX2(xfer->box.depth, 1);
+      size_t pitch = (size_t)w * 4u;
+      size_t slice = pitch * h;
+      uint8_t *shadow = (uint8_t *)calloc(slice * d, 1);
+      if (!shadow) {
+         dev->pctx->texture_unmap(dev->pctx, xfer);
+         aurora_unlock(dev);
+         aurora_set_error(dev, E_OUTOFMEMORY);
+         return;
+      }
+      if (usage & PIPE_MAP_READ) {
+         for (unsigned z = 0; z < d; ++z)
+            aurora_z32s8_to_d24s8(shadow + z * slice, pitch,
+                                  (const uint8_t *)ptr +
+                                     (size_t)z * xfer->layer_stride,
+                                  xfer->stride, w, h);
+      }
+      free(r->d24_shadow[Subresource]);
+      r->d24_shadow[Subresource] = shadow;
+      r->d24_gpu_ptr[Subresource] = (uint8_t *)ptr;
+      r->transfers[Subresource] = xfer;
+      pMapped->pData = shadow;
+      pMapped->RowPitch = (UINT)pitch;
+      pMapped->DepthPitch = (UINT)slice;
+      aurora_unlock(dev);
+      return;
+   }
+
    r->transfers[Subresource] = xfer;
    pMapped->pData = ptr;
    pMapped->RowPitch = xfer->stride;
@@ -1310,6 +1657,7 @@ void APIENTRY
 aurora_ResourceUnmap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
                      UINT Subresource)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_MAP);
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    struct aurora_resource *r = (struct aurora_resource *)hResource.pDrvPrivate;
    if (!dev || !dev->pctx || !r || Subresource >= MAX2(r->num_subresources, 1u))
@@ -1348,12 +1696,36 @@ aurora_ResourceUnmap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
 
    aurora_lock(dev);
    struct pipe_transfer *xfer = r->transfers[Subresource];
+   if (xfer && r->d24_shadow && r->d24_shadow[Subresource]) {
+      uint8_t *shadow = r->d24_shadow[Subresource];
+      uint8_t *gpu = r->d24_gpu_ptr[Subresource];
+      if ((xfer->usage & PIPE_MAP_WRITE) && gpu) {
+         unsigned w = (unsigned)MAX2(xfer->box.width, 1);
+         unsigned h = (unsigned)MAX2(xfer->box.height, 1);
+         unsigned d = (unsigned)MAX2(xfer->box.depth, 1);
+         size_t pitch = (size_t)w * 4u;
+         size_t slice = pitch * h;
+         for (unsigned z = 0; z < d; ++z)
+            aurora_d24s8_to_z32s8(gpu + (size_t)z * xfer->layer_stride,
+                                  xfer->stride, shadow + z * slice, pitch,
+                                  w, h);
+      }
+      free(shadow);
+      r->d24_shadow[Subresource] = NULL;
+      r->d24_gpu_ptr[Subresource] = NULL;
+   }
    if (xfer) {
+      unsigned xfer_usage = xfer->usage;
       r->transfers[Subresource] = NULL;
       if (r->dim == D3D10DDIRESOURCE_BUFFER)
          dev->pctx->buffer_unmap(dev->pctx, xfer);
       else
          dev->pctx->texture_unmap(dev->pctx, xfer);
+      if ((xfer_usage & PIPE_MAP_WRITE) && r->prsrc &&
+          aurora_is_bc7_pipe_format(r->prsrc->format)) {
+         r->bc7_has_reserved = true;
+         aurora_mark_bc7_srv_dirty_locked(dev, r);
+      }
       /* Pure CPU staging unmaps do not record GPU commands; avoid defeating
        * D3D11_1DDI_FLUSH_UNLESS_NO_COMMANDS on subsequent idle flushes. */
       if (r->usage != D3D10_DDI_USAGE_STAGING)
@@ -1447,8 +1819,15 @@ update_subresource_common(struct aurora_device *dev, struct aurora_resource *r,
    aurora_lock(dev);
    aurora_flush_pending_clears_for_res_locked(dev, r);
    if (r->dim == D3D10DDIRESOURCE_BUFFER) {
+      if (pDstBox &&
+          (pDstBox->left >= pDstBox->right || pDstBox->left >= r->width)) {
+         aurora_unlock(dev);
+         return;
+      }
       UINT offset = pDstBox ? pDstBox->left : 0u;
       UINT size = pDstBox ? (pDstBox->right - pDstBox->left) : r->width;
+      if (size > r->width - offset)
+         size = r->width - offset;
       if (size > 0u) {
          if (!(CopyFlags & D3D11_1DDI_COPY_NO_OVERWRITE) &&
              offset == 0u && size == r->width) {
@@ -1466,8 +1845,23 @@ update_subresource_common(struct aurora_device *dev, struct aurora_resource *r,
       UINT mips = MAX2(r->mip_levels, 1u);
       UINT level = Subresource % mips;
       UINT slice = Subresource / mips;
+      UINT mip_w = u_minify(r->width, level);
+      UINT mip_h = u_minify(r->height, level);
+      UINT mip_d = (r->dim == D3D10DDIRESOURCE_TEXTURE3D) ? u_minify(r->depth, level) : 1u;
       struct pipe_box box;
       if (pDstBox) {
+         /* Per D3D11 spec, an empty or inverted box on ANY axis (including
+          * front >= back even on 1D/2D textures) is a silent no-op. */
+         if (pDstBox->left >= pDstBox->right ||
+             pDstBox->top >= pDstBox->bottom ||
+             pDstBox->front >= pDstBox->back ||
+             pDstBox->left >= mip_w || pDstBox->top >= mip_h ||
+             pDstBox->front >= mip_d ||
+             pDstBox->right > mip_w || pDstBox->bottom > mip_h ||
+             pDstBox->back > mip_d) {
+            aurora_unlock(dev);
+            return;
+         }
          box.x = (int)pDstBox->left;
          box.y = (int)pDstBox->top;
          box.z = (r->dim == D3D10DDIRESOURCE_TEXTURE3D)
@@ -1479,17 +1873,29 @@ update_subresource_common(struct aurora_device *dev, struct aurora_resource *r,
       } else {
          box.x = 0; box.y = 0;
          box.z = (r->dim == D3D10DDIRESOURCE_TEXTURE3D) ? 0 : (int)slice;
-         box.width = (int)u_minify(r->width, level);
-         box.height = (int)u_minify(r->height, level);
-         box.depth = (r->dim == D3D10DDIRESOURCE_TEXTURE3D)
-                        ? (int)u_minify(r->depth, level) : 1;
+         box.width = (int)mip_w;
+         box.height = (int)mip_h;
+         box.depth = (int)mip_d;
          if (!(CopyFlags & D3D11_1DDI_COPY_NO_OVERWRITE) &&
              mips == 1u && r->array_size <= 1u)
             map_flags |= PIPE_MAP_DISCARD_WHOLE_RESOURCE;
       }
       if (box.width > 0 && box.height > 0 && box.depth > 0) {
-         dev->pctx->texture_subdata(dev->pctx, r->prsrc, level, map_flags,
-                                    &box, pSysMemUP, RowPitch, DepthPitch);
+         if (aurora_res_is_d24s8_on_z32s8(r))
+            aurora_d24s8_texture_subdata(dev->pctx, r->prsrc, level,
+                                         map_flags, &box, pSysMemUP,
+                                         RowPitch, DepthPitch);
+         else {
+            dev->pctx->texture_subdata(dev->pctx, r->prsrc, level, map_flags,
+                                       &box, pSysMemUP, RowPitch, DepthPitch);
+            if (aurora_is_bc7_pipe_format(r->prsrc->format) &&
+                (r->bc7_has_reserved ||
+                 aurora_bc7_data_has_reserved(pSysMemUP, &box,
+                                              RowPitch, DepthPitch))) {
+               r->bc7_has_reserved = true;
+               aurora_mark_bc7_srv_dirty_locked(dev, r);
+            }
+         }
          dev->has_unflushed_work = true;
       }
    }
@@ -1504,6 +1910,7 @@ aurora_ResourceUpdateSubresourceUP(D3D10DDI_HDEVICE hDevice,
                                    const VOID *pSysMemUP,
                                    UINT RowPitch, UINT DepthPitch)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_UPDATE);
    update_subresource_common((struct aurora_device *)hDevice.pDrvPrivate,
                              (struct aurora_resource *)hDstResource.pDrvPrivate,
                              DstSubresource, pDstBox, pSysMemUP,
@@ -1519,10 +1926,158 @@ aurora_ResourceUpdateSubresourceUP_11_1(D3D10DDI_HDEVICE hDevice,
                                         UINT RowPitch, UINT DepthPitch,
                                         UINT CopyFlags)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_UPDATE);
    update_subresource_common((struct aurora_device *)hDevice.pDrvPrivate,
                              (struct aurora_resource *)hDstResource.pDrvPrivate,
                              DstSubresource, pDstBox, pSysMemUP,
                              RowPitch, DepthPitch, CopyFlags);
+}
+
+static DXGI_FORMAT
+dxgi_format_copy_group(DXGI_FORMAT fmt)
+{
+   switch (fmt) {
+   case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+   case DXGI_FORMAT_R32G32B32A32_FLOAT:
+   case DXGI_FORMAT_R32G32B32A32_UINT:
+   case DXGI_FORMAT_R32G32B32A32_SINT:
+      return DXGI_FORMAT_R32G32B32A32_TYPELESS;
+   case DXGI_FORMAT_R32G32B32_TYPELESS:
+   case DXGI_FORMAT_R32G32B32_FLOAT:
+   case DXGI_FORMAT_R32G32B32_UINT:
+   case DXGI_FORMAT_R32G32B32_SINT:
+      return DXGI_FORMAT_R32G32B32_TYPELESS;
+   case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+   case DXGI_FORMAT_R16G16B16A16_FLOAT:
+   case DXGI_FORMAT_R16G16B16A16_UNORM:
+   case DXGI_FORMAT_R16G16B16A16_UINT:
+   case DXGI_FORMAT_R16G16B16A16_SNORM:
+   case DXGI_FORMAT_R16G16B16A16_SINT:
+      return DXGI_FORMAT_R16G16B16A16_TYPELESS;
+   case DXGI_FORMAT_R32G32_TYPELESS:
+   case DXGI_FORMAT_R32G32_FLOAT:
+   case DXGI_FORMAT_R32G32_UINT:
+   case DXGI_FORMAT_R32G32_SINT:
+      return DXGI_FORMAT_R32G32_TYPELESS;
+   case DXGI_FORMAT_R32G8X24_TYPELESS:
+   case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+   case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+   case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+      return DXGI_FORMAT_R32G8X24_TYPELESS;
+   case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+   case DXGI_FORMAT_R10G10B10A2_UNORM:
+   case DXGI_FORMAT_R10G10B10A2_UINT:
+   case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
+      return DXGI_FORMAT_R10G10B10A2_TYPELESS;
+   case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+   case DXGI_FORMAT_R8G8B8A8_UNORM:
+   case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+   case DXGI_FORMAT_R8G8B8A8_UINT:
+   case DXGI_FORMAT_R8G8B8A8_SNORM:
+   case DXGI_FORMAT_R8G8B8A8_SINT:
+      return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+   case DXGI_FORMAT_R16G16_TYPELESS:
+   case DXGI_FORMAT_R16G16_FLOAT:
+   case DXGI_FORMAT_R16G16_UNORM:
+   case DXGI_FORMAT_R16G16_UINT:
+   case DXGI_FORMAT_R16G16_SNORM:
+   case DXGI_FORMAT_R16G16_SINT:
+      return DXGI_FORMAT_R16G16_TYPELESS;
+   case DXGI_FORMAT_R32_TYPELESS:
+   case DXGI_FORMAT_D32_FLOAT:
+   case DXGI_FORMAT_R32_FLOAT:
+   case DXGI_FORMAT_R32_UINT:
+   case DXGI_FORMAT_R32_SINT:
+   case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
+      return DXGI_FORMAT_R32_TYPELESS;
+   case DXGI_FORMAT_R24G8_TYPELESS:
+   case DXGI_FORMAT_D24_UNORM_S8_UINT:
+   case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+   case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+      return DXGI_FORMAT_R24G8_TYPELESS;
+   case DXGI_FORMAT_R8G8_TYPELESS:
+   case DXGI_FORMAT_R8G8_UNORM:
+   case DXGI_FORMAT_R8G8_UINT:
+   case DXGI_FORMAT_R8G8_SNORM:
+   case DXGI_FORMAT_R8G8_SINT:
+      return DXGI_FORMAT_R8G8_TYPELESS;
+   case DXGI_FORMAT_R16_TYPELESS:
+   case DXGI_FORMAT_R16_FLOAT:
+   case DXGI_FORMAT_D16_UNORM:
+   case DXGI_FORMAT_R16_UNORM:
+   case DXGI_FORMAT_R16_UINT:
+   case DXGI_FORMAT_R16_SNORM:
+   case DXGI_FORMAT_R16_SINT:
+      return DXGI_FORMAT_R16_TYPELESS;
+   case DXGI_FORMAT_R8_TYPELESS:
+   case DXGI_FORMAT_R8_UNORM:
+   case DXGI_FORMAT_R8_UINT:
+   case DXGI_FORMAT_R8_SNORM:
+   case DXGI_FORMAT_R8_SINT:
+      return DXGI_FORMAT_R8_TYPELESS;
+   case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+   case DXGI_FORMAT_B8G8R8A8_UNORM:
+   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+      return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+   case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+   case DXGI_FORMAT_B8G8R8X8_UNORM:
+   case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+      return DXGI_FORMAT_B8G8R8X8_TYPELESS;
+   case DXGI_FORMAT_BC1_TYPELESS:
+   case DXGI_FORMAT_BC1_UNORM:
+   case DXGI_FORMAT_BC1_UNORM_SRGB:
+      return DXGI_FORMAT_BC1_TYPELESS;
+   case DXGI_FORMAT_BC2_TYPELESS:
+   case DXGI_FORMAT_BC2_UNORM:
+   case DXGI_FORMAT_BC2_UNORM_SRGB:
+      return DXGI_FORMAT_BC2_TYPELESS;
+   case DXGI_FORMAT_BC3_TYPELESS:
+   case DXGI_FORMAT_BC3_UNORM:
+   case DXGI_FORMAT_BC3_UNORM_SRGB:
+      return DXGI_FORMAT_BC3_TYPELESS;
+   case DXGI_FORMAT_BC4_TYPELESS:
+   case DXGI_FORMAT_BC4_UNORM:
+   case DXGI_FORMAT_BC4_SNORM:
+      return DXGI_FORMAT_BC4_TYPELESS;
+   case DXGI_FORMAT_BC5_TYPELESS:
+   case DXGI_FORMAT_BC5_UNORM:
+   case DXGI_FORMAT_BC5_SNORM:
+      return DXGI_FORMAT_BC5_TYPELESS;
+   case DXGI_FORMAT_BC6H_TYPELESS:
+   case DXGI_FORMAT_BC6H_UF16:
+   case DXGI_FORMAT_BC6H_SF16:
+      return DXGI_FORMAT_BC6H_TYPELESS;
+   case DXGI_FORMAT_BC7_TYPELESS:
+   case DXGI_FORMAT_BC7_UNORM:
+   case DXGI_FORMAT_BC7_UNORM_SRGB:
+      return DXGI_FORMAT_BC7_TYPELESS;
+   default:
+      return fmt;
+   }
+}
+
+static bool
+aurora_formats_copy_compatible(const struct aurora_resource *dst,
+                               const struct aurora_resource *src)
+{
+   if (dst->dim == D3D10DDIRESOURCE_BUFFER && src->dim == D3D10DDIRESOURCE_BUFFER)
+      return true;
+   if (dst->dxgi_format == src->dxgi_format)
+      return true;
+   if (dxgi_format_copy_group(dst->dxgi_format) ==
+       dxgi_format_copy_group(src->dxgi_format))
+      return true;
+   /* D3D10.1+ allows bit-exact copy between block-compressed BCn and
+    * uncompressed 64-bit / 128-bit formats of matching block byte size. */
+   if (dst->prsrc && src->prsrc) {
+      bool dst_bc = util_format_is_compressed(dst->prsrc->format);
+      bool src_bc = util_format_is_compressed(src->prsrc->format);
+      if (dst_bc != src_bc &&
+          util_format_get_blocksize(dst->prsrc->format) ==
+          util_format_get_blocksize(src->prsrc->format))
+         return true;
+   }
+   return false;
 }
 
 static bool
@@ -1544,6 +2099,13 @@ should_gpu_blit_copy(struct aurora_device *dev,
        util_format_is_compressed(dst->prsrc->format) ||
        util_format_is_compressed(src->prsrc->format))
       return false;
+   /* D3D11 CopyResource/CopySubresourceRegion is strictly bit-exact: only use
+    * GPU blit when the linear formats match (e.g. UNORM <-> UNORM_SRGB).
+    * Cross-type copies (e.g. R8G8B8A8_UNORM_SRGB <-> R8G8B8A8_UINT) must go
+    * through resource_copy_region so no float/int conversion occurs. */
+   if (util_format_linear(dst->prsrc->format) !=
+       util_format_linear(src->prsrc->format))
+      return false;
    if (!dev->screen->is_format_supported(dev->screen, dst->prsrc->format,
                                          PIPE_TEXTURE_2D, 0, 0,
                                          PIPE_BIND_RENDER_TARGET) ||
@@ -1562,6 +2124,23 @@ should_gpu_blit_copy(struct aurora_device *dev,
    if (dst->usage == D3D10_DDI_USAGE_STAGING || src->usage == D3D10_DDI_USAGE_STAGING)
       return false;
    return true;
+}
+
+/* Same-layout integer format for a float format, so a GPU copy blit moves
+ * bits instead of values (a float blit canonicalizes NaNs and may flush
+ * denormals; D3D11 copies are bit-exact). */
+static enum pipe_format
+aurora_float_copy_view_format(enum pipe_format f)
+{
+   switch (f) {
+   case PIPE_FORMAT_R16_FLOAT:          return PIPE_FORMAT_R16_UINT;
+   case PIPE_FORMAT_R16G16_FLOAT:       return PIPE_FORMAT_R16G16_UINT;
+   case PIPE_FORMAT_R16G16B16A16_FLOAT: return PIPE_FORMAT_R16G16B16A16_UINT;
+   case PIPE_FORMAT_R32_FLOAT:          return PIPE_FORMAT_R32_UINT;
+   case PIPE_FORMAT_R32G32_FLOAT:       return PIPE_FORMAT_R32G32_UINT;
+   case PIPE_FORMAT_R32G32B32A32_FLOAT: return PIPE_FORMAT_R32G32B32A32_UINT;
+   default:                             return PIPE_FORMAT_NONE;
+   }
 }
 
 static void
@@ -1587,6 +2166,23 @@ gpu_blit_2d_locked(struct aurora_device *dev, struct pipe_resource *dst,
                                            PIPE_BIND_SAMPLER_VIEW)) {
          dst_fmt = lin_dst;
          src_fmt = lin_src;
+      }
+   }
+   /* Float formats: copy through the matching UINT view. Presentation
+    * surfaces (shared / scanout / display target, i.e. DWM's swapchain
+    * buffers) keep the float path unchanged. */
+   const unsigned present_binds =
+      PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET;
+   if (dst_fmt == src_fmt && !(dst->bind & present_binds) &&
+       !(src->bind & present_binds)) {
+      enum pipe_format ui = aurora_float_copy_view_format(dst_fmt);
+      if (ui != PIPE_FORMAT_NONE && dev->screen &&
+          dev->screen->is_format_supported(dev->screen, ui, PIPE_TEXTURE_2D,
+                                           0, 0, PIPE_BIND_RENDER_TARGET) &&
+          dev->screen->is_format_supported(dev->screen, ui, PIPE_TEXTURE_2D,
+                                           0, 0, PIPE_BIND_SAMPLER_VIEW)) {
+         dst_fmt = ui;
+         src_fmt = ui;
       }
    }
 
@@ -1617,6 +2213,7 @@ void APIENTRY
 aurora_ResourceCopy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
                     D3D10DDI_HRESOURCE hSrc)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_COPY);
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    struct aurora_resource *dst = (struct aurora_resource *)hDst.pDrvPrivate;
    struct aurora_resource *src = (struct aurora_resource *)hSrc.pDrvPrivate;
@@ -1711,6 +2308,8 @@ aurora_ResourceCopy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
    }
    if (!dst->prsrc || !src->prsrc)
       return;
+   if (!aurora_formats_copy_compatible(dst, src))
+      return;
 
    aurora_lock(dev);
    aurora_flush_pending_clears_for_res_locked(dev, src);
@@ -1742,6 +2341,12 @@ aurora_ResourceCopy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
             dev->has_unflushed_work = true;
          }
       }
+      if (aurora_is_bc7_pipe_format(dst->prsrc->format) &&
+          (dst->bc7_has_reserved || src->bc7_has_reserved ||
+           !aurora_is_bc7_pipe_format(src->prsrc->format))) {
+         dst->bc7_has_reserved = true;
+         aurora_mark_bc7_srv_dirty_locked(dev, dst);
+      }
    }
    aurora_unlock(dev);
 }
@@ -1752,10 +2357,17 @@ aurora_ResourceCopyRegion(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
                           D3D10DDI_HRESOURCE hSrc, UINT SrcSubresource,
                           const D3D10_DDI_BOX *pSrcBox)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_COPY);
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    struct aurora_resource *dst = (struct aurora_resource *)hDst.pDrvPrivate;
    struct aurora_resource *src = (struct aurora_resource *)hSrc.pDrvPrivate;
    if (!dev || !dev->pctx || !dst || !src)
+      return;
+   /* An empty or inverted source box on any axis is a no-op for every
+    * resource type, buffers included (D3D11 CopySubresourceRegion). */
+   if (pSrcBox && (pSrcBox->left >= pSrcBox->right ||
+                   pSrcBox->top >= pSrcBox->bottom ||
+                   pSrcBox->front >= pSrcBox->back))
       return;
 
    if (aurora_is_planar_yuv_format(dst->dxgi_format) &&
@@ -1876,6 +2488,8 @@ aurora_ResourceCopyRegion(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
    }
    if (!dst->prsrc || !src->prsrc)
       return;
+   if (!aurora_formats_copy_compatible(dst, src))
+      return;
 
    UINT dst_mips = MAX2(dst->mip_levels, 1u);
    UINT src_mips = MAX2(src->mip_levels, 1u);
@@ -1886,25 +2500,64 @@ aurora_ResourceCopyRegion(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
    UINT src_lyr = (src->dim == D3D10DDIRESOURCE_BUFFER || src->dim == D3D10DDIRESOURCE_TEXTURE3D)
                      ? 0u : (SrcSubresource / src_mips);
 
+   UINT src_w = u_minify(src->width, src_lvl);
+   UINT src_h = (src->dim == D3D10DDIRESOURCE_BUFFER) ? 1u : u_minify(src->height, src_lvl);
+   UINT src_d = (src->dim == D3D10DDIRESOURCE_TEXTURE3D) ? u_minify(src->depth, src_lvl) : 1u;
+
    struct pipe_box box;
    if (pSrcBox) {
-      box.x = (int)pSrcBox->left;
-      box.y = (int)pSrcBox->top;
-      box.z = (src->dim == D3D10DDIRESOURCE_TEXTURE3D)
-                 ? (int)pSrcBox->front : (int)src_lyr;
-      box.width = (int)(pSrcBox->right - pSrcBox->left);
-      box.height = (int)(pSrcBox->bottom - pSrcBox->top);
-      box.depth = (src->dim == D3D10DDIRESOURCE_TEXTURE3D)
-                     ? (int)(pSrcBox->back - pSrcBox->front) : 1;
+      if (src->dim == D3D10DDIRESOURCE_BUFFER) {
+         if (pSrcBox->left >= pSrcBox->right || pSrcBox->left >= src_w)
+            return;
+         box.x = (int)pSrcBox->left;
+         box.y = 0;
+         box.z = 0;
+         box.width = (int)MIN2(pSrcBox->right - pSrcBox->left, src_w - pSrcBox->left);
+         box.height = 1;
+         box.depth = 1;
+      } else {
+         /* Per D3D11 spec, an empty/inverted box on any axis (including
+          * front >= back on 1D/2D textures) is a silent no-op. */
+         if (pSrcBox->left >= pSrcBox->right ||
+             pSrcBox->top >= pSrcBox->bottom ||
+             pSrcBox->front >= pSrcBox->back ||
+             pSrcBox->left >= src_w || pSrcBox->top >= src_h ||
+             pSrcBox->front >= src_d)
+            return;
+         box.x = (int)pSrcBox->left;
+         box.y = (int)pSrcBox->top;
+         box.z = (src->dim == D3D10DDIRESOURCE_TEXTURE3D)
+                    ? (int)pSrcBox->front : (int)src_lyr;
+         box.width = (int)MIN2(pSrcBox->right - pSrcBox->left, src_w - pSrcBox->left);
+         box.height = (int)MIN2(pSrcBox->bottom - pSrcBox->top, src_h - pSrcBox->top);
+         box.depth = (src->dim == D3D10DDIRESOURCE_TEXTURE3D)
+                        ? (int)MIN2(pSrcBox->back - pSrcBox->front, src_d - pSrcBox->front)
+                        : 1;
+      }
    } else {
       box.x = 0; box.y = 0; box.z = (int)src_lyr;
-      box.width = (int)u_minify(src->width, src_lvl);
-      box.height = (int)u_minify(src->height, src_lvl);
-      box.depth = (src->dim == D3D10DDIRESOURCE_TEXTURE3D)
-                     ? (int)u_minify(src->depth, src_lvl) : 1;
+      box.width = (int)src_w;
+      box.height = (int)src_h;
+      box.depth = (int)src_d;
    }
    if (box.width <= 0 || box.height <= 0 || box.depth <= 0)
       return;
+
+   /* Per D3D11 spec, partial CopySubresourceRegion on a depth/stencil resource
+    * is invalid (must copy the whole subresource at dst (0,0,0)). */
+   bool any_ds =
+      (src->bind_flags & D3D10_DDI_BIND_DEPTH_STENCIL) != 0u ||
+      (dst->bind_flags & D3D10_DDI_BIND_DEPTH_STENCIL) != 0u ||
+      util_format_is_depth_or_stencil(src->prsrc->format) ||
+      util_format_is_depth_or_stencil(dst->prsrc->format);
+   if (any_ds && src->dim != D3D10DDIRESOURCE_BUFFER) {
+      if (DstX != 0u || DstY != 0u || DstZ != 0u ||
+          box.x != 0 || box.y != 0 ||
+          (src->dim == D3D10DDIRESOURCE_TEXTURE3D && box.z != 0) ||
+          (UINT)box.width != src_w || (UINT)box.height != src_h ||
+          (UINT)box.depth != src_d)
+         return;
+   }
 
    aurora_lock(dev);
    aurora_flush_pending_clears_for_res_locked(dev, src);
@@ -1919,6 +2572,12 @@ aurora_ResourceCopyRegion(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
                                       src->prsrc, src_lvl, &box);
       dev->has_unflushed_work = true;
    }
+   if (aurora_is_bc7_pipe_format(dst->prsrc->format) &&
+       (dst->bc7_has_reserved || src->bc7_has_reserved ||
+        !aurora_is_bc7_pipe_format(src->prsrc->format))) {
+      dst->bc7_has_reserved = true;
+      aurora_mark_bc7_srv_dirty_locked(dev, dst);
+   }
    aurora_unlock(dev);
 }
 
@@ -1928,6 +2587,7 @@ aurora_ResourceCopyRegion_11_1(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst
                                D3D10DDI_HRESOURCE hSrc, UINT SrcSubresource,
                                const D3D10_DDI_BOX *pSrcBox, UINT CopyFlags)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_COPY);
    (void)CopyFlags;
    aurora_ResourceCopyRegion(hDevice, hDst, DstSubresource, DstX, DstY, DstZ,
                              hSrc, SrcSubresource, pSrcBox);
@@ -1939,6 +2599,7 @@ aurora_ResourceResolveSubresource(D3D10DDI_HDEVICE hDevice,
                                   D3D10DDI_HRESOURCE hSrc, UINT SrcSubresource,
                                   DXGI_FORMAT ResolveFormat)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_COPY);
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    struct aurora_resource *dst = (struct aurora_resource *)hDst.pDrvPrivate;
    struct aurora_resource *src = (struct aurora_resource *)hSrc.pDrvPrivate;
@@ -1985,11 +2646,16 @@ aurora_ResourceResolveSubresource(D3D10DDI_HDEVICE hDevice,
    aurora_unlock(dev);
 }
 
+/* The runtime routes CopyResource between reinterpret-compatible formats of
+ * different typeless families (BCn <-> 64/128-bit uncompressed) here. Like
+ * ResourceConvertRegion it is a whole-resource bit copy, never a resolve or a
+ * value conversion: a blit cannot render into a BC destination at all. */
 void APIENTRY
 aurora_ResourceConvert(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
                        D3D10DDI_HRESOURCE hSrc)
 {
-   aurora_ResourceResolveSubresource(hDevice, hDst, 0, hSrc, 0, DXGI_FORMAT_UNKNOWN);
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_COPY);
+   aurora_ResourceCopy(hDevice, hDst, hSrc);
 }
 
 void APIENTRY
@@ -1998,14 +2664,31 @@ aurora_ResourceConvertRegion(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
                              D3D10DDI_HRESOURCE hSrc, UINT SrcSubresource,
                              const D3D10_DDI_BOX *pSrcBox)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_COPY);
    aurora_ResourceCopyRegion(hDevice, hDst, DstSubresource, DstX, DstY, DstZ,
                              hSrc, SrcSubresource, pSrcBox);
 }
 
-void APIENTRY aurora_ResourceReadAfterWriteHazard(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE r)
-{ (void)d; (void)r; }
-void APIENTRY aurora_SRVReadAfterWriteHazard(D3D10DDI_HDEVICE d, D3D10DDI_HSHADERRESOURCEVIEW v, D3D10DDI_HRESOURCE r)
-{ (void)d; (void)v; (void)r; }
+void APIENTRY
+aurora_ResourceReadAfterWriteHazard(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hRes)
+{
+   (void)hRes;
+   struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
+   if (dev && dev->pctx && dev->pctx->memory_barrier) {
+      aurora_lock(dev);
+      dev->pctx->memory_barrier(dev->pctx, PIPE_BARRIER_ALL);
+      aurora_unlock(dev);
+   }
+}
+
+void APIENTRY
+aurora_SRVReadAfterWriteHazard(D3D10DDI_HDEVICE hDevice,
+                               D3D10DDI_HSHADERRESOURCEVIEW hSRV,
+                               D3D10DDI_HRESOURCE hRes)
+{
+   (void)hSRV;
+   aurora_ResourceReadAfterWriteHazard(hDevice, hRes);
+}
 void APIENTRY aurora_SetResourceMinLOD(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE r, FLOAT lod)
 { (void)d; (void)r; (void)lod; }
 void APIENTRY aurora_GetResourceLayout(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE r, UINT count,

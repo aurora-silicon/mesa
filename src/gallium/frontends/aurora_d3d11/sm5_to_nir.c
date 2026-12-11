@@ -27,6 +27,12 @@
 #define SM5_MAX_TGSM        32u
 #define SM5_MAX_CF_DEPTH    64u
 #define SM5_MAX_SW_CASES    256u
+#define SM5_MAX_LABELS      256u
+#define SM5_MAX_FUNC_TABLES 64u
+#define SM5_MAX_FUNC_ENTS   64u
+#define SM5_MAX_INTERFACES  64u
+#define SM5_MAX_IFACE_TBLS  32u
+#define SM5_MAX_CALL_DEPTH  16u
 
 struct sm5_operand;
 
@@ -45,6 +51,7 @@ struct sm5_operand {
    uint8_t swizzle[4];   /* for SM5_SEL_SWIZZLE / SM5_SEL_SELECT1 */
    enum sm5_operand_mod mod;
    uint32_t imm32[4];
+   uint64_t imm64[2];
    uint32_t index_dim;
    struct sm5_index idx[3];
 };
@@ -57,13 +64,16 @@ struct sm5_res_decl {
    uint32_t samples;
    bool is_raw;
    bool is_structured;
+   bool is_rov;
 };
 
 struct sm5_io_decl {
    bool declared;
    uint8_t mask;
    enum sm5_sysval_name sysval;
+   enum sm5_sysval_name comp_sysval[4];
    enum sm5_interp_mode interp;
+   uint8_t stream;
    nir_variable *var;
    nir_variable *shadow; /* function_temp shadow for outputs */
    uint8_t num_comps;
@@ -107,14 +117,43 @@ struct sm5_cf_frame {
    /* Switch state: lowered to a single-iteration loop + matched-flag if chain. */
    nir_def *sw_val;
    nir_variable *sw_matched;
+   nir_variable *sw_continue;
+   bool sw_used_continue;
    bool sw_in_case;
    nir_if *sw_cur_if;
+   uint32_t sw_cases[SM5_MAX_SW_CASES];
+   unsigned sw_num_cases;
+};
+
+struct sm5_clip_entry {
+   uint8_t reg;
+   uint8_t comp;
+};
+
+struct sm5_label_decl {
+   bool defined;
+   size_t body_pos; /* dword offset of first instruction AFTER label */
+};
+
+struct sm5_func_table_decl {
+   bool defined;
+   uint32_t count;
+   uint32_t bodies[SM5_MAX_FUNC_ENTS];
+};
+
+struct sm5_iface_decl {
+   bool defined;
+   uint32_t array_len;
+   uint32_t slot_base;
+   uint32_t num_tables;
+   uint32_t tables[SM5_MAX_IFACE_TBLS];
 };
 
 struct sm5_ctx {
    const uint32_t *code;
    size_t num_dwords;
    size_t pos;
+   size_t main_end_pos;
 
    mesa_shader_stage stage;
    nir_builder b;
@@ -141,6 +180,19 @@ struct sm5_ctx {
    nir_variable *odepth_shadow;
    nir_variable *omask_var;
    nir_variable *omask_shadow;
+   nir_variable *ostencil_var;
+   nir_variable *ostencil_shadow;
+
+   /* Packed clip/cull distances (CLIP_DIST0 + CLIP_DIST1; never CULL_DIST*). */
+   struct sm5_clip_entry out_clip_map[8];
+   unsigned num_out_clip;
+   unsigned num_out_cull;
+   nir_variable *clip_dist_out_var[2];
+   struct sm5_clip_entry in_clip_map[8];
+   unsigned num_in_clip;
+   unsigned num_in_cull;
+   nir_variable *clip_dist_in_var[2];
+   bool clip_maps_built;
 
    /* Hull / Domain / Geometry shader metadata & phase state */
    enum sm5_hs_phase hs_phase;
@@ -163,10 +215,18 @@ struct sm5_ctx {
    struct sm5_res_decl uavs[AURORA_MAX_UAV_SLOTS];
    struct sm5_tgsm_decl tgsm[SM5_MAX_TGSM];
    uint32_t total_shared_bytes;
+   bool has_rov;
 
    /* Optional outer loop for early RET / RETC */
    bool has_early_ret;
    nir_loop *ret_loop;
+
+   /* Subroutine / interface inlining state */
+   struct sm5_label_decl labels[SM5_MAX_LABELS];
+   struct sm5_func_table_decl func_tables[SM5_MAX_FUNC_TABLES];
+   struct sm5_iface_decl interfaces[SM5_MAX_INTERFACES];
+   unsigned call_depth;
+   nir_loop *sub_loop[SM5_MAX_CALL_DEPTH];
 
    /* Control-flow stack */
    struct sm5_cf_frame cf[SM5_MAX_CF_DEPTH];
@@ -269,10 +329,15 @@ sm5_parse_operand(struct sm5_ctx *c, struct sm5_operand *op)
    if (op->type == SM5_OPERAND_IMMEDIATE64) {
       unsigned n = (op->num_comps == SM5_COMP_4) ? 4u : 2u;
       for (unsigned i = 0; i < n; ++i) {
-         uint32_t dummy = 0;
-         if (!sm5_read_u32(c, &dummy))
+         if (!sm5_read_u32(c, &op->imm32[i]))
             return false;
       }
+      if (n == 2u) {
+         op->imm32[2] = op->imm32[0];
+         op->imm32[3] = op->imm32[1];
+      }
+      op->imm64[0] = (uint64_t)op->imm32[0] | ((uint64_t)op->imm32[1] << 32);
+      op->imm64[1] = (uint64_t)op->imm32[2] | ((uint64_t)op->imm32[3] << 32);
       return true;
    }
 
@@ -358,11 +423,14 @@ sm5_ensure_temp_count(struct sm5_ctx *c, unsigned needed)
       return;
    }
    c->temps = n;
+   nir_builder init_b = nir_builder_at(nir_before_impl(c->b.impl));
    for (unsigned i = c->num_temps; i < needed; ++i) {
       char name[16];
       snprintf(name, sizeof(name), "r%u", i);
       c->temps[i] =
          nir_local_variable_create(c->b.impl, glsl_uvec4_type(), name);
+      nir_store_var(&init_b, c->temps[i],
+                    nir_imm_ivec4(&init_b, 0, 0, 0, 0), 0xf);
    }
    c->num_temps = needed;
 }
@@ -404,9 +472,8 @@ sm5_varying_loc_for_sysval(enum sm5_sysval_name sv, uint32_t reg,
       *comps_io = 4;
       return VARYING_SLOT_POS;
    case SM5_NAME_CLIP_DISTANCE:
-      return VARYING_SLOT_CLIP_DIST0;
    case SM5_NAME_CULL_DISTANCE:
-      return VARYING_SLOT_CULL_DIST0;
+      return VARYING_SLOT_CLIP_DIST0;
    case SM5_NAME_RENDER_TARGET_ARRAY_INDEX:
       *comps_io = 1;
       *is_int_io = true;
@@ -417,6 +484,127 @@ sm5_varying_loc_for_sysval(enum sm5_sysval_name sv, uint32_t reg,
       return VARYING_SLOT_VIEWPORT;
    default:
       return VARYING_SLOT_VAR0 + (int)reg;
+   }
+}
+
+static bool
+sm5_io_has_clip_cull(const struct sm5_io_decl *d)
+{
+   if (d->sysval == SM5_NAME_CLIP_DISTANCE ||
+       d->sysval == SM5_NAME_CULL_DISTANCE)
+      return true;
+   for (unsigned k = 0; k < 4; ++k) {
+      if (d->comp_sysval[k] == SM5_NAME_CLIP_DISTANCE ||
+          d->comp_sysval[k] == SM5_NAME_CULL_DISTANCE)
+         return true;
+   }
+   return false;
+}
+
+/* Pack all CLIP_DISTANCE components contiguously first (0..N_clip-1),
+ * followed by all CULL_DISTANCE components (N_clip..N_clip+N_cull-1)
+ * into VARYING_SLOT_CLIP_DIST0 (0..3) and VARYING_SLOT_CLIP_DIST1 (4..7).
+ * Asahi asserts against VARYING_SLOT_CULL_DIST0/1. */
+static void
+sm5_ensure_clip_maps(struct sm5_ctx *c)
+{
+   if (c->clip_maps_built)
+      return;
+   c->clip_maps_built = true;
+
+   /* Outputs (VS / DS / GS) */
+   if (c->stage == MESA_SHADER_VERTEX ||
+       c->stage == MESA_SHADER_TESS_EVAL ||
+       c->stage == MESA_SHADER_GEOMETRY) {
+      unsigned total = 0;
+      for (unsigned pass = 0; pass < 2; ++pass) {
+         enum sm5_sysval_name want =
+            (pass == 0) ? SM5_NAME_CLIP_DISTANCE : SM5_NAME_CULL_DISTANCE;
+         for (unsigned r = 0; r < SM5_MAX_IO_REGS; ++r) {
+            struct sm5_io_decl *d = &c->outputs[r];
+            uint8_t m = d->mask ? d->mask : 0xfu;
+            for (unsigned k = 0; k < 4; ++k) {
+               if (!(m & (1u << k)))
+                  continue;
+               enum sm5_sysval_name sv =
+                  d->comp_sysval[k] ? d->comp_sysval[k] : d->sysval;
+               if (sv == want && total < 8u) {
+                  c->out_clip_map[total].reg = (uint8_t)r;
+                  c->out_clip_map[total].comp = (uint8_t)k;
+                  total++;
+                  if (pass == 0)
+                     c->num_out_clip++;
+                  else
+                     c->num_out_cull++;
+               }
+            }
+         }
+      }
+      if (total > 0) {
+         unsigned n0 = MIN2(total, 4u);
+         c->clip_dist_out_var[0] = nir_variable_create(
+            c->nir, nir_var_shader_out, glsl_vector_type(GLSL_TYPE_FLOAT, n0),
+            "clip_dist0");
+         c->clip_dist_out_var[0]->data.location = VARYING_SLOT_CLIP_DIST0;
+         c->clip_dist_out_var[0]->data.driver_location = c->out_clip_map[0].reg;
+         if (total > 4u) {
+            unsigned n1 = total - 4u;
+            c->clip_dist_out_var[1] = nir_variable_create(
+               c->nir, nir_var_shader_out, glsl_vector_type(GLSL_TYPE_FLOAT, n1),
+               "clip_dist1");
+            c->clip_dist_out_var[1]->data.location = VARYING_SLOT_CLIP_DIST1;
+            c->clip_dist_out_var[1]->data.driver_location =
+               c->out_clip_map[4].reg;
+         }
+         c->nir->info.clip_distance_array_size = (uint8_t)c->num_out_clip;
+         c->nir->info.cull_distance_array_size = (uint8_t)c->num_out_cull;
+      }
+   }
+
+   /* Fragment shader inputs reading CLIP_DISTANCE / CULL_DISTANCE */
+   if (c->stage == MESA_SHADER_FRAGMENT) {
+      unsigned total = 0;
+      for (unsigned pass = 0; pass < 2; ++pass) {
+         enum sm5_sysval_name want =
+            (pass == 0) ? SM5_NAME_CLIP_DISTANCE : SM5_NAME_CULL_DISTANCE;
+         for (unsigned r = 0; r < SM5_MAX_IO_REGS; ++r) {
+            struct sm5_io_decl *d = &c->inputs[r];
+            uint8_t m = d->mask ? d->mask : 0xfu;
+            for (unsigned k = 0; k < 4; ++k) {
+               if (!(m & (1u << k)))
+                  continue;
+               enum sm5_sysval_name sv =
+                  d->comp_sysval[k] ? d->comp_sysval[k] : d->sysval;
+               if (sv == want && total < 8u) {
+                  c->in_clip_map[total].reg = (uint8_t)r;
+                  c->in_clip_map[total].comp = (uint8_t)k;
+                  total++;
+                  if (pass == 0)
+                     c->num_in_clip++;
+                  else
+                     c->num_in_cull++;
+               }
+            }
+         }
+      }
+      if (total > 0) {
+         unsigned n0 = MIN2(total, 4u);
+         c->clip_dist_in_var[0] = nir_variable_create(
+            c->nir, nir_var_shader_in, glsl_vector_type(GLSL_TYPE_FLOAT, n0),
+            "in_clip_dist0");
+         c->clip_dist_in_var[0]->data.location = VARYING_SLOT_CLIP_DIST0;
+         c->clip_dist_in_var[0]->data.interpolation = INTERP_MODE_SMOOTH;
+         if (total > 4u) {
+            unsigned n1 = total - 4u;
+            c->clip_dist_in_var[1] = nir_variable_create(
+               c->nir, nir_var_shader_in, glsl_vector_type(GLSL_TYPE_FLOAT, n1),
+               "in_clip_dist1");
+            c->clip_dist_in_var[1]->data.location = VARYING_SLOT_CLIP_DIST1;
+            c->clip_dist_in_var[1]->data.interpolation = INTERP_MODE_SMOOTH;
+         }
+         c->nir->info.clip_distance_array_size = (uint8_t)c->num_in_clip;
+         c->nir->info.cull_distance_array_size = (uint8_t)c->num_in_cull;
+      }
    }
 }
 
@@ -545,8 +733,10 @@ sm5_get_input_var(struct sm5_ctx *c, uint32_t reg)
           d->interp == SM5_INTERP_LINEAR_NOPERSPECTIVE_CENTROID)
          var->data.centroid = true;
       if (d->interp == SM5_INTERP_LINEAR_SAMPLE ||
-          d->interp == SM5_INTERP_LINEAR_NOPERSPECTIVE_SAMPLE)
+          d->interp == SM5_INTERP_LINEAR_NOPERSPECTIVE_SAMPLE) {
          var->data.sample = true;
+         c->nir->info.fs.uses_sample_shading = true;
+      }
    }
    d->var = var;
    return var;
@@ -604,6 +794,14 @@ sm5_get_output_shadow(struct sm5_ctx *c, uint32_t reg)
       d->shadow =
          nir_local_variable_create(c->b.impl, glsl_uvec4_type(), sname);
    }
+   /* Clip/cull registers in VS/DS/GS are packed into CLIP_DIST0/1 on flush. */
+   if ((c->stage == MESA_SHADER_VERTEX ||
+        c->stage == MESA_SHADER_TESS_EVAL ||
+        c->stage == MESA_SHADER_GEOMETRY) &&
+       sm5_io_has_clip_cull(d)) {
+      sm5_ensure_clip_maps(c);
+      return d->shadow;
+   }
    if (!d->var) {
       uint8_t mask = d->mask ? d->mask : 0xfu;
       unsigned comps = util_last_bit(mask);
@@ -630,6 +828,8 @@ sm5_get_output_shadow(struct sm5_ctx *c, uint32_t reg)
          nir_variable_create(c->nir, nir_var_shader_out, type, vname);
       var->data.location = loc;
       var->data.driver_location = reg;
+      if (c->stage == MESA_SHADER_GEOMETRY)
+         var->data.stream = d->stream;
       d->var = var;
    }
    return d->shadow;
@@ -696,10 +896,36 @@ sm5_flush_normal_outputs(struct sm5_ctx *c)
                        BITFIELD_MASK(c->outputs[r].num_comps));
       }
    }
+   unsigned total_cc = c->num_out_clip + c->num_out_cull;
+   if (total_cc > 0) {
+      nir_def *packed[8];
+      for (unsigned i = 0; i < total_cc; ++i) {
+         uint8_t r = c->out_clip_map[i].reg;
+         uint8_t k = c->out_clip_map[i].comp;
+         if (c->outputs[r].shadow) {
+            nir_def *sv = nir_load_var(b, c->outputs[r].shadow);
+            packed[i] = nir_channel(b, sv, k);
+         } else {
+            packed[i] = nir_imm_float(b, 0.0f);
+         }
+      }
+      if (c->clip_dist_out_var[0]) {
+         unsigned n0 = MIN2(total_cc, 4u);
+         nir_store_var(b, c->clip_dist_out_var[0], nir_vec(b, packed, n0),
+                       BITFIELD_MASK(n0));
+      }
+      if (total_cc > 4u && c->clip_dist_out_var[1]) {
+         unsigned n1 = total_cc - 4u;
+         nir_store_var(b, c->clip_dist_out_var[1], nir_vec(b, &packed[4], n1),
+                       BITFIELD_MASK(n1));
+      }
+   }
    if (c->odepth_shadow && c->odepth_var)
       nir_store_var(b, c->odepth_var, nir_load_var(b, c->odepth_shadow), 1);
    if (c->omask_shadow && c->omask_var)
       nir_store_var(b, c->omask_var, nir_load_var(b, c->omask_shadow), 1);
+   if (c->ostencil_shadow && c->ostencil_var)
+      nir_store_var(b, c->ostencil_var, nir_load_var(b, c->ostencil_shadow), 1);
 }
 
 static void
@@ -940,7 +1166,9 @@ sm5_load_src(struct sm5_ctx *c, const struct sm5_operand *op, bool is_int)
       break;
    }
    case SM5_OPERAND_INPUT: {
-      if (op->index_dim == 2 && c->stage == MESA_SHADER_GEOMETRY) {
+      if (op->index_dim == 2 && (c->stage == MESA_SHADER_GEOMETRY ||
+                                 c->stage == MESA_SHADER_TESS_CTRL ||
+                                 c->stage == MESA_SHADER_TESS_EVAL)) {
          nir_def *vtx = sm5_eval_index(c, &op->idx[0]);
          if (!op->idx[1].has_rel) {
             nir_variable *var = sm5_get_input_var(c, op->idx[1].imm);
@@ -966,6 +1194,26 @@ sm5_load_src(struct sm5_ctx *c, const struct sm5_operand *op, bool is_int)
          }
          break;
       }
+      /* 1D dynamic input indexing (e.g. VS v[r0.x]) */
+      if (op->idx[0].has_rel) {
+         nir_def *ridx = sm5_eval_index(c, &op->idx[0]);
+         raw = nir_imm_ivec4(b, 0, 0, 0, 0);
+         for (unsigned r = 0; r < SM5_MAX_IO_REGS; ++r) {
+            if (!c->inputs[r].declared && !c->inputs[r].mask)
+               continue;
+            enum sm5_sysval_name rsv = c->inputs[r].sysval;
+            if (rsv == SM5_NAME_VERTEX_ID || rsv == SM5_NAME_INSTANCE_ID ||
+                rsv == SM5_NAME_PRIMITIVE_ID || rsv == SM5_NAME_IS_FRONT_FACE ||
+                rsv == SM5_NAME_SAMPLE_INDEX)
+               continue;
+            nir_variable *var = sm5_get_input_var(c, r);
+            if (!var)
+               continue;
+            nir_def *val = sm5_pad_to_4(b, nir_load_var(b, var));
+            raw = nir_bcsel(b, nir_ieq_imm(b, ridx, (int32_t)r), val, raw);
+         }
+         break;
+      }
       uint32_t reg = op->idx[0].imm;
       if (reg >= SM5_MAX_IO_REGS) {
          sm5_fail(c, "input register out of range");
@@ -973,7 +1221,10 @@ sm5_load_src(struct sm5_ctx *c, const struct sm5_operand *op, bool is_int)
       }
       enum sm5_sysval_name sv = c->inputs[reg].sysval;
       if (sv == SM5_NAME_VERTEX_ID) {
-         raw = nir_load_vertex_id(b);
+         /* D3D SV_VertexID excludes StartVertexLocation (non-indexed) and
+          * BaseVertexLocation (indexed). NIR's load_vertex_id includes them;
+          * load_first_vertex is exactly that bias for both draw kinds. */
+         raw = nir_isub(b, nir_load_vertex_id(b), nir_load_first_vertex(b));
       } else if (sv == SM5_NAME_INSTANCE_ID) {
          raw = nir_load_instance_id(b);
       } else if (sv == SM5_NAME_PRIMITIVE_ID) {
@@ -982,9 +1233,43 @@ sm5_load_src(struct sm5_ctx *c, const struct sm5_operand *op, bool is_int)
          nir_def *ff = nir_load_front_face(b, 1);
          raw = nir_bcsel(b, ff, nir_imm_int(b, -1), nir_imm_int(b, 0));
       } else if (sv == SM5_NAME_SAMPLE_INDEX) {
+         c->nir->info.fs.uses_sample_shading = true;
          raw = nir_load_sample_id(b);
       } else if (c->stage == MESA_SHADER_FRAGMENT && sv == SM5_NAME_POSITION) {
-         raw = nir_load_frag_coord(b);
+         nir_def *fc = nir_load_frag_coord(b);
+         enum sm5_interp_mode im = c->inputs[reg].interp;
+         nir_def *off;
+         if (im == SM5_INTERP_LINEAR_SAMPLE ||
+             im == SM5_INTERP_LINEAR_NOPERSPECTIVE_SAMPLE) {
+            c->nir->info.fs.uses_sample_shading = true;
+            off = nir_load_sample_pos(b);
+         } else {
+            off = nir_imm_vec2(b, 0.5f, 0.5f);
+         }
+         nir_def *xy = nir_fadd(b, nir_trim_vector(b, fc, 2), off);
+         raw = nir_vec4(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1),
+                        nir_channel(b, fc, 2), nir_channel(b, fc, 3));
+      } else if (c->stage == MESA_SHADER_FRAGMENT &&
+                 sm5_io_has_clip_cull(&c->inputs[reg])) {
+         sm5_ensure_clip_maps(c);
+         unsigned total_cc = c->num_in_clip + c->num_in_cull;
+         nir_def *v0 = c->clip_dist_in_var[0]
+                          ? sm5_pad_to_4(b, nir_load_var(b, c->clip_dist_in_var[0]))
+                          : nir_imm_vec4(b, 0, 0, 0, 0);
+         nir_def *v1 = c->clip_dist_in_var[1]
+                          ? sm5_pad_to_4(b, nir_load_var(b, c->clip_dist_in_var[1]))
+                          : nir_imm_vec4(b, 0, 0, 0, 0);
+         nir_def *ch[4] = {
+            nir_imm_float(b, 0.0f), nir_imm_float(b, 0.0f),
+            nir_imm_float(b, 0.0f), nir_imm_float(b, 0.0f),
+         };
+         for (unsigned i = 0; i < total_cc; ++i) {
+            if (c->in_clip_map[i].reg == reg) {
+               nir_def *src = (i < 4u) ? v0 : v1;
+               ch[c->in_clip_map[i].comp] = nir_channel(b, src, i & 3u);
+            }
+         }
+         raw = nir_vec(b, ch, 4);
       } else {
          nir_variable *var = sm5_get_input_var(c, reg);
          if (!var)
@@ -1224,6 +1509,17 @@ sm5_store_dst(struct sm5_ctx *c, const struct sm5_operand *op, nir_def *val,
          c->omask_var->data.location = FRAG_RESULT_SAMPLE_MASK;
       }
       nir_store_var(b, c->omask_shadow, nir_channel(b, v4, 0), 0x1);
+      break;
+   }
+   case SM5_OPERAND_OUTPUT_STENCIL_REF: {
+      if (!c->ostencil_shadow) {
+         c->ostencil_shadow =
+            nir_local_variable_create(c->b.impl, glsl_uint_type(), "oStencil_tmp");
+         c->ostencil_var =
+            nir_variable_create(c->nir, nir_var_shader_out, glsl_uint_type(), "oStencil");
+         c->ostencil_var->data.location = FRAG_RESULT_STENCIL;
+      }
+      nir_store_var(b, c->ostencil_shadow, nir_channel(b, v4, 0), 0x1);
       break;
    }
    default:
@@ -1490,47 +1786,84 @@ sm5_emit_resinfo(struct sm5_ctx *c, uint32_t tok0,
                  const struct sm5_operand *res_op)
 {
    nir_builder *b = &c->b;
-   uint32_t t_slot = res_op->idx[0].imm;
-   if (t_slot >= AURORA_MAX_SRV_SLOTS) {
-      sm5_fail(c, "resinfo texture slot out of range");
-      return;
-   }
-   struct sm5_res_decl *r = &c->srvs[t_slot];
-   bool is_array = false;
-   enum glsl_sampler_dim dim =
-      sm5_dim_to_glsl(r->declared ? r->dim : SM5_DIM_TEXTURE2D, &is_array);
-   unsigned size_comps = sm5_coord_components(dim, is_array);
-
-   nir_def *lod = nir_channel(b, sm5_load_src(c, lod_op, true), 0);
-
-   nir_tex_instr *txs = nir_tex_instr_create(c->nir, dim == GLSL_SAMPLER_DIM_BUF ? 0 : 1);
-   txs->op = nir_texop_txs;
-   txs->sampler_dim = dim;
-   txs->is_array = is_array;
-   txs->texture_index = t_slot;
-   txs->dest_type = nir_type_int32;
-   if (dim != GLSL_SAMPLER_DIM_BUF)
-      txs->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
-   nir_def_init(&txs->instr, &txs->def, size_comps, 32);
-   nir_builder_instr_insert(b, &txs->instr);
-
-   nir_tex_instr *lvl = nir_tex_instr_create(c->nir, 0);
-   lvl->op = nir_texop_query_levels;
-   lvl->sampler_dim = dim;
-   lvl->is_array = is_array;
-   lvl->texture_index = t_slot;
-   lvl->dest_type = nir_type_int32;
-   nir_def_init(&lvl->instr, &lvl->def, 1, 32);
-   nir_builder_instr_insert(b, &lvl->instr);
-
-   BITSET_SET(c->nir->info.textures_used, t_slot);
-
    nir_def *zero = nir_imm_int(b, 0);
+   bool is_uav = (res_op->type == SM5_OPERAND_UNORDERED_ACCESS_VIEW);
+   bool is_array = false;
+   enum glsl_sampler_dim dim = GLSL_SAMPLER_DIM_2D;
+   unsigned size_comps = 2;
+   nir_def *sz_def = NULL;
+   nir_def *lvl_def = nir_imm_int(b, 1);
+
+   if (is_uav) {
+      uint32_t u = res_op->idx[0].imm;
+      if (u >= AURORA_MAX_UAV_SLOTS) {
+         sm5_fail(c, "resinfo UAV slot out of range");
+         return;
+      }
+      struct sm5_res_decl *d = &c->uavs[u];
+      dim = sm5_dim_to_glsl(d->declared ? d->dim : SM5_DIM_TEXTURE2D, &is_array);
+      size_comps = (dim == GLSL_SAMPLER_DIM_CUBE) ? (is_array ? 3u : 2u)
+                                                  : sm5_coord_components(dim, is_array);
+      if (u + 1u > c->nir->info.num_images)
+         c->nir->info.num_images = u + 1u;
+      BITSET_SET(c->nir->info.images_used, u);
+      sz_def = nir_image_size(b, size_comps, 32, nir_imm_int(b, (int32_t)u),
+                              nir_imm_int(b, 0),
+                              .image_dim = dim, .image_array = is_array);
+      /* UAVs have only mip 0; any non-zero mip returns (0,0,0,1). */
+      nir_def *lod = nir_channel(b, sm5_load_src(c, lod_op, true), 0);
+      nir_def *oob = nir_ine_imm(b, lod, 0);
+      nir_def *zero_v = nir_replicate(b, zero, size_comps);
+      sz_def = nir_bcsel(b, oob, zero_v, sz_def);
+   } else {
+      uint32_t t_slot = res_op->idx[0].imm;
+      if (t_slot >= AURORA_MAX_SRV_SLOTS) {
+         sm5_fail(c, "resinfo texture slot out of range");
+         return;
+      }
+      struct sm5_res_decl *r = &c->srvs[t_slot];
+      dim = sm5_dim_to_glsl(r->declared ? r->dim : SM5_DIM_TEXTURE2D, &is_array);
+      size_comps = (dim == GLSL_SAMPLER_DIM_CUBE) ? (is_array ? 3u : 2u)
+                                                  : sm5_coord_components(dim, is_array);
+
+      bool has_lod = (dim != GLSL_SAMPLER_DIM_BUF && dim != GLSL_SAMPLER_DIM_MS);
+      nir_def *lod = has_lod ? nir_channel(b, sm5_load_src(c, lod_op, true), 0) : NULL;
+
+      nir_tex_instr *txs = nir_tex_instr_create(c->nir, has_lod ? 1 : 0);
+      txs->op = nir_texop_txs;
+      txs->sampler_dim = dim;
+      txs->is_array = is_array;
+      txs->texture_index = t_slot;
+      txs->dest_type = nir_type_int32;
+      if (has_lod)
+         txs->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+      nir_def_init(&txs->instr, &txs->def, size_comps, 32);
+      nir_builder_instr_insert(b, &txs->instr);
+      sz_def = &txs->def;
+
+      if (has_lod) {
+         nir_tex_instr *lvl = nir_tex_instr_create(c->nir, 0);
+         lvl->op = nir_texop_query_levels;
+         lvl->sampler_dim = dim;
+         lvl->is_array = is_array;
+         lvl->texture_index = t_slot;
+         lvl->dest_type = nir_type_int32;
+         nir_def_init(&lvl->instr, &lvl->def, 1, 32);
+         nir_builder_instr_insert(b, &lvl->instr);
+         lvl_def = &lvl->def;
+         /* D3D11: out-of-range mip returns 0 for dimensions, actual mip count in .w. */
+         nir_def *oob = nir_uge(b, lod, lvl_def);
+         sz_def = nir_bcsel(b, oob, nir_replicate(b, zero, size_comps), sz_def);
+      }
+
+      BITSET_SET(c->nir->info.textures_used, t_slot);
+   }
+
    nir_def *ch[4] = {
-      nir_channel(b, &txs->def, 0),
-      size_comps > 1 ? nir_channel(b, &txs->def, 1) : zero,
-      size_comps > 2 ? nir_channel(b, &txs->def, 2) : zero,
-      dim == GLSL_SAMPLER_DIM_BUF ? nir_imm_int(b, 1) : &lvl->def,
+      nir_channel(b, sz_def, 0),
+      size_comps > 1 ? nir_channel(b, sz_def, 1) : zero,
+      size_comps > 2 ? nir_channel(b, sz_def, 2) : zero,
+      lvl_def,
    };
    nir_def *out = nir_vec(b, ch, 4);
 
@@ -1538,13 +1871,46 @@ sm5_emit_resinfo(struct sm5_ctx *c, uint32_t tok0,
    if (rt == SM5_RESINFO_FLOAT) {
       out = nir_u2f32(b, out);
    } else if (rt == SM5_RESINFO_RCPFLOAT) {
-      nir_def *f = nir_u2f32(b, out);
-      nir_def *rcp = nir_frcp(b, f);
-      out = nir_vec4(b, nir_channel(b, rcp, 0), nir_channel(b, rcp, 1),
-                     nir_channel(b, rcp, 2), nir_channel(b, f, 3));
+      nir_def *zero_f = nir_imm_float(b, 0.0f);
+      nir_def *rcp_ch[4];
+      for (unsigned k = 0; k < 3; ++k) {
+         if (k < size_comps) {
+            nir_def *fk = nir_u2f32(b, ch[k]);
+            rcp_ch[k] = nir_bcsel(b, nir_ieq_imm(b, ch[k], 0), zero_f,
+                                  nir_frcp(b, fk));
+         } else {
+            rcp_ch[k] = zero_f;
+         }
+      }
+      rcp_ch[3] = nir_u2f32(b, ch[3]);
+      out = nir_vec(b, rcp_ch, 4);
    }
 
    sm5_store_dst(c, dst, sm5_apply_res_swizzle(b, out, res_op), false);
+}
+
+static bool
+sm5_alloc_ssbo_slot(struct sm5_ctx *c, enum aurora_sm5_ssbo_kind kind,
+                    uint32_t d3d_slot, uint32_t *ssbo_out)
+{
+   for (uint32_t i = 0; i < c->info.ssbo_count; ++i) {
+      if (c->info.ssbo_map[i].kind == (uint8_t)kind &&
+          c->info.ssbo_map[i].slot == (uint8_t)d3d_slot) {
+         *ssbo_out = i;
+         return true;
+      }
+   }
+   if (c->info.ssbo_count >= AURORA_MAX_SSBOS) {
+      sm5_fail(c, "shader uses more than 32 SSBO bindings");
+      return false;
+   }
+   uint32_t idx = c->info.ssbo_count++;
+   c->info.ssbo_map[idx].kind = (uint8_t)kind;
+   c->info.ssbo_map[idx].slot = (uint8_t)d3d_slot;
+   if (idx + 1u > c->nir->info.num_ssbos)
+      c->nir->info.num_ssbos = idx + 1u;
+   *ssbo_out = idx;
+   return true;
 }
 
 static bool
@@ -1557,24 +1923,24 @@ sm5_ssbo_index(struct sm5_ctx *c, const struct sm5_operand *op, uint32_t *ssbo_o
          sm5_fail(c, "UAV slot out of range");
          return false;
       }
-      *ssbo_out = u;
+      if (!c->uavs[u].is_raw && !c->uavs[u].is_structured)
+         return false;
+      if (!sm5_alloc_ssbo_slot(c, AURORA_SSBO_KIND_UAV, u, ssbo_out))
+         return false;
       if (stride_out)
          *stride_out = c->uavs[u].stride;
-      if (u + 1 > c->nir->info.num_ssbos)
-         c->nir->info.num_ssbos = u + 1;
       return true;
    }
    if (op->type == SM5_OPERAND_RESOURCE) {
       uint32_t t = op->idx[0].imm;
-      if (t >= 24u) {
-         sm5_fail(c, "raw/structured SRV slot >= 24 out of SSBO range");
+      if (t >= AURORA_MAX_SRV_SLOTS)
          return false;
-      }
-      *ssbo_out = AURORA_SSBO_SRV_BASE + t;
+      if (!c->srvs[t].is_raw && !c->srvs[t].is_structured)
+         return false;
+      if (!sm5_alloc_ssbo_slot(c, AURORA_SSBO_KIND_SRV, t, ssbo_out))
+         return false;
       if (stride_out)
          *stride_out = c->srvs[t].stride;
-      if (*ssbo_out + 1 > c->nir->info.num_ssbos)
-         c->nir->info.num_ssbos = *ssbo_out + 1;
       return true;
    }
    return false;
@@ -1589,8 +1955,21 @@ sm5_emit_raw_struct_load(struct sm5_ctx *c, bool is_structured,
 {
    nir_builder *b = &c->b;
    nir_def *byte_off = NULL;
-   uint32_t comps = util_last_bit(dst->write_mask ? dst->write_mask : 0xfu);
+   uint8_t dmask = dst->write_mask ? dst->write_mask : 0xfu;
+   uint32_t comps = 0;
+   if (src_op->num_comps == SM5_COMP_4 &&
+       (src_op->sel_mode == SM5_SEL_SWIZZLE ||
+        src_op->sel_mode == SM5_SEL_SELECT1)) {
+      for (unsigned k = 0; k < 4; ++k) {
+         if (dmask & (1u << k))
+            comps = MAX2(comps, (uint32_t)src_op->swizzle[k] + 1u);
+      }
+   } else {
+      comps = util_last_bit(dmask);
+   }
    if (comps == 0)
+      comps = 1;
+   if (comps > 4)
       comps = 4;
 
    if (src_op->type == SM5_OPERAND_THREAD_GROUP_SHARED_MEMORY) {
@@ -1792,9 +2171,9 @@ sm5_emit_atomic(struct sm5_ctx *c, enum sm5_opcode opcode, bool has_ret)
          return;
       }
       if (c->uavs[u].is_raw || c->uavs[u].is_structured) {
-         uint32_t ssbo = u;
-         if (u + 1 > c->nir->info.num_ssbos)
-            c->nir->info.num_ssbos = u + 1;
+         uint32_t ssbo = 0;
+         if (!sm5_alloc_ssbo_slot(c, AURORA_SSBO_KIND_UAV, u, &ssbo))
+            return;
          nir_def *off = c->uavs[u].is_structured
                            ? nir_iadd(b,
                                       nir_imul_imm(b, nir_channel(b, a4, 0),
@@ -1864,23 +2243,703 @@ sm5_gs_out_topo_to_mesa(enum sm5_primitive_topology t)
    }
 }
 
-/* Pre-scan declarations and detect whether any non-final RET/RETC exists. */
+/* D3D11 standard multisample pattern (1/16 pixel units, centered at 0). */
+static nir_def *
+sm5_msaa_sample_count(struct sm5_ctx *c, const struct sm5_operand *res_op)
+{
+   nir_builder *b = &c->b;
+   if (res_op->type == SM5_OPERAND_RASTERIZER) {
+      /* nir_load_samples_log2_agx gives log2(RT sample count) without forcing
+       * per-sample shading! */
+      nir_def *log2_s = nir_u2u32(b, nir_load_samples_log2_agx(b));
+      return nir_ishl(b, nir_imm_int(b, 1), log2_s);
+   }
+   uint32_t t_slot = res_op->idx[0].imm;
+   if (t_slot >= AURORA_MAX_SRV_SLOTS)
+      return nir_imm_int(b, 1);
+   struct sm5_res_decl *r = &c->srvs[t_slot];
+   bool is_array = false;
+   enum glsl_sampler_dim dim =
+      sm5_dim_to_glsl(r->declared ? r->dim : SM5_DIM_TEXTURE2D, &is_array);
+   if (dim != GLSL_SAMPLER_DIM_MS)
+      return nir_imm_int(b, 1);
+
+   nir_tex_instr *tex = nir_tex_instr_create(c->nir, 0);
+   tex->op = nir_texop_texture_samples;
+   tex->sampler_dim = dim;
+   tex->is_array = is_array;
+   tex->texture_index = t_slot;
+   tex->dest_type = nir_type_int32;
+   nir_def_init(&tex->instr, &tex->def, 1, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   BITSET_SET(c->nir->info.textures_used, t_slot);
+   return &tex->def;
+}
+
+static void
+sm5_emit_sample_info(struct sm5_ctx *c, uint32_t tok0,
+                     const struct sm5_operand *dst,
+                     const struct sm5_operand *src_op)
+{
+   nir_builder *b = &c->b;
+   nir_def *cnt = sm5_msaa_sample_count(c, src_op);
+   if (!sm5_decode_sampleinfo_uint(tok0))
+      cnt = nir_u2f32(b, cnt);
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *v4 = nir_vec4(b, cnt, zero, zero, zero);
+   sm5_store_dst(c, dst, sm5_apply_res_swizzle(b, v4, src_op), false);
+}
+
+static void
+sm5_emit_sample_pos(struct sm5_ctx *c,
+                    const struct sm5_operand *dst,
+                    const struct sm5_operand *src_op,
+                    const struct sm5_operand *idx_op)
+{
+   static const int8_t pat2[2][2] = { { 4, 4 }, { -4, -4 } };
+   static const int8_t pat4[4][2] = {
+      { -2, -6 }, { 6, -2 }, { -6, 2 }, { 2, 6 },
+   };
+   static const int8_t pat8[8][2] = {
+      { 1, -3 }, { -1, 3 }, { 5, 1 }, { -3, -5 },
+      { -5, 5 }, { -7, -1 }, { 3, 7 }, { 7, -7 },
+   };
+   static const int8_t pat16[16][2] = {
+      { 1, 1 }, { -1, -3 }, { -3, 2 }, { 4, -1 },
+      { -5, -2 }, { 2, 5 }, { 5, 3 }, { 3, -5 },
+      { -2, 6 }, { 0, -7 }, { -4, -6 }, { -6, 4 },
+      { -8, 0 }, { 7, -4 }, { 6, 7 }, { -7, -8 },
+   };
+
+   nir_builder *b = &c->b;
+   nir_def *cnt = sm5_msaa_sample_count(c, src_op);
+   nir_def *idx = nir_channel(b, sm5_load_src(c, idx_op, true), 0);
+   nir_def *zero_f = nir_imm_float(b, 0.0f);
+
+   nir_def *p2x = zero_f, *p2y = zero_f;
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_def *eq = nir_ieq_imm(b, idx, (int32_t)i);
+      p2x = nir_bcsel(b, eq, nir_imm_float(b, pat2[i][0] / 16.0f), p2x);
+      p2y = nir_bcsel(b, eq, nir_imm_float(b, pat2[i][1] / 16.0f), p2y);
+   }
+   nir_def *p4x = zero_f, *p4y = zero_f;
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *eq = nir_ieq_imm(b, idx, (int32_t)i);
+      p4x = nir_bcsel(b, eq, nir_imm_float(b, pat4[i][0] / 16.0f), p4x);
+      p4y = nir_bcsel(b, eq, nir_imm_float(b, pat4[i][1] / 16.0f), p4y);
+   }
+   nir_def *p8x = zero_f, *p8y = zero_f;
+   for (unsigned i = 0; i < 8; ++i) {
+      nir_def *eq = nir_ieq_imm(b, idx, (int32_t)i);
+      p8x = nir_bcsel(b, eq, nir_imm_float(b, pat8[i][0] / 16.0f), p8x);
+      p8y = nir_bcsel(b, eq, nir_imm_float(b, pat8[i][1] / 16.0f), p8y);
+   }
+   nir_def *p16x = zero_f, *p16y = zero_f;
+   for (unsigned i = 0; i < 16; ++i) {
+      nir_def *eq = nir_ieq_imm(b, idx, (int32_t)i);
+      p16x = nir_bcsel(b, eq, nir_imm_float(b, pat16[i][0] / 16.0f), p16x);
+      p16y = nir_bcsel(b, eq, nir_imm_float(b, pat16[i][1] / 16.0f), p16y);
+   }
+
+   nir_def *px = zero_f, *py = zero_f;
+   nir_def *is2 = nir_ieq_imm(b, cnt, 2);
+   nir_def *is4 = nir_ieq_imm(b, cnt, 4);
+   nir_def *is8 = nir_ieq_imm(b, cnt, 8);
+   nir_def *is16 = nir_ieq_imm(b, cnt, 16);
+   px = nir_bcsel(b, is2, p2x, px);   py = nir_bcsel(b, is2, p2y, py);
+   px = nir_bcsel(b, is4, p4x, px);   py = nir_bcsel(b, is4, p4y, py);
+   px = nir_bcsel(b, is8, p8x, px);   py = nir_bcsel(b, is8, p8y, py);
+   px = nir_bcsel(b, is16, p16x, px); py = nir_bcsel(b, is16, p16y, py);
+
+   nir_def *v4 = nir_vec4(b, px, py, zero_f, zero_f);
+   sm5_store_dst(c, dst, sm5_apply_res_swizzle(b, v4, src_op), false);
+}
+
+static void
+sm5_emit_eval_interp(struct sm5_ctx *c, enum sm5_opcode op,
+                     const struct sm5_operand *dst,
+                     const struct sm5_operand *in_op,
+                     const struct sm5_operand *extra_op)
+{
+   nir_builder *b = &c->b;
+   uint32_t reg = in_op->idx[0].imm;
+   if (in_op->type != SM5_OPERAND_INPUT || reg >= SM5_MAX_IO_REGS) {
+      sm5_store_dst(c, dst, sm5_load_src(c, in_op, false), false);
+      return;
+   }
+   nir_variable *var = sm5_get_input_var(c, reg);
+   if (!var) {
+      sm5_store_dst(c, dst, nir_imm_ivec4(b, 0, 0, 0, 0), false);
+      return;
+   }
+   unsigned comps = c->inputs[reg].num_comps ? c->inputs[reg].num_comps : 4u;
+   nir_deref_instr *deref = nir_build_deref_var(b, var);
+   nir_def *raw = NULL;
+   if (op == SM5_OP_EVAL_CENTROID) {
+      raw = nir_interp_deref_at_centroid(b, comps, 32, &deref->def);
+   } else if (op == SM5_OP_EVAL_SAMPLE_INDEX) {
+      nir_def *sidx = nir_channel(b, sm5_load_src(c, extra_op, true), 0);
+      raw = nir_interp_deref_at_sample(b, comps, 32, &deref->def, sidx);
+   } else {
+      /* eval_snapped: 4-bit signed fixed-point offset in 1/16 pixel units. */
+      nir_def *o2 = nir_trim_vector(b, sm5_load_src(c, extra_op, true), 2);
+      nir_def *sext = nir_ishr_imm(b, nir_ishl_imm(b, o2, 28), 28);
+      nir_def *foff = nir_fmul_imm(b, nir_i2f32(b, sext), 1.0f / 16.0f);
+      raw = nir_interp_deref_at_offset(b, comps, 32, &deref->def, foff);
+   }
+   sm5_store_dst(c, dst, sm5_apply_swizzle_and_mod(b, raw, in_op, false), false);
+}
+
+static void
+sm5_emit_msad(struct sm5_ctx *c,
+              const struct sm5_operand *dst,
+              const struct sm5_operand *ref_op,
+              const struct sm5_operand *src_op,
+              const struct sm5_operand *acc_op)
+{
+   nir_builder *b = &c->b;
+   nir_def *ref = sm5_load_src(c, ref_op, true);
+   nir_def *src = sm5_load_src(c, src_op, true);
+   nir_def *acc = sm5_load_src(c, acc_op, true);
+   nir_def *zero = nir_imm_int(b, 0);
+   for (unsigned k = 0; k < 4; ++k) {
+      nir_def *rb = nir_iand_imm(b, nir_ushr_imm(b, ref, (int)(k * 8u)), 0xff);
+      nir_def *sb = nir_iand_imm(b, nir_ushr_imm(b, src, (int)(k * 8u)), 0xff);
+      nir_def *diff = nir_iabs(b, nir_isub(b, sb, rb));
+      nir_def *term = nir_bcsel(b, nir_ieq_imm(b, rb, 0), zero, diff);
+      acc = nir_iadd(b, acc, term);
+   }
+   sm5_store_dst(c, dst, acc, false);
+}
+
+/* =========================================================================
+ * Self-contained IEEE-754 Software FP64 ALU (pure u32/u64 integer NIR)
+ * ========================================================================= */
+
+static nir_def *
+sm5_clz64(nir_builder *b, nir_def *x)
+{
+   nir_def *lo = nir_unpack_64_2x32_split_x(b, x);
+   nir_def *hi = nir_unpack_64_2x32_split_y(b, x);
+   nir_def *hi_clz = nir_isub(b, nir_imm_int(b, 31), nir_ufind_msb(b, hi));
+   nir_def *lo_clz = nir_isub(b, nir_imm_int(b, 63), nir_ufind_msb(b, lo));
+   return nir_bcsel(b, nir_ine_imm(b, hi, 0), hi_clz,
+                    nir_bcsel(b, nir_ine_imm(b, lo, 0), lo_clz,
+                              nir_imm_int(b, 64)));
+}
+
+static void
+sm5_umul64_128(nir_builder *b, nir_def *av, nir_def *bv,
+               nir_def **hi_out, nir_def **lo_out)
+{
+   nir_def *a0 = nir_unpack_64_2x32_split_x(b, av);
+   nir_def *a1 = nir_unpack_64_2x32_split_y(b, av);
+   nir_def *b0 = nir_unpack_64_2x32_split_x(b, bv);
+   nir_def *b1 = nir_unpack_64_2x32_split_y(b, bv);
+   nir_def *p00 = nir_umul_2x32_64(b, a0, b0);
+   nir_def *p01 = nir_umul_2x32_64(b, a0, b1);
+   nir_def *p10 = nir_umul_2x32_64(b, a1, b0);
+   nir_def *p11 = nir_umul_2x32_64(b, a1, b1);
+   nir_def *mask32 = nir_imm_int64(b, 0xffffffffULL);
+   nir_def *mid = nir_iadd(b, nir_ushr_imm(b, p00, 32),
+                           nir_iadd(b, nir_iand(b, p01, mask32),
+                                       nir_iand(b, p10, mask32)));
+   *hi_out = nir_iadd(b, p11,
+                      nir_iadd(b, nir_ushr_imm(b, p01, 32),
+                               nir_iadd(b, nir_ushr_imm(b, p10, 32),
+                                           nir_ushr_imm(b, mid, 32))));
+   *lo_out = nir_ior(b, nir_iand(b, p00, mask32), nir_ishl_imm(b, mid, 32));
+}
+
+static nir_def *
+sm5_fp64_isnan(nir_builder *b, nir_def *u)
+{
+   nir_def *mag = nir_iand(b, u, nir_imm_int64(b, 0x7fffffffffffffffULL));
+   return nir_ult(b, nir_imm_int64(b, 0x7ff0000000000000ULL), mag);
+}
+
+static nir_def *
+sm5_fp64_to_ordered(nir_builder *b, nir_def *u)
+{
+   nir_def *sign = nir_ine_imm(b, nir_ushr_imm(b, u, 63), 0);
+   nir_def *mag = nir_iand(b, u, nir_imm_int64(b, 0x7fffffffffffffffULL));
+   return nir_bcsel(b, sign, nir_ineg(b, mag), mag);
+}
+
+static nir_def *
+sm5_fp64_apply_mod(nir_builder *b, nir_def *u, enum sm5_operand_mod mod)
+{
+   nir_def *sign_bit = nir_imm_int64(b, 0x8000000000000000ULL);
+   nir_def *abs_mask = nir_imm_int64(b, 0x7fffffffffffffffULL);
+   switch (mod) {
+   case SM5_MOD_NEG:    return nir_ixor(b, u, sign_bit);
+   case SM5_MOD_ABS:    return nir_iand(b, u, abs_mask);
+   case SM5_MOD_ABSNEG: return nir_ior(b, u, sign_bit);
+   default:             return u;
+   }
+}
+
+static void
+sm5_load_src_f64(struct sm5_ctx *c, const struct sm5_operand *op,
+                 nir_def *out[2])
+{
+   nir_builder *b = &c->b;
+   if (op->type == SM5_OPERAND_IMMEDIATE64) {
+      out[0] = sm5_fp64_apply_mod(b, nir_imm_int64(b, (int64_t)op->imm64[0]), op->mod);
+      out[1] = sm5_fp64_apply_mod(b, nir_imm_int64(b, (int64_t)op->imm64[1]), op->mod);
+      return;
+   }
+   struct sm5_operand raw_op = *op;
+   raw_op.mod = SM5_MOD_NONE;
+   nir_def *v4 = sm5_load_src(c, &raw_op, true);
+   nir_def *d0 = nir_pack_64_2x32_split(b, nir_channel(b, v4, 0),
+                                        nir_channel(b, v4, 1));
+   nir_def *d1 = nir_pack_64_2x32_split(b, nir_channel(b, v4, 2),
+                                        nir_channel(b, v4, 3));
+   out[0] = sm5_fp64_apply_mod(b, d0, op->mod);
+   out[1] = sm5_fp64_apply_mod(b, d1, op->mod);
+}
+
+static void
+sm5_store_dst_f64(struct sm5_ctx *c, const struct sm5_operand *dst,
+                  nir_def *d0, nir_def *d1)
+{
+   nir_builder *b = &c->b;
+   nir_def *v4 = nir_vec4(b,
+                          nir_unpack_64_2x32_split_x(b, d0),
+                          nir_unpack_64_2x32_split_y(b, d0),
+                          nir_unpack_64_2x32_split_x(b, d1),
+                          nir_unpack_64_2x32_split_y(b, d1));
+   sm5_store_dst(c, dst, v4, false);
+}
+
+static void
+sm5_store_dst_f64_to_u32(struct sm5_ctx *c, const struct sm5_operand *dst,
+                         nir_def *r0, nir_def *r1)
+{
+   nir_builder *b = &c->b;
+   uint8_t mask = dst->write_mask ? dst->write_mask : 0x3u;
+   nir_def *ch[4] = { r0, r0, r0, r0 };
+   unsigned slot = 0;
+   for (unsigned k = 0; k < 4; ++k) {
+      if (mask & (1u << k)) {
+         ch[k] = (slot == 0) ? r0 : r1;
+         slot++;
+      }
+   }
+   sm5_store_dst(c, dst, nir_vec(b, ch, 4), false);
+}
+
+static nir_def *
+sm5_fp64_round_pack(nir_builder *b, nir_def *sign_bit, nir_def *exp_i32,
+                    nir_def *sig53, nir_def *round_up)
+{
+   nir_def *s = nir_iadd(b, sig53, nir_b2i64(b, round_up));
+   nir_def *carry = nir_uge(b, s, nir_imm_int64(b, 1ULL << 53));
+   s = nir_bcsel(b, carry, nir_ushr_imm(b, s, 1), s);
+   nir_def *e = nir_iadd(b, exp_i32, nir_b2i32(b, carry));
+
+   nir_def *inf = nir_ior(b, sign_bit, nir_imm_int64(b, 0x7ff0000000000000ULL));
+   nir_def *zero = sign_bit;
+   nir_def *ovf = nir_ige_imm(b, e, 0x7ff);
+   nir_def *udf = nir_ile_imm(b, e, 0);
+   nir_def *frac = nir_iand(b, s, nir_imm_int64(b, (1ULL << 52) - 1ULL));
+   nir_def *packed = nir_ior(b, sign_bit,
+                             nir_ior(b, nir_ishl_imm(b, nir_u2u64(b, e), 52), frac));
+   return nir_bcsel(b, ovf, inf, nir_bcsel(b, udf, zero, packed));
+}
+
+static nir_def *
+sm5_fp64_add(nir_builder *b, nir_def *av, nir_def *bv)
+{
+   nir_def *qnan = nir_imm_int64(b, 0x7ff8000000000000ULL);
+   nir_def *abs_mask = nir_imm_int64(b, 0x7fffffffffffffffULL);
+   nir_def *inf_bits = nir_imm_int64(b, 0x7ff0000000000000ULL);
+   nir_def *sign_mask = nir_imm_int64(b, 0x8000000000000000ULL);
+
+   nir_def *am = nir_iand(b, av, abs_mask);
+   nir_def *bm = nir_iand(b, bv, abs_mask);
+   nir_def *swap = nir_ult(b, am, bm);
+   nir_def *hi = nir_bcsel(b, swap, bv, av);
+   nir_def *lo = nir_bcsel(b, swap, av, bv);
+   nir_def *hi_m = nir_bcsel(b, swap, bm, am);
+   nir_def *lo_m = nir_bcsel(b, swap, am, bm);
+
+   nir_def *hi_sign = nir_iand(b, hi, sign_mask);
+   nir_def *lo_sign = nir_iand(b, lo, sign_mask);
+   nir_def *diff_sign = nir_ine(b, hi_sign, lo_sign);
+
+   nir_def *ea = nir_u2u32(b, nir_ushr_imm(b, hi_m, 52));
+   nir_def *eb = nir_u2u32(b, nir_ushr_imm(b, lo_m, 52));
+   nir_def *frac_mask = nir_imm_int64(b, (1ULL << 52) - 1ULL);
+   nir_def *imp = nir_imm_int64(b, 1ULL << 52);
+   nir_def *ma = nir_bcsel(b, nir_ieq_imm(b, ea, 0), nir_imm_int64(b, 0),
+                           nir_ior(b, nir_iand(b, hi_m, frac_mask), imp));
+   nir_def *mb = nir_bcsel(b, nir_ieq_imm(b, eb, 0), nir_imm_int64(b, 0),
+                           nir_ior(b, nir_iand(b, lo_m, frac_mask), imp));
+
+   /* Shift both significands left by 3 (G, R, S bits -> 56-bit) */
+   nir_def *sa = nir_ishl_imm(b, ma, 3);
+   nir_def *sb0 = nir_ishl_imm(b, mb, 3);
+   nir_def *de = nir_isub(b, ea, eb);
+   nir_def *big_shift = nir_uge_imm(b, de, 56);
+   nir_def *sh = nir_umin(b, de, nir_imm_int(b, 55));
+   nir_def *sb_shifted = nir_ushr(b, sb0, sh);
+   nir_def *lost_mask = nir_isub(b, nir_ishl(b, nir_imm_int64(b, 1), sh),
+                                 nir_imm_int64(b, 1));
+   nir_def *sticky = nir_bcsel(b, big_shift,
+                               nir_ine_imm(b, mb, 0),
+                               nir_ine_imm(b, nir_iand(b, sb0, lost_mask), 0));
+   nir_def *sb = nir_ior(b, nir_bcsel(b, big_shift, nir_imm_int64(b, 0), sb_shifted),
+                         nir_b2i64(b, sticky));
+
+   nir_def *sum = nir_bcsel(b, diff_sign, nir_isub(b, sa, sb), nir_iadd(b, sa, sb));
+   nir_def *sum_zero = nir_ieq_imm(b, sum, 0);
+
+   /* Normalize so bit 55 is the leading 1 (clz64 == 8). */
+   nir_def *lz = sm5_clz64(b, sum);
+   nir_def *need_rshift = nir_ilt_imm(b, lz, 8);
+   nir_def *rsh = nir_isub(b, nir_imm_int(b, 8), lz);
+   nir_def *lsh = nir_isub(b, lz, nir_imm_int(b, 8));
+
+   nir_def *norm_r_sticky = nir_ine_imm(b, nir_iand_imm(b, sum, 1), 0);
+   nir_def *norm_r = nir_ior(b, nir_ushr(b, sum, rsh), nir_b2i64(b, norm_r_sticky));
+   nir_def *norm_l = nir_ishl(b, sum, lsh);
+   nir_def *norm = nir_bcsel(b, need_rshift, norm_r, norm_l);
+   nir_def *exp_out = nir_bcsel(b, need_rshift,
+                                nir_iadd(b, ea, rsh),
+                                nir_isub(b, ea, lsh));
+
+   nir_def *sig53 = nir_ushr_imm(b, norm, 3);
+   nir_def *grs = nir_u2u32(b, nir_iand_imm(b, norm, 7));
+   nir_def *lsb = nir_ine_imm(b, nir_iand_imm(b, sig53, 1), 0);
+   nir_def *round_up = nir_ior(b, nir_ugt_imm(b, grs, 4),
+                               nir_iand(b, nir_ieq_imm(b, grs, 4), lsb));
+   nir_def *fin = sm5_fp64_round_pack(b, hi_sign, exp_out, sig53, round_up);
+
+   /* Special cases: NaN, Inf, exact zero cancellation */
+   nir_def *any_nan = nir_ior(b, sm5_fp64_isnan(b, av), sm5_fp64_isnan(b, bv));
+   nir_def *hi_inf = nir_ieq(b, hi_m, inf_bits);
+   nir_def *lo_inf = nir_ieq(b, lo_m, inf_bits);
+   nir_def *inf_cancel = nir_iand(b, nir_iand(b, hi_inf, lo_inf), diff_sign);
+   nir_def *zero_res = nir_bcsel(b, diff_sign, nir_imm_int64(b, 0), hi_sign);
+   nir_def *res = nir_bcsel(b, sum_zero, zero_res, fin);
+   res = nir_bcsel(b, hi_inf, nir_bcsel(b, inf_cancel, qnan, hi), res);
+   return nir_bcsel(b, any_nan, qnan, res);
+}
+
+static nir_def *
+sm5_fp64_mul(nir_builder *b, nir_def *av, nir_def *bv)
+{
+   nir_def *qnan = nir_imm_int64(b, 0x7ff8000000000000ULL);
+   nir_def *abs_mask = nir_imm_int64(b, 0x7fffffffffffffffULL);
+   nir_def *inf_bits = nir_imm_int64(b, 0x7ff0000000000000ULL);
+   nir_def *sign_mask = nir_imm_int64(b, 0x8000000000000000ULL);
+
+   nir_def *sign_out = nir_iand(b, nir_ixor(b, av, bv), sign_mask);
+   nir_def *am = nir_iand(b, av, abs_mask);
+   nir_def *bm = nir_iand(b, bv, abs_mask);
+   nir_def *ea = nir_u2u32(b, nir_ushr_imm(b, am, 52));
+   nir_def *eb = nir_u2u32(b, nir_ushr_imm(b, bm, 52));
+
+   nir_def *frac_mask = nir_imm_int64(b, (1ULL << 52) - 1ULL);
+   nir_def *imp = nir_imm_int64(b, 1ULL << 52);
+   nir_def *ma = nir_ior(b, nir_iand(b, am, frac_mask), imp);
+   nir_def *mb = nir_ior(b, nir_iand(b, bm, frac_mask), imp);
+
+   nir_def *p_hi = NULL, *p_lo = NULL;
+   sm5_umul64_128(b, nir_ishl_imm(b, ma, 11), nir_ishl_imm(b, mb, 11),
+                  &p_hi, &p_lo);
+
+   nir_def *bit63 = nir_uge(b, p_hi, sign_mask);
+   nir_def *exp_sum = nir_iadd(b, nir_iadd_imm(b, nir_iadd(b, ea, eb), -1023),
+                               nir_b2i32(b, bit63));
+   nir_def *sig53 = nir_bcsel(b, bit63, nir_ushr_imm(b, p_hi, 11),
+                              nir_ushr_imm(b, p_hi, 10));
+   nir_def *guard = nir_bcsel(b, bit63,
+                              nir_ine_imm(b, nir_iand_imm(b, p_hi, 1u << 10), 0),
+                              nir_ine_imm(b, nir_iand_imm(b, p_hi, 1u << 9), 0));
+   nir_def *rem = nir_bcsel(b, bit63,
+                            nir_ior(b, nir_iand_imm(b, p_hi, 0x3ff), p_lo),
+                            nir_ior(b, nir_iand_imm(b, p_hi, 0x1ff), p_lo));
+   nir_def *sticky = nir_ine_imm(b, rem, 0);
+   nir_def *lsb = nir_ine_imm(b, nir_iand_imm(b, sig53, 1), 0);
+   nir_def *round_up = nir_iand(b, guard, nir_ior(b, sticky, lsb));
+   nir_def *fin = sm5_fp64_round_pack(b, sign_out, exp_sum, sig53, round_up);
+
+   nir_def *a_zero = nir_ieq_imm(b, ea, 0);
+   nir_def *b_zero = nir_ieq_imm(b, eb, 0);
+   nir_def *a_inf = nir_ieq(b, am, inf_bits);
+   nir_def *b_inf = nir_ieq(b, bm, inf_bits);
+   nir_def *any_nan = nir_ior(b, sm5_fp64_isnan(b, av), sm5_fp64_isnan(b, bv));
+   nir_def *inf_zero = nir_ior(b, nir_iand(b, a_inf, b_zero),
+                               nir_iand(b, b_inf, a_zero));
+   nir_def *res = nir_bcsel(b, nir_ior(b, a_zero, b_zero), sign_out, fin);
+   res = nir_bcsel(b, nir_ior(b, a_inf, b_inf), nir_ior(b, sign_out, inf_bits), res);
+   return nir_bcsel(b, nir_ior(b, any_nan, inf_zero), qnan, res);
+}
+
+static nir_def *
+sm5_fp64_ftod(nir_builder *b, nir_def *f32)
+{
+   nir_def *sign = nir_ishl_imm(b, nir_u2u64(b, nir_ushr_imm(b, f32, 31)), 63);
+   nir_def *exp = nir_iand_imm(b, nir_ushr_imm(b, f32, 23), 0xff);
+   nir_def *frac = nir_iand_imm(b, f32, 0x7fffff);
+
+   nir_def *is_zero = nir_iand(b, nir_ieq_imm(b, exp, 0), nir_ieq_imm(b, frac, 0));
+   nir_def *is_sub = nir_iand(b, nir_ieq_imm(b, exp, 0), nir_ine_imm(b, frac, 0));
+   nir_def *is_inf_nan = nir_ieq_imm(b, exp, 0xff);
+
+   /* Normal */
+   nir_def *e64 = nir_iadd_imm(b, exp, 1023 - 127);
+   nir_def *norm = nir_ior(b, sign,
+                           nir_ior(b, nir_ishl_imm(b, nir_u2u64(b, e64), 52),
+                                      nir_ishl_imm(b, nir_u2u64(b, frac), 29)));
+   /* Subnormal */
+   nir_def *msb = nir_ufind_msb(b, frac);
+   nir_def *sub_e = nir_iadd_imm(b, msb, 1023 - 126 - 23);
+   nir_def *sub_f = nir_iand(b, nir_ishl(b, nir_u2u64(b, frac),
+                                         nir_isub(b, nir_imm_int(b, 52), msb)),
+                             nir_imm_int64(b, (1ULL << 52) - 1ULL));
+   nir_def *sub = nir_ior(b, sign,
+                          nir_ior(b, nir_ishl_imm(b, nir_u2u64(b, sub_e), 52), sub_f));
+   /* Inf / NaN */
+   nir_def *inf_nan = nir_ior(b, sign,
+                              nir_ior(b, nir_imm_int64(b, 0x7ff0000000000000ULL),
+                                         nir_bcsel(b, nir_ine_imm(b, frac, 0),
+                                                   nir_ior(b, nir_imm_int64(b, 1ULL << 51),
+                                                              nir_ishl_imm(b, nir_u2u64(b, frac), 29)),
+                                                   nir_imm_int64(b, 0))));
+   return nir_bcsel(b, is_inf_nan, inf_nan,
+                    nir_bcsel(b, is_zero, sign,
+                              nir_bcsel(b, is_sub, sub, norm)));
+}
+
+static nir_def *
+sm5_fp64_dtof(nir_builder *b, nir_def *u)
+{
+   nir_def *sign = nir_ishl_imm(b, nir_u2u32(b, nir_ushr_imm(b, u, 63)), 31);
+   nir_def *exp = nir_iand_imm(b, nir_u2u32(b, nir_ushr_imm(b, u, 52)), 0x7ff);
+   nir_def *frac = nir_iand(b, u, nir_imm_int64(b, (1ULL << 52) - 1ULL));
+
+   nir_def *is_nan = sm5_fp64_isnan(b, u);
+   nir_def *is_inf = nir_iand(b, nir_ieq_imm(b, exp, 0x7ff), nir_ieq_imm(b, frac, 0));
+   nir_def *e32 = nir_iadd_imm(b, exp, -(1023 - 127));
+
+   nir_def *f23 = nir_u2u32(b, nir_ushr_imm(b, frac, 29));
+   nir_def *guard = nir_ine_imm(b, nir_iand(b, frac, nir_imm_int64(b, 1ULL << 28)), 0);
+   nir_def *sticky = nir_ine_imm(b, nir_iand(b, frac, nir_imm_int64(b, (1ULL << 28) - 1ULL)), 0);
+   nir_def *lsb = nir_ine_imm(b, nir_iand_imm(b, f23, 1), 0);
+   nir_def *rup = nir_iand(b, guard, nir_ior(b, sticky, lsb));
+   nir_def *f_r = nir_iadd(b, f23, nir_b2i32(b, rup));
+   nir_def *ov_f = nir_uge_imm(b, f_r, 1u << 23);
+   nir_def *e_r = nir_iadd(b, e32, nir_b2i32(b, ov_f));
+   f_r = nir_iand_imm(b, f_r, 0x7fffff);
+
+   nir_def *norm = nir_ior(b, sign, nir_ior(b, nir_ishl_imm(b, e_r, 23), f_r));
+   nir_def *ovf = nir_ige_imm(b, e_r, 0xff);
+   nir_def *udf = nir_ile_imm(b, e_r, 0);
+   nir_def *res = nir_bcsel(b, ovf, nir_ior(b, sign, nir_imm_int(b, 0x7f800000)),
+                            nir_bcsel(b, udf, sign, norm));
+   res = nir_bcsel(b, is_inf, nir_ior(b, sign, nir_imm_int(b, 0x7f800000)), res);
+   return nir_bcsel(b, is_nan, nir_imm_int(b, 0x7fc00000), res);
+}
+
+static nir_def *
+sm5_fp64_utod(nir_builder *b, nir_def *u32)
+{
+   nir_def *is_zero = nir_ieq_imm(b, u32, 0);
+   nir_def *msb = nir_ufind_msb(b, u32);
+   nir_def *e = nir_iadd_imm(b, msb, 1023);
+   nir_def *frac = nir_iand(b, nir_ishl(b, nir_u2u64(b, u32),
+                                        nir_isub(b, nir_imm_int(b, 52), msb)),
+                            nir_imm_int64(b, (1ULL << 52) - 1ULL));
+   nir_def *res = nir_ior(b, nir_ishl_imm(b, nir_u2u64(b, e), 52), frac);
+   return nir_bcsel(b, is_zero, nir_imm_int64(b, 0), res);
+}
+
+static nir_def *
+sm5_fp64_itod(nir_builder *b, nir_def *i32)
+{
+   nir_def *neg = nir_ilt_imm(b, i32, 0);
+   nir_def *abs_u = nir_bcsel(b, neg, nir_ineg(b, i32), i32);
+   nir_def *mag = sm5_fp64_utod(b, abs_u);
+   nir_def *sign = nir_bcsel(b, neg, nir_imm_int64(b, 0x8000000000000000ULL),
+                             nir_imm_int64(b, 0));
+   return nir_ior(b, sign, mag);
+}
+
+static nir_def *
+sm5_fp64_dtou(nir_builder *b, nir_def *u)
+{
+   nir_def *is_nan = sm5_fp64_isnan(b, u);
+   nir_def *neg = nir_ine_imm(b, nir_ushr_imm(b, u, 63), 0);
+   nir_def *exp = nir_iand_imm(b, nir_u2u32(b, nir_ushr_imm(b, u, 52)), 0x7ff);
+   nir_def *unb = nir_iadd_imm(b, exp, -1023);
+   nir_def *sig = nir_ior(b, nir_iand(b, u, nir_imm_int64(b, (1ULL << 52) - 1ULL)),
+                          nir_imm_int64(b, 1ULL << 52));
+   nir_def *sh = nir_isub(b, nir_imm_int(b, 52), nir_umin(b, unb, nir_imm_int(b, 52)));
+   nir_def *val = nir_u2u32(b, nir_ushr(b, sig, sh));
+   nir_def *res = nir_bcsel(b, nir_ige_imm(b, unb, 32), nir_imm_int(b, -1),
+                            nir_bcsel(b, nir_ilt_imm(b, unb, 0),
+                                      nir_imm_int(b, 0), val));
+   return nir_bcsel(b, nir_ior(b, is_nan, neg), nir_imm_int(b, 0), res);
+}
+
+static nir_def *
+sm5_fp64_dtoi(nir_builder *b, nir_def *u)
+{
+   nir_def *is_nan = sm5_fp64_isnan(b, u);
+   nir_def *neg = nir_ine_imm(b, nir_ushr_imm(b, u, 63), 0);
+   nir_def *exp = nir_iand_imm(b, nir_u2u32(b, nir_ushr_imm(b, u, 52)), 0x7ff);
+   nir_def *unb = nir_iadd_imm(b, exp, -1023);
+   nir_def *sig = nir_ior(b, nir_iand(b, u, nir_imm_int64(b, (1ULL << 52) - 1ULL)),
+                          nir_imm_int64(b, 1ULL << 52));
+   nir_def *sh = nir_isub(b, nir_imm_int(b, 52), nir_umin(b, unb, nir_imm_int(b, 52)));
+   nir_def *mag = nir_u2u32(b, nir_ushr(b, sig, sh));
+   nir_def *sval = nir_bcsel(b, neg, nir_ineg(b, mag), mag);
+   nir_def *clamped = nir_bcsel(b, neg, nir_imm_int(b, (int32_t)0x80000000u),
+                                nir_imm_int(b, 0x7fffffff));
+   nir_def *res = nir_bcsel(b, nir_ige_imm(b, unb, 31), clamped,
+                            nir_bcsel(b, nir_ilt_imm(b, unb, 0),
+                                      nir_imm_int(b, 0), sval));
+   return nir_bcsel(b, is_nan, nir_imm_int(b, 0), res);
+}
+
+static nir_def *
+sm5_fp64_rcp(nir_builder *b, nir_def *bv)
+{
+   nir_def *qnan = nir_imm_int64(b, 0x7ff8000000000000ULL);
+   nir_def *abs_mask = nir_imm_int64(b, 0x7fffffffffffffffULL);
+   nir_def *inf_bits = nir_imm_int64(b, 0x7ff0000000000000ULL);
+   nir_def *sign_mask = nir_imm_int64(b, 0x8000000000000000ULL);
+   nir_def *two = nir_imm_int64(b, 0x4000000000000000ULL);
+
+   nir_def *sign = nir_iand(b, bv, sign_mask);
+   nir_def *bm = nir_iand(b, bv, abs_mask);
+   nir_def *eb = nir_u2u32(b, nir_ushr_imm(b, bm, 52));
+   nir_def *is_zero = nir_ieq_imm(b, eb, 0);
+   nir_def *is_inf = nir_ieq(b, bm, inf_bits);
+   nir_def *is_nan = sm5_fp64_isnan(b, bv);
+
+   /* Scale bv into [1.0, 2.0) to avoid f32 overflow/underflow in initial guess,
+    * run 2 Newton-Raphson iterations (24 -> 48 -> 53 bits), then restore exponent. */
+   nir_def *frac = nir_iand(b, bm, nir_imm_int64(b, (1ULL << 52) - 1ULL));
+   nir_def *norm_b = nir_ior(b, nir_imm_int64(b, 0x3ff0000000000000ULL), frac);
+   nir_def *x0 = sm5_fp64_ftod(b, nir_frcp(b, sm5_fp64_dtof(b, norm_b)));
+   /* x_{k+1} = x_k * (2.0 - norm_b * x_k) */
+   nir_def *bx0 = sm5_fp64_mul(b, norm_b, x0);
+   nir_def *x1 = sm5_fp64_mul(b, x0, sm5_fp64_add(b, two, nir_ixor(b, bx0, sign_mask)));
+   nir_def *bx1 = sm5_fp64_mul(b, norm_b, x1);
+   nir_def *x2 = sm5_fp64_mul(b, x1, sm5_fp64_add(b, two, nir_ixor(b, bx1, sign_mask)));
+
+   /* Restore exponent: new_exp = exp(x2) - (eb - 1023) */
+   nir_def *ex2 = nir_u2u32(b, nir_ushr_imm(b, x2, 52));
+   nir_def *new_e = nir_isub(b, nir_iadd_imm(b, ex2, 1023), eb);
+   nir_def *x2_f = nir_iand(b, x2, nir_imm_int64(b, (1ULL << 52) - 1ULL));
+   nir_def *packed = nir_ior(b, sign,
+                             nir_ior(b, nir_ishl_imm(b, nir_u2u64(b, new_e), 52), x2_f));
+   nir_def *fin = nir_bcsel(b, nir_ige_imm(b, new_e, 0x7ff),
+                            nir_ior(b, sign, inf_bits),
+                            nir_bcsel(b, nir_ile_imm(b, new_e, 0), sign, packed));
+
+   nir_def *res = nir_bcsel(b, is_zero, nir_ior(b, sign, inf_bits),
+                            nir_bcsel(b, is_inf, sign, fin));
+   return nir_bcsel(b, is_nan, qnan, res);
+}
+
+static nir_def *
+sm5_fp64_div(nir_builder *b, nir_def *av, nir_def *bv)
+{
+   nir_def *qnan = nir_imm_int64(b, 0x7ff8000000000000ULL);
+   nir_def *abs_mask = nir_imm_int64(b, 0x7fffffffffffffffULL);
+   nir_def *inf_bits = nir_imm_int64(b, 0x7ff0000000000000ULL);
+   nir_def *sign_mask = nir_imm_int64(b, 0x8000000000000000ULL);
+
+   nir_def *sign = nir_iand(b, nir_ixor(b, av, bv), sign_mask);
+   nir_def *am = nir_iand(b, av, abs_mask);
+   nir_def *bm = nir_iand(b, bv, abs_mask);
+   nir_def *a_zero = nir_ieq_imm(b, nir_ushr_imm(b, am, 52), 0);
+   nir_def *b_zero = nir_ieq_imm(b, nir_ushr_imm(b, bm, 52), 0);
+   nir_def *a_inf = nir_ieq(b, am, inf_bits);
+   nir_def *b_inf = nir_ieq(b, bm, inf_bits);
+   nir_def *any_nan = nir_ior(b, sm5_fp64_isnan(b, av), sm5_fp64_isnan(b, bv));
+   nir_def *indet = nir_ior(b, nir_iand(b, a_zero, b_zero),
+                            nir_iand(b, a_inf, b_inf));
+
+   nir_def *q = sm5_fp64_mul(b, av, sm5_fp64_rcp(b, bv));
+   /* One residual refinement step: q = q + (a - q * b) * rcp(b) */
+   nir_def *qb = sm5_fp64_mul(b, q, bv);
+   nir_def *rem = sm5_fp64_add(b, av, nir_ixor(b, qb, sign_mask));
+   q = sm5_fp64_add(b, q, sm5_fp64_mul(b, rem, sm5_fp64_rcp(b, bv)));
+
+   nir_def *res = nir_bcsel(b, b_zero, nir_ior(b, sign, inf_bits),
+                            nir_bcsel(b, b_inf, sign, q));
+   res = nir_bcsel(b, a_inf, nir_ior(b, sign, inf_bits), res);
+   res = nir_bcsel(b, a_zero, sign, res);
+   return nir_bcsel(b, nir_ior(b, any_nan, indet), qnan, res);
+}
+
+static nir_def *
+sm5_fp64_cmp(nir_builder *b, enum sm5_opcode op, nir_def *av, nir_def *bv)
+{
+   nir_def *nan = nir_ior(b, sm5_fp64_isnan(b, av), sm5_fp64_isnan(b, bv));
+   nir_def *oa = sm5_fp64_to_ordered(b, av);
+   nir_def *ob = sm5_fp64_to_ordered(b, bv);
+   nir_def *c;
+   if (op == SM5_OP_DEQ)
+      c = nir_iand(b, nir_inot(b, nan), nir_ieq(b, oa, ob));
+   else if (op == SM5_OP_DNE)
+      c = nir_ior(b, nan, nir_ine(b, oa, ob));
+   else if (op == SM5_OP_DLT)
+      c = nir_iand(b, nir_inot(b, nan), nir_ilt(b, oa, ob));
+   else /* SM5_OP_DGE */
+      c = nir_iand(b, nir_inot(b, nan), nir_ige(b, oa, ob));
+   return nir_bcsel(b, c, nir_imm_int(b, -1), nir_imm_int(b, 0));
+}
+
+static nir_def *
+sm5_fp64_min_max(nir_builder *b, bool is_max, nir_def *av, nir_def *bv)
+{
+   nir_def *nan_a = sm5_fp64_isnan(b, av);
+   nir_def *nan_b = sm5_fp64_isnan(b, bv);
+   nir_def *oa = sm5_fp64_to_ordered(b, av);
+   nir_def *ob = sm5_fp64_to_ordered(b, bv);
+   nir_def *pick_a = is_max ? nir_ige(b, oa, ob) : nir_ige(b, ob, oa);
+   nir_def *res = nir_bcsel(b, pick_a, av, bv);
+   res = nir_bcsel(b, nan_a, bv, res);
+   res = nir_bcsel(b, nan_b, av, res);
+   return res;
+}
+
+static size_t
+sm5_decode_full_inst_len(const uint32_t *code, size_t num_dwords, size_t pos,
+                         enum sm5_opcode op)
+{
+   uint32_t tok0 = code[pos];
+   if (op == SM5_OP_CUSTOMDATA)
+      return (pos + 1 < num_dwords) ? (size_t)code[pos + 1] : 0;
+   if ((op == SM5_OP_DCL_FUNCTION_BODY || op == SM5_OP_DCL_FUNCTION_TABLE ||
+        op == SM5_OP_DCL_INTERFACE || op == SM5_OP_INTERFACE_CALL) &&
+       sm5_decode_extended(tok0)) {
+      return (pos + 1 < num_dwords) ? (size_t)code[pos + 1] : 0;
+   }
+   return (size_t)sm5_decode_inst_len(tok0);
+}
+
+/* Pre-scan declarations, labels, function tables, interfaces, and ROVs. */
 static bool
 sm5_prescan(struct sm5_ctx *c)
 {
    size_t pos = 2;
    int cur_hs_phase = -1;
+   c->main_end_pos = c->num_dwords;
    while (pos < c->num_dwords) {
       uint32_t tok0 = c->code[pos];
       enum sm5_opcode op = sm5_decode_opcode(tok0);
-      size_t inst_len = 0;
+      size_t inst_len = sm5_decode_full_inst_len(c->code, c->num_dwords, pos, op);
 
       if (op == SM5_OP_CUSTOMDATA) {
-         if (pos + 1 >= c->num_dwords) {
-            sm5_fail(c, "truncated customdata block");
-            return false;
-         }
-         inst_len = c->code[pos + 1];
          if (inst_len < 2 || pos + inst_len > c->num_dwords) {
             sm5_fail(c, "invalid customdata length");
             return false;
@@ -1896,13 +2955,61 @@ sm5_prescan(struct sm5_ctx *c)
          continue;
       }
 
-      inst_len = sm5_decode_inst_len(tok0);
       if (inst_len == 0 || pos + inst_len > c->num_dwords) {
          sm5_fail(c, "invalid instruction length in prescan");
          return false;
       }
 
-      if (op == SM5_OP_RETC || (op == SM5_OP_RET && pos + inst_len < c->num_dwords))
+      if (op == SM5_OP_LABEL) {
+         if (pos < c->main_end_pos)
+            c->main_end_pos = pos;
+         /* label l# : tok0, operand(l#), label_index */
+         if (pos + 2 < pos + inst_len) {
+            uint32_t lbl = c->code[pos + 2];
+            if (lbl < SM5_MAX_LABELS) {
+               c->labels[lbl].defined = true;
+               c->labels[lbl].body_pos = pos + inst_len;
+            }
+         }
+      } else if (op == SM5_OP_DCL_FUNCTION_TABLE) {
+         size_t off = sm5_decode_extended(tok0) ? 2u : 1u;
+         if (pos + off + 2 <= pos + inst_len) {
+            uint32_t ft_id = c->code[pos + off];
+            uint32_t tbl_len = c->code[pos + off + 1];
+            if (ft_id < SM5_MAX_FUNC_TABLES) {
+               c->func_tables[ft_id].defined = true;
+               c->func_tables[ft_id].count = MIN2(tbl_len, SM5_MAX_FUNC_ENTS);
+               for (uint32_t k = 0; k < c->func_tables[ft_id].count &&
+                                    pos + off + 2 + k < pos + inst_len; ++k) {
+                  c->func_tables[ft_id].bodies[k] = c->code[pos + off + 2 + k];
+               }
+            }
+         }
+      } else if (op == SM5_OP_DCL_INTERFACE) {
+         size_t off = sm5_decode_extended(tok0) ? 2u : 1u;
+         if (pos + off + 3 <= pos + inst_len) {
+            uint32_t if_id = c->code[pos + off];
+            uint32_t tok3 = c->code[pos + off + 2];
+            uint32_t ntbl = tok3 & 0xffffu;
+            uint32_t arr_len = (tok3 >> 16) & 0xffffu;
+            if (if_id < SM5_MAX_INTERFACES) {
+               c->interfaces[if_id].defined = true;
+               c->interfaces[if_id].array_len = MAX2(arr_len, 1u);
+               c->interfaces[if_id].num_tables = MIN2(ntbl, SM5_MAX_IFACE_TBLS);
+               for (uint32_t k = 0; k < c->interfaces[if_id].num_tables &&
+                                    pos + off + 3 + k < pos + inst_len; ++k) {
+                  c->interfaces[if_id].tables[k] = c->code[pos + off + 3 + k];
+               }
+            }
+         }
+      } else if (op == SM5_OP_DCL_UNORDERED_ACCESS_VIEW_TYPED ||
+                 op == SM5_OP_DCL_UNORDERED_ACCESS_VIEW_RAW ||
+                 op == SM5_OP_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED) {
+         if (tok0 & SM5_UAV_FLAG_ROV)
+            c->has_rov = true;
+      }
+
+      if (op == SM5_OP_RETC || (op == SM5_OP_RET && pos + inst_len < c->main_end_pos))
          c->has_early_ret = true;
 
       if (op == SM5_OP_DCL_INPUT_CONTROL_POINT_COUNT) {
@@ -1931,7 +3038,139 @@ sm5_prescan(struct sm5_ctx *c)
 
       pos += inst_len;
    }
+   /* Compute flattened pIfaces[] slot bases across declared interfaces. */
+   uint32_t next_iface_slot = 0;
+   for (uint32_t i = 0; i < SM5_MAX_INTERFACES; ++i) {
+      if (c->interfaces[i].defined) {
+         c->interfaces[i].slot_base = next_iface_slot;
+         next_iface_slot += MAX2(c->interfaces[i].array_len, 1u);
+      }
+   }
    return true;
+}
+
+static bool sm5_translate_inst(struct sm5_ctx *c);
+
+static void
+sm5_emit_continue_jump(struct sm5_ctx *c)
+{
+   nir_builder *b = &c->b;
+   for (int i = (int)c->cf_depth - 1; i >= 0; --i) {
+      if (c->cf[i].kind == SM5_CF_LOOP) {
+         nir_jump(b, nir_jump_continue);
+         return;
+      }
+      if (c->cf[i].kind == SM5_CF_SWITCH) {
+         c->cf[i].sw_used_continue = true;
+         nir_store_var(b, c->cf[i].sw_continue, nir_imm_true(b), 1);
+         nir_jump(b, nir_jump_break);
+         return;
+      }
+   }
+   nir_jump(b, nir_jump_continue);
+}
+
+static void
+sm5_prescan_switch_cases(struct sm5_ctx *c, size_t start_pos,
+                         struct sm5_cf_frame *f)
+{
+   size_t pos = start_pos;
+   unsigned depth = 1;
+   f->sw_num_cases = 0;
+   while (pos < c->num_dwords && depth > 0) {
+      uint32_t tok0 = c->code[pos];
+      enum sm5_opcode op = sm5_decode_opcode(tok0);
+      size_t ilen = sm5_decode_full_inst_len(c->code, c->num_dwords, pos, op);
+      if (ilen == 0 || pos + ilen > c->num_dwords)
+         break;
+      if (op == SM5_OP_SWITCH) {
+         depth++;
+      } else if (op == SM5_OP_ENDSWITCH) {
+         depth--;
+      } else if (depth == 1 && op == SM5_OP_CASE &&
+                 f->sw_num_cases < SM5_MAX_SW_CASES && ilen >= 3) {
+         /* case imm32: tok0, imm32_op_tok, imm32_val */
+         f->sw_cases[f->sw_num_cases++] = c->code[pos + 2];
+      }
+      pos += ilen;
+   }
+}
+
+static bool
+sm5_inline_label(struct sm5_ctx *c, uint32_t lbl_idx)
+{
+   if (lbl_idx >= SM5_MAX_LABELS || !c->labels[lbl_idx].defined)
+      return true;
+   if (c->call_depth >= SM5_MAX_CALL_DEPTH) {
+      sm5_fail(c, "subroutine call nesting exceeded");
+      return false;
+   }
+   size_t saved_pos = c->pos;
+   unsigned saved_cf = c->cf_depth;
+   nir_builder *b = &c->b;
+   nir_loop *sloop = nir_push_loop(b);
+   c->sub_loop[c->call_depth++] = sloop;
+
+   c->pos = c->labels[lbl_idx].body_pos;
+   while (c->pos < c->num_dwords && !c->failed) {
+      enum sm5_opcode next_op = sm5_decode_opcode(c->code[c->pos]);
+      if (next_op == SM5_OP_LABEL)
+         break;
+      if (!sm5_translate_inst(c)) {
+         c->call_depth--;
+         c->pos = saved_pos;
+         return false;
+      }
+      if (next_op == SM5_OP_RET && c->cf_depth == saved_cf)
+         break;
+   }
+   if (!nir_block_ends_in_jump(nir_cursor_current_block(b->cursor)))
+      nir_jump(b, nir_jump_break);
+   nir_pop_loop(b, sloop);
+   c->call_depth--;
+   c->pos = saved_pos;
+   return !c->failed;
+}
+
+static bool
+sm5_cf_list_has_continue(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *blk = nir_cf_node_as_block(node);
+         if (nir_block_ends_in_jump(blk) &&
+             nir_instr_as_jump(nir_block_last_instr(blk))->type == nir_jump_continue)
+            return true;
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (sm5_cf_list_has_continue(&nif->then_list) ||
+             sm5_cf_list_has_continue(&nif->else_list))
+            return true;
+      }
+      /* Do not descend into inner loops (their continues belong to them). */
+   }
+   return false;
+}
+
+static bool
+sm5_lower_loop_continues_cf(struct exec_list *cf_list)
+{
+   bool progress = false;
+   foreach_list_typed_safe(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= sm5_lower_loop_continues_cf(&nif->then_list);
+         progress |= sm5_lower_loop_continues_cf(&nif->else_list);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= sm5_lower_loop_continues_cf(&loop->body);
+         if (sm5_cf_list_has_continue(&loop->body)) {
+            nir_simplify_loop(loop, nir_jump_continue);
+            progress = true;
+         }
+      }
+   }
+   return progress;
 }
 
 static void
@@ -1966,17 +3205,30 @@ sm5_translate_inst(struct sm5_ctx *c)
       return true;
    }
 
-   uint32_t inst_len = sm5_decode_inst_len(tok0);
+   uint32_t inst_len =
+      (uint32_t)sm5_decode_full_inst_len(c->code, c->num_dwords, inst_start, op);
    if (inst_len == 0 || inst_start + inst_len > c->num_dwords) {
       sm5_fail(c, "invalid instruction length");
       return false;
    }
    size_t inst_end = inst_start + inst_len;
 
-   /* Extended opcode tokens (sample offsets, resource dim/return overrides) */
+   /* Extended opcode tokens (sample offsets, resource dim/return overrides).
+    * Note: DCL_FUNCTION_BODY/TABLE, DCL_INTERFACE, and INTERFACE_CALL use
+    * bit 31 for extended instruction length rather than extended opcode tokens. */
    bool has_tex_offset = false;
    int tex_offset[3] = {0, 0, 0};
+   bool ext_is_len = (op == SM5_OP_DCL_FUNCTION_BODY ||
+                      op == SM5_OP_DCL_FUNCTION_TABLE ||
+                      op == SM5_OP_DCL_INTERFACE ||
+                      op == SM5_OP_INTERFACE_CALL);
    bool ext = sm5_decode_extended(tok0);
+   if (ext_is_len && ext) {
+      uint32_t dummy_len = 0;
+      if (!sm5_read_u32(c, &dummy_len))
+         return false;
+      ext = false;
+   }
    while (ext) {
       uint32_t etok = 0;
       if (!sm5_read_u32(c, &etok))
@@ -1997,10 +3249,18 @@ sm5_translate_inst(struct sm5_ctx *c)
    switch (op) {
    /* --- Declarations --- */
    case SM5_OP_DCL_GLOBAL_FLAGS:
+      if (c->stage == MESA_SHADER_FRAGMENT &&
+          (tok0 & SM5_GLOBAL_FLAG_FORCE_EARLY_DEPTH_STENCIL))
+         c->nir->info.fs.early_fragment_tests = true;
+      break;
    case SM5_OP_DCL_INDEX_RANGE:
    case SM5_OP_DCL_HS_MAX_TESSFACTOR:
    case SM5_OP_DCL_HS_FORK_PHASE_INSTANCE_COUNT:
    case SM5_OP_DCL_HS_JOIN_PHASE_INSTANCE_COUNT:
+   case SM5_OP_DCL_FUNCTION_BODY:
+   case SM5_OP_DCL_FUNCTION_TABLE:
+   case SM5_OP_DCL_INTERFACE:
+   case SM5_OP_LABEL:
    case SM5_OP_NOP:
    case SM5_OP_ABORT:
    case SM5_OP_DEBUG_BREAK:
@@ -2106,17 +3366,22 @@ sm5_translate_inst(struct sm5_ctx *c)
       switch (sm5_decode_tess_output_prim(tok0)) {
       case SM5_TESS_OUT_POINT:
          c->nir->info.tess.point_mode = true;
+         c->info.tess_out_prim = 1;
          break;
       case SM5_TESS_OUT_LINE:
          c->nir->info.tess.point_mode = false;
+         c->info.tess_out_prim = 2;
          break;
       case SM5_TESS_OUT_TRIANGLE_CW:
+         /* D3D11 tessellator domain orientation is opposite OpenGL/NIR ccw. */
          c->nir->info.tess.point_mode = false;
-         c->nir->info.tess.ccw = false;
+         c->nir->info.tess.ccw = true;
+         c->info.tess_out_prim = 3;
          break;
       case SM5_TESS_OUT_TRIANGLE_CCW:
          c->nir->info.tess.point_mode = false;
-         c->nir->info.tess.ccw = true;
+         c->nir->info.tess.ccw = false;
+         c->info.tess_out_prim = 3;
          break;
       default:
          break;
@@ -2229,11 +3494,12 @@ sm5_translate_inst(struct sm5_ctx *c)
       if (!sm5_parse_operand(c, &s0))
          return false;
       uint32_t slot = s0.idx[0].imm;
-      if (slot < 32u) {
+      if (slot < AURORA_MAX_SRV_SLOTS) {
          c->srvs[slot].declared = true;
          c->srvs[slot].dim = SM5_DIM_RAW_BUFFER;
          c->srvs[slot].is_raw = true;
-         c->info.srv_raw_or_struct_mask |= (1u << slot);
+         if (slot < 32u)
+            c->info.srv_raw_or_struct_mask |= (1u << slot);
       }
       break;
    }
@@ -2243,12 +3509,13 @@ sm5_translate_inst(struct sm5_ctx *c)
       if (!sm5_parse_operand(c, &s0) || !sm5_read_u32(c, &stride))
          return false;
       uint32_t slot = s0.idx[0].imm;
-      if (slot < 32u) {
+      if (slot < AURORA_MAX_SRV_SLOTS) {
          c->srvs[slot].declared = true;
          c->srvs[slot].dim = SM5_DIM_STRUCTURED_BUFFER;
          c->srvs[slot].is_structured = true;
          c->srvs[slot].stride = stride;
-         c->info.srv_raw_or_struct_mask |= (1u << slot);
+         if (slot < 32u)
+            c->info.srv_raw_or_struct_mask |= (1u << slot);
          c->info.srv_stride[slot] = stride;
       }
       break;
@@ -2262,9 +3529,13 @@ sm5_translate_inst(struct sm5_ctx *c)
       if (slot < AURORA_MAX_UAV_SLOTS) {
          c->uavs[slot].declared = true;
          c->uavs[slot].dim = sm5_decode_dcl_res_dim(tok0);
+         if (tok0 & SM5_UAV_FLAG_ROV) {
+            c->uavs[slot].is_rov = true;
+            c->info.uses_rov = true;
+         }
          for (unsigned k = 0; k < 4; ++k)
             c->uavs[slot].ret_type[k] = (enum sm5_return_type)((rtt >> (4u * k)) & 0xfu);
-         c->info.uav_typed_mask |= (1u << slot);
+         c->info.uav_typed_mask |= (UINT64_C(1) << slot);
       }
       break;
    }
@@ -2277,7 +3548,11 @@ sm5_translate_inst(struct sm5_ctx *c)
          c->uavs[slot].declared = true;
          c->uavs[slot].dim = SM5_DIM_RAW_BUFFER;
          c->uavs[slot].is_raw = true;
-         c->info.uav_raw_or_struct_mask |= (1u << slot);
+         if (tok0 & SM5_UAV_FLAG_ROV) {
+            c->uavs[slot].is_rov = true;
+            c->info.uses_rov = true;
+         }
+         c->info.uav_raw_or_struct_mask |= (UINT64_C(1) << slot);
       }
       break;
    }
@@ -2292,7 +3567,11 @@ sm5_translate_inst(struct sm5_ctx *c)
          c->uavs[slot].dim = SM5_DIM_STRUCTURED_BUFFER;
          c->uavs[slot].is_structured = true;
          c->uavs[slot].stride = stride;
-         c->info.uav_raw_or_struct_mask |= (1u << slot);
+         if (tok0 & SM5_UAV_FLAG_ROV) {
+            c->uavs[slot].is_rov = true;
+            c->info.uses_rov = true;
+         }
+         c->info.uav_raw_or_struct_mask |= (UINT64_C(1) << slot);
          c->info.uav_stride[slot] = stride;
       }
       break;
@@ -2361,16 +3640,38 @@ sm5_translate_inst(struct sm5_ctx *c)
       }
       if (s0.type == SM5_OPERAND_INPUT) {
          uint32_t reg = (s0.index_dim == 2) ? s0.idx[1].imm : s0.idx[0].imm;
-         if (s0.index_dim == 2 && s0.idx[0].imm > 0 && c->gs_vertices_in == 0)
-            c->gs_vertices_in = s0.idx[0].imm;
+         if (s0.index_dim == 2 && s0.idx[0].imm > 0) {
+            if (c->stage == MESA_SHADER_TESS_CTRL ||
+                c->stage == MESA_SHADER_TESS_EVAL) {
+               if (c->hs_in_cp_count == 0)
+                  c->hs_in_cp_count = s0.idx[0].imm;
+            } else if (c->gs_vertices_in == 0) {
+               c->gs_vertices_in = s0.idx[0].imm;
+            }
+         }
          if (reg < SM5_MAX_IO_REGS) {
+            uint8_t m = s0.write_mask ? s0.write_mask : 0xfu;
             c->inputs[reg].declared = true;
-            c->inputs[reg].mask |= s0.write_mask;
-            if (sv_tok)
-               c->inputs[reg].sysval = (enum sm5_sysval_name)(sv_tok & 0xffffu);
+            c->inputs[reg].mask |= m;
+            if (sv_tok) {
+               enum sm5_sysval_name sv = (enum sm5_sysval_name)(sv_tok & 0xffffu);
+               c->inputs[reg].sysval = sv;
+               if (c->stage == MESA_SHADER_FRAGMENT &&
+                   sv == SM5_NAME_SAMPLE_INDEX)
+                  c->nir->info.fs.uses_sample_shading = true;
+               for (unsigned k = 0; k < 4; ++k) {
+                  if (m & (1u << k))
+                     c->inputs[reg].comp_sysval[k] = sv;
+               }
+            }
             if (op == SM5_OP_DCL_INPUT_PS || op == SM5_OP_DCL_INPUT_PS_SGV ||
-                op == SM5_OP_DCL_INPUT_PS_SIV)
-               c->inputs[reg].interp = sm5_decode_interp_mode(tok0);
+                op == SM5_OP_DCL_INPUT_PS_SIV) {
+               enum sm5_interp_mode im = sm5_decode_interp_mode(tok0);
+               c->inputs[reg].interp = im;
+               if (im == SM5_INTERP_LINEAR_SAMPLE ||
+                   im == SM5_INTERP_LINEAR_NOPERSPECTIVE_SAMPLE)
+                  c->nir->info.fs.uses_sample_shading = true;
+            }
          }
       } else if (s0.type == SM5_OPERAND_INPUT_CONTROL_POINT) {
          uint32_t reg = (s0.index_dim == 2) ? s0.idx[1].imm : s0.idx[0].imm;
@@ -2435,10 +3736,19 @@ sm5_translate_inst(struct sm5_ctx *c)
                }
             }
          } else {
+            uint8_t m = s0.write_mask ? s0.write_mask : 0xfu;
             c->outputs[reg].declared = true;
-            c->outputs[reg].mask |= s0.write_mask;
-            if (sv_tok)
-               c->outputs[reg].sysval = (enum sm5_sysval_name)(sv_tok & 0xffffu);
+            c->outputs[reg].mask |= m;
+            if (c->stage == MESA_SHADER_GEOMETRY)
+               c->outputs[reg].stream = (uint8_t)c->gs_cur_stream;
+            if (sv_tok) {
+               enum sm5_sysval_name sv = (enum sm5_sysval_name)(sv_tok & 0xffffu);
+               c->outputs[reg].sysval = sv;
+               for (unsigned k = 0; k < 4; ++k) {
+                  if (m & (1u << k))
+                     c->outputs[reg].comp_sysval[k] = sv;
+               }
+            }
          }
       }
       break;
@@ -2691,13 +4001,28 @@ sm5_translate_inst(struct sm5_ctx *c)
    case SM5_OP_FTOI: {
       if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &s0))
          return false;
-      sm5_store_dst(c, &d0, nir_f2i32(b, sm5_load_src(c, &s0, false)), false);
+      nir_def *f = sm5_load_src(c, &s0, false);
+      nir_def *is_nan = nir_fneu(b, f, f);
+      nir_def *lo = nir_fle_imm(b, f, -2147483648.0f);
+      nir_def *hi = nir_fge_imm(b, f, 2147483648.0f);
+      nir_def *conv = nir_f2i32(b, f);
+      nir_def *res = nir_bcsel(b, is_nan, nir_imm_int(b, 0),
+                               nir_bcsel(b, lo, nir_imm_int(b, (int32_t)0x80000000u),
+                                         nir_bcsel(b, hi, nir_imm_int(b, 0x7fffffff), conv)));
+      sm5_store_dst(c, &d0, res, false);
       break;
    }
    case SM5_OP_FTOU: {
       if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &s0))
          return false;
-      sm5_store_dst(c, &d0, nir_f2u32(b, sm5_load_src(c, &s0, false)), false);
+      nir_def *f = sm5_load_src(c, &s0, false);
+      nir_def *is_nan = nir_fneu(b, f, f);
+      nir_def *le0 = nir_fle_imm(b, f, 0.0f);
+      nir_def *hi = nir_fge_imm(b, f, 4294967296.0f);
+      nir_def *conv = nir_f2u32(b, f);
+      nir_def *res = nir_bcsel(b, nir_ior(b, is_nan, le0), nir_imm_int(b, 0),
+                               nir_bcsel(b, hi, nir_imm_int(b, -1), conv));
+      sm5_store_dst(c, &d0, res, false);
       break;
    }
    case SM5_OP_ITOF: {
@@ -2777,10 +4102,16 @@ sm5_translate_inst(struct sm5_ctx *c)
          return false;
       nir_def *a = sm5_load_src(c, &s0, true);
       nir_def *bv = sm5_load_src(c, &s1, true);
+      nir_def *bz = nir_ieq_imm(b, bv, 0);
+      nir_def *safe_b = nir_bcsel(b, bz, nir_imm_int(b, 1), bv);
       if (d0.type != SM5_OPERAND_NULL)
-         sm5_store_dst(c, &d0, nir_udiv(b, a, bv), false);
+         sm5_store_dst(c, &d0, nir_bcsel(b, bz, nir_imm_int(b, -1),
+                                         nir_udiv(b, a, safe_b)),
+                       false);
       if (d1.type != SM5_OPERAND_NULL)
-         sm5_store_dst(c, &d1, nir_umod(b, a, bv), false);
+         sm5_store_dst(c, &d1, nir_bcsel(b, bz, nir_imm_int(b, -1),
+                                         nir_umod(b, a, safe_b)),
+                       false);
       break;
    }
    case SM5_OP_UADDC: {
@@ -2789,10 +4120,12 @@ sm5_translate_inst(struct sm5_ctx *c)
          return false;
       nir_def *a = sm5_load_src(c, &s0, true);
       nir_def *bv = sm5_load_src(c, &s1, true);
+      nir_def *sum = nir_iadd(b, a, bv);
       if (d0.type != SM5_OPERAND_NULL)
-         sm5_store_dst(c, &d0, nir_iadd(b, a, bv), false);
+         sm5_store_dst(c, &d0, sum, false);
       if (d1.type != SM5_OPERAND_NULL)
-         sm5_store_dst(c, &d1, nir_uadd_carry(b, a, bv), false);
+         sm5_store_dst(c, &d1, nir_b2iN(b, nir_ult(b, sum, a), a->bit_size),
+                       false);
       break;
    }
    case SM5_OP_USUBB: {
@@ -2804,7 +4137,8 @@ sm5_translate_inst(struct sm5_ctx *c)
       if (d0.type != SM5_OPERAND_NULL)
          sm5_store_dst(c, &d0, nir_isub(b, a, bv), false);
       if (d1.type != SM5_OPERAND_NULL)
-         sm5_store_dst(c, &d1, nir_usub_borrow(b, a, bv), false);
+         sm5_store_dst(c, &d1, nir_b2iN(b, nir_ult(b, a, bv), a->bit_size),
+                       false);
       break;
    }
    case SM5_OP_IMIN:
@@ -2905,8 +4239,17 @@ sm5_translate_inst(struct sm5_ctx *c)
       nir_def *width = nir_iand_imm(b, sm5_load_src(c, &s0, true), 0x1f);
       nir_def *off = nir_iand_imm(b, sm5_load_src(c, &s1, true), 0x1f);
       nir_def *val = sm5_load_src(c, &s2, true);
-      nir_def *r = (op == SM5_OP_UBFE) ? nir_ubfe(b, val, off, width)
-                                       : nir_ibfe(b, val, off, width);
+      nir_def *sum = nir_iadd(b, width, off);
+      nir_def *shl = nir_isub(b, nir_imm_int(b, 32), sum);
+      nir_def *shr = nir_isub(b, nir_imm_int(b, 32), width);
+      nir_def *shifted = nir_ishl(b, val, shl);
+      nir_def *in_range = (op == SM5_OP_UBFE) ? nir_ushr(b, shifted, shr)
+                                              : nir_ishr(b, shifted, shr);
+      nir_def *overflow = (op == SM5_OP_UBFE) ? nir_ushr(b, val, off)
+                                              : nir_ishr(b, val, off);
+      nir_def *r = nir_bcsel(b, nir_ieq_imm(b, width, 0), nir_imm_int(b, 0),
+                             nir_bcsel(b, nir_ult_imm(b, sum, 32),
+                                       in_range, overflow));
       sm5_store_dst(c, &d0, r, false);
       break;
    }
@@ -2919,7 +4262,10 @@ sm5_translate_inst(struct sm5_ctx *c)
       nir_def *off = nir_iand_imm(b, sm5_load_src(c, &s1, true), 0x1f);
       nir_def *ins = sm5_load_src(c, &s2, true);
       nir_def *base = sm5_load_src(c, &s3, true);
-      sm5_store_dst(c, &d0, nir_bitfield_insert(b, base, ins, off, width), false);
+      nir_def *mask = nir_ishl(b, nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), width), -1), off);
+      nir_def *res = nir_ior(b, nir_iand(b, nir_ishl(b, ins, off), mask),
+                             nir_iand(b, base, nir_inot(b, mask)));
+      sm5_store_dst(c, &d0, res, false);
       break;
    }
 
@@ -3001,6 +4347,20 @@ sm5_translate_inst(struct sm5_ctx *c)
          if (stride > 0)
             sz = nir_udiv_imm(b, sz, stride);
          sm5_store_dst(c, &d0, nir_replicate(b, sz, 4), false);
+      } else if (s0.type == SM5_OPERAND_UNORDERED_ACCESS_VIEW) {
+         uint32_t u = s0.idx[0].imm;
+         if (u < AURORA_MAX_UAV_SLOTS) {
+            if (u + 1u > c->nir->info.num_images)
+               c->nir->info.num_images = u + 1u;
+            BITSET_SET(c->nir->info.images_used, u);
+            nir_def *sz = nir_image_size(b, 1, 32, nir_imm_int(b, (int32_t)u),
+                                         nir_imm_int(b, 0),
+                                         .image_dim = GLSL_SAMPLER_DIM_BUF,
+                                         .image_array = false);
+            sm5_store_dst(c, &d0, nir_replicate(b, sz, 4), false);
+         } else {
+            sm5_store_dst(c, &d0, nir_imm_ivec4(b, 0, 0, 0, 0), false);
+         }
       } else if (s0.type == SM5_OPERAND_RESOURCE) {
          struct sm5_operand lod0 = {
             .type = SM5_OPERAND_IMMEDIATE32, .num_comps = SM5_COMP_1,
@@ -3009,6 +4369,316 @@ sm5_translate_inst(struct sm5_ctx *c)
       } else {
          sm5_store_dst(c, &d0, nir_imm_ivec4(b, 0, 0, 0, 0), false);
       }
+      break;
+   }
+   case SM5_OP_SAMPLE_INFO: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &s0))
+         return false;
+      sm5_emit_sample_info(c, tok0, &d0, &s0);
+      break;
+   }
+   case SM5_OP_SAMPLE_POS: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &s0) ||
+          !sm5_parse_operand(c, &s1))
+         return false;
+      sm5_emit_sample_pos(c, &d0, &s0, &s1);
+      break;
+   }
+   case SM5_OP_EVAL_CENTROID: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &s0))
+         return false;
+      sm5_emit_eval_interp(c, op, &d0, &s0, NULL);
+      break;
+   }
+   case SM5_OP_EVAL_SAMPLE_INDEX:
+   case SM5_OP_EVAL_SNAPPED: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &s0) ||
+          !sm5_parse_operand(c, &s1))
+         return false;
+      sm5_emit_eval_interp(c, op, &d0, &s0, &s1);
+      break;
+   }
+   case SM5_OP_MSAD: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &s0) ||
+          !sm5_parse_operand(c, &s1) || !sm5_parse_operand(c, &s2))
+         return false;
+      sm5_emit_msad(c, &d0, &s0, &s1, &s2);
+      break;
+   }
+
+   /* --- WDDM 1.3 Tiled Resource Feedback & Clamp Ops --- */
+   case SM5_OP_GATHER4_FEEDBACK: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &d1) ||
+          !sm5_parse_operand(c, &s0) || !sm5_parse_operand(c, &s1) ||
+          !sm5_parse_operand(c, &s2))
+         return false;
+      sm5_emit_tex(c, SM5_OP_GATHER4, has_tex_offset, tex_offset, &d0, &s0, &s1, &s2, NULL, NULL);
+      sm5_store_dst(c, &d1, nir_imm_ivec4(b, -1, -1, -1, -1), false);
+      break;
+   }
+   case SM5_OP_GATHER4_C_FEEDBACK: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &d1) ||
+          !sm5_parse_operand(c, &s0) || !sm5_parse_operand(c, &s1) ||
+          !sm5_parse_operand(c, &s2) || !sm5_parse_operand(c, &s3))
+         return false;
+      sm5_emit_tex(c, SM5_OP_GATHER4_C, has_tex_offset, tex_offset, &d0, &s0, &s1, &s2, &s3, NULL);
+      sm5_store_dst(c, &d1, nir_imm_ivec4(b, -1, -1, -1, -1), false);
+      break;
+   }
+   case SM5_OP_GATHER4_PO_FEEDBACK: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &d1) ||
+          !sm5_parse_operand(c, &s0) || !sm5_parse_operand(c, &s1) ||
+          !sm5_parse_operand(c, &s2) || !sm5_parse_operand(c, &s3))
+         return false;
+      sm5_emit_tex(c, SM5_OP_GATHER4_PO, false, tex_offset, &d0, &s0, &s2, &s3, &s1, NULL);
+      sm5_store_dst(c, &d1, nir_imm_ivec4(b, -1, -1, -1, -1), false);
+      break;
+   }
+   case SM5_OP_GATHER4_PO_C_FEEDBACK: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &d1) ||
+          !sm5_parse_operand(c, &s0) || !sm5_parse_operand(c, &s1) ||
+          !sm5_parse_operand(c, &s2) || !sm5_parse_operand(c, &s3) ||
+          !sm5_parse_operand(c, &s4))
+         return false;
+      sm5_emit_tex(c, SM5_OP_GATHER4_PO_C, false, tex_offset, &d0, &s0, &s2, &s3, &s1, &s4);
+      sm5_store_dst(c, &d1, nir_imm_ivec4(b, -1, -1, -1, -1), false);
+      break;
+   }
+   case SM5_OP_LD_FEEDBACK: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &d1) ||
+          !sm5_parse_operand(c, &s0) || !sm5_parse_operand(c, &s1))
+         return false;
+      sm5_emit_tex(c, SM5_OP_LD, has_tex_offset, tex_offset, &d0, &s0, &s1, NULL, NULL, NULL);
+      sm5_store_dst(c, &d1, nir_imm_ivec4(b, -1, -1, -1, -1), false);
+      break;
+   }
+   case SM5_OP_LD_MS_FEEDBACK: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &d1) ||
+          !sm5_parse_operand(c, &s0) || !sm5_parse_operand(c, &s1) ||
+          !sm5_parse_operand(c, &s2))
+         return false;
+      sm5_emit_tex(c, SM5_OP_LD_MS, has_tex_offset, tex_offset, &d0, &s0, &s1, NULL, &s2, NULL);
+      sm5_store_dst(c, &d1, nir_imm_ivec4(b, -1, -1, -1, -1), false);
+      break;
+   }
+   case SM5_OP_LD_UAV_TYPED_FEEDBACK: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &d1) ||
+          !sm5_parse_operand(c, &s0) || !sm5_parse_operand(c, &s1))
+         return false;
+      sm5_emit_typed_uav(c, false, &d0, &s0, &s1);
+      sm5_store_dst(c, &d1, nir_imm_ivec4(b, -1, -1, -1, -1), false);
+      break;
+   }
+   case SM5_OP_LD_RAW_FEEDBACK: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &d1) ||
+          !sm5_parse_operand(c, &s0) || !sm5_parse_operand(c, &s1))
+         return false;
+      sm5_emit_raw_struct_load(c, false, &d0, &s0, NULL, &s1);
+      sm5_store_dst(c, &d1, nir_imm_ivec4(b, -1, -1, -1, -1), false);
+      break;
+   }
+   case SM5_OP_LD_STRUCTURED_FEEDBACK: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &d1) ||
+          !sm5_parse_operand(c, &s0) || !sm5_parse_operand(c, &s1) ||
+          !sm5_parse_operand(c, &s2))
+         return false;
+      sm5_emit_raw_struct_load(c, true, &d0, &s0, &s1, &s2);
+      sm5_store_dst(c, &d1, nir_imm_ivec4(b, -1, -1, -1, -1), false);
+      break;
+   }
+   case SM5_OP_SAMPLE_L_FEEDBACK:
+   case SM5_OP_SAMPLE_C_LZ_FEEDBACK: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &d1) ||
+          !sm5_parse_operand(c, &s0) || !sm5_parse_operand(c, &s1) ||
+          !sm5_parse_operand(c, &s2) || !sm5_parse_operand(c, &s3))
+         return false;
+      enum sm5_opcode base_op = (op == SM5_OP_SAMPLE_L_FEEDBACK)
+                                   ? SM5_OP_SAMPLE_L : SM5_OP_SAMPLE_C_LZ;
+      sm5_emit_tex(c, base_op, has_tex_offset, tex_offset, &d0, &s0, &s1, &s2, &s3, NULL);
+      sm5_store_dst(c, &d1, nir_imm_ivec4(b, -1, -1, -1, -1), false);
+      break;
+   }
+   case SM5_OP_SAMPLE_CLAMP_FEEDBACK: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &d1) ||
+          !sm5_parse_operand(c, &s0) || !sm5_parse_operand(c, &s1) ||
+          !sm5_parse_operand(c, &s2) || !sm5_parse_operand(c, &s3))
+         return false;
+      sm5_emit_tex(c, SM5_OP_SAMPLE, has_tex_offset, tex_offset, &d0, &s0, &s1, &s2, NULL, NULL);
+      sm5_store_dst(c, &d1, nir_imm_ivec4(b, -1, -1, -1, -1), false);
+      break;
+   }
+   case SM5_OP_SAMPLE_B_CLAMP_FEEDBACK:
+   case SM5_OP_SAMPLE_C_CLAMP_FEEDBACK: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &d1) ||
+          !sm5_parse_operand(c, &s0) || !sm5_parse_operand(c, &s1) ||
+          !sm5_parse_operand(c, &s2) || !sm5_parse_operand(c, &s3) ||
+          !sm5_parse_operand(c, &s4))
+         return false;
+      enum sm5_opcode base_op = (op == SM5_OP_SAMPLE_B_CLAMP_FEEDBACK)
+                                   ? SM5_OP_SAMPLE_B : SM5_OP_SAMPLE_C;
+      sm5_emit_tex(c, base_op, has_tex_offset, tex_offset, &d0, &s0, &s1, &s2, &s3, NULL);
+      sm5_store_dst(c, &d1, nir_imm_ivec4(b, -1, -1, -1, -1), false);
+      break;
+   }
+   case SM5_OP_SAMPLE_D_CLAMP_FEEDBACK: {
+      struct sm5_operand s5;
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &d1) ||
+          !sm5_parse_operand(c, &s0) || !sm5_parse_operand(c, &s1) ||
+          !sm5_parse_operand(c, &s2) || !sm5_parse_operand(c, &s3) ||
+          !sm5_parse_operand(c, &s4) || !sm5_parse_operand(c, &s5))
+         return false;
+      sm5_emit_tex(c, SM5_OP_SAMPLE_D, has_tex_offset, tex_offset, &d0, &s0, &s1, &s2, &s3, &s4);
+      sm5_store_dst(c, &d1, nir_imm_ivec4(b, -1, -1, -1, -1), false);
+      break;
+   }
+   case SM5_OP_CHECK_ACCESS_FULLY_MAPPED: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &s0))
+         return false;
+      nir_def *st = sm5_load_src(c, &s0, true);
+      nir_def *mapped = nir_ine_imm(b, st, 0);
+      sm5_store_dst(c, &d0, nir_bcsel(b, mapped, nir_imm_int(b, -1),
+                                      nir_imm_int(b, 0)),
+                    false);
+      break;
+   }
+
+   /* --- Double-Precision (FP64) ALU --- */
+   case SM5_OP_DMOV: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &s0))
+         return false;
+      nir_def *a[2];
+      sm5_load_src_f64(c, &s0, a);
+      sm5_store_dst_f64(c, &d0, a[0], a[1]);
+      break;
+   }
+   case SM5_OP_DMOVC: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &s0) ||
+          !sm5_parse_operand(c, &s1) || !sm5_parse_operand(c, &s2))
+         return false;
+      nir_def *cond4 = sm5_load_src(c, &s0, true);
+      nir_def *a[2], *bv[2];
+      sm5_load_src_f64(c, &s1, a);
+      sm5_load_src_f64(c, &s2, bv);
+      nir_def *c0 = nir_ine_imm(b, nir_channel(b, cond4, 0), 0);
+      nir_def *c1 = nir_ine_imm(b, nir_channel(b, cond4,
+                                               (d0.write_mask == 0xcu) ? 0 : 1), 0);
+      sm5_store_dst_f64(c, &d0,
+                        nir_bcsel(b, c0, a[0], bv[0]),
+                        nir_bcsel(b, c1, a[1], bv[1]));
+      break;
+   }
+   case SM5_OP_DADD:
+   case SM5_OP_DMUL:
+   case SM5_OP_DDIV:
+   case SM5_OP_DMIN:
+   case SM5_OP_DMAX: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &s0) ||
+          !sm5_parse_operand(c, &s1))
+         return false;
+      nir_def *a[2], *bv[2], *r[2];
+      sm5_load_src_f64(c, &s0, a);
+      sm5_load_src_f64(c, &s1, bv);
+      uint8_t m = d0.write_mask ? d0.write_mask : 0xfu;
+      for (unsigned k = 0; k < 2; ++k) {
+         bool need = (k == 0) ? ((m & 0x3u) != 0) : ((m & 0xcu) != 0);
+         if (!need) {
+            r[k] = nir_imm_int64(b, 0);
+         } else if (op == SM5_OP_DADD) {
+            r[k] = sm5_fp64_add(b, a[k], bv[k]);
+         } else if (op == SM5_OP_DMUL) {
+            r[k] = sm5_fp64_mul(b, a[k], bv[k]);
+         } else if (op == SM5_OP_DDIV) {
+            r[k] = sm5_fp64_div(b, a[k], bv[k]);
+         } else {
+            r[k] = sm5_fp64_min_max(b, op == SM5_OP_DMAX, a[k], bv[k]);
+         }
+      }
+      sm5_store_dst_f64(c, &d0, r[0], r[1]);
+      break;
+   }
+   case SM5_OP_DFMA: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &s0) ||
+          !sm5_parse_operand(c, &s1) || !sm5_parse_operand(c, &s2))
+         return false;
+      nir_def *a[2], *bv[2], *cv[2], *r[2];
+      sm5_load_src_f64(c, &s0, a);
+      sm5_load_src_f64(c, &s1, bv);
+      sm5_load_src_f64(c, &s2, cv);
+      uint8_t m = d0.write_mask ? d0.write_mask : 0xfu;
+      for (unsigned k = 0; k < 2; ++k) {
+         bool need = (k == 0) ? ((m & 0x3u) != 0) : ((m & 0xcu) != 0);
+         r[k] = need ? sm5_fp64_add(b, sm5_fp64_mul(b, a[k], bv[k]), cv[k])
+                     : nir_imm_int64(b, 0);
+      }
+      sm5_store_dst_f64(c, &d0, r[0], r[1]);
+      break;
+   }
+   case SM5_OP_DRCP: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &s0))
+         return false;
+      nir_def *a[2], *r[2];
+      sm5_load_src_f64(c, &s0, a);
+      uint8_t m = d0.write_mask ? d0.write_mask : 0xfu;
+      r[0] = (m & 0x3u) ? sm5_fp64_rcp(b, a[0]) : nir_imm_int64(b, 0);
+      r[1] = (m & 0xcu) ? sm5_fp64_rcp(b, a[1]) : nir_imm_int64(b, 0);
+      sm5_store_dst_f64(c, &d0, r[0], r[1]);
+      break;
+   }
+   case SM5_OP_DEQ:
+   case SM5_OP_DNE:
+   case SM5_OP_DLT:
+   case SM5_OP_DGE: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &s0) ||
+          !sm5_parse_operand(c, &s1))
+         return false;
+      nir_def *a[2], *bv[2];
+      sm5_load_src_f64(c, &s0, a);
+      sm5_load_src_f64(c, &s1, bv);
+      nir_def *r0 = sm5_fp64_cmp(b, op, a[0], bv[0]);
+      nir_def *r1 = (util_bitcount(d0.write_mask) > 1)
+                       ? sm5_fp64_cmp(b, op, a[1], bv[1])
+                       : r0;
+      sm5_store_dst_f64_to_u32(c, &d0, r0, r1);
+      break;
+   }
+   case SM5_OP_DTOF:
+   case SM5_OP_DTOI:
+   case SM5_OP_DTOU: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &s0))
+         return false;
+      nir_def *a[2];
+      sm5_load_src_f64(c, &s0, a);
+      bool need1 = util_bitcount(d0.write_mask) > 1;
+      nir_def *r0 = (op == SM5_OP_DTOF) ? sm5_fp64_dtof(b, a[0])
+                  : (op == SM5_OP_DTOI) ? sm5_fp64_dtoi(b, a[0])
+                                        : sm5_fp64_dtou(b, a[0]);
+      nir_def *r1 = !need1 ? r0
+                  : (op == SM5_OP_DTOF) ? sm5_fp64_dtof(b, a[1])
+                  : (op == SM5_OP_DTOI) ? sm5_fp64_dtoi(b, a[1])
+                                        : sm5_fp64_dtou(b, a[1]);
+      sm5_store_dst_f64_to_u32(c, &d0, r0, r1);
+      break;
+   }
+   case SM5_OP_FTOD:
+   case SM5_OP_ITOD:
+   case SM5_OP_UTOD: {
+      if (!sm5_parse_operand(c, &d0) || !sm5_parse_operand(c, &s0))
+         return false;
+      nir_def *v4 = sm5_load_src(c, &s0, op != SM5_OP_FTOD);
+      uint8_t m = d0.write_mask ? d0.write_mask : 0xfu;
+      nir_def *s_lo = nir_channel(b, v4, 0);
+      nir_def *s_hi = nir_channel(b, v4, (m == 0xcu) ? 0 : 1);
+      nir_def *r0 = (m & 0x3u)
+                       ? ((op == SM5_OP_FTOD) ? sm5_fp64_ftod(b, s_lo)
+                        : (op == SM5_OP_ITOD) ? sm5_fp64_itod(b, s_lo)
+                                              : sm5_fp64_utod(b, s_lo))
+                       : nir_imm_int64(b, 0);
+      nir_def *r1 = (m & 0xcu)
+                       ? ((op == SM5_OP_FTOD) ? sm5_fp64_ftod(b, s_hi)
+                        : (op == SM5_OP_ITOD) ? sm5_fp64_itod(b, s_hi)
+                                              : sm5_fp64_utod(b, s_hi))
+                       : nir_imm_int64(b, 0);
+      sm5_store_dst_f64(c, &d0, r0, r1);
       break;
    }
 
@@ -3080,10 +4750,10 @@ sm5_translate_inst(struct sm5_ctx *c)
          sm5_fail(c, "UAV counter slot out of range");
          return false;
       }
-      uint32_t ssbo = AURORA_SSBO_UAV_COUNTER_BASE + u;
-      if (ssbo + 1u > c->nir->info.num_ssbos)
-         c->nir->info.num_ssbos = ssbo + 1u;
-      c->info.uav_counter_mask |= (1u << u);
+      uint32_t ssbo = 0;
+      if (!sm5_alloc_ssbo_slot(c, AURORA_SSBO_KIND_UAV_COUNTER, u, &ssbo))
+         return false;
+      c->info.uav_counter_mask |= (UINT64_C(1) << u);
       c->nir->info.writes_memory = true;
       int32_t delta = (op == SM5_OP_IMM_ATOMIC_ALLOC) ? 1 : -1;
       nir_def *old = nir_ssbo_atomic(b, 32, nir_imm_int(b, (int32_t)ssbo),
@@ -3092,7 +4762,7 @@ sm5_translate_inst(struct sm5_ctx *c)
       nir_def *res = (op == SM5_OP_IMM_ATOMIC_CONSUME)
                         ? nir_iadd_imm(b, old, -1)
                         : old;
-      sm5_store_dst(c, &dst_ret, nir_vec4(b, res, res, res, res), true);
+      sm5_store_dst(c, &dst_ret, nir_vec4(b, res, res, res, res), false);
       break;
    }
    case SM5_OP_IMM_ATOMIC_IADD:
@@ -3202,7 +4872,7 @@ sm5_translate_inst(struct sm5_ctx *c)
       break;
    }
    case SM5_OP_CONTINUE: {
-      nir_jump(b, nir_jump_continue);
+      sm5_emit_continue_jump(c);
       break;
    }
    case SM5_OP_CONTINUEC: {
@@ -3212,8 +4882,85 @@ sm5_translate_inst(struct sm5_ctx *c)
       nir_def *cond = sm5_decode_test_nz(tok0) ? nir_ine_imm(b, v, 0)
                                                : nir_ieq_imm(b, v, 0);
       nir_push_if(b, cond);
-      nir_jump(b, nir_jump_continue);
+      sm5_emit_continue_jump(c);
       nir_pop_if(b, NULL);
+      break;
+   }
+   case SM5_OP_CALL: {
+      if (!sm5_parse_operand(c, &s0))
+         return false;
+      if (!sm5_inline_label(c, s0.idx[0].imm))
+         return false;
+      break;
+   }
+   case SM5_OP_CALLC: {
+      if (!sm5_parse_operand(c, &s0) || !sm5_parse_operand(c, &s1))
+         return false;
+      nir_def *v = nir_channel(b, sm5_load_src(c, &s0, true), 0);
+      nir_def *cond = sm5_decode_test_nz(tok0) ? nir_ine_imm(b, v, 0)
+                                               : nir_ieq_imm(b, v, 0);
+      nir_push_if(b, cond);
+      bool ok = sm5_inline_label(c, s1.idx[0].imm);
+      nir_pop_if(b, NULL);
+      if (!ok)
+         return false;
+      break;
+   }
+   case SM5_OP_INTERFACE_CALL: {
+      uint32_t fn_idx = 0;
+      if (!sm5_read_u32(c, &fn_idx) || !sm5_parse_operand(c, &s0))
+         return false;
+      uint32_t iface_id = s0.idx[0].imm;
+      if (iface_id < SM5_MAX_INTERFACES && c->interfaces[iface_id].defined &&
+          c->interfaces[iface_id].num_tables > 0) {
+         struct sm5_iface_decl *ifc = &c->interfaces[iface_id];
+         if (ifc->num_tables == 1u) {
+            uint32_t ft_id = ifc->tables[0];
+            if (ft_id < SM5_MAX_FUNC_TABLES && c->func_tables[ft_id].defined &&
+                fn_idx < c->func_tables[ft_id].count) {
+               if (!sm5_inline_label(c, c->func_tables[ft_id].bodies[fn_idx]))
+                  return false;
+            }
+         } else {
+            /* Dynamic linkage dispatch: read runtime function-table ID (ft#)
+             * for this interface slot from reserved Gallium CB slot 14. */
+            c->info.uses_interfaces = true;
+            if (c->nir->info.num_ubos <= AURORA_IFACE_CB_SLOT)
+               c->nir->info.num_ubos = AURORA_IFACE_CB_SLOT + 1u;
+            nir_def *slot = nir_imm_int(b, (int32_t)ifc->slot_base);
+            if (s0.index_dim >= 2)
+               slot = nir_iadd(b, slot, sm5_eval_index(c, &s0.idx[1]));
+            nir_def *byte_off = nir_ishl_imm(b, slot, 2);
+            nir_def *ft_sel = nir_load_ubo(
+               b, 1, 32, nir_imm_int(b, (int32_t)AURORA_IFACE_CB_SLOT), byte_off,
+               .align_mul = 4, .align_offset = 0, .range_base = 0,
+               .range = AURORA_MAX_IFACE_SLOTS * 4u);
+            unsigned open_ifs = 0;
+            for (uint32_t k = 0; k < ifc->num_tables; ++k) {
+               uint32_t ft_id = ifc->tables[k];
+               if (k + 1u < ifc->num_tables) {
+                  nir_push_if(b, nir_ieq_imm(b, ft_sel, (int32_t)ft_id));
+                  if (ft_id < SM5_MAX_FUNC_TABLES &&
+                      c->func_tables[ft_id].defined &&
+                      fn_idx < c->func_tables[ft_id].count) {
+                     if (!sm5_inline_label(c, c->func_tables[ft_id].bodies[fn_idx]))
+                        return false;
+                  }
+                  nir_push_else(b, NULL);
+                  open_ifs++;
+               } else {
+                  if (ft_id < SM5_MAX_FUNC_TABLES &&
+                      c->func_tables[ft_id].defined &&
+                      fn_idx < c->func_tables[ft_id].count) {
+                     if (!sm5_inline_label(c, c->func_tables[ft_id].bodies[fn_idx]))
+                        return false;
+                  }
+               }
+            }
+            while (open_ifs--)
+               nir_pop_if(b, NULL);
+         }
+      }
       break;
    }
    case SM5_OP_SWITCH: {
@@ -3227,13 +4974,18 @@ sm5_translate_inst(struct sm5_ctx *c)
       nir_variable *matched =
          nir_local_variable_create(b->impl, glsl_bool_type(), "sw_matched");
       nir_store_var(b, matched, nir_imm_false(b), 1);
+      nir_variable *sw_cont =
+         nir_local_variable_create(b->impl, glsl_bool_type(), "sw_cont");
+      nir_store_var(b, sw_cont, nir_imm_false(b), 1);
       nir_loop *loop = nir_push_loop(b);
-      c->cf[c->cf_depth++] = (struct sm5_cf_frame){
-         .kind = SM5_CF_SWITCH,
-         .loop = loop,
-         .sw_val = sv,
-         .sw_matched = matched,
-      };
+      struct sm5_cf_frame *f = &c->cf[c->cf_depth++];
+      memset(f, 0, sizeof(*f));
+      f->kind = SM5_CF_SWITCH;
+      f->loop = loop;
+      f->sw_val = sv;
+      f->sw_matched = matched;
+      f->sw_continue = sw_cont;
+      sm5_prescan_switch_cases(c, inst_end, f);
       break;
    }
    case SM5_OP_CASE: {
@@ -3260,7 +5012,11 @@ sm5_translate_inst(struct sm5_ctx *c)
       }
       struct sm5_cf_frame *f = &c->cf[c->cf_depth - 1];
       sm5_close_switch_case(c, f);
-      f->sw_cur_if = nir_push_if(b, nir_imm_true(b));
+      nir_def *no_case = nir_imm_true(b);
+      for (unsigned i = 0; i < f->sw_num_cases; ++i)
+         no_case = nir_iand(b, no_case, nir_ine_imm(b, f->sw_val, (int32_t)f->sw_cases[i]));
+      nir_def *cond = nir_ior(b, nir_load_var(b, f->sw_matched), no_case);
+      f->sw_cur_if = nir_push_if(b, cond);
       nir_store_var(b, f->sw_matched, nir_imm_true(b), 1);
       f->sw_in_case = true;
       break;
@@ -3270,10 +5026,15 @@ sm5_translate_inst(struct sm5_ctx *c)
          sm5_fail(c, "unmatched endswitch");
          return false;
       }
-      struct sm5_cf_frame *f = &c->cf[--c->cf_depth];
-      sm5_close_switch_case(c, f);
+      struct sm5_cf_frame f = c->cf[--c->cf_depth];
+      sm5_close_switch_case(c, &f);
       nir_jump(b, nir_jump_break);
-      nir_pop_loop(b, f->loop);
+      nir_pop_loop(b, f.loop);
+      if (f.sw_used_continue) {
+         nir_push_if(b, nir_load_var(b, f.sw_continue));
+         sm5_emit_continue_jump(c);
+         nir_pop_if(b, NULL);
+      }
       break;
    }
    /* --- Geometry Shader Emit / Cut --- */
@@ -3318,11 +5079,13 @@ sm5_translate_inst(struct sm5_ctx *c)
    }
 
    case SM5_OP_RET: {
-      if (c->stage == MESA_SHADER_TESS_CTRL && c->hs_phase_loop) {
+      if (c->call_depth > 0) {
+         nir_jump(b, nir_jump_break);
+      } else if (c->stage == MESA_SHADER_TESS_CTRL && c->hs_phase_loop) {
          if (c->hs_phase == SM5_HS_PHASE_CP)
             sm5_hs_flush_cp_outputs(c);
          nir_jump(b, nir_jump_break);
-      } else if (inst_end < c->num_dwords) {
+      } else if (inst_end < c->main_end_pos) {
          /* Early return: flush accumulated outputs first (except GS), then jump return.
           * nir_lower_returns() lowers this cleanly at the end of translation. */
          if (c->stage != MESA_SHADER_GEOMETRY)
@@ -3338,7 +5101,9 @@ sm5_translate_inst(struct sm5_ctx *c)
       nir_def *cond = sm5_decode_test_nz(tok0) ? nir_ine_imm(b, v, 0)
                                                : nir_ieq_imm(b, v, 0);
       nir_push_if(b, cond);
-      if (c->stage == MESA_SHADER_TESS_CTRL && c->hs_phase_loop) {
+      if (c->call_depth > 0) {
+         nir_jump(b, nir_jump_break);
+      } else if (c->stage == MESA_SHADER_TESS_CTRL && c->hs_phase_loop) {
          if (c->hs_phase == SM5_HS_PHASE_CP)
             sm5_hs_flush_cp_outputs(c);
          nir_jump(b, nir_jump_break);
@@ -3426,17 +5191,33 @@ aurora_sm5_to_nir_ex(const uint32_t *code, size_t max_dwords,
    for (unsigned i = 0; i < num_in_sig; ++i) {
       uint32_t reg = in_sig[i].reg;
       if (reg < SM5_MAX_IO_REGS) {
-         c->inputs[reg].mask |= in_sig[i].mask;
-         if (in_sig[i].sysval)
-            c->inputs[reg].sysval = (enum sm5_sysval_name)in_sig[i].sysval;
+         uint8_t m = in_sig[i].mask ? in_sig[i].mask : 0xfu;
+         c->inputs[reg].mask |= m;
+         if (in_sig[i].sysval) {
+            enum sm5_sysval_name sv = (enum sm5_sysval_name)in_sig[i].sysval;
+            c->inputs[reg].sysval = sv;
+            if (stage == MESA_SHADER_FRAGMENT && sv == SM5_NAME_SAMPLE_INDEX)
+               c->nir->info.fs.uses_sample_shading = true;
+            for (unsigned k = 0; k < 4; ++k) {
+               if (m & (1u << k))
+                  c->inputs[reg].comp_sysval[k] = sv;
+            }
+         }
       }
    }
    for (unsigned i = 0; i < num_out_sig; ++i) {
       uint32_t reg = out_sig[i].reg;
       if (reg < SM5_MAX_IO_REGS) {
-         c->outputs[reg].mask |= out_sig[i].mask;
-         if (out_sig[i].sysval)
-            c->outputs[reg].sysval = (enum sm5_sysval_name)out_sig[i].sysval;
+         uint8_t m = out_sig[i].mask ? out_sig[i].mask : 0xfu;
+         c->outputs[reg].mask |= m;
+         if (out_sig[i].sysval) {
+            enum sm5_sysval_name sv = (enum sm5_sysval_name)out_sig[i].sysval;
+            c->outputs[reg].sysval = sv;
+            for (unsigned k = 0; k < 4; ++k) {
+               if (m & (1u << k))
+                  c->outputs[reg].comp_sysval[k] = sv;
+            }
+         }
       }
    }
    for (unsigned i = 0; i < num_patch_sig; ++i) {
@@ -3473,7 +5254,13 @@ aurora_sm5_to_nir_ex(const uint32_t *code, size_t max_dwords,
       }
    }
 
-   while (c->pos < c->num_dwords && !c->failed) {
+   /* Rasterizer Ordered Views: open top-level invocation interlock in FS. */
+   if (stage == MESA_SHADER_FRAGMENT && c->has_rov) {
+      c->info.uses_rov = true;
+      nir_begin_invocation_interlock(&c->b);
+   }
+
+   while (c->pos < c->main_end_pos && !c->failed) {
       if (!sm5_translate_inst(c))
          goto fail;
    }
@@ -3482,6 +5269,8 @@ aurora_sm5_to_nir_ex(const uint32_t *code, size_t max_dwords,
       sm5_fail(c, "unclosed control flow block at end of shader");
       goto fail;
    }
+
+   sm5_ensure_clip_maps(c);
 
    if (stage == MESA_SHADER_TESS_CTRL) {
       sm5_hs_close_current_phase(c);
@@ -3501,11 +5290,33 @@ aurora_sm5_to_nir_ex(const uint32_t *code, size_t max_dwords,
     * nir_lower_io itself with nir_lower_io_use_interpolated_input_intrinsics). */
    nir_shader *nir = c->nir;
    NIR_PASS(_, nir, nir_lower_returns);
+   if (stage == MESA_SHADER_FRAGMENT && c->has_rov) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+      nir_builder end_b = nir_builder_at(nir_after_impl(impl));
+      nir_end_invocation_interlock(&end_b);
+   }
+   {
+      /* AGX's agx_emit_jump() only handles nir_jump_break / nir_jump_halt, not
+       * nir_jump_continue. Eliminate all explicit continue jumps while all
+       * mutable state is still in function_temp vars (no loop header phis). */
+      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+      if (sm5_lower_loop_continues_cf(&impl->body)) {
+         nir_progress(true, impl, nir_metadata_none);
+         NIR_PASS(_, nir, nir_lower_reg_intrinsics_to_ssa);
+      }
+   }
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_dce);
    NIR_PASS(_, nir, nir_opt_constant_folding);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   if (c->num_out_clip || c->num_out_cull) {
+      nir->info.clip_distance_array_size = (uint8_t)c->num_out_clip;
+      nir->info.cull_distance_array_size = (uint8_t)c->num_out_cull;
+   } else if (c->num_in_clip || c->num_in_cull) {
+      nir->info.clip_distance_array_size = (uint8_t)c->num_in_clip;
+      nir->info.cull_distance_array_size = (uint8_t)c->num_in_cull;
+   }
 
    if (info_out)
       *info_out = c->info;

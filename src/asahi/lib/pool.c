@@ -256,13 +256,20 @@ agx_pool_upload_aligned_with_bo(struct agx_pool *pool, const void *data,
       memcpy(transfer.cpu, data, sz);
    if (*out_bo) {
       agx_bo_assert_range(*out_bo, transfer.gpu - (*out_bo)->va->addr, sz);
-      /* On D3DKMT, worker threads (e.g. BG/EOT shader compilation and descriptor
-       * uploads) write WC pools on a different CPU core than the queue submit
-       * thread; drain this PE's WC store buffer with an EL0 dsb sy now. */
-      if (agx_bo_sync_for_device(*out_bo,
-                                 transfer.gpu - (*out_bo)->va->addr, sz)) {
-         pool->failed = true;
-         return 0;
+      /* On D3DKMT, non-executable write-combined batch pools (e.g. Gallium
+       * batch->pool) are written on the submitting thread and drained once by
+       * the submit-time dsb sy in d3dkmt_submit() / d3dkmt_flush_ctx(),
+       * matching agx_pool_alloc_aligned(). Keep the immediate sync for
+       * WRITEBACK BOs (D3DKMTInvalidateCache) and for AGX_BO_EXEC pools (e.g.
+       * agx_bg_eot's shared device cache, which worker threads can populate on
+       * a different CPU core than the queue submit thread). */
+      if (!(pool->dev->is_d3dkmt &&
+            !((*out_bo)->flags & (AGX_BO_WRITEBACK | AGX_BO_EXEC)))) {
+         if (agx_bo_sync_for_device(*out_bo,
+                                    transfer.gpu - (*out_bo)->va->addr, sz)) {
+            pool->failed = true;
+            return 0;
+         }
       }
    }
    return transfer.gpu;

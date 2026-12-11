@@ -54,6 +54,9 @@ aurora_d3d12_files = files(
   'aurora_d3d12_shader.c',
   'aurora_d3d12_cmdlist.c',
   'aurora_d3d12_queue.c',
+  'aurora_d3d12_video.c',
+  'aurora_d3d12_rt.c',
+  'aurora_d3d12_rt_pipeline.c',
 )
 
 libaurora_d3d12 = static_library(

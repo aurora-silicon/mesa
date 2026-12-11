@@ -271,11 +271,15 @@ g17p_sample_shape(const nir_tex_instr *tex, bool m5, bool g17p)
     * (+8,+8) is 0x00080008), not in the compact SMP byte used after
     * agx_emit_tex() folds it.  Admit exactly that generated representation;
     * the backend later maps it to (y << 4) | x. */
-   /* C's texture lowering (generation 10) packs gather offsets like any
-    * other constant offset: compact (y << 4) | x. */
+   /* G17P (generation 9) keeps gather X/Y in separate 16-bit lanes
+    * (0x000y000x), whereas Gen10 (M5 and G18G) packs every constant offset
+    * as compact (y << 4) | x. Local-read shaders also call this helper with
+    * g17p=false on G17P, so accept either representation when !m5 && !g17p. */
    const bool valid_constant_offset =
       tex->op == nir_texop_tg4 && !m5
-         ? (constant_offset & ~0x000f000fu) == 0
+         ? (g17p ? (constant_offset & ~0x000f000fu) == 0
+                 : ((constant_offset & ~0x000f000fu) == 0 ||
+                    constant_offset <= 0xffu))
          : constant_offset <= (three_d ? 0xfffu : 0xffu);
    /* Native bank-6 minimum operands are grounded for 2D, 2D-array and 3D
     * fragment samples, and for biased cube samples. The shared texture lowering has already combined a

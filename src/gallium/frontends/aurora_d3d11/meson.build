@@ -15,23 +15,30 @@ aurora_d3d11_c_args = [
 
 libaurora_d3d11 = static_library(
   'aurora_d3d11',
-  files(
-    'sm5_to_nir.c',
-    'aurora_format.c',
-    'aurora_adapter.c',
-    'aurora_resource.c',
-    'aurora_state.c',
-    'aurora_view_shader_query.c',
-    'aurora_dxgi.c',
-    'aurora_video.c',
-  ),
+  [
+    files(
+      'sm5_to_nir.c',
+      'aurora_format.c',
+      'aurora_adapter.c',
+      'aurora_resource.c',
+      'aurora_state.c',
+      'aurora_view_shader_query.c',
+      'aurora_dxgi.c',
+      'aurora_perfstats.c',
+      'aurora_video.c',
+      'aurora_video_bo.c',
+    ),
+    libagx_shaders[0],
+  ],
   c_args : aurora_d3d11_c_args,
   include_directories : [
-    inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_drivers,
+    inc_include, inc_src, inc_asahi, inc_gallium, inc_gallium_aux, inc_gallium_drivers,
+    include_directories('../../../asahi/libagx'),
   ],
   dependencies : [
     idep_nir_headers,
     idep_mesautil,
+    idep_agx_pack,
   ],
   gnu_symbol_visibility : 'hidden',
 )

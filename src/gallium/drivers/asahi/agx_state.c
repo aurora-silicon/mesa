@@ -1728,7 +1728,7 @@ agx_upload_depth_bias(struct agx_batch *batch,
       util_dynarray_grow_bytes(&batch->depth_bias, 1, AGX_DEPTH_BIAS_LENGTH);
 
    agx_pack(ptr, DEPTH_BIAS, cfg) {
-      cfg.depth_bias = rast->offset_units * 2.0f;
+      cfg.depth_bias = agx_rast_isp_depth_bias(rast);
       cfg.slope_scale = rast->offset_scale;
       cfg.clamp = rast->offset_clamp;
    }
@@ -5082,6 +5082,10 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
    so->info.writes_memory = nir->info.writes_memory;
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      if (nir->info.fs.uses_sample_qualifier ||
+          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID) ||
+          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS))
+         nir->info.fs.uses_sample_shading = true;
       so->info.uses_fbfetch = nir->info.fs.uses_fbfetch_output;
       so->info.uses_sample_shading = nir->info.fs.uses_sample_shading;
       so->info.writes_memory = nir->info.writes_memory;
@@ -7797,7 +7801,7 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
    batch->stage_uniforms[stage].texture_base = T_tex.gpu;
 
    if (agx_chip_agx3_path(dev->chip)) {
-      for (unsigned i = 0; i < PIPE_MAX_SAMPLERS; ++i)
+      for (unsigned i = 0; i < ARRAY_SIZE(batch->stage_uniforms[stage].texture_handle); ++i)
          batch->stage_uniforms[stage].texture_handle[i] = i;
    }
 }
@@ -8353,6 +8357,7 @@ struct agx_g17p_graphics_template {
    struct agx_g17p_graphics_template *next;
    struct agx3_g17p_graphics_program_desc desc;
    struct agx3_ioto_uniform_range ranges[AGX3_G17P_GRAPHICS_MAX_RANGES];
+   struct agx3_cprog_inputs cprog_inputs;
    struct agx3_g17p_graphics_program_template program;
    bool has_plan;
    struct hk_g17p_patch_plan plan;
@@ -8365,9 +8370,12 @@ static inline bool
 agx_g17p_graphics_desc_supports_plan(
    const struct agx3_g17p_graphics_program_desc *desc)
 {
+   /* Constant programs using an absolute branch (and inline constant programs)
+    * do not depend on program_va, so uniform-range LDIMM patching produces the
+    * exact same bytes as full relocation. */
    return !desc->preshader && !desc->preloaded_root &&
-          !desc->constant_program.code_size &&
-          !(desc->cprog_inputs && desc->cprog_inputs->count);
+          (!desc->constant_program.code_size ||
+           desc->constant_program.absolute_branch);
 }
 
 static inline bool
@@ -8386,7 +8394,30 @@ agx_g17p_graphics_template_matches_shape(
        a->colour_classes != desc->colour_classes ||
        a->imageblock.sample_size_B != desc->imageblock.sample_size_B ||
        a->imageblock.nr_samples != desc->imageblock.nr_samples ||
-       a->imageblock.tile_size_px != desc->imageblock.tile_size_px)
+       a->imageblock.tile_size_px != desc->imageblock.tile_size_px ||
+       a->constant_program.code_size != desc->constant_program.code_size)
+      return false;
+
+   if (desc->constant_program.code_size &&
+       (a->constant_program.code_va != desc->constant_program.code_va ||
+        a->constant_program.code != desc->constant_program.code ||
+        a->constant_program.force_external !=
+           desc->constant_program.force_external ||
+        a->constant_program.request_prelude !=
+           desc->constant_program.request_prelude ||
+        a->constant_program.suppress_prelude !=
+           desc->constant_program.suppress_prelude ||
+        a->constant_program.absolute_branch !=
+           desc->constant_program.absolute_branch))
+      return false;
+
+   static const struct agx3_cprog_inputs empty_inputs;
+   const struct agx3_cprog_inputs *ai =
+      a->cprog_inputs ? a->cprog_inputs : &empty_inputs;
+   const struct agx3_cprog_inputs *bi =
+      desc->cprog_inputs ? desc->cprog_inputs : &empty_inputs;
+   if (ai->count != bi->count || ai->storage_bytes != bi->storage_bytes ||
+       (ai->count && memcmp(ai->halves, bi->halves, sizeof(ai->halves))))
       return false;
 
    for (unsigned i = 0; i < desc->uniform_range_count; ++i) {
@@ -8423,8 +8454,8 @@ agx_g17p_graphics_template_emit_plan(
 
    /* Patch in cached stack memory before one sequential write into the
     * write-combined pipeline pool for ordinary program sizes. */
-   if (likely(len <= 512)) {
-      uint8_t buf[512];
+   if (likely(len <= 1024)) {
+      uint8_t buf[1024];
       memcpy(buf, entry->program.program.bytes, len);
       hk_g17p_patch_plan_apply(&entry->plan, ranges, buf);
       memcpy(output, buf, len);
@@ -8535,6 +8566,10 @@ agx_g17p_graphics_program_generate_cached(
    memcpy(entry->ranges, desc->uniform_ranges,
           desc->uniform_range_count * sizeof(entry->ranges[0]));
    entry->desc.uniform_ranges = entry->ranges;
+   if (desc->cprog_inputs) {
+      entry->cprog_inputs = *desc->cprog_inputs;
+      entry->desc.cprog_inputs = &entry->cprog_inputs;
+   }
 
    /* A layout whose ranges keep moving relative to each other gets one
     * address-independent template (each range its own 8-byte LDIMM base),
@@ -8941,16 +8976,34 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
       },
    };
 
+   if (fs_cprog) {
+      const uint8_t *cprog_code = agx_bo_map(cs->bo);
+      if (!cprog_code)
+         return 0;
+      /* As hk_upload_g17p_graphics_program(): the main shader's own upload
+       * holds the constant program; linking relocates only the main part. */
+      const struct agx_shader_info *pi = &cs->b.info;
+      desc.constant_program = (struct agx_ioto_constant_program){
+         .code = cprog_code + pi->preamble_offset,
+         .code_size = pi->preamble_size,
+         .code_va = cs->bo->va->addr + pi->preamble_offset,
+         .absolute_branch = true,
+         .request_prelude = pi->agx3_preamble_uniform_inputs,
+      };
+      if (pi->agx3_preamble_tps_inputs)
+         desc.cprog_inputs = &pi->agx3_preamble_inputs;
+   }
+
    struct agx_bo *program_bo = NULL;
    struct agx_ptr t;
    size_t program_length = 0;
 
-   /* Without a constant program suffix, relocation does not depend on
-    * program_va. Try the cached patch plan before computing a conservative size
-    * bound so plan hits allocate the exact program size with no 6 KiB staging
-    * buffer. */
+   /* Absolute-branch constant programs (and non-cprog programs) do not depend
+    * on program_va. Try the cached patch plan before reserving a conservative
+    * size bound so plan hits allocate the exact program size without reserving
+    * 12 KiB or invoking template relocation. */
    bool relocated = false;
-   if (!fs_cprog && linked->g17p_graphics_templates) {
+   if (linked->g17p_graphics_templates) {
       const struct agx_g17p_graphics_template *plan =
          agx_g17p_graphics_program_find_plan(linked, &desc);
       if (plan) {
@@ -8975,15 +9028,12 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
                                              &capacity))
          return 0;
 
-      const uint8_t *cprog_code = NULL;
       if (fs_cprog) {
-         cprog_code = agx_bo_map(cs->bo);
-         if (!cprog_code)
-            return 0;
          /* The bound above excludes the constant program's TPS input copies,
           * prelude, and branch (agx3_g17p_graphics_program_generate()).
           * Reserve the full maximum program size, matching
-          * agx_build_native_g17g_graphics_program(). */
+          * agx_build_native_g17g_graphics_program(), then rewind unused tail
+          * bytes below once program_length is known. */
          capacity = AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE;
       }
 
@@ -8994,24 +9044,13 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
          return 0;
 
       desc.program_va = t.gpu;
-      if (fs_cprog) {
-         /* As hk_upload_g17p_graphics_program(): the main shader's own upload
-          * holds the constant program; linking relocates only the main part. */
-         const struct agx_shader_info *pi = &cs->b.info;
-         desc.constant_program = (struct agx_ioto_constant_program){
-            .code = cprog_code + pi->preamble_offset,
-            .code_size = pi->preamble_size,
-            .code_va = cs->bo->va->addr + pi->preamble_offset,
-            .absolute_branch = true,
-            .request_prelude = pi->agx3_preamble_uniform_inputs,
-         };
-         if (pi->agx3_preamble_tps_inputs)
-            desc.cprog_inputs = &pi->agx3_preamble_inputs;
-      }
 
       if (!agx_g17p_graphics_program_cached(dev->chip, linked, &desc, t.cpu,
                                             capacity, &program_length))
          return 0;
+
+      agx_pool_rewind(&batch->pipeline_pool, program_bo, t.gpu, capacity,
+                      program_length, AGX_IOTO_PROGRAM_ALIGNMENT);
    }
 
    agx_bo_assert_range(program_bo, t.gpu - program_bo->va->addr,
@@ -9380,6 +9419,10 @@ agx_build_agx3_graphics_program(struct agx_batch *batch,
          AGX3_PROGRAM_REFUSE("Ioto program generation");
       }
       memcpy(t.cpu, program.bytes, program.length);
+      if (!cached) {
+         agx_pool_rewind(&batch->pipeline_pool, program_bo, t.gpu, capacity,
+                         program.length, AGX_IOTO_PROGRAM_ALIGNMENT);
+      }
       program_length = program.length;
       if (dev->chip == AGX_CHIP_G18G) {
          agx_g18_note_program(batch, desc.fragment, linked->nr_gprs,
@@ -9906,6 +9949,10 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
    }
 
    memcpy(t.cpu, program.bytes, program.length);
+   if (!cached) {
+      agx_pool_rewind(&batch->pipeline_pool, program_bo, t.gpu, capacity,
+                      program.length, AGX_IOTO_PROGRAM_ALIGNMENT);
+   }
    if (
 #ifdef _WIN32
        !(dev->is_d3dkmt && !(program_bo->flags & AGX_BO_WRITEBACK)) &&
@@ -14129,7 +14176,7 @@ agx_native_g17g_viewport_scissor_records(struct agx_batch *batch,
    /* As on AGX2: twice the units, the slope scale and the clamp. The
     * graphics record enables it only for triangles with a bias. */
    const struct agx_ppp_hal300_depth_bias_record_fields bias_fields = {
-      .depth_bias_raw = fui(rast->depth_bias ? rast->base.offset_units * 2.0f : 0.0f),
+      .depth_bias_raw = fui(rast->depth_bias ? agx_rast_isp_depth_bias(&rast->base) : 0.0f),
       .slope_scale_raw = fui(rast->depth_bias ? rast->base.offset_scale : 0.0f),
       .clamp_raw = fui(rast->depth_bias ? rast->base.offset_clamp : 0.0f),
    };
@@ -14865,8 +14912,16 @@ agx_g17p_draw_state(struct agx_batch *batch,
    state->scissor_enable = true;
    state->depth_bias_enable =
       rast->depth_bias && state->object_type == AGX_OBJECT_TYPE_TRIANGLE;
+   /* An absolute (unscaled) constant bias moves the viewport's z translate
+    * instead: the shift lands after clipping and inside the unchanged min/max
+    * z clamp, as the API's bias does, and does not depend on the primitive's
+    * depth exponent the way the ISP's Z32F unit does. */
+   float z_shift = 0.0f;
    if (state->depth_bias_enable) {
-      state->depth_bias_raw = fui(rast->base.offset_units * 2.0f);
+      z_shift = agx_rast_depth_bias_shift(&rast->base);
+      state->depth_bias_raw = fui(rast->base.offset_units_unscaled
+                                     ? 0.0f
+                                     : agx_rast_isp_depth_bias(&rast->base));
       state->slope_scale_raw = fui(rast->base.offset_scale);
       state->depth_bias_clamp_raw = fui(rast->base.offset_clamp);
    }
@@ -14893,8 +14948,9 @@ agx_g17p_draw_state(struct agx_batch *batch,
             .scale_x = fui(vp->scale[0]),
             .translate_y = fui(vp->translate[1]),
             .scale_y = fui(vp->scale[1]),
-            .translate_z = fui(halfz ? vp->translate[2]
-                                     : vp->translate[2] - vp->scale[2]),
+            .translate_z = fui((halfz ? vp->translate[2]
+                                      : vp->translate[2] - vp->scale[2]) +
+                               z_shift),
             .scale_z = fui(halfz ? vp->scale[2] : vp->scale[2] * 2.0f),
          },
       };
@@ -14911,14 +14967,83 @@ agx_g17p_emit_bind_state(struct agx_batch *batch, uint8_t *out,
    if (!agx_chip_native_agx3(dev->chip) || !draw_state_offset)
       return NULL;
 
+   const uint32_t fs_only_mask =
+      AGX_DIRTY_VS | AGX_DIRTY_VERTEX | AGX_DIRTY_FS |
+      AGX_DIRTY_BLEND_COLOR | AGX_DIRTY_SAMPLE_MASK;
+   const unsigned batch_idx = agx_batch_idx(batch);
+   const uint64_t batch_gen = ctx->batches.generation[batch_idx];
+   struct agx_compiled_shader *launched_fs = agx_fs_launch_shader(ctx);
+   const bool has_oq = ctx->active_queries && ctx->occlusion_query;
+
+   /* Fast path for PS-only / VS+PS descriptor updates: every fixed-function
+    * and viewport input matches the cached CPU state block, so rebuild only
+    * the fragment program, repack the 28-byte fragment record, and reuse the
+    * cached viewport payload, scissor/depth-bias entries, and selector. */
+   if (!(ctx->dirty & ~fs_only_mask) && !has_oq &&
+       ctx->g17p_bind_cache.batch == batch &&
+       ctx->g17p_bind_cache.batch_generation == batch_gen &&
+       ctx->g17p_bind_cache.vs == vs &&
+       ctx->g17p_bind_cache.fs == ctx->fs &&
+       ctx->g17p_bind_cache.launched_fs == launched_fs &&
+       ctx->g17p_bind_cache.linked_fs == ctx->linked.fs &&
+       ctx->g17p_bind_cache.varying_table == batch->varyings &&
+       ctx->g17p_bind_cache.varying_counts_32 ==
+          batch->linked_varyings.counts_32.opaque[0] &&
+       ctx->g17p_bind_cache.varying_counts_16 ==
+          batch->linked_varyings.counts_16.opaque[0] &&
+       ctx->g17p_bind_cache.generate_primitive_id ==
+          batch->generate_primitive_id &&
+       ctx->g17p_bind_cache.reduced_prim == batch->reduced_prim &&
+       !ctx->g17p_bind_cache.has_occlusion_query &&
+       ctx->g17p_bind_cache.viewport.length > 0) {
+      uint64_t fragment_program = 0;
+      agx_build_pipeline(batch, launched_fs, ctx->linked.fs,
+                         MESA_SHADER_FRAGMENT, 0, 0, &fragment_program, NULL);
+      if (agx_drop_for_null_g17p_program(ctx, ctx->fs, fragment_program,
+                                         "fragment", NULL))
+         return NULL;
+
+      struct agx_ppp_hal200_fragment_fields fs_fields =
+         ctx->g17p_bind_cache.fs_fields;
+      fs_fields.stage_program = fragment_program;
+      struct agx_ppp_hal200_graphics_core fs_record;
+      if (!agx_ppp_hal200_fragment_core_pack(dev->chip, &fs_fields,
+                                             &fs_record) ||
+          fs_record.length > AGX_G17P_BIND_GROUP_BYTES)
+         return NULL;
+
+      memcpy(ctx->g17p_bind_cache.bind_group, fs_record.bytes,
+             fs_record.length);
+      const size_t vp_len = ctx->g17p_bind_cache.viewport.length;
+      const size_t state_size = agx_g17p_bind_state_size(vp_len);
+      struct agx_ptr block =
+         agx_pool_alloc_aligned(&batch->pool, state_size, 64);
+      uint64_t compact_state;
+      struct agx_g17p_bind_state_upload uploaded;
+      if (!state_size || !block.cpu ||
+          !agx_gallium_vdm_compact(batch, block.gpu, &compact_state) ||
+          !agx_g17p_upload_bind_state(
+             block.cpu, state_size, compact_state,
+             ctx->g17p_bind_cache.bind_group,
+             ctx->g17p_bind_cache.viewport.bytes, vp_len,
+             ctx->g17p_bind_cache.varying_counts_32,
+             ctx->g17p_bind_cache.varying_counts_16, &uploaded))
+         return NULL;
+
+      *draw_state_offset = ctx->g17p_bind_cache.draw_state_offset;
+      memcpy(out, uploaded.tail.bytes, uploaded.tail.length);
+      return out + uploaded.tail.length;
+   }
+
+   ctx->g17p_bind_cache.batch = NULL;
+
    struct agx_hal200_draw_state state;
    agx_g17p_draw_state(batch, vs, &state);
 
-   agx_build_pipeline(batch, agx_fs_launch_shader(ctx), ctx->linked.fs,
+   agx_build_pipeline(batch, launched_fs, ctx->linked.fs,
                       MESA_SHADER_FRAGMENT, 0, 0, &state.fragment_program,
                       NULL);
-   if (state.fragment_program && ctx->active_queries &&
-       ctx->occlusion_query) {
+   if (state.fragment_program && has_oq) {
       state.occlusion_mode =
          ctx->occlusion_query->type == PIPE_QUERY_OCCLUSION_COUNTER
             ? AGX_VISIBILITY_MODE_COUNTING
@@ -14934,15 +15059,27 @@ agx_g17p_emit_bind_state(struct agx_batch *batch, uint8_t *out,
       return NULL;
 
    /* The scissor and depth-bias records have always joined the batch before
-    * the checks that can still drop this draw. */
-   uint8_t *scissors = util_dynarray_grow_bytes(
-      &batch->scissor, viewport_count, sizeof(packed.scissors[0]));
-   uint8_t *depth_bias = util_dynarray_grow_bytes(
-      &batch->depth_bias, viewport_count, sizeof(packed.depth_bias[0]));
-   memcpy(scissors, packed.scissors,
-          viewport_count * sizeof(packed.scissors[0]));
-   memcpy(depth_bias, packed.depth_bias,
-          viewport_count * sizeof(packed.depth_bias[0]));
+    * the checks that can still drop this draw. Deduplicate identical
+    * consecutive entries so repeated state emits reuse the trailing index. */
+   const size_t scissor_bytes = viewport_count * sizeof(packed.scissors[0]);
+   const size_t depth_bias_bytes =
+      viewport_count * sizeof(packed.depth_bias[0]);
+   if (batch->scissor.size < scissor_bytes ||
+       memcmp((const uint8_t *)batch->scissor.data + batch->scissor.size -
+                 scissor_bytes,
+              packed.scissors, scissor_bytes) != 0) {
+      uint8_t *scissors = util_dynarray_grow_bytes(
+         &batch->scissor, viewport_count, sizeof(packed.scissors[0]));
+      memcpy(scissors, packed.scissors, scissor_bytes);
+   }
+   if (batch->depth_bias.size < depth_bias_bytes ||
+       memcmp((const uint8_t *)batch->depth_bias.data +
+                 batch->depth_bias.size - depth_bias_bytes,
+              packed.depth_bias, depth_bias_bytes) != 0) {
+      uint8_t *depth_bias = util_dynarray_grow_bytes(
+         &batch->depth_bias, viewport_count, sizeof(packed.depth_bias[0]));
+      memcpy(depth_bias, packed.depth_bias, depth_bias_bytes);
+   }
 
    if (agx_drop_for_null_g17p_program(ctx, ctx->fs, state.fragment_program,
                                       "fragment", NULL) ||
@@ -14967,6 +15104,30 @@ agx_g17p_emit_bind_state(struct agx_batch *batch, uint8_t *out,
           indices.cpu, 8, compact_indices, batch->scissor.size,
           batch->depth_bias.size, viewport_count, draw_state_offset))
       return NULL;
+
+   struct agx_ppp_hal200_fragment_fields fs_fields;
+   if (!has_oq &&
+       agx_hal200_draw_state_fragment_fields(dev->chip, &state, &fs_fields)) {
+      ctx->g17p_bind_cache.batch = batch;
+      ctx->g17p_bind_cache.batch_generation = batch_gen;
+      ctx->g17p_bind_cache.vs = vs;
+      ctx->g17p_bind_cache.fs = ctx->fs;
+      ctx->g17p_bind_cache.launched_fs = launched_fs;
+      ctx->g17p_bind_cache.linked_fs = ctx->linked.fs;
+      ctx->g17p_bind_cache.varying_table = batch->varyings;
+      ctx->g17p_bind_cache.fs_fields = fs_fields;
+      memcpy(ctx->g17p_bind_cache.bind_group, packed.bind_group,
+             sizeof(ctx->g17p_bind_cache.bind_group));
+      ctx->g17p_bind_cache.viewport = packed.viewport;
+      ctx->g17p_bind_cache.varying_counts_32 = packed.varying_counts_32;
+      ctx->g17p_bind_cache.varying_counts_16 = packed.varying_counts_16;
+      ctx->g17p_bind_cache.draw_state_offset = *draw_state_offset;
+      ctx->g17p_bind_cache.generate_primitive_id = batch->generate_primitive_id;
+      ctx->g17p_bind_cache.reduced_prim = batch->reduced_prim;
+      ctx->g17p_bind_cache.has_occlusion_query = false;
+   } else {
+      ctx->g17p_bind_cache.batch = NULL;
+   }
 
    memcpy(out, tail.bytes, tail.length);
    return out + tail.length;
@@ -15068,7 +15229,7 @@ agx_g17g_viewport_scissor_records(struct agx_batch *batch,
     */
    const bool bias_active = dev->chip == AGX_CHIP_G18G && rast->depth_bias &&
       (rast->base.offset_units != 0.0f || rast->base.offset_scale != 0.0f);
-   float bias = bias_active ? rast->base.offset_units * 2.0f : 0.0f;
+   float bias = bias_active ? agx_rast_isp_depth_bias(&rast->base) : 0.0f;
    if (bias_active && batch->key.zsbuf.texture &&
        agx_resource(batch->key.zsbuf.texture)->layout.format == PIPE_FORMAT_Z16_UNORM) {
       /* Native G18 depth bias pairs integer ISP bias with normalized Z16 depth
@@ -19087,6 +19248,7 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
                   if (fast) {
                      if (unlikely(dev->debug & AGX_DBG_PERF))
                         ctx->perf.vs_emits++;
+                     clean->vs_root_size = 0;
                      clean->vs_root_valid = false;
                   }
                }
@@ -19132,6 +19294,7 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
                         if (fast) {
                            if (unlikely(dev->debug & AGX_DBG_PERF))
                               ctx->perf.vs_emits++;
+                           clean->vs_root_size = 0;
                            clean->vs_root_valid = false;
                         }
                      }
@@ -19682,6 +19845,10 @@ agx_draw_vbo_repeat(struct agx_context *ctx, const struct pipe_draw_info *info,
    batch->vdm.current = out;
    r->vdm_end = out;
    agx_dirty_reset_graphics(ctx);
+   /* A replayed draw rasterizes primitives like any other: count them, or a
+    * batch of many replays keeps the first draw's count and is submitted with
+    * DRM_ASAHI_RENDER_FEW_PRIMITIVES. */
+   agx_batch_note_draw_prims(batch, info, draw);
    batch->draws++;
 #ifdef _WIN32
    agx_batch_note_draw_y_bounds(batch);
@@ -21263,6 +21430,7 @@ agx_init_state_functions(struct pipe_context *ctx)
    ctx->sampler_view_release = u_default_sampler_view_release;
    ctx->resource_release = u_default_resource_release;
    ctx->draw_vbo = agx_draw_vbo;
+   ctx->draw_vbo_buffers = util_draw_vbo_buffers;
    ctx->launch_grid = agx_launch_grid;
    ctx->set_global_binding = agx_set_global_binding;
    ctx->texture_barrier = agx_texture_barrier;

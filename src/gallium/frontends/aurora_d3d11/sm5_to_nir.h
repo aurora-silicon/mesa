@@ -16,17 +16,29 @@
 extern "C" {
 #endif
 
-/* Gallium SSBO slot split:
- *   slots 0 .. AURORA_SSBO_UAV_COUNT-1         -> UAV raw/structured buffers u0..u7
- *   slots AURORA_SSBO_UAV_COUNTER_BASE .. 15   -> UAV hidden counter buffers u0..u7
- *   slots AURORA_SSBO_SRV_BASE .. 31           -> SRV raw/structured buffers t0..t15
+/* Dynamic per-shader Gallium SSBO mapping (total 32 = PIPE_MAX_SHADER_BUFFERS):
+ * Any combination of up to 32 raw/structured UAVs (u0..u63), hidden UAV
+ * counters (u0..u63), and raw/structured SRVs (t0..t127) used by a shader is
+ * packed compactly into Gallium SSBO slots 0 .. info.ssbo_count-1.
+ * Typed UAVs u0..u63 bind directly to Gallium shader image slots 0..63.
  */
-#define AURORA_SSBO_UAV_COUNT        8u
-#define AURORA_SSBO_UAV_COUNTER_BASE 8u
-#define AURORA_SSBO_SRV_BASE         16u
+#define AURORA_MAX_SSBOS             32u
 #define AURORA_MAX_SRV_SLOTS         128u
-#define AURORA_MAX_UAV_SLOTS         8u
+#define AURORA_MAX_UAV_SLOTS         64u
 #define AURORA_MAX_CB_SLOTS          14u
+#define AURORA_IFACE_CB_SLOT         14u
+#define AURORA_MAX_IFACE_SLOTS       256u
+
+enum aurora_sm5_ssbo_kind {
+   AURORA_SSBO_KIND_UAV = 0,
+   AURORA_SSBO_KIND_UAV_COUNTER = 1,
+   AURORA_SSBO_KIND_SRV = 2,
+};
+
+struct aurora_sm5_ssbo_binding {
+   uint8_t kind; /* enum aurora_sm5_ssbo_kind */
+   uint8_t slot; /* D3D u0..u63 or t0..t127 */
+};
 
 struct aurora_sm5_sig_elem {
    uint32_t reg;
@@ -36,15 +48,20 @@ struct aurora_sm5_sig_elem {
 
 struct aurora_sm5_info {
    mesa_shader_stage stage;
-   uint32_t srv_raw_or_struct_mask; /* bit t = 1 if t# is raw/structured SRV */
-   uint32_t srv_stride[32];
-   uint32_t uav_raw_or_struct_mask; /* bit u = 1 if u# is raw/structured UAV */
-   uint32_t uav_typed_mask;         /* bit u = 1 if u# is typed UAV */
-   uint32_t uav_counter_mask;       /* bit u = 1 if u# uses alloc/consume counter */
+   uint32_t srv_raw_or_struct_mask; /* bit t = 1 if t# (0..31) is raw/structured SRV */
+   uint32_t srv_stride[AURORA_MAX_SRV_SLOTS];
+   uint64_t uav_raw_or_struct_mask; /* bit u = 1 if u# is raw/structured UAV */
+   uint64_t uav_typed_mask;         /* bit u = 1 if u# is typed UAV */
+   uint64_t uav_counter_mask;       /* bit u = 1 if u# uses alloc/consume counter */
    uint32_t uav_stride[AURORA_MAX_UAV_SLOTS];
+   uint8_t ssbo_count;
+   struct aurora_sm5_ssbo_binding ssbo_map[AURORA_MAX_SSBOS];
    uint32_t cb_mask;
    uint32_t sampler_mask;
    uint32_t workgroup_size[3];
+   uint8_t tess_out_prim; /* 0=none, 1=points, 2=lines, 3=triangles */
+   bool uses_rov;
+   bool uses_interfaces;
    char err[256];
 };
 

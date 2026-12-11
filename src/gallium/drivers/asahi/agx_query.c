@@ -380,9 +380,20 @@ is_query_busy(struct agx_context *ctx, struct agx_query *query, bool submit)
 
 #ifdef _WIN32
    if (busy) {
-      struct agx_device *dev = agx_device(ctx->base.screen);
-      if (dev->is_d3dkmt && ctx->queue_id != UINT32_MAX)
-         agx_d3dkmt_flush_queue(dev, ctx->queue_id);
+      struct agx_screen *screen = agx_screen(ctx->base.screen);
+      if (screen->dev.is_d3dkmt && ctx->queue_id != UINT32_MAX) {
+         uint32_t handles[AGX_MAX_BATCHES];
+         unsigned nhandles = 0;
+         for (unsigned i = 0; i < AGX_MAX_BATCHES; ++i) {
+            if (query->writer_generation[i] == ctx->batches.generation[i] &&
+                ctx->batches.slots[i].syncobj) {
+               handles[nhandles++] = ctx->batches.slots[i].syncobj;
+            }
+         }
+         if (nhandles > 0)
+            (void)agx_syncobj_wait(screen, handles, nhandles, 0,
+                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+      }
    }
 #endif
 

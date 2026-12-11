@@ -165,6 +165,11 @@ struct util_sync_provider *util_sync_provider_d3dkmt(struct agx_device *dev);
  * without forcing a Wave C deferred-submit flush on every submission. */
 #define AGX_D3DKMT_SYNCOBJ_QUERY_NO_FLUSH (1u << 31)
 
+/* Windows-only wait flag for internal non-blocking retirement polls
+ * (agx_cleanup_batches, agx_poll_batch): probe already-retired monitored fences
+ * without flushing pending Wave C deferred submits. */
+#define AGX_D3DKMT_SYNCOBJ_WAIT_NO_FLUSH (1u << 31)
+
 /* Query the per-context monitored fence for the most recent submit on
  * `queue_id`. Returns true if GPU work is still in flight (CPU VA < value)
  * so callers (e.g. DXGI Present on a separate context) can queue an async
@@ -176,6 +181,13 @@ bool agx_d3dkmt_queue_last_fence(struct agx_device *dev, uint32_t queue_id,
 /* Flush any deferred coalesced commands queued on `queue_id` (or all queues
  * when `queue_id == 0`) down to KMD as a single multi-command submission. */
 int agx_d3dkmt_flush_queue(struct agx_device *dev, uint32_t queue_id);
+
+/* Deferred residency, off by default. When on, a new allocation's
+ * MakeResident and its VA MAP are not waited for on the CPU: the next submit
+ * makes its context wait for the paging and VA fences on the GPU, and the
+ * first CPU map waits for the paging fence. AGX_D3DKMT_SYNC_RESIDENCY=1 in
+ * the environment keeps the CPU waits regardless. No-op for other winsys. */
+void agx_d3dkmt_set_async_residency(struct agx_device *dev, bool enable);
 
 /* Cross-DLL process-shared coordination for D3DKMT GPU VA root (shared TTBR0
  * when vulkan_asahi.dll and AuroraD3D11.dll are both loaded in one process). */

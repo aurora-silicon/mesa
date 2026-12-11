@@ -109,14 +109,16 @@ agx_vs_root_changed(const struct agx_batch *batch,
        hw_vs->push_range_count > ARRAY_SIZE(hw_vs->push))
       return true;
 
+   const size_t valid_size =
+      MIN2((size_t)batch->vs_root_size, sizeof(batch->vs_root));
    for (unsigned i = 0; i < hw_vs->push_range_count; ++i) {
       const struct agx_push_range *push = &hw_vs->push[i];
       if (push->table != AGX_SYSVAL_TABLE_ROOT)
          continue;
 
       const size_t range_B = (size_t)push->length * 2;
-      if ((size_t)push->offset > sizeof(batch->uniforms) ||
-          range_B > sizeof(batch->uniforms) - push->offset)
+      if ((size_t)push->offset > valid_size ||
+          range_B > valid_size - push->offset)
          return true;
 
       if (memcmp((const uint8_t *)&batch->vs_root + push->offset,
@@ -278,9 +280,19 @@ agx_upload_uniforms(struct agx_batch *batch,
 
       if (root_ptr.gpu && root_ptr.gpu < AGX_UNIFORMS_VA_LIMIT &&
           root_size <= AGX_UNIFORMS_VA_LIMIT - root_ptr.gpu) {
-         memcpy(&batch->vs_root, &batch->uniforms, sizeof(batch->vs_root));
+         /* Only snapshot the prefix actually pushed by hw_vs (0 bytes when
+          * hw_vs reads root dynamically or reads no root sysvals). */
+         const size_t vs_copy =
+            hw_vs->root_uniforms_upload_size == UINT16_MAX
+               ? 0u
+               : MIN2((size_t)hw_vs->root_uniforms_upload_size,
+                      MIN2(root_size, sizeof(batch->vs_root)));
+         if (vs_copy)
+            memcpy(&batch->vs_root, &batch->uniforms, vs_copy);
+         batch->vs_root_size = (uint16_t)vs_copy;
          batch->vs_root_valid = true;
       } else {
+         batch->vs_root_size = 0;
          batch->vs_root_valid = false;
       }
    }

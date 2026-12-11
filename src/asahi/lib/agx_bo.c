@@ -7,20 +7,84 @@
 #include "agx_bo.h"
 #include <inttypes.h>
 #include <stdlib.h>
+#include <string.h>
 #include "util/hash_table.h"
 #include "util/os_time.h"
 #include "util/ralloc.h"
 #include "util/u_math.h"
 #include "agx_device.h"
+#include "agx_perfstats.h"
 #include "decode.h"
 #include "layout.h"
+
+/* Process-wide perfstats storage (agx_perfstats.h). */
+bool agx_perfstats_on;
+struct agx_perfstats agx_perfstats;
+_Thread_local uint8_t agx_perf_tls_site;
+_Thread_local uint8_t agx_perf_tls_kind;
+
+unsigned
+agx_perf_kind_for_label(const char *label)
+{
+   if (agx_perf_tls_kind != AGX_PERF_KIND_NONE &&
+       agx_perf_tls_kind < AGX_PERF_KIND_COUNT)
+      return agx_perf_tls_kind;
+   if (!label)
+      return AGX_PERF_KIND_OTHER;
+   if (!strncmp(label, "Encoder", 7) || !strncmp(label, "Batch ", 6) ||
+       !strncmp(label, "Sampler heap", 12) ||
+       !strncmp(label, "D3DKMT cmdbuf", 13) ||
+       !strncmp(label, "Pipeline pool", 13) ||
+       !strncmp(label, "Timestamps", 10))
+      return AGX_PERF_KIND_BATCH;
+   if (strstr(label, "shader") || strstr(label, "Shader") ||
+       strstr(label, "container") || strstr(label, "Rodata"))
+      return AGX_PERF_KIND_SHADER;
+   return AGX_PERF_KIND_OTHER;
+}
+
+void
+agx_perf_record_wait(unsigned what, int64_t ns)
+{
+   if (!agx_perfstats_on || what >= AGX_PERF_WAIT_COUNT)
+      return;
+   const unsigned site = agx_perf_site();
+   p_atomic_inc(&agx_perfstats.wait_count[site][what]);
+   p_atomic_add(&agx_perfstats.wait_ns[site][what],
+                (uint64_t)(ns > 0 ? ns : 0));
+}
+
+static inline void
+agx_perf_count_free(unsigned reason, size_t size)
+{
+   if (likely(!agx_perfstats_on))
+      return;
+   p_atomic_inc(&agx_perfstats.kfree[agx_perf_site()][reason]);
+   p_atomic_add(&agx_perfstats.kfree_bytes[reason], (uint64_t)size);
+}
+
+static uint64_t agx_bo_cache_stale_floor;
+
+void
+agx_bo_cache_set_stale_floor(uint64_t bytes)
+{
+   p_atomic_set(&agx_bo_cache_stale_floor, bytes);
+}
 
 /* A time-only eviction policy can retain a complete multi-gigabyte resource
  * phase while its replacement is allocated.  Apart from defeating memory
  * budgets, that lets the kernel's cgroup OOM kill arrive before bo_alloc()
  * can fail and trigger agx_bo_cache_evict_all().  Keep enough for ordinary
  * command/resource reuse while making the cache a bounded optimization. */
+#ifdef _WIN32
+/* High-DPI Windows desktops (e.g. 3456x2234 = ~32 MiB per offscreen target)
+ * cycle 10-16 DWM/D2D1 Mica/Acrylic blur and backdrop surfaces per frame.
+ * Give the idle-trimmed Windows BO cache 512 MiB so transient resize/blur
+ * targets reuse cached GPU allocations instead of thrashing VidMm paging. */
+#define AGX_BO_CACHE_MAX_SIZE (512ull * 1024 * 1024)
+#else
 #define AGX_BO_CACHE_MAX_SIZE (256ull * 1024 * 1024)
+#endif
 
 static bool
 agx_bo_cache_eligible(size_t size, uint32_t flags)
@@ -260,6 +324,7 @@ agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
        * pressure. Reclaim outside bo_cache.lock so MADVISE ioctls never stall
        * concurrent fetches or puts; free dead BOs below and keep looking. */
       if (!agx_bo_cache_advise_willneed(dev, candidate)) {
+         agx_perf_count_free(AGX_PERF_FREE_OTHER, candidate->size);
          list_addtail(&candidate->bucket_link, &purged);
          continue;
       }
@@ -314,6 +379,52 @@ agx_bo_cache_has(struct agx_device *dev, size_t size, size_t align,
    return found;
 }
 
+/* Why agx_bo_cache_fetch() found nothing (perfstats only). Mirrors the
+ * fetch's search window: the size bucket and the one above it. */
+static unsigned
+agx_bo_cache_miss_reason(struct agx_device *dev, size_t size, size_t align,
+                         uint32_t flags)
+{
+   if (!agx_bo_cache_eligible(size, flags))
+      return AGX_PERF_MISS_INELIGIBLE;
+
+   const unsigned first_bucket = agx_bucket_index(size);
+   const unsigned last_bucket =
+      MIN2(first_bucket + 1, NR_BO_CACHE_SIZE_BUCKETS - 1);
+   bool same_flags = false, too_small = false, too_large = false;
+   bool misaligned = false, other_flags_fit = false;
+
+   simple_mtx_lock(&dev->bo_cache.lock);
+   for (unsigned b = first_bucket; b <= last_bucket; ++b) {
+      for (unsigned f = 0; f < NR_BO_CACHE_FLAG_BUCKETS; ++f) {
+         struct list_head *bucket = agx_bucket_at(dev, b, f);
+         list_for_each_entry(struct agx_bo, entry, bucket, bucket_link) {
+            const bool size_fits =
+               entry->size >= size && entry->size <= 2 * size;
+            if (entry->flags != flags) {
+               other_flags_fit |= size_fits;
+               continue;
+            }
+            same_flags = true;
+            if (entry->size < size)
+               too_small = true;
+            else if (entry->size > 2 * size)
+               too_large = true;
+            else if (align > entry->align)
+               misaligned = true;
+         }
+      }
+   }
+   simple_mtx_unlock(&dev->bo_cache.lock);
+
+   if (misaligned)
+      return AGX_PERF_MISS_ALIGN;
+   if (same_flags)
+      return too_large && !too_small ? AGX_PERF_MISS_LARGE
+                                     : AGX_PERF_MISS_SMALL;
+   return other_flags_fit ? AGX_PERF_MISS_FLAGS : AGX_PERF_MISS_EMPTY;
+}
+
 static void
 agx_bo_cache_evict_stale_bos(struct agx_device *dev, int64_t now_sec,
                              struct list_head *evicted)
@@ -322,10 +433,18 @@ agx_bo_cache_evict_stale_bos(struct agx_device *dev, int64_t now_sec,
 
 #ifdef _WIN32
    unsigned count = 0;
+   /* A frontend can keep its burst working set (batch encoders and pools,
+    * discard renames, transient targets) across idle periods: below the
+    * floor nothing ages out, so the first frames after a pause do not pay
+    * CreateAllocation2 + MakeResident + UpdateGpuVirtualAddress again.
+    * AGX_BO_CACHE_MAX_SIZE still caps the total. */
+   const uint64_t floor = p_atomic_read(&agx_bo_cache_stale_floor);
 #endif
    list_for_each_entry_safe(struct agx_bo, entry, &dev->bo_cache.lru,
                             lru_link) {
 #ifdef _WIN32
+      if (floor && dev->bo_cache.size <= floor)
+         break;
       /* Retain cached BOs across normal desktop pauses (up to 15 s, still
        * capped by AGX_BO_CACHE_MAX_SIZE = 256 MiB) so idle frames do not
        * churn D3DKMT allocation + VidMm paging tables.
@@ -346,6 +465,7 @@ agx_bo_cache_evict_stale_bos(struct agx_device *dev, int64_t now_sec,
 
       agx_bo_cache_remove_locked(dev, entry);
       list_addtail(&entry->bucket_link, evicted);
+      agx_perf_count_free(AGX_PERF_FREE_STALE, entry->size);
 #ifdef _WIN32
       /* Bound synchronous eviction on the render thread per put so a burst of
        * aged BOs cannot stall a frame with dozens of DestroyAllocation calls. */
@@ -530,6 +650,7 @@ agx_bo_cache_put(struct agx_device *dev, struct agx_bo *bo)
          list_first_entry(&dev->bo_cache.lru, struct agx_bo, lru_link);
       agx_bo_cache_remove_locked(dev, entry);
       list_addtail(&entry->bucket_link, &evicted);
+      agx_perf_count_free(AGX_PERF_FREE_CAPACITY, entry->size);
    }
 
    const bool wake_idle = agx_bo_cache_put_locked(dev, bo, &evicted);
@@ -562,6 +683,7 @@ agx_bo_cache_evict_all(struct agx_device *dev)
                             lru_link) {
       agx_bo_cache_remove_locked(dev, entry);
       list_addtail(&entry->bucket_link, &evicted);
+      agx_perf_count_free(AGX_PERF_FREE_EVICT_ALL, entry->size);
    }
    simple_mtx_unlock(&dev->bo_cache.lock);
 
@@ -754,8 +876,10 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
           (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE))
          agxdecode_track_free(dev->agxdecode, bo);
 
-      if (!agx_bo_cache_put(dev, bo))
+      if (!agx_bo_cache_put(dev, bo)) {
+         agx_perf_count_free(AGX_PERF_FREE_UNCACHEABLE, bo->size);
          agx_bo_free(dev, bo);
+      }
       __atomic_add_fetch(&dev->bo_table_gen, 1u, __ATOMIC_RELEASE);
    }
 
@@ -870,6 +994,16 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
    else
       p_atomic_inc(&dev->bo_cache.misses);
 
+   unsigned perf_kind = 0;
+   if (unlikely(agx_perfstats_on)) {
+      perf_kind = agx_perf_kind_for_label(label);
+      if (bo)
+         p_atomic_inc(&agx_perfstats.cache_hit[perf_kind]);
+      else
+         p_atomic_inc(&agx_perfstats.cache_miss[perf_kind][
+            agx_bo_cache_miss_reason(dev, size, align, flags)]);
+   }
+
    /* When the cache has no live BO to hand out, consult the caller's admission
     * policy before entering the kernel allocator. Running this after
     * agx_bo_cache_fetch() avoids a second cache-lock walk and ensures a purged
@@ -949,6 +1083,15 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
          return NULL;
       }
       memset(map, 0, bo->size);
+   }
+
+   if (unlikely(agx_perfstats_on) && !reused) {
+      const unsigned site = agx_perf_site();
+      p_atomic_inc(&agx_perfstats.kalloc[site][perf_kind]);
+      p_atomic_add(&agx_perfstats.kalloc_bytes[site][perf_kind],
+                   (uint64_t)bo->size);
+      p_atomic_inc(
+         &agx_perfstats.kalloc_size[perf_kind][agx_perf_size_class(bo->size)]);
    }
 
    agx_bo_trace(dev,

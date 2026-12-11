@@ -1062,6 +1062,79 @@ test_stencil_only_zls_precise(void)
       fixture_fini(&f);
    }
 
+   /* 6. G18G enables per-aspect ZLS elision (separateDepthStencilAttachmentAccess)
+    * while keeping zls_precise off (agx_chip_native_or_m5 is false) so
+    * written/cleared DONT_CARE attachments retain forced stores for G18
+    * partial renders. Verify per-aspect untouched elision, read-only store
+    * elision, and written forced-store retention through hk_CmdEndRendering2KHR. */
+   {
+      CHECK(agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G18G));
+      CHECK(!agx_chip_native_or_m5(AGX_CHIP_G18G));
+
+      struct {
+         VkImageAspectFlags touched;
+         VkImageAspectFlags written;
+         bool expect_z_base;
+         bool expect_z_load;
+         bool expect_z_store;
+         bool expect_s_base;
+         bool expect_s_load;
+         bool expect_s_store;
+      } g18_cases[] = {
+         /* Untouched depth + written stencil */
+         {VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_ASPECT_STENCIL_BIT,
+          false, false, false, true, true, true},
+         /* Read-only depth + written stencil */
+         {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+          VK_IMAGE_ASPECT_STENCIL_BIT,
+          true, true, false, true, true, true},
+         /* Written depth + untouched stencil */
+         {VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_DEPTH_BIT,
+          true, true, true, false, false, false},
+         /* Written depth + read-only stencil */
+         {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+          VK_IMAGE_ASPECT_DEPTH_BIT,
+          true, true, true, true, true, false},
+      };
+
+      for (unsigned i = 0; i < ARRAY_SIZE(g18_cases); ++i) {
+         struct test_fixture f;
+         fixture_init(&f);
+         f.dev.dev.chip = AGX_CHIP_G18G;
+         const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+         struct hk_rendering_state *render = &f.cmd.state.gfx.render;
+         render->zls_precise = false;
+         render->g17p_zls_elide_mask =
+            VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+         render->g17p_zls_touched = g18_cases[i].touched;
+         render->g17p_zls_written = g18_cases[i].written;
+         render->zls_first_cs = &f.cs;
+
+         agx_pack(&f.cs.cr.zls_control, ZLS_CONTROL, cfg) {
+            cfg.z_load = true;
+            cfg.z_store = true;
+            cfg.s_load = true;
+            cfg.s_store = true;
+         }
+         f.cs.cr.depth.buffer = 0x10000;
+         f.cs.cr.stencil.buffer = 0x20000;
+         f.cs.uploaded_scissor = 1;
+         f.cs.uploaded_zbias = 1;
+         f.cmd.current_cs.gfx = &f.cs;
+
+         hk_CmdEndRendering2KHR(cb, &end);
+         agx_unpack(NULL, &f.cs.cr.zls_control, ZLS_CONTROL, zls);
+         CHECK((f.cs.cr.depth.buffer != 0) == g18_cases[i].expect_z_base);
+         CHECK(zls.z_load == g18_cases[i].expect_z_load);
+         CHECK(zls.z_store == g18_cases[i].expect_z_store);
+         CHECK((f.cs.cr.stencil.buffer != 0) == g18_cases[i].expect_s_base);
+         CHECK(zls.s_load == g18_cases[i].expect_s_load);
+         CHECK(zls.s_store == g18_cases[i].expect_s_store);
+         CHECK(f.cmd.state.pending_z_store.cs == NULL);
+         fixture_fini(&f);
+      }
+   }
+
    return 0;
 }
 
@@ -1072,16 +1145,19 @@ test_split_continuation_direct_resolve_empty_tiles(void)
       .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_KHR,
    };
 
-   /* 1. AGX3B (G16G) and AGX3C (G17S/M5) continuation streams with direct
-    * color resolve must process empty tiles so tiles drawn only by earlier
-    * streams are loaded & resolved. */
-   const enum agx_chip chips[] = {AGX_CHIP_G16G, AGX_CHIP_G17S};
+   /* 1. AGX2 (G13G), AGX3B (G16G), and AGX3C (G17S/M5) continuation streams
+    * with direct color resolve must process empty tiles so tiles drawn only by
+    * earlier streams are loaded & resolved. */
+   const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G16G, AGX_CHIP_G17S};
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       struct test_fixture f;
       fixture_init(&f);
       f.dev.dev.chip = chips[i];
       struct hk_rendering_state *render = &f.cmd.state.gfx.render;
-      render->g17p_direct_color_resolve = true;
+      if (chips[i] == AGX_CHIP_G13G)
+         render->agx2_resolve_mask = BITFIELD_BIT(0);
+      else
+         render->g17p_direct_color_resolve = true;
       render->cr.eot.main.usc = 0x1111;
       render->cr.eot.partial.usc = 0x2222;
       f.cs.cr.eot.main = render->cr.eot.partial;
@@ -1100,13 +1176,17 @@ test_split_continuation_direct_resolve_empty_tiles(void)
    }
 
    /* 2. Single-stream pass (g17p_pass_begins = true) keeps process_empty_tiles
-    * false when BeginRendering left it false. */
-   {
+    * false when BeginRendering left it false (both AGX2 and AGX3). */
+   const enum agx_chip single_chips[] = {AGX_CHIP_G13G, AGX_CHIP_G16G};
+   for (unsigned i = 0; i < ARRAY_SIZE(single_chips); ++i) {
       struct test_fixture f;
       fixture_init(&f);
-      f.dev.dev.chip = AGX_CHIP_G16G;
+      f.dev.dev.chip = single_chips[i];
       struct hk_rendering_state *render = &f.cmd.state.gfx.render;
-      render->g17p_direct_color_resolve = true;
+      if (single_chips[i] == AGX_CHIP_G13G)
+         render->agx2_resolve_mask = BITFIELD_BIT(0);
+      else
+         render->g17p_direct_color_resolve = true;
       render->cr.eot.main.usc = 0x5555;
       f.cs.cr.process_empty_tiles = false;
       f.cs.g17p_pass_begins = true;
@@ -1151,6 +1231,114 @@ test_split_continuation_direct_resolve_empty_tiles(void)
    return 0;
 }
 
+static int
+test_depth_stencil_clear_bgobj_sanitized(void)
+{
+   struct hk_image z_img, s_img;
+   init_2d_image(&z_img, VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_1_BIT, 64, 64);
+   z_img.vk.aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+   z_img.planes[0].layout = (struct ail_layout){
+      .width_px = 64,
+      .height_px = 64,
+      .depth_px = 1,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .tiling = AIL_TILING_TWIDDLED,
+      .format = PIPE_FORMAT_Z32_FLOAT,
+      .renderable = true,
+   };
+   ail_make_miptree(&z_img.planes[0].layout);
+   struct hk_image_view z_view = {
+      .vk = {
+         .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+         .image = &z_img.vk,
+         .format = VK_FORMAT_D32_SFLOAT,
+         .aspects = VK_IMAGE_ASPECT_DEPTH_BIT,
+      },
+   };
+
+   init_2d_image(&s_img, VK_FORMAT_S8_UINT, VK_SAMPLE_COUNT_1_BIT, 64, 64);
+   s_img.vk.aspects = VK_IMAGE_ASPECT_STENCIL_BIT;
+   s_img.planes[0].layout = (struct ail_layout){
+      .width_px = 64,
+      .height_px = 64,
+      .depth_px = 1,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .tiling = AIL_TILING_TWIDDLED,
+      .format = PIPE_FORMAT_S8_UINT,
+      .renderable = true,
+   };
+   ail_make_miptree(&s_img.planes[0].layout);
+   struct hk_image_view s_view = {
+      .vk = {
+         .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+         .image = &s_img.vk,
+         .format = VK_FORMAT_S8_UINT,
+         .aspects = VK_IMAGE_ASPECT_STENCIL_BIT,
+      },
+   };
+
+   const struct {
+      VkAttachmentLoadOp z_load;
+      VkAttachmentLoadOp s_load;
+      uint32_t depth_bits;
+      uint32_t stencil;
+      uint32_t expected_bgobjdepth;
+      uint32_t expected_bgobjvals;
+   } cases[] = {
+      {VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_CLEAR,
+       fui(0.25f), 0x7fffffa5u, fui(0.25f), 0x3a5u},
+      {VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+       0x7fc00000u, 0x7fffffffu, fui(1.0f), 0x300u},
+      {VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_LOAD,
+       0x7fffffffu, 0xdeadbeefu, fui(1.0f), 0x300u},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct test_fixture f;
+      fixture_init(&f);
+      f.dev.dev.chip = AGX_CHIP_G17P;
+      const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      VkRenderingAttachmentInfo z_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&z_view),
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+         .loadOp = cases[i].z_load,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue.depthStencil = {.depth = uif(cases[i].depth_bits)},
+      };
+      VkRenderingAttachmentInfo s_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&s_view),
+         .imageLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = cases[i].s_load,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue.depthStencil = {.stencil = cases[i].stencil},
+      };
+      VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_RESUMING_BIT,
+         .renderArea = {.extent = {64, 64}},
+         .layerCount = 1,
+         .pDepthAttachment = &z_att,
+         .pStencilAttachment = &s_att,
+      };
+      if (seed_empty_bg_eot_cache(&f, &info))
+         return 1;
+
+      hk_CmdBeginRendering(cb, &info);
+      CHECK(f.cmd.vk.record_result == VK_SUCCESS);
+      CHECK(f.cmd.state.gfx.render.cr.isp_bgobjdepth ==
+            cases[i].expected_bgobjdepth);
+      CHECK(f.cmd.state.gfx.render.cr.isp_bgobjvals ==
+            cases[i].expected_bgobjvals);
+      fixture_fini(&f);
+   }
+
+   return 0;
+}
+
 int
 main(void)
 {
@@ -1161,7 +1349,8 @@ main(void)
 
    if (test_begin_rendering_footprints() || test_end_rendering_meta_resolve() ||
        test_stencil_only_zls_precise() ||
-       test_split_continuation_direct_resolve_empty_tiles())
+       test_split_continuation_direct_resolve_empty_tiles() ||
+       test_depth_stencil_clear_bgobj_sanitized())
       return 1;
 
    printf("hk_resolve_fold_resume: %u checks passed\n", checks);

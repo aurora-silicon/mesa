@@ -13,6 +13,7 @@
 #include "asahi/lib/agx_ioto_state_core.h"
 #include "util/macros.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static bool
@@ -688,9 +689,18 @@ agx3_g17p_graphics_program_template_relocate(
    if (encoding == AGX_IOTO_LOAD_ENCODING_UNSUPPORTED)
       return false;
 
-   uint8_t staged[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
+   uint8_t small_staged[1024];
+   uint8_t *staged = small_staged;
+   uint8_t *heap_staged = NULL;
+   if (unlikely(program->program.length > sizeof(small_staged))) {
+      heap_staged = malloc(program->program.length);
+      if (!heap_staged)
+         return false;
+      staged = heap_staged;
+   }
    memcpy(staged, program->program.bytes, program->program.length);
 
+   bool ok = false;
    for (unsigned r = 0; r < program->relocation_count; ++r) {
       const struct agx_ioto_load_relocation *rel = &program->relocations[r];
       unsigned range = template_desc->uniform_range_count;
@@ -698,7 +708,7 @@ agx3_g17p_graphics_program_template_relocate(
       for (unsigned i = 0; i < template_desc->uniform_range_count; ++i) {
          if (!graphics_range_end(&template_desc->uniform_ranges[i],
                                  &range_end))
-            return false;
+            goto out;
          if (rel->address >= template_desc->uniform_ranges[i].address &&
              rel->address <= range_end &&
              !((rel->address - template_desc->uniform_ranges[i].address) & 3)) {
@@ -707,12 +717,12 @@ agx3_g17p_graphics_program_template_relocate(
          }
       }
       if (range == template_desc->uniform_range_count)
-         return false;
+         goto out;
 
       const uint64_t delta =
          rel->address - template_desc->uniform_ranges[range].address;
       if (target_desc->uniform_ranges[range].address > UINT64_MAX - delta)
-         return false;
+         goto out;
       const uint64_t target =
          target_desc->uniform_ranges[range].address + delta;
 
@@ -736,7 +746,7 @@ agx3_g17p_graphics_program_template_relocate(
                  old_low_len) ||
           memcmp(program->program.bytes + rel->offset + old_low_len,
                  old_high, old_high_len))
-         return false;
+         goto out;
 
       if (new_lo_val != old_lo_val) {
          uint8_t new_low[AGX_IOTO_LOAD_LDIMM_MAX_SIZE];
@@ -744,7 +754,7 @@ agx3_g17p_graphics_program_template_relocate(
          if (!graphics_pack_ldimm_encoded(encoding, rel->dest_half, new_lo_val,
                                           new_low, &new_low_len) ||
              new_low_len != old_low_len)
-            return false;
+            goto out;
          memcpy(staged + rel->offset, new_low, new_low_len);
       }
 
@@ -755,33 +765,58 @@ agx3_g17p_graphics_program_template_relocate(
                                           new_hi_val, new_high,
                                           &new_high_len) ||
              new_high_len != old_high_len)
-            return false;
+            goto out;
          memcpy(staged + rel->offset + old_low_len, new_high, new_high_len);
       }
    }
 
    if (template_desc->constant_program.code_size) {
       const size_t offset = program->constant_suffix_offset;
-      struct agx_ioto_preshader_output old_suffix, new_suffix;
+      const uint64_t limit = UINT64_C(1) << 48;
+      struct agx_ioto_preshader_output old_suffix;
       if (offset > program->program.length ||
           !graphics_constant_suffix_emit(chip, template_desc, offset,
                                          &old_suffix) ||
-          !graphics_constant_suffix_emit(chip, target_desc, offset,
-                                         &new_suffix) ||
           old_suffix.length != program->program.length - offset ||
-          old_suffix.length != new_suffix.length ||
-          old_suffix.mode != new_suffix.mode ||
-          memcmp(staged + offset, old_suffix.bytes, old_suffix.length) ||
-          (old_suffix.mode != AGX_IOTO_PRESHADER_MODE_EXTERNAL &&
-           memcmp(old_suffix.bytes, new_suffix.bytes, old_suffix.length)))
-         return false;
+          memcmp(staged + offset, old_suffix.bytes, old_suffix.length))
+         goto out;
 
-      memcpy(staged + offset, new_suffix.bytes, new_suffix.length);
+      /* An absolute branch (or inline suffix) with identical code_va and code
+       * pointer produces identical bytes regardless of target program_va; only
+       * validate target_desc->program_va bounds instead of re-emitting. */
+      const bool same_abs_suffix =
+         template_desc->constant_program.absolute_branch &&
+         template_desc->constant_program.code_va ==
+            target_desc->constant_program.code_va &&
+         template_desc->constant_program.code ==
+            target_desc->constant_program.code;
+      if (same_abs_suffix) {
+         if (!target_desc->program_va || target_desc->program_va >= limit ||
+             offset >= limit - target_desc->program_va ||
+             ((target_desc->program_va + offset) & 1) ||
+             old_suffix.length > limit - (target_desc->program_va + offset))
+            goto out;
+      } else {
+         struct agx_ioto_preshader_output new_suffix;
+         if (!graphics_constant_suffix_emit(chip, target_desc, offset,
+                                            &new_suffix) ||
+             old_suffix.length != new_suffix.length ||
+             old_suffix.mode != new_suffix.mode ||
+             (old_suffix.mode != AGX_IOTO_PRESHADER_MODE_EXTERNAL &&
+              memcmp(old_suffix.bytes, new_suffix.bytes, old_suffix.length)))
+            goto out;
+
+         memcpy(staged + offset, new_suffix.bytes, new_suffix.length);
+      }
    }
 
    memcpy(output, staged, program->program.length);
    *written = program->program.length;
-   return true;
+   ok = true;
+
+out:
+   free(heap_staged);
+   return ok;
 }
 
 /* G18G only: the G18G layer's G17G-form program builder, kept apart from

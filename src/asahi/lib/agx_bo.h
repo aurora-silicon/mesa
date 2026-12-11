@@ -255,5 +255,9 @@ struct agx_bo *agx_bo_cache_fetch(struct agx_device *dev, size_t size,
 bool agx_bo_cache_has(struct agx_device *dev, size_t size, size_t align,
                       uint32_t flags);
 void agx_bo_cache_evict_all(struct agx_device *dev);
+/* Windows only: never age out cached BOs while the cache holds at most
+ * `bytes` (default 0: age out as before). Process-wide; a frontend that wants
+ * its burst working set kept across idle periods sets it once. */
+void agx_bo_cache_set_stale_floor(uint64_t bytes);
 void agx_bo_cache_start_idle_trim(struct agx_device *dev);
 void agx_bo_cache_stop_idle_trim(struct agx_device *dev);
