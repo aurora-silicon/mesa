@@ -16100,9 +16100,11 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
    agx_fs_epilog_apply_device_policy(dev->dev.chip, &key->epilog);
 
    key->epilog.native_spills =
-      agx_chip_native_or_m5(dev->dev.chip) &&
+      agx_chip_agx3_path(dev->dev.chip) &&
       agx_tilebuffer_spills(in->tib);
    if (key->epilog.native_spills) {
+      if (dev->dev.chip == AGX_CHIP_G18G)
+         key->epilog.native_spill_generation = 10;
       uint16_t base;
       if (!hk_g17p_relocated_blend_constant_base(fs, &base) ||
           ALIGN_POT(base, 4) > 512 - 12)
