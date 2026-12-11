@@ -644,8 +644,7 @@ agx_optimizer_convert_u8(agx_context *ctx, agx_instr **defs, agx_instr *I)
       return;
 
    const bool is_agx2 = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2;
-   const bool is_agx3 =
-      agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->key->dev.emit_agx3d;
+   const bool is_agx3 = agx_isa_is_agx3(ctx->key->dev.encoding);
    if (!is_agx2 && !is_agx3)
       return;
 
