@@ -16322,7 +16322,7 @@ agx3_order_fragment_device_loads(agx_context *ctx)
  * atomic, barrier or discard separates into one, placed at the first.
  */
 static bool
-agx3_m5_word_load(const agx_instr *I, bool expanded)
+agx3_m5_word_load(const agx_instr *I)
 {
    /* Immediate indices are left to agx3_order_fragment_device_loads.
     * Coherent also covers SPIR-V volatile loads, which may not be combined.
@@ -16338,8 +16338,7 @@ agx3_m5_word_load(const agx_instr *I, bool expanded)
       return false;
 
    const unsigned comps = agx_channels(I->dest[0]);
-   const unsigned max_comps = expanded ? 3u : 1u;
-   return comps >= 1 && comps <= max_comps && I->mask == BITFIELD_MASK(comps);
+   return comps >= 1 && comps <= 3u && I->mask == BITFIELD_MASK(comps);
 }
 
 static bool
@@ -16386,7 +16385,6 @@ agx3_merge_word_window(agx_context *ctx, agx_instr **window,
                        const unsigned *position, unsigned n,
                        bool check_occ, unsigned occ_max_demand)
 {
-   const bool expanded = !ctx->key->dev.emit_agx3d;
    bool progress = false;
    BITSET_DECLARE(done, 64) = {0};
    assert(n <= 64);
@@ -16417,28 +16415,19 @@ agx3_merge_word_window(agx_context *ctx, agx_instr **window,
          unsigned run_loads = 0;
          unsigned total_words = agx_channels(group[a].load->dest[0]);
          run[run_loads++] = a;
-         unsigned legacy_lo = group[a].order, legacy_hi = legacy_lo;
 
          for (unsigned k = a + 1; k < m && total_words < 4; ++k) {
             if (BITSET_TEST(used, k))
                continue;
             const int off = group[k].load->memory_byte_offset;
             const int want = base + 4 * (int)total_words;
-            if (expanded && off < want)
+            if (off < want)
                continue;
             if (off != want)
                break;
             const unsigned comps = agx_channels(group[k].load->dest[0]);
             if (total_words + comps > 4)
                continue;
-            /* Preserve the scalar path's per-prefix distance check. */
-            if (!expanded) {
-               const unsigned order = group[k].order;
-               legacy_lo = MIN2(legacy_lo, order);
-               legacy_hi = MAX2(legacy_hi, order);
-               if (legacy_hi - legacy_lo > 2u * (total_words + 1))
-                  break;
-            }
             run[run_loads++] = k;
             total_words += comps;
          }
@@ -16608,7 +16597,6 @@ agx3_merge_m5_word_loads(agx_context *ctx)
       }
    }
 
-   const bool expanded = !ctx->key->dev.emit_agx3d;
    bool progress = false;
    agx_foreach_block(ctx, block) {
       /* Word loads since the last memory write or barrier, in order */
@@ -16617,7 +16605,7 @@ agx3_merge_m5_word_loads(agx_context *ctx)
       unsigned n = 0, ip = 0;
 
       agx_foreach_instr_in_block_safe(block, I) {
-         if (!expanded || !agx3_m5_word_distance_ignore(I))
+         if (!agx3_m5_word_distance_ignore(I))
             ip++;
          const enum agx_schedule_class cls =
             agx_opcodes_info[I->op].schedule_class;
@@ -16628,7 +16616,7 @@ agx3_merge_m5_word_loads(agx_context *ctx)
                           cls == AGX_SCHEDULE_CLASS_INVALID ||
                           instr_after_logical_end(I);
 
-         const bool word = agx3_m5_word_load(I, expanded) &&
+         const bool word = agx3_m5_word_load(I) &&
                            !BITSET_TEST(phi_source, I->dest[0].value);
 
          if (!end && word && n < ARRAY_SIZE(window)) {
