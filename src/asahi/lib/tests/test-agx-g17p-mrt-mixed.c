@@ -3402,6 +3402,69 @@ test_g18g_ms_mrt_rgb565(void)
    return 0;
 }
 
+static int
+test_g18g_raw32_masked_epilog(void)
+{
+   const struct agx_device dev = {
+      .chip = AGX_CHIP_G18G,
+      .params = {
+         .gpu_generation = 18,
+         .gpu_variant = 'G',
+      },
+   };
+   const uint8_t masks[4] = {0x0, 0xd, 0x0, 0x7};
+
+   for (unsigned use_mixed = 0; use_mixed < 2; ++use_mixed) {
+      struct agx_fs_epilog_key epilog = {
+         .link.loc_written = 0xf,
+         .link.size_32 = 0xf,
+         .link.colour_comps = 0xffff,
+         .nr_samples = 1,
+         .max_sample_size_B = 128,
+         .native_imageblock = true,
+         .max_bytes_per_tile = 131072,
+         .max_samples_per_tile = 1024,
+         .preserve_zero_mask = true,
+         .lower_srgb = true,
+         .lower_r11g11b10 = true,
+         .ms_whole_sample = true,
+         .native_epilog = true,
+         .api_sample_mask = 0x1,
+         .g18_native_mixed = use_mixed != 0,
+      };
+      memset(epilog.remap, -1, sizeof(epilog.remap));
+      for (unsigned rt = 0; rt < 4; ++rt) {
+         epilog.remap[rt] = rt;
+         epilog.rt_formats[rt] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+         epilog.blend.rt[rt].colormask = masks[rt];
+         epilog.blend.rt[rt].mode = agx_pack_blend_standard(
+            PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+            PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
+      }
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "G18G raw32 masked epilog");
+      agx_nir_fs_epilog(&b, &epilog);
+      agx_preprocess_nir_m5(b.shader);
+
+      struct agx_shader_key key = {
+         .dev = agx_gather_device_key(&dev),
+         .fs.nr_samples = 1,
+         .secondary = true,
+         .g18_native_mixed = epilog.g18_native_mixed,
+      };
+      struct agx_shader_part part = {0};
+      const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      ralloc_free(b.shader);
+      CHECK(ok == (use_mixed != 0));
+      if (ok)
+         CHECK(part.info.binary_size > 0);
+      free(part.binary);
+   }
+
+   return 0;
+}
+
 int
 main(void)
 {
@@ -3421,7 +3484,8 @@ main(void)
        test_g18g_native_mixed_norm16_eot() ||
        test_g18g_layered_native_mixed_bg() ||
        test_g18g_layered_msaa_mrt_bg() ||
-       test_g18g_ms_mrt_rgb565())
+       test_g18g_ms_mrt_rgb565() ||
+       test_g18g_raw32_masked_epilog())
       return 1;
 
    printf("G17P mixed-format MRT: %u checks PASS\n", checks);

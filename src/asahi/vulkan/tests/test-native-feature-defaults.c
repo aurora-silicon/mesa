@@ -354,6 +354,31 @@ main(void)
       assert(!hk_dev_has_g18_layered_msaa_48b(&g18_old));
       assert(hk_dev_has_g18_layered_msaa_48b(&g18_new));
       assert(!hk_dev_has_g18_layered_msaa_48b(&g17g_bit));
+   }
+
+   /* G18G precise final ZLS store elision (zls_precise) is gated on kernel
+    * feature bit 56 so older G18G kernels without forced partial depth stores
+    * retain forced depth stores on passes that may overflow TVB. */
+   static_assert(DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE == (1ULL << 56),
+                 "DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE matches kernel UAPI");
+   {
+      struct agx_device g18_old = {
+         .chip = AGX_CHIP_G18G,
+         .params.features = 0,
+      };
+      struct agx_device g18_new = {
+         .chip = AGX_CHIP_G18G,
+         .params.features = DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE,
+      };
+      struct agx_device g17g_bit = {
+         .chip = AGX_CHIP_G17G,
+         .params.features = DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE,
+      };
+      assert(!hk_dev_has_g18_partial_depth_store(&g18_old));
+      assert(hk_dev_has_g18_partial_depth_store(&g18_new));
+      assert(!hk_dev_has_g18_partial_depth_store(&g17g_bit));
+   }
+   {
 
       const enum pipe_format mixed_565[3] = {
          PIPE_FORMAT_R5G6B5_UNORM,

@@ -985,6 +985,17 @@ agx_g18g_index_order_offsets(const enum pipe_format *formats,
    return end;
 }
 
+static unsigned
+agx_g18g_native_mixed_sample_B(unsigned end)
+{
+   const unsigned sample_B = ALIGN_POT(end, 8);
+   /* Above 72 bytes/sample the G18 kernel's wide_single budget and
+    * g18g_graphics_program_generate() admit 16-byte steps through 128 B
+    * (80, 96, 112, 128). Pad 88/104/120 B layouts to the next 16-byte step
+    * so they stay on the native1130 mixed-format path with unused tail bytes. */
+   return sample_B > 72 ? ALIGN_POT(sample_B, 16) : sample_B;
+}
+
 struct agx_tilebuffer_layout
 agx_build_tilebuffer_layout_g18_mixed_layered(const enum pipe_format *formats,
                                               uint8_t nr_cbufs, bool layered)
@@ -993,7 +1004,7 @@ agx_build_tilebuffer_layout_g18_mixed_layered(const enum pipe_format *formats,
    unsigned active;
    const unsigned end =
       agx_g18g_index_order_offsets(formats, nr_cbufs, offset_B, &active);
-   const unsigned sample_B = ALIGN_POT(end, 8);
+   const unsigned sample_B = agx_g18g_native_mixed_sample_B(end);
 
    struct agx_tilebuffer_layout tib = {
       .nr_samples = 1,
@@ -1073,7 +1084,7 @@ agx_g18g_native_mixed_tile_bytes_impl(const enum pipe_format *formats,
    unsigned active;
    const unsigned end =
       agx_g18g_index_order_offsets(formats, nr_cbufs, offset_B, &active);
-   const unsigned sample_B = ALIGN_POT(end, 8);
+   const unsigned sample_B = agx_g18g_native_mixed_sample_B(end);
    const unsigned max_sample_B = layered ? 32 : 128;
    if (active < 2 || active > AGX_MAX_RENDER_TARGETS ||
        sample_B > max_sample_B ||
@@ -1126,7 +1137,7 @@ agx_g18g_native_mixed_layout_mask(const struct agx_tilebuffer_layout *tib,
    unsigned active;
    const unsigned end = agx_g18g_index_order_offsets(
       tib->logical_format, AGX_MAX_RENDER_TARGETS, offset_B, &active);
-   if (active < 2 || tib->sample_size_B != ALIGN_POT(end, 8))
+   if (active < 2 || tib->sample_size_B != agx_g18g_native_mixed_sample_B(end))
       return 0;
 
    u_foreach_bit(rt, mask) {

@@ -1040,7 +1040,7 @@ struct hk_g17p_bg_eot_dev_cache {
 static inline bool
 hk_bg_eot_cache_supported(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip) ||
+   return agx_chip_agx3_path(chip) ||
           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
 }
 
@@ -1163,7 +1163,8 @@ hk_g17p_bg_eot_publish(struct hk_cmd_buffer *cmd,
 /* Fill the value key of a render pass whose BG/EOT programs depend only on
  * the pass layout, attachment ops/clear values, and view descriptors. On AGX3B
  * this covers single-RT, MRT > 1, mixed-MRT, spilled-MRT, and full-area MSAA
- * resolve passes; M5 retains its single-RT non-resolving gate. */
+ * resolve passes; HAL300 (M5 and G18G) retains its single-RT non-resolving
+ * gate. */
 static bool
 hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
                             const VkRenderingInfo *info,
@@ -1176,16 +1177,17 @@ hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
    if (!dev->g17p_bg_eot_dev_cache || info->colorAttachmentCount > HK_MAX_RTS)
       return false;
 
+   const bool hal300 = agx_chip_hal300_path(dev->dev.chip);
    const bool m5 = agx_chip_g17_m5(dev->dev.chip);
    const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
                      AGX_CS_GENERATION_AGX2;
    if (agx2 && agx_tilebuffer_spills(&render->tilebuffer))
       return false;
-   if (m5 && (info->colorAttachmentCount > 1 ||
-              agx_tilebuffer_spills(&render->tilebuffer) ||
-              agx_g17p_classify_mrt(&render->tilebuffer) == AGX_G17P_MRT_MIXED ||
-              (render->tilebuffer.nr_samples > 1 &&
-               render->tilebuffer.sample_size_B > 8)))
+   if (hal300 && (info->colorAttachmentCount > 1 ||
+                  agx_tilebuffer_spills(&render->tilebuffer) ||
+                  agx_g17p_classify_mrt(&render->tilebuffer) == AGX_G17P_MRT_MIXED ||
+                  (render->tilebuffer.nr_samples > 1 &&
+                   render->tilebuffer.sample_size_B > 8)))
       return false;
 
    const bool layered = render->cr.layers > 1;
@@ -1234,10 +1236,10 @@ hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
       const bool has_resolve =
          att->resolveMode != VK_RESOLVE_MODE_NONE &&
          att->resolveImageView != VK_NULL_HANDLE;
-      if (has_resolve && (m5 || partial_area))
+      if (has_resolve && (hal300 || partial_area))
          return false;
-      if (m5 && (att->resolveMode != VK_RESOLVE_MODE_NONE ||
-                 att->resolveImageView != VK_NULL_HANDLE))
+      if (hal300 && (att->resolveMode != VK_RESOLVE_MODE_NONE ||
+                     att->resolveImageView != VK_NULL_HANDLE))
          return false;
 
       const struct hk_image_view *resolve =
@@ -1254,7 +1256,7 @@ hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
       if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
          da->clear = att->clearValue.color;
 
-      const bool raw32 = !agx2 &&
+      const bool raw32 = (agx_chip_native_agx3(dev->dev.chip) || m5) &&
                          iview->planes[0].background_raw32 &&
                          !dk->tib.spilled[i] &&
                          dk->tib.nr_samples <= 1 &&
@@ -3635,7 +3637,7 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    }
 
    if (hk_bg_eot_cache_supported(dev->dev.chip)) {
-      const bool m5 = agx_chip_g17_m5(dev->dev.chip);
+      const bool hal300 = agx_chip_hal300_path(dev->dev.chip);
       const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
                         AGX_CS_GENERATION_AGX2;
       const uint32_t prog_align = agx2 ? 64 : AGX_IOTO_PROGRAM_ALIGNMENT;
@@ -3676,7 +3678,7 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                ? hk_build_agx2_bg_eot(cmd, &key, info,
                                       needs_textures_for_spilled_rts, dc,
                                       &in_device)
-               : m5
+               : hal300
                ? hk_build_m5_bg_eot(cmd, &key, info, store, partial_render,
                                     dc, &in_device)
                : hk_build_g17p_bg_eot(cmd, &key, info, store, partial_render,
@@ -3708,7 +3710,7 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
          program = agx2
             ? hk_build_agx2_bg_eot(cmd, &key, info,
                                    needs_textures_for_spilled_rts, NULL, NULL)
-            : m5
+            : hal300
             ? hk_build_m5_bg_eot(cmd, &key, info, store, partial_render,
                                  NULL, NULL)
             : hk_build_g17p_bg_eot(cmd, &key, info, store, partial_render,
@@ -3855,10 +3857,12 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
  * Suspending passes keep the forced store (a later command buffer reloads).
  * Firmware partial renders (TVB overflow) are unaffected on native AGX3 / M5:
  * the G17/M5 kernel derives their ZLS word with both load and store forced
- * (g17_uapi.rs partial_depth_flags). On G18G, programs.store copies
- * p.depth_flags verbatim for depth (only forcing stencil store bit 18), so
- * zls_precise stays gated on agx_chip_native_or_m5() until the G18 kernel
- * forces depth store bit 19 on partial stores too. Stencil follows the same
+ * (g17_uapi.rs partial_depth_flags). On G18G, kernels advertising
+ * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE force depth store bit 19 on
+ * partial stores (and depth load bit 15 on partial loads) just like stencil;
+ * older G18 kernels copy p.depth_flags verbatim for depth, so zls_precise
+ * stays gated on agx_chip_native_or_m5() ||
+ * hk_dev_has_g18_partial_depth_store(). Stencil follows the same
  * rule. The CTS failure in hk_pack_zls_control()'s TODO
  * (renderpass ... d32_sfloat_s8_uint.input.dont_care.store.
  * self_dep_clear_draw_use_input_aspect) is the store of a stream that does
@@ -7022,12 +7026,13 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    /* Per-aspect ZLS elision (untouched plane removal and read-only store
     * elision) is safe across all agx3_path chips (including G18G) and
     * hardware-verified G13G (M1). Precise final stores
-    * (hk_pack_zls_control_final() and pending_zs_store_mask) remain gated on
-    * native AGX3 / M5 because G18's and AGX2's partial-render paths copy
-    * zls_ctrl verbatim rather than forcing z_store/s_store. */
+    * (hk_pack_zls_control_final() and pending_zs_store_mask) run on native
+    * AGX3 / M5 and on G18G kernels advertising
+    * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE; AGX2 keeps zls_precise off. */
    const bool ds_precise =
       agx_chip_has_separate_ds_attachment_access(dev->dev.chip);
-   render->zls_precise = agx_chip_native_or_m5(dev->dev.chip) &&
+   render->zls_precise = (agx_chip_native_or_m5(dev->dev.chip) ||
+                          hk_dev_has_g18_partial_depth_store(&dev->dev)) &&
                          (z_layout != NULL || s_layout != NULL);
    render->g17p_zls_touched = 0;
    render->g17p_zls_written = 0;
@@ -16236,17 +16241,20 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       }
    }
 
-   /* Single-sample G18 word-MRT layouts whose formats all belong to the
-    * native1130 set share the exact same tile layout (offsets and sample size)
-    * as native1130. When a draw carries a partial or empty write mask (for
-    * example dynamic colorWriteEnable=false alongside a partial channel mask),
-    * use the native1130 epilog path so empty-mask targets are skipped instead
-    * of emitting preserve_zero_mask reloads that mix loads with partial
-    * stores on 3+ targets. */
+   /* Single-sample G18 word-MRT and raw32-MRT layouts whose formats all belong
+    * to the native1130 set share the exact same tile layout (offsets and sample
+    * size) as native1130. When a draw carries a partial or empty write mask
+    * (for example dynamic colorWriteEnable=false alongside a partial channel
+    * mask), use the native1130 epilog path so empty-mask targets are skipped
+    * and partial-mask stores use native1130 tile forms instead of emitting
+    * preserve_zero_mask reloads that mix loads with partial stores on 3+
+    * targets. */
    key->epilog.g18_native_mixed =
       agx_chip_has_cap(dev->dev.chip, AGX_CAP_NATIVE_MIXED_EPILOG) &&
       (agx_g18g_native_mixed_layered_mask(in->tib) != 0 ||
-       (has_masked_rt && agx_g18g_word_mrt_mask(in->tib) != 0 &&
+       (has_masked_rt &&
+        (agx_g18g_word_mrt_mask(in->tib) != 0 ||
+         agx_g18g_raw32_mrt_mask(in->tib) != 0) &&
         agx_g18g_native_mixed_layered_epilog_mask(in->tib) != 0));
 
    if (fs && fs->local_read_nir && hk_local_read_tilebuffer(dev->dev.chip) &&
