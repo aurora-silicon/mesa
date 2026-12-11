@@ -241,6 +241,7 @@ test_g18g_deferred_clear_and_empty_render(void)
    cmd.uploader.streams.capacity = sizeof(roots);
 
    struct hk_image color_img = {0};
+   color_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
    color_img.vk.image_type = VK_IMAGE_TYPE_2D;
    color_img.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
    color_img.vk.extent = (VkExtent3D){64, 64, 1};
@@ -258,6 +259,7 @@ test_g18g_deferred_clear_and_empty_render(void)
    };
 
    struct hk_image_view color_view = {0};
+   color_view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
    color_view.vk.image = &color_img.vk;
    color_view.vk.view_type = VK_IMAGE_VIEW_TYPE_2D;
    color_view.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
