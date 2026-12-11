@@ -676,6 +676,10 @@ struct hk_api_shader {
     * known at draw time: what its zs_self_dep twin compiles from. */
    struct hk_border_source *fbl_source;
 
+   /* Non-NULL for a vertex/TES shader whose software variant for stippled
+    * Bresenham lines is built lazily on first stippled draw (hk_sw_vs_twin). */
+   struct hk_border_source *sw_vs_source;
+
    /* Non-NULL for a compute shader matched as a separable 1D byte-image
     * stencil: holds the dispatch validation plan and compiled tiled variant. */
    struct hk_byte_stencil_variant *byte_stencil;
@@ -914,6 +918,12 @@ struct hk_linked_shader {
    /* The pipeline-statistics fragment prolog loads its counter address from
     * the descriptor root even when the application fragment shader does not. */
    bool g17p_prolog_uses_root;
+
+   /* The fragment program is an inline-blend program on the API shader's
+    * layout that reads uniforms the API shader's compile does not record as
+    * read (hk_g17p_inline_blend_reads_recorded()), so the API shader's
+    * root-uniform usage does not describe it. */
+   bool g17p_unrecorded_reads;
 
    /* Linked fragment executable reads color input attachments directly from
     * on-chip tile memory instead of texture descriptors. */
@@ -1491,11 +1501,18 @@ bool hk_nir_g16_merge_bounded_loads(
    nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
    VkPipelineRobustnessBufferBehaviorEXT ubo_robust);
 
+/* Clamp shader-written FRAG_RESULT_DEPTH to root fs_depth_clamp, preserving NaN. */
+bool hk_nir_clamp_frag_depth(nir_shader *nir);
+
 /* Lazily compile and cache the 1-thread compute shader for a hoistable AGX3
  * vertex preamble. Returns NULL if the vertex shader has no hoistable preamble
  * or compilation fails. */
 struct hk_shader *hk_shader_get_preamble_cs(struct hk_device *dev,
                                             struct hk_shader *vs);
+
+struct hk_api_shader *hk_sw_vs_twin(struct hk_device *dev,
+                                    struct hk_api_shader *obj);
+struct hk_shader *hk_api_shader_sw_vs(struct hk_api_shader *api);
 
 struct blob;
 struct blob_reader;
