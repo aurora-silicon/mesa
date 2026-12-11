@@ -382,10 +382,13 @@ hk_clamp_frag_depth_store(nir_builder *b, nir_intrinsic_instr *intr,
       .align_mul = 4, .access = ACCESS_CAN_SPECULATE);
    range = nir_f2fN(b, range, z->bit_size);
 
-   /* NaN passes through: the AGX2 depth-never emulation relies on it. */
+   /* NaN passes through: the AGX2 depth-never emulation relies on it.
+    * nir_fisnan() sets nir_fp_preserve_nan so nir_opt_algebraic does not fold
+    * the NaN check away.
+    */
    nir_def *clamped = nir_fmin(b, nir_fmax(b, z, nir_channel(b, range, 0)),
                                nir_channel(b, range, 1));
-   clamped = nir_bcsel(b, nir_feq(b, z, z), clamped, z);
+   clamped = nir_bcsel(b, nir_fisnan(b, z), z, clamped);
 
    nir_src_rewrite(&intr->src[0], nir_vector_insert_imm(b, value, clamped, 0));
    return true;
@@ -401,7 +404,7 @@ hk_clamp_frag_depth_store(nir_builder *b, nir_intrinsic_instr *intr,
  * (root fs_depth_clamp). This also covers the pass-through FragDepth
  * agx_nir_lower_frag_sidefx adds for side-effecting shaders.
  */
-static bool
+bool
 hk_nir_clamp_frag_depth(nir_shader *nir)
 {
    if (nir->info.internal ||
