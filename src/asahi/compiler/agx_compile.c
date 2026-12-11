@@ -17206,6 +17206,7 @@ agx3_order_g18_msaa_tile_ops(agx_context *ctx)
    if (broadcast) {
       unsigned depth_state = 0;
       bool tile_seen = false;
+      bool colour_waited = false;
       agx_foreach_instr_global(ctx, I) {
          if (I->op == AGX_OPCODE_ST_TILE) {
             if (depth_state == 1 || depth_state == 2)
@@ -17215,25 +17216,33 @@ agx3_order_g18_msaa_tile_ops(agx_context *ctx)
          }
          if (I->op == AGX_OPCODE_STOP)
             continue;
-         if (!tile_seen && depth_state == 0 &&
+         if (!tile_seen && !colour_waited &&
+             (depth_state == 0 || depth_state == 3) &&
+             I->op == AGX_OPCODE_SAMPLE_MASK_AGX3)
+            continue;
+         if (!tile_seen && !colour_waited && depth_state == 0 &&
              I->op == AGX_OPCODE_WAIT_PIX && I->writeout == 1) {
             depth_state = 1;
             continue;
          }
-         if (!tile_seen && (depth_state == 1 || depth_state == 2) &&
+         if (!tile_seen && !colour_waited &&
+             (depth_state == 1 || depth_state == 2) &&
              I->op == AGX_OPCODE_ZS_EMIT_AGX3) {
             depth_state = 2;
             continue;
          }
-         if (!tile_seen && depth_state == 2 &&
+         if (!tile_seen && !colour_waited && depth_state == 2 &&
              I->op == AGX_OPCODE_SIGNAL_PIX && I->writeout == 1) {
             depth_state = 3;
             continue;
          }
          if ((I->op == AGX_OPCODE_WAIT_PIX ||
               I->op == AGX_OPCODE_SIGNAL_PIX) && I->writeout == 12 &&
-             (depth_state == 0 || depth_state == 3))
+             (depth_state == 0 || depth_state == 3)) {
+            if (I->op == AGX_OPCODE_WAIT_PIX)
+               colour_waited = true;
             continue;
+         }
          if (!agx_opcodes_info[I->op].can_eliminate)
             AGX3_ORDER_REFUSE();
       }
