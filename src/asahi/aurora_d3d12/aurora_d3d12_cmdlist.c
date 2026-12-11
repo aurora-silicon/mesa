@@ -2112,13 +2112,24 @@ begin_cmdlist_recording(struct aurora_d3d12_cmdlist *cmd,
 static void
 bind_cmdlist_rt_table(struct aurora_d3d12_device *dev,
                       D3D12DDI_HRTCOMMANDLIST hRTCmd,
-                      D3D12DDI_COMMAND_LIST_TYPE type)
+                      D3D12DDI_COMMAND_LIST_TYPE type,
+                      D3D12DDI_COMMAND_QUEUE_FLAGS queue_flags)
 {
    if (dev->rt_callbacks.pfnSetCommandListDDITableCb && dev->adapter) {
-      UINT idx = (type == D3D12DDI_COMMAND_LIST_TYPE_BUNDLE) ? 1u : 0u;
-      D3D12DDI_HRTTABLE tbl = dev->adapter->cmdlist_rt_table[idx];
-      if (!tbl.handle)
-         tbl = dev->adapter->cmdlist_rt_table[0];
+      D3D12DDI_HRTTABLE tbl = { NULL };
+      if (queue_flags & D3D12DDI_COMMAND_QUEUE_FLAG_0022_VIDEO_DECODE) {
+         tbl = dev->adapter->video_decode_cmdlist_rt_table;
+      } else if (queue_flags & D3D12DDI_COMMAND_QUEUE_FLAG_0053_VIDEO_ENCODE) {
+         tbl = dev->adapter->video_encode_cmdlist_rt_table;
+      } else if (queue_flags & D3D12DDI_COMMAND_QUEUE_FLAG_0022_VIDEO_PROCESS) {
+         tbl = dev->adapter->video_process_cmdlist_rt_table;
+      }
+      if (!tbl.handle) {
+         UINT idx = (type == D3D12DDI_COMMAND_LIST_TYPE_BUNDLE) ? 1u : 0u;
+         tbl = dev->adapter->cmdlist_rt_table[idx];
+         if (!tbl.handle)
+            tbl = dev->adapter->cmdlist_rt_table[0];
+      }
       dev->rt_callbacks.pfnSetCommandListDDITableCb(hRTCmd, tbl);
    }
 }
@@ -2152,7 +2163,7 @@ aurora_d3d12_CreateCommandList_0001(
    cmd->type = pArgs->Type;
    cmd->qclass = aurora_d3d12_queue_flags_to_qclass(pArgs->QueueFlags);
 
-   bind_cmdlist_rt_table(dev, pArgs->hRTCommandList, pArgs->Type);
+   bind_cmdlist_rt_table(dev, pArgs->hRTCommandList, pArgs->Type, pArgs->QueueFlags);
    if (alloc || pArgs->Type == D3D12DDI_COMMAND_LIST_TYPE_BUNDLE)
       begin_cmdlist_recording(cmd, alloc);
    return S_OK;
@@ -2186,7 +2197,7 @@ aurora_d3d12_CreateCommandList_0040(
    cmd->type = pArgs->Type;
    cmd->qclass = aurora_d3d12_queue_flags_to_qclass(pArgs->QueueFlags);
 
-   bind_cmdlist_rt_table(dev, hRTCmd, pArgs->Type);
+   bind_cmdlist_rt_table(dev, hRTCmd, pArgs->Type, pArgs->QueueFlags);
    return S_OK;
 }
 
@@ -4971,7 +4982,10 @@ aurora_d3d12_SetPredication(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HRESOURCE hBuf,
        * 0/1 with pipe_query_binary (test_conditional_rendering:4422,4454). */
       VkBuffer scratch_buf = VK_NULL_HANDLE;
       uint64_t scratch_off = 0;
-      if (!cmd->in_explicit_render_pass && cmd->qclass != AURORA_QCLASS_COPY &&
+      if (!cmd->in_explicit_render_pass &&
+          cmd->qclass != AURORA_QCLASS_COPY &&
+          cmd->qclass != AURORA_QCLASS_VIDEO_DECODE &&
+          cmd->qclass != AURORA_QCLASS_VIDEO_ENCODE &&
           Off + 8u <= buf->vk_buffer_size && cmd->alloc &&
           ensure_uav_clear_pipelines(dev) && dev->uav_clear.pipe_query_binary &&
           alloc_pred_scratch_slot(cmd->alloc, &scratch_buf, &scratch_off)) {
@@ -6303,4 +6317,63 @@ aurora_d3d12_fill_render_pass_table_0053(D3D12DDI_RENDER_PASS_FUNCS_0053 *f)
 {
    f->pfnBeginRenderPass = aurora_d3d12_BeginRenderPass_0053;
    f->pfnEndRenderPass = aurora_d3d12_EndRenderPass_0053;
+}
+
+#define FILL_VIDEO_CMDLIST_COMMON(f) do { \
+   (f)->pfnCloseCommandList = aurora_d3d12_CloseCommandList; \
+   (f)->pfnResetCommandList = aurora_d3d12_ResetCommandList_0040; \
+   (f)->pfnDiscardResource = aurora_d3d12_DiscardResource; \
+   (f)->pfnSetMarker = aurora_d3d12_SetMarker; \
+   (f)->pfnSetPredication = aurora_d3d12_SetPredication; \
+   (f)->pfnBeginQuery = aurora_d3d12_BeginQuery; \
+   (f)->pfnEndQuery = aurora_d3d12_EndQuery; \
+   (f)->pfnResolveQueryData = aurora_d3d12_ResolveQueryData; \
+   (f)->pfnResourceBarrier = aurora_d3d12_ResourceBarrier; \
+   (f)->pfnSetProtectedResourceSession = aurora_d3d12_SetProtectedResourceSession_0030; \
+   (f)->pfnWriteBufferImmediate = aurora_d3d12_WriteBufferImmediate_0032; \
+} while (0)
+
+void
+aurora_d3d12_fill_video_decode_cmdlist_common_0063(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0063 *f)
+{
+   FILL_VIDEO_CMDLIST_COMMON(f);
+}
+
+void
+aurora_d3d12_fill_video_decode_cmdlist_common_0094(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0094 *f)
+{
+   FILL_VIDEO_CMDLIST_COMMON(f);
+   f->pfnBarrier = aurora_d3d12_Barrier_0094;
+}
+
+void
+aurora_d3d12_fill_video_encode_cmdlist_common_0082_0(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0082_0 *f)
+{
+   FILL_VIDEO_CMDLIST_COMMON(f);
+}
+
+void
+aurora_d3d12_fill_video_encode_cmdlist_common_0094(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0094 *f)
+{
+   FILL_VIDEO_CMDLIST_COMMON(f);
+   f->pfnBarrier = aurora_d3d12_Barrier_0094;
+}
+
+void
+aurora_d3d12_fill_video_process_cmdlist_common_0063(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0063 *f)
+{
+   FILL_VIDEO_CMDLIST_COMMON(f);
+}
+
+void
+aurora_d3d12_fill_video_process_cmdlist_common_0094(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0094 *f)
+{
+   FILL_VIDEO_CMDLIST_COMMON(f);
+   f->pfnBarrier = aurora_d3d12_Barrier_0094;
 }

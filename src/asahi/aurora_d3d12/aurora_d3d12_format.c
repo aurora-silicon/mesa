@@ -110,6 +110,8 @@ aurora_d3d12_dxgi_to_vk_format(DXGI_FORMAT fmt)
    case DXGI_FORMAT_BC7_UNORM:                 return VK_FORMAT_BC7_UNORM_BLOCK;
    case DXGI_FORMAT_BC7_UNORM_SRGB:            return VK_FORMAT_BC7_SRGB_BLOCK;
    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:        return VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
+   case DXGI_FORMAT_NV12:                      return VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+   case DXGI_FORMAT_P010:                      return VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
    default:                                    return VK_FORMAT_UNDEFINED;
    }
 }
@@ -186,13 +188,15 @@ aurora_d3d12_format_bpp(DXGI_FORMAT fmt)
    case DXGI_FORMAT_D16_UNORM:
    case DXGI_FORMAT_B5G6R5_UNORM:
    case DXGI_FORMAT_B5G5R5A1_UNORM:
-   case DXGI_FORMAT_B4G4R4A4_UNORM:            return 2;
+   case DXGI_FORMAT_B4G4R4A4_UNORM:
+   case DXGI_FORMAT_P010:                      return 2;
    case DXGI_FORMAT_R8_TYPELESS:
    case DXGI_FORMAT_R8_UNORM:
    case DXGI_FORMAT_R8_UINT:
    case DXGI_FORMAT_R8_SNORM:
    case DXGI_FORMAT_R8_SINT:
-   case DXGI_FORMAT_A8_UNORM:                  return 1;
+   case DXGI_FORMAT_A8_UNORM:
+   case DXGI_FORMAT_NV12:                      return 1;
    /* BCn block sizes (bytes per 4x4 block) */
    case DXGI_FORMAT_BC1_TYPELESS:
    case DXGI_FORMAT_BC1_UNORM:
@@ -370,12 +374,16 @@ aurora_d3d12_format_is_srgb(DXGI_FORMAT fmt)
 uint32_t
 aurora_d3d12_format_plane_count(DXGI_FORMAT fmt)
 {
+   if (fmt == DXGI_FORMAT_NV12 || fmt == DXGI_FORMAT_P010)
+      return 2u;
    return aurora_d3d12_format_has_stencil(fmt) ? 2u : 1u;
 }
 
 VkImageAspectFlags
 aurora_d3d12_format_aspect_for_plane(DXGI_FORMAT fmt, uint32_t plane)
 {
+   if (fmt == DXGI_FORMAT_NV12 || fmt == DXGI_FORMAT_P010)
+      return (plane >= 1u) ? VK_IMAGE_ASPECT_PLANE_1_BIT : VK_IMAGE_ASPECT_PLANE_0_BIT;
    if (aurora_d3d12_format_has_stencil(fmt))
       return (plane >= 1u) ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
    if (aurora_d3d12_format_is_depth_stencil(fmt))
@@ -1197,6 +1205,26 @@ aurora_d3d12_CheckFormatSupport(D3D12DDI_HDEVICE hDevice, DXGI_FORMAT Format,
           D3D12DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET |
           D3D12DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
       break;
+
+   case DXGI_FORMAT_NV12: {
+      bool avd_ready = false, ave_ready = false;
+      aurora_d3d12_video_probe_live_caps(&avd_ready, NULL, &ave_ready, NULL);
+      s = D3D12DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
+      if (avd_ready)
+         s |= D3D12DDI_FORMAT_SUPPORT_DECODER_OUTPUT;
+      if (ave_ready)
+         s |= D3D12DDI_FORMAT_SUPPORT_VIDEO_ENCODER;
+      break;
+   }
+
+   case DXGI_FORMAT_P010: {
+      bool avd_ready = false;
+      aurora_d3d12_video_probe_live_caps(&avd_ready, NULL, NULL, NULL);
+      s = D3D12DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
+      if (avd_ready)
+         s |= D3D12DDI_FORMAT_SUPPORT_DECODER_OUTPUT;
+      break;
+   }
 
    case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
       s = D3D12DDI_FORMAT_SUPPORT_NOT_SUPPORTED;

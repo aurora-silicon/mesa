@@ -564,6 +564,8 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
    dev->qfam[AURORA_QCLASS_DIRECT] = fam_direct;
    dev->qfam[AURORA_QCLASS_COMPUTE] = fam_compute;
    dev->qfam[AURORA_QCLASS_COPY] = fam_copy;
+   dev->qfam[AURORA_QCLASS_VIDEO_DECODE] = fam_copy;
+   dev->qfam[AURORA_QCLASS_VIDEO_ENCODE] = fam_copy;
 
    /* Request queues across all distinct families (total <= 8 so every queue gets
     * a dedicated hardware WDDM context in Honeykrisp without emulated sharing). */
@@ -1430,6 +1432,10 @@ aurora_d3d12_CreateDevice(
       return E_FAIL;
    }
 
+   /* Best-effort preopen of \\.\AppleAvd and \\.\AppleAve before any LPAC
+    * sandbox lowers its token; completely non-fatal if drivers are stopped. */
+   aurora_d3d12_video_preopen_devices();
+
    aurora_d3d12_log("CreateDevice DONE hk_ready=%d rt_bridge=%d",
                     dev->hk_ready ? 1 : 0, dev->hk_using_rt_bridge ? 1 : 0);
    return S_OK;
@@ -1720,6 +1726,8 @@ aurora_d3d12_GetCaps(
       memcpy(pArgs->pData, &o, copy_sz);
       if (adapter && pArgs->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0053))
          adapter->runtime_supports_render_pass = true;
+      if (adapter && pArgs->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0083))
+         adapter->runtime_supports_video = true;
       break;
    }
 
@@ -1921,17 +1929,42 @@ aurora_d3d12_GetOptionalDDITables(
       (struct aurora_d3d12_adapter *)hAdapter.pDrvPrivate;
    if (!puEntries)
       return E_INVALIDARG;
+
+   D3D12DDI_TABLE_REQUEST reqs[8];
+   UINT32 count = 0u;
    if (adapter &&
        (adapter->runtime_supports_render_pass ||
         adapter->negotiated_ddi_version >= D3D12DDI_SUPPORTED_0054)) {
-      if (pTableRequests && *puEntries >= 1u) {
-         pTableRequests[0].tableType = D3D12DDI_TABLE_TYPE_0043_RENDER_PASS;
-         pTableRequests[0].numTables = 1u;
-      }
-      *puEntries = 1u;
-      return S_OK;
+      reqs[count].tableType = D3D12DDI_TABLE_TYPE_0043_RENDER_PASS;
+      reqs[count].numTables = 1u;
+      count++;
    }
-   *puEntries = 0;
+   if (adapter &&
+       (adapter->runtime_supports_video ||
+        adapter->enabled_video_version != 0u ||
+        adapter->negotiated_ddi_version >= D3D12DDI_SUPPORTED_0094)) {
+      reqs[count].tableType = D3D12DDI_TABLE_TYPE_0020_DEVICE_VIDEO;
+      reqs[count].numTables = 1u;
+      count++;
+      reqs[count].tableType = D3D12DDI_TABLE_TYPE_0022_COMMAND_QUEUE_VIDEO_DECODE;
+      reqs[count].numTables = 1u;
+      count++;
+      reqs[count].tableType = D3D12DDI_TABLE_TYPE_0022_COMMAND_LIST_VIDEO_DECODE;
+      reqs[count].numTables = 1u;
+      count++;
+      reqs[count].tableType = D3D12DDI_TABLE_TYPE_0053_COMMAND_QUEUE_VIDEO_ENCODE;
+      reqs[count].numTables = 1u;
+      count++;
+      reqs[count].tableType = D3D12DDI_TABLE_TYPE_0053_COMMAND_LIST_VIDEO_ENCODE;
+      reqs[count].numTables = 1u;
+      count++;
+   }
+
+   if (pTableRequests && count > 0u) {
+      UINT32 to_copy = *puEntries < count ? *puEntries : count;
+      memcpy(pTableRequests, reqs, to_copy * sizeof(reqs[0]));
+   }
+   *puEntries = count;
    return S_OK;
 }
 
@@ -1945,6 +1978,7 @@ aurora_d3d12_GetSupportedExtendedFeatures(
       return E_INVALIDARG;
    static const D3D12DDI_FEATURE_0020 kFeats[] = {
       D3D12DDI_FEATURE_0043_RENDER_PASS,
+      D3D12DDI_FEATURE_0020_VIDEO,
    };
    const UINT32 count = (UINT32)(sizeof(kFeats) / sizeof(kFeats[0]));
    if (!pFeatures) {
@@ -1962,7 +1996,8 @@ aurora_d3d12_GetSupportedExtendedFeatureVersions(
    D3D12DDI_HDEVICE hDevice, D3D12DDI_FEATURE_0020 Feature,
    UINT32 *puVersions, UINT32 *pVersions)
 {
-   (void)hDevice;
+   struct aurora_d3d12_device *dev =
+      (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
    if (!puVersions)
       return E_INVALIDARG;
    if (Feature == D3D12DDI_FEATURE_0043_RENDER_PASS) {
@@ -1980,6 +2015,21 @@ aurora_d3d12_GetSupportedExtendedFeatureVersions(
       *puVersions = count;
       return S_OK;
    }
+   if (Feature == D3D12DDI_FEATURE_0020_VIDEO) {
+      UINT32 vers[2];
+      UINT32 count = 0u;
+      if (dev && dev->ddi_version >= D3D12DDI_SUPPORTED_0094)
+         vers[count++] = D3D12DDI_FEATURE_VERSION_VIDEO_0094_0;
+      vers[count++] = D3D12DDI_FEATURE_VERSION_VIDEO_0083_0;
+      if (!pVersions) {
+         *puVersions = count;
+         return S_OK;
+      }
+      UINT32 n = *puVersions < count ? *puVersions : count;
+      memcpy(pVersions, vers, n * sizeof(UINT32));
+      *puVersions = count;
+      return S_OK;
+   }
    *puVersions = 0;
    return S_OK;
 }
@@ -1991,8 +2041,12 @@ aurora_d3d12_EnableExtendedFeature(
    struct aurora_d3d12_device *dev =
       (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
    aurora_d3d12_log("EnableExtendedFeature feat=%u ver=%u", (unsigned)Feature, Version);
-   if (Feature == D3D12DDI_FEATURE_0043_RENDER_PASS && dev && dev->adapter)
-      dev->adapter->enabled_render_pass_version = Version;
+   if (dev && dev->adapter) {
+      if (Feature == D3D12DDI_FEATURE_0043_RENDER_PASS)
+         dev->adapter->enabled_render_pass_version = Version;
+      else if (Feature == D3D12DDI_FEATURE_0020_VIDEO)
+         dev->adapter->enabled_video_version = Version;
+   }
    return S_OK;
 }
 
@@ -2324,6 +2378,94 @@ aurora_d3d12_FillDDITable(
             (D3D12DDI_RENDER_PASS_FUNCS_0053 *)pTable);
       }
       return S_OK;
+   }
+
+   case D3D12DDI_TABLE_TYPE_0020_DEVICE_VIDEO: {
+      memset(pTable, 0, tableSize);
+      if (tableSize == sizeof(D3D12DDI_DEVICE_FUNCS_VIDEO_0082_0)) {
+         D3D12DDI_DEVICE_FUNCS_VIDEO_0082_0 *f =
+            (D3D12DDI_DEVICE_FUNCS_VIDEO_0082_0 *)pTable;
+         aurora_d3d12_fill_device_video_table_0082_0(f);
+         verify_no_null_slots("DEVICE_VIDEO_0082_0", f, sizeof(*f));
+         return S_OK;
+      }
+      return E_INVALIDARG;
+   }
+
+   case D3D12DDI_TABLE_TYPE_0022_COMMAND_QUEUE_VIDEO_DECODE:
+   case D3D12DDI_TABLE_TYPE_0053_COMMAND_QUEUE_VIDEO_ENCODE:
+   case D3D12DDI_TABLE_TYPE_0022_COMMAND_QUEUE_VIDEO_PROCESS: {
+      if (tableSize < sizeof(D3D12DDI_COMMAND_QUEUE_FUNCS_VIDEO_0020))
+         return E_INVALIDARG;
+      D3D12DDI_COMMAND_QUEUE_FUNCS_VIDEO_0020 *f =
+         (D3D12DDI_COMMAND_QUEUE_FUNCS_VIDEO_0020 *)pTable;
+      memset(f, 0, tableSize);
+      aurora_d3d12_fill_video_queue_table(f);
+      verify_no_null_slots("CMDQUEUE_VIDEO_0020", f, sizeof(*f));
+      return S_OK;
+   }
+
+   case D3D12DDI_TABLE_TYPE_0022_COMMAND_LIST_VIDEO_DECODE: {
+      memset(pTable, 0, tableSize);
+      if (adapter)
+         adapter->video_decode_cmdlist_rt_table = hRTTable;
+      if (tableSize == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0094)) {
+         D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0094 *f =
+            (D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0094 *)pTable;
+         aurora_d3d12_fill_cmdlist_video_decode_0094(f);
+         verify_no_null_slots("CMDLIST_VIDEO_DECODE_0094", f, sizeof(*f));
+         return S_OK;
+      }
+      if (tableSize == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0063)) {
+         D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0063 *f =
+            (D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0063 *)pTable;
+         aurora_d3d12_fill_cmdlist_video_decode_0063(f);
+         verify_no_null_slots("CMDLIST_VIDEO_DECODE_0063", f, sizeof(*f));
+         return S_OK;
+      }
+      return E_INVALIDARG;
+   }
+
+   case D3D12DDI_TABLE_TYPE_0053_COMMAND_LIST_VIDEO_ENCODE: {
+      memset(pTable, 0, tableSize);
+      if (adapter)
+         adapter->video_encode_cmdlist_rt_table = hRTTable;
+      if (tableSize == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0094)) {
+         D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0094 *f =
+            (D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0094 *)pTable;
+         aurora_d3d12_fill_cmdlist_video_encode_0094(f);
+         verify_no_null_slots("CMDLIST_VIDEO_ENCODE_0094", f, sizeof(*f));
+         return S_OK;
+      }
+      if (tableSize == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0082_0)) {
+         D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0082_0 *f =
+            (D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0082_0 *)pTable;
+         aurora_d3d12_fill_cmdlist_video_encode_0082_0(f);
+         verify_no_null_slots("CMDLIST_VIDEO_ENCODE_0082_0", f, sizeof(*f));
+         return S_OK;
+      }
+      return E_INVALIDARG;
+   }
+
+   case D3D12DDI_TABLE_TYPE_0022_COMMAND_LIST_VIDEO_PROCESS: {
+      memset(pTable, 0, tableSize);
+      if (adapter)
+         adapter->video_process_cmdlist_rt_table = hRTTable;
+      if (tableSize == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0094)) {
+         D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0094 *f =
+            (D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0094 *)pTable;
+         aurora_d3d12_fill_cmdlist_video_process_0094(f);
+         verify_no_null_slots("CMDLIST_VIDEO_PROCESS_0094", f, sizeof(*f));
+         return S_OK;
+      }
+      if (tableSize == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0063)) {
+         D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0063 *f =
+            (D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0063 *)pTable;
+         aurora_d3d12_fill_cmdlist_video_process_0063(f);
+         verify_no_null_slots("CMDLIST_VIDEO_PROCESS_0063", f, sizeof(*f));
+         return S_OK;
+      }
+      return E_INVALIDARG;
    }
 
    default:

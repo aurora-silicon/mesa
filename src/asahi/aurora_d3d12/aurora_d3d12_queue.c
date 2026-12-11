@@ -80,8 +80,16 @@ create_command_queue_common(struct aurora_d3d12_device *dev,
       q->vk_queue_lock = &dev->vk_queue_locks[q->qclass][slot];
    }
 
-   /* Bind a WDDM 2.x virtual context to hRTQueue on AGXW node 0 so D3D12Core
-    * routes Queue::Signal/Wait and DXGI Present through it. */
+   /* Bind a WDDM 2.x virtual context to hRTQueue:
+    *   - Direct/Compute/Copy -> AGXW Node 0 (3D/Compute)
+    *   - Video Decode        -> AGXW Node 1 (AGXW_NODE_VIDEO_DECODE), graceful fallback to Node 0
+    *   - Video Encode        -> AGXW Node 2 (AGXW_NODE_VIDEO_ENCODE), graceful fallback to Node 0 */
+   UINT target_node = AGXW_NODE_3D;
+   if (q->qclass == AURORA_QCLASS_VIDEO_DECODE)
+      target_node = AGXW_NODE_VIDEO_DECODE;
+   else if (q->qclass == AURORA_QCLASS_VIDEO_ENCODE)
+      target_node = AGXW_NODE_VIDEO_ENCODE;
+
    struct aurora_agxw_context_private priv;
    memset(&priv, 0, sizeof(priv));
    priv.version = AURORA_AGXW_CONTEXT_PRIVATE_VERSION;
@@ -96,28 +104,45 @@ create_command_queue_common(struct aurora_d3d12_device *dev,
 
    D3DDDICB_CREATECONTEXTVIRTUAL ccv;
    memset(&ccv, 0, sizeof(ccv));
-   ccv.NodeOrdinal = 0;
-   ccv.EngineAffinity = 1;
-   ccv.pPrivateDriverData = &priv;
-   ccv.PrivateDriverDataSize = sizeof(priv);
-
+   UINT actual_node = target_node;
    HRESULT hr = E_FAIL;
-   if (dev->rt_callbacks.pfnCreateContextVirtualCb)
-      hr = dev->rt_callbacks.pfnCreateContextVirtualCb(hRTQueue, &ccv);
-   if ((FAILED(hr) || !ccv.hContext) &&
-       sched_group && sched_group->rt_group.handle &&
-       dev->rt_callbacks.pfnCreateSchedulingGroupContextVirtualCb) {
+
+   for (int attempt = 0; attempt < 2; attempt++) {
+      UINT try_node = (attempt == 0) ? target_node : AGXW_NODE_3D;
+      if (attempt == 1 && target_node == AGXW_NODE_3D)
+         break;
       memset(&ccv, 0, sizeof(ccv));
-      ccv.NodeOrdinal = 0;
+      ccv.NodeOrdinal = try_node;
       ccv.EngineAffinity = 1;
       ccv.pPrivateDriverData = &priv;
       ccv.PrivateDriverDataSize = sizeof(priv);
-      hr = dev->rt_callbacks.pfnCreateSchedulingGroupContextVirtualCb(
-         sched_group->rt_group, &ccv);
+      hr = E_FAIL;
+      if (dev->rt_callbacks.pfnCreateContextVirtualCb)
+         hr = dev->rt_callbacks.pfnCreateContextVirtualCb(hRTQueue, &ccv);
+      if ((FAILED(hr) || !ccv.hContext) &&
+          sched_group && sched_group->rt_group.handle &&
+          dev->rt_callbacks.pfnCreateSchedulingGroupContextVirtualCb) {
+         memset(&ccv, 0, sizeof(ccv));
+         ccv.NodeOrdinal = try_node;
+         ccv.EngineAffinity = 1;
+         ccv.pPrivateDriverData = &priv;
+         ccv.PrivateDriverDataSize = sizeof(priv);
+         hr = dev->rt_callbacks.pfnCreateSchedulingGroupContextVirtualCb(
+            sched_group->rt_group, &ccv);
+      }
+      if (SUCCEEDED(hr) && ccv.hContext) {
+         actual_node = try_node;
+         break;
+      }
+      if (attempt == 0 && target_node != AGXW_NODE_3D) {
+         aurora_d3d12_log("CreateCommandQueue node=%u failed hr=0x%08x; falling back to node 0",
+                          (unsigned)target_node, (unsigned)hr);
+      }
    }
 
    if (SUCCEEDED(hr) && ccv.hContext) {
       q->wddm_ctx_handle = ccv.hContext;
+      q->wddm_node_ordinal = actual_node;
       q->has_wddm_ctx = true;
       if (dev->hk_using_rt_bridge &&
           dev->kt_callbacks.pfnCreateSynchronizationObject2Cb) {
@@ -1084,6 +1109,16 @@ aurora_d3d12_fill_queue_device_funcs_0088(D3D12DDI_DEVICE_FUNCS_CORE_0088 *f)
 
 void
 aurora_d3d12_fill_queue_table(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *f)
+{
+   f->pfnExecuteCommandLists = aurora_d3d12_ExecuteCommandLists;
+   f->pfnUpdateTileMappings = aurora_d3d12_UpdateTileMappings;
+   f->pfnCopyTileMappings = aurora_d3d12_CopyTileMappings;
+   f->pfnSignalFence = aurora_d3d12_SignalFence;
+   f->pfnWaitForFence = aurora_d3d12_WaitForFence;
+}
+
+void
+aurora_d3d12_fill_video_queue_table(D3D12DDI_COMMAND_QUEUE_FUNCS_VIDEO_0020 *f)
 {
    f->pfnExecuteCommandLists = aurora_d3d12_ExecuteCommandLists;
    f->pfnUpdateTileMappings = aurora_d3d12_UpdateTileMappings;

@@ -29,6 +29,7 @@
 #include "hk_queue.h"
 #include "hk_entrypoints.h"
 #include "agx_device_d3dkmt.h"
+#include "agx_d3dkmt_core.h"
 #include "agx_d3dkmt_bridge.h"
 
 #define AURORA_GPU_BRIDGE_API
@@ -118,15 +119,21 @@ struct aurora_d3d12_resource_private {
 
 /* Queue family classes */
 enum aurora_d3d12_qclass {
-   AURORA_QCLASS_DIRECT  = 0,
-   AURORA_QCLASS_COMPUTE = 1,
-   AURORA_QCLASS_COPY    = 2,
-   AURORA_QCLASS_COUNT   = 3,
+   AURORA_QCLASS_DIRECT       = 0,
+   AURORA_QCLASS_COMPUTE      = 1,
+   AURORA_QCLASS_COPY         = 2,
+   AURORA_QCLASS_VIDEO_DECODE = 3,
+   AURORA_QCLASS_VIDEO_ENCODE = 4,
+   AURORA_QCLASS_COUNT        = 5,
 };
 
 static inline enum aurora_d3d12_qclass
 aurora_d3d12_queue_flags_to_qclass(D3D12DDI_COMMAND_QUEUE_FLAGS flags)
 {
+   if (flags & D3D12DDI_COMMAND_QUEUE_FLAG_0022_VIDEO_DECODE)
+      return AURORA_QCLASS_VIDEO_DECODE;
+   if (flags & D3D12DDI_COMMAND_QUEUE_FLAG_0053_VIDEO_ENCODE)
+      return AURORA_QCLASS_VIDEO_ENCODE;
    /* Priority order: DIRECT queues set 3D|COMPUTE|COPY, COMPUTE sets COMPUTE|COPY. */
    if (flags & D3D12DDI_COMMAND_QUEUE_FLAG_3D)
       return AURORA_QCLASS_DIRECT;
@@ -296,9 +303,14 @@ struct aurora_d3d12_adapter {
    bool has_identity;
    uint64_t negotiated_ddi_version;
    uint32_t enabled_render_pass_version; /* 0=none, 1=0043, 2=0053 */
+   uint32_t enabled_video_version;       /* 0=none, else D3D12DDI_FEATURE_VERSION_VIDEO_* */
    bool runtime_supports_render_pass;
+   bool runtime_supports_video;
    D3D12DDI_HRTTABLE cmdlist_rt_table[4];
    D3D12DDI_HRTTABLE renderpass_rt_table;
+   D3D12DDI_HRTTABLE video_decode_cmdlist_rt_table;
+   D3D12DDI_HRTTABLE video_encode_cmdlist_rt_table;
+   D3D12DDI_HRTTABLE video_process_cmdlist_rt_table;
 };
 
 struct aurora_d3d12_device {
@@ -698,6 +710,7 @@ struct aurora_d3d12_queue {
    SRWLOCK *vk_queue_lock;
    HANDLE wddm_ctx_handle;
    D3DKMT_HANDLE wddm_km_ctx;
+   uint32_t wddm_node_ordinal;
    bool has_wddm_ctx;
    /* Per-queue serialization for ExecuteCommandLists + bidirectional
     * WDDM context <-> HK queue monitored fences. */
@@ -1119,6 +1132,18 @@ void aurora_d3d12_fill_cmdlist_table_0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *f
 void aurora_d3d12_fill_cmdlist_table_0094(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094 *f);
 void aurora_d3d12_fill_render_pass_table_0043(D3D12DDI_RENDER_PASS_FUNCS_0043 *f);
 void aurora_d3d12_fill_render_pass_table_0053(D3D12DDI_RENDER_PASS_FUNCS_0053 *f);
+void aurora_d3d12_fill_video_decode_cmdlist_common_0063(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0063 *f);
+void aurora_d3d12_fill_video_decode_cmdlist_common_0094(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0094 *f);
+void aurora_d3d12_fill_video_encode_cmdlist_common_0082_0(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0082_0 *f);
+void aurora_d3d12_fill_video_encode_cmdlist_common_0094(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0094 *f);
+void aurora_d3d12_fill_video_process_cmdlist_common_0063(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0063 *f);
+void aurora_d3d12_fill_video_process_cmdlist_common_0094(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0094 *f);
 
 /* Queues, Fences, Queries, Command Signatures & DXGI (aurora_d3d12_queue.c) */
 void aurora_d3d12_fill_queue_device_funcs_0025(D3D12DDI_DEVICE_FUNCS_CORE_0025 *f);
@@ -1127,8 +1152,30 @@ void aurora_d3d12_fill_queue_device_funcs_0054(D3D12DDI_DEVICE_FUNCS_CORE_0054 *
 void aurora_d3d12_fill_queue_device_funcs_0075(D3D12DDI_DEVICE_FUNCS_CORE_0075 *f);
 void aurora_d3d12_fill_queue_device_funcs_0088(D3D12DDI_DEVICE_FUNCS_CORE_0088 *f);
 void aurora_d3d12_fill_queue_table(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *f);
+void aurora_d3d12_fill_video_queue_table(D3D12DDI_COMMAND_QUEUE_FUNCS_VIDEO_0020 *f);
 HRESULT aurora_d3d12_fill_dxgi_table(void *pTable, SIZE_T tableSize,
                                      uint64_t ddi_version);
+
+/* Video Decode/Encode Caps & DDI Tables (aurora_d3d12_video.c) */
+void aurora_d3d12_video_preopen_devices(void);
+void aurora_d3d12_video_probe_live_caps(bool *out_avd_ready,
+                                        uint32_t *out_avd_caps,
+                                        bool *out_ave_ready,
+                                        uint32_t *out_ave_caps);
+void aurora_d3d12_fill_device_video_table_0082_0(
+   D3D12DDI_DEVICE_FUNCS_VIDEO_0082_0 *f);
+void aurora_d3d12_fill_cmdlist_video_decode_0063(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0063 *f);
+void aurora_d3d12_fill_cmdlist_video_decode_0094(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0094 *f);
+void aurora_d3d12_fill_cmdlist_video_encode_0082_0(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0082_0 *f);
+void aurora_d3d12_fill_cmdlist_video_encode_0094(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0094 *f);
+void aurora_d3d12_fill_cmdlist_video_process_0063(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0063 *f);
+void aurora_d3d12_fill_cmdlist_video_process_0094(
+   D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0094 *f);
 
 /* DXR Raytracing & State Objects (aurora_d3d12_rt.c) */
 VkAccelerationStructureKHR aurora_d3d12_find_accel_struct_by_va(

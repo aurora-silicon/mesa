@@ -853,6 +853,66 @@ int agx_d3dkmt_borrowed_import_size(uint64_t claimed_size,
                                     const struct agx_d3dkmt_allocation_info *kmd,
                                     uint32_t allocation, uint64_t *size_out);
 
+/* -------------------------------------------------------------------------
+ * WDDM Video Node 1 (Video Decode) / Node 2 (Video Encode) utilization
+ * bracket wire contract shared with AppleAgxWddm.
+ *
+ * Guarded against agxw_contract.h so that if the miniport contract header
+ * also defines these constants/structs, both sides remain compile-time
+ * verified with zero redefinition conflict.
+ * ------------------------------------------------------------------------- */
+#ifndef AGXW_NODE_VIDEO_DECODE
+#define AGXW_NODE_VIDEO_DECODE 1u
+#endif
+#ifndef AGXW_NODE_VIDEO_ENCODE
+#define AGXW_NODE_VIDEO_ENCODE 2u
+#endif
+
+#ifndef AGXW_VIDEO_DMA_MAGIC
+#define AGXW_VIDEO_DMA_MAGIC    0x56444D41u /* 'VDMA' */
+#define AGXW_VIDEO_DMA_VERSION  1u
+#define AGXW_VIDEO_DMA_OP_BEGIN 1u
+
+struct agxw_video_dma_private {
+   uint32_t magic;
+   uint32_t version;
+   uint32_t op;
+   uint32_t timeout_ms;
+   uint64_t tag;
+};
+
+#ifndef AGXW_ESC_VIDEO_COMPLETE
+#define AGXW_ESC_VIDEO_COMPLETE 7u
+#endif
+
+struct agxw_video_complete {
+   uint32_t node_ordinal;
+   uint32_t flags;
+   uint64_t tag;
+};
+#endif /* AGXW_VIDEO_DMA_MAGIC */
+
+struct agx_d3dkmt_video_complete_escape {
+   struct agxw_escape_header hdr;
+   struct agxw_video_complete body;
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(struct agxw_video_dma_private) == 24,
+              "video dma private payload width");
+static_assert(sizeof(struct agxw_video_complete) == 16,
+              "video complete payload width");
+static_assert(sizeof(struct agx_d3dkmt_video_complete_escape) == 40,
+              "video complete escape total width");
+#else
+_Static_assert(sizeof(struct agxw_video_dma_private) == 24,
+               "video dma private payload width");
+_Static_assert(sizeof(struct agxw_video_complete) == 16,
+               "video complete payload width");
+_Static_assert(sizeof(struct agx_d3dkmt_video_complete_escape) == 40,
+               "video complete escape total width");
+#endif
+
 #ifdef __cplusplus
 }
 #endif

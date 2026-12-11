@@ -17,6 +17,7 @@
  */
 #include "aurora_d3d11.h"
 #include "aurora_dxva_structs.h"
+#include "asahi/lib/agx_d3dkmt_core.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 
@@ -198,7 +199,186 @@ struct aurora_video_decoder {
    AURORA_AVD_SUBMIT_IN *submit_in;
    uint32_t submit_in_max_words;
    uint64_t frames_submitted;
+
+   /* Per-decoder DXVA status reporting state (DXVA_STATUS_REPORTING_FUNCTION). */
+   bool has_decoded;
+   uint32_t last_feedback_num;
+   uint8_t last_pic_entry;
+   uint8_t last_field_pic_flag;
+   uint8_t last_status;
+
+   /* Best-effort WDDM Node 1 (AGXW_NODE_VIDEO_DECODE) context + resident 4 KiB
+    * dummy DMA BO for Task Manager Video Decode engine utilization bracketing
+    * around IOCTL_AVD_SUBMIT. */
+   HANDLE wddm_node1_ctx;
+   struct agx_bo *wddm_node1_dma_bo;
+   uint64_t wddm_node1_dma_va;
+   bool wddm_node1_attempted;
 };
+
+struct agx_bo *aurora_video_alloc_dummy_dma_bo(struct pipe_screen *pscreen,
+                                               uint64_t *out_gpu_va);
+void aurora_video_free_dummy_dma_bo(struct pipe_screen *pscreen,
+                                    struct agx_bo *bo);
+
+/* =========================================================================
+ * WDDM Node 1 (Video Decode) Task Manager Utilization Bracket (Non-Fatal)
+ * ========================================================================= */
+static volatile LONG64 g_avd_wddm_tag_seq = 0;
+
+static void
+avd_ensure_wddm_node1_ctx(struct aurora_device *dev,
+                          struct aurora_video_decoder *dec)
+{
+   if (!dev || !dec || dec->wddm_node1_ctx || dec->wddm_node1_attempted)
+      return;
+   dec->wddm_node1_attempted = true;
+
+   if (!dev->kt_callbacks.pfnCreateContextVirtualCb || !dev->hRTDevice.handle ||
+       !dev->screen)
+      return;
+
+   struct agx_bo *dma_bo =
+      aurora_video_alloc_dummy_dma_bo(dev->screen, &dec->wddm_node1_dma_va);
+   if (!dma_bo || dec->wddm_node1_dma_va == 0u) {
+      if (dma_bo)
+         aurora_video_free_dummy_dma_bo(dev->screen, dma_bo);
+      dec->wddm_node1_dma_va = 0u;
+      aurora_log("AVD WDDM Node 1 dummy DMA BO allocation unavailable (non-fatal)");
+      return;
+   }
+
+   struct aurora_agxw_context_private priv;
+   memset(&priv, 0, sizeof(priv));
+   priv.version = AURORA_AGXW_CONTEXT_PRIVATE_VERSION;
+   priv.struct_size = sizeof(priv);
+   priv.priority = AURORA_AGXW_PRIORITY_MEDIUM;
+   priv.flags = AURORA_AGXW_CONTEXT_FLAG_VA_INTERLOCK;
+   priv.usc_exec_base =
+      (dev->adapter && dev->adapter->identity_valid &&
+       dev->adapter->identity.gpu_generation >= 15u)
+         ? AURORA_AGXW_42BIT_USC_EXEC_BASE
+         : AURORA_AGXW_VM_USER_START;
+
+   D3DDDICB_CREATECONTEXTVIRTUAL cc;
+   memset(&cc, 0, sizeof(cc));
+   cc.NodeOrdinal = AGXW_NODE_VIDEO_DECODE;
+   cc.EngineAffinity = 1u;
+   cc.pPrivateDriverData = &priv;
+   cc.PrivateDriverDataSize = sizeof(priv);
+
+   HRESULT hr = dev->kt_callbacks.pfnCreateContextVirtualCb(
+      dev->hRTDevice.handle, &cc);
+   if (SUCCEEDED(hr) && cc.hContext != NULL) {
+      dec->wddm_node1_ctx = cc.hContext;
+      dec->wddm_node1_dma_bo = dma_bo;
+      aurora_log("AVD WDDM Node 1 context created hCtx=%p dma_va=0x%llx",
+                 dec->wddm_node1_ctx, (unsigned long long)dec->wddm_node1_dma_va);
+   } else {
+      aurora_video_free_dummy_dma_bo(dev->screen, dma_bo);
+      dec->wddm_node1_dma_va = 0u;
+      aurora_log("AVD WDDM Node 1 context unavailable hr=0x%08lx (non-fatal)",
+                 (unsigned long)hr);
+   }
+}
+
+static void
+avd_destroy_wddm_node1_ctx(struct aurora_device *dev,
+                           struct aurora_video_decoder *dec)
+{
+   if (!dev || !dec)
+      return;
+   if (dec->wddm_node1_ctx) {
+      if (dev->hRTDevice.handle && dev->kt_callbacks.pfnDestroyContextCb) {
+         D3DDDICB_DESTROYCONTEXT dc;
+         memset(&dc, 0, sizeof(dc));
+         dc.hContext = dec->wddm_node1_ctx;
+         (void)dev->kt_callbacks.pfnDestroyContextCb(dev->hRTDevice.handle, &dc);
+      }
+      dec->wddm_node1_ctx = NULL;
+   }
+   if (dec->wddm_node1_dma_bo) {
+      aurora_video_free_dummy_dma_bo(dev->screen, dec->wddm_node1_dma_bo);
+      dec->wddm_node1_dma_bo = NULL;
+   }
+   dec->wddm_node1_dma_va = 0u;
+}
+
+static bool
+avd_wddm_begin_decode(struct aurora_device *dev,
+                      struct aurora_video_decoder *dec,
+                      uint64_t *out_tag)
+{
+   if (!dev || !dec)
+      return false;
+   if (!dec->wddm_node1_ctx && !dec->wddm_node1_attempted)
+      avd_ensure_wddm_node1_ctx(dev, dec);
+   if (!dec->wddm_node1_ctx || dec->wddm_node1_dma_va == 0u ||
+       !dev->hRTDevice.handle || !dev->kt_callbacks.pfnSubmitCommandCb)
+      return false;
+
+   uint64_t seq = (uint64_t)InterlockedIncrement64(&g_avd_wddm_tag_seq);
+   uint64_t tag = (((uint64_t)GetCurrentProcessId() & 0xffffffffull) << 32) |
+                  (seq & 0xffffffffull);
+   if (tag == 0u)
+      tag = 1u;
+
+   struct agxw_video_dma_private priv;
+   memset(&priv, 0, sizeof(priv));
+   priv.magic = AGXW_VIDEO_DMA_MAGIC;
+   priv.version = AGXW_VIDEO_DMA_VERSION;
+   priv.op = AGXW_VIDEO_DMA_OP_BEGIN;
+   priv.timeout_ms = 1500u;
+   priv.tag = tag;
+
+   /* Pass non-zero CommandLength (16B) at a resident dummy GPU VA so Windows
+    * VidSch dispatches a real DMA packet to AgxwVideoNodeSubmitVirtual on Node 1
+    * instead of short-circuiting a 0-byte sync packet. */
+   D3DDDICB_SUBMITCOMMAND sc;
+   memset(&sc, 0, sizeof(sc));
+   sc.Commands = dec->wddm_node1_dma_va;
+   sc.CommandLength = 16u;
+   sc.BroadcastContextCount = 1u;
+   sc.BroadcastContext[0] = dec->wddm_node1_ctx;
+   sc.pPrivateDriverData = &priv;
+   sc.PrivateDriverDataSize = sizeof(priv);
+
+   HRESULT hr = dev->kt_callbacks.pfnSubmitCommandCb(dev->hRTDevice.handle, &sc);
+   if (FAILED(hr))
+      return false;
+   if (out_tag)
+      *out_tag = tag;
+   return true;
+}
+
+static void
+avd_wddm_end_decode(struct aurora_device *dev,
+                    struct aurora_video_decoder *dec,
+                    uint64_t tag)
+{
+   if (!dev || !dec || !dev->adapter || !dev->adapter->hRTAdapter.handle ||
+       !dev->kt_callbacks.pfnEscapeCb)
+      return;
+
+   struct agx_d3dkmt_video_complete_escape esc_blob;
+   memset(&esc_blob, 0, sizeof(esc_blob));
+   esc_blob.hdr.magic = AGXW_ESCAPE_MAGIC;
+   esc_blob.hdr.version = AGXW_ESCAPE_VERSION;
+   esc_blob.hdr.op = AGXW_ESC_VIDEO_COMPLETE;
+   esc_blob.hdr.payload_size = sizeof(esc_blob.body);
+   esc_blob.body.node_ordinal = AGXW_NODE_VIDEO_DECODE;
+   esc_blob.body.flags = 0u;
+   esc_blob.body.tag = tag;
+
+   D3DDDICB_ESCAPE esc;
+   memset(&esc, 0, sizeof(esc));
+   esc.hDevice = dev->hRTDevice.handle;
+   esc.pPrivateDriverData = &esc_blob;
+   esc.PrivateDriverDataSize = sizeof(esc_blob);
+   esc.hContext = NULL;
+
+   (void)dev->kt_callbacks.pfnEscapeCb(dev->adapter->hRTAdapter.handle, &esc);
+}
 
 /* =========================================================================
  * Helper Utilities
@@ -1558,8 +1738,13 @@ avd_decode_h264_frame(struct aurora_device *dev, struct aurora_video_decoder *de
    memset(&out, 0, sizeof(out));
    DWORD br = 0;
    size_t in_bytes = offsetof(AURORA_AVD_SUBMIT_IN, Words) + (size_t)pb.n * sizeof(uint32_t);
-   if (!DeviceIoControl(dec->avd_handle, IOCTL_AVD_SUBMIT, dec->submit_in, (DWORD)in_bytes,
-                        &out, sizeof(out), &br, NULL)) {
+   uint64_t wddm_tag = 0u;
+   bool wddm_armed = avd_wddm_begin_decode(dev, dec, &wddm_tag);
+   BOOL io_ok = DeviceIoControl(dec->avd_handle, IOCTL_AVD_SUBMIT, dec->submit_in, (DWORD)in_bytes,
+                                &out, sizeof(out), &br, NULL);
+   if (wddm_armed)
+      avd_wddm_end_decode(dev, dec, wddm_tag);
+   if (!io_ok) {
       aurora_log_err("AVD H.264 IOCTL_AVD_SUBMIT failed gle=%lu", (unsigned long)GetLastError());
       hr = E_FAIL;
       goto out;
@@ -1572,6 +1757,11 @@ avd_decode_h264_frame(struct aurora_device *dev, struct aurora_video_decoder *de
       goto out;
    }
 
+   dec->has_decoded = true;
+   dec->last_feedback_num = pic->StatusReportFeedbackNumber;
+   dec->last_pic_entry = (uint8_t)(pic->CurrPic.bPicEntry & 0x7fu);
+   dec->last_field_pic_flag = (uint8_t)pic->field_pic_flag;
+   dec->last_status = 0u;
    dec->frames_submitted++;
    avd_copy_surface_to_output_view(dev, dst, dec->cur_view);
    hr = S_OK;
@@ -2489,8 +2679,13 @@ avd_decode_hevc_frame(struct aurora_device *dev, struct aurora_video_decoder *de
    memset(&out, 0, sizeof(out));
    DWORD br = 0;
    size_t in_bytes = offsetof(AURORA_AVD_SUBMIT_IN, Words) + (size_t)pb.n * sizeof(uint32_t);
-   if (!DeviceIoControl(dec->avd_handle, IOCTL_AVD_SUBMIT, dec->submit_in, (DWORD)in_bytes,
-                        &out, sizeof(out), &br, NULL)) {
+   uint64_t wddm_tag = 0u;
+   bool wddm_armed = avd_wddm_begin_decode(dev, dec, &wddm_tag);
+   BOOL io_ok = DeviceIoControl(dec->avd_handle, IOCTL_AVD_SUBMIT, dec->submit_in, (DWORD)in_bytes,
+                                &out, sizeof(out), &br, NULL);
+   if (wddm_armed)
+      avd_wddm_end_decode(dev, dec, wddm_tag);
+   if (!io_ok) {
       aurora_log_err("AVD HEVC IOCTL_AVD_SUBMIT failed gle=%lu", (unsigned long)GetLastError());
       return E_FAIL;
    }
@@ -2501,6 +2696,11 @@ avd_decode_hevc_frame(struct aurora_device *dev, struct aurora_video_decoder *de
       return E_FAIL;
    }
 
+   dec->has_decoded = true;
+   dec->last_feedback_num = pic->StatusReportFeedbackNumber;
+   dec->last_pic_entry = (uint8_t)(pic->CurrPic.bPicEntry & 0x7fu);
+   dec->last_field_pic_flag = 0u;
+   dec->last_status = 0u;
    dec->frames_submitted++;
    avd_copy_surface_to_output_view(dev, dst, dec->cur_view);
    return S_OK;
@@ -2633,6 +2833,9 @@ video_GetDecoderConfig(D3D10DDI_HDEVICE hDevice,
    config->guidConfigMBcontrolEncryption = AURORA_DXVA_NO_ENCRYPT;
    config->guidConfigResidDiffEncryption = AURORA_DXVA_NO_ENCRYPT;
    config->ConfigBitstreamRaw = (p == AURORA_PROF_H264 && index == 1u) ? 2u : 1u;
+   config->ConfigResidDiffAccelerator = 1u;
+   config->ConfigHostInverseScan = 1u;
+   config->ConfigSpecificIDCT = 2u;
    config->ConfigMinRenderTargetBuffCount = 16u;
 }
 
@@ -2802,6 +3005,9 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
       return E_OUTOFMEMORY;
    }
 
+   struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
+   avd_ensure_wddm_node1_ctx(dev, dec);
+
    aurora_log("CreateVideoDecoder: profile=%u %ux%u fmt=%u bs_raw=%u owns=%d",
               (unsigned)p, dec->sample_width, dec->sample_height,
               (unsigned)dec->output_format, dec->config_bitstream_raw,
@@ -2812,10 +3018,11 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
 static void APIENTRY
 video_DestroyDecoder(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder)
 {
-   (void)hDevice;
+   struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    if (!hDecoder.pDrvPrivate)
       return;
    struct aurora_video_decoder *dec = (struct aurora_video_decoder *)hDecoder.pDrvPrivate;
+   avd_destroy_wddm_node1_ctx(dev, dec);
    for (uint32_t i = 0; i < AVD_MAX_SURFACES; ++i)
       avd_dma_free(dec->avd_handle, &dec->surfaces[i].dma);
    avd_dma_free(dec->avd_handle, &dec->bs_dma);
@@ -2832,8 +3039,55 @@ static HRESULT APIENTRY
 video_DecoderExtension(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder,
                        const D3D11_1DDIARG_VIDEODECODEREXTENSION *args)
 {
-   (void)hDevice; (void)hDecoder; (void)args;
-   return E_NOTIMPL;
+   (void)hDevice;
+   if (!hDecoder.pDrvPrivate || !args)
+      return E_INVALIDARG;
+   struct aurora_video_decoder *dec = (struct aurora_video_decoder *)hDecoder.pDrvPrivate;
+
+   if (args->Function != AURORA_DXVA_STATUS_REPORTING_FUNCTION)
+      return E_NOTIMPL;
+
+   /* DXVA_STATUS_REPORTING_FUNCTION ignores pPrivateInputData (callers such as
+    * Wine test_h264_decoder deliberately pass an unmapped sentinel pointer). */
+   if (!dec->has_decoded || !args->pPrivateOutputData)
+      return E_FAIL;
+
+   if (dec->profile == AURORA_PROF_H264) {
+      if (args->PrivateOutputDataSize < sizeof(AURORA_DXVA_Status_H264))
+         return E_FAIL;
+      AURORA_DXVA_Status_H264 st;
+      memset(&st, 0, sizeof(st));
+      st.StatusReportFeedbackNumber = dec->last_feedback_num;
+      st.CurrPic.bPicEntry = (UCHAR)(dec->last_pic_entry & 0x7fu);
+      st.CurrPic.AssociatedFlag = 0u;
+      st.field_pic_flag = dec->last_field_pic_flag;
+      st.bDXVA_Func = (UCHAR)AURORA_DXVA_PICTURE_DECODING_FUNCTION;
+      st.bBufType = 0xffu;
+      st.bStatus = dec->last_status;
+      st.bReserved8Bits = 0u;
+      st.wNumMbsAffected = 0xffffu;
+      memcpy(args->pPrivateOutputData, &st, sizeof(st));
+      return S_OK;
+   }
+
+   if (dec->profile == AURORA_PROF_HEVC_MAIN ||
+       dec->profile == AURORA_PROF_HEVC_MAIN10) {
+      if (args->PrivateOutputDataSize < sizeof(AURORA_DXVA_Status_HEVC))
+         return E_FAIL;
+      AURORA_DXVA_Status_HEVC st;
+      memset(&st, 0, sizeof(st));
+      st.StatusReportFeedbackNumber = (USHORT)(dec->last_feedback_num & 0xffffu);
+      st.CurrPic.bPicEntry = (UCHAR)(dec->last_pic_entry & 0x7fu);
+      st.CurrPic.AssociatedFlag = 0u;
+      st.bBufType = 0xffu;
+      st.bStatus = dec->last_status;
+      st.bReserved8Bits = 0u;
+      st.wNumMbsAffected = 0xffffu;
+      memcpy(args->pPrivateOutputData, &st, sizeof(st));
+      return S_OK;
+   }
+
+   return E_FAIL;
 }
 
 static HRESULT APIENTRY
