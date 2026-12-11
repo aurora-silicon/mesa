@@ -2866,7 +2866,7 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
             goto unsupported;
          loads |= key->op[rt] == AGX_BG_LOAD;
          clears |= key->op[rt] == AGX_BG_CLEAR;
-         if (agx_chip_g17_m5(dev->dev.chip) && key->tib.nr_samples == 1) {
+         if (agx_chip_hal300_path(dev->dev.chip) && key->tib.nr_samples == 1) {
             if (key->op[rt] == AGX_BG_CLEAR &&
                 agx_m5_packed_clear_rt_ok(&key->tib, rt))
                key->packed_clear_mask |= BITFIELD_BIT(rt);
@@ -3178,16 +3178,16 @@ hk_build_m5_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
    if (multisample)
       key->multisample_store = store && (!final_resolve || store_source);
    key->m5_store_and_resolve = final_resolve && store_source;
-   const bool m5 = agx_chip_g17_m5(dev->dev.chip);
+   const bool hal300 = agx_chip_hal300_path(dev->dev.chip);
    key->packed_clear_mask =
-      !store && op == AGX_BG_CLEAR && m5 && single_sample &&
+      !store && op == AGX_BG_CLEAR && hal300 && single_sample &&
       agx_m5_packed_clear_rt_ok(&key->tib, 0) ? 1u : 0u;
    key->packed_clear =
-      !store && op == AGX_BG_CLEAR && !m5 &&
+      !store && op == AGX_BG_CLEAR && !hal300 &&
       agx_chip_native_or_m5(dev->dev.chip) &&
       agx_g17p_packed_clear_ok(&key->tib);
    key->raw32_load_mask =
-      !store && op == AGX_BG_LOAD && m5 && single_sample &&
+      !store && op == AGX_BG_LOAD && hal300 && single_sample &&
       view->planes[0].background_raw32 &&
       (agx_tilebuffer_offset_B(&key->tib, 0) & 3) == 0 ? 1u : 0u;
    if (op == AGX_BG_CLEAR)

@@ -255,7 +255,7 @@ hk_image_view_can_raw32_bg(const struct hk_device *dev,
    const struct ail_layout *layout = &image->planes[image_plane].layout;
    const struct hk_3d denom = view_denominator(view);
 
-   return agx_chip_native_or_m5(dev->dev.chip) && !layout->compressed &&
+   return agx_chip_agx3_path(dev->dev.chip) && !layout->compressed &&
           view->vk.image->samples == 1 &&
           format_for_plane(view, view_plane) == PIPE_FORMAT_R11G11B10_FLOAT &&
           denom.x == 1 && denom.y == 1;
