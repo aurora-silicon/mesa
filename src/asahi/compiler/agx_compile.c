@@ -1678,10 +1678,11 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
 
    if (b->shader->key->dev.emit_agx3d &&
        (b->shader->key->fs.nr_samples == 2 || b->shader->key->fs.nr_samples == 4) &&
-       write_z && !write_s) {
+       (write_z || write_s)) {
       /* Native315/326 bind four/two-sample G18 depth fragments:
        * each DEPTHF preserves SR39's upper byte, selects one covered sample
-       * in its low byte, and follows that word with saturated float depth.
+       * in its low byte, places 0xff00 | stencil in its high half, and
+       * follows that word with saturated float depth when writing depth.
        * The exports share one class-1 transaction. Unlike G17P, the
        * G18 word is not formed by shifting the upper coverage nibble. */
       const unsigned sample_mask = BITFIELD_MASK(b->shader->key->fs.nr_samples);
@@ -1691,19 +1692,29 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
 
       agx_index keep = agx_temp(b->shader, AGX_SIZE_16);
       agx_mov_to(b, keep, agx_src_index(&instr->src[0]));
-      agx_index depth;
-      if (nir_src_is_const(instr->src[1])) {
-         const float value = nir_src_as_float(instr->src[1]);
-         depth = agx_mov_imm(b, 32, fui(CLAMP(value, 0.0f, 1.0f)));
-      } else {
-         depth = agx_temp(b->shader, AGX_SIZE_32);
-         agx_fmov_to(b, depth, z)->saturate = true;
+      agx_index depth_lo = agx_null();
+      agx_index depth_hi = agx_null();
+      if (write_z) {
+         agx_index depth;
+         if (nir_src_is_const(instr->src[1])) {
+            const float value = nir_src_as_float(instr->src[1]);
+            depth = agx_mov_imm(b, 32, fui(CLAMP(value, 0.0f, 1.0f)));
+         } else {
+            depth = agx_temp(b->shader, AGX_SIZE_32);
+            agx_fmov_to(b, depth, z)->saturate = true;
+         }
+         depth_lo = agx_temp(b->shader, AGX_SIZE_16);
+         depth_hi = agx_temp(b->shader, AGX_SIZE_16);
+         agx_subdivide_to(b, depth_lo, depth, 0);
+         agx_subdivide_to(b, depth_hi, depth, 1);
       }
-      agx_index depth_lo = agx_temp(b->shader, AGX_SIZE_16);
-      agx_index depth_hi = agx_temp(b->shader, AGX_SIZE_16);
-      agx_subdivide_to(b, depth_lo, depth, 0);
-      agx_subdivide_to(b, depth_hi, depth, 1);
-      agx_index high = agx_mov_imm(b, 16, 0xff00);
+      agx_index high;
+      if (write_s) {
+         agx_index masked = agx_and(b, s, agx_immediate(0xff));
+         high = agx_iadd(b, masked, agx_mov_imm(b, 16, 0xff00), 0);
+      } else {
+         high = agx_mov_imm(b, 16, 0xff00);
+      }
 
       agx_instr *last = NULL;
       b->shader->zs_writes_left += util_bitcount(reach) - 1;
@@ -1714,9 +1725,14 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
             b, agx_and(b, sr39, keep), agx_immediate(BITFIELD_BIT(i)));
          agx_index upper = agx_and(b, sr39, agx_mov_imm(b, 16, 0xff00));
          agx_index low = agx_iadd(b, covered, upper, 0);
-         agx_index word = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
-         agx_emit_collect_to(b, word, 4,
-                            (agx_index[]){low, high, depth_lo, depth_hi});
+         agx_index word;
+         if (write_z) {
+            word = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+            agx_emit_collect_to(b, word, 4,
+                               (agx_index[]){low, high, depth_lo, depth_hi});
+         } else {
+            word = agx_vec2(b, low, high);
+         }
          b->shader->out->writes_sample_mask = true;
          agx_wait_pixel_mask(b, 0x1);
          last = agx_zs_emit_agx3(b, word, base);

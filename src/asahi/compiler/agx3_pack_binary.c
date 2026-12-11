@@ -18109,7 +18109,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                        agx_channels(I->src[0]) != (depth ? 4 : 2) ||
                        (I->src[0].value & 1) ||
                        (g18_msaa4
-                          ? (!depth || stencil || g17p_zs_writes >= 4 ||
+                          ? (g17p_zs_writes >= 4 ||
                              (g17p_zs_writes == 0) !=
                                 (g17p_deferred_zs_wait != NULL))
                           : (!g17p_deferred_zs_wait ||
