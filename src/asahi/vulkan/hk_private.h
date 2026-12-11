@@ -212,3 +212,21 @@ hk_rt_features_enabled(const struct vk_features *f)
           f->rayTracingPipelineTraceRaysIndirect2 ||
           f->rayTracingPositionFetch || f->rayTracingInvocationReorder;
 }
+
+/* G18G custom sample locations require kernel admission support
+ * (DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS); older G18G kernels only admit
+ * standard MSAA sample positions and refuse custom positions with ENOTSUPP. */
+static inline bool
+hk_dev_has_sample_locations(const struct agx_device *dev)
+{
+   return dev->chip != AGX_CHIP_G18G ||
+          (dev->params.features & DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS) != 0;
+}
+
+static inline bool
+hk_dev_has_variable_sample_locations(const struct agx_device *dev)
+{
+   return agx_chip_has_variable_sample_locations(dev->chip) ||
+          (dev->chip == AGX_CHIP_G18G &&
+           (dev->params.features & DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS) != 0);
+}
