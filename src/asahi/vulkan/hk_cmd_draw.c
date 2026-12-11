@@ -1040,7 +1040,7 @@ struct hk_g17p_bg_eot_dev_cache {
 static inline bool
 hk_bg_eot_cache_supported(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip) ||
+   return agx_chip_agx3_path(chip) ||
           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
 }
 
@@ -1163,7 +1163,8 @@ hk_g17p_bg_eot_publish(struct hk_cmd_buffer *cmd,
 /* Fill the value key of a render pass whose BG/EOT programs depend only on
  * the pass layout, attachment ops/clear values, and view descriptors. On AGX3B
  * this covers single-RT, MRT > 1, mixed-MRT, spilled-MRT, and full-area MSAA
- * resolve passes; M5 retains its single-RT non-resolving gate. */
+ * resolve passes; HAL300 (M5 and G18G) retains its single-RT non-resolving
+ * gate. */
 static bool
 hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
                             const VkRenderingInfo *info,
@@ -1176,16 +1177,17 @@ hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
    if (!dev->g17p_bg_eot_dev_cache || info->colorAttachmentCount > HK_MAX_RTS)
       return false;
 
+   const bool hal300 = agx_chip_hal300_path(dev->dev.chip);
    const bool m5 = agx_chip_g17_m5(dev->dev.chip);
    const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
                      AGX_CS_GENERATION_AGX2;
    if (agx2 && agx_tilebuffer_spills(&render->tilebuffer))
       return false;
-   if (m5 && (info->colorAttachmentCount > 1 ||
-              agx_tilebuffer_spills(&render->tilebuffer) ||
-              agx_g17p_classify_mrt(&render->tilebuffer) == AGX_G17P_MRT_MIXED ||
-              (render->tilebuffer.nr_samples > 1 &&
-               render->tilebuffer.sample_size_B > 8)))
+   if (hal300 && (info->colorAttachmentCount > 1 ||
+                  agx_tilebuffer_spills(&render->tilebuffer) ||
+                  agx_g17p_classify_mrt(&render->tilebuffer) == AGX_G17P_MRT_MIXED ||
+                  (render->tilebuffer.nr_samples > 1 &&
+                   render->tilebuffer.sample_size_B > 8)))
       return false;
 
    const bool layered = render->cr.layers > 1;
@@ -1234,10 +1236,10 @@ hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
       const bool has_resolve =
          att->resolveMode != VK_RESOLVE_MODE_NONE &&
          att->resolveImageView != VK_NULL_HANDLE;
-      if (has_resolve && (m5 || partial_area))
+      if (has_resolve && (hal300 || partial_area))
          return false;
-      if (m5 && (att->resolveMode != VK_RESOLVE_MODE_NONE ||
-                 att->resolveImageView != VK_NULL_HANDLE))
+      if (hal300 && (att->resolveMode != VK_RESOLVE_MODE_NONE ||
+                     att->resolveImageView != VK_NULL_HANDLE))
          return false;
 
       const struct hk_image_view *resolve =
@@ -1254,7 +1256,7 @@ hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
       if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
          da->clear = att->clearValue.color;
 
-      const bool raw32 = !agx2 &&
+      const bool raw32 = (agx_chip_native_agx3(dev->dev.chip) || m5) &&
                          iview->planes[0].background_raw32 &&
                          !dk->tib.spilled[i] &&
                          dk->tib.nr_samples <= 1 &&
@@ -3635,7 +3637,7 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    }
 
    if (hk_bg_eot_cache_supported(dev->dev.chip)) {
-      const bool m5 = agx_chip_g17_m5(dev->dev.chip);
+      const bool hal300 = agx_chip_hal300_path(dev->dev.chip);
       const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
                         AGX_CS_GENERATION_AGX2;
       const uint32_t prog_align = agx2 ? 64 : AGX_IOTO_PROGRAM_ALIGNMENT;
@@ -3676,7 +3678,7 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                ? hk_build_agx2_bg_eot(cmd, &key, info,
                                       needs_textures_for_spilled_rts, dc,
                                       &in_device)
-               : m5
+               : hal300
                ? hk_build_m5_bg_eot(cmd, &key, info, store, partial_render,
                                     dc, &in_device)
                : hk_build_g17p_bg_eot(cmd, &key, info, store, partial_render,
@@ -3708,7 +3710,7 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
          program = agx2
             ? hk_build_agx2_bg_eot(cmd, &key, info,
                                    needs_textures_for_spilled_rts, NULL, NULL)
-            : m5
+            : hal300
             ? hk_build_m5_bg_eot(cmd, &key, info, store, partial_render,
                                  NULL, NULL)
             : hk_build_g17p_bg_eot(cmd, &key, info, store, partial_render,
