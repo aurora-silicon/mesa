@@ -10412,7 +10412,7 @@ test_g18g_multisample_a2c_sample_mask(void)
    }
 
    /* 2. agx_nir_lower_g18_tile_samples must intersect a dynamic non-coverage
-    *    mask (such as an exported gl_SampleMask) with load_active_samples_agx,
+    *    mask (such as an exported gl_SampleMask) with ordered load_sample_mask,
     *    while leaving an already coverage-derived mask untouched. */
    {
       nir_builder b = nir_builder_init_simple_shader(
@@ -10426,20 +10426,62 @@ test_g18g_multisample_a2c_sample_mask(void)
                                 .target = 0);
       ok &= agx_nir_lower_g18_tile_samples(b.shader, 4);
       /* Running a second time must be a no-op since the mask is now derived
-       * from load_active_samples_agx. */
+       * from load_sample_mask. */
       ok &= !agx_nir_lower_g18_tile_samples(b.shader, 4);
 
-      bool found_active = false;
+      bool found_sample_mask = false;
       nir_foreach_block(block, b.impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic == nir_intrinsic_load_active_samples_agx)
-               found_active = true;
+            if (intr->intrinsic == nir_intrinsic_load_sample_mask)
+               found_sample_mask = true;
          }
       }
-      ok &= found_active;
+      ok &= found_sample_mask;
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Unrolled per-sample tile writes separated by store_zs_agx must emit
+    *    distinct ordered load_sample_mask reads that survive nir_opt_cse so
+    *    later samples observe coverage updates from their own depth/stencil
+    *    tests rather than reusing sample 0's pre-depth SR39 value. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "G18G ordered coverage across zs");
+      nir_def *c0 = nir_load_exported_agx(&b, 4, 32, .base = 0);
+      nir_def *c1 = nir_load_exported_agx(&b, 4, 32, .base = 8);
+      nir_def *z0 = nir_load_exported_agx(&b, 1, 32, .base = 16);
+      nir_def *z1 = nir_load_exported_agx(&b, 1, 32, .base = 18);
+      nir_store_zs_agx(&b, nir_imm_intN_t(&b, 1, 16), z0, nir_undef(&b, 1, 16),
+                       .base = 1);
+      nir_store_local_pixel_agx(&b, c0, nir_imm_intN_t(&b, 1, 16),
+                                nir_undef(&b, 2, 16), .base = 0,
+                                .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+                                .target = 0);
+      nir_store_zs_agx(&b, nir_imm_intN_t(&b, 2, 16), z1, nir_undef(&b, 1, 16),
+                       .base = 1);
+      nir_store_local_pixel_agx(&b, c1, nir_imm_intN_t(&b, 2, 16),
+                                nir_undef(&b, 2, 16), .base = 0,
+                                .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+                                .target = 0);
+      ok &= agx_nir_lower_g18_tile_samples(b.shader, 2);
+      nir_opt_cse(b.shader);
+
+      unsigned sample_mask_reads = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_sample_mask)
+               sample_mask_reads++;
+         }
+      }
+      ok &= sample_mask_reads == 2;
       ralloc_free(b.shader);
    }
 
