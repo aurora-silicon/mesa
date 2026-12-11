@@ -653,8 +653,16 @@ agx_blitter_save(struct agx_context *ctx, struct blitter_context *blitter,
          blitter, ctx->stage[MESA_SHADER_FRAGMENT].sampler_count,
          (void **)(ctx->stage[MESA_SHADER_FRAGMENT].samplers));
 
+      /* u_blitter keeps PIPE_MAX_SAMPLERS (32) saved views, while a stage
+       * binds up to PIPE_MAX_SHADER_SAMPLER_VIEWS (128; D3D11 has t0..t127).
+       * Saving more would write past saved_sampler_views and release
+       * whatever pointers lie beyond it. u_blitter only rebinds slots 0 and
+       * 1 (with no trailing unbind), so slots from 32 up are never touched
+       * and need no save. */
       util_blitter_save_fragment_sampler_views(
-         blitter, ctx->stage[MESA_SHADER_FRAGMENT].texture_count,
+         blitter,
+         MIN2(ctx->stage[MESA_SHADER_FRAGMENT].texture_count,
+              (unsigned)ARRAY_SIZE(blitter->saved_sampler_views)),
          (struct pipe_sampler_view **)ctx->stage[MESA_SHADER_FRAGMENT].textures);
    }
 
@@ -1156,6 +1164,26 @@ try_copy_via_blit(struct pipe_context *pctx, struct pipe_resource *dst,
 
    if (util_format_is_snorm(info.src.format))
       info.src.format = util_format_snorm_to_sint(info.src.format);
+
+   /* Nor do float formats: sampling and rendering canonicalize NaNs (and
+    * may flush denormals). Copy their bits through a same-layout UINT view. */
+   if (info.dst.format == info.src.format) {
+      enum pipe_format bits = PIPE_FORMAT_NONE;
+      switch (info.dst.format) {
+      case PIPE_FORMAT_R16_FLOAT:          bits = PIPE_FORMAT_R16_UINT; break;
+      case PIPE_FORMAT_R16G16_FLOAT:       bits = PIPE_FORMAT_R16G16_UINT; break;
+      case PIPE_FORMAT_R16G16B16A16_FLOAT: bits = PIPE_FORMAT_R16G16B16A16_UINT; break;
+      case PIPE_FORMAT_R32_FLOAT:          bits = PIPE_FORMAT_R32_UINT; break;
+      case PIPE_FORMAT_R32G32_FLOAT:       bits = PIPE_FORMAT_R32G32_UINT; break;
+      case PIPE_FORMAT_R32G32B32A32_FLOAT: bits = PIPE_FORMAT_R32G32B32A32_UINT; break;
+      default: break;
+      }
+      if (bits != PIPE_FORMAT_NONE) {
+         info.dst.format = bits;
+         info.src.format = bits;
+         info.mask = util_format_get_mask(bits);
+      }
+   }
 
    if (util_blitter_is_blit_supported(ctx->blitter, &info) &&
        info.dst.format == info.src.format) {

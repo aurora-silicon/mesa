@@ -40,7 +40,9 @@
 #include "util/macros.h"
 #include "util/u_math.h"
 #include "util/u_atomic.h"
+#include "util/os_time.h"
 #include "agx_bo.h"
+#include "agx_perfstats.h"
 #include "layout.h"
 
 /* GPU virtual-address reservations are owned by dxgkrnl's process/adapter
@@ -527,7 +529,7 @@ agx_d3dkmt_wait_fence(struct agx_d3dkmt_winsys *ws, agx_kmt_handle fence,
       if (freq > 0) {
          LARGE_INTEGER spin_start = {0};
          QueryPerformanceCounter(&spin_start);
-         LONGLONG spin_us = agxw_bridge_is_sentinel(ws->device) ? 50ll : 500ll;
+         LONGLONG spin_us = agxw_bridge_is_sentinel(ws->device) ? 200ll : 500ll;
          LONGLONG spin_budget = (freq * spin_us) / 1000000ll;
          for (;;) {
             state = agx_d3dkmt_cpu_wait_probe(current, values, 1, true, NULL);
@@ -585,6 +587,24 @@ agx_d3dkmt_wait_fence(struct agx_d3dkmt_winsys *ws, agx_kmt_handle fence,
    return -1;
 }
 
+/* agx_d3dkmt_wait_fence() with perfstats attribution: a wait that is not
+ * already satisfied is timed and recorded under `what` and the thread's API
+ * site. Costs one load and a branch when perfstats is off. */
+static int
+d3dkmt_wait_fence_for(struct agx_d3dkmt_winsys *ws, unsigned what,
+                      agx_kmt_handle fence, const volatile uint64_t *fence_cpu,
+                      uint64_t value, uint32_t timeout_ms)
+{
+   if (likely(!agx_perfstats_on) ||
+       (fence_cpu != NULL && *fence_cpu >= value))
+      return agx_d3dkmt_wait_fence(ws, fence, fence_cpu, value, timeout_ms);
+
+   const int64_t t0 = os_time_get_nano();
+   int ret = agx_d3dkmt_wait_fence(ws, fence, fence_cpu, value, timeout_ms);
+   agx_perf_record_wait(what, os_time_get_nano() - t0);
+   return ret;
+}
+
 int
 agx_d3dkmt_wait_paging(struct agx_d3dkmt_winsys *ws, uint64_t value)
 {
@@ -596,9 +616,51 @@ agx_d3dkmt_wait_paging(struct agx_d3dkmt_winsys *ws, uint64_t value)
    if (ws->paging_fence_cpu != NULL && *ws->paging_fence_cpu >= value)
       return 0;
 
-   return agx_d3dkmt_wait_fence(ws, ws->paging_fence, ws->paging_fence_cpu,
-                                value,
+   return d3dkmt_wait_fence_for(ws, AGX_PERF_WAIT_PAGING, ws->paging_fence,
+                                ws->paging_fence_cpu, value,
                                 AGX_D3DKMT_INFINITE);
+}
+
+/* Raise *target to at least value (lock-free). */
+static void
+d3dkmt_atomic_max_u64(uint64_t *target, uint64_t value)
+{
+   uint64_t cur = __atomic_load_n(target, __ATOMIC_ACQUIRE);
+   while (cur < value &&
+          !__atomic_compare_exchange_n(target, &cur, value, true,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+   }
+}
+
+/* Deferred residency: CPU access to a BO needs every MakeResident issued so
+ * far to have completed (the allocation's own value is not tracked, so wait
+ * for the newest; that is never later than the old per-allocation wait). */
+static int
+d3dkmt_wait_pending_paging(struct agx_d3dkmt_winsys *ws)
+{
+   if (!ws->async_residency)
+      return 0;
+   const uint64_t want =
+      __atomic_load_n(&ws->pending_paging_fence, __ATOMIC_ACQUIRE);
+   return agx_d3dkmt_wait_paging(ws, want);
+}
+
+void
+agx_d3dkmt_set_async_residency(struct agx_device *dev, bool enable)
+{
+   if (dev == NULL || !dev->is_d3dkmt || dev->hdev == NULL)
+      return;
+   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+   const char *force_sync = getenv("AGX_D3DKMT_SYNC_RESIDENCY");
+   if (force_sync && force_sync[0] && force_sync[0] != '0')
+      enable = false;
+   /* Both fences need CPU-visible values to know what is outstanding. */
+   if (ws->paging_fence_cpu == NULL || ws->paging_fence == 0 ||
+       ws->va_fence_cpu == NULL)
+      enable = false;
+   simple_mtx_lock(&ws->lock);
+   ws->async_residency = enable;
+   simple_mtx_unlock(&ws->lock);
 }
 
 /* -------------------------------------------------------------------------
@@ -688,8 +750,9 @@ d3dkmt_wait_pending_va(struct agx_d3dkmt_winsys *ws)
    if (ws->va_fence_cpu != NULL && *ws->va_fence_cpu >= want)
       return 0;
 
-   int ret = agx_d3dkmt_wait_fence(ws, ws->va_fence, ws->va_fence_cpu,
-                                   want, AGX_D3DKMT_INFINITE);
+   int ret = d3dkmt_wait_fence_for(ws, AGX_PERF_WAIT_VA_MAP, ws->va_fence,
+                                   ws->va_fence_cpu, want,
+                                   AGX_D3DKMT_INFINITE);
    if (ret != 0) {
       d3dkmt_log_flushed("agxw-v6: wait_pending_va failed want=%llu cur=%llu errno=%d\n",
                          (unsigned long long)want,
@@ -698,6 +761,65 @@ d3dkmt_wait_pending_va(struct agx_d3dkmt_winsys *ws)
       agx_d3dkmt_mark_device_lost(ws, NULL);
    }
    return ret;
+}
+
+/* Make `hContext` safe to run work that uses BOs created since the last
+ * submit. Without deferred residency this is the CPU wait for pending VA MAP
+ * updates it always was. With it, the context waits on the GPU for the
+ * outstanding paging and VA fences instead, so the submitting thread never
+ * blocks on VidMm; if the kernel refuses the GPU wait, fall back to the CPU
+ * waits. */
+static int
+d3dkmt_sync_residency_for_submit(struct agx_d3dkmt_winsys *ws,
+                                 agx_kmt_handle hContext)
+{
+   if (!ws->async_residency)
+      return d3dkmt_wait_pending_va(ws);
+
+   agx_kmt_handle objs[2];
+   uint64_t vals[2];
+   uint32_t n = 0;
+
+   const uint64_t va =
+      __atomic_load_n(&ws->pending_va_fence, __ATOMIC_ACQUIRE);
+   if (va != 0 && ws->va_fence != 0 && *ws->va_fence_cpu < va) {
+      objs[n] = ws->va_fence;
+      vals[n++] = va;
+   }
+   const uint64_t pg =
+      __atomic_load_n(&ws->pending_paging_fence, __ATOMIC_ACQUIRE);
+   if (pg != 0 && *ws->paging_fence_cpu < pg) {
+      objs[n] = ws->paging_fence;
+      vals[n++] = pg;
+   }
+   if (n == 0)
+      return 0;
+
+   struct agx_kmt_waitsyncfromgpu wait = {
+      .hContext = hContext,
+      .ObjectCount = n,
+      .ObjectHandleArray = objs,
+      .MonitoredFenceValueArray = vals,
+   };
+   agx_kmt_status st = ws->fns.WaitForSynchronizationObjectFromGpu(&wait);
+   if (AGX_KMT_SUCCESS(st)) {
+      if (unlikely(agx_perfstats_on)) {
+         for (uint32_t i = 0; i < n; ++i)
+            p_atomic_inc(&agx_perfstats.gpu_wait[objs[i] == ws->paging_fence
+                                                    ? AGX_PERF_WAIT_PAGING
+                                                    : AGX_PERF_WAIT_VA_MAP]);
+      }
+      return 0;
+   }
+
+   static uint32_t logged;
+   if (__atomic_fetch_add(&logged, 1u, __ATOMIC_RELAXED) < 4u)
+      d3dkmt_log_flushed("D3DKMT: residency GPU wait refused status=0x%08x "
+                         "ctx=0x%x objects=%u; waiting on the CPU\n",
+                         (unsigned)st, (unsigned)hContext, n);
+   if (d3dkmt_wait_pending_va(ws) != 0)
+      return -1;
+   return agx_d3dkmt_wait_paging(ws, pg);
 }
 
 /* -------------------------------------------------------------------------
@@ -729,13 +851,14 @@ d3dkmt_destroy_record(struct agx_d3dkmt_winsys *ws,
    };
 
    agx_kmt_status st = ws->fns.DestroyAllocation2(&destroy);
+   AGX_PERF_INC(destroy_allocation);
    if (!AGX_KMT_SUCCESS(st))
       agx_d3dkmt_fail(st);
 }
 
 static bool
-d3dkmt_make_resident(struct agx_d3dkmt_winsys *ws,
-                     agx_kmt_handle allocation)
+d3dkmt_make_resident_ex(struct agx_d3dkmt_winsys *ws,
+                        agx_kmt_handle allocation, bool allow_async)
 {
    if (!ws->policy.needs_residency)
       return true;
@@ -748,6 +871,7 @@ d3dkmt_make_resident(struct agx_d3dkmt_winsys *ws,
    };
 
    agx_kmt_status st = ws->fns.MakeResident(&mr);
+   AGX_PERF_INC(make_resident);
    if (!AGX_KMT_SUCCESS(st)) {
       /* Loud on purpose, matching the UpdateGpuVirtualAddress diagnostic
        * below: MakeResident was the only kernel refusal on this path that
@@ -763,7 +887,23 @@ d3dkmt_make_resident(struct agx_d3dkmt_winsys *ws,
       return false;
    }
 
+   /* Deferred residency: the GPU waits for the paging fence at the next
+    * submit, a CPU map waits for it in d3dkmt_bo_mmap(). */
+   if (allow_async && ws->async_residency && mr.PagingFenceValue != 0 &&
+       *ws->paging_fence_cpu < mr.PagingFenceValue) {
+      d3dkmt_atomic_max_u64(&ws->pending_paging_fence, mr.PagingFenceValue);
+      return true;
+   }
+
    return agx_d3dkmt_wait_paging(ws, mr.PagingFenceValue) == 0;
+}
+
+/* Imports and external opens keep the synchronous wait: those surfaces can
+ * be touched by the runtime or another process outside this winsys. */
+static bool
+d3dkmt_make_resident(struct agx_d3dkmt_winsys *ws, agx_kmt_handle allocation)
+{
+   return d3dkmt_make_resident_ex(ws, allocation, false);
 }
 
 static bool
@@ -811,6 +951,7 @@ d3dkmt_create_allocation(struct agx_d3dkmt_winsys *ws, uint64_t size,
    };
 
    agx_kmt_status st = ws->fns.CreateAllocation2(&create);
+   AGX_PERF_INC(create_allocation);
    if (!AGX_KMT_SUCCESS(st)) {
       d3dkmt_log_flushed(
          "D3DKMTCreateAllocation2 fail: st=0x%08x size=0x%llx bo_flags=0x%x "
@@ -862,7 +1003,11 @@ d3dkmt_create_allocation(struct agx_d3dkmt_winsys *ws, uint64_t size,
       return false;
    }
 
-   if (!d3dkmt_make_resident(ws, record->allocation)) {
+   /* Private allocations only: an exportable one can be opened elsewhere
+    * before this process submits anything. */
+   if (!d3dkmt_make_resident_ex(ws, record->allocation,
+                                external_type ==
+                                   AGX_D3DKMT_EXTERNAL_MEMORY_NONE)) {
       d3dkmt_destroy_record(ws, record);
       memset(record, 0, sizeof(*record));
       return false;
@@ -1775,6 +1920,16 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       goto out;
    }
 
+   if (unlikely(agx_perfstats_on)) {
+      for (uint32_t i = 0; i < nops; ++i) {
+         if (uops[i].OperationType == AGX_KMT_UPDATEGPUVA_MAP ||
+             uops[i].OperationType == AGX_KMT_UPDATEGPUVA_MAP_PROTECT)
+            p_atomic_inc(&agx_perfstats.va_map_ops);
+         else
+            p_atomic_inc(&agx_perfstats.va_unmap_ops);
+      }
+   }
+
    bool has_non_map = false;
    for (uint32_t i = 0; i < nops; ++i) {
       if (uops[i].OperationType != AGX_KMT_UPDATEGPUVA_MAP &&
@@ -1876,7 +2031,10 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
 
    if (wait_now &&
        (ws->va_fence_cpu == NULL || *ws->va_fence_cpu < completion_value))
-      ret = agx_d3dkmt_wait_fence(ws, ws->va_fence, ws->va_fence_cpu,
+      ret = d3dkmt_wait_fence_for(ws,
+                                  has_non_map ? AGX_PERF_WAIT_VA_UNMAP
+                                              : AGX_PERF_WAIT_VA_MAP,
+                                  ws->va_fence, ws->va_fence_cpu,
                                   completion_value, AGX_D3DKMT_INFINITE);
    else
       ret = 0;
@@ -1943,6 +2101,15 @@ d3dkmt_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
       bo->_map = NULL;
       bo->_map_size = 0;
       errno = EINVAL;
+      return;
+   }
+
+   /* Deferred residency: the CPU must not touch pages a paging operation
+    * may still be filling. */
+   if (d3dkmt_wait_pending_paging(ws) != 0) {
+      bo->_map = NULL;
+      bo->_map_size = 0;
+      errno = EIO;
       return;
    }
 
@@ -2194,6 +2361,8 @@ d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
    if (ws->bo_cache_valid && ws->bo_cache_gen == gen)
       return true;
 
+   const int64_t perf_t0 = unlikely(agx_perfstats_on) ? os_time_get_nano() : 0;
+
    ws->cached_primary_count = 0;
    ws->cached_mappable_wb_count = 0;
    ws->cached_mappable_wc_count = 0;
@@ -2252,6 +2421,11 @@ d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
 
    ws->bo_cache_gen = gen;
    ws->bo_cache_valid = true;
+   if (perf_t0) {
+      p_atomic_inc(&agx_perfstats.readset_rebuilds);
+      p_atomic_add(&agx_perfstats.readset_rebuild_ns,
+                   (uint64_t)(os_time_get_nano() - perf_t0));
+   }
    return true;
 }
 
@@ -2627,8 +2801,8 @@ staging_for(struct agx_device *dev, struct agx_d3dkmt_ctx *ctx, uint32_t size,
 
    if (ctx->staging_retire[slot] != 0) {
       /* Wait for this ring slot to retire before overwriting its memory. */
-      if (agx_d3dkmt_wait_fence(ws, ctx->fence, ctx->fence_cpu,
-                                ctx->staging_retire[slot],
+      if (d3dkmt_wait_fence_for(ws, AGX_PERF_WAIT_RING, ctx->fence,
+                                ctx->fence_cpu, ctx->staging_retire[slot],
                                 AGX_D3DKMT_INFINITE))
          return NULL;
    }
@@ -2862,7 +3036,7 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
           (size_t)sizeof(struct agxw_dma_header) + cmdbuf_size))
       goto out;
 
-   if (d3dkmt_wait_pending_va(ws) != 0)
+   if (d3dkmt_sync_residency_for_submit(ws, hContext) != 0)
       goto out;
 
    if (n_wait > 0) {
@@ -2891,6 +3065,7 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
       .BroadcastContext = {hContext},
    };
    agx_kmt_status st = ws->fns.SubmitCommand(&cmd);
+   AGX_PERF_INC(submits);
    if (!AGX_KMT_SUCCESS(st)) {
       const struct agxw_submit_private_v6 *v6p = (const void *)priv;
       d3dkmt_log_flushed("agxw-v6: defer-flush SubmitCommand failed status=0x%08x ctx=0x%x "
@@ -3830,7 +4005,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    n_sig++;
    simple_mtx_unlock(&ws->lock);
 
-   if (d3dkmt_wait_pending_va(ws) != 0)
+   if (d3dkmt_sync_residency_for_submit(ws, ctx->hContext) != 0)
       goto out;
 
    if (n_wait > 0) {
@@ -3862,6 +4037,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    };
 
    agx_kmt_status st = ws->fns.SubmitCommand(&cmd);
+   AGX_PERF_INC(submits);
    if (ws->v6_log) {
       const uint32_t n = __atomic_add_fetch(&ws->v6_submits, 1u, __ATOMIC_RELAXED);
       const struct agxw_submit_private_v6 *v6p = (const void *)priv;

@@ -55,6 +55,7 @@
 #include "util/xmlconfig.h"
 #include "agx_bg_eot.h"
 #include "agx_bo.h"
+#include "asahi/lib/agx_perfstats.h"
 #include "agx_device.h"
 #include "agx_disk_cache.h"
 #include "agx_fence.h"
@@ -932,8 +933,11 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
    if (bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SHARED))
       create_flags |= AGX_BO_SHAREABLE;
 
-   nresource->bo =
-      agx_bo_create(dev, nresource->layout.size_B, 0, create_flags, label);
+   {
+      AGX_PERF_KIND_SCOPE(AGX_PERF_KIND_RESOURCE);
+      nresource->bo =
+         agx_bo_create(dev, nresource->layout.size_B, 0, create_flags, label);
+   }
 
    if (!nresource->bo) {
       FREE(nresource);
@@ -1011,6 +1015,89 @@ agx_transfer_flush_region(struct pipe_context *pipe,
 {
 }
 
+static bool
+agx_fb_uses_resource(const struct pipe_framebuffer_state *fb,
+                     const struct agx_resource *rsrc)
+{
+   const struct pipe_resource *prsc = &rsrc->base.b;
+   if (fb->zsbuf.texture &&
+       (fb->zsbuf.texture == prsc ||
+        agx_resource(fb->zsbuf.texture)->separate_stencil == rsrc))
+      return true;
+   if (fb->resolve == prsc)
+      return true;
+   for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
+      if (fb->cbufs[i].texture == prsc)
+         return true;
+   }
+   return false;
+}
+
+/* Dirty only the context/stage slots that actually bind `rsrc`, avoiding a
+ * full agx_dirty_all() nuke when shadowing dynamic vertex/index/constant
+ * buffers. */
+static void
+agx_dirty_resource(struct agx_context *ctx, struct agx_resource *rsrc)
+{
+   struct pipe_resource *prsc = &rsrc->base.b;
+
+   if (agx_fb_uses_resource(&ctx->framebuffer, rsrc) ||
+       (ctx->zs_merge && agx_fb_uses_resource(&ctx->zs_merge_real, rsrc))) {
+      agx_dirty_all(ctx);
+      return;
+   }
+
+   u_foreach_bit(i, ctx->vb_mask) {
+      if (!ctx->vertex_buffers[i].is_user_buffer &&
+          ctx->vertex_buffers[i].buffer.resource == prsc) {
+         ctx->dirty |= AGX_DIRTY_VERTEX;
+         break;
+      }
+   }
+
+   for (unsigned s = 0; s < ARRAY_SIZE(ctx->stage); ++s) {
+      struct agx_stage *st = &ctx->stage[s];
+
+      u_foreach_bit(i, st->cb_mask) {
+         if (st->cb[i].buffer == prsc) {
+            st->dirty |= AGX_STAGE_DIRTY_CONST;
+            break;
+         }
+      }
+
+      u_foreach_bit(i, st->ssbo_mask) {
+         if (st->ssbo[i].buffer == prsc) {
+            st->dirty |= AGX_STAGE_DIRTY_SSBO;
+            break;
+         }
+      }
+
+      for (unsigned i = 0; i < st->texture_count; ++i) {
+         if (st->textures[i] && st->textures[i]->rsrc &&
+             (st->textures[i]->rsrc == rsrc ||
+              st->textures[i]->rsrc->separate_stencil == rsrc)) {
+            st->dirty |= AGX_STAGE_DIRTY_IMAGE;
+            break;
+         }
+      }
+
+      u_foreach_bit64(i, st->image_mask) {
+         if (st->images[i].resource == prsc) {
+            st->dirty |= AGX_STAGE_DIRTY_IMAGE;
+            break;
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < ctx->streamout.num_targets; ++i) {
+      if (ctx->streamout.targets[i] &&
+          ctx->streamout.targets[i]->buffer == prsc) {
+         ctx->dirty |= AGX_DIRTY_XFB;
+         break;
+      }
+   }
+}
+
 /* Reallocate the backing buffer of a resource, returns true if successful */
 static bool
 agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
@@ -1056,7 +1143,11 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
    if (needs_copy)
       flags |= AGX_BO_WRITEBACK;
 
-   struct agx_bo *new_ = agx_bo_create(dev, size, 0, flags, old->label);
+   struct agx_bo *new_;
+   {
+      AGX_PERF_KIND_SCOPE(AGX_PERF_KIND_RENAME);
+      new_ = agx_bo_create(dev, size, 0, flags, old->label);
+   }
 
    /* If allocation failed, we can fallback on a flush gracefully*/
    if (new_ == NULL)
@@ -1076,8 +1167,8 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
    agx_resource_bump_desc_generation(rsrc);
    BITSET_ZERO(rsrc->invalidated_levels);
 
-   /* Reemit descriptors using this resource */
-   agx_dirty_all(ctx);
+   /* Reemit only descriptors/bindings using this resource */
+   agx_dirty_resource(ctx, rsrc);
    return true;
 }
 
@@ -1158,7 +1249,7 @@ agx_replace_buffer_storage(struct pipe_context *pctx,
    BITSET_SET(dst->data_valid, 0);
    agx_valid_buffer_range_add(dst, 0, pdst->width0);
 
-   agx_dirty_all(ctx);
+   agx_dirty_resource(ctx, dst);
 }
 
 #ifdef _WIN32
@@ -1274,11 +1365,19 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
       if (!agx_any_batch_uses_resource(ctx, rsrc)) {
          rsrc->shadowed_bytes = 0;
          BITSET_ZERO(rsrc->invalidated_levels);
+         AGX_PERF_INC(discard[agx_perf_site()][AGX_PERF_DISCARD_INPLACE]);
          return true;
       }
-      if (agx_shadow(ctx, rsrc, false))
+      if (agx_shadow(ctx, rsrc, false)) {
+         AGX_PERF_INC(discard[agx_perf_site()][AGX_PERF_DISCARD_RENAMED]);
          return true;
+      }
    }
+   /* A whole-resource discard that falls through from here waits for the
+    * GPU below (or shadows with a copy). */
+   if ((usage & (PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE)) ==
+       (PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE))
+      AGX_PERF_INC(discard[agx_perf_site()][AGX_PERF_DISCARD_SYNCED]);
 #endif
 
    /* Honor D3D10_DDI_MAP_FLAG_DONOTWAIT / PIPE_MAP_DONTBLOCK instead of
@@ -1290,10 +1389,13 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
                      agx_batch_is_queued(writer) ||
                      agx_batch_is_submitted(writer))) {
 #ifdef _WIN32
-         struct agx_device *dev = agx_device(ctx->base.screen);
-         if (dev->is_d3dkmt && ctx->queue_id != UINT32_MAX &&
-             agx_batch_is_submitted(writer))
-            agx_d3dkmt_flush_queue(dev, ctx->queue_id);
+         struct agx_screen *screen = agx_screen(ctx->base.screen);
+         if (screen->dev.is_d3dkmt && ctx->queue_id != UINT32_MAX &&
+             agx_batch_is_submitted(writer) && writer->syncobj) {
+            uint32_t handle = writer->syncobj;
+            (void)agx_syncobj_wait(screen, &handle, 1, 0,
+                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+         }
 #endif
          return false;
       }
@@ -1429,6 +1531,7 @@ agx_alloc_staging(struct pipe_screen *screen, struct agx_resource *rsc,
    tmpl.bind =
       PIPE_BIND_LINEAR | PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
 
+   AGX_PERF_KIND_SCOPE(AGX_PERF_KIND_STAGING);
    struct pipe_resource *pstaging = screen->resource_create(screen, &tmpl);
    if (!pstaging)
       return NULL;
@@ -1571,8 +1674,11 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
       unsigned offset = 0;
       void *map = NULL;
 
-      u_upload_alloc_ref(pctx->stream_uploader, 0, box->width + misalign, 16,
-                         &offset, &staging, &map);
+      {
+         AGX_PERF_KIND_SCOPE(AGX_PERF_KIND_STAGING);
+         u_upload_alloc_ref(pctx->stream_uploader, 0, box->width + misalign,
+                            16, &offset, &staging, &map);
+      }
       if (staging) {
          agx_valid_buffer_range_add(rsrc, box->x, box->x + box->width);
 
@@ -4671,6 +4777,10 @@ agx_context_sync_resource(struct pipe_context *pctx,
     * surface destruction during window resize never stalls on completed work. */
    while (agx_cleanup_batches(ctx) >= 0) {}
 
+   if (unlikely(agx_perfstats_on) && rsrc->bo &&
+       agx_any_batch_uses_resource(ctx, rsrc))
+      p_atomic_inc(&agx_perfstats.destroy_sync);
+
    /* Sync any active, queued, or submitted batch referencing this resource,
     * its BO, its separate stencil plane, or another BO aliasing the same WDDM
     * allocation handle (hKMAllocation). */
@@ -4731,5 +4841,18 @@ agx_context_sync_resource(struct pipe_context *pctx,
          continue;
       agx_sync_batch_for_reason(ctx, batch, "d3d11 resource destroy submitted");
    }
+}
+
+void
+agx_screen_tune_d3dkmt(struct pipe_screen *pscreen, uint64_t bo_cache_floor,
+                       bool async_residency)
+{
+   if (!pscreen)
+      return;
+   struct agx_device *dev = agx_device(pscreen);
+   if (!dev->is_d3dkmt)
+      return;
+   agx_bo_cache_set_stale_floor(bo_cache_floor);
+   agx_d3dkmt_set_async_residency(dev, async_residency);
 }
 #endif

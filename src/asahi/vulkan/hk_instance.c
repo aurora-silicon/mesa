@@ -125,6 +125,7 @@ hk_apply_windows_drirc_rules(struct hk_instance *instance)
    static const char *const dxvk_or_vkd3d[] = {"DXVK", "vkd3d"};
    static const char *const vkd3d[] = {"vkd3d"};
    static const char *const csgo[] = {"csgo"};
+   static const char *const aurora_d3d12[] = {"AuroraD3D12"};
 
    if (hk_win_name_matches(engine, dxvk_or_vkd3d, ARRAY_SIZE(dxvk_or_vkd3d))) {
       hk_win_engine_default(&instance->drirc.misc.disable_border_emulation,
@@ -143,6 +144,13 @@ hk_apply_windows_drirc_rules(struct hk_instance *instance)
                             "hk_fake_minmax");
       hk_win_engine_default(&instance->drirc.misc.sparse_strict_residency,
                             "hk_sparse_strict_residency");
+      hk_win_engine_default(&instance->drirc.misc.image_view_min_lod,
+                            "hk_image_view_min_lod");
+   }
+
+   if (hk_win_name_matches(engine, aurora_d3d12, ARRAY_SIZE(aurora_d3d12))) {
+      hk_win_engine_default(&instance->drirc.misc.d3d_nearest_mip,
+                            "hk_d3d_nearest_mip");
       hk_win_engine_default(&instance->drirc.misc.image_view_min_lod,
                             "hk_image_view_min_lod");
    }

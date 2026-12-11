@@ -51,6 +51,17 @@ struct agx_bridge_arena {
    const struct agx_device *bootstrap_retiring;
    const struct agx_device *bootstrap_callback;
    volatile LONG poisoned; /* uncertain unbind: never admit a new heap user */
+   /* AuroraD3D12 (slot 1) only: the fixed Gen1 ray-query runtime code window
+    * [0x100_1000_0000, 0x100_2c00_0000) lies outside both UMD partitions.
+    * One device of this root may hold it at a time (its 630 row binds are
+    * not shareable through the bootstrap table); others are refused. */
+   uint64_t rq_hole_start, rq_hole_end;
+   const struct agx_device *rq_hole_owner;
+   /* AuroraD3D12 (slot 1) only: fixed Gen1 RT vertex directory window
+    * [0x100_4000_0000, 0x100_4400_0000) for AGX_GEN1_VERTEX_DIRECTORY_VA
+    * (32 MiB + guard). One RT device per process root owns it at a time. */
+   uint64_t vdir_hole_start, vdir_hole_end;
+   const struct agx_device *vdir_hole_owner;
 };
 
 struct agx_bridge_reg {
@@ -328,6 +339,10 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
             } else {
                part_usc_start = usc_start + UINT64_C(0x2c000000);
                part_usc_size = UINT64_C(0x14000000);
+               a->rq_hole_start = usc_start + UINT64_C(0x10000000);
+               a->rq_hole_end = usc_start + UINT64_C(0x2c000000);
+               a->vdir_hole_start = usc_start + UINT64_C(0x40000000);
+               a->vdir_hole_end = usc_start + UINT64_C(0x44000000);
             }
          } else {
             part_usc_size = usc_size / 8;
@@ -434,6 +449,10 @@ agx_bridge_vma_unregister(struct agx_device *dev)
    if (ri >= 0) {
       unsigned ai = g_reg[ri].arena;
       memset(&g_reg[ri], 0, sizeof(g_reg[ri]));
+      if (ai < AGX_BRIDGE_ARENA_MAX && g_arena[ai].rq_hole_owner == dev)
+         g_arena[ai].rq_hole_owner = NULL;
+      if (ai < AGX_BRIDGE_ARENA_MAX && g_arena[ai].vdir_hole_owner == dev)
+         g_arena[ai].vdir_hole_owner = NULL;
       if (ai < AGX_BRIDGE_ARENA_MAX && g_arena[ai].in_use &&
           g_arena[ai].refs > 0) {
          if (--g_arena[ai].refs == 0) {
@@ -542,7 +561,45 @@ agx_bridge_vma_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
       return 0;
    }
    if (flags & AGX_VA_FIXED) {
-      if (util_vma_heap_alloc_addr(heap, fixed_va, size_B)) {
+      const bool in_rq_hole = usc && a->rq_hole_end != 0 &&
+         fixed_va >= a->rq_hole_start && fixed_va < a->rq_hole_end &&
+         size_B <= a->rq_hole_end - fixed_va;
+      const bool in_vdir_hole = usc && a->vdir_hole_end != 0 &&
+         fixed_va >= a->vdir_hole_start && fixed_va < a->vdir_hole_end &&
+         size_B <= a->vdir_hole_end - fixed_va;
+      if (in_rq_hole) {
+         if (a->rq_hole_owner == NULL) {
+            a->rq_hole_owner = dev;
+            addr = fixed_va;
+            agx_bridge_valog(
+               "VMA RQ WINDOW CLAIM addr=0x%llx size=0x%llx vm=0x%016llx dev=%p",
+               (unsigned long long)fixed_va, (unsigned long long)size_B,
+               (unsigned long long)a->vm_key, (void *)dev);
+         } else {
+            agx_bridge_valog(
+               "VMA RQ WINDOW BUSY addr=0x%llx size=0x%llx vm=0x%016llx "
+               "dev=%p owner=%p (one ray-query device per process root)",
+               (unsigned long long)fixed_va, (unsigned long long)size_B,
+               (unsigned long long)a->vm_key, (void *)dev,
+               (const void *)a->rq_hole_owner);
+         }
+      } else if (in_vdir_hole) {
+         if (a->vdir_hole_owner == NULL || a->vdir_hole_owner == dev) {
+            a->vdir_hole_owner = dev;
+            addr = fixed_va;
+            agx_bridge_valog(
+               "VMA VDIR WINDOW CLAIM addr=0x%llx size=0x%llx vm=0x%016llx dev=%p",
+               (unsigned long long)fixed_va, (unsigned long long)size_B,
+               (unsigned long long)a->vm_key, (void *)dev);
+         } else {
+            agx_bridge_valog(
+               "VMA VDIR WINDOW BUSY addr=0x%llx size=0x%llx vm=0x%016llx "
+               "dev=%p owner=%p (one RT vertex directory per process root)",
+               (unsigned long long)fixed_va, (unsigned long long)size_B,
+               (unsigned long long)a->vm_key, (void *)dev,
+               (const void *)a->vdir_hole_owner);
+         }
+      } else if (util_vma_heap_alloc_addr(heap, fixed_va, size_B)) {
          addr = fixed_va;
       } else {
          agx_bridge_valog(
@@ -583,7 +640,19 @@ agx_bridge_vma_free(struct agx_device *dev, uint64_t addr, uint64_t size_B,
       (flags & AGX_VA_CAPTURE_REPLAY) ? &a->replay_heap : &a->main_heap;
 
    AcquireSRWLockExclusive(&a->lock);
-   util_vma_heap_free(heap, addr, size_B);
+   if ((flags & AGX_VA_USC) && a->rq_hole_end != 0 &&
+       addr >= a->rq_hole_start && addr < a->rq_hole_end) {
+      /* Never hand the window to the USC heap's free list. */
+      if (a->rq_hole_owner == dev)
+         a->rq_hole_owner = NULL;
+   } else if ((flags & AGX_VA_USC) && a->vdir_hole_end != 0 &&
+              addr >= a->vdir_hole_start && addr < a->vdir_hole_end) {
+      /* Never hand the vertex directory window to the USC heap's free list. */
+      if (a->vdir_hole_owner == dev)
+         a->vdir_hole_owner = NULL;
+   } else {
+      util_vma_heap_free(heap, addr, size_B);
+   }
    ReleaseSRWLockExclusive(&a->lock);
 }
 

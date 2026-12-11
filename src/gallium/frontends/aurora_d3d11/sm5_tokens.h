@@ -339,6 +339,7 @@ enum sm5_operand_type {
    SM5_OPERAND_OUTPUT_DEPTH_GREATER_EQUAL = 38,
    SM5_OPERAND_OUTPUT_DEPTH_LESS_EQUAL = 39,
    SM5_OPERAND_CYCLE_COUNTER = 40,
+   SM5_OPERAND_OUTPUT_STENCIL_REF = 41,
 };
 
 enum sm5_num_components {
@@ -490,6 +491,9 @@ enum sm5_resinfo_ret_type {
 #define SM5_SYNC_UAV_GROUP                  0x00002000u
 #define SM5_SYNC_UAV_GLOBAL                 0x00004000u
 
+#define SM5_GLOBAL_FLAG_FORCE_EARLY_DEPTH_STENCIL (1u << 13)
+#define SM5_UAV_FLAG_ROV                          0x00020000u
+
 static inline enum sm5_opcode
 sm5_decode_opcode(uint32_t tok)
 {
@@ -536,6 +540,12 @@ static inline enum sm5_resinfo_ret_type
 sm5_decode_resinfo_ret(uint32_t tok)
 {
    return (enum sm5_resinfo_ret_type)((tok >> 11) & 0x3u);
+}
+
+static inline bool
+sm5_decode_sampleinfo_uint(uint32_t tok)
+{
+   return ((tok >> 11) & 1u) != 0;
 }
 
 static inline int

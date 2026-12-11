@@ -489,6 +489,7 @@ agx_batch_init(struct agx_context *ctx,
    batch->seqnum = ++ctx->batches.seqnum;
    batch->submit_seq = 0;
    batch->g17p_fragment_program = 0;
+   batch->vs_root_size = 0;
    batch->vs_root_valid = false;
    batch->uploaded_attribs = 0;
    memset(batch->uniforms.attrib_base, 0, sizeof(batch->uniforms.attrib_base));
@@ -500,6 +501,8 @@ agx_batch_init(struct agx_context *ctx,
    memset(batch->g17p_resource_pair, 0, sizeof(batch->g17p_resource_pair));
    batch->g17p_have_latched_vs = false;
    batch->g17p_latched_vs_shader = NULL;
+   if (ctx->g17p_bind_cache.batch == batch)
+      ctx->g17p_bind_cache.batch = NULL;
    batch->repeat.valid = false;
    batch->repeat.program_ok = false;
 #ifdef _WIN32
@@ -1865,8 +1868,9 @@ agx_reset_sibling_anchor(struct agx_screen *screen, struct agx_context *ctx)
 
 static void
 agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
-                         struct drm_asahi_sync *syncs,
+                         struct drm_asahi_sync *syncs_heap,
                          struct agx_shared_bo_sync *shared_bos,
+                         struct agx_shared_bo_sync *shared_bos_heap,
                          unsigned shared_bo_count, void *extres,
                          struct util_dynarray *cmdbuf, int error,
                          uint32_t accepted_syncobj, uint32_t error_syncobj,
@@ -1880,8 +1884,8 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
          agx_syncobj_destroy(screen, shared_bos[i].in_syncobj);
    }
 
-   free(syncs);
-   free(shared_bos);
+   free(syncs_heap);
+   free(shared_bos_heap);
    free(extres);
    util_dynarray_fini(cmdbuf);
 
@@ -1969,8 +1973,8 @@ agx_batch_drop_alloc_failed(struct agx_context *ctx, struct agx_batch *batch)
 
    if (agx_device_vm_failed(dev)) {
       struct util_dynarray cmdbuf = UTIL_DYNARRAY_INIT;
-      agx_retire_failed_submit(ctx, batch, NULL, NULL, 0, NULL, &cmdbuf, EIO, 0,
-                               0, 0);
+      agx_retire_failed_submit(ctx, batch, NULL, NULL, NULL, 0, NULL, &cmdbuf,
+                               EIO, 0, 0, 0);
       return;
    }
 
@@ -1995,8 +1999,8 @@ agx_batch_retire_faulted(struct agx_context *ctx, struct agx_batch *batch)
    struct util_dynarray cmdbuf = UTIL_DYNARRAY_INIT;
 
    assert(ctx->any_faults);
-   agx_retire_failed_submit(ctx, batch, NULL, NULL, 0, NULL, &cmdbuf, EIO, 0,
-                            0, 0);
+   agx_retire_failed_submit(ctx, batch, NULL, NULL, NULL, 0, NULL, &cmdbuf,
+                            EIO, 0, 0, 0);
 }
 
 static void
@@ -2520,16 +2524,13 @@ agx_try_add_nonprimary_write(struct agx_primary_write_set *writes,
     * (AGXW_MAX_PRIMARY_WRITE_PAGES = 16384 pages = 256 MiB) so non-primary
     * tracking can never cause a validator refusal. */
    const uint64_t mask = (uint64_t)AGX_PRIMARY_WRITE_PAGE_SIZE - 1u;
-   uint64_t existing_pages = 0;
-   for (unsigned i = 0; i < writes->count; ++i) {
-      uint64_t rs = writes->ranges[i].address;
-      uint64_t re = rs + writes->ranges[i].size;
-      existing_pages += ((re - 1u) >> 14) - (rs >> 14) + 1u;
-   }
+   if (bo->va->addr > UINT64_MAX - bo->size ||
+       bo->va->addr + bo->size > UINT64_MAX - mask)
+      return;
    uint64_t add_start = bo->va->addr & ~mask;
    uint64_t add_end = (bo->va->addr + bo->size + mask) & ~mask;
-   uint64_t add_pages = ((add_end - 1u) >> 14) - (add_start >> 14) + 1u;
-   if (existing_pages + add_pages > 16384u)
+   uint64_t add_pages = (add_end - add_start) >> 14;
+   if (writes->total_pages + add_pages > 16384u)
       return;
    agx_primary_write_add(writes, bo->va->addr, bo->size);
 }
@@ -2787,17 +2788,35 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    unsigned sync_capacity = bo_count + 7 + split_compute;
    unsigned in_sync_count = 0;
    unsigned shared_bo_count = 0;
+   struct drm_asahi_sync syncs_stack[64];
+   struct drm_asahi_sync *syncs_heap =
+      sync_capacity > ARRAY_SIZE(syncs_stack)
+         ? malloc(sync_capacity * sizeof(*syncs_heap))
+         : NULL;
    struct drm_asahi_sync *syncs =
-      malloc(sync_capacity * sizeof(*syncs));
+      sync_capacity > ARRAY_SIZE(syncs_stack) ? syncs_heap : syncs_stack;
+#ifdef _WIN32
+   struct agx_shared_bo_sync shared_bos_stack[1];
+   struct agx_shared_bo_sync *shared_bos_heap = NULL;
+   struct agx_shared_bo_sync *shared_bos = shared_bos_stack;
+#else
+   struct agx_shared_bo_sync shared_bos_stack[64];
+   const unsigned shared_bos_cap = MAX2(bo_count, 1u);
+   struct agx_shared_bo_sync *shared_bos_heap =
+      shared_bos_cap > ARRAY_SIZE(shared_bos_stack)
+         ? malloc(shared_bos_cap * sizeof(*shared_bos_heap))
+         : NULL;
    struct agx_shared_bo_sync *shared_bos =
-      malloc(MAX2(bo_count, 1) * sizeof(*shared_bos));
+      shared_bos_cap > ARRAY_SIZE(shared_bos_stack)
+         ? shared_bos_heap : shared_bos_stack;
+#endif
    struct util_dynarray cmdbuf = UTIL_DYNARRAY_INIT;
 
    int queue_error = agx_context_queue(ctx);
 
    if (!syncs || !shared_bos || ctx->any_faults || queue_error) {
-      agx_retire_failed_submit(ctx, batch, syncs, shared_bos, 0, NULL,
-                               &cmdbuf,
+      agx_retire_failed_submit(ctx, batch, syncs_heap, shared_bos,
+                               shared_bos_heap, 0, NULL, &cmdbuf,
                                queue_error ? queue_error :
                                ctx->any_faults ? EIO : ENOMEM, 0, 0, 0);
       return;
@@ -2900,9 +2919,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             if (in_sync_fd >= 0)
                close(in_sync_fd);
             u_rwlock_rdunlock(&screen->destroy_lock);
-            agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                                     shared_bo_count, virt.extres, &cmdbuf,
-                                     sync_errno, 0, 0, 0);
+            agx_retire_failed_submit(ctx, batch, syncs_heap, shared_bos,
+                                     shared_bos_heap, shared_bo_count,
+                                     virt.extres, &cmdbuf, sync_errno, 0, 0, 0);
             return;
          }
 
@@ -2944,9 +2963,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
          malloc(virt.extres_count * sizeof(struct asahi_ccmd_submit_res));
       if (!virt.extres) {
          u_rwlock_rdunlock(&screen->destroy_lock);
-         agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                                  shared_bo_count, NULL, &cmdbuf, ENOMEM, 0, 0,
-                                  0);
+         agx_retire_failed_submit(ctx, batch, syncs_heap, shared_bos,
+                                  shared_bos_heap, shared_bo_count, NULL,
+                                  &cmdbuf, ENOMEM, 0, 0, 0);
          return;
       }
 
@@ -2971,9 +2990,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (!agx_get_in_sync(ctx, &explicit_syncobj)) {
       const int sync_errno = errno ? errno : EIO;
       u_rwlock_rdunlock(&screen->destroy_lock);
-      agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                               shared_bo_count, virt.extres, &cmdbuf,
-                               sync_errno, 0, 0, 0);
+      agx_retire_failed_submit(ctx, batch, syncs_heap, shared_bos,
+                               shared_bos_heap, shared_bo_count, virt.extres,
+                               &cmdbuf, sync_errno, 0, 0, 0);
       return;
    }
    agx_add_sync(syncs, &in_sync_count, explicit_syncobj);
@@ -3081,9 +3100,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (create_ret) {
       const int error = create_ret < -1 ? -create_ret : (errno ? errno : EIO);
       u_rwlock_rdunlock(&screen->destroy_lock);
-      agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                               shared_bo_count, virt.extres, &cmdbuf,
-                               error, 0, 0, 0);
+      agx_retire_failed_submit(ctx, batch, syncs_heap, shared_bos,
+                               shared_bos_heap, shared_bo_count, virt.extres,
+                               &cmdbuf, error, 0, 0, 0);
       return;
    }
 #endif
@@ -3142,9 +3161,10 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
          if (submit_syncobj)
             agx_syncobj_destroy(screen, submit_syncobj);
          u_rwlock_rdunlock(&screen->destroy_lock);
-         agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                                  shared_bo_count, virt.extres, &cmdbuf,
-                                  compute_errno, 0, compute_syncobj, 0);
+         agx_retire_failed_submit(ctx, batch, syncs_heap, shared_bos,
+                                  shared_bos_heap, shared_bo_count,
+                                  virt.extres, &cmdbuf, compute_errno, 0,
+                                  compute_syncobj, 0);
          return;
       }
 
@@ -3312,9 +3332,10 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             u_rwlock_rdunlock(&screen->destroy_lock);
             /* Earlier chunks are in flight: their fence is the accepted
              * one. Without them the syncobj holds no fence. */
-            agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                                     shared_bo_count, virt.extres, &cmdbuf,
-                                     chunk_errno, first ? compute_syncobj : 0,
+            agx_retire_failed_submit(ctx, batch, syncs_heap, shared_bos,
+                                     shared_bos_heap, shared_bo_count,
+                                     virt.extres, &cmdbuf, chunk_errno,
+                                     first ? compute_syncobj : 0,
                                      first ? 0 : compute_syncobj, 0);
             return;
          }
@@ -3366,9 +3387,10 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                   if (submit_syncobj)
                      agx_syncobj_destroy(screen, submit_syncobj);
                   u_rwlock_rdunlock(&screen->destroy_lock);
-                  agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                                           shared_bo_count, virt.extres, &cmdbuf,
-                                           ENOTSUP, 0, 0, 0);
+                  agx_retire_failed_submit(ctx, batch, syncs_heap, shared_bos,
+                                           shared_bos_heap, shared_bo_count,
+                                           virt.extres, &cmdbuf, ENOTSUP, 0, 0,
+                                           0);
                   return;
                }
             }
@@ -3395,9 +3417,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                if (submit_syncobj)
                   agx_syncobj_destroy(screen, submit_syncobj);
                u_rwlock_rdunlock(&screen->destroy_lock);
-               agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                                        shared_bo_count, virt.extres, &cmdbuf,
-                                        error, 0, 0, 0);
+               agx_retire_failed_submit(ctx, batch, syncs_heap, shared_bos,
+                                        shared_bos_heap, shared_bo_count,
+                                        virt.extres, &cmdbuf, error, 0, 0, 0);
                return;
             }
             in_sync_count = 0;
@@ -3412,9 +3434,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                if (submit_syncobj)
                   agx_syncobj_destroy(screen, submit_syncobj);
                u_rwlock_rdunlock(&screen->destroy_lock);
-               agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                                        shared_bo_count, virt.extres, &cmdbuf,
-                                        error, 0, 0, 0);
+               agx_retire_failed_submit(ctx, batch, syncs_heap, shared_bos,
+                                        shared_bos_heap, shared_bo_count,
+                                        virt.extres, &cmdbuf, error, 0, 0, 0);
                return;
             }
             if (empty)
@@ -3456,9 +3478,10 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                if (submit_syncobj)
                   agx_syncobj_destroy(screen, submit_syncobj);
                u_rwlock_rdunlock(&screen->destroy_lock);
-               agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                                        shared_bo_count, virt.extres, &cmdbuf,
-                                        prepass_errno, 0, 0, 0);
+               agx_retire_failed_submit(ctx, batch, syncs_heap, shared_bos,
+                                        shared_bos_heap, shared_bo_count,
+                                        virt.extres, &cmdbuf, prepass_errno, 0,
+                                        0, 0);
                return;
             }
             in_sync_count = 0;
@@ -3478,9 +3501,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                if (submit_syncobj)
                   agx_syncobj_destroy(screen, submit_syncobj);
                u_rwlock_rdunlock(&screen->destroy_lock);
-               agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                                        shared_bo_count, virt.extres, &cmdbuf,
-                                        error, 0, 0, 0);
+               agx_retire_failed_submit(ctx, batch, syncs_heap, shared_bos,
+                                        shared_bos_heap, shared_bo_count,
+                                        virt.extres, &cmdbuf, error, 0, 0, 0);
                return;
             }
             struct drm_asahi_cmd_compute one = *compute;
@@ -3637,10 +3660,10 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                                   seqid, submit_errno);
       }
 
-      agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                               shared_bo_count, virt.extres, &cmdbuf,
-                               submit_errno, compute_syncobj, submit_syncobj,
-                               anchor_point);
+      agx_retire_failed_submit(ctx, batch, syncs_heap, shared_bos,
+                               shared_bos_heap, shared_bo_count, virt.extres,
+                               &cmdbuf, submit_errno, compute_syncobj,
+                               submit_syncobj, anchor_point);
       return;
    }
 
@@ -3752,8 +3775,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       batch_debug(batch, "Writes to BO @ 0x%" PRIx64, bo->va->addr);
    }
 
-   free(syncs);
-   free(shared_bos);
+   free(syncs_heap);
+   free(shared_bos_heap);
 
    if (dev->debug & (AGX_DBG_TRACE | AGX_DBG_SYNC | AGX_DBG_SCRATCH)) {
       if (dev->debug & AGX_DBG_TRACE) {
@@ -3824,8 +3847,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
 static void
 agx_retire_failed_pending(struct agx_context *ctx,
                           struct agx_pending_batch *entries, unsigned count,
-                          struct drm_asahi_sync *syncs,
+                          struct drm_asahi_sync *syncs_heap,
                           struct agx_shared_bo_sync *shared_bos,
+                          struct agx_shared_bo_sync *shared_bos_heap,
                           unsigned shared_bo_count, void *extres,
                           struct util_dynarray *cmdbuf, int error,
                           uint32_t error_syncobj)
@@ -3838,8 +3862,8 @@ agx_retire_failed_pending(struct agx_context *ctx,
          agx_syncobj_destroy(screen, shared_bos[i].in_syncobj);
    }
 
-   free(syncs);
-   free(shared_bos);
+   free(syncs_heap);
+   free(shared_bos_heap);
    free(extres);
    util_dynarray_fini(cmdbuf);
 
@@ -3915,15 +3939,34 @@ agx_submit_pending(struct agx_context *ctx)
    const unsigned sync_capacity = total_bo_count + 2 + count + 2;
    unsigned in_sync_count = 0;
    unsigned shared_bo_count = 0;
-   struct drm_asahi_sync *syncs = malloc(sync_capacity * sizeof(*syncs));
+   struct drm_asahi_sync syncs_stack[64];
+   struct drm_asahi_sync *syncs_heap =
+      sync_capacity > ARRAY_SIZE(syncs_stack)
+         ? malloc(sync_capacity * sizeof(*syncs_heap))
+         : NULL;
+   struct drm_asahi_sync *syncs =
+      sync_capacity > ARRAY_SIZE(syncs_stack) ? syncs_heap : syncs_stack;
+#ifdef _WIN32
+   struct agx_shared_bo_sync shared_bos_stack[1];
+   struct agx_shared_bo_sync *shared_bos_heap = NULL;
+   struct agx_shared_bo_sync *shared_bos = shared_bos_stack;
+#else
+   struct agx_shared_bo_sync shared_bos_stack[64];
+   const unsigned shared_bos_cap = MAX2(total_bo_count, 1u);
+   struct agx_shared_bo_sync *shared_bos_heap =
+      shared_bos_cap > ARRAY_SIZE(shared_bos_stack)
+         ? malloc(shared_bos_cap * sizeof(*shared_bos_heap))
+         : NULL;
    struct agx_shared_bo_sync *shared_bos =
-      malloc(MAX2(total_bo_count, 1) * sizeof(*shared_bos));
+      shared_bos_cap > ARRAY_SIZE(shared_bos_stack)
+         ? shared_bos_heap : shared_bos_stack;
+#endif
    struct util_dynarray cmdbuf = UTIL_DYNARRAY_INIT;
 
    const int queue_error = agx_context_queue(ctx);
    if (!syncs || !shared_bos || ctx->any_faults || queue_error) {
-      agx_retire_failed_pending(ctx, entries, count, syncs, shared_bos, 0, NULL,
-                                &cmdbuf,
+      agx_retire_failed_pending(ctx, entries, count, syncs_heap, shared_bos,
+                                shared_bos_heap, 0, NULL, &cmdbuf,
                                 queue_error ? queue_error :
                                 ctx->any_faults ? EIO : ENOMEM, 0);
       util_dynarray_fini(&pending);
@@ -4015,7 +4058,8 @@ agx_submit_pending(struct agx_context *ctx)
                if (in_sync_fd >= 0)
                   close(in_sync_fd);
                u_rwlock_rdunlock(&screen->destroy_lock);
-               agx_retire_failed_pending(ctx, entries, count, syncs, shared_bos,
+               agx_retire_failed_pending(ctx, entries, count, syncs_heap,
+                                         shared_bos, shared_bos_heap,
                                          shared_bo_count, virt.extres, &cmdbuf,
                                          sync_errno, 0);
                util_dynarray_fini(&pending);
@@ -4058,8 +4102,9 @@ agx_submit_pending(struct agx_context *ctx)
          malloc(virt.extres_count * sizeof(struct asahi_ccmd_submit_res));
       if (!virt.extres) {
          u_rwlock_rdunlock(&screen->destroy_lock);
-         agx_retire_failed_pending(ctx, entries, count, syncs, shared_bos,
-                                   shared_bo_count, NULL, &cmdbuf, ENOMEM, 0);
+         agx_retire_failed_pending(ctx, entries, count, syncs_heap, shared_bos,
+                                   shared_bos_heap, shared_bo_count, NULL,
+                                   &cmdbuf, ENOMEM, 0);
          util_dynarray_fini(&pending);
          return;
       }
@@ -4075,9 +4120,9 @@ agx_submit_pending(struct agx_context *ctx)
    if (!agx_get_in_sync(ctx, &explicit_syncobj)) {
       const int sync_errno = errno ? errno : EIO;
       u_rwlock_rdunlock(&screen->destroy_lock);
-      agx_retire_failed_pending(ctx, entries, count, syncs, shared_bos,
-                                shared_bo_count, virt.extres, &cmdbuf,
-                                sync_errno, 0);
+      agx_retire_failed_pending(ctx, entries, count, syncs_heap, shared_bos,
+                                shared_bos_heap, shared_bo_count, virt.extres,
+                                &cmdbuf, sync_errno, 0);
       util_dynarray_fini(&pending);
       return;
    }
@@ -4097,9 +4142,9 @@ agx_submit_pending(struct agx_context *ctx)
    if (create_ret) {
       const int error = create_ret < -1 ? -create_ret : (errno ? errno : EIO);
       u_rwlock_rdunlock(&screen->destroy_lock);
-      agx_retire_failed_pending(ctx, entries, count, syncs, shared_bos,
-                                shared_bo_count, virt.extres, &cmdbuf, error,
-                                0);
+      agx_retire_failed_pending(ctx, entries, count, syncs_heap, shared_bos,
+                                shared_bos_heap, shared_bo_count, virt.extres,
+                                &cmdbuf, error, 0);
       util_dynarray_fini(&pending);
       return;
    }
@@ -4272,9 +4317,9 @@ agx_submit_pending(struct agx_context *ctx)
               "DRM_IOCTL_ASAHI_SUBMIT coalesced (%u batches, %u renders, "
               "%u computes) failed: %s\n",
               count, nr_vdm, nr_cdm, strerror(submit_errno));
-      agx_retire_failed_pending(ctx, entries, count, syncs, shared_bos,
-                                shared_bo_count, virt.extres, &cmdbuf,
-                                submit_errno, submit_syncobj);
+      agx_retire_failed_pending(ctx, entries, count, syncs_heap, shared_bos,
+                                shared_bos_heap, shared_bo_count, virt.extres,
+                                &cmdbuf, submit_errno, submit_syncobj);
       util_dynarray_fini(&pending);
       return;
    }
@@ -4349,8 +4394,8 @@ agx_submit_pending(struct agx_context *ctx)
          ctx->batch = NULL;
    }
 
-   free(syncs);
-   free(shared_bos);
+   free(syncs_heap);
+   free(shared_bos_heap);
    free(virt.extres);
    util_dynarray_fini(&cmdbuf);
    util_dynarray_fini(&pending);

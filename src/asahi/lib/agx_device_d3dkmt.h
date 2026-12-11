@@ -182,6 +182,13 @@ bool agx_d3dkmt_queue_last_fence(struct agx_device *dev, uint32_t queue_id,
  * when `queue_id == 0`) down to KMD as a single multi-command submission. */
 int agx_d3dkmt_flush_queue(struct agx_device *dev, uint32_t queue_id);
 
+/* Deferred residency, off by default. When on, a new allocation's
+ * MakeResident and its VA MAP are not waited for on the CPU: the next submit
+ * makes its context wait for the paging and VA fences on the GPU, and the
+ * first CPU map waits for the paging fence. AGX_D3DKMT_SYNC_RESIDENCY=1 in
+ * the environment keeps the CPU waits regardless. No-op for other winsys. */
+void agx_d3dkmt_set_async_residency(struct agx_device *dev, bool enable);
+
 /* Cross-DLL process-shared coordination for D3DKMT GPU VA root (shared TTBR0
  * when vulkan_asahi.dll and AuroraD3D11.dll are both loaded in one process). */
 uint64_t agx_d3dkmt_device_vm_key(const struct agx_device *dev);

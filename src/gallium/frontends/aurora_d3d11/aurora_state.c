@@ -12,6 +12,8 @@
 #include "util/u_inlines.h"
 #include "util/u_upload_mgr.h"
 
+#include <float.h>
+#include <math.h>
 #include <string.h>
 
 /* =========================================================================
@@ -203,6 +205,17 @@ aurora_CreateBlendState_11_1(D3D10DDI_HDEVICE hDevice,
       b->rt[i].alpha_src_factor = d3d_blend_alpha_factor(rt->SrcBlendAlpha);
       b->rt[i].alpha_dst_factor = d3d_blend_alpha_factor(rt->DestBlendAlpha);
       b->rt[i].colormask = rt->RenderTargetWriteMask & 0xfu;
+      if (rt->BlendEnable) {
+         D3D10_DDI_BLEND fs[4] = { rt->SrcBlend, rt->DestBlend,
+                                   rt->SrcBlendAlpha, rt->DestBlendAlpha };
+         for (unsigned k = 0; k < 4u; ++k) {
+            if (fs[k] == D3D10_DDI_BLEND_SRC1_COLOR ||
+                fs[k] == D3D10_DDI_BLEND_INV_SRC1_COLOR ||
+                fs[k] == D3D10_DDI_BLEND_SRC1_ALPHA ||
+                fs[k] == D3D10_DDI_BLEND_INV_SRC1_ALPHA)
+               st->uses_dual_src = true;
+         }
+      }
    }
 
    aurora_lock(dev);
@@ -416,6 +429,40 @@ aurora_CreateDepthStencilState(D3D10DDI_HDEVICE hDevice,
    aurora_unlock(dev);
 }
 
+static void *
+aurora_get_dsa_ro_cso_locked(struct aurora_device *dev, struct aurora_dsa *st,
+                             unsigned ro_bits)
+{
+   if (!dev || !dev->pctx)
+      return NULL;
+   ro_bits &= 0x3u;
+   if (ro_bits == 0u)
+      return (st && st->cso) ? st->cso : dev->default_dsa_cso;
+
+   unsigned idx = ro_bits - 1u;
+   void **slot = st ? &st->ro_cso[idx] : &dev->default_dsa_ro_cso[idx];
+   if (*slot)
+      return *slot;
+
+   struct pipe_depth_stencil_alpha_state d;
+   if (st) {
+      d = st->state;
+   } else {
+      memset(&d, 0, sizeof(d));
+      d.depth_enabled = 1;
+      d.depth_writemask = 1;
+      d.depth_func = PIPE_FUNC_LESS;
+   }
+   if (ro_bits & D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH)
+      d.depth_writemask = 0;
+   if (ro_bits & D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL) {
+      d.stencil[0].writemask = 0;
+      d.stencil[1].writemask = 0;
+   }
+   *slot = dev->pctx->create_depth_stencil_alpha_state(dev->pctx, &d);
+   return *slot ? *slot : ((st && st->cso) ? st->cso : dev->default_dsa_cso);
+}
+
 void APIENTRY
 aurora_DestroyDepthStencilState(D3D10DDI_HDEVICE hDevice,
                                 D3D10DDI_HDEPTHSTENCILSTATE hState)
@@ -428,6 +475,16 @@ aurora_DestroyDepthStencilState(D3D10DDI_HDEVICE hDevice,
    if (dev->dsa == st) {
       dev->dsa = NULL;
       aurora_bind_dsa_locked(dev, dev->dsv ? dev->default_dsa_cso : dev->no_depth_dsa_cso);
+   }
+   for (unsigned i = 0; i < 3u; ++i) {
+      if (st->ro_cso[i]) {
+         if (dev->bound_dsa_cso == st->ro_cso[i]) {
+            dev->bound_dsa_cso = NULL;
+            aurora_bind_dsa_locked(dev, dev->dsv ? dev->default_dsa_cso : dev->no_depth_dsa_cso);
+         }
+         dev->pctx->delete_depth_stencil_alpha_state(dev->pctx, st->ro_cso[i]);
+         st->ro_cso[i] = NULL;
+      }
    }
    if (st->cso) {
       if (dev->bound_dsa_cso == st->cso) {
@@ -495,8 +552,9 @@ static void
 create_rast_common(struct aurora_device *dev, struct aurora_rast *st,
                    D3D10_DDI_FILL_MODE fill, D3D10_DDI_CULL_MODE cull,
                    BOOL front_ccw, INT depth_bias, FLOAT depth_bias_clamp,
-                   FLOAT slope_scaled_bias, BOOL scissor_enable,
-                   BOOL multisample_enable, BOOL antialiased_line)
+                   FLOAT slope_scaled_bias, BOOL depth_clip_enable,
+                   BOOL scissor_enable, BOOL multisample_enable,
+                   BOOL antialiased_line)
 {
    memset(st, 0, sizeof(*st));
    struct pipe_rasterizer_state *r = &st->state;
@@ -507,11 +565,11 @@ create_rast_common(struct aurora_device *dev, struct aurora_rast *st,
    r->half_pixel_center = 1;
    r->bottom_edge_rule = 0;
 
-   /* G17G requires depth_clamp == 0 and depth_clip_near == depth_clip_far == 1
-    * (agx_state.c:11428-11430); never set depth_clamp = 1! */
+   /* Honor DepthClipEnable (never set depth_clamp = 1; normal draws keep
+    * depth_clip_near = depth_clip_far = 1 matching G17G requirements). */
    r->depth_clamp = 0;
-   r->depth_clip_near = 1;
-   r->depth_clip_far = 1;
+   r->depth_clip_near = depth_clip_enable ? 1 : 0;
+   r->depth_clip_far = depth_clip_enable ? 1 : 0;
 
    unsigned poly = (fill == D3D10_DDI_FILL_WIREFRAME) ? PIPE_POLYGON_MODE_LINE
                                                       : PIPE_POLYGON_MODE_FILL;
@@ -534,11 +592,16 @@ create_rast_common(struct aurora_device *dev, struct aurora_rast *st,
    r->line_width = 1.0f;
    r->point_size = 1.0f;
 
+   st->depth_bias = depth_bias;
    if (depth_bias != 0 || slope_scaled_bias != 0.0f) {
       r->offset_tri = 1;
       r->offset_line = 1;
       r->offset_point = 1;
-      r->offset_units = (float)depth_bias;
+      /* Asahi packs cfg.depth_bias = offset_units * 2.0f; multiply by 0.5f so
+       * D32_FLOAT & D24_UNORM_S8_UINT receive exact 1x ULP bias per D3D11.
+       * D16_UNORM uses a lazy variant (st->d16_cso) scaled by 1/65535 and
+       * D24_UNORM_S8_UINT an absolute one (st->d24_cso). */
+      r->offset_units = (float)depth_bias * 0.5f;
       r->offset_scale = slope_scaled_bias;
       r->offset_clamp = depth_bias_clamp;
       r->offset_units_unscaled = 0;
@@ -547,6 +610,39 @@ create_rast_common(struct aurora_device *dev, struct aurora_rast *st,
    aurora_lock(dev);
    st->cso = dev->pctx->create_rasterizer_state(dev->pctx, r);
    aurora_unlock(dev);
+}
+
+static void *
+aurora_get_rast_cso_locked(struct aurora_device *dev, struct aurora_rast *st)
+{
+   if (!dev || !dev->pctx || !st)
+      return NULL;
+   if (st->depth_bias != 0 && dev->dsv &&
+       dev->dsv->dxgi_format == DXGI_FORMAT_D16_UNORM) {
+      if (!st->d16_cso) {
+         struct pipe_rasterizer_state r = st->state;
+         r.offset_units = (float)st->depth_bias / (2.0f * 65535.0f);
+         st->d16_cso = dev->pctx->create_rasterizer_state(dev->pctx, &r);
+      }
+      if (st->d16_cso)
+         return st->d16_cso;
+   }
+   /* D24 is Z32F in storage, where the ISP scales a constant bias by the
+    * exponent of the primitive's depth (2^(e-23)); D3D wants DepthBias times
+    * the D24 resolution 1/(2^24-1) at every depth. Hand asahi the bias as an
+    * absolute depth offset, which its native draw state applies exactly. */
+   if (st->depth_bias != 0 && dev->dsv &&
+       dev->dsv->dxgi_format == DXGI_FORMAT_D24_UNORM_S8_UINT) {
+      if (!st->d24_cso) {
+         struct pipe_rasterizer_state r = st->state;
+         r.offset_units = (float)((double)st->depth_bias / 16777215.0);
+         r.offset_units_unscaled = 1;
+         st->d24_cso = dev->pctx->create_rasterizer_state(dev->pctx, &r);
+      }
+      if (st->d24_cso)
+         return st->d24_cso;
+   }
+   return st->cso;
 }
 
 void APIENTRY
@@ -563,8 +659,8 @@ aurora_CreateRasterizerState_10(D3D10DDI_HDEVICE hDevice,
    create_rast_common(dev, st, pDesc->FillMode, pDesc->CullMode,
                       pDesc->FrontCounterClockwise, pDesc->DepthBias,
                       pDesc->DepthBiasClamp, pDesc->SlopeScaledDepthBias,
-                      pDesc->ScissorEnable, pDesc->MultisampleEnable,
-                      pDesc->AntialiasedLineEnable);
+                      pDesc->DepthClipEnable, pDesc->ScissorEnable,
+                      pDesc->MultisampleEnable, pDesc->AntialiasedLineEnable);
 }
 
 void APIENTRY
@@ -581,8 +677,8 @@ aurora_CreateRasterizerState_11_1(D3D10DDI_HDEVICE hDevice,
    create_rast_common(dev, st, pDesc->FillMode, pDesc->CullMode,
                       pDesc->FrontCounterClockwise, pDesc->DepthBias,
                       pDesc->DepthBiasClamp, pDesc->SlopeScaledDepthBias,
-                      pDesc->ScissorEnable, pDesc->MultisampleEnable,
-                      pDesc->AntialiasedLineEnable);
+                      pDesc->DepthClipEnable, pDesc->ScissorEnable,
+                      pDesc->MultisampleEnable, pDesc->AntialiasedLineEnable);
 }
 
 void APIENTRY
@@ -599,8 +695,8 @@ aurora_CreateRasterizerState_WDDM2_0(D3D10DDI_HDEVICE hDevice,
    create_rast_common(dev, st, pDesc->FillMode, pDesc->CullMode,
                       pDesc->FrontCounterClockwise, pDesc->DepthBias,
                       pDesc->DepthBiasClamp, pDesc->SlopeScaledDepthBias,
-                      pDesc->ScissorEnable, pDesc->MultisampleEnable,
-                      pDesc->AntialiasedLineEnable);
+                      pDesc->DepthClipEnable, pDesc->ScissorEnable,
+                      pDesc->MultisampleEnable, pDesc->AntialiasedLineEnable);
 }
 
 void APIENTRY
@@ -615,6 +711,22 @@ aurora_DestroyRasterizerState(D3D10DDI_HDEVICE hDevice,
    if (dev->rast == st) {
       dev->rast = NULL;
       aurora_bind_rast_locked(dev, dev->default_rast_cso);
+   }
+   if (st->d16_cso) {
+      if (dev->bound_rast_cso == st->d16_cso) {
+         dev->bound_rast_cso = NULL;
+         aurora_bind_rast_locked(dev, dev->default_rast_cso);
+      }
+      dev->pctx->delete_rasterizer_state(dev->pctx, st->d16_cso);
+      st->d16_cso = NULL;
+   }
+   if (st->d24_cso) {
+      if (dev->bound_rast_cso == st->d24_cso) {
+         dev->bound_rast_cso = NULL;
+         aurora_bind_rast_locked(dev, dev->default_rast_cso);
+      }
+      dev->pctx->delete_rasterizer_state(dev->pctx, st->d24_cso);
+      st->d24_cso = NULL;
    }
    if (st->cso) {
       if (dev->bound_rast_cso == st->cso) {
@@ -687,7 +799,7 @@ aurora_CreateSampler(D3D10DDI_HDEVICE hDevice,
    struct pipe_sampler_state *s = &st->state;
    D3D10_DDI_FILTER f = pDesc->Filter;
    bool aniso = D3D10_DDI_DECODE_IS_ANISOTROPIC_FILTER(f);
-   bool cmp = D3D10_DDI_DECODE_IS_COMPARISON_FILTER(f);
+   unsigned reduction = ((unsigned)f >> 7) & 0x3u;
 
    s->min_img_filter =
       (aniso || D3D10_DDI_DECODE_MIN_FILTER(f) == D3D10_DDI_FILTER_TYPE_LINEAR)
@@ -706,9 +818,17 @@ aurora_CreateSampler(D3D10DDI_HDEVICE hDevice,
    s->lod_bias = pDesc->MipLODBias;
    s->min_lod = MAX2(pDesc->MinLOD, 0.0f);
    s->max_lod = MAX2(pDesc->MaxLOD, s->min_lod);
-   if (cmp) {
+   s->seamless_cube_map = 1;
+   if (reduction == 1u /* COMPARISON */) {
       s->compare_mode = PIPE_TEX_COMPARE_R_TO_TEXTURE;
       s->compare_func = d3d_cmp_func(pDesc->ComparisonFunc);
+      s->reduction_mode = PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE;
+   } else if (reduction == 2u /* MINIMUM */) {
+      s->reduction_mode = PIPE_TEX_REDUCTION_MIN;
+   } else if (reduction == 3u /* MAXIMUM */) {
+      s->reduction_mode = PIPE_TEX_REDUCTION_MAX;
+   } else {
+      s->reduction_mode = PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE;
    }
    memcpy(s->border_color.f, pDesc->BorderColor, sizeof(float) * 4u);
 
@@ -787,15 +907,23 @@ aurora_CreateElementLayout(D3D10DDI_HDEVICE hDevice,
       if (e->InputRegister >= PIPE_MAX_ATTRIBS)
          continue;
       unsigned reg = e->InputRegister;
-      enum pipe_format pf = aurora_dxgi_to_pipe_format(e->Format);
+      enum pipe_format pf =
+         (e->Format == DXGI_FORMAT_B8G8R8X8_UNORM)
+            ? PIPE_FORMAT_B8G8R8A8_UNORM
+            : aurora_dxgi_to_pipe_format(e->Format);
       if (pf == PIPE_FORMAT_NONE)
          pf = PIPE_FORMAT_R32G32B32A32_FLOAT;
       ve->elems[reg].src_offset = (uint16_t)e->AlignedByteOffset;
       ve->elems[reg].vertex_buffer_index = (uint8_t)e->InputSlot;
       ve->elems[reg].src_format = (uint8_t)pf;
-      ve->elems[reg].instance_divisor =
-         (e->InputSlotClass == D3D10_DDI_INPUT_PER_INSTANCE_DATA)
-            ? e->InstanceDataStepRate : 0u;
+      if (e->InputSlotClass == D3D10_DDI_INPUT_PER_INSTANCE_DATA) {
+         /* D3D11 PER_INSTANCE_DATA with StepRate == 0 means every instance
+          * reads the same element at StartInstanceLocation (not per-vertex!). */
+         ve->elems[reg].instance_divisor =
+            (e->InstanceDataStepRate == 0u) ? UINT32_MAX : e->InstanceDataStepRate;
+      } else {
+         ve->elems[reg].instance_divisor = 0u;
+      }
       used[reg] = true;
       if (reg + 1u > max_reg)
          max_reg = reg + 1u;
@@ -865,13 +993,15 @@ void APIENTRY
 aurora_SetViewports(D3D10DDI_HDEVICE hDevice, UINT NumViewports,
                     UINT ClearViewports, const D3D10_DDI_VIEWPORT *pViewports)
 {
-   (void)ClearViewports;
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    if (!dev || !dev->pctx)
       return;
    aurora_lock(dev);
+   UINT prev_n = dev->num_viewports;
    UINT n = pViewports ? MIN2(NumViewports, AURORA_MAX_VIEWPORTS) : 0u;
-   bool changed = (dev->num_viewports != n);
+   UINT clear_end = MIN2(n + ClearViewports, AURORA_MAX_VIEWPORTS);
+   UINT total_sync = MAX2(MAX2(prev_n, n), clear_end);
+   bool changed = (prev_n != n) || (ClearViewports > 0u);
    for (UINT i = 0; i < n; ++i) {
       const D3D10_DDI_VIEWPORT *v = &pViewports[i];
       struct pipe_viewport_state nv;
@@ -893,9 +1023,25 @@ aurora_SetViewports(D3D10DDI_HDEVICE hDevice, UINT NumViewports,
          changed = true;
       }
    }
+   for (UINT i = n; i < total_sync; ++i) {
+      struct pipe_viewport_state zv;
+      memset(&zv, 0, sizeof(zv));
+      zv.swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
+      zv.swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
+      zv.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
+      zv.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
+      if (memcmp(&dev->viewports[i], &zv, sizeof(zv)) != 0) {
+         dev->viewports[i] = zv;
+         changed = true;
+      }
+   }
    dev->num_viewports = n;
-   if (changed && n > 0u)
-      dev->pctx->set_viewport_states(dev->pctx, 0, n, dev->viewports);
+   if (changed) {
+      UINT push_n = MAX2(total_sync, 1u);
+      dev->pctx->set_viewport_states(dev->pctx, 0, push_n, dev->viewports);
+      if (dev->num_rtvs == 0u && !dev->dsv)
+         dev->fb_dirty = true;
+   }
    aurora_unlock(dev);
 }
 
@@ -903,13 +1049,15 @@ void APIENTRY
 aurora_SetScissorRects(D3D10DDI_HDEVICE hDevice, UINT NumRects,
                        UINT ClearRects, const D3D10_DDI_RECT *pRects)
 {
-   (void)ClearRects;
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    if (!dev || !dev->pctx)
       return;
    aurora_lock(dev);
+   UINT prev_n = dev->num_scissors;
    UINT n = pRects ? MIN2(NumRects, AURORA_MAX_SCISSORS) : 0u;
-   bool changed = (dev->num_scissors != n) || dev->scissor_dirty;
+   UINT clear_end = MIN2(n + ClearRects, AURORA_MAX_SCISSORS);
+   UINT total_sync = MAX2(MAX2(prev_n, n), clear_end);
+   bool changed = (prev_n != n) || (ClearRects > 0u) || dev->scissor_dirty;
    for (UINT i = 0; i < n; ++i) {
       struct pipe_scissor_state sc = {
          .minx = (unsigned)MAX2(pRects[i].left, 0),
@@ -925,9 +1073,19 @@ aurora_SetScissorRects(D3D10DDI_HDEVICE hDevice, UINT NumRects,
          changed = true;
       }
    }
+   for (UINT i = n; i < MAX2(total_sync, 1u); ++i) {
+      struct pipe_scissor_state zsc = { 0, 0, 0, 0 };
+      if (dev->scissors[i].minx != 0u || dev->scissors[i].miny != 0u ||
+          dev->scissors[i].maxx != 0u || dev->scissors[i].maxy != 0u) {
+         dev->scissors[i] = zsc;
+         changed = true;
+      }
+   }
    dev->num_scissors = n;
-   if (changed && n > 0u)
-      dev->pctx->set_scissor_states(dev->pctx, 0, n, dev->scissors);
+   if (changed) {
+      UINT push_n = MAX2(total_sync, 1u);
+      dev->pctx->set_scissor_states(dev->pctx, 0, push_n, dev->scissors);
+   }
    dev->scissor_dirty = false;
    aurora_unlock(dev);
 }
@@ -1092,22 +1250,39 @@ aurora_SetRenderTargets(D3D10DDI_HDEVICE hDevice,
    if (fb_changed)
       dev->fb_dirty = true;
 
-   if (NumUAVs > 0u && phUAVs) {
-      for (UINT i = 0; i < NumUAVs; ++i) {
-         UINT slot = UAVIndex + i;
-         if (slot < AURORA_MAX_UAVS) {
-            struct aurora_uav *u = (struct aurora_uav *)phUAVs[i].pDrvPrivate;
-            dev->om_uavs[slot] = u;
-            if (u && u->counter_res && pUAVInitialCounts &&
-                pUAVInitialCounts[i] != (UINT)-1 && dev->pctx) {
-               uint32_t cnt = pUAVInitialCounts[i];
-               pipe_buffer_write(dev->pctx, u->counter_res, 0, sizeof(cnt), &cnt);
+   if (UAVNumberUpdated > 0u || NumUAVs > 0u) {
+      UINT clear_start = MIN2(UAVFirsttoSet, AURORA_MAX_UAVS);
+      UINT clear_end = MIN2(UAVFirsttoSet + UAVNumberUpdated, AURORA_MAX_UAVS);
+      for (UINT slot = clear_start; slot < clear_end; ++slot)
+         dev->om_uavs[slot] = NULL;
+
+      if (phUAVs) {
+         for (UINT i = 0; i < NumUAVs; ++i) {
+            UINT slot = UAVIndex + i;
+            if (slot < AURORA_MAX_UAVS) {
+               struct aurora_uav *u = (struct aurora_uav *)phUAVs[i].pDrvPrivate;
+               dev->om_uavs[slot] = u;
+               if (u && u->counter_res && pUAVInitialCounts &&
+                   pUAVInitialCounts[i] != (UINT)-1 && dev->pctx) {
+                  uint32_t cnt = pUAVInitialCounts[i];
+                  pipe_buffer_write(dev->pctx, u->counter_res, 0, sizeof(cnt), &cnt);
+               }
             }
          }
       }
+      bool any_om = false;
+      for (UINT i = 0; i < AURORA_MAX_UAVS; ++i) {
+         if (dev->om_uavs[i]) { any_om = true; break; }
+      }
+      dev->has_om_uavs = any_om;
       dev->om_uav_start = UAVIndex;
       dev->om_uav_count = NumUAVs;
+      /* D3D11.1 allows OM UAVs to be accessed from any active graphics stage. */
+      dev->uav_dirty[AURORA_STAGE_VS] = true;
       dev->uav_dirty[AURORA_STAGE_PS] = true;
+      dev->uav_dirty[AURORA_STAGE_GS] = true;
+      dev->uav_dirty[AURORA_STAGE_HS] = true;
+      dev->uav_dirty[AURORA_STAGE_DS] = true;
    }
    aurora_unlock(dev);
 }
@@ -1324,13 +1499,14 @@ aurora_flush_pending_clears_for_stage_locked(struct aurora_device *dev,
       if (srv && srv->res)
          aurora_flush_pending_clears_for_res_locked(dev, srv->res);
    }
-   if (dev->pending_clear_count > 0u &&
-       (stage == AURORA_STAGE_PS || stage == AURORA_STAGE_CS)) {
+   if (dev->pending_clear_count > 0u) {
       struct aurora_uav **uavs =
          (stage == AURORA_STAGE_CS) ? dev->cs_uavs : dev->om_uavs;
-      for (UINT i = 0; i < AURORA_MAX_UAVS && dev->pending_clear_count > 0u; ++i) {
-         if (uavs[i] && uavs[i]->res)
-            aurora_flush_pending_clears_for_res_locked(dev, uavs[i]->res);
+      if (stage == AURORA_STAGE_CS || dev->has_om_uavs) {
+         for (UINT i = 0; i < AURORA_MAX_UAVS && dev->pending_clear_count > 0u; ++i) {
+            if (uavs[i] && uavs[i]->res)
+               aurora_flush_pending_clears_for_res_locked(dev, uavs[i]->res);
+         }
       }
    }
 }
@@ -1368,8 +1544,25 @@ aurora_sync_framebuffer(struct aurora_device *dev)
       if (fb_h == 0 || h < fb_h) fb_h = h;
    }
 
-   fb.width = fb_w ? fb_w : 1u;
-   fb.height = fb_h ? fb_h : 1u;
+   if (fb_w == 0u || fb_h == 0u) {
+      /* Attachment-less (UAV-only) framebuffer: derive raster bounds from
+       * active viewports instead of clamping to 1x1! */
+      UINT vp_w = 0u, vp_h = 0u;
+      for (UINT i = 0; i < dev->num_viewports; ++i) {
+         float rx = dev->viewports[i].translate[0] + fabsf(dev->viewports[i].scale[0]);
+         float ry = dev->viewports[i].translate[1] + fabsf(dev->viewports[i].scale[1]);
+         if (rx > 0.0f)
+            vp_w = MAX2(vp_w, (UINT)ceilf(rx));
+         if (ry > 0.0f)
+            vp_h = MAX2(vp_h, (UINT)ceilf(ry));
+      }
+      fb_w = CLAMP(vp_w ? vp_w : 1u, 1u, 16384u);
+      fb_h = CLAMP(vp_h ? vp_h : 1u, 1u, 16384u);
+   }
+   fb.width = fb_w;
+   fb.height = fb_h;
+   dev->fb_w = fb_w;
+   dev->fb_h = fb_h;
    if (dev->pending_clear_count > 0u)
       aurora_flush_mismatched_pending_clears_for_fb_locked(dev, &fb);
    dev->pctx->set_framebuffer_state(dev->pctx, &fb);
@@ -1378,28 +1571,144 @@ aurora_sync_framebuffer(struct aurora_device *dev)
       aurora_apply_pending_clears_for_fb_locked(dev, &fb);
 }
 
+static void *
+aurora_ensure_default_sampler_locked(struct aurora_device *dev)
+{
+   if (!dev->default_sampler_cso && dev->pctx) {
+      struct pipe_sampler_state def;
+      memset(&def, 0, sizeof(def));
+      def.min_img_filter = PIPE_TEX_FILTER_LINEAR;
+      def.mag_img_filter = PIPE_TEX_FILTER_LINEAR;
+      def.min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR;
+      def.max_anisotropy = 1;
+      def.wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+      def.wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+      def.wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+      def.min_lod = 0.0f;
+      def.max_lod = FLT_MAX;
+      def.seamless_cube_map = 1;
+      def.border_color.f[0] = 1.0f;
+      def.border_color.f[1] = 1.0f;
+      def.border_color.f[2] = 1.0f;
+      def.border_color.f[3] = 1.0f;
+      dev->default_sampler_cso = dev->pctx->create_sampler_state(dev->pctx, &def);
+   }
+   return dev->default_sampler_cso;
+}
+
+static struct aurora_shader *
+aurora_stage_shader_locked(struct aurora_device *dev, enum aurora_stage stage)
+{
+   switch (stage) {
+   case AURORA_STAGE_VS: return dev->vs;
+   case AURORA_STAGE_PS: return dev->ps;
+   case AURORA_STAGE_GS: return dev->gs;
+   case AURORA_STAGE_HS: return dev->hs;
+   case AURORA_STAGE_DS: return dev->ds;
+   case AURORA_STAGE_CS: return dev->cs;
+   default:              return NULL;
+   }
+}
+
+void
+aurora_set_stage_ifaces(struct aurora_device *dev, enum aurora_stage stage,
+                        UINT num_ifaces, const UINT *ifaces)
+{
+   if (!dev || stage >= AURORA_STAGE_COUNT)
+      return;
+   aurora_lock(dev);
+   UINT n = MIN2(num_ifaces, AURORA_MAX_IFACE_SLOTS);
+   if (n > 0u && ifaces)
+      memcpy(dev->iface_ft[stage], ifaces, n * sizeof(uint32_t));
+   else
+      n = 0u;
+   if (n < dev->iface_count[stage]) {
+      memset(&dev->iface_ft[stage][n], 0,
+             (dev->iface_count[stage] - n) * sizeof(uint32_t));
+   }
+   dev->iface_count[stage] = n;
+   dev->iface_dirty[stage] = true;
+   aurora_unlock(dev);
+}
+
 void
 aurora_sync_stage_resources(struct aurora_device *dev, enum aurora_stage stage)
 {
    if (dev->pending_clear_count > 0u)
       aurora_flush_pending_clears_for_stage_locked(dev, stage);
    mesa_shader_stage mst = aurora_stage_to_mesa(stage);
+   /* Bind D3D11 default sampler for any NULL sampler slot referenced by the
+    * active shader (D3D11 allows sampling/gathering with an unbound sampler). */
+   struct aurora_shader *stage_sh = aurora_stage_shader_locked(dev, stage);
+   if (stage_sh && stage_sh->info.sampler_mask) {
+      uint32_t mask = stage_sh->info.sampler_mask;
+      bool need_bind = false;
+      UINT max_slot = dev->max_sampler_slot[stage];
+      for (UINT i = 0; i < AURORA_MAX_SAMPLERS; ++i) {
+         if ((mask & (1u << i)) && !dev->bound_sampler_csos[stage][i]) {
+            void *def = aurora_ensure_default_sampler_locked(dev);
+            if (def) {
+               dev->bound_sampler_csos[stage][i] = def;
+               if (i + 1u > max_slot)
+                  max_slot = i + 1u;
+               need_bind = true;
+            }
+         }
+      }
+      if (need_bind && max_slot > 0u) {
+         dev->pctx->bind_sampler_states(dev->pctx, mst, 0, max_slot,
+                                        dev->bound_sampler_csos[stage]);
+         dev->max_sampler_slot[stage] = max_slot;
+      }
+   }
    if (dev->cb_dirty[stage]) {
       for (UINT i = 0; i < AURORA_MAX_CBS; ++i) {
          struct aurora_resource *r = dev->cb_res[stage][i];
          if (!r || !r->cb_cpu)
             continue;
-         if (r->cb_gpu_ver != r->cb_ver || !r->cb_gpu_buf) {
-            u_upload_data_ref(dev->pctx->const_uploader, 0, r->width, 64,
-                              r->cb_cpu, &r->cb_gpu_off, &r->cb_gpu_buf);
-            if (r->cb_gpu_buf)
-               r->cb_gpu_ver = r->cb_ver;
+         if (dev->cb_bound_ver[stage][i] == r->cb_ver)
+            continue;
+         const UINT bind_off = MIN2(dev->cb_off[stage][i], r->width);
+         const UINT bind_sz = MIN2(dev->cb_sz[stage][i], r->width - bind_off);
+         if (bind_sz == 0u) {
+            struct pipe_constant_buffer *cb = &dev->cbs[stage][i];
+            pipe_resource_reference(&cb->buffer, NULL);
+            cb->buffer_offset = 0u;
+            cb->buffer_size = 0u;
+            cb->user_buffer = NULL;
+            dev->pctx->set_constant_buffer(dev->pctx, mst, i, NULL);
+            dev->cb_bound_ver[stage][i] = r->cb_ver;
+            continue;
          }
-         if (r->cb_gpu_buf && dev->cb_bound_ver[stage][i] != r->cb_ver) {
+         /* Upload only the bound [bind_off, bind_off + bind_sz) window unless
+          * the current GPU upload at r->cb_ver already covers it, avoiding
+          * full-buffer uploads for sub-ranged SetConstantBuffers1 rings. */
+         bool covered =
+            r->cb_gpu_buf != NULL &&
+            r->cb_gpu_ver == r->cb_ver &&
+            bind_off >= r->cb_gpu_src_off &&
+            bind_sz <= r->cb_gpu_src_sz &&
+            bind_off - r->cb_gpu_src_off <= r->cb_gpu_src_sz - bind_sz;
+         if (!covered) {
+            u_upload_data_ref(dev->pctx->const_uploader, 0, bind_sz, 64,
+                              r->cb_cpu + bind_off, &r->cb_gpu_off,
+                              &r->cb_gpu_buf);
+            if (r->cb_gpu_buf) {
+               r->cb_gpu_src_off = bind_off;
+               r->cb_gpu_src_sz = bind_sz;
+               r->cb_gpu_ver = r->cb_ver;
+               covered = true;
+            } else {
+               r->cb_gpu_src_off = 0u;
+               r->cb_gpu_src_sz = 0u;
+               r->cb_gpu_ver = 0u;
+            }
+         }
+         if (covered) {
             struct pipe_constant_buffer *cb = &dev->cbs[stage][i];
             pipe_resource_reference(&cb->buffer, r->cb_gpu_buf);
-            cb->buffer_offset = r->cb_gpu_off + dev->cb_off[stage][i];
-            cb->buffer_size = dev->cb_sz[stage][i];
+            cb->buffer_offset = r->cb_gpu_off + (bind_off - r->cb_gpu_src_off);
+            cb->buffer_size = bind_sz;
             cb->user_buffer = NULL;
             dev->pctx->set_constant_buffer(dev->pctx, mst, i, cb);
             dev->cb_bound_ver[stage][i] = r->cb_ver;
@@ -1407,38 +1716,42 @@ aurora_sync_stage_resources(struct aurora_device *dev, enum aurora_stage stage)
       }
       dev->cb_dirty[stage] = false;
    }
-   if (dev->srv_dirty[stage]) {
-      struct pipe_sampler_view *views[PIPE_MAX_SAMPLERS];
-      UINT max_tex = 0u;
+   if (stage_sh && stage_sh->info.uses_interfaces && dev->iface_dirty[stage]) {
+      UINT cnt = MAX2(dev->iface_count[stage], 1u);
+      UINT sz = ALIGN_POT(cnt * (UINT)sizeof(uint32_t), 16u);
+      struct pipe_resource *ibuf = NULL;
+      unsigned ioff = 0u;
+      u_upload_data_ref(dev->pctx->const_uploader, 0, sz, 64,
+                        dev->iface_ft[stage], &ioff, &ibuf);
+      if (ibuf) {
+         struct pipe_constant_buffer icb;
+         memset(&icb, 0, sizeof(icb));
+         icb.buffer = ibuf;
+         icb.buffer_offset = ioff;
+         icb.buffer_size = sz;
+         dev->pctx->set_constant_buffer(dev->pctx, mst, AURORA_IFACE_CB_SLOT,
+                                        &icb);
+         pipe_resource_reference(&ibuf, NULL);
+      }
+      dev->iface_dirty[stage] = false;
+   }
+   bool need_ssbo_sync =
+      dev->ssbo_dirty[stage] || dev->srv_dirty[stage] || dev->uav_dirty[stage];
 
-      struct pipe_shader_buffer ssbos[32];
-      bool ssbos_init = false;
-      UINT max_srv_ssbo = 0u;
+   if (dev->srv_dirty[stage]) {
+      struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLER_VIEWS];
+      UINT max_tex = 0u;
 
       UINT limit = MIN2(dev->max_srv_slot[stage], AURORA_MAX_SRVS);
       for (UINT i = 0; i < limit; ++i) {
-         if (i < PIPE_MAX_SAMPLERS)
+         if (i < PIPE_MAX_SHADER_SAMPLER_VIEWS)
             views[i] = NULL;
          struct aurora_srv *srv = dev->srvs[stage][i];
          struct pipe_resource *srv_prsrc =
             srv ? aurora_res_plane_prsrc(srv->res, srv->is_uv_plane) : NULL;
          if (!srv || !srv->res || !srv_prsrc)
             continue;
-         if (srv->is_raw_or_struct) {
-            if (AURORA_SSBO_SRV_BASE + i < 32u) {
-               if (!ssbos_init) {
-                  memset(&ssbos[AURORA_SSBO_SRV_BASE], 0,
-                         (32u - AURORA_SSBO_SRV_BASE) * sizeof(ssbos[0]));
-                  ssbos_init = true;
-               }
-               UINT slot = AURORA_SSBO_SRV_BASE + i;
-               ssbos[slot].buffer = srv_prsrc;
-               ssbos[slot].buffer_offset = srv->buf_offset;
-               ssbos[slot].buffer_size = srv->buf_size;
-               if (slot + 1u > max_srv_ssbo)
-                  max_srv_ssbo = slot + 1u;
-            }
-         } else if (i < PIPE_MAX_SAMPLERS) {
+         if (!srv->is_raw_or_struct && i < PIPE_MAX_SHADER_SAMPLER_VIEWS) {
             views[i] = aurora_srv_get_view(dev, srv);
             if (views[i] && i + 1u > max_tex)
                max_tex = i + 1u;
@@ -1451,34 +1764,14 @@ aurora_sync_stage_resources(struct aurora_device *dev, enum aurora_stage stage)
                                       unbind_cnt, views);
       }
       dev->bound_srv_count[stage] = max_tex;
-      UINT new_srv_ssbo_cnt =
-         (max_srv_ssbo > AURORA_SSBO_SRV_BASE)
-            ? (max_srv_ssbo - AURORA_SSBO_SRV_BASE)
-            : 0u;
-      UINT prev_srv_ssbo_cnt = dev->bound_srv_ssbo_count[stage];
-      UINT sync_srv_ssbo_cnt = MAX2(new_srv_ssbo_cnt, prev_srv_ssbo_cnt);
-      if (sync_srv_ssbo_cnt > 0u) {
-         if (!ssbos_init) {
-            memset(&ssbos[AURORA_SSBO_SRV_BASE], 0,
-                   sync_srv_ssbo_cnt * sizeof(ssbos[0]));
-         }
-         dev->pctx->set_shader_buffers(
-            dev->pctx, mst, AURORA_SSBO_SRV_BASE,
-            sync_srv_ssbo_cnt,
-            &ssbos[AURORA_SSBO_SRV_BASE], 0u);
-      }
-      dev->bound_srv_ssbo_count[stage] = new_srv_ssbo_cnt;
       dev->srv_dirty[stage] = false;
    }
 
    if (dev->uav_dirty[stage]) {
       struct aurora_uav **uavs =
          (stage == AURORA_STAGE_CS) ? dev->cs_uavs : dev->om_uavs;
-      struct pipe_shader_buffer ssbos[AURORA_SSBO_SRV_BASE];
       struct pipe_image_view imgs[AURORA_MAX_UAVS];
-      memset(ssbos, 0, sizeof(ssbos));
       memset(imgs, 0, sizeof(imgs));
-      unsigned writable_mask = 0u;
       UINT max_img = 0u;
 
       for (UINT i = 0; i < AURORA_MAX_UAVS; ++i) {
@@ -1489,29 +1782,78 @@ aurora_sync_stage_resources(struct aurora_device *dev, enum aurora_stage stage)
             continue;
          if (aurora_is_planar_yuv_format(u->res->dxgi_format))
             u->res->yuv_gpu_dirty = true;
-         if (u->is_raw_or_struct) {
-            ssbos[i].buffer = uav_prsrc;
-            ssbos[i].buffer_offset = u->buf_offset;
-            ssbos[i].buffer_size = u->buf_size;
-            writable_mask |= (1u << i);
-         } else {
+         if (!u->is_raw_or_struct) {
             imgs[i] = u->img_templ;
             imgs[i].resource = uav_prsrc;
             max_img = i + 1u;
          }
-         if (u->counter_res) {
-            UINT cslot = AURORA_SSBO_UAV_COUNTER_BASE + i;
-            ssbos[cslot].buffer = u->counter_res;
-            ssbos[cslot].buffer_offset = 0u;
-            ssbos[cslot].buffer_size = 4u;
-            writable_mask |= (1u << cslot);
-         }
       }
-      dev->pctx->set_shader_buffers(dev->pctx, mst, 0, AURORA_SSBO_SRV_BASE,
-                                    ssbos, writable_mask);
-      dev->pctx->set_shader_images(dev->pctx, mst, 0, max_img,
-                                   AURORA_MAX_UAVS - max_img, imgs);
+      UINT prev_img = dev->bound_img_count[stage];
+      UINT unbind_img = (prev_img > max_img) ? (prev_img - max_img) : 0u;
+      if (max_img > 0u || unbind_img > 0u) {
+         dev->pctx->set_shader_images(dev->pctx, mst, 0, max_img,
+                                      unbind_img, imgs);
+      }
+      dev->bound_img_count[stage] = max_img;
       dev->uav_dirty[stage] = false;
+   }
+
+   if (need_ssbo_sync) {
+      UINT new_cnt =
+         stage_sh ? MIN2((UINT)stage_sh->info.ssbo_count, AURORA_MAX_SSBOS) : 0u;
+      UINT prev_cnt = dev->bound_ssbo_count[stage];
+      UINT sync_cnt = MAX2(new_cnt, prev_cnt);
+      if (sync_cnt > 0u) {
+         struct pipe_shader_buffer ssbos[AURORA_MAX_SSBOS];
+         memset(ssbos, 0, sync_cnt * sizeof(ssbos[0]));
+         unsigned writable_mask = 0u;
+         struct aurora_uav **uavs =
+            (stage == AURORA_STAGE_CS) ? dev->cs_uavs : dev->om_uavs;
+
+         for (UINT k = 0; k < new_cnt; ++k) {
+            const struct aurora_sm5_ssbo_binding binding =
+               stage_sh->info.ssbo_map[k];
+            if (binding.kind == AURORA_SSBO_KIND_UAV) {
+               if (binding.slot < AURORA_MAX_UAVS) {
+                  struct aurora_uav *u = uavs[binding.slot];
+                  struct pipe_resource *uav_prsrc =
+                     u ? aurora_res_plane_prsrc(u->res, u->is_uv_plane) : NULL;
+                  if (u && u->res && uav_prsrc && u->is_raw_or_struct) {
+                     ssbos[k].buffer = uav_prsrc;
+                     ssbos[k].buffer_offset = u->buf_offset;
+                     ssbos[k].buffer_size = u->buf_size;
+                     writable_mask |= (1u << k);
+                  }
+               }
+            } else if (binding.kind == AURORA_SSBO_KIND_UAV_COUNTER) {
+               if (binding.slot < AURORA_MAX_UAVS) {
+                  struct aurora_uav *u = uavs[binding.slot];
+                  if (u && u->counter_res) {
+                     ssbos[k].buffer = u->counter_res;
+                     ssbos[k].buffer_offset = 0u;
+                     ssbos[k].buffer_size = 4u;
+                     writable_mask |= (1u << k);
+                  }
+               }
+            } else if (binding.kind == AURORA_SSBO_KIND_SRV) {
+               if (binding.slot < AURORA_MAX_SRVS) {
+                  struct aurora_srv *srv = dev->srvs[stage][binding.slot];
+                  struct pipe_resource *srv_prsrc =
+                     srv ? aurora_res_plane_prsrc(srv->res, srv->is_uv_plane)
+                         : NULL;
+                  if (srv && srv->res && srv_prsrc && srv->is_raw_or_struct) {
+                     ssbos[k].buffer = srv_prsrc;
+                     ssbos[k].buffer_offset = srv->buf_offset;
+                     ssbos[k].buffer_size = srv->buf_size;
+                  }
+               }
+            }
+         }
+         dev->pctx->set_shader_buffers(dev->pctx, mst, 0, sync_cnt, ssbos,
+                                       writable_mask);
+      }
+      dev->bound_ssbo_count[stage] = new_cnt;
+      dev->ssbo_dirty[stage] = false;
    }
 }
 
@@ -1592,8 +1934,11 @@ aurora_sync_draw_state(struct aurora_device *dev)
    }
 
    if (dev->ps) {
-      void *fs_cso = a8_mask ? aurora_get_ps_a8_cso_locked(dev, dev->ps, a8_mask)
-                             : dev->ps->cso;
+      void *fs_cso = a8_mask
+         ? aurora_get_ps_a8_cso_locked(dev, dev->ps, a8_mask)
+         : ((dev->blend && dev->blend->uses_dual_src)
+               ? aurora_get_ps_dual_src_cso_locked(dev, dev->ps)
+               : dev->ps->cso);
       aurora_bind_fs_locked(dev, fs_cso);
    } else {
       if (!dev->dummy_fs_cso && dev->screen &&
@@ -1632,7 +1977,10 @@ aurora_sync_draw_state(struct aurora_device *dev)
       if (dev->no_depth_dsa_cso)
          aurora_bind_dsa_locked(dev, dev->no_depth_dsa_cso);
    } else {
-      void *dsa_cso = (dev->dsa && dev->dsa->cso) ? dev->dsa->cso : dev->default_dsa_cso;
+      unsigned ro_bits = dev->dsv->flags & 0x3u;
+      void *dsa_cso = ro_bits
+         ? aurora_get_dsa_ro_cso_locked(dev, dev->dsa, ro_bits)
+         : ((dev->dsa && dev->dsa->cso) ? dev->dsa->cso : dev->default_dsa_cso);
       if (dsa_cso)
          aurora_bind_dsa_locked(dev, dsa_cso);
    }
@@ -1660,10 +2008,22 @@ aurora_sync_draw_state(struct aurora_device *dev)
       }
       aurora_bind_rast_locked(dev, dev->so_discard_rast_cso);
    } else if (dev->rast && dev->rast->cso) {
-      aurora_bind_rast_locked(dev, dev->rast->cso);
+      aurora_bind_rast_locked(dev, aurora_get_rast_cso_locked(dev, dev->rast));
    } else if (dev->default_rast_cso) {
       aurora_bind_rast_locked(dev, dev->default_rast_cso);
    }
+
+   if (dev->gs && dev->gs->is_so_passthrough) {
+      void *pt_cso = aurora_get_so_passthrough_gs_cso_locked(dev, dev->gs,
+                                                             dev->pipe_prim);
+      aurora_bind_gs_locked(dev, pt_cso);
+   } else {
+      aurora_bind_gs_locked(dev, dev->gs ? dev->gs->cso : NULL);
+   }
+   if (dev->gs && dev->gs->has_so_decls)
+      dev->so_draw_seq++;
+   if (dev->ps)
+      dev->ps_draw_seq++;
 
    aurora_sync_stage_resources(dev, AURORA_STAGE_VS);
    if (dev->hs)
@@ -1675,6 +2035,15 @@ aurora_sync_draw_state(struct aurora_device *dev)
    aurora_sync_stage_resources(dev, AURORA_STAGE_PS);
 }
 
+static inline void
+aurora_post_draw_barrier_locked(struct aurora_device *dev)
+{
+   if ((dev->has_om_uavs || dev->num_so_targets > 0u) &&
+       dev->pctx->memory_barrier) {
+      dev->pctx->memory_barrier(dev->pctx, PIPE_BARRIER_ALL);
+   }
+}
+
 /* =========================================================================
  * Draw & Dispatch Entrypoints
  * ========================================================================= */
@@ -1683,6 +2052,7 @@ aurora_DrawInstanced(D3D10DDI_HDEVICE hDevice, UINT VertexCountPerInstance,
                      UINT InstanceCount, UINT StartVertexLocation,
                      UINT StartInstanceLocation)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_DRAW);
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    if (!dev || !dev->pctx || VertexCountPerInstance == 0u || InstanceCount == 0u)
       return;
@@ -1701,13 +2071,16 @@ aurora_DrawInstanced(D3D10DDI_HDEVICE hDevice, UINT VertexCountPerInstance,
       .index_bias = 0,
    };
    dev->pctx->draw_vbo(dev->pctx, &info, 0, NULL, &draw, 1);
+   aurora_post_draw_barrier_locked(dev);
    dev->has_unflushed_work = true;
+   aurora_oq_on_draw_locked(dev);
    aurora_unlock(dev);
 }
 
 void APIENTRY
 aurora_Draw(D3D10DDI_HDEVICE hDevice, UINT VertexCount, UINT StartVertexLocation)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_DRAW);
    aurora_DrawInstanced(hDevice, VertexCount, 1u, StartVertexLocation, 0u);
 }
 
@@ -1730,6 +2103,7 @@ aurora_DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT IndexCountPerInstance
                             UINT InstanceCount, UINT StartIndexLocation,
                             INT BaseVertexLocation, UINT StartInstanceLocation)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_DRAW);
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    if (!dev || !dev->pctx || !dev->ib_res || !dev->ib_res->prsrc ||
        IndexCountPerInstance == 0u || InstanceCount == 0u)
@@ -1754,7 +2128,9 @@ aurora_DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT IndexCountPerInstance
       .index_bias = BaseVertexLocation,
    };
    dev->pctx->draw_vbo(dev->pctx, &info, 0, NULL, &draw, 1);
+   aurora_post_draw_barrier_locked(dev);
    dev->has_unflushed_work = true;
+   aurora_oq_on_draw_locked(dev);
    aurora_unlock(dev);
 }
 
@@ -1762,6 +2138,7 @@ void APIENTRY
 aurora_DrawIndexed(D3D10DDI_HDEVICE hDevice, UINT IndexCount,
                    UINT StartIndexLocation, INT BaseVertexLocation)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_DRAW);
    aurora_DrawIndexedInstanced(hDevice, IndexCount, 1u, StartIndexLocation,
                                BaseVertexLocation, 0u);
 }
@@ -1769,11 +2146,14 @@ aurora_DrawIndexed(D3D10DDI_HDEVICE hDevice, UINT IndexCount,
 void APIENTRY
 aurora_DrawAuto(D3D10DDI_HDEVICE hDevice)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_DRAW);
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    if (!dev || !dev->pctx || !dev->so_targets[0])
       return;
 
    aurora_lock(dev);
+   if (dev->pctx->memory_barrier)
+      dev->pctx->memory_barrier(dev->pctx, PIPE_BARRIER_ALL);
    aurora_sync_draw_state(dev);
    struct pipe_draw_info info;
    memset(&info, 0, sizeof(info));
@@ -1784,7 +2164,9 @@ aurora_DrawAuto(D3D10DDI_HDEVICE hDevice)
    ind.count_from_stream_output = dev->so_targets[0];
    struct pipe_draw_start_count_bias draw = {0};
    dev->pctx->draw_vbo(dev->pctx, &info, 0, &ind, &draw, 1);
+   aurora_post_draw_barrier_locked(dev);
    dev->has_unflushed_work = true;
+   aurora_oq_on_draw_locked(dev);
    aurora_unlock(dev);
 }
 
@@ -1793,12 +2175,15 @@ aurora_DrawInstancedIndirect(D3D10DDI_HDEVICE hDevice,
                              D3D10DDI_HRESOURCE hBufferForArgs,
                              UINT AlignedByteOffsetForArgs)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_DRAW);
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    struct aurora_resource *arg = (struct aurora_resource *)hBufferForArgs.pDrvPrivate;
    if (!dev || !dev->pctx || !arg || !arg->prsrc)
       return;
 
    aurora_lock(dev);
+   if (dev->pctx->memory_barrier)
+      dev->pctx->memory_barrier(dev->pctx, PIPE_BARRIER_ALL);
    aurora_sync_draw_state(dev);
    struct pipe_draw_info info;
    memset(&info, 0, sizeof(info));
@@ -1811,7 +2196,9 @@ aurora_DrawInstancedIndirect(D3D10DDI_HDEVICE hDevice,
    ind.draw_count = 1;
    struct pipe_draw_start_count_bias draw = {0};
    dev->pctx->draw_vbo(dev->pctx, &info, 0, &ind, &draw, 1);
+   aurora_post_draw_barrier_locked(dev);
    dev->has_unflushed_work = true;
+   aurora_oq_on_draw_locked(dev);
    aurora_unlock(dev);
 }
 
@@ -1820,6 +2207,7 @@ aurora_DrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,
                                     D3D10DDI_HRESOURCE hBufferForArgs,
                                     UINT AlignedByteOffsetForArgs)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_DRAW);
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    struct aurora_resource *arg = (struct aurora_resource *)hBufferForArgs.pDrvPrivate;
    if (!dev || !dev->pctx || !arg || !arg->prsrc ||
@@ -1828,12 +2216,33 @@ aurora_DrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,
 
    unsigned idx_size = (dev->ib_format == DXGI_FORMAT_R32_UINT) ? 4u : 2u;
    aurora_lock(dev);
+   if (dev->pctx->memory_barrier)
+      dev->pctx->memory_barrier(dev->pctx, PIPE_BARRIER_ALL);
    aurora_sync_draw_state(dev);
+   struct pipe_resource *ib_prsrc = dev->ib_res->prsrc;
+   struct pipe_resource *tmp_ib = NULL;
+   if (dev->ib_offset > 0u && dev->ib_offset < dev->ib_res->width && dev->screen) {
+      /* Gallium indirect indexed draws have no index buffer byte-offset field;
+       * copy the shifted tail into a temporary GPU buffer so StartIndexLocation
+       * in the indirect args buffer indexes from dev->ib_offset! */
+      UINT tail_sz = dev->ib_res->width - dev->ib_offset;
+      tmp_ib = pipe_buffer_create(dev->screen, PIPE_BIND_INDEX_BUFFER,
+                                  PIPE_USAGE_STREAM, tail_sz);
+      if (tmp_ib) {
+         struct pipe_box box = {
+            .x = (int)dev->ib_offset, .y = 0, .z = 0,
+            .width = (int)tail_sz, .height = 1, .depth = 1,
+         };
+         dev->pctx->resource_copy_region(dev->pctx, tmp_ib, 0, 0, 0, 0,
+                                         ib_prsrc, 0, &box);
+         ib_prsrc = tmp_ib;
+      }
+   }
    struct pipe_draw_info info;
    memset(&info, 0, sizeof(info));
    info.mode = dev->pipe_prim;
    info.index_size = (uint16_t)idx_size;
-   info.index.resource = dev->ib_res->prsrc;
+   info.index.resource = ib_prsrc;
    info.primitive_restart = aurora_prim_is_strip(dev->pipe_prim);
    info.restart_index = (idx_size == 4u) ? 0xffffffffu : 0xffffu;
    info.instance_count = 1;
@@ -1844,7 +2253,11 @@ aurora_DrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,
    ind.draw_count = 1;
    struct pipe_draw_start_count_bias draw = {0};
    dev->pctx->draw_vbo(dev->pctx, &info, 0, &ind, &draw, 1);
+   if (tmp_ib)
+      pipe_resource_reference(&tmp_ib, NULL);
+   aurora_post_draw_barrier_locked(dev);
    dev->has_unflushed_work = true;
+   aurora_oq_on_draw_locked(dev);
    aurora_unlock(dev);
 }
 
@@ -1852,6 +2265,7 @@ void APIENTRY
 aurora_Dispatch(D3D10DDI_HDEVICE hDevice, UINT ThreadGroupCountX,
                 UINT ThreadGroupCountY, UINT ThreadGroupCountZ)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_DRAW);
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    if (!dev || !dev->pctx || !dev->cs ||
        ThreadGroupCountX == 0u || ThreadGroupCountY == 0u || ThreadGroupCountZ == 0u)
@@ -1868,6 +2282,8 @@ aurora_Dispatch(D3D10DDI_HDEVICE hDevice, UINT ThreadGroupCountX,
    grid.grid[1] = ThreadGroupCountY;
    grid.grid[2] = ThreadGroupCountZ;
    dev->pctx->launch_grid(dev->pctx, &grid);
+   if (dev->pctx->memory_barrier)
+      dev->pctx->memory_barrier(dev->pctx, PIPE_BARRIER_ALL);
    dev->has_unflushed_work = true;
    aurora_unlock(dev);
 }
@@ -1877,12 +2293,15 @@ aurora_DispatchIndirect(D3D10DDI_HDEVICE hDevice,
                         D3D10DDI_HRESOURCE hBufferForArgs,
                         UINT AlignedByteOffsetForArgs)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_DRAW);
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    struct aurora_resource *arg = (struct aurora_resource *)hBufferForArgs.pDrvPrivate;
    if (!dev || !dev->pctx || !dev->cs || !arg || !arg->prsrc)
       return;
 
    aurora_lock(dev);
+   if (dev->pctx->memory_barrier)
+      dev->pctx->memory_barrier(dev->pctx, PIPE_BARRIER_ALL);
    aurora_sync_stage_resources(dev, AURORA_STAGE_CS);
    struct pipe_grid_info grid;
    memset(&grid, 0, sizeof(grid));
@@ -1892,6 +2311,8 @@ aurora_DispatchIndirect(D3D10DDI_HDEVICE hDevice,
    grid.indirect = arg->prsrc;
    grid.indirect_offset = AlignedByteOffsetForArgs;
    dev->pctx->launch_grid(dev->pctx, &grid);
+   if (dev->pctx->memory_barrier)
+      dev->pctx->memory_barrier(dev->pctx, PIPE_BARRIER_ALL);
    dev->has_unflushed_work = true;
    aurora_unlock(dev);
 }

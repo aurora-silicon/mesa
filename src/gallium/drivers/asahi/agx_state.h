@@ -17,6 +17,7 @@
 #include "asahi/layout/layout.h"
 #include "asahi/lib/agx_bo.h"
 #include "asahi/lib/agx_device.h"
+#include "asahi/lib/agx_hal200_draw_state.h"
 #include "asahi/lib/agx_linker.h"
 #include "asahi/lib/agx_nir_lower_vbo.h"
 #include "asahi/lib/agx_scratch.h"
@@ -225,7 +226,7 @@ struct PACKED agx_stage_uniforms {
    uint16_t sampler_handle[PIPE_MAX_SAMPLERS];
 
    /* HAL200 register-indirect texture operands name local table slots. */
-   uint16_t texture_handle[PIPE_MAX_SAMPLERS];
+   uint16_t texture_handle[PIPE_MAX_SHADER_SAMPLER_VIEWS];
 
    /* G17P custom-border emulation uses a clamp-to-zero companion sampler.
     * Negative means that the bound sampler has a native standard border. */
@@ -812,6 +813,7 @@ struct agx_batch {
 
    /* CPU snapshot: never read back the write-combined GPU root upload. */
    struct agx_draw_uniforms vs_root;
+   uint16_t vs_root_size;
    bool vs_root_valid;
    unsigned uploaded_attribs;
    struct agx_stage_uniforms stage_uniforms[MESA_SHADER_STAGES];
@@ -1402,6 +1404,29 @@ struct agx_context {
 
    struct hash_table *generic_meta;
    struct agx_bg_eot_cache bg_eot;
+
+   /* Cached HAL200 bind-state block in CPU RAM so fragment-program-only
+    * updates (e.g. PS CB/SRV changes) repack only the 28-byte fragment record
+    * and reuse the viewport payload, scissor/depth-bias records, and selector
+    * indices without reading back write-combined GPU pool memory. */
+   struct {
+      const struct agx_batch *batch;
+      uint64_t batch_generation;
+      const struct agx_compiled_shader *vs;
+      const struct agx_compiled_shader *fs;
+      const struct agx_compiled_shader *launched_fs;
+      const struct agx_linked_shader *linked_fs;
+      uint64_t varying_table;
+      struct agx_ppp_hal200_fragment_fields fs_fields;
+      uint8_t bind_group[AGX_G17P_BIND_GROUP_BYTES];
+      struct agx_ppp_viewport_payload_core viewport;
+      uint32_t varying_counts_32;
+      uint32_t varying_counts_16;
+      uint32_t draw_state_offset;
+      bool generate_primitive_id;
+      enum mesa_prim reduced_prim;
+      bool has_occlusion_query;
+   } g17p_bind_cache;
 
    /* Cached HAL200 compute Ioto loader templates for precompiled libagx kernels. */
    struct agx_g17p_compute_template *g17p_precomp_templates[LIBAGX_NUM_PROGRAMS];
@@ -2652,6 +2677,39 @@ agx_render_condition_check(struct agx_context *ctx)
       return true;
    else
       return agx_render_condition_check_inner(ctx);
+}
+
+/*
+ * Constant depth bias in the ISP's units (twice the gallium units; the ISP
+ * scales it by the storage format's resolution, 2^(e-23) on Z32F).
+ *
+ * offset_units_unscaled marks an absolute bias in depth units, which only the
+ * D3D11 frontend produces, for D24 depth surfaces: Z24 is Z32F underneath, so
+ * the ISP's format-relative unit cannot express the D24 resolution 1/(2^24-1).
+ * The native AGX3 draw state applies such a bias as an exact viewport z shift
+ * (agx_rast_depth_bias_shift) and gives the ISP no constant term. Paths that
+ * cannot shift keep the ISP unit count they were given before: the absolute
+ * bias times the D24 resolution.
+ */
+static inline float
+agx_rast_isp_depth_bias(const struct pipe_rasterizer_state *rast)
+{
+   return rast->offset_units_unscaled ? rast->offset_units * 16777215.0f
+                                      : rast->offset_units * 2.0f;
+}
+
+/* The absolute z shift standing for an unscaled constant bias, clamped by
+ * offset_clamp whenever a non-zero clamp is specified. */
+static inline float
+agx_rast_depth_bias_shift(const struct pipe_rasterizer_state *rast)
+{
+   if (!rast->offset_units_unscaled)
+      return 0.0f;
+   float shift = rast->offset_units;
+   const float clamp = rast->offset_clamp;
+   if (clamp != 0.0f)
+      shift = clamp > 0.0f ? MIN2(shift, clamp) : MAX2(shift, clamp);
+   return shift;
 }
 
 static inline uint32_t

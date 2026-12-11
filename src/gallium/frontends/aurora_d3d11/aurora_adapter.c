@@ -216,6 +216,18 @@ gate_ensure_loaded(void)
    InitOnceExecuteOnce(&g_gate_once, gate_init_once, NULL, NULL);
 }
 
+DWORD
+aurora_gate_reg_dword(const WCHAR *name, DWORD dflt)
+{
+   HKEY key = open_active_display_class_key();
+   if (key == NULL)
+      return dflt;
+   DWORD val = 0, type = 0, sz = sizeof(val);
+   LONG st = RegQueryValueExW(key, name, NULL, &type, (BYTE *)&val, &sz);
+   RegCloseKey(key);
+   return (st == ERROR_SUCCESS && type == REG_DWORD && sz == 4u) ? val : dflt;
+}
+
 static bool
 wstr_basename_ieq(const WCHAR *path, size_t len, const char *ascii_name)
 {
@@ -533,26 +545,25 @@ aurora_ReleaseResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hRes,
    (void)hDevice; (void)hRes; (void)hSync;
 }
 
-#define AURORA_DEFINE_SHADER_WITH_IFACES(ST, BIND)                        \
+#define AURORA_DEFINE_SHADER_WITH_IFACES(ST, STAGE, BIND)                 \
 static void APIENTRY aurora_##ST##SetShaderWithIfaces(                    \
    D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader,                    \
    UINT NumClassInstances, const UINT *pInterfaceIds,                     \
    const D3D11DDIARG_POINTERDATA *pPointerData)                           \
 {                                                                         \
-   (void)pInterfaceIds; (void)pPointerData;                               \
-   if (NumClassInstances == 0u) {                                         \
-      BIND(hDevice, hShader);                                             \
-      return;                                                             \
-   }                                                                      \
-   aurora_set_error((struct aurora_device *)hDevice.pDrvPrivate,          \
-                    E_NOTIMPL);                                           \
+   (void)pPointerData;                                                    \
+   struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate; \
+   if (dev)                                                               \
+      aurora_set_stage_ifaces(dev, STAGE, NumClassInstances,              \
+                              pInterfaceIds);                             \
+   BIND(hDevice, hShader);                                                \
 }
-AURORA_DEFINE_SHADER_WITH_IFACES(Ps, aurora_PsSetShader)
-AURORA_DEFINE_SHADER_WITH_IFACES(Vs, aurora_VsSetShader)
-AURORA_DEFINE_SHADER_WITH_IFACES(Gs, aurora_GsSetShader)
-AURORA_DEFINE_SHADER_WITH_IFACES(Hs, aurora_HsSetShader)
-AURORA_DEFINE_SHADER_WITH_IFACES(Ds, aurora_DsSetShader)
-AURORA_DEFINE_SHADER_WITH_IFACES(Cs, aurora_CsSetShader)
+AURORA_DEFINE_SHADER_WITH_IFACES(Ps, AURORA_STAGE_PS, aurora_PsSetShader)
+AURORA_DEFINE_SHADER_WITH_IFACES(Vs, AURORA_STAGE_VS, aurora_VsSetShader)
+AURORA_DEFINE_SHADER_WITH_IFACES(Gs, AURORA_STAGE_GS, aurora_GsSetShader)
+AURORA_DEFINE_SHADER_WITH_IFACES(Hs, AURORA_STAGE_HS, aurora_HsSetShader)
+AURORA_DEFINE_SHADER_WITH_IFACES(Ds, AURORA_STAGE_DS, aurora_DsSetShader)
+AURORA_DEFINE_SHADER_WITH_IFACES(Cs, AURORA_STAGE_CS, aurora_CsSetShader)
 #undef AURORA_DEFINE_SHADER_WITH_IFACES
 
 static void APIENTRY
@@ -610,6 +621,10 @@ aurora_DestroyDevice(D3D10DDI_HDEVICE hDevice)
          dev->pctx->delete_blend_state(dev->pctx, dev->default_blend_cso);
       if (dev->default_dsa_cso)
          dev->pctx->delete_depth_stencil_alpha_state(dev->pctx, dev->default_dsa_cso);
+      for (unsigned i = 0; i < 3; ++i) {
+         if (dev->default_dsa_ro_cso[i])
+            dev->pctx->delete_depth_stencil_alpha_state(dev->pctx, dev->default_dsa_ro_cso[i]);
+      }
       if (dev->no_depth_dsa_cso)
          dev->pctx->delete_depth_stencil_alpha_state(dev->pctx, dev->no_depth_dsa_cso);
       if (dev->default_rast_cso)
@@ -628,6 +643,10 @@ aurora_DestroyDevice(D3D10DDI_HDEVICE hDevice)
          dev->pctx->delete_blend_state(dev->pctx, dev->clear_blend_cso);
       if (dev->clear_dsa_cso)
          dev->pctx->delete_depth_stencil_alpha_state(dev->pctx, dev->clear_dsa_cso);
+      if (dev->clear_dsv_vs_cso)
+         dev->pctx->delete_vs_state(dev->pctx, dev->clear_dsv_vs_cso);
+      if (dev->clear_dsv_dsa_cso)
+         dev->pctx->delete_depth_stencil_alpha_state(dev->pctx, dev->clear_dsv_dsa_cso);
       if (dev->clear_rast_cso)
          dev->pctx->delete_rasterizer_state(dev->pctx, dev->clear_rast_cso);
       if (dev->vp_vs_cso)
@@ -1011,6 +1030,11 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
       return E_FAIL;
    }
 
+   /* Before the first context: the context prewarms its batch BOs into the
+    * cache, and the stale floor decides whether they survive idle periods. */
+   aurora_perfstats_init();
+   aurora_perfstats_tune_screen(dev->screen);
+
    dev->pctx = dev->screen->context_create(dev->screen, NULL, 0);
    if (!dev->pctx) {
       aurora_log("CreateDevice: screen->context_create failed");
@@ -1102,7 +1126,9 @@ aurora_GetSupportedVersions(D3D10DDI_HADAPTER hAdapter, UINT32 *puEntries,
 {
    (void)hAdapter;
    static const UINT64 kVersions[] = {
+      D3DWDDM2_1_DDI_SUPPORTED,
       D3DWDDM2_0_DDI_SUPPORTED,
+      D3DWDDM1_3_DDI_SUPPORTED,
       D3D11_1_DDI_SUPPORTED,
       D3D11_0_DDI_SUPPORTED,
    };
@@ -1139,7 +1165,11 @@ aurora_GetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIARG_GETCAPS *pArgs)
    }
    case D3D11DDICAPS_SHADER: {
       D3D11DDI_SHADER_CAPS *c = (D3D11DDI_SHADER_CAPS *)pArgs->pData;
-      c->Caps = D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X;
+      c->Caps = D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X |
+                D3D11DDICAPS_SHADER_DOUBLES |
+                D3D11DDICAPS_SHADER_SPECIFIED_STENCIL_REF |
+                D3D11DDICAPS_SHADER_TYPED_UAV_LOAD_ADDITIONAL_FORMATS |
+                D3D11DDICAPS_SHADER_ROVS;
       break;
    }
    case D3D11_1DDICAPS_D3D11_OPTIONS: {
@@ -1156,8 +1186,8 @@ aurora_GetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIARG_GETCAPS *pArgs)
    case D3D11_1DDICAPS_SHADER_MIN_PRECISION_SUPPORT: {
       D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA *c =
          (D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA *)pArgs->pData;
-      c->PixelShaderMinPrecision = 0;
-      c->AllOtherStagesMinPrecision = 0;
+      c->PixelShaderMinPrecision = D3D11_DDI_SHADER_MIN_PRECISION_16_BIT;
+      c->AllOtherStagesMinPrecision = D3D11_DDI_SHADER_MIN_PRECISION_16_BIT;
       break;
    }
    case D3D11DDICAPS_3DPIPELINESUPPORT: {

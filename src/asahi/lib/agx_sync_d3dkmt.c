@@ -60,6 +60,7 @@
 
 #include "util/u_memory.h"
 #include "util/u_sync_provider.h"
+#include "agx_perfstats.h"
 
 #include "drm-uapi/drm.h"
 
@@ -208,13 +209,17 @@ d3dkmt_flush_deferred_for_handles(struct agx_d3dkmt_winsys *ws,
 }
 
 /* Flush Wave C deferred batches only when at least one handle in `handles`
- * has an unsubmitted deferred signal (last_request > submitted), or — when
- * `check_waits` is true (destroy/reset) — is referenced by a deferred
- * context's wait/signal list. Avoids breaking Wave C coalescing on unrelated
- * syncobj queries, resets, and destroys. */
+ * has an unsubmitted deferred signal (for binary handles: last_request >
+ * submitted; for timeline handles with non-zero points[i]: timeline_offset +
+ * points[i] > submitted && last_request > submitted), or — when `check_waits`
+ * is true (destroy/reset) — is referenced by a deferred context's wait/signal
+ * list. Avoids breaking Wave C coalescing on unrelated syncobj queries,
+ * already-submitted timeline polls, resets, and destroys. */
 static void
 d3dkmt_flush_deferred_if_referenced(struct agx_d3dkmt_winsys *ws,
-                                    const uint32_t *handles, unsigned count,
+                                    const uint32_t *handles,
+                                    const uint64_t *points,
+                                    unsigned count,
                                     bool check_waits)
 {
    if (__atomic_load_n(&ws->deferred_ctxs, __ATOMIC_ACQUIRE) == 0 ||
@@ -228,7 +233,13 @@ d3dkmt_flush_deferred_if_referenced(struct agx_d3dkmt_winsys *ws,
          agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
       if (s == NULL)
          continue;
-      if (s->last_request > s->submitted) {
+      if (points != NULL && points[i] != 0) {
+         const uint64_t want = s->timeline_offset + points[i];
+         if (want > s->submitted && s->last_request > s->submitted) {
+            need_flush = true;
+            break;
+         }
+      } else if (s->last_request > s->submitted) {
          need_flush = true;
          break;
       }
@@ -265,7 +276,7 @@ d3dkmt_syncobj_destroy(struct util_sync_provider *p, uint32_t handle)
    struct agx_d3dkmt_winsys *ws = ws_of(p);
    agx_kmt_handle kmt = 0;
 
-   d3dkmt_flush_deferred_if_referenced(ws, &handle, 1, true);
+   d3dkmt_flush_deferred_if_referenced(ws, &handle, NULL, 1, true);
 
    simple_mtx_lock(&ws->lock);
    struct agx_d3dkmt_sync *s = agx_d3dkmt_sync_table_get(&ws->syncs, handle);
@@ -348,6 +359,7 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
    bool registered_waiter = false;
    unsigned registered_count = 0;
    int ret = -1;
+   int64_t perf_t0 = 0;
 
    if (num_handles == 0)
       return 0;
@@ -518,6 +530,8 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
     * the awaited signal afterwards flushes Wave C immediately instead of
     * buffering it while we block in the kernel. */
    if (ms != 0) {
+      if (unlikely(agx_perfstats_on))
+         perf_t0 = now_nsec();
       simple_mtx_lock(&ws->lock);
       for (unsigned i = 0; i < num_handles; ++i) {
          struct agx_d3dkmt_sync *s =
@@ -540,13 +554,13 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
    }
 
    /* Ensure any deferred multi-command batch that will signal one of these
-    * handles has been submitted to KMD even on non-blocking (ms == 0) polls
-    * such as vkGetFenceStatus(). For non-blocking binary fence polls, only
-    * flush if one of the polled handles actually has an unsubmitted deferred
-    * signal so polling an older frame's fence does not break coalescing on
-    * newer deferred work. */
-   if (ms == 0 && points == NULL)
-      d3dkmt_flush_deferred_if_referenced(ws, handles, num_handles, false);
+    * handles/points has been submitted to KMD even on non-blocking (ms == 0)
+    * polls such as vkGetFenceStatus() or D3D11 QueryGetData(DONOTFLUSH). Only
+    * flush if one of the polled handles/points actually has an unsubmitted
+    * deferred signal so polling an older frame's fence does not break
+    * coalescing on newer deferred work. */
+   if (ms == 0)
+      d3dkmt_flush_deferred_if_referenced(ws, handles, points, num_handles, false);
    else
       d3dkmt_flush_deferred_for_handles(ws, handles, num_handles);
    state = agx_d3dkmt_cpu_wait_probe(current, values, num_handles, wait_any,
@@ -758,6 +772,8 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
    ret = 0;
 
 out:
+   if (perf_t0)
+      agx_perf_record_wait(AGX_PERF_WAIT_SYNCOBJ, now_nsec() - perf_t0);
    if (registered_waiter) {
       simple_mtx_lock(&ws->lock);
       for (unsigned i = 0; i < registered_count; ++i) {
@@ -821,7 +837,7 @@ d3dkmt_syncobj_reset(struct util_sync_provider *p, const uint32_t *handles,
 {
    struct agx_d3dkmt_winsys *ws = ws_of(p);
 
-   d3dkmt_flush_deferred_if_referenced(ws, handles, handle_count, true);
+   d3dkmt_flush_deferred_if_referenced(ws, handles, NULL, handle_count, true);
 
    simple_mtx_lock(&ws->lock);
    if (ws->device_lost) {
@@ -1051,7 +1067,7 @@ d3dkmt_syncobj_query(struct util_sync_provider *p, uint32_t *handles,
     * reading already-retired queue progress never breaks Wave C coalescing. */
    if (!(flags & (DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED |
                   AGX_D3DKMT_SYNCOBJ_QUERY_NO_FLUSH)))
-      d3dkmt_flush_deferred_if_referenced(ws, handles, handle_count, false);
+      d3dkmt_flush_deferred_if_referenced(ws, handles, NULL, handle_count, false);
 
    simple_mtx_lock(&ws->lock);
    if (ws->device_lost) {

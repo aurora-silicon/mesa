@@ -4237,6 +4237,27 @@ fill_video_wddm2_0(D3DWDDM2_0DDI_VIDEODEVICEFUNCS *f)
 }
 #endif
 
+#if D3D11DDI_MINOR_HEADER_VERSION >= 10
+static void APIENTRY
+video_VpSetOutputHDRMetaData(D3D10DDI_HDEVICE hDevice,
+                             D3D11_1DDI_HVIDEOPROCESSOR hVideoProcessor,
+                             D3DDDI_HDR_METADATA_TYPE Type, UINT Size,
+                             const void *pMetaData)
+{
+   (void)hDevice; (void)hVideoProcessor; (void)Type; (void)Size; (void)pMetaData;
+}
+
+static void APIENTRY
+video_VpSetStreamHDRMetaData(D3D10DDI_HDEVICE hDevice,
+                             D3D11_1DDI_HVIDEOPROCESSOR hVideoProcessor,
+                             UINT StreamIndex, D3DDDI_HDR_METADATA_TYPE Type,
+                             UINT Size, const void *pMetaData)
+{
+   (void)hDevice; (void)hVideoProcessor; (void)StreamIndex;
+   (void)Type; (void)Size; (void)pMetaData;
+}
+#endif
+
 HRESULT APIENTRY
 aurora_RetrieveSubObject(D3D10DDI_HDEVICE hDevice, UINT32 SubDeviceID,
                          SIZE_T ParamSize, void *pParams,
@@ -4285,6 +4306,10 @@ aurora_RetrieveSubObject(D3D10DDI_HDEVICE hDevice, UINT32 SubDeviceID,
          return E_INVALIDARG;
       memset(in->pWDDM2_1VideoDeviceFuncs, 0, sizeof(*in->pWDDM2_1VideoDeviceFuncs));
       fill_video_wddm2_0((D3DWDDM2_0DDI_VIDEODEVICEFUNCS *)in->pWDDM2_1VideoDeviceFuncs);
+      in->pWDDM2_1VideoDeviceFuncs->pfnVideoProcessorSetOutputHDRMetaData =
+         video_VpSetOutputHDRMetaData;
+      in->pWDDM2_1VideoDeviceFuncs->pfnVideoProcessorSetStreamHDRMetaData =
+         video_VpSetStreamHDRMetaData;
       memset(pOutputParamsBuffer, 0, sizeof(D3DWDDM2_1DDI_VIDEO_OUTPUT));
       return S_OK;
    }

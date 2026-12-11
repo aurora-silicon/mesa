@@ -242,9 +242,13 @@ hk_fs_structure_key_bits(void)
 uint64_t
 hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
 {
+   const struct hk_instance *instance =
+      (const struct hk_instance *)pdev->vk.instance;
    /* This could be optimized but it doesn't matter. */
    return pdev->dev.debug |
-          hk_fs_structure_key_bits();
+          hk_fs_structure_key_bits() |
+          ((uint64_t)instance->drirc.misc.d3d_nearest_mip << 31) |
+          ((uint64_t)hk_image_view_min_lod_supported(instance, pdev->dev.chip) << 32);
 }
 
 uint32_t

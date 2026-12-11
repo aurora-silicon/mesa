@@ -1621,6 +1621,13 @@ lower_gen4_biased_lod_query(nir_builder *b, nir_tex_instr *tex,
    nir_def *last = nir_i2f32(b, nir_iadd_imm(b, levels, -1));
    level = nir_fclamp(b, level, nir_imm_float(b, 0.0), last);
 
+   /* The nearest-mip rounding bias picks the level but is not API bias. */
+   if (ctx->d3d_nearest_mip) {
+      lambda = nir_bcsel(b, nir_ieq_imm(b, mip_filter, AGX_MIP_FILTER_NEAREST),
+                         nir_fadd_imm(b, lambda, -HK_D3D_NEAREST_MIP_BIAS),
+                         lambda);
+   }
+
    nir_def *result = nir_bcsel(b, nir_ieq_imm(b, levels, 0),
                                nir_imm_zero(b, 2, 32),
                                nir_vec2(b, level, lambda));

@@ -13,7 +13,7 @@
 #include "util/u_dynarray.h"
 
 static bool
-tex_needs_min_lod(const nir_tex_instr *tex)
+tex_needs_min_lod(const nir_shader *nir, const nir_tex_instr *tex)
 {
    if (nir_tex_instr_is_query(tex))
       return false;
@@ -22,7 +22,11 @@ tex_needs_min_lod(const nir_tex_instr *tex)
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
       return false;
 
-   if (tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP)
+   /* Internal meta/blit/resolve shaders tag fetches with NO_CLAMP to bypass
+    * view minLod clamping. User shaders also get NO_CLAMP from
+    * hk_lower_native_robust_txf once coord/lod bounds are checked, and those
+    * still require view minLod clamping on integer fetches. */
+   if (nir->info.internal && (tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP))
       return false;
 
    return true;
@@ -35,7 +39,7 @@ hk_nir_needs_image_view_min_lod(const nir_shader *nir)
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_tex &&
-                tex_needs_min_lod(nir_instr_as_tex(instr)))
+                tex_needs_min_lod(nir, nir_instr_as_tex(instr)))
                return true;
          }
       }
@@ -114,7 +118,7 @@ lower_min_lod_with(nir_builder *b, nir_tex_instr *tex,
                    unsigned descriptor_generation,
                    struct util_dynarray *cache)
 {
-   if (!tex_needs_min_lod(tex))
+   if (!tex_needs_min_lod(b->shader, tex))
       return false;
 
    bool int_coords = tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms ||

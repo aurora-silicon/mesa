@@ -537,12 +537,12 @@ check_oob_g17p_tex_index_const(void)
 {
    struct agx_stage_uniforms *s = NULL;
 
-   /* Constant OOB slot must clamp to PIPE_MAX_SAMPLERS - 1 instead of
-    * asserting / reading past agx_stage_uniforms::texture_handle[]. */
+   /* Constant OOB slot must clamp to PIPE_MAX_SHADER_SAMPLER_VIEWS - 1 instead
+    * of asserting / reading past agx_stage_uniforms::texture_handle[]. */
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "oob const g17p tex index");
-   nir_def *handle =
-      nir_load_texture_handle_agx(&b, nir_imm_int(&b, PIPE_MAX_SAMPLERS + 2));
+   nir_def *handle = nir_load_texture_handle_agx(
+      &b, nir_imm_int(&b, PIPE_MAX_SHADER_SAMPLER_VIEWS + 2));
    nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
    tex->op = nir_texop_tex;
    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
@@ -560,7 +560,7 @@ check_oob_g17p_tex_index_const(void)
    nir_validate_shader(b.shader, "oob const g17p tex index");
 
    const unsigned expected_binding =
-      (uintptr_t)&s->texture_handle[PIPE_MAX_SAMPLERS - 1];
+      (uintptr_t)&s->texture_handle[PIPE_MAX_SHADER_SAMPLER_VIEWS - 1];
    unsigned found = 0;
    nir_foreach_function_impl(impl, b.shader) {
       nir_foreach_block(block, impl) {
@@ -584,8 +584,8 @@ check_oob_g17p_tex_index_const(void)
 static void
 check_oob_g17p_tex_index_dyn(void)
 {
-   /* Dynamic index must be clamped to PIPE_MAX_SAMPLERS - 1 before indexing
-    * agx_stage_uniforms::texture_handle[]. */
+   /* Dynamic index must be clamped to PIPE_MAX_SHADER_SAMPLER_VIEWS - 1 before
+    * indexing agx_stage_uniforms::texture_handle[]. */
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "oob dyn g17p tex index");
    nir_def *dyn = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
@@ -615,7 +615,8 @@ check_oob_g17p_tex_index_dyn(void)
             nir_alu_instr *alu = nir_instr_as_alu(instr);
             if (alu->op == nir_op_umin &&
                 nir_src_is_const(alu->src[1].src) &&
-                nir_src_as_uint(alu->src[1].src) == PIPE_MAX_SAMPLERS - 1) {
+                nir_src_as_uint(alu->src[1].src) ==
+                   PIPE_MAX_SHADER_SAMPLER_VIEWS - 1) {
                saw_umin_clamp = true;
             }
          }

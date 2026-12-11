@@ -5082,14 +5082,16 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
     * be clobbered by the cube-coordinate calculation. Apple's cube and
     * cube-array comparison shaders likewise publish the reference before the
     * final CEM axes. */
-   if (shadow && cube && enc == AGX_ISA_ENCODING_AGX3B &&
-       (!agx3_tex_stage_copy_hints(
-           enc, 4, I->src[5].value, stage_slot, 0,
-           enc == AGX_ISA_ENCODING_AGX3C ? !I->src[5].discard
-                                         : I->src[5].cache,
-           I->src[5].discard, bytes, &len) ||
-        !agx3_append(emission, bytes, len)))
-      return agx3_tex_decline(I, __LINE__);
+   if (shadow && cube && enc == AGX_ISA_ENCODING_AGX3B) {
+      if (!agx3_tex_stage_copy_hints(
+              enc, 4, I->src[5].value, stage_slot, wait_mask,
+              enc == AGX_ISA_ENCODING_AGX3C ? !I->src[5].discard
+                                            : I->src[5].cache,
+              I->src[5].discard, bytes, &len) ||
+          !agx3_append(emission, bytes, len))
+         return agx3_tex_decline(I, __LINE__);
+      wait_mask = 0;
+   }
 
    if (cube) {
       /* Native cube sampling consumes CEM's normalized coordinates and face,

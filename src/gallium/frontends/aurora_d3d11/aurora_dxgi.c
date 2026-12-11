@@ -17,11 +17,14 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
                UINT src_sub, struct aurora_resource *dst, UINT dst_sub,
                DXGI_DDI_PRESENT_FLAGS flags, void *dxgi_ctx, const char *tag)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_PRESENT);
    static volatile LONG log_count = 0;
    if (!dev || !src)
       return E_INVALIDARG;
    if (!aurora_gate_present_real())
       return DXGI_ERROR_UNSUPPORTED;
+   if (unlikely(agx_perfstats_on))
+      p_atomic_inc(&aurora_perf_presents);
 
    /* Legacy unshared Blt-model swapchains (DXGI_SWAP_EFFECT_DISCARD) with no
     * explicit DWM destination surface (dst == NULL, !SHARED, !PRIMARY) route
@@ -169,6 +172,7 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
 static HRESULT APIENTRY
 aurora_DxgiPresent(DXGI_DDI_ARG_PRESENT *args)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_PRESENT);
    if (!args)
       return E_INVALIDARG;
    return submit_present((struct aurora_device *)(uintptr_t)args->hDevice,
@@ -182,6 +186,7 @@ aurora_DxgiPresent(DXGI_DDI_ARG_PRESENT *args)
 static HRESULT APIENTRY
 aurora_DxgiPresent1(DXGI_DDI_ARG_PRESENT1 *args)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_PRESENT);
    if (!args || !args->phSurfacesToPresent || args->SurfacesToPresent == 0u)
       return E_INVALIDARG;
    return submit_present(
@@ -433,6 +438,7 @@ dxgi_blt_common(DXGI_DDI_HDEVICE hDevice, DXGI_DDI_HRESOURCE hDst,
 static HRESULT APIENTRY
 aurora_DxgiBlt(DXGI_DDI_ARG_BLT *args)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_PRESENT);
    if (!args)
       return E_INVALIDARG;
    struct aurora_resource *src =
@@ -449,6 +455,7 @@ aurora_DxgiBlt(DXGI_DDI_ARG_BLT *args)
 static HRESULT APIENTRY
 aurora_DxgiBlt1(DXGI_DDI_ARG_BLT1 *args)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_PRESENT);
    if (!args)
       return E_INVALIDARG;
    return dxgi_blt_common(args->hDevice, args->hDstResource, args->DstSubresource,
@@ -461,6 +468,7 @@ aurora_DxgiBlt1(DXGI_DDI_ARG_BLT1 *args)
 static HRESULT APIENTRY
 aurora_DxgiResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_PRESENT);
    if (!args)
       return E_INVALIDARG;
    struct aurora_device *dev = (struct aurora_device *)(uintptr_t)args->hDevice;
@@ -650,6 +658,7 @@ submit_mpo(struct aurora_device *dev, struct aurora_resource *res,
 static HRESULT APIENTRY
 aurora_DxgiPresentMpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *args)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_PRESENT);
    if (!args || args->VidPnSourceId != 0u)
       return E_INVALIDARG;
    struct aurora_device *dev = (struct aurora_device *)(uintptr_t)args->hDevice;
@@ -677,6 +686,7 @@ aurora_DxgiPresentMpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *args)
 static HRESULT APIENTRY
 aurora_DxgiPresentMpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *args)
 {
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_PRESENT);
    if (!args || args->VidPnSourceId != 0u)
       return E_INVALIDARG;
    struct aurora_device *dev = (struct aurora_device *)(uintptr_t)args->hDevice;
@@ -700,6 +710,22 @@ aurora_DxgiPresentMpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *args)
        !mpo_rect_matches(&pl->PlaneAttributes.ClipRect, res))
       return E_INVALIDARG;
    return submit_mpo(dev, res, pl->SubResourceIndex, true, args->pDXGIContext);
+}
+
+static HRESULT APIENTRY
+aurora_DxgiGetMultiplaneOverlayFilterRange(void *p)
+{
+   (void)p;
+   return S_OK;
+}
+
+static HRESULT APIENTRY
+aurora_DxgiCheckMultiplaneOverlaySupport(DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYSUPPORT *args)
+{
+   if (!args)
+      return E_INVALIDARG;
+   args->Supported = (args->NumPlaneInfo == 1u) ? TRUE : FALSE;
+   return S_OK;
 }
 
 /* =========================================================================
@@ -783,7 +809,6 @@ aurora_install_dxgi_funcs(struct aurora_device *dev,
       p->pfnCheckPresentDurationSupport = aurora_DxgiCheckPresentDurationSupport;
    } else if (IS_DXGI1_2_BASE_FUNCTIONS(args->Interface, args->Version)) {
       DXGI1_2_DDI_BASE_FUNCTIONS *p = args->DXGIBaseDDI.pDXGIDDIBaseFunctions3;
-      memset(p, 0, sizeof(*p));
       p->pfnPresent                  = aurora_DxgiPresent;
       p->pfnGetGammaCaps             = aurora_DxgiGetGammaCaps;
       p->pfnSetDisplayMode           = aurora_DxgiSetDisplayMode;
@@ -795,6 +820,12 @@ aurora_install_dxgi_funcs(struct aurora_device *dev,
       p->pfnBlt1                     = aurora_DxgiBlt1;
       p->pfnOfferResources           = aurora_DxgiOfferResources;
       p->pfnReclaimResources         = aurora_DxgiReclaimResources;
+      if (IS_DXGI_MULTIPLANE_OVERLAY_FUNCTIONS(args->Interface, args->Version)) {
+         p->pfnGetMultiplaneOverlayCaps        = aurora_DxgiGetMultiplaneOverlayCaps;
+         p->pfnGetMultiplaneOverlayFilterRange = aurora_DxgiGetMultiplaneOverlayFilterRange;
+         p->pfnCheckMultiplaneOverlaySupport   = aurora_DxgiCheckMultiplaneOverlaySupport;
+         p->pfnPresentMultiplaneOverlay        = aurora_DxgiPresentMpo;
+      }
    } else if (IS_DXGI1_1_BASE_FUNCTIONS(args->Interface, args->Version)) {
       DXGI1_1_DDI_BASE_FUNCTIONS *p = args->DXGIBaseDDI.pDXGIDDIBaseFunctions2;
       memset(p, 0, sizeof(*p));

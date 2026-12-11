@@ -10,6 +10,7 @@
 #include "agx_bo.h"
 
 #include "util/u_dynarray.h"
+#include "util/u_math.h"
 
 /* Represents a pool of memory that can only grow, used to allocate objects
  * with the same lifetime as the pool itself. In OpenGL, a pool is owned by the
@@ -75,6 +76,25 @@ static inline struct agx_ptr
 agx_pool_alloc_aligned(struct agx_pool *pool, size_t sz, unsigned alignment)
 {
    return agx_pool_alloc_aligned_with_bo(pool, sz, alignment, NULL);
+}
+
+static inline void
+agx_pool_rewind(struct agx_pool *pool, const struct agx_bo *bo,
+                uint64_t gpu_va, size_t reserved, size_t used,
+                unsigned alignment)
+{
+   if (!pool || !bo || !bo->va || pool->transient_bo != bo ||
+       gpu_va < bo->va->addr || !util_is_power_of_two_nonzero(alignment))
+      return;
+
+   const size_t offset = (size_t)(gpu_va - bo->va->addr);
+   const size_t aligned_used =
+      used ? ALIGN_POT(used, (size_t)alignment) : (size_t)alignment;
+   if (aligned_used < reserved &&
+       offset <= pool->transient_offset &&
+       pool->transient_offset - offset == reserved) {
+      pool->transient_offset = offset + aligned_used;
+   }
 }
 
 uint64_t agx_pool_upload(struct agx_pool *pool, const void *data, size_t sz);
