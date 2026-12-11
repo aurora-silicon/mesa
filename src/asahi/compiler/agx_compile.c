@@ -15398,6 +15398,19 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    if (has_loops)
       agx_factor_loop_mac(nir);
 
+   if (m5 && !g18_scans) {
+      bool affine_sel = false;
+      NIR_PASS(affine_sel, nir, agx_nir_opt_uniform_affine_bcsel);
+      if (affine_sel) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
    /* Lower fmin/fmax before optimizing preambles so we can see across uniform
     * expressions. Do it after nir_opt_reassociate because nir_opt_reassociate
     * should work on unlowered fmin/fmax.
@@ -15527,9 +15540,16 @@ pre_preamble:
     * first nir_lower_int64 pass.
     */
    const bool late_single_block = agx_nir_is_single_block(nir);
-   if (!late_single_block)
+   if (!late_single_block) {
       NIR_PASS(pre_fuse_dirty, nir, nir_opt_peephole_select,
                &peephole_select_options);
+      bool undef_folded = false;
+      NIR_PASS(undef_folded, nir, nir_opt_undef);
+      if (undef_folded) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
    if (byte_indices)
       NIR_PASS(pre_fuse_dirty, nir, agx_nir_scalarize_int64);
    NIR_PASS(pre_fuse_dirty, nir, nir_lower_int64);
@@ -24868,13 +24888,16 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       if (is_agx3) {
          NIR_PASS(post_opt_progress, nir,
                   agx_nir_reassociate_loop_invariant_eq);
-         /* Gate loop sinking to AGX3B compute, fragment and vertex shaders: on
-          * AGX3C already-spilling matmul loops it can increase spill/fill
-          * traffic without improving occupancy. */
-         if (is_agx3b &&
-             (mesa_shader_stage_is_compute(nir->info.stage) ||
-              nir->info.stage == MESA_SHADER_FRAGMENT ||
-              nir->info.stage == MESA_SHADER_VERTEX)) {
+         /* Gate loop sinking to AGX3B compute, fragment and vertex shaders and
+          * AGX3C fragment shaders: on AGX3C already-spilling compute matmul
+          * loops it can increase spill/fill traffic without improving occupancy. */
+         if ((is_agx3b &&
+              (mesa_shader_stage_is_compute(nir->info.stage) ||
+               nir->info.stage == MESA_SHADER_FRAGMENT ||
+               nir->info.stage == MESA_SHADER_VERTEX)) ||
+             (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+              !key->dev.emit_agx3d &&
+              nir->info.stage == MESA_SHADER_FRAGMENT)) {
             bool sunk = false;
             NIR_PASS(sunk, nir, agx_nir_opt_sink_past_loops_for_encoding,
                      key->dev.encoding);
