@@ -1356,6 +1356,34 @@ TEST(Tilebuffer, G18GNativeMixedEpilogMask)
    EXPECT_EQ(agx_g18g_native_mixed_mask(&srgb_tib), 0u);
    EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&srgb_tib), 0x7u);
 
+   /* Raw32 (RGBA32 / RG32) MRT layouts are owned by raw32 MRT, share the
+    * native1130 tile layout, and are admitted by native mixed epilog. */
+   enum pipe_format rgba32f[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   struct agx_tilebuffer_layout rgba32f_tib =
+      agx_build_tilebuffer_layout_resident(rgba32f, 4, 1, false, 128, 131072,
+                                           1024, 0);
+   EXPECT_EQ(agx_g18g_raw32_mrt_mask(&rgba32f_tib), 0xfu);
+   EXPECT_EQ(agx_g18g_native_mixed_mask(&rgba32f_tib), 0u);
+   EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&rgba32f_tib), 0xfu);
+   EXPECT_EQ(agx_g18g_native_mixed_layered_epilog_mask(&rgba32f_tib), 0xfu);
+
+   enum pipe_format rg32f[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R32G32_FLOAT,
+      PIPE_FORMAT_R32G32_FLOAT,
+   };
+   struct agx_tilebuffer_layout rg32f_tib =
+      agx_build_tilebuffer_layout_resident(rg32f, 2, 1, false, 128, 131072,
+                                           1024, 0);
+   EXPECT_EQ(agx_g18g_raw32_mrt_mask(&rg32f_tib), 0x3u);
+   EXPECT_EQ(agx_g18g_native_mixed_mask(&rg32f_tib), 0u);
+   EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&rg32f_tib), 0x3u);
+   EXPECT_EQ(agx_g18g_native_mixed_layered_epilog_mask(&rg32f_tib), 0x3u);
+
    /* Non-renderable formats stay excluded. */
    enum pipe_format unsupported[AGX_MAX_RENDER_TARGETS] = {
       PIPE_FORMAT_R8G8B8A8_UNORM,
