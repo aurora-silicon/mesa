@@ -24772,8 +24772,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    const bool agx2_compute_post =
       key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
       mesa_shader_stage_is_compute(nir->info.stage) && !nir->info.ray_queries;
-   if (((is_agx3 && !key->dev.emit_agx3d) || agx2_compute_post) &&
-       post_has_loops)
+   if ((is_agx3 || agx2_compute_post) && post_has_loops)
       NIR_PASS(post_opt_progress, nir, agx_nir_hoist_loop_invariant_guard_bits);
 
    if (is_agx3 || agx2_compute_post) {
@@ -24791,14 +24790,14 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    if (canonical_minmax_progress)
       NIR_PASS(_, nir, nir_opt_dce);
 
-   if (is_agx3 && !key->dev.emit_agx3d) {
+   if (is_agx3) {
       bool fmulz_abs_min_progress = false;
       NIR_PASS(fmulz_abs_min_progress, nir, agx_nir_opt_fmulz_abs_min);
       if (fmulz_abs_min_progress)
          NIR_PASS(_, nir, nir_opt_dce);
    }
 
-   if (is_agx3 && !key->dev.emit_agx3d) {
+   if (is_agx3) {
       bool fminmax_neg_progress = false;
       NIR_PASS(fminmax_neg_progress, nir, agx_nir_opt_fminmax_neg);
       if (fminmax_neg_progress)
