@@ -1322,8 +1322,7 @@ ilp_latency(const agx_context *ctx, const agx_instr *I, unsigned alu,
            !ctx->is_preamble &&
            ((vertex_sfu_ilp && ctx->stage == MESA_SHADER_VERTEX) ||
             ctx->stage == MESA_SHADER_COMPUTE)) ||
-          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-           !ctx->key->dev.emit_agx3d) ||
+          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
           sfu_ilp)
          return 3 * alu;
       return alu;
@@ -1340,8 +1339,7 @@ ilp_latency(const agx_context *ctx, const agx_instr *I, unsigned alu,
            !ctx->is_preamble &&
            ((vertex_sfu_ilp && ctx->stage == MESA_SHADER_VERTEX) ||
             ctx->stage == MESA_SHADER_COMPUTE)) ||
-          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-           !ctx->key->dev.emit_agx3d) ||
+          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
           sfu_ilp)
          return 2 * alu;
       return alu;
@@ -3405,8 +3403,14 @@ agx_ilp_schedule(agx_context *ctx)
    /* Keep the legacy fragment policy for shaders outside Dynamic Caching ILP. */
    const bool m5_fragment = m5 && !ctx->is_preamble &&
       ctx->stage == MESA_SHADER_FRAGMENT;
-   const bool m5_fragment_ilp = m5_fragment && !ctx->key->dev.emit_agx3d;
-   const bool m5_vertex_ilp = m5 && !ctx->key->dev.emit_agx3d &&
+   const bool m5_fragment_ilp = m5_fragment;
+   /* G18G regresses when hoisting texture samples inside fragment loops
+    * (extra register pressure and staging copies), so keep fragment loop
+    * sample hoisting disabled on emit_agx3d while enabling straight-line
+    * fragment and device-load ILP. */
+   const bool m5_fragment_loop_ilp =
+      m5_fragment_ilp && !ctx->key->dev.emit_agx3d;
+   const bool m5_vertex_ilp = m5 &&
       !ctx->is_preamble && ctx->stage == MESA_SHADER_VERTEX;
    const bool agx3b_vertex_ilp =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
@@ -3824,7 +3828,7 @@ agx_ilp_schedule(agx_context *ctx)
          continue;
       }
 
-      /* On AGX3C (non-G18G) graphics shaders and AGX3B vertex loops:
+      /* On AGX3C graphics shaders and AGX3B vertex loops:
        * - Vertex loop bodies (e.g. morph-target / multi-bone skinning loops)
        *   batch in-flight device loads and interleave independent ALU/SFU
        *   chains, keeping straight-line vertex blocks tight. On AGX3B, stay
@@ -4077,7 +4081,7 @@ agx_ilp_schedule(agx_context *ctx)
             }
          }
       } else if ((!in_loop[block->index] ||
-                  ((m5_fragment_ilp || agx3b_fragment_ilp) &&
+                  ((m5_fragment_loop_ilp || agx3b_fragment_ilp) &&
                    samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES &&
                    !ctx->any_interlock && !ordered_memory &&
                    !ilp_block_has_discard_or_zs(block) &&
@@ -4086,7 +4090,7 @@ agx_ilp_schedule(agx_context *ctx)
                  !ctx->is_preamble &&
                  ctx->stage == MESA_SHADER_FRAGMENT &&
                  (samples >= AGX_ILP_FS_MIN_SAMPLES ||
-                  ((m5_fragment_ilp || agx3b_fragment_ilp) &&
+                  ((m5_fragment_loop_ilp || agx3b_fragment_ilp) &&
                    in_loop[block->index] &&
                    samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES) ||
                   (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
@@ -4157,7 +4161,7 @@ agx_ilp_schedule(agx_context *ctx)
             agx3b_cap > peak ? MIN2(slack, agx3b_cap - peak) : 0;
          bool scheduled = false;
          const bool m5_fragment_loop_samples =
-            in_loop[block->index] && m5_fragment_ilp;
+            in_loop[block->index] && m5_fragment_loop_ilp;
          if (m5_fragment_ilp && !ilp_block_has_discard_or_zs(block)) {
             const signed ra_peak =
                ra_size16 ? ilp_block_ra_demand(ctx, block, ra_size16, memctx) : 0;
@@ -5047,7 +5051,8 @@ agx_remat_high_pressure_chains(agx_context *ctx)
    bool progress = false;
    const bool agx3_compute_trial_elig =
       ilp_m5_compute(ctx) ||
-      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+      ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
        ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble);
    const bool compute_trial = ctx->compute_split_remat && agx3_compute_trial_elig;
 
@@ -5487,23 +5492,21 @@ agx_remat_high_pressure_chains(agx_context *ctx)
       ctx->compute_split_remat && agx3_compute_trial_elig;
    const bool occupancy_trial =
       ctx->occupancy_remat_cap && !ctx->is_preamble &&
-      agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->key->dev.emit_agx3d &&
+      agx_isa_is_agx3(ctx->key->dev.encoding) &&
       (ctx->stage == MESA_SHADER_FRAGMENT ||
        (ctx->stage == MESA_SHADER_COMPUTE &&
         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B));
    const bool trial_extended_remat = compute_split_trial || occupancy_trial;
    const bool m5_compute_remat =
       ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-      !ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE &&
-      !ctx->is_preamble;
+      ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble;
    /* Allow single-pass cross-block pure-ALU splitting on AGX3B/AGX3C to
     * rematerialize dead immutable operands and split 3-SSA-src ALUs across
     * spilling bottlenecks or all-or-nothing occupancy cliffs, without opening
     * trial-only partial commits or occupancy_remat_cap targeting. */
    const bool extended_remat =
       trial_extended_remat ||
-      (agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->key->dev.emit_agx3d &&
-       !ctx->is_preamble);
+      (agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->is_preamble);
    const unsigned nr_blocks = ctx->num_blocks;
    if (nr_blocks > 1) {
       if (progress)
