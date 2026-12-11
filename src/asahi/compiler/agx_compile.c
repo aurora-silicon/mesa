@@ -23846,12 +23846,16 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 {
    const bool m5_main = key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       !key->dev.emit_agx3d && !impl->function->is_preamble && !key->is_helper;
+   const bool g18g_main = key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      key->dev.emit_agx3d && !impl->function->is_preamble && !key->is_helper;
    const bool agx3b_main = key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
       !impl->function->is_preamble && !key->is_helper;
    const bool m5_compute =
-      (m5_main || agx3b_main) && nir->info.stage == MESA_SHADER_COMPUTE;
+      (m5_main || g18g_main || agx3b_main) &&
+      nir->info.stage == MESA_SHADER_COMPUTE;
    const bool m5_fragment =
-      (m5_main || agx3b_main) && nir->info.stage == MESA_SHADER_FRAGMENT;
+      (m5_main || g18g_main || agx3b_main) &&
+      nir->info.stage == MESA_SHADER_FRAGMENT;
    const bool m5_vertex =
       agx3b_main && nir->info.stage == MESA_SHADER_VERTEX;
    const bool m5_hoist =
@@ -24059,7 +24063,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          {0, true, compute_spill_remat, false, false},
          {0, true, compute_spill_remat && hoist_loads && agx3b_main, false, true},
          {0, true,
-          compute_spill_remat &&
+          compute_spill_remat && !g18g_main &&
              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
           true, false},
          {0, false,

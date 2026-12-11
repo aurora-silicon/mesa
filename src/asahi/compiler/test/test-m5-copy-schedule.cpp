@@ -3698,3 +3698,73 @@ TEST(M5CopySchedule, Agx3bComputeSplitRematAndTrialCoalesce)
       ralloc_free(mem);
    }
 }
+
+TEST(M5CopySchedule, G18GTrialCoalescesSplitAndRematsCrossBlockAlu)
+{
+   for (bool split_remat : {false, true}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->compute_split_remat = split_remat;
+      b->shader->occupancy_remat_cap = 16;
+      struct agx_shader_info info = {};
+      b->shader->out = &info;
+
+      agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      vec.kill = true;
+      agx_instr *split = agx_split(b, 2, vec);
+      EXPECT_EQ(agx_trial_coalesces_split(b->shader, split), split_remat);
+      ralloc_free(mem);
+   }
+
+   for (bool split_remat : {false, true}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->compute_split_remat = split_remat;
+      b->shader->occupancy_remat_cap = 16;
+      struct agx_shader_info info = {};
+      b->shader->out = &info;
+
+      agx_block *b0 = agx_start_block(b->shader);
+      agx_block *b1 = agx_test_block(b->shader);
+      agx_block *b2 = agx_test_block(b->shader);
+      agx_block_add_successor(b0, b1);
+      agx_block_add_successor(b1, b2);
+
+      agx_builder bld = agx_init_builder(b->shader, agx_after_block(b0));
+      agx_index base = agx_preload(&bld, agx_register(0, AGX_SIZE_64));
+      agx_index x = agx_preload(&bld, agx_register(4, AGX_SIZE_32));
+      agx_index derived = agx_iadd(&bld, x, agx_immediate(7), 0);
+      agx_index keep[14];
+      for (unsigned i = 0; i < 14; ++i)
+         keep[i] = agx_device_load(&bld, base, agx_immediate(i * 4),
+                                   AGX_FORMAT_I32, 1, 0, false);
+
+      bld = agx_init_builder(b->shader, agx_after_block(b1));
+      agx_index acc = keep[0];
+      for (unsigned i = 1; i < 14; ++i)
+         acc = agx_iadd(&bld, acc, keep[i], 0);
+
+      bld = agx_init_builder(b->shader, agx_after_block(b2));
+      agx_index out = agx_iadd(&bld, acc, derived, 0);
+      out = agx_iadd(&bld, out, x, 0);
+      agx_device_store(&bld, out, base, agx_immediate(64), AGX_FORMAT_I32, 1, 0,
+                       false);
+      agx_stop(&bld);
+
+      agx_compute_liveness(b->shader);
+      EXPECT_EQ(agx_remat_high_pressure_chains(b->shader), split_remat);
+      ralloc_free(mem);
+   }
+}
