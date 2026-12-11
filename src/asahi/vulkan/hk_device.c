@@ -1193,11 +1193,15 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->cdm_barrier_default_mask =
       agx2_cdm_barrier_default_word(pdev->dev.chip);
 
-   /* Native graphics compiles the emulation in only once a custom border
-    * sampler exists, and most samples then pay one branch, so D3D content keeps
-    * its correct borders there. */
+   /* Native graphics and M5 compile the emulation in only once a custom
+    * border sampler exists (hk_shader.c, allow_lazy_border), and most samples
+    * then pay one branch, so D3D content keeps its correct borders there.
+    * DXVK and vkd3d-proton enable VK_EXT_custom_border_color, which also sends
+    * VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK down the custom path (workaround_rgba4
+    * in hk_sampler.c); without the emulation that border samples as the
+    * clamp-to-1 plane's opaque white. */
    if (instance->drirc.misc.disable_border_emulation &&
-       !agx_chip_native_agx3(pdev->dev.chip)) {
+       !agx_chip_native_or_m5(pdev->dev.chip)) {
       dev->perftest |= HK_PERF_NOBORDER;
    }
 
@@ -1291,6 +1295,22 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       }
       memset(agx_bo_map(dev->sparse_fill), 0, AIL_PAGESIZE);
       if (agx_bo_sync_for_device(dev->sparse_fill, 0, AIL_PAGESIZE)) {
+         result = vk_error(dev, VK_ERROR_DEVICE_LOST);
+         goto fail_dev;
+      }
+   }
+
+   if (dev->vk.enabled_features.shaderSharedInt64Atomics) {
+      dev->shared_atomic64_locks =
+         agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0,
+                       "Shared atomic64 overflow locks");
+      if (!dev->shared_atomic64_locks ||
+          !agx_bo_map(dev->shared_atomic64_locks)) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         goto fail_dev;
+      }
+      memset(agx_bo_map(dev->shared_atomic64_locks), 0, AIL_PAGESIZE);
+      if (agx_bo_sync_for_device(dev->shared_atomic64_locks, 0, AIL_PAGESIZE)) {
          result = vk_error(dev, VK_ERROR_DEVICE_LOST);
          goto fail_dev;
       }
@@ -1490,6 +1510,7 @@ fail_dev:
    hk_finish_vm_status_mirror(dev);
    agx_bo_unreference(&dev->dev, dev->physical_sparse_map);
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
+   agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    agx_close_device(&dev->dev);
    /* agx_close_device owns the DRM fd after agx_open_device succeeds. */
@@ -1595,6 +1616,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    hk_finish_vm_status_mirror(dev);
    agx_bo_unreference(&dev->dev, dev->physical_sparse_map);
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
+   agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    simple_mtx_destroy(&dev->code_heap.lock);
    hk_host_imports_fini(&dev->host_alias.imports);

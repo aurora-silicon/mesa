@@ -18,6 +18,7 @@ libasahi_agx_files = files(
   'agx_nir_scalarize_int64.c',
   'agx_nir_lower_divmod64.c',
   'agx_nir_lower_atomics.c',
+  'agx_nir_lower_shared_atomic64.c',
   'agx_nir_opt_factor_const_mul.c',
   'agx_nir_opt_nonneg_idiv.c',
   'agx_nir_opt_half_bitfield_extract.c',
@@ -57,6 +58,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_fminmax.c',
   'agx_nir_lower_g18_ftz.c',
   'agx_nir_lower_fp16_rtz.c',
+  'agx_nir_lower_fp16_ftz.c',
   'agx_nir_lower_fp32_rtz.c',
   'agx_nir_lower_word_bounds.c',
   'agx_nir_share_bounds.c',
@@ -689,6 +691,19 @@ if with_tests
   )
 
   test(
+    'agx3b_cmat16',
+    executable(
+      'agx3b_cmat16_test',
+      files('test/test-agx3b-cmat16.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'agx3_wide_imad',
     executable(
       'agx3_wide_imad_test',
@@ -861,6 +876,7 @@ if with_tests
          'test/test-rte-fma.cpp',
          'test/test-image-atomic-metadata.cpp',
          'test/test-ballot-count.cpp',
+         'test/test-shuffle-uniform-index.cpp',
          'test/test-agx3-ballot-modifiers.cpp',
          'test/test-border-index.cpp',
          'test/test-aligned-bounds.cpp',
@@ -869,6 +885,7 @@ if with_tests
          'test/test-float8.cpp',
          'test/test-agx2-texel-buffer.cpp',
          'test/test-agx3-shared-fence.cpp',
+         'test/test-lower-shared-atomic64.cpp',
          'test/test-byte-swap.cpp',
          'test/test-bitfield-u2f.cpp',
          'test/test-minmax-canonical.cpp',
@@ -941,6 +958,7 @@ if with_tests
          'test/test-denorm-preserve-fma.cpp',
          'test/test-g18g-icmpsel-uniform-ftz.cpp',
          'test/test-fp16-rtz.cpp',
+         'test/test-fp16-ftz.cpp',
          'test/test-fp32-rtz.cpp',
          'test/test-fminmax-signed-zero.cpp',
          'test/test-drop-operand-flushes.cpp',
