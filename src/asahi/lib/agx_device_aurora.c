@@ -645,6 +645,8 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
       slot->queue_id = v2.queue_id;
       slot->ring_bytes = v2.ring_bytes;
       slot->prod_bytes = 0;
+      slot->render_ord = 0;
+      slot->render_ord_lost = false;
       slot->ring = ring_map;
       slot->progress = prog_map;
       simple_mtx_unlock(&st->queues_lock);
@@ -769,6 +771,41 @@ agx_aurora_v2_names_helper(const uint8_t *ptr, const uint8_t *end)
    return false;
 }
 
+/* A compute command's prior_render from its render barrier (vdm_barrier) and
+ * exact prior (prior_vdm): 0 waits for no render, 1 for every earlier render
+ * of the queue, and with DRM_AURORA_FEAT_EXACT_RENDER_PREFIX (`exact`)
+ * DRM_AURORA_PRIOR_ORDINAL | n for the queue's renders 1 to n only.
+ *
+ * `base` is the queue's render ordinal before this submission and `cur` the
+ * one before this command, both as the kernel numbers the ring. A barrier N
+ * names this submission's first N renders, ordinal base + N; 0 names every
+ * render of earlier submissions and stays 1, as before. prior_vdm is the
+ * kernel queue's ordinal Borealis counts with DRM_ASAHI_FEATURE_EXACT_PRIOR_
+ * BARRIERS, and names only renders of earlier submissions (hk_sync.c
+ * resolve_one(), hk_drm_rebase_prior()): one past `base` does not match this
+ * count, and the command waits for every earlier render. So does a prefix of
+ * every earlier render, an empty one, or one past `cur`, which the kernel
+ * refuses. */
+uint64_t
+agx_aurora_v2_prior_render(bool exact, uint64_t base, uint64_t cur,
+                           uint16_t barrier, uint64_t prior)
+{
+   if (barrier == DRM_ASAHI_BARRIER_NONE && prior == 0)
+      return 0;
+   if (!exact || barrier == 0 || prior > base)
+      return 1;
+
+   uint64_t target = prior;
+   if (barrier != DRM_ASAHI_BARRIER_NONE) {
+      if (base > UINT64_MAX - barrier)
+         return 1;
+      target = MAX2(target, base + barrier);
+   }
+   if (target == 0 || target >= cur || (target & DRM_AURORA_PRIOR_ORDINAL))
+      return 1;
+   return DRM_AURORA_PRIOR_ORDINAL | target;
+}
+
 static int
 agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                      struct agx_submit_virt *virt)
@@ -830,6 +867,15 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    const uint8_t *end = ptr + submit->cmdbuf_size;
    uint32_t saved_prod = q->prod_bytes;
    int ret = 0;
+
+   /* The kernel numbers the queue's render packets in ring order
+    * (DRM_AURORA_FEAT_EXACT_RENDER_PREFIX): render_ord counts those written
+    * before saved_prod, and `ord` this submission's on top. */
+   const bool exact_prefix =
+      (st->info.feat_compat & DRM_AURORA_FEAT_EXACT_RENDER_PREFIX) &&
+      !q->render_ord_lost;
+   const uint64_t base_ord = q->render_ord;
+   uint64_t ord = base_ord;
 
    /* DRM_ASAHI_SET_COMPUTE_RESOURCES replaces the program list for the
     * following compute commands of this submit (an empty list clears it).
@@ -1130,6 +1176,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             break;
          }
          agx_aurora_v2_ring_write(q, &pkt, sizeof(pkt));
+         ord++;
          if (emit_ts)
             agx_aurora_v2_ring_write(q, &ts_sub, sizeof(ts_sub));
          if (rres_sz) {
@@ -1228,8 +1275,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             prior_vdm = cp.prior_vdm;
             prior_cdm = cp.prior_cdm;
          }
-         pkt.body.prior_render =
-            hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE || prior_vdm != 0;
+         pkt.body.prior_render = agx_aurora_v2_prior_render(
+            exact_prefix, base_ord, ord, hdr.vdm_barrier, prior_vdm);
          pkt.body.prior_compute =
             hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE || prior_cdm != 0;
 
@@ -1326,8 +1373,15 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             __atomic_load_n(&q->progress->ring_cons, __ATOMIC_ACQUIRE);
          if ((err == ENOMEM || err == ENOSPC) && cons != saved_prod)
             err = EIO;
+         /* A refusal took none of the submission's renders: the count stays
+          * at base_ord. After any other failure, the kernel may have taken
+          * some, and the queue gives up exact prefixes. */
+         if (err != ENOMEM && err != ENOSPC)
+            q->render_ord_lost = true;
          q->prod_bytes = cons;
          errno = err;
+      } else {
+         q->render_ord = ord;
       }
    } else {
       q->prod_bytes = saved_prod;

@@ -23,6 +23,13 @@ struct agx_aurora_v2_queue {
    uint32_t prod_bytes;
    uint8_t *ring; /* ring_bytes of command packets */
    const struct drm_aurora_queue_progress *progress;
+   /* The render packets of the ring before prod_bytes since the queue was
+    * made: the kernel's ordinal of the last of them
+    * (DRM_AURORA_FEAT_EXACT_RENDER_PREFIX). */
+   uint64_t render_ord;
+   /* A failed KICK left render_ord unknown: the queue's compute commands wait
+    * for every earlier render (prior_render 1) from then on. */
+   bool render_ord_lost;
    simple_mtx_t lock;
 };
 
@@ -44,6 +51,8 @@ extern const agx_device_ops_t agx_aurora_v2_ops;
 bool agx_aurora_v2_open_device(struct agx_device *dev);
 void agx_aurora_v2_close_device(struct agx_device *dev);
 bool agx_aurora_v2_vm_failed(struct agx_device *dev, int32_t *error);
+uint64_t agx_aurora_v2_prior_render(bool exact, uint64_t base, uint64_t cur,
+                                    uint16_t barrier, uint64_t prior);
 const int32_t *agx_aurora_v2_vm_status_word(struct agx_device *dev);
 int agx_aurora_v2_bo_userptr(struct agx_device *dev, void *ptr, size_t size,
                              bool read_only, uint32_t *handle);

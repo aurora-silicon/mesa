@@ -48,6 +48,15 @@ struct mock_kick_ctx {
    unsigned executed_ids[128];
    unsigned executed_count;
 
+   /* The kernel's numbering of the ring's render packets
+    * (DRM_AURORA_FEAT_EXACT_RENDER_PREFIX): the renders it took, and the
+    * prior_render of each compute packet it took, which it would refuse
+    * unless 0, 1, or DRM_AURORA_PRIOR_ORDINAL with a prefix of 1 to
+    * render_ord. */
+   uint64_t render_ord;
+   uint64_t compute_prior[128];
+   unsigned compute_count;
+
    /* DRM_IOCTL_AURORA_GET_INFO reply. */
    struct drm_aurora_device_info info;
 
@@ -69,7 +78,7 @@ mock_ring_copy(const struct mock_kick_ctx *m, uint32_t off, void *dst,
 }
 
 static bool
-mock_ring_read_pkt(const struct mock_kick_ctx *m, uint32_t *cons, uint32_t prod,
+mock_ring_read_pkt(struct mock_kick_ctx *m, uint32_t *cons, uint32_t prod,
                    unsigned *id_out)
 {
    if (*cons == prod)
@@ -84,6 +93,16 @@ mock_ring_read_pkt(const struct mock_kick_ctx *m, uint32_t *cons, uint32_t prod,
       struct drm_aurora_pkt_compute body;
       mock_ring_copy(m, *cons + sizeof(hdr), &body, sizeof(body));
       *id_out = (unsigned)((body.cdm_ctrl_stream_base - 0x10000ull) / 0x100ull);
+      const uint64_t pr = body.prior_render;
+      if (pr > 1) {
+         assert(pr & DRM_AURORA_PRIOR_ORDINAL);
+         const uint64_t n = pr & ~DRM_AURORA_PRIOR_ORDINAL;
+         assert(n >= 1 && n <= m->render_ord);
+      }
+      assert(m->compute_count < ARRAY_SIZE(m->compute_prior));
+      m->compute_prior[m->compute_count++] = pr;
+   } else if (hdr.type == DRM_AURORA_PKT_RENDER) {
+      m->render_ord++;
    }
    *cons += hdr.size_bytes;
    return true;
@@ -1310,7 +1329,275 @@ test_render_attachments(void)
    teardown_device_and_queue(&dev);
 }
 
-/* 22. User mappings default to uncached. AURORA_GPU_UNCACHED takes
+/* A compute command with its render barrier and exact prior
+ * (drm_asahi_cmd_compute_with_prior). */
+static void
+stream_compute_prior(struct cmd_stream *cs, unsigned i, uint16_t vdm_barrier,
+                     uint64_t prior_vdm)
+{
+   struct drm_asahi_cmd_compute_with_prior c;
+   memset(&c, 0, sizeof(c));
+   c.legacy.cdm_ctrl_stream_base = 0x10000ull + i * 0x100ull;
+   c.legacy.cdm_ctrl_stream_end = 0x10080ull + i * 0x100ull;
+   c.prior_vdm = prior_vdm;
+   struct drm_asahi_cmd_header hdr = {
+      .cmd_type = DRM_ASAHI_CMD_COMPUTE,
+      .size = sizeof(c),
+      .vdm_barrier = vdm_barrier,
+      .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+   };
+   assert(cs->size + sizeof(hdr) + sizeof(c) <= sizeof(cs->buf));
+   memcpy(cs->buf + cs->size, &hdr, sizeof(hdr));
+   cs->size += sizeof(hdr);
+   memcpy(cs->buf + cs->size, &c, sizeof(c));
+   cs->size += sizeof(c);
+}
+
+#define ORD(n) (DRM_AURORA_PRIOR_ORDINAL | (uint64_t)(n))
+#define NONE   DRM_ASAHI_BARRIER_NONE
+
+/* 22. The prior_render of a compute command, agx_aurora_v2_prior_render():
+ *     without DRM_AURORA_FEAT_EXACT_RENDER_PREFIX, 1 for any render barrier
+ *     as before; with it, the exact prefix a barrier N (base + N) or an
+ *     exact prior of an earlier submission names, else 1: a barrier 0 (every
+ *     earlier submission), a prior past the submission's base, a prefix of
+ *     every earlier render or past them, or an overflow. */
+static void
+test_prior_render_rule(void)
+{
+   for (unsigned exact = 0; exact < 2; exact++) {
+      assert(agx_aurora_v2_prior_render(exact, 0, 0, NONE, 0) == 0);
+      assert(agx_aurora_v2_prior_render(exact, 7, 9, NONE, 0) == 0);
+      assert(agx_aurora_v2_prior_render(exact, 0, 0, 0, 0) == 1);
+      assert(agx_aurora_v2_prior_render(exact, 7, 9, 0, 0) == 1);
+      assert(agx_aurora_v2_prior_render(exact, 7, 9, 0, 3) == 1);
+   }
+   /* Legacy: any wait is every earlier render. */
+   assert(agx_aurora_v2_prior_render(false, 7, 9, 1, 0) == 1);
+   assert(agx_aurora_v2_prior_render(false, 7, 9, NONE, 3) == 1);
+
+   /* base 7, cur 9: this submission's renders are 8 and 9. */
+   assert(agx_aurora_v2_prior_render(true, 7, 9, 1, 0) == ORD(8));
+   assert(agx_aurora_v2_prior_render(true, 7, 9, 2, 0) == 1); /* = all */
+   assert(agx_aurora_v2_prior_render(true, 7, 9, 3, 0) == 1); /* past */
+   assert(agx_aurora_v2_prior_render(true, 7, 9, NONE, 3) == ORD(3));
+   assert(agx_aurora_v2_prior_render(true, 7, 9, NONE, 7) == ORD(7));
+   assert(agx_aurora_v2_prior_render(true, 7, 9, NONE, 8) == 1);
+   assert(agx_aurora_v2_prior_render(true, 7, 9, 1, 3) == ORD(8));
+   assert(agx_aurora_v2_prior_render(true, 7, 9, 1, 8) == 1);
+   /* No render before the command. */
+   assert(agx_aurora_v2_prior_render(true, 0, 0, 1, 0) == 1);
+   assert(agx_aurora_v2_prior_render(true, 7, 7, NONE, 7) == 1);
+   /* Ordinals the field cannot carry. */
+   assert(agx_aurora_v2_prior_render(true, UINT64_MAX - 1, UINT64_MAX, 2, 0) ==
+          1);
+   assert(agx_aurora_v2_prior_render(true, UINT64_MAX - 1, UINT64_MAX, 1, 0) ==
+          1);
+   const uint64_t big = DRM_AURORA_PRIOR_ORDINAL;
+   assert(agx_aurora_v2_prior_render(true, big + 4, big + 9, NONE, big + 1) ==
+          1);
+   assert(agx_aurora_v2_prior_render(true, big - 2, big + 1, 1, 0) ==
+          ORD(big - 1));
+   assert(agx_aurora_v2_prior_render(true, big - 2, big + 1, 2, 0) == 1);
+}
+
+static void
+setup_exact(struct agx_device *dev, struct drm_aurora_queue_progress *progress,
+            uint8_t *ring_buf, struct mock_kick_ctx *m, bool feature)
+{
+   setup_device_and_queue(dev, progress, ring_buf, m);
+   dev->aurora_v2->info.feat_compat =
+      feature ? DRM_AURORA_FEAT_EXACT_RENDER_PREFIX : 0;
+}
+
+/* 23. The queue's render ordinal follows the kernel's numbering of the ring
+ *     across submissions, and compute commands carry exact prefixes with
+ *     DRM_AURORA_FEAT_EXACT_RENDER_PREFIX; without it, the booleans of
+ *     before. The mock kernel checks every prefix against its own count. */
+static void
+test_exact_prefix_encoding(void)
+{
+   for (unsigned feature = 0; feature < 2; feature++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      struct cmd_stream cs;
+      setup_exact(&dev, &progress, ring_buf, &m, feature);
+      struct agx_aurora_v2_queue *q = &dev.aurora_v2->queues[0];
+
+      /* Before any render. */
+      memset(&cs, 0, sizeof(cs));
+      stream_compute_prior(&cs, 0, NONE, 0);
+      stream_compute_prior(&cs, 1, 0, 0);
+      assert(submit_stream(&dev, &cs) == 0);
+      assert(q->render_ord == 0);
+
+      /* R1 R2 R3, then waits on 1, 2, 3 (all), none, earlier submits. */
+      memset(&cs, 0, sizeof(cs));
+      stream_render(&cs, 0);
+      stream_render(&cs, 1);
+      stream_render(&cs, 2);
+      stream_compute_prior(&cs, 2, 1, 0);
+      stream_compute_prior(&cs, 3, 2, 0);
+      stream_compute_prior(&cs, 4, 3, 0);
+      stream_compute_prior(&cs, 5, NONE, 0);
+      stream_compute_prior(&cs, 6, 0, 0);
+      assert(submit_stream(&dev, &cs) == 0);
+      assert(q->render_ord == 3 && m.render_ord == 3);
+
+      /* R4, C(4 + 1 = 5: all), R5, then priors of earlier submissions and
+       * barriers into this one: base 3. */
+      memset(&cs, 0, sizeof(cs));
+      stream_render(&cs, 3);
+      stream_compute_prior(&cs, 7, 1, 0);
+      stream_render(&cs, 4);
+      stream_compute_prior(&cs, 8, 1, 0);
+      stream_compute_prior(&cs, 9, NONE, 2);
+      stream_compute_prior(&cs, 10, NONE, 3);
+      stream_compute_prior(&cs, 11, NONE, 4);
+      stream_compute_prior(&cs, 12, 1, 2);
+      stream_compute_prior(&cs, 13, 2, 0);
+      stream_compute(&cs, 14);
+      assert(submit_stream(&dev, &cs) == 0);
+      assert(q->render_ord == 5 && m.render_ord == 5);
+      assert(q->prod_bytes == progress.ring_cons);
+
+      /* One row per submission. */
+      /* clang-format off */
+      const uint64_t want_exact[] = {
+         0, 1,
+         ORD(1), ORD(2), 1, 0, 1,
+         1, ORD(4), ORD(2), ORD(3), 1, ORD(4), 1, 0,
+      };
+      const uint64_t want_legacy[] = {
+         0, 1,
+         1, 1, 1, 0, 1,
+         1, 1, 1, 1, 1, 1, 1, 0,
+      };
+      /* clang-format on */
+      const uint64_t *want = feature ? want_exact : want_legacy;
+      assert(m.compute_count == ARRAY_SIZE(want_exact));
+      for (unsigned i = 0; i < m.compute_count; i++)
+         assert(m.compute_prior[i] == want[i]);
+      teardown_device_and_queue(&dev);
+   }
+}
+
+/* 24. A refusal takes none of the submission's renders, from the kernel's
+ *     KICK (ENOMEM, ENOSPC with ring_cons unmoved) or before it: the count
+ *     rolls back and the next submission's prefixes stay exact. */
+static void
+test_exact_prefix_rollback(void)
+{
+   const int errs[] = {ENOMEM, ENOSPC, 0};
+   for (unsigned e = 0; e < ARRAY_SIZE(errs); e++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      struct cmd_stream cs;
+      setup_exact(&dev, &progress, ring_buf, &m, true);
+      struct agx_aurora_v2_queue *q = &dev.aurora_v2->queues[0];
+
+      memset(&cs, 0, sizeof(cs));
+      stream_render(&cs, 0);
+      stream_render(&cs, 1);
+      assert(submit_stream(&dev, &cs) == 0);
+      assert(q->render_ord == 2);
+
+      memset(&cs, 0, sizeof(cs));
+      stream_render(&cs, 2);
+      stream_render(&cs, 3);
+      stream_compute_prior(&cs, 0, 2, 0);
+      if (errs[e]) {
+         /* The second KICK is refused. */
+         m.script_len = 2;
+         m.commit_pkts[1] = 0;
+         m.fail_errno[1] = errs[e];
+         assert(submit_stream(&dev, &cs) == -1 && errno == errs[e]);
+         assert(m.kick_calls == 2);
+      } else {
+         /* Refused before the KICK: a resource list the kernel does not
+          * take. */
+         const struct drm_asahi_compute_program prog = test_program(0);
+         stream_push(&cs, DRM_ASAHI_SET_COMPUTE_RESOURCES, &prog, sizeof(prog));
+         assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
+         assert(m.kick_calls == 1);
+      }
+      assert(q->render_ord == 2 && !q->render_ord_lost);
+      assert(q->prod_bytes == progress.ring_cons && m.render_ord == 2);
+
+      /* R3 R4 C(3 = base + 1): renders 1 to 3 only. Had the count kept the
+       * refused renders, this would name 5, past the kernel's 4. */
+      const unsigned before = m.compute_count;
+      memset(&cs, 0, sizeof(cs));
+      stream_render(&cs, 4);
+      stream_render(&cs, 5);
+      stream_compute_prior(&cs, 1, 1, 0);
+      stream_compute_prior(&cs, 2, NONE, 2);
+      assert(submit_stream(&dev, &cs) == 0);
+      assert(q->render_ord == 4 && m.render_ord == 4);
+      assert(m.compute_count == before + 2);
+      assert(m.compute_prior[before] == ORD(3));
+      assert(m.compute_prior[before + 1] == ORD(2));
+      teardown_device_and_queue(&dev);
+   }
+}
+
+/* 25. Any other KICK failure may leave renders taken that the queue cannot
+ *     count: it gives up exact prefixes and waits for every earlier render
+ *     from then on (prior_render 1), whatever the failure took. */
+static void
+test_exact_prefix_ambiguous_failure(void)
+{
+   const struct {
+      int err;
+      unsigned committed;
+   } cases[] = {
+      {EIO, 2}, {EIO, 0}, {EINVAL, 0}, {EINVAL, 3}, {ENOMEM, 1}, {ENOSPC, 4},
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(cases); c++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      struct cmd_stream cs;
+      setup_exact(&dev, &progress, ring_buf, &m, true);
+      struct agx_aurora_v2_queue *q = &dev.aurora_v2->queues[0];
+
+      memset(&cs, 0, sizeof(cs));
+      stream_render(&cs, 0);
+      stream_render(&cs, 1);
+      stream_render(&cs, 2);
+      stream_compute_prior(&cs, 0, 2, 0);
+      stream_render(&cs, 3);
+      m.script_len = 1;
+      m.commit_pkts[0] = cases[c].committed;
+      m.fail_errno[0] = cases[c].err;
+      assert(submit_stream(&dev, &cs) == -1);
+      assert(q->render_ord_lost);
+      assert(q->prod_bytes == progress.ring_cons);
+
+      memset(&cs, 0, sizeof(cs));
+      stream_render(&cs, 4);
+      stream_render(&cs, 5);
+      stream_compute_prior(&cs, 1, 1, 0);
+      stream_compute_prior(&cs, 2, NONE, 1);
+      stream_compute_prior(&cs, 3, NONE, 0);
+      const unsigned before = m.compute_count;
+      assert(submit_stream(&dev, &cs) == 0);
+      assert(m.compute_count == before + 3);
+      assert(m.compute_prior[before] == 1);
+      assert(m.compute_prior[before + 1] == 1);
+      assert(m.compute_prior[before + 2] == 0);
+      teardown_device_and_queue(&dev);
+   }
+}
+
+#undef ORD
+#undef NONE
+/* 26. User mappings default to uncached. AURORA_GPU_UNCACHED takes
  * precedence over AURORA_GPU_CACHED and unmaps carry no protection. */
 static void
 check_bind_cached(const char *cached_env, const char *uncached_env,
@@ -1395,6 +1682,10 @@ main(void)
    test_vm_error_word();
    test_render_resources_v2();
    test_render_attachments();
+   test_prior_render_rule();
+   test_exact_prefix_encoding();
+   test_exact_prefix_rollback();
+   test_exact_prefix_ambiguous_failure();
    test_bind_cached_default();
    printf("ok\n");
    return 0;
