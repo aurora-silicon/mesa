@@ -2922,10 +2922,18 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * the warp writes before it launches traversal, and the per-USC
     * traversal context every workgroup writes holds only the device's one
     * SCS layout (hk_m5_rt), so a workgroup of the next dispatch rewrites it
-    * with the same bytes. Explicit API barriers and ray-tracing pipelines
+    * with the same bytes. An acceleration-structure build orders every launch
+    * that depends on another with a pipeline barrier (which clears
+    * app_dispatch_end and keeps the preceding ordering record in place), so
+    * independent launches within one build phase run side by side as well.
+    * Unlike G17P (which emits a grid-helper launch ahead of indirect dispatches
+    * and keeps the barrier on indirect launches inside a build), M5 indirect
+    * launches are single hardware records whose argument buffers are written
+    * before the preceding phase barrier, consistent with M5 indirect
+    * application dispatches. Explicit API barriers and ray-tracing pipelines
     * still force a full CDM barrier. */
    const bool app_dispatch =
-      !cmd->in_meta && !internal &&
+      (!cmd->in_meta || cmd->state.as_build_recording) && !internal &&
       !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
       desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
@@ -2998,25 +3006,35 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool internal_graphics = s->info.stage != MESA_SHADER_COMPUTE;
    if (s->b.info.uses_ray_traversal && dev->gen1_native_rq) {
       bool valid = !internal_graphics || dev->gen1_native_graphics_rq;
-      struct hk_gen1_rt_indirect_contract tes_contract;
+      struct hk_gen1_rt_indirect_contract contract;
       if (agx_is_indirect(grid) && internal_graphics &&
           s->info.stage == MESA_SHADER_TESS_EVAL) {
          /* Poly's TES-before-GS kernel (hk_launch_gs_prerast()) always has
           * a driver-written indirect grid, since the tessellator decides its
           * size. It is an ordinary 64x1x1 graphics kernel: its query context
           * is the direct one and SCS slots are addressed by resident
-          * warp/lane, independent of the grid. Application indirect query
-          * dispatches keep the trace-rays contract below. */
+          * warp/lane, independent of the grid. */
          valid = valid && dev->gen1_rq_instances && dev->gen1_rq_candidates &&
             grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL &&
             local_size.x == 64 && local_size.y == 1 && local_size.z == 1 &&
             hk_gen1_rt_indirect_contract_init(hk_gen1_ray_query_scs_layout(dev),
-                                              &tes_contract);
+                                              &contract);
+      } else if (agx_is_indirect(grid) && !internal_graphics &&
+                 cmd->state.cs.descriptors.root.cs.trace_rays_addr == 0) {
+         /* Application indirect dispatches (vkCmdDispatchIndirect, and
+          * vkCmdDispatch under conditional rendering) use the direct query
+          * context, which agx_rt_compute_gen1_context_local() sizes from the
+          * workgroup, and address SCS slots by resident warp/lane: nothing
+          * depends on the grid. The shared indirect grid helper launches
+          * them, including its variant for sparse argument buffers. */
+         valid = valid && dev->gen1_rq_instances && dev->gen1_rq_candidates &&
+            grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
+            hk_gen1_rt_indirect_contract_init(hk_gen1_ray_query_scs_layout(dev),
+                                              &contract);
       } else if (agx_is_indirect(grid)) {
-         struct hk_gen1_rt_indirect_contract contract;
          struct agx_precompiled_shader *setup = NULL;
          /* The shared native indirect helper already publishes a private
-          * six-u32 geometry block. Admit only RT's32x1x1 profile and the
+          * six-u32 geometry block. Admit only RT's 32x1x1 profile and the
           * validated Gen1 resident window under an explicit diagnostic. */
          valid = valid &&
             dev->gen1_rq_instances && dev->gen1_rq_candidates &&
@@ -3539,7 +3557,9 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    /* Two application dispatches in a row need no barrier between them: drop
     * the previous one's weak tail, which nothing else has followed or
     * strengthened, and let this launch's own tail end the stream instead.
-    * Indirect launches, ray-tracing kernels, and kernels with a large
+    * Indirect launches (which use a separate grid-helper launch on G17P,
+    * unlike M5's single-record hardware indirect launch in
+    * hk_dispatch_m5_native()), ray-tracing kernels, and kernels with a large
     * per-thread scratch frame keep their barrier. */
    const bool app_dispatch =
       s && s->info.stage == MESA_SHADER_COMPUTE &&

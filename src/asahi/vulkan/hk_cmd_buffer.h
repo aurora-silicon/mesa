@@ -3295,30 +3295,32 @@ struct hk_ioto_arena {
 
 #define HK_MAX_DEFERRED_CLEARS 8
 
-/* Several buffer copy regions in one compute dispatch (hk_cmd_meta.c). */
-#define HK_COPY_BATCH_REGIONS 10
+/* Buffer copy regions dispatched together (hk_cmd_meta.c). The regions
+ * live in hk_cmd_buffer::copy_regions and are uploaded as one table when the
+ * batch is dispatched. A bound on the table's size, not a tuned value. */
+#define HK_COPY_BATCH_REGIONS 1024
 
-struct hk_meta_copy_batch_info {
-   uint64_t src_addr[HK_COPY_BATCH_REGIONS];
-   uint64_t dst_addr[HK_COPY_BATCH_REGIONS];
-   uint32_t size[HK_COPY_BATCH_REGIONS];
+/* One region of the table; wg_start is the batch's first workgroup copying
+ * it. */
+struct hk_copy_region {
+   uint64_t src, dst;
+   uint32_t size, wg_start;
 };
 
+/* The batch's regions and workgroups, and the bounds of the bytes they read
+ * and write for the conflict check. */
 struct hk_copy_batch {
-   struct hk_meta_copy_batch_info info;
    uint32_t count;
-   uint32_t chunk_size;
-   uint32_t max_groups;
-   uint64_t groups;
+   uint32_t groups;
+   uint64_t src_lo, src_hi;
+   uint64_t dst_lo, dst_hi;
 };
 
 /* The copy batch of the vkCmdCopyBuffer2 calls recorded since the last
- * command that may observe them. dst_lo/dst_hi bound the destinations for
- * the transfer write tracking; crossed_barrier is set once a transfer-only
- * barrier was recorded after some of the regions. */
+ * command that may observe them; crossed_barrier is set once a
+ * transfer-only barrier was recorded after some of the regions. */
 struct hk_copy_pending {
    struct hk_copy_batch batch;
-   uint64_t dst_lo, dst_hi;
    bool device_address;
    bool crossed_barrier;
 };
@@ -3674,6 +3676,9 @@ struct hk_cmd_buffer {
    bool uses_heap;
    bool heap_slot_assigned;
    uint8_t heap_slot;
+   /* Bytes reserved from the command buffer pool for non-heap robust-index
+    * fallback scratch buffers (hk_queue_robust_index()). */
+   uint32_t robust_index_inline_used_B;
    /* Geometry heap ring slots this recording leases, one bit per slot,
     * returned by hk_cmd_release_heap_slots() on reset or free. */
    uint8_t heap_leased;
@@ -3688,6 +3693,8 @@ struct hk_cmd_buffer {
    /* Buffer copy regions recorded but not yet dispatched, so consecutive
     * vkCmdCopyBuffer2 calls share one copy dispatch (hk_cmd_meta.c). */
    struct hk_copy_pending copy_pending;
+   /* HK_COPY_BATCH_REGIONS entries, allocated on the first batched copy. */
+   struct hk_copy_region *copy_regions;
 
    /* Owned BOs and retained references needed by recorded commands. */
    struct util_dynarray large_bos;

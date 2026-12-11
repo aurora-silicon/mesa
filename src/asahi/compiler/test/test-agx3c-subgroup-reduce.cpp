@@ -1721,4 +1721,23 @@ TEST(Agx3cSubgroupReduce, JumpTerminatedProdBlockRefused)
    ralloc_free(b.shader);
 }
 
+TEST(Agx3cSubgroupReduce, G18GSharedTreeReduceEliminatesSharedMemory)
+{
+   for (unsigned wg : {32u, 64u}) {
+      SCOPED_TRACE(wg);
+      nir_builder e2e = build_tree_reduction(wg, false, false, false, false, false);
+      agx_preprocess_nir_g18g(e2e.shader);
+      struct agx_shader_key key = agx3c_key(true);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.no_preamble = true;
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(e2e.shader, &key, &part));
+      if (wg == 32u)
+         EXPECT_EQ(part.info.local_size, 0u);
+      EXPECT_GT(part.info.main_size, 0u);
+      free(part.binary);
+      ralloc_free(e2e.shader);
+   }
+}
+
 } /* namespace */

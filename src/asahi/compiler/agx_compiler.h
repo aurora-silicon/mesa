@@ -879,6 +879,9 @@ typedef struct {
     * that has no legal region left at all leaves RA through it (a
     * jmp_buf *), see find_best_region_to_evict(). */
    void *ra_abort;
+   /* nir_alu_instr * (bcsel) already folded onto packed raw word(s) before
+    * AGX3 normflt/unpack in agx_emit_load(). */
+   struct set *folded_norm_bcsels;
 } agx_context;
 
 static inline void

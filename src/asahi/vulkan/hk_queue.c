@@ -2701,7 +2701,13 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const bool pure_gpu_internal =
       !external_wait_in_flight && waits_gpu_internal && !any_uses_events && !bound;
 
+   bool wait_blocks_vtx = own_wait >= 0;
    for (unsigned i = 0; i < submit->wait_count; ++i) {
+      const VkPipelineStageFlags2 wait_stages = submit->waits[i].stage_mask;
+      const bool stages_block_vtx =
+         !wait_stages ||
+         (hk_sync_kinds_dst(wait_stages) & (HK_SYNC_GFX | HK_SYNC_XFER)) != 0;
+
       /* The kernel rejects the submission if we try to wait on the same
        * timeline semaphore at multiple points: only the largest value of
        * a timeline is waited for, which covers the others.
@@ -2723,8 +2729,11 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             }
          }
 
-         if (skip)
+         if (skip) {
+            if (stages_block_vtx && !gpu_waits)
+               wait_blocks_vtx = true;
             continue;
+         }
       }
 
       /* Same-queue waits become prior floors. Without gpu_waits a binary
@@ -2735,6 +2744,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                             wait_floor))
          continue;
 
+      if (stages_block_vtx)
+         wait_blocks_vtx = true;
       asahi_fill_sync(&syncs[wait_count++], submit->waits[i].sync,
                       submit->waits[i].wait_value);
    }
@@ -3375,14 +3386,14 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
              * whole prefixes, but when the recorded dependencies show that
              * the vertex half reads nothing an earlier render produced, the
              * kernel may order only the fragment half after the render
-             * prefix. The fragment queue keeps pass order and each
-             * fragment half still waits for its own vertex half. */
-            if (queue->sync.stage_overlap &&
-                (sync->ta_split
-                    ? sync->barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-                         sync->prior_ta[HK_SYNC_VDM] == 0
-                    : sync->barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-                         sync->prior[HK_SYNC_VDM] == 0))
+             * prefix. Keep the render barrier on the vertex half for the
+             * submission's first render whenever an uncompleted input wait
+             * reaches vertex or transfer stages. */
+            if (hk_drm_stage_overlap_fragment_barriers(
+                   queue->sync.stage_overlap, wait_blocks_vtx, nr_vdm,
+                   sync->ta_split, sync->barrier[HK_SYNC_VDM],
+                   sync->prior[HK_SYNC_VDM], sync->barrier_ta[HK_SYNC_VDM],
+                   sync->prior_ta[HK_SYNC_VDM]))
                cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
 
             /* Native HAL200: a vertex half that still names earlier renders

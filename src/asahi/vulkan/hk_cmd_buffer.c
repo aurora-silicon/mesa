@@ -9,6 +9,7 @@
 #include "hk_identity_copy4.h"
 #include "util/format/u_format.h"
 #include "hk_frame_anatomy.h"
+#include "hk_pass_merge.h"
 #include "hk_ppp_state.h"
 #include "hk_sampler_index.h"
 #include "asahi/compiler/agx3_graphics_program.h"
@@ -464,6 +465,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->large_bos);
    util_dynarray_fini(&cmd->meta_push_saves);
    free(cmd->retained_set);
+   free(cmd->copy_regions);
    if (cmd->m5_pushed_images)
       _mesa_set_destroy(cmd->m5_pushed_images, NULL);
    util_dynarray_fini(&cmd->sync_pass_records);
@@ -613,6 +615,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->uses_heap = false;
    cmd->heap_slot_assigned = false;
    cmd->heap_slot = 0;
+   cmd->robust_index_inline_used_B = 0;
    hk_sync_reset(cmd);
    if (cmd->m5_pushed_images)
       _mesa_set_clear(cmd->m5_pushed_images, NULL);
@@ -2049,6 +2052,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    /* M5 records its barriers with the native dependency tracker. */
    if (!agx_chip_native_or_m5(dev->dev.chip)) {
+      if (unlikely(cmd->pass_merge.valid))
+         hk_m5_pass_merge_barrier(cmd, pDependencyInfo);
+
       /* A BY_REGION colour input may stay in this render. The consuming
        * draw checks the bound descriptors and compiled tile-read program
        * before emitting geometry. A failed check splits the render. */
@@ -2098,6 +2104,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
       if (init)
          brl_discard_init_record(cmd, pDependencyInfo, init_dst);
+      if (unlikely(cmd->pass_merge.valid))
+         cmd->pass_merge.sync_epoch = cmd->sync.epoch;
       return;
    }
 
@@ -3013,7 +3021,7 @@ hk_m5_note_push_writes(struct hk_cmd_buffer *cmd, uint32_t count,
                        const VkWriteDescriptorSet *writes)
 {
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   if (!agx_chip_native_or_m5(chip))
+   if (!hk_pass_merge_supported(chip))
       return;
 
    for (uint32_t i = 0; i < count; ++i) {
@@ -3034,7 +3042,7 @@ hk_m5_note_push_template(struct hk_cmd_buffer *cmd,
                          const void *data)
 {
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   if (!agx_chip_native_or_m5(chip))
+   if (!hk_pass_merge_supported(chip))
       return;
 
    for (uint32_t i = 0; i < template->entry_count; ++i) {
@@ -8769,7 +8777,8 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (!agx_chip_native_or_m5(dev->dev.chip) || cmd->in_meta ||
+   if ((!agx_chip_native_or_m5(dev->dev.chip) &&
+        dev->dev.chip != AGX_CHIP_G18G) || cmd->in_meta ||
        render->view_mask || render->layer_count != 1 ||
        (render->flags &
         (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
@@ -8923,7 +8932,8 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    /* An empty final stream of a pass with earlier draws is not an empty
     * render. Replacing it with the load-op clears would erase those draws. */
    const bool continuation = cmd->sync.pass_vdm != cs;
-   if (continuation && !agx_chip_native_or_m5(dev->dev.chip))
+   if (continuation && !agx_chip_native_or_m5(dev->dev.chip) &&
+       dev->dev.chip != AGX_CHIP_G18G)
       return false;
 
    /* Two reasons to keep the graphics representation on AGX3 rather than
@@ -9127,7 +9137,8 @@ hk_deferred_clear_eligible(struct hk_cmd_buffer *cmd,
          ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
          : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 
-   return agx_chip_native_or_m5(dev->dev.chip) && !cmd->in_meta &&
+   return (agx_chip_native_or_m5(dev->dev.chip) ||
+           dev->dev.chip == AGX_CHIP_G18G) && !cmd->in_meta &&
           cmd->vk.pool->queue_family_index < pdev->queue_family_count &&
           (pdev->queue_families[cmd->vk.pool->queue_family_index].queue_flags &
            VK_QUEUE_GRAPHICS_BIT) &&
