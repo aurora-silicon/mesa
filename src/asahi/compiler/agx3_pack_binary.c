@@ -11633,7 +11633,7 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
       return agx3_g17p_mrt_refused();
 
    if (p.multisample) {
-      if (g18_ms) {
+      if (g18_ms && stored_partitions == p.count) {
          /* G18 MSAA MRT holds the combined colour classes across the entire
           * unrolled sample loop; blend/preserve epilogs may load targets in
           * logical RT order rather than tile-offset order. Require each sample
@@ -11659,7 +11659,7 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
          for (unsigned sample = 0; sample < stores_per_partition; ++sample) {
             unsigned at = sample * loaded_partitions;
             for (unsigned index = 0; index < p.count; ++index) {
-               const unsigned partition = p.count - 1 - index;
+               const unsigned partition = g18_ms ? index : p.count - 1 - index;
                if (p.loads[partition] && load_order[at++] != partition)
                   return agx3_g17p_mrt_refused();
             }
