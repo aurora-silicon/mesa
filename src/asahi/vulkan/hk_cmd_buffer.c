@@ -464,6 +464,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->large_bos);
    util_dynarray_fini(&cmd->meta_push_saves);
    free(cmd->retained_set);
+   free(cmd->copy_regions);
    if (cmd->m5_pushed_images)
       _mesa_set_destroy(cmd->m5_pushed_images, NULL);
    util_dynarray_fini(&cmd->sync_pass_records);
@@ -613,6 +614,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->uses_heap = false;
    cmd->heap_slot_assigned = false;
    cmd->heap_slot = 0;
+   cmd->robust_index_inline_used_B = 0;
    hk_sync_reset(cmd);
    if (cmd->m5_pushed_images)
       _mesa_set_clear(cmd->m5_pushed_images, NULL);
@@ -3523,7 +3525,11 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
             b->count == vs->info.uvs.components[AGX_MESH_PRIMITIVE_PAGE_SLOT] &&
             b->count >= 1 && b->count <= 2 &&
             b->offset == 0 && !b->smooth && !b->perspective;
+         const bool stipple_slot =
+            b->slot == AGX_LINE_STIPPLE_SLOT && b->offset == 0 &&
+            b->count == 2 && !b->smooth && !b->perspective;
          const bool user_slot = primitive_page || mesh_primitive_id ||
+                                stipple_slot ||
                                 (b->slot >= VARYING_SLOT_VAR0 &&
                                  b->slot <= VARYING_SLOT_VAR31) ||
                                 b->slot == VARYING_SLOT_LAYER ||
@@ -6798,6 +6804,32 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
    }
 
    if (dev->dev.chip == AGX_CHIP_G18G) {
+      if (desc.scratch_size) {
+         desc.scratch_size = ALIGN_POT(desc.scratch_size, 16u);
+         const struct agx_tilebuffer_layout *tib =
+            &cmd->state.gfx.render.tilebuffer;
+         /* Colour-free (0-byte) single-sample 32x32 renders share Apple's
+          * 8-byte SPECLM spelling and promote sample_size_B to 8 when packing
+          * the G18 scratch render command. */
+         const bool tps_envelope_ok =
+            agx_g18_graphics_scratch(&dev->dev) &&
+            desc.scratch_size <= (uint32_t)UINT16_MAX * 4u &&
+            tib->nr_samples <= 1u &&
+            cmd->state.gfx.render.cr.layers <= 1u &&
+            tib->tile_size == 32u * 32u &&
+            (tib->sample_size_B == 0u || tib->sample_size_B == 8u);
+         if (!tps_envelope_ok) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return 0;
+         }
+      }
+      if (cmd->current_cs.gfx) {
+         hk_g18_note_render_stage_resources(
+            &cmd->current_cs.gfx->g18_render_resources, desc.fragment,
+            desc.nr_gprs, desc.scratch_size,
+            DIV_ROUND_UP(desc.compiler_d, 2u));
+      }
+
       struct g18_gfx_cache_key {
          uint64_t shader_va;
          uint32_t shader_binary_size;
@@ -6879,9 +6911,12 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
       }
 
       struct hk_agx3_g17p_graphics_program program;
-      if (!hk_agx3_g17g_basic_graphics_program_generate(dev->dev.chip, &desc,
-                                                        &program) ||
-          program.length > capacity) {
+      const bool generated =
+         desc.scratch_size
+            ? hk_agx3_g18g_graphics_program_generate_tps(&desc, &program)
+            : hk_agx3_g17g_basic_graphics_program_generate(dev->dev.chip, &desc,
+                                                           &program);
+      if (!generated || program.length > capacity) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return 0;
       }
@@ -8378,6 +8413,10 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          return false;
       }
 
+      if (agx_chip_has_cap(dev->dev.chip, AGX_CAP_VDM_USC_INVAL_ELIDE) &&
+          (agx_vdm_barrier_core_word(dev->dev.chip, admits_inval) &
+           AGX_VDM_BARRIER_CORE_USC_INVAL))
+         cs->agx3_vdm_barrier_ptr = (uint32_t *)map;
       memcpy(map, barrier.bytes, barrier.length);
       map += barrier.length;
       break;

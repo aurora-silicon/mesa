@@ -71,10 +71,23 @@ struct hk_queue {
       uint64_t signalled_ns;
       uint64_t signalled_ns_point;
 
-      /* Latest timeline point that received the waits of a submission
-       * without control streams (queue_submit_empty()), 0 once it is known
-       * complete. Later kernel submissions of this queue wait for it. */
+      /* Dedicated timeline syncobj holding waits from submissions without
+       * control streams (queue_submit_empty()). Keeping them off
+       * queue->drm.syncobj prevents this queue's own prior GPU work from
+       * chaining into an empty wait's fence and forcing self-waits. */
+      uint32_t empty_wait_syncobj;
+
+      /* Current maximum timeline value for empty_wait_syncobj. */
+      uint64_t empty_wait_value;
+
+      /* Latest point on empty_wait_syncobj that received the waits of a
+       * submission without control streams (queue_submit_empty()), 0 once it
+       * is known complete. Later kernel submissions of this queue wait for it. */
       uint64_t empty_wait_point;
+
+      /* Highest empty_wait_point already folded into queue->drm.syncobj by an
+       * empty submission that also signalled outputs. */
+      uint64_t empty_wait_folded_point;
 
       /* Latest timeline point of a submission carrying commands on each
        * subqueue (VDM / CDM), cleared to 0 once observed complete. Used so a
@@ -314,7 +327,7 @@ hk_queue_kernel_cumulative_supported(const struct agx_device *dev,
 static inline VkResult
 hk_queue_finish_submit_signals(
    struct hk_device *dev, struct hk_queue *queue, struct vk_queue_submit *submit,
-   uint64_t gpu_waits_token, VkResult result, bool binary_eligible,
+   uint64_t gpu_waits_token, VkResult result, unsigned ordered,
    uint64_t queue_point,
    VkResult (*forward)(struct hk_device *, struct hk_queue *,
                        struct vk_queue_submit *))
@@ -335,8 +348,7 @@ hk_queue_finish_submit_signals(
    }
 
    hk_gpu_waits_end_submit(dev, queue, gpu_waits_token, submit->signal_count,
-                           submit->signals, result, binary_eligible,
-                           queue_point);
+                           submit->signals, result, ordered, queue_point);
    return result;
 }
 
