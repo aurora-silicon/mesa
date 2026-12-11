@@ -263,6 +263,31 @@ main(void)
    assert(!agx_chip_has_variable_sample_locations(AGX_CHIP_G15P));
    assert(!agx_chip_has_variable_sample_locations(AGX_CHIP_G18G));
 
+   /* G18G custom sample locations are gated on kernel feature bit 54 so older
+    * G18G kernels that refuse non-default sample positions stay gated off. */
+   static_assert(DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS == (1ULL << 54),
+                 "DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS matches kernel UAPI");
+   {
+      struct agx_device g18_old = {
+         .chip = AGX_CHIP_G18G,
+         .params.features = 0,
+      };
+      struct agx_device g18_new = {
+         .chip = AGX_CHIP_G18G,
+         .params.features = DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS,
+      };
+      struct agx_device g14x_bit = {
+         .chip = AGX_CHIP_G14X,
+         .params.features = DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS,
+      };
+      assert(!hk_dev_has_sample_locations(&g18_old));
+      assert(!hk_dev_has_variable_sample_locations(&g18_old));
+      assert(hk_dev_has_sample_locations(&g18_new));
+      assert(hk_dev_has_variable_sample_locations(&g18_new));
+      assert(hk_dev_has_sample_locations(&g14x_bit));
+      assert(!hk_dev_has_variable_sample_locations(&g14x_bit));
+   }
+
    /* Hardware ASTC HDR decode is enabled across AGX2, native AGX3, M5,
     * and AGX3D (G18G). */
    assert(agx_chip_has_astc_hdr(AGX_CHIP_G13G));

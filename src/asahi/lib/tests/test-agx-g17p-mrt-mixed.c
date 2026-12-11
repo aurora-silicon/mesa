@@ -3158,6 +3158,102 @@ test_g18g_layered_native_mixed_bg(void)
 }
 
 static int
+test_g18g_layered_msaa_mrt_bg(void)
+{
+   struct agx_device dev = {
+      .chip = AGX_CHIP_G18G,
+      .params.gpu_generation = 18,
+      .params.num_clusters_total = 1,
+   };
+
+   static const enum pipe_format sets[][AGX_MAX_RENDER_TARGETS] = {
+      {
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+      },
+      {
+         PIPE_FORMAT_R8G8_SINT,
+         PIPE_FORMAT_R8G8_SINT,
+         PIPE_FORMAT_R8G8_SINT,
+         PIPE_FORMAT_R8G8_SINT,
+      },
+   };
+   const unsigned sample_counts[] = {2, 4};
+
+   for (unsigned si = 0; si < ARRAY_SIZE(sample_counts); ++si) {
+      const unsigned samples = sample_counts[si];
+      for (unsigned s = 0; s < ARRAY_SIZE(sets); ++s) {
+         struct agx_tilebuffer_layout tib =
+            agx_build_tilebuffer_layout_resident(sets[s], 4, samples, true,
+                                                 32, 32768, 2048, 0);
+         CHECK(tib.layered && tib.nr_samples == samples &&
+               !agx_tilebuffer_spills(&tib) && tib.sample_size_B <= 16);
+
+         /* Unflagged (non-mixed_mrt / Gallium) layered MSAA BG stays refused. */
+         struct agx_bg_eot_key unflagged = {
+            .tib = tib,
+            .mixed_mrt = false,
+         };
+         for (unsigned rt = 0; rt < 4; ++rt)
+            unflagged.op[rt] = AGX_BG_LOAD;
+         struct agx_shader_part refused = {0};
+         CHECK(!agx_compile_background_shader(&dev, &unflagged, &refused));
+         free(refused.binary);
+
+         for (unsigned mode = 0; mode < 3; ++mode) {
+            struct agx_bg_eot_key bg = {
+               .tib = tib,
+               .mixed_mrt = true,
+            };
+            for (unsigned rt = 0; rt < 4; ++rt) {
+               if (mode == 0)
+                  bg.op[rt] = AGX_BG_LOAD;
+               else if (mode == 1)
+                  bg.op[rt] = AGX_BG_CLEAR;
+               else
+                  bg.op[rt] = (rt & 1) ? AGX_BG_LOAD : AGX_BG_CLEAR;
+            }
+            const bool expect_txf = mode != 1;
+            if (mode != 0)
+               bg.reserved_preamble = (expect_txf ? 8 : 4) + 8 * 4;
+            struct agx_shader_part part = {0};
+            CHECK(agx_compile_background_shader(&dev, &bg, &part));
+            CHECK(part.info.binary_size > 0 && part.info.agx3_staging_known &&
+                  !part.info.has_preamble &&
+                  part.info.push_count == bg.reserved_preamble &&
+                  part.info.uses_txf == expect_txf);
+            free(part.binary);
+         }
+      }
+
+      /* Spilling layered MSAA layout stays refused for mixed_mrt BG. */
+      static const enum pipe_format spill_fmts[AGX_MAX_RENDER_TARGETS] = {
+         PIPE_FORMAT_R32G32B32A32_FLOAT,
+         PIPE_FORMAT_R32G32B32A32_FLOAT,
+         PIPE_FORMAT_R32G32B32A32_FLOAT,
+         PIPE_FORMAT_R32G32B32A32_FLOAT,
+      };
+      struct agx_tilebuffer_layout spill_tib =
+         agx_build_tilebuffer_layout_resident(spill_fmts, 4, samples, true,
+                                              32, 32768, 2048, 0);
+      CHECK(spill_tib.layered && agx_tilebuffer_spills(&spill_tib));
+      struct agx_bg_eot_key spill_bg = {
+         .tib = spill_tib,
+         .mixed_mrt = true,
+      };
+      for (unsigned rt = 0; rt < 4; ++rt)
+         spill_bg.op[rt] = AGX_BG_LOAD;
+      struct agx_shader_part spill_part = {0};
+      CHECK(!agx_compile_background_shader(&dev, &spill_bg, &spill_part));
+      free(spill_part.binary);
+   }
+
+   return 0;
+}
+
+static int
 test_g18g_ms_mrt_rgb565(void)
 {
    const struct agx_device dev = {
@@ -3255,6 +3351,7 @@ main(void)
        test_g18g_ms_mrt_mixed_and_octa() ||
        test_g18g_native_mixed_norm16_eot() ||
        test_g18g_layered_native_mixed_bg() ||
+       test_g18g_layered_msaa_mrt_bg() ||
        test_g18g_ms_mrt_rgb565())
       return 1;
 
