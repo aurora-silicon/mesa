@@ -66,11 +66,18 @@ is_f16_nan(uint16_t bits)
    return (bits & 0x7fffu) > 0x7c00u;
 }
 
+/* With ftz16 the shader requests DenormFlushToZero(16), and the FP16 flush
+ * the compiler runs after agx_nir_lower_float8 is applied too. */
 static uint16_t
-eval_fp8_to_f16(nir_op fp8_op, nir_op f16_op, uint8_t input)
+eval_fp8_to_f16(nir_op fp8_op, nir_op f16_op, uint8_t input,
+                bool ftz16 = false)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "float8_to_f16_eval");
+   if (ftz16) {
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16;
+   }
    nir_def *src = nir_imm_intN_t(&b, input, 8);
    nir_def *f32 = nir_build_alu1(&b, fp8_op, src);
    nir_def *res = nir_build_alu1(&b, f16_op, f32);
@@ -94,6 +101,8 @@ eval_fp8_to_f16(nir_op fp8_op, nir_op f16_op, uint8_t input)
       }
    }
 
+   if (ftz16)
+      agx_nir_lower_fp16_ftz(b.shader);
    nir_opt_constant_folding(b.shader);
    nir_opt_dce(b.shader);
 
@@ -179,18 +188,24 @@ TEST(AGXFloat8, E5M2ToFloatAll256)
    glsl_type_singleton_decref();
 }
 
+/* Every E4M3FN value, its subnormals included, converts exactly whether the
+ * shader preserves FP16 denorms or flushes them. */
 TEST(AGXFloat8, E4M3ToFloat16All256)
 {
    glsl_type_singleton_init_or_ref();
    const nir_op ops[] = {nir_op_f2f16, nir_op_f2f16_rtne, nir_op_f2f16_rtz};
-   for (nir_op f16_op : ops) {
-      for (unsigned i = 0; i < 256; ++i) {
-         uint16_t got = eval_fp8_to_f16(nir_op_e4m3fn2f, f16_op, i);
-         uint16_t exp = _mesa_float_to_half(_mesa_e4m3fn_to_float(i));
-         if (is_f16_nan(exp))
-            EXPECT_TRUE(is_f16_nan(got)) << "op=" << f16_op << " i=" << i;
-         else
-            EXPECT_EQ(got, exp) << "op=" << f16_op << " i=" << i;
+   for (bool ftz16 : {false, true}) {
+      for (nir_op f16_op : ops) {
+         for (unsigned i = 0; i < 256; ++i) {
+            uint16_t got = eval_fp8_to_f16(nir_op_e4m3fn2f, f16_op, i, ftz16);
+            uint16_t exp = _mesa_float_to_half(_mesa_e4m3fn_to_float(i));
+            if (is_f16_nan(exp))
+               EXPECT_TRUE(is_f16_nan(got))
+                  << "ftz16=" << ftz16 << " op=" << f16_op << " i=" << i;
+            else
+               EXPECT_EQ(got, exp)
+                  << "ftz16=" << ftz16 << " op=" << f16_op << " i=" << i;
+         }
       }
    }
    glsl_type_singleton_decref();

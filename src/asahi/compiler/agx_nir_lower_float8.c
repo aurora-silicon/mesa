@@ -169,6 +169,26 @@ static nir_def *
 lower_e4m3fn2f16_scalar(nir_builder *b, nir_def *x)
 {
    nir_def *u = nir_u2u16(b, x);
+
+   /* With its sign moved up next to its exponent (u + (u & 0x80) carries
+    * bit 7 into bit 8) and shifted left by 7, an E4M3FN value read as FP16
+    * is 2^-8 times its value: the fields line up, and E4M3FN's bias 7 is
+    * FP16's 15 less 8, for normals and subnormals alike. One exact multiply
+    * by 2^8 gives the value; the products are FP16 normals or zero. Only
+    * 0x7f/0xff, NaN, is left, as +-480. The operand of an E4M3FN subnormal
+    * is an FP16 subnormal, so this needs FP16 denorms preserved.
+    */
+   if (!nir_is_denorm_flush_to_zero(b->shader->info.float_controls_execution_mode,
+                                    16)) {
+      nir_def *t = nir_iadd(b, u, nir_iand_imm(b, u, 0x80));
+      unsigned save = b->fp_math_ctrl;
+      b->fp_math_ctrl = nir_fp_exact;
+      nir_def *v = nir_fmul_imm(b, nir_ishl_imm(b, t, 7), 256.0);
+      nir_def *is_nan = nir_feq_imm(b, nir_fabs(b, v), 480.0);
+      b->fp_math_ctrl = save;
+      return nir_bcsel(b, is_nan, nir_imm_intN_t(b, 0x7e00, 16), v);
+   }
+
    nir_def *sign = nir_ishl_imm(b, nir_iand_imm(b, u, 0x80), 8);
    nir_def *mag = nir_iand_imm(b, u, 0x7f);
 
