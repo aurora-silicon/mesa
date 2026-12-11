@@ -1853,14 +1853,20 @@ agx_chip_has_local_read_depth_stencil(enum agx_chip chip)
  * Whether the varying coefficient table selects perspective-correct
  * interpolation with shade model 5 instead of AGX2's 7.
  *
- * HAL300 parts (M5 G17G/G17S/G17C and M6 G18G) treat shade model 7 as linear,
- * so smooth perspective bindings must be rewritten to shade model 5 via
- * agx_cf_bindings_select_perspective().
+ * M5 parts (G17G/G17S/G17C/G17D) rewrite smooth perspective bindings to shade
+ * model 5 via agx_cf_bindings_select_perspective().
+ *
+ * M6 (G18G) keeps shade model 7 (AGX_SHADE_MODEL_PERSPECTIVE): with native
+ * projective multiplication (agx_persp_mul_agx3 / f32mul.ep4) and
+ * cf_constant_marker() lowering, shade model 7 handles both non-unit W
+ * perspective interpolation and hardware constant-plane bypass, avoiding the
+ * 1-3 ULP plane-equation quantization error observed on constant lines under
+ * shade model 5.
  */
 static inline bool
 agx_chip_uses_shade_model_5(enum agx_chip chip)
 {
-   return agx_chip_hal300_path(chip);
+   return agx_chip_g17_m5(chip);
 }
 
 /* Whether Borealis exposes stippledBresenhamLines and
