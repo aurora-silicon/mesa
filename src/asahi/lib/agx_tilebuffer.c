@@ -95,18 +95,45 @@ agx_build_tilebuffer_layout_bounded(const enum pipe_format *formats,
       formats, nr_cbufs, nr_samples, layered, max_sample_size_B, 0, 0);
 }
 
+static inline bool
+format_is_f16x3(enum pipe_format format)
+{
+   return format != PIPE_FORMAT_NONE &&
+          ail_pixel_format[format].renderable ==
+             (enum pipe_format)AIL_ISA_FORMAT_F16 &&
+          util_format_get_nr_components(format) == 3;
+}
+
+static inline unsigned
+slot_align_B(enum pipe_format format, bool pad_f16x3)
+{
+   if (pad_f16x3 && format_is_f16x3(format))
+      return 8;
+   return format_align_B(format);
+}
+
+static inline unsigned
+slot_size_B(enum pipe_format format, bool pad_f16x3)
+{
+   if (pad_f16x3 && format_is_f16x3(format))
+      return 8;
+   return format_size_B(format);
+}
+
 /* Whether render target a is allocated before b: the targets in first_mask
  * ahead of the others, and within each group in descending order of
  * alignment, which leaves no padding inside a group. */
 static bool
 agx_tilebuffer_allocate_before(const enum pipe_format *formats,
-                               uint8_t first_mask, unsigned a, unsigned b)
+                               uint8_t first_mask, bool pad_f16x3, unsigned a,
+                               unsigned b)
 {
    const bool first_a = first_mask & BITFIELD_BIT(a);
    const bool first_b = first_mask & BITFIELD_BIT(b);
    if (first_a != first_b)
       return first_a;
-   return format_align_B(formats[a]) > format_align_B(formats[b]);
+   return slot_align_B(formats[a], pad_f16x3) >
+          slot_align_B(formats[b], pad_f16x3);
 }
 
 struct agx_tilebuffer_hole {
@@ -163,8 +190,9 @@ agx_tilebuffer_allocate_ordered(struct agx_tilebuffer_layout *tib,
          continue;
       }
 
-      const unsigned align_B = MAX2(format_align_B(format), 1);
-      const unsigned size_B = format_size_B(format);
+      const bool pad_f16x3 = nr_samples > 1 && tile_capacity > 65536;
+      const unsigned align_B = MAX2(slot_align_B(format, pad_f16x3), 1);
+      const unsigned size_B = slot_size_B(format, pad_f16x3);
 
       /* Group 2 targets may backfill alignment holes opened after group 1.
        * Group 1 targets stay strictly packed at the start of the sample. */
@@ -240,12 +268,17 @@ agx_tilebuffer_allocate(struct agx_tilebuffer_layout *tib,
                         uint8_t nr_samples, unsigned max_bytes_per_sample,
                         unsigned tile_capacity, uint8_t first_mask)
 {
+   /* G18G 2x/4x RGB565 blend epilogs widen LD_TILE(F16, mask=7) to mask=15
+    * (8 bytes), so 3-channel F16 targets need an 8-byte aligned 8-byte slot
+    * in G18G's 96 KiB multisample tiles to stay aligned and disjoint. */
+   const bool pad_f16x3 = nr_samples > 1 && tile_capacity > 65536;
    uint8_t order[AGX_MAX_RENDER_TARGETS] = {0, 1, 2, 3, 4, 5, 6, 7};
 
    /* Insertion sort: simple, stable, fast for small n, and free for n=1. */
    for (int i = 1; i < nr_cbufs; ++i) {
       for (int j = i; j > 0 && agx_tilebuffer_allocate_before(
-                                  formats, first_mask, order[j], order[j - 1]);
+                                  formats, first_mask, pad_f16x3, order[j],
+                                  order[j - 1]);
            --j) {
          SWAP(order[j], order[j - 1]);
       }
@@ -276,7 +309,7 @@ agx_tilebuffer_allocate(struct agx_tilebuffer_layout *tib,
       const unsigned rt = order[i];
       if (formats[rt] == PIPE_FORMAT_NONE)
          continue;
-      const unsigned sz = format_size_B(formats[rt]);
+      const unsigned sz = slot_size_B(formats[rt], pad_f16x3);
       if ((first_mask & BITFIELD_BIT(rt)) && !tib->spilled[rt]) {
          pinned_mask |= BITFIELD_BIT(rt);
          pinned_B += sz;

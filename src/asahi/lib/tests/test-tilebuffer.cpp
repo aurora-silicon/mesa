@@ -1547,3 +1547,47 @@ TEST(Tilebuffer, SpillingMRTMaximizesResidentBytes)
    EXPECT_FALSE(tib64.spilled[5]);
    EXPECT_EQ(tib64.sample_size_B, 64u);
 }
+
+TEST(Tilebuffer, G18GMultisampleRGB565EightByteSlot)
+{
+   /* G18G 2x/4x RGB565 blend epilogs widen LD_TILE(F16, mask=7) to mask=15
+    * (8 bytes), so each 3-channel F16 target receives an 8-byte aligned 8-byte
+    * slot in G18G's 96 KiB multisample tiles. */
+   enum pipe_format pair[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_B5G6R5_UNORM,
+      PIPE_FORMAT_B5G6R5_UNORM,
+      PIPE_FORMAT_R5G6B5_UNORM,
+   };
+   for (unsigned samples : {2u, 4u}) {
+      const auto tib = agx_build_tilebuffer_layout_resident(
+         pair, 3, samples, false, 48, 98304, 2048, 0);
+      verify_tilebuffer_invariants(&tib, 3);
+      EXPECT_FALSE(agx_tilebuffer_spills(&tib));
+      EXPECT_EQ(agx_tilebuffer_offset_B(&tib, 0), 0u);
+      EXPECT_EQ(agx_tilebuffer_offset_B(&tib, 1), 8u);
+      EXPECT_EQ(agx_tilebuffer_offset_B(&tib, 2), 16u);
+      EXPECT_EQ(tib.sample_size_B, 24u);
+   }
+
+   /* Mixed RGBA8 + B5G6R5 places B5G6R5 at an 8-byte boundary without padding
+    * inside the group. */
+   enum pipe_format mixed[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_B5G6R5_UNORM,
+      PIPE_FORMAT_R8_UNORM,
+   };
+   const auto mixed_tib = agx_build_tilebuffer_layout_resident(
+      mixed, 3, 4, false, 48, 98304, 2048, 0);
+   verify_tilebuffer_invariants(&mixed_tib, 3);
+   EXPECT_FALSE(agx_tilebuffer_spills(&mixed_tib));
+   EXPECT_EQ(agx_tilebuffer_offset_B(&mixed_tib, 1), 0u);
+   EXPECT_EQ(agx_tilebuffer_offset_B(&mixed_tib, 0), 8u);
+   EXPECT_EQ(agx_tilebuffer_offset_B(&mixed_tib, 2), 12u);
+
+   /* Non-G18G (<=64 KiB) and 1x layouts keep compact 6-byte packing. */
+   const auto non_g18 = agx_build_tilebuffer_layout_resident(
+      pair, 2, 4, false, 64, 65536, 2048, 0);
+   verify_tilebuffer_invariants(&non_g18, 2);
+   EXPECT_EQ(agx_tilebuffer_offset_B(&non_g18, 0), 0u);
+   EXPECT_EQ(agx_tilebuffer_offset_B(&non_g18, 1), 6u);
+}
