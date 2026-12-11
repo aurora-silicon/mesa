@@ -7020,10 +7020,11 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                        attach_z, attach_s, incomplete_render_area, true);
 
    /* Per-aspect ZLS elision (untouched plane removal and read-only store
-    * elision) is safe across all agx3_path chips including G18G. Precise
-    * final stores (hk_pack_zls_control_final() and pending_zs_store_mask)
-    * remain gated on native AGX3 / M5 because G18's partial store program
-    * copies p.depth_flags verbatim for depth rather than forcing z_store. */
+    * elision) is safe across all agx3_path chips (including G18G) and
+    * hardware-verified G13G (M1). Precise final stores
+    * (hk_pack_zls_control_final() and pending_zs_store_mask) remain gated on
+    * native AGX3 / M5 because G18's and AGX2's partial-render paths copy
+    * zls_ctrl verbatim rather than forcing z_store/s_store. */
    const bool ds_precise =
       agx_chip_has_separate_ds_attachment_access(dev->dev.chip);
    render->zls_precise = agx_chip_native_or_m5(dev->dev.chip) &&
