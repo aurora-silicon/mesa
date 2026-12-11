@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_device.h"
+#include "hk_image.h"
 #include "hk_private.h"
 #include "hk_queue.h"
 #include "hk_shader.h"
@@ -142,14 +143,46 @@ main(void)
    assert(!agx_chip_has_unified_image_layouts(AGX_CHIP_G15P));
 
    /* Shader-reconstructed packed 4:2:2 YCbCr and 10/12-bit plane UNORM range
-    * normalization apply across native AGX3, M5, and AGX3D (G18G), keeping
-    * AGX2 off. */
+    * normalization apply across native AGX3, M5, AGX3D (G18G), and
+    * hardware-verified G13G (M1), keeping other AGX2 parts off. */
    for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
       assert(agx_chip_has_packed_ycbcr(elide_chips[i]));
-   assert(!agx_chip_has_packed_ycbcr(AGX_CHIP_G13G));
+   assert(agx_chip_has_packed_ycbcr(AGX_CHIP_G13G));
    assert(!agx_chip_has_packed_ycbcr(AGX_CHIP_G14X));
    assert(!agx_chip_has_packed_ycbcr(AGX_CHIP_G15P));
    assert(agx_chip_has_packed_ycbcr(AGX_CHIP_G18G));
+
+   /* AGX2 compute meta-copies map subsampled 4:2:2 packed formats to raw 32- or
+    * 64-bit integer word formats matching each 2x1 block size, while retaining
+    * existing compressed and plain format canonicalization. */
+   static const struct {
+      VkFormat format;
+      enum pipe_format expected;
+   } packed_copy_cases[] = {
+      {VK_FORMAT_G8B8G8R8_422_UNORM, PIPE_FORMAT_R32_UINT},
+      {VK_FORMAT_B8G8R8G8_422_UNORM, PIPE_FORMAT_R32_UINT},
+      {VK_FORMAT_G10X6B10X6G10X6R10X6_422_UNORM_4PACK16, PIPE_FORMAT_R32G32_UINT},
+      {VK_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16, PIPE_FORMAT_R32G32_UINT},
+      {VK_FORMAT_G12X4B12X4G12X4R12X4_422_UNORM_4PACK16, PIPE_FORMAT_R32G32_UINT},
+      {VK_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16, PIPE_FORMAT_R32G32_UINT},
+      {VK_FORMAT_G16B16G16R16_422_UNORM, PIPE_FORMAT_R32G32_UINT},
+      {VK_FORMAT_B16G16R16G16_422_UNORM, PIPE_FORMAT_R32G32_UINT},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(packed_copy_cases); ++i) {
+      enum pipe_format p_fmt = hk_format_to_pipe_format(packed_copy_cases[i].format);
+      enum pipe_format canonical = hk_canonical_copy_format_pipe(p_fmt);
+      assert(canonical == packed_copy_cases[i].expected);
+      assert(ail_is_valid_pixel_format(canonical));
+      assert(ail_pixel_format[canonical].renderable != PIPE_FORMAT_NONE);
+      assert(util_format_get_blocksize(canonical) ==
+             util_format_get_blocksize(p_fmt));
+   }
+   assert(hk_canonical_copy_format_pipe(PIPE_FORMAT_R8G8B8A8_UNORM) ==
+          PIPE_FORMAT_R8G8B8A8_UINT);
+   assert(hk_canonical_copy_format_pipe(PIPE_FORMAT_DXT1_RGBA) ==
+          PIPE_FORMAT_R32G32_UINT);
+   assert(hk_canonical_copy_format_pipe(PIPE_FORMAT_BPTC_RGBA_UNORM) ==
+          PIPE_FORMAT_R32G32B32A32_UINT);
 
    /* VK_EXT_ycbcr_2plane_444_formats is enabled on native AGX3 (G15/G16/G17P),
     * M5 (G17G/S/C/D), G18G (M6), and G13G (M1); other AGX2 parts stay off

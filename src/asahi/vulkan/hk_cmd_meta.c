@@ -910,9 +910,19 @@ aspect_format(VkFormat fmt, VkImageAspectFlags aspect)
  * same compression class, and should roundtrip lossless (minifloat formats are
  * the unfortunate exception).
  */
-static enum pipe_format
-canonical_format_pipe(enum pipe_format fmt)
+enum pipe_format
+hk_canonical_copy_format_pipe(enum pipe_format fmt)
 {
+   /* Single-plane packed 4:2:2 formats are 2x1-blocked without an AIL pixel
+    * format entry. Map each 4- or 8-byte block to a raw integer word format
+    * so AGX2 compute meta-copies address blocks through view_denominator(). */
+   if (util_format_description(fmt)->layout == UTIL_FORMAT_LAYOUT_SUBSAMPLED) {
+      unsigned size_B = util_format_get_blocksize(fmt);
+      assert(size_B == 4 || size_B == 8);
+
+      return size_B == 8 ? PIPE_FORMAT_R32G32_UINT : PIPE_FORMAT_R32_UINT;
+   }
+
    assert(ail_is_valid_pixel_format(fmt));
 
    if (util_format_is_compressed(fmt)) {
@@ -950,6 +960,12 @@ canonical_format_pipe(enum pipe_format fmt)
    assert(channels < ARRAY_SIZE(map) && "all valid channels handled");
    assert(map[channels] != PIPE_FORMAT_NONE && "all valid channels handled");
    return map[channels];
+}
+
+static enum pipe_format
+canonical_format_pipe(enum pipe_format fmt)
+{
+   return hk_canonical_copy_format_pipe(fmt);
 }
 
 /* An uncompressed view of a blocked image has its extent divided by the block
