@@ -210,6 +210,28 @@ test_hoist_chain(void)
    ralloc_free(b.shader);
 }
 
+/* Only a speculatable load can run before the branch. Give the two
+ * copies the same dominating address so the access flag decides. */
+static void
+test_load_speculation(bool speculate)
+{
+   struct inputs in;
+   nir_builder b = start("load_speculation", &in);
+   nir_def *addr = nir_u2u64(&b, in.x);
+   unsigned access = speculate ? ACCESS_CAN_SPECULATE : 0;
+
+   push_if(&b, &in);
+   nir_load_global_constant(&b, 1, 32, addr, .align_mul = 4, .access = access);
+   nir_pop_if(&b, NULL);
+   nir_def *after =
+      nir_load_global_constant(&b, 1, 32, addr, .align_mul = 4, .access = access);
+   nir_block *following = block_of(after);
+
+   CHECK(run(b.shader, "load speculation") == (unsigned)speculate);
+   CHECK(block_of(after) == (speculate ? in.before : following));
+   ralloc_free(b.shader);
+}
+
 /* Equal constants, different expressions: nothing moves, and the user inside
  * the conditional has a constant of its own again afterwards. */
 static void
@@ -243,6 +265,8 @@ main(void)
    test_hoist_past_jump(nir_jump_continue);
    test_hoist_past_jump(nir_jump_break);
    test_hoist_chain();
+   test_load_speculation(false);
+   test_load_speculation(true);
    test_nothing_repeated();
 
    if (failures) {
