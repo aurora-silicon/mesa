@@ -655,6 +655,16 @@ struct agx_shader_key {
     * compiling threads read. */
    bool g17p_native_uniforms;
 
+   /* Preflight checks applied right after compiling a native AGX3 constant
+    * program (preamble) and before compiling the main program, so an
+    * unlaunchable constant program fails fast without compiling the main
+    * shader body.
+    */
+   bool agx3_cprog_require_qualified;
+   bool agx3_cprog_reject_tex_state;
+   uint32_t agx3_cprog_max_spill_B;
+   uint32_t agx3_cprog_max_local_B;
+
    /* G17P uniform DMA: copy constant-index loads into driver-published
     * uniform ranges (agx_shader_info::agx3_uniform_dma) when they read
     * through the 64-bit pointer uniform at g17p_dma_root (the root table) or
@@ -871,6 +881,22 @@ bool agx_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
 #define AGX3_CPROG_FS_STATIC_SPILL_MAX_B 4096u
 #define AGX3_CPROG_FS_STATIC_SPILL_VERSION 2u
 bool agx3_cprog_static_spill_info_valid(const struct agx_shader_info *info);
+
+/* The bounded native CProg shape graphics and G17P compute stages admit:
+ * imported uniform inputs stored in, and exactly filling, the preamble's TPS
+ * frame (or a certified static-spill frame), with a known staging footprint. */
+static inline bool
+agx3_native_cprog_qualified(const struct agx_shader_info *info)
+{
+   return info->has_preamble && info->preamble_size &&
+          info->agx3_preamble_staging_known && info->nr_preamble_gprs &&
+          info->nr_preamble_gprs <= 256 &&
+          (info->preamble_scratch_size ==
+              info->agx3_preamble_inputs.storage_bytes ||
+           agx3_cprog_static_spill_info_valid(info)) &&
+          (!!info->agx3_preamble_inputs.count ==
+           info->agx3_preamble_tps_inputs);
+}
 
 struct blob;
 
