@@ -1121,8 +1121,7 @@ agx_unpack_integer_8_agx3(agx_builder *b, agx_index dest,
     * widen, 32-bit shift, re-narrow and mask of the form below per byte. */
    const bool agx3b =
       b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
-   if (agx3b || (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-                 !b->shader->key->dev.emit_agx3d)) {
+   if (agx3b || b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
       const agx_index count = agx_immediate(8);
       for (unsigned i = 0; i < nr_channels; ++i) {
          channels[i] = (i & 1) ? agx_ushr(b, halfs[i / 2], count)
@@ -2682,11 +2681,10 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
        * 0xff and shifts high lanes by 8 (and a trailing odd lane is truncated
        * to 8 bits by device_store), so bypass a redundant u2u8 0xff mask. */
       const unsigned nr = nir_src_num_components(instr->src[0]);
-      const bool bypass_u2u8 = !b->shader->key->dev.emit_agx3d;
       agx_index channels[4] = {agx_null()};
       for (unsigned i = 0; i < nr; ++i) {
          nir_scalar sc_val = nir_scalar_resolved(instr->src[0].ssa, i);
-         if (bypass_u2u8 && nir_scalar_is_alu(sc_val) &&
+         if (nir_scalar_is_alu(sc_val) &&
              nir_scalar_alu_op(sc_val) == nir_op_u2u8) {
             nir_scalar wide = nir_scalar_chase_alu_src(sc_val, 0);
             if (!nir_scalar_is_const(wide) && !nir_scalar_is_undef(wide) &&
