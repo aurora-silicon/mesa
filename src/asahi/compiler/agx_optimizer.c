@@ -1203,17 +1203,23 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
        I->op != AGX_OPCODE_FMUL)
       return false;
 
-   /* M5 (AGX3C): an f16-destination ADD/FMA fed by an immediate has no
-    * grounded encoding -- the packer refuses `ffma d16, r32, #imm16, r32`
-    * (RayTracedGL1's IndirectInit raygen). Keep the explicit narrowing move in
-    * that case only; register-only producers still fold. */
+   /* M5 (AGX3C): allow folding f2f16 into immediate-bearing FADD/FFMA shapes
+    * that have grounded single-instruction narrowing encodings
+    * (agx3c_native_narrow_imm_falu). Keep the explicit move for ungrounded
+    * shapes (e.g. two-immediate-multiplier FFMA or non-FADD/FFMA immediate
+    * producers). G18G returned false above. */
    if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        I->dest[0].size == AGX_SIZE_32 && use->dest[0].size == AGX_SIZE_16 &&
        I->op != AGX_OPCODE_FMUL) {
+      bool has_imm = false;
       agx_foreach_src(I, s) {
          if (I->src[s].type == AGX_INDEX_IMMEDIATE)
-            return false;
+            has_imm = true;
       }
+      if (has_imm &&
+          (I->no_contraction || use->no_contraction ||
+           !agx3c_native_narrow_imm_falu(I, false)))
+         return false;
    }
 
    /* ...and that narrowing FMUL takes plain unsaturated registers only: a
@@ -1244,6 +1250,7 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
 
    /* saturate(saturate(x)) = saturate(x) */
    I->saturate |= use->saturate;
+   I->no_contraction |= use->no_contraction;
    I->dest[0] = use->dest[0];
    return true;
 }
