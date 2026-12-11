@@ -953,8 +953,8 @@ agx_g18g_index_order_offsets(const enum pipe_format *formats,
 }
 
 struct agx_tilebuffer_layout
-agx_build_tilebuffer_layout_g18_mixed(const enum pipe_format *formats,
-                                      uint8_t nr_cbufs)
+agx_build_tilebuffer_layout_g18_mixed_layered(const enum pipe_format *formats,
+                                              uint8_t nr_cbufs, bool layered)
 {
    uint8_t offset_B[AGX_MAX_RENDER_TARGETS];
    unsigned active;
@@ -964,7 +964,7 @@ agx_build_tilebuffer_layout_g18_mixed(const enum pipe_format *formats,
 
    struct agx_tilebuffer_layout tib = {
       .nr_samples = 1,
-      .layered = false,
+      .layered = layered,
       .sample_size_B = sample_B,
       .max_sample_size_B = sample_B,
       .max_bytes_per_tile = MAX2(sample_B * 32 * 32, 32768),
@@ -982,31 +982,41 @@ agx_build_tilebuffer_layout_g18_mixed(const enum pipe_format *formats,
    return tib;
 }
 
+struct agx_tilebuffer_layout
+agx_build_tilebuffer_layout_g18_mixed(const enum pipe_format *formats,
+                                      uint8_t nr_cbufs)
+{
+   return agx_build_tilebuffer_layout_g18_mixed_layered(formats, nr_cbufs,
+                                                        false);
+}
+
 /* The layout and allocation an a42c45c7-era G18 single-sample render builds
  * for these formats, to keep the RGBA8/R32 word and RGBA32/RG32 paths in sole
  * charge of what they already admit. */
 static bool
 agx_g18g_owned_by_existing_path(const enum pipe_format *formats,
-                                unsigned nr_cbufs)
+                                unsigned nr_cbufs, bool layered)
 {
-   /* agx_gallium_tilebuffer_layout's raw32 budget: two to eight resident
-    * RGBA32 attachments of any type. */
-   unsigned active = 0;
-   bool raw32 = true;
-   for (unsigned rt = 0; rt < nr_cbufs && rt < AGX_MAX_RENDER_TARGETS; ++rt) {
-      const enum pipe_format f = formats[rt];
-      if (f == PIPE_FORMAT_NONE)
-         continue;
-      raw32 &= f == PIPE_FORMAT_R32G32B32A32_FLOAT ||
-               f == PIPE_FORMAT_R32G32B32A32_SINT ||
-               f == PIPE_FORMAT_R32G32B32A32_UINT;
-      active++;
+   if (!layered) {
+      /* agx_gallium_tilebuffer_layout's raw32 budget: two to eight resident
+       * RGBA32 attachments of any type. */
+      unsigned active = 0;
+      bool raw32 = true;
+      for (unsigned rt = 0; rt < nr_cbufs && rt < AGX_MAX_RENDER_TARGETS; ++rt) {
+         const enum pipe_format f = formats[rt];
+         if (f == PIPE_FORMAT_NONE)
+            continue;
+         raw32 &= f == PIPE_FORMAT_R32G32B32A32_FLOAT ||
+                  f == PIPE_FORMAT_R32G32B32A32_SINT ||
+                  f == PIPE_FORMAT_R32G32B32A32_UINT;
+         active++;
+      }
+      if (raw32 && active >= 2 && active <= AGX_MAX_RENDER_TARGETS)
+         return true;
    }
-   if (raw32 && active >= 2 && active <= AGX_MAX_RENDER_TARGETS)
-      return true;
 
    const struct agx_tilebuffer_layout sorted =
-      agx_build_tilebuffer_layout_with_limits(formats, nr_cbufs, 1, false, 0,
+      agx_build_tilebuffer_layout_with_limits(formats, nr_cbufs, 1, layered, 0,
                                               32768, 1024);
    return agx_g18g_word_mrt_mask(&sorted) || agx_g18g_raw32_mrt_mask(&sorted);
 }
@@ -1016,7 +1026,7 @@ agx_g18g_native_mixed_tile_bytes(const enum pipe_format *formats,
                                  unsigned nr_cbufs, unsigned nr_samples,
                                  bool layered, bool kernel_native_samples)
 {
-   if (nr_samples != 1 || layered)
+   if (nr_samples != 1)
       return 0;
 
    for (unsigned rt = 0; rt < nr_cbufs && rt < AGX_MAX_RENDER_TARGETS; ++rt) {
@@ -1030,9 +1040,11 @@ agx_g18g_native_mixed_tile_bytes(const enum pipe_format *formats,
    const unsigned end =
       agx_g18g_index_order_offsets(formats, nr_cbufs, offset_B, &active);
    const unsigned sample_B = ALIGN_POT(end, 8);
-   if (active < 2 || active > AGX_MAX_RENDER_TARGETS || sample_B > 128 ||
+   const unsigned max_sample_B = layered ? 32 : 128;
+   if (active < 2 || active > AGX_MAX_RENDER_TARGETS ||
+       sample_B > max_sample_B ||
        !agx_g18g_kernel_admits_tile(sample_B, kernel_native_samples) ||
-       agx_g18g_owned_by_existing_path(formats, nr_cbufs))
+       agx_g18g_owned_by_existing_path(formats, nr_cbufs, layered))
       return 0;
 
    return sample_B * 32 * 32;
@@ -1042,7 +1054,8 @@ static unsigned
 agx_g18g_native_mixed_layout_mask(const struct agx_tilebuffer_layout *tib)
 {
    if (!tib || tib->nr_samples != 1 || tib->tile_size != 32 * 32 ||
-       tib->layered || agx_tilebuffer_spills(tib))
+       (tib->layered && tib->sample_size_B > 32) ||
+       agx_tilebuffer_spills(tib))
       return 0;
 
    unsigned mask = 0;
@@ -1074,7 +1087,8 @@ agx_g18g_native_mixed_mask(const struct agx_tilebuffer_layout *tib)
 {
    const unsigned mask = agx_g18g_native_mixed_layout_mask(tib);
    if (!mask || agx_g18g_owned_by_existing_path(tib->logical_format,
-                                                AGX_MAX_RENDER_TARGETS))
+                                                AGX_MAX_RENDER_TARGETS,
+                                                tib->layered))
       return 0;
    return mask;
 }

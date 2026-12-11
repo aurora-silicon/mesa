@@ -4300,28 +4300,31 @@ hk_tilebuffer_layout(const struct hk_device *dev, const VkFormat *vk_formats,
    const bool imageblock = agx_chip_native_imageblock(dev->dev.chip);
    const bool hal300 = agx_chip_hal300_path(dev->dev.chip);
    const bool m5 = agx_chip_g17_m5(dev->dev.chip);
-   if (dev->dev.chip == AGX_CHIP_G18G && samples == 1 && !layered) {
-      bool raw32 = true;
-      unsigned active = 0;
-      for (unsigned rt = 0; rt < count; ++rt) {
-         const enum pipe_format f = formats[rt];
-         if (f == PIPE_FORMAT_NONE)
-            continue;
-         raw32 &= f == PIPE_FORMAT_R32G32B32A32_FLOAT ||
-                  f == PIPE_FORMAT_R32G32B32A32_SINT ||
-                  f == PIPE_FORMAT_R32G32B32A32_UINT;
-         active++;
-      }
-      raw32 &= active >= 2 && active <= 8;
-      if (raw32) {
-         return agx_build_tilebuffer_layout_resident(
-            formats, count, samples, layered, 128, 131072, 1024, resident_mask);
+   if (dev->dev.chip == AGX_CHIP_G18G && samples == 1) {
+      if (!layered) {
+         bool raw32 = true;
+         unsigned active = 0;
+         for (unsigned rt = 0; rt < count; ++rt) {
+            const enum pipe_format f = formats[rt];
+            if (f == PIPE_FORMAT_NONE)
+               continue;
+            raw32 &= f == PIPE_FORMAT_R32G32B32A32_FLOAT ||
+                     f == PIPE_FORMAT_R32G32B32A32_SINT ||
+                     f == PIPE_FORMAT_R32G32B32A32_UINT;
+            active++;
+         }
+         raw32 &= active >= 2 && active <= 8;
+         if (raw32) {
+            return agx_build_tilebuffer_layout_resident(
+               formats, count, samples, layered, 128, 131072, 1024, resident_mask);
+         }
       }
       const bool kernel_native_samples =
          !!(dev->dev.params.features & DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES);
       if (agx_g18g_native_mixed_tile_bytes(formats, count, samples, layered,
                                            kernel_native_samples)) {
-         return agx_build_tilebuffer_layout_g18_mixed(formats, count);
+         return agx_build_tilebuffer_layout_g18_mixed_layered(formats, count,
+                                                              layered);
       }
    }
    if (dev->dev.chip == AGX_CHIP_G18G && (samples == 2 || samples == 4) &&

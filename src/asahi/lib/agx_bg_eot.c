@@ -668,7 +668,9 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
                               ? agx_g18g_word_mrt_mask(&key->tib) |
                                    agx_g18g_raw32_mrt_mask(&key->tib) |
                                    agx_g18g_ms_mrt_mask(&key->tib) |
-                                   agx_g18g_native_mixed_mask(&key->tib)
+                                   (!key->tib.layered
+                                       ? agx_g18g_native_mixed_mask(&key->tib)
+                                       : 0)
                                  : 0;
    /* msaa163: G18G's four-sample tile is resolved at end of tile into the
     * single-sample PBE target, the shape Apple's G18 4x render uses: its

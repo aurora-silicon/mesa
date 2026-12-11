@@ -428,6 +428,9 @@ agx_g18g_native_mixed_tile_bytes(const enum pipe_format *formats,
 struct agx_tilebuffer_layout
 agx_build_tilebuffer_layout_g18_mixed(const enum pipe_format *formats,
                                       uint8_t nr_cbufs);
+struct agx_tilebuffer_layout
+agx_build_tilebuffer_layout_g18_mixed_layered(const enum pipe_format *formats,
+                                              uint8_t nr_cbufs, bool layered);
 /* The attachment mask of a layout built that way (zero otherwise). */
 unsigned
 agx_g18g_native_mixed_mask(const struct agx_tilebuffer_layout *tib);
