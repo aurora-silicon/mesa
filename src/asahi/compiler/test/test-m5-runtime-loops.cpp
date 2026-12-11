@@ -3039,3 +3039,53 @@ TEST(M5RuntimeLoops, Agx3bOuterSpillsKeepUnrolledInnerLoop)
    free(out.binary);
    ralloc_free(b.shader);
 }
+
+TEST(M5RuntimeLoops, G18GUnrollsRuntimeLoopByEight)
+{
+   nir_builder b = compute_shader("g18g-runtime-unroll-8");
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 8);
+
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc =
+      nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_imm_float(&b, 0.0f), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge(&b, i, n));
+      nir_def *v = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, ptr, nir_u2u64(&b, nir_ishl_imm(&b, i, 2))),
+         .align_mul = 4);
+      nir_store_var(&b, acc, nir_fadd(&b, nir_load_var(&b, acc), v), 1);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_store_global(&b, nir_load_var(&b, acc), out_ptr, .align_mul = 4);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G18G);
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.emit_agx3d = true;
+   key.reserved_preamble = 16;
+   key.no_preamble = true;
+
+   struct agx_shader_part out = {};
+   nir_shader *post_opt = NULL;
+   ASSERT_TRUE(agx_compile_shader_nir_capture_ex(b.shader, &key, &out, NULL,
+                                                 &post_opt));
+   ASSERT_NE(out.binary, nullptr);
+   ASSERT_NE(post_opt, nullptr);
+   EXPECT_GE(count_loops(post_opt), 1u);
+   /* 8 fadds in the unrolled main loop (the <8 remainder tail unrolls out). */
+   EXPECT_GE(count_alu_in_loops(post_opt, nir_op_fadd), 8u);
+   ralloc_free(post_opt);
+   free(out.binary);
+   ralloc_free(b.shader);
+}
