@@ -117,7 +117,83 @@ hk_queue_empty_wait_pending(struct hk_device *dev, struct hk_queue *queue)
       return true;
 
    queue->drm.empty_wait_point = 0;
+   queue->drm.empty_wait_external_point = 0;
    return false;
+}
+
+static bool
+hk_queue_has_pending_external_wait(struct hk_device *dev,
+                                   struct hk_queue *queue)
+{
+   if (queue->drm.empty_wait_external_point) {
+      uint64_t done = 0;
+      const bool queried =
+         queue->drm.empty_wait_syncobj &&
+         drmSyncobjQuery(dev->dev.fd, &queue->drm.empty_wait_syncobj, &done,
+                         1) == 0;
+      if (!queried || done < queue->drm.empty_wait_external_point)
+         return true;
+      queue->drm.empty_wait_external_point = 0;
+      if (queue->drm.empty_wait_point && done >= queue->drm.empty_wait_point)
+         queue->drm.empty_wait_point = 0;
+   }
+
+   if (queue->drm.external_wait_point) {
+      if (p_atomic_read(&queue->drm.signalled_value) >=
+          queue->drm.external_wait_point) {
+         queue->drm.external_wait_point = 0;
+      } else {
+         uint64_t done = 0;
+         const bool queried =
+            queue->drm.syncobj &&
+            drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &done, 1) == 0;
+         if (queried && done)
+            hk_queue_note_signalled(queue, done);
+         if (!queried || done < queue->drm.external_wait_point)
+            return true;
+         queue->drm.external_wait_point = 0;
+      }
+   }
+
+   return false;
+}
+
+/* True iff this wait is already signalled on the host OR proven to be
+ * satisfied by a pure device-internal GPU signal on this device (no
+ * unsignalled host/external/event wait in its causal cone). */
+static bool
+hk_wait_host_or_gpu_internal(struct hk_device *dev,
+                             const struct vk_sync_wait *wait)
+{
+   struct vk_sync *sync = wait->sync;
+   if (!sync)
+      return false;
+
+   if (hk_gpu_waits_is_gpu_submitted(dev, sync, wait->wait_value))
+      return true;
+
+   if (!vk_sync_type_is_drm_syncobj(sync->type))
+      return false;
+
+   uint32_t handle = vk_sync_as_drm_syncobj(sync)->syncobj;
+   if (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) {
+      uint64_t point = 0;
+      return drmSyncobjQuery(dev->dev.fd, &handle, &point, 1) == 0 &&
+             point >= wait->wait_value;
+   }
+
+   return drmSyncobjWait(dev->dev.fd, &handle, 1, 0, 0, NULL) == 0;
+}
+
+static bool
+hk_submit_waits_host_or_gpu_internal(struct hk_device *dev,
+                                     const struct vk_queue_submit *submit)
+{
+   for (unsigned i = 0; i < submit->wait_count; ++i) {
+      if (!hk_wait_host_or_gpu_internal(dev, &submit->waits[i]))
+         return false;
+   }
+   return true;
 }
 
 /*
@@ -131,11 +207,15 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
                    struct vk_queue_submit *submit)
 {
    int fd = dev->dev.fd;
+   bool pure_gpu_internal =
+      submit->signal_count > 0 &&
+      !hk_queue_has_pending_external_wait(dev, queue);
 
    /* Transfer unresolved waits into the dedicated empty-wait timeline so they
     * never chain onto queue->drm.syncobj's own in-flight GPU work. */
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       struct vk_sync_wait *wait = &submit->waits[i];
+      const bool wait_internal = hk_wait_host_or_gpu_internal(dev, wait);
       if (hk_gpu_waits_take(dev, NULL, wait->sync, wait->wait_value, NULL))
          continue;
 
@@ -156,6 +236,10 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
 
       queue->drm.empty_wait_value = next_point;
       queue->drm.empty_wait_point = next_point;
+      if (!wait_internal) {
+         pure_gpu_internal = false;
+         queue->drm.empty_wait_external_point = next_point;
+      }
    }
 
    /* A signal on this queue must wait for both all earlier work on
@@ -183,6 +267,9 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       queue->drm.empty_wait_folded_point = queue->drm.empty_wait_point;
    }
 
+   if (submit->signal_count > 0 && !pure_gpu_internal)
+      hk_gpu_waits_taint_signals(dev, submit->signal_count, submit->signals);
+
    /* The signals also cover these waits, which no ordinal names: binary
     * signals get no record. Any wait transferred above is enforced by
     * queue->drm.empty_wait_point on queue->drm.empty_wait_syncobj, which
@@ -192,9 +279,10 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
     * stays ordered on this queue instead of permanently marking the timeline
     * foreign (hk_gpu_waits.h). */
    const unsigned ordered =
-      queue->sync.exact_prior && !queue->sib.used
-         ? HK_GPU_WAITS_ORDERED_TIMELINE
-         : 0;
+      (queue->sync.exact_prior && !queue->sib.used
+          ? HK_GPU_WAITS_ORDERED_TIMELINE
+          : 0) |
+      (pure_gpu_internal ? HK_GPU_WAITS_PURE_GPU_INTERNAL : 0);
    return hk_queue_finish_submit_signals(dev, queue, submit, 0, VK_SUCCESS,
                                          ordered, 0, queue_signal_timeline);
 }
@@ -2249,6 +2337,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    bool any_sync_epoch = false;
    bool has_query_reset = false;
    bool any_oq_ends = false;
+   bool any_uses_events = false;
    uint8_t host_flush_kinds = 0;
    struct hk_cs *uts_cs = NULL;
    unsigned render_rq = 0;
@@ -2320,6 +2409,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          has_query_reset |= cmdbuf->sync.has_gpu_query_reset;
          host_flush_kinds |= cmdbuf->sync.host_flush_kinds;
          any_oq_ends |= cmdbuf->oq_ends.size != 0;
+         any_uses_events |= cmdbuf->state.uses_events;
       }
    }
    if (!same_submit) {
@@ -2329,6 +2419,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          has_query_reset |= cmdbuf->sync.has_gpu_query_reset;
          host_flush_kinds |= cmdbuf->sync.host_flush_kinds;
          any_oq_ends |= cmdbuf->oq_ends.size != 0;
+         any_uses_events |= cmdbuf->state.uses_events;
       }
    }
    if (unlikely(!hk_sync_submit_stream_count_fits(recorded_sq_count))) {
@@ -2615,6 +2706,17 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    }
 
    bool wait_blocks_vtx = own_wait >= 0;
+   /* Check whether all waits of this submission are host-signalled or pure
+    * device-internal GPU waits BEFORE hk_gpu_waits_take() consumes binary
+    * wait records. Skip the external-wait query when this submission carries
+    * no signals, since external_wait_in_flight only governs signal purity. */
+   const bool external_wait_in_flight =
+      submit->signal_count > 0 && hk_queue_has_pending_external_wait(dev, queue);
+   const bool waits_gpu_internal =
+      hk_submit_waits_host_or_gpu_internal(dev, submit);
+   const bool pure_gpu_internal =
+      !external_wait_in_flight && waits_gpu_internal && !any_uses_events && !bound;
+
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       const VkPipelineStageFlags2 wait_stages = submit->waits[i].stage_mask;
       const bool stages_block_vtx =
@@ -2684,6 +2786,12 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             queue->drm.timeline_value);
       }
    }
+
+   /* An in-flight vkCmdWaitEvents may synchronize with a host vkSetEvent after
+    * host vkGetQueryPoolResults: block host timestamp-reset elision across
+    * the device until this submission retires. */
+   if (unlikely(any_uses_events))
+      hk_query_stamps_note_untracked_access(dev, queue, queue->drm.timeline_value);
 
    /* Opt-in frame anatomy profiler (HK_FRAME_ANATOMY): NULL unless enabled
     * and this submit is sampled, so the hooks below cost one NULL test. */
@@ -3594,10 +3702,14 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                                 !kernel_cumulative;
    /* The ordinals cover the signals on the primary kernel queue. */
    const unsigned signals_ordered =
-      gpu_waits_ok && !sib_target ? HK_GPU_WAITS_ORDERED_ALL : 0;
+      (gpu_waits_ok && !sib_target ? HK_GPU_WAITS_ORDERED_ALL : 0) |
+      (pure_gpu_internal ? HK_GPU_WAITS_PURE_GPU_INTERNAL : 0);
    const bool completion_eligible =
       (cumulative_signals || queue->sync.serialize) &&
       (!sib_target || kernel_cumulative);
+
+   if (has_signals && !pure_gpu_internal)
+      hk_gpu_waits_taint_signals(dev, submit->signal_count, submit->signals);
 
    uint64_t gpu_waits_token = 0;
    if (has_signals && !forward_signals)
@@ -3665,6 +3777,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          queue->drm.last_query_reset_point = queue->drm.timeline_value;
       if (tail_raised)
          queue->drm.last_tail_point = queue->drm.timeline_value;
+      if (!waits_gpu_internal)
+         queue->drm.external_wait_point = queue->drm.timeline_value;
    }
    if (queue->sib.count > 1 && result == VK_SUCCESS) {
       queue->sib.submitted[sib_target][HK_SYNC_VDM] += nr_vdm;
@@ -10056,12 +10170,172 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
    return result;
 }
 
+#define HK_HOST_QRESET_MAX_PER_SUBMIT 16u
+
+static bool
+hk_cmd_is_barrierless_empty(const struct hk_cmd_buffer *cmd)
+{
+   if (!hk_pack_is_empty_bridge(cmd))
+      return false;
+
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         if (cmd->sync.req[k][sq].prior)
+            return false;
+      }
+   }
+
+   return true;
+}
+
+static const char *
+hk_host_qreset_conflict_name(enum hk_host_qreset_conflict reason)
+{
+   switch (reason) {
+   case HK_HOST_QRESET_OK:
+      return "ok";
+   case HK_HOST_QRESET_CONFLICT_UNAVAILABLE:
+      return "unavailable";
+   case HK_HOST_QRESET_CONFLICT_STAMP:
+      return "stamp";
+   case HK_HOST_QRESET_CONFLICT_GPU_ACCESS:
+      return "gpu_access";
+   case HK_HOST_QRESET_CONFLICT_BUDGET:
+      return "budget";
+   default:
+      return "unknown";
+   }
+}
+
+/* Spec-strict host-side elision of a leading prefix of pure
+ * VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool command buffers. When every wait
+ * semaphore of the submission (and any prior empty-wait on this queue) is
+ * already signalled on the host, and no in-flight kernel stamp write (WAW) or
+ * GPU query access (WAR/WAW) on any queue overlaps the prefix's reset ranges,
+ * write LIBAGX_QUERY_UNAVAILABLE directly into the coherent UMA timestamp pool
+ * BO and publish with a release fence before submitting any remaining command
+ * buffers (or forwarding signals via queue_submit_empty() if the entire
+ * submission was elided).
+ *
+ * Only a leading prefix (command buffers 0..prefix-1 before any non-reset
+ * command buffer) is ever elided, so later command buffers in the same
+ * submission always execute strictly after the host resets. */
+VkResult
+hk_queue_try_host_reset_submit(struct hk_device *dev, struct hk_queue *queue,
+                               struct vk_queue_submit *submit,
+                               unsigned *elided_prefix, bool *untouched)
+{
+   *elided_prefix = 0;
+
+   if (!dev || !queue || !submit || !submit->command_buffer_count ||
+       submit->buffer_bind_count || submit->image_bind_count ||
+       submit->image_opaque_bind_count || submit->is_protected ||
+       dev->dev.is_virtio || (dev->dev.debug & AGX_DBG_TRACE) ||
+       !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) ||
+       !dev->query_stamps.ready)
+      return VK_SUCCESS;
+
+   struct hk_ts_query_reset resets[HK_HOST_QRESET_MAX_PER_SUBMIT];
+   unsigned total_resets = 0;
+   uint64_t total_queries = 0;
+   unsigned prefix = 0;
+   for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
+      const struct hk_cmd_buffer *cmd =
+         (const struct hk_cmd_buffer *)submit->command_buffers[i];
+      if (hk_cmd_is_pure_ts_qreset(cmd)) {
+         if (cmd->ts_qreset_inline_count >
+             HK_HOST_QRESET_MAX_PER_SUBMIT - total_resets)
+            break;
+         for (unsigned j = 0; j < cmd->ts_qreset_inline_count; ++j) {
+            resets[total_resets++] = cmd->ts_qreset_inline[j];
+            total_queries += cmd->ts_qreset_inline[j].query_count;
+         }
+         prefix = i + 1;
+         continue;
+      }
+      if (hk_cmd_is_barrierless_empty(cmd)) {
+         prefix = i + 1;
+         continue;
+      }
+      break;
+   }
+   if (!total_resets)
+      return VK_SUCCESS;
+
+   if (hk_queue_has_pending_external_wait(dev, queue)) {
+      if (unlikely(dev->frame_anatomy)) {
+         hk_frame_anatomy_note(
+            dev, "host_qreset fallback reason=ext_wait_queue prefix=%u/%u resets=%u",
+            prefix, submit->command_buffer_count, total_resets);
+      }
+      return VK_SUCCESS;
+   }
+
+   if (!hk_submit_waits_host_or_gpu_internal(dev, submit)) {
+      if (unlikely(dev->frame_anatomy)) {
+         hk_frame_anatomy_note(
+            dev,
+            "host_qreset fallback reason=wait_pending prefix=%u/%u resets=%u waits=%u",
+            prefix, submit->command_buffer_count, total_resets,
+            submit->wait_count);
+      }
+      return VK_SUCCESS;
+   }
+
+   enum hk_host_qreset_conflict reason = HK_HOST_QRESET_OK;
+   if (hk_query_stamps_host_reset_conflict(dev, resets, total_resets, &reason)) {
+      if (unlikely(dev->frame_anatomy)) {
+         hk_frame_anatomy_note(
+            dev, "host_qreset fallback reason=%s prefix=%u/%u resets=%u",
+            hk_host_qreset_conflict_name(reason), prefix,
+            submit->command_buffer_count, total_resets);
+      }
+      return VK_SUCCESS;
+   }
+
+   hk_host_reset_timestamp_queries(resets, total_resets);
+
+   if (unlikely(dev->frame_anatomy)) {
+      hk_frame_anatomy_note(
+         dev, "host_qreset elided prefix=%u/%u resets=%u queries=%" PRIu64,
+         prefix, submit->command_buffer_count, total_resets, total_queries);
+   }
+
+   *elided_prefix = prefix;
+   if (prefix == submit->command_buffer_count) {
+      if (untouched)
+         *untouched = false;
+      return queue_submit_empty(dev, queue, submit);
+   }
+   return VK_SUCCESS;
+}
+
 static VkResult
 queue_submit(struct hk_device *dev, struct hk_queue *queue,
              struct vk_queue_submit *submit, bool *untouched)
 {
-   if (submit->command_buffer_count <= 1)
-      return queue_submit_segment(dev, queue, submit, true, untouched);
+   unsigned host_reset_prefix = 0;
+   VkResult host_reset_res = hk_queue_try_host_reset_submit(
+      dev, queue, submit, &host_reset_prefix, untouched);
+   if (host_reset_prefix == submit->command_buffer_count && host_reset_prefix > 0)
+      return host_reset_res;
+
+   struct vk_queue_submit trimmed;
+   if (host_reset_prefix > 0) {
+      trimmed = *submit;
+      trimmed.command_buffers = submit->command_buffers + host_reset_prefix;
+      trimmed.command_buffer_count =
+         submit->command_buffer_count - host_reset_prefix;
+      submit = &trimmed;
+   }
+
+   if (submit->command_buffer_count <= 1) {
+      VkResult result =
+         queue_submit_segment(dev, queue, submit, true, untouched);
+      if (result != VK_SUCCESS && host_reset_prefix > 0 && untouched)
+         *untouched = false;
+      return result;
+   }
    bool needs_split = false;
    for (unsigned i = 1; i < submit->command_buffer_count; ++i) {
       const struct hk_cmd_buffer *cmd =
@@ -10071,10 +10345,15 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          break;
       }
    }
-   if (!needs_split)
-      return queue_submit_segment(dev, queue, submit, true, untouched);
+   if (!needs_split) {
+      VkResult result =
+         queue_submit_segment(dev, queue, submit, true, untouched);
+      if (result != VK_SUCCESS && host_reset_prefix > 0 && untouched)
+         *untouched = false;
+      return result;
+   }
 
-   *untouched = true;
+   *untouched = host_reset_prefix == 0;
    unsigned start = 0;
    while (start < submit->command_buffer_count) {
       unsigned end = start + 1;
@@ -10186,11 +10465,13 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    hk_submit_count_heap_slots(dev, submit->command_buffers,
                               submit->command_buffer_count);
 
+   const uint64_t prev_timeline = queue->drm.timeline_value;
    bool untouched;
    VkResult result = queue_submit(dev, queue, submit, &untouched);
    if (result != VK_SUCCESS && !untouched)
       result = vk_queue_set_lost(&queue->vk, "Submit failed");
-   else if (result == VK_SUCCESS && has_compute)
+   else if (result == VK_SUCCESS && has_compute &&
+            queue->drm.timeline_value > prev_timeline)
       hk_compute_kick_note(dev, queue);
 
    if (dev->dev.debug & AGX_DBG_SYNC) {

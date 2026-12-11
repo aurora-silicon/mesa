@@ -433,12 +433,18 @@ struct hk_device {
    /* In-flight kernel host writes to bound timestamp buffers (timestamp
     * queries and stamped occlusion availability slots), used to emit
     * DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS on compute commands whose query
-    * accesses are disjoint from every pending host write. */
+    * accesses are disjoint from every pending host write, plus in-flight GPU
+    * query memory accesses (copies, resets, timestamp copies, events) used to
+    * guard host-side elision of standalone timestamp query resets against both
+    * WAW and WAR hazards. */
    struct {
       bool ready;
       bool oom;
-      /* Atomic mirror of pending element count for lock-free empty checks. */
+      bool gpu_access_oom;
+      /* Atomic mirrors of pending / gpu_access element counts for lock-free
+       * empty checks. */
       uint32_t pending_count;
+      uint32_t gpu_access_count;
       simple_mtx_t lock;
       struct util_dynarray pending;
       /* Open-addressed index into pending[] keyed on (handle, offset_B, queue):
@@ -447,6 +453,9 @@ struct hk_device {
       size_t slot_cap;
       size_t prune_threshold;
       size_t updates_since_prune;
+      struct util_dynarray gpu_access;
+      size_t gpu_access_prune_threshold;
+      size_t gpu_access_updates_since_prune;
    } query_stamps;
 
    /* Device-wide slab allocator for VkEvent status words, bound once per slab
