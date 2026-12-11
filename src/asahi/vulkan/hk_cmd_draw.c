@@ -4798,7 +4798,7 @@ hk_m5_pass_merge_refusal_ex(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
     * pre/post-graphics streams, heap use or start timestamps attached. An end
     * timestamp stays on the merged stream and latches when the merged pass
     * finishes, which still satisfies Vulkan's after-all-prior-commands rule. */
-   const char *why = !agx_chip_native_or_m5(dev->dev.chip) ? "chip"
+   const char *why = !hk_pass_merge_supported(dev->dev.chip) ? "chip"
                      : cmd->in_meta                          ? "meta"
                      : cs->stats.cmds == 0                   ? "no draws"
                      : cmd->sync.pass_vdm != cs              ? "split pass"
@@ -7641,7 +7641,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       continuable || !cs ? refusal
                          : hk_m5_pass_merge_refusal_ex(cmd, cs, true, true);
    const bool suspend_resumable =
-      agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip) &&
+      hk_pass_merge_supported(hk_cmd_buffer_device(cmd)->dev.chip) &&
       (render->flags & VK_RENDERING_SUSPENDING_BIT) && !cmd->in_meta && cs &&
       cs == render->zls_first_cs && cmd->sync.pass_vdm == cs &&
       cs->stats.cmds > 0 && !cmd->current_cs.pre_gfx &&
