@@ -12779,17 +12779,16 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    /* A TES likewise has a hardware vertex variant and a CDM variant, so its
     * native queries are lowered per variant in hk_compile_nir().
     */
-   /* A GS on the M5 software traversal waits for the split too: lowered
-    * before it, the traversal loop is control flow Poly cannot delete, so an
-    * atomic whose result only guards a query stays in the main kernel and
-    * runs once more than the replayed invocation (hk_nir_lower_gs()).
+   /* A GS on a software traversal (AGX2/generic or M5) waits for the split
+    * too: lowered before it, the traversal loop is control flow Poly cannot
+    * delete, so an atomic whose result only guards a query stays in the main
+    * kernel and runs once more than the replayed invocation
+    * (hk_nir_lower_gs()).
     */
    if (nir->info.ray_queries > 0 &&
+       nir->info.stage != MESA_SHADER_GEOMETRY &&
        !(dev->gen1_native_rq &&
-         (nir->info.stage == MESA_SHADER_GEOMETRY ||
-          nir->info.stage == MESA_SHADER_TESS_EVAL)) &&
-       !(!dev->gen1_native_rq && dev->m5_native_as &&
-         nir->info.stage == MESA_SHADER_GEOMETRY)) {
+         nir->info.stage == MESA_SHADER_TESS_EVAL)) {
       lowered_complex = true;
       if(dev->gen1_native_rq) {
          NIR_PASS(_, nir, nir_opt_ray_queries);
@@ -14764,7 +14763,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       shader->info.fs.reads_layer =
          (nir->info.inputs_read & VARYING_BIT_LAYER) ||
          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_LAYER_ID);
-      if (agx_chip_native_or_m5(dev->dev.chip))
+      if (agx_chip_native_or_m5(dev->dev.chip) ||
+          dev->dev.chip == AGX_CHIP_G18G)
          shader->info.fs.may_kill = hk_fs_may_kill(nir);
    }
    unsigned nr_vbos = 0;
@@ -18239,7 +18239,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
     * never qualifies then. */
    const bool vs_covers_clip_square =
       vs_covers >= 0 ? vs_covers > 0
-                     : agx_chip_native_or_m5(dev->dev.chip) &&
+                     : (agx_chip_native_or_m5(dev->dev.chip) ||
+                        dev->dev.chip == AGX_CHIP_G18G) &&
                           info->stage == MESA_SHADER_VERTEX &&
                           !info->nir->info.io_lowered &&
                           hk_vs_covers_clip_square(info->nir);
@@ -19200,14 +19201,16 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       rq_layout.graphics_stage = dev->gen1_native_graphics_rq;
       const enum poly_gs_side_effects side_effects =
          hk_gs_side_effects_mode(dev->dev.chip);
-      /* M5 software queries are lowered per variant by the split (see
-       * hk_lower_nir_ex()). */
-      const bool m5_gs_queries = !dev->gen1_native_rq && dev->m5_native_as &&
-                                 nir->info.ray_queries > 0;
+      /* Software queries (AGX2/generic and M5) are lowered per variant by the
+       * split (see hk_lower_nir_ex()). */
+      const enum hk_gs_ray_query_mode sw_gs_queries =
+         (!hk_native_rq_profile(dev) && nir->info.ray_queries > 0)
+            ? (dev->m5_native_as ? HK_GS_RAY_QUERY_M5_SW : HK_GS_RAY_QUERY_SW)
+            : HK_GS_RAY_QUERY_NONE;
       if (!hk_nir_lower_gs(nir, &count, &rast, &pre_gs,
                            &count_variant->info.gs,
                            hk_native_rq_profile(dev) ? &rq_layout : NULL,
-                           m5_gs_queries, side_effects, NULL)) {
+                           sw_gs_queries, side_effects, NULL)) {
          ralloc_free(nir);
          ralloc_free(count);
          ralloc_free(rast);
@@ -19225,7 +19228,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       /* A query the main kernel still needs left its traversal stack and ALU
        * there after the frontend preprocessing; give it the same pass as
        * the variants cloned from it. */
-      if (m5_gs_queries)
+      if (sw_gs_queries != HK_GS_RAY_QUERY_NONE)
          agx_preprocess_nir_for_encoding(nir, gs_encoding);
 
       /* The raster variant is a hardware vertex shader. On M5, match the
@@ -20933,7 +20936,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          }
       }
 
-      vs_covers[i] = agx_chip_native_or_m5(dev->dev.chip) &&
+      vs_covers[i] = (agx_chip_native_or_m5(dev->dev.chip) ||
+                      dev->dev.chip == AGX_CHIP_G18G) &&
                      nir->info.stage == MESA_SHADER_VERTEX &&
                      hk_vs_covers_clip_square(nir);
       if (!hk_mesh_task_grid(dev, nir, info->flags)) {

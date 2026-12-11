@@ -2130,3 +2130,81 @@ TEST(FeatureMatchingOpts, UniformDmaBufferRequiresBufferDescriptorAccess)
       ralloc_free(b.shader);
    }
 }
+
+/* Verify that G18G (AGX3C + emit_agx3d) runs agx_nir_opt_forward_merge_loads
+ * and agx_nir_opt_guard_selected_loads cleanly during agx_compile_shader_nir
+ * with zero scratch and eliminates store->load round-trips. */
+TEST(FeatureMatchingOpts, ForwardMergeAndGuardSelectedLoadsG18GCompile)
+{
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.emit_agx3d = true;
+   key.no_preamble = true;
+
+   /* 1. Forward store->load merge on G18G: non-coherent store->load shrinks
+    *    strictly below a coherent store->load that cannot be forwarded. */
+   {
+      auto compile_store_reload = [&](enum gl_access_qualifier acc) -> unsigned {
+         nir_builder b = make_compute("g18g-forward-merge-compile");
+         nir_def *base = load_preamble_base(&b, 1, 64, 0);
+         nir_def *out = load_preamble_base(&b, 1, 64, 4);
+         nir_def *x = nir_load_local_invocation_index(&b);
+         nir_def *v = nir_iadd_imm(&b, x, 7);
+
+         nir_store_agx(&b, v, base, x, .access = acc,
+                       .format = PIPE_FORMAT_R32_UINT);
+         nir_def *ld1 = nir_load_agx(&b, 1, 32, base, x, .access = acc,
+                                     .format = PIPE_FORMAT_R32_UINT);
+         nir_def *ld2 = nir_load_agx(&b, 1, 32, base, x, .access = acc,
+                                     .format = PIPE_FORMAT_R32_UINT);
+         nir_store_agx(&b, nir_iadd(&b, ld1, ld2), out, x,
+                       .format = PIPE_FORMAT_R32_UINT);
+
+         agx_preprocess_nir(b.shader);
+         struct agx_shader_part part = {};
+         EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+         EXPECT_EQ(part.info.scratch_size, 0u);
+         unsigned size = part.info.binary_size;
+         free(part.binary);
+         ralloc_free(b.shader);
+         return size;
+      };
+
+      unsigned forwarded_size = compile_store_reload((enum gl_access_qualifier)0);
+      unsigned coherent_size = compile_store_reload(ACCESS_COHERENT);
+      EXPECT_LT(forwarded_size, coherent_size);
+   }
+
+   /* 2. Guarded selected loads on G18G compute compile cleanly to AGX3D with
+    *    zero scratch after guarding + if_merge + divergence analysis. */
+   {
+      nir_builder b = make_compute("g18g-guard-selected-loads-compile");
+      nir_def *base = load_preamble_base(&b, 1, 64, 0);
+      nir_def *out = load_preamble_base(&b, 1, 64, 4);
+      nir_def *x = nir_load_local_invocation_index(&b);
+      nir_def *y = nir_iadd_imm(&b, x, 1);
+
+      enum gl_access_qualifier acc =
+         (enum gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE);
+      nir_def *base_val = nir_load_agx(&b, 1, 32, base, x, .access = acc,
+                                       .format = PIPE_FORMAT_R32_UINT);
+      nir_def *fallback = nir_imm_int(&b, 0);
+      nir_def *l1 = nir_load_agx(&b, 1, 32, base, y, .access = acc,
+                                 .format = PIPE_FORMAT_R32_UINT);
+      nir_def *l2 = nir_load_agx(&b, 1, 32, base, nir_iadd_imm(&b, x, 2),
+                                 .access = acc, .format = PIPE_FORMAT_R32_UINT);
+      nir_def *c1 = nir_ult_imm(&b, l1, 16);
+      nir_def *c2 = nir_ult_imm(&b, l2, 16);
+      nir_def *sel1 = nir_bcsel(&b, c1, base_val, fallback);
+      nir_def *root = nir_bcsel(&b, c2, sel1, fallback);
+      nir_store_agx(&b, root, out, x, .format = PIPE_FORMAT_R32_UINT);
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
