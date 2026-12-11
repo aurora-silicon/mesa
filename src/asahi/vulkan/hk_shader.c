@@ -18504,6 +18504,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       key_tmp.fs.dynamic_zs_self_dep =
          !key_tmp.fs.zs_self_dep &&
          hk_fs_zs_self_dep_dynamic(dev->vk.physical, state, vk_features);
+      /* The pipeline hash can already have dropped these bits. Keep
+       * driver-generated discards and SampleMask writes after this check
+       * so a no-discard hint from vk_pipeline_stage_fs_may_discard holds.
+       */
       if (!nir->info.fs.uses_discard &&
           !(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK))) {
          key_tmp.fs.static_tests = false;

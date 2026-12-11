@@ -1861,6 +1861,9 @@ vk_get_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_info *
           (info->part_stages[p] & VK_SHADER_STAGE_FRAGMENT_BIT)) {
          const struct vk_pipeline_stage *fs_stage =
             &info->stages[info->stage_to_index[MESA_SHADER_FRAGMENT]];
+         /* A no-discard hint must still hold when the driver builds its
+          * fragment key from NIR, including writes to SampleMask.
+          */
          if (!vk_pipeline_stage_fs_may_discard(fs_stage))
             hash_hints |= VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT;
       }
