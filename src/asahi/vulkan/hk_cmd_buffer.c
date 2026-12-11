@@ -9,6 +9,7 @@
 #include "hk_identity_copy4.h"
 #include "util/format/u_format.h"
 #include "hk_frame_anatomy.h"
+#include "hk_pass_merge.h"
 #include "hk_ppp_state.h"
 #include "hk_sampler_index.h"
 #include "asahi/compiler/agx3_graphics_program.h"
@@ -2049,6 +2050,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    /* M5 records its barriers with the native dependency tracker. */
    if (!agx_chip_native_or_m5(dev->dev.chip)) {
+      if (unlikely(cmd->pass_merge.valid))
+         hk_m5_pass_merge_barrier(cmd, pDependencyInfo);
+
       /* A BY_REGION colour input may stay in this render. The consuming
        * draw checks the bound descriptors and compiled tile-read program
        * before emitting geometry. A failed check splits the render. */
@@ -2098,6 +2102,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
       if (init)
          brl_discard_init_record(cmd, pDependencyInfo, init_dst);
+      if (unlikely(cmd->pass_merge.valid))
+         cmd->pass_merge.sync_epoch = cmd->sync.epoch;
       return;
    }
 
@@ -3013,7 +3019,7 @@ hk_m5_note_push_writes(struct hk_cmd_buffer *cmd, uint32_t count,
                        const VkWriteDescriptorSet *writes)
 {
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   if (!agx_chip_native_or_m5(chip))
+   if (!hk_pass_merge_supported(chip))
       return;
 
    for (uint32_t i = 0; i < count; ++i) {
@@ -3034,7 +3040,7 @@ hk_m5_note_push_template(struct hk_cmd_buffer *cmd,
                          const void *data)
 {
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   if (!agx_chip_native_or_m5(chip))
+   if (!hk_pass_merge_supported(chip))
       return;
 
    for (uint32_t i = 0; i < template->entry_count; ++i) {
