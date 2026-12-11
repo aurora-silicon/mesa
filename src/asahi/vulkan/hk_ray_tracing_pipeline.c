@@ -3901,14 +3901,18 @@ hk_init_ray_tracing_groups(
  * record's handle against its own group, so a kernel dispatched for another
  * group's record retires without tracing; the GPU-side selection in
  * hk_cmd_trace_rays.c dispatches the others with zero threadgroups.
+ *
+ * With `split_float64`, try continuations at any depth.  Without it, a
+ * shallow kernel whose inlining would copy 64-bit float code returns before
+ * inlining with `*copies_float64` set and nothing compiled.
  */
 static VkResult
-hk_compile_rt_kernel(
+hk_compile_rt_kernel_as(
    struct hk_device *dev, struct hk_ray_tracing_pipeline *pipeline,
    const VkRayTracingPipelineCreateInfoKHR *create_info,
    const VkAllocationCallbacks *pAllocator,
    const struct hk_ray_tracing_group *raygen_group,
-   struct hk_rt_kernel *kernel)
+   struct hk_rt_kernel *kernel, bool split_float64, bool *copies_float64)
 {
    struct hk_physical_device *pdev = hk_device_physical(dev);
    struct vk_pipeline_robustness_state rstate;
@@ -3969,18 +3973,25 @@ hk_compile_rt_kernel(
       struct hk_rt_callable_context *, compiler.max_depth + 1);
    compiler.binding_vars = _mesa_pointer_set_create(b->shader);
 
-   /* Deeper pipelines run as continuations unless a ray query or hit object
-    * lives across a call; those keep the inlined megakernel. */
-   if (compiler.max_depth > HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH &&
+   /* Deeper pipelines, and those whose inlined megakernel would copy 64-bit
+    * float code, run as continuations unless a ray query or hit object lives
+    * across a call; those keep the inlined megakernel.  So does a shallow
+    * pipeline whose continuation stack would not fit. */
+   const bool deep = compiler.max_depth > HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH;
+   if ((deep || split_float64) &&
        hk_rt_cont_split(&compiler, b->shader, raygen_group)) {
-      if (compiler.cont_stack_size > HK_RT_CONT_MAX_STACK_SIZE) {
+      if (compiler.cont_stack_size <= HK_RT_CONT_MAX_STACK_SIZE) {
+         compiler.continuation = true;
+         compiler.callable_dispatch = false;
+      } else if (deep) {
          ralloc_free(b->shader);
          return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                           "RT continuation stack of %u bytes exceeds %u",
                           compiler.cont_stack_size, HK_RT_CONT_MAX_STACK_SIZE);
+      } else {
+         compiler.cont = NULL;
+         compiler.sizes = (struct hk_rt_stack_sizes){0};
       }
-      compiler.continuation = true;
-      compiler.callable_dispatch = false;
    }
 
    /* A launch is dispatched in whole workgroups, so the trailing workgroup of
@@ -4043,6 +4054,19 @@ hk_compile_rt_kernel(
    NIR_PASS(_, b->shader, nir_lower_variable_initializers,
             nir_var_function_temp);
    NIR_PASS(_, b->shader, nir_lower_returns);
+
+   /* Inlining copies a stage once per call site, e.g. every hit and miss
+    * stage per traceRayEXT, and each 64-bit float operation in it is later
+    * lowered to a soft-float64 routine of hundreds of instructions.  A
+    * subgroup reduction of a dvec4 in each stage then makes a kernel of over
+    * 400k instructions that takes gigabytes to compile.  Continuations emit
+    * every stage once, so build those instead. */
+   if (!split_float64 && !compiler.continuation &&
+       hk_rt_inlining_copies_float64(b->shader)) {
+      ralloc_free(b->shader);
+      *copies_float64 = true;
+      return VK_SUCCESS;
+   }
 
    /* The AGX backend has no call instruction: every stage was inlined as a
     * NIR function so it could be emitted once and called from several places,
@@ -4200,6 +4224,25 @@ hk_compile_rt_kernel(
 
    return hk_compile_shader(dev, &info, NULL, &dev->vk.enabled_features,
                             pAllocator, &kernel->shader);
+}
+
+static VkResult
+hk_compile_rt_kernel(
+   struct hk_device *dev, struct hk_ray_tracing_pipeline *pipeline,
+   const VkRayTracingPipelineCreateInfoKHR *create_info,
+   const VkAllocationCallbacks *pAllocator,
+   const struct hk_ray_tracing_group *raygen_group,
+   struct hk_rt_kernel *kernel)
+{
+   bool copies_float64 = false;
+   VkResult result =
+      hk_compile_rt_kernel_as(dev, pipeline, create_info, pAllocator,
+                              raygen_group, kernel, false, &copies_float64);
+   if (result == VK_SUCCESS && copies_float64) {
+      result = hk_compile_rt_kernel_as(dev, pipeline, create_info, pAllocator,
+                                       raygen_group, kernel, true, NULL);
+   }
+   return result;
 }
 
 /*
