@@ -8395,15 +8395,23 @@ TEST(NativeForms, Agx3cSelectKeepsExplicitCompareModifiers)
       agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
       agx_index neg_y = agx_temp(b->shader, AGX_SIZE_32);
       agx_fmov_to(b, neg_y, agx_neg(y));
+      agx_index abs_y = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fmov_to(b, abs_y, agx_abs(y));
       agx_instr *sel = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_16),
                                       x, neg_y, agx_immediate(1),
                                       agx_immediate(0), AGX_FCOND_LT);
+      agx_instr *cmp = agx_fcmp_to(b, agx_temp(b->shader, AGX_SIZE_16),
+                                   x, abs_y, AGX_FCOND_LT, false);
       agx_unit_test(b, sel->dest[0]);
+      agx_unit_test(b, cmp->dest[0]);
 
       agx_optimizer_forward(b->shader);
-      const bool skip_fold = encoding == AGX_ISA_ENCODING_AGX3C;
+      const bool skip_fold = encoding == AGX_ISA_ENCODING_AGX3C ||
+                             encoding == AGX_ISA_ENCODING_AGX3D;
       EXPECT_EQ(sel->src[1].neg, !skip_fold);
       EXPECT_EQ(sel->src[1].value, skip_fold ? neg_y.value : y.value);
+      EXPECT_EQ(cmp->src[1].abs, !skip_fold);
+      EXPECT_EQ(cmp->src[1].value, skip_fold ? abs_y.value : y.value);
       ralloc_free(mem);
    }
 }
@@ -9627,119 +9635,125 @@ TEST(NativeForms, AGX3CNegatedCompareMirroring)
       AGX_FCOND_LE, AGX_FCOND_GE, AGX_FCOND_LTN,
    };
 
-   for (unsigned ci = 0; ci < ARRAY_SIZE(conds); ++ci) {
-      for (bool invert : {false, true}) {
-         SCOPED_TRACE(ci);
-         SCOPED_TRACE(invert);
+   for (bool emit_agx3d : {false, true}) {
+      SCOPED_TRACE(emit_agx3d ? "G18G (AGX3D)" : "G17C (AGX3C)");
+      for (unsigned ci = 0; ci < ARRAY_SIZE(conds); ++ci) {
+         for (bool invert : {false, true}) {
+            SCOPED_TRACE(ci);
+            SCOPED_TRACE(invert);
 
-         /* Case 1: non-tied FCMPSEL(-a, -b) -> FCMPSEL(a, b, mirror(fcond))
-          * with zero materialized FMOVs. */
-         {
-            void *mem = ralloc_context(NULL);
-            agx_builder *b = agx_test_builder(mem);
-            agx_shader_key key = {};
-            key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-            key.dev.chip = AGX_CHIP_G17C;
-            b->shader->key = &key;
-            b->shader->stage = MESA_SHADER_COMPUTE;
-
-            agx_index a = agx_mov_imm(b, 32, 0x3f800000);
-            agx_index c = agx_mov_imm(b, 32, 0x40000000);
-            agx_index t = agx_mov_imm(b, 32, 1);
-            agx_index f = agx_mov_imm(b, 32, 2);
-            agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
-            agx_instr *sel =
-               agx_fcmpsel_to(b, dst, agx_neg(a), agx_neg(c), t, f, conds[ci]);
-            sel->invert_cond = invert;
-            agx_unit_test(b, dst);
-
-            agx_lower_m5_alu_operands(b->shader);
-            EXPECT_FALSE(sel->src[0].neg);
-            EXPECT_FALSE(sel->src[1].neg);
-            EXPECT_EQ(sel->src[0].value, a.value);
-            EXPECT_EQ(sel->src[1].value, c.value);
-            EXPECT_EQ(sel->fcond, mirrored[ci]);
-            EXPECT_EQ(sel->invert_cond, invert);
-
-            unsigned fmovs = 0;
-            agx_foreach_instr_global(b->shader, I)
-               fmovs += I->op == AGX_OPCODE_FADD;
-            EXPECT_EQ(fmovs, 0u);
-            ralloc_free(mem);
-         }
-
-         /* Case 2: FCMP(-a, #c) and BREAK_IF_FCMP(#c, -a) for both nonzero
-          * minifloat (#1.0 = 0x30 -> #-1.0 = 0xb0) and signed zeros
-          * (#+0.0 = 0x00 and #-0.0 = 0x80 -> #+0.0 = 0x00). */
-         for (uint32_t imm : {0x00u, 0x80u, 0x30u, 0xb0u}) {
-            for (bool swap : {false, true}) {
+            /* Case 1: non-tied FCMPSEL(-a, -b) -> FCMPSEL(a, b, mirror(fcond))
+             * with zero materialized FMOVs. */
+            {
                void *mem = ralloc_context(NULL);
                agx_builder *b = agx_test_builder(mem);
                agx_shader_key key = {};
                key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-               key.dev.chip = AGX_CHIP_G17C;
+               key.dev.chip = emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17C;
+               key.dev.emit_agx3d = emit_agx3d;
                b->shader->key = &key;
                b->shader->stage = MESA_SHADER_COMPUTE;
 
                agx_index a = agx_mov_imm(b, 32, 0x3f800000);
-               agx_index k = agx_immediate(imm);
-               agx_index dst = agx_temp(b->shader, AGX_SIZE_16);
-               agx_instr *cmp = agx_fcmp_to(
-                  b, dst, swap ? k : agx_neg(a), swap ? agx_neg(a) : k,
-                  conds[ci], invert);
-               agx_instr *brk = agx_break_if_fcmp(
-                  b, swap ? k : agx_neg(a), swap ? agx_neg(a) : k, 1,
-                  invert, conds[ci], b->cursor.block);
+               agx_index c = agx_mov_imm(b, 32, 0x40000000);
+               agx_index t = agx_mov_imm(b, 32, 1);
+               agx_index f = agx_mov_imm(b, 32, 2);
+               agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+               agx_instr *sel =
+                  agx_fcmpsel_to(b, dst, agx_neg(a), agx_neg(c), t, f, conds[ci]);
+               sel->invert_cond = invert;
                agx_unit_test(b, dst);
 
                agx_lower_m5_alu_operands(b->shader);
-               const uint32_t want_imm = (imm & 0x7fu) ? (imm ^ 0x80u) : 0u;
-               for (agx_instr *I : {cmp, brk}) {
-                  EXPECT_FALSE(I->src[0].neg);
-                  EXPECT_FALSE(I->src[1].neg);
-                  EXPECT_EQ(I->src[swap ? 1 : 0].value, a.value);
-                  EXPECT_EQ(I->src[swap ? 0 : 1].type, AGX_INDEX_IMMEDIATE);
-                  EXPECT_EQ(I->src[swap ? 0 : 1].value, want_imm);
-                  EXPECT_EQ(I->fcond, mirrored[ci]);
-                  EXPECT_EQ(I->invert_cond, invert);
-               }
+               EXPECT_FALSE(sel->src[0].neg);
+               EXPECT_FALSE(sel->src[1].neg);
+               EXPECT_EQ(sel->src[0].value, a.value);
+               EXPECT_EQ(sel->src[1].value, c.value);
+               EXPECT_EQ(sel->fcond, mirrored[ci]);
+               EXPECT_EQ(sel->invert_cond, invert);
+
+               unsigned fmovs = 0;
+               agx_foreach_instr_global(b->shader, I)
+                  fmovs += I->op == AGX_OPCODE_FADD;
+               EXPECT_EQ(fmovs, 0u);
                ralloc_free(mem);
+            }
+
+            /* Case 2: FCMP(-a, #c) and BREAK_IF_FCMP(#c, -a) for both nonzero
+             * minifloat (#1.0 = 0x30 -> #-1.0 = 0xb0) and signed zeros
+             * (#+0.0 = 0x00 and #-0.0 = 0x80 -> #+0.0 = 0x00). */
+            for (uint32_t imm : {0x00u, 0x80u, 0x30u, 0xb0u}) {
+               for (bool swap : {false, true}) {
+                  void *mem = ralloc_context(NULL);
+                  agx_builder *b = agx_test_builder(mem);
+                  agx_shader_key key = {};
+                  key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+                  key.dev.chip = emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17C;
+                  key.dev.emit_agx3d = emit_agx3d;
+                  b->shader->key = &key;
+                  b->shader->stage = MESA_SHADER_COMPUTE;
+
+                  agx_index a = agx_mov_imm(b, 32, 0x3f800000);
+                  agx_index k = agx_immediate(imm);
+                  agx_index dst = agx_temp(b->shader, AGX_SIZE_16);
+                  agx_instr *cmp = agx_fcmp_to(
+                     b, dst, swap ? k : agx_neg(a), swap ? agx_neg(a) : k,
+                     conds[ci], invert);
+                  agx_instr *brk = agx_break_if_fcmp(
+                     b, swap ? k : agx_neg(a), swap ? agx_neg(a) : k, 1,
+                     invert, conds[ci], b->cursor.block);
+                  agx_unit_test(b, dst);
+
+                  agx_lower_m5_alu_operands(b->shader);
+                  const uint32_t want_imm = (imm & 0x7fu) ? (imm ^ 0x80u) : 0u;
+                  for (agx_instr *I : {cmp, brk}) {
+                     EXPECT_FALSE(I->src[0].neg);
+                     EXPECT_FALSE(I->src[1].neg);
+                     EXPECT_EQ(I->src[swap ? 1 : 0].value, a.value);
+                     EXPECT_EQ(I->src[swap ? 0 : 1].type, AGX_INDEX_IMMEDIATE);
+                     EXPECT_EQ(I->src[swap ? 0 : 1].value, want_imm);
+                     EXPECT_EQ(I->fcond, mirrored[ci]);
+                     EXPECT_EQ(I->invert_cond, invert);
+                  }
+                  ralloc_free(mem);
+               }
             }
          }
       }
-   }
 
-   /* Tied FCMPSEL and .abs comparands must NOT be mirrored. */
-   for (unsigned mode = 0; mode < 2; ++mode) {
-      void *mem = ralloc_context(NULL);
-      agx_builder *b = agx_test_builder(mem);
-      agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G17C;
-      b->shader->key = &key;
-      b->shader->stage = MESA_SHADER_COMPUTE;
+      /* Tied FCMPSEL and .abs comparands must NOT be mirrored. */
+      for (unsigned mode = 0; mode < 2; ++mode) {
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+         key.dev.chip = emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17C;
+         key.dev.emit_agx3d = emit_agx3d;
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
 
-      agx_index a = agx_mov_imm(b, 32, 0x3f800000);
-      agx_index t = agx_mov_imm(b, 32, 1);
-      agx_index f = agx_mov_imm(b, 32, 2);
-      agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
-      agx_instr *sel;
-      if (mode == 0) {
-         agx_index na = agx_neg(a);
-         sel = agx_fcmpsel_to(b, dst, na, agx_immediate(0x30), na,
-                              agx_immediate(0x30), AGX_FCOND_GTN);
-      } else {
-         agx_index abs_neg = agx_neg(agx_abs(a));
-         sel = agx_fcmpsel_to(b, dst, abs_neg, agx_immediate(0x30), t, f,
-                              AGX_FCOND_LT);
+         agx_index a = agx_mov_imm(b, 32, 0x3f800000);
+         agx_index t = agx_mov_imm(b, 32, 1);
+         agx_index f = agx_mov_imm(b, 32, 2);
+         agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *sel;
+         if (mode == 0) {
+            agx_index na = agx_neg(a);
+            sel = agx_fcmpsel_to(b, dst, na, agx_immediate(0x30), na,
+                                 agx_immediate(0x30), AGX_FCOND_GTN);
+         } else {
+            agx_index abs_neg = agx_neg(agx_abs(a));
+            sel = agx_fcmpsel_to(b, dst, abs_neg, agx_immediate(0x30), t, f,
+                                 AGX_FCOND_LT);
+         }
+         agx_unit_test(b, dst);
+         agx_lower_m5_alu_operands(b->shader);
+         EXPECT_EQ(sel->fcond, mode == 0 ? AGX_FCOND_GTN : AGX_FCOND_LT);
+         EXPECT_EQ(sel->src[1].value, 0x30u);
+         EXPECT_FALSE(sel->src[0].neg);
+         EXPECT_NE(sel->src[0].value, a.value); /* materialized via fmov */
+         ralloc_free(mem);
       }
-      agx_unit_test(b, dst);
-      agx_lower_m5_alu_operands(b->shader);
-      EXPECT_EQ(sel->fcond, mode == 0 ? AGX_FCOND_GTN : AGX_FCOND_LT);
-      EXPECT_EQ(sel->src[1].value, 0x30u);
-      EXPECT_FALSE(sel->src[0].neg);
-      EXPECT_NE(sel->src[0].value, a.value); /* materialized via fmov */
-      ralloc_free(mem);
    }
 }
 

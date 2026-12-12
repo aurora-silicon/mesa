@@ -1529,9 +1529,12 @@ TEST_F(Optimizer, G17PBallotOfTwoRegistersKeepsTheComparison)
    ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
 }
 
-/* No AGX3 ballot compare takes a source modifier. A SIMD ballot of a
- * comparison against |y| or -y ballots the opposite comparison against zero
- * instead; a quad ballot keeps the comparison as its boolean. */
+/* No AGX3 ballot compare takes a source modifier. On AGX3B, where FCMP
+ * natively carries .abs/.neg, a SIMD ballot of a comparison against |y| or -y
+ * ballots the opposite comparison against zero and a quad ballot keeps the
+ * comparison as its boolean. On AGX3C (M5 and G18G), FCMP does not fold
+ * .abs/.neg comparands, so the explicit fmov stays intact and the comparison
+ * fuses directly into fcmp_ballot / fcmp_quad_ballot. */
 TEST_F(Optimizer, AGX3BallotOfModifiedComparisonKeepsTheComparison)
 {
    for (enum agx_isa_encoding encoding :
@@ -1557,18 +1560,28 @@ TEST_F(Optimizer, AGX3BallotOfModifiedComparisonKeepsTheComparison)
 
             agx_index modified = negate ? agx_neg(wy) : agx_abs(wy);
             out = agx_temp(expected->shader, AGX_SIZE_32);
-            agx_temp(expected->shader, AGX_SIZE_32);
-            if (quad) {
-               cmp = agx_temp(expected->shader, AGX_SIZE_32);
-               agx_fcmp_to(expected, cmp, wx, modified, AGX_FCOND_LT, false);
-               agx_quad_ballot_to(expected, out, cmp);
+            if (encoding == AGX_ISA_ENCODING_AGX3C) {
+               agx_index exp_rhs = agx_fmov(expected, modified);
+               if (quad)
+                  agx_fcmp_quad_ballot_to(expected, out, wx, exp_rhs,
+                                          AGX_FCOND_LT, false);
+               else
+                  agx_fcmp_ballot_to(expected, out, wx, exp_rhs, AGX_FCOND_LT,
+                                     false);
             } else {
-               agx_temp(expected->shader, AGX_SIZE_16);
-               agx_index opposite = agx_temp(expected->shader, AGX_SIZE_16);
-               agx_fcmp_to(expected, opposite, wx, modified, AGX_FCOND_LT,
-                           true);
-               agx_icmp_ballot_to(expected, out, opposite, agx_zero(),
-                                  AGX_ICOND_UEQ, false);
+               agx_temp(expected->shader, AGX_SIZE_32);
+               if (quad) {
+                  cmp = agx_temp(expected->shader, AGX_SIZE_32);
+                  agx_fcmp_to(expected, cmp, wx, modified, AGX_FCOND_LT, false);
+                  agx_quad_ballot_to(expected, out, cmp);
+               } else {
+                  agx_temp(expected->shader, AGX_SIZE_16);
+                  agx_index opposite = agx_temp(expected->shader, AGX_SIZE_16);
+                  agx_fcmp_to(expected, opposite, wx, modified, AGX_FCOND_LT,
+                              true);
+                  agx_icmp_ballot_to(expected, out, opposite, agx_zero(),
+                                     AGX_ICOND_UEQ, false);
+               }
             }
             agx_unit_test(expected, out);
 
