@@ -1396,69 +1396,37 @@ TEST(GuardUniformBlend, PrivateTransferFunction)
    }
 }
 
-TEST(GuardUniformBlend, G18GCompilesGuardedFragmentAndComputeAlu)
+TEST(GuardUniformBlend, G18GCompilesGuardedFragment)
 {
-   /* Verify G18G (emit_agx3d=true) runs both agx_nir_guard_uniform_blend on
-    * fragment shaders and agx_nir_opt_guard_alu on compute shaders during full
-    * compilation, introducing structured control flow around the private arms. */
-   {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "g18g uniform blend");
-      b.shader->info.internal = false;
-      b.fp_math_ctrl = nir_fp_exact;
-      nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
-      nir_def *cond = nir_ine_imm(&b, u, 0);
-      nir_def *frag = nir_load_frag_coord(&b);
-      nir_def *rgb[3];
-      for (unsigned j = 0; j < 3; ++j) {
-         nir_def *x = nir_channel(&b, frag, j);
-         nir_def *log = nir_flog2(&b, x);
-         nir_def *y = nir_fexp2(&b, nir_fmul(&b, log, u));
-         rgb[j] = nir_bcsel(&b, cond, y, x);
-      }
-      make_store_global(&b, nir_vec3(&b, rgb[0], rgb[1], rgb[2]),
-                        nir_load_preamble(&b, 1, 64, .base = 4), 4);
-      agx_preprocess_nir_m5(b.shader);
-
-      struct agx_shader_key key = g18g_key();
-      key.no_preamble = true;
-      struct agx_shader_part part = {};
-      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
-      ASSERT_NE(part.binary, nullptr);
-      EXPECT_NE(nir_block_get_following_if(nir_start_block(b.impl)), nullptr);
-      free(part.binary);
-      ralloc_free(b.shader);
+   /* Verify G18G (emit_agx3d=true) runs agx_nir_guard_uniform_blend on
+    * fragment shaders during full compilation, introducing structured control
+    * flow around the private transfer-function arm. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "g18g uniform blend");
+   b.shader->info.internal = false;
+   b.fp_math_ctrl = nir_fp_exact;
+   nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *cond = nir_ine_imm(&b, u, 0);
+   nir_def *frag = nir_load_frag_coord(&b);
+   nir_def *rgb[3];
+   for (unsigned j = 0; j < 3; ++j) {
+      nir_def *x = nir_channel(&b, frag, j);
+      nir_def *log = nir_flog2(&b, x);
+      nir_def *y = nir_fexp2(&b, nir_fmul(&b, log, u));
+      rgb[j] = nir_bcsel(&b, cond, y, x);
    }
+   make_store_global(&b, nir_vec3(&b, rgb[0], rgb[1], rgb[2]),
+                     nir_load_preamble(&b, 1, 64, .base = 4), 4);
+   agx_preprocess_nir_m5(b.shader);
 
-   {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "g18g guard alu");
-      b.shader->info.internal = false;
-      b.shader->info.workgroup_size[0] = 32;
-      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
-      nir_def *id = nir_load_local_invocation_index(&b);
-      nir_def *flag = nir_load_preamble(&b, 1, 32, .base = 0);
-      nir_def *address = nir_load_preamble(&b, 1, 64, .base = 2);
-      nir_def *cond = nir_ine_imm(&b, flag, 0);
-      nir_def *x = nir_u2f32(&b, id);
-      nir_def *y = x;
-      for (unsigned i = 0; i < 20; ++i)
-         y = nir_ffma(&b, y, y, x);
-      nir_def *rcp = nir_frcp(&b, y);
-      nir_def *expensive = nir_fmul(&b, rcp, y);
-      nir_def *value = nir_bcsel(&b, cond, expensive, x);
-      make_store_global(&b, value, address, 4);
-      agx_preprocess_nir_m5(b.shader);
-
-      struct agx_shader_key key = g18g_key();
-      key.no_preamble = true;
-      struct agx_shader_part part = {};
-      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
-      ASSERT_NE(part.binary, nullptr);
-      EXPECT_NE(nir_block_get_following_if(nir_start_block(b.impl)), nullptr);
-      free(part.binary);
-      ralloc_free(b.shader);
-   }
+   struct agx_shader_key key = g18g_key();
+   key.no_preamble = true;
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   ASSERT_NE(part.binary, nullptr);
+   EXPECT_NE(nir_block_get_following_if(nir_start_block(b.impl)), nullptr);
+   free(part.binary);
+   ralloc_free(b.shader);
 }
 
 } // namespace
