@@ -894,10 +894,17 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
 
       /* AGX3B's immediate-addend FMA and immediate-operand FMUL forms carry no
        * saturate bit, so keep a constant operand in its register on a saturated
-       * FFMA (addend) or saturated FMUL. */
+       * FFMA (addend) or saturated FMUL. G18G's saturated and f32->f16
+       * narrowing FADD/FMUL/FFMA forms take register/uniform operands only, so
+       * never inline immediates into them. */
       if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           I->saturate &&
           ((I->op == AGX_OPCODE_FFMA && s == 2) || I->op == AGX_OPCODE_FMUL))
+         continue;
+      if (ctx->key && agx_is_g18g(&ctx->key->dev) &&
+          (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
+           I->op == AGX_OPCODE_FMUL) &&
+          (I->saturate || I->dest[0].size == AGX_SIZE_16))
          continue;
 
       agx_instr *def = defs[src.value];
@@ -1143,27 +1150,45 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
       return false;
 
    /* G17P's standalone saturate is an f32add.ep2 of the value and -0.
-    * G18G keeps the same rule for its native narrowing saturate.
     * Pulling that modifier into its producer invents saturated forms for
     * operations such as transcendental functions. AGX3B's 32-bit FFMA, FADD,
     * and FMUL do have saturated forms (except FFMA with an immediate addend
-    * and FMUL with an immediate operand), so a 32-bit clamp of their result
-    * folds into them; every other producer keeps the separate saturate. */
+    * and FMUL with an immediate operand), and G18G encodes saturated 32-bit
+    * and f32->f16 narrowing FFMA, FADD, and FMUL when no operand is an
+    * immediate; every other producer keeps the separate saturate. */
    if (ctx->key &&
        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
         agx_is_g18g(&ctx->key->dev)) &&
-       use->saturate &&
-       !(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-         I->dest[0].size == AGX_SIZE_32 &&
-         use->dest[0].size == AGX_SIZE_32 &&
-         (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
-          I->op == AGX_OPCODE_FMUL) &&
-         !(I->op == AGX_OPCODE_FFMA &&
-           I->src[2].type == AGX_INDEX_IMMEDIATE) &&
-         !(I->op == AGX_OPCODE_FMUL &&
-           (I->src[0].type == AGX_INDEX_IMMEDIATE ||
-            I->src[1].type == AGX_INDEX_IMMEDIATE))))
-      return false;
+       use->saturate) {
+      bool allow_sat = false;
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->dest[0].size == AGX_SIZE_32 &&
+          use->dest[0].size == AGX_SIZE_32 &&
+          (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
+           I->op == AGX_OPCODE_FMUL) &&
+          !(I->op == AGX_OPCODE_FFMA &&
+            I->src[2].type == AGX_INDEX_IMMEDIATE) &&
+          !(I->op == AGX_OPCODE_FMUL &&
+            (I->src[0].type == AGX_INDEX_IMMEDIATE ||
+             I->src[1].type == AGX_INDEX_IMMEDIATE))) {
+         allow_sat = true;
+      } else if (agx_is_g18g(&ctx->key->dev) &&
+                 I->dest[0].size == AGX_SIZE_32 &&
+                 (use->dest[0].size == AGX_SIZE_32 ||
+                  use->dest[0].size == AGX_SIZE_16) &&
+                 (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
+                  I->op == AGX_OPCODE_FMUL)) {
+         allow_sat = true;
+         agx_foreach_src(I, s) {
+            if (I->src[s].type == AGX_INDEX_IMMEDIATE) {
+               allow_sat = false;
+               break;
+            }
+         }
+      }
+      if (!allow_sat)
+         return false;
+   }
 
    /* M5 (AGX3C) encodes reciprocal and reciprocal square root without a
     * saturating form, so a saturate folded into one made the shader
@@ -1198,25 +1223,26 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
    if (I->dest[0].size == AGX_SIZE_16 && use->dest[0].size == AGX_SIZE_32)
       return false;
 
-   /* G17P and G18G only have a corpus-grounded direct f32 operation with an f16
-    * destination for FMUL.  Keep an explicit f32-to-f16 move after ADD/FMA
-    * and the remaining float operations so each rounds exactly once through
-    * the native narrowing form instead of creating an unencodable mixed-width
-    * producer. */
+   /* G17P only has a corpus-grounded direct f32 operation with an f16
+    * destination for FMUL. G18G encodes narrowing f32->f16 destinations for
+    * register-only FADD, FMUL, and FFMA (guarded against immediates below)
+    * while keeping separate f2f16 moves for transcendentals and selects. */
    if (ctx->key &&
-       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        agx_is_g18g(&ctx->key->dev)) &&
        I->dest[0].size == AGX_SIZE_32 && use->dest[0].size == AGX_SIZE_16 &&
-       I->op != AGX_OPCODE_FMUL)
+       ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+         I->op != AGX_OPCODE_FMUL) ||
+        (agx_is_g18g(&ctx->key->dev) &&
+         I->op != AGX_OPCODE_FMUL && I->op != AGX_OPCODE_FADD &&
+         I->op != AGX_OPCODE_FFMA)))
       return false;
 
-   /* M5 (AGX3C): an f16-destination ADD/FMA fed by an immediate has no
-    * grounded encoding -- the packer refuses `ffma d16, r32, #imm16, r32`
+   /* M5 and G18G (AGX3C): an f16-destination ADD/MUL/FMA fed by an immediate
+    * has no grounded encoding -- the packer refuses `ffma d16, r32, #imm16, r32`
     * (RayTracedGL1's IndirectInit raygen). Keep the explicit narrowing move in
     * that case only; register-only producers still fold. */
    if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        I->dest[0].size == AGX_SIZE_32 && use->dest[0].size == AGX_SIZE_16 &&
-       I->op != AGX_OPCODE_FMUL) {
+       (I->op != AGX_OPCODE_FMUL || agx_is_g18g(&ctx->key->dev))) {
       agx_foreach_src(I, s) {
          if (I->src[s].type == AGX_INDEX_IMMEDIATE)
             return false;
