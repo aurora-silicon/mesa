@@ -15785,6 +15785,22 @@ mem_access_size_align_cb(nir_intrinsic_op intrin, uint8_t bytes,
 
    assert(util_is_power_of_two_nonzero(align));
 
+   /* AGX3C has a register-indexed TPS word load, but only static TPS
+    * reads can address a single half. The private frame rounds up to
+    * 16 bytes, so the containing word is in bounds. NIR extracts the
+    * requested half using the original byte offset. */
+   const struct agx_device_key *dev = cb_data;
+   if (intrin == nir_intrinsic_load_scratch && dev &&
+       dev->encoding == AGX_ISA_ENCODING_AGX3C && !dev->emit_agx3d &&
+       !offset_is_const && bytes == 2 && bit_size == 16 && align >= 2) {
+      return (nir_mem_access_size_align){
+         .num_components = 1,
+         .bit_size = 32,
+         .align = 4,
+         .shift = nir_mem_access_shift_method_scalar,
+      };
+   }
+
    if ((bytes & 1) || (align == 1))
       bit_size = 8;
    else if ((bytes & 2) || (align == 2))
@@ -24449,6 +24465,7 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
                   nir_var_function_temp | nir_var_mem_global |
                   nir_var_mem_shared,
          .callback = mem_access_size_align_cb,
+         .cb_data = &key->dev,
       };
       bool mem_access_lowered = false;
       NIR_PASS(mem_access_lowered, nir, nir_lower_mem_access_bit_sizes,
