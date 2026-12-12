@@ -2,10 +2,10 @@
  * SPDX-License-Identifier: MIT
  *
  * Verify that hk_preprocess_nir_internal() lowers read-only constant arrays
- * via nir_opt_large_constants on AGX_CHIP_G18G (compute >= 32 B, vertex and
- * fragment >= AGX_SCRATCH_ARRAY_THRESHOLD_B) instead of falling through to
- * scratch or massive select ladders, while leaving sub-threshold arrays
- * untouched.
+ * via nir_opt_large_constants on AGX_CHIP_G18G (compute > 32 B, vertex and
+ * fragment > AGX_SCRATCH_ARRAY_THRESHOLD_B) instead of falling through to
+ * scratch or massive select ladders, while leaving arrays at or below those
+ * thresholds untouched.
  */
 #include "hk_physical_device.h"
 #include "hk_shader.h"
@@ -125,17 +125,21 @@ main(void)
       .dev.chip = AGX_CHIP_G18G,
    };
 
-   /* Compute lowers read-only constant arrays >= 32 B and leaves smaller ones
-    * as scalar selects. */
+   /* Compute lowers read-only constant arrays above 32 B and leaves arrays at
+    * or below 32 B as scalar selects. */
    check_case(&pdev, MESA_SHADER_COMPUTE, 4, false);
+   check_case(&pdev, MESA_SHADER_COMPUTE, 8, false);
    check_case(&pdev, MESA_SHADER_COMPUTE, 16, true);
    check_case(&pdev, MESA_SHADER_COMPUTE, 128, true);
 
-   /* Vertex and fragment lower read-only constant arrays >= 256 B
-    * (AGX_SCRATCH_ARRAY_THRESHOLD_B) and keep smaller arrays on select ladders. */
+   /* Vertex and fragment lower read-only constant arrays above 256 B
+    * (AGX_SCRATCH_ARRAY_THRESHOLD_B) and keep arrays at or below 256 B on
+    * select ladders. */
    check_case(&pdev, MESA_SHADER_VERTEX, 16, false);
+   check_case(&pdev, MESA_SHADER_VERTEX, 64, false);
    check_case(&pdev, MESA_SHADER_VERTEX, 128, true);
    check_case(&pdev, MESA_SHADER_FRAGMENT, 16, false);
+   check_case(&pdev, MESA_SHADER_FRAGMENT, 64, false);
    check_case(&pdev, MESA_SHADER_FRAGMENT, 128, true);
 
    glsl_type_singleton_decref();
