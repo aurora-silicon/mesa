@@ -391,23 +391,18 @@ TEST_F(HoistLoads, Agx3SameBaseOverlappingOrDynamicKeepsOrder)
    });
 }
 
-TEST_F(HoistLoads, Agx3OtherBaseLoadCrosses)
+TEST_F(HoistLoads, Agx3OtherBaseLoadKeepsOrder)
 {
-   CASE(
-      {
-         b->shader->key = &m5_key;
-         agx_index a = load_base(b, 0, 4);
-         agx_index v = load_base(b, 8, 0);
-         agx_unit_test(b, a);
-         agx_unit_test(b, v);
-      },
-      {
-         b->shader->key = &m5_key;
-         agx_index v = load_base(b, 8, 0);
-         agx_index a = load_base(b, 0, 4);
-         agx_unit_test(b, a);
-         agx_unit_test(b, v);
-      });
+   /* Non-same-base loads in compute/fragment preserve issue order instead of
+    * reversing when hoisted, keeping the earliest-consumed load issued first. */
+   NEGCASE({
+      b->shader->key = &m5_key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_index a = load_base(b, 0, 4);
+      agx_index v = load_base(b, 8, 0);
+      agx_unit_test(b, a);
+      agx_unit_test(b, v);
+   });
 }
 
 TEST_F(HoistLoads, Agx2SameBaseLoadCrosses)
@@ -478,22 +473,31 @@ TEST_F(HoistLoads, Agx3HoistsAcrossSameBaseSplitAndCollectConsumers)
 
 TEST_F(HoistLoads, Agx3OtherBaseConsumerCrossed)
 {
+   /* A later load from another base crosses intervening consumers of an
+    * earlier load and stops behind that earlier load, preserving earliest-use
+    * order across multi-load batches. */
    CASE(
       {
          b->shader->key = &m5_key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
          agx_index a = load_base(b, 8, 64);
          agx_index y = agx_fadd(b, a, a);
          agx_index v = load_base(b, 0, 0);
-         agx_unit_test(b, v);
-         agx_unit_test(b, y);
+         agx_index z = agx_fadd(b, v, y);
+         agx_index w = load_base(b, 16, 0);
+         agx_unit_test(b, w);
+         agx_unit_test(b, z);
       },
       {
          b->shader->key = &m5_key;
-         agx_index v = load_base(b, 0, 0);
+         b->shader->stage = MESA_SHADER_COMPUTE;
          agx_index a = load_base(b, 8, 64);
+         agx_index v = load_base(b, 0, 0);
+         agx_index w = load_base(b, 16, 0);
          agx_index y = agx_fadd(b, a, a);
-         agx_unit_test(b, v);
-         agx_unit_test(b, y);
+         agx_index z = agx_fadd(b, v, y);
+         agx_unit_test(b, w);
+         agx_unit_test(b, z);
       });
 }
 
@@ -739,6 +743,89 @@ TEST_F(HoistLoads, Agx3TextureOpsDoNotCrossThreadgroupBarrierOrAutoLod)
       agx_unit_test(b, v);
       agx_unit_test(b, interp);
    });
+}
+
+static agx_shader_key g18g_key = [] {
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   return key;
+}();
+
+TEST_F(HoistLoads, G18GHoistsExplicitLodSampleAndImageLoadAboveAlu)
+{
+   CASE(
+      {
+         b->shader->key = &g18g_key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+         agx_index y = agx_fadd(b, x, x);
+         agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+         agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         agx_index v = tex_sample(b, coords, AGX_LOD_MODE_LOD_MIN);
+         agx_unit_test(b, v);
+         agx_unit_test(b, y);
+      },
+      {
+         b->shader->key = &g18g_key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+         agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         agx_index v = tex_sample(b, coords, AGX_LOD_MODE_LOD_MIN);
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+         agx_index y = agx_fadd(b, x, x);
+         agx_unit_test(b, v);
+         agx_unit_test(b, y);
+      });
+
+   CASE(
+      {
+         b->shader->key = &g18g_key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+         agx_index y = agx_fadd(b, x, x);
+         agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+         agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         agx_index v = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_image_load_to(b, v, coords, agx_immediate(0), agx_immediate(0),
+                           agx_immediate(0), agx_immediate(0), agx_null(),
+                           AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false,
+                           false);
+         agx_unit_test(b, v);
+         agx_unit_test(b, y);
+      },
+      {
+         b->shader->key = &g18g_key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+         agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         agx_index v = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_image_load_to(b, v, coords, agx_immediate(0), agx_immediate(0),
+                           agx_immediate(0), agx_immediate(0), agx_null(),
+                           AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false,
+                           false);
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+         agx_index y = agx_fadd(b, x, x);
+         agx_unit_test(b, v);
+         agx_unit_test(b, y);
+      });
 }
 
 static agx_shader_key agx3b_key = [] {
