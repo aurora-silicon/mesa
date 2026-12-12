@@ -7781,8 +7781,10 @@ TEST(NativeForms, Agx3bFfmaKeepsUnmodifiedHalfGprNative)
        MESA_SHADER_FRAGMENT, false, 4u, false, false, false, true},
       {"agx3c_fragment_neg_widened", AGX_ISA_ENCODING_AGX3C, false,
        MESA_SHADER_FRAGMENT, false, 1u, true, false, false, false},
-      {"g18g_src0_widened", AGX_ISA_ENCODING_AGX3C, true, MESA_SHADER_COMPUTE,
-       false, 1u, false, false, false, false},
+      {"g18g_src0_native", AGX_ISA_ENCODING_AGX3C, true, MESA_SHADER_COMPUTE,
+       false, 1u, false, false, false, true},
+      {"g18g_neg_widened", AGX_ISA_ENCODING_AGX3C, true, MESA_SHADER_COMPUTE,
+       false, 1u, true, false, false, false},
    };
 
    for (const LowerCase &c : cases) {
@@ -8036,8 +8038,10 @@ TEST(NativeForms, Agx3bPreservesNativeI32ToF16AndMixedFadd)
        false, true},
       {"agx3c_f32_f16_widens", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, false,
        false, false, false},
-      {"g18g_widens", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, false, false,
-       false},
+      {"g18g_f32_f16", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, false,
+       false, true},
+      {"g18g_uniform_f32_widens", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true,
+       false, true, false},
       {"agx3b_uniform_f32_widens", AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false,
        false, true, false},
    };
@@ -10244,6 +10248,73 @@ TEST(NativeForms, G18GImmediateOffsetBfeilExtract)
       }
 
       EXPECT_TRUE(saw_imm_srl);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(NativeForms, G18GMixedHalfFaluEncodesDirectHalfOperands)
+{
+   for (int kind = 0; kind < 3; ++kind) {
+      SCOPED_TRACE(kind);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "g18g_mixed_falu");
+      b.shader->info.workgroup_size[0] = 64;
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *h0 = _nir_build_load_agx(
+         &b, 1, 16, base, gid,
+         {.access = ACCESS_CAN_REORDER, .base = 1,
+          .format = PIPE_FORMAT_R16_UINT});
+      nir_def *h1 = _nir_build_load_agx(
+         &b, 1, 16, base, nir_iadd_imm(&b, gid, 1),
+         {.access = ACCESS_CAN_REORDER, .base = 1,
+          .format = PIPE_FORMAT_R16_UINT});
+      nir_def *f0 = _nir_build_load_agx(
+         &b, 1, 32, base, gid,
+         {.access = ACCESS_CAN_REORDER, .base = 2,
+          .format = PIPE_FORMAT_R32_UINT});
+      nir_def *w0 = nir_f2f32(&b, h0);
+      nir_def *w1 = nir_f2f32(&b, h1);
+      nir_def *res = kind == 0 ? nir_fadd(&b, f0, w0)
+                   : kind == 1 ? nir_fmul(&b, f0, w0)
+                               : nir_ffma(&b, w0, w1, f0);
+      _nir_build_store_agx(
+         &b, res, base, gid,
+         {.access = ACCESS_COHERENT, .base = 2,
+          .format = PIPE_FORMAT_R32_UINT});
+
+      agx_preprocess_nir_m5(b.shader);
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.reserved_preamble = 8;
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+
+      const enum agx3_mnemonic want = kind == 0 ? AGX3_MN_f32add
+                                    : kind == 1 ? AGX3_MN_f32mul
+                                                : AGX3_MN_f32fma;
+      const uint8_t *code = static_cast<const uint8_t *>(part.binary);
+      unsigned off = 0;
+      bool saw_half_src = false;
+      while (off < part.info.main_size) {
+         const int len =
+            agx3d_instr_length(code + off, part.info.main_size - off, NULL);
+         ASSERT_GT(len, 0) << "failed to step AGX3D instruction at " << off;
+         uint64_t f[AGX3_MAX_FIELDS] = {};
+         if (agx3_decode(&agx3d_table, code + off, (unsigned)len, want, f) >=
+             0) {
+            if (f[43] == 1 || f[26] == 1)
+               saw_half_src = true;
+         }
+         off += (unsigned)len;
+      }
+
+      EXPECT_TRUE(saw_half_src);
       free(part.binary);
       ralloc_free(b.shader);
    }
