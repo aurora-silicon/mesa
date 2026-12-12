@@ -13,6 +13,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -162,6 +163,61 @@ teardown_device_and_queue(struct agx_device *dev)
    dev->aurora_v2->queues[0].ring = NULL;
    dev->aurora_v2->queues[0].progress = NULL;
    agx_aurora_v2_close_device(dev);
+}
+
+/* Stop at the ioctl boundary, before any mappings or queue allocation. */
+static int
+capture_create(int fd, unsigned long req, void *arg, void *user)
+{
+   (void)fd;
+   struct drm_aurora_queue_create *captured = user;
+   assert(req == DRM_IOCTL_AURORA_QUEUE_CREATE);
+   assert(_IOC_SIZE(req) == 64);
+   *captured = *(struct drm_aurora_queue_create *)arg;
+   errno = ENOSPC;
+   return -1;
+}
+
+static void
+test_queue_create_layout(void)
+{
+   struct agx_device dev = {.fd = -1};
+   assert(agx_aurora_v2_open_device(&dev));
+   struct drm_aurora_queue_create out = {0};
+   dev.aurora_v2->ioctl_fn = capture_create;
+   dev.aurora_v2->ioctl_user = &out;
+   dev.aurora_v2->info.default_submit_ring_bytes = TEST_RING_BYTES;
+   struct drm_asahi_queue_create in = {
+      .vm_id = 7,
+      .usc_exec_base = 1ull << 36,
+      .render_scs_layout = {1, 2},
+      .compute_timeout_ms = 123,
+   };
+   const unsigned cmd = DRM_IOCTL_ASAHI_QUEUE_CREATE;
+   const unsigned old = _IOC(_IOC_DIR(cmd), _IOC_TYPE(cmd), _IOC_NR(cmd),
+                             offsetof(struct drm_asahi_queue_create,
+                                      render_scs_layout));
+
+   /* Poison the absent fields. Short callers must never consume them. */
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, old, &in) == -1);
+   assert(errno == ENOSPC && out.vm_id == in.vm_id);
+   assert(out.usc_exec_base == in.usc_exec_base && out.compute_timeout_ms == 0);
+   assert(out.ring_bytes == TEST_RING_BYTES);
+   assert(!out.render_scs_layout[0] && !out.render_scs_layout[1]);
+
+   out.vm_id = 0;
+   for (unsigned i = 0; i < 2; ++i) {
+      in.render_scs_layout[i] = 1;
+      in.render_scs_layout[1 - i] = 0;
+      assert(agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &in) == -1);
+      assert(errno == EOPNOTSUPP && out.vm_id == 0);
+   }
+   in.render_scs_layout[1] = 0;
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &in) == -1);
+   assert(errno == ENOSPC && out.vm_id == in.vm_id);
+   assert(out.compute_timeout_ms == in.compute_timeout_ms);
+   assert(!out.render_scs_layout[0] && !out.render_scs_layout[1]);
+   agx_aurora_v2_close_device(&dev);
 }
 
 static size_t
@@ -1301,6 +1357,7 @@ test_render_attachments(void)
 int
 main(void)
 {
+   test_queue_create_layout();
    test_single_kick();
    test_refusal(ENOMEM);
    test_refusal(ENOSPC);

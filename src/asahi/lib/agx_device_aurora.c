@@ -613,6 +613,15 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
       if (sz >= offsetof(struct drm_asahi_queue_create, compute_timeout_ms) +
                    sizeof(in->compute_timeout_ms))
          timeout_ms = in->compute_timeout_ms;
+      /* The 3.1 backend cannot reserve render ray-query scratch. Older
+       * kernels ignore the extension, so refuse it here as well.
+       */
+      if (sz >= offsetof(struct drm_asahi_queue_create, render_scs_layout) +
+                   sizeof(in->render_scs_layout) &&
+          (in->render_scs_layout[0] || in->render_scs_layout[1])) {
+         errno = EOPNOTSUPP;
+         return -1;
+      }
       struct drm_aurora_queue_create v2 = {
          .vm_id = in->vm_id,
          .priority = MIN2(in->priority, DRM_AURORA_PRIORITY_REALTIME),
@@ -620,7 +629,7 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
          .usc_exec_base = in->usc_exec_base,
          .ring_bytes = st->info.default_submit_ring_bytes,
       };
-      int ret = drmIoctl(dev->fd, DRM_IOCTL_AURORA_QUEUE_CREATE, &v2);
+      int ret = agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_QUEUE_CREATE, &v2);
       if (ret)
          return ret;
 
