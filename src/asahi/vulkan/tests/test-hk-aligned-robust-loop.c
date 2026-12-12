@@ -1184,6 +1184,417 @@ run_two_loops_ranges_reset_case(void)
    return ok;
 }
 
+enum cse_neg_mode {
+   CSE_NEG_VALID_CANCEL,
+   CSE_NEG_UNDERFLOW,
+   CSE_NEG_ACROSS_UADD_SAT,
+};
+
+static bool
+run_cse_reassociated_neg_offset_case(const char *name, enum cse_neg_mode mode)
+{
+   static const nir_shader_compiler_options options = {0};
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "%s", name);
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.workgroup_size_variable = false;
+
+   nir_def *ds = nir_load_descriptor_set_agx(&b, .desc_set = 0);
+   nir_def *base = nir_load_global_constant_offset(
+      &b, 1, 64, ds, nir_imm_int(&b, 0), .access = ACCESS_CAN_SPECULATE,
+      .align_mul = 8);
+   nir_def *bound = nir_load_global_constant_offset(
+      &b, 1, 32, ds, nir_imm_int(&b, 8), .access = ACCESS_CAN_SPECULATE,
+      .align_mul = 4);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *out_ptr = nir_imm_int64(&b, 0x200000000ULL);
+   nir_def *idx_ptr = nir_imm_int64(&b, 0x300000000ULL);
+   nir_def *limit = nir_load_global(&b, 1, 32, idx_ptr, .align_mul = 4);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *preheader = nir_loop_predecessor_block(loop);
+   nir_block *header = nir_loop_first_block(loop);
+
+   nir_phi_instr *iv_phi = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(iv_phi, preheader, zero);
+   nir_def *iv = &iv_phi->def;
+
+   nir_push_if(&b, nir_uge(&b, iv, limit));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *raw = nir_load_global(
+      &b, 1, 32, nir_iadd(&b, idx_ptr, nir_u2u64(&b, nir_ishl_imm(&b, iv, 2))),
+      .align_mul = 4);
+   nir_def *ib = nir_iand_imm(&b, raw, 0x7ff);
+   nir_def *rec_off = nir_ishl_imm(&b, ib, 7); /* stride = 128 */
+   nir_def *sum = zero;
+
+   /* 9 normal struct fields so the loop always versions under soft_fault. */
+   for (unsigned f = 0; f < 9; f++) {
+      nir_def *off = f ? nir_iadd_imm(&b, rec_off, f * 4) : rec_off;
+      nir_def *v = nir_load_global_bounded(&b, 1, 32, base, off, bound,
+                                           .align_mul = 4);
+      sum = nir_iadd(&b, sum, v);
+   }
+
+   /* 2 test loads exercising modular negative-offset collection. */
+   nir_def *special_off0, *special_off1;
+   if (mode == CSE_NEG_VALID_CANCEL) {
+      /* ((ib << 5) + 11 - 3) << 2 == (ib << 7) + 32 */
+      nir_def *w = nir_iadd_imm(&b, nir_ishl_imm(&b, ib, 5), 11);
+      special_off0 = nir_ishl_imm(&b, nir_iadd_imm(&b, w, (uint32_t)-3), 2);
+      /* ((ib << 7) + 44) - 8 == (ib << 7) + 36 */
+      special_off1 =
+         nir_iadd_imm(&b, nir_iadd_imm(&b, rec_off, 44), (uint32_t)-8);
+   } else if (mode == CSE_NEG_UNDERFLOW) {
+      /* (ib << 7) - 4 underflows struct base: must NOT be rewritten. */
+      special_off0 = nir_iadd_imm(&b, rec_off, (uint32_t)-4);
+      special_off1 = nir_iadd_imm(&b, rec_off, (uint32_t)-8);
+   } else {
+      /* Negative offset outside uadd_sat: must NOT fold across uadd_sat. */
+      special_off0 =
+         nir_iadd_imm(&b, nir_uadd_sat(&b, rec_off, nir_imm_int(&b, 44)),
+                      (uint32_t)-12);
+      special_off1 =
+         nir_iadd_imm(&b, nir_uadd_sat(&b, rec_off, nir_imm_int(&b, 44)),
+                      (uint32_t)-8);
+   }
+   sum = nir_iadd(&b, sum,
+                  nir_load_global_bounded(&b, 1, 32, base, special_off0, bound,
+                                          .align_mul = 4));
+   sum = nir_iadd(&b, sum,
+                  nir_load_global_bounded(&b, 1, 32, base, special_off1, bound,
+                                          .align_mul = 4));
+   nir_store_global(&b, sum, out_ptr, .align_mul = 4);
+
+   nir_def *iv_next = nir_iadd_imm(&b, iv, 1);
+   nir_phi_instr_add_src(iv_phi, nir_cursor_current_block(b.cursor), iv_next);
+   b.cursor = nir_before_block(header);
+   nir_builder_instr_insert(&b, &iv_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before cse_neg_offset");
+   bool changed = hk_nir_version_aligned_robust_loops(
+      b.shader, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT, true);
+   nir_validate_shader(b.shader, "after cse_neg_offset");
+
+   /* Fast loop should rewrite 11 loads in VALID_CANCEL (leaving 11 bounded in
+    * fallback only), vs only 9 loads in UNDERFLOW / ACROSS_UADD_SAT (leaving
+    * 2 bounded in fast loop + 11 in fallback = 13 bounded total). */
+   unsigned bnd = count_intrinsics(b.shader, nir_intrinsic_load_global_bounded);
+   unsigned want_bnd = (mode == CSE_NEG_VALID_CANCEL) ? 11 : 13;
+   bool ok = changed && bnd == want_bnd;
+   if (!ok) {
+      fprintf(stderr, "FAIL %s: changed=%d bnd=%u (want %u)\n", name, changed,
+              bnd, want_bnd);
+   }
+   ralloc_free(b.shader);
+   return ok;
+}
+
+static nir_def *
+emit_aligned_ubo_load(nir_builder *b, nir_def *base, nir_def *elements,
+                      nir_def *rec_idx)
+{
+   nir_def *in_bounds = nir_ult(b, rec_idx, elements);
+   nir_def *masked = nir_iand_imm(b, rec_idx, AGX_ZERO_PAGE_SIZE / 16 - 1);
+   nir_def *off64 = nir_u2u64(b, nir_ishl_imm(b, masked, 4));
+   nir_def *real_addr = nir_iadd(b, base, off64);
+   nir_def *safe_addr =
+      nir_bcsel(b, in_bounds, real_addr, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
+   return nir_load_global_constant(b, 4, 32, safe_addr,
+                                   .access = ACCESS_CAN_SPECULATE,
+                                   .align_mul = 16);
+}
+
+enum ubo_bound_kind {
+   UBO_SHARED_BOUND,
+   UBO_UNPACK_OUTPUTS,
+   UBO_PACK_INPUTS,
+};
+
+static bool
+run_ubo_bounded_loop_positive_case(enum ubo_bound_kind kind)
+{
+   static const nir_shader_compiler_options options = {0};
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &options, "ubo_bounded_loop_positive");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.workgroup_size_variable = false;
+
+   nir_def *ds = nir_load_descriptor_set_agx(&b, .desc_set = 0);
+   nir_def *base = nir_load_global_constant_offset(
+      &b, 1, 64, ds, nir_imm_int(&b, 0), .access = ACCESS_CAN_SPECULATE,
+      .align_mul = 8);
+   nir_def *elements = nir_load_global_constant_offset(
+      &b, 1, 32, ds, nir_imm_int(&b, 8), .access = ACCESS_CAN_SPECULATE,
+      .align_mul = 4);
+   nir_def *mask_ptr = nir_imm_int64(&b, 0x300000000ULL);
+   nir_def *out_ptr = nir_imm_int64(&b, 0x200000000ULL);
+   nir_def *init_mask = nir_load_global(&b, 1, 32, mask_ptr, .align_mul = 4);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_push_if(&b, nir_ine_imm(&b, init_mask, 0));
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *preheader = nir_loop_predecessor_block(loop);
+   nir_block *header = nir_loop_first_block(loop);
+
+   nir_phi_instr *mask_phi = create_scalar_phi(b.shader);
+   nir_phi_instr *acc_phi = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(mask_phi, preheader, init_mask);
+   nir_phi_instr_add_src(acc_phi, preheader, zero);
+   nir_def *m = &mask_phi->def;
+   nir_def *acc = &acc_phi->def;
+
+   nir_def *lsb = nir_iand(&b, m, nir_ineg(&b, m));
+   nir_def *bit = nir_ufind_msb(&b, lsb);
+   nir_def *rec0 = nir_ishl_imm(&b, bit, 3);
+   /* Build the expressions inside the loop so that grouping the bounds
+    * needs to compare ALU expressions, even though the inputs are uniform.
+    */
+   nir_def *first = elements;
+   if (kind == UBO_UNPACK_OUTPUTS) {
+      nir_def *halves = nir_unpack_64_2x32(&b, base);
+      first = nir_channel(&b, halves, 0);
+      elements = nir_channel(&b, halves, 1);
+   } else if (kind == UBO_PACK_INPUTS) {
+      nir_def *lo = nir_u2u16(&b, elements);
+      first = nir_pack_32_2x16(&b, nir_vec2(&b, lo, nir_imm_intN_t(&b, 1, 16)));
+      elements = nir_pack_32_2x16(&b, nir_vec2(&b, lo, nir_imm_intN_t(&b, 2, 16)));
+   }
+
+   nir_def *v0 = emit_aligned_ubo_load(&b, base, first, rec0);
+   nir_def *v1 =
+      emit_aligned_ubo_load(&b, base, elements, nir_iadd_imm(&b, rec0, 4));
+   nir_def *pidx = nir_imul_imm(&b, nir_iand_imm(&b, nir_channel(&b, v0, 0), 0xff), 6);
+   nir_def *p0 =
+      emit_aligned_ubo_load(&b, base, elements, nir_iadd_imm(&b, pidx, 256));
+   nir_def *p1 =
+      emit_aligned_ubo_load(&b, base, elements, nir_iadd_imm(&b, pidx, 258));
+   nir_def *p2 =
+      emit_aligned_ubo_load(&b, base, elements, nir_iadd_imm(&b, pidx, 260));
+   nir_def *p3 =
+      emit_aligned_ubo_load(&b, base, elements, nir_iadd_imm(&b, pidx, 262));
+
+   nir_def *acc_next = nir_iadd(&b, acc, nir_channel(&b, v1, 0));
+   acc_next = nir_iadd(&b, acc_next, nir_channel(&b, p0, 0));
+   acc_next = nir_iadd(&b, acc_next, nir_channel(&b, p1, 0));
+   acc_next = nir_iadd(&b, acc_next, nir_channel(&b, p2, 0));
+   acc_next = nir_iadd(&b, acc_next, nir_channel(&b, p3, 0));
+
+   nir_def *m_next = nir_iand(&b, m, nir_iadd_imm(&b, m, (uint32_t)-1));
+   nir_push_if(&b, nir_ieq_imm(&b, m_next, 0));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+   nir_phi_instr_add_src(mask_phi, latch, m_next);
+   nir_phi_instr_add_src(acc_phi, latch, acc_next);
+   b.cursor = nir_before_block(header);
+   nir_builder_instr_insert(&b, &mask_phi->instr);
+   nir_builder_instr_insert(&b, &acc_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   /* Escaping def acc_next used after loop. */
+   nir_store_global(&b, acc_next, out_ptr, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   nir_validate_shader(b.shader, "before ubo_bounded_loop_positive");
+   bool changed = hk_nir_version_bounded_ubo_loops(b.shader);
+   nir_validate_shader(b.shader, "after ubo_bounded_loop_positive");
+
+   /* Find the fast loop (first loop inside the inner versioned if's then_list)
+    * and verify it has 0 zero-page bcsels, 0 UBO ults, 0 0xfff masks, and
+    * folded base+4096 offsets; fallback loop must keep all 6 ults. */
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_if *outer_if = NULL;
+   foreach_list_typed(nir_cf_node, n, node, &impl->body) {
+      if (n->type == nir_cf_node_if) {
+         outer_if = nir_cf_node_as_if(n);
+         break;
+      }
+   }
+   nir_if *ver_if = NULL;
+   if (outer_if) {
+      foreach_list_typed(nir_cf_node, n, node, &outer_if->then_list) {
+         if (n->type == nir_cf_node_if) {
+            ver_if = nir_cf_node_as_if(n);
+            break;
+         }
+      }
+   }
+   unsigned fast_ults = 0, fast_bcsels = 0, fast_masks = 0, fast_win4096 = 0;
+   unsigned slow_ults = 0, slow_bcsels = 0;
+   if (ver_if) {
+      nir_foreach_block_in_cf_node(blk, &ver_if->cf_node) {
+         bool in_then = false;
+         for (nir_cf_node *p = &blk->cf_node; p && p != &ver_if->cf_node;
+              p = p->parent) {
+            if (p->parent == &ver_if->cf_node) {
+               foreach_list_typed(nir_cf_node, tn, node, &ver_if->then_list) {
+                  if (tn == p)
+                     in_then = true;
+               }
+            }
+         }
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (in_then) {
+               if (alu->op == nir_op_ult)
+                  fast_ults++;
+               if (alu->op == nir_op_bcsel)
+                  fast_bcsels++;
+               if (alu->op == nir_op_iand &&
+                   ((nir_src_is_const(alu->src[1].src) &&
+                     nir_src_as_uint(alu->src[1].src) == 0xfff) ||
+                    (nir_src_is_const(alu->src[0].src) &&
+                     nir_src_as_uint(alu->src[0].src) == 0xfff)))
+                  fast_masks++;
+               if (alu->op == nir_op_iadd && alu->def.bit_size == 64 &&
+                   nir_src_is_const(alu->src[1].src) &&
+                   nir_src_as_uint(alu->src[1].src) == 4096)
+                  fast_win4096++;
+            } else {
+               if (alu->op == nir_op_ult)
+                  slow_ults++;
+               if (alu->op == nir_op_bcsel)
+                  slow_bcsels++;
+            }
+         }
+      }
+   }
+
+   bool guards_ok = false;
+   if (ver_if && nir_src_is_alu(ver_if->condition)) {
+      nir_alu_instr *guard = nir_src_as_alu(ver_if->condition);
+      if (kind == UBO_SHARED_BOUND) {
+         guards_ok = guard->op == nir_op_ult;
+      } else if (guard->op == nir_op_iand) {
+         nir_alu_instr *a = nir_src_as_alu(guard->src[0].src);
+         nir_alu_instr *other = nir_src_as_alu(guard->src[1].src);
+         guards_ok = a && other && a->op == nir_op_ult &&
+                     other->op == nir_op_ult &&
+                     !nir_scalar_equal(nir_scalar_resolved(a->src[1].src.ssa, 0),
+                                       nir_scalar_resolved(other->src[1].src.ssa, 0));
+      }
+   }
+
+   bool ok = changed && guards_ok && fast_ults == 0 && fast_bcsels == 0 &&
+             fast_masks == 0 && fast_win4096 == 4 && slow_ults == 6 &&
+             slow_bcsels == 6;
+   if (!ok) {
+      fprintf(stderr,
+              "FAIL ubo_bounded_loop_positive: kind=%d changed=%d guards=%d "
+              "fast(ult=%u bcsel=%u mask=%u win4096=%u) slow(ult=%u bcsel=%u)\n",
+              kind, changed, guards_ok, fast_ults, fast_bcsels, fast_masks,
+              fast_win4096, slow_ults, slow_bcsels);
+   }
+   ralloc_free(b.shader);
+   return ok;
+}
+
+enum ubo_neg_kind {
+   UBO_NEG_UNGUARDED_MSB,
+   UBO_NEG_UNBOUNDED_IDX,
+   UBO_NEG_DIVERGENT_BOUND,
+   UBO_NEG_FRAGMENT_STAGE,
+};
+
+static bool
+run_ubo_bounded_loop_negative_case(const char *name, enum ubo_neg_kind kind)
+{
+   static const nir_shader_compiler_options options = {0};
+   mesa_shader_stage stage = (kind == UBO_NEG_FRAGMENT_STAGE)
+                              ? MESA_SHADER_FRAGMENT
+                              : MESA_SHADER_COMPUTE;
+   nir_builder b = nir_builder_init_simple_shader(stage, &options, "%s", name);
+   if (stage == MESA_SHADER_COMPUTE) {
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.workgroup_size_variable = false;
+   }
+
+   nir_def *ds = nir_load_descriptor_set_agx(&b, .desc_set = 0);
+   nir_def *base = nir_load_global_constant_offset(
+      &b, 1, 64, ds, nir_imm_int(&b, 0), .access = ACCESS_CAN_SPECULATE,
+      .align_mul = 8);
+   nir_def *elements =
+      (kind == UBO_NEG_DIVERGENT_BOUND)
+         ? nir_load_local_invocation_index(&b)
+         : nir_load_global_constant_offset(&b, 1, 32, ds, nir_imm_int(&b, 8),
+                                           .access = ACCESS_CAN_SPECULATE,
+                                           .align_mul = 4);
+   nir_def *mask_ptr = nir_imm_int64(&b, 0x300000000ULL);
+   nir_def *out_ptr = nir_imm_int64(&b, 0x200000000ULL);
+   nir_def *init_mask = nir_load_global(&b, 1, 32, mask_ptr, .align_mul = 4);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   if (kind != UBO_NEG_UNGUARDED_MSB)
+      nir_push_if(&b, nir_ine_imm(&b, init_mask, 0));
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *preheader = nir_loop_predecessor_block(loop);
+   nir_block *header = nir_loop_first_block(loop);
+
+   nir_phi_instr *mask_phi = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(mask_phi, preheader, init_mask);
+   nir_def *m = &mask_phi->def;
+
+   nir_def *idx;
+   if (kind == UBO_NEG_UNGUARDED_MSB) {
+      /* m may be 0 => ufind_msb(0) == 0xffffffff, not bounded! */
+      idx = nir_ufind_msb(&b, nir_iand(&b, m, nir_ineg(&b, m)));
+   } else if (kind == UBO_NEG_UNBOUNDED_IDX) {
+      /* Unmasked raw value * 6 + 256 is unbounded! */
+      idx = nir_imul_imm(&b, m, 6);
+   } else {
+      idx = nir_imul_imm(&b, nir_iand_imm(&b, m, 0xff), 6);
+   }
+
+   nir_def *sum = zero;
+   for (unsigned k = 0; k < 6; k++) {
+      nir_def *v = emit_aligned_ubo_load(&b, base, elements,
+                                         nir_iadd_imm(&b, idx, 256 + k));
+      sum = nir_iadd(&b, sum, nir_channel(&b, v, 0));
+   }
+   nir_store_global(&b, sum, out_ptr, .align_mul = 4);
+
+   nir_def *m_next = nir_iand(&b, m, nir_iadd_imm(&b, m, (uint32_t)-1));
+   nir_push_if(&b, nir_ieq_imm(&b, m_next, 0));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_phi_instr_add_src(mask_phi, nir_cursor_current_block(b.cursor), m_next);
+   b.cursor = nir_before_block(header);
+   nir_builder_instr_insert(&b, &mask_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   if (kind != UBO_NEG_UNGUARDED_MSB)
+      nir_pop_if(&b, NULL);
+
+   nir_validate_shader(b.shader, "before ubo_bounded_loop_negative");
+   bool changed = hk_nir_version_bounded_ubo_loops(b.shader);
+   nir_validate_shader(b.shader, "after ubo_bounded_loop_negative");
+
+   bool ok = !changed;
+   if (!ok) {
+      fprintf(stderr, "FAIL %s: expected changed=0, got changed=%d\n", name,
+              changed);
+   }
+   ralloc_free(b.shader);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -1210,8 +1621,25 @@ main(void)
    ok &= run_wrap_ib_case("pow2_stride32_oob_ib_zero_page", 32, 64,
                           2u, true, false);
    ok &= run_two_loops_ranges_reset_case();
+   ok &= run_cse_reassociated_neg_offset_case(
+      "cse_neg_offset_reassociated_rewritten", CSE_NEG_VALID_CANCEL);
+   ok &= run_cse_reassociated_neg_offset_case(
+      "cse_neg_offset_underflow_rejected", CSE_NEG_UNDERFLOW);
+   ok &= run_cse_reassociated_neg_offset_case(
+      "cse_neg_offset_across_uadd_sat_rejected", CSE_NEG_ACROSS_UADD_SAT);
+   ok &= run_ubo_bounded_loop_positive_case(UBO_SHARED_BOUND);
+   ok &= run_ubo_bounded_loop_positive_case(UBO_UNPACK_OUTPUTS);
+   ok &= run_ubo_bounded_loop_positive_case(UBO_PACK_INPUTS);
+   ok &= run_ubo_bounded_loop_negative_case("ubo_unguarded_ufind_msb_rejected",
+                                            UBO_NEG_UNGUARDED_MSB);
+   ok &= run_ubo_bounded_loop_negative_case("ubo_unbounded_idx_rejected",
+                                            UBO_NEG_UNBOUNDED_IDX);
+   ok &= run_ubo_bounded_loop_negative_case("ubo_divergent_bound_rejected",
+                                            UBO_NEG_DIVERGENT_BOUND);
+   ok &= run_ubo_bounded_loop_negative_case("ubo_fragment_stage_skipped",
+                                            UBO_NEG_FRAGMENT_STAGE);
    if (!ok)
       return 1;
-   printf("hk_aligned_robust_loop_test: PASS (17/17 cases)\n");
+   printf("hk_aligned_robust_loop_test: PASS (27/27 cases)\n");
    return 0;
 }
