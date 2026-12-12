@@ -291,7 +291,8 @@ test_refusal(int err)
  *    whatever the kernel says). The out-syncs carry the kernel's failed fence:
  *    Mesa signals nothing itself. */
 static void
-test_partial_failure(int err, unsigned total, unsigned committed)
+test_partial_failure(int err, unsigned total, unsigned committed,
+                     bool retry)
 {
    struct agx_device dev;
    struct drm_aurora_queue_progress progress;
@@ -304,15 +305,20 @@ test_partial_failure(int err, unsigned total, unsigned committed)
       {.sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = 41},
       {.sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ, .handle = 42, .timeline_value = 12},
    };
-   m.script_len = 1;
+   /* A refusal on the retry must account for the original KICK's progress. */
+   m.script_len = retry ? 2 : 1;
    m.commit_pkts[0] = committed;
-   m.fail_errno[0] = err;
+   m.fail_errno[0] = retry ? EAGAIN : err;
+   if (retry)
+      m.fail_errno[1] = err;
 
    assert(submit_n(&dev, total, syncs, 1, 2) == -1);
-   assert(errno == ((err == ENOMEM || err == ENOSPC) ? EIO : err));
-   assert(m.kick_calls == 1);
+   assert(errno == (committed && (err == ENOMEM || err == ENOSPC) ? EIO : err));
+   assert(m.kick_calls == m.script_len);
    assert(m.last_in_sync_count == 1 && m.last_out_sync_count == 2);
    assert(m.executed_count == committed);
+   for (unsigned i = 0; i < committed; i++)
+      assert(m.executed_ids[i] == i);
    assert(dev.aurora_v2->queues[0].prod_bytes == progress.ring_cons);
    assert((progress.ring_cons > 0) == (committed > 0));
 
@@ -1298,10 +1304,13 @@ main(void)
    test_single_kick();
    test_refusal(ENOMEM);
    test_refusal(ENOSPC);
-   test_partial_failure(ENOMEM, 6, 3);
-   test_partial_failure(ENOSPC, 40, 35);
-   test_partial_failure(EIO, 40, 0);
-   test_partial_failure(EINVAL, 40, 33);
+   test_partial_failure(ENOMEM, 6, 3, false);
+   test_partial_failure(ENOSPC, 40, 35, false);
+   test_partial_failure(EIO, 40, 0, false);
+   test_partial_failure(EINVAL, 40, 33, false);
+   test_partial_failure(ENOMEM, 40, 32, true);
+   test_partial_failure(ENOSPC, 40, 32, true);
+   test_partial_failure(ENOMEM, 40, 0, true);
    test_retry_goes_on();
    test_compute_resources_emission();
    test_compute_resources_refusals();
