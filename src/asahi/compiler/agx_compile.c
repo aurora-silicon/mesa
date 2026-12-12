@@ -3991,13 +3991,12 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
                (mm_enc == AGX_ISA_ENCODING_AGX3B ||
                 mm_enc == AGX_ISA_ENCODING_AGX3C))));
 
-      /* Detect a constant +0.0 accumulator tile on AGX3B and M5 (AGX3C) so
-       * hardware zero_accumulator / c_zero eliminates MOV_IMM 0 + tied-acc
-       * copy. */
+      /* Detect a constant +0.0 accumulator tile on AGX3B, M5 (AGX3C), and
+       * G18G (AGX3D) so hardware zero_accumulator / c_zero eliminates
+       * MOV_IMM 0 + tied-acc copy. */
       bool zero_accum = false;
       if ((mm_enc == AGX_ISA_ENCODING_AGX3B ||
            mm_enc == AGX_ISA_ENCODING_AGX3C) &&
-          !b->shader->key->dev.emit_agx3d &&
           (instr->def.bit_size == 32 ||
            (instr->def.bit_size == 16 && instr->def.num_components == 2))) {
          const unsigned nc = instr->def.num_components;

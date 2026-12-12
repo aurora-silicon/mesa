@@ -392,8 +392,8 @@ compile_mma8_loop_ra(enum agx_isa_encoding encoding, const char *name)
 }
 
 static bool
-compile_zero_accum_case(enum agx_isa_encoding encoding, bool is_gemm16,
-                        bool neg_zero, bool expect_zero_accum,
+compile_zero_accum_case(enum agx_isa_encoding encoding, bool emit_agx3d,
+                        bool is_gemm16, bool neg_zero, bool expect_zero_accum,
                         unsigned *instrs_out, const char *name)
 {
    nir_builder b = nir_builder_init_simple_shader(
@@ -477,6 +477,9 @@ compile_zero_accum_case(enum agx_isa_encoding encoding, bool is_gemm16,
 
    struct agx_shader_key key = {0};
    key.dev.encoding = encoding;
+   key.dev.emit_agx3d = emit_agx3d;
+   if (emit_agx3d)
+      key.dev.chip = AGX_CHIP_G18G;
    struct agx_shader_part part = {0};
    if (!agx_compile_shader_nir(b.shader, &key, &part)) {
       fprintf(stderr, "%s: AGX3 compile failed\n", name);
@@ -485,6 +488,7 @@ compile_zero_accum_case(enum agx_isa_encoding encoding, bool is_gemm16,
    }
 
    const agx3_table *tbl =
+      emit_agx3d ? &agx3d_table :
       encoding == AGX_ISA_ENCODING_AGX3C ? &agx3c_table : &agx3b_table;
    const enum agx3_mnemonic target_mn =
       is_gemm16 ? AGX3_MN_fGeMM16x16x16 : AGX3_MN_f32matmad8x8;
@@ -585,24 +589,36 @@ main(void)
 
    unsigned g16_pos = 0, g16_neg = 0, m8_pos = 0, m8_neg = 0;
    unsigned m8_b_pos = 0, m8_b_neg = 0;
-   if (!compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, true, false, true,
-                                &g16_pos, "gemm16 +0.0 on AGX3C") ||
-       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, true, true, false,
-                                &g16_neg, "gemm16 -0.0 on AGX3C") ||
+   unsigned g18_g16_pos = 0, g18_g16_neg = 0, g18_m8_pos = 0, g18_m8_neg = 0;
+   if (!compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, false, true, false,
+                                true, &g16_pos, "gemm16 +0.0 on AGX3C") ||
+       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, false, true, true,
+                                false, &g16_neg, "gemm16 -0.0 on AGX3C") ||
+       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, false, false, false,
+                                true, &m8_pos, "mma8 +0.0 on AGX3C") ||
        !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, false, false, true,
-                                &m8_pos, "mma8 +0.0 on AGX3C") ||
-       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, false, true, false,
-                                &m8_neg, "mma8 -0.0 on AGX3C") ||
+                                false, &m8_neg, "mma8 -0.0 on AGX3C") ||
+       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3B, false, false, false,
+                                true, &m8_b_pos, "mma8 +0.0 on AGX3B") ||
        !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3B, false, false, true,
-                                &m8_b_pos, "mma8 +0.0 on AGX3B") ||
-       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3B, false, true, false,
-                                &m8_b_neg, "mma8 -0.0 on AGX3B"))
+                                false, &m8_b_neg, "mma8 -0.0 on AGX3B") ||
+       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, true, true, false,
+                                true, &g18_g16_pos, "gemm16 +0.0 on G18G") ||
+       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, true, true, true,
+                                false, &g18_g16_neg, "gemm16 -0.0 on G18G") ||
+       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, true, false, false,
+                                true, &g18_m8_pos, "mma8 +0.0 on G18G") ||
+       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, true, false, true,
+                                false, &g18_m8_neg, "mma8 -0.0 on G18G"))
       pass = false;
-   if (g16_pos >= g16_neg || m8_pos >= m8_neg || m8_b_pos >= m8_b_neg) {
+   if (g16_pos >= g16_neg || m8_pos >= m8_neg || m8_b_pos >= m8_b_neg ||
+       g18_g16_pos >= g18_g16_neg || g18_m8_pos >= g18_m8_neg) {
       fprintf(stderr,
               "FAIL zero_accum did not reduce instructions: "
-              "gemm16 %u vs %u, mma8 AGX3C %u vs %u, mma8 AGX3B %u vs %u\n",
-              g16_pos, g16_neg, m8_pos, m8_neg, m8_b_pos, m8_b_neg);
+              "gemm16 %u vs %u, mma8 AGX3C %u vs %u, mma8 AGX3B %u vs %u, "
+              "gemm16 G18G %u vs %u, mma8 G18G %u vs %u\n",
+              g16_pos, g16_neg, m8_pos, m8_neg, m8_b_pos, m8_b_neg,
+              g18_g16_pos, g18_g16_neg, g18_m8_pos, g18_m8_neg);
       pass = false;
    }
 
