@@ -949,6 +949,7 @@ hk_cmd_pending_reap_queue(struct hk_device *dev, struct hk_queue *queue,
     * submission falls back to per-syncobj polling. */
    const bool vm_clean =
       dev->vm_status_mirror.word != NULL &&
+      !queue->drm.async_submit &&
       !vk_device_is_lost_no_report(&dev->vk) &&
       __atomic_load_n(dev->vm_status_mirror.word, __ATOMIC_ACQUIRE) == 0;
 

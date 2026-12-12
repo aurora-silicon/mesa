@@ -366,9 +366,9 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
       .EXT_robustness2 = true,
-      /* The G18G kernel admission only accepts standard MSAA sample
-       * positions; custom sample locations are rejected with ENOTSUPP. */
-      .EXT_sample_locations = dev->chip != AGX_CHIP_G18G,
+      /* G18G requires DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS so older G18G
+       * kernels that refuse non-default sample positions stay gated off. */
+      .EXT_sample_locations = hk_dev_has_sample_locations(dev),
       .EXT_sampler_filter_minmax = false,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
@@ -1920,10 +1920,10 @@ hk_get_device_properties(const struct agx_device *dev,
       .sampleLocationCoordinateRange[0] = 0.0f,
       .sampleLocationCoordinateRange[1] = 0.9375f,
       .sampleLocationSubPixelBits = 4,
-      /* Qualified on native AGX3, M5, and G13G (AGX2); other AGX2 parts stay
-       * off until qualified on hardware; G18G has no EXT_sample_locations. */
-      .variableSampleLocations =
-         agx_chip_has_variable_sample_locations(dev->chip),
+      /* Qualified on native AGX3, M5, G13G (AGX2), and G18G kernels
+       * advertising DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS; other AGX2 parts
+       * stay off until qualified on hardware. */
+      .variableSampleLocations = hk_dev_has_variable_sample_locations(dev),
 
       /* VK_EXT_shader_object */
       .shaderBinaryVersion = hk_shader_binary_version(dev->chip),
@@ -3100,12 +3100,17 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
          };
       }
       /* The 16x16 GEMM form that the kernel COMPUTE_MATRIX feature unlocks is
-       * AGX3C (M5) only; AGX3B offers just the 8x8 matmad, so cap it at 8 even
-       * if a kernel were to report the feature there. */
+       * AGX3C (M5) only. AGX3B and AGX3D (G18G) build 16x16 floating-point
+       * products from four 8x8 tiles of their 8x8 matmad (agx_nir_lower_cmat);
+       * integer products remain GEMM16-only. */
+      const enum agx_isa_encoding mm_enc = agx_chip_isa_encoding(pdev->dev.chip);
+      const bool gemm16 =
+         (pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
+         mm_enc == AGX_ISA_ENCODING_AGX3C;
       unsigned max_size =
-         ((pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
-          agx_chip_isa_encoding(pdev->dev.chip) == AGX_ISA_ENCODING_AGX3C) ? 16 : 8;
-      if (max_size == 16) {
+         gemm16 || mm_enc == AGX_ISA_ENCODING_AGX3B ||
+         mm_enc == AGX_ISA_ENCODING_AGX3D ? 16 : 8;
+      if (gemm16) {
          const struct {
             VkComponentTypeKHR a, b, c;
             VkBool32 sat;
@@ -3171,12 +3176,14 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
                continue;
             /* An 8x8 accumulator of the 16-bit input type takes half the
              * registers of an f32 one. AGX2 uses simd_matrix_fmadd16, while
-             * AGX3B and M5 (AGX3C) use native f16matmad8x8 (with 16x16 f16
-             * accumulators on M5 widened through fGeMM16x16x16 and rounded). */
+             * AGX3B, M5 (AGX3C), and G18G (AGX3D) use native f16matmad8x8
+             * (with 16x16 f16 accumulators on M5 widened through fGeMM16x16x16
+             * and rounded). */
             const enum agx_isa_encoding enc = agx_chip_isa_encoding(pdev->dev.chip);
             const bool f16_accum = enc == AGX_ISA_ENCODING_AGX2 ||
                                    enc == AGX_ISA_ENCODING_AGX3B ||
-                                   enc == AGX_ISA_ENCODING_AGX3C;
+                                   enc == AGX_ISA_ENCODING_AGX3C ||
+                                   enc == AGX_ISA_ENCODING_AGX3D;
             unsigned modes = (types[i] == VK_COMPONENT_TYPE_BFLOAT16_KHR || f16_accum) ? 2 : 1;
             for (unsigned accum = 0; accum < modes; ++accum) {
                vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {

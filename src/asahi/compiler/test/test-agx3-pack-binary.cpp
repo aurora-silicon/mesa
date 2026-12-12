@@ -3858,6 +3858,55 @@ TEST_F(AGX3PackBinary, DeviceAtomicFoldsElementOffsetToBytes)
    EXPECT_EQ(pack(b), want);
 }
 
+/* A 32-bit device atomic at a constant element index above 8191 has a byte
+ * displacement past INT16_MAX, so the index must stay in a register. Index
+ * 8191 still folds into the displacement. */
+TEST_F(AGX3PackBinary, DeviceAtomicLargeConstantIndexEndToEnd)
+{
+   const struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      bool agx3d;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   };
+
+   for (const auto &t : targets) {
+      for (bool ret : {false, true}) {
+         for (uint32_t index : {8191u, 8192u, 16383u}) {
+            SCOPED_TRACE(testing::Message() << "chip " << t.chip << " ret "
+                                            << ret << " index " << index);
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "atomic_large_index");
+            nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+            nir_def *old = nir_global_atomic(
+               &b, 32, nir_iadd_imm(&b, base, index * 4ull),
+               nir_imm_int(&b, 1), .atomic_op = nir_atomic_op_iadd);
+            if (ret)
+               nir_store_global(&b, old, base, .align_mul = 4);
+            b.shader->info.workgroup_size[0] = 32;
+            b.shader->info.workgroup_size[1] = 1;
+            b.shader->info.workgroup_size[2] = 1;
+
+            agx_shader_key k = {};
+            k.dev.encoding = t.enc;
+            k.dev.chip = t.chip;
+            k.dev.emit_agx3d = t.agx3d;
+            k.no_preamble = true;
+            k.reserved_preamble = 16;
+
+            agx_preprocess_nir(b.shader);
+            agx_shader_part part = {};
+            EXPECT_TRUE(agx_compile_shader_nir(b.shader, &k, &part));
+            free(part.binary);
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
 TEST_F(AGX3PackBinary, DeviceAtomicMapsPostRaDiscardHints)
 {
    for (int e = 0; e < 2; ++e) {
@@ -6448,22 +6497,50 @@ TEST_F(AGX3PackBinary, G17GFloatCompareToHalfBooleanUsesFseli16)
                      agx_immediate(0), AGX_FCOND_LT);
       agx_stop(b);
       std::vector<uint8_t> want;
-      ASSERT_TRUE(agx3_alu_fcmp_bool16_gpu1(
-         2, 2, AGX3_ALU_HINT_DISCARD, reg, reg ? 4 : agx_immediate_f(-1.0f).value,
-         reg, 1, 0, AGX_FCOND_LT, 0, bytes, &len));
+      struct agx3_fsel32_gpu1_desc d = {};
+      d.dest = 2;
+      d.cmp0 = 2;
+      d.cmp0_hint = AGX3_ALU_HINT_DISCARD;
+      d.cmp1 = reg ? 4 : agx_immediate_f(-1.0f).value;
+      d.cmp1_immediate = !reg;
+      d.cmp1_hint = reg ? AGX3_ALU_HINT_DISCARD : AGX3_ALU_HINT_NONE;
+      d.sel_immediate[0] = true;
+      d.sel_immediate[1] = true;
+      d.sel_integer = true;
+      d.sel[0] = 1;
+      d.sel[1] = 0;
+      d.condition = AGX_FCOND_LT;
+      ASSERT_TRUE(agx3_alu_fcmp_select16_gpu1(&d, bytes, &len));
       append(want, bytes, len);
       append(want, end.bytes, end.length);
       EXPECT_EQ(pack(b), want) << reg;
    }
 
-   /* The unordered conditions have no G17G witness for this form. */
-   agx_builder *b = builder(enc);
-   agx_index compare = agx_register(2, AGX_SIZE_32);
-   agx_fcmpsel_to(b, agx_register(2, AGX_SIZE_16), compare,
-                  agx_immediate_f(-1.0f), agx_immediate(1), agx_immediate(0),
-                  AGX_FCOND_LTN);
-   agx_stop(b);
-   pack(b, /*expect_ok=*/false);
+   /* Unordered LTN canonicalizes to GE with swapped select alternatives. */
+   {
+      agx_builder *b = builder(enc);
+      agx_index compare = agx_register(2, AGX_SIZE_32);
+      agx_fcmpsel_to(b, agx_register(2, AGX_SIZE_16), compare,
+                     agx_immediate_f(-1.0f), agx_immediate(1), agx_immediate(0),
+                     AGX_FCOND_LTN);
+      agx_stop(b);
+      std::vector<uint8_t> want;
+      struct agx3_fsel32_gpu1_desc d = {};
+      d.dest = 2;
+      d.cmp0 = 2;
+      d.cmp1 = agx_immediate_f(-1.0f).value;
+      d.cmp1_immediate = true;
+      d.sel_immediate[0] = true;
+      d.sel_immediate[1] = true;
+      d.sel_integer = true;
+      d.sel[0] = 0;
+      d.sel[1] = 1;
+      d.condition = AGX_FCOND_GE;
+      ASSERT_TRUE(agx3_alu_fcmp_select16_gpu1(&d, bytes, &len));
+      append(want, bytes, len);
+      append(want, end.bytes, end.length);
+      EXPECT_EQ(pack(b), want);
+   }
 }
 
 TEST_F(AGX3PackBinary, G17GUniformStoreUsesNativePreambleCopy)
@@ -11623,6 +11700,38 @@ TEST_F(AGX3PackBinary, G17PLinearCenterInterpolationMatchesNative)
    EXPECT_EQ(pack(b), want);
 }
 
+
+/* Scheduling an SSBO store after point-size writeout leaves no encoding for
+ * that output unless the sink restores the terminal writeout (mesa#2326). */
+TEST_F(AGX3PackBinary, VertexStoreBeforeTerminalOutputs)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   b->shader->stage = MESA_SHADER_VERTEX;
+
+   agx_index zero = agx_mov_imm(b, 32, 0);
+   agx_index one = agx_mov_imm(b, 32, 0x3f800000);
+   for (unsigned i = 0; i < 5; ++i)
+      agx_st_vary(b, agx_immediate(i), i < 3 ? zero : one);
+
+   agx_index value = agx_mov(b, agx_uniform(10, AGX_SIZE_32));
+   agx_instr *store =
+      agx_device_store(b, value, agx_uniform(12, AGX_SIZE_64), agx_immediate(0),
+                       AGX_FORMAT_I32, 1, 0, false);
+   agx_stop(b);
+
+   ASSERT_TRUE(agx3_sink_vertex_outputs(b->shader));
+   unsigned next = 0;
+   bool seen_store = false;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I == store)
+         seen_store = true;
+      if (I->op == AGX_OPCODE_ST_VARY) {
+         EXPECT_TRUE(seen_store);
+         EXPECT_EQ(I->src[0].value, next++);
+      }
+   }
+   EXPECT_EQ(next, 5u);
+}
 
 TEST_F(AGX3PackBinary, SixOutputTailSinkingPreservesValuesThroughRA)
 {
@@ -22948,12 +23057,22 @@ TEST_F(AGX3PackBinary, OnlyUnconditionalFooterCanCarryPendingResultsPastBackedge
 
 TEST_F(AGX3PackBinary, NativeBf16NarrowAndFusedPackWithWaits)
 {
-   for (enum agx_isa_encoding enc :
-        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+   const struct {
+      enum agx_isa_encoding enc;
+      bool emit_agx3d;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_ISA_ENCODING_AGX3C, false},
+      {AGX_ISA_ENCODING_AGX3C, true},
+   };
+   for (const auto &t : targets) {
       for (enum agx_opcode op :
            {AGX_OPCODE_F2BF_AGX3, AGX_OPCODE_FADD_BF16_AGX3,
             AGX_OPCODE_FMUL_BF16_AGX3, AGX_OPCODE_FFMA_BF16_AGX3}) {
-         agx_builder *b = builder(enc);
+         agx_builder *b = builder(t.enc);
+         struct agx_shader_key key = *b->shader->key;
+         key.dev.emit_agx3d = t.emit_agx3d;
+         b->shader->key = &key;
          b->shader->stage = MESA_SHADER_COMPUTE;
          agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
                             agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
@@ -22979,9 +23098,10 @@ TEST_F(AGX3PackBinary, NativeBf16NarrowAndFusedPackWithWaits)
          agx3_native_stats = {};
          const auto code = pack(b);
          ASSERT_FALSE(code.empty())
-            << "enc=" << enc << " op=" << op << ": " << agx3_last_pack_refusal();
+            << "enc=" << t.enc << " agx3d=" << t.emit_agx3d
+            << " op=" << op << ": " << agx3_last_pack_refusal();
          EXPECT_EQ(agx3_native_stats.wait_carriers, 0u)
-            << "enc=" << enc << " op=" << op;
+            << "enc=" << t.enc << " agx3d=" << t.emit_agx3d << " op=" << op;
       }
    }
 }
@@ -24017,5 +24137,177 @@ TEST_F(AGX3PackBinary, G18GPackedFloatUnpackEncodesAndTranscodes)
             << "AGX3D transcode failed at +0x" << std::hex << fail_off << ": "
             << (why ? why : "?");
       }
+   }
+}
+
+TEST_F(AGX3PackBinary, G18GNativeMixedLoadsNarrowChannelMasks)
+{
+   struct Case {
+      enum agx_format format;
+      uint8_t mask;
+      uint8_t stride_B;
+      enum agx_size reg_size;
+      uint8_t channels_m1;
+   };
+   const Case cases[] = {
+      {AGX_FORMAT_U8NORM,  1,  1, AGX_SIZE_16, 0},
+      {AGX_FORMAT_U8NORM,  3,  2, AGX_SIZE_16, 0},
+      {AGX_FORMAT_S8NORM,  1,  1, AGX_SIZE_16, 0},
+      {AGX_FORMAT_SRGBA8,  3,  2, AGX_SIZE_16, 0},
+      {AGX_FORMAT_F16,     1,  2, AGX_SIZE_16, 0},
+      {AGX_FORMAT_F16,     3,  4, AGX_SIZE_16, 1},
+      {AGX_FORMAT_U16NORM, 1,  2, AGX_SIZE_16, 0},
+      {AGX_FORMAT_S16NORM, 15, 8, AGX_SIZE_16, 3},
+      {AGX_FORMAT_I32,     3,  8, AGX_SIZE_32, 1},
+      {AGX_FORMAT_I32,    15, 16, AGX_SIZE_32, 3},
+   };
+
+   for (const Case &c : cases) {
+      SCOPED_TRACE(::testing::Message()
+                   << "fmt=" << c.format << " mask=" << unsigned(c.mask));
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.g18_native_mixed = true;
+      key.fs.nr_samples = 1;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->agx3_mrt_tile_ops_ordered = true;
+
+      /* Two active targets (e.g. RT1/RT2 in a sparse MRT pass). */
+      const uint16_t off0 = 0;
+      const uint16_t off1 = c.stride_B;
+      BITSET_ZERO(key.g17p_tile_partitions);
+      BITSET_SET(key.g17p_tile_partitions, off0);
+      BITSET_SET(key.g17p_tile_partitions, off1);
+
+      agx_index dst0 = agx_register(0, c.reg_size);
+      dst0.channels_m1 = c.channels_m1;
+      agx_index dst1 = agx_register(8, c.reg_size);
+      dst1.channels_m1 = c.channels_m1;
+
+      agx_ld_tile_to(b, dst1, agx_immediate(0xff), agx_null(),
+                     c.format, c.mask, off1, false, 1);
+      agx_ld_tile_to(b, dst0, agx_immediate(0xff), agx_null(),
+                     c.format, c.mask, off0, false, 0);
+
+      agx_st_tile(b, dst1, agx_immediate(0xff), agx_null(),
+                  c.format, c.mask, off1, false, 1);
+      agx_st_tile(b, dst0, agx_immediate(0xff), agx_null(),
+                  c.format, c.mask, off0, false, 0);
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_GT(bin.size, 0u);
+
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d_tile_reads(
+         &bin, 0, NULL, 0, true, true, &why, &fail_off))
+         << "AGX3D transcode failed at +0x" << std::hex << fail_off << ": "
+         << (why ? why : "?");
+   }
+}
+
+/* G18G (AGX3C with emit_agx3d) joins non-coherent F16/I16/I8 device loads onto
+ * shared scoreboard slots in compute and fragment shaders (matching I32), while
+ * keeping vertex shaders and coherent loads unjoined. */
+TEST_F(AGX3PackBinary, G18GNarrowDeviceLoadsBatchOntoSharedSlots)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+
+   auto decode_lddevs = [](const std::vector<uint8_t> &code) {
+      struct lddev_info {
+         uint8_t slot;
+         uint8_t wait_mask;
+      };
+      std::vector<lddev_info> out;
+      size_t off = 0;
+      while (off < code.size()) {
+         int len = agx3c_instr_length(code.data() + off, code.size() - off,
+                                      nullptr);
+         if (len <= 0)
+            break;
+         uint64_t f[AGX3_MAX_FIELDS] = {};
+         if (agx3_decode(&agx3c_table, code.data() + off, (unsigned)len,
+                         AGX3_MN_lddev, f) >= 0) {
+            uint8_t wait = 0;
+            for (unsigned s = 0; s < 8; ++s) {
+               if (f[60 + s])
+                  wait |= (uint8_t)(1u << s);
+            }
+            out.push_back({(uint8_t)f[12], wait});
+         }
+         off += (unsigned)len;
+      }
+      return out;
+   };
+
+   auto emit_10_narrow_loads = [](agx_builder *b, bool coherent) {
+      static const enum agx_format fmts[10] = {
+         AGX_FORMAT_F16, AGX_FORMAT_I16, AGX_FORMAT_I8, AGX_FORMAT_F16,
+         AGX_FORMAT_I16, AGX_FORMAT_I8,  AGX_FORMAT_F16, AGX_FORMAT_I16,
+         AGX_FORMAT_I8,  AGX_FORMAT_F16,
+      };
+      for (unsigned i = 0; i < 10; ++i) {
+         agx_device_load_to(b, agx_register(4 + 2 * i, AGX_SIZE_16),
+                            agx_uniform(16, AGX_SIZE_64), agx_immediate(i * 4),
+                            fmts[i], 0x1, 0, coherent);
+      }
+      agx_iadd_to(b, agx_register(30, AGX_SIZE_16),
+                  agx_register(4, AGX_SIZE_16), agx_register(22, AGX_SIZE_16),
+                  0);
+      agx_stop(b);
+   };
+
+   for (mesa_shader_stage stage : {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT}) {
+      SCOPED_TRACE(stage);
+      agx_builder *b = builder(enc);
+      b->shader->stage = stage;
+      b->shader->nir = rzalloc(b->shader, nir_shader);
+      b->shader->nir->info.stage = stage;
+      emit_10_narrow_loads(b, false);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const auto lddevs = decode_lddevs(code);
+      ASSERT_EQ(lddevs.size(), 10u);
+
+      unsigned slot_counts[9] = {0};
+      for (unsigned i = 0; i < lddevs.size(); ++i) {
+         EXPECT_GE(lddevs[i].slot, 1u);
+         EXPECT_LE(lddevs[i].slot, 8u);
+         EXPECT_EQ(lddevs[i].wait_mask, 0u)
+            << "load " << i << " must not stall mid-batch";
+         slot_counts[lddevs[i].slot]++;
+      }
+      bool shared_slot = false;
+      for (unsigned s = 1; s <= 8; ++s)
+         shared_slot |= slot_counts[s] >= 2;
+      EXPECT_TRUE(shared_slot) << "10 narrow loads must share AGX3C's 8 slots";
+   }
+
+   /* Vertex shaders and coherent loads remain unjoined on G18G. */
+   for (bool test_vertex : {true, false}) {
+      SCOPED_TRACE(test_vertex ? "vertex" : "coherent");
+      agx_builder *b = builder(enc);
+      b->shader->stage = test_vertex ? MESA_SHADER_VERTEX : MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(b->shader, nir_shader);
+      b->shader->nir->info.stage = b->shader->stage;
+      emit_10_narrow_loads(b, !test_vertex);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const auto lddevs = decode_lddevs(code);
+      ASSERT_EQ(lddevs.size(), 10u);
+
+      bool waited = false;
+      for (unsigned i = 8; i < lddevs.size(); ++i)
+         waited |= lddevs[i].wait_mask != 0u;
+      EXPECT_TRUE(waited);
    }
 }

@@ -9,6 +9,7 @@
 #include "hk_identity_copy4.h"
 #include "util/format/u_format.h"
 #include "hk_frame_anatomy.h"
+#include "hk_pass_merge.h"
 #include "hk_ppp_state.h"
 #include "hk_sampler_index.h"
 #include "asahi/compiler/agx3_graphics_program.h"
@@ -464,6 +465,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->large_bos);
    util_dynarray_fini(&cmd->meta_push_saves);
    free(cmd->retained_set);
+   free(cmd->copy_regions);
    if (cmd->m5_pushed_images)
       _mesa_set_destroy(cmd->m5_pushed_images, NULL);
    util_dynarray_fini(&cmd->sync_pass_records);
@@ -613,10 +615,13 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->uses_heap = false;
    cmd->heap_slot_assigned = false;
    cmd->heap_slot = 0;
+   cmd->robust_index_inline_used_B = 0;
    hk_sync_reset(cmd);
    if (cmd->m5_pushed_images)
       _mesa_set_clear(cmd->m5_pushed_images, NULL);
    util_dynarray_clear(&cmd->oq_ends);
+   cmd->ts_qreset_inline_count = 0;
+   cmd->ts_qreset_overflow = false;
    hk_release_oq_segments(cmd);
 
    /* Reset the small common prefix of `state`, leaving the guarded tail
@@ -2045,8 +2050,46 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    perf_debug(cmd, "Pipeline barrier");
 
+   if (unlikely(cmd->state.pending_msaa_resolve.cs) && !cmd->sync.in_pass &&
+       hk_resolve_fold_barrier_orders_fs(pDependencyInfo))
+      cmd->state.pending_msaa_resolve.fs_barrier_seen = true;
+
    /* M5 records its barriers with the native dependency tracker. */
    if (!agx_chip_native_or_m5(dev->dev.chip)) {
+      if (unlikely(cmd->pass_merge.valid))
+         hk_m5_pass_merge_barrier(cmd, pDependencyInfo);
+      if (dev->dev.chip == AGX_CHIP_G18G &&
+          (cmd->render_pack.head_open || cmd->render_pack.tail_open))
+         hk_render_pack_note_barrier(cmd, pDependencyInfo);
+
+      /* G18G classifies in-pass barriers identically to native AGX3 and M5:
+       * keep local attachment and non-splitting barriers inside the active
+       * physical render pass, and split only when hk_classify_pass_barrier()
+       * reports a real split reason. */
+      if (dev->dev.chip == AGX_CHIP_G18G && cmd->sync.in_pass) {
+         bool used_local_read = false;
+         const uint32_t reasons =
+            hk_classify_pass_barrier(cmd, pDependencyInfo, &used_local_read);
+         if (reasons) {
+            if (hk_cmd_buffer_end_graphics(cmd)) {
+               cmd->state.barrier_stats.splits++;
+               u_foreach_bit(r, reasons)
+                  cmd->state.barrier_stats.reason[r]++;
+            }
+         } else {
+            if (cmd->current_cs.gfx)
+               cmd->state.barrier_stats.kept++;
+            if (used_local_read)
+               cmd->state.gfx.render.kept_local_read_barrier = true;
+         }
+         /* Ending an empty render can replace its clear with a CDM job.
+          * Capture the first scope only after that replacement has its
+          * physical stream. */
+         hk_sync_pass_pipeline_barrier(cmd, pDependencyInfo,
+                                       hk_sync_image_class(cmd));
+         return;
+      }
+
       /* A BY_REGION colour input may stay in this render. The consuming
        * draw checks the bound descriptors and compiled tile-read program
        * before emitting geometry. A failed check splits the render. */
@@ -2096,12 +2139,12 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
       if (init)
          brl_discard_init_record(cmd, pDependencyInfo, init_dst);
+      if (unlikely(cmd->pass_merge.valid))
+         cmd->pass_merge.sync_epoch = cmd->sync.epoch;
+      if (dev->dev.chip == AGX_CHIP_G18G)
+         hk_render_pack_barrier_done(cmd);
       return;
    }
-
-   if (unlikely(cmd->state.pending_msaa_resolve.cs) && !cmd->sync.in_pass &&
-       hk_resolve_fold_barrier_orders_fs(pDependencyInfo))
-      cmd->state.pending_msaa_resolve.fs_barrier_seen = true;
 
    /* M5: a render pass instance that ended may still be continued by the
     * next one if this dependency is framebuffer-local. */
@@ -3011,7 +3054,7 @@ hk_m5_note_push_writes(struct hk_cmd_buffer *cmd, uint32_t count,
                        const VkWriteDescriptorSet *writes)
 {
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   if (!agx_chip_native_or_m5(chip))
+   if (!hk_pass_merge_supported(chip))
       return;
 
    for (uint32_t i = 0; i < count; ++i) {
@@ -3032,7 +3075,7 @@ hk_m5_note_push_template(struct hk_cmd_buffer *cmd,
                          const void *data)
 {
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   if (!agx_chip_native_or_m5(chip))
+   if (!hk_pass_merge_supported(chip))
       return;
 
    for (uint32_t i = 0; i < template->entry_count; ++i) {
@@ -3504,6 +3547,22 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
                return false;
             ++user_bindings;
             next_cf += b->count;
+            continue;
+         }
+         /* A full independent vertex interface omits the synthetic Layer.
+          * The linker leaves its scalar binding at slot zero (RHW), and the
+          * fragment shader selects zero using the absent Layer UVS index.
+          * Do not admit missing user varyings or a malformed Layer binding. */
+         if (b->slot == VARYING_SLOT_LAYER && !mesh &&
+             vs->info.stage == MESA_SHADER_VERTEX &&
+             vs->info.default_layer_zero &&
+             !gfx->linked_varyings.slots[VARYING_SLOT_LAYER] &&
+             !vs->info.uvs.components[VARYING_SLOT_LAYER] &&
+             vs->info.uvs.user_size + 4 ==
+                agx_chip_max_vgt_output_components(hk_cmd_buffer_device(cmd)->dev.chip) &&
+             b->count == 1 && !b->offset && !b->smooth && !b->perspective) {
+            ++user_bindings;
+            ++next_cf;
             continue;
          }
          const bool primitive_page = mesh &&
@@ -6830,16 +6889,16 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
          uint8_t flags;
          uint8_t colour_classes;
          uint8_t range_count;
-         uint16_t start_halfs[8];
-         uint16_t size_halfs[8];
-         uint32_t hi[8];
+         uint16_t start_halfs[AGX3D_IOTO_PATCH_MAX_RANGES];
+         uint16_t size_halfs[AGX3D_IOTO_PATCH_MAX_RANGES];
+         uint32_t hi[AGX3D_IOTO_PATCH_MAX_RANGES];
       };
       struct g18_gfx_cache_entry {
          struct g18_gfx_cache_key key;
+         struct agx3d_ioto_range_patch patch;
          uint16_t len;
-         uint16_t lo_off[8];
          uint8_t valid;
-         uint8_t bytes[768];
+         uint8_t bytes[1024];
       };
       struct g18_gfx_cache {
          struct g18_gfx_cache_entry entries[32];
@@ -6847,12 +6906,18 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
       };
       struct g18_gfx_cache *g18_gfx_cache = NULL;
 
+      uint64_t range_addrs[AGX3D_IOTO_PATCH_MAX_RANGES];
+      uint16_t range_sizes[AGX3D_IOTO_PATCH_MAX_RANGES];
       bool gcache_eligible = !desc.cprog_inputs &&
                              desc.constant_program.code_size == 0 &&
-                             range_count <= 8;
-      for (unsigned r = 0; gcache_eligible && r < range_count; ++r) {
-         if ((uint32_t)ranges[r].address <= 0xffffu)
-            gcache_eligible = false;
+                             range_count <= AGX3D_IOTO_PATCH_MAX_RANGES;
+      if (gcache_eligible) {
+         for (unsigned r = 0; r < range_count; ++r) {
+            range_addrs[r] = ranges[r].address;
+            range_sizes[r] = ranges[r].size_halfs;
+         }
+         gcache_eligible = agx3d_ioto_ranges_patch_eligible(
+            range_addrs, range_sizes, range_count);
       }
       if (gcache_eligible) {
          g18_gfx_cache = hk_g18_gfx_cache_get(sizeof(*g18_gfx_cache));
@@ -6886,12 +6951,12 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
             const struct g18_gfx_cache_entry *ce =
                &g18_gfx_cache->entries[e];
             if (ce->valid && ce->len <= reserve_capacity &&
-                !memcmp(&ce->key, &gkey, sizeof(gkey))) {
+                !memcmp(&ce->key, &gkey, sizeof(gkey)) &&
+                agx3d_ioto_ranges_match_patch(&ce->patch, range_addrs,
+                                              range_count)) {
                memcpy(reservation.map, ce->bytes, ce->len);
-               for (unsigned r = 0; r < range_count; ++r) {
-                  uint32_t lo = (uint32_t)ranges[r].address;
-                  memcpy((uint8_t *)reservation.map + ce->lo_off[r], &lo, 4);
-               }
+               agx3d_ioto_apply_range_patch((uint8_t *)reservation.map,
+                                            &ce->patch, range_addrs);
                return hk_cmd_publish_ioto_program(cmd, &reservation, ce->len);
             }
          }
@@ -6935,25 +7000,16 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
       const size_t published_size = code.size;
       if (gcache_eligible &&
           published_size <= sizeof(g18_gfx_cache->entries[0].bytes)) {
-         const uint8_t *cb = code.data;
-         uint16_t lo_off[8] = {0};
-         bool ok_patch = true;
-         for (unsigned r = 0; r < range_count; ++r) {
-            uint32_t want = (uint32_t)ranges[r].address;
-            if (agx3d_ioto_find_ldimm_u32(cb, published_size, want,
-                                          &lo_off[r]) != 1) {
-               ok_patch = false;
-               break;
-            }
-         }
-         if (ok_patch) {
+         struct agx3d_ioto_range_patch patch;
+         if (agx3d_ioto_build_range_patch(code.data, published_size,
+                                          range_addrs, range_sizes,
+                                          range_count, &patch)) {
             struct g18_gfx_cache_entry *ce =
                &g18_gfx_cache->entries[g18_gfx_cache->next++ & 31u];
             ce->key = gkey;
+            ce->patch = patch;
             ce->len = (uint16_t)published_size;
-            for (unsigned r = 0; r < range_count; ++r)
-               ce->lo_off[r] = lo_off[r];
-            memcpy(ce->bytes, cb, published_size);
+            memcpy(ce->bytes, code.data, published_size);
             ce->valid = 1;
          }
       }
@@ -8767,7 +8823,8 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (!agx_chip_native_or_m5(dev->dev.chip) || cmd->in_meta ||
+   if ((!agx_chip_native_or_m5(dev->dev.chip) &&
+        dev->dev.chip != AGX_CHIP_G18G) || cmd->in_meta ||
        render->view_mask || render->layer_count != 1 ||
        (render->flags &
         (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
@@ -8921,7 +8978,8 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    /* An empty final stream of a pass with earlier draws is not an empty
     * render. Replacing it with the load-op clears would erase those draws. */
    const bool continuation = cmd->sync.pass_vdm != cs;
-   if (continuation && !agx_chip_native_or_m5(dev->dev.chip))
+   if (continuation && !agx_chip_native_or_m5(dev->dev.chip) &&
+       dev->dev.chip != AGX_CHIP_G18G)
       return false;
 
    /* Two reasons to keep the graphics representation on AGX3 rather than
@@ -9125,7 +9183,8 @@ hk_deferred_clear_eligible(struct hk_cmd_buffer *cmd,
          ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
          : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 
-   return agx_chip_native_or_m5(dev->dev.chip) && !cmd->in_meta &&
+   return (agx_chip_native_or_m5(dev->dev.chip) ||
+           dev->dev.chip == AGX_CHIP_G18G) && !cmd->in_meta &&
           cmd->vk.pool->queue_family_index < pdev->queue_family_count &&
           (pdev->queue_families[cmd->vk.pool->queue_family_index].queue_flags &
            VK_QUEUE_GRAPHICS_BIT) &&
