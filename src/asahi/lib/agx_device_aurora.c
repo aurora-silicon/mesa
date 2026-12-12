@@ -607,6 +607,11 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
    if (_IOC_TYPE(cmd) == DRM_IOCTL_BASE &&
        _IOC_NR(cmd) == _IOC_NR(DRM_IOCTL_ASAHI_QUEUE_CREATE)) {
       struct drm_asahi_queue_create *in = req;
+      /* Aurora 3.1 accepts no queue flags, including ASYNC_SUBMIT. */
+      if (in->flags) {
+         errno = EINVAL;
+         return -1;
+      }
       unsigned sz = _IOC_SIZE(cmd);
       uint32_t timeout_ms = 0;
       if (sz >= offsetof(struct drm_asahi_queue_create, compute_timeout_ms) +

@@ -217,6 +217,20 @@ test_queue_create_layout(void)
    assert(errno == ENOSPC && out.vm_id == in.vm_id);
    assert(out.compute_timeout_ms == in.compute_timeout_ms);
    assert(!out.render_scs_layout[0] && !out.render_scs_layout[1]);
+
+   /* Both callers include flags. Never turn an async request into a
+    * successful synchronous queue or silently clear unknown bits.
+    */
+   out.vm_id = 0;
+   const unsigned cmds[] = {old, cmd};
+   const uint32_t flags[] = {DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT, 1u << 31};
+   for (unsigned i = 0; i < ARRAY_SIZE(cmds); ++i) {
+      for (unsigned j = 0; j < ARRAY_SIZE(flags); ++j) {
+         in.flags = flags[j];
+         assert(agx_aurora_v2_ops.simple_ioctl(&dev, cmds[i], &in) == -1);
+         assert(errno == EINVAL && out.vm_id == 0);
+      }
+   }
    agx_aurora_v2_close_device(&dev);
 }
 
