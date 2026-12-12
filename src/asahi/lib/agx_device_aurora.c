@@ -236,6 +236,8 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       if (info.max_tile_buffer_bytes >= 49152)
          f |= DRM_ASAHI_FEATURE_TILE_BUFFER_48K;
    }
+   if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH)
+      f |= DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
    if (info.caps & DRM_AURORA_CAP_SOFT_FAULTS)
       f |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
    if (info.hal_generation >= 300) {
@@ -937,6 +939,31 @@ agx_aurora_v2_unsupported_state(const struct agx_aurora_v2_state *st,
    return false;
 }
 
+/* A compute command's prior_render (struct drm_aurora_pkt_compute) for hk's
+ * render barrier: position `barrier` of this submission (0 for the renders of
+ * earlier submissions, DRM_ASAHI_BARRIER_NONE for none) and an exact earlier
+ * ordinal `prior`, after `renders` render packets of the submission. The
+ * kernel counts renders back from the packet: position k is renders - k + 1
+ * back, and the renders of earlier submissions start renders + 1 back. A prior
+ * ordinal always names one of those, a submission having at most
+ * max_commands_per_submission commands, which a 16-bit position covers: the
+ * newest of them stands for it, as it ends after it. A position names a later
+ * render than any prior ordinal. Without DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR
+ * the kernel takes 1, the render just before the packet, which ends after any
+ * of them. */
+static uint64_t
+agx_aurora_v2_prior_render(uint64_t feat_compat, uint32_t renders,
+                           uint16_t barrier, uint64_t prior)
+{
+   if (barrier == DRM_ASAHI_BARRIER_NONE && !prior)
+      return 0;
+   if (!(feat_compat & DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR))
+      return 1;
+   if (barrier != DRM_ASAHI_BARRIER_NONE && barrier != 0)
+      return barrier <= renders ? (uint64_t)renders - barrier + 1 : 1;
+   return (uint64_t)renders + 1;
+}
+
 static int
 agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                      struct agx_submit_virt *virt)
@@ -1021,6 +1048,9 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       st->info.feat_compat & DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
    const uint8_t *fatt = NULL;
    uint32_t fatt_count = 0;
+   /* The render packets of the submission so far, which a compute command's
+    * barrier counts back over (agx_aurora_v2_prior_render). */
+   uint32_t renders = 0;
 
    while (ptr + sizeof(struct drm_asahi_cmd_header) <= end) {
       struct drm_asahi_cmd_header hdr;
@@ -1365,6 +1395,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          }
          if (rq_sz)
             agx_aurora_v2_ring_write(q, &rq_sub, rq_sz);
+         renders++;
       } else if (hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE) {
          struct drm_asahi_cmd_compute c;
          memset(&c, 0, sizeof(c));
@@ -1406,8 +1437,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             prior_vdm = cp.prior_vdm;
             prior_cdm = cp.prior_cdm;
          }
-         pkt.body.prior_render =
-            hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE || prior_vdm != 0;
+         pkt.body.prior_render = agx_aurora_v2_prior_render(
+            st->info.feat_compat, renders, hdr.vdm_barrier, prior_vdm);
          pkt.body.prior_compute =
             hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE || prior_cdm != 0;
 

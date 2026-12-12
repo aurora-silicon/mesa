@@ -8,7 +8,8 @@
  * translation of DRM_ASAHI_SET_COMPUTE_RESOURCES and
  * DRM_ASAHI_SET_RENDER_RESOURCES into DRM_AURORA_SUB_RESOURCES, of
  * DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS into DRM_AURORA_SUB_ATTACHMENTS, and of the
- * render and compute flags, and the refusal of helper programs.
+ * render and compute flags, of a compute command's render barrier, and the
+ * refusal of helper programs.
  */
 
 #include <assert.h>
@@ -911,6 +912,25 @@ test_flags_and_features(void)
       assert(!(params.features & DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH));
    }
 
+   /* The kernel feature bit controls the launch format independently of
+    * the firmware version reported in device info. */
+   m.info.size = sizeof(m.info);
+   m.info.gpu_generation = 15;
+   m.info.hal_generation = 100;
+   m.info.fw_abi_major = 27;
+   m.info.fw_abi_minor = 2;
+   m.info.feat_compat = (1ull << 11) | DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR;
+   struct drm_asahi_params_global params;
+   assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+          sizeof(params));
+   assert(!(params.features & DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH));
+
+   m.info.fw_abi_minor = 3;
+   m.info.feat_compat |= DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH;
+   assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+          sizeof(params));
+   assert(params.features & DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH);
+
    teardown_device_and_queue(&dev);
 }
 
@@ -1765,6 +1785,105 @@ test_ray_queries(void)
    }
 }
 
+/* A compute command with render barrier position `vdm_barrier` and prior
+ * render ordinal `prior_vdm`. */
+static void
+stream_compute_prior(struct cmd_stream *cs, unsigned i, uint16_t vdm_barrier,
+                     uint64_t prior_vdm)
+{
+   struct drm_asahi_cmd_compute_with_prior c;
+   memset(&c, 0, sizeof(c));
+   c.legacy.cdm_ctrl_stream_base = 0x10000ull + i * 0x100ull;
+   c.legacy.cdm_ctrl_stream_end = 0x10080ull + i * 0x100ull;
+   c.prior_vdm = prior_vdm;
+   const uint16_t size =
+      offsetof(struct drm_asahi_cmd_compute_with_prior, prior_cdm) +
+      sizeof(uint64_t);
+   struct drm_asahi_cmd_header hdr = {
+      .cmd_type = DRM_ASAHI_CMD_COMPUTE,
+      .size = size,
+      .vdm_barrier = vdm_barrier,
+      .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+   };
+   assert(cs->size + sizeof(hdr) + size <= sizeof(cs->buf));
+   memcpy(cs->buf + cs->size, &hdr, sizeof(hdr));
+   cs->size += sizeof(hdr);
+   memcpy(cs->buf + cs->size, &c, size);
+   cs->size += size;
+}
+
+/* The prior_render of each compute packet in the (unwrapped) ring up to `end`. */
+static unsigned
+ring_compute_priors(const uint8_t *ring, uint32_t end, uint64_t *out,
+                    unsigned max)
+{
+   uint32_t off = 0;
+   unsigned n = 0;
+   while (off < end) {
+      struct drm_aurora_pkt_hdr hdr;
+      memcpy(&hdr, ring + off, sizeof(hdr));
+      assert(hdr.size_bytes >= sizeof(hdr) && off + hdr.size_bytes <= end);
+      if (hdr.type == DRM_AURORA_PKT_COMPUTE) {
+         struct drm_aurora_pkt_compute body;
+         memcpy(&body, ring + off + sizeof(hdr), sizeof(body));
+         assert(n < max);
+         out[n++] = body.prior_render;
+      }
+      off += hdr.size_bytes;
+   }
+   return n;
+}
+
+/* 23. A compute command's render barrier reaches the kernel as the renders back
+ *     from its packet to the render it names
+ *     (DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR): position k after p renders of
+ *     the submission is p - k + 1 back; position 0 and a prior ordinal, which
+ *     always names a render of an earlier submission, are p + 1 back, the
+ *     newest of those; no barrier is 0. A position past the renders so far
+ *     takes the render just before. Without the bit every barrier is 1, the
+ *     render just before, as before. */
+static void
+test_render_prior(void)
+{
+   for (unsigned with = 0; with < 2; with++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      dev.aurora_v2->info.feat_compat =
+         with ? DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR
+              : (1ull << 11) | DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH;
+
+      static struct cmd_stream cs;
+      memset(&cs, 0, sizeof(cs));
+      stream_render(&cs, 0);
+      stream_render(&cs, 1);
+      stream_render(&cs, 2);
+      stream_compute_prior(&cs, 0, 2, 0);
+      stream_compute_prior(&cs, 1, 3, 0);
+      stream_render(&cs, 3);
+      stream_compute_prior(&cs, 2, 0, 0);
+      stream_compute_prior(&cs, 3, DRM_ASAHI_BARRIER_NONE, 9);
+      stream_compute_prior(&cs, 4, 4, 9);
+      stream_compute_prior(&cs, 5, DRM_ASAHI_BARRIER_NONE, 0);
+      stream_compute_prior(&cs, 6, 5, 0);
+      assert(submit_stream(&dev, &cs) == 0);
+      assert(m.executed_count == 11);
+
+      uint64_t got[8];
+      assert(ring_compute_priors(ring_buf, dev.aurora_v2->queues[0].prod_bytes,
+                                 got, ARRAY_SIZE(got)) == 7);
+      const uint64_t want[2][7] = {
+         {1, 1, 1, 1, 1, 0, 1},
+         {2, 1, 5, 5, 1, 0, 1},
+      };
+      for (unsigned i = 0; i < 7; i++)
+         assert(got[i] == want[with][i]);
+      teardown_device_and_queue(&dev);
+   }
+}
+
 int
 main(void)
 {
@@ -1798,6 +1917,7 @@ main(void)
    test_render_resources_v2();
    test_render_attachments();
    test_ray_queries();
+   test_render_prior();
    printf("ok\n");
    return 0;
 }
