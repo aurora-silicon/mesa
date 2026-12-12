@@ -2050,6 +2050,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    perf_debug(cmd, "Pipeline barrier");
 
+   if (unlikely(cmd->state.pending_msaa_resolve.cs) && !cmd->sync.in_pass &&
+       hk_resolve_fold_barrier_orders_fs(pDependencyInfo))
+      cmd->state.pending_msaa_resolve.fs_barrier_seen = true;
+
    /* M5 records its barriers with the native dependency tracker. */
    if (!agx_chip_native_or_m5(dev->dev.chip)) {
       if (unlikely(cmd->pass_merge.valid))
@@ -2141,10 +2145,6 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          hk_render_pack_barrier_done(cmd);
       return;
    }
-
-   if (unlikely(cmd->state.pending_msaa_resolve.cs) && !cmd->sync.in_pass &&
-       hk_resolve_fold_barrier_orders_fs(pDependencyInfo))
-      cmd->state.pending_msaa_resolve.fs_barrier_seen = true;
 
    /* M5: a render pass instance that ended may still be continued by the
     * next one if this dependency is framebuffer-local. */
