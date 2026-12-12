@@ -314,30 +314,34 @@ TEST(UniformAffineBcsel, SelectsBiasBeforeScaling)
 TEST(UniformAffineBcsel, KeepsCancellationWithTwoScaledArms)
 {
    /* Sharing the sum prevents any single-use rewrite of the multiplies.
-    * The select matcher itself must not pre-scale the bias.
+    * Lane 3 checks cancellation and lane 4 distinguishes the two scales.
     */
-   for (bool flag : {false, true}) {
-      affine_case c = make_case("two_scales");
-      nir_builder *b = &c.b;
-      nir_def *lane = nir_load_local_invocation_index(b);
-      nir_def *x = nir_u2f32(b, lane);
-      nir_def *sum = nir_fadd(b, c.bias, x);
-      nir_def *left = nir_fmul(b, c.scale, sum);
-      nir_def *right = nir_fmul_imm(b, sum, 0.2f);
-      nir_def *sel = nir_bcsel(b, c.cond, left, right);
-      nir_intrinsic_instr *st = nir_store_global(b, sel, c.ptr);
+   for (int index : {3, 4}) {
+      for (bool flag : {false, true}) {
+         affine_case c = make_case("two_scales");
+         nir_builder *b = &c.b;
+         nir_def *lane = nir_load_local_invocation_index(b);
+         nir_def *x = nir_u2f32(b, lane);
+         nir_def *sum = nir_fadd(b, c.bias, x);
+         nir_def *left = nir_fmul(b, c.scale, sum);
+         nir_def *right = nir_fmul_imm(b, sum, 0.2f);
+         nir_def *sel = nir_bcsel(b, c.cond, left, right);
+         nir_intrinsic_instr *st = nir_store_global(b, sel, c.ptr);
 
-      ASSERT_TRUE(agx_nir_opt_uniform_affine_bcsel(b->shader));
-      EXPECT_EQ(count_divergent_alu(b->shader, nir_op_bcsel), 0u);
-      b->cursor = nir_before_impl(b->impl);
-      nir_def_replace(lane, nir_imm_int(b, 3));
-      nir_def_replace(c.cond, nir_imm_bool(b, flag));
-      nir_def_replace(c.bias, nir_imm_float(b, -3.0f));
-      nir_def_replace(c.scale, nir_imm_float(b, 0.1f));
-      clean(b->shader);
-      ASSERT_TRUE(nir_src_is_const(st->src[0]));
-      EXPECT_EQ(nir_src_as_uint(st->src[0]), 0u);
-      ralloc_free(b->shader);
+         ASSERT_TRUE(agx_nir_opt_uniform_affine_bcsel(b->shader));
+         EXPECT_EQ(count_divergent_alu(b->shader, nir_op_bcsel), 0u);
+         b->cursor = nir_before_impl(b->impl);
+         nir_def_replace(lane, nir_imm_int(b, index));
+         nir_def_replace(c.cond, nir_imm_bool(b, flag));
+         nir_def_replace(c.bias, nir_imm_float(b, -3.0f));
+         nir_def_replace(c.scale, nir_imm_float(b, 0.1f));
+         clean(b->shader);
+         ASSERT_TRUE(nir_src_is_const(st->src[0]));
+         const uint32_t expected = index == 3 ? 0u : fui(flag ? 0.1f : 0.2f);
+         EXPECT_EQ(nir_src_as_uint(st->src[0]), expected)
+            << "lane " << index << " flag " << flag;
+         ralloc_free(b->shader);
+      }
    }
 }
 
