@@ -30,6 +30,15 @@ agx3c_key(void)
    return key;
 }
 
+static struct agx_shader_key
+g18g_key(void)
+{
+   struct agx_shader_key key = agx3c_key();
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   return key;
+}
+
 static nir_def *
 make_load_global(nir_builder *b, unsigned comps, unsigned bits, nir_def *addr,
                  unsigned align_mul, gl_access_qualifier access)
@@ -1385,6 +1394,39 @@ TEST(GuardUniformBlend, PrivateTransferFunction)
       }
       ralloc_free(b.shader);
    }
+}
+
+TEST(GuardUniformBlend, G18GCompilesGuardedFragment)
+{
+   /* Verify G18G (emit_agx3d=true) runs agx_nir_guard_uniform_blend on
+    * fragment shaders during full compilation, introducing structured control
+    * flow around the private transfer-function arm. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "g18g uniform blend");
+   b.shader->info.internal = false;
+   b.fp_math_ctrl = nir_fp_exact;
+   nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *cond = nir_ine_imm(&b, u, 0);
+   nir_def *frag = nir_load_frag_coord(&b);
+   nir_def *rgb[3];
+   for (unsigned j = 0; j < 3; ++j) {
+      nir_def *x = nir_channel(&b, frag, j);
+      nir_def *log = nir_flog2(&b, x);
+      nir_def *y = nir_fexp2(&b, nir_fmul(&b, log, u));
+      rgb[j] = nir_bcsel(&b, cond, y, x);
+   }
+   make_store_global(&b, nir_vec3(&b, rgb[0], rgb[1], rgb[2]),
+                     nir_load_preamble(&b, 1, 64, .base = 4), 4);
+   agx_preprocess_nir_m5(b.shader);
+
+   struct agx_shader_key key = g18g_key();
+   key.no_preamble = true;
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   ASSERT_NE(part.binary, nullptr);
+   EXPECT_NE(nir_block_get_following_if(nir_start_block(b.impl)), nullptr);
+   free(part.binary);
+   ralloc_free(b.shader);
 }
 
 } // namespace
