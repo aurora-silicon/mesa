@@ -25053,6 +25053,10 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
            (nir->info.stage == MESA_SHADER_FRAGMENT ||
             nir->info.stage == MESA_SHADER_VERTEX))) {
          bool guarded_sel = false;
+         if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+             !key->dev.emit_agx3d && nir->info.stage == MESA_SHADER_COMPUTE &&
+             !nir->info.internal && !key->is_helper)
+            NIR_PASS(guarded_sel, nir, agx_nir_opt_guard_alu);
          NIR_PASS(guarded_sel, nir, agx_nir_opt_guard_selected_loads);
          if (guarded_sel) {
             NIR_PASS(_, nir, nir_opt_if_merge);
@@ -25079,6 +25083,21 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
          NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
+   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+       nir->info.stage == MESA_SHADER_FRAGMENT && !key->is_helper &&
+       !nir->info.internal) {
+      /* One rewrite per walk. Revisit nested selects exposed when
+       * moving the outer expression, with a fixed compilation budget.
+       */
+      for (unsigned i = 0; i < 4; i++) {
+         bool guarded = false;
+         NIR_PASS(guarded, nir, agx_nir_guard_uniform_blend);
+         if (!guarded)
+            break;
          nir_divergence_analysis(nir);
       }
    }
