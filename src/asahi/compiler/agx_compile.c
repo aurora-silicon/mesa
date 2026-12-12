@@ -21148,14 +21148,15 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
        * will run through the loop later, once we have the shader key, but if we
        * run now, that run will ideally be almost a no-op.
        */
-      /* Match agx_optimize_nir()'s AGX3B/AGX3C scope (excluding G18G) for
-       * branch preservation and conditional load sinking, while keeping
-       * OPT_FOLD_D3D on the existing native/M5 predicate. */
-      const bool preserve_agx3_branches = preserve_branches || m5;
+      /* Match agx_optimize_nir()'s AGX3B/AGX3C scope (including G18G) for
+       * branch preservation, conditional load sinking, and 64-iteration loop
+       * unrolling, while keeping OPT_FOLD_D3D on the existing native/M5
+       * predicate. */
+      const bool preserve_agx3_branches = preserve_branches || m5 || g18g;
       if (preserve_agx3_branches)
          NIR_PASS(_, nir, agx_nir_opt_sink_conditional_loads);
       agx_optimize_loop_nir(nir, g17p || native_fragment_depth,
-                            preserve_agx3_branches, g17p || m5);
+                            preserve_agx3_branches, g17p || m5 || g18g);
    } else {
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_undef);

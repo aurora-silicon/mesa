@@ -706,4 +706,120 @@ TEST(Agx3cBranchSink, SinkConditionalLoadsRefusesUnreachablePostIfUse)
    ralloc_free(b.shader);
 }
 
+TEST(Agx3cBranchSink, G18gPreprocessPreservesIfSinksLoadAndUnrolls64)
+{
+   /* Large expensive branch (> 24 ops + frsq) stays branched on G18G. */
+   nir_shader *large = build_frsq_branch_shader(26);
+   agx_preprocess_nir_g18g(large);
+   EXPECT_GE(count_ifs(large), 1u);
+   EXPECT_TRUE(has_op_inside_if(large, nir_op_frsq));
+
+   struct agx_shader_key key = agx3c_key(true);
+   key.dev.chip = AGX_CHIP_G18G;
+   struct agx_shader_part out = {};
+   ASSERT_TRUE(agx_compile_shader_nir(large, &key, &out));
+   EXPECT_GE(count_ifs(large), 1u);
+   EXPECT_TRUE(has_op_inside_if(large, nir_op_frsq));
+   free(out.binary);
+   ralloc_free(large);
+
+   /* Short arm (4 ops + frsq <= 24) still flattens cleanly on G18G. */
+   nir_shader *small = build_frsq_branch_shader(4);
+   agx_preprocess_nir_g18g(small);
+   EXPECT_EQ(count_ifs(small), 0u);
+   ralloc_free(small);
+
+   /* Particle collision shape sinks conditional velocity load into the if. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "g18g-particle-shape");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *pos_base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *vel_base = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *out_base = agx_test_load_preamble(&b, 1, 64, 8);
+   nir_def *r2 = agx_test_load_preamble(&b, 1, 32, 12);
+
+   nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 3));
+   nir_def *pos = make_load_global(&b, 2, 32, nir_iadd(&b, pos_base, off), 8,
+                                   (gl_access_qualifier)0);
+   nir_def *vel = make_load_global(&b, 2, 32, nir_iadd(&b, vel_base, off), 8,
+                                   (gl_access_qualifier)0);
+
+   nir_def *dx = nir_channel(&b, pos, 0);
+   nir_def *dy = nir_channel(&b, pos, 1);
+   nir_def *dist2 = nir_fadd(&b, nir_fmul(&b, dx, dx), nir_fmul(&b, dy, dy));
+   nir_def *sep = nir_fsub(&b, dist2, r2);
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+   nir_def *collide = nir_flt(&b, sep, zero);
+
+   nir_push_if(&b, collide);
+   nir_def *inv_len = nir_frsq(&b, dist2);
+   nir_def *nx = nir_fmul(&b, dx, inv_len);
+   nir_def *ny = nir_fmul(&b, dy, inv_len);
+   nir_def *dot_v = nir_fadd(&b, nir_fmul(&b, nir_channel(&b, vel, 0), nx),
+                             nir_fmul(&b, nir_channel(&b, vel, 1), ny));
+   nir_def *imp = nir_fmul(&b, dot_v, nir_imm_float(&b, -0.312f));
+   nir_def *fx = nir_fmul(&b, imp, nx);
+   nir_def *fy = nir_fmul(&b, imp, ny);
+   nir_pop_if(&b, NULL);
+
+   nir_def *out_x = nir_if_phi(&b, fx, zero);
+   nir_def *out_y = nir_if_phi(&b, fy, zero);
+   make_store_global(&b, nir_vec2(&b, out_x, out_y),
+                     nir_iadd(&b, out_base, off), 8);
+
+   agx_preprocess_nir_g18g(b.shader);
+
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_EQ(part.info.stats.spills, 0u);
+   EXPECT_GE(count_ifs(b.shader), 1u);
+   EXPECT_TRUE(has_op_inside_if(b.shader, nir_op_frsq));
+   EXPECT_EQ(count_load_agx_inside_if(b.shader), 1u);
+   free(part.binary);
+   ralloc_free(b.shader);
+
+   /* 48-iteration constant loop (> 32, <= 64) unrolls during G18G preprocess. */
+   nir_builder lb = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "g18g-unroll-48");
+   lb.shader->info.workgroup_size[0] = 32;
+   lb.shader->info.workgroup_size[1] = 1;
+   lb.shader->info.workgroup_size[2] = 1;
+   nir_def *ltid = nir_channel(&lb, nir_load_local_invocation_id(&lb), 0);
+   nir_def *lout = agx_test_load_preamble(&lb, 1, 64, 0);
+   nir_variable *acc_var =
+      nir_local_variable_create(lb.impl, glsl_uint_type(), "acc");
+   nir_variable *idx_var =
+      nir_local_variable_create(lb.impl, glsl_uint_type(), "i");
+   nir_store_var(&lb, acc_var, ltid, 0x1);
+   nir_store_var(&lb, idx_var, nir_imm_int(&lb, 0), 0x1);
+
+   nir_loop *lp = nir_push_loop(&lb);
+   nir_def *iv = nir_load_var(&lb, idx_var);
+   nir_push_if(&lb, nir_uge_imm(&lb, iv, 48));
+   nir_jump(&lb, nir_jump_break);
+   nir_pop_if(&lb, NULL);
+   nir_def *av = nir_load_var(&lb, acc_var);
+   nir_store_var(&lb, acc_var, nir_iadd(&lb, nir_imul_imm(&lb, av, 3), iv), 0x1);
+   nir_store_var(&lb, idx_var, nir_iadd_imm(&lb, iv, 1), 0x1);
+   nir_pop_loop(&lb, lp);
+
+   make_store_global(&lb, nir_load_var(&lb, acc_var),
+                     nir_iadd(&lb, lout, nir_u2u64(&lb, nir_ishl_imm(&lb, ltid, 2))),
+                     4);
+   agx_preprocess_nir_g18g(lb.shader);
+   bool has_loop = false;
+   nir_foreach_function_impl(impl, lb.shader) {
+      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_loop)
+            has_loop = true;
+      }
+   }
+   EXPECT_FALSE(has_loop);
+   ralloc_free(lb.shader);
+}
+
 } /* namespace */
