@@ -4088,7 +4088,8 @@ hk_compile_rt_kernel(
     * reports the maximum over its kernels. */
    const uint32_t stack_size = compiler.continuation ? compiler.cont_stack_size :
       hk_rt_pipeline_stack_size(
-         &compiler.sizes, create_info->maxPipelineRayRecursionDepth);
+         &compiler.sizes, create_info->maxPipelineRayRecursionDepth,
+         compiler.callable_dispatch);
    uint32_t stack_base = 0, total_scratch = 0;
    if (!hk_rt_total_scratch_size(b->shader->scratch_size, stack_size,
                                  compiler.continuation, &stack_base,

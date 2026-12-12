@@ -570,7 +570,8 @@ m5_fcmpsel_record_uses(const agx_context *ctx, const agx_instr *I,
                        struct hash_table_u64 *constants)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->key->dev.emit_agx3d || ctx->is_preamble ||
+       (ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE) ||
+       ctx->is_preamble ||
        I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4 || probe_uniform >= 512)
       return false;
 
@@ -628,7 +629,8 @@ m5_fcmpsel_apply_uniforms(const agx_context *ctx, agx_instr *I,
                           struct hash_table_u64 *constants)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->key->dev.emit_agx3d || ctx->is_preamble ||
+       (ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE) ||
+       ctx->is_preamble ||
        I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4)
       return false;
 
@@ -760,7 +762,7 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                           I->src[2].size, weight);
                continue;
             }
-            if (block_in_loop &&
+            if (block_in_loop && !ctx->key->dev.emit_agx3d &&
                 m5_fcmpsel_record_uses(ctx, I, is_immediate, values,
                                        probe_uniform, weight, memctx,
                                        constants))
@@ -806,7 +808,7 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                }
             }
             if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-                !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+                !ctx->is_preamble &&
                 I->op == AGX_OPCODE_ICMPSEL && I->nr_srcs == 4 &&
                 probe_uniform < 512) {
                unsigned avail = 0;
@@ -1008,7 +1010,7 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                   }
                }
             }
-            if (block_in_loop &&
+            if (block_in_loop && !ctx->key->dev.emit_agx3d &&
                 m5_fcmpsel_apply_uniforms(ctx, I, is_immediate, values,
                                           constants))
                continue;
@@ -1108,7 +1110,7 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
             }
          }
          if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-             !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+             !ctx->is_preamble &&
              I->op == AGX_OPCODE_ICMPSEL && I->nr_srcs == 4) {
             unsigned avail = 0;
             unsigned uniforms[4] = {0};
