@@ -96,10 +96,20 @@
 /* Gallium's Gen10 (G17G) buffer texture keeps its element count in the
  * descriptor's last word, which no Gen10 field occupies. */
 #define AGX_GEN10_BUFFER_TEXTURE_SIZE_OFFSET 28
+/* Honeykrisp's Gen10 image views keep their level-zero extent (width in the
+ * low half, height in the high half) in the same word; see
+ * agx_chip_texture_descriptor_spare_word(). */
+#define AGX_GEN10_IMAGE_EXTENT_OFFSET 28
 /* Gallium's Gen10 storage PBE keeps the image-atomic address word (the
  * G17P sideband, AGX_G17P_IMAGE_ATOMIC_SW_FROM_PBE) in its last eight bytes,
  * which no Gen10 field occupies. */
 #define AGX_GEN10_IMAGE_ATOMIC_SW_OFFSET 24
+/* The view's element count; the texel offset of the view's first element in
+ * its native texture and PBE, which only texture and PBE coordinates add; and
+ * the exact address of the view's first element, from which everything that
+ * addresses the view as memory (atomics, residency, RGB32 reads) counts the
+ * coordinate alone.
+ */
 #define AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET 72
 #define AGX_G17P_BUFFER_TEXTURE_SIZE_OFFSET 72
 #define AGX_G17P_BUFFER_TEXTURE_TAIL_OFFSET 76

@@ -1,6 +1,7 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  */
+#include "agx3_compute_program.h"
 #include "agx_builder.h"
 
 static bool
@@ -36,8 +37,7 @@ bool
 agx3_lower_cprog_inputs(agx_context *ctx)
 {
    if (!ctx->is_preamble || !ctx->out || ctx->agx3_cprog_inputs_lowered ||
-       (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
-        ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C))
+       !agx_isa_is_agx3(ctx->key->dev.encoding))
       return false;
 
    uint64_t reads[8] = {0}, writes[8] = {0};
@@ -190,6 +190,8 @@ cprog_other_storage(const agx_instr *I)
    case AGX_OPCODE_SCS_STORE_REGISTER_INDEXED_AGX3:
    case AGX_OPCODE_SCS_LOAD_REGISTER_BASE_AGX3:
    case AGX_OPCODE_SCS_STORE_REGISTER_BASE_AGX3:
+   case AGX_OPCODE_SCS_TOUCH_REGISTER_INDEXED_AGX3:
+   case AGX_OPCODE_SCS_TOUCH_REGISTER_BASE_AGX3:
    case AGX_OPCODE_INTERSECT_RAY_M5:
    case AGX_OPCODE_CONTINUE_RAY_M5:
       return true;
@@ -208,6 +210,9 @@ cprog_canonical_inputs(const struct agx_shader_info *info,
           canonical->count && canonical->count == info->agx3_preamble_inputs.count &&
           canonical->storage_bytes == info->agx3_preamble_inputs.storage_bytes;
 }
+
+static_assert(AGX3_CPROG_FS_STATIC_SPILL_MAX_B <= AGX3_G17P_MAX_SPILL_B,
+              "FS cprog static spill ceiling must fit G17P graphics scratch");
 
 static unsigned
 cprog_static_spill_limit(mesa_shader_stage stage)

@@ -6,6 +6,7 @@
 
 #include "util/compiler.h"
 #include "agx_compiler.h"
+#include "agx3_matrix_core.h"
 #include "agx_debug.h"
 #include "agx_opcodes.h"
 
@@ -86,7 +87,7 @@ is_stack_valid(agx_instr *I)
 }
 
 static bool
-agx_validate_sources(agx_instr *I)
+agx_validate_sources(agx_instr *I, enum agx_isa_encoding enc)
 {
    agx_foreach_src(I, s) {
       agx_index src = I->src[s];
@@ -96,7 +97,7 @@ agx_validate_sources(agx_instr *I)
          agx_validate_assert(!src.cache);
          agx_validate_assert(!src.discard);
 
-         bool ldst = agx_allows_16bit_immediate(I);
+         bool ldst = agx_allows_16bit_immediate(I, enc);
 
          /* Immediates are encoded as 8-bit (16-bit for memory load/store). For
           * integers, they extend to 16-bit. For floating point, they are 8-bit
@@ -110,16 +111,33 @@ agx_validate_sources(agx_instr *I)
           */
          bool texture_offset = I->op == AGX_OPCODE_TEXTURE_SAMPLE && s == 5 &&
                                I->offset && !I->shadow;
-         agx_validate_assert(src.size ==
-                             (texture_offset ? AGX_SIZE_32 : AGX_SIZE_16));
-         const unsigned immediate_bits = ldst ? 16 :
-            (texture_offset && I->dim == AGX_DIM_3D) ? 12 : 8;
-         agx_validate_assert(src.value < (1u << immediate_bits));
+         if (I->op == AGX_OPCODE_PHI && I->dest[0].memory) {
+            if (src.size == AGX_SIZE_16 && src.value <= UINT16_MAX) {
+               /* Standard 16-bit immediate (as allowed by
+                * agx_allows_16bit_immediate(), e.g. optimizer-folded
+                * #65535.abs) on any scalar phi width. */
+            } else {
+               agx_validate_assert(src.size == I->dest[0].size &&
+                                   src.size == AGX_SIZE_32);
+            }
+         } else {
+            agx_validate_assert(src.size ==
+                                (texture_offset ? AGX_SIZE_32 : AGX_SIZE_16));
+            const unsigned immediate_bits = ldst ? 16 :
+               (texture_offset && I->dim == AGX_DIM_3D) ? 12 : 8;
+            agx_validate_assert(src.value < (1u << immediate_bits));
+         }
       } else if (I->op == AGX_OPCODE_COLLECT && !agx_is_null(src)) {
          agx_validate_assert(src.size == I->src[0].size);
       } else if (I->op == AGX_OPCODE_PHI) {
          agx_validate_assert(src.size == I->dest[0].size);
          agx_validate_assert(!agx_is_null(src));
+      } else if ((I->op == AGX_OPCODE_FCMPSEL ||
+                  I->op == AGX_OPCODE_ICMPSEL) &&
+                 s >= 2 && I->nr_dests == 1) {
+         /* A selected register or uniform is a bit pattern of the
+          * destination's width: no encoding extends or narrows it. */
+         agx_validate_assert(src.size == I->dest[0].size);
       }
 
       agx_validate_assert(!src.memory || is_stack_valid(I));
@@ -171,7 +189,11 @@ agx_write_registers(const agx_context *ctx, const agx_instr *I, unsigned d)
    case AGX_OPCODE_MATMAD16_AGX3:
       return 16;
    case AGX_OPCODE_MATMAD8_AGX3:
-      return 4;
+      return (I->matrix_type & AGX3_MATRIX_ACCUM_F16) ? 2 : 4;
+   case AGX_OPCODE_SIMD_MATRIX_FMADD32:
+   case AGX_OPCODE_SIMD_MATRIX_FMADD16:
+      /* paired-register fragment (2 elements/lane) */
+      return agx_index_size_16(I->dest[d]);
    case AGX_OPCODE_MOV:
    case AGX_OPCODE_PHI:
       /* Tautological */
@@ -185,10 +207,21 @@ agx_write_registers(const agx_context *ctx, const agx_instr *I, unsigned d)
    case AGX_OPCODE_IMAGE_LOAD:
    case AGX_OPCODE_TEXTURE_LOAD:
    case AGX_OPCODE_TEXTURE_SAMPLE:
-      /* Even when masked out, these clobber 4 registers.
+      /* Even when masked out, these clobber 4 registers, except the compact
+       * AGX3B and non-G18G AGX3C forms that reserve exactly their masked
+       * 32-bit channels.
        *
        * TODO: Figure out the sparse interaction.
        */
+      if (ctx->key &&
+          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+            !agx_is_g18g(&ctx->key->dev))) &&
+          !I->sparse && !I->query_lod &&
+          I->gather == AGX_GATHER_NONE && I->dest[d].size == AGX_SIZE_32 &&
+          agx_channels(I->dest[d]) >= 1 && agx_channels(I->dest[d]) <= 3 &&
+          agx_channels(I->dest[d]) == util_bitcount(I->mask))
+         return agx_channels(I->dest[d]) * size;
       return (I->sparse ? 8 : 4) * size;
 
    case AGX_OPCODE_LOAD_CPROG_AGX3:
@@ -203,9 +236,17 @@ agx_write_registers(const agx_context *ctx, const agx_instr *I, unsigned d)
    case AGX_OPCODE_LOCAL_LOAD:
    case AGX_OPCODE_STACK_LOAD:
    case AGX_OPCODE_LD_TILE:
-      if (I->op == AGX_OPCODE_LOCAL_LOAD && I->memory_is_packed) {
+      /* Packed bytes: two 8-bit channels per 16-bit register. M5 (AGX3C)
+       * scratch uses the packed form for 8-bit vectors as well
+       * (agx_emit_load_scratch, subgroups.ballot_broadcast.*.i8vec3). */
+      if ((I->op == AGX_OPCODE_LOCAL_LOAD ||
+           I->op == AGX_OPCODE_STACK_LOAD) && I->memory_is_packed) {
          assert(agx_isa_is_agx3(ctx->key->dev.encoding));
-         assert(I->format == AGX_FORMAT_I8 && I->dest[d].size == AGX_SIZE_16);
+         const bool packed_local_word =
+            I->op == AGX_OPCODE_LOCAL_LOAD && I->dest[d].size == AGX_SIZE_32 &&
+            I->mask == 0xf;
+         assert(I->format == AGX_FORMAT_I8 &&
+                (I->dest[d].size == AGX_SIZE_16 || packed_local_word));
          return DIV_ROUND_UP(util_bitcount(I->mask), 2);
       }
       if (I->op == AGX_OPCODE_DEVICE_LOAD && I->memory_is_packed) {
@@ -310,7 +351,8 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
    }
 
    if (I->agx3_split_coords && (s == 0 || s == 6 || s == 7)) {
-      assert(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      assert((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+              ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
              I->nr_srcs == 8 &&
              ((I->op == AGX_OPCODE_TEXTURE_LOAD &&
                (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_MS ||
@@ -335,9 +377,19 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
       return 2 * size;
 
    case AGX_OPCODE_MATMAD16_AGX3:
-      return s == 2 ? 16 : 8;
+      if (s == 2 && (I->matrix_type & AGX3_MATRIX_ZERO_ACCUM))
+         return 0;
+      return s == 2 ? 16 : (agx3_matrix_input_is_int8(I->matrix_type & 15) ? 4 : 8);
    case AGX_OPCODE_MATMAD8_AGX3:
+      if (s == 2 && (I->matrix_type & AGX3_MATRIX_ZERO_ACCUM))
+         return 0;
+      if (I->matrix_type & AGX3_MATRIX_ACCUM_F16)
+         return 2;
       return s == 2 || (I->matrix_type & 15) == 2 ? 4 : 2;
+   case AGX_OPCODE_SIMD_MATRIX_FMADD32:
+   case AGX_OPCODE_SIMD_MATRIX_FMADD16:
+      /* paired-register fragment operands (2 elements/lane) */
+      return agx_index_size_16(I->src[s]);
    case AGX_OPCODE_MOV:
    case AGX_OPCODE_EXPORT:
       /* Tautological */
@@ -383,7 +435,8 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
       /* See agx_write_registers */
       if (s == 0) {
          if ((I->op == AGX_OPCODE_DEVICE_STORE ||
-              I->op == AGX_OPCODE_LOCAL_STORE) && I->memory_is_packed) {
+              I->op == AGX_OPCODE_LOCAL_STORE ||
+              I->op == AGX_OPCODE_STACK_STORE) && I->memory_is_packed) {
             assert(agx_isa_is_agx3(ctx->key->dev.encoding));
             assert(I->format == AGX_FORMAT_I8);
             return DIV_ROUND_UP(util_bitcount(I->mask), 2);
@@ -653,6 +706,27 @@ agx_validate_sr(const agx_instr *I)
    }
 }
 
+/* No AGX3 ballot compare takes a source modifier: agx3_emit_subgroup_ballot
+ * encodes plain operands only. */
+static bool
+agx_validate_agx3_ballot(const agx_context *ctx, const agx_instr *I)
+{
+   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding))
+      return true;
+
+   switch (I->op) {
+   case AGX_OPCODE_ICMP_BALLOT:
+   case AGX_OPCODE_FCMP_BALLOT:
+   case AGX_OPCODE_ICMP_QUAD_BALLOT:
+   case AGX_OPCODE_FCMP_QUAD_BALLOT:
+      agx_foreach_src(I, s)
+         agx_validate_assert(!I->src[s].abs && !I->src[s].neg);
+      return true;
+   default:
+      return true;
+   }
+}
+
 void
 agx_validate(agx_context *ctx, const char *after)
 {
@@ -715,8 +789,14 @@ agx_validate(agx_context *ctx, const char *after)
    }
 
    agx_foreach_instr_global(ctx, I) {
-      if (!agx_validate_sources(I)) {
+      if (!agx_validate_sources(I, ctx->key->dev.encoding)) {
          fprintf(stderr, "Invalid sources form after %s\n", after);
+         agx_print_instr(I, stderr);
+         fail = true;
+      }
+
+      if (!agx_validate_agx3_ballot(ctx, I)) {
+         fprintf(stderr, "Invalid AGX3 ballot source after %s\n", after);
          agx_print_instr(I, stderr);
          fail = true;
       }

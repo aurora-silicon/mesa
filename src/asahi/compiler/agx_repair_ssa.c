@@ -11,12 +11,94 @@
  * https://link.springer.com/content/pdf/10.1007/978-3-642-37051-9_6.pdf
  */
 
-#include "util/hash_table.h"
-#include "util/ralloc.h"
+#include <stdlib.h>
+#include <string.h>
 #include "util/u_dynarray.h"
 #include "agx_builder.h"
 #include "agx_compiler.h"
 #include "agx_opcodes.h"
+
+struct def_entry {
+   uint32_t key; /* UINT32_MAX for empty */
+   agx_index val;
+};
+
+struct def_map {
+   struct def_entry *entries;
+   uint32_t mask;
+   uint32_t count;
+};
+
+static inline uint32_t
+def_map_hash(uint32_t key)
+{
+   uint32_t h = key * 2654435761u;
+   return h ^ (h >> 16);
+}
+
+static inline agx_index *
+def_map_search(const struct def_map *map, uint32_t key)
+{
+   if (!map->entries)
+      return NULL;
+
+   uint32_t idx = def_map_hash(key) & map->mask;
+   for (;;) {
+      struct def_entry *e = &map->entries[idx];
+      if (e->key == key)
+         return &e->val;
+      if (e->key == UINT32_MAX)
+         return NULL;
+      idx = (idx + 1) & map->mask;
+   }
+}
+
+static void
+def_map_grow(struct def_map *map)
+{
+   uint32_t old_cap = map->entries ? map->mask + 1 : 0;
+   uint32_t new_cap = old_cap ? old_cap * 2 : 16;
+   uint32_t new_mask = new_cap - 1;
+   struct def_entry *new_entries = malloc(new_cap * sizeof(*new_entries));
+   memset(new_entries, 0xff, new_cap * sizeof(*new_entries));
+
+   for (uint32_t i = 0; i < old_cap; ++i) {
+      if (map->entries[i].key != UINT32_MAX) {
+         uint32_t idx = def_map_hash(map->entries[i].key) & new_mask;
+         while (new_entries[idx].key != UINT32_MAX)
+            idx = (idx + 1) & new_mask;
+         new_entries[idx] = map->entries[i];
+      }
+   }
+
+   free(map->entries);
+   map->entries = new_entries;
+   map->mask = new_mask;
+}
+
+static inline void
+def_map_insert(struct def_map *map, uint32_t key, agx_index val)
+{
+   assert(key != UINT32_MAX);
+   if (!map->entries || map->count + 1 > ((map->mask + 1) >> 2) * 3)
+      def_map_grow(map);
+
+   uint32_t idx = def_map_hash(key) & map->mask;
+   for (;;) {
+      struct def_entry *e = &map->entries[idx];
+      if (e->key == key) {
+         e->val = val;
+         return;
+      }
+      if (e->key == UINT32_MAX) {
+         e->key = key;
+         e->val = val;
+         map->count++;
+         return;
+      }
+      idx = (idx + 1) & map->mask;
+   }
+}
 
 struct repair_block {
    /* For a loop header, whether phis operands have been added */
@@ -26,7 +108,7 @@ struct repair_block {
     *
     * Definition of a variable at the end of the block.
     */
-   struct hash_table_u64 *defs;
+   struct def_map defs;
 };
 
 struct repair_ctx {
@@ -50,9 +132,7 @@ record_write(struct repair_ctx *ctx, agx_block *block, unsigned node,
              agx_index val)
 {
    assert(node < ctx->n);
-   struct hash_table_u64 *defs = repair_block(ctx, block)->defs;
-   _mesa_hash_table_u64_insert(defs, node,
-                               ralloc_memdup(defs, &val, sizeof(val)));
+   def_map_insert(&repair_block(ctx, block)->defs, node, val);
 }
 
 static void add_phi_operands(struct repair_ctx *ctx, agx_block *block,
@@ -72,7 +152,7 @@ resolve_read(struct repair_ctx *ctx, agx_block *block, agx_index node)
 
    /* Local value numbering */
    assert(node.type == AGX_INDEX_NORMAL);
-   agx_index *local = _mesa_hash_table_u64_search(rb->defs, node.value);
+   agx_index *local = def_map_search(&rb->defs, node.value);
 
    if (local) {
       assert(!agx_is_null(*local));
@@ -169,21 +249,28 @@ seal_loop_headers(struct repair_ctx *ctx, struct agx_block *exit)
    }
 }
 
+/* What a value stands for once the trivial phis removed so far are gone. */
+static agx_index
+resolve_trivial_phis(const agx_index *remap, agx_index x)
+{
+   while (!agx_is_null(remap[x.value]))
+      x = remap[x.value];
+   return x;
+}
+
 static void
 agx_opt_trivial_phi(agx_context *ctx)
 {
-   /* On G17P and M5, a phi whose source was itself remapped in this round
-    * is skipped (the cycle case below). Other chips still skip every phi
-    * whose source was not remapped, which removes nothing, so their output
-    * stays unchanged.
-    */
-   const bool skip_remapped =
-      ctx->key && (ctx->key->dev.chip == AGX_CHIP_G17P ||
-                   agx_chip_g17_m5(ctx->key->dev.chip));
    agx_index *remap = calloc(ctx->alloc, sizeof(*remap));
+   bool removed = false;
+
+   /* Removing a trivial phi never makes another phi non-trivial, so resolve
+    * the removed ones as they go and sweep the phis until none is removed,
+    * then rewrite the program's sources once. Rewriting them after every
+    * sweep made a chain of trivial phis cost a pass over the whole program
+    * per phi in it. */
    for (;;) {
       bool progress = false;
-      memset(remap, 0, ctx->alloc * sizeof(*remap));
 
       agx_foreach_block(ctx, block) {
          agx_foreach_phi_in_block_safe(block, phi) {
@@ -208,14 +295,15 @@ agx_opt_trivial_phi(agx_context *ctx)
                 * TODO: Handle cycles faster.
                 */
                if (phi->src[s].type != AGX_INDEX_NORMAL ||
-                   agx_is_null(remap[phi->src[s].value]) != skip_remapped) {
+                   phi->src[s].memory != phi->dest[0].memory) {
                   all_same = false;
                   break;
                }
 
+               agx_index src = resolve_trivial_phis(remap, phi->src[s]);
+
                /* Same value or self-reference */
-               if (agx_is_equiv(phi->src[s], same) ||
-                   agx_is_equiv(phi->src[s], phi->dest[0]))
+               if (agx_is_equiv(src, same) || agx_is_equiv(src, phi->dest[0]))
                   continue;
 
                if (!agx_is_null(same)) {
@@ -223,24 +311,28 @@ agx_opt_trivial_phi(agx_context *ctx)
                   break;
                }
 
-               same = phi->src[s];
+               same = src;
             }
 
             if (all_same) {
                remap[phi->dest[0].value] = same;
                agx_remove_instruction(phi);
                progress = true;
+               removed = true;
             }
          }
       }
 
       if (!progress)
          break;
+   }
 
+   if (removed) {
       agx_foreach_instr_global(ctx, I) {
          agx_foreach_ssa_src(I, s) {
             if (!agx_is_null(remap[I->src[s].value])) {
-               agx_replace_src(I, s, remap[I->src[s].value]);
+               agx_replace_src(I, s,
+                               resolve_trivial_phis(remap, I->src[s]));
             }
          }
       }
@@ -252,13 +344,7 @@ agx_opt_trivial_phi(agx_context *ctx)
 void
 agx_repair_ssa(agx_context *ctx)
 {
-   struct repair_block *blocks =
-      rzalloc_array(NULL, struct repair_block, ctx->num_blocks);
-
-   agx_foreach_block(ctx, block) {
-      struct repair_block *rb = &blocks[block->index];
-      rb->defs = _mesa_hash_table_u64_create(blocks);
-   }
+   struct repair_block *blocks = calloc(ctx->num_blocks, sizeof(*blocks));
 
    unsigned n = ctx->alloc;
 
@@ -339,7 +425,9 @@ agx_repair_ssa(agx_context *ctx)
       }
    }
 
-   ralloc_free(blocks);
+   for (unsigned i = 0; i < ctx->num_blocks; ++i)
+      free(blocks[i].defs.entries);
+   free(blocks);
 
    agx_opt_trivial_phi(ctx);
    agx_reindex_ssa(ctx);

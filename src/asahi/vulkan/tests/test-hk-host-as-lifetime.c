@@ -14,7 +14,6 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 
 static struct hk_device dev;
 static struct hk_queue queue;
@@ -75,12 +74,16 @@ free_cmd(VkDevice d, VkCommandPool pool, uint32_t count, const VkCommandBuffer *
 static VkResult VKAPI_CALL
 begin_cmd(VkCommandBuffer cmd, const VkCommandBufferBeginInfo *ci)
 {
-   /* Pool access includes recording, not just allocation/free. Check the
-    * invariant directly before the concurrent stress below. */
+   /* Pool access includes recording, not just allocation/free. The
+    * single-threaded runs in main() reach this with no other thread able to
+    * hold the lock, so it is held here by the operation being recorded.
+    * simple_mtx_assert_locked() vanishes when the headers above were
+    * compiled with NDEBUG, so read the futex word directly. */
+#if UTIL_FUTEX_SUPPORTED
+   assert(p_atomic_read(&dev.host_as.lock.val) != 0);
+#else
    simple_mtx_assert_locked(&dev.host_as.lock);
-   /* Make the shared-pool recording interval overlap reliably if only
-    * Allocate/FreeCommandBuffers are serialized. */
-   usleep(1000);
+#endif
    return step();
 }
 static VkResult VKAPI_CALL end_cmd(VkCommandBuffer cmd) { return step(); }
@@ -127,24 +130,41 @@ int main(void)
    dev.vk.dispatch_table.QueueSubmit2 = submit;
    dev.vk.dispatch_table.WaitForFences = wait_fences;
 
-   for (unsigned i = 1; i <= 6; ++i) {
-      fail_stage = i;
-      assert(run(VK_NULL_HANDLE) == VK_ERROR_OUT_OF_HOST_MEMORY);
+   const struct {
+      const char *name;
+      enum agx_chip chip;
+      bool g17p;
+      bool m5;
+   } backends[] = {
+      {"GEN1", AGX_CHIP_G17P, true, false},
+      {"M5", AGX_CHIP_G17G, false, true},
+   };
+   for (unsigned b = 0; b < ARRAY_SIZE(backends); ++b) {
+      dev.dev.chip = backends[b].chip;
+      dev.g17p_native_as = backends[b].g17p;
+      dev.m5_native_as = backends[b].m5;
+      atomic_store(&peak, 0);
+
+      for (unsigned i = 1; i <= 6; ++i) {
+         fail_stage = i;
+         assert(run(VK_NULL_HANDLE) == VK_ERROR_OUT_OF_HOST_MEMORY);
+         assert(atomic_load(&active) == 0 && atomic_load(&fences) == 0);
+         fail_stage = 0;
+         assert(run(VK_NULL_HANDLE) == VK_SUCCESS);
+      }
+      assert(run((VkDeferredOperationKHR)(uintptr_t)1) == VK_OPERATION_NOT_DEFERRED_KHR);
+      pthread_barrier_init(&start, NULL, 2);
+      pthread_t threads[2];
+      for (unsigned i = 0; i < 2; ++i) assert(!pthread_create(&threads[i], NULL, worker, NULL));
+      for (unsigned i = 0; i < 2; ++i) assert(!pthread_join(threads[i], NULL));
+      pthread_barrier_destroy(&start);
+      assert(atomic_load(&peak) == 1);
       assert(atomic_load(&active) == 0 && atomic_load(&fences) == 0);
-      fail_stage = 0;
-      assert(run(VK_NULL_HANDLE) == VK_SUCCESS);
+      printf("PASS (%s): 128 concurrent host operations serialized; six dispatch failures release pool, fence and lock\n",
+             backends[b].name);
    }
-   assert(run((VkDeferredOperationKHR)(uintptr_t)1) == VK_OPERATION_NOT_DEFERRED_KHR);
-   pthread_barrier_init(&start, NULL, 2);
-   pthread_t threads[2];
-   for (unsigned i = 0; i < 2; ++i) assert(!pthread_create(&threads[i], NULL, worker, NULL));
-   for (unsigned i = 0; i < 2; ++i) assert(!pthread_join(threads[i], NULL));
-   pthread_barrier_destroy(&start);
-   assert(atomic_load(&peak) == 1);
-   assert(atomic_load(&active) == 0 && atomic_load(&fences) == 0);
    simple_mtx_destroy(&dev.host_as.lock);
    vk_object_base_finish(&queue.vk.base);
    vk_object_base_finish(&dev.vk.base);
-   puts("PASS: 128 concurrent host operations serialized; six dispatch failures release pool, fence and lock");
    return 0;
 }

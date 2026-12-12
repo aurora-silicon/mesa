@@ -8,9 +8,9 @@
 #include "util/simple_mtx.h"
 #include "util/u_debug.h"
 #include "agx_compile.h"
-#include "agx_debug.h"
 #include "agx3_code_container_core.h"
 #include "agx3_tile_core.h"
+#include "agx3_transcode.h"
 #include "agx_device.h"
 #include "agx_linker.h"
 #include "agx_nir.h"
@@ -25,7 +25,7 @@
 #include <inttypes.h>
 #include <stdlib.h>
 
-/* msaa163 (AGX_G18_MSAA4, default off): a G18G four-sample tile. Its
+/* msaa163: a G18G two- or four-sample tile. Its
  * background stores through the SR39 register mask and its end-of-tile program
  * resolves through the ordinary 2D store (MSAA notes P4/P5). */
 static bool
@@ -33,8 +33,7 @@ agx_g18_msaa4_tib(const struct agx_device *dev,
                   const struct agx_tilebuffer_layout *tib)
 {
    return dev->chip == AGX_CHIP_G18G &&
-          (tib->nr_samples == 2 || tib->nr_samples == 4) &&
-          agx_g18_msaa4_enabled();
+          (tib->nr_samples == 2 || tib->nr_samples == 4);
 }
 
 static bool
@@ -90,7 +89,8 @@ agx_g17p_rt0_eot_text_supported(const struct agx_shader_part *bin)
 static bool
 agx_g17p_upload_bg_eot(struct agx_bg_eot_cache *cache,
                        const struct agx_shader_part *bin,
-                       struct agx_bg_eot_shader *res)
+                       struct agx_bg_eot_shader *res,
+                       enum agx_bg_eot_error *error)
 {
    /* Match the standalone allocation lead already used for G17P main
     * shaders. Native packed CODE blocks do not each own such a lead. */
@@ -112,7 +112,7 @@ agx_g17p_upload_bg_eot(struct agx_bg_eot_cache *cache,
         main_offset != AGX3_CONTAINER_CONSTANT_PROGRAM_SIZE) ||
        main_offset > bin->info.binary_size ||
        bin->info.main_size > bin->info.binary_size - main_offset) {
-      mesa_loge("asahi: G17P %s program geometry is unproven: binary=%u "
+      mesa_loge("aurora: G17P %s program geometry is unproven: binary=%u "
                 "main=%u@%u preamble=%u rodata=%u",
                 bin->info.stage == MESA_SHADER_COMPUTE ? "end-of-tile"
                                                        : "background",
@@ -123,8 +123,10 @@ agx_g17p_upload_bg_eot(struct agx_bg_eot_cache *cache,
 
    const size_t size = lead_size + block_size;
    uint8_t *image = malloc(size);
-   if (!image)
+   if (!image) {
+      *error = AGX_BG_EOT_HOST_OOM;
       return false;
+   }
 
    if (cache->dev->chip == AGX_CHIP_G18G) {
       if (!agx3_build_g18g_container_lead(image, lead_size)) {
@@ -154,6 +156,8 @@ agx_g17p_upload_bg_eot(struct agx_bg_eot_cache *cache,
                                          &res->bo)
       : 0;
    if (!allocation) {
+      if (built)
+         *error = AGX_BG_EOT_DEVICE_OOM;
       free(image);
       return false;
    }
@@ -207,38 +211,38 @@ agx_bg_eot_texture_descriptor_size(const struct agx_device *dev)
    }
 }
 
-static struct agx_bg_eot_shader *
-agx_compile_bg_eot_shader(struct agx_bg_eot_cache *cache, nir_shader *shader,
-                          struct agx_shader_key *key,
-                          struct agx_tilebuffer_layout *tib)
+static bool
+agx_compile_bg_eot_nir(const struct agx_device *dev, nir_shader *shader,
+                       struct agx_shader_key *key,
+                       struct agx_tilebuffer_layout *tib,
+                       struct agx_shader_part *bin)
 {
    agx_nir_lower_texture(shader);
    agx_preprocess_nir(shader);
    if (tib) {
-      unsigned descriptor_size =
-         agx_bg_eot_texture_descriptor_size(cache->dev);
+      unsigned descriptor_size = agx_bg_eot_texture_descriptor_size(dev);
 
       if (!descriptor_size) {
-         mesa_loge("asahi: background shader has no proven native descriptor geometry");
+         mesa_loge("aurora: background shader has no proven native descriptor geometry");
          ralloc_free(shader);
-         return NULL;
+         return false;
       }
 
       unsigned bindless_base = 0;
       NIR_PASS(_, shader, agx_nir_lower_tilebuffer_with_conversions, tib, NULL,
                &bindless_base, NULL, NULL, false,
-               cache->dev->chip == AGX_CHIP_G18G,
-               cache->dev->chip == AGX_CHIP_G18G,
-               agx_chip_native_agx3(cache->dev->chip) ||
-                  agx_chip_g17_m5(cache->dev->chip),
-               cache->dev->chip == AGX_CHIP_G18G);
+               dev->chip == AGX_CHIP_G18G,
+               dev->chip == AGX_CHIP_G18G,
+               dev->chip == AGX_CHIP_G18G,
+               agx_chip_native_or_m5(dev->chip),
+               dev->chip == AGX_CHIP_G18G);
       NIR_PASS(_, shader, agx_nir_lower_monolithic_msaa, tib->nr_samples);
       NIR_PASS(_, shader, agx_nir_lower_multisampled_image_store);
       NIR_PASS(_, shader, agx_nir_lower_texture);
       NIR_PASS(_, shader, nir_shader_intrinsics_pass, lower_tex_handle_to_u0,
                nir_metadata_control_flow, &descriptor_size);
-      if (agx_chip_native_agx3(cache->dev->chip) ||
-          (agx_chip_g17_m5(cache->dev->chip) && tib->nr_samples > 1)) {
+      if (agx_chip_native_agx3(dev->chip) ||
+          (agx_chip_g17_m5(dev->chip) && tib->nr_samples > 1)) {
          /* Monolithic MSAA introduces a small sample loop after the common
           * preprocessing pass has already run. Fold that loop here so each
           * local-pixel access has the static one-hot sample mask required by
@@ -256,7 +260,7 @@ agx_compile_bg_eot_shader(struct agx_bg_eot_cache *cache, nir_shader *shader,
 
          NIR_PASS(_, shader, agx_nir_lower_g17p_tile_samples,
                   tib->nr_samples);
-      } else if (agx_g18_msaa4_tib(cache->dev, tib)) {
+      } else if (agx_g18_msaa4_tib(dev, tib)) {
          /* msaa163: the same fold, then G18's four-sample form. Apple's G18
           * 4x background stores its clear through rld SR39 into the lstcol
           * register form (f51=2, f55=1), exactly what this produces; the
@@ -277,48 +281,84 @@ agx_compile_bg_eot_shader(struct agx_bg_eot_cache *cache, nir_shader *shader,
       }
    }
 
-   struct agx_bg_eot_shader *res = rzalloc(cache->ht, struct agx_bg_eot_shader);
-   struct agx_shader_part bin;
-   if (!agx_compile_shader_nir(shader, key, &bin)) {
-      mesa_loge("asahi: the %s shader did not compile for this chip",
+   if (!agx_compile_shader_nir(shader, key, bin)) {
+      mesa_loge("aurora: the %s shader did not compile for this chip",
                 shader->info.stage == MESA_SHADER_COMPUTE ? "end-of-tile"
                                                           : "background");
       ralloc_free(shader);
-      ralloc_free(res);
+      return false;
+   }
+
+   ralloc_free(shader);
+   return true;
+}
+
+static struct agx_bg_eot_shader *
+agx_alloc_bg_eot_shader(struct agx_bg_eot_cache *cache,
+                        enum agx_bg_eot_error *error)
+{
+   struct agx_bg_eot_shader *res = rzalloc(cache->ht, struct agx_bg_eot_shader);
+   if (!res)
+      *error = AGX_BG_EOT_HOST_OOM;
+   return res;
+}
+
+static struct agx_bg_eot_shader *
+agx_upload_bg_eot_part(struct agx_bg_eot_cache *cache,
+                       struct agx_shader_part *bin, bool check_rt0_eot,
+                       enum agx_bg_eot_error *error)
+{
+   if (check_rt0_eot && agx_chip_native_agx3(cache->dev->chip) &&
+       !agx_g17p_rt0_eot_text_supported(bin)) {
+      free(bin->binary);
       return NULL;
    }
 
-   if (agx_chip_native_agx3(cache->dev->chip) && tib == NULL &&
-       !agx_g17p_rt0_eot_text_supported(&bin)) {
-      free(bin.binary);
-      ralloc_free(shader);
-      ralloc_free(res);
+   struct agx_bg_eot_shader *res = agx_alloc_bg_eot_shader(cache, error);
+   if (!res) {
+      free(bin->binary);
       return NULL;
    }
-
-   res->info = bin.info;
-   if (agx_chip_native_agx3(cache->dev->chip) || agx_chip_g17_m5(cache->dev->chip) ||
-       cache->dev->chip == AGX_CHIP_G18G) {
-      if (!agx_g17p_upload_bg_eot(cache, &bin, res)) {
-         free(bin.binary);
-         ralloc_free(shader);
+   res->info = bin->info;
+   if (agx_chip_agx3_path(cache->dev->chip)) {
+      if (!agx_g17p_upload_bg_eot(cache, bin, res, error)) {
+         free(bin->binary);
          ralloc_free(res);
          return NULL;
       }
    } else {
       res->ptr = agx_pool_upload_aligned_with_bo(
-         &cache->pool, bin.binary, bin.info.binary_size, 128, &res->bo);
+         &cache->pool, bin->binary, bin->info.binary_size, 128, &res->bo);
    }
-   free(bin.binary);
-   ralloc_free(shader);
+   free(bin->binary);
+
+   /* Do not cache a failed upload. */
+   if (!res->ptr) {
+      *error = AGX_BG_EOT_DEVICE_OOM;
+      ralloc_free(res);
+      return NULL;
+   }
 
    return res;
+}
+
+static struct agx_bg_eot_shader *
+agx_compile_bg_eot_shader(struct agx_bg_eot_cache *cache, nir_shader *shader,
+                          struct agx_shader_key *key,
+                          struct agx_tilebuffer_layout *tib,
+                          enum agx_bg_eot_error *error)
+{
+   struct agx_shader_part bin = {0};
+   if (!agx_compile_bg_eot_nir(cache->dev, shader, key, tib, &bin))
+      return NULL;
+   return agx_upload_bg_eot_part(cache, &bin, tib == NULL, error);
 }
 
 static nir_def *
 build_background_op(nir_builder *b, enum agx_bg_eot_op op, unsigned rt,
                     unsigned nr, bool source_msaa, bool layered,
-                    bool wide_coords, unsigned clear_base)
+                    bool wide_coords, unsigned clear_base,
+                    nir_alu_type dest_type)
 {
    if (op == AGX_BG_LOAD) {
       nir_def *coord = nir_load_pixel_coord(b);
@@ -343,7 +383,7 @@ build_background_op(nir_builder *b, enum agx_bg_eot_op op, unsigned rt,
          .is_array = layered,
 
          /* The type doesn't matter as long as it matches the store */
-         .dest_type = nir_type_uint32,
+         .dest_type = dest_type,
 
          /* Layer is necessarily already in-bounds so we do not want the
           * compiler to clamp it, which would require reading the descriptor
@@ -358,50 +398,18 @@ build_background_op(nir_builder *b, enum agx_bg_eot_op op, unsigned rt,
    }
 }
 
-static struct agx_bg_eot_shader *
-agx_build_background_shader(struct agx_bg_eot_cache *cache,
-                            struct agx_bg_eot_key *key)
+bool
+agx_compile_background_shader(const struct agx_device *dev,
+                              struct agx_bg_eot_key *key,
+                              struct agx_shader_part *out)
 {
-   if (agx_chip_g17_m5(cache->dev->chip) && !key->tib.sample_size_B &&
-       key->tib.nr_samples <= 1 && !key->tib.layered &&
-       !key->reserved_preamble && !agx_tilebuffer_spills(&key->tib)) {
-      bool empty = true;
-      for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt)
-         empty &= key->op[rt] == AGX_BG_EOT_NONE;
-      if (empty) {
-         /* Fresh G17G's no-op compute object is exactly END, with common
-          * field0=1 GPR dword and absent field38/42 (zero staging bytes).
-          * BG and EOT loaders use the same empty executable; their release
-          * policy remains in the native stage-specific Ioto program. */
-         uint8_t text[] = {0x0e, 0, 0, 0};
-         const struct agx_shader_part bin = {
-            .binary = text,
-            .info = {
-               .stage = MESA_SHADER_COMPUTE,
-               .binary_size = sizeof(text),
-               .main_size = sizeof(text),
-               .nr_gprs = 2,
-               .agx3_staging_known = true,
-               .agx3_staging_halfs = 0,
-            },
-         };
-         struct agx_bg_eot_shader *res =
-            rzalloc(cache->ht, struct agx_bg_eot_shader);
-         if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res)) {
-            ralloc_free(res);
-            return NULL;
-         }
-         res->info = bin.info;
-         return res;
-      }
-   }
-
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "agx_background");
+   b.shader->info.internal = true;
    b.shader->info.fs.untyped_color_outputs = true;
 
    struct agx_shader_key compiler_key = {
-      .dev = agx_gather_device_key(cache->dev),
+      .dev = agx_gather_device_key(dev),
       /* M5 multisample backgrounds retain the colour tile transaction.
        *
        * A background owns its pixels first, so it normally skips the pixel
@@ -410,20 +418,17 @@ agx_build_background_shader(struct agx_bg_eot_cache *cache,
        * pixwait/pixrel pair stalled the 3D stage (run166c: the same 4x render
        * with an empty background retires). */
       .fs.ignore_tib_dependencies =
-         (!agx_chip_g17_m5(cache->dev->chip) || key->tib.nr_samples == 1) &&
-         !agx_g18_msaa4_tib(cache->dev, &key->tib),
+         (!agx_chip_g17_m5(dev->chip) || key->tib.nr_samples == 1) &&
+         !agx_g18_msaa4_tib(dev, &key->tib),
       .fs.background = true,
       /* Native multisample backgrounds store through the coverage register,
-       * and so do G18G four-sample ones under AGX_G18_MSAA4 (msaa163). */
+       * and so do G18G four-sample ones (msaa163). */
       .fs.nr_samples =
-         agx_chip_native_agx3(cache->dev->chip) ||
-               agx_chip_g17_m5(cache->dev->chip) ||
-               agx_g18_msaa4_tib(cache->dev, &key->tib)
+         agx_chip_native_or_m5(dev->chip) ||
+               agx_g18_msaa4_tib(dev, &key->tib)
             ? key->tib.nr_samples : 0,
       .reserved_preamble = key->reserved_preamble,
-      .no_preamble = agx_chip_native_agx3(cache->dev->chip) ||
-                     agx_chip_g17_m5(cache->dev->chip) ||
-                     cache->dev->chip == AGX_CHIP_G18G,
+      .no_preamble = agx_chip_agx3_path(dev->chip),
    };
 
    /* The multi-target background protocol is keyed, not inferred: without
@@ -441,20 +446,28 @@ agx_build_background_shader(struct agx_bg_eot_cache *cache,
    /* Run 1139: a G18 single-sample mixed-format tile's background stores each
     * attachment once with its lane form (agx3_g17p_multi_background_protocol). */
    compiler_key.g18_native_mixed =
-      cache->dev->chip == AGX_CHIP_G18G &&
-      agx_g18g_native_mixed_mask(&key->tib) != 0;
-   /* Native464's resident three-target MS background owns a combined
+      dev->chip == AGX_CHIP_G18G &&
+      (key->mixed_mrt ? agx_g18g_native_mixed_layered_mask(&key->tib) != 0
+                      : agx_g18g_native_mixed_mask(&key->tib) != 0);
+   /* Native464's resident multi-target MS background owns a combined
     * class252 transaction. The packer validates every sample/partition and
     * emits its single acquire, without generic per-store class12 releases.
-    * Preserve the established single-target MS dependency path above. */
-   if (cache->dev->chip == AGX_CHIP_G18G && background_targets == 3 &&
-       util_bitcount(agx_g18g_ms_mrt_mask(&key->tib)) == 3)
+    * Borealis (key->mixed_mrt) uses the same resident background protocol
+    * for layered 2x/4x MSAA passes within the 48-byte / 96 KiB MSAA tile
+    * budget; Gallium (mixed_mrt=false) stays on the existing non-layered MS
+    * MRT mask. Preserve the established single-target MS dependency path above. */
+   if (dev->chip == AGX_CHIP_G18G && background_targets >= 2 &&
+       ((background_targets <= 3 &&
+         util_bitcount(agx_g18g_ms_mrt_mask(&key->tib)) == background_targets) ||
+        (key->mixed_mrt &&
+         (key->tib.nr_samples == 2 || key->tib.nr_samples == 4) &&
+         !agx_tilebuffer_spills(&key->tib))))
       compiler_key.fs.ignore_tib_dependencies = true;
    /* A reload binds texture/sampler pointers in u0..7. A mixed G18
     * background must place clear values after both pointers. */
    unsigned clear_base =
-      cache->dev->chip == AGX_CHIP_G18G && has_load ? 8 : 4;
-   if (agx_chip_g17_m5(cache->dev->chip) &&
+      dev->chip == AGX_CHIP_G18G && has_load ? 8 : 4;
+   if (agx_chip_g17_m5(dev->chip) &&
        (key->mixed_mrt || background_targets > 1)) {
       for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt) {
          if (key->op[rt] == AGX_BG_LOAD)
@@ -472,8 +485,8 @@ agx_build_background_shader(struct agx_bg_eot_cache *cache,
       bool layered = key->tib.layered;
       assert(nr > 0);
 
-      if (key->g17p_packed_clear && key->op[rt] == AGX_BG_CLEAR &&
-          agx_chip_native_agx3(cache->dev->chip) && rt == 0 &&
+      if (key->packed_clear && key->op[rt] == AGX_BG_CLEAR &&
+          agx_chip_native_or_m5(dev->chip) && rt == 0 &&
           agx_g17p_packed_clear_ok(&key->tib)) {
          /* One raw tile word: the driver packed the clear colour exactly as
           * the R8G8B8A8_UNORM FLTNORM pair would, so store its 32 bits. */
@@ -487,11 +500,78 @@ agx_build_background_shader(struct agx_bg_eot_cache *cache,
          continue;
       }
 
+      if (agx_chip_agx3_path(dev->chip) && key->op[rt] == AGX_BG_CLEAR &&
+          (key->packed_clear_mask & BITFIELD_BIT(rt)) &&
+          agx_m5_packed_clear_rt_ok(&key->tib, rt)) {
+         enum pipe_format fmt = key->tib.logical_format[rt];
+         unsigned comps = 1;
+         unsigned bit_size = 32;
+         enum pipe_format store_fmt = PIPE_FORMAT_R32_UINT;
+         if (fmt == PIPE_FORMAT_R16G16B16A16_FLOAT) {
+            comps = 2;
+         } else if (fmt == PIPE_FORMAT_R16_FLOAT) {
+            bit_size = 16;
+            store_fmt = PIPE_FORMAT_R16_FLOAT;
+         }
+         nir_def *packed =
+            nir_load_preamble(&b, comps, bit_size, clear_base + (rt * 8));
+         nir_store_local_pixel_agx(&b, packed,
+                                   nir_imm_intN_t(&b, 0xFF, 16),
+                                   nir_undef(&b, 2, 16),
+                                   .base = agx_tilebuffer_offset_B(&key->tib, rt),
+                                   .write_mask = BITFIELD_MASK(comps),
+                                   .format = store_fmt, .target = rt);
+         continue;
+      }
+
+      if (agx_chip_agx3_path(dev->chip) && key->op[rt] == AGX_BG_LOAD &&
+          (key->raw32_load_mask & BITFIELD_BIT(rt)) && !msaa &&
+          !key->tib.spilled[rt] && !key->preserve_resolve_outside &&
+          (agx_tilebuffer_offset_B(&key->tib, rt) & 3) == 0) {
+         nir_def *raw = build_background_op(
+            &b, AGX_BG_LOAD, rt, 1, false, layered, true, clear_base,
+            nir_type_uint32);
+         nir_store_local_pixel_agx(&b, raw,
+                                   nir_imm_intN_t(&b, 0xFF, 16),
+                                   nir_undef(&b, 2, 16),
+                                   .base = agx_tilebuffer_offset_B(&key->tib, rt),
+                                   .write_mask = 0x1,
+                                   .format = PIPE_FORMAT_R32_UINT, .target = rt);
+         continue;
+      }
+
+      enum pipe_format phys = agx_tilebuffer_physical_format(&key->tib, rt);
+      /* Bit-exact raw reload of uncompressed F16 targets: fetch through a
+       * matching R16*_UINT texture descriptor into 32-bit integer registers and
+       * extract the low 16 bits via u2u16 so neither the texture unit nor the
+       * tile store performs F16<->F32 conversion or NaN canonicalization. */
+      const bool raw16_load =
+         key->op[rt] == AGX_BG_LOAD &&
+         (key->raw16_load_mask & BITFIELD_BIT(rt)) &&
+         (!agx_chip_g17_m5(dev->chip) || !msaa) &&
+         !key->tib.spilled[rt] && !key->preserve_resolve_outside &&
+         phys == PIPE_FORMAT_R16_FLOAT &&
+         agx_raw_f16_uint_format(key->tib.logical_format[rt]) != PIPE_FORMAT_NONE;
+      /* Keep multisample reloads on W32: W16 on 8x MSAA MRT reloads can
+       * overflow the AGX3c tile-store payload bank. On native AGX3 (AGX3b),
+       * fltnorm has no f16 register source operand, so restrict W16 reloads to
+       * F16 tile formats (which store directly without fltnorm) and keep 8-bit
+       * normalized W16 reloads M5 (AGX3c)-only. */
+      const bool load_f16 =
+         !raw16_load && agx_chip_native_or_m5(dev->chip) &&
+         key->op[rt] == AGX_BG_LOAD &&
+         !msaa && !key->tib.spilled[rt] && !key->preserve_resolve_outside &&
+         (phys == PIPE_FORMAT_R16_FLOAT ||
+          (agx_chip_g17_m5(dev->chip) &&
+           (phys == (enum pipe_format)AIL_ISA_FORMAT_U8NORM ||
+            phys == (enum pipe_format)AIL_ISA_FORMAT_S8NORM ||
+            phys == (enum pipe_format)AIL_ISA_FORMAT_SRGBA8)));
+      const nir_alu_type op_type =
+         load_f16 ? nir_type_float16 : nir_type_uint32;
+
       nir_def *color = build_background_op(
          &b, key->op[rt], rt, nr, source_msaa, layered,
-         agx_chip_native_agx3(cache->dev->chip) ||
-            agx_chip_g17_m5(cache->dev->chip) ||
-            cache->dev->chip == AGX_CHIP_G18G, clear_base);
+         agx_chip_agx3_path(dev->chip), clear_base, op_type);
       if (key->preserve_resolve_outside) {
          assert(rt == 0 && key->op[rt] == AGX_BG_LOAD);
          nir_def *xy = nir_u2u32(&b, nir_load_pixel_coord(&b));
@@ -500,49 +580,99 @@ agx_build_background_shader(struct agx_bg_eot_cache *cache,
             nir_ball(&b, nir_uge(&b, xy, nir_channels(&b, rect, 0x3))),
             nir_ball(&b, nir_ult(&b, xy, nir_channels(&b, rect, 0xc))));
          nir_def *saved = build_background_op(
-            &b, AGX_BG_LOAD, 1, nr, false, layered, true, clear_base);
+            &b, AGX_BG_LOAD, 1, nr, false, layered, true, clear_base, op_type);
          color = nir_bcsel(&b, inside, color, saved);
+      }
+
+      nir_alu_type store_type = op_type;
+      if (raw16_load) {
+         color = nir_u2u16(&b, color);
+         store_type = nir_type_uint16;
       }
 
       nir_store_output(
          &b, color,
          nir_imm_int(&b, 0), .write_mask = BITFIELD_MASK(nr),
-         .src_type = nir_type_uint32,
+         .src_type = store_type,
          .io_semantics.location = FRAG_RESULT_DATA0 + rt,
          .io_semantics.num_slots = 1);
 
       b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + rt);
    }
 
-   /* Bring-up diagnostic for the G18 4x render hang (a 4x render with no draw
-    * stalls the 3D stage): replace the G18 4x clear-only background with an
-    * empty one. Reload backgrounds keep their program (their descriptor ABI is
-    * checked). Off by default; the image is wrong when set. */
-   bool reload = false;
-   for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt)
-      reload |= key->op[rt] == AGX_BG_LOAD;
-   if (!reload && agx_g18_msaa4_tib(cache->dev, &key->tib) &&
-       debug_get_bool_option("AGX_G18_MSAA4_EMPTY_BG", false)) {
-      ralloc_free(b.shader);
-      b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &agx_nir_options,
-                                         "agx_background_empty");
-      mesa_logw("asahi: G18 4x background replaced by an empty one (diagnostic)");
+   return agx_compile_bg_eot_nir(dev, b.shader, &compiler_key, &key->tib, out);
+}
+
+static struct agx_bg_eot_shader *
+agx_build_background_shader(struct agx_bg_eot_cache *cache,
+                            struct agx_bg_eot_key *key,
+                            enum agx_bg_eot_error *error)
+{
+   const bool g18g = cache->dev->chip == AGX_CHIP_G18G;
+   if (agx_chip_hal300_path(cache->dev->chip) && !key->tib.sample_size_B &&
+       key->tib.nr_samples <= 1 && !key->tib.layered &&
+       !key->reserved_preamble && !agx_tilebuffer_spills(&key->tib)) {
+      bool empty = true;
+      for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt)
+         empty &= key->op[rt] == AGX_BG_EOT_NONE;
+      if (empty) {
+         /* Fresh G17G's no-op compute object is exactly END, with common
+          * field0=1 GPR dword and absent field38/42 (zero staging bytes).
+          * G18G uses the agx3d equivalent (end; nop), matching
+          * agx3_build_container_stop_program_agx3d().
+          * BG and EOT loaders use the same empty executable; their release
+          * policy remains in the native stage-specific Ioto program. */
+         uint8_t text[4];
+         if (g18g) {
+            text[0] = 0x08;
+            text[1] = 0x04;
+            text[2] = 0x08;
+            text[3] = 0x00;
+         } else {
+            text[0] = 0x0e;
+            text[1] = 0x00;
+            text[2] = 0x00;
+            text[3] = 0x00;
+         }
+         const struct agx_shader_part bin = {
+            .binary = text,
+            .info = {
+               .stage = MESA_SHADER_COMPUTE,
+               .binary_size = sizeof(text),
+               .main_size = sizeof(text),
+               .nr_gprs = 2,
+               .agx3_staging_known = true,
+               .agx3_staging_halfs = 0,
+            },
+         };
+         struct agx_bg_eot_shader *res =
+            agx_alloc_bg_eot_shader(cache, error);
+         if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res, error)) {
+            ralloc_free(res);
+            return NULL;
+         }
+         res->info = bin.info;
+         return res;
+      }
    }
 
-   return agx_compile_bg_eot_shader(cache, b.shader, &compiler_key, &key->tib);
+   struct agx_shader_part bin = {0};
+   if (!agx_compile_background_shader(cache->dev, key, &bin))
+      return NULL;
+   return agx_upload_bg_eot_part(cache, &bin, false, error);
 }
 
 static struct agx_bg_eot_shader *
 agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
-                             struct agx_bg_eot_key *key)
+                             struct agx_bg_eot_key *key,
+                             enum agx_bg_eot_error *error)
 {
    const bool g18g = cache->dev->chip == AGX_CHIP_G18G;
    const unsigned g18_mrt = cache->dev->chip == AGX_CHIP_G18G
                               ? agx_g18g_word_mrt_mask(&key->tib) |
                                    agx_g18g_raw32_mrt_mask(&key->tib) |
                                    agx_g18g_ms_mrt_mask(&key->tib) |
-                                   agx_g18g_mixed_mrt_mask(&key->tib) |
-                                   agx_g18g_mixed_compact_mrt_mask(&key->tib)
+                                   agx_g18g_native_mixed_mask(&key->tib)
                                  : 0;
    /* msaa163: G18G's four-sample tile is resolved at end of tile into the
     * single-sample PBE target, the shape Apple's G18 4x render uses: its
@@ -553,21 +683,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
    const bool g18_msaa = agx_g18_msaa4_tib(cache->dev, &key->tib);
    const bool g18_resolve =
       g18_msaa && !key->multisample_store;
-   /* Bring-up diagnostic for the G18 4x render hang: an end-of-tile program
-    * that stores nothing. It is compiled without g17g_rt0_eot, which would
-    * otherwise substitute Apple's native store text. Off by default. */
-   if (g18_resolve && debug_get_bool_option("AGX_G18_MSAA4_EMPTY_EOT", false)) {
-      nir_builder e = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "agx_eot_empty");
-      struct agx_shader_key empty_key = {
-         .dev = agx_gather_device_key(cache->dev),
-         .reserved_preamble = key->reserved_preamble,
-         .no_preamble = true,
-      };
-      mesa_logw("asahi: G18 4x end-of-tile replaced by an empty one (diagnostic)");
-      return agx_compile_bg_eot_shader(cache, e.shader, &empty_key, NULL);
-   }
-   if (g18g) {
+   if (g18g && !key->mixed_mrt) {
       /* The compiler substitutes Apple's 78-byte native text for the G17G RT0
        * store, and it has that text for a U8NORM imageblock only, so the gate
        * is the block store's physical format rather than a list of logical
@@ -590,7 +706,8 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
           key->tib.spilled[0] ||
           agx_tilebuffer_offset_B(&key->tib, 0) != 0 ||
           (!(cache->dev->chip == AGX_CHIP_G18G &&
-             key->tib.logical_format[0] == PIPE_FORMAT_R11G11B10_FLOAT) &&
+             (key->tib.logical_format[0] == PIPE_FORMAT_R11G11B10_FLOAT ||
+              key->tib.logical_format[0] == PIPE_FORMAT_R9G9B9E5_FLOAT)) &&
            !agx_g17g_rt0_eot_physical_format_supported(
               agx_tilebuffer_physical_format(&key->tib, 0))))
          return NULL;
@@ -605,9 +722,11 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
    unsigned m5_stores = 0;
    for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt)
       m5_stores += key->op[rt] == AGX_EOT_STORE;
-   const bool m5_layered_pair = agx_chip_g17_m5(cache->dev->chip) &&
+   const bool m5_layered_pair = agx_chip_hal300_path(cache->dev->chip) &&
       key->tib.layered && key->m5_store_and_resolve;
-   if (agx_chip_g17_m5(cache->dev->chip) && m5_stores &&
+   if ((agx_chip_g17_m5(cache->dev->chip) ||
+        (g18g && (key->mixed_mrt || m5_layered_pair))) &&
+       m5_stores &&
        (m5_stores > 1 || key->op[0] != AGX_EOT_STORE || m5_layered_pair)) {
       if (agx_tilebuffer_spills(&key->tib))
          return NULL;
@@ -623,7 +742,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
             return NULL;
          selectors[active++] = selector;
       }
-      uint8_t text[AGX3_M5_MRT_EOT_MAX_LENGTH];
+      uint8_t text[AGX3_M5_MRT_EOT_MAX_LENGTH * 2];
       size_t size;
       if (m5_layered_pair) {
          if (m5_stores != 1 || !key->multisample_store)
@@ -636,6 +755,25 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
       if (!agx3_m5_mrt_eot_generate_sample_mask(m5_stores, selectors,
              sample_mask, key->tib.layered, text, sizeof(text), &size))
          return NULL;
+      if (g18g) {
+         struct util_dynarray code;
+         util_dynarray_init(&code, NULL);
+         memcpy(util_dynarray_grow_bytes(&code, 1, size), text, size);
+         const char *why = NULL;
+         unsigned at = 0;
+         const bool ok = agx3_transcode_agx3d(&code, 0, &why, &at) &&
+                         code.size <= sizeof(text);
+         if (ok) {
+            memcpy(text, code.data, code.size);
+            size = code.size;
+         } else {
+            mesa_loge("aurora: G18G MRT EOT not re-encoded: %s at +0x%x",
+                      why ? why : "exceeds buffer", at);
+         }
+         util_dynarray_fini(&code);
+         if (!ok)
+            return NULL;
+      }
       const struct agx_shader_part bin = {
          .binary = text,
          .info = {
@@ -649,8 +787,8 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
             .agx3_staging_halfs = agx3_m5_mrt_eot_staging_halfs(m5_stores),
          },
       };
-      struct agx_bg_eot_shader *res = rzalloc(cache->ht, struct agx_bg_eot_shader);
-      if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res)) {
+      struct agx_bg_eot_shader *res = agx_alloc_bg_eot_shader(cache, error);
+      if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res, error)) {
          ralloc_free(res);
          return NULL;
       }
@@ -683,8 +821,8 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
             .agx3_staging_halfs = native.staging_halfs,
          },
       };
-      struct agx_bg_eot_shader *res = rzalloc(cache->ht, struct agx_bg_eot_shader);
-      if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res)) {
+      struct agx_bg_eot_shader *res = agx_alloc_bg_eot_shader(cache, error);
+      if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res, error)) {
          ralloc_free(res);
          return NULL;
       }
@@ -694,6 +832,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
 
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options, "agx_eot");
+   b.shader->info.internal = true;
 
    /* A multisample tile can be written out two ways. The default is to
     * resolve it through an ordinary single-sample PBE target, which is what
@@ -750,8 +889,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
 
       bool explicit = false;
       nir_def *coords = layer;
-      if (agx_chip_native_agx3(cache->dev->chip) ||
-          agx_chip_g17_m5(cache->dev->chip) || g18g) {
+      if (agx_chip_native_or_m5(cache->dev->chip) || g18g) {
          /* AGX3's EOT imgwblk has no implicit pixel-coordinate form.  Apple's
           * G17P compiler reads the hardware grid X/Y SRs explicitly.  Array
           * stores append the hardware layer ID; dropping it here made every
@@ -774,12 +912,9 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
          /* M5 reads the packed word as the packed-float tile format and
           * converts it to the R11G11B10 PBE (agx_rt0_pbe_format). */
          physical = (enum pipe_format)AIL_ISA_FORMAT_RG11B10F;
-      } else if (((agx_chip_native_agx3(cache->dev->chip) ||
-                   agx_chip_g17_m5(cache->dev->chip)) &&
-                  (key->tib.logical_format[rt] == PIPE_FORMAT_R11G11B10_FLOAT ||
-                   key->tib.logical_format[rt] == PIPE_FORMAT_R9G9B9E5_FLOAT)) ||
-                 (g18g &&
-                  key->tib.logical_format[rt] == PIPE_FORMAT_R11G11B10_FLOAT)) {
+      } else if (agx_chip_agx3_path(cache->dev->chip) &&
+                 (key->tib.logical_format[rt] == PIPE_FORMAT_R11G11B10_FLOAT ||
+                  key->tib.logical_format[rt] == PIPE_FORMAT_R9G9B9E5_FLOAT)) {
          /* G17P keeps packed-float tiles as one raw 32-bit word. The matching
           * PBE descriptor also uses R32_UINT to preserve those exact bits.
           * G17G stores RG11B10Float and RGB9E5Float tiles the same way: one
@@ -787,8 +922,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
           * R11G11B10 explicitly into one raw word as well; texture views
           * retain the original decoding format. */
          physical = PIPE_FORMAT_R32_UINT;
-      } else if ((agx_chip_native_agx3(cache->dev->chip) ||
-                  agx_chip_g17_m5(cache->dev->chip) || g18g) &&
+      } else if ((agx_chip_native_or_m5(cache->dev->chip) || g18g) &&
           util_format_is_srgb(key->tib.logical_format[rt])) {
          /* G17P applies the sRGB transfer in the fragment's own packs
           * (fltnorm/normflt sRGB modes), and G18G lowers it explicitly before
@@ -804,7 +938,9 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
       nir_image_store_block_agx(
          &b, nir_imm_intN_t(&b, rt, 16), nir_imm_int(&b, offset_B), coords,
          .format = physical,
-         .image_dim = dim, .image_array = key->tib.layered,
+         .image_dim = (key->resolve_mask & BITFIELD_BIT(rt))
+                         ? GLSL_SAMPLER_DIM_2D : dim,
+         .image_array = key->tib.layered,
          .explicit_coord = explicit);
 
       if (key->store_and_resolve) {
@@ -824,8 +960,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
    struct agx_shader_key compiler_key = {
       .dev = agx_gather_device_key(cache->dev),
       .reserved_preamble = key->reserved_preamble,
-      .no_preamble = agx_chip_native_agx3(cache->dev->chip) ||
-                     agx_chip_g17_m5(cache->dev->chip) || g18g,
+      .no_preamble = agx_chip_native_or_m5(cache->dev->chip) || g18g,
       .m5_rt0_eot = agx_chip_g17_m5(cache->dev->chip),
       .m5_rt0_eot_store_and_resolve = key->m5_store_and_resolve,
       .g17g_rt0_eot = g18g,
@@ -867,7 +1002,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
           * RGB10A2 and R11G11B10F) in all 39 workloads. Each class has its
           * IMGWBLK selector; only R11G11B10F differs from the G17P selector
           * table, whose W32 raw-word choice (0x35) is f29 = 2. */
-         static const uint8_t class_selector[] = {0x55, 0x15, 0x35, 0x75};
+         static const uint8_t class_selector[] = {0x55, 0x15, 0x35, 0x75, 0x95};
          for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt) {
             if (key->op[rt] == AGX_EOT_STORE) {
                const enum pipe_format format = key->tib.logical_format[rt];
@@ -887,12 +1022,13 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
       agx_chip_native_agx3(cache->dev->chip) &&
       agx_g17p_classify_mrt(&key->tib) == AGX_G17P_MRT_R11G11B10;
 
-   return agx_compile_bg_eot_shader(cache, b.shader, &compiler_key, NULL);
+   return agx_compile_bg_eot_shader(cache, b.shader, &compiler_key, NULL, error);
 }
 
-struct agx_bg_eot_shader *
-agx_get_bg_eot_shader(struct agx_bg_eot_cache *cache,
-                      struct agx_bg_eot_key *key)
+static struct agx_bg_eot_shader *
+agx_get_bg_eot_shader_locked(struct agx_bg_eot_cache *cache,
+                             struct agx_bg_eot_key *key,
+                             enum agx_bg_eot_error *error)
 {
    struct hash_entry *ent = _mesa_hash_table_search(cache->ht, key);
    if (ent)
@@ -904,19 +1040,46 @@ agx_get_bg_eot_shader(struct agx_bg_eot_cache *cache,
    for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt) {
       if (key->op[rt] == AGX_EOT_STORE) {
          has_store = true;
-         ret = agx_build_end_of_tile_shader(cache, key);
+         ret = agx_build_end_of_tile_shader(cache, key, error);
          break;
       }
    }
 
    if (!ret && !has_store)
-      ret = agx_build_background_shader(cache, key);
+      ret = agx_build_background_shader(cache, key, error);
 
    if (!ret)
       return NULL;
 
    ret->key = *key;
    _mesa_hash_table_insert(cache->ht, &ret->key, ret);
+   return ret;
+}
+
+/* Honeykrisp shares one cache between every command buffer of a device, and
+ * command buffers record on any thread: the lookup, the build (which
+ * allocates from cache->ht and uploads to cache->pool) and the insert all run
+ * under the lock that agx_get_precompiled() takes for the same pool.
+ */
+struct agx_bg_eot_shader *
+agx_get_bg_eot_shader(struct agx_bg_eot_cache *cache,
+                      struct agx_bg_eot_key *key)
+{
+   return agx_get_bg_eot_shader_checked(cache, key, NULL);
+}
+
+struct agx_bg_eot_shader *
+agx_get_bg_eot_shader_checked(struct agx_bg_eot_cache *cache,
+                              struct agx_bg_eot_key *key,
+                              enum agx_bg_eot_error *error)
+{
+   simple_mtx_lock(&cache->lock);
+   enum agx_bg_eot_error lookup_error = AGX_BG_EOT_NO_ERROR;
+   struct agx_bg_eot_shader *ret =
+      agx_get_bg_eot_shader_locked(cache, key, &lookup_error);
+   if (error)
+      *error = lookup_error;
+   simple_mtx_unlock(&cache->lock);
    return ret;
 }
 
@@ -962,7 +1125,7 @@ agx_get_precompiled_locked(struct agx_bg_eot_cache *cache, unsigned program)
 
    const uint32_t *bin = cache->dev->libagx_programs[program];
    if (!bin) {
-      mesa_loge("asahi: libagx program %u is not built for this chip", program);
+      mesa_loge("aurora: libagx program %u is not built for this chip", program);
       ralloc_free(p);
       return NULL;
    }
@@ -981,9 +1144,7 @@ agx_get_precompiled_locked(struct agx_bg_eot_cache *cache, unsigned program)
    /* G18G's kernels (agx3d, compiled as G17G) sit in the same CODE container
     * as G17P's: the M5 compute profile takes the entry exactly as the API
     * compute path builds it (agx_g17p_append_compute). */
-   const bool agx3_image = agx_chip_native_agx3(cache->dev->chip) ||
-                           agx_chip_g17_m5(cache->dev->chip) ||
-                           cache->dev->chip == AGX_CHIP_G18G;
+   const bool agx3_image = agx_chip_agx3_path(cache->dev->chip);
 
    if (agx3_image) {
       const bool m5 = agx_chip_g17_m5(cache->dev->chip);
@@ -1006,7 +1167,7 @@ agx_get_precompiled_locked(struct agx_bg_eot_cache *cache, unsigned program)
             rodata_size > info->binary_size - info->rodata.offset)) ||
           info->preamble_offset || info->preamble_size ||
           info->nr_preamble_gprs) {
-         mesa_loge("asahi: libagx program %u has no G17P launch shape: "
+         mesa_loge("aurora: libagx program %u has no G17P launch shape: "
                    "main %u@%u of %u, preamble %u@%u/%u, rodata %u",
                    program, info->main_size, info->main_offset,
                    info->binary_size, info->preamble_size, info->preamble_offset,

@@ -23,6 +23,7 @@ struct hk_device;
 
 struct hk_descriptor_table {
    simple_mtx_t mutex;
+   bool mutex_initialized;
 
    uint32_t desc_size;  /**< Size of a descriptor */
    uint32_t alloc;      /**< Number of descriptors backed by memory */
@@ -49,19 +50,35 @@ struct hk_descriptor_table {
 
    /* Stack for free descriptor elements */
    uint32_t *free_table;
+
+   /* Entries VK_EXT_descriptor_buffer capture/replay objects freed: kept for
+    * hk_descriptor_table_add_at(), which replays them, and never handed out
+    * otherwise, as the capture/replay VA region is kept from other
+    * allocations. */
+   uint32_t *replay_free_table;
+   uint32_t replay_free_count;
 };
 
 static inline void *
 hk_descriptor_table_entry(const struct hk_descriptor_table *table,
                           uint32_t index)
 {
-   assert(index < table->alloc);
+   if (!table || index >= table->alloc)
+      return NULL;
 
    if (table->va) {
+      if (table->chunk_shift >= 32)
+         return NULL;
+      const uint32_t chunk = index >> table->chunk_shift;
+      if (chunk >= table->chunk_count || !table->chunk_maps[chunk])
+         return NULL;
       const uint32_t mask = (1u << table->chunk_shift) - 1;
-      return (char *)table->chunk_maps[index >> table->chunk_shift] +
+      return (char *)table->chunk_maps[chunk] +
              (size_t)(index & mask) * table->desc_size;
    }
+
+   if (!table->map)
+      return NULL;
 
    return (char *)table->map + (size_t)index * table->desc_size;
 }
@@ -79,6 +96,25 @@ VkResult hk_descriptor_table_add(struct hk_device *dev,
                                  struct hk_descriptor_table *table,
                                  const void *desc_data, size_t desc_size,
                                  uint32_t *index_out);
+
+VkResult hk_descriptor_table_add_at(struct hk_device *dev,
+                                    struct hk_descriptor_table *table,
+                                    const void *desc_data, size_t desc_size,
+                                    uint32_t index);
+
+VkResult hk_descriptor_table_reserve_range(struct hk_device *dev,
+                                           struct hk_descriptor_table *table,
+                                           uint32_t count,
+                                           uint32_t *first_out);
+
+VkResult hk_descriptor_table_add_replay(struct hk_device *dev,
+                                        struct hk_descriptor_table *table,
+                                        const void *desc_data, size_t desc_size,
+                                        uint32_t *index_out);
+
+void hk_descriptor_table_remove_replay(struct hk_device *dev,
+                                      struct hk_descriptor_table *table,
+                                      uint32_t index);
 
 void hk_descriptor_table_remove(struct hk_device *dev,
                                 struct hk_descriptor_table *table,

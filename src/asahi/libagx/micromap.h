@@ -30,8 +30,8 @@
 #define LIBAGX_MICROMAP_WORD_BYTES_HI 5u
 #define LIBAGX_MICROMAP_WORD_DATA 6u
 
-/* Highest subdivision level any micromap can hold. The advertised limits
- * may be lower. */
+/* Level 15 uses 30 bits for the micro-triangle index. Even a 4-state
+ * triangle fits in a 32-bit bit offset (2^31 bits). */
 #define LIBAGX_MICROMAP_MAX_LEVEL 15u
 #define LIBAGX_MICROMAP_BUCKETS (2u * (LIBAGX_MICROMAP_MAX_LEVEL + 1u))
 

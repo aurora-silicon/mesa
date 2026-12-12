@@ -45,13 +45,6 @@ agx_nir_quad_ddy(nir_builder *b, nir_def *v)
    return quad_derivative(b, v, true);
 }
 
-bool
-agx_nir_compute_implicit_lod_diagnostic(void)
-{
-   return debug_get_bool_option("ASAHI_G17P_COMPUTE_IMPLICIT_LOD_DIAGNOSTIC",
-                                false);
-}
-
 static bool
 lower_derivative(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
 {
@@ -114,19 +107,14 @@ lower_implicit_sample(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
 bool
 agx_nir_lower_compute_derivatives(nir_shader *s)
 {
-   assert(s->info.stage == MESA_SHADER_COMPUTE &&
+   assert(mesa_shader_stage_uses_workgroup(s->info.stage) &&
           s->info.derivative_group != DERIVATIVE_GROUP_NONE);
 
    bool progress = false;
-   if (!debug_get_bool_option("ASAHI_G17P_COMPUTE_HW_DERIVATIVE_DIAGNOSTIC",
-                              false)) {
-      NIR_PASS(progress, s, nir_shader_intrinsics_pass, lower_derivative,
-               nir_metadata_control_flow, NULL);
-   }
-   if (!agx_nir_compute_implicit_lod_diagnostic()) {
-      NIR_PASS(progress, s, nir_shader_tex_pass, lower_implicit_sample,
-               nir_metadata_control_flow, NULL);
-   }
+   NIR_PASS(progress, s, nir_shader_intrinsics_pass, lower_derivative,
+            nir_metadata_control_flow, NULL);
+   NIR_PASS(progress, s, nir_shader_tex_pass, lower_implicit_sample,
+            nir_metadata_control_flow, NULL);
    return progress;
 }
 
@@ -161,8 +149,10 @@ lower_quad_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
    case nir_intrinsic_load_global_invocation_id: {
       b->cursor = nir_before_instr(&intr->instr);
-      nir_def *group = nir_iadd(b, nir_load_workgroup_id(b),
-                                nir_load_base_workgroup_id(b, 32));
+      /* Only a compute dispatch has a base workgroup. */
+      nir_def *group = nir_load_workgroup_id(b);
+      if (s->info.stage == MESA_SHADER_COMPUTE)
+         group = nir_iadd(b, group, nir_load_base_workgroup_id(b, 32));
       nir_def *global = nir_iadd(b, nir_imul(b, group, workgroup_size(b, s)),
                                  nir_load_local_invocation_id(b));
       nir_def_replace(&intr->def, nir_u2uN(b, global, bit_size));
@@ -176,7 +166,7 @@ lower_quad_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 bool
 agx_nir_lower_quad_derivative_ids(nir_shader *s)
 {
-   assert(s->info.stage == MESA_SHADER_COMPUTE &&
+   assert(mesa_shader_stage_uses_workgroup(s->info.stage) &&
           s->info.derivative_group == DERIVATIVE_GROUP_QUADS);
    return nir_shader_intrinsics_pass(s, lower_quad_id,
                                      nir_metadata_control_flow, s);

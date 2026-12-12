@@ -26,31 +26,45 @@ extern "C" {
  * layouts are rejected before any fields are consumed. */
 /* AGX3 moves to 37 when M5 binaries begin to keep the NIR of uniform-colour
  * blended fragment shaders, to 38 when agx_shader_info gains
- * needs_full_quads, and to 39 when G17P payloads record the fragment
- * twins of unlinked mesh shaders. */
-#define HK_AGX3_SHADER_BINARY_VERSION 39u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 34u
-/* AGX2 image-acquire binaries now include memory-to-texture visibility. */
-#define HK_AGX2_SHADER_BINARY_VERSION 36u
+ * needs_full_quads, to 39 when G17P payloads record the fragment
+ * twins of unlinked mesh shaders, to 42 when unlinked G17P vertex
+ * shaders over the canonical size carry relocatable varying writes, to 43
+ * when agx_shader_info gains launch_size, to 44 when unlinked G17P vertex
+ * shaders drop the canonical layout for the relocatable one, to 45 for
+ * attachmentless layer-zero root lowering and fs.reads_layer, to 46 when
+ * AGX3 fragment binaries carry on-chip local_read NIR payloads, to 47
+ * when agx_shader_info gains AGX3 vertex preamble hoist metadata and
+ * vertex binaries may carry extracted preamble NIR, to 48 when
+ * hk_shader_info.vs records per-pipeline vertex input robustness, to 49
+ * when compute shaders carry packed vec4 alternates, and to 50 when they
+ * carry compute-pair state in a third variant byte. AGX3 moves to 51 and
+ * classic to 39 when compute-pair binaries also carry the producer state
+ * needed to compile fused variants, and to 52 / 40 when compute shaders
+ * carry their proven submit-pack loop bounds. AGX3, classic and AGX2
+ * move to 55 / 42 / 40 when tiled Sobel binaries gain an optional fused
+ * Sobel + Canny NMS payload. AGX3 and classic move to 56 / 43 for the
+ * optional depth-only fragment main, and to 57 / 44 when payloads carry
+ * the compute root prefix (AGX2 moves to 41). AGX3 moves to 58 when M5
+ * shaders carry lazy sparse-buffer specialization state in variant_flags4.
+ * AGX3 and classic move to 59 / 45 when GEN1 mesh shaders read mesh_launch
+ * from rodata at (agx3_root_uniform - 4) and enable mesh uniform DMA. AGX3,
+ * classic and AGX2 move to 60 / 46 / 42 when twin sources carry the line
+ * stipple mode and vertex shaders may carry a software vertex source. */
+#define HK_AGX3_SHADER_BINARY_VERSION 60u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 46u
+/* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
+ * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
+ * root prefix, and the line stipple mode of twin sources. */
+#define HK_AGX2_SHADER_BINARY_VERSION 42u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)
 {
-   switch (chip) {
-   case AGX_CHIP_G13G:
-   case AGX_CHIP_G13X:
-   case AGX_CHIP_G14G:
-   case AGX_CHIP_G14X:
-   case AGX_CHIP_G15P:
+   if (agx_chip_isa(chip) == AGX_ISA_AGX2)
       return HK_AGX2_SHADER_BINARY_VERSION;
-   case AGX_CHIP_G17P:
-   case AGX_CHIP_G17G:
-   case AGX_CHIP_G17S:
-   case AGX_CHIP_G17C:
+   if (agx_chip_g17p_or_m5(chip))
       return HK_AGX3_SHADER_BINARY_VERSION;
-   default:
-      return HK_CLASSIC_SHADER_BINARY_VERSION;
-   }
+   return HK_CLASSIC_SHADER_BINARY_VERSION;
 }
 
 /* API outputs include position. Unlinked shaders additionally reserve a
@@ -61,8 +75,6 @@ hk_shader_binary_version(enum agx_chip chip)
 #define HK_AGX3_G17P_MAX_UVS_WORDS 139u
 #define HK_AGX3_G17P_MAX_USER_WORDS 125u
 #define HK_AGX3_G17P_MAX_COEFFICIENTS 127u
-
-bool hk_agx3_shader_binary_version_supported(uint32_t version);
 
 bool hk_agx3_vdm_program_cache_serialize(
    struct blob *blob, const struct agx_vdm_state_update_program_info *info);

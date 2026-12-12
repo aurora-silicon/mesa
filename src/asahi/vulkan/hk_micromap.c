@@ -53,6 +53,8 @@ hk_micromap_layout(const VkMicromapBuildInfoEXT *info,
    *out = (struct hk_micromap_layout){.triangles = total};
    uint64_t cursor = ALIGN_POT(LIBAGX_MICROMAP_RECORDS +
                                total * LIBAGX_MICROMAP_RECORD_BYTES, 16);
+   if (cursor > UINT32_MAX)
+      return false;
    out->data_offset = cursor;
    uint64_t first_slot = 0;
    for (uint32_t b = 0; b < LIBAGX_MICROMAP_BUCKETS; ++b) {

@@ -62,37 +62,9 @@ static nir_def *
 interpolate_at_offset(nir_builder *b, nir_def *cf, nir_def *offset,
                       bool perspective, bool native)
 {
-   /* Get the coordinate of the pixel within the tile.
-    *
-    * On G17P the pixel-coordinate special register disagrees with the
-    * interpolated fragment position once the framebuffer is multisampled, so
-    * every offset interpolation lands somewhere other than the pixel it is
-    * being evaluated for.  Measured on hardware: sourcing the coordinate from
-    * the register fails all 28 cases of
-    * dEQP-VK.pipeline.*.multisample_interpolation.offset_interpolate_at_pixel_center
-    * at 2x and 4x, and sourcing it from the interpolated position passes all
-    * 28 with no other multisample interpolation case changing.  Only that
-    * family compares this path against a hardware-interpolated value; the
-    * others compare two results that share the error, which is why they never
-    * caught it.
-    *
-    * What the register actually holds under multisampling is NOT established.
-    * Sample-unit readings were tested and refuted: halving X, halving Y and
-    * halving both still fail all 28 cases at both sample counts, so it is not
-    * a power-of-two scale.  Until it is understood, take the coordinate from
-    * the position varying, which is the value the hardware interpolator
-    * itself agrees with.  Gated on the same flag the native constant-plane
-    * marker uses, which hk sets for AGX_CHIP_G17P; AGX2 is conformant on the
-    * register path and keeps it, as do the host-test callers.
-    */
-   nir_def *tile_offs;
-   if (native) {
-      nir_def *fc = nir_trim_vector(b, nir_load_frag_coord(b), 2);
-      tile_offs = nir_u2u16(b, nir_umod_imm(b, nir_f2u32(b, nir_ffloor(b, fc)), 32));
-   } else {
-      nir_def *pixel_coords = nir_load_pixel_coord(b);
-      tile_offs = nir_umod_imm(b, pixel_coords, 32);
-   }
+   /* Get the coordinate of the pixel within the tile */
+   nir_def *pixel_coords = nir_load_pixel_coord(b);
+   nir_def *tile_offs = nir_umod_imm(b, pixel_coords, 32);
 
    /* Convert to float, getting the center of the pixel */
    nir_def *center = nir_fadd_imm(b, nir_u2f32(b, tile_offs), 0.5);
@@ -239,48 +211,4 @@ agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying)
 
    return nir_shader_lower_instructions(s, needs_lower, lower,
                                         &layer_as_varying);
-}
-
-static bool
-fix_g17g_constant_interpolation(nir_builder *b, nir_intrinsic_instr *intr,
-                                UNUSED void *data)
-{
-   if (intr->intrinsic != nir_intrinsic_load_interpolated_input)
-      return false;
-
-   const nir_intrinsic_instr *bary = nir_src_as_intrinsic(intr->src[0]);
-   if (nir_intrinsic_interp_mode(bary) != INTERP_MODE_SMOOTH ||
-       (bary->intrinsic != nir_intrinsic_load_barycentric_pixel &&
-        bary->intrinsic != nir_intrinsic_load_barycentric_centroid))
-      return false;
-
-   /* G17G currently uses an ordinary multiply for perspective division.
-    * Constant-tagged coefficients already contain the unprojected value in C;
-    * applying reciprocal RHW to those multiplies the constant by clip W.
-    * Reuse the coefficient validity rule used by at-offset interpolation.
-    * Keep the original interpolation for ordinary coefficients.
-    */
-   b->cursor = nir_after_instr(&intr->instr);
-   nir_def *values[4];
-   for (unsigned c = 0; c < intr->def.num_components; ++c) {
-      nir_def *cf = nir_load_coefficients_agx(
-         b, nir_get_io_offset_src(intr)->ssa,
-         .component = nir_intrinsic_component(intr) + c,
-         .interp_mode = INTERP_MODE_SMOOTH,
-         .io_semantics = nir_intrinsic_io_semantics(intr));
-      values[c] = nir_bcsel(
-         b, cf_valid(b, cf), nir_channel(b, &intr->def, c),
-         nir_f2fN(b, nir_channel(b, cf, 2), intr->def.bit_size));
-   }
-   nir_def_rewrite_uses_after(&intr->def,
-                             nir_vec(b, values, intr->def.num_components));
-   return true;
-}
-
-bool
-agx_nir_fix_g17g_constant_interpolation(nir_shader *s)
-{
-   assert(s->info.stage == MESA_SHADER_FRAGMENT);
-   return nir_shader_intrinsics_pass(s, fix_g17g_constant_interpolation,
-                                     nir_metadata_control_flow, NULL);
 }

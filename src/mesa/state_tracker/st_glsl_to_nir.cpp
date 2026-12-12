@@ -229,23 +229,17 @@ filter_double_subgroup(const nir_intrinsic_instr *intr, UNUSED const void *data)
    }
 }
 
-/* Second third of converting glsl_to_nir. This creates uniforms, gathers
- * info on varyings, etc after NIR link time opts have been applied.
+/* Make a pass over the IR to add state references for any built-in
+ * uniforms that are used.  This has to be done now (during linking).
+ * Code generation doesn't happen until the first time this shader is
+ * used for rendering.  Waiting until then to generate the parameters is
+ * too late.  At that point, the values for the built-in uniforms won't
+ * get sent to the shader.
  */
 static void
-st_glsl_to_nir_post_opts(struct st_context *st, struct gl_program *prog,
-                         struct gl_shader_program *shader_program)
+st_nir_add_builtin_state_references(struct st_context *st,
+                                    struct gl_program *prog, nir_shader *nir)
 {
-   nir_shader *nir = prog->nir;
-   struct pipe_screen *screen = st->screen;
-
-   /* Make a pass over the IR to add state references for any built-in
-    * uniforms that are used.  This has to be done now (during linking).
-    * Code generation doesn't happen until the first time this shader is
-    * used for rendering.  Waiting until then to generate the parameters is
-    * too late.  At that point, the values for the built-in uniforms won't
-    * get sent to the shader.
-    */
    nir_foreach_uniform_variable(var, nir) {
       const nir_state_slot *const slots = var->state_slots;
       if (slots != NULL) {
@@ -269,12 +263,14 @@ st_glsl_to_nir_post_opts(struct st_context *st, struct gl_program *prog,
          }
       }
    }
+}
 
-   /* Avoid reallocation of the program parameter list, because the uniform
-    * storage is only associated with the original parameter list.
-    * This should be enough for Bitmap and DrawPixels constants.
-    */
-   _mesa_ensure_and_associate_uniform_storage(st->ctx, shader_program, prog, 28);
+static void
+st_nir_lower_linked_program(struct st_context *st, struct gl_program *prog,
+                            struct gl_shader_program *shader_program,
+                            nir_shader *nir)
+{
+   struct pipe_screen *screen = st->screen;
 
    /* None of the builtins being lowered here can be produced by SPIR-V.  See
     * _mesa_builtin_uniform_desc. Also drivers that support packed uniform
@@ -364,10 +360,54 @@ st_glsl_to_nir_post_opts(struct st_context *st, struct gl_program *prog,
    }
 
    NIR_PASS(_, nir, nir_opt_intrinsics);
+}
+
+/* Second third of converting glsl_to_nir. This creates uniforms, gathers
+ * info on varyings, etc after NIR link time opts have been applied.
+ */
+static void
+st_glsl_to_nir_post_opts(struct st_context *st, struct gl_program *prog,
+                         struct gl_shader_program *shader_program)
+{
+   nir_shader *nir = prog->nir;
+   struct pipe_screen *screen = st->screen;
+
+   st_nir_add_builtin_state_references(st, prog, nir);
+   if (prog->raster_pos_nir)
+      st_nir_add_builtin_state_references(st, prog, prog->raster_pos_nir);
+
+   /* Avoid reallocation of the program parameter list, because the uniform
+    * storage is only associated with the original parameter list.
+    * This should be enough for Bitmap and DrawPixels constants.
+    */
+   _mesa_ensure_and_associate_uniform_storage(st->ctx, shader_program, prog, 28);
+
+   st_nir_lower_linked_program(st, prog, shader_program, nir);
 
    st_set_prog_affected_state_flags(st, prog);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    st_update_state_param_locations(st->ctx, prog, nir);
+
+   /* The raster position copy of the vertex shader is only used by the draw
+    * module, which gets it in the same state as base_serialized_nir.
+    */
+   if (prog->raster_pos_nir) {
+      nir_shader *raster_pos_nir = prog->raster_pos_nir;
+      struct gl_vertex_program *vp = (struct gl_vertex_program *)prog;
+
+      st_nir_lower_linked_program(st, prog, shader_program, raster_pos_nir);
+      nir_shader_gather_info(raster_pos_nir,
+                             nir_shader_get_entrypoint(raster_pos_nir));
+      st_update_state_param_locations(st->ctx, prog, raster_pos_nir);
+      nir_recompute_io_bases(raster_pos_nir, nir_var_shader_in);
+
+      vp->raster_pos_attrib_mask = raster_pos_nir->info.inputs_read;
+      vp->raster_pos_outputs_written = raster_pos_nir->info.outputs_written;
+      st_serialize_raster_pos_nir(prog, raster_pos_nir);
+
+      ralloc_free(raster_pos_nir);
+      prog->raster_pos_nir = NULL;
+   }
 
    if (st->screen->caps.call_finalize_nir_in_linker) {
       st_serialize_base_nir(prog, nir);
@@ -434,18 +474,117 @@ st_nir_lower_wpos_ytransform(struct nir_shader *nir,
    return progress;
 }
 
+#ifdef ENABLE_SHADER_CACHE
+/**
+ * Link a program found in the disk cache that could not be restored from it
+ * from source instead, as on a cache miss: lock the attached shaders again,
+ * start over with fresh program data and compile the skipped shaders.
+ */
+static bool
+st_relink_uncached(struct gl_context *ctx, struct gl_shader_program *prog,
+                   struct gl_shader_link_locks *locks)
+{
+   if (!_mesa_lock_attached_shaders(ctx, prog, locks)) {
+      linker_error(prog, "out of memory");
+      return false;
+   }
+
+   _mesa_clear_shader_program_data(ctx, prog);
+   prog->data = _mesa_create_shader_program_data();
+   link_shaders_init(ctx, prog);
+   prog->SamplersValidated = GL_TRUE;
+
+   shader_cache_compile_shaders(ctx, prog);
+   for (unsigned i = 0; i < prog->NumShaders; i++) {
+      if (!prog->Shaders[i]->CompileStatus)
+         linker_error(prog, "linking with uncompiled/unspecialized shader");
+   }
+
+   return prog->data->LinkStatus;
+}
+#endif
+
+static void
+st_nir_lower_linked_shader(struct st_context *st,
+                           struct gl_shader_program *shader_program,
+                           struct gl_program *prog, nir_shader *nir)
+{
+   struct pipe_screen *screen = st->screen;
+   mesa_shader_stage stage = nir->info.stage;
+
+   /* Since IO is lowered, we won't need the IO variables from now on.
+    * nir_build_program_resource_list was the last pass that needed them.
+    */
+   NIR_PASS(_, nir, nir_remove_dead_variables,
+            nir_var_shader_in | nir_var_shader_out, NULL);
+
+   /* If there are forms of indirect addressing that the driver
+    * cannot handle, perform the lowering pass.
+    */
+   if (!screen->shader_caps[stage].indirect_temp_addr ||
+       !screen->shader_caps[stage].indirect_const_addr) {
+      nir_variable_mode mode = (nir_variable_mode)0;
+
+      mode |= !screen->shader_caps[stage].indirect_temp_addr ?
+         nir_var_function_temp : (nir_variable_mode)0;
+      mode |= !screen->shader_caps[stage].indirect_const_addr ?
+         nir_var_uniform | nir_var_mem_ubo | nir_var_mem_ssbo :
+         (nir_variable_mode)0;
+
+      if (mode)
+         nir_lower_indirect_derefs_to_if_else_trees(nir, mode, UINT32_MAX);
+   }
+
+   /* This needs to run after the initial pass of nir_lower_vars_to_ssa, so
+    * that the buffer indices are constants in nir where they where
+    * constants in GLSL. */
+   NIR_PASS(_, nir, gl_nir_lower_buffers, shader_program);
+
+   NIR_PASS(_, nir, st_nir_lower_wpos_ytransform, prog, screen);
+
+   /* needed to lower base_workgroup_id and base_global_invocation_id */
+   struct nir_lower_compute_system_values_options cs_options = {};
+   NIR_PASS(_, nir, nir_lower_system_values);
+   NIR_PASS(_, nir, nir_lower_compute_system_values, &cs_options);
+}
+
+/* Return whether the shader has 64-bit values. shader_info::bit_sizes_* are
+ * the bit sizes used by the shader ORed together.
+ */
+static bool
+st_nir_uses_64bit(const nir_shader *nir)
+{
+   const unsigned bit_size = 64;
+
+   return (nir->info.bit_sizes_int | nir->info.bit_sizes_float) & bit_size;
+}
+
 static bool
 st_link_glsl_to_nir(struct gl_context *ctx,
-                    struct gl_shader_program *shader_program)
+                    struct gl_shader_program *shader_program,
+                    struct gl_shader_link_locks *locks)
 {
    struct st_context *st = st_context(ctx);
    struct gl_linked_shader *linked_shader[MESA_SHADER_MESH_STAGES];
    unsigned num_shaders = 0;
 
+#ifdef ENABLE_SHADER_CACHE
    /* Return early if we are loading the shader from on-disk cache */
-   if (st_load_nir_from_disk_cache(ctx, shader_program)) {
-      return GL_TRUE;
+   if (shader_program->data->LinkStatus == LINKING_SKIPPED) {
+      /* A program restored from the disk cache reads no attached shader. */
+      _mesa_unlock_attached_shaders(ctx, locks);
+
+      if (st_load_nir_from_disk_cache(ctx, shader_program))
+         return GL_TRUE;
+
+      /* Not expected: every cache hit restores its NIR. Should that change,
+       * link from source rather than without the locks.
+       */
+      assert(!"disk cache hit could not be restored");
+      if (!st_relink_uncached(ctx, shader_program, locks))
+         return GL_FALSE;
    }
+#endif
 
    MESA_TRACE_FUNC();
 
@@ -455,6 +594,11 @@ st_link_glsl_to_nir(struct gl_context *ctx,
       if (!gl_nir_link_glsl(ctx, shader_program))
          return GL_FALSE;
    }
+
+   /* The linked shaders are copies; nothing below reads the attached
+    * shaders, so other contexts may compile them during the backend compile.
+    */
+   _mesa_unlock_attached_shaders(ctx, locks);
 
    for (unsigned i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
       if (shader_program->_LinkedShaders[i])
@@ -486,7 +630,20 @@ st_link_glsl_to_nir(struct gl_context *ctx,
       }
 
       nir_shader_gather_info(prog->nir, nir_shader_get_entrypoint(prog->nir));
-      if (!st->ctx->SoftFP64 && ((prog->nir->info.bit_sizes_int | prog->nir->info.bit_sizes_float) & 64) &&
+      bool uses_64bit = st_nir_uses_64bit(prog->nir);
+
+      /* The raster position copy of the vertex shader can use doubles that
+       * the vertex shader no longer uses.
+       */
+      if (prog->raster_pos_nir) {
+         nir_shader *raster_pos_nir = prog->raster_pos_nir;
+
+         nir_shader_gather_info(raster_pos_nir,
+                                nir_shader_get_entrypoint(raster_pos_nir));
+         uses_64bit |= st_nir_uses_64bit(raster_pos_nir);
+      }
+
+      if (!st->ctx->SoftFP64 && uses_64bit &&
           (options->lower_doubles_options & nir_lower_fp64_full_software) != 0) {
 
          /* It's not possible to use float64 on GLSL ES, so don't bother trying to
@@ -519,45 +676,13 @@ st_link_glsl_to_nir(struct gl_context *ctx,
                                    shader_program->data->spirv);
 
    for (unsigned i = 0; i < num_shaders; i++) {
-      struct gl_linked_shader *shader = linked_shader[i];
-      nir_shader *nir = shader->Program->nir;
-      mesa_shader_stage stage = shader->Stage;
+      struct gl_program *prog = linked_shader[i]->Program;
 
-      /* Since IO is lowered, we won't need the IO variables from now on.
-       * nir_build_program_resource_list was the last pass that needed them.
-       */
-      NIR_PASS(_, nir, nir_remove_dead_variables,
-               nir_var_shader_in | nir_var_shader_out, NULL);
-
-      /* If there are forms of indirect addressing that the driver
-       * cannot handle, perform the lowering pass.
-       */
-      if (!ctx->screen->shader_caps[stage].indirect_temp_addr ||
-          !ctx->screen->shader_caps[stage].indirect_const_addr) {
-         nir_variable_mode mode = (nir_variable_mode)0;
-
-         mode |= !ctx->screen->shader_caps[stage].indirect_temp_addr ?
-            nir_var_function_temp : (nir_variable_mode)0;
-         mode |= !ctx->screen->shader_caps[stage].indirect_const_addr ?
-            nir_var_uniform | nir_var_mem_ubo | nir_var_mem_ssbo :
-            (nir_variable_mode)0;
-
-         if (mode)
-            nir_lower_indirect_derefs_to_if_else_trees(nir, mode, UINT32_MAX);
+      st_nir_lower_linked_shader(st, shader_program, prog, prog->nir);
+      if (prog->raster_pos_nir) {
+         st_nir_lower_linked_shader(st, shader_program, prog,
+                                    prog->raster_pos_nir);
       }
-
-      /* This needs to run after the initial pass of nir_lower_vars_to_ssa, so
-       * that the buffer indices are constants in nir where they where
-       * constants in GLSL. */
-      NIR_PASS(_, nir, gl_nir_lower_buffers, shader_program);
-
-      NIR_PASS(_, nir, st_nir_lower_wpos_ytransform, shader->Program,
-               st->screen);
-
-      /* needed to lower base_workgroup_id and base_global_invocation_id */
-      struct nir_lower_compute_system_values_options cs_options = {};
-      NIR_PASS(_, nir, nir_lower_system_values);
-      NIR_PASS(_, nir, nir_lower_compute_system_values, &cs_options);
    }
 
    struct shader_info *prev_info = NULL;
@@ -772,7 +897,8 @@ st_finalize_nir(struct st_context *st, struct gl_program *prog,
  * Link a GLSL shader program.  Called via glLinkProgram().
  */
 void
-st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
+st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog,
+               struct gl_shader_link_locks *locks)
 {
    unsigned int i;
    bool spirv = false;
@@ -792,7 +918,7 @@ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
 
       if (!i) {
          spirv = (prog->Shaders[i]->spirv_data != NULL);
-      } else if (spirv && !prog->Shaders[i]->spirv_data) {
+      } else if (spirv != (prog->Shaders[i]->spirv_data != NULL)) {
          /* The GL_ARB_gl_spirv spec adds a new bullet point to the list of
           * reasons LinkProgram can fail:
           *
@@ -826,7 +952,23 @@ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
       prog->SamplersValidated = GL_TRUE;
    }
 
-   if (prog->data->LinkStatus && !st_link_glsl_to_nir(ctx, prog)) {
+#ifdef ENABLE_SHADER_CACHE
+   /* Copied while the attached shaders are locked: the link releases them
+    * before the backend compile, after which another context may free them.
+    */
+   cache_key *cache_keys = NULL;
+   unsigned num_cache_keys = 0;
+   if (ctx->Cache && prog->data->LinkStatus == LINKING_SUCCESS && !spirv) {
+      cache_keys = (cache_key *) malloc(prog->NumShaders * sizeof(cache_key));
+      if (cache_keys)
+         num_cache_keys = prog->NumShaders;
+      for (i = 0; i < num_cache_keys; i++)
+         memcpy(cache_keys[i], prog->Shaders[i]->disk_cache_blake3,
+                sizeof(cache_key));
+   }
+#endif
+
+   if (prog->data->LinkStatus && !st_link_glsl_to_nir(ctx, prog, locks)) {
       prog->data->LinkStatus = LINKING_FAILURE;
    }
 
@@ -834,8 +976,12 @@ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
       _mesa_create_program_resource_hash(prog);
 
    /* Return early if we are loading the shader from on-disk cache */
-   if (prog->data->LinkStatus == LINKING_SKIPPED)
+   if (prog->data->LinkStatus == LINKING_SKIPPED) {
+#ifdef ENABLE_SHADER_CACHE
+      free(cache_keys);
+#endif
       return;
+   }
 
    if (ctx->_Shader->Flags & GLSL_DUMP) {
       if (!prog->data->LinkStatus) {
@@ -849,8 +995,10 @@ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
    }
 
 #ifdef ENABLE_SHADER_CACHE
-   if (prog->data->LinkStatus)
-      shader_cache_write_program_metadata(ctx, prog);
+   if (prog->data->LinkStatus && cache_keys)
+      shader_cache_write_program_metadata(ctx, prog, cache_keys,
+                                          num_cache_keys);
+   free(cache_keys);
 #endif
 }
 

@@ -2,19 +2,10 @@
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * AGX3 scalar SCS load/store encoders and decoders.
- *
- * The supported address-space(5) forms were recovered with controlled Apple
- * G17P/G17S compiler probes.  Four address kinds are represented, spanning
- * every combination Apple's G17P ray-query setup emits: direct-absolute, a
- * scalar register index plus a uniform-register base, a scalar register index
- * plus a register base, and a register base with no index -- each with a
- * signed 16-bit byte displacement.  Loads and stores may move one through four
- * 32-bit components.
- *
- * AGX3c supports W32 vectors and direct, uniform-indexed, and register-base
- * addressing witnessed in Apple's ray setup. Its destination-less traversal
- * epilogue has a separate descriptor and API below.
+ * AGX3 scalar SCS (address-space 5) load/store encoders and decoders.
+ * Supports 1..4 32-bit components across direct, uniform-indexed,
+ * register-indexed, and register-base addressing with signed 16-bit byte
+ * displacement (AGX3C also provides a destination-less traversal epilogue).
  */
 
 #pragma once
@@ -125,9 +116,43 @@ struct agx3_scs_epilogue_desc {
 bool agx3_scs_encode_epilogue(enum agx_isa_encoding enc,
                               const struct agx3_scs_epilogue_desc *desc,
                               uint8_t out[AGX3_SCS_MAX_LENGTH], uint8_t *length);
+
 bool agx3_scs_decode_epilogue(enum agx_isa_encoding enc, const uint8_t *bytes,
                               size_t length,
                               struct agx3_scs_epilogue_desc *out);
+
+/* AGX3b destination-less load, the form every Gen1 leaf program ends with
+ * (agx3_rt_gen1_*_ops.h, and the bodies in agx3_rt_gen1_default.c). As on
+ * AGX3c, f9=0 and f12=0: there is no destination register and no scoreboard
+ * slot, so the access returns nothing to the shader and nothing can wait on
+ * it; f28=1 and f80=1 are its fixed controls. Do not lower it through a GPR
+ * load.
+ *
+ * The address is a 32-bit GPR base plus a signed byte offset. The leaf
+ * programs use that alone (f23=1). With an index (f23=2, f24=1) a 16-bit GPR
+ * is added, shifted left by the address selector as in the ordinary indexed
+ * forms; that operand layout is the AGX3c epilogue's above.
+ *
+ * What the access does to the storage it names is not established. */
+struct agx3_scs_touch_desc {
+   uint16_t base_register; /* 32-bit GPR, half-register units, even */
+   bool has_index;
+   uint16_t index;           /* 16-bit GPR, half-register units */
+   int16_t byte_offset;      /* a multiple of four */
+   uint8_t component_mask;   /* 1, 3 or 15: one, two or four words */
+   uint8_t address_selector; /* 2 or 4 with an index, 0 without */
+   bool index_kill;
+   bool base_kill;
+};
+
+bool agx3_scs_encode_touch(enum agx_isa_encoding enc,
+                           const struct agx3_scs_touch_desc *desc,
+                           uint8_t out[AGX3_SCS_MAX_LENGTH], uint8_t *length);
+
+/* Accept only bytes that a descriptor reproduces exactly; in particular no
+ * ordinary load or store decodes as a touch. */
+bool agx3_scs_decode_touch(enum agx_isa_encoding enc, const uint8_t *bytes,
+                           size_t length, struct agx3_scs_touch_desc *out);
 
 bool agx3_scs_encode_load(enum agx_isa_encoding enc,
                           const struct agx3_scs_desc *desc,

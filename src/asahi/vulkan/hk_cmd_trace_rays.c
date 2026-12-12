@@ -10,7 +10,7 @@
  * indirect forms let one GPU invocation fill in the launch size, because that
  * is the only part that is not known until the command executes.
  *
- * Elsewhere a pipeline is one megakernel; on M5 it has one kernel per
+ * Elsewhere a pipeline is one megakernel; on G17P and M5 it has one kernel per
  * ray-generation group.  Which group a trace runs
  * is named by the raygen shader binding table record, and that record is
  * application memory whose contents are only required to be valid when the
@@ -69,7 +69,7 @@ hk_trace_rays_record(const VkStridedDeviceAddressRegionKHR *raygen,
 static struct hk_ray_tracing_pipeline *
 hk_bound_rt_pipeline(struct hk_cmd_buffer *cmd)
 {
-   struct hk_ray_tracing_pipeline *pipeline = cmd->state.rt.pipeline;
+   struct hk_ray_tracing_pipeline *pipeline = cmd->rt.pipeline;
 
    if (pipeline == NULL ||
        (pipeline->shader == NULL && pipeline->kernel_count == 0)) {
@@ -84,7 +84,7 @@ hk_bound_rt_pipeline(struct hk_cmd_buffer *cmd)
 }
 
 /* The one kernel a trace dispatches without a GPU-side selection: the
- * megakernel, or the only per-raygen kernel of an M5 pipeline. */
+ * megakernel, or the only per-raygen kernel of a G17P/M5 pipeline. */
 static struct hk_api_shader *
 hk_rt_single_kernel(const struct hk_ray_tracing_pipeline *pipeline)
 {
@@ -92,24 +92,7 @@ hk_rt_single_kernel(const struct hk_ray_tracing_pipeline *pipeline)
 }
 
 /*
- * Publish the per-kernel threadgroup counts from the GPU and record one
- * indirect dispatch per kernel.  `record_addr` is the record the kernels will
- * read; `dims_addr` is where the three launch dimensions live right now;
- * `record_dims_addr` is where they must be copied to, or zero when the record
- * already contains them.
- */
-static bool
-hk_m5_rt_single_kick_enabled(void)
-{
-   static int enabled = -1;
-   if (enabled < 0)
-      enabled = debug_get_bool_option("ASAHI_M5_RT_SINGLE_KICK", true);
-   return enabled;
-}
-
-/*
- * Single-kick form of the per-raygen selection on M5 (default; set
- * ASAHI_M5_RT_SINGLE_KICK=0 to record K indirect dispatches instead), shaped like
+ * Single-kick form of the per-raygen selection, used on M5. It is shaped like
  * Metal's indirect command buffers (as the native M5 driver executes them):
  * the host encodes each kernel's direct launch as a template,
  * one select invocation writes the chosen launch into a slot, and the control
@@ -140,9 +123,6 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
 
    /* Template every kernel first: this records no stream words, only each
     * kernel's IOTO program and resource profile. */
-   cmd->m5_rt_state.share = true;
-   cmd->m5_rt_state.state = (struct agx_ptr){0};
-   cmd->m5_rt_state.uniforms = (struct agx_ptr){0};
    bool ok = true;
    for (uint32_t k = 0; k < count && ok; ++k) {
       cmd->m5_rt_capture = (uint8_t *)templates.cpu + T * k;
@@ -153,9 +133,6 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    }
    cmd->m5_rt_capture = NULL;
    cmd->m5_rt_captured = false;
-   cmd->m5_rt_state.share = false;
-   cmd->m5_rt_state.state = (struct agx_ptr){0};
-   cmd->m5_rt_state.uniforms = (struct agx_ptr){0};
    if (!ok)
       return false;
 
@@ -188,13 +165,22 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    }
    cs->current = (uint32_t *)(out + AGX3_CDM_BARRIER_SIZE +
                               AGX3_CDM_STREAM_LINK_SIZE);
+   cs->calls_stream = true;
    cs->stats.cmds++;
-   if (debug_get_bool_option("ASAHI_M5_LAUNCH_DEBUG", false))
-      fprintf(stderr, "M5 single-kick: %u templates, slot 0x%" PRIx64 "\n",
-              count, slot.gpu);
    return true;
 }
 
+/*
+ * Publish the per-kernel threadgroup counts from the GPU and record one
+ * indirect dispatch per kernel.  `record_addr` is the record the kernels will
+ * read; `dims_addr` is where the three launch dimensions live right now;
+ * `record_dims_addr` is where they must be copied to, or zero when the record
+ * already contains them.
+ *
+ * On M5 this is done in a single kick (hk_trace_rays_single_kick()); the
+ * indirect dispatches remain for the other chips and for a pipeline whose
+ * kernels could not be templated.
+ */
 static void
 hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
                                   struct hk_ray_tracing_pipeline *pipeline,
@@ -203,9 +189,6 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
                                   uint64_t dims_addr)
 {
    const uint32_t count = pipeline->kernel_count;
-   if (debug_get_bool_option("ASAHI_M5_LAUNCH_DEBUG", false))
-      fprintf(stderr, "M5 trace rays: %u raygen kernels, single kick %d\n",
-              count, hk_m5_rt_single_kick_enabled());
 
    uint32_t handles[count];
    for (uint32_t k = 0; k < count; ++k)
@@ -217,7 +200,6 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
       return;
 
    if (agx_chip_g17_m5(hk_cmd_buffer_device(cmd)->dev.chip) &&
-       hk_m5_rt_single_kick_enabled() &&
        hk_trace_rays_single_kick(cmd, pipeline, record_addr, record_dims_addr,
                                  dims_addr, handles_addr))
       return;
@@ -232,12 +214,7 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
                                   handles_addr, count,
                                   HK_RT_WORKGROUP_SIZE_X_LOG2);
 
-   /* Exactly one kernel gets threadgroups; the others are empty dispatches.
-    * Let them share one SCS state block (when the device block is disabled)
-    * and one set of traversal uniforms and AS table. */
-   cmd->m5_rt_state.share = true;
-   cmd->m5_rt_state.state = (struct agx_ptr){0};
-   cmd->m5_rt_state.uniforms = (struct agx_ptr){0};
+   /* Exactly one kernel gets threadgroups; the others are empty dispatches. */
    for (uint32_t k = 0; k < count; ++k) {
       const uint64_t group_count_addr =
          groups_addr + k * sizeof(VkDispatchIndirectCommand);
@@ -246,9 +223,6 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
                            group_count_addr,
                            agx_grid_indirect(group_count_addr));
    }
-   cmd->m5_rt_state.share = false;
-   cmd->m5_rt_state.state = (struct agx_ptr){0};
-   cmd->m5_rt_state.uniforms = (struct agx_ptr){0};
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -260,6 +234,7 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
                    uint32_t width, uint32_t height, uint32_t depth)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    struct hk_ray_tracing_pipeline *pipeline = hk_bound_rt_pipeline(cmd);
    if (!pipeline)
@@ -347,6 +322,7 @@ hk_CmdTraceRaysIndirectKHR(
    VkDeviceAddress indirectDeviceAddress)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    struct hk_ray_tracing_pipeline *pipeline = hk_bound_rt_pipeline(cmd);
    if (!pipeline)
@@ -373,6 +349,7 @@ hk_CmdTraceRaysIndirect2KHR(VkCommandBuffer commandBuffer,
                             VkDeviceAddress indirectDeviceAddress)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    struct hk_ray_tracing_pipeline *pipeline = hk_bound_rt_pipeline(cmd);
    if (!pipeline)
@@ -391,6 +368,5 @@ hk_CmdSetRayTracingPipelineStackSizeKHR(VkCommandBuffer commandBuffer,
    /* Each kernel's stack is static scratch inside its compiled binary, sized
     * at pipeline creation for maxPipelineRayRecursionDepth.  A dynamic size
     * cannot shrink it and must not grow it, so this is deliberately a no-op
-    * rather than a partial implementation.  Documented in
-    * docs/G17P_RAYTRACING_PIPELINE_ABI.md. */
+    * rather than a partial implementation. */
 }

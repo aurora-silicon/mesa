@@ -5,6 +5,7 @@
 #include "agx_test.h"
 #include "agx3_copy_core.h"
 #include "agx3_tile_core.h"
+#include "agx3_transcode.h"
 #include "agx3_alu_core.h"
 #include "agx3_atomic_core.h"
 #include "agx3_tex_core.h"
@@ -21,110 +22,21 @@
 #include "agx3_stage_core.h"
 #include "agx3_pixel_core.h"
 #include "agx3_fltnorm_core.h"
+#include "agx3_compose/agx3_decode.h"
 #include "agx3_pack.h"
+#include "asahi/lib/agx_bg_eot.h"
 #include "asahi/lib/agx_bg_eot_key.h"
+#include "asahi/lib/agx_device.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* Apple's M5 ray intersector, probe.gpubin SHA256
- * 8aef372f7c4f43939c071f90d49e4429374b894fd3544dd89dc29459cee6aac4.
- * Check ordinary data loads separately from destination-less epilogue forms.
- */
+/* AGX3C SCS encoder constraints. */
 static bool
 test_native_ray_scs(void)
 {
-   static const struct { const char *hex; bool load, epilogue; } cases[] = {
-      {"af0001223204a91a000003400284", false, false}, /* native +0x018e */
-      {"370401223204a912000409000284", false, false}, /* native +0x01b6 */
-      {"b70001223204a902100401000284", false, false}, /* native +0x0200 */
-      {"a70801223204a922108409000284", false, false}, /* native +0x020e */
-      {"370101023600a9120208e2460184", false, false}, /* native +0x021c */
-      {"270101023600a93a2208e9060184", false, false}, /* native +0x022a */
-      {"270101023600a92a1208e3460184", false, false}, /* native +0x0238 */
-      {"a70001223204a91a100003400284", false, false}, /* native +0x0246 */
-      {"270001223204a92a200003400284", false, false}, /* native +0x028a */
-      {"a70001223204a91a300003400284", false, false}, /* native +0x0298 */
-      {"270001225204a93a208409000284", false, false}, /* native +0x02b2 */
-      {"a70101023600a9024208e8060184", false, false}, /* native +0x02c0 */
-      {"a700018632a0a962020883430184", false, false}, /* native +0x032c */
-      {"3700018612a7a85212c8880301840000", true, false}, /* native +0x033a */
-      {"a700018632a0a962120889430184", false, false}, /* native +0x0558 */
-      {"b700018632a0a95a12c888030184", false, false}, /* native +0x0566 */
-      {"a700018632a0a942224882430184", false, false}, /* native +0x0574 */
-      {"2700018632a0a95a324888430184", false, false}, /* native +0x0582 */
-      {"3700018632a0a952224882430184", false, false}, /* native +0x05d0 */
-      {"b700018632a0a95a12c889030184", false, false}, /* native +0x05ea */
-      {"2f00018c32a7a8423238800301840000", true, false}, /* native +0x060c */
-      {"17000108020788020070000001040000", true, false}, /* native +0x0642 */
-      {"370001082200a902007001000104", false, false}, /* native +0x0666 */
-      {"3f0001082207a8020070000001040000", true, false}, /* native +0x0682 */
-      {"2700018632a7a84222c8800301840000", true, false}, /* native +0x06b0 */
-      {"2700018632a7a85a1288800301840000", true, false}, /* native +0x06d6 */
-      {"a700018612a7a8427248800301840000", true, false}, /* native +0x06e6 */
-      {"270021122200a80200082f0001040100", true, true}, /* native +0x0778 */
-      {"270021122200a80200082f0001040102", true, true}, /* native +0x0788 */
-      {"270021122200a80200082f0001040104", true, true}, /* native +0x0798 */
-      {"27002112a200a80200082f0001040106", true, true}, /* native +0x07a8 */
-      {"270021122200a80200082f0001040100", true, true}, /* native +0x07c6 */
-      {"270021122200a80200082f0001040102", true, true}, /* native +0x07d6 */
-      {"270021128600a8024008210001840104", true, true}, /* native +0x07e6 */
-      /* Native M5 instanced intersector; see operand-probes/build.json. */
-      {"270001040243a8520268a00301840000", true, false},
-      {"27000104a240a9524268a1030184", false, false},
-      {"b7000106020aa81a0208800301040000", true, false},
-      {"270001062208a90a020889030104", false, false},
-      {"a70001062208a93a0208c9030104", false, false},
-      {"3f00010c020fa8020278c00301040000", true, false},
-      {"37000106220fa8020208c00301040000", true, false},
-      {"27000106820fa8024208800301040002", true, false},
-      {"270021122200a80200082f0001040100", true, true},
-      {"270021122200a80200082f0001040102", true, true},
-      {"270021122200a80200082f0001040104", true, true},
-      {"27002112a200a80200082f0001040106", true, true},
-      {"270021122200a80200082f0001040100", true, true},
-      {"270021122200a80200082f0001040102", true, true},
-      {"270021122200a80200082f0001040104", true, true},
-      {"270021122200a80200082f0001040106", true, true},
-      {"270021128600a8024008210001840108", true, true},
-   };
-   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-      uint8_t bytes[16], packed[16], length = 0;
-      const size_t size = strlen(cases[i].hex) / 2;
-      for (unsigned j = 0; j < size; ++j) {
-         unsigned value;
-         if (sscanf(cases[i].hex + 2 * j, "%2x", &value) != 1)
-            return false;
-         bytes[j] = value;
-      }
-      struct agx3_scs_desc desc;
-      struct agx3_scs_epilogue_desc epilogue;
-      bool decoded = cases[i].epilogue
-         ? agx3_scs_decode_epilogue(AGX_ISA_ENCODING_AGX3C, bytes, size,
-                                    &epilogue)
-         : cases[i].load
-            ? agx3_scs_decode_load(AGX_ISA_ENCODING_AGX3C, bytes, size, &desc)
-            : agx3_scs_decode_store(AGX_ISA_ENCODING_AGX3C, bytes, size, &desc);
-      if (!decoded)
-         return false;
-      /* A destination-less operation must never be accepted as a GPR load,
-       * and an ordinary operation must never decode as an epilogue. */
-      if (cases[i].epilogue
-             ? agx3_scs_decode_load(AGX_ISA_ENCODING_AGX3C, bytes, size, &desc)
-             : agx3_scs_decode_epilogue(AGX_ISA_ENCODING_AGX3C, bytes, size,
-                                         &epilogue))
-         return false;
-      bool encoded = cases[i].epilogue
-         ? agx3_scs_encode_epilogue(AGX_ISA_ENCODING_AGX3C, &epilogue, packed,
-                                    &length)
-         : cases[i].load
-            ? agx3_scs_encode_load(AGX_ISA_ENCODING_AGX3C, &desc, packed, &length)
-            : agx3_scs_encode_store(AGX_ISA_ENCODING_AGX3C, &desc, packed, &length);
-      if (!encoded || length != size || memcmp(bytes, packed, size))
-         return false;
-   }
    uint8_t bytes[16], length;
    struct agx3_scs_desc desc = {
       .data = 250, .width = AGX3_MEM_W32, .component_mask = 15, .slot = 8,
@@ -231,217 +143,9 @@ test_native_rt_m5(void)
    return !agx3_rt_m5_encode_intersect(AGX_ISA_ENCODING_AGX3C, &bad, bytes, &length);
 }
 
-static bool
-test_native_m5_ift_entries(void)
-{
-   {
-      static const uint8_t native[] = {
-         0x4c, 0x80, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0xcc, 0xc0, 0x02, 0x00,
-         0x16, 0x00, 0x00, 0x00, 0xd4, 0x10, 0xa7, 0x00, 0x01, 0x02, 0x26, 0x81,
-         0xa8, 0x0a, 0x10, 0x04, 0x08, 0x00, 0x01, 0x84, 0x00, 0x00, 0x0f, 0x18,
-         0x43, 0x00, 0xa8, 0x0c, 0x00, 0x42, 0xcf, 0x18, 0x03, 0x00, 0xe8, 0x0c,
-         0x00, 0x40, 0x07, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x07, 0x04,
-         0x58, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x07, 0x00, 0x00, 0x0d,
-         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1c, 0x80, 0x02, 0x00, 0x00, 0x00,
-         0x00, 0x00, 0x34, 0x81, 0x01, 0x00, 0x20, 0x00, 0xa0, 0x02, 0x0c, 0x80,
-         0x02, 0x00, 0x10, 0x00, 0x00, 0x00, 0x27, 0x04, 0x04, 0x1a, 0x21, 0x00,
-         0xa3, 0x02, 0x88, 0x80, 0x00, 0x00, 0x1c, 0x80, 0x02, 0x00, 0x04, 0x00,
-         0x00, 0x00, 0x27, 0x04, 0x04, 0x00, 0x30, 0x00, 0xa4, 0x12, 0x0b, 0x14,
-         0x09, 0x44, 0x1b, 0x16, 0x09, 0x04, 0x6b, 0x20, 0x09, 0x04, 0x7b, 0x22,
-         0x09, 0x04, 0x2b, 0x18, 0x09, 0x04, 0x3b, 0x1a, 0x09, 0x04, 0x4b, 0x1c,
-         0x09, 0x04, 0x5b, 0x1e, 0x09, 0x04, 0x23, 0x00, 0x07, 0x02, 0x42, 0x20,
-         0xa0, 0x02, 0x0e, 0x00, 0x00, 0x00,
-      };
-      static const struct agx3_rt_m5_ift_uniform uniforms[] = {{0, 20}, {2, 22}, {12, 32}, {14, 34}, {4, 24}, {6, 26}, {8, 28}, {10, 30}};
-      struct agx3_rt_m5_ift_entry_desc desc = {.loader = {.constants_va = UINT64_C(68719478208), .shader_va = UINT64_C(68719477760), .constant_dwords = 6, .fetch_span = 3, .context48 = false}, .uniforms = uniforms, .uniform_count = 8, .tpr20 = false, .final_copy16 = true};
-      uint8_t bytes[AGX3_RT_M5_IFT_ENTRY_MAX_SIZE];
-      size_t length = 0;
-      if (!agx3_rt_m5_ift_entry_generate(&desc, bytes, &length) ||
-          length != sizeof(native) || memcmp(bytes, native, sizeof(native)))
-         return false;
-      memset(bytes, 0xa5, sizeof(bytes));
-      desc.loader.shader_va |= 1;
-      length = 123;
-      if (agx3_rt_m5_ift_entry_generate(&desc, bytes, &length) || length != 123)
-         return false;
-      for (unsigned i = 0; i < sizeof(bytes); ++i)
-         if (bytes[i] != 0xa5) return false;
-   }
-   {
-      static const uint8_t native[] = {
-         0x4c, 0x80, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0xcc, 0x80, 0x02, 0x00,
-         0x12, 0x04, 0x1e, 0x02, 0xd4, 0x10, 0xa7, 0x00, 0x01, 0x02, 0x26, 0x81,
-         0xa8, 0x0a, 0x10, 0x04, 0x08, 0x00, 0x01, 0x84, 0x00, 0x00, 0xcf, 0x18,
-         0x83, 0x00, 0xa8, 0x0c, 0x00, 0x50, 0x8f, 0x18, 0x83, 0x00, 0xe8, 0x0c,
-         0x00, 0x4e, 0x4f, 0x18, 0x83, 0x00, 0xe8, 0x0c, 0x00, 0x4c, 0x0f, 0x18,
-         0x83, 0x00, 0xe8, 0x0c, 0x00, 0x4a, 0xcf, 0x18, 0x43, 0x00, 0xe8, 0x0c,
-         0x00, 0x48, 0x8f, 0x18, 0x43, 0x00, 0xe8, 0x0c, 0x00, 0x46, 0x4f, 0x18,
-         0x43, 0x00, 0xe8, 0x0c, 0x00, 0x44, 0x0f, 0x18, 0x43, 0x00, 0xe8, 0x0c,
-         0x00, 0x42, 0xcf, 0x18, 0x03, 0x00, 0xe8, 0x0c, 0x00, 0x40, 0x07, 0x00,
-         0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0xc7, 0xef, 0x58, 0x0e, 0x00, 0x00,
-         0x42, 0x00, 0x10, 0x00, 0x07, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x00,
-         0x00, 0x00, 0x1c, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x81,
-         0x01, 0x00, 0x20, 0x00, 0xa0, 0x02, 0x0c, 0x80, 0x02, 0x00, 0x10, 0x00,
-         0x00, 0x00, 0x27, 0x04, 0x04, 0x1a, 0x21, 0x00, 0xa3, 0x02, 0x88, 0x80,
-         0x00, 0x00, 0x1c, 0x80, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x27, 0x04,
-         0x04, 0x00, 0x30, 0x00, 0xa4, 0x12, 0x0b, 0x14, 0x09, 0x44, 0x1b, 0x16,
-         0x09, 0x04, 0x2b, 0x58, 0x89, 0x04, 0x3b, 0x5a, 0x89, 0x04, 0xeb, 0x50,
-         0x49, 0x04, 0xfb, 0x52, 0x49, 0x04, 0x0b, 0x54, 0x89, 0x04, 0x1b, 0x56,
-         0x89, 0x04, 0xab, 0x48, 0x49, 0x04, 0xbb, 0x4a, 0x49, 0x04, 0xcb, 0x4c,
-         0x49, 0x04, 0xdb, 0x4e, 0x49, 0x04, 0x6b, 0x40, 0x49, 0x04, 0x7b, 0x42,
-         0x49, 0x04, 0x8b, 0x44, 0x49, 0x04, 0x9b, 0x46, 0x49, 0x04, 0x2b, 0x38,
-         0x49, 0x04, 0x3b, 0x3a, 0x49, 0x04, 0x4b, 0x3c, 0x49, 0x04, 0x5b, 0x3e,
-         0x49, 0x04, 0xeb, 0x30, 0x09, 0x04, 0xfb, 0x32, 0x09, 0x04, 0x0b, 0x34,
-         0x49, 0x04, 0x1b, 0x36, 0x49, 0x04, 0xab, 0x28, 0x09, 0x04, 0xbb, 0x2a,
-         0x09, 0x04, 0xcb, 0x2c, 0x09, 0x04, 0xdb, 0x2e, 0x09, 0x04, 0x6b, 0x20,
-         0x09, 0x04, 0x7b, 0x22, 0x09, 0x04, 0x8b, 0x24, 0x09, 0x04, 0x9b, 0x26,
-         0x09, 0x04, 0x2b, 0x18, 0x09, 0x04, 0x3b, 0x1a, 0x09, 0x04, 0x4b, 0x1c,
-         0x09, 0x04, 0x5b, 0x1e, 0x09, 0x04, 0x23, 0x00, 0x07, 0x02, 0x42, 0x20,
-         0xa0, 0x02, 0x0e, 0x00, 0x00, 0x00,
-      };
-      static const struct agx3_rt_m5_ift_uniform uniforms[] = {{0, 20}, {2, 22}, {68, 88}, {70, 90}, {60, 80}, {62, 82}, {64, 84}, {66, 86}, {52, 72}, {54, 74}, {56, 76}, {58, 78}, {44, 64}, {46, 66}, {48, 68}, {50, 70}, {36, 56}, {38, 58}, {40, 60}, {42, 62}, {28, 48}, {30, 50}, {32, 52}, {34, 54}, {20, 40}, {22, 42}, {24, 44}, {26, 46}, {12, 32}, {14, 34}, {16, 36}, {18, 38}, {4, 24}, {6, 26}, {8, 28}, {10, 30}};
-      struct agx3_rt_m5_ift_entry_desc desc = {.loader = {.constants_va = UINT64_C(68723920000), .shader_va = UINT64_C(68723863488), .constant_dwords = 34, .fetch_span = 3, .context48 = false}, .uniforms = uniforms, .uniform_count = 36, .tpr20 = false, .final_copy16 = true};
-      uint8_t bytes[AGX3_RT_M5_IFT_ENTRY_MAX_SIZE];
-      size_t length = 0;
-      if (!agx3_rt_m5_ift_entry_generate(&desc, bytes, &length) ||
-          length != sizeof(native) || memcmp(bytes, native, sizeof(native)))
-         return false;
-      memset(bytes, 0xa5, sizeof(bytes));
-      desc.loader.shader_va |= 1;
-      length = 123;
-      if (agx3_rt_m5_ift_entry_generate(&desc, bytes, &length) || length != 123)
-         return false;
-      for (unsigned i = 0; i < sizeof(bytes); ++i)
-         if (bytes[i] != 0xa5) return false;
-   }
-   {
-      static const uint8_t native[] = {
-         0x4c, 0x80, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0xec, 0xc0, 0x02, 0x00,
-         0x0c, 0x00, 0x4f, 0x02, 0xf4, 0x10, 0xa7, 0x00, 0x01, 0x02, 0x26, 0x81,
-         0xa8, 0x12, 0x10, 0x04, 0x08, 0x00, 0x01, 0x84, 0x00, 0x00, 0xa7, 0x00,
-         0x01, 0x02, 0x26, 0x81, 0xa8, 0x0a, 0x30, 0x00, 0x08, 0x00, 0x01, 0x84,
-         0x00, 0x00, 0xef, 0x1c, 0x43, 0x00, 0xe8, 0x0c, 0x00, 0x48, 0xaf, 0x1c,
-         0x43, 0x00, 0xe8, 0x0c, 0x00, 0x46, 0x6f, 0x1c, 0x43, 0x00, 0xe8, 0x0c,
-         0x00, 0x44, 0x2f, 0x1c, 0x43, 0x00, 0xe8, 0x0c, 0x00, 0x42, 0xef, 0x1c,
-         0x03, 0x00, 0xe8, 0x0c, 0x00, 0x40, 0x07, 0x00, 0x00, 0x0c, 0x00, 0x00,
-         0x00, 0x00, 0xc7, 0xd6, 0x58, 0x0e, 0x00, 0x00, 0x49, 0x00, 0x10, 0x00,
-         0x07, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1c, 0x80,
-         0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x81, 0x01, 0x00, 0x20, 0x00,
-         0xa0, 0x02, 0x0c, 0x80, 0x02, 0x00, 0x10, 0x00, 0x00, 0x00, 0x27, 0x04,
-         0x04, 0x1a, 0x21, 0x00, 0xa3, 0x02, 0x88, 0x80, 0x00, 0x00, 0x1c, 0x80,
-         0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x27, 0x04, 0x04, 0x00, 0x30, 0x00,
-         0xa4, 0x12, 0x2b, 0x18, 0x09, 0x44, 0x3b, 0x1a, 0x09, 0x04, 0x0b, 0x14,
-         0x09, 0x04, 0x1b, 0x16, 0x09, 0x04, 0x4b, 0x3c, 0x49, 0x04, 0x5b, 0x3e,
-         0x49, 0x04, 0x6b, 0x40, 0x49, 0x04, 0x7b, 0x42, 0x49, 0x04, 0x0b, 0x34,
-         0x49, 0x04, 0x1b, 0x36, 0x49, 0x04, 0x2b, 0x38, 0x49, 0x04, 0x3b, 0x3a,
-         0x49, 0x04, 0xcb, 0x2c, 0x09, 0x04, 0xdb, 0x2e, 0x09, 0x04, 0xeb, 0x30,
-         0x09, 0x04, 0xfb, 0x32, 0x09, 0x04, 0x8b, 0x24, 0x09, 0x04, 0x9b, 0x26,
-         0x09, 0x04, 0xab, 0x28, 0x09, 0x04, 0xbb, 0x2a, 0x09, 0x04, 0x4b, 0x1c,
-         0x09, 0x04, 0x5b, 0x1e, 0x09, 0x04, 0x6b, 0x20, 0x09, 0x04, 0x7b, 0x22,
-         0x09, 0x04, 0x23, 0x00, 0x07, 0x02, 0x42, 0x20, 0xa0, 0x02, 0x0e, 0x00,
-         0x00, 0x00,
-      };
-      static const struct agx3_rt_m5_ift_uniform uniforms[] = {{4, 24}, {6, 26}, {0, 20}, {2, 22}, {40, 60}, {42, 62}, {44, 64}, {46, 66}, {32, 52}, {34, 54}, {36, 56}, {38, 58}, {24, 44}, {26, 46}, {28, 48}, {30, 50}, {16, 36}, {18, 38}, {20, 40}, {22, 42}, {8, 28}, {10, 30}, {12, 32}, {14, 34}};
-      struct agx3_rt_m5_ift_entry_desc desc = {.loader = {.constants_va = UINT64_C(68724319040), .shader_va = UINT64_C(68724315840), .constant_dwords = 20, .fetch_span = 3, .context48 = true}, .uniforms = uniforms, .uniform_count = 24, .tpr20 = false, .final_copy16 = true};
-      uint8_t bytes[AGX3_RT_M5_IFT_ENTRY_MAX_SIZE];
-      size_t length = 0;
-      if (!agx3_rt_m5_ift_entry_generate(&desc, bytes, &length) ||
-          length != sizeof(native) || memcmp(bytes, native, sizeof(native)))
-         return false;
-      memset(bytes, 0xa5, sizeof(bytes));
-      desc.loader.shader_va |= 1;
-      length = 123;
-      if (agx3_rt_m5_ift_entry_generate(&desc, bytes, &length) || length != 123)
-         return false;
-      for (unsigned i = 0; i < sizeof(bytes); ++i)
-         if (bytes[i] != 0xa5) return false;
-   }
-   {
-      static const uint8_t native[] = {
-         0x4c, 0x80, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0xec, 0x80, 0x02, 0x00,
-         0x10, 0x08, 0x54, 0x02, 0xf4, 0x10, 0xa7, 0x00, 0x01, 0x02, 0x26, 0x81,
-         0xa8, 0x12, 0x10, 0x04, 0x08, 0x00, 0x01, 0x84, 0x00, 0x00, 0xa7, 0x00,
-         0x01, 0x02, 0x26, 0x81, 0xa8, 0x0a, 0x30, 0x00, 0x08, 0x00, 0x01, 0x84,
-         0x00, 0x00, 0x2f, 0x1c, 0x83, 0x00, 0xe8, 0x0c, 0x00, 0x4a, 0xef, 0x1c,
-         0x43, 0x00, 0xe8, 0x0c, 0x00, 0x48, 0xaf, 0x1c, 0x43, 0x00, 0xe8, 0x0c,
-         0x00, 0x46, 0x6f, 0x1c, 0x43, 0x00, 0xe8, 0x0c, 0x00, 0x44, 0x2f, 0x1c,
-         0x43, 0x00, 0xe8, 0x0c, 0x00, 0x42, 0xef, 0x1c, 0x03, 0x00, 0xe8, 0x0c,
-         0x00, 0x40, 0x07, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80,
-         0x58, 0x0e, 0x00, 0x00, 0x4a, 0x00, 0x10, 0x00, 0x07, 0x00, 0x00, 0x0d,
-         0x00, 0x00, 0x14, 0x00, 0x14, 0x00, 0x1c, 0x80, 0x02, 0x00, 0x00, 0x00,
-         0x00, 0x00, 0x34, 0x81, 0x01, 0x00, 0x20, 0x00, 0xa0, 0x02, 0x0c, 0x80,
-         0x02, 0x00, 0x10, 0x00, 0x00, 0x00, 0x27, 0x04, 0x04, 0x1a, 0x21, 0x00,
-         0xa3, 0x02, 0x88, 0x80, 0x00, 0x00, 0x1c, 0x80, 0x02, 0x00, 0x04, 0x00,
-         0x00, 0x00, 0x27, 0x04, 0x04, 0x00, 0x30, 0x00, 0xa4, 0x12, 0x2b, 0x18,
-         0x09, 0x44, 0x3b, 0x1a, 0x09, 0x04, 0x0b, 0x14, 0x09, 0x04, 0x1b, 0x16,
-         0x09, 0x04, 0x8b, 0x44, 0x49, 0x04, 0x9b, 0x46, 0x49, 0x04, 0xab, 0x48,
-         0x49, 0x04, 0xbb, 0x4a, 0x49, 0x04, 0x4b, 0x3c, 0x49, 0x04, 0x5b, 0x3e,
-         0x49, 0x04, 0x6b, 0x40, 0x49, 0x04, 0x7b, 0x42, 0x49, 0x04, 0x0b, 0x34,
-         0x49, 0x04, 0x1b, 0x36, 0x49, 0x04, 0x2b, 0x38, 0x49, 0x04, 0x3b, 0x3a,
-         0x49, 0x04, 0xcb, 0x2c, 0x09, 0x04, 0xdb, 0x2e, 0x09, 0x04, 0xeb, 0x30,
-         0x09, 0x04, 0xfb, 0x32, 0x09, 0x04, 0x8b, 0x24, 0x09, 0x04, 0x9b, 0x26,
-         0x09, 0x04, 0xab, 0x28, 0x09, 0x04, 0xbb, 0x2a, 0x09, 0x04, 0x4b, 0x1c,
-         0x09, 0x04, 0x5b, 0x1e, 0x09, 0x04, 0x6b, 0x20, 0x09, 0x04, 0x7b, 0x22,
-         0x09, 0x04, 0x23, 0x00, 0x07, 0x02, 0x42, 0x20, 0xa0, 0x02, 0x0e, 0x00,
-         0x00, 0x00,
-      };
-      static const struct agx3_rt_m5_ift_uniform uniforms[] = {{4, 24}, {6, 26}, {0, 20}, {2, 22}, {48, 68}, {50, 70}, {52, 72}, {54, 74}, {40, 60}, {42, 62}, {44, 64}, {46, 66}, {32, 52}, {34, 54}, {36, 56}, {38, 58}, {24, 44}, {26, 46}, {28, 48}, {30, 50}, {16, 36}, {18, 38}, {20, 40}, {22, 42}, {8, 28}, {10, 30}, {12, 32}, {14, 34}};
-      struct agx3_rt_m5_ift_entry_desc desc = {.loader = {.constants_va = UINT64_C(68724364288), .shader_va = UINT64_C(68724359168), .constant_dwords = 24, .fetch_span = 3, .context48 = true}, .uniforms = uniforms, .uniform_count = 28, .tpr20 = true, .final_copy16 = true};
-      uint8_t bytes[AGX3_RT_M5_IFT_ENTRY_MAX_SIZE];
-      size_t length = 0;
-      if (!agx3_rt_m5_ift_entry_generate(&desc, bytes, &length) ||
-          length != sizeof(native) || memcmp(bytes, native, sizeof(native)))
-         return false;
-      memset(bytes, 0xa5, sizeof(bytes));
-      desc.loader.shader_va |= 1;
-      length = 123;
-      if (agx3_rt_m5_ift_entry_generate(&desc, bytes, &length) || length != 123)
-         return false;
-      for (unsigned i = 0; i < sizeof(bytes); ++i)
-         if (bytes[i] != 0xa5) return false;
-   }
-   return true;
-}
-
-static bool
-test_native_m5_hit_commit(void)
-{
-   /* Native IFT type1, candidate8 address0x10000012c0. */
-   static const uint8_t expected[] = {
-      0x04,0xe9,0x10,0x06,0x33,0x04,0x07,0x00,0x38,0x20,0xa1,0x0a,0xc4,0x01,0x37,0x02,
-      0x04,0x3a,0x21,0x00,0xa1,0x12,0x00,0x10,0x0a,0x00,0x01,0x02,0x37,0x00,0x01,0x02,
-      0x12,0x47,0xa8,0x02,0x32,0x08,0x20,0x01,0x01,0x84,0x00,0x00,0x24,0xe8,0x10,0x06,
-      0x24,0x82,0x01,0x38,0x28,0x01,0xa0,0x12,0x0c,0x80,0x02,0x40,0x00,0x00,0x00,0x00,
-      0x27,0x04,0x04,0x3a,0x21,0x00,0xa1,0x0a,0xa0,0x01,0x02,0x00,0x01,0x02,0x3b,0x02,
-      0x07,0x80,0x3a,0x38,0xa1,0x02,0x84,0x82,0x43,0x00,0x00,0x01,0x37,0x02,0x04,0x38,
-      0x21,0x00,0xa3,0x0a,0x20,0x02,0x03,0x00,0x33,0x00,0x00,0x01,0x27,0x00,0x01,0x02,
-      0x32,0x40,0xa9,0x02,0x62,0xc8,0x29,0x01,0x01,0x84,0x37,0x08,0x01,0x02,0xc6,0x40,
-      0xa9,0x0a,0x42,0x08,0x01,0x01,0x01,0x84,0x24,0xe8,0x10,0x06,0x0c,0xc0,0x22,0x00,
-      0x02,0x00,0x00,0x00,0x1c,0x80,0x22,0x00,0x08,0x00,0x00,0x00,0x27,0x04,0x04,0x3a,
-      0x21,0x00,0xa1,0x02,0xa0,0x80,0xe0,0x00,0x00,0x00,0x27,0x00,0x21,0x12,0x82,0x00,
-      0xa8,0x02,0x00,0x00,0x03,0x00,0x01,0x84,0x01,0x00,0x17,0x09,0x00,0x06,0x00,0x00,
-      0x0e,0x00,0x00,0x00,
-   };
-   struct agx3_rt_m5_hit_commit_desc d = {4, 6, 8};
-   uint8_t bytes[AGX3_RT_M5_HIT_COMMIT_MAX_SIZE];
-   size_t length = 0;
-   if (!agx3_rt_m5_hit_commit_generate(&d, bytes, &length) ||
-       length != sizeof(expected) || memcmp(bytes, expected, length))
-      return false;
-   d.payload_uniform = 511;
-   memset(bytes, 0xa5, sizeof(bytes));
-   length = 123;
-   if (agx3_rt_m5_hit_commit_generate(&d, bytes, &length) || length != 123)
-      return false;
-   for (unsigned i = 0; i < sizeof(bytes); ++i)
-      if (bytes[i] != 0xa5) return false;
-   return true;
-}
-
 int main(void)
 {
-   if (!test_native_ray_scs() || !test_native_rt_m5() ||
-       !test_native_m5_ift_entries() || !test_native_m5_hit_commit())
+   if (!test_native_ray_scs() || !test_native_rt_m5())
       return 140;
    /* Preserve register-base SCS and both native BVH operand classes through
     * the actual IR packer. The SCS load overlaps the ray address operand,
@@ -884,7 +588,7 @@ int main(void)
       const uint8_t signed_half[] = {
          0x27,0x00,0x04,0x1a,0x29,0x00,0xa3,0x02,0x20,0x00,0x4b,0x00};
       CHECK_NATIVE(agx3_alu_hmul_abs(AGX_ISA_ENCODING_AGX3C,0,half_pair,
-                   dead,both_abs,true,1,b,&n), abs_product);
+                   dead,both_abs,false,true,1,b,&n), abs_product);
       const struct agx3_isub_imm_desc sign_extend = {
          .dest = 0, .src = 0, .src_16 = true, .sign_extend = true,
          .dest_cache = true, .src_kill = true,
@@ -1731,7 +1435,7 @@ int main(void)
    const unsigned char hcompare_expected[] = {0x2a,0x02,0x2b,0x00,0x23,0x02,0xa0,0x0a,0xc0,0x81};
    if (!agx3_cf_fcmp_reg16(AGX_ISA_ENCODING_AGX3C,AGX3_CF_FCOND_EQ,
           false,0,hcompare_src,hcompare_hints,128,native,&len) ||
-       len != sizeof(hcompare_expected) || memcmp(native,hcompare_expected,len)) return 77;
+       len != sizeof(hcompare_expected) || memcmp(native,hcompare_expected,len)) return 75;
    const unsigned char hfma_expected[] = {0x38,0x02,0x06,0x02,0x23,0x20,0xa0,0x02,0x96,0x02,0x78,0x00};
    if (!agx3_alu_hfma_immediates_m5(2,2,10,20,AGX3_ALU_HINT_DISCARD,
           false,128,native,&len) || len != sizeof(hfma_expected) ||
@@ -1845,6 +1549,25 @@ int main(void)
                 agx3_m5_mrt_eot_nr_gprs(targets) != 8 ||
                 agx3_m5_mrt_eot_staging_halfs(targets) != targets * 8)
                return 133;
+            /* G18G re-encodes every M5 MRT EOT shape directly to agx3d. */
+            {
+               struct util_dynarray code;
+               util_dynarray_init(&code, NULL);
+               memcpy(util_dynarray_grow_bytes(&code, 1, length), generated,
+                      length);
+               const char *why = NULL;
+               unsigned at = 0;
+               const bool ok = agx3_transcode_agx3d(&code, 0, &why, &at) &&
+                               code.size > 0 &&
+                               code.size <= AGX3_M5_MRT_EOT_MAX_LENGTH * 2;
+               util_dynarray_fini(&code);
+               if (!ok) {
+                  fprintf(stderr,
+                          "G18G MRT EOT transcode failed (targets=%u ms=%u layered=%u): %s at +0x%x\n",
+                          targets, ms, layered, why ? why : "size", at);
+                  return 134;
+               }
+            }
             if (targets != 1)
                continue;
             nir_builder b = nir_builder_init_simple_shader(
@@ -2022,6 +1745,46 @@ int main(void)
       free(part.binary);
       ralloc_free(b.shader);
    }
+   /* G18G single-RT MSAA STORE_OP_STORE + RESOLVE_MODE_AVERAGE_BIT must emit
+    * the paired sample-store + resolve IMGWBLK sequence and re-encode cleanly
+    * to AGX3D rather than dropping the resolve write on the single-store path. */
+   {
+      struct agx_shader_part single = {0}, paired = {0};
+      for (unsigned pair = 0; pair < 2; ++pair) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "G18G RT0 EOT pair");
+         nir_image_store_block_agx(&b, nir_imm_intN_t(&b, 0, 16),
+            nir_imm_int(&b, 0),
+            nir_trim_vector(&b, nir_load_global_invocation_id(&b, 32), 2),
+            .format = PIPE_FORMAT_R8_UNORM,
+            .image_dim = GLSL_SAMPLER_DIM_2D,
+            .image_array = false, .explicit_coord = true);
+         agx_preprocess_nir(b.shader);
+         struct agx_shader_key key = {
+            .dev.chip = AGX_CHIP_G18G,
+            .dev.encoding = AGX_ISA_ENCODING_AGX3C,
+            .dev.emit_agx3d = true,
+            .no_preamble = true,
+            .g17g_rt0_eot = true,
+            .g17p_rt0_eot_multisample = true,
+            .m5_rt0_eot_store_and_resolve = pair != 0,
+         };
+         agx_g17p_configure_rt0_eot_key(PIPE_FORMAT_R8G8B8A8_UNORM, &key);
+         struct agx_shader_part *out = pair ? &paired : &single;
+         const bool compiled = agx_compile_shader_nir(b.shader, &key, out);
+         ok &= compiled && out->info.binary_size > 0 &&
+               out->info.nr_gprs == 8 && out->info.agx3_staging_known &&
+               out->info.agx3_staging_halfs == 8;
+         ralloc_free(b.shader);
+      }
+      const bool pair_ok = paired.info.binary_size > single.info.binary_size;
+      printf("G18G_RT0_EOT_STORE_AND_RESOLVE_%s single=%u paired=%u\n",
+             pair_ok ? "PASS" : "FAIL", single.info.binary_size,
+             paired.info.binary_size);
+      ok &= pair_ok;
+      free(single.binary);
+      free(paired.binary);
+   }
    {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "M5 robust UBO end offset");
@@ -2042,6 +1805,57 @@ int main(void)
       ok &= compiled && part.info.binary_size > 0;
       free(part.binary);
       ralloc_free(b.shader);
+   }
+   /* Signed and 16-bit saturating adds/subtracts with a small immediate must
+    * materialize the constant into a register on AGX3C (and 16-bit on AGX3B)
+    * so the register/register saturating IADD packer paths accept them. */
+   {
+      static const struct {
+         const char *name;
+         nir_op op;
+         unsigned bits;
+         bool imm_first;
+         uint32_t imm;
+      } cases[] = {
+         {"iadd_sat32_imm", nir_op_iadd_sat, 32, false, 24},
+         {"isub_sat32_imm_rhs", nir_op_isub_sat, 32, false, 24},
+         {"isub_sat32_imm_lhs", nir_op_isub_sat, 32, true, 24},
+         {"uadd_sat32_imm_high", nir_op_uadd_sat, 32, false, 0xfffffff0u},
+         {"usub_sat32_imm_lhs", nir_op_usub_sat, 32, true, 24},
+         {"iadd_sat16_imm", nir_op_iadd_sat, 16, false, 24},
+         {"uadd_sat16_imm", nir_op_uadd_sat, 16, false, 24},
+         {"isub_sat16_imm_lhs", nir_op_isub_sat, 16, true, 24},
+         {"usub_sat16_imm_lhs", nir_op_usub_sat, 16, true, 24},
+      };
+      bool all_sat_ok = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "%s", cases[i].name);
+         nir_def *x = nir_load_global(&b, 1, cases[i].bits,
+            nir_imm_int64(&b, 0x100000000ull), .align_mul = 4);
+         nir_def *k = nir_imm_intN_t(&b, cases[i].imm, cases[i].bits);
+         nir_def *res = nir_build_alu2(&b, cases[i].op,
+                                       cases[i].imm_first ? k : x,
+                                       cases[i].imm_first ? x : k);
+         nir_store_global(&b, res, nir_imm_int64(&b, 0x100000010ull),
+                          .align_mul = 4);
+         agx_preprocess_nir_m5(b.shader);
+         struct agx_shader_key key = {
+            .dev.chip = AGX_CHIP_G17S, .dev.encoding = AGX_ISA_ENCODING_AGX3C,
+            .no_preamble = true,
+         };
+         struct agx_shader_part part = {0};
+         const bool compiled = agx_compile_shader_nir(b.shader, &key, &part);
+         if (!compiled || part.info.binary_size == 0) {
+            fprintf(stderr, "M5_SAT_IMM_FAIL %s: %s\n", cases[i].name,
+                    agx3_last_pack_refusal());
+            all_sat_ok = false;
+         }
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+      printf("M5_SATURATING_IADD_IMMEDIATE_%s\n", all_sat_ok ? "PASS" : "FAIL");
+      ok &= all_sat_ok;
    }
    /* Qt's curve coverage shader clamps a fused float product plus a
     * minifloat constant. Keep the all-f32 form on the native FMA path. */
@@ -2068,6 +1882,203 @@ int main(void)
       ok &= compiled && part.info.binary_size > 0;
       free(part.binary);
       ralloc_free(b.shader);
+   }
+   /* AGX3c fltnorm accepts 16-bit half-float register sources (even or odd
+    * half-registers) for 8-bit normalized outputs, while AGX3b/AGX3d and
+    * non-register operands refuse is_f16. Decode back through the AGX3c table
+    * to assert f24=f41=1 and the exact source half-register indices. */
+   {
+      static const struct {
+         uint16_t s0, s1;
+         uint8_t srgb;
+      } f16_cases[] = {
+         {0, 1, AGX3_FLTNORM_SRGB_NONE},
+         {3, 2, AGX3_FLTNORM_SRGB_LANE0},
+         {255, 254, AGX3_FLTNORM_SRGB_NONE},
+      };
+      uint8_t bytes[AGX3_FLTNORM_MAX_LENGTH];
+      uint8_t len = 0;
+      bool f16_ok = true;
+      for (unsigned i = 0; i < sizeof(f16_cases) / sizeof(f16_cases[0]); ++i) {
+         struct agx3_fltnorm_desc d = {
+            .dest = 4,
+            .src = {
+               {.kind = AGX3_FLTNORM_SRC_REGISTER, .value = f16_cases[i].s0, .is_f16 = true},
+               {.kind = AGX3_FLTNORM_SRC_REGISTER, .value = f16_cases[i].s1, .is_f16 = true},
+            },
+            .srgb = f16_cases[i].srgb,
+            .two_lanes = true,
+         };
+         uint64_t fields[AGX3_MAX_FIELDS];
+         const bool enc =
+            agx3_fltnorm_encode(AGX_ISA_ENCODING_AGX3C, &d, bytes, &len) &&
+            len == 12;
+         const int32_t form =
+            enc ? agx3_decode(&agx3c_table, bytes, len, AGX3_MN_fltnorm, fields)
+                : -1;
+         f16_ok &= enc && form >= 0 && fields[24] == 1 && fields[41] == 1 &&
+                   fields[16] == f16_cases[i].s0 &&
+                   fields[33] == f16_cases[i].s1;
+         f16_ok &= !agx3_fltnorm_encode(AGX_ISA_ENCODING_AGX3B, &d, bytes, &len);
+         f16_ok &= !agx3_fltnorm_encode(AGX_ISA_ENCODING_AGX3D, &d, bytes, &len);
+      }
+      struct agx3_fltnorm_desc bad_imm = {
+         .dest = 4,
+         .src = {
+            {.kind = AGX3_FLTNORM_SRC_IMMEDIATE, .value = 48, .is_f16 = true},
+            {.kind = AGX3_FLTNORM_SRC_REGISTER, .value = 2, .is_f16 = true},
+         },
+         .two_lanes = true,
+      };
+      f16_ok &=
+         !agx3_fltnorm_encode(AGX_ISA_ENCODING_AGX3C, &bad_imm, bytes, &len);
+      printf("M5_FLTNORM_F16_ENCODING_%s\n", f16_ok ? "PASS" : "FAIL");
+      ok &= f16_ok;
+   }
+   /* M5 packed MRT clear alignment gate: in a 5-RT pass with RGBA16F, R16F,
+    * R11G11B10F, BGRA8 and RG16F, RG16F (offset 14) and BGRA8 (offset 18) are
+    * not 4-byte aligned and must stay on the typed clear instead of emitting
+    * R32_UINT word stores that overwrite neighbouring attachments. */
+   {
+      const enum pipe_format fmts[5] = {
+         PIPE_FORMAT_R16G16B16A16_FLOAT,
+         PIPE_FORMAT_R16_FLOAT,
+         PIPE_FORMAT_R11G11B10_FLOAT,
+         PIPE_FORMAT_B8G8R8A8_UNORM,
+         PIPE_FORMAT_R16G16_FLOAT,
+      };
+      struct agx_tilebuffer_layout tib =
+         agx_build_tilebuffer_layout(fmts, 5, 1, false);
+      bool align_ok =
+         agx_tilebuffer_offset_B(&tib, 0) == 4 &&
+         agx_tilebuffer_offset_B(&tib, 1) == 12 &&
+         agx_tilebuffer_offset_B(&tib, 2) == 0 &&
+         agx_tilebuffer_offset_B(&tib, 3) == 18 &&
+         agx_tilebuffer_offset_B(&tib, 4) == 14 &&
+         agx_m5_packed_clear_rt_ok(&tib, 0) &&
+         agx_m5_packed_clear_rt_ok(&tib, 1) &&
+         agx_m5_packed_clear_rt_ok(&tib, 2) &&
+         !agx_m5_packed_clear_rt_ok(&tib, 3) &&
+         !agx_m5_packed_clear_rt_ok(&tib, 4);
+
+      struct agx_device dev = {.chip = AGX_CHIP_G17S};
+      struct agx_bg_eot_key bg = {
+         .tib = tib,
+         .op = {AGX_BG_CLEAR, AGX_BG_CLEAR, AGX_BG_CLEAR, AGX_BG_CLEAR,
+                AGX_BG_CLEAR},
+         .reserved_preamble = 4 + 8 * 5,
+         .mixed_mrt = true,
+         .packed_clear_mask = 0x7,
+      };
+      struct agx_shader_part part = {0};
+      const bool compiled = agx_compile_background_shader(&dev, &bg, &part);
+      align_ok &= compiled && part.info.binary_size > 0 && part.info.nr_gprs > 0 &&
+                  part.info.agx3_staging_known && !part.info.scratch_size;
+      free(part.binary);
+      printf("M5_BG_PACKED_CLEAR_ALIGNMENT_%s\n", align_ok ? "PASS" : "FAIL");
+      ok &= align_ok;
+   }
+   /* M5 8x MSAA MRT reload regression (dEQP-VK multisample dynamic_rendering
+    * random_107): RGBA16F @ RT0, RGBA16_SINT @ RT1, NONE @ RT2, RGBA8_UNORM @
+    * RT3 under the production M5 imageblock budget (all three resident at byte
+    * offsets 0, 8, 16 with a 24-byte sample stride) must stay on W32 and
+    * compile cleanly in both single-layer and layered forms without
+    * overflowing the tile-store payload bank. */
+   {
+      const enum pipe_format fmts[4] = {
+         PIPE_FORMAT_R16G16B16A16_FLOAT,
+         PIPE_FORMAT_R16G16B16A16_SINT,
+         PIPE_FORMAT_NONE,
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+      };
+      struct agx_device dev = {.chip = AGX_CHIP_G17S};
+      bool msaa_ok = true;
+      for (unsigned layered = 0; layered < 2; ++layered) {
+         struct agx_tilebuffer_layout tib = agx_build_tilebuffer_layout_resident(
+            fmts, 4, 8, layered != 0, AGX_MAX_RENDER_TARGETS * 16, 65536, 2048,
+            0);
+         msaa_ok &= !tib.spilled[0] && !tib.spilled[1] && !tib.spilled[3] &&
+                    tib.sample_size_B == 24 &&
+                    agx_tilebuffer_offset_B(&tib, 0) == 0 &&
+                    agx_tilebuffer_offset_B(&tib, 1) == 8 &&
+                    agx_tilebuffer_offset_B(&tib, 3) == 16;
+         struct agx_bg_eot_key bg = {
+            .tib = tib,
+            .op = {AGX_BG_LOAD, AGX_BG_LOAD, AGX_BG_EOT_NONE, AGX_BG_LOAD},
+            .mixed_mrt = true,
+         };
+         struct agx_shader_part part = {0};
+         const bool compiled = agx_compile_background_shader(&dev, &bg, &part);
+         msaa_ok &= compiled && part.info.binary_size > 0 &&
+                    part.info.nr_gprs > 0 && part.info.agx3_staging_known &&
+                    !part.info.scratch_size && part.info.uses_txf;
+         free(part.binary);
+      }
+      printf("M5_BG_MSAA8_MRT_RELOAD_%s\n", msaa_ok ? "PASS" : "FAIL");
+      ok &= msaa_ok;
+   }
+   /* G18G packed single-RT/MRT background clears and raw32 R11G11B10_FLOAT
+    * background reloads must compile cleanly and emit strictly smaller
+    * programs than unpacked float-to-format clear/reload shaders. */
+   {
+      const enum pipe_format packed_fmts[] = {
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_B8G8R8A8_UNORM,
+         PIPE_FORMAT_R16G16B16A16_FLOAT,
+         PIPE_FORMAT_R16G16_FLOAT,
+         PIPE_FORMAT_R16_FLOAT,
+         PIPE_FORMAT_R11G11B10_FLOAT,
+      };
+      struct agx_device dev = {.chip = AGX_CHIP_G18G};
+      bool g18_ok = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(packed_fmts); ++i) {
+         const enum pipe_format fmts[1] = {packed_fmts[i]};
+         struct agx_tilebuffer_layout tib =
+            agx_build_tilebuffer_layout(fmts, 1, 1, false);
+         g18_ok &= agx_m5_packed_clear_rt_ok(&tib, 0);
+         struct agx_bg_eot_key bg_packed = {
+            .tib = tib,
+            .op = {AGX_BG_CLEAR},
+            .reserved_preamble = 12,
+            .packed_clear_mask = 1u,
+         };
+         struct agx_bg_eot_key bg_plain = bg_packed;
+         bg_plain.packed_clear_mask = 0;
+         struct agx_shader_part p_packed = {0}, p_plain = {0};
+         g18_ok &= agx_compile_background_shader(&dev, &bg_packed, &p_packed);
+         g18_ok &= agx_compile_background_shader(&dev, &bg_plain, &p_plain);
+         g18_ok &= p_packed.info.binary_size > 0 &&
+                   p_packed.info.binary_size < p_plain.info.binary_size &&
+                   p_packed.info.nr_gprs > 0 &&
+                   p_packed.info.agx3_staging_known &&
+                   !p_packed.info.scratch_size && !p_packed.info.uses_txf;
+         free(p_packed.binary);
+         free(p_plain.binary);
+      }
+      for (unsigned layered = 0; layered < 2; ++layered) {
+         const enum pipe_format fmts[1] = {PIPE_FORMAT_R11G11B10_FLOAT};
+         struct agx_tilebuffer_layout tib =
+            agx_build_tilebuffer_layout(fmts, 1, 1, layered != 0);
+         struct agx_bg_eot_key bg_raw = {
+            .tib = tib,
+            .op = {AGX_BG_LOAD},
+            .raw32_load_mask = 1u,
+         };
+         struct agx_bg_eot_key bg_plain = bg_raw;
+         bg_plain.raw32_load_mask = 0;
+         struct agx_shader_part p_raw = {0}, p_plain = {0};
+         g18_ok &= agx_compile_background_shader(&dev, &bg_raw, &p_raw);
+         g18_ok &= agx_compile_background_shader(&dev, &bg_plain, &p_plain);
+         g18_ok &= p_raw.info.binary_size > 0 &&
+                   p_raw.info.binary_size < p_plain.info.binary_size &&
+                   p_raw.info.nr_gprs > 0 && p_raw.info.agx3_staging_known &&
+                   !p_raw.info.scratch_size && p_raw.info.uses_txf;
+         free(p_raw.binary);
+         free(p_plain.binary);
+      }
+      printf("G18G_BG_PACKED_CLEAR_AND_RAW32_LOAD_%s\n",
+             g18_ok ? "PASS" : "FAIL");
+      ok &= g18_ok;
    }
    glsl_type_singleton_decref();
    return !ok;

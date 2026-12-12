@@ -6,6 +6,7 @@
 #include "../agx_ioto_program_core.h"
 
 #include "../agx_ioto_core.h"
+#include "../agx_ioto_load_core.h"
 #include "../../compiler/test/probes/g17p-sparse-mrt.h"
 
 #include <stdio.h>
@@ -27,14 +28,14 @@ static uint64_t checks;
 static const enum agx_chip targets[] = {
    AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G15D,
    AGX_CHIP_G16G, AGX_CHIP_G16S, AGX_CHIP_G16C, AGX_CHIP_G17P,
-   AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+   AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
 };
 
 static bool
 is_gpu1(enum agx_chip chip)
 {
    return chip == AGX_CHIP_G17G || chip == AGX_CHIP_G17S ||
-          chip == AGX_CHIP_G17C;
+          chip == AGX_CHIP_G17C || chip == AGX_CHIP_G17D;
 }
 
 static struct agx_ioto_state_tail
@@ -417,79 +418,6 @@ test_empty_body_and_alias(void)
 }
 
 static int
-test_g17p_direct_add3_program(void)
-{
-   /* SPDX-MIT m1n1 NATIVE_ADD3_SHADER at its authored addresses. */
-   static const uint8_t expected[] = {
-      0x2c, 0xa0, 0x02, 0x00, 0x12, 0x08, 0x7c, 0x00,
-      0x3c, 0x80, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00,
-      0x8c, 0xa0, 0x42, 0x00, 0x00, 0x00, 0x0c, 0x00,
-      0x9c, 0x80, 0x42, 0x00, 0x04, 0x00, 0x00, 0x00,
-      0x67, 0x00, 0x54, 0x2c, 0x02, 0x00, 0x00, 0x00,
-      0x59, 0x00, 0x02, 0x40, 0x26, 0x00, 0x67, 0x00,
-      0x54, 0x24, 0x02, 0x00, 0x00, 0x00, 0x57, 0x00,
-      0x00, 0x40, 0x26, 0x00, 0x67, 0x00, 0x54, 0x30,
-      0x18, 0x00, 0x00, 0x00, 0x59, 0x04, 0x00, 0x40,
-      0x26, 0x00, 0x77, 0x00, 0x2a, 0x41, 0x00, 0x00,
-      0x00, 0x00, 0x77, 0x01, 0xaa, 0x07, 0x00, 0x00,
-      0x00, 0x02, 0x04, 0x00, 0xf7, 0x00, 0x2a, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1c, 0x80,
-      0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x81,
-      0x11, 0x06, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x80,
-      0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x9f, 0x11,
-      0x54, 0x00, 0x02, 0x00, 0x08, 0xa8, 0x10, 0x05,
-      0x1c, 0x80, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00,
-      0x0f, 0x12, 0x54, 0x00, 0x4c, 0x00, 0x4b, 0x2c,
-      0x09, 0x44, 0x5b, 0x2e, 0x09, 0x04, 0x0b, 0x24,
-      0x09, 0x04, 0x1b, 0x26, 0x09, 0x04, 0x2b, 0x28,
-      0x09, 0x04, 0x3b, 0x2a, 0x09, 0x04, 0x6b, 0x30,
-      0x09, 0x04, 0x7b, 0x32, 0x09, 0x04, 0x03, 0x00,
-      0x07, 0x00, 0x02, 0x00, 0x00, 0x00, 0x60, 0x00,
-      0x0e, 0x00, 0x00, 0x00,
-   };
-   CHECK(sizeof(expected) == AGX_IOTO_G17P_DIRECT_ADD3_PROGRAM_SIZE);
-
-   uint8_t output[AGX_IOTO_G17P_DIRECT_ADD3_PROGRAM_SIZE + 1];
-   memset(output, 0xa5, sizeof(output));
-   size_t written = SIZE_MAX;
-   CHECK(agx_ioto_g17p_direct_add3_program_compose(
-      AGX_IOTO_G17P_DIRECT_ADD3_WITNESS_PROGRAM_VA,
-      AGX_IOTO_G17P_DIRECT_ADD3_WITNESS_SHADER_VA, output,
-      sizeof(expected), &written));
-   CHECK(written == sizeof(expected));
-   CHECK(memcmp(output, expected, sizeof(expected)) == 0);
-   CHECK(output[written] == 0xa5);
-
-   uint8_t relocated[sizeof(expected)];
-   const uint64_t program_va =
-      AGX_IOTO_G17P_DIRECT_ADD3_WITNESS_PROGRAM_VA + UINT64_C(0x2000);
-   const uint64_t shader_va =
-      AGX_IOTO_G17P_DIRECT_ADD3_WITNESS_SHADER_VA + UINT64_C(0x40);
-   CHECK(agx_ioto_g17p_direct_add3_program_compose(
-      program_va, shader_va, relocated, sizeof(relocated), &written));
-   CHECK(relocated[6] == 0x7d && relocated[7] == 0x00);
-   struct agx_ioto_state_tail_output tail;
-   CHECK(agx_ioto_g17p_runtime_compute_tail_build(
-      shader_va, AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3, &tail));
-   CHECK(memcmp(relocated + 74, tail.bytes, tail.length) == 0);
-
-   uint8_t before[sizeof(output)];
-   memcpy(before, output, sizeof(output));
-   written = 23;
-   CHECK(!agx_ioto_g17p_direct_add3_program_compose(
-      program_va + 1, shader_va, output, sizeof(output), &written));
-   CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 23);
-   CHECK(!agx_ioto_g17p_direct_add3_program_compose(
-      program_va, shader_va + 1, output, sizeof(output), &written));
-   CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 23);
-   CHECK(!agx_ioto_g17p_direct_add3_program_compose(
-      program_va, shader_va, output,
-      AGX_IOTO_G17P_DIRECT_ADD3_PROGRAM_SIZE - 1, &written));
-   CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 23);
-   return 0;
-}
-
-static int
 test_g17p_no_resource_program(void)
 {
    static const uint8_t expected[AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE] = {
@@ -510,49 +438,34 @@ test_g17p_no_resource_program(void)
    uint8_t output[sizeof(expected) + 1];
    memset(output, 0xa5, sizeof(output));
    size_t written = SIZE_MAX;
-   CHECK(agx_ioto_g17p_no_resource_program_compose(
+   CHECK(agx_ioto_g17p_no_resource_program_compose_trusted(
       UINT64_C(0x10001990240), &tail, output, sizeof(expected), &written));
    CHECK(written == sizeof(expected));
    CHECK(memcmp(output, expected, sizeof(expected)) == 0);
    CHECK(output[sizeof(expected)] == 0xa5);
 
-   uint8_t trusted[sizeof(expected)];
-   size_t trusted_written = 0;
-   CHECK(agx_ioto_g17p_no_resource_program_compose_trusted(
-      UINT64_C(0x10001990240), &tail, trusted, sizeof(trusted),
-      &trusted_written));
-   CHECK(trusted_written == sizeof(expected));
-   CHECK(memcmp(trusted, expected, sizeof(expected)) == 0);
-
    uint8_t before[sizeof(output)];
    memset(before, 0xa5, sizeof(before));
    memcpy(output, before, sizeof(output));
    written = 23;
-   CHECK(!agx_ioto_g17p_no_resource_program_compose(
+   CHECK(!agx_ioto_g17p_no_resource_program_compose_trusted(
       UINT64_C(0x10001990241), &tail, output, sizeof(expected), &written));
    CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 23);
-   CHECK(!agx_ioto_g17p_no_resource_program_compose(
+   CHECK(!agx_ioto_g17p_no_resource_program_compose_trusted(
       0, &tail, output, sizeof(expected), &written));
    CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 23);
-   CHECK(!agx_ioto_g17p_no_resource_program_compose(
+   CHECK(!agx_ioto_g17p_no_resource_program_compose_trusted(
       UINT64_C(0x10001990240), &tail, output, sizeof(expected) - 1, &written));
    CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 23);
 
    tail.length--;
-   CHECK(!agx_ioto_g17p_no_resource_program_compose(
-      UINT64_C(0x10001990240), &tail, output, sizeof(expected), &written));
    CHECK(!agx_ioto_g17p_no_resource_program_compose_trusted(
       UINT64_C(0x10001990240), &tail, output, sizeof(expected), &written));
    CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 23);
    tail.length++;
-   tail.bytes[0] = 0;
-   CHECK(!agx_ioto_g17p_no_resource_program_compose(
-      UINT64_C(0x10001990240), &tail, output, sizeof(expected), &written));
-   CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 23);
-   memcpy(tail.bytes, expected, tail.length);
    tail.bytes[11] = 0;
    tail.bytes[15] = 0;
-   CHECK(!agx_ioto_g17p_no_resource_program_compose(
+   CHECK(!agx_ioto_g17p_no_resource_program_compose_trusted(
       UINT64_C(0x10001990240), &tail, output, sizeof(expected), &written));
    CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 23);
    return 0;
@@ -587,19 +500,11 @@ test_g17p_fragment_no_resource_program(void)
    uint8_t output[sizeof(expected) + 1];
    memset(output, 0xa5, sizeof(output));
    size_t written = SIZE_MAX;
-   CHECK(agx_ioto_g17p_fragment_no_resource_program_compose(
+   CHECK(agx_ioto_g17p_fragment_no_resource_program_compose_trusted(
       UINT64_C(0x10000130640), &tail, 1, output, sizeof(expected), &written));
    CHECK(written == sizeof(expected));
    CHECK(memcmp(output, expected, sizeof(expected)) == 0);
    CHECK(output[sizeof(expected)] == 0xa5);
-
-   uint8_t trusted[sizeof(expected)];
-   size_t trusted_written = 0;
-   CHECK(agx_ioto_g17p_fragment_no_resource_program_compose_trusted(
-      UINT64_C(0x10000130640), &tail, 1, trusted, sizeof(trusted),
-      &trusted_written));
-   CHECK(trusted_written == sizeof(expected));
-   CHECK(memcmp(trusted, expected, sizeof(expected)) == 0);
 
    /* applegpu_g17p metadata makes the consumed colour classes observable in
     * exactly one PIXREL descriptor: p0=0x2f3, p0+p1=0x2c3, p0+p1+p2=0x203,
@@ -623,14 +528,14 @@ test_g17p_fragment_no_resource_program(void)
       uint8_t expected_variant[sizeof(expected)];
       memcpy(expected_variant, expected, sizeof(expected_variant));
       memcpy(expected_variant + pixrel_offset, native_pixrel[i].pixrel[0], 6);
-      CHECK(agx_ioto_g17p_fragment_no_resource_program_compose(
+      CHECK(agx_ioto_g17p_fragment_no_resource_program_compose_trusted(
          UINT64_C(0x10000130640), &tail, classes, output,
          sizeof(expected), &written));
       CHECK(written == sizeof(expected));
       CHECK(memcmp(output, expected_variant, sizeof(expected_variant)) == 0);
 
       memcpy(expected_variant + pixrel_offset, native_pixrel[i].pixrel[1], 6);
-      CHECK(agx_ioto_g17p_coverage_fragment_program_compose(
+      CHECK(agx_ioto_g17p_coverage_fragment_program_compose_trusted(
          UINT64_C(0x10000130640), NULL, 0, NULL, 0, &tail, classes,
          output, sizeof(expected), &written));
       CHECK(written == sizeof(expected));
@@ -646,7 +551,7 @@ test_g17p_fragment_no_resource_program(void)
       memcpy(expected_variant, expected, sizeof(expected_variant));
       expected_variant[pixrel_offset + 3] = release;
       expected_variant[pixrel_offset + 4] = release >> 8;
-      CHECK(agx_ioto_g17p_fragment_no_resource_program_compose(
+      CHECK(agx_ioto_g17p_fragment_no_resource_program_compose_trusted(
          UINT64_C(0x10000130640), &tail,
          g17p_sparse_mrt_oracles[i].partition_mask, output,
          sizeof(expected), &written));
@@ -657,17 +562,17 @@ test_g17p_fragment_no_resource_program(void)
    uint8_t before[sizeof(output)];
    memcpy(before, output, sizeof(output));
    written = 37;
-   CHECK(!agx_ioto_g17p_fragment_no_resource_program_compose(
+   CHECK(!agx_ioto_g17p_fragment_no_resource_program_compose_trusted(
       UINT64_C(0x10000130640), &tail, 0, output, sizeof(expected), &written));
    CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 37);
-   CHECK(!agx_ioto_g17p_coverage_fragment_program_compose(
+   CHECK(!agx_ioto_g17p_coverage_fragment_program_compose_trusted(
       UINT64_C(0x10000130640), NULL, 0, NULL, 0, &tail, 8, output,
       sizeof(expected), &written));
    CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 37);
-   CHECK(!agx_ioto_g17p_fragment_no_resource_program_compose(
+   CHECK(!agx_ioto_g17p_fragment_no_resource_program_compose_trusted(
       UINT64_C(0x10000130641), &tail, 1, output, sizeof(expected), &written));
    CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 37);
-   CHECK(!agx_ioto_g17p_fragment_no_resource_program_compose(
+   CHECK(!agx_ioto_g17p_fragment_no_resource_program_compose_trusted(
       UINT64_C(0x10000130640), &tail, 1, output, sizeof(expected) - 1,
       &written));
    CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 37);
@@ -701,7 +606,7 @@ test_g17p_resource_program(void)
    uint8_t output[GENERIC_RESOURCE_PROGRAM_SIZE + 1];
    memset(output, 0xa5, sizeof(output));
    size_t written = SIZE_MAX;
-   CHECK(agx_ioto_g17p_resource_program_compose(
+   CHECK(agx_ioto_g17p_resource_program_compose_trusted(
       UINT64_C(0x10001990240), pre_copy, sizeof(pre_copy), copies,
       sizeof(copies), &tail, output, sizeof(output) - 1, &written));
    CHECK(written == GENERIC_RESOURCE_PROGRAM_SIZE);
@@ -718,9 +623,10 @@ test_g17p_resource_program(void)
    /* Native coverage/resource loaders can copy a completed load before the
     * final copy suffix. This has been accepted since the coverage loader
     * integration; only non-straight-line records are invalid here. */
-   CHECK(agx_ioto_g17p_resource_program_compose(
+   CHECK(agx_ioto_g17p_program_compose_with_preshader(
       UINT64_C(0x10001990240), copies, sizeof(copies), copies, sizeof(copies),
-      &tail, output, sizeof(output), &written));
+      &tail, AGX_IOTO_G17P_PROGRAM_VERTEX_COMPUTE, 0, NULL, output,
+      sizeof(output), &written));
 
    uint8_t before[sizeof(output)];
    memcpy(before, output, sizeof(output));
@@ -729,20 +635,23 @@ test_g17p_resource_program(void)
     * the profile prefix: preamble uniform stores use exactly that shape.
     * Truncate the final instruction instead so this remains a malformed-body
     * control and continues to verify transactional failure. */
-   CHECK(!agx_ioto_g17p_resource_program_compose(
+   CHECK(!agx_ioto_g17p_program_compose_with_preshader(
       UINT64_C(0x10001990240), copies, sizeof(copies) - 1, copies,
-      sizeof(copies), &tail, output, sizeof(output), &written));
+      sizeof(copies), &tail, AGX_IOTO_G17P_PROGRAM_VERTEX_COMPUTE, 0, NULL,
+      output, sizeof(output), &written));
    CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 41);
-   CHECK(!agx_ioto_g17p_resource_program_compose(
+   CHECK(!agx_ioto_g17p_program_compose_with_preshader(
       UINT64_C(0x10001990240), terminate, sizeof(terminate), copies, sizeof(copies),
-      &tail, output, sizeof(output), &written));
+      &tail, AGX_IOTO_G17P_PROGRAM_VERTEX_COMPUTE, 0, NULL, output,
+      sizeof(output), &written));
    CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 41);
    static const uint8_t nop[] = {0x06, 0x00};
-   CHECK(!agx_ioto_g17p_resource_program_compose(
+   CHECK(!agx_ioto_g17p_program_compose_with_preshader(
       UINT64_C(0x10001990240), pre_copy, sizeof(pre_copy), nop, sizeof(nop),
-      &tail, output, sizeof(output), &written));
+      &tail, AGX_IOTO_G17P_PROGRAM_VERTEX_COMPUTE, 0, NULL, output,
+      sizeof(output), &written));
    CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 41);
-   CHECK(!agx_ioto_g17p_resource_program_compose(
+   CHECK(!agx_ioto_g17p_resource_program_compose_trusted(
       UINT64_C(0x10001990240), pre_copy, sizeof(pre_copy), copies,
       sizeof(copies), &tail, output, GENERIC_RESOURCE_PROGRAM_SIZE - 1,
       &written));
@@ -810,7 +719,7 @@ test_g17p_fragment_resource_program(void)
    uint8_t output[sizeof(expected) + 1];
    memset(output, 0xa5, sizeof(output));
    size_t written = 0;
-   CHECK(agx_ioto_g17p_fragment_resource_program_compose(
+   CHECK(agx_ioto_g17p_fragment_resource_program_compose_trusted(
       UINT64_C(0x10000130640), pre_copy, sizeof(pre_copy), copies,
       sizeof(copies), &tail, 1, output, sizeof(expected), &written));
    CHECK(written == sizeof(expected));
@@ -823,7 +732,7 @@ test_g17p_fragment_resource_program(void)
    uint8_t bg_expected[sizeof(expected)];
    memcpy(bg_expected, expected, sizeof(expected));
    bg_expected[sizeof(expected) - 7] = 0;
-   CHECK(agx_ioto_g17p_background_resource_program_compose(
+   CHECK(agx_ioto_g17p_background_resource_program_compose_trusted(
       UINT64_C(0x10000130640), pre_copy, sizeof(pre_copy), copies,
       sizeof(copies), &tail, output, sizeof(expected), &written));
    CHECK(written == sizeof(expected));
@@ -835,8 +744,18 @@ test_g17p_fragment_resource_program(void)
    written = 41;
 #define BG_REJECT(va, pre, pre_size, cp, cp_size, state, cap)                  \
    do {                                                                       \
-      CHECK(!agx_ioto_g17p_background_resource_program_compose(                \
+      CHECK(!agx_ioto_g17p_background_resource_program_compose_trusted(        \
          va, pre, pre_size, cp, cp_size, state, output, cap, &written));        \
+      CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 41);     \
+   } while (0)
+   /* The trusted form skips record validation; malformed bodies are rejected
+    * by the validating composer, which shares the same span checks. */
+#define BODY_REJECT(pre, pre_size, cp, cp_size)                                \
+   do {                                                                       \
+      CHECK(!agx_ioto_g17p_program_compose_with_preshader(                     \
+         UINT64_C(0x10000130640), pre, pre_size, cp, cp_size, &tail,           \
+         AGX_IOTO_G17P_PROGRAM_FRAGMENT, 1, NULL, output, sizeof(expected),    \
+         &written));                                                          \
       CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 41);     \
    } while (0)
    BG_REJECT(0, pre_copy, sizeof(pre_copy), copies, sizeof(copies), &tail,
@@ -847,18 +766,15 @@ test_g17p_fragment_resource_program(void)
              sizeof(copies), &tail, sizeof(expected) - 1);
    BG_REJECT(UINT64_C(0x10000130640), pre_copy, sizeof(pre_copy), copies,
              sizeof(copies), NULL, sizeof(expected));
-   BG_REJECT(UINT64_C(0x10000130640), copies, sizeof(copies) - 1, copies,
-             sizeof(copies), &tail, sizeof(expected));
+   BODY_REJECT(copies, sizeof(copies) - 1, copies, sizeof(copies));
    static const uint8_t bad_pre[] = {0x0e, 0x00, 0x00, 0x00};
-   BG_REJECT(UINT64_C(0x10000130640), bad_pre, sizeof(bad_pre), copies,
-             sizeof(copies), &tail, sizeof(expected));
+   BODY_REJECT(bad_pre, sizeof(bad_pre), copies, sizeof(copies));
    static const uint8_t bad_copy[] = {0x06, 0x00};
-   BG_REJECT(UINT64_C(0x10000130640), pre_copy, sizeof(pre_copy), bad_copy,
-             sizeof(bad_copy), &tail, sizeof(expected));
+   BODY_REJECT(pre_copy, sizeof(pre_copy), bad_copy, sizeof(bad_copy));
    BG_REJECT(UINT64_C(0x10000130640), NULL, sizeof(pre_copy), copies,
              sizeof(copies), &tail, sizeof(expected));
-   BG_REJECT(UINT64_C(0x10000130640), pre_copy, sizeof(pre_copy), copies,
-             sizeof(copies) - 1, &tail, sizeof(expected));
+   BODY_REJECT(pre_copy, sizeof(pre_copy), copies, sizeof(copies) - 1);
+#undef BODY_REJECT
 #undef BG_REJECT
    return 0;
 }
@@ -1065,8 +981,8 @@ test_g17g_graphics_no_resource_programs(void)
       uint8_t output[128], before[128], alias[128];
       memset(output, 0xa5, sizeof(output));
       size_t written = 23;
-      CHECK(agx_ioto_g17g_resource_program_compose(
-         UINT64_C(0x10000160000), body, sizeof(body), &tail, stage,
+      CHECK(agx_ioto_g17g_resource_program_compose_classes(
+         UINT64_C(0x10000160000), body, sizeof(body), &tail, stage, 1,
          output, sizeof(output), &written));
       CHECK(written == size);
       CHECK(memcmp(output, body, 16) == 0);
@@ -1081,24 +997,24 @@ test_g17g_graphics_no_resource_programs(void)
          CHECK(output[i] == 0xa5);
 
       memcpy(alias, body, sizeof(body));
-      CHECK(agx_ioto_g17g_resource_program_compose(
-         UINT64_C(0x10000160000), alias, sizeof(body), &tail, stage,
+      CHECK(agx_ioto_g17g_resource_program_compose_classes(
+         UINT64_C(0x10000160000), alias, sizeof(body), &tail, stage, 1,
          alias, sizeof(alias), &written));
       CHECK(written == size && memcmp(alias, output, size) == 0);
 
       memcpy(before, output, sizeof(output));
       written = 23;
-      CHECK(!agx_ioto_g17g_resource_program_compose(
-         UINT64_C(0x10000160000), body, sizeof(body), &tail, stage,
+      CHECK(!agx_ioto_g17g_resource_program_compose_classes(
+         UINT64_C(0x10000160000), body, sizeof(body), &tail, stage, 1,
          output, size - 1, &written));
-      CHECK(!agx_ioto_g17g_resource_program_compose(
-         UINT64_C(0x10000160000), body, sizeof(body) - 1, &tail, stage,
+      CHECK(!agx_ioto_g17g_resource_program_compose_classes(
+         UINT64_C(0x10000160000), body, sizeof(body) - 1, &tail, stage, 1,
          output, sizeof(output), &written));
-      CHECK(!agx_ioto_g17g_resource_program_compose(
-         UINT64_C(0x10000160000), body, sizeof(body), &tail, 99,
+      CHECK(!agx_ioto_g17g_resource_program_compose_classes(
+         UINT64_C(0x10000160000), body, sizeof(body), &tail, 99, 1,
          output, sizeof(output), &written));
-      CHECK(!agx_ioto_g17g_resource_program_compose(
-         UINT64_C(0x10000160000), fragment + 80, 6, &tail, stage,
+      CHECK(!agx_ioto_g17g_resource_program_compose_classes(
+         UINT64_C(0x10000160000), fragment + 80, 6, &tail, stage, 1,
          output, sizeof(output), &written));
       CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 23);
    }
@@ -1145,21 +1061,247 @@ test_g17g_graphics_no_resource_programs(void)
    return 0;
 }
 
+/* The profile loader's LDIMM loads the byte offset of the helper-table group
+ * its stage calls, where the USC window's lead puts it for the device's
+ * cluster count: 0x100 a cluster, twice that for vertex. Eight clusters (the
+ * M5 Ultra) need 0x800 and 0x1000, past what the template's raw byte can
+ * carry; a count of 0 is refused. */
+static int
+test_m5_profile_loader_table_base(void)
+{
+   static const uint8_t body[] = {
+      0x2c,0x80,0x02,0x00,0x00,0x00,0x80,0x00,
+      0x3c,0x80,0x02,0x00,0x04,0x00,0x00,0x00,
+      0x0b,0x24,0x09,0x04,
+   };
+   static const uint8_t tail_bytes[2][AGX_IOTO_STATE_TAIL_TYPE0_SIZE] = {
+      {0x07,0x00,0x00,0x0c,0x00,0x00,0x00,0x00,
+       0x87,0x04,0x48,0x0e,0x00,0x00,0x00,0x00,0x00,0x01,
+       0x87,0x00,0x00,0x0d,0x00,0x00,0x00,0x00,0x00,0x00},
+      {0x17,0x00,0x00,0x2c,0x00,0x00,0x18,0x08,
+       0xc7,0x03,0x40,0x0e,0x00,0x00,0x00,0x00,0x00,0x01,
+       0x07,0x00,0x00,0x0d,0x00,0x00,0x00,0x00,0x00,0x00},
+   };
+   static const struct {
+      enum agx_chip chip;
+      unsigned clusters;
+      uint32_t fragment, vertex;
+   } cases[] = {
+      {AGX_CHIP_G17G, 1, 0x100, 0x200},
+      {AGX_CHIP_G17S, 2, 0x200, 0x400},
+      {AGX_CHIP_G17C, 4, 0x400, 0x800},
+      {AGX_CHIP_G17D, 8, 0x800, 0x1000},
+   };
+   const uint64_t field = agx_ioto_load_ldimm_long_immediate(UINT32_MAX);
+   /* The template's LDIMM destination, with the immediate cleared. */
+   const uint64_t dest = UINT64_C(0x0002800c);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      size_t copy_offset;
+      CHECK(agx_ioto_program_first_copy_offset(cases[i].chip, body,
+                                               sizeof(body), &copy_offset));
+      for (unsigned fragment = 0; fragment < 2; ++fragment) {
+         struct agx_ioto_state_tail_output tail = {
+            .length = AGX_IOTO_STATE_TAIL_TYPE0_SIZE,
+         };
+         memcpy(tail.bytes, tail_bytes[fragment], tail.length);
+         uint8_t output[160];
+         size_t written = 0;
+         const enum agx_ioto_g17g_program_stage stage =
+            fragment ? AGX_IOTO_G17G_PROGRAM_FRAGMENT
+                     : AGX_IOTO_G17G_PROGRAM_VERTEX;
+         CHECK(!agx_ioto_m5_resource_program_compose_classes(
+            cases[i].chip, 0, UINT64_C(0x10000160000), body, sizeof(body),
+            &tail, stage, 1, output, sizeof(output), &written));
+         CHECK(agx_ioto_m5_resource_program_compose_classes(
+            cases[i].chip, cases[i].clusters, UINT64_C(0x10000160000), body,
+            sizeof(body), &tail, stage, 1, output, sizeof(output),
+            &written));
+         const uint8_t *ldimm =
+            output + copy_offset + AGX_IOTO_STATE_TAIL_TYPE0_SIZE + 16;
+         uint64_t word = 0;
+         for (unsigned b = 0; b < 8; ++b)
+            word |= (uint64_t)ldimm[b] << (8 * b);
+         CHECK((word & ~field) == dest);
+         CHECK((word & field) ==
+               agx_ioto_load_ldimm_long_immediate(
+                  fragment ? cases[i].fragment : cases[i].vertex));
+      }
+   }
+   return 0;
+}
+
+
+static int
+test_g17p_aliasing_va_bounds_and_copy_offsets(void)
+{
+   /* 1. Aliasing in G17P resource program composers: composing from a single
+    * buffer holding pre_copy + copies directly into the same output buffer
+    * (matching the G17G aliasing contract) must match the non-aliased output. */
+   static const uint8_t tail_bytes[AGX_IOTO_STATE_TAIL_TYPE0_SIZE] = {
+      0x77, 0x00, 0x2a, 0x43, 0x4b, 0x00, 0x00, 0x00, 0x77, 0x01,
+      0x2a, 0x01, 0x00, 0x00, 0x00, 0x02, 0x04, 0x00, 0xf7, 0x00,
+      0x2a, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+   };
+   static const uint8_t pre_copy[] = {
+      0x0c, 0x80, 0x02, 0x00, 0x00, 0x00, 0x46, 0x00, 0x1c, 0x80,
+      0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x67, 0x00, 0x54, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x17, 0x00, 0x00, 0x40, 0x22, 0x00,
+      0x06, 0x08, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00,
+   };
+   static const uint8_t copies[] = {
+      0x2b, 0x00, 0x01, 0x04, 0x3b, 0x02, 0x01, 0x04,
+      0x4b, 0x04, 0x01, 0x04, 0x5b, 0x06, 0x01, 0x04,
+   };
+   struct agx_ioto_state_tail_output tail = {
+      .length = sizeof(tail_bytes),
+   };
+   memcpy(tail.bytes, tail_bytes, sizeof(tail_bytes));
+
+   uint8_t expected[160];
+   size_t expected_written = 0;
+   CHECK(agx_ioto_g17p_resource_program_compose_trusted(
+      UINT64_C(0x10001990240), pre_copy, sizeof(pre_copy), copies,
+      sizeof(copies), &tail, expected, sizeof(expected), &expected_written));
+
+   uint8_t aliased[160];
+   memset(aliased, 0xcc, sizeof(aliased));
+   memcpy(aliased, pre_copy, sizeof(pre_copy));
+   memcpy(aliased + sizeof(pre_copy), copies, sizeof(copies));
+   size_t aliased_written = 0;
+   CHECK(agx_ioto_g17p_resource_program_compose_trusted(
+      UINT64_C(0x10001990240), aliased, sizeof(pre_copy),
+      aliased + sizeof(pre_copy), sizeof(copies), &tail, aliased,
+      sizeof(aliased), &aliased_written));
+   CHECK(aliased_written == expected_written);
+   CHECK(memcmp(aliased, expected, expected_written) == 0);
+
+   /* Also verify copies-at-output-start aliasing with empty pre_copy_body. */
+   uint8_t expected_no_pre[160];
+   size_t expected_no_pre_written = 0;
+   CHECK(agx_ioto_g17p_program_compose_with_preshader(
+      UINT64_C(0x10001990240), NULL, 0, copies, sizeof(copies), &tail,
+      AGX_IOTO_G17P_PROGRAM_FRAGMENT, 1, NULL, expected_no_pre,
+      sizeof(expected_no_pre), &expected_no_pre_written));
+   memset(aliased, 0xcc, sizeof(aliased));
+   memcpy(aliased, copies, sizeof(copies));
+   aliased_written = 0;
+   CHECK(agx_ioto_g17p_program_compose_with_preshader(
+      UINT64_C(0x10001990240), NULL, 0, aliased, sizeof(copies), &tail,
+      AGX_IOTO_G17P_PROGRAM_FRAGMENT, 1, NULL, aliased, sizeof(aliased),
+      &aliased_written));
+   CHECK(aliased_written == expected_no_pre_written);
+   CHECK(memcmp(aliased, expected_no_pre, expected_no_pre_written) == 0);
+
+   /* 2. 48-bit GPU VA span bounds across G17P, G17S, and no-pixrel composers:
+    * positive control at the last fitting 64-byte-aligned VA, negative control
+    * when program_va + size crosses 2^48. */
+   uint8_t out[256], before[256];
+   size_t written = 0;
+   const uint64_t g17p_fit_va = UINT64_C(0xffffffffff80); /* 128 B remain */
+   const uint64_t g17p_wrap_va = UINT64_C(0xffffffffffc0); /* 64 B remain */
+   CHECK(agx_ioto_g17p_no_resource_program_compose_trusted(
+      g17p_fit_va, &tail, out, sizeof(out), &written));
+   CHECK(agx_ioto_g17p_fragment_no_resource_program_compose_trusted(
+      g17p_fit_va, &tail, 1, out, sizeof(out), &written));
+   CHECK(agx_ioto_g17p_resource_program_compose_trusted(
+      UINT64_C(0xffffffffff40), pre_copy, sizeof(pre_copy), copies,
+      sizeof(copies), &tail, out, sizeof(out), &written));
+   CHECK(agx_ioto_g17s_minimal_compute_program_compose(
+      UINT64_C(0xffffffffff00), UINT64_C(0x100000006c0), out, sizeof(out),
+      &written));
+
+   memset(out, 0x5a, sizeof(out));
+   memcpy(before, out, sizeof(out));
+   written = 99;
+   CHECK(!agx_ioto_g17p_no_resource_program_compose_trusted(
+      g17p_wrap_va, &tail, out, sizeof(out), &written));
+   CHECK(written == 99 && memcmp(out, before, sizeof(out)) == 0);
+   CHECK(!agx_ioto_g17p_fragment_no_resource_program_compose_trusted(
+      g17p_wrap_va, &tail, 1, out, sizeof(out), &written));
+   CHECK(written == 99 && memcmp(out, before, sizeof(out)) == 0);
+   CHECK(!agx_ioto_g17p_resource_program_compose_trusted(
+      g17p_wrap_va, pre_copy, sizeof(pre_copy), copies, sizeof(copies), &tail,
+      out, sizeof(out), &written));
+   CHECK(written == 99 && memcmp(out, before, sizeof(out)) == 0);
+   CHECK(!agx_ioto_g17s_minimal_compute_program_compose(
+      g17p_wrap_va, UINT64_C(0x100000006c0), out, sizeof(out), &written));
+   CHECK(written == 99 && memcmp(out, before, sizeof(out)) == 0);
+
+   const struct agx_ioto_state_tail g17g_tail =
+      make_tail(AGX_CHIP_G17G, AGX_IOTO_STATE_TAIL_TYPE0);
+   const struct agx_ioto_profile_control g17g_profile = {
+      .chip = AGX_CHIP_G17G,
+   };
+   uint8_t nops40[40];
+   for (size_t i = 0; i < sizeof(nops40); i += 2) {
+      nops40[i] = 0x06;
+      nops40[i + 1] = 0x00;
+   }
+   /* 40 + 28 + 6 + 4 = 78 bytes > 64 bytes remaining at 0xffffffffffc0. */
+   CHECK(agx_ioto_straight_line_program_compose(
+      AGX_CHIP_G17G, g17p_fit_va, nops40, sizeof(nops40), &g17g_tail,
+      &g17g_profile, out, sizeof(out), &written));
+   memset(out, 0x5a, sizeof(out));
+   memcpy(before, out, sizeof(out));
+   written = 99;
+   CHECK(!agx_ioto_straight_line_program_compose(
+      AGX_CHIP_G17G, g17p_wrap_va, nops40, sizeof(nops40), &g17g_tail,
+      &g17g_profile, out, sizeof(out), &written));
+   CHECK(written == 99 && memcmp(out, before, sizeof(out)) == 0);
+
+   /* 3. agx_ioto_program_first_copy_offset(): GPU0 inline LDDEV handling,
+    * transactional *offset on late failure, and unsupported chip rejection on
+    * empty bodies. */
+   uint8_t gpu0_body[sizeof(pre_copy) + sizeof(copies)];
+   memcpy(gpu0_body, pre_copy, sizeof(pre_copy));
+   memcpy(gpu0_body + sizeof(pre_copy), copies, sizeof(copies));
+   size_t suffix_off = SIZE_MAX, first_off = SIZE_MAX;
+   CHECK(agx_ioto_program_copy_suffix_offset(
+      AGX_CHIP_G17P, gpu0_body, sizeof(gpu0_body), &suffix_off));
+   CHECK(suffix_off == sizeof(pre_copy));
+   CHECK(agx_ioto_program_first_copy_offset(
+      AGX_CHIP_G17P, gpu0_body, sizeof(gpu0_body), &first_off));
+   CHECK(first_off == sizeof(pre_copy));
+
+   /* Valid COPY followed by a truncated byte must fail without modifying
+    * *offset. */
+   static const uint8_t copy_then_bad[] = {0x2b, 0x00, 0x01, 0x04, 0x06};
+   first_off = 0x1234;
+   CHECK(!agx_ioto_program_first_copy_offset(
+      AGX_CHIP_G17G, copy_then_bad, sizeof(copy_then_bad), &first_off));
+   CHECK(first_off == 0x1234);
+
+   /* Unsupported chip must be rejected even when body_size == 0. */
+   suffix_off = 0x5678;
+   first_off = 0x9abc;
+   CHECK(!agx_ioto_program_copy_suffix_offset(AGX_CHIP_G14X, NULL, 0,
+                                              &suffix_off));
+   CHECK(suffix_off == 0x5678);
+   CHECK(!agx_ioto_program_first_copy_offset(AGX_CHIP_G14X, NULL, 0,
+                                             &first_off));
+   CHECK(first_off == 0x9abc);
+
+   return 0;
+}
+
+
 int
 main(void)
 {
+   CHECK(test_g17p_aliasing_va_bounds_and_copy_offsets() == 0);
    CHECK(test_exact_order() == 0);
    CHECK(test_terminal_suffix_modes() == 0);
    CHECK(test_fail_closed() == 0);
    CHECK(test_rejects_composer_owned_and_pixel_records() == 0);
    CHECK(test_empty_body_and_alias() == 0);
-   CHECK(test_g17p_direct_add3_program() == 0);
    CHECK(test_g17p_no_resource_program() == 0);
    CHECK(test_g17p_fragment_no_resource_program() == 0);
    CHECK(test_g17p_resource_program() == 0);
    CHECK(test_g17p_fragment_resource_program() == 0);
    CHECK(test_g17s_minimal_compute_program() == 0);
    CHECK(test_g17g_graphics_no_resource_programs() == 0);
+   CHECK(test_m5_profile_loader_table_base() == 0);
    printf("agx_ioto_program_core: %llu checks passed\n",
           (unsigned long long)checks);
    return 0;

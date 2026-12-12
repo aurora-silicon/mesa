@@ -14,12 +14,6 @@
 #define KV(f, v) {(uint16_t)(f), (uint64_t)(v)}
 
 static bool
-b_only(enum agx_isa_encoding enc)
-{
-   return enc == AGX_ISA_ENCODING_AGX3B;
-}
-
-static bool
 enc_ok(enum agx_isa_encoding enc)
 {
    return enc == AGX_ISA_ENCODING_AGX3B || agx_encoding_is_g17_class(enc);
@@ -45,24 +39,30 @@ struct src_fields {
 };
 
 static bool
-append_src(struct agx3_field_kv *ov, unsigned *n,
+append_src(enum agx_isa_encoding enc, struct agx3_field_kv *ov, unsigned *n,
            const struct agx3_fltnorm_src *s, const struct src_fields *f)
 {
    uint8_t value_field;
+   uint8_t width = 2; /* 32-bit */
    switch (s->kind) {
    case AGX3_FLTNORM_SRC_IMMEDIATE:
       /* AGX minifloats are 8 bits. */
-      if (s->value > 0xff)
+      if (s->is_f16 || s->value > 0xff)
          return false;
       value_field = f->f_imm;
       break;
    case AGX3_FLTNORM_SRC_REGISTER:
-      if ((s->value & 1) || s->value >= 256)
+      if (s->is_f16) {
+         if (enc != AGX_ISA_ENCODING_AGX3C || s->value >= 256)
+            return false;
+         width = 1; /* 16-bit */
+      } else if ((s->value & 1) || s->value >= 256) {
          return false;
+      }
       value_field = f->f_reg;
       break;
    case AGX3_FLTNORM_SRC_UNIFORM:
-      if (s->value >= 512)
+      if (s->is_f16 || s->value >= 512)
          return false;
       value_field = f->f_uniform;
       break;
@@ -71,7 +71,7 @@ append_src(struct agx3_field_kv *ov, unsigned *n,
    }
 
    ov[(*n)++] = (struct agx3_field_kv)KV(f->f_kind, s->kind);
-   ov[(*n)++] = (struct agx3_field_kv)KV(f->f_width, 2); /* 32-bit */
+   ov[(*n)++] = (struct agx3_field_kv)KV(f->f_width, width);
    ov[(*n)++] = (struct agx3_field_kv)KV(value_field, s->value);
 
    /* Only a register source carries liveness and modifiers; the composer
@@ -188,11 +188,11 @@ agx3_fltnorm_encode(enum agx_isa_encoding enc,
    if (d->first_instruction)
       ov[n++] = (struct agx3_field_kv)KV(68, 1);
 
-   if (!append_src(ov, &n, &d->src[0], &s0))
+   if (!append_src(enc, ov, &n, &d->src[0], &s0))
       return false;
 
    if (d->two_lanes) {
-      if (!append_src(ov, &n, &d->src[1], &s1))
+      if (!append_src(enc, ov, &n, &d->src[1], &s1))
          return false;
    } else {
       /* The one-lane alternative: no second source, and the second operand's
@@ -205,7 +205,7 @@ agx3_fltnorm_encode(enum agx_isa_encoding enc,
       if (d->wait_mask & (1u << i))
          ov[n++] = (struct agx3_field_kv)KV(50 + i, 1);
 
-   if (agx3_bind_compose(enc, "fltnorm", agx3_bind_ep(enc, 0), base, nbase,
+   if (agx3_bind_compose(enc, AGX3_MN_fltnorm, agx3_bind_ep(enc, 0), base, nbase,
                          ov, n, out, len))
       return true;
 
@@ -348,7 +348,7 @@ agx3_persp_rcp_encode(enum agx_isa_encoding enc,
    for (unsigned i = 0; i < nslots(enc); ++i)
       if (d->wait_mask & (1u << i))
          ov[n++] = (struct agx3_field_kv)KV(49 + i, 1);
-   return agx3_bind_compose(enc, "f32rcp", agx3_bind_ep(enc, 0),
+   return agx3_bind_compose(enc, AGX3_MN_f32rcp, agx3_bind_ep(enc, 0),
                             base, 7, ov, n, out, len);
 }
 
@@ -423,7 +423,7 @@ agx3_persp_mul_encode(enum agx_isa_encoding enc,
     * the extended ep5 form.  Try the canonical compact form first so all
     * existing GPR and slot1 witnesses remain byte-identical. */
    for (unsigned ep = 4; ep <= 5; ++ep) {
-      if (agx3_bind_compose(enc, "f32mul", agx3_bind_ep(enc, ep),
+      if (agx3_bind_compose(enc, AGX3_MN_f32mul, agx3_bind_ep(enc, ep),
                             base, 10, ov, n, out, len))
          return true;
    }
@@ -443,7 +443,9 @@ agx3_normflt_encode(enum agx_isa_encoding enc,
    memset(out, 0, AGX3_FLTNORM_MAX_LENGTH);
    *len = 0;
 
-   if (!enc_ok(enc) || (d->dest & 1) || d->dest >= 256 || d->src >= 256)
+   if (!enc_ok(enc) || (enc == AGX_ISA_ENCODING_AGX3D && d->dest_16) ||
+       (!d->dest_16 && (d->dest & 1)) || d->dest >= 256 ||
+       d->src >= 256)
       return false;
    if ((d->wait_mask & ~wait_limit(enc)) != 0)
       return false;
@@ -459,7 +461,7 @@ agx3_normflt_encode(enum agx_isa_encoding enc,
    struct agx3_field_kv base[7];
    unsigned nbase = 0;
    base[nbase++] = (struct agx3_field_kv)KV(9, 2);
-   base[nbase++] = (struct agx3_field_kv)KV(10, 2);
+   base[nbase++] = (struct agx3_field_kv)KV(10, d->dest_16 ? 1 : 2);
    base[nbase++] = (struct agx3_field_kv)KV(25, 2);
    base[nbase++] =
       (struct agx3_field_kv)KV(26, d->is_16bit && d->two_lanes ? 2 : 1);
@@ -488,7 +490,7 @@ agx3_normflt_encode(enum agx_isa_encoding enc,
       if (d->wait_mask & (1u << i))
          ov[n++] = (struct agx3_field_kv)KV(32 + i, 1);
 
-   if (agx3_bind_compose(enc, "normflt", agx3_bind_ep(enc, 0), base, nbase,
+   if (agx3_bind_compose(enc, AGX3_MN_normflt, agx3_bind_ep(enc, 0), base, nbase,
                          ov, n, out, len))
       return true;
 
@@ -558,7 +560,7 @@ agx3_rgb10a2_encode_for_encoding(enum agx_isa_encoding enc,
    fields[n++] = (struct agx3_field_kv)KV(94, 0);
    fields[n++] = (struct agx3_field_kv)KV(95, 0);
    fields[n++] = (struct agx3_field_kv)KV(96, 0);
-   return agx3_bind_compose(enc, "pack", agx3_bind_ep(enc, 0),
+   return agx3_bind_compose(enc, AGX3_MN_pack, agx3_bind_ep(enc, 0),
                            base, 2, fields, n, out, length);
 }
 
@@ -617,7 +619,7 @@ agx3_rgb10a2_unpack_encode(
    for (unsigned i = 0; i < nslots(enc); ++i)
       if (d->wait_mask & (1u << i))
          fields[n++] = (struct agx3_field_kv)KV(32 + i, 1);
-   return agx3_bind_compose(enc, "unpack", 0,
+   return agx3_bind_compose(enc, AGX3_MN_unpack, 0,
                            base, nbase, fields, n, out, length);
 }
 
@@ -635,26 +637,25 @@ agx3_rgb10a2_unpack_encode_g18g(
    *length = 0;
    if (!d || !agx_encoding_is_g17_class(enc) || d->dest > 248 ||
        d->source > 254 || ((d->dest | d->source) & 1) ||
-       (d->wait_mask & ~0xff) || d->layout != AGX3_PACKED_RGB10A2)
+       (d->wait_mask & ~0xff) || d->layout > AGX3_PACKED_RG11B10)
       return false;
 
-   /* Native G17G/G18G RGB10A2 framebuffer reads and
-    * unpack_unorm10a2_to_float use a ten-byte instruction, with f30/f31
-    * selecting the unpack sub-opcode. A retained raw source uses f27;
-    * a discarded one uses f29. Both forms are witnessed with compute
-    * consumers, and framebuffer reads also establish the destination hint.
-    * Packed-float layouts remain outside this G17/G18 contract. */
+   /* Native G17G/G18G packed-format unpack uses a ten-byte instruction, with
+    * f30/f31 selecting the unpack sub-opcode and f40 selecting the layout
+    * (RGB10A2 = 0, RGB9E5 = 1, RG11B10 = 2). A retained raw source uses f27;
+    * a discarded one uses f29. */
    const struct agx3_field_kv base[] = {
       KV(9, 2), KV(10, 2), KV(25, 2), KV(26, 2), KV(30, 3), KV(31, 191),
    };
-   struct agx3_field_kv fields[13] = {
+   struct agx3_field_kv fields[17] = {
       KV(2, d->dest), KV(11, d->dest_hint), KV(18, d->source),
       KV(27, !d->discard), KV(29, d->discard),
+      KV(40, d->layout), KV(41, 0), KV(42, 0), KV(43, 0),
    };
-   unsigned n = 5;
+   unsigned n = 9;
    for (unsigned i = 0; i < 8; ++i)
       if (d->wait_mask & (1u << i))
          fields[n++] = (struct agx3_field_kv)KV(32 + i, 1);
-   return agx3_bind_compose(enc, "unpack", agx3_bind_ep(enc, 0),
+   return agx3_bind_compose(enc, AGX3_MN_unpack, agx3_bind_ep(enc, 0),
                            base, 6, fields, n, out, length);
 }

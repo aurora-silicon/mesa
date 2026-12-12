@@ -73,6 +73,8 @@ struct wsi_device {
    VkExternalSemaphoreHandleTypeFlags timeline_semaphore_export_handle_types;
 
    bool has_import_memory_host;
+   /* minImportedHostPointerAlignment, when has_import_memory_host */
+   uint64_t import_memory_host_alignment;
    bool has_timeline_semaphore;
    bool has_host_query_reset;
 
@@ -114,6 +116,7 @@ struct wsi_device {
    bool force_swapchain_to_currentExtent;
 
    bool disable_unordered_submits;
+   bool supports_async_headless;
 
    struct {
       /* Override the minimum number of images on the swapchain.
@@ -136,6 +139,10 @@ struct wsi_device {
       /* Never report VK_SUBOPTIMAL_KHR. Used to workaround
        * games that cannot handle SUBOPTIMAL correctly. */
       bool ignore_suboptimal;
+
+      /* Select and read Present events on a separate connection to the X
+       * server, so the WSI never reads from the application's connection. */
+      bool dedicated_event_connection;
    } x11;
 
    struct {

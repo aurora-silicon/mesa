@@ -22,48 +22,14 @@ agx_ioto_preshader_target_encoding(enum agx_chip chip)
     * not rediscover it through two decoder table walks for every graphics
     * launcher branch.  The exhaustive preshader tests still validate every
     * listed chip's result through the independent record decoder. */
-   switch (chip) {
-   case AGX_CHIP_G15G:
-   case AGX_CHIP_G15S:
-   case AGX_CHIP_G15C:
-   case AGX_CHIP_G15D:
-   case AGX_CHIP_G16G:
-   case AGX_CHIP_G16S:
-   case AGX_CHIP_G16C:
-   case AGX_CHIP_G17P:
+   switch (agx_chip_ioto_generation(chip)) {
+   case AGX_IOTO_GENERATION_GPU0:
       return AGX_IOTO_PRESHADER_ENCODING_GPU0;
-
-   case AGX_CHIP_G17G:
-   case AGX_CHIP_G17S:
-   case AGX_CHIP_G17C:
+   case AGX_IOTO_GENERATION_GPU1:
       return AGX_IOTO_PRESHADER_ENCODING_GPU1;
-
    default:
       return AGX_IOTO_PRESHADER_ENCODING_UNSUPPORTED;
    }
-}
-
-bool
-agx_ioto_preshader_program_size(uint32_t start, uint32_t end32,
-                                uint64_t alternate_end, size_t *size)
-{
-   if (!size)
-      return false;
-
-   uint64_t length;
-   if (end32 > start) {
-      length = (uint32_t)(end32 - start);
-   } else {
-      if (alternate_end < start)
-         return false;
-      length = alternate_end - start;
-   }
-
-   if (length > SIZE_MAX)
-      return false;
-
-   *size = (size_t)length;
-   return true;
 }
 
 bool
@@ -283,7 +249,7 @@ agx_ioto_constant_program_emit(
          return false;
 
       if (program->absolute_branch) {
-         if (!agx_chip_native_preamble(chip) && !agx_chip_g17_m5(chip))
+         if (!agx_chip_supports_cprog(chip) && !agx_chip_g17_m5(chip))
             return false;
          desc.external_va = program->code_va;
       } else {

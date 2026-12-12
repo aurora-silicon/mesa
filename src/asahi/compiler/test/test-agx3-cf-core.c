@@ -94,7 +94,7 @@ test_half_comparisons(void)
       if(bad==1)src[1]=256;
       if(bad==2)hints[0].cache=hints[0].discard=true;
       if(bad==3)slot=7;
-      if(bad==4)wait=3;
+      if(bad==4)wait=0x40;
       if(bad==5)cond=3;
       REJECT(agx3_cf_icmp_reg16(AGX_ISA_ENCODING_AGX3B,cond,slot,src,hints,wait,out,&len));
       ++checks;
@@ -183,8 +183,7 @@ test_half_zero_lifetime(void)
 }
 
 /*
- * Apple's own bytes for a 16-bit compare against a non-zero constant, from
- * .tmp/g17p-hyprland-cf-evidence/icmp16imm.metal via
+ * Apple's own bytes for a 16-bit compare against a non-zero constant, via
  * `metal-nt -arch applegpu_g17p`. Every kernel differs from the zero control
  * in one place only -- the constant -- and the recovered field is the same
  * f16 the 32-bit source form already uses.
@@ -254,10 +253,9 @@ test_half_immediate_compare(void)
          failures++;
    }
 
-   /* Fresh witnesses from
-    * .tmp/cts-pipeline/witness/cf-uimm16-20260914/uimm16.metal. The dead and
-    * live `ushort x < 4` kernels produce the same compact compare, while the
-    * immediate and relation fields vary independently. */
+   /* Fresh witnesses. The dead and live `ushort x < 4` kernels produce the
+    * same compact compare, while the immediate and relation fields vary
+    * independently. */
    {
       uint8_t bytes[AGX3_CF_MAX_LENGTH], length = 0;
       const struct agx3_cf_source_hints hints[] = {
@@ -288,6 +286,33 @@ test_half_immediate_compare(void)
                                       AGX3_CF_ICOND_ULT, 0, 4, 0, hints[0], 32,
                                       bytes, &length))
          failures++;
+      /* Full 6-bit scoreboard waits compose via 14-byte ep 2 on AGX3B. */
+      {
+         uint16_t reg_src[2] = {18, 1};
+         struct agx3_cf_source_hints reg_h[2] = {{false, false}, {false, false}};
+         checks++;
+         if (!agx3_cf_icmp_reg16(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_EQ, 0,
+                                 reg_src, reg_h, 0x15, bytes, &length) ||
+             length != 14)
+            failures++;
+         checks++;
+         if (!agx3_cf_icmp_imm16_runtime(AGX_ISA_ENCODING_AGX3B,
+                                         AGX3_CF_ICOND_EQ, 0, 4, 0, hints[0],
+                                         0x15, bytes, &length) ||
+             length != 14)
+            failures++;
+         checks++;
+         if (!agx3_cf_icmp_imm16_runtime(AGX_ISA_ENCODING_AGX3B,
+                                         AGX3_CF_ICOND_ULT, 0, 4, 4, hints[0],
+                                         0x05, bytes, &length) ||
+             length != 14)
+            failures++;
+         checks++;
+         if (agx3_cf_icmp_imm16_runtime(AGX_ISA_ENCODING_AGX3B,
+                                        AGX3_CF_ICOND_EQ, 0, 4, 0, hints[0],
+                                        0x40, bytes, &length))
+            failures++;
+      }
    }
 }
 
@@ -380,7 +405,7 @@ test_half_register_compare(void)
          {46, AGX3_CF_FCOND_LT}};
       uint8_t out[AGX3_CF_MAX_LENGTH];
       uint8_t len = 0;
-      const bool ok = agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, "fcmp", 0,
+      const bool ok = agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, AGX3_MN_fcmp, 0,
                                         base, 4, ov, 7, out, &len);
       checks++;
       if (!ok || !hex_is(out, len, f32_rows[i].bytes)) {
@@ -596,8 +621,7 @@ test_float_minifloat_compare(void)
  * Every row below is Apple's byte-exact `metal-nt -arch applegpu_g17p` output
  * for MSL that breaks out of a `for` loop from inside N nested ifs, each
  * condition reading a distinct element of a `device const uint *` so nothing
- * can be folded, and each level storing before the next opens
- * (.tmp/g17p-deep-break-evidence/deepbreak.metal, probe2.metal).
+ * can be folded, and each level storing before the next opens.
  */
 static void
 test_deep_break_levels(void)
@@ -669,7 +693,7 @@ test_uniform_compare(void)
                                    (struct agx3_cf_source_hints){true, false},
                                    out, &len) ||
        !hex_is(out, len, "0a832307060007020000")) {
-      fprintf(stderr, "uniform compare fs-apple +0xbc mismatch\n");
+      fprintf(stderr, "uniform compare (cached counter) mismatch\n");
       ++failures;
    }
    ++checks;
@@ -678,7 +702,7 @@ test_uniform_compare(void)
                                    (struct agx3_cf_source_hints){false, false},
                                    out, &len) ||
        !hex_is(out, len, "0a03230b060007020000")) {
-      fprintf(stderr, "uniform compare cs-apple +0x9e mismatch\n");
+      fprintf(stderr, "uniform compare (uncached counter) mismatch\n");
       ++failures;
    }
    const struct agx3_cf_source_hints none = {false, false};
@@ -701,7 +725,7 @@ test_uniform_compare(void)
 
 
 /* frg-codegen: Apple's G17P loop guard compares the trip-count uniform with
- * an immediate directly (fs-apple.bin +0x0c, 0a072380060087020000). */
+ * an immediate directly, without copying the uniform into a GPR first. */
 static void
 test_uniform_imm_compare(void)
 {
@@ -710,7 +734,7 @@ test_uniform_imm_compare(void)
    if (!agx3_cf_icmp_uniform_imm(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_EQ, 0,
                                  6, 0, out, &len) ||
        !hex_is(out, len, "0a072380060087020000")) {
-      fprintf(stderr, "uniform/immediate compare fs-apple +0x0c mismatch\n");
+      fprintf(stderr, "uniform/immediate compare (loop guard) mismatch\n");
       ++failures;
    }
    /* The register form of the same compare differs only in the operand
@@ -820,6 +844,47 @@ main(void)
                               false, 0, 0, 2, out, &len));
       REJECT(agx3_cf_fcmp_reg(AGX_ISA_ENCODING_AGX3C, (enum agx3_cf_fcond)7,
                               false, 0, 0, 2, out, &len));
+   }
+
+   /* Verify native wait_mask encoding on icmp/fcmp ep 2 forms (AGX3B & AGX3C). */
+   {
+      uint8_t a[AGX3_CF_MAX_LENGTH], b[AGX3_CF_MAX_LENGTH];
+      uint8_t la = 0, lb = 0;
+      const struct agx3_cf_source_hints h[2] = {{false, false}, {false, false}};
+      const uint16_t s[2] = {2, 4};
+      const bool half2[2] = {true, false};
+      for (unsigned e = 0; e < 2; ++e) {
+         const enum agx_isa_encoding enc =
+            e ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+         const uint16_t w1 = 0x1u, w2 = e ? 0x80u : 0x20u;
+         ++checks;
+         if (!agx3_cf_icmp_reg_wait(enc, AGX3_CF_ICOND_EQ, 0, 2, 4, w1, a, &la) ||
+             !agx3_cf_icmp_reg_wait(enc, AGX3_CF_ICOND_EQ, 0, 2, 4, w2, b, &lb) ||
+             la != lb || memcmp(a, b, la) == 0)
+            ++failures;
+         ++checks;
+         if (!agx3_cf_icmp_imm_wait(enc, AGX3_CF_ICOND_EQ, 0, 2, 0, w1, a, &la) ||
+             !agx3_cf_icmp_imm_wait(enc, AGX3_CF_ICOND_EQ, 0, 2, 0, w2, b, &lb) ||
+             la != lb || memcmp(a, b, la) == 0)
+            ++failures;
+         ++checks;
+         if (!agx3_cf_fcmp_reg_wait(enc, AGX3_CF_FCOND_LT, false, 0, 2, 4, w1, a, &la) ||
+             !agx3_cf_fcmp_reg_wait(enc, AGX3_CF_FCOND_LT, false, 0, 2, 4, w2, b, &lb) ||
+             la != lb || memcmp(a, b, la) == 0)
+            ++failures;
+      }
+      ++checks;
+      if (!agx3_cf_icmp_width_m5(AGX3_CF_ICOND_EQ, 0, s, half2, h, 0x81u, a, &la) ||
+          !agx3_cf_icmp_width_m5(AGX3_CF_ICOND_EQ, 0, s, half2, h, 0x02u, b, &lb) ||
+          la != lb || memcmp(a, b, la) == 0)
+         ++failures;
+      ++checks;
+      if (!agx3_cf_icmp_reg16(AGX_ISA_ENCODING_AGX3C, AGX3_CF_ICOND_EQ, 0, s, h, 0x80u, a, &la) ||
+          !agx3_cf_icmp_reg16(AGX_ISA_ENCODING_AGX3C, AGX3_CF_ICOND_EQ, 0, s, h, 0x01u, b, &lb) ||
+          la != lb || memcmp(a, b, la) == 0)
+         ++failures;
+      REJECT(agx3_cf_icmp_reg_wait(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_EQ, 0, 2, 4, 0x40u, a, &la));
+      REJECT(agx3_cf_fcmp_reg_wait(AGX_ISA_ENCODING_AGX3C, AGX3_CF_FCOND_LT, false, 0, 2, 4, 0x100u, a, &la));
    }
 
    if (failures) {

@@ -116,11 +116,12 @@ get_lower_sizes(struct glsl_cmat_description desc, unsigned m_gran,
 
    get_rowcol_gran(desc, m_gran, n_gran, k_gran, &row_gran, &col_gran);
 
-   if (desc.rows > row_gran) {
+   /* A zero granularity leaves that dimension alone. */
+   if (row_gran && desc.rows > row_gran) {
       split_rows = row_gran;
       assert(desc.rows % split_rows == 0);
    }
-   if (desc.cols > col_gran) {
+   if (col_gran && desc.cols > col_gran) {
       split_cols = col_gran;
       assert(desc.cols % split_cols == 0);
    }
@@ -576,7 +577,7 @@ split_cmat_get_coordinate(nir_builder *b,
    adds[1] = nir_umod_imm(b, split_idx, box.outer_cols);
    nir_def *def = nir_cmat_get_coordinate(b, rem_def, .cmat_desc = desc);
 
-   adds[0] = nir_imul_imm(b, adds[0], desc.cols);
+   adds[0] = nir_imul_imm(b, adds[0], desc.rows);
    adds[1] = nir_imul_imm(b, adds[1], desc.cols);
    nir_def *add_vec = nir_vec(b, adds, 2);
    def = nir_iadd(b, def, add_vec);
@@ -590,7 +591,7 @@ call_reduce(nir_builder *b,
             nir_cmat_reduce reduce,
             nir_def *dst, nir_def *src0)
 {
-   nir_cmat_call_instr *ncall = nir_cmat_call_instr_create(b->shader, nir_cmat_call_op_reduce, call->callee);
+   nir_cmat_call_instr *ncall = nir_cmat_call_instr_create(b->shader, nir_cmat_call_op_reduce, call->callee, NULL);
    ncall->params[0] = nir_src_for_ssa(dst);
    ncall->params[1] = nir_src_for_ssa(src0);
    ncall->const_index[0] = reduce;
@@ -603,7 +604,7 @@ call_reduce_finish(nir_builder *b,
                    nir_cmat_reduce reduce,
                    nir_def *dst, nir_def *src0, nir_def *src1)
 {
-   nir_cmat_call_instr *ncall = nir_cmat_call_instr_create(b->shader, nir_cmat_call_op_reduce_finish, call->callee);
+   nir_cmat_call_instr *ncall = nir_cmat_call_instr_create(b->shader, nir_cmat_call_op_reduce_finish, call->callee, NULL);
    ncall->params[0] = nir_src_for_ssa(dst);
    ncall->params[1] = nir_src_for_ssa(src0);
    ncall->params[2] = nir_src_for_ssa(src1);
@@ -618,7 +619,7 @@ call_reduce_2x2(nir_builder *b,
                 nir_def *src0, nir_def *src1,
                 nir_def *src2, nir_def *src3)
 {
-   nir_cmat_call_instr *ncall = nir_cmat_call_instr_create(b->shader, nir_cmat_call_op_reduce_2x2, call->callee);
+   nir_cmat_call_instr *ncall = nir_cmat_call_instr_create(b->shader, nir_cmat_call_op_reduce_2x2, call->callee, NULL);
    ncall->params[0] = nir_src_for_ssa(dst);
    ncall->params[1] = nir_src_for_ssa(src0);
    ncall->params[2] = nir_src_for_ssa(src1);
@@ -836,10 +837,42 @@ split_cmat_load_store(nir_builder *b,
       }
       if (is_load)
          nir_cmat_load(b, &new_deref->def, ptr, stride,
-                       .matrix_layout = layout);
+                       .matrix_layout = layout,
+                       .access = nir_intrinsic_access(intr));
       else
          nir_cmat_store(b, ptr, &new_deref->def, stride,
-                        .matrix_layout = layout);
+                        .matrix_layout = layout,
+                        .access = nir_intrinsic_access(intr));
+   }
+   nir_instr_remove(instr);
+   return true;
+}
+
+
+static bool
+split_cmat_call_reduce_finish(nir_builder *b,
+                              nir_cmat_call_instr *call,
+                              struct split_info *info)
+{
+   nir_instr *instr = &call->instr;
+   struct split_mat *dst_split = find_call_split(info->split_mats, call, 0);
+   struct split_mat *x_split = find_call_split(info->split_mats, call, 1);
+   struct split_mat *y_split = find_call_split(info->split_mats, call, 2);
+   if (!dst_split)
+      return false;
+
+   assert(x_split && y_split);
+   unsigned splits = get_num_splits(dst_split);
+   if (splits <= 1)
+      return false;
+
+   for (unsigned i = 0; i < splits; i++) {
+      nir_deref_instr *dst_deref = recreate_derefs(b, &call->params[0], dst_split->split_vars[i]);
+      nir_deref_instr *x_deref = recreate_derefs(b, &call->params[1], x_split->split_vars[i]);
+      nir_deref_instr *y_deref = recreate_derefs(b, &call->params[2], y_split->split_vars[i]);
+      b->cursor = nir_before_instr(instr);
+      call_reduce_finish(b, call, nir_cmat_call_reduce_flags(call),
+                         &dst_deref->def, &x_deref->def, &y_deref->def);
    }
    nir_instr_remove(instr);
    return true;
@@ -867,10 +900,13 @@ split_cmat_call_per_element_op(nir_builder *b,
       nir_deref_instr *dst_deref = recreate_derefs(b, &call->params[0], dst_split->split_vars[i]);
       nir_deref_instr *src_deref = recreate_derefs(b, &call->params[3], src_split->split_vars[i]);
       struct glsl_cmat_description cmat_desc = *glsl_get_cmat_description(src_split->split_vars[0]->type);
-      nir_cmat_call_instr *new_call = nir_cmat_call_instr_create(b->shader, nir_cmat_call_op_per_element_op, call->callee);
+      b->cursor = nir_before_instr(instr);
+      nir_def *row_off = nir_iadd_imm(b, call->params[1].ssa, cmat_desc.rows * r);
+      nir_def *col_off = nir_iadd_imm(b, call->params[2].ssa, cmat_desc.cols * c);
+      nir_cmat_call_instr *new_call = nir_cmat_call_instr_create(b->shader, nir_cmat_call_op_per_element_op, call->callee, NULL);
       new_call->params[0] = nir_src_for_ssa(&dst_deref->def);
-      new_call->params[1] = nir_src_for_ssa(nir_imm_int(b, cmat_desc.rows * r));
-      new_call->params[2] = nir_src_for_ssa(nir_imm_int(b, cmat_desc.cols * c));
+      new_call->params[1] = nir_src_for_ssa(row_off);
+      new_call->params[2] = nir_src_for_ssa(col_off);
       new_call->params[3] = nir_src_for_ssa(&src_deref->def);
 
       for (unsigned j = 4; j < call->num_params; j++) {
@@ -928,7 +964,7 @@ split_cmat_call_tensor_load_store(nir_builder *b,
          split_tensor_load.split_col_index = i % split->box.outer_cols;
       }
 
-      nir_cmat_call_instr *splitcall = nir_cmat_call_instr_create(b->shader, call->op, call->callee);
+      nir_cmat_call_instr *splitcall = nir_cmat_call_instr_create(b->shader, call->op, call->callee, call->decode_vec_fn);
       splitcall->params[!is_load] = nir_src_for_ssa(&dst_deref->def);
       splitcall->params[is_load] = call->params[is_load];
       splitcall->params[2] = call->params[2];
@@ -1009,6 +1045,9 @@ split_matrix_impl(nir_function_impl *impl, struct split_info *info)
             switch (cmat_call->op) {
             case nir_cmat_call_op_reduce:
                progress |= split_cmat_call_reduce(&b, impl, cmat_call, info);
+               break;
+            case nir_cmat_call_op_reduce_finish:
+               progress |= split_cmat_call_reduce_finish(&b, cmat_call, info);
                break;
             case nir_cmat_call_op_per_element_op:
                progress |= split_cmat_call_per_element_op(&b, cmat_call, info);
@@ -1183,6 +1222,7 @@ nir_calc_tensor_derefs_init(nir_builder *b, struct nir_calc_tensor_info *info,
    info->cols = orig_desc.cols;
 
    info->decode_fnptr = call->callee;
+   info->decode_vec_fnptr = call->decode_vec_fn;
 
    if (is_store && clamp_mode != NIR_TENSOR_CLAMP_UNDEFINED)
       clamp_mode = NIR_TENSOR_CLAMP_CONSTANT;
@@ -1453,11 +1493,19 @@ nir_calc_tensor_derefs(nir_builder *b, struct nir_calc_tensor_info *info,
       idx = nir_iadd(b, idx, nir_imul(b, block_coord[dim], nir_channel(b, info->strides, dim)));
    }
 
-   if (info->decode_fnptr) {
-      nir_variable *decode_out_tmp = nir_local_variable_create(b->impl, glsl_get_bare_type(info->decode_fnptr->params[0].type), "decode_tmp");
+   nir_function *decode_fn;
+   if (info->decode_vec_fnptr && info->use_vec_decode)
+      decode_fn = info->decode_vec_fnptr;
+   else
+      decode_fn = info->decode_fnptr;
+
+   if (decode_fn) {
+      const struct glsl_type *out_type = glsl_get_bare_type(decode_fn->params[0].type);
+      nir_variable *decode_out_tmp = nir_local_variable_create(b->impl, out_type, "decode_vec_tmp");
       nir_deref_instr *decode_out_tmp_deref = nir_build_deref_var(b, decode_out_tmp);
-      nir_call_instr *call = nir_call_instr_create(b->shader, info->decode_fnptr);
-      nir_deref_instr *param_deref = find_decode_deref(info->decode_fnptr->impl);
+      nir_call_instr *call = nir_call_instr_create(b->shader, decode_fn);
+      nir_deref_instr *param_deref = find_decode_deref(decode_fn->impl);
+
       /*
        * The first parameter must be a pointer type with storage class PhysicalStorageBuffer,
        * and the parameter is filled a pointer computed by multiplying the index returned by
@@ -1472,8 +1520,7 @@ nir_calc_tensor_derefs(nir_builder *b, struct nir_calc_tensor_info *info,
          idx_deref = nir_build_deref_ptr_as_array(b, idx_deref, nir_u2uN(b, idx, iter_deref->def.bit_size));
          idx_def = &idx_deref->def;
       } else
-         idx_def = nir_undef(b, info->decode_fnptr->params[1].num_components,
-                             info->decode_fnptr->params[1].bit_size);
+         idx_def = nir_undef(b, decode_fn->params[1].num_components, decode_fn->params[1].bit_size);
 
       call->params[0] = nir_src_for_ssa(&decode_out_tmp_deref->def);
       call->params[1] = nir_src_for_ssa(idx_def);
@@ -1481,9 +1528,13 @@ nir_calc_tensor_derefs(nir_builder *b, struct nir_calc_tensor_info *info,
          call->params[2 + dim] = nir_src_for_ssa(block_coord[dim]);
          call->params[2 + nc + dim] = nir_src_for_ssa(coord_in_block[dim]);
       }
-      const struct glsl_type *out_type = decode_out_tmp->type;
-      nir_def *skipped = info->skip
-         ? nir_u2uN(b, info->skip_value, glsl_get_bit_size(out_type)) : NULL;
+      nir_def *skipped = NULL;
+      if (info->skip) {
+         /* A vector decode returns one value per element of its vector. */
+         skipped = nir_u2uN(b, info->skip_value, glsl_get_bit_size(out_type));
+         if (glsl_get_vector_elements(out_type) > 1)
+            skipped = nir_replicate(b, skipped, glsl_get_vector_elements(out_type));
+      }
       nir_if *nif = info->skip ? nir_push_if(b, nir_inot(b, info->skip)) : NULL;
       nir_builder_instr_insert(b, &call->instr);
       idx = nir_load_deref(b, decode_out_tmp_deref);

@@ -20,6 +20,15 @@ hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
    return (uint8_t *)current + AGX_CDM_STREAM_LINK_LENGTH;
 }
 
+/* The streams here record no sparse sites (hk_cs::sparse_sites stays zero),
+ * so the merge never moves any. */
+void
+hk_cmd_buffer_move_sparse_sites(struct hk_cmd_buffer *cmd, const void *from,
+                                const void *from_end, uint8_t *to, size_t skip)
+{
+   assert(!"no sparse sites are recorded");
+}
+
 /* Merged streams here record no attachments; with more than one merge call
  * the compiler keeps hk_cs_merge_cdm() out of line, with its attachment loop. */
 bool
@@ -103,6 +112,52 @@ init_opener(struct hk_cs *cs, uint8_t *bytes, size_t size, bool memory,
    }
 }
 
+/* Patch sites and the pin move with the words an inline merge copies; a site
+ * on b's folded opening barrier moves to a's trailing record, and a pin on
+ * a's tail stays where b adds nothing after it. */
+static void
+check_merge_alias_sites(void)
+{
+   static struct hk_cmd_buffer cmd;
+   uint8_t a_bytes[HK_CS_SPACE_PADDING + 256], b_bytes[64];
+   struct hk_cs a, b;
+   uint8_t *a_tail = a_bytes + LAUNCH_BYTES;
+
+   init_tail(&a, a_bytes, sizeof(a_bytes), false);
+   init_opener(&b, b_bytes, sizeof(b_bytes), false, true);
+   agx3_cmdstream_store_le32(b_bytes + AGX3_CDM_BARRIER_SIZE + LAUNCH_BYTES,
+                             plain_flush);
+   b.current = b_bytes + 2 * AGX3_CDM_BARRIER_SIZE + LAUNCH_BYTES;
+   b.strong_flush_end = b.alias_pin = b.current;
+   a.cmd = b.cmd = &cmd;
+   b.alias_sites = 2;
+   cmd.alias_sites = UTIL_DYNARRAY_INIT;
+   const struct hk_alias_site opener = {(uint32_t *)b_bytes, memory_flush};
+   const struct hk_alias_site flush = {
+      (uint32_t *)(b_bytes + AGX3_CDM_BARRIER_SIZE + LAUNCH_BYTES),
+      memory_flush};
+   util_dynarray_append(&cmd.alias_sites, opener);
+   util_dynarray_append(&cmd.alias_sites, flush);
+   hk_cs_merge_cdm(&a, &b);
+
+   const struct hk_alias_site *sites = cmd.alias_sites.data;
+   assert((uint8_t *)sites[0].word == a_tail);
+   assert((uint8_t *)sites[1].word ==
+          a_tail + AGX3_CDM_BARRIER_SIZE + LAUNCH_BYTES);
+   assert(word_at(sites[1].word) == plain_flush);
+   assert((uint8_t *)a.alias_pin ==
+          (uint8_t *)sites[1].word + AGX3_CDM_BARRIER_SIZE);
+   assert(a.alias_sites == 2);
+   util_dynarray_fini(&cmd.alias_sites);
+
+   init_tail(&a, a_bytes, sizeof(a_bytes), false);
+   init_opener(&b, b_bytes, sizeof(b_bytes), false, false);
+   a.cmd = b.cmd = &cmd;
+   a.alias_pin = a.current;
+   hk_cs_merge_cdm(&a, &b);
+   assert(a.alias_pin == a.current);
+}
+
 static void
 check_merge_memory_scope(void)
 {
@@ -177,61 +232,238 @@ check_merge_memory_scope(void)
 static void
 check_as_contracts(void)
 {
+   static const uint32_t g17p_chip_ids[] = {0x6040, 0x6041, 0x8140};
+   for (unsigned i = 0; i < ARRAY_SIZE(g17p_chip_ids); ++i) {
+      struct agx_device dev = {
+         .chip = AGX_CHIP_G17P,
+         .params = {.chip_id = g17p_chip_ids[i]},
+      };
+      /* Exercise every combination: AS construction cannot imply traversal,
+       * and bounded execution alone cannot select the extended-prior ABI. */
+      for (unsigned bits = 0; bits < 8; ++bits) {
+         dev.params.features =
+            ((bits & 1) ? DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS : 0) |
+            ((bits & 2) ? DRM_ASAHI_FEATURE_RENDER_RAY_QUERY : 0) |
+            ((bits & 4) ? DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD : 0);
+         assert(hk_gen1_as_only_enabled(&dev) == ((bits & 5) == 5));
+         assert(hk_g17p_rt_enabled(&dev) == ((bits & 3) == 3));
+         assert(hk_gen1_as_enabled(&dev) ==
+                (((bits & 5) == 5) || ((bits & 3) == 3)));
+      }
+   }
    struct agx_device dev = {
-      .chip = AGX_CHIP_G17P,
-      .params = {.chip_id = 0x6040, .gpu_generation = 16, .gpu_variant = 'S'},
+      .params = {.chip_id = 0x6040, .features = UINT64_MAX},
    };
-   /* Exercise every combination: AS construction cannot imply traversal,
-    * and bounded execution alone cannot select the extended-prior ABI. */
-   for (unsigned bits = 0; bits < 8; ++bits) {
+   for (enum agx_chip chip = AGX_CHIP_G13G; chip < AGX_CHIP_UNKNOWN; ++chip) {
+      dev.chip = chip;
+      if (!agx_chip_native_agx3(chip))
+         assert(!hk_gen1_as_only_enabled(&dev) && !hk_g17p_rt_enabled(&dev));
+   }
+}
+
+/* Native AGX3B chips (G15*, G16G, G17P) take the GEN1 contracts directly from
+ * the kernel feature bits: EXACT_PRIOR_BARRIERS | RENDER_RAY_QUERY selects
+ * traversal, and EXACT_PRIOR_BARRIERS | BOUNDED_AS_BUILD selects AS-only.
+ * RENDER_MESH_OUTPUT changes neither. */
+static void
+check_g16g_as_contracts(void)
+{
+   struct agx_device dev = {
+      .chip = AGX_CHIP_G16G,
+      .params = {.chip_id = 0x8132, .gpu_generation = 16, .gpu_variant = 'G'},
+   };
+   for (unsigned bits = 0; bits < 16; ++bits) {
       dev.params.features =
          ((bits & 1) ? DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS : 0) |
          ((bits & 2) ? DRM_ASAHI_FEATURE_RENDER_RAY_QUERY : 0) |
-         ((bits & 4) ? DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD : 0);
-      assert(hk_g16s_as_enabled(&dev) == ((bits & 5) == 5));
-      assert(hk_g17p_rt_enabled(&dev) == ((bits & 3) == 3));
-      assert(hk_gen1_as_enabled(&dev) ==
-             (((bits & 5) == 5) || ((bits & 3) == 3)));
+         ((bits & 4) ? DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD : 0) |
+         ((bits & 8) ? DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT : 0);
+      const bool rt = (bits & 3) == 3;
+      const bool as_only = (bits & 5) == 5;
+      assert(hk_gen1_as_only_enabled(&dev) == as_only);
+      assert(hk_g17p_rt_enabled(&dev) == rt);
+      assert(hk_gen1_as_enabled(&dev) == (rt || as_only));
+      assert(hk_gen1_rt_chip(&dev) == (rt || as_only));
    }
+   /* Non-native-AGX3 chips do not take the GEN1 paths even with every bit. */
    dev.params.features = UINT64_MAX;
-   dev.params.chip_id = 0x8140;
-   assert(!hk_g16s_as_enabled(&dev) && hk_g17p_rt_enabled(&dev));
-   dev.params.chip_id = 0x6040;
-   dev.params.gpu_variant = 'G';
-   assert(!hk_g16s_as_enabled(&dev));
-   dev.params.gpu_variant = 'S';
-   dev.params.gpu_generation = 17;
-   assert(!hk_g16s_as_enabled(&dev));
-   dev.params.gpu_generation = 16;
    for (enum agx_chip chip = AGX_CHIP_G13G; chip < AGX_CHIP_UNKNOWN; ++chip) {
       dev.chip = chip;
-      if (chip != AGX_CHIP_G17P)
-         assert(!hk_g16s_as_enabled(&dev) && !hk_g17p_rt_enabled(&dev));
+      if (agx_chip_native_agx3(chip))
+         continue;
+      assert(!hk_g17p_rt_enabled(&dev) && !hk_gen1_as_enabled(&dev) &&
+             !hk_gen1_rt_chip(&dev));
    }
+   /* The GEN1 runtime covers all native AGX3B chips (uAPI-gated). */
+   for (enum agx_chip chip = AGX_CHIP_G13G; chip < AGX_CHIP_UNKNOWN; ++chip)
+      assert(agx_chip_gen1_rt(chip) == agx_chip_native_agx3(chip));
+   /* G17P keeps RT enabled as before. */
+   dev.chip = AGX_CHIP_G17P;
+   assert(hk_g17p_rt_enabled(&dev) && hk_gen1_rt_chip(&dev));
+}
+
+static void
+check_merge_g18_compute_resources(void)
+{
+   uint8_t a_bytes[HK_CS_SPACE_PADDING + 128] = {0}, b_bytes[32] = {0};
+   struct hk_cs a = {
+      .type = HK_CS_CDM,
+      .start = a_bytes,
+      .current = a_bytes + 8,
+      .end = a_bytes + sizeof(a_bytes),
+      .g18_compute_resources = {
+         .version = 2,
+         .flags = 1u,
+         .registers_16 = 48,
+         .scratch_bytes = 128,
+         .spectpr_scratch_bytes = 64,
+         .staging_16 = 16,
+         .constant_registers_16 = 8,
+         .constant_scratch_bytes = 32,
+         .constant_staging_16 = 4,
+         .local_bytes = 2048,
+         .imageblock_stride = 16,
+         .variable_shared_bytes = 256,
+         .local_size = {16, 8, 1}, /* product = 128 */
+      },
+   };
+   struct hk_cs b = {
+      .type = HK_CS_CDM,
+      .start = b_bytes,
+      .current = b_bytes + 8,
+      .end = b_bytes + sizeof(b_bytes),
+      .g18_compute_resources = {
+         .version = 2,
+         .flags = 2u,
+         .registers_16 = 96,
+         .scratch_bytes = 64,
+         .spectpr_scratch_bytes = 256,
+         .staging_16 = 8,
+         .constant_registers_16 = 16,
+         .constant_scratch_bytes = 16,
+         .constant_staging_16 = 12,
+         .local_bytes = 1024,
+         .imageblock_stride = 32,
+         .variable_shared_bytes = 512,
+         .local_size = {32, 8, 1}, /* product = 256 > 128 */
+      },
+   };
+   hk_cs_merge_cdm(&a, &b);
+   assert(a.g18_compute_resources.version == 2);
+   assert(a.g18_compute_resources.flags == 3u);
+   assert(a.g18_compute_resources.registers_16 == 96);
+   assert(a.g18_compute_resources.scratch_bytes == 128);
+   assert(a.g18_compute_resources.spectpr_scratch_bytes == 256);
+   assert(a.g18_compute_resources.staging_16 == 16);
+   assert(a.g18_compute_resources.constant_registers_16 == 16);
+   assert(a.g18_compute_resources.constant_scratch_bytes == 32);
+   assert(a.g18_compute_resources.constant_staging_16 == 12);
+   assert(a.g18_compute_resources.local_bytes == 2048);
+   assert(a.g18_compute_resources.imageblock_stride == 32);
+   assert(a.g18_compute_resources.variable_shared_bytes == 512);
+   assert(a.g18_compute_resources.local_size[0] == 32 &&
+          a.g18_compute_resources.local_size[1] == 8 &&
+          a.g18_compute_resources.local_size[2] == 1);
+
+   /* A smaller follow-up launch keeps the larger local_size product rather
+    * than doing a per-axis max that could exceed 1024 threads. */
+   struct hk_cs c = {
+      .type = HK_CS_CDM,
+      .start = b_bytes,
+      .current = b_bytes + 8,
+      .end = b_bytes + sizeof(b_bytes),
+      .g18_compute_resources = {
+         .version = 2,
+         .flags = 1u,
+         .registers_16 = 32,
+         .local_size = {1, 64, 2}, /* product = 128 < 256 */
+      },
+   };
+   hk_cs_merge_cdm(&a, &c);
+   assert(a.g18_compute_resources.registers_16 == 96);
+   assert(a.g18_compute_resources.local_size[0] == 32 &&
+          a.g18_compute_resources.local_size[1] == 8 &&
+          a.g18_compute_resources.local_size[2] == 1);
+
+   /* Merging into an empty (version == 0) destination adopts src whole. */
+   struct hk_cs empty = {
+      .type = HK_CS_CDM,
+      .start = a_bytes,
+      .current = a_bytes + 8,
+      .end = a_bytes + sizeof(a_bytes),
+   };
+   hk_cs_merge_cdm(&empty, &b);
+   assert(empty.g18_compute_resources.version == 2 &&
+          empty.g18_compute_resources.registers_16 == 96 &&
+          empty.g18_compute_resources.local_size[0] == 32 &&
+          empty.g18_compute_resources.local_size[1] == 8 &&
+          empty.g18_compute_resources.local_size[2] == 1);
+}
+
+static void
+check_merge_g18_render_resources(void)
+{
+   struct drm_asahi_g18_render_resources a = {0};
+   struct drm_asahi_g18_render_resources b = {0};
+   hk_g18_note_render_stage_resources(&a, false, 64, 528, 8);
+   hk_g18_note_render_stage_resources(&a, true, 40, 0, 4);
+   hk_g18_note_render_stage_resources(&b, false, 80, 256, 12);
+   hk_g18_note_render_stage_resources(&b, true, 56, 1024, 6);
+   a.tile_registers_16[0] = 24;
+   b.tile_registers_16[0] = 32;
+   b.tile_staging_16[0] = 8;
+
+   hk_g18_merge_render_resources(&a, &b);
+   assert(a.version == 1 && a.flags == 3u);
+   assert(a.vertex_registers_16 == 80 && a.vertex_scratch_bytes == 528 &&
+          a.vertex_staging_16 == 12);
+   assert(a.fragment_registers_16 == 56 && a.fragment_scratch_bytes == 1024 &&
+          a.fragment_staging_16 == 6);
+   assert(a.tile_registers_16[0] == 32 && a.tile_staging_16[0] == 8);
+
+   struct drm_asahi_g18_render_resources empty = {0};
+   hk_g18_merge_render_resources(&empty, &a);
+   assert(empty.version == 1 && empty.vertex_scratch_bytes == 528 &&
+          empty.fragment_scratch_bytes == 1024);
 }
 
 int main(void)
 {
    check_as_contracts();
+   check_g16g_as_contracts();
    for (enum agx_chip chip = AGX_CHIP_G13G; chip < AGX_CHIP_UNKNOWN; ++chip)
       assert(hk_shader_binary_version(chip) ==
              (chip == AGX_CHIP_G17P || chip == AGX_CHIP_G17G ||
-              chip == AGX_CHIP_G17S || chip == AGX_CHIP_G17C ? 39 :
-              chip <= AGX_CHIP_G15P ? 36 : 34));
+              chip == AGX_CHIP_G17S || chip == AGX_CHIP_G17C ||
+              chip == AGX_CHIP_G17D ? 60 :
+              chip <= AGX_CHIP_G15P ? 42 : 46));
    assert(hk_as_build_flags(AGX_CHIP_G17P, 0, true) == 0);
    assert(hk_as_build_flags(AGX_CHIP_G17P, DRM_ASAHI_FEATURE_RENDER_RAY_QUERY, true) == 0);
    assert(hk_as_build_flags(AGX_CHIP_G17P, DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD, false) == 0);
    assert(hk_as_build_flags(AGX_CHIP_G17P, DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD, true) ==
           DRM_ASAHI_COMPUTE_AS_BUILD);
    assert(hk_as_build_flags(AGX_CHIP_G17P, UINT64_MAX, true) == DRM_ASAHI_COMPUTE_AS_BUILD);
-   /* Even a future classic kernel advertising every bit keeps zero flags. */
+   /* G16G runs the same GEN1 builder: the flag follows its kernel's
+    * BOUNDED_AS_BUILD exactly as on G17P. */
+   assert(hk_as_build_flags(AGX_CHIP_G16G, 0, true) == 0);
+   assert(hk_as_build_flags(AGX_CHIP_G16G, DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                                           DRM_ASAHI_FEATURE_RENDER_RAY_QUERY,
+                            true) == 0);
+   assert(hk_as_build_flags(AGX_CHIP_G16G, DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD, false) == 0);
+   assert(hk_as_build_flags(AGX_CHIP_G16G, DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD, true) ==
+          DRM_ASAHI_COMPUTE_AS_BUILD);
+   /* Even a future kernel advertising every bit keeps zero flags on the
+    * chips without the GEN1 builder. */
    for (enum agx_chip chip = AGX_CHIP_G13G; chip <= AGX_CHIP_G17A; ++chip)
-      if (chip != AGX_CHIP_G17P)
+      if (!agx_chip_native_agx3(chip))
          assert(hk_as_build_flags(chip, UINT64_MAX, true) == 0);
    for (unsigned a = 0; a < 2; ++a)
       for (unsigned b = 0; b < 2; ++b)
          for (unsigned link = 0; link < 2; ++link)
             check_merge(a, b, link);
    check_merge_memory_scope();
+   check_merge_alias_sites();
+   check_merge_g18_compute_resources();
+   check_merge_g18_render_resources();
    return 0;
 }

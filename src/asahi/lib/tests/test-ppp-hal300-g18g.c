@@ -555,9 +555,13 @@ test_compute(void)
    indirect_info.pipeline |= 1;
    CHECK(!agx3_cdm_indirect_launch_pack(&indirect_info, indirect_packed));
 
-   /* Only the flag-free barrier is captured: every other flag value is
-    * refused on G18G in both directions, although G17G admits all of them. */
+   /* The flag-free barrier and the flags=5 strong flush are captured:
+    * every other flag value is refused on G18G in both directions,
+    * although G17G admits all of them.  flags=5 is grounded from rel24b+
+    * chained launches (hk_cmd_dispatch.c). */
    for (unsigned flags = 1; flags <= 0xf; ++flags) {
+      if (flags == 5)
+         continue;
       CHECK(!agx3_cdm_barrier_flags_grounded(AGX_CHIP_G18G, flags));
       CHECK(agx3_cdm_barrier_flags_grounded(AGX_CHIP_G17G, flags));
 
@@ -576,6 +580,19 @@ test_compute(void)
                                     &barrier) &&
             barrier.flags == flags);
    }
+
+   /* The flags=5 strong flush is grounded on G18G hardware. */
+   CHECK(agx3_cdm_barrier_flags_grounded(AGX_CHIP_G18G, 5));
+   const struct agx3_cdm_barrier_info strong = {
+      .chip = AGX_CHIP_G18G,
+      .flags = 5,
+   };
+   CHECK(agx3_cdm_barrier_pack(&strong, barrier_packed));
+   static const uint32_t strong_words[] = {UINT32_C(0x60001560)};
+   CHECK(equal_words(barrier_packed, sizeof(barrier_packed), strong_words, 1));
+   CHECK(agx3_cdm_barrier_unpack(AGX_CHIP_G18G, barrier_packed,
+                                 sizeof(barrier_packed), &barrier) &&
+         barrier.flags == 5);
 
    /* No capture has a substream barrier, even a flag-free one. */
    const struct agx3_cdm_substream_barrier_info substream = {
@@ -711,25 +728,40 @@ test_closed_forms(void)
    CHECK(!agx_vdm_index_list_indirect_pack_words_unk2(
       AGX_CHIP_G18G, 6, false, false, 0, 0, 0x10000100001, 0, 0, 7, &indirect));
    struct agx_vdm_barrier_core vdm_barrier;
+   /* Apple's word lacks the USC cache invalidate (bit 3) that we add. */
    static const uint8_t apple_vdm_barrier[] = {0x60, 0x09, 0x00, 0x21};
-   CHECK(agx_vdm_barrier_core_pack(AGX_CHIP_G18G, &vdm_barrier));
-   CHECK(vdm_barrier.length == sizeof(apple_vdm_barrier) &&
-         memcmp(vdm_barrier.bytes, apple_vdm_barrier,
-                sizeof(apple_vdm_barrier)) == 0);
+   static const uint8_t packed_vdm_barrier[] = {0x68, 0x09, 0x00, 0x21};
+   CHECK(agx_vdm_barrier_core_pack(AGX_CHIP_G18G, false, &vdm_barrier));
+   CHECK(vdm_barrier.length == sizeof(packed_vdm_barrier) &&
+         memcmp(vdm_barrier.bytes, packed_vdm_barrier,
+                sizeof(packed_vdm_barrier)) == 0);
+   CHECK(agx_vdm_barrier_core_unpack(AGX_CHIP_G18G, apple_vdm_barrier,
+                                     sizeof(apple_vdm_barrier)));
+   CHECK(agx_vdm_barrier_core_unpack(AGX_CHIP_G18G, packed_vdm_barrier,
+                                     sizeof(packed_vdm_barrier)));
    CHECK(!agx_vdm_barrier_core_unpack(AGX_CHIP_G18G, apple_vdm_barrier,
                                      sizeof(apple_vdm_barrier) - 1));
-   /* Stream links and tessellation still lack G18 evidence. */
-   CHECK(!agx_vdm_stream_link_core_supported(AGX_CHIP_G18G));
+   /* Direct 8-byte VDM stream links work on G18G; tessellation still lacks
+    * G18 evidence. */
+   CHECK(agx_vdm_stream_link_core_supported(AGX_CHIP_G18G));
+   struct agx_vdm_stream_link_core vdm_link;
+   uint64_t unpacked_vdm_link = 0;
+   CHECK(agx_vdm_stream_link_core_pack(AGX_CHIP_G18G, UINT64_C(0x3a4b5c6d8),
+                                       &vdm_link));
+   CHECK(agx_vdm_stream_link_core_unpack(AGX_CHIP_G18G, vdm_link.bytes,
+                                         vdm_link.length, &unpacked_vdm_link));
+   CHECK(unpacked_vdm_link == UINT64_C(0x3a4b5c6d8));
    CHECK(!agx_vdm_tessellate_direct_target_supported(AGX_CHIP_G18G));
 
-   /* Lines are a G18G shape; a point size on a line has no capture. */
+   /* Lines are a G18G shape, including TES isolines carrying a default
+    * point-size UVS word. */
    struct agx_ppp_hal300_graphics_fields lines = {
       .fragment_program = 0x10000168780,
       .object_type = AGX_PPP_HAL300_LINES,
       .point_size_output = true,
    };
    struct agx_ppp_hal300_graphics_core out;
-   CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &lines, &out));
+   CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &lines, &out));
    lines.point_size_output = false;
    CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &lines, &out));
    lines.object_type = (enum agx_ppp_hal300_object_type)3;

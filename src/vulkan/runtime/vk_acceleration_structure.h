@@ -37,6 +37,7 @@ extern "C" {
 
 enum vk_acceleration_structure_build_step {
    VK_ACCELERATION_STRUCTURE_BUILD_STEP_TOP,
+   VK_ACCELERATION_STRUCTURE_BUILD_STEP_INIT_SCRATCH,
    VK_ACCELERATION_STRUCTURE_BUILD_STEP_BUILD_LEAVES,
    VK_ACCELERATION_STRUCTURE_BUILD_STEP_MORTON_SORT,
    VK_ACCELERATION_STRUCTURE_BUILD_STEP_PAIR_TRIANGLES,
@@ -71,6 +72,9 @@ struct vk_acceleration_structure {
    uint64_t addr;
    uint64_t offset;
    uint64_t size;
+
+   /* Optional driver index into a native acceleration-structure table. */
+   uint32_t driver_resource_id;
 };
 
 static inline VkDeviceAddress
@@ -101,6 +105,7 @@ struct vk_build_config {
    enum vk_internal_build_type internal_type;
    bool updateable;
    bool u64_keys;
+   bool packed_u64_keys;
    bool late_pair_compression;
    uint32_t build_flags;
 };
@@ -137,6 +142,8 @@ struct vk_acceleration_structure_build_state {
    /* Internal state of vk_acceleration_structure.c */
    uint32_t scratch_offset;
    bool processed;
+   bool fused_leaf_morton;
+   uint32_t fused_geom_index;
 
    uint32_t morton_sort_dispatch_size;
    uint32_t morton_sort_passes;
@@ -154,6 +161,12 @@ struct vk_acceleration_structure_build_args {
    bool emit_markers;
    bool has_update;
    bool morton_phase_dispatch;
+   /* H-PLOC builds of at most this many leaves use the neighbour search that
+    * exchanges candidates by subgroup shuffles instead of shared atomics: the
+    * same tree, with shorter dependency chains, which wins on small builds and
+    * can lose on large ones. 0 = never.
+    */
+   uint32_t hploc_shuffle_max_leaves;
 };
 
 struct vk_acceleration_structure_build_ops {
@@ -168,20 +181,28 @@ struct vk_acceleration_structure_build_ops {
    VkDeviceSize (*get_encode_scratch_size)(VkDevice device, const struct vk_acceleration_structure_build_state *state);
    VkDeviceSize (*get_update_scratch_size)(VkDevice device, const struct vk_acceleration_structure_build_state *state);
 
-   /* We always call flush_buffer_write_cp after init_update_scratch which
-    * takes care of required flush.
+   /* Initialize the scratch of every build: the IR header of non-update
+    * builds and the update scratch. The driver emits whatever barriers its
+    * writes need before compute shaders read them. Takes precedence over
+    * init_update_scratch.
     */
-   void (*init_update_scratch)(VkCommandBuffer cmd_buffer, const struct vk_acceleration_structure_build_state *states, uint32_t build_count);
+   void (*init_scratch)(VkCommandBuffer cmd_buffer, const struct vk_acceleration_structure_build_state *states, uint32_t build_count);
+   /* Alternative to init_scratch: the common code writes the IR headers via
+    * vk_device::write_buffer_cp and calls this only for update builds.
+    * Return true when update scratch was written and needs a flush.
+    */
+   bool (*init_update_scratch)(VkCommandBuffer cmd_buffer, const struct vk_acceleration_structure_build_state *states, uint32_t build_count);
 
    void (*encode)(VkCommandBuffer commandBuffer, struct vk_device *device, struct vk_meta_device *meta,
                   const struct vk_acceleration_structure_build_args *args, struct vk_acceleration_structure_build_state *states,
-                  uint32_t build_count, bool flushed_compute_after_init_update_scratch);
+                  uint32_t build_count, bool flushed_compute_after_init_scratch);
 
    VkResult (*build_leaves)(VkCommandBuffer commandBuffer, struct vk_device *device,
                             struct vk_meta_device *meta,
                             const struct vk_acceleration_structure_build_args *args,
                             struct vk_acceleration_structure_build_state *states,
                             uint32_t build_count, uint32_t build_flags);
+   bool allow_fused_leaf_morton;
 
    const uint32_t *leaf_spirv_override;
    size_t leaf_spirv_override_size;
@@ -216,6 +237,7 @@ VkResult vk_get_bvh_build_pipeline_spv(struct vk_device *device, struct vk_meta_
                                        uint32_t flags, VkPipeline *pipeline,
                                        bool unaligned_dispatch);
 
+/* Refresh leaf IR while retaining an existing internal topology. */
 VkResult vk_cmd_build_as_leaves(VkCommandBuffer commandBuffer, struct vk_device *device,
                                 struct vk_meta_device *meta,
                                 const struct vk_acceleration_structure_build_args *args,
@@ -246,12 +268,6 @@ void vk_get_as_build_sizes(VkDevice _device, VkAccelerationStructureBuildTypeKHR
                            const struct vk_acceleration_structure_build_args *args);
 
 bool vk_acceleration_struct_vtx_format_supported(VkFormat format);
-
-/* Refresh leaf IR while retaining an existing internal topology. */
-VkResult vk_cmd_build_as_leaves(VkCommandBuffer commandBuffer,
-   struct vk_device *device, struct vk_meta_device *meta,
-   const struct vk_acceleration_structure_build_args *args,
-   const struct vk_acceleration_structure_build_state *state);
 
 static inline VkGeometryTypeKHR
 vk_get_as_geometry_type(const VkAccelerationStructureBuildGeometryInfoKHR *build_info)
@@ -297,6 +313,23 @@ vk_ir_node_size(VkGeometryTypeKHR geometry_type, uint32_t build_flags)
    }
    return size;
 }
+
+/* The internal node count is updated in lbvh_build_internal for LBVH
+ * and from the PLOC shader for PLOC.
+ */
+#define VK_IR_HEADER_INIT                                             \
+   (struct vk_ir_header) {                                            \
+      .min_bounds = {0x7fffffff, 0x7fffffff, 0x7fffffff},             \
+      .max_bounds = {0x80000000, 0x80000000, 0x80000000},             \
+      .dispatch_size_y = 1,                                           \
+      .dispatch_size_z = 1,                                           \
+      .sync_data =                                                    \
+         {                                                            \
+            /* Will be updated by the first PLOC shader invocation */ \
+            .task_counts = {TASK_INDEX_INVALID, TASK_INDEX_INVALID},  \
+            .current_phase_end_counter = TASK_INDEX_INVALID,          \
+         },                                                           \
+   }
 
 #ifdef __cplusplus
 }

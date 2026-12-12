@@ -48,6 +48,9 @@ void
 zink_batch_reset_all(struct zink_context *ctx);
 
 void
+zink_batch_reset_completed(struct zink_context *ctx);
+
+void
 zink_batch_state_destroy(struct zink_screen *screen, struct zink_batch_state *bs);
 
 void
@@ -110,7 +113,7 @@ zink_batch_usage_matches(const struct zink_batch_usage *u, const struct zink_bat
 static ALWAYS_INLINE bool
 zink_batch_usage_exists(const struct zink_batch_usage *u)
 {
-   return u && (u->usage || zink_batch_usage_is_unflushed(u));
+   return u && (p_atomic_read(&u->unflushed) || p_atomic_read(&u->usage));
 }
 
 static ALWAYS_INLINE unsigned
@@ -128,6 +131,13 @@ zink_batch_state_append(struct zink_batch_state **list, struct zink_batch_state 
       *list = bs;
    *last = bs;
    bs->next = NULL;
+}
+
+static inline void
+zink_batch_mark_host_transfer_write(struct zink_batch_state *bs, const struct zink_resource *res)
+{
+   if (res->obj->host_visible && (res->obj->is_buffer || res->linear))
+      bs->has_host_transfer_write = true;
 }
 
 bool

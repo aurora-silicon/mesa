@@ -172,6 +172,49 @@ TEST_F(CProgCertificate, PackBoundaryDependencyChain) {
    util_dynarray_fini(&binary);
 }
 
+/* Two 16-bit imports into the halves of one register, high half first: the
+ * second RLD must wait for the first (G17P loses a half when both are in
+ * flight). Halves of different registers stay independent. */
+static void
+pack_half_imports(agx_builder *b, unsigned first_dest, unsigned second_dest,
+                  agx3_static_spill_load_desc loads[2])
+{
+   agx_load_cprog_agx3_to(b,agx_register(first_dest,AGX_SIZE_16),17);
+   agx_load_cprog_agx3_to(b,agx_register(second_dest,AGX_SIZE_16),16);
+   agx_uniform_store(b,agx_register(0,AGX_SIZE_32),agx_immediate(64),1);
+   agx_uniform_store(b,agx_register(2,AGX_SIZE_32),agx_immediate(66),1);
+   agx_stop(b);
+   struct util_dynarray binary=UTIL_DYNARRAY_INIT;
+   ASSERT_TRUE(agx3_pack_binary(b->shader,&binary));
+   /* An RLD is 8 bytes, or 4 in its compact form (no wait). */
+   size_t offset=0;
+   for(unsigned i=0;i<2;i++) {
+      const uint8_t *code=(const uint8_t *)binary.data+offset;
+      ASSERT_GE(binary.size,offset+8);
+      const size_t length=
+         agx3_static_spill_decode_load(AGX_ISA_ENCODING_AGX3B,code,8,&loads[i])?8:4;
+      ASSERT_TRUE(length==8||
+         agx3_static_spill_decode_load(AGX_ISA_ENCODING_AGX3B,code,4,&loads[i]));
+      offset+=length;
+   }
+   util_dynarray_fini(&binary);
+}
+
+TEST_F(CProgCertificate, HalfImportsOfOneRegisterAreOrdered) {
+   agx3_static_spill_load_desc loads[2]={};
+   pack_half_imports(b,1,0,loads);
+   EXPECT_EQ(loads[0].dest,1u);EXPECT_EQ(loads[0].tps_half,9u);
+   EXPECT_EQ(loads[1].dest,0u);EXPECT_EQ(loads[1].tps_half,8u);
+   EXPECT_NE(loads[1].wait_mask&(1u<<(loads[0].slot-1)),0u);
+}
+
+TEST_F(CProgCertificate, HalfImportsOfTwoRegistersStayIndependent) {
+   agx3_static_spill_load_desc loads[2]={};
+   pack_half_imports(b,1,4,loads);
+   EXPECT_EQ(loads[0].dest,1u);EXPECT_EQ(loads[1].dest,4u);
+   EXPECT_EQ(loads[1].wait_mask&(1u<<(loads[0].slot-1)),0u);
+}
+
 TEST_F(CProgCertificate, Qualified188ByteBoundary) {
    import();auto ops=spill(188,184);EXPECT_TRUE(certify());
    ops.load->src[0]=agx_immediate(188);EXPECT_FALSE(certify());
@@ -200,9 +243,32 @@ protected:
    FragmentCProgCertificate() {
       b->shader->stage=info.stage=b->shader->nir->info.stage=MESA_SHADER_FRAGMENT;
    }
+   void check_pack_boundary(unsigned frame_B, unsigned offset_B) {
+      import();ASSERT_TRUE(agx3_cprog_spill_provenance(b->shader));
+      spill(frame_B,offset_B);
+      agx_uniform_store(b,agx_register(4,AGX_SIZE_32),agx_immediate(64),1);
+      agx_stop(b);ASSERT_TRUE(certify());
+      struct util_dynarray binary=UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader,&binary));ASSERT_TRUE(certify());
+      ASSERT_GE(binary.size,26u);
+      const uint8_t *code=(const uint8_t *)binary.data;
+      agx3_static_spill_load_desc imports={},reload={};agx3_static_spill_store_desc store={};
+      ASSERT_TRUE(agx3_static_spill_decode_load(AGX_ISA_ENCODING_AGX3B,code,8,&imports));
+      ASSERT_TRUE(agx3_static_spill_decode_store(AGX_ISA_ENCODING_AGX3B,code+8,10,&store));
+      ASSERT_TRUE(agx3_static_spill_decode_load(AGX_ISA_ENCODING_AGX3B,code+18,8,&reload));
+      EXPECT_EQ(imports.tps_half,8u);EXPECT_NE(imports.wait_mask&32u,0u);
+      EXPECT_EQ(store.tps_half,offset_B/2);EXPECT_EQ(reload.tps_half,offset_B/2);
+      EXPECT_NE(store.wait_mask&(1u<<(imports.slot-1)),0u);
+      EXPECT_NE(reload.wait_mask&(1u<<(store.slot-1)),0u);
+      uint8_t carrier[AGX3_ALU_MAX_LENGTH],length=0;
+      ASSERT_TRUE(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3B,4,
+         1u<<(reload.slot-1),carrier,&length));
+      ASSERT_GE(binary.size,26u+length);EXPECT_EQ(memcmp(code+26,carrier,length),0);
+      util_dynarray_fini(&binary);
+   }
 };
 TEST_F(FragmentCProgCertificate, SeparateStageVersionContract) {
-   info.preamble_scratch_size=192;
+   info.preamble_scratch_size=AGX3_CPROG_FS_STATIC_SPILL_MAX_B;
    info.agx3_preamble_static_spill_version=AGX3_CPROG_FS_STATIC_SPILL_VERSION;
    EXPECT_TRUE(agx3_cprog_static_spill_info_valid(&info));
    info.agx3_preamble_static_spill_version=AGX3_CPROG_STATIC_SPILL_VERSION;
@@ -215,26 +281,37 @@ TEST_F(FragmentCProgCertificate, SeparateStageVersionContract) {
    info.stage=MESA_SHADER_VERTEX;EXPECT_FALSE(agx3_cprog_static_spill_info_valid(&info));
    info.stage=MESA_SHADER_COMPUTE;EXPECT_FALSE(agx3_cprog_static_spill_info_valid(&info));
    info.stage=MESA_SHADER_GEOMETRY;EXPECT_FALSE(agx3_cprog_static_spill_info_valid(&info));
-   info.stage=MESA_SHADER_FRAGMENT;info.preamble_scratch_size=196;
+   info.stage=MESA_SHADER_FRAGMENT;info.preamble_scratch_size=AGX3_CPROG_FS_STATIC_SPILL_MAX_B+4;
    EXPECT_FALSE(agx3_cprog_static_spill_info_valid(&info));
-   info.preamble_scratch_size=191;EXPECT_FALSE(agx3_cprog_static_spill_info_valid(&info));
+   info.preamble_scratch_size=AGX3_CPROG_FS_STATIC_SPILL_MAX_B-1;EXPECT_FALSE(agx3_cprog_static_spill_info_valid(&info));
    info.preamble_scratch_size=32;EXPECT_FALSE(agx3_cprog_static_spill_info_valid(&info));
    info.preamble_scratch_size=64;EXPECT_TRUE(agx3_cprog_static_spill_info_valid(&info));
    info.preamble_scratch_size=104;EXPECT_TRUE(agx3_cprog_static_spill_info_valid(&info));
+   info.preamble_scratch_size=196;EXPECT_TRUE(agx3_cprog_static_spill_info_valid(&info));
+   info.preamble_scratch_size=292;EXPECT_TRUE(agx3_cprog_static_spill_info_valid(&info));
 }
-TEST_F(FragmentCProgCertificate, ProvenanceAnd192WordBoundary) {
+TEST_F(FragmentCProgCertificate, ProvenanceAndMaxWordBoundary) {
    import();ASSERT_TRUE(agx3_cprog_spill_provenance(b->shader));
-   auto ops=spill(192,188);EXPECT_TRUE(certify());EXPECT_FALSE(certify(false));
+   auto ops=spill(AGX3_CPROG_FS_STATIC_SPILL_MAX_B,AGX3_CPROG_FS_STATIC_SPILL_MAX_B-4);
+   EXPECT_TRUE(certify());EXPECT_FALSE(certify(false));
    EXPECT_FALSE(agx3_cprog_spill_provenance(b->shader));
-   ops.load->src[0]=agx_immediate(192);EXPECT_FALSE(certify());
-   ops.load->src[0]=agx_immediate(188);b->shader->scratch_size_B=196;
-   info.preamble_scratch_size=196;EXPECT_FALSE(certify());
+   ops.load->src[0]=agx_immediate(AGX3_CPROG_FS_STATIC_SPILL_MAX_B);EXPECT_FALSE(certify());
+   ops.load->src[0]=agx_immediate(AGX3_CPROG_FS_STATIC_SPILL_MAX_B-4);
+   b->shader->scratch_size_B=AGX3_CPROG_FS_STATIC_SPILL_MAX_B+4;
+   info.preamble_scratch_size=AGX3_CPROG_FS_STATIC_SPILL_MAX_B+4;EXPECT_FALSE(certify());
 }
-TEST_F(FragmentCProgCertificate, Last192HalfAndRoundedFrame) {
-   import();auto ops=spill(192,190,true);EXPECT_TRUE(certify());
-   ops.store->src[1]=agx_immediate(192);EXPECT_FALSE(certify());
-   ops.store->src[1]=agx_immediate(190);b->shader->scratch_size_B=194;
-   info.preamble_scratch_size=196;EXPECT_FALSE(certify());
+TEST_F(FragmentCProgCertificate, LastMaxHalfAndRoundedFrame) {
+   import();auto ops=spill(AGX3_CPROG_FS_STATIC_SPILL_MAX_B-2,AGX3_CPROG_FS_STATIC_SPILL_MAX_B-4,true);
+   info.preamble_scratch_size=AGX3_CPROG_FS_STATIC_SPILL_MAX_B;
+   EXPECT_TRUE(certify());
+   b->shader->scratch_size_B=AGX3_CPROG_FS_STATIC_SPILL_MAX_B;
+   ops.store->src[1]=agx_immediate(AGX3_CPROG_FS_STATIC_SPILL_MAX_B-2);
+   ops.load->src[0]=agx_immediate(AGX3_CPROG_FS_STATIC_SPILL_MAX_B-2);
+   EXPECT_TRUE(certify());
+   ops.store->src[1]=agx_immediate(AGX3_CPROG_FS_STATIC_SPILL_MAX_B);EXPECT_FALSE(certify());
+   ops.store->src[1]=agx_immediate(AGX3_CPROG_FS_STATIC_SPILL_MAX_B-2);
+   b->shader->scratch_size_B=AGX3_CPROG_FS_STATIC_SPILL_MAX_B+2;
+   info.preamble_scratch_size=AGX3_CPROG_FS_STATIC_SPILL_MAX_B+4;EXPECT_FALSE(certify());
 }
 TEST_F(FragmentCProgCertificate, ImportsCannotBeSpillOrExport) {
    import();auto ops=spill(64,60);EXPECT_TRUE(certify());
@@ -271,25 +348,12 @@ TEST_F(FragmentCProgCertificate, ExistingScratchAndStageMismatchRejected) {
    EXPECT_FALSE(certify());
 }
 TEST_F(FragmentCProgCertificate, Pack192ByteBoundary) {
-   import();ASSERT_TRUE(agx3_cprog_spill_provenance(b->shader));
-   spill(192,188);agx_uniform_store(b,agx_register(4,AGX_SIZE_32),agx_immediate(64),1);
-   agx_stop(b);ASSERT_TRUE(certify());
-   struct util_dynarray binary=UTIL_DYNARRAY_INIT;
-   ASSERT_TRUE(agx3_pack_binary(b->shader,&binary));ASSERT_TRUE(certify());
-   const uint8_t *code=(const uint8_t *)binary.data;
-   agx3_static_spill_load_desc imports={},reload={};agx3_static_spill_store_desc store={};
-   ASSERT_TRUE(agx3_static_spill_decode_load(AGX_ISA_ENCODING_AGX3B,code,8,&imports));
-   ASSERT_TRUE(agx3_static_spill_decode_store(AGX_ISA_ENCODING_AGX3B,code+8,10,&store));
-   ASSERT_TRUE(agx3_static_spill_decode_load(AGX_ISA_ENCODING_AGX3B,code+18,8,&reload));
-   EXPECT_EQ(imports.tps_half,8u);EXPECT_NE(imports.wait_mask&32u,0u);
-   EXPECT_EQ(store.tps_half,94u);EXPECT_EQ(reload.tps_half,94u);
-   EXPECT_NE(store.wait_mask&(1u<<(imports.slot-1)),0u);
-   EXPECT_NE(reload.wait_mask&(1u<<(store.slot-1)),0u);
-   uint8_t carrier[AGX3_ALU_MAX_LENGTH],length=0;
-   ASSERT_TRUE(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3B,4,
-      1u<<(reload.slot-1),carrier,&length));
-   ASSERT_GE(binary.size,26u+length);EXPECT_EQ(memcmp(code+26,carrier,length),0);
-   util_dynarray_fini(&binary);
+   check_pack_boundary(192,188);
+}
+
+TEST_F(FragmentCProgCertificate, PackMaxByteBoundary) {
+   check_pack_boundary(AGX3_CPROG_FS_STATIC_SPILL_MAX_B,
+                       AGX3_CPROG_FS_STATIC_SPILL_MAX_B-4);
 }
 
 TEST_F(FragmentCProgCertificate, OutputStagePublishedAfterCertification) {

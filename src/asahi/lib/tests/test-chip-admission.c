@@ -9,7 +9,6 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <stdio.h>
-#include <string.h>
 
 #include "agx_chip.h"
 #include "agx_va_runtime_hole.h"
@@ -175,13 +174,19 @@ main(void)
    assert(agx_chip_from_params(&bad) == AGX_CHIP_G16S);
    assert(!agx_params_driver_supported(&bad));
 
-   const char variants[] = {'X', 'C'};
+   const char variants[] = {'C'};
    for (unsigned v = 0; v < sizeof(variants); ++v) {
       struct drm_asahi_params_global t6041 = g15_params(variants[v], 0x6041, 4);
       t6041.gpu_generation = 16;
       t6041.gpu_hal_generation = DRM_ASAHI_GPU_HAL_200;
       assert(agx_chip_from_params(&t6041) == AGX_CHIP_G17P);
       assert(agx_params_driver_supported(&t6041));
+
+      /* The out-of-tree T6041 X identity is not the Aurora contract. */
+      bad = t6041;
+      bad.gpu_variant = 'X';
+      assert(agx_chip_from_params(&bad) == AGX_CHIP_UNKNOWN);
+      assert(!agx_params_driver_supported(&bad));
 
       bad = t6041;
       bad.core_masks[1] = 0x1ff;
@@ -211,43 +216,6 @@ main(void)
    assert(agx_chip_from_params(&bad) == AGX_CHIP_G16S);
 
    {
-      struct drm_asahi_params_global upstream = g15_params('X', 0x6041, 4);
-      upstream.gpu_generation = 16;
-      upstream.usc_generation = 0;
-      upstream.gpu_hal_generation = 0;
-      upstream.features = 1ull << 1;
-      assert(!agx_params_driver_supported(&upstream));
-      assert(agx_params_fixup_upstream_uapi(&upstream));
-      assert(upstream.features == 0);
-      assert(upstream.usc_generation == AGX_ISA_AGX3);
-      assert(upstream.gpu_hal_generation == DRM_ASAHI_GPU_HAL_200);
-      assert(agx_chip_from_params(&upstream) == AGX_CHIP_G17P);
-      assert(agx_params_driver_supported(&upstream));
-      assert(!agx_params_fixup_upstream_uapi(&upstream));
-
-      upstream = g15_params('X', 0x6041, 4);
-      upstream.gpu_generation = 16;
-      upstream.usc_generation = 0;
-      upstream.gpu_hal_generation = 0;
-      upstream.features = DRM_ASAHI_FEATURE_SOFT_FAULTS | (1ull << 1);
-      assert(agx_params_fixup_upstream_uapi(&upstream));
-      assert(upstream.features == DRM_ASAHI_FEATURE_SOFT_FAULTS);
-
-      struct drm_asahi_params_global t8132 = g15_params('G', 0x8132, 1);
-      t8132.gpu_generation = 16;
-      t8132.usc_generation = 0;
-      t8132.gpu_hal_generation = 0;
-      assert(agx_params_fixup_upstream_uapi(&t8132));
-      assert(t8132.usc_generation == 0);
-      assert(!agx_params_driver_supported(&t8132));
-
-      struct drm_asahi_params_global g15c_copy = g15c;
-      g15c_copy.features = 1ull << 1;
-      assert(!agx_params_fixup_upstream_uapi(&g15c_copy));
-      assert(g15c_copy.features == 1ull << 1);
-   }
-
-   {
       const uint64_t g17_features =
          DRM_ASAHI_FEATURE_VM_STATUS | DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES |
          DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
@@ -256,7 +224,7 @@ main(void)
          DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
          DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD |
          DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS;
-      const char letters[] = {'C', 'X'};
+      const char letters[] = {'C'};
       for (unsigned v = 0; v < sizeof(letters); ++v) {
          struct drm_asahi_params_global aurora =
             g15_params(letters[v], 0x6041, 4);
@@ -265,8 +233,6 @@ main(void)
          aurora.gpu_revision = 0x11;
          aurora.features = g17_features;
          const struct drm_asahi_params_global before = aurora;
-         assert(!agx_params_fixup_upstream_uapi(&aurora));
-         assert(memcmp(&aurora, &before, sizeof(aurora)) == 0);
          assert(agx_chip_from_params(&aurora) == AGX_CHIP_G17P);
          assert(agx_params_driver_supported(&aurora));
          assert(agx_chip_usc_base_page_fill_returns_for(
@@ -290,6 +256,17 @@ main(void)
    assert(agx_chip_usc_helper_table_slots(AGX_CHIP_G17P, 6) == 6);
    assert(agx_chip_usc_helper_table_slots(AGX_CHIP_G17P, 10) == 10);
 
+   /* Implemented matrix paths are available without process flags. */
+   const enum agx_chip matrix_chips[] = {
+      AGX_CHIP_G13G, AGX_CHIP_G13X, AGX_CHIP_G14G, AGX_CHIP_G14X,
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G15D,
+      AGX_CHIP_G16G, AGX_CHIP_G16S, AGX_CHIP_G16C, AGX_CHIP_G17P,
+      AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
+      AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(matrix_chips); ++i)
+      assert(agx_chip_cooperative_matrix_supported(matrix_chips[i]));
+
    /* The M5 Max (T6050, G17C) is admitted with its four clusters only, by
     * default and on the M5 bring-up path. */
    struct drm_asahi_params_global t6050c = g15_params('C', 0x6050, 4);
@@ -297,35 +274,87 @@ main(void)
    t6050c.gpu_hal_generation = DRM_ASAHI_GPU_HAL_300;
    assert(agx_chip_from_params(&t6050c) == AGX_CHIP_G17C);
    assert(agx_chip_g17_m5(AGX_CHIP_G17C));
-   assert(agx_params_m5_bringup_supported(&t6050c));
    assert(agx_params_m5_supported(&t6050c));
    assert(!agx_params_driver_supported(&t6050c));
 
    bad = t6050c;
    bad.num_clusters_total = 2;
-   assert(!agx_params_m5_bringup_supported(&bad));
    assert(!agx_params_m5_supported(&bad));
 
    bad = t6050c;
    bad.chip_id = 0x6051;
-   assert(!agx_params_m5_bringup_supported(&bad));
    assert(!agx_params_m5_supported(&bad));
 
    bad = t6050c;
    bad.num_dies = 2;
-   assert(!agx_params_m5_bringup_supported(&bad));
    assert(!agx_params_m5_supported(&bad));
 
    bad = t6050c;
    bad.gpu_hal_generation = DRM_ASAHI_GPU_HAL_200;
    assert(!agx_params_m5_supported(&bad));
 
-   /* The M5 Pro (T6050, G17S) stays on the bring-up path. */
+   /* M5 Pro's exact shipping topology is admitted without an environment
+    * override. Another topology remains unsupported. */
+   struct drm_asahi_params_global t6050s = g15_params('S', 0x6050, 2);
+   t6050s.gpu_generation = 17;
+   t6050s.gpu_hal_generation = DRM_ASAHI_GPU_HAL_300;
+   assert(agx_chip_from_params(&t6050s) == AGX_CHIP_G17S);
+   assert(agx_params_m5_supported(&t6050s));
+
+   bad = t6050s;
+   bad.num_dies = 2;
+   assert(!agx_params_m5_supported(&bad));
+   bad = t6050s;
+   bad.chip_id = 0x6051;
+   assert(!agx_params_m5_supported(&bad));
+   bad = t6050s;
+   bad.gpu_hal_generation = DRM_ASAHI_GPU_HAL_200;
+   assert(!agx_params_m5_supported(&bad));
+   bad = t6050s;
+   bad.usc_generation = 2;
+   assert(!agx_params_m5_supported(&bad));
+
+   /* Four clusters do not describe an M5 Pro. */
    bad = t6050c;
    bad.gpu_variant = 'S';
    assert(agx_chip_from_params(&bad) == AGX_CHIP_G17S);
-   assert(agx_params_m5_bringup_supported(&bad));
    assert(!agx_params_m5_supported(&bad));
+
+   /* The M5 Ultra (T6050, G17D) is admitted with its two dies and eight
+    * clusters only. */
+   struct drm_asahi_params_global t6050d = g15_params('D', 0x6050, 8);
+   t6050d.gpu_generation = 17;
+   t6050d.gpu_hal_generation = DRM_ASAHI_GPU_HAL_300;
+   t6050d.num_dies = 2;
+   assert(agx_chip_from_params(&t6050d) == AGX_CHIP_G17D);
+   assert(agx_chip_g17_m5(AGX_CHIP_G17D));
+   assert(agx_params_m5_supported(&t6050d));
+   assert(!agx_params_driver_supported(&t6050d));
+
+   bad = t6050d;
+   bad.num_dies = 1;
+   assert(!agx_params_m5_supported(&bad));
+   bad = t6050d;
+   bad.num_clusters_total = 4;
+   assert(!agx_params_m5_supported(&bad));
+   bad = t6050d;
+   bad.chip_id = 0x6051;
+   assert(!agx_params_m5_supported(&bad));
+   bad = t6050d;
+   bad.gpu_hal_generation = DRM_ASAHI_GPU_HAL_200;
+   assert(!agx_params_m5_supported(&bad));
+
+   /* Two dies describe neither an M5 Pro nor an M5 Max. */
+   bad = t6050d;
+   bad.gpu_variant = 'C';
+   bad.num_clusters_total = 4;
+   assert(!agx_params_m5_supported(&bad));
+   bad.num_dies = 1;
+   assert(agx_params_m5_supported(&bad));
+
+   /* GL runs through zink on the M5 Ultra and on no other chip. */
+   for (unsigned c = 0; c <= AGX_CHIP_UNKNOWN; ++c)
+      assert(agx_chip_gl_through_zink(c) == (c == AGX_CHIP_G17D));
 
    /* The M5 (T8142, G17G) is admitted by its exact kernel identity. */
    struct drm_asahi_params_global m5 = {
@@ -387,6 +416,18 @@ main(void)
    assert(agx_params_native_kernel_abi_supported(&bad));
    bad = g15g;
    bad.features = (UINT64_C(1) << 3) | (UINT64_C(1) << 5);
+   assert(!agx_params_native_kernel_abi_supported(&bad));
+   /* The shared g16 backend on T8122: VM status and independent queues
+    * plus the native contract, no scheduled queues (J615 feature word). */
+   bad = g15g;
+   bad.features = UINT64_C(0x10260005c06);
+   assert(agx_params_native_kernel_abi_supported(&bad));
+   bad.features &= ~DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+   assert(!agx_params_native_kernel_abi_supported(&bad));
+   bad.features = UINT64_C(0x10260005c06) &
+                  ~DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS;
+   assert(!agx_params_native_kernel_abi_supported(&bad));
+   bad.features = UINT64_C(0x10260005c06) & ~DRM_ASAHI_FEATURE_VM_STATUS;
    assert(!agx_params_native_kernel_abi_supported(&bad));
 
    bad = g15g;

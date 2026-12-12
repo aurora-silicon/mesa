@@ -22,8 +22,6 @@
 #include "drm-shim/drm_shim.h"
 #include "drm-uapi/asahi_drm.h"
 
-bool drm_shim_driver_prefers_first_render_node = true;
-
 /* Bind/unbind mutate the shared mapping array and own its BO references.
  * Submission validation retains pointers into that array while walking it. */
 static simple_mtx_t shim_mapping_lock = SIMPLE_MTX_INITIALIZER;
@@ -128,6 +126,8 @@ static const struct drm_asahi_params_global params_g16s = {
    .command_timestamp_frequency_hz = 1000000000,
    .usc_generation = 3,
    .gpu_hal_generation = DRM_ASAHI_GPU_HAL_200,
+   /* As the t6040 kernel reports it (g17::Config::max_mesh_workgroups). */
+   .max_mesh_workgroups = 256,
 };
 
 /* An explicit capability-bearing fixture tests RT exposure and eight queues.
@@ -155,6 +155,8 @@ static const struct drm_asahi_params_global params_g16s_rt = {
    .command_timestamp_frequency_hz = 1000000000,
    .usc_generation = 3,
    .gpu_hal_generation = DRM_ASAHI_GPU_HAL_200,
+   /* As the t6040 kernel reports it (g17::Config::max_mesh_workgroups). */
+   .max_mesh_workgroups = 256,
 };
 
 /* The AS-only contract deliberately lacks the traversal capability. */
@@ -180,6 +182,8 @@ static const struct drm_asahi_params_global params_g16s_as = {
    .command_timestamp_frequency_hz = 1000000000,
    .usc_generation = 3,
    .gpu_hal_generation = DRM_ASAHI_GPU_HAL_200,
+   /* As the t6040 kernel reports it (g17::Config::max_mesh_workgroups). */
+   .max_mesh_workgroups = 256,
 };
 
 /*
@@ -189,6 +193,8 @@ static const struct drm_asahi_params_global params_g16s_as = {
  * generation 3, HAL 200, and soft faults on because fault_control defaults to
  * 0xb.  Select with ASAHI_SHIM_CHIP=g17p.  This exists so the Honeykrisp G17P
  * shader and command-stream paths can be exercised without hardware.
+ * ASAHI_SHIM_RENDER_RAY_QUERY=1 adds the render ray query feature of kernels
+ * that admit them, which G17P ray tracing pipelines need (shim_features()).
  */
 static const struct drm_asahi_params_global params_g17p = {
    .features = DRM_ASAHI_FEATURE_SOFT_FAULTS |
@@ -224,6 +230,7 @@ static const struct drm_asahi_params_global params_g17p = {
                   DRM_ASAHI_FEATURE_VM_STATUS_MIRROR |                        \
                   DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |                    \
                   DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |                       \
+                  DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |               \
                   DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD |                        \
                   DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS,                       \
       .gpu_generation = 16, .gpu_variant = (variant), .gpu_revision = 0x11,   \
@@ -240,37 +247,47 @@ static const struct drm_asahi_params_global params_g17p = {
 
 static const struct drm_asahi_params_global params_t6041 =
    SHIM_T6041_AURORA_PARAMS('C');
-static const struct drm_asahi_params_global params_t6041x =
-   SHIM_T6041_AURORA_PARAMS('X');
 
 static const struct drm_asahi_queue_limits queue_limits_g17 = {
    .max_queues = 42,
    .max_in_flight_per_queue = 1,
 };
 
-static const struct drm_asahi_params_global params_g16g = {
-   .features = DRM_ASAHI_FEATURE_VM_STATUS |
-               DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
-               DRM_ASAHI_FEATURE_VM_STATUS_MIRROR |
-               DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS,
-   .gpu_generation = 16,
-   .gpu_variant = 'G',
-   .gpu_revision = 0x10,
-   .chip_id = 0x8132,
-   .num_dies = 1,
-   .num_clusters_total = 1,
-   .num_cores_per_cluster = 10,
-   .core_masks = {0x3ff},
-   .vm_start = 0x4000,
-   .vm_end = (1ull << 42) - 0x8000ull,
-   .vm_kernel_min_size = 0x20000000,
-   .max_commands_per_submission = 64,
-   .max_attachments = 16,
-   .max_frequency_khz = 1470000,
-   .command_timestamp_frequency_hz = 1000000000,
-   .usc_generation = 3,
-   .gpu_hal_generation = DRM_ASAHI_GPU_HAL_200,
-};
+/* T8132 / M4 (G16G) as the g16 kernel reports it (feature word 0x1c02). */
+#define SHIM_T8132_PARAMS(extra_features)                                     \
+   {                                                                          \
+      .features = DRM_ASAHI_FEATURE_VM_STATUS |                               \
+                  DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |                 \
+                  DRM_ASAHI_FEATURE_VM_STATUS_MIRROR |                        \
+                  DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS | (extra_features),  \
+      .gpu_generation = 16, .gpu_variant = 'G', .gpu_revision = 0x10,         \
+      .chip_id = 0x8132, .num_dies = 1, .num_clusters_total = 1,              \
+      .num_cores_per_cluster = 10, .core_masks = {0x3ff},                     \
+      .vm_start = 0x4000, .vm_end = (1ull << 42) - 0x8000ull,                 \
+      .vm_kernel_min_size = 0x20000000,                                       \
+      .max_commands_per_submission = 64, .max_attachments = 16,               \
+      .max_frequency_khz = 1470000,                                           \
+      .command_timestamp_frequency_hz = 1000000000, .usc_generation = 3,      \
+      .gpu_hal_generation = DRM_ASAHI_GPU_HAL_200,                            \
+   }
+
+static const struct drm_asahi_params_global params_g16g = SHIM_T8132_PARAMS(0);
+
+/* ASAHI_SHIM_CHIP=g16g-mesh: T8132 with the mesh-output tiler-heap protection
+ * bit so Borealis exposes G16G native mesh shaders without hardware. */
+static const struct drm_asahi_params_global params_g16g_mesh =
+   SHIM_T8132_PARAMS(DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT);
+
+/* ASAHI_SHIM_CHIP=g16g-rt: T8132 with the ray-query, bounded AS-build, and
+ * mesh-output features G17P's kernel reports. The g16 kernel advertises
+ * ray query and bounded AS builds since bd41d2114095 ("drm/asahi: g16: add
+ * RENDER_RAY_QUERY and BOUNDED_AS_BUILD support"), but not mesh output yet.
+ * It exercises the G16G ray-tracing and mesh paths without hardware;
+ * submissions are not executed or validated. */
+static const struct drm_asahi_params_global params_g16g_rt =
+   SHIM_T8132_PARAMS(DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT |
+                     DRM_ASAHI_FEATURE_RENDER_RAY_QUERY |
+                     DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD);
 
 /*
  * T6030 / M3 Pro, as the M3 kernel (drivers/gpu/drm/apple/gpu-g15-backend.c
@@ -388,6 +405,26 @@ static const struct drm_asahi_params_global params_g17s = {
    .usc_generation = 3, .gpu_hal_generation = DRM_ASAHI_GPU_HAL_300,
 };
 
+/* Explicit offline M5 Ultra identity (ASAHI_SHIM_CHIP=g17d) for
+ * command-generation tests: the M5 Pro profile's features with the M5 Ultra's
+ * admission contract (agx_params_m5_supported()): T6050, variant D, two dies,
+ * eight clusters of ten cores. It exercises what only a two-die, eight-cluster
+ * part selects: the scoped compute ordering record and the eight-cluster
+ * helper-table offsets. */
+static const struct drm_asahi_params_global params_g17d = {
+   .features = DRM_ASAHI_FEATURE_SOFT_FAULTS | DRM_ASAHI_FEATURE_RENDER_RESOURCES |
+               DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2,
+   .gpu_generation = 17, .gpu_variant = 'D', .gpu_revision = 0,
+   .chip_id = 0x6050, .num_dies = 2, .num_clusters_total = 8,
+   .num_cores_per_cluster = 10,
+   .core_masks = {0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff},
+   .vm_start = 0x4000, .vm_end = (1ull << 42) - 0x8000ull,
+   .vm_kernel_min_size = 0x20000000, .max_commands_per_submission = 64,
+   .max_attachments = 16, .max_frequency_khz = 1500000,
+   .command_timestamp_frequency_hz = 1000000000,
+   .usc_generation = 3, .gpu_hal_generation = DRM_ASAHI_GPU_HAL_300,
+};
+
 /* The M5 Pro as the G17 kernel runtime presents it: GET_PARAMS of the E2
  * kernel on a J716s (features 0x23cfe7c06, two clusters of ten cores): no
  * soft faults, the M5 command set's features (program storage lists, shader
@@ -403,6 +440,7 @@ static const struct drm_asahi_params_global params_g17s_kernel = {
    .features = DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
                DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
+               DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |
                DRM_ASAHI_FEATURE_FEW_PRIMITIVES |
                DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
                DRM_ASAHI_FEATURE_RENDER_RESOURCES |
@@ -557,12 +595,16 @@ shim_params(void)
       return &params_g15c;
    if (chip && !strcmp(chip, "g16g"))
       return &params_g16g;
+   if (chip && !strcmp(chip, "g16g-mesh"))
+      return &params_g16g_mesh;
+   if (chip && !strcmp(chip, "g16g-rt"))
+      return &params_g16g_rt;
    if (chip && !strcmp(chip, "g17s"))
       return &params_g17s;
+   if (chip && !strcmp(chip, "g17d"))
+      return &params_g17d;
    if (chip && !strcmp(chip, "t6041"))
       return &params_t6041;
-   if (chip && !strcmp(chip, "t6041x"))
-      return &params_t6041x;
 
    return &params_g13g;
 }
@@ -577,8 +619,7 @@ static bool
 shim_g17_runtime(void)
 {
    const struct drm_asahi_params_global *params = shim_params();
-   return params == &params_g17p || params == &params_t6041 ||
-          params == &params_t6041x;
+   return params == &params_g17p || params == &params_t6041;
 }
 
 /* Whether the selected identity is driven by the M3 (G15) kernel, whose
@@ -894,7 +935,75 @@ merge_stream_stats(const struct asahi_g17p_stream_stats *stats)
 {
    stream_totals.draws += stats->draws;
    stream_totals.state_updates += stats->state_updates;
+   stream_totals.elided_bind_tails += stats->elided_bind_tails;
+   stream_totals.incremental_fs_ppp_updates += stats->incremental_fs_ppp_updates;
+   stream_totals.incremental_cull_ppp_updates +=
+      stats->incremental_cull_ppp_updates;
+   stream_totals.incremental_viewport_ppp_updates +=
+      stats->incremental_viewport_ppp_updates;
    stream_totals.no_varying_fs |= stats->no_varying_fs;
+}
+
+static void __attribute__((destructor))
+check_bind_tail_counts(void)
+{
+   const char *spec = getenv("ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS");
+   if (!spec || !spec[0])
+      return;
+
+   unsigned exp_full = 0, exp_elided = 0, exp_fs_ppp = 0, exp_cull_ppp = 0,
+            exp_vp_ppp = 0;
+   const int parsed = sscanf(spec, "%u,%u,%u,%u,%u", &exp_full, &exp_elided,
+                             &exp_fs_ppp, &exp_cull_ppp, &exp_vp_ppp);
+   if (parsed < 3 || parsed > 5) {
+      fprintf(stderr, "shim: invalid ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=%s\n",
+              spec);
+      _Exit(EXIT_FAILURE);
+   }
+
+   const unsigned full =
+      stream_totals.state_updates - stream_totals.elided_bind_tails;
+   if (full != exp_full || stream_totals.elided_bind_tails != exp_elided ||
+       stream_totals.incremental_fs_ppp_updates != exp_fs_ppp ||
+       (parsed >= 4 &&
+        stream_totals.incremental_cull_ppp_updates != exp_cull_ppp) ||
+       (parsed == 5 &&
+        stream_totals.incremental_viewport_ppp_updates != exp_vp_ppp)) {
+      if (parsed == 5) {
+         fprintf(stderr,
+                 "shim: G17P bind-tail counts mismatch: got full=%u elided=%u "
+                 "fs_ppp=%u cull_ppp=%u vp_ppp=%u, expected %u,%u,%u,%u,%u\n",
+                 full, stream_totals.elided_bind_tails,
+                 stream_totals.incremental_fs_ppp_updates,
+                 stream_totals.incremental_cull_ppp_updates,
+                 stream_totals.incremental_viewport_ppp_updates, exp_full,
+                 exp_elided, exp_fs_ppp, exp_cull_ppp, exp_vp_ppp);
+      } else if (parsed == 4) {
+         fprintf(stderr,
+                 "shim: G17P bind-tail counts mismatch: got full=%u elided=%u "
+                 "fs_ppp=%u cull_ppp=%u, expected %u,%u,%u,%u\n",
+                 full, stream_totals.elided_bind_tails,
+                 stream_totals.incremental_fs_ppp_updates,
+                 stream_totals.incremental_cull_ppp_updates, exp_full,
+                 exp_elided, exp_fs_ppp, exp_cull_ppp);
+      } else {
+         fprintf(stderr,
+                 "shim: G17P bind-tail counts mismatch: got full=%u elided=%u "
+                 "fs_ppp=%u, expected %u,%u,%u\n",
+                 full, stream_totals.elided_bind_tails,
+                 stream_totals.incremental_fs_ppp_updates, exp_full,
+                 exp_elided, exp_fs_ppp);
+      }
+      _Exit(EXIT_FAILURE);
+   }
+
+   fprintf(stderr,
+           "shim: G17P bind-tail counts matched: full=%u elided=%u fs_ppp=%u "
+           "cull_ppp=%u vp_ppp=%u\n",
+           full, stream_totals.elided_bind_tails,
+           stream_totals.incremental_fs_ppp_updates,
+           stream_totals.incremental_cull_ppp_updates,
+           stream_totals.incremental_viewport_ppp_updates);
 }
 
 static void __attribute__((destructor))
@@ -934,12 +1043,17 @@ check_compute_coverage(void)
        (getenv("ASAHI_SHIM_G17P_EXPECT_STRONG_COMPUTE_BARRIER") &&
         !compute_stats.strong_barriers) ||
        (getenv("ASAHI_SHIM_G17P_EXPECT_BACK_TO_BACK") &&
-        !compute_stats.unbarriered_launches)) {
+        !compute_stats.unbarriered_launches) ||
+       (getenv("ASAHI_SHIM_G17P_EXPECT_STRONG_INDIRECT_COMPUTE_BARRIER") &&
+        !compute_stats.indirect_strong_barriers)) {
       fprintf(stderr,
               "shim: incomplete G17P compute coverage: launches=%u "
-              "back-to-back=%u barriers=%u strong=%u terminated=%u\n",
+              "back-to-back=%u barriers=%u strong=%u indirect=%u "
+              "indirect-strong=%u terminated=%u\n",
               compute_stats.launches, compute_stats.unbarriered_launches,
               compute_stats.barriers, compute_stats.strong_barriers,
+              compute_stats.indirect_launches,
+              compute_stats.indirect_strong_barriers,
               compute_stats.terminated);
       _Exit(EXIT_FAILURE);
    }
@@ -1158,7 +1272,8 @@ dump_submit_file(void)
    /* Order-independent over the selected variables. */
    uint64_t env_sum = 0;
    for (char **e = environ; e && *e; ++e) {
-      if (strncmp(*e, "ASAHI_", 6) && strncmp(*e, "HK_", 3) &&
+      if (strncmp(*e, "AURORA_", 7) && strncmp(*e, "BRL_", 4) &&
+          strncmp(*e, "ASAHI_", 6) && strncmp(*e, "HK_", 3) &&
           strncmp(*e, "AGX_", 4) && strncmp(*e, "MESA_", 5) &&
           strncmp(*e, "BENCH_", 6))
          continue;
@@ -1293,9 +1408,17 @@ asahi_ioctl_queue_create(int fd, unsigned long request, void *arg)
    struct drm_asahi_queue_create *create = arg;
    static uint32_t next_queue_id = 1;
 
-   /* Model authorization and a credential change after the screen probe. */
+   /* Model authorization and a credential change after the screen probe,
+    * and ("unsupported") a GPU backend that does not schedule HIGH. The
+    * kernel reserves REALTIME everywhere. */
    static unsigned high_requests;
    const char *policy = getenv("ASAHI_SHIM_HIGH_PRIORITY");
+   if (create->priority > DRM_ASAHI_PRIORITY_HIGH ||
+       (create->priority == DRM_ASAHI_PRIORITY_HIGH && policy &&
+        !strcmp(policy, "unsupported"))) {
+      errno = EINVAL;
+      return -1;
+   }
    if (create->priority == DRM_ASAHI_PRIORITY_HIGH) {
       high_requests++;
       if (policy && (!strcmp(policy, "deny") ||
@@ -1488,10 +1611,28 @@ shim_features(void)
    const char *per_command = getenv("ASAHI_SHIM_PER_COMMAND_INPUT_SYNCS");
    if (per_command && !strcmp(per_command, "1"))
       features |= DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS;
+   if (shim_env_on("ASAHI_SHIM_COMPUTE_ONLY"))
+      features |= DRM_ASAHI_FEATURE_COMPUTE_ONLY;
    if (shim_env_on("ASAHI_SHIM_VM_STATUS"))
       features |= DRM_ASAHI_FEATURE_VM_STATUS;
    if (shim_env_on("ASAHI_SHIM_VM_STATUS_MIRROR"))
       features |= DRM_ASAHI_FEATURE_VM_STATUS_MIRROR;
+   /* A kernel that admits render ray queries, which G17P ray tracing
+    * pipelines need; the shim executes nothing either way. */
+   if (shim_env_on("ASAHI_SHIM_RENDER_RAY_QUERY"))
+      features |= DRM_ASAHI_FEATURE_RENDER_RAY_QUERY;
+   /* An M5 kernel without the compressed multisample ZLS opt-in, as the
+    * M5 Max (J775c) kernel reports its features: its render validation, and
+    * so the M5 submission gate, then refuses a single-layer multisample
+    * render with compressed depth or stencil. */
+   if (shim_env_on("ASAHI_SHIM_NO_M5_MSAA_ZLS_COMPRESSION"))
+      features &= ~(uint64_t)(DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION |
+                              DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION);
+   /* The g16 runtime's M3 on the 27.2 firmware: the spill-carrying direct
+    * compute launch (native constant programs on G15). */
+   if (shim_params() == &params_g15g &&
+       shim_env_on("ASAHI_SHIM_G15G_TI_SPILL_LAUNCH"))
+      features |= DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
    /* The M6 (G18G) features (bits 31 and 32); only the G18G identity
     * reports them. */
    if (g18g_profile()) {
@@ -1499,6 +1640,9 @@ shim_features(void)
        * scratch paths; the shim executes nothing either way. */
       if (shim_env_on("ASAHI_SHIM_G18_GRAPHICS_SCRATCH"))
          features |= DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH;
+      /* Replays a kernel that accepts DRM_ASAHI_COMPUTE_G18_RESOURCES. */
+      if (shim_env_on("ASAHI_SHIM_G18_COMPUTE_RESOURCES"))
+         features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
       /* Replays a kernel that admits the native 40/56/72-byte 32x32 tiles. */
       if (shim_env_on("ASAHI_SHIM_G18_NATIVE_TILE_SAMPLES"))
          features |= DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES;
@@ -1853,6 +1997,20 @@ asahi_log_submit(const struct drm_asahi_submit *submit)
                     render.ts_frag.end.handle, render.ts_frag.end.offset);
          offset += sizeof(header) + header.size;
          continue;
+      } else if (header.cmd_type == DRM_ASAHI_SET_COMPUTE_ATTACHMENTS &&
+                 header.size % sizeof(struct drm_asahi_attachment) == 0) {
+         fprintf(log, "\n");
+         const unsigned count = header.size / sizeof(struct drm_asahi_attachment);
+         for (unsigned i = 0; i < count; ++i) {
+            struct drm_asahi_attachment att;
+            memcpy(&att, cmdbuf + offset + sizeof(header) + i * sizeof(att),
+                   sizeof(att));
+            fprintf(log, "    attachment %u ptr=0x%llx size=0x%llx\n", i,
+                    (unsigned long long)att.pointer,
+                    (unsigned long long)att.size);
+         }
+         offset += sizeof(header) + header.size;
+         continue;
       }
       fprintf(log, "\n");
 
@@ -2065,6 +2223,27 @@ asahi_ioctl_submit_unlocked(int fd, unsigned long request, void *arg)
    asahi_log_submit(submit);
    dump_submit(fd, submit, submit_calls);
 
+   if (shim_features() & DRM_ASAHI_FEATURE_COMPUTE_ONLY) {
+      const uint8_t *scan = (const void *)(uintptr_t)submit->cmdbuf;
+      size_t at = 0;
+
+      while (at + sizeof(struct drm_asahi_cmd_header) <= submit->cmdbuf_size) {
+         const struct drm_asahi_cmd_header *header = (const void *)(scan + at);
+         const size_t command_size = sizeof(*header) + header->size;
+
+         if (command_size > submit->cmdbuf_size - at)
+            break;
+
+         if (header->cmd_type == DRM_ASAHI_CMD_RENDER) {
+            fprintf(stderr, "shim: compute-only profile rejects render submit %u\n",
+                    submit_calls);
+            errno = EOPNOTSUPP;
+            return -1;
+         }
+         at += command_size;
+      }
+   }
+
    if (shim_g15_kernel())
       return g15s_submit_gate(fd, submit);
 
@@ -2105,7 +2284,8 @@ asahi_ioctl_submit_unlocked(int fd, unsigned long request, void *arg)
    }
 
    const char *validate = getenv("ASAHI_SHIM_VALIDATE_G17P_STREAM");
-   if (!validate || !strcmp(validate, "0") || !shim_g17_runtime())
+   if (!validate || !strcmp(validate, "0") ||
+       (!shim_g17_runtime() && shim_params() != &params_g16g))
       return 0;
 
    const uint8_t *cmdbuf = (const void *)(uintptr_t)submit->cmdbuf;
@@ -2134,13 +2314,15 @@ asahi_ioctl_submit_unlocked(int fd, unsigned long request, void *arg)
           * private VM.  Mirror that kernel requirement so a private context
           * allocation fails on the host with the same ENOENT class instead
           * of reaching hardware first. */
-         const struct asahi_vm_mapping *context =
-            find_mapping(fd, UINT64_C(0x1000000000), UINT64_C(0x10000));
-         if (!context ||
-             (asahi_bo(context->bo)->gem_flags & DRM_ASAHI_GEM_VM_PRIVATE)) {
-            fprintf(stderr,
-                    "shim: G17P render context is absent from shared job view\n");
-            return -ENOENT;
+         if (shim_g17_runtime()) {
+            const struct asahi_vm_mapping *context =
+               find_mapping(fd, UINT64_C(0x1000000000), UINT64_C(0x10000));
+            if (!context ||
+                (asahi_bo(context->bo)->gem_flags & DRM_ASAHI_GEM_VM_PRIVATE)) {
+               fprintf(stderr,
+                       "shim: G17P render context is absent from shared job view\n");
+               return -ENOENT;
+            }
          }
 
          /* A private publication fence may follow the batch outputs. */
@@ -2173,9 +2355,11 @@ asahi_ioctl_submit_unlocked(int fd, unsigned long request, void *arg)
          g17p_streams_validated++;
          fprintf(stderr,
                  "shim: G17P VDM validated: %u draws, %u indexed, %u state "
-                 "updates, %u links, %u barriers (%u inter-draw, %u "
-                 "unbarriered republications)\n",
+                 "updates (%u elided, %u fs_ppp, %u cull_ppp), %u links, %u "
+                 "barriers (%u inter-draw, %u unbarriered republications)\n",
                  stats.draws, stats.indexed_draws, stats.state_updates,
+                 stats.elided_bind_tails, stats.incremental_fs_ppp_updates,
+                 stats.incremental_cull_ppp_updates,
                  stats.links, stats.barriers, stats.inter_draw_barriers,
                  stats.unbarriered_state_republications);
       } else if (header->cmd_type == DRM_ASAHI_CMD_COMPUTE) {
@@ -2210,6 +2394,9 @@ asahi_ioctl_submit_unlocked(int fd, unsigned long request, void *arg)
          compute_stats.barriers += stats.barriers;
          compute_stats.prologue_barriers += stats.prologue_barriers;
          compute_stats.strong_barriers += stats.strong_barriers;
+         compute_stats.indirect_launches += stats.indirect_launches;
+         compute_stats.indirect_strong_barriers +=
+            stats.indirect_strong_barriers;
          compute_stats.sstt_flushes += stats.sstt_flushes;
          compute_stats.terminated |= stats.terminated;
          g17p_streams_validated++;

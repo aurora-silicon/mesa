@@ -1,13 +1,12 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT */
+#include "agx_compile.h"
 #include "agx_nir_m5_mesh.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
 #include "util/u_math.h"
-#include <stdlib.h>
 #include <string.h>
-#include <stdio.h>
-#define M5_REFUSE() do { if (getenv("ASAHI_MESH_CONTRACT_DEBUG")) fprintf(stderr, "m5 mesh refuse: %s:%d\n", __func__, __LINE__); return false; } while (0)
+#define M5_REFUSE() return false
 
 struct mesh_layout {
    unsigned output_base, primitive_count, vertex_count, position;
@@ -15,84 +14,28 @@ struct mesh_layout {
    unsigned plane_stride, planes, bytes;
    /* One byte per primitive: nonzero when gl_CullPrimitiveEXT is set. */
    unsigned cull;
-   bool storage_probe;
-   uint64_t primitive_audit_va;
+   /* One byte per vertex: the vertex ends a line drawn toward +y. */
+   unsigned line_marks;
+   /* One word per primitive in threadgroup memory: the layer in the low
+    * half, the viewport in the high half, as the exported layer/viewport
+    * vertex word packs them. 0 when the shader writes neither, or when the
+    * words do not fit threadgroup memory: the export then reads the record. */
+   unsigned lv_words, lv_bytes;
    const struct agx_m5_mesh_varyings *varyings;
+   /* The workgroup's slot while the arena is in device memory. */
+   const struct agx_mesh_spill *spill;
+   /* An arena too large for threadgroup memory even without API shared
+    * memory leaves the user-word planes [split_first, split_first +
+    * split_count) in its slot after the API body: the export stages each
+    * 32-vertex batch of them in the window at split_window. The planes after
+    * the run, and everything after the arena, sit split_count planes lower in
+    * threadgroup memory than in the slot (arena_offset()). */
+   unsigned split_first, split_count, split_window;
 };
 
-static uint64_t
-primitive_audit_va(void)
-{
-   const char *enable = getenv("ASAHI_MESH_PP_AUDIT");
-   const char *address = getenv("ASAHI_MESH_MARKER_VA");
-   return enable && !strcmp(enable, "1") && address
-      ? strtoull(address, NULL, 0) : 0;
-}
-
-static bool
-primitive_audit_fan(void)
-{
-   const char *fan = getenv("ASAHI_MESH_PP_AUDIT_FAN");
-   return fan && !strcmp(fan, "1");
-}
-
-static unsigned
-primitive_audit_primitives(void)
-{
-   return primitive_audit_fan() ? 4 : 2;
-}
-
-static unsigned
-primitive_audit_lanes(void)
-{
-   return primitive_audit_fan() ? 8 : 4;
-}
-
-static unsigned
-primitive_audit_lane_first(void)
-{
-   return 16 * 4 * primitive_audit_primitives();
-}
-
-static unsigned
-primitive_audit_fragment_first(void)
-{
-   return primitive_audit_lane_first() + 8 * 4 * primitive_audit_lanes();
-}
-
-static bool
-native_page_carrier(void)
-{
-   const char *enable = getenv("ASAHI_MESH_NATIVE_PAGE_CARRIER");
-   return enable && !strcmp(enable, "1");
-}
-
-static unsigned
-page_carrier_words(void)
-{
-   return native_page_carrier() ? 1 : 2;
-}
-
-static void
-primitive_capture(nir_builder *b, uint64_t va, unsigned first,
-                  nir_def *record, unsigned words, nir_def **values)
-{
-   nir_def *address = nir_iadd(b, nir_imm_int64(b, va + 32 + 4 * first),
-      nir_imul_imm(b, nir_u2u64(b, record), 4 * words));
-   for (unsigned c = 0; c < words; ++c) {
-      if (values[c])
-         nir_global_atomic(b, 32, nir_iadd_imm(b, address, 4 * c),
-            nir_u2u32(b, values[c]), .atomic_op = nir_atomic_op_xchg);
-   }
-}
-
-static void
-primitive_order(nir_builder *b)
-{
-   nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_WORKGROUP,
-      .memory_semantics = NIR_MEMORY_ACQ_REL,
-      .memory_modes = nir_var_mem_global | nir_var_mem_shared);
-}
+/* The per-primitive storage address reaches the fragment stage in two flat
+ * words of AGX_MESH_PRIMITIVE_PAGE_SLOT: its low and high halves. */
+#define PAGE_CARRIER_WORDS 2
 
 static unsigned
 prim_vertices(const nir_shader *s)
@@ -110,10 +53,9 @@ prim_vertices(const nir_shader *s)
 }
 
 static struct mesh_layout
-mesh_layout(const nir_shader *s, const struct agx_m5_mesh_varyings *varyings)
+mesh_layout(const nir_shader *s, const struct agx_m5_mesh_varyings *varyings,
+            unsigned base)
 {
-   const unsigned base = ALIGN_POT(s->info.shared_size, 64);
-   
 
 
 
@@ -122,14 +64,11 @@ mesh_layout(const nir_shader *s, const struct agx_m5_mesh_varyings *varyings)
    const unsigned position = count + 16;
    const unsigned stride = ALIGN_POT(s->info.mesh.max_vertices_out, 4) * 4;
    return (struct mesh_layout) {
-      .primitive_audit_va = primitive_audit_va(),
       .prim_vertices = prim_vertices(s),
       .output_base = base, .primitive_count = base + count,
       .vertex_count = base + count + 4, .position = base + position,
       .plane_stride = stride, .planes = varyings->size,
       .bytes = ALIGN_POT(position + varyings->size * stride, 64),
-      .storage_probe = getenv("ASAHI_MESH_PP_PROBE") != NULL &&
-                       !strcmp(getenv("ASAHI_MESH_PP_PROBE"), "1"),
       .varyings = varyings,
    };
 }
@@ -138,6 +77,17 @@ static unsigned
 vertex_output_slot(nir_intrinsic_instr *i)
 {
    return nir_intrinsic_io_semantics(i).location + nir_src_as_uint(i->src[2]);
+}
+
+/* Threadgroup address of a plane after the API body. */
+static unsigned
+arena_offset(const struct mesh_layout *layout, unsigned plane)
+{
+   assert(plane < layout->split_first ||
+          plane >= layout->split_first + layout->split_count);
+   if (layout->split_count && plane >= layout->split_first)
+      plane -= layout->split_count;
+   return layout->position + layout->plane_stride * plane;
 }
 
 
@@ -159,6 +109,132 @@ widen_output(nir_builder *b, nir_intrinsic_instr *i, nir_def *value)
    return nir_convert_to_bit_size(b, value, type, 32);
 }
 
+static nir_def *
+spill_root(nir_builder *b, unsigned bit_size, unsigned offset_B)
+{
+   return nir_load_global_constant(b, 1, bit_size,
+      nir_iadd_imm(b, nir_load_root_agx(b), offset_B),
+      .align_mul = bit_size / 8, .access = ACCESS_CAN_SPECULATE);
+}
+
+/* API shared memory and the output arena may each fill threadgroup memory,
+ * so a shader using both keeps its arena in device memory until the API body
+ * ends: in a slot of the pool at root_B (struct agx_mesh_spill_root), which
+ * holds a slot for every workgroup the GPU runs at once. Invocation 0 claims
+ * a free slot and hands its index to the others through the threadgroup word
+ * at word_B. A workgroup frees its slot when its API body ends, or with an
+ * arena split for the export (mesh_layout::split_count) when its export
+ * ends. The export's UVB allocation can wait for other workgroups, so a
+ * split workgroup may wait while it holds its slot: the pool must have a
+ * slot for every mesh workgroup the GPU runs at once, so that no claim ever
+ * waits (with 8 slots, split shaders deadlocked the M4 Pro). Emitted at the
+ * top level, before the API body. */
+void
+agx_mesh_spill_claim(nir_builder *b, unsigned root_B, unsigned word_B,
+                     struct agx_mesh_spill *spill)
+{
+   nir_def *pool = spill_root(b, 64, root_B);
+   nir_def *slots = spill_root(b, 32, root_B + 8);
+   nir_def *stride = spill_root(b, 32, root_B + 12);
+   nir_def *locks = nir_iadd(b, pool, nir_u2u64(b, nir_imul(b, slots, stride)));
+   nir_variable *slot = nir_local_variable_create(b->impl, glsl_uint_type(), "spill_slot");
+   nir_push_if(b, nir_ieq_imm(b, nir_load_local_invocation_index(b), 0));
+   {
+      /* Start apart from the other workgroups of the draw. */
+      nir_def *id = nir_load_workgroup_id(b);
+      nir_store_var(b, slot, nir_umod(b, nir_iadd(b, nir_channel(b, id, 0),
+         nir_iadd(b, nir_channel(b, id, 1), nir_channel(b, id, 2))), slots), 1);
+      nir_push_loop(b);
+      {
+         nir_def *i = nir_load_var(b, slot);
+         nir_def *held = nir_global_atomic(b, 32,
+            nir_iadd(b, locks, nir_u2u64(b, nir_imul_imm(b, i, 4))),
+            nir_imm_int(b, 1), .atomic_op = nir_atomic_op_xchg);
+         nir_break_if(b, nir_ieq_imm(b, held, 0));
+         nir_def *next = nir_iadd_imm(b, i, 1);
+         nir_store_var(b, slot, nir_bcsel(b, nir_uge(b, next, slots),
+                                          nir_imm_int(b, 0), next), 1);
+      }
+      nir_pop_loop(b, NULL);
+      nir_store_shared(b, nir_load_var(b, slot), nir_imm_int(b, word_B),
+                       .write_mask = 1, .align_mul = 4);
+   }
+   nir_pop_if(b, NULL);
+   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared);
+   nir_def *i = nir_load_shared(b, 1, 32, nir_imm_int(b, word_B), .align_mul = 4);
+   spill->base = nir_iadd(b, pool, nir_u2u64(b, nir_imul(b, i, stride)));
+   spill->lock = nir_iadd(b, locks, nir_u2u64(b, nir_imul_imm(b, i, 4)));
+}
+
+/* Store to the output arena: the workgroup's slot while it spills, else
+ * threadgroup memory. Slot memory passes between workgroups on different
+ * cores, whose L1 caches do not see each other's stores: every slot access
+ * is coherent. */
+void
+agx_mesh_spill_store(nir_builder *b, const struct agx_mesh_spill *spill,
+                     nir_def *value, nir_def *offset, unsigned align)
+{
+   if (spill && spill->base)
+      nir_store_global(b, value, nir_iadd(b, spill->base, nir_u2u64(b, offset)),
+                       .write_mask = 1, .align_mul = align,
+                       .access = ACCESS_COHERENT);
+   else
+      nir_store_shared(b, value, offset, .write_mask = 1, .align_mul = align);
+}
+
+/* Free the workgroup's slot: invocation 0, once nothing reads it any more. */
+static void
+agx_mesh_spill_release(nir_builder *b, const struct agx_mesh_spill *spill)
+{
+   nir_push_if(b, nir_ieq_imm(b, nir_load_local_invocation_index(b), 0));
+   nir_global_atomic(b, 32, spill->lock, nir_imm_int(b, 0),
+                     .atomic_op = nir_atomic_op_xchg);
+   nir_pop_if(b, NULL);
+}
+
+/* After the API body (its shared memory is dead): copy the arena ranges the
+ * body wrote, {from, end, to} 16-byte aligned, from the slot to threadgroup
+ * memory, then free the slot unless the export still reads it. Emitted at
+ * the top level. */
+void
+agx_mesh_spill_return(nir_builder *b, const struct agx_mesh_spill *spill,
+                      unsigned lanes, const unsigned (*ranges)[3],
+                      unsigned count, bool release)
+{
+   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared | nir_var_mem_global);
+   nir_variable *at = nir_local_variable_create(b->impl, glsl_uint_type(), "spill_at");
+   for (unsigned r = 0; r < count; ++r) {
+      assert(ranges[r][0] % 16 == 0 && ranges[r][1] % 16 == 0 &&
+             ranges[r][2] % 16 == 0 && ranges[r][2] <= ranges[r][0]);
+      nir_store_var(b, at, nir_iadd_imm(b, nir_imul_imm(b,
+         nir_load_local_invocation_index(b), 16), ranges[r][0]), 1);
+      nir_push_loop(b);
+      {
+         nir_def *offset = nir_load_var(b, at);
+         nir_break_if(b, nir_uge(b, offset, nir_imm_int(b, ranges[r][1])));
+         nir_store_shared(b, nir_load_global(b, 4, 32,
+            nir_iadd(b, spill->base, nir_u2u64(b, offset)), .align_mul = 16,
+            .access = ACCESS_COHERENT),
+            nir_iadd_imm(b, offset, (int)ranges[r][2] - (int)ranges[r][0]),
+            .align_mul = 16);
+         nir_store_var(b, at, nir_iadd_imm(b, offset, 16 * lanes), 1);
+      }
+      nir_pop_loop(b, NULL);
+   }
+   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared | nir_var_mem_global);
+   if (release)
+      agx_mesh_spill_release(b, spill);
+}
+
 static bool
 lower(nir_builder *b,nir_intrinsic_instr *i,void *data)
 {
@@ -169,34 +245,30 @@ lower(nir_builder *b,nir_intrinsic_instr *i,void *data)
       b->cursor=nir_before_instr(&i->instr);
       nir_def *element=nir_imul_imm(b,i->src[1].ssa,4);
       const unsigned slot=vertex_output_slot(i);
+      if (slot == VARYING_SLOT_LAYER) {
+         /* A workgroup-uniform layer (vertex_layer): the vertex's own layer
+          * word, layer low, viewport 0 high, as the export packs it. */
+         nir_def *layer = nir_umin(b, nir_u2u32(b, i->src[0].ssa),
+                                   nir_imm_int(b, 0xffff));
+         agx_mesh_spill_store(b, layout->spill, layer, nir_iadd_imm(b, element,
+            layout->position + layout->plane_stride * layout->varyings->lv_first), 4);
+         break;
+      }
       if (slot != VARYING_SLOT_POS && !layout->varyings->components[slot])
          break;
       const unsigned first=first_plane(layout->varyings,slot);
       unsigned component=nir_intrinsic_component(i);
-      nir_def *value=widen_output(b,i,i->src[0].ssa), *probe=NULL;
-      if (slot == VARYING_SLOT_VAR0 && layout->storage_probe) {
-         
-
-
-
-         nir_def *storage=nir_load_mesh_primitive_storage_agx(b);
-         probe=nir_vec4(b,nir_channel(b,storage,0),nir_channel(b,storage,1),
-                        nir_channel(b,nir_load_workgroup_id(b),0),
-                        nir_load_local_invocation_index(b));
-      }
+      nir_def *value=widen_output(b,i,i->src[0].ssa);
       u_foreach_bit(c,nir_intrinsic_write_mask(i)) {
          nir_def *address=nir_iadd_imm(b,element,
             layout->position+layout->plane_stride*(first+component+c));
-         nir_store_shared(b,probe ? nir_channel(b,probe,component+c)
-                                  : nir_channel(b,value,c),address,
-                            .write_mask=1,.align_mul=4);
+         agx_mesh_spill_store(b, layout->spill, nir_channel(b, value, c), address, 4);
          if (slot == VARYING_SLOT_CLIP_DIST0 || slot == VARYING_SLOT_CLIP_DIST1) {
             const unsigned clip = 4 * (slot - VARYING_SLOT_CLIP_DIST0) + component + c;
             if (clip < layout->varyings->clip_count) {
-               nir_store_shared(b, nir_channel(b, value, c),
+               agx_mesh_spill_store(b, layout->spill, nir_channel(b, value, c),
                   nir_iadd_imm(b, element, layout->position + layout->plane_stride *
-                                              (layout->varyings->clip_first + clip)),
-                  .write_mask = 1, .align_mul = 4);
+                                              (layout->varyings->clip_first + clip)), 4);
             }
          }
       }
@@ -208,9 +280,8 @@ lower(nir_builder *b,nir_intrinsic_instr *i,void *data)
       if (slot == VARYING_SLOT_CULL_PRIMITIVE) {
          nir_def *value = i->src[0].ssa;
          nir_def *culled = value->bit_size == 1 ? value : nir_ine_imm(b, value, 0);
-         nir_store_shared(b, nir_b2i8(b, culled),
-            nir_iadd_imm(b, i->src[1].ssa, layout->cull), .write_mask = 1,
-            .align_mul = 1);
+         agx_mesh_spill_store(b, layout->spill, nir_b2i8(b, culled),
+            nir_iadd_imm(b, i->src[1].ssa, layout->cull), 1);
          break;
       }
       if (slot != VARYING_SLOT_PRIMITIVE_INDICES) {
@@ -224,23 +295,11 @@ lower(nir_builder *b,nir_intrinsic_instr *i,void *data)
                     nir_intrinsic_component(i) + c));
             nir_store_global(b, nir_channel(b, value, c), address,
                              .write_mask = 1, .align_mul = 4);
-            if (layout->primitive_audit_va && c == 0) {
-               nir_def *group = nir_channel(b, nir_load_workgroup_id(b), 0);
-               const unsigned primitives = primitive_audit_primitives();
-               nir_push_if(b, nir_iand(b, nir_ult_imm(b, group, 4),
-                                      nir_ult_imm(b, i->src[1].ssa, primitives)));
-               primitive_order(b);
-               nir_def *post = nir_load_global(b, 1, 32, address,
-                  .align_mul = 4, .access = ACCESS_VOLATILE);
-               nir_def *fields[16] = {nir_imm_int(b, 0x50510001), group,
-                  i->src[1].ssa, nir_load_local_invocation_index(b),
-                  nir_u2u32(b, storage), nir_u2u32(b, nir_ushr_imm(b, storage, 32)),
-                  nir_u2u32(b, address), nir_u2u32(b, nir_ushr_imm(b, address, 32)),
-                  nir_imm_int(b, nir_intrinsic_component(i) + c), nir_channel(b, value, c), post,
-                  nir_imm_int(b, 0x50510002)};
-               primitive_capture(b, layout->primitive_audit_va, 0,
-                  nir_iadd(b, nir_imul_imm(b, group, primitives), i->src[1].ssa), 16, fields);
-               nir_pop_if(b, NULL);
+            if (layout->lv_words && nir_intrinsic_component(i) + c == 0 &&
+                (slot == VARYING_SLOT_LAYER || slot == VARYING_SLOT_VIEWPORT)) {
+               agx_mesh_spill_store(b, layout->spill, nir_u2u16(b, nir_channel(b, value, c)),
+                  nir_iadd_imm(b, nir_imul_imm(b, i->src[1].ssa, 4),
+                     layout->lv_words + (slot == VARYING_SLOT_VIEWPORT ? 2 : 0)), 2);
             }
          }
          break;
@@ -253,18 +312,18 @@ lower(nir_builder *b,nir_intrinsic_instr *i,void *data)
 
 
          nir_def *packed=nir_u2u8(b,index);
-         nir_store_shared(b,packed,nir_iadd_imm(b,element,output_base+component+c),
-                            .write_mask=1,.align_mul=1);
+         agx_mesh_spill_store(b, layout->spill, packed,
+            nir_iadd_imm(b, element, output_base + component + c), 1);
       }
       break;
    }
    case nir_intrinsic_set_vertex_and_primitive_count: {
       b->cursor=nir_before_instr(&i->instr);
       nir_push_if(b,nir_ieq_imm(b,nir_load_local_invocation_index(b),0));
-      nir_store_shared(b,nir_u2u16(b,i->src[1].ssa),nir_imm_int(b,layout->primitive_count),
-                         .write_mask=1,.align_mul=2);
-      nir_store_shared(b,nir_u2u16(b,i->src[0].ssa),nir_imm_int(b,layout->vertex_count),
-                         .write_mask=1,.align_mul=2);
+      agx_mesh_spill_store(b, layout->spill, nir_u2u16(b, i->src[1].ssa),
+                           nir_imm_int(b, layout->primitive_count), 2);
+      agx_mesh_spill_store(b, layout->spill, nir_u2u16(b, i->src[0].ssa),
+                           nir_imm_int(b, layout->vertex_count), 2);
       nir_pop_if(b,NULL);
       break;
    }
@@ -332,15 +391,20 @@ agx_gen1_mesh_gather_varyings(const nir_shader *s,
             }
             if (slot == VARYING_SLOT_POS)
                continue;
+            if (slot == VARYING_SLOT_LAYER) {
+               /* Only hk's workgroup-uniform form (see vertex_layer). */
+               if (nir_intrinsic_component(i) != 0 ||
+                   nir_intrinsic_write_mask(i) != 1)
+                  M5_REFUSE();
+               varyings->vertex_layer = true;
+               continue;
+            }
             if (slot == VARYING_SLOT_PSIZ &&
                 s->info.mesh.primitive_type != MESA_PRIM_POINTS)
                continue;
             if (slot >= 64 || !((USER_VARYINGS | VARYING_BIT_PSIZ | MESH_CLIP_SLOTS) &
-                                BITFIELD64_BIT(slot))) {
-               if (getenv("ASAHI_MESH_CONTRACT_DEBUG"))
-                  fprintf(stderr, "m5 mesh vertex slot %u\n", slot);
+                                BITFIELD64_BIT(slot)))
                M5_REFUSE();
-            }
             const unsigned end = nir_intrinsic_component(i) +
                                  util_last_bit(nir_intrinsic_write_mask(i));
             if (end > 4)
@@ -370,7 +434,7 @@ agx_gen1_mesh_gather_varyings(const nir_shader *s,
     * words, point size, layer/viewport, clip distances. */
    unsigned next = 4, slots = 0;
    if (varyings->primitive_stride_B)
-      varyings->components[AGX_MESH_PRIMITIVE_PAGE_SLOT] = page_carrier_words();
+      varyings->components[AGX_MESH_PRIMITIVE_PAGE_SLOT] = PAGE_CARRIER_WORDS;
    for (unsigned slot = VARYING_SLOT_CLIP_DIST0; slot < 64; ++slot) {
       if (!varyings->components[slot])
          continue;
@@ -385,8 +449,12 @@ agx_gen1_mesh_gather_varyings(const nir_shader *s,
       varyings->components[VARYING_SLOT_PSIZ] = 1;
       varyings->first[VARYING_SLOT_PSIZ] = next++;
    }
-   if (varyings->primitive_comps[VARYING_SLOT_LAYER] ||
-       varyings->primitive_comps[VARYING_SLOT_VIEWPORT]) {
+   const bool primitive_lv = varyings->primitive_comps[VARYING_SLOT_LAYER] ||
+                             varyings->primitive_comps[VARYING_SLOT_VIEWPORT];
+   /* A per-vertex layer leaves no word for a per-primitive one. */
+   if (varyings->vertex_layer && primitive_lv)
+      M5_REFUSE();
+   if (primitive_lv || varyings->vertex_layer) {
       varyings->lv = true;
       varyings->lv_first = next++;
    }
@@ -404,13 +472,6 @@ agx_gen1_mesh_gather_varyings(const nir_shader *s,
 static bool
 varyings_valid(const struct agx_m5_mesh_varyings *v)
 {
-   if (getenv("ASAHI_MESH_CONTRACT_DEBUG")) {
-      fprintf(stderr, "m5 mesh layout size=%u clip=%u@%u lv=%u@%u:", v->size, v->clip_count, v->clip_first, v->lv, v->lv_first);
-      for (unsigned slot = 0; slot < 64; ++slot)
-         if (v->components[slot])
-            fprintf(stderr, " %u:%u@%u", slot, v->components[slot], v->first[slot]);
-      fprintf(stderr, "\n");
-   }
    if (v->size < 4 || v->size > 4 + 128)
       M5_REFUSE();
    uint8_t used[4 + 128] = {0};
@@ -445,7 +506,9 @@ varyings_valid(const struct agx_m5_mesh_varyings *v)
          continue;
       if ((!((USER_VARYINGS | MESH_CLIP_SLOTS) & BITFIELD64_BIT(slot)) &&
            !(slot == AGX_MESH_PRIMITIVE_PAGE_SLOT && v->primitive_stride_B != 0 &&
-             v->components[slot] == page_carrier_words())) || v->components[slot] > 4 ||
+             v->components[slot] == PAGE_CARRIER_WORDS) &&
+           !(slot == AGX_LINE_STIPPLE_SLOT && v->line_stipple_root_B != 0 &&
+             v->components[slot] == 2)) || v->components[slot] > 4 ||
           v->first[slot] < 4 || v->first[slot] + v->components[slot] > v->size)
          M5_REFUSE();
       for (unsigned c = 0; c < v->components[slot]; ++c) {
@@ -457,45 +520,288 @@ varyings_valid(const struct agx_m5_mesh_varyings *v)
    return user + 4 == v->size;
 }
 
-bool
-agx_nir_lower_gen1_mesh_triangle_probe(nir_shader *s)
+void
+agx_mesh_reserve_line_stipple(struct agx_m5_mesh_varyings *v, bool m5_mesh,
+                              uint16_t root_B)
 {
-   struct agx_m5_mesh_varyings varyings;
-   if (!agx_gen1_mesh_gather_varyings(s, &varyings))
-      M5_REFUSE();
-   return agx_nir_lower_gen1_mesh(s, &varyings);
+   assert(!v->components[AGX_LINE_STIPPLE_SLOT]);
+   unsigned user_end = 4;
+   unsigned user_slots = 0;
+   for (unsigned slot = 0; slot < 64; ++slot) {
+      if (!v->components[slot] || slot == VARYING_SLOT_PSIZ)
+         continue;
+      user_end = MAX2(user_end, (unsigned)v->first[slot] + v->components[slot]);
+      user_slots++;
+   }
+   v->components[AGX_LINE_STIPPLE_SLOT] = 2;
+   v->first[AGX_LINE_STIPPLE_SLOT] = user_end;
+   if (v->components[VARYING_SLOT_PSIZ])
+      v->first[VARYING_SLOT_PSIZ] += 2;
+   if (v->lv)
+      v->lv_first += 2;
+   if (v->clip_count)
+      v->clip_first += 2;
+   v->size += 2;
+   v->dynamic = (user_slots + 1 > 1) || (!m5_mesh && v->lv);
+   v->line_stipple_root_B = root_B;
+}
+
+static void
+nir_line_stipple_clip_plane(nir_builder *b, nir_def *a, nir_def *bv,
+                            nir_def **t0, nir_def **t1)
+{
+   nir_def *zero = nir_imm_float(b, 0.0f);
+   nir_def *t = nir_fdiv(b, nir_fneg(b, a), bv);
+   nir_def *pos = nir_flt(b, zero, bv);
+   nir_def *neg = nir_flt(b, bv, zero);
+   *t0 = nir_bcsel(b, pos, nir_fmax(b, *t0, t), *t0);
+   *t1 = nir_bcsel(b, neg, nir_fmin(b, *t1, t), *t1);
+}
+
+static nir_def *
+nir_line_stipple_exits_diamond(nir_builder *b, nir_def *x0, nir_def *y0,
+                               nir_def *x1, nir_def *y1, nir_def *cx,
+                               nir_def *cy)
+{
+   nir_def *half = nir_imm_float(b, 0.5f);
+   nir_def *in1 = nir_flt(
+      b, nir_fadd(b, nir_fabs(b, nir_fsub(b, x1, cx)),
+                  nir_fabs(b, nir_fsub(b, y1, cy))),
+      half);
+   nir_def *in0 = nir_flt(
+      b, nir_fadd(b, nir_fabs(b, nir_fsub(b, x0, cx)),
+                  nir_fabs(b, nir_fsub(b, y0, cy))),
+      half);
+
+   nir_def *dx = nir_fsub(b, x1, x0);
+   nir_def *dy = nir_fsub(b, y1, y0);
+   nir_def *rx = nir_fsub(b, x0, cx);
+   nir_def *ry = nir_fsub(b, y0, cy);
+
+   nir_def *t0 = nir_imm_float(b, 0.0f);
+   nir_def *t1 = nir_imm_float(b, 1.0f);
+   nir_def *p_xy = nir_fadd(b, rx, ry);
+   nir_def *d_xy = nir_fadd(b, dx, dy);
+   nir_def *p_my = nir_fsub(b, rx, ry);
+   nir_def *d_my = nir_fsub(b, dx, dy);
+
+   nir_line_stipple_clip_plane(b, nir_fsub(b, half, p_xy), nir_fneg(b, d_xy), &t0, &t1);
+   nir_line_stipple_clip_plane(b, nir_fsub(b, half, p_my), nir_fneg(b, d_my), &t0, &t1);
+   nir_line_stipple_clip_plane(b, nir_fadd(b, half, p_my), d_my, &t0, &t1);
+   nir_line_stipple_clip_plane(b, nir_fadd(b, half, p_xy), d_xy, &t0, &t1);
+
+   nir_def *crosses = nir_flt(b, t0, t1);
+   return nir_iand(b, nir_inot(b, in1), nir_ior(b, in0, crosses));
+}
+
+nir_def *
+agx_nir_mesh_line_stipple_record(nir_builder *b, nir_def *p0, nir_def *p1,
+                                 uint16_t root_B, bool z_already_0_1)
+{
+   nir_def *root = nir_load_root_agx(b);
+   nir_def *vp = nir_load_global_constant(
+      b, 4, 32, nir_iadd_imm(b, root, root_B), .align_mul = 4,
+      .access = ACCESS_CAN_SPECULATE);
+   nir_def *flags = nir_load_global_constant(
+      b, 1, 32, nir_iadd_imm(b, root, root_B + 16), .align_mul = 4,
+      .access = ACCESS_CAN_SPECULATE);
+
+   nir_def *d = nir_fsub(b, p1, p0);
+   nir_def *t0 = nir_imm_float(b, 0.0f);
+   nir_def *t1 = nir_imm_float(b, 1.0f);
+
+   nir_def *p0x = nir_channel(b, p0, 0), *p0y = nir_channel(b, p0, 1);
+   nir_def *p0z = nir_channel(b, p0, 2), *p0w = nir_channel(b, p0, 3);
+   nir_def *dx = nir_channel(b, d, 0), *dy = nir_channel(b, d, 1);
+   nir_def *dz = nir_channel(b, d, 2), *dw = nir_channel(b, d, 3);
+
+   nir_line_stipple_clip_plane(b, nir_fadd(b, p0x, p0w), nir_fadd(b, dx, dw), &t0, &t1);
+   nir_line_stipple_clip_plane(b, nir_fsub(b, p0w, p0x), nir_fsub(b, dw, dx), &t0, &t1);
+   nir_line_stipple_clip_plane(b, nir_fadd(b, p0y, p0w), nir_fadd(b, dy, dw), &t0, &t1);
+   nir_line_stipple_clip_plane(b, nir_fsub(b, p0w, p0y), nir_fsub(b, dw, dy), &t0, &t1);
+
+   nir_def *depth_clip = nir_ine_imm(b, nir_iand_imm(b, flags, 1), 0);
+   nir_def *zt0 = t0, *zt1 = t1;
+   nir_def *neg1 = z_already_0_1
+                      ? nir_imm_false(b)
+                      : nir_ine_imm(b, nir_iand_imm(b, flags, 2), 0);
+   nir_def *near_a = nir_bcsel(b, neg1, nir_fadd(b, p0z, p0w), p0z);
+   nir_def *near_b = nir_bcsel(b, neg1, nir_fadd(b, dz, dw), dz);
+   nir_line_stipple_clip_plane(b, near_a, near_b, &zt0, &zt1);
+   nir_line_stipple_clip_plane(b, nir_fsub(b, p0w, p0z), nir_fsub(b, dw, dz), &zt0, &zt1);
+   t0 = nir_bcsel(b, depth_clip, zt0, t0);
+   t1 = nir_bcsel(b, depth_clip, zt1, t1);
+
+   nir_def *c0 = nir_fadd(b, p0, nir_fmul(b, d, t0));
+   nir_def *c1 = nir_fadd(b, p0, nir_fmul(b, d, t1));
+
+   nir_def *rcp_w0 = nir_frcp(b, nir_channel(b, c0, 3));
+   nir_def *rcp_w1 = nir_frcp(b, nir_channel(b, c1, 3));
+   nir_def *sx = nir_channel(b, vp, 0), *sy = nir_channel(b, vp, 1);
+   nir_def *tx = nir_channel(b, vp, 2), *ty = nir_channel(b, vp, 3);
+
+   nir_def *x0 = nir_ffma(b, nir_fmul(b, nir_channel(b, c0, 0), rcp_w0), sx, tx);
+   nir_def *y0 = nir_ffma(b, nir_fmul(b, nir_channel(b, c0, 1), rcp_w0), sy, ty);
+   nir_def *x1 = nir_ffma(b, nir_fmul(b, nir_channel(b, c1, 0), rcp_w1), sx, tx);
+   nir_def *y1 = nir_ffma(b, nir_fmul(b, nir_channel(b, c1, 1), rcp_w1), sy, ty);
+
+   nir_def *wdx = nir_fsub(b, x1, x0);
+   nir_def *wdy = nir_fsub(b, y1, y0);
+   nir_def *is_y_major = nir_flt(b, nir_fabs(b, wdx), nir_fabs(b, wdy));
+
+   nir_def *u0 = nir_bcsel(b, is_y_major, y0, x0);
+   nir_def *v0 = nir_bcsel(b, is_y_major, x0, y0);
+   nir_def *u1 = nir_bcsel(b, is_y_major, y1, x1);
+   nir_def *v1 = nir_bcsel(b, is_y_major, x1, y1);
+
+   nir_def *even_w = nir_ine_imm(b, nir_iand_imm(b, flags, 4), 0);
+   nir_def *half = nir_imm_float(b, 0.5f);
+   v0 = nir_bcsel(b, even_w, nir_fsub(b, v0, half), v0);
+   v1 = nir_bcsel(b, even_w, nir_fsub(b, v1, half), v1);
+
+   nir_def *dir = nir_bcsel(b, nir_flt(b, u0, u1), nir_imm_int(b, 1),
+                            nir_imm_int(b, -1));
+   nir_def *i0 = nir_f2i32(b, nir_ffloor(b, u0));
+   nir_def *cu = nir_fadd(b, nir_i2f32(b, i0), half);
+   nir_def *du = nir_fsub(b, u1, u0);
+   nir_def *v_mid = nir_fadd(b, v0,
+                             nir_fmul(b, nir_fsub(b, v1, v0),
+                                      nir_fdiv(b, nir_fsub(b, cu, u0), du)));
+   nir_def *j_mid = nir_f2i32(b, nir_ffloor(b, v_mid));
+
+   nir_def *exits = nir_imm_false(b);
+   for (int dj = -1; dj <= 1; ++dj) {
+      nir_def *cv = nir_fadd(b, nir_i2f32(b, nir_iadd_imm(b, j_mid, dj)), half);
+      exits = nir_ior(b, exits,
+                      nir_line_stipple_exits_diamond(b, u0, v0, u1, v1, cu, cv));
+   }
+
+   nir_def *start_coord = nir_bcsel(b, exits, i0, nir_iadd(b, i0, dir));
+   return nir_vec2(b, start_coord, nir_b2i32(b, is_y_major));
 }
 
 bool
-agx_nir_lower_gen1_mesh(nir_shader *s, const struct agx_m5_mesh_varyings *varyings)
+agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
 {
    unsigned threads=s->info.workgroup_size[0]*s->info.workgroup_size[1]*
                     s->info.workgroup_size[2];
    if(s->info.stage!=MESA_SHADER_MESH || s->info.shared_size>32768 ||
-      s->info.workgroup_size_variable || threads==0 || threads>256 ||
+      s->info.workgroup_size_variable || threads==0 || threads>1024 ||
       s->info.mesh.max_vertices_out==0 || s->info.mesh.max_vertices_out>256 ||
       s->info.mesh.max_primitives_out==0 || s->info.mesh.max_primitives_out>256 ||
       prim_vertices(s)==0 ||
       (s->info.per_primitive_outputs & ~(VARYING_BIT_PRIMITIVE_INDICES | PRIMITIVE_SLOTS |
                                          VARYING_BIT_CULL_PRIMITIVE)) ||
-      (s->info.outputs_written & ~s->info.per_primitive_outputs) & ~(VARYING_BIT_POS|VARYING_BIT_PSIZ|MESH_CLIP_SLOTS|USER_VARYINGS) ||
+      (s->info.outputs_written & ~s->info.per_primitive_outputs) &
+         ~(VARYING_BIT_POS|VARYING_BIT_PSIZ|MESH_CLIP_SLOTS|USER_VARYINGS|
+           (varyings->vertex_layer ? VARYING_BIT_LAYER : 0)) ||
       !varyings_valid(varyings))
       M5_REFUSE();
-   struct mesh_layout layout = mesh_layout(s, varyings);
+   /* The layer and viewport words of primitives (not a vertex_layer). */
+   const bool primitive_lv = varyings->lv && !varyings->vertex_layer;
+   const unsigned api_shared = s->info.shared_size;
+   struct mesh_layout layout =
+      mesh_layout(s, varyings, ALIGN_POT(api_shared, 64));
    if (varyings->cull_primitive) {
       layout.cull = layout.output_base + layout.bytes;
       layout.bytes += ALIGN_POT(s->info.mesh.max_primitives_out, 64);
    }
-   if (getenv("ASAHI_MESH_PP_AUDIT") &&
-       !strcmp(getenv("ASAHI_MESH_PP_AUDIT"), "1") &&
-       (!layout.primitive_audit_va || (layout.primitive_audit_va & 15) ||
-        s->info.mesh.max_vertices_out > primitive_audit_lanes() ||
-        s->info.mesh.max_primitives_out > primitive_audit_primitives() ||
-        threads > primitive_audit_lanes()))
-      M5_REFUSE();
-   if (layout.output_base + layout.bytes > 32768)
-      M5_REFUSE();
-   unsigned physical_threads=MAX2(threads,MIN2(s->info.mesh.max_vertices_out,32));
+   const bool line_bias = varyings->line_bias_root_B && prim_vertices(s) == 2;
+   if (line_bias) {
+      layout.line_marks = layout.output_base + layout.bytes;
+      layout.bytes += ALIGN_POT(s->info.mesh.max_vertices_out, 64);
+   }
+   /* API shared memory and outputs that do not fit threadgroup memory
+    * together: the arena starts at 0, over the API shared memory, and stays
+    * in a pool slot until the API body ends (agx_mesh_spill_claim()). */
+   const bool spill = layout.output_base + layout.bytes > 32768;
+   /* The slot index word follows the API shared memory. */
+   const unsigned spill_word = ALIGN_POT(api_shared, 4);
+   /* Bytes of the planes left in the slot, and of their staging window. */
+   unsigned split_B = 0, window_B = 0;
+   if (spill) {
+      if (!varyings->spill_root_B || spill_word + 4 > 32768)
+         M5_REFUSE();
+      const unsigned d = layout.output_base;
+      layout.output_base -= d;
+      layout.primitive_count -= d;
+      layout.vertex_count -= d;
+      layout.position -= d;
+      if (layout.cull)
+         layout.cull -= d;
+      if (line_bias)
+         layout.line_marks -= d;
+   }
+   if (spill && layout.bytes > 32768) {
+      /* The arena alone does not fit threadgroup memory (the API's output
+       * budget does not count the index bytes, the counts or the duplicate
+       * clip distance words). Leave the fewest trailing user-word planes in
+       * the slot that make it fit, with their staging window and the
+       * layer/viewport words of primitives. Only the export reads user
+       * words after the API body. */
+      unsigned user_first = ~0u, user_end = 0, user_words = 0;
+      for (unsigned slot = VARYING_SLOT_VAR0; slot < 64; ++slot) {
+         if (!varyings->components[slot])
+            continue;
+         user_first = MIN2(user_first, varyings->first[slot]);
+         user_end = MAX2(user_end, varyings->first[slot] + varyings->components[slot]);
+         user_words += varyings->components[slot];
+      }
+      if (!user_words || user_end - user_first != user_words)
+         M5_REFUSE();
+      const unsigned lv_need =
+         primitive_lv ? ALIGN_POT(4 * s->info.mesh.max_primitives_out, 64) : 0;
+      unsigned n = 1;
+      while (n <= user_words &&
+             ALIGN_POT(layout.bytes - n * layout.plane_stride + lv_need, 64) +
+                128 * n > 32768)
+         ++n;
+      if (n > user_words)
+         M5_REFUSE();
+      layout.split_first = user_end - n;
+      layout.split_count = n;
+      split_B = n * layout.plane_stride;
+      window_B = 128 * n;
+   }
+   /* A per-primitive layer or viewport travels in a vertex word, so
+    * primitives sharing a vertex would share it: give every primitive its own
+    * vertices (as the M5 lowering does), in an export arena after the
+    * layout, when they fit the 256 exported vertices. */
+   const bool line_stipple = varyings->line_stipple_root_B && prim_vertices(s) == 2;
+   const unsigned unweld_vertices = prim_vertices(s) * s->info.mesh.max_primitives_out;
+   const unsigned unweld_stride = ALIGN_POT(unweld_vertices, 4) * 4;
+   const unsigned unweld_base = layout.output_base + layout.bytes;
+   const bool unweld = (primitive_lv || line_stipple) && unweld_vertices <= 256 &&
+      unweld_base + layout.planes * unweld_stride <= 32768;
+   /* The layer and viewport the rasterizer takes from the exported vertex
+    * word are staged in threadgroup memory, after the export arena. They
+    * also go to the primitive's record for a fragment shader reading
+    * gl_Layer or gl_ViewportIndex, but the export does not read them back
+    * from there: on G17P a record read back in the same workgroup has been
+    * seen to return another workgroup's values while the tiler heap grows
+    * (a view 1 primitive of a multiview mesh draw rasterised into layer 0).
+    * A shader too close to the threadgroup memory limit keeps the read-back
+    * rather than losing its export arena or failing to compile. */
+   if (primitive_lv) {
+      const unsigned lv_bytes = ALIGN_POT(4 * s->info.mesh.max_primitives_out, 64);
+      const unsigned end = unweld ? unweld_base + layout.planes * unweld_stride
+                                  : layout.output_base + layout.bytes;
+      /* A split arena's tail moves down by split_B after the body, and its
+       * staging window follows. */
+      if (ALIGN_POT(end - split_B + lv_bytes, 64) + window_B <= 32768) {
+         layout.lv_words = end;
+         layout.lv_bytes = lv_bytes;
+         if (!unweld)
+            layout.bytes += lv_bytes;
+      }
+   }
+   /* SIMD group 0 exports with one lane per vertex, primitive and index
+    * word of a 32-wide batch, so give it enough lanes for the largest. */
+   const unsigned export_lanes = MAX3(unweld ? unweld_vertices : s->info.mesh.max_vertices_out,
+                                      s->info.mesh.max_primitives_out,
+                                      DIV_ROUND_UP(prim_vertices(s) *
+                                                   s->info.mesh.max_primitives_out, 4));
+   unsigned physical_threads=MAX2(threads,MIN2(export_lanes,32));
    bool counts=false;
    nir_foreach_function_impl(impl,s) {
       nir_foreach_block(block,impl) {
@@ -523,6 +829,8 @@ agx_nir_lower_gen1_mesh(nir_shader *s, const struct agx_m5_mesh_varyings *varyin
                   M5_REFUSE();
                if(slot==VARYING_SLOT_POS) {
                   if(bits!=32)M5_REFUSE();
+               } else if(slot==VARYING_SLOT_LAYER) {
+                  if(!varyings->vertex_layer || end>1)M5_REFUSE();
                } else if(slot==VARYING_SLOT_PSIZ) {
                   if(varyings->components[slot] && (bits!=32 || end>1))M5_REFUSE();
                } else if(!varyings->components[slot] ||
@@ -559,10 +867,9 @@ agx_nir_lower_gen1_mesh(nir_shader *s, const struct agx_m5_mesh_varyings *varyin
       }
    }
    if(!counts)M5_REFUSE();
-   if (physical_threads != threads) {
-      
-
-
+   if (physical_threads != threads || s->info.workgroup_size[2] > 1023) {
+      /* Also flatten workgroup_size[2] > 1023 (e.g. 1x1x1024) because
+       * agx_vdm_mesh_threadgroup_pack() encodes Z in 10 bits (max 1023). */
       nir_function_impl *entry=nir_shader_get_entrypoint(s);
       nir_foreach_block(block,entry) {
          nir_foreach_instr_safe(in,block) {
@@ -581,8 +888,6 @@ agx_nir_lower_gen1_mesh(nir_shader *s, const struct agx_m5_mesh_varyings *varyin
                   nir_umod_imm(&b,nir_udiv_imm(&b,index,x),y),
                   nir_udiv_imm(&b,index,x*y));
                if (i->intrinsic == nir_intrinsic_load_global_invocation_id) {
-                  
-
                   nir_def *size=nir_imm_ivec3(&b,s->info.workgroup_size[0],
                      s->info.workgroup_size[1],s->info.workgroup_size[2]);
                   replacement=nir_iadd(&b,nir_imul(&b,nir_load_workgroup_id(&b),size),
@@ -596,49 +901,95 @@ agx_nir_lower_gen1_mesh(nir_shader *s, const struct agx_m5_mesh_varyings *varyin
             }
          }
       }
-      nir_cf_list body;
-      nir_cf_extract(&body,nir_before_cf_list(&entry->body),
-                            nir_after_cf_list(&entry->body));
-      nir_builder b=nir_builder_at(nir_before_impl(entry));
-      nir_if *active=nir_push_if(&b,nir_ult_imm(&b,
-                                  nir_load_local_invocation_index(&b),threads));
-      b.cursor=nir_cf_reinsert(&body,b.cursor);
-      nir_pop_if(&b,active);
+      if (physical_threads != threads) {
+         nir_cf_list body;
+         nir_cf_extract(&body,nir_before_cf_list(&entry->body),
+                               nir_after_cf_list(&entry->body));
+         nir_builder b=nir_builder_at(nir_before_impl(entry));
+         nir_if *active=nir_push_if(&b,nir_ult_imm(&b,
+                                     nir_load_local_invocation_index(&b),threads));
+         b.cursor=nir_cf_reinsert(&body,b.cursor);
+         nir_pop_if(&b,active);
+      }
       s->info.workgroup_size[0]=physical_threads;
       s->info.workgroup_size[1]=s->info.workgroup_size[2]=1;
    }
    
 
 
-   nir_shader_intrinsics_pass(s,lower,nir_metadata_none,&layout);
    nir_function_impl *impl=nir_shader_get_entrypoint(s);
+   struct agx_mesh_spill spill_slot = {0};
+   nir_cursor prologue = nir_before_impl(impl);
+   if (spill) {
+      nir_builder c = nir_builder_at(prologue);
+      agx_mesh_spill_claim(&c, varyings->spill_root_B, spill_word, &spill_slot);
+      prologue = c.cursor;
+      layout.spill = &spill_slot;
+   }
+   nir_shader_intrinsics_pass(s,lower,nir_metadata_none,&layout);
    const unsigned max_primitives = s->info.mesh.max_primitives_out;
-   if (varyings->cull_primitive) {
-      /* An unwritten gl_CullPrimitiveEXT keeps its primitive: clear the cull
-       * bytes before the body writes any. */
-      nir_builder z = nir_builder_at(nir_before_impl(impl));
-      const unsigned words = ALIGN_POT(max_primitives, 64) / 4;
+   if (varyings->cull_primitive || layout.lv_words) {
+      /* An unwritten gl_CullPrimitiveEXT keeps its primitive, and an
+       * unwritten layer or viewport is 0: clear the cull bytes and the
+       * layer/viewport words before the body writes any. */
+      nir_builder z = nir_builder_at(prologue);
       const unsigned lanes = s->info.workgroup_size[0] *
                              s->info.workgroup_size[1] *
                              s->info.workgroup_size[2];
       nir_def *lane = nir_load_local_invocation_index(&z);
-      for (unsigned w = 0; w < words; w += lanes) {
-         nir_def *word = nir_iadd_imm(&z, lane, w);
-         nir_push_if(&z, nir_ult_imm(&z, word, words));
-         nir_store_shared(&z, nir_imm_int(&z, 0),
-            nir_iadd_imm(&z, nir_imul_imm(&z, word, 4), layout.cull),
-            .write_mask = 1, .align_mul = 4);
-         nir_pop_if(&z, NULL);
+      for (unsigned area = 0; area < 2; ++area) {
+         const unsigned base = area ? layout.lv_words : layout.cull;
+         const unsigned words = area ? max_primitives
+                                     : ALIGN_POT(max_primitives, 64) / 4;
+         if (area ? !layout.lv_words : !varyings->cull_primitive)
+            continue;
+         for (unsigned w = 0; w < words; w += lanes) {
+            nir_def *word = nir_iadd_imm(&z, lane, w);
+            nir_push_if(&z, nir_ult_imm(&z, word, words));
+            agx_mesh_spill_store(&z, layout.spill, nir_imm_int(&z, 0),
+               nir_iadd_imm(&z, nir_imul_imm(&z, word, 4), base), 4);
+            nir_pop_if(&z, NULL);
+         }
       }
       nir_barrier(&z, .execution_scope = SCOPE_WORKGROUP,
                   .memory_scope = SCOPE_WORKGROUP,
                   .memory_semantics = NIR_MEMORY_ACQ_REL,
-                  .memory_modes = nir_var_mem_shared);
+                  .memory_modes = nir_var_mem_shared |
+                                  (spill ? nir_var_mem_global : 0));
    }
    const unsigned clip_size = s->info.clip_distance_array_size;
    const unsigned cull_size = s->info.cull_distance_array_size;
    const bool cull = varyings->cull_primitive || cull_size;
    nir_builder b=nir_builder_at(nir_after_cf_list(&impl->body));
+   const unsigned arena_end = layout.output_base + layout.bytes;
+   const unsigned run_from = layout.position + layout.plane_stride * layout.split_first;
+   /* The arena the body wrote ({from, end, to}): the layout, and the
+    * layer/viewport words past the unweld arena; or, split, all but the run,
+    * with what follows the run moved down over it. */
+   const unsigned spill_ranges[2][3] = {
+      {0, split_B ? run_from : arena_end, 0},
+      {split_B ? run_from + split_B : layout.lv_words,
+       split_B ? arena_end : layout.lv_words + layout.lv_bytes,
+       split_B ? run_from : layout.lv_words},
+   };
+   assert(!split_B || !unweld);
+   const unsigned spill_count = split_B || (unweld && layout.lv_words) ? 2 : 1;
+   if (spill) {
+      agx_mesh_spill_return(&b, &spill_slot, s->info.workgroup_size[0] *
+         s->info.workgroup_size[1] * s->info.workgroup_size[2],
+         spill_ranges, spill_count, !split_B);
+   }
+   if (split_B) {
+      /* From here on threadgroup addresses: what followed the run moved down. */
+      if (layout.cull)
+         layout.cull -= split_B;
+      if (line_bias)
+         layout.line_marks -= split_B;
+      if (layout.lv_words)
+         layout.lv_words -= split_B;
+      layout.bytes -= split_B;
+      layout.split_window = ALIGN_POT(layout.output_base + layout.bytes, 64);
+   }
    /* Culling moves per-primitive records written by other threads. */
    nir_barrier(&b,.execution_scope=SCOPE_WORKGROUP,.memory_scope=SCOPE_WORKGROUP,
                   .memory_semantics=NIR_MEMORY_ACQ_REL,
@@ -682,7 +1033,7 @@ agx_nir_lower_gen1_mesh(nir_shader *s, const struct agx_m5_mesh_varyings *varyin
             for (unsigned c = 0; c < corners; ++c) {
                nir_def *value = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b,
                   nir_imul_imm(&b, nir_u2u32(&b, index[c]), 4),
-                  layout.position + layout.plane_stride * plane), .align_mul = 4);
+                  arena_offset(&layout, plane)), .align_mul = 4);
                outside = nir_iand(&b, outside, nir_flt_imm(&b, value, 0.0));
             }
             culled = nir_ior(&b, culled, outside);
@@ -694,6 +1045,12 @@ agx_nir_lower_gen1_mesh(nir_shader *s, const struct agx_m5_mesh_varyings *varyin
                nir_store_shared(&b, index[c], nir_iadd_imm(&b,
                   nir_imul_imm(&b, k, corners), layout.output_base + c),
                   .write_mask = 1, .align_mul = 1);
+            }
+            if (layout.lv_words) {
+               nir_store_shared(&b, nir_load_shared(&b, 1, 32, nir_iadd_imm(&b,
+                     nir_imul_imm(&b, j, 4), layout.lv_words), .align_mul = 4),
+                  nir_iadd_imm(&b, nir_imul_imm(&b, k, 4), layout.lv_words),
+                  .write_mask = 1, .align_mul = 4);
             }
             for (unsigned w = 0; storage && w < varyings->primitive_stride_B / 4; ++w) {
                nir_def *from = nir_iadd(&b, storage, nir_u2u64(&b,
@@ -718,30 +1075,167 @@ agx_nir_lower_gen1_mesh(nir_shader *s, const struct agx_m5_mesh_varyings *varyin
    }
    nir_def *p=nir_load_shared(&b,1,16,nir_imm_int(&b,layout.primitive_count),.align_mul=2);
    nir_def *v=nir_load_shared(&b,1,16,nir_imm_int(&b,layout.vertex_count),.align_mul=2);
-   if (varyings->lv) {
-      nir_def *storage = nir_pack_64_2x32(&b, nir_load_mesh_primitive_storage_agx(&b));
+   if (varyings->clip_m1_1) {
+      /* As agx_nir_lower_clip_m1_1, on the exported z and w. */
+      const unsigned z_plane = first_plane(varyings, VARYING_SLOT_POS) + 2;
+      const uint32_t fp = b.fp_math_ctrl;
+      b.fp_math_ctrl = nir_fp_no_reassoc | nir_fp_no_transform;
+      nir_def *c = nir_load_clip_z_coeff(&b);
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      for (unsigned vertex = 0; vertex < s->info.mesh.max_vertices_out; vertex += 32) {
+         nir_def *index = nir_iadd_imm(&b, lane, vertex);
+         nir_push_if(&b, nir_ult(&b, index, nir_u2u32(&b, v)));
+         nir_def *addr = nir_iadd_imm(&b, nir_imul_imm(&b, index, 4),
+                                      arena_offset(&layout, z_plane));
+         nir_def *z = nir_load_shared(&b, 1, 32, addr, .align_mul = 4);
+         nir_def *w = nir_load_shared(&b, 1, 32,
+            nir_iadd_imm(&b, addr, layout.plane_stride), .align_mul = 4);
+         nir_def *lerp = nir_ffma(&b, z, nir_fsub(&b, nir_imm_float(&b, 1.0f), c),
+                                  nir_fmul(&b, w, c));
+         nir_store_shared(&b, nir_bcsel(&b, nir_fneu(&b, c, nir_imm_float(&b, 0.0f)), lerp, z),
+                          addr, .write_mask = 1, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+      }
+      b.fp_math_ctrl = fp;
+      nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+   }
+   if (line_bias) {
+      /* The rasterizer puts a line endpoint that lies exactly on a pixel row
+       * boundary into the row above, where Vulkan's diamond is open: a line
+       * drawn toward +y then covers rows one too high. Move the vertices of
+       * such lines a fraction of a pixel toward +y (the root holds that step
+       * in NDC, signed by the viewport's y direction). A vertex shared with a
+       * line drawn the other way moves too; off a boundary the step changes
+       * nothing. */
+      const unsigned y_plane = first_plane(varyings, VARYING_SLOT_POS) + 1;
+      const unsigned w_plane = y_plane + 2;
+      nir_def *bias = nir_load_global_constant(&b, 1, 32,
+         nir_iadd_imm(&b, nir_load_root_agx(&b), varyings->line_bias_root_B),
+         .align_mul = 4, .access = ACCESS_CAN_SPECULATE);
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      const unsigned max_v = s->info.mesh.max_vertices_out;
+      for (unsigned vertex = 0; vertex < max_v; vertex += 32) {
+         nir_def *index = nir_iadd_imm(&b, lane, vertex);
+         nir_push_if(&b, nir_ult(&b, index, nir_u2u32(&b, v)));
+         nir_store_shared(&b, nir_imm_intN_t(&b, 0, 8),
+                          nir_iadd_imm(&b, index, layout.line_marks),
+                          .write_mask = 1, .align_mul = 1);
+         nir_pop_if(&b, NULL);
+      }
+      nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+      for (unsigned prim = 0; prim < max_primitives; prim += 32) {
+         nir_def *index = nir_iadd_imm(&b, lane, prim);
+         nir_push_if(&b, nir_ult(&b, index, nir_u2u32(&b, p)));
+         nir_def *ends[2], *ndc_y[2], *ok = nir_imm_true(&b);
+         for (unsigned c = 0; c < 2; ++c) {
+            ends[c] = nir_u2u32(&b, nir_load_shared(&b, 1, 8, nir_iadd_imm(&b,
+               nir_imul_imm(&b, index, 2), layout.output_base + c), .align_mul = 1));
+            nir_def *addr = nir_iadd_imm(&b, nir_imul_imm(&b, ends[c], 4),
+                                         arena_offset(&layout, y_plane));
+            nir_def *y = nir_load_shared(&b, 1, 32, addr, .align_mul = 4);
+            nir_def *w = nir_load_shared(&b, 1, 32,
+               nir_iadd_imm(&b, addr, 2 * layout.plane_stride), .align_mul = 4);
+            ok = nir_iand(&b, ok, nir_flt(&b, nir_imm_float(&b, 0.0f), w));
+            ndc_y[c] = nir_fdiv(&b, y, w);
+         }
+         nir_def *toward = nir_flt(&b, nir_imm_float(&b, 0.0f),
+            nir_fmul(&b, nir_fsub(&b, ndc_y[1], ndc_y[0]), bias));
+         nir_push_if(&b, nir_iand(&b, ok, toward));
+         for (unsigned c = 0; c < 2; ++c) {
+            nir_store_shared(&b, nir_imm_intN_t(&b, 1, 8),
+                             nir_iadd_imm(&b, ends[c], layout.line_marks),
+                             .write_mask = 1, .align_mul = 1);
+         }
+         nir_pop_if(&b, NULL);
+         nir_pop_if(&b, NULL);
+      }
+      nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+      for (unsigned vertex = 0; vertex < max_v; vertex += 32) {
+         nir_def *index = nir_iadd_imm(&b, lane, vertex);
+         nir_def *marked = nir_ine_imm(&b, nir_u2u32(&b, nir_load_shared(&b, 1, 8,
+            nir_iadd_imm(&b, index, layout.line_marks), .align_mul = 1)), 0);
+         nir_push_if(&b, nir_iand(&b, nir_ult(&b, index, nir_u2u32(&b, v)), marked));
+         nir_def *addr = nir_iadd_imm(&b, nir_imul_imm(&b, index, 4),
+                                      arena_offset(&layout, y_plane));
+         nir_def *y = nir_load_shared(&b, 1, 32, addr, .align_mul = 4);
+         nir_def *w = nir_load_shared(&b, 1, 32,
+            nir_iadd_imm(&b, addr, (w_plane - y_plane) * layout.plane_stride), .align_mul = 4);
+         nir_store_shared(&b, nir_ffma(&b, bias, w, y), addr, .write_mask = 1, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+      }
+      nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+   }
+   if (unweld) {
+      /* Copy every corner of every kept primitive to its own vertex and make
+       * the index list the identity. Each lane reads and rewrites only the
+       * index bytes of its own vertices. */
+      const unsigned corners = layout.prim_vertices;
+      nir_def *vertices = nir_imul_imm(&b, nir_umin(&b, nir_u2u32(&b, p),
+         nir_imm_int(&b, s->info.mesh.max_primitives_out)), corners);
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      for (unsigned base = 0; base < unweld_vertices; base += 32) {
+         nir_def *j = nir_iadd_imm(&b, lane, base);
+         nir_push_if(&b, nir_ult(&b, j, vertices));
+         nir_def *index = nir_u2u32(&b, nir_load_shared(&b, 1, 8,
+            nir_iadd_imm(&b, j, layout.output_base), .align_mul = 1));
+         nir_def *source = nir_imul_imm(&b, nir_umin(&b, index,
+            nir_imm_int(&b, s->info.mesh.max_vertices_out - 1)), 4);
+         nir_def *target = nir_imul_imm(&b, j, 4);
+         for (unsigned plane = 0; plane < layout.planes; ++plane) {
+            nir_def *value = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b, source,
+               layout.position + layout.plane_stride * plane), .align_mul = 4);
+            nir_store_shared(&b, value, nir_iadd_imm(&b, target,
+               unweld_base + unweld_stride * plane), .write_mask = 1, .align_mul = 4);
+         }
+         nir_store_shared(&b, nir_u2u8(&b, j), nir_iadd_imm(&b, j, layout.output_base),
+                          .write_mask = 1, .align_mul = 1);
+         nir_pop_if(&b, NULL);
+      }
+      nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+      v = nir_u2u16(&b, vertices);
+      layout.position = unweld_base;
+      layout.plane_stride = unweld_stride;
+      layout.bytes = unweld_base + layout.planes * unweld_stride + layout.lv_bytes -
+                     layout.output_base;
+      s->info.mesh.max_vertices_out = unweld_vertices;
+   }
+   if (primitive_lv) {
       nir_def *lane = nir_load_subgroup_invocation(&b);
       for (unsigned prim = 0; prim < s->info.mesh.max_primitives_out; prim += 32) {
          nir_def *index = nir_iadd_imm(&b, lane, prim);
          nir_push_if(&b, nir_ult(&b, index, nir_u2u32(&b, p)));
-         nir_def *record = nir_iadd(&b, storage,
-            nir_u2u64(&b, nir_imul_imm(&b, index, varyings->primitive_stride_B)));
-         nir_def *layer = nir_imm_int(&b, 0), *viewport = nir_imm_int(&b, 0);
-         if (varyings->primitive_comps[VARYING_SLOT_LAYER])
-            layer = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, record,
-               4 * varyings->primitive_first[VARYING_SLOT_LAYER]), .align_mul = 4);
-         if (varyings->primitive_comps[VARYING_SLOT_VIEWPORT])
-            viewport = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, record,
-               4 * varyings->primitive_first[VARYING_SLOT_VIEWPORT]), .align_mul = 4);
-         nir_def *packed = nir_pack_32_2x16_split(&b, nir_u2u16(&b, layer),
-                                                  nir_u2u16(&b, viewport));
+         nir_def *packed;
+         if (layout.lv_words) {
+            /* layer low, viewport high, as written above (zero if unwritten) */
+            packed = nir_load_shared(&b, 1, 32,
+               nir_iadd_imm(&b, nir_imul_imm(&b, index, 4), layout.lv_words),
+               .align_mul = 4);
+         } else {
+            nir_def *record = nir_iadd(&b,
+               nir_pack_64_2x32(&b, nir_load_mesh_primitive_storage_agx(&b)),
+               nir_u2u64(&b, nir_imul_imm(&b, index, varyings->primitive_stride_B)));
+            nir_def *layer = nir_imm_int(&b, 0), *viewport = nir_imm_int(&b, 0);
+            if (varyings->primitive_comps[VARYING_SLOT_LAYER])
+               layer = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, record,
+                  4 * varyings->primitive_first[VARYING_SLOT_LAYER]), .align_mul = 4);
+            if (varyings->primitive_comps[VARYING_SLOT_VIEWPORT])
+               viewport = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, record,
+                  4 * varyings->primitive_first[VARYING_SLOT_VIEWPORT]), .align_mul = 4);
+            packed = nir_pack_32_2x16_split(&b, nir_u2u16(&b, layer),
+                                            nir_u2u16(&b, viewport));
+         }
          for (unsigned k = 0; k < layout.prim_vertices; ++k) {
             nir_def *vertex = nir_u2u32(&b, nir_load_shared(&b, 1, 8,
                nir_iadd_imm(&b, nir_imul_imm(&b, index, layout.prim_vertices),
                             layout.output_base + k), .align_mul = 1));
             nir_store_shared(&b, packed,
                nir_iadd_imm(&b, nir_imul_imm(&b, vertex, 4),
-                            layout.position + layout.plane_stride * varyings->lv_first),
+                            arena_offset(&layout, varyings->lv_first)),
                .write_mask = 1, .align_mul = 4);
          }
          nir_pop_if(&b, NULL);
@@ -755,46 +1249,64 @@ agx_nir_lower_gen1_mesh(nir_shader *s, const struct agx_m5_mesh_varyings *varyin
       for (unsigned vertex = 0; vertex < s->info.mesh.max_vertices_out; vertex += 32) {
          nir_def *index = nir_iadd_imm(&b, lane, vertex);
          nir_push_if(&b, nir_ult(&b, index, nir_u2u32(&b, v)));
-         if (native_page_carrier()) {
-            nir_def *page = nir_unpack_64_2x32_split_x(&b,
-               nir_ushr_imm(&b, nir_pack_64_2x32(&b, storage), 16));
-            nir_store_shared(&b, page,
+         for (unsigned c = 0; c < PAGE_CARRIER_WORDS; ++c) {
+            nir_store_shared(&b, nir_channel(&b, storage, c),
                nir_iadd_imm(&b, nir_imul_imm(&b, index, 4),
-                  layout.position + layout.plane_stride *
-                     varyings->first[AGX_MESH_PRIMITIVE_PAGE_SLOT]),
+                  arena_offset(&layout,
+                     varyings->first[AGX_MESH_PRIMITIVE_PAGE_SLOT] + c)),
                .write_mask = 1, .align_mul = 4);
-         } else {
-            for (unsigned c = 0; c < 2; ++c) {
-               nir_store_shared(&b, nir_channel(&b, storage, c),
-                  nir_iadd_imm(&b, nir_imul_imm(&b, index, 4),
-                     layout.position + layout.plane_stride *
-                        (varyings->first[AGX_MESH_PRIMITIVE_PAGE_SLOT] + c)),
-                  .write_mask = 1, .align_mul = 4);
-            }
-         }
-         if (layout.primitive_audit_va) {
-            nir_def *group = nir_channel(&b, nir_load_workgroup_id(&b), 0);
-            nir_push_if(&b, nir_ult_imm(&b, group, 4));
-            primitive_order(&b);
-            nir_def *shared = nir_iadd_imm(&b, nir_imul_imm(&b, index, 4),
-               layout.position + layout.plane_stride *
-                  varyings->first[AGX_MESH_PRIMITIVE_PAGE_SLOT]);
-            nir_def *fields[8] = {nir_imm_int(&b, 0x50510010), index,
-               nir_channel(&b, storage, 0), nir_channel(&b, storage, 1),
-               nir_load_shared(&b, 1, 32, shared,
-                  .align_mul = 4, .access = ACCESS_VOLATILE),
-               nir_load_shared(&b, 1, 32, nir_iadd_imm(&b, shared, layout.plane_stride),
-                  .align_mul = 4, .access = ACCESS_VOLATILE), group,
-               nir_imm_int(&b, 0x50510011)};
-            primitive_capture(&b, layout.primitive_audit_va, primitive_audit_lane_first(),
-               nir_iadd(&b, nir_imul_imm(&b, group, primitive_audit_lanes()), index), 8, fields);
-            nir_pop_if(&b, NULL);
          }
          nir_pop_if(&b, NULL);
       }
+   }
+   if (line_stipple) {
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      const unsigned pos_plane = first_plane(varyings, VARYING_SLOT_POS);
+      const unsigned ls_plane = first_plane(varyings, AGX_LINE_STIPPLE_SLOT);
+      for (unsigned prim = 0; prim < s->info.mesh.max_primitives_out; prim += 32) {
+         nir_def *index = nir_iadd_imm(&b, lane, prim);
+         nir_push_if(&b, nir_ult(&b, index, nir_u2u32(&b, p)));
+         nir_def *v0_idx = nir_u2u32(&b, nir_load_shared(&b, 1, 8,
+            nir_iadd_imm(&b, nir_imul_imm(&b, index, 2), layout.output_base),
+            .align_mul = 1));
+         nir_def *v1_idx = nir_u2u32(&b, nir_load_shared(&b, 1, 8,
+            nir_iadd_imm(&b, nir_imul_imm(&b, index, 2), layout.output_base + 1),
+            .align_mul = 1));
+         nir_def *p0_c[4], *p1_c[4];
+         for (unsigned c = 0; c < 4; ++c) {
+            unsigned off = arena_offset(&layout, pos_plane + c);
+            p0_c[c] = nir_load_shared(&b, 1, 32,
+               nir_iadd_imm(&b, nir_imul_imm(&b, v0_idx, 4), off), .align_mul = 4);
+            p1_c[c] = nir_load_shared(&b, 1, 32,
+               nir_iadd_imm(&b, nir_imul_imm(&b, v1_idx, 4), off), .align_mul = 4);
+         }
+         nir_def *rec = agx_nir_mesh_line_stipple_record(
+            &b, nir_vec(&b, p0_c, 4), nir_vec(&b, p1_c, 4),
+            varyings->line_stipple_root_B, varyings->clip_m1_1);
+         for (unsigned k = 0; k < 2; ++k) {
+            nir_def *v_idx = k == 0 ? v0_idx : v1_idx;
+            for (unsigned c = 0; c < 2; ++c) {
+               nir_store_shared(&b, nir_channel(&b, rec, c),
+                  nir_iadd_imm(&b, nir_imul_imm(&b, v_idx, 4),
+                               arena_offset(&layout, ls_plane + c)),
+                  .write_mask = 1, .align_mul = 4);
+            }
+         }
+         nir_pop_if(&b, NULL);
+      }
+      nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+   }
+   if (cull || varyings->clip_m1_1 || line_bias || unweld || primitive_lv ||
+       line_stipple || varyings->primitive_stride_B) {
+      /* The export instructions read indices and vertex planes from
+       * threadgroup memory outside this subgroup: a subgroup-scope barrier
+       * emits no instruction and does not order the SIMD0 epilogue stores
+       * above before them. Fence threadgroup memory. */
       nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP,
-         .memory_scope = SCOPE_SUBGROUP, .memory_semantics = NIR_MEMORY_ACQ_REL,
-         .memory_modes = nir_var_mem_shared);
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
    }
    nir_allocate_mesh_uvb_agx(&b,p,v);
    nir_def *lane=nir_load_subgroup_invocation(&b);
@@ -813,6 +1325,11 @@ agx_nir_lower_gen1_mesh(nir_shader *s, const struct agx_m5_mesh_varyings *varyin
    
 
 
+   /* G17P's export phases are separate from logical workgroup dimensions,
+    * API topology and the declared output limits. Complete every index
+    * batch before opening the vertex phase. This is outside the index IFs:
+    * zero and partial counts must reconverge before the phase boundary. */
+   nir_fence_mesh_uvb_agx(&b, .base = AGX_MESH_EXPORT_FENCE_INDICES);
    nir_def *selector[4 + 128] = {NULL};
    if (varyings->dynamic) {
       for (unsigned slot = 0; slot < 64; ++slot) {
@@ -825,10 +1342,44 @@ agx_nir_lower_gen1_mesh(nir_shader *s, const struct agx_m5_mesh_varyings *varyin
       }
    }
    for(unsigned vertex=0;vertex<s->info.mesh.max_vertices_out;vertex+=32) {
+      /* No terminal fence: only order a preceding batch before the next
+       * batch's predicate, in the same SIMD0 epilogue scope. */
+      if (vertex)
+         nir_fence_mesh_uvb_agx(&b, .base = AGX_MESH_EXPORT_FENCE_VERTEX_BATCH);
+      if (layout.split_count) {
+         /* The batch's words of the planes left in the slot, into the
+          * window. The fence above retired the previous batch's exports,
+          * the last readers of the window. */
+         nir_def *index = nir_iadd_imm(&b, lane, vertex);
+         nir_push_if(&b, nir_ult(&b, index, nir_u2u32(&b, v)));
+         for (unsigned k = 0; k < layout.split_count; ++k) {
+            const unsigned slot_offset = layout.position +
+               layout.plane_stride * (layout.split_first + k);
+            nir_def *value = nir_load_global(&b, 1, 32, nir_iadd(&b,
+               spill_slot.base, nir_u2u64(&b, nir_iadd_imm(&b,
+                  nir_imul_imm(&b, index, 4), slot_offset))),
+               .align_mul = 4, .access = ACCESS_COHERENT);
+            nir_store_shared(&b, value, nir_iadd_imm(&b,
+               nir_imul_imm(&b, lane, 4), layout.split_window + 128 * k),
+               .write_mask = 1, .align_mul = 4);
+         }
+         nir_pop_if(&b, NULL);
+         /* The batch's exports read the window from threadgroup memory, not
+          * through this subgroup: a subgroup-scope barrier is no instruction
+          * and does not order the stores before them. Fence threadgroup
+          * memory. */
+         nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+      }
       nir_push_if(&b,nir_ult(&b,nir_iadd_imm(&b,lane,vertex),nir_u2u32(&b,v)));
       for(unsigned plane=0;plane<layout.planes;plane++) {
-         const unsigned address=layout.position+layout.plane_stride*plane+4*vertex;
-         
+         const bool staged = plane >= layout.split_first &&
+                             plane < layout.split_first + layout.split_count;
+         const unsigned address = staged
+            ? layout.split_window + 128 * (plane - layout.split_first)
+            : arena_offset(&layout, plane) + 4 * vertex;
 
          nir_def *descriptor = selector[plane]
             ? nir_vec2(&b, nir_ior_imm(&b, selector[plane], vertex << 16),
@@ -839,14 +1390,23 @@ agx_nir_lower_gen1_mesh(nir_shader *s, const struct agx_m5_mesh_varyings *varyin
       nir_pop_if(&b,NULL);
    }
    nir_pop_if(&b,NULL);
-   if (layout.primitive_audit_va)
-      nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
    s->info.shared_size=layout.output_base+layout.bytes;
+   if (layout.split_count) {
+      /* The last batch's staging was the slot's last reader. */
+      agx_mesh_spill_release(&b, &spill_slot);
+      s->info.shared_size = layout.split_window + window_B;
+   }
+   varyings->spill_B = 0;
+   if (spill) {
+      /* Programs take threadgroup memory in 64-byte units. */
+      s->info.shared_size = MAX2(s->info.shared_size, ALIGN_POT(spill_word + 4, 64));
+      varyings->spill_B = spill_ranges[spill_count - 1][1];
+   }
    s->info.outputs_written=0;s->info.per_primitive_outputs=0;
    /* Culled above: the fragment stage has no cull distances to test. */
    s->info.cull_distance_array_size=0;
    nir_progress(true,impl,nir_metadata_none);
-   if (cull)
+   if (cull || spill)
       NIR_PASS(_, s, nir_lower_vars_to_ssa);
    return true;
 }
@@ -916,57 +1476,6 @@ agx_nir_lower_gen1_task_payload_probe(nir_shader *s)
 }
 
 static bool
-lower_launch(nir_builder *b,nir_intrinsic_instr *i,void *data)
-{
-   if (i->intrinsic!=nir_intrinsic_launch_mesh_workgroups) M5_REFUSE();
-   const unsigned grid=*(unsigned *)data;
-   b->cursor=nir_before_instr(&i->instr);
-   nir_push_if(b,nir_ieq_imm(b,nir_load_local_invocation_index(b),0));
-   nir_store_shared(b,i->src[0].ssa,nir_imm_int(b,grid),
-                       .write_mask=7,.align_mul=4);
-   nir_pop_if(b,NULL);
-   nir_instr_remove(&i->instr);
-   return true;
-}
-
-bool
-agx_nir_lower_gen1_task_probe(nir_shader *s)
-{
-   unsigned threads=s->info.workgroup_size[0]*s->info.workgroup_size[1]*
-                    s->info.workgroup_size[2];
-   if (s->info.stage!=MESA_SHADER_TASK || s->info.workgroup_size_variable ||
-       threads<3 || threads>128 || s->info.shared_size>48 ||
-       !agx_nir_lower_gen1_task_payload_probe(s)) M5_REFUSE();
-   unsigned launches=0;
-   nir_foreach_function_impl(impl,s) {
-      nir_foreach_block(block,impl) {
-         nir_foreach_instr(in,block) {
-            if (in->type==nir_instr_type_intrinsic &&
-                nir_instr_as_intrinsic(in)->intrinsic==nir_intrinsic_launch_mesh_workgroups)
-               launches++;
-         }
-      }
-   }
-   if (!launches) M5_REFUSE();
-   unsigned grid=ALIGN_POT(s->info.shared_size,16);
-   nir_shader_intrinsics_pass(s,lower_launch,nir_metadata_none,&grid);
-   nir_builder b=nir_builder_at(nir_after_cf_list(&nir_shader_get_entrypoint(s)->body));
-   nir_barrier(&b,.execution_scope=SCOPE_WORKGROUP,.memory_scope=SCOPE_WORKGROUP,
-      .memory_semantics=NIR_MEMORY_ACQ_REL,
-      .memory_modes=nir_var_mem_shared);
-
-   nir_def *lane=nir_load_local_invocation_index(&b);
-   nir_push_if(&b,nir_ult_imm(&b,lane,3));
-   nir_def *value=nir_load_shared(&b,1,32,
-      nir_iadd_imm(&b,nir_imul_imm(&b,lane,4),grid),.align_mul=4);
-   nir_store_object_childcount_agx(&b,value);
-   nir_pop_if(&b,NULL);
-   s->info.shared_size=64;
-   nir_progress(true,b.impl,nir_metadata_none);
-   return true;
-}
-
-static bool
 lower_primitive_input(nir_builder *b, nir_intrinsic_instr *i, void *data)
 {
    if (i->intrinsic != nir_intrinsic_load_per_primitive_input)
@@ -987,16 +1496,13 @@ lower_primitive_input(nir_builder *b, nir_intrinsic_instr *i, void *data)
    nir_def *base_low_cf = nir_load_coefficients_agx(b, nir_imm_int(b, 0),
       .component = 0, .interp_mode = INTERP_MODE_FLAT,
       .io_semantics = {.location = AGX_MESH_PRIMITIVE_PAGE_SLOT, .num_slots = 1});
-   nir_def *base_high_cf = native_page_carrier() ? base_low_cf :
-      nir_load_coefficients_agx(b, nir_imm_int(b, 0),
+   nir_def *base_high_cf = nir_load_coefficients_agx(b, nir_imm_int(b, 0),
       .component = 1, .interp_mode = INTERP_MODE_FLAT,
       .io_semantics = {.location = AGX_MESH_PRIMITIVE_PAGE_SLOT, .num_slots = 1});
    nir_def *low = nir_channel(b, primitive_cf, 2);
    nir_def *base_low = nir_channel(b, base_low_cf, 2);
    nir_def *base_high = nir_channel(b, base_high_cf, 2);
-   nir_def *base = native_page_carrier()
-      ? nir_ishl_imm(b, nir_u2u64(b, base_low), 16)
-      : nir_pack_64_2x32(b, nir_vec2(b, base_low, base_high));
+   nir_def *base = nir_pack_64_2x32(b, nir_vec2(b, base_low, base_high));
    /* With PPP cull2 0x2000 the primitive coefficient holds the record's word
     * offset in its 64 KiB storage page, as Apple's G16S/G17P fragment code
     * reads it (shift by 2, add the page). Read as a byte offset, a 64-workgroup
@@ -1008,45 +1514,6 @@ lower_primitive_input(nir_builder *b, nir_intrinsic_instr *i, void *data)
                           4 * (record_first + nir_intrinsic_component(i)));
    nir_def *value = nir_load_global(b, i->def.num_components, 32, address,
                                   .align_mul = 4);
-   const uint64_t va = primitive_audit_va();
-   if (va) {
-      nir_def *position = nir_load_frag_coord(b);
-      nir_def *x = nir_f2u32(b, nir_channel(b, position, 0));
-      nir_def *y = nir_f2u32(b, nir_channel(b, position, 1));
-      nir_def *group = nir_ushr_imm(b, x, 4);
-      nir_def *bottom = nir_ieq_imm(b, y, 60);
-      nir_def *sample, *right = NULL, *below = NULL, *left = NULL;
-      const bool fan = primitive_audit_fan();
-      if (fan) {
-         nir_def *column = nir_iand_imm(b, x, 15);
-         nir_def *centre = nir_ieq_imm(b, column, 8);
-         nir_def *middle = nir_ieq_imm(b, y, 32);
-         nir_def *top = nir_iand(b, centre, nir_ieq_imm(b, y, 4));
-         right = nir_iand(b, nir_ieq_imm(b, column, 14), middle);
-         below = nir_iand(b, centre, bottom);
-         left = nir_iand(b, nir_ieq_imm(b, column, 2), middle);
-         sample = nir_ior(b, nir_ior(b, top, right), nir_ior(b, below, left));
-      } else {
-         sample = nir_iand(b, nir_ieq_imm(b, nir_iand_imm(b, x, 15), 8),
-            nir_ior(b, nir_ieq_imm(b, y, 4), bottom));
-      }
-      nir_push_if(b, nir_iand(b, nir_ult_imm(b, group, 4), sample));
-      nir_def *fields[32] = {nir_imm_int(b, 0x50510030), x, y, group,
-         nir_channel(b, primitive_cf, 0), nir_channel(b, primitive_cf, 1), low,
-         nir_channel(b, base_low_cf, 0), nir_channel(b, base_low_cf, 1), base_low,
-         nir_channel(b, base_high_cf, 0), nir_channel(b, base_high_cf, 1), base_high,
-         nir_u2u32(b, address), nir_u2u32(b, nir_ushr_imm(b, address, 32)),
-         nir_channel(b, value, 0), nir_imm_int(b, nir_intrinsic_component(i)),
-         nir_imm_int(b, 0x50510031)};
-      nir_def *record = fan
-         ? nir_iadd(b, nir_imul_imm(b, group, 4),
-              nir_bcsel(b, right, nir_imm_int(b, 1),
-                 nir_bcsel(b, below, nir_imm_int(b, 2),
-                    nir_bcsel(b, left, nir_imm_int(b, 3), nir_imm_int(b, 0)))))
-         : nir_iadd(b, nir_imul_imm(b, group, 2), nir_b2i32(b, bottom));
-      primitive_capture(b, va, primitive_audit_fragment_first(), record, 32, fields);
-      nir_pop_if(b, NULL);
-   }
    if (i->def.bit_size != 32)
       value = nir_convert_to_bit_size(b, value,
          nir_alu_type_get_base_type(nir_intrinsic_dest_type(i)), i->def.bit_size);
@@ -1087,9 +1554,6 @@ agx_nir_lower_gen1_mesh_fragment_layout(nir_shader *s,
        !fragment_inputs_supported(s))
       M5_REFUSE();
    nir_shader_intrinsics_pass(s, lower_primitive_input,
-      primitive_audit_va() ? nir_metadata_none : nir_metadata_control_flow,
-      (void *)mesh);
-   if (primitive_audit_va())
-      nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
+      nir_metadata_control_flow, (void *)mesh);
    return true;
 }

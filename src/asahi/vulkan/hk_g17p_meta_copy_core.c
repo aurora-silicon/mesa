@@ -4,6 +4,7 @@
  */
 
 #include "hk_g17p_meta_copy_core.h"
+#include "asahi/lib/agx_tile_mip.h"
 #include "util/compiler.h"
 #include "util/u_math.h"
 #include "vk_format.h"
@@ -15,40 +16,23 @@ bool
 hk_g17p_build_mip_axis(uint32_t src_extent, uint32_t dst_extent,
                        uint32_t *entries)
 {
-   if (!entries || !src_extent || !dst_extent || src_extent > UINT16_MAX + 1u ||
-       !(src_extent == dst_extent ||
-         src_extent == (uint64_t)dst_extent * 2u ||
-         src_extent == (uint64_t)dst_extent * 2u + 1u))
-      return false;
+   return agx_build_mip_axis(src_extent, dst_extent, entries);
+}
 
-   if (src_extent == dst_extent) {
-      for (uint32_t i = 0; i < dst_extent; ++i)
-         entries[i] = i;
-      return true;
-   }
+unsigned
+hk_copy_image_width_variant(uint32_t block_B,
+                            uint64_t src, uint32_t src_pitch_B,
+                            uint64_t dst, uint32_t dst_pitch_B)
+{
+   if (block_B == 0 || block_B > 16 || !util_is_power_of_two_nonzero(block_B))
+      return 0;
 
-   /* vk_meta computes the normalized scale in double on the CPU, casts it to
-    * f32 push data, then applies it to FragCoord with an FFMA. */
-   const float scale = (float)(1.0 / (double)dst_extent);
-   for (uint32_t i = 0; i < dst_extent; ++i) {
-      /* This work happens once while recording the dispatch, not per pixel. */
-      const float uv = ((float)i + 0.5f) * scale;
-      const float source = uv * (float)src_extent - 0.5f;
-      uint32_t lower = (uint32_t)source;
-      uint32_t weight = (uint32_t)((source - (float)lower) * 256.0f + 0.5f);
+   /* The element X and tiled offsets are multiples of block_B. For linear
+    * copies, the row pitches must preserve alignment at every Y as well. */
+   if ((src | dst | src_pitch_B | dst_pitch_B) & (block_B - 1))
+      return 0;
 
-      if (weight == 256) {
-         ++lower;
-         weight = 0;
-      }
-
-      if (lower >= src_extent)
-         lower = src_extent - 1;
-
-      entries[i] = lower | (weight << 16);
-   }
-
-   return true;
+   return util_logbase2(block_B) + 1;
 }
 
 bool
@@ -59,21 +43,15 @@ hk_g17p_tile_address_config_init(
    if (config)
       memset(config, 0, sizeof(*config));
 
-   if (!config || !stride_el || !tile_width_el || !tile_height_el ||
-       (tile_width_el & (tile_width_el - 1)) ||
-       (tile_height_el & (tile_height_el - 1)))
-      return false;
-
-   const uint32_t width_log2 = util_logbase2(tile_width_el);
-   const uint32_t height_log2 = util_logbase2(tile_height_el);
-   if (width_log2 > 7 || height_log2 > 7)
+   struct agx_tile_address_config shared;
+   if (!config || !agx_tile_address_config_init(stride_el, tile_width_el,
+                                                tile_height_el, &shared))
       return false;
 
    *config = (struct hk_g17p_tile_address_config){
-      .tiles_per_row =
-         ((uint64_t)stride_el + tile_width_el - 1) >> width_log2,
-      .tile_width_log2 = width_log2,
-      .tile_height_log2 = height_log2,
+      .tiles_per_row = shared.tiles_per_row,
+      .tile_width_log2 = shared.tile_width_log2,
+      .tile_height_log2 = shared.tile_height_log2,
    };
    return true;
 }
@@ -125,6 +103,10 @@ hk_g17p_image_copy_element_plan(
        !src_block_w || !src_block_h || !dst_block_w || !dst_block_h ||
        region->srcOffset.x < 0 || region->srcOffset.y < 0 ||
        region->dstOffset.x < 0 || region->dstOffset.y < 0 ||
+       ((uint32_t)region->srcOffset.x % src_block_w) ||
+       ((uint32_t)region->srcOffset.y % src_block_h) ||
+       ((uint32_t)region->dstOffset.x % dst_block_w) ||
+       ((uint32_t)region->dstOffset.y % dst_block_h) ||
        !region->extent.width || !region->extent.height)
       return false;
 
@@ -134,8 +116,11 @@ hk_g17p_image_copy_element_plan(
       .src_y_el = (uint32_t)region->srcOffset.y / src_block_h,
       .dst_x_el = (uint32_t)region->dstOffset.x / dst_block_w,
       .dst_y_el = (uint32_t)region->dstOffset.y / dst_block_h,
-      .width_el = DIV_ROUND_UP(region->extent.width, src_block_w),
-      .height_el = DIV_ROUND_UP(region->extent.height, src_block_h),
+      .width_el = (uint32_t)(((uint64_t)region->extent.width + src_block_w - 1) /
+                             src_block_w),
+      .height_el =
+         (uint32_t)(((uint64_t)region->extent.height + src_block_h - 1) /
+                    src_block_h),
    };
    return true;
 }
@@ -235,7 +220,7 @@ hk_g17p_compressed_copy_plan(
       memset(plan, 0, sizeof(*plan));
 
    if (!copy || !plan ||
-       (!agx_chip_native_agx3(copy->chip) && !agx_chip_g17_m5(copy->chip)) ||
+       !agx_chip_agx3_path(copy->chip) ||
        hk_g17p_block_format_family(copy->format) ==
           HK_G17P_BLOCK_FORMAT_NONE ||
        !(image_is_source
@@ -451,8 +436,12 @@ hk_g17p_uncompressed_buffer_to_image_copy_plan(
    const uint32_t block_h = vk_format_get_blockheight(copy->format);
    if (!block_w || !block_h ||
        (copy->image_offset.x % block_w) || (copy->image_offset.y % block_h) ||
-       (copy->buffer_row_length && copy->buffer_row_length % block_w) ||
-       (copy->buffer_image_height && copy->buffer_image_height % block_h))
+       (copy->buffer_row_length &&
+        (copy->buffer_row_length < width ||
+         copy->buffer_row_length % block_w)) ||
+       (copy->buffer_image_height &&
+        (copy->buffer_image_height < height ||
+         copy->buffer_image_height % block_h)))
       return false;
 
    const uint32_t row_px =
@@ -509,8 +498,7 @@ hk_g17p_buffer_to_image_copy_supported(
    const bool one_dimensional =
       copy && copy->image_type == VK_IMAGE_TYPE_1D;
    const bool volume = copy && copy->image_type == VK_IMAGE_TYPE_3D;
-   if (!copy || (!agx_chip_native_agx3(copy->chip) &&
-                 !agx_chip_g17_m5(copy->chip)) ||
+   if (!copy || !agx_chip_agx3_path(copy->chip) ||
        !hk_g17p_transfer_dst_layout_supported(copy->layout) ||
        (!one_dimensional && copy->image_type != VK_IMAGE_TYPE_2D && !volume) ||
        copy->samples != VK_SAMPLE_COUNT_1_BIT ||
@@ -578,16 +566,16 @@ hk_g17p_buffer_to_image_copy_supported(
       /* Compressed D32/D16 cannot use the raw AIL upload kernel. The graphics
        * copy writes its bit-compatible R32_UINT/R16_UINT view through the
        * PBE, which also updates compression metadata. Keep this fallback
-       * bounded to the single-level 2D shapes G17P depth compression admits
+       * bounded to the single-level 2D shapes depth compression admits
        * (hk_g17p_compression.h): arrays only where the caller uploads them
-       * one layer per pass (native AGX3). A combined depth/stencil image is
-       * split into a depth plane and a stencil plane; the stencil aspect is
-       * the branch below. */
+       * one layer per pass (native AGX3 or M5). A combined depth/stencil
+       * image is split into a depth plane and a stencil plane; the stencil
+       * aspect is the branch below. */
       const bool split = copy->format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
                          copy->format == VK_FORMAT_D16_UNORM_S8_UINT;
       if (copy->plane_count != (split ? 2 : 1) ||
           copy->image_type != VK_IMAGE_TYPE_2D || copy->mip_levels != 1 ||
-          (copy->array_layers != 1 && !agx_chip_native_agx3(copy->chip)))
+          (copy->array_layers != 1 && !agx_chip_agx3_path(copy->chip)))
          return false;
       plane_format = (copy->format == VK_FORMAT_D32_SFLOAT ||
                       copy->format == VK_FORMAT_D32_SFLOAT_S8_UINT)
@@ -600,7 +588,7 @@ hk_g17p_buffer_to_image_copy_supported(
        * bit-compatible R8_UINT view, in the same single-level 2D shapes. */
       if (copy->plane_count != 2 || copy->image_type != VK_IMAGE_TYPE_2D ||
           copy->mip_levels != 1 ||
-          (copy->array_layers != 1 && !agx_chip_native_agx3(copy->chip)))
+          (copy->array_layers != 1 && !agx_chip_agx3_path(copy->chip)))
          return false;
       plane_format = VK_FORMAT_R8_UINT;
    } else if (copy->plane_count != 1 ||
@@ -645,9 +633,16 @@ hk_g17p_buffer_to_image_copy_supported(
         (z >= mip_depth || copy->copy_extent.depth > mip_depth - z)))
       return false;
 
-   return (copy->buffer_row_length == 0 ||
+   const uint32_t slices =
+      volume ? copy->copy_extent.depth
+             : (copy->layer_count == VK_REMAINING_ARRAY_LAYERS
+                   ? copy->array_layers - copy->base_array_layer
+                   : copy->layer_count);
+
+   return ((copy->copy_extent.height == 1 && slices == 1) ||
+           copy->buffer_row_length == 0 ||
            copy->buffer_row_length >= copy->copy_extent.width) &&
-          (copy->buffer_image_height == 0 ||
+          (slices == 1 || copy->buffer_image_height == 0 ||
            copy->buffer_image_height >= copy->copy_extent.height);
 }
 
@@ -676,7 +671,7 @@ hk_g17p_image_copy_slice(enum agx_chip chip, VkImageType src_type,
    const bool two_d_three_d = (src_1d_or_2d && dst_3d) ||
                               (dst_1d_or_2d && src_3d);
    const bool valid_pair = same_type || one_d_two_d || two_d_three_d;
-   if ((!agx_chip_native_agx3(chip) && !agx_chip_g17_m5(chip)) ||
+   if (!agx_chip_agx3_path(chip) ||
        !region || !out || !valid_types ||
        !valid_pair || src_layers == 0 ||
        src_layers != dst_layers || slice >= src_layers ||
@@ -738,6 +733,33 @@ hk_g17p_image_blit_slice(enum agx_chip chip, VkImageType src_type,
 }
 
 bool
+hk_g17p_image_resolve_slice(enum agx_chip chip, VkImageType src_type,
+                            VkImageType dst_type, uint32_t src_layers,
+                            uint32_t dst_layers,
+                            const VkImageResolve2 *region, uint32_t slice,
+                            VkImageResolve2 *out)
+{
+   if (out)
+      *out = (VkImageResolve2){0};
+
+   if (!agx_chip_native_agx3(chip) || !region || !out ||
+       src_type != VK_IMAGE_TYPE_2D || dst_type != VK_IMAGE_TYPE_2D ||
+       src_layers == 0 || src_layers != dst_layers || slice >= src_layers ||
+       region->srcOffset.z != 0 || region->dstOffset.z != 0 ||
+       region->extent.depth != 1 ||
+       slice > UINT32_MAX - region->srcSubresource.baseArrayLayer ||
+       slice > UINT32_MAX - region->dstSubresource.baseArrayLayer)
+      return false;
+
+   *out = *region;
+   out->srcSubresource.baseArrayLayer += slice;
+   out->srcSubresource.layerCount = 1;
+   out->dstSubresource.baseArrayLayer += slice;
+   out->dstSubresource.layerCount = 1;
+   return true;
+}
+
+bool
 hk_g17p_metadata_grid_init(uint32_t width_tl, uint32_t height_tl,
                            struct hk_g17p_metadata_grid *grid)
 {
@@ -770,10 +792,243 @@ uint32_t
 hk_g17p_metadata_tile_index(const struct hk_g17p_metadata_grid *grid,
                             uint32_t x_tl, uint32_t y_tl)
 {
+   if (!grid || grid->interleave_bits > 16)
+      return 0;
+
    const uint32_t mask = (1u << grid->interleave_bits) - 1;
    const uint32_t major = grid->major_is_x ? x_tl : y_tl;
 
    return (hk_g17p_spread_bits(x_tl & mask) |
            (hk_g17p_spread_bits(y_tl & mask) << 1)) +
           ((major & ~mask) << grid->interleave_bits);
+}
+
+bool
+hk_agx3_compressed_buf2img_view_format_supported(VkFormat view_format)
+{
+   switch (view_format) {
+   case VK_FORMAT_R16_UINT:
+   case VK_FORMAT_R8G8B8A8_UINT:
+   case VK_FORMAT_R16G16_UINT:
+   case VK_FORMAT_R32_UINT:
+   case VK_FORMAT_R16G16B16A16_UINT:
+   case VK_FORMAT_R32G32_UINT:
+   case VK_FORMAT_R32G32B32A32_UINT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+bool
+hk_agx3_compressed_buf2img_grid_init(
+   uint32_t x0, uint32_t y0, uint32_t width, uint32_t height,
+   uint32_t max_groups_x, uint32_t max_groups_y,
+   struct hk_agx3_compressed_buf2img_grid *grid)
+{
+   if (grid)
+      memset(grid, 0, sizeof(*grid));
+   if (!grid || !width || !height || width - 1 > UINT32_MAX - x0 ||
+       height - 1 > UINT32_MAX - y0)
+      return false;
+
+   const uint32_t tile_x0 = x0 & ~15u;
+   const uint32_t tile_y0 = y0 & ~15u;
+   const uint32_t x1 = x0 + width - 1;
+   const uint32_t y1 = y0 + height - 1;
+   const uint64_t groups_x = ((uint64_t)x1 - tile_x0) / 32 + 1;
+   const uint64_t groups_y = ((uint64_t)y1 - tile_y0) / 16 + 1;
+   if (groups_x > max_groups_x || groups_y > max_groups_y)
+      return false;
+
+   *grid = (struct hk_agx3_compressed_buf2img_grid){
+      .tile_x0 = tile_x0,
+      .tile_y0 = tile_y0,
+      .groups_x = (uint32_t)groups_x,
+      .groups_y = (uint32_t)groups_y,
+   };
+   return true;
+}
+
+uint64_t
+hk_g17p_linear_tiled_slice_bytes(
+   const struct hk_g17p_linear_tiled_slice_copy *desc)
+{
+   if (!desc || !desc->src_tiled || !desc->dst_tiled || desc->src_compressed ||
+       desc->dst_compressed || desc->src_sparse || desc->dst_sparse)
+      return 0;
+
+   if (desc->src_type == VK_IMAGE_TYPE_3D || desc->dst_type == VK_IMAGE_TYPE_3D)
+      return 0;
+
+   if (!desc->src_samples || desc->src_samples != desc->dst_samples ||
+       !desc->raw_block_size_B)
+      return 0;
+
+   if (!desc->src_tile_w_el || !desc->src_tile_h_el ||
+       desc->src_tile_w_el != desc->dst_tile_w_el ||
+       desc->src_tile_h_el != desc->dst_tile_h_el ||
+       !desc->src_tiles_per_row ||
+       desc->src_tiles_per_row != desc->dst_tiles_per_row)
+      return 0;
+
+   if (desc->plan.src_x_el || desc->plan.src_y_el || desc->plan.dst_x_el ||
+       desc->plan.dst_y_el || !desc->plan.width_el || !desc->plan.height_el ||
+       desc->plan.width_el != desc->src_w_el ||
+       desc->plan.width_el != desc->dst_w_el ||
+       desc->plan.height_el != desc->src_h_el ||
+       desc->plan.height_el != desc->dst_h_el)
+      return 0;
+
+   if (desc->src_level >= desc->src_levels ||
+       desc->dst_level >= desc->dst_levels)
+      return 0;
+
+   const uint64_t min_tiles_x =
+      ((uint64_t)desc->plan.width_el + desc->src_tile_w_el - 1) /
+      desc->src_tile_w_el;
+   if (desc->src_tiles_per_row < min_tiles_x)
+      return 0;
+
+   uint64_t tile_bytes = 0;
+   if (!hk_u64_mul((uint64_t)desc->src_tile_w_el * desc->src_tile_h_el,
+                   desc->raw_block_size_B, &tile_bytes))
+      return 0;
+
+   const uint64_t tiles_y =
+      ((uint64_t)desc->plan.height_el + desc->src_tile_h_el - 1) /
+      desc->src_tile_h_el;
+   uint64_t tiles = 0, slice_B = 0;
+   if (!tile_bytes || !hk_u64_mul(tiles_y, desc->src_tiles_per_row, &tiles) ||
+       !tiles || !hk_u64_mul(tiles, tile_bytes, &slice_B))
+      return 0;
+   if ((slice_B & 15) != 0)
+      return 0;
+
+   const uint64_t uint4s = slice_B >> 4;
+   if (uint4s == 0 || uint4s > UINT32_MAX)
+      return 0;
+
+   const uint64_t groups_x = DIV_ROUND_UP(uint4s, 32);
+   if (desc->max_groups_x && groups_x > desc->max_groups_x)
+      return 0;
+
+   if (slice_B > desc->src_level_size_B || slice_B > desc->dst_level_size_B)
+      return 0;
+
+   return slice_B;
+}
+
+bool
+hk_g17p_linear_tiled_slice_addrs_valid(uint64_t dst_addr, uint64_t dst_off,
+                                       uint64_t dst_layout_size_B,
+                                       uint64_t src_addr, uint64_t src_off,
+                                       uint64_t src_layout_size_B,
+                                       uint64_t slice_B)
+{
+   if (!dst_addr || !src_addr || !slice_B || (dst_addr & 15) != 0 ||
+       (src_addr & 15) != 0)
+      return false;
+
+   if (dst_off > dst_layout_size_B || slice_B > dst_layout_size_B - dst_off ||
+       src_off > src_layout_size_B || slice_B > src_layout_size_B - src_off)
+      return false;
+
+   if (dst_addr > UINT64_MAX - slice_B || src_addr > UINT64_MAX - slice_B)
+      return false;
+
+   return dst_addr + slice_B <= src_addr || src_addr + slice_B <= dst_addr;
+}
+
+VkFormat
+hk_g17p_block_upload_view_format(VkFormat image_format)
+{
+   switch (image_format) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SNORM:
+   case VK_FORMAT_R8G8B8A8_UINT:
+   case VK_FORMAT_R8G8B8A8_SINT:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SNORM:
+   case VK_FORMAT_B8G8R8A8_UINT:
+   case VK_FORMAT_B8G8R8A8_SINT:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+   case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+   case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+      return VK_FORMAT_R8G8B8A8_UINT;
+   case VK_FORMAT_R32_UINT:
+   case VK_FORMAT_R32_SINT:
+   case VK_FORMAT_R32_SFLOAT:
+      return VK_FORMAT_R32_UINT;
+   default:
+      return VK_FORMAT_UNDEFINED;
+   }
+}
+
+bool
+hk_g17p_block_upload_row_pitch(uint32_t width, uint32_t buffer_row_length,
+                               uint32_t *pitch_B)
+{
+   if (pitch_B)
+      *pitch_B = 0;
+
+   const uint32_t row_texels = buffer_row_length ? buffer_row_length : width;
+   const uint64_t pitch = (uint64_t)row_texels * 4;
+   if (!pitch_B || !width || row_texels < width || pitch > UINT32_MAX)
+      return false;
+
+   *pitch_B = (uint32_t)pitch;
+   return true;
+}
+
+bool
+hk_g17p_block_upload_region_aligned(uint32_t mip_w, uint32_t mip_h, int32_t x,
+                                    int32_t y, uint32_t width, uint32_t height)
+{
+   if (!mip_w || !mip_h || x < 0 || y < 0 || !width || !height)
+      return false;
+
+   const uint32_t ux = (uint32_t)x;
+   const uint32_t uy = (uint32_t)y;
+   if (ux >= mip_w || uy >= mip_h || width > mip_w - ux || height > mip_h - uy)
+      return false;
+
+   if ((ux & 31u) != 0 || (uy & 31u) != 0)
+      return false;
+
+   const bool x_ok = (width & 31u) == 0 || ux + width == mip_w;
+   const bool y_ok = (height & 31u) == 0 || uy + height == mip_h;
+   return x_ok && y_ok;
+}
+
+bool
+hk_g17p_block_upload_use_vec4(uint64_t src_addr, uint32_t row_pitch_B,
+                              uint32_t width, uint32_t height)
+{
+   if (!src_addr || (src_addr & 15u) != 0 || (row_pitch_B & 15u) != 0 ||
+       width < 4u || (width & 3u) != 0 || !height)
+      return false;
+
+   const uint64_t pitch_vec4 = row_pitch_B >> 4;
+   const uint64_t row_vec4 = width >> 2;
+   if (pitch_vec4 < row_vec4)
+      return false;
+
+   uint64_t last_row = 0;
+   if (!hk_u64_mul(height - 1u, pitch_vec4, &last_row))
+      return false;
+
+   uint64_t last_idx = 0;
+   if (!hk_u64_add(last_row, row_vec4 - 1u, &last_idx))
+      return false;
+
+   if (last_idx > UINT32_MAX)
+      return false;
+
+   const uint64_t last_byte_off = (last_idx << 4) + 15u;
+   return src_addr <= UINT64_MAX - last_byte_off;
 }
