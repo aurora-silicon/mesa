@@ -1569,9 +1569,11 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
 
       /* AGX2 can carry the zero-extension modifier on integer arithmetic and
        * compare-select, while most grounded AGX3B forms are width-matched and
-       * G18G keeps explicit 16-to-32 moves. Unshifted, non-saturating 32-bit
-       * AGX3B iadd/isub encodes 16-bit zero-extended register sources natively
-       * (agx3_iadd_core.c, f24/f39 width fields), so fold those directly.
+       * G18G keeps explicit 16-to-32 moves outside native register+register
+       * iadd. Unshifted, non-saturating 32-bit AGX3B iadd/isub and non-negated
+       * shift 0..4 32-bit G18G register+register iadd encode 16-bit
+       * zero-extended register sources natively (agx3_iadd_core.c, f24/f39
+       * width fields), so fold those directly.
        * j873 reached the remaining ops through the Gen10 texture-descriptor
        * crawl, whose level field is a half extract: folding the widening left
        * an `and d32, h5, r8` the packer has no encoding for, and the whole
@@ -1584,12 +1586,17 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
        * immediate (`0..0xff`, or `-1..-255` on slot 1 when `src[0]` is not
        * negated) or a second 16-to-32 widening still lands inside those same
        * AGX3B `iadd`/`isub` packer paths, and any uniform is lowered back to a
-       * plain register by `agx_lower_uniform_sources()`. */
+       * plain register by `agx_lower_uniform_sources()`. On G18G, any partner
+       * that later turns into an immediate or uniform is explicitly widened by
+       * `agx_lower_agx3_widening_int()`. */
       bool agx3b_zext_iadd = false;
-      if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+      bool g18g_zext_iadd = false;
+      if (ctx->key &&
+          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           agx_is_g18g(&ctx->key->dev)) &&
           I->op == AGX_OPCODE_IADD &&
           I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_32 &&
-          agx_channels(I->dest[0]) == 1 && !I->saturate && I->shift == 0 &&
+          agx_channels(I->dest[0]) == 1 && !I->saturate &&
           def->src[0].size == AGX_SIZE_16 && src.size == AGX_SIZE_32 &&
           !src.abs && !src.memory && agx_channels(src) == 1 &&
           (def->src[0].type == AGX_INDEX_NORMAL ||
@@ -1602,21 +1609,32 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
              other.type == AGX_INDEX_REGISTER) &&
             (other.size == AGX_SIZE_16 ||
              (other.size == AGX_SIZE_32 && !other.abs));
-         const bool other_imm =
-            other.type == AGX_INDEX_IMMEDIATE && other.value <= 0xff &&
-            !other.abs && !(other.neg && (s != 0 || src.neg));
-         agx3b_zext_iadd = !other.memory && agx_channels(other) == 1 &&
-                           !(src.neg && other.neg) && (other_reg || other_imm);
+         if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+             I->shift == 0) {
+            const bool other_imm =
+               other.type == AGX_INDEX_IMMEDIATE && other.value <= 0xff &&
+               !other.abs && !(other.neg && (s != 0 || src.neg));
+            agx3b_zext_iadd = !other.memory && agx_channels(other) == 1 &&
+                              !(src.neg && other.neg) &&
+                              (other_reg || other_imm);
+         } else if (agx_is_g18g(&ctx->key->dev) && I->shift <= 4 &&
+                    !I->src[0].neg && !I->src[1].neg &&
+                    other.type == AGX_INDEX_NORMAL) {
+            g18g_zext_iadd =
+               !other.memory && agx_channels(other) == 1 && other_reg;
+         }
       }
 
       /* Unshifted, non-saturating register+register iadd/isub with a normal
-       * partner also takes sign-extended (plain) halves on AGX3B, which
-       * agx_lower_agx3_widening_int() then leaves to agx3_iadd_encode(). */
+       * partner also takes sign-extended (plain) halves on AGX3B, and
+       * non-negated shift 0..4 register+register iadd takes them on G18G,
+       * which agx_lower_agx3_widening_int() then leaves to
+       * agx3_iadd_encode(). */
       if (ctx->key &&
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
            agx_is_g18g(&ctx->key->dev)) &&
           def->src[0].size == AGX_SIZE_16 && src.size == AGX_SIZE_32 &&
-          ((I->op == AGX_OPCODE_IADD && !agx3b_zext_iadd &&
+          ((I->op == AGX_OPCODE_IADD && !agx3b_zext_iadd && !g18g_zext_iadd &&
             (I->saturate || I->shift != 0 || agx_is_g18g(&ctx->key->dev) ||
              I->src[1 - s].type != AGX_INDEX_NORMAL ||
              (I->src[0].neg && I->src[1].neg))) ||

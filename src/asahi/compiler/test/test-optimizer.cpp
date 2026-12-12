@@ -2805,8 +2805,18 @@ TEST_F(Optimizer, Agx3bFoldsZeroExtendedHalfIntoIadd)
        true, 0, false, false},
       {"shifted_blocked", AGX_ISA_ENCODING_AGX3B, false, true, false, false,
        false, 2, false, false},
-      {"g18g_blocked", AGX_ISA_ENCODING_AGX3C, true, true, false, false,
+      {"g18g_u16_plus_u16", AGX_ISA_ENCODING_AGX3C, true, true, false, false,
+       false, 0, true, true},
+      {"g18g_u16_plus_u32_shl4", AGX_ISA_ENCODING_AGX3C, true, false, false,
+       false, false, 4, true, false},
+      {"g18g_u16_plus_u16_shl2", AGX_ISA_ENCODING_AGX3C, true, true, false,
+       false, false, 2, true, true},
+      {"g18g_neg_blocked", AGX_ISA_ENCODING_AGX3C, true, true, false, true,
        false, 0, false, false},
+      {"g18g_saturate_blocked", AGX_ISA_ENCODING_AGX3C, true, true, false,
+       false, true, 0, false, false},
+      {"g18g_shift5_blocked", AGX_ISA_ENCODING_AGX3C, true, true, false, false,
+       false, 5, false, false},
    };
 
    for (const Case &c : cases) {
@@ -2847,6 +2857,51 @@ TEST_F(Optimizer, Agx3bFoldsZeroExtendedHalfIntoIadd)
          << c.name;
       EXPECT_EQ(I->src[1].abs, c.expect_fold1) << c.name;
       EXPECT_EQ(I->src[1].neg, c.neg1) << c.name;
+   }
+}
+
+TEST_F(Optimizer, G18gWideningIntIaddPreservesAndLegalizes)
+{
+   struct Case {
+      const char *name;
+      bool unsigned_half;
+      bool neg_half;
+      bool imm_partner;
+      unsigned shift;
+      bool expect_widened;
+   };
+   const Case cases[] = {
+      {"u16_plus_u32_shl0", true, false, false, 0, false},
+      {"s16_plus_s32_shl0", false, false, false, 0, false},
+      {"u16_plus_u32_shl4", true, false, false, 4, false},
+      {"s16_plus_s32_shl3", false, false, false, 3, false},
+      {"s16_neg_widened", false, true, false, 0, true},
+      {"u16_shl5_widened", true, false, false, 5, true},
+      {"u16_imm_widened", true, false, true, 0, true},
+   };
+
+   for (const Case &c : cases) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.emit_agx3d = true;
+      b->shader->key = &key;
+
+      agx_index h = agx_preload(b, hx);
+      if (c.unsigned_half)
+         h = agx_abs(h);
+      if (c.neg_half)
+         h = agx_neg(h);
+
+      agx_index partner = c.imm_partner ? agx_immediate(7) : agx_preload(b, wy);
+      agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *I = agx_iadd_to(b, out, partner, h, c.shift);
+      agx_unit_test(b, out);
+
+      bool lowered = agx_lower_agx3_widening_int(b->shader);
+      EXPECT_EQ(lowered, c.expect_widened) << c.name;
+      EXPECT_EQ(I->src[1].size, c.expect_widened ? AGX_SIZE_32 : AGX_SIZE_16)
+         << c.name;
    }
 }
 
