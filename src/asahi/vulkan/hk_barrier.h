@@ -110,6 +110,8 @@ bool hk_dependency_is_pure_compute_ssbo(const VkDependencyInfo *dep);
  * rejecting broad SHADER_READ / SHADER_WRITE, uniform/sampled/transfer/indirect/
  * host accesses, non-NULL pNext, non-zero dependencyFlags, image barriers, and
  * queue-family ownership transfers. */
+bool hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
+                                             bool allow_noop_image_barriers);
 bool hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep);
 
 const char *hk_barrier_split_reason_name(enum hk_barrier_split_reason reason);

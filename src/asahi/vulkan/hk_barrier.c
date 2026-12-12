@@ -414,17 +414,22 @@ hk_dependency_is_pure_compute_ssbo(const VkDependencyInfo *dep)
 }
 
 bool
-hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep)
+hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
+                                        bool allow_noop_image_barriers)
 {
-   if (!dep || dep->pNext != NULL || dep->dependencyFlags != 0 ||
-       dep->imageMemoryBarrierCount != 0)
+   if (!dep || dep->pNext != NULL || dep->dependencyFlags != 0)
       return false;
 
-   if (dep->memoryBarrierCount == 0 && dep->bufferMemoryBarrierCount == 0)
+   if (!allow_noop_image_barriers && dep->imageMemoryBarrierCount != 0)
+      return false;
+
+   if (dep->memoryBarrierCount == 0 && dep->bufferMemoryBarrierCount == 0 &&
+       dep->imageMemoryBarrierCount == 0)
       return false;
 
    if ((dep->memoryBarrierCount && !dep->pMemoryBarriers) ||
-       (dep->bufferMemoryBarrierCount && !dep->pBufferMemoryBarriers))
+       (dep->bufferMemoryBarrierCount && !dep->pBufferMemoryBarriers) ||
+       (dep->imageMemoryBarrierCount && !dep->pImageMemoryBarriers))
       return false;
 
    const VkPipelineStageFlags2 compute_stage =
@@ -495,6 +500,9 @@ hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep)
       VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
       VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 
+   bool has_compute_src = false;
+   bool has_compute_dst = false;
+
    for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
       if (b->pNext != NULL ||
@@ -505,6 +513,8 @@ hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep)
           (b->srcAccessMask & ~allowed_access) != 0 ||
           (b->dstAccessMask & ~allowed_access) != 0)
          return false;
+      has_compute_src = true;
+      has_compute_dst = true;
    }
 
    for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
@@ -520,7 +530,53 @@ hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep)
           (b->srcAccessMask & ~allowed_access) != 0 ||
           (b->dstAccessMask & ~allowed_access) != 0)
          return false;
+      has_compute_src = true;
+      has_compute_dst = true;
    }
 
-   return true;
+   /* Same-layout image barriers (e.g. VK_IMAGE_LAYOUT_GENERAL -> GENERAL under
+    * VK_KHR_unified_image_layouts) batched with compute buffer barriers can
+    * stay deferred when no prior dispatch in the open compute stream wrote an
+    * image (!cdm_stream_has_images), no metadata-init or AX03 acquire runs, and
+    * no graphics/transfer image write is being made visible. */
+   const VkAccessFlags2 image_non_compute_write_access =
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   const VkAccessFlags2 image_write_access =
+      image_non_compute_write_access |
+      VK_ACCESS_2_SHADER_WRITE_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
+          b->oldLayout != b->newLayout ||
+          b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+          b->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
+          (b->srcStageMask & ~allowed_stages) != 0 ||
+          (b->dstStageMask & ~allowed_stages) != 0 ||
+          (b->srcAccessMask & ~allowed_access) != 0 ||
+          (b->dstAccessMask & ~allowed_access) != 0)
+         return false;
+      if (b->srcAccessMask & image_non_compute_write_access)
+         return false;
+      if ((b->srcAccessMask & image_write_access) &&
+          !(b->srcStageMask & compute_stage))
+         return false;
+      has_compute_src |= (b->srcStageMask & compute_stage) != 0;
+      has_compute_dst |= (b->dstStageMask & compute_stage) != 0;
+   }
+
+   return has_compute_src && has_compute_dst;
+}
+
+bool
+hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep)
+{
+   return hk_dependency_is_compute_stream_ssbo_ex(dep, false);
 }
