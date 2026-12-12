@@ -55,11 +55,15 @@
 #define AURORA_MAX_KICK_SYNCS 4096
 #define AURORA_MAX_SAMPLERS   0x10000u
 
+struct aurora_vm_range {
+   uint64_t kstart, kend;
+};
+
 struct aurora_shim_vm {
    bool used;
    struct shim_fd *owner;
    uint32_t id;
-   uint64_t kstart, kend;
+   struct aurora_vm_range range;
    struct shim_bo *status;
 };
 
@@ -144,6 +148,20 @@ aurora_find_vm(uint32_t id)
    return NULL;
 }
 
+/* A VM slot may be reused once the lock is released. Keep one snapshot
+ * for the entire bind operation, including all entries of a batch.
+ */
+static bool
+aurora_get_vm_range(uint32_t id, struct aurora_vm_range *range)
+{
+   simple_mtx_lock(&aurora.lock);
+   const struct aurora_shim_vm *vm = aurora_find_vm(id);
+   if (vm)
+      *range = vm->range;
+   simple_mtx_unlock(&aurora.lock);
+   return vm != NULL;
+}
+
 static struct aurora_shim_queue *
 aurora_find_queue(uint32_t id)
 {
@@ -210,7 +228,7 @@ aurora_fd_close(struct shim_fd *shim_fd)
 
 /* vm.rs va_overlaps_reserved for an M5 VM. */
 static const char *
-aurora_va_reserved(const struct aurora_shim_vm *vm, uint64_t va, uint64_t end)
+aurora_va_reserved(const struct aurora_vm_range *vm, uint64_t va, uint64_t end)
 {
    static const struct {
       uint64_t start, end;
@@ -231,7 +249,7 @@ aurora_va_reserved(const struct aurora_shim_vm *vm, uint64_t va, uint64_t end)
 }
 
 static int
-aurora_validate_va(const struct aurora_shim_vm *vm, uint64_t va, uint64_t size,
+aurora_validate_va(const struct aurora_vm_range *vm, uint64_t va, uint64_t size,
                    const char *what)
 {
    if (!size || (va & (AURORA_PAGE - 1)) || (size & (AURORA_PAGE - 1)))
@@ -361,8 +379,7 @@ aurora_ioctl_vm_create(int fd, unsigned long request, void *arg)
    vm->used = true;
    vm->owner = shim_fd;
    vm->id = aurora.next_vm++;
-   vm->kstart = ks;
-   vm->kend = ke;
+   vm->range = (struct aurora_vm_range){ks, ke};
    aurora_note_peak();
    c->vm_id = vm->id;
    c->kernel_start = ks;
@@ -403,10 +420,8 @@ aurora_ioctl_vm_bind(int fd, unsigned long request, void *arg)
    if (b->op_stride && b->op_stride != sizeof(struct drm_aurora_vm_bind_op))
       return aurora_refuse(EINVAL, "VM_BIND op_stride %u", b->op_stride);
 
-   simple_mtx_lock(&aurora.lock);
-   struct aurora_shim_vm *vm = aurora_find_vm(b->vm_id);
-   simple_mtx_unlock(&aurora.lock);
-   if (!vm)
+   struct aurora_vm_range range;
+   if (!aurora_get_vm_range(b->vm_id, &range))
       return aurora_refuse(ENOENT, "VM_BIND vm %u", b->vm_id);
 
    const struct drm_aurora_vm_bind_op *ops =
@@ -415,7 +430,7 @@ aurora_ioctl_vm_bind(int fd, unsigned long request, void *arg)
       const struct drm_aurora_vm_bind_op *op = &ops[i];
       if (op->pad)
          return aurora_refuse(EINVAL, "VM_BIND op %u pad", i);
-      if (aurora_validate_va(vm, op->va, op->size, "VM_BIND"))
+      if (aurora_validate_va(&range, op->va, op->size, "VM_BIND"))
          return -1;
       switch (op->op) {
       case DRM_AURORA_VM_BIND_OP_MAP:
@@ -483,14 +498,12 @@ aurora_ioctl_gem_create(int fd, unsigned long request, void *arg)
                            c->flags, c->size);
    bool bind = c->flags & DRM_AURORA_GEM_BIND_ON_CREATE;
    if (bind || (c->flags & DRM_AURORA_GEM_VM_PRIVATE)) {
-      simple_mtx_lock(&aurora.lock);
-      struct aurora_shim_vm *vm = c->vm_id ? aurora_find_vm(c->vm_id) : NULL;
-      simple_mtx_unlock(&aurora.lock);
-      if (!vm)
+      struct aurora_vm_range range;
+      if (!c->vm_id || !aurora_get_vm_range(c->vm_id, &range))
          return aurora_refuse(c->vm_id ? ENOENT : EINVAL,
                               "GEM_CREATE vm %u", c->vm_id);
       if (bind &&
-          (aurora_validate_va(vm, c->bind_va, align64(c->size, AURORA_PAGE),
+          (aurora_validate_va(&range, c->bind_va, align64(c->size, AURORA_PAGE),
                               "GEM_CREATE bind") ||
            aurora_validate_prot(c->bind_prot, true, "GEM_CREATE bind")))
          return -1;
@@ -571,12 +584,16 @@ aurora_ioctl_queue_create(int fd, unsigned long request, void *arg)
                            "queues, others %u", held, AURORA_MAX_QUEUES,
                            aurora.others[1]);
    }
-   q->ring = aurora_internal_bo(ring);
-   q->progress = aurora_internal_bo(AURORA_PAGE);
-   if (!q->ring || !q->progress) {
+   struct shim_bo *ring_bo = aurora_internal_bo(ring);
+   struct shim_bo *progress = ring_bo ? aurora_internal_bo(AURORA_PAGE) : NULL;
+   if (!progress) {
+      if (ring_bo)
+         drm_shim_bo_put(ring_bo);
       simple_mtx_unlock(&aurora.lock);
-      return aurora_refuse(ENOMEM, "QUEUE_CREATE ring");
+      return aurora_refuse(ENOMEM, "QUEUE_CREATE ring or progress page");
    }
+   q->ring = ring_bo;
+   q->progress = progress;
    q->used = true;
    q->owner = shim_fd;
    q->id = aurora.next_queue++;
