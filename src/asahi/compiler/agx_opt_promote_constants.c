@@ -685,6 +685,8 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                }
             }
             if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                !(ctx->key->dev.emit_agx3d &&
+                  ctx->stage == MESA_SHADER_COMPUTE) &&
                 !ctx->is_preamble &&
                 I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4 &&
                 probe_uniform < 512) {
@@ -1046,6 +1048,8 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
             }
          }
          if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+             !(ctx->key->dev.emit_agx3d &&
+               ctx->stage == MESA_SHADER_COMPUTE) &&
              !ctx->is_preamble &&
              I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4) {
             if (agx_fcmpsel_is_tied_minmax(I)) {

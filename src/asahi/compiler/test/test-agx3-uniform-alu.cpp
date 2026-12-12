@@ -2868,9 +2868,21 @@ TEST(AGX3UniformALU, M5PromotedSelectsKeepTheirMeaning)
       EXPECT_EQ(I->icond, c[1]);
    }
 
-   /* The comparand moves into the uniform file on both M5 and G18G. */
+   /* The comparand moves into the uniform file on M5 across stages and on G18G
+    * fragment shaders, while G18G compute avoids promoting FCMPSEL float
+    * constants (native uniform operands remain supported). */
    for (bool g18g : {false, true}) {
       env e(g18g, 16);
+      agx_instr *I = agx_fcmpsel_to(e.b, e.dst(),
+                                    agx_mov_imm(e.b, 32, fui(0.3f)), e.x,
+                                    agx_zero(), e.f, AGX_FCOND_GE);
+      agx_opt_promote_constants(e.b->shader);
+      EXPECT_EQ(I->src[0].type,
+                g18g ? AGX_INDEX_NORMAL : AGX_INDEX_UNIFORM);
+   }
+   {
+      env e(true, 16);
+      e.b->shader->stage = MESA_SHADER_FRAGMENT;
       agx_instr *I = agx_fcmpsel_to(e.b, e.dst(),
                                     agx_mov_imm(e.b, 32, fui(0.3f)), e.x,
                                     agx_zero(), e.f, AGX_FCOND_GE);
@@ -3498,6 +3510,28 @@ TEST(AGX3UniformALU, G18gSelectAndBranchUniformCopyElimination)
 
       EXPECT_EQ(brk_r_u->src[0].type, AGX_INDEX_NORMAL);
       EXPECT_EQ(brk_r_u->src[1].type, AGX_INDEX_UNIFORM);
+      ralloc_free(mem);
+   }
+
+   /* 3. G18G compute FCMPSEL keeps already-uniform operands in place even
+    *    though constant promotion skips compute FCMPSEL float immediates. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index r = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index u0 = agx_uniform(16, AGX_SIZE_32);
+      agx_instr *fmin_u = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                         r, u0, r, u0, AGX_FCOND_LTN);
+      agx_lower_uniform_sources(b->shader);
+      EXPECT_EQ(fmin_u->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(fmin_u->src[3].type, AGX_INDEX_UNIFORM);
       ralloc_free(mem);
    }
 }
