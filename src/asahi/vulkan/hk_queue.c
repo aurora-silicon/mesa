@@ -9171,13 +9171,13 @@ hk_queue_rpack_ensure_packets(struct hk_queue *queue, unsigned count)
 }
 
 /* The chips whose render pass continuation hk_m5_pass_merge_begin() takes,
- * HAL200 and HAL300 alike. ASAHI_MESA_DEBUG=nomerge turns it off with the
- * other stream merges. */
+ * HAL200 and HAL300 (M5 and G18G) alike. ASAHI_MESA_DEBUG=nomerge turns it
+ * off with the other stream merges. */
 static bool
 hk_render_pack_enabled(const struct hk_device *dev)
 {
    return !dev->dev.is_virtio && !(dev->dev.debug & AGX_DBG_NOMERGE) &&
-          agx_chip_native_or_m5(dev->dev.chip);
+          hk_pass_merge_supported(dev->dev.chip);
 }
 
 /* The target of a stream link to `cs`, as hk_cmd_buffer_emit_cs_jump()
