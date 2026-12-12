@@ -1747,3 +1747,73 @@ TEST(CheckedRecordAddress, PreserveSplitReadDisplacement)
    EXPECT_EQ(nir_src_as_uint(sel->src[2].src), 8u);
    ralloc_free(b.shader);
 }
+
+TEST(CheckedRecordAddress, G18GNoPreambleSharesFieldBounds)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "g18g record field bounds");
+   b.shader->info.internal = false;
+   b.shader->info.io_lowered = true;
+   b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *size = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *flag = nir_load_preamble(&b, 1, 32, .base = 6);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *px = nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0));
+   nir_def *off = nir_ishl_imm(&b, nir_iand_imm(&b, px, 2047), 7);
+
+   nir_def *rem0 = nir_usub_sat(&b, size, off);
+   nir_def *ld0 = nir_load_agx(&b, 1, 32, base, off,
+                               .access = (enum gl_access_qualifier)(
+                                  ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                               .base = AGX_NIR_MEMORY_INDEX_BYTES,
+                               .format = PIPE_FORMAT_R32_UINT);
+   nir_def *v0 = nir_bounds_agx(&b, ld0, nir_imm_int(&b, 4), rem0);
+
+   nir_def *v1 = NULL;
+   nir_if *nif = nir_push_if(&b, nir_ine_imm(&b, flag, 0));
+   {
+      nir_def *field = nir_iadd_imm(&b, off, 96);
+      nir_def *rem1 = nir_usub_sat(&b, size, field);
+      nir_def *ld1 =
+         nir_load_agx(&b, 1, 32, base, off,
+                      .access = (enum gl_access_qualifier)(
+                         ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                      .base = (96u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT) |
+                              AGX_NIR_MEMORY_INDEX_BYTES,
+                      .format = PIPE_FORMAT_R32_UINT);
+      v1 = nir_bounds_agx(&b, ld1, nir_imm_int(&b, 4), rem1);
+   }
+   nir_pop_if(&b, nif);
+
+   nir_def *sum = nir_iadd(&b, v0, nir_if_phi(&b, v1, zero));
+   nir_store_local_pixel_agx(&b, sum, nir_imm_intN_t(&b, 0xff, 16),
+                             nir_undef(&b, 2, 16), .base = 0, .write_mask = 1,
+                             .format = PIPE_FORMAT_R32_UINT);
+
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.emit_agx3d = true;
+   key.no_preamble = true;
+   key.checked_offsets = true;
+   key.reserved_preamble = 16;
+
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_GT(part.info.binary_size, 0u);
+
+   unsigned usubs = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_usub_sat)
+            ++usubs;
+      }
+   }
+   EXPECT_EQ(usubs, 1u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+}
