@@ -365,6 +365,12 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
    if (!buffer)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   const VkExternalMemoryBufferCreateInfo *external_info =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+   buffer->external_handle_types =
+      external_info ? external_info->handleTypes : 0;
+
    if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
       p_atomic_set(&dev->sparse_used, 1);
 
@@ -686,13 +692,28 @@ hk_GetDeviceBufferMemoryRequirements(
    if (usage2)
       usage = usage2->usage;
 
+   const VkExternalMemoryBufferCreateInfo *external_info =
+      vk_find_struct_const(pInfo->pCreateInfo->pNext,
+                           EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+   const VkExternalMemoryHandleTypeFlags external_handle_types =
+      external_info ? external_info->handleTypes : 0;
+
    const uint32_t alignment =
       hk_get_buffer_alignment(pdev, usage, pInfo->pCreateInfo->flags);
+
+   uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
+   /* An exportable buffer never takes the cached weights type:
+    * hk_AllocateMemory refuses external handles on it, so advertising it
+    * here would send device-local-first allocators into
+    * VK_ERROR_INVALID_EXTERNAL_HANDLE on a legal path. */
+   if (external_handle_types &&
+       pdev->cached_weights_type < pdev->mem_type_count)
+      memory_types &= ~(1u << pdev->cached_weights_type);
 
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
       .size = align64(pInfo->pCreateInfo->size, alignment),
       .alignment = alignment,
-      .memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count),
+      .memoryTypeBits = memory_types,
    };
 
    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
@@ -708,6 +729,45 @@ hk_GetDeviceBufferMemoryRequirements(
          break;
       }
    }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_GetBufferMemoryRequirements2(
+   VkDevice device, const VkBufferMemoryRequirementsInfo2 *pInfo,
+   VkMemoryRequirements2 *pMemoryRequirements)
+{
+   VK_FROM_HANDLE(hk_buffer, buffer, pInfo->buffer);
+
+   /* vk_common's version rebuilds the create-info chain with usage only,
+    * which would hide the export handle types the buffer was created
+    * with. The cached weights type refuses external handles at allocate
+    * time, so the buffer carries them and the chain here re-attaches
+    * them for hk_GetDeviceBufferMemoryRequirements. */
+   VkExternalMemoryBufferCreateInfo external_info = {
+      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+      .pNext = NULL,
+      .handleTypes = buffer->external_handle_types,
+   };
+   VkBufferUsageFlags2CreateInfoKHR usage2_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR,
+      .pNext = buffer->external_handle_types ? &external_info : NULL,
+      .usage = buffer->vk.usage,
+   };
+   VkBufferCreateInfo create_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .pNext = &usage2_info,
+      .usage = buffer->vk.usage,
+      .size = buffer->vk.size,
+      .flags = buffer->vk.create_flags,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+   VkDeviceBufferMemoryRequirements info = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS,
+      .pNext = NULL,
+      .pCreateInfo = &create_info,
+   };
+
+   hk_GetDeviceBufferMemoryRequirements(device, &info, pMemoryRequirements);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -786,10 +846,14 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
           * BDA buffer occupies the last suballocation (Firefox/Zink). */
          size_t size = align64(buffer->vk.size, 16384);
 
-         /* Lower mapping: read-write */
+         /* Lower mapping: read-write, plus the cached-leaf flag when the
+          * memory's BO carries it (the pure DEVICE_LOCAL weights type). */
          int ret = agx_bo_bind(&dev->dev, mem->bo, buffer->vk.device_address,
                                size, pBindInfos[i].memoryOffset,
-                               DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE);
+                               DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
+                                  ((mem->bo->flags & AGX_BO_CACHED)
+                                      ? DRM_ASAHI_BIND_CACHED
+                                      : 0));
          if (ret)
             return VK_ERROR_UNKNOWN;
 
@@ -797,7 +861,11 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          ret =
             agx_bo_bind(&dev->dev, mem->bo,
                         buffer->vk.device_address + dev->dev.sparse_ro_offset,
-                        size, pBindInfos[i].memoryOffset, DRM_ASAHI_BIND_READ);
+                        size, pBindInfos[i].memoryOffset,
+                        DRM_ASAHI_BIND_READ |
+                           ((mem->bo->flags & AGX_BO_CACHED)
+                               ? DRM_ASAHI_BIND_CACHED
+                               : 0));
          if (ret)
             return VK_ERROR_UNKNOWN;
       } else {

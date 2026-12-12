@@ -38,6 +38,11 @@ struct hk_buffer {
    uint32_t sparse_map_entries;
    /** Link in hk_device::sparse_buffers while sparse_map is set. */
    struct list_head sparse_link;
+
+   /** Handle types from VkExternalMemoryBufferCreateInfo at creation:
+    * a buffer whose memory can leave the process never takes the cached
+    * weights type, which hk_AllocateMemory refuses exportable handles on. */
+   VkExternalMemoryHandleTypeFlags external_handle_types;
 };
 
 static inline uint64_t
