@@ -2420,7 +2420,7 @@ TEST(AGX3VisionOpts, SharedIndexSortCompilesOnG18G)
          unsigned off = nir_src_as_uint(intr->src[0]);
          b.cursor = nir_before_instr(instr);
          nir_def *ld = nir_load_preamble(&b, intr->def.num_components,
-                                         intr->def.bit_size, .base = off / 2);
+                                         intr->def.bit_size, .base = (int)(off / 2));
          nir_def_rewrite_uses(&intr->def, ld);
          nir_instr_remove(instr);
       }
