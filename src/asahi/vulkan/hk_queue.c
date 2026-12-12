@@ -4116,27 +4116,27 @@ hk_pack_attachment_limit(const struct hk_device *dev)
 }
 
 /* Streams with global atomics are packed only where no other kernel queue
- * of the device can run beside the packet. On M4/M5 (G17P and M5), two kernel
- * queues running packed atomic chains on the same memory can lose updates, so
- * packed atomics are enabled by default (disable with HK_PACK_ATOMICS=0)
- * whenever the single-kernel-queue invariant holds: no sibling kernel queue
- * is in flight (hk_sibling_in_flight()), sibling routing stays off until any
- * packed atomic submission completes (packed_atomic_point), no other
- * non-emulated VkQueue or host-AS queue exists on the device, and no
- * compute-kick queue has been activated (while dormant, kick activation is
- * deferred by hk_compute_kick_pack_atomics_{begin,end}()). Because kernel
- * queues are admitted lazily on first submission, checking only whether
- * another Vulkan queue already has a kernel queue ID leaves a race where a
- * second queue admits and submits concurrently before an in-flight packed
- * atomic chain finishes (and waiting for packed_atomic_point at admission
- * would deadlock valid wait-before-signal timeline semaphore submits). The
- * G16 kernel puts every compute command of a VM on its one firmware compute
- * queue and never runs one beside another VM's: several commands of one VM
- * may be in flight there, but the firmware runs them one after another, never
- * beside a packet. G16G packs them unless HK_PACK_ATOMICS=0. That is a
- * property of the G16 kernel, the only one for G16G, which no uAPI feature
- * reports yet; the chip stands for it until one does
- * (hk_pack_atomics_choice()). */
+ * of the device can run beside the packet. On AGX3/HAL300 (G17P, M5, and
+ * G18G), two kernel queues running packed atomic chains on the same memory
+ * can lose updates, so packed atomics are enabled by default (disable with
+ * HK_PACK_ATOMICS=0) whenever the single-kernel-queue invariant holds: no
+ * sibling kernel queue is in flight (hk_sibling_in_flight()), sibling routing
+ * stays off until any packed atomic submission completes
+ * (packed_atomic_point), no other non-emulated VkQueue or host-AS queue exists
+ * on the device, and no compute-kick queue has been activated (while dormant,
+ * kick activation is deferred by hk_compute_kick_pack_atomics_{begin,end}()).
+ * Because kernel queues are admitted lazily on first submission, checking only
+ * whether another Vulkan queue already has a kernel queue ID leaves a race
+ * where a second queue admits and submits concurrently before an in-flight
+ * packed atomic chain finishes (and waiting for packed_atomic_point at
+ * admission would deadlock valid wait-before-signal timeline semaphore
+ * submits). The G16 kernel puts every compute command of a VM on its one
+ * firmware compute queue and never runs one beside another VM's: several
+ * commands of one VM may be in flight there, but the firmware runs them one
+ * after another, never beside a packet. G16G packs them unless
+ * HK_PACK_ATOMICS=0. That is a property of the G16 kernel, the only one for
+ * G16G, which no uAPI feature reports yet; the chip stands for it until one
+ * does (hk_pack_atomics_choice()). */
 DEBUG_GET_ONCE_OPTION(brl_pack_atomics_opt, "BRL_PACK_ATOMICS", NULL)
 /* LEGACY-ASAHI(2027-02-28): keep legacy env var fallbacks. */
 DEBUG_GET_ONCE_OPTION(hk_pack_atomics_opt, "HK_PACK_ATOMICS", NULL)
@@ -4164,7 +4164,7 @@ hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
 
    /* Check the chip default / option before querying the syncobj for
     * sibling activity so disabled callers never pay a drmSyncobjQuery ioctl. */
-   const bool default_on = agx_chip_native_or_m5(dev->dev.chip);
+   const bool default_on = agx_chip_agx3_path(dev->dev.chip);
    if (!hk_pack_atomics_choice(default_on, opt, 1))
       return false;
    if ((queue->kick.watched &&
