@@ -17659,7 +17659,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    /* Root must be uploaded after the above, which touch the root. */
-   if ((agx_chip_native_or_m5(dev->dev.chip) ||
+   if ((agx_chip_agx3_path(dev->dev.chip) ||
         agx_chip_command_stream_generation(dev->dev.chip) ==
            AGX_CS_GENERATION_AGX2) &&
        hk_root_upload_needs_growth(gfx->descriptors.uploaded_root_size,
@@ -18136,7 +18136,7 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_root_upload_needs_growth(desc->uploaded_root_size, gfx_root_size);
 
    if (!hk_root_dirty(desc) &&
-       agx_chip_native_or_m5(dev->dev.chip) &&
+       agx_chip_agx3_path(dev->dev.chip) &&
        root_needs_growth)
       return false;
 

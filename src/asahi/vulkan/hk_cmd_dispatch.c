@@ -4025,15 +4025,26 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                               VK_ERROR_FEATURE_NOT_PRESENT);
                   return;
                }
-               uint8_t patched[sizeof(ce->bytes)];
-               memcpy(patched, ce->bytes, ce->len);
-               for (unsigned r = 0; r < rc; ++r) {
-                  if (!ce->patch.has_lo[r])
-                     continue;
-                  const uint32_t lo = (uint32_t)fast_addrs[r];
-                  memcpy(patched + ce->patch.lo_off[r], &lo, sizeof(lo));
+               if (cmd->uploader.usc.cpu_cached) {
+                  uint8_t *dst = program_t.cpu;
+                  memcpy(dst, ce->bytes, ce->len);
+                  for (unsigned r = 0; r < rc; ++r) {
+                     if (!ce->patch.has_lo[r])
+                        continue;
+                     const uint32_t lo = (uint32_t)fast_addrs[r];
+                     memcpy(dst + ce->patch.lo_off[r], &lo, sizeof(lo));
+                  }
+               } else {
+                  uint8_t patched[sizeof(ce->bytes)];
+                  memcpy(patched, ce->bytes, ce->len);
+                  for (unsigned r = 0; r < rc; ++r) {
+                     if (!ce->patch.has_lo[r])
+                        continue;
+                     const uint32_t lo = (uint32_t)fast_addrs[r];
+                     memcpy(patched + ce->patch.lo_off[r], &lo, sizeof(lo));
+                  }
+                  memcpy(program_t.cpu, patched, ce->len);
                }
-               memcpy(program_t.cpu, patched, ce->len);
                launch_desc.program_va = program_t.gpu;
                if (!agx3_cdm_direct_template_sources_compute(
                       s->b.info.uses_resource_info_query, false, false,
@@ -4066,26 +4077,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
-      /* Pool the Ioto program: the command buffer's USC pool sub-allocates
-       * (bump pointer, no kernel ioctl) instead of creating a BO per dispatch.
-       * The per-dispatch agx_bo_create is the dominant per-op cost (~5ms of
-       * ~10ms per op in the 200-op chain); the pool makes it a pointer bump. */
-      program_t = hk_pool_usc_alloc(
-         cmd, AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE,
-         AGX_IOTO_PROGRAM_ALIGNMENT);
-      if (!program_t.cpu) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return;
-      }
-      if (!agx_va_in_usc_window(&dev->dev, program_t.gpu) ||
-          !agx_va_in_usc_window(&dev->dev, shader_va) ||
-          linked->b.size > AGX_USC_WINDOW_SIZE - (shader_va - dev->dev.shader_base)) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-         return;
-      }
-
       struct agx3_g17p_graphics_program_desc desc = {
-         .program_va = program_t.gpu, .shader_va = shader_va,
+         .shader_va = shader_va,
          .uniform_ranges = ranges, .uniform_range_count = range_count,
          .shader_binary_size = linked->b.size,
          .scratch_size = g18 ? scratch_bytes : 0,
@@ -4095,7 +4088,6 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .threadgroup_memory_size_B = threadgroup_bytes,
       };
       struct agx3_g17p_graphics_program program;
-      launch_desc.program_va = program_t.gpu;
       bool generated = false;
       bool g18_cached_hit = false;
       unsigned g18_cache_slot = 0;
@@ -4170,6 +4162,32 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                break;
             }
          }
+      }
+
+      /* Pool the Ioto program: the command buffer's USC pool sub-allocates
+       * (bump pointer, no kernel ioctl) instead of creating a BO per dispatch.
+       * Cached G18G hits know their exact byte length up front; misses reserve
+       * the worst-case bound and reclaim the unused tail after copying so
+       * CPU-cached USC publication does not clean kilobytes of untouched tail. */
+      const uint32_t alloc_size = g18_cached_hit
+         ? g18_cs_cache->entries[g18_cache_slot].len
+         : AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE;
+      program_t = hk_pool_usc_alloc(cmd, alloc_size,
+                                    AGX_IOTO_PROGRAM_ALIGNMENT);
+      if (!program_t.cpu) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+      if (!agx_va_in_usc_window(&dev->dev, program_t.gpu) ||
+          !agx_va_in_usc_window(&dev->dev, shader_va) ||
+          linked->b.size > AGX_USC_WINDOW_SIZE - (shader_va - dev->dev.shader_base)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      desc.program_va = program_t.gpu;
+      launch_desc.program_va = program_t.gpu;
+
+      if (g18) {
          if (!g18_cached_hit)
             generated = agx3_g18g_compute_program_generate(&desc, &program);
       } else {
@@ -4243,14 +4261,26 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          }
       }
       if (g18_cached_hit) {
-         uint8_t patched[sizeof(g18_cs_cache->entries[0].bytes)];
          const struct g18_cs_cache_entry *ce =
             &g18_cs_cache->entries[g18_cache_slot];
-         memcpy(patched, ce->bytes, ce->len);
-         agx3d_ioto_apply_range_patch(patched, &ce->patch, range_addrs);
-         memcpy(program_t.cpu, patched, ce->len);
+         if (cmd->uploader.usc.cpu_cached) {
+            memcpy(program_t.cpu, ce->bytes, ce->len);
+            agx3d_ioto_apply_range_patch(program_t.cpu, &ce->patch, range_addrs);
+         } else {
+            uint8_t patched[sizeof(g18_cs_cache->entries[0].bytes)];
+            memcpy(patched, ce->bytes, ce->len);
+            agx3d_ioto_apply_range_patch(patched, &ce->patch, range_addrs);
+            memcpy(program_t.cpu, patched, ce->len);
+         }
       } else {
          memcpy(program_t.cpu, program.bytes, program.length);
+         struct hk_uploader *usc_up = &cmd->uploader.usc;
+         if (usc_up->map && program.length < alloc_size &&
+             usc_up->offset >= alloc_size &&
+             (uint8_t *)program_t.cpu + alloc_size ==
+                usc_up->map + usc_up->offset) {
+            usc_up->offset -= (alloc_size - (uint32_t)program.length);
+         }
       }
       if (g18 && !internal && !texture_pointers && g18_cache_gen != 0 &&
           cmd->state.cs.descriptors.push_dirty == 0) {
@@ -7249,8 +7279,10 @@ hk_agx3_predict_compute_root_va(struct hk_cmd_buffer *cmd,
       return false;
 
    const struct hk_uploader *up =
-      agx_chip_is_agx3_single_die(dev->dev.chip) ? &cmd->uploader.root
-                                                 : &cmd->uploader.main;
+      (agx_chip_is_agx3_single_die(dev->dev.chip) ||
+       dev->dev.chip == AGX_CHIP_G18G)
+         ? &cmd->uploader.root
+         : &cmd->uploader.main;
    const uint32_t off = align(up->offset, 8u);
    if (up->map != NULL && off <= up->capacity &&
        root_size <= up->capacity - off) {
