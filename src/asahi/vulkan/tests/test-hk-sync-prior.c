@@ -4207,6 +4207,14 @@ test_m5_as_update_barrier(void)
 }
 
 
+static struct hk_cmd_buffer *
+color_att_cmd(void)
+{
+   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+   hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
+   return cmd;
+}
+
 static void
 test_color_att_only_barrier_narrowing(void)
 {
@@ -4232,8 +4240,7 @@ test_color_att_only_barrier_narrowing(void)
     * COLOR_ATT_OUT (blur-chain pattern): no vdm_barrier between mips. */
    {
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
-      hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
+      struct hk_cmd_buffer *cmd = color_att_cmd();
 
       hk_sync_begin_rendering(cmd, false);
       hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
@@ -4273,7 +4280,7 @@ test_color_att_only_barrier_narrowing(void)
    /* 2. Disjoint images with non-overlapping GPU VA ranges: no vdm_barrier. */
    {
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
 
       hk_sync_begin_rendering(cmd, false);
       hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
@@ -4300,7 +4307,7 @@ test_color_att_only_barrier_narrowing(void)
     * MUST keep vdm_barrier (covers WAW and shared compression metadata). */
    {
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
 
       hk_sync_begin_rendering(cmd, false);
       hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_left,
@@ -4327,7 +4334,7 @@ test_color_att_only_barrier_narrowing(void)
    /* 4. Different images with overlapping VA ranges (aliased memory): MUST wait. */
    {
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
 
       hk_sync_begin_rendering(cmd, false);
       hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
@@ -4355,7 +4362,7 @@ test_color_att_only_barrier_narrowing(void)
    /* 5. Inexact footprints (producer or consumer): MUST wait. */
    {
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
 
       hk_sync_begin_rendering(cmd, false);
       hk_sync_pass_footprint(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
@@ -4395,7 +4402,7 @@ test_color_att_only_barrier_narrowing(void)
    /* 6. HK_SYNC_GFX_MEM producer and retroactive consumer write: MUST wait. */
    {
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
 
       hk_sync_begin_rendering(cmd, false);
       hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
@@ -4437,7 +4444,7 @@ test_color_att_only_barrier_narrowing(void)
    /* 7. Execution dependency chain across deferred barrier + image barrier. */
    {
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
       struct hk_image other_img = {
          .vk = {
             .base = {.type = VK_OBJECT_TYPE_IMAGE},
@@ -4483,7 +4490,7 @@ test_color_att_only_barrier_narrowing(void)
     * poison vdm_bloom_ok for the image barrier in the same call. */
    {
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
       struct hk_image img_a = {
          .vk = {
             .base = {.type = VK_OBJECT_TYPE_IMAGE},
@@ -4543,7 +4550,7 @@ test_color_att_only_barrier_narrowing(void)
    /* 9. In-pass query fallback and cross-CB tail carry. */
    {
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cb1 = color_att_cmd();
 
       hk_sync_begin_rendering(cb1, false);
       hk_sync_pass_footprint_va(cb1, &img1_obj, 0, 0, 1, 256, 128, area_full,
@@ -4571,7 +4578,7 @@ test_color_att_only_barrier_narrowing(void)
         r1->sync.resolved.index == 1 &&
         r2->sync.resolved.barrier[HK_SYNC_VDM] == 1);
 
-      struct hk_cmd_buffer *cb2 = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cb2 = color_att_cmd();
       hk_sync_begin_rendering(cb2, false);
       hk_sync_pass_footprint_va(cb2, &img3_obj, 0, 0, 1, 256, 128, area_full,
                                 false, false, true, 0x300000, 0x380000);
@@ -4588,7 +4595,7 @@ test_color_att_only_barrier_narrowing(void)
     * is NOT deferred. */
    {
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
 
       hk_sync_begin_rendering(cmd, false);
       hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
@@ -4626,10 +4633,11 @@ test_color_att_only_barrier_narrowing(void)
 
    /* 11. Sampled-then-rendered WAR execution dependency: R1 renders X and
     * samples Y; color-att barrier; R2 renders Y -> R2 must wait on R1,
-    * while R3 rendering unrelated Z does not. */
-   {
+    * while R3 rendering unrelated Z does not. Repeat with a split after
+    * the sample so the last stream has no image reads of its own. */
+   for (unsigned split = 0; split < 2; ++split) {
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
 
       hk_sync_begin_rendering(cmd, false);
       hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
@@ -4638,6 +4646,11 @@ test_color_att_only_barrier_narrowing(void)
       struct hk_cs *r1 = add(cmd, false);
       /* R1's fragment shader samples img2 (VA 0x200000). */
       r1->sync.read_img_bloom |= hk_sync_image_bloom(0x200000);
+      if (split) {
+         r1 = add(cmd, false);
+         T("split render retains earlier sampled images",
+           r1->sync.read_img_bloom == hk_sync_image_bloom(0x200000));
+      }
       hk_sync_end_rendering(cmd, false);
 
       hk_sync_pipeline_barrier_info(cmd, &att_only_dep, true);
@@ -4669,7 +4682,7 @@ test_color_att_only_barrier_narrowing(void)
     * (m5_attachments_reach_memory) takes full att_barrier_vdm wait. */
    {
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
 
       hk_sync_begin_rendering(cmd, false);
       hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
@@ -4697,7 +4710,7 @@ test_color_att_only_barrier_narrowing(void)
    /* 13. Pre-graphics stream of a depth-only pass does not inherit
     * pass_att_wait (which belongs to HK_SYNC_GFX_FRAG). */
    {
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
 
       hk_sync_begin_rendering(cmd, false);
       hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
@@ -4735,7 +4748,7 @@ test_color_att_only_barrier_narrowing(void)
     * and one inexact attachment takes full att_barrier_vdm. */
    {
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
 
       hk_sync_begin_rendering(cmd, false);
       hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
@@ -4763,7 +4776,7 @@ test_color_att_only_barrier_narrowing(void)
 
    {
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
 
       hk_sync_begin_rendering(cmd, false);
       hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
@@ -4788,10 +4801,12 @@ test_color_att_only_barrier_narrowing(void)
         r2->sync.resolved.barrier[HK_SYNC_VDM] == r1->sync.resolved.index);
    }
 
-   /* 15. image_class == false never defers att_barrier_vdm. */
-   {
+   /* 15. Both image classification and ordered fragments are required. */
+   for (unsigned i = 0; i < 2; ++i) {
+      const bool image_class = i != 0;
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = !image_class;
 
       hk_sync_begin_rendering(cmd, false);
       hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
@@ -4800,8 +4815,8 @@ test_color_att_only_barrier_narrowing(void)
       struct hk_cs *r1 = add(cmd, false);
       hk_sync_end_rendering(cmd, false);
 
-      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, false);
-      T("image_class == false does not defer att_barrier_vdm",
+      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, image_class);
+      T("missing capability prevents deferring the attachment barrier",
         cmd->sync.att_barrier_vdm == NULL);
 
       hk_sync_begin_rendering(cmd, false);
@@ -4811,8 +4826,8 @@ test_color_att_only_barrier_narrowing(void)
       struct hk_cs *r2 = add(cmd, false);
       hk_sync_end_rendering(cmd, false);
 
-      T("non-image-class barrier resolves", submit(q, cmd));
-      T("non-image-class barrier keeps full VDM wait",
+      T("fallback attachment barrier resolves", submit(q, cmd));
+      T("fallback attachment barrier keeps full VDM wait",
         r2->sync.resolved.barrier[HK_SYNC_VDM] == r1->sync.resolved.index);
    }
 
@@ -4822,7 +4837,7 @@ test_color_att_only_barrier_narrowing(void)
     * (color_war_eligible=false) skips WAR. */
    {
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
 
       hk_sync_begin_rendering(cmd, false);
       hk_sync_pass_footprint_va_layout(cmd, &img1_obj, 0, 0, 1, 256, 128,
@@ -4875,7 +4890,7 @@ test_color_att_only_barrier_narrowing(void)
     * att_transition_bloom so COLOR_ATTACHMENT_OPTIMAL still waits on R1. */
    {
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
       struct hk_image img_b = {
          .vk = {
             .base = {.type = VK_OBJECT_TYPE_IMAGE},
@@ -4934,7 +4949,7 @@ test_color_att_only_barrier_narrowing(void)
     * subsequent full GFX -> GFX_FRAG barrier clears att_barrier_vdm. */
    {
       struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
       struct hk_image img_d = {
          .vk = {
             .base = {.type = VK_OBJECT_TYPE_IMAGE},

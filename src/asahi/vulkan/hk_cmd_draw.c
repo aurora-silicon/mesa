@@ -20316,7 +20316,8 @@ hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    /* Record the bloom of images read by any graphics stage of this render so
     * narrowed COLOR_ATTACHMENT_OUTPUT barriers preserve WAR execution order
     * when a later render writes one of those images as an attachment. */
-   if (cs->sync.read_img_bloom != UINT64_MAX &&
+   if (hk_cmd_buffer_device(cmd)->load_hazard_frag &&
+       cs->sync.read_img_bloom != UINT64_MAX &&
        (non_vs_pre_raster || hw_vs->info.reads_images ||
         (fs && fs->info.reads_images))) {
       if (non_vs_pre_raster || desc->buffer_active) {

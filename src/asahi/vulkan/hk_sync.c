@@ -1539,7 +1539,12 @@ hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
    uint64_t cdm_img_bloom = 0;
    uint64_t cdm_gfx_img_bloom = UINT64_MAX;
    const bool in_pass = cmd->sync.in_pass;
-   const bool narrow_att = !in_pass && image_class;
+   /* Image start addresses cannot rule out a read through an overlapping
+    * buffer or a shifted image binding. Keep the full wait unless the
+    * kernel already orders fragment work across renders.
+    */
+   const bool narrow_att =
+      !in_pass && image_class && hk_sync_load_hazard_frag(hk_cmd_buffer_device(cmd));
    bool color_att_only_mem = false;
    uint64_t att_transition_bloom = 0;
    sync_collect_dependency_barriers(info, image_class, src_for_dst,
@@ -2219,8 +2224,14 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
       if (st->in_pass && (st->pass_tile_last || st->resume_pending)) {
          struct hk_sync_dep cont[HK_SYNC_NUM_SQ] = {0};
-         if (st->pass_tile_last)
+         if (st->pass_tile_last) {
             cont[hk_sync_sq(st->pass_tile_last)].cut = st->pass_tile_last;
+            /* Pass records consult only the last stream for shader reads.
+             * Carry reads made before a split through each continuation.
+             */
+            if (st->pass_tile_last->type == HK_CS_VDM)
+               cs->sync.read_img_bloom |= st->pass_tile_last->sync.read_img_bloom;
+         }
          /* An empty suspended instance may have been replaced by compute
           * clears (hk_optimize_empty_vdm()), so graphics work on either
           * subqueue can be a producer of what this instance continues. */
