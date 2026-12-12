@@ -760,6 +760,20 @@ main(void)
    assert(hk_compute_alt_chip(AGX_CHIP_G18G));
    assert(!hk_compute_pair_fusion_chip(AGX_CHIP_G18G));
 
+   /* Graphics uniform DMA is enabled on every AGX3 path chip (native AGX3, M5,
+    * and G18G) and off on AGX2; graphics trimmed root uploads apply on both
+    * AGX2 and AGX3 path chips. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i) {
+      assert(hk_chip_gfx_uniform_dma(elide_chips[i]));
+      assert(hk_chip_gfx_trimmed_root(elide_chips[i]));
+   }
+   assert(hk_chip_gfx_uniform_dma(AGX_CHIP_G18G));
+   assert(hk_chip_gfx_trimmed_root(AGX_CHIP_G18G));
+   assert(!hk_chip_gfx_uniform_dma(AGX_CHIP_G13G));
+   assert(!hk_chip_gfx_uniform_dma(AGX_CHIP_G14X));
+   assert(hk_chip_gfx_trimmed_root(AGX_CHIP_G13G));
+   assert(hk_chip_gfx_trimmed_root(AGX_CHIP_G14X));
+
    puts("native feature defaults: ok");
    return 0;
 }
