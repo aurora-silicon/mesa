@@ -25119,7 +25119,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
        * no float-math-control bits (no NoContraction, no FPFastMathMode
        * lacking AllowReassoc/AllowContract, and no float-controls execution
        * mode) and lower them to AGX3 f32matmad8x8 matrix operations. */
-      if (agx3_native_compute) {
+      if (agx3_compute_opt) {
          struct agx_gemm_match gemm;
          if (agx_nir_match_gemm(nir, &gemm))
             NIR_PASS(_, nir, agx_nir_lower_gemm, &gemm);
