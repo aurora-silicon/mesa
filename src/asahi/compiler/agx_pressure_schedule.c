@@ -796,10 +796,59 @@ block_remat_excess(const agx_context *ctx, const agx_block *block,
    return excess;
 }
 
+/* The combined sampler LOD is materialized during instruction selection,
+ * after NIR LICM. When multiple samples reuse the same immutable uniform,
+ * pack it once on entry, before scheduling and liveness analysis.
+ */
+static void
+hoist_sample_lod(agx_block *header)
+{
+   if (!header->loop_header || !header->index)
+      return;
+
+   agx_block *pre = agx_prev_block(header);
+   if (pre->successors[0] != header || pre->successors[1])
+      return;
+
+   agx_foreach_predecessor(header, pred) {
+      if (*pred != pre && (*pred)->index < header->index)
+         return;
+   }
+
+   agx_instr *prev = NULL, *lod = NULL, *mov = NULL;
+   unsigned samples = 0;
+   agx_foreach_instr_in_block(header, I) {
+      if (I->op == AGX_OPCODE_PACK_SAMPLER_LOD_AGX3) {
+         if (lod || !prev || prev->op != AGX_OPCODE_MOV ||
+             prev->src[0].type != AGX_INDEX_UNIFORM ||
+             prev->dest[0].type != AGX_INDEX_NORMAL ||
+             I->dest[0].type != AGX_INDEX_NORMAL ||
+             !agx_is_equiv(I->src[0], prev->dest[0]))
+            return;
+
+         lod = I;
+         mov = prev;
+      }
+
+      if (lod && I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+          agx_is_equiv(I->src[1], lod->dest[0]))
+         samples++;
+
+      prev = I;
+   }
+
+   if (samples >= 4) {
+      agx_cursor pos = agx_after_block_logical(pre);
+      agx_remove_instruction(mov);
+      agx_remove_instruction(lod);
+      agx_builder_insert(&pos, mov);
+      agx_builder_insert(&pos, lod);
+   }
+}
+
 void
 agx_pressure_schedule(agx_context *ctx)
 {
-   agx_compute_liveness(ctx);
    void *memctx = ralloc_context(ctx);
    struct sched_dag_state dag_state = {0};
 
@@ -809,6 +858,15 @@ agx_pressure_schedule(agx_context *ctx)
                          I->op == AGX_OPCODE_UNIFORM_STORE;
    }
 
+   if (!native_uniforms && !ctx->is_preamble && ctx->loop_count &&
+       ctx->stage == MESA_SHADER_COMPUTE && ctx->key && !ctx->key->is_helper &&
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       !ctx->key->dev.emit_agx3d) {
+      agx_foreach_block(ctx, block)
+         hoist_sample_lod(block);
+   }
+
+   agx_compute_liveness(ctx);
    BITSET_DECLARE(stack_live, 4096);
    BITSET_WORD *live =
       ctx->alloc <= 4096 ? stack_live : BITSET_CALLOC(ctx->alloc);

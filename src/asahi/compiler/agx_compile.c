@@ -24979,6 +24979,10 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       }
       NIR_PASS(post_opt_progress, nir, agx_nir_opt_licm_for_encoding,
                key->dev.encoding, regs, cap_rt_compute);
+      if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+          nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
+          !key->is_helper)
+         NIR_PASS(post_opt_progress, nir, agx_nir_opt_sample_setup);
    } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
               nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
               !key->is_helper) {
