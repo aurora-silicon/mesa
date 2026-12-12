@@ -925,7 +925,10 @@ hk_flush_bind(struct hk_bind_builder *b)
    } else {
       op = (struct drm_asahi_gem_bind_op){
          .handle = b->mem->bo->uapi_handle,
-         .flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
+         .flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
+                  ((b->mem->bo->flags & AGX_BO_CACHED)
+                      ? DRM_ASAHI_BIND_CACHED
+                      : 0),
          .addr = va_addr,
          .offset = b->memoryOffset,
          .range = b->size,

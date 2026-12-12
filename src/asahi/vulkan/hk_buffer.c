@@ -861,7 +861,11 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          ret =
             agx_bo_bind(&dev->dev, mem->bo,
                         buffer->vk.device_address + dev->dev.sparse_ro_offset,
-                        size, pBindInfos[i].memoryOffset, DRM_ASAHI_BIND_READ);
+                        size, pBindInfos[i].memoryOffset,
+                        DRM_ASAHI_BIND_READ |
+                           ((mem->bo->flags & AGX_BO_CACHED)
+                               ? DRM_ASAHI_BIND_CACHED
+                               : 0));
          if (ret)
             return VK_ERROR_UNKNOWN;
       } else {
