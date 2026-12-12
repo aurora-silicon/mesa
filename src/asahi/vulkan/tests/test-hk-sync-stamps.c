@@ -648,9 +648,17 @@ test_native_carriers_keep_launch_unless_barrier_only(void)
             T("G17P: the carrier is the barrier alone",
               !k->stats.cmds && bytes == sizeof(barrier) &&
               starts_with_barrier);
+            T("G17P: a carrier with only the executable barrier is bare",
+              hk_cs_is_bare_cdm_stamp_carrier(k));
+            k->stats.flushes++;
+            T("G17P: a carrier with a recorded flush is not bare",
+              !hk_cs_is_bare_cdm_stamp_carrier(k));
+            k->stats.flushes--;
          } else {
             T("G15/G16G: the carrier keeps its launch",
               k->stats.cmds == 1 && !starts_with_barrier);
+            T("G15/G16G: a carrier with a scratch launch is not bare",
+              !hk_cs_is_bare_cdm_stamp_carrier(k));
          }
          T("native: recording resolves", submit(new_queue(exact), &cmd, 1));
       }

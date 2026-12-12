@@ -2701,11 +2701,12 @@ hk_cs_is_pure_query_reset(const struct hk_cs *cs)
 }
 
 /* Whether cs is a bare CDM timestamp carrier: a timestamp-only CDM command
- * with no dispatches, flushes, immediate writes, query accesses, start
- * timestamp, or VkEvent signal. On single-channel CDM queues with exact
- * priors, such a carrier can be absorbed onto the free end-timestamp slot of
- * the immediately preceding CDM command when that command already covers the
- * carrier's VDM dependency. */
+ * with no dispatches, recorded flushes, immediate writes, query accesses,
+ * start timestamp, or VkEvent signal. The barrier that stamp_carrier_launch_cs()
+ * emits solely to make an empty carrier executable is not a recorded flush.
+ * On single-channel CDM queues with exact priors, such a carrier can be
+ * absorbed onto the preceding CDM command if it has a free end-timestamp
+ * slot and already covers the carrier's VDM dependency. */
 static inline bool
 hk_cs_is_bare_cdm_stamp_carrier(const struct hk_cs *cs)
 {
