@@ -22317,7 +22317,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
                                 ? !m5_sample_variants
                                 : !agx_chip_native_or_g18g(dev->dev.chip)))) ||
        (has_mono && (stage != MESA_SHADER_FRAGMENT ||
-                     (!agx_chip_native_or_m5(dev->dev.chip) &&
+                     (!agx_chip_agx3_path(dev->dev.chip) &&
                       agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2))))
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
