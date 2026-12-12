@@ -733,11 +733,22 @@ asahi_append_fragment_attachments(struct hk_device *dev,
     * commands in the same submit, so an attachmentless render must clear the
     * set retained by the preceding render. */
    util_dynarray_append(payload, header);
-   if (count)
+   /* Aurora orders overlapping tile stores by these spans. Dropping the
+    * tail can lose a depth or stencil dependency on a preceding render.
+    */
+   const bool cover = unlikely(count < set->count) && count &&
+                      dev->dev.aurora_v2 &&
+                      (dev->dev.aurora_v2->info.feat_compat &
+                       DRM_AURORA_FEAT_RENDER_ATTACHMENTS);
+   if (cover) {
+      void *dst = util_dynarray_grow(payload, struct drm_asahi_attachment, count);
+      hk_drm_attachment_cover(set, count, dst);
+   } else if (count) {
       util_dynarray_append_array(payload, struct drm_asahi_attachment,
                                  set->list, count);
+   }
 
-   if (!set->complete || count != set->count) {
+   if (!set->complete || (count != set->count && !cover)) {
       perf_debug_dev(&dev->dev,
                      "Fragment attachment hint incomplete: retained %u, emitted %u (kernel limit %u)",
                      set->count, count, dev->dev.params.max_attachments);
