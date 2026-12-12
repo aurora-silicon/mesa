@@ -242,6 +242,10 @@ large_map_unmap_cycle(struct hk_device *dev)
    static const uint64_t sizes[] = { 1 * MIB, 16 * MIB, 256 * MIB,
                                      1 * GIB, 5 * GIB };
    for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
+      /* A whole mapping has to fit in the process address space. */
+      if (sizes[i] > SIZE_MAX)
+         continue;
+
       VkDeviceMemory m = alloc_mem(dev, sizes[i]);
       void *p;
       map_mem(dev, m, 0, VK_WHOLE_SIZE, &p);
