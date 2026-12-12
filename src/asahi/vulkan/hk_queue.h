@@ -138,13 +138,17 @@ struct hk_queue {
    unsigned cmd_stalled;
 
    /* In-flight asynchronous submissions (guarded by dev->async_fences.lock).
-    * Each accepted async ioctl appends syncobjs[tail & (RING - 1)] as a
-    * binary out_sync; hk_device_check_async_fences() inspects retired entries
-    * from head so late worker errors surface as VK_ERROR_DEVICE_LOST even
-    * when vm_status_mirror stays zero and no further submission follows. */
+    * Each async ioctl publishes syncobjs[tail & (RING - 1)] before issuing
+    * DRM_IOCTL_ASAHI_SUBMIT and appends it as a binary out_sync;
+    * hk_device_check_async_fences() inspects entries from head so late worker
+    * errors surface as VK_ERROR_DEVICE_LOST even when vm_status_mirror stays
+    * zero, no further submission follows, or a concurrent waiter observes the
+    * API signal before the submit ioctl returns. */
    struct {
       struct list_head link;
       uint32_t syncobjs[HK_ASYNC_FENCE_RING];
+      bool has_fence[HK_ASYNC_FENCE_RING];
+      bool submitting[HK_ASYNC_FENCE_RING];
       bool checked[HK_ASYNC_FENCE_RING];
       uint64_t head;
       uint64_t tail;

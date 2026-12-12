@@ -26,37 +26,98 @@ struct mock_syncobj {
    int fence_status;
 };
 
-static struct mock_syncobj mock_slots[16];
+static struct mock_syncobj mock_slots[128];
 static unsigned mock_count;
+static uint32_t mock_next_handle;
 static unsigned mock_export_calls;
+static unsigned mock_reset_calls;
 static int mock_fd_status[1024];
 
+int __wrap_drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle);
+int __wrap_drmSyncobjReset(int fd, const uint32_t *handles, uint32_t handle_count);
+int __wrap_drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
+                          int64_t timeout_nsec, unsigned flags,
+                          uint32_t *first_signaled);
 int __wrap_drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd);
 int __wrap_ioctl(int fd, unsigned long request, ...);
 int __real_ioctl(int fd, unsigned long request, ...);
+
+static struct mock_syncobj *
+find_mock_slot(uint32_t handle)
+{
+   for (unsigned i = 0; i < mock_count; ++i) {
+      if (mock_slots[i].handle == handle)
+         return &mock_slots[i];
+   }
+   return NULL;
+}
+
+int
+__wrap_drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
+{
+   (void)fd;
+   (void)flags;
+   CHECK(mock_count < ARRAY_SIZE(mock_slots));
+   uint32_t h = ++mock_next_handle;
+   mock_slots[mock_count++] = (struct mock_syncobj){
+      .handle = h,
+      .export_errno = EINVAL,
+      .fence_status = 0,
+   };
+   *handle = h;
+   return 0;
+}
+
+int
+__wrap_drmSyncobjReset(int fd, const uint32_t *handles, uint32_t handle_count)
+{
+   (void)fd;
+   mock_reset_calls++;
+   for (uint32_t i = 0; i < handle_count; ++i) {
+      struct mock_syncobj *s = find_mock_slot(handles[i]);
+      CHECK(s != NULL);
+      s->export_errno = EINVAL;
+      s->fence_status = 0;
+   }
+   return 0;
+}
+
+int
+__wrap_drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
+                      int64_t timeout_nsec, unsigned flags,
+                      uint32_t *first_signaled)
+{
+   (void)fd;
+   (void)handles;
+   (void)num_handles;
+   (void)timeout_nsec;
+   (void)flags;
+   if (first_signaled)
+      *first_signaled = 0;
+   return 0;
+}
 
 int
 __wrap_drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd)
 {
    (void)fd;
    mock_export_calls++;
-   for (unsigned i = 0; i < mock_count; ++i) {
-      if (mock_slots[i].handle != handle)
-         continue;
-      if (mock_slots[i].export_errno) {
-         errno = mock_slots[i].export_errno;
-         return -1;
-      }
-      int pfd[2];
-      CHECK(pipe(pfd) == 0);
-      close(pfd[1]);
-      CHECK(pfd[0] >= 0 && pfd[0] < (int)ARRAY_SIZE(mock_fd_status));
-      mock_fd_status[pfd[0]] = mock_slots[i].fence_status;
-      *sync_file_fd = pfd[0];
-      return 0;
+   struct mock_syncobj *s = find_mock_slot(handle);
+   if (!s) {
+      errno = EINVAL;
+      return -1;
    }
-   errno = EINVAL;
-   return -1;
+   if (s->export_errno) {
+      errno = s->export_errno;
+      return -1;
+   }
+   int pfd[2];
+   CHECK(pipe(pfd) == 0);
+   close(pfd[1]);
+   CHECK(pfd[0] >= 0 && pfd[0] < (int)ARRAY_SIZE(mock_fd_status));
+   mock_fd_status[pfd[0]] = s->fence_status;
+   *sync_file_fd = pfd[0];
+   return 0;
 }
 
 int
@@ -80,7 +141,7 @@ static struct hk_instance mock_instance;
 static struct hk_physical_device mock_pdev;
 
 static void
-init_dev_and_queue(struct hk_device *dev, struct hk_queue *q)
+init_dev_and_queue(struct hk_device *dev, struct hk_queue *q, bool prelink)
 {
    memset(&mock_instance, 0, sizeof(mock_instance));
    memset(&mock_pdev, 0, sizeof(mock_pdev));
@@ -101,10 +162,14 @@ init_dev_and_queue(struct hk_device *dev, struct hk_queue *q)
    dev->dev.fd = 42;
    simple_mtx_init(&dev->async_fences.lock, mtx_plain);
    list_inithead(&dev->async_fences.queues);
-   list_addtail(&q->async_fences.link, &dev->async_fences.queues);
-   q->async_fences.linked = true;
+   if (prelink) {
+      list_addtail(&q->async_fences.link, &dev->async_fences.queues);
+      q->async_fences.linked = true;
+   }
    mock_count = 0;
+   mock_next_handle = 200;
    mock_export_calls = 0;
+   mock_reset_calls = 0;
 }
 
 static void
@@ -119,6 +184,8 @@ push_mock_fence(struct hk_device *dev, struct hk_queue *q, uint32_t handle,
    };
    const uint64_t idx = q->async_fences.tail & (HK_ASYNC_FENCE_RING - 1u);
    q->async_fences.syncobjs[idx] = handle;
+   q->async_fences.has_fence[idx] = true;
+   q->async_fences.submitting[idx] = false;
    q->async_fences.checked[idx] = false;
    q->async_fences.tail++;
    p_atomic_inc(&dev->async_fences.pending_count);
@@ -132,7 +199,7 @@ main(void)
    {
       struct hk_device dev;
       struct hk_queue q;
-      init_dev_and_queue(&dev, &q);
+      init_dev_and_queue(&dev, &q, true);
       int32_t vm_clean = 0;
       dev.vm_status_mirror.word = &vm_clean;
       push_mock_fence(&dev, &q, 100u, -EIO, 0);
@@ -148,7 +215,7 @@ main(void)
    {
       struct hk_device dev;
       struct hk_queue q;
-      init_dev_and_queue(&dev, &q);
+      init_dev_and_queue(&dev, &q, true);
       push_mock_fence(&dev, &q, 101u, 1, 0);
 
       CHECK(hk_device_check_async_fences(&dev) == VK_SUCCESS);
@@ -168,7 +235,7 @@ main(void)
    {
       struct hk_device dev;
       struct hk_queue q;
-      init_dev_and_queue(&dev, &q);
+      init_dev_and_queue(&dev, &q, true);
       push_mock_fence(&dev, &q, 102u, -EIO, 0);
       push_mock_fence(&dev, &q, 103u, 0, 0);
 
@@ -182,7 +249,7 @@ main(void)
    {
       struct hk_device dev;
       struct hk_queue q;
-      init_dev_and_queue(&dev, &q);
+      init_dev_and_queue(&dev, &q, true);
       push_mock_fence(&dev, &q, 104u, 0, 0);
 
       CHECK(hk_device_check_async_fences(&dev) == VK_SUCCESS);
@@ -195,13 +262,12 @@ main(void)
       simple_mtx_destroy(&dev.async_fences.lock);
    }
 
-   /* Case 5: sibling queues may complete out of order; a failed newer entry
-    * behind a still-pending older entry must be detected. */
+   /* Case 5: a failed newer entry behind a still-pending older entry must be
+    * detected on both single and sibling queues. */
    {
       struct hk_device dev;
       struct hk_queue q;
-      init_dev_and_queue(&dev, &q);
-      q.sib.used = true;
+      init_dev_and_queue(&dev, &q, true);
       push_mock_fence(&dev, &q, 105u, 0, 0);
       push_mock_fence(&dev, &q, 106u, -EIO, 0);
 
@@ -210,15 +276,144 @@ main(void)
       simple_mtx_destroy(&dev.async_fences.lock);
    }
 
-   /* Case 6: ExportSyncFile failure fails closed with DEVICE_LOST. */
+   /* Case 6: ExportSyncFile EINVAL on a committed (non-submitting) entry fails
+    * closed with DEVICE_LOST. */
    {
       struct hk_device dev;
       struct hk_queue q;
-      init_dev_and_queue(&dev, &q);
+      init_dev_and_queue(&dev, &q, true);
       push_mock_fence(&dev, &q, 107u, 1, EINVAL);
 
       CHECK(hk_device_check_async_fences(&dev) == VK_ERROR_DEVICE_LOST);
       CHECK(vk_device_is_lost_no_report(&dev.vk));
+      simple_mtx_destroy(&dev.async_fences.lock);
+   }
+
+   /* Case 7: concurrent waiter race — submitter published the slot via
+    * hk_queue_async_fence_begin() on a clean queue (pending_count was 0), then
+    * paused before hk_queue_async_fence_end(). First, before kernel installs
+    * the fence, EINVAL is treated as in-flight (not an error); once the worker
+    * refuses the job (-EIO), a concurrent waiter's check immediately sees
+    * DEVICE_LOST even before hk_queue_async_fence_end() runs. */
+   {
+      struct hk_device dev;
+      struct hk_queue q;
+      init_dev_and_queue(&dev, &q, false);
+      int32_t vm_clean = 0;
+      dev.vm_status_mirror.word = &vm_clean;
+
+      uint32_t handle = 0;
+      uint64_t seq = 99;
+      CHECK(hk_queue_async_fence_begin(&dev, &q, &handle, &seq) == VK_SUCCESS);
+      CHECK(seq == 0 && q.async_fences.linked);
+      CHECK(p_atomic_read(&dev.async_fences.pending_count) == 1);
+      CHECK(q.async_fences.submitting[0]);
+
+      /* Before kernel fence installation, empty syncobj stays pending. */
+      CHECK(hk_device_check_async_fences(&dev) == VK_SUCCESS);
+      CHECK(!vk_device_is_lost_no_report(&dev.vk));
+      CHECK(q.async_fences.head == 0 && q.async_fences.tail == 1);
+
+      /* Kernel installs fence and async worker refuses with -EIO while the
+       * submitter is still paused before hk_queue_async_fence_end(). */
+      struct mock_syncobj *s = find_mock_slot(handle);
+      CHECK(s != NULL);
+      s->export_errno = 0;
+      s->fence_status = -EIO;
+
+      CHECK(hk_device_check_async_fences(&dev) == VK_ERROR_DEVICE_LOST);
+      CHECK(vk_device_is_lost_no_report(&dev.vk));
+
+      hk_queue_async_fence_end(&dev, &q, seq, true);
+      CHECK(!q.async_fences.submitting[0]);
+      simple_mtx_destroy(&dev.async_fences.lock);
+   }
+
+   /* Case 8: concurrent clean completion before hk_queue_async_fence_end()
+    * retires the entry safely and hk_queue_async_fence_end() leaves ring
+    * state consistent. */
+   {
+      struct hk_device dev;
+      struct hk_queue q;
+      init_dev_and_queue(&dev, &q, false);
+
+      uint32_t handle = 0;
+      uint64_t seq = 0;
+      CHECK(hk_queue_async_fence_begin(&dev, &q, &handle, &seq) == VK_SUCCESS);
+      struct mock_syncobj *s = find_mock_slot(handle);
+      s->export_errno = 0;
+      s->fence_status = 1;
+
+      CHECK(hk_device_check_async_fences(&dev) == VK_SUCCESS);
+      CHECK(q.async_fences.head == 1 && q.async_fences.tail == 1);
+      CHECK(p_atomic_read(&dev.async_fences.pending_count) == 0);
+
+      hk_queue_async_fence_end(&dev, &q, seq, true);
+      CHECK(!q.async_fences.submitting[0]);
+      CHECK(q.async_fences.head == 1 && q.async_fences.tail == 1);
+      CHECK(p_atomic_read(&dev.async_fences.pending_count) == 0);
+      simple_mtx_destroy(&dev.async_fences.lock);
+   }
+
+   /* Case 9: synchronous ioctl refusal rolls back the pre-published slot. */
+   {
+      struct hk_device dev;
+      struct hk_queue q;
+      init_dev_and_queue(&dev, &q, false);
+
+      uint32_t handle = 0;
+      uint64_t seq = 0;
+      CHECK(hk_queue_async_fence_begin(&dev, &q, &handle, &seq) == VK_SUCCESS);
+      CHECK(hk_device_check_async_fences(&dev) == VK_SUCCESS);
+      CHECK(p_atomic_read(&dev.async_fences.pending_count) == 1);
+
+      hk_queue_async_fence_end(&dev, &q, seq, false);
+      CHECK(!q.async_fences.submitting[0]);
+      CHECK(q.async_fences.head == 0 && q.async_fences.tail == 0);
+      CHECK(p_atomic_read(&dev.async_fences.pending_count) == 0);
+      simple_mtx_destroy(&dev.async_fences.lock);
+   }
+
+   /* Case 10: reusing a ring slot resets the old signaled fence before
+    * publishing so a concurrent checker cannot retire the new submission early
+    * from the stale fence. */
+   {
+      struct hk_device dev;
+      struct hk_queue q;
+      init_dev_and_queue(&dev, &q, false);
+
+      for (unsigned i = 0; i < HK_ASYNC_FENCE_RING; ++i) {
+         uint32_t h = 0;
+         uint64_t seq = 0;
+         CHECK(hk_queue_async_fence_begin(&dev, &q, &h, &seq) == VK_SUCCESS);
+         struct mock_syncobj *s = find_mock_slot(h);
+         s->export_errno = 0;
+         s->fence_status = 1;
+         hk_queue_async_fence_end(&dev, &q, seq, true);
+         CHECK(hk_device_check_async_fences(&dev) == VK_SUCCESS);
+      }
+      CHECK(mock_reset_calls == 0);
+      CHECK(q.async_fences.head == HK_ASYNC_FENCE_RING &&
+            q.async_fences.tail == HK_ASYNC_FENCE_RING);
+
+      uint32_t h64 = 0;
+      uint64_t seq64 = 0;
+      CHECK(hk_queue_async_fence_begin(&dev, &q, &h64, &seq64) == VK_SUCCESS);
+      CHECK(seq64 == HK_ASYNC_FENCE_RING);
+      CHECK(mock_reset_calls == 1);
+
+      /* Slot 0 was reset before publish, so a concurrent check leaves it
+       * pending instead of retiring it from the previous clean fence. */
+      CHECK(hk_device_check_async_fences(&dev) == VK_SUCCESS);
+      CHECK(q.async_fences.head == HK_ASYNC_FENCE_RING &&
+            q.async_fences.tail == HK_ASYNC_FENCE_RING + 1);
+      CHECK(p_atomic_read(&dev.async_fences.pending_count) == 1);
+
+      struct mock_syncobj *s64 = find_mock_slot(h64);
+      s64->export_errno = 0;
+      s64->fence_status = -EIO;
+      CHECK(hk_device_check_async_fences(&dev) == VK_ERROR_DEVICE_LOST);
+      hk_queue_async_fence_end(&dev, &q, seq64, true);
       simple_mtx_destroy(&dev.async_fences.lock);
    }
 

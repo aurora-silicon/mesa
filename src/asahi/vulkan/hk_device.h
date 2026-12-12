@@ -877,6 +877,11 @@ hk_device_lost_or_vm_error(struct hk_device *dev)
 }
 
 VkResult hk_device_check_async_fences(struct hk_device *dev);
+VkResult hk_queue_async_fence_begin(struct hk_device *dev,
+                                    struct hk_queue *queue,
+                                    uint32_t *handle_out, uint64_t *seq_out);
+void hk_queue_async_fence_end(struct hk_device *dev, struct hk_queue *queue,
+                              uint64_t seq, bool succeeded);
 
 /* Allocate size bytes of executable memory. Returns a reference to the chunk
  * BO holding it, with the allocation at *offset; release it with

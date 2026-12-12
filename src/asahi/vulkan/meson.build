@@ -1356,7 +1356,9 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
-      '-Wl,--wrap=drmSyncobjExportSyncFile', '-Wl,--wrap=ioctl']), suite : ['asahi'])
+      '-Wl,--wrap=drmSyncobjCreate', '-Wl,--wrap=drmSyncobjReset',
+      '-Wl,--wrap=drmSyncobjWait', '-Wl,--wrap=drmSyncobjExportSyncFile',
+      '-Wl,--wrap=ioctl']), suite : ['asahi'])
   test('hk_m5_lazy_sparse_bda', executable('hk_m5_lazy_sparse_bda_test',
     files('tests/test-hk-m5-lazy-sparse-bda.c'), hk_bvh_spv,
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

@@ -811,14 +811,17 @@ queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
 }
 
 /* Inspect a private binary syncobj's attached fence status without blocking:
- * returns > 0 if signalled cleanly, 0 if still pending, or a negative errno
+ * returns > 0 if signalled cleanly, 0 if still pending (or empty while the
+ * submit ioctl is in flight when allow_empty is set), or a negative errno
  * (< 0) if the fence signalled with an error or could not be inspected. */
 static int
-hk_syncobj_fence_status(int fd, uint32_t handle)
+hk_syncobj_fence_status(int fd, uint32_t handle, bool allow_empty)
 {
    int sync_fd = -1;
    if (drmSyncobjExportSyncFile(fd, handle, &sync_fd)) {
       const int err = errno;
+      if (allow_empty && err == EINVAL)
+         return 0;
       return err > 0 ? -err : -EIO;
    }
    struct sync_file_info info = {0};
@@ -830,9 +833,9 @@ hk_syncobj_fence_status(int fd, uint32_t handle)
    return info.status;
 }
 
-static VkResult
-hk_queue_async_fence_acquire(struct hk_device *dev, struct hk_queue *queue,
-                             uint32_t *handle_out)
+VkResult
+hk_queue_async_fence_begin(struct hk_device *dev, struct hk_queue *queue,
+                           uint32_t *handle_out, uint64_t *seq_out)
 {
    const uint64_t mask = HK_ASYNC_FENCE_RING - 1u;
 
@@ -849,12 +852,12 @@ hk_queue_async_fence_acquire(struct hk_device *dev, struct hk_queue *queue,
       uint32_t oldest = queue->async_fences.syncobjs[head & mask];
       simple_mtx_unlock(&dev->async_fences.lock);
 
-      int st = hk_syncobj_fence_status(dev->dev.fd, oldest);
+      int st = hk_syncobj_fence_status(dev->dev.fd, oldest, false);
       if (st == 0) {
          if (drmSyncobjWait(dev->dev.fd, &oldest, 1, INT64_MAX, 0, NULL))
             return vk_device_set_lost(
                &dev->vk, "Waiting for async submission fence failed: %m");
-         st = hk_syncobj_fence_status(dev->dev.fd, oldest);
+         st = hk_syncobj_fence_status(dev->dev.fd, oldest, false);
          if (st == 0)
             st = -EIO;
       }
@@ -873,43 +876,68 @@ hk_queue_async_fence_acquire(struct hk_device *dev, struct hk_queue *queue,
       }
    }
 
-   const unsigned idx = (unsigned)(queue->async_fences.tail & mask);
+   const uint64_t seq = queue->async_fences.tail;
+   const unsigned idx = (unsigned)(seq & mask);
    uint32_t handle = queue->async_fences.syncobjs[idx];
+   const bool needs_reset = queue->async_fences.has_fence[idx];
    simple_mtx_unlock(&dev->async_fences.lock);
 
    if (!handle) {
       if (drmSyncobjCreate(dev->dev.fd, 0, &handle))
          return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
                           "DRM_IOCTL_SYNCOBJ_CREATE failed: %m");
-      simple_mtx_lock(&dev->async_fences.lock);
-      queue->async_fences.syncobjs[idx] = handle;
-      simple_mtx_unlock(&dev->async_fences.lock);
+   } else if (needs_reset) {
+      if (drmSyncobjReset(dev->dev.fd, &handle, 1))
+         return vk_device_set_lost(&dev->vk,
+                                   "DRM_IOCTL_SYNCOBJ_RESET failed: %m");
    }
 
-   *handle_out = handle;
-   return VK_SUCCESS;
-}
-
-static void
-hk_queue_async_fence_commit(struct hk_device *dev, struct hk_queue *queue)
-{
-   const uint64_t mask = HK_ASYNC_FENCE_RING - 1u;
-
+   /* Publish the slot before calling DRM_IOCTL_ASAHI_SUBMIT so a concurrent
+    * waiter that observes the API signal before the ioctl returns still sees
+    * this entry in hk_device_check_async_fences(). The syncobj was reset above
+    * so a concurrent check before kernel fence installation sees EINVAL and
+    * leaves the submitting entry pending. */
    simple_mtx_lock(&dev->async_fences.lock);
+   queue->async_fences.syncobjs[idx] = handle;
+   queue->async_fences.has_fence[idx] = true;
+   queue->async_fences.checked[idx] = false;
+   queue->async_fences.submitting[idx] = true;
    if (!queue->async_fences.linked) {
       list_addtail(&queue->async_fences.link, &dev->async_fences.queues);
       queue->async_fences.linked = true;
    }
-   queue->async_fences.checked[queue->async_fences.tail & mask] = false;
-   queue->async_fences.tail++;
+   queue->async_fences.tail = seq + 1;
    p_atomic_inc(&dev->async_fences.pending_count);
+   simple_mtx_unlock(&dev->async_fences.lock);
+
+   *handle_out = handle;
+   *seq_out = seq;
+   return VK_SUCCESS;
+}
+
+void
+hk_queue_async_fence_end(struct hk_device *dev, struct hk_queue *queue,
+                         uint64_t seq, bool succeeded)
+{
+   const uint64_t mask = HK_ASYNC_FENCE_RING - 1u;
+   const unsigned idx = (unsigned)(seq & mask);
+
+   simple_mtx_lock(&dev->async_fences.lock);
+   queue->async_fences.submitting[idx] = false;
+   if (!succeeded && queue->async_fences.tail == seq + 1 &&
+       queue->async_fences.head <= seq) {
+      queue->async_fences.checked[idx] = false;
+      queue->async_fences.tail = seq;
+      p_atomic_dec(&dev->async_fences.pending_count);
+   }
    simple_mtx_unlock(&dev->async_fences.lock);
 }
 
 VkResult
 hk_device_check_async_fences(struct hk_device *dev)
 {
-   if (likely(!p_atomic_read(&dev->async_fences.pending_count)))
+   if (likely(!__atomic_load_n(&dev->async_fences.pending_count,
+                               __ATOMIC_ACQUIRE)))
       return VK_SUCCESS;
 
    const uint64_t mask = HK_ASYNC_FENCE_RING - 1u;
@@ -918,41 +946,25 @@ hk_device_check_async_fences(struct hk_device *dev)
    simple_mtx_lock(&dev->async_fences.lock);
    list_for_each_entry(struct hk_queue, q, &dev->async_fences.queues,
                        async_fences.link) {
-      if (!q->sib.used) {
-         while (q->async_fences.head != q->async_fences.tail) {
-            const uint64_t head = q->async_fences.head;
-            const int st = hk_syncobj_fence_status(
-               dev->dev.fd, q->async_fences.syncobjs[head & mask]);
-            if (st < 0) {
-               failed_err = st;
-               break;
-            }
-            if (st == 0)
-               break;
-            q->async_fences.checked[head & mask] = false;
-            q->async_fences.head++;
-            p_atomic_dec(&dev->async_fences.pending_count);
+      for (uint64_t i = q->async_fences.head; i != q->async_fences.tail; ++i) {
+         const unsigned idx = (unsigned)(i & mask);
+         if (q->async_fences.checked[idx])
+            continue;
+         const int st = hk_syncobj_fence_status(
+            dev->dev.fd, q->async_fences.syncobjs[idx],
+            q->async_fences.submitting[idx]);
+         if (st < 0) {
+            failed_err = st;
+            break;
          }
-      } else {
-         for (uint64_t i = q->async_fences.head; i != q->async_fences.tail;
-              ++i) {
-            if (q->async_fences.checked[i & mask])
-               continue;
-            const int st = hk_syncobj_fence_status(
-               dev->dev.fd, q->async_fences.syncobjs[i & mask]);
-            if (st < 0) {
-               failed_err = st;
-               break;
-            }
-            if (st > 0)
-               q->async_fences.checked[i & mask] = true;
-         }
-         while (q->async_fences.head != q->async_fences.tail &&
-                q->async_fences.checked[q->async_fences.head & mask]) {
-            q->async_fences.checked[q->async_fences.head & mask] = false;
-            q->async_fences.head++;
-            p_atomic_dec(&dev->async_fences.pending_count);
-         }
+         if (st > 0)
+            q->async_fences.checked[idx] = true;
+      }
+      while (q->async_fences.head != q->async_fences.tail &&
+             q->async_fences.checked[q->async_fences.head & mask]) {
+         q->async_fences.checked[q->async_fences.head & mask] = false;
+         q->async_fences.head++;
+         p_atomic_dec(&dev->async_fences.pending_count);
       }
       if (failed_err < 0)
          break;
@@ -1112,6 +1124,7 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
       struct drm_asahi_sync saved_async_sync;
       struct drm_asahi_sync *restore_async_slot = NULL;
       uint32_t async_syncobj = 0;
+      uint64_t async_seq = 0;
       if (pending) {
          const struct drm_asahi_sync pending_sync = {
             .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
@@ -1139,7 +1152,7 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
 
       if (async_submit && submit_ioctl.out_sync_count > 0) {
          VkResult acquire_res =
-            hk_queue_async_fence_acquire(dev, queue, &async_syncobj);
+            hk_queue_async_fence_begin(dev, queue, &async_syncobj, &async_seq);
          if (acquire_res != VK_SUCCESS) {
             if (restore_slot)
                *restore_slot = saved_sync;
@@ -1174,6 +1187,8 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
        * them, to show whether the kernel kept its promise. */
       VkResult result = queue_submit_single(
          dev, &submit_ioctl, ring_idx, first && has_out_syncs ? refused : NULL);
+      if (async_syncobj)
+         hk_queue_async_fence_end(dev, queue, async_seq, result == VK_SUCCESS);
       if (restore_async_slot)
          *restore_async_slot = saved_async_sync;
       if (restore_slot)
@@ -1183,8 +1198,6 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
             queue->drm.timeline_value = last_attempted_point;
          return result;
       }
-      if (async_syncobj)
-         hk_queue_async_fence_commit(dev, queue);
       chunk_index++;
 
       submitted_cdm += cdm_count;
@@ -3931,8 +3944,10 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          submit_ioctl.out_sync_count++;
       }
       uint32_t async_syncobj = 0;
+      uint64_t async_seq = 0;
       if (target_async && submit_ioctl.out_sync_count > 0) {
-         result = hk_queue_async_fence_acquire(dev, queue, &async_syncobj);
+         result = hk_queue_async_fence_begin(dev, queue, &async_syncobj,
+                                             &async_seq);
          if (result != VK_SUCCESS) {
             if (may_refuse && result == VK_ERROR_OUT_OF_HOST_MEMORY)
                refused = true;
@@ -3946,8 +3961,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             result = queue_submit_single(dev, &submit_ioctl,
                                          queue->drm.virt_ring_idx,
                                          may_refuse ? &refused : NULL);
-            if (result == VK_SUCCESS)
-               hk_queue_async_fence_commit(dev, queue);
+            hk_queue_async_fence_end(dev, queue, async_seq,
+                                     result == VK_SUCCESS);
          }
       } else {
          result = queue_submit_single(dev, &submit_ioctl,
