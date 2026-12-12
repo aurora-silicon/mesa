@@ -6497,22 +6497,50 @@ TEST_F(AGX3PackBinary, G17GFloatCompareToHalfBooleanUsesFseli16)
                      agx_immediate(0), AGX_FCOND_LT);
       agx_stop(b);
       std::vector<uint8_t> want;
-      ASSERT_TRUE(agx3_alu_fcmp_bool16_gpu1(
-         2, 2, AGX3_ALU_HINT_DISCARD, reg, reg ? 4 : agx_immediate_f(-1.0f).value,
-         reg, 1, 0, AGX_FCOND_LT, 0, bytes, &len));
+      struct agx3_fsel32_gpu1_desc d = {};
+      d.dest = 2;
+      d.cmp0 = 2;
+      d.cmp0_hint = AGX3_ALU_HINT_DISCARD;
+      d.cmp1 = reg ? 4 : agx_immediate_f(-1.0f).value;
+      d.cmp1_immediate = !reg;
+      d.cmp1_hint = reg ? AGX3_ALU_HINT_DISCARD : AGX3_ALU_HINT_NONE;
+      d.sel_immediate[0] = true;
+      d.sel_immediate[1] = true;
+      d.sel_integer = true;
+      d.sel[0] = 1;
+      d.sel[1] = 0;
+      d.condition = AGX_FCOND_LT;
+      ASSERT_TRUE(agx3_alu_fcmp_select16_gpu1(&d, bytes, &len));
       append(want, bytes, len);
       append(want, end.bytes, end.length);
       EXPECT_EQ(pack(b), want) << reg;
    }
 
-   /* The unordered conditions have no G17G witness for this form. */
-   agx_builder *b = builder(enc);
-   agx_index compare = agx_register(2, AGX_SIZE_32);
-   agx_fcmpsel_to(b, agx_register(2, AGX_SIZE_16), compare,
-                  agx_immediate_f(-1.0f), agx_immediate(1), agx_immediate(0),
-                  AGX_FCOND_LTN);
-   agx_stop(b);
-   pack(b, /*expect_ok=*/false);
+   /* Unordered LTN canonicalizes to GE with swapped select alternatives. */
+   {
+      agx_builder *b = builder(enc);
+      agx_index compare = agx_register(2, AGX_SIZE_32);
+      agx_fcmpsel_to(b, agx_register(2, AGX_SIZE_16), compare,
+                     agx_immediate_f(-1.0f), agx_immediate(1), agx_immediate(0),
+                     AGX_FCOND_LTN);
+      agx_stop(b);
+      std::vector<uint8_t> want;
+      struct agx3_fsel32_gpu1_desc d = {};
+      d.dest = 2;
+      d.cmp0 = 2;
+      d.cmp1 = agx_immediate_f(-1.0f).value;
+      d.cmp1_immediate = true;
+      d.sel_immediate[0] = true;
+      d.sel_immediate[1] = true;
+      d.sel_integer = true;
+      d.sel[0] = 0;
+      d.sel[1] = 1;
+      d.condition = AGX_FCOND_GE;
+      ASSERT_TRUE(agx3_alu_fcmp_select16_gpu1(&d, bytes, &len));
+      append(want, bytes, len);
+      append(want, end.bytes, end.length);
+      EXPECT_EQ(pack(b), want);
+   }
 }
 
 TEST_F(AGX3PackBinary, G17GUniformStoreUsesNativePreambleCopy)
@@ -23029,12 +23057,22 @@ TEST_F(AGX3PackBinary, OnlyUnconditionalFooterCanCarryPendingResultsPastBackedge
 
 TEST_F(AGX3PackBinary, NativeBf16NarrowAndFusedPackWithWaits)
 {
-   for (enum agx_isa_encoding enc :
-        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+   const struct {
+      enum agx_isa_encoding enc;
+      bool emit_agx3d;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_ISA_ENCODING_AGX3C, false},
+      {AGX_ISA_ENCODING_AGX3C, true},
+   };
+   for (const auto &t : targets) {
       for (enum agx_opcode op :
            {AGX_OPCODE_F2BF_AGX3, AGX_OPCODE_FADD_BF16_AGX3,
             AGX_OPCODE_FMUL_BF16_AGX3, AGX_OPCODE_FFMA_BF16_AGX3}) {
-         agx_builder *b = builder(enc);
+         agx_builder *b = builder(t.enc);
+         struct agx_shader_key key = *b->shader->key;
+         key.dev.emit_agx3d = t.emit_agx3d;
+         b->shader->key = &key;
          b->shader->stage = MESA_SHADER_COMPUTE;
          agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
                             agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
@@ -23060,9 +23098,10 @@ TEST_F(AGX3PackBinary, NativeBf16NarrowAndFusedPackWithWaits)
          agx3_native_stats = {};
          const auto code = pack(b);
          ASSERT_FALSE(code.empty())
-            << "enc=" << enc << " op=" << op << ": " << agx3_last_pack_refusal();
+            << "enc=" << t.enc << " agx3d=" << t.emit_agx3d
+            << " op=" << op << ": " << agx3_last_pack_refusal();
          EXPECT_EQ(agx3_native_stats.wait_carriers, 0u)
-            << "enc=" << enc << " op=" << op;
+            << "enc=" << t.enc << " agx3d=" << t.emit_agx3d << " op=" << op;
       }
    }
 }

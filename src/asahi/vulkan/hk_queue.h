@@ -29,6 +29,11 @@ struct hk_render_packet;
 /* Kernel queues one hk_queue may spread its independent work over. */
 #define HK_QUEUE_SIBLINGS_MAX 4
 
+/* Per-queue ring of private binary syncobjs tracking asynchronous submissions
+ * (DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT), sized above the kernel's per-queue
+ * depth (32). Must be a power of two. */
+#define HK_ASYNC_FENCE_RING 64u
+
 /* Render stages with ray-query scratch, in drm_asahi_queue_create
  * render_scs_layout order. */
 #define HK_RENDER_RQ_VERTEX   (1u << 0)
@@ -48,6 +53,10 @@ struct hk_queue {
        * GPU core count, and the kernel places every queue's free list as
        * one contiguous block in one bounded window. */
       uint8_t render_rq;
+
+      /* Whether the active kernel queue accepted
+       * DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT. */
+      bool async_submit;
 
       /* Timeline syncobj backing the queue */
       uint32_t syncobj;
@@ -127,6 +136,24 @@ struct hk_queue {
    struct list_head cmd_pending;
    struct list_head cmd_link;
    unsigned cmd_stalled;
+
+   /* In-flight asynchronous submissions (guarded by dev->async_fences.lock).
+    * Each async ioctl publishes syncobjs[tail & (RING - 1)] before issuing
+    * DRM_IOCTL_ASAHI_SUBMIT and appends it as a binary out_sync;
+    * hk_device_check_async_fences() inspects entries from head so late worker
+    * errors surface as VK_ERROR_DEVICE_LOST even when vm_status_mirror stays
+    * zero, no further submission follows, or a concurrent waiter observes the
+    * API signal before the submit ioctl returns. */
+   struct {
+      struct list_head link;
+      uint32_t syncobjs[HK_ASYNC_FENCE_RING];
+      bool has_fence[HK_ASYNC_FENCE_RING];
+      bool submitting[HK_ASYNC_FENCE_RING];
+      bool checked[HK_ASYNC_FENCE_RING];
+      uint64_t head;
+      uint64_t tail;
+      bool linked;
+   } async_fences;
 
    /* Device-lifetime command storage for the G17P SSTT maintenance encoder.
     * Sparse image remaps submit this record before their signal operations. */
@@ -236,6 +263,8 @@ struct hk_queue {
       uint32_t next;
       /* Sibling kernel queue IDs ([0] unused), UINT32_MAX until first use. */
       uint32_t id[HK_QUEUE_SIBLINGS_MAX];
+      /* Whether each sibling kernel queue accepted ASYNC_SUBMIT. */
+      bool async_submit[HK_QUEUE_SIBLINGS_MAX];
       /* Commands submitted to each kernel queue, per subqueue. */
       uint64_t submitted[HK_QUEUE_SIBLINGS_MAX][HK_SYNC_NUM_SQ];
       /* A sibling has run work since the primary kernel queue started, so

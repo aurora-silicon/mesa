@@ -430,6 +430,16 @@ struct hk_device {
    uint32_t cmd_syncobjs[HK_CMD_SYNCOBJ_POOL];
    unsigned cmd_syncobj_count;
 
+   /* Private binary completion fences for asynchronous submissions
+    * (DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT). A late post-publication refusal
+    * sets the fence error without necessarily poisoning vm_status_mirror, so
+    * hk_check_status() drains and inspects each queue's ring until retired. */
+   struct {
+      simple_mtx_t lock;
+      struct list_head queues;
+      int32_t pending_count;
+   } async_fences;
+
    /* In-flight kernel host writes to bound timestamp buffers (timestamp
     * queries and stamped occlusion availability slots), used to emit
     * DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS on compute commands whose query
@@ -865,6 +875,13 @@ hk_device_lost_or_vm_error(struct hk_device *dev)
                    __atomic_load_n(dev->vm_status_mirror.word,
                                    __ATOMIC_ACQUIRE) != 0);
 }
+
+VkResult hk_device_check_async_fences(struct hk_device *dev);
+VkResult hk_queue_async_fence_begin(struct hk_device *dev,
+                                    struct hk_queue *queue,
+                                    uint32_t *handle_out, uint64_t *seq_out);
+void hk_queue_async_fence_end(struct hk_device *dev, struct hk_queue *queue,
+                              uint64_t seq, bool succeeded);
 
 /* Allocate size bytes of executable memory. Returns a reference to the chunk
  * BO holding it, with the allocation at *offset; release it with

@@ -15408,17 +15408,25 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          nir, vertex_uniform_base + AGX_ABI_VUNI_BASE_INSTANCE(nr_vbos),
          vertex_uniform_base + AGX_ABI_VUNI_DRAW_ID(nr_vbos));
    }
+   /* Lower 64-bit shared atomics before root-use metadata and
+    * root_descriptor_size are measured so shaders on the 32 KiB overflow path
+    * record their root table read (agx3_uses_root, agx3_root_reads, and
+    * root_descriptor_size). */
+   NIR_PASS(_, nir, agx_nir_lower_shared_atomic64_ex,
+            hk_root_descriptor_offset(shared_atomic64_locks));
+
    /* Stage lowering can introduce driver sysvals (for example discard's
-    * no_epilog_discard mask). hk_lower_uvs_index turns those into root
-    * accesses, so gather the resource requirement after that pass and before
-    * lower_uniforms removes the load_root_agx markers.
+    * no_epilog_discard mask), and shared-atomic64 overflow lowering can add a
+    * load_root_agx for shared_atomic64_locks. hk_lower_uvs_index turns sysvals
+    * into root accesses, so gather the resource requirement after both passes
+    * and before lower_uniforms removes the load_root_agx markers.
     *
     * G18G publishes its graphics and compute uniforms through the same
     * range builders (hk_g17p_graphics_uniform_ranges(), which G18G's
     * hk_upload_usc_words_internal() calls), so it needs the flag too:
     * without it a shader that reads the root but binds no descriptor set --
-    * push constants -- got no root range and read its push constants from
-    * address 0 + offset, i.e. as zero. */
+    * push constants or overflow 64-bit shared-atomic locks -- got no root
+    * range and read the root from address 0 + offset. */
    bool wg_coalesce_cand = false;
    if (agx_chip_agx3_path(dev->dev.chip)) {
       bool cs_reads_group_count = true;
@@ -15449,11 +15457,6 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * every driver-synthesized root load while trimming unused push-constant,
     * dynamic-buffer and trailing tail bytes. Round up for native
     * uniform/global load granularity. Every other stage keeps the whole table. */
-   /* Lower 64-bit shared atomics before root_descriptor_size is measured so
-    * shaders on the 32 KiB overflow path record their root table read. */
-   NIR_PASS(_, nir, agx_nir_lower_shared_atomic64_ex,
-            hk_root_descriptor_offset(shared_atomic64_locks));
-
    const bool gfx_trimmed_root =
       agx_chip_native_or_m5(dev->dev.chip) ||
       agx_chip_command_stream_generation(dev->dev.chip) ==
@@ -15614,12 +15617,13 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                        nir->info.stage == MESA_SHADER_VERTEX;
    /* An ordinary compute pipeline forms no preamble, so without copies
     * every thread loads its push data, dispatch base and descriptors from
-    * memory, one dependent load after another. On native AGX3 its launch
-    * copies them like a graphics stage's (hk_g17p_compute_uniform_ranges()),
-    * including meta compute pipelines; on M5 one with a native constant
-    * program does (hk_m5_compute_uniform_dma_ranges()). Compute-stage
-    * programs of graphics keep their own launch ABI; precompiled library
-    * helpers do not use this shader path. */
+    * memory, one dependent load after another. On native AGX3 and G18G its
+    * launch copies them like a graphics stage's
+    * (hk_g17p_compute_uniform_ranges()), including meta compute pipelines; on
+    * M5 one with a native constant program does
+    * (hk_m5_compute_uniform_dma_ranges()). Compute-stage programs of graphics
+    * keep their own launch ABI; precompiled library helpers do not use this
+    * shader path. */
    const bool cs_dma = sw_stage == MESA_SHADER_COMPUTE &&
                        nir->info.stage == MESA_SHADER_COMPUTE;
    const bool fs_dma = backend_key.no_preamble &&
@@ -15628,10 +15632,10 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool ms_dma = backend_key.no_preamble &&
                        sw_stage == MESA_SHADER_MESH && hw &&
                        nir->info.stage == MESA_SHADER_MESH;
-   if ((agx_chip_native_agx3(dev->dev.chip) &&
-        (fs_dma || vs_dma || cs_dma || ms_dma)) ||
+   if ((agx_chip_native_agx3(dev->dev.chip) && (fs_dma || vs_dma || ms_dma)) ||
        (agx_chip_g17_m5(dev->dev.chip) &&
-        (fs_dma || vs_dma || ms_dma || (cs_dma && m5_compute_cprog)))) {
+        (fs_dma || vs_dma || ms_dma || (cs_dma && m5_compute_cprog))) ||
+       (agx_chip_direct_compute_uniform_dma(dev->dev.chip) && cs_dma)) {
       backend_key.g17p_uniform_dma = true;
       backend_key.g17p_dma_root = root;
       if (vs_dma)

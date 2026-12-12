@@ -4845,7 +4845,8 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
             const bool tcs_outputs =
                b->shader->nir->info.stage == MESA_SHADER_TESS_CTRL &&
                (modes & nir_var_shader_out);
-            if ((modes & (nir_var_mem_global | nir_var_image)) ||
+            if ((modes & (nir_var_mem_global | nir_var_mem_ssbo |
+                          nir_var_image)) ||
                 tcs_outputs) {
                agx_scoped_barrier_agx3(
                   b, nir_intrinsic_execution_scope(instr) < SCOPE_WORKGROUP
@@ -4931,7 +4932,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       if (nir_intrinsic_memory_scope(instr) != SCOPE_NONE) {
          nir_variable_mode modes = nir_intrinsic_memory_modes(instr);
 
-         if (modes & (nir_var_mem_global | nir_var_image)) {
+         if (modes & (nir_var_mem_global | nir_var_mem_ssbo | nir_var_image)) {
             agx_memory_barrier(b);
 
             /* Pull out all the big hammers to make cross-workgroup memory
@@ -6468,8 +6469,7 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
    const bool g18g = agx_is_g18g(&ctx->key->dev);
    const bool agx3_mixed_falu =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       !ctx->key->dev.emit_agx3d);
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
    if (!agx_isa_is_agx3(ctx->key->dev.encoding))
       return;
 
@@ -6606,7 +6606,7 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
          I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1;
       bool all_scalar_regs =
          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !g18g)) &&
+          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
          f32_scalar_dest;
       bool agx3b_uniform_half_gpr =
          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
@@ -7941,9 +7941,9 @@ agx_lower_agx3_half_iadd_constants(agx_context *ctx)
  * dynamically indexed uniform arrays produce -- that have no native
  * mixed-width AGX3 encoding (all IMADs, immediate/uniform or saturated
  * IADDs, double-negated IADDs, shifted IADDs outside AGX3C's shift 1..4
- * non-negated form, and all AGX3D forms). Extend each half register
- * explicitly: AGX IR plain half sources are signed and abs selects zero
- * extension; negation and the add's shift stay on the widened operation.
+ * non-negated form, and negated mixed-width IADDs on AGX3D). Extend each half
+ * register explicitly: AGX IR plain half sources are signed and abs selects
+ * zero extension; negation and the add's shift stay on the widened operation.
  *
  * On AGX3B, 32x32->64 IMAD (dest_64) also requires a 32-bit register in slot A
  * and either a 32-bit register or an 8-bit non-abs immediate in slot B (and
@@ -7956,13 +7956,14 @@ agx_lower_agx3_widening_int(agx_context *ctx)
       return false;
 
    const bool agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+   const bool g18g = agx_is_g18g(&ctx->key->dev);
    bool progress = false;
    agx_foreach_instr_global_safe(ctx, I) {
-      const bool agx3b_wide_imad =
-         agx3b && I->op == AGX_OPCODE_IMAD && I->nr_srcs == 3 &&
+      const bool wide_imad =
+         (agx3b || g18g) && I->op == AGX_OPCODE_IMAD && I->nr_srcs == 3 &&
          I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_64 &&
          agx_channels(I->dest[0]) == 1;
-      if (!agx3b_wide_imad &&
+      if (!wide_imad &&
           (!((I->op == AGX_OPCODE_IMAD && I->nr_srcs == 3) ||
              (I->op == AGX_OPCODE_IADD && I->nr_srcs == 2 && !I->saturate)) ||
            I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_32 ||
@@ -7971,16 +7972,20 @@ agx_lower_agx3_widening_int(agx_context *ctx)
 
       /* AGX3B/AGX3C natively encode unshifted 32-bit register+register IADD
        * with 16-bit source width (plain=sext, abs=zext) in agx3_iadd_encode().
-       * AGX3C additionally encodes shifted (1..4) non-negated mixed-width
-       * register+register IADD in the same form. Keep explicit widening for
-       * unsupported shifts, uniforms/immediates, or G18G. */
-      const bool agx3c_shifted =
+       * AGX3C (including G18G) additionally encodes non-negated shift 0..4
+       * mixed-width register+register IADD in the same form. Keep explicit
+       * widening for unsupported shifts, uniforms/immediates, or negated
+       * mixed-width IADD on G18G. */
+      const bool agx3c_nonneg =
          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-         I->shift <= 4 && !I->src[0].neg && !I->src[1].neg;
-      if (I->op == AGX_OPCODE_IADD && !ctx->key->dev.emit_agx3d &&
-          (I->shift == 0 || agx3c_shifted) &&
-          I->src[0].type == AGX_INDEX_NORMAL && I->src[1].type == AGX_INDEX_NORMAL &&
-          !(I->src[0].neg && I->src[1].neg))
+         I->shift <= 4 && !I->src[0].neg && !I->src[1].neg &&
+         (I->src[0].size == AGX_SIZE_16 || !I->src[0].abs) &&
+         (I->src[1].size == AGX_SIZE_16 || !I->src[1].abs);
+      if (I->op == AGX_OPCODE_IADD &&
+          ((!ctx->key->dev.emit_agx3d && I->shift == 0 &&
+            !(I->src[0].neg && I->src[1].neg)) ||
+           agx3c_nonneg) &&
+          I->src[0].type == AGX_INDEX_NORMAL && I->src[1].type == AGX_INDEX_NORMAL)
          continue;
 
       agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
@@ -7998,13 +8003,13 @@ agx_lower_agx3_widening_int(agx_context *ctx)
             agx_mov_to(&b, wide, src);
          else
             agx_signext_to(&b, wide, src);
-         if (agx3b_wide_imad && is_unsigned)
+         if (wide_imad && is_unsigned)
             wide.abs = true;
          I->src[s] = negate ? agx_neg(wide) : wide;
          progress = true;
       }
 
-      if (agx3b_wide_imad) {
+      if (wide_imad) {
          /* Commute a lone immediate in slot A into slot B so the packer sees
           * the register in slot A and can use the 8-bit immediate multiplier
           * form when it fits. */
@@ -8026,11 +8031,34 @@ agx_lower_agx3_widening_int(agx_context *ctx)
             progress = true;
          }
 
-         /* Slot B accepts only an 8-bit unsigned immediate (without .abs/.neg).
-          * Clear .abs on an 8-bit immediate (hardware always zero-extends it)
-          * and materialize wider or negated immediates into a 32-bit register. */
+         /* On AGX3B, slot B accepts an 8-bit unsigned immediate (without
+          * .abs/.neg). On G18G, imadd64 requires a register multiplier (keep
+          * x * 0 + 0 intact for the packer's clr fold) and matching sign
+          * extension on both 32-bit multiplicands. */
          if (I->src[1].type == AGX_INDEX_IMMEDIATE) {
-            if (I->src[1].value <= 0xff && !I->src[1].neg) {
+            if (g18g) {
+               const bool zero_fold =
+                  I->src[1].value == 0 && !I->src[1].neg &&
+                  I->src[2].type == AGX_INDEX_IMMEDIATE &&
+                  I->src[2].value == 0 && !I->src[2].neg;
+               if (zero_fold) {
+                  if (I->src[1].abs) {
+                     I->src[1].abs = false;
+                     progress = true;
+                  }
+                  if (I->src[2].abs) {
+                     I->src[2].abs = false;
+                     progress = true;
+                  }
+               } else {
+                  uint32_t imm =
+                     I->src[1].neg ? -(uint32_t)I->src[1].value : I->src[1].value;
+                  agx_index wide = agx_mov_imm(&b, 32, imm);
+                  wide.abs = I->src[0].abs;
+                  I->src[1] = wide;
+                  progress = true;
+               }
+            } else if (I->src[1].value <= 0xff && !I->src[1].neg) {
                if (I->src[1].abs) {
                   I->src[1].abs = false;
                   progress = true;
@@ -8050,6 +8078,16 @@ agx_lower_agx3_widening_int(agx_context *ctx)
              (I->src[2].value > 0xff || I->src[2].abs)) {
             if (I->src[2].value <= 0xff && !I->src[2].neg) {
                I->src[2].abs = false;
+            } else if (g18g) {
+               int64_t val =
+                  I->src[2].neg ? -(int64_t)(uint32_t)I->src[2].value
+                                : (int64_t)(uint32_t)I->src[2].value;
+               agx_index lo = agx_mov_imm(&b, 32, (uint32_t)val);
+               agx_index hi = agx_mov_imm(&b, 32, (uint32_t)((uint64_t)val >> 32));
+               agx_index wide = agx_temp(ctx, AGX_SIZE_64);
+               agx_index pair[2] = {lo, hi};
+               agx_emit_collect_to(&b, wide, 2, pair);
+               I->src[2] = wide;
             } else {
                uint32_t imm =
                   I->src[2].neg ? -(uint32_t)I->src[2].value : I->src[2].value;
@@ -8240,7 +8278,7 @@ static bool
 agx3c_fsel16_imm_encodable(const agx_context *ctx, const agx_instr *I)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->key->dev.emit_agx3d || I->op != AGX_OPCODE_FCMPSEL ||
+       I->op != AGX_OPCODE_FCMPSEL ||
        I->nr_dests != 1 || I->nr_srcs != 4 || I->saturate ||
        I->fcmpsel_minifloat_select ||
        (I->dest[0].type != AGX_INDEX_NORMAL &&
@@ -8939,12 +8977,14 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
             }
             I->fcmpsel_minifloat_select = false;
          }
-         /* G18G's half FSEL is grounded only with all four sources in half
-          * registers (agx3_alu_fcmp_select_half_gpu1). Compare slots hold
-          * minifloats, so materialize their half value; select slots are
-          * bit patterns. M6 only. */
+         /* Materialize immediates on any remaining G18G half FSEL that
+          * agx3c_fsel16_imm_encodable() did not accept (all-register fallback
+          * via agx3_alu_fcmp_select_half_gpu1). Compare slots hold minifloats,
+          * so materialize their half/float value; select slots are bit
+          * patterns. M6 only. */
          if (agx_is_g18g(&ctx->key->dev) &&
-             I->op == AGX_OPCODE_FCMPSEL && I->dest[0].size == AGX_SIZE_16) {
+             I->op == AGX_OPCODE_FCMPSEL && I->dest[0].size == AGX_SIZE_16 &&
+             !agx3c_fsel16_imm_encodable(ctx, I)) {
             for (unsigned s = 0; s < 4; ++s) {
                agx_index v = I->src[s];
                if (v.type != AGX_INDEX_IMMEDIATE)
@@ -9272,15 +9312,15 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
       }
 
       /* Plain mixed-width F32 FADD (f32 GPR + f16 GPR) has a native grounded
-       * encoder (agx3_alu_fadd_mixed_half) on AGX3B (verified bit-exact across
-       * subnormal, NaN-payload, signed-zero, and ep1/ep2 multi-slot wait cases
-       * on G17P hardware). Keep explicit widening on AGX3C/G18G or when either
-       * operand is not a plain scalar GPR (e.g. a uniform). */
+       * encoder (agx3_alu_fadd_mixed_half / agx3_falu_add_mod_runtime) on
+       * AGX3B and G18G (AGX3D). Keep explicit widening on non-G18G AGX3C or
+       * when either operand is not a plain scalar GPR (e.g. a uniform). */
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_FADD && I->nr_srcs == 2 && !I->saturate &&
           I->dest[0].size == AGX_SIZE_32) {
          const bool native_mixed_fadd =
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+            (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+             agx_is_g18g(&ctx->key->dev)) &&
             I->nr_dests == 1 && !I->dest[0].memory &&
             agx_channels(I->dest[0]) == 1;
          for (unsigned s = 0; s < 2; ++s) {
@@ -9953,13 +9993,12 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
           * a700540203002200f0106100: f30=8 f57=6). agx3_alu_bfeil() already
           * encodes that immediate form; only this materialization of the
           * offset into a register (an extra LDIMM) stood in the way. */
-         /* M5 has the same form (agx3_alu_bfeil_m5): its SRL takes the
-          * offset as an immediate with or without a width. G18G keeps the
-          * register offset. */
+         /* M5 and G18G have the same form (agx3_alu_bfeil_m5): its SRL takes
+          * the offset as an immediate with or without a width, and AGX3D
+          * transcodes the same srl field vector directly. */
          const bool immediate_extract =
             (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-             (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-              !ctx->key->dev.emit_agx3d)) &&
+             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
             I->op == AGX_OPCODE_BFEIL && I->bfi_mask >= 1 &&
             I->bfi_mask <= 31 && I->src[0].type == AGX_INDEX_IMMEDIATE &&
             I->src[0].value == 0 && I->src[1].size == AGX_SIZE_32 &&
@@ -13375,11 +13414,6 @@ agx_g18_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
    const bool ftz32 = data && *(const bool *)data;
 
    switch (intr->intrinsic) {
-   case nir_intrinsic_quad_broadcast:
-   case nir_intrinsic_quad_swap_horizontal:
-   case nir_intrinsic_quad_swap_vertical:
-   case nir_intrinsic_quad_swap_diagonal:
-      return true;
    case nir_intrinsic_reduce: {
       unsigned cluster = nir_intrinsic_cluster_size(intr);
       if (cluster > 0 && cluster < 32)
@@ -13460,7 +13494,6 @@ agx_nir_lower_g18_subgroups(nir_shader *nir)
       .filter = agx_g18_subgroup_filter,
       .filter_data = &ftz32,
       .lower_reduce = true,
-      .lower_quad = true,
       .lower_to_scalar = true,
       .ballot_bit_size = 32,
       /* Keep NIR's canonical ballot shape until the normal AGX pass. */
@@ -15387,8 +15420,17 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                   (loop_nir_opts ? nir_reassociate_loop_invariant : 0)))
       pre_fuse_dirty = false;
 
-   if (has_loops)
+   if (has_loops) {
       agx_factor_loop_mac(nir);
+
+      bool merged = false;
+      NIR_PASS(merged, nir, agx_nir_opt_loop_accumulators);
+      if (merged) {
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         pre_fuse_dirty = true;
+      }
+   }
 
    /* Lower fmin/fmax before optimizing preambles so we can see across uniform
     * expressions. Do it after nir_opt_reassociate because nir_opt_reassociate
@@ -23730,10 +23772,8 @@ agx_assert_preoptimized_epilog_invariants(const nir_shader *nir)
 static bool
 agx3_native_f2bf(const nir_shader *nir, const struct agx_shader_key *key)
 {
-   if (key->dev.emit_agx3d)
-      return false;
-   /* Verified on AGX3C (M5) silicon; keep AGX3B (M4) on software RTNE until
-    * verified on M4 hardware. */
+   /* Verified on AGX3C (M5) and AGX3D (G18G) silicon; keep AGX3B (M4) on
+    * software RTNE until verified on M4 hardware. */
    if (key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
       return false;
    /* Hardware f32 -> bf16 flushes FP32 subnormal inputs to signed zero; keep
@@ -23894,7 +23934,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    const bool m5_vertex =
       agx3b_main && nir->info.stage == MESA_SHADER_VERTEX;
    const bool m5_hoist =
-      (m5_main || agx3b_main) &&
+      (m5_main || g18g_main || agx3b_main) &&
       (nir->info.stage == MESA_SHADER_VERTEX ||
        nir->info.stage == MESA_SHADER_FRAGMENT ||
        nir->info.stage == MESA_SHADER_COMPUTE) &&
@@ -23938,7 +23978,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    const unsigned m5_fs_hoist_min_threads =
       agx_occupancy_for_register_count(128).max_threads;
    const bool check_compute_hoist =
-      did_hoist_loads && can_retry && (m5_main || agx3b_main) &&
+      did_hoist_loads && can_retry && (m5_main || g18g_main || agx3b_main) &&
       nir->info.stage == MESA_SHADER_COMPUTE &&
       (agx_occupancy_for_register_count(out->nr_gprs).max_threads <
           max_threads_hoist ||
@@ -23950,7 +23990,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       agx_occupancy_for_register_count(out->nr_gprs).max_threads <
          m5_fs_hoist_min_threads;
    const bool retry_unhoist_spill =
-      did_hoist_loads && can_retry && agx3b_main &&
+      did_hoist_loads && can_retry && (agx3b_main || g18g_main) &&
       (agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0);
    if ((did_hoist_loads && !compiled) || check_compute_hoist ||
        check_m5_fs_hoist || retry_unhoist_spill) {
@@ -24489,13 +24529,13 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
    const bool form_preamble = !key->secondary && !key->no_preamble;
    const bool is_agx3 = key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
                         key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
-   const bool native_wide_product = is_agx3 && !key->dev.emit_agx3d;
+   const bool native_wide_product = is_agx3;
 
    /* AGX2 has native 64-bit add and 32x32->64 multiply forms, so the shared
     * compiler options preserve them.  AGX3 has no grounded 64-bit add, so
     * lower it to low/add, carry, high/add.
     *
-    * Both AGX3B and non-G18G AGX3C have grounded 32x32->64 multiply forms
+    * AGX3B, AGX3C, and G18G (AGX3D) all have grounded 32x32->64 multiply forms
     * (agx3_iadd_core.c, dest_64), so keep 32x32->64 products native and build
     * 64x64->64 multiplies on them via agx_nir_lower_imul64.
     *
@@ -24627,13 +24667,13 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
 
    if (is_agx3) {
       if (agx3_native_f2bf(nir, key)) {
-         /* Non-G18G AGX3C executes f32 -> bf16 directly via f32add with
+         /* AGX3C (M5 and G18G) executes f32 -> bf16 directly via f32add with
           * dest_type = 4 (bf16) and src1 = -0.0. Keep f2bf native for
           * agx_emit_alu() and optimizer fusion; lower only bf2f (zero-pad
           * low half). */
          NIR_PASS(_, nir, agx_nir_lower_bf2f);
       } else if (!pre_preamble_optimized) {
-         /* AGX3B, G18G, or FP32 DenormPreserve: f2bf rounds to nearest even
+         /* AGX3B or FP32 DenormPreserve: f2bf rounds to nearest even
           * in software; the shared lowering handles exact bf2f widening. */
          NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
       }
@@ -24761,7 +24801,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    const bool is_agx3 = key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
                         key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
    const bool is_agx3b = key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
-   const bool native_wide_product = is_agx3 && !key->dev.emit_agx3d;
+   const bool native_wide_product = is_agx3;
 
    /* The AGX3B packer admits SR 34/36 in the stages below; AGX3C admits SR 34
     * across non-fragment subgroup stages and lowers TOTAL_ACTIVE_THREADS via

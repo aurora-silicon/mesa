@@ -4749,11 +4749,10 @@ bool
 agx_hoist_loads(agx_context *ctx)
 {
    const bool agx3 = ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding);
-   const bool agx3_non_3d = agx3 && !ctx->key->dev.emit_agx3d;
    const bool keep_other_base_order =
       agx3 && ctx->stage != MESA_SHADER_VERTEX;
-   const bool hoist_tex = agx3_non_3d && !ctx->is_preamble;
-   const unsigned chain_limit = agx3_non_3d ? 8u : 4u;
+   const bool hoist_tex = agx3 && !ctx->is_preamble;
+   const unsigned chain_limit = agx3 ? 8u : 4u;
    bool moved = false;
    const unsigned hoist_window =
       ctx->m5_hoist_window ? ctx->m5_hoist_window : AGX_HOIST_WINDOW;
