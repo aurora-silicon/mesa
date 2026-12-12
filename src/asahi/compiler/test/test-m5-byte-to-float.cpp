@@ -403,16 +403,16 @@ TEST(M5ByteToFloat, AGX3NormfltBytePairsCompile)
 }
 
 /* Verify AGX IR selection directly: paired u8->f32 unpacks emit
- * normflt.f16 + hmul when consumed by all-register f32 FFMA, emit
- * normflt.f32 + fmul when consumed by non-FMA users (e.g. stores), and emit
- * no normflt at all when emit_agx3d is set. */
+ * normflt.f16 + hmul when consumed by all-register f32 FFMA on AGX3B/AGX3C,
+ * and emit normflt.f32 + fmul when consumed by non-FMA users (or on G18G/AGX3D
+ * where only 32-bit normflt destinations are encoded). */
 TEST(M5ByteToFloat, AGX3NormfltBytePairsSelectPath)
 {
    const struct {
       agx_isa_encoding encoding;
       agx_chip chip;
       bool emit_agx3d;
-      bool expect_normflt;
+      bool allow_f16;
    } targets[] = {
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false, true},
@@ -475,12 +475,7 @@ TEST(M5ByteToFloat, AGX3NormfltBytePairsSelectPath)
             }
          }
 
-         if (!t.expect_normflt) {
-            EXPECT_EQ(normflt_f16, 0u);
-            EXPECT_EQ(normflt_f32, 0u);
-            EXPECT_EQ(hmul, 0u);
-            EXPECT_EQ(fmul, 0u);
-         } else if (fma_consumer) {
+         if (fma_consumer && t.allow_f16) {
             EXPECT_EQ(normflt_f16, 1u);
             EXPECT_EQ(normflt_f32, 0u);
             EXPECT_EQ(hmul, 2u);
@@ -506,7 +501,7 @@ TEST(M5ByteToFloat, AGX3NormfltHalfBitopAndDedupScale)
       agx_isa_encoding encoding;
       agx_chip chip;
       bool emit_agx3d;
-      bool expect_normflt;
+      bool allow_f16;
    } targets[] = {
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false, true},
@@ -547,30 +542,45 @@ TEST(M5ByteToFloat, AGX3NormfltHalfBitopAndDedupScale)
 
       agx_opt_agx3_normflt_byte_pairs(b->shader);
 
-      unsigned normflt_f16 = 0, hmul = 0, scale_imm_255h = 0, converts = 0;
+      unsigned normflt_f16 = 0, normflt_f32 = 0, hmul = 0, fmul = 0;
+      unsigned scale_imm_255h = 0, scale_imm_255f = 0, converts = 0;
       agx_foreach_instr_global(b->shader, I) {
          if (I->op == AGX_OPCODE_NORMFLT_AGX3 &&
              I->dest[0].size == AGX_SIZE_16)
             normflt_f16++;
+         else if (I->op == AGX_OPCODE_NORMFLT_AGX3 &&
+                  I->dest[0].size == AGX_SIZE_32)
+            normflt_f32++;
          else if (I->op == AGX_OPCODE_HMUL)
             hmul++;
+         else if (I->op == AGX_OPCODE_FMUL)
+            fmul++;
          else if (I->op == AGX_OPCODE_MOV_IMM &&
                   I->dest[0].size == AGX_SIZE_16 && I->imm == 0x5bf8)
             scale_imm_255h++;
+         else if (I->op == AGX_OPCODE_MOV_IMM &&
+                  I->dest[0].size == AGX_SIZE_32 && I->imm == fui(255.0f))
+            scale_imm_255f++;
          else if (I->op == AGX_OPCODE_CONVERT)
             converts++;
       }
 
-      if (t.expect_normflt) {
+      if (t.allow_f16) {
          EXPECT_EQ(normflt_f16, 2u);
+         EXPECT_EQ(normflt_f32, 0u);
          EXPECT_EQ(hmul, 4u);
+         EXPECT_EQ(fmul, 0u);
          EXPECT_EQ(scale_imm_255h, 1u);
+         EXPECT_EQ(scale_imm_255f, 0u);
          EXPECT_EQ(converts, 0u);
       } else {
          EXPECT_EQ(normflt_f16, 0u);
+         EXPECT_EQ(normflt_f32, 2u);
          EXPECT_EQ(hmul, 0u);
+         EXPECT_EQ(fmul, 4u);
          EXPECT_EQ(scale_imm_255h, 0u);
-         EXPECT_EQ(converts, 4u);
+         EXPECT_EQ(scale_imm_255f, 1u);
+         EXPECT_EQ(converts, 0u);
       }
       ralloc_free(mem);
    }
