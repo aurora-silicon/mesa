@@ -16641,9 +16641,10 @@ agx3_merge_word_window(agx_context *ctx, agx_instr **window,
 bool
 agx3_merge_m5_word_loads(agx_context *ctx)
 {
-   /* AGX3C merges fragment word loads; AGX3B additionally merges vertex and
-    * compute word loads under an exact occupancy/budget guard so wider vector
-    * register alignment can never cross an occupancy step or introduce spills.
+   /* AGX3C merges fragment word loads; AGX3B and G18G (emit_agx3d) additionally
+    * merge vertex and compute word loads under an exact occupancy/budget guard
+    * so wider vector register alignment can never cross an occupancy step or
+    * introduce spills.
     */
    const bool agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
    const bool agx3c = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
@@ -16651,8 +16652,9 @@ agx3_merge_m5_word_loads(agx_context *ctx)
       return false;
 
    if (ctx->stage != MESA_SHADER_FRAGMENT &&
-       !(agx3b && (ctx->stage == MESA_SHADER_VERTEX ||
-                   ctx->stage == MESA_SHADER_COMPUTE)))
+       !((agx3b || (agx3c && ctx->key->dev.emit_agx3d)) &&
+         (ctx->stage == MESA_SHADER_VERTEX ||
+          ctx->stage == MESA_SHADER_COMPUTE)))
       return false;
 
    const bool check_occ = ctx->stage != MESA_SHADER_FRAGMENT;
