@@ -25148,7 +25148,6 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
                nir->info.stage == MESA_SHADER_FRAGMENT ||
                nir->info.stage == MESA_SHADER_VERTEX)) ||
              (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-              !key->dev.emit_agx3d &&
               nir->info.stage == MESA_SHADER_FRAGMENT)) {
             bool sunk = false;
             NIR_PASS(sunk, nir, agx_nir_opt_sink_past_loops_for_encoding,
