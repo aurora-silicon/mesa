@@ -2147,6 +2147,12 @@ struct hk_cs {
     * stream close) still emits a strong flush. */
    bool pending_ssbo_image_flush;
 
+   /* Per-stream flag set when a transfer write is recorded into this CDM stream
+    * (hk_sync_note_xfer_write()) and cleared when a strong CDM flush executes
+    * on this stream. Keeps earlier retired or other-stream transfers from
+    * poisoning subsequent pure-SSBO compute barriers. */
+   bool has_unflushed_xfer_write;
+
    /* AGX3 CDM: the value of current just after a strong flush that also has
     * memory scope (AGX3_CDM_BARRIER_FLUSH_MEMORY): on G17P and M5 the
     * flushes hk_cdm_visibility_flush() asks for, and on M5 also the driver's
@@ -2972,6 +2978,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->overlap_precomp_end = NULL;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
+      a->has_unflushed_xfer_write = false;
    } else {
       void *link_end =
          hk_cmd_buffer_emit_cs_jump(a->cmd, a->current, b->addr, false);
@@ -2988,6 +2995,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->overlap_precomp_end = NULL;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
+      a->has_unflushed_xfer_write = false;
    }
 
    a->alias_sites += b->alias_sites;
@@ -3736,6 +3744,9 @@ struct hk_cmd_buffer {
    struct util_dynarray alias_sites;
    uint32_t alias_patched;
    uint32_t alias_registered;
+   /* True if this command buffer deferred a pure-SSBO visibility flush across a
+    * read-only texture dispatch assuming !dev->had_linear_shader_image. */
+   bool linear_img_deferred_ro_tex;
    struct list_head alias_link;
 
    /* Device-monotonic generation set on hk_EndCommandBuffer, bumped if alias
@@ -3812,6 +3823,9 @@ void hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
  * otherwise retain the sticky obligation across unrelated SSBO-only dispatches
  * until a strong flush or stream close. Mark `cdm_stream_has_images` only when
  * the dispatch can write PBE/images or meta/RT state (`writes_images`). */
+bool hk_agx3_shader_needs_ssbo_flush_for_cdm(
+   struct hk_cmd_buffer *cmd, const struct hk_shader *s,
+   const struct hk_linked_shader *linked);
 void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
                                      struct hk_cs *cs, bool needs_flush,
                                      bool writes_images);

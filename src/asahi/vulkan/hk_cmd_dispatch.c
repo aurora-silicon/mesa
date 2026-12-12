@@ -855,6 +855,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->weak_barrier_end = NULL;
          cs->pending_ssbo_barrier_end = NULL;
          cs->pending_ssbo_image_flush = false;
+         cs->has_unflushed_xfer_write = false;
          cs->memory_flush_end = memory_scope ? cs->current : NULL;
          if (cs == cs->cmd->current_cs.cs)
             cs->cmd->state.cs.cdm_stream_has_images = false;
@@ -870,6 +871,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->weak_barrier_end = NULL;
       cs->pending_ssbo_barrier_end = NULL;
       cs->pending_ssbo_image_flush = false;
+      cs->has_unflushed_xfer_write = false;
       cs->memory_flush_end = memory_scope ? cs->current : NULL;
       if (cs == cs->cmd->current_cs.cs)
          cs->cmd->state.cs.cdm_stream_has_images = false;
@@ -987,9 +989,11 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          barrier_pending = true;
       }
    }
-   const bool ssbo_image_flush = cs->pending_ssbo_image_flush;
+   const bool ssbo_image_flush =
+      cs->pending_ssbo_image_flush || cs->has_unflushed_xfer_write;
    cs->pending_ssbo_barrier_end = NULL;
    cs->pending_ssbo_image_flush = false;
+   cs->has_unflushed_xfer_write = false;
    if (barrier_pending || flush_pending) {
       hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
       hk_cdm_cache_flush(dev, cs);
@@ -2138,17 +2142,52 @@ hk_g17p_get_precomp_program(struct hk_cmd_buffer *cmd,
    return true;
 }
 
-__attribute__((hot)) static bool
-hk_agx3_shader_uses_images_for_cdm(const struct hk_cmd_buffer *cmd,
-                                   const struct hk_shader *s,
-                                   const struct hk_linked_shader *linked)
+__attribute__((hot)) bool
+hk_agx3_shader_needs_ssbo_flush_for_cdm(struct hk_cmd_buffer *cmd,
+                                        const struct hk_shader *s,
+                                        const struct hk_linked_shader *linked)
 {
-   return cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-          s->info.reads_images || s->info.writes_images ||
-          s->b.info.texture_state_count != 0 ||
-          s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
-          s->b.info.uses_txf || s->b.info.uses_ray_traversal ||
-          (linked && linked->b.uses_txf);
+   if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+       s->info.writes_images || s->info.reads_texel_buffers ||
+       s->b.info.uses_ray_traversal)
+      return true;
+
+   const bool reads_any_texture =
+      s->info.reads_images || s->b.info.texture_state_count != 0 ||
+      s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
+      s->b.info.uses_txf || (linked && linked->b.uses_txf);
+   if (!reads_any_texture)
+      return false;
+
+   /* Optimal 1D/2D/3D/Cube texture reads cannot legally observe bytes written
+    * via a VkBuffer SSBO store; only linear shader images can share memory
+    * layout with a buffer without going through GLSL_SAMPLER_DIM_BUF.
+    *
+    * On wide-visibility CDM firmware (AGX_CS_GENERATION_G15 / RTKit 2419,
+    * agx_chip_cdm_wide_visibility()), keep the wide-visibility flush before
+    * any texture/image consumer so the firmware never sees an un-flushed
+    * cross-unit transition. */
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (agx_chip_cdm_wide_visibility(dev->dev.chip))
+      return true;
+
+   if (p_atomic_read(&dev->had_linear_shader_image))
+      return true;
+
+   /* Without host_alias.dynamic, post-record linear image creation cannot
+    * patch previously recorded weak barriers, so stay conservative if
+    * update-after-bind or descriptor buffers can bind a new linear image
+    * after recording. */
+   if (!dev->host_alias.dynamic) {
+      if (dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind ||
+          dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind ||
+          dev->vk.enabled_extensions.EXT_descriptor_buffer)
+         return true;
+      return false;
+   }
+
+   cmd->linear_img_deferred_ro_tex = true;
+   return false;
 }
 
 __attribute__((hot)) static bool
@@ -2866,7 +2905,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!cmd->m5_rt_capture) {
       const bool needs_flush =
          agx_is_indirect(grid) || internal ||
-         hk_agx3_shader_uses_images_for_cdm(cmd, s, linked);
+         hk_agx3_shader_needs_ssbo_flush_for_cdm(cmd, s, linked);
       const bool writes_images =
          internal || hk_agx3_shader_writes_images_for_cdm(cmd, s);
       hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, needs_flush, writes_images);
@@ -3440,7 +3479,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_agx3_prepare_cdm_dispatch_ex(
       cmd, cs,
       indirect || internal_graphics ||
-         hk_agx3_shader_uses_images_for_cdm(cmd, s, linked),
+         hk_agx3_shader_needs_ssbo_flush_for_cdm(cmd, s, linked),
       internal_graphics || hk_agx3_shader_writes_images_for_cdm(cmd, s));
 
    if (batch_indirect) {

@@ -255,7 +255,9 @@ hk_cmd_buffer_end_alias_sites(struct hk_cmd_buffer *cmd)
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    simple_mtx_lock(&dev->host_alias.cmd_lock);
-   const bool scope = hk_cdm_alias_scope(dev);
+   const bool scope = hk_cdm_alias_scope(dev) ||
+                      (cmd->linear_img_deferred_ro_tex &&
+                       p_atomic_read(&dev->had_linear_shader_image));
    if (!scope) {
       list_addtail(&cmd->alias_link, &dev->host_alias.cmd_buffers);
       p_atomic_set(&cmd->alias_registered, 1);
@@ -282,6 +284,7 @@ hk_cmd_buffer_reset_alias_sites(struct hk_cmd_buffer *cmd)
 
    util_dynarray_clear(&cmd->alias_sites);
    p_atomic_set(&cmd->alias_patched, 0);
+   cmd->linear_img_deferred_ro_tex = false;
 }
 
 /* A command buffer's sites are written once, under host_alias.patch_lock
@@ -299,6 +302,29 @@ hk_device_patch_alias_sites(struct hk_device *dev)
       u_rwlock_wrlock(&dev->host_alias.patch_lock);
       list_for_each_entry_safe(struct hk_cmd_buffer, cmd,
                                &dev->host_alias.cmd_buffers, alias_link) {
+         hk_cmd_buffer_patch_alias_sites(cmd);
+         list_del(&cmd->alias_link);
+         /* After the words: a reset that sees 0 may release them. */
+         p_atomic_set(&cmd->alias_registered, 0);
+         patched++;
+      }
+      u_rwlock_wrunlock(&dev->host_alias.patch_lock);
+   }
+   simple_mtx_unlock(&dev->host_alias.cmd_lock);
+   return patched;
+}
+
+unsigned
+hk_device_patch_linear_image_sites(struct hk_device *dev)
+{
+   unsigned patched = 0;
+   simple_mtx_lock(&dev->host_alias.cmd_lock);
+   if (!list_is_empty(&dev->host_alias.cmd_buffers)) {
+      u_rwlock_wrlock(&dev->host_alias.patch_lock);
+      list_for_each_entry_safe(struct hk_cmd_buffer, cmd,
+                               &dev->host_alias.cmd_buffers, alias_link) {
+         if (!cmd->linear_img_deferred_ro_tex)
+            continue;
          hk_cmd_buffer_patch_alias_sites(cmd);
          list_del(&cmd->alias_link);
          /* After the words: a reset that sees 0 may release them. */
@@ -343,6 +369,30 @@ hk_submit_patch_alias_sites(struct hk_device *dev,
    u_rwlock_wrlock(&dev->host_alias.patch_lock);
    for (unsigned i = 0; i < count; ++i)
       hk_cmd_buffer_patch_alias_sites((struct hk_cmd_buffer *)cmds[i]);
+   u_rwlock_wrunlock(&dev->host_alias.patch_lock);
+}
+
+void
+hk_submit_patch_linear_image_sites(struct hk_device *dev,
+                                   struct vk_command_buffer *const *cmds,
+                                   unsigned count)
+{
+   bool unpatched = false;
+   for (unsigned i = 0; i < count && !unpatched; ++i) {
+      const struct hk_cmd_buffer *cmd = (const void *)cmds[i];
+      unpatched = cmd->linear_img_deferred_ro_tex &&
+                  cmd->alias_sites.size &&
+                  !p_atomic_read(&cmd->alias_patched);
+   }
+   if (!unpatched)
+      return;
+
+   u_rwlock_wrlock(&dev->host_alias.patch_lock);
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_cmd_buffer *cmd = (void *)cmds[i];
+      if (cmd->linear_img_deferred_ro_tex)
+         hk_cmd_buffer_patch_alias_sites(cmd);
+   }
    u_rwlock_wrunlock(&dev->host_alias.patch_lock);
 }
 
@@ -2191,6 +2241,19 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool gfx_open = cmd->current_cs.gfx ||
                          cmd->current_cs.pre_gfx ||
                          cmd->current_cs.post_gfx;
+   const bool xfer_forgets_to_gfx =
+      (src_kinds & HK_SYNC_XFER) &&
+      (dst_kinds & (HK_SYNC_GFX | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG)) &&
+      hk_sync_xfer_pending(&cmd->sync);
+   /* On wide-visibility CDM firmware (AGX_CS_GENERATION_G15 / RTKit 2419,
+    * agx_chip_cdm_wide_visibility()), deferring flushes past same-layout image
+    * barriers or retired command-buffer transfers tripped GPU firmware
+    * recovery on compute sync workloads; keep the conservative pre-narrowing
+    * barrier checks there while keeping the refinements on HAL200 / HAL300. */
+   const bool wide_vis_cdm = agx_chip_cdm_wide_visibility(dev->dev.chip);
+   const bool xfer_blocks_weak =
+      wide_vis_cdm ? hk_sync_xfer_pending(&cmd->sync)
+                   : ((cs && cs->has_unflushed_xfer_write) || xfer_forgets_to_gfx);
    const bool pure_ssbo_weak =
       agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_PURE_SSBO_WEAK) &&
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) && !gfx_open &&
@@ -2198,14 +2261,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       !cmd->state.cs.cdm_stream_has_images &&
       !cmd->copy_pending.batch.count &&
       (!cs || !cs->imm_writes.size) &&
-      !hk_sync_xfer_pending(&cmd->sync) &&
-      hk_dependency_is_compute_stream_ssbo(pDependencyInfo);
+      !xfer_blocks_weak &&
+      hk_dependency_is_compute_stream_ssbo_ex(pDependencyInfo,
+                                              !init && !wide_vis_cdm);
    const bool weak_only =
       HK_PERF(dev, WEAKBARRIER) || no_cache_flush || pure_ssbo_weak;
-   const bool xfer_forgets_to_gfx =
-      (src_kinds & HK_SYNC_XFER) &&
-      (dst_kinds & (HK_SYNC_GFX | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG)) &&
-      hk_sync_xfer_pending(&cmd->sync);
    const bool weak_scope_ok =
       no_cache_flush
          ? ((src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) && dst_kinds &&
