@@ -674,28 +674,31 @@ struct drm_aurora_attachment {
  * IOCTL Definitions
  * ========================================================================= */
 
-#define DRM_IOCTL_AURORA_GET_INFO \
-	DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_GET_INFO, struct drm_aurora_device_info)
-#define DRM_IOCTL_AURORA_GET_TIME \
-	DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_GET_TIME, struct drm_aurora_get_time)
-#define DRM_IOCTL_AURORA_VM_CREATE \
-	DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_VM_CREATE, struct drm_aurora_vm_create)
-#define DRM_IOCTL_AURORA_VM_DESTROY \
-	DRM_IOW(DRM_COMMAND_BASE + DRM_AURORA_VM_DESTROY, struct drm_aurora_vm_destroy)
-#define DRM_IOCTL_AURORA_VM_BIND \
-	DRM_IOW(DRM_COMMAND_BASE + DRM_AURORA_VM_BIND, struct drm_aurora_vm_bind)
-#define DRM_IOCTL_AURORA_GEM_CREATE \
-	DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_GEM_CREATE, struct drm_aurora_gem_create)
-#define DRM_IOCTL_AURORA_GEM_USERPTR \
-	DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_GEM_USERPTR, struct drm_aurora_gem_userptr)
-#define DRM_IOCTL_AURORA_GEM_MMAP_OFFSET \
-	DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_GEM_MMAP_OFFSET, struct drm_aurora_gem_mmap_offset)
-#define DRM_IOCTL_AURORA_QUEUE_CREATE \
-	DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_QUEUE_CREATE, struct drm_aurora_queue_create)
-#define DRM_IOCTL_AURORA_QUEUE_DESTROY \
-	DRM_IOW(DRM_COMMAND_BASE + DRM_AURORA_QUEUE_DESTROY, struct drm_aurora_queue_destroy)
-#define DRM_IOCTL_AURORA_KICK \
-	DRM_IOW(DRM_COMMAND_BASE + DRM_AURORA_KICK, struct drm_aurora_kick)
+/* Note: declared as an enum so Rust bindgen resolves all ioctl constants. */
+enum {
+	DRM_IOCTL_AURORA_GET_INFO =
+		DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_GET_INFO, struct drm_aurora_device_info),
+	DRM_IOCTL_AURORA_GET_TIME =
+		DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_GET_TIME, struct drm_aurora_get_time),
+	DRM_IOCTL_AURORA_VM_CREATE =
+		DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_VM_CREATE, struct drm_aurora_vm_create),
+	DRM_IOCTL_AURORA_VM_DESTROY =
+		DRM_IOW(DRM_COMMAND_BASE + DRM_AURORA_VM_DESTROY, struct drm_aurora_vm_destroy),
+	DRM_IOCTL_AURORA_VM_BIND =
+		DRM_IOW(DRM_COMMAND_BASE + DRM_AURORA_VM_BIND, struct drm_aurora_vm_bind),
+	DRM_IOCTL_AURORA_GEM_CREATE =
+		DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_GEM_CREATE, struct drm_aurora_gem_create),
+	DRM_IOCTL_AURORA_GEM_USERPTR =
+		DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_GEM_USERPTR, struct drm_aurora_gem_userptr),
+	DRM_IOCTL_AURORA_GEM_MMAP_OFFSET =
+		DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_GEM_MMAP_OFFSET, struct drm_aurora_gem_mmap_offset),
+	DRM_IOCTL_AURORA_QUEUE_CREATE =
+		DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_QUEUE_CREATE, struct drm_aurora_queue_create),
+	DRM_IOCTL_AURORA_QUEUE_DESTROY =
+		DRM_IOW(DRM_COMMAND_BASE + DRM_AURORA_QUEUE_DESTROY, struct drm_aurora_queue_destroy),
+	DRM_IOCTL_AURORA_KICK =
+		DRM_IOW(DRM_COMMAND_BASE + DRM_AURORA_KICK, struct drm_aurora_kick),
+};
 
 #if defined(__cplusplus)
 }
