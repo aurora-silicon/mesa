@@ -753,11 +753,15 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i) {
       assert(hk_chip_gfx_uniform_dma(elide_chips[i]));
       assert(hk_chip_gfx_trimmed_root(elide_chips[i]));
+      assert(hk_chip_raw_vbo_fetch(elide_chips[i]));
    }
    assert(hk_chip_gfx_uniform_dma(AGX_CHIP_G18G));
    assert(hk_chip_gfx_trimmed_root(AGX_CHIP_G18G));
+   assert(hk_chip_raw_vbo_fetch(AGX_CHIP_G18G));
    assert(!hk_chip_gfx_uniform_dma(AGX_CHIP_G13G));
    assert(!hk_chip_gfx_uniform_dma(AGX_CHIP_G14X));
+   assert(!hk_chip_raw_vbo_fetch(AGX_CHIP_G13G));
+   assert(!hk_chip_raw_vbo_fetch(AGX_CHIP_G14X));
    assert(hk_chip_gfx_trimmed_root(AGX_CHIP_G13G));
    assert(hk_chip_gfx_trimmed_root(AGX_CHIP_G14X));
 

@@ -1541,3 +1541,12 @@ hk_chip_gfx_trimmed_root(enum agx_chip chip)
    return agx_chip_agx3_path(chip) ||
           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
 }
+
+/* Chips whose vertex attribute fetch lowers to raw device loads with native
+ * format unpack/normflt conversions (agx_nir_lower_vbo_raw /
+ * agx_nir_vs_prolog_raw): every AGX3 path chip (native AGX3, M5, and G18G). */
+static inline bool
+hk_chip_raw_vbo_fetch(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}
