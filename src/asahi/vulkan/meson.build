@@ -1321,6 +1321,12 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('hk_large_constants', executable('hk_large_constants_test',
+    files('tests/test-hk-large-constants.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
   test('hk_fs_may_kill', executable('hk_fs_may_kill_test',
     files('tests/test-hk-fs-may-kill.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
