@@ -1049,3 +1049,127 @@ agx3d_ioto_find_ldimm_u32(const uint8_t *code, size_t len, uint32_t want,
       *out_offset = found_off;
    return matches;
 }
+
+bool
+agx3d_ioto_ranges_patch_eligible(const uint64_t *addrs,
+                                 const uint16_t *size_halfs,
+                                 size_t range_count)
+{
+   if (range_count > AGX3D_IOTO_PATCH_MAX_RANGES)
+      return false;
+   if (range_count && (!addrs || !size_halfs))
+      return false;
+   for (size_t r = 0; r < range_count; ++r) {
+      const uint32_t lo = (uint32_t)addrs[r];
+      const uint32_t bytes = (uint32_t)size_halfs[r] * 2u;
+      if (lo <= 0xffffu || bytes > UINT32_MAX - lo)
+         return false;
+   }
+   return true;
+}
+
+bool
+agx3d_ioto_build_range_patch(const uint8_t *code, size_t len,
+                             const uint64_t *addrs,
+                             const uint16_t *size_halfs,
+                             size_t range_count,
+                             struct agx3d_ioto_range_patch *out)
+{
+   if (!out || !agx3d_ioto_ranges_patch_eligible(addrs, size_halfs, range_count))
+      return false;
+   if (!code && len)
+      return false;
+
+   struct agx3d_ioto_range_patch plan = {0};
+   plan.range_count = (uint8_t)range_count;
+
+   for (size_t r = 0; r < range_count; ++r) {
+      const uint32_t want = (uint32_t)addrs[r];
+      uint16_t off = 0;
+      const int matches = agx3d_ioto_find_ldimm_u32(code, len, want, &off);
+      if (matches == 1) {
+         bool aliased = false;
+         for (size_t p = 0; p < r; ++p) {
+            if (plan.has_lo[p] && plan.lo_off[p] == off) {
+               if (addrs[r] != addrs[p])
+                  return false;
+               plan.has_lo[r] = 0;
+               plan.base_range[r] = (uint8_t)p;
+               plan.base_delta[r] = 0;
+               aliased = true;
+               break;
+            }
+         }
+         if (!aliased) {
+            plan.has_lo[r] = 1;
+            plan.lo_off[r] = off;
+         }
+      } else if (matches == 0) {
+         int found_base = -1;
+         unsigned base_hits = 0;
+         for (size_t p = 0; p < r; ++p) {
+            if (!plan.has_lo[p])
+               continue;
+            if (addrs[r] >= addrs[p] &&
+                addrs[r] - addrs[p] <= (uint64_t)INT16_MAX) {
+               found_base = (int)p;
+               base_hits++;
+            }
+         }
+         if (base_hits != 1)
+            return false;
+         plan.has_lo[r] = 0;
+         plan.base_range[r] = (uint8_t)found_base;
+         plan.base_delta[r] = (uint16_t)(addrs[r] - addrs[found_base]);
+      } else {
+         return false;
+      }
+
+      /* Reject multi-round ranges where a later 16-byte chunk materialized its
+       * own ldimm (replay only patches lo_off[r]). */
+      const uint32_t dwords = size_halfs[r] / 2u;
+      for (uint32_t dw = 4; dw < dwords; dw += 4) {
+         if (agx3d_ioto_find_ldimm_u32(code, len, want + dw * 4u, NULL) != 0)
+            return false;
+      }
+   }
+
+   *out = plan;
+   return true;
+}
+
+bool
+agx3d_ioto_ranges_match_patch(const struct agx3d_ioto_range_patch *patch,
+                              const uint64_t *addrs, size_t range_count)
+{
+   if (!patch || patch->range_count != range_count ||
+       range_count > AGX3D_IOTO_PATCH_MAX_RANGES)
+      return false;
+   if (range_count && !addrs)
+      return false;
+
+   for (size_t r = 0; r < range_count; ++r) {
+      if (patch->has_lo[r])
+         continue;
+      const uint8_t base = patch->base_range[r];
+      if (base >= r || !patch->has_lo[base])
+         return false;
+      if (addrs[r] < addrs[base] ||
+          addrs[r] - addrs[base] != (uint64_t)patch->base_delta[r])
+         return false;
+   }
+   return true;
+}
+
+void
+agx3d_ioto_apply_range_patch(uint8_t *dst,
+                             const struct agx3d_ioto_range_patch *patch,
+                             const uint64_t *addrs)
+{
+   for (size_t r = 0; r < patch->range_count; ++r) {
+      if (!patch->has_lo[r])
+         continue;
+      const uint32_t lo = (uint32_t)addrs[r];
+      memcpy(dst + patch->lo_off[r], &lo, sizeof(lo));
+   }
+}

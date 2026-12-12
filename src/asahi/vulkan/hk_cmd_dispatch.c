@@ -36,6 +36,7 @@
 #include "asahi/compiler/agx3_compute_program.h"
 #include "asahi/compiler/agx3_graphics_program.h"
 #include "asahi/compiler/agx3_transcode.h"
+#include "c11/threads.h"
 #include "hk_native_sampler.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
@@ -3648,6 +3649,38 @@ hk_g18g_descriptor_set_slice(enum agx_chip chip,
    return true;
 }
 
+/* Per-thread cache of re-encoded G18G compute Ioto programs (same TLS pattern
+ * as hk_g18_gfx_cache_get in hk_cmd_buffer.c so initial-exec TLS stays tiny). */
+static tss_t hk_g18_cs_cache_key;
+static once_flag hk_g18_cs_cache_once = ONCE_FLAG_INIT;
+static bool hk_g18_cs_cache_key_valid;
+static _Thread_local void *hk_g18_cs_cache_tls;
+
+static void
+hk_g18_cs_cache_key_init(void)
+{
+   hk_g18_cs_cache_key_valid =
+      tss_create(&hk_g18_cs_cache_key, free) == thrd_success;
+}
+
+static void *
+hk_g18_cs_cache_get(size_t size)
+{
+   void *cache = hk_g18_cs_cache_tls;
+   if (cache)
+      return cache;
+   call_once(&hk_g18_cs_cache_once, hk_g18_cs_cache_key_init);
+   if (!hk_g18_cs_cache_key_valid)
+      return NULL;
+   cache = calloc(1, size);
+   if (cache && tss_set(hk_g18_cs_cache_key, cache) != thrd_success) {
+      free(cache);
+      cache = NULL;
+   }
+   hk_g18_cs_cache_tls = cache;
+   return cache;
+}
+
 void
 hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         struct hk_shader *s, struct agx_grid grid,
@@ -3921,10 +3954,91 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       .program_va = program_t.gpu, .shader_va = shader_va,
    };
    struct agx3_compute_program launch;
-   bool generated;
+   bool generated = false;
+   bool g18_cached_hit = false;
+
+   struct g18_cs_cache_key {
+      uint64_t shader_va;
+      uint32_t shader_binary_size;
+      uint32_t scratch_size;
+      uint32_t compiler_d;
+      uint32_t threadgroup_memory_size_B;
+      uint32_t usc_clusters;
+      uint16_t nr_gprs;
+      uint8_t flags;
+      uint8_t range_count;
+      uint16_t start_halfs[AGX3D_IOTO_PATCH_MAX_RANGES];
+      uint16_t size_halfs[AGX3D_IOTO_PATCH_MAX_RANGES];
+      uint32_t hi[AGX3D_IOTO_PATCH_MAX_RANGES];
+   };
+   struct g18_cs_cache_entry {
+      struct g18_cs_cache_key key;
+      struct agx3d_ioto_range_patch patch;
+      uint16_t len;
+      uint8_t valid;
+      uint8_t bytes[1024];
+   };
+   struct g18_cs_cache {
+      struct g18_cs_cache_entry entries[32];
+      unsigned next;
+   };
+   struct g18_cs_cache *g18_cs_cache = NULL;
+   struct g18_cs_cache_key ckey;
+   uint64_t range_addrs[AGX3D_IOTO_PATCH_MAX_RANGES];
+   uint16_t range_sizes[AGX3D_IOTO_PATCH_MAX_RANGES];
+   bool ccache_eligible = false;
+
    if (g18) {
       hk_m5_compute_program_desc_set_device(dev, &desc);
-      generated = agx3_g18g_compute_program_generate(&desc, &program);
+      ccache_eligible = !desc.cprog_inputs &&
+                        desc.constant_program.code_size == 0 &&
+                        range_count <= AGX3D_IOTO_PATCH_MAX_RANGES;
+      if (ccache_eligible) {
+         for (unsigned r = 0; r < range_count; ++r) {
+            range_addrs[r] = ranges[r].address;
+            range_sizes[r] = ranges[r].size_halfs;
+         }
+         ccache_eligible = agx3d_ioto_ranges_patch_eligible(
+            range_addrs, range_sizes, range_count);
+      }
+      if (ccache_eligible) {
+         g18_cs_cache = hk_g18_cs_cache_get(sizeof(*g18_cs_cache));
+         ccache_eligible = g18_cs_cache != NULL;
+      }
+      if (ccache_eligible) {
+         memset(&ckey, 0, sizeof(ckey));
+         ckey.shader_va = desc.shader_va;
+         ckey.shader_binary_size = desc.shader_binary_size;
+         ckey.scratch_size = desc.scratch_size;
+         ckey.compiler_d = desc.compiler_d;
+         ckey.threadgroup_memory_size_B = desc.threadgroup_memory_size_B;
+         ckey.usc_clusters = desc.usc_clusters;
+         ckey.nr_gprs = desc.nr_gprs;
+         ckey.flags = desc.compiler_d_valid ? 1u : 0u;
+         ckey.range_count = (uint8_t)range_count;
+         for (unsigned r = 0; r < range_count; ++r) {
+            ckey.start_halfs[r] = ranges[r].start_halfs;
+            ckey.size_halfs[r] = ranges[r].size_halfs;
+            ckey.hi[r] = (uint32_t)(ranges[r].address >> 32);
+         }
+         for (unsigned e = 0; e < 32; ++e) {
+            const struct g18_cs_cache_entry *ce = &g18_cs_cache->entries[e];
+            if (ce->valid && ce->len <= sizeof(program.bytes) &&
+                !memcmp(&ce->key, &ckey, sizeof(ckey)) &&
+                agx3d_ioto_ranges_match_patch(&ce->patch, range_addrs,
+                                              range_count)) {
+               memcpy(program.bytes, ce->bytes, ce->len);
+               agx3d_ioto_apply_range_patch(program.bytes, &ce->patch,
+                                            range_addrs);
+               program.length = ce->len;
+               generated = true;
+               g18_cached_hit = true;
+               break;
+            }
+         }
+      }
+      if (!g18_cached_hit)
+         generated = agx3_g18g_compute_program_generate(&desc, &program);
    } else {
       generated = hk_m5_compute_program_generate(dev, &desc, &program);
    }
@@ -3935,7 +4049,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
-   if (g18) {
+   if (g18 && !g18_cached_hit) {
       struct util_dynarray code;
       util_dynarray_init(&code, NULL);
       memcpy(util_dynarray_grow_bytes(&code, 1, program.length),
@@ -3958,6 +4072,21 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                    why ? why : "too long", at);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
+      }
+      if (ccache_eligible &&
+          program.length <= sizeof(g18_cs_cache->entries[0].bytes)) {
+         struct agx3d_ioto_range_patch patch;
+         if (agx3d_ioto_build_range_patch(program.bytes, program.length,
+                                          range_addrs, range_sizes,
+                                          range_count, &patch)) {
+            struct g18_cs_cache_entry *ce =
+               &g18_cs_cache->entries[g18_cs_cache->next++ & 31u];
+            ce->key = ckey;
+            ce->patch = patch;
+            ce->len = (uint16_t)program.length;
+            memcpy(ce->bytes, program.bytes, program.length);
+            ce->valid = 1;
+         }
       }
    }
    memcpy(program_t.cpu, program.bytes, program.length);
