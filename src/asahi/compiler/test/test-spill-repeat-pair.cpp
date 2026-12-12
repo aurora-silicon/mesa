@@ -2554,3 +2554,84 @@ TEST_F(SpillRepeatPair, SplitIndexedQuadWithUnusedChannel)
    }
    EXPECT_EQ(splits, 2u);
 }
+
+TEST_F(SpillRepeatPair, G18GRepeatsSharedFfmasAndSplitsPaddedLoads)
+{
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   b->shader->any_cf = true;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *loop = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   loop->loop_header = true;
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, loop);
+   agx_block_add_successor(loop, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index c = leaf(0);
+   agx_index x[3], v[3], w[3];
+   agx_index a = agx_mov_imm(b, 32, 0xbd23d70a);
+   agx_index bias = agx_mov_imm(b, 32, 0x3d23d70a);
+   for (unsigned i = 0; i < 3; ++i) {
+      x[i] = leaf(i + 1);
+      v[i] = agx_ffma(b, agx_neg(x[i]), c, x[i]);
+      w[i] = agx_ffma(b, agx_fadd(b, x[i], a), c, agx_neg(bias));
+      agx_unit_test(b, v[i]);
+      agx_unit_test(b, w[i]);
+   }
+   b->cursor = agx_after_block(loop);
+   agx_unit_test(b, leaf(5));
+   b->cursor = agx_after_block(exit);
+   for (unsigned i = 0; i < 3; ++i) {
+      agx_unit_test(b, agx_fmul(b, v[i], x[i]));
+      agx_unit_test(b, agx_fmul(b, w[i], x[i]));
+   }
+
+   /* Also verify padded float3 device loads split immediately on G18G. */
+   agx_index lo = leaf(10), hi = leaf(11);
+   agx_index base = agx_temp(b->shader, AGX_SIZE_64);
+   agx_instr *col = agx_collect_to(b, base, 2);
+   col->src[0] = lo;
+   col->src[1] = hi;
+   agx_index data[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      data[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_device_load_to(b, data[i], base, agx_immediate(i), AGX_FORMAT_I32,
+                         0x7, 2, false);
+   }
+   agx_index lane[3][3];
+   for (unsigned i = 0; i < 3; ++i) {
+      agx_instr *split = agx_split(b, 3, data[i]);
+      for (unsigned j = 0; j < 3; ++j)
+         lane[i][j] = split->dest[j] = agx_temp(b->shader, AGX_SIZE_32);
+   }
+   for (auto &vec : lane)
+      for (auto ch : vec)
+         agx_unit_test(b, ch);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 128, false);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   unsigned adds = 0, products = 0, loads = 0, splits = 0;
+   agx_foreach_instr_in_block(exit, I) {
+      if (I->op == AGX_OPCODE_FADD)
+         ++adds;
+      else if (I->op == AGX_OPCODE_FFMA)
+         ++products;
+      else if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+         EXPECT_EQ(splits, loads);
+         ++loads;
+      } else if (I->op == AGX_OPCODE_SPLIT) {
+         ++splits;
+         EXPECT_EQ(splits, loads);
+      }
+   }
+   EXPECT_EQ(adds, 3u);
+   EXPECT_EQ(products, 6u);
+   EXPECT_EQ(loads, 3u);
+   EXPECT_EQ(splits, 3u);
+}
