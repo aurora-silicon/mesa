@@ -701,6 +701,9 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
    if (!agx_chip_g17_m5(chip) || plane != 0 || !info)
       return false;
 
+   /* Replay data does not affect the layout of non-sparse images. */
+   const VkStructureType replay_type =
+      VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT;
    const VkImageFormatListCreateInfo *format_list = NULL;
    for (const void *next = info->pNext; next;) {
       VkStructureType type;
@@ -710,15 +713,12 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
              sizeof(following));
       if (type == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
          format_list = next;
-      } else if (type ==
-                 VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT) {
-         /* Non-sparse capture/replay carries no layout changes. */
       } else if (type == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
          VkExternalMemoryImageCreateInfo external;
          memcpy(&external, next, sizeof(external));
          if (external.handleTypes)
             return false;
-      } else {
+      } else if (type != replay_type) {
          return false;
       }
       next = following;

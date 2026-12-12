@@ -1281,17 +1281,47 @@ check_capture_replay_flag(void)
    CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17G, 0, &depth));
    CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17G, 1, &depth));
 
+   /* The separate M5 multisample depth policies still exclude capture
+    * and replay, even with the kernel capability enabled. */
+   const uint64_t cap = DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION;
+   for (unsigned n = 2; n <= 4; n *= 2) {
+      for (unsigned replay = 0; replay < 2; ++replay) {
+         VkImageCreateInfo z = depth;
+         z.samples = (VkSampleCountFlagBits)n;
+         z.pNext = replay ? &replay_ext : NULL;
+         CHECK(!hk_m5_depth_msaa_compression_eligible(AGX_CHIP_G17G, 0, &z,
+                                                      cap));
+         z.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+         CHECK(!hk_m5_depth_msaa_transfer_eligible(AGX_CHIP_G17G, 0, &z, cap));
+      }
+   }
+
    VkImageCreateInfo msaa = color;
    msaa.samples = VK_SAMPLE_COUNT_4_BIT;
    CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_PRO, 0,
                                         &msaa));
    CHECK(hk_m5_msaa_color_compression_eligible(AGX_CHIP_G17G, 0, &msaa));
 
+   /* Skipping replay data must not bypass checks on the rest of the chain. */
+   const VkExternalMemoryImageCreateInfo external = {
+      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   };
+   VkOpaqueCaptureDescriptorDataCreateInfoEXT replay = replay_ext;
+   replay.pNext = &external;
+   msaa.pNext = &replay;
+   CHECK(!hk_m5_msaa_color_compression_eligible(AGX_CHIP_G17G, 0, &msaa));
+
    VkImageCreateInfo shared =
       swapchain_image(VK_FORMAT_B8G8R8A8_SRGB, 1920, 1080,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
    shared.flags |= cr;
    CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G17P, 0, &shared));
+   CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G17G, 0, &shared));
+   shared.pNext = &replay_ext;
+   CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G17P, 0, &shared));
+   CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G17G, 0, &shared));
 }
 
 int
