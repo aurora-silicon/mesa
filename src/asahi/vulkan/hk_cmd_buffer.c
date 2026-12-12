@@ -6840,16 +6840,16 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
          uint8_t flags;
          uint8_t colour_classes;
          uint8_t range_count;
-         uint16_t start_halfs[8];
-         uint16_t size_halfs[8];
-         uint32_t hi[8];
+         uint16_t start_halfs[AGX3D_IOTO_PATCH_MAX_RANGES];
+         uint16_t size_halfs[AGX3D_IOTO_PATCH_MAX_RANGES];
+         uint32_t hi[AGX3D_IOTO_PATCH_MAX_RANGES];
       };
       struct g18_gfx_cache_entry {
          struct g18_gfx_cache_key key;
+         struct agx3d_ioto_range_patch patch;
          uint16_t len;
-         uint16_t lo_off[8];
          uint8_t valid;
-         uint8_t bytes[768];
+         uint8_t bytes[1024];
       };
       struct g18_gfx_cache {
          struct g18_gfx_cache_entry entries[32];
@@ -6857,12 +6857,18 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
       };
       struct g18_gfx_cache *g18_gfx_cache = NULL;
 
+      uint64_t range_addrs[AGX3D_IOTO_PATCH_MAX_RANGES];
+      uint16_t range_sizes[AGX3D_IOTO_PATCH_MAX_RANGES];
       bool gcache_eligible = !desc.cprog_inputs &&
                              desc.constant_program.code_size == 0 &&
-                             range_count <= 8;
-      for (unsigned r = 0; gcache_eligible && r < range_count; ++r) {
-         if ((uint32_t)ranges[r].address <= 0xffffu)
-            gcache_eligible = false;
+                             range_count <= AGX3D_IOTO_PATCH_MAX_RANGES;
+      if (gcache_eligible) {
+         for (unsigned r = 0; r < range_count; ++r) {
+            range_addrs[r] = ranges[r].address;
+            range_sizes[r] = ranges[r].size_halfs;
+         }
+         gcache_eligible = agx3d_ioto_ranges_patch_eligible(
+            range_addrs, range_sizes, range_count);
       }
       if (gcache_eligible) {
          g18_gfx_cache = hk_g18_gfx_cache_get(sizeof(*g18_gfx_cache));
@@ -6896,12 +6902,12 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
             const struct g18_gfx_cache_entry *ce =
                &g18_gfx_cache->entries[e];
             if (ce->valid && ce->len <= reserve_capacity &&
-                !memcmp(&ce->key, &gkey, sizeof(gkey))) {
+                !memcmp(&ce->key, &gkey, sizeof(gkey)) &&
+                agx3d_ioto_ranges_match_patch(&ce->patch, range_addrs,
+                                              range_count)) {
                memcpy(reservation.map, ce->bytes, ce->len);
-               for (unsigned r = 0; r < range_count; ++r) {
-                  uint32_t lo = (uint32_t)ranges[r].address;
-                  memcpy((uint8_t *)reservation.map + ce->lo_off[r], &lo, 4);
-               }
+               agx3d_ioto_apply_range_patch((uint8_t *)reservation.map,
+                                            &ce->patch, range_addrs);
                return hk_cmd_publish_ioto_program(cmd, &reservation, ce->len);
             }
          }
@@ -6945,25 +6951,16 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
       const size_t published_size = code.size;
       if (gcache_eligible &&
           published_size <= sizeof(g18_gfx_cache->entries[0].bytes)) {
-         const uint8_t *cb = code.data;
-         uint16_t lo_off[8] = {0};
-         bool ok_patch = true;
-         for (unsigned r = 0; r < range_count; ++r) {
-            uint32_t want = (uint32_t)ranges[r].address;
-            if (agx3d_ioto_find_ldimm_u32(cb, published_size, want,
-                                          &lo_off[r]) != 1) {
-               ok_patch = false;
-               break;
-            }
-         }
-         if (ok_patch) {
+         struct agx3d_ioto_range_patch patch;
+         if (agx3d_ioto_build_range_patch(code.data, published_size,
+                                          range_addrs, range_sizes,
+                                          range_count, &patch)) {
             struct g18_gfx_cache_entry *ce =
                &g18_gfx_cache->entries[g18_gfx_cache->next++ & 31u];
             ce->key = gkey;
+            ce->patch = patch;
             ce->len = (uint16_t)published_size;
-            for (unsigned r = 0; r < range_count; ++r)
-               ce->lo_off[r] = lo_off[r];
-            memcpy(ce->bytes, cb, published_size);
+            memcpy(ce->bytes, code.data, published_size);
             ce->valid = 1;
          }
       }
