@@ -36,6 +36,8 @@
 #include "asahi/compiler/agx3_compute_program.h"
 #include "asahi/compiler/agx3_graphics_program.h"
 #include "asahi/compiler/agx3_transcode.h"
+#include "c11/threads.h"
+#include "hk_native_sampler.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "libagx_dgc.h"
@@ -2921,10 +2923,18 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * the warp writes before it launches traversal, and the per-USC
     * traversal context every workgroup writes holds only the device's one
     * SCS layout (hk_m5_rt), so a workgroup of the next dispatch rewrites it
-    * with the same bytes. Explicit API barriers and ray-tracing pipelines
+    * with the same bytes. An acceleration-structure build orders every launch
+    * that depends on another with a pipeline barrier (which clears
+    * app_dispatch_end and keeps the preceding ordering record in place), so
+    * independent launches within one build phase run side by side as well.
+    * Unlike G17P (which emits a grid-helper launch ahead of indirect dispatches
+    * and keeps the barrier on indirect launches inside a build), M5 indirect
+    * launches are single hardware records whose argument buffers are written
+    * before the preceding phase barrier, consistent with M5 indirect
+    * application dispatches. Explicit API barriers and ray-tracing pipelines
     * still force a full CDM barrier. */
    const bool app_dispatch =
-      !cmd->in_meta && !internal &&
+      (!cmd->in_meta || cmd->state.as_build_recording) && !internal &&
       !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
       desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
@@ -2997,25 +3007,35 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool internal_graphics = s->info.stage != MESA_SHADER_COMPUTE;
    if (s->b.info.uses_ray_traversal && dev->gen1_native_rq) {
       bool valid = !internal_graphics || dev->gen1_native_graphics_rq;
-      struct hk_gen1_rt_indirect_contract tes_contract;
+      struct hk_gen1_rt_indirect_contract contract;
       if (agx_is_indirect(grid) && internal_graphics &&
           s->info.stage == MESA_SHADER_TESS_EVAL) {
          /* Poly's TES-before-GS kernel (hk_launch_gs_prerast()) always has
           * a driver-written indirect grid, since the tessellator decides its
           * size. It is an ordinary 64x1x1 graphics kernel: its query context
           * is the direct one and SCS slots are addressed by resident
-          * warp/lane, independent of the grid. Application indirect query
-          * dispatches keep the trace-rays contract below. */
+          * warp/lane, independent of the grid. */
          valid = valid && dev->gen1_rq_instances && dev->gen1_rq_candidates &&
             grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL &&
             local_size.x == 64 && local_size.y == 1 && local_size.z == 1 &&
             hk_gen1_rt_indirect_contract_init(hk_gen1_ray_query_scs_layout(dev),
-                                              &tes_contract);
+                                              &contract);
+      } else if (agx_is_indirect(grid) && !internal_graphics &&
+                 cmd->state.cs.descriptors.root.cs.trace_rays_addr == 0) {
+         /* Application indirect dispatches (vkCmdDispatchIndirect, and
+          * vkCmdDispatch under conditional rendering) use the direct query
+          * context, which agx_rt_compute_gen1_context_local() sizes from the
+          * workgroup, and address SCS slots by resident warp/lane: nothing
+          * depends on the grid. The shared indirect grid helper launches
+          * them, including its variant for sparse argument buffers. */
+         valid = valid && dev->gen1_rq_instances && dev->gen1_rq_candidates &&
+            grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
+            hk_gen1_rt_indirect_contract_init(hk_gen1_ray_query_scs_layout(dev),
+                                              &contract);
       } else if (agx_is_indirect(grid)) {
-         struct hk_gen1_rt_indirect_contract contract;
          struct agx_precompiled_shader *setup = NULL;
          /* The shared native indirect helper already publishes a private
-          * six-u32 geometry block. Admit only RT's32x1x1 profile and the
+          * six-u32 geometry block. Admit only RT's 32x1x1 profile and the
           * validated Gen1 resident window under an explicit diagnostic. */
          valid = valid &&
             dev->gen1_rq_instances && dev->gen1_rq_candidates &&
@@ -3538,7 +3558,9 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    /* Two application dispatches in a row need no barrier between them: drop
     * the previous one's weak tail, which nothing else has followed or
     * strengthened, and let this launch's own tail end the stream instead.
-    * Indirect launches, ray-tracing kernels, and kernels with a large
+    * Indirect launches (which use a separate grid-helper launch on G17P,
+    * unlike M5's single-record hardware indirect launch in
+    * hk_dispatch_m5_native()), ray-tracing kernels, and kernels with a large
     * per-thread scratch frame keep their barrier. */
    const bool app_dispatch =
       s && s->info.stage == MESA_SHADER_COMPUTE &&
@@ -3579,6 +3601,84 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->app_dispatch_end = app_dispatch ? cs->current : NULL;
    cs->overlap_precomp_end = NULL;
    cs->stats.cmds++;
+}
+
+bool
+hk_g18g_descriptor_set_slice(enum agx_chip chip,
+                             const struct hk_descriptor_state *descriptors,
+                             unsigned set_idx, uint32_t offset_B,
+                             uint32_t size_B, const uint8_t **out_ptr,
+                             bool *out_native_sampler_indices)
+{
+   if (set_idx >= HK_MAX_SETS ||
+       (descriptors->buffer_active & BITFIELD_BIT(set_idx)))
+      return false;
+
+   const uint8_t *base = NULL;
+   uint32_t total_size = 0;
+   bool native_sampler_indices = false;
+
+   if ((descriptors->push_active & BITFIELD_BIT(set_idx)) &&
+       descriptors->push[set_idx]) {
+      const struct hk_push_descriptor_set *push = descriptors->push[set_idx];
+      if (push->layout_flags &
+          VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)
+         return false;
+      base = push->data;
+      total_size = MIN2(push->size, (uint32_t)sizeof(push->data));
+      native_sampler_indices = agx_chip_agx3_path(chip);
+   } else if (descriptors->sets[set_idx]) {
+      const struct hk_descriptor_set *set = descriptors->sets[set_idx];
+      if (!set->mapped_ptr || !set->layout ||
+          (set->layout->vk.flags &
+           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
+         return false;
+      base = set->mapped_ptr;
+      total_size = set->size;
+      native_sampler_indices = set->layout->native_sampler_indices;
+   } else {
+      return false;
+   }
+
+   if (offset_B > total_size || total_size - offset_B < size_B)
+      return false;
+
+   *out_ptr = base + offset_B;
+   if (out_native_sampler_indices)
+      *out_native_sampler_indices = native_sampler_indices;
+   return true;
+}
+
+/* Per-thread cache of re-encoded G18G compute Ioto programs (same TLS pattern
+ * as hk_g18_gfx_cache_get in hk_cmd_buffer.c so initial-exec TLS stays tiny). */
+static tss_t hk_g18_cs_cache_key;
+static once_flag hk_g18_cs_cache_once = ONCE_FLAG_INIT;
+static bool hk_g18_cs_cache_key_valid;
+static _Thread_local void *hk_g18_cs_cache_tls;
+
+static void
+hk_g18_cs_cache_key_init(void)
+{
+   hk_g18_cs_cache_key_valid =
+      tss_create(&hk_g18_cs_cache_key, free) == thrd_success;
+}
+
+static void *
+hk_g18_cs_cache_get(size_t size)
+{
+   void *cache = hk_g18_cs_cache_tls;
+   if (cache)
+      return cache;
+   call_once(&hk_g18_cs_cache_once, hk_g18_cs_cache_key_init);
+   if (!hk_g18_cs_cache_key_valid)
+      return NULL;
+   cache = calloc(1, size);
+   if (cache && tss_set(hk_g18_cs_cache_key, cache) != thrd_success) {
+      free(cache);
+      cache = NULL;
+   }
+   hk_g18_cs_cache_tls = cache;
+   return cache;
 }
 
 void
@@ -3673,12 +3773,21 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (g18 && s->info.agx3_storage_image_valid &&
        s->info.agx3_g18_tables_valid) {
       /* Textures + storage images: build the texture-state and sampler
-       * tables from the bound sets (agx_nir_lower_g18g_combined_tables). */
+       * tables from the bound sets (agx_nir_lower_g18g_combined_tables).
+       * Entry 0 of the sampler table is the Gen5 texel-fetch sampler
+       * (clamp-to-border transparent black) so out-of-bounds image_load and
+       * texture_load return (0, 0, 0, 1) instead of clamping to edge. */
       const struct agx_g18g_table_binding *t = &s->info.agx3_g18_tables;
       uint8_t tex[AGX_G18G_TABLE_MAX_TEXTURES][32];
       uint8_t smp[AGX_G18G_TABLE_MAX_SAMPLERS][32];
+      struct hk_native_sampler_descriptor txf;
+      if (!hk_pack_native_txf_sampler(dev->dev.chip, &txf)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      STATIC_ASSERT(sizeof(txf) == sizeof(smp[0]));
       memset(smp, 0, sizeof(smp));
-      memcpy(smp[0], hk_g18g_write_state1, sizeof(hk_g18g_write_state1));
+      memcpy(smp[0], &txf, sizeof(txf));
       bool ok =
          t->texture_count && t->texture_count <= AGX_G18G_TABLE_MAX_TEXTURES &&
          t->sampler_count < AGX_G18G_TABLE_MAX_SAMPLERS &&
@@ -3686,39 +3795,35 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           (dev->samplers.table.map && dev->samplers.table.desc_size == 32));
       for (unsigned i = 0; ok && i < t->texture_count; ++i) {
          const struct agx_g18g_table_entry *e = &t->textures[i];
-         const struct hk_descriptor_set *set =
-            e->set < HK_MAX_SETS ? descriptors->sets[e->set] : NULL;
+         const uint8_t *src;
          /* The tables snapshot set memory when the dispatch is recorded:
-          * refuse sets that may legally change after binding. */
-         if (!set || !set->mapped_ptr || e->offset_B > set->size ||
-             set->size - e->offset_B < 32 ||
-             (set->layout->vk.flags &
-              VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
+          * accept bound sets (non-UAB) and inline push descriptor sets,
+          * refusing sets that may legally change after binding. */
+         if (!hk_g18g_descriptor_set_slice(dev->dev.chip, descriptors, e->set,
+                                           e->offset_B, 32, &src, NULL))
             ok = false;
          else
-            memcpy(tex[i], (const uint8_t *)set->mapped_ptr + e->offset_B, 32);
+            memcpy(tex[i], src, 32);
       }
       for (unsigned i = 0; ok && i < t->sampler_count; ++i) {
          const struct agx_g18g_table_entry *e = &t->samplers[i];
-         const struct hk_descriptor_set *set =
-            e->set < HK_MAX_SETS ? descriptors->sets[e->set] : NULL;
+         const uint8_t *src;
+         bool native_sampler_indices;
          uint16_t published;
-         if (!set || !set->mapped_ptr || e->offset_B > set->size ||
-             set->size - e->offset_B < sizeof(published) ||
-             (set->layout->vk.flags &
-              VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)) {
+         if (!hk_g18g_descriptor_set_slice(dev->dev.chip, descriptors, e->set,
+                                           e->offset_B, sizeof(published), &src,
+                                           &native_sampler_indices)) {
             ok = false;
             break;
          }
-         memcpy(&published, (const uint8_t *)set->mapped_ptr + e->offset_B,
-                sizeof(published));
+         memcpy(&published, src, sizeof(published));
          if (e->clamp_0) {
             if ((int16_t)published < 0)
                continue;
             published &= HK_BORDER_IS_INT_BIT - 1;
          }
-         const uint16_t native = hk_sampler_heap_index(
-            set->layout->native_sampler_indices, published);
+         const uint16_t native =
+            hk_sampler_heap_index(native_sampler_indices, published);
          if (native >= dev->samplers.table.alloc) {
             ok = false;
             break;
@@ -3767,8 +3872,22 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
-      const uint64_t write_state = hk_pool_upload(
-         cmd, hk_g18g_write_state1, sizeof(hk_g18g_write_state1), 32);
+      /* Use the Gen5 texel-fetch sampler (clamp-to-border transparent black)
+       * for shaders that perform image loads so out-of-bounds reads return
+       * (0, 0, 0, 1) rather than clamping to the edge texel; write-only
+       * storage images retain the native write-state record. */
+      struct hk_native_sampler_descriptor txf;
+      const void *state1 = hk_g18g_write_state1;
+      size_t state1_size = sizeof(hk_g18g_write_state1);
+      if (!s->info.agx3_storage_image.write_only) {
+         if (!hk_pack_native_txf_sampler(dev->dev.chip, &txf)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return;
+         }
+         state1 = &txf;
+         state1_size = sizeof(txf);
+      }
+      const uint64_t write_state = hk_pool_upload(cmd, state1, state1_size, 32);
       const uint64_t pointers[2] = {set_address + pbe_offset, write_state};
       texture_pointers =
          write_state ? hk_pool_upload(cmd, pointers, sizeof(pointers), 8) : 0;
@@ -3835,10 +3954,91 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       .program_va = program_t.gpu, .shader_va = shader_va,
    };
    struct agx3_compute_program launch;
-   bool generated;
+   bool generated = false;
+   bool g18_cached_hit = false;
+
+   struct g18_cs_cache_key {
+      uint64_t shader_va;
+      uint32_t shader_binary_size;
+      uint32_t scratch_size;
+      uint32_t compiler_d;
+      uint32_t threadgroup_memory_size_B;
+      uint32_t usc_clusters;
+      uint16_t nr_gprs;
+      uint8_t flags;
+      uint8_t range_count;
+      uint16_t start_halfs[AGX3D_IOTO_PATCH_MAX_RANGES];
+      uint16_t size_halfs[AGX3D_IOTO_PATCH_MAX_RANGES];
+      uint32_t hi[AGX3D_IOTO_PATCH_MAX_RANGES];
+   };
+   struct g18_cs_cache_entry {
+      struct g18_cs_cache_key key;
+      struct agx3d_ioto_range_patch patch;
+      uint16_t len;
+      uint8_t valid;
+      uint8_t bytes[1024];
+   };
+   struct g18_cs_cache {
+      struct g18_cs_cache_entry entries[32];
+      unsigned next;
+   };
+   struct g18_cs_cache *g18_cs_cache = NULL;
+   struct g18_cs_cache_key ckey;
+   uint64_t range_addrs[AGX3D_IOTO_PATCH_MAX_RANGES];
+   uint16_t range_sizes[AGX3D_IOTO_PATCH_MAX_RANGES];
+   bool ccache_eligible = false;
+
    if (g18) {
       hk_m5_compute_program_desc_set_device(dev, &desc);
-      generated = agx3_g18g_compute_program_generate(&desc, &program);
+      ccache_eligible = !desc.cprog_inputs &&
+                        desc.constant_program.code_size == 0 &&
+                        range_count <= AGX3D_IOTO_PATCH_MAX_RANGES;
+      if (ccache_eligible) {
+         for (unsigned r = 0; r < range_count; ++r) {
+            range_addrs[r] = ranges[r].address;
+            range_sizes[r] = ranges[r].size_halfs;
+         }
+         ccache_eligible = agx3d_ioto_ranges_patch_eligible(
+            range_addrs, range_sizes, range_count);
+      }
+      if (ccache_eligible) {
+         g18_cs_cache = hk_g18_cs_cache_get(sizeof(*g18_cs_cache));
+         ccache_eligible = g18_cs_cache != NULL;
+      }
+      if (ccache_eligible) {
+         memset(&ckey, 0, sizeof(ckey));
+         ckey.shader_va = desc.shader_va;
+         ckey.shader_binary_size = desc.shader_binary_size;
+         ckey.scratch_size = desc.scratch_size;
+         ckey.compiler_d = desc.compiler_d;
+         ckey.threadgroup_memory_size_B = desc.threadgroup_memory_size_B;
+         ckey.usc_clusters = desc.usc_clusters;
+         ckey.nr_gprs = desc.nr_gprs;
+         ckey.flags = desc.compiler_d_valid ? 1u : 0u;
+         ckey.range_count = (uint8_t)range_count;
+         for (unsigned r = 0; r < range_count; ++r) {
+            ckey.start_halfs[r] = ranges[r].start_halfs;
+            ckey.size_halfs[r] = ranges[r].size_halfs;
+            ckey.hi[r] = (uint32_t)(ranges[r].address >> 32);
+         }
+         for (unsigned e = 0; e < 32; ++e) {
+            const struct g18_cs_cache_entry *ce = &g18_cs_cache->entries[e];
+            if (ce->valid && ce->len <= sizeof(program.bytes) &&
+                !memcmp(&ce->key, &ckey, sizeof(ckey)) &&
+                agx3d_ioto_ranges_match_patch(&ce->patch, range_addrs,
+                                              range_count)) {
+               memcpy(program.bytes, ce->bytes, ce->len);
+               agx3d_ioto_apply_range_patch(program.bytes, &ce->patch,
+                                            range_addrs);
+               program.length = ce->len;
+               generated = true;
+               g18_cached_hit = true;
+               break;
+            }
+         }
+      }
+      if (!g18_cached_hit)
+         generated = agx3_g18g_compute_program_generate(&desc, &program);
    } else {
       generated = hk_m5_compute_program_generate(dev, &desc, &program);
    }
@@ -3849,7 +4049,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
-   if (g18) {
+   if (g18 && !g18_cached_hit) {
       struct util_dynarray code;
       util_dynarray_init(&code, NULL);
       memcpy(util_dynarray_grow_bytes(&code, 1, program.length),
@@ -3872,6 +4072,21 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                    why ? why : "too long", at);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
+      }
+      if (ccache_eligible &&
+          program.length <= sizeof(g18_cs_cache->entries[0].bytes)) {
+         struct agx3d_ioto_range_patch patch;
+         if (agx3d_ioto_build_range_patch(program.bytes, program.length,
+                                          range_addrs, range_sizes,
+                                          range_count, &patch)) {
+            struct g18_cs_cache_entry *ce =
+               &g18_cs_cache->entries[g18_cs_cache->next++ & 31u];
+            ce->key = ckey;
+            ce->patch = patch;
+            ce->len = (uint16_t)program.length;
+            memcpy(ce->bytes, program.bytes, program.length);
+            ce->valid = 1;
+         }
       }
    }
    memcpy(program_t.cpu, program.bytes, program.length);
@@ -6100,7 +6315,7 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                                  selected->b.info.launch_size[1],
                                  selected->b.info.launch_size[2]);
    } else if (!agx_is_indirect(grid) && !in_threads &&
-              agx_chip_is_agx3_single_die(hk_cmd_buffer_device(cmd)->dev.chip) &&
+              hk_chip_coalesces_workgroups(hk_cmd_buffer_device(cmd)->dev.chip) &&
               (selected->info.agx3_root_reads & HK_ROOT_PROVEN_WG_COALESCE_SAFE) &&
               !selected->b.info.uses_ray_traversal && !selected->b.info.local_size &&
               !selected->b.info.scratch_size &&
@@ -6335,7 +6550,7 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
           * dispatches. */
          fast->wg_coalesce_eligible =
             !s->b.info.launch_size[0] &&
-            agx_chip_is_agx3_single_die(dev->dev.chip) &&
+            hk_chip_coalesces_workgroups(dev->dev.chip) &&
             (s->info.agx3_root_reads & HK_ROOT_PROVEN_WG_COALESCE_SAFE) != 0 &&
             !s->b.info.local_size && !s->b.info.scratch_size &&
             !s->b.info.agx3_spectpr_scratch_size && !s->b.info.uses_matrix16;
