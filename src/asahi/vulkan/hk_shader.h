@@ -1270,6 +1270,16 @@ hk_m5_vs_cprog_beside_main_tps(enum agx_chip chip, uint64_t features, bool hw,
           stage == MESA_SHADER_VERTEX && !agx3_gen1_fragment_rq;
 }
 
+/* Complete graphics pipelines without a fragment shader cannot consume user
+ * varyings (VAR0..VAR31) and can fix an empty interpolation contract so UVS
+ * outputs stay on immediate-index UVSW: every AGX3 path chip (native AGX3,
+ * M5, and G18G). */
+static inline bool
+hk_chip_prune_fragmentless_varyings(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}
+
 static inline enum agx_robustness_level
 hk_vertex_robustness_from_vk(VkPipelineRobustnessBufferBehaviorEXT behavior)
 {
