@@ -18,6 +18,7 @@
 #include "agx_bo.h"
 #include "agx_chip_caps.h"
 #include "agx_device.h"
+#include "asahi/lib/agx_device_aurora.h"
 #include "agx_pack.h"
 #include "asahi/genxml/agx3_cmdstream.h"
 #include "agx_vdm_hal200_bind_tail_core.h"
@@ -716,8 +717,7 @@ asahi_append_fragment_attachments(struct hk_device *dev,
                                   struct util_dynarray *payload,
                                   const struct hk_cs *cs)
 {
-   /* See asahi_append_compute_attachments(). */
-   if (!agx_chip_native_or_g18g(dev->dev.chip))
+   if (!agx_uses_fragment_attachments(&dev->dev))
       return;
 
    const struct hk_drm_attachment_set *set = &cs->fragment_attachments;
@@ -2546,6 +2546,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const bool check_render_rq =
       dev->gen1_native_graphics_rq || dev->gen1_native_fragment_rq;
    const bool native_attachments = agx_chip_native_or_g18g(dev->dev.chip);
+   const bool fragment_attachments = agx_uses_fragment_attachments(&dev->dev);
    const bool has_compute_res =
       agx_chip_g17_m5(dev->dev.chip) &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES);
@@ -2575,7 +2576,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                                  (has_g18_render_res
                                      ? sizeof(struct drm_asahi_cmd_render_g18)
                                      : sizeof(struct drm_asahi_cmd_render_staged));
-            if (native_attachments) {
+            if (fragment_attachments) {
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
                   MIN2(cs->fragment_attachments.count,

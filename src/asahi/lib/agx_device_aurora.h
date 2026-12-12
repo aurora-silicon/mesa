@@ -38,6 +38,16 @@ struct agx_aurora_v2_state {
    void *ioctl_user;
 };
 
+/* Aurora uses the fragment spans to order overlapping renders on M5.
+ * Compute attachments remain a separate firmware facility. */
+static inline bool
+agx_uses_fragment_attachments(const struct agx_device *dev)
+{
+   return agx_chip_native_or_g18g(dev->chip) ||
+          (dev->aurora_v2 &&
+           (dev->aurora_v2->info.feat_compat & DRM_AURORA_FEAT_RENDER_ATTACHMENTS));
+}
+
 extern const agx_device_ops_t agx_aurora_v2_ops;
 
 bool agx_aurora_v2_open_device(struct agx_device *dev);

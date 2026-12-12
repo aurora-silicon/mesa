@@ -1474,6 +1474,20 @@ test_render_resources_v2(void)
 static void
 test_render_attachments(void)
 {
+   /* G17S follows the queried capability. Stock HAL300 never sent spans. */
+   struct agx_aurora_v2_state backend = {0};
+   struct agx_device probe = {.chip = AGX_CHIP_G17S};
+   assert(!agx_uses_fragment_attachments(&probe));
+   probe.aurora_v2 = &backend;
+   assert(!agx_uses_fragment_attachments(&probe));
+   backend.info.feat_compat = DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
+   assert(agx_uses_fragment_attachments(&probe));
+   probe.aurora_v2 = NULL;
+   probe.chip = AGX_CHIP_G17P;
+   assert(agx_uses_fragment_attachments(&probe));
+   probe.chip = AGX_CHIP_G18G;
+   assert(agx_uses_fragment_attachments(&probe));
+
    struct agx_device dev;
    struct drm_aurora_queue_progress progress;
    uint8_t ring_buf[TEST_RING_BYTES];
