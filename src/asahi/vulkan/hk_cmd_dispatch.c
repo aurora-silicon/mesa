@@ -6315,7 +6315,7 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                                  selected->b.info.launch_size[1],
                                  selected->b.info.launch_size[2]);
    } else if (!agx_is_indirect(grid) && !in_threads &&
-              agx_chip_is_agx3_single_die(hk_cmd_buffer_device(cmd)->dev.chip) &&
+              hk_chip_coalesces_workgroups(hk_cmd_buffer_device(cmd)->dev.chip) &&
               (selected->info.agx3_root_reads & HK_ROOT_PROVEN_WG_COALESCE_SAFE) &&
               !selected->b.info.uses_ray_traversal && !selected->b.info.local_size &&
               !selected->b.info.scratch_size &&
@@ -6550,7 +6550,7 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
           * dispatches. */
          fast->wg_coalesce_eligible =
             !s->b.info.launch_size[0] &&
-            agx_chip_is_agx3_single_die(dev->dev.chip) &&
+            hk_chip_coalesces_workgroups(dev->dev.chip) &&
             (s->info.agx3_root_reads & HK_ROOT_PROVEN_WG_COALESCE_SAFE) != 0 &&
             !s->b.info.local_size && !s->b.info.scratch_size &&
             !s->b.info.agx3_spectpr_scratch_size && !s->b.info.uses_matrix16;
