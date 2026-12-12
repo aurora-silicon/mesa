@@ -18449,7 +18449,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    bool need_border_source = false;
    bool border_emulating = false;
    const bool allow_lazy_border =
-      agx_chip_native_or_m5(dev->dev.chip) ||
+      agx_chip_agx3_path(dev->dev.chip) ||
       (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2 &&
        (twin_of ||
         !hk_layouts_have_late_sampled_descriptors(info->set_layout_count,
