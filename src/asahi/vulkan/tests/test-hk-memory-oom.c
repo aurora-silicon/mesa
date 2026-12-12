@@ -1018,6 +1018,25 @@ main(void)
    assert(hk_AllocateMemory(hk_device_to_handle(dev), &cached_export_alloc,
                             &allocator, &memory) ==
           VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   /* A zero-initialized cached allocation must not reuse a cached BO:
+    * clearing it is a CPU memset the GPU-side cache never snoops, so the
+    * BO takes AGX_BO_NO_CACHE and comes from fresh kernel-zeroed pages. */
+   const VkMemoryAllocateFlagsInfo zero_init = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+      .flags = VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT,
+   };
+   const VkMemoryAllocateInfo cached_zero_alloc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &zero_init,
+      .allocationSize = MIB,
+      .memoryTypeIndex = 2,
+   };
+   assert(hk_AllocateMemory(hk_device_to_handle(dev), &cached_zero_alloc,
+                            &allocator, &memory) == VK_SUCCESS);
+   struct agx_bo *cz_bo = hk_device_memory_from_handle(memory)->bo;
+   assert(cz_bo->flags & AGX_BO_CACHED);
+   assert(cz_bo->flags & AGX_BO_NO_CACHE);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    /* Ordinary type-0 stays uncached alongside the advertised type. */
    assert(alloc(dev, MIB, &memory) == VK_SUCCESS);
    assert(!(hk_device_memory_from_handle(memory)->bo->flags & AGX_BO_CACHED));

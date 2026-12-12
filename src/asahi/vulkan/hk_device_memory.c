@@ -621,6 +621,11 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          flags |= AGX_BO_ZERO_ON_REUSE;
       if (cached_binds)
          flags |= AGX_BO_CACHED;
+      /* Clearing a reused BO is a CPU memset that cached GPU mappings do
+       * not snoop: a zero-initialized cached allocation needs fresh
+       * kernel-zeroed pages, never a cache-reused BO. */
+      if (flags & AGX_BO_CACHED && flags & AGX_BO_ZERO_ON_REUSE)
+         flags |= AGX_BO_NO_CACHE;
 
       /* Capture/replay memory is never cached (agx_bo_create_at()). */
       const bool capture_replay =
