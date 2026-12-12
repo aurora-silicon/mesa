@@ -1294,10 +1294,9 @@ hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
       _mesa_blake3_update(&blake3_ctx, &is_multiview, sizeof(is_multiview));
    }
 
-   /* AGX3 (native and M5) removes user varyings from fragmentless pipelines,
-    * and every AGX3-path chip leaves the default layer out of a fragmentless
-    * pipeline's vertex shader, so the same pre-rasterization shader compiles
-    * differently for a library. */
+   /* Every AGX3-path chip removes user varyings and omits the default layer
+    * from fragmentless pipelines, so the same pre-rasterization shader
+    * compiles differently for a library. */
    if (agx_chip_agx3_path(((struct hk_physical_device *)device)->dev.chip) &&
        !(stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
       const bool no_fragment_shader = hk_pipeline_has_no_fragment_shader(state);
@@ -21157,7 +21156,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
     *
     * Do not apply this to pipeline libraries: their pre-raster shader can be
     * linked with a fragment library later. */
-   if (agx_chip_native_or_m5(dev->dev.chip) && shader_count > 0 &&
+   if (hk_chip_prune_fragmentless_varyings(dev->dev.chip) && shader_count > 0 &&
        hk_pipeline_has_no_fragment_shader(state)) {
       nir_shader *last = shaders[shader_count - 1];
       if (last->info.stage <= MESA_SHADER_GEOMETRY)
@@ -21229,7 +21228,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    /* Only a complete pipeline known to have no fragment shader can fix an
     * empty interpolation contract. A pre-raster library or shader object
     * must retain draw-time UVS indices for its eventual fragment consumer. */
-   if (agx_chip_native_or_m5(dev->dev.chip) && shader_count > 0 &&
+   if (hk_chip_prune_fragmentless_varyings(dev->dev.chip) && shader_count > 0 &&
        hk_pipeline_has_no_fragment_shader(state)) {
       nir_shader *last = shaders[shader_count - 1];
       if (last->info.stage <= MESA_SHADER_GEOMETRY) {

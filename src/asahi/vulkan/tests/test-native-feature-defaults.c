@@ -219,12 +219,18 @@ main(void)
    /* Background programs skip spilled attachment clears on every AGX3 path
     * (including G18G), so hk_begin_rendering() must emit draw-based clears
     * for spilled attachments on those exact same chips. */
-   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i) {
       assert(hk_chip_clears_spilled_attachments_by_draw(elide_chips[i]));
+      assert(hk_chip_prune_fragmentless_varyings(elide_chips[i]));
+   }
    assert(hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G18G));
+   assert(hk_chip_prune_fragmentless_varyings(AGX_CHIP_G18G));
    assert(!hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G13G));
    assert(!hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G14X));
    assert(!hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G15P));
+   assert(!hk_chip_prune_fragmentless_varyings(AGX_CHIP_G13G));
+   assert(!hk_chip_prune_fragmentless_varyings(AGX_CHIP_G14X));
+   assert(!hk_chip_prune_fragmentless_varyings(AGX_CHIP_G15P));
 
    /* Native AGX3 (Gen9: G15/G16/G17P), G17G (M5), and G18G (M6) derive
     * border color swizzling from the VkImageView without requiring a sampler
