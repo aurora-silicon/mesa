@@ -20,12 +20,17 @@
 #include "agx_nir.h"
 #include "compiler/nir/nir.h"
 
-#define AGX_BCSEL_GUARD_MAX 64
+/* Bound the fact set and the work spent expanding boolean expression trees.
+ * Stopping early only loses opportunities to fold.
+ */
+#define AGX_BCSEL_GUARD_MAX       64
+#define AGX_BCSEL_GUARD_MAX_DEPTH 4
 
 /* Each fact packs (cond->index << 1) | (uint32_t)val. */
 struct agx_bcsel_guard_set {
    uint32_t facts[AGX_BCSEL_GUARD_MAX];
    uint8_t count;
+   bool conflicting;
 };
 
 static inline bool
@@ -46,6 +51,9 @@ static inline bool
 agx_bcsel_guard_lookup(const struct agx_bcsel_guard_set *set,
                        const nir_def *cond, bool *val)
 {
+   if (set->conflicting)
+      return false;
+
    if (agx_bcsel_guard_lookup_raw(set, cond, val))
       return true;
 
@@ -66,20 +74,27 @@ static void
 agx_bcsel_guard_add(struct agx_bcsel_guard_set *set, const nir_def *cond,
                     bool val, unsigned depth)
 {
-   if (!cond || cond->bit_size != 1 || cond->num_components != 1)
+   if (set->conflicting || !cond || cond->bit_size != 1 ||
+       cond->num_components != 1)
       return;
 
-   const uint32_t idx = cond->index;
-   for (unsigned i = 0; i < set->count; ++i) {
-      if ((set->facts[i] >> 1) == idx)
-         return;
+   bool known;
+   if (agx_bcsel_guard_lookup_raw(set, cond, &known)) {
+      /* A contradictory guard describes an unobservable use. Don't pick
+       * an arm based on which fact we happened to visit first.
+       */
+      set->conflicting = known != val;
+      return;
    }
 
-   if (set->count < AGX_BCSEL_GUARD_MAX)
-      set->facts[set->count++] = (idx << 1) | (uint32_t)val;
+   if (set->count == AGX_BCSEL_GUARD_MAX)
+      return;
+
+   set->facts[set->count++] = (cond->index << 1) | (uint32_t)val;
 
    nir_instr *def_instr = nir_def_instr((nir_def *)cond);
-   if (depth >= 4 || def_instr->type != nir_instr_type_alu)
+   if (depth >= AGX_BCSEL_GUARD_MAX_DEPTH ||
+       def_instr->type != nir_instr_type_alu)
       return;
 
    const nir_alu_instr *alu = nir_instr_as_alu(def_instr);
@@ -159,6 +174,16 @@ static inline void
 agx_bcsel_guard_intersect(struct agx_bcsel_guard_set *dst,
                           const struct agx_bcsel_guard_set *src)
 {
+   /* An unobservable use can't constrain the other uses. If all uses
+    * conflict, keep the marker so lookup cannot select either arm.
+    */
+   if (src->conflicting)
+      return;
+   if (dst->conflicting) {
+      *dst = *src;
+      return;
+   }
+
    unsigned out = 0;
    for (unsigned i = 0; i < dst->count; ++i) {
       const uint32_t f = dst->facts[i];
@@ -173,18 +198,10 @@ agx_bcsel_guard_intersect(struct agx_bcsel_guard_set *dst,
 }
 
 static inline bool
-agx_alu_pure_for_bcsel_guard(const nir_alu_instr *alu)
+agx_has_scalar_guard(const nir_alu_instr *alu)
 {
-   switch (alu->op) {
-   case nir_op_idiv:
-   case nir_op_udiv:
-   case nir_op_imod:
-   case nir_op_umod:
-   case nir_op_irem:
-      return false;
-   default:
-      return true;
-   }
+   return alu->op == nir_op_bcsel && alu->src[0].src.ssa->bit_size == 1 &&
+          alu->src[0].src.ssa->num_components == 1;
 }
 
 static inline bool
@@ -202,7 +219,7 @@ agx_def_is_zero_pressure(const nir_def *d)
 static void
 agx_collect_cf_guards(nir_block *block, struct agx_bcsel_guard_set *out)
 {
-   out->count = 0;
+   *out = (struct agx_bcsel_guard_set){0};
    nir_cf_node *node = &block->cf_node;
    while (node->parent && node->parent->type != nir_cf_node_function) {
       if (node->parent->type == nir_cf_node_if) {
@@ -230,25 +247,48 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
          continue;
       }
 
-      struct agx_bcsel_guard_set *guards =
-         calloc(impl->ssa_alloc, sizeof(*guards));
+      struct agx_bcsel_guard_set *guards = NULL;
+      unsigned capacity = 0;
 
       nir_foreach_block(block, impl) {
+         /* SSA indices are consecutive within each block. Only ALU uses
+          * in this block consult the table, so reuse it across blocks.
+          */
+         unsigned first = UINT_MAX, last = 0;
+         bool candidate = false;
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            first = MIN2(first, alu->def.index);
+            last = alu->def.index;
+            candidate |= agx_has_scalar_guard(alu);
+         }
+
+         if (!candidate)
+            continue;
+
+         unsigned size = last - first + 1;
+         if (size > capacity) {
+            free(guards);
+            guards = calloc(size, sizeof(*guards));
+            if (!guards)
+               break;
+            capacity = size;
+         }
+
          struct agx_bcsel_guard_set cf_guards;
          agx_collect_cf_guards(block, &cf_guards);
 
-         /* Pass 1 (reverse): compute the exact guard set holding across all
-          * uses of each intra-block pure ALU definition so Pass 2 knows which
-          * bcsels are completely eliminated vs. surviving. */
+         /* Walk backwards so the set for every local ALU use is initialized
+          * before its sources. An escape retains only enclosing guards.
+          */
          nir_foreach_instr_reverse(instr, block) {
             if (instr->type != nir_instr_type_alu)
                continue;
 
             nir_alu_instr *alu = nir_instr_as_alu(instr);
-            if (!agx_alu_pure_for_bcsel_guard(alu))
-               continue;
-
-            struct agx_bcsel_guard_set g;
+            struct agx_bcsel_guard_set g = {0};
             bool first_use = true;
             bool escaped = false;
             nir_foreach_use_including_if(use_src, &alu->def) {
@@ -263,14 +303,9 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                   break;
                }
                nir_alu_instr *use_alu = nir_instr_as_alu(use_instr);
-               if (!agx_alu_pure_for_bcsel_guard(use_alu)) {
-                  escaped = true;
-                  break;
-               }
-               struct agx_bcsel_guard_set eg = guards[use_alu->def.index];
-               if (use_alu->op == nir_op_bcsel &&
-                   use_alu->src[0].src.ssa->bit_size == 1 &&
-                   use_alu->src[0].src.ssa->num_components == 1) {
+               struct agx_bcsel_guard_set eg =
+                  guards[use_alu->def.index - first];
+               if (agx_has_scalar_guard(use_alu)) {
                   nir_alu_src *asrc = container_of(use_src, nir_alu_src, src);
                   unsigned src_idx = asrc - use_alu->src;
                   if (src_idx == 1 || src_idx == 2) {
@@ -283,61 +318,34 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                   first_use = false;
                } else {
                   agx_bcsel_guard_intersect(&g, &eg);
-                  if (g.count <= cf_guards.count) {
-                     bool all_in_cf = true;
-                     for (unsigned k = 0; k < g.count; ++k) {
-                        bool found = false;
-                        for (unsigned j = 0; j < cf_guards.count; ++j) {
-                           if (cf_guards.facts[j] == g.facts[k]) {
-                              found = true;
-                              break;
-                           }
-                        }
-                        if (!found) {
-                           all_in_cf = false;
-                           break;
-                        }
-                     }
-                     if (all_in_cf) {
-                        g = cf_guards;
-                        break;
-                     }
-                  }
+                  /* Every use starts with the enclosing facts and only
+                   * adds to them. Once only those facts remain, another
+                   * use (even an escape) cannot shrink the intersection.
+                   */
+                  if (!g.conflicting && g.count == cf_guards.count)
+                     break;
                }
             }
             if (escaped || first_use)
                g = cf_guards;
-            guards[alu->def.index] = g;
+            guards[alu->def.index - first] = g;
          }
 
-         /* Pass 2 (forward): eliminate bcsels whose condition is proven across
-          * all uses (cannot duplicate live ranges), and rewrite ALU sources
-          * reading a bcsel when the bcsel dies across all uses or the selected
-          * arm is zero-pressure (const/undef/preamble). */
+         /* A forward walk eliminates proven selects before their users. */
          nir_foreach_instr_safe(instr, block) {
             if (instr->type != nir_instr_type_alu)
                continue;
 
             nir_alu_instr *alu = nir_instr_as_alu(instr);
-            if (!agx_alu_pure_for_bcsel_guard(alu))
-               continue;
+            const struct agx_bcsel_guard_set *g =
+               &guards[alu->def.index - first];
 
-            if (alu->op == nir_op_bcsel &&
-                alu->src[0].src.ssa->bit_size == 1 &&
-                alu->src[0].src.ssa->num_components == 1) {
+            if (agx_has_scalar_guard(alu)) {
                bool val;
-               if (agx_bcsel_guard_lookup(&guards[alu->def.index],
-                                          alu->src[0].src.ssa, &val)) {
-                  nir_alu_src *arm = &alu->src[val ? 1 : 2];
-                  bool ident =
-                     arm->src.ssa->num_components == alu->def.num_components;
-                  for (unsigned c = 0; c < alu->def.num_components && ident;
-                       ++c) {
-                     if (arm->swizzle[c] != c)
-                        ident = false;
-                  }
-                  if (ident) {
-                     nir_def_rewrite_uses(&alu->def, arm->src.ssa);
+               if (agx_bcsel_guard_lookup(g, alu->src[0].src.ssa, &val)) {
+                  unsigned arm = val ? 1 : 2;
+                  if (nir_alu_has_trivial_src(alu, arm)) {
+                     nir_def_rewrite_uses(&alu->def, alu->src[arm].src.ssa);
                      nir_instr_remove(&alu->instr);
                      impl_progress = true;
                      continue;
@@ -345,46 +353,35 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                }
             }
 
-            struct agx_bcsel_guard_set g = guards[alu->def.index];
             unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
             for (unsigned s = 0; s < num_inputs; ++s) {
-               struct agx_bcsel_guard_set eg = g;
-               if (alu->op == nir_op_bcsel && (s == 1 || s == 2) &&
-                   alu->src[0].src.ssa->bit_size == 1 &&
-                   alu->src[0].src.ssa->num_components == 1) {
+               nir_alu_src *src = &alu->src[s];
+               if (!nir_def_is_alu(src->src.ssa))
+                  continue;
+               nir_alu_instr *sel = nir_def_as_alu(src->src.ssa);
+               if (!agx_has_scalar_guard(sel) || sel->instr.block != block)
+                  continue;
+
+               struct agx_bcsel_guard_set eg = *g;
+               if (agx_has_scalar_guard(alu) && (s == 1 || s == 2))
                   agx_bcsel_guard_add(&eg, alu->src[0].src.ssa, s == 1, 0);
-               }
-               if (eg.count == 0)
+
+               bool val;
+               if (!agx_bcsel_guard_lookup(&eg, sel->src[0].src.ssa, &val))
+                  continue;
+
+               /* This select survived, possibly because of a swizzle.
+                * Bypass only arms that cannot extend a live range.
+                */
+               nir_alu_src *arm = &sel->src[val ? 1 : 2];
+               if (!agx_def_is_zero_pressure(arm->src.ssa))
                   continue;
 
                unsigned comps = nir_ssa_alu_instr_src_components(alu, s);
-               for (unsigned hops = 0; hops < 16; ++hops) {
-                  nir_def *cur = alu->src[s].src.ssa;
-                  nir_instr *ci = nir_def_instr(cur);
-                  if (ci->type != nir_instr_type_alu)
-                     break;
-                  nir_alu_instr *sel = nir_instr_as_alu(ci);
-                  if (sel->op != nir_op_bcsel || sel->instr.block != block)
-                     break;
-                  const nir_def *sel_cond = sel->src[0].src.ssa;
-                  if (sel_cond->bit_size != 1 || sel_cond->num_components != 1)
-                     break;
-                  bool val;
-                  if (!agx_bcsel_guard_lookup(&eg, sel_cond, &val))
-                     break;
-                  nir_alu_src *arm = &sel->src[val ? 1 : 2];
-                  bool dummy_val;
-                  bool sel_all_guarded = agx_bcsel_guard_lookup(
-                     &guards[sel->def.index], sel_cond, &dummy_val);
-                  if (!sel_all_guarded &&
-                      !agx_def_is_zero_pressure(arm->src.ssa))
-                     break;
-                  nir_src_rewrite(&alu->src[s].src, arm->src.ssa);
-                  for (unsigned c = 0; c < comps; ++c)
-                     alu->src[s].swizzle[c] =
-                        arm->swizzle[alu->src[s].swizzle[c]];
-                  impl_progress = true;
-               }
+               nir_src_rewrite(&src->src, arm->src.ssa);
+               for (unsigned c = 0; c < comps; ++c)
+                  src->swizzle[c] = arm->swizzle[src->swizzle[c]];
+               impl_progress = true;
             }
          }
       }
