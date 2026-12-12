@@ -3178,6 +3178,8 @@ struct hk_g17p_compute_launch_cache {
    uint64_t root_ptr;
    uint64_t texture_pointers;
    uint64_t non_push_generation;
+   uint64_t g18_cache_instance_id;
+   uint64_t g18_entry_gen;
    struct agx3_compute_program launch;
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
    uint8_t set_ids[HK_G17P_COMPUTE_MAX_RANGES];

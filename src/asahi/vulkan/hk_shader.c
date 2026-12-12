@@ -15617,12 +15617,13 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                        nir->info.stage == MESA_SHADER_VERTEX;
    /* An ordinary compute pipeline forms no preamble, so without copies
     * every thread loads its push data, dispatch base and descriptors from
-    * memory, one dependent load after another. On native AGX3 its launch
-    * copies them like a graphics stage's (hk_g17p_compute_uniform_ranges()),
-    * including meta compute pipelines; on M5 one with a native constant
-    * program does (hk_m5_compute_uniform_dma_ranges()). Compute-stage
-    * programs of graphics keep their own launch ABI; precompiled library
-    * helpers do not use this shader path. */
+    * memory, one dependent load after another. On native AGX3 and G18G its
+    * launch copies them like a graphics stage's
+    * (hk_g17p_compute_uniform_ranges()), including meta compute pipelines; on
+    * M5 one with a native constant program does
+    * (hk_m5_compute_uniform_dma_ranges()). Compute-stage programs of graphics
+    * keep their own launch ABI; precompiled library helpers do not use this
+    * shader path. */
    const bool cs_dma = sw_stage == MESA_SHADER_COMPUTE &&
                        nir->info.stage == MESA_SHADER_COMPUTE;
    const bool fs_dma = backend_key.no_preamble &&
@@ -15631,10 +15632,10 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool ms_dma = backend_key.no_preamble &&
                        sw_stage == MESA_SHADER_MESH && hw &&
                        nir->info.stage == MESA_SHADER_MESH;
-   if ((agx_chip_native_agx3(dev->dev.chip) &&
-        (fs_dma || vs_dma || cs_dma || ms_dma)) ||
+   if ((agx_chip_native_agx3(dev->dev.chip) && (fs_dma || vs_dma || ms_dma)) ||
        (agx_chip_g17_m5(dev->dev.chip) &&
-        (fs_dma || vs_dma || ms_dma || (cs_dma && m5_compute_cprog)))) {
+        (fs_dma || vs_dma || ms_dma || (cs_dma && m5_compute_cprog))) ||
+       (agx_chip_direct_compute_uniform_dma(dev->dev.chip) && cs_dma)) {
       backend_key.g17p_uniform_dma = true;
       backend_key.g17p_dma_root = root;
       if (vs_dma)
