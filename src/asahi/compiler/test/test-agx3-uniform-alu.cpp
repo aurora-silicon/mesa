@@ -2303,10 +2303,10 @@ TEST(AGX3UniformALU, M5IntegerSelectPromotesConstantAndCanonicalizesUniformCmp)
 
 TEST(AGX3UniformALU, M5HalfFcmpselPreservesSmallIntegerImmediate)
 {
-   /* 1. Verify AGX3C keeps inline 8-bit select immediates (including high
-    *    bytes 0x80 and 0xff, both select slots, and reversed imm-first
-    *    comparand) and packs byte-for-byte against agx3_alu_fcmp_select16_gpu1,
-    *    while G18G materializes them. */
+   /* 1. Verify AGX3C (including G18G) keeps inline 8-bit select immediates
+    *    (including high bytes 0x80 and 0xff, both select slots, and reversed
+    *    imm-first comparand) and packs byte-for-byte against
+    *    agx3_alu_fcmp_select16_gpu1. */
    const struct {
       bool reverse_cmp;
       bool imm_true;
@@ -2341,44 +2341,40 @@ TEST(AGX3UniformALU, M5HalfFcmpselPreservesSmallIntegerImmediate)
             tc.imm_true ? reg_sel : imm_sel, AGX_FCOND_LT);
          agx_materialize_agx3_alu_constants(b->shader);
          const unsigned imm_slot = tc.imm_true ? 2u : 3u;
-         if (!g18) {
-            ASSERT_EQ(sel->src[imm_slot].type, AGX_INDEX_IMMEDIATE);
-            EXPECT_EQ(sel->src[imm_slot].value, tc.sel_byte);
+         ASSERT_EQ(sel->src[imm_slot].type, AGX_INDEX_IMMEDIATE);
+         EXPECT_EQ(sel->src[imm_slot].value, tc.sel_byte);
 
-            sel->dest[0] = agx_register(0, AGX_SIZE_16);
-            if (tc.reverse_cmp) {
-               sel->src[1] = agx_register(2, AGX_SIZE_32);
-            } else {
-               sel->src[0] = agx_register(2, AGX_SIZE_32);
-               sel->src[1] = agx_register(4, AGX_SIZE_32);
-            }
-            sel->src[tc.imm_true ? 3u : 2u] = agx_register(6, AGX_SIZE_16);
-            agx_stop(b);
-
-            util_dynarray binary;
-            util_dynarray_init(&binary, mem);
-            ASSERT_TRUE(agx3_pack_binary(b->shader, &binary));
-
-            struct agx3_fsel32_gpu1_desc d = {};
-            d.dest = 0;
-            d.cmp0 = 2;
-            d.cmp1 = tc.reverse_cmp ? 0 : 4;
-            d.cmp1_immediate = tc.reverse_cmp;
-            d.sel_immediate[0] = tc.imm_true;
-            d.sel_immediate[1] = !tc.imm_true;
-            d.sel_integer = true;
-            d.sel[0] = tc.imm_true ? tc.sel_byte : 6;
-            d.sel[1] = tc.imm_true ? 6 : tc.sel_byte;
-            d.condition = tc.reverse_cmp ? AGX_FCOND_GT : AGX_FCOND_LT;
-            uint8_t expected[AGX3_ALU_MAX_LENGTH], expected_len = 0;
-            ASSERT_TRUE(agx3_alu_fcmp_select16_gpu1(&d, expected,
-                                                    &expected_len));
-            ASSERT_GE(binary.size, expected_len);
-            EXPECT_EQ(memcmp(binary.data, expected, expected_len), 0);
-            util_dynarray_fini(&binary);
+         sel->dest[0] = agx_register(0, AGX_SIZE_16);
+         if (tc.reverse_cmp) {
+            sel->src[1] = agx_register(2, AGX_SIZE_32);
          } else {
-            EXPECT_EQ(sel->src[imm_slot].type, AGX_INDEX_NORMAL);
+            sel->src[0] = agx_register(2, AGX_SIZE_32);
+            sel->src[1] = agx_register(4, AGX_SIZE_32);
          }
+         sel->src[tc.imm_true ? 3u : 2u] = agx_register(6, AGX_SIZE_16);
+         agx_stop(b);
+
+         util_dynarray binary;
+         util_dynarray_init(&binary, mem);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &binary));
+
+         struct agx3_fsel32_gpu1_desc d = {};
+         d.dest = 0;
+         d.cmp0 = 2;
+         d.cmp1 = tc.reverse_cmp ? 0 : 4;
+         d.cmp1_immediate = tc.reverse_cmp;
+         d.sel_immediate[0] = tc.imm_true;
+         d.sel_immediate[1] = !tc.imm_true;
+         d.sel_integer = true;
+         d.sel[0] = tc.imm_true ? tc.sel_byte : 6;
+         d.sel[1] = tc.imm_true ? 6 : tc.sel_byte;
+         d.condition = tc.reverse_cmp ? AGX_FCOND_GT : AGX_FCOND_LT;
+         uint8_t expected[AGX3_ALU_MAX_LENGTH], expected_len = 0;
+         ASSERT_TRUE(agx3_alu_fcmp_select16_gpu1(&d, expected,
+                                                 &expected_len));
+         ASSERT_GE(binary.size, expected_len);
+         EXPECT_EQ(memcmp(binary.data, expected, expected_len), 0);
+         util_dynarray_fini(&binary);
          ralloc_free(mem);
       }
    }
