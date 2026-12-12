@@ -1159,6 +1159,21 @@ agx_chip_native_or_g18g(enum agx_chip chip)
    return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G18G;
 }
 
+/* Chips whose ordinary compute shaders publish launch-time uniform DMA spans
+ * directly through the shared compute range builder
+ * (hk_g17p_compute_uniform_ranges()): native AGX3 and AGX3D+HAL300 (G18G).
+ * M5 (AGX3C+HAL300) instead routes compute uniform DMA through
+ * hk_m5_compute_uniform_dma_ranges() when a native constant program is built. */
+static inline bool
+agx_chip_direct_compute_uniform_dma(enum agx_chip chip)
+{
+   const struct agx_chip_info *info = agx_chip_info(chip);
+
+   return agx_chip_native_agx3(chip) ||
+          (info->encoding == AGX_ISA_ENCODING_AGX3D &&
+           info->cs_generation == AGX_CS_GENERATION_HAL300);
+}
+
 /* G17P or an M5 part. Not the other native chips and not G18G. */
 static inline bool
 agx_chip_g17p_or_m5(enum agx_chip chip)
@@ -1265,13 +1280,14 @@ agx_chip_has_ycbcr_image_arrays(enum agx_chip chip)
  * separateDepthStencilAttachmentAccess. Combined depth/stencil formats
  * (D16_UNORM_S8_UINT, D32_SFLOAT_S8_UINT) are always split into independent
  * depth and stencil planes (hk_split_depth_stencil()), and native AGX3
- * (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), and AGX3D (G18G) elide ZLS stores
- * on untouched and read-only aspects independently across all streams of a
- * pass. AGX2 still forces z_store/s_store in hk_pack_zls_control(). */
+ * (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), AGX3D (G18G), and hardware-verified
+ * G13G (M1) elide ZLS stores on untouched and read-only aspects independently
+ * across all streams of a pass; other AGX2 parts stay off until verified on
+ * hardware. */
 static inline bool
 agx_chip_has_separate_ds_attachment_access(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip);
+   return agx_chip_agx3_path(chip) || chip == AGX_CHIP_G13G;
 }
 
 /* Whether Borealis exposes VK_EXT_border_color_swizzle's
