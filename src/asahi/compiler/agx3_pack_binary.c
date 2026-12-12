@@ -12362,8 +12362,9 @@ agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
          return false;
    }
    /* G18G keeps its existing register-only compare-select forms untouched;
-    * route only uniform-bearing selects through the shared GPU1 form. */
-   if (ctx->key->dev.emit_agx3d && !any_uniform)
+    * route uniform-bearing and minifloat-select (fself32) selects through the
+    * shared GPU1 form. */
+   if (ctx->key->dev.emit_agx3d && !any_uniform && !I->fcmpsel_minifloat_select)
       return false;
    if (I->src[2].type == AGX_INDEX_IMMEDIATE &&
        I->src[3].type == AGX_INDEX_IMMEDIATE)
@@ -20324,6 +20325,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
           */
          if (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
              I->op == AGX_OPCODE_FCMPSEL &&
+             !I->fcmpsel_minifloat_select &&
              I->nr_dests == 1 && I->nr_srcs == 4 && !I->saturate &&
              !I->invert_cond &&
              (I->fcond == AGX_FCOND_EQ || I->fcond == AGX_FCOND_LT ||
@@ -20393,6 +20395,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
           */
          if (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
              I->op == AGX_OPCODE_FCMPSEL &&
+             !I->fcmpsel_minifloat_select &&
              I->nr_dests == 1 && I->nr_srcs == 4 && !I->saturate &&
              agx3_src_is_register(I->dest[0]) && !I->dest[0].memory &&
              agx_channels(I->dest[0]) == 1 &&
@@ -20622,6 +20625,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
           */
          if (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
              I->op == AGX_OPCODE_FCMPSEL &&
+             !I->fcmpsel_minifloat_select &&
              I->nr_dests == 1 && I->nr_srcs == 4 && !I->saturate &&
              agx3_vary_reg32(I->dest[0]) && agx_channels(I->dest[0]) == 1 &&
              ((agx3_vary_reg32(I->src[0]) &&
@@ -20843,6 +20847,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
           * that agx3_alu_fcmp_select_reg_imm() performs. */
          if ((enc == AGX_ISA_ENCODING_AGX3B || ctx->key->dev.emit_agx3d) &&
              I->op == AGX_OPCODE_FCMPSEL &&
+             !I->fcmpsel_minifloat_select &&
              I->nr_dests==1 && I->nr_srcs==4 &&
              agx3_src_is_register(I->dest[0]) && !I->dest[0].memory && agx_channels(I->dest[0])==1 &&
              (I->dest[0].size==AGX_SIZE_16 || I->dest[0].size==AGX_SIZE_32) &&
