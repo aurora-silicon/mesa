@@ -13398,13 +13398,14 @@ static bool agx3_nir_lower_uniform_dma(nir_shader *nir,
                                        const struct agx_shader_key *key,
                                        struct agx_shader_info *info);
 
-/* G18 has no admitted native quad or integer min/max/bitwise prefix encoding.
- * Under DenormFlushToZero(32), G18G also preserves fp32 denormals in native
- * whole-wave float reductions and scans, so lower fp32 fadd/fmul reduce and
- * scan through the shuffle/ALU path where agx_nir_lower_g18_ftz flushes every
- * input, intermediate, and result. Use the common activity-aware subgroup
- * algorithms, then let the normal AGX pass lower generated shuffles and
- * ballots. Other whole-subgroup native operations stay intact. */
+/* G18 has no admitted native non-quad clustered reduction or integer
+ * min/max/bitwise prefix encoding. Under DenormFlushToZero(32), G18G also
+ * preserves fp32 denormals in native float reductions and scans, so lower fp32
+ * fadd/fmul reduce and scan through the shuffle/ALU path where
+ * agx_nir_lower_g18_ftz flushes every input, intermediate, and result. Use the
+ * common activity-aware subgroup algorithms, then let the normal AGX pass lower
+ * generated shuffles and ballots. Native whole-subgroup operations, quad
+ * shuffles/broadcasts, and quad (cluster_size == 4) reductions stay intact. */
 static bool
 agx_g18_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
 {
@@ -13413,7 +13414,7 @@ agx_g18_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
    switch (intr->intrinsic) {
    case nir_intrinsic_reduce: {
       unsigned cluster = nir_intrinsic_cluster_size(intr);
-      if (cluster > 0 && cluster < 32)
+      if (cluster > 0 && cluster != 4 && cluster < 32)
          return true;
       if (ftz32 && intr->def.bit_size == 32) {
          nir_op op = nir_intrinsic_reduction_op(intr);
