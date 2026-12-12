@@ -4611,7 +4611,7 @@ agx_ilp_schedule(agx_context *ctx)
    ralloc_free(memctx);
 }
 
-#define AGX_HOIST_WINDOW 64
+/* Maximum number of instructions a load may hoist across by default. */
 
 static bool
 hoist_uniform_store_conflict(const agx_instr *store, const agx_instr *instr)
@@ -4829,7 +4829,7 @@ hoist_is_explicit_lod_sample(const agx_instr *I)
            I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN);
 }
 
-void
+bool
 agx_hoist_loads(agx_context *ctx)
 {
    const bool agx3 = ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding);
@@ -4837,6 +4837,10 @@ agx_hoist_loads(agx_context *ctx)
       agx3 && ctx->stage != MESA_SHADER_VERTEX;
    const bool hoist_tex = agx3 && !ctx->is_preamble;
    const unsigned chain_limit = agx3 ? 8u : 4u;
+   bool moved = false;
+   const unsigned hoist_window =
+      ctx->m5_hoist_window ? ctx->m5_hoist_window : AGX_HOIST_WINDOW;
+   ctx->m5_hoist_max_dist = 0;
 
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block_safe(block, I) {
@@ -4859,10 +4863,11 @@ agx_hoist_loads(agx_context *ctx)
 
          agx_instr *best_target = NULL;
          unsigned best_chain_len = 0;
+         unsigned best_dist = 0;
          unsigned n = 0;
 
          for (agx_instr *P = list_entry(I->link.prev, agx_instr, link);
-              &P->link != &block->instructions && n < AGX_HOIST_WINDOW;
+              &P->link != &block->instructions && n < hoist_window;
               P = list_entry(P->link.prev, agx_instr, link), ++n) {
 
             bool dep = false;
@@ -4897,9 +4902,12 @@ agx_hoist_loads(agx_context *ctx)
 
             best_target = P;
             best_chain_len = chain_len;
+            best_dist = n + 1;
          }
 
          if (best_target) {
+            moved = true;
+            ctx->m5_hoist_max_dist = MAX2(ctx->m5_hoist_max_dist, best_dist);
             for (int ci = (int)best_chain_len - 1; ci >= 0; --ci) {
                agx_remove_instruction(chain[ci]);
                list_addtail(&chain[ci]->link, &best_target->link);
@@ -4907,6 +4915,8 @@ agx_hoist_loads(agx_context *ctx)
          }
       }
    }
+
+   return moved;
 }
 
 static signed
