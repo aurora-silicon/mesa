@@ -278,6 +278,13 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
     * (agx_aurora_v2_vm_status_word()); no registration is needed. */
    if (info.feat_compat & DRM_AURORA_FEAT_VM_STATUS_ERROR)
       f |= DRM_ASAHI_FEATURE_VM_STATUS_MIRROR;
+   /* Ray queries in render stages and the queue's render scratch reservation,
+    * as stock reports them on the A18 Pro and Classic (RENDER_RAY_QUERY): it
+    * turns on native GEN1 ray queries and ray-tracing pipelines there.
+    * Compute ray queries (agx_compute_ray_query()) come with it, and alone
+    * on M5. */
+   if (info.feat_compat & DRM_AURORA_FEAT_RENDER_RAY_QUERY)
+      f |= DRM_ASAHI_FEATURE_RENDER_RAY_QUERY;
    p->features = f;
 
    return sizeof(*p);
@@ -607,7 +614,7 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
    if (_IOC_TYPE(cmd) == DRM_IOCTL_BASE &&
        _IOC_NR(cmd) == _IOC_NR(DRM_IOCTL_ASAHI_QUEUE_CREATE)) {
       struct drm_asahi_queue_create *in = req;
-      /* Aurora 3.1 accepts no queue flags, including ASYNC_SUBMIT. */
+      /* Aurora accepts no queue flags, including ASYNC_SUBMIT. */
       if (in->flags) {
          errno = EINVAL;
          return -1;
@@ -617,15 +624,6 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
       if (sz >= offsetof(struct drm_asahi_queue_create, compute_timeout_ms) +
                    sizeof(in->compute_timeout_ms))
          timeout_ms = in->compute_timeout_ms;
-      /* The 3.1 backend cannot reserve render ray-query scratch. Older
-       * kernels ignore the extension, so refuse it here as well.
-       */
-      if (sz >= offsetof(struct drm_asahi_queue_create, render_scs_layout) +
-                   sizeof(in->render_scs_layout) &&
-          (in->render_scs_layout[0] || in->render_scs_layout[1])) {
-         errno = EOPNOTSUPP;
-         return -1;
-      }
       struct drm_aurora_queue_create v2 = {
          .vm_id = in->vm_id,
          .priority = MIN2(in->priority, DRM_AURORA_PRIORITY_REALTIME),
@@ -633,6 +631,17 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
          .usc_exec_base = in->usc_exec_base,
          .ring_bytes = st->info.default_submit_ring_bytes,
       };
+      if (sz >= offsetof(struct drm_asahi_queue_create, render_scs_layout) +
+                   sizeof(in->render_scs_layout)) {
+         /* Older kernels can ignore the tail. Never drop a reservation. */
+         if ((in->render_scs_layout[0] || in->render_scs_layout[1]) &&
+             !(st->info.feat_compat & DRM_AURORA_FEAT_RENDER_RAY_QUERY)) {
+            errno = EOPNOTSUPP;
+            return -1;
+         }
+         memcpy(v2.render_scs_layout, in->render_scs_layout,
+                sizeof(v2.render_scs_layout));
+      }
       int ret = agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_QUEUE_CREATE, &v2);
       if (ret)
          return ret;
@@ -779,14 +788,122 @@ agx_aurora_v2_helper_is_empty(const struct drm_asahi_helper_program *helper)
    return !helper->binary && !helper->cfg && !helper->data;
 }
 
-/* Aurora 3.1 cannot encode compute intersector state or helper programs.
- * Stock drm/asahi also refuses a helper
- * on every tier aurora runs (g15/command.rs:511-512 and :579,
+/* A command's ray-query state as DRM_AURORA_SUB_RAY_QUERY carries it: the
+ * sub-block header and its struct drm_aurora_ray_query entries, one for a
+ * compute command, two (vertex, fragment) for a render. */
+struct agx_aurora_v2_ray_sub {
+   struct drm_aurora_sub_hdr hdr;
+   struct drm_aurora_ray_query rq[2];
+};
+
+/* The sub-block of `sub`'s first `count` entries when any is nonzero: its
+ * bytes, or 0 when the command traces no rays. A kernel without the feature
+ * bit `feat` takes no such state: -1 with EOPNOTSUPP, never a command that
+ * silently drops it. */
+static ssize_t
+agx_aurora_v2_ray_sub(const struct agx_aurora_v2_state *st, uint64_t feat,
+                      struct agx_aurora_v2_ray_sub *sub, unsigned count)
+{
+   static const struct drm_aurora_ray_query zero;
+   bool any = false;
+   for (unsigned i = 0; i < count; i++)
+      any |= memcmp(&sub->rq[i], &zero, sizeof(zero)) != 0;
+   if (!any)
+      return 0;
+   if (!(st->info.feat_compat & feat)) {
+      errno = EOPNOTSUPP;
+      return -1;
+   }
+   const size_t bytes =
+      sizeof(sub->hdr) + count * sizeof(struct drm_aurora_ray_query);
+   sub->hdr = (struct drm_aurora_sub_hdr){
+      .type = DRM_AURORA_SUB_RAY_QUERY,
+      .count = count,
+      .size_bytes = bytes,
+   };
+   return bytes;
+}
+
+/* A compute command's shader-context scratch and intersection tables (its
+ * scs_layout and the 48 bytes after prior_cdm, stock's layout) as
+ * DRM_AURORA_SUB_RAY_QUERY: see agx_aurora_v2_ray_sub(). */
+static ssize_t
+agx_aurora_v2_compute_ray(const struct agx_aurora_v2_state *st,
+                          const uint8_t *cmd, size_t size,
+                          struct agx_aurora_v2_ray_sub *sub)
+{
+   struct drm_asahi_cmd_compute_with_prior cp;
+   memset(&cp, 0, sizeof(cp));
+   memcpy(&cp, cmd, MIN2(size, sizeof(cp)));
+   memset(sub, 0, sizeof(*sub));
+   sub->rq[0] = (struct drm_aurora_ray_query){
+      .scs_layout = cp.scs_layout,
+      .auxiliary = cp.cdm_auxiliary_allocation,
+      .pad = cp.reserved,
+      .intersection_pool = cp.intersection_pool,
+      .intersection_pool_bytes = cp.intersection_pool_bytes,
+      .intersection_first = cp.intersection_first,
+      .intersection_count = cp.intersection_count,
+      .intersection_default_program = cp.intersection_default_program,
+      .intersection_default_control = cp.intersection_default_control,
+   };
+   return agx_aurora_v2_ray_sub(st, DRM_AURORA_FEAT_COMPUTE_RAY_QUERY, sub, 1);
+}
+
+/* A render's vertex and fragment ray-query stages as DRM_AURORA_SUB_RAY_QUERY:
+ * see agx_aurora_v2_ray_sub(). Only the layouts that carry them do: a plain
+ * or staged render as long as struct drm_asahi_cmd_render_with_ray_query, not
+ * one whose stage-prior or stage-prefix tail takes their place. */
+static ssize_t
+agx_aurora_v2_render_ray(const struct agx_aurora_v2_state *st,
+                         const uint8_t *cmd, size_t size,
+                         struct agx_aurora_v2_ray_sub *sub)
+{
+   struct drm_asahi_cmd_render_with_ray_query r;
+   memset(&r, 0, sizeof(r));
+   memset(sub, 0, sizeof(*sub));
+   memcpy(&r, cmd, MIN2(size, sizeof(r)));
+   const uint32_t flags = r.legacy.legacy.flags;
+   const bool carries =
+      (flags & DRM_ASAHI_RENDER_STAGE_PREFIXES)
+         ? size >= sizeof(struct drm_asahi_cmd_render_staged)
+         : !(flags & DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS) &&
+              size >= sizeof(r);
+   if (!carries)
+      return 0;
+   for (unsigned i = 0; i < 2; i++) {
+      const struct drm_asahi_render_ray_query_stage *in = &r.ray_query[i];
+      sub->rq[i] = (struct drm_aurora_ray_query){
+         .scs_layout = in->scs_layout,
+         .auxiliary = in->intersection_aux,
+         .pad = in->intersection_pad,
+         .intersection_pool = in->intersection_pool,
+         .intersection_pool_bytes = in->intersection_pool_bytes,
+         .intersection_first = in->intersection_first,
+         .intersection_count = in->intersection_count,
+         .intersection_default_program = in->intersection_default,
+         .intersection_default_control = in->intersection_default_control,
+      };
+   }
+   return agx_aurora_v2_ray_sub(st, DRM_AURORA_FEAT_RENDER_RAY_QUERY, sub, 2);
+}
+
+bool
+agx_aurora_v2_compute_ray_query(const struct agx_device *dev)
+{
+   return dev->aurora_v2 && (dev->aurora_v2->info.feat_compat &
+                             DRM_AURORA_FEAT_COMPUTE_RAY_QUERY);
+}
+
+/* Whether a render or compute command of the submission names a helper
+ * program. The drm/aurora packets carry none, and stock drm/asahi refuses
+ * one on every tier aurora runs (g15/command.rs:511-512 and :579,
  * g16/command.rs:550-559 and :1413-1421, g17/command.rs:897 and :1018):
  * dropping it would run the shader against scratch that nothing set up. A
  * malformed stream is left to the translation loop, which refuses it. */
 static bool
-agx_aurora_v2_unsupported_state(const uint8_t *ptr, const uint8_t *end)
+agx_aurora_v2_unsupported_state(const struct agx_aurora_v2_state *st,
+                                const uint8_t *ptr, const uint8_t *end)
 {
    while (ptr + sizeof(struct drm_asahi_cmd_header) <= end) {
       struct drm_asahi_cmd_header hdr;
@@ -805,11 +922,13 @@ agx_aurora_v2_unsupported_state(const uint8_t *ptr, const uint8_t *end)
       } else if (hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE) {
          struct drm_asahi_cmd_compute_with_prior c = {0};
          memcpy(&c, ptr, MIN2((size_t)hdr.size, sizeof(c)));
-         if (!agx_aurora_v2_helper_is_empty(&c.legacy.helper) ||
-             c.scs_layout || c.cdm_auxiliary_allocation || c.reserved ||
-             c.intersection_pool || c.intersection_pool_bytes ||
-             c.intersection_first || c.intersection_count ||
-             c.intersection_default_program || c.intersection_default_control)
+         if (!agx_aurora_v2_helper_is_empty(&c.legacy.helper))
+            return true;
+         if (!(st->info.feat_compat & DRM_AURORA_FEAT_COMPUTE_RAY_QUERY) &&
+             (c.scs_layout || c.cdm_auxiliary_allocation || c.reserved ||
+              c.intersection_pool || c.intersection_pool_bytes ||
+              c.intersection_first || c.intersection_count ||
+              c.intersection_default_program || c.intersection_default_control))
             return true;
       }
 
@@ -832,7 +951,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    /* Refuse the whole submission before anything reaches the ring, with
     * stock's errno for render helpers. */
    const uint8_t *cmds = (const uint8_t *)(uintptr_t)submit->cmdbuf;
-   if (agx_aurora_v2_unsupported_state(cmds, cmds + submit->cmdbuf_size)) {
+   if (agx_aurora_v2_unsupported_state(st, cmds, cmds + submit->cmdbuf_size)) {
       errno = EOPNOTSUPP;
       return -1;
    }
@@ -943,7 +1062,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             ret = -1;
             break;
          }
-         /* drm/aurora runs no ray query in a render stage: an entry with
+         /* Render program entries cannot carry ray state. An entry with
           * render-stage scratch or intersection tables is refused with
           * EOPNOTSUPP, one with its reserved word set with EINVAL. */
          const uint32_t n = hdr.size / sizeof(struct drm_asahi_render_program_v2);
@@ -1162,6 +1281,14 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             att_sub.size_bytes = att_sz;
             total_sz += att_sz;
          }
+         struct agx_aurora_v2_ray_sub rq_sub;
+         const ssize_t rq_sz =
+            agx_aurora_v2_render_ray(st, ptr, hdr.size, &rq_sub);
+         if (rq_sz < 0) {
+            ret = -1;
+            break;
+         }
+         total_sz += rq_sz;
          if (total_sz > DRM_AURORA_MAX_PKT_BYTES) {
             fprintf(stderr,
                     "aurora: render packet with %u resource programs exceeds "
@@ -1236,6 +1363,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                agx_aurora_v2_ring_write(q, &out, sizeof(out));
             }
          }
+         if (rq_sz)
+            agx_aurora_v2_ring_write(q, &rq_sub, rq_sz);
       } else if (hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE) {
          struct drm_asahi_cmd_compute c;
          memset(&c, 0, sizeof(c));
@@ -1312,6 +1441,14 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             res_sub.size_bytes = res_sz;
             total_sz += res_sz;
          }
+         struct agx_aurora_v2_ray_sub rq_sub;
+         const ssize_t rq_sz =
+            agx_aurora_v2_compute_ray(st, ptr, hdr.size, &rq_sub);
+         if (rq_sz < 0) {
+            ret = -1;
+            break;
+         }
+         total_sz += rq_sz;
          if (total_sz > DRM_AURORA_MAX_PKT_BYTES) {
             fprintf(stderr,
                     "aurora: compute packet with %u resource programs exceeds "
@@ -1348,6 +1485,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                agx_aurora_v2_ring_write(q, &out, sizeof(out));
             }
          }
+         if (rq_sz)
+            agx_aurora_v2_ring_write(q, &rq_sub, rq_sz);
       }
 
       ptr += hdr.size;

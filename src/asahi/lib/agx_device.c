@@ -249,6 +249,16 @@ agx_vm_status_word(struct agx_device *dev)
    return dev->aurora_v2 ? agx_aurora_v2_vm_status_word(dev) : NULL;
 }
 
+/* Whether compute commands may carry shader-context scratch and intersection
+ * tables: on the native path, where the kernel's own driver takes them with
+ * every compute command, and on drm/aurora where it reports
+ * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY. */
+bool
+agx_compute_ray_query(const struct agx_device *dev)
+{
+   return !dev->aurora_v2 || agx_aurora_v2_compute_ray_query(dev);
+}
+
 static int
 agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                 uint32_t count)

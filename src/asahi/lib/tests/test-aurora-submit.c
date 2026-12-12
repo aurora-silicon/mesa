@@ -218,6 +218,15 @@ test_queue_create_layout(void)
    assert(out.compute_timeout_ms == in.compute_timeout_ms);
    assert(!out.render_scs_layout[0] && !out.render_scs_layout[1]);
 
+   dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_RENDER_RAY_QUERY;
+   in.render_scs_layout[0] = 1;
+   in.render_scs_layout[1] = 2;
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &in) == -1);
+   assert(errno == ENOSPC && out.render_scs_layout[0] == 1 &&
+          out.render_scs_layout[1] == 2);
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, old, &in) == -1);
+   assert(errno == ENOSPC && !out.render_scs_layout[0] && !out.render_scs_layout[1]);
+
    /* Both callers include flags. Never turn an async request into a
     * successful synchronous queue or silently clear unknown bits.
     */
@@ -558,7 +567,20 @@ struct ring_compute {
    bool has_resources;
    struct drm_aurora_sub_hdr sub;
    struct drm_aurora_compute_program progs[512];
+   uint32_t rq_count;
+   struct drm_aurora_ray_query rq[2];
 };
+
+/* A DRM_AURORA_SUB_RAY_QUERY sub-block at `p`, `count` entries, into `rq`. */
+static void
+ring_read_rq(const uint8_t *ring, uint32_t p, const struct drm_aurora_sub_hdr *sub,
+             uint32_t *count, struct drm_aurora_ray_query *rq)
+{
+   assert(!*count && (sub->count == 1 || sub->count == 2));
+   assert(sub->size_bytes == sizeof(*sub) + sub->count * sizeof(rq[0]));
+   *count = sub->count;
+   memcpy(rq, ring + p + sizeof(*sub), sub->count * sizeof(rq[0]));
+}
 
 static uint32_t
 ring_read_compute(const uint8_t *ring, uint32_t off, struct ring_compute *out)
@@ -582,6 +604,8 @@ ring_read_compute(const uint8_t *ring, uint32_t off, struct ring_compute *out)
          assert(sub.size_bytes == sizeof(sub) + sub.count * sizeof(out->progs[0]));
          memcpy(out->progs, ring + p + sizeof(sub),
                 sub.count * sizeof(out->progs[0]));
+      } else if (sub.type == DRM_AURORA_SUB_RAY_QUERY) {
+         ring_read_rq(ring, p, &sub, &out->rq_count, out->rq);
       }
       p += sub.size_bytes;
    }
@@ -1077,6 +1101,8 @@ struct ring_render {
    struct drm_aurora_render_program_v2 progs_v2[64];
    uint32_t att_count;
    struct drm_aurora_attachment att[DRM_AURORA_MAX_ATTACHMENTS];
+   uint32_t rq_count;
+   struct drm_aurora_ray_query rq[2];
 };
 
 static uint32_t
@@ -1117,6 +1143,8 @@ ring_read_render(const uint8_t *ring, uint32_t off, struct ring_render *out)
          out->att_count = sub.count;
          memcpy(out->att, ring + p + sizeof(sub),
                 sub.count * sizeof(out->att[0]));
+      } else if (sub.type == DRM_AURORA_SUB_RAY_QUERY) {
+         ring_read_rq(ring, p, &sub, &out->rq_count, out->rq);
       }
       p += sub.size_bytes;
    }
@@ -1620,6 +1648,123 @@ test_vm_status_map_failure(void)
    agx_aurora_v2_close_device(&dev);
 }
 
+/* 18. Ray queries: a compute command's scratch and tables (scs_layout and the
+ *     48 bytes after prior_cdm) and a render's two stages go to drm/aurora as
+ *     DRM_AURORA_SUB_RAY_QUERY, field for field, where the kernel reports the
+ *     feature bit; a command carrying them is refused with EOPNOTSUPP where it
+ *     does not, before anything is written, and a command without them sends
+ *     none. A render's stage-prior tail is not read as ray-query stages. */
+static void
+test_ray_queries(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+
+   struct drm_asahi_cmd_compute_with_prior c = {
+      .legacy = {
+         .cdm_ctrl_stream_base = 0x10000ull,
+         .cdm_ctrl_stream_end = 0x10080ull,
+      },
+      .scs_layout = 0x0130000060010070ull,
+      .intersection_pool = 0x100040000ull,
+      .intersection_pool_bytes = 0x4000,
+      .intersection_first = 1,
+      .intersection_count = 112,
+      .intersection_default_program = 0x10010020000ull,
+      .intersection_default_control = 0x16000000000ull,
+   };
+   struct drm_asahi_cmd_render_with_ray_query r = {
+      .legacy.legacy = {
+         .vdm_ctrl_stream_base = 0x20000ull,
+         .width_px = 64,
+         .height_px = 64,
+         .layers = 1,
+         .samples = 1,
+      },
+   };
+   r.ray_query[1] = (struct drm_asahi_render_ray_query_stage){
+      .scs_layout = c.scs_layout,
+      .intersection_aux = 8,
+      .intersection_pool = c.intersection_pool,
+      .intersection_pool_bytes = c.intersection_pool_bytes,
+      .intersection_first = 1,
+      .intersection_count = 112,
+      .intersection_default = c.intersection_default_program,
+      .intersection_default_control = c.intersection_default_control,
+   };
+
+   /* The kernel takes them: field for field. */
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.feat_compat =
+      DRM_AURORA_FEAT_COMPUTE_RAY_QUERY | DRM_AURORA_FEAT_RENDER_RAY_QUERY;
+   assert(agx_compute_ray_query(&dev));
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c, sizeof(c));
+   stream_compute(&cs, 1);
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+   stream_render(&cs, 3);
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.executed_count == 4);
+   struct ring_compute rc;
+   struct ring_render rr;
+   uint32_t off = ring_read_compute(ring_buf, 0, &rc);
+   assert(rc.rq_count == 1);
+   assert(rc.rq[0].scs_layout == c.scs_layout && rc.rq[0].auxiliary == 0 &&
+          rc.rq[0].pad == 0 && rc.rq[0].intersection_pool == c.intersection_pool &&
+          rc.rq[0].intersection_pool_bytes == 0x4000 &&
+          rc.rq[0].intersection_first == 1 && rc.rq[0].intersection_count == 112 &&
+          rc.rq[0].intersection_default_program == c.intersection_default_program &&
+          rc.rq[0].intersection_default_control == c.intersection_default_control);
+   off = ring_read_compute(ring_buf, off, &rc);
+   assert(rc.rq_count == 0);
+   off = ring_read_render(ring_buf, off, &rr);
+   assert(rr.rq_count == 2);
+   static const struct drm_aurora_ray_query zero;
+   assert(memcmp(&rr.rq[0], &zero, sizeof(zero)) == 0);
+   assert(rr.rq[1].scs_layout == c.scs_layout && rr.rq[1].auxiliary == 8 &&
+          rr.rq[1].intersection_pool == c.intersection_pool &&
+          rr.rq[1].intersection_count == 112 &&
+          rr.rq[1].intersection_default_program == c.intersection_default_program &&
+          rr.rq[1].intersection_default_control == c.intersection_default_control);
+   off = ring_read_render(ring_buf, off, &rr);
+   assert(rr.rq_count == 0);
+   assert(off == dev.aurora_v2->queues[0].prod_bytes);
+   teardown_device_and_queue(&dev);
+
+   /* A stage-prior render's tail is its tiling compute prefix, never stages. */
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.feat_compat = DRM_AURORA_FEAT_RENDER_RAY_QUERY;
+   struct drm_asahi_cmd_render_with_ray_query sp = r;
+   sp.legacy.legacy.flags |= DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS;
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &sp,
+               sizeof(struct drm_asahi_cmd_render_with_stage_prior));
+   assert(submit_stream(&dev, &cs) == 0);
+   ring_read_render(ring_buf, 0, &rr);
+   assert(rr.rq_count == 0);
+   teardown_device_and_queue(&dev);
+
+   /* Without the bits: refused, nothing written or kicked. */
+   for (unsigned render = 0; render < 2; render++) {
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      dev.aurora_v2->info.feat_compat =
+         render ? DRM_AURORA_FEAT_COMPUTE_RAY_QUERY : 0;
+      assert(agx_compute_ray_query(&dev) == !!render);
+      memset(&cs, 0, sizeof(cs));
+      stream_compute(&cs, 0);
+      if (render)
+         stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+      else
+         stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c, sizeof(c));
+      assert(submit_stream(&dev, &cs) == -1 && errno == EOPNOTSUPP);
+      assert(dev.aurora_v2->queues[0].prod_bytes == 0 && m.kick_calls == 0);
+      teardown_device_and_queue(&dev);
+   }
+}
+
 int
 main(void)
 {
@@ -1652,6 +1797,7 @@ main(void)
    test_vm_status_map_failure();
    test_render_resources_v2();
    test_render_attachments();
+   test_ray_queries();
    printf("ok\n");
    return 0;
 }
