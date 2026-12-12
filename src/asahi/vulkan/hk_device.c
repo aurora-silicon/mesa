@@ -1204,7 +1204,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * in hk_sampler.c); without the emulation that border samples as the
     * clamp-to-1 plane's opaque white. */
    if (instance->drirc.misc.disable_border_emulation &&
-       !agx_chip_native_or_m5(pdev->dev.chip)) {
+       !agx_chip_agx3_path(pdev->dev.chip)) {
       dev->perftest |= HK_PERF_NOBORDER;
    }
 
