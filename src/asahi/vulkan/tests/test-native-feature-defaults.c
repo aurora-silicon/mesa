@@ -754,9 +754,8 @@ main(void)
    assert(agx_chip_has_storage_input_output_16(AGX_CHIP_G13G));
    assert(agx_chip_has_storage_input_output_16(AGX_CHIP_G18G));
 
-   /* G18G enables standalone compute alternates (identity_copy4/im2col_vec4,
-    * tensor_op, depthwise_vec4, and gemm_cmat*) while keeping queue-level pair
-    * fusion gated off until G18G fused-dispatch emission is qualified. */
+   /* Standalone compute alternates and queue-level compute pair fusion are
+    * enabled on AGX2, native AGX3, M5, and G18G. */
    for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i) {
       assert(hk_compute_alt_chip(elide_chips[i]));
       assert(hk_compute_pair_fusion_chip(elide_chips[i]));
@@ -764,7 +763,7 @@ main(void)
    assert(hk_compute_alt_chip(AGX_CHIP_G13G));
    assert(hk_compute_pair_fusion_chip(AGX_CHIP_G13G));
    assert(hk_compute_alt_chip(AGX_CHIP_G18G));
-   assert(!hk_compute_pair_fusion_chip(AGX_CHIP_G18G));
+   assert(hk_compute_pair_fusion_chip(AGX_CHIP_G18G));
 
    /* Graphics uniform DMA is enabled on every AGX3 path chip (native AGX3, M5,
     * and G18G) and off on AGX2; graphics trimmed root uploads apply on both

@@ -4675,12 +4675,14 @@ hk_fused_compute_shader_eligible_ranges(
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES],
    size_t *range_count)
 {
-   if (!dev || !s || !p || !agx_chip_native_or_m5(dev->dev.chip))
+   const bool is_g18 = dev && dev->dev.chip == AGX_CHIP_G18G;
+   if (!dev || !s || !p ||
+       (!agx_chip_native_or_m5(dev->dev.chip) && !is_g18))
       return false;
    struct hk_linked_shader *linked = s->only_linked;
    const bool is_m5 = agx_chip_g17_m5(dev->dev.chip);
    const unsigned max_spill_B =
-      is_m5 ? (1u << 16) : AGX3_G17P_MAX_COMPUTE_SPILL_B;
+      (is_m5 || is_g18) ? (1u << 16) : AGX3_G17P_MAX_COMPUTE_SPILL_B;
    if (!hk_g17p_compute_shader_supported(&dev->dev, s, linked, max_spill_B))
       return false;
    if (memcmp(s->b.info.workgroup_size, p->exec_local, sizeof(p->exec_local)))
@@ -4704,7 +4706,19 @@ hk_fused_compute_shader_eligible_ranges(
    if (s->b.info.has_preamble && (!s->bo || !s->bo->va))
       return false;
 
-   if (is_m5) {
+   if (is_g18) {
+      const uint32_t scratch_bytes =
+         MAX3(s->b.info.scratch_size, linked->b.scratch_size,
+              MAX2(s->b.info.agx3_spectpr_scratch_size,
+                   linked->b.agx3_spectpr_scratch_size));
+      if (s->b.info.has_preamble || s->b.info.nr_preamble_gprs ||
+          (scratch_bytes && !agx_g18_compute_resources(&dev->dev)) ||
+          scratch_bytes > max_spill_B || (scratch_bytes & 15u) ||
+          linked->b.nr_gprs > 256u ||
+          (uint32_t)s->b.info.agx3_staging_halfs * 2u > 256u ||
+          s->b.info.local_size > 32768u || s->info.g18_unlowered_image)
+         return false;
+   } else if (is_m5) {
       if ((s->b.info.scratch_size || linked->b.scratch_size) &&
           !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES))
          return false;
@@ -4883,7 +4897,9 @@ hk_fused_compute_ioto_bound(const struct hk_device *dev, struct hk_shader *s,
       64u);
    if (dev && s && p && s->only_linked && hk_fused_compute_agx2(dev))
       return ALIGN_POT(hk_fused_compute_agx2_usc_size(s->only_linked), 64u);
-   if (!dev || !s || !p || !agx_chip_native_or_m5(dev->dev.chip))
+   const bool is_g18 = dev && dev->dev.chip == AGX_CHIP_G18G;
+   if (!dev || !s || !p ||
+       (!agx_chip_native_or_m5(dev->dev.chip) && !is_g18))
       return fallback;
 
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
@@ -4892,25 +4908,31 @@ hk_fused_compute_ioto_bound(const struct hk_device *dev, struct hk_shader *s,
                                         &range_count))
       return fallback;
 
+   const enum agx_chip bound_chip = is_g18 ? AGX_CHIP_G17G : dev->dev.chip;
    size_t body_bound = 0, chunk_count = 0;
    if (range_count) {
       const struct agx3_ioto_uniform_program_desc bound_desc = {
          .ranges = ranges,
          .range_count = range_count,
          .cprog_inputs =
-            s->b.info.has_preamble && s->b.info.agx3_preamble_tps_inputs
+            !is_g18 && s->b.info.has_preamble && s->b.info.agx3_preamble_tps_inputs
                ? &s->b.info.agx3_preamble_inputs
                : NULL,
       };
       if (!agx3_ioto_uniform_program_desc_body_bound(
-             dev->dev.chip, &bound_desc, &body_bound, &chunk_count))
+             bound_chip, &bound_desc, &body_bound, &chunk_count))
          return fallback;
    }
 
    /* Include state tail, profile suffix, external constant-program branch,
-    * and potential independent-base relocation overhead. */
-   const size_t fixed_overhead = agx_chip_g17_m5(dev->dev.chip) ? 512u : 256u;
-   const size_t est = ALIGN_POT(body_bound + fixed_overhead, 64u);
+    * potential independent-base relocation overhead, and AGX3D transcode
+    * expansion on G18G. */
+   const size_t fixed_overhead =
+      (agx_chip_g17_m5(dev->dev.chip) || is_g18) ? 512u : 256u;
+   size_t est = body_bound + fixed_overhead;
+   if (is_g18)
+      est = est > fallback / 2u ? fallback : est * 2u;
+   est = ALIGN_POT(est, 64u);
    return MIN2(est, fallback);
 }
 
@@ -4957,7 +4979,99 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
    };
    size_t ioto_used = 0;
 
-   if (agx_chip_g17_m5(dev->dev.chip)) {
+   const bool is_g18 = dev->dev.chip == AGX_CHIP_G18G;
+   if (is_g18) {
+      if ((ioto_va & 63u) ||
+          linked->b.size > AGX_USC_WINDOW_SIZE - (shader_va - dev->dev.shader_base))
+         return false;
+
+      const uint32_t main_scratch =
+         MAX2(s->b.info.scratch_size, linked->b.scratch_size);
+      const uint32_t spectpr_scratch =
+         MAX2(s->b.info.agx3_spectpr_scratch_size,
+              linked->b.agx3_spectpr_scratch_size);
+      const uint32_t scratch_bytes = MAX2(main_scratch, spectpr_scratch);
+      const uint32_t threadgroup_bytes = s->b.info.local_size
+         ? MAX2(256u, ALIGN_POT(s->b.info.local_size, 64u)) : 0;
+
+      struct agx3_g17p_graphics_program_desc desc = {
+         .program_va = ioto_va,
+         .shader_va = shader_va,
+         .uniform_ranges = ranges,
+         .uniform_range_count = range_count,
+         .shader_binary_size = linked->b.size,
+         .scratch_size = scratch_bytes,
+         .nr_gprs = linked->b.nr_gprs,
+         .compiler_d_valid = s->b.info.agx3_staging_known,
+         .compiler_d = (uint32_t)s->b.info.agx3_staging_halfs * 2u,
+         .threadgroup_memory_size_B = threadgroup_bytes,
+      };
+      hk_m5_compute_program_desc_set_device(dev, &desc);
+
+      struct agx3_g17p_graphics_program program;
+      struct agx3_compute_program launch;
+      struct agx3_g17p_native_compute_program_desc launch_desc = {
+         .chip = AGX_CHIP_G17G,
+         .program_va = ioto_va,
+         .shader_va = shader_va,
+      };
+      if (!agx3_g18g_compute_program_generate(&desc, &program) ||
+          !agx3_cdm_direct_template_sources_compute(
+             s->b.info.uses_resource_info_query, false, false,
+             &launch_desc.launch_sources) ||
+          !agx3_g17g_native_compute_program_bind(&launch_desc, &launch))
+         return false;
+
+      struct util_dynarray code;
+      util_dynarray_init(&code, NULL);
+      void *dst = util_dynarray_grow_bytes(&code, 1, program.length);
+      if (!dst) {
+         util_dynarray_fini(&code);
+         return false;
+      }
+      memcpy(dst, program.bytes, program.length);
+      const struct agx3_transcode_ioto ioto = {
+         .api_program = true,
+         .shader_gprs = linked->b.nr_gprs,
+      };
+      const char *why = NULL;
+      unsigned at = 0;
+      const bool ok = agx3_transcode_agx3d_ioto(&code, 0, &ioto, &why, &at) &&
+                      code.size > 0 && code.size <= sizeof(program.bytes) &&
+                      code.size <= ioto_cap &&
+                      agx_va_in_usc_window(&dev->dev, ioto_va + code.size - 1);
+      if (!ok) {
+         util_dynarray_fini(&code);
+         return false;
+      }
+
+      if (direct.size[1] < 2 && direct.size[2] < 2)
+         launch.launch_template.word0 &= UINT32_C(0xfff1ffff);
+      if (s->b.info.local_size)
+         launch.launch_template.word0 |= UINT32_C(1) << 23;
+      if (!agx3_g17g_native_compute_dispatch_append(&launch, &direct, 5,
+                                                    &sink)) {
+         util_dynarray_fini(&code);
+         return false;
+      }
+
+      memcpy(ioto_map, code.data, code.size);
+      ioto_used = code.size;
+      util_dynarray_fini(&code);
+
+      const struct drm_asahi_g18_compute_resources launch_res = {
+         .version = 2,
+         .flags = 1u,
+         .registers_16 = linked->b.nr_gprs,
+         .scratch_bytes = main_scratch,
+         .spectpr_scratch_bytes = spectpr_scratch,
+         .staging_16 = s->b.info.agx3_staging_halfs,
+         .local_bytes = s->b.info.local_size,
+         .imageblock_stride = s->b.info.imageblock_stride,
+         .local_size = {local.x, local.y, local.z},
+      };
+      hk_g18_merge_compute_resources(&cs->g18_compute_resources, &launch_res);
+   } else if (agx_chip_g17_m5(dev->dev.chip)) {
       struct agx3_g17p_graphics_program_desc desc = {
          .program_va = ioto_va,
          .shader_va = shader_va,
@@ -5092,13 +5206,20 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
    }
 
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
-   cs->weak_barrier_end = cs->current;
-   cs->strong_flush_end = NULL;
+   if (is_g18) {
+      cs->strong_flush_end = cs->current;
+      cs->weak_barrier_end = NULL;
+   } else {
+      cs->weak_barrier_end = cs->current;
+      cs->strong_flush_end = NULL;
+   }
    cs->memory_flush_end = NULL;
    cs->app_dispatch_end = NULL;
    cs->overlap_precomp_end = NULL;
    cs->stats.cmds++;
    cs->stats.calls++;
+   if (is_g18)
+      cs->stats.flushes++;
    cs->pack_dispatches++;
    if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_note_fs(cs, s);
