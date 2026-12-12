@@ -10,7 +10,7 @@
  * indirect forms let one GPU invocation fill in the launch size, because that
  * is the only part that is not known until the command executes.
  *
- * Elsewhere a pipeline is one megakernel; on M5 it has one kernel per
+ * Elsewhere a pipeline is one megakernel; on G17P and M5 it has one kernel per
  * ray-generation group.  Which group a trace runs
  * is named by the raygen shader binding table record, and that record is
  * application memory whose contents are only required to be valid when the
@@ -84,7 +84,7 @@ hk_bound_rt_pipeline(struct hk_cmd_buffer *cmd)
 }
 
 /* The one kernel a trace dispatches without a GPU-side selection: the
- * megakernel, or the only per-raygen kernel of an M5 pipeline. */
+ * megakernel, or the only per-raygen kernel of a G17P/M5 pipeline. */
 static struct hk_api_shader *
 hk_rt_single_kernel(const struct hk_ray_tracing_pipeline *pipeline)
 {
@@ -234,6 +234,7 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
                    uint32_t width, uint32_t height, uint32_t depth)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    struct hk_ray_tracing_pipeline *pipeline = hk_bound_rt_pipeline(cmd);
    if (!pipeline)
@@ -321,6 +322,7 @@ hk_CmdTraceRaysIndirectKHR(
    VkDeviceAddress indirectDeviceAddress)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    struct hk_ray_tracing_pipeline *pipeline = hk_bound_rt_pipeline(cmd);
    if (!pipeline)
@@ -347,6 +349,7 @@ hk_CmdTraceRaysIndirect2KHR(VkCommandBuffer commandBuffer,
                             VkDeviceAddress indirectDeviceAddress)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    struct hk_ray_tracing_pipeline *pipeline = hk_bound_rt_pipeline(cmd);
    if (!pipeline)

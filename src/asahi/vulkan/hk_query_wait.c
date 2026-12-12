@@ -145,11 +145,11 @@ hk_query_wait_device_finish(struct hk_query_wait_device *dev)
 struct hk_query_wait_pool *
 hk_query_wait_pool_create(struct hk_query_wait_device *dev, uint32_t count)
 {
-   if (count > (SIZE_MAX - sizeof(struct hk_query_wait_pool)) /
-                  sizeof(struct hk_query_wait_query))
+   size_t bytes;
+   if (__builtin_mul_overflow(count, sizeof(struct hk_query_wait_query), &bytes) ||
+       __builtin_add_overflow(bytes, sizeof(struct hk_query_wait_pool), &bytes))
       return NULL;
-   struct hk_query_wait_pool *pool =
-      calloc(1, sizeof(*pool) + count * sizeof(pool->queries[0]));
+   struct hk_query_wait_pool *pool = calloc(1, bytes);
    if (!pool)
       return NULL;
    pool->dev = dev;
