@@ -150,6 +150,84 @@ TEST(CoarseUboBounds, ComputeTwoDescriptorsFastSlowSplit)
    ralloc_free(b.shader);
 }
 
+nir_shader *
+make_checked_ubo_shader(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "coarse ubo preamble");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *desc = emit_ubo_desc(&b, tbl, 1);
+   nir_def *sum = emit_checked_ubo_sum(&b, desc, 5, 0x10);
+   nir_store_global(&b, sum, out_ptr, .write_mask = 1, .align_mul = 4);
+   return b.shader;
+}
+
+TEST(CoarseUboBounds, PreambleOverflowLeavesChecksForSplitting)
+{
+   nir_shader *s = make_checked_ubo_shader();
+
+   /* The general slots are reserved, so no candidate can be exported. */
+   unsigned sizes[] = {480, 1000, 1000};
+   bool overflow = false;
+   agx_nir_opt_preamble_ex(s, sizes, true, false, false, NULL, &overflow);
+   ASSERT_TRUE(overflow);
+   ASSERT_EQ(sizes[0], 480u);
+
+   uint16_t pre_size = sizes[0];
+   bool progress = false;
+   NIR_PASS(progress, s, agx_nir_opt_coarse_ubo_bounds, &pre_size, true);
+   ASSERT_TRUE(progress);
+   EXPECT_EQ(pre_size, 480u);
+   nir_if *nif = find_first_if(nir_shader_get_entrypoint(s));
+   ASSERT_NE(nif, nullptr);
+   EXPECT_EQ(count_bounds_in_cf_list(&nif->then_list), 0u);
+   EXPECT_EQ(count_bounds_in_cf_list(&nif->else_list), 20u);
+   nir_validate_shader(s, "after coarse UBO fallback at shader entry");
+   ralloc_free(s);
+}
+
+TEST(CoarseUboBounds, CompileSplitsOnlyOnPreambleOverflow)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      for (unsigned reserved : {0u, 32u, 480u}) {
+         SCOPED_TRACE(reserved);
+         nir_shader *s = make_checked_ubo_shader();
+         struct agx_shader_key key = make_g17p_key();
+         if (agx3c) {
+            key.dev.chip = AGX_CHIP_G17S;
+            key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+            agx_preprocess_nir_m5(s);
+         } else {
+            agx_preprocess_nir(s);
+         }
+
+         /* The no-preamble control still needs the driver input slots. */
+         key.no_preamble = reserved == 0;
+         if (!key.no_preamble) {
+            key.reserved_preamble = reserved;
+            key.agx3_native_cprog = true;
+            key.g17p_native_uniforms = !agx3c;
+         }
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(s, &key, &part));
+         EXPECT_GT(part.info.main_size, 0u);
+
+         /* Only the overflowing shader needs a branch. */
+         nir_function_impl *impl = nir_shader_get_entrypoint(s);
+         EXPECT_EQ(find_first_if(impl) != nullptr, reserved == 480);
+         free(part.binary);
+         ralloc_free(s);
+      }
+   }
+}
+
 TEST(CoarseUboBounds, PreambleFlagAllocatedWhenFreeSlotsExist)
 {
    nir_builder b = nir_builder_init_simple_shader(

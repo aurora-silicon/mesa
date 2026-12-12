@@ -7620,6 +7620,11 @@ typedef struct nir_opt_preamble_options {
    bool share_equal_values;
 
    const void *cb_data;
+
+   /* Optional result. True if a candidate could not get a storage slot
+    * even after falling back to the general class. An exact fit is fine.
+    */
+   bool *storage_overflow;
 } nir_opt_preamble_options;
 
 bool

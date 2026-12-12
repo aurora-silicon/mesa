@@ -191,8 +191,8 @@ TEST_F(PreambleFlagBranches, AGX3CWidensBranchFlagTo32BitWord)
 
       nir_validate_shader(b.shader, "before agx3c preamble");
       unsigned sizes[] = {6, 1000, 1000};
-      ASSERT_TRUE(
-         agx_nir_opt_preamble_ex(b.shader, sizes, true, true, agx3d, NULL));
+      ASSERT_TRUE(agx_nir_opt_preamble_ex(b.shader, sizes, true, true, agx3d,
+                                          NULL, NULL));
       nir_validate_shader(b.shader, "after agx3c preamble");
       EXPECT_EQ(sizes[0], 8u);
 

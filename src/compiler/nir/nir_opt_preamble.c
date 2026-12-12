@@ -1000,6 +1000,9 @@ bool
 nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
                  unsigned *size)
 {
+   if (options->storage_overflow)
+      *options->storage_overflow = false;
+
    opt_preamble_ctx ctx = {
       .options = options,
    };
@@ -1245,15 +1248,21 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
              * not necessarily mean the others are. This could be optimized but
              * it doesn't really matter.
              */
-            if (!multiple_classes)
+            if (!multiple_classes) {
+               if (options->storage_overflow)
+                  *options->storage_overflow = true;
                break;
+            }
 
             /* Try falling back on on the default class */
             state->class = nir_preamble_class_general;
             c = state->class;
             size[c] = ALIGN_POT(size[c], state->align);
-            if (size[c] + state->size > options->preamble_storage_size[c])
+            if (size[c] + state->size > options->preamble_storage_size[c]) {
+               if (options->storage_overflow)
+                  *options->storage_overflow = true;
                continue;
+            }
          }
 
          state->offset = size[c];

@@ -71,6 +71,43 @@ static const nir_opt_peephole_select_options flatten = {
    .expensive_alu_ok = true,
 };
 
+/* A full file alone cannot tell whether useful work stayed in main. */
+TEST_F(PreamblePriority, ReportOnlyRejectedCandidates)
+{
+   /* Each vec4 takes eight halfwords. The file has 480 halfwords. */
+   const struct {
+      unsigned reserved, loads, used, remaining;
+   } cases[] = {
+      {480, 0, 480, 0}, /* Already full, no candidates. */
+      {472, 1, 480, 0}, /* Exact fit. */
+      {472, 2, 480, 1}, /* One load fits, the second stays in main. */
+      {476, 1, 476, 1}, /* Some space remains but not enough for a vec4. */
+   };
+
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      for (const auto &t : cases) {
+         SCOPED_TRACE(t.reserved);
+         SCOPED_TRACE(t.loads);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "preamble storage");
+         for (unsigned i = 0; i < t.loads; ++i)
+            consume(&b, ubo_load(&b, 4, 16 * i));
+
+         unsigned sizes[] = {t.reserved, 1000, 1000};
+         /* Seed the opposite result, including the no-candidate case. */
+         bool overflow = t.remaining == 0;
+         agx_nir_opt_preamble_ex(b.shader, sizes, true, agx3c, false, NULL,
+                                 &overflow);
+         EXPECT_EQ(overflow, t.remaining != 0);
+         EXPECT_EQ(sizes[0], t.used);
+         EXPECT_EQ(main_loads(b.shader, 4), t.remaining);
+         nir_validate_shader(b.shader, "after preamble storage check");
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 TEST_F(PreamblePriority, EveryFragmentBeatsAColdBranch)
 {
    for (bool agx3c : {false, true}) {

@@ -15447,8 +15447,10 @@ pre_preamble:
       if (sizes[2] == 0)
          sizes[2]++;
 
+      bool preamble_overflow = false;
       NIR_PASS(pre_fuse_dirty, nir, agx_nir_opt_preamble_ex, sizes,
-               byte_indices || m5, m5, g18_scans, &peephole_select_options);
+               byte_indices || m5, m5, g18_scans, &peephole_select_options,
+               &preamble_overflow);
 
       *preamble_size = sizes[0];
 
@@ -15485,7 +15487,7 @@ pre_preamble:
        * robustBufferAccess2 partial-OOB zeroing. Run after uniform DMA and
        * word-bounds lowering, before agx_nir_share_bounds so the fast path
        * emits no usub_sat remainders. */
-      if (byte_indices || m5) {
+      if ((byte_indices || m5) && preamble_overflow) {
          bool coarse = false;
          const bool can_use_preamble =
             !dma_info || dma_info->agx3_uniform_dma_count == 0;
@@ -15527,15 +15529,6 @@ pre_preamble:
       /* if something other than the txf sampler is written... */
       if (ss_count && state_promotion && sizes[2] > 1)
          *ss_count = sizes[2];
-   } else if (byte_indices || m5) {
-      bool coarse = false;
-      NIR_PASS(coarse, nir, agx_nir_opt_coarse_ubo_bounds, NULL, false);
-      if (coarse) {
-         pre_fuse_dirty = true;
-         NIR_PASS(_, nir, nir_opt_copy_prop);
-         NIR_PASS(_, nir, nir_opt_dce);
-         nir_divergence_analysis(nir);
-      }
    }
 
    /* Forming preambles may dramatically reduce the instruction count

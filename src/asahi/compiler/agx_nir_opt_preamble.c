@@ -1421,7 +1421,8 @@ widen_agx3c_branch_flag_exports(nir_shader *nir)
 bool
 agx_nir_opt_preamble_ex(nir_shader *nir, unsigned *sizes, bool g17p,
                         bool agx3c, bool agx3d,
-                        const nir_opt_peephole_select_options *flatten)
+                        const nir_opt_peephole_select_options *flatten,
+                        bool *storage_overflow)
 {
    bool progress = false;
    nir_opt_preamble_options options = preamble_options;
@@ -1477,6 +1478,8 @@ agx_nir_opt_preamble_ex(nir_shader *nir, unsigned *sizes, bool g17p,
                allow_speculative_load, nir_metadata_all, &spec_state);
    }
 
+   /* Only the final allocation counts. Earlier probes use cloned shaders. */
+   options.storage_overflow = storage_overflow;
    NIR_PASS(progress, nir, nir_opt_preamble, &options, sizes);
 
    if (speculative) {
@@ -1519,7 +1522,8 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
                      bool agx3c,
                      const nir_opt_peephole_select_options *flatten)
 {
-   return agx_nir_opt_preamble_ex(nir, sizes, g17p, agx3c, false, flatten);
+   return agx_nir_opt_preamble_ex(nir, sizes, g17p, agx3c, false, flatten,
+                                  NULL);
 }
 
 /* General preamble exports are read through load_preamble, or implicitly as
