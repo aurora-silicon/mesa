@@ -46,6 +46,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include "util/libsync.h"
@@ -10625,14 +10626,14 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 }
 
 static bool
-hk_submit_has_compute(const struct vk_queue_submit *submit)
+hk_submit_has_cs(const struct vk_queue_submit *submit, enum hk_cs_type type)
 {
    for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
       struct hk_cmd_buffer *cmdbuf =
          (struct hk_cmd_buffer *)submit->command_buffers[i];
 
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
-         if (cs->type == HK_CS_CDM)
+         if (cs->type == type)
             return true;
       }
    }
@@ -10692,7 +10693,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * with the kernel it can complete, and the application may then free or
     * reset them while this callback is still running on a submit thread. */
    const bool has_compute =
-      queue->kick.watched && hk_submit_has_compute(submit);
+      queue->kick.watched && hk_submit_has_cs(submit, HK_CS_CDM);
    hk_submit_count_heap_slots(dev, submit->command_buffers,
                               submit->command_buffer_count);
 
@@ -10704,6 +10705,10 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    else if (result == VK_SUCCESS && has_compute &&
             queue->drm.timeline_value > prev_timeline)
       hk_compute_kick_note(dev, queue);
+
+   /* For hk_queue_submit_hint(), on a later vkQueueSubmit() caller. */
+   __atomic_store_n(&queue->placement.submitted, queue->drm.timeline_value,
+                    __ATOMIC_RELAXED);
 
    if (dev->dev.debug & AGX_DBG_SYNC) {
       /* Wait for completion */
@@ -10732,6 +10737,72 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    }
 
    return result;
+}
+
+/* At six outstanding timeline points a render submission can overlap CPU
+ * recording. Return to inline submission at two points to avoid paying for a
+ * thread handoff on a shallow queue. Compute-only work stays inline.
+ */
+enum {
+   HK_RENDER_THREAD_ENTER_DEPTH = 6,
+   HK_RENDER_THREAD_LEAVE_DEPTH = 2,
+};
+
+static enum vk_queue_submit_hint
+hk_queue_submit_hint(struct vk_queue *vk_queue,
+                     const struct vk_queue_submit *submit)
+{
+   struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
+   /* A shared queue's work is on its backing queue's timeline. */
+   struct hk_queue *real =
+      vk_queue->real_queue
+         ? container_of(vk_queue->real_queue, struct hk_queue, vk)
+         : queue;
+   struct hk_device *dev = hk_queue_device(queue);
+   const bool threaded =
+      vk_queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED;
+   if (!hk_submit_has_cs(submit, HK_CS_VDM))
+      return threaded ? VK_QUEUE_SUBMIT_HINT_INLINE : VK_QUEUE_SUBMIT_HINT_KEEP;
+
+   const uint64_t submitted =
+      __atomic_load_n(&real->placement.submitted, __ATOMIC_RELAXED);
+   uint64_t reached = __atomic_load_n(&real->placement.reached, __ATOMIC_RELAXED);
+   uint64_t depth = submitted > reached ? submitted - reached : 0;
+
+   /* Decided by the over-count alone: no query. */
+   if (!threaded && depth < HK_RENDER_THREAD_ENTER_DEPTH)
+      return VK_QUEUE_SUBMIT_HINT_KEEP;
+   if (threaded && depth <= HK_RENDER_THREAD_LEAVE_DEPTH)
+      return VK_QUEUE_SUBMIT_HINT_INLINE;
+
+   uint64_t point = 0;
+   if (drmSyncobjQuery(dev->dev.fd, &real->drm.syncobj, &point, 1) == 0 &&
+       point > reached) {
+      reached = point;
+      __atomic_store_n(&real->placement.reached, point, __ATOMIC_RELAXED);
+   }
+   depth = submitted > reached ? submitted - reached : 0;
+
+   if (threaded)
+      return depth <= HK_RENDER_THREAD_LEAVE_DEPTH ? VK_QUEUE_SUBMIT_HINT_INLINE
+                                             : VK_QUEUE_SUBMIT_HINT_KEEP;
+   return depth >= HK_RENDER_THREAD_ENTER_DEPTH ? VK_QUEUE_SUBMIT_HINT_THREAD
+                                          : VK_QUEUE_SUBMIT_HINT_KEEP;
+}
+
+static void
+hk_queue_init_placement(struct hk_device *dev, struct hk_queue *queue,
+                        bool kick)
+{
+   queue->placement.submitted = queue->drm.timeline_value;
+   queue->placement.reached = queue->drm.timeline_value;
+
+   /* The kicker submits to its own queue from its own thread. */
+   if (dev->dev.is_virtio || kick ||
+       dev->vk.submit_mode != VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND)
+      return;
+
+   queue->vk.submit_hint = hk_queue_submit_hint;
 }
 
 /* Wait, up to timeout_ns in all, for the GPU to finish everything the
@@ -11050,6 +11121,7 @@ hk_queue_create(struct hk_device *dev,
     * reusing point 1 lets it return before the first submit has completed. */
    queue->drm.timeline_value = initial_value;
    queue->drm.signalled_value = initial_value;
+   hk_queue_init_placement(dev, queue, kick);
 
    if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.empty_wait_syncobj)) {
       mesa_loge("drmSyncobjCreate() failed %d\n", errno);

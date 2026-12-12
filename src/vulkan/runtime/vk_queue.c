@@ -915,6 +915,8 @@ vk_queue_submit_final(struct vk_queue *queue,
        * submission that failed without losing the device (out of memory)
        * returns its error with the semaphores untouched, as vkQueueSubmit
        * requires; the deferred and threaded callers lose the queue anyway.
+       * An inline submission (submit_hint) is not asynchronous: it has a
+       * caller.
        */
       if (result == VK_ERROR_DEVICE_LOST ||
           vk_device_is_lost_no_report(queue->base.device) || asynchronous) {
@@ -1094,7 +1096,10 @@ vk_queue_submit_thread_func(void *_data)
          goto lost_locked;
       }
 
-      if (list_is_empty(&queue->submit.submits)) {
+      /* An inline submission (submit_hint) runs ahead of everything queued
+       * after it.
+       */
+      if (list_is_empty(&queue->submit.submits) || queue->submit.inline_busy) {
          int ret = cnd_wait(&queue->submit.push, &queue->submit.mutex);
          if (ret == thrd_error) {
             vk_queue_set_lost(queue, "cnd_wait failed");
@@ -1657,6 +1662,80 @@ vk_queue_submit_move_binary_waits_to_temps(struct vk_device *device,
    return VK_SUCCESS;
 }
 
+/* Whether the queue's submit thread has nothing queued or in progress and no
+ * inline submission is running. A submission is removed from the list only
+ * after its driver_submit() returned. Caller holds submit.mutex.
+ */
+static bool
+vk_queue_submit_thread_idle_locked(struct vk_queue *queue)
+{
+   return list_is_empty(&queue->submit.submits) &&
+          !queue->submit.inline_busy && !queue->_lost.lost;
+}
+
+/* Asks the driver's submit_hint() where this submission runs. On an
+ * immediate queue, whose submission's waits are already pending, it may
+ * start the submit thread (*mode becomes THREADED). On a threaded queue whose
+ * thread is idle, it may claim the queue for an inline submission
+ * (*inline_submit), which vk_queue_end_inline_submit() releases.
+ */
+static VkResult
+vk_queue_place_submit(struct vk_queue *queue, struct vk_queue_submit *submit,
+                      enum vk_queue_submit_mode *mode, bool *inline_submit)
+{
+   *inline_submit = false;
+
+   if (*mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE) {
+      if (queue->submit_hint(queue, submit) != VK_QUEUE_SUBMIT_HINT_THREAD)
+         return VK_SUCCESS;
+
+      VkResult result = vk_queue_enable_submit_thread(queue);
+      if (unlikely(result != VK_SUCCESS))
+         return result;
+      *mode = p_atomic_read(&queue->submit.mode);
+      return VK_SUCCESS;
+   }
+
+   if (*mode != VK_QUEUE_SUBMIT_MODE_THREADED)
+      return VK_SUCCESS;
+
+   mtx_lock(&queue->submit.mutex);
+   bool idle = vk_queue_submit_thread_idle_locked(queue);
+   mtx_unlock(&queue->submit.mutex);
+   if (!idle ||
+       queue->submit_hint(queue, submit) != VK_QUEUE_SUBMIT_HINT_INLINE)
+      return VK_SUCCESS;
+
+   /* Only the submit thread waits for a payload to become pending. Any
+    * failure here is the thread's to report as well.
+    */
+   if (vk_queue_wait_pending(queue->base.device, submit->wait_count,
+                             submit->waits, 0) != VK_SUCCESS)
+      return VK_SUCCESS;
+
+   /* Recheck: with VK_KHR_internally_synchronized_queues another thread may
+    * have queued work meanwhile.
+    */
+   mtx_lock(&queue->submit.mutex);
+   if (vk_queue_submit_thread_idle_locked(queue)) {
+      queue->submit.inline_busy = true;
+      *inline_submit = true;
+   }
+   mtx_unlock(&queue->submit.mutex);
+
+   return VK_SUCCESS;
+}
+
+static void
+vk_queue_end_inline_submit(struct vk_queue *queue)
+{
+   mtx_lock(&queue->submit.mutex);
+   queue->submit.inline_busy = false;
+   if (!list_is_empty(&queue->submit.submits))
+      cnd_signal(&queue->submit.push);
+   mtx_unlock(&queue->submit.mutex);
+}
+
 static VkResult
 vk_queue_reset_binary_waits(struct vk_queue *queue,
                             struct vk_queue_submit *submit)
@@ -1730,6 +1809,7 @@ vk_queue_submit(struct vk_queue *queue,
                 struct vk_queue_submit *submit)
 {
    struct vk_device *device = queue->base.device;
+   bool inline_submit = false;
    VkResult result;
 
    /* If this device supports threaded submit, we can't rely on the client
@@ -1741,7 +1821,7 @@ vk_queue_submit(struct vk_queue *queue,
     * start up our own thread.
     */
    const bool has_deferred = vk_queue_has_deferred_submit(queue);
-   const enum vk_queue_submit_mode mode = p_atomic_read(&queue->submit.mode);
+   enum vk_queue_submit_mode mode = p_atomic_read(&queue->submit.mode);
    if (device->submit_mode == VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND &&
        mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE) {
       if (has_deferred)
@@ -1754,7 +1834,17 @@ vk_queue_submit(struct vk_queue *queue,
          goto reject;
    }
 
-   switch (mode) {
+   if (queue->submit_hint != NULL &&
+       device->submit_mode == VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND) {
+      result = vk_queue_place_submit(queue, submit, &mode, &inline_submit);
+      if (unlikely(result != VK_SUCCESS))
+         goto reject;
+   }
+
+   /* An inline submission takes the immediate path; nothing is queued
+    * before it, and the submit thread waits for it to finish.
+    */
+   switch (inline_submit ? VK_QUEUE_SUBMIT_MODE_IMMEDIATE : mode) {
    case VK_QUEUE_SUBMIT_MODE_IMMEDIATE: {
       /* If threaded submit is possible on this device, we need to ensure that
        * binary semaphore payloads get reset so that any other threads can
@@ -1788,6 +1878,8 @@ vk_queue_submit(struct vk_queue *queue,
          goto fail;
       }
 
+      if (inline_submit)
+         vk_queue_end_inline_submit(queue);
       vk_queue_submit_destroy(queue, submit);
       if (had_signals &&
           unlikely(p_atomic_read(&device->deferred_submit_count) > 0))
@@ -1814,10 +1906,14 @@ vk_queue_submit(struct vk_queue *queue,
    UNREACHABLE("Invalid submit mode");
 
 fail:
+   if (inline_submit)
+      vk_queue_end_inline_submit(queue);
    vk_queue_submit_destroy(queue, submit);
    return result;
 
 reject:
+   if (inline_submit)
+      vk_queue_end_inline_submit(queue);
    return vk_queue_submit_reject(queue, submit, result);
 }
 
