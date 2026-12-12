@@ -171,7 +171,8 @@ check_dynamic_half_load(agx_chip chip)
 TEST(M5Scratch, DynamicHalfLoad)
 {
    glsl_type_singleton_init_or_ref();
-   for (auto chip : {AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D})
+   for (auto chip :
+        {AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G})
       check_dynamic_half_load(chip);
    glsl_type_singleton_decref();
 }

@@ -15792,13 +15792,13 @@ mem_access_size_align_cb(nir_intrinsic_op intrin, uint8_t bytes,
 
    assert(util_is_power_of_two_nonzero(align));
 
-   /* AGX3C has a register-indexed TPS word load, but only static TPS
-    * reads can address a single half. The private frame rounds up to
-    * 16 bytes, so the containing word is in bounds. NIR extracts the
-    * requested half using the original byte offset. */
+   /* AGX3C (and G18G via AGX3D) has a register-indexed TPS word load, but
+    * only static TPS reads can address a single half. The private frame
+    * rounds up to 16 bytes, so the containing word is in bounds. NIR extracts
+    * the requested half using the original byte offset. */
    const struct agx_device_key *dev = cb_data;
    if (intrin == nir_intrinsic_load_scratch && dev &&
-       dev->encoding == AGX_ISA_ENCODING_AGX3C && !dev->emit_agx3d &&
+       dev->encoding == AGX_ISA_ENCODING_AGX3C &&
        !offset_is_const && bytes == 2 && bit_size == 16 && align >= 2) {
       return (nir_mem_access_size_align){
          .num_components = 1,
