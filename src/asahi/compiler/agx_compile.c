@@ -15374,7 +15374,12 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * algebraic/subgroup cleanup on AGX3 loads and stores. */
    if (byte_indices || m5) {
       bool late_off = false;
-      NIR_PASS(late_off, nir, agx_nir_fold_agx_byte_offsets, checked_offsets);
+      /* The record folds trade a longer byte-index live range for fewer
+       * shifts on native AGX3C. AGX3B has a smaller register budget and
+       * AGX3D translates these memory instructions to a different ISA.
+       */
+      NIR_PASS(late_off, nir, agx_nir_fold_agx_byte_offsets, checked_offsets,
+               m5 && !g18_scans);
       if (late_off) {
          pre_fuse_dirty = true;
          NIR_PASS(_, nir, nir_opt_cse);
@@ -15526,6 +15531,8 @@ pre_preamble:
       if (byte_indices || m5) {
          bool shared = false;
          NIR_PASS(shared, nir, agx_nir_share_bounds, m5);
+         if (m5 && !g18_scans && nir->info.stage == MESA_SHADER_FRAGMENT)
+            NIR_PASS(shared, nir, agx_nir_fold_field_offsets);
          if (shared) {
             pre_fuse_dirty = true;
             NIR_PASS(_, nir, nir_opt_copy_prop);
@@ -15784,6 +15791,22 @@ mem_access_size_align_cb(nir_intrinsic_op intrin, uint8_t bytes,
    align = nir_combined_align(align, align_offset);
 
    assert(util_is_power_of_two_nonzero(align));
+
+   /* AGX3C has a register-indexed TPS word load, but only static TPS
+    * reads can address a single half. The private frame rounds up to
+    * 16 bytes, so the containing word is in bounds. NIR extracts the
+    * requested half using the original byte offset. */
+   const struct agx_device_key *dev = cb_data;
+   if (intrin == nir_intrinsic_load_scratch && dev &&
+       dev->encoding == AGX_ISA_ENCODING_AGX3C && !dev->emit_agx3d &&
+       !offset_is_const && bytes == 2 && bit_size == 16 && align >= 2) {
+      return (nir_mem_access_size_align){
+         .num_components = 1,
+         .bit_size = 32,
+         .align = 4,
+         .shift = nir_mem_access_shift_method_scalar,
+      };
+   }
 
    if ((bytes & 1) || (align == 1))
       bit_size = 8;
@@ -24454,12 +24477,14 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
 
       /* Late sysval lowering creates large loads. Load lowering creates
        * unpacks */
+      struct agx_device_key mem_dev = key->dev;
       nir_lower_mem_access_bit_sizes_options lower_mem_access_options = {
          .modes = nir_var_mem_ssbo | nir_var_mem_constant |
                   nir_var_mem_task_payload | nir_var_shader_temp |
                   nir_var_function_temp | nir_var_mem_global |
                   nir_var_mem_shared,
          .callback = mem_access_size_align_cb,
+         .cb_data = &mem_dev,
       };
       bool mem_access_lowered = false;
       NIR_PASS(mem_access_lowered, nir, nir_lower_mem_access_bit_sizes,
@@ -24966,6 +24991,10 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       }
       NIR_PASS(post_opt_progress, nir, agx_nir_opt_licm_for_encoding,
                key->dev.encoding, regs, cap_rt_compute);
+      if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+          nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
+          !key->is_helper)
+         NIR_PASS(post_opt_progress, nir, agx_nir_opt_sample_setup);
    } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
               nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
               !key->is_helper) {
@@ -25036,6 +25065,10 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
            (nir->info.stage == MESA_SHADER_FRAGMENT ||
             nir->info.stage == MESA_SHADER_VERTEX))) {
          bool guarded_sel = false;
+         if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+             !key->dev.emit_agx3d && nir->info.stage == MESA_SHADER_COMPUTE &&
+             !nir->info.internal && !key->is_helper)
+            NIR_PASS(guarded_sel, nir, agx_nir_opt_guard_alu);
          NIR_PASS(guarded_sel, nir, agx_nir_opt_guard_selected_loads);
          if (guarded_sel) {
             NIR_PASS(_, nir, nir_opt_if_merge);
@@ -25062,6 +25095,21 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
          NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
+   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+       nir->info.stage == MESA_SHADER_FRAGMENT && !key->is_helper &&
+       !nir->info.internal) {
+      /* One rewrite per walk. Revisit nested selects exposed when
+       * moving the outer expression, with a fixed compilation budget.
+       */
+      for (unsigned i = 0; i < 4; i++) {
+         bool guarded = false;
+         NIR_PASS(guarded, nir, agx_nir_guard_uniform_blend);
+         if (!guarded)
+            break;
          nir_divergence_analysis(nir);
       }
    }

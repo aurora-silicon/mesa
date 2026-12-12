@@ -796,10 +796,59 @@ block_remat_excess(const agx_context *ctx, const agx_block *block,
    return excess;
 }
 
+/* The combined sampler LOD is materialized during instruction selection,
+ * after NIR LICM. When multiple samples reuse the same immutable uniform,
+ * pack it once on entry, before scheduling and liveness analysis.
+ */
+static void
+hoist_sample_lod(agx_block *header)
+{
+   if (!header->loop_header || !header->index)
+      return;
+
+   agx_block *pre = agx_prev_block(header);
+   if (pre->successors[0] != header || pre->successors[1])
+      return;
+
+   agx_foreach_predecessor(header, pred) {
+      if (*pred != pre && (*pred)->index < header->index)
+         return;
+   }
+
+   agx_instr *prev = NULL, *lod = NULL, *mov = NULL;
+   unsigned samples = 0;
+   agx_foreach_instr_in_block(header, I) {
+      if (I->op == AGX_OPCODE_PACK_SAMPLER_LOD_AGX3) {
+         if (lod || !prev || prev->op != AGX_OPCODE_MOV ||
+             prev->src[0].type != AGX_INDEX_UNIFORM ||
+             prev->dest[0].type != AGX_INDEX_NORMAL ||
+             I->dest[0].type != AGX_INDEX_NORMAL ||
+             !agx_is_equiv(I->src[0], prev->dest[0]))
+            return;
+
+         lod = I;
+         mov = prev;
+      }
+
+      if (lod && I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+          agx_is_equiv(I->src[1], lod->dest[0]))
+         samples++;
+
+      prev = I;
+   }
+
+   if (samples >= 4) {
+      agx_cursor pos = agx_after_block_logical(pre);
+      agx_remove_instruction(mov);
+      agx_remove_instruction(lod);
+      agx_builder_insert(&pos, mov);
+      agx_builder_insert(&pos, lod);
+   }
+}
+
 void
 agx_pressure_schedule(agx_context *ctx)
 {
-   agx_compute_liveness(ctx);
    void *memctx = ralloc_context(ctx);
    struct sched_dag_state dag_state = {0};
 
@@ -809,6 +858,15 @@ agx_pressure_schedule(agx_context *ctx)
                          I->op == AGX_OPCODE_UNIFORM_STORE;
    }
 
+   if (!native_uniforms && !ctx->is_preamble && ctx->loop_count &&
+       ctx->stage == MESA_SHADER_COMPUTE && ctx->key && !ctx->key->is_helper &&
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       !ctx->key->dev.emit_agx3d) {
+      agx_foreach_block(ctx, block)
+         hoist_sample_lod(block);
+   }
+
+   agx_compute_liveness(ctx);
    BITSET_DECLARE(stack_live, 4096);
    BITSET_WORD *live =
       ctx->alloc <= 4096 ? stack_live : BITSET_CALLOC(ctx->alloc);
@@ -3852,14 +3910,22 @@ agx_ilp_schedule(agx_context *ctx)
       /* On AGX3C graphics shaders and AGX3B vertex loops:
        * - Vertex loop bodies (e.g. morph-target / multi-bone skinning loops)
        *   batch in-flight device loads and interleave independent ALU/SFU
-       *   chains, keeping straight-line vertex blocks tight. On AGX3B, stay
+       *   chains. Short straight-line blocks keep pressure order. On AGX3B, stay
        *   strictly inside the shader's 48-half / 96-half register granule and
        *   occupancy step so vertex register occupancy never regresses.
        * - On AGX3C, fragment blocks with >= 2 device loads and < 4 texture
        *   samples (no discard/zs_emit/single-tile-blend) batch in-flight
        *   device loads within the shader's occupancy step so memory latency
        *   overlaps instead of serializing one load at a time. */
-      const bool gfx_ilp_candidate =
+      /* Long straight-line vertex blocks can contain independent chains of
+       * descriptor and constant-buffer reads. Schedule within the block,
+       * leaving stores and loops to their existing paths.
+       */
+      const bool flat_vertex =
+         m5_vertex_ilp && !ctx->key->dev.emit_agx3d &&
+         !in_loop[block->index] && !copy && !loop_samples &&
+         (dynamic || occupancy_cap > 0) && !ilp_block_writes_memory(block);
+      const bool gfx_ilp_candidate = flat_vertex ||
          ((m5_vertex_ilp || agx3b_vertex_ilp) && in_loop[block->index] &&
           !copy && !loop_samples && (dynamic || occupancy_cap > 0)) ||
          (m5_fragment_ilp && occupancy_cap > 0 &&
@@ -3875,7 +3941,7 @@ agx_ilp_schedule(agx_context *ctx)
       if (gfx_ilp_candidate) {
          unsigned gfx_device_loads = 0;
          ilp_block_compute_loads(block, &gfx_device_loads);
-         if (gfx_device_loads >= 2) {
+         if (gfx_device_loads >= (flat_vertex ? 8 : 2)) {
             signed load_growth = 0;
             signed gfx_fwd_cap = AGX_ILP_FS_SAMPLE_HALVES;
             signed gfx_hard_cap = 0;
@@ -3923,7 +3989,25 @@ agx_ilp_schedule(agx_context *ctx)
                }
             } else {
                const signed peak = ilp_block_peak(ctx, block, size16, memctx);
-               if (agx3b_vertex_ilp) {
+               if (flat_vertex) {
+                  /* Fetching ahead extends live ranges. Include alignment
+                   * rounding for vector loads in the final schedule check,
+                   * and leave space for packing at the current occupancy.
+                   */
+                  const signed limit =
+                     MIN2((signed)budget, AGX_ILP_M5_MAX_HALVES);
+                  if (program_ra_peak > 0 && program_ra_peak + 4 <= limit) {
+                     const signed top = agx_occupancy_for_register_count(
+                        program_ra_peak).max_registers;
+                     const signed ra_peak =
+                        ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+                     gfx_hard_cap = MIN2(top, limit) - 4;
+                     gfx_cap_sizes = ra_size16;
+                     gfx_strict_ra = true;
+                     load_growth = MIN2(gfx_hard_cap - ra_peak,
+                                        AGX_ILP_FS_SAMPLE_HALVES);
+                  }
+               } else if (agx3b_vertex_ilp) {
                   const signed vtx_cap =
                      agx_ilp_agx3b_vertex_cap(program_peak, budget);
                   const signed vtx_ra_cap = agx_ilp_agx3b_vertex_ra_cap(

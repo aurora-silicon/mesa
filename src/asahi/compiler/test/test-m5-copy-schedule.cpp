@@ -46,6 +46,43 @@ copy_shader_init(copy_shader *s, mesa_shader_stage stage, bool loop)
    }
 }
 
+TEST(M5SampleSetup, HoistSharedUniformLod)
+{
+   for (unsigned count : {3u, 4u}) {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, true);
+      agx_builder *b = s.b;
+      b->shader->loop_count = 1;
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_preload_to(b, coords, agx_register(8, AGX_SIZE_32));
+      b->cursor = agx_after_block(s.body);
+      agx_index lod = agx_mov(b, agx_uniform(14, AGX_SIZE_16));
+      agx_index packed = agx_temp(b->shader, AGX_SIZE_32);
+      agx_pack_sampler_lod_agx3_to(b, packed, lod);
+      for (unsigned i = 0; i < count; ++i) {
+         agx_index dest = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_instr *tex = agx_texture_sample_to(
+            b, dest, coords, packed, agx_zero(), agx_immediate(i), agx_zero(),
+            agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false,
+            false, AGX_GATHER_NONE, false);
+         tex->memory_is_packed = true;
+         agx_unit_test(b, dest);
+      }
+      agx_pressure_schedule(b->shader);
+      unsigned packs = 0;
+      agx_foreach_block(b->shader, block) {
+         agx_foreach_instr_in_block(block, I) {
+            if (I->op == AGX_OPCODE_PACK_SAMPLER_LOD_AGX3) {
+               packs++;
+               EXPECT_EQ(block, count == 4 ? agx_start_block(b->shader) : s.body);
+            }
+         }
+      }
+      EXPECT_EQ(packs, 1u);
+      ralloc_free(s.mem);
+   }
+}
+
 /* Copy n texels at constant x coordinates defined in the entry block. */
 static void
 emit_copies(copy_shader *s, unsigned n, bool reorderable)
@@ -1108,7 +1145,7 @@ TEST(M5CopySchedule, FragmentDeviceLoadsIssueAheadOfUsesAndInterleaveAlu)
 }
 
 /* AGX3C (including G18G) vertex shaders batch in-flight device loads in loop
- * bodies (e.g. morph-target / skinning loops), while straight-line vertex
+ * bodies (e.g. morph-target / skinning loops), while short straight-line vertex
  * blocks keep their tight pressure-scheduled register order. */
 TEST(M5CopySchedule, VertexLoopDeviceLoadsIssueAheadOfUses)
 {
@@ -1125,6 +1162,27 @@ TEST(M5CopySchedule, VertexLoopDeviceLoadsIssueAheadOfUses)
          emit_load_uses(&s, 6);
          agx_ilp_schedule(s.b->shader);
          if (loop)
+            EXPECT_GT(loads_before_first_add(s.body), 1u);
+         else
+            EXPECT_EQ(loads_before_first_add(s.body), 1u);
+         ralloc_free(s.mem);
+      }
+   }
+}
+
+TEST(M5CopySchedule, VertexStraightLineDeviceLoads)
+{
+   for (unsigned n : {7u, 8u, 12u}) {
+      for (bool emit_agx3d : {false, true}) {
+         SCOPED_TRACE(n);
+         SCOPED_TRACE(emit_agx3d);
+         copy_shader s;
+         copy_shader_init(&s, MESA_SHADER_VERTEX, false);
+         s.key.dev.emit_agx3d = emit_agx3d;
+         emit_load_uses(&s, n);
+         agx_ilp_schedule(s.b->shader);
+         agx_validate(s.b->shader, "straight-line vertex load schedule");
+         if (n >= 8 && !emit_agx3d)
             EXPECT_GT(loads_before_first_add(s.body), 1u);
          else
             EXPECT_EQ(loads_before_first_add(s.body), 1u);
