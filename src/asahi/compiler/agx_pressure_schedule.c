@@ -3329,8 +3329,7 @@ agx_ilp_schedule(agx_context *ctx)
    const bool m5_compute =
       m5 && ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble;
    const bool shared_compute_loads =
-      !ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE &&
-      !ctx->key->dev.emit_agx3d;
+      !ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE;
    /* Geometry-side stages use the sample schedule for copies and loop
     * samples, while other blocks retain their usual schedule below. */
    const bool geometry_copy = (m5 || dynamic) && !ctx->is_preamble &&
@@ -3513,10 +3512,16 @@ agx_ilp_schedule(agx_context *ctx)
             program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN).max_registers -
             AGX_ILP_M5_OCCUPANCY_MARGIN;
          load_cap = agx_ilp_m5_device_load_cap(program_peak);
-         if (!is_agx3 && mesa_shader_stage_is_compute(ctx->stage)) {
+         if ((!is_agx3 || ctx->key->dev.emit_agx3d) &&
+             mesa_shader_stage_is_compute(ctx->stage)) {
             signed static_cap = ilp_static_compute_cap(ctx);
             occupancy_cap = MIN2(occupancy_cap, static_cap);
-            load_cap = MIN2(load_cap, static_cap);
+            if (ctx->key->dev.emit_agx3d &&
+                program_peak + AGX_ILP_M5_LOAD_HEADROOM >
+                   static_cap + AGX_ILP_M5_OCCUPANCY_MARGIN)
+               load_cap = 0;
+            else
+               load_cap = MIN2(load_cap, static_cap);
          }
       }
    }
@@ -3552,8 +3557,18 @@ agx_ilp_schedule(agx_context *ctx)
    const unsigned budget = dynamic ? agx3_register_budget(ctx) : 0;
    const unsigned load_budget =
       dynamic ? agx_ilp_effective_register_budget(ctx) : 0;
+   const signed g18_static_compute_cap =
+      (ctx->key->dev.emit_agx3d && mesa_shader_stage_is_compute(ctx->stage))
+         ? ilp_static_compute_cap(ctx)
+         : AGX_ILP_M5_MAX_HALVES;
+   const bool g18_static_headroom =
+      !ctx->key->dev.emit_agx3d ||
+      program_peak + AGX_ILP_M5_LOAD_HEADROOM <=
+         g18_static_compute_cap + AGX_ILP_M5_OCCUPANCY_MARGIN;
    const signed device_load_cap =
-      shared_compute_loads ? agx_ilp_m5_device_load_cap(program_peak) : 0;
+      shared_compute_loads && g18_static_headroom
+         ? MIN2(agx_ilp_m5_device_load_cap(program_peak), g18_static_compute_cap)
+         : 0;
    /* Wider windows for two-level indirect load chains stay inside the
     * program's occupancy step, and that step ends where the register file
     * the allocator can use ends: AGX3B's file ends at half 191, inside the
@@ -3573,6 +3588,7 @@ agx_ilp_schedule(agx_context *ctx)
                     program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN).max_registers,
                  file_halves) -
             AGX_ILP_M5_OCCUPANCY_MARGIN;
+         chained_step_cap = MIN2(chained_step_cap, g18_static_compute_cap);
       }
       if ((m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d && dynamic &&
           program_ra_peak >= 0 && program_ra_peak + 4 <= file_halves) {
@@ -3625,7 +3641,7 @@ agx_ilp_schedule(agx_context *ctx)
       /* Device and local loads too, in and outside loops: the pressure order
        * places each right before its first use, so the block waits for one
        * load at a time, as it would for samples. A copy block keeps its own
-       * schedule. Exclude G18G (AGX3C with emit_agx3d). */
+       * schedule. */
       const bool compute_loads = shared_compute_loads && !copy;
       unsigned device_loads = 0;
       const unsigned loads =
@@ -3815,14 +3831,19 @@ agx_ilp_schedule(agx_context *ctx)
                         false, false, cs_strict_ra, false, &dag_state);
                   }
                }
-            } else if (!dynamic || growth > 0) {
+            } else if ((!ctx->key->dev.emit_agx3d || !loads ||
+                        samples >= (loop_samples ? AGX_ILP_M5_LOOP_MIN_SAMPLES
+                                                 : AGX_ILP_FS_MIN_SAMPLES)) &&
+                       (!dynamic || growth > 0)) {
                ilp_schedule_block(ctx, block, memctx, native_uniforms,
                                   alu_latency, 16 * alu_latency, growth, 0,
                                   NULL, false, true, AGX_ILP_FS_SAMPLE_HALVES,
                                   copy ? AGX_ILP_M5_COPY_SAMPLES
                                        : AGX_ILP_FS_HOIST_SAMPLES,
-                                  copy, loads > 0, false, false, false, false,
-                                  false, false, false, false, false, &dag_state);
+                                  copy,
+                                  !ctx->key->dev.emit_agx3d && loads > 0, false,
+                                  false, false, false, false, false, false,
+                                  false, false, &dag_state);
             }
          }
          continue;

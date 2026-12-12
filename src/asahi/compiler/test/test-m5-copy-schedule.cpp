@@ -232,16 +232,20 @@ TEST(M5CopySchedule, ComputeDeviceLoadsIssueAheadOfUses)
    ralloc_free(s.mem);
 }
 
-/* G18G compiles as AGX3C with emit_agx3d and keeps the pressure order. */
-TEST(M5CopySchedule, G18GComputeDeviceLoadsKeepTheirOrder)
+/* G18G compiles as AGX3C with emit_agx3d and batches compute device loads
+ * inside its occupancy step while respecting its static register split. */
+TEST(M5CopySchedule, G18GComputeDeviceLoadsIssueAheadOfUses)
 {
    copy_shader s;
    copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
    s.key.dev.chip = AGX_CHIP_G17G;
    s.key.dev.emit_agx3d = true;
+   s.b->shader->nir->info.workgroup_size[0] = 256;
+   s.b->shader->nir->info.workgroup_size[1] = 1;
+   s.b->shader->nir->info.workgroup_size[2] = 1;
    emit_load_uses(&s, 6);
    agx_ilp_schedule(s.b->shader);
-   EXPECT_EQ(loads_before_first_add(s.body), 1u);
+   EXPECT_GT(loads_before_first_add(s.body), 1u);
    ralloc_free(s.mem);
 }
 
@@ -320,6 +324,54 @@ max_device_loads_in_flight(agx_block *block)
 }
 
 } /* namespace */
+
+TEST(M5CopySchedule, G18GComputeDeviceLoadsRespectStaticSplitCap)
+{
+   for (unsigned wg : {256u, 640u, 1024u}) {
+      SCOPED_TRACE(wg);
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.dev.chip = AGX_CHIP_G17G;
+      s.key.dev.emit_agx3d = true;
+      s.b->shader->nir->info.workgroup_size[0] = wg;
+      s.b->shader->nir->info.workgroup_size[1] = 1;
+      s.b->shader->nir->info.workgroup_size[2] = 1;
+      /* 40 live 64-bit values (160 halves) put program_peak in the 184-half
+       * step (device_load_cap = 176). A 256-thread workgroup fits (static cap
+       * 248) and batches loads, while 640- and 1024-thread workgroups have
+       * static caps of 152 and 96 halves and must keep pressure order. */
+      agx_builder *b = s.b;
+      b->cursor = agx_after_block(s.body);
+      agx_index address = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index held[40];
+      for (unsigned i = 0; i < 40; ++i)
+         held[i] = agx_mov_imm(b, 64, 1000 + i);
+      agx_index sum = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 6; ++i) {
+         agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, v, address, agx_immediate(i * 4),
+                            AGX_FORMAT_I32, 1, 0, false);
+         sum = agx_iadd(b, sum, v, 0);
+      }
+      for (unsigned i = 0; i < 40; ++i) {
+         agx_index lo = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index hi = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *sp = agx_split(b, 2, held[i]);
+         sp->dest[0] = lo;
+         sp->dest[1] = hi;
+         sum = agx_iadd(b, sum, lo, 0);
+         sum = agx_iadd(b, sum, hi, 0);
+      }
+      agx_unit_test(b, sum);
+
+      agx_ilp_schedule(s.b->shader);
+      if (wg == 256u)
+         EXPECT_GT(max_device_loads_in_flight(s.body), 1u);
+      else
+         EXPECT_EQ(max_device_loads_in_flight(s.body), 1u);
+      ralloc_free(s.mem);
+   }
+}
 
 /* Compute device loads issue ahead of their uses a few at a time (four in
  * flight), not all of a block's loads before the first use. */
