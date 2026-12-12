@@ -12,7 +12,7 @@
  * Fold 32-bit float selects with uniform conditions whose arms are affine
  * functions of the same divergent scalar `x` with uniform coefficients:
  *
- *   bcsel(u_cond, x, (x + u_b) * u_a)  ->  ffma(x, k_mul, k_add)
+ *   bcsel(u_cond, x, (x + u_b) * u_a)  ->  (x + k_add) * k_mul
  *   bcsel(u_cond, x, x * u_a + u_b)    ->  ffma(x, k_mul, k_add)
  *   bcsel(u_cond, x, x * u_a)          ->  fmul(x, k_mul)
  *   bcsel(u_cond, x, x + u_b)          ->  fadd(x, k_add)
@@ -30,12 +30,10 @@
  * when x is an integer conversion, whose values the identity op returns bit for
  * bit (identity_arm_is_exact_int_to_float).
  *
- * Also absorbs a following uniform scale:
+ * Keep a scale outside an addition. Distributing it rounds the scaled bias
+ * independently, so even exact cancellation can leave a nonzero residual.
  *
- *   fmul(u_s, ffma(x, u_a, u_b))       ->  ffma(x, u_s * u_a, u_s * u_b)
- *
- * when the inner ffma has a single use, and factors shared-bias negated step
- * chains in the same basic block:
+ * Also factor shared-bias negated step chains in the same basic block:
  *
  *   (bias - (z + dz))                  ->  (bias - z) - dz
  *   (bias - (dz * k + z))              ->  ffma(-dz, k, bias - z)
@@ -48,7 +46,7 @@ struct affine_form {
    nir_scalar base;
    nir_scalar mul;        /* def == NULL means implicit 1.0f */
    nir_scalar add;        /* def == NULL means implicit -0.0f */
-   bool add_before_mul;   /* true => (base + add) * mul */
+   nir_def *pre_add;      /* inner fadd for (base + add) * mul */
    unsigned ops;          /* number of divergent ALU ops matched */
    nir_def *single_use_def; /* outer divergent ALU def, if any */
 };
@@ -267,7 +265,7 @@ collect_affine_forms(nir_scalar raw, struct affine_form out[3],
                      .base = a0,
                      .mul = u,
                      .add = a1,
-                     .add_before_mul = true,
+                     .pre_add = d.def,
                      .ops = 2,
                      .single_use_def = &alu->def,
                   };
@@ -277,7 +275,7 @@ collect_affine_forms(nir_scalar raw, struct affine_form out[3],
                      .base = a1,
                      .mul = u,
                      .add = a0,
-                     .add_before_mul = true,
+                     .pre_add = d.def,
                      .ops = 2,
                      .single_use_def = &alu->def,
                   };
@@ -336,23 +334,21 @@ is_const_float(nir_def *def, float val)
           fui(nir_scalar_as_float(s)) == fui(val);
 }
 
-static nir_def *
-emit_uniform_add_coeff(nir_builder *b, const struct affine_form *f,
-                       nir_def *mul_def)
+/* Count only directly consumed operations. A move skipped by the matcher
+ * may itself have other uses, keeping the original arithmetic live.
+ */
+static unsigned
+dead_arm_ops(const struct affine_form *arm, nir_def *src)
 {
-   if (!f->add.def) {
-      /* -0.0, not +0.0: x + +0.0 turns x == -0.0 into +0.0. */
-      nir_def *z = nir_imm_float(b, -0.0f);
-      z->divergent = false;
-      return z;
-   }
-   nir_def *a = emit_uniform_scalar(b, f->add, 0.0f);
-   if (f->add_before_mul && f->mul.def) {
-      nir_def *p = nir_fmul(b, a, mul_def);
-      p->divergent = false;
-      return p;
-   }
-   return a;
+   if (arm->single_use_def != src || !def_has_single_alu_use(src))
+      return 0;
+
+   if (!arm->pre_add || !def_has_single_alu_use(arm->pre_add))
+      return 1;
+
+   nir_alu_instr *mul = nir_def_as_alu(src);
+   return 1 + (mul->src[0].src.ssa == arm->pre_add ||
+               mul->src[1].src.ssa == arm->pre_add);
 }
 
 /* Whether every use of `def`, through moves, vecs and the data sources of
@@ -467,13 +463,17 @@ try_fold_uniform_affine_bcsel(nir_builder *b, nir_alu_instr *sel,
    const struct affine_form *ft = &tf[best_ti];
    const struct affine_form *ff_sel = &ff[best_fi];
 
-   /* Require at least one matched divergent ALU arm to become dead so we
-    * strictly reduce divergent ALU count (bcsel + >=1 op -> 1 op). */
-   bool frees_div_op =
-      (ft->single_use_def && def_has_single_alu_use(ft->single_use_def)) ||
-      (ff_sel->single_use_def &&
-       def_has_single_alu_use(ff_sel->single_use_def));
-   if (!frees_div_op)
+   /* An identity, a lone add or a lone multiply fits either order. A
+    * multiply with a following bias cannot share an add-first sequence.
+    */
+   bool add_first = ft->pre_add || ff_sel->pre_add;
+   if (add_first && ((!ft->pre_add && ft->mul.def && ft->add.def) ||
+                     (!ff_sel->pre_add && ff_sel->mul.def && ff_sel->add.def)))
+      return false;
+
+   /* Removing the select must strictly reduce the divergent ALU count. */
+   unsigned dead = dead_arm_ops(ft, t_sc.def) + dead_arm_ops(ff_sel, f_sc.def);
+   if (dead < (add_first ? 2 : 1))
       return false;
 
    /* An identity arm needs one of the two proofs. Decide before emitting
@@ -496,8 +496,8 @@ try_fold_uniform_affine_bcsel(nir_builder *b, nir_alu_instr *sel,
 
    nir_def *a_t = emit_uniform_scalar(b, ft->mul, 1.0f);
    nir_def *a_f = emit_uniform_scalar(b, ff_sel->mul, 1.0f);
-   nir_def *b_t = emit_uniform_add_coeff(b, ft, a_t);
-   nir_def *b_f = emit_uniform_add_coeff(b, ff_sel, a_f);
+   nir_def *b_t = emit_uniform_scalar(b, ft->add, -0.0f);
+   nir_def *b_f = emit_uniform_scalar(b, ff_sel->add, -0.0f);
    _mesa_hash_table_insert(cache, a_t, (void *)(uintptr_t)1);
    _mesa_hash_table_insert(cache, a_f, (void *)(uintptr_t)1);
    _mesa_hash_table_insert(cache, b_t, (void *)(uintptr_t)1);
@@ -531,6 +531,8 @@ try_fold_uniform_affine_bcsel(nir_builder *b, nir_alu_instr *sel,
       res = nir_fadd(b, x, k_add);
    } else if (is_const_float(k_add, -0.0f) || is_const_float(k_add, 0.0f)) {
       res = nir_fmul(b, x, k_mul);
+   } else if (add_first) {
+      res = nir_fmul(b, nir_fadd(b, x, k_add), k_mul);
    } else {
       res = nir_ffma(b, x, k_mul, k_add);
    }
@@ -538,95 +540,6 @@ try_fold_uniform_affine_bcsel(nir_builder *b, nir_alu_instr *sel,
    _mesa_hash_table_insert(cache, res, (void *)(uintptr_t)0);
 
    nir_def_replace(&sel->def, res);
-   return true;
-}
-
-static bool
-try_absorb_uniform_scale_into_ffma(nir_builder *b, nir_alu_instr *mul,
-                                   struct hash_table *cache)
-{
-   if (mul->op != nir_op_fmul || mul->fp_math_ctrl != nir_fp_fast_math ||
-       mul->def.bit_size != 32 || mul->def.num_components != 1)
-      return false;
-
-   nir_scalar s0 =
-      nir_scalar_chase_movs(nir_get_scalar(mul->src[0].src.ssa,
-                                           mul->src[0].swizzle[0]));
-   nir_scalar s1 =
-      nir_scalar_chase_movs(nir_get_scalar(mul->src[1].src.ssa,
-                                           mul->src[1].swizzle[0]));
-
-   nir_scalar u_s = {NULL, 0}, d = {NULL, 0};
-   if (scalar_is_preamble_f32(s0, cache) && scalar_is_main_f32(s1, cache)) {
-      u_s = s0;
-      d = s1;
-   } else if (scalar_is_preamble_f32(s1, cache) &&
-              scalar_is_main_f32(s0, cache)) {
-      u_s = s1;
-      d = s0;
-   } else {
-      return false;
-   }
-
-   if (!nir_scalar_is_alu(d) || !def_has_single_alu_use(d.def))
-      return false;
-
-   nir_alu_instr *inner = nir_def_as_alu(d.def);
-   if (inner->fp_math_ctrl != nir_fp_fast_math ||
-       inner->def.num_components != 1)
-      return false;
-
-   nir_scalar x = {NULL, 0}, u_a = {NULL, 0}, u_b = {NULL, 0};
-   if (inner->op == nir_op_ffma) {
-      nir_scalar a0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(d, 0));
-      nir_scalar a1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(d, 1));
-      nir_scalar a2 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(d, 2));
-      if (!scalar_is_preamble_f32(a2, cache))
-         return false;
-      if (scalar_is_main_f32(a0, cache) && scalar_is_preamble_f32(a1, cache)) {
-         x = a0;
-         u_a = a1;
-         u_b = a2;
-      } else if (scalar_is_main_f32(a1, cache) &&
-                 scalar_is_preamble_f32(a0, cache)) {
-         x = a1;
-         u_a = a0;
-         u_b = a2;
-      } else {
-         return false;
-      }
-   } else if (inner->op == nir_op_fadd) {
-      nir_scalar a0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(d, 0));
-      nir_scalar a1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(d, 1));
-      if (scalar_is_main_f32(a0, cache) && scalar_is_preamble_f32(a1, cache)) {
-         x = a0;
-         u_b = a1;
-      } else if (scalar_is_main_f32(a1, cache) &&
-                 scalar_is_preamble_f32(a0, cache)) {
-         x = a1;
-         u_b = a0;
-      } else {
-         return false;
-      }
-   } else {
-      return false;
-   }
-
-   b->cursor = nir_before_instr(&mul->instr);
-   nir_def *us_def = emit_uniform_scalar(b, u_s, 1.0f);
-   nir_def *new_mul =
-      u_a.def ? nir_fmul(b, us_def, emit_uniform_scalar(b, u_a, 1.0f)) : us_def;
-   nir_def *new_add = nir_fmul(b, us_def, emit_uniform_scalar(b, u_b, 0.0f));
-   _mesa_hash_table_insert(cache, us_def, (void *)(uintptr_t)1);
-   _mesa_hash_table_insert(cache, new_mul, (void *)(uintptr_t)1);
-   _mesa_hash_table_insert(cache, new_add, (void *)(uintptr_t)1);
-
-   nir_def *x_def = nir_mov_scalar(b, x);
-   nir_def *res = nir_ffma(b, x_def, new_mul, new_add);
-   _mesa_hash_table_insert(cache, x_def, (void *)(uintptr_t)0);
-   _mesa_hash_table_insert(cache, res, (void *)(uintptr_t)0);
-
-   nir_def_replace(&mul->def, res);
    return true;
 }
 
@@ -757,10 +670,6 @@ agx_nir_opt_uniform_affine_bcsel(nir_shader *shader)
             nir_alu_instr *alu = nir_instr_as_alu(instr);
 
             if (try_fold_uniform_affine_bcsel(&b, alu, cache)) {
-               impl_progress = true;
-               continue;
-            }
-            if (try_absorb_uniform_scale_into_ffma(&b, alu, cache)) {
                impl_progress = true;
                continue;
             }
