@@ -1832,6 +1832,73 @@ TEST(Agx3cSubgroupReduce, G18GFloatMinMaxUsesNativeReduce)
    }
 }
 
+TEST(Agx3cSubgroupReduce, G18GNativeQuadOps)
+{
+   const nir_intrinsic_op ops[] = {
+      nir_intrinsic_quad_broadcast,
+      nir_intrinsic_quad_swap_horizontal,
+      nir_intrinsic_quad_swap_vertical,
+      nir_intrinsic_quad_swap_diagonal,
+   };
+   for (nir_intrinsic_op op : ops) {
+      for (unsigned bits : {16u, 32u}) {
+         for (bool dynamic : {false, true}) {
+            if (dynamic && op != nir_intrinsic_quad_broadcast)
+               continue;
+            SCOPED_TRACE(op);
+            SCOPED_TRACE(bits);
+            SCOPED_TRACE(dynamic ? "dynamic" : "const");
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "g18g-quad");
+            b.shader->info.workgroup_size[0] = 32;
+            b.shader->info.workgroup_size[1] = 1;
+            b.shader->info.workgroup_size[2] = 1;
+            nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+            nir_def *in_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+            nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 4);
+            nir_def *x = nir_load_global(
+               &b, 1, bits,
+               nir_iadd(&b, in_addr,
+                        nir_u2u64(&b, nir_ishl_imm(&b, tid, bits == 16 ? 1 : 2))),
+               .align_mul = bits / 8);
+            nir_def *r = NULL;
+            if (op == nir_intrinsic_quad_broadcast) {
+               nir_def *lane = dynamic
+                                  ? nir_load_preamble(&b, 1, 32, .base = 8)
+                                  : nir_imm_int(&b, 2);
+               r = nir_quad_broadcast(&b, x, lane);
+            } else if (op == nir_intrinsic_quad_swap_horizontal) {
+               r = nir_quad_swap_horizontal(&b, x);
+            } else if (op == nir_intrinsic_quad_swap_vertical) {
+               r = nir_quad_swap_vertical(&b, x);
+            } else {
+               r = nir_quad_swap_diagonal(&b, x);
+            }
+            nir_store_global(
+               &b, r,
+               nir_iadd(&b, out_addr,
+                        nir_u2u64(&b, nir_ishl_imm(&b, tid, bits == 16 ? 1 : 2))),
+               .align_mul = bits / 8);
+
+            agx_preprocess_nir_g18g(b.shader);
+            struct agx_shader_key key = agx3c_key(true);
+            key.dev.chip = AGX_CHIP_G18G;
+            key.no_preamble = true;
+            struct agx_shader_part part = {};
+            ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+            ASSERT_NE(part.binary, nullptr);
+
+            /* Native 1-instruction quadshfl/quadbfly compiles far smaller than
+             * the multi-broadcast select tree fallback. */
+            EXPECT_LT(part.info.stats.instrs, 18u);
+
+            free(part.binary);
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
 TEST(Agx3cSubgroupReduce, G18GSharedTreeReduceEliminatesSharedMemory)
 {
    for (unsigned wg : {32u, 64u}) {
