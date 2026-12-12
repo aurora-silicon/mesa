@@ -284,9 +284,9 @@ test_vm_status_mirror_fast_reap(void)
       simple_mtx_destroy(&dev.dev.bo_map_lock);
    }
 
-   /* A VM error, device loss, multiple chunks or Aurora's per-submit
-    * cancellation all require polling. An invalid fd cannot prove success. */
-   for (unsigned mode = 0; mode < 4; ++mode) {
+   /* A VM error, device loss, multiple chunks, async submission or Aurora
+    * cancellation each require polling. An invalid fd cannot prove success. */
+   for (unsigned mode = 0; mode < 5; ++mode) {
       struct hk_device dev;
       struct hk_queue queue;
       init_test_device(&dev, AGX_CHIP_G17S);
@@ -297,10 +297,12 @@ test_vm_status_mirror_fast_reap(void)
       dev.vm_status_mirror.word = &vm_word;
       if (mode == 1)
          p_atomic_set(&dev.vk._lost.lost, 1);
+      if (mode == 3)
+         queue.drm.async_submit = true;
 
       struct drm_aurora_vm_status_page status = {0};
       struct agx_aurora_v2_state aurora = {.vm_status = &status};
-      if (mode == 3)
+      if (mode == 4)
          dev.dev.aurora_v2 = &aurora;
 
       const unsigned chunks = (mode == 2) ? 2 : 1;
