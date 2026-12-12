@@ -1599,8 +1599,9 @@ hk_queue_ensure_drm(struct hk_device *dev, struct hk_queue *queue,
    const uint64_t layouts[2] = {
       (render_rq & HK_RENDER_RQ_VERTEX) ? hk_gen1_ray_query_scs_layout(dev) : 0,
       (render_rq & HK_RENDER_RQ_FRAGMENT) ? hk_gen1_ray_query_scs_layout(dev) : 0};
-   const uint32_t id = agx_create_command_queue_with_render_scs(
-      &dev->dev, (enum drm_asahi_priority)(queue->drm.virt_ring_idx - 1), layouts);
+   const uint32_t id = agx_create_async_command_queue_with_render_scs(
+      &dev->dev, (enum drm_asahi_priority)(queue->drm.virt_ring_idx - 1),
+      layouts, NULL);
    if (id != UINT32_MAX) {
       *replaced = had_queue;
       queue->drm.render_rq = render_rq;
@@ -2948,8 +2949,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       sib_target = queue->sib.next;
       queue->sib.next = (queue->sib.next + 1) % queue->sib.count;
       if (sib_target && queue->sib.id[sib_target] == UINT32_MAX) {
-         queue->sib.id[sib_target] = agx_create_command_queue(
-            &dev->dev, (enum drm_asahi_priority)(queue->drm.virt_ring_idx - 1));
+         queue->sib.id[sib_target] = agx_create_async_command_queue(
+            &dev->dev, (enum drm_asahi_priority)(queue->drm.virt_ring_idx - 1),
+            NULL);
          if (queue->sib.id[sib_target] == UINT32_MAX) {
             /* Out of kernel queues: keep the ones already created. */
             queue->sib.count = sib_target;
