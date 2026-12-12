@@ -13380,11 +13380,6 @@ agx_g18_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
    const bool ftz32 = data && *(const bool *)data;
 
    switch (intr->intrinsic) {
-   case nir_intrinsic_quad_broadcast:
-   case nir_intrinsic_quad_swap_horizontal:
-   case nir_intrinsic_quad_swap_vertical:
-   case nir_intrinsic_quad_swap_diagonal:
-      return true;
    case nir_intrinsic_reduce: {
       unsigned cluster = nir_intrinsic_cluster_size(intr);
       if (cluster > 0 && cluster < 32)
@@ -13465,7 +13460,6 @@ agx_nir_lower_g18_subgroups(nir_shader *nir)
       .filter = agx_g18_subgroup_filter,
       .filter_data = &ftz32,
       .lower_reduce = true,
-      .lower_quad = true,
       .lower_to_scalar = true,
       .ballot_bit_size = 32,
       /* Keep NIR's canonical ballot shape until the normal AGX pass. */
