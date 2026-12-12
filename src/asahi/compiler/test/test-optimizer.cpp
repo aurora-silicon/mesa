@@ -840,8 +840,8 @@ TEST_F(Optimizer, G17PPreservesStandaloneSaturate)
    ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
 }
 
-/* AGX3B FFMA, FADD, and FMUL take the saturate of their result; transcendentals
- * and G18G keep the standalone saturate. */
+/* AGX3B and G18G FFMA, FADD, and FMUL take the saturate of their result;
+ * transcendentals keep the standalone saturate. */
 TEST_F(Optimizer, Agx3bFoldsSaturateIntoFfmaFaddAndFmul)
 {
    struct Case {
@@ -855,9 +855,10 @@ TEST_F(Optimizer, Agx3bFoldsSaturateIntoFfmaFaddAndFmul)
       {"agx3b_fadd", AGX_ISA_ENCODING_AGX3B, false, AGX_OPCODE_FADD, true},
       {"agx3b_fmul", AGX_ISA_ENCODING_AGX3B, false, AGX_OPCODE_FMUL, true},
       {"agx3b_rcp", AGX_ISA_ENCODING_AGX3B, false, AGX_OPCODE_RCP, false},
-      {"g18g_ffma", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FFMA, false},
-      {"g18g_fadd", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FADD, false},
-      {"g18g_fmul", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FMUL, false},
+      {"g18g_ffma", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FFMA, true},
+      {"g18g_fadd", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FADD, true},
+      {"g18g_fmul", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FMUL, true},
+      {"g18g_rcp", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_RCP, false},
    };
 
    for (const Case &c : cases) {
@@ -886,6 +887,89 @@ TEST_F(Optimizer, Agx3bFoldsSaturateIntoFfmaFaddAndFmul)
                   agx_is_equiv(J->src[1], agx_negzero());
       EXPECT_EQ(I->saturate, c.expect_folded) << c.name;
       EXPECT_EQ(fmovs, c.expect_folded ? 0u : 1u) << c.name;
+   }
+}
+
+TEST_F(Optimizer, G18gFoldsSaturateAndNarrowIntoFaddFmulFfma)
+{
+   struct Case {
+      const char *name;
+      enum agx_opcode op;
+      bool saturate;
+      bool narrow;
+      bool with_imm;
+      bool expect_folded;
+   } cases[] = {
+      {"fadd_narrow", AGX_OPCODE_FADD, false, true, false, true},
+      {"fmul_narrow", AGX_OPCODE_FMUL, false, true, false, true},
+      {"ffma_narrow", AGX_OPCODE_FFMA, false, true, false, true},
+      {"fadd_sat_narrow", AGX_OPCODE_FADD, true, true, false, true},
+      {"fmul_sat_narrow", AGX_OPCODE_FMUL, true, true, false, true},
+      {"ffma_sat_narrow", AGX_OPCODE_FFMA, true, true, false, true},
+      {"rcp_narrow_blocked", AGX_OPCODE_RCP, false, true, false, false},
+      {"fadd_imm_sat_blocked", AGX_OPCODE_FADD, true, false, true, false},
+      {"ffma_imm_narrow_blocked", AGX_OPCODE_FFMA, false, true, true, false},
+   };
+
+   for (const Case &c : cases) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.emit_agx3d = true;
+      b->shader->key = &key;
+
+      agx_index x = agx_preload(b, wx), y = agx_preload(b, wy),
+                z = agx_preload(b, wz);
+      agx_index imm = agx_immediate_f(1.0f);
+      agx_index value = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *I =
+         c.op == AGX_OPCODE_FFMA
+            ? agx_ffma_to(b, value, x, y, c.with_imm ? imm : z)
+            : c.op == AGX_OPCODE_FADD
+                 ? agx_fadd_to(b, value, x, c.with_imm ? imm : y)
+                 : c.op == AGX_OPCODE_FMUL
+                      ? agx_fmul_to(b, value, x, c.with_imm ? imm : y)
+                      : agx_rcp_to(b, value, x);
+      agx_index out = agx_temp(b->shader, c.narrow ? AGX_SIZE_16 : AGX_SIZE_32);
+      agx_fmov_to(b, out, value)->saturate = c.saturate;
+      agx_unit_test(b, out);
+
+      agx_optimize_and_dce(b->shader);
+
+      unsigned fmovs = 0;
+      agx_foreach_instr_global(b->shader, J)
+         fmovs += J != I && J->op == AGX_OPCODE_FADD &&
+                  agx_is_equiv(J->src[1], agx_negzero());
+      EXPECT_EQ(fmovs, c.expect_folded ? 0u : 1u) << c.name;
+      if (c.expect_folded) {
+         EXPECT_EQ(I->saturate, c.saturate) << c.name;
+         EXPECT_EQ(I->dest[0].size, c.narrow ? AGX_SIZE_16 : AGX_SIZE_32)
+            << c.name;
+      }
+   }
+
+   /* Constant operand must not be inlined afterwards into saturated or
+    * narrowing G18G FADD/FMUL/FFMA. */
+   for (bool narrow : {false, true}) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.emit_agx3d = true;
+      b->shader->key = &key;
+
+      agx_index x = agx_preload(b, wx), y = agx_preload(b, wy);
+      agx_index one = agx_mov_imm(b, 32, fui(1.0f));
+      agx_index val = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *I = agx_ffma_to(b, val, x, y, one);
+      agx_index out = agx_temp(b->shader, narrow ? AGX_SIZE_16 : AGX_SIZE_32);
+      agx_fmov_to(b, out, val)->saturate = !narrow;
+      agx_unit_test(b, out);
+
+      agx_optimize_and_dce(b->shader);
+
+      EXPECT_EQ(I->dest[0].size, narrow ? AGX_SIZE_16 : AGX_SIZE_32);
+      EXPECT_EQ(I->saturate, !narrow);
+      EXPECT_NE(I->src[2].type, AGX_INDEX_IMMEDIATE);
    }
 }
 
