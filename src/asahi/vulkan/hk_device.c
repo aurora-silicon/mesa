@@ -62,7 +62,7 @@ hk_g17p_prewarm_poly_kernels(struct hk_device *dev)
 {
 #define PREWARM(program, args)                                                \
    do {                                                                        \
-      if (agx_chip_g17_m5(dev->dev.chip)                                       \
+      if (agx_chip_hal300_path(dev->dev.chip)                                  \
              ? !agx_get_precompiled(&dev->bg_eot, program)                     \
              : !hk_g17p_compute_program_cache_prewarm(                         \
                   dev, program, sizeof(struct args)))                          \
@@ -83,8 +83,8 @@ hk_g17p_prewarm_poly_kernels(struct hk_device *dev)
 
 #undef PREWARM
 
-   /* M5 resets the geometry heap with an immediate-write kernel. */
-   if (agx_chip_g17_m5(dev->dev.chip) &&
+   /* M5 and G18G reset the geometry heap with an immediate-write kernel. */
+   if (agx_chip_hal300_path(dev->dev.chip) &&
        !agx_get_precompiled(&dev->bg_eot, LIBAGX_WRITE_U32S))
       return false;
 
@@ -1375,7 +1375,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * M5. Upload their immutable internal kernels with the device instead of
     * making the first vkCmdDraw that needs each kernel serialize on the
     * cache lock and allocate its executable image. */
-   if (agx_chip_native_or_m5(dev->dev.chip) &&
+   if (agx_chip_agx3_path(dev->dev.chip) &&
        !hk_g17p_prewarm_poly_kernels(dev)) {
       result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
       goto fail_bg_eot;
