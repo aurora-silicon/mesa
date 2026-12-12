@@ -7749,7 +7749,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    if (cs && !cmd->in_meta && cs == render->zls_first_cs &&
        cs->stats.cmds > 0 && !render->view_mask && render->layer_count == 1 &&
        render->cr.whole_attachments &&
-       agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip) &&
+       agx_chip_agx3_path(hk_cmd_buffer_device(cmd)->dev.chip) &&
        !(render->flags & (VK_RENDERING_SUSPENDING_BIT |
                           VK_RENDERING_RESUMING_BIT)) &&
        render->tilebuffer.nr_samples > 1 &&
@@ -8084,11 +8084,12 @@ hk_build_agx3_store_and_resolve_eot(
       };
    }
 
-   if (agx_chip_g17_m5(dev->dev.chip)) {
+   if (agx_chip_hal300_path(dev->dev.chip)) {
       const bool multisample =
          ((key.tib.nr_samples == 2 && key.tib.tile_size == 32 * 32) ||
           (key.tib.nr_samples == 4 && key.tib.tile_size == 32 * 16) ||
-          (key.tib.nr_samples == 8 && key.tib.tile_size == 16 * 16));
+          (agx_chip_g17_m5(dev->dev.chip) && key.tib.nr_samples == 8 &&
+           key.tib.tile_size == 16 * 16));
       if (!multisample || key.tib.sample_size_B != 8 ||
           agx_g17p_mrt_eot_selector(logical) != 0x75 ||
           hk_agx3_format_needs_shader_resolve(logical))
