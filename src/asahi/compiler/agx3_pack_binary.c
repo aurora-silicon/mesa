@@ -12340,14 +12340,17 @@ agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
                           bool ssa, struct agx3_fsel32_gpu1_desc *d)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->key->dev.emit_agx3d || I->op != AGX_OPCODE_FCMPSEL ||
+       I->op != AGX_OPCODE_FCMPSEL ||
        I->nr_dests != 1 || I->nr_srcs != 4 || I->saturate ||
        !agx3_m5_fsel_register(I->dest[0], ssa, false) ||
        agx_channels(I->dest[0]) != 1)
       return false;
+   bool any_uniform = false;
    for (unsigned i = 0; i < 4; ++i) {
       const agx_index x = I->src[i];
       const bool compared = i < 2;
+      if (x.type == AGX_INDEX_UNIFORM)
+         any_uniform = true;
       /* Nor does an immediate take a modifier: a minifloat's sign is in its
        * bits. */
       const bool immediate =
@@ -12358,6 +12361,10 @@ agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
           !agx3_m5_fsel_uniform(x, compared))
          return false;
    }
+   /* G18G keeps its existing register-only compare-select forms untouched;
+    * route only uniform-bearing selects through the shared GPU1 form. */
+   if (ctx->key->dev.emit_agx3d && !any_uniform)
+      return false;
    if (I->src[2].type == AGX_INDEX_IMMEDIATE &&
        I->src[3].type == AGX_INDEX_IMMEDIATE)
       return false;
