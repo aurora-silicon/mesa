@@ -242,19 +242,27 @@ check_ioto_range_patch(void)
       }
    }
 
-   /* 4. Ambiguous delta (two earlier bases within INT16_MAX) is refused. */
+   /* 4. Ambiguous delta (two earlier materialized bases within INT16_MAX) is
+    *    refused, and a stray ldimm matching a delta-shared range is refused. */
    const uint64_t close1 = base0 + 0x100u;
    const uint32_t close1_lo = (uint32_t)close1;
    uint8_t ambig_prog[14];
    memcpy(ambig_prog + 0, ldimm6_tmpl, 6);
-   memcpy(ambig_prog + 2, &lo0, 4);
+   memcpy(ambig_prog + 2, &close1_lo, 4);
    memcpy(ambig_prog + 6, ldimm6_tmpl, 6);
-   memcpy(ambig_prog + 8, &close1_lo, 4);
+   memcpy(ambig_prog + 8, &lo0, 4);
    memcpy(ambig_prog + 12, end2, 2);
-   const uint64_t ambig_addrs[3] = {base0, close1, base0 + 0x200u};
+   const uint64_t ambig_addrs[3] = {close1, base0, base0 + 0x200u};
    if (agx3d_ioto_build_range_patch(ambig_prog, sizeof(ambig_prog), ambig_addrs,
                                     sizes, 3, &plan)) {
       fprintf(stderr, "ioto_range_patch: ambiguous base delta was not rejected\n");
+      failures++;
+   }
+   const uint64_t stray_addrs[2] = {base0, close1};
+   const uint16_t stray_sz[2] = {8, 8};
+   if (agx3d_ioto_build_range_patch(ambig_prog, sizeof(ambig_prog), stray_addrs,
+                                    stray_sz, 2, &plan)) {
+      fprintf(stderr, "ioto_range_patch: stray ldimm on delta range not rejected\n");
       failures++;
    }
 
@@ -274,14 +282,63 @@ check_ioto_range_patch(void)
       failures++;
    }
 
-   /* 6. 32-bit low-address wrap and low<=0xffff are ineligible. */
+   /* 6. 32-bit low-address wrap, low<=0xffff, and zero/odd sizes are ineligible. */
    const uint64_t wrap_addr[1] = {UINT64_C(0x1fffffff8)};
    const uint16_t wrap_sz[1] = {8};
    const uint64_t low_addr[1] = {UINT64_C(0x100001000)};
+   const uint16_t zero_sz[1] = {0};
+   const uint16_t odd_sz[1] = {3};
    if (agx3d_ioto_ranges_patch_eligible(wrap_addr, wrap_sz, 1) ||
-       agx3d_ioto_ranges_patch_eligible(low_addr, wrap_sz, 1)) {
-      fprintf(stderr, "ioto_range_patch: wrap/low-address eligibility failed\n");
+       agx3d_ioto_ranges_patch_eligible(low_addr, wrap_sz, 1) ||
+       agx3d_ioto_ranges_patch_eligible(addrs, zero_sz, 1) ||
+       agx3d_ioto_ranges_patch_eligible(addrs, odd_sz, 1)) {
+      fprintf(stderr, "ioto_range_patch: eligibility checks failed\n");
       failures++;
+   }
+
+   /* 7. Multi-chunk range whose later 16-byte chunk crosses an earlier
+    *    materialized base must be refused for both delta-shared and
+    *    self-owned ranges. */
+   {
+      uint8_t cross_prog[20];
+      const uint32_t c_lo0 = 0x00100000u;
+      const uint32_t c_lo1 = 0x00200008u;
+      const uint32_t c_lo2 = 0x001fff00u;
+      memcpy(cross_prog + 0, ldimm6_tmpl, 6);
+      memcpy(cross_prog + 2, &c_lo0, 4);
+      memcpy(cross_prog + 6, ldimm6_tmpl, 6);
+      memcpy(cross_prog + 8, &c_lo1, 4);
+      memcpy(cross_prog + 12, ldimm6_tmpl, 6);
+      memcpy(cross_prog + 14, &c_lo2, 4);
+      memcpy(cross_prog + 18, end2, 2);
+      const uint64_t cd_addrs[4] = {
+         UINT64_C(0x4000100000), UINT64_C(0x4000200008),
+         UINT64_C(0x40001fff00), UINT64_C(0x4000200000),
+      };
+      const uint16_t cd_sizes[4] = {8, 4, 4, 16};
+      if (agx3d_ioto_build_range_patch(cross_prog, sizeof(cross_prog), cd_addrs,
+                                       cd_sizes, 4, &plan)) {
+         fprintf(stderr, "ioto_range_patch: cross-base delta range not rejected\n");
+         failures++;
+      }
+
+      uint8_t self_prog[14];
+      const uint32_t s_lo0 = 0x00200010u;
+      const uint32_t s_lo1 = 0x00200000u;
+      memcpy(self_prog + 0, ldimm6_tmpl, 6);
+      memcpy(self_prog + 2, &s_lo0, 4);
+      memcpy(self_prog + 6, ldimm6_tmpl, 6);
+      memcpy(self_prog + 8, &s_lo1, 4);
+      memcpy(self_prog + 12, end2, 2);
+      const uint64_t cs_addrs[2] = {
+         UINT64_C(0x4000200010), UINT64_C(0x4000200000),
+      };
+      const uint16_t cs_sizes[2] = {4, 16};
+      if (agx3d_ioto_build_range_patch(self_prog, sizeof(self_prog), cs_addrs,
+                                       cs_sizes, 2, &plan)) {
+         fprintf(stderr, "ioto_range_patch: cross-base self range not rejected\n");
+         failures++;
+      }
    }
 
    return failures;
