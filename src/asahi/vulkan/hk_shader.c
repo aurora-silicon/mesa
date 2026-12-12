@@ -15629,11 +15629,10 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool ms_dma = backend_key.no_preamble &&
                        sw_stage == MESA_SHADER_MESH && hw &&
                        nir->info.stage == MESA_SHADER_MESH;
-   if ((agx_chip_native_agx3(dev->dev.chip) &&
-        (fs_dma || vs_dma || cs_dma || ms_dma)) ||
+   if ((agx_chip_native_agx3(dev->dev.chip) && (fs_dma || vs_dma || ms_dma)) ||
        (agx_chip_g17_m5(dev->dev.chip) &&
         (fs_dma || vs_dma || ms_dma || (cs_dma && m5_compute_cprog))) ||
-       (dev->dev.chip == AGX_CHIP_G18G && cs_dma)) {
+       (agx_chip_direct_compute_uniform_dma(dev->dev.chip) && cs_dma)) {
       backend_key.g17p_uniform_dma = true;
       backend_key.g17p_dma_root = root;
       if (vs_dma)
