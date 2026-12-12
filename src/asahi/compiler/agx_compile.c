@@ -7956,13 +7956,14 @@ agx_lower_agx3_widening_int(agx_context *ctx)
       return false;
 
    const bool agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+   const bool g18g = agx_is_g18g(&ctx->key->dev);
    bool progress = false;
    agx_foreach_instr_global_safe(ctx, I) {
-      const bool agx3b_wide_imad =
-         agx3b && I->op == AGX_OPCODE_IMAD && I->nr_srcs == 3 &&
+      const bool wide_imad =
+         (agx3b || g18g) && I->op == AGX_OPCODE_IMAD && I->nr_srcs == 3 &&
          I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_64 &&
          agx_channels(I->dest[0]) == 1;
-      if (!agx3b_wide_imad &&
+      if (!wide_imad &&
           (!((I->op == AGX_OPCODE_IMAD && I->nr_srcs == 3) ||
              (I->op == AGX_OPCODE_IADD && I->nr_srcs == 2 && !I->saturate)) ||
            I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_32 ||
@@ -8002,13 +8003,13 @@ agx_lower_agx3_widening_int(agx_context *ctx)
             agx_mov_to(&b, wide, src);
          else
             agx_signext_to(&b, wide, src);
-         if (agx3b_wide_imad && is_unsigned)
+         if (wide_imad && is_unsigned)
             wide.abs = true;
          I->src[s] = negate ? agx_neg(wide) : wide;
          progress = true;
       }
 
-      if (agx3b_wide_imad) {
+      if (wide_imad) {
          /* Commute a lone immediate in slot A into slot B so the packer sees
           * the register in slot A and can use the 8-bit immediate multiplier
           * form when it fits. */
@@ -8030,11 +8031,34 @@ agx_lower_agx3_widening_int(agx_context *ctx)
             progress = true;
          }
 
-         /* Slot B accepts only an 8-bit unsigned immediate (without .abs/.neg).
-          * Clear .abs on an 8-bit immediate (hardware always zero-extends it)
-          * and materialize wider or negated immediates into a 32-bit register. */
+         /* On AGX3B, slot B accepts an 8-bit unsigned immediate (without
+          * .abs/.neg). On G18G, imadd64 requires a register multiplier (keep
+          * x * 0 + 0 intact for the packer's clr fold) and matching sign
+          * extension on both 32-bit multiplicands. */
          if (I->src[1].type == AGX_INDEX_IMMEDIATE) {
-            if (I->src[1].value <= 0xff && !I->src[1].neg) {
+            if (g18g) {
+               const bool zero_fold =
+                  I->src[1].value == 0 && !I->src[1].neg &&
+                  I->src[2].type == AGX_INDEX_IMMEDIATE &&
+                  I->src[2].value == 0 && !I->src[2].neg;
+               if (zero_fold) {
+                  if (I->src[1].abs) {
+                     I->src[1].abs = false;
+                     progress = true;
+                  }
+                  if (I->src[2].abs) {
+                     I->src[2].abs = false;
+                     progress = true;
+                  }
+               } else {
+                  uint32_t imm =
+                     I->src[1].neg ? -(uint32_t)I->src[1].value : I->src[1].value;
+                  agx_index wide = agx_mov_imm(&b, 32, imm);
+                  wide.abs = I->src[0].abs;
+                  I->src[1] = wide;
+                  progress = true;
+               }
+            } else if (I->src[1].value <= 0xff && !I->src[1].neg) {
                if (I->src[1].abs) {
                   I->src[1].abs = false;
                   progress = true;
@@ -8054,6 +8078,16 @@ agx_lower_agx3_widening_int(agx_context *ctx)
              (I->src[2].value > 0xff || I->src[2].abs)) {
             if (I->src[2].value <= 0xff && !I->src[2].neg) {
                I->src[2].abs = false;
+            } else if (g18g) {
+               int64_t val =
+                  I->src[2].neg ? -(int64_t)(uint32_t)I->src[2].value
+                                : (int64_t)(uint32_t)I->src[2].value;
+               agx_index lo = agx_mov_imm(&b, 32, (uint32_t)val);
+               agx_index hi = agx_mov_imm(&b, 32, (uint32_t)((uint64_t)val >> 32));
+               agx_index wide = agx_temp(ctx, AGX_SIZE_64);
+               agx_index pair[2] = {lo, hi};
+               agx_emit_collect_to(&b, wide, 2, pair);
+               I->src[2] = wide;
             } else {
                uint32_t imm =
                   I->src[2].neg ? -(uint32_t)I->src[2].value : I->src[2].value;
@@ -24372,13 +24406,13 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
    const bool form_preamble = !key->secondary && !key->no_preamble;
    const bool is_agx3 = key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
                         key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
-   const bool native_wide_product = is_agx3 && !key->dev.emit_agx3d;
+   const bool native_wide_product = is_agx3;
 
    /* AGX2 has native 64-bit add and 32x32->64 multiply forms, so the shared
     * compiler options preserve them.  AGX3 has no grounded 64-bit add, so
     * lower it to low/add, carry, high/add.
     *
-    * Both AGX3B and non-G18G AGX3C have grounded 32x32->64 multiply forms
+    * AGX3B, AGX3C, and G18G (AGX3D) all have grounded 32x32->64 multiply forms
     * (agx3_iadd_core.c, dest_64), so keep 32x32->64 products native and build
     * 64x64->64 multiplies on them via agx_nir_lower_imul64.
     *
@@ -24644,7 +24678,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    const bool is_agx3 = key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
                         key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
    const bool is_agx3b = key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
-   const bool native_wide_product = is_agx3 && !key->dev.emit_agx3d;
+   const bool native_wide_product = is_agx3;
 
    /* The AGX3B packer admits SR 34/36 in the stages below; AGX3C admits SR 34
     * across non-fragment subgroup stages and lowers TOTAL_ACTIVE_THREADS via
