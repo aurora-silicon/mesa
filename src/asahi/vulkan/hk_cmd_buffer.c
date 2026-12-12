@@ -620,6 +620,8 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    if (cmd->m5_pushed_images)
       _mesa_set_clear(cmd->m5_pushed_images, NULL);
    util_dynarray_clear(&cmd->oq_ends);
+   cmd->ts_qreset_inline_count = 0;
+   cmd->ts_qreset_overflow = false;
    hk_release_oq_segments(cmd);
 
    /* Reset the small common prefix of `state`, leaving the guarded tail

@@ -33,6 +33,7 @@
 #include "asahi/lib/agx_va_runtime_hole.h"
 #include "asahi/libagx/query.h"
 #include "hk_query_oq.h"
+#include "hk_query_pool.h"
 
 #include "hk_private.h"
 #include "hk_barrier.h"
@@ -3621,6 +3622,14 @@ struct hk_cmd_buffer {
 
    /* struct hk_oq_end for every occlusion query this command buffer ends. */
    struct util_dynarray oq_ends;
+
+   /* Recorded VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool ranges for
+    * spec-strict host-side elision when a submission holds only pure timestamp
+    * resets and no in-flight GPU work overlaps them. */
+#define HK_CMD_TS_QRESET_INLINE 8u
+   struct hk_ts_query_reset ts_qreset_inline[HK_CMD_TS_QRESET_INLINE];
+   uint8_t ts_qreset_inline_count;
+   bool ts_qreset_overflow;
 
    /* Segment counters this command buffer owns (uint16_t), and the additions
     * not yet recorded (uint32_t, destination | source << 16). */
