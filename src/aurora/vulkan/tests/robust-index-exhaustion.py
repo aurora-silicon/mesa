@@ -343,41 +343,60 @@ static uint2 vload2(uint offset, const uint32_t *words) {
 API_PREFIX = r'''
 #include <stddef.h>
 #include <errno.h>
+#include <threads.h>
 #define VKAPI_ATTR
 #define VKAPI_CALL
 #define MESA_TRACE_FUNC() ((void)0)
 #define unlikely(x) (x)
+#define likely(x) (x)
+#define MIN2(a,b) ((a)<(b)?(a):(b))
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define p_atomic_read(p) __atomic_load_n((p), __ATOMIC_RELAXED)
+#define p_atomic_dec(p) __atomic_sub_fetch((p),1,__ATOMIC_RELAXED)
+#define vk_error(obj,err) (err)
+#define mesa_logw_once(...) assert(false)
 #define container_of(p,t,m) ((t*)((char*)(p)-offsetof(t,m)))
 #define VK_FROM_HANDLE(t,n,h) struct t *n=(struct t*)(h)
 #define STACK_ARRAY(t,n,c) t n[c]
 #define STACK_ARRAY_FINISH(n) ((void)(n))
-#define VK_QUERY_RESULT_WAIT_BIT 1
+#define VK_QUERY_RESULT_64_BIT 1
+#define VK_QUERY_RESULT_WAIT_BIT 2
+#define VK_QUERY_RESULT_WITH_AVAILABILITY_BIT 4
+#define VK_QUERY_RESULT_PARTIAL_BIT 8
 #define VK_SEMAPHORE_WAIT_ANY_BIT 1
 #define VK_SEMAPHORE_TYPE_TIMELINE 1
 #define DRM_ASAHI_FEATURE_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_IOCTL_ASAHI_GET_PARAMS 1
 #define BRL_QUERY_TIMEOUT 2000000000ull
+#define BRL_HEAP_SLOTS 8u
 #define VK_SYNC_FEATURE_CPU_WAIT 1
 #define vk_foreach_queue(q,d) for(struct vk_queue *q=(d)->queue;q;q=NULL)
 typedef int VkResult;typedef void *VkDevice,*VkFence,*VkSemaphore,*VkQueryPool,*VkQueue;
 typedef uint32_t VkBool32,VkQueryResultFlags;typedef uint64_t VkDeviceSize,VkPipelineStageFlags2;
-enum {VK_SUCCESS=0,VK_NOT_READY=1,VK_TIMEOUT=2,VK_ERROR_DEVICE_LOST=-4};
+enum {VK_SUCCESS=0,VK_NOT_READY=1,VK_TIMEOUT=2,VK_ERROR_OUT_OF_HOST_MEMORY=-1,
+ VK_ERROR_DEVICE_LOST=-4,VK_ERROR_FEATURE_NOT_PRESENT=-8};
+enum {VK_QUEUE_SUBMIT_MODE_IMMEDIATE, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE};
 enum vk_sync_wait_flags {VK_SYNC_WAIT_COMPLETE=1,VK_SYNC_WAIT_ANY=2};
 struct vk_sync {int unused;};struct vk_sync_type {int features;};
 struct vk_sync_wait {struct vk_sync *sync;uint64_t stage_mask,wait_value;};
 struct vk_device;
 struct vk_device_dispatch_table {VkResult (*QueueWaitIdle)(VkQueue);};
-struct vk_device {bool lost;FILE *debug_output;VkResult (*check_status)(struct vk_device*);
+struct vk_device {bool lost;int deferred_submit_count;FILE *debug_output;VkResult (*check_status)(struct vk_device*);
  void *physical;struct vk_queue *queue;struct vk_device_dispatch_table dispatch_table;};
 struct u_printf_ctx {int lock;void *bo;uint32_t *map;};
 struct brl_device {struct vk_device vk;struct {int32_t *word;} vm_status_mirror;
- struct {uint vm_id;int fd;struct {uint features;} params;struct u_printf_ctx printf;} dev;};
+ struct {uint32_t *heap_overflow;} rodata;uint32_t async_errors_base;
+ struct {uint vm_id,chip;int fd;uint32_t *async_errors;bool is_virtio;
+ struct {uint features;} params;struct u_printf_ctx printf;} dev;};
 struct drm_asahi_vm_status {uint vm_id;int error;};
 struct drm_asahi_get_params {uint param_group;uintptr_t pointer;uint size;};
 struct vk_fence {int unused;};struct vk_semaphore {uint type;};
-struct vk_queue {struct {struct vk_device *device;} base;};
-struct brl_query_report {uint64_t value;};struct brl_query_pool {struct brl_query_report report;bool available;};
+struct vk_queue {struct {struct vk_device *device;} base;
+ struct {mtx_t mutex;cnd_t pop;int mode,deferred_count;} submit;};
+struct brl_query_report {uint64_t value;};
+struct brl_query_pool {struct brl_query_report report;bool available;
+ struct {uint query_type;} vk;void *oq_submit;uint avail_shift;};
 typedef struct {uint32_t flags,semaphoreCount;const VkSemaphore *pSemaphores;
  const uint64_t *pValues;} VkSemaphoreWaitInfo;
 static bool vk_device_is_lost(struct vk_device *d) {return d->lost;}
@@ -387,7 +406,8 @@ static int drmIoctl(int fd,int req,void *arg) {(void)fd;(void)req;(void)arg;asse
 static void simple_mtx_init(int *lock,int type) {(void)lock;(void)type;}
 static void simple_mtx_lock(int *lock) {(void)lock;}
 static void simple_mtx_unlock(int *lock) {(void)lock;}
-#define mtx_plain 0
+static bool brl_device_grow_geometry_heap(struct brl_device *d) {assert(false);return false;}
+static void vk_device_reap_lost_submissions(struct vk_device *d) {assert(d->lost && !d->deferred_submit_count);}
 static void u_printf(FILE *out,const char *buf,size_t size,void *info,unsigned n) {
  (void)out;(void)buf;(void)size;(void)info;(void)n;assert(false);
 }
@@ -401,19 +421,47 @@ static uint64_t os_time_get_absolute_timeout(uint64_t n) {return n;}
 static uint64_t os_time_get_nano(void) {static uint64_t time;return ++time;}
 static struct vk_sync *vk_fence_get_active_sync(struct vk_fence *f) {(void)f;return NULL;}
 static struct vk_sync *vk_semaphore_get_active_sync(struct vk_semaphore *s) {(void)s;return NULL;}
-static VkResult vk_sync_wait_many(struct vk_device*d,uint n,struct vk_sync_wait*w,enum vk_sync_wait_flags f,uint64_t t) {
+static VkResult vk_sync_wait_many_loss_aware(struct vk_device*d,uint n,const struct vk_sync_wait*w,enum vk_sync_wait_flags f,uint64_t t) {
  (void)d;(void)n;(void)w;(void)f;(void)t;complete();return transport_result;
 }
 static const struct vk_sync_type *get_cpu_wait_type(void*p) {static struct vk_sync_type type={1};(void)p;return &type;}
 static VkResult vk_sync_create(struct vk_device*d,const struct vk_sync_type*t,uint f,uint64_t v,struct vk_sync**s) {
- (void)d;(void)t;(void)f;(void)v;*s=NULL;return VK_SUCCESS;
+ static struct vk_sync idle; (void)d;(void)t;(void)f;(void)v;*s=&idle;return VK_SUCCESS;
 }
-static VkResult vk_queue_signal_sync(struct vk_queue*q,struct vk_sync*s,uint64_t v) {(void)q;(void)s;(void)v;return VK_SUCCESS;}
-static VkResult vk_sync_wait(struct vk_device*d,struct vk_sync*s,uint64_t v,enum vk_sync_wait_flags f,uint64_t t) {
- (void)d;(void)s;(void)v;(void)f;(void)t;complete();return transport_result;
+/* Immediate queue: the signal consumes one reference before the host waits.
+ * A lost-device cleanup therefore never finds a pending idle marker. */
+struct vk_queue_submit {struct vk_sync *_idle_sync;bool link;};
+struct vk_queue_submit_alloc {struct vk_queue_submit submit;uint idle_refs;bool idle_claimed;};
+static struct vk_queue_submit *vk_queue_signal_submit_alloc(struct vk_queue *q,struct vk_sync *s,int scope) {
+ static struct vk_queue_submit_alloc marker;
+ assert(scope==VK_SYSTEM_ALLOCATION_SCOPE_DEVICE && s && !marker.idle_refs);
+ return &marker.submit;
+}
+static struct vk_queue_submit_alloc *vk_queue_submit_storage(struct vk_queue_submit *s) {
+ return container_of(s,struct vk_queue_submit_alloc,submit);
+}
+static bool list_is_linked(bool *link) {return *link;}
+static void list_del(bool *link) {assert(false);}
+static void vk_queue_submit_free(struct vk_queue *q,struct vk_queue_submit *s) {
+ struct vk_queue_submit_alloc *a=vk_queue_submit_storage(s);
+ assert(s->_idle_sync && a->idle_refs);a->idle_refs--;
+}
+static void vk_queue_submit_destroy(struct vk_queue *q,struct vk_queue_submit *s) {vk_queue_submit_free(q,s);}
+static VkResult vk_queue_submit_signal(struct vk_queue *q,struct vk_queue_submit *s) {
+ assert(vk_queue_submit_storage(s)->idle_refs==2);vk_queue_submit_destroy(q,s);return VK_SUCCESS;
 }
 static void vk_sync_destroy(struct vk_device*d,struct vk_sync*s) {(void)d;(void)s;}
 static VkQueue vk_queue_to_handle(struct vk_queue*q) {return q;}
+/* The fixture has a single CPU-mapped report and no occlusion submission. */
+static bool brl_query_type_supported(uint type) {return type==0;}
+static bool brl_query_range_valid(struct brl_query_pool *p,uint first,uint count) {return first==0 && count==1;}
+static void *brl_query_pool_map(struct brl_query_pool *p) {return &p->report;}
+static bool agx_chip_g17_m5(uint chip) {assert(chip==0);return false;}
+static bool brl_queues_idle(struct brl_device *d) {assert(false);return false;}
+static uint64_t brl_query_available_value(struct brl_query_pool *p,uint q) {assert(false);return 0;}
+static VkResult brl_oq_submission_done(struct brl_device *d,struct brl_query_pool *p,uint q,bool wait,bool *done) {
+ assert(!p->oq_submit);*done=true;return VK_SUCCESS;
+}
 static bool brl_query_is_available(struct brl_device*d,struct brl_query_pool*p,uint q) {(void)d;(void)q;complete();return p->available;}
 static const struct brl_query_report *brl_query_report_map(struct brl_device*d,struct brl_query_pool*p,uint q) {(void)d;(void)q;return &p->report;}
 static uint brl_reports_per_query(struct brl_query_pool*p) {(void)p;return 1;}
@@ -427,6 +475,7 @@ int main(void) {
  struct brl_device d={0};d.vk.debug_output=stderr;d.vk.check_status=brl_check_status;
  u_printf_init(&d.dev.printf,NULL,words);completion_abort=&words[1];
  struct vk_queue queue={.base={.device=&d.vk}};d.vk.queue=&queue;
+ assert(mtx_init(&queue.submit.mutex,mtx_plain)==thrd_success);
  d.vk.dispatch_table.QueueWaitIdle=vk_common_QueueWaitIdle;
  struct vk_fence fence={0};VkFence f=&fence;
  struct vk_semaphore semaphore={.type=VK_SEMAPHORE_TYPE_TIMELINE};VkSemaphore s=&semaphore;
@@ -461,6 +510,7 @@ int main(void) {
  }
  d.vk.lost=false;words[1]=0;fail_on_complete=false;pool.available=false;
  assert(brl_GetQueryPoolResults(&d,&pool,0,1,sizeof(result_value),&result_value,8,0)==VK_NOT_READY);
+ mtx_destroy(&queue.submit.mutex);
  puts("PASS actual abort/status callbacks and 7 completion APIs, sticky repeat and not-ready polling");
  return 0;
 }
@@ -477,6 +527,8 @@ def api_code(old_query=False):
                   "VkResult\nvk_check_printf_status(") + "\n"
     code += block(source("src/vulkan/runtime/vk_device.h"),
                   "static inline VkResult\nvk_device_check_status(") + "\n"
+    code += block(source("src/vulkan/runtime/vk_device.c"),
+                  "VkResult\nvk_device_check_status_after_wait(") + "\n"
     device = source("src/aurora/vulkan/brl_device.c")
     code += block(device, "static VkResult\nbrl_check_status(") + "\n"
     for name in ["brl_GetFenceStatus", "brl_GetSemaphoreCounterValue"]:
