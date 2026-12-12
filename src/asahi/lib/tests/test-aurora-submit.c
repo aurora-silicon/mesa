@@ -1457,6 +1457,137 @@ test_render_attachments(void)
    teardown_device_and_queue(&dev);
 }
 
+/* The driver reports VM failure even on devices without a mirror. A missing
+ * page must never turn a signaled fence into a successful VM status query. */
+static void
+test_vm_status_query(void)
+{
+   struct agx_device dev = {.vm_id = 3, .fd = -1};
+   assert(agx_aurora_v2_open_device(&dev));
+   struct drm_asahi_vm_status vs = {.vm_id = 3, .error = 42};
+   struct drm_asahi_get_params gp = {
+      .param_group = DRM_ASAHI_PARAM_GROUP_VM_STATUS,
+      .pointer = (uintptr_t)&vs,
+      .size = sizeof(vs),
+   };
+   const unsigned cmd = DRM_IOCTL_ASAHI_GET_PARAMS;
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &gp) == -1);
+   assert(errno == ENOENT && vs.error == 42);
+
+   struct drm_aurora_vm_status_page page = {0};
+   dev.aurora_v2->vm_status = &page;
+   dev.aurora_v2->vm_status_vm_id = 3;
+   assert(!agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &gp) && !vs.error);
+   page.status = DRM_AURORA_VM_STATUS_FAULT;
+   assert(!agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &gp) && vs.error == -EIO);
+   page.status = DRM_AURORA_VM_STATUS_LOST;
+   assert(!agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &gp) && vs.error == -ENODEV);
+
+   /* A timed-out VM may later be lost. The error query and the direct
+    * mirror both report its first failure, even after status changes. */
+   dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_VM_STATUS_ERROR;
+   /* The release store of error precedes the status update. */
+   page.status = DRM_AURORA_VM_STATUS_OK;
+   assert(!agx_device_vm_failed(&dev));
+   page.error = -ETIMEDOUT;
+   assert(agx_device_vm_failed(&dev));
+   assert(!agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &gp) && vs.error == -ETIMEDOUT);
+   page.status = DRM_AURORA_VM_STATUS_FAULT;
+   const int32_t *word = agx_vm_status_word(&dev);
+   assert(word && *word == -ETIMEDOUT);
+   assert(!agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &gp) && vs.error == *word);
+   page.status = DRM_AURORA_VM_STATUS_LOST;
+   assert(!agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &gp) && vs.error == *word);
+   page.error = -EIO;
+   assert(!agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &gp) && vs.error == -EIO);
+
+   vs.error = 42;
+   vs.vm_id = 4;
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &gp) == -1);
+   assert(errno == ENOENT && vs.error == 42);
+   vs.vm_id = 3;
+   dev.aurora_v2->vm_status_vm_id = 4;
+   assert(!agx_aurora_v2_vm_failed(&dev, &vs.error) && vs.error == 42);
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &gp) == -1);
+   assert(errno == ENOENT && vs.error == 42);
+
+   dev.aurora_v2->vm_status_vm_id = 3;
+   uint32_t *reserved[] = {&vs.flags, &vs.pad, &gp.pad};
+   for (unsigned i = 0; i < ARRAY_SIZE(reserved); ++i) {
+      *reserved[i] = 1;
+      assert(agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &gp) == -1);
+      assert(errno == EINVAL && vs.error == 42);
+      *reserved[i] = 0;
+   }
+   gp.size--;
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &gp) == -1);
+   assert(errno == EINVAL && vs.error == 42);
+   gp.size++;
+   gp.pointer = 0;
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &gp) == -1);
+   assert(errno == EFAULT);
+   dev.aurora_v2->vm_status = NULL;
+   agx_aurora_v2_close_device(&dev);
+}
+
+static int
+mock_vm_create(int fd, unsigned long cmd, void *arg, void *user)
+{
+   unsigned *calls = user;
+   if ((*calls)++ == 0) {
+      assert(cmd == DRM_IOCTL_AURORA_VM_CREATE);
+      ((struct drm_aurora_vm_create *)arg)->vm_id = fd < 0 ? 8 : 7;
+   } else {
+      assert(cmd == DRM_IOCTL_AURORA_VM_DESTROY);
+      assert(((struct drm_aurora_vm_destroy *)arg)->vm_id == 8);
+      errno = EBUSY;
+      return -1;
+   }
+   return 0;
+}
+
+static void
+test_vm_status_map_failure(void)
+{
+   /* The mock creates a VM, but fd -1 cannot map its status page. */
+   struct agx_device dev = {.fd = -1};
+   assert(agx_aurora_v2_open_device(&dev));
+   unsigned calls = 0;
+   dev.aurora_v2->ioctl_fn = mock_vm_create;
+   dev.aurora_v2->ioctl_user = &calls;
+   struct drm_asahi_vm_create create = {0};
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, DRM_IOCTL_ASAHI_VM_CREATE,
+                                         &create) == -1);
+   assert(errno == EBADF && calls == 2 && !create.vm_id);
+   assert(!dev.aurora_v2->vm_status && !dev.aurora_v2->vm_status_vm_id);
+
+   /* With a real status page, publish the new id and read its fault. */
+   FILE *file = tmpfile();
+   assert(file);
+   struct drm_aurora_vm_status_page page = {.status = DRM_AURORA_VM_STATUS_FAULT};
+   assert(fwrite(&page, sizeof(page), 1, file) == 1 && !fflush(file));
+   dev.fd = fileno(file);
+   calls = 0;
+   assert(!agx_aurora_v2_ops.simple_ioctl(&dev, DRM_IOCTL_ASAHI_VM_CREATE,
+                                         &create));
+   assert(calls == 1 && create.vm_id == 7);
+   dev.vm_id = create.vm_id;
+   int32_t error;
+   assert(agx_aurora_v2_vm_failed(&dev, &error) && error == -EIO);
+
+   /* A failed replacement must leave the original VM's status readable. */
+   const struct drm_aurora_vm_status_page *mapped = dev.aurora_v2->vm_status;
+   dev.fd = -1;
+   calls = 0;
+   create.vm_id = 0;
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, DRM_IOCTL_ASAHI_VM_CREATE,
+                                         &create) == -1);
+   assert(errno == EBADF && calls == 2 && !create.vm_id);
+   assert(dev.aurora_v2->vm_status == mapped && agx_device_vm_failed(&dev));
+   fclose(file);
+   agx_aurora_v2_close_device(&dev);
+}
+
 int
 main(void)
 {
@@ -1485,6 +1616,8 @@ main(void)
    test_render_resources_feature();
    test_msaa_zls_compression_feature();
    test_vm_error_word();
+   test_vm_status_query();
+   test_vm_status_map_failure();
    test_render_resources_v2();
    test_render_attachments();
    printf("ok\n");

@@ -143,29 +143,19 @@ bool
 agx_aurora_v2_vm_failed(struct agx_device *dev, int32_t *error)
 {
    struct agx_aurora_v2_state *st = dev->aurora_v2;
-   if (!st)
+   if (!st || !st->vm_status || st->vm_status_vm_id != dev->vm_id)
       return false;
 
-   if (!st->vm_status)
-      return false;
-
-   uint32_t status =
-      __atomic_load_n(&st->vm_status->status, __ATOMIC_ACQUIRE);
-   if (status == DRM_AURORA_VM_STATUS_OK) {
-      if (error)
-         *error = 0;
+   if (!error)
       return true;
-   }
 
-   if (error) {
-      switch (status) {
-      case DRM_AURORA_VM_STATUS_LOST:
-         *error = -ENODEV;
-         break;
-      default:
-         *error = -EIO;
-         break;
-      }
+   if (st->info.feat_compat & DRM_AURORA_FEAT_VM_STATUS_ERROR) {
+      *error = __atomic_load_n(&st->vm_status->error, __ATOMIC_ACQUIRE);
+   } else {
+      uint32_t status = __atomic_load_n(&st->vm_status->status, __ATOMIC_ACQUIRE);
+      *error = status == DRM_AURORA_VM_STATUS_OK     ? 0
+               : status == DRM_AURORA_VM_STATUS_LOST ? -ENODEV
+                                                     : -EIO;
    }
    return true;
 }
@@ -577,20 +567,26 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
          .kernel_start = in->kernel_start,
          .kernel_end = in->kernel_end,
       };
-      int ret = drmIoctl(dev->fd, DRM_IOCTL_AURORA_VM_CREATE, &v2);
+      int ret = agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_VM_CREATE, &v2);
       if (ret)
          return ret;
-      in->vm_id = v2.vm_id;
       size_t pgsz = st->info.vm_page_size ?: 16384;
       void *map = mmap(NULL, pgsz, PROT_READ, MAP_SHARED, dev->fd,
                        (off_t)v2.status_mmap_offset);
-      if (map != MAP_FAILED) {
-         if (st->vm_status)
-            munmap((void *)st->vm_status, st->vm_status_size);
-         st->vm_status = map;
-         st->vm_status_size = pgsz;
-         st->vm_status_vm_id = v2.vm_id;
+      if (map == MAP_FAILED) {
+         /* VM_STATUS is advertised even without the optional mirror. */
+         int saved_errno = errno;
+         struct drm_aurora_vm_destroy destroy = {.vm_id = v2.vm_id};
+         agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_VM_DESTROY, &destroy);
+         errno = saved_errno;
+         return -1;
       }
+      if (st->vm_status)
+         munmap((void *)st->vm_status, st->vm_status_size);
+      st->vm_status = map;
+      st->vm_status_size = pgsz;
+      st->vm_status_vm_id = v2.vm_id;
+      in->vm_id = v2.vm_id;
       return 0;
    }
 
@@ -717,12 +713,25 @@ fail_queue:
 
    if (cmd == DRM_IOCTL_ASAHI_GET_PARAMS) {
       struct drm_asahi_get_params *gp = req;
-      if (gp->param_group == DRM_ASAHI_PARAM_GROUP_VM_STATUS &&
-          gp->size >= sizeof(struct drm_asahi_vm_status)) {
+      if (gp->param_group == DRM_ASAHI_PARAM_GROUP_VM_STATUS) {
          struct drm_asahi_vm_status *vs = (void *)(uintptr_t)gp->pointer;
-         int32_t err = 0;
-         agx_aurora_v2_vm_failed(dev, &err);
-         vs->error = err;
+         if (gp->pad || gp->size < sizeof(*vs)) {
+            errno = EINVAL;
+            return -1;
+         }
+         if (!vs) {
+            errno = EFAULT;
+            return -1;
+         }
+         if (vs->flags || vs->pad) {
+            errno = EINVAL;
+            return -1;
+         }
+         if (vs->vm_id != dev->vm_id ||
+             !agx_aurora_v2_vm_failed(dev, &vs->error)) {
+            errno = ENOENT;
+            return -1;
+         }
          return 0;
       }
       if (gp->param_group == DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS &&
