@@ -15374,7 +15374,12 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * algebraic/subgroup cleanup on AGX3 loads and stores. */
    if (byte_indices || m5) {
       bool late_off = false;
-      NIR_PASS(late_off, nir, agx_nir_fold_agx_byte_offsets, checked_offsets);
+      /* The record folds trade a longer byte-index live range for fewer
+       * shifts on native AGX3C. AGX3B has a smaller register budget and
+       * AGX3D translates these memory instructions to a different ISA.
+       */
+      NIR_PASS(late_off, nir, agx_nir_fold_agx_byte_offsets, checked_offsets,
+               m5 && !g18_scans);
       if (late_off) {
          pre_fuse_dirty = true;
          NIR_PASS(_, nir, nir_opt_cse);
@@ -15526,6 +15531,8 @@ pre_preamble:
       if (byte_indices || m5) {
          bool shared = false;
          NIR_PASS(shared, nir, agx_nir_share_bounds, m5);
+         if (m5 && !g18_scans && nir->info.stage == MESA_SHADER_FRAGMENT)
+            NIR_PASS(shared, nir, agx_nir_fold_field_offsets);
          if (shared) {
             pre_fuse_dirty = true;
             NIR_PASS(_, nir, nir_opt_copy_prop);

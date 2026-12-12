@@ -48,7 +48,8 @@ bool agx_nir_lower_address_ex(struct nir_shader *shader, bool byte_indices,
                               bool byte_offsets, bool checked_offsets,
                               bool full_u32_range);
 bool agx_nir_fold_agx_byte_offsets(struct nir_shader *shader,
-                                   bool checked_offsets);
+                                   bool checked_offsets,
+                                   bool fold_record_offsets);
 bool agx_nir_preserve_position_order(struct nir_shader *shader);
 bool agx_nir_opt_shared_phase_cse(struct nir_shader *shader);
 bool agx_nir_scalarize_int64(struct nir_shader *shader);
@@ -160,6 +161,7 @@ bool agx_nir_lower_fp16_ftz(struct nir_shader *s);
 bool agx_nir_lower_fp32_rtz(struct nir_shader *s);
 bool agx_nir_drop_operand_flushes(struct nir_shader *s);
 bool agx_nir_lower_word_bounds(struct nir_shader *s);
+bool agx_nir_fold_field_offsets(struct nir_shader *s);
 bool agx_nir_share_bounds(struct nir_shader *s, bool size_below_u32_max);
 bool agx_nir_lower_atomics(struct nir_shader *s, bool native_fadd);
 bool agx_nir_lower_shared_atomic64(struct nir_shader *s);
