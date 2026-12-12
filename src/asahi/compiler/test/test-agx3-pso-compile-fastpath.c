@@ -1338,6 +1338,89 @@ test_preoptimized_epilog_frag_coord(void)
    return lowered && !raw;
 }
 
+static bool
+test_g18g_inline_blend_protocol(bool blended)
+{
+   nir_shader *src = build_test_fs_main(false);
+
+   struct agx_shader_key g18_key = {0};
+   g18_key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   g18_key.dev.chip = AGX_CHIP_G18G;
+   g18_key.dev.emit_agx3d = true;
+   g18_key.no_preamble = true;
+   g18_key.fs.nr_samples = 1;
+   g18_key.reserved_preamble = 8;
+
+   nir_shader *ref_nir = nir_shader_clone(NULL, src);
+   nir_shader *ref_epilog = build_test_epilog(blended);
+   inline_and_resolve(ref_nir, ref_epilog);
+   ralloc_free(ref_epilog);
+
+   struct agx_shader_part ref_part = {0};
+   bool ok = agx_compile_shader_nir(ref_nir, &g18_key, &ref_part);
+   ralloc_free(ref_nir);
+
+   struct blob mono_blob;
+   blob_init(&mono_blob);
+   struct agx_shader_key standalone_key = g18_key;
+   standalone_key.no_stop = true;
+   struct agx_shader_part standalone_part = {0};
+   ok &= agx_compile_shader_nir_capture(src, &standalone_key, &standalone_part,
+                                        &mono_blob);
+   ralloc_free(src);
+
+   struct blob_reader reader;
+   blob_reader_init(&reader, mono_blob.data, mono_blob.size);
+   nir_shader *fast_nir = nir_deserialize(NULL, &agx_nir_options, &reader);
+   ok &= fast_nir != NULL && !reader.overrun;
+
+   struct agx_shader_part fast_part = {0};
+   if (ok) {
+      nir_shader *fast_epilog = build_test_epilog(blended);
+      agx_prepare_preoptimized_epilog_nir(fast_epilog, &g18_key);
+      inline_and_resolve(fast_nir, fast_epilog);
+      ralloc_free(fast_epilog);
+      ok &= agx_compile_shader_nir_preoptimized(fast_nir, &g18_key, &fast_part,
+                                                blended, false);
+      ok &= ref_part.info.binary_size > 0 &&
+            ref_part.info.binary_size == fast_part.info.binary_size &&
+            memcmp(ref_part.binary, fast_part.binary,
+                   ref_part.info.binary_size) == 0;
+   }
+
+   /* Verify the G18G monolithic pixel protocol bytes that
+    * hk_g17p_mono_part_refusal() checks: pixwait512 gate at entry_offset and
+    * final pixrel(..., last=true, wait=0) directly before 2-byte AGX3D END. */
+   if (ok) {
+      static const uint8_t gate_c[6] = {0x07, 0x30, 0x00, 0x05, 0x00, 0x00};
+      const uint8_t *code =
+         (const uint8_t *)fast_part.binary + fast_part.info.main_offset;
+      const size_t n = fast_part.info.main_size;
+      const uint32_t off = fast_part.info.agx3_colour_link.entry_offset;
+      ok &= fast_part.info.agx3_colour_link.entry_emitted &&
+            !fast_part.info.agx3_colour_link.rt_query_write_acquired &&
+            fast_part.info.agx3_colour_link.colour_classes == 1u &&
+            (off & 1u) == 0 && off <= n && n - off >= sizeof(gate_c) &&
+            memcmp(code + off, gate_c, sizeof(gate_c)) == 0;
+      ok &= n >= 8 && code[n - 2] == 0x08 && code[n - 1] == 0x04 &&
+            (code[n - 8] & 0x07) == 0x07 && (code[n - 7] & 0x10) != 0 &&
+            code[n - 6] == 0x00 && code[n - 5] == 0x04 &&
+            code[n - 4] == 0x00 && code[n - 3] == 0x00;
+   }
+
+   if (!ok) {
+      fprintf(stderr, "g18g_inline_blend_protocol(blended=%d) failed\n",
+              blended);
+   }
+
+   blob_finish(&mono_blob);
+   free(ref_part.binary);
+   free(standalone_part.binary);
+   free(fast_part.binary);
+   ralloc_free(fast_nir);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -1364,6 +1447,8 @@ main(void)
    ok &= test_preoptimized_fs_inline_loop_invariant_reassoc(true, true);
    ok &= test_postopt_fs_inline_equivalence();
    ok &= test_fp_math_ctrl_fast_paths();
+   ok &= test_g18g_inline_blend_protocol(false);
+   ok &= test_g18g_inline_blend_protocol(true);
    if (!ok)
       return 1;
    if (!test_preoptimized_epilog_frag_coord())

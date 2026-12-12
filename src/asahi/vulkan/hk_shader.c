@@ -15689,7 +15689,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       !nir->info.fs.uses_sample_shading &&
       !(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK));
    const bool capture_g17p_preopt_mono =
-      keep_mono && !preserve_raw_mono && agx_chip_native_or_m5(dev->dev.chip) &&
+      keep_mono && !preserve_raw_mono && agx_chip_agx3_path(dev->dev.chip) &&
       (agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND) &&
       sw_stage == MESA_SHADER_FRAGMENT &&
       nir->info.stage == MESA_SHADER_FRAGMENT &&
@@ -21448,12 +21448,12 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       }
    }
 
-   /* G17P and M5 link a fragment shader with its epilog into one program, a
-    * full compile, and a vertex prolog is compiled on its first use. Do both
-    * now rather than at the first draw on the recording thread: for the state
-    * a complete pipeline fixes, or for the most common state when compiling
-    * shader objects. */
-   if (agx_chip_native_or_m5(dev->dev.chip)) {
+   /* Native AGX3, M5, and G18G link a fragment shader with its epilog into one
+    * program, a full compile, and a vertex prolog is compiled on its first use.
+    * Do both now rather than at the first draw on the recording thread: for the
+    * state a complete pipeline fixes, or for the most common state when
+    * compiling shader objects. */
+   if (agx_chip_agx3_path(dev->dev.chip)) {
       struct hk_api_shader *api[MESA_SHADER_MESH + 1] = {NULL};
       for (uint32_t i = 0; i < shader_count; i++) {
          if (infos[i].stage <= MESA_SHADER_MESH)
@@ -24038,7 +24038,7 @@ hk_prelink_promoted_graphics_pipeline(struct hk_device *dev,
                                       const VkGraphicsPipelineCreateInfo *info,
                                       VkPipeline pipeline_handle)
 {
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if (!agx_chip_agx3_path(dev->dev.chip) ||
        pipeline_handle == VK_NULL_HANDLE)
       return;
 

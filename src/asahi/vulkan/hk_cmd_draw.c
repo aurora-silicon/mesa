@@ -10652,7 +10652,7 @@ hk_g17p_mono_part_refusal(enum agx_chip chip, const struct hk_shader *shader,
    bool has_gate = false;
    bool final_release = false;
 
-   if (agx_chip_g17_m5(chip)) {
+   if (agx_chip_hal300_path(chip)) {
       static const uint8_t gate_c[6] = {0x07, 0x30, 0x00, 0x05, 0x00, 0x00};
       if (part->info.agx3_colour_link.rt_query_write_acquired)
          return "ray query write acquired";
@@ -10661,11 +10661,18 @@ hk_g17p_mono_part_refusal(enum agx_chip chip, const struct hk_shader *shader,
          has_gate = (off & 1) == 0 && off <= n && n - off >= sizeof(gate_c) &&
                     !memcmp(code + off, gate_c, sizeof(gate_c));
       }
-      /* AGX3C pixrel(..., last=true, wait=0) immediately before END (0x0e). */
-      final_release = n >= 10 && code[n - 4] == 0x0e &&
-         (code[n - 10] & 0x07) == 0x07 && (code[n - 9] & 0x10) != 0 &&
-         code[n - 8] == 0x00 && code[n - 7] == 0x04 &&
-         code[n - 6] == 0x00 && code[n - 5] == 0x00;
+      /* AGX3C pixrel(..., last=true, wait=0) before 4-byte END (0x0e); G18G
+       * (AGX3D) keeps the same 6-byte pixrel before 2-byte END (0x08 0x04). */
+      const size_t end_len = chip == AGX_CHIP_G18G ? 2 : 4;
+      const bool has_end = chip == AGX_CHIP_G18G
+         ? (n >= 8 && code[n - 2] == 0x08 && code[n - 1] == 0x04)
+         : (n >= 10 && code[n - 4] == 0x0e);
+      if (has_end) {
+         const uint8_t *rel = code + n - end_len - 6;
+         final_release = (rel[0] & 0x07) == 0x07 && (rel[1] & 0x10) != 0 &&
+            rel[2] == 0x00 && rel[3] == 0x04 && rel[4] == 0x00 &&
+            rel[5] == 0x00;
+      }
    } else {
       static const uint8_t gate[6] = {0x87, 0x02, 0x54, 0x00, 0x06, 0x00};
       for (size_t o = 0; o + sizeof(gate) <= n && !has_gate; o += 2)
@@ -11157,9 +11164,12 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       pixel.link.sample_shading = false;
       pixel.defer_monolithic_msaa = true;
       agx_nir_fs_epilog_ex(&eb, &pixel, &epilog_res);
+   } else if (dev->dev.chip == AGX_CHIP_G18G &&
+              (ekey->nr_samples == 2 || ekey->nr_samples == 4)) {
+      build_g18_msaa4_fs_epilog_ex(&eb, ekey, &epilog_res);
    } else if (uniform_blend ||
-              (agx_chip_g17_m5(dev->dev.chip) && !ekey->link.sample_shading &&
-               !ekey->native_spills)) {
+              (agx_chip_hal300_path(dev->dev.chip) &&
+               !ekey->link.sample_shading && !ekey->native_spills)) {
       agx_nir_fs_epilog_ex(&eb, ekey, &epilog_res);
    } else {
       agx_nir_fs_epilog_g17p_ex(&eb, ekey, &epilog_res);
@@ -11279,6 +11289,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
            hk_g17p_count_intrinsics(eb.shader, nir_intrinsic_sample_mask_agx) > 1))
          NIR_PASS(_, eb.shader, agx_nir_hoist_g17p_zs_writes);
       if (!inline_samples && !uniform_blend &&
+          dev->dev.chip != AGX_CHIP_G18G &&
           (!agx_chip_g17_m5(dev->dev.chip) || ekey->nr_samples > 1))
          NIR_PASS(_, eb.shader, agx_nir_lower_g17p_tile_samples, ekey->nr_samples);
    }
@@ -11981,7 +11992,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
                               !shader->g17p_mono_preoptimized &&
                               hk_uniform_blend_key(&key->epilog);
    if ((uniform_blend || shader->info.fs.m5_inline_sample_shading ||
-        (agx_chip_native_or_m5(dev->dev.chip) &&
+        (agx_chip_agx3_path(dev->dev.chip) &&
          (agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND))) &&
        !prolog && key->nr_samples_shaded == 0 && shader->g17p_mono_nir) {
       struct agx_shader_part *mono = hk_g17p_inline_epilog_part(
