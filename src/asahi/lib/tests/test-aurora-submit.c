@@ -220,6 +220,71 @@ test_queue_create_layout(void)
    agx_aurora_v2_close_device(&dev);
 }
 
+struct queue_map_ctx {
+   unsigned creates, destroys;
+   uint64_t progress_offset;
+};
+
+static int
+mock_queue_map(int fd, unsigned long cmd, void *arg, void *user)
+{
+   struct queue_map_ctx *ctx = user;
+   if (cmd == DRM_IOCTL_AURORA_QUEUE_CREATE) {
+      struct drm_aurora_queue_create *q = arg;
+      q->queue_id = ++ctx->creates;
+      q->progress_mmap_offset = ctx->progress_offset;
+      return 0;
+   }
+
+   assert(cmd == DRM_IOCTL_AURORA_QUEUE_DESTROY);
+   assert(((struct drm_aurora_queue_destroy *)arg)->queue_id == ctx->creates);
+   ctx->destroys++;
+   errno = EBUSY; /* Cleanup must not replace the original failure. */
+   return -1;
+}
+
+static void
+test_queue_create_maps(void)
+{
+   struct agx_device dev = {.fd = -1};
+   assert(agx_aurora_v2_open_device(&dev));
+   struct agx_aurora_v2_state *st = dev.aurora_v2;
+   struct queue_map_ctx ctx = {.progress_offset = 1};
+   st->ioctl_fn = mock_queue_map;
+   st->ioctl_user = &ctx;
+   st->info.default_submit_ring_bytes = TEST_RING_BYTES;
+   struct drm_asahi_queue_create in = {.vm_id = 7};
+   const unsigned cmd = DRM_IOCTL_ASAHI_QUEUE_CREATE;
+
+   /* Bad ring fd wins even when the progress offset is also invalid. */
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &in) == -1);
+   assert(errno == EBADF);
+   assert(ctx.creates == 1 && ctx.destroys == 1 && !in.queue_id);
+
+   FILE *file = tmpfile();
+   assert(file);
+   dev.fd = fileno(file);
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &in) == -1);
+   assert(errno == EINVAL);
+   assert(ctx.creates == 2 && ctx.destroys == 2 && !in.queue_id);
+
+   ctx.progress_offset = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(st->queues); i++) {
+      assert(!st->queues[i].active);
+      st->queues[i].active = true;
+   }
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &in) == -1);
+   assert(errno == ENOSPC);
+   assert(ctx.creates == 3 && ctx.destroys == 3 && !in.queue_id);
+
+   st->queues[0].active = false;
+   assert(!agx_aurora_v2_ops.simple_ioctl(&dev, cmd, &in));
+   assert(ctx.creates == 4 && ctx.destroys == 3 && in.queue_id == 4);
+   assert(st->queues[0].active && st->queues[0].queue_id == in.queue_id);
+   agx_aurora_v2_close_device(&dev);
+   fclose(file);
+}
+
 static size_t
 build_compute_cmdbuf(uint8_t *buf, unsigned count)
 {
@@ -1395,6 +1460,7 @@ test_render_attachments(void)
 int
 main(void)
 {
+   test_queue_create_maps();
    test_queue_create_layout();
    test_single_kick();
    test_refusal(ENOMEM);

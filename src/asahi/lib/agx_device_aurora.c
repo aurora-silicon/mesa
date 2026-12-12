@@ -636,17 +636,14 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
       size_t pgsz = st->info.vm_page_size ?: 16384;
       uint8_t *ring_map = mmap(NULL, v2.ring_bytes, PROT_READ | PROT_WRITE,
                                MAP_SHARED, dev->fd, (off_t)v2.ring_mmap_offset);
-      void *prog_map = mmap(NULL, pgsz, PROT_READ, MAP_SHARED, dev->fd,
-                            (off_t)v2.progress_mmap_offset);
-      if (ring_map == MAP_FAILED || prog_map == MAP_FAILED) {
-         if (ring_map != MAP_FAILED)
-            munmap(ring_map, v2.ring_bytes);
-         if (prog_map != MAP_FAILED)
-            munmap(prog_map, pgsz);
-         struct drm_aurora_queue_destroy qd = { .queue_id = v2.queue_id };
-         drmIoctl(dev->fd, DRM_IOCTL_AURORA_QUEUE_DESTROY, &qd);
-         errno = ENOMEM;
-         return -1;
+      int saved_errno;
+      void *prog_map = MAP_FAILED;
+      if (ring_map != MAP_FAILED)
+         prog_map = mmap(NULL, pgsz, PROT_READ, MAP_SHARED, dev->fd,
+                         (off_t)v2.progress_mmap_offset);
+      if (prog_map == MAP_FAILED) {
+         saved_errno = errno;
+         goto fail_queue;
       }
 
       simple_mtx_lock(&st->queues_lock);
@@ -659,12 +656,8 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
       }
       if (!slot) {
          simple_mtx_unlock(&st->queues_lock);
-         munmap(ring_map, v2.ring_bytes);
-         munmap(prog_map, pgsz);
-         struct drm_aurora_queue_destroy qd = { .queue_id = v2.queue_id };
-         drmIoctl(dev->fd, DRM_IOCTL_AURORA_QUEUE_DESTROY, &qd);
-         errno = ENOSPC;
-         return -1;
+         saved_errno = ENOSPC;
+         goto fail_queue;
       }
 
       slot->active = true;
@@ -677,6 +670,16 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
 
       in->queue_id = v2.queue_id;
       return 0;
+
+fail_queue:
+      if (prog_map != MAP_FAILED)
+         munmap(prog_map, pgsz);
+      if (ring_map != MAP_FAILED)
+         munmap(ring_map, v2.ring_bytes);
+      struct drm_aurora_queue_destroy destroy = {.queue_id = v2.queue_id};
+      agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_QUEUE_DESTROY, &destroy);
+      errno = saved_errno;
+      return -1;
    }
 
    if (cmd == DRM_IOCTL_ASAHI_QUEUE_DESTROY) {
