@@ -23029,12 +23029,22 @@ TEST_F(AGX3PackBinary, OnlyUnconditionalFooterCanCarryPendingResultsPastBackedge
 
 TEST_F(AGX3PackBinary, NativeBf16NarrowAndFusedPackWithWaits)
 {
-   for (enum agx_isa_encoding enc :
-        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+   const struct {
+      enum agx_isa_encoding enc;
+      bool emit_agx3d;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_ISA_ENCODING_AGX3C, false},
+      {AGX_ISA_ENCODING_AGX3C, true},
+   };
+   for (const auto &t : targets) {
       for (enum agx_opcode op :
            {AGX_OPCODE_F2BF_AGX3, AGX_OPCODE_FADD_BF16_AGX3,
             AGX_OPCODE_FMUL_BF16_AGX3, AGX_OPCODE_FFMA_BF16_AGX3}) {
-         agx_builder *b = builder(enc);
+         agx_builder *b = builder(t.enc);
+         struct agx_shader_key key = *b->shader->key;
+         key.dev.emit_agx3d = t.emit_agx3d;
+         b->shader->key = &key;
          b->shader->stage = MESA_SHADER_COMPUTE;
          agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
                             agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
@@ -23060,9 +23070,10 @@ TEST_F(AGX3PackBinary, NativeBf16NarrowAndFusedPackWithWaits)
          agx3_native_stats = {};
          const auto code = pack(b);
          ASSERT_FALSE(code.empty())
-            << "enc=" << enc << " op=" << op << ": " << agx3_last_pack_refusal();
+            << "enc=" << t.enc << " agx3d=" << t.emit_agx3d
+            << " op=" << op << ": " << agx3_last_pack_refusal();
          EXPECT_EQ(agx3_native_stats.wait_carriers, 0u)
-            << "enc=" << enc << " op=" << op;
+            << "enc=" << t.enc << " agx3d=" << t.emit_agx3d << " op=" << op;
       }
    }
 }

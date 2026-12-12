@@ -1256,14 +1256,14 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
 }
 
 /* Fold a single-use f2bf_agx3 into a plain 32-bit GPR FADD/FMUL/FFMA producer
- * on AGX3B and non-G18G AGX3C, emitting the fused bf16-destination form. */
+ * on AGX3B and AGX3C (including G18G), emitting the fused bf16-destination form. */
 static bool
 agx_optimizer_f2bf_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
 {
    if (use->op != AGX_OPCODE_F2BF_AGX3)
       return false;
 
-   if (!ctx->key || ctx->key->dev.emit_agx3d ||
+   if (!ctx->key ||
        (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
         ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C))
       return false;

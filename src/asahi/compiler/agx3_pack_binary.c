@@ -22612,8 +22612,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             }
          }
 
-         if ((enc == AGX_ISA_ENCODING_AGX3B ||
-              (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d)) &&
+         if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
              (I->op == AGX_OPCODE_F2BF_AGX3 ||
               I->op == AGX_OPCODE_FADD_BF16_AGX3 ||
               I->op == AGX_OPCODE_FMUL_BF16_AGX3 ||
