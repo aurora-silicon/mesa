@@ -815,6 +815,7 @@ void agx_preprocess_nir_g17p(nir_shader *nir);
 void agx_preprocess_nir_native(nir_shader *nir, enum agx_chip chip);
 void agx_preprocess_nir_native_defer_idiv(nir_shader *nir, enum agx_chip chip);
 void agx_preprocess_nir_g18g(nir_shader *nir);
+void agx_preprocess_nir_g18g_defer_idiv(nir_shader *nir);
 /* Fast second-stage preprocessing for shaders already preprocessed once before
  * simple I/O or push-constant lowering. Falls back to full preprocessing if any
  * temporary variables were introduced. */

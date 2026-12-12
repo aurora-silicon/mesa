@@ -21360,6 +21360,17 @@ agx_preprocess_nir_g18g(nir_shader *nir)
 }
 
 void
+agx_preprocess_nir_g18g_defer_idiv(nir_shader *nir)
+{
+   /* Defer constant-divisor idiv/mod lowering on compute shaders so Vulkan
+    * compute-kernel matchers see raw idiv/udiv/irem/imod/umod before
+    * hk_lower_nir() runs agx_preprocess_nir_post_lower(). */
+   agx_preprocess_nir_internal(
+      nir, false, false, true, false, false,
+      agx_chip_agx3_shader_quad_control(AGX_CHIP_G18G), false, true, false);
+}
+
+void
 agx_preprocess_nir_post_lower(nir_shader *nir, enum agx_chip chip)
 {
    const bool g17p = agx_chip_native_agx3(chip);

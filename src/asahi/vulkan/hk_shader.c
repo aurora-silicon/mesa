@@ -671,8 +671,12 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
       else
          agx_preprocess_nir_native(nir, pre_chip);
    }
-   else if (((struct hk_physical_device *)vk_pdev)->dev.chip == AGX_CHIP_G18G)
-      agx_preprocess_nir_g18g(nir);
+   else if (((struct hk_physical_device *)vk_pdev)->dev.chip == AGX_CHIP_G18G) {
+      if (nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal)
+         agx_preprocess_nir_g18g_defer_idiv(nir);
+      else
+         agx_preprocess_nir_g18g(nir);
+   }
    else if (agx_chip_g17_m5(pre_chip)) {
       if (nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal)
          agx_preprocess_nir_m5_defer_idiv_chip(nir, pre_chip);
@@ -20722,8 +20726,7 @@ hk_compile_identity_copy4(struct hk_device *dev,
 {
    *im2col_vec4_out = NULL;
    *fadd_dual_out = NULL;
-   if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
-        !agx_chip_native_or_m5(dev->dev.chip)) ||
+   if (!hk_compute_alt_chip(dev->dev.chip) ||
        info->stage != MESA_SHADER_COMPUTE || info->nir->info.internal ||
        hk_set_layouts_use_buffers(info->set_layout_count, info->set_layouts) ||
        !hk_nir_copy_identity4_may_match(info->nir))
@@ -20748,6 +20751,7 @@ hk_compile_identity_copy4(struct hk_device *dev,
    if (copy && path.kind == HK_IDENTITY_COPY4_IM2COL_1X1 && path.im2col_vec4_ok)
       im2col4 = hk_nir_im2col_vec4_with_bound(candidate, &im2col4_lb);
    if (copy && path.kind == HK_IDENTITY_COPY4_LINEAR_FADD &&
+       hk_compute_pair_fusion_chip(dev->dev.chip) &&
        hk_dual_write_push_offset(path.push_bytes) +
           sizeof(struct hk_dual_copy_push) <= HK_MAX_PUSH_SIZE) {
       struct hk_identity_copy4 dual_path = {0};
@@ -20788,8 +20792,7 @@ hk_compile_tensor_op(struct hk_device *dev,
                      struct hk_shader **secondary_out)
 {
    *secondary_out = NULL;
-   if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
-        !agx_chip_native_or_m5(dev->dev.chip)) ||
+   if (!hk_compute_alt_chip(dev->dev.chip) ||
        info->stage != MESA_SHADER_COMPUTE || info->nir->info.internal ||
        hk_set_layouts_use_buffers(info->set_layout_count, info->set_layouts) ||
        !hk_nir_tensor_op_may_match(info->nir))
@@ -21032,12 +21035,16 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                                   &tensor_op_secondary);
 
       if (shader_count == 1 && info->stage == MESA_SHADER_COMPUTE &&
-          !nir->info.internal &&
-          (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2 ||
-           agx_chip_native_or_m5(dev->dev.chip))) {
+          !nir->info.internal && hk_compute_alt_chip(dev->dev.chip)) {
          /* The queue fuses pairs wherever it can launch the fused shader
-          * (hk_emit_fused_compute_dispatch()), AGX2 included. */
+          * (hk_emit_fused_compute_dispatch()), AGX2 included. G18G enables
+          * standalone compute alternates (including cmat GEMM specialization)
+          * through its normal CDM path while leaving queue pair fusion off. */
          const bool pair_chip = hk_compute_pair_fusion_chip(dev->dev.chip);
+         const bool gemm_chip =
+            pair_chip ||
+            (dev->dev.chip == AGX_CHIP_G18G &&
+             agx_chip_cooperative_matrix_supported(dev->dev.chip));
          const struct spirv_to_nir_options spirv = hk_get_spirv_options(
             &hk_device_physical(dev)->vk, info->stage, info->robustness);
          struct hk_compute_pair_info pair = {
@@ -21047,10 +21054,11 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
              hk_nir_match_depthwise_output(nir, spirv.ssbo_addr_format,
                                            &pair.depthwise))
             pair.role = HK_COMPUTE_PAIR_DEPTHWISE;
-         else if (pair_chip &&
+         else if (gemm_chip &&
                   (nir->info.num_ssbos == 3 || nir->info.num_ssbos == 4) &&
                   hk_nir_match_gemm_output(nir, spirv.ssbo_addr_format,
-                                           &pair.gemm))
+                                           &pair.gemm) &&
+                  (pair_chip || pair.gemm.cmat_valid))
             pair.role = HK_COMPUTE_PAIR_GEMM;
          else if (pair_chip &&
                   hk_nir_match_pointwise_clamp(nir, &pair.clamp))
@@ -21063,7 +21071,10 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                  pair.role == HK_COMPUTE_PAIR_GEMM) &&
                 !hk_set_layouts_use_buffers(info->set_layout_count,
                                             info->set_layouts)) {
-               if (pair_chip)
+               if (pair_chip ||
+                   (pair.role == HK_COMPUTE_PAIR_GEMM &&
+                    pair.gemm.cmat_valid &&
+                    agx_chip_cooperative_matrix_supported(dev->dev.chip)))
                   compute_pair_producer = hk_compute_pair_producer_create(
                      dev, info, hk_features, &pair, nir);
                if (pair.role == HK_COMPUTE_PAIR_DEPTHWISE &&
@@ -21511,7 +21522,8 @@ enum hk_serialized_variant {
 static bool
 hk_shader_has_pack_loop_bound(enum agx_chip chip, mesa_shader_stage stage)
 {
-   return stage == MESA_SHADER_COMPUTE && agx_chip_native_or_m5(chip);
+   return stage == MESA_SHADER_COMPUTE &&
+          (agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G);
 }
 
 static void
@@ -22284,8 +22296,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
         (!has_compute_pair || !agx_chip_cooperative_matrix_supported(dev->dev.chip))) ||
        ((has_compute_pair || has_identity_copy4 || has_tensor_op) &&
         (stage != MESA_SHADER_COMPUTE ||
-         (!agx_chip_native_or_m5(dev->dev.chip) &&
-          agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2))) ||
+         !hk_compute_alt_chip(dev->dev.chip))) ||
        (has_fbl_source && stage != MESA_SHADER_FRAGMENT) ||
        (has_static_tests_variant &&
         (stage != MESA_SHADER_FRAGMENT || !agx_chip_native_or_m5(dev->dev.chip))) ||
