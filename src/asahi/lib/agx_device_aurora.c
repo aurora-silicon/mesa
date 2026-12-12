@@ -218,7 +218,6 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
                 DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS |
                 DRM_ASAHI_FEATURE_SPARSE_TILES |
                 DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
-                DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS |
                 DRM_ASAHI_FEATURE_GEM_RESIDENCY | /* everything stays resident */
                 DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT |
                 DRM_ASAHI_FEATURE_USERPTR |
@@ -250,6 +249,8 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
     * (Board::firmware_cross_waits). Elsewhere those waits stay on the host. */
    if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION)
       f |= DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+   if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS)
+      f |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
    if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL)
       f |= DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL;
    /* Per-dispatch storage: the kernel sizes the compute pool from the

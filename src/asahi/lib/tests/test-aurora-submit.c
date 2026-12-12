@@ -976,20 +976,29 @@ test_compute_intersector_refused(void)
    teardown_device_and_queue(&dev);
 }
 
-/* 11. DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS reaches the kernel only when it takes
- *     the flag. */
+/* 11. Advertise and forward NO_QUERY_ACCESS only when the kernel takes it,
+ *     independently of visible completion. */
 static void
 test_no_query_access(void)
 {
-   for (unsigned with = 0; with < 2; with++) {
+   for (unsigned mask = 0; mask < 4; mask++) {
       struct agx_device dev;
       struct drm_aurora_queue_progress progress;
       uint8_t ring_buf[TEST_RING_BYTES];
       struct mock_kick_ctx m;
       static struct cmd_stream cs;
       setup_device_and_queue(&dev, &progress, ring_buf, &m);
-      dev.aurora_v2->info.feat_compat =
-         with ? DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS : 0;
+      const bool with = mask & 1;
+      m.info.size = sizeof(m.info);
+      m.info.feat_compat =
+         (with ? DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS : 0) |
+         (mask & 2 ? DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION : 0);
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      assert(!!(params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) ==
+             with);
+
       memset(&cs, 0, sizeof(cs));
       struct drm_asahi_cmd_compute c = {
          .flags = DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS,
