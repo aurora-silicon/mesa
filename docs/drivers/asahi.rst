@@ -27,6 +27,9 @@ working as before.
    :maxdepth: 1
 
    asahi-barriers
+   asahi-capability-gates
+   borealis-kernel-render-ordering
+   borealis-tile-pass-ordering
 
 Wrap (macOS only)
 -----------------

@@ -146,6 +146,7 @@ struct wsi_win32_swapchain {
    uint64_t                     flip_sequence;
    VkResult                     status;
    VkExtent2D                 extent;
+   bool                       sw_rb_swap;
    HWND wnd;
    HDC chain_dc;
    struct wsi_win32_image     images[0];
@@ -874,9 +875,31 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
    if (chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT)
       return VK_SUCCESS;
 
+   struct wsi_image_create_info blit_wsi = {
+      VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA,
+      nullptr,
+      info->wsi.scanout,
+      false,
+   };
+   const VkImageUsageFlags2CreateInfoKHR blit_usage2 = {
+      VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
+      &blit_wsi,
+      (info->usage2.usage & ~VK_IMAGE_USAGE_2_STORAGE_BIT_KHR) |
+         VK_IMAGE_USAGE_2_TRANSFER_DST_BIT_KHR,
+   };
+
    VkImageCreateInfo create = info->create;
 
-   create.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+   create.pNext = &blit_usage2;
+   create.flags &= ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                     VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
+   create.usage = (create.usage & ~VK_IMAGE_USAGE_STORAGE_BIT) |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   if (chain->base.blit.queue) {
+      create.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+      create.queueFamilyIndexCount = 0;
+      create.pQueueFamilyIndices = nullptr;
+   }
    create.initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 
    result = wsi->CreateImage(chain->base.device, &create,
@@ -895,7 +918,7 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
    const VkMemoryDedicatedAllocateInfo memory_dedicated_info = {
       VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
       nullptr,
-      image->blit.image,
+      image->image,
       VK_NULL_HANDLE,
    };
    const VkMemoryAllocateInfo memory_info = {
@@ -969,7 +992,7 @@ wsi_win32_image_init(VkDevice device_h,
    image->sw.dc = CreateCompatibleDC(chain->chain_dc);
    HBITMAP bmp = NULL;
 
-   BITMAPINFO info = { 0 };
+   BITMAPINFO info = {};
    info.bmiHeader.biSize = sizeof(BITMAPINFO);
    info.bmiHeader.biWidth = create_info->imageExtent.width;
    info.bmiHeader.biHeight = -create_info->imageExtent.height;
@@ -1552,10 +1575,24 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
    char *ptr = (char *)image->base.cpu_map;
    char *dptr = (char *)image->sw.ppvBits;
 
-   for (unsigned h = 0; h < chain->extent.height; h++) {
-      memcpy(dptr, ptr, chain->extent.width * 4);
-      dptr += image->sw.bmp_row_pitch;
-      ptr += image->base.row_pitches[0];
+   if (chain->sw_rb_swap) {
+      for (unsigned h = 0; h < chain->extent.height; h++) {
+         const uint32_t *src = (const uint32_t *)ptr;
+         uint32_t *dst = (uint32_t *)dptr;
+         for (unsigned w = 0; w < chain->extent.width; w++) {
+            uint32_t px = src[w];
+            dst[w] = (px & 0xff00ff00u) | ((px & 0x00ff0000u) >> 16) |
+                     ((px & 0x000000ffu) << 16);
+         }
+         dptr += image->sw.bmp_row_pitch;
+         ptr += image->base.row_pitches[0];
+      }
+   } else {
+      for (unsigned h = 0; h < chain->extent.height; h++) {
+         memcpy(dptr, ptr, chain->extent.width * 4);
+         dptr += image->sw.bmp_row_pitch;
+         ptr += image->base.row_pitches[0];
+      }
    }
    if (chain->chain_dc && image->sw.dc) {
       StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height,
@@ -1668,7 +1705,7 @@ wsi_win32_surface_create_swapchain_d3d11(
    scd.Stereo = FALSE;
    scd.SampleDesc.Count = 1;
    scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-   scd.BufferCount = MAX2(MIN2(create_info->minImageCount, 4u), 2u);
+   scd.BufferCount = MAX2(MIN2(create_info->minImageCount, 8u), 2u);
    scd.Scaling = DXGI_SCALING_STRETCH;
    scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
    scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -1806,6 +1843,9 @@ wsi_win32_surface_create_swapchain(
    chain->base.wait_for_present2 = wsi_win32_wait_for_present;
    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, create_info);
    chain->extent = create_info->imageExtent;
+   chain->sw_rb_swap =
+      create_info->imageFormat == VK_FORMAT_R8G8B8A8_UNORM ||
+      create_info->imageFormat == VK_FORMAT_R8G8B8A8_SRGB;
 
    chain->wsi = wsi;
    chain->status = VK_SUCCESS;

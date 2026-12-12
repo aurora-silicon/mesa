@@ -57,6 +57,14 @@ bool agx_get_query_result_no_submit(struct pipe_context *pctx,
 void agx_context_sync_all(struct pipe_context *pctx);
 void agx_context_sync_resource(struct pipe_context *pctx,
                                struct pipe_resource *prsrc);
+
+/* Steady-state tuning for a D3DKMT screen, applied by a frontend before it
+ * creates contexts. `bo_cache_floor`: bytes of idle BOs never aged out of the
+ * BO cache (0 keeps the default aging). `async_residency`: defer MakeResident
+ * and VA MAP completion to GPU-side waits at the next submit (see
+ * agx_d3dkmt_set_async_residency). */
+void agx_screen_tune_d3dkmt(struct pipe_screen *pscreen,
+                            uint64_t bo_cache_floor, bool async_residency);
 #endif
 
 #ifdef __cplusplus

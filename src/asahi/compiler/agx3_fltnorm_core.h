@@ -170,6 +170,8 @@ struct agx3_fltnorm_src {
    bool kill; /* register sources only: this is the last read */
    /* Register sources only: take |value| and/or negate it first. */
    bool abs, neg;
+   /* AGX3c register sources only: source is a 16-bit half-float register. */
+   bool is_f16;
 };
 
 /* The packed word `pack` builds and `unpack` reads: pack's f92 and unpack's
@@ -220,10 +222,9 @@ struct agx3_rgb10a2_unpack_desc {
 bool agx3_rgb10a2_unpack_encode(
    enum agx_isa_encoding enc, const struct agx3_rgb10a2_unpack_desc *desc,
    uint8_t out[16], uint8_t *length);
-/* G18G (M6) compiles as agx3c: native G17G/G18G RGB10A2 framebuffer reads and
- * unpack_unorm10a2_to_float, ten bytes with f27 marking a retained source.
- * AGX3B goes through agx3_rgb10a2_unpack_encode; packed-float layouts are
- * refused on agx3c/agx3d. */
+/* G18G (M6) compiles as agx3c: native G17G/G18G packed-format unpack
+ * (RGB10A2, RGB9E5, RG11B10), ten bytes with f27 marking a retained source
+ * and f40 selecting the layout. AGX3B goes through agx3_rgb10a2_unpack_encode. */
 bool agx3_rgb10a2_unpack_encode_g18g(
    enum agx_isa_encoding enc, const struct agx3_rgb10a2_unpack_desc *desc,
    uint8_t out[16], uint8_t *length);
@@ -340,7 +341,8 @@ bool agx3_persp_mul_encode(enum agx_isa_encoding enc,
                            uint8_t out[AGX3_FLTNORM_MAX_LENGTH], uint8_t *len);
 
 struct agx3_normflt_desc {
-   uint16_t dest;      /* 32-bit register pair receiving the unpacked floats */
+   uint16_t dest;      /* register receiving the unpacked floats */
+   bool dest_16;       /* f10 = 1: unpack into f16 lanes instead of f32 */
    bool dest_hint;     /* f11; set in every witness */
    uint16_t src;       /* 16-bit register holding the packed lanes */
    bool two_lanes;     /* unpack both bytes; false = one lane */

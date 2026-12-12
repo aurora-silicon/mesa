@@ -62,7 +62,11 @@ extern "C" {
    _Static_assert(offsetof(struct g18_asahi_##n, f) ==                         \
                      offsetof(struct drm_asahi_##n, f),                        \
                   "g18_asahi_" #n "." #f)
-AGX_WIN_SAME_SIZE(params_global);
+/* drm_asahi_params_global may grow trailing fields in newer Mesa; the G18
+ * mirror matches its prefix and agx_g18_get_params zeroes the full buffer. */
+_Static_assert(sizeof(struct g18_asahi_params_global) <=
+                  sizeof(struct drm_asahi_params_global),
+               "g18_asahi_params_global > drm_asahi_params_global");
 AGX_WIN_SAME_SIZE(get_params);
 AGX_WIN_SAME_SIZE(vm_status);
 AGX_WIN_SAME_SIZE(vm_create);

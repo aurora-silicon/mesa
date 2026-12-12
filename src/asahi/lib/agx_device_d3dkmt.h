@@ -160,6 +160,16 @@ int agx_d3dkmt_bo_export_external(
  */
 struct util_sync_provider *util_sync_provider_d3dkmt(struct agx_device *dev);
 
+/* Windows-only query flag for internal progress/reap polls (hk_queue_query_done,
+ * pack-ring/cmd-pending reaping): read the already-retired GPU monitored fence
+ * without forcing a Wave C deferred-submit flush on every submission. */
+#define AGX_D3DKMT_SYNCOBJ_QUERY_NO_FLUSH (1u << 31)
+
+/* Windows-only wait flag for internal non-blocking retirement polls
+ * (agx_cleanup_batches, agx_poll_batch): probe already-retired monitored fences
+ * without flushing pending Wave C deferred submits. */
+#define AGX_D3DKMT_SYNCOBJ_WAIT_NO_FLUSH (1u << 31)
+
 /* Query the per-context monitored fence for the most recent submit on
  * `queue_id`. Returns true if GPU work is still in flight (CPU VA < value)
  * so callers (e.g. DXGI Present on a separate context) can queue an async
@@ -172,6 +182,13 @@ bool agx_d3dkmt_queue_last_fence(struct agx_device *dev, uint32_t queue_id,
  * when `queue_id == 0`) down to KMD as a single multi-command submission. */
 int agx_d3dkmt_flush_queue(struct agx_device *dev, uint32_t queue_id);
 
+/* Deferred residency, off by default. When on, a new allocation's
+ * MakeResident and its VA MAP are not waited for on the CPU: the next submit
+ * makes its context wait for the paging and VA fences on the GPU, and the
+ * first CPU map waits for the paging fence. AGX_D3DKMT_SYNC_RESIDENCY=1 in
+ * the environment keeps the CPU waits regardless. No-op for other winsys. */
+void agx_d3dkmt_set_async_residency(struct agx_device *dev, bool enable);
+
 /* Cross-DLL process-shared coordination for D3DKMT GPU VA root (shared TTBR0
  * when vulkan_asahi.dll and AuroraD3D11.dll are both loaded in one process). */
 uint64_t agx_d3dkmt_device_vm_key(const struct agx_device *dev);
@@ -179,5 +196,13 @@ bool agx_d3dkmt_proc_bootstrap_acquire(uint64_t vm_key, uint64_t addr,
                                        uint64_t size, uint32_t bind_flags);
 bool agx_d3dkmt_proc_bootstrap_release(uint64_t vm_key, uint64_t addr,
                                        uint64_t size);
+
+/* Cooperative CPU-producer writeback BO dirty tracking (0x7ff8415a):
+ * lets callers opt private WB staging BOs into flush-generation tracking so
+ * clean staging BOs can be omitted from the KMD submit read-set. */
+void agx_d3dkmt_bo_set_cpu_producer(struct agx_device *dev, struct agx_bo *bo,
+                                    bool enable);
+void agx_d3dkmt_bo_flush_cpu_producer(struct agx_device *dev,
+                                      struct agx_bo *bo);
 
 extern const agx_device_ops_t agx_device_d3dkmt_ops;

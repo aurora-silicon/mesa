@@ -81,6 +81,22 @@ hk_drm_rebase_prior(struct drm_asahi_cmd_header *h, void *payload,
          barriers[sq] = 0;
       }
    }
+   /* A CDM index that overflowed the submit-wide barrier field may still
+    * fit in this ioctl's local field. Exact priors only cover older ioctls. */
+   if (exact) {
+      if (initial[1] > UINT64_MAX - cdm_before)
+         return false;
+      const uint64_t slice_cdm_base = initial[1] + cdm_before;
+      if (prior[1] > slice_cdm_base) {
+         const uint64_t local = prior[1] - slice_cdm_base;
+         if (local >= DRM_ASAHI_BARRIER_NONE)
+            return false;
+         barriers[1] = barriers[1] == DRM_ASAHI_BARRIER_NONE
+                          ? local
+                          : MAX2(barriers[1], local);
+         prior[1] = slice_cdm_base;
+      }
+   }
    h->vdm_barrier = barriers[0];
    h->cdm_barrier = barriers[1];
    if (exact && h->cmd_type == DRM_ASAHI_CMD_RENDER &&
@@ -172,4 +188,61 @@ hk_drm_g17p_tiling_ordered(uint64_t base, uint32_t vdm_before, uint64_t whole,
       return true;
    *cover = MAX2(*cover, whole);
    return false;
+}
+
+/* A stream's prior in the ordinals of the kernel queue it is sent to: a
+ * command of this submission keeps its offset from the submission's first
+ * ordinal; an earlier submission's command becomes every earlier command of
+ * that kernel queue, and the submission also waits for the siblings' work
+ * (*earlier). */
+static inline uint64_t
+hk_drm_sibling_prior(uint64_t prior, uint64_t base, uint64_t kq_base,
+                     bool *earlier)
+{
+   if (prior == 0)
+      return 0;
+   if (prior > base)
+      return kq_base + (prior - base);
+   *earlier = true;
+   return kq_base;
+}
+
+/* One prefix of a command (the whole command's, or the tiling half's of a
+ * render that splits it) in the ordinals of the kernel queue it is sent to.
+ * A zero barrier names that kernel queue's earlier ioctls, so the submission
+ * also waits for the siblings' work. */
+static inline void
+hk_drm_sibling_prefix(uint64_t prior[2], const uint16_t barrier[2],
+                      const uint64_t base[2], const uint64_t kq_base[2],
+                      bool *earlier)
+{
+   for (unsigned sq = 0; sq < 2; ++sq) {
+      prior[sq] = hk_drm_sibling_prior(prior[sq], base[sq], kq_base[sq],
+                                       earlier);
+      if (barrier[sq] == 0)
+         *earlier = true;
+   }
+}
+
+/* Serialized AGX2 (G13/G14) queues keep whole-engine prefixes in the command
+ * header, and may set DRM_ASAHI_RENDER_FRAGMENT_BARRIERS when the recorded
+ * command-buffer dependencies leave the render's vertex half free of earlier
+ * render dependencies. However, same-queue semaphore waits arrive as kernel
+ * input syncs that drm_sched drops on the same entity in favor of the queue's
+ * render barrier: when any kept input wait can reach vertex or transfer
+ * stages, the submission's first render (vdm_before == 0) must keep its
+ * render barrier on the vertex half so it waits for the preceding
+ * submission's fragment work. */
+static inline bool
+hk_drm_stage_overlap_fragment_barriers(bool stage_overlap, bool wait_blocks_vtx,
+                                       uint32_t vdm_before, bool ta_split,
+                                       uint16_t vdm_barrier, uint64_t vdm_prior,
+                                       uint16_t ta_vdm_barrier,
+                                       uint64_t ta_vdm_prior)
+{
+   if (!stage_overlap || (wait_blocks_vtx && vdm_before == 0))
+      return false;
+   return ta_split
+             ? ta_vdm_barrier == DRM_ASAHI_BARRIER_NONE && ta_vdm_prior == 0
+             : vdm_barrier == DRM_ASAHI_BARRIER_NONE && vdm_prior == 0;
 }

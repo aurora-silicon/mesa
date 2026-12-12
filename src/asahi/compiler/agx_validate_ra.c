@@ -246,8 +246,8 @@ validate_block(agx_context *ctx, agx_block *block, struct regfile *blocks,
                unsigned idx = agx_predecessor_index(block, *pred);
                agx_index src = I->src[idx];
 
-               assert(ra_class_for_index(src) == cls);
-               if (!src.has_reg) {
+               if (!src.has_reg || ra_class_for_index(src) != cls) {
+                  assert(!src.memory || cls == RA_MEM);
                   all_same = false;
                   first = false;
                   continue;

@@ -685,14 +685,25 @@ compute_format_support(struct pipe_screen *screen, DXGI_FORMAT Format)
               D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER;
    }
 
-   /* RGB formats supported by GPU VideoProcessorBlt (DComp video overlays). */
+   /* RGB formats supported by GPU VideoProcessorBlt (DComp video overlays) & scanout/MPO. */
    if (Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
        Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
        Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
        Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
        Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
       caps |= D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT |
-              D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT;
+              D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT |
+              D3D11_1DDI_FORMAT_SUPPORT_MULTIPLANE_OVERLAY;
+#ifdef D3D11_1DDI_FORMAT_SUPPORT_DISPLAY
+      caps |= D3D11_1DDI_FORMAT_SUPPORT_DISPLAY;
+#endif
+   } else if (Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+              Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
+              Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+      caps |= D3D11_1DDI_FORMAT_SUPPORT_MULTIPLANE_OVERLAY;
+#ifdef D3D11_1DDI_FORMAT_SUPPORT_DISPLAY
+      caps |= D3D11_1DDI_FORMAT_SUPPORT_DISPLAY;
+#endif
    }
 
    return caps;
@@ -762,7 +773,12 @@ aurora_CheckMultisampleQualityLevels_1_3(D3D10DDI_HDEVICE hDevice,
                                          DXGI_FORMAT Format, UINT SampleCount,
                                          UINT Flags, UINT *pNumQualityLevels)
 {
-   (void)Flags;
+   if (!pNumQualityLevels)
+      return;
+   if (Flags & D3DWDDM1_3DDI_CHECK_MULTISAMPLE_QUALITY_LEVELS_TILED_RESOURCE) {
+      *pNumQualityLevels = 0u;
+      return;
+   }
    aurora_CheckMultisampleQualityLevels(hDevice, Format, SampleCount,
                                         pNumQualityLevels);
 }

@@ -9,6 +9,7 @@
 
 #include "agx_bo.h"     /* enum agx_va_flags */
 #include "agx_device.h" /* struct agx_device, util_vma_heap */
+#include "agx_d3dkmt_core.h" /* AGXW_VM_KERNEL_CARVEOUT_BASE */
 #include "agx_device_d3dkmt.h" /* agx_device_d3dkmt_ops */
 #include "agx_d3dkmt_bridge.h" /* enabled(), rtdevice() */
 
@@ -51,6 +52,17 @@ struct agx_bridge_arena {
    const struct agx_device *bootstrap_retiring;
    const struct agx_device *bootstrap_callback;
    volatile LONG poisoned; /* uncertain unbind: never admit a new heap user */
+   /* AuroraD3D12 (slot 1) only: the fixed Gen1 ray-query runtime code window
+    * [0x100_1000_0000, 0x100_2c00_0000) lies outside both UMD partitions.
+    * One device of this root may hold it at a time (its 630 row binds are
+    * not shareable through the bootstrap table); others are refused. */
+   uint64_t rq_hole_start, rq_hole_end;
+   const struct agx_device *rq_hole_owner;
+   /* AuroraD3D12 (slot 1) only: fixed Gen1 RT vertex directory window
+    * [0x100_4000_0000, 0x100_4400_0000) for AGX_GEN1_VERTEX_DIRECTORY_VA
+    * (32 MiB + guard). One RT device per process root owns it at a time. */
+   uint64_t vdir_hole_start, vdir_hole_end;
+   const struct agx_device *vdir_hole_owner;
 };
 
 struct agx_bridge_reg {
@@ -104,6 +116,13 @@ bootstrap_bind_unlocked(struct agx_bridge_arena *a, struct agx_device *dev,
 static SRWLOCK g_lock = SRWLOCK_INIT; /* guards g_arena[] and g_reg[] */
 static struct agx_bridge_arena g_arena[AGX_BRIDGE_ARENA_MAX];
 static struct agx_bridge_reg g_reg[AGX_BRIDGE_REG_MAX];
+static volatile LONG g_vma_partition = 0;
+
+void
+agx_bridge_vma_set_partition(uint32_t slot)
+{
+   InterlockedExchange(&g_vma_partition, slot ? 1 : 0);
+}
 
 /* ------------------------------------------------------------------------ */
 /* Diagnostic log (console-free).                                            */
@@ -234,8 +253,8 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
     * share the process TTBR0 across every D3D11 device in the process. */
    const void *rt =
       agx_d3dkmt_bridge_rtdevice((const struct agx_d3dkmt_winsys *)dev->hdev);
-   if (rt == NULL)
-      return !agx_d3dkmt_bridge_enabled();
+   if (rt == NULL && agx_d3dkmt_bridge_enabled())
+      return false;
    const uint64_t vm_key = agx_d3dkmt_bridge_vm_key(
       (const struct agx_d3dkmt_winsys *)dev->hdev);
    if (vm_key == 0 || main_size == 0 || usc_size == 0) {
@@ -295,22 +314,85 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
       a->main_size = main_size;
       a->usc_start = usc_start;
       a->usc_size = usc_size;
-      /* Partition the shared process TTBR0 disjointly from standalone
-       * vulkan_asahi.dll: AuroraD3D11 (runtime bridge) owns the lower quarter
-       * of main_heap (32 GiB on M5) and usc_heap (1 GiB), while vulkan_asahi
-       * owns the upper three quarters (96 GiB / 3 GiB). */
+      /* Partition the shared process TTBR0 disjointly across all three UMDs:
+       * AuroraD3D11 (slot 0) owns [0, 1/8) of main_heap (16 GiB on M3/M5) and
+       * usc_heap (512 MiB), AuroraD3D12 (slot 1) owns [1/8, 1/4) (16 GiB /
+       * 512 MiB), and standalone vulkan_asahi.dll owns [1/4, 1) (96 GiB /
+       * 3 GiB). Without splitting D3D11 and D3D12, a process loading both
+       * DLLs (e.g. Taskmgr.exe) collides on the descriptor table SINGLE_PAGE
+       * reservation and triggers KMD SP_WRITABLE / BINDS_DROPPED. */
+      const uint64_t part_slot =
+         InterlockedCompareExchange(&g_vma_partition, 0, 0) ? 1u : 0u;
+      uint64_t part_main_start = main_start;
       uint64_t part_main_size = main_size;
+      uint64_t part_usc_start = usc_start;
       uint64_t part_usc_size = usc_size;
-      if (main_size >= (UINT64_C(4) << 30) && usc_size >= (UINT64_C(2) << 30)) {
-         part_main_size = main_size / 4;
-         part_usc_size = usc_size / 4;
+      if (rt != NULL || part_slot != 0u) {
+         if (main_size >= (UINT64_C(64) << 30) && usc_size >= (UINT64_C(4) << 30)) {
+            part_main_size = main_size / 8;
+            part_main_start = main_start + part_slot * part_main_size;
+            if (usc_start == UINT64_C(0x10000000000)) {
+               /* Keep [0x100_1000_0000, 0x100_2c00_0000) free for standalone Vulkan's
+                * fixed Gen1 HW ray-query runtime code alias: D3D11 (slot 0) takes
+                * [0, 256 MiB) and D3D12 (slot 1) takes [704 MiB, 1024 MiB). */
+               if (part_slot == 0u) {
+                  part_usc_start = usc_start;
+                  part_usc_size = UINT64_C(0x10000000);
+               } else {
+                  part_usc_start = usc_start + UINT64_C(0x2c000000);
+                  part_usc_size = UINT64_C(0x14000000);
+                  a->rq_hole_start = usc_start + UINT64_C(0x10000000);
+                  a->rq_hole_end = usc_start + UINT64_C(0x2c000000);
+                  a->vdir_hole_start = usc_start + UINT64_C(0x40000000);
+                  a->vdir_hole_end = usc_start + UINT64_C(0x44000000);
+               }
+            } else {
+               part_usc_size = usc_size / 8;
+               part_usc_start = usc_start + part_slot * part_usc_size;
+            }
+         } else if (main_size >= (UINT64_C(4) << 30) && usc_size >= (UINT64_C(2) << 30)) {
+            part_main_size = main_size / 8;
+            part_main_start = main_start + part_slot * part_main_size;
+            part_usc_size = usc_size / 8;
+            part_usc_start = usc_start + part_slot * part_usc_size;
+         }
+      } else if (main_size >= (UINT64_C(4) << 30) && usc_size >= (UINT64_C(2) << 30)) {
+         /* Standalone vulkan_asahi.dll (rt == NULL, slot 0) owns the upper 3/4
+          * of both heaps, disjoint from D3D11 [0, 1/8) and D3D12 [1/8, 1/4)
+          * when DXGI WSI loads them in the same process. */
+         part_main_start = main_start + main_size / 4;
+         part_main_size = main_size - main_size / 4;
+         part_usc_start = usc_start + usc_size / 4;
+         part_usc_size = usc_size - usc_size / 4;
+         if (usc_start == UINT64_C(0x10000000000) &&
+             part_usc_start >= UINT64_C(0x10040000000)) {
+            a->rq_hole_start = usc_start + UINT64_C(0x10000000);
+            a->rq_hole_end = usc_start + UINT64_C(0x2c000000);
+         }
       }
-      util_vma_heap_init(&a->main_heap, main_start, part_main_size);
-      util_vma_heap_init(&a->usc_heap, usc_start, part_usc_size);
+      util_vma_heap_init(&a->main_heap, part_main_start, part_main_size);
+      util_vma_heap_init(&a->usc_heap, part_usc_start, part_usc_size);
       bool layout_ok = agx_va_reserve_runtime_graph_hole(
-         dev->chip, &a->main_heap, main_start, part_main_size, dev->sparse_ro_offset,
-         &a->usc_heap, usc_start, part_usc_size);
-      if (layout_ok && (agx_chip_native_agx3(dev->chip) || agx_chip_g17_m5(dev->chip))) {
+         dev->chip, &a->main_heap, part_main_start, part_main_size, dev->sparse_ro_offset,
+         &a->usc_heap, part_usc_start, part_usc_size);
+      /* On 39-bit chips (G13/G14), d3dkmt_vm_create splits the VidMm VA
+       * reservation around the 64 KiB aligned kernel carveout at
+       * AGXW_VM_KERNEL_CARVEOUT_BASE (0x20_0000_0000), which sits at the
+       * start of main_heap. Reserve it out so no allocation can land there. */
+      if (layout_ok && dev->params.gpu_generation < 15u) {
+         const uint64_t gran = AGX_D3DKMT_RESERVATION_GRANULARITY;
+         const uint64_t cb = AGXW_VM_KERNEL_CARVEOUT_BASE & ~(gran - 1u);
+         const uint64_t ce =
+            (AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE + gran - 1u) &
+            ~(gran - 1u);
+         const uint64_t is = MAX2(part_main_start, cb);
+         const uint64_t ie = MIN2(part_main_start + part_main_size, ce);
+         if (is < ie)
+            layout_ok = util_vma_heap_alloc_addr(&a->main_heap, is, ie - is);
+      }
+      if (layout_ok && (agx_chip_native_agx3(dev->chip) ||
+                        agx_chip_g17_m5(dev->chip) ||
+                        (rt == NULL && part_slot == 0u))) {
          a->replay_initialized = agx_capture_replay_heap_init(
             &a->main_heap, &a->replay_heap, part_main_size);
          layout_ok = a->replay_initialized;
@@ -318,6 +400,8 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
       if (layout_ok && agx_chip_native_agx3(dev->chip)) {
          a->vdm_alias_initialized =
             agx_g17p_vdm_alias_heap_init(&a->g17p_vdm_alias_heap);
+         if (a->vdm_alias_initialized && part_slot != 0u)
+            a->g17p_vdm_alias_heap.alloc_high = true;
          if (a->vdm_alias_initialized && dev->chip == AGX_CHIP_G15G &&
              !util_vma_heap_alloc_addr(&a->g17p_vdm_alias_heap,
                                        AGX_G17P_VDM_ALIAS_BASE,
@@ -331,8 +415,9 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
       /* Stage-helper page is an invariant fixed alias, not a dynamic claim.
        * Reserve it once in the shared USC heap; per-device bootstrap ownership
        * controls its backing and handover. */
-      if (layout_ok && (agx_chip_native_agx3(dev->chip) ||
-                        agx_chip_g17_m5(dev->chip) || dev->chip == AGX_CHIP_G18G))
+      if (layout_ok && part_usc_start == usc_start &&
+          (agx_chip_native_agx3(dev->chip) ||
+           agx_chip_g17_m5(dev->chip) || dev->chip == AGX_CHIP_G18G))
          layout_ok = util_vma_heap_alloc_addr(&a->usc_heap, usc_start,
                                                AIL_PAGESIZE + dev->guard_size);
       if (!layout_ok) {
@@ -399,6 +484,10 @@ agx_bridge_vma_unregister(struct agx_device *dev)
    if (ri >= 0) {
       unsigned ai = g_reg[ri].arena;
       memset(&g_reg[ri], 0, sizeof(g_reg[ri]));
+      if (ai < AGX_BRIDGE_ARENA_MAX && g_arena[ai].rq_hole_owner == dev)
+         g_arena[ai].rq_hole_owner = NULL;
+      if (ai < AGX_BRIDGE_ARENA_MAX && g_arena[ai].vdir_hole_owner == dev)
+         g_arena[ai].vdir_hole_owner = NULL;
       if (ai < AGX_BRIDGE_ARENA_MAX && g_arena[ai].in_use &&
           g_arena[ai].refs > 0) {
          if (--g_arena[ai].refs == 0) {
@@ -507,7 +596,45 @@ agx_bridge_vma_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
       return 0;
    }
    if (flags & AGX_VA_FIXED) {
-      if (util_vma_heap_alloc_addr(heap, fixed_va, size_B)) {
+      const bool in_rq_hole = usc && a->rq_hole_end != 0 &&
+         fixed_va >= a->rq_hole_start && fixed_va < a->rq_hole_end &&
+         size_B <= a->rq_hole_end - fixed_va;
+      const bool in_vdir_hole = usc && a->vdir_hole_end != 0 &&
+         fixed_va >= a->vdir_hole_start && fixed_va < a->vdir_hole_end &&
+         size_B <= a->vdir_hole_end - fixed_va;
+      if (in_rq_hole) {
+         if (a->rq_hole_owner == NULL) {
+            a->rq_hole_owner = dev;
+            addr = fixed_va;
+            agx_bridge_valog(
+               "VMA RQ WINDOW CLAIM addr=0x%llx size=0x%llx vm=0x%016llx dev=%p",
+               (unsigned long long)fixed_va, (unsigned long long)size_B,
+               (unsigned long long)a->vm_key, (void *)dev);
+         } else {
+            agx_bridge_valog(
+               "VMA RQ WINDOW BUSY addr=0x%llx size=0x%llx vm=0x%016llx "
+               "dev=%p owner=%p (one ray-query device per process root)",
+               (unsigned long long)fixed_va, (unsigned long long)size_B,
+               (unsigned long long)a->vm_key, (void *)dev,
+               (const void *)a->rq_hole_owner);
+         }
+      } else if (in_vdir_hole) {
+         if (a->vdir_hole_owner == NULL || a->vdir_hole_owner == dev) {
+            a->vdir_hole_owner = dev;
+            addr = fixed_va;
+            agx_bridge_valog(
+               "VMA VDIR WINDOW CLAIM addr=0x%llx size=0x%llx vm=0x%016llx dev=%p",
+               (unsigned long long)fixed_va, (unsigned long long)size_B,
+               (unsigned long long)a->vm_key, (void *)dev);
+         } else {
+            agx_bridge_valog(
+               "VMA VDIR WINDOW BUSY addr=0x%llx size=0x%llx vm=0x%016llx "
+               "dev=%p owner=%p (one RT vertex directory per process root)",
+               (unsigned long long)fixed_va, (unsigned long long)size_B,
+               (unsigned long long)a->vm_key, (void *)dev,
+               (const void *)a->vdir_hole_owner);
+         }
+      } else if (util_vma_heap_alloc_addr(heap, fixed_va, size_B)) {
          addr = fixed_va;
       } else {
          agx_bridge_valog(
@@ -548,7 +675,19 @@ agx_bridge_vma_free(struct agx_device *dev, uint64_t addr, uint64_t size_B,
       (flags & AGX_VA_CAPTURE_REPLAY) ? &a->replay_heap : &a->main_heap;
 
    AcquireSRWLockExclusive(&a->lock);
-   util_vma_heap_free(heap, addr, size_B);
+   if ((flags & AGX_VA_USC) && a->rq_hole_end != 0 &&
+       addr >= a->rq_hole_start && addr < a->rq_hole_end) {
+      /* Never hand the window to the USC heap's free list. */
+      if (a->rq_hole_owner == dev)
+         a->rq_hole_owner = NULL;
+   } else if ((flags & AGX_VA_USC) && a->vdir_hole_end != 0 &&
+              addr >= a->vdir_hole_start && addr < a->vdir_hole_end) {
+      /* Never hand the vertex directory window to the USC heap's free list. */
+      if (a->vdir_hole_owner == dev)
+         a->vdir_hole_owner = NULL;
+   } else {
+      util_vma_heap_free(heap, addr, size_B);
+   }
    ReleaseSRWLockExclusive(&a->lock);
 }
 
@@ -589,11 +728,14 @@ agx_bridge_vma_free_vdm_alias(struct agx_device *dev, uint64_t addr,
 struct agx_standalone_boot_rec {
    bool in_use;
    struct agx_device *dev;
+   struct agx_bo *bo;
    uint64_t vm_key;
    uint64_t addr;
    uint64_t size;
+   uint64_t bo_offset;
+   unsigned bind_flags;
 };
-#define AGX_STANDALONE_BOOT_MAX 32u
+#define AGX_STANDALONE_BOOT_MAX 64u
 static SRWLOCK g_standalone_boot_lock = SRWLOCK_INIT;
 static struct agx_standalone_boot_rec g_standalone_boot[AGX_STANDALONE_BOOT_MAX];
 
@@ -609,12 +751,21 @@ agx_bridge_vma_bootstrap_bind(struct agx_device *dev, struct agx_bo *bo,
       if (vm_key != 0) {
          bool need_bind = agx_d3dkmt_proc_bootstrap_acquire(
             vm_key, addr, size_B, bind_flags);
-         if (need_bind) {
-            int ret = agx_bo_bind(dev, bo, addr, size_B, bo_offset, bind_flags);
-            if (ret != 0) {
-               agx_d3dkmt_proc_bootstrap_release(vm_key, addr, size_B);
-               return ret;
-            }
+         /* Always bind our own live BO into the shared process TTBR0 even if
+          * another DLL/device previously acquired the same fixed VA: if that
+          * earlier device closes and destroys its BO, VidMm would otherwise
+          * unmap this VA out from under us (leaving 0x100_0000_0000 / USC base
+          * or 0x10_0000_0000 unmapped). Try a direct replacing bind; cycle
+          * through unbind+bind if needed. */
+         int ret = agx_bo_bind(dev, bo, addr, size_B, bo_offset, bind_flags);
+         if (ret != 0 && !need_bind) {
+            (void)agx_bo_bind(dev, NULL, addr, size_B, 0,
+                              DRM_ASAHI_BIND_UNBIND);
+            ret = agx_bo_bind(dev, bo, addr, size_B, bo_offset, bind_flags);
+         }
+         if (ret != 0) {
+            agx_d3dkmt_proc_bootstrap_release(vm_key, addr, size_B);
+            return ret;
          }
          AcquireSRWLockExclusive(&g_standalone_boot_lock);
          for (unsigned i = 0; i < AGX_STANDALONE_BOOT_MAX; ++i) {
@@ -622,9 +773,12 @@ agx_bridge_vma_bootstrap_bind(struct agx_device *dev, struct agx_bo *bo,
                g_standalone_boot[i] = (struct agx_standalone_boot_rec){
                   .in_use = true,
                   .dev = dev,
+                  .bo = bo,
                   .vm_key = vm_key,
                   .addr = addr,
                   .size = size_B,
+                  .bo_offset = bo_offset,
+                  .bind_flags = bind_flags,
                };
                break;
             }
@@ -637,6 +791,7 @@ agx_bridge_vma_bootstrap_bind(struct agx_device *dev, struct agx_bo *bo,
 
    const void *rt = agx_d3dkmt_bridge_rtdevice(
       (const struct agx_d3dkmt_winsys *)dev->hdev);
+   const void *claim_rt = rt != NULL ? rt : (const void *)dev;
    const struct agx_bridge_bootstrap_mapping *conflict = NULL;
 
    if (!bootstrap_begin(a))
@@ -647,7 +802,7 @@ agx_bridge_vma_bootstrap_bind(struct agx_device *dev, struct agx_bo *bo,
       return -1;
    }
    enum agx_bridge_bootstrap_claim_result claim = agx_bridge_bootstrap_claim(
-      &a->bootstrap, dev, rt, bo != NULL ? bo->uapi_handle : 0, bo, addr,
+      &a->bootstrap, dev, claim_rt, bo != NULL ? bo->uapi_handle : 0, bo, addr,
       size_B, bind_flags, &conflict);
    if (claim == AGX_BRIDGE_BOOTSTRAP_CLAIM_COLLISION) {
       /* Three distinct causes, named so one boot adjudicates:
@@ -700,11 +855,27 @@ agx_bridge_vma_bootstrap_bind(struct agx_device *dev, struct agx_bo *bo,
       return 0;
    }
    if (claim == AGX_BRIDGE_BOOTSTRAP_CLAIM_DEFERRED) {
-      /* The alias is already mapped by a sibling with an identical-shape
-       * backing (content-defined page); this device's own backing stays
-       * unbound in reserve for owner-exit handover. Do NOT bind. */
+      /* Refresh the shared process TTBR0 mapping with this newly created live
+       * device's resident backing even while an earlier sibling (e.g. a
+       * TDR-removed DWM device waiting for teardown) still holds a claim.
+       * VidMm may have revoked the older device's aperture backing during TDR. */
+      int ret = bootstrap_bind_unlocked(a, dev, bo, addr, size_B, bo_offset,
+                                        bind_flags);
+      if (ret != 0) {
+         (void)bootstrap_bind_unlocked(a, dev, NULL, addr, size_B, 0,
+                                       DRM_ASAHI_BIND_UNBIND);
+         ret = bootstrap_bind_unlocked(a, dev, bo, addr, size_B, bo_offset,
+                                       bind_flags);
+      }
+      if (ret != 0) {
+         struct agx_bridge_bootstrap_claimant unused;
+         (void)agx_bridge_bootstrap_release(&a->bootstrap, dev, addr, size_B,
+                                            &unused);
+         bootstrap_end(a);
+         return ret;
+      }
       agx_bridge_valog(
-         "BOOTSTRAP DEFER vm=0x%016llx kind=%s addr=0x%llx size=0x%llx "
+         "BOOTSTRAP DEFER-REFRESH vm=0x%016llx kind=%s addr=0x%llx size=0x%llx "
          "flags=0x%x dev=%p rt=%p alloc=0x%llx claimants=%u",
          (unsigned long long)a->vm_key, label != NULL ? label : "unknown",
          (unsigned long long)addr, (unsigned long long)size_B, bind_flags,
@@ -717,12 +888,16 @@ agx_bridge_vma_bootstrap_bind(struct agx_device *dev, struct agx_bo *bo,
 
    bool need_proc_bind = agx_d3dkmt_proc_bootstrap_acquire(
       a->vm_key, addr, size_B, bind_flags);
-   int ret = need_proc_bind
-      ? bootstrap_bind_unlocked(a, dev, bo, addr, size_B, bo_offset, bind_flags)
-      : 0;
+   int ret = bootstrap_bind_unlocked(a, dev, bo, addr, size_B, bo_offset,
+                                     bind_flags);
+   if (ret != 0 && !need_proc_bind) {
+      (void)bootstrap_bind_unlocked(a, dev, NULL, addr, size_B, 0,
+                                    DRM_ASAHI_BIND_UNBIND);
+      ret = bootstrap_bind_unlocked(a, dev, bo, addr, size_B, bo_offset,
+                                    bind_flags);
+   }
    if (ret != 0) {
       agx_d3dkmt_proc_bootstrap_release(a->vm_key, addr, size_B);
-      InterlockedExchange(&a->poisoned, 1);
       struct agx_bridge_bootstrap_claimant unused;
       (void)agx_bridge_bootstrap_release(&a->bootstrap, dev, addr, size_B,
                                          &unused);
@@ -751,6 +926,7 @@ agx_bridge_vma_bootstrap_unbind_all(struct agx_device *dev)
    if (a == NULL) {
       for (;;) {
          struct agx_standalone_boot_rec rec = {0};
+         struct agx_standalone_boot_rec succ = {0};
          AcquireSRWLockExclusive(&g_standalone_boot_lock);
          for (unsigned i = 0; i < AGX_STANDALONE_BOOT_MAX; ++i) {
             if (g_standalone_boot[i].in_use && g_standalone_boot[i].dev == dev) {
@@ -759,12 +935,38 @@ agx_bridge_vma_bootstrap_unbind_all(struct agx_device *dev)
                break;
             }
          }
+         if (rec.in_use) {
+            for (unsigned i = 0; i < AGX_STANDALONE_BOOT_MAX; ++i) {
+               if (g_standalone_boot[i].in_use &&
+                   g_standalone_boot[i].vm_key == rec.vm_key &&
+                   g_standalone_boot[i].addr == rec.addr &&
+                   g_standalone_boot[i].size == rec.size) {
+                  succ = g_standalone_boot[i];
+                  break;
+               }
+            }
+         }
          ReleaseSRWLockExclusive(&g_standalone_boot_lock);
          if (!rec.in_use)
             break;
-         if (agx_d3dkmt_proc_bootstrap_release(rec.vm_key, rec.addr, rec.size))
+         bool last = agx_d3dkmt_proc_bootstrap_release(rec.vm_key, rec.addr,
+                                                       rec.size);
+         if (succ.in_use && succ.dev != NULL && succ.bo != NULL) {
+            /* Hand over the shared TTBR0 PTE to a surviving sibling device
+             * BEFORE our allocation is destroyed (which would otherwise let
+             * VidMm unmap the VA out from under the live sibling). */
+            int hret = agx_bo_bind(succ.dev, succ.bo, succ.addr, succ.size,
+                                   succ.bo_offset, succ.bind_flags);
+            if (hret != 0) {
+               (void)agx_bo_bind(succ.dev, NULL, succ.addr, succ.size, 0,
+                                 DRM_ASAHI_BIND_UNBIND);
+               (void)agx_bo_bind(succ.dev, succ.bo, succ.addr, succ.size,
+                                 succ.bo_offset, succ.bind_flags);
+            }
+         } else if (last) {
             (void)agx_bo_bind(dev, NULL, rec.addr, rec.size, 0,
                               DRM_ASAHI_BIND_UNBIND);
+         }
       }
       return;
    }
@@ -789,21 +991,37 @@ agx_bridge_vma_bootstrap_unbind_all(struct agx_device *dev)
       switch (rel) {
       case AGX_BRIDGE_BOOTSTRAP_RELEASE_NOT_FOUND:
          break; /* dev has no stake in this alias */
-      case AGX_BRIDGE_BOOTSTRAP_RELEASE_DEFERRED:
-         /* dev never bound anything here; its reserve backing simply leaves
-          * with it. */
+      case AGX_BRIDGE_BOOTSTRAP_RELEASE_DEFERRED: {
+         /* If this retiring deferred claimant refreshed the shared TTBR0 PTE
+          * with its own BO, hand the PTE back to the surviving owner before
+          * destroying our BO. Ignore errors if the owner is already TDR-lost. */
+         struct agx_device *odev =
+            (struct agx_device *)(uintptr_t)(const char *)m->owner;
+         struct agx_bo *obo =
+            (struct agx_bo *)(uintptr_t)(const char *)m->owner_backing;
+         if (odev != NULL && odev != dev && obo != NULL) {
+            int hret = bootstrap_bind_unlocked(a, odev, obo, addr, size, 0, flags);
+            if (hret != 0) {
+               (void)bootstrap_bind_unlocked(a, odev, NULL, addr, size, 0,
+                                             DRM_ASAHI_BIND_UNBIND);
+               (void)bootstrap_bind_unlocked(a, odev, obo, addr, size, 0, flags);
+            }
+         }
          agx_bridge_valog(
             "BOOTSTRAP LEAVE vm=0x%016llx addr=0x%llx size=0x%llx dev=%p "
             "(deferred claimant)",
             (unsigned long long)a->vm_key, (unsigned long long)addr,
             (unsigned long long)size, (void *)dev);
          break;
+      }
       case AGX_BRIDGE_BOOTSTRAP_RELEASE_LAST: {
          int ret = 0;
          if (agx_d3dkmt_proc_bootstrap_release(a->vm_key, addr, size)) {
+            /* Do not poison the process arena if unbinding fails during
+             * post-TDR teardown of a device-removed handle; any subsequent
+             * live device will freshly map its own resident bootstrap BO. */
             ret = bootstrap_bind_unlocked(a, dev, NULL, addr, size, 0,
                                           DRM_ASAHI_BIND_UNBIND);
-            if (ret != 0) InterlockedExchange(&a->poisoned, 1);
          }
          agx_bridge_valog(
             "BOOTSTRAP UNBIND vm=0x%016llx addr=0x%llx size=0x%llx dev=%p "
@@ -853,7 +1071,6 @@ agx_bridge_vma_bootstrap_unbind_all(struct agx_device *dev)
                                                    &successor)) {
                int unbind_ret = bootstrap_bind_unlocked(a, dev, NULL, addr, size, 0,
                                             DRM_ASAHI_BIND_UNBIND);
-               InterlockedExchange(&a->poisoned, 1);
                agx_bridge_valog(
                   "BOOTSTRAP HANDOVER EXHAUSTED vm=0x%016llx addr=0x%llx "
                   "size=0x%llx dev=%p unbind_ret=%d",

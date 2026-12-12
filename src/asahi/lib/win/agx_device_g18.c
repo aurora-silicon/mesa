@@ -121,7 +121,7 @@ agx_g18_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
 
 static struct agx_bo *
 agx_g18_bo_alloc(struct agx_device *dev, size_t size, size_t align,
-                 enum agx_bo_flags flags)
+                 enum agx_bo_flags flags, struct agx_va *va)
 {
    /* executable implies low va */
    assert(!(flags & AGX_BO_EXEC) || (flags & AGX_BO_LOW_VA));
@@ -142,6 +142,7 @@ agx_g18_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    if (ret) {
       fprintf(stderr, "agx-g18: GEM_CREATE of %zu bytes failed: %s\n", size,
               strerror(errno));
+      agx_va_free(dev, va, false);
       return NULL;
    }
 
@@ -163,7 +164,7 @@ agx_g18_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    bo->prime_fd = -1; /* no dma-buf on Windows */
 
    enum agx_va_flags va_flags = flags & AGX_BO_LOW_VA ? AGX_VA_USC : 0;
-   bo->va = agx_va_alloc(dev, size, bo->align, va_flags, 0);
+   bo->va = va ?: agx_va_alloc(dev, size, bo->align, va_flags, 0);
    if (!bo->va) {
       fprintf(stderr, "agx-g18: failed to allocate BO VMA\n");
       agx_bo_free(dev, bo);

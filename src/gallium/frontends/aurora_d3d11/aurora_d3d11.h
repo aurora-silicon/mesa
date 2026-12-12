@@ -36,6 +36,7 @@
 #include "util/u_math.h"
 #include "asahi/lib/agx_d3dkmt.h"
 #include "gallium/drivers/asahi/agx_public.h"
+#include "asahi/lib/agx_perfstats.h"
 
 extern bool agx_d3dkmt_enumerate_adapters(struct agx_kmt_luid *out,
                                           uint32_t capacity, uint32_t *count);
@@ -200,7 +201,7 @@ aurora_agxw_standard_desc_unpack(uint64_t desc, uint32_t *width,
 #define AURORA_MAX_VBS         32u
 #define AURORA_MAX_VIEWPORTS   16u
 #define AURORA_MAX_SCISSORS    16u
-#define AURORA_MAX_UAVS        8u
+#define AURORA_MAX_UAVS        64u
 #define AURORA_STAGE_COUNT     6u /* VS, PS, GS, HS, DS, CS */
 
 enum aurora_stage {
@@ -252,6 +253,14 @@ struct aurora_resource {
    struct pipe_transfer **transfers;
    UINT num_subresources;
 
+   /* D24_UNORM_S8_UINT-family textures live on the GPU as
+    * Z32_FLOAT_S8X24_UINT (AGX has no Z24). CPU Map exposes the D3D packed
+    * 32-bit layout (depth bits 0-23, stencil bits 24-31) through a
+    * per-subresource shadow, repacked on Map and written back on Unmap.
+    * Indexed by subresource; NULL when no such map is active. */
+   uint8_t **d24_shadow;
+   uint8_t **d24_gpu_ptr;
+
    /* CPU-shadowed fast path for small pure constant buffers (uploaded into
     * Gallium's persistent const_uploader ring on Draw/Dispatch instead of
     * allocating/shadowing per-update 16 KiB D3DKMT GPU BOs). Also reused for
@@ -260,6 +269,8 @@ struct aurora_resource {
    uint64_t cb_ver;
    struct pipe_resource *cb_gpu_buf;
    unsigned cb_gpu_off;
+   unsigned cb_gpu_src_off;
+   unsigned cb_gpu_src_sz;
    uint64_t cb_gpu_ver;
    bool cb_mapped_write;
 
@@ -272,6 +283,16 @@ struct aurora_resource {
    uint32_t yuv_slice_pitch;
    bool yuv_mapped_write;
    bool yuv_gpu_dirty;
+
+   /* Lazy sanitized shadow copy for BC7 textures containing reserved mode-8
+    * blocks (block[0] == 0x00). prsrc keeps exact untouched bytes for raw
+    * CopyResource / CopySubresourceRegion / Map readbacks, while BC7 SRVs
+    * sample bc7_sample_prsrc where reserved blocks are replaced with
+    * transparent-black mode-6 blocks (0x40, 0, ...) so hardware decodes
+    * (0,0,0,0) per D3D11 instead of AGX's opaque (0,0,0,1). */
+   struct pipe_resource *bc7_sample_prsrc;
+   bool bc7_has_reserved;
+   bool bc7_sample_dirty;
 };
 
 struct aurora_rtv {
@@ -280,6 +301,8 @@ struct aurora_rtv {
    DXGI_FORMAT dxgi_format;
    D3D10DDIRESOURCE_TYPE dim;
    bool is_uv_plane;
+   UINT buf_first_elem;
+   UINT buf_num_elems;
 };
 
 struct aurora_dsv {
@@ -317,13 +340,34 @@ struct aurora_uav {
    struct pipe_image_view img_templ;
 };
 
+#define AURORA_MAX_SO_DECLS 64u
 struct aurora_shader {
    mesa_shader_stage stage;
    void *cso;
    void *a8_cso;
+   void *dual_src_cso;
    nir_shader *ps_nir;
    uint8_t a8_mask;
    bool so_no_rasterized_stream;
+   bool has_so_decls; /* GS created WithStreamOutput with >= 1 entry */
+   /* VS/DS pass-through Stream Output GS state (cached by primitive class:
+    * [0]=POINTS, [1]=LINES, [2]=TRIANGLES). */
+   bool is_so_passthrough;
+   void *so_pt_cso[3];
+   /* Register layout (present mask + per-register sysval) each cached
+    * so_pt_cso[] was built from; rebuilt when the source layout changes
+    * (NULL-code SO GS follows whichever VS/DS is bound). */
+   uint32_t so_pt_present[3];
+   uint32_t so_pt_sysval[3][32];
+   /* Output signature. For a pass-through SO GS: of the VS/DS bytecode it
+    * was created from (empty for NULL code). For VS/DS shaders: their own
+    * outputs, used by a NULL-code SO GS. */
+   struct aurora_sm5_sig_elem so_out_sig[32];
+   unsigned so_num_out_sig;
+   D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY so_decls[AURORA_MAX_SO_DECLS];
+   UINT so_num_decls;
+   UINT so_strides[PIPE_MAX_SO_BUFFERS];
+   UINT so_num_strides;
    struct aurora_sm5_info info;
 };
 
@@ -331,17 +375,22 @@ struct aurora_blend {
    void *cso;
    void *a8_cso;
    uint8_t a8_mask;
+   bool uses_dual_src;
    struct pipe_blend_state state;
 };
 
 struct aurora_dsa {
    void *cso;
+   void *ro_cso[3]; /* [0]=RO depth, [1]=RO stencil, [2]=RO depth+stencil */
    struct pipe_depth_stencil_alpha_state state;
 };
 
 struct aurora_rast {
    void *cso;
+   void *d16_cso;
+   void *d24_cso;
    struct pipe_rasterizer_state state;
+   INT depth_bias;
    bool scissor_enable;
 };
 
@@ -364,10 +413,21 @@ struct aurora_velems {
    unsigned cache_next;
 };
 
+#define AURORA_NUM_PIPELINESTATS 11u
 struct aurora_query {
    D3D10DDI_QUERY ddi_type;
    UINT misc_flags;
    struct pipe_query *pq;
+   struct pipe_query *pq_aux; /* PRIMITIVES_GENERATED partner for SO stats */
+   struct pipe_query *pq_stats[AURORA_NUM_PIPELINESTATS];
+   bool is_pipelinestats;
+   bool is_so_stats;
+   uint64_t so_seq_begin; /* dev->so_draw_seq at Begin / End */
+   uint64_t so_seq_end;
+   uint64_t ps_seq_begin; /* dev->ps_draw_seq at Begin / End */
+   uint64_t ps_seq_end;
+   uint64_t oq_accum;
+   UINT oq_draws;
    struct pipe_fence_handle *event_fence;
    UINT64 timestamp_val;
    bool timestamp_ready;
@@ -446,23 +506,29 @@ struct aurora_device {
    struct aurora_rtv *rtvs[AURORA_MAX_RTVS];
    UINT num_rtvs;
    struct aurora_dsv *dsv;
+   UINT fb_w;
+   UINT fb_h;
    bool fb_dirty;
 
    struct aurora_uav *om_uavs[AURORA_MAX_UAVS];
    UINT om_uav_start;
    UINT om_uav_count;
+   bool has_om_uavs;
    struct aurora_uav *cs_uavs[AURORA_MAX_UAVS];
 
    struct aurora_srv *srvs[AURORA_STAGE_COUNT][AURORA_MAX_SRVS];
    UINT max_srv_slot[AURORA_STAGE_COUNT];
    UINT bound_srv_count[AURORA_STAGE_COUNT];
-   UINT bound_srv_ssbo_count[AURORA_STAGE_COUNT];
+   UINT bound_ssbo_count[AURORA_STAGE_COUNT];
+   UINT bound_img_count[AURORA_STAGE_COUNT];
    bool srv_dirty[AURORA_STAGE_COUNT];
    bool uav_dirty[AURORA_STAGE_COUNT];
+   bool ssbo_dirty[AURORA_STAGE_COUNT];
 
    struct aurora_sampler *samplers[AURORA_STAGE_COUNT][AURORA_MAX_SAMPLERS];
    void *bound_sampler_csos[AURORA_STAGE_COUNT][AURORA_MAX_SAMPLERS];
    UINT max_sampler_slot[AURORA_STAGE_COUNT];
+   bool sampler_dirty[AURORA_STAGE_COUNT];
 
    struct pipe_constant_buffer cbs[AURORA_STAGE_COUNT][AURORA_MAX_CBS];
    struct aurora_resource *cb_res[AURORA_STAGE_COUNT][AURORA_MAX_CBS];
@@ -470,6 +536,12 @@ struct aurora_device {
    UINT cb_sz[AURORA_STAGE_COUNT][AURORA_MAX_CBS];
    uint64_t cb_bound_ver[AURORA_STAGE_COUNT][AURORA_MAX_CBS];
    bool cb_dirty[AURORA_STAGE_COUNT];
+
+   /* SM5 dynamic shader linkage (SetShaderWithIfaces) function-table IDs,
+    * uploaded lazily to reserved Gallium CB slot AURORA_IFACE_CB_SLOT (14). */
+   uint32_t iface_ft[AURORA_STAGE_COUNT][AURORA_MAX_IFACE_SLOTS];
+   UINT iface_count[AURORA_STAGE_COUNT];
+   bool iface_dirty[AURORA_STAGE_COUNT];
 
    struct pipe_vertex_buffer vbs[AURORA_MAX_VBS];
    uint32_t vb_strides[AURORA_MAX_VBS];
@@ -495,10 +567,19 @@ struct aurora_device {
    /* Stream output targets */
    struct pipe_stream_output_target *so_targets[PIPE_MAX_SO_BUFFERS];
    UINT num_so_targets;
+   /* Bumped on every draw issued with a stream-output GS bound; SO
+    * statistics queries compare it at Begin/End (D3D counts
+    * PrimitivesStorageNeeded only while stream output is active). */
+   uint64_t so_draw_seq;
+   /* Bumped on every draw issued with an application pixel shader bound;
+    * pipeline statistics report PSInvocations = 0 when none ran (the
+    * driver's internal no-PS fragment shader is not a D3D invocation). */
+   uint64_t ps_draw_seq;
 
    /* Cached default & internal clear CSOs. */
    void *default_blend_cso;
    void *default_dsa_cso;
+   void *default_dsa_ro_cso[3];
    void *no_depth_dsa_cso;
    void *default_rast_cso;
    void *so_discard_rast_cso;
@@ -507,6 +588,8 @@ struct aurora_device {
    void *empty_velems_cso;
    void *clear_vs_cso;
    void *clear_fs_cso;
+   void *clear_dsv_vs_cso;
+   void *clear_dsv_dsa_cso;
    void *clear_blend_cso;
    void *clear_dsa_cso;
    void *clear_rast_cso;
@@ -527,7 +610,11 @@ struct aurora_device {
    void *bound_velems_cso;
    void *bound_vs_cso;
    void *bound_fs_cso;
+   void *bound_gs_cso;
    void *bound_cs_cso;
+
+   /* Active 64-bit occlusion counter query (for 32-bit HW counter wrap guard). */
+   struct aurora_query *active_oq;
 
    /* Deferred EVENT/TIMESTAMP queries awaiting the next real Gallium flush. */
    struct aurora_query *pending_event_head;
@@ -552,6 +639,27 @@ struct aurora_device {
 void aurora_log(const char *fmt, ...);
 void aurora_log_err(const char *fmt, ...);
 bool aurora_gate_present_real(void);
+/* Driver-key DWORD tuning value (Display class key of the active adapter);
+ * returns `dflt` when the value is absent or not a REG_DWORD. */
+DWORD aurora_gate_reg_dword(const WCHAR *name, DWORD dflt);
+
+/* =========================================================================
+ * Steady-state performance counters & tuning (aurora_perfstats.c)
+ * ========================================================================= */
+/* Once per process: read AURORA_D3D11_PERFSTATS (or the AuroraD3D11PerfStats
+ * driver-key DWORD) and turn the shared counters on. */
+void aurora_perfstats_init(void);
+/* Per screen: BO-cache stale floor and deferred (GPU-side) residency waits. */
+void aurora_perfstats_tune_screen(struct pipe_screen *screen);
+/* Cheap when off: appends one line every ~2 s when on. */
+void aurora_perfstats_tick_slow(void);
+static inline void
+aurora_perfstats_tick(void)
+{
+   if (unlikely(agx_perfstats_on))
+      aurora_perfstats_tick_slow();
+}
+extern uint64_t aurora_perf_presents;
 void aurora_set_error_at(struct aurora_device *dev, HRESULT hr,
                          const char *func, int line);
 #define aurora_set_error(dev, hr) aurora_set_error_at((dev), (hr), __func__, __LINE__)
@@ -631,6 +739,15 @@ aurora_bind_fs_locked(struct aurora_device *dev, void *cso)
 }
 
 static inline void
+aurora_bind_gs_locked(struct aurora_device *dev, void *cso)
+{
+   if (dev->bound_gs_cso != cso && dev->pctx->bind_gs_state) {
+      dev->pctx->bind_gs_state(dev->pctx, cso);
+      dev->bound_gs_cso = cso;
+   }
+}
+
+static inline void
 aurora_bind_cs_locked(struct aurora_device *dev, void *cso)
 {
    if (dev->bound_cs_cso != cso) {
@@ -652,6 +769,12 @@ aurora_rtv_is_a8(const struct aurora_rtv *rtv)
 
 void *aurora_get_ps_a8_cso_locked(struct aurora_device *dev,
                                   struct aurora_shader *sh, uint8_t a8_mask);
+void *aurora_get_ps_dual_src_cso_locked(struct aurora_device *dev,
+                                        struct aurora_shader *sh);
+void *aurora_get_so_passthrough_gs_cso_locked(struct aurora_device *dev,
+                                              struct aurora_shader *sh,
+                                              enum mesa_prim prim);
+void aurora_oq_on_draw_locked(struct aurora_device *dev);
 
 static inline mesa_shader_stage
 aurora_stage_to_mesa(enum aurora_stage st)
@@ -712,6 +835,8 @@ void aurora_yuv_upload_planes_locked(struct aurora_device *dev,
                                      uint32_t copy_w, uint32_t copy_h);
 void aurora_yuv_sync_gpu_to_cpu_locked(struct aurora_device *dev,
                                        struct aurora_resource *r);
+void aurora_sync_bc7_sample_locked(struct aurora_device *dev,
+                                   struct aurora_resource *r);
 
 /* View refresh helpers (handle RotateResourceIdentities seamlessly). */
 bool aurora_rtv_fill_surface(struct aurora_rtv *rtv, struct pipe_surface *out);
@@ -721,6 +846,9 @@ struct pipe_sampler_view *aurora_srv_get_view(struct aurora_device *dev,
 void aurora_sync_framebuffer(struct aurora_device *dev);
 void aurora_sync_stage_resources(struct aurora_device *dev,
                                  enum aurora_stage stage);
+void aurora_set_stage_ifaces(struct aurora_device *dev,
+                             enum aurora_stage stage,
+                             UINT num_ifaces, const UINT *ifaces);
 void aurora_sync_draw_state(struct aurora_device *dev);
 
 /* Deferred query sealing, centralized flush, and deferred clear helpers. */
@@ -733,6 +861,8 @@ void aurora_flush_pending_clears_for_res_locked(struct aurora_device *dev,
                                                 struct aurora_resource *res);
 void aurora_cancel_pending_clears_for_res_locked(struct aurora_device *dev,
                                                  struct aurora_resource *res);
+void aurora_zero_init_render_target_locked(struct aurora_device *dev,
+                                           struct aurora_resource *res);
 void aurora_flush_mismatched_pending_clears_for_fb_locked(
    struct aurora_device *dev, const struct pipe_framebuffer_state *fb);
 void aurora_apply_pending_clears_for_fb_locked(

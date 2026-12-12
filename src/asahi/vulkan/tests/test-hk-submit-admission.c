@@ -145,7 +145,7 @@ run(enum agx_chip chip, unsigned mode, bool temporary, bool threaded,
                                   : VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND;
    dev->vk.timeline_mode = VK_DEVICE_TIMELINE_MODE_NONE;
    dev->vk.dispatch_table.QueueSubmit2 = hk_QueueSubmit2;
-   list_inithead(&dev->vk.queues);
+   CHECK(vk_device_queue_list_init(&dev->vk) == VK_SUCCESS);
    dev->dev.chip = chip;
    dev->dev.ops.simple_ioctl = queue_ioctl;
 
@@ -277,6 +277,7 @@ run(enum agx_chip chip, unsigned mode, bool temporary, bool threaded,
    }
    vk_object_base_finish(&cmd->vk.base);
    free(cmd);
+   vk_device_queue_list_finish(&dev->vk);
    vk_object_base_finish(&dev->vk.base);
    free(dev);
    vk_object_base_finish(&pdev->vk.base);
@@ -311,7 +312,7 @@ run_rq(bool rq_first)
    dev->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND;
    dev->vk.timeline_mode = VK_DEVICE_TIMELINE_MODE_NONE;
    dev->vk.dispatch_table.QueueSubmit2 = hk_QueueSubmit2;
-   list_inithead(&dev->vk.queues);
+   CHECK(vk_device_queue_list_init(&dev->vk) == VK_SUCCESS);
    dev->dev.chip = AGX_CHIP_G17P;
    dev->dev.ops.simple_ioctl = queue_ioctl;
    dev->gen1_native_fragment_rq = true;
@@ -356,16 +357,34 @@ run_rq(bool rq_first)
    CHECK(queue.drm.render_rq == (rq_first ? HK_RENDER_RQ_FRAGMENT : 0));
    CHECK(created_layouts[0] == 0 && (created_layouts[1] != 0) == rq_first);
 
-   /* A later call that needs the scratch never replaces at admission. */
+   /* A later call that needs the scratch never replaces at admission, and
+    * steady-state submissions bypass admission without re-entering queue
+    * creation or holding the queue lock. */
    cs.gen1_native_fragment_rq = true;
+   create_error = ENOSPC;
    CHECK(hk_QueueSubmit2(q, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
    CHECK(creates == 2 && submits == 2 && queue.drm.id == 42);
    CHECK(queue.drm.render_rq == (rq_first ? HK_RENDER_RQ_FRAGMENT : 0));
+
+   /* Emulated queues sharing an admitted backing queue take the same
+    * lockless fast path. */
+   struct hk_queue alias = {0};
+   CHECK(vk_queue_init(&alias.vk, &dev->vk, &qi, 0) == VK_SUCCESS);
+   alias.vk.driver_submit = NULL;
+   alias.drm.id = UINT32_MAX;
+   vk_queue_set_emulated(&alias.vk, &queue.vk);
+   CHECK(hk_QueueSubmit2(vk_queue_to_handle(&alias.vk), 1, &si,
+                         VK_NULL_HANDLE) == VK_SUCCESS);
+   CHECK(creates == 2 && submits == 3 && queue.drm.id == 42 &&
+         alias.drm.id == UINT32_MAX);
+   vk_queue_finish(&alias.vk);
+   create_error = 0;
 
    vk_queue_finish(&queue.vk);
    CHECK(!vk_device_is_lost_no_report(&dev->vk));
    vk_object_base_finish(&cmd->vk.base);
    free(cmd);
+   vk_device_queue_list_finish(&dev->vk);
    vk_object_base_finish(&dev->vk.base);
    free(dev);
    vk_object_base_finish(&pdev->vk.base);

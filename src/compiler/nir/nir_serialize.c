@@ -22,6 +22,7 @@
  */
 
 #include "nir_serialize.h"
+#include <setjmp.h>
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "util/u_printf.h"
@@ -30,6 +31,15 @@
 
 #define NIR_SERIALIZE_FUNC_HAS_IMPL ((void *)(intptr_t)1)
 #define MAX_OBJECT_IDS              (1 << 20)
+
+/* setjmp/longjmp is broken on MinGW, see vtn_private.h. */
+#if defined(__MINGW32__) && !defined(_UCRT)
+#define read_setjmp  __builtin_setjmp
+#define read_longjmp __builtin_longjmp
+#else
+#define read_setjmp  setjmp
+#define read_longjmp longjmp
+#endif
 
 typedef struct {
    size_t blob_offset;
@@ -93,6 +103,11 @@ typedef struct {
    struct nir_variable_data last_var_data;
 
    struct hash_table strings;
+
+   /* Where read_fail() returns to. Everything read so far is allocated
+    * on nir, so the caller only has to free that and idx_table.
+    */
+   jmp_buf fail_jump;
 } read_ctx;
 
 static void
@@ -111,17 +126,35 @@ write_lookup_object(write_ctx *ctx, const void *obj)
    return (uint32_t)(uintptr_t)entry->data;
 }
 
+/* The blob is malformed: stop reading it. */
+static void NORETURN
+read_fail(read_ctx *ctx)
+{
+   read_longjmp(ctx->fail_jump, 1);
+}
+
 static void
 read_add_object(read_ctx *ctx, void *obj)
 {
-   assert(ctx->next_idx < ctx->idx_table_len);
+   /* Once the reader has overrun, every read returns zero, which would make
+    * later references resolve to the wrong objects.
+    */
+   if (ctx->blob->overrun || ctx->next_idx >= ctx->idx_table_len)
+      read_fail(ctx);
+
    ctx->idx_table[ctx->next_idx++] = obj;
 }
 
 static void *
 read_lookup_object(read_ctx *ctx, uint32_t idx)
 {
-   assert(idx < ctx->idx_table_len);
+   /* The writer only refers to objects it has already written. Phi sources
+    * are the exception, and they are looked up at the end of the
+    * function_impl, once everything they can refer to has been read.
+    */
+   if (ctx->blob->overrun || idx >= ctx->next_idx)
+      read_fail(ctx);
+
    return ctx->idx_table[idx];
 }
 
@@ -564,9 +597,9 @@ union packed_instr {
    } deref_var;
    struct {
       unsigned instr_type : 4;
-      unsigned intrinsic : 10;
+      unsigned intrinsic : 11;
       unsigned const_indices_encoding : 2;
-      unsigned packed_const_indices : 8;
+      unsigned packed_const_indices : 7;
       unsigned def : 8;
    } intrinsic;
    struct {
@@ -585,8 +618,8 @@ union packed_instr {
    struct {
       unsigned instr_type : 4;
       unsigned num_srcs : 4;
-      unsigned op : 5;
-      unsigned _pad : 11;
+      unsigned op : 6;
+      unsigned _pad : 10;
       unsigned def : 8;
    } tex;
    struct {
@@ -1055,11 +1088,11 @@ read_deref(read_ctx *ctx, union packed_instr header)
 static void
 write_intrinsic(write_ctx *ctx, const nir_intrinsic_instr *intrin)
 {
-   /* 10 bits for nir_intrinsic_op */
-   STATIC_ASSERT(nir_num_intrinsics <= 1024);
+   /* 11 bits for nir_intrinsic_op */
+   STATIC_ASSERT(nir_num_intrinsics <= 2048);
    unsigned num_srcs = nir_intrinsic_infos[intrin->intrinsic].num_srcs;
    unsigned num_index_slots = nir_intrinsic_infos[intrin->intrinsic].num_index_slots;
-   assert(intrin->intrinsic < 1024);
+   assert(intrin->intrinsic < 2048);
 
    union packed_instr header;
    header.u32 = 0;
@@ -1075,11 +1108,11 @@ write_intrinsic(write_ctx *ctx, const nir_intrinsic_instr *intrin)
          max_bits = MAX2(max_bits, max);
       }
 
-      if (max_bits * num_index_slots <= 8) {
+      if (max_bits * num_index_slots <= 7) {
          header.intrinsic.const_indices_encoding = const_indices_all_combined;
 
-         /* Pack all const indices into 8 bits. */
-         unsigned bit_size = 8 / num_index_slots;
+         /* Pack all const indices into 7 bits. */
+         unsigned bit_size = 7 / num_index_slots;
          for (unsigned i = 0; i < num_index_slots; i++) {
             header.intrinsic.packed_const_indices |=
                intrin->const_index[i] << (i * bit_size);
@@ -1151,7 +1184,7 @@ read_intrinsic(read_ctx *ctx, union packed_instr header)
    if (num_index_slots) {
       switch (header.intrinsic.const_indices_encoding) {
       case const_indices_all_combined: {
-         unsigned bit_size = 8 / num_index_slots;
+         unsigned bit_size = 7 / num_index_slots;
          unsigned bit_mask = u_bit_consecutive(0, bit_size);
          for (unsigned i = 0; i < num_index_slots; i++) {
             intrin->const_index[i] =
@@ -1377,14 +1410,25 @@ union packed_tex_data {
       unsigned is_sparse : 1;
       unsigned component : 2;
       unsigned texture_non_uniform : 1;
-      unsigned texture_2_non_uniform : 1;
       unsigned sampler_non_uniform : 1;
-      unsigned sampler_2_non_uniform : 1;
       unsigned embedded_sampler : 1;
       unsigned array_is_lowered_cube : 1;
       unsigned is_gather_implicit_lod : 1;
       unsigned can_speculate : 1;
-      unsigned unused : 1; /* Mark unused for valgrind. */
+      unsigned input_attachment_index : 1;
+      unsigned input_attachment_depth : 1;
+      unsigned input_attachment_stencil : 1;
+      unsigned unused : 2; /* Mark unused for valgrind. */
+   } u;
+};
+
+union packed_tex2_data {
+   uint32_t u32;
+   struct {
+      unsigned texture_2_non_uniform : 1;
+      unsigned sampler_2_non_uniform : 1;
+      unsigned embedded_sampler_2 : 1;
+      unsigned unused : 29; /* Mark unused for valgrind. */
    } u;
 };
 
@@ -1392,7 +1436,7 @@ static void
 write_tex(write_ctx *ctx, const nir_tex_instr *tex)
 {
    assert(tex->num_srcs < 16);
-   assert(tex->op < 32);
+   assert(tex->op < 64);
 
    union packed_instr header;
    header.u32 = 0;
@@ -1404,7 +1448,10 @@ write_tex(write_ctx *ctx, const nir_tex_instr *tex)
    write_def(ctx, &tex->def, header, tex->instr.type);
 
    blob_write_uint32(ctx->blob, tex->texture_index);
+   blob_write_uint32(ctx->blob, tex->texture_array_size);
    blob_write_uint32(ctx->blob, tex->sampler_index);
+   if (nir_tex_instr_need_texture_2(tex))
+      blob_write_uint32(ctx->blob, tex->sampler_2_index);
    blob_write_uint32(ctx->blob, tex->backend_flags);
    if (tex->op == nir_texop_tg4)
       blob_write_bytes(ctx->blob, tex->tg4_offsets, sizeof(tex->tg4_offsets));
@@ -1420,15 +1467,26 @@ write_tex(write_ctx *ctx, const nir_tex_instr *tex)
       .u.is_sparse = tex->is_sparse,
       .u.component = tex->component,
       .u.texture_non_uniform = tex->texture_non_uniform,
-      .u.texture_2_non_uniform = tex->texture_2_non_uniform,
       .u.sampler_non_uniform = tex->sampler_non_uniform,
-      .u.sampler_2_non_uniform = tex->sampler_2_non_uniform,
       .u.embedded_sampler = tex->embedded_sampler,
       .u.array_is_lowered_cube = tex->array_is_lowered_cube,
       .u.is_gather_implicit_lod = tex->is_gather_implicit_lod,
       .u.can_speculate = tex->can_speculate,
+      .u.input_attachment_index = tex->input_attachment_index,
+      .u.input_attachment_depth = tex->input_attachment_depth,
+      .u.input_attachment_stencil = tex->input_attachment_stencil,
    };
    blob_write_uint32(ctx->blob, packed.u32);
+
+   if (nir_tex_instr_need_texture_2(tex)) {
+      STATIC_ASSERT(sizeof(union packed_tex2_data) == sizeof(uint32_t));
+      union packed_tex2_data packed = {
+         .u.embedded_sampler_2 = tex->embedded_sampler_2,
+         .u.texture_2_non_uniform = tex->texture_2_non_uniform,
+         .u.sampler_2_non_uniform = tex->sampler_2_non_uniform,
+      };
+      blob_write_uint32(ctx->blob, packed.u32);
+   }
 
    for (unsigned i = 0; i < tex->num_srcs; i++) {
       union packed_src src;
@@ -1447,7 +1505,10 @@ read_tex(read_ctx *ctx, union packed_instr header)
 
    tex->op = header.tex.op;
    tex->texture_index = blob_read_uint32(ctx->blob);
+   tex->texture_array_size = blob_read_uint32(ctx->blob);
    tex->sampler_index = blob_read_uint32(ctx->blob);
+   if (nir_tex_instr_need_texture_2(tex))
+      tex->sampler_2_index = blob_read_uint32(ctx->blob);
    tex->backend_flags = blob_read_uint32(ctx->blob);
    if (tex->op == nir_texop_tg4)
       blob_copy_bytes(ctx->blob, tex->tg4_offsets, sizeof(tex->tg4_offsets));
@@ -1463,13 +1524,22 @@ read_tex(read_ctx *ctx, union packed_instr header)
    tex->is_sparse = packed.u.is_sparse;
    tex->component = packed.u.component;
    tex->texture_non_uniform = packed.u.texture_non_uniform;
-   tex->texture_2_non_uniform = packed.u.texture_2_non_uniform;
    tex->sampler_non_uniform = packed.u.sampler_non_uniform;
-   tex->sampler_2_non_uniform = packed.u.sampler_2_non_uniform;
    tex->embedded_sampler = packed.u.embedded_sampler;
    tex->array_is_lowered_cube = packed.u.array_is_lowered_cube;
    tex->is_gather_implicit_lod = packed.u.is_gather_implicit_lod;
    tex->can_speculate = packed.u.can_speculate;
+   tex->input_attachment_index = packed.u.input_attachment_index;
+   tex->input_attachment_depth = packed.u.input_attachment_depth;
+   tex->input_attachment_stencil = packed.u.input_attachment_stencil;
+
+   if (nir_tex_instr_need_texture_2(tex)) {
+      union packed_tex2_data packed;
+      packed.u32 = blob_read_uint32(ctx->blob);
+      tex->embedded_sampler_2 = packed.u.embedded_sampler_2;
+      tex->texture_2_non_uniform = packed.u.texture_2_non_uniform;
+      tex->sampler_2_non_uniform = packed.u.sampler_2_non_uniform;
+   }
 
    for (unsigned i = 0; i < tex->num_srcs; i++) {
       union packed_src src = read_src(ctx, &tex->src[i].src);
@@ -1630,6 +1700,10 @@ write_cmat_call(write_ctx *ctx, const nir_cmat_call_instr *call)
    else
       blob_write_uint32(ctx->blob, 0);
 
+   if (call->decode_vec_fn)
+      blob_write_uint32(ctx->blob, write_lookup_object(ctx, call->decode_vec_fn));
+   else
+      blob_write_uint32(ctx->blob, 0);
    blob_write_uint32(ctx->blob, call->op);
 
    for (unsigned i = 0; i < call->num_params; i++)
@@ -1646,8 +1720,13 @@ read_cmat_call(read_ctx *ctx)
    nir_function *callee = NULL;
    if (callee_int)
       callee = read_lookup_object(ctx, callee_int);
+   uint32_t decode_int = blob_read_uint32(ctx->blob);
+   nir_function *decode_vec_fn = NULL;
+   if (decode_int)
+      decode_vec_fn = read_lookup_object(ctx, decode_int);
    nir_cmat_call_op op = blob_read_uint32(ctx->blob);
-   nir_cmat_call_instr *call = nir_cmat_call_instr_create(ctx->nir, op, callee);
+
+   nir_cmat_call_instr *call = nir_cmat_call_instr_create(ctx->nir, op, callee, decode_vec_fn);
 
    for (unsigned i = 0; i < call->num_params; i++)
       read_src(ctx, &call->params[i]);
@@ -2086,7 +2165,7 @@ write_function(write_ctx *ctx, const nir_function *fxn)
          blob_write_string(ctx->blob, fxn->params[i].name);
 
       encode_type_to_blob(ctx->blob, fxn->params[i].type);
-      blob_write_uint32(ctx->blob, encode_deref_modes(fxn->params[i].mode));
+      blob_write_uint32(ctx->blob, fxn->params[i].mode);
       blob_write_uint32(ctx->blob, fxn->params[i].driver_attributes);
    }
 
@@ -2137,7 +2216,7 @@ read_function(read_ctx *ctx)
       fxn->params[i].is_return = val & (1u << 17);
       fxn->params[i].is_uniform = val & (1u << 18);
       fxn->params[i].type = decode_type_from_blob(ctx->blob);
-      fxn->params[i].mode = decode_deref_modes(blob_read_uint32(ctx->blob));
+      fxn->params[i].mode = blob_read_uint32(ctx->blob);
       fxn->params[i].driver_attributes = blob_read_uint32(ctx->blob);
    }
 
@@ -2288,16 +2367,80 @@ nir_serialize(struct blob *blob, const nir_shader *nir, bool strip)
    serialize_internal(blob, nir, strip, true);
 }
 
+static bool
+read_object_table(read_ctx *ctx, struct blob_reader *blob)
+{
+   ctx->blob = blob;
+   list_inithead(&ctx->phi_srcs);
+
+   /* The writer never assigns more than MAX_OBJECT_IDS indices.
+    * read_add_object() rejects a blob that adds more objects than this.
+    */
+   ctx->idx_table_len = blob_read_uint32(blob);
+   if (blob->overrun || ctx->idx_table_len > MAX_OBJECT_IDS)
+      return false;
+
+   ctx->idx_table = calloc(MAX2(ctx->idx_table_len, 1), sizeof(uintptr_t));
+   return ctx->idx_table != NULL;
+}
+
+/* Reads everything after the shader header into ctx->nir. Returns false if
+ * the blob is malformed.
+ */
+static bool
+read_shader_body(read_ctx *ctx)
+{
+   if (read_setjmp(ctx->fail_jump))
+      return false;
+
+   nir_shader *nir = ctx->nir;
+   struct blob_reader *blob = ctx->blob;
+
+   read_var_list(ctx, &nir->variables);
+
+   nir->num_inputs = blob_read_uint32(blob);
+   nir->num_uniforms = blob_read_uint32(blob);
+   nir->num_outputs = blob_read_uint32(blob);
+   nir->scratch_size = blob_read_uint32(blob);
+
+   unsigned num_functions = blob_read_uint32(blob);
+   for (unsigned i = 0; i < num_functions; i++)
+      read_function(ctx);
+
+   nir_foreach_function(fxn, nir) {
+      if (fxn->impl == NIR_SERIALIZE_FUNC_HAS_IMPL)
+         nir_function_set_impl(fxn, read_function_impl(ctx));
+   }
+
+   nir->constant_data_size = blob_read_uint32(blob);
+   if (nir->constant_data_size > 0) {
+      nir->constant_data = ralloc_size(nir, nir->constant_data_size);
+      blob_copy_bytes(blob, nir->constant_data, nir->constant_data_size);
+   }
+
+   nir->xfb_info = read_xfb_info(ctx);
+
+   if (nir->info.uses_printf) {
+      nir->printf_info =
+         u_printf_deserialize_info(nir, blob, &nir->printf_info_count);
+   }
+
+   return !blob->overrun;
+}
+
+/**
+ * Deserialize NIR written by nir_serialize().
+ *
+ * Returns NULL if the blob is malformed.
+ */
 nir_shader *
 nir_deserialize(void *mem_ctx,
                 const struct nir_shader_compiler_options *options,
                 struct blob_reader *blob)
 {
    read_ctx ctx = { 0 };
-   ctx.blob = blob;
-   list_inithead(&ctx.phi_srcs);
-   ctx.idx_table_len = blob_read_uint32(blob);
-   ctx.idx_table = calloc(ctx.idx_table_len, sizeof(uintptr_t));
+   if (!read_object_table(&ctx, blob))
+      return NULL;
 
    enum nir_serialize_shader_flags flags = blob_read_uint32(blob);
    char *name = (flags & NIR_SERIALIZE_SHADER_NAME) ? blob_read_string(blob) : NULL;
@@ -2306,6 +2449,10 @@ nir_deserialize(void *mem_ctx,
 
    struct shader_info info;
    blob_copy_bytes(blob, (uint8_t *)&info, sizeof(info));
+   if (blob->overrun) {
+      free(ctx.idx_table);
+      return NULL;
+   }
 
    ctx.nir = nir_shader_create(mem_ctx, info.stage, options);
 
@@ -2319,63 +2466,58 @@ nir_deserialize(void *mem_ctx,
 
    ctx.nir->info = info;
 
-   read_var_list(&ctx, &ctx.nir->variables);
-
-   ctx.nir->num_inputs = blob_read_uint32(blob);
-   ctx.nir->num_uniforms = blob_read_uint32(blob);
-   ctx.nir->num_outputs = blob_read_uint32(blob);
-   ctx.nir->scratch_size = blob_read_uint32(blob);
-
-   unsigned num_functions = blob_read_uint32(blob);
-   for (unsigned i = 0; i < num_functions; i++)
-      read_function(&ctx);
-
-   nir_foreach_function(fxn, ctx.nir) {
-      if (fxn->impl == NIR_SERIALIZE_FUNC_HAS_IMPL)
-         nir_function_set_impl(fxn, read_function_impl(&ctx));
-   }
-
-   ctx.nir->constant_data_size = blob_read_uint32(blob);
-   if (ctx.nir->constant_data_size > 0) {
-      ctx.nir->constant_data =
-         ralloc_size(ctx.nir, ctx.nir->constant_data_size);
-      blob_copy_bytes(blob, ctx.nir->constant_data,
-                      ctx.nir->constant_data_size);
-   }
-
-   ctx.nir->xfb_info = read_xfb_info(&ctx);
-
-   if (ctx.nir->info.uses_printf) {
-      ctx.nir->printf_info =
-         u_printf_deserialize_info(ctx.nir, blob,
-                                   &ctx.nir->printf_info_count);
-   }
+   bool ok = read_shader_body(&ctx);
 
    free(ctx.idx_table);
    _mesa_hash_table_fini(&ctx.strings, NULL);
+
+   if (!ok) {
+      ralloc_free(ctx.nir);
+      return NULL;
+   }
 
    nir_validate_shader(ctx.nir, "after deserialize");
 
    return ctx.nir;
 }
 
+static nir_function *
+read_single_function(read_ctx *ctx)
+{
+   if (read_setjmp(ctx->fail_jump))
+      return NULL;
+
+   nir_function *fxn = read_function(ctx);
+   nir_function_set_impl(fxn, read_function_impl(ctx));
+
+   return ctx->blob->overrun ? NULL : fxn;
+}
+
+/**
+ * Deserialize a function written by nir_serialize_function().
+ *
+ * Returns NULL if the blob is malformed.
+ */
 nir_function *
 nir_deserialize_function(void *mem_ctx,
                          const struct nir_shader_compiler_options *options,
                          struct blob_reader *blob)
 {
    read_ctx ctx = { 0 };
-   ctx.blob = blob;
-   list_inithead(&ctx.phi_srcs);
-   ctx.idx_table_len = blob_read_uint32(blob);
-   ctx.idx_table = calloc(ctx.idx_table_len, sizeof(uintptr_t));
+   if (!read_object_table(&ctx, blob))
+      return NULL;
 
    ctx.nir = nir_shader_create(mem_ctx, 0 /* stage */, options);
 
-   nir_function *fxn = read_function(&ctx);
-   nir_function_set_impl(fxn, read_function_impl(&ctx));
+   nir_function *fxn = read_single_function(&ctx);
 
    free(ctx.idx_table);
+
+   if (!fxn) {
+      ralloc_free(ctx.nir);
+      return NULL;
+   }
+
    nir_validate_shader(ctx.nir, "after deserialize");
    return fxn;
 }

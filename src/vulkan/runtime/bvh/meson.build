@@ -37,6 +37,10 @@ bvh_shaders = [
     'leaf',
   ],
   [
+    'leaf_morton.comp',
+    'leaf_morton_32',
+  ],
+  [
     'morton_sort.comp',
     'morton_sort_64',
     [ 'MORTON_SORT_KEY64=1' ]
@@ -44,6 +48,11 @@ bvh_shaders = [
   [
     'morton_sort.comp',
     'morton_sort_32',
+  ],
+  [
+    'morton_sort.comp',
+    'morton_sort_packed64',
+    [ 'MORTON_SORT_PACKED64=1' ]
   ],
   [
     'pair_triangles.comp',

@@ -23,6 +23,7 @@ struct agx_primary_write_range { uint64_t address, size; };
 struct agx_primary_write_set {
    struct agx_primary_write_range ranges[AGX_PRIMARY_WRITE_RANGES];
    uint32_t count;
+   uint64_t total_pages;
    bool observed, incomplete;
    /* Conservative fallback under v6: declare all currently-mapped primary BOs
     * in this VM as written (sound superset for compute/UAV/ambiguous streams). */
@@ -68,10 +69,12 @@ agx_primary_write_add(struct agx_primary_write_set *s, uint64_t start,
    while (first < s->count &&
           s->ranges[first].address + s->ranges[first].size < start) first++;
    last = first;
+   uint64_t merged_pages = 0;
    while (last < s->count && s->ranges[last].address <= end) {
       if (s->ranges[last].address < start) start = s->ranges[last].address;
       uint64_t tail = s->ranges[last].address + s->ranges[last].size;
       if (tail > end) end = tail;
+      merged_pages += s->ranges[last].size >> 14;
       last++;
    }
    if (first == last && s->count == AGX_PRIMARY_WRITE_RANGES) {
@@ -82,6 +85,7 @@ agx_primary_write_add(struct agx_primary_write_set *s, uint64_t start,
            (s->count - last) * sizeof(s->ranges[0]));
    s->ranges[first] = (struct agx_primary_write_range){start, end - start};
    s->count = s->count - (last - first) + 1;
+   s->total_pages = s->total_pages - merged_pages + ((end - start) >> 14);
 }
 
 /* A helper write (an event or query word). proven: the caller checked that
@@ -104,6 +108,12 @@ agx_primary_write_merge(struct agx_primary_write_set *a,
    a->observed |= b->observed;
    a->incomplete |= b->incomplete;
    a->causes |= b->causes;
+   if (a->conservative_primaries || b->conservative_primaries) {
+      a->conservative_primaries = true;
+      a->count = 0;
+      a->total_pages = 0;
+      return;
+   }
    for (uint32_t i = 0; i < b->count; i++)
       agx_primary_write_add(a, b->ranges[i].address, b->ranges[i].size);
 }

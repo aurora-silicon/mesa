@@ -40,6 +40,9 @@ struct agx3_g17p_native_compute_program_desc {
    uint64_t program_va;
    uint64_t shader_va;
    struct agx3_cdm_direct_template_sources launch_sources;
+   /* M5: every launch's ordering record takes memory scope
+    * (agx_cdm_ordering_memory_scope(), the device's choice). */
+   bool ordering_memory_scope;
 };
 
 struct agx3_g17s_minimal_compute_program_desc {
@@ -74,6 +77,12 @@ struct agx3_compute_program {
    /* Set only by agx3_g17g_native_compute_program_bind, the G18G path. */
    bool g17g_native_compute_live_bound;
    bool m5_native_compute_live_bound;
+   /* agx3_g17p_native_compute_program_desc::ordering_memory_scope */
+   bool ordering_memory_scope;
+   /* G15 with the spill-carrying launch (agx_dev_g15_spill_launch()): the launch takes the
+    * HAL200 layout, which carries template word 1 (thread-invariant spill),
+    * instead of the legacy G15 layout. The device sets it per dispatch. */
+   bool g15_hal200_launch;
 
    /* Only the live G17S minimal-resource preparation path sets this.  Keep
     * research composers and the zero-relocation witness out of a command
@@ -229,6 +238,13 @@ bool agx3_g17p_native_compute_dispatch_append_with_barrier(
 bool agx3_g17p_native_indirect_compute_launch_append(
    const struct agx3_compute_program *program, uint64_t geometry_va,
    uint8_t barrier_flags, struct agx3_compute_dispatch_sink *sink);
+
+/* Append one standalone 24-byte mode-2 indirect launch without a trailing
+ * barrier, allowing back-to-back independent indirect launches to overlap on
+ * G17P just as direct launches do when no Vulkan barrier separates them. */
+bool agx3_g17p_native_indirect_compute_launch_append_bare(
+   const struct agx3_compute_program *program, uint64_t geometry_va,
+   struct agx3_compute_dispatch_sink *sink);
 
 /* Append the helper/indirect-application record pair used by G17P indirect
  * compute.  The caller owns the helper program, its resources, and geometry

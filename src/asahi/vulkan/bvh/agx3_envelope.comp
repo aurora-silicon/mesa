@@ -17,10 +17,18 @@
 #include "hk_build_interface.h"
 
 layout(local_size_x = 64) in;
+#ifdef HK_AGX3_ENVELOPE_BATCHED
+layout(push_constant) uniform CONSTS
+{
+   hk_agx3_envelope_batch_args batch;
+};
+hk_agx3_envelope_args args;
+#else
 layout(push_constant) uniform CONSTS
 {
    hk_agx3_envelope_args args;
 };
+#endif
 
 void
 store32(uint64_t address, uint value)
@@ -33,6 +41,12 @@ store64(uint64_t address, uint64_t value)
 {
    store32(address, uint(value));
    store32(address + 4ul, uint(value >> 32));
+}
+
+void
+store128(uint64_t address, uvec4 value)
+{
+   DEREF(REF(uvec4)(address)) = value;
 }
 
 /* Use the reciprocal estimate only to locate an integer quotient. Its exact
@@ -136,15 +150,21 @@ clear_instance_pointers(uint job_index, uint first, uint stride)
    uint64_t size = pointers + uint64_t(job.leaf_bound) * 16ul + 184ul;
    if (job.output_bvh >= (1ul << 48) || size > (1ul << 48) - job.output_bvh)
       return;
-   for (uint i = first; i < job.leaf_bound; i += stride) {
-      store64(job.output_bvh + pointers + uint64_t(i)*16ul, 0ul);
-      store64(job.output_bvh + pointers + uint64_t(i)*16ul + 8ul, 0ul);
-   }
+   for (uint i = first; i < job.leaf_bound; i += stride)
+      DEREF(REF(uvec4)(job.output_bvh + pointers + uint64_t(i) * 16ul)) =
+         uvec4(0u);
 }
 
 void
 main()
 {
+#ifdef HK_AGX3_ENVELOPE_BATCHED
+   uint task_idx = gl_GlobalInvocationID.x;
+   if (task_idx >= batch.task_count)
+      return;
+   args = DEREF(INDEX(hk_agx3_envelope_args, batch.tasks, task_idx));
+   uint id = 0u;
+#else
    /* A single job's pointers are cleared by the whole grid, which a TLAS
     * build sizes to its instances; several jobs take a workgroup each. */
    if (args.refit == 0u && args.job_count == 1u)
@@ -156,6 +176,7 @@ main()
    uint id = gl_GlobalInvocationID.x;
    if (id >= args.job_count)
       return;
+#endif
    hk_agx3_envelope_job job = DEREF(INDEX(hk_agx3_envelope_job, args.jobs, id));
    if (job.primitive_count == 0 &&
        job.opaque_build_word == HK_AGX3_PLAN_EMPTY) {
@@ -167,6 +188,13 @@ main()
       for (uint i = 0; i < 48; ++i)
          store32(job.output_bvh + uint64_t(i) * 4ul,
                  i >= 20 && i < 26 ? 0x7fc00000u : 0u);
+      /* Write an inverted-box 1-child node at slot 0 instead of all zeros so
+       * any stale traversal referencing an emptied BLAS misses immediately. */
+      store32(job.output_bvh + 0ul, 0x000001a0u);
+      store32(job.output_bvh + 4ul, 0xfffff800u);
+      store32(job.output_bvh + 32ul, 0x0101u);
+      store32(job.output_bvh + 48ul, 3u);
+      store32(job.output_bvh + 56ul, 0x1f01u);
       store64(job.output_bvh + 144ul, job.output_bvh);
       store32(job.output_bvh + 176ul,
               job.resource_id != 0 ? job.resource_id : 1);
@@ -209,12 +237,18 @@ main()
    if (!(area > 0.0) || isinf(area) || isinf(inverse))
       status |= HK_AGX3_LEAF_RANGE;
    if (status != 0) {
+      if (job.output_bvh != 0ul && (job.output_bvh & 63ul) == 0ul &&
+          job.output_bvh < (1ul << 48) - 192ul) {
+         store32(job.output_bvh + 160ul, 0u);
+         for (uint i = 20u; i < 26u; ++i)
+            store32(job.output_bvh + uint64_t(i) * 4ul, 0x7fc00000u);
+      }
       DEREF(INDEX(uint32_t, args.status, id)) = status;
       return;
    }
    uint64_t h = job.output_bvh + 64ul;
-   for (uint i = 0; i < 32; ++i)
-      store32(h + uint64_t(i) * 4ul, 0);
+   for (uint i = 0; i < 8; ++i)
+      store128(h + uint64_t(i) * 16ul, uvec4(0u));
    store64(h, (instances ? 0x080000008000f032ul : 0x080000002000f032ul) |
                (uint64_t(args.reserved == 2 ? 2 : 3) << 24));
    store64(h + 8ul, size);
@@ -259,8 +293,12 @@ main()
       descriptor[27] = inverse_bits;
    }
    [[unroll]]
-   for (uint i = 0; i < 46; ++i)
-      store32(job.output_bvh + descriptor_offset + uint64_t(i) * 4ul, descriptor[i]);
+   for (uint i = 0; i < 44; i += 4)
+      store128(job.output_bvh + descriptor_offset + uint64_t(i) * 4ul,
+               uvec4(descriptor[i], descriptor[i + 1], descriptor[i + 2],
+                     descriptor[i + 3]));
+   store32(job.output_bvh + descriptor_offset + 44ul * 4ul, descriptor[44]);
+   store32(job.output_bvh + descriptor_offset + 45ul * 4ul, descriptor[45]);
    publish_metadata(job, size);
    DEREF(INDEX(uint32_t, args.status, id)) = 0;
 }

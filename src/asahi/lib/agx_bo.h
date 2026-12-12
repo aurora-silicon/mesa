@@ -84,6 +84,14 @@ enum agx_va_flags {
 
    /* Take the lowest free address instead of the heap's default end. */
    AGX_VA_LOW = (1 << 3),
+
+   /* Allocation requires a sparse read-only shadow at +sparse_ro_offset; must
+    * stay in the sparse-capable lower window (main_heap or replay_heap). */
+   AGX_VA_SPARSE_ALIAS = (1 << 4),
+
+   /* Internal: allocation came from dev->extra_heap (outside main_heap and
+    * its sparse read-only alias window). */
+   AGX_VA_EXTRA = (1 << 5),
 };
 
 struct agx_va {
@@ -104,7 +112,8 @@ struct agx_bo {
    /* Must be first for casting */
    struct list_head bucket_link;
 
-   /* Used to link the BO to the BO cache LRU list. */
+   /* BO-cache LRU link while unreferenced. Borealis reuses it to quarantine
+    * a BO after device loss while holding a reference. */
    struct list_head lru_link;
 
    /* Convenience */
@@ -118,6 +127,15 @@ struct agx_bo {
    int64_t cached_ns;
    bool purgeable;
 
+   /* True once the read-only sparse-resident shadow mapping at
+    * agx_rw_addr_to_ro(dev, va->addr) has been bound in the GPU VM. The
+    * mapping lives with the GEM handle and its VA across BO-cache reuse;
+    * cleared when agx_bo_free() zeroes the slot. */
+   bool ro_shadow_bound;
+
+   /* True once mmap_offset holds the kernel's immutable GEM mmap offset. */
+   bool has_mmap_offset;
+
    /* Creation attributes */
    enum agx_bo_flags flags;
    size_t size;
@@ -125,7 +143,9 @@ struct agx_bo {
 
    /* Mapping */
    struct agx_va *va;
-   bool has_ro_shadow;
+
+   /* Cached DRM_IOCTL_ASAHI_GEM_MMAP_OFFSET result for this GEM handle. */
+   uint64_t mmap_offset;
 
    /* Gallium's compact G17P command address. Protected by vma_lock and
     * retained through BO-cache reuse; released with the final GEM handle. */
@@ -187,9 +207,22 @@ bool ntagx_bo_log_enabled(void);
 #define ntagx_bo_log_enabled() false
 #endif
 
+typedef bool (*agx_bo_alloc_check_fn)(size_t size, void *data);
+
+struct agx_bo *agx_bo_create_checked(struct agx_device *dev, size_t size,
+                                     unsigned align, enum agx_bo_flags flags,
+                                     const char *label,
+                                     agx_bo_alloc_check_fn can_alloc,
+                                     void *can_alloc_data);
+
 struct agx_bo *agx_bo_create(struct agx_device *dev, size_t size,
                              unsigned align, enum agx_bo_flags flags,
                              const char *label);
+struct agx_bo *agx_bo_create_at(struct agx_device *dev, size_t size,
+                                enum agx_bo_flags flags, struct agx_va *va,
+                                const char *label);
+
+int agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo);
 
 void agx_bo_reference(struct agx_bo *bo);
 void agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo);
@@ -206,7 +239,7 @@ enum agx_host_ptr_access {
 };
 
 struct agx_bo *agx_bo_import_host_ptr(struct agx_device *dev, void *ptr,
-                                      size_t size,
+                                      size_t size, unsigned align,
                                       enum agx_host_ptr_access access);
 int agx_bo_set_resident(struct agx_device *dev, struct agx_bo *bo, bool keep);
 int agx_bo_export(struct agx_device *dev, struct agx_bo *bo);
@@ -222,5 +255,9 @@ struct agx_bo *agx_bo_cache_fetch(struct agx_device *dev, size_t size,
 bool agx_bo_cache_has(struct agx_device *dev, size_t size, size_t align,
                       uint32_t flags);
 void agx_bo_cache_evict_all(struct agx_device *dev);
+/* Windows only: never age out cached BOs while the cache holds at most
+ * `bytes` (default 0: age out as before). Process-wide; a frontend that wants
+ * its burst working set kept across idle periods sets it once. */
+void agx_bo_cache_set_stale_floor(uint64_t bytes);
 void agx_bo_cache_start_idle_trim(struct agx_device *dev);
 void agx_bo_cache_stop_idle_trim(struct agx_device *dev);

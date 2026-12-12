@@ -10,7 +10,9 @@
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/compiler/agx_nir.h"
 #include "poly/nir/poly_nir.h"
+#include "util/hash_table.h"
 #include "util/macros.h"
+#include "util/u_atomic.h"
 #include "agx_linker.h"
 #include "agx_nir_lower_vbo.h"
 #include "agx_pack.h"
@@ -20,6 +22,9 @@
 
 #include "hk_device.h"
 #include "hk_device_memory.h"
+#include "hk_identity_copy4.h"
+#include "hk_nir_tensor_ops.h"
+#include "hk_pack_loop_bound.h"
 #include "hk_private.h"
 #include "hk_nir_lower_mesh.h"
 
@@ -32,7 +37,17 @@
 
 #include "vk_shader.h"
 
+static inline bool
+hk_local_read_tilebuffer(enum agx_chip chip)
+{
+   return agx_chip_local_read_tilebuffer(chip) ||
+          (agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2 &&
+           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2);
+}
+
 struct hk_physical_device;
+struct hk_compute_pair_info;
+struct hk_compute_pair_producer;
 struct hk_pipeline_compilation_ctx;
 struct vk_descriptor_set_layout;
 struct vk_graphics_pipeline_state;
@@ -78,7 +93,20 @@ struct hk_shader_info {
           * triangle covering the whole clip-space square in front of the
           * viewer (hk_vs_covers_clip_square()). */
          bool covers_clip_square;
-         uint8_t _pad[6];
+         /* Per-pipeline vertex input robustness (enum agx_robustness_level).
+          * Valid only when has_vertex_robustness is true; shader objects leave
+          * it false so draw-time prolog/index robustness derives from enabled
+          * device features. */
+         uint8_t vertex_robustness;
+         bool has_vertex_robustness;
+         /* The vertex shader reads neither gl_DrawID nor gl_BaseInstance or
+          * gl_InstanceID separately: any instance read enters solely through
+          * gl_InstanceIndex (base_instance + instance_id). Consecutive
+          * indirect draws with identical vertex/index parameters and
+          * contiguous firstInstance can then coalesce into one instanced draw
+          * when no vertex binding uses VK_VERTEX_INPUT_RATE_INSTANCE. */
+         bool instance_index_only;
+         uint8_t _pad[3];
       } vs;
 
       struct {
@@ -94,9 +122,10 @@ struct hk_shader_info {
          /* Rasterization samples the G17P coverage updates are compiled for */
          uint8_t g17p_samples;
 
-         /* AGX_G17P_UNIT_RANGE_BLEND: every colour output is provably in
-          * [0, 1] (computed only with the flag set). */
-         bool g17p_colour_unit_range;
+         /* Every colour output is provably in [0, 1]
+          * (agx_nir_fs_colour_outputs_unit_range), allowing blend epilogs to
+          * elide redundant UNORM/sRGB source clamps. */
+         bool colour_unit_range;
 
          /* AGX3: the main part's depth/stencil test selector was folded to
           * "this part tests" (hk_fs_key::static_tests); its epilog must not
@@ -109,7 +138,10 @@ struct hk_shader_info {
          /* G17P: the main part applies alpha-to-coverage in the coverage
           * update that tests (agx_fs_epilog_key::a2c_in_main). */
          bool a2c_in_main;
-         uint8_t _pad[1];
+         /* Fragment shader reads gl_Layer (VARYING_SLOT_LAYER or LAYER_ID). */
+         bool reads_layer;
+         /* Fragment shader declares or reads any subpass input attachment. */
+         bool has_input_attachments;
       } fs;
 
       struct {
@@ -141,10 +173,9 @@ struct hk_shader_info {
    uint8_t set_count;
 
    /* Positive proof recorded before inserting the default Layer output.
-    * Only original vertex hardware variants qualify.  False is unknown.
-    * Serialized with shader binary version 26 or newer.
+    * Only original vertex/tess/geom hardware variants qualify. False is unknown.
     */
-   bool g17p_default_layer_zero;
+   bool default_layer_zero;
 
    /* External API memory writes (stores, atomics, transform feedback). */
    bool writes_external_memory;
@@ -156,6 +187,10 @@ struct hk_shader_info {
     */
    bool reads_images;
 
+   /* The shader may write or atomically modify image texel data (PBE stores or
+    * image atomics). Read-only texture/image loads leave this false. */
+   bool writes_images;
+
    /* The bounded G17P graphics/compute path lowers one Gen9 combined
     * image/sampler to native texture/sampler state 0. Command recording joins
     * the bound descriptor set and native sampler heap into those CProg slots.
@@ -165,6 +200,12 @@ struct hk_shader_info {
    bool agx3_gen1_fragment_rq;
    /* HK_ROOT_READS_* classes of root bytes the shader may read. */
    uint8_t agx3_root_reads;
+   /* Bitmask of root.dynamic_buffers[] slots statically read by this shader.
+    * Non-constant dynamic-buffer indexing sets HK_ROOT_READS_DYNAMIC_BUFFERS. */
+   uint64_t agx3_dynbuf_reads;
+   /* Bitmask of 32-bit root.push[] dwords read by this shader (UINT64_MAX on
+    * non-constant push indexing). Only meaningful when HK_ROOT_READS_PUSH is set. */
+   uint64_t agx3_push_read_dwords;
    /* Actual uniform address selected after stage and resource lowering. */
    unsigned agx3_root_uniform;
    bool agx3_txf_texture_valid;
@@ -212,18 +253,91 @@ struct hk_fast_link_key_vs {
    struct agx_vs_prolog_key prolog;
 };
 
+#define HK_MAX_LOCAL_READ_BINDINGS 8
+
+struct hk_local_read_binding {
+   uint8_t ia_idx;
+   uint8_t set;
+   uint16_t binding;
+   uint16_t elem;
+   uint8_t is_ms;
+   uint8_t _pad;
+};
+
+struct hk_local_read_info {
+   uint8_t ia_mask;
+   uint8_t ms_mask;
+   uint8_t binding_count;
+   bool uses_sample_shading;
+   struct hk_local_read_binding bindings[HK_MAX_LOCAL_READ_BINDINGS];
+};
+
+struct hk_local_read_shader_meta {
+   struct agx_fs_epilog_link_info epilog_key;
+   uint8_t set_count;
+   uint8_t agx3_root_reads;
+   uint64_t agx3_dynbuf_reads;
+   uint64_t agx3_push_read_dwords;
+   bool g17p_colour_unit_range;
+   bool static_tests;
+   bool may_kill;
+   bool a2c_in_main;
+   bool early_fragment_tests;
+   bool writes_memory;
+   bool writes_external_memory;
+   bool reads_images;
+   bool writes_images;
+   bool agx3_uses_root;
+   bool agx3_combined_sampler_valid;
+   bool agx3_txf_texture_valid;
+   bool agx3_storage_image_valid;
+   bool agx3_sampled_storage_valid;
+   bool agx3_indexed_sampler_valid;
+   bool agx3_indexed_storage_valid;
+   unsigned agx3_root_uniform;
+   struct agx_g17p_combined_sampler_binding agx3_combined_sampler;
+   struct agx_g17p_txf_binding agx3_txf_texture;
+   struct agx_g17p_storage_image_binding agx3_storage_image;
+   struct agx_g17p_sampled_storage_binding agx3_sampled_storage;
+   struct agx_g17p_indexed_storage_binding agx3_indexed_storage;
+};
+
+struct hk_local_read_link_key {
+   int8_t ia_to_rt[HK_MAX_RTS];
+   uint8_t enabled;
+   uint8_t _pad[3];
+};
+
 struct hk_fast_link_key_fs {
    unsigned nr_samples_shaded;
    struct agx_fs_prolog_key prolog;
    struct agx_fs_epilog_key epilog;
+   struct hk_local_read_link_key local_read;
 };
+
+/* Bounded lock-free cache of drawn immutable fast-linked variants on
+ * shader->linked. Sixteen slots cover dynamic state / vertex-input prolog
+ * fan-out in uber shaders (e.g. Unity/Unreal vertex shaders with >4 input
+ * layouts) without falling back to shader->linked.lock and ht. Slots fill
+ * monotonically under shader->linked.lock only when a variant is drawn
+ * (prelinks stay in ht until drawn), after linked->fast_key,
+ * linked->fast_key_hash, fast_hash[slot], and fast[slot] are initialized, and
+ * are published via a release-store to fast_count. Lock-free readers
+ * acquire-load fast_count once, check slot 0 directly to avoid hashing the
+ * common single-variant hit, and otherwise compute the 32-bit key hash once to
+ * filter slots 1..count-1 via fast_hash[] before dereferencing fast[i] and
+ * comparing fast_key. Entries remain live until hk_shader_destroy(). */
+#define HK_SHADER_FAST_LINK_SLOTS 16
 
 struct hk_shader {
    struct agx_shader_part b;
 
    struct hk_shader_info info;
-   /* G17P-only root prefix; serialized separately in its version-35 payload.
-    * Keep hk_shader_info and version-34 payloads unchanged on other chips. */
+   /* Optional single-sample depth-only main with the test selector folded. */
+   struct hk_shader *static_tests_variant;
+   /* Root table prefix a compute shader (or native HAL200 graphics shader)
+    * reads (whole table for other stages, zero when unmeasured); serialized
+    * after hk_shader_info. */
    uint32_t root_descriptor_size;
    /* G17P mesh: 32-bit words each varying slot takes in the per-primitive
     * record (agx_gen1_mesh_record_layout()), serialized like the root prefix.
@@ -237,9 +351,16 @@ struct hk_shader {
     * with position and up to two ordinary varying slots populate the exact
     * no-preamble fields; other AGX3 layouts remain zero. */
    struct agx_vdm_state_update_program_info agx3_vdm_state_update;
+   /* Matching VertexProgramVariant state with its per-draw constant program
+    * stripped, used when the vertex preamble is hoisted into a PREGFX compute
+    * dispatch for multi-draw batches. */
+   struct agx_vdm_state_update_program_info agx3_vdm_state_update_no_cprog;
+
+   struct hk_pack_loop_bound pack_loop_bound;
 
    const void *code_ptr;
    uint32_t code_size;
+   bool code_is_bo_mapped;
 
    const void *data_ptr;
    uint32_t data_size;
@@ -254,8 +375,11 @@ struct hk_shader {
    /* Cache of fast linked variants */
    struct {
       simple_mtx_t lock;
-      struct hash_table *ht;
+      uint8_t fast_count;
       bool lazy_ht;
+      struct hk_linked_shader *fast[HK_SHADER_FAST_LINK_SLOTS];
+      uint32_t fast_hash[HK_SHADER_FAST_LINK_SLOTS];
+      struct hash_table *ht;
    } linked;
 
    /* The variant was compiled (hk_compile_nir) or deserialized from a
@@ -285,12 +409,31 @@ struct hk_shader {
    /* Address of the start of the shader data section */
    uint64_t data_addr;
 
-   /* The fragment main's NIR (serialized just before its backend compile)
+   /* The fragment main's NIR (serialized just before its backend compile or
+    * right before preamble formation when g17p_mono_preoptimized is set)
     * and that compile's key, so fast-link can build one program with the
     * draw's colour epilog inlined. NULL when the shape is not eligible. */
    void *g17p_mono_nir;
    size_t g17p_mono_nir_size;
+   struct nir_shader *g17p_mono_postopt_nir;
    struct agx_shader_key g17p_mono_key;
+   bool g17p_mono_preoptimized;
+
+   /* Fragment NIR with eligible color subpass input attachments lowered to
+    * fb_fetch_output load_output intrinsics, so fast-link can inline the
+    * colour epilog and read on-chip tile memory directly. NULL if ineligible. */
+   void *local_read_nir;
+   size_t local_read_nir_size;
+   struct agx_shader_key local_read_key;
+   struct hk_local_read_info local_read;
+   struct hk_local_read_shader_meta local_read_meta;
+
+   /* Extracted 1-thread compute NIR for a hoistable AGX3 vertex preamble, and
+    * the lazily compiled compute shader built from it under linked.lock. */
+   void *preamble_nir;
+   size_t preamble_nir_size;
+   struct hk_shader *preamble_cs;
+   bool preamble_cs_attempted;
 };
 
 static inline uint64_t
@@ -418,6 +561,29 @@ hk_g17p_sparse_vertex_outputs(const struct shader_info *info,
  * multiple hardware hk_shader's, built at shader compile time. This complexity
  * implements the legacy geometry pipeline and native sample-count variants.
  */
+#include "hk_2d_stencil.h"
+#include "hk_byte_stencil.h"
+#include "hk_compute_opt.h"
+
+struct hk_byte_stencil_variant {
+   struct hk_byte_stencil_plan plan;
+   struct hk_shader shader;
+};
+
+struct hk_2d_stencil_variant {
+   struct hk_2d_stencil_plan plan;
+   struct hk_shader shader;
+   /* For a Sobel plan, the fused Sobel + Canny NMS kernel
+    * (hk_nir_build_sobel_nms()) the queue may run in place of this Sobel
+    * and the NMS after it. */
+   struct hk_compute_pair_producer *sobel_nms;
+};
+
+struct hk_compute_opt_variant {
+   struct hk_compute_opt_plan plan;
+   struct hk_shader shader;
+};
+
 struct hk_api_shader {
    struct vk_shader vk;
 
@@ -425,11 +591,27 @@ struct hk_api_shader {
     * code/data from the device's bounded binary cache. */
    struct hk_shader_binary_cache_entry *binary_cache_entry;
 
+   /* Optional compile-time packed vec4 alternates and lazy compute-pair fusion
+    * state for eligible AGX3/M5 compute shaders. */
+   struct hk_compute_pair_info *compute_pair;
+   struct hk_compute_pair_producer *compute_pair_producer;
+   struct hk_shader *identity_copy4;
+   struct hk_shader *im2col_vec4;
+   struct hk_shader *depthwise_vec4;
+   struct hk_shader *gemm_cmat16;
+   struct hk_shader *gemm_cmat32;
+   struct hk_shader *gemm_cmat64;
+   struct hk_identity_copy4 identity_copy4_info;
+
    /* Is this an internal passthrough geometry shader? */
    bool is_passthrough;
 
    /* Native sample-count variants: three slots on G17P, four on M5. */
    uint8_t g17p_sample_variants;
+
+   /* Monotonic flag set whenever any published variant of this API shader
+    * uses CPU-decoded combined samplers (agx3_combined_sampler_valid). */
+   bool any_variant_combined_sampler;
 
    /* The one-sample binary compiles with the shader; the multisample ones
     * compile from this source on first use (hk_fs_build_sample_variant). */
@@ -444,6 +626,37 @@ struct hk_api_shader {
     * needing it would have left out (serialized; such a binary is refused
     * there, so a cache never hands it out unneeded). */
    bool border_emulating;
+
+   /* Non-NULL for a shader compiled without image-view minLod emulation
+    * because the device had created no view with minLod > baseMipLevel: what
+    * its emulating twin compiles from, and the twin once built
+    * (hk_min_lod_twin). */
+   struct hk_border_source *min_lod_source;
+
+   /* Compiled with image-view minLod emulation that a device without a
+    * non-zero minLod view would have left out (serialized; refused there). */
+   bool min_lod_emulating;
+
+   /* In-memory only: set on a freshly compiled emulation twin produced during
+    * pipeline-cache deserialization so hk_CreateGraphicsPipelines() prelinks
+    * its G17P/M5 inline-blend / vertex-prolog program on the pipeline-creation
+    * thread. */
+   uint32_t prelink_pending;
+
+   /* Non-NULL for an M5 shader compiled without sparse-buffer guards because
+    * no sparse-residency buffer had been created yet: what its guarded twin
+    * compiles from, and the twin once built (hk_sparse_bda_twin). */
+   struct hk_border_source *sparse_bda_source;
+
+   /* Compiled with sparse-buffer guards that an M5 device without any
+    * sparse-residency buffer would have left out (serialized; refused there so
+    * a cache never hands out a guarded binary unneeded). */
+   bool sparse_bda_guarded;
+
+   /* In-memory only: set on a minLod twin cloned from a shader whose
+    * sparse_bda_source was captured before image-view minLod lowering, so a
+    * later sparse_bda twin applies minLod lowering too. */
+   bool sparse_bda_deferred_min_lod;
 
    /* Compiled with agx_nir_lower_clip_m1_1 where it rasterizes; a mesh shader
     * sets it when its device enabled depthClipControl (serialized: a binary
@@ -463,13 +676,57 @@ struct hk_api_shader {
     * known at draw time: what its zs_self_dep twin compiles from. */
    struct hk_border_source *fbl_source;
 
+   /* Non-NULL for a vertex/TES shader whose software variant for stippled
+    * Bresenham lines is built lazily on first stippled draw (hk_sw_vs_twin). */
+   struct hk_border_source *sw_vs_source;
+
+   /* Non-NULL for a compute shader matched as a separable 1D byte-image
+    * stencil: holds the dispatch validation plan and compiled tiled variant. */
+   struct hk_byte_stencil_variant *byte_stencil;
+
+   /* Non-NULL for a compute shader matched as a 2D neighborhood / block
+    * stencil: holds the dispatch validation plan and compiled tiled variant. */
+   struct hk_2d_stencil_variant *stencil_2d;
+
+   /* Non-NULL for a compute shader matched by hk_compute_opt: holds the
+    * dispatch validation plan and compiled vectorized/tiled variant. */
+   struct hk_compute_opt_variant *compute_opt;
+
+   /* Non-NULL for a compute shader matched as a 3D tensor concat or
+    * nearest-neighbor resample: holds zero-division vectorized alternate(s). */
+   struct hk_shader *tensor_op_primary;
+   struct hk_shader *tensor_op_secondary;
+   struct hk_tensor_op_info tensor_op_info;
+
    struct hk_shader variants[];
 };
+
+/* Serialize NIR that a shader keeps in a blob of its own, compressing when
+ * smaller. Caller owns *out_data (free()). */
+bool hk_serialize_nested_nir(const nir_shader *nir, void **out_data,
+                             size_t *out_size);
+
+/* Deserialize NIR that a shader keeps in a blob of its own (from the shader
+ * binary or the cache) to build from later. NULL unless the blob holds exactly
+ * one shader of `stage` with an entrypoint. */
+nir_shader *hk_deserialize_nested_nir(void *mem_ctx, const void *data,
+                                      size_t size, mesa_shader_stage stage);
 
 /* The custom-border-emulating twin of a shader with a border source, built
  * on first use. Thread-safe; NULL if it cannot be built. */
 struct hk_api_shader *hk_border_twin(struct hk_device *dev,
                                      struct hk_api_shader *obj);
+
+/* The image-view-minLod-emulating twin of a shader with a min_lod source,
+ * built on first use. Thread-safe; NULL if it cannot be built. */
+struct hk_api_shader *hk_min_lod_twin(struct hk_device *dev,
+                                      struct hk_api_shader *obj);
+
+/* The sparse-buffer-guarded twin of an M5 shader with a sparse_bda source,
+ * built on first use once a sparse-residency buffer exists. Thread-safe; NULL
+ * if it cannot be built. */
+struct hk_api_shader *hk_sparse_bda_twin(struct hk_device *dev,
+                                         struct hk_api_shader *obj);
 
 /* The twin of a fragment shader with a feedback-loop source, compiled for a
  * depth/stencil feedback loop and built on first use. Thread-safe; NULL if it
@@ -489,6 +746,11 @@ VkResult hk_mesh_fs_twin(struct hk_device *dev, struct hk_api_shader *obj,
 VkResult hk_fs_build_sample_variant(struct hk_device *dev,
                                     struct hk_api_shader *obj,
                                     unsigned samples);
+
+/* Whether variant `idx` of a fragment shader has been completely published
+ * and is safe to read locklessly (acquire-loads sample_source->ready_mask
+ * when lazy sample variants are present). */
+bool hk_fs_sample_variant_ready(const struct hk_api_shader *obj, unsigned idx);
 
 void hk_shader_binary_cache_finish(struct hk_device *dev);
 bool hk_shader_ensure_link_ht_locked(struct hk_shader *shader);
@@ -563,6 +825,8 @@ void hk_prelink_pipeline_fragment(struct hk_device *dev,
 void hk_prelink_object_fragment(struct hk_device *dev,
                                 struct hk_api_shader *fs);
 void hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs,
+                       const struct hk_api_shader *fs,
+                       const struct vk_graphics_pipeline_state *state,
                        bool hw_program, bool sw_program);
 
 static inline struct hk_shader *
@@ -630,6 +894,10 @@ struct hk_linked_shader {
     * patched with each draw's range addresses (struct hk_g17p_gfx_loader). */
    void *g17p_gfx_loaders;
 
+   /* Inline-immediate vertex Ioto programs for push-only vertex shaders
+    * (struct hk_g17p_inline_push_loader), published lock-free. */
+   void *g17p_inline_push_loaders;
+
    /* True if the VS prolog uses software indexing, either for geom/tess or
     * adjacency primitives.
     */
@@ -651,6 +919,24 @@ struct hk_linked_shader {
     * the descriptor root even when the application fragment shader does not. */
    bool g17p_prolog_uses_root;
 
+   /* The fragment program is an inline-blend program on the API shader's
+    * layout that reads uniforms the API shader's compile does not record as
+    * read (hk_g17p_inline_blend_reads_recorded()), so the API shader's
+    * root-uniform usage does not describe it. */
+   bool g17p_unrecorded_reads;
+
+   /* Linked fragment executable reads color input attachments directly from
+    * on-chip tile memory instead of texture descriptors. */
+   bool uses_local_read_tile;
+
+   /* Linked fragment executable is translucent solely because it writes a
+    * proper non-empty subset of the bound colour attachments without reading
+    * the tilebuffer, blending, logic ops, partial channel/sample masks, or
+    * spilling. Eligible for per-stream opaque/punch-through HSR promotion. */
+   bool partial_mrt_opaque_eligible;
+   bool m5_cf_general_varyings_ok;
+   uint8_t partial_mrt_written_mask;
+
    /* An inline-blend fragment program that forms its own constant program
     * (hk_g17p_inline_epilog_part()) has its own uniform layout: this shader
     * describes it, and the draw takes the program's launch (uniform ranges,
@@ -668,7 +954,136 @@ struct hk_linked_shader {
       uint8_t data[HK_MAX_LINKED_USC_SIZE];
       size_t size;
    } usc;
+
+   /* Colour attachments written by a fast-linked fragment program
+    * (hk_fs_color_written()), cached once at link time. */
+   uint8_t fs_color_written;
+
+   /* Cached 32-bit hash of fast_key (identical to shader->linked.ht's hash),
+    * initialized before publishing into shader->linked.fast[]. */
+   uint32_t fast_key_hash;
+
+   /* Immutable fast-link key for lock-free lookups on shader->linked.
+    * Initialized before publishing into shader->linked.fast[]. */
+   union {
+      struct hk_fast_link_key_vs vs;
+      struct hk_fast_link_key_fs fs;
+   } fast_key;
 };
+
+static inline size_t
+hk_fast_link_key_size(mesa_shader_stage stage)
+{
+   if (stage == MESA_SHADER_VERTEX)
+      return sizeof(struct hk_fast_link_key_vs);
+   assert(stage == MESA_SHADER_FRAGMENT);
+   return sizeof(struct hk_fast_link_key_fs);
+}
+
+static inline uint32_t
+hk_shader_fast_link_key_hash(const void *key, size_t key_size)
+{
+   return _mesa_hash_data(key, key_size);
+}
+
+static inline struct hk_linked_shader *
+hk_shader_fast_link_lookup_lockfree_hashed(const struct hk_shader *shader,
+                                           const void *key, size_t key_size,
+                                           uint32_t *hash_out,
+                                           bool *hash_valid_out)
+{
+   if (hash_valid_out)
+      *hash_valid_out = false;
+
+   const uint8_t count =
+      __atomic_load_n(&shader->linked.fast_count, __ATOMIC_ACQUIRE);
+   if (!count)
+      return NULL;
+
+   /* Fast path for slot 0: avoids computing a full-key hash for single-variant
+    * shaders and dominant variants. */
+   struct hk_linked_shader *cand0 = shader->linked.fast[0];
+   if (memcmp(&cand0->fast_key, key, key_size) == 0)
+      return cand0;
+
+   if (count == 1)
+      return NULL;
+
+   const uint32_t key_hash = hk_shader_fast_link_key_hash(key, key_size);
+   if (hash_out && hash_valid_out) {
+      *hash_out = key_hash;
+      *hash_valid_out = true;
+   }
+
+   for (unsigned i = 1; i < count; ++i) {
+      if (shader->linked.fast_hash[i] != key_hash)
+         continue;
+      struct hk_linked_shader *cand = shader->linked.fast[i];
+      if (memcmp(&cand->fast_key, key, key_size) == 0)
+         return cand;
+   }
+   return NULL;
+}
+
+static inline struct hk_linked_shader *
+hk_shader_fast_link_lookup_lockfree(const struct hk_shader *shader,
+                                    const void *key, size_t key_size)
+{
+   return hk_shader_fast_link_lookup_lockfree_hashed(shader, key, key_size,
+                                                     NULL, NULL);
+}
+
+static inline void
+hk_shader_fast_link_promote_locked(struct hk_shader *shader,
+                                   struct hk_linked_shader *linked)
+{
+   simple_mtx_assert_locked(&shader->linked.lock);
+   const uint8_t count = shader->linked.fast_count;
+   if (count >= HK_SHADER_FAST_LINK_SLOTS)
+      return;
+   for (unsigned i = 0; i < count; ++i) {
+      if (shader->linked.fast[i] == linked)
+         return;
+   }
+   shader->linked.fast_hash[count] = linked->fast_key_hash;
+   shader->linked.fast[count] = linked;
+   /* Release-store fast_count LAST so lock-free readers acquire-loading
+    * fast_count observe fast_hash[0..count], fast[0..count], and each
+    * linked->fast_key on weakly ordered architectures (ARM64). */
+   __atomic_store_n(&shader->linked.fast_count, (uint8_t)(count + 1),
+                    __ATOMIC_RELEASE);
+}
+
+static inline void
+hk_shader_fast_link_publish_locked_hashed(struct hk_shader *shader,
+                                          struct hk_linked_shader *linked,
+                                          const void *key, size_t key_size,
+                                          uint32_t key_hash, bool promote_fast)
+{
+   simple_mtx_assert_locked(&shader->linked.lock);
+   memcpy(&linked->fast_key, key, key_size);
+   linked->fast_key_hash = key_hash;
+   if (_mesa_hash_table_insert_pre_hashed(shader->linked.ht, key_hash,
+                                          &linked->fast_key, linked) &&
+       promote_fast) {
+      hk_shader_fast_link_promote_locked(shader, linked);
+   }
+}
+
+static inline void
+hk_shader_fast_link_publish_locked(struct hk_shader *shader,
+                                   struct hk_linked_shader *linked,
+                                   const void *key, size_t key_size,
+                                   bool promote_fast)
+{
+   const uint32_t key_hash = hk_shader_fast_link_key_hash(key, key_size);
+   hk_shader_fast_link_publish_locked_hashed(shader, linked, key, key_size,
+                                             key_hash, promote_fast);
+}
+
+struct hk_linked_shader *hk_get_fast_linked(struct hk_device *dev,
+                                            struct hk_shader *shader,
+                                            void *key);
 
 /* Executable resource requirements may differ from the API shader's after
  * specialization. Use this for both loader and surrounding launch records. */
@@ -676,7 +1091,11 @@ static inline struct hk_shader *
 hk_linked_shader_source(struct hk_shader *source,
                         const struct hk_linked_shader *linked)
 {
-   return linked && linked->variant_source ? linked->variant_source : source;
+   if (linked && linked->variant_source)
+      return linked->variant_source;
+   if (linked && linked->g17p_layout)
+      return linked->g17p_layout;
+   return source;
 }
 
 /* `main_part`, when non-NULL, replaces main->b as the linked main part
@@ -695,6 +1114,14 @@ struct hk_linked_shader *hk_fast_link_part(struct hk_device *dev, bool fragment,
 struct hk_shader *hk_g17p_layout_shader_create(struct hk_device *dev,
                                                const struct hk_shader *api,
                                                struct agx_shader_part *part);
+/* Like hk_g17p_layout_shader_create(), and replaces fragment resource metadata
+ * with api->local_read_meta for a monolithic tile-memory local_read program. */
+struct hk_shader *
+hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
+                                        const struct hk_shader *api,
+                                        struct agx_shader_part *part);
+void hk_g17p_layout_shader_destroy(struct hk_device *dev,
+                                   struct hk_shader *layout);
 
 struct hk_linked_shader *hk_fast_link(struct hk_device *dev, bool fragment,
                                       struct hk_shader *main,
@@ -729,6 +1156,12 @@ extern const struct vk_device_shader_ops hk_device_shader_ops;
 uint64_t
 hk_physical_device_compiler_flags(const struct hk_physical_device *pdev);
 
+bool hk_vertex_scratch_needs_compute(const struct agx_device *dev,
+                                     const struct hk_shader *shader);
+
+uint32_t
+hk_graphics_max_scratch_B(const struct agx_device *dev, mesa_shader_stage stage);
+
 /* The bounded native CProg shape both graphics stages admit: imported
  * uniform inputs stored in, and exactly filling, the preamble's TPS frame,
  * with a known staging footprint. */
@@ -745,6 +1178,139 @@ hk_g17p_native_cprog_qualified(const struct agx_shader_info *info)
            info->agx3_preamble_tps_inputs);
 }
 
+/* Whether a compiled compute shader's constant program (preamble) satisfies
+ * the CDM launch contract on G17P or M5. Shared between compile-time fallback
+ * (hk_compile_nir()) and record-time validation
+ * (hk_g17p_compute_shader_supported()) so any kernel whose preamble dispatch
+ * would refuse (including texture/sampler state promotion, scratch/local-size
+ * caps, or staging metadata) falls back cleanly to compiling without a
+ * preamble. */
+static inline bool
+hk_agx3_compute_cprog_supported(enum agx_chip chip, bool native_preamble,
+                                mesa_shader_stage stage,
+                                const struct hk_shader_info *hk_info,
+                                const struct agx_shader_info *info,
+                                unsigned max_spill_B)
+{
+   if (!info->has_preamble && info->preamble_scratch_size == 0)
+      return true;
+
+   const bool tex_sampler_ok =
+      info->texture_state_count == 0 && !info->uses_sampler_heap &&
+      (info->sampler_state_count == 0 ||
+       ((hk_info->agx3_txf_texture_valid ||
+         hk_info->agx3_storage_image_valid ||
+         hk_info->agx3_sampled_storage_valid ||
+         hk_info->agx3_indexed_storage_valid ||
+         hk_info->agx3_indexed_sampler_valid) &&
+        info->sampler_state_count == 1));
+
+   return (agx_chip_g17_m5(chip) || native_preamble) &&
+          stage == MESA_SHADER_COMPUTE &&
+          info->agx3_staging_known &&
+          info->agx3_preamble_staging_known &&
+          info->scratch_size <= max_spill_B &&
+          info->local_size <= 32768 &&
+          info->preamble_scratch_size <= max_spill_B &&
+          info->preamble_scratch_size >=
+             info->agx3_preamble_inputs.storage_bytes &&
+          tex_sampler_ok &&
+          (agx_chip_g17_m5(chip) || hk_g17p_native_cprog_qualified(info));
+}
+
+/* Whether a hardware vertex shader should attempt a native vertex constant
+ * program (preamble).
+ *
+ * A native vertex constant program imports its inputs through thread-private
+ * storage (preamble_scratch_size > 0). On M5, any vertex-stage TPS allocation
+ * sets cs->m5_vertex_tps and forces the vertex half to keep the full
+ * render-subqueue prefix instead of overlapping earlier fragment work through
+ * stage prefixes. When the kernel advertises stage-prefix overlap on M5 (both
+ * DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS and either
+ * DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES or
+ * DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2, matching queue submission
+ * admission in hk_queue.c), omit the vertex constant program so non-spilling
+ * hardware vertex shaders stay free of TPS and stage-prefix overlap can engage
+ * (vertex shaders whose main body spills still set cs->m5_vertex_tps). API
+ * vertex shaders receive driver-resolvable descriptors and push data through
+ * uniform DMA (vs_dma), while GS raster and native TES variants keep their
+ * root and descriptor pointers for direct loads. When the kernel lacks the
+ * full stage-prefix submission capability on M5, preserve the existing vertex
+ * constant program. */
+static inline bool
+hk_m5_stage_prefixes(enum agx_chip chip, uint64_t features)
+{
+   return agx_chip_g17_m5(chip) &&
+          (features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) &&
+          (features & (DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES |
+                       DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2));
+}
+
+static inline bool
+hk_allow_vs_cprog(enum agx_chip chip, bool native_preamble, uint64_t features,
+                  bool hw,
+                  mesa_shader_stage stage, bool agx3_gen1_fragment_rq)
+{
+   const bool m5_cprog = agx_chip_g17_m5(chip) &&
+                         !hk_m5_stage_prefixes(chip, features);
+   return (native_preamble || m5_cprog) && hw &&
+          stage == MESA_SHADER_VERTEX && !agx3_gen1_fragment_rq;
+}
+
+/* Whether a hardware vertex shader that hk_allow_vs_cprog() refuses because
+ * the M5 kernel advertises stage prefixes may still take its native vertex
+ * constant program when its main body uses TPS.
+ *
+ * The constant program costs a render its vertex-over-fragment overlap only
+ * through the vertex TPS it adds. A vertex shader whose main body spills or
+ * uses scratch already has vertex TPS of its own, which sets
+ * cs->m5_vertex_tps for every render that draws with it, so the constant
+ * program costs it no overlap. hk_compile_nir() compiles such a shader
+ * without the constant program first, and compiles it again with one only
+ * when that compile uses TPS. */
+static inline bool
+hk_m5_vs_cprog_beside_main_tps(enum agx_chip chip, uint64_t features, bool hw,
+                               mesa_shader_stage stage,
+                               bool agx3_gen1_fragment_rq)
+{
+   return hk_m5_stage_prefixes(chip, features) && hw &&
+          stage == MESA_SHADER_VERTEX && !agx3_gen1_fragment_rq;
+}
+
+static inline enum agx_robustness_level
+hk_vertex_robustness_from_vk(VkPipelineRobustnessBufferBehaviorEXT behavior)
+{
+   switch (behavior) {
+   case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT:
+      return AGX_ROBUSTNESS_DISABLED;
+   case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT:
+      return AGX_ROBUSTNESS_GL;
+   case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT:
+      return AGX_ROBUSTNESS_D3D;
+   default:
+      UNREACHABLE("Invalid VkPipelineRobustnessBufferBehaviorEXT");
+   }
+}
+
+static inline enum agx_robustness_level
+hk_vertex_robustness_level(const struct hk_device *dev,
+                           const struct hk_shader *vs,
+                           VkPipelineRobustnessBufferBehaviorEXT vi_robustness)
+{
+   if (vs && vs->info.vs.has_vertex_robustness) {
+      if (vi_robustness !=
+          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT)
+         return hk_vertex_robustness_from_vk(vi_robustness);
+      return (enum agx_robustness_level)vs->info.vs.vertex_robustness;
+   }
+
+   if (dev->vk.enabled_features.robustBufferAccess2)
+      return AGX_ROBUSTNESS_D3D;
+   if (dev->vk.enabled_features.robustBufferAccess)
+      return AGX_ROBUSTNESS_GL;
+   return AGX_ROBUSTNESS_DISABLED;
+}
+
 /* A null uniform buffer is based at the zero page, which spans
  * maxUniformBufferRange, so null descriptors need no bounds when uniform
  * buffer robustness is disabled. Null storage buffers still need them to
@@ -755,6 +1321,25 @@ hk_ubo_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
    return robustness == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT
              ? nir_address_format_64bit_global_32bit_offset
              : nir_address_format_64bit_bounded_global;
+}
+
+/* G17P and Gen10 descriptor sets carry the 5-component SSBO address format
+ * with the sparse residency map slot (matching hk_nir_lower_descriptors_ex()). */
+static inline bool
+hk_ssbo_addr_has_map(enum agx_chip chip)
+{
+   return agx_chip_g17p_or_m5(chip) ||
+          agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
+}
+
+static inline bool
+hk_cmat_robust_ssbo(bool feature_enabled,
+                    const struct vk_pipeline_robustness_state *rs)
+{
+   return feature_enabled &&
+          (rs->storage_buffers !=
+              VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
+           rs->null_storage_buffer_descriptor);
 }
 
 static inline nir_address_format
@@ -785,9 +1370,38 @@ hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness,
 bool hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage,
                         unsigned nr_vbos, unsigned uniform_base);
 
+bool hk_nir_version_aligned_robust_loops(
+   nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
+   VkPipelineRobustnessBufferBehaviorEXT ubo_robust, bool soft_fault);
+
+bool hk_nir_g16_version_aligned_robust_loops(
+   nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
+   VkPipelineRobustnessBufferBehaviorEXT ubo_robust);
+
 bool hk_nir_layout_has_descriptors(
    const nir_shader *nir, uint32_t set_layout_count,
    struct vk_descriptor_set_layout *const *set_layouts);
+
+bool
+hk_nir_lower_descriptors_ex(nir_shader *nir,
+                            const struct vk_pipeline_robustness_state *rs,
+                            uint32_t set_layout_count,
+                            struct vk_descriptor_set_layout *const *set_layouts,
+                            bool sparse_buffer_residency,
+                            bool sparse_soft_unmapped,
+                            bool defer_sparse_ssbo,
+                            bool ssbo_addr_has_map,
+                            uint64_t sparse_ro_offset, bool scaled_sampling,
+                            bool sampler_has_lod_bias, bool d3d_nearest_mip,
+                            bool coherent_images_in_memory,
+                            bool m5_store_window,
+                            bool lower_array_cube_lod_query,
+                            bool gen5_shadow_gather_border);
+
+/* Whether hk_nir_lower_descriptors() clamps descriptor array indices to their
+ * binding. Code that relies on a handle staying inside its binding checks
+ * this. */
+bool hk_desc_index_clamped(const struct vk_pipeline_robustness_state *rs);
 
 bool
 hk_nir_lower_descriptors(nir_shader *nir,
@@ -799,7 +1413,20 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          uint64_t sparse_ro_offset, bool scaled_sampling,
                          bool sampler_has_lod_bias, bool d3d_nearest_mip,
                          bool coherent_images_in_memory,
-                         bool m5_store_window);
+                         bool m5_store_window,
+                         bool lower_array_cube_lod_query,
+                         bool gen5_shadow_gather_border);
+
+/* Whether a sparse-residency soft-fault device guards any storage-buffer
+ * store of this shader before its descriptors are lowered: a store whose
+ * binding the shader can read back (hk_nir_lower_descriptors_ex()). */
+bool hk_nir_has_sparse_guarded_ssbo_stores(nir_shader *nir);
+
+bool
+hk_nir_lower_sparse_ssbo_derefs(nir_shader *nir,
+                                nir_address_format ssbo_addr_format,
+                                bool sparse_soft_unmapped,
+                                uint64_t sparse_ro_offset);
 
 VkResult hk_compile_shader(struct hk_device *dev,
                            struct vk_shader_compile_info *info,
@@ -829,3 +1456,74 @@ hk_get_spirv_options(struct vk_physical_device *vk_pdev,
 
 /* True when a native TES ray query runs in Poly's compute variant. */
 bool hk_tes_ray_queries_in_compute(const struct hk_device *dev);
+
+/* Lower a G17P task shader, after hk_lower_nir(), to the compute kernel of
+ * the software task stage. */
+void hk_g17p_lower_task_kernel(nir_shader *nir);
+nir_shader *hk_build_predicated_mesh_object(enum agx_chip chip);
+nir_shader *hk_build_task_mesh_object(enum agx_chip chip);
+
+/* Lower provably non-overflowing 32-bit scalar uadd_sat(term, k) to iadd.nuw. */
+bool hk_nir_lower_aligned_uadd_sat(nir_shader *nir);
+bool hk_nir_merge_bounded_scalar_stores(nir_shader *nir);
+
+/* Lower naturally aligned robust2 UBO loads via 64-byte record (or vec4
+ * element) bounds checks. */
+bool hk_lower_aligned_ubo_nir(nir_shader *nir, uint8_t static_set_mask);
+
+/* Pre-explicit-IO SSBO/UBO load/store vectorization. Preserves SSBO element
+ * bit size when robustness is active so explicit IO keeps exact bounds-check
+ * granularity, and guards sparse SSBO stores against crossing page boundaries. */
+bool hk_nir_pre_lower_vectorize(nir_shader *nir, nir_variable_mode modes,
+                                nir_variable_mode robust_modes,
+                                bool defer_sparse_store_guard,
+                                bool preserve_ssbo_bit_size);
+
+/* Lower bounded SSBO stores directly to vector store_global before
+ * nir_lower_explicit_io scalarizes them into per-component branches. */
+bool hk_nir_lower_bounded_ssbo_vector_stores(
+   nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
+   nir_address_format addr_format);
+
+/* Drop mem/PBE-to-texture fences with no later consumer in the shader, where
+ * the command stream orders image writes between dispatches and passes. */
+bool hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev);
+
+/* Merge adjacent reorderable 32-bit buffer word reads into vector loads. */
+bool hk_nir_merge_buffer_words(nir_shader *nir);
+
+/* Canonicalize usub_sat(bound, 3) limits and rewrite sibling main-program
+ * bounds checks to reuse them so the raw descriptor size can die. */
+bool hk_nir_share_bound_limits(nir_shader *nir);
+
+/* Merge adjacent buffer loads on G16G without soft faults. */
+bool hk_nir_g16_merge_bounded_loads(
+   nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
+   VkPipelineRobustnessBufferBehaviorEXT ubo_robust);
+
+/* Lazily compile and cache the 1-thread compute shader for a hoistable AGX3
+ * vertex preamble. Returns NULL if the vertex shader has no hoistable preamble
+ * or compilation fails. */
+struct hk_shader *hk_shader_get_preamble_cs(struct hk_device *dev,
+                                            struct hk_shader *vs);
+
+struct hk_api_shader *hk_sw_vs_twin(struct hk_device *dev,
+                                    struct hk_api_shader *obj);
+struct hk_shader *hk_api_shader_sw_vs(struct hk_api_shader *api);
+
+struct blob;
+struct blob_reader;
+
+void hk_shader_serialize(struct vk_device *vk_dev,
+                         const struct hk_shader *shader, struct blob *blob);
+VkResult hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
+                               struct hk_shader *shader, bool absent,
+                               bool cache_candidate);
+
+struct hk_descriptor_set_layout;
+struct vk_descriptor_set_layout;
+bool hk_sampler_deref_known_no_custom_border(
+   const nir_deref_instr *deref,
+   const struct hk_descriptor_set_layout *const *hk_layouts,
+   struct vk_descriptor_set_layout *const *vk_layouts,
+   uint32_t set_layout_count);

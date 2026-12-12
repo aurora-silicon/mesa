@@ -128,13 +128,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "c11/threads.h"
 #include "util/macros.h"
 #include "agx3_compose/agx3_compose.h"
 #include "agx3_compose/agx3_decode.h"
 #include "asahi/isa/disasm.h"
 
-static const char *const refused_control_flow[] = {
-   "bl", "brk", "cndcall", "cndret", "dbgrtn", "yield",
+static const enum agx3_mnemonic refused_control_flow[] = {
+   AGX3_MN_bl, AGX3_MN_brk, AGX3_MN_cndcall, AGX3_MN_cndret, AGX3_MN_dbgrtn, AGX3_MN_yield,
 };
 
 /* The G17G flag slot that always reads true, and G18G's always-false one. */
@@ -148,10 +149,10 @@ static const char *const refused_control_flow[] = {
 #define DISPLACEMENT_MASK ((UINT64_C(1) << 48) - 1)
 
 static bool
-is_control_flow(const char *mnemonic)
+is_control_flow(enum agx3_mnemonic mnemonic)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(refused_control_flow); ++i) {
-      if (!strcmp(mnemonic, refused_control_flow[i]))
+      if (mnemonic == refused_control_flow[i])
          return true;
    }
    return false;
@@ -180,19 +181,19 @@ spectpr_allocation(unsigned gprs16)
 }
 
 static bool
-apply_ioto_rules(const char *mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
+apply_ioto_rules(enum agx3_mnemonic mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
                  const struct agx3_transcode_ioto *ioto, const char **why)
 {
-   if (!strcmp(mnemonic, "ldshdr")) {
+   if (mnemonic == AGX3_MN_ldshdr) {
       fields[23] = 0;
       fields[21] = ioto->api_program ? 2 : 0;
-   } else if (!strcmp(mnemonic, "specTPR")) {
+   } else if (mnemonic == AGX3_MN_specTPR) {
       if (!ioto->shader_gprs || ioto->shader_gprs > 256) {
          *why = "specTPR without a register count";
          return false;
       }
       fields[24] = spectpr_allocation(ioto->shader_gprs);
-   } else if (!strcmp(mnemonic, "cndcall")) {
+   } else if (mnemonic == AGX3_MN_cndcall) {
       /* Only the witnessed helper call: target 27. */
       if (fields[16] != 27 || fields[17] != 1 || fields[25] != 1) {
          *why = "cndcall other than the witnessed Ioto helper call";
@@ -291,14 +292,14 @@ apply_imgwci_rule(uint64_t fields[AGX3_MAX_FIELDS], const char **why)
 }
 
 static bool
-apply_g18g_rules(const char *mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
+apply_g18g_rules(enum agx3_mnemonic mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
                  const struct agx3_transcode_ioto *ioto,
                  const bool *fragment_stage, const char **why)
 {
-   const bool ioto_only = !strcmp(mnemonic, "ldshdr") ||
-                          !strcmp(mnemonic, "specTPR") ||
-                          !strcmp(mnemonic, "specLM") ||
-                          !strcmp(mnemonic, "cndcall");
+   const bool ioto_only = mnemonic == AGX3_MN_ldshdr ||
+                          mnemonic == AGX3_MN_specTPR ||
+                          mnemonic == AGX3_MN_specLM ||
+                          mnemonic == AGX3_MN_cndcall;
    if (ioto_only) {
       if (!ioto) {
          *why = "Ioto-only instruction in shader code";
@@ -314,11 +315,11 @@ apply_g18g_rules(const char *mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
     * intermediate only represents this typed source at 16 bits. Bank 2
     * identifies the G18 publisher, whose caller zero-extends packed NIR
     * samples into a separate full word before reaching this translation. */
-   if (!strcmp(mnemonic, "pack_smpir") && fields[9] == 5 && fields[5] == 2 &&
+   if (mnemonic == AGX3_MN_pack_smpir && fields[9] == 5 && fields[5] == 2 &&
        fields[74] == 9 && fields[75] == 12 && fields[76] == 1 &&
        fields[23] == 2 && fields[24] == 1)
       fields[24] = 2;
-   if (!strcmp(mnemonic, "smp")) {
+   if (mnemonic == AGX3_MN_smp) {
       if (fields[77] != 0 && fields[77] != 2) {
          *why = "texture sample whose f77 no G18G witness shows";
          return false;
@@ -436,9 +437,9 @@ apply_g18g_rules(const char *mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
       fields[62] |= fields[69];
       fields[69] = 0;
    }
-   if (!strcmp(mnemonic, "imgwci") && !apply_imgwci_rule(fields, why))
+   if (mnemonic == AGX3_MN_imgwci && !apply_imgwci_rule(fields, why))
       return false;
-   if (!strcmp(mnemonic, "lddev"))
+   if (mnemonic == AGX3_MN_lddev)
       fields[87] = fields[75] ? 2 : 0;
    /* Native454/567's register-sample RGBA32, RGBA16Float and BGRA8 reloads
     * use the G18 long LLDCol form with f79=2 at every payload width.
@@ -463,11 +464,11 @@ apply_g18g_rules(const char *mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
        (fields[10] == 1 && (fields[26] == 1 || fields[26] == 3 ||
                             fields[26] == 7 || fields[26] == 15)) ||
        (fields[10] == 2 && (fields[26] == 1 || fields[26] == 3)));
-   if (!strcmp(mnemonic, "lldcol") &&
+   if (mnemonic == AGX3_MN_lldcol &&
        ((fields[51] == 2 && fields[10] <= 2 && fields[26] == 15) ||
         scalar_pixel_load || native844_pixel_load))
       fields[79] = 2;
-   if (!strcmp(mnemonic, "ldcfr")) {
+   if (mnemonic == AGX3_MN_ldcfr) {
       /* Native G18 no-perspective interpolate_at_offset keeps the raw
        * three-coefficient selector f38=7 and adds f49=2. The flat-input
        * witness also has f49=2, but uses f38=5: that flat-only selector
@@ -482,22 +483,22 @@ apply_g18g_rules(const char *mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
 /* The field naming the flag slot a compare writes or an exec-mask op reads,
  * or -1. cndend names none. */
 static int
-flag_slot_field(const char *mnemonic)
+flag_slot_field(enum agx3_mnemonic mnemonic)
 {
-   if (!strcmp(mnemonic, "icmp"))
+   if (mnemonic == AGX3_MN_icmp)
       return 31;
-   if (!strcmp(mnemonic, "fcmp"))
+   if (mnemonic == AGX3_MN_fcmp)
       return 35;
-   if (!strcmp(mnemonic, "cndst") || !strcmp(mnemonic, "cndlt") ||
-       !strcmp(mnemonic, "cndcf") || !strcmp(mnemonic, "cndef"))
+   if (mnemonic == AGX3_MN_cndst || mnemonic == AGX3_MN_cndlt ||
+       mnemonic == AGX3_MN_cndcf || mnemonic == AGX3_MN_cndef)
       return 1;
    return -1;
 }
 
 static bool
-is_compare(const char *mnemonic)
+is_compare(enum agx3_mnemonic mnemonic)
 {
-   return !strcmp(mnemonic, "icmp") || !strcmp(mnemonic, "fcmp");
+   return mnemonic == AGX3_MN_icmp || mnemonic == AGX3_MN_fcmp;
 }
 
 /* Whole-program flag-slot state: which predicate the previous instruction
@@ -510,7 +511,7 @@ struct flag_state {
 };
 
 static bool
-apply_flag_slot_rule(const char *mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
+apply_flag_slot_rule(enum agx3_mnemonic mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
                      struct flag_state *state, const char **why)
 {
    const int field = flag_slot_field(mnemonic);
@@ -533,7 +534,7 @@ apply_flag_slot_rule(const char *mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
    if (slot == G17G_TRUE_SLOT) {
       /* Only the unconditional loop-entry push and the else flip read the
        * always-true slot, in G17G and G18G code alike. */
-      if (strcmp(mnemonic, "cndst") && strcmp(mnemonic, "cndef")) {
+      if (mnemonic != AGX3_MN_cndst && mnemonic != AGX3_MN_cndef) {
          *why = "always-true flag slot outside cndst/cndef";
          return false;
       }
@@ -614,6 +615,115 @@ relocate_branches(struct util_dynarray *out, const struct util_dynarray *map,
    return true;
 }
 
+/* Whole-program template cache for branch-free Ioto programs: caches the
+ * transcoded agx3d output and patches 32-bit immediate payloads in 8-byte
+ * agx3c ldimm instructions that re-encode to 6- or 10-byte agx3d ldimm
+ * instructions, avoiding repeated decode/compose on identical layouts. */
+#define IOTO_PCACHE_SIZE 32
+#define IOTO_PCACHE_MAX_IN 512
+#define IOTO_PCACHE_MAX_OUT 768
+#define IOTO_PCACHE_MAX_PATCHES 32
+
+static const uint64_t agx3c_ldimm_long_imm_mask =
+   (UINT64_C(0x7f) << 8) |
+   (UINT64_C(0x7f) << 25) |
+   (UINT64_C(0xf) << 33) |
+   (UINT64_C(0x3) << 42) |
+   (UINT64_C(0xf) << 48) |
+   (UINT64_C(0xff) << 52);
+
+static inline uint32_t
+agx3c_ldimm_long_extract(const uint8_t *p)
+{
+   uint64_t w;
+   memcpy(&w, p, sizeof(w));
+   return (uint32_t)(((w >> 8) & 0x7fu) |
+                     (((w >> 33) & 0xfu) << 7) |
+                     (((w >> 42) & 0x3u) << 11) |
+                     (((w >> 48) & 0xfu) << 13) |
+                     (((w >> 52) & 0xffu) << 17) |
+                     (((w >> 25) & 0x7fu) << 25));
+}
+
+struct ioto_pcache_patch {
+   uint16_t in_off;
+   uint16_t out_off;
+};
+
+struct ioto_pcache_entry {
+   uint16_t in_len;
+   uint16_t out_len;
+   uint16_t shader_gprs;
+   uint8_t api_program;
+   uint8_t patch_count;
+   uint8_t in_mask[IOTO_PCACHE_MAX_IN];
+   uint8_t in_masked[IOTO_PCACHE_MAX_IN];
+   uint8_t out_bytes[IOTO_PCACHE_MAX_OUT];
+   struct ioto_pcache_patch patches[IOTO_PCACHE_MAX_PATCHES];
+};
+
+struct ioto_pcache {
+   struct ioto_pcache_entry entries[IOTO_PCACHE_SIZE];
+   unsigned next;
+};
+
+/* Per-thread storage for the Ioto program cache (about 61 KiB). Only a
+ * pointer lives in static TLS; the cache is allocated on first use and freed
+ * on thread exit through tss_t. This file is linked into libgallium and
+ * libvulkan_asahi, which build with the initial-exec TLS model, and a
+ * dlopen() only gets glibc's small static TLS surplus, so a large
+ * _Thread_local array makes loading fail with "cannot allocate memory in
+ * static TLS block". Same scheme as agx3_binder.c. */
+static tss_t ioto_pcache_key;
+static once_flag ioto_pcache_once = ONCE_FLAG_INIT;
+static bool ioto_pcache_key_valid;
+static _Thread_local void *ioto_pcache_tls;
+
+static void
+ioto_pcache_key_init(void)
+{
+   ioto_pcache_key_valid =
+      tss_create(&ioto_pcache_key, free) == thrd_success;
+}
+
+static void *
+ioto_pcache_get(size_t size)
+{
+   void *cache = ioto_pcache_tls;
+   if (cache)
+      return cache;
+   call_once(&ioto_pcache_once, ioto_pcache_key_init);
+   if (!ioto_pcache_key_valid)
+      return NULL;
+   cache = calloc(1, size);
+   if (cache && tss_set(ioto_pcache_key, cache) != thrd_success) {
+      free(cache);
+      cache = NULL;
+   }
+   ioto_pcache_tls = cache;
+   return cache;
+}
+
+static bool
+ioto_pcache_match(const struct ioto_pcache_entry *e, const uint8_t *in,
+                  unsigned len)
+{
+   unsigned k = 0;
+   for (; k + 8 <= len; k += 8) {
+      uint64_t v, m, ref;
+      memcpy(&v, in + k, 8);
+      memcpy(&m, e->in_mask + k, 8);
+      memcpy(&ref, e->in_masked + k, 8);
+      if ((v & m) != ref)
+         return false;
+   }
+   for (; k < len; ++k) {
+      if ((in[k] & e->in_mask[k]) != e->in_masked[k])
+         return false;
+   }
+   return true;
+}
+
 static bool
 transcode(struct util_dynarray *binary, unsigned start,
           const struct agx3_transcode_ioto *ioto,
@@ -637,6 +747,48 @@ transcode(struct util_dynarray *binary, unsigned start,
 
    const unsigned len = binary->size - start;
    const uint8_t *in = (const uint8_t *)binary->data + start;
+
+   struct ioto_pcache *pcache = NULL;
+   if (ioto && !offset_count && !long_tile_reads && !fragment_stage &&
+       len > 0 && len <= IOTO_PCACHE_MAX_IN)
+      pcache = ioto_pcache_get(sizeof(*pcache));
+   const bool pcache_eligible = pcache != NULL;
+   if (pcache_eligible) {
+      for (unsigned e = 0; e < IOTO_PCACHE_SIZE; ++e) {
+         const struct ioto_pcache_entry *ce = &pcache->entries[e];
+         if (ce->in_len != len ||
+             ce->api_program != (uint8_t)ioto->api_program ||
+             ce->shader_gprs != (uint16_t)ioto->shader_gprs)
+            continue;
+         if (!ioto_pcache_match(ce, in, len))
+            continue;
+         bool patches_ok = true;
+         uint32_t patch_imms[IOTO_PCACHE_MAX_PATCHES];
+         for (unsigned p = 0; p < ce->patch_count; ++p) {
+            uint32_t imm = agx3c_ldimm_long_extract(in + ce->patches[p].in_off);
+            if (imm <= 0xffffu) {
+               patches_ok = false;
+               break;
+            }
+            patch_imms[p] = imm;
+         }
+         if (!patches_ok)
+            continue;
+         binary->size = start;
+         uint8_t *dst = util_dynarray_grow_bytes(binary, 1, ce->out_len);
+         memcpy(dst, ce->out_bytes, ce->out_len);
+         for (unsigned p = 0; p < ce->patch_count; ++p)
+            memcpy(dst + ce->patches[p].out_off + 2, &patch_imms[p], 4);
+         return true;
+      }
+   }
+
+   struct ioto_pcache_patch pcache_patches[IOTO_PCACHE_MAX_PATCHES];
+   unsigned pcache_patch_count = 0;
+   uint8_t pcache_mask[IOTO_PCACHE_MAX_IN];
+   if (pcache_eligible)
+      memset(pcache_mask, 0xff, len);
+
    struct util_dynarray out, map, branches;
    util_dynarray_init(&out, NULL);
    util_dynarray_init(&map, NULL);
@@ -658,30 +810,33 @@ transcode(struct util_dynarray *binary, unsigned start,
       trim_display(display, mnemonic, sizeof(mnemonic));
 
       uint64_t fields[AGX3_MAX_FIELDS];
+      const enum agx3_mnemonic shown = agx3_mnemonic_from_name(mnemonic);
       int32_t form =
-         agx3_decode(&agx3c_table, in + i, (unsigned)n, mnemonic, fields);
+         agx3_decode(&agx3c_table, in + i, (unsigned)n, shown, fields);
       /* As the witness-vector generator does: the display name is only a
-       * preference, some forms print under another name. */
-      if (form < 0)
-         form = agx3_decode(&agx3c_table, in + i, (unsigned)n, NULL, fields);
+       * preference, some forms print under another name. A name no table
+       * has was already decoded as any mnemonic. */
+      if (form < 0 && shown != AGX3_MN_NONE)
+         form = agx3_decode(&agx3c_table, in + i, (unsigned)n, AGX3_MN_NONE,
+                            fields);
       if (form < 0) {
          *why = "agx3c bytes do not decode to a field vector";
          goto fail;
       }
       /* Encode by the table's own name for the decoded form. */
-      const char *name = agx3c_table.forms[form].mnemonic;
+      const enum agx3_mnemonic name = agx3c_table.forms[form].mnemonic;
       if (helper_base_next) {
          /* The SR14 setup sequence indexes the USC-base helper table.
           * G18's AGX3D tables start at 0x200/0x400, twice the G17 bases.
           * Match this sequence rather than rewriting arbitrary immediates. */
-         if (strcmp(name, "ldimm") || fields[2] != 0 ||
+         if (name != AGX3_MN_ldimm || fields[2] != 0 ||
              (fields[14] != 0x100 && fields[14] != 0x200)) {
             *why = "unrecognized Ioto SR14 helper base";
             goto fail;
          }
          fields[14] *= 2;
       }
-      helper_base_next = ioto && !strcmp(name, "rld") && fields[21] == 14;
+      helper_base_next = ioto && name == AGX3_MN_rld && fields[21] == 14;
       if (!apply_g18g_rules(name, fields, ioto, fragment_stage, why) ||
           !apply_flag_slot_rule(name, fields, &flags, why))
          goto fail;
@@ -689,7 +844,7 @@ transcode(struct util_dynarray *binary, unsigned start,
        * single-sample mixed-format fragments take the long LLDCol form with
        * f79 = 2, inside the fragment's 0x200 entry and final release; the
        * packer validated every read of such a program. */
-      if (long_tile_reads && !strcmp(name, "lldcol") && fields[51] == 1 &&
+      if (long_tile_reads && name == AGX3_MN_lldcol && fields[51] == 1 &&
           fields[43] == 1)
          fields[79] = 2;
 
@@ -697,7 +852,7 @@ transcode(struct util_dynarray *binary, unsigned start,
 
       uint8_t bytes[2 * AGX3_MAX_WORDS];
       int32_t dform;
-      const bool branch = !strcmp(name, "b") || !strcmp(name, "bn");
+      const bool branch = name == AGX3_MN_b || name == AGX3_MN_bn;
       if (branch) {
          /* Encode with a zero displacement now, the real one once every
           * target has its agx3d offset. */
@@ -727,6 +882,24 @@ transcode(struct util_dynarray *binary, unsigned start,
       if (agx3d_instr_length(bytes, size, NULL) != (signed)size) {
          *why = "agx3d encoding disagrees with the agx3d length rule";
          goto fail;
+      }
+      if (pcache_eligible && !branch && !helper_base_next &&
+          flags.pending < 0 && !flags.folded && n == 8 &&
+          name == AGX3_MN_ldimm && fields[14] > 0xffffu &&
+          ((size == 6 && (bytes[0] & 0x7fu) == 0x11u) ||
+           (size == 10 && (bytes[0] & 0x7fu) == 0x51u)) &&
+          pcache_patch_count < IOTO_PCACHE_MAX_PATCHES) {
+         uint32_t out_imm;
+         memcpy(&out_imm, bytes + 2, 4);
+         if (agx3c_ldimm_long_extract(in + i) == (uint32_t)fields[14] &&
+             out_imm == (uint32_t)fields[14]) {
+            uint64_t m = ~agx3c_ldimm_long_imm_mask;
+            memcpy(pcache_mask + i, &m, 8);
+            pcache_patches[pcache_patch_count++] = (struct ioto_pcache_patch){
+               .in_off = (uint16_t)i,
+               .out_off = (uint16_t)out.size,
+            };
+         }
       }
       memcpy(util_dynarray_grow_bytes(&out, 1, size), bytes, size);
       i += n;
@@ -764,6 +937,24 @@ transcode(struct util_dynarray *binary, unsigned start,
             break;
          }
       }
+   }
+
+   if (pcache_eligible && !branches.size && flags.pending < 0 &&
+       !flags.folded && out.size <= IOTO_PCACHE_MAX_OUT) {
+      struct ioto_pcache_entry *ce =
+         &pcache->entries[pcache->next++ % IOTO_PCACHE_SIZE];
+      ce->in_len = (uint16_t)len;
+      ce->out_len = (uint16_t)out.size;
+      ce->shader_gprs = (uint16_t)ioto->shader_gprs;
+      ce->api_program = (uint8_t)ioto->api_program;
+      ce->patch_count = (uint8_t)pcache_patch_count;
+      memcpy(ce->in_mask, pcache_mask, len);
+      for (unsigned b = 0; b < len; ++b)
+         ce->in_masked[b] = in[b] & pcache_mask[b];
+      memcpy(ce->out_bytes, out.data, out.size);
+      if (pcache_patch_count)
+         memcpy(ce->patches, pcache_patches,
+                pcache_patch_count * sizeof(pcache_patches[0]));
    }
 
    binary->size = start;
@@ -805,4 +996,56 @@ agx3_transcode_agx3d_ioto(struct util_dynarray *binary, unsigned start,
 {
    return ioto && transcode(binary, start, ioto, NULL, 0, NULL, false, why,
                             fail_offset);
+}
+
+bool
+agx3_transcode_agx3d_ioto_with_offsets(struct util_dynarray *binary,
+                                       unsigned start,
+                                       const struct agx3_transcode_ioto *ioto,
+                                       unsigned *offsets, unsigned count,
+                                       const char **why, unsigned *fail_offset)
+{
+   return ioto && transcode(binary, start, ioto, offsets, count, NULL, false,
+                            why, fail_offset);
+}
+
+int
+agx3d_ioto_find_ldimm_u32(const uint8_t *code, size_t len, uint32_t want,
+                          uint16_t *out_offset)
+{
+   if (!code && len)
+      return -1;
+
+   int matches = 0;
+   uint16_t found_off = 0;
+   size_t off = 0;
+
+   while (off < len) {
+      const signed n = agx3d_instr_length(code + off, len - off, NULL);
+      if (n <= 0 || (size_t)n > len - off)
+         return -1;
+
+      if (n == 6 || n == 10) {
+         uint64_t fields[AGX3_MAX_FIELDS];
+         if (agx3_decode(&agx3d_table, code + off, (unsigned)n, AGX3_MN_ldimm,
+                         fields) >= 0 &&
+             fields[14] == (uint64_t)want) {
+            const uint8_t op = code[off] & 0x7fu;
+            const bool verbatim_at_2 =
+               (n == 6 && op == 0x11u) || (n == 10 && op == 0x51u);
+            uint32_t imm = 0;
+            memcpy(&imm, code + off + 2, sizeof(imm));
+            if (!verbatim_at_2 || imm != want || off + 2 > UINT16_MAX)
+               return -1;
+            found_off = (uint16_t)(off + 2);
+            matches++;
+         }
+      }
+
+      off += (size_t)n;
+   }
+
+   if (matches == 1 && out_offset)
+      *out_offset = found_off;
+   return matches;
 }

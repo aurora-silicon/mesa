@@ -50,6 +50,22 @@ VkFormatFeatureFlags2
 hk_get_image_format_features(struct hk_physical_device *pdevice,
                              VkFormat format, VkImageTiling tiling);
 
+/* An AX03 plane (hk_ax03.c): the compressed payload and metadata in the
+ * memory binding, decoded into the plane's linear layout at addr. */
+struct hk_ax03_plane {
+   bool enabled;
+   bool uv;
+   uint32_t cols, rows, meta_cols, meta_rows;
+   uint32_t out_w, out_h;
+   /* Payload region, then the metadata region right after it. */
+   uint64_t data_size_B;
+   uint64_t meta_size_B;
+   /* DRM row pitch of the import, nominal: reported, never used. */
+   uint64_t pitch_B;
+   /* Bound address of the payload region, 0 while unbound. */
+   uint64_t src_addr;
+};
+
 struct hk_image_plane {
    struct ail_layout layout;
 
@@ -61,14 +77,20 @@ struct hk_image_plane {
    /* Bytes of that VA counted in hk_device::sparse_scratch_B. */
    uint64_t sparse_scratch_B;
 
-   /* For host image copy */
-   void *map;
+   /* For host image copy: the memory bound to this plane and the plane's
+    * offset in its BO. The copies go through the memory's copy mapping
+    * (hk_image_plane_map()).
+    */
+   struct hk_device_memory *mem;
+   uint64_t bo_offset_B;
    uint32_t rem;
 
    /* If the image has sparse residency, its residency is tracked in this
     * secondary page table. Otherwise, this map is NULL.
     */
    struct agx_bo *sparse_map;
+
+   struct hk_ax03_plane ax03;
 
    /* The address texture descriptors give the sparse map: its own, or for
     * VK_EXT_descriptor_buffer capture/replay a mapping of it at an address
@@ -103,6 +125,11 @@ struct hk_image {
     * work reads what it holds only through an image.
     */
    bool swapchain_memory;
+
+   /* An AX03 import (hk_ax03.c): the planes' addresses point into this
+    * driver-owned shadow, which a queue family acquire decodes into. */
+   bool ax03;
+   struct agx_bo *ax03_shadow;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
@@ -119,17 +146,13 @@ hk_image_base_address(const struct hk_image *image, uint8_t plane)
    return hk_image_plane_base_address(&image->planes[plane]);
 }
 
-/* Sparse images have dynamically bound sub-page VA backing outside this
- * contiguous primary-write contract. Non-sparse VK_IMAGE_CREATE_ALIAS_BIT
- * images (including WSI swapchain images from wsi_configure_image) still bind
- * a known contiguous GPU VA span (plane->addr, plane->layout.size_B) that KMD
- * resolves directly. */
 static inline bool
 hk_primary_image_ambiguous(const struct hk_image *image)
 {
    return image->vk.create_flags &
       (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
-       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT);
+       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_ALIAS_BIT |
+       VK_IMAGE_CREATE_DISJOINT_BIT);
 }
 
 /* The GPU VA range [*lo, *hi) covering every bound plane of the image. Empty
@@ -275,19 +298,19 @@ hk_agx2_packed_float_copy(enum agx_chip chip, VkFormat format)
 /* Whether end-of-tile programs store R11G11B10F through its own class, under
  * the lane class of packed 32-bit formats (see hk_eot_key_format()), rather
  * than as the raw tile word through an R32_UINT PBE. The stored bytes are the
- * same. The reason is the end-of-tile PBE of the G17P profile: when an
+ * same. The reason is the end-of-tile PBE of the HAL200 profile: when an
  * end-of-tile program resolves a multisampled tile into its single-sample
  * target, only this class averages the packed fields. Through the raw 32-bit
  * class no resolved pixel is its samples' mean, and the wrong value changes
  * from run to run (aurora-r11g11b10f 2, res-eot). It is also the only class
- * that could write the format compressed. The PBE is the same on every G17P
- * SoC, so all of them take it: measured on the M4 Pro (since c724930c) and
- * the M4 Max; the A18 Pro has the same PBE classes and has not been measured.
+ * that could write the format compressed. The PBE is shared across native
+ * HAL200 SoCs (G17P and G16G), so all of them take it: measured on M4 (G16G),
+ * M4 Pro (since c724930c), and M4 Max, and shared by A18 Pro.
  * M5 already stores the format in its own class (agx_rt0_pbe_format()). */
 static inline bool
 hk_eot_r11g11b10_own_class(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G17P;
+   return agx_chip_native_agx3(dev->chip);
 }
 
 /* The format an end-of-tile PBE stores a target through. */
@@ -320,6 +343,36 @@ hk_depth_stencil_plane_format(VkFormat format, unsigned plane)
       format == VK_FORMAT_D16_UNORM_S8_UINT ? VK_FORMAT_D16_UNORM : VK_FORMAT_D32_SFLOAT;
 }
 
+static inline bool
+hk_depth_bias_is_int(VkFormat depth_format,
+                     VkDepthBiasRepresentationEXT representation)
+{
+   return representation ==
+             VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT ||
+          representation == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT ||
+          hk_depth_stencil_plane_format(depth_format, 0) == VK_FORMAT_D16_UNORM;
+}
+
+/*
+ * Based somewhat on the calculation in the PowerVR driver, and mostly trial &
+ * error to pass CTS. This is a mess.
+ */
+static inline float
+hk_depth_bias_factor(VkFormat format, bool exact,
+                     VkDepthBiasRepresentationEXT representation)
+{
+   if (representation == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT) {
+      return 1.0f;
+   } else if (hk_depth_stencil_plane_format(format, 0) == VK_FORMAT_D16_UNORM) {
+      return exact ? (1 << 16) : (1 << 15);
+   } else if (representation ==
+              VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT) {
+      return exact ? (1ull << 24) : (1ull << 23);
+   } else {
+      return 1.0f;
+   }
+}
+
 static inline uint8_t
 hk_image_aspects_to_plane(const struct hk_image *image,
                           VkImageAspectFlags aspectMask)
@@ -350,12 +403,47 @@ hk_image_aspects_to_plane(const struct hk_image *image,
 struct agx_device;
 bool hk_can_compress_format(const struct agx_device *dev, VkFormat format);
 
-/* DRM_FORMAT_MOD_APPLE_INTERCHANGE: G17P-only, single-level,
- * single-layer, single-sample 2D colour images of the 32-bit RGBA formats
- * the display coprocessor scans out.  pNext may be NULL (format queries). */
+/* DRM_FORMAT_MOD_APPLE_INTERCHANGE: single-level, single-layer,
+ * single-sample 2D colour images of the 32-bit 8-bit and 10-bit RGB/RGBA
+ * formats the display coprocessor scans out, gated by
+ * AGX_CAP_GEN9_INTERCHANGE. pNext may be NULL (format queries). */
 bool hk_interchange_format(const struct agx_device *dev, VkFormat format);
 
+/* Bytes of the memory binding a plane covers: its layout, or for an AX03
+ * plane its payload and metadata. */
+static inline uint64_t
+hk_ax03_plane_size_B(const struct hk_image_plane *plane)
+{
+   return plane->ax03.enabled
+             ? plane->ax03.data_size_B + plane->ax03.meta_size_B
+             : plane->layout.size_B;
+}
+
+/* AX03 video imports with DRM_FORMAT_MOD_APPLE_INTERCHANGE. */
+struct hk_device;
+struct hk_device_memory;
 struct hk_cmd_buffer;
+bool hk_ax03_format(const struct agx_device *dev, VkFormat format);
+VkFormatFeatureFlags2 hk_ax03_features(VkFormatFeatureFlags2 optimal);
+bool hk_ax03_supported(const struct agx_device *dev, VkFormat format,
+                       VkImageType type, VkImageCreateFlags flags,
+                       VkImageUsageFlags usage);
+VkResult hk_ax03_image_init(
+   struct hk_device *dev, struct hk_image *image, const VkImageCreateInfo *info,
+   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_info);
+VkResult hk_ax03_image_create_shadow(struct hk_device *dev,
+                                     struct hk_image *image);
+void hk_ax03_image_finish(struct hk_device *dev, struct hk_image *image);
+bool hk_ax03_plane_bind(struct hk_image_plane *plane,
+                        struct hk_device_memory *mem,
+                        uint64_t memory_offset_B);
+bool hk_ax03_barrier_acquires(const struct hk_cmd_buffer *cmd,
+                              const VkImageMemoryBarrier2 *bar);
+void hk_ax03_record_decode(struct hk_cmd_buffer *cmd, struct hk_image *image);
+
 void hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                     enum pipe_format view_format, const uint32_t *clear_value,
                     const VkImageSubresourceRange *range, bool whole_3d);
+void hk_init_zero_compressed_image(struct hk_cmd_buffer *cmd,
+                                   struct hk_image *image,
+                                   const VkImageSubresourceRange *range);

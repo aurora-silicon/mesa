@@ -59,11 +59,22 @@ msb64(nir_builder *b, nir_def *p)
                     nir_ufind_msb(b, lo));
 }
 
-/* p * 2^e rounded to nearest even, as FP32 bits with the given sign bit.
- * Requires 0 < p < 2^63. */
+/* Whether the shader declares RoundingModeRTZ(32). agx_nir_lower_fp32_rtz()
+ * runs after this pass and lowers the native operations kept here, but not
+ * the exact integer paths, so those round toward zero themselves. */
+static bool
+rounds_toward_zero(nir_builder *b)
+{
+   return nir_is_rounding_mode_rtz(
+      b->shader->info.float_controls_execution_mode, 32);
+}
+
+/* p * 2^e rounded to nearest even, or toward zero under RoundingModeRTZ(32),
+ * as FP32 bits with the given sign bit. Requires 0 < p < 2^63. */
 static nir_def *
 round_pack(nir_builder *b, nir_def *sign, nir_def *p, nir_def *e)
 {
+   const bool rtz = rounds_toward_zero(b);
    nir_def *lo = nir_unpack_64_2x32_split_x(b, p);
    nir_def *n = msb64(b, p);
 
@@ -84,23 +95,27 @@ round_pack(nir_builder *b, nir_def *sign, nir_def *p, nir_def *e)
 
    nir_def *s = nir_umin_imm(b, shift, 63);
    nir_def *q = nir_ushr(b, p, s);
-   nir_def *rem = nir_isub(b, p, nir_ishl(b, q, s));
-   nir_def *half =
-      nir_ishl(b, nir_imm_int64(b, 1), nir_iadd_imm(b, nir_umax_imm(b, s, 1), -1));
-   nir_def *odd = nir_ine_imm(b, nir_iand_imm(b, nir_u2u32(b, q), 1), 0);
-   nir_def *up = nir_ior(b, nir_ult(b, half, rem),
-                         nir_iand(b, nir_ieq(b, rem, half), odd));
-   up = nir_iand(b, up, nir_ine_imm(b, s, 0));
-   nir_def *q_right = nir_iadd(b, nir_u2u32(b, q), nir_b2i32(b, up));
+   nir_def *q_right = nir_u2u32(b, q);
+   if (!rtz) {
+      nir_def *rem = nir_isub(b, p, nir_ishl(b, q, s));
+      nir_def *half = nir_ishl(b, nir_imm_int64(b, 1),
+                               nir_iadd_imm(b, nir_umax_imm(b, s, 1), -1));
+      nir_def *odd = nir_ine_imm(b, nir_iand_imm(b, q_right, 1), 0);
+      nir_def *up = nir_ior(b, nir_ult(b, half, rem),
+                            nir_iand(b, nir_ieq(b, rem, half), odd));
+      up = nir_iand(b, up, nir_ine_imm(b, s, 0));
+      q_right = nir_iadd(b, q_right, nir_b2i32(b, up));
+   }
    /* Shifted out entirely: below half of 2^-149, since p < 2^63. */
    q_right = nir_bcsel(b, nir_ilt(b, nir_imm_int(b, 63), shift),
                        nir_imm_int(b, 0), q_right);
 
    nir_def *bits = nir_iadd(
       b, base, nir_bcsel(b, nir_ilt_imm(b, shift, 0), q_left, q_right));
-   /* A carry out of the largest exponent also reaches infinity. */
+   /* A carry out of the largest exponent also reaches infinity. Toward zero,
+    * nothing carries and an overflow stops at the largest finite value. */
    bits = nir_bcsel(b, nir_ilt(b, nir_imm_int(b, 254), biased),
-                    nir_imm_int(b, 0x7f800000), bits);
+                    nir_imm_int(b, rtz ? 0x7f7fffff : 0x7f800000), bits);
    return nir_ior(b, bits, sign);
 }
 
@@ -148,12 +163,25 @@ exact_add(nir_builder *b, nir_def *x, nir_def *y, nir_def *native)
    nir_def *sum = round_pack(
       b, sign, nir_bcsel(b, zero, nir_imm_int64(b, 1), mag),
       nir_iadd_imm(b, emin, -150));
-   /* Cancellation to zero is +0 when rounding to nearest. */
+   /* Cancellation to zero is +0 when rounding to nearest or toward zero. */
    sum = nir_bcsel(b, zero, nir_imm_int(b, 0), sum);
 
    /* Past 38 exponents apart the smaller one is below half an ulp of the
     * larger, which is normal and which the native sum already returns. */
-   return nir_bcsel(b, nir_ilt(b, nir_imm_int(b, 38), d), native, sum);
+   nir_def *far = native;
+   if (rounds_toward_zero(b)) {
+      /* Toward zero, a nonzero smaller one of the opposite sign takes the
+       * larger one an ulp toward zero instead. The native sum flushes that
+       * smaller one, a denormal here, even once agx_nir_lower_fp32_rtz()
+       * has lowered it. */
+      nir_def *x_big = nir_ilt(b, ey, ex);
+      nir_def *big = nir_bcsel(b, x_big, x, y);
+      nir_def *small = nir_bcsel(b, x_big, y, x);
+      nir_def *step =
+         nir_iand(b, nir_inot(b, same), nir_inot(b, is_zero(b, small)));
+      far = nir_bcsel(b, step, nir_iadd_imm(b, big, -1), big);
+   }
+   return nir_bcsel(b, nir_ilt(b, nir_imm_int(b, 38), d), far, sum);
 }
 
 static nir_def *
@@ -235,7 +263,8 @@ exact_fma(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
    /* Align the smaller one; bits shifted out leave a sticky bit 0. Bits are
     * lost only 15 or more exponents apart, so the result then keeps 60 bits
     * and its rounding point is far above bit 0. As the larger one is even,
-    * the sticky bit gives the same rounding as the bits it replaces. */
+    * the sticky bit gives the same rounding as the bits it replaces, to
+    * nearest or toward zero. */
    nir_def *d = nir_umin_imm(b, nir_iabs(b, nir_isub(b, tp, tz)), 63);
    nir_def *shifted = nir_ushr(b, small, d);
    small = nir_ior(b, shifted,
@@ -253,7 +282,8 @@ exact_fma(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
    nir_def *zero = nir_ieq_imm(b, mag, 0);
    nir_def *r = round_pack(b, sign, nir_bcsel(b, zero, nir_imm_int64(b, 1), mag),
                            nir_iadd_imm(b, nir_bcsel(b, p_big, tp, tz), -61));
-   /* An exact zero is -0 only for -0 plus -0, when rounding to nearest. */
+   /* An exact zero is -0 only for -0 plus -0, when rounding to nearest or
+    * toward zero. */
    return nir_bcsel(b, zero, nir_iand(b, sign_p, sign_z), r);
 }
 
@@ -294,12 +324,47 @@ lower_fma(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
    return nir_bcsel(b, inf_denorm, nir_fadd(b, inf, z), result);
 }
 
+static nir_def *
+is_nan(nir_builder *b, nir_def *x)
+{
+   return nir_ult(b, nir_imm_int(b, 0x7f800000u),
+                  nir_iand_imm(b, x, 0x7fffffffu));
+}
+
 /* The order of x as an unsigned integer, for x not NaN; -0 sorts below +0. */
 static nir_def *
 order_key(nir_builder *b, nir_def *x)
 {
    return nir_bcsel(b, nir_ilt_imm(b, x, 0), nir_inot(b, x),
                     nir_ixor(b, x, nir_imm_int(b, 0x80000000u)));
+}
+
+/* Hardware fmin/fmax (fcmpsel) can flush denormal operands during comparison
+ * on AGX3B chips (such as G15/G16). Compare denormal cases as ordered integers
+ * while preserving IEEE 754 minNum/maxNum NaN semantics (returning the non-NaN
+ * operand) and signed-zero ordering (-0 < +0). */
+static nir_def *
+lower_minmax(nir_builder *b, nir_op op, nir_def *x, nir_def *y)
+{
+   const bool is_max = op == nir_op_fmax || op == nir_op_fmax_agx;
+   nir_def *native = nir_build_alu2(b, op, x, y);
+   nir_def *kx = order_key(b, x);
+   nir_def *ky = order_key(b, y);
+   nir_def *take_x = is_max ? nir_uge(b, kx, ky) : nir_uge(b, ky, kx);
+   nir_def *ordered = nir_bcsel(b, take_x, x, y);
+   nir_def *exact = nir_bcsel(b, is_nan(b, x), y,
+                              nir_bcsel(b, is_nan(b, y), x, ordered));
+   return nir_bcsel(b, nir_ior(b, is_denorm(b, x), is_denorm(b, y)), exact,
+                    native);
+}
+
+/* fsat lowers to fadd.sat(x, -0.0), which flushes positive denormals to 0. */
+static nir_def *
+lower_fsat(nir_builder *b, nir_def *x)
+{
+   nir_def *native = nir_fsat(b, x);
+   nir_def *exact = nir_bcsel(b, nir_ilt_imm(b, x, 0), nir_imm_int(b, 0), x);
+   return nir_bcsel(b, is_denorm(b, x), exact, native);
 }
 
 /* Float comparisons flush denormal operands, so compare them as integers. */
@@ -372,6 +437,16 @@ lower(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
    case nir_op_fneu:
       r = lower_compare(b, alu->op, nir_ssa_for_alu_src(b, alu, 0),
                         nir_ssa_for_alu_src(b, alu, 1));
+      break;
+   case nir_op_fmin:
+   case nir_op_fmax:
+   case nir_op_fmin_agx:
+   case nir_op_fmax_agx:
+      r = lower_minmax(b, alu->op, nir_ssa_for_alu_src(b, alu, 0),
+                       nir_ssa_for_alu_src(b, alu, 1));
+      break;
+   case nir_op_fsat:
+      r = lower_fsat(b, nir_ssa_for_alu_src(b, alu, 0));
       break;
    case nir_op_fsign: {
       /* A denormal has the sign of a nonzero value. */

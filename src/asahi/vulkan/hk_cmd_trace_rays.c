@@ -10,7 +10,7 @@
  * indirect forms let one GPU invocation fill in the launch size, because that
  * is the only part that is not known until the command executes.
  *
- * Elsewhere a pipeline is one megakernel; on M5 it has one kernel per
+ * Elsewhere a pipeline is one megakernel; on G17P and M5 it has one kernel per
  * ray-generation group.  Which group a trace runs
  * is named by the raygen shader binding table record, and that record is
  * application memory whose contents are only required to be valid when the
@@ -69,7 +69,7 @@ hk_trace_rays_record(const VkStridedDeviceAddressRegionKHR *raygen,
 static struct hk_ray_tracing_pipeline *
 hk_bound_rt_pipeline(struct hk_cmd_buffer *cmd)
 {
-   struct hk_ray_tracing_pipeline *pipeline = cmd->state.rt.pipeline;
+   struct hk_ray_tracing_pipeline *pipeline = cmd->rt.pipeline;
 
    if (pipeline == NULL ||
        (pipeline->shader == NULL && pipeline->kernel_count == 0)) {
@@ -84,7 +84,7 @@ hk_bound_rt_pipeline(struct hk_cmd_buffer *cmd)
 }
 
 /* The one kernel a trace dispatches without a GPU-side selection: the
- * megakernel, or the only per-raygen kernel of an M5 pipeline. */
+ * megakernel, or the only per-raygen kernel of a G17P/M5 pipeline. */
 static struct hk_api_shader *
 hk_rt_single_kernel(const struct hk_ray_tracing_pipeline *pipeline)
 {
@@ -141,11 +141,13 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    words[0] = 0x60000000; /* the empty barrier slot Metal leads a record with */
    words[12] = 0x80000000; /* Stream Return */
 
+   hk_primary_private_begin(cmd, true);
    libagx_trace_rays_select_launch(cmd, agx_1d(1), AGX_BARRIER_ALL,
                                    record_addr, record_dims_addr, groups.gpu,
                                    dims_addr, handles_addr, templates.gpu,
                                    slot.gpu, count,
                                    HK_RT_WORKGROUP_SIZE_X_LOG2);
+   hk_primary_private_end(cmd);
 
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
    if (!cs)
@@ -209,10 +211,12 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
    if (!groups_addr)
       return;
 
+   hk_primary_private_begin(cmd, true);
    libagx_trace_rays_select_setup(cmd, agx_1d(1), AGX_BARRIER_ALL, record_addr,
                                   record_dims_addr, groups_addr, dims_addr,
                                   handles_addr, count,
                                   HK_RT_WORKGROUP_SIZE_X_LOG2);
+   hk_primary_private_end(cmd);
 
    /* Exactly one kernel gets threadgroups; the others are empty dispatches. */
    for (uint32_t k = 0; k < count; ++k) {
@@ -234,6 +238,7 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
                    uint32_t width, uint32_t height, uint32_t depth)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    struct hk_ray_tracing_pipeline *pipeline = hk_bound_rt_pipeline(cmd);
    if (!pipeline)
@@ -241,6 +246,19 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
 
    if (width == 0 || height == 0 || depth == 0)
       return;
+
+   /* Guard against launches exceeding maxRayDispatchInvocationCount (1 << 30),
+    * which would otherwise wrap 32-bit global_size or hang/TDR the GPU. */
+   const uint64_t max_rays = UINT64_C(1) << 30;
+   const uint64_t wh = (uint64_t)width * (uint64_t)height;
+   if (wh > max_rays || wh * (uint64_t)depth > max_rays)
+      return;
+
+   const bool isolate_huge =
+      hk_cmd_buffer_device(cmd)->dev.is_d3dkmt &&
+      (wh * (uint64_t)depth) >= (UINT64_C(1) << 24);
+   if (isolate_huge && cmd->current_cs.cs && !cmd->sync.pin_cs)
+      hk_cmd_buffer_end_compute(cmd);
 
    const VkTraceRaysIndirectCommand2KHR record = hk_trace_rays_record(
       pRaygenShaderBindingTable, pMissShaderBindingTable,
@@ -257,6 +275,8 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
        * execution-time work. */
       hk_trace_rays_select_and_dispatch(cmd, pipeline, record_addr, 0,
                                         record_addr + HK_RT_CMD_WIDTH);
+      if (isolate_huge && cmd->current_cs.cs && !cmd->sync.pin_cs)
+         hk_cmd_buffer_end_compute(cmd);
       return;
    }
 
@@ -278,6 +298,8 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
    hk_cmd_dispatch_rays(cmd, hk_rt_single_kernel(pipeline), record_addr,
                         group_count_addr,
                         agx_3d(groups[0], groups[1], groups[2]));
+   if (isolate_huge && cmd->current_cs.cs && !cmd->sync.pin_cs)
+      hk_cmd_buffer_end_compute(cmd);
 }
 
 /*
@@ -303,9 +325,11 @@ hk_trace_rays_indirect(struct hk_cmd_buffer *cmd,
    if (!group_count_addr)
       return;
 
+   hk_primary_private_begin(cmd, true);
    libagx_trace_rays_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
                                     record_dims_addr, group_count_addr,
                                     dims_addr, HK_RT_WORKGROUP_SIZE_X_LOG2);
+   hk_primary_private_end(cmd);
 
    hk_cmd_dispatch_rays(cmd, hk_rt_single_kernel(pipeline), record_addr,
                         group_count_addr, agx_grid_indirect(group_count_addr));
@@ -321,6 +345,7 @@ hk_CmdTraceRaysIndirectKHR(
    VkDeviceAddress indirectDeviceAddress)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    struct hk_ray_tracing_pipeline *pipeline = hk_bound_rt_pipeline(cmd);
    if (!pipeline)
@@ -347,6 +372,7 @@ hk_CmdTraceRaysIndirect2KHR(VkCommandBuffer commandBuffer,
                             VkDeviceAddress indirectDeviceAddress)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    struct hk_ray_tracing_pipeline *pipeline = hk_bound_rt_pipeline(cmd);
    if (!pipeline)
