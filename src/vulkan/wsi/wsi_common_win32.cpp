@@ -27,6 +27,7 @@
 #include <string.h>
 
 #include "util/cnd_monotonic.h"
+#include "util/u_debug.h"
 #include "util/timespec.h"
 #include "util/u_thread.h"
 #include "vk_format.h"
@@ -712,10 +713,24 @@ wsi_create_d3d11_image_mem(const struct wsi_swapchain *drv_chain,
 
    const uint32_t width = info->create.extent.width;
    const uint32_t height = info->create.extent.height;
-   const uint32_t bpp = vk_format_get_blocksize(info->create.format);
-   const uint32_t raw_pitch = width * bpp;
-   const uint32_t row_pitch =
-      (bpp == 4u && (raw_pitch & 15u) != 0u) ? ((raw_pitch + 127u) & ~127u) : raw_pitch;
+
+   /* The D3D11 driver lays the shared texture out the way its own Vulkan
+    * backend lays out an OPTIMAL image of this shape (DXVK over this same
+    * driver: GPU-tiled, uncompressed, since neither an external-memory image
+    * nor a runtime-owned one is compressed). Importing it LINEAR made Vulkan
+    * write rows into memory D3D11 reads as 32x32 tiles, so every presented
+    * frame reached the desktop tile-shuffled. MESA_VK_WSI_D3D11_LINEAR_SHARED=1
+    * restores the linear import for a D3D11 driver whose shared textures are
+    * linear. */
+   const bool linear_shared =
+      debug_get_bool_option("MESA_VK_WSI_D3D11_LINEAR_SHARED", false);
+   uint32_t row_pitch = 0;
+   if (linear_shared) {
+      const uint32_t bpp = vk_format_get_blocksize(info->create.format);
+      const uint32_t raw_pitch = width * bpp;
+      row_pitch = (bpp == 4u && (raw_pitch & 15u) != 0u)
+                     ? ((raw_pitch + 127u) & ~127u) : raw_pitch;
+   }
 
    D3D11_TEXTURE2D_DESC td = {};
    td.Width = width;
@@ -766,7 +781,8 @@ wsi_create_d3d11_image_mem(const struct wsi_swapchain *drv_chain,
    blit_create.pNext = &blit_wsi;
    blit_create.flags &= ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
                           VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
-   blit_create.tiling = VK_IMAGE_TILING_LINEAR;
+   blit_create.tiling =
+      linear_shared ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
    blit_create.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
    blit_create.initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 
