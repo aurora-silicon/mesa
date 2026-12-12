@@ -38,7 +38,7 @@ clean(nir_shader *s)
    nir_validate_shader(s, "uniform_affine_bcsel test");
 }
 
-TEST(UniformAffineBcsel, FoldsUniformSelectAndAbsorbsTrailingScale)
+TEST(UniformAffineBcsel, FoldsUniformSelectBeforeTrailingScale)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options, "affine");
@@ -58,11 +58,14 @@ TEST(UniformAffineBcsel, FoldsUniformSelectAndAbsorbsTrailingScale)
    EXPECT_TRUE(agx_nir_opt_uniform_affine_bcsel(b.shader));
    clean(b.shader);
 
-   /* fadd + fmul(0.5) + bcsel + fmul(u_scale) collapse into one divergent ffma. */
+   /* The condition moves to the two coefficients. Keep both scales after
+    * the sum so that cancellation happens before either multiplication.
+    */
    EXPECT_EQ(count_divergent_alu(b.shader, nir_op_bcsel), 0u);
-   EXPECT_EQ(count_divergent_alu(b.shader, nir_op_fadd), 0u);
-   EXPECT_EQ(count_divergent_alu(b.shader, nir_op_fmul), 0u);
-   EXPECT_EQ(count_divergent_alu(b.shader, nir_op_ffma), 1u);
+   EXPECT_EQ(count_divergent_alu(b.shader, nir_op_fadd), 1u);
+   EXPECT_EQ(count_divergent_alu(b.shader, nir_op_fmul), 2u);
+   EXPECT_EQ(count_divergent_alu(b.shader, nir_op_ffma), 0u);
+   ralloc_free(b.shader);
 }
 
 TEST(UniformAffineBcsel, CascadesNestedUniformSelects)
@@ -250,6 +253,128 @@ build_identity_select(affine_case *c, nir_def *x, arm_kind kind,
 static const arm_kind all_arms[] = {ARM_FADD, ARM_FMUL, ARM_FFMA,
                                     ARM_FADD_FMUL};
 
+TEST(UniformAffineBcsel, PreservesCancellationBeforeScaling)
+{
+   /* Rounding -3 * 0.1 before the add would leave -2^-27 instead of zero.
+    * Evaluate the transformed NIR with lane 3 after matching divergent x.
+    */
+   for (bool fused : {false, true}) {
+      for (bool scale_first : {false, true}) {
+         affine_case c = make_case("cancel_scale");
+         nir_builder *b = &c.b;
+         nir_def *lane = nir_load_local_invocation_index(b);
+         nir_def *x = nir_u2f32(b, lane);
+         nir_def *sum = fused ? nir_ffma(b, x, nir_imm_float(b, 2.0f), c.bias)
+                              : nir_fadd(b, x, c.bias);
+         nir_def *out =
+            scale_first ? nir_fmul(b, c.scale, sum) : nir_fmul(b, sum, c.scale);
+         nir_intrinsic_instr *st = nir_store_global(b, out, c.ptr);
+
+         EXPECT_FALSE(agx_nir_opt_uniform_affine_bcsel(b->shader));
+         b->cursor = nir_before_impl(b->impl);
+         nir_def_replace(lane, nir_imm_int(b, 3));
+         nir_def_replace(c.bias, nir_imm_float(b, fused ? -6.0f : -3.0f));
+         nir_def_replace(c.scale, nir_imm_float(b, 0.1f));
+         clean(b->shader);
+         ASSERT_TRUE(nir_src_is_const(st->src[0]));
+         EXPECT_EQ(nir_src_as_uint(st->src[0]), 0u);
+         ralloc_free(b->shader);
+      }
+   }
+}
+
+TEST(UniformAffineBcsel, SelectsBiasBeforeScaling)
+{
+   for (bool identity_on_true : {false, true}) {
+      for (bool flag : {false, true}) {
+         affine_case c = make_case("cancel_select");
+         nir_builder *b = &c.b;
+         nir_def *lane = nir_load_local_invocation_index(b);
+         nir_def *x = nir_u2f32(b, lane);
+         nir_def *sel =
+            build_identity_select(&c, x, ARM_FADD_FMUL, identity_on_true);
+         nir_intrinsic_instr *st = nir_store_global(b, sel, c.ptr);
+
+         ASSERT_TRUE(agx_nir_opt_uniform_affine_bcsel(b->shader));
+         EXPECT_EQ(count_divergent_alu(b->shader, nir_op_bcsel), 0u);
+         b->cursor = nir_before_impl(b->impl);
+         nir_def_replace(lane, nir_imm_int(b, 3));
+         nir_def_replace(c.cond, nir_imm_bool(b, flag));
+         nir_def_replace(c.bias, nir_imm_float(b, -3.0f));
+         nir_def_replace(c.scale, nir_imm_float(b, 0.1f));
+         clean(b->shader);
+         ASSERT_TRUE(nir_src_is_const(st->src[0]));
+         EXPECT_EQ(nir_src_as_uint(st->src[0]),
+                   flag == identity_on_true ? fui(3.0f) : 0u);
+         ralloc_free(b->shader);
+      }
+   }
+}
+
+TEST(UniformAffineBcsel, KeepsCancellationWithTwoScaledArms)
+{
+   /* Sharing the sum prevents any single-use rewrite of the multiplies.
+    * The select matcher itself must not pre-scale the bias.
+    */
+   for (bool flag : {false, true}) {
+      affine_case c = make_case("two_scales");
+      nir_builder *b = &c.b;
+      nir_def *lane = nir_load_local_invocation_index(b);
+      nir_def *x = nir_u2f32(b, lane);
+      nir_def *sum = nir_fadd(b, c.bias, x);
+      nir_def *left = nir_fmul(b, c.scale, sum);
+      nir_def *right = nir_fmul_imm(b, sum, 0.2f);
+      nir_def *sel = nir_bcsel(b, c.cond, left, right);
+      nir_intrinsic_instr *st = nir_store_global(b, sel, c.ptr);
+
+      ASSERT_TRUE(agx_nir_opt_uniform_affine_bcsel(b->shader));
+      EXPECT_EQ(count_divergent_alu(b->shader, nir_op_bcsel), 0u);
+      b->cursor = nir_before_impl(b->impl);
+      nir_def_replace(lane, nir_imm_int(b, 3));
+      nir_def_replace(c.cond, nir_imm_bool(b, flag));
+      nir_def_replace(c.bias, nir_imm_float(b, -3.0f));
+      nir_def_replace(c.scale, nir_imm_float(b, 0.1f));
+      clean(b->shader);
+      ASSERT_TRUE(nir_src_is_const(st->src[0]));
+      EXPECT_EQ(nir_src_as_uint(st->src[0]), 0u);
+      ralloc_free(b->shader);
+   }
+}
+
+TEST(UniformAffineBcsel, RejectsIncompatibleOperationOrders)
+{
+   for (bool fused : {false, true}) {
+      affine_case c = make_case("mixed_orders");
+      nir_builder *b = &c.b;
+      nir_def *x = nir_u2f32(b, nir_load_local_invocation_index(b));
+      nir_def *before = build_arm(&c, x, ARM_FADD_FMUL);
+      nir_def *after = fused ? build_arm(&c, x, ARM_FFMA)
+                             : nir_fadd(b, nir_fmul(b, x, c.scale), c.bias);
+      nir_def *sel = nir_bcsel(b, c.cond, before, after);
+      nir_store_global(b, sel, c.ptr);
+      EXPECT_FALSE(agx_nir_opt_uniform_affine_bcsel(b->shader));
+      nir_validate_shader(b->shader, "mixed orders");
+      ralloc_free(b->shader);
+   }
+}
+
+TEST(UniformAffineBcsel, KeepsSharedSumWhenFoldingWouldNotSaveAnOp)
+{
+   for (bool through_move : {false, true}) {
+      affine_case c = make_case("shared_sum");
+      nir_builder *b = &c.b;
+      nir_def *x = nir_u2f32(b, nir_load_local_invocation_index(b));
+      nir_def *sum = nir_fadd(b, x, c.bias);
+      if (through_move)
+         sum = nir_mov(b, sum);
+      nir_def *sel = nir_bcsel(b, c.cond, x, nir_fmul(b, sum, c.scale));
+      nir_store_global(b, nir_vec2(b, sum, sel), c.ptr);
+      EXPECT_FALSE(agx_nir_opt_uniform_affine_bcsel(b->shader));
+      nir_validate_shader(b->shader, "shared sum");
+      ralloc_free(b->shader);
+   }
+}
+
 TEST(UniformAffineBcsel, RejectsRawWordIdentityArmStoredAsBits)
 {
    /* With lane zero and cond true, bcsel stores 0x80000000. Any of
@@ -262,10 +387,7 @@ TEST(UniformAffineBcsel, RejectsRawWordIdentityArmStoredAsBits)
             build_identity_select(&c, raw_word(&c.b), kind, identity_on_true);
          nir_store_global(&c.b, sel, c.ptr, .align_mul = 4);
 
-         /* (x + b) * a is still absorbed into ffma(x, a, b * a) first: that
-          * rewrite is licensed by its own relaxed ops. The select must stay. */
-         bool progress = agx_nir_opt_uniform_affine_bcsel(c.b.shader);
-         EXPECT_EQ(progress, kind == ARM_FADD_FMUL)
+         EXPECT_FALSE(agx_nir_opt_uniform_affine_bcsel(c.b.shader))
             << "arm " << kind << " identity_on_true " << identity_on_true;
          nir_validate_shader(c.b.shader, "raw_word_store");
          EXPECT_EQ(count_divergent_alu(c.b.shader, nir_op_bcsel), 1u)
@@ -416,8 +538,7 @@ TEST(UniformAffineBcsel, FoldsLoopPhiIdentityArmUsedByRelaxedFmul)
       nir_lower_vars_to_ssa(b->shader);
       nir_validate_shader(b->shader, "march");
 
-      /* (t + b) * 0.5 is absorbed into one ffma either way. */
-      EXPECT_TRUE(agx_nir_opt_uniform_affine_bcsel(b->shader));
+      EXPECT_EQ(agx_nir_opt_uniform_affine_bcsel(b->shader), !raw_store);
       clean(b->shader);
       EXPECT_EQ(count_divergent_alu(b->shader, nir_op_bcsel),
                 raw_store ? 1u : 0u);
@@ -450,7 +571,7 @@ TEST(UniformAffineBcsel, FoldsIntToFloatIdentityArmExactly)
    /* u2f32/i2f32 values are finite, not NaN and not denormal, so the identity
     * op is exact for them; the replacement must stay exact for a raw store. */
    static const nir_op ops[] = {nir_op_fadd, nir_op_fmul, nir_op_ffma,
-                                nir_op_ffma};
+                                nir_op_fmul};
    for (bool is_signed : {false, true}) {
       for (unsigned k = 0; k < ARRAY_SIZE(all_arms); ++k) {
          affine_case c = make_case("int_to_float");
@@ -470,8 +591,18 @@ TEST(UniformAffineBcsel, FoldsIntToFloatIdentityArmExactly)
          EXPECT_TRUE(nir_alu_instr_is_signed_zero_preserve(res));
          EXPECT_TRUE(nir_alu_instr_no_transform(res));
 
+         /* Both operations must keep the controls of the identity arm. */
+         if (all_arms[k] == ARM_FADD_FMUL) {
+            nir_alu_instr *add = find_divergent_alu(c.b.shader, nir_op_fadd);
+            ASSERT_NE(add, nullptr);
+            EXPECT_EQ(res->src[0].src.ssa, &add->def);
+            EXPECT_TRUE(nir_alu_instr_is_signed_zero_preserve(add));
+            EXPECT_TRUE(nir_alu_instr_no_transform(add));
+            res = add;
+         }
+
          /* The identity lane adds -0.0, which keeps a -0.0 x. */
-         if (all_arms[k] == ARM_FADD) {
+         if (all_arms[k] == ARM_FADD || all_arms[k] == ARM_FADD_FMUL) {
             nir_scalar k_add = nir_scalar_chase_movs(nir_get_scalar(
                res->src[1].src.ssa, res->src[1].swizzle[0]));
             ASSERT_TRUE(nir_scalar_is_alu(k_add));
