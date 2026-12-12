@@ -409,7 +409,7 @@ hk_cmd_pool_free_ioto_span(struct hk_cmd_pool *pool,
 
    struct hk_device *dev = hk_cmd_pool_device(pool);
    const uint32_t num_pools = MAX2(p_atomic_read(&dev->num_cmd_pools), 1u);
-   const unsigned max_free = hk_cmd_pool_scaled_span_max(
+   const unsigned max_free = hk_cmd_pool_scaled_max(
       hk_cmd_pool_ioto_span_cache_max(&dev->dev), num_pools);
    if (pool->num_free_ioto_spans < max_free) {
       list_add(&allocation->link, &pool->free_ioto_spans);
@@ -464,7 +464,7 @@ hk_cmd_pool_free_vdm_span(struct hk_cmd_pool *pool,
 
    struct hk_device *dev = hk_cmd_pool_device(pool);
    const uint32_t num_pools = MAX2(p_atomic_read(&dev->num_cmd_pools), 1u);
-   const unsigned max_free = hk_cmd_pool_scaled_span_max(
+   const unsigned max_free = hk_cmd_pool_scaled_max(
       hk_cmd_pool_vdm_span_cache_max(&dev->dev), num_pools);
    if (allocation->slab->class == HK_CMD_SLAB_VDM &&
        allocation->size == HK_G17P_VDM_UPLOAD_CHUNK_SIZE &&
@@ -569,7 +569,7 @@ hk_device_finish_cmd_bos(struct hk_device *dev)
 static struct hk_cmd_bo *
 hk_device_get_cmd_bo(struct hk_device *dev, enum hk_cmd_bo_type type)
 {
-   if (!dev->cmd_bos.ready)
+   if (!dev->cmd_bos.ready || !hk_cmd_device_bo_cache_max(&dev->dev, type))
       return NULL;
 
    struct hk_cmd_bo *bo = NULL;
@@ -740,9 +740,9 @@ hk_cmd_pool_free_bo_list(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
 {
    struct hk_device *dev = hk_cmd_pool_device(pool);
    const uint32_t num_pools = MAX2(p_atomic_read(&dev->num_cmd_pools), 1u);
-   const unsigned max_free = hk_cmd_pool_scaled_bo_max(
+   const unsigned max_free = hk_cmd_pool_scaled_max(
       hk_cmd_pool_bo_cache_max(&dev->dev, type), num_pools);
-   const unsigned max_free_spans = hk_cmd_pool_scaled_span_max(
+   const unsigned max_free_spans = hk_cmd_pool_scaled_max(
       hk_cmd_pool_span_cache_max(&dev->dev, type), num_pools);
 
    struct list_head overflow;
@@ -764,13 +764,11 @@ hk_cmd_pool_free_bo_list(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
          } else {
             hk_cmd_bo_destroy(dev, &pool->vk.alloc, bo);
          }
-      } else if (pool->num_free_bos[type] < max_free) {
+      } else {
          /* LIFO keeps the hottest CPU-cached/TLB-warm BOs at the head,
           * matching free_spans, free_ioto_spans, free_vdm_spans and free_cs. */
          list_add(&bo->link, &pool->free_bos[type]);
          pool->num_free_bos[type]++;
-      } else {
-         list_addtail(&bo->link, &overflow);
       }
    }
 
@@ -779,7 +777,10 @@ hk_cmd_pool_free_bo_list(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
          list_last_entry(&pool->free_bos[type], struct hk_cmd_bo, link);
       list_del(&old->link);
       pool->num_free_bos[type]--;
-      list_addtail(&old->link, &overflow);
+      /* We remove coldest first. Prepend so the shared cache admits the
+       * hottest overflow first, even when only one slot remains.
+       */
+      list_add(&old->link, &overflow);
    }
 
    for (unsigned bucket = 0; bucket < HK_CMD_SPAN_BUCKET_COUNT; ++bucket) {
@@ -856,6 +857,7 @@ hk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
 
    vk_command_pool_trim(&pool->vk, 0);
    hk_cmd_pool_destroy_bos(pool);
+   hk_device_drain_cmd_bos(dev);
 
    return VK_SUCCESS;
 }

@@ -20,7 +20,6 @@
 #define HK_G17P_CMD_POOL_MAIN_BO_MAX 256
 #define HK_CMD_POOL_PUSH_SET_CACHE_MAX 8u
 #define HK_CMD_POOL_SCALE_THRESHOLD 4u
-#define HK_CMD_POOL_SPAN_BUDGET 64u
 #define HK_CMD_DEVICE_MAIN_BO_MAX 256u
 #define HK_CMD_DEVICE_ROOT_BO_MAX 64u
 #define HK_CMD_DEVICE_USC_BO_MAX 32u
@@ -102,19 +101,15 @@ hk_cmd_pool_vdm_span_cache_max(const struct agx_device *dev)
  * (<= HK_CMD_POOL_SCALE_THRESHOLD) retain their full lock-free per-pool caps.
  */
 static inline unsigned
-hk_cmd_pool_scaled_bo_max(unsigned base_max, uint32_t num_pools)
+hk_cmd_pool_scaled_max(unsigned base_max, uint32_t num_pools)
 {
    if (num_pools <= HK_CMD_POOL_SCALE_THRESHOLD)
       return base_max;
-   return base_max / num_pools;
-}
 
-static inline unsigned
-hk_cmd_pool_scaled_span_max(unsigned base_max, uint32_t num_pools)
-{
-   if (num_pools <= HK_CMD_POOL_SCALE_THRESHOLD)
-      return base_max;
-   return MIN2(base_max, HK_CMD_POOL_SPAN_BUDGET) / num_pools;
+   /* Divide the capacity of four full pools among all live pools.
+    * Virtio scales its smaller local cache too, but discards overflow.
+    */
+   return (base_max * HK_CMD_POOL_SCALE_THRESHOLD) / num_pools;
 }
 
 static inline unsigned
