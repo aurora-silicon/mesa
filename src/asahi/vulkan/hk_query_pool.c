@@ -22,6 +22,7 @@
 #include "hk_queue.h"
 #include "hk_shader.h"
 #include "hk_acceleration_structure.h"
+#include "hk_micromap.h"
 
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
@@ -29,6 +30,7 @@
 #include "vk_common_entrypoints.h"
 #include "vk_enum_to_str.h"
 
+#include "asahi/compiler/agx_nir_gen1_ray_query.h"
 #include "asahi/lib/agx_bo.h"
 #include "asahi/libagx/libagx.h"
 #include "asahi/libagx/query.h"
@@ -60,7 +62,9 @@ hk_is_acceleration_structure_query(VkQueryType type)
    return type == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR ||
           type == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR ||
           type == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR ||
-          type == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR;
+          type == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR ||
+          type == VK_QUERY_TYPE_MICROMAP_COMPACTED_SIZE_EXT ||
+          type == VK_QUERY_TYPE_MICROMAP_SERIALIZATION_SIZE_EXT;
 }
 
 static inline void *
@@ -116,6 +120,8 @@ hk_reports_per_query(struct hk_query_pool *pool)
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
+   case VK_QUERY_TYPE_MICROMAP_COMPACTED_SIZE_EXT:
+   case VK_QUERY_TYPE_MICROMAP_SERIALIZATION_SIZE_EXT:
       return 1;
    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
       return util_bitcount(pool->vk.pipeline_statistics);
@@ -267,6 +273,14 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
             queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR ? 0 :
             queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR ? 1 :
             queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR ? 2 : 3);
+         const bool compact =
+            queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+         if (dev->gen1_omm_directory &&
+             (compact || queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR)) {
+            libagx_omm_size_adjust(cmd, agx_1d(1), AGX_BARRIER_ALL,
+                                   hk_query_report_addr(dev, pool, firstQuery + i),
+                                   AGX_GEN1_OMM_DIRECTORY_VA, metadata, compact);
+         }
       } else {
          libagx_agx3_as_property(cmd, agx_1d(1), AGX_BARRIER_ALL,
             ALIGN_POT(vk_acceleration_structure_get_va(as), UINT64_C(1024)),
@@ -277,6 +291,40 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
       /* Acceleration-structure property pools have no kernel timestamp
        * binding (pool->handle), so this store touches nothing the kernel
        * publishes. */
+      hk_queue_write(cmd, hk_query_available_addr(pool, firstQuery + i), 1, false);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdWriteMicromapsPropertiesEXT(VkCommandBuffer commandBuffer,
+                                  uint32_t micromapCount,
+                                  const VkMicromapEXT *pMicromaps,
+                                  VkQueryType queryType, VkQueryPool queryPool,
+                                  uint32_t firstQuery)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
+   VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if ((queryType != VK_QUERY_TYPE_MICROMAP_COMPACTED_SIZE_EXT &&
+        queryType != VK_QUERY_TYPE_MICROMAP_SERIALIZATION_SIZE_EXT) ||
+       pool->vk.query_type != queryType || firstQuery > pool->vk.query_count ||
+       micromapCount > pool->vk.query_count - firstQuery) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+   if (!micromapCount)
+      return;
+   hk_cmd_split_compute_before_query_access(cmd, pool->handle);
+   if (!hk_query_command_cs(cmd))
+      return;
+   for (uint32_t i = 0; i < micromapCount; ++i) {
+      VK_FROM_HANDLE(hk_micromap, micromap, pMicromaps[i]);
+      libagx_micromap_property(cmd, agx_1d(1), AGX_BARRIER_ALL,
+         hk_micromap_va(micromap), hk_query_report_addr(dev, pool, firstQuery + i),
+         queryType == VK_QUERY_TYPE_MICROMAP_SERIALIZATION_SIZE_EXT);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
       hk_queue_write(cmd, hk_query_available_addr(pool, firstQuery + i), 1, false);
    }
 }

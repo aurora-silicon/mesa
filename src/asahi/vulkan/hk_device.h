@@ -291,6 +291,9 @@ struct hk_device {
    struct agx_va *gen1_rq_code_alias;
    struct agx_bo *gen1_vertex_directory;
    struct hash_table *gen1_vertex_tables;
+   /* One live OMM directory entry per AS ID (libagx/micromap.h). */
+   struct hk_gen1_sparse_table gen1_omm_directory_pages;
+   struct agx_bo *gen1_omm_directory;
    uint64_t *gen1_rq_maps;
    unsigned gen1_rq_bound_maps;
    uint8_t *gen1_rq_user_image;

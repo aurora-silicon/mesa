@@ -117,6 +117,7 @@ hk_files = files(
   'hk_pipeline_statistics_core.h',
   'hk_private.h',
   'hk_query_oq.c',
+  'hk_micromap.c',
   'hk_query_pool.c',
   'hk_query_reset.c',
   'hk_query_pool.h',
@@ -643,6 +644,17 @@ if with_tests
         idep_nir_headers, idep_mesautil, idep_libagx, idep_libagx_shaders_h,
       ],
       link_with : [libasahi_lib],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'hk_omm_table',
+    executable(
+      'hk_omm_table_test',
+      files('tests/test-hk-omm-table.c'),
+      include_directories : [inc_include, inc_src],
+      c_args : [c_msvc_compat_args],
     ),
     suite : ['asahi'],
   )

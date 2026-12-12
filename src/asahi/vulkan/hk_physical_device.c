@@ -31,6 +31,7 @@
 #include "hk_instance.h"
 #include "hk_agx3_as_format.h"
 #include "hk_m5_acceleration_structure.h"
+#include "asahi/libagx/micromap.h"
 #include "hk_m5_rt.h"
 #include "hk_agx3_vdm_decode.h"
 #include "hk_native_descriptor.h"
@@ -651,6 +652,12 @@ hk_get_device_features(
       /* VK_EXT_ray_tracing_invocation_reorder */
       .rayTracingInvocationReorder =
          supported_extensions->EXT_ray_tracing_invocation_reorder,
+
+      /* VK_EXT_opacity_micromap. Host micromap commands and capture/replay
+       * are optional and not implemented. */
+      .micromapEXT = supported_extensions->EXT_opacity_micromap,
+      .micromapCaptureReplay = false,
+      .micromapHostCommands = false,
       .bufferDeviceAddressMultiDevice = false,
       .vulkanMemoryModel = true,
       .vulkanMemoryModelDeviceScope = true,
@@ -1426,6 +1433,13 @@ hk_get_device_properties(const struct agx_device *dev,
 
       .rayTracingInvocationReorderReorderingHint =
          VK_RAY_TRACING_INVOCATION_REORDER_MODE_NONE_EXT,
+
+      /* At level 15 the largest payload is 256 MiB per triangle and its
+       * bit offsets fit in 32 bits. A separate per-ray storage buffer
+       * remains subject to maxStorageBufferRange independently.
+       */
+      .maxOpacity2StateSubdivisionLevel = LIBAGX_MICROMAP_MAX_LEVEL,
+      .maxOpacity4StateSubdivisionLevel = LIBAGX_MICROMAP_MAX_LEVEL,
 
       .maxPerStageDescriptorSamplers = HK_MAX_DESCRIPTORS,
       .maxPerStageDescriptorUniformBuffers = HK_MAX_DESCRIPTORS,
@@ -2555,6 +2569,9 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       supported_extensions.EXT_ray_tracing_invocation_reorder = true;
       supported_extensions.KHR_ray_tracing_maintenance1 = true;
       supported_extensions.KHR_ray_tracing_position_fetch = true;
+      /* Micromaps are looked up by the native query lowering. */
+      supported_extensions.EXT_opacity_micromap =
+         pdev->dev.chip == AGX_CHIP_G17P && supported_extensions.KHR_ray_query;
    }
 
    /* M5 structures have a software query lowering in every shader stage.

@@ -983,6 +983,9 @@ enum hk_feature_key {
    /* Cooperative matrix SSBO loads and stores only pay per-element scalar
     * bounds checks and 64-bit offset saturation when this feature is enabled. */
    HK_FEAT_COOPERATIVE_MATRIX_ROBUST_BUFFER_ACCESS = BITFIELD_BIT(11),
+
+   /* G17P ray queries look up opacity micromaps. */
+   HK_FEAT_OPACITY_MICROMAP = BITFIELD_BIT(12),
 };
 
 /* What a dynamic-sample-count G17P fragment shader needs to compile its
@@ -1156,6 +1159,7 @@ hk_make_feature_key(const struct vk_features *feats)
           (hk_rt_features_enabled(feats) ? HK_FEAT_RAY_TRACING : 0) |
           (feats->nullDescriptor ? HK_FEAT_NULL_DESCRIPTOR : 0) |
           (feats->depthClipControl ? HK_FEAT_DEPTH_CLIP_CONTROL : 0) |
+          (feats->micromapEXT ? HK_FEAT_OPACITY_MICROMAP : 0) |
           (feats->minLod ? HK_FEAT_IMAGE_VIEW_MIN_LOD : 0) |
           (feats->cooperativeMatrixRobustBufferAccess
               ? HK_FEAT_COOPERATIVE_MATRIX_ROBUST_BUFFER_ACCESS
@@ -11488,6 +11492,8 @@ hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
       .compute_kernel = dev->gen1_native_graphics_rq,
       .position_fetch = dev->vk.enabled_features.rayTracingPositionFetch &&
                         dev->gen1_vertex_directory != NULL,
+      .opacity_micromap = dev->vk.enabled_features.micromapEXT &&
+                          dev->gen1_omm_directory != NULL,
       .dispatch_group_count_offset = nir->info.stage == MESA_SHADER_COMPUTE
          ? hk_root_descriptor_offset(cs.group_count_addr) : 0,
    };

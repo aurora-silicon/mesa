@@ -15,7 +15,7 @@
 /* The candidate control word a query with constant ray flags launches with:
  * the first word of the two-word store to query word 0. */
 static uint32_t
-control_word(unsigned ray_flags)
+control_word(unsigned ray_flags, bool micromap)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
       &agx_nir_options, "Gen1 candidate control");
@@ -37,6 +37,7 @@ control_word(unsigned ray_flags)
       .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
       .launch_header = 0x210000, .instance_traversal = true,
       .candidates = true, .compute_kernel = true,
+      .opacity_micromap = micromap,
    };
    CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
    bool progress;
@@ -60,8 +61,22 @@ control_word(unsigned ray_flags)
              intr->src[0].ssa->num_components != 2)
             continue;
          nir_scalar word = nir_scalar_resolved(intr->src[0].ssa, 0);
-         CHECK(nir_scalar_is_const(word));
-         control = nir_scalar_as_uint(word);
+         if (micromap) {
+            /* Even an opaque ray must queue hits when its TLAS has
+             * micromaps. Otherwise retain the constant hardware path.
+             */
+            CHECK(nir_scalar_is_alu(word));
+            CHECK(nir_scalar_alu_op(word) == nir_op_bcsel);
+            CHECK(!nir_scalar_is_const(nir_scalar_chase_alu_src(word, 0)));
+            nir_scalar commit = nir_scalar_chase_alu_src(word, 1);
+            nir_scalar queue = nir_scalar_chase_alu_src(word, 2);
+            CHECK(nir_scalar_is_const(commit) && nir_scalar_is_const(queue));
+            CHECK(nir_scalar_as_uint(queue) == 0x9142);
+            control = nir_scalar_as_uint(commit);
+         } else {
+            CHECK(nir_scalar_is_const(word));
+            control = nir_scalar_as_uint(word);
+         }
          ++stores;
       }
    }
@@ -92,8 +107,10 @@ int main(void)
       {0x15, 0x9142}, {0x3ff, 0x9142},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i)
-      CHECK(control_word(cases[i].flags) == cases[i].control);
+      CHECK(control_word(cases[i].flags, false) == cases[i].control);
+   CHECK(control_word(0, true) == 0x0142);
+   CHECK(control_word(1, true) == 0x4942);
    glsl_type_singleton_decref();
-   printf("Gen1 candidate control: %zu passed\n", ARRAY_SIZE(cases));
+   printf("Gen1 candidate control: %zu passed\n", ARRAY_SIZE(cases) + 2);
    return 0;
 }
