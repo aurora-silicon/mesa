@@ -24466,13 +24466,14 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
 
       /* Late sysval lowering creates large loads. Load lowering creates
        * unpacks */
+      struct agx_device_key mem_dev = key->dev;
       nir_lower_mem_access_bit_sizes_options lower_mem_access_options = {
          .modes = nir_var_mem_ssbo | nir_var_mem_constant |
                   nir_var_mem_task_payload | nir_var_shader_temp |
                   nir_var_function_temp | nir_var_mem_global |
                   nir_var_mem_shared,
          .callback = mem_access_size_align_cb,
-         .cb_data = &key->dev,
+         .cb_data = &mem_dev,
       };
       bool mem_access_lowered = false;
       NIR_PASS(mem_access_lowered, nir, nir_lower_mem_access_bit_sizes,
