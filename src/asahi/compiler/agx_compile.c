@@ -5811,7 +5811,7 @@ agx_lower_m5_alu_operands(agx_context *ctx)
              agx_is_equiv(I->src[0], I->src[3]) ||
              agx_is_equiv(I->src[1], I->src[2]));
 
-         if (!ctx->key->dev.emit_agx3d && !tied && I->nr_srcs >= 2 &&
+         if (!tied && I->nr_srcs >= 2 &&
              !I->src[0].abs && !I->src[1].abs) {
             if (I->src[0].type != AGX_INDEX_IMMEDIATE &&
                 I->src[1].type != AGX_INDEX_IMMEDIATE &&
