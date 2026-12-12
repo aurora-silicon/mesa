@@ -2054,6 +2054,37 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    if (!agx_chip_native_or_m5(dev->dev.chip)) {
       if (unlikely(cmd->pass_merge.valid))
          hk_m5_pass_merge_barrier(cmd, pDependencyInfo);
+      if (dev->dev.chip == AGX_CHIP_G18G &&
+          (cmd->render_pack.head_open || cmd->render_pack.tail_open))
+         hk_render_pack_note_barrier(cmd, pDependencyInfo);
+
+      /* G18G classifies in-pass barriers identically to native AGX3 and M5:
+       * keep local attachment and non-splitting barriers inside the active
+       * physical render pass, and split only when hk_classify_pass_barrier()
+       * reports a real split reason. */
+      if (dev->dev.chip == AGX_CHIP_G18G && cmd->sync.in_pass) {
+         bool used_local_read = false;
+         const uint32_t reasons =
+            hk_classify_pass_barrier(cmd, pDependencyInfo, &used_local_read);
+         if (reasons) {
+            if (hk_cmd_buffer_end_graphics(cmd)) {
+               cmd->state.barrier_stats.splits++;
+               u_foreach_bit(r, reasons)
+                  cmd->state.barrier_stats.reason[r]++;
+            }
+         } else {
+            if (cmd->current_cs.gfx)
+               cmd->state.barrier_stats.kept++;
+            if (used_local_read)
+               cmd->state.gfx.render.kept_local_read_barrier = true;
+         }
+         /* Ending an empty render can replace its clear with a CDM job.
+          * Capture the first scope only after that replacement has its
+          * physical stream. */
+         hk_sync_pass_pipeline_barrier(cmd, pDependencyInfo,
+                                       hk_sync_image_class(cmd));
+         return;
+      }
 
       /* A BY_REGION colour input may stay in this render. The consuming
        * draw checks the bound descriptors and compiled tile-read program
@@ -2106,6 +2137,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          brl_discard_init_record(cmd, pDependencyInfo, init_dst);
       if (unlikely(cmd->pass_merge.valid))
          cmd->pass_merge.sync_epoch = cmd->sync.epoch;
+      if (dev->dev.chip == AGX_CHIP_G18G)
+         hk_render_pack_barrier_done(cmd);
       return;
    }
 
