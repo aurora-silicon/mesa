@@ -14846,7 +14846,7 @@ agx_run_pre_unroll_nir(nir_shader *nir, bool byte_indices, bool m5,
     * still not a constant in 1..31 takes the general lowering
     * (agx_nir_lower_subgroups.c).
     */
-   if (byte_indices || (m5 && !g18_scans)) {
+   if (byte_indices || m5) {
       bool lowered = false;
       NIR_PASS(lowered, nir, agx_nir_lower_dynamic_shuffle_xor);
       if (lowered)
@@ -15303,7 +15303,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    if (sub_progress) {
       NIR_PASS(_, nir, agx_nir_lower_subgroups_for_target, byte_indices, m5,
                g18_scans);
-      if (byte_indices || (m5 && !g18_scans))
+      if (byte_indices || m5)
          NIR_PASS(_, nir, agx_nir_lower_dynamic_shuffle_xor);
    }
 
