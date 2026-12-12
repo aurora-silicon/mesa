@@ -71,10 +71,31 @@ struct hk_queue {
       uint64_t signalled_ns;
       uint64_t signalled_ns_point;
 
-      /* Latest timeline point that received the waits of a submission
-       * without control streams (queue_submit_empty()), 0 once it is known
-       * complete. Later kernel submissions of this queue wait for it. */
+      /* Dedicated timeline syncobj holding waits from submissions without
+       * control streams (queue_submit_empty()). Keeping them off
+       * queue->drm.syncobj prevents this queue's own prior GPU work from
+       * chaining into an empty wait's fence and forcing self-waits. */
+      uint32_t empty_wait_syncobj;
+
+      /* Current maximum timeline value for empty_wait_syncobj. */
+      uint64_t empty_wait_value;
+
+      /* Latest point on empty_wait_syncobj that received the waits of a
+       * submission without control streams (queue_submit_empty()), 0 once it
+       * is known complete. Later kernel submissions of this queue wait for it. */
       uint64_t empty_wait_point;
+
+      /* Highest empty_wait_point already folded into queue->drm.syncobj by an
+       * empty submission that also signalled outputs. */
+      uint64_t empty_wait_folded_point;
+
+      /* Latest empty_wait_syncobj point transferred from an unsignalled wait
+       * not proven pure device-internal GPU-submitted; 0 once complete. */
+      uint64_t empty_wait_external_point;
+
+      /* Latest queue->drm.syncobj point submitted with an unsignalled wait not
+       * proven pure device-internal GPU-submitted; 0 once complete. */
+      uint64_t external_wait_point;
 
       /* Latest timeline point of a submission carrying commands on each
        * subqueue (VDM / CDM), cleared to 0 once observed complete. Used so a
@@ -376,6 +397,12 @@ hk_submit_first_errored_cmd_buffer(const struct vk_queue_submit *submit);
 
 VkResult hk_queue_submit_bind_sparse_memory(struct hk_device *device,
                                             struct vk_queue_submit *submission);
+
+VkResult hk_queue_try_host_reset_submit(struct hk_device *dev,
+                                        struct hk_queue *queue,
+                                        struct vk_queue_submit *submit,
+                                        unsigned *elided_prefix,
+                                        bool *untouched);
 
 uint32_t hk_queue_independent_budget(struct hk_device *dev);
 

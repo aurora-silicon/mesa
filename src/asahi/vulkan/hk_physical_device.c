@@ -366,9 +366,9 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
       .EXT_robustness2 = true,
-      /* The G18G kernel admission only accepts standard MSAA sample
-       * positions; custom sample locations are rejected with ENOTSUPP. */
-      .EXT_sample_locations = dev->chip != AGX_CHIP_G18G,
+      /* G18G requires DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS so older G18G
+       * kernels that refuse non-default sample positions stay gated off. */
+      .EXT_sample_locations = hk_dev_has_sample_locations(dev),
       .EXT_sampler_filter_minmax = false,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
@@ -611,16 +611,15 @@ hk_get_device_features(
        * extensions above.  Host-side builds stay off: they are unimplemented
        * and a conformant application therefore never reaches them. */
       .accelerationStructure = supported_extensions->KHR_acceleration_structure,
-      /* Capture/replay and host builds exist only for the native GEN1
-       * format; the software format (M1-M4) has neither. */
+      /* Capture/replay exists for native GEN1 and M5 structures; host builds
+       * remain GEN1-only, and the software format (M1-M4) has neither. */
       .accelerationStructureCaptureReplay =
-         hk_gen1_as_enabled(dev) &&
+         (hk_gen1_as_enabled(dev) || agx_chip_g17_m5(dev->chip)) &&
             supported_extensions->KHR_acceleration_structure,
       .accelerationStructureIndirectBuild =
-         !agx_chip_g17_m5(dev->chip) &&
-            supported_extensions->KHR_acceleration_structure,
+         supported_extensions->KHR_acceleration_structure,
       .accelerationStructureHostCommands =
-         hk_gen1_as_enabled(dev) &&
+         (hk_gen1_as_enabled(dev) || agx_chip_g17_m5(dev->chip)) &&
             supported_extensions->KHR_acceleration_structure,
       .descriptorBindingAccelerationStructureUpdateAfterBind =
          supported_extensions->KHR_acceleration_structure,
@@ -1921,10 +1920,10 @@ hk_get_device_properties(const struct agx_device *dev,
       .sampleLocationCoordinateRange[0] = 0.0f,
       .sampleLocationCoordinateRange[1] = 0.9375f,
       .sampleLocationSubPixelBits = 4,
-      /* Qualified on native AGX3, M5, and G13G (AGX2); other AGX2 parts stay
-       * off until qualified on hardware; G18G has no EXT_sample_locations. */
-      .variableSampleLocations =
-         agx_chip_has_variable_sample_locations(dev->chip),
+      /* Qualified on native AGX3, M5, G13G (AGX2), and G18G kernels
+       * advertising DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS; other AGX2 parts
+       * stay off until qualified on hardware. */
+      .variableSampleLocations = hk_dev_has_variable_sample_locations(dev),
 
       /* VK_EXT_shader_object */
       .shaderBinaryVersion = hk_shader_binary_version(dev->chip),
@@ -3101,12 +3100,16 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
          };
       }
       /* The 16x16 GEMM form that the kernel COMPUTE_MATRIX feature unlocks is
-       * AGX3C (M5) only; AGX3B offers just the 8x8 matmad, so cap it at 8 even
-       * if a kernel were to report the feature there. */
-      unsigned max_size =
-         ((pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
-          agx_chip_isa_encoding(pdev->dev.chip) == AGX_ISA_ENCODING_AGX3C) ? 16 : 8;
-      if (max_size == 16) {
+       * AGX3C (M5) only. AGX3B builds 16x16 floating-point products from four
+       * 8x8 tiles of its 8x8 matmad (agx_nir_lower_cmat); its integer
+       * products are the GEMM's alone. AGX3D has the 8x8 matmad too and gets
+       * the same tiles, but stays at 8 until the tiles are tested there. */
+      const enum agx_isa_encoding mm_enc = agx_chip_isa_encoding(pdev->dev.chip);
+      const bool gemm16 =
+         (pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
+         mm_enc == AGX_ISA_ENCODING_AGX3C;
+      unsigned max_size = gemm16 || mm_enc == AGX_ISA_ENCODING_AGX3B ? 16 : 8;
+      if (gemm16) {
          const struct {
             VkComponentTypeKHR a, b, c;
             VkBool32 sat;
