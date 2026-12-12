@@ -1145,7 +1145,7 @@ TEST(M5CopySchedule, FragmentDeviceLoadsIssueAheadOfUsesAndInterleaveAlu)
 }
 
 /* AGX3C (including G18G) vertex shaders batch in-flight device loads in loop
- * bodies (e.g. morph-target / skinning loops), while straight-line vertex
+ * bodies (e.g. morph-target / skinning loops), while short straight-line vertex
  * blocks keep their tight pressure-scheduled register order. */
 TEST(M5CopySchedule, VertexLoopDeviceLoadsIssueAheadOfUses)
 {
@@ -1162,6 +1162,27 @@ TEST(M5CopySchedule, VertexLoopDeviceLoadsIssueAheadOfUses)
          emit_load_uses(&s, 6);
          agx_ilp_schedule(s.b->shader);
          if (loop)
+            EXPECT_GT(loads_before_first_add(s.body), 1u);
+         else
+            EXPECT_EQ(loads_before_first_add(s.body), 1u);
+         ralloc_free(s.mem);
+      }
+   }
+}
+
+TEST(M5CopySchedule, VertexStraightLineDeviceLoads)
+{
+   for (unsigned n : {7u, 8u, 12u}) {
+      for (bool emit_agx3d : {false, true}) {
+         SCOPED_TRACE(n);
+         SCOPED_TRACE(emit_agx3d);
+         copy_shader s;
+         copy_shader_init(&s, MESA_SHADER_VERTEX, false);
+         s.key.dev.emit_agx3d = emit_agx3d;
+         emit_load_uses(&s, n);
+         agx_ilp_schedule(s.b->shader);
+         agx_validate(s.b->shader, "straight-line vertex load schedule");
+         if (n >= 8 && !emit_agx3d)
             EXPECT_GT(loads_before_first_add(s.body), 1u);
          else
             EXPECT_EQ(loads_before_first_add(s.body), 1u);
