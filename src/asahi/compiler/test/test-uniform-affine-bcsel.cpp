@@ -566,6 +566,32 @@ TEST(UniformAffineBcsel, KeepsTwoArithmeticArmsOnRawWord)
    ralloc_free(c.b.shader);
 }
 
+TEST(UniformAffineBcsel, KeepsPackedBiasForExactAddOnly)
+{
+   for (bool identity_on_true : {false, true}) {
+      for (bool scaled : {false, true}) {
+         for (bool relaxed : {false, true}) {
+            affine_case c = make_case("packed_bias");
+            nir_builder *b = &c.b;
+            nir_def *x = nir_u2f32(b, nir_load_local_invocation_index(b));
+            nir_def *bias = nir_load_preamble(b, 2, 32, .base = 12);
+            c.bias = nir_channel(b, bias, 1);
+            nir_def *sel = build_identity_select(
+               &c, x, scaled ? ARM_FADD_FMUL : ARM_FADD, identity_on_true);
+            nir_def *out = relaxed ? nir_fmul(b, sel, c.scale) : sel;
+            nir_store_global(b, out, c.ptr, .align_mul = 4);
+
+            bool fold = scaled || relaxed;
+            EXPECT_EQ(agx_nir_opt_uniform_affine_bcsel(b->shader), fold);
+            clean(b->shader);
+            EXPECT_EQ(count_divergent_alu(b->shader, nir_op_bcsel),
+                      fold ? 0u : 1u);
+            ralloc_free(b->shader);
+         }
+      }
+   }
+}
+
 TEST(UniformAffineBcsel, FoldsIntToFloatIdentityArmExactly)
 {
    /* u2f32/i2f32 values are finite, not NaN and not denormal, so the identity

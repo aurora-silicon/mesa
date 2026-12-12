@@ -483,6 +483,15 @@ try_fold_uniform_affine_bcsel(nir_builder *b, nir_alu_instr *sel,
       if (identity_arm_uses_are_relaxed_fp(&sel->def, 8)) {
          /* Keep relaxed controls: later folds rely on them. */
       } else if (identity_arm_is_exact_int_to_float(ft->base)) {
+         /* Selecting one channel of a uniform vector for a lone exact
+          * add increased native instruction counts on M5. Keep scalar
+          * biases and scaled arms eligible.
+          */
+         const struct affine_form *arm = ft->ops ? ft : ff_sel;
+         if (!arm->mul.def && arm->add.def &&
+             arm->add.def->num_components > 1)
+            return false;
+
          res_fp_math_ctrl = nir_fp_preserve_signed_zero | nir_fp_exact;
       } else {
          return false;
