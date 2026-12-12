@@ -5217,6 +5217,23 @@ hk_compute_alt_supported(const struct hk_device *dev, struct hk_shader *s)
       return false;
    if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2)
       return s->only_linked != NULL;
+   if (dev->dev.chip == AGX_CHIP_G18G) {
+      struct hk_linked_shader *linked = s->only_linked;
+      if (!linked ||
+          !hk_g17p_compute_shader_supported(&dev->dev, s, linked, 1u << 16))
+         return false;
+      const uint32_t scratch_bytes =
+         MAX3(s->b.info.scratch_size, linked->b.scratch_size,
+              MAX2(s->b.info.agx3_spectpr_scratch_size,
+                   linked->b.agx3_spectpr_scratch_size));
+      return !s->b.info.nr_preamble_gprs &&
+             (!scratch_bytes || agx_g18_compute_resources(&dev->dev)) &&
+             s->b.info.local_size <= 32768u &&
+             !s->info.g18_unlowered_image &&
+             !s->info.agx3_txf_texture_valid &&
+             !s->info.agx3_sampled_storage_valid &&
+             !s->info.agx3_indexed_storage_valid;
+   }
    return agx_chip_native_or_m5(dev->dev.chip) &&
           hk_g17p_compute_shader_supported(&dev->dev, s, s->only_linked,
                                            1u << 16);
@@ -5446,8 +5463,7 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    const struct hk_tensor_op_info *info = &api->tensor_op_info;
 
    if (!api->tensor_op_primary ||
-       (agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
-        !agx_chip_native_or_m5(dev->dev.chip)) ||
+       !hk_compute_alt_chip(dev->dev.chip) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
        grid->mode != AGX_CDM_MODE_DIRECT ||
        !hk_nir_dispatch_zero_base(desc->root.cs.base_group) ||
@@ -5715,8 +5731,7 @@ hk_select_identity_copy4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!copy)
       return normal;
-   if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
-        !agx_chip_native_or_m5(dev->dev.chip)) ||
+   if (!hk_compute_alt_chip(dev->dev.chip) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       return normal;
    if (grid->mode != AGX_CDM_MODE_DIRECT || desc->root.cs.base_group[0] ||
@@ -5911,8 +5926,7 @@ hk_select_depthwise_vec4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    if (!alt || !api->compute_pair ||
        api->compute_pair->role != HK_COMPUTE_PAIR_DEPTHWISE)
       return normal;
-   if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
-        !agx_chip_native_or_m5(dev->dev.chip)) ||
+   if (!hk_compute_alt_chip(dev->dev.chip) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       return normal;
    if (grid->mode != AGX_CDM_MODE_DIRECT ||
@@ -6043,8 +6057,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
        !api->compute_pair ||
        api->compute_pair->role != HK_COMPUTE_PAIR_GEMM)
       return normal;
-   if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
-        !agx_chip_native_or_m5(dev->dev.chip)) ||
+   if (!hk_compute_alt_chip(dev->dev.chip) ||
        !agx_chip_cooperative_matrix_supported(dev->dev.chip) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       return normal;
@@ -6265,7 +6278,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
          struct hk_shader *ug = hk_compute_pair_get_or_compile_fused(
             dev, api->compute_pair_producer, NULL, ug_kind,
             HK_COMPUTE_PAIR_DUAL_NONE, NULL, false, NULL, NULL);
-         if (ug) {
+         if (ug && hk_compute_alt_supported(dev, ug)) {
             alt = ug;
             chosen_kind = ug_kind;
          }
