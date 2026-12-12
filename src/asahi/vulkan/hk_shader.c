@@ -603,9 +603,9 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
 
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
 
-   /* G17P has no legacy USC constant-data upload.  Lower compute, vertex and
-    * fragment constants to load_constant so the private native path can
-    * address the immutable blob through its root descriptor
+   /* AGX3 (including G17P and G18G) has no legacy USC constant-data upload.
+    * Lower compute, vertex and fragment constants to load_constant so the
+    * AGX3 path can address the immutable blob through its root descriptor
     * (hk_nir_lower_descriptors.c lower_load_constant).  hk_cmd_dispatch.c
     * uploads a compute blob per dispatch and hk_flush_shaders() publishes the
     * bound vertex and fragment blobs.  This is also Apple's shape: metal-nt
@@ -625,7 +625,7 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
    const enum agx_chip const_chip =
       ((struct hk_physical_device *)vk_pdev)->dev.chip;
    if (agx_chip_isa_encoding(const_chip) == AGX_ISA_ENCODING_AGX2 ||
-       agx_chip_native_or_m5(const_chip)) {
+       agx_chip_agx3_path(const_chip)) {
       if (nir->info.stage == MESA_SHADER_COMPUTE) {
          NIR_PASS(_, nir, nir_opt_large_constants, NULL, 32);
       } else if ((nir->info.stage == MESA_SHADER_VERTEX ||
