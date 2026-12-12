@@ -15375,11 +15375,10 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    if (byte_indices || m5) {
       bool late_off = false;
       /* The record folds trade a longer byte-index live range for fewer
-       * shifts on native AGX3C. AGX3B has a smaller register budget and
-       * AGX3D translates these memory instructions to a different ISA.
+       * shifts on AGX3C (including G18G). AGX3B has a smaller register budget.
        */
       NIR_PASS(late_off, nir, agx_nir_fold_agx_byte_offsets, checked_offsets,
-               m5 && !g18_scans);
+               m5);
       if (late_off) {
          pre_fuse_dirty = true;
          NIR_PASS(_, nir, nir_opt_cse);
@@ -15531,7 +15530,7 @@ pre_preamble:
       if (byte_indices || m5) {
          bool shared = false;
          NIR_PASS(shared, nir, agx_nir_share_bounds, m5);
-         if (m5 && !g18_scans && nir->info.stage == MESA_SHADER_FRAGMENT)
+         if (m5 && nir->info.stage == MESA_SHADER_FRAGMENT)
             NIR_PASS(shared, nir, agx_nir_fold_field_offsets);
          if (shared) {
             pre_fuse_dirty = true;
@@ -24947,6 +24946,24 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
                                     agx_nir_is_single_block(nir), true);
          nir_divergence_analysis(nir);
       } else {
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
+
+   /* G18G never forms a constant program, so agx_optimize_nir()'s preamble-gated
+    * bounds-sharing and field-offset folding block does not run. Run both here
+    * after uniform DMA lowering so DMA still sees the original constant ends it
+    * can drop, while surviving robust record reads share their subtraction. */
+   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && key->dev.emit_agx3d &&
+       !form_preamble) {
+      bool shared = false;
+      NIR_PASS(shared, nir, agx_nir_share_bounds, true);
+      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+         NIR_PASS(shared, nir, agx_nir_fold_field_offsets);
+      if (shared) {
+         post_opt_progress = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
       }
    }
