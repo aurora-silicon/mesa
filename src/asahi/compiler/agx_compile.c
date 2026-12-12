@@ -15694,13 +15694,11 @@ pre_preamble:
 
    /* After fusion has formed the bitfield extracts. Exact, and built from
     * and/or/fadd that every generation has: see agx_nir_lower_bitfield_u2f.c
-    * for what it was measured on. On AGX3C (non-G18G), keep byte-aligned
-    * 8-bit fields for agx_emit_alu()'s direct half-register U8_TO_F path and
-    * agx_opt_agx3_normflt_byte_pairs(). G18G does not run normflt byte-pair
-    * packing yet, so keeping bitfield_u2f avoids throughput regressions on
-    * packed unsigned word extracts while U8_TO_F still serves u2u8/unpack8().
+    * for what it was measured on. On AGX3C (including G18G/AGX3D), keep
+    * byte-aligned 8-bit fields for agx_emit_alu()'s direct half-register
+    * U8_TO_F path and agx_opt_agx3_normflt_byte_pairs().
     */
-   const bool keep_u8_bytes = m5 && !g18_scans;
+   const bool keep_u8_bytes = m5;
    NIR_PASS(late_progress, nir, agx_nir_lower_bitfield_u2f, keep_u8_bytes);
 
    /* Before optimizing bounds checks, we need to clean up and index defs so
@@ -19980,10 +19978,13 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
  * the witnessed `f29 = 1` source-discard encoding.
  */
 static bool
-agx_normflt_pair_use_f16(const agx_instr *lo, const agx_instr *hi,
-                         const uint32_t *uses, const bool *narrow_bad,
-                         unsigned nalloc)
+agx_normflt_pair_use_f16(const agx_context *ctx, const agx_instr *lo,
+                         const agx_instr *hi, const uint32_t *uses,
+                         const bool *narrow_bad, unsigned nalloc)
 {
+   /* G18G (AGX3D) only encodes 32-bit normflt destinations. */
+   if (ctx->key->dev.emit_agx3d)
+      return false;
    const unsigned lo_v = lo->dest[0].value;
    const unsigned hi_v = hi->dest[0].value;
    return lo_v < nalloc && hi_v < nalloc &&
@@ -20003,7 +20004,7 @@ agx_emit_normflt_u8_pair(agx_context *ctx, agx_index half_src,
    const unsigned lo_v = lo->dest[0].value;
    const unsigned hi_v = hi->dest[0].value;
    const bool use_f16 =
-      agx_normflt_pair_use_f16(lo, hi, uses, narrow_bad, nalloc);
+      agx_normflt_pair_use_f16(ctx, lo, hi, uses, narrow_bad, nalloc);
 
    if (use_f16) {
       agx_index pair = agx_temp(ctx, AGX_SIZE_16);
@@ -20210,8 +20211,7 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
 {
    const bool normflt_pairs_ok =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       !ctx->key->dev.emit_agx3d);
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
    if (!normflt_pairs_ok || ctx->is_preamble)
       return;
 
@@ -20530,7 +20530,7 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
             scale_anchor_pos = apos;
             scale_anchor = anchor;
          }
-         if (agx_normflt_pair_use_f16(lo, hi, uses, narrow_bad, nalloc))
+         if (agx_normflt_pair_use_f16(ctx, lo, hi, uses, narrow_bad, nalloc))
             need_f16_scale = true;
          else
             need_f32_scale = true;
@@ -20558,7 +20558,7 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
                scale_anchor_pos = apos;
                scale_anchor = anchor;
             }
-            if (agx_normflt_pair_use_f16(c[0], c[1], uses, narrow_bad, nalloc))
+            if (agx_normflt_pair_use_f16(ctx, c[0], c[1], uses, narrow_bad, nalloc))
                need_f16_scale = true;
             else
                need_f32_scale = true;
@@ -20570,7 +20570,7 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
                scale_anchor_pos = apos;
                scale_anchor = anchor;
             }
-            if (agx_normflt_pair_use_f16(c[2], c[3], uses, narrow_bad, nalloc))
+            if (agx_normflt_pair_use_f16(ctx, c[2], c[3], uses, narrow_bad, nalloc))
                need_f16_scale = true;
             else
                need_f32_scale = true;
