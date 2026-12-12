@@ -12522,7 +12522,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    } else if (agx_chip_cooperative_matrix_supported(dev->dev.chip)) {
       NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat,
                cmat_enc == AGX_ISA_ENCODING_AGX3B ||
-               cmat_enc == AGX_ISA_ENCODING_AGX3C, false,
+               cmat_enc == AGX_ISA_ENCODING_AGX3C ||
+               cmat_enc == AGX_ISA_ENCODING_AGX3D, false,
                cmat_enc == AGX_ISA_ENCODING_AGX3C, robust_cmat_ssbo);
    }
 
