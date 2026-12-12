@@ -2721,6 +2721,24 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
    };
 
+   /* A pure DEVICE_LOCAL type (not host-visible): BOs bound from it carry
+    * cacheable GPU translations (DRM_ASAHI_BIND_CACHED). Uncached user
+    * mappings cap the GPU's DRAM read rate far below the SoC's bandwidth;
+    * cached mappings only lose coherence with CPU writes, which a
+    * non-host-visible type never sees — the GPU populates them itself.
+    * Its flags are a strict subset of the host-visible types below, so it
+    * precedes them in the table (VkPhysicalDeviceMemoryProperties ordering
+    * rule: a subset must have a lower memory-type index than its
+    * supersets). */
+   pdev->cached_weights_type = UINT8_MAX;
+   if (hk_cached_binds_supported(&pdev->dev)) {
+      pdev->cached_weights_type = pdev->mem_type_count;
+      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+         .heapIndex = sysmem_heap_idx,
+      };
+   }
+
    pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
       .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
@@ -2735,20 +2753,6 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
       .heapIndex = sysmem_heap_idx,
    };
-
-   /* A pure DEVICE_LOCAL type (not host-visible): BOs bound from it carry
-    * cacheable GPU translations (DRM_ASAHI_BIND_CACHED). Uncached user
-    * mappings cap the GPU's DRAM read rate far below the SoC's bandwidth;
-    * cached mappings only lose coherence with CPU writes, which a
-    * non-host-visible type never sees — the GPU populates them itself. */
-   pdev->cached_weights_type = UINT8_MAX;
-   if (hk_cached_binds_supported(&pdev->dev)) {
-      pdev->cached_weights_type = pdev->mem_type_count;
-      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-         .heapIndex = sysmem_heap_idx,
-      };
-   }
 
    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));

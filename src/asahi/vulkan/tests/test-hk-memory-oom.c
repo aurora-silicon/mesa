@@ -993,14 +993,16 @@ main(void)
     * AGX_BO_CACHED on its BO and is refused exportable handles, while
     * ordinary allocations stay uncached -- including on a device whose
     * physical-device memory tables were never populated (count 0), where
-    * cached_weights_type == 0 must not alias memory type 0. */
+    * cached_weights_type == 0 must not alias memory type 0. The fixture
+    * mirrors the production table, where the pure DEVICE_LOCAL type
+    * precedes its host-visible supersets at index 0. */
    pdev->mem_type_count = 3;
-   pdev->mem_types[2].heapIndex = 0;
-   pdev->mem_types[2].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-   pdev->cached_weights_type = 2;
+   pdev->mem_types[0].heapIndex = 0;
+   pdev->mem_types[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+   pdev->cached_weights_type = 0;
    fake_available = 64 * 1024 * MIB;
    before = bo_calls;
-   assert(alloc_type(dev, 4 * MIB, 2, &memory) == VK_SUCCESS);
+   assert(alloc_type(dev, 4 * MIB, 0, &memory) == VK_SUCCESS);
    assert(bo_calls == before + 1);
    struct agx_bo *cw_bo = hk_device_memory_from_handle(memory)->bo;
    assert(cw_bo->flags & AGX_BO_CACHED);
@@ -1013,7 +1015,7 @@ main(void)
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .pNext = &cached_export_info,
       .allocationSize = MIB,
-      .memoryTypeIndex = 2,
+      .memoryTypeIndex = 0,
    };
    assert(hk_AllocateMemory(hk_device_to_handle(dev), &cached_export_alloc,
                             &allocator, &memory) ==
@@ -1029,7 +1031,7 @@ main(void)
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .pNext = &zero_init,
       .allocationSize = MIB,
-      .memoryTypeIndex = 2,
+      .memoryTypeIndex = 0,
    };
    assert(hk_AllocateMemory(hk_device_to_handle(dev), &cached_zero_alloc,
                             &allocator, &memory) == VK_SUCCESS);
@@ -1037,10 +1039,89 @@ main(void)
    assert(cz_bo->flags & AGX_BO_CACHED);
    assert(cz_bo->flags & AGX_BO_NO_CACHE);
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
-   /* Ordinary type-0 stays uncached alongside the advertised type. */
-   assert(alloc(dev, MIB, &memory) == VK_SUCCESS);
+   /* Ordinary types stay uncached alongside the advertised type. */
+   assert(alloc_type(dev, MIB, 2, &memory) == VK_SUCCESS);
    assert(!(hk_device_memory_from_handle(memory)->bo->flags & AGX_BO_CACHED));
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+
+   /* Buffer requirements: an exportable (DMA_BUF/OPAQUE_FD) buffer never
+    * advertises the cached type -- allocating it with the export handles
+    * is refused with VK_ERROR_INVALID_EXTERNAL_HANDLE, so offering it
+    * would only trap device-local-first allocators. The query on an
+    * existing buffer agrees: its create-info chain carries usage only,
+    * and the buffer remembers the export handle types from creation. */
+   const VkExternalMemoryBufferCreateInfo ext_buf_info = {
+      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
+                     VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+   };
+   const VkBufferCreateInfo export_buf_create = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .pNext = &ext_buf_info,
+      .size = MIB,
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+   };
+   const VkDeviceBufferMemoryRequirements export_dev_req = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS,
+      .pCreateInfo = &export_buf_create,
+   };
+   VkMemoryRequirements2 buf_reqs = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+   };
+   hk_GetDeviceBufferMemoryRequirements(hk_device_to_handle(dev),
+                                        &export_dev_req, &buf_reqs);
+   assert(!(buf_reqs.memoryRequirements.memoryTypeBits &
+            (1u << pdev->cached_weights_type)));
+
+   const VkBufferCreateInfo plain_buf_create = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = MIB,
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+   };
+   const VkDeviceBufferMemoryRequirements plain_dev_req = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS,
+      .pCreateInfo = &plain_buf_create,
+   };
+   buf_reqs = (VkMemoryRequirements2){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+   };
+   hk_GetDeviceBufferMemoryRequirements(hk_device_to_handle(dev),
+                                        &plain_dev_req, &buf_reqs);
+   assert(buf_reqs.memoryRequirements.memoryTypeBits &
+          (1u << pdev->cached_weights_type));
+
+   VkBuffer export_buf;
+   assert(hk_CreateBuffer(hk_device_to_handle(dev), &export_buf_create,
+                          &allocator, &export_buf) == VK_SUCCESS);
+   const VkBufferMemoryRequirementsInfo2 export_buf_req = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
+      .buffer = export_buf,
+   };
+   buf_reqs = (VkMemoryRequirements2){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+   };
+   hk_GetBufferMemoryRequirements2(hk_device_to_handle(dev),
+                                   &export_buf_req, &buf_reqs);
+   assert(!(buf_reqs.memoryRequirements.memoryTypeBits &
+            (1u << pdev->cached_weights_type)));
+
+   VkBuffer plain_buf;
+   assert(hk_CreateBuffer(hk_device_to_handle(dev), &plain_buf_create,
+                          &allocator, &plain_buf) == VK_SUCCESS);
+   const VkBufferMemoryRequirementsInfo2 plain_buf_req = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
+      .buffer = plain_buf,
+   };
+   buf_reqs = (VkMemoryRequirements2){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+   };
+   hk_GetBufferMemoryRequirements2(hk_device_to_handle(dev), &plain_buf_req,
+                                   &buf_reqs);
+   assert(buf_reqs.memoryRequirements.memoryTypeBits &
+          (1u << pdev->cached_weights_type));
+   hk_DestroyBuffer(hk_device_to_handle(dev), export_buf, &allocator);
+   hk_DestroyBuffer(hk_device_to_handle(dev), plain_buf, &allocator);
+
    pdev->mem_type_count = 0;
    pdev->cached_weights_type = 0;
    agx_bo_cache_evict_all(&dev->dev);
