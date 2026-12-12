@@ -24171,3 +24171,104 @@ TEST_F(AGX3PackBinary, G18GNativeMixedLoadsNarrowChannelMasks)
          << (why ? why : "?");
    }
 }
+
+/* G18G (AGX3C with emit_agx3d) joins non-coherent F16/I16/I8 device loads onto
+ * shared scoreboard slots in compute and fragment shaders (matching I32), while
+ * keeping vertex shaders and coherent loads unjoined. */
+TEST_F(AGX3PackBinary, G18GNarrowDeviceLoadsBatchOntoSharedSlots)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+
+   auto decode_lddevs = [](const std::vector<uint8_t> &code) {
+      struct lddev_info {
+         uint8_t slot;
+         uint8_t wait_mask;
+      };
+      std::vector<lddev_info> out;
+      size_t off = 0;
+      while (off < code.size()) {
+         int len = agx3c_instr_length(code.data() + off, code.size() - off,
+                                      nullptr);
+         if (len <= 0)
+            break;
+         uint64_t f[AGX3_MAX_FIELDS] = {};
+         if (agx3_decode(&agx3c_table, code.data() + off, (unsigned)len,
+                         AGX3_MN_lddev, f) >= 0) {
+            uint8_t wait = 0;
+            for (unsigned s = 0; s < 8; ++s) {
+               if (f[60 + s])
+                  wait |= (uint8_t)(1u << s);
+            }
+            out.push_back({(uint8_t)f[12], wait});
+         }
+         off += (unsigned)len;
+      }
+      return out;
+   };
+
+   auto emit_10_narrow_loads = [](agx_builder *b, bool coherent) {
+      static const enum agx_format fmts[10] = {
+         AGX_FORMAT_F16, AGX_FORMAT_I16, AGX_FORMAT_I8, AGX_FORMAT_F16,
+         AGX_FORMAT_I16, AGX_FORMAT_I8,  AGX_FORMAT_F16, AGX_FORMAT_I16,
+         AGX_FORMAT_I8,  AGX_FORMAT_F16,
+      };
+      for (unsigned i = 0; i < 10; ++i) {
+         agx_device_load_to(b, agx_register(4 + 2 * i, AGX_SIZE_16),
+                            agx_uniform(16, AGX_SIZE_64), agx_immediate(i * 4),
+                            fmts[i], 0x1, 0, coherent);
+      }
+      agx_iadd_to(b, agx_register(30, AGX_SIZE_16),
+                  agx_register(4, AGX_SIZE_16), agx_register(22, AGX_SIZE_16),
+                  0);
+      agx_stop(b);
+   };
+
+   for (mesa_shader_stage stage : {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT}) {
+      SCOPED_TRACE(stage);
+      agx_builder *b = builder(enc);
+      b->shader->stage = stage;
+      b->shader->nir = rzalloc(b->shader, nir_shader);
+      b->shader->nir->info.stage = stage;
+      emit_10_narrow_loads(b, false);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const auto lddevs = decode_lddevs(code);
+      ASSERT_EQ(lddevs.size(), 10u);
+
+      unsigned slot_counts[9] = {0};
+      for (unsigned i = 0; i < lddevs.size(); ++i) {
+         EXPECT_GE(lddevs[i].slot, 1u);
+         EXPECT_LE(lddevs[i].slot, 8u);
+         EXPECT_EQ(lddevs[i].wait_mask, 0u)
+            << "load " << i << " must not stall mid-batch";
+         slot_counts[lddevs[i].slot]++;
+      }
+      bool shared_slot = false;
+      for (unsigned s = 1; s <= 8; ++s)
+         shared_slot |= slot_counts[s] >= 2;
+      EXPECT_TRUE(shared_slot) << "10 narrow loads must share AGX3C's 8 slots";
+   }
+
+   /* Vertex shaders and coherent loads remain unjoined on G18G. */
+   for (bool test_vertex : {true, false}) {
+      SCOPED_TRACE(test_vertex ? "vertex" : "coherent");
+      agx_builder *b = builder(enc);
+      b->shader->stage = test_vertex ? MESA_SHADER_VERTEX : MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(b->shader, nir_shader);
+      b->shader->nir->info.stage = b->shader->stage;
+      emit_10_narrow_loads(b, !test_vertex);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const auto lddevs = decode_lddevs(code);
+      ASSERT_EQ(lddevs.size(), 10u);
+
+      bool waited = false;
+      for (unsigned i = 8; i < lddevs.size(); ++i)
+         waited |= lddevs[i].wait_mask != 0u;
+      EXPECT_TRUE(waited);
+   }
+}

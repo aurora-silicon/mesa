@@ -14521,9 +14521,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          if (batch_device_loads &&
              I->op == AGX_OPCODE_DEVICE_LOAD &&
              (I->format == AGX_FORMAT_I32 ||
-              (!ctx->key->dev.emit_agx3d &&
-               (I->format == AGX_FORMAT_F16 || I->format == AGX_FORMAT_I16 ||
-                I->format == AGX_FORMAT_I8))) &&
+              I->format == AGX_FORMAT_F16 || I->format == AGX_FORMAT_I16 ||
+              I->format == AGX_FORMAT_I8) &&
              !I->coherent && !I->agx3_tex_coord_start) {
             e->join_class = 1;
             e->join_limit = 8;
