@@ -23655,8 +23655,8 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
 
    const enum agx_chip chip = dev->dev.chip;
    const bool native_agx3 = agx_chip_native_agx3(chip);
-   const bool m5 = agx_chip_g17_m5(chip);
-   if (!native_agx3 && !m5)
+   const bool hal300 = agx_chip_hal300_path(chip);
+   if (!native_agx3 && !hal300)
       return start;
    if (batch && (!native_agx3 || batch->cs != cs ||
                  draw_count - start > batch->capacity - batch->count))
@@ -23671,6 +23671,11 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
 
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const bool republishes = hk_gfx_republishes_render_state(cmd);
+   /* G18G re-encodes vertex loaders into AGX3D rather than populating the
+    * AGX3C multi-draw ioto patch template; keep republishing multi-draws on
+    * hk_g17p_emit_indirect_record(), which still avoids hk_draw_impl(). */
+   if (republishes && chip == AGX_CHIP_G18G)
+      return start;
 
    struct hk_shader *hw_vs = NULL;
    bool uses_base_param = false;
@@ -24048,7 +24053,7 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
          cs->stats.robust_index_draws += emitted;
          if (native_agx3)
             cs->g17p_bind_tail.valid = false;
-      } else if (native_agx3 || (m5 && template_draw->indexed)) {
+      } else if (native_agx3 || (hal300 && template_draw->indexed)) {
          cs->restart_index_set = false;
       }
 
@@ -24770,7 +24775,7 @@ hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
    const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
                      AGX_CS_GENERATION_AGX2;
    int eligible =
-      agx_chip_native_or_m5(dev->dev.chip) ? -1 : 0;
+      agx_chip_agx3_path(dev->dev.chip) ? -1 : 0;
    unsigned fast_attempts = 0;
    for (unsigned draw_id = 0; draw_id < drawCount; ++draw_id) {
       uint64_t addr = base + (uint64_t)stride * draw_id;
@@ -24863,7 +24868,7 @@ hk_g17p_draw_robust_multi(struct hk_cmd_buffer *cmd, uint64_t buffer,
       return true;
 
    const bool eligible =
-      agx_chip_native_or_m5(dev->dev.chip) && batch.count == 1 &&
+      agx_chip_agx3_path(dev->dev.chip) && batch.count == 1 &&
       hk_g17p_indirect_records_eligible(cmd, &first, true);
 
    unsigned fast_attempts = 0;
@@ -24944,7 +24949,7 @@ hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
    const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
                      AGX_CS_GENERATION_AGX2;
    int eligible =
-      agx_chip_native_or_m5(dev->dev.chip) ? -1 : 0;
+      agx_chip_agx3_path(dev->dev.chip) ? -1 : 0;
    unsigned fast_attempts = 0;
    for (unsigned draw_id = 0; draw_id < drawCount; ++draw_id) {
       uint64_t addr = buffer + (uint64_t)stride * draw_id;
@@ -25420,7 +25425,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
          agx_draw_indexed_indirect(in, ib.addr, ib.range, 0, 0);
       probe.restart = dyn->ia.primitive_restart_enable;
       probe.index_size = gfx->index.size;
-      if (agx_chip_native_or_m5(dev->dev.chip) &&
+      if (agx_chip_agx3_path(dev->dev.chip) &&
           probe.index_buffer_range_B == 0) {
          probe.index_buffer = AGX_ZERO_PAGE_ADDRESS;
          probe.index_buffer_range_B = 4;
@@ -25462,7 +25467,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
    uint32_t span_cap = ARRAY_SIZE(stack_spans);
    uint32_t num_spans = 0;
 
-   int eligible = agx_chip_native_or_m5(dev->dev.chip) ? -1 : 0;
+   int eligible = agx_chip_agx3_path(dev->dev.chip) ? -1 : 0;
    struct hk_addr_range ib = gfx->index.buffer;
 
    /* Draw 0 flushes any pending graphics state through the standard path. */
@@ -25499,7 +25504,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
     * List differing only in its 48-bit indirect-command pointer. */
    bool emitted_fast = false;
    const uint64_t last_in = in + (uint64_t)stride * (maxDrawCount - 1);
-   if (agx_chip_native_or_m5(dev->dev.chip) &&
+   if (agx_chip_agx3_path(dev->dev.chip) &&
        !hk_gfx_republishes_render_state(cmd) && (in & 3u) == 0 &&
        last_in >= in && last_in < (UINT64_C(1) << 48)) {
       struct agx_draw next_draw =
@@ -25544,7 +25549,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
          cs->stats.calls += remaining;
          hk_upload_stat(cmd, draws, remaining);
          if (agx_chip_native_agx3(dev->dev.chip) ||
-             (agx_chip_g17_m5(dev->dev.chip) && indexed))
+             (agx_chip_hal300_path(dev->dev.chip) && indexed))
             cs->restart_index_set = false;
          hk_note_attachmentless_draws(cmd, cs, remaining);
          hk_note_pre_raster_images(cmd, cs);
