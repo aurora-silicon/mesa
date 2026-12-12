@@ -1529,6 +1529,41 @@ TEST_F(Optimizer, G17PBallotOfTwoRegistersKeepsTheComparison)
    ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
 }
 
+TEST_F(Optimizer, AGX3CMirrorTwoNegatedMoves)
+{
+   for (bool agx3d : {false, true}) {
+      for (bool absolute : {false, true}) {
+         SCOPED_TRACE(testing::Message() << agx3d << absolute);
+         agx_builder *b = agx_test_builder(mem_ctx);
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+         key.dev.chip = agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17S;
+         key.dev.emit_agx3d = agx3d;
+         b->shader->key = &key;
+
+         agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index y = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index lhs = agx_fmov(b, agx_neg(x));
+         agx_index rhs = agx_fmov(b, absolute ? agx_abs(y) : agx_neg(y));
+         agx_index out = agx_temp(b->shader, AGX_SIZE_16);
+         agx_instr *cmp = agx_fcmp_to(b, out, lhs, rhs, AGX_FCOND_LT, false);
+         agx_unit_test(b, out);
+
+         agx_optimizer_forward(b->shader);
+         agx_dce(b->shader, true);
+         agx_lower_m5_alu_operands(b->shader);
+
+         EXPECT_EQ(cmp->fcond, absolute ? AGX_FCOND_LT : AGX_FCOND_GT);
+         EXPECT_TRUE(agx_is_equiv(cmp->src[0], absolute ? lhs : x));
+         EXPECT_TRUE(agx_is_equiv(cmp->src[1], absolute ? rhs : y));
+         unsigned moves = 0;
+         agx_foreach_instr_global(b->shader, I)
+            moves += I->op == AGX_OPCODE_FADD;
+         EXPECT_EQ(moves, absolute ? 2u : 0u);
+      }
+   }
+}
+
 /* No AGX3 ballot compare takes a source modifier. On AGX3B, where FCMP
  * natively carries .abs/.neg, a SIMD ballot of a comparison against |y| or -y
  * ballots the opposite comparison against zero and a quad ballot keeps the

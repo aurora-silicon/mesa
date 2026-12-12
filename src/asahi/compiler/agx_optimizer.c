@@ -238,7 +238,18 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
          const bool mirrorable_imm =
             !has_abs && other.type == AGX_INDEX_IMMEDIATE &&
             other.value <= UINT8_MAX && !other.neg && !other.abs;
-         if (ins->op == AGX_OPCODE_FCMPSEL || !mirrorable_imm)
+         /* Two negated registers can also be mirrored. Look through the
+          * other move before either source has been propagated.
+          */
+         const agx_index lhs = agx_peek_fmov_src(src, defs);
+         const agx_index rhs = other.neg ? other : agx_peek_fmov_src(other, defs);
+         const bool mirrorable_pair =
+            lhs.type == AGX_INDEX_NORMAL && rhs.type == AGX_INDEX_NORMAL &&
+            lhs.size == src.size && rhs.size == other.size &&
+            !lhs.memory && !rhs.memory && !lhs.abs && !rhs.abs &&
+            lhs.neg && rhs.neg;
+         if (ins->op == AGX_OPCODE_FCMPSEL ||
+             !(mirrorable_imm || mirrorable_pair))
             continue;
       }
 
