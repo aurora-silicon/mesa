@@ -18,7 +18,7 @@
  */
 
 #include "agx_nir.h"
-#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
 
 /* Bound the fact set and the work spent expanding boolean expression trees.
  * Stopping early only loses opportunities to fold.
@@ -343,13 +343,17 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
             if (agx_has_scalar_guard(alu)) {
                bool val;
                if (agx_bcsel_guard_lookup(g, alu->src[0].src.ssa, &val)) {
-                  unsigned arm = val ? 1 : 2;
-                  if (nir_alu_has_trivial_src(alu, arm)) {
-                     nir_def_rewrite_uses(&alu->def, alu->src[arm].src.ssa);
-                     nir_instr_remove(&alu->instr);
-                     impl_progress = true;
-                     continue;
-                  }
+                  /* The proof covers every use. Compose the arm's swizzle
+                   * into ALU consumers. Insert any move for other uses before
+                   * the select so this walk skips the new definition, which
+                   * has no entry in the guard table.
+                   */
+                  nir_builder b = nir_builder_at(nir_before_instr(instr));
+                  nir_def_rewrite_uses_with_alu_src(&b, &alu->def,
+                                                    alu->src[val ? 1 : 2]);
+                  nir_instr_remove(instr);
+                  impl_progress = true;
+                  continue;
                }
             }
 
@@ -370,8 +374,8 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                if (!agx_bcsel_guard_lookup(&eg, sel->src[0].src.ssa, &val))
                   continue;
 
-               /* This select survived, possibly because of a swizzle.
-                * Bypass only arms that cannot extend a live range.
+               /* Other uses keep this select live. Bypass only arms
+                * that cannot extend a live range.
                 */
                nir_alu_src *arm = &sel->src[val ? 1 : 2];
                if (!agx_def_is_zero_pressure(arm->src.ssa))

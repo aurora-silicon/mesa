@@ -255,7 +255,7 @@ test_else_loop_subgroup(void)
 }
 
 static void
-test_swizzled_arm(bool constant)
+test_swizzled_arm(bool constant, bool shared)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
                                                   "bcsel_guard_swizzle");
@@ -277,17 +277,64 @@ test_swizzled_arm(bool constant)
    nir_def *outer = nir_bcsel(&b, cond, sum, gid);
    nir_store_agx(&b, nir_channel(&b, outer, 0), base, nir_imm_int(&b, 0),
                  .format = PIPE_FORMAT_R32_UINT);
+   nir_def *extra = NULL;
+   if (shared) {
+      extra = nir_channel(&b, inner, 1);
+      nir_store_agx(&b, extra, base, nir_imm_int(&b, 1),
+                    .format = PIPE_FORMAT_R32_UINT);
+   }
 
-   /* The selected arm is yzx, read as zyx. Only a constant may bypass
-    * the swizzled select, and it must then be read as xzy.
+   /* The selected arm is yzx, read as zyx. Deleting the select must
+    * compose these to xzy. If another use keeps it live, only the
+    * constant arm can bypass it here.
     */
+   bool rewrite = !shared || constant;
    nir_validate_shader(b.shader, "before swizzle");
-   CHECK(agx_nir_opt_bcsel_guard(b.shader) == constant);
+   CHECK(agx_nir_opt_bcsel_guard(b.shader) == rewrite);
    nir_validate_shader(b.shader, "after swizzle");
-   CHECK(use->src.ssa == (constant ? arm : inner));
-   CHECK(use->swizzle[0] == (constant ? 0 : 2));
-   CHECK(use->swizzle[1] == (constant ? 2 : 1));
-   CHECK(use->swizzle[2] == (constant ? 1 : 0));
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == (shared ? 2 : 1));
+   CHECK(use->src.ssa == (rewrite ? arm : inner));
+   CHECK(use->swizzle[0] == (rewrite ? 0 : 2));
+   CHECK(use->swizzle[1] == (rewrite ? 2 : 1));
+   CHECK(use->swizzle[2] == (rewrite ? 1 : 0));
+   if (shared) {
+      CHECK(nir_def_as_alu(extra)->src[0].src.ssa == inner);
+      CHECK(nir_def_as_alu(extra)->src[0].swizzle[0] == 1);
+   }
+   ralloc_free(b.shader);
+}
+
+static void
+test_swizzled_store(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bcsel_guard_store");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *cond = nir_ine_imm(&b, nir_channel(&b, gid, 0), 0);
+   nir_push_if(&b, cond);
+   nir_def *sel = nir_bcsel(&b, cond, gid, nir_imm_ivec3(&b, 1, 2, 3));
+   nir_alu_src *arm = &nir_def_as_alu(sel)->src[1];
+   arm->swizzle[0] = 2;
+   arm->swizzle[1] = 0;
+   arm->swizzle[2] = 1;
+   nir_intrinsic_instr *store = nir_store_agx(
+      &b, sel, base, nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
+   nir_pop_if(&b, NULL);
+
+   /* A store cannot carry an ALU swizzle. Keep the original component
+    * order at the store by materializing it before the removed select.
+    */
+   nir_validate_shader(b.shader, "before swizzled store");
+   CHECK(agx_nir_opt_bcsel_guard(b.shader));
+   nir_validate_shader(b.shader, "after swizzled store");
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 0);
+   nir_alu_instr *mov = nir_def_as_alu(store->src[0].ssa);
+   CHECK(mov->op == nir_op_mov);
+   CHECK(mov->src[0].src.ssa == gid);
+   CHECK(mov->src[0].swizzle[0] == 2);
+   CHECK(mov->src[0].swizzle[1] == 0);
+   CHECK(mov->src[0].swizzle[2] == 1);
    ralloc_free(b.shader);
 }
 
@@ -325,8 +372,11 @@ main(void)
    test_escape();
    test_mixed_uses();
    test_else_loop_subgroup();
-   test_swizzled_arm(true);
-   test_swizzled_arm(false);
+   test_swizzled_arm(true, false);
+   test_swizzled_arm(false, false);
+   test_swizzled_arm(true, true);
+   test_swizzled_arm(false, true);
+   test_swizzled_store();
    test_conflicting_facts();
    if (failures) {
       fprintf(stderr, "test-opt-bcsel-guard: %u failure(s)\n", failures);
