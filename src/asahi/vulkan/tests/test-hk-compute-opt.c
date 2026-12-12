@@ -7,6 +7,8 @@
 #include "hk_cmd_buffer.h"
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
+#include "hk_device.h"
+#include "vk_physical_device.h"
 
 #include "agx_compile.h"
 #include "compiler/glsl_types.h"
@@ -167,6 +169,27 @@ test_rgba8_to_gray(void)
       true, &desc, &plan, 0, 0, 0, 1, 64, 1, TEST_MAX_WG_X, TEST_MAX_WG_Y, &gx,
       &gy));
    assert(gx == 3 && gy == 16);
+
+   /* Exercise the recording decision with a valid plan and disjoint VAs.
+    * A tracked buffer can acquire an alias before this command is submitted,
+    * even if the current mappings allow weak barriers. */
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct vk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   assert(dev && pdev);
+   dev->vk.physical = pdev;
+   dev->dev.chip = AGX_CHIP_G17P;
+   dev->host_alias.dynamic = true;
+   pdev->properties.maxComputeWorkGroupCount[0] = TEST_MAX_WG_X;
+   pdev->properties.maxComputeWorkGroupCount[1] = TEST_MAX_WG_Y;
+   assert(hk_compute_opt_validate_dispatch(
+      dev, &desc, &plan, 0, 0, 0, 1, 64, 1, &gx, &gy));
+   p_atomic_inc(&dev->sparse_alias.active_objects);
+   assert(!hk_cdm_alias_scope(dev));
+   assert(!hk_compute_opt_validate_dispatch(
+      dev, &desc, &plan, 0, 0, 0, 1, 64, 1, &gx, &gy));
+   free(pdev);
+   free(dev);
+
    /* Reject alias_free == false, non-zero base, and overlapping VA ranges. */
    assert(!hk_compute_opt_validate_dispatch_core(
       false, &desc, &plan, 0, 0, 0, 1, 64, 1, TEST_MAX_WG_X, TEST_MAX_WG_Y, &gx,

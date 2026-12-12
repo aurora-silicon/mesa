@@ -615,6 +615,18 @@ hk_cdm_alias_scope(const struct hk_device *dev)
            dev->may_alias_memory || p_atomic_read(&dev->alias_live));
 }
 
+/* Unlike a barrier word, a recorded dispatch cannot be patched when a
+ * later sparse bind aliases two addresses. Keep the original dispatch for
+ * the lifetime of any tracked sparse buffer, even during 1:1 mappings.
+ */
+static inline bool
+hk_dispatch_can_assume_no_alias(const struct hk_device *dev)
+{
+   return p_atomic_read(&dev->sparse_alias.active_objects) == 0 &&
+          p_atomic_read(&dev->va_alias_resources) == 0 &&
+          p_atomic_read(&dev->alias_live) == 0 && !hk_cdm_alias_scope(dev);
+}
+
 /* Whether the CDM strong flush has a memory-scoped form, which memory
  * reached through a second address needs (hk_cdm_alias_scope()). Keyed on
  * AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY (G17P and M5, 0x6000157c) and on G16G

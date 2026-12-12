@@ -122,6 +122,8 @@ test_single_va_routing_ro_shadow_skip_and_canonical_sparse(void)
    struct agx_bo fill = {.uapi_handle = 2}, zero = {.uapi_handle = 3};
    struct hk_device *dev = make_test_device(&fill, &zero);
 
+   assert(hk_dispatch_can_assume_no_alias(dev));
+
    struct agx_va va0 = {.addr = UINT64_C(0x4000000000), .size_B = 16 * AIL_PAGESIZE};
    struct hk_buffer buf = {0};
    buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
@@ -195,6 +197,10 @@ test_single_va_routing_ro_shadow_skip_and_canonical_sparse(void)
    assert(p_atomic_read(&dev->va_alias_resources) == 0);
    assert(!hk_cdm_alias_scope(dev));
 
+   /* The 1:1 mapping permits weak, patchable barriers. A dispatch
+    * rewritten here would survive the second mapping below. */
+   assert(!hk_dispatch_can_assume_no_alias(dev));
+
    /* 3. Double-mapping page 2 of bo0 at a second VA escalates 0 -> 1 and patches
     *    live executable command buffers in place. */
    struct hk_cmd_buffer cmd;
@@ -224,6 +230,9 @@ test_single_va_routing_ro_shadow_skip_and_canonical_sparse(void)
    assert(p_atomic_read(&dev->alias_live) == 0);
    assert(p_atomic_read(&dev->va_alias_resources) == 0);
    assert(!hk_cdm_alias_scope(dev));
+
+   /* Removing the alias does not rule out a later rebind. */
+   assert(!hk_dispatch_can_assume_no_alias(dev));
 
    /* 4b. Remapping the sole bound page of a BO to a different page of the SAME
     *     BO must preserve its entry cleanly without freeing/corrupting it. */
@@ -258,6 +267,7 @@ test_single_va_routing_ro_shadow_skip_and_canonical_sparse(void)
    assert(p_atomic_read(&dev->va_alias_resources) == 0);
    assert(p_atomic_read(&dev->sparse_alias.bo_entries_live) == 0);
 
+   assert(hk_dispatch_can_assume_no_alias(dev));
    destroy_test_device(dev);
 }
 
