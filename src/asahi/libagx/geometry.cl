@@ -531,15 +531,17 @@ libagx_line_stipple_setup(
 {
    uint tid = cl_local_id.x;
    uint verts_per_inst = vp->verts_per_instance;
-   uint prims_per_inst = gp->grid[0];
-   uint inst_count = gp->grid[1];
-   uint64_t total_prims64 = (uint64_t)prims_per_inst * inst_count;
-   bool table_fits = total_prims64 <= (uint64_t)UINT32_MAX / 8u;
 
    local uint64_t s_table_va;
+   local uint s_prims_per_inst;
+   local uint s_inst_count;
    local uint s_chunk[64];
    local uint s_sub[2];
    if (tid == 0) {
+      uint prims_per_inst = gp->grid[0];
+      uint inst_count = gp->grid[1];
+      uint64_t total_prims64 = (uint64_t)prims_per_inst * inst_count;
+      bool table_fits = total_prims64 <= (uint64_t)UINT32_MAX / 8u;
       uint64_t ptr = table_fits ? fixed_table : 0;
       if (!ptr && total_prims64 > 0 && table_fits) {
          uint offs = 0;
@@ -560,10 +562,15 @@ libagx_line_stipple_setup(
          gp->input_primitives = 0;
       }
       s_table_va = ptr;
+      s_prims_per_inst = prims_per_inst;
+      s_inst_count = inst_count;
    }
    barrier(CLK_LOCAL_MEM_FENCE);
 
    uint64_t table_va = s_table_va;
+   uint prims_per_inst = s_prims_per_inst;
+   uint inst_count = s_inst_count;
+   uint64_t total_prims64 = (uint64_t)prims_per_inst * inst_count;
    if (!table_va || total_prims64 == 0)
       return;
 
