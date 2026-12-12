@@ -1768,6 +1768,28 @@ test_ray_queries(void)
    assert(off == dev.aurora_v2->queues[0].prod_bytes);
    teardown_device_and_queue(&dev);
 
+   /* M5 carries scratch and intersection tables alongside dispatch storage,
+    * without requiring render ray queries. */
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.feat_compat =
+      DRM_AURORA_FEAT_COMPUTE_RESOURCES | DRM_AURORA_FEAT_COMPUTE_RAY_QUERY;
+   struct drm_asahi_compute_program prog = test_program(0);
+   struct drm_asahi_cmd_compute_with_prior m5 = c;
+   m5.scs_layout = 0x00800000280100e8ull;
+   m5.cdm_auxiliary_allocation = 11;
+   m5.intersection_count = 127;
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_SET_COMPUTE_RESOURCES, &prog, sizeof(prog));
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &m5, sizeof(m5));
+   assert(submit_stream(&dev, &cs) == 0 && m.executed_count == 1);
+   assert(ring_read_compute(ring_buf, 0, &rc) == dev.aurora_v2->queues[0].prod_bytes);
+   check_resources(&rc, 1);
+   assert(rc.rq_count == 1 && rc.rq[0].scs_layout == m5.scs_layout &&
+          rc.rq[0].auxiliary == m5.cdm_auxiliary_allocation &&
+          rc.rq[0].intersection_pool == m5.intersection_pool &&
+          rc.rq[0].intersection_count == m5.intersection_count);
+   teardown_device_and_queue(&dev);
+
    /* A stage-prior render's tail is its tiling compute prefix, never stages. */
    setup_device_and_queue(&dev, &progress, ring_buf, &m);
    dev.aurora_v2->info.feat_compat = DRM_AURORA_FEAT_RENDER_RAY_QUERY;

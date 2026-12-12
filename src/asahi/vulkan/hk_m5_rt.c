@@ -56,10 +56,7 @@ static_assert(HK_M5_RT_TRI_SLOT >= HK_M5_RT_TRI_SLOT_BASE &&
 bool
 hk_m5_rt_supported(const struct agx_device *dev)
 {
-   /* Aurora 3.1 can plan dispatch storage but cannot carry intersector state. */
-   if (!dev || dev->aurora_v2)
-      return false;
-   return agx_chip_g17_m5(dev->chip) &&
+   return dev && agx_chip_g17_m5(dev->chip) &&
           agx_chip_isa_encoding(dev->chip) == AGX_ISA_ENCODING_AGX3C &&
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES) &&
           agx_compute_ray_query(dev);
