@@ -649,6 +649,17 @@ if with_tests
   )
 
   test(
+    'hk_omm_table',
+    executable(
+      'hk_omm_table_test',
+      files('tests/test-hk-omm-table.c'),
+      include_directories : [inc_include, inc_src],
+      c_args : [c_msvc_compat_args],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'hk_gen1_as_precomp',
     executable(
       'hk_gen1_as_precomp_test',

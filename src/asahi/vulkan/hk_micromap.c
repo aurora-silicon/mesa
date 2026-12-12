@@ -179,6 +179,7 @@ hk_CmdBuildMicromapsEXT(VkCommandBuffer commandBuffer, uint32_t infoCount,
                         const VkMicromapBuildInfoEXT *pInfos)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
    for (uint32_t i = 0; i < infoCount && !vk_command_buffer_has_error(&cmd->vk); ++i)
       hk_cmd_build_micromap(cmd, &pInfos[i]);
 }
@@ -214,6 +215,7 @@ hk_CmdCopyMicromapEXT(VkCommandBuffer commandBuffer,
                       const VkCopyMicromapInfoEXT *pInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
    VK_FROM_HANDLE(hk_micromap, src, pInfo->src);
    VK_FROM_HANDLE(hk_micromap, dst, pInfo->dst);
    /* An image has no unused space, so compaction is a clone. */
@@ -231,6 +233,7 @@ hk_CmdCopyMicromapToMemoryEXT(VkCommandBuffer commandBuffer,
                               const VkCopyMicromapToMemoryInfoEXT *pInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
    VK_FROM_HANDLE(hk_micromap, src, pInfo->src);
    if (pInfo->mode != VK_COPY_MICROMAP_MODE_SERIALIZE_EXT) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
@@ -249,6 +252,7 @@ hk_CmdCopyMemoryToMicromapEXT(VkCommandBuffer commandBuffer,
                               const VkCopyMemoryToMicromapInfoEXT *pInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
    VK_FROM_HANDLE(hk_micromap, dst, pInfo->dst);
    if (pInfo->mode != VK_COPY_MICROMAP_MODE_DESERIALIZE_EXT) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);

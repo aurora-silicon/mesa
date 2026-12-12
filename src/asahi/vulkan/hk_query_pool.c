@@ -30,6 +30,7 @@
 #include "vk_common_entrypoints.h"
 #include "vk_enum_to_str.h"
 
+#include "asahi/compiler/agx_nir_gen1_ray_query.h"
 #include "asahi/lib/agx_bo.h"
 #include "asahi/libagx/libagx.h"
 #include "asahi/libagx/query.h"
@@ -272,13 +273,14 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
             queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR ? 0 :
             queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR ? 1 :
             queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR ? 2 : 3);
-         const uint64_t omm_bytes =
-            queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
-               ? hk_omm_table_bytes(dev, as) : 0;
-         if (omm_bytes)
+         const bool compact =
+            queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+         if (dev->gen1_omm_directory &&
+             (compact || queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR)) {
             libagx_omm_size_adjust(cmd, agx_1d(1), AGX_BARRIER_ALL,
                                    hk_query_report_addr(dev, pool, firstQuery + i),
-                                   omm_bytes);
+                                   AGX_GEN1_OMM_DIRECTORY_VA, metadata, compact);
+         }
       } else {
          libagx_agx3_as_property(cmd, agx_1d(1), AGX_BARRIER_ALL,
             ALIGN_POT(vk_acceleration_structure_get_va(as), UINT64_C(1024)),
@@ -301,6 +303,7 @@ hk_CmdWriteMicromapsPropertiesEXT(VkCommandBuffer commandBuffer,
                                   uint32_t firstQuery)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if ((queryType != VK_QUERY_TYPE_MICROMAP_COMPACTED_SIZE_EXT &&

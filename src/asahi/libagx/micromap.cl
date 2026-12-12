@@ -220,76 +220,106 @@ libagx_omm_table_resolve(global uint32_t *table,
    table[first + t] = value;
 }
 
-/* Copy an OMM table (acceleration-structure clone), sized by its header and
- * bounded by limit_bytes, and publish the copy. */
-KERNEL(32)
-libagx_omm_table_copy(global uint32_t *dst, global uint32_t *src,
-                      uint64_t limit_bytes, global uint32_t *directory_entry,
-                      uint64_t table_va)
+/* Builds can execute in a different order from command recording. Read
+ * the directory populated by the last executed build or copy for both
+ * the size query and the copy. A TLAS has a null table address.
+ */
+static inline global uint32_t *
+omm_entry(global uint32_t *directory, uint32_t id)
 {
-   uint32_t geometry_count = src[1], primitives = src[2];
-   uint64_t bytes = LIBAGX_OMM_TABLE_HEADER_BYTES +
-                    (uint64_t)geometry_count * LIBAGX_OMM_TABLE_GEOMETRY_BYTES +
-                    (uint64_t)primitives * 4;
-   if (bytes > limit_bytes)
-      bytes = limit_bytes;
+   return directory + (uint64_t)id * (LIBAGX_OMM_DIRECTORY_ENTRY_BYTES / 4);
+}
+
+static inline uint64_t
+omm_table_va(global uint32_t *entry)
+{
+   return (uint64_t)entry[0] | ((uint64_t)entry[1] << 32);
+}
+
+KERNEL(32)
+libagx_omm_table_copy(global uint32_t *directory, global uint64_t *src_metadata,
+                      global uint64_t *dst_metadata, uint64_t dst_bytes,
+                      uint32_t compact)
+{
+   global struct libagx_gen1_as_metadata *src =
+      (global struct libagx_gen1_as_metadata *)src_metadata;
+   global struct libagx_gen1_as_metadata *dst =
+      (global struct libagx_gen1_as_metadata *)dst_metadata;
+   global uint32_t *from = omm_entry(directory, src->resource_id);
+   global uint32_t *to = omm_entry(directory, dst->resource_id);
+   uint64_t address = omm_table_va(from);
+   uint64_t bytes = libagx_omm_table_bytes(from[2], from[3]);
+   uint64_t offset = libagx_omm_table_offset(dst->storage_bytes,
+                                             address - src->native_base, compact);
+   if (!address || offset > dst_bytes || bytes > dst_bytes - offset) {
+      if (cl_global_id.x == 0)
+         to[0] = to[1] = to[2] = to[3] = 0;
+      return;
+   }
+
+   global uint32_t *input = (global uint32_t *)address;
+   uint64_t table_va = dst->native_base + offset;
+   global uint32_t *output = (global uint32_t *)table_va;
    uint64_t first = (uint64_t)cl_global_id.x * 4;
    for (uint32_t i = 0; i < 4; ++i) {
       uint64_t word = first + i;
       if (word * 4 < bytes)
-         dst[word] = src[word];
+         output[word] = input[word];
    }
    if (cl_global_id.x == 0) {
-      directory_entry[0] = (uint32_t)table_va;
-      directory_entry[1] = (uint32_t)(table_va >> 32);
-      directory_entry[2] = geometry_count;
-      directory_entry[3] = primitives;
+      to[0] = (uint32_t)table_va;
+      to[1] = (uint32_t)(table_va >> 32);
+      to[2] = from[2];
+      to[3] = from[3];
    }
 }
 
-/* A compacted-size report of a BLAS with an OMM table: the table follows the
- * compacted image, 16-byte aligned. */
 KERNEL(1)
-libagx_omm_size_adjust(global uint64_t *report, uint64_t table_bytes)
+libagx_omm_size_adjust(global uint64_t *report, global uint32_t *directory,
+                       global uint64_t *metadata, uint32_t compact)
 {
-   *report = ((*report + 15) & ~(uint64_t)15) + table_bytes;
+   global struct libagx_gen1_as_metadata *live =
+      (global struct libagx_gen1_as_metadata *)metadata;
+   global uint32_t *entry = omm_entry(directory, live->resource_id);
+   uint64_t address = omm_table_va(entry);
+   if (!address)
+      return;
+   uint64_t offset = libagx_omm_table_offset(*report, address - live->native_base,
+                                             compact);
+   uint64_t span = offset + libagx_omm_table_bytes(entry[2], entry[3]);
+   if (span > *report)
+      *report = span;
 }
 
-/* One thread per instance slot of a TLAS: mark the TLAS's directory entry
- * when an instance needs micromaps (see LIBAGX_OMM_TLAS_STAMP_BIT). The
- * instance pointers start at the image's LIBAGX_GEN1_AS_POINTER_WORD offset
- * and end where its descriptor (word 14) starts; each 16-byte entry holds the
- * record's offset plus 4, or 0 for an inactive instance. Each record stores
- * its BLAS's AS id at +4 and its instance flags at +8. A copy passes the
- * destination's metadata (only TLASes are scanned) and no instance bound. */
+/* Each build and copy clears the TLAS entry before this dispatch. A
+ * command buffer can be replayed with different instances, so the flag
+ * must reflect this execution even if the previous one had linked BLASes.
+ */
 KERNEL(32)
 libagx_omm_tlas_scan(global uint32_t *entry, global uint8_t *tlas,
-                     global uint32_t *directory, global uint32_t *metadata,
-                     uint32_t instance_bound, uint32_t stamp)
+                     global uint32_t *directory, global uint64_t *metadata,
+                     uint32_t instance_bound)
 {
-   if (metadata && ((global struct libagx_gen1_as_metadata *)metadata)->geometry_type != 2u)
-      return;
-   global uint64_t *words = (global uint64_t *)tlas;
-   if (instance_bound == 0xffffffffu)
-      instance_bound = words[LIBAGX_GEN1_AS_SIZE_WORD]
-         ? (uint32_t)((words[14] - words[LIBAGX_GEN1_AS_POINTER_WORD]) / 16) : 0;
-   uint32_t i = cl_global_id.x;
-   if (i == 0) {
-      entry[0] = 0;
-      entry[1] = 0;
-      entry[2] = stamp;
+   if (metadata) {
+      global struct libagx_gen1_as_metadata *live =
+         (global struct libagx_gen1_as_metadata *)metadata;
+      if (live->geometry_type != 2u)
+         return;
+      instance_bound = live->leaf_bound;
    }
-   if (i >= instance_bound)
+
+   /* A build with only inactive instances emits an empty header. */
+   global uint64_t *words = (global uint64_t *)tlas;
+   uint64_t i = cl_global_id.x;
+   if (i >= instance_bound || !words[LIBAGX_GEN1_AS_SIZE_WORD])
       return;
-   uint64_t record = *(global uint64_t *)(tlas + words[LIBAGX_GEN1_AS_POINTER_WORD] +
-                                          (uint64_t)i * 16);
-   if (!record)
+   global uint64_t *pointers =
+      (global uint64_t *)(tlas + words[LIBAGX_GEN1_AS_POINTER_WORD]);
+   if (pointers[2 * i + 1] != 1)
       return;
-   global uint32_t *instance = (global uint32_t *)(tlas + record - 4);
+   global uint32_t *instance = (global uint32_t *)(tlas + pointers[2 * i] - 4);
    if (instance[2] & LIBAGX_OMM_INSTANCE_DISABLE)
       return;
-   global uint32_t *blas = directory + (uint64_t)instance[1] *
-                                       (LIBAGX_OMM_DIRECTORY_ENTRY_BYTES / 4);
-   if (blas[0] | blas[1])
-      entry[3] = stamp;
+   if (omm_table_va(omm_entry(directory, instance[1])))
+      atomic_or((volatile global uint32_t *)&entry[2], LIBAGX_OMM_TLAS_LINKED);
 }

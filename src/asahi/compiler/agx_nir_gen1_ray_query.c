@@ -195,7 +195,6 @@ gen1_candidate_supported_load(const nir_intrinsic_instr *intr, bool position_fet
 
 /* VK_EXT_opacity_micromap instance and ray flags. */
 #define GEN1_OMM_INSTANCE_FORCE_2_STATE 0x10u
-#define GEN1_OMM_INSTANCE_DISABLE 0x20u
 #define GEN1_OMM_RAY_FORCE_2_STATE 0x400u
 
 /* The micro-triangle of a subdivision level holding barycentrics (u, v): the
@@ -250,7 +249,7 @@ gen1_omm_state(nir_builder *b, nir_def *blas_id, nir_def *iflags,
    nir_variable *state_var = nir_local_variable_create(b->impl, glsl_uint_type(), "omm_state");
    nir_store_var(b, has_var, nir_imm_false(b), 1);
    nir_store_var(b, state_var, nir_imm_int(b, 3), 1);
-   nir_push_if(b, nir_inot(b, nir_test_mask(b, iflags, GEN1_OMM_INSTANCE_DISABLE)));
+   nir_push_if(b, nir_inot(b, nir_test_mask(b, iflags, LIBAGX_OMM_INSTANCE_DISABLE)));
    {
       nir_def *entry = nir_load_global(b, 4, 32,
          nir_iadd_imm(b, nir_u2u64(b, nir_imul_imm(b, blas_id,
@@ -1254,17 +1253,13 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
                .base=16*i,.format=PIPE_FORMAT_R32_UINT,.component=0);
          nir_def *omm_on = NULL;
          if (omm) {
-            /* The TLAS's OMM directory entry holds its build stamp twice when
-             * an instance needs micromaps (libagx/micromap.h). */
             nir_def *tlas_id = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, address, 176),
                                                .align_mul = 4);
-            nir_def *entry = nir_load_global(&b, 4, 32,
-               nir_iadd_imm(&b, nir_u2u64(&b, nir_imul_imm(&b, tlas_id,
-                                                         LIBAGX_OMM_DIRECTORY_ENTRY_BYTES)),
-                            AGX_GEN1_OMM_DIRECTORY_VA), .align_mul = 16);
-            omm_on = nir_iand(&b, nir_test_mask(&b, nir_channel(&b, entry, 2),
-                                                LIBAGX_OMM_TLAS_STAMP_BIT),
-                              nir_ieq(&b, nir_channel(&b, entry, 2), nir_channel(&b, entry, 3)));
+            nir_def *offset = nir_imul_imm(&b, tlas_id, LIBAGX_OMM_DIRECTORY_ENTRY_BYTES);
+            nir_def *word = nir_load_global(&b, 1, 32,
+               nir_iadd_imm(&b, nir_u2u64(&b, offset), AGX_GEN1_OMM_DIRECTORY_VA + 8),
+               .align_mul = 4);
+            omm_on = nir_test_mask(&b, word, LIBAGX_OMM_TLAS_LINKED);
             nir_store_deref(&b, omm, omm_on, 1);
          }
          nir_def *query_control = layout->candidates

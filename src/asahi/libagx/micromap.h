@@ -89,12 +89,39 @@ libagx_micromap_data_bytes(uint32_t format, uint32_t level)
 #define LIBAGX_OMM_GEOMETRY_LINKED 1u
 #define LIBAGX_OMM_DIRECTORY_ENTRY_BYTES 16u
 
-/* A TLAS's directory entry has no table. Each build or update of the TLAS
- * writes a fresh stamp (LIBAGX_OMM_TLAS_STAMP_BIT set) to word 2, and to
- * word 3 too when an instance not disabling micromaps references a BLAS with
- * an OMM table. Queries on a TLAS whose words 2 and 3 differ skip micromap
- * lookups and keep hardware commits. */
-#define LIBAGX_OMM_TLAS_STAMP_BIT 0x80000000u
+static inline uint64_t
+libagx_omm_table_bytes(uint32_t geometries, uint32_t primitives)
+{
+   return LIBAGX_OMM_TABLE_HEADER_BYTES +
+          (uint64_t)geometries * LIBAGX_OMM_TABLE_GEOMETRY_BYTES +
+          (uint64_t)primitives * 4;
+}
+
+/* Clones preserve the original layout. Compact copies place the table
+ * just past the native image and its retained topology.
+ */
+static inline uint64_t
+libagx_omm_table_offset(uint64_t storage_bytes, uint64_t src_offset,
+                        uint32_t compact)
+{
+   return compact ? (storage_bytes + 15) & ~UINT64_C(15) : src_offset;
+}
+
+/* Even an inactive slot reserves a 64-byte transform and a 16-byte
+ * pointer. A copied TLAS may have fewer records than slots, so use
+ * the slot storage to bound dispatch and the live metadata in the kernel.
+ */
+static inline uint32_t
+libagx_omm_tlas_scan_threads(uint64_t bytes)
+{
+   uint64_t slots = bytes / (64 + 16);
+   return slots > 0xffffffffu ? 0xffffffffu : (slots ? (uint32_t)slots : 1);
+}
+
+/* The directory entry for a TLAS has a zero address. Word 2 records
+ * whether any active instance needs software micromap lookups.
+ */
+#define LIBAGX_OMM_TLAS_LINKED 0x80000000u
 /* VkGeometryInstanceFlagBitsKHR in a native instance record's flags word. */
 #define LIBAGX_OMM_INSTANCE_DISABLE 0x20u
 

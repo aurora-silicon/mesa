@@ -1434,8 +1434,10 @@ hk_get_device_properties(const struct agx_device *dev,
       .rayTracingInvocationReorderReorderingHint =
          VK_RAY_TRACING_INVOCATION_REORDER_MODE_NONE_EXT,
 
-      /* VK_EXT_opacity_micromap: traversal and builds handle any level up to
-       * LIBAGX_MICROMAP_MAX_LEVEL. */
+      /* At level 15 the largest payload is 256 MiB per triangle and its
+       * bit offsets fit in 32 bits. A separate per-ray storage buffer
+       * remains subject to maxStorageBufferRange independently.
+       */
       .maxOpacity2StateSubdivisionLevel = LIBAGX_MICROMAP_MAX_LEVEL,
       .maxOpacity4StateSubdivisionLevel = LIBAGX_MICROMAP_MAX_LEVEL,
 
