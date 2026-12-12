@@ -4494,12 +4494,12 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    ctx->uniforms_written = agx_has_uniform_store(ctx);
    if (!remat_only && ctx->stage == MESA_SHADER_FRAGMENT && ctx->key &&
        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       !ctx->key->dev.emit_agx3d && !ctx->is_preamble && ctx->any_cf)
+       !ctx->is_preamble && ctx->any_cf)
       repeat_shared_ffmas(ctx);
 
    if (!remat_only && ctx->stage == MESA_SHADER_FRAGMENT && ctx->key &&
        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       !ctx->key->dev.emit_agx3d && !ctx->is_preamble) {
+       !ctx->is_preamble) {
       agx_foreach_block(ctx, block) {
          agx_foreach_instr_in_block_safe(block, I)
             split_padded_load(block, I);
