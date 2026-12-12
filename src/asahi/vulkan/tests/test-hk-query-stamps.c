@@ -22,6 +22,24 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+
+/* Oversized pools must be rejected before allocating per-query WAIT state.
+ * Block calloc during that control so a regression cannot allocate gigabytes. */
+static bool forbid_calloc;
+static unsigned blocked_callocs;
+void *__real_calloc(size_t count, size_t size);
+void *__wrap_calloc(size_t count, size_t size);
+
+void *
+__wrap_calloc(size_t count, size_t size)
+{
+   if (forbid_calloc) {
+      blocked_callocs++;
+      return NULL;
+   }
+   return __real_calloc(count, size);
+}
 
 #define MOCK_SYNCOBJ_MAX 128u
 static uint64_t mock_syncobj_points[MOCK_SYNCOBJ_MAX];
@@ -146,11 +164,13 @@ query_test_env_init(struct query_test_env *env, enum agx_chip chip)
    list_inithead(&env->dev.vk.queues);
    env->dev.dev.fd = -1;
    env->dev.dev.chip = chip;
+   assert(hk_query_wait_device_init(&env->dev.query_wait));
 }
 
 static void
 query_test_env_fini(struct query_test_env *env)
 {
+   hk_query_wait_device_finish(&env->dev.query_wait);
    mtx_destroy(&env->inst.debug_report.callbacks_mutex);
    mtx_destroy(&env->inst.debug_utils.callbacks_mutex);
 }
@@ -325,6 +345,20 @@ check_begin_indexed_oob(void)
                               hk_query_pool_to_handle(&xfb_pool), 2, 0, 0);
    assert(cmd->state.gfx.xfb_query[0] == 0);
    assert(vk_command_buffer_has_error(&cmd->vk));
+
+   /* EndQuery must reject an invalid index before recording a writer.
+    * The WAIT tracker expects its caller to validate the range. */
+   xfb_pool.wait =
+      hk_query_wait_pool_create(&env.dev.query_wait, xfb_pool.vk.query_count);
+   assert(xfb_pool.wait);
+   memset(cmd, 0, sizeof(*cmd));
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &env.dev.vk;
+   hk_CmdEndQueryIndexedEXT(hk_cmd_buffer_to_handle(cmd),
+                            hk_query_pool_to_handle(&xfb_pool), 2, 0);
+   assert(vk_command_buffer_has_error(&cmd->vk));
+   assert(!cmd->query_wait_ops.size);
+   hk_query_wait_pool_destroy(xfb_pool.wait);
 
    free(cmd);
    query_test_env_fini(&env);
@@ -1447,9 +1481,18 @@ main(int argc, char **argv)
       .queryType = VK_QUERY_TYPE_TIMESTAMP,
       .queryCount = 0x30000000u,
    };
-   assert(hk_CreateQueryPool(hk_device_to_handle(&dev), &huge_ci, NULL,
-                             &huge_pool) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(hk_query_wait_device_init(&dev.query_wait));
+   dev.dev.params.features |= DRM_ASAHI_FEATURE_VM_STATUS;
+   forbid_calloc = true;
+   VkResult huge_result = hk_CreateQueryPool(hk_device_to_handle(&dev),
+                                            &huge_ci, NULL, &huge_pool);
+   forbid_calloc = false;
+   bool oversized_ok = huge_result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+                       blocked_callocs == 0;
+   printf("oversized tracked timestamp pool: result=%d blocked_callocs=%u\n",
+          huge_result, blocked_callocs);
    assert(huge_pool == VK_NULL_HANDLE);
+   hk_query_wait_device_finish(&dev.query_wait);
    mtx_destroy(&dummy_inst.debug_report.callbacks_mutex);
    mtx_destroy(&dummy_inst.debug_utils.callbacks_mutex);
 
@@ -1640,6 +1683,9 @@ main(int argc, char **argv)
    }
 
    hk_query_stamps_finish(&dev);
+   if (!oversized_ok)
+      return 1;
+
    check_results_bounds();
    check_reset_oob();
    check_begin_indexed_oob();

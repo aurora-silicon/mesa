@@ -401,6 +401,7 @@ fixture_init(struct test_fixture *f, enum agx_chip chip, uint64_t features)
    simple_mtx_init(&f->dev.dev.bo_map_lock, mtx_plain);
    simple_mtx_init(&f->dev.gpu_waits.lock, mtx_plain);
    hk_cmd_pending_init(&f->dev);
+   CHECK(hk_query_wait_device_init(&f->dev.query_wait));
 
    float prio = 0.5f;
    VkDeviceQueueCreateInfo qi = {
@@ -428,6 +429,7 @@ fixture_finish(struct test_fixture *f)
    fail_all_mallocs = false;
    fail_malloc_size = 0;
    hk_queue_finish(&f->dev, f->queue);
+   hk_query_wait_device_finish(&f->dev.query_wait);
    hk_cmd_pending_finish(&f->dev);
    simple_mtx_destroy(&f->dev.cmd_pending_lock);
    simple_mtx_destroy(&f->dev.gpu_waits.lock);

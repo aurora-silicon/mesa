@@ -3625,6 +3625,9 @@ struct hk_cmd_buffer {
    /* struct hk_oq_end for every occlusion query this command buffer ends. */
    struct util_dynarray oq_ends;
 
+   /* Ordered reset/availability operations, replayed into each primary. */
+   struct util_dynarray query_wait_ops;
+
    /* Recorded VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool ranges for
     * spec-strict host-side elision when a submission holds only pure timestamp
     * resets and no in-flight GPU work overlaps them. */

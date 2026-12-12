@@ -419,6 +419,7 @@ fixture_init_device(struct test_fixture *f, enum agx_chip chip,
    simple_mtx_init(&f->dev.dev.bo_map_lock, mtx_plain);
    simple_mtx_init(&f->dev.gpu_waits.lock, mtx_plain);
    hk_cmd_pending_init(&f->dev);
+   CHECK(hk_query_wait_device_init(&f->dev.query_wait));
 }
 
 static void
@@ -447,6 +448,7 @@ fixture_init(struct test_fixture *f, enum agx_chip chip, uint64_t features)
 static void
 fixture_finish_device(struct test_fixture *f)
 {
+   hk_query_wait_device_finish(&f->dev.query_wait);
    hk_cmd_pending_finish(&f->dev);
    simple_mtx_destroy(&f->dev.cmd_pending_lock);
    simple_mtx_destroy(&f->dev.gpu_waits.lock);
