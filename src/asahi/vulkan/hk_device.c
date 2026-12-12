@@ -1305,6 +1305,25 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       }
    }
 
+   /* hk_lower_atomic64() locks buffer and image 64-bit atomics alike, and
+    * either feature may be enabled without the other. */
+   if (dev->vk.enabled_features.shaderBufferInt64Atomics ||
+       dev->vk.enabled_features.shaderImageInt64Atomics) {
+      const size_t bytes = HK_ATOMIC64_LOCKS * sizeof(uint32_t);
+      dev->atomic64_locks = agx_bo_create(&dev->dev, bytes, 0,
+                                          AGX_BO_ZERO_ON_REUSE,
+                                          "64-bit atomic locks");
+      if (!dev->atomic64_locks || !agx_bo_map(dev->atomic64_locks)) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         goto fail_dev;
+      }
+      memset(agx_bo_map(dev->atomic64_locks), 0, bytes);
+      if (agx_bo_sync_for_device(dev->atomic64_locks, 0, bytes)) {
+         result = vk_error(dev, VK_ERROR_DEVICE_LOST);
+         goto fail_dev;
+      }
+   }
+
    if (dev->vk.enabled_features.shaderSharedInt64Atomics) {
       dev->shared_atomic64_locks =
          agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0,
@@ -1516,6 +1535,7 @@ fail_dev:
    agx_bo_unreference(&dev->dev, dev->physical_sparse_map);
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
    agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
+   agx_bo_unreference(&dev->dev, dev->atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    agx_close_device(&dev->dev);
    /* agx_close_device owns the DRM fd after agx_open_device succeeds. */
@@ -1624,6 +1644,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_bo_unreference(&dev->dev, dev->physical_sparse_map);
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
    agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
+   agx_bo_unreference(&dev->dev, dev->atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    simple_mtx_destroy(&dev->code_heap.lock);
    hk_host_imports_fini(&dev->host_alias.imports);

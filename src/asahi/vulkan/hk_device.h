@@ -234,6 +234,9 @@ struct hk_device {
    /* Zero-initialized 4 KiB+ lock page for 64-bit shared atomics when
     * user shared memory leaves < 4 B below the 32 KiB hardware limit. */
    struct agx_bo *shared_atomic64_locks;
+   /* HK_ATOMIC64_LOCKS spinlocks serializing 64-bit buffer and image
+    * atomics. */
+   struct agx_bo *atomic64_locks;
    struct agxdecode_ctx *decode_ctx;
    /* Opt-in frame anatomy profiler (hk_frame_anatomy.h); NULL unless the
     * HK_FRAME_ANATOMY environment variable is set. */

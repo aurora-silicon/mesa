@@ -47,6 +47,16 @@ hk_as_vtx_format_supported(const struct hk_physical_device *pdev,
    }
 }
 
+/* hk_format_to_pipe_format() gives R64 images R32G32_UINT texels; R64 texel
+ * buffers and vertex attributes stay unsupported. */
+static enum pipe_format
+hk_texel_buffer_pipe_format(VkFormat vk_format)
+{
+   if (vk_format == VK_FORMAT_R64_UINT || vk_format == VK_FORMAT_R64_SINT)
+      return PIPE_FORMAT_NONE;
+   return hk_format_to_pipe_format(vk_format);
+}
+
 static bool
 hk_texel_buffer_format_supported(enum pipe_format format)
 {
@@ -74,7 +84,7 @@ hk_get_buffer_format_features(struct hk_physical_device *pdev,
       return 0;
 
    VkFormatFeatureFlags2 features = 0;
-   enum pipe_format p_format = hk_format_to_pipe_format(vk_format);
+   enum pipe_format p_format = hk_texel_buffer_pipe_format(vk_format);
 
    if (pdev->vk.supported_extensions.KHR_acceleration_structure &&
        hk_as_vtx_format_supported(pdev, vk_format))
@@ -125,7 +135,7 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
 
    VK_FROM_HANDLE(hk_buffer, buffer, pCreateInfo->buffer);
    const enum pipe_format format =
-      hk_format_to_pipe_format(pCreateInfo->format);
+      hk_texel_buffer_pipe_format(pCreateInfo->format);
    if (!hk_texel_buffer_format_supported(format))
       return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
 
@@ -710,7 +720,7 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
 
    const enum pipe_format raw_format =
       info && info->address && info->range
-         ? hk_format_to_pipe_format(info->format)
+         ? hk_texel_buffer_pipe_format(info->format)
          : PIPE_FORMAT_NONE;
    const enum pipe_format format =
       hk_texel_buffer_format_supported(raw_format) ? raw_format

@@ -20,6 +20,7 @@
 #include "hk_sampler_index.h"
 #include "hk_native_descriptor.h"
 #include "hk_shader.h"
+#include "hk_nir_lower_robust_image.h"
 #include "hk_nir_sampler_bias.h"
 #include "layout/layout.h"
 
@@ -1013,10 +1014,11 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
       hk_storage_image_descriptor_layout(ctx->descriptor_generation);
    assert(native.stride);
    unsigned offs;
-   if (intr->intrinsic != nir_intrinsic_image_deref_load &&
-       intr->intrinsic != nir_intrinsic_image_deref_sparse_load &&
-       intr->intrinsic != nir_intrinsic_image_deref_size &&
-       intr->intrinsic != nir_intrinsic_image_deref_samples) {
+   if ((intr->intrinsic != nir_intrinsic_image_deref_load &&
+        intr->intrinsic != nir_intrinsic_image_deref_sparse_load &&
+        intr->intrinsic != nir_intrinsic_image_deref_size &&
+        intr->intrinsic != nir_intrinsic_image_deref_samples) ||
+       hk_image_access_is_atomic64(intr)) {
 
       offs = native.pbe;
    } else {

@@ -9711,6 +9711,228 @@ hk_nir_share_bound_limits(nir_shader *nir)
    return any;
 }
 
+/* G17P's only 64-bit device atomics are non-returning min and max (macOS
+ * witness kyty-gpu-20261103, part 2), so every 64-bit global atomic, atomic
+ * loads and stores included, runs under one of HK_ATOMIC64_LOCKS spinlocks
+ * picked by address. A lane that takes its lock releases it in the same loop
+ * iteration, so colliding lanes of one SIMD group never wait on each other.
+ */
+static bool
+hk_lower_atomic64(nir_builder *b, nir_intrinsic_instr *intr,
+                  UNUSED void *_data)
+{
+   nir_def *addr, *data = NULL, *cmp = NULL;
+   bool atomic = nir_intrinsic_has_access(intr) &&
+                 (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_global_atomic:
+      addr = intr->src[0].ssa;
+      data = intr->src[1].ssa;
+      break;
+   case nir_intrinsic_global_atomic_swap:
+      addr = intr->src[0].ssa;
+      cmp = intr->src[1].ssa;
+      data = intr->src[2].ssa;
+      break;
+   case nir_intrinsic_load_global:
+      if (!atomic)
+         return false;
+      addr = intr->src[0].ssa;
+      break;
+   case nir_intrinsic_store_global:
+      if (!atomic || intr->src[0].ssa->bit_size != 64)
+         return false;
+      data = intr->src[0].ssa;
+      addr = intr->src[1].ssa;
+      break;
+   default:
+      return false;
+   }
+
+   const bool store = intr->intrinsic == nir_intrinsic_store_global;
+   if (!store && intr->def.bit_size != 64)
+      return false;
+   assert((store ? data->num_components : intr->def.num_components) == 1);
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *locks = nir_load_global_constant(
+      b, 1, 64,
+      nir_iadd_imm(b, nir_load_root_agx(b),
+                   hk_root_descriptor_offset(atomic64_locks)),
+      .align_mul = 8, .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+   /* Fibonacci hashing of the 64-bit word index, so strided arrays do not
+    * pile onto a few locks. */
+   static_assert(HK_ATOMIC64_LOCKS == 1 << 16, "hash keeps the top 16 bits");
+   nir_def *slot = nir_ushr_imm(
+      b, nir_imul_imm(b, nir_ushr_imm(b, nir_unpack_64_2x32_split_x(b, addr), 3),
+                      0x9e3779b1),
+      16);
+   nir_def *lock = nir_iadd(b, locks, nir_u2u64(b, nir_ishl_imm(b, slot, 2)));
+
+   nir_variable *result =
+      store ? NULL
+            : nir_local_variable_create(b->impl, glsl_uint64_t_type(),
+                                        "atomic64");
+
+   /* Helper lanes' atomics have no effect and an undefined result. Their
+    * lock atomics would be skipped (nir_lower_helper_writes), leaving them
+    * spinning, so skip the whole sequence. */
+   const bool fs = b->shader->info.stage == MESA_SHADER_FRAGMENT;
+   if (fs)
+      nir_push_if(b, nir_inot(b, nir_is_helper_invocation(b, 1)));
+
+   nir_push_loop(b);
+   {
+      nir_def *held =
+         nir_global_atomic_swap(b, 32, lock, nir_imm_int(b, 0),
+                                nir_imm_int(b, 1),
+                                .atomic_op = nir_atomic_op_cmpxchg);
+      nir_push_if(b, nir_ieq_imm(b, held, 0));
+      {
+         nir_barrier(b, .memory_scope = SCOPE_DEVICE,
+                     .memory_semantics = NIR_MEMORY_ACQUIRE,
+                     .memory_modes = nir_var_mem_global);
+
+         nir_def *old = NULL, *value = data;
+         if (!store) {
+            old = nir_load_global(b, 1, 64, addr, .align_mul = 8,
+                                  .access = ACCESS_COHERENT);
+            nir_store_var(b, result, old, 1);
+         }
+
+         if (intr->intrinsic == nir_intrinsic_global_atomic) {
+            nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+            if (op != nir_atomic_op_xchg)
+               value = nir_build_alu2(b, nir_atomic_op_to_alu(op), old, data);
+         } else if (cmp) {
+            value = nir_bcsel(b, nir_ieq(b, old, cmp), data, old);
+         }
+
+         if (value) {
+            nir_store_global(b, value, addr, .align_mul = 8,
+                             .access = ACCESS_COHERENT);
+         }
+
+         nir_barrier(b, .memory_scope = SCOPE_DEVICE,
+                     .memory_semantics = NIR_MEMORY_RELEASE,
+                     .memory_modes = nir_var_mem_global);
+         nir_global_atomic(b, 32, lock, nir_imm_int(b, 0),
+                           .atomic_op = nir_atomic_op_xchg);
+         nir_jump(b, nir_jump_break);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_loop(b, NULL);
+   if (fs)
+      nir_pop_if(b, NULL);
+
+   if (store)
+      nir_instr_remove(&intr->instr);
+   else
+      nir_def_replace(&intr->def, nir_load_var(b, result));
+   return true;
+}
+
+static void
+hk_lower_atomic64_nir(const struct hk_device *dev, nir_shader *nir)
+{
+   if (!nir || dev->dev.chip != AGX_CHIP_G17P)
+      return;
+
+   bool progress = false;
+   NIR_PASS(progress, nir, nir_shader_intrinsics_pass, hk_lower_atomic64,
+            nir_metadata_none, NULL);
+   if (progress)
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+}
+
+/* R64 images hold R32G32_UINT texels (hk_format_to_pipe_format()), so 64-bit
+ * image loads and stores move two words. Atomic ones must not tear against
+ * the locked 64-bit image atomics: an atomic store becomes an exchange and an
+ * atomic load reads the texel's memory, which hk_lower_atomic64() then puts
+ * under the lock. Both are bounds-checked and use the PBE handle like image
+ * atomics (hk_image_access_is_atomic64()).
+ */
+static bool
+hk_lower_image_64bit(nir_builder *b, nir_intrinsic_instr *intr,
+                     UNUSED void *data)
+{
+   const bool sparse =
+      intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
+   const bool load =
+      sparse || intr->intrinsic == nir_intrinsic_bindless_image_load;
+   if (!load && intr->intrinsic != nir_intrinsic_bindless_image_store)
+      return false;
+
+   nir_def *value = load ? &intr->def : intr->src[3].ssa;
+   if (value->bit_size != 64)
+      return false;
+
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   const bool array = nir_intrinsic_image_array(intr);
+
+   /* hk_nir_lower_descriptors() gave these the PBE handle. */
+   if (hk_image_access_is_atomic64(intr)) {
+      b->cursor = nir_before_instr(&intr->instr);
+      if (load) {
+         assert(!sparse);
+         nir_def *addr = nir_bindless_image_texel_address(
+            b, 64, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa,
+            .image_dim = dim, .image_array = array,
+            .format = PIPE_FORMAT_R64_UINT, .access = access);
+         nir_def *texel = nir_load_global(b, 1, 64, addr, .align_mul = 8,
+                                          .access = ACCESS_ATOMIC |
+                                                    ACCESS_COHERENT);
+         /* Earlier passes may have shrunk the load below vec4. */
+         nir_def_replace(
+            &intr->def,
+            nir_trim_vector(b,
+                            nir_vec4(b, texel, nir_imm_int64(b, 0),
+                                     nir_imm_int64(b, 0), nir_imm_int64(b, 1)),
+                            intr->def.num_components));
+      } else {
+         nir_bindless_image_atomic(
+            b, 64, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa,
+            nir_channel(b, value, 0), .image_dim = dim, .image_array = array,
+            .format = PIPE_FORMAT_R64_UINT, .access = access,
+            .atomic_op = nir_atomic_op_xchg);
+         nir_instr_remove(&intr->instr);
+      }
+      return true;
+   }
+
+   nir_intrinsic_set_format(intr, PIPE_FORMAT_R32G32_UINT);
+   if (load) {
+      /* Keep the texture unit's w, which is 0 for a null descriptor. The
+       * load may have been shrunk below vec4; the words need x, y and w. */
+      const unsigned comps_64 = intr->def.num_components - sparse;
+      b->cursor = nir_after_instr(&intr->instr);
+      intr->num_components = intr->def.num_components = 4 + sparse;
+      intr->def.bit_size = 32;
+      nir_intrinsic_set_dest_type(intr, nir_type_uint32);
+      nir_def *comps[5] = {
+         nir_pack_64_2x32(b, nir_channels(b, &intr->def, 0x3)),
+         nir_imm_int64(b, 0),
+         nir_imm_int64(b, 0),
+         nir_u2u64(b, nir_channel(b, &intr->def, 3)),
+      };
+      if (sparse)
+         comps[comps_64] = nir_u2u64(b, nir_channel(b, &intr->def, 4));
+      nir_def_rewrite_uses_after(&intr->def,
+                                 nir_vec(b, comps, comps_64 + sparse));
+   } else {
+      b->cursor = nir_before_instr(&intr->instr);
+      /* nir_opt_shrink_stores() may have left one 64-bit component. */
+      nir_def *words = nir_unpack_64_2x32(b, nir_channel(b, value, 0));
+      nir_src_rewrite(&intr->src[3], nir_pad_vector_imm_int(b, words, 0, 4));
+      intr->num_components = 4;
+      nir_intrinsic_set_src_type(intr, nir_type_uint32);
+   }
+   return true;
+}
+
 struct lower_ycbcr_state {
    uint32_t set_layout_count;
    struct vk_descriptor_set_layout *const *set_layouts;
@@ -11926,6 +12148,12 @@ hk_lower_nir_post_sparse(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo, ssbo_addr_format);
 
    hk_lower_nir_buffer_bounds(dev, nir, rs, true, false);
+
+   /* Storage-buffer and global atomics only became global atomics here, after
+    * hk_lower_nir_ex()'s lock pass. A geometry shader waits for
+    * hk_nir_lower_gs(), as there. */
+   if (nir->info.stage != MESA_SHADER_GEOMETRY)
+      hk_lower_atomic64_nir(dev, nir);
 }
 
 struct hk_pre_lower_vectorize_state {
@@ -12257,6 +12485,9 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                hk_device_physical(dev));
    }
 
+   NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
+            hk_lower_image_64bit, nir_metadata_control_flow, NULL);
+
    bool lowered_tex = false;
    if (agx_chip_agx3_path(dev->dev.chip)) {
       /* hk_nir_lower_robust_image_access() leaves formatless loads to this
@@ -12297,6 +12528,10 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(lowered_complex, nir, agx_nir_lower_multisampled_image_store);
    }
    NIR_PASS(_, nir, hk_nir_opt_dead_tex_fences, dev);
+   /* Image atomics became global atomics above. A geometry shader waits for
+    * hk_nir_lower_gs(), as in hk_lower_nir_ex(). */
+   if (lowered_tex && nir->info.stage != MESA_SHADER_GEOMETRY)
+      hk_lower_atomic64_nir(dev, nir);
 
    const bool desc_index_clamped = hk_desc_index_clamped(rs);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_speculate_descriptor_crawls,
@@ -12851,6 +13086,12 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       hk_lower_nir_buffer_bounds(dev, nir, rs, need_pre_bounds_opt,
                                  lowered_push_const);
    }
+   /* After the bounded loads above became load_global. A geometry shader
+    * waits for hk_nir_lower_gs(), which removes atomics from some variants
+    * and would leave a lock taken. */
+   if (nir->info.stage != MESA_SHADER_GEOMETRY)
+      hk_lower_atomic64_nir(dev, nir);
+
 
    if (nir->info.stage == MESA_SHADER_TASK || nir->info.stage == MESA_SHADER_MESH) {
       NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
@@ -19227,6 +19468,11 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          return vk_errorf(dev, VK_ERROR_UNKNOWN,
                           "Gen1 native GS ray query lowering failed");
       }
+
+      hk_lower_atomic64_nir(dev, nir);
+      hk_lower_atomic64_nir(dev, count);
+      hk_lower_atomic64_nir(dev, rast);
+      hk_lower_atomic64_nir(dev, pre_gs);
 
       const enum agx_isa_encoding gs_encoding =
          agx_chip_isa_encoding(dev->dev.chip);

@@ -17,6 +17,7 @@
 #include "vk_util.h"
 
 #define HK_MAX_SETS                      16
+#define HK_ATOMIC64_LOCKS                (1 << 16)
 #define HK_MAX_PUSH_SIZE                 256
 #define HK_MAX_DYNAMIC_BUFFERS           64
 #define HK_MAX_RTS                       8

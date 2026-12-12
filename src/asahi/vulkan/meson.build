@@ -2110,6 +2110,26 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  brl_vulkan_image_atomic64 = executable(
+    'brl-vulkan-image-atomic64',
+    files('tests/brl_vulkan_image_atomic64.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_atomic64_locks_test = executable(
+    'hk-atomic64-locks',
+    files('tests/test-hk-atomic64-locks.c'),
+    include_directories : [include_directories('.'), inc_gallium,
+      inc_gallium_aux, inc_include, inc_src, inc_asahi, inc_virtio_gpu,
+      inc_virtio_vdrm],
+    dependencies : [hk_deps],
+    link_with : [libhk],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_queued_buffer_copies = executable(
     'hk-vulkan-queued-buffer-copies',
     files('tests/hk_vulkan_queued_buffer_copies.c'),

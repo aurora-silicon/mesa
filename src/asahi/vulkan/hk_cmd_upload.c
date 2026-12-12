@@ -86,6 +86,8 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
    }
 
    root->printf_buffer_address = dev->dev.printf_buffer_address;
+   root->atomic64_locks =
+      dev->atomic64_locks ? dev->atomic64_locks->va->addr : 0;
    root->sampler_heap_address =
       dev->samplers.table.bo && dev->samplers.table.bo->va
          ? dev->samplers.table.bo->va->addr
