@@ -10174,6 +10174,81 @@ TEST(NativeForms, G18GSecondaryFragmentLayerIdUsesBackgroundSR)
    }
 }
 
+TEST(NativeForms, G18GImmediateOffsetBfeilExtract)
+{
+   /* 1. IR pass preserves immediate offset on G18G 32-bit BFEIL extracts. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->key = &key;
+
+      agx_index v = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_instr *ext = agx_bfeil_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                    agx_immediate(0), v, agx_immediate(8), 6);
+      agx_unit_test(b, ext->dest[0]);
+
+      agx_materialize_agx3_alu_constants(b->shader);
+      EXPECT_EQ(ext->src[2].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(ext->src[2].value, 8u);
+      ralloc_free(mem);
+   }
+
+   /* 2. End-to-end G18G NIR compile emits an AGX3D immediate-shift SRL with
+    * offset in f30 and extract width in f57. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "g18g_imm_bfeil");
+      b.shader->info.workgroup_size[0] = 64;
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *v = _nir_build_load_agx(
+         &b, 1, 32, base, gid,
+         {.access = ACCESS_CAN_REORDER, .base = 2,
+          .format = PIPE_FORMAT_R32_UINT});
+      nir_def *ext =
+         nir_ubitfield_extract(&b, v, nir_imm_int(&b, 8), nir_imm_int(&b, 6));
+      _nir_build_store_agx(
+         &b, ext, base, gid,
+         {.access = ACCESS_COHERENT, .base = 2,
+          .format = PIPE_FORMAT_R32_UINT});
+
+      agx_preprocess_nir_m5(b.shader);
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.reserved_preamble = 8;
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+
+      const uint8_t *code = static_cast<const uint8_t *>(part.binary);
+      unsigned off = 0;
+      bool saw_imm_srl = false;
+      while (off < part.info.main_size) {
+         const int len =
+            agx3d_instr_length(code + off, part.info.main_size - off, NULL);
+         ASSERT_GT(len, 0) << "failed to step AGX3D instruction at " << off;
+         uint64_t f[AGX3_MAX_FIELDS] = {};
+         if (agx3_decode(&agx3d_table, code + off, (unsigned)len,
+                         AGX3_MN_srl, f) >= 0) {
+            if (f[38] == 1 && f[30] == 8 && f[57] == 6)
+               saw_imm_srl = true;
+         }
+         off += (unsigned)len;
+      }
+
+      EXPECT_TRUE(saw_imm_srl);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(NativeForms, G18GMinifloatSelectUsesFself32)
 {
    /* 1. Forward optimizer folds 1.0f opposite a register into
