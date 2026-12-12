@@ -5614,11 +5614,11 @@ agx_lower_agx3_half_converts(agx_context *ctx)
             I->src[0].value != AGX_CONVERT_S8_TO_F)))
          continue;
 
-      /* AGX3B (G16G/G17P) and M5 (AGX3C) convert a signed byte to a half or a
-       * float natively (every byte value at every position of a half, both
-       * result widths). G18 keeps the halfword fallback below. */
+      /* AGX3B (G16G/G17P), M5 (AGX3C), and G18G (AGX3D) convert a signed byte
+       * to a half or a float natively (every byte value at every position of a
+       * half, both result widths), and an unsigned byte to a float natively. */
       if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) && !is_g18g &&
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           I->src[0].value == AGX_CONVERT_S8_TO_F && I->round == AGX_ROUND_RTE &&
           (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32) &&
           I->src[1].size == AGX_SIZE_16 && !I->src[1].abs && !I->src[1].neg &&
@@ -5626,7 +5626,7 @@ agx_lower_agx3_half_converts(agx_context *ctx)
          continue;
 
       if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) && !is_g18g &&
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           I->src[0].value == AGX_CONVERT_U8_TO_F && I->round == AGX_ROUND_RTE &&
           I->dest[0].size == AGX_SIZE_32 && I->src[1].size == AGX_SIZE_16 &&
           !I->src[1].abs && !I->src[1].neg && !I->src[1].memory)
@@ -7956,13 +7956,14 @@ agx_lower_agx3_widening_int(agx_context *ctx)
       return false;
 
    const bool agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+   const bool g18g = agx_is_g18g(&ctx->key->dev);
    bool progress = false;
    agx_foreach_instr_global_safe(ctx, I) {
-      const bool agx3b_wide_imad =
-         agx3b && I->op == AGX_OPCODE_IMAD && I->nr_srcs == 3 &&
+      const bool wide_imad =
+         (agx3b || g18g) && I->op == AGX_OPCODE_IMAD && I->nr_srcs == 3 &&
          I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_64 &&
          agx_channels(I->dest[0]) == 1;
-      if (!agx3b_wide_imad &&
+      if (!wide_imad &&
           (!((I->op == AGX_OPCODE_IMAD && I->nr_srcs == 3) ||
              (I->op == AGX_OPCODE_IADD && I->nr_srcs == 2 && !I->saturate)) ||
            I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_32 ||
@@ -8002,13 +8003,13 @@ agx_lower_agx3_widening_int(agx_context *ctx)
             agx_mov_to(&b, wide, src);
          else
             agx_signext_to(&b, wide, src);
-         if (agx3b_wide_imad && is_unsigned)
+         if (wide_imad && is_unsigned)
             wide.abs = true;
          I->src[s] = negate ? agx_neg(wide) : wide;
          progress = true;
       }
 
-      if (agx3b_wide_imad) {
+      if (wide_imad) {
          /* Commute a lone immediate in slot A into slot B so the packer sees
           * the register in slot A and can use the 8-bit immediate multiplier
           * form when it fits. */
@@ -8030,11 +8031,34 @@ agx_lower_agx3_widening_int(agx_context *ctx)
             progress = true;
          }
 
-         /* Slot B accepts only an 8-bit unsigned immediate (without .abs/.neg).
-          * Clear .abs on an 8-bit immediate (hardware always zero-extends it)
-          * and materialize wider or negated immediates into a 32-bit register. */
+         /* On AGX3B, slot B accepts an 8-bit unsigned immediate (without
+          * .abs/.neg). On G18G, imadd64 requires a register multiplier (keep
+          * x * 0 + 0 intact for the packer's clr fold) and matching sign
+          * extension on both 32-bit multiplicands. */
          if (I->src[1].type == AGX_INDEX_IMMEDIATE) {
-            if (I->src[1].value <= 0xff && !I->src[1].neg) {
+            if (g18g) {
+               const bool zero_fold =
+                  I->src[1].value == 0 && !I->src[1].neg &&
+                  I->src[2].type == AGX_INDEX_IMMEDIATE &&
+                  I->src[2].value == 0 && !I->src[2].neg;
+               if (zero_fold) {
+                  if (I->src[1].abs) {
+                     I->src[1].abs = false;
+                     progress = true;
+                  }
+                  if (I->src[2].abs) {
+                     I->src[2].abs = false;
+                     progress = true;
+                  }
+               } else {
+                  uint32_t imm =
+                     I->src[1].neg ? -(uint32_t)I->src[1].value : I->src[1].value;
+                  agx_index wide = agx_mov_imm(&b, 32, imm);
+                  wide.abs = I->src[0].abs;
+                  I->src[1] = wide;
+                  progress = true;
+               }
+            } else if (I->src[1].value <= 0xff && !I->src[1].neg) {
                if (I->src[1].abs) {
                   I->src[1].abs = false;
                   progress = true;
@@ -8054,6 +8078,16 @@ agx_lower_agx3_widening_int(agx_context *ctx)
              (I->src[2].value > 0xff || I->src[2].abs)) {
             if (I->src[2].value <= 0xff && !I->src[2].neg) {
                I->src[2].abs = false;
+            } else if (g18g) {
+               int64_t val =
+                  I->src[2].neg ? -(int64_t)(uint32_t)I->src[2].value
+                                : (int64_t)(uint32_t)I->src[2].value;
+               agx_index lo = agx_mov_imm(&b, 32, (uint32_t)val);
+               agx_index hi = agx_mov_imm(&b, 32, (uint32_t)((uint64_t)val >> 32));
+               agx_index wide = agx_temp(ctx, AGX_SIZE_64);
+               agx_index pair[2] = {lo, hi};
+               agx_emit_collect_to(&b, wide, 2, pair);
+               I->src[2] = wide;
             } else {
                uint32_t imm =
                   I->src[2].neg ? -(uint32_t)I->src[2].value : I->src[2].value;
@@ -10784,8 +10818,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
        * the low eight bits of its half (agx_nir_fold_ubyte_to_float). */
       if (src_sz == 8 && sz == 32 &&
           (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-          !agx_is_g18g(&b->shader->key->dev)) {
+           b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)) {
          nir_scalar s = nir_scalar_chase_movs(
             nir_get_scalar(instr->src[0].src.ssa, instr->src[0].swizzle[0]));
          if (nir_scalar_is_alu(s) &&
@@ -10810,7 +10843,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
          (src_sz == 32 || src_sz == 8);
       const bool u2f32_byte_agx3c =
          b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-         !b->shader->key->dev.emit_agx3d && (src_sz == 32 || src_sz == 8);
+         (src_sz == 32 || src_sz == 8);
       if (instr->op == nir_op_u2f32 &&
           (u2f32_byte_agx3b || u2f32_byte_agx3c)) {
          nir_scalar x = nir_scalar_chase_movs(
@@ -10980,9 +11013,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
        * mask (agx_nir_fold_byte_to_float, GLSL unpack8()). */
       if (src_sz == 8 &&
           (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-          !b->shader->key->dev.emit_agx3d &&
-          !agx_is_g18g(&b->shader->key->dev)) {
+           b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)) {
          nir_scalar s = nir_scalar_chase_movs(
             nir_get_scalar(instr->src[0].src.ssa, instr->src[0].swizzle[0]));
          if (nir_scalar_is_alu(s) &&
@@ -14813,7 +14844,7 @@ agx_run_pre_unroll_nir(nir_shader *nir, bool byte_indices, bool m5,
     * still not a constant in 1..31 takes the general lowering
     * (agx_nir_lower_subgroups.c).
     */
-   if (byte_indices || (m5 && !g18_scans)) {
+   if (byte_indices || m5) {
       bool lowered = false;
       NIR_PASS(lowered, nir, agx_nir_lower_dynamic_shuffle_xor);
       if (lowered)
@@ -15270,7 +15301,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    if (sub_progress) {
       NIR_PASS(_, nir, agx_nir_lower_subgroups_for_target, byte_indices, m5,
                g18_scans);
-      if (byte_indices || (m5 && !g18_scans))
+      if (byte_indices || m5)
          NIR_PASS(_, nir, agx_nir_lower_dynamic_shuffle_xor);
    }
 
@@ -15601,9 +15632,9 @@ pre_preamble:
       NIR_PASS(late_progress, nir, agx_nir_lower_imul64, true);
 
    /* Before the shift fusions below rewrite the byte extracts it matches. */
-   /* AGX3B (G16G/G17P) and M5 (AGX3C): G18 legalizes byte conversions through
-    * its halfword forms (agx_lower_agx3_half_converts). */
-   if ((agx3b || m5) && !g18_scans) {
+   /* AGX3B (G16G/G17P), M5 (AGX3C), and G18G (AGX3D) convert bytes natively
+    * via int2flt. */
+   if (agx3b || m5) {
       NIR_PASS(late_progress, nir, agx_nir_fold_byte_to_float);
       /* Unsigned byte-to-float stays on the direct AGX3C half-register path:
        * agx_emit_alu (u2f32) converts every byte of a word and the low byte of
@@ -15664,7 +15695,10 @@ pre_preamble:
    /* After fusion has formed the bitfield extracts. Exact, and built from
     * and/or/fadd that every generation has: see agx_nir_lower_bitfield_u2f.c
     * for what it was measured on. On AGX3C (non-G18G), keep byte-aligned
-    * 8-bit fields for agx_emit_alu()'s direct half-register U8_TO_F path.
+    * 8-bit fields for agx_emit_alu()'s direct half-register U8_TO_F path and
+    * agx_opt_agx3_normflt_byte_pairs(). G18G does not run normflt byte-pair
+    * packing yet, so keeping bitfield_u2f avoids throughput regressions on
+    * packed unsigned word extracts while U8_TO_F still serves u2u8/unpack8().
     */
    const bool keep_u8_bytes = m5 && !g18_scans;
    NIR_PASS(late_progress, nir, agx_nir_lower_bitfield_u2f, keep_u8_bytes);
@@ -24367,13 +24401,13 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
    const bool form_preamble = !key->secondary && !key->no_preamble;
    const bool is_agx3 = key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
                         key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
-   const bool native_wide_product = is_agx3 && !key->dev.emit_agx3d;
+   const bool native_wide_product = is_agx3;
 
    /* AGX2 has native 64-bit add and 32x32->64 multiply forms, so the shared
     * compiler options preserve them.  AGX3 has no grounded 64-bit add, so
     * lower it to low/add, carry, high/add.
     *
-    * Both AGX3B and non-G18G AGX3C have grounded 32x32->64 multiply forms
+    * AGX3B, AGX3C, and G18G (AGX3D) all have grounded 32x32->64 multiply forms
     * (agx3_iadd_core.c, dest_64), so keep 32x32->64 products native and build
     * 64x64->64 multiplies on them via agx_nir_lower_imul64.
     *
@@ -24639,7 +24673,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    const bool is_agx3 = key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
                         key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
    const bool is_agx3b = key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
-   const bool native_wide_product = is_agx3 && !key->dev.emit_agx3d;
+   const bool native_wide_product = is_agx3;
 
    /* The AGX3B packer admits SR 34/36 in the stages below; AGX3C admits SR 34
     * across non-fragment subgroup stages and lowers TOTAL_ACTIVE_THREADS via
