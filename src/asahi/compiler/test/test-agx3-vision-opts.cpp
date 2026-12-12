@@ -2403,6 +2403,43 @@ TEST(AGX3VisionOpts, SharedIndexSortPositiveRewritesValidSort)
    ralloc_free(s);
 }
 
+TEST(AGX3VisionOpts, SharedIndexSortCompilesOnG18G)
+{
+   nir_shader *s = build_shared_index_sort_shader(false, false, false, false);
+   /* Lower synthetic push constants to preamble loads as Borealis does before
+    * handing NIR to agx_compile_shader_nir(). */
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_push_constant)
+            continue;
+         unsigned off = nir_src_as_uint(intr->src[0]);
+         b.cursor = nir_before_instr(instr);
+         nir_def *ld = nir_load_preamble(&b, intr->def.num_components,
+                                         intr->def.bit_size, .base = off / 2);
+         nir_def_rewrite_uses(&intr->def, ld);
+         nir_instr_remove(instr);
+      }
+   }
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   key.no_preamble = true;
+   key.reserved_preamble = 24;
+   agx_preprocess_nir(s);
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(s, &key, &part));
+   EXPECT_EQ(s->info.shared_size, 512u);
+   EXPECT_GT(part.info.binary_size, 0u);
+   free(part.binary);
+   ralloc_free(s);
+}
+
 TEST(AGX3VisionOpts, SharedIndexSortVectorConstWgCond)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,

@@ -14821,7 +14821,7 @@ agx_run_pre_unroll_nir(nir_shader *nir, bool byte_indices, bool m5,
    const bool agx2_compute =
       !agx3b && !m5 && mesa_shader_stage_is_compute(nir->info.stage) &&
       !nir->info.ray_queries;
-   const bool agx3_compute_opts = (agx3b || m5) && !g18_scans &&
+   const bool agx3_compute_opts = (agx3b || m5) &&
                                   mesa_shader_stage_is_compute(nir->info.stage);
    const bool loop_nir_opts = (agx3b || m5) || agx2_compute;
    bool shared_sort_opt = false;
@@ -24773,7 +24773,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          const bool post_dma_m5 =
             key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
          const bool post_dma_compute_opts =
-            (is_agx3b || post_dma_m5) && !key->dev.emit_agx3d &&
+            (is_agx3b || post_dma_m5) &&
             mesa_shader_stage_is_compute(nir->info.stage);
          agx_optimize_nir_late_tail(nir, false, is_agx3b, is_agx3b,
                                     post_dma_m5, key->dev.emit_agx3d,
