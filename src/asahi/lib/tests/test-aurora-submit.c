@@ -864,6 +864,44 @@ test_helper_refused(void)
    teardown_device_and_queue(&dev);
 }
 
+/* 10. Intersector state cannot be dropped, even after an ordinary packet.
+ * Exact prior dependencies in the same command layout remain valid. */
+static void
+test_compute_intersector_refused(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   setup_device_and_queue(&dev, &progress, buf, &m);
+   dev.aurora_v2->info.feat_compat = DRM_AURORA_FEAT_COMPUTE_RESOURCES;
+
+   const struct drm_asahi_cmd_compute_with_prior states[] = {
+      {.scs_layout = 1}, {.cdm_auxiliary_allocation = 1},
+      {.intersection_pool = 0x40000}, {.intersection_pool_bytes = 0x4000},
+      {.intersection_first = 1}, {.intersection_count = 1},
+      {.intersection_default_program = 64}, {.intersection_default_control = 1},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(states); i++) {
+      struct cmd_stream cs = {0};
+      stream_compute(&cs, 0);
+      stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &states[i], sizeof(states[i]));
+      assert(submit_stream(&dev, &cs) == -1 && errno == EOPNOTSUPP);
+      assert(!m.kick_calls && !dev.aurora_v2->queues[0].prod_bytes);
+   }
+   struct cmd_stream cs = {0};
+   struct drm_asahi_cmd_compute_with_prior c = {
+      .legacy = {.cdm_ctrl_stream_base = 0x10000, .cdm_ctrl_stream_end = 0x10080},
+      .prior_vdm = 1, .prior_cdm = 1,
+   };
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c, sizeof(c));
+   assert(submit_stream(&dev, &cs) == 0 && m.executed_count == 1);
+   struct drm_aurora_pkt_compute body;
+   memcpy(&body, buf + sizeof(struct drm_aurora_pkt_hdr), sizeof(body));
+   assert(body.prior_render && body.prior_compute);
+   teardown_device_and_queue(&dev);
+}
+
 /* 11. DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS reaches the kernel only when it takes
  *     the flag. */
 static void
@@ -1375,6 +1413,7 @@ main(void)
    test_visible_completion_feature();
    test_flags_and_features();
    test_helper_refused();
+   test_compute_intersector_refused();
    test_no_query_access();
    test_render_resources();
    test_render_resources_feature();

@@ -12,6 +12,7 @@
 
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/lib/agx_bo.h"
+#include "asahi/lib/agx_device_aurora.h"
 #include "compiler/glsl_types.h"
 #include "drm-uapi/asahi_drm.h"
 #include "util/u_math.h"
@@ -362,6 +363,12 @@ check_m5_rt_init_va_and_nulls(void)
 
    /* NULL pointer guards on public entry points. */
    CHECK(!hk_m5_rt_supported(NULL));
+   init_m5_dev(&dev, true, false);
+   CHECK(hk_m5_rt_supported(&dev.dev));
+   struct agx_aurora_v2_state aurora = {0};
+   dev.dev.aurora_v2 = &aurora;
+   CHECK(!hk_m5_rt_supported(&dev.dev));
+   CHECK(hk_m5_rt_init(&dev) == VK_SUCCESS && !dev.m5_rt.enabled);
    CHECK(hk_m5_rt_init(NULL) == VK_ERROR_INITIALIZATION_FAILED);
    hk_m5_rt_finish(NULL);
    CHECK(hk_m5_rt_build_tri_program(NULL) == NULL);
