@@ -6357,7 +6357,7 @@ hk_render_pack_end_cmd(struct hk_cmd_buffer *cmd)
    e->terminate = NULL;
    e->linked = 0;
 
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if (!hk_pass_merge_supported(dev->dev.chip) ||
        cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
       e->head = false;
       e->empty_resume = false;
