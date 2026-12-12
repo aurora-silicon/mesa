@@ -5,7 +5,6 @@
 
 #include "hk_render_pack.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 #include "asahi/lib/agx_vdm_stream_link_core.h"

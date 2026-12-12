@@ -1835,6 +1835,17 @@ test_va_aware_alias_pack(void)
    T("va_alias: disjoint multi-plane image straddling attachment allows packing",
      !hk_render_pack_pass_aliases_image(&pass, &multi_disjoint.vk));
 
+   /* The second plane alone overlaps the resolve attachment. A check of
+    * only plane zero or the primary attachment would miss this conflict.
+    */
+   struct hk_image multi_overlap = multi_disjoint;
+   multi_overlap.planes[1].addr = resolve_img.planes[0].addr;
+   T("va_alias: second plane overlaps resolve attachment",
+     hk_render_pack_pass_aliases_image(&pass, &multi_overlap.vk));
+   T("va_alias: plane overlap is symmetric",
+     hk_images_va_overlap_exact(&multi_overlap, &resolve_img) &&
+     hk_images_va_overlap_exact(&resolve_img, &multi_overlap));
+
    /* 3. >4 distinct non-overlapping ALIAS_BIT transitions (e.g. 16 in UE5/vkd3d)
     * fit within HK_RENDER_PACK_TRANSITIONS=32 without overflowing. */
    struct hk_render_pack_edges edges;

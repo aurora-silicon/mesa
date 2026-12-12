@@ -520,8 +520,8 @@ struct hk_image;
 bool hk_images_va_overlap_exact(const struct hk_image *a,
                                 const struct hk_image *b);
 
-/* Whether `image` may alias any attachment (or resolve attachment) of `pass`
- * via overlapping GPU VA ranges. Fails closed when VA-aware alias checking is
- * disabled or when any attachment/target image has unknown/external/sparse VA. */
+/* Check all attachment and resolve ranges. Treat unknown, external or
+ * sparse storage on either side as a potential alias.
+ */
 bool hk_render_pack_pass_aliases_image(const struct hk_render_pack_pass *pass,
                                        const struct vk_image *image);
