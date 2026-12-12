@@ -8316,8 +8316,20 @@ ubo_scalars_equiv(nir_scalar a, nir_scalar b, const struct set *loop_blocks,
       if (nir_scalar_alu_op(a) != nir_scalar_alu_op(b) ||
           a.def->bit_size != b.def->bit_size)
          return false;
-      unsigned nsrc = nir_op_infos[nir_scalar_alu_op(a)].num_inputs;
-      for (unsigned i = 0; i < nsrc; i++) {
+      const nir_op_info *info = &nir_op_infos[nir_scalar_alu_op(a)];
+      /* Fixed-size outputs can select different results of the same
+       * operation, such as the two halves of unpack_64_2x32.
+       */
+      if ((info->output_size > 1 && a.comp != b.comp) ||
+          nir_scalar_as_alu(a)->fp_math_ctrl != nir_scalar_as_alu(b)->fp_math_ctrl)
+         return false;
+
+      for (unsigned i = 0; i < info->num_inputs; i++) {
+         /* A fixed vector input needs all its lanes to prove equality.
+          * Keep separate guards when scalar chasing cannot prove it.
+          */
+         if (info->input_sizes[i] > 1)
+            return false;
          if (!ubo_scalars_equiv(nir_scalar_chase_alu_src(a, i),
                                 nir_scalar_chase_alu_src(b, i), loop_blocks,
                                 depth - 1))

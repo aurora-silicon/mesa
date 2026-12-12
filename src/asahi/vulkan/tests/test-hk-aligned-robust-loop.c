@@ -1311,8 +1311,14 @@ emit_aligned_ubo_load(nir_builder *b, nir_def *base, nir_def *elements,
                                    .align_mul = 16);
 }
 
+enum ubo_bound_kind {
+   UBO_SHARED_BOUND,
+   UBO_UNPACK_OUTPUTS,
+   UBO_PACK_INPUTS,
+};
+
 static bool
-run_ubo_bounded_loop_positive_case(void)
+run_ubo_bounded_loop_positive_case(enum ubo_bound_kind kind)
 {
    static const nir_shader_compiler_options options = {0};
    nir_builder b = nir_builder_init_simple_shader(
@@ -1350,7 +1356,21 @@ run_ubo_bounded_loop_positive_case(void)
    nir_def *lsb = nir_iand(&b, m, nir_ineg(&b, m));
    nir_def *bit = nir_ufind_msb(&b, lsb);
    nir_def *rec0 = nir_ishl_imm(&b, bit, 3);
-   nir_def *v0 = emit_aligned_ubo_load(&b, base, elements, rec0);
+   /* Build the expressions inside the loop so that grouping the bounds
+    * needs to compare ALU expressions, even though the inputs are uniform.
+    */
+   nir_def *first = elements;
+   if (kind == UBO_UNPACK_OUTPUTS) {
+      nir_def *halves = nir_unpack_64_2x32(&b, base);
+      first = nir_channel(&b, halves, 0);
+      elements = nir_channel(&b, halves, 1);
+   } else if (kind == UBO_PACK_INPUTS) {
+      nir_def *lo = nir_u2u16(&b, elements);
+      first = nir_pack_32_2x16(&b, nir_vec2(&b, lo, nir_imm_intN_t(&b, 1, 16)));
+      elements = nir_pack_32_2x16(&b, nir_vec2(&b, lo, nir_imm_intN_t(&b, 2, 16)));
+   }
+
+   nir_def *v0 = emit_aligned_ubo_load(&b, base, first, rec0);
    nir_def *v1 =
       emit_aligned_ubo_load(&b, base, elements, nir_iadd_imm(&b, rec0, 4));
    nir_def *pidx = nir_imul_imm(&b, nir_iand_imm(&b, nir_channel(&b, v0, 0), 0xff), 6);
@@ -1453,14 +1473,29 @@ run_ubo_bounded_loop_positive_case(void)
       }
    }
 
-   bool ok = changed && ver_if != NULL && fast_ults == 0 && fast_bcsels == 0 &&
+   bool guards_ok = false;
+   if (ver_if && nir_src_is_alu(ver_if->condition)) {
+      nir_alu_instr *guard = nir_src_as_alu(ver_if->condition);
+      if (kind == UBO_SHARED_BOUND) {
+         guards_ok = guard->op == nir_op_ult;
+      } else if (guard->op == nir_op_iand) {
+         nir_alu_instr *a = nir_src_as_alu(guard->src[0].src);
+         nir_alu_instr *other = nir_src_as_alu(guard->src[1].src);
+         guards_ok = a && other && a->op == nir_op_ult &&
+                     other->op == nir_op_ult &&
+                     !nir_scalar_equal(nir_scalar_resolved(a->src[1].src.ssa, 0),
+                                       nir_scalar_resolved(other->src[1].src.ssa, 0));
+      }
+   }
+
+   bool ok = changed && guards_ok && fast_ults == 0 && fast_bcsels == 0 &&
              fast_masks == 0 && fast_win4096 == 4 && slow_ults == 6 &&
              slow_bcsels == 6;
    if (!ok) {
       fprintf(stderr,
-              "FAIL ubo_bounded_loop_positive: changed=%d ver_if=%p "
+              "FAIL ubo_bounded_loop_positive: kind=%d changed=%d guards=%d "
               "fast(ult=%u bcsel=%u mask=%u win4096=%u) slow(ult=%u bcsel=%u)\n",
-              changed, (void *)ver_if, fast_ults, fast_bcsels, fast_masks,
+              kind, changed, guards_ok, fast_ults, fast_bcsels, fast_masks,
               fast_win4096, slow_ults, slow_bcsels);
    }
    ralloc_free(b.shader);
@@ -1592,7 +1627,9 @@ main(void)
       "cse_neg_offset_underflow_rejected", CSE_NEG_UNDERFLOW);
    ok &= run_cse_reassociated_neg_offset_case(
       "cse_neg_offset_across_uadd_sat_rejected", CSE_NEG_ACROSS_UADD_SAT);
-   ok &= run_ubo_bounded_loop_positive_case();
+   ok &= run_ubo_bounded_loop_positive_case(UBO_SHARED_BOUND);
+   ok &= run_ubo_bounded_loop_positive_case(UBO_UNPACK_OUTPUTS);
+   ok &= run_ubo_bounded_loop_positive_case(UBO_PACK_INPUTS);
    ok &= run_ubo_bounded_loop_negative_case("ubo_unguarded_ufind_msb_rejected",
                                             UBO_NEG_UNGUARDED_MSB);
    ok &= run_ubo_bounded_loop_negative_case("ubo_unbounded_idx_rejected",
@@ -1603,6 +1640,6 @@ main(void)
                                             UBO_NEG_FRAGMENT_STAGE);
    if (!ok)
       return 1;
-   printf("hk_aligned_robust_loop_test: PASS (25/25 cases)\n");
+   printf("hk_aligned_robust_loop_test: PASS (27/27 cases)\n");
    return 0;
 }
