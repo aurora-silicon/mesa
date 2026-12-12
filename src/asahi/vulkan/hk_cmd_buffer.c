@@ -3516,6 +3516,22 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
             next_cf += b->count;
             continue;
          }
+         /* A full independent vertex interface omits the synthetic Layer.
+          * The linker leaves its scalar binding at slot zero (RHW), and the
+          * fragment shader selects zero using the absent Layer UVS index.
+          * Do not admit missing user varyings or a malformed Layer binding. */
+         if (b->slot == VARYING_SLOT_LAYER && !mesh &&
+             vs->info.stage == MESA_SHADER_VERTEX &&
+             vs->info.default_layer_zero &&
+             !gfx->linked_varyings.slots[VARYING_SLOT_LAYER] &&
+             !vs->info.uvs.components[VARYING_SLOT_LAYER] &&
+             vs->info.uvs.user_size + 4 ==
+                agx_chip_max_vgt_output_components(hk_cmd_buffer_device(cmd)->dev.chip) &&
+             b->count == 1 && !b->offset && !b->smooth && !b->perspective) {
+            ++user_bindings;
+            ++next_cf;
+            continue;
+         }
          const bool primitive_page = mesh &&
             vs->info.uvs.mesh_primitive_page &&
             b->slot == AGX_MESH_PRIMITIVE_PAGE_SLOT &&

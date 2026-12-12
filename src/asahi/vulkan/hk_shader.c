@@ -199,9 +199,7 @@ struct hk_vs_key {
    bool static_strides;
    bool kill_psiz;
 
-   /** Compiled together with a fragment shader that never reads gl_Layer:
-    * no default layer output (agx_nir_lower_default_layer()) is needed.
-    */
+   /* Layer is unused or the independent fragment shader supplies zero. */
    bool no_default_layer;
 };
 static_assert(sizeof(struct hk_vs_key) == 260, "packed");
@@ -11286,20 +11284,16 @@ lower_scaled_sample(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
-/*
- * In Vulkan, the VIEWPORT should read 0 in the fragment shader if it is not
- * written by the vertex shader, but in our implementation, the varying would
- * otherwise be undefined. This small pass predicates VIEWPORT reads based on
- * whether the hardware vertex shader writes the VIEWPORT (nonzero UVS index).
- */
+/* An absent ViewportIndex or Layer reads as zero. The draw root already
+ * records a zero UVS index for outputs missing from the bound producer. */
 static bool
-lower_viewport_fs(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+lower_default_input_fs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    if (intr->intrinsic != nir_intrinsic_load_input)
       return false;
 
    nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
-   if (sem.location != VARYING_SLOT_VIEWPORT)
+   if (sem.location != *(const gl_varying_slot *)data)
       return false;
 
    b->cursor = nir_after_instr(&intr->instr);
@@ -12943,8 +12937,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
 
    bool lowered_viewport = false;
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      gl_varying_slot viewport = VARYING_SLOT_VIEWPORT;
       NIR_PASS(lowered_viewport, nir, nir_shader_intrinsics_pass,
-               lower_viewport_fs, nir_metadata_control_flow, NULL);
+               lower_default_input_fs, nir_metadata_control_flow, &viewport);
    }
 
    /* Before softfloat lowering, so the float operation in each loop is
@@ -21252,8 +21247,13 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
     * else consumes the output, and its UVS words would be stored for every
     * vertex. A complete pipeline without a fragment shader is the same case:
     * it draws with the empty null_fs (hk_cmd_bind_graphics_shader()). A
-    * vertex shader compiled alone keeps it for whichever fragment shader it
-    * meets. */
+    * vertex shader compiled alone normally keeps it for a later consumer.
+    * At the API limit Position and the declared varyings can fill the entire
+    * raster interface. In that case the independent fragment shader supplies
+    * zero, leaving the packed layer/viewport and clip offsets consistent. */
+   const bool independent_layer =
+      agx_chip_agx3_path(dev->dev.chip) &&
+      agx_chip_has_cap(dev->dev.chip, AGX_CAP_VARYING_OUTPUT_128);
    bool fs_reads_layer = !hk_pipeline_has_no_fragment_shader(state);
    bool has_fragment = false;
    for (uint32_t i = 0; i < shader_count; i++) {
@@ -21265,6 +21265,14 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
             (shaders[i]->info.inputs_read & VARYING_BIT_LAYER) ||
             BITSET_TEST(shaders[i]->info.system_values_read,
                         SYSTEM_VALUE_LAYER_ID);
+         if (independent_layer && shader_count == 1 && fs_reads_layer) {
+            gl_varying_slot layer = VARYING_SLOT_LAYER;
+            NIR_PASS(_, shaders[i], nir_shader_intrinsics_pass,
+                     lower_default_input_fs, nir_metadata_control_flow, &layer);
+            if (lr_nirs[i])
+               NIR_PASS(_, lr_nirs[i], nir_shader_intrinsics_pass,
+                        lower_default_input_fs, nir_metadata_control_flow, &layer);
+         }
       }
    }
 
@@ -21278,9 +21286,18 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       !hk_pipeline_has_no_fragment_shader(state);
 
    for (uint32_t i = 0; i < shader_count; i++) {
+      const bool full_interface =
+         independent_layer && !has_fragment &&
+         infos[i].stage == MESA_SHADER_VERTEX &&
+         !(shaders[i]->info.outputs_written & VARYING_BIT_LAYER) &&
+         4 * util_bitcount64(shaders[i]->info.outputs_written) >=
+            agx_chip_max_vgt_output_components(dev->dev.chip) - 4 &&
+         agx_nir_user_words(shaders[i]) ==
+            agx_chip_max_vgt_output_components(dev->dev.chip) - 4;
       const bool no_default_layer =
-         !fs_reads_layer && infos[i].stage == MESA_SHADER_VERTEX &&
-         infos[i].next_stage_mask == VK_SHADER_STAGE_FRAGMENT_BIT;
+         full_interface ||
+         (!fs_reads_layer && infos[i].stage == MESA_SHADER_VERTEX &&
+          infos[i].next_stage_mask == VK_SHADER_STAGE_FRAGMENT_BIT);
       const bool no_grid_record =
          m5_no_grid_record && (infos[i].stage == MESA_SHADER_TASK ||
                                infos[i].stage == MESA_SHADER_MESH);
