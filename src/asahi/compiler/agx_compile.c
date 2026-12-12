@@ -15387,8 +15387,17 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                   (loop_nir_opts ? nir_reassociate_loop_invariant : 0)))
       pre_fuse_dirty = false;
 
-   if (has_loops)
+   if (has_loops) {
       agx_factor_loop_mac(nir);
+
+      bool merged = false;
+      NIR_PASS(merged, nir, agx_nir_opt_loop_accumulators);
+      if (merged) {
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         pre_fuse_dirty = true;
+      }
+   }
 
    /* Lower fmin/fmax before optimizing preambles so we can see across uniform
     * expressions. Do it after nir_opt_reassociate because nir_opt_reassociate
