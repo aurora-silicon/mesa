@@ -197,4 +197,12 @@ bool agx_d3dkmt_proc_bootstrap_acquire(uint64_t vm_key, uint64_t addr,
 bool agx_d3dkmt_proc_bootstrap_release(uint64_t vm_key, uint64_t addr,
                                        uint64_t size);
 
+/* Cooperative CPU-producer writeback BO dirty tracking (0x7ff8415a):
+ * lets callers opt private WB staging BOs into flush-generation tracking so
+ * clean staging BOs can be omitted from the KMD submit read-set. */
+void agx_d3dkmt_bo_set_cpu_producer(struct agx_device *dev, struct agx_bo *bo,
+                                    bool enable);
+void agx_d3dkmt_bo_flush_cpu_producer(struct agx_device *dev,
+                                      struct agx_bo *bo);
+
 extern const agx_device_ops_t agx_device_d3dkmt_ops;

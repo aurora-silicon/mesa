@@ -2116,7 +2116,7 @@ agx_d3dkmt_bridge_rtdevice(const struct agx_d3dkmt_winsys *ws)
 uint64_t
 agx_d3dkmt_bridge_vm_key(const struct agx_d3dkmt_winsys *ws)
 {
-   if (ws == NULL || !agxw_bridge_is_sentinel(ws->device))
+   if (ws == NULL)
       return 0;
 
    return (uint64_t)(uint32_t)ws->luid.LowPart |

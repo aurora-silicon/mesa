@@ -3920,7 +3920,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
 
    VkResult result;
    bool refused = false;
-   bool can_defer_tail = dev->dev.primary_write_contract && !may_refuse;
+   bool can_defer_tail = dev->dev.primary_write_contract && !may_refuse &&
+                         dev->dev.params.gpu_generation != 13u;
    if (can_defer_tail && original->signal_count > 0) {
       /* Under D3DKMT Wave C, deferred batches track output syncs in
        * dctx->defer_sigs[] and flush automatically on syncobj wait/query or

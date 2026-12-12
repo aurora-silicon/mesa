@@ -165,6 +165,19 @@ agx_d3dkmt_proc_bootstrap_release(uint64_t vm_key, uint64_t addr,
    return true;
 }
 
+void
+agx_d3dkmt_bo_set_cpu_producer(struct agx_device *dev, struct agx_bo *bo,
+                               bool enable)
+{
+   (void)dev, (void)bo, (void)enable;
+}
+
+void
+agx_d3dkmt_bo_flush_cpu_producer(struct agx_device *dev, struct agx_bo *bo)
+{
+   (void)dev, (void)bo;
+}
+
 bool
 agx_d3dkmt_bridge_enabled(void)
 {

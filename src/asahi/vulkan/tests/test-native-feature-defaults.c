@@ -173,11 +173,12 @@ main(void)
 
    /* VK_KHR_maintenance7 separateDepthStencilAttachmentAccess relies on split
     * depth/stencil planes and per-aspect ZLS store elision across native AGX3,
-    * M5, and AGX3D (G18G), keeping AGX2 (forced ZLS stores) off. */
+    * M5, AGX3D (G18G), and hardware-verified G13G (M1), keeping unverified
+    * AGX2 parts off. */
    for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
       assert(agx_chip_has_separate_ds_attachment_access(elide_chips[i]));
    assert(agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G18G));
-   assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G13G));
+   assert(agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G13G));
    assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G14X));
    assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G15P));
 
