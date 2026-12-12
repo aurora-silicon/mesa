@@ -24020,7 +24020,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
           max_threads_hoist ||
        agx_spill_ops(&out->stats) > 0);
    const bool check_m5_fs_hoist =
-      try_unhoisted && compiled && m5_main &&
+      try_unhoisted && compiled && (m5_main || g18g_main) &&
       nir->info.stage == MESA_SHADER_FRAGMENT &&
       agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
       agx_occupancy_for_register_count(out->nr_gprs).max_threads <
@@ -24117,12 +24117,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       }
    }
 
-   /* On M5 vertex shaders, hoisting loads across the full 64-instruction
-    * window can extend live ranges just enough to cross an occupancy cliff.
-    * Rather than disabling VS hoisting altogether, step down a window-capped
-    * retry ladder (window / 2, window / 4) and keep the widest window that
-    * strictly improves occupancy or reduces spills. */
-   if (hoist_window == AGX_HOIST_WINDOW && compiled && m5_main &&
+   /* On M5 and G18G vertex shaders, hoisting loads across the full
+    * 64-instruction window can extend live ranges just enough to cross an
+    * occupancy cliff. Rather than disabling VS hoisting altogether, step down a
+    * window-capped retry ladder (window / 2, window / 4) and keep the widest
+    * window that strictly improves occupancy or reduces spills. */
+   if (hoist_window == AGX_HOIST_WINDOW && compiled && (m5_main || g18g_main) &&
        nir->info.stage == MESA_SHADER_VERTEX &&
        (agx_occupancy_for_register_count(out->nr_gprs).max_threads <
            max_threads_hoist ||

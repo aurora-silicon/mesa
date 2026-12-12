@@ -917,11 +917,12 @@ TEST_F(HoistLoads, ReturnsMovedStatus)
 }
 
 static void
-compile_m5_chained_loads(mesa_shader_stage stage, unsigned num_loads,
-                         agx_shader_info *info_out)
+compile_agx3_chained_loads(enum agx_chip chip, bool emit_agx3d,
+                           mesa_shader_stage stage, unsigned num_loads,
+                           agx_shader_info *info_out)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      stage, &agx_nir_options, "M5 hoist occupancy/spill guard test");
+      stage, &agx_nir_options, "AGX3 hoist occupancy/spill guard test");
 
    nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
    nir_def *out = agx_test_load_preamble(&b, 1, 64, 4);
@@ -957,7 +958,8 @@ compile_m5_chained_loads(mesa_shader_stage stage, unsigned num_loads,
 
    agx_shader_key key = {};
    key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G17S;
+   key.dev.chip = chip;
+   key.dev.emit_agx3d = emit_agx3d;
    key.no_preamble = true;
    key.reserved_preamble = 8;
    key.has_scratch = true;
@@ -970,6 +972,13 @@ compile_m5_chained_loads(mesa_shader_stage stage, unsigned num_loads,
    *info_out = part.info;
    free(part.binary);
    ralloc_free(b.shader);
+}
+
+static void
+compile_m5_chained_loads(mesa_shader_stage stage, unsigned num_loads,
+                         agx_shader_info *info_out)
+{
+   compile_agx3_chained_loads(AGX_CHIP_G17S, false, stage, num_loads, info_out);
 }
 
 TEST_F(HoistLoads, M5FragmentHoistGuardPreservesOccupancy)
@@ -997,6 +1006,43 @@ TEST_F(HoistLoads, M5FragmentHoistKeepsHighOccupancyShader)
    EXPECT_EQ(info.stats.fills, 0u);
    EXPECT_EQ(info.stats.scratch, 0u);
    EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads, 1024u);
+}
+
+TEST_F(HoistLoads, G18GFragmentHoistGuardPreservesOccupancy)
+{
+   /* G18G (AGX3D) shares the fragment unhoist guard below 832 threads. */
+   agx_shader_info info = {};
+   compile_agx3_chained_loads(AGX_CHIP_G18G, true, MESA_SHADER_FRAGMENT, 20,
+                              &info);
+   EXPECT_EQ(info.stats.spills, 0u);
+   EXPECT_EQ(info.stats.fills, 0u);
+   EXPECT_EQ(info.stats.scratch, 0u);
+   EXPECT_EQ(info.stats.carriers, 0u);
+   EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads, 1024u);
+}
+
+TEST_F(HoistLoads, G18GFragmentHoistKeepsHighOccupancyShader)
+{
+   agx_shader_info info = {};
+   compile_agx3_chained_loads(AGX_CHIP_G18G, true, MESA_SHADER_FRAGMENT, 4,
+                              &info);
+   EXPECT_EQ(info.stats.spills, 0u);
+   EXPECT_EQ(info.stats.fills, 0u);
+   EXPECT_EQ(info.stats.scratch, 0u);
+   EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads, 1024u);
+}
+
+TEST_F(HoistLoads, G18GVertexHoistLadderImprovesOccupancy)
+{
+   /* Stepping down the VS hoist window ladder avoids the full-window occupancy
+    * cliff on G18G (AGX3D) vertex shaders with chained device loads. */
+   agx_shader_info info = {};
+   compile_agx3_chained_loads(AGX_CHIP_G18G, true, MESA_SHADER_VERTEX, 14,
+                              &info);
+   EXPECT_EQ(info.stats.spills, 0u);
+   EXPECT_EQ(info.stats.fills, 0u);
+   EXPECT_EQ(info.stats.scratch, 0u);
+   EXPECT_GE(agx_occupancy_for_register_count(info.nr_gprs).max_threads, 896u);
 }
 
 TEST_F(HoistLoads, RespectsHoistWindowCapAndTracksMaxDist)
