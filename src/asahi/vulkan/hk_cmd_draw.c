@@ -8349,7 +8349,7 @@ hk_take_pending_z_store(struct hk_cmd_buffer *cmd,
 static bool
 hk_heap_ring_enabled(const struct hk_device *dev)
 {
-   return agx_chip_native_or_m5(dev->dev.chip);
+   return agx_chip_agx3_path(dev->dev.chip);
 }
 
 static uint64_t
