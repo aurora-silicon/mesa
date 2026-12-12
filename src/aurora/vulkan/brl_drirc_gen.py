@@ -80,7 +80,7 @@ def declare_options():
     debug_options = []
     features_options = []
     performance_options = [
-        drirc_gen.DrircInt("brl_submit_batch_size", 0, 0, 64,
+        drirc_gen.DrircInt("hk_submit_batch_size", 0, 0, 64,
           "Maximum GPU commands per kernel submission "
           "(0 uses the driver default)", c_name="submit_batch_size"),
     ]

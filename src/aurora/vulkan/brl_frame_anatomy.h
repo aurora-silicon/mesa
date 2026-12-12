@@ -31,6 +31,7 @@
 struct brl_device;
 struct brl_queue;
 struct brl_cs;
+struct brl_sync_resolved;
 struct brl_shader;
 struct drm_asahi_cmd_render;
 struct drm_asahi_cmd_compute;
@@ -93,6 +94,7 @@ brl_frame_anatomy_begin_submit(struct brl_device *dev, struct brl_queue *queue,
  * one a query already owns). */
 void brl_frame_anatomy_render(struct brl_frame_anatomy_submit *s,
                              struct brl_device *dev, const struct brl_cs *cs,
+                             const struct brl_sync_resolved *sync,
                              struct drm_asahi_cmd_render *c,
                              unsigned cmdbuf_index, unsigned command_index,
                              size_t header_offset);

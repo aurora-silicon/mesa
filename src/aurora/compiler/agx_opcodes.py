@@ -163,6 +163,8 @@ SR = enum("sr", {
    195: 'background_layer_id',
    # Native M5 ray shader reads normalized SR59 (hardware byte0xea).
    234: 'scs_thread_index',
+   239: 'scs_batch_index',
+   240: 'scs_ray_index',
    # Native object_amplify and mesh_amplified payload pointer witness.
    235: 'mesh_payload_lo',
    236: 'mesh_payload_hi',
@@ -254,6 +256,13 @@ iunop("ffs",       0b11)
 op("fadd", encoding = (0x2A, 4, 6), srcs = 2, is_float = True)
 op("ffma", encoding = (0x3A, 6, 8), srcs = 3, is_float = True)
 op("fmul", encoding = (0x1A, 4, 6), srcs = 2, is_float = True)
+# Native AGX3B/AGX3C f32 -> bf16 narrowing and fused arithmetic: f32add/f32mul/
+# f32fma with dest_type = 4 (bf16). Left non-float in IR so float modifiers and
+# uniform/immediate folding stay off their plain 32-bit GPR operands.
+op("f2bf_agx3", None, srcs = 1, is_float = False, agx3_mnemonic = "f32add")
+op("fadd_bf16_agx3", None, srcs = 2, is_float = False, agx3_mnemonic = "f32add")
+op("fmul_bf16_agx3", None, srcs = 2, is_float = False, agx3_mnemonic = "f32mul")
+op("ffma_bf16_agx3", None, srcs = 3, is_float = False, agx3_mnemonic = "f32fma")
 op("hadd", encoding = (0x26, 4, 6), srcs = 2, is_float = True)
 op("hfma", encoding = (0x36, 6, 8), srcs = 3, is_float = True)
 op("hmul", encoding = (0x16, 4, 6), srcs = 2, is_float = True)
@@ -450,7 +459,7 @@ for is_float in [False, True]:
 
 op("bitop", (0x7E, 6, _), srcs = 2, imms = [TRUTH_TABLE])
 op("intl", (0x3E, 6, _), srcs = 2, imms = [])
-op("convert", (0x3E | L, 6, _), srcs = 2, imms = [ROUND]) 
+op("convert", (0x3E | L, 6, _), srcs = 2, imms = [ROUND])
 
 # Sources are the coeffient register and the sample index (if applicable)
 op("iter", (0x21, 8, _), srcs = 2, imms = [CHANNELS, INTERPOLATION])
@@ -666,7 +675,7 @@ op("swap", _, dests = 0, srcs = 2)
 op("unit_test", _, dests = 0, srcs = 1, can_eliminate = False)
 
 # Like mov, but takes a register and can only appear at the start. Guaranteed
-# to be coalesced during RA, rather than lowered to a real move. 
+# to be coalesced during RA, rather than lowered to a real move.
 op("preload", _, srcs = 1, schedule_class = "preload")
 
 # Opposite of preload. Exports a scalar value to a particular register at the

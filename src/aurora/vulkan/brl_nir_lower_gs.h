@@ -31,7 +31,14 @@ brl_gs_side_effects_mode(enum agx_chip chip)
                                : POLY_GS_SIDE_EFFECTS_REPLAY;
 }
 
-/* Split a GS, then lower native queries for each execution stage. Returns
+enum brl_gs_ray_query_mode {
+   BRL_GS_RAY_QUERY_NONE = 0,
+   BRL_GS_RAY_QUERY_SW,
+   BRL_GS_RAY_QUERY_M5_SW,
+};
+
+/* Split a GS, then lower native queries for each execution stage (rq_layout,
+ * G17P) or a software traversal (sw_ray_queries: AGX2/generic or M5). Returns
  * success, not pass progress. The caller owns all output NIR even on failure.
  * side_effects and remove_dead are those of
  * poly_nir_lower_gs_with_options().
@@ -39,6 +46,7 @@ brl_gs_side_effects_mode(enum agx_chip chip)
 bool brl_nir_lower_gs(nir_shader *gs, nir_shader **count, nir_shader **rast,
                      nir_shader **pre_gs, struct poly_gs_info *info,
                      const struct agx_gen1_ray_query_layout *rq_layout,
+                     enum brl_gs_ray_query_mode sw_ray_queries,
                      enum poly_gs_side_effects side_effects,
                      poly_nir_remove_dead_fn remove_dead);
 

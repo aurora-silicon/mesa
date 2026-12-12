@@ -1,40 +1,88 @@
 /* SPDX-License-Identifier: MIT */
 #include <inttypes.h>
+#include "agx_chip_caps.h"
 #include "brl_cmd_buffer.h"
 #include "brl_device.h"
 #include "brl_shader.h"
 #include "util/u_cpu_detect.h"
 #include "util/u_debug.h"
 
-static struct agx_ptr
-brl_pool_root_alloc(struct brl_cmd_buffer *cmd, uint32_t size,
-                   uint32_t alignment)
+static inline bool
+brl_upload_caches_enabled(enum agx_chip chip)
 {
-   struct brl_device *dev = brl_cmd_buffer_device(cmd);
-   if (!agx_chip_native_agx3(dev->dev.chip))
-      return brl_pool_alloc(cmd, size, alignment);
-
-   return brl_pool_alloc_from(cmd, &cmd->uploader.root, size, alignment,
-                             BRL_CMD_BO_ROOT);
+   return agx_chip_native_or_m5(chip) ||
+          agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
 }
 
-__attribute__((hot)) uint64_t
-brl_cmd_buffer_upload_root(struct brl_cmd_buffer *cmd,
-                          VkPipelineBindPoint bind_point)
+static inline struct brl_cmd_bo *
+brl_uploader_find_bo(const struct brl_uploader *uploader, const void *cpu)
+{
+   const uintptr_t p = (uintptr_t)cpu;
+   if (uploader->current_bo) {
+      struct brl_cmd_bo *bo = uploader->current_bo;
+      const uintptr_t base = (uintptr_t)bo->map;
+      if (bo->size <= UINTPTR_MAX - base && p >= base && p < base + bo->size)
+         return bo;
+   }
+   if (!list_is_empty(&uploader->bos)) {
+      struct brl_cmd_bo *bo =
+         list_last_entry(&uploader->bos, struct brl_cmd_bo, link);
+      const uintptr_t base = (uintptr_t)bo->map;
+      if (bo->size <= UINTPTR_MAX - base && p >= base && p < base + bo->size)
+         return bo;
+   }
+   return NULL;
+}
+
+static inline void
+brl_cmd_bo_mark_dirty(struct brl_cmd_bo *bo, uint32_t start, uint32_t size)
+{
+   if (!size)
+      return;
+   const uint32_t end = MIN2(bo->size, start + size);
+   if (bo->dirty_start == bo->dirty_end) {
+      bo->dirty_start = start;
+      bo->dirty_end = end;
+   } else {
+      bo->dirty_start = MIN2(bo->dirty_start, start);
+      bo->dirty_end = MAX2(bo->dirty_end, end);
+   }
+}
+
+static struct agx_ptr
+brl_pool_root_alloc(struct brl_cmd_buffer *cmd, uint32_t size,
+                   uint32_t alignment, bool *cpu_cached_out)
+{
+   struct brl_device *dev = brl_cmd_buffer_device(cmd);
+   if (!agx_chip_is_agx3_single_die(dev->dev.chip))
+      return brl_pool_alloc_from_cached(cmd, &cmd->uploader.main, size,
+                                       alignment, BRL_CMD_BO_MAIN,
+                                       cpu_cached_out);
+
+   return brl_pool_alloc_from_cached(cmd, &cmd->uploader.root, size, alignment,
+                                    BRL_CMD_BO_ROOT, cpu_cached_out);
+}
+
+static uint64_t
+brl_cmd_buffer_upload_root_for_shader(struct brl_cmd_buffer *cmd,
+                                     VkPipelineBindPoint bind_point,
+                                     const struct brl_shader *cs_shader)
 {
    struct brl_device *dev = brl_cmd_buffer_device(cmd);
    struct brl_descriptor_state *desc = brl_get_descriptors_state(cmd, bind_point);
    struct brl_root_descriptor_table *root = &desc->root;
+   const bool verify = unlikely(dev->dev.debug & AGX_DBG_VERIFY);
 
+   /* A compute shader's measured root prefix (brl_compile_nir()), or an
+    * AGX2/AGX3 graphics pipeline's measured prefix; zero for an unmeasured
+    * shader, which takes the whole table. */
    size_t root_size = sizeof(*root);
-   if (agx_chip_native_hal200(dev->dev.chip)) {
-      if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
-         const struct brl_shader *s = brl_only_variant(cmd->state.cs.shader);
-         if (s && s->root_descriptor_size)
-            root_size = MIN2(root_size, s->root_descriptor_size);
-      } else if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-         root_size = MIN2(root_size, brl_gfx_root_descriptor_size(cmd));
-      }
+   if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+      if (cs_shader)
+         root_size = brl_shader_root_size(cs_shader);
+   } else if (brl_upload_caches_enabled(dev->dev.chip) &&
+              bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+      root_size = MIN2(root_size, brl_gfx_root_descriptor_size(cmd));
    }
 
    root->printf_buffer_address = dev->dev.printf_buffer_address;
@@ -46,6 +94,8 @@ brl_cmd_buffer_upload_root(struct brl_cmd_buffer *cmd,
       ? dev->physical_sparse_map->va->addr : 0;
    root->physical_sparse_base = dev->dev.main_heap_base;
    root->physical_sparse_size = dev->dev.main_heap_size;
+   root->shared_atomic64_locks =
+      dev->shared_atomic64_locks ? dev->shared_atomic64_locks->va->addr : 0;
 
    /* Dynamic buffers past the highest one ever bound are read by no bound
     * layout. Never read the uninitialized hole in an earlier upload. */
@@ -54,8 +104,9 @@ brl_cmd_buffer_upload_root(struct brl_cmd_buffer *cmd,
       desc->dynamic_buffer_end * sizeof(root->dynamic_buffers[0]));
    const size_t tail_B = brl_root_descriptor_offset(set_dynamic_buffer_start);
    /* CPU-decoded descriptor programs use a new root identity to invalidate
-    * their native program caches, even when only set memory changed. */
-   if (agx_chip_native_agx3(dev->dev.chip) && desc->uploaded_root.gpu &&
+    * their native program caches, even when only set memory changed. Reuse
+    * compares directly only against CPU write-back (AGX_BO_WRITEBACK) roots. */
+   if (desc->uploaded_root_cpu_cached && desc->uploaded_root.gpu &&
        desc->uploaded_root_size == root_size &&
        desc->generation == desc->uploaded_root_generation &&
        desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end) {
@@ -65,14 +116,17 @@ brl_cmd_buffer_upload_root(struct brl_cmd_buffer *cmd,
            memcmp((const uint8_t *)desc->uploaded_root.cpu + tail_B,
                   (const uint8_t *)root + tail_B, root_size - tail_B) == 0)) {
          if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
-             cmd->state.gfx.root &&
-             desc->uploaded_root.gpu != cmd->state.gfx.root)
+             (desc->root_change.blend_const_launched ||
+              (cmd->state.gfx.root &&
+               desc->uploaded_root.gpu != cmd->state.gfx.root))) {
             cmd->state.gfx.g17p_bind_tail.valid = false;
+            cmd->state.gfx.g17p_bind_tail.fs_record_in_tail_valid = false;
+         }
          if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
             cmd->state.gfx.root_cpu = desc->uploaded_root.cpu;
             cmd->state.gfx.root_size = root_size;
-            if ((agx_chip_native_hal200(dev->dev.chip) ||
-                 agx_chip_g17_m5(dev->dev.chip)) &&
+            cmd->state.gfx.root_cpu_cached = true;
+            if (verify && agx_chip_native_or_m5(dev->dev.chip) &&
                 cmd->state.gfx.root_fragment_snapshot_cpu !=
                    desc->uploaded_root.cpu) {
                brl_root_fragment_snapshot_publish(&cmd->state.gfx,
@@ -85,13 +139,18 @@ brl_cmd_buffer_upload_root(struct brl_cmd_buffer *cmd,
       }
    }
 
-   struct agx_ptr root_ptr = brl_pool_root_alloc(cmd, root_size, 8);
+   static_assert(sizeof(*root) <= BRL_CMD_BO_SIZE,
+                 "root descriptor table must fit in root uploader BOs");
+   bool root_cached = false;
+   struct agx_ptr root_ptr =
+      brl_pool_root_alloc(cmd, root_size, 8, &root_cached);
    if (!root_ptr.gpu)
       return 0;
 
    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
       cmd->state.gfx.root_cpu = root_ptr.cpu;
       cmd->state.gfx.root_size = root_size;
+      cmd->state.gfx.root_cpu_cached = root_cached;
    }
 
    /* A HAL200 tail built for the old root names it and must be rebuilt
@@ -100,11 +159,12 @@ brl_cmd_buffer_upload_root(struct brl_cmd_buffer *cmd,
        cmd->state.gfx.root && root_ptr.gpu != cmd->state.gfx.root)
       cmd->state.gfx.g17p_bind_tail.valid = false;
    root->root_desc_addr = root_ptr.gpu;
-   /* Capture from the CPU source after every publication-time augmentation.
-    * Reading the GPU-mapped root back here would pay uncached load latency. */
-   if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
-       (agx_chip_native_hal200(dev->dev.chip) ||
-        agx_chip_g17_m5(dev->dev.chip))) {
+   /* Capture a shadow snapshot only when the GPU-mapped root is uncached (or
+    * AGX_DBG_VERIFY validates shadow parity). CPU write-back roots compare
+    * directly from L1-cached root_cpu in brl_agx3_fragment_root_select(). */
+   if ((!root_cached || verify) &&
+       bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
+       agx_chip_native_or_m5(dev->dev.chip)) {
       struct brl_graphics_state *gfx = &cmd->state.gfx;
       brl_root_fragment_snapshot_publish(gfx, root_ptr.cpu, root, root_size);
    }
@@ -114,23 +174,63 @@ brl_cmd_buffer_upload_root(struct brl_cmd_buffer *cmd,
       memcpy((uint8_t *)root_ptr.cpu + tail_B, (const uint8_t *)root + tail_B,
              root_size - tail_B);
 
-   /* Cached G17P roots need explicit CPU-to-GPU publication. Clean just this
-    * table now; vkEndCommandBuffer completes all recorded root cleans with a
-    * single fence before submission can consume them. */
-   if (agx_chip_native_agx3(dev->dev.chip) && util_has_cache_ops()) {
-      util_flush_range_no_fence(root_ptr.cpu, head_B);
-      if (tail_B < root_size)
+   /* CPU write-back roots need explicit CPU-to-GPU publication. When the
+    * upload is contiguous (no unused dynamic_buffers hole) or the hole is
+    * small (<= 256 B), defer cleaning to brl_cmd_buffer_publish_cached_uploads()
+    * so adjacent roots clean each cache line once linearly after stores drain
+    * instead of issuing two inline flushes per upload. Larger holes still
+    * clean only the written head/tail inline. */
+   if (root_cached && util_has_cache_ops()) {
+      const size_t hole_B = tail_B > head_B ? tail_B - head_B : 0;
+      if (tail_B >= root_size || hole_B <= 256) {
+         struct brl_cmd_bo *root_bo =
+            brl_uploader_find_bo(&cmd->uploader.root, root_ptr.cpu);
+         if (likely(root_bo != NULL)) {
+            const uint32_t rel_off =
+               (uint32_t)((const uint8_t *)root_ptr.cpu -
+                          (const uint8_t *)root_bo->map);
+            brl_cmd_bo_mark_dirty(root_bo, rel_off, (uint32_t)root_size);
+            cmd->uploader.root.needs_clean = true;
+         } else if (brl_uploader_find_bo(&cmd->uploader.main, root_ptr.cpu)) {
+            /* Main uploader BOs are cleaned in full at command-buffer publish. */
+            cmd->uploader.main.needs_clean = true;
+         } else {
+            util_flush_range_no_fence(root_ptr.cpu, root_size);
+         }
+      } else {
+         util_flush_range_no_fence(root_ptr.cpu, head_B);
          util_flush_range_no_fence((uint8_t *)root_ptr.cpu + tail_B,
-                                  root_size - tail_B);
+                                   root_size - tail_B);
+      }
    }
 
    desc->uploaded_root = root_ptr;
    desc->uploaded_root_size = root_size;
    desc->uploaded_root_generation = desc->generation;
    desc->uploaded_dynamic_buffer_end = desc->dynamic_buffer_end;
+   desc->uploaded_root_cpu_cached = root_cached;
    brl_upload_stat(cmd, root_uploads, 1);
    brl_upload_stat(cmd, root_bytes, head_B + (tail_B < root_size ? root_size - tail_B : 0));
    return root_ptr.gpu;
+}
+
+__attribute__((hot)) uint64_t
+brl_cmd_buffer_upload_compute_root(struct brl_cmd_buffer *cmd,
+                                  const struct brl_shader *s)
+{
+   return brl_cmd_buffer_upload_root_for_shader(
+      cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s);
+}
+
+__attribute__((hot)) uint64_t
+brl_cmd_buffer_upload_root(struct brl_cmd_buffer *cmd,
+                          VkPipelineBindPoint bind_point)
+{
+   const struct brl_shader *cs_shader =
+      bind_point == VK_PIPELINE_BIND_POINT_COMPUTE
+         ? brl_only_variant(cmd->state.cs.shader)
+         : NULL;
+   return brl_cmd_buffer_upload_root_for_shader(cmd, bind_point, cs_shader);
 }
 
 uint64_t
@@ -143,7 +243,7 @@ brl_cmd_upload_constants(struct brl_cmd_buffer *cmd, const struct brl_shader *s,
    assert(stage < MESA_SHADER_STAGES);
    if (s->constant_data_id &&
        cmd->state.constant_data[stage].id == s->constant_data_id &&
-       agx_chip_native_or_m5(brl_cmd_buffer_device(cmd)->dev.chip)) {
+       brl_upload_caches_enabled(brl_cmd_buffer_device(cmd)->dev.chip)) {
       brl_upload_stat(cmd, constant_reuses, 1);
       return cmd->state.constant_data[stage].addr;
    }
@@ -166,12 +266,29 @@ brl_cmd_upload_draw_params(struct brl_cmd_buffer *cmd, uint32_t first,
                           uint32_t first_instance)
 {
    struct brl_graphics_state *gfx = &cmd->state.gfx;
+   const bool reuse_enabled =
+      brl_upload_caches_enabled(brl_cmd_buffer_device(cmd)->dev.chip);
    uint32_t params[] = {first, first_instance};
-   if (agx_chip_native_or_m5(brl_cmd_buffer_device(cmd)->dev.chip) &&
-       gfx->g17p_draw_params_host_valid && gfx->draw_params &&
-       memcmp(gfx->g17p_draw_params_value, params, sizeof(params)) == 0) {
-      brl_upload_stat(cmd, draw_param_reuses, 1);
-      return;
+   const uint32_t hash =
+      ((first * 2654435761u) ^ (first_instance * 2246822519u)) >> 28;
+   struct brl_draw_params_cache_entry *entry = &cmd->draw_params_cache[hash];
+
+   if (reuse_enabled && gfx->g17p_draw_params_host_valid) {
+      if (gfx->draw_params &&
+          gfx->g17p_draw_params_value[0] == first &&
+          gfx->g17p_draw_params_value[1] == first_instance) {
+         brl_upload_stat(cmd, draw_param_reuses, 1);
+         return;
+      }
+
+      if (likely(cmd->used_draw_params_cache && entry->valid &&
+                 entry->first == first &&
+                 entry->first_instance == first_instance)) {
+         gfx->draw_params = entry->addr;
+         memcpy(gfx->g17p_draw_params_value, params, sizeof(params));
+         brl_upload_stat(cmd, draw_param_reuses, 1);
+         return;
+      }
    }
 
    const uint64_t addr = brl_pool_upload(cmd, params, sizeof(params), 4);
@@ -180,6 +297,13 @@ brl_cmd_upload_draw_params(struct brl_cmd_buffer *cmd, uint32_t first,
    if (!addr)
       return;
    memcpy(gfx->g17p_draw_params_value, params, sizeof(params));
+   if (reuse_enabled) {
+      entry->first = first;
+      entry->first_instance = first_instance;
+      entry->valid = 1;
+      entry->addr = addr;
+      cmd->used_draw_params_cache = true;
+   }
    brl_upload_stat(cmd, draw_param_uploads, 1);
    brl_upload_stat(cmd, draw_param_bytes, sizeof(params));
 }
@@ -188,11 +312,24 @@ void
 brl_cmd_upload_draw_id(struct brl_cmd_buffer *cmd, uint32_t draw_id)
 {
    struct brl_graphics_state *gfx = &cmd->state.gfx;
-   if (gfx->g17p_draw_id_value == draw_id &&
-       gfx->g17p_draw_id_host_valid && gfx->draw_id_ptr &&
-       agx_chip_native_or_m5(brl_cmd_buffer_device(cmd)->dev.chip)) {
-      brl_upload_stat(cmd, draw_id_reuses, 1);
-      return;
+   const bool reuse_enabled =
+      brl_upload_caches_enabled(brl_cmd_buffer_device(cmd)->dev.chip);
+   struct brl_draw_id_cache_entry *entry =
+      &cmd->draw_id_cache[draw_id & (ARRAY_SIZE(cmd->draw_id_cache) - 1u)];
+
+   if (reuse_enabled && gfx->g17p_draw_id_host_valid) {
+      if (gfx->g17p_draw_id_value == draw_id && gfx->draw_id_ptr) {
+         brl_upload_stat(cmd, draw_id_reuses, 1);
+         return;
+      }
+
+      if (likely(cmd->used_draw_id_cache && entry->valid &&
+                 entry->draw_id == draw_id)) {
+         gfx->draw_id_ptr = entry->addr;
+         gfx->g17p_draw_id_value = draw_id;
+         brl_upload_stat(cmd, draw_id_reuses, 1);
+         return;
+      }
    }
 
    gfx->g17p_draw_id_value = draw_id;
@@ -201,6 +338,12 @@ brl_cmd_upload_draw_id(struct brl_cmd_buffer *cmd, uint32_t draw_id)
    gfx->g17p_draw_id_host_valid = gfx->draw_id_ptr != 0;
    if (!gfx->draw_id_ptr)
       return;
+   if (reuse_enabled) {
+      entry->draw_id = draw_id;
+      entry->valid = 1;
+      entry->addr = gfx->draw_id_ptr;
+      cmd->used_draw_id_cache = true;
+   }
    brl_upload_stat(cmd, draw_id_uploads, 1);
    brl_upload_stat(cmd, draw_id_bytes, sizeof(draw_id));
 }

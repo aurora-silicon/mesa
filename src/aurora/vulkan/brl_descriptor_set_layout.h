@@ -25,6 +25,9 @@ struct brl_descriptor_set_binding_layout {
    /* Flags provided when this binding was created */
    VkDescriptorBindingFlags flags;
 
+   /* Shader stages that may access this binding */
+   VkShaderStageFlags stage_flags;
+
    /* Number of array elements in this binding (or size in bytes for inline
     * uniform data)
     */
@@ -58,10 +61,24 @@ struct brl_descriptor_set_layout {
     * software descriptor bias; descriptor generation alone does not select
     * this ABI because Gen9 covers several distinct chips. */
    bool native_sampler_indices;
+   bool border_swizzle_from_image;
 
    /* Precomputed at layout creation: true if the layout or any binding permits
     * UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */
    bool has_update_after_bind;
+
+   /* Precomputed at layout creation: true if any vertex-visible image binding
+    * permits UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */
+   bool has_uab_vs_images;
+
+   /* Precomputed at layout creation: true if any single-element STORAGE_BUFFER
+    * binding without layout or binding flags is visible to compute shaders and
+    * needs CPU backing provenance (brl_descriptor_set::storage_backings). */
+   bool has_compute_storage_backing;
+
+   /* Precomputed at layout creation: true if any binding carries immutable
+    * samplers that must be initialized on vkAllocateDescriptorSets(). */
+   bool has_immutable_samplers;
 
    /* Size of the descriptor buffer for this descriptor set */
    /* Does not contain the size needed for variable count descriptors */
@@ -101,12 +118,12 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(brl_descriptor_set_layout, vk.base,
                                VkDescriptorSetLayout,
                                VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT)
 
-void brl_descriptor_stride_align_for_type(
+bool brl_descriptor_stride_align_for_type(
    const struct brl_physical_device *pdev, VkDescriptorType type,
    const VkMutableDescriptorTypeListEXT *type_list, uint32_t *stride,
    uint32_t *alignment);
 
-void brl_descriptor_stride_align_for_layout(
+bool brl_descriptor_stride_align_for_layout(
    const struct brl_physical_device *pdev, VkDescriptorSetLayoutCreateFlags flags,
    VkDescriptorType type, const VkMutableDescriptorTypeListEXT *type_list,
    uint32_t *stride, uint32_t *alignment);

@@ -41,16 +41,38 @@ brl_as_vtx_format_supported(const struct brl_physical_device *pdev,
    case VK_FORMAT_R64G64_SFLOAT:
    case VK_FORMAT_R64G64B64_SFLOAT:
    case VK_FORMAT_R64G64B64A64_SFLOAT:
-      return agx_chip_native_hal200(pdev->dev.chip);
+      return agx_chip_native_agx3(pdev->dev.chip);
    default:
       return vk_acceleration_struct_vtx_format_supported(vk_format);
    }
+}
+
+static bool
+brl_texel_buffer_format_supported(enum pipe_format format)
+{
+   if (format == PIPE_FORMAT_NONE || (unsigned)format >= PIPE_FORMAT_COUNT)
+      return false;
+
+   if (!ail_pixel_format[format].texturable ||
+       util_format_is_depth_or_stencil(format) ||
+       util_format_is_compressed(format))
+      return false;
+
+   const struct util_format_description *desc =
+      util_format_description(format);
+   const unsigned blocksize_B = util_format_get_blocksize(format);
+   return desc && desc->block.width == 1 && desc->block.height == 1 &&
+          desc->block.depth == 1 && desc->nr_channels >= 1 &&
+          desc->nr_channels <= 4 && blocksize_B > 0 && blocksize_B <= 16;
 }
 
 VkFormatFeatureFlags2
 brl_get_buffer_format_features(struct brl_physical_device *pdev,
                               VkFormat vk_format)
 {
+   if (!pdev)
+      return 0;
+
    VkFormatFeatureFlags2 features = 0;
    enum pipe_format p_format = brl_format_to_pipe_format(vk_format);
 
@@ -61,11 +83,11 @@ brl_get_buffer_format_features(struct brl_physical_device *pdev,
    if (p_format == PIPE_FORMAT_NONE)
       return features;
 
-   if (agx_vbo_supports_format(p_format))
+   if (agx_vbo_supports_format(p_format) ||
+       agx_vbo_format_is_raw_64bit(p_format))
       features |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
 
-   if (ail_pixel_format[p_format].texturable &&
-       !util_format_is_depth_or_stencil(p_format)) {
+   if (brl_texel_buffer_format_supported(p_format)) {
 
       features |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
 
@@ -86,25 +108,70 @@ brl_get_buffer_format_features(struct brl_physical_device *pdev,
    return features;
 }
 
+static bool
+brl_texel_rgb32(enum pipe_format format)
+{
+   return ail_pixel_format[format].channels == AGX_CHANNELS_R32G32B32_EMULATED;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 brl_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
                     const VkAllocationCallbacks *pAllocator,
                     VkBufferView *pBufferView)
 {
    VK_FROM_HANDLE(brl_device, device, _device);
-   VK_FROM_HANDLE(brl_buffer, buffer, pCreateInfo->buffer);
-   struct brl_buffer_view *view;
+   if (!device || !pCreateInfo || !pCreateInfo->buffer || !pBufferView)
+      return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
 
-   view = vk_buffer_view_create(&device->vk, pCreateInfo, pAllocator,
-                                sizeof(*view));
+   VK_FROM_HANDLE(brl_buffer, buffer, pCreateInfo->buffer);
+   const enum pipe_format format =
+      brl_format_to_pipe_format(pCreateInfo->format);
+   if (!brl_texel_buffer_format_supported(format))
+      return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+   const struct util_format_description *desc = util_format_description(format);
+   const unsigned blocksize_B = util_format_get_blocksize(format);
+   const bool g17p = agx_chip_agx3_path(device->dev.chip);
+   const bool rgb32 = brl_texel_rgb32(format);
+
+   if (pCreateInfo->range == 0 || pCreateInfo->offset > buffer->vk.size ||
+       (pCreateInfo->range != VK_WHOLE_SIZE &&
+        pCreateInfo->range > buffer->vk.size - pCreateInfo->offset))
+      return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+
+   const uint32_t tail_offset_B = pCreateInfo->offset & 0xf;
+   if (rgb32 ? (tail_offset_B % 4 != 0) : (tail_offset_B % blocksize_B != 0))
+      return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+   /* Decompose the offset into a multiple of 16-bytes (which we can include in
+    * the address) and an extra texel-aligned tail offset of up to 15 bytes.
+    *
+    * This lets us offset partially in the shader instead, getting
+    * around alignment restrictions on the base address pointer.
+    */
+   const uint64_t head_offset_B = pCreateInfo->offset & ~UINT64_C(0xf);
+   const uint64_t rw_base_0 = brl_buffer_address_rw(buffer, 0);
+   const uint64_t ro_base_0 = brl_buffer_address_ro(buffer, 0);
+   if (head_offset_B > UINT64_MAX - rw_base_0 ||
+       head_offset_B > UINT64_MAX - ro_base_0)
+      return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+   const uint64_t rw_base = rw_base_0 + head_offset_B;
+   const uint64_t ro_base = ro_base_0 + head_offset_B;
+
+   /* On AGX3/M5, address the primary mapping rather than the read-only sparse
+    * shadow; non-resident texels are masked to zero in the shader from the
+    * residency bitmap (see buffer_texel_resident() in agx_nir_lower_texture.c).
+    * Non-sparse buffers return the same VA from both helpers.
+    */
+   const uint64_t sampled_base = g17p ? rw_base : ro_base;
+   if (tail_offset_B > UINT64_MAX - sampled_base)
+      return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+   struct brl_buffer_view *view =
+      vk_buffer_view_create(&device->vk, pCreateInfo, pAllocator, sizeof(*view));
    if (!view)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-
-   enum pipe_format format = brl_format_to_pipe_format(view->vk.format);
-   const struct util_format_description *desc = util_format_description(format);
-   const bool g17p = agx_chip_agx3_path(device->dev.chip);
-   const bool rgb32 =
-      ail_pixel_format[format].channels == AGX_CHANNELS_R32G32B32_EMULATED;
 
    uint8_t format_swizzle[4] = {
       desc->swizzle[0],
@@ -113,46 +180,32 @@ brl_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo
       desc->swizzle[3],
    };
 
-   if (util_format_is_depth_or_stencil(format)) {
-      assert(!util_format_is_depth_and_stencil(format) &&
-             "separate stencil always used");
-
-      /* Broadcast depth and stencil */
-      format_swizzle[0] = 0;
-      format_swizzle[1] = 0;
-      format_swizzle[2] = 0;
-      format_swizzle[3] = 0;
-   }
-
-   /* Decompose the offset into a multiple of 16-bytes (which we can include in
-    * the address) and an extra texel-aligned tail offset of up to 15 bytes.
-    *
-    * This lets us offset partially in the shader instead, getting
-    * around alignment restrictions on the base address pointer.
-    */
-   uint64_t head_offset_B = view->vk.offset & ~0xf;
-   uint64_t rw_base = brl_buffer_address_rw(buffer, 0) + head_offset_B;
-   uint64_t ro_base = brl_buffer_address_ro(buffer, 0) + head_offset_B;
-
-   /* On AGX3/M5, address the primary mapping rather than the read-only sparse
-    * shadow; non-resident texels are masked to zero in the shader from the
-    * residency bitmap (see buffer_texel_resident() in agx_nir_lower_texture.c).
-    * Non-sparse buffers return the same VA from both helpers.
-    */
-   const uint64_t sampled_base = g17p ? rw_base : ro_base;
-
-   uint32_t tail_offset_B = view->vk.offset & 0xf;
    /* The G17P metadata names the view's exact address
-    * (AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET). RGB32 permits component-aligned
-    * offsets, which cannot in general be expressed as a whole-texel tail, and
-    * it reads only that address; its unused hardware texture stays aligned.
+    * (AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET). RGB32 permits 4-byte
+    * component-aligned offsets, which cannot in general be expressed as a
+    * whole-texel tail: G17P reads metadata_base directly, while AGX2 keeps the
+    * 16-byte-aligned descriptor address and stores the 4-byte word tail (0..3)
+    * in buffer_offset_sw for libagx_texture_load_rgb32(). In both cases the
+    * unused hardware 2D texture stays aligned with no whole-texel tail.
     */
    const uint64_t metadata_base = sampled_base + tail_offset_B;
-   if (g17p && rgb32)
-      tail_offset_B = 0;
-   uint32_t tail_offset_el = tail_offset_B / util_format_get_blocksize(format);
-   assert(tail_offset_el * util_format_get_blocksize(format) == tail_offset_B &&
-          "must be texel aligned");
+   uint32_t tail_offset_el = 0;
+   uint32_t texture_buffer_offset_sw = 0;
+   if (rgb32) {
+      texture_buffer_offset_sw = tail_offset_B / 4;
+   } else {
+      tail_offset_el = tail_offset_B / blocksize_B;
+      texture_buffer_offset_sw = tail_offset_el;
+   }
+
+   if (view->vk.elements > AGX_TEXTURE_BUFFER_MAX_SIZE - tail_offset_el) {
+      vk_buffer_view_destroy(&device->vk, pAllocator, &view->vk);
+      return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
+   }
+   const uint32_t height =
+      MAX2(DIV_ROUND_UP(view->vk.elements + tail_offset_el,
+                        AGX_TEXTURE_BUFFER_WIDTH),
+           1);
 
    const unsigned generation =
       agx_chip_descriptor_generation(device->dev.chip);
@@ -169,20 +222,19 @@ brl_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo
       texture.swizzle_a = agx_channel_from_pipe(format_swizzle[3]);
 
       texture.width = AGX_TEXTURE_BUFFER_WIDTH;
-      texture.height = DIV_ROUND_UP(view->vk.elements, texture.width);
+      texture.height = height;
       texture.first_level = texture.last_level = 0;
 
       texture.address = sampled_base;
       texture.buffer_size_sw = view->vk.elements;
-      texture.buffer_offset_sw = tail_offset_el;
+      texture.buffer_offset_sw = texture_buffer_offset_sw;
 
       texture.srgb = (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB);
       texture.srgb_2_channel =
          texture.srgb && util_format_colormask(desc) == 0x3;
 
       texture.depth = 1;
-      texture.stride =
-         (texture.width * util_format_get_blocksize(format)) - 16;
+      texture.stride = (texture.width * blocksize_B) - 16;
    }
    if (g17p && rgb32) {
       texture.channels = AGX_CHANNELS_R32;
@@ -195,8 +247,7 @@ brl_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo
        * fetches (AGX_G17P_BUFFER_TEXTURE_SPARSE_OFFSET); leave zero for
        * non-power-of-two emulated RGB32, which uses raw loads.
        */
-      const uint32_t sparse = brl_buffer_sparse_texel_word(
-         buffer, util_format_get_blocksize(format));
+      const uint32_t sparse = brl_buffer_sparse_texel_word(buffer, blocksize_B);
 
       view->buffer_metadata = (struct brl_g17p_buffer_texture_metadata){
          .elements = view->vk.elements,
@@ -209,8 +260,6 @@ brl_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo
        * explicit metadata, while hardware sees the aligned base texture.
        */
       texture.buffer_offset_sw = 0;
-      texture.height = DIV_ROUND_UP(view->vk.elements + tail_offset_el,
-                                    texture.width);
    }
    if (!brl_pack_native_texture(generation, &view->tex, &texture)) {
       vk_buffer_view_destroy(&device->vk, pAllocator, &view->vk);
@@ -242,15 +291,16 @@ brl_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo
       pbe.buffer_offset_sw = tail_offset_el;
 
       pbe.width = AGX_TEXTURE_BUFFER_WIDTH;
-      pbe.height = DIV_ROUND_UP(view->vk.elements, pbe.width);
+      pbe.height = height;
       pbe.level = 0;
-      pbe.stride = (pbe.width * util_format_get_blocksize(format)) - 4;
+      pbe.stride = (pbe.width * blocksize_B) - 4;
       pbe.layers = 1;
       pbe.levels = 1;
    }
 
    if (brl_native_pbe_supported(generation)) {
-      brl_pack_native_pbe(generation, &view->pbe, &pbe);
+      if (rgb32 || !brl_pack_native_pbe(generation, &view->pbe, &pbe))
+         brl_set_null_native_pbe(generation, &view->pbe);
    } else if (agx_chip_agx3_path(device->dev.chip)) {
       /* AGX3's linear PBE is architectural and has no software tail field,
        * exactly like the texture above: the store lowering adds the tail from
@@ -259,7 +309,6 @@ brl_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo
        * null PBE.
        */
       pbe.buffer_offset_sw = 0;
-      pbe.height = DIV_ROUND_UP(view->vk.elements + tail_offset_el, pbe.width);
       if (!brl_pack_native_pbe(generation, &view->pbe, &pbe))
          brl_set_null_native_pbe(generation, &view->pbe);
    } else {
@@ -333,12 +382,6 @@ struct brl_texel_windows {
    /* brl_texel_window_key -> heap index */
    struct hash_table *dedicated;
 };
-
-static bool
-brl_texel_rgb32(enum pipe_format format)
-{
-   return ail_pixel_format[format].channels == AGX_CHANNELS_R32G32B32_EMULATED;
-}
 
 /* The buffer texture brl_CreateBufferView() builds for G17P, over `height`
  * rows of AGX_TEXTURE_BUFFER_WIDTH texels at `base`. */
@@ -428,6 +471,9 @@ brl_texel_window_step_B(enum pipe_format format)
 VkResult
 brl_texel_windows_init(struct brl_device *dev)
 {
+   if (!dev)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
    struct brl_physical_device *pdev = brl_device_physical(dev);
    struct brl_texel_windows *w = vk_zalloc(&dev->vk.alloc, sizeof(*w), 8,
                                           VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
@@ -458,15 +504,23 @@ brl_texel_windows_init(struct brl_device *dev)
       if (format == PIPE_FORMAT_NONE || w->format_first[format] != UINT32_MAX)
          continue;
 
+      uint64_t windows = 1;
+      if (!brl_texel_rgb32(format)) {
+         const uint64_t step_B = brl_texel_window_step_B(format);
+         windows = w->heap_size ? 1 + (w->heap_size - 1) / step_B : 0;
+      }
+      if (windows > UINT32_MAX || windows > UINT32_MAX - w->count) {
+         vk_free(&dev->vk.alloc, w);
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
+
       w->format_first[format] = w->count;
-      w->format_windows[format] =
-         brl_texel_rgb32(format)
-            ? 1
-            : DIV_ROUND_UP(w->heap_size, brl_texel_window_step_B(format));
-      w->count += w->format_windows[format];
+      w->format_windows[format] = (uint32_t)windows;
+      w->count += (uint32_t)windows;
    }
 
-   w->written = vk_zalloc(&dev->vk.alloc, BITSET_WORDS(w->count) *
+   w->written = vk_zalloc(&dev->vk.alloc,
+                          MAX2(BITSET_WORDS(w->count), 1u) *
                              sizeof(BITSET_WORD),
                           8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    w->dedicated = brl_texel_window_key_table_create(NULL);
@@ -490,6 +544,9 @@ brl_texel_windows_init(struct brl_device *dev)
 void
 brl_texel_windows_finish(struct brl_device *dev)
 {
+   if (!dev)
+      return;
+
    struct brl_texel_windows *w = dev->texel_windows;
    if (!w)
       return;
@@ -510,6 +567,9 @@ brl_texel_window_get(struct brl_device *dev, enum pipe_format format,
                     uint64_t *base, uint32_t *offset_el,
                     struct brl_native_texture_descriptor *tex)
 {
+   if (!brl_texel_buffer_format_supported(format))
+      return false;
+
    struct brl_texel_windows *w = dev->texel_windows;
    const unsigned blocksize_B = util_format_get_blocksize(format);
    const bool rgb32 = brl_texel_rgb32(format);
@@ -519,22 +579,30 @@ brl_texel_window_get(struct brl_device *dev, enum pipe_format format,
    simple_mtx_lock(&w->lock);
 
    if (first != UINT32_MAX && rgb32) {
+      if ((address & 3) != 0 || elements > AGX_TEXTURE_BUFFER_MAX_SIZE) {
+         simple_mtx_unlock(&w->lock);
+         return false;
+      }
+
       /* Read in bounds at the exact address, see above. */
       *base = address;
       *offset_el = 0;
       *index = w->first_index + first;
+      void *entry = brl_descriptor_table_entry(&dev->sampled_images, *index);
+      if (!entry) {
+         simple_mtx_unlock(&w->lock);
+         return false;
+      }
       if (!BITSET_TEST(w->written, first)) {
          ok = brl_pack_texel_window(dev, format, w->heap_base,
                                    AGX_TEXTURE_BUFFER_MAX_HEIGHT, tex);
          if (ok) {
-            memcpy(brl_descriptor_table_entry(&dev->sampled_images, *index), tex,
-                   sizeof(*tex));
+            memcpy(entry, tex, sizeof(*tex));
             BITSET_SET(w->written, first);
          }
       }
       if (ok)
-         memcpy(tex, brl_descriptor_table_entry(&dev->sampled_images, *index),
-                sizeof(*tex));
+         memcpy(tex, entry, sizeof(*tex));
       simple_mtx_unlock(&w->lock);
       return ok;
    }
@@ -553,19 +621,21 @@ brl_texel_window_get(struct brl_device *dev, enum pipe_format format,
          *offset_el = offset_B / blocksize_B;
          assert(*offset_el + elements <= BRL_TEXEL_WINDOW_EL);
 
+         void *entry = brl_descriptor_table_entry(&dev->sampled_images, *index);
+         if (!entry) {
+            simple_mtx_unlock(&w->lock);
+            return false;
+         }
          if (!BITSET_TEST(w->written, slot)) {
             ok = brl_pack_texel_window(dev, format, window_base,
                                       AGX_TEXTURE_BUFFER_MAX_HEIGHT, tex);
             if (ok) {
-               memcpy(brl_descriptor_table_entry(&dev->sampled_images, *index),
-                      tex, sizeof(*tex));
+               memcpy(entry, tex, sizeof(*tex));
                BITSET_SET(w->written, slot);
             }
          }
          if (ok)
-            memcpy(tex,
-                   brl_descriptor_table_entry(&dev->sampled_images, *index),
-                   sizeof(*tex));
+            memcpy(tex, entry, sizeof(*tex));
          simple_mtx_unlock(&w->lock);
          return ok;
       }
@@ -580,12 +650,14 @@ brl_texel_window_get(struct brl_device *dev, enum pipe_format format,
    /* A texture of its own, as brl_CreateBufferView() would build it. */
    *base = address & ~UINT64_C(0xf);
    *offset_el = (address & 0xf) / blocksize_B;
-   const uint64_t height =
-      DIV_ROUND_UP(elements + *offset_el, AGX_TEXTURE_BUFFER_WIDTH);
-   if ((address & 0xf) % blocksize_B || height > AGX_TEXTURE_BUFFER_MAX_HEIGHT) {
+   if ((address & 0xf) % blocksize_B ||
+       elements > AGX_TEXTURE_BUFFER_MAX_SIZE - *offset_el) {
       simple_mtx_unlock(&w->lock);
       return false;
    }
+   const uint64_t height =
+      DIV_ROUND_UP(elements + *offset_el, AGX_TEXTURE_BUFFER_WIDTH);
+   assert(height <= AGX_TEXTURE_BUFFER_MAX_HEIGHT);
 
    const struct brl_texel_window_key key = {
       .base = *base,
@@ -604,7 +676,15 @@ brl_texel_window_get(struct brl_device *dev, enum pipe_format format,
                                         sizeof(*tex), index) == VK_SUCCESS;
       if (ok) {
          *k = key;
-         _mesa_hash_table_insert(w->dedicated, k, (void *)(uintptr_t)*index);
+         if (!_mesa_hash_table_insert(w->dedicated, k,
+                                      (void *)(uintptr_t)*index)) {
+            brl_descriptor_table_remove(dev, &dev->sampled_images, *index);
+            *index = 0;
+            ralloc_free(k);
+            ok = false;
+         }
+      } else {
+         ralloc_free(k);
       }
    }
 
@@ -617,6 +697,9 @@ brl_texel_buffer_descriptor(struct brl_device *dev,
                            const VkDescriptorAddressInfoEXT *info,
                            bool storage, void *out)
 {
+   if (!dev || !out)
+      return;
+
    const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
    const struct brl_storage_image_descriptor_layout native =
       brl_storage_image_descriptor_layout(generation);
@@ -625,10 +708,13 @@ brl_texel_buffer_descriptor(struct brl_device *dev,
    /* Zeroed by brl_GetDescriptorEXT() */
    uint8_t *packed = out;
 
-   const enum pipe_format format =
+   const enum pipe_format raw_format =
       info && info->address && info->range
          ? brl_format_to_pipe_format(info->format)
          : PIPE_FORMAT_NONE;
+   const enum pipe_format format =
+      brl_texel_buffer_format_supported(raw_format) ? raw_format
+                                                   : PIPE_FORMAT_NONE;
 
    /* AGX2 embeds its 24-byte texture and PBE descriptors directly in the
     * descriptor record with inline buffer_size_sw and buffer_offset_sw, so it
@@ -639,82 +725,94 @@ brl_texel_buffer_descriptor(struct brl_device *dev,
          const struct util_format_description *desc =
             util_format_description(format);
          const unsigned blocksize_B = util_format_get_blocksize(format);
+         const bool rgb32 = brl_texel_rgb32(format);
          const uint64_t elements = info->range / blocksize_B;
          const uint64_t rw_base = info->address & ~UINT64_C(0xf);
          const uint32_t tail_offset_B = info->address & 0xf;
-         const uint32_t tail_offset_el = tail_offset_B / blocksize_B;
+         const bool aligned =
+            rgb32 ? (tail_offset_B % 4 == 0) : (tail_offset_B % blocksize_B == 0);
+         const uint32_t tail_offset_el = rgb32 ? 0 : tail_offset_B / blocksize_B;
+         const uint32_t buffer_offset_sw =
+            rgb32 ? tail_offset_B / 4 : tail_offset_el;
+         const bool is_sparse = brl_sparse_address_is_sparse(dev, info->address);
+         const bool addr_ok =
+            !is_sparse || rw_base <= UINT64_MAX - dev->dev.sparse_ro_offset;
          const uint64_t sampled_base =
-            brl_sparse_address_is_sparse(dev, info->address)
-               ? rw_base + dev->dev.sparse_ro_offset
-               : rw_base;
+            is_sparse && addr_ok ? rw_base + dev->dev.sparse_ro_offset
+                                 : rw_base;
+         const bool in_bounds =
+            elements <= AGX_TEXTURE_BUFFER_MAX_SIZE - tail_offset_el;
 
-         uint8_t format_swizzle[4] = {
-            desc->swizzle[0],
-            desc->swizzle[1],
-            desc->swizzle[2],
-            desc->swizzle[3],
-         };
-         if (util_format_is_depth_or_stencil(format)) {
-            format_swizzle[0] = 0;
-            format_swizzle[1] = 0;
-            format_swizzle[2] = 0;
-            format_swizzle[3] = 0;
-         }
-
-         struct AGX_TEXTURE texture = {AGX_TEXTURE_header};
-         texture.dimension = AGX_TEXTURE_DIMENSION_2D;
-         texture.layout = AGX_LAYOUT_LINEAR;
-         texture.channels = ail_pixel_format[format].channels;
-         texture.type = ail_pixel_format[format].type;
-         texture.swizzle_r = agx_channel_from_pipe(format_swizzle[0]);
-         texture.swizzle_g = agx_channel_from_pipe(format_swizzle[1]);
-         texture.swizzle_b = agx_channel_from_pipe(format_swizzle[2]);
-         texture.swizzle_a = agx_channel_from_pipe(format_swizzle[3]);
-         texture.width = AGX_TEXTURE_BUFFER_WIDTH;
-         texture.height =
-            MAX2(DIV_ROUND_UP(elements, AGX_TEXTURE_BUFFER_WIDTH), 1);
-         texture.first_level = texture.last_level = 0;
-         texture.address = sampled_base;
-         texture.buffer_size_sw = elements;
-         texture.buffer_offset_sw = tail_offset_el;
-         texture.srgb = (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB);
-         texture.srgb_2_channel =
-            texture.srgb && util_format_colormask(desc) == 0x3;
-         texture.depth = 1;
-         texture.stride = (texture.width * blocksize_B) - 16;
-
-         ok = (tail_offset_B % blocksize_B == 0) &&
-              texture.height <= AGX_TEXTURE_BUFFER_MAX_HEIGHT &&
-              brl_pack_native_texture(generation, &tex, &texture);
-         if (ok && storage) {
-            struct AGX_PBE pbe_cfg = {AGX_PBE_header};
-            pbe_cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
-            pbe_cfg.layout = AGX_LAYOUT_LINEAR;
-            pbe_cfg.channels = ail_pixel_format[format].channels;
-            pbe_cfg.type = ail_pixel_format[format].type;
-            pbe_cfg.srgb = util_format_is_srgb(format);
-            for (unsigned i = 0; i < desc->nr_channels; ++i) {
-               if (desc->swizzle[i] == 0)
-                  pbe_cfg.swizzle_r = i;
-               else if (desc->swizzle[i] == 1)
-                  pbe_cfg.swizzle_g = i;
-               else if (desc->swizzle[i] == 2)
-                  pbe_cfg.swizzle_b = i;
-               else if (desc->swizzle[i] == 3)
-                  pbe_cfg.swizzle_a = i;
+         if (aligned && addr_ok && in_bounds) {
+            const uint32_t height =
+               MAX2(DIV_ROUND_UP(elements + tail_offset_el,
+                                 AGX_TEXTURE_BUFFER_WIDTH),
+                    1);
+            uint8_t format_swizzle[4] = {
+               desc->swizzle[0],
+               desc->swizzle[1],
+               desc->swizzle[2],
+               desc->swizzle[3],
+            };
+            if (util_format_is_depth_or_stencil(format)) {
+               format_swizzle[0] = 0;
+               format_swizzle[1] = 0;
+               format_swizzle[2] = 0;
+               format_swizzle[3] = 0;
             }
-            pbe_cfg.buffer = rw_base;
-            pbe_cfg.buffer_offset_sw = tail_offset_el;
-            pbe_cfg.width = AGX_TEXTURE_BUFFER_WIDTH;
-            pbe_cfg.height = texture.height;
-            pbe_cfg.level = 0;
-            pbe_cfg.stride = (pbe_cfg.width * blocksize_B) - 4;
-            pbe_cfg.layers = 1;
-            pbe_cfg.levels = 1;
-            if (!brl_pack_native_pbe(generation, &pbe, &pbe_cfg))
+
+            struct AGX_TEXTURE texture = {AGX_TEXTURE_header};
+            texture.dimension = AGX_TEXTURE_DIMENSION_2D;
+            texture.layout = AGX_LAYOUT_LINEAR;
+            texture.channels = ail_pixel_format[format].channels;
+            texture.type = ail_pixel_format[format].type;
+            texture.swizzle_r = agx_channel_from_pipe(format_swizzle[0]);
+            texture.swizzle_g = agx_channel_from_pipe(format_swizzle[1]);
+            texture.swizzle_b = agx_channel_from_pipe(format_swizzle[2]);
+            texture.swizzle_a = agx_channel_from_pipe(format_swizzle[3]);
+            texture.width = AGX_TEXTURE_BUFFER_WIDTH;
+            texture.height = height;
+            texture.first_level = texture.last_level = 0;
+            texture.address = sampled_base;
+            texture.buffer_size_sw = elements;
+            texture.buffer_offset_sw = buffer_offset_sw;
+            texture.srgb = (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB);
+            texture.srgb_2_channel =
+               texture.srgb && util_format_colormask(desc) == 0x3;
+            texture.depth = 1;
+            texture.stride = (texture.width * blocksize_B) - 16;
+
+            ok = brl_pack_native_texture(generation, &tex, &texture);
+            if (ok && storage && !rgb32) {
+               struct AGX_PBE pbe_cfg = {AGX_PBE_header};
+               pbe_cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
+               pbe_cfg.layout = AGX_LAYOUT_LINEAR;
+               pbe_cfg.channels = ail_pixel_format[format].channels;
+               pbe_cfg.type = ail_pixel_format[format].type;
+               pbe_cfg.srgb = util_format_is_srgb(format);
+               for (unsigned i = 0; i < desc->nr_channels; ++i) {
+                  if (desc->swizzle[i] == 0)
+                     pbe_cfg.swizzle_r = i;
+                  else if (desc->swizzle[i] == 1)
+                     pbe_cfg.swizzle_g = i;
+                  else if (desc->swizzle[i] == 2)
+                     pbe_cfg.swizzle_b = i;
+                  else if (desc->swizzle[i] == 3)
+                     pbe_cfg.swizzle_a = i;
+               }
+               pbe_cfg.buffer = rw_base;
+               pbe_cfg.buffer_offset_sw = tail_offset_el;
+               pbe_cfg.width = AGX_TEXTURE_BUFFER_WIDTH;
+               pbe_cfg.height = height;
+               pbe_cfg.level = 0;
+               pbe_cfg.stride = (pbe_cfg.width * blocksize_B) - 4;
+               pbe_cfg.layers = 1;
+               pbe_cfg.levels = 1;
+               if (!brl_pack_native_pbe(generation, &pbe, &pbe_cfg))
+                  brl_set_null_native_pbe(generation, &pbe);
+            } else {
                brl_set_null_native_pbe(generation, &pbe);
-         } else {
-            brl_set_null_native_pbe(generation, &pbe);
+            }
          }
       }
 
@@ -731,8 +829,10 @@ brl_texel_buffer_descriptor(struct brl_device *dev,
 
    uint32_t index = 0, offset_el = 0;
    uint64_t base = 0, elements = 0;
+   unsigned blocksize_B = 0;
    if (format != PIPE_FORMAT_NONE && dev->texel_windows) {
-      elements = info->range / util_format_get_blocksize(format);
+      blocksize_B = util_format_get_blocksize(format);
+      elements = info->range / blocksize_B;
       if (!brl_texel_window_get(dev, format, info->address, elements, &index,
                                &base, &offset_el, &tex))
          index = 0;
@@ -740,18 +840,28 @@ brl_texel_buffer_descriptor(struct brl_device *dev,
 
    if (!index) {
       /* The null texel buffer of write_buffer_view_desc(): zero, which the
-       * heap resolves to the null texture, with a null PBE. */
+       * heap resolves to the null texture, with a null PBE. Write all 96 bytes
+       * of the AGX3 record so callers need not pre-zero bytes [0..96). */
       memset(&tex, 0, sizeof(tex));
       brl_set_null_native_pbe(generation, &pbe);
       memcpy(packed + native.texture, &tex, sizeof(tex));
       memcpy(packed + native.pbe, &pbe, sizeof(pbe));
+      static_assert(AGX_G17P_STORAGE_HEAP_INDEX_OFFSET == 64 &&
+                       AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET == 68 &&
+                       AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE == 96,
+                    "AGX3 texel buffer tail layout");
+      memset(packed + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET, 0,
+             AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE -
+                AGX_G17P_STORAGE_HEAP_INDEX_OFFSET);
       return;
    }
 
-   if (storage) {
-      brl_pack_texel_window_pbe(
-         dev, format, base,
-         DIV_ROUND_UP(elements + offset_el, AGX_TEXTURE_BUFFER_WIDTH), &pbe);
+   if (storage && !brl_texel_rgb32(format)) {
+      const uint32_t height =
+         MAX2(DIV_ROUND_UP(elements + offset_el, AGX_TEXTURE_BUFFER_WIDTH), 1);
+      brl_pack_texel_window_pbe(dev, format, base, height, &pbe);
+   } else {
+      brl_set_null_native_pbe(generation, &pbe);
    }
 
    memcpy(packed + native.texture, &tex, sizeof(tex));
@@ -765,8 +875,7 @@ brl_texel_buffer_descriptor(struct brl_device *dev,
       .address = info->address,
       .rgb32 = brl_texel_rgb32(format),
       /* The buffer behind the address, as brl_CreateBufferView() knows it */
-      .sparse = brl_sparse_texel_word_at(dev, info->address,
-                                        util_format_get_blocksize(format)),
+      .sparse = brl_sparse_texel_word_at(dev, info->address, blocksize_B),
    };
    static_assert(sizeof(metadata) == 24, "texel-buffer software descriptor ABI");
    memcpy(packed + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET, &metadata,

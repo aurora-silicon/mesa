@@ -190,6 +190,63 @@ check_gen9_astc_4x4_texture(void)
 }
 
 static void
+check_gen10_astc_hdr_textures(void)
+{
+   static const enum agx_channels astc_channels[] = {
+      AGX_CHANNELS_ASTC_4X4,   AGX_CHANNELS_ASTC_5X4,
+      AGX_CHANNELS_ASTC_5X5,   AGX_CHANNELS_ASTC_6X5,
+      AGX_CHANNELS_ASTC_6X6,   AGX_CHANNELS_ASTC_8X5,
+      AGX_CHANNELS_ASTC_8X6,   AGX_CHANNELS_ASTC_8X8,
+      AGX_CHANNELS_ASTC_10X5,  AGX_CHANNELS_ASTC_10X6,
+      AGX_CHANNELS_ASTC_10X8,  AGX_CHANNELS_ASTC_10X10,
+      AGX_CHANNELS_ASTC_12X10, AGX_CHANNELS_ASTC_12X12,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(astc_channels); ++i) {
+      const struct AGX_TEXTURE semantic = {
+         AGX_TEXTURE_header,
+         .dimension = AGX_TEXTURE_DIMENSION_2D,
+         .layout = AGX_LAYOUT_GPU,
+         .channels = astc_channels[i],
+         .type = AGX_TEXTURE_TYPE_FLOAT,
+         .swizzle_r = AGX_CHANNEL_R,
+         .swizzle_g = AGX_CHANNEL_G,
+         .swizzle_b = AGX_CHANNEL_B,
+         .swizzle_a = AGX_CHANNEL_A,
+         .width = 32,
+         .height = 32,
+         .depth = 1,
+         .address = UINT64_C(0x1000001c500),
+      };
+      struct brl_native_texture_descriptor packed;
+      assert(brl_pack_native_texture(10, &packed, &semantic));
+
+      char *log = NULL;
+      size_t log_size = 0;
+      FILE *fp = open_memstream(&log, &log_size);
+      assert(fp);
+      struct AGX_TEXTURE_GEN10 gen10;
+      const bool valid =
+         AGX_TEXTURE_GEN10_unpack(fp, (const uint8_t *)packed.opaque, &gen10);
+      fclose(fp);
+      assert(valid && log_size == 0);
+      free(log);
+
+      assert(gen10.dimension == AGX_TEXTURE_DIMENSION_2D);
+      assert(gen10.layout == AGX_LAYOUT_GPU);
+      assert(gen10.channels == astc_channels[i]);
+      assert(gen10.type == AGX_TEXTURE_TYPE_FLOAT);
+      assert(!gen10.srgb);
+      assert(gen10.width == 32 && gen10.height == 32);
+      assert(gen10.address == semantic.address);
+
+      uint32_t repacked[8];
+      AGX_TEXTURE_GEN10_pack(repacked, &gen10);
+      assert(memcmp(repacked, packed.opaque, sizeof(repacked)) == 0);
+   }
+}
+
+static void
 check_gen9_cube_textures(void)
 {
    /* EXP-0017/EXP-M4-07 prove that an uncompressed cube is six consecutive
@@ -541,6 +598,28 @@ check_compressed_msaa_pbe(void)
    semantic.acceleration_buffer = UINT64_C(0x45678000);
    semantic.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
    assert(!brl_pack_native_pbe(10, &packed, &semantic));
+
+   /* Expanded M5 4-byte and 8-byte MSAA colour formats pack on Gen10 2x/4x,
+    * while B10G11R11 remains excluded. */
+   semantic.dimension = AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED;
+   const struct {
+      enum agx_channels channels;
+      enum agx_texture_type type;
+      bool expect;
+   } extra_msaa[] = {
+      {AGX_CHANNELS_R10G10B10A2, AGX_TEXTURE_TYPE_UNORM, true},
+      {AGX_CHANNELS_R16G16, AGX_TEXTURE_TYPE_FLOAT, true},
+      {AGX_CHANNELS_R32, AGX_TEXTURE_TYPE_FLOAT, true},
+      {AGX_CHANNELS_R8G8B8A8, AGX_TEXTURE_TYPE_SNORM, true},
+      {AGX_CHANNELS_R16G16B16A16, AGX_TEXTURE_TYPE_UNORM, true},
+      {AGX_CHANNELS_R16G16B16A16, AGX_TEXTURE_TYPE_SNORM, true},
+      {AGX_CHANNELS_R11G11B10, AGX_TEXTURE_TYPE_FLOAT, false},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(extra_msaa); i++) {
+      semantic.channels = extra_msaa[i].channels;
+      semantic.type = extra_msaa[i].type;
+      assert(brl_pack_native_pbe(10, &packed, &semantic) == extra_msaa[i].expect);
+   }
 }
 
 static void
@@ -644,6 +723,27 @@ check_level_zero_extent_round_trip(void)
     * included. */
    uint32_t repacked[8];
    AGX_TEXTURE_GEN10_pack(repacked, &gen10);
+   assert(!memcmp(repacked, packed.opaque, sizeof(repacked)));
+
+   /* Gen9 (G15G, G15S, G16G, G17P) carries the same software word at byte 28. */
+   assert(brl_pack_native_texture(9, &packed, &texture));
+   brl_native_texture_set_level_zero_extent(&packed, 960, 540);
+   assert(packed.opaque[AGX_GEN10_IMAGE_EXTENT_OFFSET / 4] ==
+          (960u | (540u << 16)));
+   log = NULL;
+   log_size = 0;
+   fp = open_memstream(&log, &log_size);
+   assert(fp);
+   struct AGX_TEXTURE_GEN9 gen9;
+   const bool valid9 =
+      AGX_TEXTURE_GEN9_unpack(fp, (const uint8_t *)packed.opaque, &gen9);
+   fclose(fp);
+   assert(valid9 && log_size == 0);
+   free(log);
+   assert(gen9.software_word == (960u | (540u << 16)));
+   assert(gen9.width == 1920 && gen9.height == 1080);
+   assert(gen9.first_level == 1 && gen9.last_level == 3);
+   AGX_TEXTURE_GEN9_pack(repacked, &gen9);
    assert(!memcmp(repacked, packed.opaque, sizeof(repacked)));
 }
 
@@ -1014,6 +1114,7 @@ main(void)
    check_gen9_bc1_rgba_texture();
    check_gen9_etc2_rgba8_texture();
    check_gen9_astc_4x4_texture();
+   check_gen10_astc_hdr_textures();
    check_gen9_cube_textures();
    check_gen9_cube_array_texture();
    check_gen9_bc_textures();
@@ -2079,9 +2180,41 @@ main(void)
 
 #undef CHECK_PBE_REJECT
 
-   struct brl_native_pbe_descriptor null_pbe9, null_pbe10;
+   struct agx_pbe_packed expected_agx2_null_pbe;
+   agx_pack(&expected_agx2_null_pbe, PBE, cfg) {
+      cfg.width = 1;
+      cfg.height = 1;
+      cfg.levels = 1;
+      cfg.layout = AGX_LAYOUT_TWIDDLED;
+      cfg.channels = AGX_CHANNELS_R8;
+      cfg.type = AGX_TEXTURE_TYPE_UNORM;
+      cfg.swizzle_r = AGX_CHANNEL_R;
+      cfg.swizzle_g = AGX_CHANNEL_R;
+      cfg.swizzle_b = AGX_CHANNEL_R;
+      cfg.swizzle_a = AGX_CHANNEL_R;
+      cfg.buffer = AGX_SCRATCH_PAGE_ADDRESS;
+   }
+   assert(((const uint8_t *)&expected_agx2_null_pbe)[0] == 0x10);
+
+   struct brl_native_pbe_descriptor null_pbe7, null_pbe8, null_pbe9, null_pbe10;
+   memset(&null_pbe7, 0xa5, sizeof(null_pbe7));
+   memset(&null_pbe8, 0xa5, sizeof(null_pbe8));
+   assert(brl_set_null_native_pbe(7, &null_pbe7));
+   assert(brl_set_null_native_pbe(8, &null_pbe8));
+   assert(memcmp(&null_pbe7, &expected_agx2_null_pbe,
+                 sizeof(expected_agx2_null_pbe)) == 0);
+   assert(memcmp(&null_pbe8, &expected_agx2_null_pbe,
+                 sizeof(expected_agx2_null_pbe)) == 0);
+   assert(((const uint8_t *)&null_pbe7)[0] == 0x10 &&
+          ((const uint8_t *)&null_pbe8)[0] == 0x10);
+   assert(null_pbe7.opaque[6] == 0 && null_pbe7.opaque[7] == 0);
+   assert(null_pbe8.opaque[6] == 0 && null_pbe8.opaque[7] == 0);
+
    assert(brl_set_null_native_pbe(9, &null_pbe9));
    assert(brl_set_null_native_pbe(10, &null_pbe10));
+   assert((((const uint8_t *)&null_pbe9)[0] & 0xf) == AGX_TEXTURE_DIMENSION_2D);
+   assert((((const uint8_t *)&null_pbe10)[0] & 0xf) ==
+          AGX_TEXTURE_DIMENSION_2D);
    assert(memcmp(&null_pbe9, &(struct brl_native_pbe_descriptor){0},
                  sizeof(null_pbe9)) != 0);
    assert(memcmp(&null_pbe10, &(struct brl_native_pbe_descriptor){0},

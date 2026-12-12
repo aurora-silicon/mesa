@@ -69,6 +69,25 @@ int u_thread_create(thrd_t *thrd, int (*routine)(void *), void *param);
 void u_thread_setname( const char *name );
 
 /**
+ * Get thread affinity.
+ *
+ * \param thread         Thread
+ * \param mask           Affinity mask returned
+ * \param num_mask_bits  Number of bits in the mask
+ * \return  true on success
+ */
+bool
+util_get_thread_affinity(thrd_t thread,
+                         uint32_t *mask,
+                         unsigned num_mask_bits);
+
+static inline bool
+util_get_current_thread_affinity(uint32_t *mask, unsigned num_mask_bits)
+{
+   return util_get_thread_affinity(thrd_current(), mask, num_mask_bits);
+}
+
+/**
  * Set thread affinity.
  *
  * \param thread         Thread
@@ -91,6 +110,25 @@ util_set_current_thread_affinity(const uint32_t *mask,
    return util_set_thread_affinity(thrd_current(), mask, old_mask,
                                    num_mask_bits);
 }
+
+/**
+ * Raise the calling thread's minimum utilisation clamp (uclamp.min of
+ * sched_setattr(2)) to at least \p util_min, on the scale where the largest
+ * CPU has a capacity of 1024.
+ *
+ * A stronger clamp the thread already has is kept, as are its policy, its
+ * parameters, its maximum clamp and whether it resets them on fork. Nothing
+ * is done when the thread runs under a seccomp filter, which may kill the
+ * process for the scheduler calls (Chromium's GPU process does), or when that
+ * cannot be determined.
+ *
+ * \return  true when the thread's minimum clamp is at least \p util_min
+ */
+bool
+util_thread_raise_min_util_clamp(unsigned util_min);
+
+void
+util_set_current_thread_initial_affinity(void);
 
 /*
  * Thread statistics.

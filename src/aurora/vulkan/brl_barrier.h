@@ -71,6 +71,47 @@ brl_barrier_local_read_draw_needs_split(bool kept_local_read_barrier,
           !uses_local_read_tile;
 }
 
+/* Whether a draw's fragment shader may read the pass's depth or stencil
+ * attachment (one aspect) as an input attachment: a depth/stencil feedback
+ * loop that the input-attachment map declares (dynamic rendering local read,
+ * or a subpass that also reads its depth/stencil attachment as an input)
+ * rather than VK_EXT_attachment_feedback_loop_layout.
+ *
+ * active: the pass has this aspect and its layout lets draws write it (a
+ * read-only aspect cannot be in the loop). mapped: the input-attachment map routes it
+ * to an input attachment at all; index: the input attachment index it routes
+ * it to. read_mask: the input attachment indices the shader reads, when its
+ * tile-memory local read was prepared (brl_nir_scan_input_attachments() admits
+ * only indexed reads below the mask's width); 0 when not known, in which case
+ * the shader may read any input attachment. */
+static inline bool
+brl_local_read_zs_aspect_read(bool active, bool mapped, unsigned index,
+                             uint8_t read_mask)
+{
+   if (!active || !mapped)
+      return false;
+   if (!read_mask)
+      return true;
+   return index < 8 * sizeof(read_mask) && (read_mask & (1u << index));
+}
+
+
+/* Whether a sync2 dependency declares only local compute-to-compute storage
+ * buffer ordering (no image barriers, no queue-family ownership transfer, no
+ * non-compute stages, no non-storage accesses, no unknown pNext extensions).
+ * Because Vulkan storage access bits also cover storage images, callers must
+ * pair this with stream-level image tracking before narrowing the CDM barrier. */
+bool brl_dependency_is_pure_compute_ssbo(const VkDependencyInfo *dep);
+
+/* Broader stage variant for open AGX3 single-die compute streams: admits
+ * barriers whose stages include COMPUTE_SHADER (and optionally graphics shader
+ * stages, which run on VDM and remain ordered via brl_sync) and whose access
+ * masks contain only SHADER_STORAGE_READ / SHADER_STORAGE_WRITE bits, while
+ * rejecting broad SHADER_READ / SHADER_WRITE, uniform/sampled/transfer/indirect/
+ * host accesses, non-NULL pNext, non-zero dependencyFlags, image barriers, and
+ * queue-family ownership transfers. */
+bool brl_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep);
+
 const char *brl_barrier_split_reason_name(enum brl_barrier_split_reason reason);
 
 bool brl_barrier_image_may_alias(VkImageCreateFlags2KHR flags,

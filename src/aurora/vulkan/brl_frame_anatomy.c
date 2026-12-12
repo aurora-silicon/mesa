@@ -69,6 +69,7 @@ struct brl_frame_anatomy_rec {
    uint8_t query;        /* bit i: stamp i belongs to a query pool */
    uint32_t query_handle[BRL_FA_STAMPS], query_offset[BRL_FA_STAMPS];
    uint8_t nr_stamps;    /* 4 render, 2 compute */
+   uint8_t end_copies;   /* application end-stamp copies the command carries */
    char kind;            /* 'R' render, 'C' compute */
    bool barriers_known;
    uint16_t vdm_barrier, cdm_barrier;
@@ -112,6 +113,10 @@ struct brl_frame_anatomy {
    unsigned nr_dumped;
 
    bool merge_notes;
+
+   /* The kernel writes end-stamp copies (DRM_ASAHI_FEATURE_*_TIMESTAMP_COPIES):
+    * a query-owned end stamp is then also copied into the profiler's slot. */
+   bool render_end_copies, compute_end_copies;
 
    /* Bound timestamp query pools (brl_frame_anatomy_bind_pool), so a stamp a
     * query owns can still be read back once its command retired. */
@@ -205,7 +210,7 @@ brl_fa_emit(struct brl_frame_anatomy *fa, struct brl_device *dev,
     * so keep it only when it lies within a second after the stamp before.
     */
    for (unsigned i = 0; complete && i < rec->nr_stamps; ++i) {
-      if (!(rec->query & BITFIELD_BIT(i)))
+      if (!(rec->query & BITFIELD_BIT(i)) || (rec->own & BITFIELD_BIT(i)))
          continue;
       uint64_t v = brl_fa_ns(dev, brl_fa_query_stamp(fa, rec, i));
       uint64_t prev = 0;
@@ -238,11 +243,13 @@ brl_fa_emit(struct brl_frame_anatomy *fa, struct brl_device *dev,
       fputs(" bar=?", fa->file);
    }
 
-   /* Which stamps the command carries: p profiler, Q query pool (value
+   /* Which stamps the command carries: p profiler, E query pool with a
+    * profiler end-stamp copy, Q query pool (value
     * read back), q query pool (unreadable), - none. */
    fputs(" ts=", fa->file);
    for (unsigned i = 0; i < rec->nr_stamps; ++i) {
-      fputc((rec->own & BITFIELD_BIT(i))       ? 'p'
+      fputc((rec->own & rec->query & BITFIELD_BIT(i)) ? 'E'
+            : (rec->own & BITFIELD_BIT(i))     ? 'p'
             : (recovered & BITFIELD_BIT(i))    ? 'Q'
             : (rec->query & BITFIELD_BIT(i))   ? 'q'
                                                : '-',
@@ -343,12 +350,21 @@ brl_fa_alloc_slot(struct brl_frame_anatomy *fa, uint32_t *slot)
    return true;
 }
 
+/* Prefer BRL_FRAME_ANATOMY* env vars; fall back to legacy HK_FRAME_ANATOMY*
+ * when unset (LEGACY-ASAHI(2027-02-28)). */
+static const char *
+brl_frame_anatomy_env(const char *brl_name, const char *legacy_name)
+{
+   return os_get_option(brl_name) != NULL ? brl_name : legacy_name;
+}
+
 void
 brl_frame_anatomy_init(struct brl_device *dev)
 {
    dev->frame_anatomy = NULL;
 
-   const char *path = os_get_option("HK_FRAME_ANATOMY");
+   const char *path =
+      os_get_option(brl_frame_anatomy_env("BRL_FRAME_ANATOMY", "HK_FRAME_ANATOMY"));
    if (!path || !*path)
       return;
 
@@ -356,25 +372,38 @@ brl_frame_anatomy_init(struct brl_device *dev)
    if (!fa)
       return;
 
-   int64_t every = debug_get_num_option("HK_FRAME_ANATOMY_EVERY", 200);
+   int64_t every = debug_get_num_option(
+      brl_frame_anatomy_env("BRL_FRAME_ANATOMY_EVERY", "HK_FRAME_ANATOMY_EVERY"),
+      200);
    fa->every = every > 0 ? (uint64_t)every : 1;
-   int64_t notes = debug_get_num_option("HK_FRAME_ANATOMY_NOTES",
-                                        BRL_FA_NOTE_LIMIT);
+   int64_t notes = debug_get_num_option(
+      brl_frame_anatomy_env("BRL_FRAME_ANATOMY_NOTES", "HK_FRAME_ANATOMY_NOTES"),
+      BRL_FA_NOTE_LIMIT);
    fa->note_limit = notes > 0 ? (uint32_t)MIN2(notes, INT32_MAX) : 0;
 
-   fa->merge_notes = debug_get_bool_option("HK_FRAME_ANATOMY_MERGE_NOTES", false);
-   fa->dump_dir = os_get_option("HK_FRAME_ANATOMY_DUMP");
+   fa->merge_notes = debug_get_bool_option(
+      brl_frame_anatomy_env("BRL_FRAME_ANATOMY_MERGE_NOTES",
+                            "HK_FRAME_ANATOMY_MERGE_NOTES"),
+      false);
+   fa->render_end_copies =
+      dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES;
+   fa->compute_end_copies =
+      dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES;
+   fa->dump_dir = os_get_option(
+      brl_frame_anatomy_env("BRL_FRAME_ANATOMY_DUMP", "HK_FRAME_ANATOMY_DUMP"));
    if (fa->dump_dir && !*fa->dump_dir)
       fa->dump_dir = NULL;
 
-   const char *ts = os_get_option("HK_FRAME_ANATOMY_TS");
+   const char *ts_var =
+      brl_frame_anatomy_env("BRL_FRAME_ANATOMY_TS", "HK_FRAME_ANATOMY_TS");
+   const char *ts = os_get_option(ts_var);
    fa->ts_mode = BRL_FA_TS_ALL;
    if (ts && !strcmp(ts, "edges"))
       fa->ts_mode = BRL_FA_TS_EDGES;
    else if (ts && !strcmp(ts, "none"))
       fa->ts_mode = BRL_FA_TS_NONE;
    else if (ts && *ts && strcmp(ts, "all"))
-      mesa_logw("HK_FRAME_ANATOMY_TS=%s unknown; using all", ts);
+      mesa_logw("%s=%s unknown; using all", ts_var, ts);
 
    if (!strcmp(path, "-") || !strcmp(path, "stderr")) {
       fa->file = stderr;
@@ -432,11 +461,14 @@ brl_frame_anatomy_init(struct brl_device *dev)
            "store: S D N; c compressed u uncompressed; '?' unknown\n"
            "# z/s=<fmt>:<L|-><S|->:<c|u>  (ZLS control as submitted)  "
            "pass=<B|.><E|.> B: stream begins the API pass, E: ends it; '..' "
-           "is a continuation\n"
+           "is a continuation; xcb=<n>: n command buffers packed into this "
+           "render at submission; rp=<H|-><T|->: the recording's head and tail "
+           "for that packing, rp_head/rp_tail: why not, rp_next: why its tail "
+           "did not pack with the next command buffer's head\n"
            "# bar=v<n>,c<n>: header vdm/cdm barrier as submitted ('-' = NONE, "
            "n = relative command count in the ioctl); prior=: exact-prior "
            "ordinals\n"
-           "# ts=: per stamp p profiler / q query pool / - none; ts_ns: render "
+           "# ts=: per stamp p profiler / E query with profiler end copy / Q query read back / q query pool / - none; ts_ns: render "
            "vtx start,vtx end,frag start,frag end; compute start,end; 0 = not "
            "written\n"
            "# no TVB/partial-render indicator exists in the asahi uapi\n");
@@ -557,6 +589,29 @@ brl_fa_claim(struct brl_frame_anatomy *fa, struct brl_frame_anatomy_rec *rec,
    rec->own |= BITFIELD_BIT(i);
 }
 
+/* A query owns end stamp i: take one of the command's free end-stamp copies,
+ * which the kernel writes with the same retirement time. */
+static void
+brl_fa_claim_copy(struct brl_frame_anatomy *fa, struct brl_frame_anatomy_rec *rec,
+                 unsigned i, const struct drm_asahi_timestamp *end,
+                 struct drm_asahi_timestamp copies[8])
+{
+   if (!end->handle || end->handle == fa->ts_handle || rec->slot == UINT32_MAX)
+      return;
+   for (unsigned k = 0; k < 8; ++k) {
+      if (copies[k].handle == fa->ts_handle)
+         return;
+      if (copies[k].handle)
+         rec->end_copies = k + 1;
+      if (!copies[k].handle) {
+         copies[k].handle = fa->ts_handle;
+         copies[k].offset = (rec->slot * BRL_FA_STAMPS + i) * sizeof(uint64_t);
+         rec->own |= BITFIELD_BIT(i);
+         return;
+      }
+   }
+}
+
 static void
 brl_fa_claim_render(struct brl_frame_anatomy *fa,
                    struct brl_frame_anatomy_rec *rec,
@@ -566,6 +621,8 @@ brl_fa_claim_render(struct brl_frame_anatomy *fa,
    brl_fa_claim(fa, rec, 1, &c->ts_vtx.end);
    brl_fa_claim(fa, rec, 2, &c->ts_frag.start);
    brl_fa_claim(fa, rec, 3, &c->ts_frag.end);
+   if (fa->render_end_copies)
+      brl_fa_claim_copy(fa, rec, 3, &c->ts_frag.end, c->ts_frag_end_copies);
 }
 
 static void
@@ -575,6 +632,8 @@ brl_fa_claim_compute(struct brl_frame_anatomy *fa,
 {
    brl_fa_claim(fa, rec, 0, &c->ts.start);
    brl_fa_claim(fa, rec, 1, &c->ts.end);
+   if (fa->compute_end_copies)
+      brl_fa_claim_copy(fa, rec, 1, &c->ts.end, c->ts_end_copies);
 }
 
 #define BRL_FA_APPEND(...)                                                     \
@@ -652,6 +711,7 @@ brl_fa_dump_fs(struct brl_frame_anatomy *fa, uint32_t hash,
 void
 brl_frame_anatomy_render(struct brl_frame_anatomy_submit *s,
                         struct brl_device *dev, const struct brl_cs *cs,
+                        const struct brl_sync_resolved *sync,
                         struct drm_asahi_cmd_render *c, unsigned cmdbuf_index,
                         unsigned command_index, size_t header_offset)
 {
@@ -677,6 +737,23 @@ brl_frame_anatomy_render(struct brl_frame_anatomy_submit *s,
                 c->utile_height_px, c->sample_size_B, cs->stats.cmds,
                 cs->stats.calls, cs->g17p_pass_begins ? 'B' : '.',
                 cs->g17p_pass_ends ? 'E' : '.', c->flags);
+   if (cs->render_pack_members > 1) {
+      BRL_FA_APPEND(" xcb=%u", cs->render_pack_members);
+   } else if (cs->cmd) {
+      /* Submit-time render packing edges of the recording (brl_render_pack.h). */
+      const struct brl_render_pack_edges *e = &cs->cmd->render_pack;
+      BRL_FA_APPEND(" rp=%c%c", e->head ? 'H' : '-', e->tail ? 'T' : '-');
+      if (!e->head && e->head_why)
+         BRL_FA_APPEND(" rp_head=\"%s\"", e->head_why);
+      if (!e->tail && e->tail_why)
+         BRL_FA_APPEND(" rp_tail=\"%s\"", e->tail_why);
+      if (e->tail && e->next_why)
+         BRL_FA_APPEND(" rp_next=\"%s%s\"",
+                      e->next_who == 1   ? "this: "
+                      : e->next_who == 2 ? "next: "
+                                         : "",
+                      e->next_why);
+   }
 
    /* Depth/stencil exactly as the ZLS unit is programmed for this command. */
    agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, zls);
@@ -756,6 +833,8 @@ brl_frame_anatomy_render(struct brl_frame_anatomy_submit *s,
    }
    if (cs->anatomy_vs_other)
       BRL_FA_APPEND(" vs_other=%u", cs->anatomy_vs_other);
+   if (rec->end_copies)
+      BRL_FA_APPEND(" ec=%u", rec->end_copies);
    if (cs->anatomy_covered)
       BRL_FA_APPEND(" cov=%x", cs->anatomy_covered);
    if (cs->anatomy_republish)
@@ -781,12 +860,12 @@ brl_frame_anatomy_render(struct brl_frame_anatomy_submit *s,
    BRL_FA_APPEND(" tak=%x/%x", cs->sync.dep_ta[BRL_SYNC_VDM].prior,
                 cs->sync.dep_ta[BRL_SYNC_CDM].prior);
    BRL_FA_APPEND(" ta=%c:v%d,c%d:pv%" PRIu64 ",pc%" PRIu64 " kind=0x%x",
-                cs->sync.ta_split ? 'S' : '=',
-                cs->sync.barrier_ta[BRL_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE
-                   ? -1 : (int)cs->sync.barrier_ta[BRL_SYNC_VDM],
-                cs->sync.barrier_ta[BRL_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE
-                   ? -1 : (int)cs->sync.barrier_ta[BRL_SYNC_CDM],
-                cs->sync.prior_ta[BRL_SYNC_VDM], cs->sync.prior_ta[BRL_SYNC_CDM],
+                sync->ta_split ? 'S' : '=',
+                sync->barrier_ta[BRL_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE
+                   ? -1 : (int)sync->barrier_ta[BRL_SYNC_VDM],
+                sync->barrier_ta[BRL_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE
+                   ? -1 : (int)sync->barrier_ta[BRL_SYNC_CDM],
+                sync->prior_ta[BRL_SYNC_VDM], sync->prior_ta[BRL_SYNC_CDM],
                 cs->sync.kind);
 }
 
@@ -931,6 +1010,8 @@ brl_frame_anatomy_compute(struct brl_frame_anatomy_submit *s,
    }
    if (cs->anatomy_fs_other)
       BRL_FA_APPEND(" cs_other=%u", cs->anatomy_fs_other);
+   if (rec->end_copies)
+      BRL_FA_APPEND(" ec=%u", rec->end_copies);
    if (cs->anatomy_api_barriers)
       BRL_FA_APPEND(" apibar=%u:%" PRIx64 ":%" PRIx64 ":%" PRIx64 ":%" PRIx64,
                    cs->anatomy_api_barriers, cs->anatomy_api_src,

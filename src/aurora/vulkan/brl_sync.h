@@ -43,12 +43,17 @@
  */
 #pragma once
 
+#include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "vulkan/vulkan_core.h"
 
 struct brl_cmd_buffer;
+struct vk_image;
+struct list_head;
 struct brl_cs;
 struct brl_device;
 struct brl_queue;
@@ -95,25 +100,41 @@ enum brl_sync_kind {
    BRL_SYNC_GFX_MEM = 1 << 5,
 
    /* Stream kinds and first scopes only, never named by an application
-    * dependency: a command the driver records to carry a timestamp alone, or
-    * to copy timestamps (brl_sync_write_timestamp()). It writes nothing but
-    * query memory, which only query commands and later timestamps read, so
-    * only their first scopes name it (BRL_SYNC_QUERY_SCOPE,
-    * brl_sync_stamp_scope()); a pipeline barrier, even an ALL_COMMANDS one,
-    * does not order later work after it. It waits like work of every class
-    * (brl_sync_full_kinds()). */
+    * dependency: a command the driver records to carry a timestamp alone, to
+    * copy timestamps (brl_sync_write_timestamp()), or to publish post-graphics
+    * query availability (brl_flush_oq_pending(),
+    * brl_queue_query_available_write()). It writes nothing but query memory,
+    * which only query commands, events, and later timestamps observe, so only
+    * their first scopes name it (BRL_SYNC_QUERY_SCOPE, brl_sync_stamp_scope());
+    * a pipeline barrier, even an ALL_COMMANDS one, does not order later work
+    * after it. It waits like work of every class (brl_sync_full_kinds()). */
    BRL_SYNC_STAMP = 1 << 6,
+
+   /* Stream kinds and first scopes only, never named by an application
+    * dependency: a command that resets timestamp queries
+    * (brl_CmdResetQueryPool()). Like BRL_SYNC_STAMP it writes nothing but
+    * query memory, and only later query commands and timestamps are in its
+    * second scope (Vulkan 1.4, 17.2: the reset is ordered against the
+    * commands that reference the same queries). Unlike a timestamp write it
+    * is not in the first scope of another reset: two resets write the same
+    * values, so their order does not matter. It waits like work of every
+    * class. */
+   BRL_SYNC_QRESET = 1 << 7,
 };
 
-#define BRL_SYNC_NUM_KINDS 7
+#define BRL_SYNC_NUM_KINDS 8
 
 /* Every kind a stream can be of: a first scope naming all of them is every
  * earlier stream on a subqueue. */
-#define BRL_SYNC_STREAM_KINDS (BRL_SYNC_ALL | BRL_SYNC_STAMP)
+#define BRL_SYNC_STREAM_KINDS (BRL_SYNC_ALL | BRL_SYNC_STAMP | BRL_SYNC_QRESET)
 
 /* The first scope of a query command (reset, result copy, property write):
  * every earlier stream, timestamp carriers included. */
 #define BRL_SYNC_QUERY_SCOPE BRL_SYNC_STREAM_KINDS
+
+/* The first scope of a timestamp query reset: every earlier stream but other
+ * timestamp query resets. */
+#define BRL_SYNC_QRESET_SCOPE (BRL_SYNC_STREAM_KINDS & ~BRL_SYNC_QRESET)
 
 /* The first scope of a timestamp or event of the given source kinds: an
  * earlier timestamp write is in it unless it is empty (TOP_OF_PIPE). */
@@ -130,7 +151,7 @@ brl_sync_stamp_scope(uint8_t src_kinds)
 static inline uint8_t
 brl_sync_full_kinds(uint8_t kinds)
 {
-   if (kinds & BRL_SYNC_STAMP)
+   if (kinds & (BRL_SYNC_STAMP | BRL_SYNC_QRESET))
       kinds |= BRL_SYNC_ALL;
    return kinds & BRL_SYNC_GFX
              ? kinds | BRL_SYNC_GFX_FRAG | BRL_SYNC_GFX_IMG
@@ -145,6 +166,16 @@ enum brl_sync_sq {
 
 #define BRL_SYNC_NUM_SQ 2
 
+static inline bool
+brl_sync_submit_stream_count_fits(const uint64_t sq_count[BRL_SYNC_NUM_SQ])
+{
+   /* Leave room for a leading carrier and a trailing host flush, and for
+    * up to two positions per command in submission bookkeeping. */
+   const uint64_t max_streams = UINT32_MAX / 2 - 2;
+   return sq_count[BRL_SYNC_VDM] <= max_streams &&
+          sq_count[BRL_SYNC_CDM] <= max_streams - sq_count[BRL_SYNC_VDM];
+}
+
 /* A requirement on one subqueue: the latest stream recorded in this command
  * buffer that must complete first (NULL: none in this command buffer), and
  * the kinds of streams recorded before this command buffer that must
@@ -153,7 +184,20 @@ enum brl_sync_sq {
 struct brl_sync_dep {
    struct brl_cs *cut;
    uint8_t prior;
+   /* Image bloom for attachment-only VDM->CDM/FRG barriers (0 or UINT64_MAX = all). */
+   uint64_t rpack_vdm_img_bloom;
 };
+
+static inline void
+brl_sync_dep_merge_prior(struct brl_sync_dep *dst, uint8_t prior, uint64_t bloom)
+{
+   if (prior & BRL_SYNC_GFX) {
+      if ((dst->prior & BRL_SYNC_GFX) && !dst->rpack_vdm_img_bloom)
+         dst->rpack_vdm_img_bloom = UINT64_MAX;
+      dst->rpack_vdm_img_bloom |= bloom ?: UINT64_MAX;
+   }
+   dst->prior |= prior;
+}
 
 /*
  * Represents a firmware timestamp request.  Handle is a kernel timestamp object
@@ -166,6 +210,11 @@ struct agx_timestamp_req {
    uint64_t addr;
    uint32_t handle;
    uint32_t offset_B;
+   /* A VkEvent status word set by the retirement timestamp
+    * (brl_sync_stamp_event()), not a timestamp query: it has no address to
+    * read, and a reset of the event can clear it before a copy would read it,
+    * so it is never the source of a timestamp copy. */
+   bool event;
 };
 
 /* A timestamp write satisfied by copying an earlier stamp: the query it
@@ -176,7 +225,16 @@ struct brl_stamp_copy {
 };
 
 /* Copies one recording waits with before it records them in one launch. */
-#define BRL_SYNC_STAMP_COPIES 32
+#define BRL_SYNC_STAMP_COPIES 64
+
+/* Back-to-back stamps that get timestamp-only carriers of their own where
+ * stamps are host-published, before the rest of the run copies the stamp of
+ * the last carrier. Each carrier is one more command for the queue (and the
+ * kernel's per-submission command limit); each launch of a batch of copies
+ * (BRL_SYNC_STAMP_COPIES) may instead wait for its source stamp to be
+ * published, so a long run costs one potential hold per copy batch. A small
+ * bound that keeps a run's carriers well inside one submission. */
+#define BRL_SYNC_STAMP_CARRIER_RUN 8
 
 /*
  * Tile hazards. A render pass instance's load, store and resolve operations
@@ -194,7 +252,16 @@ struct brl_stamp_copy {
  * inactive layers. A full X/Y area does not make those writes independent.
  * Record every attachment footprint, including complete writes that a later
  * pass may preserve. Order overlapping footprints when either pass preserves
- * pixels or layers. Complete independent writes retain no extra dependency.
+ * pixels or layers. Complete independent writes retain no extra dependency:
+ * the kernel runs the fragment work of this queue's renders in order, so the
+ * later of two complete writes lands last.
+ *
+ * That holds between renders only. An empty clear-only instance can be done
+ * as a compute fill instead (brl_optimize_empty_vdm()), and nothing orders a
+ * compute job against a render but a wait. Such an instance is ordered
+ * against every instance it shares a tile with, complete writes included:
+ * the footprints of the layers it fills are recorded as preserving
+ * (brl_sync_pass_fill()).
  * Footprints use 32x32-pixel cells, the largest tile (agx_select_tile_size); smaller tiles
  * nest inside them, so the test is conservative for every layout.
  *
@@ -208,8 +275,14 @@ struct brl_stamp_copy {
 #define BRL_SYNC_RECENT_FOOTPRINTS 256
 
 struct brl_sync_footprint {
-   /* The hardware preserves pixels or inactive layers outside the API writes. */
+   /* The hardware preserves pixels or inactive layers outside the API writes,
+    * or the write is not a render (a clear done as a compute fill): either
+    * way the instance needs an order against every other writer of a tile. */
    bool preserve;
+   /* It does so for the area or the layers: a partly covered tile, or layers
+    * a sparse view mask skips. A footprint that preserves only because it
+    * loads its attachment covers whole tiles of every layer it names. */
+   bool partial;
    /* Identity of the written image; compared, never dereferenced. */
    const void *image;
    uint32_t level;
@@ -265,8 +338,39 @@ struct brl_sync_xfer_write {
 /* The destination of the transfer command being recorded. */
 struct brl_sync_xfer_dst {
    uint64_t lo, hi;
+   uint64_t img_bloom;
    bool valid;
    bool device_address;
+   bool img_bloom_known;
+};
+
+#define BRL_SYNC_RECENT_VDM_ATT 64
+
+static inline uint64_t
+brl_sync_image_bloom(uint64_t key)
+{
+   if (!key)
+      return 0;
+   uint64_t h = key;
+   h ^= h >> 33;
+   h *= UINT64_C(0xff51afd7ed558ccd);
+   h ^= h >> 33;
+   return UINT64_C(1) << (h & 63);
+}
+
+struct brl_sync_vdm_att {
+   uint64_t ordinal;
+   uint64_t att_bloom;
+};
+
+/* The resolved fields of one occurrence of a stream in a submission. */
+struct brl_sync_resolved {
+   uint32_t index;
+   uint16_t barrier[BRL_SYNC_NUM_SQ];
+   uint16_t barrier_ta[BRL_SYNC_NUM_SQ];
+   uint64_t prior[BRL_SYNC_NUM_SQ];
+   uint64_t prior_ta[BRL_SYNC_NUM_SQ];
+   bool ta_split;
 };
 
 /* Per-stream state, embedded in brl_cs. */
@@ -283,20 +387,17 @@ struct brl_sync_stream {
     * before it. */
    struct brl_cs *prev_mem;
 
-   /* Set at submission: 1-based position among the commands of this
-    * subqueue in the ioctl being built. Like the resolved fields below, it
-    * describes one occurrence of the stream: a simultaneous-use command
-    * buffer may occur more than once in a submission
-    * (brl_sync_resolve_submit()). */
-   uint32_t index;
+   /* Position in the finalized recording's stream list, for simultaneous use. */
+   uint32_t submit_slot;
 
-   /* Resolved barrier fields for the ioctl being built. */
-   uint16_t barrier[BRL_SYNC_NUM_SQ];
-
-   /* Exact historical source prefixes, resolved afresh at each submission. */
-   uint64_t prior[BRL_SYNC_NUM_SQ];
+   /* Single-use submission scratch. Simultaneous use keeps this on the queue. */
+   struct brl_sync_resolved resolved;
 
    uint8_t kind;
+   /* Render stream had an optimal VK_IMAGE_CREATE_ALIAS_BIT attachment whose
+    * memory had no buffer binding at record time. Upgraded to BRL_SYNC_GFX_MEM
+    * at submit if brl_device::buffer_alias_mem_gen advanced since recording. */
+   bool alias_image_render;
 
    struct brl_sync_dep dep[BRL_SYNC_NUM_SQ];
 
@@ -306,15 +407,20 @@ struct brl_sync_stream {
     * tile. Resolved like dep into barrier_ta/prior_ta; ta_split when they
     * differ from barrier/prior. */
    struct brl_sync_dep dep_ta[BRL_SYNC_NUM_SQ];
-   uint16_t barrier_ta[BRL_SYNC_NUM_SQ];
-   uint64_t prior_ta[BRL_SYNC_NUM_SQ];
-   bool ta_split;
 
    /* For a render: it draws with a pre-rasterization shader that reads
     * images, so its vertex half also waits on BRL_SYNC_GFX_IMG, as of the
-    * dependency epoch vtx_images_epoch. */
+    * dependency epoch vtx_images_epoch. When !vtx_img_unsafe, vtx_img_bloom
+    * holds the bloom filter of image plane GPU VAs read by vertex shaders
+    * so VDM waits only on renders whose att_bloom intersects it. */
    bool vtx_images;
+   bool vtx_img_unsafe;
+   uint8_t dep_ta_img_prior;
+   uint8_t dep_ta_cdm_img_prior;
    uint32_t vtx_images_epoch;
+   uint64_t att_bloom;
+   uint64_t vtx_img_bloom;
+   uint64_t xfer_img_bloom;
 
    /* A layout transition the driver records as work
     * (brl_sync_transition_begin()), or a stream one was merged into: a
@@ -325,16 +431,54 @@ struct brl_sync_stream {
     * what earlier dependencies ask of later transfer work. */
    bool brl_transition;
    uint8_t brl_carry;
+   /* Pre-rasterization helpers in a depth-only render do not access
+    * spilled color attachments on behalf of the fragment stages. */
+   bool depth_only_pre_gfx;
+   /* 1..BRL_HEAP_SLOTS when this stream belongs to a geometry-heap slot pass. */
+   uint8_t heap_slot;
+   /* Pure ring-heap-slot reset post-graphics stream: carries no application
+    * work, queries, markers, or timestamps, so barriers do not wait on it and
+    * submission can defer it behind disjoint-slot CDM work. */
+   bool heap_reset_only;
+   /* Render-start USC cache invalidate bit was cleared in place because an
+    * ordered earlier render in this command buffer already invalidated USC
+    * with no intervening memory writes or compute streams. */
+   bool usc_inval_elided;
+   /* Latest intra-CB CDM cut, GFX_MEM VDM cut, prior wait masks, and submit
+    * carry-kind masks provably ordered before this VDM stream's fragment (3D)
+    * completion, and before its tiling (TA) start (where bit 3 USC invalidate
+    * executes). */
+   struct brl_cs *frag_cdm_covered;
+   struct brl_cs *ta_cdm_covered;
+   struct brl_cs *frag_vdm_mem_covered;
+   uint8_t frag_prior_covered[BRL_SYNC_NUM_SQ];
+   uint8_t ta_prior_covered[BRL_SYNC_NUM_SQ];
+   uint8_t frag_carry_covered;
+   uint8_t ta_carry_covered;
+   /* A render packet can use several disjoint slots in one VDM stream. */
+   uint8_t packed_heap_slots;
 };
 
-/* The resolved fields of one occurrence of a stream in a submission. */
-struct brl_sync_resolved {
-   uint16_t barrier[BRL_SYNC_NUM_SQ];
-   uint16_t barrier_ta[BRL_SYNC_NUM_SQ];
-   uint64_t prior[BRL_SYNC_NUM_SQ];
-   uint64_t prior_ta[BRL_SYNC_NUM_SQ];
-   bool ta_split;
-};
+static inline uint8_t
+brl_sync_stream_carry(const struct brl_sync_stream *stream, uint8_t kind)
+{
+   if (stream->brl_transition)
+      return stream->brl_carry;
+
+   uint8_t carry = brl_sync_full_kinds(kind);
+   if (stream->depth_only_pre_gfx)
+      carry &= ~BRL_SYNC_GFX_FRAG;
+   return carry;
+}
+
+#define BRL_HEAP_SLOTS 8u
+
+static inline uint8_t
+brl_sync_heap_slots(const struct brl_sync_stream *sync)
+{
+   return sync->packed_heap_slots |
+          (sync->heap_slot ? (1u << (sync->heap_slot - 1)) : 0);
+}
 
 /* Per-command-buffer state. */
 struct brl_sync_state {
@@ -357,6 +501,13 @@ struct brl_sync_state {
    struct brl_sync_dep pass_req[BRL_SYNC_NUM_KINDS][BRL_SYNC_NUM_SQ];
    uint32_t pass_start_seq;
 
+   /* Union of image-barrier blooms that raised req[BRL_SYNC_GFX_IMG][CDM] (and
+    * pass_req[BRL_SYNC_GFX_IMG][CDM]). Zero if none, UINT64_MAX if unclassified
+    * or unsafe. Used by brl_sync_vertex_images_bloom() to avoid stalling TA on
+    * compute/transfer image barriers targeting disjoint images. */
+   uint64_t cdm_img_bloom;
+   uint64_t pass_cdm_img_bloom;
+
    /* Dependencies added to every stream created while set. Used for the
     * driver's own passes that continue a render (resolves). */
    struct brl_sync_dep internal[BRL_SYNC_NUM_SQ];
@@ -367,6 +518,7 @@ struct brl_sync_state {
    bool resume_pending;
    bool heap_pass;
    struct brl_cs *pass_vdm;
+   struct brl_cs *in_pass_marker_cs;
 
    /* The open general compute stream must be re-validated against the
     * requirements before it receives more work. */
@@ -382,18 +534,26 @@ struct brl_sync_state {
 
    /* Kind for streams created now. 0 infers from the recording context. */
    uint8_t kind_override;
+   bool oq_single_render_post_gfx;
+   bool heap_reset_recording;
 
    /* Depth of transfer entry points on the stack. */
    uint16_t xfer_depth;
 
    /* G17P transfer writes not yet ordered before graphics (see
     * brl_sync_xfer_write): the destination of the transfer being recorded,
-    * the noted writes, and the latest stream with a write any graphics work
-    * may access. xfer_version changes whenever the notes do. */
+    * the count of noted writes (stored in xfer_writes[] at the tail), and the
+    * latest stream with a write any graphics work may access. xfer_version
+    * changes whenever the notes do. */
    struct brl_sync_xfer_dst xfer_dst;
-   struct brl_sync_xfer_write xfer_writes[BRL_SYNC_XFER_WRITES];
    uint8_t xfer_write_count;
    struct brl_cs *xfer_any;
+   /* Bounding VA range [xfer_min_lo, xfer_max_hi) across xfer_writes[] (0..0
+    * when xfer_write_count == 0) and the latest stream across all pending
+    * transfer writes (both xfer_writes[] and xfer_any). */
+   uint64_t xfer_min_lo;
+   uint64_t xfer_max_hi;
+   struct brl_cs *xfer_latest_cs;
    uint32_t xfer_version;
 
    /* Draw-state slices the last draw-time check found no noted write in:
@@ -419,23 +579,49 @@ struct brl_sync_state {
     * it, and otherwise moves it to an ordered end-stamp carrier. */
    struct agx_timestamp_req pending_start_ts;
    bool pending_start_ts_unordered;
+
+   /* On chips whose start stamps latch before barriers resolve: a
+    * timestamp recorded before any stream of the command buffer, waiting for
+    * a first render stream to carry it on its vertex end stamp (vtx_end),
+    * which is latched after the render's barriers and remains distinct from
+    * fragment end (end). That render waits for lead_scope, the kinds of the
+    * stamp's first scope as brl_sync_src_dep() takes them: the resets of
+    * timestamp queries alone for a top-of-pipe stamp, whose first scope is
+    * empty; the earlier work of its stages and the earlier timestamps for
+    * any other. A compute stream has no separate start-side end stamp, so
+    * opening one first flushes lead_ts into a preceding timestamp-only
+    * carrier (brl_sync_flush_lead_timestamp()). */
+   struct agx_timestamp_req lead_ts;
+   uint8_t lead_scope;
+   /* A first render stream that took a graphics-scoped leading timestamp
+    * (lead_scope & BRL_SYNC_GFX): its vertex-half wait is deferred until the
+    * render closes (brl_sync_resolve_lead_ts()), when a heavy geometry render
+    * detaches lead_ts onto a preceding timestamp-only compute carrier so TA
+    * can overlap earlier fragment work while FRAG remains ordered after it. */
+   struct brl_cs *lead_ts_vdm;
+   struct brl_sync_dep lead_ts_dep[BRL_SYNC_NUM_SQ];
    bool has_unordered_start_ts;
    bool has_gpu_query_reset;
 
    /* Recording the commands of an acceleration-structure build
     * (brl_sync_barrier()). */
    bool as_build;
+   /* The compute stream the latest acceleration-structure build ended in,
+    * and its launch count then (brl_sync_note_as_build_end()). */
+   struct brl_cs *as_build_end_cs;
+   uint32_t as_build_end_cmds;
 
    /* Timestamps written as copies of an earlier end stamp
     * (brl_sync_write_timestamp()), and the latest stream on each subqueue
-    * whose stamp they read. They are recorded in one launch in a
-    * timestamp-only compute stream ordered after those streams: the next
-    * timestamp carrier that follows them anyway, or a command of their own
-    * before the next query command or event write, at the end of the
-    * command buffer, or when the batch is full
-    * (brl_sync_flush_stamp_copies()). */
-   struct brl_stamp_copy stamp_copies[BRL_SYNC_STAMP_COPIES];
+    * whose stamp they read. Entries live in stamp_copies[] at the tail,
+    * bounded by stamp_copy_count. */
    uint8_t stamp_copy_count;
+   /* A later timestamp was placed on a stream without flushing the pending
+    * copies first (for example inside a render pass, or on a pass-merge
+    * candidate). Converting those pending copies into post-stream carriers
+    * could then latch them after that later timestamp, so they must stay
+    * value copies of their sources. */
+   bool stamp_copy_must_copy;
    struct brl_cs *stamp_copy_after[BRL_SYNC_NUM_SQ];
 
    /* Source kinds of the host-availability dependencies recorded and not yet
@@ -443,12 +629,23 @@ struct brl_sync_state {
     * after this submission's work (brl_sync_host_flush_prefix()). */
    uint8_t host_flush_kinds;
 
-   /* Tile hazards: attachment footprints of the open pass instance and
-    * the latest earlier render stream it shares a tile with. The command
-    * buffer keeps the recorded instances (brl_cmd_buffer::sync_pass_records). */
-   struct brl_sync_footprint pass_fp[BRL_SYNC_MAX_PASS_FOOTPRINTS];
+   /* Tile hazards: attachment footprints of the open pass instance (stored in
+    * pass_fp[] at the tail, bounded by pass_fp_count) and the latest earlier
+    * render stream it shares a tile with. The command buffer keeps the
+    * recorded instances (brl_cmd_buffer::sync_pass_records). */
    uint8_t pass_fp_count;
    struct brl_cs *pass_tile_wait[BRL_SYNC_NUM_SQ];
+   /* The latest earlier render that only the fragment half waits for: it
+    * shares only whole tiles with the instance, which loads them
+    * (brl_sync_queue::load_hazard_frag). */
+   struct brl_cs *pass_tile_wait_frag;
+   /* Latest intra-CB VDM render that executed a render-start USC cache
+    * invalidate with no intervening compute stream, BRL_SYNC_GFX_MEM write,
+    * host-source barrier, or event since. */
+   struct brl_cs *usc_inval_vdm;
+   /* True if any VDM render in this command buffer elided its render-start
+    * USC cache invalidate. */
+   bool has_usc_inval_elided;
    /* Attachment producers, including a compute replacement of a clear. */
    struct brl_cs *pass_tile_first, *pass_tile_last;
    /* The last attachment producer of a suspended pass instance, which the
@@ -469,12 +666,43 @@ struct brl_sync_state {
    /* The event wait being recorded (brl_sync_event_poll()): its latest poll
     * stream. */
    struct brl_cs *brl_event_poll;
+   /* Per-slot geometry heap tracking (1..BRL_HEAP_SLOTS, 0 = none). */
+   uint8_t pass_heap_slot;
+   struct brl_cs *pass_heap_last[BRL_SYNC_NUM_SQ];
+   struct brl_cs *last_heap_slot[BRL_HEAP_SLOTS][BRL_SYNC_NUM_SQ];
+
+   /* Snapshot of brl_device::buffer_alias_mem_gen taken before the first
+    * alias-image-only render in this command buffer was exempted from
+    * BRL_SYNC_GFX_MEM. */
+   bool has_alias_image_render;
+   uint32_t buffer_alias_mem_gen;
+
+   /* Count-guarded tail arrays skipped by brl_sync_reset(): every entry is
+    * overwritten via a full struct assignment before its count advances, and
+    * every reader stays below *_count. */
+   struct brl_stamp_copy stamp_copies[BRL_SYNC_STAMP_COPIES];
+   struct brl_sync_footprint pass_fp[BRL_SYNC_MAX_PASS_FOOTPRINTS];
+   struct brl_sync_xfer_write xfer_writes[BRL_SYNC_XFER_WRITES];
 };
 
+#define BRL_SYNC_RETIRED_RING 64
+
+struct brl_sync_retired {
+   uint64_t point;
+   uint64_t ord[BRL_SYNC_NUM_SQ];
+};
+
+struct brl_sync_queue_undo;
+
 /* Per-queue state: kinds of streams ever submitted on each subqueue. A
- * dependency on earlier submits of a kind that never ran is no dependency. */
+ * dependency on earlier submits of a kind that never ran is no dependency.
+ *
+ * All scalar fields precede `undo` so submission rollback snapshots only the
+ * compact scalar prefix and logs individual writes to the three tail ring
+ * buffers instead of copying the entire ~19 KiB struct on every submit. */
 struct brl_sync_queue {
    uint8_t ever[BRL_SYNC_NUM_SQ];
+   uint8_t heap_slot_ever[BRL_SYNC_NUM_SQ];
    bool exact_prior;
    /* G13/G14 retain upstream's order after both preceding engine prefixes. */
    bool serialize;
@@ -482,20 +710,10 @@ struct brl_sync_queue {
     * vertex half depends on no earlier render can order only its fragment
     * half after the serialized prefix. */
    bool stage_overlap;
-   uint64_t submitted[BRL_SYNC_NUM_SQ];
-   uint64_t last_absolute[BRL_SYNC_NUM_KINDS][BRL_SYNC_NUM_SQ];
-   uint64_t tail[BRL_SYNC_NUM_KINDS][BRL_SYNC_NUM_SQ];
-   /* G17P: the largest whole render prefix of a render submitted without
-    * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS (brl_drm_g17p_tiling_ordered()). */
-   uint64_t ta_cover;
-
-   /* Tile hazards across submissions: a ring of the footprints recently
-    * submitted on this queue. An entry is live until the queue timeline
-    * reaches its point. `evicted` is the latest point of an entry the ring
-    * dropped, which keeps the check conservative while that point is live. */
-   struct brl_sync_recent recent[BRL_SYNC_RECENT_FOOTPRINTS];
-   uint32_t recent_next, recent_count;
-   uint64_t recent_max, evicted;
+   /* Union of image-barrier blooms carried by tail[BRL_SYNC_GFX_IMG][CDM];
+    * cleared when that tail retires. */
+   uint64_t tail_cdm_img_bloom;
+   bool recent_non_monotonic;
    /* Complete writes need no preservation query against other complete
     * writes, including entries evicted from the bounded ring: only a
     * preserving footprint shares a tile (footprints_share_tile()). Retain
@@ -505,8 +723,144 @@ struct brl_sync_queue {
    bool precise_tile_evictions;
    /* A single command buffer already owns the complete footprint list. */
    bool direct_single_footprints;
+   /* The kernel runs a render's fragment work after the previous render's on
+    * this queue, partial renders included, so a render that only loads whole
+    * tiles an earlier render stores waits for it in its fragment half alone
+    * (brl_sync.h, tile hazards). */
+   bool load_hazard_frag;
+
+   uint32_t recent_next, recent_count;
+   uint32_t recent_vdm_att_next, recent_vdm_att_count;
+   uint32_t retired_next, retired_count;
+
+   uint64_t submitted[BRL_SYNC_NUM_SQ];
+   /* Exact priors: every command of the submission being resolved waits
+    * through these ordinals (same-queue semaphore waits, brl_gpu_waits.h).
+    * Set by the submitter around brl_sync_resolve_submit_ex() and
+    * brl_sync_host_flush_prefix(), zero otherwise. */
+   uint64_t wait_floor[BRL_SYNC_NUM_SQ];
+   uint64_t last_absolute[BRL_SYNC_NUM_KINDS][BRL_SYNC_NUM_SQ];
+   uint64_t tail[BRL_SYNC_NUM_KINDS][BRL_SYNC_NUM_SQ];
+   uint64_t last_heap_slot[BRL_HEAP_SLOTS][BRL_SYNC_NUM_SQ];
+   /* G17P: the largest whole render prefix of a render submitted without
+    * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS (brl_drm_g17p_tiling_ordered()). */
+   uint64_t ta_cover;
+   uint64_t recent_max, evicted;
+   uint64_t recent_last_point;
    uint64_t last_preserve, evicted_preserve;
+   uint64_t recent_vdm_att_evicted;
+   uint64_t retired_ord[BRL_SYNC_NUM_SQ];
+   uint64_t retired_checked_completed;
+
+   /* Active per-submit undo log while brl_sync_resolve_submit_ex() mutates
+    * the tail rings below; NULL at all other times. */
+   struct brl_sync_queue_undo *undo;
+
+   /* Tile hazards across submissions: a ring of the footprints recently
+    * submitted on this queue. An entry is live until the queue timeline
+    * reaches its point. `evicted` is the latest point of an entry the ring
+    * dropped, which keeps the check conservative while that point is live. */
+   struct brl_sync_recent recent[BRL_SYNC_RECENT_FOOTPRINTS];
+   /* Recent VDM renders' attachment blooms for exact-image BRL_SYNC_GFX_IMG
+    * narrowing across submissions. */
+   struct brl_sync_vdm_att recent_vdm_att[BRL_SYNC_RECENT_VDM_ATT];
+   /* Retired-ordinal map for exact priors: each entry pairs a queue timeline
+    * point with the submitted VDM/CDM ordinals through that submission. Once
+    * `completed >= point`, every ordinal up to `ord[sq]` has retired and can
+    * be pruned to 0. */
+   struct brl_sync_retired retired[BRL_SYNC_RETIRED_RING];
 };
+
+static_assert(
+   offsetof(struct brl_sync_queue, undo) +
+         sizeof(((struct brl_sync_queue *)0)->undo) ==
+      offsetof(struct brl_sync_queue, recent) &&
+   offsetof(struct brl_sync_queue, recent) +
+         sizeof(((struct brl_sync_queue *)0)->recent) ==
+      offsetof(struct brl_sync_queue, recent_vdm_att) &&
+   offsetof(struct brl_sync_queue, recent_vdm_att) +
+         sizeof(((struct brl_sync_queue *)0)->recent_vdm_att) ==
+      offsetof(struct brl_sync_queue, retired) &&
+   offsetof(struct brl_sync_queue, retired) +
+         sizeof(((struct brl_sync_queue *)0)->retired) ==
+      sizeof(struct brl_sync_queue),
+   "brl_sync_queue tail must contain only the logged ring buffers");
+
+#define BRL_SYNC_UNDO_RECENT_INLINE 32
+#define BRL_SYNC_UNDO_VDM_ATT_INLINE 32
+#define BRL_SYNC_UNDO_RETIRED_INLINE 4
+
+struct brl_sync_undo_recent {
+   uint16_t idx;
+   struct brl_sync_recent val;
+};
+
+struct brl_sync_undo_vdm_att {
+   uint8_t idx;
+   struct brl_sync_vdm_att val;
+};
+
+struct brl_sync_undo_retired {
+   uint8_t idx;
+   struct brl_sync_retired val;
+};
+
+/* Per-queue rollback record for submissions the kernel may refuse without
+ * touching outputs (DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED). Common
+ * submissions snapshot only the scalar prefix and log the few ring slots
+ * mutated during brl_sync_resolve_submit_ex(); giant submissions lazily
+ * reconstruct a full-ring backup in the embedded fallback buffers without
+ * allocating. */
+struct brl_sync_queue_undo {
+   /* Rounded up to whole uint64_t slots so ABIs where alignof(uint64_t) == 4
+    * (e.g. 32-bit x86 FEX guest builds) still cover the entire scalar prefix
+    * when offsetof(struct brl_sync_queue, undo) is 4 mod 8. */
+   uint64_t scalars[(offsetof(struct brl_sync_queue, undo) +
+                     sizeof(uint64_t) - 1) /
+                    sizeof(uint64_t)];
+
+   uint8_t recent_count;
+   uint8_t vdm_att_count;
+   uint8_t retired_count;
+   bool recent_full_saved;
+   bool vdm_att_full_saved;
+   bool retired_full_saved;
+
+   struct brl_sync_undo_recent recent_saved[BRL_SYNC_UNDO_RECENT_INLINE];
+   struct brl_sync_undo_vdm_att vdm_att_saved[BRL_SYNC_UNDO_VDM_ATT_INLINE];
+   struct brl_sync_undo_retired retired_saved[BRL_SYNC_UNDO_RETIRED_INLINE];
+
+   struct brl_sync_recent recent_full[BRL_SYNC_RECENT_FOOTPRINTS];
+   struct brl_sync_vdm_att vdm_att_full[BRL_SYNC_RECENT_VDM_ATT];
+   struct brl_sync_retired retired_full[BRL_SYNC_RETIRED_RING];
+};
+
+static_assert(sizeof(((struct brl_sync_queue_undo *)0)->scalars) >=
+                 offsetof(struct brl_sync_queue, undo),
+              "brl_sync_queue_undo scalar buffer must cover the scalar prefix");
+
+static inline void
+brl_sync_queue_undo_begin(struct brl_sync_queue *q, struct brl_sync_queue_undo *u)
+{
+   assert(!q->undo);
+   memcpy(u->scalars, q, offsetof(struct brl_sync_queue, undo));
+   u->recent_count = 0;
+   u->vdm_att_count = 0;
+   u->retired_count = 0;
+   u->recent_full_saved = false;
+   u->vdm_att_full_saved = false;
+   u->retired_full_saved = false;
+   q->undo = u;
+}
+
+static inline void
+brl_sync_queue_undo_end(struct brl_sync_queue *q)
+{
+   q->undo = NULL;
+}
+
+void brl_sync_queue_undo_rollback(struct brl_sync_queue *q,
+                                 const struct brl_sync_queue_undo *u);
 
 void brl_sync_reset(struct brl_cmd_buffer *cmd);
 
@@ -606,6 +960,13 @@ uint8_t brl_sync_take_host_flush(struct brl_cmd_buffer *cmd);
  * complete before any later stream of the destination kinds starts. */
 void brl_sync_barrier(struct brl_cmd_buffer *cmd, uint8_t src_kinds,
                      uint8_t dst_kinds);
+uint64_t brl_image_att_bloom(const struct vk_image *image);
+void brl_sync_pipeline_barrier_info(struct brl_cmd_buffer *cmd,
+                                   const VkDependencyInfo *info,
+                                   bool image_class);
+void brl_sync_pass_pipeline_barrier(struct brl_cmd_buffer *cmd,
+                                   const VkDependencyInfo *info,
+                                   bool image_class);
 void brl_sync_pass_barrier(struct brl_cmd_buffer *cmd, uint8_t src_kinds,
                          uint8_t dst_kinds);
 
@@ -621,7 +982,19 @@ struct brl_cs *brl_query_command_cs(struct brl_cmd_buffer *cmd);
 /* The render stream draws with a pre-rasterization shader that reads images:
  * its vertex half joins the image-barrier requirements (BRL_SYNC_GFX_IMG). */
 void brl_sync_vertex_images(struct brl_cmd_buffer *cmd, struct brl_cs *cs);
+void brl_sync_vertex_images_bloom(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
+                                 uint64_t bloom);
 void brl_sync_note_memory_write(struct brl_cmd_buffer *cmd, struct brl_cs *cs);
+void brl_sync_restore_usc_inval(struct brl_cmd_buffer *cmd, struct brl_cs *cs);
+void brl_sync_invalidate_usc_anchor(struct brl_cmd_buffer *cmd);
+bool brl_sync_post_gfx_precedes_src(struct brl_cmd_buffer *cmd,
+                                   struct brl_cs *post_gfx, uint8_t scope);
+void brl_sync_note_marker_stream(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
+                                uint8_t src_kinds);
+struct brl_cs *brl_sync_get_marker_cs(struct brl_cmd_buffer *cmd,
+                                    uint8_t src_kinds);
+void brl_sync_inherit_stream(struct brl_cmd_buffer *cmd, struct brl_cs *dst,
+                            struct brl_cs *src);
 
 /* Every later stream of the given kinds waits on cs. */
 void brl_sync_after_stream(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
@@ -657,11 +1030,15 @@ struct brl_cs *brl_sync_get_cs_after(struct brl_cmd_buffer *cmd,
  * command that follows cannot run before the stamp is taken. */
 void brl_sync_end_cs_if_timestamped(struct brl_cmd_buffer *cmd);
 void brl_sync_end_cs_if_gfx_waits(struct brl_cmd_buffer *cmd);
+void brl_sync_note_as_build_end(struct brl_cmd_buffer *cmd);
 
 /* Timestamps. */
 void brl_sync_write_timestamp(struct brl_cmd_buffer *cmd,
                              VkPipelineStageFlags2 stage,
                              struct agx_timestamp_req req);
+bool brl_sync_stamp_event(struct brl_cmd_buffer *cmd,
+                         struct agx_timestamp_req req, uint8_t src_kinds);
+void brl_sync_flush_lead_timestamp(struct brl_cmd_buffer *cmd);
 void brl_sync_flush_pending_timestamp(struct brl_cmd_buffer *cmd);
 
 /* Record the pending timestamp copies (brl_sync_state::stamp_copies) in a
@@ -669,6 +1046,19 @@ void brl_sync_flush_pending_timestamp(struct brl_cmd_buffer *cmd);
  * end it. Every later first scope that names BRL_SYNC_STAMP orders after
  * them; no application dependency does. */
 void brl_sync_flush_stamp_copies(struct brl_cmd_buffer *cmd);
+
+/* When pending timestamp copies are eligible to become timestamp-only carriers
+ * of their own, emit those carriers before later work opens so each stamp stays
+ * at its recorded position. Copies that must keep a value-copy launch stay
+ * pending. */
+void brl_sync_flush_stamp_copies_as_carriers(struct brl_cmd_buffer *cmd);
+
+/* The compute stream a timestamp query reset records into: after every
+ * earlier stream but other such resets (BRL_SYNC_QRESET_SCOPE). Record with
+ * brl_sync_state::kind_override set to BRL_SYNC_QRESET, then call
+ * brl_sync_query_reset_done() with the stream that holds the reset. */
+struct brl_cs *brl_query_reset_cs(struct brl_cmd_buffer *cmd);
+void brl_sync_query_reset_done(struct brl_cmd_buffer *cmd, struct brl_cs *cs);
 
 /* G17P transfer writes (see brl_sync_xfer_write). Note that the transfer
  * being recorded writes into cs. */
@@ -680,14 +1070,11 @@ brl_sync_xfer_pending(const struct brl_sync_state *st)
    return st->xfer_write_count || st->xfer_any;
 }
 
-/* The latest stream of best and the noted streams that write [lo, hi). */
-struct brl_cs *brl_sync_xfer_match(const struct brl_cmd_buffer *cmd,
-                                 uint64_t lo, uint64_t hi, struct brl_cs *best);
-
-/* The latest stream of best and every noted stream: graphics work that may
- * access memory this command buffer cannot see. */
-struct brl_cs *brl_sync_xfer_match_all(const struct brl_cmd_buffer *cmd,
-                                     struct brl_cs *best);
+/* Out-of-line scan of xfer_writes[]; callers use inline brl_sync_xfer_match()
+ * and brl_sync_xfer_match_all() in brl_cmd_buffer.h. */
+struct brl_cs *brl_sync_xfer_match_slow(const struct brl_cmd_buffer *cmd,
+                                      uint64_t lo, uint64_t hi,
+                                      struct brl_cs *best);
 
 /* Order the prefix of the compute subqueue up to cs before every graphics
  * stream from now on, including the open render and its pre-graphics stream.
@@ -707,26 +1094,66 @@ void brl_sync_end_rendering(struct brl_cmd_buffer *cmd, bool suspending);
  * caller guarantees cs is the latest stream of the command buffer. */
 void brl_sync_merge_rendering(struct brl_cmd_buffer *cmd, struct brl_cs *cs);
 void brl_sync_heap_used(struct brl_cmd_buffer *cmd);
+void brl_sync_heap_slot_used(struct brl_cmd_buffer *cmd, uint8_t slot);
+void brl_sync_promote_heap_reset(struct brl_cmd_buffer *cmd, struct brl_cs *cs);
+bool brl_sync_cs_is_deferrable_heap_reset(const struct brl_queue *queue,
+                                         const struct brl_cs *cs);
 
 /* Tile hazards: a written attachment of the pass instance being begun, then
  * the end of the list, before the instance creates its first stream. */
 void brl_sync_pass_footprint(struct brl_cmd_buffer *cmd, const void *image,
                             uint32_t level, uint32_t layer0, uint32_t layer1,
                             uint32_t level_width, uint32_t level_height,
-                            VkRect2D area, bool preserve_layers);
+                            VkRect2D area, bool preserve_layers,
+                            bool preserve_load);
 void brl_sync_pass_footprints_done(struct brl_cmd_buffer *cmd);
+/* The open pass instance's clear of the layers [layer0, layer1) of this
+ * attachment level is done as a compute fill, before
+ * brl_sync_replace_render(). */
+void brl_sync_pass_fill(struct brl_cmd_buffer *cmd, const void *image,
+                       uint32_t level, uint32_t layer0, uint32_t layer1);
+
+/* brl_device::load_hazard_frag, false without a device (unit fixtures). */
+bool brl_sync_load_hazard_frag(const struct brl_device *dev);
+/* An empty render `from` of the open pass instance is replaced by the compute
+ * fills recorded after the position `after` of the control stream list: they
+ * take over its waits and its place in the instance's footprints. */
 void brl_sync_replace_render(struct brl_cmd_buffer *cmd, struct brl_cs *from,
-                            struct brl_cs *into);
+                            const struct list_head *after);
+/* The compute fills recorded after the position `after` of the control
+ * stream list write the whole of a single-level, single-layer image for a
+ * clear-only pass instance that has ended (a deferred clear recorded as a
+ * fill). Orders them against the other writers of the image's tiles. */
+void brl_sync_flushed_fill(struct brl_cmd_buffer *cmd,
+                          const struct list_head *after, const void *image,
+                          uint32_t width, uint32_t height);
+void brl_sync_apply_dep(struct brl_cmd_buffer *cmd, struct brl_cs *into,
+                       const struct brl_sync_dep dep[BRL_SYNC_NUM_SQ]);
 /* Whether a submission records tile-hazard footprints, and whether the
  * queue may still be running one, so the caller fetches the completed
  * timeline point only when it can matter. */
 bool brl_sync_submit_needs_completed(const struct brl_queue *queue,
                                     struct brl_cmd_buffer *const *cmdbufs,
                                     unsigned count);
+bool brl_sync_submit_has_unretired_priors(const struct brl_queue *queue);
+bool brl_sync_submit_needs_prior_prune(const struct brl_queue *queue,
+                                      struct brl_cmd_buffer *const *cmdbufs,
+                                      unsigned count,
+                                      const uint64_t wait_floor[BRL_SYNC_NUM_SQ],
+                                      bool host_flush);
 
 /* The driver's own resolve pass after a render: waits on the render. */
 void brl_sync_resolve_begin(struct brl_cmd_buffer *cmd);
 void brl_sync_resolve_end(struct brl_cmd_buffer *cmd);
+
+struct brl_image;
+/* Fold a trailing vkCmdResolveImage2 into cs's end-of-tile store_and_resolve:
+ * applies pending transfer waits to cs's fragment half, records dst_image's
+ * tile footprint and attachment bloom, and marks cs as transfer work for
+ * subsequent dependencies. */
+void brl_sync_fold_resolve(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
+                          const struct brl_image *dst_image, uint32_t level,
+                          uint32_t layer, uint32_t width, uint32_t height);
 
 /* Transfer entry points bracket their recording so the streams they create
  * belong to the transfer stage class. Defined in brl_cmd_buffer.h. */
@@ -740,9 +1167,10 @@ void brl_sync_resolve_end(struct brl_cmd_buffer *cmd);
  *
  * A command buffer may occur more than once in cmdbufs, and its streams then
  * resolve differently at each occurrence. Unless out is NULL, it receives
- * one entry per stream occurrence in submission order; the caller loads each
- * into its stream (brl_sync_load_resolved()) before emitting it. The streams
- * keep the fields of their last occurrence.
+ * one entry per stream occurrence in submission order. Simultaneous-use
+ * command buffers require out and keep their recorded streams immutable.
+ * *tail_raised_out says whether the queue tail rose where it orders a later
+ * submission's leading top-of-pipe timestamp (brl_queue::drm.last_tail_point).
  */
 bool brl_sync_resolve_submit_ex(struct brl_queue *queue,
                                struct brl_cmd_buffer *const *cmdbufs,
@@ -782,6 +1210,6 @@ bool brl_sync_host_flush_prefix(struct brl_sync_queue *q, uint8_t kinds,
                                uint16_t barrier[BRL_SYNC_NUM_SQ],
                                uint64_t prior[BRL_SYNC_NUM_SQ]);
 uint8_t brl_sync_cmd_kinds(const struct brl_cmd_buffer *cmd, unsigned sq);
-void brl_sync_load_resolved(struct brl_cs *cs, const struct brl_sync_resolved *r);
+void brl_sync_assign_submit_slots(struct brl_cmd_buffer *cmd);
 
 bool brl_sync_can_defer_unordered_start_ts(struct brl_cmd_buffer *cmd);

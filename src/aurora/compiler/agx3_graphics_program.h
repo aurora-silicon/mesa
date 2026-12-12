@@ -9,7 +9,14 @@
 #include "aurora/lib/agx_ioto_preshader_core.h"
 #include "aurora/lib/agx_ioto_state_core.h"
 
-#define AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE 6144u
+/* The largest compiler D (twice the staging halves, agx_linker.c) an M5
+ * mesh or object program takes; vertex, fragment and compute programs take
+ * 512. The packer keeps mesh and task staging within half of it. */
+#define AGX3_G17G_MESH_COMPILER_D_MAX 256u
+
+/* Software composer capacity, not a hardware limit: matches compute so a full
+ * 512-half uniform layout with odd-aligned constant-program TPS inputs fits. */
+#define AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE 12288u
 /* Software composer capacity, not a hardware field: the Ioto loader bounds a
  * program by its total load chunks and body size, never by how many ranges
  * produced them. So this only has to cover every range the driver's collector
@@ -35,16 +42,8 @@
  * the real limits and are still enforced per program. */
 #define AGX3_G17P_GRAPHICS_MAX_RANGES 32u
 #define AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS 128u
-#define AGX3_G17P_GRAPHICS_ROOT_PREFIX_MAX_SIZE \
-   (2u * AGX_IOTO_LOAD_LDIMM_MAX_SIZE)
-#define AGX3_G17P_GRAPHICS_EXTERNAL_LAUNCHER_MAX_SIZE \
-   AGX_IOTO_G17P_EXTERNAL_LAUNCHER_MAX_SIZE
 #define AGX3_G17P_GRAPHICS_ROOT_BASE_HALF 0u
 #define AGX3_G17P_GRAPHICS_ROOT_GPR_DWORDS 2u
-/* The launcher carries its 64-bit root through LDSHDR in the final four
- * CProg halves.  External setup is used only when the linked shader does not
- * consume this range; every other shader stays on the qualified inline form. */
-#define AGX3_G17P_GRAPHICS_EXTERNAL_ROOT_UNIFORM_HALF 508u
 
 struct agx3_g17p_graphics_program_desc {
    uint64_t program_va;
@@ -88,6 +87,13 @@ struct agx3_g17p_graphics_program_desc {
    const struct agx3_cprog_inputs *cprog_inputs;
 
    const struct agx_ioto_preshader_desc *preshader;
+
+   /* M5: the cluster count the USC window's code-container lead was built
+    * for, the kernel's num_clusters_total (agx3_build_m5_container_lead()).
+    * The program's profile loader points at that lead's helper-table group
+    * (agx3_m5_container_group_offset()); an M5 program is refused without
+    * it. Other paths ignore it. */
+   unsigned usc_clusters;
 };
 
 struct agx3_g17p_graphics_program {
@@ -142,6 +148,14 @@ bool agx3_g18g_graphics_program_generate_tps(
 /* No-preamble internal tile shaders: EOT has no PIXREL, background has the
  * distinct release mask. Uniform ranges describe the compiled shader ABI. */
 bool agx3_g18g_tile_program_generate(
+   const struct agx3_g17p_graphics_program_desc *desc, bool store,
+   struct agx3_g17p_graphics_program *program);
+
+/* G18G general HAL300 tile shaders (any admitted M5 imageblock shape), emitted
+ * as single-cluster G17G canonical GPU1 so agx3_transcode_agx3d_ioto() doubles
+ * the SR14 helper base from 0x100 to the witnessed G18G 0x200 base regardless
+ * of the host device's cluster count. */
+bool agx3_g18g_general_tile_program_generate(
    const struct agx3_g17p_graphics_program_desc *desc, bool store,
    struct agx3_g17p_graphics_program *program);
 
@@ -292,6 +306,38 @@ bool agx3_g17p_graphics_program_template_relocate(
    const struct agx3_g17p_graphics_program_template *program,
    void *output, size_t capacity, uint16_t *written);
 
+/* Maximum 32-bit uniform dwords materialized directly by LDIMM + COPY without
+ * an intermediate device-memory upload or LDDEV load. Each dword occupies a
+ * non-consecutive temp GPR (halves 8, 12, ..., 36) so profile helpers (halves
+ * 0..7) never clobber them and consecutive-GPR address detectors never treat
+ * arbitrary uniform values as 64-bit pointers. */
+#define AGX3_INLINE_IMM_MAX_DWORDS 8u
+#define AGX3_INLINE_IMM_MAX_PUSH_DWORDS 4u
+#define AGX3_INLINE_IMM_TEMP_BASE_HALF 8u
+#define AGX3_INLINE_IMM_TEMP_STRIDE_HALFS 4u
+
+struct agx3_inline_imm_program {
+   struct agx3_g17p_graphics_program program;
+   uint16_t ldimm_offset[AGX3_INLINE_IMM_MAX_DWORDS];
+   uint16_t ldimm_dest_half[AGX3_INLINE_IMM_MAX_DWORDS];
+   uint8_t dword_count;
+};
+
+/* Build a vertex Ioto program whose uniform inputs are 1..8 32-bit immediates
+ * loaded directly into non-consecutive temp GPRs with fixed 8-byte LDIMMs and
+ * copied into the requested even uniform halves. `initial_values`, when
+ * non-NULL, seeds each LDIMM (for immutable rodata constants); patching any
+ * ldimm_offset[i] updates that uniform dword without any device-memory load. */
+bool agx3_g17p_vertex_inline_imm_program_generate(
+   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
+   const uint16_t *uniform_halfs, const uint32_t *initial_values,
+   unsigned dword_count, struct agx3_inline_imm_program *program);
+
+bool agx3_g17g_vertex_inline_imm_program_generate(
+   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
+   const uint16_t *uniform_halfs, const uint32_t *initial_values,
+   unsigned dword_count, struct agx3_inline_imm_program *program);
+
 /* Write directly into command-buffer-private, unpublished storage. Unlike the
  * transactional object API above, output may be modified when this returns
  * false; `written` is unchanged. The caller must not publish the storage until
@@ -307,43 +353,3 @@ bool agx3_g17p_graphics_program_write_unpublished(
 bool agx3_g17p_fragment_blend_constant_base(enum agx_chip chip,
                                              unsigned occupied_halfs,
                                              uint16_t *base);
-
-struct agx3_g17p_graphics_root_prefix {
-   uint8_t bytes[AGX3_G17P_GRAPHICS_ROOT_PREFIX_MAX_SIZE];
-   uint8_t length;
-};
-
-struct agx3_g17p_graphics_external_launcher_template {
-   uint8_t bytes[AGX3_G17P_GRAPHICS_EXTERNAL_LAUNCHER_MAX_SIZE];
-   uint8_t length;
-   uint8_t root_prefix_length;
-   uint8_t branch_offset;
-};
-
-bool agx3_g17p_graphics_program_desc_bound(
-   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
-   size_t *size);
-
-bool agx3_g17p_graphics_root_prefix_generate(
-   enum agx_chip chip, uint64_t root_va,
-   struct agx3_g17p_graphics_root_prefix *prefix);
-
-bool agx3_g17p_graphics_external_setup_suffix_generate(
-   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
-   void *output, size_t capacity, size_t *written);
-
-bool agx3_g17p_graphics_external_launcher_generate(
-   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
-   uint64_t program_va, uint64_t root_va, uint64_t setup_va, void *output,
-   size_t capacity, size_t *written);
-
-bool agx3_g17p_graphics_external_launcher_template_generate(
-   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
-   uint64_t setup_va,
-   struct agx3_g17p_graphics_external_launcher_template *launcher);
-
-bool agx3_g17p_graphics_external_launcher_template_relocate(
-   enum agx_chip chip,
-   const struct agx3_g17p_graphics_external_launcher_template *launcher,
-   uint64_t program_va, uint64_t root_va, uint64_t setup_va, void *output,
-   size_t capacity, size_t *written);

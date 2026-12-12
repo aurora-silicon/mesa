@@ -12,6 +12,7 @@ struct brl_cmd_buffer;
 struct brl_cs;
 struct brl_shader;
 struct brl_tess_info;
+struct libagx_gs_setup_indirect_args;
 
 /*
  * Batch the five pre-graphics software tessellation compute stages
@@ -51,19 +52,21 @@ struct brl_tess_batch {
 };
 
 /*
- * Direct tessellation draws without geometry shaders (which consume
- * tessellation immediately) or non-atomic pipeline/clipper/primitives-generated
- * counters may join the batch; indirect draws use a GPU setup kernel.
- * Admitted: G17P (measured on M4 Pro / T6040: 27 ms -> 1 ms on 1024 draws,
- * barrier elision verified by vulkan-tess-batch-order; A18 Pro / T8140 shares
- * the chip id and is untested); closed: G15/G16 native (same path, untested).
+ * Direct tessellation draws without primitive restart, geometry shaders (which
+ * consume tessellation immediately), or non-atomic
+ * pipeline/clipper/primitives-generated counters may join the batch; indirect
+ * and primitive-restart draws use GPU setup/unroll kernels.
+ * Admitted: native AGX3 (G15/G16/G17P), which share the direct CDM launch and
+ * weak-barrier upgrade path, and M5 HAL300 (AGX3C). G17P measured on M4 Pro /
+ * T6040 (27 ms -> 1 ms on 1024 draws, barrier elision verified by
+ * vulkan-tess-batch-order). Closed: AGX3D (untested).
  */
 static inline bool
 brl_tess_batchable(enum agx_chip chip, struct agx_draw draw, bool geometry,
                   bool counters)
 {
-   return agx_chip_native_hal200(chip) && !agx_is_indirect(draw.b) &&
-          !geometry && !counters;
+   return (agx_chip_native_agx3(chip) || agx_chip_g17_m5(chip)) &&
+          !agx_is_indirect(draw.b) && !draw.restart && !geometry && !counters;
 }
 
 /* Create the side streams that are missing. False, with the command buffer
@@ -89,3 +92,50 @@ void brl_tess_batch_flush(struct brl_cmd_buffer *cmd);
 
 /* Drop the side streams of a command buffer being reset or freed. */
 void brl_tess_batch_reset(struct brl_cmd_buffer *cmd);
+
+/*
+ * Batch the three pre-graphics software geometry stages (optional
+ * libagx_gs_setup_indirect, SW VS, SW GS) across independent draws in a render
+ * pass so consecutive GS draws emit all setups -> 1 flush -> all SW VS ->
+ * 1 flush -> all SW GS -> 1 flush instead of flushing after every stage of
+ * every draw.
+ *
+ * Consecutive direct launches within a stage drop the trailing weak barrier
+ * so they overlap; indirect launches keep their trailing weak ordering barrier
+ * (required by G17P's CDM stream validator) while eliminating the intervening
+ * strong cache flushes.
+ */
+enum brl_gs_stage {
+   BRL_GS_STAGE_SETUP,
+   BRL_GS_STAGE_VS,
+   BRL_GS_STAGE_GS,
+   BRL_GS_STAGES,
+};
+
+struct brl_gs_batch {
+   struct brl_cs *stages[BRL_GS_STAGES];
+   unsigned draws;
+   void *dropped[BRL_GS_STAGES];
+   bool last_direct[BRL_GS_STAGES];
+   bool recording;
+};
+
+/*
+ * Geometry-shader draws without transform feedback, pipeline/primitives
+ * counters, or ray traversal may join the batch. Admitted: native AGX3
+ * (G15/G16/G17P) and M5 HAL300 (AGX3C), matching brl_tess_batchable().
+ * Closed: AGX3D (separate dispatch path, untested).
+ */
+static inline bool
+brl_gs_batchable(enum agx_chip chip, bool xfb, bool counters,
+                bool ray_traversal)
+{
+   return (agx_chip_native_agx3(chip) || agx_chip_g17_m5(chip)) &&
+          !xfb && !counters && !ray_traversal;
+}
+
+void brl_launch_gs_batched(struct brl_cmd_buffer *cmd,
+                          const struct libagx_gs_setup_indirect_args *gsi,
+                          struct brl_shader *vs, struct brl_shader *main,
+                          struct agx_grid grid_vs, struct agx_grid grid_gs,
+                          struct agx_workgroup wg);

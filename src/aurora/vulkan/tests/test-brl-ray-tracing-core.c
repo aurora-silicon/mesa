@@ -7,12 +7,17 @@
  * and libagx/draws.cl across direct and indirect dispatch paths.
  */
 
+#undef NDEBUG
 #include "brl_ray_tracing_core.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef ARRAY_SIZE
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#endif
 
 /* Exact mirror of libagx_trace_rays_group_count() in src/aurora/libagx/draws.cl
  * used by libagx_trace_rays_indirect_setup, libagx_trace_rays_select_setup,
@@ -145,9 +150,343 @@ check_bijection(uint32_t w, uint32_t h, uint32_t d)
    free(seen);
 }
 
-int
-main(void)
+/* Group indices and slot stages, as creation and the binary/cache loader
+ * check them (brl_rt_group_indices_valid(), brl_rt_group_stages_valid()). */
+static void
+check_group_validation(void)
 {
+   const VkShaderStageFlagBits stages[] = {
+      VK_SHADER_STAGE_RAYGEN_BIT_KHR,       VK_SHADER_STAGE_MISS_BIT_KHR,
+      VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR,  VK_SHADER_STAGE_ANY_HIT_BIT_KHR,
+      VK_SHADER_STAGE_INTERSECTION_BIT_KHR, VK_SHADER_STAGE_CALLABLE_BIT_KHR,
+   };
+   const uint32_t n = ARRAY_SIZE(stages);
+   const uint32_t unused = VK_SHADER_UNUSED_KHR;
+   const struct brl_ray_tracing_group valid[] = {
+      {.recursive_index = 0, .ahit_index = unused, .isec_index = unused},
+      {.recursive_index = 1, .ahit_index = unused, .isec_index = unused},
+      {.recursive_index = 5, .ahit_index = unused, .isec_index = unused},
+      {.recursive_index = 2, .ahit_index = 3, .isec_index = unused},
+      {.recursive_index = 2, .ahit_index = 3, .isec_index = 4},
+      {.recursive_index = unused, .ahit_index = unused, .isec_index = 4},
+      {.recursive_index = unused, .ahit_index = unused, .isec_index = unused},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(valid); ++i) {
+      assert(brl_rt_group_indices_valid(&valid[i], n));
+      assert(brl_rt_group_stages_valid(&valid[i], n, stages));
+   }
+
+   /* Every slot: one past the end, further, and the largest index that is
+    * not VK_SHADER_UNUSED_KHR. */
+   const uint32_t past[] = {n, n + 1, unused - 1};
+   for (unsigned i = 0; i < ARRAY_SIZE(past); ++i) {
+      for (unsigned slot = 0; slot < 3; ++slot) {
+         struct brl_ray_tracing_group g = valid[4];
+         uint32_t *index = slot == 0   ? &g.recursive_index
+                           : slot == 1 ? &g.ahit_index
+                                       : &g.isec_index;
+         *index = past[i];
+         assert(!brl_rt_group_indices_valid(&g, n));
+         assert(!brl_rt_group_stages_valid(&g, n, stages));
+      }
+   }
+
+   /* No index is in range of an empty stage array. */
+   assert(!brl_rt_group_indices_valid(&valid[0], 0));
+   assert(brl_rt_group_indices_valid(&valid[6], 0));
+
+   /* In range, but a shader of a stage the slot does not take. */
+   const struct brl_ray_tracing_group wrong[] = {
+      {.recursive_index = 3, .ahit_index = unused, .isec_index = unused},
+      {.recursive_index = 4, .ahit_index = unused, .isec_index = unused},
+      {.recursive_index = 2, .ahit_index = 0, .isec_index = unused},
+      {.recursive_index = 2, .ahit_index = 4, .isec_index = unused},
+      {.recursive_index = 2, .ahit_index = 3, .isec_index = 2},
+      {.recursive_index = 2, .ahit_index = 3, .isec_index = 3},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(wrong); ++i) {
+      assert(brl_rt_group_indices_valid(&wrong[i], n));
+      assert(!brl_rt_group_stages_valid(&wrong[i], n, stages));
+   }
+}
+
+static void
+check_null_inputs(void)
+{
+   const struct brl_ray_tracing_group active = {
+      .recursive_index = 0,
+      .ahit_index = VK_SHADER_UNUSED_KHR,
+      .isec_index = VK_SHADER_UNUSED_KHR,
+   };
+   const struct brl_ray_tracing_group empty = {
+      .recursive_index = VK_SHADER_UNUSED_KHR,
+      .ahit_index = VK_SHADER_UNUSED_KHR,
+      .isec_index = VK_SHADER_UNUSED_KHR,
+   };
+   const VkShaderStageFlagBits stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+   const struct brl_rt_stack_sizes sizes = {.raygen = 64};
+   uint32_t max_frame = 0xdeadbeefu;
+
+   assert(!brl_rt_group_from_create_info(
+      NULL, VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR, 0,
+      VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR));
+   assert(!brl_rt_group_indices_valid(NULL, 1));
+   assert(!brl_rt_group_stages_valid(NULL, 1, &stage));
+   assert(!brl_rt_group_stages_valid(&active, 1, NULL));
+   assert(brl_rt_group_stages_valid(&empty, 0, NULL));
+   brl_rt_write_group_handle(NULL, (struct brl_ray_tracing_group_handle){7});
+   assert(brl_rt_pipeline_stack_size(NULL, 2, true) == 0);
+   assert(brl_rt_continuation_stack_size(NULL, 2, true, 16, &max_frame) == 0);
+   assert(max_frame == 0);
+   assert(brl_rt_group_stack_size(NULL, &active,
+                                 VK_SHADER_GROUP_SHADER_GENERAL_KHR, 64) == 0);
+   assert(brl_rt_group_stack_size(&sizes, NULL,
+                                 VK_SHADER_GROUP_SHADER_GENERAL_KHR, 64) == 0);
+   brl_rt_launch_group_count(16, 16, 1, NULL);
+}
+
+static void
+check_stage_bitmask(void)
+{
+   const VkShaderStageFlagBits bad_stages[] = {
+      (VkShaderStageFlagBits)(VK_SHADER_STAGE_RAYGEN_BIT_KHR |
+                              VK_SHADER_STAGE_FRAGMENT_BIT),
+      (VkShaderStageFlagBits)VK_SHADER_STAGE_ALL,
+      (VkShaderStageFlagBits)(VK_SHADER_STAGE_ANY_HIT_BIT_KHR |
+                              VK_SHADER_STAGE_MISS_BIT_KHR),
+      (VkShaderStageFlagBits)(VK_SHADER_STAGE_INTERSECTION_BIT_KHR |
+                              VK_SHADER_STAGE_COMPUTE_BIT),
+      (VkShaderStageFlagBits)0,
+   };
+   const uint32_t n = ARRAY_SIZE(bad_stages);
+   const uint32_t u = VK_SHADER_UNUSED_KHR;
+
+   const struct brl_ray_tracing_group cases[] = {
+      {.recursive_index = 0, .ahit_index = u, .isec_index = u},
+      {.recursive_index = 1, .ahit_index = u, .isec_index = u},
+      {.recursive_index = u, .ahit_index = 2, .isec_index = u},
+      {.recursive_index = u, .ahit_index = u, .isec_index = 3},
+      {.recursive_index = 4, .ahit_index = u, .isec_index = u},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      assert(brl_rt_group_indices_valid(&cases[i], n));
+      assert(!brl_rt_group_stages_valid(&cases[i], n, bad_stages));
+   }
+}
+
+static void
+check_rebase_overflow(void)
+{
+   const uint32_t u = VK_SHADER_UNUSED_KHR;
+   const struct brl_ray_tracing_group src = {
+      .recursive_index = 5,
+      .ahit_index = 0xfffffffeU,
+      .isec_index = u,
+   };
+
+   /* 0xfffffffc + 5 wraps modulo 2^32 to 1; 0xfffffffc + 0xfffffffe wraps to
+    * 0xfffffffa. Neither may become a small in-range index or UNUSED. */
+   const struct brl_ray_tracing_group wrapped =
+      brl_rt_group_rebase(src, 0xfffffffcu);
+   assert(wrapped.recursive_index == u - 1u);
+   assert(wrapped.ahit_index == u - 1u);
+   assert(wrapped.isec_index == u);
+   assert(!brl_rt_group_indices_valid(&wrapped, 16));
+
+   /* Landing exactly on VK_SHADER_UNUSED_KHR (0xffffffff) must also saturate
+    * to u - 1 rather than silently erasing the active shader slot. */
+   const struct brl_ray_tracing_group exact =
+      brl_rt_group_rebase(src, u - 5u);
+   assert(exact.recursive_index == u - 1u);
+   assert(!brl_rt_group_indices_valid(&exact, 16));
+
+   /* Non-overflowing rebase remains exact. */
+   const struct brl_ray_tracing_group normal = {
+      .recursive_index = 2,
+      .ahit_index = 3,
+      .isec_index = u,
+   };
+   const struct brl_ray_tracing_group ok = brl_rt_group_rebase(normal, 10);
+   assert(ok.recursive_index == 12);
+   assert(ok.ahit_index == 13);
+   assert(ok.isec_index == u);
+}
+
+static void
+check_pipeline_stack_overflow(void)
+{
+   /* intersection + any_hit overflow */
+   const struct brl_rt_stack_sizes isec_ovf = {
+      .intersection = 0xc0000000u,
+      .any_hit = 0x80000000u,
+   };
+   assert(brl_rt_pipeline_stack_size(&isec_ovf, 1, false) == UINT32_MAX);
+
+   /* (recursion_depth - 1) * deeper_level overflow */
+   const struct brl_rt_stack_sizes depth_ovf = {
+      .closest_hit = 0x40000000u,
+   };
+   assert(brl_rt_pipeline_stack_size(&depth_ovf, 8, false) == UINT32_MAX);
+
+   /* 31 * callable overflow, only when a callable calls another */
+   const struct brl_rt_stack_sizes call_ovf = {
+      .callable = 0x10000000u,
+   };
+   assert(brl_rt_pipeline_stack_size(&call_ovf, 0, true) == UINT32_MAX);
+   assert(brl_rt_pipeline_stack_size(&call_ovf, 0, false) == 0x10000000u);
+
+   /* total sum overflow */
+   const struct brl_rt_stack_sizes sum_ovf = {
+      .raygen = 0xf0000000u,
+      .miss = 0x20000000u,
+   };
+   assert(brl_rt_pipeline_stack_size(&sum_ovf, 1, false) == UINT32_MAX);
+}
+
+static void
+check_pipeline_stack_callables(void)
+{
+   /* dEQP-VK.subgroups.ballot_broadcast.ray_tracing.subgroupbroadcast_dvec4:
+    * every stage keeps a 4 KiB dvec4[128] array in its frame, and the
+    * callable calls no other callable. */
+   const struct brl_rt_stack_sizes sizes = {
+      .raygen = 4128,
+      .any_hit = 4128,
+      .closest_hit = 4128,
+      .miss = 4096,
+      .intersection = 4128,
+      .callable = 4096,
+   };
+
+   /* raygen + intersection + any-hit + one callable */
+   assert(brl_rt_pipeline_stack_size(&sizes, 1, false) == 16480);
+   /* 31 callables once a callable calls another */
+   assert(brl_rt_pipeline_stack_size(&sizes, 1, true) == 139360);
+   /* every further level adds a closest-hit frame */
+   assert(brl_rt_pipeline_stack_size(&sizes, 3, false) == 16480 + 2 * 4128);
+
+   /* no callable stage, no callable frame */
+   const struct brl_rt_stack_sizes no_callable = {.raygen = 64, .miss = 32};
+   assert(brl_rt_pipeline_stack_size(&no_callable, 1, false) == 96);
+   assert(brl_rt_pipeline_stack_size(&no_callable, 1, true) == 96);
+}
+
+static void
+check_cont_stack_overflow(void)
+{
+   uint32_t max_frame = 0;
+
+   /* align16(0xfffffff1u) wraps to 0 in 32-bit arithmetic. */
+   const struct brl_rt_stack_sizes align_ovf = {
+      .raygen = 0xfffffff1u,
+   };
+   assert(brl_rt_continuation_stack_size(&align_ovf, 0, false, 0, &max_frame) ==
+          UINT32_MAX);
+   assert(max_frame == UINT32_MAX);
+
+   /* traversing_frame + traversal overflow */
+   const struct brl_rt_stack_sizes trav_ovf = {
+      .intersection = 0x70000000u,
+      .any_hit = 0x70000000u,
+   };
+   assert(brl_rt_continuation_stack_size(&trav_ovf, 1, false, 0x70000000u,
+                                        &max_frame) == UINT32_MAX);
+   assert(max_frame == UINT32_MAX);
+
+   /* recursion_depth * (chit_miss + return_record) overflow */
+   const struct brl_rt_stack_sizes rec_ovf = {
+      .closest_hit = 0x20000000u,
+   };
+   assert(brl_rt_continuation_stack_size(&rec_ovf, 16, false, 0, &max_frame) ==
+          UINT32_MAX);
+   assert(max_frame == 0x20000000u);
+
+   /* 31 * (callable + return_record) overflow */
+   const struct brl_rt_stack_sizes call_ovf = {
+      .callable = 0x10000000u,
+   };
+   assert(brl_rt_continuation_stack_size(&call_ovf, 1, true, 0, &max_frame) ==
+          UINT32_MAX);
+   assert(max_frame == 0x10000000u);
+}
+
+static void
+check_cont_null_max_frame(void)
+{
+   const struct brl_rt_stack_sizes sizes = {
+      .raygen = 48,
+      .closest_hit = 32,
+      .miss = 16,
+   };
+   uint32_t leaf = 0;
+   const uint32_t with_ptr =
+      brl_rt_continuation_stack_size(&sizes, 2, false, 0, &leaf);
+   const uint32_t without_ptr =
+      brl_rt_continuation_stack_size(&sizes, 2, false, 0, NULL);
+   assert(with_ptr > 0);
+   assert(without_ptr == with_ptr);
+}
+
+static void
+check_total_scratch_overflow(void)
+{
+   uint32_t base = 0xdeadbeefu, total = 0xdeadbeefu;
+
+   /* Saturated UINT32_MAX stack plus existing scratch must be rejected instead
+    * of wrapping around 32-bit addition. */
+   assert(!brl_rt_total_scratch_size(64, UINT32_MAX, false, &base, &total));
+   assert(base == 0xdeadbeefu && total == 0xdeadbeefu);
+   assert(!brl_rt_total_scratch_size(0, UINT32_MAX, false, &base, &total));
+   assert(!brl_rt_total_scratch_size(0x80000000u, 0x80000000u, false, &base,
+                                    &total));
+   assert(!brl_rt_total_scratch_size(UINT32_MAX - 7u, 16, true, &base, &total));
+   assert(!brl_rt_total_scratch_size(UINT32_MAX - 16u, 32, true, &base, &total));
+
+   /* Valid aligned and unaligned combinations succeed without wraparound. */
+   assert(brl_rt_total_scratch_size(17, 64, true, &base, &total));
+   assert(base == 32 && total == 96);
+   assert(brl_rt_total_scratch_size(17, 64, false, &base, &total));
+   assert(base == 17 && total == 81);
+   assert(brl_rt_total_scratch_size(0x80000000u, 0x7ffffffeu, false, NULL, NULL));
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc > 1) {
+      if (!strcmp(argv[1], "--check-null-inputs"))
+         check_null_inputs();
+      else if (!strcmp(argv[1], "--check-stage-bitmask"))
+         check_stage_bitmask();
+      else if (!strcmp(argv[1], "--check-rebase-overflow"))
+         check_rebase_overflow();
+      else if (!strcmp(argv[1], "--check-pipeline-stack-overflow"))
+         check_pipeline_stack_overflow();
+      else if (!strcmp(argv[1], "--check-pipeline-stack-callables"))
+         check_pipeline_stack_callables();
+      else if (!strcmp(argv[1], "--check-cont-stack-overflow"))
+         check_cont_stack_overflow();
+      else if (!strcmp(argv[1], "--check-cont-null-max-frame"))
+         check_cont_null_max_frame();
+      else if (!strcmp(argv[1], "--check-total-scratch-overflow"))
+         check_total_scratch_overflow();
+      else {
+         fprintf(stderr, "unknown option: %s\n", argv[1]);
+         return 2;
+      }
+      return 0;
+   }
+
+   check_group_validation();
+   check_null_inputs();
+   check_stage_bitmask();
+   check_rebase_overflow();
+   check_pipeline_stack_overflow();
+   check_pipeline_stack_callables();
+   check_cont_stack_overflow();
+   check_cont_null_max_frame();
+   check_total_scratch_overflow();
+
    /* Zero dimensions produce zero workgroups on the zero axis. */
    check_groups(0, 0, 0, 0, 0, 0);
    check_groups(0, 1080, 1, 0, 270, 1);

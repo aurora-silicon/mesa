@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: MIT
  */
 #include "agx_test.h"
+#include <cmath>
+#include <cstring>
 #include <gtest/gtest.h>
 
 TEST(SignedZeroFMA, PreservesProductSignAndAddendModifiers)
@@ -110,7 +112,7 @@ TEST(SignedZeroFMA, KeepsNativeModifierShapes)
          I = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32), agx_neg(x),
                          agx_immediate(64), h);
          break;
-      case 4: /* fma(2.0, -x, 1.0): two minifloats, still materialized */
+      case 4: /* fma(2.0, -x, 1.0): two minifloats, the sign folds */
          I = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32), agx_immediate(64),
                          agx_neg(x), agx_immediate(48));
          keep = false;
@@ -127,6 +129,89 @@ TEST(SignedZeroFMA, KeepsNativeModifierShapes)
          modified |= I->src[s].abs || I->src[s].neg;
       EXPECT_EQ(modified, keep) << mode;
       ralloc_free(mem);
+   }
+}
+
+/* fma(-x, #k, #c) and fma(#k, -x, #c) take the negation in the minifloat
+ * multiplier's sign bit, fma(x, #-k, #c): no sign bit is materialized and no
+ * XOR is emitted. For -|x| only the absolute value is still materialized. The
+ * two forms give the same bits for every x. */
+TEST(SignedZeroFMA, NegatedMultiplicandFoldsIntoImmediate)
+{
+   struct {
+      enum agx_chip chip;
+      enum agx_isa_encoding encoding;
+   } parts[] = {
+      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B},
+      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C},
+   };
+   const float xs[] = {0.0f, -0.0f, 1.5f, -3.0f, 1e-40f, -1e-40f,
+                       3.4e38f, INFINITY, -INFINITY};
+   for (auto part : parts) {
+      for (unsigned k : {0x00u, 0x80u, 0x30u, 0x40u, 0xb0u, 0x7fu, 0xffu}) {
+         for (bool swap : {false, true}) {
+            for (bool absolute : {false, true}) {
+               SCOPED_TRACE(part.chip);
+               SCOPED_TRACE(k);
+               SCOPED_TRACE(swap);
+               SCOPED_TRACE(absolute);
+               void *mem = ralloc_context(NULL);
+               agx_builder *b = agx_test_builder(mem);
+               agx_shader_key key = {};
+               key.dev.chip = part.chip;
+               key.dev.encoding = part.encoding;
+               b->shader->key = &key;
+               agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+               agx_index mx = agx_neg(absolute ? agx_abs(x) : x);
+               agx_instr *I = agx_ffma_to(
+                  b, agx_temp(b->shader, AGX_SIZE_32),
+                  swap ? agx_immediate(k) : mx, swap ? mx : agx_immediate(k),
+                  agx_immediate(0x30) /* 1.0 */);
+               agx_lower_agx3_fma_sources(b->shader);
+
+               const unsigned r = swap ? 1 : 0;
+               ASSERT_EQ(I->op, AGX_OPCODE_FFMA);
+               EXPECT_FALSE(I->src[r].neg);
+               EXPECT_FALSE(I->src[r].abs);
+               if (!absolute) {
+                  EXPECT_EQ(I->src[r].type, AGX_INDEX_NORMAL);
+                  EXPECT_EQ(I->src[r].value, x.value);
+               }
+               EXPECT_EQ(I->src[1 - r].type, AGX_INDEX_IMMEDIATE);
+               EXPECT_EQ(I->src[1 - r].value, k ^ 0x80);
+               EXPECT_EQ(I->src[2].type, AGX_INDEX_IMMEDIATE);
+               EXPECT_EQ(I->src[2].value, 0x30u);
+
+               unsigned mov_imm = 0, bitop = 0, others = 0;
+               agx_foreach_instr_global(b->shader, J) {
+                  if (J == I)
+                     continue;
+                  if (J->op == AGX_OPCODE_MOV_IMM) {
+                     EXPECT_EQ(J->imm, UINT32_C(0x7fffffff));
+                     mov_imm++;
+                  } else if (J->op == AGX_OPCODE_BITOP) {
+                     EXPECT_EQ(J->truth_table, 0x8u);
+                     bitop++;
+                  } else {
+                     others++;
+                  }
+               }
+               EXPECT_EQ(mov_imm, absolute ? 1u : 0u);
+               EXPECT_EQ(bitop, absolute ? 1u : 0u);
+               EXPECT_EQ(others, 0u);
+
+               const float pk = agx_minifloat_decode(k);
+               const float nk = agx_minifloat_decode(k ^ 0x80);
+               for (float v : xs) {
+                  const float a = absolute ? fabsf(v) : v;
+                  const float want = fmaf(-a, pk, 1.0f);
+                  const float got = fmaf(a, nk, 1.0f);
+                  EXPECT_EQ(memcmp(&want, &got, sizeof(want)), 0) << v;
+               }
+               ralloc_free(mem);
+            }
+         }
+      }
    }
 }
 
@@ -205,7 +290,8 @@ TEST(SignedZeroFMA, AGX3CKeepsHalfRegisterOperands)
 
                   const bool keep = part.encoding == AGX_ISA_ENCODING_AGX3B
                                        ? (dest_size == 32 && !modified)
-                                       : (part.keeps && !modified && readers == 1);
+                                       : (part.keeps && !modified &&
+                                          (dest_size == 32 || readers == 1));
                   unsigned count = 0;
                   agx_foreach_instr_global(b->shader, K)
                      count++;
@@ -230,14 +316,67 @@ TEST(SignedZeroFMA, AGX3CKeepsHalfRegisterOperands)
    }
 }
 
-/* An FFMA that takes one half value in several slots reads it once: alone it
- * is widened, while two such FFMAs keep it in its half register. */
+/* An FFMA that takes one half value in several slots reads it once: for
+ * 16-bit destinations (where the all-scalar F32 fast path does not apply),
+ * alone it is widened while two such FFMAs keep it in its half register; for
+ * unmodified all-scalar 32-bit FFMAs, AGX3C keeps half GPRs native even for
+ * a single FFMA. */
 TEST(SignedZeroFMA, AGX3CCountsEachFFMAOnce)
 {
-   for (unsigned slots : {3u, 5u, 6u, 7u}) {
-      for (unsigned nr_ffma : {1u, 2u}) {
-         SCOPED_TRACE(slots);
-         SCOPED_TRACE(nr_ffma);
+   for (unsigned dest_size : {16u, 32u}) {
+      for (unsigned slots : {3u, 5u, 6u, 7u}) {
+         for (unsigned nr_ffma : {1u, 2u}) {
+            SCOPED_TRACE(dest_size);
+            SCOPED_TRACE(slots);
+            SCOPED_TRACE(nr_ffma);
+            void *mem = ralloc_context(NULL);
+            agx_builder *b = agx_test_builder(mem);
+            agx_shader_key key = {};
+            key.dev.chip = AGX_CHIP_G17C;
+            key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+            b->shader->key = &key;
+            agx_index h = agx_temp(b->shader, AGX_SIZE_16);
+            const enum agx_size dsize =
+               dest_size == 16 ? AGX_SIZE_16 : AGX_SIZE_32;
+            agx_instr *F[2] = {NULL, NULL};
+            for (unsigned f = 0; f < nr_ffma; ++f) {
+               agx_index src[3];
+               for (unsigned s = 0; s < 3; ++s) {
+                  src[s] = (slots & BITFIELD_BIT(s))
+                              ? h
+                              : agx_temp(b->shader, AGX_SIZE_32);
+               }
+               F[f] = agx_ffma_to(b, agx_temp(b->shader, dsize), src[0], src[1],
+                                  src[2]);
+            }
+            agx_lower_agx3_fma_sources(b->shader);
+            const bool expect_half = dest_size == 32 || nr_ffma == 2;
+            for (unsigned f = 0; f < nr_ffma; ++f) {
+               for (unsigned s = 0; s < 3; ++s) {
+                  if (slots & BITFIELD_BIT(s)) {
+                     EXPECT_EQ(F[f]->src[s].size,
+                               expect_half ? AGX_SIZE_16 : AGX_SIZE_32)
+                        << f << "/" << s;
+                  }
+               }
+            }
+            ralloc_free(mem);
+         }
+      }
+   }
+}
+
+/* Legalization runs twice. A reader whose full register operand is modified
+ * widens the half value, so on the second run it no longer counts: for 16-bit
+ * destinations, one remaining reader is widened too while two keep the half
+ * register; for unmodified all-scalar 32-bit FFMAs, plain readers keep the
+ * half register even when only one remains. */
+TEST(SignedZeroFMA, AGX3CHalfOperandsAfterTwoLegalizations)
+{
+   for (unsigned dest_size : {16u, 32u}) {
+      for (unsigned plain_readers : {1u, 2u}) {
+         SCOPED_TRACE(dest_size);
+         SCOPED_TRACE(plain_readers);
          void *mem = ralloc_context(NULL);
          agx_builder *b = agx_test_builder(mem);
          agx_shader_key key = {};
@@ -245,71 +384,34 @@ TEST(SignedZeroFMA, AGX3CCountsEachFFMAOnce)
          key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
          b->shader->key = &key;
          agx_index h = agx_temp(b->shader, AGX_SIZE_16);
-         agx_instr *F[2] = {NULL, NULL};
-         for (unsigned f = 0; f < nr_ffma; ++f) {
-            agx_index src[3];
-            for (unsigned s = 0; s < 3; ++s) {
-               src[s] = (slots & BITFIELD_BIT(s))
-                           ? h
-                           : agx_temp(b->shader, AGX_SIZE_32);
-            }
-            F[f] = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32), src[0],
-                               src[1], src[2]);
+         const enum agx_size dsize =
+            dest_size == 16 ? AGX_SIZE_16 : AGX_SIZE_32;
+         agx_instr *plain[2] = {NULL, NULL};
+         for (unsigned f = 0; f < plain_readers; ++f) {
+            plain[f] = agx_ffma_to(b, agx_temp(b->shader, dsize), h,
+                                   agx_temp(b->shader, AGX_SIZE_32),
+                                   agx_temp(b->shader, AGX_SIZE_32));
          }
+         agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *modified =
+            agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32), h, agx_neg(x),
+                        agx_temp(b->shader, AGX_SIZE_32));
+
          agx_lower_agx3_fma_sources(b->shader);
-         for (unsigned f = 0; f < nr_ffma; ++f) {
-            for (unsigned s = 0; s < 3; ++s) {
-               if (slots & BITFIELD_BIT(s)) {
-                  EXPECT_EQ(F[f]->src[s].size,
-                            nr_ffma == 2 ? AGX_SIZE_16 : AGX_SIZE_32)
-                     << f << "/" << s;
-               }
-            }
+         agx_lower_agx3_fma_sources(b->shader);
+
+         EXPECT_EQ(modified->src[0].size, AGX_SIZE_32);
+         EXPECT_TRUE(modified->src[1].neg);
+         const bool expect_half = dest_size == 32 || plain_readers == 2;
+         for (unsigned f = 0; f < plain_readers; ++f) {
+            EXPECT_EQ(plain[f]->src[0].size,
+                      expect_half ? AGX_SIZE_16 : AGX_SIZE_32)
+               << f;
+            if (expect_half)
+               EXPECT_EQ(plain[f]->src[0].value, h.value) << f;
          }
          ralloc_free(mem);
       }
-   }
-}
-
-/* Legalization runs twice. A reader whose full register operand is modified
- * widens the half value, so on the second run it no longer counts: with one
- * other reader, that reader is widened too; with two, they keep the half
- * register beside the modified reader's widened copy. */
-TEST(SignedZeroFMA, AGX3CHalfOperandsAfterTwoLegalizations)
-{
-   for (unsigned plain_readers : {1u, 2u}) {
-      SCOPED_TRACE(plain_readers);
-      void *mem = ralloc_context(NULL);
-      agx_builder *b = agx_test_builder(mem);
-      agx_shader_key key = {};
-      key.dev.chip = AGX_CHIP_G17C;
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      b->shader->key = &key;
-      agx_index h = agx_temp(b->shader, AGX_SIZE_16);
-      agx_instr *plain[2] = {NULL, NULL};
-      for (unsigned f = 0; f < plain_readers; ++f) {
-         plain[f] = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32), h,
-                                agx_temp(b->shader, AGX_SIZE_32),
-                                agx_temp(b->shader, AGX_SIZE_32));
-      }
-      agx_index x = agx_temp(b->shader, AGX_SIZE_32);
-      agx_instr *modified =
-         agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32), h, agx_neg(x),
-                     agx_temp(b->shader, AGX_SIZE_32));
-
-      agx_lower_agx3_fma_sources(b->shader);
-      agx_lower_agx3_fma_sources(b->shader);
-
-      EXPECT_EQ(modified->src[0].size, AGX_SIZE_32);
-      EXPECT_TRUE(modified->src[1].neg);
-      for (unsigned f = 0; f < plain_readers; ++f) {
-         EXPECT_EQ(plain[f]->src[0].size,
-                   plain_readers == 2 ? AGX_SIZE_16 : AGX_SIZE_32)
-            << f;
-         if (plain_readers == 2)
-            EXPECT_EQ(plain[f]->src[0].value, h.value) << f;
-      }
-      ralloc_free(mem);
    }
 }
 

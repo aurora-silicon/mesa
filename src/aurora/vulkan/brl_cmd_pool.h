@@ -9,6 +9,7 @@
 
 #include "brl_private.h"
 #include "util/macros.h"
+#include "aurora/lib/agx_chip_caps.h"
 #include "aurora/lib/agx_device.h"
 #include "util/cache_ops.h"
 
@@ -17,6 +18,7 @@
 #define BRL_CMD_BO_SIZE     1024 * 128
 #define BRL_CMD_POOL_BO_MAX 32
 #define BRL_G17P_CMD_POOL_MAIN_BO_MAX 256
+#define BRL_CMD_POOL_PUSH_SET_CACHE_MAX 8u
 
 /* A recording with no recycled BO starts each uploader on a span of a shared
  * slab: one tile upload writes under 8 KiB in total, and a whole BO per
@@ -47,12 +49,36 @@ brl_cmd_span_bucket_for_size(uint32_t size)
                                           : BRL_CMD_SPAN_BUCKET_SMALL;
 }
 
+/*
+ * How many free spans a pool keeps. Spans only exist where command memory is
+ * cached (brl_g17p_cached_cmd_memory()), so the chip is not checked here; this
+ * does not change the whole-BO recycle cap (max_free in brl_cmd_pool.c).
+ * Every native span is 16 KiB (or 64 KiB for stream spans), so keeping up to
+ * BRL_G17P_CMD_POOL_MAIN_BO_MAX USC spans costs at most 4 MiB of low VA (one
+ * BRL_CMD_SLAB_MAX_SIZE slab, matching brl_cmd_pool_ioto_span_cache_max()) while
+ * avoiding per-reset dev->vdm.lock churn on multi-buffer command pools.
+ */
+/*
+ * How many free whole BOs a pool keeps. Under virtio every BO is an external
+ * object, which the host kernel locks on every submit: keep virtio pools
+ * bounded while letting native pools retain both MAIN and ROOT BOs up to
+ * BRL_G17P_CMD_POOL_MAIN_BO_MAX without bouncing through agx_bo_cache.
+ */
+static inline unsigned
+brl_cmd_pool_bo_cache_max(const struct agx_device *dev,
+                         enum brl_cmd_bo_type type)
+{
+   return !dev->is_virtio &&
+             (type == BRL_CMD_BO_MAIN || type == BRL_CMD_BO_ROOT)
+             ? BRL_G17P_CMD_POOL_MAIN_BO_MAX
+             : BRL_CMD_POOL_BO_MAX;
+}
+
 static inline unsigned
 brl_cmd_pool_span_cache_max(const struct agx_device *dev,
-                           enum brl_cmd_bo_type type)
+                           UNUSED enum brl_cmd_bo_type type)
 {
-   return agx_chip_native_or_m5(dev->chip) && !dev->is_virtio &&
-             (type == BRL_CMD_BO_MAIN || type == BRL_CMD_BO_ROOT)
+   return !dev->is_virtio
              ? BRL_G17P_CMD_POOL_MAIN_BO_MAX
              : BRL_CMD_POOL_BO_MAX;
 }
@@ -60,7 +86,7 @@ brl_cmd_pool_span_cache_max(const struct agx_device *dev,
 static inline unsigned
 brl_cmd_pool_ioto_span_cache_max(const struct agx_device *dev)
 {
-   return agx_chip_native_or_m5(dev->chip) && !dev->is_virtio
+   return !dev->is_virtio
              ? BRL_G17P_CMD_POOL_MAIN_BO_MAX
              : BRL_CMD_POOL_BO_MAX;
 }
@@ -80,6 +106,14 @@ struct brl_cmd_bo {
    /* What this object owns: all of bo, or span of a device slab. */
    uint64_t addr;
    uint32_t size;
+   /* High-water written byte extent in this recording (<= size). Recorded when
+    * an uploader switches away from or burns this BO so cache publication does
+    * not clean unwritten tail bytes of retired BOs. */
+   uint32_t used_size;
+   /* Deferred contiguous root-upload dirty range [dirty_start, dirty_end)
+    * inside BRL_CMD_BO_ROOT BOs; inline-flushed hole uploads do not widen it. */
+   uint32_t dirty_start;
+   uint32_t dirty_end;
    struct brl_vdm_allocation *span;
 
    /* Full VA of the G17P VDM alias in the architectural user window. */
@@ -87,6 +121,11 @@ struct brl_cmd_bo {
 
    /* This recording allocated the BO only through uploader.streams. */
    bool stream_only;
+
+   /* At least one control stream referencing this BO was linked (chained or
+    * indirect jump), so brl_cmd_bo_clean_unlinked_streams() cannot derive its
+    * live written range solely from unlinked control_streams entries. */
+   bool stream_linked;
 
    /** Link in a matching command-pool or command-buffer BO list. */
    struct list_head link;
@@ -100,23 +139,28 @@ struct brl_vdm_allocation {
    uint64_t addr;
    uint64_t alias;
    uint64_t size;
+   /* High-water written byte extent in this recording (<= size). */
+   uint32_t used_size;
 };
 
 struct agx_device;
 struct agx_ptr;
 struct brl_device;
 
-/* G17P command-buffer memory (main/USC pools, VDM slabs, Ioto arenas) is
- * CPU-cached; recording cleans what it wrote before submission
- * (brl_cmd_buffer_publish_cached_uploads()). */
+/* Command-buffer memory (main/USC/root pools, VDM slabs, Ioto arenas) is
+ * CPU-cached on single-die AGX3 chips; recording cleans what it wrote before
+ * submission (brl_cmd_buffer_publish_cached_uploads()). */
 static inline bool
 brl_g17p_cached_cmd_memory(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G17P && util_has_cache_ops();
+   return agx_chip_is_agx3_single_die(dev->chip) && util_has_cache_ops();
 }
 
 struct brl_cmd_pool;
+struct brl_push_descriptor_set;
 
+void brl_cmd_pool_clean_vdm_range(const struct brl_vdm_allocation *allocation,
+                                 size_t size);
 void brl_cmd_pool_clean_vdm(const struct brl_vdm_allocation *allocation);
 
 /* A VDM record's pointer is 40 bits and hardware reads bit 39 as the UAT
@@ -136,6 +180,10 @@ brl_g17p_vdm_low_window_enabled(const struct agx_device *dev)
 struct brl_cmd_pool {
    struct vk_command_pool vk;
 
+   /** Intrusive list of non-pristine command buffers (linked on Begin,
+    * unlinked on reset or destroy) so ResetCommandPool(..., 0) is O(dirty). */
+   struct list_head dirty_cmds;
+
    /** Recyclable brl_cmd_bo lists, kept separate by mapping and VA policy. */
    struct list_head free_bos[BRL_CMD_BO_TYPE_COUNT];
    uint32_t num_free_bos[BRL_CMD_BO_TYPE_COUNT];
@@ -148,9 +196,12 @@ struct brl_cmd_pool {
    /** Recyclable VDM spans (BRL_CMD_SLAB_VDM, BRL_G17P_VDM_UPLOAD_CHUNK_SIZE). */
    struct list_head free_vdm_spans;
    uint32_t num_free_vdm_spans;
-   /** Recyclable control-stream descriptors with warm scissor/depth_bias storage. */
+   /** Recyclable control-stream descriptors with warm dynarray storage. */
    struct list_head free_cs;
    uint32_t num_free_cs;
+   /** Recyclable push-descriptor staging buffers (16 KiB each). */
+   struct brl_push_descriptor_set *free_push_sets[BRL_CMD_POOL_PUSH_SET_CACHE_MAX];
+   uint32_t num_free_push_sets;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(brl_cmd_pool, vk.base, VkCommandPool,
@@ -207,14 +258,21 @@ struct brl_cmd_pending;
 struct brl_queue;
 void brl_cmd_pending_init(struct brl_device *dev);
 VkResult brl_cmd_pending_begin(struct brl_device *dev, unsigned chunks,
-                               struct agx_bo *const *extra_bos,
-                               unsigned extra_bo_count,
-                               struct brl_cmd_pending **out);
+                              struct agx_bo *const *extra_bos,
+                              unsigned extra_bo_count,
+                              struct brl_queue *reap_queue,
+                              bool *reap_done_valid, uint64_t *reap_done,
+                              bool already_reaped,
+                              struct brl_cmd_pending **out);
 uint32_t brl_cmd_pending_signal(struct brl_cmd_pending *pending);
+void brl_cmd_pending_untried(struct brl_cmd_pending *pending);
 void brl_cmd_pending_end(struct brl_device *dev, struct brl_cmd_pending *pending,
                         struct brl_queue *queue, VkResult result);
 void brl_cmd_pending_retain_lost(struct brl_device *dev,
                                 struct brl_cmd_buffer *cmd);
+void brl_cmd_pending_reap_cached(struct brl_device *dev,
+                                const struct brl_queue *cached_queue,
+                                bool *cached_valid, uint64_t *cached_done);
 void brl_cmd_pending_reap(struct brl_device *dev);
 void brl_cmd_pending_finish_queue(struct brl_device *dev, struct brl_queue *queue);
 void brl_cmd_pending_finish(struct brl_device *dev);

@@ -40,12 +40,22 @@ extern "C" {
  * carry compute-pair state in a third variant byte. AGX3 moves to 51 and
  * classic to 39 when compute-pair binaries also carry the producer state
  * needed to compile fused variants, and to 52 / 40 when compute shaders
- * carry their proven submit-pack loop bounds. */
-#define BRL_AGX3_SHADER_BINARY_VERSION 52u
-#define BRL_CLASSIC_SHADER_BINARY_VERSION 40u
+ * carry their proven submit-pack loop bounds. AGX3, classic and AGX2
+ * move to 55 / 42 / 40 when tiled Sobel binaries gain an optional fused
+ * Sobel + Canny NMS payload. AGX3 and classic move to 56 / 43 for the
+ * optional depth-only fragment main, and to 57 / 44 when payloads carry
+ * the compute root prefix (AGX2 moves to 41). AGX3 moves to 58 when M5
+ * shaders carry lazy sparse-buffer specialization state in variant_flags4.
+ * AGX3 and classic move to 59 / 45 when GEN1 mesh shaders read mesh_launch
+ * from rodata at (agx3_root_uniform - 4) and enable mesh uniform DMA. AGX3,
+ * classic and AGX2 move to 60 / 46 / 42 when twin sources carry the line
+ * stipple mode and vertex shaders may carry a software vertex source. */
+#define BRL_AGX3_SHADER_BINARY_VERSION 60u
+#define BRL_CLASSIC_SHADER_BINARY_VERSION 46u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
- * and per-pipeline vertex input robustness in brl_shader_info.vs. */
-#define BRL_AGX2_SHADER_BINARY_VERSION 38u
+ * per-pipeline vertex input robustness in brl_shader_info.vs, the compute
+ * root prefix, and the line stipple mode of twin sources. */
+#define BRL_AGX2_SHADER_BINARY_VERSION 42u
 
 static inline uint32_t
 brl_shader_binary_version(enum agx_chip chip)

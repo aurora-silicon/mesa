@@ -15,7 +15,7 @@ struct brl_host_as_staging {
 bool brl_host_as_stage_layout(const VkAccelerationStructureGeometryKHR *g,
    const VkAccelerationStructureBuildRangeInfoKHR *r,
    struct brl_host_as_staging *layout, uint64_t *offset);
-void brl_host_as_stage_geometries(uint32_t count,
+bool brl_host_as_stage_geometries(uint32_t count,
    VkAccelerationStructureGeometryKHR *geometries,
    VkAccelerationStructureBuildRangeInfoKHR *ranges,
    const struct brl_host_as_staging *layouts,

@@ -25,12 +25,33 @@ _Static_assert(AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE ==
 _Static_assert(AGX3_G17P_NATIVE_INDIRECT_COMPUTE_DISPATCH_SIZE == 72,
                "G17P indirect dispatch must cover the 44+28-byte pair");
 
+static bool
+spans_overlap(const void *a, size_t a_size, const void *b, size_t b_size)
+{
+   if (a_size == 0 || b_size == 0)
+      return false;
+
+   const uintptr_t a_start = (uintptr_t)a;
+   const uintptr_t b_start = (uintptr_t)b;
+   const uintptr_t a_end =
+      a_size > UINTPTR_MAX - a_start ? UINTPTR_MAX : a_start + a_size;
+   const uintptr_t b_end =
+      b_size > UINTPTR_MAX - b_start ? UINTPTR_MAX : b_start + b_size;
+   return a_start < b_end && b_start < a_end;
+}
+
 bool
 agx3_compute_program_prepare(const struct agx3_compute_program_desc *desc,
                              void *output, size_t capacity, size_t *written,
                              struct agx3_compute_program *program)
 {
    if (!desc || !output || !written || !program ||
+       spans_overlap(output, capacity, desc, sizeof(*desc)) ||
+       (desc->body &&
+        spans_overlap(output, capacity, desc->body, desc->body_size)) ||
+       spans_overlap(output, capacity, program, sizeof(*program)) ||
+       spans_overlap(output, capacity, written, sizeof(*written)) ||
+       spans_overlap(program, sizeof(*program), written, sizeof(*written)) ||
        desc->profile.chip != desc->chip ||
        !agx3_cdm_direct_launch_target_grounded(desc->chip))
       return false;
@@ -129,10 +150,16 @@ agx3_m5_native_compute_program_bind(
    const struct agx3_g17p_native_compute_program_desc *desc,
    struct agx3_compute_program *program)
 {
-   if (!agx_chip_g17_m5(chip))
+   if (!agx_chip_g17_m5(chip) || !desc ||
+       (desc->ordering_memory_scope &&
+        !agx3_cdm_barrier_flush_memory_flags(chip, 0)))
       return false;
 
-   return agx3_hal300_native_compute_program_bind(chip, true, desc, program);
+   if (!agx3_hal300_native_compute_program_bind(chip, true, desc, program))
+      return false;
+
+   program->ordering_memory_scope = desc->ordering_memory_scope;
+   return true;
 }
 
 static bool
@@ -150,7 +177,7 @@ agx3_g17p_native_compute_launch_pack(
        program->program_va == 0 ||
        program->program_va > UINT64_C(0xffffffffffff) ||
        (program->program_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
-       program->launch_template.word0 >= (UINT32_C(1) << 29) ||
+       program->launch_template.word0 >= (UINT32_C(1) << 27) ||
        program->launch_template.word1 >= (UINT32_C(1) << 22) ||
        grid->dimensions == 0 || grid->dimensions > 3 ||
        grid->g15x_has_multiple_agcs)
@@ -168,11 +195,15 @@ agx3_g17p_native_compute_launch_pack(
          return false;
    }
 
-   /* The G15 firmware (T6030, RTKit 2419) parses the older launch layout:
+   /* Legacy G15 firmware (T6030, RTKit 2419) parses the older launch layout:
     * word 1 carries VA[47:32] in its high half, word 2 VA >> 6 and word 3
     * the bare control 0x40.  There is no room for template word 1, and the
-    * template's subkernel bit stays set for one-dimensional grids too. */
-   if (agx_chip_native_g15(program->chip)) {
+    * template's subkernel bit stays set for one-dimensional grids too.
+    * G15 whose firmware reports DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH
+    * (27.2) takes the HAL200 layout below; J615
+    * runs every launch in it, including ones that carry thread-invariant
+    * spill. */
+   if (agx_chip_native_g15(program->chip) && !program->g15_hal200_launch) {
       if (program->launch_template.word1 != 0)
          return false;
 
@@ -196,6 +227,7 @@ agx3_g17p_native_compute_launch_pack(
     * hard-coded -- see the note on the store below. */
    uint32_t word0 = program->launch_template.word0;
    if ((agx_chip_native_hal200(program->chip) ||
+        program->g15_hal200_launch ||
         program->m5_native_compute_live_bound) &&
        global_size[1] < 2 && global_size[2] < 2)
       word0 &= UINT32_C(0xfff1ffff);
@@ -308,7 +340,8 @@ agx3_m5_native_compute_dispatch_append(
    const struct agx3_cdm_barrier_info barrier = {
       .chip = program->chip,
       .flags = barrier_flags,
-      .flush_memory = barrier_flags == 5,
+      .flush_memory = barrier_flags == 5 ||
+                      (barrier_flags == 0 && program->ordering_memory_scope),
    };
    return agx3_native_compute_dispatch_append_common(program, grid, &barrier,
                                                      sink);
@@ -342,12 +375,14 @@ agx3_hal300_native_indirect_append(const struct agx3_compute_program *program,
    const size_t launch = local_size
                             ? AGX3_G17G_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE
                             : AGX3_G17G_NATIVE_INDIRECT_LOCAL_LAUNCH_SIZE;
+   const uint64_t grid_size_B = local_size ? 12u : 24u;
    uint8_t staged[AGX3_G17G_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE +
                   AGX3_CDM_BARRIER_SIZE] = {0};
-   if (!program->program_va ||
+   if (!program || !program->program_va ||
        program->program_va > UINT64_C(0xffffffffffff) ||
        (program->program_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
-       !grid_va || grid_va >= (UINT64_C(1) << 48) || (grid_va & 3) != 0 ||
+       !grid_va || grid_va > (UINT64_C(1) << 48) - grid_size_B ||
+       (grid_va & 3) != 0 ||
        program->launch_template.word0 >= (UINT32_C(1) << 27) ||
        program->launch_template.word1 >= (UINT32_C(1) << 22) || !sink ||
        !sink->data || sink->length > sink->capacity ||
@@ -425,7 +460,10 @@ agx3_m5_native_indirect_dispatch_append(
       program,
       local_size ? AGX3_G17G_NATIVE_INDIRECT_GROUPS_MODE
                  : AGX3_G17G_NATIVE_INDIRECT_LOCAL_MODE,
-      grid_va, local_size, barrier_flags, barrier_flags == 5, sink);
+      grid_va, local_size, barrier_flags,
+      barrier_flags == 5 ||
+         (barrier_flags == 0 && program->ordering_memory_scope),
+      sink);
 }
 
 /* The six-word indirect launch.  Words 0..3 are the same program header the
@@ -448,7 +486,7 @@ agx3_g17p_native_indirect_launch_pack(
        !program->g17p_native_compute_live_bound || program->program_va == 0 ||
        program->program_va > UINT64_C(0xffffffffffff) ||
        (program->program_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
-       !geometry_va || geometry_va >= (UINT64_C(1) << 48) ||
+       !geometry_va || geometry_va > (UINT64_C(1) << 48) - 24u ||
        (geometry_va & 3) != 0 ||
        program->launch_template.word0 >= (UINT32_C(1) << 27) ||
        program->launch_template.word1 >= (UINT32_C(1) << 22))
@@ -497,6 +535,25 @@ agx3_g17p_native_indirect_compute_launch_append(
 }
 
 bool
+agx3_g17p_native_indirect_compute_launch_append_bare(
+   const struct agx3_compute_program *program, uint64_t geometry_va,
+   struct agx3_compute_dispatch_sink *sink)
+{
+   if (!sink || (sink->capacity != 0 && !sink->data) ||
+       sink->length > sink->capacity ||
+       AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE > sink->capacity - sink->length)
+      return false;
+
+   uint8_t staged[AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE];
+   if (!agx3_g17p_native_indirect_launch_pack(program, geometry_va, staged))
+      return false;
+
+   memcpy(sink->data + sink->length, staged, sizeof(staged));
+   sink->length += sizeof(staged);
+   return true;
+}
+
+bool
 agx3_g17p_native_indirect_compute_dispatch_append(
    const struct agx3_compute_program *program,
    const struct agx3_g17p_native_indirect_dispatch *dispatch,
@@ -507,15 +564,19 @@ agx3_g17p_native_indirect_compute_dispatch_append(
        agx3_native_indirect_compute_dispatch_size(program->chip) >
           sink->capacity - sink->length ||
        !agx_chip_native_indirect_compute(program->chip) ||
+       dispatch->helper_program->chip != program->chip ||
        !program->g17p_native_compute_live_bound || program->program_va == 0 ||
        program->program_va > UINT64_C(0xffffffffffff) ||
        (program->program_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
-       !dispatch->geometry_va || dispatch->geometry_va >= (UINT64_C(1) << 48) ||
+       !dispatch->geometry_va ||
+       dispatch->geometry_va > (UINT64_C(1) << 48) - 24u ||
        (dispatch->geometry_va & 3) != 0 ||
        program->launch_template.word0 >= (UINT32_C(1) << 27) ||
        dispatch->helper_program->launch_template.word0 >=
           (UINT32_C(1) << 27) ||
-       program->launch_template.word1 >= (UINT32_C(1) << 22))
+       program->launch_template.word1 >= (UINT32_C(1) << 22) ||
+       dispatch->helper_program->launch_template.word1 >=
+          (UINT32_C(1) << 22))
       return false;
 
    uint8_t staged[AGX3_NATIVE_INDIRECT_COMPUTE_DISPATCH_MAX_SIZE] = {0};
@@ -569,7 +630,11 @@ agx3_g17s_minimal_compute_program_prepare(
    const struct agx3_g17s_minimal_compute_program_desc *desc, void *output,
    size_t capacity, size_t *written, struct agx3_compute_program *program)
 {
-   if (!desc || !output || !written || !program)
+   if (!desc || !output || !written || !program ||
+       spans_overlap(output, capacity, desc, sizeof(*desc)) ||
+       spans_overlap(output, capacity, program, sizeof(*program)) ||
+       spans_overlap(output, capacity, written, sizeof(*written)) ||
+       spans_overlap(program, sizeof(*program), written, sizeof(*written)))
       return false;
 
    /* G17S live witness: a uniform load from a user buffer.  Exact arguments
@@ -652,6 +717,7 @@ agx3_g17s_minimal_compute_program_upload_prepare(
 {
    if (chip != AGX_CHIP_G17S || !desc || !upload || !upload->cpu ||
        !written || !program ||
+       spans_overlap(upload->cpu, upload->capacity, upload, sizeof(*upload)) ||
        ((uintptr_t)upload->cpu & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
        upload->gpu_va != desc->program_va)
       return false;
@@ -670,6 +736,15 @@ agx3_g17s_minimal_compute_program_live_upload_prepare(
 {
    if (chip != AGX_CHIP_G17S || !desc || !resources || !upload ||
        !upload->cpu || !written || !program ||
+       spans_overlap(upload->cpu, upload->capacity, desc, sizeof(*desc)) ||
+       spans_overlap(upload->cpu, upload->capacity, resources,
+                     sizeof(*resources)) ||
+       spans_overlap(upload->cpu, upload->capacity, upload, sizeof(*upload)) ||
+       spans_overlap(upload->cpu, upload->capacity, program,
+                     sizeof(*program)) ||
+       spans_overlap(upload->cpu, upload->capacity, written,
+                     sizeof(*written)) ||
+       spans_overlap(program, sizeof(*program), written, sizeof(*written)) ||
        ((uintptr_t)upload->cpu & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
        upload->gpu_va != desc->program_va ||
        desc->root_uniform.user_buffer_binding != 1 ||

@@ -7,13 +7,18 @@
 
 #pragma once
 
+#include "brl_gpu_waits.h"
+#include "brl_pack.h"
 #include "brl_private.h"
 #include "brl_sync.h"
+#include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "vk_queue.h"
 
 struct brl_device;
+struct brl_pack_cache;
 struct brl_packed_submit;
+struct brl_render_packet;
 
 /* Queues advertised per family when the kernel reports independent queues
  * (DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES), and the most Vulkan queues of one
@@ -59,11 +64,38 @@ struct brl_queue {
        * signalled, updated monotonically via brl_queue_note_signalled(). Every
        * value at or below it is complete. */
       uint64_t signalled_value;
+      /* Monotonic timestamp (ns) and highest timeline point covered by it,
+       * advanced monotonically by brl_queue_note_signalled() before publishing
+       * signalled_value so observed-duration retirement never uses a stale
+       * timestamp from an earlier point. */
+      uint64_t signalled_ns;
+      uint64_t signalled_ns_point;
 
-      /* Latest timeline point that received the waits of a submission
-       * without control streams (queue_submit_empty()), 0 once it is known
-       * complete. Later kernel submissions of this queue wait for it. */
+      /* Dedicated timeline syncobj holding waits from submissions without
+       * control streams (queue_submit_empty()). Keeping them off
+       * queue->drm.syncobj prevents this queue's own prior GPU work from
+       * chaining into an empty wait's fence and forcing self-waits. */
+      uint32_t empty_wait_syncobj;
+
+      /* Current maximum timeline value for empty_wait_syncobj. */
+      uint64_t empty_wait_value;
+
+      /* Latest point on empty_wait_syncobj that received the waits of a
+       * submission without control streams (queue_submit_empty()), 0 once it
+       * is known complete. Later kernel submissions of this queue wait for it. */
       uint64_t empty_wait_point;
+
+      /* Highest empty_wait_point already folded into queue->drm.syncobj by an
+       * empty submission that also signalled outputs. */
+      uint64_t empty_wait_folded_point;
+
+      /* Latest empty_wait_syncobj point transferred from an unsignalled wait
+       * not proven pure device-internal GPU-submitted; 0 once complete. */
+      uint64_t empty_wait_external_point;
+
+      /* Latest queue->drm.syncobj point submitted with an unsignalled wait not
+       * proven pure device-internal GPU-submitted; 0 once complete. */
+      uint64_t external_wait_point;
 
       /* Latest timeline point of a submission carrying commands on each
        * subqueue (VDM / CDM), cleared to 0 once observed complete. Used so a
@@ -78,11 +110,13 @@ struct brl_queue {
        * start stamp would latch. */
       uint64_t last_query_reset_point;
 
-      /* Latest timeline point covered by a queue barrier tail
-       * (queue->sync.tail), cleared to 0 once observed complete. Because
-       * queue->sync.tail holds monotonic ordinals that never reset to 0,
-       * tracking its timeline point lets leading TOP_OF_PIPE timestamps
-       * re-engage the fast path once the barrier's source work has finished. */
+      /* Latest timeline point of a submission that raised the part of the
+       * queue barrier tail (queue->sync.tail) a leading TOP_OF_PIPE
+       * timestamp is ordered after (stamp_tail() in brl_sync.c), cleared to 0
+       * once observed complete. Because queue->sync.tail holds monotonic
+       * ordinals that never reset to 0, tracking its timeline point lets
+       * leading TOP_OF_PIPE timestamps re-engage the fast path once the
+       * barrier's source work has finished. */
       uint64_t last_tail_point;
    } drm;
 
@@ -109,16 +143,28 @@ struct brl_queue {
 
    /* Kinds of streams this queue has ever run, see brl_sync.h. */
    struct brl_sync_queue sync;
+   /* Counts restarts of sync's ordinals (a new kernel queue or sibling use):
+    * a binary semaphore's record of them is only valid in its generation
+    * (brl_gpu_waits.h). */
+   uint64_t gpu_wait_generation;
 
    /* Scratch for queue_submit: the resolved sync fields of each stream
     * occurrence of the submission being built (brl_sync_resolve_submit()). */
    struct util_dynarray sync_resolved;
+
+   /* Rollback log for queue->sync before the submission being built, restored
+    * when the kernel refuses it without taking any of it
+    * (brl_drm_submit_refusal()). */
+   struct brl_sync_queue_undo sync_undo;
+   /* Reusable command payload buffer for DRM_IOCTL_ASAHI_SUBMIT. */
+   struct util_dynarray submit_payload;
 
    /* Reusable scratch for submit packing (brl_pack_runs()). */
    struct {
       struct util_dynarray members;
       struct util_dynarray runs;
       struct util_dynarray commands;
+      struct util_dynarray out_map;
       /* Per member: the fused compute-pair plan and its elision state. */
       struct util_dynarray fused;
       struct util_dynarray plans;
@@ -130,7 +176,29 @@ struct brl_queue {
       struct util_dynarray extra_bos;
       struct brl_packed_submit *packets;
       unsigned packets_cap;
+      /* Observed completion durations for repeated multi-CB looping
+       * submissions, used to budget packets safely below firmware timeouts. */
+      struct brl_pack_obs_entry obs[BRL_PACK_OBS_SLOTS];
+      uint32_t obs_pending;
+      uint64_t obs_epoch;
+      uint64_t obs_tick;
    } pack;
+
+   /* Per-queue LRU cache of immutable packed compute submissions. */
+   struct brl_pack_cache *pack_cache;
+
+   /* Reusable scratch and packets for submit-time render packing
+    * (brl_render_pack_runs()). */
+   struct {
+      struct util_dynarray commands;
+      struct util_dynarray runs;
+      struct util_dynarray targets;
+      struct util_dynarray slice_cs;
+      struct brl_render_packet *packets;
+      unsigned packets_cap;
+      struct brl_cmd_buffer *slices;
+      unsigned slices_cap;
+   } rpack;
 
    /* Compute kick (brl_compute_kick.c). watched is set at device creation
     * for a queue whose priority class has a kick queue. The rest is
@@ -141,6 +209,11 @@ struct brl_queue {
       /* Timeline point of the last submission with compute work, 0 once
        * the kicker has seen it complete. */
       uint64_t pending;
+
+      /* Active packed global-atomic submissions guarded against concurrent
+       * kick-queue activation (protected by the kicker's lock). */
+      unsigned packed_atomics_inflight;
+      uint64_t packed_atomics_point;
 
       /* Kicker thread only: the queue timeline value last seen, and when
        * the next kick is due if it stays there (0: not yet seen). */
@@ -176,6 +249,15 @@ struct brl_queue {
    } sib;
 };
 
+/* A timestamp carrier already waits for the entire prior command prefix.
+ * Only an SSTT flush prepends a command that does not name that prefix. */
+static inline bool
+brl_queue_submit_can_lower_gpu_waits(bool exact_ordinals, bool allow_gpu_waits,
+                                    bool replaced, bool flush_sstt)
+{
+   return exact_ordinals && allow_gpu_waits && !replaced && !flush_sstt;
+}
+
 static inline struct brl_device *
 brl_queue_device(struct brl_queue *queue)
 {
@@ -183,9 +265,31 @@ brl_queue_device(struct brl_queue *queue)
 }
 
 static inline void
-brl_queue_note_signalled(struct brl_queue *queue, uint64_t point)
+brl_queue_note_signalled_at(struct brl_queue *queue, uint64_t point,
+                           uint64_t now_ns)
 {
    uint64_t seen = p_atomic_read(&queue->drm.signalled_value);
+   if (seen >= point)
+      return;
+
+   uint64_t seen_ns = p_atomic_read(&queue->drm.signalled_ns);
+   while (seen_ns < now_ns) {
+      const uint64_t prev =
+         p_atomic_cmpxchg(&queue->drm.signalled_ns, seen_ns, now_ns);
+      if (prev == seen_ns)
+         break;
+      seen_ns = prev;
+   }
+
+   uint64_t seen_pt = p_atomic_read(&queue->drm.signalled_ns_point);
+   while (seen_pt < point) {
+      const uint64_t prev =
+         p_atomic_cmpxchg(&queue->drm.signalled_ns_point, seen_pt, point);
+      if (prev == seen_pt)
+         break;
+      seen_pt = prev;
+   }
+
    while (seen < point) {
       const uint64_t prev =
          p_atomic_cmpxchg(&queue->drm.signalled_value, seen, point);
@@ -195,6 +299,14 @@ brl_queue_note_signalled(struct brl_queue *queue, uint64_t point)
    }
 }
 
+static inline void
+brl_queue_note_signalled(struct brl_queue *queue, uint64_t point)
+{
+   if (p_atomic_read(&queue->drm.signalled_value) >= point)
+      return;
+   brl_queue_note_signalled_at(queue, point, (uint64_t)os_time_get_nano());
+}
+
 
 /* Whether a queue publishes API signals from its cumulative queue timeline
  * because independent engines or sibling kernel queues may finish out of
@@ -202,7 +314,7 @@ brl_queue_note_signalled(struct brl_queue *queue, uint64_t point)
 static inline bool
 brl_queue_uses_cumulative_signals(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G17P ||
+   return agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_DUAL ||
           (dev->params.features & DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES) != 0;
 }
 
@@ -216,6 +328,36 @@ brl_queue_kernel_cumulative_supported(const struct agx_device *dev,
 {
    return cumulative_signals && !chunk_timelines && signal_count > 0 &&
           (dev->params.features & DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS) != 0;
+}
+
+/* gpu_waits_token is what brl_gpu_waits_begin_submit() returned before the
+ * submit ioctl on the direct path; with forward it is unused. */
+static inline VkResult
+brl_queue_finish_submit_signals(
+   struct brl_device *dev, struct brl_queue *queue, struct vk_queue_submit *submit,
+   uint64_t gpu_waits_token, VkResult result, unsigned ordered,
+   uint64_t queue_point,
+   VkResult (*forward)(struct brl_device *, struct brl_queue *,
+                       struct vk_queue_submit *))
+{
+   /* With fallback transfers, this is where the payload becomes visible.
+    * The direct path began before the submit ioctl. */
+   if (forward) {
+      gpu_waits_token = 0;
+      if (result == VK_SUCCESS)
+         gpu_waits_token = brl_gpu_waits_begin_submit(dev, submit->signal_count,
+                                                     submit->signals);
+      else
+         brl_gpu_waits_forget_submit_signals(dev, submit->signal_count,
+                                           submit->signals);
+      const VkResult signal_result = forward(dev, queue, submit);
+      if (result == VK_SUCCESS)
+         result = signal_result;
+   }
+
+   brl_gpu_waits_end_submit(dev, queue, gpu_waits_token, submit->signal_count,
+                           submit->signals, result, ordered, queue_point);
+   return result;
 }
 
 /* Whether a VkQueue should open sibling compute kernel queues to overlap
@@ -256,8 +398,24 @@ brl_submit_first_errored_cmd_buffer(const struct vk_queue_submit *submit);
 VkResult brl_queue_submit_bind_sparse_memory(struct brl_device *device,
                                             struct vk_queue_submit *submission);
 
+VkResult brl_queue_try_host_reset_submit(struct brl_device *dev,
+                                        struct brl_queue *queue,
+                                        struct vk_queue_submit *submit,
+                                        unsigned *elided_prefix,
+                                        bool *untouched);
+
 uint32_t brl_queue_independent_budget(struct brl_device *dev);
 
 bool brl_pack_atomics_allowed(struct brl_device *dev, struct brl_queue *queue);
 
+enum drm_asahi_priority brl_queue_resolve_drm_priority(
+   enum agx_chip chip, const VkDeviceQueueCreateInfo *pCreateInfo,
+   uint32_t index_in_family);
+
 void brl_queue_share(struct brl_device *dev, struct brl_queue *queue);
+
+void brl_queue_rpack_free_packets(struct brl_queue *queue);
+
+bool brl_render_pack_runs(struct brl_device *dev, struct brl_queue *queue,
+                         const struct vk_queue_submit *submit,
+                         struct vk_queue_submit *effective);

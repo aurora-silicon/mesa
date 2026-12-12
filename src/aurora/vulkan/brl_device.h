@@ -25,9 +25,11 @@
 #include "brl_private.h"
 
 #include "brl_descriptor_table.h"
+#include "brl_gpu_waits.h"
 #include "brl_host_alias.h"
 #include "brl_native_sampler.h"
 #include "brl_queue.h"
+#include "brl_m5_rt.h"
 #include "vk_device.h"
 #include "vk_acceleration_structure.h"
 #include "vk_meta.h"
@@ -38,7 +40,7 @@ struct brl_shader_binary_cache_entry;
 struct vk_command_buffer;
 struct vk_pipeline_cache;
 
-#define BRL_SHADER_BINARY_CACHE_MAX 16
+#define BRL_SHADER_BINARY_CACHE_MAX 64
 #define BRL_CMD_SYNCOBJ_POOL 64
 
 typedef void (*brl_internal_builder_t)(struct nir_builder *b, const void *key);
@@ -130,34 +132,59 @@ struct brl_gen1_as_window {
 struct brl_frame_anatomy;
 struct brl_compute_kick;
 
+/* Initial size of a geometry heap slot (brl_cmd_draw.c). A pass that needs
+ * more grows the slots of a single-backing-queue device; see
+ * brl_device_grow_geometry_heap(). */
+#define BRL_GEOMETRY_HEAP_SIZE_B (128ull * 1024 * 1024)
+
+/* Largest slot: poly_heap::size is a 32-bit byte count. */
+#define BRL_GEOMETRY_HEAP_MAX_SIZE_B (2048ull * 1024 * 1024)
+
 struct brl_device {
    struct vk_device vk;
    struct agx_device dev;
+   /* Same-queue binary semaphore waits ordered on the GPU. */
+   struct brl_gpu_waits gpu_waits;
    /* Scratch-filled sparse VA (M5: bounded by sparseAddressSpaceSize). */
    uint64_t sparse_scratch_B;
-   /* Live buffers and image planes with a GPU virtual address of their own
-    * (sparse binding, capture/replay buffers), and memory mapped again for
-    * descriptor buffer capture/replay, atomic (brl_device_va_alias_get()).
-    * Their memory is also mapped at another address, see
-    * brl_cdm_alias_scope(). */
+   /* Live resources through which memory has or may have a second GPU virtual
+    * address, on every chip: buffers and image planes with an address of
+    * their own (brl_device_va_alias_get()), fd/dma-buf imports, and host
+    * imports that may alias (brl_host_import_track()). Atomic. Read by the
+    * compute paths that take disjoint addresses for disjoint memory; barrier
+    * scope follows alias_live instead (brl_cdm_alias_scope()). */
    uint32_t va_alias_resources;
    /* Whether anything this device enabled can map memory at a second GPU
     * virtual address at any time, decided at creation
-    * (brl_device_may_alias_memory()). M5 uses it in place of
-    * va_alias_resources, see brl_cdm_alias_scope(). */
+    * (brl_device_may_alias_memory()). Left false with host_alias.dynamic,
+    * see brl_cdm_alias_scope(). */
    bool may_alias_memory;
-   /* M5 with host_alias.dynamic: live resources through which memory has or
-    * may have a second GPU address (brl_device_alias_get()), atomic:
-    * va_alias_resources, fd and dma-buf imports, and host imports that may
-    * alias. brl_cdm_alias_scope() asks for memory scope while it is not 0. */
+   /* The kernel runs a render's fragment work after the previous render's
+    * on a queue, partial renders included
+    * (DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS): a render that only loads
+    * whole tiles an earlier render stores waits for it in its fragment half
+    * alone (brl_sync.h, tile hazards). */
+   bool load_hazard_frag;
+   /* With host_alias.dynamic: live resources through which memory has or
+    * may have a second GPU address (brl_device_alias_get()), atomic: buffers
+    * and image planes with an address of their own, fd and dma-buf imports,
+    * and host imports that may alias. brl_cdm_alias_scope() asks for memory
+    * scope while it is not 0. */
    uint32_t alias_live;
+
+   /* Monotonic counter incremented atomically whenever a buffer is first bound
+    * to an brl_device_memory that already has an image binding. Checked at
+    * submit time so command buffers recorded before a post-record buffer bind
+    * conservatively upgrade their aliased attachment renders to
+    * BRL_SYNC_GFX_MEM. */
+   uint32_t buffer_alias_mem_gen;
    struct {
-      /* M5: the device enabled a feature through which memory can get a
-       * second address, so the scope follows alias_live instead of
-       * may_alias_memory, which was left false
+      /* VA-tagged caches (brl_va_tagged_caches()): the device enabled a
+       * feature through which memory can get a second address, so the scope
+       * follows alias_live instead of may_alias_memory, which was left false
        * (brl_device_may_alias_memory()). */
       bool dynamic;
-      /* ASAHI_M5_HOST_ALIAS_TRACE=1. */
+      /* ASAHI_MESA_DEBUG=hktrace. */
       bool trace;
       /* The memory-scoped strong flush, written over every patch site
        * (struct brl_alias_site). */
@@ -175,16 +202,27 @@ struct brl_device {
        * it exclusively (taken after cmd_lock). */
       struct u_rwlock patch_lock;
    } host_alias;
+   /* Monotonic generation counter bumped on vkEndCommandBuffer and when a
+    * command buffer's alias/sparse patch sites are rewritten; validates
+    * per-queue cached packed compute submissions by (pointer, pack_gen). */
+   uint64_t next_pack_gen;
    /* One bit per main-heap page: only unbound sparse buffer pages are set. */
    struct agx_bo *physical_sparse_map;
    /* The buffers with a residency map (brl_buffer::sparse_map), for texel
     * buffer descriptors that name only an address (VK_EXT_descriptor_buffer,
     * brl_sparse_texel_word_at()). */
    struct {
-      simple_mtx_t lock;
+      struct u_rwlock lock;
       struct list_head list;
       /* Entries in list, read without the lock */
       uint32_t count;
+      /* Entries in list with a non-NULL sparse_map, plus monotonic VA bounds
+       * covering all such entries so vkGetDescriptorEXT skips locking for
+       * non-sparse or binding-only buffers. */
+      uint32_t map_count;
+      bool map_bounds_valid;
+      uint64_t map_min_va;
+      uint64_t map_max_end;
    } sparse_buffers;
    /* The zeroed page every unbound sparse page maps, read-write (the
     * read-only shadow maps the zero page). It is no write sink of the
@@ -193,13 +231,18 @@ struct brl_device {
     * here and later reads of unbound pages see it; guard stores with the
     * residency map if that ever matters. */
    struct agx_bo *sparse_fill;
+   /* Zero-initialized 4 KiB+ lock page for 64-bit shared atomics when
+    * user shared memory leaves < 4 B below the 32 KiB hardware limit. */
+   struct agx_bo *shared_atomic64_locks;
    struct agxdecode_ctx *decode_ctx;
    /* Opt-in frame anatomy profiler (brl_frame_anatomy.h); NULL unless the
     * HK_FRAME_ANATOMY environment variable is set. */
    struct brl_frame_anatomy *frame_anatomy;
    /* Compute kick (brl_compute_kick.h); NULL unless G17C with
-    * hk_compute_kick_ms set. */
+    * hk_compute_kick_ms set. compute_kick_queues counts priority classes whose
+    * kick queue has been activated (0 while dormant). */
    struct brl_compute_kick *compute_kick;
+   uint32_t compute_kick_queues;
 
    struct brl_descriptor_table occlusion_queries;
    struct brl_sampler_heap samplers;
@@ -222,6 +265,9 @@ struct brl_device {
    /* Parameters for Mesa's common acceleration-structure builder. */
    struct vk_acceleration_structure_build_args accel_struct_args;
    bool g17p_native_as;
+   /* GEN1 triangle leaves put their records before their quantized blocks
+    * (G15, brl_agx3_gen1_records_first()). */
+   bool gen1_records_first;
    bool gen1_native_rq;
    bool gen1_native_fragment_rq;
    bool gen1_native_graphics_rq;
@@ -256,6 +302,8 @@ struct brl_device {
       VkCommandPool pool;
    } host_as;
    bool m5_native_as;
+   /* Hardware intersector back end of ray queries (brl_m5_rt.c). */
+   struct brl_m5_rt m5_rt;
    simple_mtx_t m5_as_lock;
    struct util_dynarray m5_ases;
    /* Stable native AS-ID -> address table. VA is reserved once; backing
@@ -311,6 +359,10 @@ struct brl_device {
        * every G17P background reload program, so nothing that any subsystem
        * writes at draw time may share this buffer object. */
       struct agx_bo *bo;
+      /* G17P mesh launch indices {0..BRL_MESH_LAUNCHES_MAX-1} inside rodata.bo,
+       * bound as a 2-half uniform range so multi-launch mesh draws never dirty
+       * or re-upload the root descriptor table. */
+      uint64_t mesh_launch_indices;
 
       /* G17P texture and sampler heaps are allocated at full capacity during
        * device creation, so their VAs never move.  Keep the pair in immutable
@@ -326,6 +378,11 @@ struct brl_device {
        * mutation cannot reach the sampler table above. */
       struct agx_bo *heap_bo;
       uint64_t heap;
+      /* After the heap descriptors, one word per slot: raised by the GPU to
+       * the slot's size in MiB when a pass ran past it
+       * (brl_queue_reset_heap()), read by brl_check_status(). */
+      uint64_t heap_overflow_addr;
+      uint32_t *heap_overflow;
    } rodata;
 
    struct brl_internal_shaders prolog_epilog;
@@ -336,7 +393,8 @@ struct brl_device {
     * Every API create still gets a distinct vk_shader wrapper and distinct
     * mutable link caches. */
    struct {
-      simple_mtx_t lock;
+      struct u_rwlock lock;
+      uint32_t count;
       struct brl_shader_binary_cache_entry
          *entries[BRL_SHADER_BINARY_CACHE_MAX];
    } shader_binary_cache;
@@ -361,6 +419,9 @@ struct brl_device {
    struct list_head cmd_pending_queues;
    /* Submissions that completed with an error: kept until destruction. */
    struct list_head cmd_pending_failed;
+   /* Recycled single-chunk brl_cmd_pending records (protected by cmd_pending_lock). */
+   struct list_head cmd_pending_free;
+   unsigned cmd_pending_free_count;
    /* Recording memory quarantined after device loss. */
    struct list_head cmd_lost_bos;
    struct list_head cmd_lost_spans;
@@ -372,10 +433,18 @@ struct brl_device {
    /* In-flight kernel host writes to bound timestamp buffers (timestamp
     * queries and stamped occlusion availability slots), used to emit
     * DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS on compute commands whose query
-    * accesses are disjoint from every pending host write. */
+    * accesses are disjoint from every pending host write, plus in-flight GPU
+    * query memory accesses (copies, resets, timestamp copies, events) used to
+    * guard host-side elision of standalone timestamp query resets against both
+    * WAW and WAR hazards. */
    struct {
       bool ready;
       bool oom;
+      bool gpu_access_oom;
+      /* Atomic mirrors of pending / gpu_access element counts for lock-free
+       * empty checks. */
+      uint32_t pending_count;
+      uint32_t gpu_access_count;
       simple_mtx_t lock;
       struct util_dynarray pending;
       /* Open-addressed index into pending[] keyed on (handle, offset_B, queue):
@@ -383,7 +452,20 @@ struct brl_device {
       uint32_t *slot_index;
       size_t slot_cap;
       size_t prune_threshold;
+      size_t updates_since_prune;
+      struct util_dynarray gpu_access;
+      size_t gpu_access_prune_threshold;
+      size_t gpu_access_updates_since_prune;
    } query_stamps;
+
+   /* Device-wide slab allocator for VkEvent status words, bound once per slab
+    * as a kernel timestamp buffer on HAL200/M5 so vkCmdSetEvent2 can ride on
+    * the producing stream's retirement timestamp without a CDM store. */
+   struct {
+      bool ready;
+      simple_mtx_t lock;
+      struct list_head slabs;
+   } events;
 
    /* Native G17P indirect compute grid helper.  A compact indirect helper
     * record carries no dimensions and no resource table, so the only way a
@@ -409,13 +491,42 @@ struct brl_device {
    /* Indirected for common secondary emulation */
    struct vk_device_dispatch_table cmd_dispatch;
 
-   /* Heap used for GPU-side memory allocation for geometry/tessellation.
-    *
-    * Control streams accessing the heap must be serialized. This is not
-    * expected to be a legitimate problem. If it is, we can rework later.
+   /* Heaps used for GPU-side memory allocation for geometry/tessellation and
+    * software index robustness. Each ring slot is a full 128 MiB buffer, so
+    * per-pass capacity is never reduced while distinct slots execute without
+    * global serialization. On a single backing graphics queue, slots are
+    * leased to command buffers and idle slots other than 0 can be trimmed.
+    * Multiple backing graphics queues retain the round-robin ring.
     */
-   struct agx_bo *heap;
-   util_once_flag heap_init_once;
+   bool heap_slot_reuse_enabled;
+   /* Allocation, cursor updates, and lease bookkeeping use heap_lock. */
+   struct agx_bo *heap_slots[BRL_HEAP_SLOTS];
+   uint32_t heap_next_slot;
+   /* Live command buffers holding each slot. */
+   uint32_t heap_leases[BRL_HEAP_SLOTS];
+   /* When each slot's last lease ended. */
+   int64_t heap_idle_ns[BRL_HEAP_SLOTS];
+   /* Allocated slots other than 0 that no command buffer holds; read without
+    * the lock to skip trimming on command buffer reset. */
+   uint32_t heap_idle_extra;
+   /* Size of slots allocated from now on: BRL_GEOMETRY_HEAP_SIZE_B at first,
+    * doubled up to heap_slot_max_B each time a pass overflows a slot of the
+    * current size (brl_device_grow_geometry_heap()). Idle smaller slots are
+    * replaced when next leased. Under heap_lock. */
+   uint32_t heap_slot_size_B;
+   uint32_t heap_slot_max_B;
+   /* Size of each allocated slot as its descriptor holds it (the BO may be
+    * larger: the BO cache hands out up to twice the request). Under
+    * heap_lock; stable while the slot is leased. */
+   uint32_t heap_slot_bytes[BRL_HEAP_SLOTS];
+   /* Submissions of command buffers that lease each slot (brl_queue_submit(),
+    * atomic). */
+   uint32_t heap_slot_submits[BRL_HEAP_SLOTS];
+   /* For a leased slot smaller than heap_slot_size_B that reported an
+    * overflow: 1 + heap_slot_submits[] when it first did, else 0. Cleared
+    * when its last lease ends. Under heap_lock. */
+   uint32_t heap_slot_stale_submits[BRL_HEAP_SLOTS];
+   simple_mtx_t heap_lock;
 
    struct {
       struct agx_scratch vs, fs, cs;
@@ -427,7 +538,7 @@ struct brl_device {
    uint32_t sparse_used;
 
    uint32_t perftest;
-   /* drirc brl_submit_batch_size: at most this many commands per kernel
+   /* drirc hk_submit_batch_size: at most this many commands per kernel
     * submission (0: the kernel and batching limits alone). */
    unsigned submit_batch_size;
    /* The AGX2 CDM_BARRIER flag word emitted at a tracked dependency on
@@ -460,59 +571,116 @@ enum brl_perftest {
     * upgrading it to a strong cache flush, when memory is unaliased and no
     * host or pending graphics transfer dependency is involved. */
    BRL_PERF_WEAKBARRIER = BITFIELD_BIT(5),
-   /* Unconditional per-launch CDM barrier (disables tracking). */
-   BRL_PERF_ALWAYSCDMBARRIER = BITFIELD_BIT(9),
-   /* Opt into dependency tracking on chips where it is not the default. */
-   BRL_PERF_TRACKCDMBARRIER = BITFIELD_BIT(10),
    /* Force the full CDM barrier word on every chip (perftest only). */
    BRL_PERF_FULLCDMBARRIER = BITFIELD_BIT(11),
 };
 
 #define BRL_PERF(dev, flag) unlikely((dev)->perftest &BRL_PERF_##flag)
 
-/* G17P and M5 GPU caches are tagged by virtual address, so when memory may be
- * mapped at more than one GPU VA an application compute/transfer barrier needs
- * the memory-scoped strong flush (brl_cdm_visibility_flush()).
+/* Whether the GPU caches are tagged by virtual address (G16G, G17P and M5): a
+ * plain strong CDM flush (0x60001560) then makes a write visible only to reads
+ * through the same mapping, and a read through a second address of the same
+ * memory needs the memory-scope flush (brl_cdm_alias_scope()). */
+static inline bool
+brl_va_tagged_caches(enum agx_chip chip)
+{
+   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G ||
+          agx_chip_g17_m5(chip);
+}
+
+/* With VA-tagged caches, when memory may be mapped at more than one GPU VA an
+ * application compute/transfer barrier needs the memory-scoped strong flush
+ * (brl_cdm_visibility_flush()).
  *
- * On M5, devices that enable aliasing-capable features (sparse, BDA,
- * capture/replay, fd/dma-buf, writable host imports) track active aliasing
+ * Devices whose barriers always take memory scope
+ * (agx_cdm_ordering_memory_scope(), multi-die M5) take it on every barrier
+ * and in every launch's ordering record. Other devices that enable
+ * aliasing-capable features (sparse, VK_EXT_buffer_device_address
+ * capture/replay, fd/dma-buf, writable host imports) track live aliasing
  * resources in alias_live under host_alias.dynamic (or force memory scope via
- * may_alias_memory / ASAHI_M5_HOST_ALIAS_STATIC=1). Barriers recorded while
- * alias_live == 0 record patch sites (struct brl_alias_site) that are upgraded
- * in place when alias_live leaves 0 or at submission; unpatched paths
- * (graphics dependencies, event-using command buffers) and stream-end flushes
- * keep memory scope unconditionally while dynamic mode is active.
+ * may_alias_memory / on M5 ASAHI_M5_HOST_ALIAS_STATIC=1). Barriers recorded
+ * while alias_live == 0 record patch sites (struct brl_alias_site): the 4-byte
+ * barrier record, upgraded in place when alias_live leaves 0 or at
+ * submission. A command buffer that waits for an event the host may set keeps
+ * memory scope throughout while dynamic mode is active.
  *
- * On G17P, memory scope is selected at barrier recording time whenever
- * va_alias_resources != 0 (live sparse, capture/replay, fd, or writable host
- * imports). The flush is emitted into an open compute stream holding work;
- * earlier closed streams already flushed at stream end.
+ * M5 compute streams end with the memory-scoped flush while dynamic mode is
+ * active. G17P streams end without it: the end of a G17P command already
+ * publishes its writes to every address.
  *
- * Not covered on G17P: resources or imports created after command buffer
- * recording and reached via device address or UpdateAfterBind descriptors;
- * graphics-only sources writing through a sparse image read via a plain alias
- * receive only the ordinary post-graphics strong flush (untested).
+ * Not covered: graphics-only sources writing through a sparse image read via
+ * a plain alias receive only the ordinary post-graphics strong flush
+ * (untested).
  */
 static inline bool
 brl_cdm_alias_scope(const struct brl_device *dev)
 {
-   if (agx_chip_g17_m5(dev->dev.chip))
-      return dev->may_alias_memory || p_atomic_read(&dev->alias_live);
-
-   return dev->dev.chip == AGX_CHIP_G17P &&
-          p_atomic_read(&dev->va_alias_resources) != 0;
+   return brl_va_tagged_caches(dev->dev.chip) &&
+          (agx_cdm_ordering_memory_scope(&dev->dev) ||
+           dev->may_alias_memory || p_atomic_read(&dev->alias_live));
 }
 
 /* Whether the CDM strong flush has a memory-scoped form, which memory
  * reached through a second address needs (brl_cdm_alias_scope()). Keyed on
- * the chip table's AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY capability (G17P
- * and M5); G16 has only the plain strong flush and G17A's caches are not
- * known (brl_cdm_caches_pending()). */
+ * AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY (G17P and M5, 0x6000157c) and on G16G
+ * the grounded AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY record (0x600215fe).
+ * G17A's caches are not known (brl_cdm_caches_pending()). */
 static inline bool
 brl_cdm_memory_scope_form(const struct brl_device *dev)
 {
    return agx_chip_has_record(dev->dev.chip,
+                              AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY) ||
+          dev->dev.chip == AGX_CHIP_G16G;
+}
+
+/* Whether host-availability dependencies require a memory-scoped CDM flush
+ * (either appended to an open compute stream or deferred to a standalone
+ * host-flush compute command at the end of the submission,
+ * brl_sync_host_flush() / brl_sync_defer_host_flush()).
+ *
+ * Needed on G17P and M5 (AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY), where
+ * command completion alone does not reliably write GPU caches back for the
+ * host when render and compute share a queue.
+ *
+ * Off on G16G: G16G command completion already publishes writes to host
+ * memory (only intra-stream VA-aliased accesses need 0x600215fe via
+ * brl_cdm_alias_scope()), and submitting a standalone shader-less flush
+ * stream ([barrier, terminate], no compute launch) hangs G16G compute
+ * pipe 0 (no completion-stamp progress -> G16 fail-stop ETIMEDOUT). */
+static inline bool
+brl_cdm_host_flush_needed(const struct brl_device *dev)
+{
+   return agx_chip_has_record(dev->dev.chip,
                               AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY);
+}
+
+/* Whether brl_cdm_flush_impl() records a flush for a dependency. G18G has no
+ * grounded standalone strong flush, so its stream is left as it is. */
+static inline bool
+brl_cdm_flush_recorded(const struct brl_device *dev)
+{
+   return agx_chip_command_stream_generation(dev->dev.chip) ==
+             AGX_CS_GENERATION_AGX2 ||
+          agx_chip_has_record(dev->dev.chip, AGX_RECORD_CDM_STANDALONE_FLUSH);
+}
+
+/* Whether that flush is known to make a dispatch's image writes visible to
+ * texture reads in the next dispatch or render pass, so that a shader need
+ * not end with a fence of its own (brl_nir_opt_dead_tex_fences()).
+ *
+ * It is not where no flush is recorded, nor on AGX2 with more than one
+ * cluster: on G13S the flush after the last dispatch did not order its PBE
+ * stores before the next render pass (libagx_decompress()), and no other
+ * multi-cluster AGX2 result says that it does. */
+static inline bool
+brl_cdm_flush_orders_image_writes(const struct brl_device *dev)
+{
+   if (!brl_cdm_flush_recorded(dev))
+      return false;
+
+   return agx_chip_command_stream_generation(dev->dev.chip) !=
+             AGX_CS_GENERATION_AGX2 ||
+          dev->dev.params.num_clusters_total == 1;
 }
 
 /* Whether a compute command whose stream ends with the strong memory-scoped
@@ -527,23 +695,13 @@ brl_cdm_visible_completion(const struct brl_device *dev)
 }
 
 /* Whether it is still unknown if the GPU's caches are tagged by virtual
- * address, as on G17P and M5, so that a plain strong flush may not make
+ * address, as on G16G, G17P and M5, so that a plain strong flush may not make
  * memory visible through a second address. G17A sits between those two and
- * its caches have not been checked: it is pending until they are. G16 is
- * known to be untagged. */
+ * its caches have not been checked: it is pending until they are. */
 static inline bool
 brl_cdm_caches_pending(const struct brl_device *dev)
 {
    return dev->dev.chip == AGX_CHIP_G17A;
-}
-
-/* As brl_cdm_alias_scope(), for an application dependency recorded without a
- * patch site (struct brl_alias_site): with host_alias.dynamic always, since
- * nothing would give the record memory scope once a resource may alias. */
-static inline bool
-brl_cdm_alias_scope_unpatched(const struct brl_device *dev)
-{
-   return brl_cdm_alias_scope(dev) || dev->host_alias.dynamic;
 }
 
 /* Writes the patch sites of every executable command buffer that has
@@ -551,7 +709,7 @@ brl_cdm_alias_scope_unpatched(const struct brl_device *dev)
  * alias appears. Returns how many command buffers it wrote. */
 unsigned brl_device_patch_alias_sites(struct brl_device *dev);
 
-/* What made alias_live leave 0 (ASAHI_M5_HOST_ALIAS_TRACE). */
+/* What made alias_live leave 0 (ASAHI_MESA_DEBUG=hktrace). */
 enum brl_alias_cause {
    BRL_ALIAS_CAUSE_IMPORT,
    BRL_ALIAS_CAUSE_SPARSE,
@@ -605,8 +763,8 @@ brl_device_alias_put(struct brl_device *dev, uint32_t n)
       p_atomic_add(&dev->alias_live, -(int32_t)n);
 }
 
-/* A buffer, image plane or memory object that maps memory at a GPU address
- * of its own (va_alias_resources), from its creation to its destruction. */
+/* A buffer or image plane that maps memory at a GPU address of its own
+ * (va_alias_resources), from its creation to its destruction. */
 static inline void
 brl_device_va_alias_get(struct brl_device *dev, enum brl_alias_cause cause)
 {
@@ -640,6 +798,20 @@ void brl_device_finish_meta(struct brl_device *dev);
  * first draw that needs it.  Idempotent and safe to call from any thread. */
 VkResult brl_device_ensure_geometry_heap(struct brl_device *dev);
 
+struct brl_cmd_buffer;
+/* Whether all application graphics queues share a single backing queue. */
+bool brl_device_has_single_heap_queue(struct brl_device *dev);
+bool brl_cmd_ensure_geometry_heap(struct brl_cmd_buffer *cmd);
+/* Return the geometry heap ring slots a command buffer leases. Called when it
+ * is reset or freed, so no submission of it is pending. */
+void brl_cmd_release_heap_slots(struct brl_cmd_buffer *cmd);
+VkResult brl_upload_rodata(struct brl_device *dev);
+bool brl_device_grow_geometry_heap(struct brl_device *dev);
+void brl_submit_count_heap_slots(struct brl_device *dev,
+                                struct vk_command_buffer *const *cmds,
+                                uint32_t count);
+uint32_t brl_geometry_heap_max_size_B(uint64_t sysmem_B);
+
 VkResult brl_sampler_heap_add(struct brl_device *dev,
                              const struct brl_native_sampler_descriptor *desc,
                              struct brl_rc_sampler **out);
@@ -668,19 +840,31 @@ brl_device_scratch_locked(struct brl_device *dev, mesa_shader_stage stage)
    }
 }
 
-static inline void
+static inline bool
 brl_device_alloc_scratch(struct brl_device *dev, mesa_shader_stage stage,
                         unsigned size)
 {
    simple_mtx_lock(&dev->scratch.lock);
-   agx_scratch_alloc(brl_device_scratch_locked(dev, stage), size, 0);
+   bool ok = agx_scratch_alloc(brl_device_scratch_locked(dev, stage), size, 0);
    simple_mtx_unlock(&dev->scratch.lock);
+   return ok;
 }
 
 /* frg-codegen v4: device-lifetime cache of single-attachment G17P BG/EOT
  * launch programs (brl_cmd_draw.c). */
 void brl_g17p_bg_eot_dev_cache_init(struct brl_device *dev);
 void brl_g17p_bg_eot_dev_cache_finish(struct brl_device *dev);
+
+static inline bool
+brl_device_lost_or_vm_error(struct brl_device *dev)
+{
+   if (unlikely(vk_device_is_lost_no_report(&dev->vk)))
+      return true;
+
+   return unlikely(dev->vm_status_mirror.word &&
+                   __atomic_load_n(dev->vm_status_mirror.word,
+                                   __ATOMIC_ACQUIRE) != 0);
+}
 
 /* Allocate size bytes of executable memory. Returns a reference to the chunk
  * BO holding it, with the allocation at *offset; release it with

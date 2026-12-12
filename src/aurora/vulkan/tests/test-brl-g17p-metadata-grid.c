@@ -135,6 +135,38 @@ check_mip_split(void)
    EXPECT(!brl_g17p_mip_level_through_pbe(256, 256),
           "512x512 level 1 should take compute");
    EXPECT(!brl_g17p_mip_level_through_pbe(1, 1), "1x1 should take compute");
+
+   /* Exact 2x2 compressed levels stay in compute via compressed block-mip on
+    * HAL200/AGX3B (G17P and G16G) at all sizes, while odd levels and AGX2
+    * keep the raw-compute render-pass crossover. */
+   EXPECT(!brl_compressed_mip_level_through_pbe(AGX_CHIP_G17P, 1280, 720, 640, 360),
+          "G17P exact 2x2 640x360 should use compute block-mip");
+   EXPECT(!brl_compressed_mip_level_through_pbe(AGX_CHIP_G17P, 2560, 1440, 1280, 720),
+          "G17P exact 2x2 1280x720 should use compute block-mip");
+   EXPECT(!brl_compressed_mip_level_through_pbe(AGX_CHIP_G17P, 2048, 2048, 1024, 1024),
+          "G17P exact 2x2 1024x1024 should use compute block-mip");
+   EXPECT(!brl_compressed_mip_level_through_pbe(AGX_CHIP_G17P, 3840, 2160, 1920, 1080),
+          "G17P exact 2x2 1920x1080 should use compute block-mip");
+   EXPECT(!brl_compressed_mip_level_through_pbe(AGX_CHIP_G17P, 4096, 4096, 2048, 2048),
+          "G17P exact 2x2 2048x2048 should use compute block-mip");
+   EXPECT(brl_compressed_mip_level_through_pbe(AGX_CHIP_G17P, 1281, 720, 640, 360),
+          "G17P odd 640x360 should keep render pass");
+   EXPECT(!brl_compressed_mip_level_through_pbe(AGX_CHIP_G17P, 961, 540, 480, 270),
+          "G17P odd 480x270 below crossover should use raw compute");
+
+   EXPECT(!brl_compressed_mip_level_through_pbe(AGX_CHIP_G16G, 2048, 2048, 1024, 1024),
+          "G16G exact 2x2 1024x1024 should use compute block-mip");
+   EXPECT(!brl_compressed_mip_level_through_pbe(AGX_CHIP_G16G, 4096, 4096, 2048, 2048),
+          "G16G exact 2x2 2048x2048 should use compute block-mip");
+   EXPECT(brl_compressed_mip_level_through_pbe(AGX_CHIP_G16G, 2049, 2048, 1024, 1024),
+          "G16G odd 1024x1024 should keep render pass");
+   EXPECT(!brl_compressed_mip_level_through_pbe(AGX_CHIP_G16G, 2561, 1440, 1280, 720),
+          "G16G odd 1280x720 below classic crossover should use raw compute");
+
+   EXPECT(brl_compressed_mip_level_through_pbe(AGX_CHIP_G14G, 2048, 2048, 1024, 1024),
+          "AGX2 1024x1024 without block-mip should keep render pass");
+   EXPECT(!brl_compressed_mip_level_through_pbe(AGX_CHIP_G14G, 1280, 720, 640, 360),
+          "AGX2 640x360 below classic crossover should use raw compute");
 }
 
 /* A layer owns a complete metadata miptree, including 3D Z slots whose
@@ -452,11 +484,58 @@ check_resolve_slice(void)
           "non-zero srcOffset.z should refuse resolve slice helper");
 }
 
+static void
+check_r11_422_element_plan(void)
+{
+   static const VkFormat yuv_fmts[] = {
+      VK_FORMAT_G8B8G8R8_422_UNORM,
+      VK_FORMAT_B8G8R8G8_422_UNORM,
+   };
+
+   for (unsigned i = 0; i < sizeof(yuv_fmts) / sizeof(yuv_fmts[0]); ++i) {
+      const VkImageCopy2 r11_to_422 = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+         .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .srcOffset = {5, 7, 0},
+         .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .dstOffset = {6, 5, 0},
+         .extent = {37, 29, 1},
+      };
+      struct brl_g17p_image_copy_element_plan plan;
+      EXPECT(brl_g17p_image_copy_element_plan(
+                VK_FORMAT_B10G11R11_UFLOAT_PACK32, yuv_fmts[i], &r11_to_422,
+                &plan) &&
+                plan.block_size_B == 4 && plan.src_x_el == 5 &&
+                plan.src_y_el == 7 && plan.dst_x_el == 3 &&
+                plan.dst_y_el == 5 && plan.width_el == 37 &&
+                plan.height_el == 29,
+             "B10G11R11 -> 422 element plan mismatch");
+
+      const VkImageCopy2 yuv_to_r11 = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+         .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .srcOffset = {6, 5, 0},
+         .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .dstOffset = {5, 7, 0},
+         .extent = {74, 29, 1},
+      };
+      EXPECT(brl_g17p_image_copy_element_plan(
+                yuv_fmts[i], VK_FORMAT_B10G11R11_UFLOAT_PACK32, &yuv_to_r11,
+                &plan) &&
+                plan.block_size_B == 4 && plan.src_x_el == 3 &&
+                plan.src_y_el == 5 && plan.dst_x_el == 5 &&
+                plan.dst_y_el == 7 && plan.width_el == 37 &&
+                plan.height_el == 29,
+             "422 -> B10G11R11 element plan mismatch");
+   }
+}
+
 int
 main(void)
 {
    check_g18g_meta_copy_admission();
    check_resolve_slice();
+   check_r11_422_element_plan();
    check_layered_layouts();
    check_mip_split();
    check_exact_2x2_rounding();

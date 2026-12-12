@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #pragma once
+#include "aurora/lib/agx_chip_caps.h"
 #include "nir.h"
 #include "util/macros.h"
 
@@ -13,21 +14,24 @@ unsigned brl_nir_root_size(const nir_shader *nir, unsigned full_size);
 bool brl_nir_root_reads_range(const nir_shader *nir, uint64_t start_B,
                              uint64_t end_B, unsigned full_size);
 
-/* True when a compute NIR shader with API workgroup size <= 256 (multiple of
- * 32) observes only global invocation ID / base_group (no shared memory,
- * barriers, local/workgroup/subgroup/quad/tile/ray/cmat intrinsics, calls, or
- * implicit derivatives), so direct zero-base dispatches may coalesce adjacent
- * workgroups without altering invocation coordinates or semantics.
- * Callers must also verify the shader never reads root.cs.group_count_addr via
- * brl_nir_root_reads_range(). */
+/* True when a compute NIR shader with API workgroup size <= 1024 (multiple of
+ * 32) observes only global invocation ID, base_group, API num_workgroups, and
+ * API workgroup_size (no shared memory, barriers, local/workgroup/subgroup/
+ * quad/tile/ray/cmat intrinsics, calls, or implicit derivatives), so direct
+ * zero-base dispatches may coalesce or split workgroups without altering
+ * invocation coordinates or semantics. On direct dispatches,
+ * root.cs.group_count_addr holds the unreshaped API group count and
+ * load_workgroup_size folds to the compile-time API local size. */
 bool brl_nir_can_coalesce_workgroup(const nir_shader *nir);
 
 /* Coalesce a pure-global API workgroup shape (<= 256, multiple of 32) up to
  * MIN2(MIN2(target_wg_threads, 512), max_wg_threads), bounded per axis by
- * max_wg_size[], while preserving exact divisibility on every grid axis (zero
- * partial workgroups), at least MAX2(min_workgroups, 256) workgroups up to 256
- * threads, and at least MAX2(min_workgroups, 1024) workgroups above 256
- * threads. Returns true if out_local differs from api_local. */
+ * max_wg_size[], keeping at least MAX2(min_workgroups, 256) workgroups up to
+ * 256 threads and at least MAX2(min_workgroups, 1024) workgroups above 256
+ * threads. Exact-divisor steps run first (zero partial workgroups); if room
+ * remains, bounded partial-edge steps (<= 6.25% inactive edge lanes, clipped
+ * natively by AGX3 global-thread CDM launches) choose the axis minimizing
+ * padded invocations. Returns true if out_local differs from api_local. */
 bool brl_coalesce_workgroup_size_ex(const uint16_t api_local[3],
                                    const uint32_t grid_threads[3],
                                    const uint32_t max_wg_size[3],
@@ -43,29 +47,64 @@ bool brl_coalesce_workgroup_size(const uint16_t api_local[3],
                                 uint32_t max_wg_threads,
                                 uint16_t out_local[3]);
 
+/* Split a pure-global multi-subgroup API workgroup shape (multiple of 32,
+ * >= 64 threads) along the outermost axis with extent > 1 when the dispatch
+ * has fewer than min_workgroups workgroups, increasing parallelism on wide
+ * multi-core GPUs while preserving exact 32-invocation subgroup membership.
+ * Returns true if out_local differs from api_local. */
+bool brl_split_workgroup_size_ex(const uint16_t api_local[3],
+                                const uint32_t grid_threads[3],
+                                uint64_t min_workgroups,
+                                uint16_t out_local[3]);
+
+/* Chips that reshape pure-global direct compute workgroups (coalescing small
+ * workgroups up to 256/512 threads and splitting large workgroups on narrow
+ * grids): single-die native AGX3/M5 plus single-die G18G. */
+static inline bool
+brl_chip_coalesces_workgroups(enum agx_chip chip)
+{
+   return agx_chip_is_agx3_single_die(chip) || chip == AGX_CHIP_G18G;
+}
+
 static inline bool
 brl_nir_dispatch_zero_base(const uint32_t base_group[3])
 {
-   return base_group[0] == 0 && base_group[1] == 0 && base_group[2] == 0;
+   return base_group != NULL && base_group[0] == 0 && base_group[1] == 0 &&
+          base_group[2] == 0;
 }
 
-/* Compute the trimmed root descriptor upload size for a shader stage.
- * Uniform lowering loads the root pointer and set bases separately, so retain
- * that prefix.  Hardware VS and FS prologs/epilogs access only the draw arm
- * preceding push constants, so flooring graphics stages at push_offset
- * preserves every driver-synthesized root load while trimming unused
- * push-constant, dynamic-buffer, and trailing tail bytes. */
+/* The part of the root every launch of a stage reads, whatever its NIR.
+ * Uniform lowering loads the root pointer and set bases separately, and the
+ * root uniform range loads both (8 * (1 + set_count) bytes from the root), so
+ * retain that prefix.  Hardware VS and FS prologs/epilogs access only the
+ * draw arm preceding push constants, so flooring graphics stages at
+ * push_offset preserves every driver-synthesized root load. */
+static inline uint32_t
+brl_shader_root_descriptor_floor(mesa_shader_stage sw_stage,
+                                unsigned set_count, unsigned sets_offset,
+                                unsigned push_offset, unsigned full_size)
+{
+   uint64_t bytes =
+      (uint64_t)sets_offset + (uint64_t)set_count * sizeof(uint64_t);
+   if (sw_stage != MESA_SHADER_COMPUTE)
+      bytes = MAX2(bytes, (uint64_t)push_offset);
+   return (uint32_t)MIN2(ALIGN_POT(bytes, 16ull), (uint64_t)full_size);
+}
+
+/* Compute the trimmed root descriptor upload size for a shader stage: its
+ * floor (above) and every root byte the shader itself reads, trimming
+ * unused push-constant, dynamic-buffer, and trailing tail bytes. */
 static inline uint32_t
 brl_shader_root_descriptor_size(const nir_shader *nir,
                                mesa_shader_stage sw_stage,
                                unsigned set_count, unsigned sets_offset,
                                unsigned push_offset, unsigned full_size)
 {
-   unsigned bytes = brl_nir_root_size(nir, full_size);
-   bytes = MAX2(bytes, sets_offset + set_count * (unsigned)sizeof(uint64_t));
-   if (sw_stage != MESA_SHADER_COMPUTE)
-      bytes = MAX2(bytes, push_offset);
-   return MIN2(ALIGN_POT(bytes, 16), full_size);
+   const uint64_t bytes = brl_nir_root_size(nir, full_size);
+   return MAX2((uint32_t)MIN2(ALIGN_POT(bytes, 16ull), (uint64_t)full_size),
+               brl_shader_root_descriptor_floor(sw_stage, set_count,
+                                               sets_offset, push_offset,
+                                               full_size));
 }
 
 /* Active graphics root prefix: maximum of the bound VS and optional FS

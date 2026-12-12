@@ -112,4 +112,24 @@ nir_def *brl_build_ray_traversal(nir_builder *b,
 
 bool brl_nir_lower_ray_queries(struct nir_shader *shader);
 
+/* Device-provided M5 hardware intersector geometry for compute ray queries.
+ * When non-NULL on a compute shader, brl_nir_lower_m5_ray_queries() lowers
+ * traversal to the hardware intersector with automatic software fallback for
+ * candidate overflow or invalid ray edge cases. */
+struct brl_m5_rt_hw_config {
+   uint64_t scs_layout;
+   uint32_t cliques;
+   uint32_t stacks_end;
+   uint32_t driver_end;
+   uint32_t user_start;
+   uint32_t levels;
+   uint32_t user_B;
+   uint32_t driver_B;
+};
+
+/* VK_KHR_ray_query on the native M5 acceleration-structure format
+ * (brl_nir_lower_m5_ray_queries.c). */
+bool brl_nir_lower_m5_ray_queries(struct nir_shader *shader,
+                                 const struct brl_m5_rt_hw_config *hw);
+
 #endif /* BRL_NIR_RAY_TRACING_H */

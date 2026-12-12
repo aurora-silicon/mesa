@@ -127,6 +127,54 @@ TEST_F(LowerSpill, ScalarFill64)
                           i32, BITFIELD_MASK(2)));
 }
 
+/* A 64-bit component is two 32-bit words, so a 64-bit vec3 or vec4 is split
+ * into vec2 chunks to keep each mask within the 4-word limit.
+ */
+TEST_F(LowerSpill, Vec4Spill64)
+{
+   CASE(
+      {
+         agx_index mvec4 = agx_memory_register(16, AGX_SIZE_64);
+         agx_index vec4 = agx_register(8, AGX_SIZE_64);
+         vec4.channels_m1 = 4 - 1;
+         mvec4.channels_m1 = 4 - 1;
+
+         agx_mov_to(b, mvec4, vec4);
+      },
+      {
+         agx_index lo = agx_register(8, AGX_SIZE_64);
+         agx_index hi = agx_register(8 + (2 * 4), AGX_SIZE_64);
+         lo.channels_m1 = 2 - 1;
+         hi.channels_m1 = 2 - 1;
+
+         agx_stack_store(b, lo, agx_immediate(32), i32, BITFIELD_MASK(4));
+         agx_stack_store(b, hi, agx_immediate(32 + 2 * 8), i32,
+                         BITFIELD_MASK(4));
+      });
+}
+
+TEST_F(LowerSpill, Vec3Fill64)
+{
+   CASE(
+      {
+         agx_index mvec3 = agx_memory_register(16, AGX_SIZE_64);
+         agx_index vec3 = agx_register(8, AGX_SIZE_64);
+         vec3.channels_m1 = 3 - 1;
+         mvec3.channels_m1 = 3 - 1;
+
+         agx_mov_to(b, vec3, mvec3);
+      },
+      {
+         agx_index lo = agx_register(8, AGX_SIZE_64);
+         agx_index hi = agx_register(8 + (2 * 4), AGX_SIZE_64);
+         lo.channels_m1 = 2 - 1;
+
+         agx_stack_load_to(b, lo, agx_immediate(32), i32, BITFIELD_MASK(4));
+         agx_stack_load_to(b, hi, agx_immediate(32 + 2 * 8), i32,
+                           BITFIELD_MASK(2));
+      });
+}
+
 TEST_F(LowerSpill, Vec6Spill)
 {
    CASE(
@@ -228,9 +276,16 @@ TEST(SpillSlots, LargeSpillFrameHonorsLaunchCeiling)
    };
 
    const Case cases[] = {
-      /* AGX2 stays strictly capped at AGX2_MAX_SPILL_SLOTS (4096 B). */
+      /* AGX2 defaults to AGX2_MAX_SPILL_SLOTS (4096 B) when max_scratch_B is
+       * unset or explicitly capped at 4 KiB, and admits up to 16 KiB when the
+       * driver sets max_scratch_B (e.g. Vulkan GS raster replays). */
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_COMPUTE, 0, false},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_VERTEX,
+       AGX3_G17P_MAX_SPILL_B, false},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_VERTEX,
+       2u * AGX_NUM_MODELED_REGS, true},
       {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_COMPUTE,
-       AGX3_G17P_MAX_COMPUTE_SPILL_B, false},
+       2u * AGX_NUM_MODELED_REGS, true},
       /* Graphics with the default or legacy launch limits is capped at 4 KiB. */
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, MESA_SHADER_VERTEX, 0, false},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, MESA_SHADER_FRAGMENT,
@@ -397,8 +452,8 @@ TEST(SpillSlots, HighSlotEncodeRoundTripAGX3AndAGX2)
    }
 
    /* Verify AGX2 stack_store/stack_load immediate packing handles offsets
-    * >= 4096 bytes cleanly (16-bit immediate field) even though AGX2 RA itself
-    * stays bounded at AGX2_MAX_SPILL_SLOTS (4096 B). */
+    * >= 4096 bytes cleanly (16-bit immediate field) up to the modeled
+    * spill-slot ceiling. */
    for (unsigned tps_half : {2048u, 8190u}) {
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
@@ -533,7 +588,7 @@ TEST(SpillSlots, FullCompileAtomicReturnRespectsTargetCeiling)
 TEST(SpillSlots, RaMemBoundReservesAtomicReturnAndG18GAlignment)
 {
    /* AGX3B returned atomic reserves 16 bytes above align(scratch_size_B, 4).
-    * With spill_base_B = 4080 and max_scratch_B = 4096, zero spill slots
+    * With 4080 bytes of scratch and max_scratch_B = 4096, zero spill slots
     * remain so any spill must fail closed with ra_mem_exhausted. */
    {
       void *mem = ralloc_context(NULL);
@@ -549,7 +604,7 @@ TEST(SpillSlots, RaMemBoundReservesAtomicReturnAndG18GAlignment)
       b->shader->stage = MESA_SHADER_COMPUTE;
       b->shader->nir = rzalloc(mem, nir_shader);
       b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
-      b->shader->spill_base_B = AGX3_G17P_MAX_SPILL_B - 16u;
+      b->shader->scratch_size_B = AGX3_G17P_MAX_SPILL_B - 16u;
 
       agx_index addr = agx_mov(b, agx_uniform(0, AGX_SIZE_64));
       agx_index val = agx_mov(b, agx_uniform(4, AGX_SIZE_32));
@@ -565,7 +620,7 @@ TEST(SpillSlots, RaMemBoundReservesAtomicReturnAndG18GAlignment)
    }
 
    /* G18G aligns its published TPS frame to 16 bytes: under a 4088-byte limit,
-    * max aligned frame is 4080, so spill_base_B = 4080 leaves 0 spill slots. */
+    * max aligned frame is 4080, so 4080 bytes of scratch leave 0 spill slots. */
    {
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
@@ -581,7 +636,7 @@ TEST(SpillSlots, RaMemBoundReservesAtomicReturnAndG18GAlignment)
       b->shader->stage = MESA_SHADER_COMPUTE;
       b->shader->nir = rzalloc(mem, nir_shader);
       b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
-      b->shader->spill_base_B = 4080u;
+      b->shader->scratch_size_B = 4080u;
 
       build_live_rcp_chain(b, 200);
 
@@ -755,4 +810,70 @@ TEST_F(Agx3SpillConstantPhi, Agx3bFoldsAndAgx2OrPreambleUnchanged)
    ASSERT_TRUE(agx_fold_agx3_spill_constant_phis(b->shader));
    EXPECT_EQ(definition(out)->op, AGX_OPCODE_MOV_IMM);
    EXPECT_EQ(definition(out)->imm, 1u);
+}
+
+TEST_F(Agx3SpillConstantPhi, SameUniformAndGetSrCopiesJoin)
+{
+   /* Identical immutable uniform copies and GET_SR copies fold like literals,
+    * while distinct uniforms/SRs or shaders with uniform stores remain PHIs. */
+   agx_index u0 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+   agx_index u1 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+   agx_index u_other = agx_mov(b, agx_uniform(10, AGX_SIZE_32));
+   agx_index sr0 = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_index sr1 = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_index sr_other = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_Y);
+   join();
+   agx_index out_u = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index out_u_diff = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index out_sr = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index out_sr_diff = agx_temp(b->shader, AGX_SIZE_32);
+   phi(u0, u1, out_u);
+   phi(u0, u_other, out_u_diff);
+   phi(sr0, sr1, out_sr);
+   phi(sr0, sr_other, out_sr_diff);
+
+   /* When uniforms_written is set, uniform PHIs must not fold (only GET_SR). */
+   b->shader->uniforms_written = true;
+   ASSERT_TRUE(agx_fold_agx3_spill_constant_phis(b->shader));
+   EXPECT_EQ(definition(out_u)->op, AGX_OPCODE_PHI);
+   EXPECT_EQ(definition(out_u_diff)->op, AGX_OPCODE_PHI);
+   ASSERT_EQ(definition(out_sr)->op, AGX_OPCODE_GET_SR);
+   EXPECT_EQ(definition(out_sr)->sr, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   EXPECT_EQ(definition(out_sr_diff)->op, AGX_OPCODE_PHI);
+
+   /* Without uniform writes, identical uniform copies fold cleanly. */
+   b->shader->uniforms_written = false;
+   ASSERT_TRUE(agx_fold_agx3_spill_constant_phis(b->shader));
+   ASSERT_EQ(definition(out_u)->op, AGX_OPCODE_MOV);
+   EXPECT_EQ(definition(out_u)->src[0].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(definition(out_u)->src[0].value, 8u);
+   EXPECT_EQ(definition(out_u_diff)->op, AGX_OPCODE_PHI);
+}
+
+TEST(SpillSlots, Agx2SpillBoundHonorsImmediateOffsetCeiling)
+{
+   /* AGX2 stack_load/stack_store immediate byte offsets are 16-bit (< 64 KiB).
+    * When NIR scratch (scratch_size_B) already consumes >= 64 KiB, RA_MEM must
+    * fail closed instead of emitting an out-of-range stack immediate. */
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.dev.chip = AGX_CHIP_G13G;
+   key.has_scratch = true;
+   key.max_scratch_B = 2u * AGX_NUM_MODELED_REGS;
+   struct agx_shader_info out = {};
+   b->shader->key = &key;
+   b->shader->out = &out;
+   b->shader->stage = MESA_SHADER_VERTEX;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_VERTEX;
+   b->shader->scratch_size_B = 0x10000u;
+
+   build_live_rcp_chain(b, 200);
+
+   agx_ra(b->shader);
+   EXPECT_TRUE(b->shader->ra_failed);
+   EXPECT_TRUE(b->shader->ra_mem_exhausted);
+   ralloc_free(mem);
 }

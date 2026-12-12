@@ -26,9 +26,12 @@
  *
  * On AGX3B a group with every lane off still spends a cycle per instruction, so
  * short guarded paths pay for the jump: 5 is 4-6% faster than 19 there, and
- * 10, 5 and 2 are alike. AGX3C fragment shaders share the lower threshold,
- * while AGX3C compute keeps COST_JMP so short bounds-checked kernels do not
- * emit spurious forward skips.
+ * 10, 5 and 2 are alike. AGX3C fragment shaders share the lower threshold.
+ * Other AGX3C stages keep COST_JMP for divergent conditions, so short
+ * bounds-checked compute kernels do not emit spurious forward skips, and take
+ * the lower threshold for a subgroup-uniform condition: every lane leaves the
+ * arm together, so the jump is taken exactly when the arm would otherwise run
+ * with no lane active.
  */
 #define COST_JMP (19)
 #define COST_JMP_AGX3 (5)
@@ -56,28 +59,26 @@ cost_instr(const agx_context *ctx, agx_instr *I)
        * with an SFU op plus a load and ~12+ ALU clear 38 and emit
        * jmp_exec_none, while short bounds checks (e.g. 2 loads + 5 ALU = 25)
        * and standalone SFU ops stay jump-free. */
-      return (agx_isa_is_agx3(ctx->key->dev.encoding) &&
-              !ctx->key->dev.emit_agx3d)
-                ? 16
-                : 1;
+      return agx_isa_is_agx3(ctx->key->dev.encoding) ? 16 : 1;
    default:
       return 1;
    }
 }
 
-/*
- * A coverage update that runs the depth/stencil tests (AGX3 MOVMSK with
- * flag 2) must not execute with an empty EXEC. agx_nir_split_g17p_sample_tests
- * puts it in its own arm on every AGX3 encoding (G17P and M5), and a SIMD
- * group whose live lanes all take the kill arms instead otherwise still runs
- * the arm's pixel wait, update and release with no active lane, which stops
- * the 3D stage.
- */
 static bool
-testing_coverage_update(const agx_context *ctx, const agx_instr *I)
+must_skip_empty_exec(const agx_context *ctx, const agx_instr *I)
 {
-   return agx_isa_is_agx3(ctx->key->dev.encoding) &&
-          I->op == AGX_OPCODE_SAMPLE_MASK_AGX3 && (I->imm & 2);
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding))
+      return false;
+
+   /* imgwblk can write a tile even with no active lane, using coordinates
+    * that the inactive subgroup did not compute. */
+   if (I->op == AGX_OPCODE_BLOCK_IMAGE_STORE)
+      return true;
+
+   /* The empty depth/stencil test arm would still run pixel wait, update
+    * and release, stopping the 3D stage. */
+   return I->op == AGX_OPCODE_SAMPLE_MASK_AGX3 && (I->imm & 2);
 }
 
 /*
@@ -99,7 +100,7 @@ cost_between(agx_context *ctx, agx_block *from, agx_instr *from_I,
              J == agx_last_instr(target))
             break;
 
-         *must_skip |= testing_coverage_update(ctx, J);
+         *must_skip |= must_skip_empty_exec(ctx, J);
          cost += cost_instr(ctx, J);
       }
    }
@@ -119,7 +120,7 @@ cost_between(agx_context *ctx, agx_block *from, agx_instr *from_I,
          if (block == target && I == agx_last_instr(target))
             break;
 
-         *must_skip |= testing_coverage_update(ctx, I);
+         *must_skip |= must_skip_empty_exec(ctx, I);
          cost += cost_instr(ctx, I);
       }
 
@@ -163,7 +164,7 @@ try_insert_jmp(agx_context *ctx, agx_block *from, agx_instr *from_I,
     *
     *    C < J / P(all threads inactive).
     */
-   /* Testing coverage operations must be skipped with empty EXEC even when
+   /* Some operations must be skipped with empty EXEC even when
     * the block is too short to justify a jump on instruction cost alone. */
    bool must_skip = false;
    uint32_t cost_instructions =
@@ -171,14 +172,12 @@ try_insert_jmp(agx_context *ctx, agx_block *from, agx_instr *from_I,
 
    const bool low_cost_jmp =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-      (ctx->stage == MESA_SHADER_FRAGMENT &&
-       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       !ctx->key->dev.emit_agx3d);
+      ((ctx->stage == MESA_SHADER_FRAGMENT || from_I->uniform_cond) &&
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C);
    const uint32_t cost_jmp = low_cost_jmp ? COST_JMP_AGX3 : COST_JMP;
    if (!must_skip && cost_instructions < cost_jmp * inverse_probability)
       return;
 
-   /* It looks like inserting a jump will be a win. Do so. */
    if (skip_to_end_of_target)
       agx_jmp_exec_none_after(&b, target);
    else

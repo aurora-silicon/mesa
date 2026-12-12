@@ -56,7 +56,8 @@ build_fs_tri_vs(bool cw, float z_val, bool partial)
 }
 
 static nir_shader *
-build_color_fs(uint8_t rt_mask, bool discard, bool conditional)
+build_color_fs_masked(const uint8_t rt_wmask[PIPE_MAX_COLOR_BUFS],
+                      bool discard, bool conditional)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "color-fs");
@@ -71,9 +72,10 @@ build_color_fs(uint8_t rt_mask, bool discard, bool conditional)
 
    nir_def *c = nir_imm_vec4(&b, 0.25f, 0.5f, 0.75f, 1.0f);
    for (unsigned rt = 0; rt < PIPE_MAX_COLOR_BUFS; ++rt) {
-      if (!(rt_mask & BITFIELD_BIT(rt)))
+      if (!rt_wmask[rt])
          continue;
-      nir_store_output(&b, c, nir_imm_int(&b, 0), .base = rt, .write_mask = 0xf,
+      nir_store_output(&b, c, nir_imm_int(&b, 0), .base = rt,
+                       .write_mask = rt_wmask[rt],
                        .io_semantics.location = FRAG_RESULT_DATA0 + rt);
       b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + rt);
    }
@@ -83,6 +85,17 @@ build_color_fs(uint8_t rt_mask, bool discard, bool conditional)
 
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
+}
+
+static nir_shader *
+build_color_fs(uint8_t rt_mask, bool discard, bool conditional)
+{
+   uint8_t rt_wmask[PIPE_MAX_COLOR_BUFS] = {0};
+   for (unsigned rt = 0; rt < PIPE_MAX_COLOR_BUFS; ++rt) {
+      if (rt_mask & BITFIELD_BIT(rt))
+         rt_wmask[rt] = 0xf;
+   }
+   return build_color_fs_masked(rt_wmask, discard, conditional);
 }
 
 static void
@@ -119,14 +132,25 @@ check_nir_analyzers(void)
    CHECK(agx_nir_analyze_fs_color_outputs(fs_cond, &uses_discard) == 0);
    CHECK(!uses_discard);
    ralloc_free(fs_cond);
+
+   const uint8_t partial_wmask[PIPE_MAX_COLOR_BUFS] = {0xf, 0x3, 0x7, 0x1};
+   nir_shader *fs_partial = build_color_fs_masked(partial_wmask, false, false);
+   uint8_t masks[PIPE_MAX_COLOR_BUFS] = {0};
+   agx_nir_analyze_fs_color_output_masks(fs_partial, masks, &uses_discard);
+   CHECK(!uses_discard);
+   CHECK(masks[0] == 0xf && masks[1] == 0x3 && masks[2] == 0x7 &&
+         masks[3] == 0x1);
+   CHECK(agx_nir_analyze_fs_color_outputs(fs_partial, &uses_discard) == 0x1);
+   ralloc_free(fs_partial);
 }
 
 static struct pipe_resource *
-create_rt(struct pipe_screen *screen, unsigned w, unsigned h, unsigned samples)
+create_rt_format(struct pipe_screen *screen, enum pipe_format format,
+                 unsigned w, unsigned h, unsigned samples)
 {
    struct pipe_resource templ = {
       .target = PIPE_TEXTURE_2D,
-      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .format = format,
       .width0 = w,
       .height0 = h,
       .depth0 = 1,
@@ -140,6 +164,12 @@ create_rt(struct pipe_screen *screen, unsigned w, unsigned h, unsigned samples)
    /* Mark level 0 valid so agx_batch_init_state() schedules a colour reload. */
    agx_resource_set_valid(agx_resource(rsrc), 0);
    return rsrc;
+}
+
+static struct pipe_resource *
+create_rt(struct pipe_screen *screen, unsigned w, unsigned h, unsigned samples)
+{
+   return create_rt_format(screen, PIPE_FORMAT_R8G8B8A8_UNORM, w, h, samples);
 }
 
 static uint32_t
@@ -346,6 +376,63 @@ check_draw_elision(void)
                               &base_zs, &base_vp, &full_ss, 0x3, 3) &
           PIPE_CLEAR_COLOR0) != 0);
 
+   /* Format-aware reload elision: R32_FLOAT (wmask 0x1), R16G16_FLOAT (0x3),
+    * and R8G8B8X8_UNORM (0x7) elide reloads when all live channels are written,
+    * while missing a live channel preserves the reload. */
+   const uint8_t wmask_r_rg[PIPE_MAX_COLOR_BUFS] = {0x1, 0x3};
+   struct pipe_shader_state fs_r_rg_cso = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = build_color_fs_masked(wmask_r_rg, false, false),
+   };
+   void *fs_r_rg = pctx->create_fs_state(pctx, &fs_r_rg_cso);
+
+   const uint8_t wmask_rgb[PIPE_MAX_COLOR_BUFS] = {0x7};
+   struct pipe_shader_state fs_rgb_cso = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = build_color_fs_masked(wmask_rgb, false, false),
+   };
+   void *fs_rgb = pctx->create_fs_state(pctx, &fs_rgb_cso);
+
+   struct pipe_resource *rt_r32f =
+      create_rt_format(screen, PIPE_FORMAT_R32_FLOAT, 128, 64, 1);
+   struct pipe_resource *rt_rg16f =
+      create_rt_format(screen, PIPE_FORMAT_R16G16_FLOAT, 128, 64, 1);
+   struct pipe_resource *rt_rgbx =
+      create_rt_format(screen, PIPE_FORMAT_R8G8B8X8_UNORM, 128, 64, 1);
+
+   /* Positive: R32_FLOAT + R16G16_FLOAT with matching FS masks and colormasks. */
+   struct pipe_blend_state bl_r_rg = {
+      .independent_blend_enable = true,
+      .rt[0] = {.colormask = PIPE_MASK_R},
+      .rt[1] = {.colormask = PIPE_MASK_R | PIPE_MASK_G},
+   };
+   CHECK((run_first_draw_case(pctx, rt_r32f, rt_rg16f, vs, fs_r_rg, &base_rs,
+                              &bl_r_rg, &base_zs, &base_vp, &full_ss, 0xf, 3) &
+          (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_COLOR1)) == 0);
+
+   /* Positive: R8G8B8X8_UNORM with RGB-only FS output and RGB colormask. */
+   CHECK((run_first_draw_case(pctx, rt_rgbx, NULL, vs, fs_rgb, &base_rs,
+                              &mask_rgb, &base_zs, &base_vp, &full_ss, 0xf, 3) &
+          PIPE_CLEAR_COLOR0) == 0);
+
+   /* Negative: R16G16_FLOAT with R-only FS output keeps reload. */
+   CHECK((run_first_draw_case(pctx, rt_rg16f, NULL, vs, fs_r_rg, &base_rs,
+                              &base_bl, &base_zs, &base_vp, &full_ss, 0xf, 3) &
+          PIPE_CLEAR_COLOR0) != 0);
+
+   /* Negative: R16G16_FLOAT with R-only blend colormask keeps reload. */
+   struct pipe_blend_state bl_r_only = {
+      .rt[0] = {.colormask = PIPE_MASK_R},
+   };
+   CHECK((run_first_draw_case(pctx, rt_rg16f, NULL, vs, fs0, &base_rs,
+                              &bl_r_only, &base_zs, &base_vp, &full_ss, 0xf, 3) &
+          PIPE_CLEAR_COLOR0) != 0);
+
+   /* Negative: RGBA8 with RGB-only FS output keeps reload. */
+   CHECK((run_first_draw_case(pctx, rt0, NULL, vs, fs_rgb, &base_rs, &base_bl,
+                              &base_zs, &base_vp, &full_ss, 0xf, 3) &
+          PIPE_CLEAR_COLOR0) != 0);
+
    pctx->bind_vertex_elements_state(pctx, NULL);
    pctx->delete_vertex_elements_state(pctx, ve);
    pctx->bind_vs_state(pctx, NULL);
@@ -354,19 +441,341 @@ check_draw_elision(void)
    pctx->delete_fs_state(pctx, fs0);
    pctx->delete_fs_state(pctx, fs01);
    pctx->delete_fs_state(pctx, fs_disc);
+   pctx->delete_fs_state(pctx, fs_r_rg);
+   pctx->delete_fs_state(pctx, fs_rgb);
    pipe_resource_reference(&rt0, NULL);
    pipe_resource_reference(&rt1, NULL);
    pipe_resource_reference(&rt_ms, NULL);
+   pipe_resource_reference(&rt_r32f, NULL);
+   pipe_resource_reference(&rt_rg16f, NULL);
+   pipe_resource_reference(&rt_rgbx, NULL);
    pctx->destroy(pctx);
    screen->destroy(screen);
    driDestroyOptionInfo(&info);
    close(fd);
 }
 
+static unsigned
+count_psiz_stores(nir_shader *s, unsigned *top_level_out,
+                  unsigned *before_return_out, unsigned *nonzero_mask_out)
+{
+   unsigned total = 0, top_level = 0, before_return = 0, nonzero_mask = 0;
+   nir_function_impl *entry = NULL;
+   nir_foreach_function_impl(impl, s) {
+      if (impl->function->is_entrypoint) {
+         entry = impl;
+         break;
+      }
+   }
+   if (!entry)
+      return 0;
+
+   nir_foreach_block(block, entry) {
+      bool block_ends_return = false;
+      nir_instr *last = nir_block_last_instr(block);
+      if (last && last->type == nir_instr_type_jump &&
+          nir_instr_as_jump(last)->type == nir_jump_return)
+         block_ends_return = true;
+
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output ||
+             nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_PSIZ)
+            continue;
+         total++;
+         if (block->cf_node.parent == &entry->cf_node)
+            top_level++;
+         if (block_ends_return && instr != last)
+            before_return++;
+         if (nir_intrinsic_component(intr) == 0 &&
+             (nir_intrinsic_write_mask(intr) & 1))
+            nonzero_mask++;
+      }
+   }
+   if (top_level_out)
+      *top_level_out = top_level;
+   if (before_return_out)
+      *before_return_out = before_return;
+   if (nonzero_mask_out)
+      *nonzero_mask_out = nonzero_mask;
+   return total;
+}
+
+static void
+check_psiz_null_shader(void)
+{
+   nir_shader *volatile null_nir = NULL;
+   CHECK(!agx_nir_lower_point_size(null_nir, false));
+   CHECK(!agx_nir_lower_point_size(null_nir, true));
+}
+
+static void
+check_psiz_no_entrypoint(void)
+{
+   nir_shader *s =
+      nir_shader_create(NULL, MESA_SHADER_VERTEX, &agx_nir_options);
+   CHECK(!agx_nir_lower_point_size(s, true));
+   CHECK((s->info.outputs_written & VARYING_BIT_PSIZ) == 0);
+   ralloc_free(s);
+}
+
+static void
+check_psiz_mediump_16bit(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "psiz-fp16");
+   nir_store_output(&b, nir_imm_float16(&b, 0.25f), nir_imm_int(&b, 0),
+                    .io_semantics.location = VARYING_SLOT_PSIZ,
+                    .io_semantics.num_slots = 1, .write_mask = 1,
+                    .src_type = nir_type_float16);
+   nir_validate_shader(b.shader, "before psiz 16-bit");
+   CHECK(agx_nir_lower_point_size(b.shader, false));
+   nir_validate_shader(b.shader, "after psiz 16-bit");
+
+   bool found_store = false, found_fmax = false, found_fixed = false;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_fmax) {
+            CHECK(nir_instr_as_alu(instr)->def.bit_size == 32);
+            found_fmax = true;
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_fixed_point_size_agx) {
+               found_fixed = true;
+            } else if (intr->intrinsic == nir_intrinsic_store_output &&
+                       nir_intrinsic_io_semantics(intr).location ==
+                          VARYING_SLOT_PSIZ) {
+               CHECK(intr->src[0].ssa->bit_size == 16);
+               found_store = true;
+            }
+         }
+      }
+   }
+   CHECK(found_store && found_fmax && found_fixed);
+   CHECK((b.shader->info.outputs_written & VARYING_BIT_PSIZ) != 0);
+   ralloc_free(b.shader);
+}
+
+static void
+check_psiz_trailing_jump(void)
+{
+   /* Last block ends in return: inserted store must precede the jump. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "psiz-trailing-return");
+      nir_store_output(&b, nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f),
+                       nir_imm_int(&b, 0),
+                       .io_semantics.location = VARYING_SLOT_POS,
+                       .io_semantics.num_slots = 1, .write_mask = 0xf,
+                       .src_type = nir_type_float32);
+      nir_jump(&b, nir_jump_return);
+      nir_validate_shader(b.shader, "before psiz trailing return");
+      CHECK(agx_nir_lower_point_size(b.shader, true));
+      nir_validate_shader(b.shader, "after psiz trailing return");
+      unsigned before_ret = 0;
+      CHECK(count_psiz_stores(b.shader, NULL, &before_ret, NULL) == 1);
+      CHECK(before_ret == 1);
+      CHECK((b.shader->info.outputs_written & VARYING_BIT_PSIZ) != 0);
+      ralloc_free(b.shader);
+   }
+
+   /* Last block ends in halt: nothing may be emitted after the jump. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "psiz-trailing-halt");
+      nir_jump(&b, nir_jump_halt);
+      nir_validate_shader(b.shader, "before psiz trailing halt");
+      CHECK(!agx_nir_lower_point_size(b.shader, true));
+      nir_validate_shader(b.shader, "after psiz trailing halt");
+      CHECK(count_psiz_stores(b.shader, NULL, NULL, NULL) == 0);
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+check_psiz_early_return(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "psiz-early-return");
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_push_if(&b, nir_ieq_imm(&b, vid, 0));
+   nir_store_output(&b, nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f),
+                    nir_imm_int(&b, 0),
+                    .io_semantics.location = VARYING_SLOT_POS,
+                    .io_semantics.num_slots = 1, .write_mask = 0xf,
+                    .src_type = nir_type_float32);
+   nir_jump(&b, nir_jump_return);
+   nir_pop_if(&b, NULL);
+   nir_store_output(&b, nir_imm_vec4(&b, 1.0f, 1.0f, 0.0f, 1.0f),
+                    nir_imm_int(&b, 0),
+                    .io_semantics.location = VARYING_SLOT_POS,
+                    .io_semantics.num_slots = 1, .write_mask = 0xf,
+                    .src_type = nir_type_float32);
+   nir_validate_shader(b.shader, "before psiz early return");
+   CHECK(agx_nir_lower_point_size(b.shader, true));
+   nir_validate_shader(b.shader, "after psiz early return");
+
+   unsigned top_level = 0, before_ret = 0;
+   CHECK(count_psiz_stores(b.shader, &top_level, &before_ret, NULL) == 2);
+   CHECK(top_level == 1 && before_ret == 1);
+   CHECK((b.shader->info.outputs_written & VARYING_BIT_PSIZ) != 0);
+   ralloc_free(b.shader);
+}
+
+static void
+check_psiz_empty_mask_and_vector(void)
+{
+   /* A dead write_mask=0 store at PSIZ must not suppress insert_write. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "psiz-empty-mask");
+      nir_intrinsic_instr *dead_store = nir_store_output(
+         &b, nir_imm_float(&b, 2.0f), nir_imm_int(&b, 0),
+         .io_semantics.location = VARYING_SLOT_PSIZ,
+         .io_semantics.num_slots = 1, .src_type = nir_type_float32);
+      nir_intrinsic_set_write_mask(dead_store, 0);
+      CHECK(nir_intrinsic_write_mask(dead_store) == 0);
+      nir_validate_shader(b.shader, "before psiz empty mask");
+      CHECK(agx_nir_lower_point_size(b.shader, true));
+      nir_validate_shader(b.shader, "after psiz empty mask");
+      unsigned nonzero_mask = 0;
+      CHECK(count_psiz_stores(b.shader, NULL, NULL, &nonzero_mask) == 2);
+      CHECK(nonzero_mask == 1);
+      CHECK((b.shader->info.outputs_written & VARYING_BIT_PSIZ) != 0);
+      ralloc_free(b.shader);
+   }
+
+   /* A multi-component store_output writing PSIZ in component 0 must clamp and
+    * override scalar component 0 only, keeping vector width intact. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "psiz-vec4");
+      nir_store_output(&b, nir_imm_vec4(&b, 0.5f, 2.0f, 3.0f, 4.0f),
+                       nir_imm_int(&b, 0),
+                       .io_semantics.location = VARYING_SLOT_PSIZ,
+                       .io_semantics.num_slots = 1, .write_mask = 1,
+                       .src_type = nir_type_float32);
+      nir_validate_shader(b.shader, "before psiz vec4");
+      CHECK(agx_nir_lower_point_size(b.shader, false));
+      nir_validate_shader(b.shader, "after psiz vec4");
+      bool found_fmax = false, found_store = false;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_fmax) {
+               CHECK(nir_instr_as_alu(instr)->def.num_components == 1);
+               found_fmax = true;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_store_output &&
+                   nir_intrinsic_io_semantics(intr).location ==
+                      VARYING_SLOT_PSIZ) {
+                  CHECK(intr->src[0].ssa->num_components == 4);
+                  found_store = true;
+               }
+            }
+         }
+      }
+      CHECK(found_fmax && found_store);
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+check_psiz_conditional_write(void)
+{
+   /* Conditional gl_PointSize write with insert_write=true needs an
+    * unconditional top-level fallback so untaken paths still export the fixed
+    * API point size when GL_PROGRAM_POINT_SIZE is disabled. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "psiz-conditional");
+      nir_def *vid = nir_load_vertex_id(&b);
+      nir_push_if(&b, nir_ieq_imm(&b, vid, 0));
+      nir_store_output(&b, nir_imm_float(&b, 4.0f), nir_imm_int(&b, 0),
+                       .io_semantics.location = VARYING_SLOT_PSIZ,
+                       .io_semantics.num_slots = 1, .write_mask = 1,
+                       .src_type = nir_type_float32);
+      nir_pop_if(&b, NULL);
+      nir_validate_shader(b.shader, "before psiz conditional");
+      CHECK(agx_nir_lower_point_size(b.shader, true));
+      nir_validate_shader(b.shader, "after psiz conditional");
+      unsigned top_level = 0;
+      CHECK(count_psiz_stores(b.shader, &top_level, NULL, NULL) == 2);
+      CHECK(top_level == 1);
+      CHECK((b.shader->info.outputs_written & VARYING_BIT_PSIZ) != 0);
+      ralloc_free(b.shader);
+   }
+
+   /* Unconditional top-level gl_PointSize write must not add a duplicate store. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "psiz-unconditional");
+      nir_store_output(&b, nir_imm_float(&b, 4.0f), nir_imm_int(&b, 0),
+                       .io_semantics.location = VARYING_SLOT_PSIZ,
+                       .io_semantics.num_slots = 1, .write_mask = 1,
+                       .src_type = nir_type_float32);
+      nir_validate_shader(b.shader, "before psiz unconditional");
+      CHECK(agx_nir_lower_point_size(b.shader, true));
+      nir_validate_shader(b.shader, "after psiz unconditional");
+      unsigned top_level = 0;
+      CHECK(count_psiz_stores(b.shader, &top_level, NULL, NULL) == 1);
+      CHECK(top_level == 1);
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+check_point_size_lowering(void)
+{
+   check_psiz_null_shader();
+   check_psiz_no_entrypoint();
+   check_psiz_mediump_16bit();
+   check_psiz_trailing_jump();
+   check_psiz_early_return();
+   check_psiz_empty_mask_and_vector();
+   check_psiz_conditional_write();
+}
+
 int
 main(int argc, char **argv)
 {
+   if (argc > 1) {
+      if (strcmp(argv[1], "--check-psiz-null-shader") == 0) {
+         check_psiz_null_shader();
+         return 0;
+      }
+      if (strcmp(argv[1], "--check-psiz-no-entrypoint") == 0) {
+         check_psiz_no_entrypoint();
+         return 0;
+      }
+      if (strcmp(argv[1], "--check-psiz-mediump-16bit") == 0) {
+         check_psiz_mediump_16bit();
+         return 0;
+      }
+      if (strcmp(argv[1], "--check-psiz-trailing-jump") == 0) {
+         check_psiz_trailing_jump();
+         return 0;
+      }
+      if (strcmp(argv[1], "--check-psiz-early-return") == 0) {
+         check_psiz_early_return();
+         return 0;
+      }
+      if (strcmp(argv[1], "--check-psiz-empty-mask-and-vector") == 0) {
+         check_psiz_empty_mask_and_vector();
+         return 0;
+      }
+      if (strcmp(argv[1], "--check-psiz-conditional-write") == 0) {
+         check_psiz_conditional_write();
+         return 0;
+      }
+   }
+
    check_nir_analyzers();
+   check_point_size_lowering();
    if (argc > 1 && strcmp(argv[1], "--nir-only") == 0)
       return 0;
    check_draw_elision();

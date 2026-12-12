@@ -70,10 +70,8 @@ target_chip(const char *target)
       return AGX_CHIP_G15G;
    else if (!strcmp(target, "g16g"))
       return AGX_CHIP_G16G;
-   /* G18G compiles as G17G (agx3c) and re-encodes its code as agx3d, exactly
-    * as the driver's own compiles do (agx_device_key::emit_agx3d). */
    else if (!strcmp(target, "g18g"))
-      return AGX_CHIP_G17G;
+      return AGX_CHIP_G18G;
    else if (!strcmp(target, "g13x"))
       return AGX_CHIP_G13X;
    else
@@ -94,28 +92,20 @@ target_is_native_hal200(const char *target)
    return agx_chip_native_hal200(target_chip(target));
 }
 
-/* Whether a target executes AGX3 code: the native AGX3B path or the M5 AGX3C
- * one. */
+/* Whether a target executes AGX3 code. */
 static bool
 target_is_agx3(const char *target)
 {
-   const enum agx_chip chip = target_chip(target);
-   return agx_chip_native_agx3(chip) || agx_chip_g17_m5(chip);
+   return agx_encoding_is_agx3(agx_chip_isa_encoding(target_chip(target)));
 }
 
 /* Whether a target decompresses spilled compressed colour attachments in place
  * (libagx_agx3_decompress, and libagx_reset_compression_metadata for the
- * attachments a pass discards): native HAL200, and the chips with private
- * Gen10 compression (AGX_CAP_GEN10_2D_COMPRESSION). g18g compiles as G17G
- * (target_chip()) but is asked about as itself, which has no Gen10
- * compression. */
+ * attachments a pass discards): native AGX3B/Gen9, and M5 (Gen10). */
 static bool
 target_has_spill_decompress(const char *target)
 {
-   const enum agx_chip chip =
-      !strcmp(target, "g18g") ? AGX_CHIP_G18G : target_chip(target);
-   return agx_chip_native_hal200(chip) ||
-          agx_chip_has_cap(chip, AGX_CAP_GEN10_2D_COMPRESSION);
+   return agx_chip_native_or_m5(target_chip(target));
 }
 
 static const struct spirv_to_nir_options spirv_options = {
@@ -136,7 +126,6 @@ optimize(nir_shader *nir)
    do {
       progress = false;
 
-      NIR_PASS(progress, nir, nir_split_var_copies);
       NIR_PASS(progress, nir, nir_split_struct_vars, nir_var_function_temp);
       NIR_PASS(progress, nir, nir_lower_var_copies);
       NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
@@ -357,7 +346,10 @@ remap_variant(nir_function *func, unsigned variant, const char *target)
 static bool
 target_supports_program(const char *target, const nir_function *func)
 {
-   if (!strcmp(func->name, "libagx_m5_decompress_rgba16f"))
+   if (!strcmp(func->name, "libagx_ax03_decode_y") ||
+       !strcmp(func->name, "libagx_ax03_decode_uv") ||
+       !strcmp(func->name, "libagx_m5_decompress_rgba16f") ||
+       !strcmp(func->name, "libagx_m5_count_task_invocations"))
       return !strcmp(target, "g17g");
    if (!strcmp(func->name, "libagx_agx3_decompress"))
       return target_has_spill_decompress(target);
@@ -377,7 +369,7 @@ target_supports_program(const char *target, const nir_function *func)
     *
     * G18G launches these through the G17G-family compute profile; it takes
     * the qualified list below, without fast clear and with the hardware
-    * tessellator. target_is_agx3() covers it: its target chip is G17G.
+    * tessellator.
     *
     * Tessellation runs as libagx_tess_isoline/tri/quad (libagx_tessellate is
     * only the tessellator.h macro choosing one), qualified below for every
@@ -412,6 +404,7 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_resolve_unorm8x4") ||
           !strcmp(func->name, "libagx_predicate_indirect") ||
           !strcmp(func->name, "libagx_build_indirect_vdm") ||
+          !strcmp(func->name, "libagx_build_indirect_vdm_coalesce") ||
           /* Runtime VDM stream truncation for drawIndirectCount: one
            * invocation, binary search over constant spans, save/restore of one
            * 8-byte VDM record header with a pre-packed VDM_STREAM_LINK. */
@@ -444,22 +437,27 @@ target_supports_program(const char *target, const nir_function *func)
            * into the mesh dispatch record and the draw's execute word. */
           (!strcmp(target, "g17g") &&
            !strcmp(func->name, "libagx_m5_task_dispatch")) ||
-          /* G17P software task draws: one invocation of constant loads, a
-           * heap allocation and global stores into the task record. */
-          (!strcmp(target, "g17p") &&
-           !strcmp(func->name, "libagx_task_setup")) ||
+          /* GEN1 native AGX3 software task draws: one invocation of constant
+           * loads, a heap allocation and global stores into the task record. */
+          (target_is_native_agx3(target) &&
+           (!strcmp(func->name, "libagx_task_setup") ||
+            !strcmp(func->name, "libagx_g17p_patch_mesh_skip"))) ||
           (!strcmp(target, "g18g") &&
            (!strcmp(func->name, "libagx_g18_noop") ||
             !strcmp(func->name, "libagx_g18_indirect_launch"))) ||
           !strcmp(func->name, "libagx_draw_robust_index") ||
           !strcmp(func->name, "libagx_draw_robust_index_batch") ||
+          !strcmp(func->name, "libagx_draw_robust_index_jobs") ||
           !strcmp(func->name, "libagx_unroll_restart") ||
+          !strcmp(func->name, "libagx_unroll_restart_patches") ||
+          !strcmp(func->name, "libagx_line_stipple_setup") ||
           !strcmp(func->name, "libagx_gs_setup_indirect") ||
           !strcmp(func->name, "libagx_prefix_sum_geom") ||
           /* Query batches use the same native pointer loads/global stores as
            * the existing copy-query helpers; qualify their batch launch too. */
           !strcmp(func->name, "libagx_write_u32") ||
           !strcmp(func->name, "libagx_write_u32s") ||
+          !strcmp(func->name, "libagx_write_u32s_ordered") ||
           !strcmp(func->name, "libagx_reset_query") ||
           !strcmp(func->name, "libagx_copy_uchar") ||
           !strcmp(func->name, "libagx_copy_uint") ||
@@ -475,6 +473,8 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_setup_indirect_dispatch") ||
           !strcmp(func->name, "libagx_copy_timestamps") ||
           !strcmp(func->name, "libagx_increment_statistic") ||
+          /* One invocation of uniform loads, global loads and stores. */
+          !strcmp(func->name, "libagx_merge_occlusion") ||
           /* Software tessellation */
           !strcmp(func->name, "libagx_tess_setup_indirect") ||
           !strcmp(func->name, "libagx_tess_isoline") ||
@@ -735,19 +735,7 @@ main(int argc, char **argv)
                .has_scratch = target_is_agx3(*target),
             };
 
-            key.dev.encoding = !strcmp(*target, "g17g")
-                                  ? AGX_ISA_ENCODING_AGX3C
-                                  : target_is_native_agx3(*target)
-                                  ? AGX_ISA_ENCODING_AGX3B
-                                  : AGX_ISA_ENCODING_AGX2;
-            key.dev.chip = target_chip(*target);
-
-            if (!strcmp(*target, "g18g")) {
-               /* The device key agx_gather_device_key() builds for G18G. */
-               key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-               key.dev.chip = AGX_CHIP_G17G;
-               key.dev.emit_agx3d = true;
-            }
+            agx_device_key_set_target(&key.dev, target_chip(*target));
 
             if (has_atomic) {
                key.dev.needs_g13x_coherency =

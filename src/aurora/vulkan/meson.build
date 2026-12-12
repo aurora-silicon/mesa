@@ -5,6 +5,7 @@ brl_files = files(
   'brl_barrier.h',
   'brl_acceleration_structure.c',
   'brl_m5_acceleration_structure.c',
+  'brl_m5_rt.c',
   'brl_host_as.c',
   'brl_acceleration_structure.h',
   'brl_buffer.c',
@@ -60,6 +61,7 @@ brl_files = files(
   'brl_agx3_vdm_decode.c',
   'brl_agx3_vdm_decode.h',
   'brl_ppp_state.h',
+  'brl_ax03.c',
   'brl_image.c',
   'brl_image.h',
   'brl_image_layout_core.c',
@@ -83,12 +85,17 @@ brl_files = files(
   'brl_nir_vertex_preamble.c',
   'brl_nir_vertex_preamble.h',
   'brl_nir_root_size.c',
+  'brl_nir_opt_ordered_tile_reduction.c',
   'brl_nir_tile_2d_stencil.c',
   'brl_nir_tile_byte_stencil.c',
   'brl_nir_opt_compute_kernels.c',
+  'brl_nir_lower_m5_ray_queries.c',
+  'brl_nir_m5_rt_packet.c',
   'brl_nir_lower_ray_queries.c',
   'brl_nir_lower_robust_image.c',
   'brl_nir_lower_robust_image.h',
+  'brl_nir_shared_zero_init.c',
+  'brl_nir_shared_zero_init.h',
   'brl_nir_ray_tracing.c',
   'brl_ray_tracing_core.c',
   'brl_rt_inlining.c',
@@ -98,11 +105,11 @@ brl_files = files(
   'brl_nir_ray_tracing.h',
   'brl_nir_widen_16bit_varyings.c',
   'brl_nir_widen_16bit_varyings.h',
+  'brl_nir_lower_softfloat64.c',
+  'brl_nir_lower_softfloat64.h',
   'brl_native_descriptor.h',
   'brl_native_vertex_template.h',
-  'brl_native_descriptor_pack.c',
   'brl_native_descriptor_pack.h',
-  'brl_native_sampler.c',
   'brl_native_sampler.h',
   'brl_physical_device.c',
   'brl_physical_device.h',
@@ -116,9 +123,14 @@ brl_files = files(
   'brl_drm_render_core.c',
   'brl_drm_render_core.h',
   'brl_execution_allowance.h',
+  'brl_gpu_waits.c',
+  'brl_gpu_waits.h',
   'brl_pack.c',
   'brl_pack.h',
+  'brl_render_pack.c',
+  'brl_render_pack.h',
   'brl_inline_blend_layout.h',
+  'brl_g17p_varyings.h',
   'brl_partial_mrt_hsr.h',
   'brl_queue.c',
   'brl_queue.h',
@@ -157,12 +169,20 @@ brl_entrypoints = custom_target(
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'brl',
-    '--beta', with_vulkan_beta.to_string(),
+    vulkan_gen_beta_arg,
   ],
   depend_files : vk_entrypoints_gen_depend_files,
 )
 
 if with_tests
+  # Unit tests of the synchronization regression runner (no Vulkan).
+  test(
+    'borealis-sync-runner',
+    prog_python,
+    args : [files('tests/sync/test_runner.py')],
+    suite : ['asahi'],
+  )
+
   test('brl_execution_allowance',
     executable('brl_execution_allowance_test',
       files('tests/test-brl-execution-allowance.c'),
@@ -177,6 +197,12 @@ if with_tests
       ]),
     suite : ['asahi'])
 
+  test('brl_g17p_varyings',
+    executable('brl_g17p_varyings_test',
+      files('tests/test-brl-g17p-varyings.c'),
+      include_directories : [include_directories('.')]),
+    suite : ['asahi'])
+
   test('brl_inline_blend_layout',
     executable('brl_inline_blend_layout_test',
       files('tests/test-brl-inline-blend-layout.c'),
@@ -185,6 +211,29 @@ if with_tests
         inc_src, inc_asahi,
       ],
       dependencies : [idep_nir, idep_mesautil]),
+    suite : ['asahi'])
+
+  test('brl_vertex_scratch',
+    executable('brl_vertex_scratch_test',
+      files('tests/test-brl-vertex-scratch.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src]),
+    suite : ['asahi'])
+
+  test('brl_fragment_main_tests',
+    executable('brl_fragment_main_tests_test',
+      files('tests/test-brl-fragment-main-tests.c'),
+      include_directories : [include_directories('.')]),
+    suite : ['asahi'])
+
+  test('brl_early_reject',
+    executable('brl_early_reject_test',
+      files('tests/test-brl-early-reject.c'),
+      include_directories : [
+        include_directories('.'), inc_include, inc_src,
+      ],
+      dependencies : [
+        idep_mesautil, idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      ]),
     suite : ['asahi'])
 
   test('brl_partial_mrt_hsr',
@@ -263,6 +312,17 @@ if with_tests
     include_directories : [include_directories('.'), inc_include, inc_src],
     dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
 
+  test('brl_shared_zero_init', executable('brl_shared_zero_init_test',
+    files('tests/test-brl-shared-zero-init.c', 'brl_nir_shared_zero_init.c'),
+    include_directories : [include_directories('.'), inc_include, inc_src],
+    dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
+
+  test('brl_ordered_tile_reduction', executable('brl_ordered_tile_reduction_test',
+    files('tests/test-brl-ordered-tile-reduction.c',
+      'brl_nir_opt_ordered_tile_reduction.c'),
+    include_directories : [include_directories('.'), inc_include, inc_src],
+    dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
+
   test('brl_root_size', executable('brl_root_size_test',
     files('tests/test-brl-root-size.c', 'brl_nir_root_size.c'),
     include_directories : [include_directories('.'), inc_include, inc_src],
@@ -308,6 +368,29 @@ if with_tests
       executable(
         'brl_query_reset_test',
         files('tests/test-brl-query-reset.c', 'brl_query_reset.c'),
+        include_directories : [
+          include_directories('.'),
+          inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
+          inc_virtio_gpu, inc_virtio_vdrm,
+        ],
+        dependencies : [
+          idep_nir_headers, idep_mesautil, idep_libagx,
+          idep_libagx_shaders_h, idep_agx_pack,
+          idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+        ],
+        link_args : [ld_args_gc_sections],
+        gnu_symbol_visibility : 'hidden',
+      ),
+      suite : ['asahi'],
+    )
+
+    # The internal-stage launch helper (inline in brl_cmd_buffer.h) with its
+    # launches and barriers recorded.
+    test(
+      'brl_internal_stage_flush',
+      executable(
+        'brl_internal_stage_flush_test',
+        files('tests/test-brl-internal-stage-flush.c'),
         include_directories : [
           include_directories('.'),
           inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
@@ -393,6 +476,52 @@ if with_tests
       suite : ['asahi'],
     )
 
+    test(
+      'brl_gpu_waits_done',
+      executable(
+        'brl_gpu_waits_done_test',
+        files('tests/test-brl-gpu-waits-done.c', 'brl_gpu_waits.c'),
+        include_directories : [
+          include_directories('.'),
+          inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
+          inc_virtio_gpu, inc_virtio_vdrm,
+        ],
+        dependencies : [
+          idep_nir_headers, idep_mesautil, idep_libagx,
+          idep_libagx_shaders_h, idep_agx_pack,
+          idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+          idep_vulkan_wsi_headers,
+        ],
+        link_args : [ld_args_gc_sections],
+        gnu_symbol_visibility : 'hidden',
+      ),
+      suite : ['asahi'],
+    )
+
+    # Same-queue timeline waits as prior floors (brl_gpu_waits.h): records,
+    # the floors they raise and every disqualifying event; mock sync type.
+    test(
+      'brl_gpu_waits_timeline',
+      executable(
+        'brl_gpu_waits_timeline_test',
+        files('tests/test-brl-gpu-waits-timeline.c', 'brl_gpu_waits.c'),
+        include_directories : [
+          include_directories('.'),
+          inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
+          inc_virtio_gpu, inc_virtio_vdrm,
+        ],
+        dependencies : [
+          idep_nir_headers, idep_mesautil, idep_libagx,
+          idep_libagx_shaders_h, idep_agx_pack,
+          idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+          idep_vulkan_wsi_headers,
+        ],
+        link_args : [ld_args_gc_sections],
+        gnu_symbol_visibility : 'hidden',
+      ),
+      suite : ['asahi'],
+    )
+
     # Submit packing: the member check, the planner and the dependency fold,
     # resolved through the real brl_sync resolver; no device or GPU.
     test(
@@ -411,6 +540,36 @@ if with_tests
           idep_vulkan_runtime_headers, idep_vulkan_util_headers,
         ],
         link_args : [ld_args_gc_sections],
+        gnu_symbol_visibility : 'hidden',
+      ),
+      suite : ['asahi'],
+    )
+
+    # Submit-time render packing: the edge checks, the tail links and the
+    # packet's dependency fold, resolved through the real brl_sync resolver;
+    # no device or GPU.
+    test(
+      'brl_render_pack',
+      executable(
+        'brl_render_pack_test',
+        files('tests/test-brl-render-pack.c', 'brl_render_pack.c',
+              'brl_drm_render_core.c', 'brl_sync.c'),
+        link_with : [libasahi_lib],
+        include_directories : [
+          include_directories('.'),
+          inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
+          inc_virtio_gpu, inc_virtio_vdrm,
+        ],
+        dependencies : [
+          idep_nir_headers, idep_mesautil, idep_libagx,
+          idep_libagx_shaders_h, idep_agx_pack,
+          idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+        ],
+        link_args : [
+          ld_args_gc_sections,
+          cc.get_supported_link_arguments('-fno-lto'),
+          '-Wl,--wrap=util_dynarray_grow_bytes_slow',
+        ],
         gnu_symbol_visibility : 'hidden',
       ),
       suite : ['asahi'],
@@ -493,6 +652,23 @@ if with_tests
     executable(
       'brl_gen1_as_precomp_test',
       files('tests/test-brl-gen1-as-precomp.c'),
+      include_directories : [
+        include_directories('.'), inc_gallium, inc_gallium_aux, inc_include,
+        inc_src, inc_asahi,
+      ],
+      dependencies : [
+        idep_nir_headers, idep_mesautil, idep_libagx, idep_libagx_shaders_h,
+      ],
+      link_with : [libasahi_lib],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'brl_m5_as_precomp',
+    executable(
+      'brl_m5_as_precomp_test',
+      files('tests/test-brl-m5-as-precomp.c'),
       include_directories : [
         include_directories('.'), inc_gallium, inc_gallium_aux, inc_include,
         inc_src, inc_asahi,
@@ -618,7 +794,7 @@ if with_tests
     'brl_g17p_decompress',
     executable(
       'brl_g17p_decompress_test',
-      files('tests/test-brl-g17p-decompress.c', 'brl_native_descriptor_pack.c'),
+      files('tests/test-brl-g17p-decompress.c'),
       include_directories : [
         include_directories('.'), inc_gallium, inc_gallium_aux, inc_include,
         inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
@@ -700,6 +876,22 @@ if with_tests
   )
 
   test(
+    'brl_g17p_block_upload',
+    executable(
+      'brl_g17p_block_upload_test',
+      files('tests/test-brl-g17p-block-upload.c',
+            'brl_g17p_meta_copy_core.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src,
+                             inc_asahi],
+      dependencies : [idep_mesautil, idep_vulkan_util,
+                      idep_vulkan_runtime_headers],
+      link_with : [libasahi_layout],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'brl_g17p_linear_slice_copy',
     executable(
       'brl_g17p_linear_slice_copy_test',
@@ -733,7 +925,7 @@ if with_tests
     executable(
       'brl_native_descriptor_test',
       files('tests/test-brl-native-descriptor.c',
-            'brl_native_descriptor_pack.c',
+            '../lib/agx_native_descriptor.c',
             '../lib/agx_pbe_agx3_core.c'),
       include_directories : [
         include_directories('.'), inc_include, inc_src, inc_asahi,
@@ -749,7 +941,7 @@ if with_tests
     'brl_native_sampler',
     executable(
       'brl_native_sampler_test',
-      files('tests/test-brl-native-sampler.c', 'brl_native_sampler.c'),
+      files('tests/test-brl-native-sampler.c'),
       include_directories : [
         include_directories('.'), inc_include, inc_src, inc_asahi,
       ],
@@ -764,10 +956,38 @@ if with_tests
     'brl_gs_ray_query',
     executable(
       'brl_gs_ray_query_test',
-      files('tests/test-brl-gs-ray-query.c', 'brl_nir_lower_gs.c'),
-      include_directories : [include_directories('.'), inc_asahi, inc_poly],
-      dependencies : [idep_nir, idep_mesautil, idep_libpoly],
+      files('tests/test-brl-gs-ray-query.c', 'brl_nir_lower_gs.c',
+            'brl_nir_lower_m5_ray_queries.c', 'brl_nir_m5_rt_packet.c',
+            'brl_nir_lower_ray_queries.c', 'brl_nir_ray_tracing.c'),
+      include_directories : [include_directories('.'), inc_asahi, inc_poly,
+                             inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil, idep_libpoly, idep_vulkan_runtime],
       link_with : [libpoly_nir, libasahi_compiler],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'brl_m5_rt_packet',
+    executable(
+      'brl_m5_rt_packet_test',
+      files('tests/test-brl-m5-rt-packet.c', 'brl_nir_m5_rt_packet.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'brl_m5_rt_layout',
+    executable(
+      'brl_m5_rt_layout_test',
+      files('tests/test-brl-m5-rt-layout.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
+      dependencies : [idep_nir_headers, idep_mesautil],
+      link_with : [libasahi_compiler],
       gnu_symbol_visibility : 'hidden',
     ),
     suite : ['asahi'],
@@ -816,11 +1036,27 @@ brl_deps = [
   idep_libagx_shaders_h,
 ]
 
+brl_float64_spv = custom_target(
+  'float64_spv.h',
+  input : [glsl2spirv, float64_glsl_file],
+  output : 'float64_spv.h',
+  command : [
+    prog_python, '@INPUT@', '@OUTPUT@',
+    prog_glslang,
+    '--vn', 'float64_spv_source',
+    '--glsl-version', '450',
+    '-Olib',
+    glslang_depfile,
+  ],
+  depfile : 'float64_spv.h.d',
+)
+
 libbrl = static_library(
   'brl',
   [
     brl_entrypoints,
     brl_drirc,
+    brl_float64_spv,
     brl_files,
     brl_bvh_spv,
     sha1_h,
@@ -847,6 +1083,36 @@ libbrl = static_library(
 brl_wrap_test_link_args = cc.get_supported_link_arguments('-fno-lto')
 
 if with_tests
+  test(
+    'brl_m5_ray_query',
+    executable(
+      'brl_m5_ray_query_test',
+      files('tests/test-brl-m5-ray-query.c', 'brl_nir_lower_m5_ray_queries.c',
+            'brl_nir_m5_rt_packet.c', 'brl_m5_rt.c'),
+      include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+        inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+      dependencies : [brl_deps],
+      link_with : [libasahi_lib, libasahi_compiler],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'brl_m5_rt_init',
+    executable(
+      'brl_m5_rt_init_test',
+      files('tests/test-brl-m5-rt-init.c', 'brl_nir_m5_rt_packet.c', 'brl_m5_rt.c'),
+      include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+        inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+      dependencies : [brl_deps],
+      link_with : [libasahi_lib, libasahi_compiler],
+      link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
+        '-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
+        '-Wl,--wrap=agx_compile_shader_nir'],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
   test('brl_sparse_alias', executable('brl_sparse_alias_test',
     files('tests/test-brl-sparse-alias.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -854,6 +1120,35 @@ if with_tests
     dependencies : [brl_deps], link_with : [libbrl],
     link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
       '-Wl,--wrap=__vk_errorf']),
+    suite : ['asahi'])
+  test('brl_scalar_chase', executable('brl_scalar_chase_test',
+    files('tests/test-brl-scalar-chase.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]),
+    suite : ['asahi'])
+  test('brl_line_stipple', executable('brl_line_stipple_test',
+    files('tests/test-brl-line-stipple.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib, libasahi_compiler],
+    link_args : [ld_args_gc_sections]),
+    suite : ['asahi'])
+  test('brl_line_stipple_twins', executable('brl_line_stipple_twins_test',
+    files('tests/test-brl-line-stipple-twins.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
+      '-Wl,--wrap=brl_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=brl_device_ensure_geometry_heap']), suite : ['asahi'])
+  test('brl_descriptor_crawl', executable('brl_descriptor_crawl_test',
+    files('tests/test-brl-descriptor-crawl.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]),
     suite : ['asahi'])
   test('brl_rt_inlining', executable('brl_rt_inlining_test',
     files('tests/test-brl-rt-inlining.c'),
@@ -869,6 +1164,7 @@ if with_tests
     link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
       '-Wl,--wrap=agx_bo_bind', '-Wl,--wrap=agx_bo_cache_evict_all',
       '-Wl,--wrap=agx_bo_export', '-Wl,--wrap=agx_bo_import',
+      '-Wl,--wrap=agx_bo_import_host_ptr',
       '-Wl,--wrap=brl_get_cgroup_memory_available', '-Wl,--wrap=__vk_errorf',
       '-Wl,--wrap=os_get_available_system_memory',
       '-Wl,--wrap=os_get_total_physical_memory']),
@@ -886,6 +1182,14 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [brl_deps], link_with : [libbrl],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('brl_descriptor_batch_publish', executable('brl_descriptor_batch_publish_test',
+    files('tests/test-brl-descriptor-batch-publish.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
+      '-Wl,--wrap=util_flush_range_no_fence',
+      '-Wl,--wrap=util_post_flush_fence']), suite : ['asahi'])
   test('brl_shader_loop_bound_cache', executable('brl_shader_loop_bound_cache_test',
     files('tests/test-brl-shader-loop-bound-cache.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -900,6 +1204,36 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [brl_deps], link_with : [libbrl],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('brl_nested_nir', executable('brl_nested_nir_test',
+    files('tests/test-brl-nested-nir.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('brl_frag_depth_clamp', executable('brl_frag_depth_clamp_test',
+    files('tests/test-brl-frag-depth-clamp.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('brl_rt_nan_checks', executable('brl_rt_nan_checks_test',
+    files('tests/test-brl-rt-nan-checks.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('brl_aligned_ubo', executable('brl_aligned_ubo_test',
+    files('tests/test-brl-aligned-ubo.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('brl_dead_tex_fences', executable('brl_dead_tex_fences_test',
+    files('tests/test-brl-dead-tex-fences.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
   test('brl_host_image_copy', executable('brl_host_image_copy_test',
     files('tests/test-brl-host-image-copy.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -908,6 +1242,13 @@ if with_tests
     link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
       '-Wl,--wrap=__vk_errorf']),
     suite : ['asahi'])
+  test('brl_fast_link_cache', executable('brl_fast_link_cache_test',
+    files('tests/test-brl-fast-link-cache.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps, dep_thread], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
   test('brl_tes_query', executable('brl_tes_query_test', files('tests/test-brl-tes-query.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
@@ -943,12 +1284,57 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [brl_deps], link_with : [libbrl],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('brl_bounded_ssbo_stores', executable('brl_bounded_ssbo_stores_test',
+    files('tests/test-brl-bounded-ssbo-stores.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
   test('brl_aligned_uadd_sat', executable('brl_aligned_uadd_sat_test',
     files('tests/test-brl-aligned-uadd-sat.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [brl_deps], link_with : [libbrl],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('brl_bounds_lt', executable('brl_bounds_lt_test',
+    files('tests/test-brl-bounds-lt.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('brl_gen5_shadow_gather_border',
+    executable('brl_gen5_shadow_gather_border_test',
+    files('tests/test-brl-gen5-shadow-gather-border.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('brl_g16_merge_loads', executable('brl_g16_merge_loads_test',
+    files('tests/test-brl-g16-merge-loads.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('brl_aligned_ubo_wraparound', executable('brl_aligned_ubo_wraparound_test',
+    files('tests/test-brl-aligned-ubo-wraparound.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('brl_large_constants', executable('brl_large_constants_test',
+    files('tests/test-brl-large-constants.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('brl_fs_may_kill', executable('brl_fs_may_kill_test',
+    files('tests/test-brl-fs-may-kill.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
+      '-Wl,--wrap=brl_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_get_bg_eot_shader_checked']), suite : ['asahi'])
   test('brl_m5_vs_cprog', executable('brl_m5_vs_cprog_test',
     files('tests/test-brl-m5-vs-cprog.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -957,6 +1343,27 @@ if with_tests
     link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
       '-Wl,--wrap=brl_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=brl_device_ensure_geometry_heap']), suite : ['asahi'])
+  test('brl_shared_atomic64_root', executable('brl_shared_atomic64_root_test',
+    files('tests/test-brl-shared-atomic64-root.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
+      '-Wl,--wrap=brl_code_alloc', '-Wl,--wrap=agx_bo_create']), suite : ['asahi'])
+  test('brl_m5_lazy_sparse_bda', executable('brl_m5_lazy_sparse_bda_test',
+    files('tests/test-brl-m5-lazy-sparse-bda.c'), brl_bvh_spv,
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
+      '-Wl,--wrap=brl_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=brl_device_ensure_geometry_heap']), suite : ['asahi'])
+  test('brl_queue_family_transfer', executable('brl_queue_family_transfer_test',
+    files('tests/test-brl-queue-family-transfer.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
   test(
     'brl_rt_pipeline_executable',
     executable(
@@ -972,6 +1379,12 @@ if with_tests
     ),
     suite : ['asahi'],
   )
+  test('brl_as_blas_reference', executable('brl_as_blas_reference_test',
+    files('tests/test-brl-as-blas-reference.c'),
+    include_directories : [include_directories('.'), inc_include, inc_src,
+      inc_asahi],
+    dependencies : [idep_mesautil]),
+    suite : ['asahi'])
 endif
 
 libvulkan_aurora = shared_library(
@@ -1038,8 +1451,34 @@ if with_tests and ld_args_gc_sections.length() > 0
       link_args : [ld_args_gc_sections],
       gnu_symbol_visibility : 'hidden'), suite : ['asahi'])
   test(
+    'brl_compute_only_copy', executable('brl_compute_only_copy_test',
+      files('tests/test-brl-compute-only-copy.c'),
+      include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+        inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+      dependencies : [brl_deps], link_with : [libbrl, libasahi_layout],
+      link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
+        '-Wl,--wrap=brl_dispatch_precomp',
+        '-Wl,--wrap=vk_meta_copy_image',
+        '-Wl,--wrap=vk_meta_copy_buffer_to_image',
+        '-Wl,--wrap=vk_meta_resolve_image2',
+        '-Wl,--wrap=vk_meta_blit_image2',
+        '-Wl,--wrap=vk_meta_lookup_object',
+        '-Wl,--wrap=vk_meta_create_image_view',
+        '-Wl,--wrap=vk_meta_copy_buffer_addresses',
+        '-Wl,--wrap=vk_meta_get_pipeline_layout',
+        '-Wl,--wrap=brl_pool_upload'],
+      gnu_symbol_visibility : 'hidden'), suite : ['asahi'])
+  test(
     'brl_sparse_formats', executable('brl_sparse_formats_test',
       files('tests/test-brl-sparse-formats.c'),
+      include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+        inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+      dependencies : [brl_deps], link_with : [libbrl, libasahi_layout],
+      link_args : [ld_args_gc_sections],
+      gnu_symbol_visibility : 'hidden'), suite : ['asahi'])
+  test(
+    'brl_buffer_view', executable('brl_buffer_view_test',
+      files('tests/test-brl-buffer-view.c'),
       include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
         inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
       dependencies : [brl_deps], link_with : [libbrl, libasahi_layout],
@@ -1052,12 +1491,29 @@ if with_tests and ld_args_gc_sections.length() > 0
       dependencies : [brl_deps],
       link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
         '-Wl,--wrap=util_flush_range']), suite : ['asahi'])
+  vulkan_loader = cc.find_library('vulkan', required : false)
+  if vulkan_loader.found()
+    test('brl_m5_direct_refit', executable('brl_m5_direct_refit_test',
+      files('tests/test-brl-m5-direct-refit.c'), brl_bvh_spv,
+      include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
+      dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader]),
+      suite : ['asahi'], timeout : 120)
+    test('brl_gen1_plan_fused', executable('brl_gen1_plan_fused_test',
+      files('tests/test-brl-gen1-plan-fused.c'), brl_bvh_spv,
+      include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
+      dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader]),
+      suite : ['asahi'], timeout : 120)
+  endif
   test('brl_agx3_as_format', executable('brl_agx3_as_format_test',
     files('tests/test-brl-agx3-as-format.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [brl_deps], link_with : [libbrl],
     link_args : [ld_args_gc_sections, brl_wrap_test_link_args]),
+    suite : ['asahi'])
+  test('brl_m5_packed64_tlas', executable('brl_m5_packed64_tlas_test',
+    files('tests/test-brl-m5-packed64-tlas.c'),
+    include_directories : [inc_include, inc_src]),
     suite : ['asahi'])
   test('brl_as_registry', executable('brl_as_registry_test',
     files('tests/test-brl-as-registry.c'),
@@ -1077,6 +1533,12 @@ if with_tests and ld_args_gc_sections.length() > 0
       '-Wl,--wrap=brl_meta_end']), suite : ['asahi'])
   test('brl_native_feature_defaults', executable('brl_native_feature_defaults_test',
     files('tests/test-native-feature-defaults.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('brl_part_cache', executable('brl_part_cache_test',
+    files('tests/test-brl-part-cache.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [brl_deps], link_with : [libbrl],
@@ -1160,6 +1622,31 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  # Shader-object binary import: round trip, and refusal of forged root
+  # metadata. Reads the binary layout from the driver's headers.
+  brl_vulkan_shader_binary_root = executable(
+    'brl-vulkan-shader-binary-root',
+    files('tests/brl_vulkan_shader_binary_root.c'), brl_entrypoints[0],
+    include_directories : [
+      inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm, include_directories('.'),
+    ],
+    dependencies : [brl_deps, cc.find_library('vulkan')],
+    # brl_cmd_buffer.h uses GNU void-pointer arithmetic in inline helpers.
+    c_args : [c_msvc_compat_args, '-Wno-pointer-arith'],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  # Host-only: times draw recording, submits nothing. See the file header.
+  executable(
+    'brl-draw-state-bench',
+    files('tests/brl_draw_state_bench.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   executable(
     'vulkan-xfb-resume',
     files('tests/vulkan_xfb_resume.c'),
@@ -1232,6 +1719,33 @@ if with_tests
   )
 
   executable(
+    'vulkan-min-lod-emulation-cache',
+    files('tests/vulkan_min_lod_emulation_cache.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
+    'vulkan-emulation-pipeline-cache',
+    files('tests/vulkan_emulation_pipeline_cache.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
+    'vulkan-uab-emulation',
+    files('tests/vulkan_uab_emulation.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
     'vulkan-msaa-xfer',
     files('tests/vulkan_msaa_xfer.c'),
     include_directories : [inc_include],
@@ -1250,6 +1764,15 @@ if with_tests
   )
 
   executable(
+    'aurora-msaa-reload',
+    files('tests/aurora_msaa_reload.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
     'aurora-tile-visit',
     files('tests/aurora_tile_visit.c'),
     include_directories : [inc_include],
@@ -1261,6 +1784,15 @@ if with_tests
   executable(
     'aurora-restart-switch',
     files('tests/aurora_restart_switch.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
+    'aurora-sample-overlap',
+    files('tests/aurora_sample_overlap.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -1304,6 +1836,15 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  executable(
+    'aurora-uniform-select',
+    files('tests/aurora_uniform_select.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   # Also no-op shim tests, registered with the shim in ../meson.build.
   g17p_vulkan_bind_tail_state_change = executable(
     'g17p-vulkan-bind-tail-state-change',
@@ -1313,6 +1854,43 @@ if with_tests
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
   )
+
+  agx3_vulkan_fast_direct_draw_ext = executable(
+    'agx3-vulkan-fast-direct-draw-ext',
+    files('tests/agx3_vulkan_fast_direct_draw_ext.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  g17p_vulkan_gpl_fast_link = executable(
+    'g17p-vulkan-gpl-fast-link',
+    files('tests/g17p_vulkan_gpl_fast_link.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  # Serves Wayland itself, so it needs the linux-dmabuf server code.
+  if with_platform_wayland
+    # The loader names the protocol 'linux-dmabuf-v1' once it uses the stable XML.
+    _brl_dmabuf_xml = wp_protos.get('linux-dmabuf-v1',
+                                   wp_protos.get('linux-dmabuf-unstable-v1', ''))
+    brl_wsi_wayland_formats = executable(
+      'brl-wsi-wayland-formats',
+      files('tests/brl_wsi_wayland_formats.c'),
+      mod_wl.scan_xml(_brl_dmabuf_xml,
+                      client : false, server : true,
+                      include_core_only : false),
+      include_directories : [inc_include],
+      dependencies : [cc.find_library('vulkan'), dep_wayland_client,
+                      dep_wayland_server, dep_thread],
+      c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    )
+  endif
 
   g17p_vulkan_indirect_multi = executable(
     'g17p-vulkan-indirect-multi',
@@ -1350,9 +1928,74 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  brl_vulkan_capture_replay = executable(
+    'brl-vulkan-capture-replay',
+    files('tests/brl_vulkan_capture_replay.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  brl_vulkan_event_alias = executable(
+    'brl-vulkan-event-alias',
+    files('tests/brl_vulkan_event_alias.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  brl_vulkan_mip_blit_attachments = executable(
+    'brl-vulkan-mip-blit-attachments',
+    files('tests/brl_vulkan_mip_blit_attachments.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  # Submit-time render packing on reusable command buffers: packed, replayed,
+  # alone and regrouped submissions, each pixel-exact (brl_render_pack.h).
+  brl_vulkan_render_pack_replay = executable(
+    'brl-vulkan-render-pack-replay',
+    files('tests/brl_vulkan_render_pack_replay.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   brl_vulkan_sparse_bind_first_submit = executable(
     'brl-vulkan-sparse-bind-first-submit',
     files('tests/brl_vulkan_sparse_bind_first_submit.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  brl_vulkan_sparse_image_4gib = executable(
+    'brl-vulkan-sparse-image-4gib',
+    files('tests/brl_vulkan_sparse_image_4gib.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  brl_vulkan_multi_viewport_blend = executable(
+    'brl-vulkan-multi-viewport-blend',
+    files('tests/brl_vulkan_multi_viewport_blend.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  brl_vulkan_imadshl_zero_factor = executable(
+    'brl-vulkan-imadshl-zero-factor',
+    files('tests/brl_vulkan_imadshl_zero_factor.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -1377,9 +2020,55 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  brl_vulkan_refused_submit = executable(
+    'brl-vulkan-refused-submit',
+    files('tests/brl_vulkan_refused_submit.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_libdrm, dep_dl],
+    c_args : [c_msvc_compat_args],
+    link_args : ['-rdynamic'],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  brl_vulkan_heap_overflow = executable(
+    'brl-vulkan-heap-overflow',
+    files('tests/brl_vulkan_heap_overflow.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   g17p_vulkan_cross_queue = executable(
     'g17p-vulkan-cross-queue',
     files('tests/g17p_vulkan_cross_queue.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  borealis_sync = executable(
+    'borealis-sync',
+    files('tests/borealis_sync.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_thread],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  g17p_vulkan_clear_pass_load = executable(
+    'g17p-vulkan-clear-pass-load',
+    files('tests/g17p_vulkan_clear_pass_load.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  brl_vulkan_attachmentless_bounds = executable(
+    'brl-vulkan-attachmentless-bounds',
+    files('tests/brl_vulkan_attachmentless_bounds.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -1404,6 +2093,33 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  brl_vulkan_ubo_element_bounds = executable(
+    'brl-vulkan-ubo-element-bounds',
+    files('tests/brl_vulkan_ubo_element_bounds.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  brl_vulkan_ssbo_word_fields = executable(
+    'brl-vulkan-ssbo-word-fields',
+    files('tests/brl_vulkan_ssbo_word_fields.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  brl_vulkan_queued_buffer_copies = executable(
+    'brl-vulkan-queued-buffer-copies',
+    files('tests/brl_vulkan_queued_buffer_copies.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   g16s_vulkan_buffer_upload = executable(
     'g16s-vulkan-buffer-upload',
     files('tests/g16s_vulkan_buffer_upload.c'),
@@ -1418,6 +2134,17 @@ if with_tests
     files('tests/g17p_vulkan_compressed_layer_copy.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  # Ray tracing pipeline binary import: round trip, and refusal of groups
+  # that name shaders past the pipeline's stages or of the wrong stage.
+  brl_vulkan_rt_binary_groups = executable(
+    'brl-vulkan-rt-binary-groups',
+    files('tests/brl_vulkan_rt_binary_groups.c'),
+    include_directories : [include_directories('.'), inc_include, inc_src],
+    dependencies : [idep_mesautil, cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
   )
@@ -1443,6 +2170,24 @@ if with_tests
   executable(
     'vulkan-storage-compression',
     files('tests/vulkan_storage_compression.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
+    'vulkan-storage-alias',
+    files('tests/vulkan_storage_alias.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
+    'vulkan-b10g11r11-nan',
+    files('tests/vulkan_b10g11r11_nan.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan'), dep_m],
     c_args : [c_msvc_compat_args],
@@ -1482,8 +2227,20 @@ if with_tests
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [brl_deps], link_with : [libbrl]),
     timeout : 30, suite : ['asahi'])
+  test('brl_fs_static_tests_cache', executable('brl_fs_static_tests_cache_test',
+    files('tests/test-brl-fs-static-tests-cache.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl]),
+    timeout : 30, suite : ['asahi'])
   test('brl_fused_cprog', executable('brl_fused_cprog_test',
     files('tests/test-brl-fused-cprog.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl]),
+    timeout : 30, suite : ['asahi'])
+  test('brl_g15_query_ti_spill', executable('brl_g15_query_ti_spill_test',
+    files('tests/test-brl-g15-query-ti-spill.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [brl_deps], link_with : [libbrl]),
@@ -1530,6 +2287,15 @@ if with_tests
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [brl_deps], link_with : [libbrl]),
     timeout : 30, suite : ['asahi'])
+  test('brl_geometry_heap_slots', executable('brl_geometry_heap_slots_test',
+    files('tests/test-brl-geometry-heap-slots.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps, dep_thread], link_with : [libbrl],
+    link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
+      '-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
+      '-Wl,--wrap=__vk_errorf', '-Wl,--wrap=os_time_get_nano']),
+    timeout : 30, suite : ['asahi'])
   test('brl_pack_atomics', executable('brl_pack_atomics_test',
     files('tests/test-brl-pack-atomics.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
@@ -1546,6 +2312,15 @@ if with_tests
     dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
     link_args : [ld_args_gc_sections]),
     timeout : 30, suite : ['asahi'])
+
+  test('brl_copy_query_heap_opt', executable('brl_copy_query_heap_opt_test',
+    files('tests/test-brl-copy-query-heap-opt.c'),
+    brl_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
 endif
 
 if with_tests
@@ -1555,6 +2330,14 @@ if with_tests
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [brl_deps], link_with : [libbrl]),
     timeout : 30, suite : ['asahi'])
+  test('brl_query_deferred_clear', executable('brl_query_deferred_clear_test',
+    files('tests/test-brl-query-deferred-clear.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
+      '-Wl,--wrap=brl_dispatch_precomp']),
+    suite : ['asahi'])
   test('brl_query_no_access', executable('brl_query_no_access_test',
     files('tests/test-brl-query-no-access.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
@@ -1580,11 +2363,24 @@ if with_tests
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [brl_deps], link_with : [libbrl, libasahi_compiler]),
     timeout : 30, suite : ['asahi'])
+  test('brl_canny_fuse', executable('brl_canny_fuse_test',
+    files('tests/test-brl-canny-fuse.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_compiler]),
+    timeout : 120, suite : ['asahi'])
 endif
 
 if with_tests
   test('brl_attachmentless', executable('brl_attachmentless_test',
     files('tests/test-brl-attachmentless.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
+  test('brl_bounded_loop', executable('brl_bounded_loop_test',
+    files('tests/test-brl-bounded-loop.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [brl_deps], link_with : [libbrl],
@@ -1605,6 +2401,13 @@ if with_tests
     dependencies : [brl_deps], link_with : [libbrl],
     link_args : [ld_args_gc_sections]),
     timeout : 30, suite : ['asahi'])
+  test('brl_aligned_robust_loop', executable('brl_aligned_robust_loop_test',
+    files('tests/test-brl-aligned-robust-loop.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
 endif
 
 if with_tests
@@ -1617,6 +2420,169 @@ if with_tests
       '-Wl,--wrap=drmIoctl',
       '-Wl,--wrap=os_get_available_system_memory',
       '-Wl,--wrap=os_get_total_physical_memory']),
+    timeout : 30, suite : ['asahi'])
+
+  test('brl_m5_rt_overlap', executable('brl_m5_rt_overlap_test',
+    files('tests/test-brl-m5-rt-overlap.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
+    link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
+      '-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference']),
+    timeout : 30, suite : ['asahi'])
+
+  test('brl_cdm_barrier_stream', executable('brl_cdm_barrier_stream_test',
+    files('tests/test-brl-cdm-barrier-stream.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
+    link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
+      '-Wl,--wrap=brl_ensure_cs_has_space']),
+    timeout : 30, suite : ['asahi'])
+
+  test('brl_resolve_fold_resume', executable('brl_resolve_fold_resume_test',
+    files('tests/test-brl-resolve-fold-resume.c'),
+    brl_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
+    link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
+      '-Wl,--wrap=brl_meta_resolve_rendering']),
+    timeout : 30, suite : ['asahi'])
+  test('brl_bg_eot_cache_key', executable('brl_bg_eot_cache_key_test',
+    files('tests/test-brl-bg-eot-cache-key.c'),
+    brl_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
+  test('brl_cmdpool_submit_comp', executable('brl_cmdpool_submit_comp_test',
+    files('tests/test-brl-cmdpool-submit-comp.c'),
+    brl_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
+    link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
+      '-Wl,--wrap=drmSyncobjCreate',
+      '-Wl,--wrap=drmSyncobjDestroy']),
+    timeout : 30, suite : ['asahi'])
+  test('brl_submit_sync_oom', executable('brl_submit_sync_oom_test',
+    files('tests/test-brl-submit-sync-oom.c'),
+    brl_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
+    link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
+      '-Wl,--wrap=malloc',
+      '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_bo_unreference',
+      '-Wl,--wrap=drmSyncobjCreate',
+      '-Wl,--wrap=drmSyncobjDestroy',
+      '-Wl,--wrap=drmSyncobjTimelineSignal',
+      '-Wl,--wrap=drmSyncobjTimelineWait',
+      '-Wl,--wrap=drmSyncobjTransfer',
+      '-Wl,--wrap=drmSyncobjQuery',
+      '-Wl,--wrap=drmSyncobjQuery2',
+      '-Wl,--wrap=drmSyncobjWait']),
+    timeout : 30, suite : ['asahi'])
+  test('brl_empty_wait_syncobj', executable('brl_empty_wait_syncobj_test',
+    files('tests/test-brl-empty-wait-syncobj.c'),
+    brl_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
+    link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
+      '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_bo_unreference',
+      '-Wl,--wrap=drmSyncobjCreate',
+      '-Wl,--wrap=drmSyncobjDestroy',
+      '-Wl,--wrap=drmSyncobjTimelineSignal',
+      '-Wl,--wrap=drmSyncobjTimelineWait',
+      '-Wl,--wrap=drmSyncobjTransfer',
+      '-Wl,--wrap=drmSyncobjQuery',
+      '-Wl,--wrap=drmSyncobjQuery2',
+      '-Wl,--wrap=drmSyncobjWait']),
+    timeout : 30, suite : ['asahi'])
+  test('brl_draw_ppp_dedup', executable('brl_draw_ppp_dedup_test',
+    files('tests/test-brl-draw-ppp-dedup.c'),
+    brl_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
+  test('brl_cmd_publish_bounds', executable('brl_cmd_publish_bounds_test',
+    files('tests/test-brl-cmd-publish-bounds.c'),
+    brl_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
+    link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
+      '-Wl,--wrap=util_flush_range_no_fence',
+      '-Wl,--wrap=util_post_flush_fence',
+      '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_bo_unreference',
+      '-Wl,--wrap=agx_bo_bind']),
+    timeout : 30, suite : ['asahi'])
+  test('brl_g17p_launch_cache', executable('brl_g17p_launch_cache_test',
+    files('tests/test-brl-g17p-launch-cache.c'),
+    brl_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
+  test('brl_fast_vb_ib_rebind', executable('brl_fast_vb_ib_rebind_test',
+    files('tests/test-brl-fast-vb-ib-rebind.c'),
+    brl_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
+  test('brl_fast_gfx_desc_rebind', executable('brl_fast_gfx_desc_rebind_test',
+    files('tests/test-brl-fast-gfx-desc-rebind.c'),
+    brl_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
+  test('brl_g17p_mesh_ioto_cache', executable('brl_g17p_mesh_ioto_cache_test',
+    files('tests/test-brl-g17p-mesh-ioto-cache.c'),
+    brl_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
+  test('brl_fast_dispatch_desc_rebind', executable('brl_fast_dispatch_desc_rebind_test',
+    files('tests/test-brl-fast-dispatch-desc-rebind.c'),
+    brl_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
+  test('brl_depth_bias', executable('brl_depth_bias_test',
+    files('tests/test-brl-depth-bias.c'),
+    brl_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
+  test('brl_render_pack_slice_oom', executable('brl_render_pack_slice_oom_test',
+    files('tests/test-brl-render-pack-slice-oom.c'),
+    brl_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [brl_deps], link_with : [libbrl, libasahi_lib],
+    link_args : [ld_args_gc_sections, brl_wrap_test_link_args,
+      '-Wl,--wrap=util_dynarray_grow_bytes_slow',
+      '-Wl,--wrap=util_flush_range_no_fence',
+      '-Wl,--wrap=util_post_flush_fence']),
     timeout : 30, suite : ['asahi'])
 endif
 
@@ -1640,7 +2606,7 @@ if with_tests
     dependencies : [idep_nir, idep_mesautil, idep_libagx],
     link_with : [libasahi_compiler],
     link_args : [ld_args_gc_sections]),
-    timeout : 30, suite : ['asahi'])
+    timeout : 90, suite : ['asahi'])
 
   test('brl_tensor_ops', executable('brl_tensor_ops_test',
     files('tests/test-brl-tensor-ops.c', 'brl_nir_tensor_ops.c'),
@@ -1650,4 +2616,16 @@ if with_tests
     link_with : [libasahi_compiler],
     link_args : [ld_args_gc_sections]),
     timeout : 30, suite : ['asahi'])
+
+  test('brl_softfloat64', executable('brl_softfloat64_test',
+    files('tests/test-brl-softfloat64.c', 'brl_nir_lower_softfloat64.c'),
+    brl_float64_spv,
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [idep_nir, idep_mesautil, idep_libagx, idep_libagx_shaders_h,
+      idep_vtn, idep_agx_pack, idep_vulkan_runtime_headers,
+      idep_vulkan_util_headers, idep_vulkan_wsi_headers, dep_m],
+    link_with : [libasahi_compiler, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 60, suite : ['asahi'])
 endif

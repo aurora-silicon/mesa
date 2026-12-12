@@ -29,8 +29,7 @@ count_alu_op(nir_shader *shader, nir_op op)
    return n;
 }
 
-/* A divisor agx_nir_opt_uniform_idiv cannot move to the preamble, so the
- * one-sided rewrites apply to it. */
+/* A divisor agx_nir_opt_uniform_idiv cannot move to the preamble. */
 static nir_def *
 divergent_divisor(nir_builder *b)
 {
@@ -271,11 +270,10 @@ TEST(NonnegIdiv, SingleNonnegOperandDropRedundantIabs)
    ralloc_free(b.shader);
 }
 
-/* agx_nir_opt_uniform_idiv lowers a division by a uniform divisor with signed
- * magic multipliers, which beat a one-sided rewrite's unsigned division plus
- * sign fixup. Only rewrites that leave a bare udiv/umod apply to such a
- * division; a divergent divisor keeps every rewrite. */
-TEST(NonnegIdiv, UniformDivisorLeftToUniformIdiv)
+/* agx_nir_opt_uniform_idiv lowers a signed division by a uniform divisor as an
+ * unsigned division of the magnitudes plus sign fixups, so the one-sided
+ * rewrites apply to uniform divisors as to divergent ones. */
+TEST(NonnegIdiv, UniformDivisorRewrites)
 {
    glsl_type_singleton_init_or_ref();
    nir_builder b = nir_builder_init_simple_shader(
@@ -293,9 +291,9 @@ TEST(NonnegIdiv, UniformDivisorLeftToUniformIdiv)
    nir_def *d = divergent_divisor(&b);
 
    nir_def *sum = nir_idiv(&b, lid, pc_nonneg); /* udiv */
-   sum = nir_iadd(&b, sum, nir_idiv(&b, lid, pc));        /* stays idiv */
-   sum = nir_iadd(&b, sum, nir_idiv(&b, lid, pc_deref));  /* stays idiv */
-   sum = nir_iadd(&b, sum, nir_imod(&b, lid, pc));        /* stays imod */
+   sum = nir_iadd(&b, sum, nir_idiv(&b, lid, pc));        /* udiv + fixup */
+   sum = nir_iadd(&b, sum, nir_idiv(&b, lid, pc_deref));  /* udiv + fixup */
+   sum = nir_iadd(&b, sum, nir_imod(&b, lid, pc));        /* umod + fixups */
    sum = nir_iadd(&b, sum, nir_irem(&b, lid, pc));        /* umod */
    sum = nir_iadd(&b, sum, nir_idiv(&b, lid, d));         /* udiv + fixup */
    nir_store_global(&b, sum, nir_imm_int64(&b, 0), .align_mul = 4);
@@ -304,12 +302,46 @@ TEST(NonnegIdiv, UniformDivisorLeftToUniformIdiv)
    nir_opt_dce(b.shader);
    nir_validate_shader(b.shader, "nonneg-uniform-div");
 
-   EXPECT_EQ(count_alu_op(b.shader, nir_op_idiv), 2u);
-   EXPECT_EQ(count_alu_op(b.shader, nir_op_imod), 1u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_idiv), 0u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_imod), 0u);
    EXPECT_EQ(count_alu_op(b.shader, nir_op_irem), 0u);
-   EXPECT_EQ(count_alu_op(b.shader, nir_op_udiv), 2u);
-   EXPECT_EQ(count_alu_op(b.shader, nir_op_umod), 1u);
-   EXPECT_EQ(count_alu_op(b.shader, nir_op_bcsel), 1u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_udiv), 4u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_umod), 2u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_bcsel), 5u);
    ralloc_free(b.shader);
    glsl_type_singleton_decref();
+}
+
+TEST(NonnegIdiv, VectorComparisonGuardKeepsSignedDivision)
+{
+   /* The scalar guard proves both operands nonnegative. A binary comparison
+    * with vector inputs that yields one Boolean (true unless a == d == -1)
+    * proves nothing, so the division must stay signed. */
+   for (bool vector_cmp : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "nonneg-vector-cmp");
+      nir_def *a = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 16);
+      nir_def *d = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 16);
+
+      nir_def *guard = vector_cmp
+         ? nir_bany_inequal2(&b, nir_vec2(&b, a, d), nir_imm_ivec2(&b, -1, -1))
+         : nir_iand(&b, nir_ige_imm(&b, a, 0), nir_ult_imm(&b, d, 0x80000000u));
+      nir_if *nif = nir_push_if(&b, guard);
+      {
+         nir_def *q = nir_idiv(&b, a, d);
+         nir_store_global(&b, q, nir_imm_int64(&b, 0), .align_mul = 4);
+      }
+      nir_pop_if(&b, nif);
+
+      EXPECT_EQ(agx_nir_opt_nonneg_idiv(b.shader), !vector_cmp)
+         << "vector_cmp=" << vector_cmp;
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "nonneg-vector-cmp");
+
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_idiv), vector_cmp ? 1u : 0u)
+         << "vector_cmp=" << vector_cmp;
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_udiv), vector_cmp ? 0u : 1u)
+         << "vector_cmp=" << vector_cmp;
+      ralloc_free(b.shader);
+   }
 }

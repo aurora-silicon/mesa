@@ -22,8 +22,11 @@
 #include "agx3_stage_core.h"
 #include "agx3_pixel_core.h"
 #include "agx3_fltnorm_core.h"
+#include "agx3_compose/agx3_decode.h"
 #include "agx3_pack.h"
+#include "aurora/lib/agx_bg_eot.h"
 #include "aurora/lib/agx_bg_eot_key.h"
+#include "aurora/lib/agx_device.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 #include <stdio.h>
@@ -1803,6 +1806,57 @@ int main(void)
       free(part.binary);
       ralloc_free(b.shader);
    }
+   /* Signed and 16-bit saturating adds/subtracts with a small immediate must
+    * materialize the constant into a register on AGX3C (and 16-bit on AGX3B)
+    * so the register/register saturating IADD packer paths accept them. */
+   {
+      static const struct {
+         const char *name;
+         nir_op op;
+         unsigned bits;
+         bool imm_first;
+         uint32_t imm;
+      } cases[] = {
+         {"iadd_sat32_imm", nir_op_iadd_sat, 32, false, 24},
+         {"isub_sat32_imm_rhs", nir_op_isub_sat, 32, false, 24},
+         {"isub_sat32_imm_lhs", nir_op_isub_sat, 32, true, 24},
+         {"uadd_sat32_imm_high", nir_op_uadd_sat, 32, false, 0xfffffff0u},
+         {"usub_sat32_imm_lhs", nir_op_usub_sat, 32, true, 24},
+         {"iadd_sat16_imm", nir_op_iadd_sat, 16, false, 24},
+         {"uadd_sat16_imm", nir_op_uadd_sat, 16, false, 24},
+         {"isub_sat16_imm_lhs", nir_op_isub_sat, 16, true, 24},
+         {"usub_sat16_imm_lhs", nir_op_usub_sat, 16, true, 24},
+      };
+      bool all_sat_ok = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "%s", cases[i].name);
+         nir_def *x = nir_load_global(&b, 1, cases[i].bits,
+            nir_imm_int64(&b, 0x100000000ull), .align_mul = 4);
+         nir_def *k = nir_imm_intN_t(&b, cases[i].imm, cases[i].bits);
+         nir_def *res = nir_build_alu2(&b, cases[i].op,
+                                       cases[i].imm_first ? k : x,
+                                       cases[i].imm_first ? x : k);
+         nir_store_global(&b, res, nir_imm_int64(&b, 0x100000010ull),
+                          .align_mul = 4);
+         agx_preprocess_nir_m5(b.shader);
+         struct agx_shader_key key = {
+            .dev.chip = AGX_CHIP_G17S, .dev.encoding = AGX_ISA_ENCODING_AGX3C,
+            .no_preamble = true,
+         };
+         struct agx_shader_part part = {0};
+         const bool compiled = agx_compile_shader_nir(b.shader, &key, &part);
+         if (!compiled || part.info.binary_size == 0) {
+            fprintf(stderr, "M5_SAT_IMM_FAIL %s: %s\n", cases[i].name,
+                    agx3_last_pack_refusal());
+            all_sat_ok = false;
+         }
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+      printf("M5_SATURATING_IADD_IMMEDIATE_%s\n", all_sat_ok ? "PASS" : "FAIL");
+      ok &= all_sat_ok;
+   }
    /* Qt's curve coverage shader clamps a fused float product plus a
     * minifloat constant. Keep the all-f32 form on the native FMA path. */
    for (unsigned i = 0; i < 3; ++i) {
@@ -1828,6 +1882,203 @@ int main(void)
       ok &= compiled && part.info.binary_size > 0;
       free(part.binary);
       ralloc_free(b.shader);
+   }
+   /* AGX3c fltnorm accepts 16-bit half-float register sources (even or odd
+    * half-registers) for 8-bit normalized outputs, while AGX3b/AGX3d and
+    * non-register operands refuse is_f16. Decode back through the AGX3c table
+    * to assert f24=f41=1 and the exact source half-register indices. */
+   {
+      static const struct {
+         uint16_t s0, s1;
+         uint8_t srgb;
+      } f16_cases[] = {
+         {0, 1, AGX3_FLTNORM_SRGB_NONE},
+         {3, 2, AGX3_FLTNORM_SRGB_LANE0},
+         {255, 254, AGX3_FLTNORM_SRGB_NONE},
+      };
+      uint8_t bytes[AGX3_FLTNORM_MAX_LENGTH];
+      uint8_t len = 0;
+      bool f16_ok = true;
+      for (unsigned i = 0; i < sizeof(f16_cases) / sizeof(f16_cases[0]); ++i) {
+         struct agx3_fltnorm_desc d = {
+            .dest = 4,
+            .src = {
+               {.kind = AGX3_FLTNORM_SRC_REGISTER, .value = f16_cases[i].s0, .is_f16 = true},
+               {.kind = AGX3_FLTNORM_SRC_REGISTER, .value = f16_cases[i].s1, .is_f16 = true},
+            },
+            .srgb = f16_cases[i].srgb,
+            .two_lanes = true,
+         };
+         uint64_t fields[AGX3_MAX_FIELDS];
+         const bool enc =
+            agx3_fltnorm_encode(AGX_ISA_ENCODING_AGX3C, &d, bytes, &len) &&
+            len == 12;
+         const int32_t form =
+            enc ? agx3_decode(&agx3c_table, bytes, len, AGX3_MN_fltnorm, fields)
+                : -1;
+         f16_ok &= enc && form >= 0 && fields[24] == 1 && fields[41] == 1 &&
+                   fields[16] == f16_cases[i].s0 &&
+                   fields[33] == f16_cases[i].s1;
+         f16_ok &= !agx3_fltnorm_encode(AGX_ISA_ENCODING_AGX3B, &d, bytes, &len);
+         f16_ok &= !agx3_fltnorm_encode(AGX_ISA_ENCODING_AGX3D, &d, bytes, &len);
+      }
+      struct agx3_fltnorm_desc bad_imm = {
+         .dest = 4,
+         .src = {
+            {.kind = AGX3_FLTNORM_SRC_IMMEDIATE, .value = 48, .is_f16 = true},
+            {.kind = AGX3_FLTNORM_SRC_REGISTER, .value = 2, .is_f16 = true},
+         },
+         .two_lanes = true,
+      };
+      f16_ok &=
+         !agx3_fltnorm_encode(AGX_ISA_ENCODING_AGX3C, &bad_imm, bytes, &len);
+      printf("M5_FLTNORM_F16_ENCODING_%s\n", f16_ok ? "PASS" : "FAIL");
+      ok &= f16_ok;
+   }
+   /* M5 packed MRT clear alignment gate: in a 5-RT pass with RGBA16F, R16F,
+    * R11G11B10F, BGRA8 and RG16F, RG16F (offset 14) and BGRA8 (offset 18) are
+    * not 4-byte aligned and must stay on the typed clear instead of emitting
+    * R32_UINT word stores that overwrite neighbouring attachments. */
+   {
+      const enum pipe_format fmts[5] = {
+         PIPE_FORMAT_R16G16B16A16_FLOAT,
+         PIPE_FORMAT_R16_FLOAT,
+         PIPE_FORMAT_R11G11B10_FLOAT,
+         PIPE_FORMAT_B8G8R8A8_UNORM,
+         PIPE_FORMAT_R16G16_FLOAT,
+      };
+      struct agx_tilebuffer_layout tib =
+         agx_build_tilebuffer_layout(fmts, 5, 1, false);
+      bool align_ok =
+         agx_tilebuffer_offset_B(&tib, 0) == 4 &&
+         agx_tilebuffer_offset_B(&tib, 1) == 12 &&
+         agx_tilebuffer_offset_B(&tib, 2) == 0 &&
+         agx_tilebuffer_offset_B(&tib, 3) == 18 &&
+         agx_tilebuffer_offset_B(&tib, 4) == 14 &&
+         agx_m5_packed_clear_rt_ok(&tib, 0) &&
+         agx_m5_packed_clear_rt_ok(&tib, 1) &&
+         agx_m5_packed_clear_rt_ok(&tib, 2) &&
+         !agx_m5_packed_clear_rt_ok(&tib, 3) &&
+         !agx_m5_packed_clear_rt_ok(&tib, 4);
+
+      struct agx_device dev = {.chip = AGX_CHIP_G17S};
+      struct agx_bg_eot_key bg = {
+         .tib = tib,
+         .op = {AGX_BG_CLEAR, AGX_BG_CLEAR, AGX_BG_CLEAR, AGX_BG_CLEAR,
+                AGX_BG_CLEAR},
+         .reserved_preamble = 4 + 8 * 5,
+         .mixed_mrt = true,
+         .packed_clear_mask = 0x7,
+      };
+      struct agx_shader_part part = {0};
+      const bool compiled = agx_compile_background_shader(&dev, &bg, &part);
+      align_ok &= compiled && part.info.binary_size > 0 && part.info.nr_gprs > 0 &&
+                  part.info.agx3_staging_known && !part.info.scratch_size;
+      free(part.binary);
+      printf("M5_BG_PACKED_CLEAR_ALIGNMENT_%s\n", align_ok ? "PASS" : "FAIL");
+      ok &= align_ok;
+   }
+   /* M5 8x MSAA MRT reload regression (dEQP-VK multisample dynamic_rendering
+    * random_107): RGBA16F @ RT0, RGBA16_SINT @ RT1, NONE @ RT2, RGBA8_UNORM @
+    * RT3 under the production M5 imageblock budget (all three resident at byte
+    * offsets 0, 8, 16 with a 24-byte sample stride) must stay on W32 and
+    * compile cleanly in both single-layer and layered forms without
+    * overflowing the tile-store payload bank. */
+   {
+      const enum pipe_format fmts[4] = {
+         PIPE_FORMAT_R16G16B16A16_FLOAT,
+         PIPE_FORMAT_R16G16B16A16_SINT,
+         PIPE_FORMAT_NONE,
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+      };
+      struct agx_device dev = {.chip = AGX_CHIP_G17S};
+      bool msaa_ok = true;
+      for (unsigned layered = 0; layered < 2; ++layered) {
+         struct agx_tilebuffer_layout tib = agx_build_tilebuffer_layout_resident(
+            fmts, 4, 8, layered != 0, AGX_MAX_RENDER_TARGETS * 16, 65536, 2048,
+            0);
+         msaa_ok &= !tib.spilled[0] && !tib.spilled[1] && !tib.spilled[3] &&
+                    tib.sample_size_B == 24 &&
+                    agx_tilebuffer_offset_B(&tib, 0) == 0 &&
+                    agx_tilebuffer_offset_B(&tib, 1) == 8 &&
+                    agx_tilebuffer_offset_B(&tib, 3) == 16;
+         struct agx_bg_eot_key bg = {
+            .tib = tib,
+            .op = {AGX_BG_LOAD, AGX_BG_LOAD, AGX_BG_EOT_NONE, AGX_BG_LOAD},
+            .mixed_mrt = true,
+         };
+         struct agx_shader_part part = {0};
+         const bool compiled = agx_compile_background_shader(&dev, &bg, &part);
+         msaa_ok &= compiled && part.info.binary_size > 0 &&
+                    part.info.nr_gprs > 0 && part.info.agx3_staging_known &&
+                    !part.info.scratch_size && part.info.uses_txf;
+         free(part.binary);
+      }
+      printf("M5_BG_MSAA8_MRT_RELOAD_%s\n", msaa_ok ? "PASS" : "FAIL");
+      ok &= msaa_ok;
+   }
+   /* G18G packed single-RT/MRT background clears and raw32 R11G11B10_FLOAT
+    * background reloads must compile cleanly and emit strictly smaller
+    * programs than unpacked float-to-format clear/reload shaders. */
+   {
+      const enum pipe_format packed_fmts[] = {
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_B8G8R8A8_UNORM,
+         PIPE_FORMAT_R16G16B16A16_FLOAT,
+         PIPE_FORMAT_R16G16_FLOAT,
+         PIPE_FORMAT_R16_FLOAT,
+         PIPE_FORMAT_R11G11B10_FLOAT,
+      };
+      struct agx_device dev = {.chip = AGX_CHIP_G18G};
+      bool g18_ok = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(packed_fmts); ++i) {
+         const enum pipe_format fmts[1] = {packed_fmts[i]};
+         struct agx_tilebuffer_layout tib =
+            agx_build_tilebuffer_layout(fmts, 1, 1, false);
+         g18_ok &= agx_m5_packed_clear_rt_ok(&tib, 0);
+         struct agx_bg_eot_key bg_packed = {
+            .tib = tib,
+            .op = {AGX_BG_CLEAR},
+            .reserved_preamble = 12,
+            .packed_clear_mask = 1u,
+         };
+         struct agx_bg_eot_key bg_plain = bg_packed;
+         bg_plain.packed_clear_mask = 0;
+         struct agx_shader_part p_packed = {0}, p_plain = {0};
+         g18_ok &= agx_compile_background_shader(&dev, &bg_packed, &p_packed);
+         g18_ok &= agx_compile_background_shader(&dev, &bg_plain, &p_plain);
+         g18_ok &= p_packed.info.binary_size > 0 &&
+                   p_packed.info.binary_size < p_plain.info.binary_size &&
+                   p_packed.info.nr_gprs > 0 &&
+                   p_packed.info.agx3_staging_known &&
+                   !p_packed.info.scratch_size && !p_packed.info.uses_txf;
+         free(p_packed.binary);
+         free(p_plain.binary);
+      }
+      for (unsigned layered = 0; layered < 2; ++layered) {
+         const enum pipe_format fmts[1] = {PIPE_FORMAT_R11G11B10_FLOAT};
+         struct agx_tilebuffer_layout tib =
+            agx_build_tilebuffer_layout(fmts, 1, 1, layered != 0);
+         struct agx_bg_eot_key bg_raw = {
+            .tib = tib,
+            .op = {AGX_BG_LOAD},
+            .raw32_load_mask = 1u,
+         };
+         struct agx_bg_eot_key bg_plain = bg_raw;
+         bg_plain.raw32_load_mask = 0;
+         struct agx_shader_part p_raw = {0}, p_plain = {0};
+         g18_ok &= agx_compile_background_shader(&dev, &bg_raw, &p_raw);
+         g18_ok &= agx_compile_background_shader(&dev, &bg_plain, &p_plain);
+         g18_ok &= p_raw.info.binary_size > 0 &&
+                   p_raw.info.binary_size < p_plain.info.binary_size &&
+                   p_raw.info.nr_gprs > 0 && p_raw.info.agx3_staging_known &&
+                   !p_raw.info.scratch_size && p_raw.info.uses_txf;
+         free(p_raw.binary);
+         free(p_plain.binary);
+      }
+      printf("G18G_BG_PACKED_CLEAR_AND_RAW32_LOAD_%s\n",
+             g18_ok ? "PASS" : "FAIL");
+      ok &= g18_ok;
    }
    glsl_type_singleton_decref();
    return !ok;

@@ -36,6 +36,8 @@
 #include "aurora/compiler/agx3_compute_program.h"
 #include "aurora/compiler/agx3_graphics_program.h"
 #include "aurora/compiler/agx3_transcode.h"
+#include "c11/threads.h"
+#include "brl_native_sampler.h"
 #include "brl_physical_device.h"
 #include "brl_shader.h"
 #include "libagx_dgc.h"
@@ -58,26 +60,6 @@
 /* The G18G image-write state record (AGX_G18G_WRITE_STATE1_INIT). */
 static const uint8_t brl_g18g_write_state1[32] = AGX_G18G_WRITE_STATE1_INIT;
 
-/* G18G: most dependent compute launches that share one CDM stream (one
- * submit, one fence; brl_dispatch_g17g_native).
- *
- * 64 is where decode throughput stops rising, measured on one G18G with
- * llama-bench (7B Q4_0, -fa off -p 0 -n 32 -r 3) in 07a390b08a9: 1.83
- * (batch 8), 2.76 (16), 3.14 (32), 3.44 (64), 3.43 (128) and 3.40 (256)
- * tokens per second, with identical generated text and no G18 failure
- * lines. Prefill (pp512, pp2048 at -ub 512 and 2048) does not regress at
- * 64. The earlier ceiling of 8 (ba6b26abb75) came from a firmware stall
- * above 9 launches per stream on large flat grids (G18_RECOVERY_PB
- * restart loop -> G18_APP_JOB_FAILED EIO); it did not reproduce at batch
- * 10 to 256 on decode or at 64 on prefill, but its cause is not known.
- */
-#define BRL_G18_BATCH_LAUNCHES 64
-
-/* The stream must stay under the kernel's g18_compute_stream_max (64 KiB
- * with the G18 admission patch), which ba6b26abb75 put at 1400 launches. */
-static_assert(BRL_G18_BATCH_LAUNCHES <= 1400,
-              "G18G CDM stream exceeds the kernel's stream size limit");
-
 /* EXP-G1b's native access::write argument is a PBE pointer followed by a
  * pointer to this control descriptor, including when it follows a sampled
  * texture in the argument table. It is not the read_write clamp scalar. */
@@ -85,10 +67,54 @@ static const uint8_t brl_g17p_native_write_control[32] = {
    0x08, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00,
 };
 
+static const uint8_t brl_g17p_native_read_write_control[32] = {
+   0x68, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x03, 0x1b,
+   0x08, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00,
+};
+
+static uint64_t
+brl_g17p_cs_upload_write_control(struct brl_cmd_buffer *cmd, bool write_only)
+{
+   uint64_t *slot = write_only ? &cmd->g17p_cs_tex_cache.write_control_va
+                               : &cmd->g17p_cs_tex_cache.rw_control_va;
+   if (*slot)
+      return *slot;
+   const uint64_t va =
+      brl_pool_upload(cmd,
+                     write_only ? brl_g17p_native_write_control
+                                : brl_g17p_native_read_write_control,
+                     sizeof(brl_g17p_native_write_control), 32);
+   if (va) {
+      *slot = va;
+      cmd->g17p_cs_cache_used = true;
+   }
+   return va;
+}
+
+static uint64_t
+brl_g17p_cs_upload_tex_pointers(struct brl_cmd_buffer *cmd,
+                               const uint64_t *pointers, unsigned count)
+{
+   assert(count > 0 && count <= 4);
+   struct brl_g17p_cs_tex_cache *tc = &cmd->g17p_cs_tex_cache;
+   if (tc->pointers_va && tc->pointer_count == count &&
+       memcmp(tc->pointers, pointers, count * sizeof(pointers[0])) == 0)
+      return tc->pointers_va;
+
+   const uint64_t va =
+      brl_pool_upload(cmd, pointers, count * sizeof(pointers[0]), 8);
+   if (va) {
+      memcpy(tc->pointers, pointers, count * sizeof(pointers[0]));
+      tc->pointer_count = (uint8_t)count;
+      tc->pointers_va = va;
+      cmd->g17p_cs_cache_used = true;
+   }
+   return va;
+}
+
 /* Root, texture pointers, promoted constants and the ray-query range, plus
  * the uniform DMA spans of an application kernel (each at most a buffer part
  * and a zero-page tail; brl_g17p_dma_ranges()). */
-#define BRL_G17P_COMPUTE_MAX_RANGES (4u + 2u * AGX3_UNIFORM_DMA_MAX_SPANS)
 #define BRL_G17P_LOADER_MAX_SHAPES  4u
 static_assert(BRL_G17P_COMPUTE_MAX_RANGES <= BRL_G17P_PATCH_MAX_RANGES,
               "patch plan capacity");
@@ -107,6 +133,7 @@ struct brl_g17p_loader {
    uint32_t scratch_size;
    uint32_t compiler_d;
    uint32_t threadgroup_memory_size_B;
+   uint16_t imageblock_stride_B;
    uint32_t constant_program_size;
    uint16_t nr_gprs;
    bool compiler_d_valid;
@@ -141,6 +168,32 @@ brl_m5_loader_list_free(void **head)
       l = next;
    }
    *head = NULL;
+}
+
+static void
+brl_m5_compute_program_desc_set_device(
+   const struct brl_device *dev,
+   struct agx3_g17p_graphics_program_desc *desc)
+{
+   desc->usc_clusters = dev->dev.params.num_clusters_total;
+}
+
+static bool
+brl_m5_compute_program_generate(const struct brl_device *dev,
+                               struct agx3_g17p_graphics_program_desc *desc,
+                               struct agx3_g17p_graphics_program *program)
+{
+   brl_m5_compute_program_desc_set_device(dev, desc);
+   return agx3_g17g_compute_program_generate(dev->dev.chip, desc, program);
+}
+
+static bool
+brl_m5_compute_launch_bind(const struct brl_device *dev,
+                          struct agx3_g17p_native_compute_program_desc *desc,
+                          struct agx3_compute_program *launch)
+{
+   desc->ordering_memory_scope = agx_cdm_ordering_memory_scope(&dev->dev);
+   return agx3_m5_native_compute_program_bind(dev->dev.chip, desc, launch);
 }
 
 static bool
@@ -178,23 +231,25 @@ brl_m5_loader_create(struct brl_device *dev,
    struct agx3_g17p_graphics_program_template *t = calloc(1, sizeof(*t));
    if (!t)
       return NULL;
+   struct agx3_g17p_graphics_program_desc desc = *d;
+   brl_m5_compute_program_desc_set_device(dev, &desc);
    struct brl_m5_compute_loader *l = NULL;
-   if (!agx3_g17g_compute_program_template_generate(dev->dev.chip, d, t))
+   if (!agx3_g17g_compute_program_template_generate(dev->dev.chip, &desc, t))
       goto out;
    l = calloc(1, sizeof(*l) + t->program.length);
    if (!l)
       goto out;
-   if (!brl_g17p_patch_plan_init(&l->plan, d->uniform_ranges,
-                                d->uniform_range_count, t->relocations,
+   if (!brl_g17p_patch_plan_init(&l->plan, desc.uniform_ranges,
+                                desc.uniform_range_count, t->relocations,
                                 t->relocation_count, t->program.length, false)) {
       free(l);
       l = NULL;
       goto out;
    }
-   l->desc = *d;
+   l->desc = desc;
    l->desc.uniform_ranges = l->ranges;
-   memcpy(l->ranges, d->uniform_ranges,
-          d->uniform_range_count * sizeof(l->ranges[0]));
+   memcpy(l->ranges, desc.uniform_ranges,
+          desc.uniform_range_count * sizeof(l->ranges[0]));
    l->length = t->program.length;
    memcpy(l->bytes, t->program.bytes, l->length);
 out:
@@ -285,6 +340,7 @@ brl_g17p_loader_matches(const struct brl_g17p_loader *l,
        l->compiler_d_valid != d->compiler_d_valid ||
        l->compiler_d != d->compiler_d ||
        l->threadgroup_memory_size_B != d->threadgroup_memory_size_B ||
+       l->imageblock_stride_B != d->imageblock_stride_B ||
        l->launch_sources.ti_spill_bytes != d->launch_sources.ti_spill_bytes ||
        l->launch_sources.ti_largest_ipr_bytes !=
           d->launch_sources.ti_largest_ipr_bytes ||
@@ -346,6 +402,7 @@ brl_g17p_loader_create(struct brl_device *dev,
       .scratch_size = desc->scratch_size,
       .compiler_d = desc->compiler_d,
       .threadgroup_memory_size_B = desc->threadgroup_memory_size_B,
+      .imageblock_stride_B = desc->imageblock_stride_B,
       .constant_program_size = desc->constant_program.code_size,
       .nr_gprs = desc->nr_gprs,
       .compiler_d_valid = desc->compiler_d_valid,
@@ -373,32 +430,67 @@ out:
    return l;
 }
 
+static bool
+brl_g17p_ranges_overlap(const struct agx3_ioto_uniform_range *ranges,
+                       unsigned range_count)
+{
+   for (unsigned i = 0; i < range_count; ++i) {
+      if (!ranges[i].size_halfs)
+         continue;
+      const uint64_t a0 = ranges[i].address;
+      const uint64_t a1 = a0 + (uint64_t)ranges[i].size_halfs * 2;
+      for (unsigned j = i + 1; j < range_count; ++j) {
+         if (!ranges[j].size_halfs)
+            continue;
+         const uint64_t b0 = ranges[j].address;
+         const uint64_t b1 = b0 + (uint64_t)ranges[j].size_halfs * 2;
+         if (a0 < b1 && b0 < a1)
+            return true;
+      }
+   }
+   return false;
+}
+
 /* The loader for desc's program and uniform layout, composed on first use.
  * Lists are shared by every command buffer of the device. */
 static const struct brl_g17p_loader *
-brl_g17p_loader_get(struct brl_device *dev, void **head,
-                   const struct agx3_g17p_compute_program_desc *desc)
+brl_g17p_loader_get_ex(struct brl_device *dev, void **head,
+                      const struct agx3_g17p_compute_program_desc *desc,
+                      bool force_independent)
 {
    unsigned shapes = 0;
    for (struct brl_g17p_loader *l = p_atomic_read(head); l; l = l->next) {
       if (!brl_g17p_loader_matches(l, desc))
          continue;
-      if (brl_g17p_patch_plan_fits(&l->plan, desc->uniform_ranges))
+      if ((!force_independent || !l->plan.shared) &&
+          brl_g17p_patch_plan_fits(&l->plan, desc->uniform_ranges))
          return l;
       ++shapes;
    }
 
+   /* Overlapping ranges cannot build an independent plan because relocation
+    * matching resolves by address; do not cache duplicate shared loaders when
+    * the caller explicitly requires independent patching. */
+   if (force_independent &&
+       brl_g17p_ranges_overlap(desc->uniform_ranges, desc->uniform_range_count))
+      return NULL;
+
    /* A layout whose ranges keep moving relative to each other gets one
     * program with a base per range, which fits any addresses. */
-   struct brl_g17p_loader *created =
-      brl_g17p_loader_create(dev, desc, shapes >= BRL_G17P_LOADER_MAX_SHAPES);
+   struct brl_g17p_loader *created = brl_g17p_loader_create(
+      dev, desc, force_independent || shapes >= BRL_G17P_LOADER_MAX_SHAPES);
    if (!created)
       return NULL;
+   if (force_independent && created->plan.shared) {
+      free(created);
+      return NULL;
+   }
 
    while (true) {
       struct brl_g17p_loader *first = p_atomic_read(head);
       for (struct brl_g17p_loader *l = first; l; l = l->next) {
          if (brl_g17p_loader_matches(l, desc) &&
+             (!force_independent || !l->plan.shared) &&
              brl_g17p_patch_plan_fits(&l->plan, desc->uniform_ranges)) {
             free(created);
             return l;
@@ -410,26 +502,60 @@ brl_g17p_loader_get(struct brl_device *dev, void **head,
    }
 }
 
+static const struct brl_g17p_loader *
+brl_g17p_loader_get(struct brl_device *dev, void **head,
+                   const struct agx3_g17p_compute_program_desc *desc)
+{
+   return brl_g17p_loader_get_ex(dev, head, desc, false);
+}
+
 /* Copy the loader into the command buffer with ranges' addresses. */
 static bool
 brl_g17p_loader_emit(struct brl_cmd_buffer *cmd, const struct brl_g17p_loader *l,
                     const struct agx3_ioto_uniform_range *ranges,
                     uint64_t *program_va, struct brl_g17p_compute_program_ref *out)
 {
+   struct brl_ioto_arena *arena = &cmd->ioto;
+   const uint32_t len = l->length;
+   const uint32_t mask = BRL_IOTO_PROGRAM_ALIGNMENT - 1;
+   uint8_t *dst = NULL;
+   uint64_t va = 0;
    struct brl_ioto_reservation r;
-   if (!brl_cmd_reserve_ioto_program(cmd, l->length, "G17P loader", &r))
-      return false;
+   bool slow = false;
 
-   memcpy(r.map, l->bytes, l->length);
-   brl_g17p_patch_plan_apply(&l->plan, ranges, r.map);
+   if (likely(len != 0 && arena->map && arena->cursor <= arena->capacity &&
+              arena->cursor <= UINT32_MAX - mask)) {
+      const uint32_t offset = (arena->cursor + mask) & ~mask;
+      if (likely(offset <= arena->capacity && len <= arena->capacity - offset)) {
+         dst = arena->map + offset;
+         va = arena->base + offset;
+         arena->cursor = offset + len;
+         arena->programs++;
+         arena->program_bytes += len;
+         if (unlikely(!brl_g17p_cached_cmd_memory(&brl_cmd_buffer_device(cmd)->dev)))
+            agx_bo_assert_range(arena->bo, offset, len);
+      }
+   }
 
-   const uint64_t va = brl_cmd_publish_ioto_program(cmd, &r, l->length);
-   if (!va)
-      return false;
+   if (unlikely(!dst)) {
+      if (!brl_cmd_reserve_ioto_program(cmd, len, "G17P loader", &r))
+         return false;
+      dst = r.map;
+      slow = true;
+   }
+
+   memcpy(dst, l->bytes, len);
+   brl_g17p_patch_plan_apply(&l->plan, ranges, dst);
+
+   if (unlikely(slow)) {
+      va = brl_cmd_publish_ioto_program(cmd, &r, len);
+      if (!va)
+         return false;
+   }
 
    *program_va = va;
    *out = (struct brl_g17p_compute_program_ref){
-      .bytes = r.map,
+      .bytes = dst,
       .length = l->length,
       .launch = l->launch,
    };
@@ -531,6 +657,12 @@ brl_cmd_buffer_begin_compute(struct brl_cmd_buffer *cmd,
 void
 brl_cmd_invalidate_compute_state(struct brl_cmd_buffer *cmd)
 {
+   if (!cmd->used_cs) {
+      cmd->state.cs.cdm_barrier_pending = false;
+      cmd->state.cs.cdm_barrier_full_needed = false;
+      cmd->state.cs.cdm_stream_has_images = false;
+      return;
+   }
    struct brl_push_descriptor_set *push[BRL_MAX_SETS];
    memcpy(push, cmd->state.cs.descriptors.push, sizeof(push));
    memset(&cmd->state.cs, 0, sizeof(cmd->state.cs));
@@ -545,16 +677,40 @@ void
 brl_cmd_bind_compute_shader(struct brl_cmd_buffer *cmd,
                            struct brl_api_shader *shader)
 {
+   cmd->used_cs = true;
    cmd->state.cs.shader = shader;
 }
 
-/* A compute shader compiled without custom-border emulation dispatches as
- * its emulating twin once the device has created a sampler that needs it. */
+/* A compute shader compiled without sparse-buffer guards, image-view minLod
+ * emulation, or custom-border emulation dispatches as its guarded / emulating
+ * twin once the device needs it. */
 static void
 brl_cmd_resolve_compute_border(struct brl_cmd_buffer *cmd)
 {
    struct brl_api_shader *shader = cmd->state.cs.shader;
    struct brl_device *dev = brl_cmd_buffer_device(cmd);
+
+   if (shader && unlikely(shader->sparse_bda_source) &&
+       p_atomic_read(&brl_device_physical(dev)->sparse_bda_residency)) {
+      struct brl_api_shader *twin = brl_sparse_bda_twin(dev, shader);
+      if (twin) {
+         cmd->state.cs.shader = twin;
+         shader = twin;
+      } else {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   if (shader && unlikely(shader->min_lod_source) &&
+       p_atomic_read(&brl_device_physical(dev)->min_lod_emulation)) {
+      struct brl_api_shader *twin = brl_min_lod_twin(dev, shader);
+      if (twin) {
+         cmd->state.cs.shader = twin;
+         shader = twin;
+      } else {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
 
    if (shader && unlikely(shader->border_source) &&
        p_atomic_read(&brl_device_physical(dev)->border_emulation)) {
@@ -578,7 +734,7 @@ bool
 brl_cdm_visibility_flush_needed(const struct brl_device *dev,
                                const struct brl_cs *cs, bool memory)
 {
-   if (cs->stats.cmds == 0)
+   if (cs->stats.cmds == 0 || cs->g18_dispatch_sealed)
       return false;
    if (cs->current != cs->strong_flush_end)
       return true;
@@ -594,17 +750,22 @@ brl_cdm_pack_visibility_flush(const struct brl_device *dev, bool memory,
     * post-dispatch cache flush on every grounded G15--G17 identity.  Keep
     * Borealis's deliberately conservative flush-after-every-launch
     * policy, but encode it in the target command-stream ISA. */
+   const bool memory_scope = brl_cdm_flush_has_memory_scope(dev, memory);
    const struct agx3_cdm_barrier_info info = {
       .chip = dev->dev.chip,
       .flags = 0x5,
-      .wide_visibility = agx_chip_cdm_wide_visibility(dev->dev.chip),
-      .flush_memory = brl_cdm_flush_has_memory_scope(dev, memory),
+      .wide_visibility = agx_chip_cdm_wide_visibility(dev->dev.chip) ||
+                         (memory_scope && dev->dev.chip == AGX_CHIP_G16G),
+      .flush_memory = memory_scope &&
+                      agx_chip_has_record(dev->dev.chip,
+                                          AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY),
    };
    return agx3_cdm_barrier_pack(&info, packed);
 }
 
 static void
-brl_cdm_flush(struct brl_device *dev, struct brl_cs *cs, bool memory)
+brl_cdm_flush_impl(struct brl_device *dev, struct brl_cs *cs, bool memory,
+                  bool pure_ssbo)
 {
    assert(cs->type == BRL_CS_CDM);
    assert(cs->current + AGX_CDM_BARRIER_LENGTH < cs->end &&
@@ -612,25 +773,31 @@ brl_cdm_flush(struct brl_device *dev, struct brl_cs *cs, bool memory)
 
    switch (agx_chip_command_stream_generation(dev->dev.chip)) {
    case AGX_CS_GENERATION_AGX2:
+      cs->cdm_flush_pending = false;
       if (cs->current == cs->strong_flush_end)
          return;
 
       {
-         /* The only Borealis AGX2 barrier-word path: the reduced word on
-          * the dies it was measured on (brl_device::cdm_barrier_default_mask,
-          * agx2_cdm_barrier_default_word()), the full word on every other
-          * chip, under fullcdmbarrier, and once the device holds a sparse
-          * resource -- the reduced set leaves page remappings behind the
-          * launches unordered. Gallium keeps agx_cdm_barrier()'s full
-          * record. */
+         /* The only Borealis AGX2 barrier-word path: pure compute-to-compute
+          * SSBO dependencies inside an open stream derive 0x170 from the
+          * device's measured 0x1ff default word (dropping bit 3 USC cache
+          * inval and PBE/texture bits); all other barriers use the device
+          * default word. Sparse resources and fullcdmbarrier upgrade to the
+          * full word (0xfffff). */
+         const uint32_t base_word =
+            pure_ssbo ? agx2_cdm_barrier_ssbo_word(
+                           dev->cdm_barrier_default_mask)
+                      : dev->cdm_barrier_default_mask;
          const uint32_t mask = agx2_cdm_barrier_emit_word(
-            dev->cdm_barrier_default_mask, p_atomic_read(&dev->sparse_used),
+            base_word, p_atomic_read(&dev->sparse_used),
             BRL_PERF(dev, FULLCDMBARRIER));
 
          uint32_t *word = cs->current;
          *word = mask | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
          cs->current = word + 1;
-         cs->strong_flush_end = cs->current;
+         if (!pure_ssbo || mask == dev->cdm_barrier_default_mask ||
+             mask == AGX_CDM_BARRIER_FULL_WORD)
+            cs->strong_flush_end = cs->current;
 
          /* A sparse resource created between recording and submission
           * still upgrades this record at submit. */
@@ -653,18 +820,6 @@ brl_cdm_flush(struct brl_device *dev, struct brl_cs *cs, bool memory)
           (!memory_scope || cs->current == cs->memory_flush_end))
          return;
 
-      /* Every native 26A434 G18G capture holds only the flag-free 0x60000160
-       * (2 occurrences, both launch tails).  The flags=5 strong flush is
-       * grounded for G18G as a chained-launch tail (rel24b+), but a
-       * standalone barrier with no launch between them is not a shape
-       * Apple's CDM emitter produces. Every native launch already ends in
-       * that record, so there is nothing to strengthen and no grounded
-       * standalone strong record to append: leave the stream as is. This
-       * does not claim write visibility beyond what the weak tail gives;
-       * see the rel16 notes. */
-      if (dev->dev.chip == AGX_CHIP_G18G)
-         return;
-
       uint8_t packed[AGX3_CDM_BARRIER_SIZE];
       if (!brl_cdm_pack_visibility_flush(dev, memory, packed)) {
          mesa_loge("no grounded AGX3 CDM cache flush for %s",
@@ -673,6 +828,19 @@ brl_cdm_flush(struct brl_device *dev, struct brl_cs *cs, bool memory)
                                      VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
+
+      /* Every native 26A434 G18G capture holds only the flag-free 0x60000160
+       * (2 occurrences, both launch tails).  The flags=5 strong flush is
+       * grounded for G18G as a chained-launch tail (rel24b+), but a
+       * standalone barrier with no launch between them is not a shape
+       * Apple's CDM emitter produces. Every native launch already ends in
+       * that record, so there is nothing to strengthen and no grounded
+       * standalone strong record to append: leave the stream as is. This
+       * does not claim write visibility beyond what the weak tail gives;
+       * see the rel16 notes. brl_cdm_flush_orders_image_writes() tells the
+       * compiler so: shaders there end with their own texture fences. */
+      if (!brl_cdm_flush_recorded(dev))
+         return;
 
       /* Native AGX3 launches carry a weak ordering barrier in their tail.
        * When an API operation immediately needs a cache flush, strengthen
@@ -685,7 +853,11 @@ brl_cdm_flush(struct brl_device *dev, struct brl_cs *cs, bool memory)
                 sizeof(packed));
          cs->strong_flush_end = cs->current;
          cs->weak_barrier_end = NULL;
+         cs->pending_ssbo_barrier_end = NULL;
+         cs->pending_ssbo_image_flush = false;
          cs->memory_flush_end = memory_scope ? cs->current : NULL;
+         if (cs == cs->cmd->current_cs.cs)
+            cs->cmd->state.cs.cdm_stream_has_images = false;
          if (!upgrade_strong)
             cs->stats.flushes++;
          return;
@@ -696,7 +868,11 @@ brl_cdm_flush(struct brl_device *dev, struct brl_cs *cs, bool memory)
       cs->current = (uint32_t *)((uint8_t *)cs->current + sizeof(packed));
       cs->strong_flush_end = cs->current;
       cs->weak_barrier_end = NULL;
+      cs->pending_ssbo_barrier_end = NULL;
+      cs->pending_ssbo_image_flush = false;
       cs->memory_flush_end = memory_scope ? cs->current : NULL;
+      if (cs == cs->cmd->current_cs.cs)
+         cs->cmd->state.cs.cdm_stream_has_images = false;
       /* A barrier that opens the stream is the post-graphics strong flush.
        * It is canonical here and only here; record it so a later inline
        * concatenation can fold it into the preceding stream's trailing
@@ -718,6 +894,12 @@ brl_cdm_flush(struct brl_device *dev, struct brl_cs *cs, bool memory)
    cs->stats.flushes++;
 }
 
+static void
+brl_cdm_flush(struct brl_device *dev, struct brl_cs *cs, bool memory)
+{
+   brl_cdm_flush_impl(dev, cs, memory, false);
+}
+
 void
 brl_cdm_cache_flush(struct brl_device *dev, struct brl_cs *cs)
 {
@@ -737,7 +919,7 @@ brl_cmd_alias_scope(struct brl_cmd_buffer *cmd)
 {
    const struct brl_device *dev = brl_cmd_buffer_device(cmd);
    return brl_cdm_alias_scope(dev) ||
-          (dev->host_alias.dynamic && cmd->state.uses_events);
+          (dev->host_alias.dynamic && cmd->state.alias_host_wait);
 }
 
 void
@@ -771,9 +953,11 @@ brl_cdm_note_alias_site(struct brl_cmd_buffer *cmd, struct brl_cs *cs)
             .value = dev->host_alias.flush_word,
          };
          cs->alias_sites++;
-         /* A following application dispatch must not drop the record
-          * (brl_dispatch_m5_native_impl()). */
+         /* A following launch must not drop the record (application
+          * dispatch barrier elision, brl_tess_batch_stage()). */
          cs->app_dispatch_end = NULL;
+         cs->overlap_precomp_end = NULL;
+         cs->alias_pin = cs->current;
          return;
       }
    }
@@ -793,11 +977,24 @@ brl_cdm_end_stream_flush(struct brl_cmd_buffer *cmd, struct brl_cs *cs)
     * funnels here, so no caller can end the compute stream with a declared
     * dependency left unemitted. This also keeps the drain out of
     * brl_cmd_buffer.h: standalone test binaries stub this function. */
-   if (cs == cmd->current_cs.cs && cmd->state.cs.cdm_barrier_pending) {
-      cmd->state.cs.cdm_barrier_pending = false;
+   const bool flush_pending = cs->cdm_flush_pending;
+   bool barrier_pending = false;
+   if (cs == cmd->current_cs.cs) {
+      cmd->state.cs.cdm_stream_has_images = false;
+      if (cmd->state.cs.cdm_barrier_pending) {
+         cmd->state.cs.cdm_barrier_pending = false;
+         cmd->state.cs.cdm_barrier_full_needed = false;
+         barrier_pending = true;
+      }
+   }
+   const bool ssbo_image_flush = cs->pending_ssbo_image_flush;
+   cs->pending_ssbo_barrier_end = NULL;
+   cs->pending_ssbo_image_flush = false;
+   if (barrier_pending || flush_pending) {
       brl_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
       brl_cdm_cache_flush(dev, cs);
    }
+
 
    /* A dependency recorded while no compute stream holding work is open
     * records no flush: the first barrier of a command buffer, or one after a
@@ -812,7 +1009,7 @@ brl_cdm_end_stream_flush(struct brl_cmd_buffer *cmd, struct brl_cs *cs)
       return;
 
    const bool alias_scope = brl_cmd_alias_scope(cmd);
-   if ((alias_scope || cs->pre_gfx_writes_preamble) &&
+   if ((alias_scope || cs->pre_gfx_writes_preamble || ssbo_image_flush) &&
        brl_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
       brl_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
       brl_cdm_visibility_flush(dev, cs, alias_scope);
@@ -822,11 +1019,90 @@ brl_cdm_end_stream_flush(struct brl_cmd_buffer *cmd, struct brl_cs *cs)
       brl_cdm_note_alias_site(cmd, cs);
 }
 
+bool
+brl_cdm_record_pipeline_barrier(struct brl_cmd_buffer *cmd,
+                               const VkDependencyInfo *dep)
+{
+   struct brl_device *dev = brl_cmd_buffer_device(cmd);
+   const enum agx_command_stream_generation cs_gen =
+      agx_chip_command_stream_generation(dev->dev.chip);
+   const bool track = cs_gen == AGX_CS_GENERATION_AGX2 &&
+                      !BRL_PERF(dev, FULLCDMBARRIER);
+   const bool gfx_open = cmd->current_cs.gfx ||
+                         cmd->current_cs.pre_gfx ||
+                         cmd->current_cs.post_gfx;
+
+   if (track) {
+      if (!cmd->state.cs.cdm_barrier_pending) {
+         cmd->state.cs.cdm_barrier_pending = true;
+         cmd->state.cs.cdm_barrier_full_needed = false;
+      }
+      if (gfx_open || !cmd->current_cs.cs ||
+          cmd->current_cs.cs->stats.cmds == 0 ||
+          cmd->state.cs.cdm_stream_has_images ||
+          !brl_dependency_is_pure_compute_ssbo(dep)) {
+         cmd->state.cs.cdm_barrier_full_needed = true;
+      }
+   }
+
+   /* Non-M5 HAL300 native compute launches (G18G) each end in an inline
+    * flags=5 strong cache flush and maintain running-max
+    * g18_compute_resources up to BRL_G18_BATCH_LAUNCHES. Keep an open unsealed
+    * compute stream alive across barriers outside render passes when no
+    * graphics batch is open, no pending immediate writes, query resets or end
+    * timestamps require a stream boundary, and no host access requires a
+    * submit boundary; brl_sync_check_cs() still splits the stream if a later
+    * dependency orders it after later work. */
+   struct brl_cs *cs = cmd->current_cs.cs;
+   const bool host_barrier = brl_sync_dependency_has_host_access(dep);
+   const bool full_cdm_barrier = BRL_PERF(dev, FULLCDMBARRIER);
+   if (cs_gen == AGX_CS_GENERATION_HAL300) {
+      if (cs && cs->stats.cmds > 0 && (host_barrier || full_cdm_barrier)) {
+         cs->cdm_barrier_split = true;
+         return true;
+      }
+      if (!full_cdm_barrier && !gfx_open && cs && cs->stats.cmds > 0 &&
+          !cs->g18_dispatch_sealed && !cs->imm_writes.size &&
+          !cs->query_reset_pending && !cs->timestamp.end.handle &&
+          !host_barrier)
+         return false;
+   }
+
+   return !track || gfx_open;
+}
+
+static void
+brl_cdm_narrow_trailing_barrier(struct brl_device *dev, struct brl_cs *cs)
+{
+   assert(cs->type == BRL_CS_CDM);
+   assert(agx_chip_command_stream_generation(dev->dev.chip) ==
+          AGX_CS_GENERATION_AGX2);
+
+   const uint32_t base_word =
+      agx2_cdm_barrier_ssbo_word(dev->cdm_barrier_default_mask);
+   const uint32_t mask = agx2_cdm_barrier_emit_word(
+      base_word, p_atomic_read(&dev->sparse_used),
+      BRL_PERF(dev, FULLCDMBARRIER));
+
+   if (cs->strong_flush_end && cs->current == cs->strong_flush_end) {
+      if (mask != dev->cdm_barrier_default_mask &&
+          mask != AGX_CDM_BARRIER_FULL_WORD) {
+         uint32_t *word = (uint32_t *)cs->current - 1;
+         *word = mask | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
+         cs->strong_flush_end = NULL;
+      }
+      return;
+   }
+
+   brl_ensure_cs_has_space(cs->cmd, cs, AGX_CDM_BARRIER_LENGTH);
+   brl_cdm_flush_impl(dev, cs, false, true);
+}
+
 void
 brl_dispatch_with_usc_launch(struct brl_device *dev, struct brl_cs *cs,
                             struct agx_cdm_launch_word_0_packed launch,
                             uint32_t usc, struct agx_grid grid,
-                            struct agx_workgroup wg)
+                            struct agx_workgroup wg, bool allow_defer)
 {
    switch (agx_chip_command_stream_generation(dev->dev.chip)) {
    case AGX_CS_GENERATION_AGX2:
@@ -854,24 +1130,42 @@ brl_dispatch_with_usc_launch(struct brl_device *dev, struct brl_cs *cs,
       return;
    }
 
-   brl_ensure_cs_has_space(cs->cmd, cs, 0x2000 /* TODO */);
-   cs->stats.cmds++;
+   /* Draw-feeding GS/tess compute prepasses run on current_cs.pre_gfx and must
+    * never defer their trailing flush; cs == current_cs.cs enforces this. */
+   const bool defer =
+      allow_defer && cs == cs->cmd->current_cs.cs && !cs->cmd->in_meta &&
+      !BRL_PERF(dev, FULLCDMBARRIER) &&
+      agx_chip_is_agx2(dev->dev.chip);
+   assert(!defer || cs != cs->cmd->current_cs.pre_gfx);
 
-   if (!BRL_PERF(dev, ALWAYSCDMBARRIER) &&
+   if (cs == cs->cmd->current_cs.cs && !BRL_PERF(dev, FULLCDMBARRIER) &&
        cs->cmd->state.cs.cdm_barrier_pending) {
-      /* The app declared a memory dependency since the last launch: carry
-       * the full barrier ahead of this launch and clear it. Launches the
-       * app left unordered have no Vulkan-defined ordering to enforce, so
-       * their drain is skipped. */
+      const bool pure_ssbo =
+         !cs->cmd->state.cs.cdm_barrier_full_needed && cs->stats.cmds > 0;
       cs->cmd->state.cs.cdm_barrier_pending = false;
+      cs->cmd->state.cs.cdm_barrier_full_needed = false;
+      if (pure_ssbo) {
+         brl_cdm_narrow_trailing_barrier(dev, cs);
+      } else {
+         brl_ensure_cs_has_space(cs->cmd, cs, AGX_CDM_BARRIER_LENGTH);
+         brl_cdm_cache_flush(dev, cs);
+      }
+   } else if (!defer && cs->cdm_flush_pending) {
+      brl_ensure_cs_has_space(cs->cmd, cs, AGX_CDM_BARRIER_LENGTH);
       brl_cdm_cache_flush(dev, cs);
    }
+
+   brl_ensure_cs_has_space(cs->cmd, cs, 0x2000 /* TODO */);
+   cs->stats.cmds++;
 
    cs->current =
       agx_cdm_launch(cs->current, dev->dev.chip, grid, wg, launch, usc);
 
-   if (BRL_PERF(dev, ALWAYSCDMBARRIER))
+   if (defer) {
+      cs->cdm_flush_pending = true;
+   } else {
       brl_cdm_cache_flush(dev, cs);
+   }
 }
 
 void
@@ -888,24 +1182,22 @@ brl_dispatch_with_usc(struct brl_device *dev, struct brl_cs *cs,
       cfg.preshader_register_count = info->nr_preamble_gprs;
    }
 
-   brl_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size);
-
-   /* Software graphics stages communicate through memory: VS outputs,
-    * geometry counts and XFB bases are consumed by the next dispatch, and
-    * the application cannot supply barriers between these internal
-    * stages. Keep the flush-after-launch contract for them (as
-    * brl_dispatch_with_local_size does on AGX3); compute launches stay
-    * dependency-tracked. */
-   if (info->stage != MESA_SHADER_COMPUTE) {
-      brl_ensure_cs_has_space(cs->cmd, cs, AGX_CDM_BARRIER_LENGTH);
-      brl_cdm_cache_flush(dev, cs);
+   if (info->stage != MESA_SHADER_COMPUTE || info->texture_state_count != 0 ||
+       info->sampler_state_count != 0 || info->uses_sampler_heap ||
+       info->uses_txf) {
+      cs->cmd->state.cs.cdm_barrier_full_needed = true;
+      cs->cmd->state.cs.cdm_stream_has_images = true;
    }
+   brl_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size,
+                               info->stage == MESA_SHADER_COMPUTE);
 }
 
 static bool
-brl_g17p_compute_shader_supported(enum agx_chip chip, struct brl_shader *s,
+brl_g17p_compute_shader_supported(const struct agx_device *adev,
+                                 struct brl_shader *s,
                                  struct brl_linked_shader *linked, unsigned max_spill_B)
 {
+   const enum agx_chip chip = adev->chip;
    /* poly_nir_lower_gs preserves the API geometry stage on the main kernel,
     * even though Borealis has always launched that binary through CDM. */
    return s && linked &&
@@ -914,7 +1206,8 @@ brl_g17p_compute_shader_supported(enum agx_chip chip, struct brl_shader *s,
            s->info.stage == MESA_SHADER_TESS_CTRL) &&
           linked->b.bo && linked->b.bo->va && linked->b.size != 0 &&
           linked->b.size <= UINT32_MAX && linked->b.nr_gprs != 0 &&
-          brl_agx3_compute_cprog_supported(chip, s->info.stage, &s->info,
+          brl_agx3_compute_cprog_supported(chip, agx_dev_native_compute_preamble(adev),
+                                          s->info.stage, &s->info,
                                           &s->b.info, max_spill_B) &&
           MAX2(s->b.info.scratch_size, s->b.info.agx3_spectpr_scratch_size) <=
              max_spill_B &&
@@ -948,12 +1241,21 @@ brl_g17p_compute_shader_supported(enum agx_chip chip, struct brl_shader *s,
  * consumes the same VBO, draw-parameter and vertex-parameter ranges that the
  * legacy USC builder uploads.  Ioto copies these byte-identical ranges into
  * the uniform file before launching the compute-stage binary. */
+struct brl_g17p_compute_range_meta {
+   uint32_t root_range_mask;
+   uint32_t push_range_mask;
+   uint32_t set_range_mask;
+   bool has_non_fast_dma;
+   uint8_t set_ids[BRL_G17P_COMPUTE_MAX_RANGES];
+   uint32_t set_offsets[BRL_G17P_COMPUTE_MAX_RANGES];
+};
+
 static bool
 brl_g17p_compute_uniform_ranges(
    enum agx_chip chip, struct brl_cmd_buffer *cmd, struct brl_shader *s,
    uint64_t root_ptr, uint64_t texture_pointers,
    struct agx3_ioto_uniform_range ranges[BRL_G17P_COMPUTE_MAX_RANGES],
-   size_t *range_count);
+   size_t *range_count, struct brl_g17p_compute_range_meta *meta_out);
 
 static bool
 brl_g17p_internal_graphics_uniform_ranges(
@@ -973,7 +1275,7 @@ brl_g17p_internal_graphics_uniform_ranges(
    if (s->info.stage != MESA_SHADER_VERTEX)
       return brl_g17p_compute_uniform_ranges(dev->dev.chip, cmd, s, root_ptr,
                                              texture_pointers, ranges,
-                                             range_count);
+                                             range_count, NULL);
 
    if (!!texture_pointers != s->info.agx3_indexed_sampler_valid)
       return false;
@@ -1033,7 +1335,7 @@ brl_g17p_internal_graphics_uniform_ranges(
    if (s->info.agx3_uses_root || s->info.set_count) {
       if (count >= BRL_G17P_COMPUTE_MAX_RANGES ||
           !brl_agx3_g17p_root_range(root_uniform, s->info.set_count, root_ptr,
-                                   &ranges[count]))
+                                   brl_shader_root_size(s), &ranges[count]))
          return false;
       count++;
    }
@@ -1060,8 +1362,10 @@ brl_g17p_compute_uniform_ranges(
    enum agx_chip chip, struct brl_cmd_buffer *cmd, struct brl_shader *s,
    uint64_t root_ptr, uint64_t texture_pointers,
    struct agx3_ioto_uniform_range ranges[BRL_G17P_COMPUTE_MAX_RANGES],
-   size_t *range_count)
+   size_t *range_count, struct brl_g17p_compute_range_meta *meta_out)
 {
+   if (meta_out)
+      memset(meta_out, 0, sizeof(*meta_out));
    if (!s || !ranges || !range_count ||
        (!!texture_pointers != (s->info.agx3_txf_texture_valid ||
                                s->info.agx3_storage_image_valid ||
@@ -1097,13 +1401,18 @@ brl_g17p_compute_uniform_ranges(
       (s->info.agx3_storage_image_valid || s->info.agx3_sampled_storage_valid ||
        s->info.agx3_indexed_storage_valid) ? AGX_G17P_STORAGE_ROOT_HALFS :
       texture_pointers ? AGX_G17P_TXF_ROOT_HALFS : 0;
-   if (!brl_agx3_g17p_root_range(root_uniform, s->info.set_count, root_ptr, &ranges[0]))
+   if (!brl_agx3_g17p_root_range(root_uniform, s->info.set_count, root_ptr,
+                                brl_shader_root_size(s), &ranges[0]))
       return false;
 
+   uint32_t root_mask = BITFIELD_BIT(0);
+   uint32_t push_mask = 0;
+   uint32_t set_mask = 0;
+   bool has_non_fast_dma = false;
    size_t count = 1;
    if (texture_pointers) {
       const unsigned texture_uniform = agx_chip_g17_m5(chip) &&
-         (root_uniform == 164 || root_uniform == 176) ? root_uniform - 8 :
+         (root_uniform == 48 || root_uniform == 164 || root_uniform == 176) ? root_uniform - 8 :
          root_uniform >= 168 ? 168 : 0;
       ranges[count++] = (struct agx3_ioto_uniform_range){
          .start_halfs = texture_uniform,
@@ -1123,10 +1432,42 @@ brl_g17p_compute_uniform_ranges(
 
    if (dma_count) {
       if (cmd) {
+         uint8_t sources[BRL_G17P_COMPUTE_MAX_RANGES];
+         const size_t dma_start = count;
          if (!brl_g17p_dma_ranges(&cmd->state.cs.descriptors, s, root_ptr,
                                  ranges, BRL_G17P_COMPUTE_MAX_RANGES, &count,
-                                 NULL))
+                                 meta_out ? sources : NULL))
             return false;
+         if (meta_out) {
+            for (size_t i = dma_start; i < count; ++i) {
+               if (sources[i] == BRL_G17P_RANGE_SOURCE_ROOT) {
+                  root_mask |= BITFIELD_BIT(i);
+               } else if (sources[i] == BRL_G17P_RANGE_SOURCE_PUSH) {
+                  root_mask |= BITFIELD_BIT(i);
+                  push_mask |= BITFIELD_BIT(i);
+               } else if (sources[i] == BRL_G17P_RANGE_SOURCE_SET) {
+                  set_mask |= BITFIELD_BIT(i);
+               } else {
+                  has_non_fast_dma = true;
+               }
+            }
+            if (!has_non_fast_dma && set_mask != 0) {
+               assert(count - dma_start == dma_count);
+               const unsigned dma_root_uniform = s->info.agx3_root_uniform;
+               for (unsigned k = 0; k < dma_count; ++k) {
+                  const size_t idx = dma_start + k;
+                  if (!(set_mask & BITFIELD_BIT(idx)))
+                     continue;
+                  const struct agx3_uniform_dma_span *span =
+                     &s->b.info.agx3_uniform_dma[k];
+                  const unsigned set =
+                     (span->pointer - dma_root_uniform - 4) / 4;
+                  assert(set < BRL_MAX_SETS);
+                  meta_out->set_ids[idx] = (uint8_t)set;
+                  meta_out->set_offsets[idx] = span->offset_B;
+               }
+            }
+         }
       } else {
          /* Placeholder addresses with the alignment of real ones; a buffer
           * span is assumed to be covered by its buffer. */
@@ -1144,13 +1485,19 @@ brl_g17p_compute_uniform_ranges(
       }
    }
 
+   if (meta_out) {
+      meta_out->root_range_mask = root_mask;
+      meta_out->push_range_mask = push_mask;
+      meta_out->set_range_mask = set_mask;
+      meta_out->has_non_fast_dma = has_non_fast_dma;
+   }
    *range_count = count;
    return true;
 }
 
 /* The launch description of a linked compute-stage program. */
 static bool
-brl_g17p_linked_program_desc(struct brl_shader *s,
+brl_g17p_linked_program_desc(const struct brl_device *dev, struct brl_shader *s,
                             struct brl_linked_shader *linked,
                             enum agx_ioto_g17p_compute_ldshdr_f1 kind,
                             const struct agx3_ioto_uniform_range *ranges,
@@ -1159,7 +1506,9 @@ brl_g17p_linked_program_desc(struct brl_shader *s,
 {
    struct agx3_cdm_direct_template_sources launch_sources;
    if (!agx3_cdm_direct_template_sources_compute(
-          s->b.info.uses_resource_info_query, s->b.info.uses_ray_traversal,
+          s->b.info.uses_resource_info_query &&
+             agx_dev_query_ti_spill(&dev->dev),
+          s->b.info.uses_ray_traversal,
           s->b.info.ray_traversal_depth_nonzero, &launch_sources))
       return false;
 
@@ -1201,6 +1550,7 @@ brl_g17p_linked_program_desc(struct brl_shader *s,
       .threadgroup_memory_size_B =
          s->b.info.local_size ? MAX2(256u, ALIGN_POT(s->b.info.local_size, 64u))
                               : 0,
+      .imageblock_stride_B = s->b.info.imageblock_stride,
       .launch_sources = launch_sources,
       .ldshdr_f1 = kind,
       .constant_program = constant_program,
@@ -1245,12 +1595,84 @@ brl_g17p_build_compute_program(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
                               struct brl_g17p_compute_program_ref *out)
 {
    struct brl_device *dev = brl_cmd_buffer_device(cmd);
+   const bool cache_eligible =
+      !internal_graphics && !s->b.info.uses_ray_traversal &&
+      kind != AGX3_G17P_GRID_HELPER_LDSHDR_F1 &&
+      cmd->state.cs.descriptors.push_dirty == 0;
+   struct brl_g17p_compute_launch_cache *cache = &cmd->g17p_cs_cache;
+   const uint64_t np_gen = cmd->state.cs.descriptors.non_push_generation;
+
+   const bool prev_same_shader =
+      cache_eligible && cache->valid && cache->s == s &&
+      cache->linked == linked && cache->kind == (uint8_t)kind &&
+      cache->texture_pointers == texture_pointers;
+   const bool prev_np_changed =
+      prev_same_shader && cache->non_push_generation != np_gen;
+
+   if (likely(prev_same_shader)) {
+      const bool same_np = !prev_np_changed;
+      if ((cache->root_ptr == root_ptr || cache->root_range_mask == 0) &&
+          (same_np || (!cache->has_non_fast_dma && cache->set_range_mask == 0))) {
+         cache->non_push_generation = np_gen;
+         *range_count_out = cache->range_count;
+         *program_va_out = cache->launch.program_va;
+         *out = (struct brl_g17p_compute_program_ref){
+            .bytes = cache->program_bytes,
+            .length = cache->program_length,
+            .launch = cache->launch,
+         };
+         return true;
+      }
+
+      if (same_np || !cache->has_non_fast_dma) {
+         const uint64_t delta = root_ptr - cache->root_ptr;
+         const struct brl_g17p_loader *l = cache->loader;
+         const struct brl_descriptor_state *desc = &cmd->state.cs.descriptors;
+         bool patch_ranges_ok = true;
+         for (unsigned i = 0; i < cache->range_count; ++i) {
+            ranges[i] = cache->ranges[i];
+            if (cache->root_range_mask & BITFIELD_BIT(i)) {
+               ranges[i].address += delta;
+            } else if (!same_np && (cache->set_range_mask & BITFIELD_BIT(i))) {
+               const uint64_t set_base = desc->root.sets[cache->set_ids[i]];
+               const uint32_t off_B = cache->set_offsets[i];
+               if (set_base > UINT64_MAX - off_B) {
+                  patch_ranges_ok = false;
+                  break;
+               }
+               const uint64_t addr =
+                  set_base ? set_base + off_B : AGX_ZERO_PAGE_ADDRESS;
+               if (addr & 3) {
+                  patch_ranges_ok = false;
+                  break;
+               }
+               ranges[i].address = addr;
+            }
+         }
+         if (likely(patch_ranges_ok &&
+                    brl_g17p_patch_plan_fits(&l->plan, ranges))) {
+            if (!brl_g17p_loader_emit(cmd, l, ranges, program_va_out, out))
+               return false;
+            cache->root_ptr = root_ptr;
+            cache->non_push_generation = np_gen;
+            cache->program_bytes = out->bytes;
+            cache->program_length = out->length;
+            cache->launch = out->launch;
+            memcpy(cache->ranges, ranges, cache->range_count * sizeof(ranges[0]));
+            *range_count_out = cache->range_count;
+            return true;
+         }
+      }
+   }
+
    size_t range_count;
+   struct brl_g17p_compute_range_meta range_meta = {0};
    const bool ranges_ok = internal_graphics
       ? brl_g17p_internal_graphics_uniform_ranges(
            cmd, s, linked, root_ptr, texture_pointers, ranges, &range_count)
-      : brl_g17p_compute_uniform_ranges(dev->dev.chip, cmd, s, root_ptr,
-                                        texture_pointers, ranges, &range_count);
+      : brl_g17p_compute_uniform_ranges(
+           dev->dev.chip, cmd, s, root_ptr, texture_pointers, ranges,
+           &range_count, cache_eligible ? &range_meta : NULL);
    if (!ranges_ok) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;
@@ -1286,7 +1708,7 @@ brl_g17p_build_compute_program(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
       cs->gen1_native_rq = true;
    }
    struct agx3_g17p_compute_program_desc desc;
-   if (!brl_g17p_linked_program_desc(s, linked, kind, ranges, range_count,
+   if (!brl_g17p_linked_program_desc(dev, s, linked, kind, ranges, range_count,
                                     &desc)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;
@@ -1299,10 +1721,48 @@ brl_g17p_build_compute_program(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
    if (s->b.info.rodata.size_16 != 0 || s->b.info.has_preamble)
       brl_cmd_buffer_retain_bo(cmd, s->bo);
 
-   const bool ok = brl_g17p_build_compute_program_raw(
-      cmd, &linked->g17p_compute_templates, &desc, program_va_out, out);
-   if (ok)
+   const bool promote_ind =
+      prev_np_changed && !range_meta.has_non_fast_dma &&
+      range_meta.set_range_mask != 0 &&
+      !brl_g17p_ranges_overlap(ranges, range_count);
+   const struct brl_g17p_loader *l =
+      brl_g17p_loader_get_ex(dev, &linked->g17p_compute_templates, &desc,
+                            promote_ind);
+   if (!l) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return false;
+   }
+   const bool ok =
+      brl_g17p_loader_emit(cmd, l, desc.uniform_ranges, program_va_out, out);
+   if (ok) {
       *range_count_out = range_count;
+      if (cache_eligible && range_count <= BRL_G17P_COMPUTE_MAX_RANGES) {
+         cache->valid = true;
+         cache->has_non_fast_dma = range_meta.has_non_fast_dma;
+         cache->kind = (uint8_t)kind;
+         cache->range_count = (uint16_t)range_count;
+         cache->program_length = out->length;
+         cache->root_range_mask = range_meta.root_range_mask;
+         cache->push_range_mask = range_meta.push_range_mask;
+         cache->set_range_mask = range_meta.set_range_mask;
+         cache->s = s;
+         cache->linked = linked;
+         cache->loader = l;
+         cache->program_bytes = out->bytes;
+         cache->root_ptr = root_ptr;
+         cache->texture_pointers = texture_pointers;
+         cache->non_push_generation = np_gen;
+         cache->launch = out->launch;
+         memcpy(cache->ranges, ranges, range_count * sizeof(ranges[0]));
+         if (range_meta.set_range_mask) {
+            memcpy(cache->set_ids, range_meta.set_ids,
+                   range_count * sizeof(cache->set_ids[0]));
+            memcpy(cache->set_offsets, range_meta.set_offsets,
+                   range_count * sizeof(cache->set_offsets[0]));
+         }
+         cmd->g17p_cs_cache_used = true;
+      }
+   }
    return ok;
 }
 
@@ -1313,7 +1773,7 @@ brl_g17p_prewarm_linked_compute_program_kind(
    enum agx_ioto_g17p_compute_ldshdr_f1 kind)
 {
    if (!agx_chip_native_agx3(dev->dev.chip) ||
-       !brl_g17p_compute_shader_supported(dev->dev.chip, s, linked,
+       !brl_g17p_compute_shader_supported(&dev->dev, s, linked,
                                          AGX3_G17P_MAX_COMPUTE_SPILL_B))
       return;
 
@@ -1344,10 +1804,10 @@ brl_g17p_prewarm_linked_compute_program_kind(
            &range_count)
       : brl_g17p_compute_uniform_ranges(dev->dev.chip, NULL, s, dummy_root,
                                         dummy_texture_pointers, ranges,
-                                        &range_count);
+                                        &range_count, NULL);
    struct agx3_g17p_compute_program_desc desc;
    if (!ranges_ok ||
-       !brl_g17p_linked_program_desc(s, linked, kind, ranges, range_count,
+       !brl_g17p_linked_program_desc(dev, s, linked, kind, ranges, range_count,
                                     &desc))
       return;
 
@@ -1403,7 +1863,7 @@ brl_g17p_indirect_launch_supported(struct brl_device *dev, struct agx_grid grid,
    struct brl_shader *helper =
       brl_g17p_indirect_helper(dev, grid, sparse_map_addr);
    if (grid.ptr == 0 || (grid.ptr & 3) != 0 ||
-       !brl_g17p_compute_shader_supported(dev->dev.chip, helper,
+       !brl_g17p_compute_shader_supported(&dev->dev, helper,
                                          helper ? helper->only_linked : NULL,
                                          agx_chip_g17_m5(dev->dev.chip)
                                             ? AGX3_G17P_MAX_SPILL_B
@@ -1427,11 +1887,10 @@ brl_g17p_indirect_launch_supported(struct brl_device *dev, struct agx_grid grid,
  * helper program is built for the same stream as the launch.
  */
 static __attribute__((hot)) bool
-brl_g17p_append_indirect_launch(
+brl_g17p_prepare_indirect_helper(
    struct brl_cmd_buffer *cmd, struct brl_cs *cs, struct agx_grid grid,
    struct agx_workgroup local_size, uint64_t sparse_map_addr,
-   const struct brl_g17p_compute_program_ref *program,
-   struct agx3_compute_dispatch_sink *sink)
+   struct brl_g17p_compute_program_ref *helper_program, uint64_t *geometry_va)
 {
    struct brl_device *dev = brl_cmd_buffer_device(cmd);
    struct brl_shader *helper_s =
@@ -1481,26 +1940,110 @@ brl_g17p_append_indirect_launch(
       helper_ranges[BRL_G17P_COMPUTE_MAX_RANGES];
    size_t helper_range_count;
    uint64_t helper_program_va;
-   struct brl_g17p_compute_program_ref helper_program;
    if (!brl_g17p_build_compute_program(
           cmd, cs, helper_s, helper_s->only_linked,
           helper_root_ptr.gpu, 0,
           local_size, false,
           AGX3_G17P_GRID_HELPER_LDSHDR_F1, "grid-helper", helper_ranges,
-          &helper_range_count, &helper_program_va, &helper_program))
+          &helper_range_count, &helper_program_va, helper_program))
+      return false;
+
+   *geometry_va = geometry.gpu;
+   return true;
+}
+
+static __attribute__((hot)) bool
+brl_g17p_append_indirect_launch(
+   struct brl_cmd_buffer *cmd, struct brl_cs *cs, struct agx_grid grid,
+   struct agx_workgroup local_size, uint64_t sparse_map_addr,
+   const struct brl_g17p_compute_program_ref *program,
+   struct agx3_compute_dispatch_sink *sink)
+{
+   struct brl_device *dev = brl_cmd_buffer_device(cmd);
+   struct brl_g17p_compute_program_ref helper_program;
+   uint64_t geometry_va;
+   if (!brl_g17p_prepare_indirect_helper(cmd, cs, grid, local_size,
+                                        sparse_map_addr, &helper_program,
+                                        &geometry_va))
       return false;
 
    const struct agx3_g17p_native_indirect_dispatch dispatch = {
       .helper_program = &helper_program.launch,
-      .geometry_va = geometry.gpu,
+      .geometry_va = geometry_va,
    };
    if (!brl_agx3_g17p_native_indirect_compute_dispatch_append(
-          &program->launch, &dispatch, sink)) {
+          &program->launch, &dispatch, agx_dev_g15_spill_launch(&dev->dev),
+          sink)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;
    }
 
    return true;
+}
+
+#define BRL_G17P_MAX_PENDING_INDIRECT 64u
+
+void
+brl_flush_pending_indirect(struct brl_cmd_buffer *cmd, struct brl_cs *cs)
+{
+   if (!cs || !cs->pending_indirect.size)
+      return;
+
+   const unsigned count =
+      util_dynarray_num_elements(&cs->pending_indirect,
+                                 struct brl_g17p_pending_indirect);
+   assert(count <= BRL_G17P_MAX_PENDING_INDIRECT);
+   struct brl_g17p_pending_indirect entries[BRL_G17P_MAX_PENDING_INDIRECT];
+   memcpy(entries, cs->pending_indirect.data,
+          count * sizeof(struct brl_g17p_pending_indirect));
+   util_dynarray_clear(&cs->pending_indirect);
+
+   /* On G15, CDM fetch of an indirect geometry block needs a wide visibility
+    * flush after the grid helpers that wrote them. Upgrade the single trailing
+    * weak barrier after all K grid helpers once before the K mode-2 launches. */
+   struct brl_device *dev = brl_cmd_buffer_device(cmd);
+   if (agx_chip_indirect_geometry_flush(dev->dev.chip)) {
+      brl_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+      brl_cdm_cache_flush(dev, cs);
+   }
+
+   /* All K grid-helper dispatches have already been emitted and end in a
+    * single ordering/visibility barrier, so every geometry
+    * block is visible to CDM before the first mode-2 indirect launch below.
+    * Reserve contiguous stream space for the entire batch so a stream link
+    * never separates two bare overlapping launches. Adjacent overlap-eligible
+    * indirect launches omit the weak barrier between them so small/sparse
+    * dispatches overlap across cores. */
+   brl_ensure_cs_has_space(cmd, cs, count * AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   for (unsigned k = 0; k < count; ++k) {
+      struct agx3_compute_dispatch_sink sink = {
+         .data = (uint8_t *)cs->current,
+         .capacity = (uint8_t *)cs->end - (uint8_t *)cs->current,
+      };
+      const bool elide_barrier =
+         k + 1 < count && entries[k].can_overlap && entries[k + 1].can_overlap;
+      const bool ok = elide_barrier
+         ? agx3_g17p_native_indirect_compute_launch_append_bare(
+              &entries[k].launch, entries[k].geometry_va, &sink)
+         : agx3_g17p_native_indirect_compute_launch_append(
+              &entries[k].launch, entries[k].geometry_va, 0, &sink);
+      if (!ok) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
+      if (!elide_barrier)
+         cs->weak_barrier_end = cs->current;
+      else
+         cs->weak_barrier_end = NULL;
+   }
+   cs->app_dispatch_end = entries[count - 1].can_overlap ? cs->current : NULL;
+   cs->overlap_precomp_end = NULL;
 }
 
 static bool
@@ -1592,7 +2135,58 @@ brl_g17p_get_precomp_program(struct brl_cmd_buffer *cmd,
    return true;
 }
 
-__attribute__((hot)) void
+__attribute__((hot)) static bool
+brl_agx3_shader_uses_images_for_cdm(const struct brl_cmd_buffer *cmd,
+                                   const struct brl_shader *s,
+                                   const struct brl_linked_shader *linked)
+{
+   return cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+          s->info.reads_images || s->info.writes_images ||
+          s->b.info.texture_state_count != 0 ||
+          s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
+          s->b.info.uses_txf || s->b.info.uses_ray_traversal ||
+          (linked && linked->b.uses_txf);
+}
+
+__attribute__((hot)) static bool
+brl_agx3_shader_writes_images_for_cdm(const struct brl_cmd_buffer *cmd,
+                                     const struct brl_shader *s)
+{
+   return cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+          s->info.writes_images || s->b.info.uses_ray_traversal;
+}
+
+void
+brl_agx3_prepare_cdm_dispatch_ex(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
+                                bool needs_flush, bool writes_images)
+{
+   if (needs_flush) {
+      if (cs->current == cs->pending_ssbo_barrier_end ||
+          cs->pending_ssbo_image_flush) {
+         struct brl_device *dev = brl_cmd_buffer_device(cmd);
+         const bool alias_scope = brl_cmd_alias_scope(cmd);
+         if (brl_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
+            brl_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+            brl_cdm_visibility_flush(dev, cs, alias_scope);
+         }
+         if (!alias_scope)
+            brl_cdm_note_alias_site(cmd, cs);
+         cs->pending_ssbo_image_flush = false;
+      }
+   }
+   if (writes_images && cs == cmd->current_cs.cs)
+      cmd->state.cs.cdm_stream_has_images = true;
+   cs->pending_ssbo_barrier_end = NULL;
+}
+
+void
+brl_agx3_prepare_cdm_dispatch(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
+                             bool uses_images)
+{
+   brl_agx3_prepare_cdm_dispatch_ex(cmd, cs, uses_images, uses_images);
+}
+
+void
 brl_dispatch_precomp_g17p(struct brl_cmd_buffer *cmd, struct agx_grid grid,
                          enum agx_barrier barrier, enum libagx_program idx,
                          const void *data, size_t data_size)
@@ -1646,6 +2240,10 @@ brl_dispatch_precomp_g17p(struct brl_cmd_buffer *cmd, struct agx_grid grid,
    struct brl_cs *cs = brl_cmd_buffer_get_cs_general(cmd, target, true);
    if (!cs)
       return;
+   if (unlikely(cs->pending_indirect.size))
+      brl_flush_pending_indirect(cmd, cs);
+   if (!(barrier & (AGX_PREGFX | AGX_POSTGFX)))
+      cs->render_pack_compute_internal = true;
 
    struct brl_g17p_compute_program_ref program;
    if (!brl_g17p_get_precomp_program(cmd, prog, idx, data, data_size,
@@ -1653,6 +2251,7 @@ brl_dispatch_precomp_g17p(struct brl_cmd_buffer *cmd, struct agx_grid grid,
       return;
 
    if (indirect) {
+      brl_agx3_prepare_cdm_dispatch(cmd, cs, true);
       brl_ensure_cs_has_space(cmd, cs, 0x2000);
       struct agx3_compute_dispatch_sink sink = {
          .data = (uint8_t *)cs->current,
@@ -1672,6 +2271,7 @@ brl_dispatch_precomp_g17p(struct brl_cmd_buffer *cmd, struct agx_grid grid,
        * the G17P stream oracle rejects. */
       cs->weak_barrier_end = cs->current;
       cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
       /* The direct path below ends an AGX_BARRIER_ALL launch in the strong
        * flush its consumer relies on. Give the indirect launch the same:
        * strengthen its weak tail in place. */
@@ -1693,6 +2293,7 @@ brl_dispatch_precomp_g17p(struct brl_cmd_buffer *cmd, struct agx_grid grid,
                     : grid.count[1] != 1 || prog->b.workgroup.y != 1 ? 2 : 1,
    };
 
+   brl_agx3_prepare_cdm_dispatch(cmd, cs, true);
    brl_ensure_cs_has_space(cmd, cs, 0x2000);
    struct agx3_compute_dispatch_sink sink = {
       .data = (uint8_t *)cs->current,
@@ -1703,8 +2304,19 @@ brl_dispatch_precomp_g17p(struct brl_cmd_buffer *cmd, struct agx_grid grid,
     * all-memory barrier; HAL200 encodes Apple's witnessed strong value 5 in
     * the four-byte tail of this dispatch. */
    const uint8_t barrier_flags = (barrier & AGX_BARRIER_ALL) ? 0x5 : 0;
+   const bool overlap =
+      (barrier & AGX_BARRIER_OVERLAP) && barrier_flags == 0 &&
+      agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+   if (overlap && cs->overlap_precomp_end &&
+       cs->current == cs->overlap_precomp_end &&
+       cs->current == cs->weak_barrier_end) {
+      cs->current = (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
+      sink.data = (uint8_t *)cs->current;
+      sink.capacity += AGX3_CDM_BARRIER_SIZE;
+   }
    if (!brl_agx3_g17p_native_compute_dispatch_append_with_barrier(
-          &program.launch, &direct, barrier_flags, &sink)) {
+          &program.launch, &direct, barrier_flags,
+             agx_dev_g15_spill_launch(&dev->dev), &sink)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
@@ -1715,6 +2327,8 @@ brl_dispatch_precomp_g17p(struct brl_cmd_buffer *cmd, struct agx_grid grid,
    } else {
       cs->weak_barrier_end = cs->current;
    }
+   cs->app_dispatch_end = NULL;
+   cs->overlap_precomp_end = overlap ? cs->current : NULL;
    if (unlikely(brl_cmd_buffer_device(cmd)->frame_anatomy))
       brl_frame_anatomy_note_precomp(cs, idx, grid);
    cs->stats.cmds++;
@@ -1725,6 +2339,7 @@ static void
 brl_m5_compute_resources(struct brl_cs *cs, uint32_t scratch_B,
                         uint32_t secondary_B, uint32_t shared_B, uint32_t threads)
 {
+   cs->m5_max_workgroup_threads = MAX2(cs->m5_max_workgroup_threads, threads);
    const struct drm_asahi_compute_program profile = {
       .primary_bytes = scratch_B, .secondary_bytes = secondary_B,
       .threadgroup_bytes = shared_B, .threads = threads,
@@ -1789,6 +2404,15 @@ brl_dispatch_precomp_m5(struct brl_cmd_buffer *cmd, struct agx_grid grid,
    struct brl_cs *cs = brl_cmd_buffer_get_cs_general(cmd, target, true);
    if (!cs)
       return;
+   cs = brl_cmd_buffer_m5_window_cs(cmd, target, cs, false,
+                                   prog->b.workgroup.x * prog->b.workgroup.y *
+                                      prog->b.workgroup.z);
+   if (!cs)
+      return;
+   if (unlikely(cs->pending_indirect.size))
+      brl_flush_pending_indirect(cmd, cs);
+   if (!(barrier & (AGX_PREGFX | AGX_POSTGFX)))
+      cs->render_pack_compute_internal = true;
 
    struct agx_ptr uploaded = brl_pool_alloc(cmd, uploaded_size, 4);
    if (!uploaded.cpu) {
@@ -1825,7 +2449,7 @@ brl_dispatch_precomp_m5(struct brl_cmd_buffer *cmd, struct agx_grid grid,
    if (!brl_cmd_reserve_ioto_program(cmd, capacity, "M5 precompiled", &reservation))
       return;
    const uint64_t shader_va = prog->ptr + prog->entry_offset;
-   const struct agx3_g17p_graphics_program_desc desc = {
+   struct agx3_g17p_graphics_program_desc desc = {
       .program_va = reservation.va, .shader_va = shader_va,
       .uniform_ranges = ranges, .uniform_range_count = range_count,
       .shader_binary_size = prog->info.main_size,
@@ -1841,10 +2465,10 @@ brl_dispatch_precomp_m5(struct brl_cmd_buffer *cmd, struct agx_grid grid,
       .program_va = reservation.va, .shader_va = shader_va,
    };
    struct agx3_compute_program launch;
-   if (!agx3_g17g_compute_program_generate(dev->dev.chip, &desc, &program) ||
+   if (!brl_m5_compute_program_generate(dev, &desc, &program) ||
        !agx3_cdm_direct_template_sources_compute(
           false, false, false, &launch_desc.launch_sources) ||
-       !agx3_m5_native_compute_program_bind(dev->dev.chip, &launch_desc, &launch)) {
+       !brl_m5_compute_launch_bind(dev, &launch_desc, &launch)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
@@ -1852,6 +2476,7 @@ brl_dispatch_precomp_m5(struct brl_cmd_buffer *cmd, struct agx_grid grid,
    if (!brl_cmd_publish_ioto_program(cmd, &reservation, program.length))
       return;
    brl_cmd_buffer_retain_bo(cmd, prog->bo);
+   brl_agx3_prepare_cdm_dispatch(cmd, cs, true);
    brl_ensure_cs_has_space(cmd, cs, 0x2000);
    struct agx3_compute_dispatch_sink sink = {
       .data = (uint8_t *)cs->current,
@@ -1868,6 +2493,16 @@ brl_dispatch_precomp_m5(struct brl_cmd_buffer *cmd, struct agx_grid grid,
       .dimensions = grid.count[2] != 1 || local[2] != 1 ? 3
                   : grid.count[1] != 1 || local[1] != 1 ? 2 : 1,
    };
+   const bool overlap =
+      !agx_is_indirect(grid) && (barrier & AGX_BARRIER_OVERLAP) && flags == 0 &&
+      agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+   if (overlap && cs->overlap_precomp_end &&
+       cs->current == cs->overlap_precomp_end &&
+       cs->current == cs->weak_barrier_end) {
+      cs->current = (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
+      sink.data = (uint8_t *)cs->current;
+      sink.capacity += AGX3_CDM_BARRIER_SIZE;
+   }
    const bool appended = agx_is_indirect(grid)
       ? agx3_m5_native_indirect_dispatch_append(
            &launch, grid.ptr,
@@ -1886,6 +2521,8 @@ brl_dispatch_precomp_m5(struct brl_cmd_buffer *cmd, struct agx_grid grid,
    } else {
       cs->weak_barrier_end = cs->current;
    }
+   cs->app_dispatch_end = NULL;
+   cs->overlap_precomp_end = overlap ? cs->current : NULL;
    brl_m5_compute_resources(cs, desc.scratch_size, 0, desc.threadgroup_memory_size_B,
                            local[0] * local[1] * local[2]);
    if (unlikely(dev->frame_anatomy))
@@ -1991,7 +2628,8 @@ brl_dispatch_preamble_cs(struct brl_cmd_buffer *cmd,
          .capacity = (uint8_t *)cs->end - (uint8_t *)cs->current,
       };
       if (!brl_agx3_g17p_native_compute_dispatch_append_with_barrier(
-             &program.launch, &direct, 0, &sink))
+             &program.launch, &direct, 0,
+             agx_dev_g15_spill_launch(&dev->dev), &sink))
          return false;
 
       cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
@@ -2013,7 +2651,7 @@ brl_dispatch_preamble_cs(struct brl_cmd_buffer *cmd,
                                     &reservation))
       return false;
 
-   const struct agx3_g17p_graphics_program_desc desc = {
+   struct agx3_g17p_graphics_program_desc desc = {
       .program_va = reservation.va,
       .shader_va = shader_va,
       .uniform_ranges = ranges,
@@ -2032,9 +2670,8 @@ brl_dispatch_preamble_cs(struct brl_cmd_buffer *cmd,
       .launch_sources = launch_sources,
    };
    struct agx3_compute_program launch;
-   if (!agx3_g17g_compute_program_generate(dev->dev.chip, &desc, &program) ||
-       !agx3_m5_native_compute_program_bind(dev->dev.chip, &launch_desc,
-                                            &launch))
+   if (!brl_m5_compute_program_generate(dev, &desc, &program) ||
+       !brl_m5_compute_launch_bind(dev, &launch_desc, &launch))
       return false;
 
    memcpy(reservation.map, program.bytes, program.length);
@@ -2075,10 +2712,11 @@ brl_dispatch_m5_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
       linked = cmd->state.gfx.linked[MESA_SHADER_VERTEX];
    if (!agx_chip_g17_m5(dev->dev.chip) || cs->type != BRL_CS_CDM ||
        /* Static TPS addresses are 15-bit halfword offsets. */
-       !brl_g17p_compute_shader_supported(dev->dev.chip, s, linked, 1u << 16) ||
+       !brl_g17p_compute_shader_supported(&dev->dev, s, linked, 1u << 16) ||
        ((s->b.info.scratch_size || linked->b.scratch_size) &&
-        !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES)) ||
-       s->b.info.uses_ray_traversal || s->info.agx3_txf_texture_valid ||
+        !brl_compute_launch_takes_scratch(&dev->dev)) ||
+       (s->b.info.uses_ray_traversal && !dev->m5_rt.enabled) ||
+       s->info.agx3_txf_texture_valid ||
        s->info.agx3_storage_image_valid || s->info.agx3_sampled_storage_valid ||
        s->info.agx3_indexed_storage_valid ||
        !local_size.x || !local_size.y || !local_size.z ||
@@ -2104,7 +2742,7 @@ brl_dispatch_m5_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
          return;
    }
    const uint64_t root = internal ? cmd->state.gfx.root :
-      brl_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+      brl_cmd_buffer_upload_compute_root(cmd, s);
    if (!root)
       return;
    const uint64_t texture_pointers = s->info.agx3_indexed_sampler_valid
@@ -2115,13 +2753,23 @@ brl_dispatch_m5_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
    size_t count = 0;
    const bool collected = internal
       ? brl_g17p_internal_graphics_uniform_ranges(cmd, s, linked, root, texture_pointers, ranges, &count)
-      : brl_g17p_compute_uniform_ranges(dev->dev.chip, cmd, s, root, texture_pointers, ranges, &count);
+      : brl_g17p_compute_uniform_ranges(dev->dev.chip, cmd, s, root, texture_pointers, ranges, &count, NULL);
    if (!collected)
       goto refused;
    if (!internal && s->b.info.agx3_uniform_dma_count &&
        !brl_m5_compute_uniform_dma_ranges(cmd, s, root, ranges,
                                          ARRAY_SIZE(ranges), &count))
       goto refused;
+   if (s->b.info.uses_ray_traversal && dev->m5_rt.enabled) {
+      if (!dev->m5_rt.as_table_uniform || count >= ARRAY_SIZE(ranges))
+         goto refused;
+      ranges[count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = BRL_M5_RT_UNIFORM_BASE,
+         .size_halfs = BRL_M5_RT_UNIFORM_HALFS,
+         .address = dev->m5_rt.as_table_uniform->va->addr,
+      };
+      brl_cmd_buffer_retain_bo(cmd, dev->m5_rt.as_table_uniform);
+   }
    size_t capacity;
    if (!agx3_g17g_graphics_program_bound(dev->dev.chip, ranges, count, &capacity))
       goto refused;
@@ -2159,6 +2807,7 @@ brl_dispatch_m5_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
       if (s->b.info.agx3_preamble_tps_inputs)
          desc.cprog_inputs = &s->b.info.agx3_preamble_inputs;
    }
+   brl_m5_compute_program_desc_set_device(dev, &desc);
    struct agx3_g17p_graphics_program program;
    const struct brl_m5_compute_loader *loader =
       brl_m5_loader_get(dev, linked, &desc);
@@ -2172,18 +2821,20 @@ brl_dispatch_m5_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
       brl_g17p_patch_plan_apply(&loader->plan, ranges, program.bytes);
       if (dev->dev.debug & AGX_DBG_VERIFY) {
          struct agx3_g17p_graphics_program fresh;
-         if (!agx3_g17g_compute_program_generate(dev->dev.chip, &desc, &fresh) ||
+         if (!brl_m5_compute_program_generate(dev, &desc, &fresh) ||
              fresh.length != program.length ||
              memcmp(fresh.bytes, program.bytes, program.length)) {
             mesa_loge("M5 cached compute launch differs from fresh composition");
             goto refused;
          }
       }
-   } else if (!agx3_g17g_compute_program_generate(dev->dev.chip, &desc, &program)) {
+   } else if (!brl_m5_compute_program_generate(dev, &desc, &program)) {
       goto refused;
    }
    if (!agx3_cdm_direct_template_sources_compute(s->b.info.uses_resource_info_query,
-                                                 false, false, &launch_desc.launch_sources))
+                                                 s->b.info.uses_ray_traversal,
+                                                 s->b.info.ray_traversal_depth_nonzero,
+                                                 &launch_desc.launch_sources))
       goto refused;
    /* A constant program's TPS frame is the launch's thread-invariant spill
     * buffer (word 1 bits 3..20): the loader publishes the CProg's inputs to
@@ -2200,7 +2851,7 @@ brl_dispatch_m5_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
       launch_desc.launch_sources.ti_spill_bytes =
          MAX2(launch_desc.launch_sources.ti_spill_bytes, cprog_frame);
    }
-   if (!agx3_m5_native_compute_program_bind(dev->dev.chip, &launch_desc, &launch))
+   if (!brl_m5_compute_launch_bind(dev, &launch_desc, &launch))
       goto refused;
    memcpy(reservation.map, program.bytes, program.length);
    if (!brl_cmd_publish_ioto_program(cmd, &reservation, program.length))
@@ -2209,6 +2860,14 @@ brl_dispatch_m5_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
    if (s->b.info.rodata.size_16 || s->b.info.has_preamble)
       brl_cmd_buffer_retain_bo(cmd, s->bo);
 
+   if (!cmd->m5_rt_capture) {
+      const bool needs_flush =
+         agx_is_indirect(grid) || internal ||
+         brl_agx3_shader_uses_images_for_cdm(cmd, s, linked);
+      const bool writes_images =
+         internal || brl_agx3_shader_writes_images_for_cdm(cmd, s);
+      brl_agx3_prepare_cdm_dispatch_ex(cmd, cs, needs_flush, writes_images);
+   }
    brl_ensure_cs_has_space(cmd, cs, 0x2000);
    struct agx3_compute_dispatch_sink sink = {
       .data = (uint8_t *)cs->current,
@@ -2246,6 +2905,7 @@ brl_dispatch_m5_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
       brl_m5_compute_resources(cs, desc.scratch_size, 0,
                               desc.threadgroup_memory_size_B,
                               local[0] * local[1] * local[2]);
+      cs->m5_native_rq |= s->b.info.uses_ray_traversal;
       cs->stats.cmds++;
       return;
    }
@@ -2258,9 +2918,23 @@ brl_dispatch_m5_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
     * with adjacent application dispatches too. Ray-tracing pipeline kernels
     * keep their barrier, and so does a kernel with a large per-thread scratch
     * frame: it runs slower the more of its threads are in flight, so it stays
-    * alone. */
+    * alone. Ray-query compute dispatches overlap too: enter_query gives each
+    * warp a clique of its own, whose query descriptor and s3/s6/s10 headers
+    * the warp writes before it launches traversal, and the per-USC
+    * traversal context every workgroup writes holds only the device's one
+    * SCS layout (brl_m5_rt), so a workgroup of the next dispatch rewrites it
+    * with the same bytes. An acceleration-structure build orders every launch
+    * that depends on another with a pipeline barrier (which clears
+    * app_dispatch_end and keeps the preceding ordering record in place), so
+    * independent launches within one build phase run side by side as well.
+    * Unlike G17P (which emits a grid-helper launch ahead of indirect dispatches
+    * and keeps the barrier on indirect launches inside a build), M5 indirect
+    * launches are single hardware records whose argument buffers are written
+    * before the preceding phase barrier, consistent with M5 indirect
+    * application dispatches. Explicit API barriers and ray-tracing pipelines
+    * still force a full CDM barrier. */
    const bool app_dispatch =
-      !cmd->in_meta && !internal &&
+      (!cmd->in_meta || cmd->state.as_build_recording) && !internal &&
       !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
       desc.scratch_size <= BRL_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
@@ -2281,9 +2955,11 @@ brl_dispatch_m5_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
    cs->weak_barrier_end = cs->current;
    cs->app_dispatch_end = app_dispatch ? cs->current : NULL;
+   cs->overlap_precomp_end = NULL;
    brl_m5_compute_resources(cs, desc.scratch_size, 0,
                            desc.threadgroup_memory_size_B,
                            local[0] * local[1] * local[2]);
+   cs->m5_native_rq |= s->b.info.uses_ray_traversal;
    cs->stats.cmds++;
    return;
 refused:
@@ -2304,8 +2980,26 @@ brl_dispatch_g17p_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
                  "G17P root range must cover every Borealis set");
 
    if (!agx_chip_native_agx3(dev->dev.chip) || cs->type != BRL_CS_CDM ||
-       !brl_g17p_compute_shader_supported(dev->dev.chip, s, linked,
+       !brl_g17p_compute_shader_supported(&dev->dev, s, linked,
                                          AGX3_G17P_MAX_COMPUTE_SPILL_B)) {
+      /* Once per command buffer: it fails at vkEndCommandBuffer anyway. */
+      if (s && !vk_command_buffer_has_error(&cmd->vk)) {
+         mesa_loge("borealis: G17P compute dispatch refused: stage=%s cs=%u "
+                   "linked=%u local=%uB (max %uB) scratch=%uB (max %uB) "
+                   "staging_known=%u textures=%u samplers=%u "
+                   "sampler_heap=%u sets=%u",
+                   _mesa_shader_stage_to_abbrev(s->info.stage),
+                   (unsigned)cs->type, linked != NULL, s->b.info.local_size,
+                   dev->vk.physical->properties.maxComputeSharedMemorySize,
+                   MAX3(s->b.info.scratch_size,
+                        s->b.info.agx3_spectpr_scratch_size,
+                        linked ? MAX2(linked->b.scratch_size,
+                                      linked->b.agx3_spectpr_scratch_size)
+                               : 0),
+                   AGX3_G17P_MAX_COMPUTE_SPILL_B, s->b.info.agx3_staging_known,
+                   s->b.info.texture_state_count, s->b.info.sampler_state_count,
+                   s->b.info.uses_sampler_heap, s->info.set_count);
+      }
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
@@ -2313,25 +3007,35 @@ brl_dispatch_g17p_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
    const bool internal_graphics = s->info.stage != MESA_SHADER_COMPUTE;
    if (s->b.info.uses_ray_traversal && dev->gen1_native_rq) {
       bool valid = !internal_graphics || dev->gen1_native_graphics_rq;
-      struct brl_gen1_rt_indirect_contract tes_contract;
+      struct brl_gen1_rt_indirect_contract contract;
       if (agx_is_indirect(grid) && internal_graphics &&
           s->info.stage == MESA_SHADER_TESS_EVAL) {
          /* Poly's TES-before-GS kernel (brl_launch_gs_prerast()) always has
           * a driver-written indirect grid, since the tessellator decides its
           * size. It is an ordinary 64x1x1 graphics kernel: its query context
           * is the direct one and SCS slots are addressed by resident
-          * warp/lane, independent of the grid. Application indirect query
-          * dispatches keep the trace-rays contract below. */
+          * warp/lane, independent of the grid. */
          valid = valid && dev->gen1_rq_instances && dev->gen1_rq_candidates &&
             grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL &&
             local_size.x == 64 && local_size.y == 1 && local_size.z == 1 &&
             brl_gen1_rt_indirect_contract_init(brl_gen1_ray_query_scs_layout(dev),
-                                              &tes_contract);
+                                              &contract);
+      } else if (agx_is_indirect(grid) && !internal_graphics &&
+                 cmd->state.cs.descriptors.root.cs.trace_rays_addr == 0) {
+         /* Application indirect dispatches (vkCmdDispatchIndirect, and
+          * vkCmdDispatch under conditional rendering) use the direct query
+          * context, which agx_rt_compute_gen1_context_local() sizes from the
+          * workgroup, and address SCS slots by resident warp/lane: nothing
+          * depends on the grid. The shared indirect grid helper launches
+          * them, including its variant for sparse argument buffers. */
+         valid = valid && dev->gen1_rq_instances && dev->gen1_rq_candidates &&
+            grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
+            brl_gen1_rt_indirect_contract_init(brl_gen1_ray_query_scs_layout(dev),
+                                              &contract);
       } else if (agx_is_indirect(grid)) {
-         struct brl_gen1_rt_indirect_contract contract;
          struct agx_precompiled_shader *setup = NULL;
          /* The shared native indirect helper already publishes a private
-          * six-u32 geometry block. Admit only RT's32x1x1 profile and the
+          * six-u32 geometry block. Admit only RT's 32x1x1 profile and the
           * validated Gen1 resident window under an explicit diagnostic. */
          valid = valid &&
             dev->gen1_rq_instances && dev->gen1_rq_candidates &&
@@ -2391,7 +3095,7 @@ brl_dispatch_g17p_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
 
    const uint64_t root_ptr = internal_graphics
       ? cmd->state.gfx.root
-      : brl_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+      : brl_cmd_buffer_upload_compute_root(cmd, s);
    if (!root_ptr) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
@@ -2424,57 +3128,61 @@ brl_dispatch_g17p_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
                                         VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
-         uint64_t pointers[4] = {
-            dev->sampled_images.base_va,
-            dev->samplers.table.bo->va->addr,
-         };
-         unsigned pointer_count = 2;
-         if (s->info.agx3_indexed_storage_valid) {
-            const struct agx_g17p_indexed_storage_binding *binding =
-               &s->info.agx3_indexed_storage;
-            if (binding->pbe_set >= BRL_MAX_SETS) {
-               vk_command_buffer_set_error(&cmd->vk,
-                                           VK_ERROR_FEATURE_NOT_PRESENT);
-               return;
+         if (!s->info.agx3_indexed_storage_valid &&
+             dev->rodata.indexed_heap_pointers) {
+            texture_pointers = dev->rodata.indexed_heap_pointers;
+         } else {
+            uint64_t pointers[4] = {
+               dev->sampled_images.base_va,
+               dev->samplers.table.bo->va->addr,
+            };
+            unsigned pointer_count = 2;
+            if (s->info.agx3_indexed_storage_valid) {
+               const struct agx_g17p_indexed_storage_binding *binding =
+                  &s->info.agx3_indexed_storage;
+               if (binding->pbe_set >= BRL_MAX_SETS) {
+                  vk_command_buffer_set_error(&cmd->vk,
+                                              VK_ERROR_FEATURE_NOT_PRESENT);
+                  return;
+               }
+               const uint64_t set_address =
+                  descriptors->root.sets[binding->pbe_set];
+               const uint32_t set_size =
+                  descriptors->set_sizes[binding->pbe_set];
+               if (!set_address || binding->pbe_offset_B > set_size ||
+                   set_size - binding->pbe_offset_B < 32) {
+                  vk_command_buffer_set_error(&cmd->vk,
+                                              VK_ERROR_FEATURE_NOT_PRESENT);
+                  return;
+               }
+               const uint64_t write_control =
+                  brl_g17p_cs_upload_write_control(cmd, true);
+               if (!write_control) {
+                  vk_command_buffer_set_error(&cmd->vk,
+                                              VK_ERROR_OUT_OF_DEVICE_MEMORY);
+                  return;
+               }
+               const struct brl_agx3_g17p_indexed_storage_heap heap = {
+                  .texture_heap_va = pointers[0],
+                  .sampler_heap_va = pointers[1],
+                  .pbe_descriptor_set_va = set_address,
+                  .write_control_va = write_control,
+                  .pbe_offset_B = binding->pbe_offset_B,
+               };
+               if (!brl_agx3_g17p_indexed_storage_pointers(&heap, pointers)) {
+                  vk_command_buffer_set_error(&cmd->vk,
+                                              VK_ERROR_FEATURE_NOT_PRESENT);
+                  return;
+               }
+               pointer_count = 4;
             }
-            const uint64_t set_address =
-               descriptors->root.sets[binding->pbe_set];
-            const uint32_t set_size =
-               descriptors->set_sizes[binding->pbe_set];
-            if (!set_address || binding->pbe_offset_B > set_size ||
-                set_size - binding->pbe_offset_B < 32) {
-               vk_command_buffer_set_error(&cmd->vk,
-                                           VK_ERROR_FEATURE_NOT_PRESENT);
-               return;
-            }
-            const uint64_t write_control = brl_pool_upload(
-               cmd, brl_g17p_native_write_control,
-               sizeof(brl_g17p_native_write_control), 32);
-            if (!write_control) {
+            texture_pointers =
+               brl_g17p_cs_upload_tex_pointers(cmd, pointers, pointer_count);
+            if (!texture_pointers) {
                vk_command_buffer_set_error(&cmd->vk,
                                            VK_ERROR_OUT_OF_DEVICE_MEMORY);
                return;
             }
-            const struct brl_agx3_g17p_indexed_storage_heap heap = {
-               .texture_heap_va = pointers[0],
-               .sampler_heap_va = pointers[1],
-               .pbe_descriptor_set_va = set_address,
-               .write_control_va = write_control,
-               .pbe_offset_B = binding->pbe_offset_B,
-            };
-            if (!brl_agx3_g17p_indexed_storage_pointers(&heap, pointers)) {
-               vk_command_buffer_set_error(&cmd->vk,
-                                           VK_ERROR_FEATURE_NOT_PRESENT);
-               return;
-            }
-            pointer_count = 4;
-         }
-         texture_pointers = brl_pool_upload(
-            cmd, pointers, pointer_count * sizeof(pointers[0]), 8);
-         if (!texture_pointers) {
-            vk_command_buffer_set_error(&cmd->vk,
-                                        VK_ERROR_OUT_OF_DEVICE_MEMORY);
-            return;
          }
       } else if (s->info.agx3_sampled_storage_valid) {
          const struct agx_g17p_sampled_storage_binding *binding =
@@ -2517,9 +3225,8 @@ brl_dispatch_g17p_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
                 sizeof(sampler_index));
          sampler_index = brl_sampler_heap_index(
             texture_set->layout->native_sampler_indices, sampler_index);
-         const uint64_t write_control = brl_pool_upload(
-            cmd, brl_g17p_native_write_control,
-            sizeof(brl_g17p_native_write_control), 32);
+         const uint64_t write_control =
+            brl_g17p_cs_upload_write_control(cmd, true);
          if (!write_control) {
             vk_command_buffer_set_error(&cmd->vk,
                                         VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -2559,7 +3266,8 @@ brl_dispatch_g17p_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
             return;
          }
 
-         texture_pointers = brl_pool_upload(cmd, pointers, sizeof(pointers), 8);
+         texture_pointers =
+            brl_g17p_cs_upload_tex_pointers(cmd, pointers, ARRAY_SIZE(pointers));
          if (!texture_pointers) {
             vk_command_buffer_set_error(&cmd->vk,
                                         VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -2632,15 +3340,9 @@ brl_dispatch_g17p_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
           * A write-only resource is a PBE pointer followed by write-control;
           * read_write instead starts with texture/PBE and points at the
           * paired read/write controls in its third slot. */
-         static const uint8_t native_read_write_control[32] = {
-            0x68, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x03, 0x1b,
-            0x08, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00,
-         };
          const bool write_only = s->info.agx3_storage_image.write_only;
          const uint64_t access_control =
-            brl_pool_upload(cmd, write_only ? brl_g17p_native_write_control
-                                           : native_read_write_control,
-                           sizeof(native_read_write_control), 32);
+            brl_g17p_cs_upload_write_control(cmd, write_only);
          if (!access_control) {
             vk_command_buffer_set_error(&cmd->vk,
                                         VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -2699,7 +3401,7 @@ brl_dispatch_g17p_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
       const size_t pointer_count =
          s->info.agx3_storage_image_valid ? 4 : 2;
       texture_pointers =
-         brl_pool_upload(cmd, pointers, pointer_count * sizeof(pointers[0]), 8);
+         brl_g17p_cs_upload_tex_pointers(cmd, pointers, (unsigned)pointer_count);
       if (!texture_pointers) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
@@ -2719,6 +3421,78 @@ brl_dispatch_g17p_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
                    : AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3,
           "main", ranges, &range_count, &program_va, &program))
       return;
+
+   const bool batch_indirect =
+      indirect && brl_agx3_can_batch_indirect_compute(dev->dev.chip) &&
+      !cmd->in_meta && !internal_graphics &&
+      !cmd->state.as_build_recording && !cmd->m5_rt_capture &&
+      !BRL_PERF(dev, FULLCDMBARRIER);
+   if (unlikely(cs->pending_indirect.size) &&
+       (!batch_indirect ||
+        util_dynarray_num_elements(&cs->pending_indirect,
+                                   struct brl_g17p_pending_indirect) >=
+           BRL_G17P_MAX_PENDING_INDIRECT))
+      brl_flush_pending_indirect(cmd, cs);
+
+   brl_agx3_prepare_cdm_dispatch_ex(
+      cmd, cs,
+      indirect || internal_graphics ||
+         brl_agx3_shader_uses_images_for_cdm(cmd, s, linked),
+      internal_graphics || brl_agx3_shader_writes_images_for_cdm(cmd, s));
+
+   if (batch_indirect) {
+      struct brl_g17p_compute_program_ref helper_program;
+      uint64_t geometry_va;
+      if (!brl_g17p_prepare_indirect_helper(cmd, cs, grid, local_size,
+                                           sparse_map_addr, &helper_program,
+                                           &geometry_va))
+         return;
+
+      brl_ensure_cs_has_space(cmd, cs, 0x2000);
+      if (cs->pending_indirect.size && cs->current == cs->weak_barrier_end) {
+         /* Elide the previous queued grid-helper's weak barrier so all K
+          * 1-thread grid helpers execute in parallel before a single barrier. */
+         cs->current =
+            (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
+      }
+      struct agx3_compute_dispatch_sink hsink = {
+         .data = (uint8_t *)cs->current,
+         .capacity = (uint8_t *)cs->end - (uint8_t *)cs->current,
+      };
+      const struct agx3_compute_direct_grid helper_grid = {
+         .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
+         .size = {1, 1, 1},
+         .local_size = {1, 1, 1},
+         .dimensions = 1,
+      };
+      if (!brl_agx3_g17p_native_compute_dispatch_append_with_barrier(
+             &helper_program.launch, &helper_grid, 0,
+             agx_dev_g15_spill_launch(&dev->dev), &hsink)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      cs->current = (uint32_t *)((uint8_t *)cs->current + hsink.length);
+      cs->weak_barrier_end = cs->current;
+      cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
+
+      const bool can_overlap =
+         s && s->info.stage == MESA_SHADER_COMPUTE && linked &&
+         !s->b.info.uses_ray_traversal &&
+         !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
+         MAX3(s->b.info.scratch_size, linked->b.scratch_size,
+              linked->b.agx3_spectpr_scratch_size) <=
+            BRL_M5_OVERLAP_MAX_SCRATCH_B &&
+         agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+      struct brl_g17p_pending_indirect entry = {
+         .launch = program.launch,
+         .geometry_va = geometry_va,
+         .can_overlap = can_overlap,
+      };
+      util_dynarray_append(&cs->pending_indirect, entry);
+      cs->stats.cmds++;
+      return;
+   }
 
    brl_ensure_cs_has_space(cmd, cs, 0x2000);
    struct agx3_compute_dispatch_sink sink = {
@@ -2741,6 +3515,7 @@ brl_dispatch_g17p_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
        * the G17P stream oracle rejects. */
       cs->weak_barrier_end = cs->current;
       cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
       cs->stats.cmds++;
       return;
    }
@@ -2760,7 +3535,9 @@ brl_dispatch_g17p_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
     * its flags. This path passes 0, a barrier that orders the launches but
     * does not make the producer's writes visible to the consumer. Every other
     * compute path in the driver flushes: brl_dispatch_with_usc_launch() calls
-    * brl_cdm_cache_flush() after each AGX2 launch, and brl_dispatch_precomp_g17p()
+    * brl_cdm_cache_flush() after each AGX2 launch (or defers it until the next
+    * barrier, non-deferred launch, or stream close on AGX_CAP_CDM_DEFER_FLUSH
+    * chips), and brl_dispatch_precomp_g17p()
     * passes Apple's witnessed strong value 5 for AGX_BARRIER_ALL. So the
     * "flush after every launch" policy brl_cdm_cache_flush() documents is not
     * actually held on the one path every API dispatch and every vk_meta copy,
@@ -2781,7 +3558,9 @@ brl_dispatch_g17p_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
    /* Two application dispatches in a row need no barrier between them: drop
     * the previous one's weak tail, which nothing else has followed or
     * strengthened, and let this launch's own tail end the stream instead.
-    * Indirect launches, ray-tracing kernels, and kernels with a large
+    * Indirect launches (which use a separate grid-helper launch on G17P,
+    * unlike M5's single-record hardware indirect launch in
+    * brl_dispatch_m5_native()), ray-tracing kernels, and kernels with a large
     * per-thread scratch frame keep their barrier. */
    const bool app_dispatch =
       s && s->info.stage == MESA_SHADER_COMPUTE &&
@@ -2806,7 +3585,8 @@ brl_dispatch_g17p_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
    }
 
    if (!brl_agx3_g17p_native_compute_dispatch_append_with_barrier(
-          &program.launch, &direct, barrier_flags, &sink)) {
+          &program.launch, &direct, barrier_flags,
+             agx_dev_g15_spill_launch(&dev->dev), &sink)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
@@ -2819,7 +3599,86 @@ brl_dispatch_g17p_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
       cs->weak_barrier_end = cs->current;
    }
    cs->app_dispatch_end = app_dispatch ? cs->current : NULL;
+   cs->overlap_precomp_end = NULL;
    cs->stats.cmds++;
+}
+
+bool
+brl_g18g_descriptor_set_slice(enum agx_chip chip,
+                             const struct brl_descriptor_state *descriptors,
+                             unsigned set_idx, uint32_t offset_B,
+                             uint32_t size_B, const uint8_t **out_ptr,
+                             bool *out_native_sampler_indices)
+{
+   if (set_idx >= BRL_MAX_SETS ||
+       (descriptors->buffer_active & BITFIELD_BIT(set_idx)))
+      return false;
+
+   const uint8_t *base = NULL;
+   uint32_t total_size = 0;
+   bool native_sampler_indices = false;
+
+   if ((descriptors->push_active & BITFIELD_BIT(set_idx)) &&
+       descriptors->push[set_idx]) {
+      const struct brl_push_descriptor_set *push = descriptors->push[set_idx];
+      if (push->layout_flags &
+          VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)
+         return false;
+      base = push->data;
+      total_size = MIN2(push->size, (uint32_t)sizeof(push->data));
+      native_sampler_indices = agx_chip_agx3_path(chip);
+   } else if (descriptors->sets[set_idx]) {
+      const struct brl_descriptor_set *set = descriptors->sets[set_idx];
+      if (!set->mapped_ptr || !set->layout ||
+          (set->layout->vk.flags &
+           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
+         return false;
+      base = set->mapped_ptr;
+      total_size = set->size;
+      native_sampler_indices = set->layout->native_sampler_indices;
+   } else {
+      return false;
+   }
+
+   if (offset_B > total_size || total_size - offset_B < size_B)
+      return false;
+
+   *out_ptr = base + offset_B;
+   if (out_native_sampler_indices)
+      *out_native_sampler_indices = native_sampler_indices;
+   return true;
+}
+
+/* Per-thread cache of re-encoded G18G compute Ioto programs (same TLS pattern
+ * as brl_g18_gfx_cache_get in brl_cmd_buffer.c so initial-exec TLS stays tiny). */
+static tss_t brl_g18_cs_cache_key;
+static once_flag brl_g18_cs_cache_once = ONCE_FLAG_INIT;
+static bool brl_g18_cs_cache_key_valid;
+static _Thread_local void *brl_g18_cs_cache_tls;
+
+static void
+brl_g18_cs_cache_key_init(void)
+{
+   brl_g18_cs_cache_key_valid =
+      tss_create(&brl_g18_cs_cache_key, free) == thrd_success;
+}
+
+static void *
+brl_g18_cs_cache_get(size_t size)
+{
+   void *cache = brl_g18_cs_cache_tls;
+   if (cache)
+      return cache;
+   call_once(&brl_g18_cs_cache_once, brl_g18_cs_cache_key_init);
+   if (!brl_g18_cs_cache_key_valid)
+      return NULL;
+   cache = calloc(1, size);
+   if (cache && tss_set(brl_g18_cs_cache_key, cache) != thrd_success) {
+      free(cache);
+      cache = NULL;
+   }
+   brl_g18_cs_cache_tls = cache;
+   return cache;
 }
 
 void
@@ -2846,13 +3705,14 @@ brl_dispatch_g17g_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
       cmd->state.cs.descriptors.root.cs.grid_helper_sparse_map_addr != 0;
    if ((!g18 && dev->dev.chip != AGX_CHIP_G17G) || cs->type != BRL_CS_CDM ||
        (g18 && cs->g18_dispatch_sealed) ||
-       !brl_g17p_compute_shader_supported(dev->dev.chip, s, linked, max_spill) ||
+       !brl_g17p_compute_shader_supported(&dev->dev, s, linked, max_spill) ||
        (!g18 && (internal || s->b.info.local_size)) ||
        (internal && s->info.stage != MESA_SHADER_VERTEX && s->data_size) ||
        (!g18 && agx_is_indirect(grid)) ||
        (g18_indirect && (!grid.ptr || sparse_indirect)) ||
        s->b.info.uses_ray_traversal ||
        (g18 && (s->b.info.nr_preamble_gprs ||
+                (scratch_bytes && !agx_g18_compute_resources(&dev->dev)) ||
                 scratch_bytes > max_spill ||
                 s->b.info.local_size > 32768u)) ||
        (g18 && s->info.g18_unlowered_image) ||
@@ -2891,7 +3751,7 @@ brl_dispatch_g17g_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
    }
    const uint64_t root = internal
       ? cmd->state.gfx.root
-      : brl_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+      : brl_cmd_buffer_upload_compute_root(cmd, s);
    uint64_t texture_pointers = 0;
    if (s->info.agx3_indexed_sampler_valid) {
       /* The sampled-image heap may be a chunked table (no single BO): its
@@ -2913,12 +3773,21 @@ brl_dispatch_g17g_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
    if (g18 && s->info.agx3_storage_image_valid &&
        s->info.agx3_g18_tables_valid) {
       /* Textures + storage images: build the texture-state and sampler
-       * tables from the bound sets (agx_nir_lower_g18g_combined_tables). */
+       * tables from the bound sets (agx_nir_lower_g18g_combined_tables).
+       * Entry 0 of the sampler table is the Gen5 texel-fetch sampler
+       * (clamp-to-border transparent black) so out-of-bounds image_load and
+       * texture_load return (0, 0, 0, 1) instead of clamping to edge. */
       const struct agx_g18g_table_binding *t = &s->info.agx3_g18_tables;
       uint8_t tex[AGX_G18G_TABLE_MAX_TEXTURES][32];
       uint8_t smp[AGX_G18G_TABLE_MAX_SAMPLERS][32];
+      struct brl_native_sampler_descriptor txf;
+      if (!brl_pack_native_txf_sampler(dev->dev.chip, &txf)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      STATIC_ASSERT(sizeof(txf) == sizeof(smp[0]));
       memset(smp, 0, sizeof(smp));
-      memcpy(smp[0], brl_g18g_write_state1, sizeof(brl_g18g_write_state1));
+      memcpy(smp[0], &txf, sizeof(txf));
       bool ok =
          t->texture_count && t->texture_count <= AGX_G18G_TABLE_MAX_TEXTURES &&
          t->sampler_count < AGX_G18G_TABLE_MAX_SAMPLERS &&
@@ -2926,39 +3795,35 @@ brl_dispatch_g17g_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
           (dev->samplers.table.map && dev->samplers.table.desc_size == 32));
       for (unsigned i = 0; ok && i < t->texture_count; ++i) {
          const struct agx_g18g_table_entry *e = &t->textures[i];
-         const struct brl_descriptor_set *set =
-            e->set < BRL_MAX_SETS ? descriptors->sets[e->set] : NULL;
+         const uint8_t *src;
          /* The tables snapshot set memory when the dispatch is recorded:
-          * refuse sets that may legally change after binding. */
-         if (!set || !set->mapped_ptr || e->offset_B > set->size ||
-             set->size - e->offset_B < 32 ||
-             (set->layout->vk.flags &
-              VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
+          * accept bound sets (non-UAB) and inline push descriptor sets,
+          * refusing sets that may legally change after binding. */
+         if (!brl_g18g_descriptor_set_slice(dev->dev.chip, descriptors, e->set,
+                                           e->offset_B, 32, &src, NULL))
             ok = false;
          else
-            memcpy(tex[i], (const uint8_t *)set->mapped_ptr + e->offset_B, 32);
+            memcpy(tex[i], src, 32);
       }
       for (unsigned i = 0; ok && i < t->sampler_count; ++i) {
          const struct agx_g18g_table_entry *e = &t->samplers[i];
-         const struct brl_descriptor_set *set =
-            e->set < BRL_MAX_SETS ? descriptors->sets[e->set] : NULL;
+         const uint8_t *src;
+         bool native_sampler_indices;
          uint16_t published;
-         if (!set || !set->mapped_ptr || e->offset_B > set->size ||
-             set->size - e->offset_B < sizeof(published) ||
-             (set->layout->vk.flags &
-              VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)) {
+         if (!brl_g18g_descriptor_set_slice(dev->dev.chip, descriptors, e->set,
+                                           e->offset_B, sizeof(published), &src,
+                                           &native_sampler_indices)) {
             ok = false;
             break;
          }
-         memcpy(&published, (const uint8_t *)set->mapped_ptr + e->offset_B,
-                sizeof(published));
+         memcpy(&published, src, sizeof(published));
          if (e->clamp_0) {
             if ((int16_t)published < 0)
                continue;
             published &= BRL_BORDER_IS_INT_BIT - 1;
          }
-         const uint16_t native = brl_sampler_heap_index(
-            set->layout->native_sampler_indices, published);
+         const uint16_t native =
+            brl_sampler_heap_index(native_sampler_indices, published);
          if (native >= dev->samplers.table.alloc) {
             ok = false;
             break;
@@ -3007,8 +3872,22 @@ brl_dispatch_g17g_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
-      const uint64_t write_state = brl_pool_upload(
-         cmd, brl_g18g_write_state1, sizeof(brl_g18g_write_state1), 32);
+      /* Use the Gen5 texel-fetch sampler (clamp-to-border transparent black)
+       * for shaders that perform image loads so out-of-bounds reads return
+       * (0, 0, 0, 1) rather than clamping to the edge texel; write-only
+       * storage images retain the native write-state record. */
+      struct brl_native_sampler_descriptor txf;
+      const void *state1 = brl_g18g_write_state1;
+      size_t state1_size = sizeof(brl_g18g_write_state1);
+      if (!s->info.agx3_storage_image.write_only) {
+         if (!brl_pack_native_txf_sampler(dev->dev.chip, &txf)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return;
+         }
+         state1 = &txf;
+         state1_size = sizeof(txf);
+      }
+      const uint64_t write_state = brl_pool_upload(cmd, state1, state1_size, 32);
       const uint64_t pointers[2] = {set_address + pbe_offset, write_state};
       texture_pointers =
          write_state ? brl_pool_upload(cmd, pointers, sizeof(pointers), 8) : 0;
@@ -3028,7 +3907,8 @@ brl_dispatch_g17g_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
                                                  texture_pointers, ranges,
                                                  &range_count)
       : brl_g17p_compute_uniform_ranges(dev->dev.chip, cmd, s, root,
-                                       texture_pointers, ranges, &range_count);
+                                       texture_pointers, ranges, &range_count,
+                                       NULL);
    if (!ranges_ok) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
@@ -3056,7 +3936,7 @@ brl_dispatch_g17g_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
       s->b.info.local_size
          ? MAX2(256u, ALIGN_POT(s->b.info.local_size, 64u))
          : 0;
-   const struct agx3_g17p_graphics_program_desc desc = {
+   struct agx3_g17p_graphics_program_desc desc = {
       .program_va = program_t.gpu, .shader_va = shader_va,
       .uniform_ranges = ranges, .uniform_range_count = range_count,
       .shader_binary_size = linked->b.size,
@@ -3074,9 +3954,94 @@ brl_dispatch_g17g_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
       .program_va = program_t.gpu, .shader_va = shader_va,
    };
    struct agx3_compute_program launch;
-   const bool generated = g18
-      ? agx3_g18g_compute_program_generate(&desc, &program)
-      : agx3_g17g_compute_program_generate(dev->dev.chip, &desc, &program);
+   bool generated = false;
+   bool g18_cached_hit = false;
+
+   struct g18_cs_cache_key {
+      uint64_t shader_va;
+      uint32_t shader_binary_size;
+      uint32_t scratch_size;
+      uint32_t compiler_d;
+      uint32_t threadgroup_memory_size_B;
+      uint32_t usc_clusters;
+      uint16_t nr_gprs;
+      uint8_t flags;
+      uint8_t range_count;
+      uint16_t start_halfs[AGX3D_IOTO_PATCH_MAX_RANGES];
+      uint16_t size_halfs[AGX3D_IOTO_PATCH_MAX_RANGES];
+      uint32_t hi[AGX3D_IOTO_PATCH_MAX_RANGES];
+   };
+   struct g18_cs_cache_entry {
+      struct g18_cs_cache_key key;
+      struct agx3d_ioto_range_patch patch;
+      uint16_t len;
+      uint8_t valid;
+      uint8_t bytes[1024];
+   };
+   struct g18_cs_cache {
+      struct g18_cs_cache_entry entries[32];
+      unsigned next;
+   };
+   struct g18_cs_cache *g18_cs_cache = NULL;
+   struct g18_cs_cache_key ckey;
+   uint64_t range_addrs[AGX3D_IOTO_PATCH_MAX_RANGES];
+   uint16_t range_sizes[AGX3D_IOTO_PATCH_MAX_RANGES];
+   bool ccache_eligible = false;
+
+   if (g18) {
+      brl_m5_compute_program_desc_set_device(dev, &desc);
+      ccache_eligible = !desc.cprog_inputs &&
+                        desc.constant_program.code_size == 0 &&
+                        range_count <= AGX3D_IOTO_PATCH_MAX_RANGES;
+      if (ccache_eligible) {
+         for (unsigned r = 0; r < range_count; ++r) {
+            range_addrs[r] = ranges[r].address;
+            range_sizes[r] = ranges[r].size_halfs;
+         }
+         ccache_eligible = agx3d_ioto_ranges_patch_eligible(
+            range_addrs, range_sizes, range_count);
+      }
+      if (ccache_eligible) {
+         g18_cs_cache = brl_g18_cs_cache_get(sizeof(*g18_cs_cache));
+         ccache_eligible = g18_cs_cache != NULL;
+      }
+      if (ccache_eligible) {
+         memset(&ckey, 0, sizeof(ckey));
+         ckey.shader_va = desc.shader_va;
+         ckey.shader_binary_size = desc.shader_binary_size;
+         ckey.scratch_size = desc.scratch_size;
+         ckey.compiler_d = desc.compiler_d;
+         ckey.threadgroup_memory_size_B = desc.threadgroup_memory_size_B;
+         ckey.usc_clusters = desc.usc_clusters;
+         ckey.nr_gprs = desc.nr_gprs;
+         ckey.flags = desc.compiler_d_valid ? 1u : 0u;
+         ckey.range_count = (uint8_t)range_count;
+         for (unsigned r = 0; r < range_count; ++r) {
+            ckey.start_halfs[r] = ranges[r].start_halfs;
+            ckey.size_halfs[r] = ranges[r].size_halfs;
+            ckey.hi[r] = (uint32_t)(ranges[r].address >> 32);
+         }
+         for (unsigned e = 0; e < 32; ++e) {
+            const struct g18_cs_cache_entry *ce = &g18_cs_cache->entries[e];
+            if (ce->valid && ce->len <= sizeof(program.bytes) &&
+                !memcmp(&ce->key, &ckey, sizeof(ckey)) &&
+                agx3d_ioto_ranges_match_patch(&ce->patch, range_addrs,
+                                              range_count)) {
+               memcpy(program.bytes, ce->bytes, ce->len);
+               agx3d_ioto_apply_range_patch(program.bytes, &ce->patch,
+                                            range_addrs);
+               program.length = ce->len;
+               generated = true;
+               g18_cached_hit = true;
+               break;
+            }
+         }
+      }
+      if (!g18_cached_hit)
+         generated = agx3_g18g_compute_program_generate(&desc, &program);
+   } else {
+      generated = brl_m5_compute_program_generate(dev, &desc, &program);
+   }
    if (!generated ||
        !agx3_cdm_direct_template_sources_compute(s->b.info.uses_resource_info_query,
                                                  false, false, &launch_desc.launch_sources) ||
@@ -3084,7 +4049,7 @@ brl_dispatch_g17g_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
-   if (g18) {
+   if (g18 && !g18_cached_hit) {
       struct util_dynarray code;
       util_dynarray_init(&code, NULL);
       memcpy(util_dynarray_grow_bytes(&code, 1, program.length),
@@ -3107,6 +4072,21 @@ brl_dispatch_g17g_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
                    why ? why : "too long", at);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
+      }
+      if (ccache_eligible &&
+          program.length <= sizeof(g18_cs_cache->entries[0].bytes)) {
+         struct agx3d_ioto_range_patch patch;
+         if (agx3d_ioto_build_range_patch(program.bytes, program.length,
+                                          range_addrs, range_sizes,
+                                          range_count, &patch)) {
+            struct g18_cs_cache_entry *ce =
+               &g18_cs_cache->entries[g18_cs_cache->next++ & 31u];
+            ce->key = ckey;
+            ce->patch = patch;
+            ce->len = (uint16_t)program.length;
+            memcpy(ce->bytes, program.bytes, program.length);
+            ce->valid = 1;
+         }
       }
    }
    memcpy(program_t.cpu, program.bytes, program.length);
@@ -3173,7 +4153,13 @@ brl_dispatch_g17g_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
+   uint8_t *after_launch = (uint8_t *)cs->current + sink.length;
    if (g18) {
+      /* Every G18G native launch ends in an inline flags=5 strong cache
+       * flush. Record strong_flush_end so submit packing and visibility-flush
+       * checks see the trailing strong barrier. */
+      cs->strong_flush_end = after_launch;
+      cs->weak_barrier_end = NULL;
       /* Dependent dispatches share one stream (the strong barrier between
        * launches orders them) and brl_EndCommandBuffer appends the final
        * terminate: N dispatches become 1 submit + 1 fence. The stream is
@@ -3190,49 +4176,20 @@ brl_dispatch_g17g_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
        * scalar field takes the running max; local dims come from the launch
        * with the LARGEST x*y*z product (a per-axis max can exceed the
        * validator's 1024-thread bound, w7P check c). */
-      const uint32_t prod =
-         local_size.x * local_size.y * local_size.z;
-      const uint32_t prev_prod = cs->g18_compute_resources.local_size[0] *
-                                 cs->g18_compute_resources.local_size[1] *
-                                 cs->g18_compute_resources.local_size[2];
-      const uint32_t regs = MAX2(cs->g18_compute_resources.registers_16,
-                                 linked->b.nr_gprs);
-      const uint32_t staging =
-         MAX2(cs->g18_compute_resources.staging_16,
-              s->b.info.agx3_staging_halfs);
-      const uint32_t stride =
-         MAX2(cs->g18_compute_resources.imageblock_stride,
-              s->b.info.imageblock_stride);
-      const uint32_t local_bytes =
-         MAX2(cs->g18_compute_resources.local_bytes, s->b.info.local_size);
-      const uint32_t main_scratch =
-         MAX2(cs->g18_compute_resources.scratch_bytes,
-              MAX2(s->b.info.scratch_size, linked->b.scratch_size));
-      const uint32_t spectpr_scratch =
-         MAX2(cs->g18_compute_resources.spectpr_scratch_bytes,
-              MAX2(s->b.info.agx3_spectpr_scratch_size,
-                   linked->b.agx3_spectpr_scratch_size));
-      if (prod >= prev_prod || cs->stats.cmds == 0) {
-         cs->g18_compute_resources = (struct drm_asahi_g18_compute_resources){
-            .version = 2,
-            .flags = 1u,
-            .registers_16 = regs,
-            .scratch_bytes = main_scratch,
-            .spectpr_scratch_bytes = spectpr_scratch,
-            .staging_16 = staging,
-            .local_bytes = local_bytes,
-            .imageblock_stride = stride,
-            .local_size = {local_size.x, local_size.y, local_size.z},
-         };
-      } else {
-         cs->g18_compute_resources.version = 2;
-         cs->g18_compute_resources.registers_16 = regs;
-         cs->g18_compute_resources.scratch_bytes = main_scratch;
-         cs->g18_compute_resources.spectpr_scratch_bytes = spectpr_scratch;
-         cs->g18_compute_resources.staging_16 = staging;
-         cs->g18_compute_resources.local_bytes = local_bytes;
-         cs->g18_compute_resources.imageblock_stride = stride;
-      }
+      const struct drm_asahi_g18_compute_resources launch_res = {
+         .version = 2,
+         .flags = 1u,
+         .registers_16 = linked->b.nr_gprs,
+         .scratch_bytes = MAX2(s->b.info.scratch_size, linked->b.scratch_size),
+         .spectpr_scratch_bytes =
+            MAX2(s->b.info.agx3_spectpr_scratch_size,
+                 linked->b.agx3_spectpr_scratch_size),
+         .staging_16 = s->b.info.agx3_staging_halfs,
+         .local_bytes = s->b.info.local_size,
+         .imageblock_stride = s->b.info.imageblock_stride,
+         .local_size = {local_size.x, local_size.y, local_size.z},
+      };
+      brl_g18_merge_compute_resources(&cs->g18_compute_resources, &launch_res);
       /* Launch-count cap only (the rel30 code cap is retired: the gate
        * showed generation streams never approach the code boundary). */
       if (cs->stats.cmds + 1 >= batch_limit) {
@@ -3338,6 +4295,7 @@ brl_record_compute_pair(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
    memcpy(record.exec_local, selected->b.info.workgroup_size,
           sizeof(record.exec_local));
    record.root_va = desc->uploaded_root.gpu;
+   record.root_size = desc->uploaded_root.gpu ? desc->uploaded_root_size : 0;
    memcpy(record.root_sets, desc->root.sets, sizeof(record.root_sets));
    memcpy(record.push, desc->root.push, sizeof(record.push));
    record.cs_group_count_addr = desc->root.cs.group_count_addr;
@@ -3355,6 +4313,97 @@ brl_record_compute_pair(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
       return;
    if (is_producer)
       record.producer = brl_compute_pair_producer_ref(api->compute_pair_producer);
+   *cs->compute_pair = record;
+}
+
+/* Records a tiled Sobel that has a fused Sobel + NMS variant, or a tiled
+ * Canny NMS, alone in its command buffer, so the queue may run the two as
+ * one dispatch when the NMS comes right after the Sobel in a submission
+ * (brl_compute_pair_canny_match()). */
+static void
+brl_record_canny_pair(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
+                     const struct brl_api_shader *api,
+                     const struct brl_shader *selected,
+                     const uint32_t orig_groups[3], struct agx_grid exec_grid,
+                     struct agx_workgroup local)
+{
+   if (!api || cs->compute_pair || cs->stats.cmds != 1 || cs->stream_linked ||
+       vk_command_buffer_has_error(&cmd->vk) || cmd->in_meta ||
+       exec_grid.mode != AGX_CDM_MODE_DIRECT ||
+       cmd->state.compute_pair_simultaneous ||
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      return;
+
+   const struct brl_descriptor_state *desc = &cmd->state.cs.descriptors;
+   if (!brl_nir_dispatch_zero_base(desc->root.cs.base_group) ||
+       !desc->uploaded_root.gpu)
+      return;
+
+   struct brl_compute_pair_dispatch record = {0};
+   struct brl_compute_pair_canny *canny = &record.extra.canny;
+   uint32_t sets[3], bindings[3];
+   uint16_t w_off, h_off;
+   if (api->stencil_2d && selected == &api->stencil_2d->shader &&
+       api->stencil_2d->plan.kind == BRL_2D_STENCIL_SOBEL_3X3_U8 &&
+       api->stencil_2d->sobel_nms) {
+      /* The fused kernel takes the Sobel's grid and workgroup. */
+      if (selected->data_size != 0 ||
+          local.x != selected->b.info.workgroup_size[0] ||
+          local.y != selected->b.info.workgroup_size[1] ||
+          local.z != selected->b.info.workgroup_size[2])
+         return;
+      const struct brl_2d_stencil_plan *plan = &api->stencil_2d->plan;
+      record.info.role = BRL_COMPUTE_PAIR_SOBEL3X3;
+      for (unsigned i = 0; i < 3; ++i) {
+         sets[i] = plan->bufs[i].set;
+         bindings[i] = plan->bufs[i].binding;
+      }
+      w_off = plan->width_pc_offset_B;
+      h_off = plan->height_pc_offset_B;
+      memcpy(&canny->stride, desc->root.push + plan->stride_pc_offset_B, 4);
+   } else if (api->compute_opt && selected == &api->compute_opt->shader &&
+              api->compute_opt->plan.kind == BRL_COMPUTE_OPT_CANNY_NMS_U8) {
+      const struct brl_compute_opt_plan *plan = &api->compute_opt->plan;
+      record.info.role = BRL_COMPUTE_PAIR_CANNY_NMS;
+      for (unsigned i = 0; i < 3; ++i) {
+         sets[i] = plan->bufs[i].set;
+         bindings[i] = plan->bufs[i].binding;
+      }
+      w_off = plan->pc_off[0];
+      h_off = plan->pc_off[1];
+      memcpy(canny->params, plan->params, sizeof(canny->params));
+   } else {
+      return;
+   }
+   memcpy(&canny->width, desc->root.push + w_off, 4);
+   memcpy(&canny->height, desc->root.push + h_off, 4);
+
+   for (unsigned i = 0; i < 3; ++i) {
+      if (sets[i] >= BRL_MAX_SETS ||
+          ((desc->buffer_active | desc->push_active) & BITFIELD_BIT(sets[i])) ||
+          !brl_descriptor_set_storage_backing(desc->sets[sets[i]], bindings[i],
+                                             &record.bindings[i]))
+         return;
+   }
+
+   memcpy(record.groups, orig_groups, sizeof(record.groups));
+   memcpy(record.exec_threads, exec_grid.count, sizeof(record.exec_threads));
+   memcpy(record.exec_local, selected->b.info.workgroup_size,
+          sizeof(record.exec_local));
+   record.root_va = desc->uploaded_root.gpu;
+   memcpy(record.root_sets, desc->root.sets, sizeof(record.root_sets));
+   memcpy(record.push, desc->root.push, sizeof(record.push));
+   record.cs_group_count_addr = desc->root.cs.group_count_addr;
+   memcpy(record.cs_base_group, desc->root.cs.base_group,
+          sizeof(record.cs_base_group));
+   record.printf_buffer_address = desc->root.printf_buffer_address;
+   record.overlap_safe = brl_compute_shader_overlap_safe(selected, desc);
+
+   cs->compute_pair = malloc(sizeof(record));
+   if (!cs->compute_pair)
+      return;
+   if (record.info.role == BRL_COMPUTE_PAIR_SOBEL3X3)
+      record.producer = brl_compute_pair_producer_ref(api->stencil_2d->sobel_nms);
    *cs->compute_pair = record;
 }
 
@@ -3383,7 +4432,7 @@ brl_fused_compute_uniform_ranges(
 
    const unsigned root_uniform = s->info.agx3_root_uniform;
    if (!brl_agx3_g17p_root_range(root_uniform, s->info.set_count, p->root_va,
-                                &ranges[0]))
+                                brl_shader_root_size(s), &ranges[0]))
       return false;
 
    size_t count = 1;
@@ -3448,9 +4497,14 @@ brl_fused_compute_shader_eligible_ranges(
    const bool is_m5 = agx_chip_g17_m5(dev->dev.chip);
    const unsigned max_spill_B =
       is_m5 ? (1u << 16) : AGX3_G17P_MAX_COMPUTE_SPILL_B;
-   if (!brl_g17p_compute_shader_supported(dev->dev.chip, s, linked, max_spill_B))
+   if (!brl_g17p_compute_shader_supported(&dev->dev, s, linked, max_spill_B))
       return false;
    if (memcmp(s->b.info.workgroup_size, p->exec_local, sizeof(p->exec_local)))
+      return false;
+   const size_t required_root =
+      s->root_descriptor_size ? s->root_descriptor_size
+                              : sizeof(struct brl_root_descriptor_table);
+   if (p->root_size < required_root)
       return false;
    if (!p->exec_threads[0] || !p->exec_threads[1] || !p->exec_threads[2])
       return false;
@@ -3479,11 +4533,156 @@ brl_fused_compute_shader_eligible_ranges(
                                           range_count);
 }
 
+/* AGX2 (G13/G14) fused launch: the USC words brl_agx2_upload_usc_words()
+ * builds for a compute dispatch (root and set pointers at u0, then the linked
+ * shader's baked words) written into the submission's low-VA executable
+ * buffer, and the CDM launch plus flush brl_dispatch_with_usc_launch() emits.
+ * Each packed AGX2 member ends with that same launch and flush, so the fused
+ * dispatch keeps the member's ordering contract. */
+static bool
+brl_fused_compute_agx2(const struct brl_device *dev)
+{
+   return agx_chip_command_stream_generation(dev->dev.chip) ==
+          AGX_CS_GENERATION_AGX2;
+}
+
+#define BRL_AGX2_FUSED_DISPATCH_SIZE                                            \
+   (AGX_CDM_LAUNCH_WORD_0_LENGTH + AGX_CDM_LAUNCH_WORD_1_LENGTH +             \
+    AGX_CDM_UNK_G14X_LENGTH + AGX_CDM_GLOBAL_SIZE_LENGTH +                     \
+    AGX_CDM_LOCAL_SIZE_LENGTH + AGX_CDM_BARRIER_LENGTH)
+
+/* brl_pack_runs() reserves the AGX3 launch size for a fused member. */
+static_assert(BRL_AGX2_FUSED_DISPATCH_SIZE <=
+                 AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE,
+              "AGX2 fused launch fits the reserved member size");
+
+static size_t
+brl_fused_compute_agx2_usc_size(const struct brl_linked_shader *linked)
+{
+   return AGX_USC_UNIFORM_LENGTH + linked->usc.size;
+}
+
+static bool
+brl_fused_compute_agx2_eligible(const struct brl_device *dev, struct brl_shader *s,
+                               const struct brl_compute_pair_dispatch *p)
+{
+   struct brl_linked_shader *linked = s->only_linked;
+   if (s->info.stage != MESA_SHADER_COMPUTE ||
+       s->b.info.stage != MESA_SHADER_COMPUTE || !linked || !linked->b.bo ||
+       !linked->b.bo->va || linked->b.size == 0 || linked->usc.size == 0 ||
+       s->info.set_count + 1 > 16 /* 64 halfs in one USC uniform */)
+      return false;
+
+   /* What brl_dispatch_with_local_size() does around an AGX2 launch and the
+    * queue cannot: reserve scratch, upload constant data into the root, or
+    * widen the stream's barrier for image and sampler state. */
+   if (s->b.info.scratch_size || s->b.info.preamble_scratch_size ||
+       linked->b.scratch_size || s->data_size || s->info.reads_images ||
+       s->b.info.texture_state_count || s->b.info.sampler_state_count ||
+       s->b.info.uses_sampler_heap || s->b.info.uses_txf || linked->b.uses_txf)
+      return false;
+   if (s->b.info.has_preamble && (!s->bo || !s->bo->va))
+      return false;
+
+   if (memcmp(s->b.info.workgroup_size, p->exec_local, sizeof(p->exec_local)))
+      return false;
+   const size_t required_root =
+      s->root_descriptor_size ? s->root_descriptor_size
+                              : sizeof(struct brl_root_descriptor_table);
+   if (!p->root_va || p->root_size < required_root)
+      return false;
+   if (!p->exec_threads[0] || !p->exec_threads[1] || !p->exec_threads[2])
+      return false;
+
+   const struct agx_workgroup local = brl_fused_launch_local(s);
+   return local.x && local.y && local.z &&
+          (uint64_t)local.x * local.y * local.z <=
+             dev->vk.physical->properties.maxComputeWorkGroupInvocations &&
+          !(p->exec_threads[0] % local.x) && !(p->exec_threads[1] % local.y) &&
+          !(p->exec_threads[2] % local.z);
+}
+
+static bool
+brl_emit_fused_compute_dispatch_agx2(struct brl_device *dev, struct brl_cs *cs,
+                                    struct brl_shader *s,
+                                    const struct brl_compute_pair_dispatch *p,
+                                    uint8_t *ioto_map, uint64_t ioto_va,
+                                    size_t ioto_cap, size_t *ioto_used_out)
+{
+   if (!cs || !s || !p || !ioto_map || !ioto_va || !ioto_used_out ||
+       !brl_cs_space_fits((uint8_t *)cs->end - (uint8_t *)cs->current,
+                         BRL_AGX2_FUSED_DISPATCH_SIZE,
+                         AGX_CDM_STREAM_LINK_LENGTH) ||
+       !brl_fused_compute_agx2_eligible(dev, s, p))
+      return false;
+
+   struct brl_linked_shader *linked = s->only_linked;
+   const size_t usc_size = brl_fused_compute_agx2_usc_size(linked);
+   /* CDM Launch Word 1 takes the USC words in 64-byte units, a USC uniform
+    * its buffer in 4-byte units. */
+   if (usc_size > ioto_cap || (ioto_va & 63) || (p->root_va & 3) ||
+       !agx_va_in_usc_window(&dev->dev, ioto_va) ||
+       !agx_va_in_usc_window(&dev->dev, ioto_va + usc_size - 1))
+      return false;
+
+   struct agx_usc_builder b = agx_usc_builder(ioto_map, ioto_cap);
+   agx_usc_uniform(&b, 0, 4 * (1 + s->info.set_count), p->root_va);
+   agx_usc_push_blob(&b, linked->usc.data, linked->usc.size);
+   assert((size_t)(b.head - ioto_map) == usc_size);
+
+   struct agx_cdm_launch_word_0_packed launch;
+   agx_pack(&launch, CDM_LAUNCH_WORD_0, cfg) {
+      cfg.texture_state_register_count = s->b.info.texture_state_count;
+      cfg.sampler_state_register_count =
+         agx_translate_sampler_state_count(s->b.info.sampler_state_count, false);
+      cfg.uniform_register_count = s->b.info.push_count;
+      cfg.preshader_register_count = s->b.info.nr_preamble_gprs;
+   }
+
+   const struct agx_workgroup local = brl_fused_launch_local(s);
+   uint32_t *out = agx_cdm_launch(
+      cs->current, dev->dev.chip,
+      agx_3d(p->exec_threads[0], p->exec_threads[1], p->exec_threads[2]),
+      local, launch, agx_usc_addr(&dev->dev, ioto_va));
+
+   /* brl_cdm_cache_flush() after the launch, with the device default word.
+    * The word is chosen at submit time, so the sparse upgrade a recorded
+    * word takes later (brl_cdm_note_sparse_site()) is already applied. */
+   const uint32_t mask = agx2_cdm_barrier_emit_word(
+      dev->cdm_barrier_default_mask, p_atomic_read(&dev->sparse_used),
+      BRL_PERF(dev, FULLCDMBARRIER));
+   *out++ = mask | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
+
+   cs->current = out;
+   cs->cdm_flush_pending = false;
+   cs->strong_flush_end = cs->current;
+   cs->weak_barrier_end = NULL;
+   cs->memory_flush_end = NULL;
+   cs->app_dispatch_end = NULL;
+   cs->overlap_precomp_end = NULL;
+   cs->stats.cmds++;
+   cs->stats.calls++;
+   cs->stats.flushes++;
+   cs->pack_dispatches++;
+   if (unlikely(dev->frame_anatomy)) {
+      brl_frame_anatomy_note_fs(cs, s);
+      const uint64_t wg = agx_workgroup_threads(local);
+      const uint64_t threads =
+         (uint64_t)p->exec_threads[0] * p->exec_threads[1] * p->exec_threads[2];
+      brl_frame_anatomy_note_grid(cs, s, threads, wg ? threads / wg : 0, false);
+   }
+   *ioto_used_out = usc_size;
+   return true;
+}
+
 bool
 brl_fused_compute_shader_eligible(const struct brl_device *dev,
                                  struct brl_shader *s,
                                  const struct brl_compute_pair_dispatch *p)
 {
+   if (dev && s && p && brl_fused_compute_agx2(dev))
+      return brl_fused_compute_agx2_eligible(dev, s, p);
+
    struct agx3_ioto_uniform_range ranges[BRL_G17P_COMPUTE_MAX_RANGES];
    size_t range_count = 0;
    return brl_fused_compute_shader_eligible_ranges(dev, s, p, ranges,
@@ -3498,6 +4697,8 @@ brl_fused_compute_ioto_bound(const struct brl_device *dev, struct brl_shader *s,
       MAX2(BRL_AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE,
            BRL_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE),
       64u);
+   if (dev && s && p && s->only_linked && brl_fused_compute_agx2(dev))
+      return ALIGN_POT(brl_fused_compute_agx2_usc_size(s->only_linked), 64u);
    if (!dev || !s || !p || !agx_chip_native_or_m5(dev->dev.chip))
       return fallback;
 
@@ -3508,10 +4709,19 @@ brl_fused_compute_ioto_bound(const struct brl_device *dev, struct brl_shader *s,
       return fallback;
 
    size_t body_bound = 0, chunk_count = 0;
-   if (range_count &&
-       !agx3_ioto_uniform_program_body_bound(dev->dev.chip, ranges, range_count,
-                                             &body_bound, &chunk_count))
-      return fallback;
+   if (range_count) {
+      const struct agx3_ioto_uniform_program_desc bound_desc = {
+         .ranges = ranges,
+         .range_count = range_count,
+         .cprog_inputs =
+            s->b.info.has_preamble && s->b.info.agx3_preamble_tps_inputs
+               ? &s->b.info.agx3_preamble_inputs
+               : NULL,
+      };
+      if (!agx3_ioto_uniform_program_desc_body_bound(
+             dev->dev.chip, &bound_desc, &body_bound, &chunk_count))
+         return fallback;
+   }
 
    /* Include state tail, profile suffix, external constant-program branch,
     * and potential independent-base relocation overhead. */
@@ -3527,6 +4737,11 @@ brl_emit_fused_compute_dispatch(struct brl_device *dev, struct brl_cs *cs,
                                uint8_t *ioto_map, uint64_t ioto_va,
                                size_t ioto_cap, size_t *ioto_used_out)
 {
+   if (dev && brl_fused_compute_agx2(dev))
+      return brl_emit_fused_compute_dispatch_agx2(dev, cs, s, p, ioto_map,
+                                                 ioto_va, ioto_cap,
+                                                 ioto_used_out);
+
    struct agx3_ioto_uniform_range ranges[BRL_G17P_COMPUTE_MAX_RANGES];
    size_t range_count = 0;
    if (!cs || !ioto_map || !ioto_va || !ioto_used_out ||
@@ -3610,8 +4825,7 @@ brl_emit_fused_compute_dispatch(struct brl_device *dev, struct brl_cs *cs,
          if (ml->length > ioto_cap)
             return false;
          struct agx3_compute_program launch;
-         if (!agx3_m5_native_compute_program_bind(dev->dev.chip, &launch_desc,
-                                                  &launch) ||
+         if (!brl_m5_compute_launch_bind(dev, &launch_desc, &launch) ||
              !agx3_m5_native_compute_dispatch_append(&launch, &direct, 0, &sink))
             return false;
          memcpy(ioto_map, ml->bytes, ml->length);
@@ -3619,12 +4833,11 @@ brl_emit_fused_compute_dispatch(struct brl_device *dev, struct brl_cs *cs,
          ioto_used = ml->length;
       } else {
          struct agx3_g17p_graphics_program program;
-         if (!agx3_g17g_compute_program_generate(dev->dev.chip, &desc, &program) ||
+         if (!brl_m5_compute_program_generate(dev, &desc, &program) ||
              program.length > ioto_cap)
             return false;
          struct agx3_compute_program launch;
-         if (!agx3_m5_native_compute_program_bind(dev->dev.chip, &launch_desc,
-                                                  &launch) ||
+         if (!brl_m5_compute_launch_bind(dev, &launch_desc, &launch) ||
              !agx3_m5_native_compute_dispatch_append(&launch, &direct, 0, &sink))
             return false;
          memcpy(ioto_map, program.bytes, program.length);
@@ -3637,8 +4850,9 @@ brl_emit_fused_compute_dispatch(struct brl_device *dev, struct brl_cs *cs,
    } else {
       struct agx3_g17p_compute_program_desc desc = {0};
       if (!agx3_cdm_direct_template_sources_compute(
-             s->b.info.uses_resource_info_query, false, false,
-             &desc.launch_sources))
+             s->b.info.uses_resource_info_query &&
+                agx_dev_query_ti_spill(&dev->dev),
+             false, false, &desc.launch_sources))
          return false;
       if (s->b.info.has_preamble) {
          if (!s->bo || !s->bo->va ||
@@ -3684,7 +4898,8 @@ brl_emit_fused_compute_dispatch(struct brl_device *dev, struct brl_cs *cs,
       struct agx3_compute_program launch = l->launch;
       launch.program_va = ioto_va;
       if (!brl_agx3_g17p_native_compute_dispatch_append_with_barrier(
-             &launch, &direct, 0, &sink))
+             &launch, &direct, 0,
+             agx_dev_g15_spill_launch(&dev->dev), &sink))
          return false;
 
       memcpy(ioto_map, l->bytes, l->length);
@@ -3697,6 +4912,7 @@ brl_emit_fused_compute_dispatch(struct brl_device *dev, struct brl_cs *cs,
    cs->strong_flush_end = NULL;
    cs->memory_flush_end = NULL;
    cs->app_dispatch_end = NULL;
+   cs->overlap_precomp_end = NULL;
    cs->stats.cmds++;
    cs->stats.calls++;
    cs->pack_dispatches++;
@@ -3810,6 +5026,18 @@ struct brl_copy4_dispatch_cert {
    } extra;
 };
 
+static bool
+brl_compute_alt_supported(const struct brl_device *dev, struct brl_shader *s)
+{
+   if (!s)
+      return false;
+   if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2)
+      return s->only_linked != NULL;
+   return agx_chip_native_or_m5(dev->dev.chip) &&
+          brl_g17p_compute_shader_supported(&dev->dev, s, s->only_linked,
+                                           1u << 16);
+}
+
 static struct brl_shader *
 brl_select_im2col_vec4(struct brl_cmd_buffer *cmd, struct brl_api_shader *api,
                       struct brl_shader *normal, struct agx_grid *grid,
@@ -3826,7 +5054,7 @@ brl_select_im2col_vec4(struct brl_cmd_buffer *cmd, struct brl_api_shader *api,
    if (!alt || !info->im2col_vec4_ok ||
        info->push_bytes > BRL_COMPUTE_OPT_PUSH_BYTES ||
        brl_im2col_push_offset(info->push_bytes) + sizeof(struct brl_im2col_push) > BRL_MAX_PUSH_SIZE ||
-       !brl_g17p_compute_shader_supported(dev->dev.chip, alt, alt->only_linked, 1u << 16) ||
+       !brl_compute_alt_supported(dev, alt) ||
        alt->b.info.workgroup_size[0] == 0 || alt->b.info.workgroup_size[1] == 0 ||
        alt->b.info.workgroup_size[2] == 0)
       return normal;
@@ -4006,6 +5234,7 @@ brl_record_copy4_pair(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
       memcpy(record->exec_local, selected->b.info.workgroup_size,
              sizeof(record->exec_local));
       record->root_va = desc->uploaded_root.gpu;
+      record->root_size = desc->uploaded_root.gpu ? desc->uploaded_root_size : 0;
       memcpy(record->root_sets, desc->root.sets, sizeof(record->root_sets));
       memcpy(record->push, desc->root.push, sizeof(record->push));
       record->cs_group_count_addr = desc->root.cs.group_count_addr;
@@ -4032,7 +5261,9 @@ brl_select_tensor_op(struct brl_cmd_buffer *cmd, struct brl_api_shader *api,
    const struct brl_descriptor_state *desc = &cmd->state.cs.descriptors;
    const struct brl_tensor_op_info *info = &api->tensor_op_info;
 
-   if (!api->tensor_op_primary || !agx_chip_native_or_m5(dev->dev.chip) ||
+   if (!api->tensor_op_primary ||
+       (agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
+        !agx_chip_native_or_m5(dev->dev.chip)) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
        grid->mode != AGX_CDM_MODE_DIRECT ||
        !brl_nir_dispatch_zero_base(desc->root.cs.base_group) ||
@@ -4268,7 +5499,7 @@ brl_select_tensor_op(struct brl_cmd_buffer *cmd, struct brl_api_shader *api,
       return normal;
    }
 
-   if (!alt || !brl_g17p_compute_shader_supported(dev->dev.chip, alt, alt->only_linked, 1u << 16) ||
+   if (!brl_compute_alt_supported(dev, alt) ||
        !new_grid[0] || new_grid[0] > 65535u ||
        !new_grid[1] || new_grid[1] > 65535u ||
        !new_grid[2] || new_grid[2] > 65535u)
@@ -4300,13 +5531,14 @@ brl_select_identity_copy4(struct brl_cmd_buffer *cmd, struct brl_api_shader *api
    struct brl_device *dev = brl_cmd_buffer_device(cmd);
    if (!copy)
       return normal;
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
+        !agx_chip_native_or_m5(dev->dev.chip)) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       return normal;
    if (grid->mode != AGX_CDM_MODE_DIRECT || desc->root.cs.base_group[0] ||
        desc->root.cs.base_group[1] || desc->root.cs.base_group[2])
       return normal;
-   if (!brl_g17p_compute_shader_supported(dev->dev.chip, copy, copy->only_linked, 1u << 16))
+   if (!brl_compute_alt_supported(dev, copy))
       return normal;
 
    const struct brl_identity_copy4 *info = &api->identity_copy4_info;
@@ -4495,13 +5727,14 @@ brl_select_depthwise_vec4(struct brl_cmd_buffer *cmd, struct brl_api_shader *api
    if (!alt || !api->compute_pair ||
        api->compute_pair->role != BRL_COMPUTE_PAIR_DEPTHWISE)
       return normal;
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
+        !agx_chip_native_or_m5(dev->dev.chip)) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       return normal;
    if (grid->mode != AGX_CDM_MODE_DIRECT ||
        !brl_nir_dispatch_zero_base(desc->root.cs.base_group))
       return normal;
-   if (!brl_g17p_compute_shader_supported(dev->dev.chip, alt, alt->only_linked, 1u << 16) ||
+   if (!brl_compute_alt_supported(dev, alt) ||
        alt->b.info.workgroup_size[0] == 0 || alt->b.info.workgroup_size[1] == 0 ||
        alt->b.info.workgroup_size[2] == 0)
       return normal;
@@ -4626,7 +5859,8 @@ brl_select_gemm_cmat(struct brl_cmd_buffer *cmd, struct brl_api_shader *api,
        !api->compute_pair ||
        api->compute_pair->role != BRL_COMPUTE_PAIR_GEMM)
       return normal;
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
+        !agx_chip_native_or_m5(dev->dev.chip)) ||
        !agx_chip_cooperative_matrix_supported(dev->dev.chip) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       return normal;
@@ -4689,7 +5923,7 @@ brl_select_gemm_cmat(struct brl_cmd_buffer *cmd, struct brl_api_shader *api,
       tile_n == 32 ? api->gemm_cmat32 :
       tile_n == 64 ? api->gemm_cmat64 : NULL;
    if (!alt ||
-       !brl_g17p_compute_shader_supported(dev->dev.chip, alt, alt->only_linked, 1u << 16))
+       !brl_compute_alt_supported(dev, alt))
       return normal;
 
    const uint64_t n_u = (uint32_t)n_i;
@@ -4756,11 +5990,34 @@ brl_select_gemm_cmat(struct brl_cmd_buffer *cmd, struct brl_api_shader *api,
                              ((a_b.address | a_b.offset) % 16ull) == 0;
       const bool can_64x64 =
          (m_u % 64u) == 0 && (n_u % 64u) == 0 && (k_u % 8u) == 0 &&
-         k_u >= 64u && (m_u / 64u) * (n_u / 64u) >= 25u && a_align16;
+         k_u >= 64u && (m_u / 64u) * (n_u / 64u) >= 48u && a_align16;
       const bool can_64x48 =
          !can_64x64 && (m_u % 64u) == 0 && (n_u % 48u) == 0 &&
          n_u >= 96u && (n_u % 64u) != 0 && (k_u % 8u) == 0 &&
          (m_u / 64u) * (n_u / 48u) >= 25u && a_align16;
+      /* High-K K_step=32 tiles for narrow N (16/32) or non-32-aligned M%16==0:
+       * halve K-loop barriers, double/quadruple workgroup parallelism on wide
+       * GPUs, and enable unguarded specialization when M%16==0 (e.g. M=400).
+       * Keep 32x32 gated to small-grid M (< 48 WGs at 64x32) so wide grids do
+       * not double B reads. */
+      const bool can_16x32 =
+         !can_64x64 && !can_64x48 &&
+         (m_u % 32u) != 0 && (m_u % 16u) == 0 && (n_u % 32u) == 0 &&
+         k_u >= 32u && (k_u % 8u) == 0 && a_align16;
+      const bool can_16x16 =
+         !can_64x64 && !can_64x48 && !can_16x32 &&
+         (m_u % 32u) != 0 && (m_u % 16u) == 0 && (n_u % 16u) == 0 &&
+         k_u >= 32u && (k_u % 8u) == 0 && a_align16;
+      const bool can_32x32 =
+         !can_64x64 && !can_64x48 && !can_16x32 && !can_16x16 &&
+         (m_u % 32u) == 0 && (n_u % 32u) == 0 && (n_u % 64u) != 0 &&
+         k_u >= 64u && (k_u % 32u) == 0 &&
+         (m_u / 64u) * (n_u / 32u) < 48u && a_align16;
+      const bool can_32x16 =
+         !can_64x64 && !can_64x48 && !can_16x32 && !can_16x16 && !can_32x32 &&
+         (m_u % 32u) == 0 && (n_u % 16u) == 0 && (n_u % 32u) != 0 &&
+         k_u >= 32u && (k_u % 16u) == 0 &&
+         ((k_u % 32u) == 0 || (m_u / 32u) <= 200u) && a_align16;
       if (can_64x64) {
          const enum brl_compute_pair_alt_kind k64 =
             gemm->is_guarded ? BRL_COMPUTE_PAIR_ALT_GEMM_CMAT64X64_UNGUARDED
@@ -4769,8 +6026,7 @@ brl_select_gemm_cmat(struct brl_cmd_buffer *cmd, struct brl_api_shader *api,
             dev, api->compute_pair_producer, NULL, k64,
             BRL_COMPUTE_PAIR_DUAL_NONE, NULL, false, NULL, NULL);
          if (s64 &&
-             brl_g17p_compute_shader_supported(dev->dev.chip, s64,
-                                              s64->only_linked, 1u << 16)) {
+             brl_compute_alt_supported(dev, s64)) {
             alt = s64;
             tile_n = 64u;
             chosen_kind = k64;
@@ -4781,11 +6037,25 @@ brl_select_gemm_cmat(struct brl_cmd_buffer *cmd, struct brl_api_shader *api,
             BRL_COMPUTE_PAIR_ALT_GEMM_CMAT48_UNGUARDED,
             BRL_COMPUTE_PAIR_DUAL_NONE, NULL, false, NULL, NULL);
          if (s48 &&
-             brl_g17p_compute_shader_supported(dev->dev.chip, s48,
-                                              s48->only_linked, 1u << 16)) {
+             brl_compute_alt_supported(dev, s48)) {
             alt = s48;
             tile_n = 48u;
             chosen_kind = BRL_COMPUTE_PAIR_ALT_GEMM_CMAT48_UNGUARDED;
+         }
+      } else if (can_16x32 || can_16x16 || can_32x32 || can_32x16) {
+         const enum brl_compute_pair_alt_kind k_small =
+            can_16x32 ? BRL_COMPUTE_PAIR_ALT_GEMM_CMAT16X32_UNGUARDED :
+            can_16x16 ? BRL_COMPUTE_PAIR_ALT_GEMM_CMAT16X16_UNGUARDED :
+            can_32x32 ? BRL_COMPUTE_PAIR_ALT_GEMM_CMAT32X32_UNGUARDED :
+                        BRL_COMPUTE_PAIR_ALT_GEMM_CMAT32X16_UNGUARDED;
+         struct brl_shader *s_sm = brl_compute_pair_get_or_compile_fused(
+            dev, api->compute_pair_producer, NULL, k_small,
+            BRL_COMPUTE_PAIR_DUAL_NONE, NULL, false, NULL, NULL);
+         if (s_sm &&
+             brl_compute_alt_supported(dev, s_sm)) {
+            alt = s_sm;
+            tile_n = brl_compute_pair_alt_gemm_tile_n(k_small);
+            chosen_kind = k_small;
          }
       } else if ((n_u % 24u) == 0 && (n_u % 32u) != 0 && (n_u % 64u) != 0 &&
                  brl_gemm_cmat_can_specialize_unguarded(gemm->is_guarded, m_u, n_u, k_u,
@@ -4796,8 +6066,7 @@ brl_select_gemm_cmat(struct brl_cmd_buffer *cmd, struct brl_api_shader *api,
             BRL_COMPUTE_PAIR_ALT_GEMM_CMAT24_UNGUARDED,
             BRL_COMPUTE_PAIR_DUAL_NONE, NULL, false, NULL, NULL);
          if (ug24 &&
-             brl_g17p_compute_shader_supported(dev->dev.chip, ug24,
-                                              ug24->only_linked, 1u << 16)) {
+             brl_compute_alt_supported(dev, ug24)) {
             alt = ug24;
             tile_n = 24u;
             chosen_kind = BRL_COMPUTE_PAIR_ALT_GEMM_CMAT24_UNGUARDED;
@@ -4842,6 +6111,86 @@ brl_select_gemm_cmat(struct brl_cmd_buffer *cmd, struct brl_api_shader *api,
    return alt;
 }
 
+static bool
+brl_g17p_cs_loader_has_patch_conflict(const struct brl_g17p_loader *l,
+                                     uint32_t group_a_mask,
+                                     uint32_t group_b_mask,
+                                     uint32_t indep_mask)
+{
+   if (!l->plan.shared)
+      return false;
+   for (unsigned i = 0; i < l->plan.range_count; ++i) {
+      const unsigned leader = l->plan.leader[i];
+      if ((indep_mask & BITFIELD_BIT(i)) && leader != i)
+         return true;
+      if ((indep_mask & BITFIELD_BIT(leader)) && i != leader)
+         return true;
+      if (((group_a_mask & BITFIELD_BIT(i)) != 0) !=
+          ((group_a_mask & BITFIELD_BIT(leader)) != 0))
+         return true;
+      if (((group_b_mask & BITFIELD_BIT(i)) != 0) !=
+          ((group_b_mask & BITFIELD_BIT(leader)) != 0))
+         return true;
+   }
+   return false;
+}
+
+static const struct brl_g17p_loader *
+brl_g17p_cs_loader_for_fast(struct brl_device *dev, struct brl_shader *s,
+                           struct brl_linked_shader *linked,
+                           const struct brl_g17p_compute_launch_cache *cache,
+                           const struct brl_g17p_loader *l,
+                           uint32_t group_a_mask, uint32_t group_b_mask,
+                           uint32_t indep_mask)
+{
+   if (brl_g17p_cs_loader_has_patch_conflict(l, group_a_mask, group_b_mask,
+                                            indep_mask)) {
+      struct agx3_g17p_compute_program_desc ind_desc;
+      if (!brl_g17p_linked_program_desc(
+             dev, s, linked, AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3,
+             cache->ranges, cache->range_count, &ind_desc))
+         return NULL;
+      const struct brl_g17p_loader *ind = brl_g17p_loader_get_ex(
+         dev, &linked->g17p_compute_templates, &ind_desc, true);
+      if (!ind || ind->plan.shared || !ind->length ||
+          ind->length > BRL_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE)
+         return NULL;
+      l = ind;
+   }
+   if (!l->length || l->length > BRL_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE ||
+       !brl_g17p_patch_plan_fits(&l->plan, cache->ranges))
+      return NULL;
+   return l;
+}
+
+static bool
+brl_g17p_cs_collect_set_relocs(const struct brl_g17p_loader *l,
+                              const struct brl_g17p_compute_launch_cache *cache,
+                              uint32_t set_mask,
+                              struct brl_agx3_set_ioto_reloc out[BRL_G17P_PATCH_MAX_RELOCS],
+                              uint8_t *count_out)
+{
+   uint8_t count = 0;
+   for (unsigned r = 0; r < l->plan.reloc_count; ++r) {
+      const struct brl_g17p_patch_reloc *rel = &l->plan.relocs[r];
+      if (!(set_mask & BITFIELD_BIT(rel->range)))
+         continue;
+      const uint8_t set = cache->set_ids[rel->range];
+      if (set >= BRL_MAX_SETS || count >= BRL_G17P_PATCH_MAX_RELOCS)
+         return false;
+      out[count++] = (struct brl_agx3_set_ioto_reloc){
+         .dest = {rel->dest[0], rel->dest[1]},
+         .span_offset_B = cache->set_offsets[rel->range],
+         .delta = rel->delta,
+         .offset = rel->offset,
+         .set = set,
+         .short_mask = rel->short_mask,
+      };
+   }
+   *count_out = count;
+   return count > 0;
+}
+
 static void
 dispatch_grid_shader(struct brl_cmd_buffer *cmd, struct brl_shader *s,
                      struct agx_grid grid, bool in_threads)
@@ -4866,7 +6215,12 @@ dispatch_grid_shader(struct brl_cmd_buffer *cmd, struct brl_shader *s,
       grid = agx_grid_indirect(patched);
    }
 
+   const bool indirect_batch_acquire = agx_is_indirect(grid) && !cmd->in_meta;
+   if (indirect_batch_acquire)
+      cmd->state.pending_indirect_recording = true;
    struct brl_cs *cs = brl_cmd_buffer_get_cs(cmd, true /* compute */);
+   if (indirect_batch_acquire)
+      cmd->state.pending_indirect_recording = false;
    if (!cs)
       return;
 
@@ -4961,8 +6315,7 @@ dispatch_grid_shader(struct brl_cmd_buffer *cmd, struct brl_shader *s,
                                  selected->b.info.launch_size[1],
                                  selected->b.info.launch_size[2]);
    } else if (!agx_is_indirect(grid) && !in_threads &&
-              agx_chip_has_cap(brl_cmd_buffer_device(cmd)->dev.chip,
-                               AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS) &&
+              brl_chip_coalesces_workgroups(brl_cmd_buffer_device(cmd)->dev.chip) &&
               (selected->info.agx3_root_reads & BRL_ROOT_PROVEN_WG_COALESCE_SAFE) &&
               !selected->b.info.uses_ray_traversal && !selected->b.info.local_size &&
               !selected->b.info.scratch_size &&
@@ -4995,12 +6348,22 @@ dispatch_grid_shader(struct brl_cmd_buffer *cmd, struct brl_shader *s,
             : 256u;
       const uint64_t min_wgs =
          MAX2(256ull, 4ull * agx_get_num_cores(&dev->dev));
-      uint16_t coalesced[3];
-      if (brl_coalesce_workgroup_size_ex(
+      /* Larger multi-row workgroups on HAL200 can save compute time while
+       * delaying the next render. Keep the launch granularity for tiled
+       * dispatches with a recorded dependency on an earlier render. */
+      const bool render_dependent =
+         agx_chip_native_agx3(dev->dev.chip) && local_size.y > 1 &&
+         cs->sync.dep[BRL_SYNC_VDM].cut;
+      uint16_t reshaped[3];
+      if ((!render_dependent &&
+           brl_coalesce_workgroup_size_ex(
+              selected->b.info.workgroup_size, grid.count,
+              dev->vk.physical->properties.maxComputeWorkGroupSize, max_wg,
+              target_wg, min_wgs, reshaped)) ||
+          brl_split_workgroup_size_ex(
              selected->b.info.workgroup_size, grid.count,
-             dev->vk.physical->properties.maxComputeWorkGroupSize, max_wg,
-             target_wg, min_wgs, coalesced)) {
-         local_size = agx_workgroup(coalesced[0], coalesced[1], coalesced[2]);
+             2ull * agx_get_num_cores(&dev->dev), reshaped)) {
+         local_size = agx_workgroup(reshaped[0], reshaped[1], reshaped[2]);
       }
    }
 
@@ -5009,6 +6372,17 @@ dispatch_grid_shader(struct brl_cmd_buffer *cmd, struct brl_shader *s,
       if (!cs)
          return;
    }
+   /* A single-kick trace (brl_trace_rays_single_kick()) launches whichever
+    * of its kernels the GPU selects from the one stream that names them all,
+    * so every kernel's resource profile must land in that stream. Take each
+    * captured kernel as driving the intersector: a split then comes before
+    * the first kernel, never between two. */
+   cs = brl_cmd_buffer_m5_window_cs(cmd, &cmd->current_cs.cs, cs,
+                                   selected->b.info.uses_ray_traversal ||
+                                      cmd->m5_rt_capture,
+                                   agx_workgroup_threads(local_size));
+   if (!cs)
+      return;
    uint8_t saved_im2col_push[sizeof(struct brl_im2col_push)];
    if (has_im2col_push) {
       memcpy(saved_im2col_push, desc->root.push + im2col_push_off, sizeof(saved_im2col_push));
@@ -5020,14 +6394,20 @@ dispatch_grid_shader(struct brl_cmd_buffer *cmd, struct brl_shader *s,
       memcpy(desc->root.push + im2col_push_off, saved_im2col_push, sizeof(saved_im2col_push));
       brl_root_mark_dirty(desc);
    }
-   if (!in_threads && !invocation_stat && api && api->compute_pair &&
+   const bool pair_chip =
+      brl_compute_pair_fusion_chip(brl_cmd_buffer_device(cmd)->dev.chip);
+   if (pair_chip && !in_threads && !invocation_stat && api && api->compute_pair &&
        (selected == s || selected_alt_kind != BRL_COMPUTE_PAIR_ALT_NONE))
       brl_record_compute_pair(cmd, cs, api, selected, selected_alt_kind,
                              pack_loop_params, orig_groups, grid);
-   else if (!in_threads && !invocation_stat &&
+   else if (pair_chip && !in_threads && !invocation_stat &&
             copy4_cert.role != BRL_COMPUTE_PAIR_NONE)
       brl_record_copy4_pair(cmd, cs, api, selected, &copy4_cert, orig_groups,
                            grid);
+   else if (pair_chip && !in_threads && !invocation_stat && api && selected == s &&
+            (api->stencil_2d || api->compute_opt))
+      brl_record_canny_pair(cmd, cs, api, selected, orig_groups, grid,
+                           local_size);
    cs->uses_global_atomics |= selected->b.info.uses_global_atomics;
    if (agx_is_indirect(grid)) {
       cs->pack_loops |= selected->b.info.has_loops;
@@ -5038,10 +6418,24 @@ dispatch_grid_shader(struct brl_cmd_buffer *cmd, struct brl_shader *s,
       cs->sib_threads = threads > UINT64_MAX - cs->sib_threads
                            ? UINT64_MAX : cs->sib_threads + threads;
 
+      if (selected->b.info.has_loops && loop_bound == 0 && !in_threads &&
+          selected->pack_loop_bound.valid &&
+          desc->root.cs.base_group[0] == 0 &&
+          desc->root.cs.base_group[1] == 0 &&
+          desc->root.cs.base_group[2] == 0 &&
+          grid.count[0] <= (uint32_t)INT32_MAX &&
+          grid.count[1] <= (uint32_t)INT32_MAX &&
+          grid.count[2] <= (uint32_t)INT32_MAX) {
+         brl_pack_eval_effective_instrs_dispatch(
+            &selected->pack_loop_bound, selected->b.info.stats.instrs,
+            pack_loop_params, desc->root.push, sizeof(desc->root.push),
+            orig_groups, &loop_bound);
+      }
+
       uint64_t work = 0;
-      cs->pack_loops |= brl_pack_account_dispatch_work_eff(
-         threads, selected->b.info.stats.instrs,
-         selected->b.info.has_loops, loop_bound, &work);
+      cs->pack_loops |= brl_pack_account_dispatch_work_eff_limit(
+         threads, selected->b.info.stats.instrs, selected->b.info.has_loops,
+         loop_bound, brl_pack_max_static_work(brl_cmd_buffer_device(cmd)), &work);
       cs->pack_threads = threads > UINT64_MAX - cs->pack_threads
                             ? UINT64_MAX : cs->pack_threads + threads;
       cs->pack_static_work = work > UINT64_MAX - cs->pack_static_work
@@ -5050,13 +6444,390 @@ dispatch_grid_shader(struct brl_cmd_buffer *cmd, struct brl_shader *s,
    }
    if (unlikely(brl_cmd_buffer_device(cmd)->frame_anatomy)) {
       brl_frame_anatomy_note_fs(cs, selected);
-      const uint64_t wg = agx_workgroup_threads(local_size);
       const uint64_t threads = agx_is_indirect(grid) ? 0 :
          (uint64_t)grid.count[0] * grid.count[1] * grid.count[2];
-      brl_frame_anatomy_note_grid(cs, selected, threads, wg ? threads / wg : 0,
+      const uint64_t wgs =
+         agx_is_indirect(grid) || !local_size.x || !local_size.y || !local_size.z
+            ? 0
+            : (uint64_t)DIV_ROUND_UP(grid.count[0], local_size.x) *
+                 DIV_ROUND_UP(grid.count[1], local_size.y) *
+                 DIV_ROUND_UP(grid.count[2], local_size.z);
+      brl_frame_anatomy_note_grid(cs, selected, threads, wgs,
                                  agx_is_indirect(grid));
    }
    cs->stats.calls++;
+   if (cmd->in_meta)
+      cs->render_pack_compute_internal = true;
+
+   /* Arm the native AGX3 steady-state direct-dispatch fast path when the
+    * launch landed through brl_dispatch_g17p_native() with an elidable weak
+    * trailing barrier and a valid g17p_cs_cache entry. */
+   struct brl_device *dev = brl_cmd_buffer_device(cmd);
+   struct brl_agx3_direct_dispatch_fast *fast = &cmd->g17p_cs_fast;
+   fast->valid = false;
+   if (agx_chip_native_agx3(dev->dev.chip) &&
+       (!agx_chip_native_g15(dev->dev.chip) ||
+        agx_dev_g15_spill_launch(&dev->dev)) &&
+       !cmd->in_meta && !agx_is_indirect(grid) && !in_threads &&
+       !invocation_stat &&
+       !brl_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
+                                        cmd->conditional_meta) &&
+       !dev->frame_anatomy && api && selected == s &&
+       s == brl_only_variant(api) && s->only_linked &&
+       !api->byte_stencil && !api->stencil_2d && !api->compute_opt &&
+       !api->identity_copy4 && !api->tensor_op_primary && !api->compute_pair &&
+       !s->b.info.uses_ray_traversal && !desc->root.cs.trace_rays_addr &&
+       !(s->b.info.has_loops && s->pack_loop_bound.valid) &&
+       brl_nir_dispatch_zero_base(desc->root.cs.base_group) &&
+       cs->app_dispatch_end == cs->current &&
+       cs->weak_barrier_end == cs->current &&
+       !cs->g18_dispatch_sealed &&
+       cmd->g17p_cs_cache.valid && cmd->g17p_cs_cache.s == s &&
+       cmd->g17p_cs_cache.linked == s->only_linked &&
+       cmd->g17p_cs_cache.kind == AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3 &&
+       cmd->g17p_cs_cache.non_push_generation == desc->non_push_generation &&
+       desc->push_dirty == 0) {
+      struct brl_g17p_compute_launch_cache *cache = &cmd->g17p_cs_cache;
+      struct brl_linked_shader *linked = s->only_linked;
+      const struct brl_g17p_loader *l =
+         (const struct brl_g17p_loader *)cache->loader;
+      uint8_t barrier_bytes[AGX3_CDM_BARRIER_SIZE];
+      const struct agx3_cdm_barrier_info weak_info = {
+         .chip = dev->dev.chip,
+         .flags = 0,
+         .wide_visibility = false,
+      };
+      if (l && agx3_cdm_barrier_pack(&weak_info, barrier_bytes)) {
+         fast->api_shader = api;
+         fast->s = s;
+         fast->linked = linked;
+         fast->cs = cs;
+         fast->loader = l;
+         fast->cs_chunk_gpu = cs->chunk.gpu;
+         fast->expected_cs_current = cs->current;
+         fast->sync_epoch = cmd->sync.epoch;
+         fast->non_push_generation = desc->non_push_generation;
+         fast->root_generation = desc->generation;
+         fast->last_root_ptr = cache->root_ptr;
+         fast->program_va = cache->launch.program_va;
+         fast->word0_base = cache->launch.launch_template.word0;
+         fast->word1_base = cache->launch.launch_template.word1;
+         memcpy(&fast->weak_barrier_word, barrier_bytes,
+                sizeof(fast->weak_barrier_word));
+         fast->last_groups[0] = orig_groups[0];
+         fast->last_groups[1] = orig_groups[1];
+         fast->last_groups[2] = orig_groups[2];
+         fast->last_global[0] = grid.count[0];
+         fast->last_global[1] = grid.count[1];
+         fast->last_global[2] = grid.count[2];
+         fast->api_local[0] = s->b.info.workgroup_size[0];
+         fast->api_local[1] = s->b.info.workgroup_size[1];
+         fast->api_local[2] = s->b.info.workgroup_size[2];
+         if (s->b.info.launch_size[0]) {
+            fast->launch_local[0] = s->b.info.launch_size[0];
+            fast->launch_local[1] = s->b.info.launch_size[1];
+            fast->launch_local[2] = s->b.info.launch_size[2];
+         } else {
+            fast->launch_local[0] = fast->api_local[0];
+            fast->launch_local[1] = fast->api_local[1];
+            fast->launch_local[2] = fast->api_local[2];
+         }
+         fast->last_local[0] = local_size.x;
+         fast->last_local[1] = local_size.y;
+         fast->last_local[2] = local_size.z;
+         fast->no_group_count =
+            (s->info.agx3_root_reads & BRL_ROOT_PROVEN_CS_NO_GROUP_COUNT) != 0;
+         fast->has_twin_sources = api->sparse_bda_source != NULL ||
+                                  api->min_lod_source != NULL ||
+                                  api->border_source != NULL;
+         fast->cached_cmd_mem = brl_g17p_cached_cmd_memory(&dev->dev);
+         fast->instrs = s->b.info.stats.instrs;
+         fast->has_loops = s->b.info.has_loops;
+         fast->max_static_work = brl_pack_max_static_work(dev);
+         fast->uses_global_atomics = s->b.info.uses_global_atomics;
+
+         /* Precompute workgroup coalescing parameters for grid-varying fast
+          * dispatches. */
+         fast->wg_coalesce_eligible =
+            !s->b.info.launch_size[0] &&
+            brl_chip_coalesces_workgroups(dev->dev.chip) &&
+            (s->info.agx3_root_reads & BRL_ROOT_PROVEN_WG_COALESCE_SAFE) != 0 &&
+            !s->b.info.local_size && !s->b.info.scratch_size &&
+            !s->b.info.agx3_spectpr_scratch_size && !s->b.info.uses_matrix16;
+         if (fast->wg_coalesce_eligible) {
+            const uint32_t eff_gprs = MAX2((uint32_t)s->b.info.nr_gprs,
+                                           (uint32_t)s->b.info.nr_preamble_gprs);
+            uint32_t max_wg =
+               dev->vk.physical->properties.maxComputeWorkGroupInvocations;
+            if (s->b.info.stats.threads)
+               max_wg = MIN2(max_wg, s->b.info.stats.threads);
+            if (eff_gprs > 256u)
+               max_wg = 0;
+            else if (eff_gprs)
+               max_wg = MIN2(
+                  max_wg, agx_occupancy_for_register_count(eff_gprs).max_threads);
+            fast->wg_max_threads = max_wg;
+            fast->wg_target_threads =
+               (!s->b.info.has_loops && s->b.info.stats.instrs <= 64u &&
+                eff_gprs <= 24u)
+                  ? 512u
+                  : 256u;
+            fast->num_cores = agx_get_num_cores(&dev->dev);
+            fast->wg_min_wgs = MAX2(256ull, 4ull * fast->num_cores);
+            fast->wg_render_dependent =
+               fast->api_local[1] > 1 && cs->sync.dep[BRL_SYNC_VDM].cut != 0;
+            memcpy(fast->max_wg_size,
+                   dev->vk.physical->properties.maxComputeWorkGroupSize,
+                   sizeof(fast->max_wg_size));
+         }
+
+         /* Prepare slice bypass (push constants and/or descriptor sets without
+          * full root upload) when neither main nor preamble reads the root
+          * pointer uniform directly; otherwise prepare inline root + set
+          * repatching for push-constant and descriptor rebinds. */
+         fast->push_bypass_ready = false;
+         fast->sets_slice_bypass = false;
+         fast->desc_rebind_ready = false;
+         fast->root_patch_ready = false;
+         fast->root_inline_ioto = false;
+         fast->ioto_reloc_count = 0;
+         fast->root0_reloc_count = 0;
+         fast->set_reloc_count = 0;
+         fast->push_min_B = 0;
+         fast->push_size_B = 0;
+         fast->sets_slice_size_B = 0;
+         fast->ioto_length = 0;
+         fast->last_push_va = 0;
+
+         const bool non_push_desc_safe =
+            !cache->has_non_fast_dma &&
+            !s->info.agx3_combined_sampler_valid &&
+            !s->info.agx3_txf_texture_valid &&
+            !s->info.agx3_storage_image_valid &&
+            !s->info.agx3_sampled_storage_valid &&
+            !s->info.agx3_indexed_storage_valid;
+         const uint32_t set_mask =
+            non_push_desc_safe ? cache->set_range_mask : 0;
+         const uint32_t push_mask = cache->push_range_mask;
+         const bool uses_root_uniform =
+            !s->b.info.agx3_root_uniform_usage_valid ||
+            s->b.info.agx3_main_uses_root_uniform ||
+            (s->b.info.has_preamble &&
+             s->b.info.agx3_preamble_uses_root_uniform);
+         bool non_push_overlaps_push = false;
+         const uint64_t push_lo_va =
+            cache->root_ptr + brl_root_descriptor_offset(push);
+         const uint64_t push_hi_va = push_lo_va + BRL_MAX_PUSH_SIZE;
+         const uint32_t other_root_mask =
+            cache->root_range_mask & ~push_mask & ~BITFIELD_BIT(0);
+         for (unsigned i = 0; other_root_mask && i < cache->range_count; ++i) {
+            if (!(other_root_mask & BITFIELD_BIT(i)))
+               continue;
+            const uint64_t r_lo = cache->ranges[i].address;
+            const uint64_t r_hi = r_lo + 2u * (uint64_t)cache->ranges[i].size_halfs;
+            if (r_lo < push_hi_va && r_hi > push_lo_va) {
+               non_push_overlaps_push = true;
+               break;
+            }
+         }
+
+         const bool root_ptr_unused =
+            !uses_root_uniform &&
+            !(s->info.agx3_root_reads & BRL_ROOT_READS_ADDRESS);
+         const bool want_push =
+            root_ptr_unused && push_mask != 0 && !non_push_overlaps_push;
+         const bool want_sets_slice =
+            root_ptr_unused && other_root_mask == 0 && non_push_desc_safe &&
+            (cache->root_range_mask & BITFIELD_BIT(0)) != 0 &&
+            s->info.set_count > 0 && cache->ranges[0].address == cache->root_ptr;
+         const uint32_t root_non_push_mask =
+            non_push_desc_safe ? (cache->root_range_mask & ~push_mask) : 0;
+         const bool want_root_non_push =
+            want_push && non_push_desc_safe && !want_sets_slice &&
+            root_non_push_mask != 0;
+         const bool want_set_dma = non_push_desc_safe && set_mask != 0;
+
+         if (cache->range_count == 0 && non_push_desc_safe) {
+            fast->desc_rebind_ready = true;
+         } else if (root_ptr_unused && other_root_mask == 0 && !want_push &&
+                    !want_sets_slice && !want_set_dma) {
+            fast->desc_rebind_ready = non_push_desc_safe;
+         } else if (want_push || want_sets_slice ||
+                    (root_ptr_unused && other_root_mask == 0 && want_set_dma)) {
+            const uint32_t root_group_mask =
+               want_sets_slice    ? BITFIELD_BIT(0)
+               : want_root_non_push ? root_non_push_mask
+                                    : 0;
+            const struct brl_g17p_loader *pl = brl_g17p_cs_loader_for_fast(
+               dev, s, linked, cache, l, want_push ? push_mask : 0,
+               root_group_mask, want_set_dma ? set_mask : 0);
+            if (pl) {
+               uint32_t min_B = BRL_MAX_PUSH_SIZE;
+               uint32_t max_B = 0;
+               bool push_ok = !want_push;
+               uint8_t push_rel_count = 0;
+               if (want_push) {
+                  const uint64_t push_base =
+                     cache->root_ptr + brl_root_descriptor_offset(push);
+                  push_ok = true;
+                  for (unsigned i = 0; i < cache->range_count; ++i) {
+                     if (!(push_mask & BITFIELD_BIT(i)))
+                        continue;
+                     const uint64_t addr = cache->ranges[i].address;
+                     const uint32_t len_B = 2u * cache->ranges[i].size_halfs;
+                     if (addr < push_base ||
+                         addr - push_base > BRL_MAX_PUSH_SIZE ||
+                         len_B >
+                            BRL_MAX_PUSH_SIZE - (uint32_t)(addr - push_base)) {
+                        push_ok = false;
+                        break;
+                     }
+                     const uint32_t rel_B = (uint32_t)(addr - push_base);
+                     min_B = MIN2(min_B, rel_B);
+                     max_B = MAX2(max_B, rel_B + len_B);
+                  }
+                  if (push_ok && max_B > min_B) {
+                     for (unsigned r = 0; r < pl->plan.reloc_count; ++r) {
+                        const struct brl_g17p_patch_reloc *rel =
+                           &pl->plan.relocs[r];
+                        if (!(push_mask & BITFIELD_BIT(rel->range)))
+                           continue;
+                        const uint32_t rel_B =
+                           (uint32_t)(cache->ranges[rel->range].address -
+                                      push_base);
+                        fast->ioto_relocs[push_rel_count++] =
+                           (struct brl_agx3_push_ioto_reloc){
+                              .dest = {rel->dest[0], rel->dest[1]},
+                              .delta = (rel_B - min_B) + rel->delta,
+                              .offset = rel->offset,
+                              .short_mask = rel->short_mask,
+                           };
+                     }
+                  }
+                  push_ok = push_ok && max_B > min_B && push_rel_count > 0;
+               }
+
+               uint8_t root0_rel_count = 0;
+               bool root0_ok = root_group_mask == 0;
+               if (root_group_mask != 0) {
+                  root0_ok = true;
+                  for (unsigned r = 0; r < pl->plan.reloc_count; ++r) {
+                     const struct brl_g17p_patch_reloc *rel =
+                        &pl->plan.relocs[r];
+                     if (!(root_group_mask & BITFIELD_BIT(rel->range)))
+                        continue;
+                     const uint64_t addr = cache->ranges[rel->range].address;
+                     if (root0_rel_count >= ARRAY_SIZE(fast->root0_relocs) ||
+                         addr < cache->root_ptr ||
+                         addr - cache->root_ptr >
+                            sizeof(struct brl_root_descriptor_table)) {
+                        root0_ok = false;
+                        break;
+                     }
+                     const uint32_t rel_B = (uint32_t)(addr - cache->root_ptr);
+                     fast->root0_relocs[root0_rel_count++] =
+                        (struct brl_agx3_push_ioto_reloc){
+                           .dest = {rel->dest[0], rel->dest[1]},
+                           .delta = rel_B + rel->delta,
+                           .offset = rel->offset,
+                           .short_mask = rel->short_mask,
+                        };
+                  }
+                  root0_ok = root0_ok && root0_rel_count > 0;
+               }
+
+               uint8_t set_rel_count = 0;
+               const bool set_ok =
+                  !want_set_dma ||
+                  brl_g17p_cs_collect_set_relocs(pl, cache, set_mask,
+                                                fast->set_relocs,
+                                                &set_rel_count);
+
+               if (push_ok && (want_push || (root0_ok && set_ok))) {
+                  memcpy(fast->ioto_bytes, pl->bytes, pl->length);
+                  brl_g17p_patch_plan_apply(&pl->plan, cache->ranges,
+                                           fast->ioto_bytes);
+                  fast->ioto_length = pl->length;
+                  if (want_push) {
+                     fast->push_min_B = (uint16_t)min_B;
+                     fast->push_size_B = (uint16_t)(max_B - min_B);
+                     fast->ioto_reloc_count = push_rel_count;
+                     fast->last_push_va =
+                        cache->root_ptr + brl_root_descriptor_offset(push) +
+                        min_B;
+                     fast->push_bypass_ready = true;
+                  }
+                  if (non_push_desc_safe && root0_ok && set_ok) {
+                     if (root_group_mask != 0) {
+                        fast->root0_reloc_count = root0_rel_count;
+                        if (want_sets_slice) {
+                           fast->sets_slice_size_B =
+                              (uint16_t)(8u * (1u + s->info.set_count));
+                           fast->sets_slice_bypass = true;
+                        }
+                     }
+                     fast->set_reloc_count = set_rel_count;
+                     fast->desc_rebind_ready = true;
+                  }
+               }
+            }
+         }
+         fast->root_patch_ready = !fast->push_bypass_ready &&
+                                  !fast->sets_slice_bypass &&
+                                  !fast->desc_rebind_ready &&
+                                  cache->root_range_mask != 0;
+         if (!fast->push_bypass_ready && !fast->sets_slice_bypass &&
+             !fast->desc_rebind_ready &&
+             (fast->root_patch_ready || set_mask != 0) && l->length &&
+             l->length <= sizeof(fast->ioto_bytes)) {
+            const uint32_t root_mask = cache->root_range_mask;
+            const struct brl_g17p_loader *rl = brl_g17p_cs_loader_for_fast(
+               dev, s, linked, cache, l, root_mask, 0, set_mask);
+            if (rl) {
+               uint8_t rel_count = 0;
+               bool rels_ok = true;
+               for (unsigned r = 0; r < rl->plan.reloc_count; ++r) {
+                  const struct brl_g17p_patch_reloc *rel = &rl->plan.relocs[r];
+                  if (!(root_mask & BITFIELD_BIT(rel->range)))
+                     continue;
+                  const uint64_t addr = cache->ranges[rel->range].address;
+                  if (addr < cache->root_ptr ||
+                      addr - cache->root_ptr >
+                         sizeof(struct brl_root_descriptor_table)) {
+                     rels_ok = false;
+                     break;
+                  }
+                  const uint32_t rel_B = (uint32_t)(addr - cache->root_ptr);
+                  fast->ioto_relocs[rel_count++] =
+                     (struct brl_agx3_push_ioto_reloc){
+                        .dest = {rel->dest[0], rel->dest[1]},
+                        .delta = rel_B + rel->delta,
+                        .offset = rel->offset,
+                        .short_mask = rel->short_mask,
+                     };
+               }
+               uint8_t set_rel_count = 0;
+               const bool sets_ok =
+                  !set_mask ||
+                  brl_g17p_cs_collect_set_relocs(rl, cache, set_mask,
+                                                fast->set_relocs,
+                                                &set_rel_count);
+               if (rels_ok && (!root_mask || rel_count > 0) && sets_ok) {
+                  memcpy(fast->ioto_bytes, rl->bytes, rl->length);
+                  brl_g17p_patch_plan_apply(&rl->plan, cache->ranges,
+                                           fast->ioto_bytes);
+                  fast->ioto_length = rl->length;
+                  fast->ioto_reloc_count = rel_count;
+                  fast->set_reloc_count = set_rel_count;
+                  fast->root_inline_ioto = true;
+                  fast->desc_rebind_ready = non_push_desc_safe;
+               }
+            }
+         }
+         fast->valid = true;
+         cmd->g17p_cs_cache_used = true;
+      }
+   }
 }
 
 static void
@@ -5114,6 +6885,756 @@ brl_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer, uint32_t invocations_x
                  true);
 }
 
+static inline bool
+brl_agx3_check_push_relocs(const struct brl_agx3_push_ioto_reloc *rels,
+                          uint8_t count, uint64_t base_va)
+{
+   for (unsigned r = 0; r < count; ++r) {
+      const struct brl_agx3_push_ioto_reloc *rel = &rels[r];
+      if (unlikely(rel->short_mask)) {
+         const uint64_t base = base_va + rel->delta;
+         if (((rel->short_mask & 1) && (uint32_t)base >= 128) ||
+             ((rel->short_mask & 2) && (base >> 32) >= 128))
+            return false;
+      }
+   }
+   return true;
+}
+
+static inline bool
+brl_agx3_push_relocs_have_short(const struct brl_agx3_push_ioto_reloc *rels,
+                               uint8_t count)
+{
+   for (unsigned r = 0; r < count; ++r) {
+      if (unlikely(rels[r].short_mask))
+         return true;
+   }
+   return false;
+}
+
+/* Predict the GPU VA that brl_cmd_buffer_upload_compute_root() will allocate
+ * when the current uploader BO has space, so short-LDIMM relocation checks
+ * can reject before advancing uploader state. Returns false on BO rollover or
+ * same-generation reuse, where callers must conservatively reject short relocs. */
+static inline bool
+brl_agx3_predict_compute_root_va(struct brl_cmd_buffer *cmd,
+                                const struct brl_shader *s,
+                                uint64_t *cand_va_out)
+{
+   struct brl_device *dev = brl_cmd_buffer_device(cmd);
+   const struct brl_descriptor_state *desc = &cmd->state.cs.descriptors;
+   const size_t root_size = brl_shader_root_size(s);
+   if (desc->uploaded_root_cpu_cached && desc->uploaded_root.gpu &&
+       desc->uploaded_root_size == root_size &&
+       desc->generation == desc->uploaded_root_generation &&
+       desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end)
+      return false;
+
+   const struct brl_uploader *up =
+      agx_chip_is_agx3_single_die(dev->dev.chip) ? &cmd->uploader.root
+                                                 : &cmd->uploader.main;
+   const uint32_t off = align(up->offset, 8u);
+   if (up->map != NULL && off <= up->capacity &&
+       root_size <= up->capacity - off) {
+      *cand_va_out = up->base + off;
+      return true;
+   }
+   return false;
+}
+
+static inline void
+brl_agx3_apply_push_relocs(uint8_t *ioto_cpu,
+                          const struct brl_agx3_push_ioto_reloc *rels,
+                          uint8_t count, uint64_t base_va)
+{
+   for (unsigned r = 0; r < count; ++r) {
+      const struct brl_agx3_push_ioto_reloc *rel = &rels[r];
+      const uint64_t base = base_va + rel->delta;
+      uint8_t *patch_out = ioto_cpu + rel->offset;
+      const bool low_short = (rel->short_mask & 1) != 0;
+      brl_g17p_patch_ldimm(patch_out, low_short, rel->dest[0], (uint32_t)base);
+      brl_g17p_patch_ldimm(patch_out + (low_short ? 2 : 8),
+                          (rel->short_mask & 2) != 0, rel->dest[1],
+                          (uint32_t)(base >> 32));
+   }
+}
+
+static inline bool
+brl_agx3_check_set_relocs(const struct brl_agx3_set_ioto_reloc *rels,
+                         uint8_t count, const struct brl_descriptor_state *desc)
+{
+   for (unsigned r = 0; r < count; ++r) {
+      const struct brl_agx3_set_ioto_reloc *rel = &rels[r];
+      const uint64_t set_base = desc->root.sets[rel->set];
+      if (unlikely(set_base > UINT64_MAX - rel->span_offset_B))
+         return false;
+      const uint64_t range_addr =
+         set_base ? set_base + rel->span_offset_B : AGX_ZERO_PAGE_ADDRESS;
+      if (unlikely((range_addr & 3) != 0))
+         return false;
+      if (unlikely(rel->short_mask)) {
+         const uint64_t base = range_addr + rel->delta;
+         if (((rel->short_mask & 1) && (uint32_t)base >= 128) ||
+             ((rel->short_mask & 2) && (base >> 32) >= 128))
+            return false;
+      }
+   }
+   return true;
+}
+
+static inline void
+brl_agx3_apply_set_relocs(uint8_t *ioto_cpu,
+                         const struct brl_agx3_set_ioto_reloc *rels,
+                         uint8_t count, const struct brl_descriptor_state *desc)
+{
+   for (unsigned r = 0; r < count; ++r) {
+      const struct brl_agx3_set_ioto_reloc *rel = &rels[r];
+      const uint64_t set_base = desc->root.sets[rel->set];
+      const uint64_t range_addr =
+         set_base ? set_base + rel->span_offset_B : AGX_ZERO_PAGE_ADDRESS;
+      const uint64_t base = range_addr + rel->delta;
+      uint8_t *patch_out = ioto_cpu + rel->offset;
+      const bool low_short = (rel->short_mask & 1) != 0;
+      brl_g17p_patch_ldimm(patch_out, low_short, rel->dest[0], (uint32_t)base);
+      brl_g17p_patch_ldimm(patch_out + (low_short ? 2 : 8),
+                          (rel->short_mask & 2) != 0, rel->dest[1],
+                          (uint32_t)(base >> 32));
+   }
+}
+
+static ATTRIBUTE_NOINLINE bool
+brl_agx3_fast_direct_dispatch_repatch_root(
+   struct brl_cmd_buffer *cmd, struct brl_agx3_direct_dispatch_fast *fast,
+   struct brl_descriptor_state *desc, bool non_push_changed)
+{
+   if (fast->root_inline_ioto) {
+      struct brl_ioto_arena *arena = &cmd->ioto;
+      const uint32_t ioto_len = fast->ioto_length;
+      const uint32_t mask = BRL_IOTO_PROGRAM_ALIGNMENT - 1;
+      if (unlikely(!ioto_len || !arena->map || arena->cursor > arena->capacity ||
+                   arena->cursor > UINT32_MAX - mask))
+         return false;
+      const uint32_t ioto_off = (arena->cursor + mask) & ~mask;
+      if (unlikely(ioto_off > arena->capacity ||
+                   ioto_len > arena->capacity - ioto_off))
+         return false;
+      const bool need_set_dma = non_push_changed && fast->set_reloc_count > 0;
+      if (unlikely(need_set_dma &&
+                   !brl_agx3_check_set_relocs(fast->set_relocs,
+                                             fast->set_reloc_count, desc)))
+         return false;
+      /* Validate root short relocations against the predicted upload VA before
+       * uploading a new compute root so a decline never advances the root
+       * uploader or uploaded_root_generation state. */
+      uint64_t cand_root_va = 0;
+      if (brl_agx3_predict_compute_root_va(cmd, fast->s, &cand_root_va)) {
+         if (unlikely(!brl_agx3_check_push_relocs(fast->ioto_relocs,
+                                                 fast->ioto_reloc_count,
+                                                 cand_root_va)))
+            return false;
+      } else if (unlikely(brl_agx3_push_relocs_have_short(
+                             fast->ioto_relocs, fast->ioto_reloc_count))) {
+         return false;
+      }
+
+      const uint64_t root_ptr =
+         brl_cmd_buffer_upload_compute_root(cmd, fast->s);
+      if (unlikely(!root_ptr))
+         return false;
+      const bool root_moved = root_ptr != fast->last_root_ptr;
+      if (root_moved || need_set_dma) {
+         if (unlikely(root_moved &&
+                      !brl_agx3_check_push_relocs(fast->ioto_relocs,
+                                                 fast->ioto_reloc_count,
+                                                 root_ptr)))
+            return false;
+         uint8_t *ioto_cpu = arena->map + ioto_off;
+         const uint64_t ioto_va = arena->base + ioto_off;
+         arena->cursor = ioto_off + ioto_len;
+         arena->programs++;
+         arena->program_bytes += ioto_len;
+         if (unlikely(!fast->cached_cmd_mem))
+            agx_bo_assert_range(arena->bo, ioto_off, ioto_len);
+
+         memcpy(ioto_cpu, fast->ioto_bytes, ioto_len);
+         brl_agx3_apply_push_relocs(ioto_cpu, fast->ioto_relocs,
+                                   fast->ioto_reloc_count, root_ptr);
+         fast->last_root_ptr = root_ptr;
+         if (need_set_dma) {
+            brl_agx3_apply_set_relocs(ioto_cpu, fast->set_relocs,
+                                     fast->set_reloc_count, desc);
+            brl_agx3_apply_set_relocs(fast->ioto_bytes, fast->set_relocs,
+                                     fast->set_reloc_count, desc);
+         }
+         fast->program_va = ioto_va;
+         cmd->g17p_cs_cache.valid = false;
+      }
+      fast->root_generation = desc->generation;
+      fast->non_push_generation = desc->non_push_generation;
+      return true;
+   }
+
+   if (fast->desc_rebind_ready && !fast->root_patch_ready &&
+       fast->ioto_reloc_count == 0 && fast->root0_reloc_count == 0 &&
+       fast->set_reloc_count == 0) {
+      fast->root_generation = desc->generation;
+      fast->non_push_generation = desc->non_push_generation;
+      return true;
+   }
+
+   if (fast->root_patch_ready && cmd->g17p_cs_cache.valid &&
+       cmd->g17p_cs_cache.s == fast->s &&
+       cmd->g17p_cs_cache.linked == fast->linked &&
+       (!non_push_changed || !cmd->g17p_cs_cache.has_non_fast_dma)) {
+      struct brl_g17p_compute_launch_cache *cache = &cmd->g17p_cs_cache;
+      const struct brl_g17p_loader *l =
+         (const struct brl_g17p_loader *)cache->loader;
+      /* Validate set ranges, shared-leader independence, short relocations, and
+       * Ioto space before uploading a new compute root so a decline cannot
+       * leave committed root uploads behind. */
+      struct brl_ioto_arena *arena = &cmd->ioto;
+      const uint32_t mask = BRL_IOTO_PROGRAM_ALIGNMENT - 1;
+      if (unlikely(!l || !l->length || !arena->map ||
+                   arena->cursor > arena->capacity ||
+                   arena->cursor > UINT32_MAX - mask))
+         return false;
+      const uint32_t ioto_off = (arena->cursor + mask) & ~mask;
+      if (unlikely(ioto_off > arena->capacity ||
+                   l->length > arena->capacity - ioto_off))
+         return false;
+
+      struct agx3_ioto_uniform_range ranges[BRL_G17P_COMPUTE_MAX_RANGES];
+      for (unsigned i = 0; i < cache->range_count; ++i) {
+         ranges[i] = cache->ranges[i];
+         if (non_push_changed && (cache->set_range_mask & BITFIELD_BIT(i))) {
+            const uint64_t set_base = desc->root.sets[cache->set_ids[i]];
+            const uint32_t off_B = cache->set_offsets[i];
+            if (unlikely(set_base > UINT64_MAX - off_B))
+               return false;
+            const uint64_t addr =
+               set_base ? set_base + off_B : AGX_ZERO_PAGE_ADDRESS;
+            if (unlikely(addr & 3))
+               return false;
+            ranges[i].address = addr;
+         }
+      }
+      if (unlikely(brl_g17p_cs_loader_has_patch_conflict(
+                      l, cache->root_range_mask, 0,
+                      non_push_changed ? cache->set_range_mask : 0)))
+         return false;
+      uint64_t cand_root_va = 0;
+      const bool have_cand_root =
+         brl_agx3_predict_compute_root_va(cmd, fast->s, &cand_root_va);
+      const uint64_t cand_delta =
+         have_cand_root ? cand_root_va - cache->root_ptr : 0;
+      for (unsigned k = 0; k < l->plan.short_count; ++k) {
+         const struct brl_g17p_patch_reloc *rel =
+            &l->plan.relocs[l->plan.short_relocs[k]];
+         uint64_t addr = ranges[rel->range].address;
+         if (cache->root_range_mask & BITFIELD_BIT(rel->range)) {
+            if (!have_cand_root)
+               return false;
+            addr += cand_delta;
+         }
+         const uint64_t base = addr + rel->delta;
+         if (((rel->short_mask & 1) && (uint32_t)base >= 128) ||
+             ((rel->short_mask & 2) && (base >> 32) >= 128))
+            return false;
+      }
+
+      const uint64_t root_ptr =
+         brl_cmd_buffer_upload_compute_root(cmd, fast->s);
+      if (unlikely(!root_ptr))
+         return false;
+      if (root_ptr != cache->root_ptr ||
+          (non_push_changed && cache->set_range_mask != 0)) {
+         const uint64_t delta = root_ptr - cache->root_ptr;
+         for (unsigned i = 0; i < cache->range_count; ++i) {
+            if (cache->root_range_mask & BITFIELD_BIT(i))
+               ranges[i].address += delta;
+         }
+         if (unlikely(!brl_g17p_patch_plan_fits(&l->plan, ranges)))
+            return false;
+         uint64_t prog_va = 0;
+         struct brl_g17p_compute_program_ref ref;
+         if (unlikely(!brl_g17p_loader_emit(cmd, l, ranges, &prog_va, &ref)))
+            return false;
+         cache->root_ptr = root_ptr;
+         cache->non_push_generation = desc->non_push_generation;
+         cache->program_bytes = ref.bytes;
+         cache->program_length = ref.length;
+         cache->launch = ref.launch;
+         memcpy(cache->ranges, ranges, cache->range_count * sizeof(ranges[0]));
+         fast->last_root_ptr = root_ptr;
+         fast->program_va = prog_va;
+      }
+      fast->root_generation = desc->generation;
+      fast->non_push_generation = desc->non_push_generation;
+      return true;
+   }
+
+   return false;
+}
+
+static ATTRIBUTE_NOINLINE __attribute__((hot)) bool
+brl_agx3_fast_direct_dispatch_repatch(struct brl_cmd_buffer *cmd,
+                                     struct brl_agx3_direct_dispatch_fast *fast,
+                                     struct brl_descriptor_state *desc)
+{
+   const bool non_push_changed =
+      desc->non_push_generation != fast->non_push_generation;
+   if (unlikely(non_push_changed && !fast->desc_rebind_ready))
+      return false;
+   const bool push_changed =
+      (desc->generation - desc->non_push_generation) !=
+      (fast->root_generation - fast->non_push_generation);
+
+   if (likely(fast->push_bypass_ready || fast->sets_slice_bypass ||
+              (!fast->root_inline_ioto && fast->set_reloc_count > 0))) {
+      const bool need_sets_slice = non_push_changed && fast->sets_slice_bypass;
+      const bool need_full_root =
+         non_push_changed && !fast->sets_slice_bypass &&
+         fast->root0_reloc_count > 0;
+      const bool need_root_patch = need_sets_slice || need_full_root;
+      const bool need_push = push_changed && fast->push_bypass_ready;
+      const bool need_set_dma = non_push_changed && fast->set_reloc_count > 0;
+      if (!need_root_patch && !need_push && !need_set_dma) {
+         fast->root_generation = desc->generation;
+         fast->non_push_generation = desc->non_push_generation;
+         return true;
+      }
+
+      struct brl_ioto_arena *arena = &cmd->ioto;
+      const uint32_t ioto_len = fast->ioto_length;
+      const uint32_t mask = BRL_IOTO_PROGRAM_ALIGNMENT - 1;
+      if (unlikely(!ioto_len || !arena->map || arena->cursor > arena->capacity ||
+                   arena->cursor > UINT32_MAX - mask))
+         return false;
+      const uint32_t ioto_off = (arena->cursor + mask) & ~mask;
+      if (unlikely(ioto_off > arena->capacity ||
+                   ioto_len > arena->capacity - ioto_off))
+         return false;
+      if (unlikely(fast->push_bypass_ready && !need_push && !fast->last_push_va))
+         return false;
+      if (unlikely(need_set_dma &&
+                   !brl_agx3_check_set_relocs(fast->set_relocs,
+                                             fast->set_reloc_count, desc)))
+         return false;
+
+      const bool push_from_full_root =
+         need_full_root && need_push &&
+         brl_shader_root_size(fast->s) >=
+            brl_root_descriptor_offset(push) + fast->push_min_B +
+               fast->push_size_B;
+      const uint32_t sets_bytes = need_sets_slice ? fast->sets_slice_size_B : 0;
+      const uint32_t push_bytes =
+         (need_push && !push_from_full_root) ? fast->push_size_B : 0;
+      const uint32_t total_bytes = sets_bytes + push_bytes;
+      struct brl_uploader *up = &cmd->uploader.main;
+      const uint32_t upload_align = need_sets_slice ? 8u : 4u;
+      const uint32_t up_off = total_bytes > 0 ? align(up->offset, upload_align) : 0;
+      const bool up_fast =
+         total_bytes > 0 && up->map != NULL && up_off <= up->capacity &&
+         total_bytes <= up->capacity - up_off;
+
+      /* Validate all relocation constraints BEFORE committing any root or pool
+       * upload so a decline leaves uploader state completely untouched. */
+      if (need_full_root) {
+         uint64_t cand_root_va = 0;
+         if (brl_agx3_predict_compute_root_va(cmd, fast->s, &cand_root_va)) {
+            if (unlikely(!brl_agx3_check_push_relocs(fast->root0_relocs,
+                                                    fast->root0_reloc_count,
+                                                    cand_root_va)))
+               return false;
+            if (unlikely(push_from_full_root &&
+                         !brl_agx3_check_push_relocs(
+                            fast->ioto_relocs, fast->ioto_reloc_count,
+                            cand_root_va + brl_root_descriptor_offset(push) +
+                               fast->push_min_B)))
+               return false;
+         } else if (unlikely(brl_agx3_push_relocs_have_short(
+                                fast->root0_relocs, fast->root0_reloc_count) ||
+                             (push_from_full_root &&
+                              brl_agx3_push_relocs_have_short(
+                                 fast->ioto_relocs, fast->ioto_reloc_count)))) {
+            return false;
+         }
+      }
+      if (total_bytes > 0) {
+         if (likely(up_fast)) {
+            const uint64_t cand_va = up->base + up_off;
+            if (unlikely(need_sets_slice &&
+                         !brl_agx3_check_push_relocs(fast->root0_relocs,
+                                                    fast->root0_reloc_count,
+                                                    cand_va)))
+               return false;
+            if (unlikely(push_bytes > 0 &&
+                         !brl_agx3_check_push_relocs(fast->ioto_relocs,
+                                                    fast->ioto_reloc_count,
+                                                    cand_va + sets_bytes)))
+               return false;
+         } else {
+            if (unlikely((need_sets_slice &&
+                          brl_agx3_push_relocs_have_short(
+                             fast->root0_relocs, fast->root0_reloc_count)) ||
+                         (push_bytes > 0 &&
+                          brl_agx3_push_relocs_have_short(
+                             fast->ioto_relocs, fast->ioto_reloc_count))))
+               return false;
+         }
+      }
+
+      uint64_t full_root_va = 0;
+      if (need_full_root) {
+         full_root_va = brl_cmd_buffer_upload_compute_root(cmd, fast->s);
+         if (unlikely(!full_root_va))
+            return false;
+      }
+
+      uint8_t *upload_cpu = NULL;
+      uint64_t upload_va = 0;
+      if (total_bytes > 0) {
+         if (likely(up_fast)) {
+            upload_cpu = up->map + up_off;
+            upload_va = up->base + up_off;
+         } else {
+            struct agx_ptr p = brl_pool_alloc(cmd, total_bytes, upload_align);
+            if (unlikely(!p.cpu || !p.gpu))
+               return false;
+            upload_cpu = p.cpu;
+            upload_va = p.gpu;
+         }
+      }
+
+      const uint64_t root_va = need_full_root  ? full_root_va
+                             : need_sets_slice ? upload_va
+                                               : fast->last_root_ptr;
+      const uint64_t push_va =
+         push_from_full_root
+            ? (full_root_va + brl_root_descriptor_offset(push) + fast->push_min_B)
+         : need_push ? (upload_va + sets_bytes)
+                     : fast->last_push_va;
+
+      /* All fallible checks passed: commit uploads and copy the template
+       * before patching ioto_cpu to avoid store-to-load forwarding stalls. */
+      if (total_bytes > 0 && likely(up_fast))
+         up->offset = up_off + total_bytes;
+      if (need_sets_slice) {
+         static_assert(
+            offsetof(struct brl_root_descriptor_table, root_desc_addr) == 0 &&
+               offsetof(struct brl_root_descriptor_table, sets) == 8,
+            "sets slice layout matches brl_root_descriptor_table head");
+         memcpy(upload_cpu, &root_va, sizeof(root_va));
+         if (sets_bytes > 8) {
+            const uint32_t sets_copy =
+               MIN2(sets_bytes - 8u, (uint32_t)sizeof(desc->root.sets));
+            memcpy(upload_cpu + 8, desc->root.sets, sets_copy);
+         }
+      }
+      if (push_bytes > 0) {
+         uint8_t *push_cpu = upload_cpu + sets_bytes;
+         const uint8_t *push_src = desc->root.push + fast->push_min_B;
+         if (push_bytes == 16) {
+            uint64_t p0, p1;
+            memcpy(&p0, push_src, 8);
+            memcpy(&p1, push_src + 8, 8);
+            memcpy(push_cpu, &p0, 8);
+            memcpy(push_cpu + 8, &p1, 8);
+         } else {
+            memcpy(push_cpu, push_src, push_bytes);
+         }
+      }
+
+      uint8_t *ioto_cpu = arena->map + ioto_off;
+      const uint64_t ioto_va = arena->base + ioto_off;
+      arena->cursor = ioto_off + ioto_len;
+      arena->programs++;
+      arena->program_bytes += ioto_len;
+      if (unlikely(!fast->cached_cmd_mem))
+         agx_bo_assert_range(arena->bo, ioto_off, ioto_len);
+
+      memcpy(ioto_cpu, fast->ioto_bytes, ioto_len);
+      if (need_root_patch) {
+         brl_agx3_apply_push_relocs(ioto_cpu, fast->root0_relocs,
+                                   fast->root0_reloc_count, root_va);
+         brl_agx3_apply_push_relocs(fast->ioto_bytes, fast->root0_relocs,
+                                   fast->root0_reloc_count, root_va);
+         fast->last_root_ptr = root_va;
+      }
+      if (fast->push_bypass_ready) {
+         brl_agx3_apply_push_relocs(ioto_cpu, fast->ioto_relocs,
+                                   fast->ioto_reloc_count, push_va);
+         fast->last_push_va = push_va;
+      }
+      if (need_set_dma) {
+         brl_agx3_apply_set_relocs(ioto_cpu, fast->set_relocs,
+                                  fast->set_reloc_count, desc);
+         brl_agx3_apply_set_relocs(fast->ioto_bytes, fast->set_relocs,
+                                  fast->set_reloc_count, desc);
+      }
+
+      fast->program_va = ioto_va;
+      fast->root_generation = desc->generation;
+      fast->non_push_generation = desc->non_push_generation;
+      cmd->g17p_cs_cache.valid = false;
+      return true;
+   }
+
+   return brl_agx3_fast_direct_dispatch_repatch_root(cmd, fast, desc,
+                                                    non_push_changed);
+}
+
+static inline __attribute__((hot)) bool
+brl_agx3_try_fast_direct_dispatch_inline(struct brl_cmd_buffer *cmd,
+                                        uint32_t baseGroupX,
+                                        uint32_t baseGroupY,
+                                        uint32_t baseGroupZ,
+                                        uint32_t groupCountX,
+                                        uint32_t groupCountY,
+                                        uint32_t groupCountZ)
+{
+   struct brl_agx3_direct_dispatch_fast *fast = &cmd->g17p_cs_fast;
+   struct brl_descriptor_state *desc = &cmd->state.cs.descriptors;
+   struct brl_cs *cs = cmd->current_cs.cs;
+
+   if (unlikely(!fast->valid || (baseGroupX | baseGroupY | baseGroupZ) != 0 ||
+                cmd->in_meta || cmd->copy_pending.batch.count ||
+                cmd->state.conditional.active ||
+                cmd->state.deferred_clear_count != 0 ||
+                cmd->state.pending_z_store.cs != NULL ||
+                cmd->state.pending_msaa_resolve.cs != NULL ||
+                cmd->state.oq_pending_render != NULL ||
+                cmd->sync.cs_check_pending != 0 ||
+                cmd->sync.kind_override != 0 ||
+                cmd->state.cs.cdm_barrier_pending ||
+                cmd->state.cs.shader != fast->api_shader ||
+                cs != fast->cs || cs->chunk.gpu != fast->cs_chunk_gpu ||
+                cs->current != fast->expected_cs_current ||
+                cs->app_dispatch_end != cs->current ||
+                cs->weak_barrier_end != cs->current ||
+                cs->g18_dispatch_sealed || cs->imm_writes.size != 0 ||
+                cs->pending_indirect.size != 0 ||
+                brl_cs_has_query_access(cs) ||
+                cs->timestamp.end.handle != 0 ||
+                cmd->sync.epoch != fast->sync_epoch ||
+                desc->push_dirty != 0 ||
+                (desc->non_push_generation != fast->non_push_generation &&
+                 !fast->desc_rebind_ready) ||
+                (cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags &
+                 VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT) !=
+                   0 ||
+                vk_command_buffer_has_error(&cmd->vk)))
+      return false;
+
+   if (unlikely(fast->has_twin_sources)) {
+      struct brl_physical_device *pdev =
+         brl_device_physical(brl_cmd_buffer_device(cmd));
+      const struct brl_api_shader *api = fast->api_shader;
+      if ((api->sparse_bda_source && p_atomic_read(&pdev->sparse_bda_residency)) ||
+          (api->min_lod_source && p_atomic_read(&pdev->min_lod_emulation)) ||
+          (api->border_source && p_atomic_read(&pdev->border_emulation)))
+         return false;
+   }
+
+   if (unlikely(groupCountX == 0 || groupCountY == 0 || groupCountZ == 0))
+      return true;
+
+   if (unlikely((uint8_t *)cs->end - (uint8_t *)cs->current < 0x2000))
+      return false;
+
+   const bool grid_changed =
+      groupCountX != fast->last_groups[0] ||
+      groupCountY != fast->last_groups[1] ||
+      groupCountZ != fast->last_groups[2];
+   if (unlikely(grid_changed && !fast->no_group_count))
+      return false;
+
+   uint32_t global_size[3];
+   uint16_t local_size[3];
+   if (likely(!grid_changed)) {
+      global_size[0] = fast->last_global[0];
+      global_size[1] = fast->last_global[1];
+      global_size[2] = fast->last_global[2];
+      local_size[0] = fast->last_local[0];
+      local_size[1] = fast->last_local[1];
+      local_size[2] = fast->last_local[2];
+   } else {
+      const uint64_t gx = (uint64_t)groupCountX * fast->api_local[0];
+      const uint64_t gy = (uint64_t)groupCountY * fast->api_local[1];
+      const uint64_t gz = (uint64_t)groupCountZ * fast->api_local[2];
+      if (unlikely(gx > UINT32_MAX || gy > UINT32_MAX || gz > UINT32_MAX))
+         return false;
+      global_size[0] = (uint32_t)gx;
+      global_size[1] = (uint32_t)gy;
+      global_size[2] = (uint32_t)gz;
+      local_size[0] = fast->launch_local[0];
+      local_size[1] = fast->launch_local[1];
+      local_size[2] = fast->launch_local[2];
+      if (fast->wg_coalesce_eligible) {
+         uint16_t reshaped[3];
+         if ((!fast->wg_render_dependent &&
+              brl_coalesce_workgroup_size_ex(
+                 fast->api_local, global_size, fast->max_wg_size,
+                 fast->wg_max_threads, fast->wg_target_threads,
+                 fast->wg_min_wgs, reshaped)) ||
+             brl_split_workgroup_size_ex(fast->api_local, global_size,
+                                        2ull * fast->num_cores, reshaped)) {
+            local_size[0] = reshaped[0];
+            local_size[1] = reshaped[1];
+            local_size[2] = reshaped[2];
+         }
+      }
+   }
+
+   if (unlikely(desc->generation != fast->root_generation ||
+                desc->non_push_generation != fast->non_push_generation)) {
+      if (likely(desc->non_push_generation == fast->non_push_generation &&
+                 fast->push_bypass_ready)) {
+         struct brl_uploader *up = &cmd->uploader.main;
+         struct brl_ioto_arena *arena = &cmd->ioto;
+         const uint32_t push_size = fast->push_size_B;
+         const uint32_t ioto_len = fast->ioto_length;
+         const uint32_t mask = BRL_IOTO_PROGRAM_ALIGNMENT - 1;
+         if (unlikely(!ioto_len || !arena->map || arena->cursor > arena->capacity ||
+                      arena->cursor > UINT32_MAX - mask))
+            return false;
+         const uint32_t ioto_off = (arena->cursor + mask) & ~mask;
+         if (unlikely(ioto_off > arena->capacity ||
+                      ioto_len > arena->capacity - ioto_off))
+            return false;
+
+         const uint32_t up_off = align(up->offset, 4);
+         const bool up_fast =
+            up->map != NULL && up_off <= up->capacity &&
+            push_size <= up->capacity - up_off;
+         uint8_t *push_cpu;
+         uint64_t push_va;
+         if (likely(up_fast)) {
+            push_cpu = up->map + up_off;
+            push_va = up->base + up_off;
+            if (unlikely(!brl_agx3_check_push_relocs(fast->ioto_relocs,
+                                                    fast->ioto_reloc_count,
+                                                    push_va)))
+               return false;
+         } else {
+            if (unlikely(brl_agx3_push_relocs_have_short(
+                            fast->ioto_relocs, fast->ioto_reloc_count)))
+               return false;
+            struct agx_ptr p = brl_pool_alloc(cmd, push_size, 4);
+            if (unlikely(!p.cpu || !p.gpu))
+               return false;
+            push_cpu = p.cpu;
+            push_va = p.gpu;
+         }
+
+         if (likely(up_fast))
+            up->offset = up_off + push_size;
+         const uint8_t *push_src = desc->root.push + fast->push_min_B;
+         if (push_size == 16) {
+            uint64_t p0, p1;
+            memcpy(&p0, push_src, 8);
+            memcpy(&p1, push_src + 8, 8);
+            memcpy(push_cpu, &p0, 8);
+            memcpy(push_cpu + 8, &p1, 8);
+         } else {
+            memcpy(push_cpu, push_src, push_size);
+         }
+
+         uint8_t *ioto_cpu = arena->map + ioto_off;
+         const uint64_t ioto_va = arena->base + ioto_off;
+         arena->cursor = ioto_off + ioto_len;
+         arena->programs++;
+         arena->program_bytes += ioto_len;
+         if (unlikely(!fast->cached_cmd_mem))
+            agx_bo_assert_range(arena->bo, ioto_off, ioto_len);
+
+         memcpy(ioto_cpu, fast->ioto_bytes, ioto_len);
+         brl_agx3_apply_push_relocs(ioto_cpu, fast->ioto_relocs,
+                                   fast->ioto_reloc_count, push_va);
+
+         fast->last_push_va = push_va;
+         fast->program_va = ioto_va;
+         fast->root_generation = desc->generation;
+         cmd->g17p_cs_cache.valid = false;
+      } else if (unlikely(!brl_agx3_fast_direct_dispatch_repatch(cmd, fast,
+                                                                desc))) {
+         return false;
+      }
+   }
+
+   static_assert(AGX3_CDM_DIRECT_LAUNCH_SIZE == 40 &&
+                    AGX3_CDM_BARRIER_SIZE == 4 &&
+                    AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE == 44,
+                 "HAL200 direct compute launch + barrier layout");
+   uint32_t word0 = fast->word0_base;
+   if (global_size[1] < 2 && global_size[2] < 2)
+      word0 &= UINT32_C(0xfff1ffff);
+   const uint64_t pva = fast->program_va;
+   uint32_t rec[11] = {
+      util_cpu_to_le32(word0),
+      util_cpu_to_le32(
+         (uint32_t)(((pva >> 38) & 0x3ffu) << 22) | fast->word1_base),
+      util_cpu_to_le32((uint32_t)(pva >> 6)),
+      util_cpu_to_le32(
+         UINT32_C(0x40000000) | (uint32_t)((pva >> 40) & 0xffu)),
+      util_cpu_to_le32(global_size[0]),
+      util_cpu_to_le32(global_size[1]),
+      util_cpu_to_le32(global_size[2]),
+      util_cpu_to_le32(local_size[0]),
+      util_cpu_to_le32(local_size[1]),
+      util_cpu_to_le32(local_size[2]),
+      fast->weak_barrier_word,
+   };
+
+   uint8_t *out = (uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE;
+   memcpy(out, rec, sizeof(rec));
+   cs->current = (uint32_t *)(out + sizeof(rec));
+   cs->weak_barrier_end = cs->current;
+   cs->app_dispatch_end = cs->current;
+   cs->overlap_precomp_end = NULL;
+   fast->expected_cs_current = cs->current;
+
+   if (unlikely(grid_changed)) {
+      fast->last_groups[0] = groupCountX;
+      fast->last_groups[1] = groupCountY;
+      fast->last_groups[2] = groupCountZ;
+      fast->last_global[0] = global_size[0];
+      fast->last_global[1] = global_size[1];
+      fast->last_global[2] = global_size[2];
+      fast->last_local[0] = local_size[0];
+      fast->last_local[1] = local_size[1];
+      fast->last_local[2] = local_size[2];
+   }
+
+   const uint64_t threads =
+      (uint64_t)global_size[0] * global_size[1] * global_size[2];
+   cs->uses_global_atomics |= fast->uses_global_atomics;
+   cs->sib_threads = threads > UINT64_MAX - cs->sib_threads
+                        ? UINT64_MAX : cs->sib_threads + threads;
+   uint64_t work = 0;
+   cs->pack_loops |= brl_pack_account_dispatch_work_eff_limit(
+      threads, fast->instrs, fast->has_loops, 0, fast->max_static_work, &work);
+   cs->pack_threads = threads > UINT64_MAX - cs->pack_threads
+                         ? UINT64_MAX : cs->pack_threads + threads;
+   cs->pack_static_work = work > UINT64_MAX - cs->pack_static_work
+                             ? UINT64_MAX : cs->pack_static_work + work;
+   cs->pack_dispatches++;
+   cs->stats.cmds++;
+   cs->stats.calls++;
+   return true;
+}
+
+bool
+brl_agx3_try_fast_direct_dispatch(struct brl_cmd_buffer *cmd,
+                                 uint32_t baseGroupX, uint32_t baseGroupY,
+                                 uint32_t baseGroupZ, uint32_t groupCountX,
+                                 uint32_t groupCountY, uint32_t groupCountZ)
+{
+   return brl_agx3_try_fast_direct_dispatch_inline(
+      cmd, baseGroupX, baseGroupY, baseGroupZ, groupCountX, groupCountY,
+      groupCountZ);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 brl_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
                    uint32_t baseGroupY, uint32_t baseGroupZ,
@@ -5121,10 +7642,20 @@ brl_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
                    uint32_t groupCountZ)
 {
    VK_FROM_HANDLE(brl_cmd_buffer, cmd, commandBuffer);
+   if (likely(brl_agx3_try_fast_direct_dispatch_inline(
+          cmd, baseGroupX, baseGroupY, baseGroupZ, groupCountX, groupCountY,
+          groupCountZ)))
+      return;
+
+   brl_copy_pending_drain(cmd);
+   brl_cmd_split_query_access_cs(cmd);
    struct brl_descriptor_state *desc = &cmd->state.cs.descriptors;
    if (desc->push_dirty)
       brl_cmd_buffer_flush_push_descriptors(cmd, desc);
 
+   /* Tiled variants are built with all sparse-buffer guards and twins have
+    * no tiled variants, so the tiled path keeps the bound shader; dispatch()
+    * switches to a twin on the ordinary path. */
    if (!cmd->in_meta && cmd->state.cs.shader &&
        (cmd->state.cs.shader->byte_stencil ||
         cmd->state.cs.shader->stencil_2d ||
@@ -5166,7 +7697,7 @@ brl_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
             .z = 1,
          };
          desc->root.cs.group_count_addr =
-            brl_pool_upload(cmd, &tile_gc, sizeof(tile_gc), 8);
+            brl_cmd_upload_group_count(cmd, tile_gc);
          desc->root.cs.grid_helper_sparse_map_addr = 0;
 
          dispatch_grid_shader(cmd, tiled_shader, agx_3d(tile_gx, tile_gy, 1),
@@ -5179,16 +7710,35 @@ brl_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
    desc->root.cs.base_group[1] = baseGroupY;
    desc->root.cs.base_group[2] = baseGroupZ;
 
-   /* We don't want to key the shader to whether we're indirectly dispatching,
-    * so treat everything as indirect.
-    */
-   VkDispatchIndirectCommand group_count = {
-      .x = groupCountX,
-      .y = groupCountY,
-      .z = groupCountZ,
-   };
-
-   desc->root.cs.group_count_addr = brl_cmd_upload_group_count(cmd, group_count);
+   /* Skip uploading group_count_addr when a zero-base ordinary direct dispatch
+    * proves it never reads cs.group_count_addr, so varying grids across
+    * barriers do not invalidate the uploaded compute root. */
+   struct brl_api_shader *api = cmd->state.cs.shader;
+   const struct brl_shader *s = brl_only_variant(api);
+   const bool skip_group_count =
+      (baseGroupX | baseGroupY | baseGroupZ) == 0 && s != NULL &&
+      (s->info.agx3_root_reads & BRL_ROOT_PROVEN_CS_NO_GROUP_COUNT) != 0 &&
+      !api->sparse_bda_source && !api->min_lod_source && !api->border_source &&
+      !api->compute_pair && !api->identity_copy4 && !api->tensor_op_primary &&
+      !api->depthwise_vec4 && !api->gemm_cmat16 && !api->gemm_cmat32 &&
+      !api->gemm_cmat64 && !api->byte_stencil && !api->stencil_2d &&
+      !api->compute_opt &&
+      !brl_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
+                                       cmd->conditional_meta) &&
+      (cmd->in_meta ||
+       !brl_stat_enabled(brl_pipeline_stat_addr(
+          cmd, VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT)));
+   if (!skip_group_count) {
+      /* We don't want to key the shader to whether we're indirectly
+       * dispatching, so treat everything as indirect. */
+      VkDispatchIndirectCommand group_count = {
+         .x = groupCountX,
+         .y = groupCountY,
+         .z = groupCountZ,
+      };
+      desc->root.cs.group_count_addr =
+         brl_cmd_upload_group_count(cmd, group_count);
+   }
    desc->root.cs.grid_helper_sparse_map_addr = 0;
 
    dispatch(cmd, agx_3d(groupCountX, groupCountY, groupCountZ));
@@ -5216,6 +7766,7 @@ brl_cmd_dispatch_rays(struct brl_cmd_buffer *cmd, struct brl_api_shader *shader,
 
    const struct brl_compute_state saved = cmd->state.cs;
 
+   cmd->used_cs = true;
    cmd->state.cs.shader = shader;
    cmd->state.cs.descriptors = *rt;
 
@@ -5233,6 +7784,8 @@ brl_cmd_dispatch_rays(struct brl_cmd_buffer *cmd, struct brl_api_shader *shader,
    const bool conditional_active = cmd->state.conditional.active;
    cmd->state.conditional.active = false;
 
+   cmd->state.cs.cdm_barrier_full_needed = true;
+   cmd->state.cs.cdm_stream_has_images = true;
    dispatch(cmd, grid);
 
    cmd->state.conditional.active = conditional_active;
@@ -5242,7 +7795,14 @@ brl_cmd_dispatch_rays(struct brl_cmd_buffer *cmd, struct brl_api_shader *shader,
    *rt = cmd->state.cs.descriptors;
    rt->root.cs.trace_rays_addr = 0;
 
+   const bool cdm_barrier_pending = cmd->state.cs.cdm_barrier_pending;
+   const bool cdm_barrier_full_needed = cmd->state.cs.cdm_barrier_full_needed;
+   const bool cdm_stream_has_images = cmd->state.cs.cdm_stream_has_images;
    cmd->state.cs = saved;
+   cmd->state.cs.cdm_barrier_pending = cdm_barrier_pending;
+   cmd->state.cs.cdm_barrier_full_needed = cdm_barrier_full_needed;
+   cmd->state.cs.cdm_stream_has_images = cdm_stream_has_images;
+   cmd->g17p_cs_fast.valid = false;
    brl_root_mark_dirty(&cmd->state.cs.descriptors);
 }
 
@@ -5263,12 +7823,10 @@ brl_cmd_dispatch_indirect_addr(VkCommandBuffer command_buffer,
    dispatch(cmd, agx_grid_indirect(address));
 }
 
-VKAPI_ATTR void VKAPI_CALL
-brl_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
-                       VkDeviceSize offset)
+static void
+brl_dispatch_indirect(struct brl_cmd_buffer *cmd, uint64_t dispatch_addr,
+                     uint64_t sparse_map_addr)
 {
-   VK_FROM_HANDLE(brl_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(brl_buffer, buffer, _buffer);
    struct brl_descriptor_state *desc = &cmd->state.cs.descriptors;
    if (desc->push_dirty)
       brl_cmd_buffer_flush_push_descriptors(cmd, desc);
@@ -5277,6 +7835,19 @@ brl_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    desc->root.cs.base_group[1] = 0;
    desc->root.cs.base_group[2] = 0;
 
+   assert(dispatch_addr != 0);
+   desc->root.cs.group_count_addr = dispatch_addr;
+   desc->root.cs.grid_helper_sparse_map_addr = sparse_map_addr;
+   dispatch(cmd, agx_grid_indirect(dispatch_addr));
+}
+
+/* The indirect dispatch arguments of buffer at offset: their address and the
+ * residency map the grid helper must consult, 0 for none. */
+static uint64_t
+brl_dispatch_indirect_buffer_addr(struct brl_device *dev,
+                                 const struct brl_buffer *buffer,
+                                 VkDeviceSize offset, uint64_t *sparse_map_addr)
+{
    /* Arguments are normally read through the sparse read-only shadow, so that
     * a sparse resident buffer honours sparseResidencyNonResidentStrict: an
     * unbound page reads as zero there, and a zero grid launches nothing.
@@ -5307,8 +7878,6 @@ brl_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
     * the strictness promise.  A sparse buffer without residency has no bitmap;
     * every page an application may legally read from it is bound.
     */
-   struct brl_device *dev = brl_cmd_buffer_device(cmd);
-
    /* A residency bitmap is only useful with the helper that reads it. That
     * helper is built, on chips with native indirect compute, for devices that
     * enabled sparseResidencyBuffer, which is the only way to create a buffer
@@ -5319,12 +7888,44 @@ brl_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
       agx_chip_native_agx3(dev->dev.chip) && buffer->va &&
       (!buffer->sparse_map || have_sparse_helper);
 
-   uint64_t dispatch_addr = brl_buffer_address(buffer, offset, !use_primary);
-   assert(dispatch_addr != 0);
+   *sparse_map_addr = (use_primary && buffer->sparse_map)
+                         ? brl_buffer_sparse_map_addr(buffer)
+                         : 0;
+   return brl_buffer_address(buffer, offset, !use_primary);
+}
 
-   desc->root.cs.group_count_addr = dispatch_addr;
-   desc->root.cs.grid_helper_sparse_map_addr =
-      (use_primary && buffer->sparse_map) ? brl_buffer_sparse_map_addr(buffer)
-                                          : 0;
-   dispatch(cmd, agx_grid_indirect(dispatch_addr));
+VKAPI_ATTR void VKAPI_CALL
+brl_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
+                       VkDeviceSize offset)
+{
+   VK_FROM_HANDLE(brl_cmd_buffer, cmd, commandBuffer);
+   brl_copy_pending_drain(cmd);
+   brl_cmd_split_query_access_cs(cmd);
+   VK_FROM_HANDLE(brl_buffer, buffer, _buffer);
+   struct brl_device *dev = brl_cmd_buffer_device(cmd);
+
+   uint64_t sparse_map_addr;
+   const uint64_t addr =
+      brl_dispatch_indirect_buffer_addr(dev, buffer, offset, &sparse_map_addr);
+   brl_dispatch_indirect(cmd, addr, sparse_map_addr);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+brl_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+                           const VkDispatchIndirect2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(brl_cmd_buffer, cmd, commandBuffer);
+   brl_copy_pending_drain(cmd);
+   brl_cmd_split_query_access_cs(cmd);
+   struct brl_device *dev = brl_cmd_buffer_device(cmd);
+
+   /* Arguments in a sparse buffer are read as its buffer command reads them;
+    * any other address is bound memory, read directly. */
+   uint64_t offset = 0, sparse_map_addr = 0;
+   const struct brl_buffer *buffer = brl_address_command_buffer(
+      dev, pInfo->addressRange.address, pInfo->addressFlags, &offset);
+   const uint64_t addr = buffer ? brl_dispatch_indirect_buffer_addr(
+                                     dev, buffer, offset, &sparse_map_addr)
+                                : pInfo->addressRange.address;
+   brl_dispatch_indirect(cmd, addr, sparse_map_addr);
 }

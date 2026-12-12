@@ -187,6 +187,13 @@ main(void)
    AGX_SAMPLER_pack(legacy_packed, &legacy);
    assert(memcmp(&gen4, legacy_packed, sizeof(legacy_packed)) == 0);
 
+   /* HAL200 (Gen9) likewise leaves bits 42:39 at zero when comparison is off. */
+   struct brl_native_sampler_descriptor hal200_off, g17p_off;
+   assert(brl_pack_native_sampler(AGX_CHIP_G16G, &hal200_off, &noncompare));
+   assert(brl_pack_native_sampler(AGX_CHIP_G17P, &g17p_off, &noncompare));
+   assert(((hal200_off.opaque[1] >> 7) & 0xf) == 0);
+   assert(memcmp(&hal200_off, &g17p_off, sizeof(hal200_off)) == 0);
+
    assert(brl_sampler_reduction_supported(AGX_SAMPLER_GENERATION_GEN5,
                                          BRL_SAMPLER_REDUCTION_MINIMUM));
    assert(!brl_sampler_reduction_supported(AGX_SAMPLER_GENERATION_GEN4,

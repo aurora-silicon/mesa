@@ -50,6 +50,22 @@ VkFormatFeatureFlags2
 brl_get_image_format_features(struct brl_physical_device *pdevice,
                              VkFormat format, VkImageTiling tiling);
 
+/* An AX03 plane (brl_ax03.c): the compressed payload and metadata in the
+ * memory binding, decoded into the plane's linear layout at addr. */
+struct brl_ax03_plane {
+   bool enabled;
+   bool uv;
+   uint32_t cols, rows, meta_cols, meta_rows;
+   uint32_t out_w, out_h;
+   /* Payload region, then the metadata region right after it. */
+   uint64_t data_size_B;
+   uint64_t meta_size_B;
+   /* DRM row pitch of the import, nominal: reported, never used. */
+   uint64_t pitch_B;
+   /* Bound address of the payload region, 0 while unbound. */
+   uint64_t src_addr;
+};
+
 struct brl_image_plane {
    struct ail_layout layout;
 
@@ -73,6 +89,8 @@ struct brl_image_plane {
     * secondary page table. Otherwise, this map is NULL.
     */
    struct agx_bo *sparse_map;
+
+   struct brl_ax03_plane ax03;
 
    /* The address texture descriptors give the sparse map: its own, or for
     * VK_EXT_descriptor_buffer capture/replay a mapping of it at an address
@@ -107,6 +125,11 @@ struct brl_image {
     * work reads what it holds only through an image.
     */
    bool swapchain_memory;
+
+   /* An AX03 import (brl_ax03.c): the planes' addresses point into this
+    * driver-owned shadow, which a queue family acquire decodes into. */
+   bool ax03;
+   struct agx_bo *ax03_shadow;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(brl_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
@@ -278,7 +301,7 @@ brl_agx2_packed_float_copy(enum agx_chip chip, VkFormat format)
 static inline bool
 brl_eot_r11g11b10_own_class(const struct agx_device *dev)
 {
-   return agx_chip_native_hal200(dev->chip);
+   return agx_chip_native_agx3(dev->chip);
 }
 
 /* The format an end-of-tile PBE stores a target through. */
@@ -309,6 +332,36 @@ brl_depth_stencil_plane_format(VkFormat format, unsigned plane)
       return format;
    return plane ? VK_FORMAT_S8_UINT :
       format == VK_FORMAT_D16_UNORM_S8_UINT ? VK_FORMAT_D16_UNORM : VK_FORMAT_D32_SFLOAT;
+}
+
+static inline bool
+brl_depth_bias_is_int(VkFormat depth_format,
+                     VkDepthBiasRepresentationEXT representation)
+{
+   return representation ==
+             VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT ||
+          representation == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT ||
+          brl_depth_stencil_plane_format(depth_format, 0) == VK_FORMAT_D16_UNORM;
+}
+
+/*
+ * Based somewhat on the calculation in the PowerVR driver, and mostly trial &
+ * error to pass CTS. This is a mess.
+ */
+static inline float
+brl_depth_bias_factor(VkFormat format, bool exact,
+                     VkDepthBiasRepresentationEXT representation)
+{
+   if (representation == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT) {
+      return 1.0f;
+   } else if (brl_depth_stencil_plane_format(format, 0) == VK_FORMAT_D16_UNORM) {
+      return exact ? (1 << 16) : (1 << 15);
+   } else if (representation ==
+              VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT) {
+      return exact ? (1ull << 24) : (1ull << 23);
+   } else {
+      return 1.0f;
+   }
 }
 
 static inline uint8_t
@@ -344,10 +397,45 @@ bool brl_can_compress_format(const struct agx_device *dev, VkFormat format);
 /* DRM_FORMAT_MOD_APPLE_INTERCHANGE: single-level, single-layer,
  * single-sample 2D colour images of the 32-bit 8-bit and 10-bit RGB/RGBA
  * formats the display coprocessor scans out, gated by
- * AGX_CAP_GEN9_2D_COMPRESSION. pNext may be NULL (format queries). */
+ * AGX_CAP_GEN9_INTERCHANGE. pNext may be NULL (format queries). */
 bool brl_interchange_format(const struct agx_device *dev, VkFormat format);
 
+/* Bytes of the memory binding a plane covers: its layout, or for an AX03
+ * plane its payload and metadata. */
+static inline uint64_t
+brl_ax03_plane_size_B(const struct brl_image_plane *plane)
+{
+   return plane->ax03.enabled
+             ? plane->ax03.data_size_B + plane->ax03.meta_size_B
+             : plane->layout.size_B;
+}
+
+/* AX03 video imports with DRM_FORMAT_MOD_APPLE_INTERCHANGE. */
+struct brl_device;
+struct brl_device_memory;
 struct brl_cmd_buffer;
+bool brl_ax03_format(const struct agx_device *dev, VkFormat format);
+VkFormatFeatureFlags2 brl_ax03_features(VkFormatFeatureFlags2 optimal);
+bool brl_ax03_supported(const struct agx_device *dev, VkFormat format,
+                       VkImageType type, VkImageCreateFlags flags,
+                       VkImageUsageFlags usage);
+VkResult brl_ax03_image_init(
+   struct brl_device *dev, struct brl_image *image, const VkImageCreateInfo *info,
+   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_info);
+VkResult brl_ax03_image_create_shadow(struct brl_device *dev,
+                                     struct brl_image *image);
+void brl_ax03_image_finish(struct brl_device *dev, struct brl_image *image);
+bool brl_ax03_plane_bind(struct brl_image_plane *plane,
+                        struct brl_device_memory *mem,
+                        uint64_t memory_offset_B);
+bool brl_ax03_barrier_acquires(const struct brl_cmd_buffer *cmd,
+                              const VkImageMemoryBarrier2 *bar);
+void brl_ax03_record_decode(struct brl_cmd_buffer *cmd, struct brl_image *image);
+
 void brl_clear_image(struct brl_cmd_buffer *cmd, struct brl_image *image,
                     enum pipe_format view_format, const uint32_t *clear_value,
                     const VkImageSubresourceRange *range, bool whole_3d);
+void brl_init_zero_compressed_image(struct brl_cmd_buffer *cmd,
+                                   struct brl_image *image,
+                                   const VkImageSubresourceRange *range);
+enum pipe_format brl_canonical_copy_format_pipe(enum pipe_format fmt);

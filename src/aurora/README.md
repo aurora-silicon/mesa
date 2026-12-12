@@ -98,8 +98,9 @@ cases), so cases outside them have no expectation yet.
 
 ## Borealis compared with upstream asahi
 
-What the data shows today (aurora-wip `3f1c2bc3` against upstream Mesa `ab0ab2209c4e`, the copy in
-`src/asahi`):
+The following measurements compare the November 26, 2026 snapshot of
+`aurora-wip` at `3f1c2bc3` with upstream Mesa at `ab0ab2209c4e`.
+See `UPSTREAM` for the revision currently stored in `src/asahi`.
 
 - **GPUs.** Upstream knows G13 and G14 (M1, M2: `AGX_CHIP_G13G/G13X/G14G/G14X`). These trees add
   G15 (M3), G16 (M4), G17 (M5, and the A18 Pro's G17P) and G18 (M6), 23 chip entries in total.

@@ -66,6 +66,16 @@ brl_g17p_cprog_mismatch(const struct agx_shader_part *a,
  * draw on the GPU, reading the buffer when the draw executes, instead of
  * once per pixel. A program whose constant program is the API shader's keeps
  * the API shader's layout. */
+/* A zero fragment count means the main is sample-count independent. The
+ * epilog and the combined program still use the actual raster sample count.
+ */
+static inline unsigned
+brl_inline_blend_samples(unsigned main_samples, unsigned epilog_samples)
+{
+   const unsigned samples = epilog_samples ? epilog_samples : 1;
+   return main_samples && main_samples != samples ? 0 : samples;
+}
+
 static inline bool
 brl_g17p_inline_blend_own_layout(const struct agx_shader_part *api,
                                 const struct agx_shader_part *part)
@@ -79,4 +89,35 @@ brl_g17p_inline_blend_own_layout(const struct agx_shader_part *api,
       return false;
 
    return !api->info.has_preamble || brl_g17p_cprog_mismatch(api, part);
+}
+
+/* Whether an inline-blend program that keeps the API shader's layout reads
+ * only uniforms the API shader's compile records as read
+ * (agx3_main_uses_root_uniform, agx3_preamble_uses_root_uniform,
+ * agx3_uniform_halfs). The program may read any uniform of the API shader's
+ * window (brl_g17p_mono_layout_mismatch()): without the API main's
+ * uniform-DMA span, it loads those values through the root descriptor
+ * itself. Otherwise the draw must not leave out root ranges because the API
+ * shader does not read them (brl_g17p_graphics_uniform_ranges()). */
+static inline bool
+brl_g17p_inline_blend_reads_recorded(const struct agx_shader_info *api,
+                                    const struct agx_shader_info *part)
+{
+   if (!api->agx3_root_uniform_usage_valid ||
+       !part->agx3_root_uniform_usage_valid ||
+       (part->agx3_main_uses_root_uniform &&
+        !api->agx3_main_uses_root_uniform) ||
+       (part->agx3_preamble_uses_root_uniform &&
+        !api->agx3_preamble_uses_root_uniform))
+      return false;
+
+   if (!api->agx3_uniform_halfs_valid)
+      return true;
+   if (!part->agx3_uniform_halfs_valid)
+      return false;
+   for (unsigned i = 0; i < AGX3_CPROG_INPUT_WORDS; ++i) {
+      if (part->agx3_uniform_halfs[i] & ~api->agx3_uniform_halfs[i])
+         return false;
+   }
+   return true;
 }

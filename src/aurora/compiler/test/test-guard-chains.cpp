@@ -317,7 +317,7 @@ TEST(GuardChains, FuseRejectsVectorInnerPhiReadByScalarSuffix)
 
 TEST(GuardChains, NegativeControlRejectsSideEffectsAndVolatile)
 {
-   for (unsigned mode = 0; mode < 2; ++mode) {
+   for (unsigned mode = 0; mode < 3; ++mode) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "neg-fuse");
       nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
@@ -327,9 +327,10 @@ TEST(GuardChains, NegativeControlRejectsSideEffectsAndVolatile)
       nir_def *zero = nir_imm_float(&b, 0.0f);
 
       nir_push_if(&b, nir_ult(&b, tid, nir_imm_int(&b, 16)));
-      nir_def *val = make_load_global(
-         &b, 1, 32, addr, 4,
-         mode == 0 ? ACCESS_VOLATILE : (gl_access_qualifier)0);
+      const enum gl_access_qualifier acc =
+         mode == 0 ? ACCESS_VOLATILE
+                   : (mode == 2 ? ACCESS_COHERENT : (gl_access_qualifier)0);
+      nir_def *val = make_load_global(&b, 1, 32, addr, 4, acc);
       if (mode == 1)
          make_store_global(&b, val, addr, 4);
       nir_push_if(&b, nir_flt(&b, val, nir_imm_float(&b, 1.0f)));
@@ -340,7 +341,7 @@ TEST(GuardChains, NegativeControlRejectsSideEffectsAndVolatile)
 
       make_store_global(&b, nir_if_phi(&b, ir, zero), addr, 4);
 
-      EXPECT_FALSE(agx_nir_opt_guard_chains(b.shader));
+      EXPECT_FALSE(agx_nir_opt_guard_chains(b.shader)) << "mode=" << mode;
       nir_validate_shader(b.shader, "after neg-fuse");
       ralloc_free(b.shader);
    }
@@ -898,8 +899,356 @@ TEST(GuardChains, CoalesceFloatThreshTreeVariantsAndRefusals)
       nir_block *entry = nir_start_block(nir_shader_get_entrypoint(b.shader));
       EXPECT_EQ(count_alu_op_in_block(entry, nir_op_bcsel), 3u);
       EXPECT_EQ(count_alu_op_in_block(entry, nir_op_fadd), 0u);
+      /* Only the original hoisted neg_thr fneg remains; no double-fneg emitted. */
+      EXPECT_EQ(count_alu_op_in_block(entry, nir_op_fneg), 1u);
       ralloc_free(b.shader);
    }
+}
+
+/* Eight adjacent guarded ifs coalesce into one outer fast-path guard with a
+ * 7-bcsel balanced float-threshold tree, and a compact-prefix guarded loop
+ * unrolls by 8 (while >2 unconditional dwords/iter or unguarded bodies stay 4). */
+TEST(GuardChains, CoalescesEightGuardedIfsAndCompactPrefixLoopUnrollsByEight)
+{
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "coalesce-8");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *thr = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *neg_thr = nir_fneg(&b, thr);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+
+      nir_def *vals[8];
+      nir_def *conds[8];
+      for (unsigned k = 0; k < 8; ++k) {
+         nir_def *idx = nir_iadd_imm(&b, tid, 32 * k);
+         nir_def *addr =
+            nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, idx), 2));
+         vals[k] = make_load_global(&b, 1, 32, addr, 4, (gl_access_qualifier)0);
+         nir_def *diff = nir_fadd(&b, vals[k], neg_thr);
+         conds[k] = nir_inot(&b, nir_fge(&b, diff, zero));
+      }
+
+      nir_def *acc = nir_imm_float(&b, 0.0f);
+      for (unsigned k = 0; k < 8; ++k) {
+         nir_push_if(&b, conds[k]);
+         nir_def *r = nir_fadd(&b, acc, nir_frsq(&b, vals[k]));
+         nir_pop_if(&b, NULL);
+         acc = nir_if_phi(&b, r, acc);
+      }
+      make_store_global(
+         &b, acc, nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2)),
+         4);
+
+      EXPECT_TRUE(agx_nir_opt_guard_chains(b.shader));
+      nir_validate_shader(b.shader, "after coalesce-8");
+      EXPECT_EQ(count_ifs(b.shader), 9u);
+      nir_block *entry = nir_start_block(nir_shader_get_entrypoint(b.shader));
+      EXPECT_EQ(count_alu_op_in_block(entry, nir_op_bcsel), 7u);
+      EXPECT_EQ(count_alu_op_in_block(entry, nir_op_fadd), 0u);
+      ralloc_free(b.shader);
+   }
+
+   auto run_loop_unroll = [](bool nested_if, unsigned top_load_comps) -> unsigned {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "guarded-unroll8");
+      b.shader->info.workgroup_size[0] = 32;
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *base2 = agx_test_load_preamble(&b, 1, 64, 4);
+      nir_def *n = agx_test_load_preamble(&b, 1, 32, 8);
+      nir_def *thr = agx_test_load_preamble(&b, 1, 32, 10);
+      nir_def *one = nir_imm_float(&b, 1.0f);
+
+      nir_variable *iv_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "iv");
+      nir_variable *acc_var =
+         nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+      nir_store_var(&b, iv_var, tid, 1);
+      nir_store_var(&b, acc_var, nir_imm_float(&b, 0.0f), 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *iv = nir_load_var(&b, iv_var);
+      nir_break_if(&b, nir_uge(&b, iv, n));
+      nir_def *addr =
+         nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, iv), 4));
+      nir_def *v = make_load_global(&b, top_load_comps, 32, addr, 4,
+                                    (gl_access_qualifier)0);
+      nir_def *x = nir_channel(&b, v, 0);
+      if (nested_if)
+         nir_push_if(&b, nir_flt(&b, x, thr));
+      nir_def *addr2 =
+         nir_iadd(&b, base2, nir_ishl_imm(&b, nir_u2u64(&b, iv), 3));
+      nir_def *v2 =
+         make_load_global(&b, 2, 32, addr2, 8, (gl_access_qualifier)0);
+      nir_def *v2x = nir_channel(&b, v2, 0);
+      nir_def *v2y = nir_channel(&b, v2, 1);
+      nir_def *t = nir_frsq(&b, x);
+      for (unsigned i = 0; i < 32; ++i)
+         t = nir_ffma(&b, t, (i & 1) ? v2y : v2x, one);
+      nir_store_var(&b, acc_var, nir_fadd(&b, nir_load_var(&b, acc_var), t), 1);
+      if (nested_if)
+         nir_pop_if(&b, NULL);
+      nir_store_var(&b, iv_var, nir_iadd_imm(&b, iv, 32), 1);
+      nir_pop_loop(&b, loop);
+
+      make_store_global(
+         &b, nir_load_var(&b, acc_var),
+         nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2)), 4);
+      nir_lower_vars_to_ssa(b.shader);
+      unsigned widest = 0;
+      EXPECT_TRUE(agx_nir_unroll_runtime_loops(b.shader, 8, 320, &widest));
+      nir_validate_shader(b.shader, "after guarded-unroll8");
+      ralloc_free(b.shader);
+      return widest;
+   };
+
+   /* Positive: compact guarded prefix (2 top-level dwords, ~48 total instrs) -> 8x. */
+   EXPECT_EQ(run_loop_unroll(true, 2), 8u);
+   /* Negative control: >2 unconditional top-level loaded dwords/iter stays at 4x. */
+   EXPECT_EQ(run_loop_unroll(true, 3), 4u);
+   /* Negative control: same size without a nested if stays at 4x. */
+   EXPECT_EQ(run_loop_unroll(false, 2), 4u);
+}
+
+TEST(GuardChains, CoalesceDoesNotSinkEscapingPhiInitIntoOuterThen)
+{
+   /* Case 0: relax_ine_conjunction drops `neq` from the outer guard, while
+    * `neq` is also the all-false initial value of an escaping phi.
+    * Case 1: try_build_float_thresh_tree replaces `conds[0..2]` in the outer
+    * guard, while `conds[0]` is also the all-false initial value of an
+    * escaping phi.
+    * In both cases, sinking superseded condition ALU before creating the outer
+    * merge phis moves the all-false value into `outer->then_list`, breaking
+    * SSA dominance on the `outer_else` phi edge. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "coalesce-sink-phi-init");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *wid = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *thr = agx_test_load_preamble(&b, 1, 32, 4);
+
+      const unsigned k = mode == 0 ? 2u : 3u;
+      nir_def *vals[3];
+      nir_def *conds[3];
+      nir_def *init_bool = NULL;
+
+      if (mode == 0) {
+         nir_def *neq = nir_ine(&b, tid, wid);
+         init_bool = neq;
+         for (unsigned i = 0; i < k; ++i) {
+            nir_def *idx = nir_iadd_imm(&b, tid, 32 * i);
+            nir_def *addr =
+               nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, idx), 2));
+            vals[i] =
+               make_load_global(&b, 1, 32, addr, 4, (gl_access_qualifier)0);
+            conds[i] = nir_iand(&b, neq, nir_flt(&b, vals[i], thr));
+         }
+      } else {
+         for (unsigned i = 0; i < k; ++i) {
+            nir_def *idx = nir_iadd_imm(&b, tid, 32 * i);
+            nir_def *addr =
+               nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, idx), 2));
+            vals[i] =
+               make_load_global(&b, 1, 32, addr, 4, (gl_access_qualifier)0);
+            conds[i] = nir_flt(&b, vals[i], thr);
+         }
+         init_bool = conds[0];
+      }
+
+      nir_def *flag = init_bool;
+      for (unsigned i = 0; i < k; ++i) {
+         nir_push_if(&b, conds[i]);
+         nir_def *r = nir_flt(&b, nir_frsq(&b, vals[i]), thr);
+         nir_pop_if(&b, NULL);
+         flag = nir_if_phi(&b, r, flag);
+      }
+
+      make_store_global(
+         &b, nir_b2i32(&b, flag),
+         nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2)), 4);
+
+      EXPECT_TRUE(agx_nir_opt_guard_chains(b.shader)) << "mode=" << mode;
+      nir_validate_shader(b.shader, "after coalesce-sink-phi-init");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(GuardChains, SkipsUnreachableGuardRegions)
+{
+   /* Case 0: unreachable adjacent ifs where if[1]'s condition references a def
+    * from inside if[0]'s then arm (valid NIR because unreachable blocks are
+    * vacuously dominated).
+    * Case 1: unreachable nested guard (try_fuse_nested_guard).
+    * Case 2: unreachable hoistable block across a pure if. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "unreachable-guards");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *thr = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+
+      /* Terminate both arms of an if inside a loop with `break` so the merge
+       * block inside the loop is unreachable without ending in a jump itself
+       * (and remains valid for nir_divergence_analysis). */
+      nir_loop *loop = nir_push_loop(&b);
+      nir_push_if(&b, nir_ult(&b, tid, nir_imm_int(&b, 16)));
+      nir_jump(&b, nir_jump_break);
+      nir_push_else(&b, NULL);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *addr0 =
+         nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2));
+      nir_def *addr1 =
+         nir_iadd(&b, base,
+                  nir_ishl_imm(&b, nir_u2u64(&b, nir_iadd_imm(&b, tid, 32)), 2));
+
+      if (mode == 0) {
+         nir_def *v0 =
+            make_load_global(&b, 1, 32, addr0, 4, (gl_access_qualifier)0);
+         nir_push_if(&b, nir_flt(&b, v0, thr));
+         nir_def *r0 = nir_frsq(&b, v0);
+         nir_def *inner_c = nir_flt(&b, r0, thr);
+         nir_pop_if(&b, NULL);
+         nir_def *a0 = nir_if_phi(&b, r0, zero);
+
+         nir_push_if(&b, inner_c);
+         nir_def *r1 = nir_fadd(&b, a0, nir_frsq(&b, v0));
+         nir_pop_if(&b, NULL);
+         nir_def *a1 = nir_if_phi(&b, r1, a0);
+         make_store_global(&b, a1, addr0, 4);
+      } else if (mode == 1) {
+         nir_push_if(&b, nir_ult(&b, tid, nir_imm_int(&b, 16)));
+         nir_def *v =
+            make_load_global(&b, 1, 32, addr0, 4, (gl_access_qualifier)0);
+         nir_push_if(&b, nir_flt(&b, v, thr));
+         nir_def *r = nir_frsq(&b, v);
+         nir_pop_if(&b, NULL);
+         nir_def *ir = nir_if_phi(&b, r, zero);
+         nir_pop_if(&b, NULL);
+         nir_def *res = nir_if_phi(&b, ir, zero);
+         make_store_global(&b, res, addr0, 4);
+      } else {
+         nir_def *v0 =
+            make_load_global(&b, 1, 32, addr0, 4, (gl_access_qualifier)0);
+         nir_push_if(&b, nir_flt(&b, v0, thr));
+         nir_def *r0 = nir_frsq(&b, v0);
+         nir_pop_if(&b, NULL);
+         nir_def *a0 = nir_if_phi(&b, r0, zero);
+
+         nir_def *v1 =
+            make_load_global(&b, 1, 32, addr1, 4, (gl_access_qualifier)0);
+         nir_push_if(&b, nir_flt(&b, v1, thr));
+         nir_def *r1 = nir_fadd(&b, a0, nir_frsq(&b, v1));
+         nir_pop_if(&b, NULL);
+         nir_def *a1 = nir_if_phi(&b, r1, a0);
+         make_store_global(&b, a1, addr0, 4);
+      }
+      nir_pop_loop(&b, loop);
+
+      nir_validate_shader(b.shader, "before unreachable-guards");
+      EXPECT_FALSE(agx_nir_opt_guard_chains(b.shader)) << "mode=" << mode;
+      nir_validate_shader(b.shader, "after unreachable-guards");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(GuardChains, DominatingSpeculativeLoadDoesNotSkipZeroPageRedirect)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "fuse-spec-dom");
+   b.shader->info.workgroup_size[0] = 32;
+
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *wid = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+   nir_def *pos_base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *out_base = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+
+   /* Dominating soft-fault / speculative load: its address is NOT guaranteed
+    * mapped, so it cannot prove a non-speculative guarded load fault-safe. */
+   nir_def *self_addr =
+      nir_iadd(&b, pos_base, nir_ishl_imm(&b, nir_u2u64(&b, wid), 2));
+   nir_def *self_pos =
+      make_load_global(&b, 1, 32, self_addr, 4, ACCESS_CAN_SPECULATE);
+
+   nir_push_if(&b, nir_ine(&b, tid, wid));
+   nir_def *j_addr =
+      nir_iadd(&b, pos_base, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2));
+   nir_def *j_pos =
+      make_load_global(&b, 1, 32, j_addr, 4, (gl_access_qualifier)0);
+   nir_push_if(&b, nir_flt(&b, j_pos, self_pos));
+   nir_def *r = nir_frsq(&b, j_pos);
+   nir_pop_if(&b, NULL);
+   nir_def *inner_r = nir_if_phi(&b, r, zero);
+   nir_pop_if(&b, NULL);
+
+   nir_def *res = nir_if_phi(&b, inner_r, zero);
+   make_store_global(
+      &b, res,
+      nir_iadd(&b, out_base, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2)), 4);
+
+   EXPECT_TRUE(agx_nir_opt_guard_chains(b.shader));
+   nir_validate_shader(b.shader, "after fuse-spec-dom");
+   EXPECT_EQ(count_ifs(b.shader), 1u);
+   EXPECT_TRUE(uses_zero_page_const(b.shader));
+   ralloc_free(b.shader);
+}
+
+TEST(GuardChains, FloatThreshFaddBiasUnwrapSkippedUnderFtz)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "coalesce-ftz-bias");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.float_controls_execution_mode =
+      FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *thr = agx_test_load_preamble(&b, 1, 32, 4);
+   nir_def *neg_thr = nir_fneg(&b, thr);
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+
+   nir_def *vals[3];
+   nir_def *conds[3];
+   for (unsigned k = 0; k < 3; ++k) {
+      nir_def *idx = nir_iadd_imm(&b, tid, 32 * k);
+      nir_def *addr =
+         nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, idx), 2));
+      vals[k] = make_load_global(&b, 1, 32, addr, 4, (gl_access_qualifier)0);
+      nir_def *diff = nir_fadd(&b, vals[k], neg_thr);
+      conds[k] = nir_inot(&b, nir_flt(&b, diff, zero));
+   }
+
+   nir_def *acc = nir_imm_float(&b, 0.0f);
+   for (unsigned k = 0; k < 3; ++k) {
+      nir_push_if(&b, conds[k]);
+      nir_def *r = nir_fadd(&b, acc, nir_frsq(&b, vals[k]));
+      nir_pop_if(&b, NULL);
+      acc = nir_if_phi(&b, r, acc);
+   }
+   make_store_global(
+      &b, acc, nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2)), 4);
+
+   EXPECT_TRUE(agx_nir_opt_guard_chains(b.shader));
+   nir_validate_shader(b.shader, "after coalesce-ftz-bias");
+   EXPECT_EQ(count_ifs(b.shader), 4u);
+   nir_block *entry = nir_start_block(nir_shader_get_entrypoint(b.shader));
+   /* Under FP32 FTZ, fadd(x, bias) can flush a negative subnormal to -0.0 so
+    * !(fadd(x, bias) < 0.0) is true while !(x < -bias) is false; the outer
+    * guard must keep the fadd results rather than unwrapping them. */
+   EXPECT_EQ(count_alu_op_in_block(entry, nir_op_fadd), 3u);
+   ralloc_free(b.shader);
 }
 
 } // namespace

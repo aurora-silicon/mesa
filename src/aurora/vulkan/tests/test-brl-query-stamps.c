@@ -3,24 +3,40 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "brl_buffer.h"
 #include "brl_cmd_buffer.h"
 #include "brl_device.h"
 #include "brl_entrypoints.h"
+#include "brl_physical_device.h"
 #include "brl_query_pool.h"
 #include "brl_queue.h"
 #include "vk_alloc.h"
+#include "vk_drm_syncobj.h"
 #include "vk_instance.h"
 #include "vk_physical_device.h"
+#include "vk_sync.h"
+#include "aurora/libagx/query.h"
 
 #undef NDEBUG
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
 #define MOCK_SYNCOBJ_MAX 128u
 static uint64_t mock_syncobj_points[MOCK_SYNCOBJ_MAX];
+static bool mock_syncobj_binary_signalled[MOCK_SYNCOBJ_MAX];
 static unsigned mock_syncobj_calls[MOCK_SYNCOBJ_MAX];
 static unsigned mock_syncobj_total_calls;
+
+struct mock_syncobj_transfer {
+   uint32_t dst_handle;
+   uint64_t dst_point;
+   uint32_t src_handle;
+   uint64_t src_point;
+};
+static struct mock_syncobj_transfer mock_transfers[32];
+static unsigned mock_transfer_count;
 
 int
 drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
@@ -37,12 +53,51 @@ drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
    return 0;
 }
 
+int
+drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
+               int64_t timeout_nsec, unsigned flags,
+               uint32_t *first_signaled)
+{
+   (void)fd;
+   (void)timeout_nsec;
+   (void)flags;
+   for (unsigned i = 0; i < num_handles; ++i) {
+      if (handles[i] == 0 || handles[i] >= MOCK_SYNCOBJ_MAX)
+         return -EINVAL;
+      if (!mock_syncobj_binary_signalled[handles[i]])
+         return -ETIME;
+   }
+   if (first_signaled)
+      *first_signaled = 0;
+   return 0;
+}
+
+int
+drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point,
+                   uint32_t src_handle, uint64_t src_point, uint32_t flags)
+{
+   (void)fd;
+   (void)flags;
+   if (mock_transfer_count < ARRAY_SIZE(mock_transfers)) {
+      mock_transfers[mock_transfer_count++] = (struct mock_syncobj_transfer){
+         .dst_handle = dst_handle,
+         .dst_point = dst_point,
+         .src_handle = src_handle,
+         .src_point = src_point,
+      };
+   }
+   return 0;
+}
+
 static void
 reset_mock_syncobj(void)
 {
    memset(mock_syncobj_points, 0, sizeof(mock_syncobj_points));
+   memset(mock_syncobj_binary_signalled, 0,
+          sizeof(mock_syncobj_binary_signalled));
    memset(mock_syncobj_calls, 0, sizeof(mock_syncobj_calls));
    mock_syncobj_total_calls = 0;
+   mock_transfer_count = 0;
 }
 
 static void
@@ -67,9 +122,971 @@ init_vdm_cs(struct brl_cs *cs)
    cs->type = BRL_CS_VDM;
 }
 
-int
-main(void)
+struct query_test_env {
+   struct vk_instance inst;
+   struct brl_physical_device pdev;
+   struct brl_device dev;
+};
+
+static void
+query_test_env_init(struct query_test_env *env, enum agx_chip chip)
 {
+   memset(env, 0, sizeof(*env));
+   env->inst.base.type = VK_OBJECT_TYPE_INSTANCE;
+   env->inst.base.client_visible = true;
+   list_inithead(&env->inst.debug_utils.callbacks);
+   mtx_init(&env->inst.debug_utils.callbacks_mutex, mtx_plain);
+   list_inithead(&env->inst.debug_report.callbacks);
+   mtx_init(&env->inst.debug_report.callbacks_mutex, mtx_plain);
+   env->pdev.vk.instance = &env->inst;
+   env->dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   env->dev.vk.base.device = &env->dev.vk;
+   env->dev.vk.physical = &env->pdev.vk;
+   env->dev.vk.alloc = *vk_default_allocator();
+   list_inithead(&env->dev.vk.queues);
+   env->dev.dev.fd = -1;
+   env->dev.dev.chip = chip;
+}
+
+static void
+query_test_env_fini(struct query_test_env *env)
+{
+   mtx_destroy(&env->inst.debug_report.callbacks_mutex);
+   mtx_destroy(&env->inst.debug_utils.callbacks_mutex);
+}
+
+static void
+check_results_bounds(void)
+{
+   struct query_test_env env;
+   query_test_env_init(&env, AGX_CHIP_G13G);
+
+   /* 2-query XFB pool (2 u64 reports per query): 8B avail + 32B reports = 40B. */
+   alignas(8) uint8_t pool_mem[64];
+   memset(pool_mem, 0, sizeof(pool_mem));
+   uint32_t *avail = (uint32_t *)pool_mem;
+   avail[0] = 1;
+   avail[1] = 1;
+   uint64_t *reports = (uint64_t *)(pool_mem + 8);
+   reports[0] = 11;
+   reports[1] = 22;
+   reports[2] = 33;
+   reports[3] = 44;
+
+   struct brl_query_pool pool;
+   memset(&pool, 0, sizeof(pool));
+   pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   pool.vk.query_type = VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
+   pool.vk.query_count = 2;
+   pool.query_start = 8;
+   pool.query_stride = 16;
+   pool.bo_map = pool_mem;
+
+   /* Valid read of both queries succeeds and returns expected values. */
+   uint64_t ok_out[4] = {0};
+   assert(brl_GetQueryPoolResults(
+             brl_device_to_handle(&env.dev), brl_query_pool_to_handle(&pool),
+             0, 2, sizeof(ok_out), ok_out, 16, VK_QUERY_RESULT_64_BIT) ==
+          VK_SUCCESS);
+   assert(ok_out[0] == 11 && ok_out[1] == 22 &&
+          ok_out[2] == 33 && ok_out[3] == 44);
+
+   /* Undersized dataSize (< 16-byte tuple) must fail without overwriting tail. */
+   uint8_t small_out[32];
+   memset(small_out, 0xaa, sizeof(small_out));
+   VkResult res = brl_GetQueryPoolResults(
+      brl_device_to_handle(&env.dev), brl_query_pool_to_handle(&pool),
+      0, 1, 8, small_out, 16, VK_QUERY_RESULT_64_BIT);
+   assert(res != VK_SUCCESS && res != VK_NOT_READY);
+   for (unsigned i = 0; i < sizeof(small_out); ++i)
+      assert(small_out[i] == 0xaa);
+
+   /* Stride pushing second query past dataSize (and 64-bit stride wraparound). */
+   memset(small_out, 0xbb, sizeof(small_out));
+   res = brl_GetQueryPoolResults(
+      brl_device_to_handle(&env.dev), brl_query_pool_to_handle(&pool),
+      0, 2, 24, small_out, 16, VK_QUERY_RESULT_64_BIT);
+   assert(res != VK_SUCCESS && res != VK_NOT_READY);
+   for (unsigned i = 0; i < sizeof(small_out); ++i)
+      assert(small_out[i] == 0xbb);
+
+   res = brl_GetQueryPoolResults(
+      brl_device_to_handle(&env.dev), brl_query_pool_to_handle(&pool),
+      0, 2, sizeof(small_out), small_out, (UINT64_MAX / 2) + 8,
+      VK_QUERY_RESULT_64_BIT);
+   assert(res != VK_SUCCESS && res != VK_NOT_READY);
+
+   /* Out-of-bounds query range and 32-bit firstQuery + queryCount wraparound. */
+   res = brl_GetQueryPoolResults(
+      brl_device_to_handle(&env.dev), brl_query_pool_to_handle(&pool),
+      2, 1, sizeof(ok_out), ok_out, 16, VK_QUERY_RESULT_64_BIT);
+   assert(res != VK_SUCCESS && res != VK_NOT_READY);
+
+   res = brl_GetQueryPoolResults(
+      brl_device_to_handle(&env.dev), brl_query_pool_to_handle(&pool),
+      UINT32_MAX, 2, sizeof(ok_out), ok_out, 16, VK_QUERY_RESULT_64_BIT);
+   assert(res != VK_SUCCESS && res != VK_NOT_READY);
+
+   /* NULL pData with nonzero queryCount must fail cleanly instead of crashing. */
+   res = brl_GetQueryPoolResults(
+      brl_device_to_handle(&env.dev), brl_query_pool_to_handle(&pool),
+      0, 1, 16, NULL, 16, VK_QUERY_RESULT_64_BIT);
+   assert(res != VK_SUCCESS && res != VK_NOT_READY);
+
+   /* Unmapped pool (bo_map == NULL) must fail cleanly instead of deref NULL. */
+   pool.bo_map = NULL;
+   res = brl_GetQueryPoolResults(
+      brl_device_to_handle(&env.dev), brl_query_pool_to_handle(&pool),
+      0, 1, sizeof(ok_out), ok_out, 16, VK_QUERY_RESULT_64_BIT);
+   assert(res != VK_SUCCESS && res != VK_NOT_READY);
+
+   query_test_env_fini(&env);
+}
+
+static void
+check_reset_oob(void)
+{
+   struct query_test_env env;
+   query_test_env_init(&env, AGX_CHIP_G13G);
+
+   /* 2-query timestamp pool: 16B reports followed by 16B canary. */
+   alignas(8) uint8_t pool_mem[32];
+   memset(pool_mem, 0xcc, sizeof(pool_mem));
+
+   struct brl_query_pool pool;
+   memset(&pool, 0, sizeof(pool));
+   pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   pool.vk.query_type = VK_QUERY_TYPE_TIMESTAMP;
+   pool.vk.query_count = 2;
+   pool.query_start = 0;
+   pool.query_stride = 8;
+   pool.bo_map = pool_mem;
+
+   /* Out-of-bounds and wrapping resets must be rejected without touching canaries. */
+   brl_ResetQueryPool(brl_device_to_handle(&env.dev),
+                     brl_query_pool_to_handle(&pool), 2, 1);
+   brl_ResetQueryPool(brl_device_to_handle(&env.dev),
+                     brl_query_pool_to_handle(&pool), 1, 2);
+   brl_ResetQueryPool(brl_device_to_handle(&env.dev),
+                     brl_query_pool_to_handle(&pool), UINT32_MAX, 2);
+   for (unsigned i = 0; i < sizeof(pool_mem); ++i)
+      assert(pool_mem[i] == 0xcc);
+
+   /* Valid reset updates only [0, 16) and preserves canary [16, 32). */
+   brl_ResetQueryPool(brl_device_to_handle(&env.dev),
+                     brl_query_pool_to_handle(&pool), 0, 2);
+   for (unsigned i = 0; i < 16; ++i)
+      assert(pool_mem[i] == 0xff);
+   for (unsigned i = 16; i < 32; ++i)
+      assert(pool_mem[i] == 0xcc);
+
+   query_test_env_fini(&env);
+}
+
+static void
+check_begin_indexed_oob(void)
+{
+   struct query_test_env env;
+   query_test_env_init(&env, AGX_CHIP_G13G);
+
+   struct agx_va fake_va = {.addr = 0x100000};
+   struct agx_bo fake_bo;
+   memset(&fake_bo, 0, sizeof(fake_bo));
+   fake_bo.va = &fake_va;
+
+   struct brl_query_pool xfb_pool;
+   memset(&xfb_pool, 0, sizeof(xfb_pool));
+   xfb_pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   xfb_pool.vk.query_type = VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
+   xfb_pool.vk.query_count = 2;
+   xfb_pool.query_start = 8;
+   xfb_pool.query_stride = 16;
+   xfb_pool.bo = &fake_bo;
+
+   struct brl_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(cmd);
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &env.dev.vk;
+   const uint64_t canary = UINT64_C(0xdeadbeefcafebabe);
+   cmd->state.gfx.prims_generated_query[0] = canary;
+
+   /* Stream index 4 is out of bounds for xfb_query[4] and would overwrite
+    * prims_generated_query[0] immediately after it in brl_graphics_state. */
+   brl_CmdBeginQueryIndexedEXT(brl_cmd_buffer_to_handle(cmd),
+                              brl_query_pool_to_handle(&xfb_pool), 0, 0, 4);
+   assert(cmd->state.gfx.prims_generated_query[0] == canary);
+   assert(vk_command_buffer_has_error(&cmd->vk));
+
+   /* Out-of-bounds query index must also fail cleanly with command buffer error. */
+   memset(cmd, 0, sizeof(*cmd));
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &env.dev.vk;
+   brl_CmdBeginQueryIndexedEXT(brl_cmd_buffer_to_handle(cmd),
+                              brl_query_pool_to_handle(&xfb_pool), 2, 0, 0);
+   assert(cmd->state.gfx.xfb_query[0] == 0);
+   assert(vk_command_buffer_has_error(&cmd->vk));
+
+   free(cmd);
+   query_test_env_fini(&env);
+}
+
+static void
+check_copy_agx2_bounds(void)
+{
+   struct query_test_env env;
+   query_test_env_init(&env, AGX_CHIP_G13G);
+
+   /* Unsupported queryType at creation must return an error, not UNREACHABLE(). */
+   VkQueryPool bad_pool = VK_NULL_HANDLE;
+   VkQueryPoolCreateInfo bad_ci = {
+      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = (VkQueryType)999,
+      .queryCount = 1,
+   };
+   assert(brl_CreateQueryPool(brl_device_to_handle(&env.dev), &bad_ci, NULL,
+                             &bad_pool) == VK_ERROR_FEATURE_NOT_PRESENT);
+   assert(bad_pool == VK_NULL_HANDLE);
+
+   struct agx_va fake_va = {.addr = 0x200000};
+   struct agx_bo fake_bo;
+   memset(&fake_bo, 0, sizeof(fake_bo));
+   fake_bo.va = &fake_va;
+
+   struct brl_query_pool pool;
+   memset(&pool, 0, sizeof(pool));
+   pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   pool.vk.query_type = VK_QUERY_TYPE_TIMESTAMP;
+   pool.vk.query_count = 2;
+   pool.query_start = 0;
+   pool.query_stride = 8;
+   pool.bo = &fake_bo;
+
+   struct brl_buffer dst_buf;
+   memset(&dst_buf, 0, sizeof(dst_buf));
+   dst_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   dst_buf.vk.size = 16;
+   dst_buf.vk.device_address = 0x300000;
+
+   struct brl_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(cmd);
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &env.dev.vk;
+
+   /* Destination span (dstOffset=8 + 2*8 = 24 > 16) on AGX2 must set cmd error
+    * before touching any control stream. */
+   brl_CmdCopyQueryPoolResults(brl_cmd_buffer_to_handle(cmd),
+                              brl_query_pool_to_handle(&pool), 0, 2,
+                              brl_buffer_to_handle(&dst_buf), 8, 8,
+                              VK_QUERY_RESULT_64_BIT);
+   assert(vk_command_buffer_has_error(&cmd->vk));
+
+   /* Out-of-bounds query range on AGX2 copy must set cmd error. */
+   memset(cmd, 0, sizeof(*cmd));
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &env.dev.vk;
+   brl_CmdCopyQueryPoolResults(brl_cmd_buffer_to_handle(cmd),
+                              brl_query_pool_to_handle(&pool), 2, 1,
+                              brl_buffer_to_handle(&dst_buf), 0, 8,
+                              VK_QUERY_RESULT_64_BIT);
+   assert(vk_command_buffer_has_error(&cmd->vk));
+
+   /* Out-of-bounds AGX2 GPU reset must set cmd error before acquiring a CS. */
+   memset(cmd, 0, sizeof(*cmd));
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &env.dev.vk;
+   brl_CmdResetQueryPool(brl_cmd_buffer_to_handle(cmd),
+                        brl_query_pool_to_handle(&pool), 2, 1);
+   assert(vk_command_buffer_has_error(&cmd->vk));
+
+   free(cmd);
+   query_test_env_fini(&env);
+}
+
+static void
+check_victim_not_ready(void)
+{
+   struct query_test_env env;
+   query_test_env_init(&env, AGX_CHIP_G17S);
+
+   uint64_t slot = LIBAGX_QUERY_UNAVAILABLE;
+   struct brl_query_pool pool;
+   memset(&pool, 0, sizeof(pool));
+   pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   pool.vk.query_type = VK_QUERY_TYPE_TIMESTAMP;
+   pool.vk.query_count = 1;
+   pool.query_start = 0;
+   pool.query_stride = 8;
+   pool.bo_map = &slot;
+
+   /* On M5 with all queues idle, an unavailable query fails as a recovery
+    * victim (*never = true). Without VK_QUERY_RESULT_PARTIAL_BIT,
+    * vkGetQueryPoolResults must return VK_NOT_READY, not VK_SUCCESS. */
+   uint64_t out[2] = {0x5555555555555555ull, 0x5555555555555555ull};
+   VkResult res = brl_GetQueryPoolResults(
+      brl_device_to_handle(&env.dev), brl_query_pool_to_handle(&pool), 0, 1,
+      sizeof(out), out, sizeof(out),
+      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT |
+         VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+   assert(res == VK_NOT_READY);
+   assert(out[0] == 0 && out[1] == 0);
+
+   /* With VK_QUERY_RESULT_PARTIAL_BIT explicitly requested, VK_SUCCESS is kept. */
+   out[0] = out[1] = 0x5555555555555555ull;
+   res = brl_GetQueryPoolResults(
+      brl_device_to_handle(&env.dev), brl_query_pool_to_handle(&pool), 0, 1,
+      sizeof(out), out, sizeof(out),
+      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT |
+         VK_QUERY_RESULT_PARTIAL_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+   assert(res == VK_SUCCESS);
+   assert(out[0] == 0 && out[1] == 0);
+
+   /* Multi-query range: query 0 is a recovery victim (status = VK_NOT_READY),
+    * followed by query 1 which waits via oq_submit / wait_for_available and
+    * becomes ready (available = true). Loop-accumulated VK_NOT_READY must not
+    * be overwritten by VK_SUCCESS from query 1's wait path. */
+   uint64_t slots[2] = {LIBAGX_QUERY_UNAVAILABLE, 0x1234ull};
+   struct brl_oq_submit oq_sub[2] = {0};
+   struct brl_query_pool pool2;
+   memset(&pool2, 0, sizeof(pool2));
+   pool2.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   pool2.vk.query_type = VK_QUERY_TYPE_TIMESTAMP;
+   pool2.vk.query_count = 2;
+   pool2.query_start = 0;
+   pool2.query_stride = 8;
+   pool2.bo_map = slots;
+   pool2.oq_submit = oq_sub;
+
+   uint64_t out2[4] = {0x55, 0x55, 0x55, 0x55};
+   res = brl_GetQueryPoolResults(
+      brl_device_to_handle(&env.dev), brl_query_pool_to_handle(&pool2), 0, 2,
+      sizeof(out2), out2, sizeof(uint64_t) * 2,
+      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT |
+         VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+   assert(res == VK_NOT_READY);
+   assert(out2[0] == 0 && out2[1] == 0);
+   assert(out2[2] == 0x1234ull && out2[3] == 1);
+
+   query_test_env_fini(&env);
+}
+
+static void
+init_pure_ts_qreset_cmd(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
+                        struct brl_device *dev, struct brl_query_pool *pool,
+                        uint32_t first_query, uint32_t query_count)
+{
+   memset(cmd, 0, sizeof(*cmd));
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &dev->vk;
+   list_inithead(&cmd->control_streams);
+
+   init_cdm_cs(cs);
+   cs->cmd = cmd;
+   cs->sync.kind = BRL_SYNC_QRESET;
+   cs->query_access = true;
+   cs->stats.cmds = 1;
+   cs->stats.calls = 0;
+   cs->stats.query_reset_dispatches = 1;
+   cs->stats.query_reset_queries = query_count;
+   list_addtail(&cs->node, &cmd->control_streams);
+
+   cmd->sync.has_gpu_query_reset = true;
+   cmd->ts_qreset_inline[0] = (struct brl_ts_query_reset){
+      .pool = pool,
+      .first_query = first_query,
+      .query_count = query_count,
+   };
+   cmd->ts_qreset_inline_count = 1;
+}
+
+static VkResult
+mock_sync_init(struct vk_device *vk, struct vk_sync *sync,
+               uint64_t initial_value)
+{
+   struct vk_drm_syncobj *so = container_of(sync, struct vk_drm_syncobj, base);
+   if (sync->flags & VK_SYNC_IS_TIMELINE)
+      mock_syncobj_points[so->syncobj] = initial_value;
+   else
+      mock_syncobj_binary_signalled[so->syncobj] = initial_value != 0;
+   return VK_SUCCESS;
+}
+
+static VkResult
+mock_sync_signal(struct vk_device *vk, struct vk_sync *sync, uint64_t value)
+{
+   struct vk_drm_syncobj *so = container_of(sync, struct vk_drm_syncobj, base);
+   if (sync->flags & VK_SYNC_IS_TIMELINE)
+      mock_syncobj_points[so->syncobj] = value;
+   else
+      mock_syncobj_binary_signalled[so->syncobj] = true;
+   return VK_SUCCESS;
+}
+
+static VkResult
+mock_sync_reset(struct vk_device *vk, struct vk_sync *sync)
+{
+   struct vk_drm_syncobj *so = container_of(sync, struct vk_drm_syncobj, base);
+   mock_syncobj_binary_signalled[so->syncobj] = false;
+   return VK_SUCCESS;
+}
+
+static void
+check_host_qreset_elision(void)
+{
+   static const struct vk_sync_type base_sync_type = {
+      .size = sizeof(struct vk_drm_syncobj),
+      .features = VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_TIMELINE |
+                  VK_SYNC_FEATURE_GPU_WAIT | VK_SYNC_FEATURE_CPU_WAIT |
+                  VK_SYNC_FEATURE_CPU_SIGNAL | VK_SYNC_FEATURE_CPU_RESET |
+                  VK_SYNC_FEATURE_WAIT_ANY,
+      .init = mock_sync_init,
+      .finish = vk_drm_syncobj_finish,
+      .signal = mock_sync_signal,
+      .reset = mock_sync_reset,
+   };
+
+   struct query_test_env env;
+   query_test_env_init(&env, AGX_CHIP_G17S);
+   env.dev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS |
+                                 DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+   env.pdev.syncobj_base_type = base_sync_type;
+   env.pdev.syncobj_sync_type = base_sync_type;
+   brl_gpu_waits_wrap_type(&env.pdev.syncobj_sync_type,
+                          &env.pdev.syncobj_base_type);
+   brl_query_stamps_init(&env.dev);
+   brl_gpu_waits_init(&env.dev);
+
+   reset_mock_syncobj();
+   struct brl_queue q1, q2;
+   init_fake_queue(&q1, 1, 10);
+   q1.drm.timeline_value = 15;
+   q1.drm.empty_wait_syncobj = 3;
+   init_fake_queue(&q2, 2, 20);
+   q2.drm.timeline_value = 25;
+   q2.drm.empty_wait_syncobj = 4;
+   mock_syncobj_points[1] = 10;
+   mock_syncobj_points[2] = 20;
+
+   alignas(8) uint64_t ts_slots[4] = {0x1111, 0x2222, 0x3333, 0x4444};
+   struct brl_query_pool ts_pool;
+   memset(&ts_pool, 0, sizeof(ts_pool));
+   ts_pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   ts_pool.vk.query_type = VK_QUERY_TYPE_TIMESTAMP;
+   ts_pool.vk.query_count = 4;
+   ts_pool.query_start = 0;
+   ts_pool.query_stride = sizeof(uint64_t);
+   ts_pool.handle = 42;
+   ts_pool.bo_map = ts_slots;
+
+   struct brl_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(cmd);
+   struct brl_cs cs;
+   init_pure_ts_qreset_cmd(cmd, &cs, &env.dev, &ts_pool, 1, 2);
+   assert(brl_cmd_is_pure_ts_qreset(cmd));
+
+   /* 1. Idle pool, no waits -> host-zeroes [1..3) and elides GPU kick. */
+   struct vk_command_buffer *cbs[1] = {&cmd->vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = cbs,
+   };
+   unsigned elided = 0;
+   bool untouched = true;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1 && !untouched);
+   assert(ts_slots[0] == 0x1111);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE);
+   assert(ts_slots[2] == LIBAGX_QUERY_UNAVAILABLE);
+   assert(ts_slots[3] == 0x4444);
+
+   /* 2. Pending GPU timestamp write on same range -> falls back to GPU (WAW). */
+   ts_slots[1] = 0xaaaa;
+   ts_slots[2] = 0xbbbb;
+   struct brl_cs stamp_prod;
+   init_cdm_cs(&stamp_prod);
+   stamp_prod.timestamp.end = (struct agx_timestamp_req){
+      .handle = 42,
+      .offset_B = 2 * sizeof(uint64_t),
+   };
+   brl_query_stamps_note_cs(&env.dev, &q2, 22, &stamp_prod);
+
+   enum brl_host_qreset_conflict reason = BRL_HOST_QRESET_OK;
+   assert(brl_query_stamps_host_reset_conflict(
+      &env.dev, cmd->ts_qreset_inline, 1, &reason));
+   assert(reason == BRL_HOST_QRESET_CONFLICT_STAMP);
+
+   elided = 99;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0xaaaa && ts_slots[2] == 0xbbbb);
+
+   /* Disjoint timestamp reset [0..1) on same pool still elides cleanly. */
+   struct brl_cmd_buffer *cmd0 = calloc(1, sizeof(*cmd0));
+   assert(cmd0);
+   struct brl_cs cs0;
+   init_pure_ts_qreset_cmd(cmd0, &cs0, &env.dev, &ts_pool, 0, 1);
+   struct vk_command_buffer *cbs0[1] = {&cmd0->vk};
+   struct vk_queue_submit submit0 = {
+      .command_buffer_count = 1,
+      .command_buffers = cbs0,
+   };
+   elided = 0;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &submit0, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[0] == LIBAGX_QUERY_UNAVAILABLE);
+   assert(ts_slots[1] == 0xaaaa && ts_slots[2] == 0xbbbb);
+
+   /* Once q2 retires point 22 (via drmSyncobjQuery), [1..3) elides again. */
+   mock_syncobj_points[2] = 22;
+   elided = 0;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE &&
+          ts_slots[2] == LIBAGX_QUERY_UNAVAILABLE);
+
+   /* 3. Pending GPU copy reading same range -> falls back to GPU (WAR). */
+   ts_slots[1] = 0xcccc;
+   ts_slots[2] = 0xdddd;
+   struct brl_cs copy_cs;
+   init_cdm_cs(&copy_cs);
+   copy_cs.query_access = true;
+   brl_cs_note_query_range(&copy_cs, 42, 1 * sizeof(uint64_t), sizeof(uint64_t));
+   brl_query_stamps_note_cs(&env.dev, &q1, 14, &copy_cs);
+   util_dynarray_fini(&copy_cs.query_access_ranges);
+
+   reason = BRL_HOST_QRESET_OK;
+   assert(brl_query_stamps_host_reset_conflict(
+      &env.dev, cmd->ts_qreset_inline, 1, &reason));
+   assert(reason == BRL_HOST_QRESET_CONFLICT_GPU_ACCESS);
+
+   elided = 99;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q2, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0xcccc && ts_slots[2] == 0xdddd);
+
+   /* Disjoint range [3..4) is not blocked by GPU copy of [1..2). */
+   struct brl_cs cs3;
+   init_pure_ts_qreset_cmd(cmd0, &cs3, &env.dev, &ts_pool, 3, 1);
+   elided = 0;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q2, &submit0, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[3] == LIBAGX_QUERY_UNAVAILABLE);
+
+   /* Untracked GPU query access fails closed until its queue point retires. */
+   mock_syncobj_points[1] = 14;
+   struct brl_cs untracked_cs;
+   init_cdm_cs(&untracked_cs);
+   untracked_cs.query_access = true;
+   untracked_cs.query_access_untracked = true;
+   brl_query_stamps_note_cs(&env.dev, &q1, 15, &untracked_cs);
+
+   elided = 99;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0xcccc);
+
+   mock_syncobj_points[1] = 15;
+   elided = 0;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE &&
+          ts_slots[2] == LIBAGX_QUERY_UNAVAILABLE);
+
+   /* 4. Pending wait semaphores -> falls back to GPU reset. */
+   struct vk_drm_syncobj bin_wait = {
+      .base = {.type = &env.pdev.syncobj_sync_type, .flags = 0},
+      .syncobj = 50,
+   };
+   struct vk_drm_syncobj tl_wait = {
+      .base = {.type = &env.pdev.syncobj_sync_type,
+               .flags = VK_SYNC_IS_TIMELINE},
+      .syncobj = 51,
+   };
+   assert(env.pdev.syncobj_sync_type.init(&env.dev.vk, &bin_wait.base, 0) ==
+          VK_SUCCESS);
+   assert(env.pdev.syncobj_sync_type.init(&env.dev.vk, &tl_wait.base, 0) ==
+          VK_SUCCESS);
+   struct vk_sync_wait waits[2] = {
+      {.sync = &bin_wait.base, .wait_value = 0},
+      {.sync = &tl_wait.base, .wait_value = 7},
+   };
+   submit.wait_count = 1;
+   submit.waits = &waits[0];
+   ts_slots[1] = 0x5555;
+   mock_syncobj_binary_signalled[50] = false;
+   elided = 99;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0x5555);
+
+   /* Timeline wait below wait_value (never GPU-submitted) -> falls back. */
+   submit.waits = &waits[1];
+   mock_syncobj_points[51] = 6;
+   elided = 99;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0x5555);
+
+   /* Earlier empty_wait_external_point pending on queue -> falls back. */
+   submit.wait_count = 0;
+   submit.waits = NULL;
+   q1.drm.empty_wait_point = 3;
+   q1.drm.empty_wait_external_point = 3;
+   mock_syncobj_points[3] = 2;
+   elided = 99;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0x5555);
+   mock_syncobj_points[3] = 3;
+
+   /* Earlier external_wait_point pending on queue -> falls back until retired. */
+   q1.drm.external_wait_point = 16;
+   mock_syncobj_points[1] = 15;
+   elided = 99;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0x5555);
+   mock_syncobj_points[1] = 16;
+
+   /* Both waits already signalled on host -> elides cleanly. */
+   mock_syncobj_binary_signalled[50] = true;
+   mock_syncobj_points[51] = 7;
+   submit.wait_count = 2;
+   submit.waits = waits;
+   elided = 0;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE);
+   /* Drain mock empty_wait_point created by queue_submit_empty(). */
+   mock_syncobj_points[3] = q1.drm.empty_wait_point;
+   submit.wait_count = 0;
+   submit.waits = NULL;
+
+   /* 5. Non-timestamp query pools (occlusion, pipeline-stats) & mixed CBs ->
+    * fall back to GPU reset. */
+   struct brl_query_pool oq_pool = ts_pool;
+   oq_pool.vk.query_type = VK_QUERY_TYPE_OCCLUSION;
+   struct brl_cs oq_cs;
+   init_pure_ts_qreset_cmd(cmd0, &oq_cs, &env.dev, &oq_pool, 0, 1);
+   assert(!brl_cmd_is_pure_ts_qreset(cmd0));
+   elided = 99;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &submit0, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+
+   struct brl_query_pool ps_pool = ts_pool;
+   ps_pool.vk.query_type = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+   init_pure_ts_qreset_cmd(cmd0, &oq_cs, &env.dev, &ps_pool, 0, 1);
+   assert(!brl_cmd_is_pure_ts_qreset(cmd0));
+
+   /* Mixed CBs (attached timestamp, barrier tail, events, user dispatch). */
+   init_pure_ts_qreset_cmd(cmd0, &oq_cs, &env.dev, &ts_pool, 0, 1);
+   oq_cs.timestamp.end.handle = 42;
+   assert(!brl_cmd_is_pure_ts_qreset(cmd0));
+   oq_cs.timestamp.end.handle = 0;
+   cmd0->sync.req[0][BRL_SYNC_CDM].prior = BRL_SYNC_COMPUTE;
+   assert(!brl_cmd_is_pure_ts_qreset(cmd0));
+   cmd0->sync.req[0][BRL_SYNC_CDM].prior = 0;
+   cmd0->state.uses_events = true;
+   assert(!brl_cmd_is_pure_ts_qreset(cmd0));
+   cmd0->state.uses_events = false;
+   oq_cs.stats.calls = 1;
+   assert(!brl_cmd_is_pure_ts_qreset(cmd0));
+
+   /* 6. Submit with signal semaphore and VkFence (binary + timeline) ->
+    * host-zeroes and forwards queue->drm.syncobj@timeline_value to both. */
+   struct vk_drm_syncobj sig_fence = {
+      .base = {.type = &env.pdev.syncobj_sync_type, .flags = 0},
+      .syncobj = 60,
+   };
+   struct vk_drm_syncobj sig_tl = {
+      .base = {.type = &env.pdev.syncobj_sync_type,
+               .flags = VK_SYNC_IS_TIMELINE},
+      .syncobj = 61,
+   };
+   struct vk_sync_signal signals[2] = {
+      {.sync = &sig_fence.base, .signal_value = 0},
+      {.sync = &sig_tl.base, .signal_value = 99},
+   };
+   submit.signal_count = 2;
+   submit.signals = signals;
+   ts_slots[1] = 0x7777;
+   ts_slots[2] = 0x8888;
+   mock_transfer_count = 0;
+   elided = 0;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE &&
+          ts_slots[2] == LIBAGX_QUERY_UNAVAILABLE);
+   assert(mock_transfer_count == 2);
+   assert(mock_transfers[0].dst_handle == 60 &&
+          mock_transfers[0].dst_point == 0 &&
+          mock_transfers[0].src_handle == q1.drm.syncobj &&
+          mock_transfers[0].src_point == q1.drm.timeline_value);
+   assert(mock_transfers[1].dst_handle == 61 &&
+          mock_transfers[1].dst_point == 99 &&
+          mock_transfers[1].src_handle == q1.drm.syncobj &&
+          mock_transfers[1].src_point == q1.drm.timeline_value);
+
+   /* 7. Leading-prefix elision in a multi-CB submission: [reset, compute]
+    * elides prefix=1 (host-zeroes without signalling prematurely so remaining
+    * compute CB still runs and carries signals), while [compute, reset] never
+    * elides the trailing reset ahead of the compute CB. */
+   struct brl_cmd_buffer *comp_cmd = calloc(1, sizeof(*comp_cmd));
+   assert(comp_cmd);
+   struct brl_cs comp_cs;
+   init_pure_ts_qreset_cmd(comp_cmd, &comp_cs, &env.dev, &ts_pool, 0, 1);
+   comp_cs.sync.kind = BRL_SYNC_COMPUTE;
+   comp_cs.stats.calls = 1;
+   comp_cmd->ts_qreset_inline_count = 0;
+   assert(!brl_cmd_is_pure_ts_qreset(comp_cmd));
+
+   struct vk_command_buffer *prefix_cbs[2] = {&cmd->vk, &comp_cmd->vk};
+   struct vk_queue_submit prefix_submit = {
+      .command_buffer_count = 2,
+      .command_buffers = prefix_cbs,
+      .signal_count = 2,
+      .signals = signals,
+   };
+   ts_slots[1] = 0x9999;
+   ts_slots[2] = 0x8888;
+   mock_transfer_count = 0;
+   elided = 0;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &prefix_submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE &&
+          ts_slots[2] == LIBAGX_QUERY_UNAVAILABLE);
+   /* Signals must NOT be forwarded when trailing CBs remain for GPU submit. */
+   assert(mock_transfer_count == 0);
+
+   struct vk_command_buffer *trailing_cbs[2] = {&comp_cmd->vk, &cmd->vk};
+   struct vk_queue_submit trailing_submit = {
+      .command_buffer_count = 2,
+      .command_buffers = trailing_cbs,
+   };
+   ts_slots[1] = 0x1234;
+   elided = 99;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &trailing_submit,
+                                         &elided, &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0x1234);
+
+   /* 8. Pending GPU-submitted device-internal timeline wait (same-queue AND
+    * cross-queue) elides on an idle range while still blocking on WAW/WAR
+    * conflicts, host signals, tainted signals, shared syncs, and uses_events. */
+   struct vk_drm_syncobj gpu_tl = {
+      .base = {.type = &env.pdev.syncobj_sync_type,
+               .flags = VK_SYNC_IS_TIMELINE},
+      .syncobj = 70,
+   };
+   assert(env.pdev.syncobj_sync_type.init(&env.dev.vk, &gpu_tl.base, 0) ==
+          VK_SUCCESS);
+   mock_syncobj_points[70] = 0;
+
+   /* Pure GPU submit on q1 signals (gpu_tl, 10). */
+   struct vk_sync_signal gpu_tl_sig = {.sync = &gpu_tl.base, .signal_value = 10};
+   uint64_t tok = brl_gpu_waits_begin_submit(&env.dev, 1, &gpu_tl_sig);
+   brl_gpu_waits_end_submit(&env.dev, &q1, tok, 1, &gpu_tl_sig, VK_SUCCESS,
+                           BRL_GPU_WAITS_ORDERED_ALL |
+                              BRL_GPU_WAITS_PURE_GPU_INTERNAL,
+                           17);
+   assert(brl_gpu_waits_is_gpu_submitted(&env.dev, &gpu_tl.base, 10));
+   assert(!brl_gpu_waits_is_gpu_submitted(&env.dev, &gpu_tl.base, 11));
+
+   /* Second queue q2 also signals (gpu_tl, 12): single-queue ordinal lowering
+    * disqualifies it (foreign), yet multi-queue GPU provenance stays valid. */
+   gpu_tl_sig.signal_value = 12;
+   tok = brl_gpu_waits_begin_submit(&env.dev, 1, &gpu_tl_sig);
+   brl_gpu_waits_end_submit(&env.dev, &q2, tok, 1, &gpu_tl_sig, VK_SUCCESS,
+                           BRL_GPU_WAITS_PURE_GPU_INTERNAL, 26);
+   assert(brl_gpu_waits_is_gpu_submitted(&env.dev, &gpu_tl.base, 12));
+
+   /* Leading-prefix [reset, compute] waiting on pending (gpu_tl, 12) elides! */
+   struct vk_sync_wait gpu_tl_wait = {.sync = &gpu_tl.base, .wait_value = 12};
+   prefix_submit.wait_count = 1;
+   prefix_submit.waits = &gpu_tl_wait;
+   ts_slots[1] = 0xfeed;
+   ts_slots[2] = 0xbeef;
+   elided = 0;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &prefix_submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE &&
+          ts_slots[2] == LIBAGX_QUERY_UNAVAILABLE);
+
+   /* Same pending (gpu_tl, 12) wait when q2 has an in-flight stamp write on
+    * [1..3) MUST still fall back (WAW safe!). */
+   ts_slots[1] = 0xcafe;
+   ts_slots[2] = 0xbabe;
+   brl_query_stamps_note_cs(&env.dev, &q2, 26, &stamp_prod);
+   elided = 99;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &prefix_submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0xcafe && ts_slots[2] == 0xbabe);
+   mock_syncobj_points[2] = 26;
+
+   /* In-flight uses_events untracked access blocks host-zero until retired. */
+   brl_query_stamps_note_untracked_access(&env.dev, &q2, 27);
+   elided = 99;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &prefix_submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0xcafe);
+   mock_syncobj_points[2] = 27;
+
+   /* Host vkSignalSemaphore clears prior gpu_only_value (unsignalled 14 fails),
+    * while a later pure GPU signal of 15 recovers cleanly on the same timeline
+    * (and unsignalled 16 still fails). */
+   assert(env.pdev.syncobj_sync_type.signal(&env.dev.vk, &gpu_tl.base, 13) ==
+          VK_SUCCESS);
+   assert(!brl_gpu_waits_is_gpu_submitted(&env.dev, &gpu_tl.base, 12));
+   gpu_tl_wait.wait_value = 14;
+   elided = 99;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &prefix_submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0xcafe);
+
+   gpu_tl_sig.signal_value = 15;
+   tok = brl_gpu_waits_begin_submit(&env.dev, 1, &gpu_tl_sig);
+   brl_gpu_waits_end_submit(&env.dev, &q1, tok, 1, &gpu_tl_sig, VK_SUCCESS,
+                           BRL_GPU_WAITS_ORDERED_ALL |
+                              BRL_GPU_WAITS_PURE_GPU_INTERNAL,
+                           18);
+   assert(brl_gpu_waits_is_gpu_submitted(&env.dev, &gpu_tl.base, 15));
+   assert(!brl_gpu_waits_is_gpu_submitted(&env.dev, &gpu_tl.base, 16));
+   gpu_tl_wait.wait_value = 15;
+   elided = 0;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &prefix_submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE &&
+          ts_slots[2] == LIBAGX_QUERY_UNAVAILABLE);
+
+   /* Transient taint via brl_gpu_waits_taint_signals (external wait in causal
+    * cone at point 5) blocks both 5 and a later pure GPU signal 6 while
+    * point 5 is still pending, then recovers once point 5 retires on host. */
+   struct vk_drm_syncobj tainted_tl = {
+      .base = {.type = &env.pdev.syncobj_sync_type,
+               .flags = VK_SYNC_IS_TIMELINE},
+      .syncobj = 71,
+   };
+   assert(env.pdev.syncobj_sync_type.init(&env.dev.vk, &tainted_tl.base, 0) ==
+          VK_SUCCESS);
+   mock_syncobj_points[71] = 0;
+   struct vk_sync_signal tainted_sig = {
+      .sync = &tainted_tl.base,
+      .signal_value = 5,
+   };
+   brl_gpu_waits_taint_signals(&env.dev, 1, &tainted_sig);
+   tok = brl_gpu_waits_begin_submit(&env.dev, 1, &tainted_sig);
+   brl_gpu_waits_end_submit(&env.dev, &q1, tok, 1, &tainted_sig, VK_SUCCESS,
+                           BRL_GPU_WAITS_ORDERED_ALL, 19);
+   assert(!brl_gpu_waits_is_gpu_submitted(&env.dev, &tainted_tl.base, 5));
+
+   tainted_sig.signal_value = 6;
+   tok = brl_gpu_waits_begin_submit(&env.dev, 1, &tainted_sig);
+   brl_gpu_waits_end_submit(&env.dev, &q1, tok, 1, &tainted_sig, VK_SUCCESS,
+                           BRL_GPU_WAITS_ORDERED_ALL |
+                              BRL_GPU_WAITS_PURE_GPU_INTERNAL,
+                           20);
+   /* Still blocked while external-wait point 5 hasn't retired on host. */
+   assert(!brl_gpu_waits_is_gpu_submitted(&env.dev, &tainted_tl.base, 6));
+   /* Once point 5 reaches host, pure GPU signal 6 is cleanly accepted! */
+   mock_syncobj_points[71] = 5;
+   assert(brl_gpu_waits_is_gpu_submitted(&env.dev, &tainted_tl.base, 6));
+   assert(!brl_gpu_waits_is_gpu_submitted(&env.dev, &tainted_tl.base, 7));
+
+   /* Shared timeline never counts as device-internal GPU-submitted. */
+   struct vk_drm_syncobj shared_tl = {
+      .base = {.type = &env.pdev.syncobj_sync_type,
+               .flags = VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHARED},
+      .syncobj = 72,
+   };
+   assert(env.pdev.syncobj_sync_type.init(&env.dev.vk, &shared_tl.base, 0) ==
+          VK_SUCCESS);
+   struct vk_sync_signal shared_sig = {
+      .sync = &shared_tl.base,
+      .signal_value = 5,
+   };
+   tok = brl_gpu_waits_begin_submit(&env.dev, 1, &shared_sig);
+   brl_gpu_waits_end_submit(&env.dev, &q1, tok, 1, &shared_sig, VK_SUCCESS,
+                           BRL_GPU_WAITS_ORDERED_ALL |
+                              BRL_GPU_WAITS_PURE_GPU_INTERNAL,
+                           20);
+   assert(!brl_gpu_waits_is_gpu_submitted(&env.dev, &shared_tl.base, 5));
+
+   /* Pure GPU-submitted binary semaphore wait also elides on idle pool. */
+   struct vk_drm_syncobj gpu_bin = {
+      .base = {.type = &env.pdev.syncobj_sync_type, .flags = 0},
+      .syncobj = 73,
+   };
+   assert(env.pdev.syncobj_sync_type.init(&env.dev.vk, &gpu_bin.base, 0) ==
+          VK_SUCCESS);
+   mock_syncobj_binary_signalled[73] = false;
+   struct vk_sync_signal gpu_bin_sig = {.sync = &gpu_bin.base, .signal_value = 0};
+   tok = brl_gpu_waits_begin_submit(&env.dev, 1, &gpu_bin_sig);
+   brl_gpu_waits_end_submit(&env.dev, &q2, tok, 1, &gpu_bin_sig, VK_SUCCESS,
+                           BRL_GPU_WAITS_ORDERED_ALL |
+                              BRL_GPU_WAITS_PURE_GPU_INTERNAL,
+                           28);
+   assert(brl_gpu_waits_is_gpu_submitted(&env.dev, &gpu_bin.base, 0));
+   struct vk_sync_wait gpu_bin_wait = {.sync = &gpu_bin.base, .wait_value = 0};
+   prefix_submit.waits = &gpu_bin_wait;
+   ts_slots[1] = 0x4242;
+   ts_slots[2] = 0x4343;
+   elided = 0;
+   assert(brl_queue_try_host_reset_submit(&env.dev, &q1, &prefix_submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE &&
+          ts_slots[2] == LIBAGX_QUERY_UNAVAILABLE);
+
+   free(comp_cmd);
+   free(cmd0);
+   free(cmd);
+   brl_gpu_waits_finish(&env.dev);
+   brl_query_stamps_finish(&env.dev);
+   query_test_env_fini(&env);
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc > 1) {
+      if (strcmp(argv[1], "--check-results-bounds") == 0) {
+         check_results_bounds();
+      } else if (strcmp(argv[1], "--check-reset-oob") == 0) {
+         check_reset_oob();
+      } else if (strcmp(argv[1], "--check-begin-indexed-oob") == 0) {
+         check_begin_indexed_oob();
+      } else if (strcmp(argv[1], "--check-copy-agx2-bounds") == 0) {
+         check_copy_agx2_bounds();
+      } else if (strcmp(argv[1], "--check-victim-not-ready") == 0) {
+         check_victim_not_ready();
+      } else if (strcmp(argv[1], "--check-host-qreset-elision") == 0) {
+         check_host_qreset_elision();
+      } else {
+         fprintf(stderr, "unknown option: %s\n", argv[1]);
+         return 2;
+      }
+      return 0;
+   }
    struct brl_device dev;
    memset(&dev, 0, sizeof(dev));
    dev.dev.fd = -1;
@@ -344,6 +1361,69 @@ main(void)
    util_dynarray_fini(&cons.query_access_ranges);
    brl_query_stamps_unbind(&dev, 300);
 
+   /* Fixed-size query pool reuse: once a startup burst populates > 4096 slots
+    * and those stamps retire, reusing existing slots (in-place updates with no
+    * new insertions) must amortize-prune the retired entries so subsequent
+    * disjoint conflict checks do not stay wedged above the 4096 scan budget. */
+   p_atomic_set(&q1.drm.signalled_value, 209);
+   mock_syncobj_points[1] = 209;
+   for (unsigned k = 0; k < 4200; ++k) {
+      struct brl_cs p;
+      init_cdm_cs(&p);
+      p.timestamp.end = (struct agx_timestamp_req){
+         .handle = 302,
+         .offset_B = k * 8,
+      };
+      brl_query_stamps_note_cs(&dev, &q1, 210, &p);
+   }
+   assert(dev.query_stamps.pending_count >= 4200);
+   p_atomic_set(&q1.drm.signalled_value, 210);
+   mock_syncobj_points[1] = 210;
+   for (unsigned k = 0; k < 512; ++k) {
+      struct brl_cs p;
+      init_cdm_cs(&p);
+      p.timestamp.end = (struct agx_timestamp_req){
+         .handle = 302,
+         .offset_B = (k % 32) * 8,
+      };
+      brl_query_stamps_note_cs(&dev, &q1, 211, &p);
+   }
+   assert(dev.query_stamps.pending_count <= 32 + 16);
+   init_cdm_cs(&cons);
+   brl_cs_note_query_range(&cons, 302, 40 * 8, 8);
+   assert(!brl_query_stamps_conflict(&dev, &q1, 212, &cons));
+   util_dynarray_fini(&cons.query_access_ranges);
+   brl_query_stamps_unbind(&dev, 302);
+
+   /* Capped prune_threshold: after a 2500-stamp burst, prune_threshold stays
+    * bounded (count + 512) instead of doubling to 5000, so retired entries
+    * prune well before accumulating past BRL_QUERY_STAMPS_CONFLICT_BUDGET. */
+   p_atomic_set(&q1.drm.signalled_value, 219);
+   mock_syncobj_points[1] = 219;
+   for (unsigned k = 0; k < 2500; ++k) {
+      struct brl_cs p;
+      init_cdm_cs(&p);
+      p.timestamp.end = (struct agx_timestamp_req){
+         .handle = 303,
+         .offset_B = k * 8,
+      };
+      brl_query_stamps_note_cs(&dev, &q1, 220, &p);
+   }
+   assert(dev.query_stamps.prune_threshold <= 3100);
+   p_atomic_set(&q1.drm.signalled_value, 220);
+   mock_syncobj_points[1] = 220;
+   for (unsigned k = 2500; k < 3100; ++k) {
+      struct brl_cs p;
+      init_cdm_cs(&p);
+      p.timestamp.end = (struct agx_timestamp_req){
+         .handle = 303,
+         .offset_B = k * 8,
+      };
+      brl_query_stamps_note_cs(&dev, &q1, 221, &p);
+   }
+   assert(dev.query_stamps.pending_count <= 600 + 16);
+   brl_query_stamps_unbind(&dev, 303);
+
    /* Oversized timestamp pool (> 4 GiB) is rejected at creation time rather
     * than failing recording with VK_ERROR_FEATURE_NOT_PRESENT. */
    struct vk_instance dummy_inst;
@@ -373,7 +1453,199 @@ main(void)
    mtx_destroy(&dummy_inst.debug_report.callbacks_mutex);
    mtx_destroy(&dummy_inst.debug_utils.callbacks_mutex);
 
+   /* Dispatched immediate writes must drain imm_write_query_ranges and
+    * imm_write_query_untracked after promoting them into query_access_*,
+    * so a later non-query immediate write that rotates to another stream
+    * does not inherit stale already-dispatched query ranges or untracked state. */
+   {
+      struct brl_cmd_buffer *imm_cmd = calloc(1, sizeof(*imm_cmd));
+      assert(imm_cmd);
+      imm_cmd->vk.base.device = &dev.vk;
+
+      struct brl_cs imm_a, imm_b, imm_c;
+      init_cdm_cs(&imm_a);
+      init_cdm_cs(&imm_b);
+      init_cdm_cs(&imm_c);
+      imm_a.sync.seq = 1;
+      imm_b.sync.seq = 2;
+      imm_c.sync.seq = 3;
+      brl_drm_attachment_set_init(&imm_a.compute_attachments);
+      brl_drm_attachment_set_init(&imm_b.compute_attachments);
+      brl_drm_attachment_set_init(&imm_c.compute_attachments);
+
+      struct util_dynarray writes = UTIL_DYNARRAY_INIT;
+      struct libagx_imm_write w = {
+         .address = 0x100000,
+         .value = 1,
+      };
+      util_dynarray_append(&writes, w);
+
+      /* Same-stream dispatch promotes the query range and clears pending
+       * imm_write_query_ranges so a later rotation stays query-free. */
+      brl_cs_note_imm_write_query_range(&imm_a, 8, 32, 8);
+      brl_finish_dispatched_imm_writes(imm_cmd, &imm_a, &imm_a, &writes);
+      assert(imm_a.query_access_ranges.size > 0);
+      assert(brl_query_stamps_conflict(&dev, &q2, 24, &imm_a));
+      assert(imm_a.imm_write_query_ranges.size == 0);
+      assert(!imm_a.imm_write_query_untracked);
+
+      /* Later non-query write rotating imm_a -> imm_b must not copy imm_a's
+       * already-dispatched query range onto imm_b. */
+      brl_finish_dispatched_imm_writes(imm_cmd, &imm_a, &imm_b, &writes);
+      assert(imm_b.query_access_ranges.size == 0);
+      assert(!imm_b.query_access_untracked);
+      assert(!brl_query_stamps_conflict(&dev, &q2, 24, &imm_b));
+      assert(imm_b.imm_write_query_ranges.size == 0);
+      assert(!imm_b.imm_write_query_untracked);
+
+      /* Untracked imm_write_query_untracked dispatched across a rotation
+       * imm_a -> imm_b must drain on imm_b too so a further rotation to imm_c
+       * does not mark imm_c untracked. */
+      imm_a.imm_write_query_untracked = true;
+      brl_finish_dispatched_imm_writes(imm_cmd, &imm_a, &imm_b, &writes);
+      assert(!imm_a.imm_write_query_untracked);
+      assert(imm_b.query_access_untracked);
+      assert(!imm_b.imm_write_query_untracked);
+
+      brl_finish_dispatched_imm_writes(imm_cmd, &imm_b, &imm_c, &writes);
+      assert(!imm_c.query_access_untracked);
+      assert(!imm_c.imm_write_query_untracked);
+      assert(!brl_query_stamps_conflict(&dev, &q2, 24, &imm_c));
+
+      util_dynarray_fini(&writes);
+      util_dynarray_fini(&imm_a.query_access_ranges);
+      util_dynarray_fini(&imm_a.imm_write_query_ranges);
+      util_dynarray_fini(&imm_b.query_access_ranges);
+      util_dynarray_fini(&imm_b.imm_write_query_ranges);
+      util_dynarray_fini(&imm_c.query_access_ranges);
+      util_dynarray_fini(&imm_c.imm_write_query_ranges);
+      free(imm_cmd);
+   }
+
+   /* Query-access CDM stream isolation helpers: user compute dispatches must
+    * not piggyback onto a query-access CDM stream, and bound query meta
+    * operations must close a query-free user compute stream while keeping
+    * back-to-back query meta commands coalesced. */
+   {
+      struct brl_cmd_buffer *qcmd = calloc(1, sizeof(*qcmd));
+      assert(qcmd);
+      qcmd->vk.base.device = &dev.vk;
+      list_inithead(&qcmd->control_streams);
+
+      uint32_t qcs_buf[64];
+      struct brl_cs qcs;
+      init_cdm_cs(&qcs);
+      qcs.current = qcs_buf;
+      qcs.end = qcs_buf + ARRAY_SIZE(qcs_buf);
+      qcs.stats.cmds = 1;
+      qcs.stats.calls = 1;
+      qcmd->current_cs.cs = &qcs;
+
+      assert(!brl_cs_has_query_access(NULL));
+      assert(!brl_cs_has_query_access(&qcs));
+
+      /* Query-free stream is left open by brl_cmd_split_query_access_cs(). */
+      brl_cmd_split_query_access_cs(qcmd);
+      assert(qcmd->current_cs.cs == &qcs);
+
+      /* Bound query meta splits a query-free user compute stream when
+       * NO_QUERY_ACCESS is supported, unless pool_handle == 0 or pin_cs. */
+      dev.dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      brl_cmd_split_compute_before_query_access(qcmd, 8);
+      assert(qcmd->current_cs.cs == &qcs);
+
+      dev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      brl_cmd_split_compute_before_query_access(qcmd, 0);
+      assert(qcmd->current_cs.cs == &qcs);
+
+      qcmd->sync.pin_cs = true;
+      brl_cmd_split_compute_before_query_access(qcmd, 8);
+      assert(qcmd->current_cs.cs == &qcs);
+      qcmd->sync.pin_cs = false;
+
+      qcs.stats.calls = 0;
+      brl_cmd_split_compute_before_query_access(qcmd, 8);
+      assert(qcmd->current_cs.cs == &qcs);
+
+      qcs.stats.calls = 1;
+      brl_cmd_split_compute_before_query_access(qcmd, 8);
+      assert(qcmd->current_cs.cs == NULL);
+
+      /* Already query-access stream stays coalesced across back-to-back query
+       * meta commands, and is split when a user compute dispatch arrives. */
+      init_cdm_cs(&qcs);
+      qcs.current = qcs_buf;
+      qcs.end = qcs_buf + ARRAY_SIZE(qcs_buf);
+      qcs.stats.cmds = 1;
+      qcs.stats.calls = 1;
+      brl_cs_note_query_range(&qcs, 8, 32, 8);
+      assert(brl_cs_has_query_access(&qcs));
+      qcmd->current_cs.cs = &qcs;
+
+      brl_cmd_split_compute_before_query_access(qcmd, 8);
+      assert(qcmd->current_cs.cs == &qcs);
+
+      qcmd->in_meta = true;
+      brl_cmd_split_query_access_cs(qcmd);
+      assert(qcmd->current_cs.cs == &qcs);
+      qcmd->in_meta = false;
+
+      qcmd->sync.pin_cs = true;
+      brl_cmd_split_query_access_cs(qcmd);
+      assert(qcmd->current_cs.cs == &qcs);
+      qcmd->sync.pin_cs = false;
+
+      dev.dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      brl_cmd_split_query_access_cs(qcmd);
+      assert(qcmd->current_cs.cs == &qcs);
+      dev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+
+      brl_cmd_split_query_access_cs(qcmd);
+      assert(qcmd->current_cs.cs == NULL);
+
+      /* Untracked and pending imm_write query access also trigger splitting. */
+      util_dynarray_fini(&qcs.query_access_ranges);
+      init_cdm_cs(&qcs);
+      qcs.current = qcs_buf;
+      qcs.end = qcs_buf + ARRAY_SIZE(qcs_buf);
+      qcs.stats.cmds = 1;
+      qcs.query_access_untracked = true;
+      assert(brl_cs_has_query_access(&qcs));
+      qcmd->current_cs.cs = &qcs;
+      brl_cmd_split_query_access_cs(qcmd);
+      assert(qcmd->current_cs.cs == NULL);
+
+      init_cdm_cs(&qcs);
+      qcs.current = qcs_buf;
+      qcs.end = qcs_buf + ARRAY_SIZE(qcs_buf);
+      qcs.stats.cmds = 1;
+      brl_cs_note_imm_write_query_range(&qcs, 8, 32, 8);
+      assert(brl_cs_has_query_access(&qcs));
+      qcmd->current_cs.cs = &qcs;
+      brl_cmd_split_query_access_cs(qcmd);
+      assert(qcmd->current_cs.cs == NULL);
+      util_dynarray_fini(&qcs.imm_write_query_ranges);
+
+      init_cdm_cs(&qcs);
+      qcs.current = qcs_buf;
+      qcs.end = qcs_buf + ARRAY_SIZE(qcs_buf);
+      qcs.stats.cmds = 1;
+      qcs.imm_write_query_untracked = true;
+      assert(brl_cs_has_query_access(&qcs));
+      qcmd->current_cs.cs = &qcs;
+      brl_cmd_split_query_access_cs(qcmd);
+      assert(qcmd->current_cs.cs == NULL);
+
+      free(qcmd);
+   }
+
    brl_query_stamps_finish(&dev);
+   check_results_bounds();
+   check_reset_oob();
+   check_begin_indexed_oob();
+   check_copy_agx2_bounds();
+   check_victim_not_ready();
+   check_host_qreset_elision();
    puts("brl_query_stamps: ok");
    return 0;
 }

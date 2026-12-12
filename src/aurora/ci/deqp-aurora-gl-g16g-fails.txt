@@ -4,4 +4,3 @@
 # Cases: dEQP-GLES3 aosp 44,778 (all); the GL rest list was not run on this Mac
 # Evidence: aurora traces/gpu/20261126-borealis-split/j713 (lane BOREALIS-SPLIT)
 # 44778 cases run; 0 expected non-pass (0 passed with the installed package)
-

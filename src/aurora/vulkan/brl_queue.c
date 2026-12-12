@@ -49,6 +49,8 @@
 #include <unistd.h>
 #include <xf86drm.h>
 #include "util/cache_ops.h"
+#include "aurora/lib/agx_m5_va.h"
+#include "aurora/lib/agx_vdm_stream_link_core.h"
 #include "util/list.h"
 #include "util/log.h"
 #include "util/macros.h"
@@ -63,6 +65,8 @@
 #include "layout.h"
 #include "vk_common_entrypoints.h"
 #include "vk_drm_syncobj.h"
+#include "vk_fence.h"
+#include "vk_semaphore.h"
 #include "vk_sync.h"
 
 /* Signal scope includes all earlier commands on this Vulkan queue. A DRM
@@ -97,6 +101,101 @@ queue_signal_timeline(struct brl_device *dev, struct brl_queue *queue,
    return VK_SUCCESS;
 }
 
+/* Query whether an earlier empty submission's waits on empty_wait_syncobj are
+ * still pending, clearing empty_wait_point once observed complete. */
+static bool
+brl_queue_empty_wait_pending(struct brl_device *dev, struct brl_queue *queue)
+{
+   if (!queue->drm.empty_wait_point)
+      return false;
+
+   uint64_t done = 0;
+   const bool queried =
+      queue->drm.empty_wait_syncobj &&
+      drmSyncobjQuery(dev->dev.fd, &queue->drm.empty_wait_syncobj, &done, 1) == 0;
+   if (brl_drm_empty_wait_pending(queue->drm.empty_wait_point, queried, done))
+      return true;
+
+   queue->drm.empty_wait_point = 0;
+   queue->drm.empty_wait_external_point = 0;
+   return false;
+}
+
+static bool
+brl_queue_has_pending_external_wait(struct brl_device *dev,
+                                   struct brl_queue *queue)
+{
+   if (queue->drm.empty_wait_external_point) {
+      uint64_t done = 0;
+      const bool queried =
+         queue->drm.empty_wait_syncobj &&
+         drmSyncobjQuery(dev->dev.fd, &queue->drm.empty_wait_syncobj, &done,
+                         1) == 0;
+      if (!queried || done < queue->drm.empty_wait_external_point)
+         return true;
+      queue->drm.empty_wait_external_point = 0;
+      if (queue->drm.empty_wait_point && done >= queue->drm.empty_wait_point)
+         queue->drm.empty_wait_point = 0;
+   }
+
+   if (queue->drm.external_wait_point) {
+      if (p_atomic_read(&queue->drm.signalled_value) >=
+          queue->drm.external_wait_point) {
+         queue->drm.external_wait_point = 0;
+      } else {
+         uint64_t done = 0;
+         const bool queried =
+            queue->drm.syncobj &&
+            drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &done, 1) == 0;
+         if (queried && done)
+            brl_queue_note_signalled(queue, done);
+         if (!queried || done < queue->drm.external_wait_point)
+            return true;
+         queue->drm.external_wait_point = 0;
+      }
+   }
+
+   return false;
+}
+
+/* True iff this wait is already signalled on the host OR proven to be
+ * satisfied by a pure device-internal GPU signal on this device (no
+ * unsignalled host/external/event wait in its causal cone). */
+static bool
+brl_wait_host_or_gpu_internal(struct brl_device *dev,
+                             const struct vk_sync_wait *wait)
+{
+   struct vk_sync *sync = wait->sync;
+   if (!sync)
+      return false;
+
+   if (brl_gpu_waits_is_gpu_submitted(dev, sync, wait->wait_value))
+      return true;
+
+   if (!vk_sync_type_is_drm_syncobj(sync->type))
+      return false;
+
+   uint32_t handle = vk_sync_as_drm_syncobj(sync)->syncobj;
+   if (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) {
+      uint64_t point = 0;
+      return drmSyncobjQuery(dev->dev.fd, &handle, &point, 1) == 0 &&
+             point >= wait->wait_value;
+   }
+
+   return drmSyncobjWait(dev->dev.fd, &handle, 1, 0, 0, NULL) == 0;
+}
+
+static bool
+brl_submit_waits_host_or_gpu_internal(struct brl_device *dev,
+                                     const struct vk_queue_submit *submit)
+{
+   for (unsigned i = 0; i < submit->wait_count; ++i) {
+      if (!brl_wait_host_or_gpu_internal(dev, &submit->waits[i]))
+         return false;
+   }
+   return true;
+}
+
 /*
  * We need to specially handle submits with no control streams. The kernel
  * can't accept empty submits, but we can end up here in Vulkan for
@@ -108,32 +207,84 @@ queue_submit_empty(struct brl_device *dev, struct brl_queue *queue,
                    struct vk_queue_submit *submit)
 {
    int fd = dev->dev.fd;
+   bool pure_gpu_internal =
+      submit->signal_count > 0 &&
+      !brl_queue_has_pending_external_wait(dev, queue);
 
-   /* Transfer the waits into the queue timeline. */
+   /* Transfer unresolved waits into the dedicated empty-wait timeline so they
+    * never chain onto queue->drm.syncobj's own in-flight GPU work. */
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       struct vk_sync_wait *wait = &submit->waits[i];
+      const bool wait_internal = brl_wait_host_or_gpu_internal(dev, wait);
+      if (brl_gpu_waits_take(dev, NULL, wait->sync, wait->wait_value, NULL))
+         continue;
 
       assert(vk_sync_type_is_drm_syncobj(wait->sync->type));
       const struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(wait->sync);
 
+      if (queue->drm.empty_wait_value == UINT64_MAX)
+         return vk_device_set_lost(&dev->vk,
+                                   "Borealis empty-wait timeline overflow");
+
+      const uint64_t next_point = queue->drm.empty_wait_value + 1;
       int ret = drmSyncobjTransfer(
-         fd, queue->drm.syncobj, ++queue->drm.timeline_value,
+         fd, queue->drm.empty_wait_syncobj, next_point,
          syncobj->syncobj, wait->wait_value, 0);
       if (ret)
          return vk_errorf(dev, VK_ERROR_UNKNOWN,
                           "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+
+      queue->drm.empty_wait_value = next_point;
+      queue->drm.empty_wait_point = next_point;
+      if (!wait_internal) {
+         pure_gpu_internal = false;
+         queue->drm.empty_wait_external_point = next_point;
+      }
    }
 
-   /* The waits are only in the queue timeline: no kernel job carries them,
-    * and the kernel orders this queue's later work after its earlier jobs
-    * alone. A wait's second scope includes every later submission of the
-    * queue (vkd3d-proton implements ID3D12CommandQueue::Wait as such an
-    * empty batch), so later submissions wait for this point themselves
-    * (queue_submit_recordings()). */
-   if (submit->wait_count)
-      queue->drm.empty_wait_point = queue->drm.timeline_value;
+   /* A signal on this queue must wait for both all earlier work on
+    * queue->drm.syncobj and any still-pending waits on empty_wait_syncobj
+    * (from this or earlier empty submissions). Fold empty_wait_point into
+    * queue->drm.syncobj only when signalling (and at most once per point),
+    * keeping empty_wait_point armed so later kernel submissions still carry
+    * empty_wait_syncobj until it is observed complete. */
+   if (submit->signal_count > 0 &&
+       queue->drm.empty_wait_point > queue->drm.empty_wait_folded_point &&
+       brl_queue_empty_wait_pending(dev, queue)) {
+      if (queue->drm.timeline_value == UINT64_MAX)
+         return vk_device_set_lost(&dev->vk,
+                                   "Borealis queue timeline overflow");
 
-   return queue_signal_timeline(dev, queue, submit);
+      const uint64_t next_point = queue->drm.timeline_value + 1;
+      int ret = drmSyncobjTransfer(
+         fd, queue->drm.syncobj, next_point,
+         queue->drm.empty_wait_syncobj, queue->drm.empty_wait_point, 0);
+      if (ret)
+         return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                          "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+
+      queue->drm.timeline_value = next_point;
+      queue->drm.empty_wait_folded_point = queue->drm.empty_wait_point;
+   }
+
+   if (submit->signal_count > 0 && !pure_gpu_internal)
+      brl_gpu_waits_taint_signals(dev, submit->signal_count, submit->signals);
+
+   /* The signals also cover these waits, which no ordinal names: binary
+    * signals get no record. Any wait transferred above is enforced by
+    * queue->drm.empty_wait_point on queue->drm.empty_wait_syncobj, which
+    * every later submission on this queue carries as a kernel input sync
+    * until brl_queue_empty_wait_pending() observes it complete. Combined with
+    * the queue's current ordinals for earlier work, a timeline signal here
+    * stays ordered on this queue instead of permanently marking the timeline
+    * foreign (brl_gpu_waits.h). */
+   const unsigned ordered =
+      (queue->sync.exact_prior && !queue->sib.used
+          ? BRL_GPU_WAITS_ORDERED_TIMELINE
+          : 0) |
+      (pure_gpu_internal ? BRL_GPU_WAITS_PURE_GPU_INTERNAL : 0);
+   return brl_queue_finish_submit_signals(dev, queue, submit, 0, VK_SUCCESS,
+                                         ordered, 0, queue_signal_timeline);
 }
 
 /* The ray-query stage state of a G17P render whose vertex or fragment
@@ -274,6 +425,20 @@ brl_attachmentless_vdm_bounds(const struct brl_cs *cs, uint32_t *width_px,
                 ? 1 : cs->cr.layers;
 }
 
+static bool
+brl_render_has_color_attachments(const struct brl_cs *cs)
+{
+   if (cs->tib.sample_size_B != 0)
+      return true;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cs->tib.logical_format); ++i) {
+      if (cs->tib.logical_format[i] != PIPE_FORMAT_NONE)
+         return true;
+   }
+
+   return false;
+}
+
 static void
 asahi_fill_vdm_command(struct brl_device *dev, struct brl_cs *cs,
                        struct drm_asahi_cmd_render *c)
@@ -282,7 +447,8 @@ asahi_fill_vdm_command(struct brl_device *dev, struct brl_cs *cs,
 
    c->vdm_ctrl_stream_base =
       brl_g17p_vdm_low_window_enabled(&dev->dev)
-         ? brl_g17p_vdm_alias(cs->cmd, cs->addr)
+         ? brl_g17p_vdm_alias(cs->stream_owner ? cs->stream_owner : cs->cmd,
+                             cs->addr)
          : cs->addr;
 
    agx_pack(&c->ppp_ctrl, CR_PPP_CONTROL, cfg) {
@@ -307,7 +473,8 @@ asahi_fill_vdm_command(struct brl_device *dev, struct brl_cs *cs,
    c->isp_bgobjdepth = cs->cr.isp_bgobjdepth;
    c->isp_bgobjvals = cs->cr.isp_bgobjvals;
 
-   static_assert(sizeof(c->zls_ctrl) == sizeof(cs->cr.zls_control));
+   static_assert(sizeof(c->zls_ctrl) == sizeof(cs->cr.zls_control),
+                 "Queued and recorded ZLS control sizes must match");
    memcpy(&c->zls_ctrl, &cs->cr.zls_control, sizeof(cs->cr.zls_control));
 
    const bool g18g = dev->dev.chip == AGX_CHIP_G18G;
@@ -367,7 +534,7 @@ asahi_fill_vdm_command(struct brl_device *dev, struct brl_cs *cs,
                                                 cs->m5_shader_writes_memory);
 
    if ((dev->dev.debug & AGX_DBG_NOCLUSTER) &&
-       dev->dev.chip != AGX_CHIP_G17P) {
+       !agx_chip_native_hal200(dev->dev.chip)) {
       c->flags |= DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING;
    }
 
@@ -375,6 +542,26 @@ asahi_fill_vdm_command(struct brl_device *dev, struct brl_cs *cs,
 
    /* Can be 0 for attachmentless rendering with no draws */
    c->samples = MAX2(cs->tib.nr_samples, 1);
+
+   /* On M5 (G17S), Metal sets ZLS_CONTROL bit 0 (0x00080045 for D32F,
+    * 0x04080045 for D16 in isolated macOS-HV render.shadow trace t4) on
+    * single-sample depth-only passes with no colour or stencil attachments
+    * (tib=0B). Setting bit 0 on colour-attached passes suppresses colour
+    * output, and trace t4 only covered depth-only passes without stencil, so
+    * restrict it to colour-free, stencil-free single-sample depth passes
+    * without shader memory writes. */
+   if (agx_chip_g17_m5(dev->dev.chip) && c->samples == 1 &&
+       cs->cr.depth.buffer != 0 && !cs->cr.stencil.buffer &&
+       !cs->m5_shader_writes_memory &&
+       !brl_render_has_color_attachments(cs)) {
+      agx_unpack(NULL, &c->zls_ctrl, ZLS_CONTROL, zls);
+      if (zls.z_load || zls.z_store) {
+         zls.unknown_0 = true;
+         agx_pack(&c->zls_ctrl, ZLS_CONTROL, cfg) {
+            cfg = zls;
+         }
+      }
+   }
    c->layers = layers;
 
    /* Drawing max size will OOM and fail submission. But vkd3d-proton does this
@@ -449,6 +636,11 @@ asahi_fill_vdm_command(struct brl_device *dev, struct brl_cs *cs,
       c->ts_vtx.start.offset = cs->timestamp.start.offset_B;
    }
 
+   if (cs->timestamp.vtx_end.handle) {
+      c->ts_vtx.end.handle = cs->timestamp.vtx_end.handle;
+      c->ts_vtx.end.offset = cs->timestamp.vtx_end.offset_B;
+   }
+
    if (cs->timestamp.end.handle) {
       c->ts_frag.end.handle = cs->timestamp.end.handle;
       c->ts_frag.end.offset = cs->timestamp.end.offset_B;
@@ -479,7 +671,7 @@ asahi_fill_sync(struct drm_asahi_sync *sync, struct vk_sync *vk_sync,
    const struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(vk_sync);
    *sync = (struct drm_asahi_sync){.handle = syncobj->syncobj};
 
-   if (vk_sync->flags & VK_SYNC_IS_TIMELINE) {
+   if (vk_sync_get_flags(vk_sync) & VK_SYNC_IS_TIMELINE) {
       sync->sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ;
       sync->timeline_value = value;
    } else {
@@ -565,34 +757,28 @@ max_commands_per_submit(struct brl_device *dev)
    return dev->submit_batch_size ? MIN2(limit, dev->submit_batch_size) : limit;
 }
 
+/* With DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED, the kernel answers ENOMEM
+ * (host or memory cgroup) or ENOSPC (GPU capacity) only when it queued none
+ * of a SUBMIT and left every output syncobj untouched. Without the feature it
+ * fences the outputs with an error instead; brl_queue_point_published() tells
+ * the two apart either way. Returns the Vulkan error for such a refusal, or
+ * VK_SUCCESS for any other errno, which loses the device. EAGAIN and EINTR
+ * never get here: drmIoctl() retries them. */
+static VkResult
+brl_drm_submit_refusal(int err)
+{
+   return err == ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY
+        : err == ENOSPC ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                        : VK_SUCCESS;
+}
+
+/* With refused, a refusal (brl_drm_submit_refusal()) is returned to the caller,
+ * which checks the outputs and decides; any other failure loses the device. */
 static VkResult
 queue_submit_single(struct brl_device *dev, struct drm_asahi_submit *submit,
-                    unsigned ring_idx, struct brl_cmd_pending *pending)
+                    unsigned ring_idx, bool *refused)
 {
-   /* Give each ioctl an independent binary completion fence. API signals
-    * may be signalled on the CPU during error unwinding; timeline lookup
-    * can prune a completed error fence. Neither is a safe retirement token. */
-   struct drm_asahi_submit pinned = *submit;
-   if (pending) {
-      const unsigned count = submit->in_sync_count + submit->out_sync_count;
-      struct drm_asahi_sync *syncs =
-         alloca((count + 1) * sizeof(*syncs));
-      if (count)
-         memcpy(syncs, (void *)(uintptr_t)submit->syncs, count * sizeof(*syncs));
-      syncs[count] = (struct drm_asahi_sync) {
-         .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
-         .handle = brl_cmd_pending_signal(pending),
-      };
-      pinned.syncs = (uintptr_t)syncs;
-      pinned.out_sync_count++;
-      submit = &pinned;
-   }
    struct agx_submit_virt virt = {.ring_idx = ring_idx};
-
-   /* Complete the cache cleans of CPU-cached descriptor writes
-    * (brl_descriptor_set_publish()) before the GPU can read them. */
-   if (dev->dev.chip == AGX_CHIP_G17P && util_has_cache_ops())
-      util_post_flush_fence();
 
    if (dev->dev.is_virtio) {
       u_rwlock_rdlock(&dev->external_bos.lock);
@@ -602,11 +788,18 @@ queue_submit_single(struct brl_device *dev, struct drm_asahi_submit *submit,
    }
 
    int ret = dev->dev.ops.submit(&dev->dev, submit, &virt);
+   const int err = errno;
 
    if (dev->dev.is_virtio)
       u_rwlock_rdunlock(&dev->external_bos.lock);
 
+   if (ret && refused && brl_drm_submit_refusal(err) != VK_SUCCESS) {
+      *refused = true;
+      return brl_drm_submit_refusal(err);
+   }
+
    if (ret) {
+      errno = err;
       /* ASAHI_MESA_DEBUG=trace decodes every command stream before it is
        * submitted, including one the kernel rejects. */
       return vk_device_set_lost(&dev->vk,
@@ -624,11 +817,12 @@ queue_submit_single(struct brl_device *dev, struct drm_asahi_submit *submit,
  */
 static VkResult
 queue_submit_looped(struct brl_device *dev, struct brl_queue *queue,
-                    struct drm_asahi_submit *submit, unsigned command_count,
-                    unsigned ring_idx, const uint64_t prior_base[2],
-                    bool chunk_timelines, uint64_t first_chunk_point,
+                    struct drm_asahi_submit *submit, size_t sync_cap,
+                    unsigned command_count, unsigned ring_idx,
+                    const uint64_t prior_base[2], bool chunk_timelines,
+                    uint64_t first_chunk_point,
                     struct brl_frame_anatomy_submit *anatomy,
-                    struct brl_cmd_pending *pending)
+                    struct brl_cmd_pending *pending, bool *refused)
 {
    uint8_t *cmdbuf = (uint8_t *)(uintptr_t)submit->cmdbuf;
    uint32_t offs = 0;
@@ -637,8 +831,13 @@ queue_submit_looped(struct brl_device *dev, struct brl_queue *queue,
    unsigned chunk_index = 0;
    uint64_t last_attempted_point = first_chunk_point - 1;
 
+   struct drm_asahi_sync *base_syncs =
+      (struct drm_asahi_sync *)(uintptr_t)submit->syncs;
    uint64_t out_syncs =
       submit->syncs + sizeof(struct drm_asahi_sync) * submit->in_sync_count;
+   assert((size_t)submit->in_sync_count + submit->out_sync_count +
+             (pending ? 1u : 0u) <=
+          sync_cap);
 
    struct drm_asahi_sync *chunk_signal = (void *)(uintptr_t)out_syncs;
    if (chunk_timelines)
@@ -663,7 +862,7 @@ queue_submit_looped(struct brl_device *dev, struct brl_queue *queue,
          if (chunk_timelines)
             queue->drm.timeline_value = last_attempted_point;
          return vk_device_set_lost(
-            &dev->vk, "Invalid internal Asahi command stream framing");
+            &dev->vk, "Invalid internal Borealis command stream framing");
       }
       offs = span.end_offset;
       unsigned cdm_count = span.compute_count;
@@ -672,7 +871,7 @@ queue_submit_looped(struct brl_device *dev, struct brl_queue *queue,
          if (chunk_timelines)
             queue->drm.timeline_value = last_attempted_point;
          return vk_device_set_lost(
-            &dev->vk, "Trailing synthetic Asahi commands without hardware");
+            &dev->vk, "Trailing synthetic Borealis commands without hardware");
       }
 
       /* We need to fix up the barriers since barriers are ioctl-relative */
@@ -701,7 +900,7 @@ queue_submit_looped(struct brl_device *dev, struct brl_queue *queue,
             if (chunk_timelines)
                queue->drm.timeline_value = last_attempted_point;
             return vk_device_set_lost(&dev->vk,
-                                      "Invalid historical Asahi prefix");
+                                      "Invalid historical Borealis prefix");
          }
       }
 
@@ -745,9 +944,47 @@ queue_submit_looped(struct brl_device *dev, struct brl_queue *queue,
          .out_sync_count = has_out_syncs ? submit->out_sync_count : 0,
       };
 
+      /* Give each ioctl an independent binary completion fence. API signals
+       * may be signalled on the CPU during error unwinding; timeline lookup
+       * can prune a completed error fence. Neither is a safe retirement token.
+       * Reuse the caller's pre-reserved sync storage so a later chunk cannot
+       * fail while allocating the pinned sync list. */
+      struct drm_asahi_sync saved_sync;
+      struct drm_asahi_sync *restore_slot = NULL;
+      if (pending) {
+         const struct drm_asahi_sync pending_sync = {
+            .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
+            .handle = brl_cmd_pending_signal(pending),
+         };
+         struct drm_asahi_sync *append_slot;
+         if (!has_in_syncs && !has_out_syncs) {
+            append_slot =
+               base_syncs + submit->in_sync_count + submit->out_sync_count;
+            submit_ioctl.syncs = (uint64_t)(uintptr_t)append_slot;
+         } else {
+            struct drm_asahi_sync *chunk_syncs =
+               (struct drm_asahi_sync *)(uintptr_t)submit_ioctl.syncs;
+            append_slot =
+               &chunk_syncs[submit_ioctl.in_sync_count +
+                            submit_ioctl.out_sync_count];
+            if (has_in_syncs && !has_out_syncs && submit->out_sync_count) {
+               saved_sync = *append_slot;
+               restore_slot = append_slot;
+            }
+         }
+         *append_slot = pending_sync;
+         submit_ioctl.out_sync_count++;
+      }
+
       if (chunk_timelines)
          last_attempted_point = chunk_signal->timeline_value;
-      VkResult result = queue_submit_single(dev, &submit_ioctl, ring_idx, pending);
+      /* Only the first ioctl can be refused as a whole: later ones follow
+       * chunks the kernel took. It needs its outputs, the queue's point among
+       * them, to show whether the kernel kept its promise. */
+      VkResult result = queue_submit_single(
+         dev, &submit_ioctl, ring_idx, first && has_out_syncs ? refused : NULL);
+      if (restore_slot)
+         *restore_slot = saved_sync;
       if (result != VK_SUCCESS) {
          if (chunk_timelines)
             queue->drm.timeline_value = last_attempted_point;
@@ -937,7 +1174,7 @@ brl_sparse_image_map_commit(struct brl_bind_builder *b)
             break;
 
          const uint64_t page_in_layer = target_page % layer_stride_page;
-         const unsigned idx =
+         const uint64_t idx =
             ail_page_to_sparse_index_el(layout, z, page_in_layer);
 
          agx_pack(map + idx, SPARSE_BLOCK, cfg) {
@@ -1070,14 +1307,14 @@ brl_sparse_image_opaque_bind_memory(
                    "must bind whole miptail... maybe...");
 
             const struct ail_layout *layout = &plane->layout;
-            unsigned tail_offset_B =
+            uint64_t tail_offset_B =
                layout->level_offsets_B[layout->mip_tail_first_lod];
 
             for (unsigned z = 0; z < layout->depth_px; ++z) {
                uint64_t image_offs =
-                  tail_offset_B + (z * layout->layer_stride_B);
+                  tail_offset_B + ((uint64_t)z * layout->layer_stride_B);
                uint64_t mem_offs = bind->pBinds[i].memoryOffset +
-                                   (z * layout->mip_tail_stride);
+                                   ((uint64_t)z * layout->mip_tail_stride);
 
                brl_add_bind(&b, mem, image_offs, layout->mip_tail_stride,
                            mem_offs);
@@ -1107,7 +1344,7 @@ static void
 bind_hw_tile(struct brl_bind_builder *b, struct brl_device_memory *mem,
              struct ail_layout *layout, unsigned layer, unsigned level,
              VkOffset3D offset, VkExtent3D extent, struct ail_tile std_size_el,
-             unsigned mem_offset, unsigned x, unsigned y, unsigned z)
+             uint64_t mem_offset, unsigned x, unsigned y, unsigned z)
 {
    uint64_t bo_offset_B = brl_sparse_image_tile_offset_B(
       b->dev->dev.chip, layout, level, offset.x + x, offset.y + y,
@@ -1116,17 +1353,17 @@ bind_hw_tile(struct brl_bind_builder *b, struct brl_device_memory *mem,
    /* Consider the standard tiles in the bound memory to be in raster order, and
     * address accordingly in standard tiles.
     */
-   unsigned mem_x_stl = x / std_size_el.width_el;
-   unsigned mem_y_stl = y / std_size_el.height_el;
-   unsigned extent_w_stl = DIV_ROUND_UP(extent.width, std_size_el.width_el);
-   unsigned extent_y_stl = DIV_ROUND_UP(extent.height, std_size_el.height_el);
-   unsigned mem_offs_stl = (extent_y_stl * extent_w_stl * z) +
+   uint64_t mem_x_stl = x / std_size_el.width_el;
+   uint64_t mem_y_stl = y / std_size_el.height_el;
+   uint64_t extent_w_stl = DIV_ROUND_UP(extent.width, std_size_el.width_el);
+   uint64_t extent_y_stl = DIV_ROUND_UP(extent.height, std_size_el.height_el);
+   uint64_t mem_offs_stl = (extent_y_stl * extent_w_stl * z) +
                            (extent_w_stl * mem_y_stl) + mem_x_stl;
 
    /* There are 4 hardware tiles per standard tile, so offset
     * accordingly for each hardware tile.
     */
-   unsigned mem_offset_B = mem_offset + (mem_offs_stl * 4 * AIL_PAGESIZE);
+   uint64_t mem_offset_B = mem_offset + (mem_offs_stl * 4 * AIL_PAGESIZE);
 
    if (x % std_size_el.width_el)
       mem_offset_B += AIL_PAGESIZE;
@@ -1204,15 +1441,19 @@ brl_queue_submit_bind_sparse_memory(struct brl_device *device,
 
    /* VM_BIND and residency metadata updates execute on the CPU. The common
     * queue runtime only waits for input fences to be submitted; passing those
-    * fences to a later GPU submit cannot order these host updates. On M5,
-    * wait for completion before changing any mapping: no GPU work there waits
-    * on the host (event waits don't poll, see brl_event_wait_polls), so inputs
-    * that are already submitted complete without host action. Where the GPU
-    * polls for a host vkSetEvent (G17P), this wait could block the thread
+    * fences to a later GPU submit cannot order these host updates. On M5, G16G,
+    * G15S, and G15G, wait for completion before changing any mapping: no GPU work there
+    * waits on the host (event waits don't poll, see brl_event_wait_polls), so
+    * inputs that are already submitted complete without host action. Where the
+    * GPU polls for a host vkSetEvent (G17P), this wait could block the thread
     * that would set it. Bound each wait so device loss can cancel it even
     * when a semaphore will never become signalled.
     */
-   while (agx_chip_g17_m5(device->dev.chip)) {
+   while (agx_chip_g17_m5(device->dev.chip) ||
+          device->dev.chip == AGX_CHIP_G16G ||
+          device->dev.chip == AGX_CHIP_G15S ||
+          device->dev.chip == AGX_CHIP_G15G ||
+          device->dev.chip == AGX_CHIP_G18G) {
       VkResult result = vk_device_check_status(&device->vk);
       if (result != VK_SUCCESS)
          return result;
@@ -1291,23 +1532,6 @@ brl_cmd_buffer_needs_render_rq(struct brl_cmd_buffer *cmdbuf)
    return stages;
 }
 
-static unsigned
-brl_submit_needs_render_rq(const struct brl_device *dev,
-                          const struct vk_queue_submit *submit)
-{
-   if (!dev->gen1_native_graphics_rq && !dev->gen1_native_fragment_rq)
-      return 0;
-
-   unsigned stages = 0;
-
-   for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
-      stages |= brl_cmd_buffer_needs_render_rq(
-         (struct brl_cmd_buffer *)submit->command_buffers[i]);
-   }
-
-   return stages;
-}
-
 /* Create the kernel queue for the first GPU submission, or replace it with
  * one that reserves render ray-query scratch when the first render using ray
  * queries in a stage the queue does not reserve yet arrives. Only the stages
@@ -1320,16 +1544,30 @@ brl_submit_needs_render_rq(const struct brl_device *dev,
  */
 static void brl_queue_restart_sync(struct brl_queue *queue);
 
+static unsigned
+brl_queue_supported_render_rq(const struct brl_device *dev, unsigned render_rq)
+{
+   if (!dev->gen1_native_graphics_rq)
+      render_rq &= ~BRL_RENDER_RQ_VERTEX;
+   if (!dev->gen1_native_fragment_rq)
+      render_rq &= ~BRL_RENDER_RQ_FRAGMENT;
+   return render_rq;
+}
+
+static bool
+brl_queue_drm_covers(struct brl_queue *queue, unsigned render_rq)
+{
+   return p_atomic_read(&queue->drm.id) != UINT32_MAX &&
+          !(render_rq & ~queue->drm.render_rq);
+}
+
 static VkResult
 brl_queue_ensure_drm(struct brl_device *dev, struct brl_queue *queue,
                     unsigned render_rq, bool *replaced)
 {
    *replaced = false;
-   if (!dev->gen1_native_graphics_rq)
-      render_rq &= ~BRL_RENDER_RQ_VERTEX;
-   if (!dev->gen1_native_fragment_rq)
-      render_rq &= ~BRL_RENDER_RQ_FRAGMENT;
-   if (queue->drm.id != UINT32_MAX && !(render_rq & ~queue->drm.render_rq))
+   render_rq = brl_queue_supported_render_rq(dev, render_rq);
+   if (brl_queue_drm_covers(queue, render_rq))
       return VK_SUCCESS;
    /* A replacement keeps every stage the queue reserved. */
    render_rq |= queue->drm.render_rq;
@@ -1402,13 +1640,21 @@ brl_queue_ensure_drm(struct brl_device *dev, struct brl_queue *queue,
 static void
 brl_queue_restart_sync(struct brl_queue *queue)
 {
-   const struct brl_sync_queue old = queue->sync;
+   const bool exact_prior = queue->sync.exact_prior;
+   const bool serialize = queue->sync.serialize;
+   const bool stage_overlap = queue->sync.stage_overlap;
+   const bool precise_tile_evictions = queue->sync.precise_tile_evictions;
+   const bool direct_single_footprints = queue->sync.direct_single_footprints;
+   const bool load_hazard_frag = queue->sync.load_hazard_frag;
+
    memset(&queue->sync, 0, sizeof(queue->sync));
-   queue->sync.exact_prior = old.exact_prior;
-   queue->sync.serialize = old.serialize;
-   queue->sync.stage_overlap = old.stage_overlap;
-   queue->sync.precise_tile_evictions = old.precise_tile_evictions;
-   queue->sync.direct_single_footprints = old.direct_single_footprints;
+   queue->gpu_wait_generation++;
+   queue->sync.exact_prior = exact_prior;
+   queue->sync.serialize = serialize;
+   queue->sync.stage_overlap = stage_overlap;
+   queue->sync.precise_tile_evictions = precise_tile_evictions;
+   queue->sync.direct_single_footprints = direct_single_footprints;
+   queue->sync.load_hazard_frag = load_hazard_frag;
    /* The submission that starts it waits for all sibling work too. */
    memset(queue->sib.submitted[0], 0, sizeof(queue->sib.submitted[0]));
    queue->sib.used = false;
@@ -1462,6 +1708,37 @@ brl_queue_admit(struct brl_queue *queue, unsigned render_rq)
        result != VK_ERROR_OUT_OF_DEVICE_MEMORY)
       result = vk_queue_set_lost(&queue->vk, "Kernel queue admission failed");
    simple_mtx_unlock(&queue->vk.lock);
+   return result;
+}
+
+/* The submit callback runs on whichever thread flushes a parked submission
+ * (vkSignalSemaphore, another queue's submit), concurrently with admission
+ * on the thread that owns the queue. Create or replace the kernel queue
+ * under the lock admission takes. vk_queue_submit_final() already holds it
+ * around the callback of an internally synchronized or emulated queue, the
+ * queue passed here being the backing one. As in admission, nothing else
+ * is acquired under it.
+ */
+static VkResult
+brl_queue_ensure_drm_for_submit(struct brl_device *dev, struct brl_queue *queue,
+                               unsigned render_rq, bool *replaced)
+{
+   *replaced = false;
+   /* Admission only creates a missing kernel queue and only this callback,
+    * which runs once at a time per queue, replaces one: a kernel queue that
+    * covers the submission stays. */
+   if (brl_queue_drm_covers(queue, brl_queue_supported_render_rq(dev, render_rq)))
+      return VK_SUCCESS;
+
+   const bool locked =
+      queue->vk.real_queue != NULL || queue->vk.internally_synchronized;
+   if (locked)
+      simple_mtx_assert_locked(&queue->vk.lock);
+   else
+      simple_mtx_lock(&queue->vk.lock);
+   VkResult result = brl_queue_ensure_drm(dev, queue, render_rq, replaced);
+   if (!locked)
+      simple_mtx_unlock(&queue->vk.lock);
    return result;
 }
 
@@ -1544,6 +1821,86 @@ brl_QueueBindSparse(VkQueue _queue, uint32_t bindInfoCount,
    return vk_common_QueueBindSparse(_queue, bindInfoCount, pBindInfo, fence);
 }
 
+static VkResult
+brl_queue_wait_timeline_point(struct brl_device *dev, struct brl_queue *queue,
+                             uint32_t handle, uint64_t point)
+{
+   /* Every point up to target is with the kernel, which signals it, with
+    * an error fence if the VM fails (brl_check_status()). The wait needs
+    * no timer to notice device loss.
+    */
+   int err;
+   do {
+      err = drmSyncobjTimelineWait(
+         dev->dev.fd, &handle, &point, 1, INT64_MAX,
+         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+   } while (err == -EINTR || (err == -1 && errno == EINTR));
+
+   if (err) {
+      const int error = err == -1 ? errno : -err;
+      /* A fault the driver can see explains the failure better. */
+      VkResult status = vk_device_check_status_after_wait(&dev->vk);
+      if (status != VK_SUCCESS)
+         return status;
+      vk_queue_set_lost(&queue->vk, "DRM timeline wait failed: %s",
+                        strerror(error));
+      return vk_device_check_status_after_wait(&dev->vk);
+   }
+
+   return VK_SUCCESS;
+}
+
+/* Wait directly on the queue's DRM timeline syncobj at its latest submitted
+ * point instead of creating a temporary binary syncobj, issuing an empty
+ * transfer submit, waiting on the copy, and destroying it. Threaded,
+ * deferred, and emulated queues fall back to the common implementation. */
+VKAPI_ATTR VkResult VKAPI_CALL
+brl_QueueWaitIdle(VkQueue _queue)
+{
+   VK_FROM_HANDLE(vk_queue, vk_queue, _queue);
+   struct brl_queue *queue = container_of(vk_queue, struct brl_queue, vk);
+   struct brl_device *dev = brl_queue_device(queue);
+
+   if (vk_device_is_lost(&dev->vk))
+      return vk_device_check_status_after_wait(&dev->vk);
+
+   if (!vk_queue_has_immediate_submit(&queue->vk) ||
+       vk_queue_is_emulated(&queue->vk) || !queue->drm.syncobj)
+      return vk_common_QueueWaitIdle(_queue);
+
+   uint64_t target = queue->drm.timeline_value;
+   uint64_t empty_target = queue->drm.empty_wait_point;
+
+   /* A parked submission that another thread flushed may have failed after
+    * taking a timeline point, which then never materializes. The loss is
+    * recorded before the deferred count drops, so look for it again now
+    * that the count is zero.
+    */
+   if (vk_device_is_lost_no_report(&dev->vk))
+      return vk_device_check_status_after_wait(&dev->vk);
+
+   if (target > p_atomic_read(&queue->drm.signalled_value)) {
+      VkResult res =
+         brl_queue_wait_timeline_point(dev, queue, queue->drm.syncobj, target);
+      if (res != VK_SUCCESS)
+         return res;
+
+      brl_queue_note_signalled(queue, target);
+   }
+
+   if (empty_target > 0 && queue->drm.empty_wait_syncobj) {
+      VkResult res = brl_queue_wait_timeline_point(
+         dev, queue, queue->drm.empty_wait_syncobj, empty_target);
+      if (res != VK_SUCCESS)
+         return res;
+
+      if (queue->drm.empty_wait_point == empty_target)
+         queue->drm.empty_wait_point = 0;
+   }
+
+   return vk_device_check_status_after_wait(&dev->vk);
+}
+
 /* Sibling kernel queues (brl_queue::sib) on G17P: kernel queues per VkQueue,
  * the primary included. macOS spreads one Metal queue over up to three
  * firmware compute queues of one context and runs two kicks at once
@@ -1562,10 +1919,13 @@ static_assert(BRL_G17P_SIBLING_QUEUES <= BRL_QUEUE_SIBLINGS_MAX,
 #define BRL_G17P_SIBLING_MIN_IN_FLIGHT 2
 
 /* Fewest application dispatch threads a stream needs to go to a sibling
- * (brl_sibling_eligible). A 32-thread stream at depth 4 ran 13% slower on
- * siblings, the 2.1 GFLOP ALU stream faster; 65536 lies between them but
- * was not swept, so the crossover is not known more closely. */
-#define BRL_G17P_SIBLING_MIN_THREADS 65536
+ * (brl_sibling_eligible). On the A18 Pro, 65536-thread streams lose on
+ * siblings: gpubench compute.uber ran 25% slower (ilp, depth 4 and 16) and
+ * 5% slower (divergent) than on the primary kernel queue alone, while the
+ * 262144-thread ALU stream breaks even and the 4M-thread bandwidth stream
+ * gains. A 32-thread stream at depth 4 also ran 13% slower. Gallium's
+ * sibling routing uses the same floor. */
+#define BRL_G17P_SIBLING_MIN_THREADS 262144
 
 /* A submission a sibling kernel queue may run (brl_queue::sib): its streams
  * dispatch at least BRL_G17P_SIBLING_MIN_THREADS threads each (or only
@@ -1626,11 +1986,43 @@ brl_sibling_eligible(struct brl_device *dev, const struct brl_queue *queue,
  * (a depth-2 compute stream ran 19% slower with siblings on the M4 Pro).
  * With work queued behind them, the overlap fills the launch and drain gaps
  * between kicks instead. */
+/* Per-submission cache of queue->drm.syncobj's observed timeline point so a
+ * single submission queries the queue timeline at most once across packing,
+ * pending-reap, timestamp/wait hazards, and sibling eligibility checks. */
+struct brl_queue_done_cache {
+   bool valid;
+   bool reaped;
+   uint64_t point;
+};
+
+static bool
+brl_queue_query_done(struct brl_device *dev, struct brl_queue *queue,
+                    struct brl_queue_done_cache *cache, uint64_t *done_out)
+{
+   if (cache && cache->valid) {
+      *done_out = MAX2(cache->point, p_atomic_read(&queue->drm.signalled_value));
+      return true;
+   }
+
+   uint64_t done = 0;
+   if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &done, 1) != 0)
+      return false;
+
+   brl_queue_note_signalled(queue, done);
+   if (cache) {
+      cache->point = done;
+      cache->valid = true;
+   }
+   *done_out = done;
+   return true;
+}
+
 /* Query the queue timeline's signalled point, short-circuiting through the
  * cached monotonic lower bound whenever it already covers `target`. */
 static bool
 brl_queue_query_progress(struct brl_device *dev, struct brl_queue *queue,
-                        uint64_t target, uint64_t *done_out)
+                        uint64_t target, struct brl_queue_done_cache *cache,
+                        uint64_t *done_out)
 {
    uint64_t done = p_atomic_read(&queue->drm.signalled_value);
    if (done >= target) {
@@ -1638,39 +2030,34 @@ brl_queue_query_progress(struct brl_device *dev, struct brl_queue *queue,
       return true;
    }
 
-   if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &done, 1) != 0)
-      return false;
-
-   brl_queue_note_signalled(queue, done);
-   *done_out = done;
-   return true;
+   return brl_queue_query_done(dev, queue, cache, done_out);
 }
 
 static bool
 brl_sibling_deep(struct brl_device *dev, struct brl_queue *queue,
-                uint64_t submitted_point)
+                uint64_t submitted_point, struct brl_queue_done_cache *cache)
 {
    uint64_t done = p_atomic_read(&queue->drm.signalled_value);
    if (submitted_point <= done ||
        submitted_point - done < BRL_G17P_SIBLING_MIN_IN_FLIGHT)
       return false;
 
-   if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &done, 1))
+   if (!brl_queue_query_done(dev, queue, cache, &done))
       return false;
-   brl_queue_note_signalled(queue, done);
    return submitted_point > done &&
           submitted_point - done >= BRL_G17P_SIBLING_MIN_IN_FLIGHT;
 }
 
 /* Whether any sibling kernel queue may still be executing work. */
 static bool
-brl_sibling_in_flight(struct brl_device *dev, struct brl_queue *queue)
+brl_sibling_in_flight(struct brl_device *dev, struct brl_queue *queue,
+                     struct brl_queue_done_cache *cache)
 {
    if (queue->sib.count <= 1 || !queue->sib.used || !queue->sib.last_point)
       return false;
 
    uint64_t done = 0;
-   if (!brl_queue_query_progress(dev, queue, queue->sib.last_point, &done))
+   if (!brl_queue_query_progress(dev, queue, queue->sib.last_point, cache, &done))
       return true;
    return done < queue->sib.last_point;
 }
@@ -1679,39 +2066,21 @@ brl_sibling_in_flight(struct brl_device *dev, struct brl_queue *queue)
  * the primary kernel queue; sibling routing stays off until it completes so
  * no second kernel queue can run beside a packed atomic chain. */
 static bool
-brl_sibling_packed_atomic_busy(struct brl_device *dev, struct brl_queue *queue)
+brl_sibling_packed_atomic_busy(struct brl_device *dev, struct brl_queue *queue,
+                              struct brl_queue_done_cache *cache)
 {
    if (!queue->sib.packed_atomic_point)
       return false;
 
    uint64_t done = 0;
    if (!brl_queue_query_progress(dev, queue, queue->sib.packed_atomic_point,
-                                &done))
+                                cache, &done))
       return true;
    if (done >= queue->sib.packed_atomic_point) {
       queue->sib.packed_atomic_point = 0;
       return false;
    }
    return true;
-}
-
-static struct brl_cs *
-brl_submit_unordered_start_ts(const struct vk_queue_submit *submit)
-{
-   if (!submit->command_buffer_count)
-      return NULL;
-
-   struct brl_cmd_buffer *cmd =
-      (struct brl_cmd_buffer *)submit->command_buffers[0];
-   if (!cmd->sync.has_unordered_start_ts)
-      return NULL;
-
-   list_for_each_entry(struct brl_cs, cs, &cmd->control_streams, node) {
-      if (cs->unordered_start_ts && cs->timestamp.start.handle)
-         return cs;
-   }
-
-   return NULL;
 }
 
 /* Strong AGX3 CDM barrier flags, grounded on every G15--G18 identity
@@ -1786,6 +2155,29 @@ brl_host_flush_names_earlier(const uint16_t barrier[BRL_SYNC_NUM_SQ],
    return false;
 }
 
+/* Whether the kernel installed a fence for point on the queue's timeline,
+ * without waiting for it to signal. Unknown counts as yes. */
+static bool
+brl_queue_point_published(struct brl_device *dev, struct brl_queue *queue,
+                         uint64_t point)
+{
+   int ret = drmSyncobjTimelineWait(dev->dev.fd, &queue->drm.syncobj, &point, 1,
+                                    0, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+                                    NULL);
+   return ret != -ETIME;
+}
+
+#define BRL_QUEUE_SUBMIT_PAYLOAD_MAX_RETAIN (64u * 1024u)
+
+static inline void
+brl_queue_reset_submit_payload(struct brl_queue *queue)
+{
+   if (queue->submit_payload.capacity > BRL_QUEUE_SUBMIT_PAYLOAD_MAX_RETAIN)
+      util_dynarray_fini(&queue->submit_payload);
+   else
+      util_dynarray_clear(&queue->submit_payload);
+}
+
 /* Submits the recordings of `submit`. With submit packing these are the
  * submission's packets and the command buffers it left alone; `original`
  * is the application's submission, and `extra_bos` are the buffers the
@@ -1793,13 +2185,120 @@ brl_host_flush_names_earlier(const uint16_t barrier[BRL_SYNC_NUM_SQ],
  * loaders (brl_pack_runs()). *untouched is set when a host allocation failed
  * before any queue or synchronization state changed: the submission can
  * fail with that error and the queue stays usable. */
+struct brl_queue_deferred_reset {
+   struct brl_cmd_buffer *cmdbuf;
+   struct brl_cs *cs;
+   const struct brl_sync_resolved *sync;
+   unsigned cmdbuf_idx;
+};
+
+static VkResult
+brl_queue_emit_deferred_heap_reset(
+   struct brl_device *dev, struct brl_queue *queue,
+   struct util_dynarray *payload, struct brl_frame_anatomy_submit *anatomy,
+   struct brl_cmd_pending *pending,
+   struct brl_queue_deferred_reset deferred[BRL_HEAP_SLOTS],
+   uint8_t defer_order[BRL_HEAP_SLOTS], unsigned *defer_count, unsigned hs,
+   bool sib_rewrite, const uint64_t prior_base[BRL_SYNC_NUM_SQ],
+   const uint64_t kq_base[BRL_SYNC_NUM_SQ], bool *sib_earlier,
+   uint32_t nr_vdm, uint32_t *nr_cdm)
+{
+   struct brl_cmd_buffer *dcmd = deferred[hs].cmdbuf;
+   struct brl_cs *dcs = deferred[hs].cs;
+   const struct brl_sync_resolved *dsync = deferred[hs].sync;
+   const unsigned di = deferred[hs].cmdbuf_idx;
+   if (!dcs)
+      return VK_SUCCESS;
+
+   deferred[hs].cs = NULL;
+   for (unsigned j = 0; j < *defer_count; ++j) {
+      if (defer_order[j] == hs) {
+         memmove(&defer_order[j], &defer_order[j + 1],
+                 (*defer_count - 1 - j) * sizeof(defer_order[0]));
+         (*defer_count)--;
+         break;
+      }
+   }
+
+   struct drm_asahi_cmd_header header = agx_cmd_header(
+      true, dsync->barrier[BRL_SYNC_VDM], dsync->barrier[BRL_SYNC_CDM]);
+   uint64_t command_prior[BRL_SYNC_NUM_SQ] = {
+      dsync->prior[BRL_SYNC_VDM], dsync->prior[BRL_SYNC_CDM],
+   };
+   if (sib_rewrite)
+      brl_drm_sibling_prefix(command_prior, dsync->barrier, prior_base,
+                            kq_base, sib_earlier);
+   assert(header.vdm_barrier == DRM_ASAHI_BARRIER_NONE ||
+          header.vdm_barrier <= nr_vdm);
+   assert(header.cdm_barrier == DRM_ASAHI_BARRIER_NONE ||
+          header.cdm_barrier <= *nr_cdm);
+
+   perf_debug(dcmd, "%u: Submitting deferred heap-reset CDM", di);
+   assert(dcs->stats.cmds > 0 || dcs->stats.flushes > 0);
+   asahi_append_compute_attachments(dev, payload, dcs);
+   if (agx_chip_g17_m5(dev->dev.chip) &&
+       (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES)) {
+      if (dcs->compute_resources.size > UINT16_MAX) {
+         brl_queue_reset_submit_payload(queue);
+         if (unlikely(anatomy))
+            brl_frame_anatomy_end_submit(anatomy, dev, queue,
+                                        VK_ERROR_DEVICE_LOST);
+         brl_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
+         return vk_device_set_lost(
+            &dev->vk, "M5 compute resource list too large (%u bytes)",
+            dcs->compute_resources.size);
+      }
+      const struct drm_asahi_cmd_header resources = {
+         .cmd_type = DRM_ASAHI_SET_COMPUTE_RESOURCES,
+         .size = dcs->compute_resources.size,
+         .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+         .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      };
+      util_dynarray_append(payload, resources);
+      util_dynarray_append_array(payload, uint8_t,
+                                 dcs->compute_resources.data,
+                                 dcs->compute_resources.size);
+   }
+   struct drm_asahi_cmd_compute_with_prior cmd = {0};
+   brl_queue_fill_cdm_command(dev, queue, dcs, &cmd.legacy);
+   if (unlikely(anatomy))
+      brl_frame_anatomy_compute(anatomy, dev, dcs, &cmd.legacy, di,
+                               nr_vdm + *nr_cdm, payload->size);
+   if (queue->sync.exact_prior) {
+      header.size = sizeof(cmd);
+      cmd.prior_vdm = command_prior[BRL_SYNC_VDM];
+      cmd.prior_cdm = command_prior[BRL_SYNC_CDM];
+   }
+   struct drm_asahi_cmd_compute_g18 g18;
+   struct drm_asahi_cmd_header g18_header = header;
+   if (brl_drm_compute_command_g18_pack_priors(
+          dev->dev.params.features, &cmd.legacy,
+          queue->sync.exact_prior ? cmd.prior_vdm : 0,
+          queue->sync.exact_prior ? cmd.prior_cdm : 0,
+          &dcs->g18_compute_resources, &g18, &g18_header.size)) {
+      util_dynarray_append(payload, g18_header);
+      util_dynarray_append_array(payload, uint8_t, &g18, g18_header.size);
+      (*nr_cdm)++;
+      return VK_SUCCESS;
+   }
+   util_dynarray_append(payload, header);
+   util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
+   (*nr_cdm)++;
+   return VK_SUCCESS;
+}
+
 static VkResult
 queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
                         struct vk_queue_submit *submit,
                         const struct vk_queue_submit *original,
                         struct agx_bo *const *extra_bos,
-                        unsigned extra_bo_count, bool *untouched)
+                        unsigned extra_bo_count,
+                        struct brl_queue_done_cache *done_cache,
+                        bool allow_gpu_waits, bool *untouched)
 {
+   struct brl_queue_done_cache local_cache = {0};
+   if (!done_cache)
+      done_cache = &local_cache;
    *untouched = false;
    bool flush_sstt = false;
    const bool bound = submit->buffer_bind_count || submit->image_bind_count ||
@@ -1816,24 +2315,87 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
                    brl_sparse_submission_updates_sstt(submit);
    }
 
-   /* Gather recorded control streams, deferred host flushes, query resets, and
-    * barrier epochs up front so empty submissions take the fast path without
-    * scanning timestamps or ray-query stages. */
-   uint32_t sq_count[BRL_SYNC_NUM_SQ] = {0, 0};
+   /* Gather recorded control streams, leading unordered start timestamp,
+    * ray-query stages, occlusion-query ends, payload size estimate, deferred
+    * host flushes, query resets, and barrier epochs in a single pass so empty
+    * submissions fast-path and non-empty submits avoid redundant list walks. */
+   uint64_t recorded_sq_count[BRL_SYNC_NUM_SQ] = {0};
    bool any_sync_epoch = false;
    bool has_query_reset = false;
+   bool any_oq_ends = false;
+   bool any_uses_events = false;
    uint8_t host_flush_kinds = 0;
+   struct brl_cs *uts_cs = NULL;
+   unsigned render_rq = 0;
+   size_t est_payload_bytes = 1024;
+   const bool check_render_rq =
+      dev->gen1_native_graphics_rq || dev->gen1_native_fragment_rq;
+   const bool native_attachments = agx_chip_native_or_g18g(dev->dev.chip);
+   const bool has_compute_res =
+      agx_chip_g17_m5(dev->dev.chip) &&
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES);
+   const bool has_g18_compute_res = agx_g18_compute_resources(&dev->dev);
+   const bool has_g18_render_res = agx_g18_graphics_scratch(&dev->dev);
+   const bool has_render_res =
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES) != 0;
    const bool same_submit = submit == original;
    for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
       struct brl_cmd_buffer *cmdbuf =
          (struct brl_cmd_buffer *)submit->command_buffers[i];
+      const bool check_uts = i == 0 && cmdbuf->sync.has_unordered_start_ts;
 
-      list_for_each_entry(struct brl_cs, cs, &cmdbuf->control_streams, node)
-         sq_count[brl_sync_sq(cs)]++;
+      list_for_each_entry(struct brl_cs, cs, &cmdbuf->control_streams, node) {
+         recorded_sq_count[brl_sync_sq(cs)]++;
+         if (unlikely(check_uts) && !uts_cs && cs->unordered_start_ts &&
+             cs->timestamp.start.handle)
+            uts_cs = cs;
+         if (cs->type == BRL_CS_VDM) {
+            if (unlikely(check_render_rq)) {
+               if (cs->gen1_native_vertex_rq)
+                  render_rq |= BRL_RENDER_RQ_VERTEX;
+               if (cs->gen1_native_fragment_rq)
+                  render_rq |= BRL_RENDER_RQ_FRAGMENT;
+            }
+            est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
+                                 (has_g18_render_res
+                                     ? sizeof(struct drm_asahi_cmd_render_g18)
+                                     : sizeof(struct drm_asahi_cmd_render_staged));
+            if (native_attachments) {
+               est_payload_bytes +=
+                  sizeof(struct drm_asahi_cmd_header) +
+                  MIN2(cs->fragment_attachments.count,
+                       dev->dev.params.max_attachments) *
+                     sizeof(struct drm_asahi_attachment);
+            }
+            if (has_render_res) {
+               est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
+                                    sizeof(struct drm_asahi_render_program_v2) +
+                                    cs->render_resources.size;
+            }
+         } else {
+            est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
+                                 (has_g18_compute_res
+                                     ? sizeof(struct drm_asahi_cmd_compute_g18)
+                                     : sizeof(struct drm_asahi_cmd_compute_with_prior));
+            if (native_attachments) {
+               est_payload_bytes +=
+                  sizeof(struct drm_asahi_cmd_header) +
+                  MIN2(cs->compute_attachments.count,
+                       dev->dev.params.max_attachments) *
+                     sizeof(struct drm_asahi_attachment);
+            }
+            if (has_compute_res) {
+               est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
+                                    cs->compute_resources.size;
+            }
+         }
+      }
       any_sync_epoch |= cmdbuf->sync.epoch != 0;
       if (same_submit) {
          has_query_reset |= cmdbuf->sync.has_gpu_query_reset;
          host_flush_kinds |= cmdbuf->sync.host_flush_kinds;
+         any_oq_ends |= cmdbuf->oq_ends.size != 0;
+         any_uses_events |= cmdbuf->state.uses_events;
       }
    }
    if (!same_submit) {
@@ -1842,8 +2404,19 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
             (const struct brl_cmd_buffer *)original->command_buffers[i];
          has_query_reset |= cmdbuf->sync.has_gpu_query_reset;
          host_flush_kinds |= cmdbuf->sync.host_flush_kinds;
+         any_oq_ends |= cmdbuf->oq_ends.size != 0;
+         any_uses_events |= cmdbuf->state.uses_events;
       }
    }
+   if (unlikely(!brl_sync_submit_stream_count_fits(recorded_sq_count))) {
+      *untouched = !bound;
+      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   uint32_t sq_count[BRL_SYNC_NUM_SQ] = {
+      [BRL_SYNC_VDM] = recorded_sq_count[BRL_SYNC_VDM],
+      [BRL_SYNC_CDM] = recorded_sq_count[BRL_SYNC_CDM],
+   };
    const bool host_flush = host_flush_kinds != 0;
    const unsigned stream_count = sq_count[BRL_SYNC_VDM] + sq_count[BRL_SYNC_CDM];
 
@@ -1857,7 +2430,7 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
                 queue, (struct brl_cmd_buffer *const *)submit->command_buffers,
                 submit->command_buffer_count, false, false, 0, NULL,
                 &tail_raised))
-            return vk_device_set_lost(&dev->vk, "Asahi command ordinal overflow");
+            return vk_device_set_lost(&dev->vk, "Borealis command ordinal overflow");
          if (tail_raised) {
             uint64_t sq_pt = MAX2(queue->drm.last_sq_point[BRL_SYNC_VDM],
                                   queue->drm.last_sq_point[BRL_SYNC_CDM]);
@@ -1868,9 +2441,6 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
       }
       return queue_submit_empty(dev, queue, submit);
    }
-
-   struct brl_cs *uts_cs = brl_submit_unordered_start_ts(submit);
-   const unsigned render_rq = brl_submit_needs_render_rq(dev, submit);
    /* VDM and CDM subqueues (and sibling kernel queues) can start commands
     * independently. If the opposite subqueue, a sibling kernel queue, an
     * earlier GPU query reset submission, or an earlier submission that raised
@@ -1885,8 +2455,14 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
     * zeroing. Tracking last_tail_point closes barrier-tail ordering without
     * permanently disabling the fast path once the tail's source work has
     * completed (queue->sync.tail holds monotonic ordinals that never reset to
-    * 0). Cross-queue resets require a semaphore wait (submit->wait_count > 0)
-    * or host completion.
+    * 0). Only a tail whose second scope holds the stamp raises it: a
+    * dependency into COMPUTE_SHADER alone, as between back-to-back verified
+    * dispatches, orders the next dispatch but not the stamp. Where the
+    * kernel publishes stamps on the host, a carrier for it would cost two
+    * round trips per submission: the carrier waits for the previous
+    * submission's end stamp, and the first command, which follows the
+    * carrier, for the carrier's. Cross-queue resets require a semaphore wait
+    * (submit->wait_count > 0) or host completion.
     *
     * Sparse binds and command buffers are never merged into one submit, so
     * uts_cs != NULL implies !flush_sstt (asserted below). */
@@ -1902,8 +2478,8 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
          check_point = MAX2(check_point, queue->sib.last_point);
       if (check_point > 0) {
          uint64_t done = 0;
-         const bool ok =
-            brl_queue_query_progress(dev, queue, check_point, &done);
+         const bool ok = brl_queue_query_progress(dev, queue, check_point,
+                                                 done_cache, &done);
          prior_busy = !ok || done < check_point;
          if (ok) {
             if (queue->drm.last_sq_point[other_sq] > 0 &&
@@ -1918,10 +2494,11 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
          }
       }
    }
+   const bool empty_wait_pending = brl_queue_empty_wait_pending(dev, queue);
    const bool ts_carrier =
       uts_cs != NULL &&
       (submit->wait_count > 0 || prior_busy ||
-       queue->drm.empty_wait_point != 0 ||
+       empty_wait_pending ||
        (queue->drm.id != UINT32_MAX && (render_rq & ~queue->drm.render_rq)) ||
        queue->sync.serialize || !queue->sync.exact_prior);
    const bool prepend_cdm = flush_sstt || ts_carrier;
@@ -1952,51 +2529,34 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
    }
 
    /* Resolved sync fields, one entry per stream occurrence: a
-    * simultaneous-use command buffer may occur more than once. A sparse bind
-    * that only flushes the sparse table has none, and resizing a never
-    * allocated array to zero returns NULL. */
+    * simultaneous-use command buffer may occur more than once, and sibling
+    * routing inspects the resolved array before emission. A single command
+    * buffer without sibling queues can keep resolved fields in cs->sync
+    * unless it allows simultaneous use. Those submissions need per-submit
+    * sync_resolved storage because another queue can submit the same command
+    * buffer concurrently. */
    const unsigned resolved_count = command_count - prepend_cdm - host_flush;
-   if (resolved_count &&
+   const bool need_resolved =
+      resolved_count &&
+      (submit->command_buffer_count > 1 || queue->sib.count > 1 ||
+       (((const struct brl_cmd_buffer *)submit->command_buffers[0])->usage_flags &
+        VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT));
+   if (need_resolved &&
        !util_dynarray_resize(&queue->sync_resolved, struct brl_sync_resolved,
                              resolved_count)) {
       *untouched = !bound;
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
-   /* Driver-owned buffers used by packed submissions have no application handle to
-    * keep them alive: the BO cache would hand them out again without waiting
-    * for the GPU. Application recordings follow Vulkan lifetime rules while
-    * the device is healthy and are retained during device-loss unwinding in
-    * brl_free_resettable_cmd_buffer(). Pin before anything below changes queue
-    * or synchronization state, so a failed allocation leaves nothing to roll
-    * back. */
-   struct brl_cmd_pending *pending = NULL;
-   if (extra_bo_count && !dev->dev.is_virtio) {
-      unsigned chunks = 1 + (command_count - 1) / max_commands_per_submit(dev);
-      VkResult pin_result =
-         brl_cmd_pending_begin(dev, chunks, extra_bos, extra_bo_count, &pending);
-      if (pin_result != VK_SUCCESS) {
-         *untouched = !bound;
-         return vk_error(queue, pin_result);
-      }
+   /* Reuse the per-queue ioctl payload buffer across submissions and pre-size
+    * to the exact upper bound computed above so command emission never grows
+    * or reallocates mid-submit. */
+   util_dynarray_clear(&queue->submit_payload);
+   if (!util_dynarray_ensure_cap(&queue->submit_payload, est_payload_bytes)) {
+      brl_queue_reset_submit_payload(queue);
+      *untouched = !bound;
+      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
-
-   bool replaced;
-   VkResult queue_result =
-      brl_queue_ensure_drm(dev, queue, render_rq, &replaced);
-   if (queue_result != VK_SUCCESS) {
-      brl_cmd_pending_end(dev, pending, queue, queue_result);
-      return queue_result;
-   }
-
-   /* The new kernel queue starts after all work of the one it replaces. */
-   const uint64_t replaced_point = queue->drm.timeline_value;
-   if (replaced)
-      brl_queue_restart_sync(queue);
-
-   const uint64_t prior_base[BRL_SYNC_NUM_SQ] = {
-      queue->sync.submitted[BRL_SYNC_VDM], queue->sync.submitted[BRL_SYNC_CDM],
-   };
 
    /* Independent engines and physical render queues may finish
     * out of order. Publish API signals from the cumulative queue point,
@@ -2009,24 +2569,107 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
    const bool cumulative_signals = brl_queue_uses_cumulative_signals(&dev->dev);
    const bool chunk_timelines = cumulative_signals &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS) &&
-      agx_chip_g17_m5(dev->dev.chip) &&
+      agx_chip_is_agx3_single_die(dev->dev.chip) &&
       command_count > max_commands_per_submit(dev);
    const bool kernel_cumulative = brl_queue_kernel_cumulative_supported(
       &dev->dev, cumulative_signals, chunk_timelines, submit->signal_count);
    const unsigned kernel_signal_count =
       cumulative_signals && !kernel_cumulative ? 0 : submit->signal_count;
+
+   /* Reserve +4 slots: optional own-timeline wait, optional empty-wait
+    * timeline wait, queue timeline signal, and optional in-place pending
+    * binary completion signal (single-ioctl and split-submission paths). Use a
+    * stack buffer for the common <= 32-sync case to avoid VLA/alloca overhead
+    * and stack risk, and allocate any heap fallback before queue replacement
+    * or synchronization state changes so host OOM stays retryable. */
+   const size_t sync_cap = (size_t)submit->wait_count + kernel_signal_count + 4;
+   struct drm_asahi_sync syncs_stack[32];
+   struct drm_asahi_sync *syncs_heap = NULL;
+   struct drm_asahi_sync *syncs = syncs_stack;
+   if (unlikely(sync_cap > ARRAY_SIZE(syncs_stack))) {
+      if (sync_cap <= SIZE_MAX / sizeof(*syncs))
+         syncs_heap = malloc(sync_cap * sizeof(*syncs));
+      if (!syncs_heap) {
+         brl_queue_reset_submit_payload(queue);
+         *untouched = !bound;
+         return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      syncs = syncs_heap;
+   }
+
+   /* Driver-owned buffers used by packed submissions have no application handle to
+    * keep them alive: the BO cache would hand them out again without waiting
+    * for the GPU. Application recordings follow Vulkan lifetime rules while
+    * the device is healthy and are retained during device-loss unwinding in
+    * brl_free_resettable_cmd_buffer(). Pin before anything below changes queue
+    * or synchronization state, so a failed allocation leaves nothing to roll
+    * back. */
+   struct brl_cmd_pending *pending = NULL;
+   if (extra_bo_count && !dev->dev.is_virtio) {
+      unsigned chunks = 1 + (command_count - 1) / max_commands_per_submit(dev);
+      VkResult pin_result = brl_cmd_pending_begin(
+         dev, chunks, extra_bos, extra_bo_count, queue, &done_cache->valid,
+         &done_cache->point, done_cache->reaped, &pending);
+      done_cache->reaped = true;
+      if (pin_result != VK_SUCCESS) {
+         brl_queue_reset_submit_payload(queue);
+         free(syncs_heap);
+         *untouched = !bound;
+         return vk_error(queue, pin_result);
+      }
+   }
+
+   bool replaced;
+   VkResult queue_result =
+      brl_queue_ensure_drm_for_submit(dev, queue, render_rq, &replaced);
+   if (queue_result != VK_SUCCESS) {
+      brl_queue_reset_submit_payload(queue);
+      brl_cmd_pending_end(dev, pending, queue, queue_result);
+      free(syncs_heap);
+      return queue_result;
+   }
+
+   /* The new kernel queue starts after all work of the one it replaces. */
+   const uint64_t replaced_point = queue->drm.timeline_value;
+   if (replaced)
+      brl_queue_restart_sync(queue);
+
+   /* What a refused submission must undo (brl_drm_submit_refusal()): the
+    * queue's synchronization state, its timeline cursor and its sibling
+    * rotation. Only where the kernel can refuse without touching the outputs.
+    * Sparse binds are already done by now, and virtio's host answers for its
+    * own kernel. */
+   const bool may_refuse =
+      !bound && !dev->dev.is_virtio &&
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED);
+   const uint64_t undo_timeline_value = queue->drm.timeline_value;
+   const uint32_t undo_sib_next = queue->sib.next;
+
+   const uint64_t prior_base[BRL_SYNC_NUM_SQ] = {
+      queue->sync.submitted[BRL_SYNC_VDM], queue->sync.submitted[BRL_SYNC_CDM],
+   };
+
    const uint64_t point_count = chunk_timelines
       ? 1 + (command_count - 1) / max_commands_per_submit(dev) : 1;
    if (queue->drm.timeline_value > UINT64_MAX - point_count) {
+      brl_queue_reset_submit_payload(queue);
       brl_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
-      return vk_device_set_lost(&dev->vk, "Asahi queue timeline overflow");
+      free(syncs_heap);
+      return vk_device_set_lost(&dev->vk, "Borealis queue timeline overflow");
    }
    const uint64_t first_chunk_point = queue->drm.timeline_value + 1;
    queue->drm.timeline_value += point_count;
    unsigned wait_count = 0;
-   struct drm_asahi_sync *syncs =
-      alloca((submit->wait_count + kernel_signal_count + 3) *
-             sizeof(struct drm_asahi_sync));
+
+   /* Same-queue waits become prior floors (brl_gpu_waits.h). Only while
+    * every earlier submission stayed on the primary kernel queue with exact
+    * ordinals continuing from the signal: not across a kernel queue
+    * replacement, not after a sibling kernel queue has run, and not on
+    * the segments of a submit split around leading timestamps. */
+   const bool gpu_waits_ok = queue->sync.exact_prior && !queue->sib.used;
+   const bool gpu_waits = brl_queue_submit_can_lower_gpu_waits(
+      gpu_waits_ok, allow_gpu_waits, replaced, flush_sstt);
+   uint64_t wait_floor[BRL_SYNC_NUM_SQ] = {0};
 
    /* At most one wait on the queue's own timeline: the kernel refuses two
     * points of one timeline in a submission. own_wait is its index. */
@@ -2036,35 +2679,46 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
                                queue->drm.syncobj, replaced_point);
    }
 
-   /* Waits an earlier empty submission transferred into the queue timeline
+   /* Waits an earlier empty submission transferred into empty_wait_syncobj
     * (queue_submit_empty()) order this submission too, until they are known
     * complete: work sent to a sibling kernel queue or in a later chunk is not
     * ordered after the kernel job that first carried them. */
-   if (queue->drm.empty_wait_point) {
-      uint64_t done = 0;
-      const bool queried =
-         brl_queue_query_progress(dev, queue, queue->drm.empty_wait_point,
-                                 &done);
-      if (brl_drm_empty_wait_pending(queue->drm.empty_wait_point, queried,
-                                    done)) {
-         brl_drm_wait_own_timeline(syncs, &wait_count, 0, &own_wait,
-                                  queue->drm.syncobj,
-                                  queue->drm.empty_wait_point);
-      } else {
-         queue->drm.empty_wait_point = 0;
-      }
+   if (empty_wait_pending) {
+      syncs[wait_count++] = (struct drm_asahi_sync){
+         .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
+         .handle = queue->drm.empty_wait_syncobj,
+         .timeline_value = queue->drm.empty_wait_point,
+      };
    }
 
+   /* Check whether all waits of this submission are host-signalled or pure
+    * device-internal GPU waits BEFORE brl_gpu_waits_take() consumes binary
+    * wait records. Skip the external-wait query when this submission carries
+    * no signals, since external_wait_in_flight only governs signal purity. */
+   const bool external_wait_in_flight =
+      submit->signal_count > 0 && brl_queue_has_pending_external_wait(dev, queue);
+   const bool waits_gpu_internal =
+      brl_submit_waits_host_or_gpu_internal(dev, submit);
+   const bool pure_gpu_internal =
+      !external_wait_in_flight && waits_gpu_internal && !any_uses_events && !bound;
+
+   bool wait_blocks_vtx = own_wait >= 0;
    for (unsigned i = 0; i < submit->wait_count; ++i) {
+      const VkPipelineStageFlags2 wait_stages = submit->waits[i].stage_mask;
+      const bool stages_block_vtx =
+         !wait_stages ||
+         (brl_sync_kinds_dst(wait_stages) & (BRL_SYNC_GFX | BRL_SYNC_XFER)) != 0;
+
       /* The kernel rejects the submission if we try to wait on the same
-       * timeline semaphore at multiple points.
+       * timeline semaphore at multiple points: only the largest value of
+       * a timeline is waited for, which covers the others.
        *
        * TODO: Can we relax the UAPI?
        *
        * XXX: This is quadratic time.
        */
       if (submit->wait_count > 1 &&
-          (submit->waits[i].sync->flags & VK_SYNC_IS_TIMELINE)) {
+          (vk_sync_get_flags(submit->waits[i].sync) & VK_SYNC_IS_TIMELINE)) {
          bool skip = false;
          const uint64_t v1 = submit->waits[i].wait_value;
          for (unsigned j = 0; j < submit->wait_count; ++j) {
@@ -2076,10 +2730,23 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
             }
          }
 
-         if (skip)
+         if (skip) {
+            if (stages_block_vtx && !gpu_waits)
+               wait_blocks_vtx = true;
             continue;
+         }
       }
 
+      /* Same-queue waits become prior floors. Without gpu_waits a binary
+       * wait still consumes its record, and needs no input sync once its
+       * producer has been observed complete. */
+      if (brl_gpu_waits_take(dev, gpu_waits ? queue : NULL,
+                            submit->waits[i].sync, submit->waits[i].wait_value,
+                            wait_floor))
+         continue;
+
+      if (stages_block_vtx)
+         wait_blocks_vtx = true;
       asahi_fill_sync(&syncs[wait_count++], submit->waits[i].sync,
                       submit->waits[i].wait_value);
    }
@@ -2098,10 +2765,19 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
       .timeline_value = queue->drm.timeline_value,
    };
 
-   for (unsigned i = 0; i < original->command_buffer_count; ++i) {
-      brl_query_note_submit((struct brl_cmd_buffer *)original->command_buffers[i],
-                           queue, queue->drm.timeline_value);
+   if (unlikely(any_oq_ends)) {
+      for (unsigned i = 0; i < original->command_buffer_count; ++i) {
+         brl_query_note_submit(
+            (struct brl_cmd_buffer *)original->command_buffers[i], queue,
+            queue->drm.timeline_value);
+      }
    }
+
+   /* An in-flight vkCmdWaitEvents may synchronize with a host vkSetEvent after
+    * host vkGetQueryPoolResults: block host timestamp-reset elision across
+    * the device until this submission retires. */
+   if (unlikely(any_uses_events))
+      brl_query_stamps_note_untracked_access(dev, queue, queue->drm.timeline_value);
 
    /* Opt-in frame anatomy profiler (HK_FRAME_ANATOMY): NULL unless enabled
     * and this submit is sampled, so the hooks below cost one NULL test. */
@@ -2120,7 +2796,8 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
             continue;
          uint32_t handle = vk_sync_as_drm_syncobj(sync)->syncobj;
          bool done;
-         if (sync->flags & VK_SYNC_IS_TIMELINE) {
+         const bool is_timeline = vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE;
+         if (is_timeline) {
             uint64_t point = 0;
             timeline++;
             done = !drmSyncobjQuery(dev->dev.fd, &handle, &point, 1) &&
@@ -2130,7 +2807,7 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
          }
          if (!done) {
             pending++;
-            pending_timeline += !!(sync->flags & VK_SYNC_IS_TIMELINE);
+            pending_timeline += is_timeline;
          }
       }
       brl_frame_anatomy_note(dev, "submit waits=%u timeline=%u pending=%u "
@@ -2141,21 +2818,14 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
    }
 
    /* Now setup the command structs */
-   struct util_dynarray payload = UTIL_DYNARRAY_INIT;
-
-   /* A small submit otherwise grows the heap allocation once for its
-    * header and again for the command. Keep those payloads on the stack;
-    * util_dynarray moves to the heap if attachments or more commands need
-    * additional space. The ioctl consumes the payload before we return.
-    */
-   util_dynarray_init_from_stack(&payload, alloca(1024), 1024);
+   struct util_dynarray *payload = &queue->submit_payload;
 
    unsigned nr_vdm = 0, nr_cdm = 0;
 
    if (flush_sstt) {
       assert(queue->g17p_sstt_flush_bo);
       brl_queue_append_flush_lists(dev->dev.chip, dev->dev.params.features,
-                                  &payload);
+                                  payload);
       struct drm_asahi_cmd_header header = agx_cmd_header(true, 0, 0);
       const struct drm_asahi_cmd_compute_with_prior cmd = {
          .legacy = {
@@ -2168,24 +2838,39 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
       };
       if (queue->sync.exact_prior)
          header.size = sizeof(cmd);
-      util_dynarray_append(&payload, header);
-      util_dynarray_append_array(&payload, uint8_t, &cmd, header.size);
+      util_dynarray_append(payload, header);
+      util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
       nr_cdm++;
    }
 
-   /* Tile hazards against this queue's earlier submissions need the point
-    * the queue has completed; fetched only when a partial-tile render pass
-    * instance is submitted while such a footprint may still be running. On
-    * failure every earlier submission is treated as still running. */
-   uint64_t completed = 0;
-   if (brl_sync_submit_needs_completed(
+   /* Tile hazards against this queue's earlier submissions and retired exact
+    * prior pruning need the point the queue has completed. Start from the
+    * cached monotonic lower bound (kept fresh by host semaphore/fence waits
+    * and get_value calls via brl_gpu_waits) and refresh via drmSyncobjQuery()
+    * only when earlier submissions may have completed since the last observed
+    * point.
+    *
+    * When completed >= prior_point, every earlier submission is already known
+    * complete. When prior_point - completed == 1 (such as steady-state depth-2
+    * pipelining right after waiting on submission N-1) and no evicted tile
+    * footprint is still live, only the single in-flight submission N remains,
+    * so skipping the extra drmSyncobjQuery() ioctl avoids a syscall per submit
+    * without introducing false hazards. */
+   const uint64_t prior_point = first_chunk_point - 1;
+   uint64_t completed = p_atomic_read(&queue->drm.signalled_value);
+   const bool need_query =
+      completed < prior_point &&
+      (brl_sync_submit_needs_completed(
           queue, (struct brl_cmd_buffer *const *)submit->command_buffers,
-          submit->command_buffer_count)) {
+          submit->command_buffer_count) ||
+       brl_sync_submit_needs_prior_prune(
+          queue, (struct brl_cmd_buffer *const *)submit->command_buffers,
+          submit->command_buffer_count, wait_floor, host_flush));
+   if (need_query &&
+       !(prior_point - completed == 1 && queue->sync.evicted <= completed)) {
       uint64_t point = 0;
-      if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &point, 1) == 0) {
-         brl_queue_note_signalled(queue, point);
-         completed = point;
-      }
+      if (brl_queue_query_done(dev, queue, done_cache, &point))
+         completed = MAX2(completed, point);
    }
 
    /* Every command's barrier fields come from recorded dependencies. Legacy
@@ -2196,21 +2881,31 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
    const bool resolve = !queue->sync.serialize || queue->sync.exact_prior ||
                         queue->sync.stage_overlap;
    const struct brl_sync_resolved *resolved =
-      resolve ? queue->sync_resolved.data : NULL;
+      (resolve && need_resolved) ? queue->sync_resolved.data : NULL;
    const bool chain_first =
       wait_count > 0 &&
       !(dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS);
    bool tail_raised = false;
-   if (resolve && !brl_sync_resolve_submit_ex(queue,
+   if (may_refuse)
+      brl_sync_queue_undo_begin(&queue->sync, &queue->sync_undo);
+   memcpy(queue->sync.wait_floor, wait_floor, sizeof(wait_floor));
+   const bool sync_ok = !resolve || brl_sync_resolve_submit_ex(queue,
                           (struct brl_cmd_buffer *const *)submit->command_buffers,
                           submit->command_buffer_count, prepend_cdm,
-                          chain_first, completed, queue->sync_resolved.data,
-                          &tail_raised)) {
-      util_dynarray_fini(&payload);
+                          chain_first, completed,
+                          need_resolved ? queue->sync_resolved.data : NULL,
+                          &tail_raised);
+   if (may_refuse)
+      brl_sync_queue_undo_end(&queue->sync);
+   if (!sync_ok) {
+      memset(queue->sync.wait_floor, 0, sizeof(queue->sync.wait_floor));
+      brl_gpu_waits_forget_signals(dev, submit->signal_count, submit->signals);
+      brl_queue_reset_submit_payload(queue);
       if (unlikely(anatomy))
          brl_frame_anatomy_end_submit(anatomy, dev, queue, VK_ERROR_DEVICE_LOST);
       brl_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
-      return vk_device_set_lost(&dev->vk, "Asahi command ordinal overflow");
+      free(syncs_heap);
+      return vk_device_set_lost(&dev->vk, "Borealis command ordinal overflow");
    }
 
    /* The deferred host flush follows the first scopes of the dependencies
@@ -2220,14 +2915,18 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
    uint16_t flush_barrier[BRL_SYNC_NUM_SQ] = {DRM_ASAHI_BARRIER_NONE,
                                              DRM_ASAHI_BARRIER_NONE};
    uint64_t flush_prior[BRL_SYNC_NUM_SQ] = {0, 0};
-   if (host_flush &&
-       !brl_sync_host_flush_prefix(&queue->sync, host_flush_kinds, prior_base,
-                                  sq_count, flush_barrier, flush_prior)) {
-      util_dynarray_fini(&payload);
+   const bool flush_ok = !host_flush ||
+      brl_sync_host_flush_prefix(&queue->sync, host_flush_kinds, prior_base,
+                                sq_count, flush_barrier, flush_prior);
+   memset(queue->sync.wait_floor, 0, sizeof(queue->sync.wait_floor));
+   if (!flush_ok) {
+      brl_gpu_waits_forget_signals(dev, submit->signal_count, submit->signals);
+      brl_queue_reset_submit_payload(queue);
       if (unlikely(anatomy))
          brl_frame_anatomy_end_submit(anatomy, dev, queue, VK_ERROR_DEVICE_LOST);
       brl_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
-      return vk_device_set_lost(&dev->vk, "Asahi command ordinal overflow");
+      free(syncs_heap);
+      return vk_device_set_lost(&dev->vk, "Borealis command ordinal overflow");
    }
 
    /* Sibling kernel queues (brl_queue::sib): an eligible submission takes the
@@ -2239,12 +2938,13 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
    const bool sib_remap = queue->sib.count > 1 && queue->sib.used;
    bool sib_earlier = false;
    if (queue->sib.count > 1 && !replaced && !prepend_cdm && !unlikely(anatomy) &&
-       !extra_bo_count && !brl_sibling_packed_atomic_busy(dev, queue) &&
+       !extra_bo_count && !wait_floor[BRL_SYNC_VDM] && !wait_floor[BRL_SYNC_CDM] &&
+       !brl_sibling_packed_atomic_busy(dev, queue, done_cache) &&
        !(host_flush &&
          brl_host_flush_names_earlier(flush_barrier, flush_prior, prior_base)) &&
        brl_sibling_eligible(dev, queue, submit, resolved, prior_base,
                            command_count, kernel_cumulative) &&
-       brl_sibling_deep(dev, queue, first_chunk_point - 1)) {
+       brl_sibling_deep(dev, queue, first_chunk_point - 1, done_cache)) {
       sib_target = queue->sib.next;
       queue->sib.next = (queue->sib.next + 1) % queue->sib.count;
       if (sib_target && queue->sib.id[sib_target] == UINT32_MAX) {
@@ -2269,7 +2969,7 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
       assert(queue->ts_carrier_bo);
       assert(!flush_sstt);
       brl_queue_append_flush_lists(dev->dev.chip, dev->dev.params.features,
-                                  &payload);
+                                  payload);
       struct drm_asahi_cmd_header header = agx_cmd_header(
          true,
          queue->sync.exact_prior ? DRM_ASAHI_BARRIER_NONE : 0,
@@ -2289,6 +2989,11 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
          },
       };
       if (queue->sync.exact_prior) {
+         /* The carrier covers every lowered binary wait, including before
+          * the timestamp write. The resolver chains the following work
+          * after the carrier and applies the same floor to it. */
+         assert(wait_floor[BRL_SYNC_VDM] <= prior_base[BRL_SYNC_VDM]);
+         assert(wait_floor[BRL_SYNC_CDM] <= prior_base[BRL_SYNC_CDM]);
          uint64_t prior[BRL_SYNC_NUM_SQ] = {
             prior_base[BRL_SYNC_VDM],
             prior_base[BRL_SYNC_CDM],
@@ -2306,12 +3011,15 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
       brl_query_stamps_note_req(dev, queue, queue->drm.timeline_value,
                                uts_cs->timestamp.start.handle,
                                uts_cs->timestamp.start.offset_B);
-      util_dynarray_append(&payload, header);
-      util_dynarray_append_array(&payload, uint8_t, &cmd, header.size);
+      util_dynarray_append(payload, header);
+      util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
       nr_cdm++;
    }
 
    bool packed_atomics = false;
+   struct brl_queue_deferred_reset deferred[BRL_HEAP_SLOTS] = {0};
+   uint8_t defer_order[BRL_HEAP_SLOTS] = {0};
+   unsigned defer_count = 0;
    for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
       struct brl_cmd_buffer *cmdbuf =
          (struct brl_cmd_buffer *)submit->command_buffers[i];
@@ -2327,28 +3035,96 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
          }
       }
 
+      if (cmdbuf->sync.heap_pass && defer_count) {
+         while (defer_count) {
+            VkResult res = brl_queue_emit_deferred_heap_reset(
+               dev, queue, payload, anatomy, pending, deferred, defer_order,
+               &defer_count, defer_order[0], sib_rewrite, prior_base, kq_base,
+               &sib_earlier, nr_vdm, &nr_cdm);
+            if (res != VK_SUCCESS) {
+               free(syncs_heap);
+               return res;
+            }
+         }
+      }
+
       list_for_each_entry(struct brl_cs, cs, &cmdbuf->control_streams, node) {
          if (extra_bo_count && cs->uses_global_atomics)
             packed_atomics = true;
-         if (resolved)
-            brl_sync_load_resolved(cs, resolved++);
+         const struct brl_sync_resolved *sync =
+            resolved ? resolved++ : &cs->sync.resolved;
+
+         const bool deferrable = brl_sync_cs_is_deferrable_heap_reset(queue, cs);
+         if (!deferrable && brl_sync_heap_slots(&cs->sync)) {
+            u_foreach_bit(hs, brl_sync_heap_slots(&cs->sync)) {
+               if (deferred[hs].cs) {
+                  VkResult res = brl_queue_emit_deferred_heap_reset(
+                     dev, queue, payload, anatomy, pending, deferred,
+                     defer_order, &defer_count, hs, sib_rewrite, prior_base,
+                     kq_base, &sib_earlier, nr_vdm, &nr_cdm);
+                  if (res != VK_SUCCESS) {
+                     free(syncs_heap);
+                     return res;
+                  }
+               }
+            }
+         }
+         if (defer_count) {
+            for (unsigned j = 0; j < defer_count; ) {
+               const unsigned hs = defer_order[j];
+               if (cs->sync.dep[BRL_SYNC_CDM].cut == deferred[hs].cs ||
+                   cs->sync.dep_ta[BRL_SYNC_CDM].cut == deferred[hs].cs) {
+                  VkResult res = brl_queue_emit_deferred_heap_reset(
+                     dev, queue, payload, anatomy, pending, deferred,
+                     defer_order, &defer_count, hs, sib_rewrite, prior_base,
+                     kq_base, &sib_earlier, nr_vdm, &nr_cdm);
+                  if (res != VK_SUCCESS) {
+                     free(syncs_heap);
+                     return res;
+                  }
+               } else {
+                  j++;
+               }
+            }
+         }
+         if (deferrable) {
+            const unsigned hs = cs->sync.heap_slot - 1;
+            if (deferred[hs].cs) {
+               VkResult res = brl_queue_emit_deferred_heap_reset(
+                  dev, queue, payload, anatomy, pending, deferred, defer_order,
+                  &defer_count, hs, sib_rewrite, prior_base, kq_base,
+                  &sib_earlier, nr_vdm, &nr_cdm);
+               if (res != VK_SUCCESS) {
+                  free(syncs_heap);
+                  return res;
+               }
+            }
+            deferred[hs] = (struct brl_queue_deferred_reset){
+               .cmdbuf = cmdbuf,
+               .cs = cs,
+               .sync = sync,
+               .cmdbuf_idx = i,
+            };
+            defer_order[defer_count++] = hs;
+            continue;
+         }
          struct drm_asahi_cmd_header header =
-            agx_cmd_header(cs->type == BRL_CS_CDM, cs->sync.barrier[BRL_SYNC_VDM],
-                           cs->sync.barrier[BRL_SYNC_CDM]);
+            agx_cmd_header(cs->type == BRL_CS_CDM, sync->barrier[BRL_SYNC_VDM],
+                           sync->barrier[BRL_SYNC_CDM]);
          uint64_t command_prior[BRL_SYNC_NUM_SQ] = {
-            cs->sync.prior[BRL_SYNC_VDM], cs->sync.prior[BRL_SYNC_CDM],
+            sync->prior[BRL_SYNC_VDM], sync->prior[BRL_SYNC_CDM],
          };
          /* The tiling half's prefix of a render that splits it, which the
           * staged forms below send. It counts in the same ordinals as the
           * whole prefix, so it is rewritten for the same kernel queue. */
          uint64_t ta_command_prior[BRL_SYNC_NUM_SQ] = {
-            cs->sync.prior_ta[BRL_SYNC_VDM], cs->sync.prior_ta[BRL_SYNC_CDM],
+            sync->prior_ta[BRL_SYNC_VDM], sync->prior_ta[BRL_SYNC_CDM],
          };
          if (sib_rewrite) {
-            brl_drm_sibling_prefix(command_prior, cs->sync.barrier, prior_base,
+            brl_drm_sibling_prefix(command_prior, sync->barrier, prior_base,
                                   kq_base, &sib_earlier);
-            if (cs->sync.ta_split)
-               brl_drm_sibling_prefix(ta_command_prior, cs->sync.barrier_ta,
+            if (sync->ta_split)
+               brl_drm_sibling_prefix(ta_command_prior, sync->barrier_ta,
                                      prior_base, kq_base, &sib_earlier);
          }
          /* The same recording can occur twice in a merged submit (for
@@ -2359,10 +3135,11 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
          if (queue->sync.serialize &&
              !brl_drm_serialize_prefix(&header, command_prior, nr_vdm, nr_cdm,
                                        prior_base, queue->sync.exact_prior)) {
-            util_dynarray_fini(&payload);
+            brl_queue_reset_submit_payload(queue);
             brl_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
+            free(syncs_heap);
             return vk_device_set_lost(&dev->vk,
-                                      "Asahi serialization ordinal overflow");
+                                      "Borealis serialization ordinal overflow");
          }
          assert(header.vdm_barrier == DRM_ASAHI_BARRIER_NONE ||
                 header.vdm_barrier <= nr_vdm);
@@ -2391,16 +3168,17 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
             assert(cs->stats.cmds > 0 || cs->stats.flushes > 0 ||
                    cs->timestamp.end.handle || cs->timestamp.start.handle);
 
-            asahi_append_compute_attachments(dev, &payload, cs);
+            asahi_append_compute_attachments(dev, payload, cs);
             if (agx_chip_g17_m5(dev->dev.chip) &&
                 (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES)) {
                /* The header size is 16 bits; never let it truncate. */
                if (cs->compute_resources.size > UINT16_MAX) {
-                  util_dynarray_fini(&payload);
+                  brl_queue_reset_submit_payload(queue);
                   if (unlikely(anatomy))
                      brl_frame_anatomy_end_submit(anatomy, dev, queue,
                                                  VK_ERROR_DEVICE_LOST);
                   brl_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
+                  free(syncs_heap);
                   return vk_device_set_lost(
                      &dev->vk, "M5 compute resource list too large (%u bytes)",
                      cs->compute_resources.size);
@@ -2411,8 +3189,8 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
                   .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
                   .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
                };
-               util_dynarray_append(&payload, resources);
-               util_dynarray_append_array(&payload, uint8_t,
+               util_dynarray_append(payload, resources);
+               util_dynarray_append_array(payload, uint8_t,
                                          cs->compute_resources.data,
                                          cs->compute_resources.size);
             }
@@ -2427,7 +3205,7 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
                                                   cs->as_build);
             if (unlikely(anatomy))
                brl_frame_anatomy_compute(anatomy, dev, cs, &cmd.legacy, i,
-                                        nr_vdm + nr_cdm, payload.size);
+                                        nr_vdm + nr_cdm, payload->size);
             /* Native ray queries exist only on kernels that accept the
              * extended command (brl_g17p_rt_enabled). */
             assert(!cs->gen1_native_rq || dev->gen1_native_rq);
@@ -2440,36 +3218,37 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
                cmd.intersection_default_program=UINT64_C(0x10010020000);
                cmd.intersection_default_control=UINT64_C(0x16000000000);
             }
+            assert(!cs->m5_native_rq || dev->m5_rt.enabled);
+            if (cs->m5_native_rq && dev->m5_rt.enabled) {
+               header.size = sizeof(cmd);
+               brl_m5_rt_fill_compute(dev, &cmd);
+            }
             if (queue->sync.exact_prior) {
                header.size = sizeof(cmd);
                cmd.prior_vdm = command_prior[BRL_SYNC_VDM];
                cmd.prior_cdm = command_prior[BRL_SYNC_CDM];
             }
-            if (dev->dev.chip == AGX_CHIP_G18G) {
-               /* G18 kernels consume the versioned resource suffix on
-                * every compute command (agx_batch.c's extended payload).
-                * The G18 kernel never advertises
-                * DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS, so
-                * queue->sync.exact_prior is always false here and the
-                * legacy (non-prior) command carries everything the G18
-                * UAPI accepts (w7Q PR-10 finding 4). */
-               struct drm_asahi_cmd_compute_g18 g18 = {
-                  .base.legacy = cmd.legacy,
-                  .resources = cs->g18_compute_resources,
-               };
-               g18.base.legacy.flags |= DRM_ASAHI_COMPUTE_G18_RESOURCES;
-               if (!g18.resources.version)
-                  g18.resources.version = 1;
-               struct drm_asahi_cmd_header g18_header = header;
-               g18_header.size = sizeof(g18);
-               util_dynarray_append(&payload, g18_header);
-               util_dynarray_append_array(&payload, uint8_t, &g18,
-                                          sizeof(g18));
+            struct drm_asahi_cmd_compute_g18 g18;
+            struct drm_asahi_cmd_header g18_header = header;
+            if (brl_drm_compute_command_g18_pack_priors(
+                   dev->dev.params.features, &cmd.legacy,
+                   queue->sync.exact_prior ? cmd.prior_vdm : 0,
+                   queue->sync.exact_prior ? cmd.prior_cdm : 0,
+                   &cs->g18_compute_resources, &g18, &g18_header.size)) {
+               /* Kernels advertising DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES
+                * accept the 264-byte payload carrying the versioned resource
+                * suffix, preserving exact prior ordinals when
+                * DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS is also advertised.
+                * Without the feature bit, fall through and send the plain
+                * compute command. */
+               util_dynarray_append(payload, g18_header);
+               util_dynarray_append_array(payload, uint8_t, &g18,
+                                          g18_header.size);
                nr_cdm++;
                continue;
             }
-            util_dynarray_append(&payload, header);
-            util_dynarray_append_array(&payload, uint8_t, &cmd, header.size);
+            util_dynarray_append(payload, header);
+            util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
             nr_cdm++;
          } else {
             assert(cs->type == BRL_CS_VDM);
@@ -2482,9 +3261,10 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
                        cs->stats.robust_index_dispatches,
                        cs->stats.robust_index_batches);
             assert(cs->stats.cmds > 0 || cs->cr.process_empty_tiles ||
-                   cs->timestamp.end.handle || cs->timestamp.start.handle);
+                   cs->timestamp.end.handle || cs->timestamp.start.handle ||
+                   cs->timestamp.vtx_end.handle);
 
-            asahi_append_fragment_attachments(dev, &payload, cs);
+            asahi_append_fragment_attachments(dev, payload, cs);
             if (dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES) {
                /* V2 kernels take 104-byte drm_asahi_render_program_v2 records
                 * through command 7; the tile record is widened to match. */
@@ -2496,11 +3276,12 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
                   v2 ? sizeof(tile) : sizeof(cs->tile_resources);
                /* The header size is 16 bits; never let it truncate. */
                if (cs->render_resources.size + tile_bytes > UINT16_MAX) {
-                  util_dynarray_fini(&payload);
+                  brl_queue_reset_submit_payload(queue);
                   if (unlikely(anatomy))
                      brl_frame_anatomy_end_submit(anatomy, dev, queue,
                                                  VK_ERROR_DEVICE_LOST);
                   brl_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
+                  free(syncs_heap);
                   return vk_device_set_lost(
                      &dev->vk, "M5 render resource list too large (%u bytes)",
                      cs->render_resources.size);
@@ -2512,12 +3293,12 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
                   .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
                   .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
                };
-               util_dynarray_append(&payload, resources);
+               util_dynarray_append(payload, resources);
                util_dynarray_append_array(
-                  &payload, uint8_t,
+                  payload, uint8_t,
                   v2 ? (const void *)&tile : (const void *)&cs->tile_resources,
                   tile_bytes);
-               util_dynarray_append_array(&payload, uint8_t,
+               util_dynarray_append_array(payload, uint8_t,
                                          cs->render_resources.data,
                                          cs->render_resources.size);
             }
@@ -2531,23 +3312,41 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
             }
             brl_query_stamps_note_cs(dev, queue, queue->drm.timeline_value, cs);
 
+            /* Prefer DRM_ASAHI_RENDER_FRAGMENT_BARRIERS over staged render
+             * prefixes whenever the vertex half needs no render prefix and the
+             * compute prefix is unchanged: both describe identical ordering,
+             * while FRAGMENT_BARRIERS keeps the smaller render payload and
+             * stays eligible for direct kernel publication. */
+            const bool m5_frag_barriers_only =
+               (dev->dev.params.features &
+                DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS) &&
+               sync->ta_split &&
+               sync->barrier_ta[BRL_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+               sync->prior_ta[BRL_SYNC_VDM] == 0 &&
+               ta_command_prior[BRL_SYNC_VDM] == 0 &&
+               sync->barrier_ta[BRL_SYNC_CDM] == sync->barrier[BRL_SYNC_CDM] &&
+               sync->prior_ta[BRL_SYNC_CDM] == sync->prior[BRL_SYNC_CDM] &&
+               ta_command_prior[BRL_SYNC_CDM] == command_prior[BRL_SYNC_CDM] &&
+               (sync->barrier[BRL_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE ||
+                sync->prior[BRL_SYNC_VDM] != 0);
+
             /* M5: the vertex half's own render and compute prefixes, when
              * they are narrower than the whole render's, so its tiling can
              * overlap the fragment work of the renders only its fragment
              * half depends on. Supersedes the single-subqueue forms below. */
             const bool m5_staged_v2 =
                agx_chip_g17_m5(dev->dev.chip) && !queue->sync.serialize &&
-               queue->sync.exact_prior &&
+               queue->sync.exact_prior && !m5_frag_barriers_only &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-               cs->sync.ta_split;
+               sync->ta_split;
             const bool stage_prefixes =
-               !m5_staged_v2 &&
+               !m5_staged_v2 && !m5_frag_barriers_only &&
                agx_chip_g17_m5(dev->dev.chip) && !queue->sync.serialize &&
                queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES) &&
-               cs->sync.ta_split;
+               sync->ta_split;
             if (stage_prefixes || m5_staged_v2)
                cmd.legacy.flags |= DRM_ASAHI_RENDER_STAGE_PREFIXES;
 
@@ -2559,19 +3358,15 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
              * work that only its fragment half waits for. Every other render
              * keeps the forms below, which the kernel can publish directly.
              */
-            const bool g17p_staged =
-               agx_chip_native_hal200(dev->dev.chip) &&
+            bool g17p_staged =
+               agx_chip_native_agx3(dev->dev.chip) &&
                !queue->sync.serialize && queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-               cs->sync.ta_split &&
-               (cs->sync.barrier_ta[BRL_SYNC_CDM] !=
-                   cs->sync.barrier[BRL_SYNC_CDM] ||
+               sync->ta_split &&
+               (sync->barrier_ta[BRL_SYNC_CDM] !=
+                   sync->barrier[BRL_SYNC_CDM] ||
                 ta_command_prior[BRL_SYNC_CDM] != command_prior[BRL_SYNC_CDM]);
-            if (g17p_staged) {
-               cmd.legacy.flags |= DRM_ASAHI_RENDER_STAGE_PREFIXES;
-               perf_debug_dev(&dev->dev, "HAL200 staged render");
-            }
 
             /* The render's vertex half depends on no earlier render while its
              * fragment half does (brl_sync: every render dependency targets
@@ -2582,48 +3377,64 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
             if (!stage_prefixes && !m5_staged_v2 && !g17p_staged && !queue->sync.serialize &&
                 (dev->dev.params.features &
                  DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS) &&
-                cs->sync.ta_split &&
-                cs->sync.barrier_ta[BRL_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-                cs->sync.prior_ta[BRL_SYNC_VDM] == 0 &&
-                (cs->sync.barrier[BRL_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE ||
-                 cs->sync.prior[BRL_SYNC_VDM] != 0))
+                sync->ta_split &&
+                sync->barrier_ta[BRL_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                sync->prior_ta[BRL_SYNC_VDM] == 0 &&
+                (sync->barrier[BRL_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE ||
+                 sync->prior[BRL_SYNC_VDM] != 0))
                cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
 
             /* Serialized queue (G13/G14): the header keeps both engines'
              * whole prefixes, but when the recorded dependencies show that
              * the vertex half reads nothing an earlier render produced, the
              * kernel may order only the fragment half after the render
-             * prefix. The fragment queue keeps pass order and each
-             * fragment half still waits for its own vertex half. */
-            if (queue->sync.stage_overlap &&
-                (cs->sync.ta_split
-                    ? cs->sync.barrier_ta[BRL_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-                         cs->sync.prior_ta[BRL_SYNC_VDM] == 0
-                    : cs->sync.barrier[BRL_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-                         cs->sync.prior[BRL_SYNC_VDM] == 0))
+             * prefix. Keep the render barrier on the vertex half for the
+             * submission's first render whenever an uncompleted input wait
+             * reaches vertex or transfer stages. */
+            if (brl_drm_stage_overlap_fragment_barriers(
+                   queue->sync.stage_overlap, wait_blocks_vtx, nr_vdm,
+                   sync->ta_split, sync->barrier[BRL_SYNC_VDM],
+                   sync->prior[BRL_SYNC_VDM], sync->barrier_ta[BRL_SYNC_VDM],
+                   sync->prior_ta[BRL_SYNC_VDM]))
                cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
 
             /* Native HAL200: a vertex half that still names earlier renders
              * can use the fragment-only barriers too when the order of tiling
-             * kicks already covers what it names. A staged render takes
-             * neither the flag nor part in ta_cover: its tiling waits only
-             * for its narrower tiling prefix. */
-            if (agx_chip_native_hal200(dev->dev.chip) && !g17p_staged &&
+             * kicks already covers what it names. Otherwise, when the vertex
+             * half still depends on an earlier render than the fragment half,
+             * send the narrower tiling prefix via a staged render instead of
+             * stalling tiling on the whole prefix. A staged render takes
+             * neither FRAGMENT_BARRIERS nor part in ta_cover. */
+            if (agx_chip_native_agx3(dev->dev.chip) && !g17p_staged &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
                 (dev->dev.params.features &
                  DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)) {
                const uint64_t base = prior_base[BRL_SYNC_VDM];
                const uint64_t whole = brl_drm_render_prefix(
-                  base, cs->sync.barrier[BRL_SYNC_VDM],
-                  cs->sync.prior[BRL_SYNC_VDM]);
+                  base, sync->barrier[BRL_SYNC_VDM],
+                  sync->prior[BRL_SYNC_VDM]);
                const uint64_t vertex = brl_drm_render_prefix(
-                  base, cs->sync.barrier_ta[BRL_SYNC_VDM],
-                  cs->sync.prior_ta[BRL_SYNC_VDM]);
+                  base, sync->barrier_ta[BRL_SYNC_VDM],
+                  sync->prior_ta[BRL_SYNC_VDM]);
+               uint64_t next_cover = queue->sync.ta_cover;
                if (brl_drm_g17p_tiling_ordered(
                       base, nr_vdm, whole, vertex,
                       cmd.legacy.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
-                      &queue->sync.ta_cover))
+                      &next_cover)) {
                   cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+                  queue->sync.ta_cover = next_cover;
+               } else if (agx_chip_is_agx3_single_die(dev->dev.chip) &&
+                          (dev->dev.params.features &
+                           DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
+                          sync->ta_split && vertex < whole) {
+                  g17p_staged = true;
+               } else {
+                  queue->sync.ta_cover = next_cover;
+               }
+            }
+            if (g17p_staged) {
+               cmd.legacy.flags |= DRM_ASAHI_RENDER_STAGE_PREFIXES;
+               perf_debug_dev(&dev->dev, "HAL200 staged render");
             }
 
             /* Likewise for compute: when the vertex half depends on less
@@ -2637,15 +3448,15 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
                agx_chip_g17_m5(dev->dev.chip) && queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_COMPUTE_STAGE_BARRIERS) &&
-               cs->sync.ta_split &&
-               (cs->sync.barrier_ta[BRL_SYNC_CDM] !=
-                   cs->sync.barrier[BRL_SYNC_CDM] ||
+               sync->ta_split &&
+               (sync->barrier_ta[BRL_SYNC_CDM] !=
+                   sync->barrier[BRL_SYNC_CDM] ||
                 ta_command_prior[BRL_SYNC_CDM] != command_prior[BRL_SYNC_CDM]);
             if (stage_cdm)
                cmd.legacy.flags |= DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS;
             if (unlikely(anatomy))
-               brl_frame_anatomy_render(anatomy, dev, cs, &cmd.legacy, i,
-                                       nr_vdm + nr_cdm, payload.size);
+               brl_frame_anatomy_render(anatomy, dev, cs, sync, &cmd.legacy, i,
+                                       nr_vdm + nr_cdm, payload->size);
             header.size = brl_drm_render_command_size(
                agx_chip_agx3_path(dev->dev.chip),
                queue->sync.exact_prior);
@@ -2655,63 +3466,129 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
             }
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_with_ray_query) == 448);
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_staged) == 480);
+            STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_g18) == 528);
+            const bool g18_render_scratch =
+               dev->dev.chip == AGX_CHIP_G18G &&
+               (cs->g18_render_resources.vertex_scratch_bytes != 0u ||
+                cs->g18_render_resources.fragment_scratch_bytes != 0u);
+            if (g18_render_scratch) {
+               /* Kernels advertising DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH
+                * accept the 528-byte payload carrying the versioned resource
+                * suffix, preserving exact prior ordinals when
+                * DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS is also advertised. */
+               struct drm_asahi_g18_render_resources g18_res =
+                  cs->g18_render_resources;
+               g18_res.version = 1u;
+               g18_res.flags = 3u;
+               g18_res.vertex_registers_16 = MAX2(g18_res.vertex_registers_16, 1u);
+               g18_res.fragment_registers_16 =
+                  MAX2(g18_res.fragment_registers_16, 1u);
+               const struct brl_bg_eot tile_progs[4] = {
+                  cs->cr.bg.main,
+                  cs->cr.eot.main,
+                  cs->cr.bg.partial,
+                  cs->cr.eot.partial,
+               };
+               for (unsigned t = 0; t < 4u; ++t) {
+                  if (tile_progs[t].usc) {
+                     g18_res.tile_registers_16[t] =
+                        MAX2(tile_progs[t].nr_gprs, 1u);
+                     g18_res.tile_staging_16[t] =
+                        DIV_ROUND_UP(tile_progs[t].staging_storage_B, 2u);
+                  } else {
+                     g18_res.tile_registers_16[t] = 0u;
+                     g18_res.tile_staging_16[t] = 0u;
+                  }
+               }
+               struct drm_asahi_cmd_render_g18 g18_cmd;
+               struct drm_asahi_cmd_header g18_header = header;
+               if (!brl_drm_render_command_g18_pack_priors(
+                      dev->dev.params.features, &cmd.legacy,
+                      queue->sync.exact_prior ? cmd.prior_vdm : 0,
+                      queue->sync.exact_prior ? cmd.prior_cdm : 0, &g18_res,
+                      &g18_cmd, &g18_header.size)) {
+                  assert(!"G18 graphics scratch render pack failed");
+                  brl_queue_reset_submit_payload(queue);
+                  brl_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
+                  free(syncs_heap);
+                  return vk_device_set_lost(
+                     &dev->vk,
+                     "Borealis G18 graphics scratch render pack failed");
+               }
+               util_dynarray_append(payload, g18_header);
+               util_dynarray_append_array(payload, uint8_t, &g18_cmd,
+                                          g18_header.size);
+               nr_vdm++;
+               continue;
+            }
             if (g17p_staged || m5_staged_v2) {
                struct drm_asahi_cmd_render_staged staged = {
                   .render = {.legacy = cmd},
                   .stage_prefixes = {
-                     .ta_cdm_barrier = cs->sync.barrier_ta[BRL_SYNC_CDM],
+                     .ta_cdm_barrier = sync->barrier_ta[BRL_SYNC_CDM],
                      .ta_prior_cdm = ta_command_prior[BRL_SYNC_CDM],
-                     .ta_vdm_barrier = cs->sync.barrier_ta[BRL_SYNC_VDM],
+                     .ta_vdm_barrier = sync->barrier_ta[BRL_SYNC_VDM],
                      .ta_prior_vdm = ta_command_prior[BRL_SYNC_VDM],
                   },
                };
                if (g17p_staged)
                   brl_gen1_render_ray_query_stages(dev, cs, staged.render.ray_query);
                header.size = sizeof(staged);
-               util_dynarray_append(&payload, header);
-               util_dynarray_append_array(&payload, uint8_t, &staged, header.size);
+               util_dynarray_append(payload, header);
+               util_dynarray_append_array(payload, uint8_t, &staged, header.size);
             } else if (!agx_chip_g17_m5(dev->dev.chip) &&
                 (cs->gen1_native_fragment_rq || cs->gen1_native_vertex_rq)) {
                struct drm_asahi_cmd_render_with_ray_query extended = {.legacy = cmd};
                brl_gen1_render_ray_query_stages(dev, cs, extended.ray_query);
                header.size = sizeof(extended);
-               util_dynarray_append(&payload, header);
-               util_dynarray_append_array(&payload, uint8_t, &extended, header.size);
+               util_dynarray_append(payload, header);
+               util_dynarray_append_array(payload, uint8_t, &extended, header.size);
             } else if (stage_prefixes) {
                const struct drm_asahi_cmd_render_with_stage_prefixes staged = {
                   .legacy = cmd,
-                  .ta_cdm_barrier = cs->sync.barrier_ta[BRL_SYNC_CDM],
+                  .ta_cdm_barrier = sync->barrier_ta[BRL_SYNC_CDM],
                   .ta_prior_cdm = ta_command_prior[BRL_SYNC_CDM],
-                  .ta_vdm_barrier = cs->sync.barrier_ta[BRL_SYNC_VDM],
+                  .ta_vdm_barrier = sync->barrier_ta[BRL_SYNC_VDM],
                   .ta_prior_vdm = ta_command_prior[BRL_SYNC_VDM],
                };
                header.size = sizeof(staged);
-               util_dynarray_append(&payload, header);
-               util_dynarray_append_array(&payload, uint8_t, &staged,
+               util_dynarray_append(payload, header);
+               util_dynarray_append_array(payload, uint8_t, &staged,
                                           header.size);
             } else if (stage_cdm) {
                const struct drm_asahi_cmd_render_with_stage_prior staged = {
                   .legacy = cmd,
-                  .ta_cdm_barrier = cs->sync.barrier_ta[BRL_SYNC_CDM],
+                  .ta_cdm_barrier = sync->barrier_ta[BRL_SYNC_CDM],
                   .ta_prior_cdm = ta_command_prior[BRL_SYNC_CDM],
                };
                header.size = sizeof(staged);
-               util_dynarray_append(&payload, header);
-               util_dynarray_append_array(&payload, uint8_t, &staged,
+               util_dynarray_append(payload, header);
+               util_dynarray_append_array(payload, uint8_t, &staged,
                                           header.size);
             } else {
-               util_dynarray_append(&payload, header);
-               util_dynarray_append_array(&payload, uint8_t, &cmd, header.size);
+               util_dynarray_append(payload, header);
+               util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
             }
             nr_vdm++;
          }
       }
    }
 
+   while (defer_count) {
+      VkResult res = brl_queue_emit_deferred_heap_reset(
+         dev, queue, payload, anatomy, pending, deferred, defer_order,
+         &defer_count, defer_order[0], sib_rewrite, prior_base, kq_base,
+         &sib_earlier, nr_vdm, &nr_cdm);
+      if (res != VK_SUCCESS) {
+         free(syncs_heap);
+         return res;
+      }
+   }
+
    if (host_flush) {
       assert(queue->host_flush_bo);
       brl_queue_append_flush_lists(dev->dev.chip, dev->dev.params.features,
-                                  &payload);
+                                  payload);
       struct drm_asahi_cmd_header header =
          agx_cmd_header(true, flush_barrier[BRL_SYNC_VDM],
                         flush_barrier[BRL_SYNC_CDM]);
@@ -2747,13 +3624,14 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
       if (queue->sync.serialize &&
           !brl_drm_serialize_prefix(&header, prior, nr_vdm, nr_cdm, prior_base,
                                    queue->sync.exact_prior)) {
-         util_dynarray_fini(&payload);
+         brl_queue_reset_submit_payload(queue);
          if (unlikely(anatomy))
             brl_frame_anatomy_end_submit(anatomy, dev, queue,
                                         VK_ERROR_DEVICE_LOST);
          brl_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
+         free(syncs_heap);
          return vk_device_set_lost(&dev->vk,
-                                   "Asahi serialization ordinal overflow");
+                                   "Borealis serialization ordinal overflow");
       }
       assert(header.vdm_barrier == DRM_ASAHI_BARRIER_NONE ||
              header.vdm_barrier <= nr_vdm);
@@ -2768,13 +3646,13 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
          brl_frame_anatomy_note(dev, "host flush kinds=0x%x barrier=%u,%u",
                                host_flush_kinds, header.vdm_barrier,
                                header.cdm_barrier);
-      util_dynarray_append(&payload, header);
-      util_dynarray_append_array(&payload, uint8_t, &cmd, header.size);
+      util_dynarray_append(payload, header);
+      util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
       nr_cdm++;
    }
 
    if (dev->dev.debug & AGX_DBG_TRACE) {
-      agxdecode_drm_cmdbuf(dev->dev.agxdecode, &dev->dev.params, &payload,
+      agxdecode_drm_cmdbuf(dev->dev.agxdecode, &dev->dev.params, payload,
                            true);
 
       agxdecode_next_frame();
@@ -2796,26 +3674,84 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
       .queue_id = sib_target ? queue->sib.id[sib_target] : queue->drm.id,
       .in_sync_count = wait_count,
       .out_sync_count = kernel_signal_count + 1,
-      .cmdbuf_size = payload.size,
+      .cmdbuf_size = payload->size,
       .syncs = (uint64_t)(uintptr_t)(syncs),
-      .cmdbuf = (uint64_t)(uintptr_t)(payload.data),
+      .cmdbuf = (uint64_t)(uintptr_t)(payload->data),
    };
 
    /* Profiler: "edges" timestamp claims happen in the final payload. */
    if (unlikely(anatomy))
-      brl_frame_anatomy_prepare(anatomy, dev, payload.data, payload.size);
+      brl_frame_anatomy_prepare(anatomy, dev, payload->data, payload->size);
+
+   const bool has_signals = submit->signal_count > 0;
+   const bool forward_signals = has_signals && cumulative_signals &&
+                                !kernel_cumulative;
+   /* The ordinals cover the signals on the primary kernel queue. */
+   const unsigned signals_ordered =
+      (gpu_waits_ok && !sib_target ? BRL_GPU_WAITS_ORDERED_ALL : 0) |
+      (pure_gpu_internal ? BRL_GPU_WAITS_PURE_GPU_INTERNAL : 0);
+   const bool completion_eligible =
+      (cumulative_signals || queue->sync.serialize) &&
+      (!sib_target || kernel_cumulative);
+
+   if (has_signals && !pure_gpu_internal)
+      brl_gpu_waits_taint_signals(dev, submit->signal_count, submit->signals);
+
+   uint64_t gpu_waits_token = 0;
+   if (has_signals && !forward_signals)
+      gpu_waits_token = brl_gpu_waits_begin_submit(dev, submit->signal_count,
+                                                  submit->signals);
 
    VkResult result;
+   bool refused = false;
    if (command_count <= max_commands_per_submit(dev)) {
       if (unlikely(anatomy))
-         brl_frame_anatomy_note_barriers(anatomy, payload.data, 0, payload.size);
-      result =
-         queue_submit_single(dev, &submit_ioctl, queue->drm.virt_ring_idx, pending);
+         brl_frame_anatomy_note_barriers(anatomy, payload->data, 0, payload->size);
+      assert((size_t)submit_ioctl.in_sync_count + submit_ioctl.out_sync_count +
+                (pending ? 1u : 0u) <=
+             sync_cap);
+      if (pending) {
+         syncs[submit_ioctl.in_sync_count + submit_ioctl.out_sync_count] =
+            (struct drm_asahi_sync){
+               .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
+               .handle = brl_cmd_pending_signal(pending),
+            };
+         submit_ioctl.out_sync_count++;
+      }
+      result = queue_submit_single(dev, &submit_ioctl, queue->drm.virt_ring_idx,
+                                   may_refuse ? &refused : NULL);
    } else {
-      result = queue_submit_looped(dev, queue, &submit_ioctl, command_count,
-                                   queue->drm.virt_ring_idx, kq_base,
-                                   chunk_timelines, first_chunk_point, anatomy,
-                                   pending);
+      result = queue_submit_looped(dev, queue, &submit_ioctl, sync_cap,
+                                   command_count, queue->drm.virt_ring_idx,
+                                   kq_base, chunk_timelines, first_chunk_point,
+                                   anatomy, pending, may_refuse ? &refused : NULL);
+   }
+   if (refused) {
+      if (brl_queue_point_published(dev, queue, first_chunk_point)) {
+         /* An older kernel fenced the outputs with its error. */
+         result = vk_device_set_lost(&dev->vk,
+                                     "DRM_IOCTL_ASAHI_SUBMIT failed: %s",
+                                     vk_Result_to_str(result));
+      } else {
+         brl_sync_queue_undo_rollback(&queue->sync, &queue->sync_undo);
+         queue->drm.timeline_value = undo_timeline_value;
+         queue->sib.next = undo_sib_next;
+         for (unsigned i = 0; i < original->command_buffer_count; ++i) {
+            brl_query_forget_submit(
+               (struct brl_cmd_buffer *)original->command_buffers[i], queue,
+               first_chunk_point + point_count - 1);
+         }
+         /* Timestamps noted for it stay pending (brl_query_stamps_note_cs()):
+          * a stale entry only keeps later commands conservative about query
+          * access until its point completes. */
+         brl_cmd_pending_untried(pending);
+         *untouched = true;
+      }
+   }
+   if (has_signals && !forward_signals) {
+      result = brl_queue_finish_submit_signals(
+         dev, queue, submit, gpu_waits_token, result, signals_ordered,
+         completion_eligible ? queue->drm.timeline_value : 0, NULL);
    }
    brl_cmd_pending_end(dev, pending, queue, result);
    if (result == VK_SUCCESS) {
@@ -2827,6 +3763,8 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
          queue->drm.last_query_reset_point = queue->drm.timeline_value;
       if (tail_raised)
          queue->drm.last_tail_point = queue->drm.timeline_value;
+      if (!waits_gpu_internal)
+         queue->drm.external_wait_point = queue->drm.timeline_value;
    }
    if (queue->sib.count > 1 && result == VK_SUCCESS) {
       queue->sib.submitted[sib_target][BRL_SYNC_VDM] += nr_vdm;
@@ -2834,24 +3772,26 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
       if (sib_target) {
          queue->sib.used = true;
          queue->sib.last_point = queue->drm.timeline_value;
+         queue->gpu_wait_generation++;
       } else if (packed_atomics) {
          queue->sib.packed_atomic_point = queue->drm.timeline_value;
       }
    }
-   if (cumulative_signals && !kernel_cumulative) {
-      /* The kernel can publish an error fence even when submission fails.
-       * Forward it when present, without waiting for a missing queue point
-       * or replacing the original submit error with a transfer error. */
-      const VkResult signal_result = queue_signal_timeline(dev, queue, submit);
-      if (result == VK_SUCCESS)
-         result = signal_result;
+   /* After an untouched refusal the queue point does not exist: nothing to
+    * forward, and the outputs keep their payloads. */
+   if (forward_signals && !*untouched) {
+      result = brl_queue_finish_submit_signals(
+         dev, queue, submit, 0, result, signals_ordered,
+         completion_eligible ? queue->drm.timeline_value : 0,
+         queue_signal_timeline);
    }
 
-   util_dynarray_fini(&payload);
+   brl_queue_reset_submit_payload(queue);
 
    if (unlikely(anatomy))
       brl_frame_anatomy_end_submit(anatomy, dev, queue, result);
 
+   free(syncs_heap);
    return result;
 }
 
@@ -2906,38 +3846,13 @@ queue_submit_recordings(struct brl_device *dev, struct brl_queue *queue,
  * one command. A run past a bound starts a new packet.
  *
  * It is on wherever a boundary is defined (brl_pack_boundary()), which the
- * stream format and the kernel decide. HK_PACK_CDM_SUBMIT=0/1 (or the older
- * ASAHI_M5_PACK_CDM_SUBMIT) turns it off or on there, for A/B rows.
+ * stream format and the kernel decide; ASAHI_MESA_DEBUG=nomerge disables it.
  */
-DEBUG_GET_ONCE_OPTION(brl_pack_cdm_submit_opt, "HK_PACK_CDM_SUBMIT", NULL)
-DEBUG_GET_ONCE_OPTION(m5_pack_cdm_submit_opt, "ASAHI_M5_PACK_CDM_SUBMIT", NULL)
-
-static bool
-brl_pack_trace(void)
-{
-   /* Queue submissions on multiple queues may ask first, so keep the cached
-    * answer atomic. Racing first calls compute the same value. */
-   static int trace = -1;
-   int cached = p_atomic_read_relaxed(&trace);
-   if (unlikely(cached < 0)) {
-      cached = debug_get_bool_option("HK_PACK_CDM_TRACE", false) ||
-               debug_get_bool_option("ASAHI_M5_PACK_CDM_TRACE", false);
-      p_atomic_set(&trace, cached);
-   }
-   return cached;
-}
-
 static bool
 brl_pack_runs_enabled(const struct brl_device *dev)
 {
-   if (dev->dev.is_virtio || (dev->dev.debug & AGX_DBG_NOMERGE) ||
-       brl_pack_boundary(dev) == BRL_PACK_BOUNDARY_NONE)
-      return false;
-
-   const char *opt = debug_get_option_brl_pack_cdm_submit_opt();
-   if (!opt)
-      opt = debug_get_option_m5_pack_cdm_submit_opt();
-   return opt ? debug_parse_bool_option(opt, false) : true;
+   return !dev->dev.is_virtio && !(dev->dev.debug & AGX_DBG_NOMERGE) &&
+          brl_pack_boundary(dev) != BRL_PACK_BOUNDARY_NONE;
 }
 
 /* The compute attachments one packet may carry: those the kernel takes for
@@ -2946,43 +3861,47 @@ brl_pack_runs_enabled(const struct brl_device *dev)
 static uint32_t
 brl_pack_attachment_limit(const struct brl_device *dev)
 {
-   if (!agx_chip_native_or_g18g(dev->dev.chip) ||
-       !dev->dev.params.max_attachments)
-      return UINT32_MAX;
-   return dev->dev.params.max_attachments;
+   const uint32_t limit = brl_compute_attachment_limit(dev);
+   return limit ? limit : UINT32_MAX;
 }
 
 /* Streams with global atomics are packed only where no other kernel queue
- * of the device can run beside the packet. On M5, two kernel queues
- * running packed atomic chains on the same memory lost contributions (root
- * cause unknown), so such streams stay separate commands unless
- * ASAHI_M5_PACK_ATOMICS=1 (or HK_PACK_ATOMICS=1) and the device has a
- * single active kernel queue, which runs its commands in order. On G17P,
+ * of the device can run beside the packet. On M4/M5 (G17P and M5), two kernel
+ * queues running packed atomic chains on the same memory can lose updates, so
  * packed atomics are enabled by default (disable with HK_PACK_ATOMICS=0)
- * whenever the single-kernel-queue invariant holds for the lifetime of the
- * device: no sibling kernel queue is in flight (brl_sibling_in_flight()),
- * sibling routing stays off until any packed atomic submission completes
- * (packed_atomic_point), and no other non-emulated VkQueue, host-AS queue,
- * or compute-kick queue exists on the device. Because kernel queues are
- * admitted lazily on first submission, checking only whether another queue
- * already has a kernel queue ID leaves a race where a second queue admits
- * and submits concurrently before an in-flight packed atomic chain finishes
- * (and waiting for packed_atomic_point at admission would deadlock valid
- * wait-before-signal timeline semaphore submits). The G16 kernel puts every
- * compute command of a VM on its one firmware compute queue and never runs
- * one beside another VM's: several commands of one VM may be in flight there,
- * but the firmware runs them one after another, never beside a packet. G16G
- * packs them unless HK_PACK_ATOMICS=0. That is a property of the G16 kernel,
- * the only one for G16G, which no uAPI feature reports yet; the chip stands
- * for it until one does (brl_pack_atomics_choice()). */
-DEBUG_GET_ONCE_OPTION(brl_pack_atomics_opt, "HK_PACK_ATOMICS", NULL)
-DEBUG_GET_ONCE_BOOL_OPTION(brl_pack_gemm_dw_opt, "HK_PACK_GEMM_DW", true)
+ * whenever the single-kernel-queue invariant holds: no sibling kernel queue
+ * is in flight (brl_sibling_in_flight()), sibling routing stays off until any
+ * packed atomic submission completes (packed_atomic_point), no other
+ * non-emulated VkQueue or host-AS queue exists on the device, and no
+ * compute-kick queue has been activated (while dormant, kick activation is
+ * deferred by brl_compute_kick_pack_atomics_{begin,end}()). Because kernel
+ * queues are admitted lazily on first submission, checking only whether
+ * another Vulkan queue already has a kernel queue ID leaves a race where a
+ * second queue admits and submits concurrently before an in-flight packed
+ * atomic chain finishes (and waiting for packed_atomic_point at admission
+ * would deadlock valid wait-before-signal timeline semaphore submits). The
+ * G16 kernel puts every compute command of a VM on its one firmware compute
+ * queue and never runs one beside another VM's: several commands of one VM
+ * may be in flight there, but the firmware runs them one after another, never
+ * beside a packet. G16G packs them unless HK_PACK_ATOMICS=0. That is a
+ * property of the G16 kernel, the only one for G16G, which no uAPI feature
+ * reports yet; the chip stands for it until one does
+ * (brl_pack_atomics_choice()). */
+DEBUG_GET_ONCE_OPTION(brl_pack_atomics_opt, "BRL_PACK_ATOMICS", NULL)
+/* LEGACY-ASAHI(2027-02-28): keep legacy env var fallbacks. */
+DEBUG_GET_ONCE_OPTION(legacy_pack_atomics_opt, "HK_PACK_ATOMICS", NULL)
+DEBUG_GET_ONCE_OPTION(aurora_m5_pack_atomics_opt, "AURORA_M5_PACK_ATOMICS", NULL)
 DEBUG_GET_ONCE_OPTION(m5_pack_atomics_opt, "ASAHI_M5_PACK_ATOMICS", NULL)
 
-bool
-brl_pack_atomics_allowed(struct brl_device *dev, struct brl_queue *queue)
+static bool
+brl_pack_atomics_allowed_cached(struct brl_device *dev, struct brl_queue *queue,
+                               struct brl_queue_done_cache *done_cache)
 {
    const char *opt = debug_get_option_brl_pack_atomics_opt();
+   if (!opt)
+      opt = debug_get_option_legacy_pack_atomics_opt();
+   if (!opt)
+      opt = debug_get_option_aurora_m5_pack_atomics_opt();
    if (!opt)
       opt = debug_get_option_m5_pack_atomics_opt();
 
@@ -2995,10 +3914,12 @@ brl_pack_atomics_allowed(struct brl_device *dev, struct brl_queue *queue)
 
    /* Check the chip default / option before querying the syncobj for
     * sibling activity so disabled callers never pay a drmSyncobjQuery ioctl. */
-   const bool default_on = dev->dev.chip == AGX_CHIP_G17P;
+   const bool default_on = agx_chip_native_or_m5(dev->dev.chip);
    if (!brl_pack_atomics_choice(default_on, opt, 1))
       return false;
-   if (queue->kick.watched || brl_sibling_in_flight(dev, queue))
+   if ((queue->kick.watched &&
+        (!dev->compute_kick || p_atomic_read(&dev->compute_kick_queues))) ||
+       brl_sibling_in_flight(dev, queue, done_cache))
       return false;
 
    vk_foreach_queue(iter, &dev->vk) {
@@ -3009,6 +3930,12 @@ brl_pack_atomics_allowed(struct brl_device *dev, struct brl_queue *queue)
          return false;
    }
    return true;
+}
+
+bool
+brl_pack_atomics_allowed(struct brl_device *dev, struct brl_queue *queue)
+{
+   return brl_pack_atomics_allowed_cached(dev, queue, NULL);
 }
 
 /* A submission-owned replacement for a run of command buffers. The
@@ -3024,14 +3951,131 @@ struct brl_packed_runs {
    /* The fused programs' uniform loaders (brl_emit_fused_compute_dispatch()). */
    struct agx_bo *ioto_bo;
    struct agx_bo *root_bo;
+   size_t bo_total;
+   size_t ioto_total;
+   size_t root_total;
    /* Every buffer the packets read, for the submission to pin
     * (queue->pack.extra_bos). */
    struct util_dynarray *extra_bos;
    unsigned packet_count;
    struct brl_packed_submit *packets;
    struct vk_command_buffer **commands;
+   uint32_t *out_map;
    unsigned command_count;
+   bool has_atomics;
+   uint64_t cb_hash;
+   uint32_t loop_count;
+   bool obs_used;
 };
+
+static uint64_t
+brl_pack_obs_hash(const struct vk_queue_submit *submit,
+                 const struct brl_pack_member *members)
+{
+   uint64_t h = UINT64_C(14695981039346656037);
+   for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
+      h ^= (uint64_t)(uintptr_t)submit->command_buffers[i];
+      h *= UINT64_C(1099511628211);
+      const struct brl_cs *cs = members[i].cs;
+      if (cs) {
+         h ^= cs->addr;
+         h *= UINT64_C(1099511628211);
+         h ^= (uint64_t)members[i].bytes;
+         h *= UINT64_C(1099511628211);
+         h ^= ((uint64_t)cs->stats.cmds << 1) | (uint64_t)cs->pack_loops;
+         h *= UINT64_C(1099511628211);
+         h ^= cs->pack_threads ^ cs->pack_static_work;
+         h *= UINT64_C(1099511628211);
+      } else {
+         h ^= UINT64_C(0x9e3779b97f4a7c15);
+         h *= UINT64_C(1099511628211);
+      }
+   }
+   return h ? h : 1u;
+}
+
+static void
+brl_pack_obs_retire(struct brl_device *dev, struct brl_queue *queue)
+{
+   if (!p_atomic_read(&queue->pack.obs_pending))
+      return;
+
+   uint64_t signalled = p_atomic_read(&queue->drm.signalled_value);
+   bool need_query = false;
+   for (unsigned i = 0; i < BRL_PACK_OBS_SLOTS; ++i) {
+      if (queue->pack.obs[i].pending_pt > signalled) {
+         need_query = true;
+         break;
+      }
+   }
+   if (need_query && queue->drm.syncobj) {
+      uint64_t pt = 0;
+      if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &pt, 1) == 0 &&
+          pt > signalled) {
+         brl_queue_note_signalled(queue, pt);
+         signalled = p_atomic_read(&queue->drm.signalled_value);
+      }
+   }
+
+   const uint64_t sig_point = p_atomic_read(&queue->drm.signalled_ns_point);
+   const uint64_t sig_ns = p_atomic_read(&queue->drm.signalled_ns);
+   const uint64_t now_ns = (uint64_t)os_time_get_nano();
+   brl_pack_obs_retire_entries(queue->pack.obs, BRL_PACK_OBS_SLOTS,
+                              &queue->pack.obs_pending, &queue->pack.obs_epoch,
+                              signalled, sig_point, sig_ns, now_ns);
+}
+
+static uint64_t
+brl_pack_obs_lookup(struct brl_queue *queue, uint64_t hash, uint32_t cb_count)
+{
+   for (unsigned i = 0; i < BRL_PACK_OBS_SLOTS; ++i) {
+      struct brl_pack_obs_entry *e = &queue->pack.obs[i];
+      if (e->hash == hash && e->cb_count == cb_count) {
+         e->lru_tick = ++queue->pack.obs_tick;
+         return e->obs_per_loop_ns;
+      }
+   }
+   return 0;
+}
+
+static void
+brl_pack_obs_arm(struct brl_queue *queue, uint64_t hash, uint32_t cb_count,
+                uint32_t loop_count, bool packed, uint64_t pt)
+{
+   if (!hash || loop_count < 2 || !pt)
+      return;
+
+   struct brl_pack_obs_entry *slot = NULL;
+   for (unsigned i = 0; i < BRL_PACK_OBS_SLOTS; ++i) {
+      struct brl_pack_obs_entry *e = &queue->pack.obs[i];
+      if (e->hash == hash && e->cb_count == cb_count) {
+         slot = e;
+         break;
+      }
+   }
+   if (!slot) {
+      for (unsigned i = 0; i < BRL_PACK_OBS_SLOTS; ++i) {
+         struct brl_pack_obs_entry *e = &queue->pack.obs[i];
+         if (e->pending_pt)
+            continue;
+         if (!slot || e->lru_tick < slot->lru_tick)
+            slot = e;
+      }
+      if (!slot)
+         return;
+      memset(slot, 0, sizeof(*slot));
+      slot->hash = hash;
+      slot->cb_count = cb_count;
+   }
+   if (slot->pending_pt)
+      return;
+   slot->loop_count = loop_count;
+   slot->pending_pt = pt;
+   slot->submit_ns = (uint64_t)os_time_get_nano();
+   slot->in_flight_packed = packed;
+   slot->lru_tick = ++queue->pack.obs_tick;
+   p_atomic_inc(&queue->pack.obs_pending);
+}
 
 static void
 brl_queue_pack_free_packets(struct brl_queue *queue)
@@ -3971,8 +5015,8 @@ compute_pair_dw_gemm_match(const struct brl_compute_pair_dispatch *dw,
        brl_compute_pair_dual_is_fadd(dual))
       return false;
 
-   /* Require single N-workgroup column (gx == 1) so each DW output pixel is
-    * computed exactly once with zero redundant recomputation. */
+   /* Require single N-workgroup column (gx == 1) so each output pixel's DW
+    * stencil is computed once and written directly to dst1/dst2. */
    if (gemm->exec_threads[0] == 0 || gemm->exec_threads[1] == 0 ||
        gemm->exec_local[0] == 0 ||
        gemm->exec_threads[0] != gemm->exec_local[0])
@@ -4057,8 +5101,11 @@ compute_pair_dw_gemm_match(const struct brl_compute_pair_dispatch *dw,
       return false;
    memcpy(&k_i, gemm->push + p->k_offset_B, sizeof(k_i));
    const uint32_t k_step = brl_compute_pair_alt_gemm_k_step(gemm->alt_kind);
+   const bool can_fallback_64x16 =
+      gemm->alt_kind == BRL_COMPUTE_PAIR_ALT_GEMM_CMAT32X16_UNGUARDED &&
+      ((uint32_t)k_i % 16u) == 0 && (gemm->exec_threads[1] & 1u) == 0;
    if (k_i <= 0 || (uint32_t)k_i != (uint32_t)ch ||
-       ((uint32_t)k_i % k_step) != 0)
+       (((uint32_t)k_i % k_step) != 0 && !can_fallback_64x16))
       return false;
 
    struct brl_nir_direct_shape ps = {gemm->push, sizeof(gemm->push)};
@@ -4248,6 +5295,275 @@ compute_pair_dw_gemm_match(const struct brl_compute_pair_dispatch *dw,
 }
 
 static bool
+compute_pair_exp_dw_gemm_match(const struct brl_compute_pair_dispatch *exp_im2,
+                               const struct brl_compute_pair_dispatch *exp,
+                               const struct brl_nir_clamp_epilogue *exp_ep,
+                               const struct brl_compute_pair_dispatch *dw,
+                               const struct brl_compute_pair_dispatch *dw_copy,
+                               const struct brl_compute_pair_dispatch *gemm,
+                               enum brl_compute_pair_dual_write dual,
+                               const struct brl_compute_pair_dispatch *d1,
+                               const struct brl_compute_pair_dispatch *d2,
+                               uint8_t fadd_add_src_binding,
+                               struct brl_nir_dw_a_cfg *dw_cfg,
+                               const struct brl_dw_a_push *dw_push,
+                               struct brl_exp_dw_a_push *exp_push_out)
+{
+   if (!exp || !dw || !gemm || !dw_cfg || !dw_push || !exp_push_out ||
+       exp->info.role != BRL_COMPUTE_PAIR_GEMM ||
+       dw->info.role != BRL_COMPUTE_PAIR_DEPTHWISE ||
+       gemm->info.role != BRL_COMPUTE_PAIR_GEMM ||
+       dual == BRL_COMPUTE_PAIR_DUAL_PAD4 ||
+       brl_compute_pair_dual_is_fadd(dual))
+      return false;
+
+   const uint32_t dw_flags = dw_push->pad_flags >> 16;
+   const int32_t px = (int8_t)(dw_push->pad_flags & 0xffu);
+   const int32_t py = (int8_t)((dw_push->pad_flags >> 8) & 0xffu);
+   const uint32_t in_w = dw_push->in_wh & 0xffffu;
+   const uint32_t in_h = dw_push->in_wh >> 16;
+   const uint32_t out_w = dw_push->out_wh & 0xffffu;
+   const uint32_t out_h = dw_push->out_wh >> 16;
+   if ((dw_flags & BRL_DW_A_FLAG_STRIDE2) || px != -1 || py != -1 ||
+       in_w != out_w || in_h != out_h ||
+       in_w < 8u || in_h < 8u || (in_w & 7u) != 0 || (in_h & 7u) != 0)
+      return false;
+
+   const struct brl_nir_gemm_output *ep_i = &exp->info.gemm;
+   const struct brl_nir_gemm_output *p = &gemm->info.gemm;
+   if (ep_i->float_controls_execution_mode != p->float_controls_execution_mode)
+      return false;
+   if (exp_ep &&
+       exp_ep->float_controls_execution_mode != p->float_controls_execution_mode)
+      return false;
+   if (brl_exp_dw_a_push_offset(p->push_bytes, dual) +
+          sizeof(struct brl_exp_dw_a_push) > BRL_MAX_PUSH_SIZE)
+      return false;
+
+   int32_t k_proj = 0, k_exp = 0;
+   if (p->k_offset_B + sizeof(int32_t) > sizeof(gemm->push) ||
+       ep_i->k_offset_B + sizeof(int32_t) > sizeof(exp->push))
+      return false;
+   memcpy(&k_proj, gemm->push + p->k_offset_B, sizeof(k_proj));
+   memcpy(&k_exp, exp->push + ep_i->k_offset_B, sizeof(k_exp));
+   if (exp_im2) {
+      if (k_proj != 32 || k_exp <= 0 || (uint32_t)k_exp > 28u)
+         return false;
+   } else {
+      if (k_proj < 16 || (k_proj & 15) != 0 ||
+          k_exp < 8 || k_exp > 24 || (k_exp & 7) != 0)
+         return false;
+   }
+
+   /* Gate fusion to large expand intermediates (>= 8 MiB, above L2 across AGX3
+    * chips, chosen via A/B between 12 MiB stem and 4 MiB layers) so smaller
+    * cache-resident layers avoid the 16 KiB shared-memory tile overhead. */
+   const uint64_t exp_c_bytes =
+      (uint64_t)in_w * (uint64_t)in_h * (uint64_t)k_proj * 4ull;
+   if (exp_c_bytes < (8ull << 20))
+      return false;
+
+   struct brl_nir_direct_shape es = {exp->push, sizeof(exp->push)};
+   memcpy(es.groups, exp->groups, sizeof(es.groups));
+   uint64_t exp_end[4] = {0};
+   uint32_t m_e = 0, n_e = 0;
+   if (!brl_nir_gemm_producer_footprint(ep_i, &es, exp_end, &m_e, &n_e))
+      return false;
+   if ((uint64_t)m_e != (uint64_t)in_w * (uint64_t)in_h ||
+       n_e != (uint32_t)k_proj)
+      return false;
+
+   uint32_t im2_kh = 0;
+   struct brl_compute_pair_interval im2_src = {0}, im2_dst = {0};
+   if (exp_im2) {
+      if (exp_im2->info.role != BRL_COMPUTE_PAIR_IM2COL ||
+          !compute_pair_im2col_gemm_match(exp_im2, exp, BRL_COMPUTE_PAIR_DUAL_NONE,
+                                          NULL, NULL, 0))
+         return false;
+      const struct brl_compute_pair_im2col *im = &exp_im2->extra.im2col;
+      if (im->cols != in_w || im->kw == 0 || im->kw > 65535u ||
+          ((uint32_t)k_exp % im->kw) != 0)
+         return false;
+      im2_kh = (uint32_t)k_exp / im->kw;
+      if (im2_kh == 0 || im2_kh > 16u ||
+          im->iw > 65535u || im->ih > 65535u ||
+          im->step_x > 65535u || im->sh > 65535u ||
+          im->pad_x > 32767u || im->pad_y > 32767u ||
+          !exp_im2->bindings[0].address || !exp_im2->bindings[1].address ||
+          !compute_pair_interval(&exp_im2->bindings[0], 0, im->src_bytes, &im2_src) ||
+          !compute_pair_interval(&exp_im2->bindings[1], 0, im->dst_bytes, &im2_dst))
+         return false;
+   }
+
+   bool has_exp_bias = false;
+   if (ep_i->has_bias_buffer) {
+      if (ep_i->has_bias_mode) {
+         if (ep_i->bias_mode_offset_B + sizeof(int32_t) > sizeof(exp->push))
+            return false;
+         int32_t bm = 0;
+         memcpy(&bm, exp->push + ep_i->bias_mode_offset_B, sizeof(bm));
+         if (bm == 1 && (ep_i->bias_mode_mask & (1u << 1))) {
+            has_exp_bias = true;
+         } else if (bm == 0 || bm == 1) {
+            return false;
+         }
+      } else if (ep_i->bias_mode_mask == (1u << 1)) {
+         has_exp_bias = true;
+      } else {
+         return false;
+      }
+      if (has_exp_bias && exp_end[2] == 0)
+         return false;
+   }
+
+   const uint64_t exp_a_va =
+      exp_im2 ? exp_im2->bindings[0].address
+              : (exp->bindings[0].address + ep_i->reads[0].offset_B);
+   const uint64_t im2_dst_va = exp_im2 ? exp_im2->bindings[1].address : 0ull;
+   const uint64_t exp_b_va = exp->bindings[1].address + ep_i->reads[1].offset_B;
+   const uint64_t exp_bias_va =
+      has_exp_bias ? (exp->bindings[2].address + ep_i->reads[2].offset_B) : 0ull;
+   const uint64_t exp_c_va = exp->bindings[3].address + ep_i->output.offset_B;
+   const uint64_t dw_in_va =
+      ((uint64_t)dw_push->in_va_hi << 32) | dw_push->in_va_lo;
+   if (!exp_a_va || (!exp_im2 && (exp_a_va & 15ull) != 0) ||
+       (exp_im2 && ((exp_a_va & 3ull) != 0 || (im2_dst_va & 3ull) != 0)) ||
+       !exp->bindings[1].address || (exp_b_va & 15ull) != 0 ||
+       !exp->bindings[3].address || exp_c_va != dw_in_va ||
+       (has_exp_bias && (!exp->bindings[2].address || (exp_bias_va & 15ull) != 0)))
+      return false;
+
+   struct brl_compute_pair_interval exp_a, exp_b, exp_bias = {0}, exp_c;
+   if (exp_im2) {
+      exp_a = im2_src;
+   } else if (!compute_pair_interval(&exp->bindings[0], ep_i->reads[0].offset_B,
+                                     exp_end[0], &exp_a)) {
+      return false;
+   }
+   if (!compute_pair_interval(&exp->bindings[1], ep_i->reads[1].offset_B, exp_end[1], &exp_b) ||
+       !compute_pair_interval(&exp->bindings[3], ep_i->output.offset_B, exp_end[3], &exp_c))
+      return false;
+   if (has_exp_bias &&
+       !compute_pair_interval(&exp->bindings[2], ep_i->reads[2].offset_B, exp_end[2], &exp_bias))
+      return false;
+
+   struct brl_compute_pair_footprint dw_fp, gemm_fp;
+   if (!compute_pair_dispatch_footprint(dw, &dw_fp) ||
+       dw_fp.num_reads < 2 || dw_fp.num_writes != 1 ||
+       !compute_pair_dispatch_footprint(gemm, &gemm_fp) ||
+       gemm_fp.num_reads < 2 || gemm_fp.num_writes != 1)
+      return false;
+   if (!compute_pair_same_interval(&exp_c, &dw_fp.reads[0]))
+      return false;
+
+   struct brl_compute_pair_interval all_writes[8];
+   unsigned n_writes = 0;
+   all_writes[n_writes++] = exp_c;
+   if (exp_im2)
+      all_writes[n_writes++] = im2_dst;
+   all_writes[n_writes++] = dw_fp.writes[0];
+   if (dw_copy) {
+      const struct brl_compute_pair_copy4 *cp = &dw_copy->extra.copy4;
+      if (cp->dst_start > UINT64_MAX - cp->bytes ||
+          !compute_pair_interval(&dw_copy->bindings[1], cp->dst_start,
+                                 cp->dst_start + cp->bytes, &all_writes[n_writes++]))
+         return false;
+   }
+   all_writes[n_writes++] = gemm_fp.writes[0];
+
+   struct brl_compute_pair_interval other_reads[6];
+   unsigned n_other_reads = 0;
+   for (unsigned r = 1; r < dw_fp.num_reads; ++r)
+      other_reads[n_other_reads++] = dw_fp.reads[r];
+   for (unsigned r = 1; r < gemm_fp.num_reads; ++r)
+      other_reads[n_other_reads++] = gemm_fp.reads[r];
+
+   if (dual == BRL_COMPUTE_PAIR_DUAL_COPY || dual == BRL_COMPUTE_PAIR_DUAL_COPY2) {
+      const struct brl_compute_pair_copy4 *cp1 = &d1->extra.copy4;
+      if (cp1->dst_start > UINT64_MAX - cp1->bytes ||
+          !compute_pair_interval(&d1->bindings[1], cp1->dst_start,
+                                 cp1->dst_start + cp1->bytes, &all_writes[n_writes++]))
+         return false;
+      if (dual == BRL_COMPUTE_PAIR_DUAL_COPY2) {
+         const struct brl_compute_pair_copy4 *cp2 = &d2->extra.copy4;
+         if (cp2->dst_start > UINT64_MAX - cp2->bytes ||
+             !compute_pair_interval(&d2->bindings[1], cp2->dst_start,
+                                    cp2->dst_start + cp2->bytes, &all_writes[n_writes++]))
+            return false;
+      }
+   } else if (dual == BRL_COMPUTE_PAIR_DUAL_FADD_EP ||
+              dual == BRL_COMPUTE_PAIR_DUAL_FADD_EP_COPY) {
+      const struct brl_compute_pair_copy4 *fcp = &d1->extra.copy4;
+      if (fcp->src_start > UINT64_MAX - fcp->bytes ||
+          fcp->dst_start > UINT64_MAX - fcp->bytes ||
+          !compute_pair_interval(&d1->bindings[fadd_add_src_binding],
+                                 fcp->src_start, fcp->src_start + fcp->bytes,
+                                 &other_reads[n_other_reads++]) ||
+          !compute_pair_interval(&d1->bindings[2], fcp->dst_start,
+                                 fcp->dst_start + fcp->bytes, &all_writes[n_writes++]))
+         return false;
+      if (dual == BRL_COMPUTE_PAIR_DUAL_FADD_EP_COPY) {
+         const struct brl_compute_pair_copy4 *cp2 = &d2->extra.copy4;
+         if (cp2->dst_start > UINT64_MAX - cp2->bytes ||
+             !compute_pair_interval(&d2->bindings[1], cp2->dst_start,
+                                    cp2->dst_start + cp2->bytes, &all_writes[n_writes++]))
+            return false;
+      }
+   }
+
+   const struct brl_compute_pair_interval *exp_reads[3] = {
+      &exp_a, &exp_b, has_exp_bias ? &exp_bias : NULL,
+   };
+   for (unsigned r = 0; r < 3; ++r) {
+      if (!exp_reads[r])
+         continue;
+      for (unsigned w = 0; w < n_writes; ++w)
+         if (!compute_pair_intervals_disjoint(exp_reads[r], &all_writes[w]))
+            return false;
+   }
+   for (unsigned r = 0; r < n_other_reads; ++r) {
+      if (!compute_pair_intervals_disjoint(&exp_c, &other_reads[r]))
+         return false;
+      if (exp_im2 && !compute_pair_intervals_disjoint(&im2_dst, &other_reads[r]))
+         return false;
+   }
+   const unsigned n_exp_writes = exp_im2 ? 2u : 1u;
+   for (unsigned ew = 0; ew < n_exp_writes; ++ew) {
+      for (unsigned w = ew + 1; w < n_writes; ++w)
+         if (!compute_pair_intervals_disjoint(&all_writes[ew], &all_writes[w]))
+            return false;
+   }
+
+   dw_cfg->has_expand = true;
+   dw_cfg->has_exp_im2col = exp_im2 != NULL;
+   dw_cfg->has_exp_epilogue = exp_ep != NULL;
+   if (exp_ep)
+      dw_cfg->exp_epilogue = *exp_ep;
+
+   *exp_push_out = (struct brl_exp_dw_a_push){
+      .exp_a_va_lo = (uint32_t)exp_a_va,
+      .exp_a_va_hi = (uint32_t)(exp_a_va >> 32),
+      .exp_b_va_lo = (uint32_t)exp_b_va,
+      .exp_b_va_hi = (uint32_t)(exp_b_va >> 32),
+      .exp_bias_va_lo = (uint32_t)exp_bias_va,
+      .exp_bias_va_hi = (uint32_t)(exp_bias_va >> 32),
+      .im2_dst_va_lo = (uint32_t)im2_dst_va,
+      .im2_dst_va_hi = (uint32_t)(im2_dst_va >> 32),
+      .exp_k = (uint32_t)k_exp,
+      .flags = has_exp_bias ? BRL_EXP_DW_A_FLAG_HAS_BIAS : 0u,
+   };
+   if (exp_im2) {
+      const struct brl_compute_pair_im2col *im = &exp_im2->extra.im2col;
+      exp_push_out->im2_iw_ih = (im->iw & 0xffffu) | ((im->ih & 0xffffu) << 16);
+      exp_push_out->im2_kw_kh = (im->kw & 0xffffu) | ((im2_kh & 0xffffu) << 16);
+      exp_push_out->im2_step_sh = (im->step_x & 0xffffu) | ((im->sh & 0xffffu) << 16);
+      exp_push_out->im2_pad_xy = (im->pad_x & 0xffffu) | ((im->pad_y & 0xffffu) << 16);
+   }
+   brl_exp_dw_a_push_init_udiv(exp_push_out, in_w >> 3);
+   return true;
+}
+
+static bool
 compute_pair_gemm_pad4_dw_match(const struct brl_compute_pair_dispatch *gemm,
                                 const struct brl_nir_clamp_epilogue *gemm_ep,
                                 const struct brl_compute_pair_dispatch *pad4,
@@ -4301,20 +5617,31 @@ compute_pair_gemm_pad4_dw_match(const struct brl_compute_pair_dispatch *gemm,
       return false;
 
    enum brl_compute_pair_alt_kind eff_alt = gemm->alt_kind;
+   const uint32_t orig_tm = brl_compute_pair_alt_gemm_tile_m(eff_alt);
    const uint32_t orig_tn = brl_compute_pair_alt_gemm_tile_n(eff_alt);
-   if (orig_tn == 64 || orig_tn == 48) {
-      if ((n_u % 32u) == 0) {
+   /* tile_n=48 allocates 15.5 KiB shared memory (2 WGs/core), so only select it
+    * for single-K-step (K <= 16) fused GEMM+DW where cutting A re-reads outweighs
+    * higher occupancy; larger K stays on 32/24 (3-4 WGs/core). */
+   if (orig_tm != 64 || orig_tn == 64 || (orig_tn == 48 && k_i > 16)) {
+      if ((n_u % 48u) == 0 && k_i <= 16) {
+         eff_alt = BRL_COMPUTE_PAIR_ALT_GEMM_CMAT48_UNGUARDED;
+      } else if ((n_u % 32u) == 0) {
          eff_alt = gemm->info.gemm.is_guarded
                       ? BRL_COMPUTE_PAIR_ALT_GEMM_CMAT32_UNGUARDED
                       : BRL_COMPUTE_PAIR_ALT_GEMM_CMAT32;
       } else if ((n_u % 24u) == 0) {
          eff_alt = BRL_COMPUTE_PAIR_ALT_GEMM_CMAT24_UNGUARDED;
+      } else if ((n_u % 16u) == 0) {
+         eff_alt = gemm->info.gemm.is_guarded
+                      ? BRL_COMPUTE_PAIR_ALT_GEMM_CMAT16_UNGUARDED
+                      : BRL_COMPUTE_PAIR_ALT_GEMM_CMAT16;
       } else {
          return false;
       }
    }
    const uint32_t eff_tile_n = brl_compute_pair_alt_gemm_tile_n(eff_alt);
-   if ((eff_tile_n != 16 && eff_tile_n != 24 && eff_tile_n != 32) ||
+   if (brl_compute_pair_alt_gemm_tile_m(eff_alt) != 64u ||
+       (eff_tile_n != 16 && eff_tile_n != 24 && eff_tile_n != 32 && eff_tile_n != 48) ||
        (n_u % eff_tile_n) != 0 || (m_u % 64u) != 0 ||
        n_u / eff_tile_n > 65535u || m_u / 64u > 65535u)
       return false;
@@ -4499,6 +5826,188 @@ compute_pair_gemm_pad4_dw_match(const struct brl_compute_pair_dispatch *gemm,
    return true;
 }
 
+static bool
+compute_pair_gemm_dw_proj_match(const struct brl_compute_pair_dispatch *gemm,
+                                const struct brl_compute_pair_dispatch *pad4,
+                                const struct brl_compute_pair_dispatch *dw,
+                                const struct brl_compute_pair_dispatch *dw_copy,
+                                const struct brl_compute_pair_dispatch *proj,
+                                const struct brl_nir_clamp_epilogue *proj_ep,
+                                const struct brl_compute_pair_dispatch *proj_copy,
+                                struct brl_nir_dw_a_cfg *cfg,
+                                const struct brl_dual_gemm_dw_push *gdw_push,
+                                struct brl_dual_gemm_dw_proj_push *proj_push_out)
+{
+   if (!gemm || !pad4 || !dw || !proj || !cfg || !gdw_push || !proj_push_out ||
+       proj->info.role != BRL_COMPUTE_PAIR_GEMM)
+      return false;
+
+   const struct brl_nir_gemm_output *p = &gemm->info.gemm;
+   const struct brl_nir_gemm_output *pj = &proj->info.gemm;
+   if (pj->float_controls_execution_mode != p->float_controls_execution_mode)
+      return false;
+   if (proj_ep &&
+       proj_ep->float_controls_execution_mode != p->float_controls_execution_mode)
+      return false;
+   if (brl_dual_gemm_dw_proj_push_offset(p->push_bytes) +
+          sizeof(struct brl_dual_gemm_dw_proj_push) > BRL_MAX_PUSH_SIZE)
+      return false;
+
+   int32_t n_mid = 0, k_proj = 0;
+   if (p->n_offset_B + 4 > sizeof(gemm->push) ||
+       pj->k_offset_B + 4 > sizeof(proj->push))
+      return false;
+   memcpy(&n_mid, gemm->push + p->n_offset_B, 4);
+   memcpy(&k_proj, proj->push + pj->k_offset_B, 4);
+   if (n_mid <= 0 || k_proj != n_mid)
+      return false;
+
+   struct brl_nir_direct_shape pjs = {proj->push, sizeof(proj->push)};
+   memcpy(pjs.groups, proj->groups, sizeof(pjs.groups));
+   uint64_t pj_end[4] = {0};
+   uint32_t m_pj = 0, n_pj = 0;
+   if (!brl_nir_gemm_producer_footprint(pj, &pjs, pj_end, &m_pj, &n_pj))
+      return false;
+
+   const uint32_t in_w = gdw_push->in_wh & 0xffffu;
+   const uint32_t in_h = gdw_push->in_wh >> 16;
+   if ((uint64_t)m_pj != (uint64_t)(in_w >> 1) * (uint64_t)(in_h >> 1))
+      return false;
+   if (n_pj != 16u && n_pj != 24u && n_pj != 32u && n_pj != 64u)
+      return false;
+
+   bool has_bias = false;
+   if (pj->has_bias_buffer) {
+      if (pj->has_bias_mode) {
+         if (pj->bias_mode_offset_B + 4 > sizeof(proj->push))
+            return false;
+         int32_t bm = 0;
+         memcpy(&bm, proj->push + pj->bias_mode_offset_B, 4);
+         if (bm == 1 && (pj->bias_mode_mask & (1u << 1))) {
+            has_bias = true;
+         } else if (bm == 0 || bm == 1) {
+            return false;
+         }
+      } else if (pj->bias_mode_mask == (1u << 1)) {
+         has_bias = true;
+      } else {
+         return false;
+      }
+      if (has_bias && pj_end[2] == 0)
+         return false;
+   }
+
+   const uint64_t proj_b_va = proj->bindings[1].address + pj->reads[1].offset_B;
+   const uint64_t proj_bias_va =
+      has_bias ? (proj->bindings[2].address + pj->reads[2].offset_B) : 0ull;
+   const uint64_t proj_c_va = proj->bindings[3].address + pj->output.offset_B;
+   if (!proj->bindings[1].address || (proj_b_va & 7ull) != 0 ||
+       !proj->bindings[3].address || (proj_c_va & 7ull) != 0 ||
+       (has_bias && (!proj->bindings[2].address || (proj_bias_va & 7ull) != 0)))
+      return false;
+
+   uint64_t proj_copy_va = 0;
+   struct brl_compute_pair_interval proj_copy_dst = {0};
+   if (proj_copy) {
+      if (proj_copy->info.role != BRL_COMPUTE_PAIR_COPY4 ||
+          !compute_pair_copy4_match(proj, proj_copy))
+         return false;
+      const struct brl_compute_pair_copy4 *cp = &proj_copy->extra.copy4;
+      if (cp->dst_start > UINT64_MAX - cp->bytes ||
+          !proj_copy->bindings[1].address ||
+          !compute_pair_interval(&proj_copy->bindings[1], cp->dst_start,
+                                 cp->dst_start + cp->bytes, &proj_copy_dst))
+         return false;
+      proj_copy_va = proj_copy->bindings[1].address + cp->dst_start;
+      if ((proj_copy_va & 7ull) != 0)
+         return false;
+   }
+
+   struct brl_compute_pair_interval proj_a, proj_b, proj_bias = {0}, proj_c;
+   if (!compute_pair_interval(&proj->bindings[0], pj->reads[0].offset_B, pj_end[0], &proj_a) ||
+       !compute_pair_interval(&proj->bindings[1], pj->reads[1].offset_B, pj_end[1], &proj_b) ||
+       !compute_pair_interval(&proj->bindings[3], pj->output.offset_B, pj_end[3], &proj_c))
+      return false;
+   if (has_bias &&
+       !compute_pair_interval(&proj->bindings[2], pj->reads[2].offset_B, pj_end[2], &proj_bias))
+      return false;
+
+   /* Exact dataflow: DW output (or its copy) -> proj A. */
+   struct brl_compute_pair_footprint g_fp, dw_fp;
+   if (!compute_pair_dispatch_footprint(gemm, &g_fp) ||
+       !compute_pair_dispatch_footprint(dw, &dw_fp) ||
+       dw_fp.num_writes != 1 || g_fp.num_writes != 1)
+      return false;
+   struct brl_compute_pair_interval dw_dst2 = {0};
+   if (dw_copy) {
+      const struct brl_compute_pair_copy4 *dcp = &dw_copy->extra.copy4;
+      if (dcp->dst_start > UINT64_MAX - dcp->bytes ||
+          !compute_pair_interval(&dw_copy->bindings[1], dcp->dst_start,
+                                 dcp->dst_start + dcp->bytes, &dw_dst2))
+         return false;
+      if (!compute_pair_same_interval(&dw_dst2, &proj_a))
+         return false;
+   } else if (!compute_pair_same_interval(&dw_fp.writes[0], &proj_a)) {
+      return false;
+   }
+
+   const struct brl_compute_pair_pad4 *pd = &pad4->extra.pad4;
+   struct brl_compute_pair_interval pad_b, pad_dst;
+   if (!compute_pair_interval(&pad4->bindings[1], 0, pd->pad_bytes, &pad_b) ||
+       !compute_pair_interval(&pad4->bindings[2], 0, pd->out_bytes, &pad_dst))
+      return false;
+
+   /* Strict pairwise disjointness across all reads and writes. */
+   const struct brl_compute_pair_interval *all_reads[8] = {0};
+   unsigned nr = 0;
+   for (unsigned r = 0; r < g_fp.num_reads && nr < 8; ++r)
+      all_reads[nr++] = &g_fp.reads[r];
+   all_reads[nr++] = &pad_b;
+   for (unsigned r = 1; r < dw_fp.num_reads && nr < 8; ++r)
+      all_reads[nr++] = &dw_fp.reads[r];
+   all_reads[nr++] = &proj_b;
+   if (has_bias)
+      all_reads[nr++] = &proj_bias;
+
+   const struct brl_compute_pair_interval *all_writes[6] = {
+      &g_fp.writes[0], &pad_dst, &dw_fp.writes[0],
+      dw_copy ? &dw_dst2 : NULL, &proj_c, proj_copy ? &proj_copy_dst : NULL,
+   };
+   for (unsigned r = 0; r < nr; ++r) {
+      for (unsigned w = 0; w < 6; ++w)
+         if (all_writes[w] && !compute_pair_intervals_disjoint(all_reads[r], all_writes[w]))
+            return false;
+   }
+   for (unsigned w1 = 0; w1 < 6; ++w1) {
+      if (!all_writes[w1])
+         continue;
+      for (unsigned w2 = w1 + 1; w2 < 6; ++w2)
+         if (all_writes[w2] && !compute_pair_intervals_disjoint(all_writes[w1], all_writes[w2]))
+            return false;
+   }
+
+   cfg->has_proj = true;
+   cfg->proj_tile_n = (uint8_t)n_pj;
+   cfg->has_proj_epilogue = proj_ep != NULL;
+   if (proj_ep)
+      cfg->proj_epilogue = *proj_ep;
+
+   *proj_push_out = (struct brl_dual_gemm_dw_proj_push){
+      .proj_b_va_lo = (uint32_t)proj_b_va,
+      .proj_b_va_hi = (uint32_t)(proj_b_va >> 32),
+      .proj_bias_va_lo = (uint32_t)proj_bias_va,
+      .proj_bias_va_hi = (uint32_t)(proj_bias_va >> 32),
+      .proj_c_va_lo = (uint32_t)proj_c_va,
+      .proj_c_va_hi = (uint32_t)(proj_c_va >> 32),
+      .proj_copy_va_lo = (uint32_t)proj_copy_va,
+      .proj_copy_va_hi = (uint32_t)(proj_copy_va >> 32),
+      .proj_n = n_pj,
+      .proj_flags = (has_bias ? BRL_GEMM_DW_PROJ_FLAG_HAS_BIAS : 0u) |
+                    (proj_copy ? BRL_GEMM_DW_PROJ_FLAG_HAS_COPY : 0u),
+   };
+   return true;
+}
+
 struct brl_pack_fuse_plan {
    struct brl_shader *shader;
    enum brl_compute_pair_dual_write dual_write;
@@ -4509,8 +6018,12 @@ struct brl_pack_fuse_plan {
    uint8_t im2col_idx_off;
    uint8_t dw_a_idx_off;
    uint8_t dw_a_copy_idx_off;
+   uint8_t exp_idx_off;
+   uint8_t exp_im2_idx_off;
    uint8_t gemm_dw_idx_off;
    uint8_t gemm_dw_copy_idx_off;
+   uint8_t gemm_dw_proj_idx_off;
+   uint8_t gemm_dw_proj_copy_idx_off;
    uint8_t fadd_add_src_binding;
    uint8_t orig_loops;
    uint8_t fused_loops;
@@ -4522,10 +6035,17 @@ struct brl_pack_fuse_plan {
    bool skip_pad_dst;
    bool skip_dw_dst1;
    bool skip_dw_dst2;
+   bool skip_proj_c;
+   bool skip_proj_copy;
+   bool skip_exp_c;
+   bool skip_exp_im2_dst;
    uint64_t orig_work;
    uint64_t fused_work;
    struct brl_dw_a_push dw_a_push;
+   struct brl_exp_dw_a_push exp_dw_a_push;
    struct brl_dual_gemm_dw_push gemm_dw_push;
+   struct brl_dual_gemm_dw_proj_push gemm_dw_proj_push;
+   struct brl_sobel_nms_push sobel_nms_push;
 };
 
 static bool
@@ -4543,6 +6063,8 @@ brl_pack_shader_overlap_safe(const struct brl_shader *s)
 static bool
 brl_cdm_downgrade_strong_to_weak(struct brl_device *dev, struct brl_cs *cs)
 {
+   if (!brl_cdm_flush_recorded(dev))
+      return false;
    const struct agx3_cdm_barrier_info weak_info = {
       .chip = dev->dev.chip,
       .flags = 0,
@@ -4701,6 +6223,52 @@ compute_pair_emitted_footprint(const struct vk_queue_submit *submit,
                 !pack_footprint_add_write(fp, &dst2_iv))
                return;
          }
+         if (pl->exp_idx_off) {
+            const struct brl_cmd_buffer *exp_src =
+               (const void *)submit->command_buffers[idx - pl->exp_idx_off];
+            const struct brl_cs *exp_cs =
+               list_first_entry(&exp_src->control_streams, struct brl_cs, node);
+            const struct brl_compute_pair_dispatch *exp_disp = exp_cs->compute_pair;
+            if (!exp_disp || exp_disp->info.role != BRL_COMPUTE_PAIR_GEMM)
+               return;
+            struct brl_compute_pair_footprint exp_fp;
+            if (!compute_pair_dispatch_footprint(exp_disp, &exp_fp) ||
+                exp_fp.num_reads < 2 || exp_fp.num_writes != 1)
+               return;
+            /* Expand A (or im2col src) replaces DW's input read; Expand B (+ optional bias) are added. */
+            if (pl->exp_im2_idx_off) {
+               const struct brl_cmd_buffer *eim_src =
+                  (const void *)submit->command_buffers[idx - pl->exp_im2_idx_off];
+               const struct brl_cs *eim_cs =
+                  list_first_entry(&eim_src->control_streams, struct brl_cs, node);
+               const struct brl_compute_pair_dispatch *eim_disp = eim_cs->compute_pair;
+               if (!eim_disp || eim_disp->info.role != BRL_COMPUTE_PAIR_IM2COL)
+                  return;
+               const struct brl_compute_pair_im2col *im = &eim_disp->extra.im2col;
+               struct brl_compute_pair_interval src_iv, dst_iv;
+               if (!compute_pair_interval(&eim_disp->bindings[0], 0, im->src_bytes, &src_iv) ||
+                   !compute_pair_interval(&eim_disp->bindings[1], 0, im->dst_bytes, &dst_iv))
+                  return;
+               fp->reads[0] = (struct brl_pack_interval){
+                  .start = src_iv.start,
+                  .end = src_iv.end,
+                  .handle = src_iv.handle,
+               };
+               if (!pl->skip_exp_im2_dst && !pack_footprint_add_write(fp, &dst_iv))
+                  return;
+            } else {
+               fp->reads[0] = (struct brl_pack_interval){
+                  .start = exp_fp.reads[0].start,
+                  .end = exp_fp.reads[0].end,
+                  .handle = exp_fp.reads[0].handle,
+               };
+            }
+            for (unsigned r = 1; r < exp_fp.num_reads; ++r)
+               if (!pack_footprint_add_read(fp, &exp_fp.reads[r]))
+                  return;
+            if (!pl->skip_exp_c && !pack_footprint_add_write(fp, &exp_fp.writes[0]))
+               return;
+         }
       }
       switch (pl->dual_write) {
       case BRL_COMPUTE_PAIR_DUAL_NONE:
@@ -4804,6 +6372,39 @@ compute_pair_emitted_footprint(const struct vk_queue_submit *submit,
                 !pack_footprint_add_write(fp, &dst2_iv))
                return;
          }
+         if (pl->gemm_dw_proj_idx_off) {
+            const struct brl_cmd_buffer *pj_src =
+               (const void *)submit->command_buffers[idx + pl->gemm_dw_proj_idx_off];
+            const struct brl_cs *pj_cs =
+               list_first_entry(&pj_src->control_streams, struct brl_cs, node);
+            const struct brl_compute_pair_dispatch *pj_disp = pj_cs->compute_pair;
+            struct brl_compute_pair_footprint pj_fp;
+            if (!pj_disp || pj_disp->info.role != BRL_COMPUTE_PAIR_GEMM ||
+                !compute_pair_dispatch_footprint(pj_disp, &pj_fp) ||
+                pj_fp.num_reads < 2 || pj_fp.num_writes != 1)
+               return;
+            for (unsigned r = 1; r < pj_fp.num_reads; ++r)
+               if (!pack_footprint_add_read(fp, &pj_fp.reads[r]))
+                  return;
+            if (!pl->skip_proj_c && !pack_footprint_add_write(fp, &pj_fp.writes[0]))
+               return;
+            if (pl->gemm_dw_proj_copy_idx_off && !pl->skip_proj_copy) {
+               const struct brl_cmd_buffer *pc_src =
+                  (const void *)submit->command_buffers[idx + pl->gemm_dw_proj_copy_idx_off];
+               const struct brl_cs *pc_cs =
+                  list_first_entry(&pc_src->control_streams, struct brl_cs, node);
+               const struct brl_compute_pair_dispatch *pc_disp = pc_cs->compute_pair;
+               if (!pc_disp || pc_disp->info.role != BRL_COMPUTE_PAIR_COPY4)
+                  return;
+               const struct brl_compute_pair_copy4 *cp = &pc_disp->extra.copy4;
+               struct brl_compute_pair_interval pcp_iv;
+               if (cp->dst_start > UINT64_MAX - cp->bytes ||
+                   !compute_pair_interval(&pc_disp->bindings[1], cp->dst_start,
+                                          cp->dst_start + cp->bytes, &pcp_iv) ||
+                   !pack_footprint_add_write(fp, &pcp_iv))
+                  return;
+            }
+         }
          break;
       }
       case BRL_COMPUTE_PAIR_DUAL_FADD_INPLACE:
@@ -4861,7 +6462,9 @@ compute_pair_emitted_footprint(const struct vk_queue_submit *submit,
 
 static bool
 brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
-             const struct vk_queue_submit *submit, struct brl_packed_runs *out)
+             const struct vk_queue_submit *submit, bool submit_is_original,
+             struct brl_packed_runs *out, struct brl_queue_done_cache *done_cache,
+             bool allow_atomics)
 {
    memset(out, 0, sizeof(*out));
    const unsigned n = submit->command_buffer_count;
@@ -4874,15 +6477,26 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
    if (!terminate_size)
       return false;
 
+   brl_pack_obs_retire(dev, queue);
+
    const bool visible_completion =
       brl_pack_boundary(dev) == BRL_PACK_BOUNDARY_VISIBLE_COMPLETION;
-   const bool atomics = brl_pack_atomics_allowed(dev, queue);
+   const bool atomics = allow_atomics &&
+      brl_pack_atomics_allowed_cached(dev, queue, done_cache);
+   const bool non_m5_hal300 =
+      !agx_chip_g17_m5(dev->dev.chip) &&
+      agx_chip_command_stream_generation(dev->dev.chip) ==
+         AGX_CS_GENERATION_HAL300;
    const struct brl_pack_limits limits = {
       .max_attachments = brl_pack_attachment_limit(dev),
+      .max_dispatches = non_m5_hal300 ? BRL_G18_BATCH_LAUNCHES
+                                      : BRL_PACK_MAX_DISPATCHES,
       .overhead =
          terminate_size + BRL_CS_SPACE_PADDING + AGX_CDM_STREAM_LINK_LENGTH,
+      .max_static_work = brl_pack_max_static_work(dev),
+      .m5_window_threads = brl_m5_rt_window_threads(&dev->m5_rt),
    };
-   const bool trace = brl_pack_trace();
+   const bool trace = dev->dev.debug & AGX_DBG_HKTRACE;
    const int64_t t0_ns = trace ? os_time_get_nano() : 0;
 
    struct brl_pack_member *members =
@@ -4906,15 +6520,36 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
       (struct brl_cmd_buffer *const *)submit->command_buffers, n, terminate,
       atomics);
 
+   uint32_t loop_count = 0;
+   for (unsigned i = 0; i < n; ++i) {
+      if (members[i].cs && members[i].cs->pack_loops)
+         loop_count++;
+   }
+   out->loop_count = loop_count;
+   if (submit_is_original && !dev->dev.is_virtio && loop_count >= 2) {
+      out->cb_hash = brl_pack_obs_hash(submit, members);
+      const uint64_t obs_per_loop_ns =
+         brl_pack_obs_lookup(queue, out->cb_hash, n);
+      if (obs_per_loop_ns > 0) {
+         for (unsigned i = 0; i < n; ++i) {
+            if (members[i].cs && members[i].cs->pack_loops)
+               members[i].obs_ns = obs_per_loop_ns;
+         }
+         out->obs_used = true;
+      }
+   }
+
    const bool pair_safe =
-      agx_chip_native_or_m5(dev->dev.chip) && compute_pair_submit_safe(submit);
+      brl_compute_pair_fusion_chip(dev->dev.chip) &&
+      compute_pair_submit_safe(submit);
    if (pair_safe) {
       for (unsigned i = 0; i < n; ++i) {
          if (members[i].cs && brl_compute_pair_stream_eligible(members[i].cs)) {
             const struct brl_compute_pair_dispatch *p = members[i].cs->compute_pair;
             if ((p->info.role == BRL_COMPUTE_PAIR_DEPTHWISE ||
                  p->info.role == BRL_COMPUTE_PAIR_GEMM ||
-                 p->info.role == BRL_COMPUTE_PAIR_FADD) &&
+                 p->info.role == BRL_COMPUTE_PAIR_FADD ||
+                 p->info.role == BRL_COMPUTE_PAIR_SOBEL3X3) &&
                 AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE > members[i].bytes) {
                members[i].bytes = AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE;
             }
@@ -4929,7 +6564,7 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
 
    if (!run_count) {
       if (trace)
-         fprintf(stderr, "BRL_PACK runs=0 eligible=%u of %u strong_tails=%d\n",
+         fprintf(stderr, "HK_PACK runs=0 eligible=%u of %u strong_tails=%d\n",
                  eligible, n,
                  brl_pack_admits_strong_tail(brl_pack_boundary(dev)));
       return false;
@@ -4941,6 +6576,15 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
       for (unsigned r = 0; r < run_count; ++r) {
          const unsigned start = runs[r].first;
          const unsigned end = start + runs[r].count;
+         bool run_has_empty = false;
+         for (unsigned j = start; j < end; ++j) {
+            if (members[j].empty) {
+               run_has_empty = true;
+               break;
+            }
+         }
+         if (run_has_empty)
+            continue;
          uint64_t run_work = 0;
          unsigned run_loops = 0;
          for (unsigned j = start; j < end; ++j) {
@@ -4948,7 +6592,7 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                run_work = members[j].cs->pack_static_work > UINT64_MAX - run_work
                              ? UINT64_MAX
                              : run_work + members[j].cs->pack_static_work;
-               if (members[j].cs->pack_loops)
+               if (members[j].cs->pack_loops && !members[j].obs_ns)
                   run_loops++;
             }
          }
@@ -4961,6 +6605,66 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
             const struct brl_compute_pair_dispatch *p = cs_i->compute_pair;
             if (p->info.role == BRL_COMPUTE_PAIR_SELF_COPY) {
                plans[i].is_self_copy = true;
+               continue;
+            }
+            if (p->info.role == BRL_COMPUTE_PAIR_SOBEL3X3) {
+               /* A Sobel and the Canny NMS right after it run as one
+                * dispatch (brl_nir_build_sobel_nms()). */
+               const unsigned k = i + 1;
+               struct brl_sobel_nms_push nms_push;
+               if (k >= end || planned_suppressed[k] || !members[k].cs ||
+                   !brl_compute_pair_stream_eligible(members[k].cs) ||
+                   !brl_compute_pair_canny_match(p, members[k].cs->compute_pair,
+                                                &nms_push))
+                  continue;
+
+               struct brl_shader *cand = p->producer->variants[0].shader;
+               if (!brl_fused_compute_shader_eligible(dev, cand, p))
+                  continue;
+
+               uint64_t replaced_work = 0;
+               unsigned replaced_loops = 0;
+               for (unsigned j = i; j <= k; ++j) {
+                  replaced_work =
+                     members[j].cs->pack_static_work > UINT64_MAX - replaced_work
+                        ? UINT64_MAX
+                        : replaced_work + members[j].cs->pack_static_work;
+                  if (members[j].cs->pack_loops && !members[j].obs_ns)
+                     replaced_loops++;
+               }
+               const uint64_t threads = (uint64_t)p->exec_threads[0] *
+                                        p->exec_threads[1] * p->exec_threads[2];
+               uint64_t fused_work = 0, new_run_work = 0;
+               unsigned new_run_loops = 0;
+               const bool fused_loops = brl_pack_account_dispatch_work_eff_limit(
+                  threads, cand->b.info.stats.instrs, cand->b.info.has_loops, 0,
+                  limits.max_static_work, &fused_work);
+               if (!brl_pack_fusion_fits_run_limit(run_work, run_loops, replaced_work,
+                                                  replaced_loops, fused_work,
+                                                  fused_loops, limits.max_static_work,
+                                                  &new_run_work, &new_run_loops))
+                  continue;
+
+               run_work = new_run_work;
+               run_loops = new_run_loops;
+               plans[i] = (struct brl_pack_fuse_plan){
+                  .shader = cand,
+                  .dual_write = BRL_COMPUTE_PAIR_DUAL_CANNY_NMS,
+                  .span = 2,
+                  .dual_idx_off = 1,
+                  .orig_loops = (uint8_t)MIN2(replaced_loops, 255u),
+                  .fused_loops = fused_loops ? 1u : 0u,
+                  .ioto_bound = (uint16_t)MIN2(
+                     brl_fused_compute_ioto_bound(dev, cand, p), UINT16_MAX),
+                  .orig_work = replaced_work,
+                  .fused_work = fused_work,
+                  .sobel_nms_push = nms_push,
+               };
+               planned_suppressed[k] = true;
+               fused_cand_count++;
+               ioto_total_est += plans[i].ioto_bound;
+               root_cand_count++;
+               i = k;
                continue;
             }
             if ((p->info.role != BRL_COMPUTE_PAIR_DEPTHWISE &&
@@ -4993,11 +6697,15 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
             unsigned dual2_idx = 0;
             unsigned gemm_dw_idx = 0;
             unsigned gemm_dw_last_idx = 0;
+            unsigned gemm_dw_pre_proj_last_idx = 0;
             unsigned gemm_dw_copy_idx = 0;
+            unsigned gemm_dw_proj_idx = 0;
+            unsigned gemm_dw_proj_copy_idx = 0;
             struct brl_nir_fadd_epilogue fadd_ep = {0};
             uint8_t fadd_add_src_binding = 0;
             struct brl_nir_dw_a_cfg gemm_dw_cfg = {0};
             struct brl_dual_gemm_dw_push gemm_dw_push = {0};
+            struct brl_dual_gemm_dw_proj_push gemm_dw_proj_push = {0};
             if (k_after_self < end && !planned_suppressed[k_after_self] &&
                 members[k_after_self].cs &&
                 brl_compute_pair_stream_eligible(members[k_after_self].cs)) {
@@ -5013,8 +6721,7 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                   }
                } else if (d->info.role == BRL_COMPUTE_PAIR_PAD4) {
                   bool matched_gdw = false;
-                  if (debug_get_option_brl_pack_gemm_dw_opt() &&
-                      p->info.role == BRL_COMPUTE_PAIR_GEMM &&
+                  if (p->info.role == BRL_COMPUTE_PAIR_GEMM &&
                       brl_compute_pair_alt_is_gemm_unguarded_for(
                          p->alt_kind, p->info.gemm.is_guarded)) {
                      unsigned kd = k_after_self + 1;
@@ -5067,9 +6774,65 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                            dual_idx = k_after_self;
                            gemm_dw_idx = kd;
                            gemm_dw_last_idx = last_gdw;
+                           gemm_dw_pre_proj_last_idx = last_gdw;
                            gemm_dw_copy_idx = found_dw_copy;
                            eff_alt_kind = gdw_alt;
                            matched_gdw = true;
+
+                           /* Look ahead for a following 1x1 Project GEMM (+ clamp + copy4)
+                            * consuming DW's output to fuse the entire stride-2 block. */
+                           unsigned kp = last_gdw + 1;
+                           while (kp < end && kp - i < 20 && !planned_suppressed[kp] &&
+                                  members[kp].cs &&
+                                  brl_compute_pair_stream_eligible(members[kp].cs) &&
+                                  members[kp].cs->compute_pair->info.role ==
+                                     BRL_COMPUTE_PAIR_SELF_COPY) {
+                              kp++;
+                           }
+                           if (kp < end && !planned_suppressed[kp] && members[kp].cs &&
+                               brl_compute_pair_stream_eligible(members[kp].cs) &&
+                               members[kp].cs->compute_pair->info.role ==
+                                  BRL_COMPUTE_PAIR_GEMM) {
+                              const struct brl_cs *pj_cs = members[kp].cs;
+                              unsigned last_pj = kp;
+                              const struct brl_nir_clamp_epilogue *pj_ep = NULL;
+                              unsigned kpc = kp + 1;
+                              if (kpc < end && !planned_suppressed[kpc] && members[kpc].cs &&
+                                  compute_pair_can_replace(pj_cs, members[kpc].cs)) {
+                                 pj_ep = &members[kpc].cs->compute_pair->info.clamp.epilogue;
+                                 last_pj = kpc;
+                                 kpc++;
+                              }
+                              unsigned kpcp = kpc;
+                              while (kpcp < end && kpcp - i < 24 && !planned_suppressed[kpcp] &&
+                                     members[kpcp].cs &&
+                                     brl_compute_pair_stream_eligible(members[kpcp].cs) &&
+                                     members[kpcp].cs->compute_pair->info.role ==
+                                        BRL_COMPUTE_PAIR_SELF_COPY) {
+                                 kpcp++;
+                              }
+                              const struct brl_compute_pair_dispatch *pj_copy_d = NULL;
+                              unsigned found_pj_copy = 0;
+                              if (kpcp < end && !planned_suppressed[kpcp] && members[kpcp].cs &&
+                                  brl_compute_pair_stream_eligible(members[kpcp].cs) &&
+                                  members[kpcp].cs->compute_pair->info.role ==
+                                     BRL_COMPUTE_PAIR_COPY4 &&
+                                  compute_pair_copy4_match(pj_cs->compute_pair,
+                                                           members[kpcp].cs->compute_pair)) {
+                                 pj_copy_d = members[kpcp].cs->compute_pair;
+                                 found_pj_copy = kpcp;
+                                 last_pj = kpcp;
+                              }
+                              if (compute_pair_gemm_dw_proj_match(
+                                     p, d, dw_cs->compute_pair, dw_copy_d,
+                                     pj_cs->compute_pair, pj_ep, pj_copy_d,
+                                     &gemm_dw_cfg, &gemm_dw_push,
+                                     &gemm_dw_proj_push)) {
+                                 gemm_dw_proj_idx = kp;
+                                 gemm_dw_proj_copy_idx = found_pj_copy;
+                                 gemm_dw_last_idx = last_pj;
+                              }
+                           }
                         }
                      }
                   }
@@ -5213,10 +6976,16 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
             }
 
             bool has_dw_a = false;
+            bool has_exp_dw_a = false;
+            bool has_exp_im2 = false;
             unsigned dw_a_idx = 0;
             unsigned dw_a_copy_idx = 0;
+            unsigned exp_idx = 0;
+            unsigned exp_im2_idx = 0;
+            enum brl_compute_pair_alt_kind non_exp_alt_kind = eff_alt_kind;
             struct brl_nir_dw_a_cfg dw_a_cfg = {0};
             struct brl_dw_a_push dw_a_push = {0};
+            struct brl_exp_dw_a_push exp_dw_a_push = {0};
             if (dual != BRL_COMPUTE_PAIR_DUAL_GEMM_DW && !has_im2col &&
                 p->info.role == BRL_COMPUTE_PAIR_GEMM &&
                 brl_compute_pair_alt_is_gemm_unguarded_for(
@@ -5341,6 +7110,154 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                                              ? BRL_COMPUTE_PAIR_ALT_GEMM_CMAT64_UNGUARDED
                                              : BRL_COMPUTE_PAIR_ALT_GEMM_CMAT64;
                         }
+                     } else if (eff_alt_kind == BRL_COMPUTE_PAIR_ALT_GEMM_CMAT32X16_UNGUARDED) {
+                        int32_t k_dw = 0;
+                        memcpy(&k_dw, p->push + p->info.gemm.k_offset_B, 4);
+                        if (k_dw > 0 && ((uint32_t)k_dw % 32u) != 0 &&
+                            ((uint32_t)k_dw % 16u) == 0 &&
+                            (p->exec_threads[1] & 1u) == 0) {
+                           eff_alt_kind = p->info.gemm.is_guarded
+                                             ? BRL_COMPUTE_PAIR_ALT_GEMM_CMAT16_UNGUARDED
+                                             : BRL_COMPUTE_PAIR_ALT_GEMM_CMAT16;
+                        }
+                     }
+                     non_exp_alt_kind = eff_alt_kind;
+
+                     /* Check for a preceding im2col + expand GEMM (+ optional
+                      * clamp) feeding DW input to fuse the full stem block. */
+                     enum brl_compute_pair_alt_kind cand_exp_alt = p->alt_kind;
+                     switch (p->alt_kind) {
+                     case BRL_COMPUTE_PAIR_ALT_GEMM_CMAT32X16_UNGUARDED:
+                        cand_exp_alt = p->info.gemm.is_guarded
+                                          ? BRL_COMPUTE_PAIR_ALT_GEMM_CMAT16_UNGUARDED
+                                          : BRL_COMPUTE_PAIR_ALT_GEMM_CMAT16;
+                        break;
+                     case BRL_COMPUTE_PAIR_ALT_GEMM_CMAT32X32_UNGUARDED:
+                        cand_exp_alt = p->info.gemm.is_guarded
+                                          ? BRL_COMPUTE_PAIR_ALT_GEMM_CMAT32_UNGUARDED
+                                          : BRL_COMPUTE_PAIR_ALT_GEMM_CMAT32;
+                        break;
+                     case BRL_COMPUTE_PAIR_ALT_GEMM_CMAT64_UNGUARDED:
+                        cand_exp_alt = BRL_COMPUTE_PAIR_ALT_GEMM_CMAT64X64_UNGUARDED;
+                        break;
+                     case BRL_COMPUTE_PAIR_ALT_GEMM_CMAT64:
+                        cand_exp_alt = BRL_COMPUTE_PAIR_ALT_GEMM_CMAT64X64;
+                        break;
+                     default:
+                        break;
+                     }
+                     if (brl_compute_pair_alt_is_gemm_unguarded_for(
+                            cand_exp_alt, p->info.gemm.is_guarded) &&
+                         brl_compute_pair_alt_gemm_tile_m(cand_exp_alt) == 64u &&
+                         p->exec_threads[0] == p->exec_local[0] &&
+                         dual != BRL_COMPUTE_PAIR_DUAL_PAD4) {
+                        unsigned ecur = found_dw;
+                        unsigned found_exp_clamp = 0, found_exp = 0, found_exp_im2 = 0;
+                        bool has_exp_clamp = false, has_exp = false, has_found_im2 = false;
+                        bool exp_chain_ok = true;
+                        while (ecur > start && found_dw - ecur < 6 && i - ecur < 16) {
+                           ecur--;
+                           if (plans[ecur].is_self_copy)
+                              continue;
+                           if (!members[ecur].cs ||
+                               !brl_compute_pair_stream_eligible(members[ecur].cs)) {
+                              exp_chain_ok = false;
+                              break;
+                           }
+                           const uint32_t erole =
+                              members[ecur].cs->compute_pair->info.role;
+                           if (erole == BRL_COMPUTE_PAIR_SELF_COPY)
+                              continue;
+                           if (!has_exp_clamp && erole == BRL_COMPUTE_PAIR_CLAMP &&
+                               !plans[ecur].shader) {
+                              found_exp_clamp = ecur;
+                              has_exp_clamp = true;
+                              continue;
+                           }
+                           if (erole == BRL_COMPUTE_PAIR_GEMM &&
+                               !planned_suppressed[ecur] &&
+                               (!plans[ecur].shader ||
+                                (plans[ecur].dual_write == BRL_COMPUTE_PAIR_DUAL_NONE &&
+                                 !plans[ecur].dw_a_idx_off &&
+                                 !plans[ecur].exp_idx_off &&
+                                 ((plans[ecur].span == 2 && has_exp_clamp &&
+                                   found_exp_clamp == ecur + 1) ||
+                                  (plans[ecur].span == 1 && !has_exp_clamp &&
+                                   plans[ecur].im2col_idx_off))))) {
+                              found_exp = ecur;
+                              has_exp = true;
+                              if (plans[ecur].shader && plans[ecur].im2col_idx_off) {
+                                 if (ecur >= start + plans[ecur].im2col_idx_off &&
+                                     i - (ecur - plans[ecur].im2col_idx_off) < 16) {
+                                    found_exp_im2 = ecur - plans[ecur].im2col_idx_off;
+                                    has_found_im2 = true;
+                                 } else {
+                                    exp_chain_ok = false;
+                                 }
+                              }
+                           } else {
+                              exp_chain_ok = false;
+                           }
+                           break;
+                        }
+                        if (exp_chain_ok && has_exp && !has_found_im2 &&
+                            !plans[found_exp].shader) {
+                           unsigned icur = found_exp;
+                           while (icur > start && found_exp - icur < 4 && i - icur < 16) {
+                              icur--;
+                              if (plans[icur].is_self_copy)
+                                 continue;
+                              if (planned_suppressed[icur] || plans[icur].shader)
+                                 break;
+                              if (members[icur].cs &&
+                                  brl_compute_pair_stream_eligible(members[icur].cs) &&
+                                  members[icur].cs->compute_pair->info.role ==
+                                     BRL_COMPUTE_PAIR_IM2COL) {
+                                 found_exp_im2 = icur;
+                                 has_found_im2 = true;
+                              }
+                              break;
+                           }
+                        }
+                        if (exp_chain_ok && has_exp) {
+                           const struct brl_pack_fuse_plan *epl = &plans[found_exp];
+                           const unsigned first_chk = has_found_im2 ? found_exp_im2 : found_exp;
+                           for (unsigned j = first_chk + 1; j < found_dw; ++j) {
+                              if (j == found_exp)
+                                 continue;
+                              if (planned_suppressed[j] &&
+                                  (!epl->shader || j < found_exp || j >= found_exp + epl->span)) {
+                                 exp_chain_ok = false;
+                                 break;
+                              }
+                           }
+                        }
+                        if (exp_chain_ok && has_exp) {
+                           const struct brl_cs *exp_cs = members[found_exp].cs;
+                           const struct brl_compute_pair_dispatch *exp_im2_d =
+                              has_found_im2 ? members[found_exp_im2].cs->compute_pair : NULL;
+                           const struct brl_nir_clamp_epilogue *exp_ep = NULL;
+                           bool ep_ok = true;
+                           if (has_exp_clamp) {
+                              if (compute_pair_can_replace(exp_cs,
+                                                           members[found_exp_clamp].cs))
+                                 exp_ep = &members[found_exp_clamp].cs->compute_pair->info.clamp.epilogue;
+                              else
+                                 ep_ok = false;
+                           }
+                           if (ep_ok &&
+                               compute_pair_exp_dw_gemm_match(
+                                  exp_im2_d, exp_cs->compute_pair, exp_ep,
+                                  dw_cs->compute_pair, dw_copy_d, p, dual,
+                                  d1, d2, fadd_add_src_binding,
+                                  &dw_a_cfg, &dw_a_push, &exp_dw_a_push)) {
+                              has_exp_dw_a = true;
+                              exp_idx = found_exp;
+                              has_exp_im2 = has_found_im2;
+                              exp_im2_idx = has_found_im2 ? found_exp_im2 : 0;
+                              eff_alt_kind = cand_exp_alt;
+                           }
+                        }
                      }
                   }
                }
@@ -5355,9 +7272,16 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
             uint64_t kept_orig_work = 0, kept_fused_work = 0;
             unsigned kept_orig_loops = 0, kept_fused_loops = 0;
             unsigned span = 0;
-            for (unsigned attempt = 0; attempt < 6; ++attempt) {
+            for (unsigned attempt = 0; attempt < 8; ++attempt) {
                if (attempt > 0) {
-                  if (dual == BRL_COMPUTE_PAIR_DUAL_GEMM_DW) {
+                  if (dual == BRL_COMPUTE_PAIR_DUAL_GEMM_DW && gemm_dw_cfg.has_proj) {
+                     gemm_dw_cfg.has_proj = false;
+                     gemm_dw_cfg.proj_tile_n = 0;
+                     gemm_dw_cfg.has_proj_epilogue = false;
+                     gemm_dw_proj_idx = 0;
+                     gemm_dw_proj_copy_idx = 0;
+                     gemm_dw_last_idx = gemm_dw_pre_proj_last_idx;
+                  } else if (dual == BRL_COMPUTE_PAIR_DUAL_GEMM_DW) {
                      eff_alt_kind = p->alt_kind;
                      gemm_dw_idx = 0;
                      gemm_dw_last_idx = 0;
@@ -5371,6 +7295,15 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                         fused = NULL;
                         break;
                      }
+                  } else if (has_exp_dw_a) {
+                     has_exp_dw_a = false;
+                     has_exp_im2 = false;
+                     exp_idx = 0;
+                     exp_im2_idx = 0;
+                     dw_a_cfg.has_expand = false;
+                     dw_a_cfg.has_exp_im2col = false;
+                     dw_a_cfg.has_exp_epilogue = false;
+                     eff_alt_kind = non_exp_alt_kind;
                   } else if (dual == BRL_COMPUTE_PAIR_DUAL_FADD_EP_COPY) {
                      dual = BRL_COMPUTE_PAIR_DUAL_FADD_EP;
                      dual2_idx = 0;
@@ -5403,7 +7336,10 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                   has_im2col, has_dw_a ? &dw_a_cfg : NULL,
                   dual == BRL_COMPUTE_PAIR_DUAL_GEMM_DW ? &gemm_dw_cfg : NULL);
                struct brl_compute_pair_dispatch eff_p = *p;
-               if (eff_alt_kind != p->alt_kind) {
+               if (dual != BRL_COMPUTE_PAIR_DUAL_NONE || has_im2col || has_dw_a)
+                  eff_p.root_size = sizeof(struct brl_root_descriptor_table);
+               if (eff_alt_kind != p->alt_kind ||
+                   (dual == BRL_COMPUTE_PAIR_DUAL_GEMM_DW && gemm_dw_cfg.has_proj)) {
                   eff_p.alt_kind = eff_alt_kind;
                   if (dual == BRL_COMPUTE_PAIR_DUAL_GEMM_DW) {
                      const uint32_t in_w_o = gemm_dw_push.in_wh & 0xffffu;
@@ -5411,13 +7347,22 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                      const uint32_t gdw_tn = brl_compute_pair_alt_gemm_tile_n(eff_alt_kind);
                      int32_t n_o = 0;
                      memcpy(&n_o, p->push + p->info.gemm.n_offset_B, 4);
-                     eff_p.exec_threads[0] = ((uint32_t)n_o / gdw_tn) * 128u;
+                     eff_p.exec_threads[0] = gemm_dw_cfg.has_proj
+                        ? 128u : (((uint32_t)n_o / gdw_tn) * 128u);
                      eff_p.exec_threads[1] = (in_h_o >> 3) * (in_w_o >> 3);
                      eff_p.exec_threads[2] = 1u;
                   } else if (brl_compute_pair_alt_gemm_tile_m(eff_alt_kind) == 32u &&
                              brl_compute_pair_alt_gemm_tile_m(p->alt_kind) == 64u) {
                      eff_p.exec_threads[1] = p->exec_threads[1] * 2u;
+                  } else if (brl_compute_pair_alt_gemm_tile_m(eff_alt_kind) == 64u &&
+                             brl_compute_pair_alt_gemm_tile_m(p->alt_kind) == 32u) {
+                     eff_p.exec_threads[1] = p->exec_threads[1] / 2u;
                   }
+               }
+               if (has_exp_dw_a) {
+                  const uint32_t in_w_e = dw_a_push.in_wh & 0xffffu;
+                  const uint32_t in_h_e = dw_a_push.in_wh >> 16;
+                  eff_p.exec_threads[1] = (in_h_e >> 3) * (in_w_e >> 3);
                }
                if (!cand || !brl_fused_compute_shader_eligible(dev, cand, &eff_p))
                   continue;
@@ -5440,7 +7385,7 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                         replaced_overflow = true;
                         break;
                      }
-                     if (members[j].cs->pack_loops)
+                     if (members[j].cs->pack_loops && !members[j].obs_ns)
                         replaced_loops++;
                   }
                }
@@ -5450,7 +7395,8 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                                              members[dual2_idx].cs->pack_static_work,
                                              &replaced_work)) {
                      replaced_overflow = true;
-                  } else if (members[dual2_idx].cs->pack_loops) {
+                  } else if (members[dual2_idx].cs->pack_loops &&
+                             !members[dual2_idx].obs_ns) {
                      replaced_loops++;
                   }
                }
@@ -5459,7 +7405,8 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                                              members[im2_idx].cs->pack_static_work,
                                              &replaced_work)) {
                      replaced_overflow = true;
-                  } else if (members[im2_idx].cs->pack_loops) {
+                  } else if (members[im2_idx].cs->pack_loops &&
+                             !members[im2_idx].obs_ns) {
                      replaced_loops++;
                   }
                }
@@ -5478,7 +7425,21 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                            ? eff_run_loops - plans[dw_a_idx].fused_loops : 0;
                      eff_run_loops += plans[dw_a_idx].orig_loops;
                   }
-                  for (unsigned j = dw_a_idx; j < i; ++j) {
+                  if (has_exp_dw_a && plans[exp_idx].shader) {
+                     eff_run_work =
+                        eff_run_work >= plans[exp_idx].fused_work
+                           ? eff_run_work - plans[exp_idx].fused_work : 0;
+                     eff_run_work =
+                        plans[exp_idx].orig_work > UINT64_MAX - eff_run_work
+                           ? UINT64_MAX : eff_run_work + plans[exp_idx].orig_work;
+                     eff_run_loops =
+                        eff_run_loops >= plans[exp_idx].fused_loops
+                           ? eff_run_loops - plans[exp_idx].fused_loops : 0;
+                     eff_run_loops += plans[exp_idx].orig_loops;
+                  }
+                  const unsigned first_pred =
+                     has_exp_im2 ? exp_im2_idx : (has_exp_dw_a ? exp_idx : dw_a_idx);
+                  for (unsigned j = first_pred; j < i; ++j) {
                      if (members[j].cs) {
                         if (__builtin_add_overflow(replaced_work,
                                                    members[j].cs->pack_static_work,
@@ -5486,7 +7447,7 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                            replaced_overflow = true;
                            break;
                         }
-                        if (members[j].cs->pack_loops)
+                        if (members[j].cs->pack_loops && !members[j].obs_ns)
                            replaced_loops++;
                      }
                   }
@@ -5532,13 +7493,28 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                         DIV_ROUND_UP(out_total, fused_threads);
                   }
                   if (dual == BRL_COMPUTE_PAIR_DUAL_GEMM_DW) {
-                     int32_t k_i = 0;
+                     int32_t k_i = 0, n_i = 0;
                      memcpy(&k_i, p->push + p->info.gemm.k_offset_B, 4);
+                     memcpy(&n_i, p->push + p->info.gemm.n_offset_B, 4);
                      fused_params[BRL_PACK_LOOP_PARAM_GEMM_K_ITERS] =
                         DIV_ROUND_UP((uint64_t)k_i, 16u);
                      fused_params[BRL_PACK_LOOP_PARAM_GEMM_K] =
                         DIV_ROUND_UP((uint64_t)k_i, 4u);
+                     if (gemm_dw_cfg.has_proj) {
+                        const uint32_t gdw_tn =
+                           brl_compute_pair_alt_gemm_tile_n(eff_alt_kind);
+                        fused_params[BRL_PACK_LOOP_PARAM_DW_KH] =
+                           (uint64_t)((uint32_t)n_i / gdw_tn);
+                     }
                   }
+               }
+               if (has_exp_dw_a) {
+                  int32_t k_o = 0;
+                  memcpy(&k_o, p->push + p->info.gemm.k_offset_B, 4);
+                  fused_params[BRL_PACK_LOOP_PARAM_GEMM_K_ITERS] =
+                     DIV_ROUND_UP((uint64_t)k_o, 16u);
+                  fused_params[BRL_PACK_LOOP_PARAM_GEMM_K] =
+                     DIV_ROUND_UP((uint64_t)exp_dw_a_push.exp_k, 8u);
                }
 
                uint64_t fused_eff_instrs = 0;
@@ -5548,14 +7524,16 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                                                 fused_params,
                                                 &fused_eff_instrs);
                uint64_t fused_work = 0;
-               const bool fused_loops = brl_pack_account_dispatch_work_eff(
+               const bool fused_loops = brl_pack_account_dispatch_work_eff_limit(
                   fused_threads, cand->b.info.stats.instrs,
-                  cand->b.info.has_loops, fused_eff_instrs, &fused_work);
+                  cand->b.info.has_loops, fused_eff_instrs,
+                  limits.max_static_work, &fused_work);
 
-               if (!brl_pack_fusion_fits_run(eff_run_work, eff_run_loops,
-                                            replaced_work, replaced_loops,
-                                            fused_work, fused_loops,
-                                            &new_run_work, &new_run_loops))
+               if (!brl_pack_fusion_fits_run_limit(eff_run_work, eff_run_loops,
+                                                  replaced_work, replaced_loops,
+                                                  fused_work, fused_loops,
+                                                  limits.max_static_work,
+                                                  &new_run_work, &new_run_loops))
                   continue;
 
                fused = cand;
@@ -5580,7 +7558,17 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                      root_cand_count--;
                   memset(&plans[dw_a_idx], 0, sizeof(plans[dw_a_idx]));
                }
-               for (unsigned j = dw_a_idx; j < i; ++j)
+               if (has_exp_dw_a && plans[exp_idx].shader) {
+                  fused_cand_count--;
+                  ioto_total_est -= plans[exp_idx].ioto_bound;
+                  if (plans[exp_idx].dual_write != BRL_COMPUTE_PAIR_DUAL_NONE ||
+                      plans[exp_idx].im2col_idx_off != 0)
+                     root_cand_count--;
+                  memset(&plans[exp_idx], 0, sizeof(plans[exp_idx]));
+               }
+               const unsigned first_pred =
+                  has_exp_im2 ? exp_im2_idx : (has_exp_dw_a ? exp_idx : dw_a_idx);
+               for (unsigned j = first_pred; j < i; ++j)
                   planned_suppressed[j] = true;
             }
             const size_t cand_ioto_bound = brl_fused_compute_ioto_bound(dev, fused, p);
@@ -5604,11 +7592,19 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                .dw_a_idx_off = has_dw_a ? (uint8_t)(i - dw_a_idx) : 0,
                .dw_a_copy_idx_off = (has_dw_a && dw_a_copy_idx)
                                        ? (uint8_t)(i - dw_a_copy_idx) : 0,
+               .exp_idx_off = has_exp_dw_a ? (uint8_t)(i - exp_idx) : 0,
+               .exp_im2_idx_off = has_exp_im2 ? (uint8_t)(i - exp_im2_idx) : 0,
                .gemm_dw_idx_off = dual == BRL_COMPUTE_PAIR_DUAL_GEMM_DW
                                      ? (uint8_t)(gemm_dw_idx - i) : 0,
                .gemm_dw_copy_idx_off =
                   (dual == BRL_COMPUTE_PAIR_DUAL_GEMM_DW && gemm_dw_copy_idx)
                      ? (uint8_t)(gemm_dw_copy_idx - i) : 0,
+               .gemm_dw_proj_idx_off =
+                  (dual == BRL_COMPUTE_PAIR_DUAL_GEMM_DW && gemm_dw_proj_idx)
+                     ? (uint8_t)(gemm_dw_proj_idx - i) : 0,
+               .gemm_dw_proj_copy_idx_off =
+                  (dual == BRL_COMPUTE_PAIR_DUAL_GEMM_DW && gemm_dw_proj_copy_idx)
+                     ? (uint8_t)(gemm_dw_proj_copy_idx - i) : 0,
                .fadd_add_src_binding = fadd_add_src_binding,
                .orig_loops = (uint8_t)MIN2(kept_orig_loops, 255u),
                .fused_loops = (uint8_t)kept_fused_loops,
@@ -5617,7 +7613,9 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                .orig_work = kept_orig_work,
                .fused_work = kept_fused_work,
                .dw_a_push = dw_a_push,
+               .exp_dw_a_push = exp_dw_a_push,
                .gemm_dw_push = gemm_dw_push,
+               .gemm_dw_proj_push = gemm_dw_proj_push,
             };
             for (unsigned j = i + 1; j < i + span; ++j)
                planned_suppressed[j] = true;
@@ -5637,25 +7635,35 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
 
    /* Reap already-retired submissions before allocating packet BOs so the
     * previous iteration's packed/Ioto/root BOs can hit the BO cache directly. */
-   if (!dev->dev.is_virtio)
-      brl_cmd_pending_reap(dev);
+   if (!dev->dev.is_virtio) {
+      brl_cmd_pending_reap_cached(dev, queue,
+                                 done_cache ? &done_cache->valid : NULL,
+                                 done_cache ? &done_cache->point : NULL);
+      if (done_cache)
+         done_cache->reaped = true;
+   }
 
    const bool cached = brl_g17p_cached_cmd_memory(&dev->dev);
    out->bo = agx_bo_create(&dev->dev, total, 0,
                            cached ? AGX_BO_WRITEBACK : 0,
                            "Packed compute submit");
    uint8_t *map = out->bo ? agx_bo_map(out->bo) : NULL;
+   const unsigned out_cap = n - packed_members + run_count;
    struct vk_command_buffer **commands =
-      brl_queue_pack_scratch(&queue->pack.commands,
-                            n - packed_members + run_count, sizeof(*commands));
-   if (!map || !commands || !brl_queue_pack_ensure_packets(queue, run_count) ||
+      brl_queue_pack_scratch(&queue->pack.commands, out_cap, sizeof(*commands));
+   uint32_t *out_map =
+      brl_queue_pack_scratch(&queue->pack.out_map, out_cap, sizeof(*out_map));
+   if (!map || !commands || !out_map ||
+       !brl_queue_pack_ensure_packets(queue, run_count) ||
        !brl_pack_add_bo(out->extra_bos, out->bo)) {
       brl_packed_runs_free(dev, out);
       memset(out, 0, sizeof(*out));
       return false;
    }
+   out->bo_total = total;
    out->packets = queue->pack.packets;
    out->commands = commands;
+   out->out_map = out_map;
 
    uint8_t *ioto_map = NULL;
    uint64_t ioto_va = 0;
@@ -5681,8 +7689,12 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
             plans[k].im2col_idx_off = 0;
             plans[k].dw_a_idx_off = 0;
             plans[k].dw_a_copy_idx_off = 0;
+            plans[k].exp_idx_off = 0;
+            plans[k].exp_im2_idx_off = 0;
             plans[k].gemm_dw_idx_off = 0;
             plans[k].gemm_dw_copy_idx_off = 0;
+            plans[k].gemm_dw_proj_idx_off = 0;
+            plans[k].gemm_dw_proj_copy_idx_off = 0;
          }
          ioto_map = NULL;
          ioto_va = 0;
@@ -5711,6 +7723,8 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                plans[k].im2col_idx_off = 0;
                plans[k].dw_a_idx_off = 0;
                plans[k].dw_a_copy_idx_off = 0;
+               plans[k].exp_idx_off = 0;
+               plans[k].exp_im2_idx_off = 0;
                plans[k].gemm_dw_idx_off = 0;
                plans[k].gemm_dw_copy_idx_off = 0;
             }
@@ -5722,17 +7736,22 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
    const int64_t t2_ns = trace ? os_time_get_nano() : 0;
    int64_t live_ns = 0;
 
-   unsigned r = 0, fused_pairs = 0, im2a_fused = 0, dwa_fused = 0, gemm_dw_fused = 0;
+   out->ioto_total = ioto_total;
+   out->root_total = root_total;
+
+   unsigned r = 0, fused_pairs = 0, im2a_fused = 0, dwa_fused = 0, expdwa_fused = 0, gemm_dw_fused = 0, gdwproj_fused = 0;
    unsigned self_elided = 0;
    unsigned flushes_elided = 0, barriers_elided = 0, dead_writes_elided = 0;
    for (unsigned i = 0; i < n;) {
       if (r == run_count || i != runs[r].first) {
+         out->out_map[out->command_count] = i;
          out->commands[out->command_count++] = submit->command_buffers[i++];
          continue;
       }
 
       const struct brl_pack_run *pr = &runs[r];
-      struct brl_packed_submit *packet = &out->packets[out->packet_count++];
+      const unsigned pkt_idx = out->packet_count++;
+      struct brl_packed_submit *packet = &out->packets[pkt_idx];
       struct brl_cmd_buffer *cmd = &packet->cmd;
       struct brl_cs *cs = &packet->cs;
       brl_pack_init_packet(cmd, cs, dev, map + pr->offset,
@@ -5740,8 +7759,13 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                           visible_completion);
 
       bool has_non_self = false;
+      bool run_has_empty = false;
       for (unsigned m = 0; m < pr->count; ++m) {
          const unsigned idx = pr->first + m;
+         if (members[idx].empty) {
+            run_has_empty = true;
+            continue;
+         }
          const struct brl_cmd_buffer *source =
             (const void *)submit->command_buffers[idx];
          cs->sync.kind |= list_first_entry(&source->control_streams,
@@ -5758,10 +7782,15 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
             suppressed_arr[idx - pl->im2col_idx_off] = true;
          }
          if (ioto_map && root_map && pl->shader && pl->dw_a_idx_off &&
-             m >= pl->dw_a_idx_off && m + pl->span <= pr->count &&
+             m >= pl->dw_a_idx_off && (!pl->exp_idx_off || m >= pl->exp_idx_off) &&
+             (!pl->exp_im2_idx_off || m >= pl->exp_im2_idx_off) &&
+             m + pl->span <= pr->count &&
              (pl->dual_write != BRL_COMPUTE_PAIR_DUAL_COPY2 ||
               m + pl->dual2_idx_off < pr->count)) {
-            for (unsigned j = idx - pl->dw_a_idx_off; j < idx; ++j)
+            const unsigned first_pred =
+               pl->exp_im2_idx_off ? (idx - pl->exp_im2_idx_off)
+               : (pl->exp_idx_off ? (idx - pl->exp_idx_off) : (idx - pl->dw_a_idx_off));
+            for (unsigned j = first_pred; j < idx; ++j)
                suppressed_arr[j] = true;
          }
       }
@@ -5771,7 +7800,8 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
        * completely overwritten later in the same run before any read. Skipped
        * under alias_scope (host-visible memory aliasing) or when no BO handle
        * is written more than once in the run (provably zero dead overwrites). */
-      if (!brl_cdm_alias_scope(dev) && ioto_map && root_map && pr->count > 1) {
+      if (!run_has_empty && !brl_cdm_alias_scope(dev) && ioto_map && root_map &&
+          pr->count > 1) {
          const int64_t lt0_ns = trace ? os_time_get_nano() : 0;
          uint32_t seen_wh[512] = {0};
          bool any_dup_write = false;
@@ -5839,13 +7869,18 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                   pl->shader && m + pl->span <= pr->count &&
                   (!pl->im2col_idx_off || m >= pl->im2col_idx_off) &&
                   (!pl->dw_a_idx_off || m >= pl->dw_a_idx_off) &&
+                  (!pl->exp_idx_off || m >= pl->exp_idx_off) &&
+                  (!pl->exp_im2_idx_off || m >= pl->exp_im2_idx_off) &&
                   (pl->dual_write != BRL_COMPUTE_PAIR_DUAL_COPY2 ||
                    m + pl->dual2_idx_off < pr->count);
                if (will_fuse) {
                   if (pl->im2col_idx_off)
                      run_sup[m - pl->im2col_idx_off] = true;
                   if (pl->dw_a_idx_off) {
-                     for (unsigned j = m - pl->dw_a_idx_off; j < m; ++j)
+                     const unsigned first_pred =
+                        pl->exp_im2_idx_off ? (m - pl->exp_im2_idx_off)
+                        : (pl->exp_idx_off ? (m - pl->exp_idx_off) : (m - pl->dw_a_idx_off));
+                     for (unsigned j = first_pred; j < m; ++j)
                         run_sup[j] = true;
                   }
                   for (unsigned k = 1; k < pl->span; ++k)
@@ -5866,6 +7901,8 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                   pl->shader && m + pl->span <= pr->count &&
                   (!pl->im2col_idx_off || m >= pl->im2col_idx_off) &&
                   (!pl->dw_a_idx_off || m >= pl->dw_a_idx_off) &&
+                  (!pl->exp_idx_off || m >= pl->exp_idx_off) &&
+                  (!pl->exp_im2_idx_off || m >= pl->exp_im2_idx_off) &&
                   (pl->dual_write != BRL_COMPUTE_PAIR_DUAL_COPY2 ||
                    m + pl->dual2_idx_off < pr->count);
 
@@ -5988,6 +8025,52 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                               }
                            }
                         }
+                        if (pl->gemm_dw_proj_idx_off) {
+                           const struct brl_cmd_buffer *pj_src =
+                              (const void *)submit->command_buffers[idx + pl->gemm_dw_proj_idx_off];
+                           const struct brl_cs *pj_cs =
+                              list_first_entry(&pj_src->control_streams, struct brl_cs, node);
+                           const struct brl_compute_pair_dispatch *pj_disp = pj_cs->compute_pair;
+                           struct brl_compute_pair_footprint pj_fp;
+                           if (pj_disp && pj_disp->info.role == BRL_COMPUTE_PAIR_GEMM &&
+                               compute_pair_dispatch_footprint(pj_disp, &pj_fp) &&
+                               pj_fp.num_writes == 1) {
+                              const struct brl_pack_interval pciv = {
+                                 .start = pj_fp.writes[0].start,
+                                 .end = pj_fp.writes[0].end,
+                                 .handle = pj_fp.writes[0].handle,
+                              };
+                              if (brl_pack_liveness_covers(&liveness, &pciv)) {
+                                 pl->skip_proj_c = true;
+                                 dead_writes_elided++;
+                              }
+                           }
+                           if (pl->gemm_dw_proj_copy_idx_off) {
+                              const struct brl_cmd_buffer *pc_src =
+                                 (const void *)submit->command_buffers[idx + pl->gemm_dw_proj_copy_idx_off];
+                              const struct brl_cs *pc_cs =
+                                 list_first_entry(&pc_src->control_streams, struct brl_cs, node);
+                              const struct brl_compute_pair_dispatch *pc_disp = pc_cs->compute_pair;
+                              if (pc_disp && pc_disp->info.role == BRL_COMPUTE_PAIR_COPY4) {
+                                 const struct brl_compute_pair_copy4 *cp = &pc_disp->extra.copy4;
+                                 struct brl_compute_pair_interval pcp;
+                                 if (cp->dst_start <= UINT64_MAX - cp->bytes &&
+                                     compute_pair_interval(&pc_disp->bindings[1],
+                                                           cp->dst_start,
+                                                           cp->dst_start + cp->bytes, &pcp)) {
+                                    const struct brl_pack_interval pcpiv = {
+                                       .start = pcp.start,
+                                       .end = pcp.end,
+                                       .handle = pcp.handle,
+                                    };
+                                    if (brl_pack_liveness_covers(&liveness, &pcpiv)) {
+                                       pl->skip_proj_copy = true;
+                                       dead_writes_elided++;
+                                    }
+                                 }
+                              }
+                           }
+                        }
                      }
                      if (pl->im2col_idx_off) {
                         const struct brl_cmd_buffer *im_src =
@@ -6065,6 +8148,48 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                               }
                            }
                         }
+                        if (pl->exp_idx_off) {
+                           const struct brl_cmd_buffer *exp_src =
+                              (const void *)submit->command_buffers[idx - pl->exp_idx_off];
+                           const struct brl_cs *exp_cs =
+                              list_first_entry(&exp_src->control_streams, struct brl_cs, node);
+                           const struct brl_compute_pair_dispatch *exp_disp = exp_cs->compute_pair;
+                           struct brl_compute_pair_footprint exp_fp;
+                           if (exp_disp && exp_disp->info.role == BRL_COMPUTE_PAIR_GEMM &&
+                               compute_pair_dispatch_footprint(exp_disp, &exp_fp) &&
+                               exp_fp.num_writes == 1) {
+                              const struct brl_pack_interval eiv = {
+                                 .start = exp_fp.writes[0].start,
+                                 .end = exp_fp.writes[0].end,
+                                 .handle = exp_fp.writes[0].handle,
+                              };
+                              if (brl_pack_liveness_covers(&liveness, &eiv)) {
+                                 pl->skip_exp_c = true;
+                                 dead_writes_elided++;
+                              }
+                           }
+                        }
+                        if (pl->exp_im2_idx_off) {
+                           const struct brl_cmd_buffer *eim_src =
+                              (const void *)submit->command_buffers[idx - pl->exp_im2_idx_off];
+                           const struct brl_cs *eim_cs =
+                              list_first_entry(&eim_src->control_streams, struct brl_cs, node);
+                           const struct brl_compute_pair_dispatch *eim_disp = eim_cs->compute_pair;
+                           struct brl_compute_pair_interval div;
+                           if (eim_disp && eim_disp->info.role == BRL_COMPUTE_PAIR_IM2COL &&
+                               compute_pair_interval(&eim_disp->bindings[1], 0,
+                                                     eim_disp->extra.im2col.dst_bytes, &div)) {
+                              const struct brl_pack_interval pdiv = {
+                                 .start = div.start,
+                                 .end = div.end,
+                                 .handle = div.handle,
+                              };
+                              if (brl_pack_liveness_covers(&liveness, &pdiv)) {
+                                 pl->skip_exp_im2_dst = true;
+                                 dead_writes_elided++;
+                              }
+                           }
+                        }
                      }
                   }
                }
@@ -6088,6 +8213,10 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
          const unsigned idx = pr->first + m;
          const struct brl_cmd_buffer *source =
             (const void *)submit->command_buffers[idx];
+         if (members[idx].empty) {
+            brl_pack_fold_empty_member(cmd, cs, source, &preceding_kinds);
+            continue;
+         }
          const struct brl_cs *item = list_first_entry(&source->control_streams,
                                                      struct brl_cs, node);
          const bool is_suppressed_self = has_non_self && plans[idx].is_self_copy;
@@ -6105,6 +8234,8 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                (ioto_map && pl->shader && m + pl->span <= pr->count &&
                 (!pl->im2col_idx_off || (root_map && m >= pl->im2col_idx_off)) &&
                 (!pl->dw_a_idx_off || (root_map && m >= pl->dw_a_idx_off)) &&
+                (!pl->exp_idx_off || (root_map && m >= pl->exp_idx_off)) &&
+                (!pl->exp_im2_idx_off || (root_map && m >= pl->exp_im2_idx_off)) &&
                 (pl->dual_write != BRL_COMPUTE_PAIR_DUAL_COPY2 ||
                  m + pl->dual2_idx_off < pr->count))
                   ? pl->shader : NULL;
@@ -6134,7 +8265,10 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                         : p_disp->info.role == BRL_COMPUTE_PAIR_FADD
                              ? p_disp->info.fadd.push_bytes
                              : p_disp->info.gemm.push_bytes;
-                  if (pl->dual_write != BRL_COMPUTE_PAIR_DUAL_NONE) {
+                  if (pl->dual_write == BRL_COMPUTE_PAIR_DUAL_CANNY_NMS) {
+                     memcpy(rt->push + BRL_SOBEL_NMS_PUSH_OFFSET_B,
+                            &pl->sobel_nms_push, sizeof(pl->sobel_nms_push));
+                  } else if (pl->dual_write != BRL_COMPUTE_PAIR_DUAL_NONE) {
                      const struct brl_cmd_buffer *d_src =
                         (const void *)submit->command_buffers[idx + pl->dual_idx_off];
                      const struct brl_cs *d_cs =
@@ -6240,15 +8374,30 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                         if (pl->skip_dw_dst2)
                            dp.flags |= BRL_GEMM_DW_FLAG_SKIP_DW_DST2;
                         memcpy(rt->push + dual_off, &dp, sizeof(dp));
-                        if (pl->alt_kind_override != BRL_COMPUTE_PAIR_ALT_NONE) {
+                        if (pl->gemm_dw_proj_idx_off) {
+                           const uint32_t proj_off =
+                              brl_dual_gemm_dw_proj_push_offset(prod_pb);
+                           struct brl_dual_gemm_dw_proj_push pp = pl->gemm_dw_proj_push;
+                           if (pl->skip_proj_c)
+                              pp.proj_flags |= BRL_GEMM_DW_PROJ_FLAG_SKIP_C;
+                           if (pl->skip_proj_copy)
+                              pp.proj_flags |= BRL_GEMM_DW_PROJ_FLAG_SKIP_COPY;
+                           memcpy(rt->push + proj_off, &pp, sizeof(pp));
+                        }
+                        if (pl->alt_kind_override != BRL_COMPUTE_PAIR_ALT_NONE ||
+                            pl->gemm_dw_proj_idx_off != 0) {
                            const uint32_t in_w_o = dp.in_wh & 0xffffu;
                            const uint32_t in_h_o = dp.in_wh >> 16;
+                           const enum brl_compute_pair_alt_kind eff_ak =
+                              pl->alt_kind_override != BRL_COMPUTE_PAIR_ALT_NONE
+                                 ? pl->alt_kind_override : p_disp->alt_kind;
                            const uint32_t gdw_tn =
-                              brl_compute_pair_alt_gemm_tile_n(pl->alt_kind_override);
+                              brl_compute_pair_alt_gemm_tile_n(eff_ak);
                            int32_t n_o = 0;
                            memcpy(&n_o, p_disp->push + p_disp->info.gemm.n_offset_B, 4);
-                           tmp_disp.alt_kind = pl->alt_kind_override;
-                           tmp_disp.exec_threads[0] = ((uint32_t)n_o / gdw_tn) * 128u;
+                           tmp_disp.alt_kind = eff_ak;
+                           tmp_disp.exec_threads[0] = pl->gemm_dw_proj_idx_off
+                              ? 128u : (((uint32_t)n_o / gdw_tn) * 128u);
                            tmp_disp.exec_threads[1] = (in_h_o >> 3) * (in_w_o >> 3);
                            tmp_disp.exec_threads[2] = 1u;
                         }
@@ -6295,6 +8444,9 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                      if (brl_compute_pair_alt_gemm_tile_m(pl->alt_kind_override) == 32u &&
                          brl_compute_pair_alt_gemm_tile_m(p_disp->alt_kind) == 64u) {
                         tmp_disp.exec_threads[1] = p_disp->exec_threads[1] * 2u;
+                     } else if (brl_compute_pair_alt_gemm_tile_m(pl->alt_kind_override) == 64u &&
+                                brl_compute_pair_alt_gemm_tile_m(p_disp->alt_kind) == 32u) {
+                        tmp_disp.exec_threads[1] = p_disp->exec_threads[1] / 2u;
                      }
                   }
                   if (root_ok && pl->im2col_idx_off) {
@@ -6368,8 +8520,22 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                      if (pl->skip_dw_dst2)
                         dp.pad_flags &= ~(BRL_DW_A_FLAG_HAS_DST2 << 16);
                      memcpy(rt->push + dw_off, &dp, sizeof(dp));
+                     if (pl->exp_idx_off) {
+                        const uint32_t exp_off =
+                           brl_exp_dw_a_push_offset(prod_pb, pl->dual_write);
+                        struct brl_exp_dw_a_push ep_p = pl->exp_dw_a_push;
+                        if (pl->skip_exp_c)
+                           ep_p.flags |= BRL_EXP_DW_A_FLAG_SKIP_EXP_C;
+                        if (pl->skip_exp_im2_dst)
+                           ep_p.flags |= BRL_EXP_DW_A_FLAG_SKIP_IM2_DST;
+                        memcpy(rt->push + exp_off, &ep_p, sizeof(ep_p));
+                        const uint32_t in_w_e = dp.in_wh & 0xffffu;
+                        const uint32_t in_h_e = dp.in_wh >> 16;
+                        tmp_disp.exec_threads[1] = (in_h_e >> 3) * (in_w_e >> 3);
+                     }
                   }
                   tmp_disp.root_va = root_va + root_off;
+                  tmp_disp.root_size = sizeof(struct brl_root_descriptor_table);
                }
 
                const size_t unique = cs->compute_resources.size;
@@ -6400,14 +8566,21 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                      im2a_fused++;
                   if (pl->dw_a_idx_off)
                      dwa_fused++;
-                  if (pl->dual_write == BRL_COMPUTE_PAIR_DUAL_GEMM_DW)
+                  if (pl->exp_idx_off)
+                     expdwa_fused++;
+                  if (pl->dual_write == BRL_COMPUTE_PAIR_DUAL_GEMM_DW) {
                      gemm_dw_fused++;
+                     if (pl->gemm_dw_proj_idx_off)
+                        gdwproj_fused++;
+                  }
                }
             }
 
             if (!fused &&
                 ((pl->im2col_idx_off && suppressed_arr[idx - pl->im2col_idx_off]) ||
-                 (pl->dw_a_idx_off && suppressed_arr[idx - pl->dw_a_idx_off]))) {
+                 (pl->dw_a_idx_off && suppressed_arr[idx - pl->dw_a_idx_off]) ||
+                 (pl->exp_idx_off && suppressed_arr[idx - pl->exp_idx_off]) ||
+                 (pl->exp_im2_idx_off && suppressed_arr[idx - pl->exp_im2_idx_off]))) {
                /* Preceding im2col/dw_a was already suppressed for this fused
                 * GEMM; abort packing cleanly rather than silently dropping it. */
                brl_packed_runs_free(dev, out);
@@ -6416,6 +8589,12 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
             }
 
             if (!fused) {
+               if (!brl_pack_stream_copy_eligible(item, brl_cdm_alias_scope(dev))) {
+                  brl_packed_runs_free(dev, out);
+                  memset(out, 0, sizeof(*out));
+                  return false;
+               }
+
                void *emit_end = (uint8_t *)item->current - terminate_size;
 
                /* The reserved range keeps the merge inline: the link path,
@@ -6437,8 +8616,16 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
             }
 
             unsigned next_idx = UINT32_MAX;
+            bool bridged_barrier = false;
             for (unsigned m2 = m + 1; m2 < pr->count; ++m2) {
                const unsigned idx2 = pr->first + m2;
+               if (members[idx2].empty) {
+                  const struct brl_cmd_buffer *esrc =
+                     (const void *)submit->command_buffers[idx2];
+                  if (esrc->sync.epoch != 0)
+                     bridged_barrier = true;
+                  continue;
+               }
                if (!suppressed_arr[idx2] &&
                    !(has_non_self && plans[idx2].is_self_copy)) {
                   next_idx = idx2;
@@ -6467,6 +8654,7 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                                                  /*for_liveness=*/false, &cur_fp);
                }
                const bool mandatory_strong =
+                  bridged_barrier ||
                   (!visible_completion && cs->current == cs->memory_flush_end) ||
                   (!cur_fp.known && cs->current == cs->strong_flush_end);
                if (mandatory_strong) {
@@ -6496,6 +8684,10 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
                       (root_map && (next_idx - pr->first) >= npl->im2col_idx_off)) &&
                      (!npl->dw_a_idx_off ||
                       (root_map && (next_idx - pr->first) >= npl->dw_a_idx_off)) &&
+                     (!npl->exp_idx_off ||
+                      (root_map && (next_idx - pr->first) >= npl->exp_idx_off)) &&
+                     (!npl->exp_im2_idx_off ||
+                      (root_map && (next_idx - pr->first) >= npl->exp_im2_idx_off)) &&
                      (npl->dual_write == BRL_COMPUTE_PAIR_DUAL_NONE || root_map) &&
                      (next_idx - pr->first) + npl->span <= pr->count &&
                      (npl->dual_write != BRL_COMPUTE_PAIR_DUAL_COPY2 ||
@@ -6572,6 +8764,15 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
          brl_pack_fold_member(cmd, cs, source, item, last, &preceding_kinds);
       }
 
+      /* The plan keeps members apart by the SCS window, but launches fused
+       * here are not members: check the packet itself before it can run. */
+      if (!brl_m5_rt_window_holds(limits.m5_window_threads, cs->m5_native_rq,
+                                 cs->m5_max_workgroup_threads)) {
+         brl_packed_runs_free(dev, out);
+         memset(out, 0, sizeof(*out));
+         return false;
+      }
+
       assert(!cs->stream_linked);
       assert(visible_completion
                 ? cs->memory_flush_end == cs->current
@@ -6586,7 +8787,10 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
          util_flush_range_no_fence(cs->start, written);
       }
       brl_pack_finish_sync(cmd, cs);
+      if (cs->uses_global_atomics)
+         out->has_atomics = true;
 
+      out->out_map[out->command_count] = 0x80000000u | pkt_idx;
       out->commands[out->command_count++] = &cmd->vk;
       i += pr->count;
       r++;
@@ -6603,9 +8807,9 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
    if (trace) {
       const int64_t t3_ns = os_time_get_nano();
       fprintf(stderr,
-              "BRL_PACK runs=%u members=%u fused=%u im2a=%u dwa=%u gemm_dw=%u self=%u eligible=%u of %u commands=%u bytes=%zu strong_tails=%d flushes_elided=%u barriers_elided=%u dead_writes_elided=%u us=%lld/%lld/%lld/%lld ioto=%zu/%zu root=%zu/%zu\n",
+              "HK_PACK runs=%u members=%u fused=%u im2a=%u dwa=%u expdwa=%u gemm_dw=%u gdwproj=%u self=%u eligible=%u of %u commands=%u bytes=%zu strong_tails=%d flushes_elided=%u barriers_elided=%u dead_writes_elided=%u us=%lld/%lld/%lld/%lld ioto=%zu/%zu root=%zu/%zu\n",
               run_count, packed_members, fused_pairs, im2a_fused, dwa_fused,
-              gemm_dw_fused, self_elided,
+              expdwa_fused, gemm_dw_fused, gdwproj_fused, self_elided,
               eligible, n, out->command_count, total,
               brl_pack_admits_strong_tail(brl_pack_boundary(dev)),
               flushes_elided, barriers_elided, dead_writes_elided,
@@ -6618,18 +8822,1196 @@ brl_pack_runs(struct brl_device *dev, struct brl_queue *queue,
    return true;
 }
 
-static VkResult
-queue_submit_segment(struct brl_device *dev, struct brl_queue *queue,
-                     struct vk_queue_submit *submit, bool *untouched)
+/* Submit-time render packing (brl_render_pack.h): a submission-owned
+ * command buffer that runs a packed run of render command buffers as one
+ * render command. */
+#define BRL_RENDER_PACK_MAX_PRE 16
+#define BRL_RENDER_PACK_MAX_STAMPS 16
+
+struct brl_render_packet {
+   struct brl_cmd_buffer cmd;
+   struct brl_cs cs;
+   struct brl_cs pre_cs[BRL_RENDER_PACK_MAX_PRE];
+   struct brl_cs post_cs[BRL_HEAP_SLOTS];
+   struct brl_cs stamp_cs[BRL_RENDER_PACK_MAX_STAMPS];
+};
+
+struct brl_render_pack_run {
+   unsigned first, count, real_count;
+   unsigned overflow_stamps;
+   bool ends_pass;
+   bool first_multi;
+   bool last_multi;
+   /* First member already donated its head edge to the immediately preceding
+    * run (chained multi-stream CB). */
+   bool first_after_head;
+   /* The members whose scissor and depth-bias arrays serve every member's
+    * draws (brl_render_pack_array_prefix()). */
+   const struct brl_cs *scissor, *zbias;
+};
+
+void
+brl_queue_rpack_free_packets(struct brl_queue *queue)
 {
-   /* Fast-path single-CB and sparse-bind submits before taking the alias
-    * patch rwlock or calling into submit packing (which carries stack buffers
-    * for multi-CB runs). */
-   if (submit->command_buffer_count < 2 || submit->buffer_bind_count ||
-       submit->image_bind_count || submit->image_opaque_bind_count ||
-       !brl_pack_runs_enabled(dev))
-      return queue_submit_recordings(dev, queue, submit, submit, NULL, 0,
-                                     untouched);
+   for (unsigned i = 0; i < queue->rpack.packets_cap; ++i) {
+      util_dynarray_fini(&queue->rpack.packets[i].cs.render_resources);
+      util_dynarray_fini(&queue->rpack.packets[i].cmd.sync_pass_records);
+   }
+   free(queue->rpack.packets);
+   queue->rpack.packets = NULL;
+   queue->rpack.packets_cap = 0;
+
+   for (unsigned i = 0; i < queue->rpack.slices_cap; ++i)
+      util_dynarray_fini(&queue->rpack.slices[i].sync_pass_records);
+   free(queue->rpack.slices);
+   queue->rpack.slices = NULL;
+   queue->rpack.slices_cap = 0;
+}
+
+static bool
+brl_queue_rpack_ensure_slices(struct brl_queue *queue, unsigned count)
+{
+   if (count <= queue->rpack.slices_cap)
+      return true;
+
+   unsigned cap = MAX2(queue->rpack.slices_cap * 2, 4);
+   cap = MAX2(cap, count);
+   struct brl_cmd_buffer *slices = calloc(cap, sizeof(*slices));
+   if (!slices)
+      return false;
+
+   for (unsigned i = 0; i < queue->rpack.slices_cap; ++i)
+      util_dynarray_fini(&queue->rpack.slices[i].sync_pass_records);
+   free(queue->rpack.slices);
+   queue->rpack.slices = slices;
+   queue->rpack.slices_cap = cap;
+   return true;
+}
+
+static unsigned
+brl_render_pack_count_range(const struct brl_cs *first_orig,
+                           const struct brl_cs *last_orig)
+{
+   unsigned n = 0;
+   for (const struct list_head *pos = &first_orig->node;; pos = pos->next) {
+      const struct brl_cs *cur = list_entry(pos, const struct brl_cs, node);
+      n++;
+      if (cur == last_orig)
+         break;
+   }
+   return n;
+}
+
+static bool
+brl_queue_rpack_ensure_packets(struct brl_queue *queue, unsigned count)
+{
+   if (count <= queue->rpack.packets_cap)
+      return true;
+
+   unsigned cap = MAX2(queue->rpack.packets_cap * 2, 4);
+   cap = MAX2(cap, count);
+   struct brl_render_packet *packets = calloc(cap, sizeof(*packets));
+   if (!packets)
+      return false;
+
+   brl_queue_rpack_free_packets(queue);
+   queue->rpack.packets = packets;
+   queue->rpack.packets_cap = cap;
+   return true;
+}
+
+/* The chips whose render pass continuation brl_m5_pass_merge_begin() takes,
+ * HAL200 and HAL300 alike. ASAHI_MESA_DEBUG=nomerge turns it off with the
+ * other stream merges. */
+static bool
+brl_render_pack_enabled(const struct brl_device *dev)
+{
+   return !dev->dev.is_virtio && !(dev->dev.debug & AGX_DBG_NOMERGE) &&
+          agx_chip_native_or_m5(dev->dev.chip);
+}
+
+/* The target of a stream link to `cs`, as brl_cmd_buffer_emit_cs_jump()
+ * encodes one, without changing `cmd` (a simultaneous-use command buffer may
+ * be submitted from several queues at once). 0 if it has none. */
+static uint64_t
+brl_render_pack_link_target(struct brl_device *dev, struct brl_cmd_buffer *cmd,
+                           const struct brl_cs *cs)
+{
+   uint64_t target = cs->addr;
+   if (brl_g17p_vdm_low_window_enabled(&dev->dev)) {
+      const uint64_t alias = brl_g17p_vdm_alias(cmd, cs->addr);
+      target = alias > AGX_G17P_VDM_USER_BASE ? alias - AGX_G17P_VDM_USER_BASE
+                                              : 0;
+   } else if (agx_chip_hal300_path(dev->dev.chip) &&
+              !agx_m5_vdm_compact(cs->addr, &target)) {
+      return 0;
+   }
+
+   struct agx_vdm_stream_link_core link;
+   return target && agx_vdm_stream_link_core_pack(dev->dev.chip, target, &link)
+             ? target
+             : 0;
+}
+
+/* Frame anatomy: the boundary from cmds[a]'s tail to cmds[a + 1]'s head did
+ * not pack, because of `why` or (why NULL) because cmds[m] is no member. */
+static void
+brl_render_pack_note_boundary(struct brl_device *dev,
+                             struct brl_cmd_buffer *const *cmds, unsigned a,
+                             unsigned m, bool first, const char *why)
+{
+   struct brl_render_pack_edges *e = &cmds[a]->render_pack;
+   if (likely(!dev->frame_anatomy) || !e->tail ||
+       !cmds[a + 1]->render_pack.head)
+      return;
+   e->next_who = why ? 0 : m == a ? 1 : 2;
+   e->next_why = why ? why : brl_render_pack_edge_refusal(cmds[m], first);
+   brl_frame_anatomy_note(dev, "pass-merge render pack: cb %u -> %u: %s%s",
+                         a, a + 1,
+                         e->next_who == 1 ? "this: "
+                         : e->next_who == 2 ? "next: "
+                                            : "",
+                         e->next_why);
+}
+
+/* Packs runs of the submission's command buffers into render packets and
+ * writes every command buffer's tail for this submission: a link to the next
+ * member, or the terminate record a command buffer was recorded with. The
+ * tails are written for every submission, packed or not, so a command buffer
+ * an earlier submission linked never runs into a stale neighbour. On true,
+ * `effective` is the submission with the packets in place of their runs. */
+bool
+brl_render_pack_runs(struct brl_device *dev, struct brl_queue *queue,
+                    const struct vk_queue_submit *submit,
+                    struct vk_queue_submit *effective)
+{
+   const unsigned n = submit->command_buffer_count;
+   struct brl_cmd_buffer *const *cmds =
+      (struct brl_cmd_buffer *const *)submit->command_buffers;
+   const bool enabled = n >= 2 && !submit->buffer_bind_count &&
+                        !submit->image_bind_count &&
+                        !submit->image_opaque_bind_count &&
+                        brl_render_pack_enabled(dev);
+
+   bool linked = false;
+   for (unsigned i = 0; i < n && !linked; ++i)
+      linked = cmds[i]->render_pack.linked != 0;
+   if (!enabled && !linked)
+      return false;
+
+   uint64_t *targets = NULL;
+   struct brl_render_pack_run *runs = NULL;
+   unsigned run_count = 0;
+   if (enabled) {
+      targets = brl_queue_pack_zscratch(&queue->rpack.targets, n,
+                                       sizeof(*targets));
+      runs = brl_queue_pack_scratch(&queue->rpack.runs, n, sizeof(*runs));
+   }
+
+   bool prev_head_consumed = false;
+   for (unsigned i = 0; targets && runs && i < n;) {
+      const struct brl_cs *first_pre = NULL, *first_post = NULL;
+      bool first_multi = false;
+      const struct brl_cs *first = brl_render_pack_edge_streams(
+         cmds[i], true, &first_pre, &first_post, &first_multi);
+      if (prev_head_consumed && first) {
+         /* A CB whose head was already consumed by the previous run can only
+          * start a new run from a strictly later tail VDM stream. */
+         const struct brl_cs *prev_head =
+            brl_render_pack_find_head_vdm(cmds[i], NULL, NULL);
+         if (!first_multi || first == prev_head) {
+            first = NULL;
+            first_pre = NULL;
+            first_post = NULL;
+            first_multi = false;
+         }
+      }
+      struct brl_render_pack_run run = {
+         .first = i,
+         .count = 1,
+         .real_count = first ? 1 : 0,
+         .ends_pass = false,
+         .first_multi = first_multi,
+         .last_multi = false,
+         .first_after_head = prev_head_consumed,
+         .scissor = first,
+         .zbias = first,
+      };
+      unsigned prev = i;
+      enum u_tristate dbias = first ? first->cr.dbias_is_int : U_TRISTATE_UNSET;
+      size_t resources = first ? first->render_resources.size : 0;
+      uint8_t used_heap_slots =
+         first && first->sync.heap_slot
+            ? BITFIELD_BIT(first->sync.heap_slot - 1)
+            : 0;
+      uint8_t run_vdm_kinds = first ? first->sync.kind : 0;
+      uint8_t run_vdm_tail_req[BRL_SYNC_NUM_KINDS] = {0};
+      uint8_t post_heap_slots =
+         first_post && first_post->sync.heap_slot
+            ? BITFIELD_BIT(first_post->sync.heap_slot - 1)
+            : 0;
+      bool run_post_heap_only =
+         !first_post || brl_render_pack_post_is_heap_reset(first_post);
+      uint8_t run_post_tail_req[BRL_SYNC_NUM_KINDS] = {0};
+      if (first) {
+         for (unsigned k = 0; k < BRL_SYNC_NUM_KINDS; ++k) {
+            if (cmds[i]->sync.req[k][BRL_SYNC_VDM].cut == first)
+               run_vdm_tail_req[k] |= first->sync.kind;
+            run_vdm_tail_req[k] |= cmds[i]->sync.req[k][BRL_SYNC_VDM].prior;
+         }
+      }
+      if (first_post) {
+         for (unsigned k = 0; k < BRL_SYNC_NUM_KINDS; ++k) {
+            const struct brl_sync_dep *creq =
+               &cmds[i]->sync.req[k][BRL_SYNC_CDM];
+            if (creq->cut == first_post ||
+                (creq->prior & first_post->sync.kind))
+               run_post_tail_req[k] |= first_post->sync.kind;
+         }
+      }
+      unsigned run_pre = first_pre ? 1 : 0;
+      unsigned run_post = first_post ? 1 : 0;
+      struct brl_render_pack_run_state state;
+      if (first)
+         brl_render_pack_run_start(&state, cmds[i], first);
+      unsigned stamps = first ? brl_render_pack_stamp_slots(first) : 0;
+      /* An overflow stamp rides on queue->ts_carrier_bo, a compute command
+       * that holds only a barrier (AGX_RECORD_CDM_BARRIER_ONLY_COMMAND).
+       * Elsewhere the run stops at a member whose stamp has no slot. */
+      const bool overflow_stamps_ok =
+         agx_chip_native_or_m5(dev->dev.chip) &&
+         agx_chip_has_record(dev->dev.chip,
+                             AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) &&
+         !dev->dev.is_virtio &&
+         (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS);
+      if (unlikely(dev->frame_anatomy))
+         cmds[i]->render_pack.next_why = NULL;
+      if (!first && i + 1 < n)
+         brl_render_pack_note_boundary(dev, cmds, i, i, true, NULL);
+
+      while (first && i + run.count < n) {
+         const unsigned next = i + run.count;
+         unsigned b = next;
+         unsigned step = 1;
+         bool is_res = false, is_susp = false;
+         if (brl_render_pack_is_empty_fixup(cmds[next], &is_res, &is_susp) &&
+             is_res && cmds[prev]->render_pack.tail &&
+             (cmds[prev]->render_pack.tail_pass.flags &
+              VK_RENDERING_SUSPENDING_BIT) &&
+             brl_render_pack_fixup_matches(&cmds[next]->render_pack.empty_pass,
+                                          &cmds[prev]->render_pack.tail_pass)) {
+            bool next_res = false, next_susp = false;
+            if (next + 2 < n &&
+                brl_render_pack_is_empty_fixup(cmds[next + 1], &next_res,
+                                              &next_susp) &&
+                next_susp && cmds[next + 2]->render_pack.head &&
+                (cmds[next + 2]->render_pack.head_pass.flags &
+                 VK_RENDERING_RESUMING_BIT) &&
+                brl_render_pack_fixup_matches(
+                   &cmds[next + 1]->render_pack.empty_pass,
+                   &cmds[next + 2]->render_pack.head_pass)) {
+               b = next + 2;
+               step = 3;
+            } else if (run.real_count >= 2) {
+               run.count++;
+               run.ends_pass = true;
+               break;
+            }
+         }
+
+         const struct brl_cs *bs_pre = NULL, *bs_post = NULL;
+         bool bs_multi = false;
+         const struct brl_cs *bs = brl_render_pack_edge_streams(
+            cmds[b], false, &bs_pre, &bs_post, &bs_multi);
+         if (unlikely(dev->frame_anatomy))
+            cmds[b]->render_pack.next_why = NULL;
+         if (!bs) {
+            if (step == 1)
+               brl_render_pack_note_boundary(dev, cmds, prev, b, false, NULL);
+            break;
+         }
+
+         const char *why =
+            brl_render_pack_boundary(&state, cmds[prev], cmds[b], bs, first);
+         if (!why && bs_pre) {
+            why = brl_render_pack_pre_cs_refusal(
+               &state, bs_pre, run_post, post_heap_slots, run_post_heap_only,
+               run_vdm_kinds, run_vdm_tail_req, run_post_tail_req);
+         }
+         if (!why && bs->sync.heap_slot &&
+             (used_heap_slots & BITFIELD_BIT(bs->sync.heap_slot - 1)))
+            why = "heap slot";
+         if (!why && bs_pre && run_pre >= BRL_RENDER_PACK_MAX_PRE)
+            why = "pre-graphics count";
+         if (!why && bs_post && run_post >= BRL_HEAP_SLOTS)
+            why = "post-graphics count";
+         const struct util_dynarray *scissor = NULL, *zbias = NULL;
+         if (!why && !brl_render_pack_inline_scissor_dbias(dev->dev.chip) &&
+             (!brl_render_pack_array_prefix(&run.scissor->scissor,
+                                           &bs->scissor, &scissor) ||
+              !brl_render_pack_array_prefix(&run.zbias->depth_bias,
+                                           &bs->depth_bias, &zbias)))
+            why = "scissor or depth bias array";
+         if (!why && bs->cr.dbias_is_int != U_TRISTATE_UNSET &&
+             dbias != U_TRISTATE_UNSET && bs->cr.dbias_is_int != dbias)
+            why = "depth bias format";
+         /* The resource list and the tile record share a 16-bit size. */
+         if (!why && resources + bs->render_resources.size >
+                        UINT16_MAX - sizeof(struct drm_asahi_render_program_v2))
+            why = "render resources";
+         const unsigned bs_stamps = brl_render_pack_stamp_slots(bs);
+         unsigned extra_stamps = 0;
+         unsigned next_stamps = stamps;
+         if (!why && bs_stamps) {
+            if (bs_stamps & 1u) {
+               /* Vertex-end precedes fragment-end: only bind onto p->cs when
+                * neither vtx_end nor end has been claimed by an earlier
+                * member and no stamp has overflowed yet. */
+               if (!(next_stamps & 3u) && !run.overflow_stamps)
+                  next_stamps |= 1u;
+               else
+                  extra_stamps++;
+            }
+            if (bs_stamps & 2u) {
+               if (!(next_stamps & 2u) && !run.overflow_stamps && !extra_stamps)
+                  next_stamps |= 2u;
+               else
+                  extra_stamps++;
+            }
+            if (extra_stamps &&
+                (!overflow_stamps_ok ||
+                 run.overflow_stamps + extra_stamps >
+                    BRL_RENDER_PACK_MAX_STAMPS))
+               why = "timestamp slot";
+         }
+         const uint64_t target =
+            why ? 0 : brl_render_pack_link_target(dev, cmds[b], bs);
+         if (!why && !target)
+            why = "stream link";
+         if (why) {
+            brl_render_pack_note_boundary(dev, cmds, prev, b, false, why);
+            break;
+         }
+
+         targets[prev] = target;
+         if (scissor == &bs->scissor)
+            run.scissor = bs;
+         if (zbias == &bs->depth_bias)
+            run.zbias = bs;
+         if (dbias == U_TRISTATE_UNSET)
+            dbias = bs->cr.dbias_is_int;
+         if (bs->sync.heap_slot)
+            used_heap_slots |= BITFIELD_BIT(bs->sync.heap_slot - 1);
+         run_vdm_kinds |= bs->sync.kind;
+         if (!bs_multi) {
+            for (unsigned k = 0; k < BRL_SYNC_NUM_KINDS; ++k) {
+               if (cmds[b]->sync.req[k][BRL_SYNC_VDM].cut == bs)
+                  run_vdm_tail_req[k] |= bs->sync.kind;
+               run_vdm_tail_req[k] |= cmds[b]->sync.req[k][BRL_SYNC_VDM].prior;
+            }
+         }
+         if (bs_pre)
+            run_pre++;
+         if (bs_post) {
+            if (bs_post->sync.heap_slot)
+               post_heap_slots |= BITFIELD_BIT(bs_post->sync.heap_slot - 1);
+            run_post_heap_only &= brl_render_pack_post_is_heap_reset(bs_post);
+            run_post++;
+         }
+         if (run_post > 0 && !bs_multi) {
+            for (unsigned k = 0; k < BRL_SYNC_NUM_KINDS; ++k) {
+               const struct brl_sync_dep *creq =
+                  &cmds[b]->sync.req[k][BRL_SYNC_CDM];
+               if ((bs_post && creq->cut == bs_post) ||
+                   (creq->prior & (BRL_SYNC_GFX | BRL_SYNC_GFX_MEM)))
+                  run_post_tail_req[k] |= (BRL_SYNC_GFX | BRL_SYNC_GFX_MEM);
+            }
+         }
+         resources += bs->render_resources.size;
+         brl_render_pack_run_join(&state, cmds[prev], cmds[b], bs);
+         stamps = next_stamps;
+         run.overflow_stamps += extra_stamps;
+         prev = b;
+         run.count += step;
+         run.real_count++;
+         if (bs_multi) {
+            run.last_multi = true;
+            break;
+         }
+      }
+
+      if (run.real_count >= 2) {
+         runs[run_count++] = run;
+         if (run.last_multi) {
+            i = run.first + run.count - 1;
+            prev_head_consumed = true;
+         } else {
+            i = run.first + run.count;
+            prev_head_consumed = false;
+         }
+      } else {
+         i++;
+         prev_head_consumed = false;
+      }
+   }
+
+   /* Count exact output commands, slices, and copied control streams upfront so
+    * scratch buffers never reallocate while building slices and packets. */
+   unsigned total_commands = 0, total_slices = 0, total_slice_cs = 0;
+   if (run_count) {
+      unsigned pos = 0;
+      bool pending_suffix = false;
+      for (unsigned r = 0; r < run_count; ++r) {
+         const struct brl_render_pack_run *run = &runs[r];
+         if (pending_suffix) {
+            const struct brl_cmd_buffer *shared = cmds[pos];
+            const struct brl_cs *head_vdm =
+               brl_render_pack_find_head_vdm(shared, NULL, NULL);
+            if (run->first == pos) {
+               const struct brl_cs *tail_vdm =
+                  brl_render_pack_find_tail_vdm(shared, NULL, NULL);
+               if (head_vdm->node.next != &tail_vdm->node) {
+                  const struct brl_cs *m_first =
+                     list_entry(head_vdm->node.next, const struct brl_cs, node);
+                  const struct brl_cs *m_last =
+                     list_entry(tail_vdm->node.prev, const struct brl_cs, node);
+                  total_slices++;
+                  total_slice_cs += brl_render_pack_count_range(m_first, m_last);
+                  total_commands++;
+               }
+            } else {
+               const struct brl_cs *s_first =
+                  list_entry(head_vdm->node.next, const struct brl_cs, node);
+               const struct brl_cs *s_last = list_last_entry(
+                  &shared->control_streams, const struct brl_cs, node);
+               total_slices++;
+               total_slice_cs += brl_render_pack_count_range(s_first, s_last);
+               total_commands++;
+               pos++;
+            }
+            pending_suffix = false;
+         }
+         while (pos < run->first) {
+            total_commands++;
+            pos++;
+         }
+         if (run->first_multi && !run->first_after_head) {
+            const struct brl_cmd_buffer *first_cb = cmds[run->first];
+            const struct brl_cs *tail_vdm =
+               brl_render_pack_find_tail_vdm(first_cb, NULL, NULL);
+            const struct brl_cs *p_first = list_first_entry(
+               &first_cb->control_streams, const struct brl_cs, node);
+            const struct brl_cs *p_last =
+               list_entry(tail_vdm->node.prev, const struct brl_cs, node);
+            total_slices++;
+            total_slice_cs += brl_render_pack_count_range(p_first, p_last);
+            total_commands++;
+         }
+         total_commands++;
+         if (run->last_multi) {
+            pos = run->first + run->count - 1;
+            pending_suffix = true;
+         } else {
+            pos = run->first + run->count;
+            pending_suffix = false;
+         }
+      }
+      if (pending_suffix) {
+         const struct brl_cmd_buffer *shared = cmds[pos];
+         const struct brl_cs *head_vdm =
+            brl_render_pack_find_head_vdm(shared, NULL, NULL);
+         const struct brl_cs *s_first =
+            list_entry(head_vdm->node.next, const struct brl_cs, node);
+         const struct brl_cs *s_last = list_last_entry(
+            &shared->control_streams, const struct brl_cs, node);
+         total_slices++;
+         total_slice_cs += brl_render_pack_count_range(s_first, s_last);
+         total_commands++;
+         pos++;
+      }
+      while (pos < n) {
+         total_commands++;
+         pos++;
+      }
+   }
+
+   /* The packets and slices, before any tail is written: a failure leaves every
+    * command buffer as recorded. */
+   struct vk_command_buffer **commands = NULL;
+   struct brl_cs *slice_cs_buf = NULL;
+   if (run_count) {
+      bool need_ts_carrier = false;
+      for (unsigned r = 0; r < run_count; ++r) {
+         if (runs[r].overflow_stamps) {
+            need_ts_carrier = true;
+            break;
+         }
+      }
+      if (need_ts_carrier && brl_queue_ensure_ts_carrier(dev, queue) != VK_SUCCESS)
+         run_count = 0;
+   }
+   if (run_count) {
+      commands = brl_queue_pack_scratch(&queue->rpack.commands, total_commands,
+                                       sizeof(*commands));
+      if (total_slice_cs)
+         slice_cs_buf = brl_queue_pack_scratch(&queue->rpack.slice_cs,
+                                              total_slice_cs,
+                                              sizeof(*slice_cs_buf));
+      if (!commands || !brl_queue_rpack_ensure_packets(queue, run_count) ||
+          (total_slices && !brl_queue_rpack_ensure_slices(queue, total_slices)) ||
+          (total_slice_cs && !slice_cs_buf))
+         run_count = 0;
+   }
+
+   unsigned out = 0, slice_idx = 0, slice_cs_off = 0, pos = 0;
+   bool pending_suffix = false;
+   for (unsigned r = 0; r < run_count; ++r) {
+      const struct brl_render_pack_run *run = &runs[r];
+
+      if (pending_suffix) {
+         const struct brl_cmd_buffer *shared = cmds[pos];
+         const struct brl_cs *head_pre = NULL;
+         const struct brl_cs *head_vdm =
+            brl_render_pack_find_head_vdm(shared, &head_pre, NULL);
+         if (run->first == pos) {
+            const struct brl_cs *tail_vdm =
+               brl_render_pack_find_tail_vdm(shared, NULL, NULL);
+            if (head_vdm->node.next != &tail_vdm->node) {
+               const struct brl_cs *m_first =
+                  list_entry(head_vdm->node.next, const struct brl_cs, node);
+               const struct brl_cs *m_last =
+                  list_entry(tail_vdm->node.prev, const struct brl_cs, node);
+               struct brl_cmd_buffer *sl = &queue->rpack.slices[slice_idx++];
+               unsigned slice_cs = 0;
+               if (!brl_render_pack_build_slice(
+                      sl, slice_cs_buf + slice_cs_off, shared, m_first, m_last,
+                      false, true, head_vdm, head_pre, &slice_cs)) {
+                  run_count = 0;
+                  break;
+               }
+               slice_cs_off += slice_cs;
+               commands[out++] = &sl->vk;
+            }
+         } else {
+            const struct brl_cs *s_first =
+               list_entry(head_vdm->node.next, const struct brl_cs, node);
+            const struct brl_cs *s_last = list_last_entry(
+               &shared->control_streams, const struct brl_cs, node);
+            struct brl_cmd_buffer *sl = &queue->rpack.slices[slice_idx++];
+            unsigned slice_cs = 0;
+            if (!brl_render_pack_build_slice(
+                   sl, slice_cs_buf + slice_cs_off, shared, s_first, s_last,
+                   true, false, head_vdm, head_pre, &slice_cs)) {
+               run_count = 0;
+               break;
+            }
+            slice_cs_off += slice_cs;
+            commands[out++] = &sl->vk;
+            pos++;
+         }
+         pending_suffix = false;
+      }
+
+      while (pos < run->first)
+         commands[out++] = submit->command_buffers[pos++];
+
+      if (run->first_multi && !run->first_after_head) {
+         const struct brl_cmd_buffer *first_cb = cmds[run->first];
+         const struct brl_cs *tail_vdm =
+            brl_render_pack_find_tail_vdm(first_cb, NULL, NULL);
+         const struct brl_cs *p_first = list_first_entry(
+            &first_cb->control_streams, const struct brl_cs, node);
+         const struct brl_cs *p_last =
+            list_entry(tail_vdm->node.prev, const struct brl_cs, node);
+         struct brl_cmd_buffer *sl = &queue->rpack.slices[slice_idx++];
+         unsigned slice_cs = 0;
+         if (!brl_render_pack_build_slice(
+                sl, slice_cs_buf + slice_cs_off, first_cb, p_first, p_last,
+                false, true, NULL, NULL, &slice_cs)) {
+            run_count = 0;
+            break;
+         }
+         slice_cs_off += slice_cs;
+         commands[out++] = &sl->vk;
+      }
+
+      struct brl_render_packet *p = &queue->rpack.packets[r];
+      p->cmd.vk.base.device = &dev->vk;
+      brl_render_pack_init(&p->cmd, &p->cs, cmds + run->first, run->count);
+      uint8_t preceding = 0;
+      unsigned added = 0;
+      struct brl_cs *last_cdm[BRL_SYNC_NUM_KINDS] = {0};
+      uint8_t carried_req[BRL_SYNC_NUM_KINDS][BRL_SYNC_NUM_SQ] = {0};
+      unsigned n_pre = 0, n_post = 0, n_stamps = 0;
+      struct agx_timestamp_req overflow_reqs[BRL_RENDER_PACK_MAX_STAMPS];
+      bool ok = true;
+      for (unsigned m = 0; ok && m < run->count; ++m) {
+         const struct brl_cmd_buffer *source = cmds[run->first + m];
+         if (list_is_empty(&source->control_streams))
+            continue;
+         const struct brl_cs *pre = NULL, *post = NULL;
+         bool item_multi = false;
+         const struct brl_cs *item = NULL;
+         if (m == 0) {
+            item = brl_render_pack_edge_streams(source, true, &pre, &post,
+                                               &item_multi);
+         } else if (m + 1 == run->count) {
+            item = brl_render_pack_edge_streams(source, false, &pre, &post,
+                                               &item_multi);
+         } else {
+            item = brl_render_pack_find_vdm(source, &pre, &post);
+         }
+         if (!item)
+            item = list_first_entry(&source->control_streams, struct brl_cs, node);
+         struct brl_cs *packed_pre = NULL, *packed_post = NULL;
+         if (pre) {
+            assert(n_pre < BRL_RENDER_PACK_MAX_PRE);
+            struct brl_cs *dst = packed_pre = &p->pre_cs[n_pre++];
+            *dst = *pre;
+            list_inithead(&dst->node);
+            dst->cmd = &p->cmd;
+            dst->stream_owner = pre->cmd;
+            memset(&dst->sync, 0, sizeof(dst->sync));
+            dst->sync.kind = pre->sync.kind;
+            dst->sync.heap_slot = pre->sync.heap_slot;
+            dst->sync.vtx_images = pre->sync.vtx_images;
+            dst->sync.depth_only_pre_gfx = pre->sync.depth_only_pre_gfx;
+            dst->sync.xfer_img_bloom = pre->sync.xfer_img_bloom;
+            const uint8_t pre_carry = brl_sync_stream_carry(&dst->sync,
+                                                           dst->sync.kind);
+            for (unsigned sq = 0; sq < BRL_SYNC_NUM_SQ; ++sq) {
+               dst->sync.dep[sq].prior = pre->sync.dep[sq].prior;
+               dst->sync.dep[sq].rpack_vdm_img_bloom =
+                  pre->sync.dep[sq].rpack_vdm_img_bloom;
+               dst->sync.dep_ta[sq].prior = pre->sync.dep_ta[sq].prior;
+               dst->sync.dep_ta[sq].rpack_vdm_img_bloom =
+                  pre->sync.dep_ta[sq].rpack_vdm_img_bloom;
+               u_foreach_bit(k, pre_carry) {
+                  brl_sync_dep_merge_prior(&dst->sync.dep[sq],
+                                          carried_req[k][sq], UINT64_MAX);
+                  brl_sync_dep_merge_prior(&dst->sync.dep_ta[sq],
+                                          carried_req[k][sq], UINT64_MAX);
+               }
+            }
+            struct brl_cs *cut =
+               brl_render_pack_pre_cdm_cut(&p->cmd, pre, last_cdm);
+            /* A hoisted pre stream cannot wait for a moved post stream. */
+            if (cut && cut->sync.seq >= n_pre) {
+               ok = false;
+               break;
+            }
+            dst->sync.dep[BRL_SYNC_CDM].cut = cut;
+            dst->sync.dep_ta[BRL_SYNC_CDM].cut = cut;
+            dst->sync.seq = n_pre;
+         }
+         if (post) {
+            assert(n_post < BRL_HEAP_SLOTS);
+            struct brl_cs *dst = packed_post = &p->post_cs[n_post++];
+            *dst = *post;
+            list_inithead(&dst->node);
+            dst->cmd = &p->cmd;
+            dst->stream_owner = post->cmd;
+            memset(&dst->sync, 0, sizeof(dst->sync));
+            dst->sync.kind = post->sync.kind;
+            dst->sync.heap_slot = post->sync.heap_slot;
+            dst->sync.heap_reset_only = post->sync.heap_reset_only;
+            dst->sync.xfer_img_bloom = post->sync.xfer_img_bloom;
+            for (unsigned sq = 0; sq < BRL_SYNC_NUM_SQ; ++sq) {
+               dst->sync.dep[sq].prior = post->sync.dep[sq].prior;
+               dst->sync.dep[sq].rpack_vdm_img_bloom =
+                  post->sync.dep[sq].rpack_vdm_img_bloom;
+               dst->sync.dep_ta[sq].prior = post->sync.dep_ta[sq].prior;
+               dst->sync.dep_ta[sq].rpack_vdm_img_bloom =
+                  post->sync.dep_ta[sq].rpack_vdm_img_bloom;
+               if (m == 0 && item_multi) {
+                  if (post->sync.dep[sq].cut && post->sync.dep[sq].cut != item)
+                     brl_sync_dep_merge_prior(&dst->sync.dep[sq],
+                                             post->sync.dep[sq].cut->sync.kind,
+                                             UINT64_MAX);
+                  if (post->sync.dep_ta[sq].cut &&
+                      post->sync.dep_ta[sq].cut != item)
+                     brl_sync_dep_merge_prior(
+                        &dst->sync.dep_ta[sq],
+                        post->sync.dep_ta[sq].cut->sync.kind, UINT64_MAX);
+               }
+            }
+            /* Reserve space for all hoisted pre streams and the render.
+             * The final list below assigns the actual sequence numbers. */
+            dst->sync.seq = BRL_RENDER_PACK_MAX_PRE + 1 + n_post;
+         }
+         const struct agx_timestamp_req saved_vtx_end = p->cs.timestamp.vtx_end;
+         const struct agx_timestamp_req saved_end = p->cs.timestamp.end;
+         bool overflow_vtx = false, overflow_end = false;
+         if (item->timestamp.vtx_end.handle &&
+             (saved_vtx_end.handle || saved_end.handle || n_stamps)) {
+            assert(n_stamps < BRL_RENDER_PACK_MAX_STAMPS);
+            overflow_reqs[n_stamps++] = item->timestamp.vtx_end;
+            overflow_vtx = true;
+         }
+         if (item->timestamp.end.handle && (saved_end.handle || n_stamps)) {
+            assert(n_stamps < BRL_RENDER_PACK_MAX_STAMPS);
+            overflow_reqs[n_stamps++] = item->timestamp.end;
+            overflow_end = true;
+         }
+         ok = brl_render_pack_add(&p->cmd, &p->cs, source, item, added == 0,
+                                 added + 1 == run->real_count, &preceding);
+         if (overflow_vtx)
+            p->cs.timestamp.vtx_end = saved_vtx_end;
+         if (overflow_end)
+            p->cs.timestamp.end = saved_end;
+         added++;
+         const bool skip_tail_req = (m + 1 == run->count && run->last_multi);
+         if (!skip_tail_req) {
+            if (n_pre || n_post)
+               brl_render_pack_add_cdm_tail(&p->cmd, source, pre, post,
+                                           packed_pre, packed_post, last_cdm);
+            const struct brl_cs *shared_head_pre = NULL, *shared_head_vdm = NULL;
+            if (m == 0 && run->first_after_head)
+               shared_head_vdm = brl_render_pack_find_head_vdm(
+                  source, &shared_head_pre, NULL);
+            for (unsigned k = 0; k < BRL_SYNC_NUM_KINDS; ++k) {
+               for (unsigned sq = 0; sq < BRL_SYNC_NUM_SQ; ++sq) {
+                  const struct brl_sync_dep *req = &source->sync.req[k][sq];
+                  carried_req[k][sq] |= req->prior;
+                  if (m == 0 && run->first_after_head && req->cut &&
+                      (req->cut == shared_head_vdm ||
+                       req->cut == shared_head_pre)) {
+                     carried_req[k][sq] |= req->cut->sync.kind;
+                     brl_sync_dep_merge_prior(&p->cmd.sync.req[k][sq],
+                                             req->cut->sync.kind, UINT64_MAX);
+                  }
+               }
+            }
+         }
+      }
+      if (!ok) {
+         run_count = 0;
+         break;
+      }
+      /* The carriers are exactly the overflow stamps the run was planned
+       * with, which only overflow_stamps_ok admits. */
+      assert(n_stamps == run->overflow_stamps);
+      if (run->ends_pass)
+         p->cs.g17p_pass_ends = true;
+      p->cs.uploaded_scissor = run->scissor->uploaded_scissor;
+      p->cs.uploaded_zbias = run->zbias->uploaded_zbias;
+      brl_render_pack_finish(&p->cmd, &p->cs);
+      if (n_pre || n_post || n_stamps) {
+         list_inithead(&p->cmd.control_streams);
+         uint32_t seq = 0;
+         for (unsigned j = 0; j < n_pre; ++j) {
+            p->pre_cs[j].sync.seq = ++seq;
+            list_addtail(&p->pre_cs[j].node, &p->cmd.control_streams);
+            u_foreach_bit(k, p->pre_cs[j].sync.kind)
+               p->cmd.sync.last[k][BRL_SYNC_CDM] = &p->pre_cs[j];
+            p->cmd.sync.last_any[BRL_SYNC_CDM] = &p->pre_cs[j];
+         }
+         p->cs.sync.seq = ++seq;
+         if (n_pre || n_post)
+            p->cs.sync.heap_slot = 0;
+         if (n_pre) {
+            p->cs.sync.dep[BRL_SYNC_CDM].cut = &p->pre_cs[n_pre - 1];
+            p->cs.sync.dep_ta[BRL_SYNC_CDM].cut = &p->pre_cs[n_pre - 1];
+         }
+         list_addtail(&p->cs.node, &p->cmd.control_streams);
+         for (unsigned j = 0; j < n_post; ++j) {
+            p->post_cs[j].sync.seq = ++seq;
+            p->post_cs[j].sync.dep[BRL_SYNC_VDM].cut = &p->cs;
+            p->post_cs[j].sync.dep_ta[BRL_SYNC_VDM].cut = &p->cs;
+            list_addtail(&p->post_cs[j].node, &p->cmd.control_streams);
+            if (!p->post_cs[j].sync.heap_reset_only) {
+               u_foreach_bit(k, p->post_cs[j].sync.kind)
+                  p->cmd.sync.last[k][BRL_SYNC_CDM] = &p->post_cs[j];
+               p->cmd.sync.last_any[BRL_SYNC_CDM] = &p->post_cs[j];
+            }
+         }
+         if (n_stamps) {
+            assert(queue->ts_carrier_bo);
+            const size_t carrier_len =
+               AGX3_CDM_BARRIER_SIZE + AGX3_CDM_STREAM_TERMINATE_SIZE;
+            void *carrier_cpu = agx_bo_map(queue->ts_carrier_bo);
+            for (unsigned j = 0; j < n_stamps; ++j) {
+               struct brl_cs *scs = &p->stamp_cs[j];
+               memset(scs, 0, sizeof(*scs));
+               scs->type = BRL_CS_CDM;
+               scs->cmd = &p->cmd;
+               scs->addr = queue->ts_carrier_bo->va->addr;
+               scs->start = carrier_cpu;
+               scs->current = (uint8_t *)carrier_cpu + carrier_len;
+               scs->end = scs->current;
+               scs->timestamp.end = overflow_reqs[j];
+               scs->sync.seq = ++seq;
+               scs->sync.kind = BRL_SYNC_STAMP;
+               scs->sync.dep[BRL_SYNC_VDM].cut = &p->cs;
+               scs->sync.dep_ta[BRL_SYNC_VDM].cut = &p->cs;
+               if (j > 0) {
+                  scs->sync.dep[BRL_SYNC_CDM].cut = &p->stamp_cs[j - 1];
+                  scs->sync.dep_ta[BRL_SYNC_CDM].cut = &p->stamp_cs[j - 1];
+               }
+               list_addtail(&scs->node, &p->cmd.control_streams);
+               u_foreach_bit(k, scs->sync.kind)
+                  p->cmd.sync.last[k][BRL_SYNC_CDM] = scs;
+               p->cmd.sync.last_any[BRL_SYNC_CDM] = scs;
+            }
+         }
+      }
+
+      perf_debug_dev(&dev->dev,
+                     "Packing %u render command buffers (%u draws) into one "
+                     "render", run->real_count, p->cs.stats.cmds);
+      commands[out++] = &p->cmd.vk;
+      if (run->last_multi) {
+         pos = run->first + run->count - 1;
+         pending_suffix = true;
+      } else {
+         pos = run->first + run->count;
+         pending_suffix = false;
+      }
+   }
+   if (run_count) {
+      if (pending_suffix) {
+         const struct brl_cmd_buffer *shared = cmds[pos];
+         const struct brl_cs *head_pre = NULL;
+         const struct brl_cs *head_vdm =
+            brl_render_pack_find_head_vdm(shared, &head_pre, NULL);
+         const struct brl_cs *s_first =
+            list_entry(head_vdm->node.next, const struct brl_cs, node);
+         const struct brl_cs *s_last = list_last_entry(
+            &shared->control_streams, const struct brl_cs, node);
+         struct brl_cmd_buffer *sl = &queue->rpack.slices[slice_idx++];
+         unsigned slice_cs = 0;
+         if (!brl_render_pack_build_slice(
+                sl, slice_cs_buf + slice_cs_off, shared, s_first, s_last,
+                true, false, head_vdm, head_pre, &slice_cs)) {
+            run_count = 0;
+         } else {
+            slice_cs_off += slice_cs;
+            commands[out++] = &sl->vk;
+            pos++;
+         }
+      }
+      if (run_count) {
+         while (pos < n)
+            commands[out++] = submit->command_buffers[pos++];
+         assert(out == total_commands);
+         assert(slice_idx == total_slices);
+         assert(slice_cs_off == total_slice_cs);
+      }
+   }
+
+   /* The tails, for this submission. */
+   if (!run_count && targets)
+      memset(targets, 0, n * sizeof(*targets));
+   const bool cached = brl_g17p_cached_cmd_memory(&dev->dev);
+   bool written = false;
+   for (unsigned i = 0; i < n; ++i) {
+      struct brl_render_pack_edges *e = &cmds[i]->render_pack;
+      const uint64_t target = targets ? targets[i] : 0;
+      if (e->linked == target ||
+          !brl_render_pack_write_tail(dev->dev.chip, e, target))
+         continue;
+      if (cached)
+         util_flush_range_no_fence(e->terminate,
+                                   AGX_VDM_STREAM_LINK_CORE_LENGTH);
+      written = true;
+   }
+   if (written) {
+      __sync_synchronize();
+      if (util_has_cache_ops())
+         util_post_flush_fence();
+   }
+
+   if (!run_count)
+      return false;
+
+   *effective = *submit;
+   effective->command_buffers = commands;
+   effective->command_buffer_count = out;
+   return true;
+}
+
+#define BRL_PACK_CACHE_ENTRIES      8u
+#define BRL_PACK_CACHE_MAX_CMDS     1024u
+#define BRL_PACK_CACHE_MAX_BO_BYTES (2u * 1024u * 1024u)
+
+struct brl_pack_cache_entry {
+   bool valid;
+   uint64_t hash;
+   uint64_t lru_tick;
+   uint32_t n;
+   uint8_t render_kinds;
+   bool atomics;
+   bool has_atomics;
+   bool alias_scope;
+   bool sparse_used;
+   bool frame_anatomy;
+   struct vk_command_buffer **key_cmds; /* pointer identity only */
+   uint64_t *key_gens;
+   struct agx_bo *bo;
+   struct agx_bo *ioto_bo;
+   struct agx_bo *root_bo;
+   struct agx_bo **extra_bos;
+   unsigned extra_bo_count;
+   unsigned packet_count;
+   struct brl_packed_submit *packets;
+   uint32_t *out_map;
+   unsigned command_count;
+};
+
+struct brl_pack_cache {
+   uint64_t tick;
+   struct brl_pack_cache_entry entries[BRL_PACK_CACHE_ENTRIES];
+   struct vk_command_buffer **scratch_cmds;
+   unsigned scratch_cap;
+};
+
+static uint64_t
+brl_pack_cache_hash(uint32_t n, uint8_t render_kinds, bool atomics,
+                   bool alias_scope, bool sparse_used, bool frame_anatomy,
+                   struct vk_command_buffer *const *cmds, uint64_t *gens_out)
+{
+   uint64_t h = 0xcbf29ce484222325ull;
+   const uint64_t meta = ((uint64_t)n << 16) | ((uint64_t)render_kinds << 8) |
+                         ((uint64_t)sparse_used << 3) |
+                         ((uint64_t)atomics << 2) |
+                         ((uint64_t)alias_scope << 1) |
+                         (uint64_t)frame_anatomy;
+   h = (h ^ meta) * 0x100000001b3ull;
+   for (uint32_t i = 0; i < n; ++i) {
+      const struct brl_cmd_buffer *cb = (const struct brl_cmd_buffer *)cmds[i];
+      const uint64_t gen = p_atomic_read(&cb->pack_gen);
+      if (!gen || !brl_pack_cacheable_cmd(cb))
+         return 0;
+      gens_out[i] = gen;
+      h = (h ^ (uintptr_t)cmds[i]) * 0x100000001b3ull;
+      h = (h ^ gen) * 0x100000001b3ull;
+   }
+   return h ? h : 1;
+}
+
+static void
+brl_pack_cache_entry_fini(struct brl_device *dev, struct brl_pack_cache_entry *e)
+{
+   if (!e->valid)
+      return;
+   for (unsigned i = 0; i < e->packet_count; ++i) {
+      util_dynarray_fini(&e->packets[i].cs.compute_resources);
+      util_dynarray_fini(&e->packets[i].cs.query_access_ranges);
+   }
+   for (unsigned i = 0; i < e->extra_bo_count; ++i) {
+      struct agx_bo *bo = e->extra_bos[i];
+      if (bo && bo != e->bo && bo != e->ioto_bo && bo != e->root_bo)
+         agx_bo_unreference(&dev->dev, bo);
+   }
+   agx_bo_unreference(&dev->dev, e->bo);
+   agx_bo_unreference(&dev->dev, e->ioto_bo);
+   agx_bo_unreference(&dev->dev, e->root_bo);
+   /* key_cmds owns the single contiguous metadata slab holding key_cmds,
+    * key_gens, extra_bos, and out_map. */
+   free(e->key_cmds);
+   free(e->packets);
+   memset(e, 0, sizeof(*e));
+}
+
+static void
+brl_pack_cache_fini(struct brl_device *dev, struct brl_queue *queue)
+{
+   if (!queue->pack_cache)
+      return;
+   for (unsigned i = 0; i < BRL_PACK_CACHE_ENTRIES; ++i)
+      brl_pack_cache_entry_fini(dev, &queue->pack_cache->entries[i]);
+   free(queue->pack_cache->scratch_cmds);
+   free(queue->pack_cache);
+   queue->pack_cache = NULL;
+}
+
+static struct brl_pack_cache_entry *
+brl_pack_cache_lookup(struct brl_queue *queue, uint64_t hash, uint32_t n,
+                     uint8_t render_kinds, bool atomics, bool alias_scope,
+                     bool sparse_used, bool frame_anatomy,
+                     struct vk_command_buffer *const *cmds,
+                     const uint64_t *gens)
+{
+   struct brl_pack_cache *cache = queue->pack_cache;
+   if (!cache)
+      return NULL;
+   for (unsigned i = 0; i < BRL_PACK_CACHE_ENTRIES; ++i) {
+      struct brl_pack_cache_entry *e = &cache->entries[i];
+      if (!e->valid || e->hash != hash || e->n != n ||
+          e->render_kinds != render_kinds || e->atomics != atomics ||
+          e->alias_scope != alias_scope || e->sparse_used != sparse_used ||
+          e->frame_anatomy != frame_anatomy)
+         continue;
+      if (memcmp(e->key_cmds, cmds, n * sizeof(*cmds)) == 0 &&
+          memcmp(e->key_gens, gens, n * sizeof(*gens)) == 0) {
+         e->lru_tick = ++cache->tick;
+         return e;
+      }
+   }
+   return NULL;
+}
+
+static bool
+brl_pack_clone_dynarray(struct util_dynarray *dst,
+                       const struct util_dynarray *src)
+{
+   util_dynarray_init(dst, NULL);
+   if (!src->size)
+      return true;
+   void *p = util_dynarray_grow_bytes(dst, 1, src->size);
+   if (!p)
+      return false;
+   memcpy(p, src->data, src->size);
+   return true;
+}
+
+static struct brl_pack_cache_entry *
+brl_pack_cache_store(struct brl_device *dev, struct brl_queue *queue,
+                    uint64_t hash, uint32_t n, uint8_t render_kinds,
+                    bool atomics, bool alias_scope, bool sparse_used,
+                    bool frame_anatomy, struct vk_command_buffer *const *cmds,
+                    const uint64_t *gens, struct brl_packed_runs *runs)
+{
+   if (!queue->pack_cache) {
+      queue->pack_cache = calloc(1, sizeof(*queue->pack_cache));
+      if (!queue->pack_cache)
+         return NULL;
+   }
+   struct brl_pack_cache *cache = queue->pack_cache;
+
+   const unsigned extra_bo_count =
+      util_dynarray_num_elements(runs->extra_bos, struct agx_bo *);
+   const size_t key_cmds_bytes = (size_t)n * sizeof(struct vk_command_buffer *);
+   const size_t key_gens_bytes = (size_t)n * sizeof(uint64_t);
+   const size_t extra_bos_bytes =
+      (size_t)extra_bo_count * sizeof(struct agx_bo *);
+   const size_t out_map_bytes = (size_t)runs->command_count * sizeof(uint32_t);
+   uint8_t *meta_slab =
+      malloc(key_cmds_bytes + key_gens_bytes + extra_bos_bytes + out_map_bytes);
+   struct brl_packed_submit *packets =
+      calloc(runs->packet_count, sizeof(*packets));
+   if (!meta_slab || !packets) {
+      free(meta_slab);
+      free(packets);
+      return NULL;
+   }
+   struct vk_command_buffer **key_cmds = (struct vk_command_buffer **)meta_slab;
+   uint64_t *key_gens = (uint64_t *)(meta_slab + key_cmds_bytes);
+   struct agx_bo **extra_bos =
+      extra_bo_count
+         ? (struct agx_bo **)(meta_slab + key_cmds_bytes + key_gens_bytes)
+         : NULL;
+   uint32_t *out_map =
+      (uint32_t *)(meta_slab + key_cmds_bytes + key_gens_bytes + extra_bos_bytes);
+
+   for (unsigned p = 0; p < runs->packet_count; ++p) {
+      packets[p] = runs->packets[p];
+      list_inithead(&packets[p].cmd.control_streams);
+      list_addtail(&packets[p].cs.node, &packets[p].cmd.control_streams);
+      packets[p].cs.cmd = &packets[p].cmd;
+      brl_pack_relocate_sync(&packets[p].cmd, &packets[p].cs,
+                            &runs->packets[p].cs);
+      if (!brl_pack_clone_dynarray(&packets[p].cs.compute_resources,
+                                  &runs->packets[p].cs.compute_resources) ||
+          !brl_pack_clone_dynarray(&packets[p].cs.query_access_ranges,
+                                  &runs->packets[p].cs.query_access_ranges)) {
+         for (unsigned j = 0; j <= p; ++j) {
+            util_dynarray_fini(&packets[j].cs.compute_resources);
+            util_dynarray_fini(&packets[j].cs.query_access_ranges);
+         }
+         free(meta_slab);
+         free(packets);
+         return NULL;
+      }
+   }
+
+   memcpy(key_cmds, cmds, n * sizeof(*key_cmds));
+   memcpy(key_gens, gens, n * sizeof(*key_gens));
+   memcpy(out_map, runs->out_map, runs->command_count * sizeof(*out_map));
+   if (extra_bo_count) {
+      struct agx_bo *const *src_bos = util_dynarray_begin(runs->extra_bos);
+      memcpy(extra_bos, src_bos, extra_bo_count * sizeof(*extra_bos));
+      for (unsigned i = 0; i < extra_bo_count; ++i) {
+         struct agx_bo *bo = extra_bos[i];
+         if (bo && bo != runs->bo && bo != runs->ioto_bo && bo != runs->root_bo)
+            agx_bo_reference(bo);
+      }
+   }
+
+   unsigned victim = 0;
+   for (unsigned i = 0; i < BRL_PACK_CACHE_ENTRIES; ++i) {
+      if (!cache->entries[i].valid) {
+         victim = i;
+         break;
+      }
+      if (cache->entries[i].lru_tick < cache->entries[victim].lru_tick)
+         victim = i;
+   }
+   struct brl_pack_cache_entry *e = &cache->entries[victim];
+   brl_pack_cache_entry_fini(dev, e);
+
+   e->valid = true;
+   e->hash = hash;
+   e->lru_tick = ++cache->tick;
+   e->n = n;
+   e->render_kinds = render_kinds;
+   e->atomics = atomics;
+   e->has_atomics = runs->has_atomics;
+   e->alias_scope = alias_scope;
+   e->sparse_used = sparse_used;
+   e->frame_anatomy = frame_anatomy;
+   e->key_cmds = key_cmds;
+   e->key_gens = key_gens;
+   e->bo = runs->bo;
+   e->ioto_bo = runs->ioto_bo;
+   e->root_bo = runs->root_bo;
+   e->extra_bos = extra_bos;
+   e->extra_bo_count = extra_bo_count;
+   e->packet_count = runs->packet_count;
+   e->packets = packets;
+   e->out_map = out_map;
+   e->command_count = runs->command_count;
+
+   /* Ownership of the packet BOs moved into the cache entry. */
+   runs->bo = NULL;
+   runs->ioto_bo = NULL;
+   runs->root_bo = NULL;
+   return e;
+}
+
+static struct vk_command_buffer **
+brl_pack_cache_build_commands(struct brl_queue *queue,
+                             struct brl_pack_cache_entry *e,
+                             const struct vk_queue_submit *submit)
+{
+   struct brl_pack_cache *cache = queue->pack_cache;
+   if (e->command_count > cache->scratch_cap) {
+      unsigned new_cap = MAX2(e->command_count, cache->scratch_cap * 2u);
+      struct vk_command_buffer **tmp =
+         realloc(cache->scratch_cmds, new_cap * sizeof(*tmp));
+      if (!tmp)
+         return NULL;
+      cache->scratch_cmds = tmp;
+      cache->scratch_cap = new_cap;
+   }
+   for (unsigned k = 0; k < e->command_count; ++k) {
+      uint32_t m = e->out_map[k];
+      if (m & 0x80000000u)
+         cache->scratch_cmds[k] = &e->packets[m & 0x7fffffffu].cmd.vk;
+      else
+         cache->scratch_cmds[k] = submit->command_buffers[m];
+   }
+   return cache->scratch_cmds;
+}
+
+static VkResult
+queue_submit_packed_segment(struct brl_device *dev, struct brl_queue *queue,
+                            struct vk_queue_submit *submit,
+                            struct vk_queue_submit *original,
+                            bool allow_gpu_waits, bool allow_atomics,
+                            bool *packed_atomics, bool *untouched)
+{
+   struct brl_queue_done_cache done_cache = {0};
 
    /* Packing copies the command buffers' streams: no patch site may be
     * written meanwhile (host_alias.patch_lock). The copies are the only CPU
@@ -6637,33 +10019,304 @@ queue_submit_segment(struct brl_device *dev, struct brl_queue *queue,
    const bool alias_dynamic = dev->host_alias.dynamic;
    if (unlikely(alias_dynamic))
       u_rwlock_rdlock(&dev->host_alias.patch_lock);
+
+   const uint32_t n = submit->command_buffer_count;
+   const uint8_t render_kinds = brl_sync_queue_kinds(&queue->sync, BRL_SYNC_VDM);
+   const bool atomics = allow_atomics &&
+      brl_pack_atomics_allowed_cached(dev, queue, &done_cache);
+   const bool alias_scope = brl_cdm_alias_scope(dev);
+   const bool sparse_used = p_atomic_read(&dev->sparse_used) != 0;
+   const bool frame_anatomy = dev->frame_anatomy != NULL;
+
+   uint64_t stack_gens[BRL_PACK_CACHE_MAX_CMDS];
+   uint64_t cache_hash = 0;
+   struct brl_pack_cache_entry *cached_entry = NULL;
+   if (submit == original && !submit->is_protected &&
+       n <= BRL_PACK_CACHE_MAX_CMDS) {
+      cache_hash =
+         brl_pack_cache_hash(n, render_kinds, atomics, alias_scope, sparse_used,
+                            frame_anatomy, submit->command_buffers, stack_gens);
+      if (cache_hash) {
+         cached_entry = brl_pack_cache_lookup(
+            queue, cache_hash, n, render_kinds, atomics, alias_scope,
+            sparse_used, frame_anatomy, submit->command_buffers, stack_gens);
+      }
+   }
+
    struct brl_packed_runs runs;
-   const bool have_runs = brl_pack_runs(dev, queue, submit, &runs);
+   bool have_runs = false;
+   if (!cached_entry) {
+      have_runs = brl_pack_runs(dev, queue, submit, submit == original,
+                               &runs, &done_cache, allow_atomics);
+      if (have_runs && cache_hash && runs.loop_count == 0 &&
+          runs.packet_count > 0 &&
+          runs.bo_total <= BRL_PACK_CACHE_MAX_BO_BYTES &&
+          runs.ioto_total <= BRL_PACK_CACHE_MAX_BO_BYTES &&
+          runs.root_total <= BRL_PACK_CACHE_MAX_BO_BYTES) {
+         cached_entry = brl_pack_cache_store(
+            dev, queue, cache_hash, n, render_kinds, atomics, alias_scope,
+            sparse_used, frame_anatomy, submit->command_buffers, stack_gens,
+            &runs);
+         if (cached_entry)
+            have_runs = false;
+      }
+   }
+
    if (unlikely(alias_dynamic))
       u_rwlock_rdunlock(&dev->host_alias.patch_lock);
 
-   if (!have_runs)
-      return queue_submit_recordings(dev, queue, submit, submit, NULL, 0,
-                                     untouched);
+   if (cached_entry) {
+      brl_pack_obs_retire(dev, queue);
+      struct vk_command_buffer **cmds =
+         brl_pack_cache_build_commands(queue, cached_entry, submit);
+      if (cmds) {
+         *packed_atomics = cached_entry->has_atomics;
+         struct vk_queue_submit effective = *submit;
+         effective.command_buffer_count = cached_entry->command_count;
+         effective.command_buffers = cmds;
+         return queue_submit_recordings(dev, queue, &effective, original,
+                                        cached_entry->extra_bos,
+                                        cached_entry->extra_bo_count, &done_cache,
+                                        allow_gpu_waits, untouched);
+      }
+      /* Fallback on scratch OOM: submit unpacked original recordings. */
+      return queue_submit_recordings(dev, queue, submit, original, NULL, 0,
+                                     &done_cache, allow_gpu_waits, untouched);
+   }
+
+   const uint64_t prev_pt = queue->drm.timeline_value;
+   if (!have_runs) {
+      VkResult result = queue_submit_recordings(dev, queue, submit, original,
+                                                NULL, 0, &done_cache,
+                                                allow_gpu_waits, untouched);
+      if (result == VK_SUCCESS && runs.loop_count >= 2 && runs.cb_hash != 0 &&
+          queue->drm.timeline_value > prev_pt)
+         brl_pack_obs_arm(queue, runs.cb_hash, submit->command_buffer_count,
+                         runs.loop_count, false, queue->drm.timeline_value);
+      return result;
+   }
 
    struct vk_queue_submit effective = *submit;
    effective.command_buffer_count = runs.command_count;
    effective.command_buffers = runs.commands;
-   VkResult result = queue_submit_recordings(dev, queue, &effective, submit,
+   *packed_atomics = runs.has_atomics;
+   VkResult result = queue_submit_recordings(dev, queue, &effective, original,
                                              util_dynarray_begin(runs.extra_bos),
                                              util_dynarray_num_elements(
                                                 runs.extra_bos, struct agx_bo *),
+                                             &done_cache, allow_gpu_waits,
                                              untouched);
+   if (result == VK_SUCCESS && runs.loop_count >= 2 && runs.cb_hash != 0 &&
+       queue->drm.timeline_value > prev_pt)
+      brl_pack_obs_arm(queue, runs.cb_hash, submit->command_buffer_count,
+                      runs.loop_count, runs.obs_used,
+                      queue->drm.timeline_value);
    brl_packed_runs_free(dev, &runs);
    return result;
+}
+
+static VkResult
+queue_submit_segment(struct brl_device *dev, struct brl_queue *queue,
+                     struct vk_queue_submit *submit, bool allow_gpu_waits,
+                     bool *untouched)
+{
+   /* Render packing first: it also writes back the tails of command
+    * buffers an earlier submission packed (brl_render_pack_runs()). */
+   struct vk_queue_submit rendered;
+   struct vk_queue_submit *original = submit;
+   if (brl_render_pack_runs(dev, queue, submit, &rendered))
+      submit = &rendered;
+
+   /* Fast-path single-CB and sparse-bind submits before taking the alias
+    * patch rwlock or calling into submit packing (which carries stack buffers
+    * for multi-CB runs). */
+   if (submit->command_buffer_count < 2 || submit->buffer_bind_count ||
+       submit->image_bind_count || submit->image_opaque_bind_count ||
+       !brl_pack_runs_enabled(dev))
+      return queue_submit_recordings(dev, queue, submit, original, NULL, 0,
+                                     NULL, allow_gpu_waits, untouched);
+
+   const bool guard = brl_compute_kick_pack_atomics_begin(dev, queue);
+   const uint64_t before = queue->drm.timeline_value;
+   bool packed_atomics = false;
+   VkResult result = queue_submit_packed_segment(dev, queue, submit, original,
+                                                allow_gpu_waits,
+                                                !queue->kick.watched || guard,
+                                                &packed_atomics, untouched);
+   if (guard) {
+      const uint64_t after = queue->drm.timeline_value;
+      brl_compute_kick_pack_atomics_end(dev, queue,
+                                      packed_atomics && after > before ? after : 0);
+   }
+   return result;
+}
+
+#define BRL_HOST_QRESET_MAX_PER_SUBMIT 16u
+
+static bool
+brl_cmd_is_barrierless_empty(const struct brl_cmd_buffer *cmd)
+{
+   if (!brl_pack_is_empty_bridge(cmd))
+      return false;
+
+   for (unsigned sq = 0; sq < BRL_SYNC_NUM_SQ; ++sq) {
+      for (unsigned k = 0; k < BRL_SYNC_NUM_KINDS; ++k) {
+         if (cmd->sync.req[k][sq].prior)
+            return false;
+      }
+   }
+
+   return true;
+}
+
+static const char *
+brl_host_qreset_conflict_name(enum brl_host_qreset_conflict reason)
+{
+   switch (reason) {
+   case BRL_HOST_QRESET_OK:
+      return "ok";
+   case BRL_HOST_QRESET_CONFLICT_UNAVAILABLE:
+      return "unavailable";
+   case BRL_HOST_QRESET_CONFLICT_STAMP:
+      return "stamp";
+   case BRL_HOST_QRESET_CONFLICT_GPU_ACCESS:
+      return "gpu_access";
+   case BRL_HOST_QRESET_CONFLICT_BUDGET:
+      return "budget";
+   default:
+      return "unknown";
+   }
+}
+
+/* Spec-strict host-side elision of a leading prefix of pure
+ * VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool command buffers. When every wait
+ * semaphore of the submission (and any prior empty-wait on this queue) is
+ * already signalled on the host, and no in-flight kernel stamp write (WAW) or
+ * GPU query access (WAR/WAW) on any queue overlaps the prefix's reset ranges,
+ * write LIBAGX_QUERY_UNAVAILABLE directly into the coherent UMA timestamp pool
+ * BO and publish with a release fence before submitting any remaining command
+ * buffers (or forwarding signals via queue_submit_empty() if the entire
+ * submission was elided).
+ *
+ * Only a leading prefix (command buffers 0..prefix-1 before any non-reset
+ * command buffer) is ever elided, so later command buffers in the same
+ * submission always execute strictly after the host resets. */
+VkResult
+brl_queue_try_host_reset_submit(struct brl_device *dev, struct brl_queue *queue,
+                               struct vk_queue_submit *submit,
+                               unsigned *elided_prefix, bool *untouched)
+{
+   *elided_prefix = 0;
+
+   if (!dev || !queue || !submit || !submit->command_buffer_count ||
+       submit->buffer_bind_count || submit->image_bind_count ||
+       submit->image_opaque_bind_count || submit->is_protected ||
+       dev->dev.is_virtio || (dev->dev.debug & AGX_DBG_TRACE) ||
+       !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) ||
+       !dev->query_stamps.ready)
+      return VK_SUCCESS;
+
+   struct brl_ts_query_reset resets[BRL_HOST_QRESET_MAX_PER_SUBMIT];
+   unsigned total_resets = 0;
+   uint64_t total_queries = 0;
+   unsigned prefix = 0;
+   for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
+      const struct brl_cmd_buffer *cmd =
+         (const struct brl_cmd_buffer *)submit->command_buffers[i];
+      if (brl_cmd_is_pure_ts_qreset(cmd)) {
+         if (cmd->ts_qreset_inline_count >
+             BRL_HOST_QRESET_MAX_PER_SUBMIT - total_resets)
+            break;
+         for (unsigned j = 0; j < cmd->ts_qreset_inline_count; ++j) {
+            resets[total_resets++] = cmd->ts_qreset_inline[j];
+            total_queries += cmd->ts_qreset_inline[j].query_count;
+         }
+         prefix = i + 1;
+         continue;
+      }
+      if (brl_cmd_is_barrierless_empty(cmd)) {
+         prefix = i + 1;
+         continue;
+      }
+      break;
+   }
+   if (!total_resets)
+      return VK_SUCCESS;
+
+   if (brl_queue_has_pending_external_wait(dev, queue)) {
+      if (unlikely(dev->frame_anatomy)) {
+         brl_frame_anatomy_note(
+            dev, "host_qreset fallback reason=ext_wait_queue prefix=%u/%u resets=%u",
+            prefix, submit->command_buffer_count, total_resets);
+      }
+      return VK_SUCCESS;
+   }
+
+   if (!brl_submit_waits_host_or_gpu_internal(dev, submit)) {
+      if (unlikely(dev->frame_anatomy)) {
+         brl_frame_anatomy_note(
+            dev,
+            "host_qreset fallback reason=wait_pending prefix=%u/%u resets=%u waits=%u",
+            prefix, submit->command_buffer_count, total_resets,
+            submit->wait_count);
+      }
+      return VK_SUCCESS;
+   }
+
+   enum brl_host_qreset_conflict reason = BRL_HOST_QRESET_OK;
+   if (brl_query_stamps_host_reset_conflict(dev, resets, total_resets, &reason)) {
+      if (unlikely(dev->frame_anatomy)) {
+         brl_frame_anatomy_note(
+            dev, "host_qreset fallback reason=%s prefix=%u/%u resets=%u",
+            brl_host_qreset_conflict_name(reason), prefix,
+            submit->command_buffer_count, total_resets);
+      }
+      return VK_SUCCESS;
+   }
+
+   brl_host_reset_timestamp_queries(resets, total_resets);
+
+   if (unlikely(dev->frame_anatomy)) {
+      brl_frame_anatomy_note(
+         dev, "host_qreset elided prefix=%u/%u resets=%u queries=%" PRIu64,
+         prefix, submit->command_buffer_count, total_resets, total_queries);
+   }
+
+   *elided_prefix = prefix;
+   if (prefix == submit->command_buffer_count) {
+      if (untouched)
+         *untouched = false;
+      return queue_submit_empty(dev, queue, submit);
+   }
+   return VK_SUCCESS;
 }
 
 static VkResult
 queue_submit(struct brl_device *dev, struct brl_queue *queue,
              struct vk_queue_submit *submit, bool *untouched)
 {
-   if (submit->command_buffer_count <= 1)
-      return queue_submit_segment(dev, queue, submit, untouched);
+   unsigned host_reset_prefix = 0;
+   VkResult host_reset_res = brl_queue_try_host_reset_submit(
+      dev, queue, submit, &host_reset_prefix, untouched);
+   if (host_reset_prefix == submit->command_buffer_count && host_reset_prefix > 0)
+      return host_reset_res;
+
+   struct vk_queue_submit trimmed;
+   if (host_reset_prefix > 0) {
+      trimmed = *submit;
+      trimmed.command_buffers = submit->command_buffers + host_reset_prefix;
+      trimmed.command_buffer_count =
+         submit->command_buffer_count - host_reset_prefix;
+      submit = &trimmed;
+   }
+
+   if (submit->command_buffer_count <= 1) {
+      VkResult result =
+         queue_submit_segment(dev, queue, submit, true, untouched);
+      if (result != VK_SUCCESS && host_reset_prefix > 0 && untouched)
+         *untouched = false;
+      return result;
+   }
    bool needs_split = false;
    for (unsigned i = 1; i < submit->command_buffer_count; ++i) {
       const struct brl_cmd_buffer *cmd =
@@ -6673,10 +10326,15 @@ queue_submit(struct brl_device *dev, struct brl_queue *queue,
          break;
       }
    }
-   if (!needs_split)
-      return queue_submit_segment(dev, queue, submit, untouched);
+   if (!needs_split) {
+      VkResult result =
+         queue_submit_segment(dev, queue, submit, true, untouched);
+      if (result != VK_SUCCESS && host_reset_prefix > 0 && untouched)
+         *untouched = false;
+      return result;
+   }
 
-   *untouched = true;
+   *untouched = host_reset_prefix == 0;
    unsigned start = 0;
    while (start < submit->command_buffer_count) {
       unsigned end = start + 1;
@@ -6701,11 +10359,15 @@ queue_submit(struct brl_device *dev, struct brl_queue *queue,
       }
 
       bool seg_untouched = false;
-      VkResult result = queue_submit_segment(dev, queue, &seg, &seg_untouched);
+      VkResult result =
+         queue_submit_segment(dev, queue, &seg, false, &seg_untouched);
       if (start > 0 || !seg_untouched)
          *untouched = false;
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         brl_gpu_waits_forget_signals(dev, submit->signal_count,
+                                     submit->signals);
          return result;
+      }
       start = end;
    }
 
@@ -6781,12 +10443,16 @@ brl_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * reset them while this callback is still running on a submit thread. */
    const bool has_compute =
       queue->kick.watched && brl_submit_has_compute(submit);
+   brl_submit_count_heap_slots(dev, submit->command_buffers,
+                              submit->command_buffer_count);
 
+   const uint64_t prev_timeline = queue->drm.timeline_value;
    bool untouched;
    VkResult result = queue_submit(dev, queue, submit, &untouched);
    if (result != VK_SUCCESS && !untouched)
       result = vk_queue_set_lost(&queue->vk, "Submit failed");
-   else if (result == VK_SUCCESS && has_compute)
+   else if (result == VK_SUCCESS && has_compute &&
+            queue->drm.timeline_value > prev_timeline)
       brl_compute_kick_note(dev, queue);
 
    if (dev->dev.debug & AGX_DBG_SYNC) {
@@ -6794,6 +10460,16 @@ brl_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       int err = drmSyncobjTimelineWait(
          dev->dev.fd, &queue->drm.syncobj, &queue->drm.timeline_value, 1,
          INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+
+      if (!err && queue->drm.empty_wait_point && queue->drm.empty_wait_syncobj) {
+         uint64_t empty_target = queue->drm.empty_wait_point;
+         err = drmSyncobjTimelineWait(
+            dev->dev.fd, &queue->drm.empty_wait_syncobj,
+            &empty_target, 1, INT64_MAX,
+            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+         if (!err && queue->drm.empty_wait_point == empty_target)
+            queue->drm.empty_wait_point = 0;
+      }
 
       if (err) {
          result = vk_queue_set_lost(&queue->vk, "Wait failed");
@@ -6867,8 +10543,11 @@ brl_DestroySemaphore(VkDevice _device, VkSemaphore semaphore,
                     const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(brl_device, dev, _device);
-   if (semaphore != VK_NULL_HANDLE)
+   if (semaphore != VK_NULL_HANDLE) {
       brl_device_quiesce_lost_submissions(dev);
+      VK_FROM_HANDLE(vk_semaphore, sem, semaphore);
+      brl_gpu_waits_forget_destroyed(dev, &sem->permanent, sem->temporary);
+   }
    vk_common_DestroySemaphore(_device, semaphore, pAllocator);
 }
 
@@ -6877,8 +10556,11 @@ brl_DestroyFence(VkDevice _device, VkFence fence,
                 const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(brl_device, dev, _device);
-   if (fence != VK_NULL_HANDLE)
+   if (fence != VK_NULL_HANDLE) {
       brl_device_quiesce_lost_submissions(dev);
+      VK_FROM_HANDLE(vk_fence, vkf, fence);
+      brl_gpu_waits_forget_destroyed(dev, &vkf->permanent, vkf->temporary);
+   }
    vk_common_DestroyFence(_device, fence, pAllocator);
 }
 
@@ -6989,6 +10671,35 @@ brl_queue_share(struct brl_device *dev, struct brl_queue *queue)
    vk_queue_set_emulated(&queue->vk, backing);
 }
 
+enum drm_asahi_priority
+brl_queue_resolve_drm_priority(enum agx_chip chip,
+                              const VkDeviceQueueCreateInfo *pCreateInfo,
+                              uint32_t index_in_family)
+{
+   const VkDeviceQueueGlobalPriorityCreateInfoKHR *priority_info =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR);
+   const VkQueueGlobalPriorityKHR priority =
+      priority_info ? priority_info->globalPriority
+                    : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+   enum drm_asahi_priority drm_priority = translate_priority(priority);
+
+   /* On native AGX3 (G15, G16G, G17P) and M5, quantize relative priorities to
+    * the two unprivileged classes; these backends map LOW, MEDIUM and HIGH to
+    * distinct scheduling policies. Vulkan queues of one class past the
+    * device's budget share kernel queues (brl_queue_share()), and the class is
+    * then the only scheduling distinction left between them. Elsewhere
+    * relative priorities stay a hint, as the spec allows. An explicit global
+    * class takes precedence. No scheduling work is needed during submission.
+    */
+   if (agx_chip_native_or_m5(chip) && !priority_info &&
+       pCreateInfo->pQueuePriorities &&
+       pCreateInfo->pQueuePriorities[index_in_family] < 0.5f)
+      drm_priority = DRM_ASAHI_PRIORITY_LOW;
+
+   return drm_priority;
+}
+
 static VkResult
 brl_queue_create(struct brl_device *dev,
                 const VkDeviceQueueCreateInfo *pCreateInfo,
@@ -7006,54 +10717,39 @@ brl_queue_create(struct brl_device *dev,
 
    list_inithead(&queue->cmd_pending);
 
-   const VkDeviceQueueGlobalPriorityCreateInfoKHR *priority_info =
-      vk_find_struct_const(pCreateInfo->pNext,
-                           DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR);
-   const VkQueueGlobalPriorityKHR priority =
-      priority_info ? priority_info->globalPriority
-                    : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
-
    /* The kernel reserves REALTIME on every GPU, so refuse it up front. HIGH
     * goes to the kernel on every chip: whether the GPU backend schedules it
     * and whether the caller may use it (CAP_SYS_NICE or DRM master) are the
     * kernel's decisions, and brl_queue_ensure_drm reports a refusal as
     * VK_ERROR_NOT_PERMITTED.
     */
-   enum drm_asahi_priority drm_priority = translate_priority(priority);
+   const enum drm_asahi_priority drm_priority =
+      brl_queue_resolve_drm_priority(dev->dev.chip, pCreateInfo,
+                                    index_in_family);
    if (drm_priority == DRM_ASAHI_PRIORITY_REALTIME) {
       vk_free(&dev->vk.alloc, queue);
       return VK_ERROR_NOT_PERMITTED_KHR;
    }
 
-   /* On M5, quantize relative priorities to the two unprivileged classes;
-    * this mapping was qualified with the M5 snapshot. Vulkan queues of one
-    * class past the device's budget share kernel queues (brl_queue_share()),
-    * and the class is then the only scheduling distinction left between
-    * them. Elsewhere relative priorities stay a hint, as the spec allows. An
-    * explicit global class takes precedence. No scheduling work is needed
-    * during submission.
-    */
-   if (agx_chip_g17_m5(dev->dev.chip) && !priority_info &&
-       pCreateInfo->pQueuePriorities[index_in_family] < 0.5f)
-      drm_priority = DRM_ASAHI_PRIORITY_LOW;
-
-   result = vk_queue_init(&queue->vk, &dev->vk, pCreateInfo, index_in_family);
+   /* Only the kicker thread submits to a kick queue. Keep it out of
+    * application queue walks, including while it is being initialized. */
+   if (kick)
+      result = vk_queue_init_unlisted(&queue->vk, &dev->vk, pCreateInfo,
+                                      index_in_family);
+   else
+      result = vk_queue_init(&queue->vk, &dev->vk, pCreateInfo, index_in_family);
    if (result != VK_SUCCESS) {
       vk_free(&dev->vk.alloc, queue);
       return result;
    }
 
-   /* The kicker owns a kick queue: keep it out of the walks of the
-    * application's queues (vkDeviceWaitIdle, lost-device quiescing, queue
-    * sharing). Only the kicker thread submits to it. */
-   if (kick)
-      list_delinit(&queue->vk.link);
-
    queue->vk.driver_submit = brl_queue_submit;
    queue->sync.precise_tile_evictions = true;
    queue->sync.direct_single_footprints = true;
-   queue->sync.serialize = dev->dev.params.gpu_generation >= 13 &&
-                           dev->dev.params.gpu_generation <= 14;
+   queue->sync.load_hazard_frag = dev->load_hazard_frag;
+   queue->sync.serialize =
+      agx_chip_command_stream_generation(dev->dev.chip) ==
+      AGX_CS_GENERATION_AGX2;
    /* A serialized queue orders every command after both engines' complete
     * prefixes, earlier submissions included. The legacy header encodes that
     * exactly (a zero barrier names every earlier command), so exact prior
@@ -7104,6 +10800,13 @@ brl_queue_create(struct brl_device *dev,
     * reusing point 1 lets it return before the first submit has completed. */
    queue->drm.timeline_value = initial_value;
    queue->drm.signalled_value = initial_value;
+
+   if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.empty_wait_syncobj)) {
+      mesa_loge("drmSyncobjCreate() failed %d\n", errno);
+      brl_queue_finish(dev, queue);
+      return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
+                       "DRM_IOCTL_SYNCOBJ_CREATE failed: %m");
+   }
 
    if (agx_chip_g17p_or_m5(dev->dev.chip) &&
        dev->vk.enabled_features.sparseBinding && !kick) {
@@ -7189,9 +10892,13 @@ brl_queue_finish(struct brl_device *dev, struct brl_queue *queue)
 {
    /* Stop/join the submit worker before releasing anything it can use. */
    vk_queue_finish(&queue->vk);
+   brl_gpu_waits_clear_queue(dev, queue);
    brl_query_stamps_clear_queue(dev, queue);
    brl_cmd_pending_finish_queue(dev, queue);
-   drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
+   if (queue->drm.syncobj)
+      drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
+   if (queue->drm.empty_wait_syncobj)
+      drmSyncobjDestroy(dev->dev.fd, queue->drm.empty_wait_syncobj);
    if (queue->drm.id != UINT32_MAX)
       agx_destroy_command_queue(&dev->dev, queue->drm.id);
    for (unsigned i = 1; i < BRL_QUEUE_SIBLINGS_MAX; ++i) {
@@ -7201,11 +10908,19 @@ brl_queue_finish(struct brl_device *dev, struct brl_queue *queue)
    agx_bo_unreference(&dev->dev, queue->g17p_sstt_flush_bo);
    agx_bo_unreference(&dev->dev, queue->ts_carrier_bo);
    agx_bo_unreference(&dev->dev, queue->host_flush_bo);
+   brl_pack_cache_fini(dev, queue);
    util_dynarray_fini(&queue->sync_resolved);
+   util_dynarray_fini(&queue->submit_payload);
    brl_queue_pack_free_packets(queue);
+   brl_queue_rpack_free_packets(queue);
+   util_dynarray_fini(&queue->rpack.commands);
+   util_dynarray_fini(&queue->rpack.runs);
+   util_dynarray_fini(&queue->rpack.targets);
+   util_dynarray_fini(&queue->rpack.slice_cs);
    util_dynarray_fini(&queue->pack.members);
    util_dynarray_fini(&queue->pack.runs);
    util_dynarray_fini(&queue->pack.commands);
+   util_dynarray_fini(&queue->pack.out_map);
    util_dynarray_fini(&queue->pack.fused);
    util_dynarray_fini(&queue->pack.plans);
    util_dynarray_fini(&queue->pack.planned_suppressed);

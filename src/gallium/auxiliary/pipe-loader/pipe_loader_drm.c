@@ -38,6 +38,7 @@
 #include <fcntl.h>
 
 #include "loader.h"
+#include "aurora/lib/agx_drm_names.h"
 #include "target-helpers/drm_helper_public.h"
 #include "frontend/drm_driver.h"
 #include "pipe_loader_priv.h"
@@ -91,6 +92,7 @@ static const struct drm_driver_descriptor *driver_descriptors[] = {
    &lima_driver_descriptor,
    &zink_driver_descriptor,
    &kmsro_driver_descriptor,
+   &qaic_driver_descriptor,
 };
 
 static const struct drm_driver_descriptor *
@@ -220,6 +222,25 @@ open_drm_render_node_minor(int minor)
    return loader_open_device(path);
 }
 
+#ifdef HAVE_ZINK
+/* Whether the regular probe already resolves this render node to zink (e.g.
+ * nouveau on GPUs where the loader prefers zink, or powervr).
+ */
+static bool
+pipe_loader_drm_fd_resolves_to_zink(int fd)
+{
+   struct pipe_loader_device *dev;
+   bool is_zink;
+
+   if (!pipe_loader_drm_probe_fd(&dev, fd, false))
+      return false;
+
+   is_zink = strcmp(dev->driver_name, "zink") == 0;
+   dev->ops->release(&dev);
+   return is_zink;
+}
+#endif
+
 static int
 pipe_loader_drm_probe_internal(struct pipe_loader_device **devs, int ndev, bool zink)
 {
@@ -233,6 +254,16 @@ pipe_loader_drm_probe_internal(struct pipe_loader_device **devs, int ndev, bool 
       if (fd < 0)
          continue;
 
+#ifdef HAVE_ZINK
+      /* pipe_loader_probe() lists the regular devices first; a node that
+       * already uses zink there would otherwise show up twice.
+       */
+      if (zink && pipe_loader_drm_fd_resolves_to_zink(fd)) {
+         close(fd);
+         continue;
+      }
+#endif
+
       if (!pipe_loader_drm_probe_fd_nodup(&dev, fd, zink)) {
          close(fd);
          continue;
@@ -241,7 +272,6 @@ pipe_loader_drm_probe_internal(struct pipe_loader_device **devs, int ndev, bool 
       if (j < ndev) {
          devs[j] = dev;
       } else {
-         close(fd);
          dev->ops->release(&dev);
       }
       j++;
@@ -318,7 +348,6 @@ pipe_loader_accel_probe(struct pipe_loader_device **devs, int ndev)
       if (j < ndev) {
          devs[j] = dev;
       } else {
-         close(fd);
          dev->ops->release(&dev);
       }
       j++;
@@ -370,8 +399,10 @@ pipe_loader_get_compatible_render_capable_device_fds(int kms_only_fd, unsigned i
    struct pipe_loader_device *dev;
    const char * const drivers[] = {
 #if defined GALLIUM_ASAHI
-      "aurora",
-      "asahi",
+      AGX_DRM_DRIVER_NAMES,
+#endif
+#if defined GALLIUM_EARTHQAIC
+      "qaic",
 #endif
 #if defined GALLIUM_ETNAVIV
       "etnaviv",

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "aurora/lib/agx_chip.h"
+#include "aurora/lib/agx_chip_caps.h"
 #include "vulkan/vulkan_core.h"
 
 #include <stdbool.h>
@@ -106,6 +107,12 @@ bool brl_g17p_copy_aspect_plan(VkImageAspectFlags src, VkImageAspectFlags dst,
 bool brl_g17p_tile_address_config_init(
    uint32_t stride_el, uint32_t tile_width_el, uint32_t tile_height_el,
    struct brl_g17p_tile_address_config *config);
+
+/* Zero selects the general kernel. Variants 1..5 copy 1, 2, 4, 8 or
+ * 16 bytes per element. Pass a zero pitch for tiled endpoints. */
+unsigned brl_copy_image_width_variant(uint32_t block_B,
+                                     uint64_t src, uint32_t src_pitch_B,
+                                     uint64_t dst, uint32_t dst_pitch_B);
 
 /* Convert one Vulkan image-copy region to raw source-format elements. Vulkan
  * defines compressed/uncompressed compatible copies in the source format's
@@ -268,6 +275,32 @@ brl_mip_level_through_pbe(enum agx_chip chip, uint32_t width, uint32_t height)
    return (uint64_t)width * height >= min_texels;
 }
 
+/* Whether the chip supports generating exact 2x2 compressed mip levels in
+ * compute via an imageblock store and compressed PBE block store. */
+static inline bool
+brl_g17p_block_mip_supported(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
+/* Whether a compressed mip blit level should fall back to a render pass
+ * instead of compute. Exact 2x2 levels on chips with compressed block-mip
+ * store compressed tiles directly through the PBE in compute, avoiding
+ * render-pass overhead and render/compute queue handoffs at all sizes;
+ * odd levels and chips without block-mip fall back to a render pass at
+ * the raw-compute crossover so large levels stay compressed. */
+static inline bool
+brl_compressed_mip_level_through_pbe(enum agx_chip chip, uint32_t src_width,
+                                    uint32_t src_height, uint32_t width,
+                                    uint32_t height)
+{
+   if (brl_g17p_block_mip_supported(chip) &&
+       src_width == (uint64_t)width * 2 &&
+       src_height == (uint64_t)height * 2)
+      return false;
+   return brl_mip_level_through_pbe(chip, width, height);
+}
+
 /* The 16x16 metadata tiles of one compressed level, as libagx_fast_clear
  * indexes them: the low bits of both tile coordinates interleave (X in the
  * even bits) up to the smaller grid dimension rounded to a power of two, and
@@ -299,6 +332,33 @@ struct brl_agx3_compressed_buf2img_grid {
 /* Whether a canonical integer storage-PBE view format is supported by the
  * AGX3 Gen10 compressed buffer-to-image compute upload. */
 bool brl_agx3_compressed_buf2img_view_format_supported(VkFormat view_format);
+
+/* Return the canonical bitwise storage-PBE view format for a HAL200/AGX3B
+ * compute imageblock upload (R8G8B8A8_UINT for 4-byte 8-bit formats,
+ * R32_UINT for 4-byte 32-bit formats), or VK_FORMAT_UNDEFINED when the format
+ * must use the fallback path. */
+VkFormat brl_g17p_block_upload_view_format(VkFormat image_format);
+
+/* The byte pitch of one buffer row for a 4-byte-texel HAL200/AGX3B compute
+ * imageblock upload (brl_g17p_block_upload), given the copy width and the
+ * region's bufferRowLength (0: tightly packed). Returns false for an invalid
+ * row length or a pitch that does not fit in 32 bits. */
+bool brl_g17p_block_upload_row_pitch(uint32_t width, uint32_t buffer_row_length,
+                                    uint32_t *pitch_B);
+
+/* Whether a 2D copy rectangle aligns to 32x32 PBE block-store tiles without
+ * clobbering any neighbour texel outside the copy region (every tile either
+ * lies wholly inside the rectangle or is clipped by the PBE at the mip edge). */
+bool brl_g17p_block_upload_region_aligned(uint32_t mip_w, uint32_t mip_h,
+                                         int32_t x, int32_t y, uint32_t width,
+                                         uint32_t height);
+
+/* Whether one slice of a 4-byte HAL200/AGX3B compute imageblock upload can use
+ * the 8x32 workgroup 128-bit coalesced uvec4 load kernel with a 32-bit uvec4
+ * element index (16-byte aligned source address and row pitch, multiple-of-4
+ * width, and no 32-bit uvec4 index overflow). */
+bool brl_g17p_block_upload_use_vec4(uint64_t src_addr, uint32_t row_pitch_B,
+                                   uint32_t width, uint32_t height);
 
 bool brl_agx3_compressed_buf2img_grid_init(
    uint32_t x0, uint32_t y0, uint32_t width, uint32_t height,

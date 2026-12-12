@@ -633,7 +633,7 @@ class Parser(object):
         self.emit_print_function(self.struct, self.group)
 
     def enum_prefix(self, name):
-        return 
+        return
 
     def emit_enum(self):
         e_name = enum_name(self.enum)

@@ -4,4 +4,3 @@
 # Cases: dEQP-GLES3 aosp 44,778 + KHR-GL46/GLES31/32 and dEQP-GLES31/2 80,187 (all)
 # Evidence: aurora traces/gpu/20261126-borealis-split/m1pro (lane BOREALIS-SPLIT)
 # 124965 cases run; 0 expected non-pass (0 passed with the installed package)
-

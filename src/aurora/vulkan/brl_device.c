@@ -21,8 +21,10 @@
 #include "brl_compute_kick.h"
 #include "brl_descriptor_table.h"
 #include "brl_entrypoints.h"
+#include "brl_event.h"
 #include "brl_instance.h"
 #include "brl_native_sampler.h"
+#include "brl_nir_lower_mesh.h"
 #include "brl_ray_tracing_pipeline.h"
 #include "brl_physical_device.h"
 #include "brl_shader.h"
@@ -97,10 +99,6 @@ static const struct debug_named_value brl_perf_options[] = {
    {"nobatch",   BRL_PERF_NOBATCH,  "Disable submission batching"},
    {"norobust",  BRL_PERF_NOROBUST, "Disable robustness"},
    {"weakbarrier", BRL_PERF_WEAKBARRIER, "Keep ordering-only barriers between compute dispatches"},
-   {"alwayscdmbarrier", BRL_PERF_ALWAYSCDMBARRIER,
-    "Unconditional per-launch CDM barrier (disable dependency tracking)"},
-   {"trackcdmbarrier", BRL_PERF_TRACKCDMBARRIER,
-    "Opt into dependency-tracked per-launch CDM barriers"},
    {"fullcdmbarrier", BRL_PERF_FULLCDMBARRIER,
     "Force the full CDM barrier word on every chip"},
    DEBUG_NAMED_VALUE_END
@@ -113,7 +111,7 @@ static const struct debug_named_value brl_perf_options[] = {
  *
  * TODO: This is small, don't waste a whole BO.
  */
-static VkResult
+VkResult
 brl_upload_rodata(struct brl_device *dev)
 {
    const unsigned sampler_size =
@@ -127,7 +125,10 @@ brl_upload_rodata(struct brl_device *dev)
    /* Background reloads use the same two native texel-fetch selectors as
     * ordinary shaders: staged multisample reads name entry one. */
    const unsigned sampler_count = agx_chip_native_agx3(dev->dev.chip) ? 2 : 1;
-   const size_t rodata_size = align(sampler_count * sampler_size, sizeof(uint64_t));
+   const size_t mesh_launch_offs =
+      align(sampler_count * sampler_size, sizeof(uint64_t));
+   const size_t rodata_size =
+      mesh_launch_offs + BRL_MESH_LAUNCHES_MAX * sizeof(uint32_t);
    dev->rodata.bo =
       agx_bo_create(&dev->dev, rodata_size, 0, 0, "Read only data");
 
@@ -162,6 +163,14 @@ brl_upload_rodata(struct brl_device *dev)
       memcpy(map + offs + i * sampler_size, &txf, sampler_size);
    offs += sampler_count * sampler_size;
 
+   offs = align(offs, sizeof(uint64_t));
+   assert(offs == mesh_launch_offs);
+   uint32_t *launch_indices = (uint32_t *)(map + offs);
+   for (unsigned i = 0; i < BRL_MESH_LAUNCHES_MAX; ++i)
+      launch_indices[i] = i;
+   dev->rodata.mesh_launch_indices = dev->rodata.bo->va->addr + offs;
+   offs += BRL_MESH_LAUNCHES_MAX * sizeof(uint32_t);
+
    if (agx_chip_agx3_path(dev->dev.chip)) {
       const uint64_t pointers[2] = {
          dev->sampled_images.base_va,
@@ -187,18 +196,28 @@ brl_upload_rodata(struct brl_device *dev)
     * allocator then atomically bumps poly_heap::bottom from the GPU on every
     * such draw (src/poly/geometry.h poly_heap_alloc_offs). Keep it in its
     * own buffer object so the sampler table next to the texel-fetch sampler
-    * never changes after device creation.
+    * never changes after device creation. Map it write-back so CPU atomics on
+    * the per-slot overflow words (p_atomic_cmpxchg() in
+    * brl_device_grow_geometry_heap()) do not fault on non-cacheable memory on
+    * AArch64.
     */
-   dev->rodata.heap_bo = agx_bo_create(&dev->dev, sizeof(struct poly_heap), 0,
-                                       0, "Geometry heap descriptor");
+   const size_t heap_descs_B = BRL_HEAP_SLOTS * sizeof(struct poly_heap);
+   const size_t heap_overflow_B = BRL_HEAP_SLOTS * sizeof(uint32_t);
+   dev->rodata.heap_bo = agx_bo_create(&dev->dev,
+                                       heap_descs_B + heap_overflow_B,
+                                       0, AGX_BO_WRITEBACK,
+                                       "Geometry heap descriptor");
    if (!dev->rodata.heap_bo)
       goto fail;
 
    void *heap_map = agx_bo_map(dev->rodata.heap_bo);
    if (!heap_map)
       goto fail;
-   memset(heap_map, 0, sizeof(struct poly_heap));
+   memset(heap_map, 0, heap_descs_B + heap_overflow_B);
    dev->rodata.heap = dev->rodata.heap_bo->va->addr;
+   dev->rodata.heap_overflow_addr = dev->rodata.heap + heap_descs_B;
+   dev->rodata.heap_overflow =
+      (uint32_t *)((uint8_t *)heap_map + heap_descs_B);
 
    return VK_SUCCESS;
 
@@ -540,31 +559,70 @@ struct agx_bo *
 brl_code_alloc(struct brl_device *dev, size_t size, uint32_t *offset)
 {
    struct brl_code_heap *heap = &dev->code_heap;
-   struct agx_bo *bo = NULL;
+
+   /* Oversized allocations exceed a full chunk: allocate a dedicated BO
+    * outside heap->lock so we neither stall concurrent shader uploads nor
+    * discard the active chunk's remaining USC window space. */
+   if (size > BRL_CODE_CHUNK_SIZE) {
+      struct agx_bo *bo =
+         agx_bo_create(&dev->dev, size, 0, AGX_BO_EXEC | AGX_BO_LOW_VA,
+                       "Shader code");
+      if (!bo || !agx_bo_map(bo)) {
+         agx_bo_unreference(&dev->dev, bo);
+         return NULL;
+      }
+      *offset = 0;
+      return bo;
+   }
 
    simple_mtx_lock(&heap->lock);
    uint32_t at = ALIGN_POT(heap->offset, BRL_CODE_ALIGNMENT);
-   if (!heap->chunk || size > heap->chunk->size ||
-       at > heap->chunk->size - size) {
-      struct agx_bo *chunk =
-         agx_bo_create(&dev->dev, MAX2(BRL_CODE_CHUNK_SIZE, size), 0,
-                       AGX_BO_EXEC | AGX_BO_LOW_VA, "Shader code");
-      if (!chunk || !agx_bo_map(chunk)) {
-         agx_bo_unreference(&dev->dev, chunk);
-         goto out;
-      }
-      agx_bo_unreference(&dev->dev, heap->chunk);
-      heap->chunk = chunk;
-      at = 0;
+   if (likely(heap->chunk && size <= heap->chunk->size &&
+              at <= heap->chunk->size - size)) {
+      heap->offset = at + size;
+      *offset = at;
+      struct agx_bo *bo = heap->chunk;
+      agx_bo_reference(bo);
+      simple_mtx_unlock(&heap->lock);
+      return bo;
+   }
+   simple_mtx_unlock(&heap->lock);
+
+   /* Allocate and map a new chunk outside heap->lock so concurrent pipeline
+    * compiler and draw-time link threads never block on GEM_CREATE/VM_BIND/mmap. */
+   struct agx_bo *new_chunk =
+      agx_bo_create(&dev->dev, BRL_CODE_CHUNK_SIZE, 0,
+                    AGX_BO_EXEC | AGX_BO_LOW_VA, "Shader code");
+   if (!new_chunk || !agx_bo_map(new_chunk)) {
+      agx_bo_unreference(&dev->dev, new_chunk);
+      return NULL;
    }
 
-   heap->offset = at + size;
-   *offset = at;
-   bo = heap->chunk;
-   agx_bo_reference(bo);
-
-out:
+   struct agx_bo *drop_bo = NULL;
+   struct agx_bo *bo = NULL;
+   simple_mtx_lock(&heap->lock);
+   at = ALIGN_POT(heap->offset, BRL_CODE_ALIGNMENT);
+   if (heap->chunk && size <= heap->chunk->size &&
+       at <= heap->chunk->size - size) {
+      /* Another thread installed a fresh chunk while we were allocating. */
+      heap->offset = at + size;
+      *offset = at;
+      bo = heap->chunk;
+      agx_bo_reference(bo);
+      drop_bo = new_chunk;
+   } else {
+      drop_bo = heap->chunk;
+      heap->chunk = new_chunk;
+      heap->offset = size;
+      *offset = 0;
+      bo = new_chunk;
+      agx_bo_reference(bo);
+   }
    simple_mtx_unlock(&heap->lock);
+
+   if (drop_bo)
+      agx_bo_unreference(&dev->dev, drop_bo);
+
    return bo;
 }
 
@@ -590,6 +648,23 @@ static VkResult
 brl_check_status(struct vk_device *device)
 {
    struct brl_device *dev = container_of(device, struct brl_device, vk);
+   /* A geometry, tessellation or index pass needed more of the geometry heap
+    * than its slot holds (LIBAGX_IMM_WRITE_HEAP_RESET; the slot's word holds
+    * its size in MiB): the pass dropped draws or ran on unwritten parameters.
+    * The allocator's own message, if it printed one, comes first. Grow the
+    * slots so later recordings fit; if that cannot help, the device is lost
+    * (brl_device_grow_geometry_heap() says why on stderr: vk_device_set_lost()
+    * logs only to debug messengers in release builds). Checked first: running
+    * on unwritten parameters may also have failed the VM, but this is the
+    * cause; a VM that did fail is still reported below. */
+   bool heap_overflow = false;
+   for (unsigned s = 0; dev->rodata.heap_overflow && s < BRL_HEAP_SLOTS; ++s)
+      heap_overflow |= p_atomic_read(&dev->rodata.heap_overflow[s]) != 0;
+   if (heap_overflow) {
+      u_printf_with_ctx(dev->vk.debug_output, &dev->dev.printf);
+      if (!brl_device_grow_geometry_heap(dev))
+         return vk_device_set_lost(&dev->vk, "geometry heap overflow");
+   }
    if (dev->vm_status_mirror.word) {
       /* Acquire: the kernel stored the error before signalling the fence
        * this thread has already observed through its syncobj wait. */
@@ -635,7 +710,7 @@ brl_GetFenceStatus(VkDevice device, VkFence fence)
       return result;
 
    VK_FROM_HANDLE(brl_device, dev, device);
-   VkResult status = vk_device_check_status(&dev->vk);
+   VkResult status = vk_device_check_status_after_wait(&dev->vk);
    return status == VK_SUCCESS ? result : status;
 }
 
@@ -911,11 +986,13 @@ brl_init_g17p_grid_helper(struct brl_device *dev,
 /* Whether memory can be mapped at a second GPU virtual address at any time
  * in the life of `dev`, from what it enabled (brl_cdm_alias_scope()):
  *
- * - sparse buffers and images, and capture/replay buffers, have an address
- *   of their own, and the memory bound to them keeps its own as well;
- * - an fd import of memory from elsewhere gets an address of its own, and
- *   another import may map the same pages (two dma-bufs over one memfd, or
- *   a dma-buf and a host import of its pages);
+ * - sparse buffers and images, and capture/replay buffers of
+ *   VK_EXT_buffer_device_address, have an address of their own, and the
+ *   memory bound to them keeps its own as well;
+ * - an fd import gets an address of its own. Importing one GEM object again,
+ *   our own export included, gives the same BO and address (agx_bo_import()),
+ *   but two dma-bufs can share pages under different GEM objects (two
+ *   udmabufs over one memfd), and a host import may map a dma-buf's pages;
  * - a host import gets an address of its own, and the same pages may be
  *   imported again, or be mapped by the application at a second virtual
  *   address that another import, or memory of another kind, reaches. With
@@ -923,19 +1000,20 @@ brl_init_g17p_grid_helper(struct brl_device *dev,
  *   GPU, so the GPU writes no imported page and a read through the import
  *   cannot miss a write through another address.
  *
- * Nothing else maps memory the GPU writes at two addresses: the read-only
- * shadow of every allocation is read only through sparse and capture/replay
- * buffers, and the driver's other second mappings (descriptor tables,
- * acceleration structure tables, shader code) hold memory written by the
- * CPU alone. The structures of these features may only be used when they
- * are enabled, so a device that enabled none of them never has such memory.
+ * Nothing else maps memory the GPU writes at two addresses: capture/replay
+ * memory has its address in the capture/replay region alone, and other
+ * buffers and images bound to it take that address; the read-only shadow of
+ * every allocation is read only through sparse buffers; and the driver's
+ * other second mappings (descriptor tables, acceleration structure tables,
+ * shader code) hold memory written by the CPU alone. The structures of these
+ * features may only be used when they are enabled, so a device that enabled
+ * none of them never has such memory.
  *
- * On M5 every resource through which these features map memory at a second
- * address is seen as it is created, so the scope follows the live ones
- * instead (host_alias.dynamic, brl_cdm_alias_scope()): buffers and image
- * planes with an address of their own and memory mapped again for
- * descriptor buffer capture/replay (va_alias_resources), fd and dma-buf
- * imports, and host imports that may alias (brl_host_import_aliases()). An
+ * With VA-tagged caches every resource through which these features map
+ * memory at a second address is seen as it is created, so the scope follows
+ * the live ones instead (host_alias.dynamic, brl_cdm_alias_scope()): buffers
+ * and image planes with an address of their own, fd and dma-buf imports,
+ * and host imports that may alias (brl_host_import_aliases()). An
  * acceleration structure's address is its buffer's, also on replay, so its
  * capture/replay is covered by the buffer's. An import of private anonymous
  * memory of this process (malloc, aligned_alloc, an anonymous private mmap)
@@ -956,13 +1034,7 @@ brl_device_may_alias_memory(const struct brl_device *dev,
        f->sparseResidencyImage2D || f->sparseResidencyImage3D ||
        f->sparseResidency2Samples || f->sparseResidency4Samples ||
        f->sparseResidency8Samples || f->sparseResidency16Samples ||
-       f->sparseResidencyAliased)
-      return true;
-
-   if (f->bufferDeviceAddressCaptureReplay ||
-       f->bufferDeviceAddressCaptureReplayEXT ||
-       f->descriptorBufferCaptureReplay ||
-       f->accelerationStructureCaptureReplay)
+       f->sparseResidencyAliased || f->bufferDeviceAddressCaptureReplayEXT)
       return true;
 
    if (ext->KHR_external_memory_fd || ext->EXT_external_memory_dma_buf)
@@ -972,7 +1044,7 @@ brl_device_may_alias_memory(const struct brl_device *dev,
           !instance->drirc.misc.host_memory_import_read_only;
 }
 
-/* ASAHI_M5_HOST_ALIAS_TRACE=1: name at device creation every enabled feature
+/* ASAHI_MESA_DEBUG=hktrace: name at device creation every enabled feature
  * or extension through which memory can get a second GPU address
  * (brl_device_may_alias_memory()), and the rule the device took. */
 static void
@@ -996,13 +1068,8 @@ brl_device_trace_alias_reasons(const struct brl_device *dev,
                       f->sparseResidency8Samples || f->sparseResidency16Samples,
                    "sparseResidencyNSamples");
    BRL_ALIAS_REASON(f->sparseResidencyAliased, "sparseResidencyAliased");
-   BRL_ALIAS_REASON(f->bufferDeviceAddressCaptureReplay ||
-                      f->bufferDeviceAddressCaptureReplayEXT,
-                   "bufferDeviceAddressCaptureReplay");
-   BRL_ALIAS_REASON(f->descriptorBufferCaptureReplay,
-                   "descriptorBufferCaptureReplay");
-   BRL_ALIAS_REASON(f->accelerationStructureCaptureReplay,
-                   "accelerationStructureCaptureReplay");
+   BRL_ALIAS_REASON(f->bufferDeviceAddressCaptureReplayEXT,
+                   "bufferDeviceAddressCaptureReplayEXT");
    BRL_ALIAS_REASON(ext->KHR_external_memory_fd, "KHR_external_memory_fd");
    BRL_ALIAS_REASON(ext->EXT_external_memory_dma_buf, "EXT_external_memory_dma_buf");
    BRL_ALIAS_REASON(ext->EXT_external_memory_host &&
@@ -1015,11 +1082,6 @@ brl_device_trace_alias_reasons(const struct brl_device *dev,
                                    : "none",
            dev->may_alias_memory, n ? reasons : " none");
 }
-
-/* A/B and fallback: the per-device rule, as before the scope followed the
- * live resources. */
-DEBUG_GET_ONCE_BOOL_OPTION(m5_host_alias_static, "ASAHI_M5_HOST_ALIAS_STATIC",
-                           false)
 
 VKAPI_ATTR VkResult VKAPI_CALL
 brl_CreateDevice(VkPhysicalDevice physicalDevice,
@@ -1073,16 +1135,21 @@ brl_CreateDevice(VkPhysicalDevice physicalDevice,
    simple_mtx_init(&dev->host_alias.cmd_lock, mtx_plain);
    list_inithead(&dev->host_alias.cmd_buffers);
    u_rwlock_init(&dev->host_alias.patch_lock);
-   dev->host_alias.trace = agx_chip_g17_m5(pdev->dev.chip) &&
-      debug_get_bool_option("ASAHI_M5_HOST_ALIAS_TRACE", false);
-   if (dev->may_alias_memory && agx_chip_g17_m5(pdev->dev.chip) &&
-       !debug_get_option_m5_host_alias_static()) {
+   /* dev->dev is opened below: the chip comes from pdev. */
+   dev->host_alias.trace = brl_va_tagged_caches(pdev->dev.chip) &&
+      (pdev->dev.debug & AGX_DBG_HKTRACE);
+   /* A device whose dependencies always take memory scope has none to
+    * decide per resource (agx_cdm_ordering_memory_scope()). */
+   if (dev->may_alias_memory && brl_va_tagged_caches(pdev->dev.chip) &&
+       !agx_cdm_ordering_memory_scope(&pdev->dev)) {
       /* The word brl_cdm_flush() records for a memory-scoped strong flush. */
       const struct agx3_cdm_barrier_info info = {
          .chip = pdev->dev.chip,
          .flags = 0x5,
-         .wide_visibility = agx_chip_cdm_wide_visibility(pdev->dev.chip),
-         .flush_memory = true,
+         .wide_visibility = agx_chip_cdm_wide_visibility(pdev->dev.chip) ||
+                            pdev->dev.chip == AGX_CHIP_G16G,
+         .flush_memory = agx_chip_has_record(
+            pdev->dev.chip, AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY),
       };
       uint8_t packed[AGX3_CDM_BARRIER_SIZE];
       if (agx3_cdm_barrier_pack(&info, packed)) {
@@ -1111,23 +1178,12 @@ brl_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_init;
    }
 
-   dev->perftest = debug_get_flags_option("HK_PERFTEST", brl_perf_options, 0);
-
-   /* Dependency-tracked per-launch CDM barriers default on the AGX2
-    * command-stream generation. Elsewhere the unconditional flush stays
-    * unless trackcdmbarrier opts in. */
-   const bool tracked_by_default =
-      agx_chip_command_stream_generation(pdev->dev.chip) ==
-      AGX_CS_GENERATION_AGX2;
-   if (!tracked_by_default && !BRL_PERF(dev, TRACKCDMBARRIER))
-      dev->perftest |= BRL_PERF_ALWAYSCDMBARRIER;
-
+   /* Prefer BRL_PERFTEST; fall back to legacy HK_PERFTEST when unset
+    * (LEGACY-ASAHI(2027-02-28)). */
+   const char *perftest_env =
+      os_get_option("BRL_PERFTEST") != NULL ? "BRL_PERFTEST" : "HK_PERFTEST";
+   dev->perftest = debug_get_flags_option(perftest_env, brl_perf_options, 0);
    dev->dev.compute_timeout_ms = instance->drirc.misc.compute_timeout_ms;
-   /* Bounded poll before blocking syncobj waits (see vk_device.sync_wait_poll_us).
-    * Off by default; pays CPU to skip wake-up latency on short submit->signal
-    * round trips. */
-   dev->vk.sync_wait_poll_us =
-      CLAMP(debug_get_num_option("HK_SUBMIT_POLL_US", 0), 0, 1000000);
 
    /* The default AGX2 CDM barrier word on this chip: the reduced 0x1ff on
     * the dies it was measured on (agx2_cdm_barrier_default_word()), the
@@ -1135,14 +1191,17 @@ brl_CreateDevice(VkPhysicalDevice physicalDevice,
     * resource upgrade to the full word in brl_cdm_flush().
     */
    dev->cdm_barrier_default_mask =
-      agx2_cdm_barrier_default_word(pdev->dev.chip,
-                                    pdev->dev.params.gpu_generation);
+      agx2_cdm_barrier_default_word(pdev->dev.chip);
 
-   /* Native graphics compiles the emulation in only once a custom border
-    * sampler exists, and most samples then pay one branch, so D3D content keeps
-    * its correct borders there. */
+   /* Native graphics and M5 compile the emulation in only once a custom
+    * border sampler exists (brl_shader.c, allow_lazy_border), and most samples
+    * then pay one branch, so D3D content keeps its correct borders there.
+    * DXVK and vkd3d-proton enable VK_EXT_custom_border_color, which also sends
+    * VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK down the custom path (workaround_rgba4
+    * in brl_sampler.c); without the emulation that border samples as the
+    * clamp-to-1 plane's opaque white. */
    if (instance->drirc.misc.disable_border_emulation &&
-       !agx_chip_native_agx3(pdev->dev.chip)) {
+       !agx_chip_native_or_m5(pdev->dev.chip)) {
       dev->perftest |= BRL_PERF_NOBORDER;
    }
 
@@ -1153,6 +1212,14 @@ brl_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->vk.enabled_features.robustImageAccess2 = false;
       dev->vk.enabled_features.pipelineRobustness = false;
    }
+
+   /* Reserve the capture/replay VA subheap only when the device enables a
+    * feature that allocates from it (buffer device address or descriptor
+    * buffer capture/replay). */
+   dev->dev.reserve_capture_replay =
+      dev->vk.enabled_features.bufferDeviceAddressCaptureReplay ||
+      dev->vk.enabled_features.bufferDeviceAddressCaptureReplayEXT ||
+      dev->vk.enabled_features.descriptorBufferCaptureReplay;
 
    /* All BOs use the single UMA heap. Cached BOs remain pinned after
     * vkFreeMemory, so include their bytes across every logical device. */
@@ -1166,12 +1233,20 @@ brl_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_fd;
    }
 
+   /* The kernel's feature word, read when the device was opened: queues copy
+    * this into their submission tracking when they are created. */
+   dev->load_hazard_frag = dev->dev.params.features &
+                           DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
+
    /* Splitting a long submission lets the GPU start work from the first ioctl
     * while the kernel validates later ioctls, so a profile may cap batch size. */
    dev->submit_batch_size = instance->drirc.performance.submit_batch_size;
 
    vk_device_set_drm_fd(&dev->vk, dev->dev.fd);
-   dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
+   brl_gpu_waits_init(dev);
+   dev->vk.copy_sync_payloads = dev->gpu_waits.enabled
+      ? brl_gpu_waits_copy_sync_payloads
+      : vk_drm_syncobj_copy_payloads;
    dev->vk.command_buffer_ops = &brl_cmd_buffer_ops;
    dev->vk.check_status = brl_check_status;
    dev->vk.get_timestamp = brl_get_timestamp;
@@ -1207,10 +1282,11 @@ brl_CreateDevice(VkPhysicalDevice physicalDevice,
       }
    }
 
-   /* Capture-replay buffers reserve their VA and bind the fill page until
-    * memory is bound, like sparse buffers, so they need it too. */
+   /* VK_EXT_buffer_device_address capture/replay buffers reserve their VA
+    * and bind the fill page until memory is bound, like sparse buffers, so
+    * they need it too (brl_CreateBuffer()). */
    if (dev->vk.enabled_features.sparseBinding ||
-       dev->vk.enabled_features.bufferDeviceAddressCaptureReplay) {
+       dev->vk.enabled_features.bufferDeviceAddressCaptureReplayEXT) {
       dev->sparse_fill = agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0,
                                        "Sparse fill page");
       if (!dev->sparse_fill || !agx_bo_map(dev->sparse_fill)) {
@@ -1219,6 +1295,22 @@ brl_CreateDevice(VkPhysicalDevice physicalDevice,
       }
       memset(agx_bo_map(dev->sparse_fill), 0, AIL_PAGESIZE);
       if (agx_bo_sync_for_device(dev->sparse_fill, 0, AIL_PAGESIZE)) {
+         result = vk_error(dev, VK_ERROR_DEVICE_LOST);
+         goto fail_dev;
+      }
+   }
+
+   if (dev->vk.enabled_features.shaderSharedInt64Atomics) {
+      dev->shared_atomic64_locks =
+         agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0,
+                       "Shared atomic64 overflow locks");
+      if (!dev->shared_atomic64_locks ||
+          !agx_bo_map(dev->shared_atomic64_locks)) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         goto fail_dev;
+      }
+      memset(agx_bo_map(dev->shared_atomic64_locks), 0, AIL_PAGESIZE);
+      if (agx_bo_sync_for_device(dev->shared_atomic64_locks, 0, AIL_PAGESIZE)) {
          result = vk_error(dev, VK_ERROR_DEVICE_LOST);
          goto fail_dev;
       }
@@ -1301,6 +1393,10 @@ brl_CreateDevice(VkPhysicalDevice physicalDevice,
       }
    }
 
+   dev->heap_slot_reuse_enabled = brl_device_has_single_heap_queue(dev);
+   dev->heap_slot_size_B = BRL_GEOMETRY_HEAP_SIZE_B;
+   dev->heap_slot_max_B = brl_geometry_heap_max_size_B(pdev->mem_heaps[0].size);
+
    struct vk_pipeline_cache_create_info cache_info = {
       .weak_ref = true,
    };
@@ -1343,15 +1439,20 @@ brl_CreateDevice(VkPhysicalDevice physicalDevice,
 
    brl_cmd_pending_init(dev);
    brl_query_stamps_init(dev);
+   brl_events_init(dev);
    simple_mtx_init(&dev->vdm.lock, mtx_plain);
    for (unsigned class = 0; class < BRL_CMD_SLAB_COUNT; ++class) {
       list_inithead(&dev->vdm.slabs[class]);
       list_inithead(&dev->vdm.full[class]);
    }
    simple_mtx_init(&dev->scratch.lock, mtx_plain);
-   simple_mtx_init(&dev->sparse_buffers.lock, mtx_plain);
+   simple_mtx_init(&dev->heap_lock, mtx_plain);
+   u_rwlock_init(&dev->sparse_buffers.lock);
    list_inithead(&dev->sparse_buffers.list);
-   simple_mtx_init(&dev->shader_binary_cache.lock, mtx_plain);
+   dev->sparse_buffers.map_min_va = UINT64_MAX;
+   dev->sparse_buffers.map_max_end = 0;
+   u_rwlock_init(&dev->shader_binary_cache.lock);
+   dev->shader_binary_cache.count = 0;
    agx_scratch_init(&dev->dev, &dev->scratch.vs);
    agx_scratch_init(&dev->dev, &dev->scratch.fs);
    agx_scratch_init(&dev->dev, &dev->scratch.cs);
@@ -1409,9 +1510,11 @@ fail_dev:
    brl_finish_vm_status_mirror(dev);
    agx_bo_unreference(&dev->dev, dev->physical_sparse_map);
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
+   agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    agx_close_device(&dev->dev);
    /* agx_close_device owns the DRM fd after agx_open_device succeeds. */
+   brl_gpu_waits_finish(dev);
    goto fail_init;
 fail_fd:
    close(dev->dev.fd);
@@ -1474,11 +1577,13 @@ brl_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    brl_compute_kick_finish(dev);
 
    vk_device_finish(&dev->vk);
+   brl_gpu_waits_finish(dev);
 
    /* All submit workers/queues are gone. No command bytes can be handed to
     * a new recording during teardown. Kernel job pins retain failed work. */
    brl_cmd_pending_finish(dev);
    simple_mtx_destroy(&dev->cmd_pending_lock);
+   brl_events_finish(dev);
    brl_query_stamps_finish(dev);
    brl_device_finish_vdm_slabs(dev);
    simple_mtx_destroy(&dev->vdm.lock);
@@ -1487,7 +1592,7 @@ brl_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_scratch_fini(&dev->scratch.fs);
    agx_scratch_fini(&dev->scratch.cs);
    simple_mtx_destroy(&dev->scratch.lock);
-   simple_mtx_destroy(&dev->sparse_buffers.lock);
+   u_rwlock_destroy(&dev->sparse_buffers.lock);
 
    if (dev->null_fs) {
       brl_api_shader_destroy(&dev->vk, &dev->null_fs->vk, pAllocator);
@@ -1503,12 +1608,15 @@ brl_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_bo_unreference(&dev->dev, dev->rodata.heap_bo);
    agx_bo_unreference(&dev->dev, dev->rodata.indexed_heap_pointers_bo);
    agx_bo_unreference(&dev->dev, dev->rodata.bo);
-   agx_bo_unreference(&dev->dev, dev->heap);
+   for (unsigned s = 0; s < BRL_HEAP_SLOTS; ++s)
+      agx_bo_unreference(&dev->dev, dev->heap_slots[s]);
+   simple_mtx_destroy(&dev->heap_lock);
    brl_g17p_bg_eot_dev_cache_finish(dev);
    agx_bg_eot_cleanup(&dev->bg_eot);
    brl_finish_vm_status_mirror(dev);
    agx_bo_unreference(&dev->dev, dev->physical_sparse_map);
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
+   agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    simple_mtx_destroy(&dev->code_heap.lock);
    brl_host_imports_fini(&dev->host_alias.imports);

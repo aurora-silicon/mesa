@@ -102,6 +102,10 @@ brl_init_wsi(struct brl_physical_device *pdev)
    pdev->wsi_device.AllocateMemory = brl_wsi_allocate_memory;
    pdev->wsi_device.supports_scanout = false;
    pdev->wsi_device.supports_modifiers = true;
+   /* Native queue signals retain queue order, and lost-device destruction
+    * quiesces host submissions before freeing synchronization objects. */
+   pdev->wsi_device.supports_async_headless =
+      !pdev->dev.is_virtio && !agx_compute_only(&pdev->dev);
    pdev->wsi_device.can_present_on_device = brl_wsi_can_present_on_device;
 
    pdev->vk.wsi_device = &pdev->wsi_device;

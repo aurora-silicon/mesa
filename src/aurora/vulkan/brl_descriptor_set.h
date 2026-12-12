@@ -107,10 +107,21 @@ struct brl_descriptor_pool {
    struct vk_object_base base;
 
    struct list_head sets;
+   /* Recycled zero-dynamic-descriptor set objects, returned on free/reset. */
+   struct list_head free_sets;
 
    struct agx_bo *bo;
    uint8_t *mapped_ptr;
    struct util_vma_heap heap;
+
+   /* Pools without VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT allocate
+    * monotonically from linear_offset and reset to 0 on vkResetDescriptorPool. */
+   bool linear;
+   uint64_t linear_offset;
+
+   /* True on pools created by brl_CreateDescriptorPool() whose free_sets list is
+    * initialized and drained on destruction. */
+   bool recycle_sets;
 
    /* The pool BO is CPU-cached: every CPU write is cleaned to the point of
     * coherency as it is made, and queue submission fences those cleans. */
@@ -144,6 +155,13 @@ struct brl_descriptor_set {
    /* mapped_ptr is in a CPU-cached pool BO (brl_descriptor_pool::cpu_cached). */
    bool cpu_cached;
 
+   /* Exact-image bloom filter for vertex-visible image descriptors written
+    * into this set (monotonic OR of brl_sync_image_bloom(plane->addr)).
+    * vs_img_unsafe is set if any such descriptor is a texel buffer or an
+    * image that may alias, is linear/external/sparse, or uses swapchain memory. */
+   uint64_t vs_img_bloom;
+   bool vs_img_unsafe;
+
    /* Optional CPU provenance, for ordinary single-element storage bindings. */
    struct brl_storage_backing *storage_backings;
 
@@ -167,6 +185,9 @@ struct brl_push_descriptor_set {
    VkDescriptorSetLayoutCreateFlags layout_flags;
    /* Bytes of data the last update's layout uses */
    uint32_t size;
+   /* High-water mark of bytes written into data[] since allocation/reset,
+    * so pool recycling only zeroes the touched prefix instead of all 16 KiB. */
+   uint32_t dirty_size;
    /* Snapshot of the last pool upload for this push set in this command
     * buffer; populated only when backed by CPU-cached (AGX_BO_WRITEBACK)
     * command memory so a subsequent flush can compare bytes without reading
@@ -174,6 +195,10 @@ struct brl_push_descriptor_set {
    uint64_t last_gpu_addr;
    const void *last_cpu_ptr;
    uint32_t last_size;
+   /* True whenever push_set->data or layout size changed since last upload. */
+   bool data_dirty;
+   uint64_t vs_img_bloom;
+   bool vs_img_unsafe;
    uint8_t data[BRL_PUSH_DESCRIPTOR_SET_SIZE];
 };
 
@@ -183,6 +208,7 @@ brl_push_descriptor_set_reset_upload(struct brl_push_descriptor_set *push_set)
    push_set->last_gpu_addr = 0;
    push_set->last_cpu_ptr = NULL;
    push_set->last_size = 0;
+   push_set->data_dirty = true;
 }
 
 bool brl_push_descriptor_set_update(struct brl_push_descriptor_set *push_set,

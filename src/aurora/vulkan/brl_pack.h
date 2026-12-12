@@ -37,7 +37,41 @@ struct brl_sync_queue;
 #define BRL_PACK_MAX_DISPATCHES 256u
 #define BRL_PACK_MAX_THREADS (UINT64_C(1) << 28)
 #define BRL_PACK_MAX_STATIC_WORK (UINT64_C(1) << 35)
+/* Observed-duration packing bounds for repeated multi-CB looping submissions.
+ * Firmware compute command timeouts are ~2 s on AGX2/AGX3, so admitting only
+ * whole submissions observed at <= BRL_PACK_OBS_ADMIT_NS (200 ms) keeps ~10x
+ * headroom below timeout even if data-dependent loop trip counts grow between
+ * submits. Because any packet holds a subset of the admitted command buffers,
+ * the whole-submission admission bound (200 ms) is the hard safety limit,
+ * while BRL_PACK_MAX_OBS_NS (32 ms) splits admitted runs using the observed
+ * per-loop average and BRL_PACK_OBS_BACKOFF_NS (150 ms) tightens or resets
+ * monitored packed runs if duration climbs. */
+#define BRL_PACK_MAX_OBS_NS (UINT64_C(32) * 1000000)
+#define BRL_PACK_OBS_ADMIT_NS (UINT64_C(200) * 1000000)
+#define BRL_PACK_OBS_BACKOFF_NS (UINT64_C(150) * 1000000)
+#define BRL_PACK_OBS_SLOTS 8u
 #define BRL_PACK_CDM_TERMINATE_MAX 8u
+
+struct brl_pack_obs_entry {
+   uint64_t hash;
+   uint64_t pending_pt;
+   uint64_t submit_ns;
+   uint64_t obs_per_loop_ns;
+   uint64_t lru_tick;
+   uint32_t cb_count;
+   uint32_t loop_count;
+   bool in_flight_packed;
+};
+
+/* Retires completed observed-duration entries using a point-tagged completion
+ * timestamp: `sig_ns` is used only when `pending_pt <= sig_point` and
+ * `submit_ns < sig_ns <= now_ns`; otherwise `now_ns` is used conservatively so
+ * an untimestamped or stale `signalled_ns` can never under-report duration. */
+void brl_pack_obs_retire_entries(struct brl_pack_obs_entry *entries,
+                                unsigned slot_count, uint32_t *obs_pending,
+                                uint64_t *obs_epoch, uint64_t signalled,
+                                uint64_t sig_point, uint64_t sig_ns,
+                                uint64_t now_ns);
 
 /* One command buffer of a submission, as the planner sees it. */
 struct brl_pack_member {
@@ -45,6 +79,9 @@ struct brl_pack_member {
    const struct brl_cs *cs;
    /* Stream bytes before the terminate. */
    size_t bytes;
+   /* Observed conservative upper-bound duration (ns) for a looping member
+    * from completed queue history; 0 when unobserved (at most one per run). */
+   uint64_t obs_ns;
    /* Synchronization kinds of the stream. */
    uint8_t kinds;
    /* Render (VDM) kinds the stream itself waits for, and per stream kind k
@@ -56,13 +93,27 @@ struct brl_pack_member {
    uint8_t render_tail[BRL_SYNC_NUM_KINDS];
    /* The render subqueue ran work before this command buffer. */
    bool render_ran;
+   /* Pure vkCmdResetQueryPool compute stream (only packs with other
+    * query-reset streams so regular compute packets keep NO_QUERY_ACCESS). */
+   bool query_reset;
+   /* Streamless command buffer (empty or barrier-only) that may bridge two
+    * adjacent compute streams into one packed run without adding stream bytes. */
+   bool empty;
 };
 
 struct brl_pack_limits {
    /* Compute attachments one command may carry. */
    uint32_t max_attachments;
+   /* Per-packet launch count cap; 0 uses BRL_PACK_MAX_DISPATCHES. */
+   uint32_t max_dispatches;
    /* Bytes a packet needs beyond its members' streams. */
    size_t overhead;
+   /* Per-packet static thread-instruction budget; 0 uses
+    * BRL_PACK_MAX_STATIC_WORK. */
+   uint64_t max_static_work;
+   /* Threads of the SCS window an M5 command that drives the intersector
+    * opens (brl_m5_rt_window_threads()); 0 where no command opens one. */
+   uint32_t m5_window_threads;
 };
 
 struct brl_pack_run {
@@ -95,18 +146,41 @@ enum brl_pack_boundary brl_pack_boundary(const struct brl_device *dev);
 size_t brl_pack_cdm_terminate(enum agx_chip chip,
                              uint8_t out[BRL_PACK_CDM_TERMINATE_MAX]);
 
+/* Per-packet static work budget scaled by GPU core count (1x at <=20 cores,
+ * linear up to 4x at >=80 cores) so wall-clock packet duration stays uniform
+ * across small and wide GPUs. */
+uint64_t brl_pack_max_static_work_for_cores(unsigned cores);
+uint64_t brl_pack_max_static_work(const struct brl_device *dev);
+
 bool brl_pack_account_dispatch_work(uint64_t threads, uint64_t instrs,
                                    bool has_loops, uint64_t loop_bound,
                                    uint64_t *work_out);
+
+bool brl_pack_account_dispatch_work_limit(uint64_t threads, uint64_t instrs,
+                                         bool has_loops, uint64_t loop_bound,
+                                         uint64_t max_work, uint64_t *work_out);
 
 bool brl_pack_account_dispatch_work_eff(uint64_t threads, uint64_t instrs,
                                        bool has_loops, uint64_t eff_instrs,
                                        uint64_t *work_out);
 
+bool brl_pack_account_dispatch_work_eff_limit(uint64_t threads, uint64_t instrs,
+                                             bool has_loops,
+                                             uint64_t eff_instrs,
+                                             uint64_t max_work,
+                                             uint64_t *work_out);
+
 bool brl_pack_fusion_fits_run(uint64_t run_work, unsigned run_loops,
                              uint64_t replaced_work, unsigned replaced_loops,
                              uint64_t fused_work, bool fused_loops,
                              uint64_t *new_work_out, unsigned *new_loops_out);
+
+bool brl_pack_fusion_fits_run_limit(uint64_t run_work, unsigned run_loops,
+                                   uint64_t replaced_work,
+                                   unsigned replaced_loops, uint64_t fused_work,
+                                   bool fused_loops, uint64_t max_work,
+                                   uint64_t *new_work_out,
+                                   unsigned *new_loops_out);
 
 /* Whether a member may end with a strong flush without memory scope, as an
  * application barrier at the end of a command buffer leaves it: at every
@@ -132,10 +206,19 @@ bool brl_pack_atomics_choice(bool serial_kernel, const char *opt,
  * participate as producer or consumer in submit-time compute pair fusion. */
 bool brl_compute_pair_stream_eligible(const struct brl_cs *cs);
 
-/* The single compute stream of `cmd` that a packet may copy, or NULL. */
+/* Whether copying bytes to a submission-owned stream preserves alias scope.
+ * Call under the shared alias patch lock when dynamic aliasing is enabled. */
+bool brl_pack_stream_copy_eligible(const struct brl_cs *cs, bool alias_scope);
+
+/* The single compute stream of `cmd` that a packet may pack, or NULL. */
 const struct brl_cs *brl_pack_run_member(const struct brl_device *dev,
                                        const struct brl_cmd_buffer *cmd,
                                        const uint8_t *terminate, bool atomics);
+
+/* Whether `cmd` is a streamless command buffer (empty or barrier-only, with no
+ * events, timestamps, query resets, host flushes, or render-pack fixups) that
+ * may bridge two compute members into a single packed run. */
+bool brl_pack_is_empty_bridge(const struct brl_cmd_buffer *cmd);
 
 /* Fills members[0..n) for the command buffers of a submission to the queue
  * whose synchronization state is `sync`, as brl_pack_plan() takes them, and
@@ -169,8 +252,22 @@ void brl_pack_fold_member(struct brl_cmd_buffer *packet, struct brl_cs *cs,
                          const struct brl_cs *item, bool last,
                          uint8_t *preceding_kinds);
 
+/* Records a bridged streamless command buffer `source` (between two real
+ * members of a packed run) in the packet's synchronization state: its tail
+ * requirements carry out of the packet and into later members of the packet. */
+void brl_pack_fold_empty_member(struct brl_cmd_buffer *packet, struct brl_cs *cs,
+                               const struct brl_cmd_buffer *source,
+                               const uint8_t *preceding_kinds);
+
 /* The packet's stream is its command buffer's latest of every kind. */
 void brl_pack_finish_sync(struct brl_cmd_buffer *packet, struct brl_cs *cs);
+
+/* Updates self-referential sync stream pointers (req[].cut, last[], last_any[],
+ * cs->sync.dep[].cut) from `old_cs` to `cs` after shallow-copying a packed
+ * packet into cache storage. */
+bool brl_pack_cacheable_cmd(const struct brl_cmd_buffer *cmd);
+void brl_pack_relocate_sync(struct brl_cmd_buffer *packet, struct brl_cs *cs,
+                           const struct brl_cs *old_cs);
 
 /* Adds `bo` once to `bos`, the buffers a packed submission keeps alive until
  * it completes (brl_cmd_pending_begin()). A NULL `bo` adds nothing. Returns
@@ -178,7 +275,7 @@ void brl_pack_finish_sync(struct brl_cmd_buffer *packet, struct brl_cs *cs);
 bool brl_pack_add_bo(struct util_dynarray *bos, struct agx_bo *bo);
 
 #define BRL_PACK_FOOTPRINT_MAX_READS 8u
-#define BRL_PACK_FOOTPRINT_MAX_WRITES 6u
+#define BRL_PACK_FOOTPRINT_MAX_WRITES 8u
 #define BRL_PACK_HAZARD_MAX_INTERVALS 64u
 #define BRL_PACK_LIVENESS_MAX_INTERVALS 64u
 

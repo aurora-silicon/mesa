@@ -47,7 +47,7 @@ struct brl_heap_usage {
 };
 
 struct brl_memory_heap {
-   uint64_t size;
+   uint64_t size, allocation_limit;
    /* Point into the physical device's brl_heap_usage. */
    uint64_t *used;
    p_atomic_uint64_t *cached;
@@ -83,9 +83,15 @@ struct brl_physical_device {
    struct drm_asahi_queue_limits queue_limits;
 
    struct vk_sync_type syncobj_sync_type;
+   /* syncobj_sync_type's original operations, see brl_gpu_waits.h. */
+   struct vk_sync_type syncobj_base_type;
    const struct vk_sync_type *sync_types[2];
 
    simple_mtx_t debug_compile_lock;
+
+   /* Lazily initialized NIR library for software FP64 lowering. */
+   struct nir_shader *float64_shader;
+   simple_mtx_t float64_lock;
 
    /* Whether any [SU]SCALED format has sampled-image (or input-attachment)
     * features. Only then can a valid application descriptor carry a nonzero
@@ -96,9 +102,24 @@ struct brl_physical_device {
    /* Set once a device of this GPU creates a sampler whose border colour G17P
     * shaders must emulate (brl_CreateSampler). Shaders compiled before then
     * leave the emulation out and are replaced by emulating twins when bound
-    * (brl_border_twin); the shader cache key carries it. Per physical device
-    * because the cache key is computed from it (brl_hash_graphics_state). */
+    * (brl_border_twin); brl_deserialize_api_shader_impl() eagerly promotes
+    * deferred-twin entries (reusing promoted twins from disk_cache) and rejects
+    * demotions while shaders without border-eligible sampling stay cached. */
    uint32_t border_emulation;
+
+   /* Set once a device of this GPU creates an image view with a non-zero
+    * relative minLod (brl_image_view_init). Shaders compiled before then leave
+    * image-view minLod emulation out and are replaced by emulating twins when
+    * bound (brl_min_lod_twin); brl_deserialize_api_shader_impl() eagerly promotes
+    * deferred-twin entries (reusing promoted twins from disk_cache) and rejects
+    * demotions while shaders without minLod-eligible sampling stay cached. */
+   uint32_t min_lod_emulation;
+
+   /* Set once a device of this GPU creates a sparse-residency buffer
+    * (brl_CreateBuffer). M5 shaders compiled before then leave sparse-buffer
+    * guards out and are replaced by guarded twins when bound or
+    * dispatched/drawn (brl_sparse_bda_twin); the shader cache key carries it. */
+   uint32_t sparse_bda_residency;
 };
 
 VK_DEFINE_HANDLE_CASTS(brl_physical_device, vk.base, VkPhysicalDevice,
@@ -132,8 +153,15 @@ void brl_cache_identity(const uint8_t build_sha[32],
 
 void brl_border_emulation_recall(struct brl_physical_device *pdev);
 void brl_border_emulation_remember(struct brl_physical_device *pdev);
+void brl_min_lod_emulation_recall(struct brl_physical_device *pdev);
+struct brl_instance;
+bool brl_image_view_min_lod_supported(const struct brl_instance *instance,
+                                     enum agx_chip chip);
+void brl_min_lod_emulation_remember(struct brl_physical_device *pdev);
+void brl_sparse_bda_residency_recall(struct brl_physical_device *pdev);
+void brl_sparse_bda_residency_remember(struct brl_physical_device *pdev);
 
-uint64_t brl_get_sysmem_heap_size(struct brl_physical_device *pdev);
+uint64_t brl_get_sysmem_heap_size(struct brl_physical_device *pdev, uint64_t *allocation_limit);
 
 /* Size Borealis's UMA system-memory heap from the kernel's exported memacct
  * admission capacities (drm_asahi_params_global::memory_limit and
@@ -148,8 +176,11 @@ uint64_t brl_get_sysmem_heap_size(struct brl_physical_device *pdev);
  *   heap never exceeds kernel admission (and able to raise the heap above 50%
  *   when driver limits are disabled).
  * - With OS_GPU_HEAP_SIZE_HEURISTIC (0.0f), use kernel_limit_B when non-zero,
- *   or cap at 50% of total_ram_B when kernel_limit_B is 0 (both driver limits
- *   disabled, legacy 600-byte kernels, and virtio) to avoid swapping.
+ *   else all of total_ram_B (both driver limits disabled, legacy 600-byte
+ *   kernels, and virtio). The heap is the memory a device can address, not
+ *   what it can get: VK_EXT_memory_budget's heapBudget follows free memory,
+ *   and the kernel refuses what the system or the client's memory cgroup
+ *   cannot back.
  */
 static inline uint64_t
 brl_resolve_uma_sysmem_heap(uint64_t total_ram_B, float driconf_pct,
@@ -182,7 +213,7 @@ brl_resolve_uma_sysmem_heap(uint64_t total_ram_B, float driconf_pct,
    } else if (kernel_limit_B > 0) {
       heap_B = ROUND_DOWN_TO(MIN2(kernel_limit_B, total_ram_B), 1ull << 20);
    } else {
-      heap_B = ROUND_DOWN_TO(total_ram_B / 2, 1ull << 20);
+      heap_B = total_aligned_B;
    }
 
    if (percent_out) {

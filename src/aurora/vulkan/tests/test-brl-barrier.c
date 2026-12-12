@@ -5,6 +5,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "brl_barrier.h"
 
 #define BIT(r) (1u << BRL_BARRIER_SPLIT_##r)
@@ -675,14 +676,553 @@ test_local_read(void)
          0);
 }
 
-int
-main(void)
+/* Which draws read their own depth/stencil attachment through the
+ * input-attachment map (brl_select_fbl_fs() then draws the zs_self_dep twin). */
+static void
+test_local_read_zs_loop(void)
 {
+   /* The emulate_msrtss read pass: colours 0..2 and depth/stencil at index 3,
+    * read by a shader whose local read was prepared for indices 0..3. */
+   check("zs loop: mapped depth index the shader reads",
+         brl_local_read_zs_aspect_read(true, true, 3, 0xf), 1);
+   /* Its _no_ds_read variant maps depth to 3 but reads only colours. */
+   check("zs loop: mapped depth index the shader does not read",
+         brl_local_read_zs_aspect_read(true, true, 3, 0x7), 0);
+   check("zs loop: highest index of the mask",
+         brl_local_read_zs_aspect_read(true, true, 7, 0x80), 1);
+   /* A prepared shader reads no input attachment without an index, so the
+    * default depth/stencil mapping (an index beyond the mask) is not read. */
+   check("zs loop: unindexed mapping, prepared shader",
+         brl_local_read_zs_aspect_read(true, true, 0xfe, 0xff), 0);
+   /* Without a prepared mask the shader may read any input attachment. */
+   check("zs loop: unindexed mapping, unknown reads",
+         brl_local_read_zs_aspect_read(true, true, 0xfe, 0), 1);
+   check("zs loop: indexed mapping, unknown reads",
+         brl_local_read_zs_aspect_read(true, true, 3, 0), 1);
+   /* A render pass maps depth/stencil only when the subpass also reads it. */
+   check("zs loop: aspect not mapped",
+         brl_local_read_zs_aspect_read(true, false, 3, 0), 0);
+   check("zs loop: aspect not in the pass",
+         brl_local_read_zs_aspect_read(false, true, 3, 0xf), 0);
+}
+
+
+static void
+test_pure_compute_ssbo(void)
+{
+   const VkPipelineStageFlags2 cs = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkAccessFlags2 sw = VK_ACCESS_2_SHADER_WRITE_BIT;
+   const VkAccessFlags2 srw =
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+
+   VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = sw,
+      .dstStageMask = cs,
+      .dstAccessMask = srw,
+   };
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   check("pure_ssbo: compute memory barrier admitted",
+         brl_dependency_is_pure_compute_ssbo(&dep), 1);
+
+   mb.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+   check("pure_ssbo: memory barrier with NONE srcStage rejected",
+         brl_dependency_is_pure_compute_ssbo(&dep), 0);
+   mb.srcStageMask = cs;
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
+   check("pure_ssbo: memory barrier with NONE dstStage rejected",
+         brl_dependency_is_pure_compute_ssbo(&dep), 0);
+   mb.dstStageMask = cs;
+   mb.dstAccessMask = VK_ACCESS_2_UNIFORM_READ_BIT;
+   check("pure_ssbo: uniform read access rejected",
+         brl_dependency_is_pure_compute_ssbo(&dep), 0);
+   mb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+   check("pure_ssbo: sampled read access rejected",
+         brl_dependency_is_pure_compute_ssbo(&dep), 0);
+   mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+   check("pure_ssbo: broad MEMORY_READ rejected",
+         brl_dependency_is_pure_compute_ssbo(&dep), 0);
+
+   VkBufferMemoryBarrier2 bb = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = cs,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+   };
+   dep = (VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &bb,
+   };
+   check("pure_ssbo: local buffer barrier (IGNORED) admitted",
+         brl_dependency_is_pure_compute_ssbo(&dep), 1);
+
+   bb.srcQueueFamilyIndex = 0;
+   bb.dstQueueFamilyIndex = 0;
+   check("pure_ssbo: local buffer barrier (same queue) admitted",
+         brl_dependency_is_pure_compute_ssbo(&dep), 1);
+
+   /* Ownership release to VK_QUEUE_FAMILY_EXTERNAL (dstScope NONE). */
+   bb.srcQueueFamilyIndex = 0;
+   bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+   bb.srcStageMask = cs;
+   bb.srcAccessMask = sw;
+   bb.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
+   bb.dstAccessMask = VK_ACCESS_2_NONE;
+   check("pure_ssbo: ownership release to EXTERNAL rejected",
+         brl_dependency_is_pure_compute_ssbo(&dep), 0);
+
+   /* Ownership acquire from VK_QUEUE_FAMILY_EXTERNAL (srcScope NONE). */
+   bb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+   bb.dstQueueFamilyIndex = 0;
+   bb.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+   bb.srcAccessMask = VK_ACCESS_2_NONE;
+   bb.dstStageMask = cs;
+   bb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+   check("pure_ssbo: ownership acquire from EXTERNAL rejected",
+         brl_dependency_is_pure_compute_ssbo(&dep), 0);
+
+   /* Cross-queue transfer even with COMPUTE on both scopes. */
+   bb.srcQueueFamilyIndex = 0;
+   bb.dstQueueFamilyIndex = 1;
+   bb.srcStageMask = cs;
+   bb.srcAccessMask = sw;
+   bb.dstStageMask = cs;
+   bb.dstAccessMask = srw;
+   check("pure_ssbo: cross-queue buffer transfer rejected",
+         brl_dependency_is_pure_compute_ssbo(&dep), 0);
+
+   /* EXTERNAL == EXTERNAL or FOREIGN == FOREIGN rejected. */
+   bb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+   bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+   check("pure_ssbo: EXTERNAL queue family rejected",
+         brl_dependency_is_pure_compute_ssbo(&dep), 0);
+
+   bb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+   bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+   check("pure_ssbo: FOREIGN queue family rejected",
+         brl_dependency_is_pure_compute_ssbo(&dep), 0);
+
+   /* Image barrier alongside pure buffer barrier rejected. */
+   bb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+   bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+   VkImageMemoryBarrier2 ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = sw,
+      .dstStageMask = cs,
+      .dstAccessMask = srw,
+   };
+   dep.imageMemoryBarrierCount = 1;
+   dep.pImageMemoryBarriers = &ib;
+   check("pure_ssbo: image barrier present rejected",
+         brl_dependency_is_pure_compute_ssbo(&dep), 0);
+}
+
+static void
+check_reason_name_oob(void)
+{
+   const char *at_count = brl_barrier_split_reason_name(BRL_BARRIER_SPLIT_COUNT);
+   check("reason_name: BRL_BARRIER_SPLIT_COUNT returns unknown",
+         at_count && strcmp(at_count, "unknown") == 0, 1);
+
+   const char *neg1 =
+      brl_barrier_split_reason_name((enum brl_barrier_split_reason)-1);
+   check("reason_name: -1 returns unknown",
+         neg1 && strcmp(neg1, "unknown") == 0, 1);
+
+   const char *neg_far =
+      brl_barrier_split_reason_name((enum brl_barrier_split_reason)-100000000);
+   check("reason_name: far negative returns unknown",
+         neg_far && strcmp(neg_far, "unknown") == 0, 1);
+}
+
+static void
+check_external_access(void)
+{
+   struct brl_barrier_state ro = {0};
+   const VkAccessFlags2 external_bits[] = {
+      VK_ACCESS_2_TRANSFER_READ_BIT,
+      VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      VK_ACCESS_2_HOST_READ_BIT,
+      VK_ACCESS_2_HOST_WRITE_BIT,
+   };
+
+   for (unsigned i = 0; i < sizeof(external_bits) / sizeof(external_bits[0]); ++i) {
+      VkMemoryBarrier2 mb =
+         memory(FRAG, 0, VK_PIPELINE_STAGE_2_NONE, external_bits[i]);
+      VkDependencyInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      check("external dst_access forces COMPUTE_TRANSFER split",
+            brl_barrier_classify(&info, &ro), BIT(COMPUTE_TRANSFER));
+
+      mb = memory(VK_PIPELINE_STAGE_2_NONE, external_bits[i], FRAG, 0);
+      check("external src_access forces COMPUTE_TRANSFER split",
+            brl_barrier_classify(&info, &ro), BIT(COMPUTE_TRANSFER));
+   }
+}
+
+static void
+check_external_queue_family(void)
+{
+   struct brl_barrier_state ro = {0};
+   const uint32_t qfs[] = {
+      VK_QUEUE_FAMILY_EXTERNAL,
+      VK_QUEUE_FAMILY_FOREIGN_EXT,
+   };
+
+   for (unsigned i = 0; i < sizeof(qfs) / sizeof(qfs[0]); ++i) {
+      VkBufferMemoryBarrier2 bb = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = FRAG,
+         .dstStageMask = FRAG,
+         .srcQueueFamilyIndex = qfs[i],
+         .dstQueueFamilyIndex = qfs[i],
+      };
+      VkDependencyInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bb,
+      };
+      check("external/foreign same-qf buffer barrier sets OWNERSHIP",
+            brl_barrier_classify(&info, &ro), BIT(OWNERSHIP));
+
+      VkImageMemoryBarrier2 ib = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = FRAG,
+         .dstStageMask = FRAG,
+         .image = (VkImage)(uintptr_t)42,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .srcQueueFamilyIndex = qfs[i],
+         .dstQueueFamilyIndex = qfs[i],
+      };
+      info.bufferMemoryBarrierCount = 0;
+      info.pBufferMemoryBarriers = NULL;
+      info.imageMemoryBarrierCount = 1;
+      info.pImageMemoryBarriers = &ib;
+      check("external/foreign same-qf image barrier sets OWNERSHIP",
+            brl_barrier_classify(&info, &ro), BIT(OWNERSHIP));
+   }
+}
+
+static void
+check_classify_null_args(void)
+{
+   struct brl_barrier_state ro = {0};
+   VkDependencyInfo empty = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+   };
+
+   bool used_lr = true;
+   check("classify(NULL, state) fails closed with UNKNOWN",
+         brl_barrier_classify_ex(NULL, &ro, &used_lr), BIT(UNKNOWN));
+   check("classify(NULL, state) clears used_local_read", used_lr, 0);
+
+   used_lr = true;
+   check("classify(info, NULL) fails closed with UNKNOWN",
+         brl_barrier_classify_ex(&empty, NULL, &used_lr), BIT(UNKNOWN));
+   check("classify(info, NULL) clears used_local_read", used_lr, 0);
+}
+
+static void
+check_classify_null_arrays(void)
+{
+   struct brl_barrier_state ro = {0};
+   VkDependencyInfo info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = NULL,
+   };
+   check("classify NULL pMemoryBarriers fails closed with UNKNOWN",
+         brl_barrier_classify(&info, &ro), BIT(UNKNOWN));
+
+   info = (VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = NULL,
+   };
+   check("classify NULL pBufferMemoryBarriers fails closed with UNKNOWN",
+         brl_barrier_classify(&info, &ro), BIT(UNKNOWN));
+
+   info = (VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = NULL,
+   };
+   check("classify NULL pImageMemoryBarriers fails closed with UNKNOWN",
+         brl_barrier_classify(&info, &ro), BIT(UNKNOWN));
+
+   VkImageMemoryBarrier2 ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = FRAG,
+      .dstStageMask = FRAG,
+      .image = (VkImage)(uintptr_t)42,
+      .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+   };
+   struct brl_barrier_state missing_atts = {
+      .attachment_count = 1,
+      .attachments = NULL,
+   };
+   info = (VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &ib,
+   };
+   check("classify NULL state->attachments fails closed with UNKNOWN",
+         (brl_barrier_classify(&info, &missing_atts) & BIT(UNKNOWN)) != 0, 1);
+
+   ib.image = VK_NULL_HANDLE;
+   VkImage att = VK_NULL_HANDLE;
+   struct brl_barrier_state null_slot = {
+      .attachment_count = 1,
+      .attachments = &att,
+   };
+   check("classify VK_NULL_HANDLE image barrier fails closed with UNKNOWN",
+         (brl_barrier_classify(&info, &null_slot) & BIT(UNKNOWN)) != 0, 1);
+}
+
+static void
+check_pure_ssbo_flags(void)
+{
+   const VkPipelineStageFlags2 cs = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = cs,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyFlags bad_flags[] = {
+      VK_DEPENDENCY_BY_REGION_BIT,
+      VK_DEPENDENCY_DEVICE_GROUP_BIT,
+      VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT,
+      1u << 31,
+   };
+
+   for (unsigned i = 0; i < sizeof(bad_flags) / sizeof(bad_flags[0]); ++i) {
+      VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .dependencyFlags = bad_flags[i],
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      check("pure_ssbo: non-zero dependencyFlags rejected",
+            brl_dependency_is_pure_compute_ssbo(&dep), 0);
+   }
+}
+
+static void
+check_pure_ssbo_null_arrays(void)
+{
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = NULL,
+   };
+   check("pure_ssbo: NULL pMemoryBarriers rejected",
+         brl_dependency_is_pure_compute_ssbo(&dep), 0);
+
+   dep = (VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = NULL,
+   };
+   check("pure_ssbo: NULL pBufferMemoryBarriers rejected",
+         brl_dependency_is_pure_compute_ssbo(&dep), 0);
+}
+
+static void
+test_compute_stream_ssbo(void)
+{
+   const VkPipelineStageFlags2 cs = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 cs_gfx =
+      cs | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+
+   VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = cs,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   check("compute_stream_ssbo: compute-only SSBO barrier admitted",
+         brl_dependency_is_compute_stream_ssbo(&dep), 1);
+
+   mb.srcStageMask = cs_gfx;
+   mb.dstStageMask = cs_gfx;
+   mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   mb.dstAccessMask =
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   check("compute_stream_ssbo: compute + graphics shader stages admitted",
+         brl_dependency_is_compute_stream_ssbo(&dep), 1);
+
+   mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+   check("compute_stream_ssbo: broad SHADER_READ admitted (deferred image flush)",
+         brl_dependency_is_compute_stream_ssbo(&dep), 1);
+
+   mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+   mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+   check("compute_stream_ssbo: broad SHADER_WRITE admitted (deferred image flush)",
+         brl_dependency_is_compute_stream_ssbo(&dep), 1);
+   mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+
+   mb.dstAccessMask = VK_ACCESS_2_UNIFORM_READ_BIT;
+   check("compute_stream_ssbo: UNIFORM_READ admitted (G17P CProg+UBO coherent)",
+         brl_dependency_is_compute_stream_ssbo(&dep), 1);
+
+   mb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+   check("compute_stream_ssbo: SHADER_SAMPLED_READ admitted (deferred image flush)",
+         brl_dependency_is_compute_stream_ssbo(&dep), 1);
+
+   mb.srcStageMask = cs | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                     VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+                     VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                     VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                     VK_PIPELINE_STAGE_2_COPY_BIT |
+                     VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+                     VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                     VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+                     VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+   mb.dstStageMask = mb.srcStageMask;
+   mb.srcAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                      VK_ACCESS_2_TRANSFER_READ_BIT |
+                      VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                      VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+   mb.dstAccessMask = mb.srcAccessMask | VK_ACCESS_2_INDEX_READ_BIT |
+                      VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                      VK_ACCESS_2_UNIFORM_READ_BIT;
+   check("compute_stream_ssbo: D3D12-style compute+indirect+copy+gfx+RT+AS barrier admitted",
+         brl_dependency_is_compute_stream_ssbo(&dep), 1);
+
+   mb.srcStageMask = cs_gfx;
+   mb.dstStageMask = cs_gfx;
+   mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   mb.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+   check("compute_stream_ssbo: INDIRECT_COMMAND_READ admitted (deferred flush)",
+         brl_dependency_is_compute_stream_ssbo(&dep), 1);
+
+   mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+   check("compute_stream_ssbo: TRANSFER_READ admitted (deferred flush)",
+         brl_dependency_is_compute_stream_ssbo(&dep), 1);
+
+   mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+   mb.dstStageMask = cs | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   check("compute_stream_ssbo: DRAW_INDIRECT stage admitted (deferred flush)",
+         brl_dependency_is_compute_stream_ssbo(&dep), 1);
+
+   mb.dstStageMask = cs | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+   check("compute_stream_ssbo: TRANSFER stage admitted (deferred flush)",
+         brl_dependency_is_compute_stream_ssbo(&dep), 1);
+
+   mb.dstStageMask = cs_gfx;
+   mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+   check("compute_stream_ssbo: MEMORY_READ rejected",
+         brl_dependency_is_compute_stream_ssbo(&dep), 0);
+
+   mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+   check("compute_stream_ssbo: HOST_READ rejected",
+         brl_dependency_is_compute_stream_ssbo(&dep), 0);
+
+   mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+   mb.dstStageMask = cs | VK_PIPELINE_STAGE_2_HOST_BIT;
+   check("compute_stream_ssbo: HOST stage rejected",
+         brl_dependency_is_compute_stream_ssbo(&dep), 0);
+
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   check("compute_stream_ssbo: ALL_COMMANDS stage rejected",
+         brl_dependency_is_compute_stream_ssbo(&dep), 0);
+
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   check("compute_stream_ssbo: missing COMPUTE_SHADER rejected",
+         brl_dependency_is_compute_stream_ssbo(&dep), 0);
+
+   VkImageMemoryBarrier2 ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = cs,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   mb.dstStageMask = cs;
+   dep.imageMemoryBarrierCount = 1;
+   dep.pImageMemoryBarriers = &ib;
+   check("compute_stream_ssbo: image barrier present rejected",
+         brl_dependency_is_compute_stream_ssbo(&dep), 0);
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc > 1) {
+      if (strcmp(argv[1], "--check-reason-name-oob") == 0)
+         check_reason_name_oob();
+      else if (strcmp(argv[1], "--check-external-access") == 0)
+         check_external_access();
+      else if (strcmp(argv[1], "--check-external-queue-family") == 0)
+         check_external_queue_family();
+      else if (strcmp(argv[1], "--check-classify-null-args") == 0)
+         check_classify_null_args();
+      else if (strcmp(argv[1], "--check-classify-null-arrays") == 0)
+         check_classify_null_arrays();
+      else if (strcmp(argv[1], "--check-pure-ssbo-flags") == 0)
+         check_pure_ssbo_flags();
+      else if (strcmp(argv[1], "--check-pure-ssbo-null-arrays") == 0)
+         check_pure_ssbo_null_arrays();
+      else {
+         fprintf(stderr, "unknown check: %s\n", argv[1]);
+         return 2;
+      }
+      printf("brl_barrier %s: %u checks, %u failures\n", argv[1], tests,
+             failures);
+      return failures ? EXIT_FAILURE : EXIT_SUCCESS;
+   }
+
    test_scopes();
    test_sides_and_writes();
    test_read_only_attachments();
    test_resources_and_fallbacks();
    test_local_read();
+   test_local_read_zs_loop();
+   test_pure_compute_ssbo();
+   test_compute_stream_ssbo();
+   check_reason_name_oob();
+   check_external_access();
+   check_external_queue_family();
+   check_classify_null_args();
+   check_classify_null_arrays();
+   check_pure_ssbo_flags();
+   check_pure_ssbo_null_arrays();
    printf("brl_barrier: %u checks, %u failures\n", tests, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

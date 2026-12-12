@@ -133,7 +133,7 @@ brl_cmd_bo_create(struct brl_cmd_pool *pool, enum brl_cmd_bo_type type,
     * buffers reuse already-resident pages without adding per-draw work. */
    if (agx_chip_native_or_m5(dev->dev.chip)) {
       memset(bo->map, 0, bo->bo->size);
-      if (brl_g17p_cached_cmd_memory(&dev->dev))
+      if (flags & AGX_BO_WRITEBACK)
          util_flush_range(bo->map, bo->bo->size);
    }
 
@@ -322,6 +322,7 @@ brl_cmd_pool_alloc_span(struct brl_cmd_pool *pool, enum brl_cmd_slab_class class
       .addr = addr,
       .alias = owner->alias ? owner->alias + (addr - owner->bo->va->addr) : 0,
       .size = size,
+      .used_size = 0,
    };
    *ptr = (struct agx_ptr){
       .gpu = addr,
@@ -343,6 +344,11 @@ brl_cmd_pool_alloc_bo_span(struct brl_cmd_pool *pool, enum brl_cmd_bo_type type,
       if (bo->size == size) {
          list_del(&bo->link);
          pool->num_free_spans[type][bucket]--;
+         bo->used_size = 0;
+         bo->dirty_start = 0;
+         bo->dirty_end = 0;
+         bo->stream_only = false;
+         bo->stream_linked = false;
          *bo_out = bo;
          return VK_SUCCESS;
       }
@@ -424,6 +430,7 @@ brl_cmd_pool_alloc_vdm_span(struct brl_cmd_pool *pool, uint64_t size,
          &pool->free_vdm_spans, struct brl_vdm_allocation, link);
       list_del(&span->link);
       pool->num_free_vdm_spans--;
+      span->used_size = 0;
       *ptr = (struct agx_ptr){
          .gpu = span->addr,
          .cpu = span->slab->map
@@ -451,6 +458,7 @@ brl_cmd_pool_free_vdm_span(struct brl_cmd_pool *pool,
    if (allocation->slab->class == BRL_CMD_SLAB_VDM &&
        allocation->size == BRL_G17P_VDM_UPLOAD_CHUNK_SIZE &&
        pool->num_free_vdm_spans < max_free) {
+      allocation->used_size = 0;
       list_add(&allocation->link, &pool->free_vdm_spans);
       pool->num_free_vdm_spans++;
       return;
@@ -516,6 +524,7 @@ brl_CreateCommandPool(VkDevice _device,
       return result;
    }
 
+   list_inithead(&pool->dirty_cmds);
    for (enum brl_cmd_bo_type type = 0; type < BRL_CMD_BO_TYPE_COUNT; ++type) {
       list_inithead(&pool->free_bos[type]);
       pool->num_free_bos[type] = 0;
@@ -530,6 +539,7 @@ brl_CreateCommandPool(VkDevice _device,
    pool->num_free_vdm_spans = 0;
    list_inithead(&pool->free_cs);
    pool->num_free_cs = 0;
+   pool->num_free_push_sets = 0;
 
    *pCmdPool = brl_cmd_pool_to_handle(pool);
 
@@ -578,6 +588,12 @@ brl_cmd_pool_destroy_bos(struct brl_cmd_pool *pool)
    }
    list_inithead(&pool->free_cs);
    pool->num_free_cs = 0;
+
+   for (uint32_t i = 0; i < pool->num_free_push_sets; ++i) {
+      vk_free(&pool->vk.alloc, pool->free_push_sets[i]);
+      pool->free_push_sets[i] = NULL;
+   }
+   pool->num_free_push_sets = 0;
 }
 
 VkResult
@@ -592,6 +608,11 @@ brl_cmd_pool_alloc_bo(struct brl_cmd_pool *pool, enum brl_cmd_bo_type type,
 
    if (bo) {
       list_del(&bo->link);
+      bo->used_size = 0;
+      bo->dirty_start = 0;
+      bo->dirty_end = 0;
+      bo->stream_only = false;
+      bo->stream_linked = false;
       *bo_out = bo;
       return VK_SUCCESS;
    }
@@ -604,18 +625,17 @@ brl_cmd_pool_free_bo_list(struct brl_cmd_pool *pool, enum brl_cmd_bo_type type,
                          struct list_head *bos)
 {
    const struct brl_device *dev = brl_cmd_pool_device(pool);
-   /* Under virtio every BO is an external object, which the host kernel locks
-    * on every submit: a pool hoarding hundreds of idle BOs slows all submits. */
-   const unsigned max_free =
-      agx_chip_native_or_m5(dev->dev.chip) &&
-         type == BRL_CMD_BO_MAIN && !dev->dev.is_virtio
-         ? BRL_G17P_CMD_POOL_MAIN_BO_MAX
-         : BRL_CMD_POOL_BO_MAX;
+   const unsigned max_free = brl_cmd_pool_bo_cache_max(&dev->dev, type);
    const unsigned max_free_spans =
       brl_cmd_pool_span_cache_max(&dev->dev, type);
 
    list_for_each_entry_safe(struct brl_cmd_bo, bo, bos, link) {
       list_del(&bo->link);
+      bo->used_size = 0;
+      bo->dirty_start = 0;
+      bo->dirty_end = 0;
+      bo->stream_only = false;
+      bo->stream_linked = false;
       if (bo->span) {
          const enum brl_cmd_span_bucket bucket =
             brl_cmd_span_bucket_for_size(bo->size);
@@ -629,7 +649,9 @@ brl_cmd_pool_free_bo_list(struct brl_cmd_pool *pool, enum brl_cmd_bo_type type,
          brl_cmd_bo_destroy(brl_cmd_pool_device(pool),
                            &pool->vk.alloc, bo);
       } else {
-         list_addtail(&bo->link, &pool->free_bos[type]);
+         /* LIFO keeps the hottest CPU-cached/TLB-warm BOs at the head,
+          * matching free_spans, free_ioto_spans, free_vdm_spans and free_cs. */
+         list_add(&bo->link, &pool->free_bos[type]);
          pool->num_free_bos[type]++;
       }
    }
@@ -650,6 +672,53 @@ brl_DestroyCommandPool(VkDevice _device, VkCommandPool commandPool,
    vk_free2(&device->vk.alloc, pAllocator, pool);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL
+brl_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
+                    VkCommandPoolResetFlags flags)
+{
+   VK_FROM_HANDLE(brl_device, dev, _device);
+   VK_FROM_HANDLE(brl_cmd_pool, pool, commandPool);
+
+   const bool release_resources =
+      (flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) != 0;
+   const VkCommandBufferResetFlags cb_flags =
+      release_resources ? VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT : 0;
+
+   brl_device_quiesce_lost_submissions(dev);
+
+   bool reaped = false;
+   if (!release_resources) {
+      list_for_each_entry_safe(struct brl_cmd_buffer, cmd,
+                               &pool->dirty_cmds, dirty_link) {
+         if (!reaped) {
+            brl_cmd_pending_reap(dev);
+            reaped = true;
+         }
+         brl_reset_cmd_buffer_quiesced(cmd, cb_flags, true);
+      }
+      assert(list_is_empty(&pool->dirty_cmds));
+      return VK_SUCCESS;
+   }
+
+   list_for_each_entry_safe(struct vk_command_buffer, vk_cmd,
+                            &pool->vk.command_buffers, pool_link) {
+      struct brl_cmd_buffer *cmd =
+         container_of(vk_cmd, struct brl_cmd_buffer, vk);
+
+      if (!reaped) {
+         brl_cmd_pending_reap(dev);
+         reaped = true;
+      }
+      brl_reset_cmd_buffer_quiesced(cmd, cb_flags, true);
+   }
+   assert(list_is_empty(&pool->dirty_cmds));
+
+   vk_command_pool_trim(&pool->vk, 0);
+   brl_cmd_pool_destroy_bos(pool);
+
+   return VK_SUCCESS;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 brl_TrimCommandPool(VkDevice device, VkCommandPool commandPool,
                    VkCommandPoolTrimFlags flags)
@@ -661,15 +730,26 @@ brl_TrimCommandPool(VkDevice device, VkCommandPool commandPool,
 }
 
 void
-brl_cmd_pool_clean_vdm(const struct brl_vdm_allocation *allocation)
+brl_cmd_pool_clean_vdm_range(const struct brl_vdm_allocation *allocation,
+                            size_t size)
 {
    const struct brl_vdm_slab *slab = allocation->slab;
-   if (!slab->map)
+   if (!slab->map || !size)
       return;
+   const size_t clean_size = MIN2(size, (size_t)allocation->size);
    util_flush_range_no_fence(
       (uint8_t *)slab->map + (allocation->addr - slab->bo->va->addr),
-      allocation->size);
+      clean_size);
 }
+
+void
+brl_cmd_pool_clean_vdm(const struct brl_vdm_allocation *allocation)
+{
+   brl_cmd_pool_clean_vdm_range(allocation, allocation->size);
+}
+
+#define BRL_CMD_PENDING_INLINE_BOS 4u
+#define BRL_CMD_PENDING_FREE_MAX   16u
 
 /* Driver-owned buffers are pinned independently by each submission. */
 struct brl_cmd_pending {
@@ -690,7 +770,14 @@ struct brl_cmd_pending {
    uint64_t point;
 
    unsigned count;
-   struct agx_bo *bos[];
+   /* True when this fixed-size struct uses only inline storage and may be
+    * returned to dev->cmd_pending_free after release. */
+   bool pooled;
+   uint32_t inline_signal;
+   uint32_t inline_unknown;
+   bool inline_succeeded;
+   struct agx_bo **bos;
+   struct agx_bo *inline_bos[BRL_CMD_PENDING_INLINE_BOS];
 };
 
 void
@@ -699,6 +786,8 @@ brl_cmd_pending_init(struct brl_device *dev)
    simple_mtx_init(&dev->cmd_pending_lock, mtx_plain);
    list_inithead(&dev->cmd_pending_queues);
    list_inithead(&dev->cmd_pending_failed);
+   list_inithead(&dev->cmd_pending_free);
+   dev->cmd_pending_free_count = 0;
    list_inithead(&dev->cmd_lost_bos);
    list_inithead(&dev->cmd_lost_spans);
    list_inithead(&dev->cmd_lost_large_bos);
@@ -723,7 +812,17 @@ brl_cmd_pending_release(struct brl_device *dev, struct brl_cmd_pending *p,
    for (unsigned i = 0; i < p->chunks; ++i)
       drmSyncobjDestroy(dev->dev.fd, p->signals[i]);
 
-   vk_free(&dev->vk.alloc, p->signals);
+   if (p->pooled && !teardown && dev->cmd_pending_ready) {
+      simple_mtx_lock(&dev->cmd_pending_lock);
+      if (dev->cmd_pending_free_count < BRL_CMD_PENDING_FREE_MAX) {
+         list_add(&p->link, &dev->cmd_pending_free);
+         dev->cmd_pending_free_count++;
+         simple_mtx_unlock(&dev->cmd_pending_lock);
+         return;
+      }
+      simple_mtx_unlock(&dev->cmd_pending_lock);
+   }
+
    vk_free(&dev->vk.alloc, p);
 }
 
@@ -803,23 +902,56 @@ brl_cmd_pending_poll(struct brl_device *dev, struct brl_cmd_pending *p, bool wai
 /* A queue's submissions are in timeline order, and a reached timeline point
  * means every timeline signal up to it has happened. Check the queue's
  * submissions oldest first and stop at the first one past the reached point.
- * The point only skips the wait: each submission's own syncobjs are still
- * read before its memory is released. Fences on the timeline can signal out
- * of order, so an unfinished submission can hold back finished ones behind
- * it; once it has done so for a while, a few of them are also polled on each
- * reap. Finished work behind several long-running submissions stays pinned
- * until those finish. Called with cmd_pending_lock held.
+ * When the kernel's VM status mirror is mapped and clean (0), a single-chunk
+ * submission whose point is reached completed without error and can be reaped
+ * without per-syncobj ExportSyncFile + SYNC_IOC_FILE_INFO + close syscalls.
+ * Multi-chunk submissions, lost devices, and non-zero mirror words fall back
+ * to per-syncobj polling. Fences on the timeline can signal out of order, so
+ * an unfinished submission can hold back finished ones behind it; once it has
+ * done so for a while, a few of them are also polled on each reap. Finished
+ * work behind several long-running submissions stays pinned until those
+ * finish. Called with cmd_pending_lock held.
  */
 static void
 brl_cmd_pending_reap_queue(struct brl_device *dev, struct brl_queue *queue,
-                          struct list_head *ready)
+                          struct list_head *ready,
+                          const struct brl_queue *cached_queue,
+                          bool *cached_valid, uint64_t *cached_done)
 {
-   uint64_t reached = 0;
-   if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &reached, 1))
-      reached = 0;
-
    struct brl_cmd_pending *oldest =
       list_first_entry(&queue->cmd_pending, struct brl_cmd_pending, link);
+   struct brl_cmd_pending *newest =
+      list_last_entry(&queue->cmd_pending, struct brl_cmd_pending, link);
+
+   const uint64_t query_point = cached_queue ? oldest->point : newest->point;
+
+   uint64_t reached = p_atomic_read(&queue->drm.signalled_value);
+   if (cached_queue == queue && cached_valid && *cached_valid) {
+      reached = MAX2(reached, *cached_done);
+   } else if (reached < query_point) {
+      uint64_t queried = 0;
+      if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &queried, 1) == 0) {
+         brl_queue_note_signalled(queue, queried);
+         reached = MAX2(reached, queried);
+         if (cached_queue == queue && cached_valid && cached_done) {
+            *cached_done = reached;
+            *cached_valid = true;
+         }
+      }
+   }
+
+   /* The kernel stores any sticky VM error into vm_status_mirror before
+    * signalling that job's fence (brl_init_vm_status_mirror()). An acquire load
+    * after observing the reached timeline point guarantees every single-chunk
+    * submission up to `reached` completed without error, avoiding three
+    * syscalls (ExportSyncFile + SYNC_IOC_FILE_INFO + close) per retired
+    * submission. Any non-zero error word, lost device, or multi-chunk
+    * submission falls back to per-syncobj polling. */
+   const bool vm_clean =
+      dev->vm_status_mirror.word != NULL &&
+      !vk_device_is_lost_no_report(&dev->vk) &&
+      __atomic_load_n(dev->vm_status_mirror.word, __ATOMIC_ACQUIRE) == 0;
+
    if (oldest->point <= reached)
       queue->cmd_stalled = 0;
    else if (queue->cmd_stalled < BRL_CMD_STALL_REAPS)
@@ -834,7 +966,12 @@ brl_cmd_pending_reap_queue(struct brl_device *dev, struct brl_queue *queue,
       if (!signalled && !polls)
          break;
 
-      switch (brl_cmd_pending_poll(dev, p, !signalled)) {
+      const enum brl_cmd_pending_state state =
+         (signalled && vm_clean && p->chunks == 1 && p->attempted == 1)
+            ? BRL_PENDING_SUCCEEDED
+            : brl_cmd_pending_poll(dev, p, !signalled);
+
+      switch (state) {
       case BRL_PENDING_BUSY:
          if (!signalled)
             polls--;
@@ -860,7 +997,9 @@ brl_cmd_pending_reap_queue(struct brl_device *dev, struct brl_queue *queue,
 }
 
 void
-brl_cmd_pending_reap(struct brl_device *dev)
+brl_cmd_pending_reap_cached(struct brl_device *dev,
+                           const struct brl_queue *cached_queue,
+                           bool *cached_valid, uint64_t *cached_done)
 {
    /* Meta command pools can be destroyed during device-init failure. Skip the
     * device lock when no driver-owned pending submissions are active. */
@@ -873,7 +1012,8 @@ brl_cmd_pending_reap(struct brl_device *dev)
    simple_mtx_lock(&dev->cmd_pending_lock);
    list_for_each_entry_safe(struct brl_queue, queue, &dev->cmd_pending_queues,
                             cmd_link)
-      brl_cmd_pending_reap_queue(dev, queue, &ready);
+      brl_cmd_pending_reap_queue(dev, queue, &ready, cached_queue, cached_valid,
+                                cached_done);
    simple_mtx_unlock(&dev->cmd_pending_lock);
 
    /* Releasing a span takes vdm.lock; never do it under the pending lock. */
@@ -883,40 +1023,95 @@ brl_cmd_pending_reap(struct brl_device *dev)
    }
 }
 
+void
+brl_cmd_pending_reap(struct brl_device *dev)
+{
+   brl_cmd_pending_reap_cached(dev, NULL, NULL, NULL);
+}
+
 VkResult
 brl_cmd_pending_begin(struct brl_device *dev, unsigned chunks,
                      struct agx_bo *const *extra_bos, unsigned extra_bo_count,
+                     struct brl_queue *reap_queue, bool *reap_done_valid,
+                     uint64_t *reap_done, bool already_reaped,
                      struct brl_cmd_pending **out)
 {
    *out = NULL;
-   brl_cmd_pending_reap(dev);
+   if (!already_reaped)
+      brl_cmd_pending_reap_cached(dev, reap_queue, reap_done_valid, reap_done);
 
-   size_t count = extra_bo_count;
-   if (count > (SIZE_MAX - sizeof(struct brl_cmd_pending)) /
-                  sizeof(struct agx_bo *))
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   const bool can_pool =
+      chunks == 1 && extra_bo_count <= BRL_CMD_PENDING_INLINE_BOS;
+   struct brl_cmd_pending *p = NULL;
 
-   struct brl_cmd_pending *p =
-      vk_zalloc(&dev->vk.alloc, sizeof(*p) + count * sizeof(p->bos[0]), 8,
-                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-   if (!p)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-
-   /* The polling scratch and success flags share the handle allocation. */
-   p->signals = vk_zalloc(&dev->vk.alloc,
-                          (size_t)chunks * (2 * sizeof(uint32_t) + sizeof(bool)),
-                          8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-   if (!p->signals) {
-      vk_free(&dev->vk.alloc, p);
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (can_pool) {
+      simple_mtx_lock(&dev->cmd_pending_lock);
+      if (!list_is_empty(&dev->cmd_pending_free)) {
+         p = list_first_entry(&dev->cmd_pending_free, struct brl_cmd_pending,
+                              link);
+         list_del(&p->link);
+         dev->cmd_pending_free_count--;
+      }
+      if (p) {
+         p->chunks = 0;
+         p->attempted = 0;
+         p->point = 0;
+         p->count = 0;
+         p->pooled = true;
+         p->inline_signal = 0;
+         p->inline_unknown = 0;
+         p->inline_succeeded = false;
+         p->signals = &p->inline_signal;
+         p->unknown = &p->inline_unknown;
+         p->succeeded = &p->inline_succeeded;
+         p->bos = p->inline_bos;
+         if (dev->cmd_syncobj_count)
+            p->signals[p->chunks++] =
+               dev->cmd_syncobjs[--dev->cmd_syncobj_count];
+      }
+      simple_mtx_unlock(&dev->cmd_pending_lock);
    }
-   p->unknown = p->signals + chunks;
-   p->succeeded = (bool *)(p->unknown + chunks);
 
-   simple_mtx_lock(&dev->cmd_pending_lock);
-   while (p->chunks < chunks && dev->cmd_syncobj_count)
-      p->signals[p->chunks++] = dev->cmd_syncobjs[--dev->cmd_syncobj_count];
-   simple_mtx_unlock(&dev->cmd_pending_lock);
+   if (!p) {
+      const size_t bos_bytes =
+         extra_bo_count > BRL_CMD_PENDING_INLINE_BOS
+            ? (size_t)extra_bo_count * sizeof(struct agx_bo *)
+            : 0;
+      const size_t per_chunk = 2 * sizeof(uint32_t) + sizeof(bool);
+      if (extra_bo_count > (SIZE_MAX - sizeof(*p)) / sizeof(struct agx_bo *) ||
+          (chunks > 1 &&
+           (size_t)chunks > (SIZE_MAX - sizeof(*p) - bos_bytes) / per_chunk))
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+      const size_t sync_bytes = chunks > 1 ? (size_t)chunks * per_chunk : 0;
+      p = vk_zalloc(&dev->vk.alloc, sizeof(*p) + bos_bytes + sync_bytes, 8,
+                    VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!p)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+      uint8_t *tail = (uint8_t *)(p + 1);
+      if (bos_bytes) {
+         p->bos = (struct agx_bo **)tail;
+         tail += bos_bytes;
+      } else {
+         p->bos = p->inline_bos;
+      }
+      if (chunks > 1) {
+         p->signals = (uint32_t *)tail;
+         p->unknown = p->signals + chunks;
+         p->succeeded = (bool *)(p->unknown + chunks);
+      } else {
+         p->signals = &p->inline_signal;
+         p->unknown = &p->inline_unknown;
+         p->succeeded = &p->inline_succeeded;
+      }
+      p->pooled = can_pool;
+
+      simple_mtx_lock(&dev->cmd_pending_lock);
+      while (p->chunks < chunks && dev->cmd_syncobj_count)
+         p->signals[p->chunks++] = dev->cmd_syncobjs[--dev->cmd_syncobj_count];
+      simple_mtx_unlock(&dev->cmd_pending_lock);
+   }
 
    for (; p->chunks < chunks; ++p->chunks) {
       if (drmSyncobjCreate(dev->dev.fd, 0, &p->signals[p->chunks])) {
@@ -944,6 +1139,15 @@ brl_cmd_pending_signal(struct brl_cmd_pending *p)
 {
    assert(p->attempted < p->chunks);
    return p->signals[p->attempted++];
+}
+
+/* The kernel refused the submission's first ioctl and took none of it
+ * (brl_drm_submit_refusal()): its signal syncobj and memory were never used. */
+void
+brl_cmd_pending_untried(struct brl_cmd_pending *p)
+{
+   if (p)
+      p->attempted = 0;
 }
 
 /* Called by the queue's serialized submission, after its last ioctl. */
@@ -988,17 +1192,6 @@ brl_cmd_pending_end(struct brl_device *dev, struct brl_cmd_pending *p,
 
    if (release)
       brl_cmd_pending_release(dev, p, false);
-}
-
-static bool
-brl_device_lost_or_vm_error(struct brl_device *dev)
-{
-   if (unlikely(vk_device_is_lost_no_report(&dev->vk)))
-      return true;
-
-   return unlikely(dev->vm_status_mirror.word &&
-                   __atomic_load_n(dev->vm_status_mirror.word,
-                                   __ATOMIC_ACQUIRE) != 0);
 }
 
 /* Transfer recording ownership to the device if Vulkan or the kernel reports
@@ -1080,6 +1273,13 @@ brl_cmd_pending_finish(struct brl_device *dev)
       list_del(&p->link);
       brl_cmd_pending_release(dev, p, true);
    }
+
+   list_for_each_entry_safe(struct brl_cmd_pending, p,
+                            &dev->cmd_pending_free, link) {
+      list_del(&p->link);
+      vk_free(&dev->vk.alloc, p);
+   }
+   dev->cmd_pending_free_count = 0;
 
    list_for_each_entry_safe(struct brl_cmd_bo, bo, &dev->cmd_lost_bos, link) {
       list_del(&bo->link);

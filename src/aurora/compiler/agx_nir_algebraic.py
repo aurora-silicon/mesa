@@ -39,7 +39,7 @@ for s in [8, 16, 32, 64]:
           ('ishr',
            ('ishl', 'value', ('isub', ('isub', 32, 'bits'), ('iand', 'offset', s - 1))),
            ('isub', 32, 'bits')))),
- 
+
         (('ubitfield_extract', f'value@{s}', 'offset', 'bits(is_not_const)'),
          ('iand',
           ('ushr', 'value', ('iand', 'offset', s - 1)),
@@ -167,6 +167,22 @@ lower_f2bf_rtne = [
                 ('iadd', ('iadd', a, 0x7fff), ('iand', ('ushr', a, 16), 1))))),
 ]
 
+# Exact bf16 -> f32 widening (zero-pad low 16 bits), used when f2bf stays native
+# in NIR instead of running the shared lower_bfloat16_conversions rule.
+lower_bf2f = [
+    (('bf2f', 'a@16'), ('pack_32_2x16_split', 0, a)),
+]
+
+# Lower scalarized bfloat16 dot-product multiply/FMA ops (emitted from
+# nir_op_bfdot* by nir_lower_alu_to_scalar) to exact FP32 arithmetic wrapped in
+# bf2f/f2bf, which then follows the target encoding's bf2f/f2bf lowering.
+lower_bf_alu = [
+    (('bfmul', 'a@16', 'b@16'),
+     ('f2bf', ('fmul', ('bf2f', a), ('bf2f', b)))),
+    (('bffma', 'a@16', 'b@16', 'c@16'),
+     ('f2bf', ('ffma', ('bf2f', a), ('bf2f', b), ('bf2f', c)))),
+]
+
 lower_selects = []
 for T, sizes, one in [('f', [16, 32], 1.0),
                       ('i', [8, 16, 32], 1),
@@ -288,11 +304,24 @@ for start in range(32):
          ('extr_agx', a, b, start, 0)),
     ])
 
+# ushr uses only the low 5 bits of its count (SM5 semantics), and the main
+# nir_opt_algebraic has already stripped explicit masks on that basis. Fuse to
+# ubfe, not ubitfield_extract: ubfe is defined to take its offset and width
+# modulo 32, which is exactly ushr's behaviour, so the fused form cannot be
+# poisoned by a later pass reasoning about an out-of-range bitfield_extract.
+#
+# The hardware is the part that does not wrap: bfeil reads zero for an offset
+# >= 32, and lower_sm5_shift runs after this pass, so a ushr consumed here is
+# never masked by it. Keep an explicit modulo unless the count is a constant
+# already in range; it costs nothing, because it CSEs with the mask the shader
+# had before the fusion.
 fuse_ubfe = []
 for bits in range(1, 32):
     fuse_ubfe.extend([
-        (('iand', ('ushr', 'a@32', b), (1 << bits) - 1),
-         ('ubitfield_extract', a, b, bits))
+        (('iand', ('ushr', 'a@32', '#b(is_ult_32)'), (1 << bits) - 1),
+         ('ubfe', a, b, bits)),
+        (('iand', ('ushr', 'a@32', 'b(is_not_const)'), (1 << bits) - 1),
+         ('ubfe', a, ('iand', b, 31), bits)),
     ])
 
 fold_byte_swap = [
@@ -347,6 +376,8 @@ for s in range(1, 5):
         (imsub(a, b, ('ishl(is_used_once)', c, s)), ('imsubshl_agx', a, b, c, s)),
 
         # The above but after the below shift lowering
+        (('iadd', a, ('imadshl_agx(is_used_once)', 0, 1, c, s)), iaddshl(a, c, s)),
+        (('isub', a, ('imadshl_agx(is_used_once)', 0, 1, c, s)), isubshl(a, c, s)),
         (imad(a, b, ('imadshl_agx(is_used_once)', 0, 1, c, s)), ('imadshl_agx', a, b, c, s)),
         (imsub(a, b, ('imadshl_agx(is_used_once)', 0, 1, c, s)), ('imsubshl_agx', a, b, c, s)),
 
@@ -397,6 +428,14 @@ cleanup_amul = [
    # We depending on simplifying this.
    (('iadd', a, 0), a),
 ]
+
+# Word/element index from byte offset: (x >> s) * 2^s == x & ~((1 << s) - 1).
+# Exact in both 32-bit and 64-bit arithmetic (never overflows 32 bits) and lets
+# nir_opt_algebraic push the mask past aligned constant adds so CSE shares one
+# masked base across ByteAddressBuffer / structured buffer field reads.
+for s in range(1, 32):
+    cleanup_amul.append((('amul', ('ushr', 'a@32', s), 1 << s),
+                         ('iand', a, (~((1 << s) - 1)) & 0xffffffff)))
 
 fuse_lea = []
 
@@ -496,6 +535,8 @@ lower_lea = [
 fold_pixel_coord = [
     (('f2u32', ('fadd', ('u2f32', 'a@16'), 0.5)), ('u2u32', a)),
     (('f2i32', ('fadd', ('u2f32', 'a@16'), 0.5)), ('u2u32', a)),
+    (('f2u32_sat', ('fadd', ('u2f32', 'a@16'), 0.5)), ('u2u32', a)),
+    (('f2i32_sat', ('fadd', ('u2f32', 'a@16'), 0.5)), ('u2u32', a)),
 ]
 
 # AGX_G17P_EXTRACT16_BFE: nir_opt_algebraic turns `x >> 16` into
@@ -592,6 +633,9 @@ for conv in ['i2f32', 'i2f16']:
          (conv, ('u2u8', a))),
         ((conv, ('ishr', ('ishl', ('u2u32', 'a@16'), 16), 24)),
          (conv, ('u2u8', ('ushr', a, 8)))),
+        # nir_opt_algebraic canonicalizes ishl(u2u32(a@16), 16) to this.
+        ((conv, ('ishr', ('pack_32_2x16_split', 0, 'a@16'), 24)),
+         (conv, ('u2u8', ('ushr', a, 8)))),
         ((conv, ('ishr', ('ishl', 'a@32', 24), 24)),
          (conv, ('u2u8', ('unpack_32_2x16_split_x', a)))),
         ((conv, ('ishr', ('ishl', 'a@32', 16), 24)),
@@ -622,6 +666,14 @@ fold_ubyte_to_float = [
 ]
 
 # |a - b| of two unsigned bytes: their 16-bit differences a - b and b - a are
+# opt_selects hoists single-use negations out of select trees so the final
+# negation can fold into a downstream add, but it runs after
+# nir_opt_algebraic_late, which is what forms isub. Fold it here: a separate
+# ineg costs a zero and a subtract on AGX3, the isub is one instruction.
+fold_ineg_add = [
+    (('iadd', a, ('ineg', b)), ('isub', a, b)),
+]
+
 # |a - b| and 2^16 - |a - b| > 255 (or both 0), so the smaller one is the
 # magnitude. Two independent 16-bit subtracts and an unsigned minimum replace
 # the widened subtract, its negation and the signed maximum.
@@ -650,6 +702,12 @@ def u8_absdiff():
 reassoc_const_offsets = [
     (('ineg@32', ('iadd@32(is_used_once)', 'a(is_not_const)', '#c')),
      ('iadd', ('ineg', a), ('ineg', c))),
+    (('iadd@32', ('iadd@32', 'a(is_not_const)', '#c'), ('ineg', ('iadd@32', 'b(is_not_const)', '#d'))),
+     ('iadd', ('isub', a, b), ('isub', c, d))),
+    (('iadd@32', 'a(is_not_const)', ('ineg', ('iadd@32', 'b(is_not_const)', '#d'))),
+     ('iadd', ('isub', a, b), ('ineg', d))),
+    (('iadd@32', ('iadd@32', 'a(is_not_const)', '#c'), ('ineg', 'b(is_not_const)')),
+     ('iadd', ('isub', a, b), c)),
     (('iadd@32', ('iadd@32(is_used_once)', 'a(is_not_const)', '#c'), ('iadd@32(is_used_once)', 'b(is_not_const)', '#d')),
      ('iadd', ('iadd', a, b), ('iadd', c, d))),
     (('iadd@32', ('iadd@32(is_used_once)', 'a(is_not_const)', '#c'), 'b(is_not_const)'),
@@ -662,11 +720,61 @@ reassoc_const_offsets = [
      ('iadd', ('isub', a, b), c)),
 ]
 
+# Drop aligned addends under low-bit masks ((a + b) & (2^k - 1) == b & (2^k - 1)
+# when (a & (2^k - 1)) == 0) and merge sums of disjoint masks of the same value
+# ((x & m1) + (x & m2) == x & (m1 | m2)). Collapses redundant byte-in-word
+# shared/buffer address splits before imad fusion.
+fold_aligned_masks = [
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_2)', 'b@32'), 1), ('iand', 'b', 1)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_4)', 'b@32'), 3), ('iand', 'b', 3)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_8)', 'b@32'), 7), ('iand', 'b', 7)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_16)', 'b@32'), 15), ('iand', 'b', 15)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_32)', 'b@32'), 31), ('iand', 'b', 31)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_64)', 'b@32'), 63), ('iand', 'b', 63)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_128)', 'b@32'), 127), ('iand', 'b', 127)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_256)', 'b@32'), 255), ('iand', 'b', 255)),
+    (('ishl', ('ushr', 'a@32(agx_is_multiple_of_4)', 2), 1), ('ushr', 'a', 1)),
+    (('iand', ('ushr', 'a@32(agx_is_multiple_of_4)', 1), 0xfffffffe), ('ushr', 'a', 1)),
+    (('ishl', ('ushr', 'a@32(agx_is_multiple_of_2)', 1), 1), 'a'),
+    (('ishl', ('ushr', 'a@32(agx_is_multiple_of_4)', 2), 2), 'a'),
+    (('iand', ('iand', 'x@32', '#c'), '#d'), ('iand', 'x', ('iand', c, d))),
+    (('iand', 'x@32', 0xffffffff), 'x'),
+    (('iadd(agx_iadd_disjoint_masks)', ('iand', 'x@32', '#c'), ('iand', 'x@32', '#d')),
+     ('iand', 'x', ('ior', c, d))),
+    (('iadd(agx_iadd_disjoint_masks_nested)', ('iand', 'x@32', '#c'),
+      ('iadd', 'a@32', ('iand', 'x@32', '#d'))),
+     ('iadd', 'a', ('iand', 'x', ('ior', c, d)))),
+]
+
 m5_narrow_to_float = [
     (('i2f32', ('u2u32', 'a@8')), ('u2f32', a)),
     (('u2f32', ('u2u32', 'a@8')), ('u2f32', a)),
     (('i2f32', ('u2u32', 'a@16')), ('u2f32', a)),
     (('u2f32', ('u2u32', 'a@16')), ('u2f32', a)),
+    (('u2f32', ('iand', ('u2u32', 'a@16'), '#c(agx_is_non_byte_mask16)')),
+     ('u2f32', ('iand@16', 'a', ('u2u16', 'c')))),
+    (('i2f32', ('iand', ('u2u32', 'a@16'), '#c(agx_is_non_byte_mask16)')),
+     ('u2f32', ('iand@16', 'a', ('u2u16', 'c')))),
+    (('u2f32', ('ushr', ('u2u32', 'a@16'), '#k(agx_is_shift_1_to_15)')),
+     ('u2f32', ('ushr@16', 'a', 'k'))),
+    (('i2f32', ('ushr', ('u2u32', 'a@16'), '#k(agx_is_shift_1_to_15)')),
+     ('u2f32', ('ushr@16', 'a', 'k'))),
+    (('u2f32', ('ubitfield_extract(agx_is_top_bits_ubfe16)', ('u2u32', 'a@16'), '#o', '#b')),
+     ('u2f32', ('ushr@16', 'a', 'o'))),
+    (('i2f32', ('ubitfield_extract(agx_is_top_bits_ubfe16)', ('u2u32', 'a@16'), '#o', '#b')),
+     ('u2f32', ('ushr@16', 'a', 'o'))),
+]
+
+# A hand-written flush of a denormal operand to a zero of the same sign, as
+# Kyty's GCN translation emits before transcendentals. G17P's fp32 arithmetic,
+# transcendentals and comparisons flush denormal operands themselves (measured:
+# rcp, rsqrt, sqrt, log2, exp2, fmul, fadd, ffma and flt of 2^-127 behave as of
+# +0, with or without a flush-to-zero execution mode), so the flush is redundant
+# when only such instructions read it.
+drop_operand_flushes = [
+    (('bcsel(agx_only_read_by_flushing_alu)',
+      ('ult', ('iand', 'a@32', 0x7fffffff), 0x800000),
+      ('iand', a, 0x80000000), a), a),
 ]
 
 def main():
@@ -806,9 +914,63 @@ agx_u8_absdiff_uses_match(const nir_alu_instr *instr)
           list_is_singular(&neg->def.uses) &&
           list_length(&delta->def.uses) == 2;
 }
+
+/* Whether every read of the value is by an fp32 instruction measured to flush
+ * a denormal operand on G17P, possibly through selects. */
+static bool
+agx_only_read_by_flushing_alu_impl(const nir_alu_instr *instr, unsigned depth)
+{
+   if (depth > 4)
+      return false;
+
+   nir_foreach_use_including_if(src, &instr->def) {
+      if (nir_src_is_if(src))
+         return false;
+      nir_instr *user = nir_src_use_instr(src);
+      if (user->type != nir_instr_type_alu)
+         return false;
+      const nir_alu_instr *alu = nir_instr_as_alu(user);
+      unsigned index = (nir_alu_src *)container_of(src, nir_alu_src, src) -
+                       alu->src;
+      switch (alu->op) {
+      case nir_op_bcsel:
+         if (index == 0 || !agx_only_read_by_flushing_alu_impl(alu, depth + 1))
+            return false;
+         break;
+      case nir_op_frcp:
+      case nir_op_frsq:
+      case nir_op_fsqrt:
+      case nir_op_flog2:
+      case nir_op_fexp2:
+      case nir_op_fmul:
+      case nir_op_fadd:
+      case nir_op_ffma:
+      case nir_op_flt:
+      case nir_op_fge:
+      case nir_op_feq:
+      case nir_op_fneu:
+         if (alu->def.bit_size != 32 && alu->op != nir_op_flt &&
+             alu->op != nir_op_fge && alu->op != nir_op_feq &&
+             alu->op != nir_op_fneu)
+            return false;
+         break;
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
+{
+   return agx_only_read_by_flushing_alu_impl(instr, 0);
+}
 """)
 
     print(nir_algebraic.AlgebraicPass("agx_nir_cleanup_amul", cleanup_amul).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_drop_operand_flushes",
+                                      drop_operand_flushes).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_lea", fuse_lea).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_lea", lower_lea).render())
 
@@ -817,12 +979,18 @@ agx_u8_absdiff_uses_match(const nir_alu_instr *instr)
                                       lower_selects).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_f2bf_rtne",
                                       lower_f2bf_rtne).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_lower_bf2f",
+                                      lower_bf2f).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_lower_bf_alu",
+                                      lower_bf_alu).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_avoid_square_overflow",
                                       avoid_square_overflow).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_selects",
                                       opt_selects).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_pixel_coord",
                                       fold_pixel_coord).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_fold_ineg_add",
+                                      fold_ineg_add).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_extract16_bfe",
                                       fold_extract16_bfe).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_doubled_add",
@@ -839,12 +1007,29 @@ agx_u8_absdiff_uses_match(const nir_alu_instr *instr)
                                       m5_narrow_to_float).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_reassoc_const_offsets",
                                       reassoc_const_offsets).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_fold_aligned_masks",
+                                      fold_aligned_masks).render())
+    # nir_opt_idiv_const lowers signed idiv(a, 2^k) to
+    # imul(imin(imax(a, -1), 1), ushr(iabs(a), k)), which takes 9 AGX ops.
+    # Fold to the exact 3- or 4-op sign-bias shift (bit-exact for all int32_t,
+    # including INT32_MIN).
+    fold_signed_pow2_idiv = []
+    for k in range(1, 31):
+        bias = ('ushr', 'a', 31) if k == 1 else ('ushr', ('ishr', 'a', 31), 32 - k)
+        repl = ('ishr', ('iadd', 'a', bias), k)
+        for sign in (('imin', ('imax', 'a@32', -1), 1),
+                     ('imax', ('imin', 'a@32', 1), -1)):
+            fold_signed_pow2_idiv += [
+                (('imul@32', sign, ('ushr', ('iabs', 'a@32'), k)), repl),
+            ]
+
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_algebraic_late",
                                       fuse_extr + fuse_ubfe +
                                       fuse_imad + ixor_bcsel +
                                       fold_aligned_bounds + fold_byte_swap +
                                       fold_selected_f2i32 +
-                                      opt_flrp_contract).render())
+                                      opt_flrp_contract +
+                                      fold_signed_pow2_idiv).render())
 
 
 if __name__ == '__main__':

@@ -554,6 +554,8 @@ get_cpu_topology(bool zen)
    }
    free(caps);
    util_cpu_caps.nr_big_cpus = num_big_cpus;
+   if (num_big_cpus && num_big_cpus < util_cpu_caps.max_cpus)
+      util_cpu_caps.big_cpu_capacity = MIN2(big_cap / 2, UINT16_MAX);
 #endif
 
 #if DETECT_ARCH_X86 || DETECT_ARCH_X86_64
@@ -860,6 +862,12 @@ _util_cpu_detect_once(void)
 
    util_cpu_caps.max_cpus = total_cpus;
    util_cpu_caps.num_cpu_mask_bits = align(total_cpus, 32);
+
+   if (!util_get_current_thread_affinity(util_cpu_caps.initial_affinity_mask,
+                                         util_cpu_caps.num_cpu_mask_bits)) {
+      memset(util_cpu_caps.initial_affinity_mask, 0xff,
+             sizeof(util_cpu_caps.initial_affinity_mask));
+   }
 
    /* Make the fallback cacheline size nonzero so that it can be
     * safely passed to align().

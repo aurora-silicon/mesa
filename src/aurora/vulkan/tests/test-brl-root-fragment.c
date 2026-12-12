@@ -73,7 +73,7 @@ select_and_check_size(struct brl_graphics_state *fresh,
                       uint32_t required_size, bool memo, bool shadow)
 {
    CHECK(fresh_select(fresh, reads, required_size) ==
-         brl_agx3_fragment_root_select(cached, reads, required_size, memo,
+         brl_agx3_fragment_root_select(cached, reads, 0, required_size, memo,
                                       shadow));
    CHECK(fresh->fs_root == cached->fs_root);
    CHECK(fresh->fs_root_cpu == cached->fs_root_cpu);
@@ -384,7 +384,139 @@ main(void)
       brl_root_mark_push_dirty(d);
       CHECK(!brl_root_launch_current(d, true) && !brl_root_push_only_dirty(d));
       CHECK(fast_draw_root(d, true) == FAST_ROOT_UPLOAD);
+
+      /* Generalized bypass tracking: dynbuf slots, VB base/clamp, push dword
+       * ranges, and combinations stay bypassable until BRL_ROOT_DIRTY_OTHER,
+       * and brl_root_reads_ignore_dirty() rejects any shader that observes a
+       * dirty category, dynbuf slot, or push constant dword. */
+      brl_root_mark_clean(d);
+      CHECK(!brl_root_bypass_dirty(d));
+      CHECK(brl_root_reads_ignore_dirty(0xff, UINT64_MAX, UINT64_MAX, d));
+
+      brl_root_mark_dynbuf_dirty(d, BITFIELD64_BIT(0));
+      CHECK(brl_root_dirty(d) && !brl_root_push_only_dirty(d) &&
+            brl_root_bypass_dirty(d));
+      CHECK(brl_root_reads_ignore_dirty(0, BITFIELD64_BIT(1), 0, d));
+      CHECK(brl_root_reads_ignore_dirty(BRL_ROOT_READS_PUSH | BRL_ROOT_READS_VERTEX_INPUT,
+                                       BITFIELD64_BIT(1), UINT64_MAX, d));
+      CHECK(!brl_root_reads_ignore_dirty(0, BITFIELD64_BIT(0), 0, d));
+      CHECK(!brl_root_reads_ignore_dirty(BRL_ROOT_READS_DYNAMIC_BUFFERS, 0, 0, d));
+      CHECK(!brl_root_reads_ignore_dirty(BRL_ROOT_READS_ADDRESS, 0, 0, d));
+
+      brl_root_mark_bypass_launched(d);
+      CHECK(brl_root_launch_current(d, true));
+      CHECK(!brl_root_launch_current(d, false));
+
+      /* Accumulating a second dynbuf slot preserves slot 0 and clears launch. */
+      brl_root_mark_dynbuf_dirty(d, BITFIELD64_BIT(1));
+      CHECK(!brl_root_launch_current(d, true));
+      CHECK(brl_root_bypass_dirty(d));
+      CHECK(!brl_root_reads_ignore_dirty(0, BITFIELD64_BIT(0), 0, d));
+      CHECK(!brl_root_reads_ignore_dirty(0, BITFIELD64_BIT(1), 0, d));
+      CHECK(brl_root_reads_ignore_dirty(0, BITFIELD64_BIT(2), 0, d));
+
+      /* Fine-grained push constant dword ranges: a push at [0, 8) (dwords 0..1)
+       * does not disturb a shader reading only dword 2, while overlapping
+       * dwords or an unknown push mask (0) are rejected. */
+      brl_root_mark_clean(d);
+      brl_root_mark_push_dirty_range(d, 0, 8);
+      CHECK(brl_root_bypass_dirty(d));
+      CHECK(d->root_change.push_dirty_dwords == (BITFIELD64_BIT(0) | BITFIELD64_BIT(1)));
+      CHECK(brl_root_reads_ignore_dirty(BRL_ROOT_READS_PUSH, 0, BITFIELD64_BIT(2), d));
+      CHECK(!brl_root_reads_ignore_dirty(BRL_ROOT_READS_PUSH, 0, BITFIELD64_BIT(0), d));
+      CHECK(!brl_root_reads_ignore_dirty(BRL_ROOT_READS_PUSH, 0, BITFIELD64_BIT(1), d));
+      CHECK(!brl_root_reads_ignore_dirty(BRL_ROOT_READS_PUSH, 0, 0, d));
+      brl_root_mark_push_dirty_range(d, 8, 4);
+      CHECK(!brl_root_reads_ignore_dirty(BRL_ROOT_READS_PUSH, 0, BITFIELD64_BIT(2), d));
+      CHECK(brl_root_reads_ignore_dirty(BRL_ROOT_READS_PUSH, 0, BITFIELD64_BIT(3), d));
+
+      /* Adding VB base/clamp and push stays bypassable for non-observing FS. */
+      brl_root_mark_vb_dirty(d, true, false);
+      brl_root_mark_push_dirty(d);
+      CHECK(brl_root_bypass_dirty(d));
+      CHECK(brl_root_reads_ignore_dirty(0, BITFIELD64_BIT(2), 0, d));
+      CHECK(!brl_root_reads_ignore_dirty(BRL_ROOT_READS_VERTEX_INPUT, 0, 0, d));
+      CHECK(!brl_root_reads_ignore_dirty(BRL_ROOT_READS_PUSH, 0, BITFIELD64_BIT(3), d));
+
+      /* Any OTHER mutation disables bypass and cannot be undone by bypass marks. */
+      brl_root_mark_dirty(d);
+      CHECK(!brl_root_bypass_dirty(d));
+      CHECK(!brl_root_reads_ignore_dirty(0, 0, 0, d));
+      brl_root_mark_dynbuf_dirty(d, BITFIELD64_BIT(0));
+      brl_root_mark_vb_dirty(d, true, true);
+      CHECK(!brl_root_bypass_dirty(d));
+      brl_root_mark_clean(d);
+      CHECK(!brl_root_dirty(d) && d->root_change.dynbuf_dirty_mask == 0 &&
+            d->root_change.push_dirty_dwords == 0);
+
+      /* Non-bypassable root DMA spans (e.g. draw.attrib_strides[], sets[]) are
+       * disjoint from the four bypass-dirtyable regions, while spans touching
+       * push[], dynamic_buffers[], attrib_base[], or attrib_clamps[] overlap. */
+      const uint64_t stride_off = brl_root_descriptor_offset(draw.attrib_strides);
+      CHECK(!brl_root_span_overlaps_bypassable(stride_off, stride_off + 4));
+      CHECK(!brl_root_span_overlaps_bypassable(
+         brl_root_descriptor_offset(sets),
+         brl_root_descriptor_offset(sets) + 64));
+      CHECK(brl_root_span_overlaps_bypassable(
+         brl_root_descriptor_offset(push),
+         brl_root_descriptor_offset(push) + 8));
+      CHECK(brl_root_span_overlaps_bypassable(
+         brl_root_descriptor_offset(dynamic_buffers),
+         brl_root_descriptor_offset(dynamic_buffers) + 16));
+      CHECK(brl_root_span_overlaps_bypassable(
+         brl_root_descriptor_offset(draw.attrib_base),
+         brl_root_descriptor_offset(draw.attrib_base) + 8));
+      CHECK(brl_root_span_overlaps_bypassable(
+         brl_root_descriptor_offset(draw.attrib_clamps),
+         brl_root_descriptor_offset(draw.attrib_clamps) + 4));
       free(d);
+   }
+
+   /* Constant-offset dynamic-buffer reads are compared slot by slot where
+    * the roots are compared in place (CPU-cached roots, !use_shadow): a
+    * fragment shader reading only slot 4 keeps fs_root when only slot 0 (a
+    * vertex-stage per-draw uniform buffer) changes, adopts the new root when
+    * slot 4 changes, and the positive memo never vouches for another slot.
+    * Where the caller relies on the snapshots, which leave the dynamic
+    * buffers out, such a shader always follows the current root. */
+   for (unsigned in_place = 0; in_place < 2; ++in_place) {
+      const bool use_shadow = !in_place;
+      memset(cached, 0, sizeof(*cached));
+      memset(&source, 0, sizeof(source));
+      source.dynamic_buffers[0] =
+         (struct brl_buffer_address){.base_addr = 0x10000, .size = 256};
+      source.dynamic_buffers[4] =
+         (struct brl_buffer_address){.base_addr = 0x40000, .size = 256};
+      source.dynamic_buffers[5] =
+         (struct brl_buffer_address){.base_addr = 0x50000, .size = 256};
+      publish(fresh, cached, &gpu[0], &source, 6, 0x1000, true);
+      CHECK(brl_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(4), 0,
+                                         true, use_shadow) == 0x1000);
+
+      /* Slot 0 changes: a shader reading slot 4 keeps 0x1000 in place. */
+      source.dynamic_buffers[0].base_addr = 0x10100;
+      publish(fresh, cached, &gpu[1], &source, 6, 0x2000, true);
+      CHECK(brl_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(4), 0,
+                                         true, use_shadow) ==
+            (in_place ? 0x1000 : 0x2000));
+      /* A shader reading slot 0 adopts 0x2000, memo or not. */
+      CHECK(brl_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(0), 0,
+                                         true, use_shadow) == 0x2000);
+
+      /* Slot 5 changes: slot 4 readers keep 0x2000, slot 5 readers adopt. */
+      source.dynamic_buffers[5].base_addr = 0x50200;
+      publish(fresh, cached, &gpu[2], &source, 6, 0x3000, true);
+      CHECK(brl_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(4), 0,
+                                         true, use_shadow) ==
+            (in_place ? 0x2000 : 0x3000));
+      CHECK(brl_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(5), 0,
+                                         true, use_shadow) == 0x3000);
+
+      /* A non-constant index (the opaque class) always adopts. */
+      source.dynamic_buffers[0].base_addr = 0x10200;
+      publish(fresh, cached, &gpu[3], &source, 6, 0x4000, true);
+      CHECK(brl_agx3_fragment_root_select(cached, BRL_ROOT_READS_DYNAMIC_BUFFERS,
+                                         0, 0, true, use_shadow) == 0x4000);
    }
 
    printf("root fragment: %" PRIu64 " checks passed\n", checks);

@@ -9,6 +9,7 @@
 #include <strings.h>
 
 #include "util/bitscan.h"
+#include "util/u_atomic.h"
 #include "util/u_debug.h"
 #include "util/macros.h"
 #include "brl_cmd_buffer.h"
@@ -35,12 +36,14 @@
  *   (agx_chip_cdm_wide_visibility()) and AGX3's 4-byte terminate; boundaries
  *   upgrade the trailing barrier in place, subject to the same planner work
  *   and max_attachments caps.
- * - G16 and G17P (HAL200) streams pack where the caches are qualified
- *   (!brl_cdm_caches_pending()). On G17P, whose caches are tagged by virtual
- *   address, brl_pack_runs() passes brl_cdm_alias_scope(dev) to the boundary
- *   and tail flushes so aliased mappings get the memory-scoped form. G17A,
- *   whose caches are still pending (brl_cdm_caches_pending()), keeps no
- *   boundary.
+ * - G16, G17P (HAL200), and non-M5 HAL300 (G18G) streams pack where the
+ *   caches are qualified (!brl_cdm_caches_pending()). On G17P, whose caches
+ *   are tagged by virtual address, brl_pack_runs() passes brl_cdm_alias_scope(dev)
+ *   to the boundary and tail flushes so aliased mappings get the memory-scoped
+ *   form. G18G launches each end in an inline flags=5 strong flush and
+ *   brl_pack_runs() caps runs at BRL_G18_BATCH_LAUNCHES while combining
+ *   g18_compute_resources. G17A, whose caches are still pending
+ *   (brl_cdm_caches_pending()), keeps no boundary.
  */
 static size_t
 brl_pack_cdm_terminate_size(enum agx_chip chip)
@@ -68,6 +71,9 @@ brl_pack_cdm_terminate(enum agx_chip chip,
    static_assert(AGX3_CDM_STREAM_TERMINATE_SIZE <= BRL_PACK_CDM_TERMINATE_MAX,
                  "AGX3 CDM terminate fits in BRL_PACK_CDM_TERMINATE_MAX");
 
+   if (!out)
+      return 0;
+
    switch (agx_chip_command_stream_generation(chip)) {
    case AGX_CS_GENERATION_AGX2: {
       uint32_t words[BRL_PACK_CDM_TERMINATE_MAX / sizeof(uint32_t)];
@@ -91,6 +97,9 @@ brl_pack_cdm_terminate(enum agx_chip chip,
 enum brl_pack_boundary
 brl_pack_boundary(const struct brl_device *dev)
 {
+   if (!dev)
+      return BRL_PACK_BOUNDARY_NONE;
+
    const enum agx_chip chip = dev->dev.chip;
    if (agx_chip_g17_m5(chip)) {
       return (dev->dev.params.features &
@@ -104,6 +113,7 @@ brl_pack_boundary(const struct brl_device *dev)
    case AGX_CS_GENERATION_G15:
       return BRL_PACK_BOUNDARY_STRONG_FLUSH;
    case AGX_CS_GENERATION_HAL200:
+   case AGX_CS_GENERATION_HAL300:
       return !brl_cdm_caches_pending(dev) ? BRL_PACK_BOUNDARY_STRONG_FLUSH
                                          : BRL_PACK_BOUNDARY_NONE;
    default:
@@ -122,6 +132,8 @@ brl_pack_admits_strong_tail(enum brl_pack_boundary boundary)
 static bool
 brl_pack_parse_bool(const char *opt, bool dfault)
 {
+   if (!opt)
+      return dfault;
    if (!strcasecmp(opt, "off"))
       return false;
    if (!strcasecmp(opt, "on"))
@@ -150,16 +162,68 @@ brl_compute_pair_stream_eligible(const struct brl_cs *cs)
           cs->pack_dispatches == 1 && !cs->stream_linked &&
           !cs->calls_stream && !cs->sib_indirect &&
           !cs->uses_global_atomics && !cs->imm_writes.size &&
-          !cs->query_access && !cs->query_reset_pending &&
+          !cs->pending_indirect.size &&
+          !cs->query_access && !cs->query_access_untracked &&
+          !cs->query_access_ranges.size && !cs->imm_write_query_untracked &&
+          !cs->imm_write_query_ranges.size && !cs->query_reset_pending &&
           !cs->timestamp.start.handle && !cs->timestamp.end.handle &&
           !cs->g17p_timestamp_query && !cs->gen1_native_rq &&
-          !cs->as_build && cs->alias_sites <= 1 && !cs->g18_dispatch_sealed;
+          !cs->as_build && cs->alias_sites <= 1 && !cs->g18_dispatch_sealed &&
+          !cs->cdm_barrier_split;
+}
+
+/* Conservative instruction count per query thread for libagx_reset_query_struct
+ * when bounding packed query-reset command buffers. */
+#define BRL_PACK_QUERY_RESET_INSTRS 32u
+
+static inline bool
+brl_pack_is_query_reset_stream(const struct brl_cs *cs)
+{
+   return cs->query_access && !cs->query_reset_pending &&
+          cs->stats.calls == 0 && cs->stats.cmds > 0 &&
+          cs->stats.query_reset_dispatches == cs->stats.cmds &&
+          cs->stats.query_reset_queries > 0;
+}
+
+static inline uint64_t
+brl_pack_member_threads(const struct brl_cs *cs, bool query_reset)
+{
+   return query_reset ? cs->stats.query_reset_queries : cs->pack_threads;
+}
+
+static inline uint64_t
+brl_pack_member_static_work(const struct brl_cs *cs, bool query_reset)
+{
+   if (!query_reset)
+      return cs->pack_static_work;
+
+   uint64_t work = 0;
+   if (__builtin_mul_overflow((uint64_t)cs->stats.query_reset_queries,
+                              BRL_PACK_QUERY_RESET_INSTRS, &work))
+      return UINT64_MAX;
+   return work;
+}
+
+bool
+brl_pack_stream_copy_eligible(const struct brl_cs *cs, bool alias_scope)
+{
+   if (!cs->alias_sites)
+      return true;
+
+   /* A packet's copy cannot be patched on a later alias activation. Also
+    * check the recording owner: alias_live can rise before the patcher has
+    * acquired the exclusive lock and strengthened this stream. */
+   const struct brl_cmd_buffer *owner = cs->stream_owner ?: cs->cmd;
+   return alias_scope && owner && p_atomic_read(&owner->alias_patched);
 }
 
 const struct brl_cs *
 brl_pack_run_member(const struct brl_device *dev, const struct brl_cmd_buffer *cmd,
                    const uint8_t *terminate, bool atomics)
 {
+   if (!dev || !cmd || !terminate)
+      return NULL;
+
    const enum brl_pack_boundary boundary = brl_pack_boundary(dev);
    if (boundary == BRL_PACK_BOUNDARY_NONE)
       return NULL;
@@ -172,27 +236,49 @@ brl_pack_run_member(const struct brl_device *dev, const struct brl_cmd_buffer *c
 
    const struct brl_cs *cs =
       list_first_entry(&cmd->control_streams, struct brl_cs, node);
+   /* Compute pair fusion can replace a whole dispatch and its trailing
+    * barrier without copying either. The emission path checks again if
+    * fusion does not take place. */
+   if (!brl_pack_stream_copy_eligible(cs, brl_cdm_alias_scope(dev)) &&
+       !brl_compute_pair_stream_eligible(cs))
+      return NULL;
+
+   const bool query_reset = brl_pack_is_query_reset_stream(cs);
    const unsigned kinds = cs->sync.kind & ~BRL_SYNC_GFX_MEM;
    if (cs->type != BRL_CS_CDM || !kinds ||
-       ((kinds & ~(BRL_SYNC_COMPUTE | BRL_SYNC_XFER)) && kinds != BRL_SYNC_ALL))
+       ((kinds & ~(BRL_SYNC_COMPUTE | BRL_SYNC_XFER)) && kinds != BRL_SYNC_ALL &&
+        !(query_reset && kinds == BRL_SYNC_QRESET)))
       return NULL;
 
-   /* Every launch is a direct dispatch the work estimate counts. */
-   if (!cs->stats.cmds || cs->stats.cmds != cs->stats.calls ||
-       cs->pack_dispatches != cs->stats.calls || !cs->pack_threads)
-      return NULL;
+   if (query_reset) {
+      if ((kinds != BRL_SYNC_QRESET && kinds != BRL_SYNC_ALL) ||
+          cs->pack_dispatches || cs->pack_threads || cs->pack_loops)
+         return NULL;
+   } else {
+      /* Every launch is a direct dispatch the work estimate counts. */
+      if (!cs->stats.cmds || cs->stats.cmds != cs->stats.calls ||
+          cs->pack_dispatches != cs->stats.calls || !cs->pack_threads)
+         return NULL;
+   }
 
    if ((cs->uses_global_atomics && !atomics) || cs->calls_stream ||
-       cs->stream_linked || cs->sib_indirect || cs->query_access ||
+       cs->stream_linked || cs->sib_indirect ||
+       ((cs->query_access || cs->query_access_untracked ||
+         cs->query_access_ranges.size) && !query_reset) ||
+       cs->imm_write_query_untracked || cs->imm_write_query_ranges.size ||
        cs->query_reset_pending || cs->timestamp.start.handle ||
-       cs->timestamp.end.handle || cs->g17p_timestamp_query ||
-       cs->gen1_native_rq || cs->as_build || cs->imm_writes.size)
+       cs->timestamp.end.handle ||
+       (cs->g17p_timestamp_query && !query_reset) ||
+       cs->gen1_native_rq || cs->as_build || cs->imm_writes.size ||
+       cs->pending_indirect.size ||
+       cs->g18_dispatch_sealed || cs->cdm_barrier_split)
       return NULL;
 
    const size_t terminate_size = brl_pack_cdm_terminate_size(dev->dev.chip);
+   const uint8_t *start = (const uint8_t *)cs->start;
    const uint8_t *end = (const uint8_t *)cs->current;
-   if (!terminate_size ||
-       end - (const uint8_t *)cs->start <= (ptrdiff_t)terminate_size)
+   if (!terminate_size || !start || !end || end <= start ||
+       (size_t)(end - start) <= terminate_size)
       return NULL;
    end -= terminate_size;
    if (memcmp(end, terminate, terminate_size))
@@ -234,14 +320,62 @@ brl_pack_run_member(const struct brl_device *dev, const struct brl_cmd_buffer *c
    return cs;
 }
 
+bool
+brl_pack_is_empty_bridge(const struct brl_cmd_buffer *cmd)
+{
+   if (!cmd || !list_is_empty(&cmd->control_streams) ||
+       cmd->state.uses_events || cmd->uses_heap ||
+       cmd->sync.pending_start_ts.handle || cmd->sync.lead_ts.handle ||
+       cmd->sync.has_unordered_start_ts || cmd->sync.has_gpu_query_reset ||
+       cmd->sync.stamp_copy_count || cmd->sync.host_flush_kinds ||
+       cmd->state.deferred_clear_count || cmd->sync_pass_records.size != 0 ||
+       cmd->oq_ends.size != 0 || cmd->render_pack.empty_resume ||
+       cmd->render_pack.empty_suspend)
+      return false;
+
+   for (unsigned sq = 0; sq < BRL_SYNC_NUM_SQ; ++sq) {
+      for (unsigned k = 0; k < BRL_SYNC_NUM_KINDS; ++k) {
+         if (cmd->sync.req[k][sq].cut)
+            return false;
+      }
+   }
+
+   return true;
+}
+
+bool
+brl_pack_cacheable_cmd(const struct brl_cmd_buffer *cmd)
+{
+   /* Loop budgets change with completed GPU work. Leave those recordings on
+    * the ordinary packing path so each submission uses the current budget. */
+   if (!cmd)
+      return false;
+   if (brl_pack_is_empty_bridge(cmd))
+      return true;
+   if (!list_is_singular(&cmd->control_streams))
+      return false;
+
+   const struct brl_cs *cs =
+      list_first_entry(&cmd->control_streams, struct brl_cs, node);
+   return !cs->pack_loops;
+}
+
 static void
 brl_pack_describe(struct brl_pack_member *member, const struct brl_cmd_buffer *cmd,
                  const struct brl_cs *cs, uint8_t render_kinds,
-                 size_t terminate_size)
+                 size_t terminate_size, bool empty_bridge)
 {
    memset(member, 0, sizeof(*member));
-   if (!cs)
+   if (!cs) {
+      if (!empty_bridge)
+         return;
+      member->empty = true;
+      for (unsigned k = 0; k < BRL_SYNC_NUM_KINDS; ++k)
+         member->render_tail[k] =
+            cmd->sync.req[k][BRL_SYNC_VDM].prior & render_kinds;
+      member->render_ran = render_kinds != 0;
       return;
+   }
 
    /* A barrier records its source kinds against both subqueues
     * (brl_sync_src_dep()), so a compute-only barrier names COMPUTE work on
@@ -256,6 +390,7 @@ brl_pack_describe(struct brl_pack_member *member, const struct brl_cmd_buffer *c
       member->render_tail[k] =
          cmd->sync.req[k][BRL_SYNC_VDM].prior & render_kinds;
    member->render_ran = render_kinds != 0;
+   member->query_reset = brl_pack_is_query_reset_stream(cs);
 }
 
 /* The render kinds come from the fields the resolver reads, so the two agree
@@ -268,14 +403,22 @@ brl_pack_describe_submit(struct brl_pack_member *members,
                         struct brl_cmd_buffer *const *cmds, unsigned n,
                         const uint8_t *terminate, bool atomics)
 {
+   if (!dev || !sync || !terminate || (n && (!members || !cmds)))
+      return 0;
+
    unsigned eligible = 0;
+   const enum brl_pack_boundary boundary = brl_pack_boundary(dev);
    const size_t terminate_size = brl_pack_cdm_terminate_size(dev->dev.chip);
    uint8_t render_kinds = brl_sync_queue_kinds(sync, BRL_SYNC_VDM);
    for (unsigned i = 0; i < n; ++i) {
       const struct brl_cs *cs =
-         brl_pack_run_member(dev, cmds[i], terminate, atomics);
-      brl_pack_describe(&members[i], cmds[i], cs, render_kinds, terminate_size);
-      render_kinds |= brl_sync_cmd_kinds(cmds[i], BRL_SYNC_VDM);
+         cmds[i] ? brl_pack_run_member(dev, cmds[i], terminate, atomics) : NULL;
+      const bool empty_bridge = !cs && boundary != BRL_PACK_BOUNDARY_NONE &&
+                                cmds[i] && brl_pack_is_empty_bridge(cmds[i]);
+      brl_pack_describe(&members[i], cmds[i], cs, render_kinds, terminate_size,
+                       empty_bridge);
+      if (cmds[i])
+         render_kinds |= brl_sync_cmd_kinds(cmds[i], BRL_SYNC_VDM);
       eligible += cs != NULL;
    }
    return eligible;
@@ -297,12 +440,17 @@ brl_pack_tail(const uint8_t tails[BRL_SYNC_NUM_KINDS], uint8_t kinds)
 /* Whether `m` may start a run on its own. */
 static bool
 brl_pack_within_bounds(const struct brl_pack_member *m,
-                      const struct brl_pack_limits *limits)
+                      const struct brl_pack_limits *limits, uint64_t max_work,
+                      uint32_t max_dispatches)
 {
    const struct brl_cs *cs = m->cs;
-   return cs->stats.cmds <= BRL_PACK_MAX_DISPATCHES &&
-          cs->pack_threads <= BRL_PACK_MAX_THREADS &&
-          cs->pack_static_work <= BRL_PACK_MAX_STATIC_WORK &&
+   const uint64_t m_threads = brl_pack_member_threads(cs, m->query_reset);
+   const uint64_t m_work = brl_pack_member_static_work(cs, m->query_reset);
+   return cs->stats.cmds <= max_dispatches &&
+          m_threads <= BRL_PACK_MAX_THREADS &&
+          m_work <= max_work &&
+          (!cs->pack_loops || m->obs_ns <= BRL_PACK_MAX_OBS_NS) &&
+          limits->overhead <= UINT32_MAX &&
           m->bytes <= UINT32_MAX - limits->overhead &&
           cs->compute_resources.size <= UINT16_MAX &&
           cs->compute_attachments.count <= limits->max_attachments;
@@ -329,73 +477,143 @@ brl_pack_plan(const struct brl_pack_member *members, unsigned n,
              const struct brl_pack_limits *limits, struct brl_pack_run *runs,
              unsigned *packed_members, size_t *total)
 {
+   if (packed_members)
+      *packed_members = 0;
+   if (total)
+      *total = 0;
+   if (!limits || !runs || !packed_members || !total || (n && !members))
+      return 0;
+
    unsigned run_count = 0;
    struct brl_pack_run run = {0};
+   unsigned real_count = 0, last_real_len = 0;
    uint64_t dispatches = 0, threads = 0, work = 0;
+   const uint64_t max_work =
+      limits->max_static_work ? limits->max_static_work
+                              : BRL_PACK_MAX_STATIC_WORK;
+   const uint32_t max_dispatches =
+      limits->max_dispatches ? limits->max_dispatches
+                             : BRL_PACK_MAX_DISPATCHES;
    size_t resources = 0;
    uint32_t attachments = 0;
    uint8_t kinds = 0, waits = 0, tails[BRL_SYNC_NUM_KINDS] = {0};
-   bool loops = false;
-
-   *packed_members = 0;
-   *total = 0;
+   bool unbounded_loops = false;
+   bool run_query_reset = false;
+   bool run_intersector = false;
+   uint32_t run_max_workgroup = 0;
+   uint64_t obs_ns = 0;
 
    for (unsigned i = 0; i <= n; ++i) {
       const struct brl_pack_member *m = i < n ? &members[i] : NULL;
       const struct brl_cs *cs = m ? m->cs : NULL;
+      const bool m_unbounded = cs && cs->pack_loops && !m->obs_ns;
+      const uint64_t m_obs = (cs && cs->pack_loops) ? m->obs_ns : 0;
+      const uint64_t m_threads =
+         cs ? brl_pack_member_threads(cs, m->query_reset) : 0;
+      const uint64_t m_work =
+         cs ? brl_pack_member_static_work(cs, m->query_reset) : 0;
 
       const bool fits = cs && run.count &&
+         m->query_reset == run_query_reset &&
+         (!m->query_reset || ((m->kinds ^ kinds) & ~BRL_SYNC_GFX_MEM) == 0) &&
          !(m->render_ran && (m->kinds & ~kinds)) &&
          !((m->render_waits | brl_pack_tail(tails, kinds | m->kinds)) &
            ~waits) &&
-         !(loops && cs->pack_loops) &&
-         dispatches + cs->stats.cmds <= BRL_PACK_MAX_DISPATCHES &&
-         cs->pack_threads <= BRL_PACK_MAX_THREADS - threads &&
-         cs->pack_static_work <= BRL_PACK_MAX_STATIC_WORK - work &&
+         !(unbounded_loops && cs->pack_loops) &&
+         !(m_unbounded && obs_ns > 0) &&
+         m_obs <= BRL_PACK_MAX_OBS_NS - obs_ns &&
+         dispatches + cs->stats.cmds <= max_dispatches &&
+         m_threads <= BRL_PACK_MAX_THREADS - threads &&
+         m_work <= max_work - work &&
+         limits->overhead <= UINT32_MAX &&
+         run.bytes <= UINT32_MAX - limits->overhead &&
          m->bytes <= UINT32_MAX - limits->overhead - run.bytes &&
          cs->compute_resources.size <= UINT16_MAX - resources &&
          cs->compute_attachments.count <=
-            limits->max_attachments - attachments;
+            limits->max_attachments - attachments &&
+         brl_m5_rt_window_holds(limits->m5_window_threads,
+                               run_intersector || cs->m5_native_rq,
+                               MAX2(run_max_workgroup,
+                                    cs->m5_max_workgroup_threads));
       if (fits) {
          run.count++;
+         real_count++;
+         last_real_len = run.count;
          run.bytes += m->bytes;
          dispatches += cs->stats.cmds;
-         threads += cs->pack_threads;
-         work += cs->pack_static_work;
+         threads += m_threads;
+         work += m_work;
          resources += cs->compute_resources.size;
          attachments += cs->compute_attachments.count;
          kinds |= m->kinds;
          for (unsigned k = 0; k < BRL_SYNC_NUM_KINDS; ++k)
             tails[k] |= m->render_tail[k];
-         loops |= cs->pack_loops;
+         unbounded_loops |= m_unbounded;
+         run_intersector |= cs->m5_native_rq;
+         run_max_workgroup =
+            MAX2(run_max_workgroup, cs->m5_max_workgroup_threads);
+         obs_ns += m_obs;
          continue;
       }
 
-      /* Close the open run; a single member stays an ordinary command. */
-      if (run.count >= 2) {
-         run.offset = *total;
-         run.bytes += limits->overhead;
-         *total = ALIGN_POT(*total + run.bytes, 1024);
-         runs[run_count++] = run;
-         *packed_members += run.count;
+      /* A streamless command buffer may bridge two compute members into one
+       * packet when its tail adds no render wait for the run's kinds beyond
+       * what the packet already waits on. Trailing bridges are trimmed on
+       * close so every run begins and ends on a real compute stream. */
+      const bool bridge = !cs && m && m->empty && run.count &&
+                          !(brl_pack_tail(m->render_tail, kinds) & ~waits);
+      if (bridge) {
+         run.count++;
+         for (unsigned k = 0; k < BRL_SYNC_NUM_KINDS; ++k)
+            tails[k] |= m->render_tail[k];
+         continue;
+      }
+
+      /* Close the open run; a single real member stays an ordinary command,
+       * and trailing empty bridges stay outside the run. */
+      if (real_count >= 2) {
+         run.count = last_real_len;
+         size_t run_total = 0;
+         size_t next_total = 0;
+         if (!__builtin_add_overflow(run.bytes, limits->overhead, &run_total) &&
+             !__builtin_add_overflow(*total, run_total, &next_total) &&
+             next_total <= SIZE_MAX - 1023u) {
+            run.offset = *total;
+            run.bytes = run_total;
+            *total = ALIGN_POT(next_total, 1024);
+            runs[run_count++] = run;
+            *packed_members += run.count;
+         }
       }
       run = (struct brl_pack_run){0};
+      real_count = last_real_len = 0;
       dispatches = threads = work = 0;
       resources = 0;
       attachments = 0;
+      unbounded_loops = false;
+      run_query_reset = false;
+      run_intersector = false;
+      run_max_workgroup = 0;
+      obs_ns = 0;
 
       /* Start a new run with this member when it is within the bounds. */
-      if (cs && brl_pack_within_bounds(m, limits)) {
+      if (cs && brl_pack_within_bounds(m, limits, max_work, max_dispatches)) {
          run = (struct brl_pack_run){.first = i, .count = 1, .bytes = m->bytes};
+         real_count = 1;
+         last_real_len = 1;
          dispatches = cs->stats.cmds;
-         threads = cs->pack_threads;
-         work = cs->pack_static_work;
+         threads = m_threads;
+         work = m_work;
          resources = cs->compute_resources.size;
          attachments = cs->compute_attachments.count;
          kinds = m->kinds;
          waits = m->render_waits;
          memcpy(tails, m->render_tail, sizeof(tails));
-         loops = cs->pack_loops;
+         unbounded_loops = m_unbounded;
+         run_query_reset = m->query_reset;
+         run_intersector = cs->m5_native_rq;
+         run_max_workgroup = cs->m5_max_workgroup_threads;
+         obs_ns = m_obs;
       }
    }
 
@@ -407,20 +625,24 @@ brl_pack_init_packet(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
                     struct brl_device *dev, uint8_t *start, uint64_t addr,
                     size_t bytes, bool visible_completion)
 {
-   /* Preserve dynarray backing allocations across submissions and reset only
-    * the CDM prefix of brl_cs and synchronization fields of brl_cmd_buffer,
+   if (!cmd || !cs || !dev)
+      return;
+
+   /* Preserve dynarray backing allocations at the tail of brl_cs across
+    * submissions and reset only the CDM prefix and synchronization state,
     * avoiding per-submit heap traffic and zeroing unused graphics state. */
-   struct util_dynarray compute_resources = cs->compute_resources;
-   struct util_dynarray query_access_ranges = cs->query_access_ranges;
-   util_dynarray_clear(&compute_resources);
-   util_dynarray_clear(&query_access_ranges);
+   static_assert(offsetof(struct brl_cs, compute_resources) >
+                    offsetof(struct brl_cs, tib) &&
+                 offsetof(struct brl_cs, query_access_ranges) >
+                    offsetof(struct brl_cs, tib),
+                 "packet dynarrays must sit past the zeroed CDM prefix");
+   util_dynarray_clear(&cs->compute_resources);
+   util_dynarray_clear(&cs->query_access_ranges);
 
    memset(cs, 0, offsetof(struct brl_cs, tib));
-   cs->compute_resources = compute_resources;
-   cs->query_access_ranges = query_access_ranges;
 
-   memset(&cmd->sync, 0, sizeof(cmd->sync));
    assert(!cmd->sync_pass_records.size);
+   brl_sync_reset(cmd);
    cmd->vk.base.device = &dev->vk;
    list_inithead(&cmd->control_streams);
    list_addtail(&cs->node, &cmd->control_streams);
@@ -441,6 +663,9 @@ brl_pack_fold_member(struct brl_cmd_buffer *packet, struct brl_cs *cs,
                     const struct brl_cs *item, bool last,
                     uint8_t *preceding_kinds)
 {
+   if (!packet || !cs || !source || !item || !preceding_kinds)
+      return;
+
    for (unsigned sq = 0; sq < BRL_SYNC_NUM_SQ; ++sq) {
       cs->sync.dep[sq].prior |= item->sync.dep[sq].prior;
       for (unsigned k = 0; k < BRL_SYNC_NUM_KINDS; ++k) {
@@ -458,20 +683,81 @@ brl_pack_fold_member(struct brl_cmd_buffer *packet, struct brl_cs *cs,
             cs->sync.dep[sq].prior |= req->prior;
       }
    }
+   packet->sync.has_gpu_query_reset |= source->sync.has_gpu_query_reset;
+   cs->query_access |= item->query_access;
+   cs->query_access_untracked |= item->query_access_untracked;
+   if (item->query_access_ranges.size) {
+      if (!cs->query_access_ranges.data)
+         cs->query_access_ranges = UTIL_DYNARRAY_INIT;
+      void *dst = util_dynarray_grow_bytes(&cs->query_access_ranges, 1,
+                                           item->query_access_ranges.size);
+      if (dst) {
+         memcpy(dst, item->query_access_ranges.data,
+                item->query_access_ranges.size);
+      } else {
+         cs->query_access_untracked = true;
+      }
+   }
    *preceding_kinds |= item->sync.kind;
+}
+
+void
+brl_pack_fold_empty_member(struct brl_cmd_buffer *packet, struct brl_cs *cs,
+                          const struct brl_cmd_buffer *source,
+                          const uint8_t *preceding_kinds)
+{
+   if (!packet || !cs || !source || !preceding_kinds)
+      return;
+
+   for (unsigned sq = 0; sq < BRL_SYNC_NUM_SQ; ++sq) {
+      for (unsigned k = 0; k < BRL_SYNC_NUM_KINDS; ++k) {
+         const struct brl_sync_dep *req = &source->sync.req[k][sq];
+         packet->sync.req[k][sq].prior |= req->prior;
+         if (sq == BRL_SYNC_CDM && (req->prior & *preceding_kinds))
+            packet->sync.req[k][sq].cut = cs;
+         if (brl_sync_full_kinds(cs->sync.kind) & BITFIELD_BIT(k))
+            cs->sync.dep[sq].prior |= req->prior;
+      }
+   }
 }
 
 void
 brl_pack_finish_sync(struct brl_cmd_buffer *packet, struct brl_cs *cs)
 {
+   if (!packet || !cs)
+      return;
+
    u_foreach_bit(k, cs->sync.kind)
       packet->sync.last[k][BRL_SYNC_CDM] = cs;
    packet->sync.last_any[BRL_SYNC_CDM] = cs;
 }
 
+void
+brl_pack_relocate_sync(struct brl_cmd_buffer *packet, struct brl_cs *cs,
+                      const struct brl_cs *old_cs)
+{
+   if (!packet || !cs || !old_cs)
+      return;
+
+   for (unsigned sq = 0; sq < BRL_SYNC_NUM_SQ; ++sq) {
+      if (packet->sync.last_any[sq] == old_cs)
+         packet->sync.last_any[sq] = cs;
+      if (cs->sync.dep[sq].cut == old_cs)
+         cs->sync.dep[sq].cut = cs;
+      for (unsigned k = 0; k < BRL_SYNC_NUM_KINDS; ++k) {
+         if (packet->sync.last[k][sq] == old_cs)
+            packet->sync.last[k][sq] = cs;
+         if (packet->sync.req[k][sq].cut == old_cs)
+            packet->sync.req[k][sq].cut = cs;
+      }
+   }
+}
+
 bool
 brl_pack_add_bo(struct util_dynarray *bos, struct agx_bo *bo)
 {
+   if (!bos)
+      return false;
    if (!bo)
       return true;
    util_dynarray_foreach(bos, struct agx_bo *, it) {
@@ -485,33 +771,85 @@ brl_pack_add_bo(struct util_dynarray *bos, struct agx_bo *bo)
    return true;
 }
 
+uint64_t
+brl_pack_max_static_work_for_cores(unsigned cores)
+{
+   /* BRL_PACK_MAX_STATIC_WORK (2^35) was calibrated for ~16-20 core GPUs
+    * (~18 ms at M4 ALU rate). Scale linearly with core count between 20 and
+    * 80 cores (1x at <=20, 1.6x at 32, 2x at 40, 4x at >=80) so wall-clock
+    * packet budget stays bounded while larger graphs and fused variants fit. */
+   const unsigned clamped = CLAMP(cores, 20u, 80u);
+   return (BRL_PACK_MAX_STATIC_WORK / 4u) * (uint64_t)clamped / 5u;
+}
+
+uint64_t
+brl_pack_max_static_work(const struct brl_device *dev)
+{
+   if (!dev)
+      return BRL_PACK_MAX_STATIC_WORK;
+   return brl_pack_max_static_work_for_cores(agx_get_num_cores(&dev->dev));
+}
+
 bool
-brl_pack_account_dispatch_work_eff(uint64_t threads, uint64_t instrs,
-                                  bool has_loops, uint64_t eff_instrs,
-                                  uint64_t *work_out)
+brl_pack_account_dispatch_work_eff_limit(uint64_t threads, uint64_t instrs,
+                                        bool has_loops, uint64_t eff_instrs,
+                                        uint64_t max_work, uint64_t *work_out)
 {
    uint64_t work = 0;
    if (__builtin_mul_overflow(threads, instrs, &work))
       work = UINT64_MAX;
 
    if (!has_loops) {
-      *work_out = work;
+      if (work_out)
+         *work_out = work;
       return false;
    }
 
    if (eff_instrs > 0) {
       uint64_t bounded = 0;
       if (!__builtin_mul_overflow(threads, eff_instrs, &bounded) &&
-          bounded <= BRL_PACK_MAX_STATIC_WORK) {
-         *work_out = bounded;
+          bounded <= max_work) {
+         if (work_out)
+            *work_out = bounded;
          return false;
       }
-      *work_out = UINT64_MAX;
+      if (work_out)
+         *work_out = UINT64_MAX;
       return true;
    }
 
-   *work_out = work;
+   if (work_out)
+      *work_out = work;
    return true;
+}
+
+bool
+brl_pack_account_dispatch_work_eff(uint64_t threads, uint64_t instrs,
+                                  bool has_loops, uint64_t eff_instrs,
+                                  uint64_t *work_out)
+{
+   return brl_pack_account_dispatch_work_eff_limit(
+      threads, instrs, has_loops, eff_instrs, BRL_PACK_MAX_STATIC_WORK,
+      work_out);
+}
+
+bool
+brl_pack_account_dispatch_work_limit(uint64_t threads, uint64_t instrs,
+                                    bool has_loops, uint64_t loop_bound,
+                                    uint64_t max_work, uint64_t *work_out)
+{
+   if (!has_loops || loop_bound == 0)
+      return brl_pack_account_dispatch_work_eff_limit(
+         threads, instrs, has_loops, 0, max_work, work_out);
+
+   uint64_t eff_instrs = 0;
+   if (__builtin_mul_overflow(instrs, loop_bound, &eff_instrs)) {
+      if (work_out)
+         *work_out = UINT64_MAX;
+      return true;
+   }
+   return brl_pack_account_dispatch_work_eff_limit(
+      threads, instrs, true, eff_instrs, max_work, work_out);
 }
 
 bool
@@ -519,24 +857,17 @@ brl_pack_account_dispatch_work(uint64_t threads, uint64_t instrs,
                               bool has_loops, uint64_t loop_bound,
                               uint64_t *work_out)
 {
-   if (!has_loops || loop_bound == 0)
-      return brl_pack_account_dispatch_work_eff(threads, instrs, has_loops, 0,
-                                               work_out);
-
-   uint64_t eff_instrs = 0;
-   if (__builtin_mul_overflow(instrs, loop_bound, &eff_instrs)) {
-      *work_out = UINT64_MAX;
-      return true;
-   }
-   return brl_pack_account_dispatch_work_eff(threads, instrs, true, eff_instrs,
-                                            work_out);
+   return brl_pack_account_dispatch_work_limit(
+      threads, instrs, has_loops, loop_bound, BRL_PACK_MAX_STATIC_WORK,
+      work_out);
 }
 
 bool
-brl_pack_fusion_fits_run(uint64_t run_work, unsigned run_loops,
-                        uint64_t replaced_work, unsigned replaced_loops,
-                        uint64_t fused_work, bool fused_loops,
-                        uint64_t *new_work_out, unsigned *new_loops_out)
+brl_pack_fusion_fits_run_limit(uint64_t run_work, unsigned run_loops,
+                              uint64_t replaced_work, unsigned replaced_loops,
+                              uint64_t fused_work, bool fused_loops,
+                              uint64_t max_work, uint64_t *new_work_out,
+                              unsigned *new_loops_out)
 {
    if (replaced_work > run_work || replaced_loops > run_loops)
       return false;
@@ -547,13 +878,31 @@ brl_pack_fusion_fits_run(uint64_t run_work, unsigned run_loops,
       return false;
    uint64_t new_work = 0;
    if (__builtin_add_overflow(rem_work, fused_work, &new_work) ||
-       new_work > BRL_PACK_MAX_STATIC_WORK)
+       new_work > max_work)
       return false;
    if (new_work_out)
       *new_work_out = new_work;
    if (new_loops_out)
       *new_loops_out = new_loops;
    return true;
+}
+
+bool
+brl_pack_fusion_fits_run(uint64_t run_work, unsigned run_loops,
+                        uint64_t replaced_work, unsigned replaced_loops,
+                        uint64_t fused_work, bool fused_loops,
+                        uint64_t *new_work_out, unsigned *new_loops_out)
+{
+   return brl_pack_fusion_fits_run_limit(run_work, run_loops, replaced_work,
+                                        replaced_loops, fused_work, fused_loops,
+                                        BRL_PACK_MAX_STATIC_WORK, new_work_out,
+                                        new_loops_out);
+}
+
+static bool
+brl_pack_interval_valid(const struct brl_pack_interval *iv)
+{
+   return iv && iv->handle && iv->start < iv->end;
 }
 
 static bool
@@ -569,7 +918,12 @@ brl_pack_hazard_add_interval(struct brl_pack_interval *list, uint8_t *count,
 {
    if (*unknown)
       return;
-   if (!iv->handle || iv->start >= iv->end) {
+   if (*count > BRL_PACK_HAZARD_MAX_INTERVALS) {
+      *count = 0;
+      *unknown = true;
+      return;
+   }
+   if (!brl_pack_interval_valid(iv)) {
       *unknown = true;
       return;
    }
@@ -593,6 +947,8 @@ brl_pack_hazard_add_interval(struct brl_pack_interval *list, uint8_t *count,
 void
 brl_pack_hazard_reset_all(struct brl_pack_hazard_state *st)
 {
+   if (!st)
+      return;
    st->num_dirty_writes = 0;
    st->num_dirty_reads = 0;
    st->write_unknown = false;
@@ -604,11 +960,14 @@ brl_pack_hazard_record(struct brl_pack_hazard_state *st,
                       const struct brl_pack_footprint *fp,
                       bool strong_flushed)
 {
+   if (!st)
+      return;
    if (strong_flushed) {
       brl_pack_hazard_reset_all(st);
       return;
    }
-   if (!fp || !fp->known) {
+   if (!fp || !fp->known || fp->num_writes > BRL_PACK_FOOTPRINT_MAX_WRITES ||
+       fp->num_reads > BRL_PACK_FOOTPRINT_MAX_READS) {
       st->write_unknown = true;
       st->read_unknown = true;
       return;
@@ -626,12 +985,34 @@ brl_pack_hazard_decide(struct brl_pack_hazard_state *st,
                       const struct brl_pack_footprint *next_fp,
                       bool can_elide_weak)
 {
-   if (!next_fp || !next_fp->known || st->write_unknown) {
+   if (!st)
+      return BRL_PACK_BOUNDARY_STRONG;
+   if (!next_fp || !next_fp->known || st->write_unknown ||
+       next_fp->num_reads > BRL_PACK_FOOTPRINT_MAX_READS ||
+       next_fp->num_writes > BRL_PACK_FOOTPRINT_MAX_WRITES ||
+       st->num_dirty_writes > BRL_PACK_HAZARD_MAX_INTERVALS) {
       brl_pack_hazard_reset_all(st);
       return BRL_PACK_BOUNDARY_STRONG;
    }
 
+   for (unsigned r = 0; r < next_fp->num_reads; ++r) {
+      if (!brl_pack_interval_valid(&next_fp->reads[r])) {
+         brl_pack_hazard_reset_all(st);
+         return BRL_PACK_BOUNDARY_STRONG;
+      }
+   }
+   for (unsigned nw = 0; nw < next_fp->num_writes; ++nw) {
+      if (!brl_pack_interval_valid(&next_fp->writes[nw])) {
+         brl_pack_hazard_reset_all(st);
+         return BRL_PACK_BOUNDARY_STRONG;
+      }
+   }
+
    for (unsigned w = 0; w < st->num_dirty_writes; ++w) {
+      if (!brl_pack_interval_valid(&st->dirty_writes[w])) {
+         brl_pack_hazard_reset_all(st);
+         return BRL_PACK_BOUNDARY_STRONG;
+      }
       for (unsigned r = 0; r < next_fp->num_reads; ++r) {
          if (brl_pack_interval_overlaps(&st->dirty_writes[w], &next_fp->reads[r])) {
             brl_pack_hazard_reset_all(st);
@@ -646,9 +1027,18 @@ brl_pack_hazard_decide(struct brl_pack_hazard_state *st,
       }
    }
 
+   if (st->num_dirty_reads > BRL_PACK_HAZARD_MAX_INTERVALS) {
+      st->num_dirty_reads = 0;
+      st->read_unknown = true;
+   }
+
    bool war = false;
    if (!st->read_unknown) {
       for (unsigned r = 0; r < st->num_dirty_reads && !war; ++r) {
+         if (!brl_pack_interval_valid(&st->dirty_reads[r])) {
+            st->read_unknown = true;
+            break;
+         }
          for (unsigned nw = 0; nw < next_fp->num_writes; ++nw) {
             if (brl_pack_interval_overlaps(&st->dirty_reads[r], &next_fp->writes[nw])) {
                war = true;
@@ -670,6 +1060,8 @@ brl_pack_hazard_decide(struct brl_pack_hazard_state *st,
 void
 brl_pack_liveness_reset(struct brl_pack_liveness_state *st)
 {
+   if (!st)
+      return;
    st->num_dead = 0;
 }
 
@@ -677,7 +1069,8 @@ bool
 brl_pack_liveness_covers(const struct brl_pack_liveness_state *st,
                         const struct brl_pack_interval *iv)
 {
-   if (!iv || !iv->handle || iv->start >= iv->end)
+   if (!st || st->num_dead > BRL_PACK_LIVENESS_MAX_INTERVALS ||
+       !brl_pack_interval_valid(iv))
       return false;
    for (unsigned i = 0; i < st->num_dead; ++i) {
       if (st->dead[i].handle == iv->handle &&
@@ -692,7 +1085,11 @@ void
 brl_pack_liveness_add_overwrite(struct brl_pack_liveness_state *st,
                                const struct brl_pack_interval *iv)
 {
-   if (!iv || !iv->handle || iv->start >= iv->end)
+   if (!st)
+      return;
+   if (st->num_dead > BRL_PACK_LIVENESS_MAX_INTERVALS)
+      brl_pack_liveness_reset(st);
+   if (!brl_pack_interval_valid(iv))
       return;
 
    struct brl_pack_interval merged = *iv;
@@ -720,7 +1117,10 @@ void
 brl_pack_liveness_kill_read(struct brl_pack_liveness_state *st,
                            const struct brl_pack_interval *iv)
 {
-   if (!iv || !iv->handle || iv->start >= iv->end) {
+   if (!st)
+      return;
+   if (st->num_dead > BRL_PACK_LIVENESS_MAX_INTERVALS ||
+       !brl_pack_interval_valid(iv)) {
       brl_pack_liveness_reset(st);
       return;
    }
@@ -757,7 +1157,10 @@ void
 brl_pack_liveness_step_backward(struct brl_pack_liveness_state *st,
                                const struct brl_pack_footprint *fp)
 {
-   if (!fp || !fp->known) {
+   if (!st)
+      return;
+   if (!fp || !fp->known || fp->num_writes > BRL_PACK_FOOTPRINT_MAX_WRITES ||
+       fp->num_reads > BRL_PACK_FOOTPRINT_MAX_READS) {
       brl_pack_liveness_reset(st);
       return;
    }
@@ -765,4 +1168,66 @@ brl_pack_liveness_step_backward(struct brl_pack_liveness_state *st,
       brl_pack_liveness_add_overwrite(st, &fp->writes[i]);
    for (unsigned i = 0; i < fp->num_reads; ++i)
       brl_pack_liveness_kill_read(st, &fp->reads[i]);
+}
+
+void
+brl_pack_obs_retire_entries(struct brl_pack_obs_entry *entries,
+                           unsigned slot_count, uint32_t *obs_pending,
+                           uint64_t *obs_epoch, uint64_t signalled,
+                           uint64_t sig_point, uint64_t sig_ns,
+                           uint64_t now_ns)
+{
+   if (!obs_pending || !obs_epoch || (slot_count && !entries))
+      return;
+
+   for (unsigned i = 0; i < slot_count; ++i) {
+      struct brl_pack_obs_entry *e = &entries[i];
+      if (!e->pending_pt || e->pending_pt > signalled)
+         continue;
+
+      const uint64_t done_ns =
+         (e->pending_pt <= sig_point && sig_ns > e->submit_ns &&
+          sig_ns <= now_ns)
+            ? sig_ns
+            : now_ns;
+      const uint64_t elapsed_ns =
+         done_ns > e->submit_ns ? done_ns - e->submit_ns : 1000ull;
+      e->pending_pt = 0;
+      uint32_t pending = p_atomic_read(obs_pending);
+      while (pending > 0) {
+         const uint32_t prev =
+            p_atomic_cmpxchg(obs_pending, pending, pending - 1u);
+         if (prev == pending)
+            break;
+         pending = prev;
+      }
+
+      if (!e->in_flight_packed) {
+         if (elapsed_ns <= BRL_PACK_OBS_ADMIT_NS && e->loop_count >= 2) {
+            const uint64_t per =
+               MAX2(1000ull, (elapsed_ns + e->loop_count - 1u) / e->loop_count);
+            if (per != e->obs_per_loop_ns) {
+               e->obs_per_loop_ns = per;
+               (*obs_epoch)++;
+            }
+         } else if (e->obs_per_loop_ns != 0) {
+            e->obs_per_loop_ns = 0;
+            (*obs_epoch)++;
+         }
+      } else {
+         if (elapsed_ns > BRL_PACK_OBS_ADMIT_NS) {
+            if (e->obs_per_loop_ns != 0) {
+               e->obs_per_loop_ns = 0;
+               (*obs_epoch)++;
+            }
+         } else if (elapsed_ns > BRL_PACK_OBS_BACKOFF_NS && e->loop_count >= 2) {
+            const uint64_t per =
+               MAX2(1000ull, (elapsed_ns + e->loop_count - 1u) / e->loop_count);
+            if (per > e->obs_per_loop_ns) {
+               e->obs_per_loop_ns = per;
+               (*obs_epoch)++;
+            }
+         }
+      }
+   }
 }

@@ -33,6 +33,28 @@ TYPE(brl_bvh_header, 4);
 #define VOID_REF  uint64_t
 #endif
 
+
+/* Software-format copies (soft_copy.comp). Pass 0 copies the image and, for
+ * a serialization, fills the serialization header sizes; pass 1 copies the
+ * instance BLAS addresses between a TLAS image and a serialized blob; pass 2
+ * writes one 64-bit acceleration-structure property to dst. */
+#define BRL_SOFT_COPY_CLONE       0
+#define BRL_SOFT_COPY_SERIALIZE   1
+#define BRL_SOFT_COPY_DESERIALIZE 2
+
+#define BRL_SOFT_PROP_COMPACTED_SIZE     0
+#define BRL_SOFT_PROP_SERIALIZATION_SIZE 1
+#define BRL_SOFT_PROP_INSTANCE_COUNT     2
+#define BRL_SOFT_PROP_VALUE              3
+
+struct brl_soft_copy_args {
+   uint64_t src;
+   uint64_t dst;
+   uint64_t value;
+   uint32_t mode;
+   uint32_t pass;
+};
+
 #include "../../libagx/gen1_as_metadata.h"
 #ifdef VULKAN
 TYPE(libagx_gen1_as_metadata, 8);
@@ -100,6 +122,17 @@ struct brl_agx3_retained_job {
 TYPE(brl_agx3_retained_state, 4);
 TYPE(brl_agx3_retained_job, 4);
 #endif
+
+/* The 64-byte slots of a GEN1 triangle leaf's children, counted from its
+ * child slot: `blocks` quantized triangle blocks (QTB) and one record per
+ * child. The G16 and G17 RT units find a leaf's QTBs at its child slot and
+ * its records after them. The G15 unit hands the triangle program
+ * child slot + child for each candidate, so G15 leaves put the records
+ * first and the QTBs after them, in the same slots. */
+#define BRL_AGX3_LEAF_RECORD_SLOT_BLOCKS_FIRST(blocks, child) ((blocks) + (child))
+#define BRL_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, block) (block)
+#define BRL_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(blocks, child) (child)
+#define BRL_AGX3_LEAF_QTB_SLOT_RECORDS_FIRST(count, block) ((count) + (block))
 
 #define BRL_AGX3_RETAINED_STATE_BYTES 32u
 #define BRL_AGX3_RETAINED_JOB_BYTES 24u
@@ -181,6 +214,7 @@ struct brl_agx3_refit_top_args {
 
 #ifdef VULKAN
 TYPE(brl_agx3_refit_state, 8);
+TYPE(brl_agx3_refit_top_args, 8);
 #endif
 
 struct brl_agx3_refit_args {
@@ -227,21 +261,198 @@ struct brl_agx3_refit_args {
    uint32_t no_leaves;
 };
 
+#ifdef VULKAN
+TYPE(brl_agx3_refit_args, 8);
+#endif
+
+struct brl_agx3_refit_save_batch_args {
+   REF(brl_agx3_refit_args) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t task_count;
+   uint32_t phase;
+};
+
+struct brl_agx3_refit_prepare_batch_args {
+   REF(brl_agx3_refit_args) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t count;
+   uint32_t base_group;
+};
+
+struct brl_agx3_refit_top_batch_args {
+   REF(brl_agx3_refit_top_args) tasks;
+};
 /* The separate M5 backend keeps its qualified IR-topology refit protocol.
- * GEN1 uses brl_agx3_refit_args and the current retained-job protocol. */
+ * GEN1 uses brl_agx3_refit_args and the current retained-job protocol.
+ *
+ * An updatable M5 structure keeps two things from its build, after its
+ * image: the IR header and internal nodes (the topology), and then the
+ * build's plan: the plan state, the envelope job, the IR parent of every IR
+ * node and the node jobs. An update refits the IR from the topology and
+ * re-encodes the same jobs into the same slots, so it never plans.
+ *
+ * Phases (agx3_m5_legacy_refit.comp):
+ *  - SAVE_IR, at a build: copy the IR header and internal nodes into the
+ *    structure.
+ *  - PREPARE, at an update before its leaves: copy them back into scratch,
+ *    reset the bounds and the active leaf count, and clear the arrival
+ *    counters.
+ *  - SAVE_PLAN, at a build after planning: copy the plan into the
+ *    structure (the parents from the plan nodes).
+ *  - REFIT, at an update after its leaves: recompute the bounds of the IR
+ *    internal nodes bottom up, and restore the plan into encode scratch
+ *    with this update's IR and image addresses.
+ *  - COPY_PLAN, at an update into another structure: copy the plan.
+ */
+#define BRL_M5_REFIT_SAVE_IR   0u
+#define BRL_M5_REFIT_PREPARE   1u
+#define BRL_M5_REFIT_SAVE_PLAN 2u
+#define BRL_M5_REFIT_REFIT     3u
+#define BRL_M5_REFIT_COPY_PLAN 4u
+
+#define BRL_M5_REFIT_INIT_PLAN    (1u << 0)
+#define BRL_M5_REFIT_INDEX_LEAVES (1u << 1)
+
+/* The retained plan: the brl_agx3_plan_state, the brl_agx3_envelope_job with
+ * its bounds as a byte offset into the IR, a uint32_t IR parent per IR
+ * node (~0 for the root and for leaves in no node), then node_bound
+ * brl_agx3_leaf_jobs (their IR and image addresses are stale), then one
+ * self-resetting arrival word per possible internal IR node. The retained
+ * triangle plan can index its leaf jobs in the spare high word of each
+ * IR offset. The tail is
+ * padded to eight bytes for the AS copy and serialization kernels. */
+#define BRL_M5_PLAN_STATE    0u
+#define BRL_M5_PLAN_ENVELOPE 32u
+#define BRL_M5_PLAN_PARENTS  80u
+#define BRL_M5_PLAN_JOBS(node_bound)                                            \
+   ((BRL_M5_PLAN_PARENTS + 4u * (node_bound) + 7u) & ~7u)
+#define BRL_M5_PLAN_ARRIVALS(node_bound)                                        \
+   (BRL_M5_PLAN_JOBS(node_bound) + 64u * (node_bound))
+#define BRL_M5_PLAN_ARRIVAL_WORDS(node_bound, leaf_bound)                        \
+   (((node_bound) - (leaf_bound) + 1u) & ~1u)
+#define BRL_M5_PLAN_BYTES(node_bound, leaf_bound)                                \
+   (BRL_M5_PLAN_ARRIVALS(node_bound) +                                           \
+    4u * BRL_M5_PLAN_ARRIVAL_WORDS(node_bound, leaf_bound))
+
 struct brl_m5_refit_args {
+   /* SAVE_IR and PREPARE: the retained IR header and internal nodes. */
    VOID_REF retained;
-   VOID_REF metadata;
+   /* REFIT: destination span offset from the Vulkan AS base. */
+   uint64_t retained_offset;
    VOID_REF intermediate_bvh;
    REF(vk_ir_header) header;
+   /* PREPARE and REFIT: one arrival word per internal IR node. */
    VOID_REF parents;
    uint32_t root_offset;
    uint32_t leaf_bound;
    uint32_t node_bound;
    uint32_t phase;
+   /* SAVE_PLAN: the plan nodes. */
    VOID_REF plan_nodes;
+   /* SAVE_PLAN: the plan to save; REFIT: where to restore it. */
    VOID_REF plan_jobs;
    VOID_REF plan_state;
+   VOID_REF plan_envelope;
+   /* The retained plan: SAVE_PLAN's destination, REFIT's and COPY_PLAN's
+    * source. */
+   VOID_REF plan;
+   /* COPY_PLAN: the destination structure's retained plan. */
+   VOID_REF plan_copy;
+   /* REFIT: the native image and its structure's ID. */
+   VOID_REF output_bvh;
+   uint32_t resource_id;
+   uint32_t plan_flags;
+};
+
+#ifdef VULKAN
+TYPE(brl_m5_refit_args, 8);
+#endif
+
+/* The updates of one build call run each refit phase in one dispatch
+ * (agx3_m5_legacy_refit.comp built with BRL_M5_REFIT_BATCHED): workgroup g
+ * of the dispatch belongs to update u, groups[u] <= g < groups[u + 1], and
+ * runs that update's phase as workgroup g - groups[u] of its own dispatch.
+ * PREFIX, after REFIT, sums the restored jobs of all updates into bases[]
+ * (count + 1 entries) and the node encoding dispatch. */
+#define BRL_M5_REFIT_PREFIX 5u
+
+struct brl_m5_refit_batch_args {
+   REF(brl_m5_refit_args) tasks;
+   REF(uint32_t) groups;
+   REF(uint32_t) bases;
+   REF(uint32_t) dispatch;
+   uint32_t count;
+   uint32_t phase;
+};
+
+/* One node encoding dispatch for the updates of a build call
+ * (agx3_m5_legacy_leaf.comp built with BRL_M5_LEAF_BATCHED): workgroup w
+ * encodes the BRL_AGX3_NODE_JOBS_PER_GROUP jobs from j = w *
+ * BRL_AGX3_NODE_JOBS_PER_GROUP, each job j - bases[u] of the update u with
+ * bases[u] <= j < bases[u + 1]. */
+struct brl_m5_leaf_task {
+   VOID_REF jobs;
+   REF(uint32_t) status;
+};
+
+#ifdef VULKAN
+TYPE(brl_m5_leaf_task, 8);
+#endif
+
+struct brl_m5_leaf_batch_args {
+   REF(brl_m5_leaf_task) tasks;
+   REF(uint32_t) bases;
+   uint32_t count;
+   uint32_t padding;
+};
+
+/* Direct-to-native in-place M5 triangle BLAS refit
+ * (agx3_m5_legacy_direct_refit.comp): reads vertices directly from Vulkan
+ * geometry buffers, encodes native M5 leaf and inner nodes in place, and
+ * writes the BLAS envelope in a single dispatch. */
+struct brl_m5_direct_refit_task {
+   VOID_REF plan;
+   VOID_REF intermediate_bvh;
+   VOID_REF output_bvh;
+   REF(uint32_t) arrivals;
+   REF(uint32_t) node_status;
+   REF(uint32_t) envelope_status;
+   REF(vk_bvh_geometry_data) geometries;
+   uint64_t retained_offset;
+   uint64_t retained_bytes;
+   uint32_t root_offset;
+   uint32_t leaf_bound;
+   uint32_t node_bound;
+   uint32_t resource_id;
+   uint32_t geometry_count;
+   uint32_t max_groups;
+};
+
+struct brl_m5_direct_refit_range {
+   uint32_t first_group;
+   uint32_t work_count;
+};
+
+#ifdef VULKAN
+TYPE(brl_m5_direct_refit_task, 8);
+TYPE(brl_m5_direct_refit_range, 4);
+#endif
+
+struct brl_m5_direct_refit_args {
+   REF(brl_m5_direct_refit_task) tasks;
+   REF(brl_m5_direct_refit_range) ranges;
+   uint32_t count;
+   uint32_t first_group;
+};
+
+struct brl_m5_direct_refit_grid_args {
+   REF(brl_m5_direct_refit_task) tasks;
+   REF(brl_m5_direct_refit_range) ranges;
+   REF(uint32_t) grids;
+   uint32_t count;
+   uint32_t max_groups;
+   uint32_t grid_count;
+   uint32_t padding;
 };
 
 /* Push constants of refit encoding. */
@@ -259,6 +470,17 @@ struct brl_agx3_refit_encode_args {
    VOID_REF triangles;
 };
 
+#ifdef VULKAN
+TYPE(brl_agx3_refit_encode_args, 8);
+#endif
+
+struct brl_agx3_refit_encode_batch_args {
+   REF(brl_agx3_refit_encode_args) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t count;
+   uint32_t base_group;
+};
+
 /* Push constants of direct single-geometry in-place triangle refit encoding
  * (agx3_leaf.comp built with BRL_AGX3_REFIT_DIRECT): skips prepare and
  * triangle placement by loading vertices directly from the application's
@@ -271,6 +493,38 @@ struct brl_agx3_refit_direct_args {
    vk_bvh_geometry_data geometry;
    uint32_t slot_bias;
    uint32_t leaf_bound;
+};
+
+/* Batched direct in-place triangle refit task (single- or multi-geometry). */
+struct brl_agx3_refit_direct_task {
+   VOID_REF metadata;
+   VOID_REF bounds;
+   VOID_REF output_bvh;
+   REF(uint32_t) status;
+   REF(vk_bvh_geometry_data) geometries;
+   uint32_t geometry_count;
+   uint32_t slot_bias;
+   uint32_t leaf_bound;
+   uint32_t padding;
+};
+
+#ifdef VULKAN
+TYPE(brl_agx3_refit_direct_task, 8);
+#endif
+
+struct brl_agx3_refit_direct_grid_args {
+   REF(brl_agx3_refit_direct_task) tasks;
+   REF(uint32_t) group_ends;
+   VOID_REF dispatch;
+   uint32_t count;
+   uint32_t padding;
+};
+
+struct brl_agx3_refit_direct_batch_args {
+   REF(brl_agx3_refit_direct_task) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t count;
+   uint32_t base_group;
 };
 
 /* A triangle as an update's leaf pass leaves it, at its leaf's slot: its
@@ -297,6 +551,39 @@ struct brl_agx3_refit_leaf_args {
    vk_bvh_geometry_data geometry;
    uint32_t leaf_bound;
    uint32_t primitive_count;
+};
+
+#ifdef VULKAN
+TYPE(brl_agx3_refit_leaf_args, 8);
+
+/* Locate the batched task whose cumulative workgroup range contains `g`,
+ * returning the task index along with the workgroup's local index and the
+ * task's total workgroup count. */
+uint
+brl_agx3_batch_find_task(REF(uint32_t) group_ends, uint count, uint g,
+                        out uint local_group, out uint group_count)
+{
+   uint lo = 0u, hi = count - 1u;
+   while (lo < hi) {
+      uint mid = (lo + hi) >> 1;
+      if (g < DEREF(INDEX(uint32_t, group_ends, mid)))
+         hi = mid;
+      else
+         lo = mid + 1u;
+   }
+   uint start = lo == 0u ? 0u : DEREF(INDEX(uint32_t, group_ends, lo - 1u));
+   uint end = DEREF(INDEX(uint32_t, group_ends, lo));
+   local_group = g - start;
+   group_count = end - start;
+   return lo;
+}
+#endif
+
+struct brl_agx3_refit_leaf_batch_args {
+   REF(brl_agx3_refit_leaf_args) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t count;
+   uint32_t base_group;
 };
 
 
@@ -336,8 +623,31 @@ struct brl_agx3_leaf_job {
    uint32_t triangle_offsets[8];
 };
 
+/* M5 retained jobs keep 32-bit IR offsets. Version 1 reuses their high
+ * words as an array of leaf-job IDs in the order assigned by SAVE_PLAN.
+ * Each record still occupies 64 bytes and preserves its original job ID.
+ */
+struct brl_m5_retained_job {
+   uint32_t ir_offset;
+   uint32_t leaf_job;
+   uint64_t parent_word;
+   uint32_t root_slot;
+   uint32_t child_slot;
+   uint32_t child_count;
+   uint32_t node_kind;
+   uint32_t triangle_offsets[8];
+};
+
 #ifdef VULKAN
 TYPE(brl_agx3_leaf_job, 8);
+TYPE(brl_m5_retained_job, 8);
+
+REF(brl_m5_retained_job)
+m5_retained_job(uint64_t plan, uint node_bound, uint id)
+{
+   return INDEX(brl_m5_retained_job,
+                plan + uint64_t(BRL_M5_PLAN_JOBS(node_bound)), id);
+}
 #endif
 
 struct brl_agx3_leaf_args {
@@ -407,6 +717,28 @@ struct brl_agx3_envelope_args {
    uint32_t refit;
 };
 
+#ifdef VULKAN
+TYPE(brl_agx3_envelope_args, 8);
+#endif
+
+struct brl_agx3_envelope_batch_args {
+   REF(brl_agx3_envelope_args) tasks;
+   uint32_t task_count;
+   uint32_t pad;
+};
+
+struct brl_m5_envelope_args {
+   REF(brl_agx3_envelope_job) jobs;
+   REF(uint32_t) status;
+   uint32_t job_count;
+   uint32_t padding;
+   /* BUILD: the retained span for the single job, or zeros. */
+   uint64_t retained_offset;
+   uint64_t retained_bytes;
+   /* UPDATE: one refit task per job, in the same order. */
+   REF(brl_m5_refit_args) refits;
+};
+
 /* Scratch records for parallel binary-to-wide planning. Phases are separate
  * dispatches with storage barriers; no workgroup waits for another to run. */
 struct brl_agx3_plan_node {
@@ -428,9 +760,17 @@ struct brl_agx3_plan_state {
    uint32_t error;
    /* Leaf-job child offsets and positions handed out by the refit save
     * phase (see brl_agx3_retained_job). */
+   /* M5 uses these words only in its retained copy of the state. They
+    * contain the exact leaf-job count and the worklist format version.
+    * Older M5 builds wrote zero to both words.
+    */
    uint32_t saved_offsets;
    uint32_t saved_positions;
 };
+
+#define BRL_M5_PLAN_LEAF_INDEX_VERSION 1u
+#define BRL_M5_DIRECT_REFIT_LEAF_INDEX_BIT (1u << 31)
+#define BRL_M5_DIRECT_REFIT_GRID_STRIDE 4u
 
 #ifdef VULKAN
 TYPE(brl_agx3_plan_node, 4);
@@ -462,7 +802,10 @@ struct brl_agx3_plan_args {
    /* Nonzero to encode sibling triangle leaves that share an edge as one
     * native record (see brl_agx3_shared_edge); triangle geometry only. */
    uint32_t pairs;
-   uint32_t padding;
+   /* Nonzero when all triangle geometries in the build share the same
+    * VK_GEOMETRY_OPAQUE_BIT_KHR flag, letting count_leaves() skip per-triangle
+    * opacity reads. */
+   uint32_t homogeneous_opacity;
 };
 
 /* Bytes of an M5 native bounding-box record (record class 4 in root word0
@@ -473,6 +816,33 @@ struct brl_agx3_plan_args {
  * primitive data pointer at 40. struct brl_agx3_m5_aabb_record spells it out
  * for the host. */
 #define BRL_AGX3_M5_AABB_RECORD_B 48u
+
+/* An M5 QTB always covers a quad of lanes. For a partial quad only its
+ * present children use the QTB, while the root records its actual capacity. */
+#define BRL_AGX3_M5_QTB_BLOCK_COUNT(children) (((children) + 3u) >> 2)
+#define BRL_AGX3_M5_QTB_BLOCK(child) ((child) >> 2)
+#define BRL_AGX3_M5_QTB_LANE(child) ((child) & 3u)
+
+/* Finite extents have binary32 exponents in [0, 254]. QTB exponents range
+ * from 1 to 247, so the step and its reciprocal are both normal. */
+#define BRL_AGX3_M5_QTB_EXPONENT(extent_exp) \
+   ((extent_exp) > 8u ? (extent_exp) - 7u : 1u)
+#define BRL_AGX3_M5_QTB_INV_STEP_BITS(exponent) ((254u - (exponent)) << 23)
+
+/* Six 7-bit coordinates above the low 22 header and index bits. The
+ * high Y bound straddles the two dwords. */
+#define BRL_AGX3_M5_ROOT_BOUNDS_LO(hi) (((hi)[1] << 29) | ((hi)[2] << 22))
+#define BRL_AGX3_M5_ROOT_BOUNDS_HI(lo, hi) \
+   (((lo)[0] << 25) | ((lo)[1] << 18) | ((lo)[2] << 11) | \
+    ((hi)[0] << 4) | ((hi)[1] >> 3))
+
+/* QTB coordinates run from vertex 3 to vertex 0, Z/Y/X within each. */
+#define BRL_AGX3_M5_QTB_WORD0(v3, v2) \
+   ((v3)[2] | ((v3)[1] << 8) | ((v3)[0] << 16) | ((v2)[2] << 24))
+#define BRL_AGX3_M5_QTB_WORD1(v2, v1) \
+   ((v2)[1] | ((v2)[0] << 8) | ((v1)[2] << 16) | ((v1)[1] << 24))
+#define BRL_AGX3_M5_QTB_WORD2(v1, v0) \
+   ((v1)[0] | ((v0)[2] << 8) | ((v0)[1] << 16) | ((v0)[0] << 24))
 
 #define BRL_AGX3_PLAN_ENCODE_DISPATCH 32u /* bytes after brl_agx3_plan_state */
 /* Single-workgroup fused planner limits (bvh/agx3_plan.comp).

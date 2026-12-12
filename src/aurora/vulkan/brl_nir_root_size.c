@@ -58,10 +58,15 @@ root_extent(nir_def *def, uint64_t offset, unsigned full_size, unsigned depth)
 unsigned
 brl_nir_root_size(const nir_shader *nir, unsigned full_size)
 {
+   if (!nir)
+      return full_size;
+
    unsigned end = 0;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_call)
+               return full_size;
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -127,9 +132,14 @@ bool
 brl_nir_root_reads_range(const nir_shader *nir, uint64_t start_B, uint64_t end_B,
                         unsigned full_size)
 {
+   if (!nir)
+      return true;
+
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_call)
+               return true;
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -152,12 +162,13 @@ brl_nir_intrinsic_refuses_wg_coalesce(const nir_intrinsic_instr *intr)
     * depend on workgroup boundaries, and subgroup barriers are excluded along
     * with all subgroup ops below. */
    case nir_intrinsic_barrier:
-   /* Workgroup / local / subgroup identity builtins. */
+   /* Workgroup / local / subgroup identity builtins. load_num_workgroups reads
+    * the API group_count_addr on direct dispatches and load_workgroup_size
+    * folds to the compile-time API local size, so neither depends on the
+    * reshaped launch geometry. */
    case nir_intrinsic_load_local_invocation_id:
    case nir_intrinsic_load_local_invocation_index:
    case nir_intrinsic_load_workgroup_id:
-   case nir_intrinsic_load_workgroup_size:
-   case nir_intrinsic_load_num_workgroups:
    case nir_intrinsic_load_workgroup_index:
    case nir_intrinsic_load_subgroup_size:
    case nir_intrinsic_load_subgroup_invocation:
@@ -212,8 +223,10 @@ brl_nir_intrinsic_refuses_wg_coalesce(const nir_intrinsic_instr *intr)
    case nir_intrinsic_store_shared:
    case nir_intrinsic_shared_atomic:
    case nir_intrinsic_shared_atomic_swap:
+   case nir_intrinsic_load_shared_base_ptr:
    case nir_intrinsic_load_local_pixel_agx:
    case nir_intrinsic_store_local_pixel_agx:
+   case nir_intrinsic_load_image_block_size_agx:
    case nir_intrinsic_image_store_block_agx:
    case nir_intrinsic_bindless_image_store_block_agx:
    case nir_intrinsic_image_deref_store_block_agx:
@@ -225,6 +238,9 @@ brl_nir_intrinsic_refuses_wg_coalesce(const nir_intrinsic_instr *intr)
    case nir_intrinsic_rq_confirm_intersection:
    case nir_intrinsic_rq_load:
    case nir_intrinsic_load_scs_thread_index_agx:
+   case nir_intrinsic_load_scs_batch_index_agx:
+   case nir_intrinsic_load_scs_ray_index_agx:
+   case nir_intrinsic_rt_scs_barrier_agx:
    case nir_intrinsic_intersect_ray_gen1_agx:
    case nir_intrinsic_continue_ray_gen1_agx:
    case nir_intrinsic_intersect_ray_agx:
@@ -246,14 +262,33 @@ brl_nir_intrinsic_refuses_wg_coalesce(const nir_intrinsic_instr *intr)
    case nir_intrinsic_cmat_length:
    case nir_intrinsic_cmat_transpose:
    case nir_intrinsic_cmat_get_coordinate:
-   /* Implicit/explicit quad derivatives. */
+   /* Implicit/explicit quad derivatives and helper/demote semantics. */
    case nir_intrinsic_ddx:
    case nir_intrinsic_ddy:
    case nir_intrinsic_ddx_fine:
    case nir_intrinsic_ddy_fine:
    case nir_intrinsic_ddx_coarse:
    case nir_intrinsic_ddy_coarse:
+   case nir_intrinsic_demote:
+   case nir_intrinsic_demote_if:
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_terminate_if:
+   case nir_intrinsic_is_helper_invocation:
+   case nir_intrinsic_load_helper_invocation:
       return true;
+   case nir_intrinsic_load_deref:
+   case nir_intrinsic_store_deref:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap: {
+      nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      return deref && nir_deref_mode_may_be(deref, nir_var_mem_shared);
+   }
+   case nir_intrinsic_copy_deref: {
+      nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+      nir_deref_instr *src = nir_src_as_deref(intr->src[1]);
+      return (dst && nir_deref_mode_may_be(dst, nir_var_mem_shared)) ||
+             (src && nir_deref_mode_may_be(src, nir_var_mem_shared));
+   }
    default:
       return false;
    }
@@ -274,18 +309,25 @@ brl_nir_can_coalesce_workgroup(const nir_shader *nir)
       return false;
 
    const uint64_t threads = (uint64_t)wg[0] * wg[1] * wg[2];
-   if (threads > 256 || (threads % 32) != 0)
+   if (threads > 1024 || (threads % 32) != 0)
       return false;
 
    unsigned sv;
    BITSET_FOREACH_SET(sv, nir->info.system_values_read, SYSTEM_VALUE_MAX) {
       if (sv != SYSTEM_VALUE_GLOBAL_INVOCATION_ID &&
           sv != SYSTEM_VALUE_BASE_WORKGROUP_ID &&
-          sv != SYSTEM_VALUE_BASE_GLOBAL_INVOCATION_ID)
+          sv != SYSTEM_VALUE_BASE_GLOBAL_INVOCATION_ID &&
+          sv != SYSTEM_VALUE_NUM_WORKGROUPS &&
+          sv != SYSTEM_VALUE_WORKGROUP_SIZE)
          return false;
    }
 
+   nir_foreach_variable_with_modes(var, nir, nir_var_mem_shared)
+      return false;
+
+   bool has_impl = false;
    nir_foreach_function_impl(impl, nir) {
+      has_impl = true;
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_call)
@@ -308,6 +350,32 @@ brl_nir_can_coalesce_workgroup(const nir_shader *nir)
       }
    }
 
+   return has_impl;
+}
+
+static bool
+brl_coalesce_partial_padded(const uint32_t grid_threads[3],
+                           const uint16_t local[3],
+                           uint64_t total_threads,
+                           uint64_t req_wgs,
+                           uint64_t *padded_out)
+{
+   uint64_t wgs = 1, padded = 1;
+   for (unsigned i = 0; i < 3; ++i) {
+      const uint64_t g = DIV_ROUND_UP((uint64_t)grid_threads[i], local[i]);
+      uint64_t p_axis = 0;
+      if (__builtin_mul_overflow(g, (uint64_t)local[i], &p_axis) ||
+          __builtin_mul_overflow(wgs, g, &wgs) ||
+          __builtin_mul_overflow(padded, p_axis, &padded))
+         return false;
+   }
+
+   /* Keep core saturation and cap inactive edge lanes at <= 6.25% (1/16). */
+   if (wgs < req_wgs || padded < total_threads ||
+       padded - total_threads > total_threads / 16u)
+      return false;
+
+   *padded_out = padded;
    return true;
 }
 
@@ -320,13 +388,22 @@ brl_coalesce_workgroup_size_ex(const uint16_t api_local[3],
                               uint64_t min_workgroups,
                               uint16_t out_local[3])
 {
+   if (!out_local)
+      return false;
+
+   if (!api_local) {
+      out_local[0] = out_local[1] = out_local[2] = 0;
+      return false;
+   }
+
    out_local[0] = api_local[0];
    out_local[1] = api_local[1];
    out_local[2] = api_local[2];
 
    if (!api_local[0] || !api_local[1] || !api_local[2] ||
-       !grid_threads[0] || !grid_threads[1] || !grid_threads[2] ||
-       !max_wg_size || !max_wg_size[0] || !max_wg_size[1] || !max_wg_size[2])
+       !grid_threads || !grid_threads[0] || !grid_threads[1] ||
+       !grid_threads[2] || !max_wg_size || !max_wg_size[0] ||
+       !max_wg_size[1] || !max_wg_size[2])
       return false;
 
    uint64_t cur_threads =
@@ -351,6 +428,7 @@ brl_coalesce_workgroup_size_ex(const uint16_t api_local[3],
 
    bool changed = false;
 
+   /* Pass 1: exact-divisor doubling (zero partial workgroups). */
    for (unsigned axis = 0; axis < 3; ++axis) {
       while (cur_threads * 2 <= target_max) {
          const uint32_t next_dim = (uint32_t)out_local[axis] * 2;
@@ -374,6 +452,39 @@ brl_coalesce_workgroup_size_ex(const uint16_t api_local[3],
       }
    }
 
+   /* Pass 2: bounded partial-edge fallback for large odd/prime grids (e.g.
+    * 1512x984 at 8x8 -> 16x16). AGX3 direct CDM launches take global thread
+    * counts and clip trailing partial workgroups in hardware; pick the axis
+    * with minimal padded invocations while keeping edge waste <= 6.25%. */
+   while (cur_threads * 2 <= target_max) {
+      const uint64_t next_threads = cur_threads * 2;
+      const uint64_t req_wgs =
+         next_threads > 256u ? MAX2(min_workgroups, 1024ull)
+                             : MAX2(min_workgroups, 256ull);
+      unsigned best_axis = 3;
+      uint64_t best_padded = UINT64_MAX;
+      for (unsigned axis = 0; axis < 3; ++axis) {
+         const uint32_t next_dim = (uint32_t)out_local[axis] * 2;
+         if (next_dim > max_wg_size[axis] || grid_threads[axis] < next_dim)
+            continue;
+         uint16_t cand[3] = {out_local[0], out_local[1], out_local[2]};
+         cand[axis] = (uint16_t)next_dim;
+         uint64_t padded = 0;
+         if (!brl_coalesce_partial_padded(grid_threads, cand, total_threads,
+                                         req_wgs, &padded))
+            continue;
+         if (padded < best_padded) {
+            best_padded = padded;
+            best_axis = axis;
+         }
+      }
+      if (best_axis == 3)
+         break;
+      out_local[best_axis] = (uint16_t)(out_local[best_axis] * 2);
+      cur_threads = next_threads;
+      changed = true;
+   }
+
    return changed;
 }
 
@@ -387,4 +498,68 @@ brl_coalesce_workgroup_size(const uint16_t api_local[3],
    return brl_coalesce_workgroup_size_ex(api_local, grid_threads,
                                         default_max_wg_size, max_wg_threads,
                                         256u, 256ull, out_local);
+}
+
+bool
+brl_split_workgroup_size_ex(const uint16_t api_local[3],
+                           const uint32_t grid_threads[3],
+                           uint64_t min_workgroups,
+                           uint16_t out_local[3])
+{
+   if (!out_local)
+      return false;
+
+   if (!api_local) {
+      out_local[0] = out_local[1] = out_local[2] = 0;
+      return false;
+   }
+
+   out_local[0] = api_local[0];
+   out_local[1] = api_local[1];
+   out_local[2] = api_local[2];
+
+   if (!api_local[0] || !api_local[1] || !api_local[2] ||
+       !grid_threads || !grid_threads[0] || !grid_threads[1] ||
+       !grid_threads[2] || min_workgroups <= 1ull)
+      return false;
+
+   uint64_t cur_threads =
+      (uint64_t)api_local[0] * api_local[1] * api_local[2];
+   if (cur_threads < 64ull || (cur_threads % 32ull) != 0)
+      return false;
+
+   if ((grid_threads[0] % api_local[0]) != 0 ||
+       (grid_threads[1] % api_local[1]) != 0 ||
+       (grid_threads[2] % api_local[2]) != 0)
+      return false;
+
+   uint64_t xy_threads = 0, total_threads = 0;
+   if (__builtin_mul_overflow((uint64_t)grid_threads[0],
+                              (uint64_t)grid_threads[1], &xy_threads) ||
+       __builtin_mul_overflow(xy_threads, (uint64_t)grid_threads[2],
+                              &total_threads))
+      return false;
+
+   uint64_t cur_wgs = total_threads / cur_threads;
+   if (cur_wgs >= min_workgroups)
+      return false;
+
+   bool changed = false;
+   while (cur_wgs < min_workgroups && cur_threads >= 64ull) {
+      const unsigned axis = out_local[2] > 1 ? 2 : out_local[1] > 1 ? 1 : 0;
+      if ((out_local[axis] % 2u) != 0)
+         break;
+      const uint16_t next_dim = (uint16_t)(out_local[axis] / 2u);
+      const uint64_t next_threads = cur_threads / 2ull;
+      if ((next_threads % 32ull) != 0)
+         break;
+      if ((grid_threads[axis] / next_dim) > 65535u)
+         break;
+      out_local[axis] = next_dim;
+      cur_threads = next_threads;
+      cur_wgs *= 2ull;
+      changed = true;
+   }
+
+   return changed;
 }

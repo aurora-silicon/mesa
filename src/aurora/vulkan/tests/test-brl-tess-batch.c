@@ -73,15 +73,8 @@ brl_cmd_buffer_emit_cs_jump(struct brl_cmd_buffer *cmd, void *current,
    return (uint8_t *)current + AGX_CDM_STREAM_LINK_LENGTH;
 }
 
-/* The streams here record no alias sites (brl_cs::alias_sites stays zero), so
- * the merge never moves any. */
-void
-brl_cmd_buffer_move_alias_sites(struct brl_cmd_buffer *cmd, const void *from,
-                               const void *from_end, uint8_t *to, size_t skip)
-{
-   assert(!"no alias sites are recorded");
-}
-
+/* The streams here record no sparse sites (brl_cs::sparse_sites stays zero),
+ * so the merge never moves any. */
 void
 brl_cmd_buffer_move_sparse_sites(struct brl_cmd_buffer *cmd, const void *from,
                                 const void *from_end, uint8_t *to, size_t skip)
@@ -150,10 +143,16 @@ stage_of(struct brl_cmd_buffer *cmd, struct brl_cs *cs)
       if (cmd->tess_batch.stages[i] == cs)
          return i;
    }
+   for (unsigned i = 0; i < BRL_GS_STAGES; ++i) {
+      if (cmd->gs_batch.stages[i] == cs)
+         return i;
+   }
    abort();
 }
 
-/* The VS and TCS launches. */
+static unsigned m5_dispatches;
+
+/* The VS and TCS/GS launches. */
 void
 brl_dispatch_g17p_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
                         struct brl_shader *s, struct agx_grid grid,
@@ -161,8 +160,21 @@ brl_dispatch_g17p_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
 {
    (void)s;
    (void)local_size;
-   if (grid.count[0])
+   if (agx_is_indirect(grid) || grid.count[0])
       launch(cs, cur_draw, stage_of(cmd, cs));
+}
+
+void
+brl_dispatch_m5_native(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
+                      struct brl_shader *s, struct agx_grid grid,
+                      struct agx_workgroup local_size)
+{
+   (void)s;
+   (void)local_size;
+   if (agx_is_indirect(grid) || grid.count[0]) {
+      m5_dispatches++;
+      launch(cs, cur_draw, stage_of(cmd, cs));
+   }
 }
 
 /* The precompiled kernels, through the pre-graphics getter as the driver's
@@ -399,6 +411,19 @@ main(void)
      stage_major(r, n, 0, 3, 0) && count(r, n, WEAK) == 0 && link_ok &&
         pre->stream_linked);
 
+   /* A patch site at a stage's tail (brl_cdm_note_alias_site()) stays: the
+    * next draw's launch goes after it. */
+   cmd = new_cmd();
+   pre = open_pre_gfx(cmd);
+   record_draw(cmd, 0, 0);
+   struct brl_cs *pinned = cmd->tess_batch.stages[BRL_TESS_STAGE_VS];
+   pinned->alias_pin = pinned->current;
+   record_draw(cmd, 1, 0);
+   brl_tess_batch_flush(cmd);
+   n = decode(pre, r, MAX_RECORDS, &link_ok);
+   T("patch site: kept", n > 2 && r[0] == (LAUNCH | BRL_TESS_STAGE_VS) &&
+                            r[1] == WEAK && count(r, n, WEAK) == 1);
+
    /* Other pre-graphics work splits the batch: it follows the tessellation
     * of the draws before it and precedes that of the draws after it. */
    cmd = new_cmd();
@@ -484,18 +509,170 @@ main(void)
    brl_tess_batch_reset(cmd);
    T("reset", cmd->tess_batch.draws == 0 && !cmd->tess_batch.stages[0]);
 
+   /* M5 HAL300 path routes VS/TCS through brl_dispatch_m5_native() and produces
+    * the same stage-major batched stream with five strong flushes. */
+   struct brl_cmd_buffer *m5_cmd = new_cmd();
+   brl_cmd_buffer_device(m5_cmd)->dev.chip = AGX_CHIP_G17S;
+   struct brl_cs *m5_pre = open_pre_gfx(m5_cmd);
+   m5_dispatches = 0;
+   for (unsigned d = 0; d < 3; ++d)
+      record_draw(m5_cmd, d, 0);
+   brl_tess_batch_flush(m5_cmd);
+   n = decode(m5_pre, r, MAX_RECORDS, &link_ok);
+   T("M5 3 draws: routes VS/TCS via brl_dispatch_m5_native", m5_dispatches == 6);
+   T("M5 3 draws: stage-major", stage_major(r, n, 0, 3, 0));
+   T("M5 3 draws: 5 barriers", count(r, n, STRONG) == 5 && count(r, n, WEAK) == 0);
+   T("M5 3 draws: stats", m5_pre->stats.cmds == 15 && m5_cmd->tess_batch.draws == 0);
+   brl_tess_batch_reset(m5_cmd);
+
    /* Which draws may join a batch. */
    struct agx_draw direct = {.b = agx_3d(3, 1, 1)};
+   struct agx_draw direct_restart = {.b = agx_3d(3, 1, 1), .restart = true};
    struct agx_draw indirect = {.b = agx_grid_indirect(0x10000)};
-   T("batchable: direct", brl_tess_batchable(AGX_CHIP_G17P, direct, false, false));
+   T("batchable: direct (HAL200)",
+     brl_tess_batchable(AGX_CHIP_G17P, direct, false, false));
+   T("batchable: native AGX3 G15/G16",
+     brl_tess_batchable(AGX_CHIP_G15G, direct, false, false) &&
+        brl_tess_batchable(AGX_CHIP_G16G, direct, false, false));
+   T("batchable: direct (M5 G17S)",
+     brl_tess_batchable(AGX_CHIP_G17S, direct, false, false));
+   T("batchable: direct (M5 G17G)",
+     brl_tess_batchable(AGX_CHIP_G17G, direct, false, false));
    T("batchable: not indirect",
-     !brl_tess_batchable(AGX_CHIP_G17P, indirect, false, false));
+     !brl_tess_batchable(AGX_CHIP_G17P, indirect, false, false) &&
+     !brl_tess_batchable(AGX_CHIP_G17S, indirect, false, false));
+   T("batchable: not with primitive restart",
+     !brl_tess_batchable(AGX_CHIP_G17P, direct_restart, false, false) &&
+     !brl_tess_batchable(AGX_CHIP_G15S, direct_restart, false, false) &&
+     !brl_tess_batchable(AGX_CHIP_G17S, direct_restart, false, false));
    T("batchable: not with a geometry shader",
-     !brl_tess_batchable(AGX_CHIP_G17P, direct, true, false));
+     !brl_tess_batchable(AGX_CHIP_G17P, direct, true, false) &&
+     !brl_tess_batchable(AGX_CHIP_G17S, direct, true, false));
    T("batchable: not with queries counting",
-     !brl_tess_batchable(AGX_CHIP_G17P, direct, false, true));
-   T("batchable: not on other chips",
-     !brl_tess_batchable(AGX_CHIP_G13G, direct, false, false));
+     !brl_tess_batchable(AGX_CHIP_G17P, direct, false, true) &&
+     !brl_tess_batchable(AGX_CHIP_G17S, direct, false, true));
+   T("batchable: not on AGX2 or AGX3D",
+     !brl_tess_batchable(AGX_CHIP_G13G, direct, false, false) &&
+     !brl_tess_batchable(AGX_CHIP_G18G, direct, false, false));
+
+   /* Batched indirect GS draws: 3 setups overlapped -> 1 strong flush ->
+    * 3 indirect SW VS (weak barriers kept, 0 strong flushes between draws) ->
+    * 1 strong flush -> 3 indirect SW GS -> 1 strong flush. */
+   {
+      struct brl_cmd_buffer *gs_cmd = new_cmd();
+      struct brl_cs *gs_pre = open_pre_gfx(gs_cmd);
+      static struct brl_shader gs_vs, gs_main;
+      gs_vs.b.info.stats.instrs = gs_main.b.info.stats.instrs = 2;
+      const struct libagx_gs_setup_indirect_args gsi = {0};
+      const struct agx_workgroup wg = agx_workgroup(64, 1, 1);
+
+      for (unsigned d = 0; d < 3; ++d) {
+         cur_draw = d;
+         brl_launch_gs_batched(gs_cmd, &gsi, &gs_vs, &gs_main,
+                              agx_grid_indirect_local(0x1000 + d * 64),
+                              agx_grid_indirect_local(0x2000 + d * 64), wg);
+      }
+      T("gs batch: pending before flush", gs_cmd->gs_batch.draws == 3 &&
+                                             gs_pre->stats.cmds == 0);
+      other_work(gs_cmd);
+      n = decode(gs_pre, r, MAX_RECORDS, &link_ok);
+      /* 3 setups + STRONG + (3 VS + 2 WEAK + STRONG) +
+       * (3 GS + 2 WEAK + STRONG) + OTHER + STRONG = 18 records. */
+      const uint32_t exp_gs[] = {
+         LAUNCH | (0u << 4) | BRL_GS_STAGE_SETUP,
+         LAUNCH | (1u << 4) | BRL_GS_STAGE_SETUP,
+         LAUNCH | (2u << 4) | BRL_GS_STAGE_SETUP,
+         STRONG,
+         LAUNCH | (0u << 4) | BRL_GS_STAGE_VS,
+         WEAK,
+         LAUNCH | (1u << 4) | BRL_GS_STAGE_VS,
+         WEAK,
+         LAUNCH | (2u << 4) | BRL_GS_STAGE_VS,
+         STRONG,
+         LAUNCH | (0u << 4) | BRL_GS_STAGE_GS,
+         WEAK,
+         LAUNCH | (1u << 4) | BRL_GS_STAGE_GS,
+         WEAK,
+         LAUNCH | (2u << 4) | BRL_GS_STAGE_GS,
+         STRONG,
+         OTHER,
+         STRONG,
+      };
+      T("gs batch: 3 indirect draws flushed before other_work",
+        link_ok && gs_cmd->gs_batch.draws == 0 && n == ARRAY_SIZE(exp_gs) &&
+           memcmp(r, exp_gs, sizeof(exp_gs)) == 0);
+      T("gs batchable predicates",
+        brl_gs_batchable(AGX_CHIP_G17P, false, false, false) &&
+           brl_gs_batchable(AGX_CHIP_G17S, false, false, false) &&
+           !brl_gs_batchable(AGX_CHIP_G17P, true, false, false) &&
+           !brl_gs_batchable(AGX_CHIP_G17P, false, true, false) &&
+           !brl_gs_batchable(AGX_CHIP_G17P, false, false, true) &&
+           !brl_gs_batchable(AGX_CHIP_G13G, false, false, false) &&
+           !brl_gs_batchable(AGX_CHIP_G18G, false, false, false));
+
+      /* Direct GS draws overlap without separating weak barriers and skip the
+       * empty SETUP stage. */
+      struct brl_cmd_buffer *gs_dir = new_cmd();
+      struct brl_cs *dir_pre = open_pre_gfx(gs_dir);
+      for (unsigned d = 0; d < 3; ++d) {
+         cur_draw = d;
+         brl_launch_gs_batched(gs_dir, NULL, &gs_vs, &gs_main, agx_1d(64),
+                              agx_1d(32), wg);
+      }
+      brl_tess_batch_flush(gs_dir);
+      n = decode(dir_pre, r, MAX_RECORDS, &link_ok);
+      const uint32_t exp_dir[] = {
+         LAUNCH | (0u << 4) | BRL_GS_STAGE_VS,
+         LAUNCH | (1u << 4) | BRL_GS_STAGE_VS,
+         LAUNCH | (2u << 4) | BRL_GS_STAGE_VS,
+         STRONG,
+         LAUNCH | (0u << 4) | BRL_GS_STAGE_GS,
+         LAUNCH | (1u << 4) | BRL_GS_STAGE_GS,
+         LAUNCH | (2u << 4) | BRL_GS_STAGE_GS,
+         STRONG,
+      };
+      T("gs batch: direct draws overlap without weak barriers",
+        link_ok && n == ARRAY_SIZE(exp_dir) &&
+           memcmp(r, exp_dir, sizeof(exp_dir)) == 0);
+      brl_tess_batch_reset(gs_dir);
+
+      /* Indirect GS draw -> empty direct GS grid (e.g. 2 vertices on
+       * TRIANGLE_LIST) -> non-empty direct GS draw must NOT drop the indirect
+       * launch's trailing weak ordering barrier. */
+      struct brl_cmd_buffer *gs_mix = new_cmd();
+      struct brl_cs *mix_pre = open_pre_gfx(gs_mix);
+      cur_draw = 0;
+      brl_launch_gs_batched(gs_mix, &gsi, &gs_vs, &gs_main,
+                           agx_grid_indirect_local(0x1000),
+                           agx_grid_indirect_local(0x2000), wg);
+      cur_draw = 1;
+      brl_launch_gs_batched(gs_mix, NULL, &gs_vs, &gs_main, agx_1d(2),
+                           agx_1d(0), wg);
+      cur_draw = 2;
+      brl_launch_gs_batched(gs_mix, NULL, &gs_vs, &gs_main, agx_1d(3),
+                           agx_1d(1), wg);
+      brl_tess_batch_flush(gs_mix);
+      n = decode(mix_pre, r, MAX_RECORDS, &link_ok);
+      const uint32_t exp_mix[] = {
+         LAUNCH | (0u << 4) | BRL_GS_STAGE_SETUP,
+         STRONG,
+         LAUNCH | (0u << 4) | BRL_GS_STAGE_VS,
+         WEAK,
+         LAUNCH | (1u << 4) | BRL_GS_STAGE_VS,
+         LAUNCH | (2u << 4) | BRL_GS_STAGE_VS,
+         STRONG,
+         LAUNCH | (0u << 4) | BRL_GS_STAGE_GS,
+         WEAK,
+         LAUNCH | (2u << 4) | BRL_GS_STAGE_GS,
+         STRONG,
+      };
+      T("gs batch: indirect -> empty direct -> direct keeps indirect weak barrier",
+        link_ok && n == ARRAY_SIZE(exp_mix) &&
+           memcmp(r, exp_mix, sizeof(exp_mix)) == 0);
+      brl_tess_batch_reset(gs_mix);
+
+      brl_tess_batch_reset(gs_cmd);
+   }
 
    for (unsigned i = 0; i < nchunks; ++i)
       free(chunks[i]);
@@ -529,6 +706,20 @@ brl_sync_check_cs(struct brl_cmd_buffer *cmd)
    abort();
 }
 
+void
+brl_sync_flush_lead_timestamp(struct brl_cmd_buffer *cmd)
+{
+   (void)cmd;
+   abort();
+}
+
+void
+brl_sync_flush_stamp_copies_as_carriers(struct brl_cmd_buffer *cmd)
+{
+   (void)cmd;
+   abort();
+}
+
 bool
 brl_cs_init_graphics(struct brl_cmd_buffer *cmd, struct brl_cs *cs)
 {
@@ -548,7 +739,39 @@ brl_sync_stream_created(struct brl_cmd_buffer *cmd, struct brl_cs *cs,
 }
 
 void
+brl_sync_promote_heap_reset(struct brl_cmd_buffer *cmd, struct brl_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+}
+
+void
 brl_flush_query_resets(struct brl_cmd_buffer *cmd, struct brl_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+/* No robust-index repairs are queued here. */
+void
+brl_flush_robust_index_pending(struct brl_cmd_buffer *cmd, struct brl_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+brl_flush_g17p_mesh_skip_pending(struct brl_cmd_buffer *cmd, struct brl_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+brl_flush_pending_indirect(struct brl_cmd_buffer *cmd, struct brl_cs *cs)
 {
    (void)cmd;
    (void)cs;

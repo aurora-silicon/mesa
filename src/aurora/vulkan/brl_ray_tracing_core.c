@@ -15,6 +15,9 @@ brl_rt_group_from_create_info(struct brl_ray_tracing_group *out,
                              uint32_t any_hit_shader,
                              uint32_t intersection_shader)
 {
+   if (!out)
+      return false;
+
    struct brl_ray_tracing_group group = {
       .recursive_index = VK_SHADER_UNUSED_KHR,
       .ahit_index = VK_SHADER_UNUSED_KHR,
@@ -52,17 +55,77 @@ brl_rt_group_from_create_info(struct brl_ray_tracing_group *out,
    return true;
 }
 
+static bool
+brl_rt_index_valid(uint32_t index, uint32_t stage_count)
+{
+   return index == VK_SHADER_UNUSED_KHR || index < stage_count;
+}
+
+bool
+brl_rt_group_indices_valid(const struct brl_ray_tracing_group *group,
+                          uint32_t stage_count)
+{
+   if (!group)
+      return false;
+
+   return brl_rt_index_valid(group->recursive_index, stage_count) &&
+          brl_rt_index_valid(group->ahit_index, stage_count) &&
+          brl_rt_index_valid(group->isec_index, stage_count);
+}
+
+static bool
+brl_rt_slot_takes(uint32_t index, const VkShaderStageFlagBits *stages,
+                 VkShaderStageFlags allowed)
+{
+   if (index == VK_SHADER_UNUSED_KHR)
+      return true;
+   if (!stages)
+      return false;
+
+   const uint32_t stage = (uint32_t)stages[index];
+   return stage != 0 && (stage & (stage - 1u)) == 0 && (stage & allowed) != 0;
+}
+
+bool
+brl_rt_group_stages_valid(const struct brl_ray_tracing_group *group,
+                         uint32_t stage_count,
+                         const VkShaderStageFlagBits *stages)
+{
+   return brl_rt_group_indices_valid(group, stage_count) &&
+          brl_rt_slot_takes(group->recursive_index, stages,
+                           VK_SHADER_STAGE_RAYGEN_BIT_KHR |
+                              VK_SHADER_STAGE_MISS_BIT_KHR |
+                              VK_SHADER_STAGE_CALLABLE_BIT_KHR |
+                              VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR) &&
+          brl_rt_slot_takes(group->ahit_index, stages,
+                           VK_SHADER_STAGE_ANY_HIT_BIT_KHR) &&
+          brl_rt_slot_takes(group->isec_index, stages,
+                           VK_SHADER_STAGE_INTERSECTION_BIT_KHR);
+}
+
+static uint32_t
+brl_rt_rebase_index(uint32_t index, uint32_t stage_base)
+{
+   if (index == VK_SHADER_UNUSED_KHR)
+      return VK_SHADER_UNUSED_KHR;
+
+   /* Saturate overflow (and sums that would alias VK_SHADER_UNUSED_KHR) to the
+    * largest out-of-range non-unused sentinel so brl_rt_group_indices_valid()
+    * rejects the rebased group rather than binding a wrapped stage index. */
+   if (stage_base >= VK_SHADER_UNUSED_KHR - index)
+      return VK_SHADER_UNUSED_KHR - 1u;
+
+   return stage_base + index;
+}
+
 struct brl_ray_tracing_group
 brl_rt_group_rebase(struct brl_ray_tracing_group src, uint32_t stage_base)
 {
    struct brl_ray_tracing_group dst = src;
 
-   if (src.recursive_index != VK_SHADER_UNUSED_KHR)
-      dst.recursive_index = stage_base + src.recursive_index;
-   if (src.ahit_index != VK_SHADER_UNUSED_KHR)
-      dst.ahit_index = stage_base + src.ahit_index;
-   if (src.isec_index != VK_SHADER_UNUSED_KHR)
-      dst.isec_index = stage_base + src.isec_index;
+   dst.recursive_index = brl_rt_rebase_index(src.recursive_index, stage_base);
+   dst.ahit_index = brl_rt_rebase_index(src.ahit_index, stage_base);
+   dst.isec_index = brl_rt_rebase_index(src.isec_index, stage_base);
 
    return dst;
 }
@@ -70,6 +133,9 @@ brl_rt_group_rebase(struct brl_ray_tracing_group src, uint32_t stage_base)
 void
 brl_rt_write_group_handle(void *dst, struct brl_ray_tracing_group_handle handle)
 {
+   if (!dst)
+      return;
+
    uint8_t *bytes = dst;
 
    memset(bytes, 0, BRL_RAY_TRACING_GROUP_HANDLE_SIZE);
@@ -80,46 +146,70 @@ brl_rt_write_group_handle(void *dst, struct brl_ray_tracing_group_handle handle)
    bytes[3] = (uint8_t)(handle.index >> 24);
 }
 
-static uint32_t
-max2(uint32_t a, uint32_t b)
+static uint64_t
+max2_u64(uint64_t a, uint64_t b)
 {
    return a > b ? a : b;
 }
 
-static uint32_t
-max3(uint32_t a, uint32_t b, uint32_t c)
+static uint64_t
+max3_u64(uint64_t a, uint64_t b, uint64_t c)
 {
-   return max2(max2(a, b), c);
+   return max2_u64(max2_u64(a, b), c);
+}
+
+static uint64_t
+add_sat_u64(uint64_t a, uint64_t b)
+{
+   return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
+static uint64_t
+mul_sat_u64(uint64_t a, uint64_t b)
+{
+   return a && b > UINT64_MAX / a ? UINT64_MAX : a * b;
+}
+
+static uint32_t
+clamp_u32(uint64_t x)
+{
+   return x > UINT32_MAX ? UINT32_MAX : (uint32_t)x;
 }
 
 uint32_t
 brl_rt_pipeline_stack_size(const struct brl_rt_stack_sizes *sizes,
-                          uint32_t recursion_depth)
+                          uint32_t recursion_depth, bool callables_nest)
 {
-   const uint32_t first_level =
-      max3(sizes->closest_hit, sizes->miss,
-           sizes->intersection + sizes->any_hit);
-   const uint32_t deeper_level = max2(sizes->closest_hit, sizes->miss);
+   if (!sizes)
+      return 0;
 
-   uint32_t total = sizes->raygen;
+   const uint64_t first_level =
+      max3_u64(sizes->closest_hit, sizes->miss,
+               (uint64_t)sizes->intersection + (uint64_t)sizes->any_hit);
+   const uint64_t deeper_level = max2_u64(sizes->closest_hit, sizes->miss);
+
+   uint64_t total = sizes->raygen;
 
    if (recursion_depth >= 1) {
-      total += first_level;
-      total += (recursion_depth - 1) * deeper_level;
+      total = add_sat_u64(total, first_level);
+      total = add_sat_u64(total, mul_sat_u64(recursion_depth - 1u, deeper_level));
    }
 
-   /* A callable may be invoked from any stage and may itself call another; the
-    * specification bounds the chain only through maxRayRecursionDepth's
-    * required minimum of 31, so reserve that many frames. */
-   total += 31 * sizes->callable;
+   /* A callable that calls no other callable occupies one frame above the
+    * stage that called it, and the deepest such stage is already counted
+    * above. A chain of callables is bounded only through
+    * maxRayRecursionDepth's required minimum of 31, so reserve that many
+    * frames when one can form. */
+   total = add_sat_u64(total, mul_sat_u64(callables_nest ? 31u : 1u,
+                                          sizes->callable));
 
-   return total;
+   return clamp_u32(total);
 }
 
-static uint32_t
-align16(uint32_t x)
+static uint64_t
+align16_u64(uint64_t x)
 {
-   return (x + 15) & ~15u;
+   return add_sat_u64(x, 15u) & ~UINT64_C(15);
 }
 
 uint32_t
@@ -127,25 +217,60 @@ brl_rt_continuation_stack_size(const struct brl_rt_stack_sizes *sizes,
                               uint32_t recursion_depth, bool has_callables,
                               uint32_t traversing_frame, uint32_t *max_frame)
 {
-   const uint32_t chit_miss = align16(max2(sizes->closest_hit, sizes->miss));
-   const uint32_t callable = align16(sizes->callable);
-   const uint32_t traversal =
-      align16(sizes->intersection) + align16(sizes->any_hit);
+   if (!sizes) {
+      if (max_frame)
+         *max_frame = 0;
+      return 0;
+   }
 
-   uint32_t leaf = max3(chit_miss, callable, traversal);
-   leaf = max2(leaf, align16(sizes->raygen));
+   const uint64_t chit_miss =
+      align16_u64(max2_u64(sizes->closest_hit, sizes->miss));
+   const uint64_t callable = align16_u64(sizes->callable);
+   const uint64_t traversal =
+      add_sat_u64(align16_u64(sizes->intersection), align16_u64(sizes->any_hit));
+
+   uint64_t leaf = max3_u64(chit_miss, callable, traversal);
+   leaf = max2_u64(leaf, align16_u64(sizes->raygen));
    if (traversing_frame)
-      leaf = max2(leaf, align16(traversing_frame) + traversal);
+      leaf = max2_u64(leaf, add_sat_u64(align16_u64(traversing_frame), traversal));
 
-   uint32_t total = BRL_RT_RETURN_RECORD_SIZE;
-   total += align16(sizes->raygen) + BRL_RT_RETURN_RECORD_SIZE;
-   total += recursion_depth * (chit_miss + BRL_RT_RETURN_RECORD_SIZE);
-   if (has_callables)
-      total += 31 * (callable + BRL_RT_RETURN_RECORD_SIZE);
-   total += leaf;
+   uint64_t total = BRL_RT_RETURN_RECORD_SIZE;
+   total = add_sat_u64(
+      total, add_sat_u64(align16_u64(sizes->raygen), BRL_RT_RETURN_RECORD_SIZE));
+   total = add_sat_u64(
+      total, mul_sat_u64(recursion_depth,
+                         add_sat_u64(chit_miss, BRL_RT_RETURN_RECORD_SIZE)));
+   if (has_callables) {
+      total = add_sat_u64(
+         total, mul_sat_u64(31u, add_sat_u64(callable, BRL_RT_RETURN_RECORD_SIZE)));
+   }
+   total = add_sat_u64(total, leaf);
 
-   *max_frame = leaf;
-   return total;
+   if (max_frame)
+      *max_frame = clamp_u32(leaf);
+   return clamp_u32(total);
+}
+
+bool
+brl_rt_total_scratch_size(uint32_t base_scratch, uint32_t stack_size,
+                         bool align_base_16, uint32_t *out_base,
+                         uint32_t *out_total)
+{
+   uint64_t base = base_scratch;
+   if (align_base_16) {
+      if (base > UINT32_MAX - 15u)
+         return false;
+      base = (base + 15u) & ~UINT64_C(15);
+   }
+
+   if (stack_size == UINT32_MAX || base + (uint64_t)stack_size > UINT32_MAX)
+      return false;
+
+   if (out_base)
+      *out_base = (uint32_t)base;
+   if (out_total)
+      *out_total = (uint32_t)(base + (uint64_t)stack_size);
+   return true;
 }
 
 uint32_t
@@ -154,6 +279,9 @@ brl_rt_group_stack_size(const struct brl_rt_stack_sizes *sizes,
                        VkShaderGroupShaderKHR which,
                        uint32_t recursive_stage_size)
 {
+   if (!sizes || !group)
+      return 0;
+
    switch (which) {
    case VK_SHADER_GROUP_SHADER_GENERAL_KHR:
    case VK_SHADER_GROUP_SHADER_CLOSEST_HIT_KHR:
@@ -180,6 +308,8 @@ void
 brl_rt_launch_group_count(uint32_t width, uint32_t height, uint32_t depth,
                          uint32_t out[3])
 {
+   if (!out)
+      return;
    /* Round up without overflowing: a launch of 0xffffffff rays is refused
     * by maxRayDispatchInvocationCount long before it gets here, but the
     * arithmetic must not wrap even so.  2D/3D launches (height > 1) use 8x4
