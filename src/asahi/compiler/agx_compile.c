@@ -5614,11 +5614,11 @@ agx_lower_agx3_half_converts(agx_context *ctx)
             I->src[0].value != AGX_CONVERT_S8_TO_F)))
          continue;
 
-      /* AGX3B (G16G/G17P) and M5 (AGX3C) convert a signed byte to a half or a
-       * float natively (every byte value at every position of a half, both
-       * result widths). G18 keeps the halfword fallback below. */
+      /* AGX3B (G16G/G17P), M5 (AGX3C), and G18G (AGX3D) convert a signed byte
+       * to a half or a float natively (every byte value at every position of a
+       * half, both result widths), and an unsigned byte to a float natively. */
       if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) && !is_g18g &&
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           I->src[0].value == AGX_CONVERT_S8_TO_F && I->round == AGX_ROUND_RTE &&
           (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32) &&
           I->src[1].size == AGX_SIZE_16 && !I->src[1].abs && !I->src[1].neg &&
@@ -5626,7 +5626,7 @@ agx_lower_agx3_half_converts(agx_context *ctx)
          continue;
 
       if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) && !is_g18g &&
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           I->src[0].value == AGX_CONVERT_U8_TO_F && I->round == AGX_ROUND_RTE &&
           I->dest[0].size == AGX_SIZE_32 && I->src[1].size == AGX_SIZE_16 &&
           !I->src[1].abs && !I->src[1].neg && !I->src[1].memory)
@@ -10818,8 +10818,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
        * the low eight bits of its half (agx_nir_fold_ubyte_to_float). */
       if (src_sz == 8 && sz == 32 &&
           (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-          !agx_is_g18g(&b->shader->key->dev)) {
+           b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)) {
          nir_scalar s = nir_scalar_chase_movs(
             nir_get_scalar(instr->src[0].src.ssa, instr->src[0].swizzle[0]));
          if (nir_scalar_is_alu(s) &&
@@ -10844,7 +10843,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
          (src_sz == 32 || src_sz == 8);
       const bool u2f32_byte_agx3c =
          b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-         !b->shader->key->dev.emit_agx3d && (src_sz == 32 || src_sz == 8);
+         (src_sz == 32 || src_sz == 8);
       if (instr->op == nir_op_u2f32 &&
           (u2f32_byte_agx3b || u2f32_byte_agx3c)) {
          nir_scalar x = nir_scalar_chase_movs(
@@ -11014,9 +11013,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
        * mask (agx_nir_fold_byte_to_float, GLSL unpack8()). */
       if (src_sz == 8 &&
           (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-          !b->shader->key->dev.emit_agx3d &&
-          !agx_is_g18g(&b->shader->key->dev)) {
+           b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)) {
          nir_scalar s = nir_scalar_chase_movs(
             nir_get_scalar(instr->src[0].src.ssa, instr->src[0].swizzle[0]));
          if (nir_scalar_is_alu(s) &&
@@ -15634,9 +15631,9 @@ pre_preamble:
       NIR_PASS(late_progress, nir, agx_nir_lower_imul64, true);
 
    /* Before the shift fusions below rewrite the byte extracts it matches. */
-   /* AGX3B (G16G/G17P) and M5 (AGX3C): G18 legalizes byte conversions through
-    * its halfword forms (agx_lower_agx3_half_converts). */
-   if ((agx3b || m5) && !g18_scans) {
+   /* AGX3B (G16G/G17P), M5 (AGX3C), and G18G (AGX3D) convert bytes natively
+    * via int2flt. */
+   if (agx3b || m5) {
       NIR_PASS(late_progress, nir, agx_nir_fold_byte_to_float);
       /* Unsigned byte-to-float stays on the direct AGX3C half-register path:
        * agx_emit_alu (u2f32) converts every byte of a word and the low byte of
@@ -15697,7 +15694,10 @@ pre_preamble:
    /* After fusion has formed the bitfield extracts. Exact, and built from
     * and/or/fadd that every generation has: see agx_nir_lower_bitfield_u2f.c
     * for what it was measured on. On AGX3C (non-G18G), keep byte-aligned
-    * 8-bit fields for agx_emit_alu()'s direct half-register U8_TO_F path.
+    * 8-bit fields for agx_emit_alu()'s direct half-register U8_TO_F path and
+    * agx_opt_agx3_normflt_byte_pairs(). G18G does not run normflt byte-pair
+    * packing yet, so keeping bitfield_u2f avoids throughput regressions on
+    * packed unsigned word extracts while U8_TO_F still serves u2u8/unpack8().
     */
    const bool keep_u8_bytes = m5 && !g18_scans;
    NIR_PASS(late_progress, nir, agx_nir_lower_bitfield_u2f, keep_u8_bytes);
