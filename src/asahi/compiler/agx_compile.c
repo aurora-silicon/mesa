@@ -7941,9 +7941,9 @@ agx_lower_agx3_half_iadd_constants(agx_context *ctx)
  * dynamically indexed uniform arrays produce -- that have no native
  * mixed-width AGX3 encoding (all IMADs, immediate/uniform or saturated
  * IADDs, double-negated IADDs, shifted IADDs outside AGX3C's shift 1..4
- * non-negated form, and all AGX3D forms). Extend each half register
- * explicitly: AGX IR plain half sources are signed and abs selects zero
- * extension; negation and the add's shift stay on the widened operation.
+ * non-negated form, and negated mixed-width IADDs on AGX3D). Extend each half
+ * register explicitly: AGX IR plain half sources are signed and abs selects
+ * zero extension; negation and the add's shift stay on the widened operation.
  *
  * On AGX3B, 32x32->64 IMAD (dest_64) also requires a 32-bit register in slot A
  * and either a 32-bit register or an 8-bit non-abs immediate in slot B (and
@@ -7971,16 +7971,20 @@ agx_lower_agx3_widening_int(agx_context *ctx)
 
       /* AGX3B/AGX3C natively encode unshifted 32-bit register+register IADD
        * with 16-bit source width (plain=sext, abs=zext) in agx3_iadd_encode().
-       * AGX3C additionally encodes shifted (1..4) non-negated mixed-width
-       * register+register IADD in the same form. Keep explicit widening for
-       * unsupported shifts, uniforms/immediates, or G18G. */
-      const bool agx3c_shifted =
+       * AGX3C (including G18G) additionally encodes non-negated shift 0..4
+       * mixed-width register+register IADD in the same form. Keep explicit
+       * widening for unsupported shifts, uniforms/immediates, or negated
+       * mixed-width IADD on G18G. */
+      const bool agx3c_nonneg =
          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-         I->shift <= 4 && !I->src[0].neg && !I->src[1].neg;
-      if (I->op == AGX_OPCODE_IADD && !ctx->key->dev.emit_agx3d &&
-          (I->shift == 0 || agx3c_shifted) &&
-          I->src[0].type == AGX_INDEX_NORMAL && I->src[1].type == AGX_INDEX_NORMAL &&
-          !(I->src[0].neg && I->src[1].neg))
+         I->shift <= 4 && !I->src[0].neg && !I->src[1].neg &&
+         (I->src[0].size == AGX_SIZE_16 || !I->src[0].abs) &&
+         (I->src[1].size == AGX_SIZE_16 || !I->src[1].abs);
+      if (I->op == AGX_OPCODE_IADD &&
+          ((!ctx->key->dev.emit_agx3d && I->shift == 0 &&
+            !(I->src[0].neg && I->src[1].neg)) ||
+           agx3c_nonneg) &&
+          I->src[0].type == AGX_INDEX_NORMAL && I->src[1].type == AGX_INDEX_NORMAL)
          continue;
 
       agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
