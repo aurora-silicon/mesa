@@ -15453,10 +15453,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * every driver-synthesized root load while trimming unused push-constant,
     * dynamic-buffer and trailing tail bytes. Round up for native
     * uniform/global load granularity. Every other stage keeps the whole table. */
-   const bool gfx_trimmed_root =
-      agx_chip_native_or_m5(dev->dev.chip) ||
-      agx_chip_command_stream_generation(dev->dev.chip) ==
-         AGX_CS_GENERATION_AGX2;
+   const bool gfx_trimmed_root = hk_chip_gfx_trimmed_root(dev->dev.chip);
    shader->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
    if (sw_stage == MESA_SHADER_COMPUTE ||
        (gfx_trimmed_root &&
@@ -15628,9 +15625,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool ms_dma = backend_key.no_preamble &&
                        sw_stage == MESA_SHADER_MESH && hw &&
                        nir->info.stage == MESA_SHADER_MESH;
-   if ((agx_chip_native_agx3(dev->dev.chip) && (fs_dma || vs_dma || ms_dma)) ||
-       (agx_chip_g17_m5(dev->dev.chip) &&
-        (fs_dma || vs_dma || ms_dma || (cs_dma && m5_compute_cprog))) ||
+   if ((hk_chip_gfx_uniform_dma(dev->dev.chip) && (fs_dma || vs_dma || ms_dma)) ||
+       (agx_chip_g17_m5(dev->dev.chip) && cs_dma && m5_compute_cprog) ||
        (agx_chip_direct_compute_uniform_dma(dev->dev.chip) && cs_dma)) {
       backend_key.g17p_uniform_dma = true;
       backend_key.g17p_dma_root = root;
