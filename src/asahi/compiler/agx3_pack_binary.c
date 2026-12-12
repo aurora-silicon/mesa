@@ -19738,10 +19738,11 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             continue;
          }
 
-         /* Keep the uniform half of a native tied min/max in the uniform file.
-          * Canonicalize just as the register/minifloat path below does.
-          * G18G keeps its own compare-select forms below. */
-         if (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
+         /* AGX3C (including G18G via agx3_transcode) encodes 16-bit and 32-bit
+          * float compare-selects with 8-bit integer select immediates (and
+          * optional minifloat compare immediates) via
+          * agx3_alu_fcmp_select{16,32}_gpu1(). */
+         if (enc == AGX_ISA_ENCODING_AGX3C &&
              I->op == AGX_OPCODE_FCMPSEL &&
              I->nr_dests == 1 && I->nr_srcs == 4 && !I->saturate &&
              !I->fcmpsel_minifloat_select &&

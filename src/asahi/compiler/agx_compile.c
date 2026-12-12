@@ -8240,7 +8240,7 @@ static bool
 agx3c_fsel16_imm_encodable(const agx_context *ctx, const agx_instr *I)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->key->dev.emit_agx3d || I->op != AGX_OPCODE_FCMPSEL ||
+       I->op != AGX_OPCODE_FCMPSEL ||
        I->nr_dests != 1 || I->nr_srcs != 4 || I->saturate ||
        I->fcmpsel_minifloat_select ||
        (I->dest[0].type != AGX_INDEX_NORMAL &&
@@ -8939,12 +8939,14 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
             }
             I->fcmpsel_minifloat_select = false;
          }
-         /* G18G's half FSEL is grounded only with all four sources in half
-          * registers (agx3_alu_fcmp_select_half_gpu1). Compare slots hold
-          * minifloats, so materialize their half value; select slots are
-          * bit patterns. M6 only. */
+         /* Materialize immediates on any remaining G18G half FSEL that
+          * agx3c_fsel16_imm_encodable() did not accept (all-register fallback
+          * via agx3_alu_fcmp_select_half_gpu1). Compare slots hold minifloats,
+          * so materialize their half/float value; select slots are bit
+          * patterns. M6 only. */
          if (agx_is_g18g(&ctx->key->dev) &&
-             I->op == AGX_OPCODE_FCMPSEL && I->dest[0].size == AGX_SIZE_16) {
+             I->op == AGX_OPCODE_FCMPSEL && I->dest[0].size == AGX_SIZE_16 &&
+             !agx3c_fsel16_imm_encodable(ctx, I)) {
             for (unsigned s = 0; s < 4; ++s) {
                agx_index v = I->src[s];
                if (v.type != AGX_INDEX_IMMEDIATE)
