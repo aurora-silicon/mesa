@@ -1469,6 +1469,16 @@ void agx_dce(agx_context *ctx, bool partial);
 void agx_pressure_schedule(agx_context *ctx);
 #define AGX_HOIST_WINDOW 64
 bool agx_hoist_loads(agx_context *ctx);
+
+/* A refused compile does not report its hoist distance. Only a successful
+ * compile with no loads moved proves the unhoisted schedule is redundant.
+ */
+static inline bool
+agx_needs_unhoisted_trial(unsigned window, bool compiled, unsigned max_dist)
+{
+   return window != 0 && (!compiled || max_dist != 0);
+}
+
 bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
                                  int64_t *end_out, unsigned *total_shift_out);
 bool agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B);

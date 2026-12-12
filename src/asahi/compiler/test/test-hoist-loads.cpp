@@ -876,6 +876,19 @@ TEST_F(HoistLoads, Agx3BHoistsExplicitLodSampleAndImageLoadAboveAlu)
       });
 }
 
+TEST_F(HoistLoads, RetryRefusedHoistedCompile)
+{
+   /* Both the initial compile and rematerialization trials leave the
+    * distance at zero on refusal. Retry once with hoisting disabled.
+    */
+   EXPECT_TRUE(agx_needs_unhoisted_trial(AGX_HOIST_WINDOW, false, 0));
+   EXPECT_FALSE(agx_needs_unhoisted_trial(0, false, 0));
+
+   /* On success only an actual move can change the unhoisted result. */
+   EXPECT_FALSE(agx_needs_unhoisted_trial(AGX_HOIST_WINDOW, true, 0));
+   EXPECT_TRUE(agx_needs_unhoisted_trial(AGX_HOIST_WINDOW, true, 1));
+}
+
 TEST_F(HoistLoads, ReturnsMovedStatus)
 {
    {

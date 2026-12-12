@@ -23961,13 +23961,14 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
       opt_select_shifted_half, did_select_shifted_half, 0, false,
       AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, &hoist_max_dist);
-   const bool did_hoist_loads = hoist_max_dist != 0;
+   const bool try_unhoisted =
+      agx_needs_unhoisted_trial(hoist_window, compiled, hoist_max_dist);
 
    /* A hoisted load keeps its result and address live for longer. Fall back to
-    * the unhoisted schedule if hoisting actually moved instructions and the
-    * hoisted program was refused, if hoisting dropped an occupancy tier or
-    * increased spills on compute, if hoisting knocked a non-spilling M5
-    * fragment shader below the 832-thread occupancy tier (128 halves) where
+    * the unhoisted schedule if the hoisted program was refused, if hoisting
+    * dropped an occupancy tier or increased spills on compute, if hoisting
+    * knocked a non-spilling M5 fragment shader below the 832-thread occupancy
+    * tier (128 halves) where
     * unhoisting recovers occupancy without spilling, or if hoisting pushed an
     * AGX3B vertex/fragment shader into spilling where unhoisting strictly
     * reduces spills without regressing occupancy. */
@@ -23978,21 +23979,21 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    const unsigned m5_fs_hoist_min_threads =
       agx_occupancy_for_register_count(128).max_threads;
    const bool check_compute_hoist =
-      did_hoist_loads && can_retry && (m5_main || g18g_main || agx3b_main) &&
+      try_unhoisted && can_retry && (m5_main || g18g_main || agx3b_main) &&
       nir->info.stage == MESA_SHADER_COMPUTE &&
       (agx_occupancy_for_register_count(out->nr_gprs).max_threads <
           max_threads_hoist ||
        agx_spill_ops(&out->stats) > 0);
    const bool check_m5_fs_hoist =
-      did_hoist_loads && compiled && m5_main &&
+      try_unhoisted && compiled && m5_main &&
       nir->info.stage == MESA_SHADER_FRAGMENT &&
       agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
       agx_occupancy_for_register_count(out->nr_gprs).max_threads <
          m5_fs_hoist_min_threads;
    const bool retry_unhoist_spill =
-      did_hoist_loads && can_retry && (agx3b_main || g18g_main) &&
+      try_unhoisted && can_retry && (agx3b_main || g18g_main) &&
       (agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0);
-   if ((did_hoist_loads && !compiled) || check_compute_hoist ||
+   if ((try_unhoisted && !compiled) || check_compute_hoist ||
        check_m5_fs_hoist || retry_unhoist_spill) {
       struct util_dynarray trial = {0};
       bool ok = true;
@@ -24252,8 +24253,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       };
 
       bool lifted_tier = false;
-      bool trial_hoisted[ARRAY_SIZE(trials)] = {false};
-      bool trial_ran[ARRAY_SIZE(trials)] = {false};
+      bool skip_unhoisted[ARRAY_SIZE(trials)] = {false};
       for (unsigned i = 0; i < ARRAY_SIZE(trials); ++i) {
          const unsigned target = trials[i].cap;
          const bool split_remat = trials[i].split_remat;
@@ -24262,7 +24262,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          if (trials[i].unhoist) {
             bool redundant = false;
             for (unsigned j = 0; j < i; ++j) {
-               if (trial_ran[j] && !trials[j].unhoist && !trial_hoisted[j] &&
+               if (skip_unhoisted[j] && !trials[j].unhoist &&
                    trials[j].cap == target &&
                    trials[j].split_remat == split_remat &&
                    trials[j].pressure_first == trials[i].pressure_first) {
@@ -24297,8 +24297,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             trials[i].pressure_first ? AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST
                                      : selected_sched_mode,
             trial_hoist_window, &trial_hoist_dist);
-         trial_ran[i] = true;
-         trial_hoisted[i] = trial_hoist_dist != 0;
+         skip_unhoisted[i] =
+            !agx_needs_unhoisted_trial(trial_hoist_window, ok, trial_hoist_dist);
 
          /* A few duplicated ALU instructions can buy an occupancy step. Keep
           * rematerialization only when it preserves the scoreboard costs. */
