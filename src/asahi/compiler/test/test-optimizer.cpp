@@ -318,7 +318,9 @@ TEST_F(Optimizer, G17PPreservesHalfWidenBeforeFltnorm)
 TEST_F(Optimizer, G18GPreservesEpilogConversions)
 {
    /* A G18G mediump fragment epilog widens half exports, blends in f32, then
-    * packs normalized color. All three boundaries must keep their widths. */
+    * packs normalized color. FADD folds the unmodified scalar half GPR
+    * directly, while narrowing to f16 (with multiple uses of sum) and
+    * fltnorm_agx3 keep their explicit conversion widths. */
    agx_builder *actual = agx_test_builder(mem_ctx);
    agx_builder *expected = agx_test_builder(mem_ctx);
    struct agx_shader_key key = {};
@@ -328,7 +330,8 @@ TEST_F(Optimizer, G18GPreservesEpilogConversions)
       b->shader->key = &key;
       agx_index wide = agx_temp(b->shader, AGX_SIZE_32);
       agx_fmov_to(b, wide, hx);
-      agx_index sum = agx_fadd(b, wide, wy);
+      agx_index sum = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fadd_to(b, sum, b == expected ? hx : wide, wy);
       agx_index narrow = agx_temp(b->shader, AGX_SIZE_16);
       agx_fmov_to(b, narrow, sum);
       agx_unit_test(b, narrow);
@@ -840,8 +843,8 @@ TEST_F(Optimizer, G17PPreservesStandaloneSaturate)
    ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
 }
 
-/* AGX3B FFMA, FADD, and FMUL take the saturate of their result; transcendentals
- * and G18G keep the standalone saturate. */
+/* AGX3B and G18G FFMA, FADD, and FMUL take the saturate of their result;
+ * transcendentals keep the standalone saturate. */
 TEST_F(Optimizer, Agx3bFoldsSaturateIntoFfmaFaddAndFmul)
 {
    struct Case {
@@ -855,9 +858,10 @@ TEST_F(Optimizer, Agx3bFoldsSaturateIntoFfmaFaddAndFmul)
       {"agx3b_fadd", AGX_ISA_ENCODING_AGX3B, false, AGX_OPCODE_FADD, true},
       {"agx3b_fmul", AGX_ISA_ENCODING_AGX3B, false, AGX_OPCODE_FMUL, true},
       {"agx3b_rcp", AGX_ISA_ENCODING_AGX3B, false, AGX_OPCODE_RCP, false},
-      {"g18g_ffma", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FFMA, false},
-      {"g18g_fadd", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FADD, false},
-      {"g18g_fmul", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FMUL, false},
+      {"g18g_ffma", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FFMA, true},
+      {"g18g_fadd", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FADD, true},
+      {"g18g_fmul", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FMUL, true},
+      {"g18g_rcp", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_RCP, false},
    };
 
    for (const Case &c : cases) {
@@ -886,6 +890,89 @@ TEST_F(Optimizer, Agx3bFoldsSaturateIntoFfmaFaddAndFmul)
                   agx_is_equiv(J->src[1], agx_negzero());
       EXPECT_EQ(I->saturate, c.expect_folded) << c.name;
       EXPECT_EQ(fmovs, c.expect_folded ? 0u : 1u) << c.name;
+   }
+}
+
+TEST_F(Optimizer, G18gFoldsSaturateAndNarrowIntoFaddFmulFfma)
+{
+   struct Case {
+      const char *name;
+      enum agx_opcode op;
+      bool saturate;
+      bool narrow;
+      bool with_imm;
+      bool expect_folded;
+   } cases[] = {
+      {"fadd_narrow", AGX_OPCODE_FADD, false, true, false, true},
+      {"fmul_narrow", AGX_OPCODE_FMUL, false, true, false, true},
+      {"ffma_narrow", AGX_OPCODE_FFMA, false, true, false, true},
+      {"fadd_sat_narrow", AGX_OPCODE_FADD, true, true, false, true},
+      {"fmul_sat_narrow", AGX_OPCODE_FMUL, true, true, false, true},
+      {"ffma_sat_narrow", AGX_OPCODE_FFMA, true, true, false, true},
+      {"rcp_narrow_blocked", AGX_OPCODE_RCP, false, true, false, false},
+      {"fadd_imm_sat_blocked", AGX_OPCODE_FADD, true, false, true, false},
+      {"ffma_imm_narrow_blocked", AGX_OPCODE_FFMA, false, true, true, false},
+   };
+
+   for (const Case &c : cases) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.emit_agx3d = true;
+      b->shader->key = &key;
+
+      agx_index x = agx_preload(b, wx), y = agx_preload(b, wy),
+                z = agx_preload(b, wz);
+      agx_index imm = agx_immediate_f(1.0f);
+      agx_index value = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *I =
+         c.op == AGX_OPCODE_FFMA
+            ? agx_ffma_to(b, value, x, y, c.with_imm ? imm : z)
+            : c.op == AGX_OPCODE_FADD
+                 ? agx_fadd_to(b, value, x, c.with_imm ? imm : y)
+                 : c.op == AGX_OPCODE_FMUL
+                      ? agx_fmul_to(b, value, x, c.with_imm ? imm : y)
+                      : agx_rcp_to(b, value, x);
+      agx_index out = agx_temp(b->shader, c.narrow ? AGX_SIZE_16 : AGX_SIZE_32);
+      agx_fmov_to(b, out, value)->saturate = c.saturate;
+      agx_unit_test(b, out);
+
+      agx_optimize_and_dce(b->shader);
+
+      unsigned fmovs = 0;
+      agx_foreach_instr_global(b->shader, J)
+         fmovs += J != I && J->op == AGX_OPCODE_FADD &&
+                  agx_is_equiv(J->src[1], agx_negzero());
+      EXPECT_EQ(fmovs, c.expect_folded ? 0u : 1u) << c.name;
+      if (c.expect_folded) {
+         EXPECT_EQ(I->saturate, c.saturate) << c.name;
+         EXPECT_EQ(I->dest[0].size, c.narrow ? AGX_SIZE_16 : AGX_SIZE_32)
+            << c.name;
+      }
+   }
+
+   /* Constant operand must not be inlined afterwards into saturated or
+    * narrowing G18G FADD/FMUL/FFMA. */
+   for (bool narrow : {false, true}) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.emit_agx3d = true;
+      b->shader->key = &key;
+
+      agx_index x = agx_preload(b, wx), y = agx_preload(b, wy);
+      agx_index one = agx_mov_imm(b, 32, fui(1.0f));
+      agx_index val = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *I = agx_ffma_to(b, val, x, y, one);
+      agx_index out = agx_temp(b->shader, narrow ? AGX_SIZE_16 : AGX_SIZE_32);
+      agx_fmov_to(b, out, val)->saturate = !narrow;
+      agx_unit_test(b, out);
+
+      agx_optimize_and_dce(b->shader);
+
+      EXPECT_EQ(I->dest[0].size, narrow ? AGX_SIZE_16 : AGX_SIZE_32);
+      EXPECT_EQ(I->saturate, !narrow);
+      EXPECT_NE(I->src[2].type, AGX_INDEX_IMMEDIATE);
    }
 }
 
@@ -2586,8 +2673,12 @@ TEST_F(Optimizer, Agx3bFoldsUnmodifiedHalfGprIntoFfma)
        false, false, true, false, false},
       {"agx3b_ffma_uniform_half", AGX_ISA_ENCODING_AGX3B, false,
        AGX_OPCODE_FFMA, false, false, false, true, true},
-      {"g18g_ffma_blocked", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FFMA,
-       false, false, false, false, false},
+      {"g18g_ffma_plain", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FFMA,
+       false, false, false, false, true},
+      {"g18g_fmul_plain", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FMUL,
+       false, false, false, false, true},
+      {"g18g_ffma_uniform_blocked", AGX_ISA_ENCODING_AGX3C, true,
+       AGX_OPCODE_FFMA, false, false, false, true, false},
    };
 
    for (const Case &c : cases) {
@@ -2692,8 +2783,12 @@ TEST_F(Optimizer, Agx3bFoldsUnmodifiedHalfGprIntoFadd)
        AGX_OPCODE_FADD, false, false, false, false, false, true, false},
       {"agx3b_fmul_half", AGX_ISA_ENCODING_AGX3B, false, AGX_OPCODE_FMUL,
        false, false, false, false, false, false, true},
-      {"g18g_fadd_blocked", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FADD,
-       false, false, false, false, false, false, false},
+      {"g18g_fadd_plain", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FADD,
+       false, false, false, false, false, false, true},
+      {"g18g_fadd_both_half_keeps_one_wide", AGX_ISA_ENCODING_AGX3C, true,
+       AGX_OPCODE_FADD, false, true, false, false, false, false, true},
+      {"g18g_fadd_uniform_blocked", AGX_ISA_ENCODING_AGX3C, true,
+       AGX_OPCODE_FADD, false, false, false, false, false, true, false},
    };
 
    for (const Case &c : cases) {
@@ -2805,8 +2900,18 @@ TEST_F(Optimizer, Agx3bFoldsZeroExtendedHalfIntoIadd)
        true, 0, false, false},
       {"shifted_blocked", AGX_ISA_ENCODING_AGX3B, false, true, false, false,
        false, 2, false, false},
-      {"g18g_blocked", AGX_ISA_ENCODING_AGX3C, true, true, false, false,
+      {"g18g_u16_plus_u16", AGX_ISA_ENCODING_AGX3C, true, true, false, false,
+       false, 0, true, true},
+      {"g18g_u16_plus_u32_shl4", AGX_ISA_ENCODING_AGX3C, true, false, false,
+       false, false, 4, true, false},
+      {"g18g_u16_plus_u16_shl2", AGX_ISA_ENCODING_AGX3C, true, true, false,
+       false, false, 2, true, true},
+      {"g18g_neg_blocked", AGX_ISA_ENCODING_AGX3C, true, true, false, true,
        false, 0, false, false},
+      {"g18g_saturate_blocked", AGX_ISA_ENCODING_AGX3C, true, true, false,
+       false, true, 0, false, false},
+      {"g18g_shift5_blocked", AGX_ISA_ENCODING_AGX3C, true, true, false, false,
+       false, 5, false, false},
    };
 
    for (const Case &c : cases) {
@@ -2847,6 +2952,51 @@ TEST_F(Optimizer, Agx3bFoldsZeroExtendedHalfIntoIadd)
          << c.name;
       EXPECT_EQ(I->src[1].abs, c.expect_fold1) << c.name;
       EXPECT_EQ(I->src[1].neg, c.neg1) << c.name;
+   }
+}
+
+TEST_F(Optimizer, G18gWideningIntIaddPreservesAndLegalizes)
+{
+   struct Case {
+      const char *name;
+      bool unsigned_half;
+      bool neg_half;
+      bool imm_partner;
+      unsigned shift;
+      bool expect_widened;
+   };
+   const Case cases[] = {
+      {"u16_plus_u32_shl0", true, false, false, 0, false},
+      {"s16_plus_s32_shl0", false, false, false, 0, false},
+      {"u16_plus_u32_shl4", true, false, false, 4, false},
+      {"s16_plus_s32_shl3", false, false, false, 3, false},
+      {"s16_neg_widened", false, true, false, 0, true},
+      {"u16_shl5_widened", true, false, false, 5, true},
+      {"u16_imm_widened", true, false, true, 0, true},
+   };
+
+   for (const Case &c : cases) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.emit_agx3d = true;
+      b->shader->key = &key;
+
+      agx_index h = agx_preload(b, hx);
+      if (c.unsigned_half)
+         h = agx_abs(h);
+      if (c.neg_half)
+         h = agx_neg(h);
+
+      agx_index partner = c.imm_partner ? agx_immediate(7) : agx_preload(b, wy);
+      agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *I = agx_iadd_to(b, out, partner, h, c.shift);
+      agx_unit_test(b, out);
+
+      bool lowered = agx_lower_agx3_widening_int(b->shader);
+      EXPECT_EQ(lowered, c.expect_widened) << c.name;
+      EXPECT_EQ(I->src[1].size, c.expect_widened ? AGX_SIZE_32 : AGX_SIZE_16)
+         << c.name;
    }
 }
 
@@ -3714,7 +3864,8 @@ TEST_F(Optimizer, Agx3bFoldHalfGprIntoFmulAndFfma)
          agx_unit_test(b, res);
 
          agx_optimize_and_dce(b->shader);
-         EXPECT_EQ(I->src[0].size, AGX_SIZE_32) << "g18g shape " << shape;
+         EXPECT_EQ(I->src[0].size, shape == 0 ? AGX_SIZE_16 : AGX_SIZE_32)
+            << "g18g shape " << shape;
       }
    }
 }
@@ -3732,9 +3883,9 @@ TEST_F(Optimizer, ConvertU8MaskFoldAGX3C)
       enum agx_round round;
       bool expect_fold;
    } cases[] = {
-      /* Positive cases: AGX3C (non-AGX3D) U8_TO_F f32, S8_TO_F f16/f32, and
-       * U16_TO_F f32 with exact 0xff mask; AGX3B preserves exact-0xff #657
-       * U8_TO_F/U16_TO_F f32 folds */
+      /* Positive cases: AGX3C (including AGX3D/G18G) U8_TO_F f32, S8_TO_F
+       * f16/f32, and U16_TO_F f32 with exact 0xff mask; AGX3B preserves
+       * exact-0xff #657 U8_TO_F/U16_TO_F f32 folds */
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, true},
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_S8_TO_F, AGX_CONVERT_S8_TO_F,
@@ -3743,6 +3894,14 @@ TEST_F(Optimizer, ConvertU8MaskFoldAGX3C)
        AGX_SIZE_16, 0xff, false, AGX_ROUND_RTE, true},
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_U16_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, true},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
+       AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, true},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_CONVERT_S8_TO_F, AGX_CONVERT_S8_TO_F,
+       AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, true},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_CONVERT_S8_TO_F, AGX_CONVERT_S8_TO_F,
+       AGX_SIZE_16, 0xff, false, AGX_ROUND_RTE, true},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_CONVERT_U16_TO_F, AGX_CONVERT_U8_TO_F,
+       AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, true},
       {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, true},
       {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_U16_TO_F, AGX_CONVERT_U8_TO_F,
@@ -3750,20 +3909,24 @@ TEST_F(Optimizer, ConvertU8MaskFoldAGX3C)
       /* Wider mask still preserves low 8 bits for native byte converts on AGX3B/AGX3C */
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_32, 0x3ff, false, AGX_ROUND_RTE, true},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
+       AGX_SIZE_32, 0x3ff, false, AGX_ROUND_RTE, true},
       {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_32, 0x3ff, false, AGX_ROUND_RTE, true},
       {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_S8_TO_F, AGX_CONVERT_S8_TO_F,
        AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, true},
       {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_S8_TO_F, AGX_CONVERT_S8_TO_F,
        AGX_SIZE_16, 0xff, false, AGX_ROUND_RTE, true},
-      /* Negative cases: U8_TO_F f16, U16_TO_F with >8-bit mask, AGX3D,
+      /* Negative cases: U8_TO_F f16, U16_TO_F with >8-bit mask,
        * narrow mask, sat/round */
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_16, 0xff, false, AGX_ROUND_RTE, false},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
+       AGX_SIZE_16, 0xff, false, AGX_ROUND_RTE, false},
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_U16_TO_F, AGX_CONVERT_U16_TO_F,
        AGX_SIZE_32, 0x3ff, false, AGX_ROUND_RTE, false},
-      {AGX_ISA_ENCODING_AGX3C, true, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
-       AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, false},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_CONVERT_U16_TO_F, AGX_CONVERT_U16_TO_F,
+       AGX_SIZE_32, 0x3ff, false, AGX_ROUND_RTE, false},
       {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_16, 0xff, false, AGX_ROUND_RTE, false},
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
@@ -3904,7 +4067,13 @@ TEST_F(Optimizer, Agx3FusedBf16Narrow)
        AGX_OPCODE_FMUL_BF16_AGX3, false, false, false, false},
       {"agx3c_ffma", AGX_ISA_ENCODING_AGX3C, false, AGX_OPCODE_FFMA,
        AGX_OPCODE_FFMA_BF16_AGX3, false, false, false, false},
-      {"g18g_no_fuse", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FFMA,
+      {"g18g_fadd", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FADD,
+       AGX_OPCODE_FADD_BF16_AGX3, false, false, false, false},
+      {"g18g_fmul", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FMUL,
+       AGX_OPCODE_FMUL_BF16_AGX3, false, false, false, false},
+      {"g18g_ffma", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FFMA,
+       AGX_OPCODE_FFMA_BF16_AGX3, false, false, false, false},
+      {"agx2_no_fuse", AGX_ISA_ENCODING_AGX2, false, AGX_OPCODE_FFMA,
        AGX_OPCODE_F2BF_AGX3, false, false, false, false},
       {"saturate_no_fuse", AGX_ISA_ENCODING_AGX3C, false, AGX_OPCODE_FFMA,
        AGX_OPCODE_F2BF_AGX3, true, false, false, false},

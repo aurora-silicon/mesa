@@ -580,9 +580,9 @@ test_post_lower_m5_compute_shuffle_xor(void)
    return true;
 }
 
-/* Verify that G18G quad ops and clustered reductions are lowered by the first
- * preprocess (leaving native 1x32 ballot/read_invocation) and pass
- * agx_preprocess_nir_post_lower() without asserting. */
+/* Verify that G18G keeps native quad ops while lowering clustered reductions
+ * during the first preprocess, and passes agx_preprocess_nir_post_lower()
+ * without asserting. */
 static bool
 test_post_lower_g18g_quad_clustered(void)
 {
@@ -619,7 +619,7 @@ test_post_lower_g18g_quad_clustered(void)
       }
    }
    ralloc_free(b.shader);
-   if (saw_quad || saw_clustered) {
+   if (!saw_quad || saw_clustered) {
       fprintf(stderr,
               "FAIL: g18g post_lower saw_quad=%d saw_clustered=%d\n",
               saw_quad, saw_clustered);
