@@ -2183,10 +2183,11 @@ hk_queue_emit_deferred_heap_reset(
    }
    struct drm_asahi_cmd_compute_g18 g18;
    struct drm_asahi_cmd_header g18_header = header;
-   if (hk_drm_compute_command_g18_pack(dev->dev.params.features,
-                                       &cmd.legacy,
-                                       &dcs->g18_compute_resources,
-                                       &g18, &g18_header.size)) {
+   if (hk_drm_compute_command_g18_pack_priors(
+          dev->dev.params.features, &cmd.legacy,
+          queue->sync.exact_prior ? cmd.prior_vdm : 0,
+          queue->sync.exact_prior ? cmd.prior_cdm : 0,
+          &dcs->g18_compute_resources, &g18, &g18_header.size)) {
       util_dynarray_append(payload, g18_header);
       util_dynarray_append_array(payload, uint8_t, &g18, g18_header.size);
       (*nr_cdm)++;
@@ -3121,16 +3122,17 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             }
             struct drm_asahi_cmd_compute_g18 g18;
             struct drm_asahi_cmd_header g18_header = header;
-            if (hk_drm_compute_command_g18_pack(dev->dev.params.features,
-                                                &cmd.legacy,
-                                                &cs->g18_compute_resources,
-                                                &g18, &g18_header.size)) {
+            if (hk_drm_compute_command_g18_pack_priors(
+                   dev->dev.params.features, &cmd.legacy,
+                   queue->sync.exact_prior ? cmd.prior_vdm : 0,
+                   queue->sync.exact_prior ? cmd.prior_cdm : 0,
+                   &cs->g18_compute_resources, &g18, &g18_header.size)) {
                /* Kernels advertising DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES
                 * accept the 264-byte payload carrying the versioned resource
-                * suffix. They never advertise
-                * DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS, so
-                * queue->sync.exact_prior is always false here. Without the
-                * feature bit, fall through and send the plain compute command. */
+                * suffix, preserving exact prior ordinals when
+                * DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS is also advertised.
+                * Without the feature bit, fall through and send the plain
+                * compute command. */
                util_dynarray_append(payload, g18_header);
                util_dynarray_append_array(payload, uint8_t, &g18,
                                           g18_header.size);
@@ -3364,10 +3366,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             if (g18_render_scratch) {
                /* Kernels advertising DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH
                 * accept the 528-byte payload carrying the versioned resource
-                * suffix and never advertise
-                * DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS, so exact_prior is
-                * always false here. */
-               assert(!queue->sync.exact_prior);
+                * suffix, preserving exact prior ordinals when
+                * DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS is also advertised. */
                struct drm_asahi_g18_render_resources g18_res =
                   cs->g18_render_resources;
                g18_res.version = 1u;
@@ -3394,10 +3394,11 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                }
                struct drm_asahi_cmd_render_g18 g18_cmd;
                struct drm_asahi_cmd_header g18_header = header;
-               if (!hk_drm_render_command_g18_pack(dev->dev.params.features,
-                                                   &cmd.legacy, &g18_res,
-                                                   &g18_cmd,
-                                                   &g18_header.size)) {
+               if (!hk_drm_render_command_g18_pack_priors(
+                      dev->dev.params.features, &cmd.legacy,
+                      queue->sync.exact_prior ? cmd.prior_vdm : 0,
+                      queue->sync.exact_prior ? cmd.prior_cdm : 0, &g18_res,
+                      &g18_cmd, &g18_header.size)) {
                   assert(!"G18 graphics scratch render pack failed");
                   hk_queue_reset_submit_payload(queue);
                   hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
