@@ -250,6 +250,8 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
     * (Board::firmware_cross_waits). Elsewhere those waits stay on the host. */
    if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION)
       f |= DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+   if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL)
+      f |= DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL;
    /* Per-dispatch storage: the kernel sizes the compute pool from the
     * program list carried in DRM_AURORA_SUB_RESOURCES. */
    if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_RESOURCES)

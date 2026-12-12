@@ -749,6 +749,9 @@ test_visible_completion_feature(void)
       {17, 'D', 2, 0, false},                                         /* M5 Ultra */
       {17, 'S', 1, 0, false}, /* a kernel that waits on the host */
       {17, 'S', 1, DRM_AURORA_FEAT_COMPUTE_RESOURCES, false},
+      {17, 'S', 1, DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL, false},
+      {17, 'S', 1, DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL |
+                      DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION, true},
       {18, 'G', 1, DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION, true},
    };
 
@@ -770,6 +773,12 @@ test_visible_completion_feature(void)
              sizeof(params));
       assert(!!(params.features &
                 DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION) == cases[i].with);
+
+      const bool multi = cases[i].feat_compat & DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL;
+      assert(!!(params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) == multi);
+      dev.params.features = params.features;
+      assert(agx_sibling_compute_supported(&dev) == !multi);
+      assert(agx_kernel_compute_overlap_supported(&dev) == multi);
       teardown_device_and_queue(&dev);
    }
 }
