@@ -10,7 +10,8 @@
  * VM_CREATE, VM_BIND, GEM_CREATE, GEM_USERPTR, QUEUE_CREATE and KICK refuse
  * what drm/aurora's file.rs, vm.rs and ring.rs refuse, and print each
  * refusal, as does any asahi_drm.h ioctl that reaches an aurora ioctl number.
- * Nothing executes: a KICK consumes its packets at once.
+ * KICK checks packet layout and feature gates, not hardware resource plans
+ * or shader scratch layouts. Nothing executes: packets are consumed at once.
  *
  * ASAHI_SHIM_AURORA_FEAT=<hex> sets feat_compat (default 0x3: compute
  * resources and visible completion, as r2b-A reports on the J714s).
@@ -704,7 +705,9 @@ aurora_decode_packet(const uint8_t *pkt, uint32_t len, unsigned index)
       return aurora_refuse(EINVAL, "KICK packet %u type %u", index, hdr.type);
    }
 
-   bool resources = false;
+   const bool compute = hdr.type == DRM_AURORA_PKT_COMPUTE;
+   bool resources = false, attachments = false, ray = false;
+   bool compute_scratch = false;
    while (off < len) {
       struct drm_aurora_sub_hdr sub;
       if (len - off < sizeof(sub))
@@ -720,20 +723,64 @@ aurora_decode_packet(const uint8_t *pkt, uint32_t len, unsigned index)
          if (sub.count > 1 || pay != sizeof(struct drm_aurora_sub_timestamps))
             return aurora_refuse(EINVAL, "KICK packet %u: timestamps", index);
          break;
+      case DRM_AURORA_SUB_RENDER_PROGRAMS_V2:
       case DRM_AURORA_SUB_RESOURCES: {
-         bool compute = hdr.type == DRM_AURORA_PKT_COMPUTE;
+         bool v2 = sub.type == DRM_AURORA_SUB_RENDER_PROGRAMS_V2;
+         if (v2 && compute)
+            return aurora_refuse(EOPNOTSUPP, "KICK packet %u: render programs on compute",
+                                 index);
          uint64_t need = compute ? DRM_AURORA_FEAT_COMPUTE_RESOURCES
                                  : DRM_AURORA_FEAT_RENDER_RESOURCES;
+         if (v2)
+            need = DRM_AURORA_FEAT_RENDER_RESOURCES_V2;
          if (!(aurora.feat & need))
             return aurora_refuse(EOPNOTSUPP, "KICK packet %u: %s resources "
                                  "without the feature", index,
                                  compute ? "compute" : "render");
          size_t stride = compute ? sizeof(struct drm_aurora_compute_program)
                                  : sizeof(struct drm_aurora_render_program);
+         if (v2)
+            stride = sizeof(struct drm_aurora_render_program_v2);
          if (resources || !sub.count || pay != sub.count * stride)
             return aurora_refuse(EINVAL, "KICK packet %u: resources count %u "
                                  "payload %u", index, sub.count, pay);
          resources = true;
+         break;
+      }
+      case DRM_AURORA_SUB_ATTACHMENTS: {
+         if (compute || !(aurora.feat & DRM_AURORA_FEAT_RENDER_ATTACHMENTS))
+            return aurora_refuse(EOPNOTSUPP, "KICK packet %u: attachments", index);
+         struct drm_aurora_attachment a;
+         if (attachments || !sub.count || sub.count > DRM_AURORA_MAX_ATTACHMENTS ||
+             pay != sub.count * sizeof(a))
+            return aurora_refuse(EINVAL, "KICK packet %u: attachment list", index);
+         for (unsigned i = 0; i < sub.count; ++i) {
+            memcpy(&a, pkt + off + sizeof(sub) + i * sizeof(a), sizeof(a));
+            if (a.flags || a.pad || !a.size || a.pointer > UINT64_MAX - a.size)
+               return aurora_refuse(EINVAL, "KICK packet %u: attachment %u", index, i);
+         }
+         attachments = true;
+         break;
+      }
+      case DRM_AURORA_SUB_RAY_QUERY: {
+         uint64_t need = compute ? DRM_AURORA_FEAT_COMPUTE_RAY_QUERY
+                                 : DRM_AURORA_FEAT_RENDER_RAY_QUERY;
+         if (!(aurora.feat & need))
+            return aurora_refuse(EOPNOTSUPP, "KICK packet %u: ray query", index);
+         struct drm_aurora_ray_query q;
+         if (ray || sub.count != (compute ? 1 : 2) || pay != sub.count * sizeof(q))
+            return aurora_refuse(EINVAL, "KICK packet %u: ray query stages", index);
+         for (unsigned i = 0; i < sub.count; ++i) {
+            memcpy(&q, pkt + off + sizeof(sub) + i * sizeof(q), sizeof(q));
+            /* M5 compute scratch is enabled by a nonzero clique count. */
+            if (compute)
+               compute_scratch = (q.scs_layout >> 24) & 0xff;
+            bool aux_ok = compute ? compute_scratch : q.intersection_pool != 0;
+            if (q.pad || (q.auxiliary && (!aux_ok || q.auxiliary < 8 ||
+                                          q.auxiliary > 32)))
+               return aurora_refuse(EINVAL, "KICK packet %u: ray stage %u", index, i);
+         }
+         ray = true;
          break;
       }
       default:
@@ -742,6 +789,8 @@ aurora_decode_packet(const uint8_t *pkt, uint32_t len, unsigned index)
       }
       off += sub.size_bytes;
    }
+   if (compute_scratch && !resources)
+      return aurora_refuse(EINVAL, "KICK packet %u: scratch without resources", index);
    return 0;
 }
 
@@ -795,7 +844,14 @@ aurora_ioctl_kick(int fd, unsigned long request, void *arg)
       ret = aurora_refuse(EINVAL, "KICK prod %u cons %u ring %u", k->prod_bytes,
                           q->cons, q->ring_bytes);
    }
-   uint8_t *pkt = malloc(DRM_AURORA_MAX_PKT_BYTES);
+   uint8_t *pkt = NULL;
+   if (!ret && avail) {
+      pkt = malloc(MIN2(avail, DRM_AURORA_MAX_PKT_BYTES));
+      if (!pkt) {
+         simple_mtx_unlock(&aurora.lock);
+         return aurora_refuse(ENOMEM, "KICK packet buffer");
+      }
+   }
    unsigned index = 0;
    while (!ret && q->cons != k->prod_bytes) {
       avail = k->prod_bytes - q->cons;

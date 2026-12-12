@@ -31,6 +31,21 @@ libasahi_noop_drm_shim = shared_library(
 )
 
 if with_tests
+  aurora_kick_test = executable(
+    'asahi-aurora-kick', 'test-aurora-kick.c',
+    include_directories : [inc_include],
+    dependencies : [dep_libdrm],
+  )
+  foreach features : ['0x3', '0x747']
+    test(
+      'asahi-aurora-kick-' + features, prog_python,
+      args : [files('../../gallium/drivers/asahi/tests/run-shim.py'),
+              libasahi_noop_drm_shim, aurora_kick_test],
+      env : ['ASAHI_SHIM_AURORA=1', 'ASAHI_SHIM_AURORA_FEAT=' + features],
+      suite : ['asahi'],
+    )
+  endforeach
+
   asahi_vm_limits_test = executable(
     'asahi-vm-limits', 'test-vm-limits.c',
     include_directories : [inc_include],
