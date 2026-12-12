@@ -10133,7 +10133,11 @@ TEST(NativeForms, M5NarrowingF32ToF16AndImmediateFalu)
                f32add_count++;
                if (f[10] == 1) {
                   narrow_add_count++;
-                  if (c.kind == PLAIN_F2F16 && f[25] == 2 && f[42] == 1 &&
+                  if (emit_agx3d &&
+                      (c.kind == FADD_IMM || c.kind == FADD_IMM_EXACT) &&
+                      f[25] == 2 && f[42] == 2)
+                     matched_form_count++;
+                  else if (c.kind == PLAIN_F2F16 && f[25] == 2 && f[42] == 1 &&
                       f[34] == 0x80)
                      matched_form_count++;
                   else if (c.kind == FADD_IMM && f[25] == 2 && f[42] == 1 &&
@@ -10179,8 +10183,11 @@ TEST(NativeForms, M5NarrowingF32ToF16AndImmediateFalu)
             EXPECT_EQ(narrow_add_count, 1u);
             EXPECT_EQ(matched_form_count, 1u);
          } else if (c.kind == FADD_IMM || c.kind == FADD_IMM_EXACT) {
-            EXPECT_EQ(f32add_count, 2u);
+            /* AGX3D materializes the constant in a register. The
+             * register-register add has a native half destination. */
+            EXPECT_EQ(f32add_count, 1u);
             EXPECT_EQ(narrow_add_count, 1u);
+            EXPECT_EQ(matched_form_count, 1u);
          }
 
          free(part.binary);
