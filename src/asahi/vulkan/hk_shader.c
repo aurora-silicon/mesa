@@ -781,7 +781,7 @@ hk_populate_fs_key(struct hk_fs_key *key,
        !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES))
       key->m5_position_samples = state->ms->rasterization_samples;
 
-   if (agx_chip_native_or_m5(chip) &&
+   if (agx_chip_agx3_path(chip) &&
        state->ms != NULL &&
        !BITSET_TEST(state->dynamic,
                     MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) &&
@@ -790,7 +790,7 @@ hk_populate_fs_key(struct hk_fs_key *key,
       key->static_tests = true;
 
    key->dynamic_tests =
-      agx_chip_native_or_m5(chip) && !key->static_tests &&
+      agx_chip_agx3_path(chip) && !key->static_tests &&
       (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) ||
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE) ||
@@ -850,7 +850,7 @@ hk_populate_fs_key(struct hk_fs_key *key,
    /* A fragment library without output-interface state may acquire color
     * attachments later. Alpha-to-coverage also consumes color even without
     * an attachment, so require it to be statically disabled. */
-   if (agx_chip_native_or_m5(chip) &&
+   if (agx_chip_agx3_path(chip) &&
        state->rp &&
        (state->cal || BITSET_TEST(state->dynamic,
                                    MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP)) &&
@@ -15164,7 +15164,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        * unconditional testing coverage update of the native form instead of
        * a uniform branch between a testing and a killing one. */
       const bool fold_tests =
-         agx_chip_native_or_m5(dev->dev.chip) &&
+         agx_chip_agx3_path(dev->dev.chip) &&
          key && (key->fs.static_tests || a2c_in_main) &&
          !shader->info.fs.epilog_key.write_z &&
          !shader->info.fs.epilog_key.write_s;
@@ -22299,7 +22299,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
          !hk_compute_alt_chip(dev->dev.chip))) ||
        (has_fbl_source && stage != MESA_SHADER_FRAGMENT) ||
        (has_static_tests_variant &&
-        (stage != MESA_SHADER_FRAGMENT || !agx_chip_native_or_m5(dev->dev.chip))) ||
+        (stage != MESA_SHADER_FRAGMENT || !agx_chip_agx3_path(dev->dev.chip))) ||
        (has_byte_stencil && stage != MESA_SHADER_COMPUTE) ||
        (has_stencil_2d && stage != MESA_SHADER_COMPUTE) ||
        (has_compute_opt && stage != MESA_SHADER_COMPUTE) ||

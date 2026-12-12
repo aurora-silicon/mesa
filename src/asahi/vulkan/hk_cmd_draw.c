@@ -15657,7 +15657,7 @@ static inline bool
 hk_g17p_fs_may_read_only_early_reject(const struct hk_device *dev,
                                       const struct hk_shader *fs)
 {
-   return agx_chip_native_or_m5(dev->dev.chip) && fs &&
+   return agx_chip_agx3_path(dev->dev.chip) && fs &&
           fs->b.info.writes_sample_mask && !fs->info.fs.static_tests &&
           !fs->b.info.early_fragment_tests && !fs->info.fs.writes_memory &&
           fs->b.info.depth_layout == FRAG_DEPTH_LAYOUT_UNCHANGED &&
