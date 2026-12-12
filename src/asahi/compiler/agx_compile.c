@@ -4845,7 +4845,8 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
             const bool tcs_outputs =
                b->shader->nir->info.stage == MESA_SHADER_TESS_CTRL &&
                (modes & nir_var_shader_out);
-            if ((modes & (nir_var_mem_global | nir_var_image)) ||
+            if ((modes & (nir_var_mem_global | nir_var_mem_ssbo |
+                          nir_var_image)) ||
                 tcs_outputs) {
                agx_scoped_barrier_agx3(
                   b, nir_intrinsic_execution_scope(instr) < SCOPE_WORKGROUP
@@ -4931,7 +4932,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       if (nir_intrinsic_memory_scope(instr) != SCOPE_NONE) {
          nir_variable_mode modes = nir_intrinsic_memory_modes(instr);
 
-         if (modes & (nir_var_mem_global | nir_var_image)) {
+         if (modes & (nir_var_mem_global | nir_var_mem_ssbo | nir_var_image)) {
             agx_memory_barrier(b);
 
             /* Pull out all the big hammers to make cross-workgroup memory
@@ -6468,8 +6469,7 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
    const bool g18g = agx_is_g18g(&ctx->key->dev);
    const bool agx3_mixed_falu =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       !ctx->key->dev.emit_agx3d);
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
    if (!agx_isa_is_agx3(ctx->key->dev.encoding))
       return;
 
@@ -6606,7 +6606,7 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
          I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1;
       bool all_scalar_regs =
          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !g18g)) &&
+          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
          f32_scalar_dest;
       bool agx3b_uniform_half_gpr =
          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
@@ -9278,15 +9278,15 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
       }
 
       /* Plain mixed-width F32 FADD (f32 GPR + f16 GPR) has a native grounded
-       * encoder (agx3_alu_fadd_mixed_half) on AGX3B (verified bit-exact across
-       * subnormal, NaN-payload, signed-zero, and ep1/ep2 multi-slot wait cases
-       * on G17P hardware). Keep explicit widening on AGX3C/G18G or when either
-       * operand is not a plain scalar GPR (e.g. a uniform). */
+       * encoder (agx3_alu_fadd_mixed_half / agx3_falu_add_mod_runtime) on
+       * AGX3B and G18G (AGX3D). Keep explicit widening on non-G18G AGX3C or
+       * when either operand is not a plain scalar GPR (e.g. a uniform). */
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_FADD && I->nr_srcs == 2 && !I->saturate &&
           I->dest[0].size == AGX_SIZE_32) {
          const bool native_mixed_fadd =
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+            (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+             agx_is_g18g(&ctx->key->dev)) &&
             I->nr_dests == 1 && !I->dest[0].memory &&
             agx_channels(I->dest[0]) == 1;
          for (unsigned s = 0; s < 2; ++s) {
@@ -23897,7 +23897,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    const bool m5_vertex =
       agx3b_main && nir->info.stage == MESA_SHADER_VERTEX;
    const bool m5_hoist =
-      (m5_main || agx3b_main) &&
+      (m5_main || g18g_main || agx3b_main) &&
       (nir->info.stage == MESA_SHADER_VERTEX ||
        nir->info.stage == MESA_SHADER_FRAGMENT ||
        nir->info.stage == MESA_SHADER_COMPUTE) &&
@@ -23934,13 +23934,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    const bool can_retry =
       compiled && out->stats.instrs <= AGX_MAX_TRIAL_INSTRS;
    const bool check_compute_hoist =
-      hoist_loads && can_retry && (m5_main || agx3b_main) &&
+      hoist_loads && can_retry && (m5_main || g18g_main || agx3b_main) &&
       nir->info.stage == MESA_SHADER_COMPUTE &&
       (agx_occupancy_for_register_count(out->nr_gprs).max_threads <
           max_threads_hoist ||
        agx_spill_ops(&out->stats) > 0);
    const bool retry_unhoist_spill =
-      hoist_loads && can_retry && agx3b_main &&
+      hoist_loads && can_retry && (agx3b_main || g18g_main) &&
       (agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0);
    if ((hoist_loads && !compiled) || check_compute_hoist ||
        retry_unhoist_spill) {

@@ -318,7 +318,9 @@ TEST_F(Optimizer, G17PPreservesHalfWidenBeforeFltnorm)
 TEST_F(Optimizer, G18GPreservesEpilogConversions)
 {
    /* A G18G mediump fragment epilog widens half exports, blends in f32, then
-    * packs normalized color. All three boundaries must keep their widths. */
+    * packs normalized color. FADD folds the unmodified scalar half GPR
+    * directly, while narrowing to f16 (with multiple uses of sum) and
+    * fltnorm_agx3 keep their explicit conversion widths. */
    agx_builder *actual = agx_test_builder(mem_ctx);
    agx_builder *expected = agx_test_builder(mem_ctx);
    struct agx_shader_key key = {};
@@ -328,7 +330,8 @@ TEST_F(Optimizer, G18GPreservesEpilogConversions)
       b->shader->key = &key;
       agx_index wide = agx_temp(b->shader, AGX_SIZE_32);
       agx_fmov_to(b, wide, hx);
-      agx_index sum = agx_fadd(b, wide, wy);
+      agx_index sum = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fadd_to(b, sum, b == expected ? hx : wide, wy);
       agx_index narrow = agx_temp(b->shader, AGX_SIZE_16);
       agx_fmov_to(b, narrow, sum);
       agx_unit_test(b, narrow);
@@ -2670,8 +2673,12 @@ TEST_F(Optimizer, Agx3bFoldsUnmodifiedHalfGprIntoFfma)
        false, false, true, false, false},
       {"agx3b_ffma_uniform_half", AGX_ISA_ENCODING_AGX3B, false,
        AGX_OPCODE_FFMA, false, false, false, true, true},
-      {"g18g_ffma_blocked", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FFMA,
-       false, false, false, false, false},
+      {"g18g_ffma_plain", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FFMA,
+       false, false, false, false, true},
+      {"g18g_fmul_plain", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FMUL,
+       false, false, false, false, true},
+      {"g18g_ffma_uniform_blocked", AGX_ISA_ENCODING_AGX3C, true,
+       AGX_OPCODE_FFMA, false, false, false, true, false},
    };
 
    for (const Case &c : cases) {
@@ -2776,8 +2783,12 @@ TEST_F(Optimizer, Agx3bFoldsUnmodifiedHalfGprIntoFadd)
        AGX_OPCODE_FADD, false, false, false, false, false, true, false},
       {"agx3b_fmul_half", AGX_ISA_ENCODING_AGX3B, false, AGX_OPCODE_FMUL,
        false, false, false, false, false, false, true},
-      {"g18g_fadd_blocked", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FADD,
-       false, false, false, false, false, false, false},
+      {"g18g_fadd_plain", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FADD,
+       false, false, false, false, false, false, true},
+      {"g18g_fadd_both_half_keeps_one_wide", AGX_ISA_ENCODING_AGX3C, true,
+       AGX_OPCODE_FADD, false, true, false, false, false, false, true},
+      {"g18g_fadd_uniform_blocked", AGX_ISA_ENCODING_AGX3C, true,
+       AGX_OPCODE_FADD, false, false, false, false, false, true, false},
    };
 
    for (const Case &c : cases) {
@@ -3853,7 +3864,8 @@ TEST_F(Optimizer, Agx3bFoldHalfGprIntoFmulAndFfma)
          agx_unit_test(b, res);
 
          agx_optimize_and_dce(b->shader);
-         EXPECT_EQ(I->src[0].size, AGX_SIZE_32) << "g18g shape " << shape;
+         EXPECT_EQ(I->src[0].size, shape == 0 ? AGX_SIZE_16 : AGX_SIZE_32)
+            << "g18g shape " << shape;
       }
    }
 }
