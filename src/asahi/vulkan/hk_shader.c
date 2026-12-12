@@ -21037,14 +21037,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       if (shader_count == 1 && info->stage == MESA_SHADER_COMPUTE &&
           !nir->info.internal && hk_compute_alt_chip(dev->dev.chip)) {
          /* The queue fuses pairs wherever it can launch the fused shader
-          * (hk_emit_fused_compute_dispatch()), AGX2 included. G18G enables
-          * standalone compute alternates (including cmat GEMM specialization)
-          * through its normal CDM path while leaving queue pair fusion off. */
+          * (hk_emit_fused_compute_dispatch()), AGX2 and G18G included. */
          const bool pair_chip = hk_compute_pair_fusion_chip(dev->dev.chip);
-         const bool gemm_chip =
-            pair_chip ||
-            (dev->dev.chip == AGX_CHIP_G18G &&
-             agx_chip_cooperative_matrix_supported(dev->dev.chip));
          const struct spirv_to_nir_options spirv = hk_get_spirv_options(
             &hk_device_physical(dev)->vk, info->stage, info->robustness);
          struct hk_compute_pair_info pair = {
@@ -21054,11 +21048,10 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
              hk_nir_match_depthwise_output(nir, spirv.ssbo_addr_format,
                                            &pair.depthwise))
             pair.role = HK_COMPUTE_PAIR_DEPTHWISE;
-         else if (gemm_chip &&
+         else if (pair_chip &&
                   (nir->info.num_ssbos == 3 || nir->info.num_ssbos == 4) &&
                   hk_nir_match_gemm_output(nir, spirv.ssbo_addr_format,
-                                           &pair.gemm) &&
-                  (pair_chip || pair.gemm.cmat_valid))
+                                           &pair.gemm))
             pair.role = HK_COMPUTE_PAIR_GEMM;
          else if (pair_chip &&
                   hk_nir_match_pointwise_clamp(nir, &pair.clamp))
@@ -21071,10 +21064,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                  pair.role == HK_COMPUTE_PAIR_GEMM) &&
                 !hk_set_layouts_use_buffers(info->set_layout_count,
                                             info->set_layouts)) {
-               if (pair_chip ||
-                   (pair.role == HK_COMPUTE_PAIR_GEMM &&
-                    pair.gemm.cmat_valid &&
-                    agx_chip_cooperative_matrix_supported(dev->dev.chip)))
+               if (pair_chip)
                   compute_pair_producer = hk_compute_pair_producer_create(
                      dev, info, hk_features, &pair, nir);
                if (pair.role == HK_COMPUTE_PAIR_DEPTHWISE &&
