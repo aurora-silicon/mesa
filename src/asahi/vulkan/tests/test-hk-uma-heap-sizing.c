@@ -451,6 +451,30 @@ test_memory_budget_multi_pdev(void)
       hk_GetPhysicalDeviceMemoryProperties2(
          hk_physical_device_to_handle(&pdev_a), &props_int);
       assert(budget_int.heapUsage[0] == GIB(3));
+
+      /* The legacy limit applies to the app alone. Internal allocations
+       * must leave the same headroom when the app limit binds.
+       */
+      pdev_a.mem_heaps[0].allocation_limit = GIB(4);
+      for (unsigned i = 0; i < 2; i++) {
+         uint64_t internal = i * MIB(512);
+         p_atomic_set(&usage_a.internal[0].value, internal);
+         for (unsigned app = 3; app <= 4; app++) {
+            usage_a.used[0] = GIB(app);
+            hk_GetPhysicalDeviceMemoryProperties2(
+               hk_physical_device_to_handle(&pdev_a), &props_int);
+            assert(budget_int.heapUsage[0] == GIB(app) + internal);
+            assert(budget_int.heapBudget[0] == GIB(4) + internal);
+            assert(budget_int.heapBudget[0] - budget_int.heapUsage[0] ==
+                   GIB(4 - app));
+         }
+      }
+
+      /* The advertised heap size remains an absolute budget ceiling. */
+      pdev_a.mem_heaps[0].size = GIB(4);
+      hk_GetPhysicalDeviceMemoryProperties2(
+         hk_physical_device_to_handle(&pdev_a), &props_int);
+      assert(budget_int.heapBudget[0] == GIB(4));
    }
 
    vk_object_base_finish(&pdev_b.vk.base);

@@ -1545,7 +1545,25 @@ test_live_bo_size_counter_lifecycle(void)
    assert(p_atomic_read(&live_counter.value) == 0);
    assert(p_atomic_read(&cached_counter.value) == 0);
 
+   /* A second device on the same node shares the counters. Tearing it
+    * down must leave the first device's live allocation accounted for.
+    */
+   struct agx_device other;
+   init_mock_device(&other);
+   other.live_bo_size_counter = &live_counter;
+   other.bo_cache.size_counter = &cached_counter;
+   struct agx_bo *a = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "first");
+   struct agx_bo *b = agx_bo_create(&other, sz, AIL_PAGESIZE, 0, "second");
+   assert(a && b);
+   assert(p_atomic_read(&live_counter.value) == 2 * sz);
+   agx_bo_unreference(&other, b);
+   finish_mock_device(&other);
+   assert(p_atomic_read(&live_counter.value) == sz);
+   assert(p_atomic_read(&cached_counter.value) == 0);
+   agx_bo_unreference(&dev, a);
    finish_mock_device(&dev);
+   assert(p_atomic_read(&live_counter.value) == 0);
+   assert(p_atomic_read(&cached_counter.value) == 0);
 }
 
 int

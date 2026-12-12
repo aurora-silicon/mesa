@@ -511,7 +511,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    const uint64_t aligned_size =
       align64(MAX2(pAllocateInfo->allocationSize, 1), alignment);
    uint64_t used = p_atomic_read(heap->used);
-   if (used > heap->allocation_limit || aligned_size > heap->allocation_limit - used)
+   uint64_t limit = hk_heap_app_limit(heap, hk_heap_internal(heap));
+   if (used > limit || aligned_size > limit - used)
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
    mem = vk_device_memory_create(&dev->vk, pAllocateInfo, pAllocator,
@@ -716,7 +717,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       hk_set_memory_priority(dev, mem, priority_info->priority);
 
    uint64_t heap_used = p_atomic_add_return(heap->used, mem->bo->size);
-   if (heap_used > heap->allocation_limit) {
+   if (heap_used > hk_heap_app_limit(heap, hk_heap_internal(heap))) {
       hk_FreeMemory(device, hk_device_memory_to_handle(mem), pAllocator);
       return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "Out of heap memory");

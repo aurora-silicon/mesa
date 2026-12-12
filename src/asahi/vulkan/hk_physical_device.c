@@ -2347,10 +2347,7 @@ hk_heap_usage_put(struct hk_heap_usage *usage)
 static uint64_t
 hk_memory_heap_allocated(const struct hk_memory_heap *heap)
 {
-   uint64_t allocated = p_atomic_read(heap->used);
-   uint64_t internal =
-      heap->internal ? p_atomic_read(&heap->internal->value) : 0;
-   return allocated + internal;
+   return p_atomic_read(heap->used) + hk_heap_internal(heap);
 }
 
 static uint64_t
@@ -2846,7 +2843,9 @@ hk_GetPhysicalDeviceMemoryProperties2(
 
          for (unsigned i = 0; i < pdev->mem_heap_count; i++) {
             const struct hk_memory_heap *heap = &pdev->mem_heaps[i];
-            uint64_t allocated = hk_memory_heap_allocated(heap);
+            /* Sample internal bytes once for both usage and the limit. */
+            uint64_t internal = hk_heap_internal(heap);
+            uint64_t allocated = p_atomic_read(heap->used) + internal;
             uint64_t cached = p_atomic_read(&heap->cached->value);
             uint64_t used = allocated + cached;
 
@@ -2893,9 +2892,12 @@ hk_GetPhysicalDeviceMemoryProperties2(
             /* The budget includes what the application already holds, also
              * on a failed query and when rounding down to MiB would drop
              * below it. Every advertised heap needs a positive budget, even
-             * when it is empty. */
-            budget = MAX2(budget, allocated);
-            p->heapBudget[i] = MAX2(1, MIN2(budget, heap->allocation_limit));
+             * when it is empty. Include internal bytes on both sides of
+             * the headroom calculation.
+             */
+            uint64_t limit = hk_heap_app_limit(heap, internal) + internal;
+            budget = MAX2(MIN2(budget, limit), allocated);
+            p->heapBudget[i] = MAX2(1, MIN2(budget, heap->size));
          }
 
          /* From the Vulkan 1.3.278 spec:
