@@ -3658,6 +3658,7 @@ static tss_t hk_g18_cs_cache_key;
 static once_flag hk_g18_cs_cache_once = ONCE_FLAG_INIT;
 static bool hk_g18_cs_cache_key_valid;
 static _Thread_local void *hk_g18_cs_cache_tls;
+static uint64_t hk_g18_cs_cache_instance_seq;
 
 static void
 hk_g18_cs_cache_key_init(void)
@@ -3920,19 +3921,25 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct g18_cs_cache_entry {
       struct g18_cs_cache_key key;
       struct agx3d_ioto_range_patch patch;
-      uint32_t gen;
+      uint64_t gen;
       uint16_t len;
       uint8_t valid;
       uint8_t bytes[1024];
    };
    struct g18_cs_cache {
+      uint64_t instance_id;
+      uint64_t gen_counter;
       struct g18_cs_cache_entry entries[32];
       unsigned next;
-      uint32_t gen_counter;
       uint8_t last;
    };
 
    const uint64_t shader_va = linked->b.bo->va->addr + linked->b.entry_offset;
+   const uint32_t threadgroup_bytes =
+      s->b.info.local_size ? MAX2(256u, ALIGN_POT(s->b.info.local_size, 64u))
+                           : 0;
+   const uint32_t compiler_d = (uint32_t)s->b.info.agx3_staging_halfs * 2;
+   const uint8_t ckey_flags = s->b.info.agx3_staging_known ? 1u : 0u;
    struct agx_ptr program_t = {0};
    struct agx3_compute_program launch;
    struct agx3_g17p_native_compute_program_desc launch_desc = {
@@ -3950,13 +3957,24 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           cmd->state.cs.descriptors.non_push_generation &&
        cmd->state.cs.descriptors.push_dirty == 0) {
       g18_cs_cache = hk_g18_cs_cache_get(sizeof(*g18_cs_cache));
+      if (g18_cs_cache && g18_cs_cache->instance_id == 0)
+         g18_cs_cache->instance_id =
+            p_atomic_inc_return(&hk_g18_cs_cache_instance_seq);
       const struct hk_g17p_compute_launch_cache *fcache = &cmd->g17p_cs_cache;
-      if (g18_cs_cache && fcache->loader == g18_cs_cache) {
+      if (g18_cs_cache && fcache->loader == g18_cs_cache &&
+          fcache->g18_cache_instance_id != 0 &&
+          g18_cs_cache->instance_id == fcache->g18_cache_instance_id) {
          const struct g18_cs_cache_entry *ce =
             &g18_cs_cache->entries[fcache->kind & 31u];
          const unsigned rc = fcache->range_count;
-         if (ce->valid && ce->gen == fcache->push_range_mask &&
+         if (ce->valid && ce->gen == fcache->g18_entry_gen &&
+             ce->key.shader_va == shader_va &&
+             ce->key.shader_binary_size == linked->b.size &&
              ce->key.scratch_size == scratch_bytes &&
+             ce->key.compiler_d == compiler_d &&
+             ce->key.threadgroup_memory_size_B == threadgroup_bytes &&
+             ce->key.nr_gprs == linked->b.nr_gprs &&
+             ce->key.flags == ckey_flags &&
              ce->key.range_count == rc && rc <= AGX3D_IOTO_PATCH_MAX_RANGES &&
              ce->len > 0 && ce->len <= sizeof(ce->bytes)) {
             const uint64_t delta = root - fcache->root_ptr;
@@ -4066,10 +4084,6 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          return;
       }
 
-      const uint32_t threadgroup_bytes =
-         s->b.info.local_size
-            ? MAX2(256u, ALIGN_POT(s->b.info.local_size, 64u))
-            : 0;
       struct agx3_g17p_graphics_program_desc desc = {
          .program_va = program_t.gpu, .shader_va = shader_va,
          .uniform_ranges = ranges, .uniform_range_count = range_count,
@@ -4077,7 +4091,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .scratch_size = g18 ? scratch_bytes : 0,
          .nr_gprs = linked->b.nr_gprs,
          .compiler_d_valid = s->b.info.agx3_staging_known,
-         .compiler_d = (uint32_t)s->b.info.agx3_staging_halfs * 2,
+         .compiler_d = compiler_d,
          .threadgroup_memory_size_B = threadgroup_bytes,
       };
       struct agx3_g17p_graphics_program program;
@@ -4085,11 +4099,10 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       bool generated = false;
       bool g18_cached_hit = false;
       unsigned g18_cache_slot = 0;
-      uint32_t g18_cache_gen = 0;
+      uint64_t g18_cache_gen = 0;
       uint64_t range_addrs[AGX3D_IOTO_PATCH_MAX_RANGES];
       uint16_t range_sizes[AGX3D_IOTO_PATCH_MAX_RANGES];
       bool ccache_eligible = false;
-      const uint8_t ckey_flags = desc.compiler_d_valid ? 1u : 0u;
 
       if (g18) {
          hk_m5_compute_program_desc_set_device(dev, &desc);
@@ -4112,8 +4125,12 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             }
          }
          if (ccache_eligible) {
-            if (!g18_cs_cache)
+            if (!g18_cs_cache) {
                g18_cs_cache = hk_g18_cs_cache_get(sizeof(*g18_cs_cache));
+               if (g18_cs_cache && g18_cs_cache->instance_id == 0)
+                  g18_cs_cache->instance_id =
+                     p_atomic_inc_return(&hk_g18_cs_cache_instance_seq);
+            }
             ccache_eligible = g18_cs_cache != NULL;
          }
          if (ccache_eligible) {
@@ -4242,7 +4259,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          fcache->kind = (uint8_t)g18_cache_slot;
          fcache->range_count = (uint16_t)range_count;
          fcache->root_range_mask = range_meta.root_range_mask;
-         fcache->push_range_mask = g18_cache_gen;
+         fcache->g18_cache_instance_id = g18_cs_cache->instance_id;
+         fcache->g18_entry_gen = g18_cache_gen;
          fcache->s = s;
          fcache->linked = linked;
          fcache->loader = g18_cs_cache;
