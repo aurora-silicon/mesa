@@ -13,6 +13,7 @@
 #include <xf86drm.h>
 
 #include "asahi/compiler/agx_compile.h"
+#include "asahi/lib/agx_vdm_hal200_bind_tail_core.h"
 #include "asahi/lib/agx_vdm_hal200_direct_draw_core.h"
 #include "asahi/lib/agx_vdm_index_list_core.h"
 #include "asahi/lib/agx_vdm_state_update_core.h"
@@ -654,6 +655,11 @@ check_vs(struct pipe_context *pctx)
          emits = ctx->perf.vs_emits;
          draws_before = ctx->perf.draws;
          scissor_before = ctx->batch->scissor.size;
+         /* Change the viewport once. The fallback re-emits state across
+          * STREAM_LINK, but identical trailing scissors are reused.
+          */
+         vp.scale[0] = 3;
+         pctx->set_viewport_states(pctx, 0, 1, &vp);
          dev->debug |= AGX_DBG_DIRTY;
          pctx->draw_vbo(pctx, &mdi_info, 0, &mdi_large, &indirect_draw, 1);
          dev->debug = saved_debug;
@@ -664,12 +670,17 @@ check_vs(struct pipe_context *pctx)
                ctx->batch->vdm.end != start_vdm_end);
          CHECK(ctx->batch->g17p_bind_tail_latched &&
                ctx->batch->g17p_have_latched_vs);
+         CHECK(ctx->batch->scissor.size == scissor_before + AGX_SCISSOR_LENGTH);
 #ifndef NDEBUG
-         CHECK(ctx->batch->scissor.size - scissor_before ==
-               large_count * AGX_SCISSOR_LENGTH);
-#else
-         CHECK(ctx->batch->scissor.size - scissor_before >=
-               2 * AGX_SCISSOR_LENGTH);
+         /* Check forced state emission directly, even when scissors match. */
+         const size_t tail_distance = AGX_VDM_HAL200_BIND_TAIL_LENGTH +
+                                      AGX_VDM_HAL200_INDIRECT_INDEXED_DRAW_LENGTH;
+         struct agx_vdm_hal200_bind_pair pairs[AGX_VDM_HAL200_BIND_COUNT];
+         CHECK((size_t)(ctx->batch->vdm.current -
+                        (uint8_t *)agx_bo_map(ctx->batch->vdm.bo)) >= tail_distance);
+         CHECK(agx_vdm_hal200_bind_tail_unpack(
+            dev->chip, ctx->batch->vdm.current - tail_distance,
+            AGX_VDM_HAL200_BIND_TAIL_LENGTH, pairs));
 #endif
          CHECK(check_last_indexed_indirect_draw(ctx, large_last_va, true,
                                                 large_count - 1u));
@@ -688,8 +699,7 @@ check_vs(struct pipe_context *pctx)
                ctx->batch->vdm.end != start_vdm_end);
          CHECK(ctx->batch->g17p_bind_tail_latched &&
                ctx->batch->g17p_have_latched_vs);
-         CHECK((ctx->batch->scissor.size - scissor_before) <=
-               4 * AGX_SCISSOR_LENGTH);
+         CHECK(ctx->batch->scissor.size == scissor_before);
          CHECK(check_last_indexed_indirect_draw(ctx, large_last_va, true,
                                                 large_count - 1u));
 
