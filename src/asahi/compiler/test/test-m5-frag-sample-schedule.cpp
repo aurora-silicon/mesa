@@ -383,6 +383,91 @@ TEST(M5FragSampleSchedule, ChainedBindlessBatchesWhenOtherBlockAtStepTop)
    ralloc_free(s.mem);
 }
 
+static void
+check_chained_bindless(bool interlock, bool wait)
+{
+   frag_schedule_shader s;
+   frag_shader_init(&s, false, true);
+   agx_builder *b = s.b;
+
+   /* Push entry block's peak close to the 112-half occupancy step boundary so
+    * shader-wide occupancy_cap is 0, while s.body itself stays well below 112. */
+   b->cursor = agx_after_block(s.entry);
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index desc_base = agx_preload(b, agx_register(4, AGX_SIZE_64));
+   agx_index mat_base = agx_preload(b, agx_register(8, AGX_SIZE_64));
+   agx_instr *cc = agx_collect_to(b, coords, 2);
+   cc->src[0] = cx;
+   cc->src[1] = cy;
+
+   agx_index pressure[48];
+   for (unsigned i = 0; i < 48; ++i)
+      pressure[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 48; ++i)
+      acc = agx_fadd(b, acc, pressure[i]);
+
+   b->cursor = agx_after_block(s.body);
+   b->shader->any_interlock = interlock;
+   agx_index desc[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      desc[i] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, desc[i], desc_base, agx_immediate(i * 4),
+                         AGX_FORMAT_I32, 0x1, 0, 0);
+   }
+
+   if (wait)
+      agx_wait_pix(b, 0xc);
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_load_to(b, texel, coords, agx_immediate(0),
+                          agx_immediate(0), desc[i], agx_zero(),
+                          agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
+                          0xf, false, false);
+      agx_instr *sp = agx_split(b, 4, texel);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+      acc = agx_fadd(b, acc, sp->dest[0]);
+   }
+   agx_device_store(b, acc, mat_base, agx_immediate(64), AGX_FORMAT_I32, 1,
+                    0, false);
+
+   EXPECT_EQ(loads_before_first_fadd(s.body), 1u);
+   agx_ilp_schedule(s.b->shader);
+   if (wait) {
+      bool acquired = false;
+      unsigned reads = 0;
+      agx_foreach_instr_in_block(s.body, I) {
+         acquired |= I->op == AGX_OPCODE_WAIT_PIX;
+         if (I->op == AGX_OPCODE_TEXTURE_LOAD) {
+            EXPECT_TRUE(acquired);
+            reads++;
+         }
+      }
+      EXPECT_EQ(reads, 4u);
+   } else {
+      EXPECT_EQ(loads_before_first_fadd(s.body), interlock ? 1u : 4u);
+   }
+
+   agx_ra(s.b->shader);
+   EXPECT_FALSE(s.b->shader->ra_failed);
+   EXPECT_LE(s.b->shader->max_reg + 1u, 112u);
+   ralloc_free(s.mem);
+}
+
+TEST(M5FragSampleSchedule, ChainedBindlessRespectsAcquire)
+{
+   for (bool interlock : {false, true}) {
+      for (bool wait : {false, true}) {
+         SCOPED_TRACE(interlock);
+         SCOPED_TRACE(wait);
+         check_chained_bindless(interlock, wait);
+      }
+   }
+}
+
 TEST(M5FragSampleSchedule, ChainedBindless12TapBatchInsideStepCap)
 {
    /* 12-tap bindless descriptor-to-sample block (e.g. PCF shadow filter /

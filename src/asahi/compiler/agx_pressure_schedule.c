@@ -4149,8 +4149,8 @@ agx_ilp_schedule(agx_context *ctx)
                      false, false, false, false,
                      false, false, false, &dag_state);
                }
-               if (!scheduled && !copy && dynamic &&
-                   (m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d &&
+               if (!scheduled && !copy && dynamic && m5_compute &&
+                   !ctx->key->dev.emit_agx3d &&
                    samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES) {
                   /* When hoisting all samples together exceeds the growth
                    * slack (or for 2-3 sample M5 compute blocks), fall back to
@@ -4250,6 +4250,12 @@ agx_ilp_schedule(agx_context *ctx)
          continue;
       }
 
+      /* WAIT_PIX has no SSA edge to texture reads. Keep pressure order
+       * across the acquire, including on the smaller-window retries. */
+      if (m5_fragment_ilp && samples &&
+          (ctx->any_interlock || ilp_block_has_wait_pix_before_sample(block)))
+         continue;
+
       /* On AGX3C graphics shaders and AGX3B vertex loops:
        * - Vertex loop bodies (e.g. morph-target / multi-bone skinning loops)
        *   batch in-flight device loads and interleave independent ALU/SFU
@@ -4309,9 +4315,7 @@ agx_ilp_schedule(agx_context *ctx)
          const bool gfx_fs_chained =
             m5_fragment_ilp && !dynamic &&
             samples >= AGX_ILP_FS_MIN_SAMPLES &&
-            (samples <= 6 ||
-             (samples <= 16 && !m5_frag_has_headroom && !ctx->any_interlock &&
-              !ilp_block_has_wait_pix_before_sample(block))) &&
+            (samples <= 6 || (samples <= 16 && !m5_frag_has_headroom)) &&
             gfx_device_loads >= 4 &&
             ilp_block_has_chained_loads(ctx, block, memctx, true);
          if (gfx_device_loads >= (flat_vertex ? 8 : 2) &&

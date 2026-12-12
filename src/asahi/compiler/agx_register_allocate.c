@@ -5607,7 +5607,7 @@ cleanup:
  *    regress +8.7% to +47.9% even on G17C.
  *
  * Reject the optional cap (falling back to the next looser cap, then the
- * whole register file) when any RA spill/fill lands inside a loop, when the
+ * whole register file) for M5 loop spills on dense or tight caps, when the
  * RA spill footprint or scalar spill/fill count exceeds a bounded budget, or
  * when spill/fill traffic outpaces loop-weighted texture ops.
  */
@@ -5782,7 +5782,9 @@ agx_sampled_cap_spills_excessive(const agx_context *ctx)
              * 640 threads), while LOOSE keeps its weighted spill ceiling
              * instead of dropping all the way to OFF. */
             if (depth > 0 &&
-                ctx->sampled_cap_applied_level < AGX_SAMPLED_CAP_LOOSE) {
+                ctx->sampled_cap_applied_level < AGX_SAMPLED_CAP_LOOSE &&
+                ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                !ctx->key->dev.emit_agx3d) {
                free(loop_depth);
                return true;
             }

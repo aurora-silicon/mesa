@@ -375,7 +375,7 @@ TEST(SampledComputeRegisterCap, ModerateSpillsKeepSampledCap)
    ralloc_free(nir);
 }
 
-/* Any RA spill/fill inside a loop rejects the optional occupancy cap even with
+/* M5 rejects dense and tight caps on any RA spill/fill in a loop even with
  * ample in-loop texture ops, while out-of-loop spills remain bounded by the
  * per-sample ratio and 48-scalar ceiling and NIR scratch accesses below
  * spill_base_B (even in loops) are ignored. */
@@ -489,6 +489,10 @@ TEST(SampledComputeRegisterCap, LoopSpillsWeightedAgainstLoopTextures)
       agx_context *ctx = b->shader;
       ctx->spill_base_B = 16;
       ctx->scratch_size_B = 32; /* 16 B RA spill frame */
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      ctx->key = &key;
+      ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_TIGHT;
 
       agx_block *outer = agx_start_block(ctx);
       util_dynarray_init(&outer->predecessors, outer);
@@ -530,6 +534,11 @@ TEST(SampledComputeRegisterCap, LoopSpillsWeightedAgainstLoopTextures)
                          AGX_FORMAT_I32, 0x1);
       }
       EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
+      key.dev.emit_agx3d = true;
+      EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
+      key.dev.emit_agx3d = false;
+      ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_LOOSE;
+      EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
       ralloc_free(mem);
    }
 }
