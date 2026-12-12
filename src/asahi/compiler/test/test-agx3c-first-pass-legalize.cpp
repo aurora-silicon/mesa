@@ -7,6 +7,7 @@ extern "C" {
 #include "compiler/nir/nir_builder.h"
 #include "agx_compile.h"
 #include "agx_nir.h"
+#include "agx3_transcode.h"
 #include "util/hash_table.h"
 #include "util/u_dynarray.h"
 }
@@ -345,9 +346,13 @@ TEST(AGX3CFirstPassLegalize, FormerlyRetriedShapesNativeAndLegalized)
       agx_index andc_ba = agx_temp(b->shader, AGX_SIZE_32);
       agx_bitop_to(b, andc_ba, r0, r1, 0x4);
 
-      /* 2. Half |a| * |b| packs natively via HMUL (and FMUL narrow). */
+      /* 2. Half |a| * |b| packs natively via HMUL (and FMUL narrow), and on M5
+       * saturating HMUL also keeps the native .abs source modifier. */
       agx_index hmul_abs = agx_temp(b->shader, AGX_SIZE_16);
       agx_hmul_to(b, hmul_abs, agx_abs(h0), agx_abs(h1));
+      agx_index hmul_sat_abs = agx_temp(b->shader, AGX_SIZE_16);
+      agx_instr *sat_abs = agx_hmul_to(b, hmul_sat_abs, agx_abs(h0), h1);
+      sat_abs->saturate = true;
       agx_index fmul_abs_h = agx_temp(b->shader, AGX_SIZE_16);
       agx_fmul_to(b, fmul_abs_h, agx_abs(h0), agx_abs(h1));
 
@@ -383,6 +388,7 @@ TEST(AGX3CFirstPassLegalize, FormerlyRetriedShapesNativeAndLegalized)
       agx_unit_test(b, andc_ab);
       agx_unit_test(b, andc_ba);
       agx_unit_test(b, hmul_abs);
+      agx_unit_test(b, hmul_sat_abs);
       agx_unit_test(b, fmul_abs_h);
       agx_unit_test(b, d_dfdx);
       agx_unit_test(b, d_dfdy);
@@ -398,7 +404,78 @@ TEST(AGX3CFirstPassLegalize, FormerlyRetriedShapesNativeAndLegalized)
       agx_stop(b);
 
       EXPECT_TRUE(legalize_ra_and_pack(b->shader)) << t.name;
+      EXPECT_EQ(sat_abs->src[0].abs, !t.emit_agx3d) << t.name;
       ralloc_free(mem);
+   }
+}
+
+TEST(AGX3CFirstPassLegalize, M5SaturatingHmulPreservesAbsModifier)
+{
+   struct shape {
+      const char *name;
+      bool abs0, neg0;
+      bool abs1, neg1;
+      bool imm1;
+   };
+   const shape shapes[] = {
+      {"sat_abs_src0", true, false, false, false, false},
+      {"sat_abs_src1", false, false, true, false, false},
+      {"sat_abs_both", true, false, true, false, false},
+      {"sat_neg_src0", false, true, false, false, false},
+      {"sat_neg_abs_src0", true, true, false, false, false},
+      {"sat_abs_minifloat", true, false, false, false, true},
+   };
+
+   for (const auto &t : kTargets) {
+      for (const auto &s : shapes) {
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key;
+         agx_builder *b = make_agx3c_builder(mem, &key, t);
+
+         agx_index h0 = agx_preload(b, agx_register(4, AGX_SIZE_16));
+         agx_index h1 = agx_preload(b, agx_register(5, AGX_SIZE_16));
+         agx_index s0 = h0;
+         s0.abs = s.abs0;
+         s0.neg = s.neg0;
+
+         agx_index s1 = s.imm1 ? agx_immediate(0x3c) : h1;
+         if (!s.imm1) {
+            s1.abs = s.abs1;
+            s1.neg = s.neg1;
+         }
+
+         agx_index dst = agx_temp(b->shader, AGX_SIZE_16);
+         agx_instr *hmul = agx_hmul_to(b, dst, s0, s1);
+         hmul->saturate = true;
+         agx_unit_test(b, dst);
+         agx_stop(b);
+
+         agx_lower_agx3c_unsupported_operands(b->shader);
+
+         unsigned bitops = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_BITOP)
+               bitops++;
+         }
+
+         const bool keep_abs0 = !t.emit_agx3d && s.abs0 && !s.neg0;
+         const bool keep_abs1 = !t.emit_agx3d && !s.imm1 && s.abs1 && !s.neg1;
+         EXPECT_EQ(hmul->src[0].abs, keep_abs0) << t.name << " " << s.name;
+         EXPECT_EQ(hmul->src[1].abs, keep_abs1) << t.name << " " << s.name;
+         EXPECT_FALSE(hmul->src[0].neg) << t.name << " " << s.name;
+         EXPECT_FALSE(hmul->src[1].neg) << t.name << " " << s.name;
+         EXPECT_NE(hmul->src[1].type, AGX_INDEX_IMMEDIATE)
+            << t.name << " " << s.name;
+
+         if (!t.emit_agx3d && !s.neg0 && !s.neg1) {
+            EXPECT_EQ(bitops, 0u) << t.name << " " << s.name;
+         } else if (s.abs0 || s.neg0 || (!s.imm1 && (s.abs1 || s.neg1))) {
+            EXPECT_GT(bitops, 0u) << t.name << " " << s.name;
+         }
+
+         EXPECT_TRUE(legalize_ra_and_pack(b->shader)) << t.name << " " << s.name;
+         ralloc_free(mem);
+      }
    }
 }
 
@@ -435,6 +512,120 @@ TEST(AGX3CFirstPassLegalize, ThreeChannelF16TileLoadAtEverySampleCount)
          const bool widened = t.emit_agx3d && samples > 1;
          EXPECT_EQ(ld->mask, widened ? 0xfu : 0x7u)
             << t.name << " " << samples << "x";
+         ralloc_free(mem);
+      }
+   }
+}
+
+/* G18G 2x/4x RGB565 blend epilogs widen LD_TILE(F16, mask=7) to mask=15 while
+ * keeping ST_TILE(F16, mask=7) in the same 8-byte sample slot. Verify that:
+ *  - paired widened loads and 3-channel F16 stores pack and transcode to AGX3D
+ *    at 2x and 4x;
+ *  - an unwidened 3-channel F16 LD_TILE directly at pack time stays refused;
+ *  - an unaligned 3-channel F16 ST_TILE (offset 6, e.g. second B5G6R5 target)
+ *    stays refused. */
+TEST(AGX3CFirstPassLegalize, G18GRGB565MultisampleBlendStrideGuards)
+{
+   const agx3c_target g18g = {"G18G", AGX_CHIP_G18G, true};
+   for (unsigned samples : {2u, 4u}) {
+      /* 1. Positive: widened mask=15 F16 loads + mask=7 F16 stores at offset 0
+       * pack and transcode to AGX3D. */
+      {
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key;
+         agx_builder *b = make_agx3c_builder(mem, &key, g18g);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+         b->shader->agx3_mrt_tile_ops_ordered = true;
+         key.secondary = true;
+         key.fs.nr_samples = samples;
+
+         for (unsigned s = 0; s < samples; ++s) {
+            agx_index mask_reg = agx_register(16 + s, AGX_SIZE_16);
+            agx_index loaded = agx_register(0, AGX_SIZE_16);
+            loaded.channels_m1 = 3;
+            agx_ld_tile_to(b, loaded, mask_reg, agx_null(), AGX_FORMAT_F16,
+                           0xf, 0, false, 0);
+            agx_index stored = agx_register(0, AGX_SIZE_16);
+            stored.channels_m1 = 2;
+            stored.discard = true;
+            agx_st_tile(b, stored, mask_reg, agx_null(), AGX_FORMAT_F16, 0x7,
+                        0, false, 0);
+         }
+         agx_stop(b);
+
+         struct agx_shader_info info = {};
+         b->shader->out = &info;
+         struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << samples << "x: " << agx3_last_pack_refusal();
+         const char *why = NULL;
+         unsigned fail_off = 0;
+         EXPECT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+            << samples << "x transcode failed: " << (why ? why : "?");
+         util_dynarray_fini(&bin);
+         ralloc_free(mem);
+      }
+
+      /* 2. Negative guard: unwidened mask=7 F16 LD_TILE stays refused. */
+      {
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key;
+         agx_builder *b = make_agx3c_builder(mem, &key, g18g);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+         b->shader->agx3_mrt_tile_ops_ordered = true;
+         key.secondary = true;
+         key.fs.nr_samples = samples;
+
+         for (unsigned s = 0; s < samples; ++s) {
+            agx_index mask_reg = agx_register(16 + s, AGX_SIZE_16);
+            agx_index loaded = agx_register(0, AGX_SIZE_16);
+            loaded.channels_m1 = 2;
+            agx_ld_tile_to(b, loaded, mask_reg, agx_null(), AGX_FORMAT_F16,
+                           0x7, 0, false, 0);
+            agx_index stored = agx_register(0, AGX_SIZE_16);
+            stored.channels_m1 = 2;
+            stored.discard = true;
+            agx_st_tile(b, stored, mask_reg, agx_null(), AGX_FORMAT_F16, 0x7,
+                        0, false, 0);
+         }
+         agx_stop(b);
+
+         struct agx_shader_info info = {};
+         b->shader->out = &info;
+         struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+         EXPECT_FALSE(agx3_pack_binary(b->shader, &bin)) << samples << "x";
+         util_dynarray_fini(&bin);
+         ralloc_free(mem);
+      }
+
+      /* 3. Negative guard: unaligned offset-6 mask=7 F16 ST_TILE stays refused. */
+      {
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key;
+         agx_builder *b = make_agx3c_builder(mem, &key, g18g);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+         b->shader->agx3_mrt_tile_ops_ordered = true;
+         key.secondary = true;
+         key.fs.nr_samples = samples;
+
+         for (unsigned s = 0; s < samples; ++s) {
+            agx_index mask_reg = agx_register(16 + s, AGX_SIZE_16);
+            agx_index stored = agx_register(0, AGX_SIZE_16);
+            stored.channels_m1 = 2;
+            stored.discard = true;
+            agx_st_tile(b, stored, mask_reg, agx_null(), AGX_FORMAT_F16, 0x7,
+                        6, false, 1);
+         }
+         agx_stop(b);
+
+         struct agx_shader_info info = {};
+         b->shader->out = &info;
+         struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+         EXPECT_FALSE(agx3_pack_binary(b->shader, &bin)) << samples << "x";
+         util_dynarray_fini(&bin);
          ralloc_free(mem);
       }
    }

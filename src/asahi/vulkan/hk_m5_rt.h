@@ -62,36 +62,55 @@ struct drm_asahi_cmd_compute_with_prior;
 #define HK_M5_RT_SERIAL_CTRL  UINT64_C(0x8000018000000000)
 #define HK_M5_RT_DEFAULT_CTRL UINT64_C(0x0000016000000000)
 
-/* Per-ray section-10 driver payload (512 bytes per resident ray):
- *   +0x00..+0x07  reserved (zeroed; +0x07 read by hardware completion wait)
- *   +0x08         ray_flags (SpvRayFlags)
- *   +0x0c         tmin (binary32)
- *   +0x10         status: bits 0..7 cand_count (0..14), bit 8 overflow,
- *                 bit 9 suspended, bit 16 committed_valid,
- *                 bit 17 new_committed (written in current HW batch)
- *   +0x14         committed_t (binary32, initialized to tmax)
- *   +0x20..+0x3f  committed opaque triangle hit:
- *                 {t, u, v, prim}, {geom, frontface, inst_lo, inst_hi}
- *   +0x40..+0x1ff 14 candidate slots x 32 bytes:
- *                 {t, u, v, prim}, {geom, cflags, inst_lo, inst_hi}
- *                 cflags: bit 0 frontface, bit 1 is_aabb, bit 2 opaque.
+/* Per-clique (32-lane) section-10 driver payload (4 KiB per clique = 128 B
+ * per resident ray), laid out warp-contiguously (SoA across the 32 lanes of a
+ * clique) so header, committed hit, and each candidate slot coalesce into
+ * 512 B / 1024 B blocks and untouched candidate slots consume zero cache lines:
+ *   warp_base = stacks_end + (tid & ~31u) * 128u,  lane = tid & 31u
+ *   +0x0000..+0x01ff  header (32 x 16 B): {committed_t, status, ray_flags, tmin}
+ *                     +0x00 committed_t (binary32, initialized to tmax)
+ *                     +0x04 status: bits 0..7 cand_count (0..2), bit 8 overflow,
+ *                           bit 9 suspended, bit 16 committed_valid,
+ *                           bit 17 new_committed (written in current HW batch),
+ *                           bits 24..31 (+0x07) reserved zero (dedicated byte
+ *                           read by the hardware completion wait)
+ *                     +0x08 ray_flags (SpvRayFlags)
+ *                     +0x0c tmin (binary32)
+ *   +0x0200..+0x05ff  committed opaque triangle hit (32 x 32 B):
+ *                     {t, u, v, prim}, {geom, frontface, inst_lo, inst_hi}
+ *   +0x0600..+0x0dff  2 candidate slots x (32 x 32 B = 1024 B):
+ *                     {t, u, v, prim}, {geom, cflags, inst_lo, inst_hi}
+ *                     cflags: bit 0 frontface, bit 1 is_aabb, bit 2 opaque.
  * With max_parallel_leaves_log2 = 0 (1 leaf/ray, at most 2 hits/wave),
- * suspending whenever cand_count > 12 guarantees 12 + 2 = 14 <= MAX_CANDS
- * (zero candidate overflow). */
-#define HK_M5_RT_S10_STRIDE_B        512u
+ * suspending immediately on any non-opaque/AABB hit (cand_count > 0) lets
+ * shadow rays terminate and closest-hit rays tighten tmax before traversing
+ * deeper foliage, while guaranteeing 0 + 2 <= MAX_CANDS (zero overflow) in a
+ * 4x smaller 128 B/thread driver payload. */
+#define HK_M5_RT_S10_STRIDE_B        128u
+#define HK_M5_RT_S10_STRIDE_SHIFT    7u
+#define HK_M5_RT_S10_CLIQUE_B        (32u * HK_M5_RT_S10_STRIDE_B)
+#define HK_M5_RT_S10_HDR_B           0x0000u
+#define HK_M5_RT_S10_HDR_STRIDE_B    16u
+#define HK_M5_RT_S10_COMMITTED_T_B   0x00u
+#define HK_M5_RT_S10_STATUS_B        0x04u
+#define HK_M5_RT_S10_WAIT_B          0x07u
 #define HK_M5_RT_S10_FLAGS_B         0x08u
 #define HK_M5_RT_S10_TMIN_B          0x0cu
-#define HK_M5_RT_S10_STATUS_B        0x10u
-#define HK_M5_RT_S10_COMMITTED_T_B   0x14u
-#define HK_M5_RT_S10_COMMITTED_B     0x20u
-#define HK_M5_RT_S10_CANDS_B         0x40u
+#define HK_M5_RT_S10_COMMITTED_B     0x0200u
+#define HK_M5_RT_S10_COMMITTED_STRIDE_B 32u
+#define HK_M5_RT_S10_CANDS_B         0x0600u
 #define HK_M5_RT_S10_CAND_STRIDE_B   32u
-#define HK_M5_RT_S10_MAX_CANDS       14u
-#define HK_M5_RT_S10_SUSPEND_THRESH  12u
+#define HK_M5_RT_S10_CAND_SLOT_B     (32u * HK_M5_RT_S10_CAND_STRIDE_B)
+#define HK_M5_RT_S10_MAX_CANDS       2u
+#define HK_M5_RT_S10_SUSPEND_THRESH  0u
 #define HK_M5_RT_S10_MAX_WAVE_HITS   2u
 static_assert(HK_M5_RT_S10_SUSPEND_THRESH + HK_M5_RT_S10_MAX_WAVE_HITS <=
                  HK_M5_RT_S10_MAX_CANDS,
               "a wave cannot overflow the candidate slots");
+static_assert(HK_M5_RT_S10_CANDS_B +
+                    HK_M5_RT_S10_MAX_CANDS * HK_M5_RT_S10_CAND_SLOT_B <=
+                 HK_M5_RT_S10_CLIQUE_B,
+              "SoA s10 layout fits within the per-clique driver payload");
 
 #define HK_M5_RT_S10_CAND_MASK       0xffu
 #define HK_M5_RT_S10_OVERFLOW        (1u << 8)
@@ -119,17 +138,20 @@ static_assert(HK_M5_RT_S10_SUSPEND_THRESH + HK_M5_RT_S10_MAX_WAVE_HITS <=
 #define HK_M5_RT_CODE_B     0x40000u
 #define HK_M5_RT_CODE_ALIGN 64u
 
-/* Shipped per-USC resident clique count for compute ray queries: 24 cliques
- * (768 thread slots), down from 28 cliques (896 thread slots). Sizing the
- * SCS window to 24 cliques trims per-USC scratch (~2.06 MiB vs ~2.41 MiB at
- * 28 cliques) to match the 768-thread (136-halfreg) occupancy step while
- * reducing per-USC cache footprint across M5 ray-query shaders. On M5 compute
- * shaders, the hardware intersector requires each workgroup's clique count
- * (ceil(wg_threads / 32)) to fit inside the declared SCS clique budget, so
- * hk_nir_lower_m5_ray_queries() falls back to software traversal for compute
- * workgroups exceeding cliques * 32 threads or with variable workgroup size.
- * Checked against the occupancy ceiling in hk_m5_rt_layout_test. */
-#define HK_M5_RT_SHIPPED_CLIQUES 24u
+/* Shipped per-USC SCS clique count for compute ray queries: 40 cliques
+ * (1280 thread slots, ~2.9 MiB per USC with the 128 B driver payload). A
+ * single USC executes at most 1024 resident threads (32 cliques), so the 8
+ * extra cliques give headroom for overlapping dispatches and Stage-B callback
+ * waves while allowing every fixed-size compute workgroup (up to 1024 threads)
+ * on hardware. Empirically tuned across 32..80 cliques on J714s (M5 Pro, 48 MiB
+ * SLC); this value applies to all M5 parts.
+ * On M5 compute shaders, the hardware intersector requires each workgroup's
+ * clique count (ceil(wg_threads / 32)) to fit inside the declared SCS clique
+ * budget, so hk_nir_lower_m5_ray_queries() falls back to software traversal
+ * for compute workgroups exceeding cliques * 32 threads or with variable
+ * workgroup size. Checked against the occupancy ceiling in
+ * hk_m5_rt_layout_test. */
+#define HK_M5_RT_SHIPPED_CLIQUES 40u
 
 struct hk_m5_rt_layout {
    uint32_t cliques;  /* resident 32-thread cliques */
@@ -169,6 +191,39 @@ struct hk_m5_rt {
    uint64_t default_control;
 };
 
+/* Threads in one clique of the SCS layout. */
+#define HK_M5_RT_CLIQUE_THREADS 32u
+
+/* Threads the SCS window of a compute command that drives the intersector
+ * holds: the layout's cliques, which the kernel opens once for the whole
+ * command (one register per command, not per launch), so it also covers the
+ * command's launches that take no ray query. A larger workgroup is outside
+ * what the layout provides. On J714s the 1024-thread workgroup that
+ * hk_nir_lower_m5_ray_queries() gives software traversal never finished in
+ * such a command, while plain compute workgroups of 769 and 1024 threads did.
+ * Which per-USC resource the window takes is not known, so every workgroup
+ * past the window goes to a command of its own (hk_m5_rt_window_holds()).
+ * Zero without the intersector back end. */
+static inline uint32_t
+hk_m5_rt_window_threads(const struct hk_m5_rt *rt)
+{
+   if (!rt || !rt->enabled || !rt->layout.cliques || rt->layout.cliques > 0xffu)
+      return 0;
+   return rt->layout.cliques * HK_M5_RT_CLIQUE_THREADS;
+}
+
+/* Whether a compute command keeps every workgroup inside the SCS window
+ * (hk_m5_rt_window_threads(), zero for none): either none of its launches
+ * drives the intersector, or its largest workgroup fits the window.
+ * Recording, merging and packing of M5 compute streams keep this. */
+static inline bool
+hk_m5_rt_window_holds(uint32_t window_threads, bool drives_intersector,
+                      uint32_t max_workgroup_threads)
+{
+   return !window_threads || !drives_intersector ||
+          max_workgroup_threads <= window_threads;
+}
+
 /* The device can run the intersector back end: an M5 chip with the AGX3C
  * intersector encodings, and a kernel that sizes per-dispatch SCS storage
  * (it needs the dispatch storage declarations of COMPUTE_RESOURCES). */
@@ -184,10 +239,13 @@ bool hk_m5_rt_supported(const struct agx_device *dev);
 static inline uint64_t
 hk_m5_rt_pack_layout(const struct hk_m5_rt_layout *l)
 {
-   return (uint64_t)(l->depth & 0xffff) | ((uint64_t)(l->levels & 0xff) << 16) |
-          ((uint64_t)(l->cliques & 0xff) << 24) |
-          ((uint64_t)(l->user_B & 0xffff) << 32) |
-          ((uint64_t)(l->driver_B & 0xffff) << 48);
+   if (!l || !l->cliques || l->cliques > 0xffu || l->levels > 0xffu ||
+       l->depth > 0xffffu || l->user_B > 0xffffu || l->driver_B > 0xffffu)
+      return 0;
+
+   return (uint64_t)l->depth | ((uint64_t)l->levels << 16) |
+          ((uint64_t)l->cliques << 24) | ((uint64_t)l->user_B << 32) |
+          ((uint64_t)l->driver_B << 48);
 }
 
 static inline bool
@@ -213,9 +271,12 @@ hk_m5_rt_layout_ends(uint64_t packed, uint32_t *stacks_end,
    if (total > UINT32_MAX)
       return false;
 
-   *stacks_end = (uint32_t)stacks;
-   *driver_end = (uint32_t)driver;
-   *total_B = (uint32_t)total;
+   if (stacks_end)
+      *stacks_end = (uint32_t)stacks;
+   if (driver_end)
+      *driver_end = (uint32_t)driver;
+   if (total_B)
+      *total_B = (uint32_t)total;
    return true;
 }
 
@@ -226,7 +287,7 @@ void hk_m5_rt_finish(struct hk_device *dev);
 struct hk_m5_rt_program {
    uint64_t va;
    uint32_t size;
-   uint8_t nr_gprs;
+   uint16_t nr_gprs;
    bool staging_known;
    uint16_t staging_halfs;
 };

@@ -131,6 +131,10 @@ struct hk_queue {
     * occurrence of the submission being built (hk_sync_resolve_submit()). */
    struct util_dynarray sync_resolved;
 
+   /* Rollback log for queue->sync before the submission being built, restored
+    * when the kernel refuses it without taking any of it
+    * (hk_drm_submit_refusal()). */
+   struct hk_sync_queue_undo sync_undo;
    /* Reusable command payload buffer for DRM_IOCTL_ASAHI_SUBMIT. */
    struct util_dynarray submit_payload;
 
@@ -168,8 +172,11 @@ struct hk_queue {
       struct util_dynarray commands;
       struct util_dynarray runs;
       struct util_dynarray targets;
+      struct util_dynarray slice_cs;
       struct hk_render_packet *packets;
       unsigned packets_cap;
+      struct hk_cmd_buffer *slices;
+      unsigned slices_cap;
    } rpack;
 
    /* Compute kick (hk_compute_kick.c). watched is set at device creation
@@ -220,6 +227,15 @@ struct hk_queue {
       uint64_t packed_atomic_point;
    } sib;
 };
+
+/* A timestamp carrier already waits for the entire prior command prefix.
+ * Only an SSTT flush prepends a command that does not name that prefix. */
+static inline bool
+hk_queue_submit_can_lower_gpu_waits(bool exact_ordinals, bool allow_gpu_waits,
+                                    bool replaced, bool flush_sstt)
+{
+   return exact_ordinals && allow_gpu_waits && !replaced && !flush_sstt;
+}
 
 static inline struct hk_device *
 hk_queue_device(struct hk_queue *queue)
@@ -366,4 +382,14 @@ uint32_t hk_queue_independent_budget(struct hk_device *dev);
 
 bool hk_pack_atomics_allowed(struct hk_device *dev, struct hk_queue *queue);
 
+enum drm_asahi_priority hk_queue_resolve_drm_priority(
+   enum agx_chip chip, const VkDeviceQueueCreateInfo *pCreateInfo,
+   uint32_t index_in_family);
+
 void hk_queue_share(struct hk_device *dev, struct hk_queue *queue);
+
+void hk_queue_rpack_free_packets(struct hk_queue *queue);
+
+bool hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
+                         const struct vk_queue_submit *submit,
+                         struct vk_queue_submit *effective);

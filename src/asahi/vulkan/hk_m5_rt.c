@@ -35,10 +35,6 @@ static_assert(HK_M5_RT_TRI_SLOT >= HK_M5_RT_TRI_SLOT_BASE &&
                  HK_M5_RT_AABB_SLOT < HK_M5_RT_AABB_SLOT_BASE + HK_M5_RT_AABB_SLOT_COUNT &&
                  HK_M5_RT_SERIAL_SLOT_BASE + HK_M5_RT_SERIAL_SLOT_COUNT <= HK_M5_RT_SLOTS,
               "triangle, AABB, and serial slots fit the table");
-static_assert(HK_M5_RT_S10_CANDS_B +
-                    HK_M5_RT_S10_MAX_CANDS * HK_M5_RT_S10_CAND_STRIDE_B ==
-                 HK_M5_RT_S10_STRIDE_B,
-              "s10 candidate array fits the per-ray driver payload");
 
 #define HK_M5_RT_SCS_STATE_B 0x8000u
 #define HK_M5_RT_SCS_PAGE_B  4096u
@@ -60,6 +56,8 @@ static_assert(HK_M5_RT_S10_CANDS_B +
 bool
 hk_m5_rt_supported(const struct agx_device *dev)
 {
+   if (!dev)
+      return false;
    return agx_chip_g17_m5(dev->chip) &&
           agx_chip_isa_encoding(dev->chip) == AGX_ISA_ENCODING_AGX3C &&
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES);
@@ -89,6 +87,34 @@ static nir_def *
 rt_s6_base(nir_builder *b, nir_def *tid, const struct hk_m5_rt *rt)
 {
    return nir_iadd_imm(b, nir_ishl_imm(b, tid, 3), rt->driver_end);
+}
+
+static nir_def *
+rt_s10_warp_base(nir_builder *b, nir_def *tid, const struct hk_m5_rt *rt)
+{
+   return nir_iadd_imm(
+      b, nir_ishl_imm(b, nir_iand_imm(b, tid, ~31u), HK_M5_RT_S10_STRIDE_SHIFT),
+      rt->stacks_end);
+}
+
+static nir_def *
+rt_s10_hdr_addr(nir_builder *b, nir_def *warp_base, nir_def *lane)
+{
+   return nir_iadd(b, warp_base, nir_ishl_imm(b, lane, 4));
+}
+
+static nir_def *
+rt_s10_comm_addr(nir_builder *b, nir_def *warp_base, nir_def *lane)
+{
+   return nir_iadd_imm(b, nir_iadd(b, warp_base, nir_ishl_imm(b, lane, 5)),
+                       HK_M5_RT_S10_COMMITTED_B);
+}
+
+static nir_def *
+rt_s10_cand_addr(nir_builder *b, nir_def *warp_base, nir_def *lane, nir_def *slot)
+{
+   nir_def *off = nir_iadd(b, nir_ishl_imm(b, slot, 10), nir_ishl_imm(b, lane, 5));
+   return nir_iadd_imm(b, nir_iadd(b, warp_base, off), HK_M5_RT_S10_CANDS_B);
 }
 
 static nir_def *
@@ -271,6 +297,8 @@ rt_emit_return_token(nir_builder *b, nir_def *s1_base, nir_def *slane,
 nir_shader *
 hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
 {
+   if (!rt)
+      return NULL;
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options,
                                                   "m5_rt_tri_cb");
@@ -284,21 +312,23 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
 
    nir_def *s1_base =
       nir_ishl_imm(&b, nir_u2u32(&b, nir_load_scs_batch_index_agx(&b)), 9);
-   nir_def *s10_base = nir_iadd_imm(
-      &b, nir_imul_imm(&b, tid, HK_M5_RT_S10_STRIDE_B), rt->stacks_end);
+   nir_def *s10_warp = rt_s10_warp_base(&b, tid, rt);
+   nir_def *s10_lane = nir_iand_imm(&b, tid, 31u);
+   nir_def *s10_hdr = rt_s10_hdr_addr(&b, s10_warp, s10_lane);
 
    nir_def *leaf_lo =
       rt_scs_load(&b, 1, nir_iadd(&b, nir_iadd_imm(&b, s1_base, 0x40),
                                   nir_ishl_imm(&b, slane, 2)));
-   nir_def *leaf_hi = nir_iand_imm(
-      &b, rt_scs_load(&b, 1, nir_iadd_imm(&b, s1_base, 0xc4)), 0xffffu);
+   nir_def *s1_c4 = rt_scs_load(&b, 1, nir_iadd_imm(&b, s1_base, 0xc4));
+   nir_def *leaf_hi = nir_iand_imm(&b, s1_c4, 0xffffu);
+   nir_def *force_suspend = nir_ine_imm(&b, nir_ushr_imm(&b, s1_c4, 16), 0);
    nir_def *leaf_va = nir_pack_64_2x32_split(&b, leaf_lo, leaf_hi);
 
-   nir_def *hdr = rt_scs_load(&b, 4, nir_iadd_imm(&b, s10_base, HK_M5_RT_S10_FLAGS_B));
-   nir_def *ray_flags = nir_channel(&b, hdr, 0);
-   nir_def *tmin = nir_channel(&b, hdr, 1);
-   nir_def *old_status = nir_channel(&b, hdr, 2);
-   nir_def *old_committed_t = nir_channel(&b, hdr, 3);
+   nir_def *hdr = rt_scs_load(&b, 4, s10_hdr);
+   nir_def *old_committed_t = nir_channel(&b, hdr, 0);
+   nir_def *old_status = nir_channel(&b, hdr, 1);
+   nir_def *ray_flags = nir_channel(&b, hdr, 2);
+   nir_def *tmin = nir_channel(&b, hdr, 3);
    nir_def *old_cv = nir_test_mask(&b, old_status, HK_M5_RT_S10_COMMITTED);
    nir_def *old_cnt = nir_iand_imm(&b, old_status, HK_M5_RT_S10_CAND_MASK);
    nir_def *term_first =
@@ -314,6 +344,8 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
    nir_variable *op_prim_v = nir_local_variable_create(b.impl, glsl_uint_type(), "op_prim");
    nir_variable *op_ff_v = nir_local_variable_create(b.impl, glsl_uint_type(), "op_ff");
    nir_variable *geom_v = nir_local_variable_create(b.impl, glsl_uint_type(), "geom");
+   nir_variable *inst_w_v =
+      nir_local_variable_create(b.impl, glsl_vector_type(GLSL_TYPE_UINT, 2), "inst_w");
    nir_variable *na_cnt_v = nir_local_variable_create(b.impl, glsl_uint_type(), "na_cnt");
 
    nir_store_var(&b, has_op_v, nir_imm_false(&b), 1);
@@ -323,47 +355,50 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
    nir_store_var(&b, op_prim_v, nir_undef(&b, 1, 32), 1);
    nir_store_var(&b, op_ff_v, nir_undef(&b, 1, 32), 1);
    nir_store_var(&b, geom_v, nir_undef(&b, 1, 32), 1);
+   nir_store_var(&b, inst_w_v, nir_imm_ivec2(&b, 0, 0), 3);
    nir_store_var(&b, na_cnt_v, nir_imm_int(&b, 0), 1);
+
+   const enum gl_access_qualifier ro_access =
+      ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
 
    nir_push_if(&b, nir_iand(&b, nir_inot(&b, skip_ray), nir_ine_imm(&b, leaf_va, 0)));
    {
-      nir_def *q0 = nir_load_global(&b, 4, 32, leaf_va, .align_mul = 16);
-      nir_def *d0 = nir_channel(&b, q0, 0);
+      /* Issue all four 16-byte loads of the 64-byte leaf cache line up front
+       * alongside the s6 instance pointer and flags so latency overlaps the
+       * shear-basis setup. */
+      nir_def *d[16];
+      for (unsigned q = 0; q < 4; ++q) {
+         nir_def *v = nir_load_global(&b, 4, 32, nir_iadd_imm(&b, leaf_va, 16 * q),
+                                      .align_mul = 16, .access = ro_access);
+         for (unsigned c = 0; c < 4; ++c)
+            d[4 * q + c] = nir_channel(&b, v, c);
+      }
 
-      nir_def *inst_va =
-         nir_pack_64_2x32(&b, rt_scs_load(&b, 2, rt_s6_base(&b, tid, rt)));
+      nir_def *inst_w = rt_scs_load(&b, 2, rt_s6_base(&b, tid, rt));
+      nir_store_var(&b, inst_w_v, inst_w, 3);
+      nir_def *inst_va = nir_pack_64_2x32(&b, inst_w);
       nir_def *zero_iflags = nir_imm_int(&b, 0);
       nir_def *iflags = zero_iflags;
       nir_push_if(&b, nir_ine_imm(&b, inst_va, 0));
       {
          iflags = nir_load_global(&b, 1, 32,
                                   nir_iadd_imm(&b, inst_va, M5_INST_FLAGS_B),
-                                  .align_mul = 4);
+                                  .align_mul = 4, .access = ro_access);
       }
       nir_pop_if(&b, NULL);
       iflags = nir_if_phi(&b, iflags, zero_iflags);
 
       nir_def *opaque =
          rt_effective_opaque(&b, ray_flags, iflags,
-                             nir_test_mask(&b, d0, M5_TRI_MARKER_OPAQUE));
-      nir_def *cull_op = nir_test_mask(&b, ray_flags, SpvRayFlagsCullOpaqueKHRMask);
-      nir_def *cull_no = nir_test_mask(&b, ray_flags, SpvRayFlagsCullNoOpaqueKHRMask);
+                             nir_test_mask(&b, d[0], M5_TRI_MARKER_OPAQUE));
+      nir_def *cull_op =
+         nir_test_mask(&b, ray_flags, SpvRayFlagsCullOpaqueKHRMask);
+      nir_def *cull_no =
+         nir_test_mask(&b, ray_flags, SpvRayFlagsCullNoOpaqueKHRMask);
       nir_def *opacity_cull = nir_bcsel(&b, opaque, cull_op, cull_no);
 
       nir_push_if(&b, nir_inot(&b, opacity_cull));
       {
-         nir_def *d[16];
-         for (unsigned c = 0; c < 4; ++c)
-            d[c] = nir_channel(&b, q0, c);
-         for (unsigned q = 1; q < 4; ++q) {
-            nir_def *v = nir_load_global(&b, 4, 32, nir_iadd_imm(&b, leaf_va, 16 * q),
-                                         .align_mul = 16);
-            for (unsigned c = 0; c < 4; ++c)
-               d[4 * q + c] = nir_channel(&b, v, c);
-         }
-         nir_def *geom = nir_iand_imm(&b, d[13], M5_TRI_GEOMETRY_MASK);
-         nir_store_var(&b, geom_v, geom, 1);
-
          /* Hardware-transformed object-space ray in s3[9..14] (+0x24..+0x38). */
          nir_def *s3_ray = rt_s3_base(&b, tid);
          nir_def *r0 = rt_scs_load(&b, 4, nir_iadd_imm(&b, s3_ray, 0x20));
@@ -403,7 +438,6 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
          nir_def *sv0 = rt_shear_vertex(&b, v0, org, kx, ky, kz, sx, sy, sz);
          nir_def *sv1 = rt_shear_vertex(&b, v1, org, kx, ky, kz, sx, sy, sz);
          nir_def *sv2 = rt_shear_vertex(&b, v2, org, kx, ky, kz, sx, sy, sz);
-         nir_def *sv3 = rt_shear_vertex(&b, v3, org, kx, ky, kz, sx, sy, sz);
 
          nir_def *cull_back =
             nir_test_mask(&b, ray_flags, SpvRayFlagsCullBackFacingTrianglesKHRMask);
@@ -411,13 +445,17 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
             nir_test_mask(&b, ray_flags, SpvRayFlagsCullFrontFacingTrianglesKHRMask);
          nir_def *no_fcull = nir_test_mask(&b, iflags, M5_INST_FACING_CULL_DISABLE);
          nir_def *flip = nir_test_mask(&b, iflags, M5_INST_FLIP_FACING);
-
+         nir_def *geom = nir_iand_imm(&b, d[13], M5_TRI_GEOMETRY_MASK);
          nir_def *word_a = d[14], *word_b = d[15];
          nir_def *has_b = nir_ine(&b, word_a, word_b);
 
          for (unsigned tri_i = 0; tri_i < 2; ++tri_i) {
-            if (tri_i == 1)
-               nir_push_if(&b, has_b);
+            nir_def *sv3 = NULL;
+            if (tri_i == 1) {
+               nir_def *skip_b = nir_iand(&b, term_first, nir_load_var(&b, has_op_v));
+               nir_push_if(&b, nir_iand(&b, has_b, nir_inot(&b, skip_b)));
+               sv3 = rt_shear_vertex(&b, v3, org, kx, ky, kz, sx, sy, sz);
+            }
 
             nir_def *sa = tri_i == 0 ? sv0 : sv2;
             nir_def *sb = sv1;
@@ -471,6 +509,7 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
                      nir_store_var(&b, op_v_v, nir_channel(&b, bary, 1), 1);
                      nir_store_var(&b, op_prim_v, prim, 1);
                      nir_store_var(&b, op_ff_v, ff_u, 1);
+                     nir_store_var(&b, geom_v, geom, 1);
                   }
                   nir_push_else(&b, NULL);
                   {
@@ -479,14 +518,12 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
                      nir_store_var(&b, na_cnt_v, nir_iadd_imm(&b, idx, 1), 1);
                      nir_push_if(&b, nir_ult_imm(&b, slot, HK_M5_RT_S10_MAX_CANDS));
                      {
-                        nir_def *c_at = nir_iadd_imm(
-                           &b, nir_iadd(&b, s10_base, nir_ishl_imm(&b, slot, 5)),
-                           HK_M5_RT_S10_CANDS_B);
+                        nir_def *c_at =
+                           rt_s10_cand_addr(&b, s10_warp, s10_lane, slot);
                         rt_scs_store(&b,
                                      nir_vec4(&b, t, nir_channel(&b, bary, 0),
                                               nir_channel(&b, bary, 1), prim),
                                      c_at);
-                        nir_def *inst_w = rt_scs_load(&b, 2, rt_s6_base(&b, tid, rt));
                         rt_scs_store(&b,
                                      nir_vec4(&b, geom, ff_u,
                                               nir_channel(&b, inst_w, 0),
@@ -509,10 +546,6 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
    }
    nir_pop_if(&b, NULL);
 
-   /* Read force_suspend after intersection, strictly before return_token writes. */
-   nir_def *force_suspend = nir_ine_imm(
-      &b, nir_ushr_imm(&b, rt_scs_load(&b, 1, nir_iadd_imm(&b, s1_base, 0xc4)), 16), 0);
-
    nir_def *has_op = nir_load_var(&b, has_op_v);
    nir_def *op_t = nir_load_var(&b, op_t_v);
    nir_def *na_cnt = nir_load_var(&b, na_cnt_v);
@@ -526,23 +559,23 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
 
    nir_push_if(&b, has_op);
    {
-      nir_def *inst_w = rt_scs_load(&b, 2, rt_s6_base(&b, tid, rt));
+      nir_def *inst_w = nir_load_var(&b, inst_w_v);
+      nir_def *comm_at = rt_s10_comm_addr(&b, s10_warp, s10_lane);
       rt_scs_store(&b,
                    nir_vec4(&b, op_t, nir_load_var(&b, op_u_v),
                             nir_load_var(&b, op_v_v),
                             nir_load_var(&b, op_prim_v)),
-                   nir_iadd_imm(&b, s10_base, HK_M5_RT_S10_COMMITTED_B));
+                   comm_at);
       rt_scs_store(&b,
                    nir_vec4(&b, nir_load_var(&b, geom_v),
                             nir_load_var(&b, op_ff_v),
                             nir_channel(&b, inst_w, 0),
                             nir_channel(&b, inst_w, 1)),
-                   nir_iadd_imm(&b, s10_base, HK_M5_RT_S10_COMMITTED_B + 16));
+                   nir_iadd_imm(&b, comm_at, 16));
       nir_def *st = nir_ior_imm(
          &b, old_status, HK_M5_RT_S10_COMMITTED | HK_M5_RT_S10_NEW_COMMITTED);
       st = nir_bcsel(&b, susp, nir_ior_imm(&b, st, HK_M5_RT_S10_SUSPENDED), st);
-      rt_scs_store(&b, nir_vec2(&b, st, op_t),
-                   nir_iadd_imm(&b, s10_base, HK_M5_RT_S10_STATUS_B));
+      rt_scs_store(&b, nir_vec2(&b, op_t, st), s10_hdr);
       rt_scs_store(&b, hk_m5_rt_admit_tmax(&b, op_t),
                    nir_iadd_imm(&b, rt_s3_base(&b, tid), 0x18));
    }
@@ -556,7 +589,7 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
          st = nir_bcsel(&b, nir_ugt_imm(&b, total, HK_M5_RT_S10_MAX_CANDS),
                         nir_ior_imm(&b, st, HK_M5_RT_S10_OVERFLOW), st);
          st = nir_bcsel(&b, susp, nir_ior_imm(&b, st, HK_M5_RT_S10_SUSPENDED), st);
-         rt_scs_store(&b, st, nir_iadd_imm(&b, s10_base, HK_M5_RT_S10_STATUS_B));
+         rt_scs_store(&b, st, nir_iadd_imm(&b, s10_hdr, HK_M5_RT_S10_STATUS_B));
       }
       nir_pop_if(&b, NULL);
    }
@@ -573,6 +606,8 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
 nir_shader *
 hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
 {
+   if (!rt)
+      return NULL;
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options,
                                                   "m5_rt_aabb_cb");
@@ -587,21 +622,23 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
    nir_def *s1_base =
       nir_ishl_imm(&b, nir_u2u32(&b, nir_load_scs_batch_index_agx(&b)), 9);
    nir_def *s3_base = rt_s3_base(&b, tid);
-   nir_def *s10_base = nir_iadd_imm(
-      &b, nir_imul_imm(&b, tid, HK_M5_RT_S10_STRIDE_B), rt->stacks_end);
+   nir_def *s10_warp = rt_s10_warp_base(&b, tid, rt);
+   nir_def *s10_lane = nir_iand_imm(&b, tid, 31u);
+   nir_def *s10_hdr = rt_s10_hdr_addr(&b, s10_warp, s10_lane);
 
    nir_def *leaf_lo =
       rt_scs_load(&b, 1, nir_iadd(&b, nir_iadd_imm(&b, s1_base, 0x40),
                                   nir_ishl_imm(&b, slane, 2)));
-   nir_def *leaf_hi = nir_iand_imm(
-      &b, rt_scs_load(&b, 1, nir_iadd_imm(&b, s1_base, 0xc4)), 0xffffu);
+   nir_def *s1_c4 = rt_scs_load(&b, 1, nir_iadd_imm(&b, s1_base, 0xc4));
+   nir_def *leaf_hi = nir_iand_imm(&b, s1_c4, 0xffffu);
+   nir_def *force_suspend = nir_ine_imm(&b, nir_ushr_imm(&b, s1_c4, 16), 0);
    nir_def *leaf_va = nir_pack_64_2x32_split(&b, leaf_lo, leaf_hi);
 
-   nir_def *hdr = rt_scs_load(&b, 4, nir_iadd_imm(&b, s10_base, HK_M5_RT_S10_FLAGS_B));
-   nir_def *ray_flags = nir_channel(&b, hdr, 0);
-   nir_def *tmin = nir_channel(&b, hdr, 1);
-   nir_def *old_status = nir_channel(&b, hdr, 2);
-   nir_def *old_committed_t = nir_channel(&b, hdr, 3);
+   nir_def *hdr = rt_scs_load(&b, 4, s10_hdr);
+   nir_def *old_committed_t = nir_channel(&b, hdr, 0);
+   nir_def *old_status = nir_channel(&b, hdr, 1);
+   nir_def *ray_flags = nir_channel(&b, hdr, 2);
+   nir_def *tmin = nir_channel(&b, hdr, 3);
    nir_def *old_cv = nir_test_mask(&b, old_status, HK_M5_RT_S10_COMMITTED);
    nir_def *old_cnt = nir_iand_imm(&b, old_status, HK_M5_RT_S10_CAND_MASK);
    nir_def *term_first =
@@ -613,12 +650,15 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
    nir_variable *hit_v = nir_local_variable_create(b.impl, glsl_bool_type(), "hit");
    nir_store_var(&b, hit_v, nir_imm_false(&b), 1);
 
+   const enum gl_access_qualifier ro_access =
+      ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+
    nir_push_if(&b, nir_iand(&b, nir_inot(&b, skip_ray), nir_ine_imm(&b, leaf_va, 0)));
    {
       nir_def *d[12];
       for (unsigned q = 0; q < 3; ++q) {
          nir_def *v = nir_load_global(&b, 4, 32, nir_iadd_imm(&b, leaf_va, 16 * q),
-                                      .align_mul = 16);
+                                      .align_mul = 16, .access = ro_access);
          for (unsigned c = 0; c < 4; ++c)
             d[4 * q + c] = nir_channel(&b, v, c);
       }
@@ -634,7 +674,7 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
       {
          iflags = nir_load_global(&b, 1, 32,
                                   nir_iadd_imm(&b, inst_va, M5_INST_FLAGS_B),
-                                  .align_mul = 4);
+                                  .align_mul = 4, .access = ro_access);
       }
       nir_pop_if(&b, NULL);
       iflags = nir_if_phi(&b, iflags, zero_iflags);
@@ -683,9 +723,8 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
             nir_store_var(&b, hit_v, nir_imm_true(&b), 1);
             nir_push_if(&b, nir_ult_imm(&b, old_cnt, HK_M5_RT_S10_MAX_CANDS));
             {
-               nir_def *c_at = nir_iadd_imm(
-                  &b, nir_iadd(&b, s10_base, nir_ishl_imm(&b, old_cnt, 5)),
-                  HK_M5_RT_S10_CANDS_B);
+               nir_def *c_at =
+                  rt_s10_cand_addr(&b, s10_warp, s10_lane, old_cnt);
                nir_def *prim = nir_iand_imm(&b, d[8], M5_PRIM_INDEX_MASK);
                nir_def *geom = nir_iand_imm(&b, geom_word, M5_AABB_GEOMETRY_MASK);
                nir_def *cf = nir_bcsel(
@@ -709,10 +748,6 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
    }
    nir_pop_if(&b, NULL);
 
-   /* Read force_suspend after intersection, strictly before return_token writes. */
-   nir_def *force_suspend = nir_ine_imm(
-      &b, nir_ushr_imm(&b, rt_scs_load(&b, 1, nir_iadd_imm(&b, s1_base, 0xc4)), 16), 0);
-
    nir_def *hit = nir_load_var(&b, hit_v);
    nir_def *total = nir_iadd(&b, old_cnt, nir_b2i32(&b, hit));
    nir_def *susp = nir_iand(
@@ -728,7 +763,7 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
       st = nir_bcsel(&b, nir_ugt_imm(&b, total, HK_M5_RT_S10_MAX_CANDS),
                      nir_ior_imm(&b, st, HK_M5_RT_S10_OVERFLOW), st);
       st = nir_bcsel(&b, susp, nir_ior_imm(&b, st, HK_M5_RT_S10_SUSPENDED), st);
-      rt_scs_store(&b, st, nir_iadd_imm(&b, s10_base, HK_M5_RT_S10_STATUS_B));
+      rt_scs_store(&b, st, nir_iadd_imm(&b, s10_hdr, HK_M5_RT_S10_STATUS_B));
    }
    nir_pop_if(&b, NULL);
 
@@ -740,6 +775,8 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
 nir_shader *
 hk_m5_rt_build_nop_program(const struct hk_m5_rt *rt)
 {
+   if (!rt)
+      return NULL;
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options,
                                                   "m5_rt_nop_cb");
@@ -752,8 +789,9 @@ hk_m5_rt_build_nop_program(const struct hk_m5_rt *rt)
    nir_def *tid = nir_iand_imm(&b, raw_sr58, 0x0fffu);
    nir_def *slane = nir_u2u32(&b, nir_load_scs_thread_index_agx(&b));
    nir_def *s1_base = nir_ishl_imm(&b, batch, 9);
-   nir_def *s10_base = nir_iadd_imm(
-      &b, nir_imul_imm(&b, tid, HK_M5_RT_S10_STRIDE_B), rt->stacks_end);
+   nir_def *s10_warp = rt_s10_warp_base(&b, tid, rt);
+   nir_def *s10_lane = nir_iand_imm(&b, tid, 31u);
+   nir_def *s10_hdr = rt_s10_hdr_addr(&b, s10_warp, s10_lane);
 
    nir_def *is_leader = rt_load_is_leader(&b, s1_base, slane);
    nir_def *meta_c4 = rt_scs_load(&b, 1, nir_iadd_imm(&b, s1_base, 0xc4));
@@ -761,9 +799,9 @@ hk_m5_rt_build_nop_program(const struct hk_m5_rt *rt)
 
    nir_push_if(&b, nir_iand(&b, is_leader, force_suspend));
    {
-      nir_def *st = rt_scs_load(&b, 1, nir_iadd_imm(&b, s10_base, HK_M5_RT_S10_STATUS_B));
+      nir_def *st = rt_scs_load(&b, 1, nir_iadd_imm(&b, s10_hdr, HK_M5_RT_S10_STATUS_B));
       rt_scs_store(&b, nir_ior_imm(&b, st, HK_M5_RT_S10_SUSPENDED),
-                   nir_iadd_imm(&b, s10_base, HK_M5_RT_S10_STATUS_B));
+                   nir_iadd_imm(&b, s10_hdr, HK_M5_RT_S10_STATUS_B));
    }
    nir_pop_if(&b, NULL);
 
@@ -772,11 +810,67 @@ hk_m5_rt_build_nop_program(const struct hk_m5_rt *rt)
    return b.shader;
 }
 
+#define HK_M5_RT_VA_LIMIT (UINT64_C(1) << 48)
+
+static bool
+hk_m5_rt_va_span_ok(uint64_t addr, uint64_t len, uint64_t align)
+{
+   return addr != 0 && len != 0 &&
+          (align <= 1u || (addr & (align - 1u)) == 0) &&
+          len <= HK_M5_RT_VA_LIMIT &&
+          addr <= HK_M5_RT_VA_LIMIT - len;
+}
+
+static bool
+hk_m5_rt_bo_va_ok(const struct agx_bo *bo, uint64_t required, uint64_t align)
+{
+   return bo && bo->va && bo->size >= required &&
+          bo->va->size_B >= required &&
+          hk_m5_rt_va_span_ok(bo->va->addr, required, align);
+}
+
+static bool
+hk_m5_rt_code_reserve(const struct hk_m5_rt *rt, uint32_t size,
+                      uint32_t *at_out, uint8_t **map_out, uint64_t *va_out)
+{
+   if (!rt || !rt->code || !rt->code->va || size == 0)
+      return false;
+
+   const uint64_t code_limit =
+      MIN3((uint64_t)HK_M5_RT_CODE_B, (uint64_t)rt->code->size,
+           rt->code->va->size_B);
+   if (rt->code_used > code_limit ||
+       rt->code_used > UINT32_MAX - (HK_M5_RT_CODE_ALIGN - 1u))
+      return false;
+
+   const uint32_t at = ALIGN_POT(rt->code_used, HK_M5_RT_CODE_ALIGN);
+   if (at > code_limit || size > code_limit - at)
+      return false;
+   if (!hk_m5_rt_va_span_ok(rt->code->va->addr, (uint64_t)at + size,
+                            HK_M5_RT_CODE_ALIGN))
+      return false;
+
+   uint8_t *map = agx_bo_map(rt->code);
+   if (!map)
+      return false;
+
+   *at_out = at;
+   *map_out = map;
+   *va_out = rt->code->va->addr + at;
+   return true;
+}
+
 bool
 hk_m5_rt_upload_program(struct hk_device *dev, nir_shader *nir,
                         struct hk_m5_rt_program *out)
 {
+   if (!dev || !nir || !out)
+      return false;
+
    struct hk_m5_rt *rt = &dev->m5_rt;
+   if (!rt->code || !rt->code->va || !agx_bo_map(rt->code))
+      return false;
+
    struct agx_shader_key key = {
       .dev = agx_gather_device_key(&dev->dev),
       .no_preamble = true,
@@ -799,16 +893,21 @@ hk_m5_rt_upload_program(struct hk_device *dev, nir_shader *nir,
       return false;
    }
 
-   const unsigned size = part.info.main_size;
-   const unsigned at = ALIGN_POT(rt->code_used, HK_M5_RT_CODE_ALIGN);
-   bool ok = size && part.info.main_offset + size <= part.info.binary_size &&
-             at + size <= HK_M5_RT_CODE_B;
+   const uint32_t size = part.info.main_size;
+   const uint32_t main_off = part.info.main_offset;
+   uint32_t at = 0;
+   uint8_t *code_map = NULL;
+   uint64_t code_va = 0;
+   bool ok = part.binary && size && part.info.nr_gprs &&
+             part.info.nr_gprs <= 256u &&
+             main_off <= part.info.binary_size &&
+             size <= part.info.binary_size - main_off &&
+             hk_m5_rt_code_reserve(rt, size, &at, &code_map, &code_va);
    if (ok) {
-      memcpy((uint8_t *)agx_bo_map(rt->code) + at,
-             (const uint8_t *)part.binary + part.info.main_offset, size);
+      memcpy(code_map + at, (const uint8_t *)part.binary + main_off, size);
       rt->code_used = at + size;
       *out = (struct hk_m5_rt_program){
-         .va = rt->code->va->addr + at,
+         .va = code_va,
          .size = size,
          .nr_gprs = part.info.nr_gprs,
          .staging_known = part.info.agx3_staging_known,
@@ -822,10 +921,20 @@ hk_m5_rt_upload_program(struct hk_device *dev, nir_shader *nir,
 uint64_t
 hk_m5_rt_upload_entry(struct hk_device *dev, const struct hk_m5_rt_program *body)
 {
+   if (!dev || !body || !body->size || !body->nr_gprs ||
+       body->nr_gprs > 256u ||
+       !hk_m5_rt_va_span_ok(body->va, body->size, 1u))
+      return 0;
+
    struct hk_m5_rt *rt = &dev->m5_rt;
-   const unsigned at = ALIGN_POT(rt->code_used, HK_M5_RT_CODE_ALIGN);
+   uint32_t at = 0;
+   uint8_t *code_map = NULL;
+   uint64_t program_va = 0;
+   if (!hk_m5_rt_code_reserve(rt, 1u, &at, &code_map, &program_va))
+      return 0;
+
    const struct agx3_g17p_graphics_program_desc desc = {
-      .program_va = rt->code->va->addr + at,
+      .program_va = program_va,
       .shader_va = body->va,
       .shader_binary_size = body->size,
       .nr_gprs = body->nr_gprs,
@@ -835,11 +944,12 @@ hk_m5_rt_upload_entry(struct hk_device *dev, const struct hk_m5_rt_program *body
    };
    struct agx3_g17p_graphics_program program;
    if (!agx3_g17g_compute_program_generate(dev->dev.chip, &desc, &program) ||
-       at + program.length > HK_M5_RT_CODE_B)
+       !program.length ||
+       !hk_m5_rt_code_reserve(rt, program.length, &at, &code_map, &program_va))
       return 0;
-   memcpy((uint8_t *)agx_bo_map(rt->code) + at, program.bytes, program.length);
+   memcpy(code_map + at, program.bytes, program.length);
    rt->code_used = at + program.length;
-   return desc.program_va;
+   return program_va;
 }
 
 static bool
@@ -906,6 +1016,9 @@ hk_m5_rt_init_table(struct hk_device *dev)
 VkResult
 hk_m5_rt_init(struct hk_device *dev)
 {
+   if (!dev)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
    struct hk_m5_rt *rt = &dev->m5_rt;
    memset(rt, 0, sizeof(*rt));
    if (!hk_m5_rt_supported(&dev->dev))
@@ -920,8 +1033,9 @@ hk_m5_rt_init(struct hk_device *dev)
 
    /* One instance level (a TLAS over BLASes). The stack covers the deepest
     * node chain the M5 planner builds, seven pending siblings per level.
-    * The 512-byte driver payload holds the per-ray query state, committed
-    * opaque hit, and up to 14 non-opaque/AABB candidates. */
+    * The 128-byte driver payload holds the per-ray query state, committed
+    * opaque hit, and up to 2 non-opaque/AABB candidates (Stage-B suspends on
+    * the first non-opaque/AABB leaf hit). */
    rt->layout = (struct hk_m5_rt_layout){
       .cliques = HK_M5_RT_SHIPPED_CLIQUES,
       .depth = 232,
@@ -954,7 +1068,9 @@ hk_m5_rt_init(struct hk_device *dev)
    rt->as_table_uniform =
       agx_bo_create(&dev->dev, 4096, 4096, AGX_BO_WRITEBACK,
                     "M5 RT AS table uniform");
-   if (!rt->pool || !rt->code || !rt->as_table_uniform ||
+   if (!hk_m5_rt_bo_va_ok(rt->pool, rt->pool_B, HK_M5_RT_POOL_B) ||
+       !hk_m5_rt_bo_va_ok(rt->code, HK_M5_RT_CODE_B, HK_M5_RT_CODE_ALIGN) ||
+       !hk_m5_rt_bo_va_ok(rt->as_table_uniform, 4096u, 4096u) ||
        !agx_bo_map(rt->pool) || !agx_bo_map(rt->code) ||
        !agx_bo_map(rt->as_table_uniform)) {
       hk_m5_rt_finish(dev);
@@ -980,6 +1096,9 @@ hk_m5_rt_init(struct hk_device *dev)
 void
 hk_m5_rt_finish(struct hk_device *dev)
 {
+   if (!dev)
+      return;
+
    struct hk_m5_rt *rt = &dev->m5_rt;
    agx_bo_unreference(&dev->dev, rt->pool);
    agx_bo_unreference(&dev->dev, rt->code);
@@ -991,8 +1110,13 @@ void
 hk_m5_rt_fill_compute(const struct hk_device *dev,
                       struct drm_asahi_cmd_compute_with_prior *cmd)
 {
+   if (!dev || !cmd)
+      return;
+
    const struct hk_m5_rt *rt = &dev->m5_rt;
-   assert(rt->enabled);
+   if (!rt->enabled || !rt->pool || !rt->pool->va)
+      return;
+
    cmd->scs_layout = rt->scs_layout;
    cmd->cdm_auxiliary_allocation = rt->auxiliary_pages;
    cmd->intersection_pool = rt->pool->va->addr;

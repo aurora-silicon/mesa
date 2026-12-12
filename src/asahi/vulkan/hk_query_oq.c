@@ -18,11 +18,18 @@
 #include "util/list.h"
 #include "util/u_dynarray.h"
 
+/* Whether a compute command can only see a render's occlusion stamps once the
+ * render has retired, so availability may ride on the render even when a
+ * later compute waits on it: COMPUTE_NO_QUERY_ACCESS (the kernel holds
+ * query-accessing computes until overlapping stamps are published), or
+ * RETIRED_RENDER_STAMPS (the kernel publishes the stamps before any later
+ * compute command of the queue starts). */
 static inline bool
 hk_oq_compute_no_query_access(const struct hk_cmd_buffer *cmd)
 {
    return (hk_cmd_buffer_device(cmd)->dev.params.features &
-           DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) != 0;
+           (DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS |
+            DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS)) != 0;
 }
 
 void
@@ -103,6 +110,15 @@ hk_dep_reaches(const struct hk_sync_dep *dep, const struct hk_cs *cs)
    return dep->cut && dep->cut->sync.seq >= cs->sync.seq;
 }
 
+static bool
+hk_cs_touches_query_or_event(const struct hk_cs *cs)
+{
+   return cs->query_access || cs->query_access_untracked ||
+          cs->query_access_ranges.size > 0 ||
+          cs->imm_write_query_untracked ||
+          cs->imm_write_query_ranges.size > 0;
+}
+
 enum hk_oq_resolution {
    /* Emit the store in place. */
    HK_OQ_KEEP,
@@ -158,8 +174,7 @@ hk_stamp_oq_available(struct hk_cmd_buffer *cmd, struct hk_cs *post)
 
          /* Keep the GPU store before any in-CB query-accessing or event
           * compute stream that waits on this render or availability stream. */
-         if (it->type == HK_CS_CDM &&
-             (it->query_access || it->query_access_untracked)) {
+         if (it->type == HK_CS_CDM && hk_cs_touches_query_or_event(it)) {
             if (waits_post || waits_render)
                return HK_OQ_KEEP;
          } else {
@@ -371,7 +386,7 @@ hk_fold_oq_into_compute(struct hk_cmd_buffer *cmd, struct hk_cs *post)
       const bool waits_post =
          hk_dep_reaches(&it->sync.dep[HK_SYNC_CDM], post) ||
          hk_dep_reaches(&it->sync.dep_ta[HK_SYNC_CDM], post);
-      if (waits_post || it->query_access || it->query_access_untracked ||
+      if (waits_post || hk_cs_touches_query_or_event(it) ||
           it->timestamp.start.handle || it->timestamp.end.handle)
          return false;
 
@@ -477,18 +492,22 @@ hk_oq_render_stamps_supported(const struct agx_device *dev)
     * (including end-of-render maintenance) before signalling the fence
     * (g16/poll.rs, g17/queue/render/retirement.rs, g17/completion.rs).
     *
-    * On G15S, COMPUTE_NO_QUERY_ACCESS (bit 30) identifies aurora-g16,
-    * whose g16/poll.rs::publish_timestamps copies retirement stamps before
-    * completion. Legacy aurora-g15 omits the bit and its firmware writes
+    * On G15 (G15G/G15S/G15C), COMPUTE_NO_QUERY_ACCESS (bit 30) identifies
+    * aurora-g16, whose g16/poll.rs::publish_timestamps copies retirement stamps
+    * before completion. Legacy aurora-g15 omits the bit and its firmware writes
     * vertex-end when tiling ends, before occlusion counts are ready.
-    * Bit 30 describes compute query access. Verify depth-only occlusion
-    * visibility on J516s because cross_engine_hold reflects that firmware
-    * completion alone may precede visibility.
+    *
+    * Any other kernel says so with RETIRED_RENDER_STAMPS: the AGX2 firmware
+    * 27.2 runtime (g14_v27_2.rs) points the render's Timestamp operations at
+    * kernel memory and copies the stamps to the user destinations once the
+    * whole render has retired, before its fence signals and before any later
+    * compute command or fragment stage of the queue starts.
     */
    return agx_chip_native_hal200(chip) || agx_chip_g17_m5(chip) ||
           chip == AGX_CHIP_G18G ||
-          (chip == AGX_CHIP_G15S &&
-           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS));
+          (agx_chip_native_agx3(chip) &&
+           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)) ||
+          (dev->params.features & DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS);
 }
 
 void

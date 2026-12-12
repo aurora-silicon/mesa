@@ -2227,7 +2227,9 @@ agx_pack_32_4x8_zero_copy_load(const struct agx_device_key *dev,
                                const nir_intrinsic_instr *ld,
                                const nir_alu_instr *pack)
 {
-   if (dev->encoding != AGX_ISA_ENCODING_AGX3C || dev->emit_agx3d ||
+   if ((dev->encoding != AGX_ISA_ENCODING_AGX3B &&
+        dev->encoding != AGX_ISA_ENCODING_AGX3C) ||
+       dev->emit_agx3d ||
        ld->def.num_components != 4 || ld->def.bit_size != 8 ||
        !list_is_singular(&ld->def.uses))
       return false;
@@ -3259,8 +3261,12 @@ agx_expand_tex_to(agx_builder *b, nir_def *def, agx_index src, bool masked,
    agx_index unpacked_channels[8] = {agx_null()};
 
    /* Hardware writes the masked components contiguously, expand out for NIR */
-   agx_emit_split(b, packed_channels, src,
-                  ALIGN_POT(nr_channels, 4) /* XXX: why not nr_channels */);
+   if (agx_channels(src) == 1)
+      packed_channels[0] = src;
+   else
+      agx_emit_split(b, packed_channels, src,
+                     agx_channels(src) < 4 ? agx_channels(src)
+                                           : ALIGN_POT(nr_channels, 4));
 
    for (unsigned i = 0; i < nr_channels; ++i) {
       unpacked_channels[i] =
@@ -3353,8 +3359,7 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
    } else if ((b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
                b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
               (dim == GLSL_SAMPLER_DIM_2D ||
-               (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-                dim == GLSL_SAMPLER_DIM_3D)) &&
+               dim == GLSL_SAMPLER_DIM_3D) &&
               !is_array && !sparse &&
               nir_src_is_const(intr->src[3]) &&
               nir_src_as_uint(intr->src[3]) == 0) {
@@ -3396,7 +3401,18 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
       bindless = agx_zero();
 
    agx_index coords = agx_emit_collect(b, coord_comps, coord);
-   agx_index tmp = agx_vec_temp(b->shader, dst.size, sparse ? 8 : 4);
+   const bool masked = agx_fetch_masked(b, &intr->def, !sparse);
+   const unsigned img_channels = util_bitcount(nir_def_components_read(&intr->def));
+   const bool compact_img =
+      masked &&
+      (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+       (b->shader->stage == MESA_SHADER_COMPUTE &&
+        b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+        !agx_is_g18g(&b->shader->key->dev))) &&
+      !sparse && dst.size == AGX_SIZE_32 &&
+      img_channels >= 1 && img_channels <= 3;
+   agx_index tmp = agx_vec_temp(b->shader, dst.size,
+                                compact_img ? img_channels : (sparse ? 8 : 4));
 
    agx_instr *I = agx_image_load_to(b, tmp, coords, lod, bindless, texture,
                                     agx_immediate(0), agx_null(),
@@ -3409,13 +3425,21 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
     * declaration) together mean no store of this shader can write what the
     * load reads, so the M5 copy schedule may move it across them. M5 encodes
     * the read as a native SMP, which Apple's compiler issues ahead of earlier
-    * image writes (native725 vs_copy). */
+    * image writes (native725 vs_copy). AGX3 also drops the load from the
+    * writes that wait for in-flight image loads (agx3_pack_binary.c).
+    *
+    * This relies on nir_opt_access running before
+    * nir_lower_image_atomics_to_global, as it does today: hk_lower_nir_ex()
+    * runs it before hk_lower_nir_post_tex(), and GL runs it at link time.
+    * nir_opt_access does not count the global_atomic that lowering emits as
+    * a write, so if it ran after the lowering, a shader whose only write to
+    * an image is an atomic would get ACCESS_CAN_REORDER on its loads of that
+    * image, and the atomic would no longer wait for them. */
    const enum gl_access_qualifier access = nir_intrinsic_access(intr);
    I->memory_can_reorder =
       agx_isa_is_agx3(b->shader->key->dev.encoding) &&
       (access & ACCESS_CAN_REORDER) && (access & ACCESS_RESTRICT) &&
       !nir_is_coherent(intr);
-   const bool masked = agx_fetch_masked(b, &intr->def, !sparse);
    const bool widen_g18g_rgba =
       agx_is_g18g(&b->shader->key->dev) && !sparse && !masked &&
       intr->def.num_components < 4;
@@ -3797,13 +3821,20 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
              (mm_enc == AGX_ISA_ENCODING_AGX3C ||
               (mm_enc == AGX_ISA_ENCODING_AGX3B &&
                instr->def.num_components == 2)) &&
-             (instr->def.bit_size == 32 || mm_enc == AGX_ISA_ENCODING_AGX3B));
+             (instr->def.bit_size == 32 ||
+              (instr->def.num_components == 2 &&
+               (mm_enc == AGX_ISA_ENCODING_AGX3B ||
+                mm_enc == AGX_ISA_ENCODING_AGX3C))));
 
-      /* Detect a constant +0.0 accumulator tile on M5 (AGX3C) so hardware
-       * zero_accumulator / c_zero eliminates 8x MOV_IMM 0 + tied-acc copy. */
+      /* Detect a constant +0.0 accumulator tile on AGX3B and M5 (AGX3C) so
+       * hardware zero_accumulator / c_zero eliminates MOV_IMM 0 + tied-acc
+       * copy. */
       bool zero_accum = false;
-      if (mm_enc == AGX_ISA_ENCODING_AGX3C && !b->shader->key->dev.emit_agx3d &&
-          instr->def.bit_size == 32) {
+      if ((mm_enc == AGX_ISA_ENCODING_AGX3B ||
+           mm_enc == AGX_ISA_ENCODING_AGX3C) &&
+          !b->shader->key->dev.emit_agx3d &&
+          (instr->def.bit_size == 32 ||
+           (instr->def.bit_size == 16 && instr->def.num_components == 2))) {
          const unsigned nc = instr->def.num_components;
          if (nir_src_is_const(instr->src[2])) {
             zero_accum = true;
@@ -4793,22 +4824,21 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
    }
 
    case nir_intrinsic_fence_mem_to_tex_agx: {
-      if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      if ((b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           !b->shader->key->dev.emit_agx3d) {
-         /* AGX3C's DEVICE and TEXTURE barriers are workgroup rendezvous forms
-          * whose device scope stays workgroup-local. Image-atomic fences may
-          * sit inside divergent bounds checks and must order device-memory
-          * atomics with subsequent texture-cache reads in the same invocation,
-          * so emit the non-rendezvous device and texture fences instead. */
+         /* AGX3B/AGX3C's DEVICE and TEXTURE barriers are workgroup rendezvous
+          * forms (f29=1) whose device scope stays workgroup-local. Image-atomic
+          * fences may sit inside divergent bounds checks and must order
+          * device-memory atomics with subsequent texture-cache reads in the
+          * same invocation without deadlocking inactive subgroups, so emit the
+          * non-rendezvous device and texture fences (f29=0) instead. */
          agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_DEVICE_FENCE);
          agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT);
          return NULL;
       }
       if (b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2) {
-         /* Keep AGX3B (G15/G16/G17P) and AGX3D on the existing pair until
-          * validated with image.atomic_operations CTS on G17P hardware; AGX3B
-          * also encodes DEVICE_FENCE and TEXTURE_FENCE_WAIT and can adopt the
-          * non-rendezvous form once verified there. */
+         /* Keep AGX3D on the existing pair. */
          agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_DEVICE);
          agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_TEXTURE);
          return NULL;
@@ -5558,6 +5588,20 @@ agx_m5_find_comparand(const struct util_dynarray *comparands, agx_index src)
  * 32-bit register, so widen the destination and narrow the exact low half. */
 /* Form a full-width product from narrow indices with two shifted adds.
  * Keep the extension modifiers on their original operands. */
+static enum agx_fcond
+agx_fcond_mirror(enum agx_fcond cond)
+{
+   switch (cond) {
+   case AGX_FCOND_LT:  return AGX_FCOND_GT;
+   case AGX_FCOND_GT:  return AGX_FCOND_LT;
+   case AGX_FCOND_LE:  return AGX_FCOND_GE;
+   case AGX_FCOND_GE:  return AGX_FCOND_LE;
+   case AGX_FCOND_LTN: return AGX_FCOND_GTN;
+   case AGX_FCOND_GTN: return AGX_FCOND_LTN;
+   default:            return cond;
+   }
+}
+
 void
 agx_lower_m5_alu_operands(agx_context *ctx)
 {
@@ -5574,14 +5618,48 @@ agx_lower_m5_alu_operands(agx_context *ctx)
    agx_foreach_instr_global_safe(ctx, I) {
       /* M5 has no grounded compare-select whose compared operands carry |x|
        * or -x: the AGX3C packer refuses every such FCMPSEL form, and FCMP and
-       * BREAK_IF_FCMP become FCMPSEL after register allocation. Materialize a
-       * modified register/uniform comparand as its own exact move here, after
-       * the optimizer has folded what it can, as the agx3c series did. */
+       * BREAK_IF_FCMP become FCMPSEL after register allocation. Mirror
+       * non-tied negated comparisons before materializing remaining modifiers
+       * as moves, as the agx3c series did. */
       if (I->op == AGX_OPCODE_FCMP || I->op == AGX_OPCODE_FCMPSEL ||
           I->op == AGX_OPCODE_BREAK_IF_FCMP) {
          if (comparand_block != v_block) {
             util_dynarray_clear(&comparands);
             comparand_block = v_block;
+         }
+
+         const bool tied =
+            I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4 &&
+            (agx_is_equiv(I->src[0], I->src[2]) ||
+             agx_is_equiv(I->src[1], I->src[3]) ||
+             agx_is_equiv(I->src[0], I->src[3]) ||
+             agx_is_equiv(I->src[1], I->src[2]));
+
+         if (!ctx->key->dev.emit_agx3d && !tied && I->nr_srcs >= 2 &&
+             !I->src[0].abs && !I->src[1].abs) {
+            if (I->src[0].type != AGX_INDEX_IMMEDIATE &&
+                I->src[1].type != AGX_INDEX_IMMEDIATE &&
+                I->src[0].neg && I->src[1].neg) {
+               I->src[0].neg = false;
+               I->src[1].neg = false;
+               I->fcond = agx_fcond_mirror(I->fcond);
+            } else {
+               for (unsigned s = 0; s < 2; ++s) {
+                  agx_index *reg = &I->src[s];
+                  agx_index *imm = &I->src[1 - s];
+                  if (reg->type != AGX_INDEX_IMMEDIATE && reg->neg &&
+                      imm->type == AGX_INDEX_IMMEDIATE &&
+                      imm->value <= UINT8_MAX && !imm->neg) {
+                     reg->neg = false;
+                     if (imm->value & 0x7fu)
+                        imm->value ^= 0x80u;
+                     else
+                        imm->value = 0;
+                     I->fcond = agx_fcond_mirror(I->fcond);
+                     break;
+                  }
+               }
+            }
          }
 
          for (unsigned s = 0; s < 2 && s < I->nr_srcs; ++s) {
@@ -5866,7 +5944,7 @@ agx_lower_agx3_mixed_width_unary(agx_context *ctx)
 static void
 agx3_fold_constant_fmovs(agx_context *ctx)
 {
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding))
       return;
 
    agx_instr **defs = calloc(ctx->alloc, sizeof(*defs));
@@ -6353,8 +6431,7 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
          I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1;
       bool all_scalar_regs =
          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !g18g &&
-           mesa_shader_stage_is_compute(ctx->stage))) &&
+          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !g18g)) &&
          f32_scalar_dest;
       bool agx3b_uniform_half_gpr =
          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
@@ -6416,16 +6493,13 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
          (all_scalar_regs && !src_modifier) || agx3b_uniform_half_gpr ||
          agx3b_two_imm_half_gpr;
       /* An AGX3C FFMA reads a half register in its own typed operand slot and
-       * widens it exactly, for either destination size. Keep a half value
-       * that several FFMAs read in its half register: its widened copy would
-       * occupy a full register for all of them. For non-compute stages, a
-       * value one FFMA reads stays widened, while AGX3C compute keeps
-       * unmodified all-scalar-register F32 FFMA half GPR sources native
-       * (matching AGX3B and avoiding redundant f16->f32 widening moves on
-       * normflt.f16 + hmul + ffma byte-unpack and dense f16-source loops). A
-       * modifier on a 32-bit register or uniform operand still takes the
-       * all-F32 form: kept halves would make it a mixed FFMA, whose modifiers
-       * cost a move and a bitop each below.
+       * widens it exactly, for either destination size. Keep unmodified
+       * all-scalar-register F32 FFMA half GPR sources native across all shader
+       * stages (matching AGX3B), and keep a half value that several FFMAs read
+       * in its half register so its widened copy does not occupy a full
+       * register for all of them. A modifier on a 32-bit register or uniform
+       * operand still takes the all-F32 form: kept halves would make it a
+       * mixed FFMA, whose modifiers cost a move and a bitop each below.
        */
       const bool agx3c_native_half_gpr = ffma_reads && !full_modifier;
       agx_foreach_src(I, s) {
@@ -6438,7 +6512,7 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
              agx_channels(I->dest[0]) == 1 && has_full_gpr &&
              half_uniforms == 1 && I->src[s].type == AGX_INDEX_UNIFORM)
             continue;
-         /* AGX3B and AGX3C (non-emit_agx3d) compute encode unmodified
+         /* AGX3B and AGX3C (non-emit_agx3d) encode unmodified
           * all-scalar-register F32 FFMA with per-operand width bits directly
           * (agx3_falu_fma_mod_runtime), avoiding redundant f16->f32 widening
           * moves. */
@@ -7050,7 +7124,8 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
       }
 
       /* HMUL encodes register/minifloat (unsat, plain) and register/register
-       * (optional abs when unsat; no neg, no sat+abs). */
+       * (optional abs on M5 including saturating, unsat-only abs on G18G;
+       * no neg). */
       if (I->op == AGX_OPCODE_HMUL && I->nr_srcs == 2 &&
           I->dest[0].size == AGX_SIZE_16) {
          agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
@@ -7077,7 +7152,7 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
             if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
                 I->src[s].size != AGX_SIZE_16)
                continue;
-            if (I->src[s].neg || (I->saturate && I->src[s].abs)) {
+            if (I->src[s].neg || (g18g && I->saturate && I->src[s].abs)) {
                I->src[s] = agx3c_apply_f16_sign_mods(&b, I->src[s]);
                progress = true;
             }
@@ -8159,6 +8234,24 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          I->src[2] = agx_mov_imm(&b, 32, fui(value));
       }
 
+      /* AGX3B's immediate-operand FMUL forms carry no saturate bit. Materialize
+       * any immediate operand that reaches a saturated FMUL so the register or
+       * uniform saturate forms encode it cleanly. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->op == AGX_OPCODE_FMUL && I->saturate && I->nr_dests == 1 &&
+          I->nr_srcs == 2 && I->dest[0].size == AGX_SIZE_32) {
+         for (unsigned s = 0; s < 2; ++s) {
+            if (I->src[s].type != AGX_INDEX_IMMEDIATE)
+               continue;
+            float value = agx_minifloat_decode(I->src[s].value);
+            if (I->src[s].abs)
+               value = fabsf(value);
+            if (I->src[s].neg)
+               value = -value;
+            I->src[s] = agx_mov_imm(&b, 32, fui(value));
+         }
+      }
+
       /* AGX3's integer compare-select names an immediate comparand in eight
        * bits (agx3_pack_binary.c). A wider constant goes through a register
        * of the other comparand's width. */
@@ -8223,24 +8316,26 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          }
       }
 
-      /* The shared 32-bit saturating IADD path takes two registers.
-       * Robust buffer bounds checks naturally produce uadd_sat(offset, #size),
-       * where an immediate is implicitly unsigned and therefore lacks the ABS
-       * modifier carried by the register operand. Materialize the immediate
-       * before RA and copy the operation's signedness onto the new register so
-       * the existing register/register iadd_sat/uadd_sat encoding applies. */
+      /* The shared 32-bit saturating IADD path takes two registers on AGX3B
+       * and AGX3C (and 16-bit saturating IADD likewise requires two half
+       * registers). Robust buffer bounds checks produce uadd_sat(offset, #k),
+       * and signed saturating adds such as iadd_sat(x, #k) also arrive with an
+       * inlined immediate. Materialize any immediate before RA and copy the
+       * operation's signedness onto the new register so the register/register
+       * iadd_sat/uadd_sat/isub_sat/usub_sat encodings apply. */
       if (I->op == AGX_OPCODE_IADD && I->saturate && I->nr_dests == 1 &&
-          I->nr_srcs == 2 && I->dest[0].size == AGX_SIZE_32 &&
+          I->nr_srcs == 2 &&
+          (I->dest[0].size == AGX_SIZE_32 || I->dest[0].size == AGX_SIZE_16) &&
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-            (I->src[0].abs || I->src[1].abs)))) {
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)) {
+         const unsigned bits = I->dest[0].size == AGX_SIZE_16 ? 16 : 32;
          for (unsigned s = 0; s < 2; ++s) {
             if (I->src[s].type != AGX_INDEX_IMMEDIATE)
                continue;
 
             const bool negate = I->src[s].neg;
             const bool absolute = I->src[s].abs || I->src[s ^ 1].abs;
-            agx_index value = agx_mov_imm(&b, 32, I->src[s].value);
+            agx_index value = agx_mov_imm(&b, bits, I->src[s].value);
             value.abs = absolute;
             value.neg = negate;
             I->src[s] = value;
@@ -9949,6 +10044,13 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       UNOP(f2f16, fmov);
       UNOP(f2f16_rtne, fmov);
       UNOP(f2f32, fmov);
+   case nir_op_f2bf: {
+      assert(src_sz == 32 && sz == 16);
+      agx_instr *I = agx_f2bf_agx3_to(b, dst, s0);
+      I->no_contraction =
+         nir_alu_instr_no_contract(instr) || nir_alu_instr_is_exact(instr);
+      return I;
+   }
       UNOP(fround_even, roundeven);
       UNOP(ftrunc, trunc);
       UNOP(ffloor, floor);
@@ -10015,6 +10117,8 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
          agx_instr *add = agx_fadd_to(b, dst, agx_g17p_coerce_f32_src(b, s0),
                                      agx_g17p_coerce_f32_src(b, s1));
          add->no_signed_zero = !nir_alu_instr_is_signed_zero_preserve(instr);
+         add->no_contraction = nir_alu_instr_no_contract(instr) ||
+                               nir_alu_instr_is_exact(instr);
          return add;
       }
 
@@ -10022,9 +10126,13 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       if (instr->def.bit_size == 16)
          return agx_hmul_to(b, dst, agx_coerce_f16_src(b, s0),
                             agx_coerce_f16_src(b, s1));
-      else
-         return agx_fmul_to(b, dst, agx_g17p_coerce_f32_src(b, s0),
-                            agx_g17p_coerce_f32_src(b, s1));
+      else {
+         agx_instr *mul = agx_fmul_to(b, dst, agx_g17p_coerce_f32_src(b, s0),
+                                     agx_g17p_coerce_f32_src(b, s1));
+         mul->no_contraction = nir_alu_instr_no_contract(instr) ||
+                               nir_alu_instr_is_exact(instr);
+         return mul;
+      }
 
    case nir_op_ffma_weak:
    case nir_op_ffma:
@@ -10032,10 +10140,14 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
          return agx_hfma_to(b, dst, agx_coerce_f16_src(b, s0),
                             agx_coerce_f16_src(b, s1),
                             agx_coerce_f16_src(b, s2));
-      else
-         return agx_ffma_to(b, dst, agx_g17p_coerce_f32_src(b, s0),
-                            agx_g17p_coerce_f32_src(b, s1),
-                            agx_g17p_coerce_f32_src(b, s2));
+      else {
+         agx_instr *fma = agx_ffma_to(b, dst, agx_g17p_coerce_f32_src(b, s0),
+                                     agx_g17p_coerce_f32_src(b, s1),
+                                     agx_g17p_coerce_f32_src(b, s2));
+         fma->no_contraction = nir_alu_instr_no_contract(instr) ||
+                               nir_alu_instr_is_exact(instr);
+         return fma;
+      }
 
    case nir_op_fsat: {
       agx_instr *I = agx_fadd_to(b, dst, s0, agx_negzero());
@@ -10121,6 +10233,9 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
    case nir_op_bounds_agx:
       /* end offset > bound ? 0 : data */
       return agx_icmpsel_to(b, dst, s1, s2, agx_zero(), s0, AGX_ICOND_UGT);
+   case nir_op_bounds_lt_agx:
+      /* offset < limit ? data : 0 */
+      return agx_icmpsel_to(b, dst, s1, s2, s0, agx_zero(), AGX_ICOND_ULT);
 
    case nir_op_iadd:
       return agx_iadd_to(b, dst, s0, s1, 0);
@@ -10458,7 +10573,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
          }
       }
 
-      /* M5 converts the low byte of a half register to f32 directly. Byte 0
+      /* AGX3B/AGX3C convert the low byte of a half register to f32 directly. Byte 0
        * or 2 of a word, as a packed RGBA8 pixel or GLSL unpack8() is unpacked,
        * is the low byte of its low or high half: no mask or shift. Bytes 1 and
        * 3 take a 16-bit shift of their half. All four read only the halves, so
@@ -10588,8 +10703,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
                high_byte = nir_scalar_as_uint(idx) & 1;
             }
          }
-         if (half >= 0 && word.def->bit_size == 32 && !nir_scalar_is_const(word) &&
-             (!high_byte || u2f32_byte_agx3c)) {
+         if (half >= 0 && word.def->bit_size == 32 && !nir_scalar_is_const(word)) {
             agx_index h;
             nir_scalar narrow = {0};
             if (nir_scalar_is_alu(word) &&
@@ -11151,7 +11265,36 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
          sampler = agx_mov_imm(b, 64, sampler.value);
    }
 
-   agx_index tmp = agx_vec_temp(b->shader, dst.size, instr->is_sparse ? 8 : 4);
+   /* Destination masking doesn't seem to work properly for gathers (because
+    * it's mostly pointless), but it does show up in the lowering of
+    * textureGatherOffsets. Don't try to mask the destination for gathers.
+    *
+    * TODO: Check if it works with sparse.
+    */
+   const bool is_txf =
+      instr->op == nir_texop_txf || instr->op == nir_texop_txf_ms;
+   bool masked = (instr->op != nir_texop_tg4) && !instr->is_sparse;
+   if (is_txf)
+      masked = agx_fetch_masked(b, &instr->def, masked);
+
+   /* On AGX3B and non-G18G AGX3C compute, a masked 32-bit texture sample or
+    * fetch writes its requested components contiguously at the destination
+    * without clobbering the following registers, so reserve only those
+    * components instead of four. */
+   const unsigned sampled_channels =
+      util_bitcount(nir_def_components_read(&instr->def));
+   const bool compact_sample =
+      masked &&
+      (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+       (b->shader->stage == MESA_SHADER_COMPUTE &&
+        b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+        !agx_is_g18g(&b->shader->key->dev))) &&
+      instr->op != nir_texop_tg4 && instr->op != nir_texop_lod &&
+      !instr->is_sparse && dst.size == AGX_SIZE_32 &&
+      sampled_channels >= 1 && sampled_channels <= 3;
+   agx_index tmp = agx_vec_temp(b->shader, dst.size,
+                                compact_sample ? sampled_channels
+                                               : (instr->is_sparse ? 8 : 4));
    agx_instr *I = agx_texture_sample_to(
       b, tmp, coords, lod, bindless, texture, sampler, compare_offset,
       agx_tex_dim(instr->sampler_dim, instr->is_array), lod_mode, 0,
@@ -11164,23 +11307,15 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    /* A C sample's packed parameter is a word, not an unpacked half-float. */
    I->memory_is_packed = packed_lod;
 
-   if (instr->op == nir_texop_txf || instr->op == nir_texop_txf_ms) {
+   if (is_txf) {
       I->op = AGX_OPCODE_TEXTURE_LOAD;
       b->shader->out->uses_txf = true;
       b->shader->out->sampler_state_count =
          MAX2(b->shader->out->sampler_state_count, 1);
    }
 
-   /* Destination masking doesn't seem to work properly for gathers (because
-    * it's mostly pointless), but it does show up in the lowering of
-    * textureGatherOffsets. Don't try to mask the destination for gathers.
-    *
-    * TODO: Check if it works with sparse.
-    */
-   bool masked = (instr->op != nir_texop_tg4) && !instr->is_sparse;
    bool widen_g18g_rgba = false;
    if (I->op == AGX_OPCODE_TEXTURE_LOAD) {
-      masked = agx_fetch_masked(b, &instr->def, masked);
       widen_g18g_rgba =
          agx_is_g18g(&b->shader->key->dev) && !instr->is_sparse && !masked &&
          instr->def.num_components < 4;
@@ -11647,15 +11782,93 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
       .loop_uniform_copies = ctx->loop_uniform_copies,
    };
 
-   /* Count instructions */
-   agx_foreach_instr_global(ctx, I) {
-      stats->instrs++;
+   /* Count instructions and register-allocator spill/fill placement. */
+   ctx->out->ra_spill_ops = 0;
+   ctx->out->innermost_loop_ra_spill_ops = 0;
+   ctx->out->device_loads = 0;
+   ctx->out->shared_loads = 0;
+   ctx->out->ra_spill_bytes =
+      ctx->scratch_size_B > ctx->spill_base_B
+         ? ctx->scratch_size_B - ctx->spill_base_B
+         : 0;
 
-      if (I->op == AGX_OPCODE_STACK_STORE)
-         stats->spills++;
-      else if (I->op == AGX_OPCODE_STACK_LOAD)
-         stats->fills++;
+   unsigned nr_blocks = 0;
+   bool *in_innermost_loop = NULL;
+   if (ctx->loop_count > 0 && ctx->out->ra_spill_bytes > 0) {
+      agx_foreach_block(ctx, block)
+         nr_blocks = MAX2(nr_blocks, block->index + 1);
+      in_innermost_loop =
+         nr_blocks ? rzalloc_array(ctx, bool, nr_blocks) : NULL;
    }
+   if (in_innermost_loop) {
+      unsigned *loop_last = rzalloc_array(ctx, unsigned, nr_blocks);
+      bool *has_loop_backedge = rzalloc_array(ctx, bool, nr_blocks);
+      if (loop_last && has_loop_backedge) {
+         agx_foreach_block(ctx, header) {
+            if (!header->loop_header)
+               continue;
+            unsigned last = header->index;
+            bool has_backedge = false;
+            agx_foreach_predecessor(header, pred) {
+               if ((*pred)->index >= header->index) {
+                  last = MAX2(last, (*pred)->index);
+                  has_backedge = true;
+               }
+            }
+            if (has_backedge) {
+               loop_last[header->index] = last;
+               has_loop_backedge[header->index] = true;
+            }
+         }
+         /* In structured AGX CF each loop spans [h, last]; it is innermost iff
+          * the next loop header after h lies past last (O(nr_blocks)). */
+         unsigned next_header = nr_blocks;
+         for (unsigned h = nr_blocks; h-- > 0;) {
+            if (!has_loop_backedge[h])
+               continue;
+            const unsigned last = MIN2(loop_last[h], nr_blocks - 1);
+            if (next_header > last) {
+               for (unsigned i = h; i <= last; ++i)
+                  in_innermost_loop[i] = true;
+            }
+            next_header = h;
+         }
+      }
+      ralloc_free(loop_last);
+      ralloc_free(has_loop_backedge);
+   }
+
+   agx_foreach_block(ctx, block) {
+      const bool innermost =
+         in_innermost_loop && block->index < nr_blocks &&
+         in_innermost_loop[block->index];
+      agx_foreach_instr_in_block(block, I) {
+         stats->instrs++;
+         stats->texture_operations += I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                                      I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                                      I->op == AGX_OPCODE_IMAGE_LOAD;
+         ctx->out->device_loads += I->op == AGX_OPCODE_DEVICE_LOAD;
+         ctx->out->shared_loads += I->op == AGX_OPCODE_LOCAL_LOAD;
+
+         if (I->op == AGX_OPCODE_STACK_STORE ||
+             I->op == AGX_OPCODE_STACK_LOAD) {
+            const bool is_store = I->op == AGX_OPCODE_STACK_STORE;
+            if (is_store)
+               stats->spills++;
+            else
+               stats->fills++;
+
+            const agx_index off = I->src[is_store ? 1 : 0];
+            if (off.type == AGX_INDEX_IMMEDIATE &&
+                off.value >= ctx->spill_base_B) {
+               ctx->out->ra_spill_ops++;
+               if (innermost)
+                  ctx->out->innermost_loop_ra_spill_ops++;
+            }
+         }
+      }
+   }
+   ralloc_free(in_innermost_loop);
 
    /* The UVS relocation list, when there is one, follows the main program. */
    const unsigned end = ctx->out->agx3_uvs_reloc_count
@@ -11746,15 +11959,13 @@ agx_lower_sincos_impl(struct nir_builder *b, nir_instr *instr, void *data)
        * the value anyway, and lowers what is left to a multiply by one, which
        * the ALU flushes like any other arithmetic.
        *
-       * This flushes at fp32.  A 16-bit sine is widened to fp32 above, so an
-       * fp16 denormal argument is a normal fp32 value here and reappears when
-       * the result is narrowed below; fp16 would need the flush after that
-       * conversion.  shaderDenormFlushToZeroFloat16 is not advertised, so
-       * nothing reaches that path today -- but it would bite the moment it is.
+       * This flushes at fp32.  A 16-bit sine is widened from fp16 above and
+       * narrowed back to fp16 below, where agx_nir_lower_fp16_ftz() flushes
+       * both the f2f32 input and the f2f16 output under DenormFlushToZero(16).
        */
-      if (!cosine &&
+      if (!cosine && bits == 32 &&
           nir_is_denorm_flush_to_zero(
-             b->shader->info.float_controls_execution_mode, bits))
+             b->shader->info.float_controls_execution_mode, 32))
          small = nir_fcanonicalize(b, small);
 
       result = nir_bcsel(b, nir_flt_imm(b, nir_fabs(b, x), 0x1p-12f),
@@ -13728,6 +13939,517 @@ agx_nir_opt_redundant_shift_masks(nir_shader *shader)
 }
 
 static void
+agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
+                           bool agx3b, bool m5, bool g18_scans,
+                           bool agx3_compute_opts, bool late_single_block,
+                           bool late_progress)
+{
+   bool progress;
+
+   /* Do remaining lowering late, since this inserts &s for shifts so we want to
+    * do it after fusing constant shifts. Constant folding will clean up.
+    */
+   /* Share shifted high-half bitfield extracts before extract16_bfe folds
+    * them into separate IC-pipe bfeil ops. */
+   if (agx2_late || byte_indices || m5)
+      NIR_PASS(late_progress, nir, agx_nir_opt_half_bitfield_extract);
+
+   /* Must precede agx_nir_lower_algebraic_late, which rewrites extract_u16
+    * into u2u32(unpack_32_2x16_split_y) (the pass also matches that form). */
+   NIR_PASS(late_progress, nir, agx_nir_fold_extract16_bfe);
+   NIR_PASS(late_progress, nir, agx_nir_lower_algebraic_late);
+   NIR_PASS(late_progress, nir, agx_nir_opt_redundant_shift_masks);
+   if (g18_scans)
+      NIR_PASS(late_progress, nir, agx_nir_avoid_square_overflow);
+   NIR_PASS(late_progress, nir, agx_nir_fold_pixel_coord);
+   if (agx3_compute_opts) {
+      bool fused_selects = false;
+      for (unsigned iter = 0; iter < 4; ++iter) {
+         bool p = false;
+         NIR_PASS(p, nir, agx_nir_fuse_selects);
+         fused_selects |= p;
+         late_progress |= p;
+         if (!p)
+            break;
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+      NIR_PASS(late_progress, nir, agx_nir_fold_const_select_alu);
+      if (fused_selects)
+         NIR_PASS(_, nir, nir_opt_remove_phis);
+      NIR_PASS(_, nir, nir_opt_dce);
+      /* The packed form is emitted final: its byte extract has an in-range
+       * offset, so no shift lowering applies. Running the main
+       * nir_opt_algebraic here, after nir_opt_algebraic_late, would undo the
+       * late forms of the whole shader (every isub splits back into an ineg
+       * plus an iadd). */
+      bool packed_lut = false;
+      NIR_PASS(packed_lut, nir, agx_nir_opt_pack_byte_lut_select);
+      if (packed_lut) {
+         late_progress = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+      /* agx_nir_fuse_selects hoists negations out of select trees for a
+       * downstream add to absorb; nir_opt_algebraic_late, which forms isub,
+       * has already run, so make those adds subtracts here. */
+      NIR_PASS(late_progress, nir, agx_nir_fold_ineg_add);
+   } else {
+      NIR_PASS(late_progress, nir, agx_nir_fuse_selects);
+   }
+   if (late_progress) {
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_opt_cse);
+   }
+   NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+
+   /* Cleanup optimizations */
+   nir_move_options move_all = nir_move_const_undef | nir_move_load_ubo |
+                               nir_move_load_input | nir_move_load_frag_coord |
+                               nir_move_comparisons | nir_move_copies |
+                               nir_move_load_ssbo | nir_move_alu;
+   if (agx_has_derivative_in_control_flow(nir))
+      move_all &= ~(nir_move_load_input | nir_move_load_frag_coord |
+                    nir_move_alu);
+
+   /* Sinking an AGX3 buffer load into the arm that reads it saves the load when
+    * the arm is skipped. Sink leaves it at the top of that block; moving it on
+    * to its use would make each load wait alone instead of overlapping.
+    */
+   NIR_PASS(_, nir, nir_opt_sink,
+            (agx3b || m5) ? move_all : move_all & ~nir_move_load_ssbo);
+   if (!late_single_block && (agx3b || m5) && !g18_scans)
+      NIR_PASS(_, nir, agx_nir_opt_sink_conditional_loads);
+   /* Do not move inputs/UBOs down into the tilebuffer interlock critical
+    * section (load_local_pixel_agx / wait_pix #8 .. pixrel). */
+   nir_move_options move_late = move_all & ~nir_move_load_ssbo;
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       nir->info.fs.uses_fbfetch_output)
+      move_late &= ~(nir_move_load_input | nir_move_load_frag_coord |
+                     nir_move_load_ubo);
+   NIR_PASS(_, nir, nir_opt_move, move_late);
+   NIR_PASS(progress, nir, nir_lower_all_phis_to_scalar);
+
+   /* After lowering phis to scalar, we must copy prop/DCE for correctness. RA
+    * can't deal with dead phis.
+    */
+   do {
+      NIR_PASS(progress, nir, nir_opt_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_dce);
+      progress = false;
+   } while (progress);
+}
+
+/* Fuse a SCIB shift-left `t = imadshl_agx(0, 1, val, s)` (1 <= s <= 4) into
+ * every consumer when ALL consumers are iadd, isub (subtrahend), or unshifted
+ * imadshl_agx/imsubshl_agx. Eliminates `t` completely (net -1 SCIB op, 0 extra
+ * IC ops, and frees a potentially long-lived register across consumers). */
+static bool
+agx_nir_fuse_all_shift_adds(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      bool impl_progress = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *t = nir_instr_as_alu(instr);
+            if (t->op != nir_op_imadshl_agx || t->def.num_components != 1 ||
+                (t->def.bit_size != 16 && t->def.bit_size != 32))
+               continue;
+            if (!nir_src_is_const(t->src[0].src) ||
+                nir_alu_src_as_uint(t->src[0]) != 0 ||
+                !nir_src_is_const(t->src[1].src) ||
+                nir_alu_src_as_uint(t->src[1]) != 1 ||
+                !nir_src_is_const(t->src[3].src))
+               continue;
+            const unsigned s = nir_alu_src_as_uint(t->src[3]);
+            if (s < 1 || s > 4)
+               continue;
+            nir_def *val = t->src[2].src.ssa;
+            if (val->num_components != 1 || val->bit_size != t->def.bit_size)
+               continue;
+
+            unsigned uses = 0;
+            bool ok = true;
+            nir_foreach_use_including_if(src, &t->def) {
+               if (nir_src_is_if(src)) {
+                  ok = false;
+                  break;
+               }
+               nir_instr *use = nir_src_use_instr(src);
+               if (use->type != nir_instr_type_alu || use->block != block) {
+                  ok = false;
+                  break;
+               }
+               nir_alu_instr *u = nir_instr_as_alu(use);
+               if (u->def.num_components != 1 ||
+                   u->def.bit_size != t->def.bit_size) {
+                  ok = false;
+                  break;
+               }
+               uses++;
+               if (u->op == nir_op_iadd) {
+                  unsigned other_idx = (&u->src[0].src == src) ? 1 : 0;
+                  if (u->src[other_idx].src.ssa == &t->def ||
+                      u->src[other_idx].src.ssa->num_components != 1 ||
+                      nir_src_is_const(u->src[other_idx].src)) {
+                     ok = false;
+                     break;
+                  }
+               } else if (u->op == nir_op_isub) {
+                  if (&u->src[1].src != src ||
+                      u->src[0].src.ssa == &t->def ||
+                      u->src[0].src.ssa->num_components != 1 ||
+                      nir_src_is_const(u->src[0].src)) {
+                     ok = false;
+                     break;
+                  }
+               } else if (u->op == nir_op_imadshl_agx ||
+                          u->op == nir_op_imsubshl_agx) {
+                  if (&u->src[2].src != src ||
+                      u->src[0].src.ssa == &t->def ||
+                      u->src[1].src.ssa == &t->def ||
+                      !nir_src_is_const(u->src[3].src) ||
+                      nir_alu_src_as_uint(u->src[3]) != 0) {
+                     ok = false;
+                     break;
+                  }
+               } else {
+                  ok = false;
+                  break;
+               }
+            }
+
+            if (!ok || uses == 0)
+               continue;
+
+            nir_foreach_use_safe(src, &t->def) {
+               nir_alu_instr *u = nir_instr_as_alu(nir_src_use_instr(src));
+               nir_builder b = nir_builder_at(nir_before_instr(&u->instr));
+               nir_def *imm_s = nir_imm_intN_t(&b, s, t->def.bit_size);
+
+               if (u->op == nir_op_iadd) {
+                  unsigned other_idx = (&u->src[0].src == src) ? 1 : 0;
+                  nir_def *other = u->src[other_idx].src.ssa;
+                  nir_def *one = nir_imm_intN_t(&b, 1, t->def.bit_size);
+                  nir_def *rep = nir_imadshl_agx(&b, other, one, val, imm_s);
+                  nir_def_replace(&u->def, rep);
+               } else if (u->op == nir_op_isub) {
+                  nir_def *other = u->src[0].src.ssa;
+                  nir_def *one = nir_imm_intN_t(&b, 1, t->def.bit_size);
+                  nir_def *rep = nir_imsubshl_agx(&b, other, one, val, imm_s);
+                  nir_def_replace(&u->def, rep);
+               } else {
+                  nir_src_rewrite(&u->src[2].src, val);
+                  u->src[2].swizzle[0] = 0;
+                  nir_src_rewrite(&u->src[3].src, imm_s);
+                  u->src[3].swizzle[0] = 0;
+               }
+            }
+            nir_instr_remove(&t->instr);
+            impl_progress = true;
+         }
+      }
+
+      if (impl_progress)
+         progress = true;
+      nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}
+
+/* Fuse a scalar 16/32-bit `t = imul(a, b)` into every consumer when ALL
+ * consumers are in-block iadd/isub or single-use unshifted
+ * imadshl_agx/imsubshl_agx chains ending in an in-block iadd/isub.
+ * Eliminates `t` and every top iadd/isub (net -1 SCIB op and -1 live register
+ * per eliminated imul). For multi-use imuls, require at least one constant
+ * operand so removing `t` never increases live register pressure. */
+struct agx_imul_chain_use {
+   nir_alu_instr *chain[16];
+   unsigned depth;
+   nir_alu_instr *top;
+   nir_def *other;
+   bool sign_pos;
+   bool neg_mul;
+   bool need_move;
+};
+
+static bool
+agx_instr_precedes_in_block(const nir_instr *a, const nir_instr *b)
+{
+   assert(a->block == b->block);
+   for (const struct exec_node *n = a->node.next; !exec_node_is_tail_sentinel(n);
+        n = n->next) {
+      if (n == &b->node)
+         return true;
+   }
+   return false;
+}
+
+bool
+agx_nir_fuse_all_imul_adds(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      bool impl_progress = false;
+
+      nir_foreach_block(block, impl) {
+         struct util_dynarray imuls = UTIL_DYNARRAY_INIT;
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_imul && alu->def.num_components == 1 &&
+                (alu->def.bit_size == 16 || alu->def.bit_size == 32))
+               util_dynarray_append(&imuls, alu);
+         }
+
+         util_dynarray_foreach(&imuls, nir_alu_instr *, tp) {
+            nir_alu_instr *t = *tp;
+            const unsigned bits = t->def.bit_size;
+            nir_def *a = t->src[0].src.ssa;
+            nir_def *b = t->src[1].src.ssa;
+            if (a == &t->def || b == &t->def ||
+                a->num_components != 1 || b->num_components != 1 ||
+                a->bit_size != bits || b->bit_size != bits ||
+                t->src[0].swizzle[0] != 0 || t->src[1].swizzle[0] != 0)
+               continue;
+
+            const bool a_const = nir_src_is_const(t->src[0].src);
+            const bool b_const = nir_src_is_const(t->src[1].src);
+            if (a_const && b_const)
+               continue;
+
+            struct agx_imul_chain_use cuses[16];
+            unsigned n_uses = 0;
+            bool ok = true;
+
+            nir_foreach_use_including_if(src, &t->def) {
+               if (nir_src_is_if(src) || n_uses >= ARRAY_SIZE(cuses)) {
+                  ok = false;
+                  break;
+               }
+               nir_instr *use_instr = nir_src_use_instr(src);
+               if (use_instr->type != nir_instr_type_alu ||
+                   use_instr->block != block) {
+                  ok = false;
+                  break;
+               }
+
+               struct agx_imul_chain_use *cu = &cuses[n_uses];
+               cu->depth = 0;
+               cu->top = NULL;
+               cu->other = NULL;
+               cu->sign_pos = true;
+               cu->neg_mul = false;
+               cu->need_move = false;
+
+               nir_alu_instr *cur = nir_instr_as_alu(use_instr);
+               nir_src *prev_src = src;
+               nir_def *prev_def = &t->def;
+               bool resolved = false;
+
+               while (true) {
+                  if (cur->def.num_components != 1 ||
+                      cur->def.bit_size != bits)
+                     break;
+
+                  if (cur->op == nir_op_iadd) {
+                     unsigned oi = (&cur->src[0].src == prev_src) ? 1 : 0;
+                     nir_def *other = cur->src[oi].src.ssa;
+                     if (other == prev_def || other == &t->def ||
+                         other->num_components != 1 ||
+                         other->bit_size != bits ||
+                         cur->src[oi].swizzle[0] != 0 ||
+                         cur->src[1 - oi].swizzle[0] != 0)
+                        break;
+                     cu->top = cur;
+                     cu->other = other;
+                     resolved = true;
+                     break;
+                  } else if (cur->op == nir_op_isub) {
+                     if (&cur->src[0].src == prev_src) {
+                        nir_def *other = cur->src[1].src.ssa;
+                        if (other == prev_def || other == &t->def ||
+                            other->num_components != 1 ||
+                            other->bit_size != bits ||
+                            cur->src[0].swizzle[0] != 0 ||
+                            cur->src[1].swizzle[0] != 0)
+                           break;
+                        cu->top = cur;
+                        cu->other = other;
+                        cu->sign_pos = !cu->sign_pos;
+                        resolved = true;
+                        break;
+                     } else if (cu->depth == 0 && (a_const || b_const)) {
+                        nir_def *other = cur->src[0].src.ssa;
+                        if (other == prev_def || other == &t->def ||
+                            other->num_components != 1 ||
+                            other->bit_size != bits ||
+                            cur->src[0].swizzle[0] != 0 ||
+                            cur->src[1].swizzle[0] != 0)
+                           break;
+                        cu->top = cur;
+                        cu->other = other;
+                        cu->neg_mul = true;
+                        cu->sign_pos = true;
+                        resolved = true;
+                        break;
+                     } else {
+                        break;
+                     }
+                  } else if (cur->op == nir_op_imadshl_agx ||
+                             cur->op == nir_op_imsubshl_agx) {
+                     if (cu->depth >= ARRAY_SIZE(cu->chain) ||
+                         &cur->src[2].src != prev_src ||
+                         cur->src[0].src.ssa == prev_def ||
+                         cur->src[1].src.ssa == prev_def ||
+                         cur->src[2].swizzle[0] != 0 ||
+                         !nir_src_is_const(cur->src[3].src) ||
+                         nir_alu_src_as_uint(cur->src[3]) != 0 ||
+                         !list_is_singular(&cur->def.uses))
+                        break;
+
+                     nir_src *next_src =
+                        list_first_entry(&cur->def.uses, nir_src, use_link);
+                     if (nir_src_is_if(next_src))
+                        break;
+
+                     cu->chain[cu->depth++] = cur;
+                     if (cur->op == nir_op_imsubshl_agx)
+                        cu->sign_pos = !cu->sign_pos;
+
+                     nir_instr *next_instr = nir_src_use_instr(next_src);
+                     if (next_instr->type != nir_instr_type_alu ||
+                         next_instr->block != block)
+                        break;
+                     prev_def = &cur->def;
+                     prev_src = next_src;
+                     cur = nir_instr_as_alu(next_instr);
+                  } else {
+                     break;
+                  }
+               }
+
+               if (!resolved) {
+                  ok = false;
+                  break;
+               }
+               n_uses++;
+            }
+
+            if (!ok || n_uses == 0)
+               continue;
+            if (n_uses >= 2 && !(a_const || b_const))
+               continue;
+
+            /* Reject overlapping tops, cross-chain other references, or
+             * constant addends on multi-use constant multiplies. */
+            for (unsigned i = 0; i < n_uses && ok; i++) {
+               if (n_uses >= 2 &&
+                   nir_src_is_const(nir_src_for_ssa(cuses[i].other))) {
+                  ok = false;
+                  break;
+               }
+               for (unsigned j = 0; j < n_uses && ok; j++) {
+                  if (i != j && cuses[i].top == cuses[j].top) {
+                     ok = false;
+                     break;
+                  }
+                  if (cuses[i].other == &cuses[j].top->def) {
+                     ok = false;
+                     break;
+                  }
+                  for (unsigned k = 0; k < cuses[j].depth; k++) {
+                     if (cuses[i].other == &cuses[j].chain[k]->def) {
+                        ok = false;
+                        break;
+                     }
+                  }
+               }
+               if (!ok)
+                  break;
+
+               if (cuses[i].depth > 0) {
+                  nir_instr *oi = nir_def_instr(cuses[i].other);
+                  if (oi->block == block &&
+                      !agx_instr_precedes_in_block(oi,
+                                                   &cuses[i].chain[0]->instr)) {
+                     if (agx_instr_precedes_in_block(oi,
+                                                     &cuses[i].top->instr)) {
+                        cuses[i].need_move = true;
+                     } else {
+                        ok = false;
+                     }
+                  }
+               }
+            }
+
+            if (!ok)
+               continue;
+
+            for (unsigned i = 0; i < n_uses; i++) {
+               struct agx_imul_chain_use *cu = &cuses[i];
+               if (cu->depth == 0) {
+                  nir_builder bld = nir_builder_at(nir_before_instr(&cu->top->instr));
+                  nir_def *zero = nir_imm_intN_t(&bld, 0, bits);
+                  nir_def *rep;
+                  if (cu->neg_mul) {
+                     nir_def *reg = a_const ? b : a;
+                     uint64_t cval = nir_alu_src_as_uint(a_const ? t->src[0] : t->src[1]);
+                     nir_def *neg_c = nir_imm_intN_t(&bld, -cval, bits);
+                     rep = nir_imadshl_agx(&bld, reg, neg_c, cu->other, zero);
+                  } else if (cu->sign_pos) {
+                     rep = nir_imadshl_agx(&bld, a, b, cu->other, zero);
+                  } else {
+                     rep = nir_imsubshl_agx(&bld, a, b, cu->other, zero);
+                  }
+                  nir_def_replace(&cu->top->def, rep);
+               } else {
+                  if (cu->need_move) {
+                     for (unsigned k = 0; k < cu->depth; k++) {
+                        nir_instr_move(nir_before_instr(&cu->top->instr),
+                                       &cu->chain[k]->instr);
+                     }
+                  }
+                  nir_builder bld =
+                     nir_builder_at(nir_before_instr(&cu->chain[0]->instr));
+                  nir_def *zero = nir_imm_intN_t(&bld, 0, bits);
+                  nir_def *leaf = cu->sign_pos
+                                     ? nir_imadshl_agx(&bld, a, b, cu->other, zero)
+                                     : nir_imsubshl_agx(&bld, a, b, cu->other, zero);
+                  nir_src_rewrite(&cu->chain[0]->src[2].src, leaf);
+                  cu->chain[0]->src[2].swizzle[0] = 0;
+                  nir_def_replace(&cu->top->def,
+                                  &cu->chain[cu->depth - 1]->def);
+               }
+            }
+
+            nir_instr_remove(&t->instr);
+            impl_progress = true;
+         }
+
+         util_dynarray_fini(&imuls);
+      }
+
+      if (impl_progress)
+         progress = true;
+      nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}
+
+static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                  bool byte_indices, bool discard_word, bool m5,
                  bool g18_scans, bool g18_ftz, bool checked_offsets,
@@ -13743,13 +14465,22 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * Pro). Lowerings that depend on the instruction set, rather than on one
     * part's measured tuning, key on it instead of on the G17P part. */
    const bool agx3b = byte_indices;
+   const bool agx2_compute =
+      !agx3b && !m5 && mesa_shader_stage_is_compute(nir->info.stage) &&
+      !nir->info.ray_queries;
+   const bool compute_opts =
+      ((agx3b || m5) && !g18_scans &&
+       mesa_shader_stage_is_compute(nir->info.stage)) ||
+      agx2_compute;
    const bool agx3_compute_opts = (agx3b || m5) && !g18_scans &&
                                   mesa_shader_stage_is_compute(nir->info.stage);
-   const bool runtime_loop_opts = (agx3b || m5) && !g18_scans;
+   const bool runtime_loop_opts =
+      ((agx3b || m5) && !g18_scans) || agx2_compute;
+   const bool loop_nir_opts = (agx3b || m5) || agx2_compute;
    nir_opt_peephole_select_options peephole_select_options = {
       .limit = 64,
       .expensive_alu_ok = true,
-      .expensive_limit = (agx3b || m5) ? AGX_EXPENSIVE_FLATTEN_LIMIT : 0,
+      .expensive_limit = loop_nir_opts ? AGX_EXPENSIVE_FLATTEN_LIMIT : 0,
    };
    bool progress = false;
    bool pre_fuse_dirty = false;
@@ -13775,7 +14506,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       if (preamble_size && (epilog_has_alu || preamble_newly_enabled)) {
          nir_opt_reassociate_loop(
             nir, nir_reassociate_scalar_math | nir_reassociate_cse_heuristic |
-                    ((agx3b || m5) ? nir_reassociate_loop_invariant : 0));
+                    (loop_nir_opts ? nir_reassociate_loop_invariant : 0));
          agx_factor_loop_mac(nir);
       }
       if (epilog_has_alu)
@@ -13785,13 +14516,16 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
 
    /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
+   NIR_PASS(_, nir, agx_nir_cleanup_amul);
+   NIR_PASS(_, nir, nir_opt_uub, &(nir_opt_uub_options){0});
+   NIR_PASS(_, nir, nir_opt_if_merge);
    /* Do not run agx_nir_uniform_unit_global_id here: Borealis workgroup
     * coalescing (hk_coalesce_workgroup_size_ex) checks eligibility before
     * backend compile and widens size-1 axes at dispatch, so rewriting
     * global_invocation_id[c] to workgroup_id[c] corrupts coalesced dispatches.
     */
 
-   agx_optimize_loop_nir(nir, agx3b || m5, agx3b || m5, agx3b || m5);
+   agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts, loop_nir_opts);
 
    /* Loops are unrolled now: a subgroup relative shuffle whose mask/delta is
     * still not a constant in 1..31 takes the general lowering
@@ -13801,7 +14535,8 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       bool lowered = false;
       NIR_PASS(lowered, nir, agx_nir_lower_dynamic_shuffle_xor);
       if (lowered)
-         agx_optimize_loop_nir(nir, agx3b || m5, agx3b || m5, agx3b || m5);
+         agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts,
+                               loop_nir_opts);
    }
 
    bool has_loops = agx_nir_has_loop(nir);
@@ -13820,7 +14555,8 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       if (agx3_compute_opts && !nir->info.internal && nir->info.shared_size > 0)
          NIR_PASS(shared_sort_opt, nir, agx_nir_opt_shared_index_sort);
       if (pre_unroll || shared_sort_opt) {
-         agx_optimize_loop_nir(nir, agx3b || m5, agx3b || m5, agx3b || m5);
+         agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts,
+                               loop_nir_opts);
          has_loops = agx_nir_has_loop(nir);
          single_block = !has_loops && agx_nir_is_single_block(nir);
       }
@@ -13838,13 +14574,14 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * loops that full unrolling skipped due to body size, plus monotonic 32-bit
     * bit-pack accumulator strength reduction (zero runtime guard or dead tail
     * loop). */
-   if (has_loops && agx3_compute_opts && m5_unroll_factor >= 4 &&
+   if (has_loops && compute_opts && m5_unroll_factor >= 4 &&
        !nir->info.internal) {
       bool const_unrolled = false;
       NIR_PASS(const_unrolled, nir, agx_nir_opt_const_loop_unroll,
                m5_unroll_factor, m5_unroll_widest);
       if (const_unrolled) {
-         agx_optimize_loop_nir(nir, agx3b || m5, agx3b || m5, agx3b || m5);
+         agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts,
+                               loop_nir_opts);
          bool reassoc = false;
          NIR_PASS(reassoc, nir, agx_nir_reassoc_const_offsets);
          if (reassoc) {
@@ -13859,21 +14596,21 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    }
 
    /* Counted loops whose trip count is only known at run time: run several
-    * iterations per loop test where the bound allows it. On AGX3 the loop
+    * iterations per loop test where the bound allows it. On AGX2/AGX3 the loop
     * control of a short body costs about as much as the body, and the
     * unrolled body's loads issue together and vectorize below. Bodies of up
     * to 40 non-constant instructions run 8 iterations per test (Metal's
     * compiler unrolls such loops by 8 when the source asks for it, as
     * Geekbench's Hamming distance does; SPIR-V carries no such hint), up to
     * 80 run 4, up to 160 run 2. agx_compile_shader_nir compiles again with 4
-    * if 8 costs occupancy (AGX3C) or Dynamic Caching register pressure
+    * if 8 costs occupancy (AGX2/AGX3C) or Dynamic Caching register pressure
     * (AGX3B). */
    if (has_loops && runtime_loop_opts && m5_unroll_factor >= 2) {
       /* Hoist loop-invariant transcendental (SFU) and speculatable constant-
        * load chains from direct loop bodies before unrolling so body-size
        * budgets see the true per-iteration cost while staying strictly inside
        * the 64-half max-occupancy tier (56-half NIR cap leaves RA headroom). */
-      if (agx3_compute_opts) {
+      if (compute_opts) {
          NIR_PASS(_, nir, agx_nir_opt_licm_direct_sfu, 56);
          bool hoisted_const = false;
          NIR_PASS(hoisted_const, nir, agx_nir_opt_licm_direct_const_loads, 56);
@@ -13884,11 +14621,12 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       }
 
       bool jammed = false;
-      if (agx3_compute_opts)
+      if (compute_opts)
          NIR_PASS(jammed, nir, agx_nir_unroll_and_jam, m5_unroll_factor,
                   m5_unroll_widest);
       if (jammed)
-         agx_optimize_loop_nir(nir, agx3b || m5, agx3b || m5, agx3b || m5);
+         agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts,
+                               loop_nir_opts);
 
       bool unrolled = false;
       const bool rotate_main =
@@ -13896,8 +14634,9 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       NIR_PASS(unrolled, nir, agx_nir_unroll_runtime_loops_ex, m5_unroll_factor,
                320, m5_unroll_widest, rotate_main);
       if (unrolled)
-         agx_optimize_loop_nir(nir, agx3b || m5, agx3b || m5, agx3b || m5);
-      if (agx3_compute_opts && (jammed || unrolled)) {
+         agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts,
+                               loop_nir_opts);
+      if (compute_opts && (jammed || unrolled)) {
          bool reassoc = false;
          NIR_PASS(reassoc, nir, agx_nir_reassoc_const_offsets);
          if (reassoc) {
@@ -13919,7 +14658,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * reused across terms, followed by 16-bit integer narrowing for the rest. */
    if (runtime_loop_opts) {
       bool fp_absdiff = false;
-      if (agx3_compute_opts)
+      if (compute_opts)
          NIR_PASS(fp_absdiff, nir, agx_nir_opt_u8_absdiff_fp);
       if (fp_absdiff) {
          NIR_PASS(_, nir, nir_opt_cse);
@@ -14005,7 +14744,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * it, and peephole select reruns only then.
     * Not on G18G, which compiles as AGX3C with emit_agx3d (g18_scans). */
    bool any_flattened = false;
-   if (!single_block && (agx3b || m5) && !g18_scans) {
+   if (!single_block && runtime_loop_opts) {
       bool flattened, selected = false;
       do {
          flattened = false;
@@ -14031,7 +14770,10 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    /* Fuse nested guards, hoist independent load/test prefixes across pure
     * ifs to overlap memory latency, and coalesce adjacent expensive
     * divergent ifs under a combined fast-path guard. Runs across AGX3B and
-    * AGX3C (excluding G18G). */
+    * AGX3C (excluding G18G). Not on AGX2: the combined guard adds divergent
+    * branches there (FAST-16 corner detector: 12 -> 16 if_icmp, 12 -> 21
+    * pop_exec, +10 instructions, 2% slower on G14G) and the dense ring
+    * kernel is smaller without it. */
    if (!single_block && (byte_indices || m5) && !g18_scans) {
       bool guarded = false;
       NIR_PASS(guarded, nir, agx_nir_opt_guard_chains);
@@ -14199,7 +14941,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    if (progress) {
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dce);
-      if (agx3_compute_opts) {
+      if (compute_opts) {
          bool fp_absdiff = false;
          NIR_PASS(fp_absdiff, nir, agx_nir_opt_u8_absdiff_fp);
          if (fp_absdiff) {
@@ -14215,10 +14957,11 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    progress = false;
    if (byte_indices)
       NIR_PASS(progress, nir, agx_nir_scalarize_int64);
-   /* AGX3: normalized 64-bit division instead of nir_lower_int64's fully
+   /* Normalized 64-bit division instead of nir_lower_int64's fully
     * unrolled 64-step division (agx_nir_lower_divmod64.c). M5 keeps the
     * loop's 64-bit add and subtract native. */
-   if (agx3b || m5)
+   const bool agx2 = !byte_indices && !m5 && !g18_scans;
+   if (agx2 || agx3b || m5)
       NIR_PASS(progress, nir, agx_nir_lower_divmod64, m5);
    NIR_PASS(progress, nir, nir_lower_int64);
 
@@ -14258,7 +15001,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    /* Merge nested early-exit branches sharing an identical fallback arm and
     * fold redundant range-bound disjunctions before reassociation and preamble
     * formation so combined bounds hoist cleanly. */
-   if (!single_block && (byte_indices || m5)) {
+   if (!single_block && loop_nir_opts) {
       bool merged_exits = false;
       NIR_PASS(merged_exits, nir, agx_nir_opt_merge_nested_early_exits);
       if (merged_exits) {
@@ -14288,7 +15031,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     */
    if (nir_opt_reassociate_loop(
           nir, nir_reassociate_scalar_math | nir_reassociate_cse_heuristic |
-                  ((agx3b || m5) ? nir_reassociate_loop_invariant : 0)))
+                  (loop_nir_opts ? nir_reassociate_loop_invariant : 0)))
       pre_fuse_dirty = false;
 
    if (has_loops)
@@ -14298,7 +15041,12 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * expressions. Do it after nir_opt_reassociate because nir_opt_reassociate
     * should work on unlowered fmin/fmax.
     */
-   NIR_PASS(pre_fuse_dirty, nir, agx_nir_lower_fminmax, agx3b || m5);
+   NIR_PASS(pre_fuse_dirty, nir, agx_nir_lower_fminmax, agx2 || agx3b || m5);
+
+   /* The AGX3B fp32 ALU flushes denormal operands itself (measured on G17P),
+    * so a shader's hand-written flush before such a reader is redundant. */
+   if (agx3b)
+      NIR_PASS(pre_fuse_dirty, nir, agx_nir_drop_operand_flushes);
 
    if (pre_preamble_blob)
       nir_serialize(pre_preamble_blob, nir, false);
@@ -14346,25 +15094,10 @@ pre_preamble:
       if (sizes[2] == 0)
          sizes[2]++;
 
-      NIR_PASS(pre_fuse_dirty, nir, agx_nir_opt_preamble, sizes,
-               byte_indices || m5, m5, &peephole_select_options);
+      NIR_PASS(pre_fuse_dirty, nir, agx_nir_opt_preamble_ex, sizes,
+               byte_indices || m5, m5, g18_scans, &peephole_select_options);
 
       *preamble_size = sizes[0];
-
-      /* AGX3: check the constant program's constant-offset buffer reads past
-       * 255 bytes in words, so their ends stay immediates
-       * (agx_nir_lower_word_bounds.c). The main program keeps its checks.
-       * A uniform DMA launch drops the byte checks of the reads it copies by
-       * matching their byte form, so leave those programs alone. */
-      if ((byte_indices || m5) && !(dma_key && dma_key->g17p_uniform_dma)) {
-         bool words = false;
-         NIR_PASS(words, nir, agx_nir_lower_word_bounds);
-         if (words) {
-            pre_fuse_dirty = true;
-            NIR_PASS(_, nir, nir_opt_cse);
-            NIR_PASS(_, nir, nir_opt_dce);
-         }
-      }
 
       /* Copy what the launch can copy into the uniforms the constant
        * program leaves free, which then computes on the copies instead of
@@ -14375,6 +15108,21 @@ pre_preamble:
          pre_fuse_dirty = true;
          NIR_PASS(_, nir, nir_opt_dce);
          agx_remove_empty_preamble(nir);
+      }
+
+      /* AGX3: check surviving constant-program constant-offset buffer reads
+       * past 255 bytes in words, so their ends stay immediates
+       * (agx_nir_lower_word_bounds.c). Run after uniform DMA lowering so DMA
+       * still matches the original byte bounds of reads it copies, while
+       * surviving preamble reads past 255 bytes still get word checks. */
+      if (byte_indices || m5) {
+         bool words = false;
+         NIR_PASS(words, nir, agx_nir_lower_word_bounds);
+         if (words) {
+            pre_fuse_dirty = true;
+            NIR_PASS(_, nir, nir_opt_cse);
+            NIR_PASS(_, nir, nir_opt_dce);
+         }
       }
 
       /* AGX3: let the main program's surviving robust reads of one structure
@@ -14429,8 +15177,9 @@ pre_preamble:
    if (byte_indices && !m5)
       NIR_PASS(pre_fuse_dirty, nir, agx_nir_export_select_flags_as_halves, true);
 
+   const bool agx2_late = !byte_indices && !m5 && !g18_scans;
    /* After the selects of trivial if-else statements exist. */
-   if (byte_indices || m5) {
+   if (agx2_late || byte_indices || m5) {
       bool folded = false;
       NIR_PASS(folded, nir, agx_nir_m5_split_or_selects);
       if (folded) {
@@ -14446,13 +15195,41 @@ pre_preamble:
     */
    bool late_progress = false;
    NIR_PASS(late_progress, nir, nir_opt_algebraic_late);
-   NIR_PASS(late_progress, nir, agx_nir_lower_fminmax, agx3b || m5);
+   NIR_PASS(late_progress, nir, agx_nir_lower_fminmax, agx2_late || agx3b || m5);
+
+   /* AGX fp32 arithmetic and 32-bit int->fp32 conversions round to nearest
+    * even on every generation, so shaders declaring RoundingModeRTZ(32) lower
+    * them in software after the last float-changing optimization. This pass
+    * must run before any fp16 RTZ lowering (which widens fp16 ops to fp32
+    * RTNE TwoSum) and before agx_nir_lower_g18_ftz(), so a shader declaring
+    * both RoundingModeRTZ(16) and RoundingModeRTZ(32) keeps the fp16 lowering's
+    * internal fp32 ops in RTNE. Passes below must not introduce new 32-bit
+    * float arithmetic relying on RTZ(32). */
+   if (nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 32))
+      NIR_PASS(_, nir, agx_nir_lower_fp32_rtz);
 
    /* G18G fp32 arithmetic preserves denorms and nothing in the encoding
     * flushes them, so DenormFlushToZero(32) shaders need the flush in
     * software. Runs after the last float-changing optimization. */
    if (g18_ftz)
       NIR_PASS(_, nir, agx_nir_lower_g18_ftz);
+
+   /* AGX fp16 arithmetic rounds to nearest even on every generation, so shaders
+    * declaring RoundingModeRTZ(16) lower fp16 arithmetic and conversions in
+    * software after the last float-changing optimization. Run RTZ(16) before
+    * FTZ(16) so agx_nir_lower_fp16_ftz() flushes the fp16 inputs widened by
+    * f2f32 in RTZ lowering (while RTZ lowering itself flushes its own step-back
+    * outputs when DenormFlushToZero(16) is also active). */
+   if (nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 16))
+      NIR_PASS(_, nir, agx_nir_lower_fp16_rtz);
+
+   /* AGX fp16 hardware preserves denormals on every generation, so shaders
+    * requesting DenormFlushToZero(16) flush fp16 operands and results in
+    * software after the last float-changing optimization and after RTZ(16). */
+   if (nir_is_denorm_flush_to_zero(nir->info.float_controls_execution_mode, 16))
+      NIR_PASS(_, nir, agx_nir_lower_fp16_ftz);
+   /* Passes below must not introduce new 16-bit float arithmetic or
+    * conversions that rely on RoundingModeRTZ(16) or DenormFlushToZero(16). */
 
    /* The AGX3 byte-address backend cannot encode 64-bit shifted adds.
     * Lower remaining 64x64 multiplies before fusion turns x * 3 into one; the
@@ -14511,7 +15288,9 @@ pre_preamble:
       if (agx3_compute_opts)
          NIR_PASS(progress, nir, agx_nir_opt_narrow_u8_fadd_tree);
       NIR_PASS(progress, nir, agx_nir_fuse_algebraic_late);
-      if (byte_indices || m5)
+      NIR_PASS(progress, nir, agx_nir_fuse_all_shift_adds);
+      NIR_PASS(progress, nir, agx_nir_fuse_all_imul_adds);
+      if (agx2_late || byte_indices || m5)
          NIR_PASS(progress, nir, agx_nir_fuse_doubled_add);
       if (progress) {
          late_progress = true;
@@ -14522,9 +15301,11 @@ pre_preamble:
 
    /* After fusion has formed the bitfield extracts. Exact, and built from
     * and/or/fadd that every generation has: see agx_nir_lower_bitfield_u2f.c
-    * for what it was measured on.
+    * for what it was measured on. On AGX3C (non-G18G), keep byte-aligned
+    * 8-bit fields for agx_emit_alu()'s direct half-register U8_TO_F path.
     */
-   NIR_PASS(late_progress, nir, agx_nir_lower_bitfield_u2f);
+   const bool keep_u8_bytes = m5 && !g18_scans;
+   NIR_PASS(late_progress, nir, agx_nir_lower_bitfield_u2f, keep_u8_bytes);
 
    /* Before optimizing bounds checks, we need to clean up and index defs so
     * optimize_bounds does the right thing.
@@ -14540,103 +15321,12 @@ pre_preamble:
       nir_index_ssa_defs(impl);
    }
 
-   /* Do remaining lowering late, since this inserts &s for shifts so we want to
-    * do it after fusing constant shifts. Constant folding will clean up.
-    */
-   /* Share shifted high-half bitfield extracts on AGX3 (both AGX3B and AGX3C)
-    * before extract16_bfe folds them into separate IC-pipe bfeil ops. */
-   if (byte_indices || m5)
-      NIR_PASS(late_progress, nir, agx_nir_opt_half_bitfield_extract);
+   agx_optimize_nir_late_tail(nir, agx2_late, byte_indices, agx3b, m5,
+                              g18_scans, agx3_compute_opts, late_single_block,
+                              late_progress);
 
-   /* Must precede agx_nir_lower_algebraic_late, which rewrites extract_u16
-    * into u2u32(unpack_32_2x16_split_y) (the pass also matches that form). */
-   NIR_PASS(late_progress, nir, agx_nir_fold_extract16_bfe);
-   NIR_PASS(late_progress, nir, agx_nir_lower_algebraic_late);
-   NIR_PASS(late_progress, nir, agx_nir_opt_redundant_shift_masks);
-   if (g18_scans)
-      NIR_PASS(late_progress, nir, agx_nir_avoid_square_overflow);
-   NIR_PASS(late_progress, nir, agx_nir_fold_pixel_coord);
-   if (agx3_compute_opts) {
-      bool fused_selects = false;
-      for (unsigned iter = 0; iter < 4; ++iter) {
-         bool p = false;
-         NIR_PASS(p, nir, agx_nir_fuse_selects);
-         fused_selects |= p;
-         late_progress |= p;
-         if (!p)
-            break;
-         NIR_PASS(_, nir, nir_opt_dce);
-      }
-      NIR_PASS(late_progress, nir, agx_nir_fold_const_select_alu);
-      if (fused_selects)
-         NIR_PASS(_, nir, nir_opt_remove_phis);
-      NIR_PASS(_, nir, nir_opt_dce);
-      /* The packed form is emitted final: its byte extract has an in-range
-       * offset, so no shift lowering applies. Running the main
-       * nir_opt_algebraic here, after nir_opt_algebraic_late, would undo the
-       * late forms of the whole shader (every isub splits back into an ineg
-       * plus an iadd). */
-      bool packed_lut = false;
-      NIR_PASS(packed_lut, nir, agx_nir_opt_pack_byte_lut_select);
-      if (packed_lut) {
-         late_progress = true;
-         NIR_PASS(_, nir, nir_opt_copy_prop);
-         NIR_PASS(_, nir, nir_opt_dce);
-      }
-      /* agx_nir_fuse_selects hoists negations out of select trees for a
-       * downstream add to absorb; nir_opt_algebraic_late, which forms isub,
-       * has already run, so make those adds subtracts here. */
-      NIR_PASS(late_progress, nir, agx_nir_fold_ineg_add);
-   } else {
-      NIR_PASS(late_progress, nir, agx_nir_fuse_selects);
-   }
-   if (late_progress) {
-      NIR_PASS(_, nir, nir_opt_constant_folding);
-      NIR_PASS(_, nir, nir_opt_copy_prop);
-      NIR_PASS(_, nir, nir_opt_dce);
-      NIR_PASS(_, nir, nir_opt_cse);
-   }
-   NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
-   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
-   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
-
-   /* Cleanup optimizations */
-   nir_move_options move_all = nir_move_const_undef | nir_move_load_ubo |
-                               nir_move_load_input | nir_move_load_frag_coord |
-                               nir_move_comparisons | nir_move_copies |
-                               nir_move_load_ssbo | nir_move_alu;
-   if (agx_has_derivative_in_control_flow(nir))
-      move_all &= ~(nir_move_load_input | nir_move_load_frag_coord |
-                    nir_move_alu);
-
-   /* Sinking an AGX3 buffer load into the arm that reads it saves the load when
-    * the arm is skipped. Sink leaves it at the top of that block; moving it on
-    * to its use would make each load wait alone instead of overlapping.
-    */
-   NIR_PASS(_, nir, nir_opt_sink,
-            (agx3b || m5) ? move_all : move_all & ~nir_move_load_ssbo);
-   if (!late_single_block && (agx3b || m5) && !g18_scans)
-      NIR_PASS(_, nir, agx_nir_opt_sink_conditional_loads);
-   /* Do not move inputs/UBOs down into the tilebuffer interlock critical
-    * section (load_local_pixel_agx / wait_pix #8 .. pixrel). */
-   nir_move_options move_late = move_all & ~nir_move_load_ssbo;
-   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
-       nir->info.fs.uses_fbfetch_output)
-      move_late &= ~(nir_move_load_input | nir_move_load_frag_coord |
-                     nir_move_load_ubo);
-   NIR_PASS(_, nir, nir_opt_move, move_late);
-   NIR_PASS(progress, nir, nir_lower_all_phis_to_scalar);
-
-   /* After lowering phis to scalar, we must copy prop/DCE for correctness. RA
-    * can't deal with dead phis.
-    */
-   do {
-      NIR_PASS(progress, nir, nir_opt_copy_prop);
-      NIR_PASS(progress, nir, nir_opt_dce);
-      progress = false;
-   } while (progress);
-
-   if ((byte_indices || m5) && nir->info.stage == MESA_SHADER_COMPUTE) {
+   if ((agx2_late || byte_indices || m5) &&
+       nir->info.stage == MESA_SHADER_COMPUTE) {
       bool conv_opt = false;
       NIR_PASS(conv_opt, nir, agx_nir_opt_dw_conv_3x3);
       if (conv_opt) {
@@ -15053,6 +15743,9 @@ agx3_coalesce_uniform_half_stores(agx_context *ctx)
    return progress;
 }
 
+/* Byte offset of a load from its base, displacement included. */
+static int64_t agx3_ordered_load_address(const agx_instr *I);
+
 /* Native G17P fragment programs issue independent LDDEVs sharing a register
  * base in increasing address order. The row-major UBO path is the minimal
  * counterexample: NIR presents offsets 16 then 0, both become ready together,
@@ -15062,10 +15755,169 @@ agx3_coalesce_uniform_half_stores(agx_context *ctx)
  * keeps their consumers attached to the correct result and no serialization
  * is introduced. */
 static bool
+agx3_order_barrier_instr(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_TEXTURE_LOAD:
+   case AGX_OPCODE_TEXTURE_SAMPLE:
+   case AGX_OPCODE_IMAGE_LOAD:
+      return I->coherent;
+   case AGX_OPCODE_LOCAL_LOAD:
+   case AGX_OPCODE_SPLIT:
+      return false;
+   case AGX_OPCODE_GET_SR:
+      return I->sr == AGX_SR_INPUT_SAMPLE_MASK ||
+             I->sr == AGX_SR_COVERAGE_MASK;
+   case AGX_OPCODE_UNIFORM_STORE:
+   case AGX_OPCODE_BEGIN_CF:
+   case AGX_OPCODE_EXPORT:
+   case AGX_OPCODE_STOP:
+   case AGX_OPCODE_TRAP:
+      return true;
+   default:
+      return agx_opcodes_info[I->op].schedule_class != AGX_SCHEDULE_CLASS_NONE;
+   }
+}
+
+/* On AGX3C (non-G18G), scoreboard assignment (agx3_fill_slot_load_order)
+ * inserts a hard wait whenever a same-(base, idx) non-coherent device load
+ * issues at a lower byte offset than an earlier in-flight load. Move any
+ * strictly lower disjoint load ahead of its earliest higher same-(base, idx)
+ * peer within a bounded window (24 non-SPLIT instructions) with no intervening
+ * memory/ordering barrier. Because both loads share the exact same SSA base
+ * and index, the moved load's operands already dominate the target position. */
+static bool
+agx3c_order_device_loads(agx_context *ctx)
+{
+   struct tracked_load {
+      agx_instr *I;
+      unsigned pos;
+      uint32_t ssa_vals[4];
+      uint8_t nr_vals;
+   };
+
+   bool progress = false;
+   agx_foreach_block(ctx, block) {
+      struct tracked_load live[32];
+      unsigned n_live = 0;
+      unsigned pos = 0;
+
+      agx_foreach_instr_in_block_safe(block, I) {
+         if (agx3_order_barrier_instr(I)) {
+            n_live = 0;
+            pos++;
+            continue;
+         }
+         if (I->op == AGX_OPCODE_SPLIT) {
+            if (I->nr_srcs == 1 && I->src[0].type == AGX_INDEX_NORMAL) {
+               const uint32_t sv = I->src[0].value;
+               for (unsigned i = 0; i < n_live; ++i) {
+                  if (live[i].nr_vals == 1 && live[i].ssa_vals[0] == sv) {
+                     uint8_t k = 0;
+                     agx_foreach_ssa_dest(I, d) {
+                        if (k < ARRAY_SIZE(live[i].ssa_vals))
+                           live[i].ssa_vals[k++] = I->dest[d].value;
+                     }
+                     live[i].nr_vals = k;
+                  }
+               }
+            }
+            continue;
+         }
+
+         /* Retire any tracked load whose result is consumed by I: the hardware
+          * scoreboard waits on that load at I, so hoisting a later load ahead
+          * of it would only lengthen live ranges without avoiding a wait. */
+         if (n_live) {
+            agx_foreach_ssa_src(I, s) {
+               const uint32_t sv = I->src[s].value;
+               unsigned dst_idx = 0;
+               for (unsigned i = 0; i < n_live; ++i) {
+                  bool consumed = false;
+                  for (unsigned k = 0; k < live[i].nr_vals; ++k) {
+                     if (live[i].ssa_vals[k] == sv) {
+                        consumed = true;
+                        break;
+                     }
+                  }
+                  if (!consumed)
+                     live[dst_idx++] = live[i];
+               }
+               n_live = dst_idx;
+               if (!n_live)
+                  break;
+            }
+         }
+
+         const unsigned cur_pos = pos++;
+         if (I->op != AGX_OPCODE_DEVICE_LOAD || I->coherent ||
+             I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+             I->nr_srcs != 2)
+            continue;
+
+         int64_t lo, hi;
+         unsigned sh;
+         if (!agx3_device_load_byte_range(I, &lo, &hi, &sh))
+            continue;
+
+         int target = -1;
+         for (unsigned i = 0; i < n_live; ++i) {
+            if (cur_pos - live[i].pos > 24u)
+               continue;
+            if (agx3_device_load_strictly_below(I, live[i].I)) {
+               target = (int)i;
+               break;
+            }
+         }
+
+         struct tracked_load entry = {
+            .I = I,
+            .pos = target >= 0 ? live[target].pos : cur_pos,
+            .ssa_vals = { I->dest[0].value },
+            .nr_vals = 1,
+         };
+
+         if (target >= 0) {
+            list_del(&I->link);
+            list_addtail(&I->link, &live[target].I->link);
+            if (n_live < ARRAY_SIZE(live)) {
+               memmove(&live[target + 1], &live[target],
+                       (n_live - target) * sizeof(live[0]));
+               live[target] = entry;
+               n_live++;
+            } else {
+               live[target] = entry;
+            }
+            progress = true;
+         } else {
+            if (n_live == ARRAY_SIZE(live)) {
+               memmove(&live[0], &live[1], (n_live - 1) * sizeof(live[0]));
+               n_live--;
+            }
+            live[n_live++] = entry;
+         }
+      }
+   }
+
+   return progress;
+}
+
+bool
 agx3_order_fragment_device_loads(agx_context *ctx)
 {
-   if (!agx_isa_is_agx3(ctx->key->dev.encoding) ||
-       ctx->stage != MESA_SHADER_FRAGMENT)
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding))
+      return false;
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+       (ctx->stage == MESA_SHADER_VERTEX ||
+        ctx->stage == MESA_SHADER_FRAGMENT ||
+        ctx->stage == MESA_SHADER_COMPUTE))
+      return agx3c_order_device_loads(ctx);
+   if (ctx->stage != MESA_SHADER_FRAGMENT &&
+       !(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+         (ctx->stage == MESA_SHADER_VERTEX ||
+          ctx->stage == MESA_SHADER_COMPUTE)))
       return false;
 
    bool progress = false;
@@ -15094,8 +15946,8 @@ agx3_order_fragment_device_loads(agx_context *ctx)
          if (!candidate || (count > 0 && !joins)) {
             for (unsigned i = 1; i < count; ++i) {
                for (unsigned j = i; j > 0 &&
-                    ((uint64_t)run[j - 1]->src[1].value << run[j - 1]->shift) >
-                    ((uint64_t)run[j]->src[1].value << run[j]->shift); --j) {
+                    agx3_ordered_load_address(run[j - 1]) >
+                    agx3_ordered_load_address(run[j]); --j) {
                   agx_instr *lower = run[j];
                   list_del(&lower->link);
                   list_addtail(&lower->link, &run[j - 1]->link);
@@ -15113,8 +15965,8 @@ agx3_order_fragment_device_loads(agx_context *ctx)
 
       for (unsigned i = 1; i < count; ++i) {
          for (unsigned j = i; j > 0 &&
-              ((uint64_t)run[j - 1]->src[1].value << run[j - 1]->shift) >
-              ((uint64_t)run[j]->src[1].value << run[j]->shift); --j) {
+              agx3_ordered_load_address(run[j - 1]) >
+              agx3_ordered_load_address(run[j]); --j) {
             agx_instr *lower = run[j];
             list_del(&lower->link);
             list_addtail(&lower->link, &run[j - 1]->link);
@@ -15138,17 +15990,31 @@ agx3_order_fragment_device_loads(agx_context *ctx)
  * atomic, barrier or discard separates into one, placed at the first.
  */
 static bool
-agx3_m5_word_load(const agx_instr *I)
+agx3_m5_word_load(const agx_instr *I, bool expanded)
 {
    /* Immediate indices are left to agx3_order_fragment_device_loads.
     * Coherent also covers SPIR-V volatile loads, which may not be combined.
     */
-   return I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent &&
-          I->nr_dests == 1 && I->nr_srcs == 2 &&
-          I->src[1].type == AGX_INDEX_NORMAL && I->format == AGX_FORMAT_I32 &&
-          I->mask == 1 && !I->memory_is_packed &&
-          I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
-          I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1;
+   if (I->op != AGX_OPCODE_DEVICE_LOAD || I->coherent ||
+       I->nr_dests != 1 || I->nr_srcs != 2 ||
+       (I->src[0].type != AGX_INDEX_NORMAL &&
+        I->src[0].type != AGX_INDEX_UNIFORM) ||
+       I->src[1].type != AGX_INDEX_NORMAL || I->format != AGX_FORMAT_I32 ||
+       I->memory_is_packed ||
+       I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].memory ||
+       I->dest[0].size != AGX_SIZE_32)
+      return false;
+
+   const unsigned comps = agx_channels(I->dest[0]);
+   const unsigned max_comps = expanded ? 3u : 1u;
+   return comps >= 1 && comps <= max_comps && I->mask == BITFIELD_MASK(comps);
+}
+
+static bool
+agx3_m5_word_distance_ignore(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_ICMPSEL || I->op == AGX_OPCODE_ICMP ||
+          I->op == AGX_OPCODE_SPLIT || I->op == AGX_OPCODE_COLLECT;
 }
 
 static bool
@@ -15185,8 +16051,10 @@ agx3_cmp_word_offset(const void *a_, const void *b_)
  */
 static bool
 agx3_merge_word_window(agx_context *ctx, agx_instr **window,
-                       const unsigned *position, unsigned n)
+                       const unsigned *position, unsigned n,
+                       bool check_occ, unsigned occ_max_demand)
 {
+   const bool expanded = !ctx->key->dev.emit_agx3d;
    bool progress = false;
    BITSET_DECLARE(done, 64) = {0};
    assert(n <= 64);
@@ -15207,59 +16075,158 @@ agx3_merge_word_window(agx_context *ctx, agx_instr **window,
 
       qsort(group, m, sizeof(group[0]), agx3_cmp_word_offset);
 
-      for (unsigned a = 0; a < m;) {
+      BITSET_DECLARE(used, 64) = {0};
+      for (unsigned a = 0; a < m; ++a) {
+         if (BITSET_TEST(used, a))
+            continue;
+
          const int base = group[a].load->memory_byte_offset;
-         unsigned count = 1, earliest = a;
-         unsigned lo = group[a].order, hi = group[a].order;
-         while (a + count < m && count < 4 &&
-                group[a + count].load->memory_byte_offset ==
-                   base + 4 * (int)count) {
-            /* Loading words far apart together would keep them all live */
-            const unsigned order = group[a + count].order;
-            if (MAX2(hi, order) - MIN2(lo, order) > 2 * (count + 1))
+         unsigned run[4];
+         unsigned run_loads = 0;
+         unsigned total_words = agx_channels(group[a].load->dest[0]);
+         run[run_loads++] = a;
+         unsigned legacy_lo = group[a].order, legacy_hi = legacy_lo;
+
+         for (unsigned k = a + 1; k < m && total_words < 4; ++k) {
+            if (BITSET_TEST(used, k))
+               continue;
+            const int off = group[k].load->memory_byte_offset;
+            const int want = base + 4 * (int)total_words;
+            if (expanded && off < want)
+               continue;
+            if (off != want)
                break;
-
-            lo = MIN2(lo, order);
-            hi = MAX2(hi, order);
-            if (order < group[earliest].order)
-               earliest = a + count;
-            count++;
-         }
-
-         /* Registers hold vectors in power-of-two slots: three words would
-          * occupy four.
-          */
-         if (count == 3) {
-            count = 2;
-            if (earliest == a + 2) {
-               earliest = group[a].order < group[a + 1].order ? a : a + 1;
+            const unsigned comps = agx_channels(group[k].load->dest[0]);
+            if (total_words + comps > 4)
+               continue;
+            /* Preserve the scalar path's per-prefix distance check. */
+            if (!expanded) {
+               const unsigned order = group[k].order;
+               legacy_lo = MIN2(legacy_lo, order);
+               legacy_hi = MAX2(legacy_hi, order);
+               if (legacy_hi - legacy_lo > 2u * (total_words + 1))
+                  break;
             }
+            run[run_loads++] = k;
+            total_words += comps;
          }
 
-         if (count > 1) {
-            agx_instr *I = group[earliest].load;
+         /* Trim from the end until the run fits its distance budget.
+          * For three scalar loads (x+x+x), prefer merging the first two into
+          * xy so three words do not occupy a four-word-aligned register slot;
+          * two-load three-word runs (xy+x / x+xy) still merge into xyz. */
+         while (run_loads > 1) {
+            if (total_words == 3 && run_loads == 3) {
+               total_words -=
+                  agx_channels(group[run[--run_loads]].load->dest[0]);
+               continue;
+            }
+            unsigned lo = group[run[0]].order, hi = lo;
+            for (unsigned r = 1; r < run_loads; ++r) {
+               lo = MIN2(lo, group[run[r]].order);
+               hi = MAX2(hi, group[run[r]].order);
+            }
+            const unsigned budget = 2u * total_words;
+            if (hi - lo <= budget)
+               break;
+            total_words -=
+               agx_channels(group[run[--run_loads]].load->dest[0]);
+         }
+
+         bool merged = false;
+         while (run_loads > 1) {
+            if (total_words == 3 && run_loads == 3) {
+               total_words -=
+                  agx_channels(group[run[--run_loads]].load->dest[0]);
+               continue;
+            }
+
+            /* Record the run's instructions and predecessors in forward
+             * program order so an occupancy-exceeding merge can be undone
+             * verbatim. */
+            unsigned sorted[4];
+            for (unsigned r = 0; r < run_loads; ++r)
+               sorted[r] = run[r];
+            for (unsigned r = 1; r < run_loads; ++r) {
+               unsigned key_idx = sorted[r];
+               unsigned pos = r;
+               while (pos > 0 &&
+                      group[sorted[pos - 1]].order > group[key_idx].order) {
+                  sorted[pos] = sorted[pos - 1];
+                  --pos;
+               }
+               sorted[pos] = key_idx;
+            }
+
+            agx_instr *orig_words[4];
+            struct list_head *orig_prev[4];
+            for (unsigned r = 0; r < run_loads; ++r) {
+               orig_words[r] = group[sorted[r]].load;
+               orig_prev[r] = orig_words[r]->link.prev;
+            }
+
+            agx_instr *I = orig_words[0];
             agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-            agx_index vec = agx_vec_temp(ctx, AGX_SIZE_32, count);
+            agx_index vec = agx_vec_temp(ctx, AGX_SIZE_32, total_words);
             agx_instr *load = agx_device_load_to(
-               &b, vec, I->src[0], I->src[1], I->format, BITFIELD_MASK(count),
-               I->shift, I->coherent);
+               &b, vec, I->src[0], I->src[1], I->format,
+               BITFIELD_MASK(total_words), I->shift, I->coherent);
             load->memory_index_is_bytes = I->memory_index_is_bytes;
             load->memory_byte_offset = base;
             load->memory_can_reorder = true;
             load->scoreboard = I->scoreboard;
 
-            agx_instr *split = agx_split(&b, count, vec);
-            for (unsigned c = 0; c < count; ++c) {
-               agx_instr *word = group[a + c].load;
-               split->dest[c] = word->dest[0];
+            agx_instr *split = agx_split(&b, total_words, vec);
+            agx_instr *collects[4];
+            unsigned n_collects = 0;
+            unsigned ch = 0;
+            for (unsigned r = 0; r < run_loads; ++r) {
+               agx_instr *word = group[run[r]].load;
+               const unsigned comps = agx_channels(word->dest[0]);
                load->memory_can_reorder &= word->memory_can_reorder;
+               if (comps == 1) {
+                  split->dest[ch++] = word->dest[0];
+               } else {
+                  agx_instr *collect =
+                     agx_collect_to(&b, word->dest[0], comps);
+                  collects[n_collects++] = collect;
+                  for (unsigned c = 0; c < comps; ++c) {
+                     agx_index scalar = agx_temp(ctx, AGX_SIZE_32);
+                     split->dest[ch++] = scalar;
+                     collect->src[c] = scalar;
+                  }
+               }
                agx_remove_instruction(word);
             }
+            assert(ch == total_words);
 
+            if (check_occ) {
+               agx_compute_liveness(ctx);
+               const unsigned post_demand =
+                  agx_calc_register_demand(ctx, false);
+               if (post_demand > occ_max_demand) {
+                  agx_remove_instruction(load);
+                  agx_remove_instruction(split);
+                  for (unsigned c = 0; c < n_collects; ++c)
+                     agx_remove_instruction(collects[c]);
+                  for (unsigned r = 0; r < run_loads; ++r)
+                     list_add(&orig_words[r]->link, orig_prev[r]);
+
+                  total_words -=
+                     agx_channels(group[run[--run_loads]].load->dest[0]);
+                  continue;
+               }
+            }
+
+            for (unsigned r = 0; r < run_loads; ++r)
+               BITSET_SET(used, run[r]);
             progress = true;
+            merged = true;
+            break;
          }
 
-         a += count;
+         if (!merged)
+            BITSET_SET(used, a);
       }
    }
 
@@ -15269,12 +16236,34 @@ agx3_merge_word_window(agx_context *ctx, agx_instr **window,
 bool
 agx3_merge_m5_word_loads(agx_context *ctx)
 {
-   /* Vertex and compute shaders often run just below an occupancy step,
-    * which the vectors' wider register alignment can cross.
+   /* AGX3C merges fragment word loads; AGX3B additionally merges vertex and
+    * compute word loads under an exact occupancy/budget guard so wider vector
+    * register alignment can never cross an occupancy step or introduce spills.
     */
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->stage != MESA_SHADER_FRAGMENT)
+   const bool agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+   const bool agx3c = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+   if ((!agx3b && !agx3c) || ctx->is_preamble || ctx->key->is_helper)
       return false;
+
+   if (ctx->stage != MESA_SHADER_FRAGMENT &&
+       !(agx3b && (ctx->stage == MESA_SHADER_VERTEX ||
+                   ctx->stage == MESA_SHADER_COMPUTE)))
+      return false;
+
+   const bool check_occ = ctx->stage != MESA_SHADER_FRAGMENT;
+   unsigned occ_max_demand = UINT_MAX;
+   if (check_occ) {
+      agx_compute_liveness(ctx);
+      const unsigned file_budget = agx3_register_budget(ctx);
+      const unsigned base_demand = agx_calc_register_demand(ctx, false);
+      if (base_demand >= file_budget)
+         return false;
+      const struct agx_occupancy occ =
+         agx_occupancy_for_register_count(base_demand);
+      const unsigned step_bound = MIN2(occ.max_registers, file_budget);
+      const unsigned safe_step = step_bound >= 4 ? step_bound - 4 : 0;
+      occ_max_demand = base_demand <= safe_step ? safe_step : base_demand;
+   }
 
    /* A word a phi reads is better loaded alone, straight into the register
     * the phi web wants.
@@ -15287,6 +16276,7 @@ agx3_merge_m5_word_loads(agx_context *ctx)
       }
    }
 
+   const bool expanded = !ctx->key->dev.emit_agx3d;
    bool progress = false;
    agx_foreach_block(ctx, block) {
       /* Word loads since the last memory write or barrier, in order */
@@ -15295,7 +16285,8 @@ agx3_merge_m5_word_loads(agx_context *ctx)
       unsigned n = 0, ip = 0;
 
       agx_foreach_instr_in_block_safe(block, I) {
-         ip++;
+         if (!expanded || !agx3_m5_word_distance_ignore(I))
+            ip++;
          const enum agx_schedule_class cls =
             agx_opcodes_info[I->op].schedule_class;
          const bool end = cls == AGX_SCHEDULE_CLASS_STORE ||
@@ -15305,7 +16296,7 @@ agx3_merge_m5_word_loads(agx_context *ctx)
                           cls == AGX_SCHEDULE_CLASS_INVALID ||
                           instr_after_logical_end(I);
 
-         const bool word = agx3_m5_word_load(I) &&
+         const bool word = agx3_m5_word_load(I, expanded) &&
                            !BITSET_TEST(phi_source, I->dest[0].value);
 
          if (!end && word && n < ARRAY_SIZE(window)) {
@@ -15317,7 +16308,8 @@ agx3_merge_m5_word_loads(agx_context *ctx)
          if (!end && !word)
             continue;
 
-         progress |= agx3_merge_word_window(ctx, window, position, n);
+         progress |= agx3_merge_word_window(ctx, window, position, n,
+                                            check_occ, occ_max_demand);
          n = 0;
 
          if (!end && word) {
@@ -15326,7 +16318,8 @@ agx3_merge_m5_word_loads(agx_context *ctx)
          }
       }
 
-      progress |= agx3_merge_word_window(ctx, window, position, n);
+      progress |= agx3_merge_word_window(ctx, window, position, n, check_occ,
+                                         occ_max_demand);
    }
 
    free(phi_source);
@@ -15392,8 +16385,17 @@ agx3_loads_independent(const agx_instr *A, const agx_instr *B)
 static void
 agx3_order_fragment_device_loads_after_ra(agx_context *ctx)
 {
-   if (!agx_isa_is_agx3(ctx->key->dev.encoding) ||
-       ctx->stage != MESA_SHADER_FRAGMENT)
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding))
+      return;
+   const bool agx3c_gen = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                          !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+                          (ctx->stage == MESA_SHADER_VERTEX ||
+                           ctx->stage == MESA_SHADER_FRAGMENT ||
+                           ctx->stage == MESA_SHADER_COMPUTE);
+   if (!agx3c_gen && ctx->stage != MESA_SHADER_FRAGMENT &&
+       !(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+         (ctx->stage == MESA_SHADER_VERTEX ||
+          ctx->stage == MESA_SHADER_COMPUTE)))
       return;
 
    agx_foreach_block(ctx, block) {
@@ -15405,18 +16407,33 @@ agx3_order_fragment_device_loads_after_ra(agx_context *ctx)
                break;
 
             agx_instr *next = list_entry(I->link.next, agx_instr, link);
-            if (!agx3_ordered_load_candidate(I) ||
-                !agx3_ordered_load_candidate(next) ||
-                !agx_is_equiv(I->src[0], next->src[0]) ||
-                agx3_ordered_load_address(I) <=
-                   agx3_ordered_load_address(next) ||
-                !agx3_loads_independent(I, next))
+            bool swap = false;
+            if (agx3c_gen) {
+               swap = I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent &&
+                      next->op == AGX_OPCODE_DEVICE_LOAD && !next->coherent &&
+                      I->nr_dests == 1 && I->nr_srcs == 2 &&
+                      next->nr_dests == 1 && next->nr_srcs == 2 &&
+                      agx3_device_load_strictly_below(next, I) &&
+                      agx3_loads_independent(I, next);
+            } else {
+               swap = agx3_ordered_load_candidate(I) &&
+                      agx3_ordered_load_candidate(next) &&
+                      agx_is_equiv(I->src[0], next->src[0]) &&
+                      agx3_ordered_load_address(I) >
+                         agx3_ordered_load_address(next) &&
+                      agx3_loads_independent(I, next);
+            }
+            if (!swap)
                continue;
 
-            /* The later load is now the last use of a shared base */
-            const bool kill = next->src[0].kill;
-            next->src[0].kill = I->src[0].kill;
-            I->src[0].kill = kill;
+            /* The later load is now the last use of any shared source */
+            for (unsigned s = 0; s < 2; ++s) {
+               if (agx_is_equiv(I->src[s], next->src[s])) {
+                  const bool kill = next->src[s].kill;
+                  next->src[s].kill = I->src[s].kill;
+                  I->src[s].kill = kill;
+               }
+            }
 
             list_del(&next->link);
             list_addtail(&next->link, &I->link);
@@ -15543,14 +16560,18 @@ agx3_sink_vertex_outputs(agx_context *ctx)
 }
 
 static bool
-agx3_vertex_alu_operand(agx_index x, bool allow_uniform)
+agx3_vertex_alu_operand(agx_index x, bool allow_uniform, bool allow_immediate)
 {
-   if (x.size != AGX_SIZE_32 || agx_channels(x) != 1 || x.abs || x.neg ||
-       x.memory)
+   if (agx_channels(x) != 1 || x.abs || x.neg || x.memory)
       return false;
-   /* The staged FFMA names its uniform with an 8-bit half index. */
+   if (allow_immediate && x.type == AGX_INDEX_IMMEDIATE)
+      return x.size == AGX_SIZE_16 && x.value < 256;
+   if (x.size != AGX_SIZE_32)
+      return false;
+   /* The staged FFMA names its aligned 32-bit uniform with an 8-bit half index. */
    return x.type == AGX_INDEX_NORMAL ||
-          (allow_uniform && x.type == AGX_INDEX_UNIFORM && x.value < 256);
+          (allow_uniform && x.type == AGX_INDEX_UNIFORM &&
+           !(x.value & 1) && x.value < 256);
 }
 
 /* Write a vertex output's FMUL or FFMA straight into the staging file and
@@ -15600,27 +16621,36 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
           value.memory || uses[value.value] != 1)
          continue;
 
+      const bool is_agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
       agx_instr *P = defs[value.value];
-      if (!P || (P->op != AGX_OPCODE_FMUL && P->op != AGX_OPCODE_FFMA) ||
+      if (!P ||
+          (P->op != AGX_OPCODE_FMUL && P->op != AGX_OPCODE_FFMA &&
+           (!is_agx3b || P->op != AGX_OPCODE_FADD)) ||
           P->nr_dests != 1 || P->saturate ||
           P->dest[0].size != AGX_SIZE_32 || agx_channels(P->dest[0]) != 1)
          continue;
 
-      const bool fma = P->op == AGX_OPCODE_FFMA;
-      agx_index a = P->src[0], b = P->src[1];
-      if (fma && b.type == AGX_INDEX_UNIFORM && a.type != AGX_INDEX_UNIFORM) {
+      const bool add = P->op == AGX_OPCODE_FADD;
+      const bool fma = P->op == AGX_OPCODE_FFMA || add;
+      agx_index a = add ? agx_immediate_f(1.0f) : P->src[0];
+      agx_index b = add ? P->src[0] : P->src[1];
+      agx_index c = add ? P->src[1] : (P->op == AGX_OPCODE_FFMA ? P->src[2] : agx_null());
+      if (P->op == AGX_OPCODE_FFMA &&
+          (b.type == AGX_INDEX_UNIFORM ||
+           (is_agx3b && b.type == AGX_INDEX_IMMEDIATE)) &&
+          a.type == AGX_INDEX_NORMAL) {
          agx_index t = a;
          a = b;
          b = t;
       }
-      if (!agx3_vertex_alu_operand(a, fma) ||
-          !agx3_vertex_alu_operand(b, false) ||
-          (fma && !agx3_vertex_alu_operand(P->src[2], false)))
+      if (!agx3_vertex_alu_operand(a, fma, is_agx3b && fma) ||
+          !agx3_vertex_alu_operand(b, false, false) ||
+          (fma && !agx3_vertex_alu_operand(c, false, false)))
          continue;
 
       agx_builder bld = agx_init_builder(ctx, agx_before_instr(I));
       if (fma)
-         agx_st_vary_fma_agx3(&bld, I->src[0], a, b, P->src[2]);
+         agx_st_vary_fma_agx3(&bld, I->src[0], a, b, c);
       else
          agx_st_vary_mul_agx3(&bld, I->src[0], a, b);
 
@@ -15805,11 +16835,18 @@ agx3_order_g18_msaa_tile_ops(agx_context *ctx)
    agx_foreach_instr_global(ctx, I) {
       if (I->op != AGX_OPCODE_ST_TILE && I->op != AGX_OPCODE_LD_TILE)
          continue;
-      const unsigned stride = I->format == AGX_FORMAT_I32
-                                 ? (I->mask == 1 ? 4 : I->mask == 15 ? 16 : 0)
-                                 : I->mask != 15 ? 0
-                                 : I->format == AGX_FORMAT_U8NORM ? 4
-                                 : I->format == AGX_FORMAT_F16 ? 8 : 0;
+      /* RGB565 (B5G6R5_UNORM) stores three 16-bit float lanes (mask 7) inside
+       * an 8-byte sample slot while its widened MSAA tile load reads four
+       * 16-bit lanes (mask 15); both share the 8-byte tile stride. */
+      const unsigned stride =
+         I->format == AGX_FORMAT_I32
+            ? (I->mask == 1 ? 4 : I->mask == 15 ? 16 : 0)
+            : I->format == AGX_FORMAT_F16 && I->mask == 7 &&
+                 I->op == AGX_OPCODE_ST_TILE
+                 ? 8
+            : I->mask != 15 ? 0
+            : I->format == AGX_FORMAT_U8NORM ? 4
+            : I->format == AGX_FORMAT_F16 ? 8 : 0;
       if (!stride ||
           (tile_stride && tile_stride != stride) ||
           I->explicit_coords || (I->pixel_offset % stride) ||
@@ -16173,6 +17210,13 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
                }
             }
             loads[load_count++] = I;
+            break;
+         case AGX_OPCODE_ATOMIC:
+         case AGX_OPCODE_DEVICE_STORE:
+            if (tail || depth_ops != 3 || colour_started ||
+                multisample_stores ||
+                ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B)
+               return false;
             break;
          case AGX_OPCODE_STOP:
             if (stop)
@@ -17519,13 +18563,17 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct agx_shader_info *out, unsigned *offset_out,
                          unsigned ra_budget_cut, unsigned sampled_cap_level,
                          bool opt_select_shifted_half,
-                         bool *did_select_shifted_half)
+                         bool *did_select_shifted_half,
+                         unsigned occupancy_remat_cap,
+                         bool compute_split_remat,
+                         enum agx_m5_sample_sched_mode sample_sched_mode,
+                         bool m5_hoist_loads)
 {
    if (did_select_shifted_half)
       *did_select_shifted_half = false;
    const unsigned initial_binary_size = binary->size;
    const struct agx_shader_info initial_out = *out;
-   if (agx_isa_is_agx3(key->dev.encoding) &&
+   if (!occupancy_remat_cap && agx_isa_is_agx3(key->dev.encoding) &&
        !impl->function->is_preamble && !ra_budget_cut)
       NIR_PASS(_, nir, agx_nir_fragment_output_temporaries);
 
@@ -17538,6 +18586,10 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    nir_index_ssa_defs(impl);
 
    agx_context *ctx = rzalloc(NULL, agx_context);
+   ctx->occupancy_remat_cap = occupancy_remat_cap;
+   ctx->compute_split_remat = compute_split_remat;
+   ctx->sample_sched_mode = sample_sched_mode;
+   ctx->m5_hoist_loads = m5_hoist_loads;
    ctx->nir = nir;
    ctx->ra_budget_cut = ra_budget_cut;
    ctx->sampled_cap_level = sampled_cap_level;
@@ -17785,18 +18837,20 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
        ctx->stage == MESA_SHADER_VERTEX) ||
       (key->dev.encoding == AGX_ISA_ENCODING_AGX3B && !ctx->is_preamble) ||
       (key->g17p_uniform_dma && out->agx3_uniform_dma_count);
-   const bool m5_bounded_cse =
-      !agx3_cse && key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+   const bool bounded_cse =
+      !agx3_cse &&
+      (key->dev.encoding == AGX_ISA_ENCODING_AGX2 ||
+       key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
       !ctx->is_preamble;
-   if ((agx3_cse || m5_bounded_cse) &&
+   if ((agx3_cse || bounded_cse) &&
        !(agx_compiler_debug & AGX_DBG_NOOPT)) {
-      /* AGX3B and AGX3C main programs use bounded pressure-aware CSE so
+      /* AGX2, AGX3B, and AGX3C main programs use bounded pressure-aware CSE so
        * uniform-source copies can merge without exceeding the shader's
        * existing peak register pressure. */
       if (((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
             key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
            !ctx->is_preamble && ctx->stage != MESA_SHADER_VERTEX) ||
-          m5_bounded_cse) {
+          bounded_cse) {
          AGX_PASS(ctx, agx_opt_cse_bounded);
       } else {
          AGX_PASS(ctx, agx_opt_cse);
@@ -17866,12 +18920,27 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    if (likely(!skip_sched)) {
       AGX_PASS(ctx, agx_pressure_schedule);
    }
-   if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)))
+   if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
+       (ctx->is_preamble ||
+        ctx->sample_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST))
       AGX_PASS(ctx, agx_ilp_schedule);
 
+   if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT)) &&
+       agx_remat_high_pressure_chains(ctx)) {
+      agx_validate(ctx, "agx_remat_high_pressure_chains");
+      AGX_PASS(ctx, agx_dce, true);
+   }
+
+   /* M5 vertex and fragment programs otherwise wait on each device load
+    * within a few instructions of issuing it, with two to three loads in
+    * flight. Issuing loads earlier hides their latency: the vertex work of
+    * a game frame took 12% less GPU time, although longer live ranges cost
+    * some programs an occupancy step. M5 compute programs keep their
+    * schedule. */
    if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
-       nir->info.stage == MESA_SHADER_COMPUTE &&
-       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2) {
+       ((nir->info.stage == MESA_SHADER_COMPUTE &&
+         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2) ||
+        ctx->m5_hoist_loads)) {
       AGX_PASS(ctx, agx_hoist_loads);
    }
 
@@ -17904,7 +18973,8 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    }
 
 
-   if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+   if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 ||
+        agx_isa_is_agx3(ctx->key->dev.encoding)) &&
        agx_opt_collect_split(ctx)) {
       agx_validate(ctx, "collect/split folding");
       AGX_PASS(ctx, agx_dce, true);
@@ -17955,15 +19025,16 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
          return agx_compile_function_nir(
             nir, impl, key, binary, out, offset_out, 0,
             next_level, opt_select_shifted_half,
-            did_select_shifted_half);
+            did_select_shifted_half, occupancy_remat_cap,
+            compute_split_remat, sample_sched_mode, m5_hoist_loads);
       }
 
       /* Spilling only targets total demand; pinned values can still leave the
        * shuffle no room. Recompile with an ever smaller spill budget unless
        * RA_MEM itself was exhausted, where cutting the GPR budget only forces
        * even more spills into an already-full frame. */
-      if (!ctx->ra_mem_exhausted && key->has_scratch && !key->is_helper &&
-          ra_budget_cut < 64) {
+      if (!occupancy_remat_cap && !ctx->ra_mem_exhausted &&
+          key->has_scratch && !key->is_helper && ra_budget_cut < 64) {
          ralloc_free(ctx);
          binary->size = initial_binary_size;
          /* Constant promotion and others accumulate into out. */
@@ -17972,7 +19043,8 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
             nir, impl, key, binary, out, offset_out,
             ra_budget_cut ? ra_budget_cut * 2 : 16,
             sampled_cap_level, opt_select_shifted_half,
-            did_select_shifted_half);
+            did_select_shifted_half, 0, compute_split_remat,
+            sample_sched_mode, m5_hoist_loads);
       }
       agx_set_refusal(ctx, "register allocation found no legal placement",
                       __LINE__);
@@ -17993,7 +19065,8 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       return agx_compile_function_nir(
          nir, impl, key, binary, out, offset_out, 0,
          next_level, opt_select_shifted_half,
-         did_select_shifted_half);
+         did_select_shifted_half, occupancy_remat_cap,
+         compute_split_remat, sample_sched_mode, m5_hoist_loads);
    }
 
    /* Apple's G17P compiler publishes a 16-byte scratch footprint for compute,
@@ -18092,7 +19165,8 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
             return agx_compile_function_nir(
                nir, impl, key, binary, out, offset_out, 0,
                next_level, opt_select_shifted_half,
-               did_select_shifted_half);
+               did_select_shifted_half, occupancy_remat_cap,
+               compute_split_remat, sample_sched_mode, m5_hoist_loads);
          }
          agx_set_refusal(ctx, "AGX3 scratch frame exceeds target limit",
                          __LINE__);
@@ -18768,6 +19842,7 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
     *   - is fadd(x, small_int) whose own consumers satisfy the above (bit-exact
     *     as hadd(x_h, small_int_h) for |c| <= 1024). */
    const bool allow_f16_chain =
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
@@ -19555,6 +20630,9 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
                   agx_nir_lower_g17p_f16_classify,
                   nir_metadata_control_flow, NULL);
       }
+      if (nir_is_denorm_flush_to_zero(nir->info.float_controls_execution_mode,
+                                      16))
+         NIR_PASS(_, nir, agx_nir_lower_fp16_ftz_early);
       NIR_PASS(_, nir, nir_lower_frexp);
       /* Before nir_lower_alu's generic lower_fminmax_signed_zero, on chips with
        * AGX_CAP_SIGNED_ZERO_MINMAX_SELECT; other chips keep the generic
@@ -19677,6 +20755,8 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
     */
    const bool defer_compute_shared = nir->info.stage == MESA_SHADER_COMPUTE;
    if (!defer_compute_shared) {
+      NIR_PASS(_, nir, agx_nir_lower_shared_atomic64);
+
       if (g17p || native_fragment_depth) {
          nir_lower_mem_access_bit_sizes_options shared_split = {
             .modes = nir_var_mem_shared,
@@ -20222,7 +21302,9 @@ agx3_uniform_dma_buffer(const struct agx_shader_key *key, nir_def *ptr,
    }
 
    if (!desc || desc->intrinsic != nir_intrinsic_load_constant_agx ||
-       desc->def.bit_size != 32)
+       desc->def.bit_size != 32 ||
+       !(nir_intrinsic_access(desc) &
+         (ACCESS_BUFFER_DESCRIPTOR_AGX | ACCESS_BUFFER_BINDING_AGX)))
       return false;
 
    const int pointer =
@@ -20365,6 +21447,36 @@ agx3_uniform_dma_is_size(const struct agx3_uniform_dma_candidate *c,
           offset_B + 4 * size.comp == c->descriptor_B + 8;
 }
 
+static bool
+agx3_uniform_dma_matches_bounds(const struct agx3_uniform_dma_candidate *c,
+                                const nir_alu_instr *bounds,
+                                uint32_t offset_B, unsigned comp_B)
+{
+   if (!nir_src_is_const(bounds->src[1].src))
+      return false;
+   nir_scalar bound =
+      nir_get_scalar(bounds->src[2].src.ssa, bounds->src[2].swizzle[0]);
+   if (bounds->op == nir_op_bounds_agx) {
+      return nir_alu_src_as_uint(bounds->src[1]) == offset_B + comp_B &&
+             agx3_uniform_dma_is_size(c, bound);
+   }
+   if (bounds->op == nir_op_bounds_lt_agx) {
+      if (nir_alu_src_as_uint(bounds->src[1]) != offset_B)
+         return false;
+      if (comp_B == 1)
+         return agx3_uniform_dma_is_size(c, bound);
+      bound = nir_scalar_resolved(bound.def, bound.comp);
+      if (!nir_scalar_is_alu(bound) ||
+          nir_scalar_alu_op(bound) != nir_op_usub_sat)
+         return false;
+      nir_scalar rhs = nir_scalar_chase_alu_src(bound, 1);
+      return nir_scalar_is_const(rhs) &&
+             nir_scalar_as_uint(rhs) == comp_B - 1 &&
+             agx3_uniform_dma_is_size(c, nir_scalar_chase_alu_src(bound, 0));
+   }
+   return false;
+}
+
 /* A buffer load's per-component bounds checks against its own descriptor's
  * size are exactly what the span's zero fill gives (see
  * AGX3_UNIFORM_DMA_BUFFER): drop those of the loads in `copied` (load ->
@@ -20378,7 +21490,8 @@ agx3_uniform_dma_drop_bounds(nir_shader *nir, struct hash_table *copied)
             if (instr->type != nir_instr_type_alu)
                continue;
             nir_alu_instr *alu = nir_instr_as_alu(instr);
-            if (alu->op != nir_op_bounds_agx ||
+            if ((alu->op != nir_op_bounds_agx &&
+                 alu->op != nir_op_bounds_lt_agx) ||
                 !nir_src_is_const(alu->src[1].src))
                continue;
 
@@ -20392,11 +21505,8 @@ agx3_uniform_dma_drop_bounds(nir_shader *nir, struct hash_table *copied)
 
             const struct agx3_uniform_dma_candidate *c = entry->data;
             const unsigned comp_B = load->def.bit_size / 8;
-            if (nir_alu_src_as_uint(alu->src[1]) !=
-                   c->offset_B + (data.comp + 1) * comp_B ||
-                !agx3_uniform_dma_is_size(
-                   c, nir_get_scalar(alu->src[2].src.ssa,
-                                     alu->src[2].swizzle[0])))
+            if (!agx3_uniform_dma_matches_bounds(
+                   c, alu, c->offset_B + data.comp * comp_B, comp_B))
                continue;
 
             nir_builder b = nir_builder_at(nir_before_instr(instr));
@@ -20667,7 +21777,9 @@ agx3_uniform_dma_layout_copies(nir_shader *nir,
          for (unsigned c = 0; c < value->num_components && e->copy; ++c) {
             nir_scalar s = nir_scalar_resolved(value, c);
             nir_alu_instr *bounds = nir_def_as_alu_or_null(s.def);
-            if (bounds && bounds->op == nir_op_bounds_agx &&
+            if (bounds &&
+                (bounds->op == nir_op_bounds_agx ||
+                 bounds->op == nir_op_bounds_lt_agx) &&
                 nir_src_is_const(bounds->src[1].src))
                s = nir_scalar_resolved(bounds->src[0].src.ssa,
                                        bounds->src[0].swizzle[0]);
@@ -20701,10 +21813,8 @@ agx3_uniform_dma_layout_copies(nir_shader *nir,
                            offset_B == first_B + c * comp_B)) &&
                (!bounds ||
                 (cand->source == AGX3_UNIFORM_DMA_BUFFER &&
-                 nir_alu_src_as_uint(bounds->src[1]) == offset_B + comp_B &&
-                 agx3_uniform_dma_is_size(
-                    cand, nir_get_scalar(bounds->src[2].src.ssa,
-                                         bounds->src[2].swizzle[0]))));
+                 agx3_uniform_dma_matches_bounds(cand, bounds, offset_B,
+                                                 comp_B)));
             if (e->copy) {
                if (c == 0) {
                   first = cand;
@@ -21160,6 +22270,7 @@ agx3_vertex_preamble_only_forwards(nir_shader *nir,
                case nir_op_unpack_64_2x32_split_y:
                case nir_op_iand:
                case nir_op_bounds_agx:
+               case nir_op_bounds_lt_agx:
                   continue;
                default:
                   if (agx3_is_cheap_vertex_preamble_alu(op))
@@ -21190,8 +22301,12 @@ bool
 agx3_nir_lower_uniform_dma(nir_shader *nir, const struct agx_shader_key *key,
                            struct agx_shader_info *info)
 {
-   /* A vertex constant program that computes keeps its loads. */
-   if (nir->info.stage == MESA_SHADER_VERTEX &&
+   /* A vertex or compute constant program that computes keeps its loads:
+    * copying its raw inputs into uniform DMA inflates declared uniforms and
+    * preamble TPS imports (which can push compute constant programs over their
+    * no-spill TPS limit and bloat per-dispatch Ioto programs). */
+   if ((nir->info.stage == MESA_SHADER_VERTEX ||
+        nir->info.stage == MESA_SHADER_COMPUTE) &&
        !agx3_vertex_preamble_only_forwards(nir, key))
       return false;
 
@@ -21251,6 +22366,242 @@ agx3_nir_lower_uniform_dma(nir_shader *nir, const struct agx_shader_key *key,
    info->push_count = start + vdest - AGX3_UNIFORM_DMA_VIRTUAL;
    assert(info->push_count <= AGX_NUM_UNIFORMS);
    return true;
+}
+
+static bool
+agx3_post_dma_alu_only_used_by_fadd(const nir_alu_instr *alu)
+{
+   nir_foreach_use_including_if(src, &alu->def) {
+      if (nir_src_is_if(src))
+         return false;
+
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type != nir_instr_type_alu)
+         return false;
+
+      nir_op op = nir_instr_as_alu(use)->op;
+      if (op != nir_op_fadd && op != nir_op_fsub)
+         return false;
+   }
+
+   return true;
+}
+
+/* Strict block eligibility check for late post-DMA select folding on the
+ * !form_preamble path. Unlike nir_opt_peephole_select:
+ * - nir_selection_control_flatten never overrides the 16-op or cheap-ALU caps;
+ * - execution-mask-sensitive, subgroup, convergent, derivative, discard, and
+ *   indirect-load intrinsics are never hoisted out of a branch.
+ */
+static bool
+agx3_post_dma_select_block_ok(nir_block *block, unsigned *count)
+{
+   nir_foreach_instr(instr, block) {
+      switch (instr->type) {
+      case nir_instr_type_load_const:
+      case nir_instr_type_undef:
+         break;
+
+      case nir_instr_type_intrinsic: {
+         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+
+         switch (intrin->intrinsic) {
+         case nir_intrinsic_load_ubo:
+         case nir_intrinsic_load_ubo_vec4:
+         case nir_intrinsic_load_ssbo:
+         case nir_intrinsic_load_interpolated_input:
+         case nir_intrinsic_load_per_vertex_input:
+         case nir_intrinsic_load_input_vertex:
+            if (!nir_src_is_const(intrin->src[1]) ||
+                !nir_instr_can_speculate(&intrin->instr))
+               return false;
+            break;
+
+         case nir_intrinsic_load_global_constant:
+         case nir_intrinsic_load_constant_agx:
+         case nir_intrinsic_load_input:
+         case nir_intrinsic_load_constant:
+            if (!nir_src_is_const(intrin->src[0]) ||
+                !nir_instr_can_speculate(&intrin->instr))
+               return false;
+            break;
+
+         case nir_intrinsic_load_uniform:
+         case nir_intrinsic_load_preamble:
+         case nir_intrinsic_load_front_face:
+         case nir_intrinsic_load_view_index:
+         case nir_intrinsic_load_layer_id:
+         case nir_intrinsic_load_frag_coord:
+         case nir_intrinsic_load_pixel_coord:
+         case nir_intrinsic_load_frag_coord_xy:
+         case nir_intrinsic_load_frag_coord_z:
+         case nir_intrinsic_load_frag_coord_w:
+         case nir_intrinsic_load_frag_coord_w_rcp:
+         case nir_intrinsic_load_sample_pos:
+         case nir_intrinsic_load_sample_pos_or_center:
+         case nir_intrinsic_load_sample_id:
+         case nir_intrinsic_load_sample_mask_in:
+         case nir_intrinsic_load_vertex_id_zero_base:
+         case nir_intrinsic_load_first_vertex:
+         case nir_intrinsic_load_base_instance:
+         case nir_intrinsic_load_instance_id:
+         case nir_intrinsic_load_draw_id:
+         case nir_intrinsic_load_num_workgroups:
+         case nir_intrinsic_load_workgroup_id:
+         case nir_intrinsic_load_local_invocation_id:
+         case nir_intrinsic_load_local_invocation_index:
+         case nir_intrinsic_load_global_invocation_id:
+         case nir_intrinsic_load_subgroup_id:
+         case nir_intrinsic_load_subgroup_invocation:
+         case nir_intrinsic_load_num_subgroups:
+         case nir_intrinsic_load_helper_invocation:
+         case nir_intrinsic_is_helper_invocation:
+            break;
+
+         default:
+            /* Reject ballot, vote, shuffle, quad, elect, read_invocation,
+             * derivatives, discard/demote, stores, atomics, barriers, etc. */
+            return false;
+         }
+         break;
+      }
+
+      case nir_instr_type_alu: {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         bool movelike = false;
+
+         switch (alu->op) {
+         case nir_op_mov:
+         case nir_op_fneg:
+         case nir_op_ineg:
+         case nir_op_fabs:
+         case nir_op_iabs:
+         case nir_op_vec2:
+         case nir_op_vec3:
+         case nir_op_vec4:
+         case nir_op_vec5:
+         case nir_op_vec8:
+         case nir_op_vec16:
+            movelike = true;
+            break;
+
+         case nir_op_fcos:
+         case nir_op_ftanh:
+         case nir_op_fdiv:
+         case nir_op_fexp2:
+         case nir_op_flog2:
+         case nir_op_fmod:
+         case nir_op_fpow:
+         case nir_op_frcp:
+         case nir_op_frem:
+         case nir_op_frsq:
+         case nir_op_fsin:
+         case nir_op_idiv:
+         case nir_op_imod:
+         case nir_op_irem:
+         case nir_op_udiv:
+         case nir_op_umod:
+            return false;
+
+         default:
+            break;
+         }
+
+         if (alu->op != nir_op_fsat && !movelike) {
+            if ((alu->op != nir_op_fmul && alu->op != nir_op_fmulz) ||
+                !agx3_post_dma_alu_only_used_by_fadd(alu)) {
+               (*count)++;
+               if (*count > 16)
+                  return false;
+            }
+         }
+         break;
+      }
+
+      default:
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+agx3_nir_opt_post_dma_select(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      bool impl_progress = false;
+
+      nir_foreach_block_safe(block, impl) {
+         if (nir_cf_node_is_first(&block->cf_node))
+            continue;
+
+         nir_cf_node *prev_node = nir_cf_node_prev(&block->cf_node);
+         if (prev_node->type != nir_cf_node_if)
+            continue;
+
+         nir_block *prev_block =
+            nir_cf_node_as_block(nir_cf_node_prev(prev_node));
+         if (nir_block_ends_in_return_or_halt(prev_block))
+            continue;
+
+         nir_if *if_stmt = nir_cf_node_as_if(prev_node);
+         if (if_stmt->control == nir_selection_control_dont_flatten)
+            continue;
+
+         nir_block *then_block = nir_if_first_then_block(if_stmt);
+         nir_block *else_block = nir_if_first_else_block(if_stmt);
+         if (nir_if_last_then_block(if_stmt) != then_block ||
+             nir_if_last_else_block(if_stmt) != else_block)
+            continue;
+
+         unsigned count = 0;
+         if (!agx3_post_dma_select_block_ok(then_block, &count) ||
+             !agx3_post_dma_select_block_ok(else_block, &count) ||
+             count > 16)
+            continue;
+
+         nir_foreach_instr_safe(instr, then_block) {
+            exec_node_remove(&instr->node);
+            instr->block = prev_block;
+            exec_list_push_tail(&prev_block->instr_list, &instr->node);
+         }
+
+         nir_foreach_instr_safe(instr, else_block) {
+            exec_node_remove(&instr->node);
+            instr->block = prev_block;
+            exec_list_push_tail(&prev_block->instr_list, &instr->node);
+         }
+
+         nir_foreach_phi_safe(phi, block) {
+            nir_alu_instr *sel = nir_alu_instr_create(nir, nir_op_bcsel);
+            sel->src[0].src = nir_src_for_ssa(if_stmt->condition.ssa);
+            memset(sel->src[0].swizzle, 0, sizeof(sel->src[0].swizzle));
+
+            assert(exec_list_length(&phi->srcs) == 2);
+            nir_foreach_phi_src(src, phi) {
+               assert(src->pred == then_block || src->pred == else_block);
+               unsigned idx = src->pred == then_block ? 1 : 2;
+               sel->src[idx].src = nir_src_for_ssa(src->src.ssa);
+            }
+
+            nir_def_init(&sel->instr, &sel->def, phi->def.num_components,
+                         phi->def.bit_size);
+            nir_def_rewrite_uses(&phi->def, &sel->def);
+            nir_instr_insert_before(&phi->instr, &sel->instr);
+            nir_instr_remove(&phi->instr);
+         }
+
+         nir_cf_node_remove(&if_stmt->cf_node);
+         impl_progress = true;
+      }
+
+      progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+   }
+
+   return progress;
 }
 
 /* AGX_G17P_DISCARD_WORD.
@@ -21619,7 +22970,9 @@ agx_scs_touch_nir_valid(nir_intrinsic_instr *in,
                         const struct agx_shader_key *key)
 {
    const unsigned n = in->def.num_components;
-   return key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+   const bool indexed = in->intrinsic == nir_intrinsic_load_scs_indexed_agx;
+   return (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && indexed)) &&
           !(nir_intrinsic_flags(in) & ~AGX_NIR_SCS_TOUCH_FLAGS) &&
           in->def.bit_size == 32 && (n == 1 || n == 2 || n == 4) &&
           nir_def_is_unused(&in->def) &&
@@ -21890,6 +23243,23 @@ agx_assert_preoptimized_epilog_invariants(const nir_shader *nir)
 }
 #endif
 
+static bool
+agx3_native_f2bf(const nir_shader *nir, const struct agx_shader_key *key)
+{
+   if (key->dev.emit_agx3d)
+      return false;
+   /* Verified on AGX3C (M5) silicon; keep AGX3B (M4) on software RTNE until
+    * verified on M4 hardware. */
+   if (key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
+      return false;
+   /* Hardware f32 -> bf16 flushes FP32 subnormal inputs to signed zero; keep
+    * software RTNE when the shader asks for FP32 denorm preservation. */
+   if (nir->info.float_controls_execution_mode &
+       FLOAT_CONTROLS_DENORM_PRESERVE_FP32)
+      return false;
+   return true;
+}
+
 void
 agx_prepare_preoptimized_epilog_nir(nir_shader *nir,
                                     const struct agx_shader_key *key)
@@ -21907,12 +23277,16 @@ agx_prepare_preoptimized_epilog_nir(nir_shader *nir,
    NIR_PASS(_, nir, nir_lower_bit_size, lower_bit_size_callback, NULL);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+   NIR_PASS(_, nir, agx_nir_lower_bf_alu);
    NIR_PASS(_, nir, agx_nir_lower_fdiv_late);
    NIR_PASS(_, nir, agx_nir_lower_denorm_preserve);
-   if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 ||
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C)
+   if (agx3_native_f2bf(nir, key)) {
+      NIR_PASS(_, nir, agx_nir_lower_bf2f);
+   } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 ||
+              key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+              key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
       NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
+   }
    NIR_PASS(_, nir, agx_nir_lower_float8);
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_opt_dce);
@@ -21929,6 +23303,426 @@ agx_should_place_preamble_bases_low(const nir_shader *nir,
    return form_preamble && nir->info.stage == MESA_SHADER_COMPUTE &&
           key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
           push_count > key->reserved_preamble;
+}
+
+static unsigned
+agx_spill_ops(const struct agx2_stats *stats)
+{
+   return stats->spills + stats->fills;
+}
+
+static unsigned
+agx_effective_scratch_B(const struct agx_shader_info *info)
+{
+   return MAX2(info->stats.scratch,
+               MAX2(info->scratch_size, info->agx3_spectpr_scratch_size));
+}
+
+bool
+agx_m5_sampled_sched_better(const struct agx_shader_info *base,
+                            const struct agx_shader_info *cand)
+{
+   if (!base || !cand || !base->nr_gprs || !cand->nr_gprs)
+      return false;
+
+   const unsigned base_spills = agx_spill_ops(&base->stats);
+   const unsigned cand_spills = agx_spill_ops(&cand->stats);
+   const unsigned base_scratch = agx_effective_scratch_B(base);
+   const unsigned cand_scratch = agx_effective_scratch_B(cand);
+
+   /* Never trade into additional spill operations or a larger scratch frame. */
+   if (cand_spills > base_spills || cand_scratch > base_scratch)
+      return false;
+
+   const unsigned base_threads =
+      agx_occupancy_for_register_count(base->nr_gprs).max_threads;
+   const unsigned cand_threads =
+      agx_occupancy_for_register_count(cand->nr_gprs).max_threads;
+
+   /* Never regress register-limited thread capacity. */
+   if (cand_threads < base_threads)
+      return false;
+
+   const bool improved_spills =
+      cand_spills < base_spills || cand_scratch < base_scratch;
+   const bool improved_threads = cand_threads > base_threads;
+   if (!improved_spills && !improved_threads)
+      return false;
+
+   /* Bound static instruction, staging-move, and scoreboard-drain regressions. */
+   const bool eliminated_spills =
+      (base_spills > 0 || base_scratch > 0) &&
+      cand_spills == 0 && cand_scratch == 0;
+   const unsigned air_slack = MAX2(8u, base->stats.instrs / 32);
+   const unsigned native_slack = MAX2(8u, base->stats.native / 32);
+   const unsigned staging_slack = MAX2(8u, base->stats.staging_copies / 8);
+   const unsigned cf_drain_slack = improved_spills ? 1u : 0u;
+
+   if (cand->stats.instrs > base->stats.instrs + air_slack ||
+       cand->stats.native > base->stats.native + native_slack ||
+       cand->stats.staging_copies > base->stats.staging_copies + staging_slack ||
+       cand->stats.loop_cf_drains > base->stats.loop_cf_drains ||
+       (!eliminated_spills &&
+        cand->stats.cf_drains > base->stats.cf_drains + cf_drain_slack))
+      return false;
+
+   return true;
+}
+
+bool
+agx_m5_fragment_remat_better(const struct agx_shader_info *base,
+                             const struct agx_shader_info *cand)
+{
+   /* Any win must come from a higher register-limited occupancy tier. */
+   return !agx_spill_ops(&base->stats) && !agx_effective_scratch_B(base) &&
+          !agx_spill_ops(&cand->stats) && !agx_effective_scratch_B(cand) &&
+          cand->stats.texture_operations == base->stats.texture_operations &&
+          cand->stats.carriers <= base->stats.carriers &&
+          cand->stats.cf_drains <= base->stats.cf_drains &&
+          agx_m5_sampled_sched_better(base, cand);
+}
+
+static bool
+agx_compile_function(nir_shader *nir, nir_function_impl *impl,
+                     struct agx_shader_key *key, struct util_dynarray *binary,
+                     struct agx_shader_info *out, unsigned *offset_out,
+                     bool opt_select_shifted_half,
+                     bool *did_select_shifted_half)
+{
+   const bool m5_main = key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !key->dev.emit_agx3d && !impl->function->is_preamble && !key->is_helper;
+   const bool agx3b_main = key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+      !impl->function->is_preamble && !key->is_helper;
+   const bool m5_compute =
+      (m5_main || agx3b_main) && nir->info.stage == MESA_SHADER_COMPUTE;
+   const bool m5_fragment =
+      (m5_main || agx3b_main) && nir->info.stage == MESA_SHADER_FRAGMENT;
+   const bool m5_vertex =
+      agx3b_main && nir->info.stage == MESA_SHADER_VERTEX;
+   const bool m5_hoist =
+      (m5_main || agx3b_main) &&
+      (nir->info.stage == MESA_SHADER_VERTEX ||
+       nir->info.stage == MESA_SHADER_FRAGMENT ||
+       nir->info.stage == MESA_SHADER_COMPUTE) &&
+      !(agx_compiler_debug & AGX_DBG_NOSCHED);
+   const bool retry_remat =
+      (m5_compute || m5_fragment || m5_vertex) && impl->function->is_entrypoint &&
+      !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL));
+
+   if (!retry_remat && !m5_hoist) {
+      return agx_compile_function_nir(
+         nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
+         opt_select_shifted_half, did_select_shifted_half, 0, false,
+         AGX_M5_SAMPLE_SCHED_DEFAULT, false);
+   }
+
+   const struct agx_shader_info initial_out = *out;
+   const struct agx_shader_key initial_key = *key;
+   const unsigned prefix = binary->size;
+   enum agx_m5_sample_sched_mode selected_sched_mode =
+      AGX_M5_SAMPLE_SCHED_DEFAULT;
+   bool hoist_loads = m5_hoist;
+   bool compiled = agx_compile_function_nir(
+      nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
+      opt_select_shifted_half, did_select_shifted_half, 0, false,
+      AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_loads);
+
+   /* A hoisted load keeps its result and address live for longer. Fall back to
+    * the unhoisted schedule if the hoisted program was refused, if hoisting
+    * dropped an occupancy tier or increased spills on M5 compute, or if
+    * hoisting pushed an AGX3B vertex/fragment shader into spilling where
+    * unhoisting strictly reduces spills without regressing occupancy. */
+   const unsigned max_threads_hoist =
+      agx_occupancy_for_register_count(0).max_threads;
+   const bool check_compute_hoist =
+      hoist_loads && compiled && (m5_main || agx3b_main) &&
+      nir->info.stage == MESA_SHADER_COMPUTE &&
+      (agx_occupancy_for_register_count(out->nr_gprs).max_threads <
+          max_threads_hoist ||
+       agx_spill_ops(&out->stats) > 0);
+   const bool retry_unhoist_spill =
+      hoist_loads && compiled && agx3b_main &&
+      (agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0);
+   if ((hoist_loads && !compiled) || check_compute_hoist ||
+       retry_unhoist_spill) {
+      struct util_dynarray trial = {0};
+      bool ok = true;
+      if (prefix) {
+         void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
+         ok = data != NULL;
+         if (ok)
+            memcpy(data, binary->data, prefix);
+      }
+      char refusal[AGX_REFUSAL_SIZE];
+      snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+      struct agx_shader_info info = initial_out;
+      struct agx_shader_key trial_key = initial_key;
+      unsigned offset = 0;
+      bool shifted = false;
+      ok = ok && agx_compile_function_nir(
+         nir, impl, &trial_key, &trial, &info, &offset, 0,
+         AGX_SAMPLED_CAP_DENSE, opt_select_shifted_half, &shifted, 0, false,
+         AGX_M5_SAMPLE_SCHED_DEFAULT, false);
+      bool take_unhoist = ok && !compiled;
+      if (ok && compiled) {
+         if (check_compute_hoist) {
+            const unsigned hoisted_threads =
+               agx_occupancy_for_register_count(out->nr_gprs).max_threads;
+            const unsigned unhoisted_threads =
+               agx_occupancy_for_register_count(info.nr_gprs).max_threads;
+            const unsigned hoisted_spills = agx_spill_ops(&out->stats);
+            const unsigned unhoisted_spills = agx_spill_ops(&info.stats);
+            bool pushed_out_of_remat_window = false;
+            if (agx3b_main && hoisted_threads == unhoisted_threads &&
+                hoisted_threads < max_threads_hoist && !hoisted_spills &&
+                !unhoisted_spills && info.nr_gprs < out->nr_gprs) {
+               const unsigned next =
+                  agx_max_registers_for_occupancy(hoisted_threads + 1);
+               const unsigned max_delta =
+                  (!info.uses_ray_traversal &&
+                   info.stats.texture_operations == 0) ? 16u : 24u;
+               pushed_out_of_remat_window =
+                  info.nr_gprs > next && info.nr_gprs - next <= max_delta &&
+                  out->nr_gprs - next > max_delta;
+            }
+            take_unhoist =
+               unhoisted_threads > hoisted_threads ||
+               pushed_out_of_remat_window ||
+               (unhoisted_threads == hoisted_threads &&
+                unhoisted_spills < hoisted_spills);
+         } else {
+            take_unhoist =
+               agx_m5_sampled_sched_better(out, &info) &&
+               (!m5_fragment ||
+                info.stats.texture_operations == out->stats.texture_operations) &&
+               info.stats.carriers <= out->stats.carriers;
+         }
+      }
+      if (take_unhoist) {
+         util_dynarray_fini(binary);
+         *binary = trial;
+         *key = trial_key;
+         *out = info;
+         *offset_out = offset;
+         if (did_select_shifted_half)
+            *did_select_shifted_half = shifted;
+         hoist_loads = false;
+         compiled = true;
+      } else {
+         util_dynarray_fini(&trial);
+         char *buf = agx_refusal_buffer(false);
+         if (buf)
+            memcpy(buf, refusal, strlen(refusal) + 1);
+         /* Both refused: let the caller retry without the shifted-half fold
+          * if either build took it. */
+         if (!compiled && did_select_shifted_half)
+            *did_select_shifted_half |= shifted;
+      }
+   }
+
+   if (!compiled)
+      return false;
+   if (!retry_remat)
+      return true;
+
+   const unsigned max_threads = agx_occupancy_for_register_count(0).max_threads;
+
+   /* Allow one follow-up occupancy step when a tier-lift trial succeeds. */
+   for (unsigned step = 0; step < 2; ++step) {
+      const bool spilling = agx_spill_ops(&out->stats) != 0;
+      const bool compute_spill_remat =
+         step == 0 && m5_compute && spilling;
+      const bool agx3b_gfx_spill_remat =
+         step == 0 && agx3b_main && (m5_fragment || m5_vertex) && spilling;
+      if (spilling && !compute_spill_remat && !agx3b_gfx_spill_remat)
+         break;
+
+      const unsigned gprs = out->nr_gprs;
+      if (!gprs)
+         break;
+
+      const unsigned threads = agx_occupancy_for_register_count(gprs).max_threads;
+      /* Plain compute shaders on M5 keep their first schedule: trading
+       * registers for an occupancy tier there turned buffer reuse into reloads
+       * and made a loop-heavy search kernel 23 % slower on M5 Pro (768 -> 896
+       * threads). On AGX3B, non-spilling SSBO-heavy compute shaders within 16
+       * halves of the next occupancy tier also try remat_cap, accepted only
+       * when higher occupancy is reached with zero scratch and zero extra
+       * device/shared memory loads. Ray traversal and texture-sampling compute
+       * shaders on AGX3B keep the 24-half step window. */
+      const bool agx3b_ssbo_remat =
+         m5_compute && agx3b_main && !out->uses_ray_traversal &&
+         out->stats.texture_operations == 0 && !agx_effective_scratch_B(out);
+      unsigned remat_cap = 0;
+      if (threads < max_threads &&
+          (m5_compute ? (agx3b_main
+                            ? (out->uses_ray_traversal ||
+                               !agx_effective_scratch_B(out))
+                            : out->uses_ray_traversal)
+                      : !agx_effective_scratch_B(out))) {
+         const unsigned next = agx_max_registers_for_occupancy(threads + 1);
+         /* Match agx_remat_high_pressure_chains()'s 24-half step window so
+          * shaders in the 184-half (576-thread) tier can also retry for the
+          * 160-half (640-thread) tier, which is 24 halves below 184; keep
+          * non-texture AGX3B compute shaders on a tighter 16-half window. */
+         const unsigned max_delta = agx3b_ssbo_remat ? 16u : 24u;
+         if (gprs > next && gprs - next <= max_delta)
+            remat_cap = next;
+      }
+
+      /* Compute shaders (both traversal and non-traversal) can use
+       * cross-block remat and coalesced-split accounting to reach the next
+       * tier or cut spills under the original budget. Limit the pressure-first
+       * trial (which skips agx_ilp_schedule) to texture-sampling and ray
+       * traversal compute shaders: pure-memory compute kernels such as GEMVs
+       * rely on agx_ilp_schedule to hoist device_load batches across chunks. */
+      const bool try_compute_pf =
+         m5_compute && remat_cap != 0 &&
+         (out->stats.texture_operations > 0 || out->uses_ray_traversal) &&
+         selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+      const struct {
+         unsigned cap;
+         bool split_remat;
+         bool enabled;
+         bool pressure_first;
+         bool unhoist;
+      } trials[] = {
+         {remat_cap, false, remat_cap != 0 && !spilling, false, false},
+         {remat_cap, true, remat_cap != 0 && m5_compute, false, false},
+         {remat_cap, true, try_compute_pf, true, false},
+         {remat_cap, false, remat_cap != 0 && !spilling && hoist_loads && agx3b_main, false, true},
+         {remat_cap, true, remat_cap != 0 && m5_compute && hoist_loads && agx3b_main, false, true},
+         {remat_cap, true, try_compute_pf && hoist_loads && agx3b_main, true, true},
+         {0, true, compute_spill_remat, false, false},
+         {0, true, compute_spill_remat && hoist_loads && agx3b_main, false, true},
+         {0, true,
+          compute_spill_remat &&
+             selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
+          true, false},
+         {0, false,
+          agx3b_gfx_spill_remat &&
+             selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
+          true, true},
+         {remat_cap, false, (m5_fragment || m5_vertex) && remat_cap != 0, true, false},
+      };
+
+      bool lifted_tier = false;
+      for (unsigned i = 0; i < ARRAY_SIZE(trials); ++i) {
+         const unsigned target = trials[i].cap;
+         const bool split_remat = trials[i].split_remat;
+         if (!trials[i].enabled || (target && gprs <= target))
+            continue;
+
+         struct util_dynarray trial = {0};
+         if (prefix) {
+            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
+            if (!data)
+               break;
+            memcpy(data, binary->data, prefix);
+         }
+         char refusal[AGX_REFUSAL_SIZE];
+         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         struct agx_shader_info info = initial_out;
+         struct agx_shader_key trial_key = initial_key;
+         unsigned offset;
+         bool shifted = false;
+         const bool trial_hoist_loads =
+            trials[i].unhoist ? false : hoist_loads;
+         const bool ok = agx_compile_function_nir(
+            nir, impl, &trial_key, &trial, &info, &offset, 0,
+            target ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE,
+            opt_select_shifted_half, &shifted, target, split_remat,
+            trials[i].pressure_first ? AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST
+                                     : selected_sched_mode,
+            trial_hoist_loads);
+
+         /* A few duplicated ALU instructions can buy an occupancy step. Keep
+          * rematerialization only when it preserves the scoreboard costs. */
+         const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
+         const unsigned native_slack = MAX2(8u, out->stats.native / 32);
+         const bool fits = target
+            ? info.nr_gprs <= target && !agx_spill_ops(&info.stats) &&
+              !agx_effective_scratch_B(&info)
+            : info.stats.spills <= out->stats.spills &&
+              info.stats.fills <= out->stats.fills;
+         const unsigned carrier_slack =
+            target != 0 && !info.stats.loop_cf_drains &&
+               info.stats.cf_drains <= out->stats.cf_drains &&
+               agx_occupancy_for_register_count(info.nr_gprs).max_threads >
+                  threads
+               ? 1u
+               : 0u;
+         const bool remat_better =
+            (m5_fragment && target != 0)
+               ? agx_m5_fragment_remat_better(out, &info)
+               : agx_m5_sampled_sched_better(out, &info) &&
+                 (!m5_fragment ||
+                  info.stats.texture_operations ==
+                     out->stats.texture_operations) &&
+                 info.stats.carriers <= out->stats.carriers + carrier_slack &&
+                 (!split_remat || info.stats.cf_drains <= out->stats.cf_drains);
+         const bool ssbo_loads_ok =
+            !agx3b_ssbo_remat ||
+            (info.device_loads <= out->device_loads &&
+             info.shared_loads <= out->shared_loads &&
+             agx_occupancy_for_register_count(info.nr_gprs).max_threads >
+                threads);
+         const bool vertex_remat_ok =
+            !m5_vertex ||
+            ((target == 0
+                 ? agx_m5_sampled_sched_better(out, &info)
+                 : (!agx_spill_ops(&info.stats) &&
+                    !agx_effective_scratch_B(&info) &&
+                    agx_occupancy_for_register_count(info.nr_gprs).max_threads >
+                       threads)) &&
+             info.device_loads <= out->device_loads &&
+             info.shared_loads <= out->shared_loads &&
+             info.stats.carriers <= out->stats.carriers &&
+             info.stats.cf_drains <= out->stats.cf_drains &&
+             info.stats.instrs <=
+                out->stats.instrs + MAX2(8u, out->stats.instrs * 3u / 100u) &&
+             info.stats.native <=
+                out->stats.native + MAX2(8u, out->stats.native * 3u / 100u));
+         if (ok && fits && ssbo_loads_ok && vertex_remat_ok &&
+             info.stats.instrs <= out->stats.instrs + air_slack &&
+             info.stats.native <= out->stats.native + native_slack &&
+             remat_better) {
+            util_dynarray_fini(binary);
+            *binary = trial;
+            *key = trial_key;
+            *out = info;
+            *offset_out = offset;
+            if (did_select_shifted_half)
+               *did_select_shifted_half = shifted;
+            if (trials[i].pressure_first)
+               selected_sched_mode = AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+            if (trials[i].unhoist)
+               hoist_loads = false;
+            if (!trial_hoist_loads)
+               hoist_loads = false;
+            const bool cleared_spills =
+               target == 0 && spilling && !agx_spill_ops(&out->stats) &&
+               !agx_effective_scratch_B(out);
+            lifted_tier = cleared_spills ||
+               (target != 0 &&
+                agx_occupancy_for_register_count(out->nr_gprs).max_threads >
+                   threads);
+            if (target != 0 || cleared_spills)
+               break;
+            continue;
+         }
+
+         util_dynarray_fini(&trial);
+         char *buf = agx_refusal_buffer(false);
+         if (buf)
+            memcpy(buf, refusal, strlen(refusal) + 1);
+      }
+
+      if (!lifted_tier)
+         break;
+   }
+
+   return true;
 }
 
 static bool
@@ -21974,6 +23768,11 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    bool uses_scs;
    if (!agx_validate_scs_nir(nir, key, &uses_scs))
       return false;
+
+   /* Lower 64-bit shared atomics before scanning source 64-bit arithmetic and
+    * before nir_lower_mem_access_bit_sizes() splits 64-bit shared accesses. */
+   if (!pre_preamble_optimized)
+      NIR_PASS(_, nir, agx_nir_lower_shared_atomic64);
 
    /* Record API/source arithmetic before backend lowering introduces its own
     * 64-bit address and invocation-ID calculations. */
@@ -22071,8 +23870,13 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
                   glsl_get_natural_size_align_bytes,
                   glsl_get_natural_size_align_bytes);
-         NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+         bool lowered_indirects = false;
+         NIR_PASS(lowered_indirects, nir,
+                  nir_lower_indirect_derefs_to_if_else_trees,
                   nir_var_function_temp, ~0);
+         /* Each leaf now accesses a constant element of the scratch array. */
+         if (lowered_indirects)
+            NIR_PASS(_, nir, nir_lower_vars_to_ssa);
       }
 
       /* Drop dead lowered sysvals (e.g. Gallium's load_sysval_agx /
@@ -22108,6 +23912,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
        * lower both before denorm-preserve so emitted multiplies and FMAs get
        * the preserve expansion -- the ordering nir_opt_algebraic had.
        */
+      NIR_PASS(_, nir, agx_nir_lower_bf_alu);
       NIR_PASS(_, nir, agx_nir_lower_ffma_weak);
       NIR_PASS(_, nir, agx_nir_lower_fdiv_late);
       NIR_PASS(_, nir, agx_nir_lower_denorm_preserve);
@@ -22150,12 +23955,20 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    if (is_agx3) {
       if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
           key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
-         /* Neither encoding has a bf16 conversion. f2bf rounds to nearest
-          * even here; the shared lowering, which truncates, is left only
-          * bf2f. */
-         if (!pre_preamble_optimized)
-            NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
-         agx3_options.lower_bfloat16_conversions = true;
+         if (agx3_native_f2bf(nir, key)) {
+            /* Non-G18G AGX3C executes f32 -> bf16 directly via f32add with
+             * dest_type = 4 (bf16) and src1 = -0.0. Keep f2bf native for
+             * agx_emit_alu() and optimizer fusion; lower only bf2f (zero-pad
+             * low half). */
+            NIR_PASS(_, nir, agx_nir_lower_bf2f);
+            agx3_options.lower_bfloat16_conversions = false;
+         } else {
+            /* AGX3B, G18G, or FP32 DenormPreserve: f2bf rounds to nearest even
+             * in software; the shared lowering handles exact bf2f widening. */
+            if (!pre_preamble_optimized)
+               NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
+            agx3_options.lower_bfloat16_conversions = true;
+         }
       }
       if (is_agx3b) {
          /* AGX3B's saturate form is a standalone f32add.ep2 operation. */
@@ -22210,7 +24023,10 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
        * `cndlt; b` end the body). Rotate single-exit counted loops the same
        * way before the main optimization loop, so the copied test is optimized
        * with the rest. */
-      if (is_agx3 && agx_nir_has_loop(nir)) {
+      const bool rotate_loops =
+         is_agx3 || (mesa_shader_stage_is_compute(nir->info.stage) &&
+                     !nir->info.ray_queries);
+      if (rotate_loops && agx_nir_has_loop(nir)) {
          /* Uniform loops only (bw_copy regression, see nir_opt_loop.c). */
          nir_divergence_analysis(nir);
          bool rotated = false;
@@ -22223,11 +24039,9 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
 
       /* The rotation above copies a loop's
        * header test into a guard `if (exit) {} else { loop }`, and the earlier
-       * nir_opt_if runs happened before it. On AGX3 that shape costs a CNDST
-       * plus a CNDEF (else flip) per invocation; inverted it is one inverted
-       * CNDST, the empty else is removed by agx_opt_empty_else, and the guard
-       * matches Apple's (one inverted cndst, no else). */
-      if (is_agx3 && !agx_nir_is_single_block(nir))
+       * nir_opt_if runs happened before it. Inverted it is one compare and no
+       * empty else (removed by agx_opt_empty_else). */
+      if (rotate_loops && !agx_nir_is_single_block(nir))
          NIR_PASS(_, nir, nir_opt_if_empty_then);
    }
 
@@ -22290,14 +24104,37 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(post_opt_progress, nir, agx_nir_lower_imul64,
                native_wide_product);
 
-   nir->options = original_options;
-
-   /* AGX_G17P_UNIFORM_DMA: only when no preamble is formed. */
+   /* AGX_G17P_UNIFORM_DMA: only when no preamble is formed. Turning UBO loads
+    * inside compact short-circuit branches into load_preamble makes those
+    * branches trivial; fold only small, cheap-ALU branches so large or
+    * expensive-ALU biased guards stay branched, while keeping agx3_options
+    * active for int64 lowering and restoring original_options below. */
    if (is_agx3 && key->g17p_uniform_dma && !form_preamble &&
        agx3_nir_lower_uniform_dma(nir, key, info)) {
       post_opt_progress = true;
-      NIR_PASS(_, nir, nir_opt_dce);
+      bool dma_folded = false;
+      if (!agx_nir_is_single_block(nir))
+         NIR_PASS(dma_folded, nir, agx3_nir_opt_post_dma_select);
+      if (dma_folded) {
+         if (is_agx3b)
+            NIR_PASS(_, nir, agx_nir_scalarize_int64);
+         NIR_PASS(_, nir, nir_lower_int64);
+         const bool post_dma_m5 =
+            key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+         const bool post_dma_compute_opts =
+            (is_agx3b || post_dma_m5) && !key->dev.emit_agx3d &&
+            mesa_shader_stage_is_compute(nir->info.stage);
+         agx_optimize_nir_late_tail(nir, false, is_agx3b, is_agx3b,
+                                    post_dma_m5, key->dev.emit_agx3d,
+                                    post_dma_compute_opts,
+                                    agx_nir_is_single_block(nir), true);
+         nir_divergence_analysis(nir);
+      } else {
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
    }
+
+   nir->options = original_options;
 
    /* Late NIR cleanup can remove main-program uses of values exported by
     * preamble extraction. Preserve their SSA uses inside the CProg, while
@@ -22312,25 +24149,38 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
                key->reserved_preamble, info->push_count);
       if (post_opt_progress)
          NIR_PASS(_, nir, nir_opt_dce);
-      /* The launch's copies, if any, sit above every export. */
+      /* The launch's copies, if any, sit above every export. On AGX3B, device
+       * loads, stores, and atomics all read four-half-aligned bases across
+       * u0..u508. On AGX3C, device loads read u0..u508 directly while device
+       * stores and atomics require u0..u252, so place store/atomic bases low
+       * without crowding the low file with load bases. */
       unsigned push_count = info->push_count;
-      const bool place_load_bases_low =
-         is_agx3b ||
-         (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d);
+      const bool place_store_bases_low =
+         key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d;
       /* Branch flags compare in place from the low file on both AGX3
-       * encodings (M5 in compute programs only, agx_lower_uniform_sources);
-       * select flags on the AGX3B encoding. */
+       * encodings (AGX3C !emit_agx3d across all stages); select flags on
+       * AGX3B. */
       const bool place_branch_flags_low =
          is_agx3b ||
          (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          nir->info.stage == MESA_SHADER_COMPUTE);
+          (!key->dev.emit_agx3d || nir->info.stage == MESA_SHADER_COMPUTE));
       NIR_PASS(post_opt_progress, nir, agx_nir_place_preamble_handles_low,
                key->reserved_preamble,
                info->agx3_uniform_dma_count ? info->agx3_uniform_dma[0].dest
                                             : push_count,
-               &push_count, place_load_bases_low, place_branch_flags_low,
-               is_agx3b);
+               &push_count, false, place_store_bases_low,
+               place_branch_flags_low, is_agx3b, place_store_bases_low);
       info->push_count = push_count;
+      if ((is_agx3b || key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+          !key->dev.emit_agx3d) {
+         NIR_PASS(post_opt_progress, nir,
+                  agx_nir_shrink_high_zero_hi_preamble_exports,
+                  key->reserved_preamble,
+                  info->agx3_uniform_dma_count ? info->agx3_uniform_dma[0].dest
+                                               : push_count,
+                  &push_count);
+         info->push_count = push_count;
+      }
    } else if (!is_agx3 &&
               agx_should_place_preamble_bases_low(nir, key, form_preamble,
                                                   info->push_count)) {
@@ -22379,12 +24229,18 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          }
          regs -= 16;
 
-         /* On AGX3B graphics stages, cap NIR LICM at the 1024-thread tier so
-          * backend varying/sample register expansion cannot push
-          * medium-pressure fragment/vertex shaders into spills or lower thread
-          * counts. Compute shaders keep the full Dynamic Caching budget (176
-          * halves, or 96 when sampling cube arrays). */
-         if (!mesa_shader_stage_is_compute(nir->info.stage))
+         /* On AGX3B non-fragment graphics stages, cap NIR LICM at the
+          * 1024-thread tier so backend varying/sample register expansion
+          * cannot push medium-pressure vertex/geometry shaders into spills or
+          * lower thread counts. Fragment shaders keep the full Dynamic Caching
+          * budget (176 halves, 168 when sampling own-scratch cube/cube-array
+          * maps, or 96 when sampling cube bias+min_lod): agx_nir_opt_licm()'s
+          * demand_fits() already caps baseline <= 104 fragments at 104 halves
+          * (preserving 1024-thread occupancy) while allowing already-heavy
+          * fragments (> 104 halves) to hoist within their existing occupancy
+          * step ceiling. */
+         if (!mesa_shader_stage_is_compute(nir->info.stage) &&
+             nir->info.stage != MESA_SHADER_FRAGMENT)
             regs = MIN2(regs, agx_max_registers_for_occupancy(1024));
       } else {
          regs = key->dev.emit_agx3d ? AGX3D_NUM_REGS : AGX3C_NUM_REGS;
@@ -22397,11 +24253,17 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
             regs = MIN2(regs, agx_max_registers_for_occupancy(threads));
          }
       }
-      /* RA's ray-traversal compute budget applies to AGX3C only. */
+      /* Mirror RA's ray-traversal compute register cap in LICM so loop
+       * hoisting does not push pressure past the RT occupancy budget. */
       const bool cap_rt_compute =
          key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
          nir->info.stage == MESA_SHADER_COMPUTE && !key->is_helper &&
          (nir->info.ray_queries != 0 || uses_scs);
+      if (is_agx3b && nir->info.stage == MESA_SHADER_COMPUTE &&
+          !key->is_helper && key->has_scratch &&
+          (nir->info.ray_queries != 0 || uses_scs)) {
+         regs = MIN2(regs, AGX_AGX3B_RT_REGISTER_BUDGET);
+      }
       if (key->is_helper)
          regs = MIN2(regs, 32);
 
@@ -22423,19 +24285,24 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       if (is_agx3) {
          NIR_PASS(post_opt_progress, nir,
                   agx_nir_reassociate_loop_invariant_eq);
-         /* Gate loop sinking to AGX3B compute shaders: on AGX3C
-          * already-spilling matmul loops it can increase spill/fill traffic
-          * without improving occupancy. */
-         if (is_agx3b && mesa_shader_stage_is_compute(nir->info.stage)) {
+         /* Gate loop sinking to AGX3B compute, fragment and vertex shaders: on
+          * AGX3C already-spilling matmul loops it can increase spill/fill
+          * traffic without improving occupancy. */
+         if (is_agx3b &&
+             (mesa_shader_stage_is_compute(nir->info.stage) ||
+              nir->info.stage == MESA_SHADER_FRAGMENT ||
+              nir->info.stage == MESA_SHADER_VERTEX)) {
             bool sunk = false;
-            NIR_PASS(sunk, nir, agx_nir_opt_sink_past_loops);
+            NIR_PASS(sunk, nir, agx_nir_opt_sink_past_loops_for_encoding,
+                     key->dev.encoding);
             if (sunk) {
                post_opt_progress = true;
                NIR_PASS(_, nir, nir_opt_dce);
             }
          }
       }
-      NIR_PASS(post_opt_progress, nir, agx_nir_opt_licm, regs, cap_rt_compute);
+      NIR_PASS(post_opt_progress, nir, agx_nir_opt_licm_for_encoding,
+               key->dev.encoding, regs, cap_rt_compute);
    } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
               nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
               !key->is_helper) {
@@ -22447,12 +24314,16 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
                   agx_max_registers_for_occupancy(threads));
    }
 
-   if (is_agx3 && !key->dev.emit_agx3d && post_has_loops)
+   const bool agx2_compute_post =
+      key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+      mesa_shader_stage_is_compute(nir->info.stage) && !nir->info.ray_queries;
+   if (((is_agx3 && !key->dev.emit_agx3d) || agx2_compute_post) &&
+       post_has_loops)
       NIR_PASS(post_opt_progress, nir, agx_nir_hoist_loop_invariant_guard_bits);
 
-   if (is_agx3) {
+   if (is_agx3 || agx2_compute_post) {
       NIR_PASS(post_opt_progress, nir, agx_nir_opt_bitfield_slices);
-      if (nir->info.shared_size > 0)
+      if (is_agx3 && nir->info.shared_size > 0)
          NIR_PASS(post_opt_progress, nir, agx_nir_opt_shared_byte_offsets);
       bool cse_progress = false;
       NIR_PASS(cse_progress, nir, nir_opt_cse);
@@ -22465,8 +24336,24 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    if (canonical_minmax_progress)
       NIR_PASS(_, nir, nir_opt_dce);
 
+   if (is_agx3 && !key->dev.emit_agx3d) {
+      bool fmulz_abs_min_progress = false;
+      NIR_PASS(fmulz_abs_min_progress, nir, agx_nir_opt_fmulz_abs_min);
+      if (fmulz_abs_min_progress)
+         NIR_PASS(_, nir, nir_opt_dce);
+   }
+
+   if (is_agx3 && !key->dev.emit_agx3d) {
+      bool fminmax_neg_progress = false;
+      NIR_PASS(fminmax_neg_progress, nir, agx_nir_opt_fminmax_neg);
+      if (fminmax_neg_progress)
+         NIR_PASS(_, nir, nir_opt_dce);
+   }
+
    /* G18G (emit_agx3d) is gated out until verified on G18G hardware. */
-   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d) {
+   if ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+        key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+       !key->dev.emit_agx3d) {
       bool u8_hsum = false;
       NIR_PASS(u8_hsum, nir, agx_nir_opt_u8x4_hsum);
       if (u8_hsum) {
@@ -22475,18 +24362,24 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
-   if ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-       !key->dev.emit_agx3d) {
+   if (((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+         key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+        !key->dev.emit_agx3d) ||
+       agx2_compute_post) {
       bool forward_merged = false;
       NIR_PASS(forward_merged, nir, agx_nir_opt_forward_merge_loads);
       if (forward_merged)
          NIR_PASS(_, nir, nir_opt_dce);
 
-      if (mesa_shader_stage_is_compute(nir->info.stage)) {
+      if (mesa_shader_stage_is_compute(nir->info.stage) ||
+          (key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+           !key->is_helper && !nir->info.internal &&
+           (nir->info.stage == MESA_SHADER_FRAGMENT ||
+            nir->info.stage == MESA_SHADER_VERTEX))) {
          bool guarded_sel = false;
          NIR_PASS(guarded_sel, nir, agx_nir_opt_guard_selected_loads);
          if (guarded_sel) {
+            NIR_PASS(_, nir, nir_opt_if_merge);
             NIR_PASS(_, nir, nir_opt_dce);
             nir_divergence_analysis(nir);
          }
@@ -22598,11 +24491,11 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
        key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
       !key->dev.emit_agx3d;
 
-   if (agx3_native_compute &&
+   if ((agx3_native_compute || agx2_compute_post) &&
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
        !key->secondary) {
       bool reduced = false;
-      if (nir->info.shared_size)
+      if (agx3_native_compute && nir->info.shared_size)
          NIR_PASS(reduced, nir, agx_nir_opt_shared_tree_reduce);
       bool sunk = false;
       NIR_PASS(sunk, nir, agx_nir_opt_sink_single_lane_select);
@@ -22612,24 +24505,28 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
-   if (agx3_native_compute &&
+   if ((agx3_native_compute || agx2_compute_post) &&
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
        nir->info.shared_size && !key->secondary) {
       /* Match 32x32 FP32 shared-memory GEMM tiles whose K-chain ffmads carry
        * no float-math-control bits (no NoContraction, no FPFastMathMode
        * lacking AllowReassoc/AllowContract, and no float-controls execution
        * mode) and lower them to AGX3 f32matmad8x8 matrix operations. */
-      struct agx_gemm_match gemm;
-      if (agx_nir_match_gemm(nir, &gemm))
-         NIR_PASS(_, nir, agx_nir_lower_gemm, &gemm);
+      if (agx3_native_compute) {
+         struct agx_gemm_match gemm;
+         if (agx_nir_match_gemm(nir, &gemm))
+            NIR_PASS(_, nir, agx_nir_lower_gemm, &gemm);
+      }
 
       NIR_PASS(_, nir, agx_nir_opt_shared_flat_phase_cse);
 
-      bool packed = false;
-      NIR_PASS(packed, nir, agx_nir_opt_shared_vec2);
-      if (packed) {
-         NIR_PASS(_, nir, nir_opt_dce);
-         nir_divergence_analysis(nir);
+      if (agx3_native_compute) {
+         bool packed = false;
+         NIR_PASS(packed, nir, agx_nir_opt_shared_vec2);
+         if (packed) {
+            NIR_PASS(_, nir, nir_opt_dce);
+            nir_divergence_analysis(nir);
+         }
       }
    }
 
@@ -22853,9 +24750,10 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       const struct agx_shader_key saved_key = *key;
       const unsigned saved_size = binary.size;
       bool folded_shifted_half = false;
-      bool compiled = agx_compile_function_nir(nir, impl, key, &binary,
-                                               &out->info, &offset, 0, false, opt_select_shifted_half,
-                                               &folded_shifted_half);
+      bool compiled = agx_compile_function(nir, impl, key, &binary,
+                                           &out->info, &offset,
+                                           opt_select_shifted_half,
+                                           &folded_shifted_half);
 
       /* Outside AGX3B the shifted-half fold commits without a speculative pack
        * check. If a packer refuses the folded function, retry without the fold
@@ -22867,9 +24765,8 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          out->info = saved_info;
          *key = saved_key;
          binary.size = saved_size;
-         compiled = agx_compile_function_nir(nir, impl, key, &binary,
-                                             &out->info, &offset, 0, false,
-                                             false, NULL);
+         compiled = agx_compile_function(nir, impl, key, &binary,
+                                         &out->info, &offset, false, NULL);
       }
 
 
@@ -23018,6 +24915,42 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    return true;
 }
 
+/* When a narrower (or un-unrolled) AGX3B compile uses the same nr_gprs as the
+ * wider unroll (same occupancy and Dynamic Caching register footprint), trading
+ * away runtime loop unrolling only pays if it either eliminates RA spilling
+ * altogether, or reduces RA spills inside an innermost loop (the loops runtime
+ * unrolling transforms) alongside a smaller spill frame (so merely duplicating
+ * an existing loop-body spill across unrolled iterations does not defeat
+ * unrolling). Cold spills outside innermost loops -- e.g. evicting outer values
+ * across spill-free unrolled inner loops -- are the allocator trading cold
+ * traffic to keep the hot unrolled loops spill-free. */
+bool
+agx_unroll_tie_prefers_narrower(const struct agx_shader_info *base,
+                                const struct agx_shader_info *cand)
+{
+   if (!base || !cand)
+      return false;
+
+   const unsigned base_spills = base->ra_spill_ops;
+   const unsigned cand_spills = cand->ra_spill_ops;
+   const unsigned base_scratch = base->ra_spill_bytes;
+   const unsigned cand_scratch = cand->ra_spill_bytes;
+
+   if (cand_spills > base_spills || cand_scratch > base_scratch)
+      return false;
+
+   if ((base_spills > 0 || base_scratch > 0) &&
+       cand_spills == 0 && cand_scratch == 0)
+      return true;
+
+   if (base->innermost_loop_ra_spill_ops > 0 &&
+       cand->innermost_loop_ra_spill_ops < base->innermost_loop_ra_spill_ops &&
+       (cand->innermost_loop_ra_spill_ops == 0 || cand_scratch < base_scratch))
+      return true;
+
+   return false;
+}
+
 /* M5 unrolls short run-time-counted loops by up to 8 (see agx_optimize_nir).
  * More iterations per test never pays for fewer resident threads: when the
  * wider unroll leaves the shader below the occupancy of a register-light
@@ -23036,14 +24969,17 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
    if (post_opt_nir_out)
       *post_opt_nir_out = NULL;
    const unsigned factor = 8;
-   const bool agx3_native =
-      (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-      !key->dev.emit_agx3d;
-   if (!agx3_native || !agx_nir_has_loop(nir)) {
+   const bool unroll_choice =
+      ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+        key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+       !key->dev.emit_agx3d) ||
+      (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+       mesa_shader_stage_is_compute(nir->info.stage) &&
+       !nir->info.ray_queries);
+   if (!unroll_choice || !agx_nir_has_loop(nir)) {
       bool ok = agx_compile_shader_nir_internal(
          nir, key, out, pre_preamble_blob, post_opt_nir_out, false, false,
-         false, false, agx3_native ? factor : 4, NULL, opt_select_shifted_half,
+         false, false, unroll_choice ? factor : 4, NULL, opt_select_shifted_half,
          shifted_index, shifted_index_fired);
       if (!ok && post_opt_nir_out && *post_opt_nir_out) {
          ralloc_free(*post_opt_nir_out);
@@ -23091,7 +25027,9 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
       if (narrow_ok &&
           (narrow_occ > first ||
            (agx3b_over_half && narrow_occ >= first &&
-            (!ok || narrow.info.nr_gprs < out->info.nr_gprs)))) {
+            (!ok || narrow.info.nr_gprs < out->info.nr_gprs ||
+             (narrow.info.nr_gprs == out->info.nr_gprs &&
+              agx_unroll_tie_prefers_narrower(&out->info, &narrow.info)))))) {
          if (ok)
             free(out->binary);
          *out = narrow;
@@ -23133,7 +25071,9 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
              post_opt_nir_out ? &compact_post_opt : NULL, false, false, false,
              false, 1, NULL, opt_select_shifted_half, shifted_index,
              shifted_index_fired) &&
-          (!ok || compact.info.nr_gprs < out->info.nr_gprs)) {
+          (!ok || compact.info.nr_gprs < out->info.nr_gprs ||
+           (compact.info.nr_gprs == out->info.nr_gprs &&
+            agx_unroll_tie_prefers_narrower(&out->info, &compact.info)))) {
          if (ok)
             free(out->binary);
          *out = compact;
