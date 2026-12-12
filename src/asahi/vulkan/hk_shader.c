@@ -12621,7 +12621,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       .set_layout_count = set_layout_count,
       .set_layouts = set_layouts,
    };
-   if (agx_chip_native_or_m5(dev->dev.chip) &&
+   if (agx_chip_agx3_path(dev->dev.chip) &&
        agx_chip_sampler_has_lod_bias(dev->dev.chip)) {
       const struct hk_sampler_bias_lookup lookup = {
          .known = hk_immutable_sampler_bias,
