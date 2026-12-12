@@ -24,7 +24,7 @@ libasahi_noop_drm_shim = shared_library(
     'agx_vdm_tessellate_core.c',
   ),
   include_directories: [inc_include, inc_src, inc_asahi],
-  dependencies: [dep_drm_shim, dep_valgrind],
+  dependencies: [dep_drm_shim, dep_valgrind, idep_agx_pack],
   link_with : [libagx3b_disasm],
   gnu_symbol_visibility : 'hidden',
   install : true,
