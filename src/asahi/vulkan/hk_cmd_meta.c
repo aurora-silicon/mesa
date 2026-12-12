@@ -8648,7 +8648,7 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
                              const VkCopyImageInfo2 *info)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_native_or_m5(dev->dev.chip) || info->regionCount == 0 ||
+   if (!agx_chip_agx3_path(dev->dev.chip) || info->regionCount == 0 ||
        src->vk.image_type != dst->vk.image_type ||
        src->vk.samples != dst->vk.samples ||
        src->vk.mip_levels != dst->vk.mip_levels ||
