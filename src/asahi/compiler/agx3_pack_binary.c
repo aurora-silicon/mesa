@@ -14552,7 +14552,17 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
           * slot8, waiting for the intersect/continue engine on that slot. */
          if (enc == AGX_ISA_ENCODING_AGX3C && I->scs_rt_completion)
             e->preferred_slot = 8;
-         e->latches_srcs = agx_is_texture_publication(I);
+         /* An AGX3B vertex spill uses a scoreboarded COPY. Keep its
+          * source live until completion so a following ballot or other
+          * instruction cannot overwrite the source before COPY reads it.
+          */
+         const bool late_spill_copy =
+            enc == AGX_ISA_ENCODING_AGX3B &&
+            ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
+            I->op == AGX_OPCODE_STACK_STORE && I->nr_srcs == 2 &&
+            I->src[1].type == AGX_INDEX_IMMEDIATE &&
+            !agx3_dynamic_stack_store(I);
+         e->latches_srcs = agx_is_texture_publication(I) || late_spill_copy;
          /* A write to memory must not overtake an image load issued before
           * it that the write may alias. A multisampled imageLoad of sample 2
           * followed at once by an imageStore to sample 2 (the store's data
