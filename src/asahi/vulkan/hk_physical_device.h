@@ -75,6 +75,12 @@ struct hk_physical_device {
    uint64_t sysmem;
    float sysmem_heap_percent;
 
+   struct {
+      simple_mtx_t lock;
+      int64_t when_ns;
+      uint64_t available;
+   } budget_sample;
+
    struct hk_queue_family queue_families[3];
    uint8_t queue_family_count;
 
@@ -88,6 +94,10 @@ struct hk_physical_device {
    const struct vk_sync_type *sync_types[2];
 
    simple_mtx_t debug_compile_lock;
+
+   /* Lazily initialized NIR library for software FP64 lowering. */
+   struct nir_shader *float64_shader;
+   simple_mtx_t float64_lock;
 
    /* Whether any [SU]SCALED format has sampled-image (or input-attachment)
     * features. Only then can a valid application descriptor carry a nonzero
