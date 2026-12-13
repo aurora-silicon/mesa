@@ -859,6 +859,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->pending_ssbo_image_flush = false;
          cs->has_unflushed_xfer_write = false;
          cs->pending_xfer_visibility_flush = false;
+         cs->pending_xfer_requires_global_store = false;
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
          cs->memory_flush_end = memory_scope ? cs->current : NULL;
@@ -878,6 +879,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->pending_ssbo_image_flush = false;
       cs->has_unflushed_xfer_write = false;
       cs->pending_xfer_visibility_flush = false;
+      cs->pending_xfer_requires_global_store = false;
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       cs->memory_flush_end = memory_scope ? cs->current : NULL;
@@ -1004,6 +1006,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->pending_ssbo_image_flush = false;
    cs->has_unflushed_xfer_write = false;
    cs->pending_xfer_visibility_flush = false;
+   cs->pending_xfer_requires_global_store = false;
    if (barrier_pending || flush_pending) {
       hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
       hk_cdm_cache_flush(dev, cs);
@@ -2235,6 +2238,8 @@ __attribute__((hot)) static bool
 hk_agx3_shader_writes_images_for_cdm(const struct hk_cmd_buffer *cmd,
                                      const struct hk_shader *s)
 {
+   if (cmd->in_meta && cmd->state.xfer_global_store_recording)
+      return false;
    return cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
           s->info.writes_images || s->b.info.uses_ray_traversal;
 }
@@ -2243,8 +2248,12 @@ void
 hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                 bool needs_flush, bool writes_images)
 {
+   const bool xfer_can_skip =
+      cmd->state.xfer_upload_recording &&
+      (!cs->pending_xfer_requires_global_store ||
+       cmd->state.xfer_global_store_recording);
    const bool flush_xfer =
-      cs->pending_xfer_visibility_flush && !cmd->state.xfer_upload_recording;
+      cs->pending_xfer_visibility_flush && !xfer_can_skip;
    if (flush_xfer ||
        (needs_flush && (cs->current == cs->pending_ssbo_barrier_end ||
                         cs->pending_ssbo_image_flush))) {
@@ -2258,6 +2267,7 @@ hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_cdm_note_alias_site(cmd, cs);
       cs->pending_ssbo_image_flush = false;
       cs->pending_xfer_visibility_flush = false;
+      cs->pending_xfer_requires_global_store = false;
    }
    if (writes_images && cs == cmd->current_cs.cs)
       cmd->state.cs.cdm_stream_has_images = true;
@@ -2416,7 +2426,8 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                     : grid.count[1] != 1 || prog->b.workgroup.y != 1 ? 2 : 1,
    };
 
-   hk_agx3_prepare_cdm_dispatch(cmd, cs, true);
+   hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, true,
+                                   !cmd->state.xfer_global_store_recording);
    hk_ensure_cs_has_space(cmd, cs, 0x2000);
    struct agx3_compute_dispatch_sink sink = {
       .data = (uint8_t *)cs->current,
@@ -8044,6 +8055,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
 
    if (unlikely(!fast->valid || (baseGroupX | baseGroupY | baseGroupZ) != 0 ||
                 cmd->in_meta || cmd->copy_pending.batch.count ||
+                cmd->tiled_upload_pending.count ||
                 cmd->state.conditional.active ||
                 cmd->state.deferred_clear_count != 0 ||
                 cmd->state.pending_z_store.cs != NULL ||

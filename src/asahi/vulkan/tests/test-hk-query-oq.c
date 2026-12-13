@@ -62,6 +62,13 @@ hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+void
+hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   abort();
+}
+
 /* hk_cmd_buffer_get_cs_general() serves every stream slot; fixtures never
  * open a graphics or pre-graphics stream through it. */
 void

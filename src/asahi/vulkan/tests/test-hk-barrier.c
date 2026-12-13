@@ -1179,6 +1179,46 @@ test_compute_stream_ssbo(void)
    dep.pImageMemoryBarriers = &ib;
    check("compute_stream_ssbo: image barrier present rejected",
          hk_dependency_is_compute_stream_ssbo(&dep), 0);
+
+   /* allow_all_commands admits ALL_COMMANDS + MEMORY_READ/MEMORY_WRITE while
+    * still rejecting HOST, DESCRIPTOR_BUFFER_READ_BIT_EXT, and image barriers. */
+   VkMemoryBarrier2 ac = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .dstAccessMask =
+         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+   };
+   VkDependencyInfo ac_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &ac,
+   };
+   check("compute_stream_ssbo_ex: ALL_COMMANDS+MEMORY_RW rejected by default",
+         hk_dependency_is_compute_stream_ssbo(&ac_dep), 0);
+   check("compute_stream_ssbo_ex: ALL_COMMANDS+MEMORY_RW admitted when enabled",
+         hk_dependency_is_compute_stream_ssbo_ex(&ac_dep, true), 1);
+
+   ac.dstStageMask =
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+   check("compute_stream_ssbo_ex: HOST stage still rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(&ac_dep, true), 0);
+
+   ac.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   ac.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+   check("compute_stream_ssbo_ex: HOST_READ still rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(&ac_dep, true), 0);
+
+   ac.dstAccessMask = VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+   check("compute_stream_ssbo_ex: DESCRIPTOR_BUFFER_READ still rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(&ac_dep, true), 0);
+
+   ac.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+   ac_dep.imageMemoryBarrierCount = 1;
+   ac_dep.pImageMemoryBarriers = &ib;
+   check("compute_stream_ssbo_ex: image barrier still rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(&ac_dep, true), 0);
 }
 
 static void
@@ -1286,6 +1326,46 @@ test_deferrable_xfer_visibility(void)
    /* Empty-source-only barrier without a transfer visibility entry returns false. */
    dep.pImageMemoryBarriers = &batch[1];
    check("empty-source-only barrier has no transfer visibility to defer", hk_dependency_is_deferrable_xfer_visibility(&dep), 0);
+
+   /* Coherent global-store transfer barrier predicate checks. */
+   VkMemoryBarrier2 xfer_all_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+                      VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                       VK_ACCESS_2_MEMORY_READ_BIT |
+                       VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                       VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   VkImageMemoryBarrier2 undef_ib = batch[1];
+   undef_ib.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   undef_ib.srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+   VkDependencyInfo coh_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &xfer_all_mb,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &undef_ib,
+   };
+   check("coherent_xfer: ALL_COMMANDS/MEMORY_RW + UNDEFINED->TRANSFER_DST admitted",
+         hk_dependency_is_coherent_xfer_barrier(&coh_dep), 1);
+
+   undef_ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+   check("coherent_xfer: transition into TRANSFER_SRC_OPTIMAL rejected",
+         hk_dependency_is_coherent_xfer_barrier(&coh_dep), 0);
+   undef_ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+
+   xfer_all_mb.srcStageMask |= VK_PIPELINE_STAGE_2_HOST_BIT;
+   check("coherent_xfer: HOST src stage rejected",
+         hk_dependency_is_coherent_xfer_barrier(&coh_dep), 0);
+   xfer_all_mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+   xfer_all_mb.dstAccessMask |= VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+   check("coherent_xfer: DESCRIPTOR_BUFFER_READ rejected",
+         hk_dependency_is_coherent_xfer_barrier(&coh_dep), 0);
 }
 
 int

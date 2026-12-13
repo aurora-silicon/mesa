@@ -2321,6 +2321,14 @@ struct hk_cs {
     * before the first non-upload dispatch or at stream close. */
    bool pending_xfer_visibility_flush;
 
+   /* AGX3 CDM: set alongside pending_xfer_visibility_flush when a transfer
+    * barrier carried TRANSFER/ALL_COMMANDS/MEMORY_RW accesses (keeping the
+    * weak 0x60000160 ordering barrier without overlap). Only coherent
+    * global-store transfers (xfer_global_store_recording) may proceed before
+    * materializing the strong flush; PBE transfers, texture consumers, app
+    * compute dispatches, and stream close flush immediately. */
+   bool pending_xfer_requires_global_store;
+
    /* AGX3 CDM: the value of current just after a strong flush that also has
     * memory scope (AGX3_CDM_BARRIER_FLUSH_MEMORY): on G17P and M5 the
     * flushes hk_cdm_visibility_flush() asks for, and on M5 also the driver's
@@ -3198,6 +3206,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_ssbo_image_flush = false;
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
+      a->pending_xfer_requires_global_store = false;
    } else {
       void *link_end =
          hk_cmd_buffer_emit_cs_jump(a->cmd, a->current, b->addr, false);
@@ -3216,6 +3225,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_ssbo_image_flush = false;
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
+      a->pending_xfer_requires_global_store = false;
    }
 
    a->alias_sites += b->alias_sites;
@@ -3557,6 +3567,56 @@ struct hk_copy_pending {
    bool crossed_barrier;
 };
 
+/* Consecutive tiled CopyBufferToImage regions dispatched together
+ * (hk_cmd_meta.c). The 64-byte GPU descriptor entries live in
+ * hk_cmd_buffer::tiled_upload_regions and are uploaded as one table when the
+ * batch is flushed. */
+#define HK_TILED_UPLOAD_BATCH_REGIONS 256
+#define HK_TILED_UPLOAD_BATCH_MAX_GROUPS 65535u
+
+struct hk_tiled_upload_region {
+   uint64_t src;
+   uint64_t dst;
+   uint32_t src_pitch_B;
+   uint32_t x0;
+   uint32_t y0;
+   uint32_t width;
+   uint32_t height;
+   uint32_t tiles_per_row;
+   uint32_t tile_x0;
+   uint32_t tile_y0;
+   /* tile_w_log2 | (tile_h_log2 << 8) | (groups_x_log2 << 16) */
+   uint32_t tile_cfg;
+   uint32_t wg_start;
+   uint32_t tiles_x;
+   /* 0 when tiles_x == 1, else ceil(2^32 / tiles_x) for exact 16-bit udiv. */
+   uint32_t tiles_x_rcp;
+};
+
+struct hk_tiled_upload_attach {
+   uint64_t base_dst;
+   uint64_t size_B;
+   uint32_t src_span_B;
+   uint32_t dst_span_B;
+};
+
+struct hk_tiled_upload_pending {
+   uint32_t count;
+   uint32_t groups;
+   uint32_t block_B;
+   uint64_t img_bloom;
+   uint64_t dst_lo;
+   uint64_t dst_hi;
+   uint64_t src_lo;
+   uint64_t src_hi;
+   VkPipelineStageFlags2 crossed_dst_stages;
+   VkAccessFlags2 crossed_dst_access;
+   bool dst_valid;
+   bool src_valid;
+   bool single_address_ok;
+   bool crossed_barrier;
+};
+
 struct hk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -3737,6 +3797,7 @@ struct hk_cmd_buffer {
       /* Scoped around pure Buffer->Image transfer uploads so consecutive
        * independent uploads can skip a deferred TRANSFER -> non-TRANSFER flush. */
       bool xfer_upload_recording;
+      bool xfer_global_store_recording;
 
       /* Render stream holding unstamped inline occlusion availability records
        * (cs->oq_pending). Cleared by hk_flush_oq_pending() or
@@ -3938,6 +3999,12 @@ struct hk_cmd_buffer {
    struct hk_copy_pending copy_pending;
    /* HK_COPY_BATCH_REGIONS entries, allocated on the first batched copy. */
    struct hk_copy_region *copy_regions;
+
+   /* Tiled CopyBufferToImage regions queued across consecutive calls or
+    * multi-region uploads (hk_cmd_meta.c). */
+   struct hk_tiled_upload_pending tiled_upload_pending;
+   struct hk_tiled_upload_region *tiled_upload_regions;
+   struct hk_tiled_upload_attach *tiled_upload_attach;
 
    /* Owned BOs and retained references needed by recorded commands. */
    struct util_dynarray large_bos;
@@ -4600,12 +4667,29 @@ void hk_flush_deferred_clears_why(struct hk_cmd_buffer *cmd, const char *why);
  * Called on entry to every command that is not such a copy and may record
  * work or a dependency, before it changes any state. */
 void hk_copy_pending_flush(struct hk_cmd_buffer *cmd);
+void hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd);
+
+static inline void
+hk_copy_pending_drain_buffers(struct hk_cmd_buffer *cmd)
+{
+   if (unlikely(cmd->copy_pending.batch.count))
+      hk_copy_pending_flush(cmd);
+}
+
+static inline void
+hk_tiled_upload_pending_drain(struct hk_cmd_buffer *cmd)
+{
+   if (unlikely(cmd->tiled_upload_pending.count))
+      hk_tiled_upload_pending_flush(cmd);
+}
 
 static inline void
 hk_copy_pending_drain(struct hk_cmd_buffer *cmd)
 {
    if (unlikely(cmd->copy_pending.batch.count))
       hk_copy_pending_flush(cmd);
+   if (unlikely(cmd->tiled_upload_pending.count))
+      hk_tiled_upload_pending_flush(cmd);
 }
 
 /* A dependency that only orders transfer commands among themselves keeps
