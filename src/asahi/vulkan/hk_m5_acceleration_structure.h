@@ -1,17 +1,18 @@
 #pragma once
 #include "hk_acceleration_structure.h"
 
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_m5_backend_BuildAccelerationStructuresKHR(
-   VkDevice _device, VkDeferredOperationKHR deferredOperation,
-   uint32_t infoCount,
-   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
-   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos);
 VKAPI_ATTR void VKAPI_CALL
 hk_m5_backend_CmdBuildAccelerationStructuresKHR(
    VkCommandBuffer commandBuffer, uint32_t infoCount,
    const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
    const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos);
+VKAPI_ATTR void VKAPI_CALL
+hk_m5_backend_CmdBuildAccelerationStructuresIndirectKHR(
+   VkCommandBuffer commandBuffer, uint32_t infoCount,
+   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
+   const VkDeviceAddress *pIndirectDeviceAddresses,
+   const uint32_t *pIndirectStrides,
+   const uint32_t *const *ppMaxPrimitiveCounts);
 VKAPI_ATTR void VKAPI_CALL
 hk_m5_backend_CmdCopyAccelerationStructureKHR(
    VkCommandBuffer commandBuffer, const VkCopyAccelerationStructureInfoKHR *info);
@@ -24,18 +25,6 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
    VkCommandBuffer commandBuffer,
    const VkCopyMemoryToAccelerationStructureInfoKHR *info);
 VKAPI_ATTR VkResult VKAPI_CALL
-hk_m5_backend_CopyAccelerationStructureKHR(VkDevice _device,
-                                VkDeferredOperationKHR deferredOperation,
-                                const VkCopyAccelerationStructureInfoKHR *pInfo);
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_m5_backend_CopyAccelerationStructureToMemoryKHR(
-   VkDevice _device, VkDeferredOperationKHR deferredOperation,
-   const VkCopyAccelerationStructureToMemoryInfoKHR *pInfo);
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_m5_backend_CopyMemoryToAccelerationStructureKHR(
-   VkDevice _device, VkDeferredOperationKHR deferredOperation,
-   const VkCopyMemoryToAccelerationStructureInfoKHR *pInfo);
-VKAPI_ATTR VkResult VKAPI_CALL
 hk_m5_backend_CreateAccelerationStructureKHR(VkDevice device,
    const VkAccelerationStructureCreateInfoKHR *info,
    const VkAllocationCallbacks *alloc, VkAccelerationStructureKHR *out);
@@ -44,7 +33,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_m5_backend_CreateAccelerationStructure2KHR(
    const VkAllocationCallbacks *alloc, VkAccelerationStructureKHR *out);
 VkResult hk_m5_backend_register_as(VkDevice device,
                                    const VkAllocationCallbacks *alloc,
-                                   VkAccelerationStructureKHR *out);
+                                   VkAccelerationStructureKHR *out,
+                                   VkDeviceAddress replay_address);
 VKAPI_ATTR void VKAPI_CALL
 hk_m5_backend_DestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStructureKHR handle,
                                    const VkAllocationCallbacks *alloc);
@@ -61,11 +51,6 @@ VKAPI_ATTR void VKAPI_CALL
 hk_m5_backend_GetDeviceAccelerationStructureCompatibilityKHR(
    VkDevice _device, const VkAccelerationStructureVersionInfoKHR *pVersionInfo,
    VkAccelerationStructureCompatibilityKHR *pCompatibility);
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_m5_backend_WriteAccelerationStructuresPropertiesKHR(
-   VkDevice _device, uint32_t accelerationStructureCount,
-   const VkAccelerationStructureKHR *pAccelerationStructures,
-   VkQueryType queryType, size_t dataSize, void *pData, size_t stride);
 VkResult
 hk_m5_backend_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
                         const struct hk_agx3_plan_args *args,
@@ -96,6 +81,65 @@ hk_m5_update_barrier_info(void)
    return &dependency;
 }
 
+/* Match the phase numbers in agx3_m5_legacy_plan.comp. */
+enum hk_m5_plan_phase {
+   HK_M5_PLAN_INIT,
+   HK_M5_PLAN_LINK,
+   HK_M5_PLAN_CLASSIFY,
+   HK_M5_PLAN_EMIT,
+   HK_M5_PLAN_FINISH,
+   HK_M5_PLAN_EXPAND = 6,
+   HK_M5_PLAN_ADVANCE,
+   HK_M5_PLAN_DRAIN,
+   HK_M5_PLAN_PREFIX,
+};
+
+#define HK_M5_MAX_PARALLEL_WAVES 5
+
+struct hk_m5_plan_schedule {
+   uint8_t count;
+   uint8_t phase[3 + 2 * HK_M5_MAX_PARALLEL_WAVES];
+};
+
+/* Schedule each build independently. Round i of all schedules shares one
+ * barrier. The balanced BVH8 depth only determines how many waves to run
+ * in parallel. The final workgroup drains any remaining skewed subtrees.
+ */
+static inline struct hk_m5_plan_schedule
+hk_m5_schedule_plan(uint32_t leaves, bool fused, bool retained)
+{
+   struct hk_m5_plan_schedule s = {0};
+   s.phase[s.count++] = HK_M5_PLAN_INIT;
+   if (fused)
+      return s;
+
+   s.phase[s.count++] = HK_M5_PLAN_LINK;
+   if (retained) {
+      s.phase[s.count++] = HK_M5_PLAN_CLASSIFY;
+      s.phase[s.count++] = HK_M5_PLAN_EMIT;
+      s.phase[s.count++] = HK_M5_PLAN_FINISH;
+      return s;
+   }
+
+   /* One workgroup can process the first three frontiers (1, 8, 64). */
+   uint32_t capacity = 8 * 8 * 8;
+   if (leaves <= capacity) {
+      s.phase[s.count++] = HK_M5_PLAN_DRAIN;
+      return s;
+   }
+
+   s.phase[s.count++] = HK_M5_PLAN_PREFIX;
+   for (unsigned w = 0; w < HK_M5_MAX_PARALLEL_WAVES; w++) {
+      s.phase[s.count++] = HK_M5_PLAN_EXPAND;
+      capacity *= 8;
+      if (capacity >= leaves || w + 1 == HK_M5_MAX_PARALLEL_WAVES)
+         break;
+      s.phase[s.count++] = HK_M5_PLAN_ADVANCE;
+   }
+   s.phase[s.count++] = HK_M5_PLAN_DRAIN;
+   return s;
+}
+
 enum hk_m5_direct_refit_mode {
    HK_M5_DIRECT_REFIT_GENERIC,
    HK_M5_DIRECT_REFIT_F32,
@@ -110,7 +154,7 @@ struct hk_m5_direct_refit_batch {
 
 uint32_t hk_m5_partition_updates(
    const struct vk_acceleration_structure_build_state *states,
-   uint32_t *order, uint32_t count, uint32_t *bottom,
+   uint32_t *order, uint32_t count,
    struct hk_m5_direct_refit_batch direct[HK_M5_DIRECT_REFIT_MODE_COUNT]);
 void
 hk_m5_native_build_config(VkDevice device,

@@ -557,6 +557,53 @@ TEST(PressureCSE, BoundedCapHandlesMemoryOpsAndDemandCeiling)
    ralloc_free(mem);
 }
 
+static agx_index
+test_vec(agx_builder *b, enum agx_size size, unsigned n, uint32_t base)
+{
+   agx_index v = agx_vec_temp(b->shader, size, n);
+   agx_instr *collect = agx_collect_to(b, v, n);
+   for (unsigned i = 0; i < n; ++i)
+      collect->src[i] = agx_mov_imm(b, agx_size_align_16(size) * 16, base + i);
+   return v;
+}
+
+/* Two accumulating matmad16_agx3 with the same accumulator each overwrite
+ * their own copy of it (agx_lower_agx3_matrix_sources()). The post-spill CSE
+ * must keep both copies: merged, the first matmad16 would overwrite a value
+ * the second one still reads, and RA refuses the shader (M5 J813,
+ * matrixmuladd_stride0 floate4m3_float32 tensorlayout). */
+TEST(PressureCSE, BoundedCapKeepsMatmad16AccumulatorCopies)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_index acc = test_vec(b, AGX_SIZE_32, 8, 0x100);
+   agx_index a0 = test_vec(b, AGX_SIZE_16, 8, 0x200);
+   agx_index a1 = test_vec(b, AGX_SIZE_16, 8, 0x300);
+   agx_index mb = test_vec(b, AGX_SIZE_16, 8, 0x400);
+
+   agx_index t0 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   agx_index t1 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   agx_mov_to(b, t0, acc);
+   agx_mov_to(b, t1, acc);
+   agx_index r0 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   agx_index r1 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   agx_instr *m0 = agx_matmad16_agx3_to(b, r0, a0, mb, t0, 0x11);
+   agx_instr *m1 = agx_matmad16_agx3_to(b, r1, a1, mb, t1, 0x11);
+   agx_unit_test(b, r0);
+   agx_unit_test(b, r1);
+
+   agx_opt_cse_bounded_cap(b->shader, 256);
+   EXPECT_FALSE(agx_is_equiv(m0->src[2], m1->src[2]));
+
+   unsigned copies = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      copies += I->op == AGX_OPCODE_MOV && I->src[0].type == AGX_INDEX_NORMAL &&
+                I->src[0].value == acc.value;
+   }
+   EXPECT_EQ(copies, 2u);
+   ralloc_free(mem);
+}
+
 TEST(PressureCSE, BoundedCapRespectsUniformWritesTexStagingAndMultiDest)
 {
    /* 1. uniforms_written blocks CSE of uniform reads, and staged texture-coord
@@ -733,5 +780,98 @@ TEST(PressureCSE, BoundedCapRespectsReservedRegisterBank)
          k_defs++;
    }
    EXPECT_EQ(k_defs, 2u);
+   ralloc_free(mem);
+}
+
+TEST(PressureCSE, DedupPhisCollapsesDuplicatesAndCascades)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *then1 = agx_test_block(b->shader);
+   agx_block *els1 = agx_test_block(b->shader);
+   agx_block *merge1 = agx_test_block(b->shader);
+   agx_block *els2 = agx_test_block(b->shader);
+   agx_block *merge2 = agx_test_block(b->shader);
+
+   agx_block_add_successor(entry, then1);
+   agx_block_add_successor(entry, els1);
+   agx_block_add_successor(then1, merge1);
+   agx_block_add_successor(els1, merge1);
+   agx_block_add_successor(merge1, els2);
+   agx_block_add_successor(merge1, merge2);
+   agx_block_add_successor(els2, merge2);
+
+   b->cursor = agx_after_block(els1);
+   agx_index x = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+   agx_index y = agx_mov(b, agx_uniform(2, AGX_SIZE_32));
+   agx_index h = agx_mov(b, agx_uniform(4, AGX_SIZE_16));
+
+   /* merge1 has two identical phi(undef, x), one distinct phi(undef, y), and a
+    * 16-bit phi(undef, h) that must remain distinct. */
+   b->cursor = agx_after_block(merge1);
+   agx_index p1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi1 = agx_phi_to(b, p1, 2);
+   phi1->src[0] = agx_undef(AGX_SIZE_32);
+   phi1->src[1] = x;
+
+   agx_index p2 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi2 = agx_phi_to(b, p2, 2);
+   phi2->src[0] = agx_undef(AGX_SIZE_32);
+   phi2->src[1] = x;
+
+   agx_index p3 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi3 = agx_phi_to(b, p3, 2);
+   phi3->src[0] = agx_undef(AGX_SIZE_32);
+   phi3->src[1] = y;
+
+   agx_index ph = agx_temp(b->shader, AGX_SIZE_16);
+   agx_instr *phih = agx_phi_to(b, ph, 2);
+   phih->src[0] = agx_undef(AGX_SIZE_16);
+   phih->src[1] = h;
+
+   /* merge2 cascades: q1 = phi(p1, z) and q2 = phi(p2, z) become identical once
+    * p2 collapses into p1. q3 = phi(p1, p2) becomes trivial -> p1! */
+   b->cursor = agx_after_block(els2);
+   agx_index z = agx_mov(b, agx_uniform(6, AGX_SIZE_32));
+
+   b->cursor = agx_after_block(merge2);
+   agx_index q1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *qphi1 = agx_phi_to(b, q1, 2);
+   qphi1->src[0] = p1;
+   qphi1->src[1] = z;
+
+   agx_index q2 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *qphi2 = agx_phi_to(b, q2, 2);
+   qphi2->src[0] = p2;
+   qphi2->src[1] = z;
+
+   agx_index q3 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *qphi3 = agx_phi_to(b, q3, 2);
+   qphi3->src[0] = p1;
+   qphi3->src[1] = p2;
+
+   agx_instr *u1 = agx_unit_test(b, q1);
+   agx_instr *u2 = agx_unit_test(b, q2);
+   agx_instr *u3 = agx_unit_test(b, q3);
+   agx_unit_test(b, p3);
+   agx_unit_test(b, ph);
+
+   EXPECT_TRUE(agx_opt_dedup_phis(b->shader));
+
+   unsigned merge1_phis = 0, merge2_phis = 0;
+   agx_foreach_phi_in_block(merge1, I)
+      merge1_phis++;
+   agx_foreach_phi_in_block(merge2, I)
+      merge2_phis++;
+
+   EXPECT_EQ(merge1_phis, 3u);
+   EXPECT_EQ(merge2_phis, 1u);
+   EXPECT_TRUE(agx_is_equiv(u1->src[0], q1));
+   EXPECT_TRUE(agx_is_equiv(u2->src[0], q1));
+   EXPECT_TRUE(agx_is_equiv(u3->src[0], p1));
+
+   /* Second call is a no-op fixpoint. */
+   EXPECT_FALSE(agx_opt_dedup_phis(b->shader));
    ralloc_free(mem);
 }

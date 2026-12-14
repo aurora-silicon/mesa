@@ -26,6 +26,7 @@
 
 #include "agx_bo.h"
 #include "agx_chip.h"
+#include "agx_chip_caps.h"
 #include "agx_drm_names.h"
 #include "agx_pack.h"
 #include "decode.h"
@@ -95,9 +96,15 @@ enum agx_dbg {
 
 /* Forward decl only, do not pull in all of NIR */
 struct nir_shader;
+struct agx_aurora_v2_state;
 
 #define BARRIER_RENDER  (1 << DRM_ASAHI_SUBQUEUE_RENDER)
 #define BARRIER_COMPUTE (1 << DRM_ASAHI_SUBQUEUE_COMPUTE)
+
+/* bo_bind failed after applying a prefix of the array. errno describes
+ * the failed ioctl, but the caller cannot retry the batch as a whole.
+ */
+#define AGX_BO_BIND_PARTIAL 1
 
 struct agx_submit_virt {
    uint32_t extres_count;
@@ -143,6 +150,11 @@ typedef struct {
 
 int agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t addr,
                 size_t size_B, uint64_t offset_B, uint32_t flags);
+int agx_bo_bind_with_guard(struct agx_device *dev, struct agx_bo *bo,
+                           struct agx_va *va, uint64_t addr, size_t size_B,
+                           uint64_t offset_B, uint32_t flags, bool is_ro);
+int agx_va_bind_zero_guard(struct agx_device *dev, struct agx_va *va,
+                           bool with_ro);
 
 int agx_bind_timestamps(struct agx_device *dev, struct agx_bo *bo,
                         uint32_t *handle);
@@ -199,6 +211,8 @@ struct agx_device {
 
    /* vdrm device */
    struct vdrm_device *vdrm;
+   /* Pure v2.0 UAPI state (drivers/gpu/drm/aurora, aurora_drm.h) */
+   struct agx_aurora_v2_state *aurora_v2;
    /* virtio: the host's count of failed commands (asahi_shmem::async_error),
     * NULL if the host doesn't publish it. */
    const uint32_t *async_errors;
@@ -320,6 +334,10 @@ struct agx_device {
       uint32_t next_unadvised;
    } bo_cache;
 
+   /* Optional frontend-wide counter of live (published, non-imported) BO
+    * bytes, shared by logical devices for VK_EXT_memory_budget accounting. */
+   p_atomic_uint64_t *live_bo_size_counter;
+
    struct agxdecode_ctx *agxdecode;
 
    /* Prepacked USC Sampler word to bind the txf sampler, used for
@@ -329,6 +347,9 @@ struct agx_device {
 
    /* Simplified device selection */
    enum agx_chip chip;
+
+   /* Cached per-ioctl VM_BIND cap once an oversized bind hits EINVAL. */
+   uint32_t vm_bind_limit;
 
    struct {
       uint64_t num;
@@ -579,6 +600,15 @@ agx_has_soft_fault(const struct agx_device *dev)
           !(dev->debug & AGX_DBG_NOSOFT);
 }
 
+static inline bool
+agx_va_needs_zero_guard(const struct agx_device *dev, const struct agx_va *va)
+{
+   return dev && va && !agx_has_soft_fault(dev) && dev->zero_bo &&
+          dev->guard_size > 0 && dev->zero_bo->size >= dev->guard_size &&
+          dev->ops.bo_bind && !(va->flags & AGX_VA_USC) &&
+          va->size_B > dev->guard_size;
+}
+
 /* The kernel refuses render commands on this device (for example G14 on GPU
  * firmware 27.2). It must not be offered for graphics, only for compute.
  */
@@ -684,15 +714,20 @@ uint32_t agx_create_command_queue_with_render_scs(struct agx_device *dev,
    enum drm_asahi_priority priority, const uint64_t layouts[2]);
 /* As agx_create_command_queue(), but submissions with output syncs may return
  * before they retire where the kernel offers that
- * (DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT); *async says whether the queue does.
- * The caller waits for those outputs before it reads anything the
- * submissions write. */
+ * (DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT); *async (when non-NULL) says whether
+ * the queue does. The caller waits for those outputs before it reads anything
+ * the submissions write. */
+uint32_t agx_create_async_command_queue_with_render_scs(
+   struct agx_device *dev, enum drm_asahi_priority priority,
+   const uint64_t layouts[2], bool *async);
 uint32_t agx_create_async_command_queue(struct agx_device *dev,
                                         enum drm_asahi_priority priority,
                                         bool *async);
 int agx_destroy_command_queue(struct agx_device *dev, uint32_t queue_id);
 bool agx_probe_high_priority(struct agx_device *dev);
 bool agx_device_vm_failed(struct agx_device *dev);
+const int32_t *agx_vm_status_word(struct agx_device *dev);
+bool agx_compute_ray_query(const struct agx_device *dev);
 
 int agx_import_sync_file(struct agx_device *dev, struct agx_bo *bo, int fd);
 int agx_export_sync_file(struct agx_device *dev, struct agx_bo *bo);
@@ -876,6 +911,24 @@ static inline bool
 agx_g18_compute_resources(const struct agx_device *dev)
 {
    return (dev->params.features & DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES) != 0;
+}
+
+/*
+ * Whether the kernel accepts the G18 render resource suffix
+ * (DRM_ASAHI_RENDER_G18_RESOURCES, struct drm_asahi_cmd_render_g18) for
+ * graphics shaders that use a thread-private scratch frame.
+ */
+static inline bool
+agx_g18_graphics_scratch(const struct agx_device *dev)
+{
+   return (dev->params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH) != 0;
+}
+
+static inline bool
+agx_has_descriptor_buffer(const struct agx_device *dev)
+{
+   return agx_chip_has_cap(dev->chip, AGX_CAP_DESCRIPTOR_BUFFER) &&
+          (dev->chip != AGX_CHIP_G18G || agx_g18_graphics_scratch(dev));
 }
 
 /* Size of the render command passed to the kernel. drm_asahi_cmd_render grew

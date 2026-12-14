@@ -226,6 +226,175 @@ test_cmd_pool_lifo_and_caps(void)
 }
 
 static void
+test_cmd_pool_multipool_sharing_and_bounds(void)
+{
+   /* Few-pool workloads keep full lock-free per-pool caps. */
+   for (uint32_t n = 1; n <= HK_CMD_POOL_SCALE_THRESHOLD; ++n) {
+      assert(hk_cmd_pool_scaled_max(HK_G17P_CMD_POOL_MAIN_BO_MAX, n) ==
+             HK_G17P_CMD_POOL_MAIN_BO_MAX);
+      assert(hk_cmd_pool_scaled_max(HK_CMD_POOL_BO_MAX, n) ==
+             HK_CMD_POOL_BO_MAX);
+   }
+
+   /* BO and span caps share the same curve, including on virtio (32). */
+   assert(hk_cmd_pool_scaled_max(256, 5) == 204);
+   assert(hk_cmd_pool_scaled_max(32, 5) == 25);
+   assert(hk_cmd_pool_scaled_max(256, 8) == 128);
+   assert(hk_cmd_pool_scaled_max(256, 32) == 32);
+   assert(hk_cmd_pool_scaled_max(32, 128) == 1);
+   assert(hk_cmd_pool_scaled_max(32, 129) == 0);
+   assert(hk_cmd_pool_scaled_max(256, 1024) == 1);
+   assert(hk_cmd_pool_scaled_max(256, 1025) == 0);
+
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+   hk_device_init_cmd_bos(&dev);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_CMD_DEVICE_MAIN_BO_MAX);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_ROOT) ==
+          HK_CMD_DEVICE_ROOT_BO_MAX);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_USC) ==
+          HK_CMD_DEVICE_USC_BO_MAX);
+
+   struct hk_cmd_pool pool_a, pool_b;
+   init_mock_pool(&pool_a, &dev);
+   init_mock_pool(&pool_b, &dev);
+   dev.num_cmd_pools = 1;
+
+   /* Pool A caches 4 BOs while num_cmd_pools <= threshold. */
+   struct agx_bo backings[16];
+   struct list_head bos;
+   list_inithead(&bos);
+   for (unsigned i = 0; i < 4; ++i) {
+      backings[i] = (struct agx_bo){ .refcnt = 2 };
+      struct hk_cmd_bo *bo = calloc(1, sizeof(*bo));
+      assert(bo);
+      bo->bo = &backings[i];
+      list_addtail(&bo->link, &bos);
+   }
+   hk_cmd_pool_free_bo_list(&pool_a, HK_CMD_BO_MAIN, &bos);
+   assert(pool_a.num_free_bos[HK_CMD_BO_MAIN] == 4);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 0);
+
+   /* When pool count grows high, freeing on Pool A trims its local cache and
+    * moves all idle standalone BOs into the shared device cache. */
+   dev.num_cmd_pools = 1025;
+   backings[4] = (struct agx_bo){ .refcnt = 2 };
+   struct hk_cmd_bo *bo_extra = calloc(1, sizeof(*bo_extra));
+   assert(bo_extra);
+   bo_extra->bo = &backings[4];
+   list_addtail(&bo_extra->link, &bos);
+   hk_cmd_pool_free_bo_list(&pool_a, HK_CMD_BO_MAIN, &bos);
+   assert(pool_a.num_free_bos[HK_CMD_BO_MAIN] == 0);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 5);
+
+   /* Pool B reuses the hottest warm BO directly from the shared device cache. */
+   struct hk_cmd_bo *reused = NULL;
+   assert(hk_cmd_pool_alloc_bo(&pool_b, HK_CMD_BO_MAIN, &reused) == VK_SUCCESS);
+   assert(reused == bo_extra);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 4);
+   struct hk_cmd_bo *second = NULL;
+   assert(hk_cmd_pool_alloc_bo(&pool_b, HK_CMD_BO_MAIN, &second) == VK_SUCCESS);
+   assert(second->bo == &backings[3]);
+   list_addtail(&second->link, &bos);
+   list_addtail(&reused->link, &bos);
+   hk_cmd_pool_free_bo_list(&pool_b, HK_CMD_BO_MAIN, &bos);
+   assert(pool_b.num_free_bos[HK_CMD_BO_MAIN] == 0);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 5);
+
+   /* CreateCommandPool / DestroyCommandPool track num_cmd_pools and drain
+    * dev->cmd_bos when the last live pool is destroyed (and TrimCommandPool
+    * drains it immediately). */
+   dev.num_cmd_pools = 0;
+   VkCommandPoolCreateInfo pool_ci = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+   };
+   VkCommandPool cp1 = VK_NULL_HANDLE, cp2 = VK_NULL_HANDLE;
+   assert(hk_CreateCommandPool(hk_device_to_handle(&dev), &pool_ci, NULL,
+                               &cp1) == VK_SUCCESS);
+   assert(hk_CreateCommandPool(hk_device_to_handle(&dev), &pool_ci, NULL,
+                               &cp2) == VK_SUCCESS);
+   assert(p_atomic_read(&dev.num_cmd_pools) == 2);
+   hk_DestroyCommandPool(hk_device_to_handle(&dev), cp1, NULL);
+   assert(p_atomic_read(&dev.num_cmd_pools) == 1);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 5);
+   hk_DestroyCommandPool(hk_device_to_handle(&dev), cp2, NULL);
+   assert(p_atomic_read(&dev.num_cmd_pools) == 0);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 0);
+   for (unsigned i = 0; i < 5; ++i)
+      assert(backings[i].refcnt == 1);
+
+   /* vkTrimCommandPool drains the shared device cache as well as the pool. */
+   assert(hk_CreateCommandPool(hk_device_to_handle(&dev), &pool_ci, NULL,
+                               &cp1) == VK_SUCCESS);
+   dev.num_cmd_pools = 1025;
+   backings[5] = (struct agx_bo){ .refcnt = 2 };
+   struct hk_cmd_bo *bo_trim = calloc(1, sizeof(*bo_trim));
+   assert(bo_trim);
+   bo_trim->bo = &backings[5];
+   list_addtail(&bo_trim->link, &bos);
+   hk_cmd_pool_free_bo_list(&pool_b, HK_CMD_BO_MAIN, &bos);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 1);
+   assert(hk_ResetCommandPool(hk_device_to_handle(&dev), cp1, 0) == VK_SUCCESS);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 1);
+   assert(hk_ResetCommandPool(hk_device_to_handle(&dev), cp1,
+                              VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) ==
+          VK_SUCCESS);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 0);
+   assert(backings[5].refcnt == 1);
+
+   backings[6] = (struct agx_bo){ .refcnt = 2 };
+   bo_trim = calloc(1, sizeof(*bo_trim));
+   assert(bo_trim);
+   bo_trim->bo = &backings[6];
+   list_addtail(&bo_trim->link, &bos);
+   hk_cmd_pool_free_bo_list(&pool_b, HK_CMD_BO_MAIN, &bos);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 1);
+   hk_TrimCommandPool(hk_device_to_handle(&dev), cp1, 0);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 0);
+   assert(backings[6].refcnt == 1);
+   dev.num_cmd_pools = 1;
+   hk_DestroyCommandPool(hk_device_to_handle(&dev), cp1, NULL);
+
+   /* Pushing past the device-wide USC cap destroys the overflow BOs. */
+   dev.num_cmd_pools = 1025;
+   const unsigned usc_total = HK_CMD_DEVICE_USC_BO_MAX + 5;
+   struct agx_bo *usc_backings = calloc(usc_total, sizeof(*usc_backings));
+   assert(usc_backings);
+   for (unsigned i = 0; i < usc_total; ++i) {
+      usc_backings[i].refcnt = 2;
+      struct hk_cmd_bo *bo = calloc(1, sizeof(*bo));
+      assert(bo);
+      bo->bo = &usc_backings[i];
+      list_addtail(&bo->link, &bos);
+   }
+   hk_cmd_pool_free_bo_list(&pool_b, HK_CMD_BO_USC, &bos);
+   assert(pool_b.num_free_bos[HK_CMD_BO_USC] == 0);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_USC] == HK_CMD_DEVICE_USC_BO_MAX);
+   /* When admission is limited, evict the five oldest BOs. */
+   for (unsigned i = 0; i < usc_total; ++i)
+      assert(usc_backings[i].refcnt == (i < 5 ? 1 : 2));
+
+   /* Device teardown destroys every remaining cached BO. */
+   hk_device_finish_cmd_bos(&dev);
+   for (unsigned i = 0; i < usc_total; ++i)
+      assert(usc_backings[i].refcnt == 1);
+   free(usc_backings);
+   finish_mock_device(&dev);
+
+   /* Virtio keeps the device-wide BO cache disabled. */
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, true);
+   hk_device_init_cmd_bos(&dev);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) == 0);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_ROOT) == 0);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_USC) == 0);
+   hk_device_finish_cmd_bos(&dev);
+   finish_mock_device(&dev);
+}
+
+static void
 test_hk_cs_warm_dynarrays(void)
 {
    struct hk_instance inst;
@@ -699,7 +868,8 @@ test_cmd_pending_pooling(void)
 }
 
 static bool
-image_compresses(enum agx_chip chip, const VkImageCreateInfo *info)
+image_plane_compresses(enum agx_chip chip, const VkImageCreateInfo *info,
+                       unsigned plane)
 {
    struct hk_instance inst;
    struct hk_physical_device pdev;
@@ -710,10 +880,17 @@ image_compresses(enum agx_chip chip, const VkImageCreateInfo *info)
    VkResult res = hk_CreateImage(hk_device_to_handle(&dev), info, NULL, &handle);
    assert(res == VK_SUCCESS);
    VK_FROM_HANDLE(hk_image, img, handle);
-   const bool compressed = img->planes[0].layout.compressed;
+   assert(plane < img->plane_count);
+   const bool compressed = img->planes[plane].layout.compressed;
    hk_DestroyImage(hk_device_to_handle(&dev), handle, NULL);
    finish_mock_device(&dev);
    return compressed;
+}
+
+static bool
+image_compresses(enum agx_chip chip, const VkImageCreateInfo *info)
+{
+   return image_plane_compresses(chip, info, 0);
 }
 
 static void
@@ -774,7 +951,38 @@ test_compression_admission(void)
       VkImageCreateInfo rgba8 = r8;
       rgba8.format = VK_FORMAT_R8G8B8A8_UNORM;
       assert(!image_compresses(all_gens[g], &rgba8));
+
+      /* Disjoint images (multi-plane YCbCr planes and single-plane images
+       * aliasing a plane via ALIAS_BIT | DISJOINT_BIT) stay plain across all
+       * generations so both images agree on an uncompressed layout. */
+      VkImageCreateInfo r8_disjoint = r8;
+      r8_disjoint.flags |=
+         VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_DISJOINT_BIT;
+      assert(!image_compresses(all_gens[g], &r8_disjoint));
    }
+
+   /* 3. Multi-plane 4:2:2 YCbCr chroma plane uses vertical denominator scale
+    * [1] (= 1), not horizontal [0] (= 2): a 64x16 4:2:2 image has a 32x16
+    * chroma plane (>= 16x16 minimum for compression), while 64x14 has a 32x14
+    * chroma plane and stays uncompressed. */
+   VkImageCreateInfo ycbcr422_16 = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_G8_B8R8_2PLANE_422_UNORM,
+      .extent = { 64, 16, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+   };
+   assert(image_plane_compresses(AGX_CHIP_G14G, &ycbcr422_16, 0));
+   assert(image_plane_compresses(AGX_CHIP_G14G, &ycbcr422_16, 1));
+
+   VkImageCreateInfo ycbcr422_14 = ycbcr422_16;
+   ycbcr422_14.extent.height = 14;
+   assert(!image_plane_compresses(AGX_CHIP_G14G, &ycbcr422_14, 0));
+   assert(!image_plane_compresses(AGX_CHIP_G14G, &ycbcr422_14, 1));
 
    /* 3. M5 storage compression admits newly enabled 4-byte non-atomic formats,
     * TRANSIENT_ATTACHMENT_BIT, and mutable class-exhaustive formats without a
@@ -1261,6 +1469,33 @@ test_partial_reset_and_cs_create_poisoning(void)
           !vdm->fragment_attachments.complete);
    assert(vdm->render_resources.data == rr_data &&
           vdm->render_resources.size == 0);
+
+   /* A recycled payload can match the first draw byte for byte. */
+   memset(vdm->m5_render_resources_last, 0, sizeof(vdm->m5_render_resources_last));
+   assert(vdm->m5_render_resources_last_size == 0);
+   assert(!hk_m5_repeated_draw_resources(vdm, false, 0, 0, 0));
+   assert(hk_m5_repeated_draw_resources(vdm, false, 0, 0, 0));
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 0, 0, 0));
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 0, 0));
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 0));
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+   vdm->tile_resources.imageblock_bytes++;
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+   vdm->tile_resources.threadgroup_bytes++;
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+   vdm->tile_resources.multisample_bytes++;
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+   assert(hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+
+   /* Exercise both directions of a draw/mesh switch with identical prefixes. */
+   struct drm_asahi_render_program_v2 mesh[3] = {0};
+   memcpy(mesh, vdm->m5_render_resources_last, vdm->m5_render_resources_last_size);
+   assert(!hk_m5_update_render_resource_key(vdm, mesh, sizeof(mesh)));
+   assert(hk_m5_update_render_resource_key(vdm, mesh, sizeof(mesh)));
+   mesh[2].threads++;
+   assert(!hk_m5_update_render_resource_key(vdm, mesh, sizeof(mesh)));
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+   assert(hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
    hk_cs_destroy(vdm);
 
    hk_cmd_buffer_ops.destroy(vk_cmd);
@@ -1555,6 +1790,7 @@ int
 main(void)
 {
    test_cmd_pool_lifo_and_caps();
+   test_cmd_pool_multipool_sharing_and_bounds();
    test_hk_cs_warm_dynarrays();
    test_cmd_buffer_pristine_and_release_bos();
    test_partial_reset_and_cs_create_poisoning();
