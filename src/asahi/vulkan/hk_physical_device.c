@@ -2819,8 +2819,8 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
     * precedes them in the table (VkPhysicalDeviceMemoryProperties ordering
     * rule: a subset must have a lower memory-type index than its
     * supersets). */
-   pdev->cached_weights_type = UINT8_MAX;
-   if (hk_cached_binds_supported(&pdev->dev)) {
+   pdev->has_cached_weights_type = hk_cached_binds_supported(&pdev->dev);
+   if (pdev->has_cached_weights_type) {
       pdev->cached_weights_type = pdev->mem_type_count;
       pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
          .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,

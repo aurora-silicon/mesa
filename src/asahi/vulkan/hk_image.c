@@ -2233,7 +2233,7 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
     * planes[].map with the CPU, which the cached GPU mappings do not
     * snoop. Weights are buffers, so excluding it here covers every host
     * access path with one mask. */
-   if (pdev->cached_weights_type < pdev->mem_type_count)
+   if (pdev->has_cached_weights_type)
       memory_types &= ~(1u << pdev->cached_weights_type);
    bool sparse =
       image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |

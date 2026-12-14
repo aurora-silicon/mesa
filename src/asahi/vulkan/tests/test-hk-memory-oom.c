@@ -1004,14 +1004,16 @@ main(void)
    /* A real cached-DEVICE_LOCAL (weights-type) allocation carries
     * AGX_BO_CACHED on its BO and is refused exportable handles, while
     * ordinary allocations stay uncached -- including on a device whose
-    * physical-device memory tables were never populated (count 0), where
-    * cached_weights_type == 0 must not alias memory type 0. The fixture
-    * mirrors the production table, where the pure DEVICE_LOCAL type
-    * precedes its host-visible supersets at index 0. */
+    * physical-device memory tables were never populated, where
+    * cached_weights_type == 0 must not alias memory type 0: presence is
+    * has_cached_weights_type, never the index. The fixture mirrors the
+    * production table, where the pure DEVICE_LOCAL type precedes its
+    * host-visible supersets at index 0. */
    pdev->mem_type_count = 3;
    pdev->mem_types[0].heapIndex = 0;
    pdev->mem_types[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
    pdev->cached_weights_type = 0;
+   pdev->has_cached_weights_type = true;
    fake_available = 64 * 1024 * MIB;
    before = bo_calls;
    assert(alloc_type(dev, 4 * MIB, 0, &memory) == VK_SUCCESS);
@@ -1135,6 +1137,7 @@ main(void)
    hk_DestroyBuffer(hk_device_to_handle(dev), plain_buf, &allocator);
 
    pdev->mem_type_count = 0;
+   pdev->has_cached_weights_type = false;
    pdev->cached_weights_type = 0;
    agx_bo_cache_evict_all(&dev->dev);
    assert(!pinned && !dev->dev.bo_cache.size);

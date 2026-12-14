@@ -216,8 +216,7 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
       /* The cached weights type refuses external handles at allocate time;
        * advertising it here would send device-local-first allocators into
        * VK_ERROR_INVALID_EXTERNAL_HANDLE on a legal path. */
-      if (pdev->cached_weights_type < pdev->mem_type_count &&
-          t == pdev->cached_weights_type)
+      if (pdev->has_cached_weights_type && t == pdev->cached_weights_type)
          continue;
       const unsigned flags =
          hk_memory_type_flags(&pdev->mem_types[t], handleType);
@@ -499,7 +498,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
     * External handles let another client CPU-write them, so they are
     * refused on this type. */
    const bool cached_binds =
-      pdev->cached_weights_type < pdev->mem_type_count &&
+      pdev->has_cached_weights_type &&
       pAllocateInfo->memoryTypeIndex == pdev->cached_weights_type;
    if (cached_binds && handle_types)
       return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,

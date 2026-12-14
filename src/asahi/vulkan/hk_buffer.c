@@ -804,8 +804,7 @@ hk_GetDeviceBufferMemoryRequirements(
     * hk_AllocateMemory refuses external handles on it, so advertising it
     * here would send device-local-first allocators into
     * VK_ERROR_INVALID_EXTERNAL_HANDLE on a legal path. */
-   if (external_handle_types &&
-       pdev->cached_weights_type < pdev->mem_type_count)
+   if (external_handle_types && pdev->has_cached_weights_type)
       memory_types &= ~(1u << pdev->cached_weights_type);
 
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){

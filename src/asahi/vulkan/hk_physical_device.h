@@ -90,8 +90,11 @@ struct hk_physical_device {
    uint8_t mem_type_count;
 
    /* Index into mem_types of the pure DEVICE_LOCAL type whose BOs bind with
-    * DRM_ASAHI_BIND_CACHED, or UINT8_MAX when the kernel refuses the flag. */
+    * DRM_ASAHI_BIND_CACHED. Only read when has_cached_weights_type is set:
+    * a flag, not a sentinel index, decides presence, so a zero-initialized
+    * device that registers its memory types elsewhere has none. */
    uint8_t cached_weights_type;
+   bool has_cached_weights_type;
    uint64_t sysmem;
 
    struct {
