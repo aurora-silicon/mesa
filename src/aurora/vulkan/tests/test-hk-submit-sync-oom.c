@@ -618,8 +618,8 @@ run_split_submit_case(const char *name, enum agx_chip chip, uint64_t features,
 {
    struct test_fixture f;
    fixture_init(&f, chip, features);
-   /* Force 1 command per ioctl so a 3-command submission splits into 3 chunks
-    * through queue_submit_looped() with pending != NULL. */
+   /* Force 1 command per ioctl so the submission splits one command per
+    * chunk through queue_submit_looped() with pending != NULL. */
    f.dev.submit_batch_size = 1;
 
    struct vk_command_pool pool = {.queue_family_index = 0};
@@ -627,8 +627,12 @@ run_split_submit_case(const char *name, enum agx_chip chip, uint64_t features,
    struct hk_cs cs[4];
    uint8_t cdm_buf[2][4096];
    /* CB0 + CB1 pack into 1 packed compute command (allocating a packet BO in
-    * extra_bos so hk_cmd_pending_begin pins it across all 3 chunks); CB2 and
-    * CB3 are VDM commands, yielding 3 total commands -> 3 chunks. */
+    * extra_bos so hk_cmd_pending_begin pins it across every chunk); CB2 and
+    * CB3 are VDM commands, yielding 3 work commands. Where the device needs
+    * the submission-level host flush, SIGNAL_COUNT > 0 with work appends it
+    * as a 4th command -> 4 chunks; elsewhere the submission is 3 chunks. */
+   const unsigned chunks =
+      3 + (hk_cdm_host_flush_needed(&f.dev) ? 1 : 0);
    init_packable_cdm_cmd(&f.dev, &pool, &cb[0], &cs[0], cdm_buf[0],
                          sizeof(cdm_buf[0]));
    init_packable_cdm_cmd(&f.dev, &pool, &cb[1], &cs[1], cdm_buf[1],
@@ -671,12 +675,12 @@ run_split_submit_case(const char *name, enum agx_chip chip, uint64_t features,
       .signals = signals,
    };
 
-   /* hk_queue_init() created 1 syncobj (queue->drm.syncobj). Next 3 creates
-    * are the 3 chunk completion syncobjs in hk_cmd_pending_begin(). Right
-    * after the 3rd chunk syncobj is created, forbid ALL mallocs for the
-    * entire duration of command emission and all 3 split submit ioctls! */
+   /* hk_queue_init() created 1 syncobj (queue->drm.syncobj). Next `chunks`
+    * creates are the chunk completion syncobjs in hk_cmd_pending_begin().
+    * Right after the last chunk syncobj is created, forbid ALL mallocs for
+    * the entire duration of command emission and all split submit ioctls! */
    const unsigned pre_creates = syncobj_creates;
-   arm_oom_at_syncobj_create = pre_creates + 3;
+   arm_oom_at_syncobj_create = pre_creates + chunks;
 
    VkResult res = f.queue->vk.driver_submit(&f.queue->vk, &submit);
    fail_all_mallocs = false;
@@ -685,21 +689,22 @@ run_split_submit_case(const char *name, enum agx_chip chip, uint64_t features,
    CHECK(res == VK_SUCCESS);
    CHECK(!vk_device_is_lost_no_report(&f.dev.vk));
    CHECK(fail_all_malloc_hits == 0);
-   CHECK(syncobj_creates == pre_creates + 3);
-   CHECK(recorded_count == 3);
+   CHECK(syncobj_creates == pre_creates + chunks);
+   CHECK(recorded_count == chunks);
 
-   const uint32_t pending_handles[3] = {
+   const uint32_t pending_handles[4] = {
       created_syncobjs[pre_creates + 0],
       created_syncobjs[pre_creates + 1],
       created_syncobjs[pre_creates + 2],
+      created_syncobjs[pre_creates + 3],
    };
 
    const unsigned expected_kernel_signals =
       expect_chunk_timelines ? 0 : SIGNAL_COUNT;
 
-   for (unsigned c = 0; c < 3; c++) {
+   for (unsigned c = 0; c < chunks; c++) {
       const bool first = c == 0;
-      const bool last = c == 2;
+      const bool last = c == chunks - 1;
       const bool has_in = first || expect_per_cmd_in;
       const bool has_out = last || expect_chunk_timelines;
       const struct recorded_submit *r = &recorded[c];
@@ -735,7 +740,8 @@ run_split_submit_case(const char *name, enum agx_chip chip, uint64_t features,
       CHECK(psig->handle == pending_handles[c]);
    }
 
-   CHECK(f.queue->drm.timeline_value == (expect_chunk_timelines ? 13 : 11));
+   CHECK(f.queue->drm.timeline_value ==
+         (expect_chunk_timelines ? 10 + chunks : 11));
 
    for (unsigned i = 0; i < 4; i++)
       vk_object_base_finish(&cb[i].vk.base);
@@ -912,8 +918,8 @@ main(void)
    test_preflight_scratch_oom_preserves_retryable_state(true);
    test_submit_refusal_restores_sync_state();
 
-   /* 1. Legacy split: chunk 0 (in only -> save/restore out[0]),
-    *    chunk 1 (neither in nor out -> pending only),
+   /* 1. Legacy split (G16G defers no host flush): chunk 0 (in only ->
+    *    save/restore out[0]), chunk 1 (neither in nor out -> pending only),
     *    chunk 2 (out only -> restored out[0..] + pending). */
    run_split_submit_case("legacy", AGX_CHIP_G16G,
                          DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS,
@@ -928,8 +934,9 @@ main(void)
                          true, false);
 
    /* 3. Chunk timelines (M5 / G17S with cumulative signals + per-command
-    *    input syncs): all 3 chunks carry waits + per-chunk timeline point +
-    *    per-chunk pending syncobj. */
+    *    input syncs): all 4 chunks carry waits + per-chunk timeline point +
+    *    per-chunk pending syncobj. G17S needs the submission-level host
+    *    flush, so the signaled submission ends with it as chunk 3. */
    run_split_submit_case("chunk-timelines", AGX_CHIP_G17S,
                          DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
                             DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |

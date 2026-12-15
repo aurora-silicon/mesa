@@ -501,6 +501,7 @@ vk_queue_submit_add_fence_signal(struct vk_queue *queue,
                                  struct vk_queue_submit *submit,
                                  struct vk_fence *fence)
 {
+   submit->has_fence_signal = true;
    vk_queue_submit_add_sync_signal(queue, submit,
                                    vk_fence_get_active_sync(fence), 0);
 }
@@ -660,6 +661,7 @@ vk_queue_submits_merge(struct vk_queue *queue,
                 second->command_buffers, second->command_buffer_count);
 
    merged->signal_count = first->signal_count + second->signal_count;
+   merged->has_fence_signal = first->has_fence_signal || second->has_fence_signal;
    typed_memcpy(merged->signals, first->signals, first->signal_count);
    typed_memcpy(&merged->signals[first->signal_count], second->signals, second->signal_count);
 

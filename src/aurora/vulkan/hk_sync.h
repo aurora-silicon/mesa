@@ -1369,6 +1369,30 @@ bool hk_sync_dependency_has_host_access(const VkDependencyInfo *info);
  * when their first scopes hold no device work. */
 uint16_t hk_sync_host_flush_kinds(const VkDependencyInfo *info);
 
+/* The kinds a submission ends with the memory-scoped flush for: the kinds
+ * its command buffers deferred for the host, and every kind when the
+ * submission signals a user semaphore. A semaphore signal publishes the
+ * submission's writes to whatever waits on it, on this queue or another,
+ * but an out-sync follows command completion, which the producing stream's
+ * own VISIBLE_COMPLETION does not delay far enough for a waiting queue's
+ * reads (hk_queue.c). The caller passes only user-semaphore signals:
+ * the frame fence rides the same signals[] array (vk_queue.c) but orders
+ * host-side waits alone, so a fence-only submit — the ordinary frame shape
+ * — must not take the flush. `grounded` is hk_cdm_host_flush_needed(): where
+ * it is false the device publishes writes on completion alone, and the
+ * standalone shader-less flush stream either has no grounded encoding
+ * (AGX2) or hangs the compute pipe (G16G). */
+static inline uint16_t
+hk_submit_host_flush_kinds(uint16_t deferred, uint32_t user_signal_count,
+                           const uint32_t sq_count[HK_SYNC_NUM_SQ],
+                           bool grounded)
+{
+   if (user_signal_count && grounded &&
+       (sq_count[HK_SYNC_VDM] || sq_count[HK_SYNC_CDM]))
+      deferred |= HK_SYNC_ALL;
+   return deferred;
+}
+
 /* Defer the host availability a dependency asks for to the submission:
  * nothing is recorded, so a barrier-only command buffer stays without
  * streams. */
