@@ -119,6 +119,12 @@ typedef struct {
                               enum agx_bo_flags flags, struct agx_va *va);
    int (*bo_bind)(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                   uint32_t count);
+   /* Whether bo_bind honors DRM_ASAHI_BIND_CACHED per op. False where the
+    * backend derives cache protection another way and a bind that succeeds
+    * with the flag says nothing about the mapping: the aurora v2 adapter
+    * sets DRM_AURORA_VM_PROT_CACHED from AURORA_GPU_CACHED /
+    * AURORA_GPU_UNCACHED on every map op, and virtio ignores the flag. */
+   bool bo_bind_cached_per_op;
    void (*bo_mmap)(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
                    size_t length);
    /* bo_mmap/bo_munmap may map one BO any number of times: each bo_mmap of a
@@ -223,6 +229,9 @@ struct agx_device {
 
    /* VM handle */
    uint32_t vm_id;
+
+   /* Suppress expected EOPNOTSUPP/EINVAL stderr logs during capability probes. */
+   bool quiet_vm_bind_errors;
 
    /* Global queue handle */
    uint32_t queue_id;

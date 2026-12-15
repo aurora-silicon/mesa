@@ -67,6 +67,11 @@ struct hk_buffer {
    bool sparse_alias_tracked;
    struct hk_sparse_va_table sparse_va_table;
 
+   /** Handle types from VkExternalMemoryBufferCreateInfo at creation:
+    * a buffer whose memory can leave the process never takes the cached
+    * weights type, which hk_AllocateMemory refuses exportable handles on. */
+   VkExternalMemoryHandleTypeFlags external_handle_types;
+
    /* Live non-sparse buffer VA interval tracking on va_bind_mem->buffer_va_binds
     * for exact ALIAS_BIT image att_bloom (hk_sync.c). List linkage and
     * va_bind_mem are protected by hk_device::image_va_binds_lock. */

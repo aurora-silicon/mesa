@@ -303,6 +303,11 @@ agx_drm_bo_bind_batch(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                    (uint64_t)ops[i].offset, ops[i].flags, ret);
    }
    if (ret) {
+      if (dev->quiet_vm_bind_errors &&
+          (saved_errno == EOPNOTSUPP || saved_errno == EINVAL)) {
+         errno = saved_errno;
+         return ret;
+      }
       fprintf(stderr, "DRM_IOCTL_ASAHI_VM_BIND failed: %s (vm=%u, ops=%u)",
               strerror(saved_errno), vm_bind.vm_id, vm_bind.num_binds);
       for (uint32_t i = 0; i < count; ++i) {
@@ -667,6 +672,9 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    uint32_t bind = DRM_ASAHI_BIND_READ;
    if (!(flags & AGX_BO_READONLY)) {
       bind |= DRM_ASAHI_BIND_WRITE;
+   }
+   if (flags & AGX_BO_CACHED) {
+      bind |= DRM_ASAHI_BIND_CACHED;
    }
 
    ret = agx_bo_bind_with_guard(dev, bo, bo->va, bo->va->addr, bo->size, 0,
@@ -1188,6 +1196,7 @@ agx_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 const agx_device_ops_t agx_device_drm_ops = {
    .bo_alloc = agx_bo_alloc,
    .bo_bind = agx_drm_bo_bind,
+   .bo_bind_cached_per_op = true,
    .bo_mmap = agx_bo_mmap,
    .bo_mmap_independent = true,
    .get_params = agx_get_params,

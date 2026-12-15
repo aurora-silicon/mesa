@@ -59,6 +59,11 @@ enum agx_bo_flags {
    /* Private USC shader heap. Keep recycled code chunks separate from
     * transient command allocations that also carry EXEC. */
    AGX_BO_SHADER_HEAP = 1 << 10,
+
+   /* Bind this BO's GPU mappings with DRM_ASAHI_BIND_CACHED: cacheable GPU
+    * translation entries. Only for memory the CPU never writes after the
+    * first GPU read — the GPU-side cache does not snoop CPU stores. */
+   AGX_BO_CACHED = 1 << 11,
 };
 
 enum agx_va_flags {

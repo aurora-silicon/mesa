@@ -462,11 +462,11 @@ create_bound_2d_image(VkDevice dev, VkFormat format, uint32_t width,
    if (bind_mem) {
       VkMemoryRequirements req;
       vkGetImageMemoryRequirements(dev, *out_img, &req);
-      EXPECT(req.memoryTypeBits & 1);
+      EXPECT(req.memoryTypeBits);
       const VkMemoryAllocateInfo alloc_info = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
          .allocationSize = req.size,
-         .memoryTypeIndex = 0,
+         .memoryTypeIndex = __builtin_ctz(req.memoryTypeBits),
       };
       CHECK(vkAllocateMemory(dev, &alloc_info, NULL, out_mem));
       CHECK(vkBindImageMemory(dev, *out_img, *out_mem, 0));

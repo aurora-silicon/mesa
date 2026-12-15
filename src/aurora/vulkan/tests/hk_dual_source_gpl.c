@@ -35,6 +35,19 @@ static VkShaderModule vs, fs[2];
 static VkRenderPass rp[2];
 static VkFramebuffer fb[2];
 
+static uint32_t
+memory_type(VkPhysicalDevice pdev, uint32_t bits, VkMemoryPropertyFlags flags)
+{
+   VkPhysicalDeviceMemoryProperties m;
+   vkGetPhysicalDeviceMemoryProperties(pdev, &m);
+   for (uint32_t i = 0; i < m.memoryTypeCount; i++)
+      if ((bits & (1u << i)) &&
+          (m.memoryTypes[i].propertyFlags & flags) == flags)
+         return i;
+   fprintf(stderr, "no memory type\n");
+   exit(2);
+}
+
 static VkShaderModule
 load_module(const char *dir, const char *name)
 {
@@ -360,7 +373,8 @@ main(int argc, char **argv)
    VkMemoryAllocateInfo vbmi = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .allocationSize = vbmr.size,
-      .memoryTypeIndex = __builtin_ctz(vbmr.memoryTypeBits)};
+      .memoryTypeIndex = memory_type(physical, vbmr.memoryTypeBits,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)};
    VkDeviceMemory vertex_mem;
    VK_CHECK(vkAllocateMemory(dev, &vbmi, NULL, &vertex_mem));
    VK_CHECK(vkBindBufferMemory(dev, vertex, vertex_mem, 0));
