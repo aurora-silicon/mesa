@@ -2528,6 +2528,19 @@ if with_tests
       '-Wl,--wrap=os_get_total_physical_memory']),
     timeout : 30, suite : ['asahi'])
 
+  test('hk_cached_binds_probe', executable('hk_cached_binds_probe_test',
+    files('tests/test-hk-cached-binds-probe.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps, dep_m], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=agx_va_alloc',
+      '-Wl,--wrap=agx_va_free',
+      '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_bo_unreference',
+      '-Wl,--wrap=agx_bo_bind']),
+    timeout : 30, suite : ['asahi'])
+
   test('hk_m5_rt_overlap', executable('hk_m5_rt_overlap_test',
     files('tests/test-hk-m5-rt-overlap.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,

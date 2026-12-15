@@ -206,6 +206,11 @@ void hk_sparse_bda_residency_remember(struct hk_physical_device *pdev);
 void hk_init_memory_types(struct hk_physical_device *pdev,
                           uint32_t sysmem_heap_idx);
 
+/* Whether this device's VM binds DRM_ASAHI_BIND_CACHED. False on a backend
+ * whose bind path ignores the flag, where a successful bind would say
+ * nothing about the mapping's cache protection. */
+bool hk_cached_binds_supported(struct agx_device *dev);
+
 uint64_t hk_get_sysmem_heap_size(struct hk_physical_device *pdev, uint64_t *allocation_limit);
 
 /* Size Borealis's UMA system-memory heap from the kernel's exported memacct

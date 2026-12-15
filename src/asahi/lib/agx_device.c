@@ -1196,6 +1196,7 @@ agx_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 const agx_device_ops_t agx_device_drm_ops = {
    .bo_alloc = agx_bo_alloc,
    .bo_bind = agx_drm_bo_bind,
+   .bo_bind_cached_per_op = true,
    .bo_mmap = agx_bo_mmap,
    .bo_mmap_independent = true,
    .get_params = agx_get_params,

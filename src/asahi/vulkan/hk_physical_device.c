@@ -2479,11 +2479,16 @@ hk_get_sysmem_heap_available(struct hk_physical_device *pdev)
  * The flag is refused with EOPNOTSUPP on firmware without a qualified
  * cached-mapping teardown (everything but T8152/module 1134's is_no_peer).
  * Probe once at device init with a scratch VA on a scratch BO.
+ *
+ * Only a backend whose bind path honors the flag per op can answer this.
+ * On aurora v2 every map op takes DRM_AURORA_VM_PROT_CACHED from
+ * AURORA_GPU_CACHED / AURORA_GPU_UNCACHED, so a bind that succeeds with the
+ * flag proves nothing about the mapping and the cached type stays off.
  */
-static bool
+bool
 hk_cached_binds_supported(struct agx_device *dev)
 {
-   if (dev->is_virtio)
+   if (!dev->ops.bo_bind_cached_per_op)
       return false;
 
    struct agx_va *va = agx_va_alloc(dev, 16384, 16384, 0, 0);
