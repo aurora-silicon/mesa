@@ -591,13 +591,18 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
                    (unsigned)c->rt_driver_bytes, (unsigned)dev->m5_rt.layout.driver_B);
          goto unsupported;
       }
-   } else if (rt && (chip == AGX_CHIP_G15S || chip == AGX_CHIP_G16G) &&
+   } else if (rt && chip == AGX_CHIP_G15S) {
+      /* G15S: every Apple-kernel ray-tracing case of rt-3 recovered the GPU.
+       * The G16G static instance row (rt-6) has no G15S counterpart yet. */
+      mesa_loge("isim: ray-tracing kernel refused on g15s: Apple ray-query import unverified on this GPU");
+      goto unsupported;
+   } else if (rt && chip == AGX_CHIP_G16G &&
               c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES) {
       /* Only the static instance intersector uses the shifted profile 1
        * callbacks. Keep triangle roots out of this hardware row. */
       mesa_loge("isim: ray-tracing kernel refused on %s: Apple ray-query import unverified "
                 "for %u SCS driver bytes (rt_layout.md)",
-                chip == AGX_CHIP_G15S ? "g15s" : "g16g", (unsigned)c->rt_driver_bytes);
+                "g16g", (unsigned)c->rt_driver_bytes);
       goto unsupported;
    } else if (rt && c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES) {
       /* Only Apple's static instance intersector has exact pixels on G17P
