@@ -386,7 +386,11 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
       for (unsigned i = 0; i < c->nptr; i++) {
          const struct isim_compute_pointer *e = &c->pointers[i];
          uint64_t value;
-         switch (e->source) {
+         /* ISF1 kernels: the function call context (see the decoder). */
+         const int slot = c->ntables ? isim_cs_table_slot(e->source) : -1;
+         const bool context = c->ntables && (e->source == ISIM_CS_DIRECTORY || slot >= 0);
+         switch (context ? ~0u : e->source) {
+         case ~0u: value = slot >= 0 ? (uint64_t)slot : directory; break;
          case ISIM_CS_GRID_A: value = grid[0]; break;
          case ISIM_CS_GRID_B: value = grid[1]; break;
          case ISIM_CS_DIVIDE: value = divide; break;
@@ -396,10 +400,6 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
          case ISIM_CS_IMAGES:
          case ISIM_CS_HEAP_IMAGES: value = tables[1]; break;
          case ISIM_CS_SAMPLERS: value = tables[2]; break;
-         case ISIM_CS_DIRECTORY: value = directory; break;
-         case ISIM_CS_TABLE_0:
-         case ISIM_CS_TABLE_1:
-         case ISIM_CS_TABLE_2: value = isim_cs_table_slot(e->source); break;
          default:
             value = address[isim_cs_buffer(c, e->source) - c->buffers];
             break;

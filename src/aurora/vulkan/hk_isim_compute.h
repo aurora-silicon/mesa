@@ -272,7 +272,15 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
       *e = (struct isim_compute_pointer){p[0], p[3], isim_cs_u16(p + 1)};
       const struct isim_compute_resource *b = isim_cs_buffer(c, e->source);
       bool ok;
-      switch (e->source) {
+      /* A kernel with linked functions has no texture heap (the worker
+       * refuses one), so its context sources mean the function call context;
+       * every other kernel keeps the heap meanings. */
+      const bool context = linked && (e->source == ISIM_CS_DIRECTORY ||
+                                      isim_cs_table_slot(e->source) >= 0);
+      switch (context ? ~0u : e->source) {
+      case ~0u:
+         ok = !e->flags;
+         break;
       case ISIM_CS_GRID_A:
       case ISIM_CS_GRID_B:
       case ISIM_CS_DIVIDE:
@@ -295,12 +303,6 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
          break;
       case ISIM_CS_SAMPLERS:
          ok = !e->flags && c->nsmp + c->nword;
-         break;
-      case ISIM_CS_DIRECTORY:
-      case ISIM_CS_TABLE_0:
-      case ISIM_CS_TABLE_1:
-      case ISIM_CS_TABLE_2:
-         ok = linked && !e->flags;
          break;
       default:
          ok = b && e->flags == !!(b->access & ISIM_CS_ACCESS_WRITE);
@@ -375,6 +377,11 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
             return false;
       }
    }
+   /* Linked kernels: 43/46/47/49 are the function call context, so no
+    * texture, sampler or heap of any kind may be live (modern-argbuf owns
+    * those sources everywhere else). */
+   if (linked && (heap || heap_writes || indexed || c->ntex || c->nsmp || c->nword))
+      return false;
    /* The heap names every texture; heap writes need it. */
    if (heap ? indexed != c->ntex : heap_writes)
       return false;
