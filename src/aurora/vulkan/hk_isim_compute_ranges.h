@@ -27,9 +27,12 @@ enum isim_metal_texture_type {
 /* A texture buffer: element `index` of set 1's uniform (read only) or
  * storage (written) texel buffer array, hk_buffer_view's 96-byte AGX3
  * record. Apple's kernels address element i at (i % 16384, i / 16384) of
- * its 2D texture and check i against the element count in the heap word,
- * so the texture must start at the view: no software tail, sparse or raw
- * path. A nil texture reads zeros and drops its writes. */
+ * its 2D texture and check i against the element count in the heap word
+ * (bits 0-31; they read no element offset), so the texture must start at
+ * the view: no sparse or raw path, and no tail. hk keeps a tail only for a
+ * view that starts off a 16-byte boundary, which the descriptor's address
+ * (in 16-byte units) cannot name, so such a view stays refused.
+ * A nil texture reads zeros and drops its writes. */
 static bool
 isim_cs_texel_buffer(const struct hk_descriptor_set *set, enum agx_descriptor_generation gen,
                      uint32_t index, bool storage, struct hk_native_texture_descriptor *tex,
