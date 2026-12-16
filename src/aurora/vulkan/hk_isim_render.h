@@ -205,7 +205,15 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
       i->reads_tib = true;
       /* Class 0 belongs to shaders with coverage writes. Xgc also owns class 1. */
       i->writes_sample_mask = !(r->release & 1);
-      i->early_fragment_tests = !i->writes_sample_mask;
+      /* A fragment that stores to device buffers makes the draw write
+       * memory (barriers, render packing) and tests late: Apple's metadata
+       * selects depth mode ANY for it. */
+      if (r->flags & ISIM_RECIPE_WRITES_MEMORY) {
+         s->info.fs.writes_memory = true;
+         s->info.writes_external_memory = true;
+      }
+      i->early_fragment_tests = !i->writes_sample_mask &&
+                                !(r->flags & ISIM_RECIPE_WRITES_MEMORY);
       i->needs_quad_derivatives = i->disable_tri_merging = p->textures != 0;
       i->g17p_sampled_fragment = p->textures && dev->dev.chip != AGX_CHIP_G17S;
    } else {
@@ -284,7 +292,7 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * past 1 (L<n>) this driver decodes and honours. The runtime frames this string after every native compile request,
  * so a worker answers only in a form this driver takes, or refuses by name.
  * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
-#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20 21 30 31 L2 FZ"
+#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20 21 30 31 L2 FZ FW"
 static const char isim_recipe_accept_text[] =
    "isim-accept " ISIM_RECIPE_ACCEPT " " ISIM_COMPUTE_ACCEPT;
 

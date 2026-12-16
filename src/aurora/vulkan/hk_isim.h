@@ -75,6 +75,8 @@
 #define ISIM_RECIPE_PER_SAMPLE         (1u << 5)
 #define ISIM_RECIPE_DISCARD            (1u << 6)
 #define ISIM_RECIPE_BLEND_CONSTANT     (1u << 7)
+/* Apple's fragment stores to device buffers (accept form FW). */
+#define ISIM_RECIPE_WRITES_MEMORY      (1u << 8)
 /* Owner (d): depth, stencil and sample state of the fragment. Depth, stencil
  * and coverage updates are fragment work under pixel class 1. */
 #define ISIM_RECIPE_ZS_FLAGS                                                    \

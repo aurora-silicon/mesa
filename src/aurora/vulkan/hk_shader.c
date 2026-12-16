@@ -27892,15 +27892,22 @@ isim_create_graphics_pipeline(VkDevice device, const VkGraphicsPipelineCreateInf
        vk_find_struct_const(info->pNext, PIPELINE_BINARY_INFO_KHR))
       return VK_ERROR_FEATURE_NOT_PRESENT;
 
-   struct vk_shader *shaders[2] = {NULL, NULL};
-   /* hk_isim_mesh.h: a mesh stage always comes with its fragment stage. */
+   struct vk_shader *shaders[3] = {NULL, NULL, NULL};
+   /* hk_isim_mesh.h: a mesh stage always comes with its fragment stage, and
+    * an object (task) stage with both, as stages[0..2]. Only then is
+    * stages[2] read. */
    const struct vk_shader *s0 = vk_shader_from_handle(stages[0]);
-   const mesa_shader_stage first = s0 && s0->stage == MESA_SHADER_MESH && stages[1]
+   const bool task = s0 && s0->stage == MESA_SHADER_TASK;
+   const mesa_shader_stage first = task ? MESA_SHADER_TASK
+                                   : s0 && s0->stage == MESA_SHADER_MESH && stages[1]
                                       ? MESA_SHADER_MESH : MESA_SHADER_VERTEX;
-   for (unsigned i = 0; i < 2; ++i) {
+   const unsigned count = task ? 3 : 2;
+   for (unsigned i = 0; i < count; ++i) {
       struct vk_shader *s = vk_shader_from_handle(stages[i]);
+      const mesa_shader_stage expected = i == count - 1 ? MESA_SHADER_FRAGMENT
+                                         : i ? MESA_SHADER_MESH : first;
       if (!s || s->base.device != &dev->vk || s->ops != &hk_shader_ops ||
-          s->stage != (i ? MESA_SHADER_FRAGMENT : first) ||
+          s->stage != expected ||
           !container_of(s, struct hk_api_shader, vk)->variants[0].info.isim_monolithic ||
           !s->pipeline.cache_obj.ops)
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
@@ -27925,7 +27932,10 @@ PUBLIC void
 isim_destroy_render(VkDevice device, const VkShaderEXT *stages)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
-   for (unsigned i = 0; i < 2; ++i) {
+   /* An object pipeline's stages are three (isim_create_graphics_pipeline). */
+   const struct vk_shader *s0 = vk_shader_from_handle(stages[0]);
+   const unsigned count = s0 && s0->stage == MESA_SHADER_TASK ? 3 : 2;
+   for (unsigned i = 0; i < count; ++i) {
       struct vk_shader *s = vk_shader_from_handle(stages[i]);
       if (s)
          vk_shader_unref(&dev->vk, s);

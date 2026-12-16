@@ -125,8 +125,10 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
          addr = hk_pool_upload(cmd, &elements, sizeof(elements), 4);
       } else if (b == ISIM_LOAD_MESH_GRID &&
                  shader->info.stage == MESA_SHADER_MESH && op->count == 4) {
-         /* The grid this draw publishes (hk_draw_mesh_native), whole: the
-          * importer accepts only one-launch grids (isim_mesh_grid_ok()). */
+         /* The grid this draw publishes (hk_draw_mesh_native), whole: an
+          * indirect draw's arguments or the uploaded counts, of a grid the
+          * importer accepts only where one launch publishes it
+          * (isim_mesh_grid_ok()). */
          const uint64_t grid = cmd->state.gfx.mesh.grid;
          if (!grid)
             return false;
