@@ -433,6 +433,26 @@ struct hk_device {
 
    struct hk_code_heap code_heap;
 
+   /* Metal-indexed texture and sampler heaps of iSim argument-buffer
+    * pipelines and their constant sampler mirrors (hk_isim_heap.h),
+    * allocated on first use. */
+   struct {
+      simple_mtx_t lock;
+      struct agx_bo *bo;
+      uint8_t *map;
+      unsigned mirror_count;
+      /* A consumer placed a resource; one offered a sampler index below
+       * ISIM_HEAP_FIRST_SAMPLER. Heap-mode draws need the first and not
+       * the second (isim_heap_address()). */
+      bool placed, low_sampler;
+      struct {
+         uint64_t constants[16];
+         unsigned count;
+         struct agx_bo *bo;
+         uint8_t *map;
+      } mirrors[64];
+   } isim_heap;
+
    /* Kernel-maintained copy of this VM's sticky status
     * (DRM_ASAHI_FEATURE_VM_STATUS_MIRROR). NULL: query per check instead. */
    struct {
@@ -1048,3 +1068,6 @@ void hk_queue_async_fence_end(struct hk_device *dev, struct hk_queue *queue,
  * agx_bo_unreference(). */
 struct agx_bo *hk_code_alloc(struct hk_device *dev, size_t size,
                              uint32_t *offset);
+
+/* Release the iSim argument-buffer heaps (hk_isim_heap.h). */
+void hk_isim_heap_finish(struct hk_device *dev);
