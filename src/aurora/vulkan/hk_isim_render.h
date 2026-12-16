@@ -154,6 +154,8 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
        * clamping a depth to the viewport range (ISIM_LOAD_DEPTH_RANGE). */
       s->info.fs.epilog_key.write_z = !!(r->flags & ISIM_RECIPE_WRITES_DEPTH);
       s->info.fs.epilog_key.write_s = !!(r->flags & ISIM_RECIPE_WRITES_STENCIL);
+      /* Its alpha-to-coverage is a coverage update in the program itself. */
+      s->info.fs.a2c_in_main = !!(r->flags & ISIM_RECIPE_ALPHA_TO_COVERAGE);
       i->depth_layout = (r->flags & ISIM_RECIPE_WRITES_DEPTH) ? FRAG_DEPTH_LAYOUT_ANY
                                                              : FRAG_DEPTH_LAYOUT_UNCHANGED;
       for (unsigned j = 0; j < p->ptr_count; j++)
