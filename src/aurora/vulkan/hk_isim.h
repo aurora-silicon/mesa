@@ -104,6 +104,9 @@ struct isim_stage {
    uint32_t size, entry, pre_size, scratch, pre_scratch;
    uint16_t gprs, staging, pre_gprs, pre_staging, uniforms;
    uint64_t live;
+   /* Record PREAMBLE (owner compute-dylib): the constant program's input
+    * halves 64..511; bit i of word w is half 64 * (w + 1) + i. */
+   uint64_t live_high[7];
    uint8_t ptr_base, ptr_count, pointers[ISIM_MAX_POINTERS], load_count;
    struct isim_load loads[12];
    uint32_t textures, samplers;

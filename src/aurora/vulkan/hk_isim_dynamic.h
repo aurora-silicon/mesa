@@ -201,6 +201,47 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
    return true;
 }
 
+/* Whether a uniform half lies in one of the stage's bound ranges: its
+ * pointer table or a load. */
+static bool
+isim_stage_binds(const struct isim_stage *s, unsigned half)
+{
+   if (s->ptr_count && half >= s->ptr_base && half < s->ptr_base + 4u * s->ptr_count)
+      return true;
+   for (unsigned i = 0; i < s->load_count; i++) {
+      if (half >= s->loads[i].start && half < s->loads[i].start + s->loads[i].count)
+         return true;
+   }
+   return false;
+}
+
+/* Record PREAMBLE (owner compute-dylib): per stage (vertex, fragment), seven
+ * u64 words of constant program input halves 64..511, which CORE's 64-bit
+ * live mask cannot name (a dynamic library call record's pointer). Every
+ * input half is bound and the stage has a constant program; the record is
+ * present exactly when some stage reads such a half. */
+static bool
+isim_decode_preamble(struct isim_recipe *out, const uint8_t *p, size_t n)
+{
+   if (n != 2 * sizeof(out->stages[0].live_high))
+      return false;
+   bool any = false;
+   for (unsigned s = 0; s < 2; s++) {
+      struct isim_stage *st = &out->stages[s];
+      for (unsigned w = 0; w < ARRAY_SIZE(st->live_high); w++) {
+         const uint64_t bits = isim_u64(p + 8 * (ARRAY_SIZE(st->live_high) * s + w));
+         st->live_high[w] = bits;
+         any |= bits != 0;
+         for (unsigned i = 0; i < 64; i++) {
+            const unsigned half = 64 * (w + 1) + i;
+            if (((bits >> i) & 1) && (!st->pre_size || half >= st->uniforms || !isim_stage_binds(st, half)))
+               return false;
+         }
+      }
+   }
+   return any;
+}
+
 /* Metal depth and stencil attachment formats (MTLPixelFormat). Owner (d). */
 static unsigned
 isim_pipe_depth_format(unsigned metal)
@@ -523,6 +564,7 @@ enum isim_record {
    ISIM_RECORD_VERTEX = 0x20,
    ISIM_RECORD_ARGUMENTS = 0x30,
    ISIM_RECORD_SAMPLING = 0x31,
+   ISIM_RECORD_PREAMBLE = 0x38,
 };
 
 /* ISR1: the CORE body after the magic. ISR2: u8 record count, then records of
@@ -563,6 +605,7 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
       case ISIM_RECORD_DEPTH: ok = isim_decode_depth(&out, p, n); break;
       case ISIM_RECORD_PIXEL: ok = isim_decode_pixel(&out, p, n); break;
       case ISIM_RECORD_SAMPLING: ok = isim_decode_sampling(&out, p, n); break;
+      case ISIM_RECORD_PREAMBLE: ok = isim_decode_preamble(&out, p, n); break;
       case ISIM_RECORD_VERTEX:
          ok = n && n <= sizeof(out.vertex);
          if (ok)
