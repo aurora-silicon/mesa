@@ -86,7 +86,7 @@ isim_cs_divider(uint32_t d, uint32_t out[2])
  *
  * The kernels decoded so far (intersector<> with triangle_data) do not read
  * R0..R2 (bytes 88..104) or bytes 128: zero. The kick's SCS layout is the
- * device's (hk_m5_rt_fill_compute()).
+ * Apple table's (hk_m5_rt_apple_layout()).
  *
  * The kernel's hits come from the leaf programs of the Apple table
  * (hk_m5_rt_build_apple_tri_program()), which its command binds
@@ -104,8 +104,8 @@ hk_m5_rq_apple_words(struct hk_cmd_buffer *cmd,
    const uint64_t *u = agx_bo_map(rt->as_table_uniform);
    struct agx_scs_layout_gen2 scs;
    if (!u || !u[0] || !u[1] || u[2] != dev->m5_as_table_va->addr ||
-       !agx_scs_layout_gen2_init(rt->scs_layout, &scs) ||
-       scs.end[5] != rt->stacks_end || scs.end[10] != rt->driver_end)
+       !agx_scs_layout_gen2_init(hk_m5_rt_apple_layout(rt), &scs) ||
+       scs.end[5] != rt->stacks_end || scs.end[10] > rt->driver_end)
       return false;
 
    uint8_t parameters[48];
@@ -128,7 +128,7 @@ hk_m5_rq_apple_words(struct hk_cmd_buffer *cmd,
    words[17] = zero_va;
    words[18] = record;
    words[20] = zero_va;
-   *scalar = (uint32_t)rt->scs_layout;
+   *scalar = (uint32_t)scs.packed;
    hk_cmd_buffer_retain_bo(cmd, rt->as_table_uniform);
    return true;
 }

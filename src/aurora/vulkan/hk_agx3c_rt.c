@@ -925,7 +925,6 @@ hk_m5_rt_build_nop_program(const struct hk_m5_rt *rt)
  */
 #define HK_M5_RT_APPLE_TMAX_B   24u
 #define HK_M5_RT_APPLE_FLAGS_B  36u
-#define HK_M5_RT_APPLE_HIT_B    44u
 #define HK_M5_RT_APPLE_RESULT_B 48u
 #define HK_M5_RT_APPLE_BARY_B   52u
 
@@ -1057,6 +1056,52 @@ rt_apple_opaque_kept(nir_builder *b, nir_def *ctrl, nir_def *flags,
    return nir_iand(b, opaque, nir_inot(b, culled));
 }
 
+/* At level one the M5 intersector has pushed a static instance. The
+ * transformed ray occupies packet +36..59, with its control and kz at +60.
+ * RIA3 moves segments 6, 7 and 8 to parallel arrays of 8-byte records.
+ * Use the resident ray ID throughout, not the callback dispatch lane. */
+static nir_def *
+rt_apple_payload(nir_builder *b, const struct hk_m5_rt *rt, nir_def *tid)
+{
+   nir_def *warp = nir_imul_imm(b, nir_iand_imm(b, tid, ~31u),
+                                HK_M5_RT_APPLE_DRIVER_B);
+   return nir_iadd_imm(b, warp, rt->stacks_end);
+}
+
+static nir_def *
+rt_apple_flags_addr(nir_builder *b, const struct hk_m5_rt *rt, nir_def *tid)
+{
+   return nir_iadd(b, rt_apple_payload(b, rt, tid),
+                   nir_ishl_imm(b, nir_iand_imm(b, tid, 31), 3));
+}
+
+static nir_def *
+rt_apple_result_addr(nir_builder *b, const struct hk_m5_rt *rt, nir_def *tid,
+                     nir_def *instance)
+{
+   return nir_bcsel(b, instance,
+                    nir_iadd_imm(b, rt_apple_flags_addr(b, rt, tid), 260),
+                    nir_iadd_imm(b, rt_s3_base(b, tid), HK_M5_RT_APPLE_RESULT_B));
+}
+
+/* agx.commit_parallel.triangle copies the current instance (section 6)
+ * to payload segment 20 on a winning hit. Six-byte pitch: a dword store
+ * of the high half would corrupt the following ray or the level records. */
+static void
+rt_apple_commit_instance(nir_builder *b, const struct hk_m5_rt *rt, nir_def *tid)
+{
+   uint32_t levels = rt->stacks_end + rt->layout.cliques * 32 * HK_M5_RT_APPLE_DRIVER_B;
+   nir_def *current = rt_scs_load(b, 2, nir_iadd_imm(b, nir_ishl_imm(b, tid, 3), levels));
+   nir_def *addr = nir_iadd(b, rt_apple_payload(b, rt, tid),
+                            nir_imul_imm(b, nir_iand_imm(b, tid, 31), 6));
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *word = nir_channel(b, current, i / 2);
+      nir_store_scs_base_agx(b, nir_u2u16(b, nir_ushr_imm(b, word, 16 * (i % 2))),
+                             addr, .base = HK_M5_RT_APPLE_INSTANCE_B + 2 * i,
+                             .format = PIPE_FORMAT_R16_UINT, .component = 4);
+   }
+}
+
 nir_shader *
 hk_m5_rt_build_apple_tri_program(const struct hk_m5_rt *rt)
 {
@@ -1086,19 +1131,26 @@ hk_m5_rt_build_apple_tri_program(const struct hk_m5_rt *rt)
    nir_def *force_suspend = nir_ine_imm(&b, nir_ushr_imm(&b, s1_c4, 16), 0);
 
    nir_def *pkt = rt_s3_base(&b, tid);
-   nir_def *p0 = rt_scs_load(&b, 4, pkt);
-   nir_def *p1 = rt_scs_load(&b, 4, nir_iadd_imm(&b, pkt, 16));
-   nir_def *p2 = rt_scs_load(&b, 4, nir_iadd_imm(&b, pkt, 32));
-   nir_def *result_w = rt_scs_load(&b, 1, nir_iadd_imm(&b, pkt, HK_M5_RT_APPLE_RESULT_B));
+   nir_def *instance = nir_test_mask(&b, raw_sr58, 0x1000);
+   nir_def *ray = nir_bcsel(&b, instance, nir_iadd_imm(&b, pkt, 36), pkt);
+   nir_def *p0 = rt_scs_load(&b, 4, ray);
+   nir_def *p1 = rt_scs_load(&b, 2, nir_iadd_imm(&b, ray, 16));
+   nir_def *core = rt_scs_load(&b, 3, nir_iadd_imm(&b, pkt, HK_M5_RT_APPLE_TMAX_B));
+   nir_def *alt = rt_scs_load(&b, 1, nir_iadd_imm(&b, pkt, 60));
+   nir_def *params = rt_scs_load(&b, 2, nir_bcsel(
+      &b, instance, rt_apple_flags_addr(&b, rt, tid),
+      nir_iadd_imm(&b, pkt, HK_M5_RT_APPLE_FLAGS_B)));
+   nir_def *result = rt_apple_result_addr(&b, rt, tid, instance);
+   nir_def *result_w = rt_scs_load(&b, 1, result);
    nir_def *org = nir_vec3(&b, nir_channel(&b, p0, 0), nir_channel(&b, p0, 2),
                            nir_channel(&b, p1, 0));
    nir_def *dir = nir_vec3(&b, nir_channel(&b, p0, 1), nir_channel(&b, p0, 3),
                            nir_channel(&b, p1, 1));
-   nir_def *tmax = nir_channel(&b, p1, 2);
-   nir_def *ctrl = nir_channel(&b, p1, 3);
-   nir_def *setup = nir_channel(&b, p2, 0);
-   nir_def *flags = nir_channel(&b, p2, 1);
-   nir_def *tmin = nir_channel(&b, p2, 2);
+   nir_def *tmax = nir_channel(&b, core, 0);
+   nir_def *ctrl = nir_bcsel(&b, instance, alt, nir_channel(&b, core, 1));
+   nir_def *setup = nir_bcsel(&b, instance, alt, nir_channel(&b, core, 2));
+   nir_def *flags = nir_channel(&b, params, 0);
+   nir_def *tmin = nir_channel(&b, params, 1);
    nir_def *first_hit = nir_test_mask(&b, ctrl, HK_M5_RT_CTRL_FIRST_HIT);
 
    nir_variable *hit_v = nir_local_variable_create(b.impl, glsl_bool_type(), "hit");
@@ -1192,18 +1244,20 @@ hk_m5_rt_build_apple_tri_program(const struct hk_m5_rt *rt)
                    nir_iadd_imm(&b, pkt, HK_M5_RT_APPLE_TMAX_B));
       rt_scs_store(&b, nir_ior_imm(&b, nir_load_var(&b, prim_v),
                                    HK_M5_RT_APPLE_TRIANGLE),
-                   nir_iadd_imm(&b, pkt, HK_M5_RT_APPLE_HIT_B));
+                   nir_iadd_imm(&b, result, -4));
       nir_def *w1 = nir_ior(&b, nir_load_var(&b, geom_v), susp_bit);
       w1 = nir_bcsel(&b, nir_load_var(&b, front_v),
                      nir_ior_imm(&b, w1, HK_M5_RT_APPLE_FRONT), w1);
-      rt_scs_store(&b, w1, nir_iadd_imm(&b, pkt, HK_M5_RT_APPLE_RESULT_B));
+      rt_scs_store(&b, w1, result);
       nir_push_if(&b, nir_test_mask(&b, flags, HK_M5_RT_APPLE_FLAG_BARY));
       {
-         rt_scs_store(&b, nir_load_var(&b, u_v),
-                      nir_iadd_imm(&b, pkt, HK_M5_RT_APPLE_BARY_B));
-         rt_scs_store(&b, nir_load_var(&b, v_v),
-                      nir_iadd_imm(&b, pkt, HK_M5_RT_APPLE_BARY_B + 4));
+         nir_def *bary = nir_bcsel(&b, instance, nir_iadd_imm(&b, result, 252),
+                                   nir_iadd_imm(&b, pkt, HK_M5_RT_APPLE_BARY_B));
+         rt_scs_store(&b, nir_vec2(&b, nir_load_var(&b, u_v), nir_load_var(&b, v_v)), bary);
       }
+      nir_pop_if(&b, NULL);
+      nir_push_if(&b, instance);
+      rt_apple_commit_instance(&b, rt, tid);
       nir_pop_if(&b, NULL);
    }
    nir_push_else(&b, NULL);
@@ -1211,7 +1265,7 @@ hk_m5_rt_build_apple_tri_program(const struct hk_m5_rt *rt)
       rt_scs_store(&b,
                    nir_ior(&b, nir_iand_imm(&b, result_w, ~HK_M5_RT_APPLE_SUSPENDED),
                            susp_bit),
-                   nir_iadd_imm(&b, pkt, HK_M5_RT_APPLE_RESULT_B));
+                   result);
    }
    nir_pop_if(&b, NULL);
 
@@ -1246,7 +1300,7 @@ hk_m5_rt_build_apple_nop_program(const struct hk_m5_rt *rt)
 
    nir_push_if(&b, is_leader);
    {
-      nir_def *at = nir_iadd_imm(&b, rt_s3_base(&b, tid), HK_M5_RT_APPLE_RESULT_B);
+      nir_def *at = rt_apple_result_addr(&b, rt, tid, nir_test_mask(&b, raw_sr58, 0x1000));
       nir_def *w = rt_scs_load(&b, 1, at);
       rt_scs_store(&b,
                    nir_bcsel(&b, force_suspend,
@@ -1631,7 +1685,7 @@ hk_m5_rt_fill_compute(const struct hk_device *dev,
    if (!rt->enabled || !pool || !pool->va)
       return;
 
-   cmd->scs_layout = rt->scs_layout;
+   cmd->scs_layout = apple ? hk_m5_rt_apple_layout(rt) : rt->scs_layout;
    cmd->cdm_auxiliary_allocation = rt->auxiliary_pages;
    cmd->intersection_pool = pool->va->addr;
    cmd->intersection_pool_bytes = rt->pool_B;

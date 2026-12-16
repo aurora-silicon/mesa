@@ -102,8 +102,9 @@ enum isim_compute_range_kind {
 /* A kernel with linked functions: an ISF1 trailer follows the recipe. */
 #define ISIM_CS_FLAG_LINKED 64
 /* G17S (AGX3C, RIA3): GPU_LD_MD field 27 of Apple's intersector<> kernels.
- * Larger values are intersection queries (244) or instancing (72). */
-#define ISIM_CS_RT_M5_DRIVER_BYTES 40
+ * Static instances use section 10. Queries (244) have no supported queue. */
+#define ISIM_CS_RT_M5_COMPACT_BYTES 40
+#define ISIM_CS_RT_M5_DRIVER_BYTES 72
 #define ISIM_CS_MAX_WORDS 32 /* 64-bit push words: the 256-byte window */
 #define ISIM_CS_MAX_RANGES 16
 #define ISIM_CS_MAX_SAMPLERS 32
