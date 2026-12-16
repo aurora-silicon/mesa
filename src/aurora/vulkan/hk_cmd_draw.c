@@ -16882,6 +16882,17 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       fields.layer_output = layer_word;
       fields.clip_distance_words = clip_words;
       fields.needs_primitive_id = gfx->generate_primitive_id;
+      /* Only imported Metal mesh programs have per-primitive records on M5
+       * (Vulkan mesh shaders put per-primitive words on vertices,
+       * agx_nir_agx3c_mesh.c). As on HAL200 (hk_g17p_draw_state()), the
+       * primitive coefficient is then the record's word offset in its page. */
+      if (hw_vs->info.stage == MESA_SHADER_MESH &&
+          hw_vs->info.uvs.mesh_primitive_page) {
+         fields.mesh_primitive_words =
+            DIV_ROUND_UP(hw_vs->info.mesh.primitive_stride_B, 4);
+         fields.mesh_primitive_address =
+            hw_vs->info.mesh.primitive_stride_B != 0;
+      }
       fields.object_type = gfx->object_type == AGX_OBJECT_TYPE_POINT_SPRITE_UV01
                            ? AGX_PPP_HAL300_POINTS
                            : gfx->object_type == AGX_OBJECT_TYPE_LINE
@@ -19711,6 +19722,17 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                    hw_vs->info.mesh.max_primitives, hw_vs->info.uvs.size)) {
                vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
                return;
+            }
+            /* A Metal mesh program with per-primitive records reads its
+             * workgroup's record page from SR64/SR65. As on gen1, the page
+             * size in words is tail[3]; with 0 every workgroup of the draw
+             * shares one page and the last writer's records win. */
+            if (agx_chip_g17_m5(dev->dev.chip) &&
+                hw_vs->info.uvs.mesh_primitive_page) {
+               state.raw_tail[3] =
+                  DIV_ROUND_UP(hw_vs->info.mesh.g17p_storage_B, 4);
+               /* gen1's primitive-record bit (hk_g17p_fill_mesh_state()). */
+               state.raw_prefix[1] |= 0x80;
             }
          }
          if (agx_chip_g17_m5(dev->dev.chip)) {

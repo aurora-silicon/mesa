@@ -211,13 +211,6 @@ isim_import_mesh(VkDevice device, const void *ms, size_t ms_size,
                  VkShaderEXT *out, const uint8_t *data, size_t len)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
-   /* G17S: every native mesh and object pipeline of the int-3.1 rows drew
-    * wrong pixels (modern_mesh_*, modern_object_payload_amplify on M5), where
-    * G15S draws them exactly. Refused by name until the M5 mesh path is. */
-   if (agx_chip_g17_m5(dev->dev.chip)) {
-      mesa_loge("isim: native mesh pipeline refused on g17s: M5 mesh import unverified (wrong pixels)");
-      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
-   }
    struct isim_mesh m;
    size_t rest;
    if (!out || !ms || !fs || !threads || !isim_mesh_trailer(data, len, &m, &rest) ||
@@ -351,13 +344,6 @@ isim_import_object_mesh(VkDevice device, const void *ms, size_t ms_size,
                         const uint8_t *data, size_t len)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
-   /* G17S: every native mesh and object pipeline of the int-3.1 rows drew
-    * wrong pixels (modern_mesh_*, modern_object_payload_amplify on M5), where
-    * G15S draws them exactly. Refused by name until the M5 mesh path is. */
-   if (agx_chip_g17_m5(dev->dev.chip)) {
-      mesa_loge("isim: native mesh pipeline refused on g17s: M5 mesh import unverified (wrong pixels)");
-      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
-   }
    struct isim_object o;
    const uint8_t *row, *image;
    size_t row_len, rest;
