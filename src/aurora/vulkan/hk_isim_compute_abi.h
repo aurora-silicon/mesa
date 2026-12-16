@@ -67,6 +67,12 @@ enum isim_compute_range_kind {
 #define ISIM_CS_ACCESS_READ 1
 #define ISIM_CS_ACCESS_WRITE 2
 #define ISIM_CS_ACCESS_BOUNDS 4 /* buffers */
+/* Buffers: a stage-in layout of dynamic stride (MTLBufferLayoutStrideDynamic)
+ * fetches from it, at the bind stride (attributeStride) the runtime pushes
+ * after the region: one word per such buffer, in buffer order. */
+#define ISIM_CS_ACCESS_STRIDE 8
+/* ConstantType: that stride, of the buffer whose slot is the index. */
+#define ISIM_CS_ATTRIBUTE_STRIDE 131
 /* Textures: written through the heap, by atomics or its PBE table. */
 #define ISIM_CS_ACCESS_HEAP_WRITE 4
 #define ISIM_CS_FLAG_WRITES 1
@@ -74,8 +80,12 @@ enum isim_compute_range_kind {
 #define ISIM_CS_FLAG_WRITES_IMAGES 4
 #define ISIM_CS_FLAG_READS_IMAGES 8
 /* Reads the stage-in region (ISIM_CS_STAGE_IN), which the runtime pushes
- * after the resource words as two uvec4: the origin and the size. */
+ * after the resource words as two uvec4: the origin and the size, each with
+ * a zero w. An origin w of ISIM_CS_STAGE_IN_INDIRECT is an indirect region
+ * (setStageInRegionWithIndirectBuffer:): its first two words are the GPU
+ * address of the six words, which the GPU reads at launch. */
 #define ISIM_CS_FLAG_STAGE_IN 16
+#define ISIM_CS_STAGE_IN_INDIRECT 1
 #define ISIM_CS_STAGE_IN_BYTES 24
 #define ISIM_CS_STAGE_IN_WORDS 4
 /* A GEN1 ray-tracing kernel: its pointer table starts with the runtime
@@ -137,7 +147,7 @@ struct isim_compute {
    uint16_t table_start, table_bytes, block_bytes, literal_bytes;
    uint16_t rt_driver_bytes; /* SCS driver bytes per thread the kernel needs */
    uint8_t flags, nbuf, ntex, nsmp, nword, nlive, nptr, nrange, nconst, ntg;
-   uint8_t nbounds, words; /* derived: bounds words, push words */
+   uint8_t nbounds, nstrides, words; /* derived: bounds, stride and push words */
    struct isim_compute_resource buffers[31], textures[ISIM_CS_MAX_WORDS];
    uint8_t samplers[16];
    uint64_t constexprs[16];
