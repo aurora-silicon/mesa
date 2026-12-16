@@ -51,7 +51,10 @@ enum isim_compute_range_kind {
  * 16 KiB-aligned acceleration structure holds its GEN1 id. */
 #define ISIM_CS_FLAG_RAY_TRACING 16
 #define ISIM_CS_RT_TABLE_BYTES 168
-#define ISIM_CS_RT_DRIVER_BYTES 88 /* the compact SCS layout's */
+#define ISIM_CS_RT_COMPACT_BYTES 88
+#define ISIM_CS_RT_INSTANCE_BYTES 92 /* static instance intersector */
+#define ISIM_CS_RT_DRIVER_BYTES 304 /* GEN1 candidate allocation */
+#define ISIM_CS_RT_QUERY_BYTES 276 /* primitive intersection_query */
 #define ISIM_CS_MAX_WORDS 32 /* 64-bit push words: the 256-byte window */
 #define ISIM_CS_MAX_RANGES 16
 #define ISIM_CS_MAX_SAMPLERS 32

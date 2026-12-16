@@ -24,6 +24,7 @@
 #include "aurora/compiler/agx3_rt_gen1_instance_push.h"
 #include "aurora/compiler/agx3_rt_gen1_clique.h"
 #include "aurora/compiler/agx3_rt_gen1_runtime_tables.h"
+#include "hk_gen1_apple_ift.h"
 #include "util/u_dl.h"
 #include "util/cache_ops.h"
 #include "hk_agx3_as_layout.h"
@@ -3636,7 +3637,7 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    if (!dev->gen1_rq_code_alias) goto fail;
    dev->gen1_rq_code = agx_bo_create(&dev->dev, 11108352, 0x4000,
       AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_WRITEBACK, "Gen1 ray query programs");
-   dev->gen1_rq_ift = agx_bo_create(&dev->dev, 0x4000, 0x4000,
+   dev->gen1_rq_ift = agx_bo_create(&dev->dev, 2 * AGX3_RT_GEN1_IFT_BYTES, 0x4000,
       AGX_BO_WRITEBACK, "Gen1 intersection table");
    if (!dev->gen1_rq_code || !dev->gen1_rq_ift) goto fail;
    uint8_t *code = agx_bo_map(dev->gen1_rq_code);
@@ -3761,9 +3762,11 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
           !hk_gen1_rq_generated_slot_matches(code, rows, slot, body, body_length, table, table_length))
          goto fail;
    }
+   if (!hk_gen1_apple_ift(code, rows, ift))
+      goto fail;
    if (util_has_cache_ops()) {
       util_flush_range(code, 11108352);
-      util_flush_range(ift, 0x4000);
+      util_flush_range(ift, 2 * AGX3_RT_GEN1_IFT_BYTES);
    }
    for (unsigned i = 0; i < AGX3_RT_GEN1_RUNTIME_MAP_ROWS; i++) {
       uint64_t *r = dev->gen1_rq_maps + 3 * i;

@@ -433,8 +433,8 @@ concurrent_init_worker(void *arg)
            dev->gen1_rq_code && dev->gen1_rq_code->size == RQ_CODE_BYTES &&
               memcmp(dev->gen1_rq_code->_map, ctx->ref_code, RQ_CODE_BYTES) == 0);
          T("concurrent RT init: IFT matches reference",
-           dev->gen1_rq_ift && dev->gen1_rq_ift->size == 0x4000 &&
-              memcmp(dev->gen1_rq_ift->_map, ctx->ref_ift, 0x4000) == 0);
+           dev->gen1_rq_ift && dev->gen1_rq_ift->size == 0x8000 &&
+              memcmp(dev->gen1_rq_ift->_map, ctx->ref_ift, 0x8000) == 0);
          T("concurrent RT init: user state matches reference",
            dev->gen1_rq_state && dev->gen1_rq_state->size == ctx->ref_state_size &&
               memcmp(dev->gen1_rq_state->_map, ctx->ref_state,
@@ -459,12 +459,12 @@ test_concurrent_device_init(const struct vk_features *features)
           ref->gen1_rq_state);
 
    uint8_t *ref_code = malloc(RQ_CODE_BYTES);
-   uint8_t *ref_ift = malloc(0x4000);
+   uint8_t *ref_ift = malloc(0x8000);
    const size_t ref_state_size = ref->gen1_rq_state->size;
    uint8_t *ref_state = malloc(ref_state_size);
    assert(ref_code && ref_ift && ref_state);
    memcpy(ref_code, ref->gen1_rq_code->_map, RQ_CODE_BYTES);
-   memcpy(ref_ift, ref->gen1_rq_ift->_map, 0x4000);
+   memcpy(ref_ift, ref->gen1_rq_ift->_map, 0x8000);
    memcpy(ref_state, ref->gen1_rq_state->_map, ref_state_size);
    hk_gen1_rq_finish(ref);
    free(ref);
