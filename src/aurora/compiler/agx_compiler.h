@@ -583,7 +583,8 @@ typedef struct {
 
    /* M5 texel fetch or 2D sample with independent scalar coordinates:
     * src[0] is x, src[6] is y and src[7] is the sample index of a
-    * multisampled read or the layer of an array read (null otherwise). The
+    * multisampled read or the layer of an array read (null otherwise).
+    * AGX3C can take immediate zero for a standalone array layer. The
     * staging COPYs read each component where it lives, so no contiguous
     * coordinate vector has to be collected for the read. */
    bool agx3_split_coords : 1;
@@ -1446,6 +1447,31 @@ agx3_tex_coord(const agx_instr *I, unsigned c)
    return coord;
 }
 
+/* A standalone layer occupies a whole sampler word. A register level,
+ * minimum or dynamic offset needs its own bits of the same word.
+ */
+static inline bool
+agx3_standalone_layer(const agx_instr *I)
+{
+   return I->dim == AGX_DIM_2D_ARRAY && !I->query_lod && !I->sparse &&
+          (!I->offset || I->offset_xyz) &&
+          (I->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
+           ((I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
+             I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
+             I->lod_mode == AGX_LOD_MODE_LOD_MIN) &&
+            I->src[1].type == AGX_INDEX_IMMEDIATE));
+}
+
+static inline bool
+agx3_tex_zero_layer(const agx_instr *I)
+{
+   assert(I->agx3_split_coords && I->nr_srcs == 8);
+   const agx_index layer = I->src[7];
+   return layer.type == AGX_INDEX_IMMEDIATE && layer.value == 0 &&
+          layer.size == AGX_SIZE_16 && agx_channels(layer) == 1 &&
+          !layer.memory && !layer.abs && !layer.neg && agx3_standalone_layer(I);
+}
+
 bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
                                        const agx_instr *I, agx_index texture,
                                        agx_index sampler);
@@ -1527,6 +1553,7 @@ bool agx3_hoist_pixel_independent(agx_context *ctx);
 bool agx3_lower_scalar_texture_publications(agx_context *ctx);
 bool agx3_lower_scalar_cube_coordinates(agx_context *ctx);
 bool agx3_split_texture_coordinates(agx_context *ctx);
+bool agx3_fold_m5_zero_layers(agx_context *ctx);
 bool agx3_reserve_cube_scratch(agx_context *ctx);
 void agx_lower_uniform_sources(agx_context *ctx);
 void agx3_lower_m5_live_scalar_lods(agx_context *ctx);

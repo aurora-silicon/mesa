@@ -139,7 +139,7 @@ m5_xy_sample(const agx_instr *I, bool producer, bool allow_packed_level)
 }
 
 /* Plain 2D and 2D-array coordinate publications. Split X/Y can use the
- * wide COPY, but PACK_SMPIR still reads the layer from the low 128 halves.
+ * wide COPY. A register layer still needs a low PACK_SMPIR source.
  */
 static bool
 m5_staging_coords(const agx_instr *I)
@@ -151,6 +151,8 @@ m5_staging_coords(const agx_instr *I)
          return false;
       for (unsigned c = 0; c < count; ++c) {
          const agx_index coord = agx3_tex_coord(I, c);
+         if (c == 2 && agx3_tex_zero_layer(I))
+            continue;
          if (coord.type != AGX_INDEX_REGISTER || coord.memory || coord.abs ||
              coord.neg || coord.size != AGX_SIZE_32 ||
              agx_channels(coord) != 1 || (coord.value & 1) ||
@@ -746,8 +748,8 @@ split_coords_candidate(const agx_instr *I)
           agx_is_null(I->src[5]);
 }
 
-bool
-agx3_split_texture_coordinates(agx_context *ctx)
+static bool
+split_texture_coordinates(agx_context *ctx, bool zero_only)
 {
    if ((ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
         ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C) ||
@@ -783,20 +785,50 @@ agx3_split_texture_coordinates(agx_context *ctx)
    agx_instr **defs = rzalloc_array(ctx, agx_instr *, ctx->alloc);
    if (!defs)
       return false;
+
+   /* In a fragment shader a group of framebuffer reads often shares one
+    * coordinate vector. Keep it grouped for the sample scheduler, then
+    * split it normally. Splitting these early increased fragment spills.
+    */
+   const bool group_fetches = zero_only && ctx->stage == MESA_SHADER_FRAGMENT;
+   unsigned *fetches = group_fetches ? rzalloc_array(defs, unsigned, ctx->alloc)
+                                     : NULL;
+   if (group_fetches && !fetches) {
+      ralloc_free(defs);
+      return false;
+   }
+
    agx_foreach_instr_global(ctx, I) {
       agx_foreach_ssa_dest(I, d)
          defs[I->dest[d].value] = I;
+      if (fetches && (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                      I->op == AGX_OPCODE_IMAGE_LOAD) &&
+          I->src[0].type == AGX_INDEX_NORMAL)
+         fetches[I->src[0].value]++;
    }
 
    bool progress = false;
    agx_foreach_instr_global_safe(ctx, I) {
       if (!split_coords_candidate(I))
          continue;
+      if (zero_only && (!agx3_standalone_layer(I) ||
+                        (fetches && I->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+                         fetches[I->src[0].value] > 1)))
+         continue;
+
       const unsigned n = agx_channels(I->src[0]);
       agx_instr *collect = defs[I->src[0].value];
       if (!collect || collect->op != AGX_OPCODE_COLLECT ||
           collect->nr_srcs != n)
          continue;
+      if (zero_only) {
+         if (collect->src[2].type != AGX_INDEX_NORMAL)
+            continue;
+         const agx_instr *layer = defs[collect->src[2].value];
+         if (!layer || layer->op != AGX_OPCODE_MOV_IMM || layer->imm)
+            continue;
+      }
+
       bool eligible = true;
       for (unsigned c = 0; c < n; ++c) {
          eligible &= collect->src[c].type == AGX_INDEX_NORMAL &&
@@ -826,6 +858,8 @@ agx3_split_texture_coordinates(agx_context *ctx)
          split->src[c ? c + 5 : 0] = component;
       }
       split->agx3_split_coords = true;
+      if (zero_only)
+         split->src[7] = agx_zero();
 
       /* A fetch keeps the vector's placement as an RA affinity hint: where
        * the components can sit together, allocation matches the vector's. A
@@ -836,9 +870,12 @@ agx3_split_texture_coordinates(agx_context *ctx)
           I->op == AGX_OPCODE_IMAGE_LOAD) {
          if (!ctx->collect_split_hints.data)
             util_dynarray_init(&ctx->collect_split_hints, ctx);
-         agx_instr *hint = agx_alloc_instr(&b, AGX_OPCODE_COLLECT, 1, n);
+         /* Only XY needs a placement hint if the layer becomes a literal. */
+         const unsigned words = zero_only ? 2 : n;
+         agx_instr *hint = agx_alloc_instr(&b, AGX_OPCODE_COLLECT, 1, words);
          hint->dest[0] = collect->dest[0];
-         for (unsigned c = 0; c < n; ++c)
+         hint->dest[0].channels_m1 = words - 1;
+         for (unsigned c = 0; c < words; ++c)
             hint->src[c] = collect->src[c];
          util_dynarray_append(&ctx->collect_split_hints, hint);
       }
@@ -847,7 +884,21 @@ agx3_split_texture_coordinates(agx_context *ctx)
       agx_remove_instruction(I);
       progress = true;
    }
+   ralloc_free(defs);
    return progress;
+}
+
+bool
+agx3_split_texture_coordinates(agx_context *ctx)
+{
+   return split_texture_coordinates(ctx, false);
+}
+
+bool
+agx3_fold_m5_zero_layers(agx_context *ctx)
+{
+   return ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          split_texture_coordinates(ctx, true);
 }
 
 /* The packer computed every cube sample's CEM in one shared scratch above
