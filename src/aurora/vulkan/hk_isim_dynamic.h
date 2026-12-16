@@ -103,8 +103,9 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
        !s->gprs || s->gprs > 256 || s->pre_gprs > 256 ||
        (s->pre_size && !s->pre_gprs) || s->scratch > 4096 ||
        s->pre_scratch > 4096 || s->uniforms > 512 ||
-       (s->samplers >> 16) || first != s->first || first + nt + ns > 16 ||
-       ns + s->constant_count > 16 || s->ptr_count > 16 ||
+       (s->samplers >> ISIM_STAGE_SAMPLERS) || first != s->first ||
+       first + nt + ns > ISIM_RESOURCE_WORDS ||
+       s->constant_count > ISIM_STAGE_CONSTANT_SAMPLERS || s->ptr_count > ISIM_MAX_POINTERS ||
        s->load_count > 12 || (!s->ptr_count && s->ptr_base))
       return false;
 
@@ -117,7 +118,8 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
          unsigned b = p[i];
          if (b >= buffers && b != 255 && !(vertex && b == 45) && !(b == 49 && nt) &&
              !(b == 53 && (ns || s->constant_count)) &&
-             !(!vertex && b == ISIM_LOAD_DEPTH_RANGE))
+             !(!vertex && b == ISIM_LOAD_DEPTH_RANGE) && b != ISIM_POINTER_TEXTURE_HEAP &&
+             b != ISIM_POINTER_SAMPLER_HEAP)
             return false;
          s->pointers[i] = b;
       }
@@ -162,11 +164,34 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
                return false;
          }
          memcpy(op->literal, p, n);
+      } else if (op->binding == ISIM_LOAD_HEAP_INDEX) {
+         /* One byte per 32-bit word: dense texture k, ISIM_HEAP_SAMPLER +
+          * dense sampler k, or 255 for zero. */
+         size_t n = op->count / 2;
+         if (op->offset || (op->count & 1) || n > sizeof(op->literal) ||
+             !(p = isim_take(reader, n)))
+            return false;
+         for (unsigned k = 0; k < n; k++) {
+            if (p[k] != 255 && p[k] >= nt &&
+                !(p[k] >= ISIM_HEAP_SAMPLER && p[k] - ISIM_HEAP_SAMPLER < ns))
+               return false;
+         }
+         memcpy(op->literal, p, n);
+      } else if (op->binding == ISIM_LOAD_CONSTANT_DATA) {
+         /* A pointer to `offset` inline bytes of constant data. */
+         if (op->count != 4 || !op->offset || op->offset > sizeof(op->literal) ||
+             (op->offset & 3) || !(p = isim_take(reader, op->offset)))
+            return false;
+         memcpy(op->literal, p, op->offset);
       } else if (op->binding == 45 || op->binding == ISIM_LOAD_VERTEX_COUNT) {
          if (!vertex || op->offset || op->count != 2)
             return false;
       } else if (op->binding == ISIM_LOAD_MESH_GRID) {
          if (!vertex || op->offset || op->count != 4)
+            return false;
+      } else if (op->binding == ISIM_LOAD_BLEND_CONSTANT) {
+         /* The four blend-colour floats, filled at draw time. */
+         if (vertex || op->offset || op->count != 8)
             return false;
       } else if (op->binding >= buffers || (op->offset & 3)) {
          return false;
@@ -212,20 +237,68 @@ isim_format_has_stencil(unsigned format)
           format == PIPE_FORMAT_X32_S8X24_UINT || format == PIPE_FORMAT_X24S8_UINT;
 }
 
-/* Metal pixel format numbers (MTLPixelFormat) used by ISR2 records. Owner (c)
- * extends this table; anything absent refuses the recipe. */
+/* Metal colour formats (MTLPixelFormat) used by ISR2 records, as the
+ * attachment's pipe format: hk_format_to_pipe_format() of metal2vulkan's
+ * direct VkFormat. Each has a renderable ail_pixel_format, whose tile lane
+ * width (agx3_tile_format_width()) is the one Apple's LSTCOL uses; the shader
+ * itself converts, including the sRGB curve. The extended-range formats are
+ * absent: Apple's tile holds F16 there and its PBE writes the codes, while the
+ * Vulkan image is an integer container. Anything absent refuses the recipe. */
 static unsigned
 isim_pipe_format(unsigned metal)
 {
    switch (metal) {
    case 0: return PIPE_FORMAT_NONE;
    case 10: return PIPE_FORMAT_R8_UNORM;
+   case 11: return PIPE_FORMAT_R8_SRGB;
+   case 12: return PIPE_FORMAT_R8_SNORM;
+   case 13: return PIPE_FORMAT_R8_UINT;
+   case 14: return PIPE_FORMAT_R8_SINT;
+   case 20: return PIPE_FORMAT_R16_UNORM;
+   case 22: return PIPE_FORMAT_R16_SNORM;
+   case 23: return PIPE_FORMAT_R16_UINT;
+   case 24: return PIPE_FORMAT_R16_SINT;
    case 25: return PIPE_FORMAT_R16_FLOAT;
+   case 30: return PIPE_FORMAT_R8G8_UNORM;
+   case 31: return PIPE_FORMAT_R8G8_SRGB;
+   case 32: return PIPE_FORMAT_R8G8_SNORM;
+   case 33: return PIPE_FORMAT_R8G8_UINT;
+   case 34: return PIPE_FORMAT_R8G8_SINT;
+   case 40: return PIPE_FORMAT_B5G6R5_UNORM;   /* R5G6B5_UNORM_PACK16 */
+   case 41: return PIPE_FORMAT_A1B5G5R5_UNORM; /* R5G5B5A1_UNORM_PACK16 */
+   case 42: return PIPE_FORMAT_A4B4G4R4_UNORM; /* R4G4B4A4_UNORM_PACK16 */
+   case 43: return PIPE_FORMAT_B5G5R5A1_UNORM; /* A1R5G5B5_UNORM_PACK16 */
+   case 53: return PIPE_FORMAT_R32_UINT;
+   case 54: return PIPE_FORMAT_R32_SINT;
+   case 55: return PIPE_FORMAT_R32_FLOAT;
+   case 60: return PIPE_FORMAT_R16G16_UNORM;
+   case 62: return PIPE_FORMAT_R16G16_SNORM;
+   case 63: return PIPE_FORMAT_R16G16_UINT;
+   case 64: return PIPE_FORMAT_R16G16_SINT;
    case 65: return PIPE_FORMAT_R16G16_FLOAT;
+   case 70: return PIPE_FORMAT_R8G8B8A8_UNORM;
+   case 71: return PIPE_FORMAT_R8G8B8A8_SRGB;
+   case 72: return PIPE_FORMAT_R8G8B8A8_SNORM;
+   case 73: return PIPE_FORMAT_R8G8B8A8_UINT;
+   case 74: return PIPE_FORMAT_R8G8B8A8_SINT;
    case 80: return PIPE_FORMAT_B8G8R8A8_UNORM;
    case 81: return PIPE_FORMAT_B8G8R8A8_SRGB;
    case 90: return PIPE_FORMAT_R10G10B10A2_UNORM;
+   case 91: return PIPE_FORMAT_R10G10B10A2_UINT;
+   case 92: return PIPE_FORMAT_R11G11B10_FLOAT;
+   case 93: return PIPE_FORMAT_R9G9B9E5_FLOAT;
+   case 94: return PIPE_FORMAT_B10G10R10A2_UNORM;
+   case 103: return PIPE_FORMAT_R32G32_UINT;
+   case 104: return PIPE_FORMAT_R32G32_SINT;
+   case 105: return PIPE_FORMAT_R32G32_FLOAT;
+   case 110: return PIPE_FORMAT_R16G16B16A16_UNORM;
+   case 112: return PIPE_FORMAT_R16G16B16A16_SNORM;
+   case 113: return PIPE_FORMAT_R16G16B16A16_UINT;
+   case 114: return PIPE_FORMAT_R16G16B16A16_SINT;
    case 115: return PIPE_FORMAT_R16G16B16A16_FLOAT;
+   case 123: return PIPE_FORMAT_R32G32B32A32_UINT;
+   case 124: return PIPE_FORMAT_R32G32B32A32_SINT;
+   case 125: return PIPE_FORMAT_R32G32B32A32_FLOAT;
    default: return ~0u;
    }
 }
@@ -255,7 +328,7 @@ isim_decode_core(struct isim_recipe *out, const uint8_t *body, size_t size)
    out->packed = body[7];
    out->release = isim_u16(body + 8);
    out->depth_format = out->stencil_format = PIPE_FORMAT_NONE;
-   if (out->buffers > 16)
+   if (out->buffers > ISIM_MAX_BUFFERS)
       return false;
 
    struct isim_reader reader = {body + 10, size - 10};
@@ -263,7 +336,8 @@ isim_decode_core(struct isim_recipe *out, const uint8_t *body, size_t size)
    if (!isim_decode_stage(&reader, &out->stages[0], out->buffers, 0, true, out->packed))
       return false;
    unsigned first = __builtin_popcount(vs->textures) + __builtin_popcount(vs->samplers);
-   return (!out->classes || isim_decode_stage(&reader, &out->stages[1], out->buffers, first,
+   return (!isim_recipe_fragment(out) ||
+           isim_decode_stage(&reader, &out->stages[1], out->buffers, first,
                                                false, out->packed)) && !reader.left;
 }
 
@@ -318,6 +392,49 @@ isim_decode_pixel(struct isim_recipe *out, const uint8_t *p, size_t n)
    return true;
 }
 
+/* Apple's pixel release for a fragment that stores the colour slots in
+ * written (tests/metal/native/dynamic.py release_ok()): gate bit 9; from bit
+ * 2, two bits per colour partition (slot % 3), which the loader releases
+ * unless a written slot owns it; bits 0-1 for coverage (bit 0 clear: sample
+ * mask; isim_xgc keys class 1 on 0x2f0). 0 is a recipe with no fragment. */
+static bool
+isim_release_ok(unsigned written, unsigned release)
+{
+   if (!release)
+      return !written;
+   unsigned colours = 0;
+   for (unsigned i = 0; i < ISIM_MAX_RTS; i++) {
+      if (written & (1u << i))
+         colours |= 12u << (2 * (i % 3));
+   }
+   return !(release & ~0x2ffu) && (release & 0x200) &&
+          (release & 0xfc) == (0xfc ^ colours) &&
+          ((release & 3) >= 2 || release == 0x2f0);
+}
+
+/* Record SAMPLING: per stage, vertex then fragment, u16 compare, u16 one_d,
+ * u16 one_d_array (tests/metal/native/sampling.py). Bit i of compare is dense
+ * sampler i (bound samplers, then the constexpr samplers); bit i of the
+ * others dense texture i. Follows CORE, so the stages' tables are known. */
+static bool
+isim_decode_sampling(struct isim_recipe *out, const uint8_t *p, size_t n)
+{
+   if (n != 12)
+      return false;
+   for (unsigned i = 0; i < 2; i++) {
+      struct isim_stage *s = &out->stages[i];
+      const unsigned nt = __builtin_popcount(s->textures);
+      const unsigned ns = __builtin_popcount(s->samplers) + s->constant_count;
+      s->compare = isim_u16(p + 6 * i);
+      s->one_d = isim_u16(p + 6 * i + 2);
+      s->one_d_array = isim_u16(p + 6 * i + 4);
+      if ((s->compare >> ns) || ((s->one_d | s->one_d_array) >> nt) ||
+          (s->one_d & s->one_d_array))
+         return false;
+   }
+   return true;
+}
+
 /* Owner (f): record VERTEX decodes, and the vertex stage has exactly one
  * load-248 element count, at the record's clamp half, when the record asks
  * for a bound and none otherwise. The legacy packed table carries no record. */
@@ -339,36 +456,66 @@ isim_validate_vertex(const struct isim_recipe *r)
    return counts == (v.guard ? 1 : 0) && v.guard < vs->size - vs->entry;
 }
 
+/* Record ARGUMENTS: u8 version 1, then the heaps (ISIM_ARGUMENTS_*) the
+ * vertex and the fragment stage read. It is present exactly when a stage
+ * reads a heap, and agrees with the stages' pointer slots. */
+static bool
+isim_validate_arguments(const struct isim_recipe *r)
+{
+   uint8_t heaps[2] = {0};
+   for (unsigned s = 0; s < 2; s++) {
+      for (unsigned i = 0; i < r->stages[s].ptr_count; i++) {
+         const unsigned b = r->stages[s].pointers[i];
+         heaps[s] |= b == ISIM_POINTER_TEXTURE_HEAP ? ISIM_ARGUMENTS_TEXTURE_HEAP :
+                     b == ISIM_POINTER_SAMPLER_HEAP ? ISIM_ARGUMENTS_SAMPLER_HEAP : 0;
+      }
+   }
+   if (!r->arguments_size)
+      return !heaps[0] && !heaps[1];
+   return r->arguments_size == 3 && r->arguments[0] == 1 &&
+          r->arguments[1] == heaps[0] && r->arguments[2] == heaps[1] &&
+          (heaps[0] || heaps[1]);
+}
+
 /* Rules every decoded recipe must satisfy. Owners relax their own clauses. */
 static bool
 isim_validate_recipe(const struct isim_recipe *r, bool legacy)
 {
-   unsigned written = 0;
+   unsigned masked = 0;
    for (unsigned i = 0; i < r->rt_count; i++) {
       const unsigned mask = r->masks[i];
       if (mask)
-         written |= 1u << i;
+         masked |= 1u << i;
       if (legacy && ((r->formats[i] == PIPE_FORMAT_NONE && (!i || mask)) ||
                      (mask != 0 && mask != 1 && mask != 2 &&
                       !(mask == 3 && r->formats[i] == PIPE_FORMAT_R16G16_FLOAT) && mask != 15)))
          return false;
    }
-   if (r->rt_count > 2 || r->classes != written ||
-       !isim_validate_vertex(r) || r->arguments_size)
+   /* The written slots are the ones Apple's fragment stores: with record
+    * TARGETS a masked slot whose blend is a no-op is left out; the legacy
+    * CORE slots write exactly their masks. A fragment stage exists exactly
+    * when there is a pixel release. Blend-colour loads come with
+    * ISIM_RECIPE_BLEND_CONSTANT and only in the fragment stage. */
+   bool blend_constant = false;
+   for (unsigned i = 0; r->release && i < r->stages[1].load_count; i++)
+      blend_constant |= r->stages[1].loads[i].binding == ISIM_LOAD_BLEND_CONSTANT;
+   if (r->rt_count > 2 ||
+       (legacy ? r->classes != masked : (r->classes & ~masked) != 0) ||
+       !r->release != !r->stages[1].size ||
+       !(r->flags & ISIM_RECIPE_BLEND_CONSTANT) != !blend_constant ||
+       !isim_validate_vertex(r) || !isim_validate_arguments(r))
       return false;
    /* (d) 1, 2, 4 or 8 samples (record PIXEL); depth and stencil formats were
     * checked by isim_decode_depth. Fragment flags need a fragment, and a
     * depth, stencil or coverage update owns pixel class 1, so the loader
     * must not release it. */
    if ((r->samples != 1 && r->samples != 2 && r->samples != 4 && r->samples != 8) ||
-       (r->flags & ~ISIM_RECIPE_ZS_FLAGS) || (r->flags && !r->classes) ||
+       (r->flags & ~(ISIM_RECIPE_ZS_FLAGS | ISIM_RECIPE_BLEND_CONSTANT)) ||
+       (r->flags && !isim_recipe_fragment(r)) ||
        ((r->flags & (ISIM_RECIPE_CLASS1_UPDATES | ISIM_RECIPE_ALPHA_TO_COVERAGE)) &&
         (r->release & 1)))
       return false;
-   return (r->classes == 0 && r->release == 0) ||
-          (r->classes == 1 && (r->release == 0x2f3 || r->release == 0x2f2 || r->release == 0x2f0)) ||
-          (r->classes == 2 && r->release == 0x2cf) ||
-          (r->classes == 3 && r->release == 0x2c3);
+   return isim_release_ok(r->classes, r->release);
 }
 
 enum isim_record {
@@ -378,6 +525,7 @@ enum isim_record {
    ISIM_RECORD_PIXEL = 0x12,
    ISIM_RECORD_VERTEX = 0x20,
    ISIM_RECORD_ARGUMENTS = 0x30,
+   ISIM_RECORD_SAMPLING = 0x31,
 };
 
 /* ISR1: the CORE body after the magic. ISR2: u8 record count, then records of
@@ -417,6 +565,7 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
       case ISIM_RECORD_TARGETS: ok = isim_decode_targets(&out, p, n); break;
       case ISIM_RECORD_DEPTH: ok = isim_decode_depth(&out, p, n); break;
       case ISIM_RECORD_PIXEL: ok = isim_decode_pixel(&out, p, n); break;
+      case ISIM_RECORD_SAMPLING: ok = isim_decode_sampling(&out, p, n); break;
       case ISIM_RECORD_VERTEX:
          ok = n && n <= sizeof(out.vertex);
          if (ok)

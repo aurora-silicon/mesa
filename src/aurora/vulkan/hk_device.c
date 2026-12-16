@@ -1129,6 +1129,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       &dev->cmd_dispatch, &vk_common_device_entrypoints, false);
 
    simple_mtx_init(&dev->code_heap.lock, mtx_plain);
+   simple_mtx_init(&dev->isim_heap.lock, mtx_plain);
    dev->dev.code_alloc = hk_code_alloc_linked;
 
    result = vk_device_init(&dev->vk, &pdev->vk, &dispatch_table, pCreateInfo,
@@ -1737,6 +1738,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_bo_unreference(&dev->dev, dev->rodata.heap_bo);
    agx_bo_unreference(&dev->dev, dev->rodata.indexed_heap_pointers_bo);
    agx_bo_unreference(&dev->dev, dev->rodata.bo);
+   hk_isim_heap_finish(dev);
    for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s)
       agx_bo_unreference(&dev->dev, dev->heap_slots[s]);
    simple_mtx_destroy(&dev->heap_lock);

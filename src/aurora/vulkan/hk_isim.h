@@ -29,7 +29,42 @@
  * threadgroups_per_grid finds the grid without an object payload. */
 #define ISIM_LOAD_MESH_GRID 239
 
+/* Argument buffers (owner g, record ARGUMENTS). A heap-mode stage indexes the
+ * texture heap (pointer slot 47) and the sampler heap (52) with resource
+ * indices (hk_isim_heap.h). ISIM_LOAD_HEAP_INDEX fills one 32-bit word per
+ * literal byte: the resource index of dense texture k (byte k), of dense
+ * sampler k (byte ISIM_HEAP_SAMPLER + k), or 0 (byte 255). The words of
+ * ISIM_LOAD_CONSTANT_DATA take the address of its `offset` inline bytes. */
+#define ISIM_LOAD_HEAP_INDEX       240
+#define ISIM_LOAD_CONSTANT_DATA    241
+#define ISIM_HEAP_SAMPLER          0x40
+#define ISIM_POINTER_TEXTURE_HEAP  47
+#define ISIM_POINTER_SAMPLER_HEAP  52
+#define ISIM_ARGUMENTS_TEXTURE_HEAP (1u << 0)
+#define ISIM_ARGUMENTS_SAMPLER_HEAP (1u << 1)
+#define ISIM_HEAP_TEXTURES 131072
+/* The runtime's sampler indices: 1..3999 for sampler states and constexpr
+ * samplers, 4000..7999 for states bound with LOD clamps of their own. */
+#define ISIM_HEAP_SAMPLERS 8192
+/* A heap-mode stage samples its constant sampler k through the sampler heap
+ * with handle k, so placed samplers start here (hk_isim_heap.h). */
+#define ISIM_HEAP_FIRST_SAMPLER 16
+
+/* Each draw pushes the resource IDs of both stages' textures and samplers,
+ * dense from push offset 0: 8 bytes each while there are at most
+ * ISIM_WIDE_RESOURCES, else their 4-byte low words, up to ISIM_RESOURCE_WORDS. */
+#define ISIM_WIDE_RESOURCES 16
+#define ISIM_RESOURCE_WORDS 64
+#define ISIM_STAGE_TEXTURES 32
+#define ISIM_STAGE_SAMPLERS 16
+#define ISIM_STAGE_CONSTANT_SAMPLERS 16
+
 #define ISIM_MAX_RTS 8
+/* Dense buffer slots of both stages, bound as Vulkan vertex bindings, and
+ * entries of one stage's pointer table. Load and pointer codes below
+ * ISIM_MAX_BUFFERS name dense buffers; 45, 49 and 53 stay above them. */
+#define ISIM_MAX_BUFFERS 32
+#define ISIM_MAX_POINTERS 32
 
 /* ISR2 recipe flags (record PIXEL). */
 #define ISIM_RECIPE_WRITES_DEPTH       (1u << 0)
@@ -50,6 +85,11 @@
    (ISIM_RECIPE_WRITES_DEPTH | ISIM_RECIPE_WRITES_STENCIL |                    \
     ISIM_RECIPE_WRITES_SAMPLE_MASK | ISIM_RECIPE_DISCARD)
 
+/* Owner (d): a recipe has a fragment when it writes colour or its loader
+ * releases pixel classes. A depth, stencil or alpha-tested fragment without
+ * colour has classes 0 and release 0x2fe (or 0x2ff when it does nothing). */
+#define isim_recipe_fragment(r) ((r)->classes || (r)->release)
+
 struct isim_load {
    uint16_t start, count;
    uint8_t binding;
@@ -62,11 +102,15 @@ struct isim_stage {
    uint32_t size, entry, pre_size, scratch, pre_scratch;
    uint16_t gprs, staging, pre_gprs, pre_staging, uniforms;
    uint64_t live;
-   uint8_t ptr_base, ptr_count, pointers[16], load_count;
+   uint8_t ptr_base, ptr_count, pointers[ISIM_MAX_POINTERS], load_count;
    struct isim_load loads[12];
    uint32_t textures, samplers;
    uint8_t first, constant_count;
    uint64_t constants[16];
+   /* Record SAMPLING: dense sampler positions (bound samplers, then the
+    * constants) that a depth comparison reads, and dense texture positions
+    * Apple's code reads as 1D and as 1D arrays. */
+   uint16_t compare, one_d, one_d_array;
 };
 
 struct isim_recipe {
