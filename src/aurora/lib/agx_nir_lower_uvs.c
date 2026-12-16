@@ -420,39 +420,45 @@ agx_assign_uvs(struct agx_varyings_vs *varyings,
 
    assert(!(flat_mask & linear_mask & layout->written));
 
-   /* TODO: Link FP16 varyings */
-   unsigned num_32_smooth = 0, num_32_flat = 0, num_32_linear = 0;
-   struct {
-      uint32_t *num;
-      uint64_t mask;
-   } parts[] = {
-      {&num_32_smooth, ~flat_mask & ~linear_mask},
-      {&num_32_flat, flat_mask},
-      {&num_32_linear, linear_mask},
-   };
+   /* The 32-bit groups take one UVS word per component. The 16-bit groups
+    * follow in the same order, each packed in pairs and padded to a word,
+    * and VARYING_COUNTS counts their components. Their coefficient slots
+    * are dense, one per component after the 32-bit ones, so the index given
+    * to a 16-bit slot continues the 32-bit numbering for
+    * agx_link_varyings_vs_fs() rather than naming a UVS word.
+    */
+   const uint64_t masks[] = {~flat_mask & ~linear_mask, flat_mask, linear_mask};
+   const uint64_t written[] = {layout->written & ~layout->written_16,
+                               layout->written & layout->written_16};
+   unsigned num[2][ARRAY_SIZE(masks)] = {0};
 
    unsigned base = layout->group_offs[UVS_VARYINGS];
 
-   for (unsigned p = 0; p < ARRAY_SIZE(parts); ++p) {
-      u_foreach_bit64(loc, parts[p].mask & layout->written) {
-         assert(loc < ARRAY_SIZE(varyings->slots));
-         varyings->slots[loc] = base;
+   for (unsigned bits = 0; bits < ARRAY_SIZE(written); ++bits) {
+      for (unsigned p = 0; p < ARRAY_SIZE(masks); ++p) {
+         u_foreach_bit64(loc, masks[p] & written[bits]) {
+            assert(loc < ARRAY_SIZE(varyings->slots));
+            varyings->slots[loc] = base;
 
-         base += layout->components[loc];
-         (*parts[p].num) += layout->components[loc];
+            base += layout->components[loc];
+            num[bits][p] += layout->components[loc];
+         }
       }
    }
 
+   varyings->user_32 = num[0][0] + num[0][1] + num[0][2];
+   varyings->user_16 = num[1][0] + num[1][1] + num[1][2];
+
    agx_pack(&varyings->counts_32, VARYING_COUNTS, cfg) {
-      cfg.smooth = num_32_smooth;
-      cfg.flat = num_32_flat;
-      cfg.linear = num_32_linear;
+      cfg.smooth = num[0][0];
+      cfg.flat = num[0][1];
+      cfg.linear = num[0][2];
    }
 
    agx_pack(&varyings->counts_16, VARYING_COUNTS, cfg) {
-      cfg.smooth = 0;
-      cfg.flat = 0;
-      cfg.linear = 0;
+      cfg.smooth = num[1][0];
+      cfg.flat = num[1][1];
+      cfg.linear = num[1][2];
    }
 }
 
@@ -512,10 +518,12 @@ agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
    struct agx_cf_binding_packed *bindings = (void *)(header + 1);
 
    /* The slots of each vertex are W, then Z and the two barycentric words
-    * if read, then the user varyings. */
+    * if read, then the user varyings. The header counts the 32-bit slots;
+    * the 16-bit varyings take the slots after them (agx_assign_uvs()). */
    unsigned bary_base = 1 + (fs->reads_z ? 1 : 0);
    unsigned user_base = bary_base + (fs->reads_barycentrics ? 2 : 0);
-   unsigned nr_slots = user_base + nr_user_indices;
+   unsigned nr_slots =
+      user_base + (vs->user_16 ? vs->user_32 : nr_user_indices);
 
    agx_pack(header, CF_BINDING_HEADER, cfg) {
       cfg.number_of_32_bit_slots = nr_slots;
