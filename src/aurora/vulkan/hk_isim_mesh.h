@@ -251,7 +251,8 @@ isim_import_mesh(VkDevice device, const void *ms, size_t ms_size,
    if (result == VK_SUCCESS)
       result = isim_mesh_objects(dev, obj[0]);
    if (result == VK_SUCCESS)
-      result = isim_compiled_stage(dev, &obj[1]->variants[0], id, true, fs, digests[1]);
+      result = isim_compiled_stage_linked(dev, &obj[1]->variants[0], id, true, fs,
+                                            digests[1], true);
    if (result != VK_SUCCESS) {
       for (unsigned j = 0; j < 2; ++j)
          if (obj[j])

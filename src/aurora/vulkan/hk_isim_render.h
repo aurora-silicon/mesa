@@ -70,9 +70,12 @@ isim_recipe_for(unsigned id)
    return id && id <= ARRAY_SIZE(recipes) ? &recipes[id - 1] : NULL;
 }
 
+/* mesh_link: the row's link blob is a mesh pipeline's (isim_mesh_link()),
+ * which shares version 2 with the generic linkage blob but not its layout. */
 static VkResult
-isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
-                    bool fs, const void *text, const uint8_t *digest)
+isim_compiled_stage_linked(struct hk_device *dev, struct hk_shader *s,
+                           unsigned id, bool fs, const void *text,
+                           const uint8_t *digest, bool mesh_link)
 {
    const struct isim_recipe *r = isim_recipe_for(id);
    const struct isim_stage *p = &r->stages[fs];
@@ -172,7 +175,8 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
    }
    if (id >= ISIM_DYNAMIC_FIRST) {
       const struct isim_extra *row = &isim_extra_rows[id - ISIM_DYNAMIC_FIRST];
-      if (!isim_dynamic_link(s, fs, row->link, row->len))
+      if (!(mesh_link ? isim_mesh_link(s, fs, row->link, row->len)
+                      : isim_dynamic_link(s, fs, row->link, row->len)))
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    } else {
       isim_linkage(s, id, fs);
@@ -231,6 +235,13 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
    result = hk_upload_shader(dev, s);
    s->compiled = result == VK_SUCCESS;
    return result;
+}
+
+static VkResult
+isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
+                    bool fs, const void *text, const uint8_t *digest)
+{
+   return isim_compiled_stage_linked(dev, s, id, fs, text, digest, false);
 }
 
 static VkResult
