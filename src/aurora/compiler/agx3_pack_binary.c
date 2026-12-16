@@ -5022,8 +5022,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
       (((vertex_stage || compute_stage) && (immediate_lod || gradient_lod)) ||
        m5_fragment_3d);
    const bool m5_banked_2d_grad = enc == AGX_ISA_ENCODING_AGX3C && !g18g &&
-      I->dim == AGX_DIM_2D && !vertex_stage && gradient_lod && !gradient_min &&
-      !shadow && !offset && !query_lod && !min_lod;
+      !vertex_stage && agx3_m5_banked_2d_grad(I);
    const bool combined_array_lod = array && !cube && !staged_offset &&
       ((explicit_lod && !immediate_lod) || register_bias || min_lod);
    const bool banked_shadow_array = enc == AGX_ISA_ENCODING_AGX3C &&
@@ -5037,6 +5036,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
        ((enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C) ||
         native_staged_coords ||
         (array && !relocatable_array && !banked_shadow_array &&
+         !m5_banked_2d_grad &&
          !(enc == AGX_ISA_ENCODING_AGX3B && vertex_stage &&
            explicit_lod && immediate_lod && !shadow && !offset)) ||
         (three_d && !m5_banked_3d &&
@@ -15988,7 +15988,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       struct agx3_m5_stage_entry stage_cache[4] = {{0}};
       unsigned stage_cache_active = 0;
       uint64_t stage_cache_halves = 0;
-      /* An M5 fragment gradient sample stages at fixed banks from 0 (its
+      /* A non-relocatable fragment gradient stages at fixed banks from 0 (its
        * coordinates, then the interleaved derivatives up to
        * AGX3_TEX_GRADIENT_BANK_DDY_Y or _DDY_Z). Samples placed ahead of it
        * in the same block take free banks above that range first, so it need
@@ -15999,8 +15999,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          agx_foreach_instr_in_block(block, J) {
             if (J->op == AGX_OPCODE_TEXTURE_SAMPLE && !agx_texture_resource(J) &&
                 J->lod_mode == AGX_LOD_MODE_LOD_GRAD &&
-                !(J->dim == AGX_DIM_2D && !ctx->key->dev.emit_agx3d &&
-                  !J->shadow && !J->offset && !J->query_lod)) {
+                (ctx->key->dev.emit_agx3d || !agx3_m5_banked_2d_grad(J))) {
                fixed_gradient_staging = MAX2(fixed_gradient_staging,
                   (J->dim == AGX_DIM_3D ? AGX3_TEX_GRADIENT_BANK_DDY_Z
                                         : AGX3_TEX_GRADIENT_BANK_DDY_Y) + 2);
@@ -17710,9 +17709,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                I->lod_mode == AGX_LOD_MODE_LOD_MIN;
             const bool m5_banked_2d_grad =
                enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
-               I->dim == AGX_DIM_2D && !vertex_explicit_lod &&
-               I->lod_mode == AGX_LOD_MODE_LOD_GRAD &&
-               !I->shadow && !I->offset && !I->query_lod;
+               !vertex_explicit_lod && agx3_m5_banked_2d_grad(I);
             const bool relocatable_coordinates =
                (enc == AGX_ISA_ENCODING_AGX3B ||
                 enc == AGX_ISA_ENCODING_AGX3C) && slot != 0 &&
@@ -17872,15 +17869,14 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   const bool allow_interleaved =
                      ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open;
                   if (I->lod_mode == AGX_LOD_MODE_LOD_GRAD &&
-                      I->dim == AGX_DIM_2D &&
-                      (m5_banked_2d_grad || bank_base == 0) &&
+                      (m5_banked_2d_grad ||
+                       (I->dim == AGX_DIM_2D && bank_base == 0)) &&
                       sample_span == 16) {
                      next_sample = agx3_m5_next_grad_sample(
                         block, I, allow_interleaved, &next_reuse_grad);
-                     /* Relocatable 2D gradient samples keep the current bank
-                      * only when both coordinates and gradients match; a
-                      * differing gradient takes a disjoint 16-half bank rather
-                      * than draining in-flight samples to reuse XY. */
+                     /* Keep a relocatable bank only for an exact match,
+                      * including the array layer. Otherwise stage the new
+                      * gradients in a disjoint bank while this one is live. */
                      if (m5_banked_2d_grad && !next_reuse_grad)
                         next_sample = NULL;
                   } else if (relocatable_2d_array && relocatable_coordinates &&

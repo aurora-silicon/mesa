@@ -336,11 +336,28 @@ agx3_m5_next_sample_xy(const agx_block *block, const agx_instr *sample,
    }
 }
 
+/* The XY pair, optional layer at +6 and derivatives at +8..15 all move
+ * together. Register-indexed arrays use the fixed slot-6 staging protocol.
+ * Keep planning, the fixed-bank reservation and emission in agreement.
+ */
+bool
+agx3_m5_banked_2d_grad(const agx_instr *I)
+{
+   return I->lod_mode == AGX_LOD_MODE_LOD_GRAD && !I->shadow && !I->offset &&
+          !I->query_lod &&
+          (I->dim == AGX_DIM_2D ||
+           (I->dim == AGX_DIM_2D_ARRAY && !I->sparse && I->nr_srcs >= 5 &&
+            I->src[3].type != AGX_INDEX_REGISTER &&
+            I->src[4].type != AGX_INDEX_REGISTER));
+}
+
 static bool
 m5_grad_sample(const agx_instr *I)
 {
    const bool split = I->agx3_split_coords;
-   if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->dim != AGX_DIM_2D ||
+   const bool array = I->dim == AGX_DIM_2D_ARRAY;
+   if (I->op != AGX_OPCODE_TEXTURE_SAMPLE ||
+       (array ? !agx3_m5_banked_2d_grad(I) : I->dim != AGX_DIM_2D) ||
        I->nr_srcs != (split ? 8 : 6) || I->nr_dests != 1 ||
        agx_texture_resource(I) || I->agx3_tex_coords_staged || I->shadow ||
        I->sparse || I->query_lod || I->gather != AGX_GATHER_NONE ||
@@ -354,15 +371,16 @@ m5_grad_sample(const agx_instr *I)
        I->src[1].value + 6 >= 128)
       return false;
 
+   const unsigned count = array ? 3 : 2;
    if (split) {
-      if (!agx_is_null(I->src[7]))
+      if (!array && !agx_is_null(I->src[7]))
          return false;
-      for (unsigned c = 0; c < 2; ++c) {
+      for (unsigned c = 0; c < count; ++c) {
          const agx_index coord = agx3_tex_coord(I, c);
          if (coord.type != AGX_INDEX_REGISTER || coord.memory || coord.abs ||
              coord.neg || coord.size != AGX_SIZE_32 ||
              agx_channels(coord) != 1 || (coord.value & 1) ||
-             coord.value + 2 > 256)
+             coord.value + 2 > (c < 2 ? 256 : 128))
             return false;
       }
       return true;
@@ -371,8 +389,8 @@ m5_grad_sample(const agx_instr *I)
    const agx_index coord = I->src[0];
    return coord.type == AGX_INDEX_REGISTER && !coord.memory && !coord.abs &&
           !coord.neg && coord.size == AGX_SIZE_32 &&
-          agx_channels(coord) == 2 && !(coord.value & 3) &&
-          coord.value + 4 <= 128;
+          agx_channels(coord) == count && !(coord.value & 3) &&
+          coord.value + 2 * count <= 128;
 }
 
 const agx_instr *
@@ -384,17 +402,17 @@ agx3_m5_next_grad_sample(const agx_block *block, const agx_instr *sample,
    if (!m5_grad_sample(sample))
       return NULL;
 
-   const agx_index x = agx3_tex_coord(sample, 0);
-   const agx_index y = agx3_tex_coord(sample, 1);
+   const unsigned count = sample->dim == AGX_DIM_2D_ARRAY ? 3 : 2;
    const agx_index grad = sample->src[1];
    bool grad_alive = true;
    unsigned intervening_tex = 0;
    const agx_instr *I = sample;
    for (;;) {
       agx_foreach_dest(I, d) {
-         if (dest_overlaps_register(I, d, x) ||
-             dest_overlaps_register(I, d, y))
-            return NULL;
+         for (unsigned c = 0; c < count; ++c) {
+            if (dest_overlaps_register(I, d, agx3_tex_coord(sample, c)))
+               return NULL;
+         }
          if (dest_overlaps_register(I, d, grad))
             grad_alive = false;
       }
@@ -405,18 +423,18 @@ agx3_m5_next_grad_sample(const agx_block *block, const agx_instr *sample,
       I = list_entry(I->link.next, agx_instr, link);
       if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
          if (m5_grad_sample(I)) {
-            if (I->offset == sample->offset &&
-                I->offset_xyz == sample->offset_xyz &&
-                same_register_value(agx3_tex_coord(I, 0), x) &&
-                same_register_value(agx3_tex_coord(I, 1), y)) {
-               if (reuse_grad_out)
-                  *reuse_grad_out =
-                     grad_alive && same_register_value(I->src[1], grad);
-               return I;
+            if (I->dim != sample->dim || I->offset != sample->offset ||
+                I->offset_xyz != sample->offset_xyz)
+               return NULL;
+            for (unsigned c = 0; c < count; ++c) {
+               if (!same_register_value(agx3_tex_coord(I, c),
+                                        agx3_tex_coord(sample, c)))
+                  return NULL;
             }
-            /* Every 2D LOD_GRAD stages into fixed halves 0..15, so a
-             * non-matching gradient sample overwrites the cached bank. */
-            return NULL;
+            if (reuse_grad_out)
+               *reuse_grad_out =
+                  grad_alive && same_register_value(I->src[1], grad);
+            return I;
          }
          if (allow_interleaved && m5_xy_sample(I, false, true) && ++intervening_tex < 4)
             continue;
