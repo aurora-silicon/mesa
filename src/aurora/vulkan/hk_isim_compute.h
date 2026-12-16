@@ -586,6 +586,19 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
     * agx_compute_ray_query(): drm/aurora takes the compute SCS layout and
     * intersection tables only with DRM_AURORA_FEAT_COMPUTE_RAY_QUERY; without
     * it every kick of this kernel would be refused at submit. */
+   /* An imageblock kernel launches with agx_shader_info.imageblock_stride.
+    * The native AGX3 launch (G15S, G16G, G17P) describes the block in the
+    * program's SPECLM, as a fragment program describes its tile
+    * (agx3_compute_program.c), and reads it back exact. The HAL300 launch
+    * (G17S) passes the stride in its compute resources alone, and c_ib2 read
+    * zeros back on M5: no such kernel launches there until that is exact. */
+   if (c->imageblock && !agx_chip_native_agx3(chip)) {
+      mesa_loge("isim: imageblock kernel refused on %s: the HAL300 compute launch "
+                "does not keep a kernel's imageblock (%u-byte samples)",
+                chip == AGX_CHIP_G17S ? "g17s" : "this GPU", (unsigned)c->imageblock);
+      goto unsupported;
+   }
+
    const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
    const bool compact = rt && c->rt_driver_bytes <= ISIM_CS_RT_COMPACT_BYTES;
    if (rt && chip == AGX_CHIP_G17S) {
