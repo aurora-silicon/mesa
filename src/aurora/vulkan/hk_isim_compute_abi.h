@@ -15,6 +15,7 @@ enum isim_compute_source {
    ISIM_CS_GRID_A = 35,   /* uint3 multiplied by GRID_B: threads per grid */
    ISIM_CS_GRID_B = 36,
    ISIM_CS_DIVIDE = 37,   /* {m, s} per threads-per-threadgroup value */
+   ISIM_CS_STAGE_IN = 40, /* the stage-in region: origin[3], size[3] */
    ISIM_CS_HEAP_TEXTURES = 42, /* texture descriptors at each heap index */
    ISIM_CS_HEAP_IMAGES = 43,   /* PBE descriptors at each heap index */
    ISIM_CS_HEAP_INFO = 46,     /* one 64-bit word at each heap index */
@@ -47,6 +48,11 @@ enum isim_compute_range_kind {
 #define ISIM_CS_FLAG_MATRIX 2
 #define ISIM_CS_FLAG_WRITES_IMAGES 4
 #define ISIM_CS_FLAG_READS_IMAGES 8
+/* Reads the stage-in region (ISIM_CS_STAGE_IN), which the runtime pushes
+ * after the resource words as two uvec4: the origin and the size. */
+#define ISIM_CS_FLAG_STAGE_IN 16
+#define ISIM_CS_STAGE_IN_BYTES 24
+#define ISIM_CS_STAGE_IN_WORDS 4
 #define ISIM_CS_MAX_WORDS 32 /* 64-bit push words: the 256-byte window */
 #define ISIM_CS_MAX_RANGES 16
 #define ISIM_CS_MAX_SAMPLERS 32
