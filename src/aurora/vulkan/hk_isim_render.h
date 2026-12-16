@@ -1,5 +1,6 @@
-/* Apple-compiled, monolithic shaders. The private tables are generated from
- * this chip's inspected compiler output. Never infer the ABI from code size. */
+/* Apple-compiled, monolithic shaders. The optional static rows are generated
+ * from one chip's inspected compiler output; compiler responses name their
+ * own chip. Never infer the ABI from code size. */
 #include "hk_isim.h"
 #include "hk_isim_generated.h"
 #include "hk_isim_dynamic.h"
@@ -11,23 +12,37 @@
 static_assert(ARRAY_SIZE(recipes) < ISIM_DYNAMIC_FIRST, "native recipe ids");
 struct isim_extra {
    struct isim_recipe recipe;
+   enum agx_chip chip;
    uint8_t link[69], len;
 };
 static struct isim_extra isim_extra_rows[1024];
 static unsigned isim_extra_count;
 static simple_mtx_t isim_extra_lock = SIMPLE_MTX_INITIALIZER;
 
-static unsigned
-isim_register_extra(const uint8_t *data, size_t len)
+/* The compiler target that produced a response, as its blob names it. */
+static const char *
+isim_chip_name(enum agx_chip chip)
 {
-   if (!data || len < 13)
+   switch (chip) {
+   case AGX_CHIP_G15S: return "g15s";
+   case AGX_CHIP_G16G: return "g16g";
+   case AGX_CHIP_G17P: return "g17p";
+   case AGX_CHIP_G17S: return "g17s";
+   default: return NULL;
+   }
+}
+
+/* Compiler responses carry their own target, so any device of a supported
+ * chip can import them. Only the static rows are bound to ISIM_CHIP. */
+static unsigned
+isim_register_extra(enum agx_chip device_chip, const uint8_t *data, size_t len)
+{
+   const char *chip = isim_chip_name(device_chip);
+   if (!chip || !data || len < 13)
       return 0;
-   const char *chip = ISIM_CHIP == AGX_CHIP_G15S ? "g15s" :
-                      ISIM_CHIP == AGX_CHIP_G16G ? "g16g" :
-                      ISIM_CHIP == AGX_CHIP_G17S ? "g17s" : "g17p";
    uint32_t n;
    memcpy(&n, data + 4, sizeof(n));
-   struct isim_extra row = {0};
+   struct isim_extra row = {.chip = device_chip};
    if (memcmp(data, chip, 4) || n > len - 13 || len - 8 - n > sizeof(row.link) ||
        !isim_decode_recipe(&row.recipe, data + 8, n))
       return 0;
@@ -168,7 +183,9 @@ isim_import_pair(VkDevice device, const void *vs, size_t vs_size,
 {
    VK_FROM_HANDLE(hk_device, dev, device);
    const struct isim_recipe *r = isim_recipe_for(id);
-   if (!r || dev->dev.chip != ISIM_CHIP || dev->vk.shader_ops != &hk_device_shader_ops ||
+   const enum agx_chip chip = id >= ISIM_DYNAMIC_FIRST
+      ? isim_extra_rows[id - ISIM_DYNAMIC_FIRST].chip : ISIM_CHIP;
+   if (!r || dev->dev.chip != chip || dev->vk.shader_ops != &hk_device_shader_ops ||
        !out || !vs || (r->classes && !fs) || vs_size != r->stages[0].size || fs_size != r->stages[1].size)
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    const unsigned count = r->classes ? 2 : 1;
@@ -223,6 +240,7 @@ isim_import_dynamic(VkDevice device, const void *vs, size_t vs_size,
                     const void *fs, size_t fs_size, VkShaderEXT *out,
                     const uint8_t *data, size_t len)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
    return isim_import_pair(device, vs, vs_size, fs, fs_size, out,
-                           isim_register_extra(data, len));
+                           dev ? isim_register_extra(dev->dev.chip, data, len) : 0);
 }
