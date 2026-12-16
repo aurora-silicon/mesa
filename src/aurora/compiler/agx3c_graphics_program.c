@@ -72,6 +72,13 @@ g17g_graphics_program_generate(
        (desc->colour_classes & ~7u) ||
        (!desc->fragment && desc->colour_classes) ||
 
+       /* A compute kernel's imageblock is one 32x32 single-sample block. */
+       (stage == AGX_IOTO_G17G_PROGRAM_COMPUTE &&
+        desc->imageblock.sample_size_B &&
+        ((desc->imageblock.sample_size_B & 7) ||
+         desc->imageblock.nr_samples != 1 ||
+         desc->imageblock.tile_size_px != 32 * 32 ||
+         desc->imageblock.sample_size_B * 32u * 32u > 65536)) ||
        (desc->fragment &&
         ((desc->imageblock.sample_size_B > 248 ||
           (desc->imageblock.sample_size_B & 7)) ||
@@ -115,10 +122,13 @@ g17g_graphics_program_generate(
    /* Original LdShdrTransformFragment skips encodeImageBlockData when the
     * allocation is zero and emits the no-imageblock form, including for
     * fragment tile programs. Nonzero strides are rounded to eight bytes;
-    * they need not be powers of two (native stride24 emits byte7=0x18). */
-   memcpy(tail.bytes,
-          speclm[desc->fragment && desc->imageblock.sample_size_B != 0],
-          AGX_IOTO_SPECLM_SIZE);
+    * they need not be powers of two (native stride24 emits byte7=0x18).
+    * A compute kernel with an imageblock describes it the same way, as a
+    * G17P kernel does (agx3_compute_program.c): with the no-imageblock form
+    * its block stores are lost and its block loads read zeros. */
+   const bool block = desc->imageblock.sample_size_B != 0 &&
+                      (desc->fragment || stage == AGX_IOTO_G17G_PROGRAM_COMPUTE);
+   memcpy(tail.bytes, speclm[block], AGX_IOTO_SPECLM_SIZE);
    if (desc->threadgroup_memory_size_B) {
 
       struct agx_ioto_state shared = {0};
@@ -126,11 +136,24 @@ g17g_graphics_program_generate(
       shared.f[1] = 165;
       shared.f[18] = desc->threadgroup_memory_size_B;
       shared.f[24] = 1;
-      if (!agx_ioto_state_pack_speclm(chip, &shared, tail.bytes,
+      uint8_t packed[AGX_IOTO_SPECLM_SIZE];
+      if (!agx_ioto_state_pack_speclm(chip, &shared, packed,
                                        AGX_IOTO_SPECLM_SIZE))
          return false;
+      if (block) {
+         /* Threadgroup memory beside a kernel's imageblock keeps its own
+          * fields: the enable (word 0 bit 3) and the byte size (word 0 bits
+          * 5-15 and word 1 bits 3-7, agx_ioto_state_encode_speclm()), none
+          * of which the block's (word 0 bit 4, word 1 bits 8-15, word 3)
+          * use. */
+         tail.bytes[0] |= packed[0] & 0xe8;
+         tail.bytes[1] |= packed[1];
+         tail.bytes[2] |= packed[2] & 0xf8;
+      } else {
+         memcpy(tail.bytes, packed, AGX_IOTO_SPECLM_SIZE);
+      }
    }
-   if (desc->fragment && desc->imageblock.sample_size_B) {
+   if (block) {
 
       tail.bytes[7] = (uint8_t)desc->imageblock.sample_size_B;
       tail.bytes[3] = desc->imageblock.tile_size_px == 16 * 16 ? 0xac :

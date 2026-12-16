@@ -263,6 +263,9 @@ test_g17g_programs(enum agx_chip chip)
          desc.shader_va = UINT64_C(0x100000003c0);
          desc.shader_binary_size = 64;
          desc.compiler_d = 0;
+         /* A kernel without an imageblock: the block above describes the
+          * fragment tile, which a vertex program ignores. */
+         desc.imageblock = (struct agx_ioto_g17p_imageblock){0};
          CHECK(agx3_g17g_compute_program_generate(chip, &desc, &output));
          CHECK(output.length == 84);
          CHECK(!memcmp(output.bytes, expected_tail[0], 8));
@@ -333,6 +336,49 @@ test_g17g_programs(enum agx_chip chip)
             CHECK(!agx3_g17g_compute_program_generate(chip, &desc, &output));
          }
          desc.threadgroup_memory_size_B = 0;
+
+         /* A kernel's imageblock takes the 32x32 block form a fragment
+          * program's tile does; threadgroup memory beside it keeps its own
+          * enable and size fields. */
+         const struct {
+            uint8_t sample_B;
+            uint32_t shared;
+            uint8_t speclm[8];
+         } blocks[] = {
+            {8,  0,     {0x17,0x00,0x00,0x2c,0x00,0x00,0x18,0x08}},
+            {32, 0,     {0x17,0x00,0x00,0x2c,0x00,0x00,0x18,0x20}},
+            {64, 0,     {0x17,0x00,0x00,0x2c,0x00,0x00,0x18,0x40}},
+            {8,  1024,  {0x1f,0x80,0x00,0x2c,0x00,0x00,0x18,0x08}},
+            {16, 4096,  {0x1f,0x00,0x10,0x2c,0x00,0x00,0x18,0x10}},
+            {32, 32768, {0x1f,0x00,0x80,0x2c,0x00,0x00,0x18,0x20}},
+         };
+         for (unsigned i = 0; i < ARRAY_SIZE(blocks); ++i) {
+            desc.imageblock = (struct agx_ioto_g17p_imageblock){
+               .sample_size_B = blocks[i].sample_B, .nr_samples = 1,
+               .tile_size_px = 32 * 32,
+            };
+            desc.threadgroup_memory_size_B = blocks[i].shared;
+            CHECK(agx3_g17g_compute_program_generate(chip, &desc, &output));
+            CHECK(output.length == 84);
+            CHECK(!memcmp(output.bytes, blocks[i].speclm, 8));
+            CHECK(!memcmp(output.bytes + 8, expected_tail[1] + 8, 20) ||
+                  blocks[i].shared);
+         }
+         desc.threadgroup_memory_size_B = 0;
+         const struct agx_ioto_g17p_imageblock invalid_blocks[] = {
+            {.sample_size_B = 12, .nr_samples = 1, .tile_size_px = 32 * 32},
+            {.sample_size_B = 72, .nr_samples = 1, .tile_size_px = 32 * 32},
+            {.sample_size_B = 8, .nr_samples = 2, .tile_size_px = 32 * 32},
+            {.sample_size_B = 8, .nr_samples = 1, .tile_size_px = 16 * 16},
+         };
+         for (unsigned i = 0; i < ARRAY_SIZE(invalid_blocks); ++i) {
+            desc.imageblock = invalid_blocks[i];
+            CHECK(!agx3_g17g_compute_program_generate(chip, &desc, &output));
+         }
+         desc.imageblock = (struct agx_ioto_g17p_imageblock){0};
+         CHECK(agx3_g17g_compute_program_generate(chip, &desc, &output));
+         CHECK(!memcmp(output.bytes, expected_tail[0], 8));
+
          desc.fragment = true;
          CHECK(!agx3_g17g_compute_program_generate(chip, &desc, &output));
       }
