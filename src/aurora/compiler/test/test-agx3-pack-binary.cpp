@@ -7666,7 +7666,7 @@ m5_xy_sample(agx_builder *b, unsigned dest, enum agx_gather gather,
 
 struct m5_xy_sample_fields {
    unsigned coord, slot, wait, kill, gather, component, offset, texture, sampler;
-   unsigned layer_mode, layer_packs, lod_x64;
+   unsigned layer_mode, layer_packs, lod_x64, lod_mode, group_end;
    size_t end;
 };
 
@@ -7691,7 +7691,7 @@ decode_m5_tex_ops(const uint8_t *code, size_t size, bool samples_only = false)
             unsigned(f[19]), unsigned(f[26]), wait, unsigned(f[27]),
             unsigned(f[144]), unsigned(f[145]), unsigned(f[43]),
             unsigned(f[97]), unsigned(f[126]), unsigned(f[77]), layer_packs,
-            unsigned(f[29]), at + len,
+            unsigned(f[29]), unsigned(f[139]), unsigned(f[156]), at + len,
          });
          layer_packs = 0;
       } else if (agx3_decode(&agx3c_table, code + at, len,
@@ -7869,6 +7869,129 @@ TEST_F(AGX3PackBinary, M5ArraySampleReusesLayerAcrossSlotWrap)
    }
    EXPECT_EQ(agx3_native_stats.staging_copies, 2u);
    EXPECT_EQ(b->shader->agx3_staging_halfs, 8u);
+}
+
+TEST_F(AGX3PackBinary, M5ArrayLevelAndGatherReuseAcrossSlotWrap)
+{
+   enum shape { IMMEDIATE, REGISTER, GATHER };
+   const enum agx_gather channels[] = {
+      AGX_GATHER_R, AGX_GATHER_G, AGX_GATHER_B, AGX_GATHER_A,
+   };
+   for (auto stage : {MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE}) {
+      for (auto mode : {IMMEDIATE, REGISTER, GATHER}) {
+         SCOPED_TRACE(stage);
+         SCOPED_TRACE(mode);
+         key.dev.chip = AGX_CHIP_G17C;
+         key.fs.ignore_tib_dependencies = true;
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = stage;
+         for (unsigned i = 0; i < 9; ++i) {
+            auto *I = m5_array_sample(b, 32 + 8 * i);
+            I->src[3] = agx_uniform(16 + 4 * i, AGX_SIZE_64);
+            I->src[4] = agx_uniform(64 + 4 * i, AGX_SIZE_64);
+            if (mode == GATHER) {
+               I->lod_mode = AGX_LOD_MODE_AUTO_LOD;
+               I->gather = channels[i % 4];
+               if (i & 1) {
+                  I->offset = true;
+                  I->offset_xyz = 0x21;
+                  I->src[5] = agx_immediate(I->offset_xyz);
+                  I->src[5].size = AGX_SIZE_32;
+               }
+            } else {
+               I->lod_mode = AGX_LOD_MODE_LOD_MIN;
+               I->src[1] = mode == REGISTER
+                  ? agx_register(15, AGX_SIZE_16)
+                  : agx_immediate(agx_minifloat_encode(float(i % 4)));
+               I->src[1].discard = mode == REGISTER && i == 8;
+            }
+         }
+         agx_stop(b);
+
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+         const auto ops = decode_m5_samples(code.data(), code.size());
+         ASSERT_EQ(ops.size(), 9u);
+         for (unsigned i = 0; i < ops.size(); ++i) {
+            SCOPED_TRACE(i);
+            EXPECT_EQ(ops[i].coord, 0u);
+            EXPECT_EQ(ops[i].layer_mode, 2u);
+            EXPECT_EQ(ops[i].layer_packs, i == 0);
+            EXPECT_EQ(ops[i].slot, i % 7 + 1);
+            EXPECT_EQ(ops[i].wait, i ? 0u : 1u << 7);
+            EXPECT_EQ(ops[i].kill, i == 8);
+            EXPECT_EQ(ops[i].texture, 16 + 4 * i);
+            EXPECT_EQ(ops[i].sampler, 64 + 4 * i);
+            EXPECT_EQ(ops[i].gather, mode == GATHER);
+            EXPECT_EQ(ops[i].component, mode == GATHER ? i % 4 : 0u);
+            EXPECT_EQ(ops[i].offset, mode == GATHER && (i & 1) ? 0x21u : 0u);
+            EXPECT_EQ(ops[i].lod_mode, mode == IMMEDIATE ? 2u :
+                                       mode == REGISTER ? 4u : 0u);
+            EXPECT_EQ(ops[i].lod_x64, mode == IMMEDIATE ? (i % 4) * 64 : 0u);
+            EXPECT_EQ(ops[i].group_end, stage == MESA_SHADER_FRAGMENT && i == 8);
+         }
+         EXPECT_EQ(agx3_native_stats.staging_copies, 2u);
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+         EXPECT_EQ(b->shader->agx3_staging_halfs, 8u);
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, M5ArrayRegisterLevelReuseBoundaries)
+{
+   enum variation { OTHER_HALF, WRITE_LEVEL, WRITE_LAYER, NEW_LEVEL,
+                    TO_IMMEDIATE, TO_REGISTER, RESULT_LEVEL, DESTINATION,
+                    PACKED_LEVEL, WRITE_PACKED, DESCRIPTOR, FENCE };
+   for (auto mode : {OTHER_HALF, WRITE_LEVEL, WRITE_LAYER, NEW_LEVEL,
+                     TO_IMMEDIATE, TO_REGISTER, RESULT_LEVEL, DESTINATION,
+                     PACKED_LEVEL, WRITE_PACKED, DESCRIPTOR, FENCE}) {
+      SCOPED_TRACE(mode);
+      const auto enc = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17C;
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      auto *a = m5_array_sample(b, mode == RESULT_LEVEL ? 16 : 32);
+      if (mode != TO_REGISTER)
+         a->src[1] = agx_register(17, AGX_SIZE_16);
+      if (mode == WRITE_LEVEL || mode == WRITE_PACKED)
+         agx_mov_imm_to(b, agx_register(17, AGX_SIZE_16), 1);
+      if (mode == OTHER_HALF || mode == WRITE_LAYER)
+         agx_mov_imm_to(b, agx_register(mode == OTHER_HALF ? 16 : 13,
+                                       AGX_SIZE_16), 1);
+      if (mode == FENCE)
+         agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_DEVICE);
+      auto *z = m5_array_sample(b, mode == DESTINATION ? 32 : 40);
+      if (mode != TO_IMMEDIATE)
+         z->src[1] = agx_register(mode == NEW_LEVEL ? 16 : 17, AGX_SIZE_16);
+      if (mode == PACKED_LEVEL || mode == WRITE_PACKED) {
+         a->memory_is_packed = z->memory_is_packed = true;
+         a->src[1] = z->src[1] = agx_register(16, AGX_SIZE_32);
+      }
+      if (mode == DESCRIPTOR)
+         z->src[3] = agx_register(32, AGX_SIZE_64);
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const auto ops = decode_m5_samples(code.data(), code.size());
+      ASSERT_EQ(ops.size(), 2u);
+      const bool reuse =
+         mode == OTHER_HALF || mode == DESTINATION || mode == PACKED_LEVEL;
+      EXPECT_EQ(ops[0].kill, !reuse);
+      EXPECT_EQ(ops[1].layer_packs, !reuse);
+      EXPECT_EQ(ops[1].wait == 0, reuse);
+      EXPECT_EQ(ops[1].kill, 1u);
+      EXPECT_EQ(agx3_native_stats.staging_copies, reuse ? 2u : 4u);
+      if (mode == DESCRIPTOR)
+         EXPECT_EQ(ops[1].wait, 1u << 5);
+      if (mode == DESTINATION || mode == DESCRIPTOR) {
+         uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+         ASSERT_TRUE(agx3_alu_band_identity_wait(
+            enc, mode == DESTINATION ? 32 : 40, 1, bytes, &len));
+         ASSERT_LE(ops[0].end + len, code.size());
+         EXPECT_EQ(memcmp(code.data() + ops[0].end, bytes, len), 0);
+      }
+   }
 }
 
 TEST_F(AGX3PackBinary, M5ArraySampleReuseBoundaries)

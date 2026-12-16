@@ -5191,7 +5191,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
           !agx3_append(emission, bytes, len))
          return agx3_tex_decline(I, __LINE__);
       wait_mask = 0;
-   } else if (combined_array_lod) {
+   } else if (combined_array_lod && !reuse_xy) {
       if (!agx3_tex_stage_array_lod_at(
              enc, bank_base, c2.value, I->src[1].value, stage_slot,
              wait_mask,
@@ -17884,8 +17884,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                      if (m5_banked_2d_grad && !next_reuse_grad)
                         next_sample = NULL;
                   } else if (relocatable_2d_array && relocatable_coordinates &&
-                             enc == AGX_ISA_ENCODING_AGX3C &&
-                             ctx->stage == MESA_SHADER_FRAGMENT) {
+                             enc == AGX_ISA_ENCODING_AGX3C) {
                      next_sample = agx3_m5_next_array_sample(block, I);
                   } else if (relocatable_coordinates) {
                      next_sample = agx3_m5_next_sample_xy(
