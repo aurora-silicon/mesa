@@ -10,6 +10,14 @@
 
 #include <stdint.h>
 
+/* The compute container and the ISC1 forms past it that isim_decode_compute
+ * honours, appended to isim_recipe_accept (ISR2.md, "Version handshake"):
+ * CH the texture heap (sources 42, 43 and 46 and ImageHeapIndex constants),
+ * CS the stage-in region (source 40 with ISIM_CS_FLAG_STAGE_IN). The worker
+ * answers only in these forms, or refuses by name (compute.check_accepted).
+ * Add a form here in the commit that teaches isim_decode_compute it. */
+#define ISIM_COMPUTE_ACCEPT "ISC1 CH CS"
+
 /* Pointer-table sources the driver fills, besides Metal buffer slots 0..30. */
 enum isim_compute_source {
    ISIM_CS_GRID_A = 35,   /* uint3 multiplied by GRID_B: threads per grid */
