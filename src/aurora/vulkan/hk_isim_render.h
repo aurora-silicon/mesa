@@ -179,6 +179,8 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
        * clamping a depth to the viewport range (ISIM_LOAD_DEPTH_RANGE). */
       s->info.fs.epilog_key.write_z = !!(r->flags & ISIM_RECIPE_WRITES_DEPTH);
       s->info.fs.epilog_key.write_s = !!(r->flags & ISIM_RECIPE_WRITES_STENCIL);
+      /* Its alpha-to-coverage is a coverage update in the program itself. */
+      s->info.fs.a2c_in_main = !!(r->flags & ISIM_RECIPE_ALPHA_TO_COVERAGE);
       i->depth_layout = (r->flags & ISIM_RECIPE_WRITES_DEPTH) ? FRAG_DEPTH_LAYOUT_ANY
                                                              : FRAG_DEPTH_LAYOUT_UNCHANGED;
       for (unsigned j = 0; j < p->ptr_count; j++)
@@ -221,9 +223,9 @@ isim_import_pair(VkDevice device, const void *vs, size_t vs_size,
    /* A fragment stage exists exactly when the recipe has a pixel release; it
     * may write no colour slot (isim_decode_core()). */
    if (!r || dev->dev.chip != chip || dev->vk.shader_ops != &hk_device_shader_ops ||
-       !out || !vs || (r->release && !fs) || vs_size != r->stages[0].size || fs_size != r->stages[1].size)
+       !out || !vs || (isim_recipe_fragment(r) && !fs) || vs_size != r->stages[0].size || fs_size != r->stages[1].size)
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
-   const unsigned count = r->release ? 2 : 1;
+   const unsigned count = isim_recipe_fragment(r) ? 2 : 1;
    blake3_hash digests[2];
    for (unsigned i = 0; i < count; ++i) {
       char hex[BLAKE3_HEX_LEN];
@@ -269,7 +271,7 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * past 1 (L<n>) this driver decodes and honours. The runtime frames this string after every native compile request,
  * so a worker answers only in a form this driver takes, or refuses by name.
  * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
-#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20 L2"
+#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20 L2 FZ"
 static const char isim_recipe_accept_text[] = "isim-accept " ISIM_RECIPE_ACCEPT;
 
 PUBLIC const char *
