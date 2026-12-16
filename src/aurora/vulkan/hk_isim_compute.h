@@ -62,6 +62,103 @@ isim_cs_reserve(uint8_t used[512], unsigned limit, unsigned start, unsigned coun
    return true;
 }
 
+/* The ISF1 trailer of a kernel with linked functions (tests/metal/native/
+ * ftab.py): its table arguments, its callees' offsets from main and the
+ * immediates that hold their addresses. Everything stays inside the body. */
+static bool
+isim_decode_functions(struct isim_cs_reader *r, struct isim_compute *c)
+{
+   const uint8_t *h = isim_cs_take(r, 8), *p;
+   if (!h || memcmp(h, "ISF1", 4) || !c->pre_size)
+      return false;
+   c->ntables = h[4];
+   c->npatch = h[5];
+   c->nfunc = isim_cs_u16(h + 6);
+   const uint32_t body = c->size - c->entry;
+   if (!c->ntables || c->ntables > ISIM_CS_MAX_TABLES || c->npatch > ISIM_CS_MAX_PATCHES ||
+       !c->nfunc || c->nfunc > ISIM_CS_MAX_FUNCTIONS || !(p = isim_cs_take(r, c->ntables)))
+      return false;
+   for (unsigned k = 0; k < c->ntables; k++) {
+      c->tables[k] = p[k];
+      if (p[k] >= 31 || (k && p[k] <= p[k - 1]) || !isim_cs_buffer(c, p[k]))
+         return false;
+   }
+   if (!(p = isim_cs_take(r, 4 * c->nfunc)))
+      return false;
+   for (unsigned i = 0; i < c->nfunc; i++) {
+      c->functions[i] = isim_cs_u32(p + 4 * i);
+      if (!c->functions[i] || (c->functions[i] & 1) || c->functions[i] >= body)
+         return false;
+   }
+   for (unsigned i = 0; i < c->npatch; i++) {
+      if (!(p = isim_cs_take(r, 38)))
+         return false;
+      struct isim_compute_patch *e = &c->patches[i];
+      e->at = isim_cs_u32(p);
+      e->high = p[4];
+      e->index = p[5];
+      memcpy(e->bits, p + 6, 32);
+      if (e->high > 1 || (e->high ? e->index != ISIM_CS_PATCH_HIGH_INDEX : e->index >= c->nfunc) ||
+          (e->at & 1) || e->at >= body || body - e->at < 16)
+         return false;
+      uint64_t seen[2] = {0};
+      for (unsigned b = 0; b < 32; b++) {
+         if (e->bits[b] >= 128 || (seen[e->bits[b] / 64] & BITFIELD64_BIT(e->bits[b] % 64)))
+            return false;
+         seen[e->bits[b] / 64] |= BITFIELD64_BIT(e->bits[b] % 64);
+      }
+   }
+   if (r->left)
+      return false;
+
+   /* The directory and exactly one index slot per table. */
+   bool directory = false;
+   unsigned slots = 0;
+   for (unsigned i = 0; i < c->nptr; i++) {
+      const int k = isim_cs_table_slot(c->pointers[i].source);
+      directory |= c->pointers[i].source == ISIM_CS_DIRECTORY;
+      if (k >= c->ntables)
+         return false;
+      if (k >= 0)
+         slots |= 1u << k;
+   }
+   return directory && slots == BITFIELD_MASK(c->ntables);
+}
+
+static uint32_t
+isim_cs_patch_value(const struct isim_compute_patch *e, const uint8_t *code)
+{
+   uint32_t v = 0;
+   for (unsigned b = 0; b < 32; b++)
+      v |= (uint32_t)((code[e->at + e->bits[b] / 8] >> (e->bits[b] % 8)) & 1) << b;
+   return v;
+}
+
+/* Write each callee's address, base + offset, into the body's relocated
+ * immediates. The worker left the offset in each low half and 0 in each
+ * high half: check that first, so a patch never lands on anything else. */
+static bool
+isim_cs_relocate(const struct isim_compute *c, uint8_t *body, uint64_t base)
+{
+   const uint32_t size = c->size - c->entry;
+   if (!base || (base >> 32) != ((base + size - 1) >> 32))
+      return false;
+   for (unsigned i = 0; i < c->npatch; i++) {
+      const struct isim_compute_patch *e = &c->patches[i];
+      const uint32_t old = e->high ? 0 : c->functions[e->index];
+      const uint32_t value = e->high ? (uint32_t)(base >> 32)
+                                     : (uint32_t)(base + c->functions[e->index]);
+      if (isim_cs_patch_value(e, body) != old)
+         return false;
+      for (unsigned b = 0; b < 32; b++) {
+         uint8_t *byte = &body[e->at + e->bits[b] / 8];
+         const uint8_t bit = 1u << (e->bits[b] % 8);
+         *byte = (value >> b) & 1 ? (*byte | bit) : (*byte & ~bit);
+      }
+   }
+   return true;
+}
+
 static bool
 isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
                     struct isim_compute *c)
@@ -102,12 +199,13 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
    c->nconst = h[92];
    c->ntg = h[93];
 
-   c->rt_driver_bytes = isim_cs_u16(h + 82);
+   c->rt_driver_bytes = h[82];
+   const uint8_t linked = h[83];
    const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
    if (rt != !!c->rt_driver_bytes || c->rt_driver_bytes > ISIM_CS_RT_DRIVER_BYTES ||
        (rt && (!agx_chip_gen1_rt(chip) || c->table_bytes < ISIM_CS_RT_TABLE_BYTES)))
       return false;
-   if (!c->size || c->size > (1u << 20) ||
+   if (linked > 1 || !c->size || c->size > (1u << 20) ||
        ((c->size | c->entry | c->pre_size | c->uniforms) & 1) ||
        c->entry >= c->size || c->pre_size > c->entry || !c->pre_size != !c->pre_gprs ||
        !c->gprs || c->gprs > 256 || c->pre_gprs > 256 || c->uniforms > 512 ||
@@ -181,7 +279,15 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
       *e = (struct isim_compute_pointer){p[0], p[3], isim_cs_u16(p + 1)};
       const struct isim_compute_resource *b = isim_cs_buffer(c, e->source);
       bool ok;
-      switch (e->source) {
+      /* A kernel with linked functions has no texture heap (the worker
+       * refuses one), so its context sources mean the function call context;
+       * every other kernel keeps the heap meanings. */
+      const bool context = linked && (e->source == ISIM_CS_DIRECTORY ||
+                                      isim_cs_table_slot(e->source) >= 0);
+      switch (context ? ~0u : e->source) {
+      case ~0u:
+         ok = !e->flags;
+         break;
       case ISIM_CS_GRID_A:
       case ISIM_CS_GRID_B:
       case ISIM_CS_DIVIDE:
@@ -288,16 +394,23 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
             return false;
       }
    }
+   /* Linked kernels: 43/46/47/49 are the function call context, so no
+    * texture, sampler or heap of any kind may be live (modern-argbuf owns
+    * those sources everywhere else). */
+   if (linked && (heap || heap_writes || indexed || c->ntex || c->nsmp || c->nword))
+      return false;
    /* The heap names every texture; heap writes need it. */
    if (heap ? indexed != c->ntex : heap_writes)
       return false;
-   if (!(p = isim_cs_take(&r, c->ntg)) || r.left)
+   if (!(p = isim_cs_take(&r, c->ntg)))
       return false;
    for (unsigned i = 0; i < c->ntg; i++) {
       c->threadgroups[i] = p[i];
       if (p[i] >= 31 || (i && p[i] <= p[i - 1]))
          return false;
    }
+   if (linked ? !isim_decode_functions(&r, c) : r.left != 0)
+      return false;
    for (unsigned i = 0; i < c->nconst; i++) {
       if (c->constants[i].type == ISIM_CS_LOCAL_ARGUMENT_OFFSET &&
           !memchr(c->threadgroups, c->constants[i].index, c->ntg))
@@ -348,17 +461,15 @@ isim_register_compute(struct isim_compute *c)
    return id;
 }
 
-PUBLIC VkResult
-isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
-                    const void *text, size_t size, const uint32_t local[3],
-                    const uint32_t *lengths, uint32_t length_count,
-                    VkPipeline *out);
-
-PUBLIC VkResult
-isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
-                    const void *text, size_t size, const uint32_t local[3],
-                    const uint32_t *lengths, uint32_t length_count,
-                    VkPipeline *out)
+/* base: where the callees run. 0 uploads them with this pipeline and
+ * returns their address; a variant passes its first pipeline's base, which
+ * must outlive it, so every variant calls the same code a table names. */
+static VkResult
+isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_size,
+                         const void *text, size_t size, const uint32_t local[3],
+                         const uint32_t *lengths, uint32_t length_count,
+                         uint64_t *base, uint64_t *functions, uint32_t function_count,
+                         VkPipeline *out)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
    const enum agx_chip chip = dev->dev.chip;
@@ -372,7 +483,8 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
    VkResult result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    void *owned = NULL;
    if (!isim_decode_compute(chip, recipe, recipe_size, c) || size != c->size ||
-       length_count != c->ntg)
+       length_count != c->ntg || !base != !c->nfunc ||
+       (c->nfunc && (function_count != c->nfunc || !functions)))
       goto out;
 
    /* Authenticate a private copy, never memory the caller can change. */
@@ -385,6 +497,10 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
    blake3_hash digest;
    _mesa_blake3_compute(owned, size, digest);
    if (memcmp(digest, c->digest, sizeof(digest)))
+      goto out;
+   /* A variant relocates before upload; a first pipeline once it knows
+    * where its code lives, before anything can run or link it. */
+   if (c->nfunc && *base && !isim_cs_relocate(c, (uint8_t *)owned + c->entry, *base))
       goto out;
 
    const struct vk_properties *limits = &dev->vk.physical->properties;
@@ -501,6 +617,22 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
    result = hk_upload_shader(dev, s);
    if (result != VK_SUCCESS)
       goto fail;
+   if (c->nfunc && !*base) {
+      /* The constant program keeps the whole text in s->bo: callees run
+       * there, at fixed addresses, whatever body a dispatch links. */
+      uint8_t *mapped = s->bo ? agx_bo_map(s->bo) : NULL;
+      if (!mapped || !isim_cs_relocate(c, (uint8_t *)s->b.binary + c->entry,
+                                       hk_shader_code_va(s) + c->entry)) {
+         result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+         goto fail;
+      }
+      memcpy(mapped + s->bo_offset + c->entry, (const uint8_t *)s->b.binary + c->entry,
+             size - c->entry);
+      const uint64_t va = hk_shader_code_va(s) + c->entry;
+      *base = va;
+   }
+   for (unsigned i = 0; i < c->nfunc; i++)
+      functions[i] = *base + c->functions[i];
    s->compiled = true;
    /* Variants of one kernel differ in shape and memory, not in code. */
    struct mesa_blake3 key_ctx;
@@ -509,6 +641,8 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
    _mesa_blake3_update(&key_ctx, digest, sizeof(digest));
    _mesa_blake3_update(&key_ctx, local, 3 * sizeof(local[0]));
    _mesa_blake3_update(&key_ctx, &id, sizeof(id));
+   if (c->nfunc)
+      _mesa_blake3_update(&key_ctx, base, sizeof(*base));
    _mesa_blake3_final(&key_ctx, key);
    vk_shader_init_cache_obj(&dev->vk, &obj->vk, key, sizeof(key));
    result = vk_create_imported_compute_pipeline(&dev->vk, &obj->vk, out);
@@ -538,6 +672,47 @@ isim_acceleration_structure_id(VkDevice device, uint64_t address)
    VK_FROM_HANDLE(hk_device, dev, device);
    const uint32_t id = dev ? hk_gen1_as_id_at(dev, address) : 0;
    return id == UINT32_MAX ? 0 : id;
+}
+
+PUBLIC VkResult
+isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
+                    const void *text, size_t size, const uint32_t local[3],
+                    const uint32_t *lengths, uint32_t length_count,
+                    VkPipeline *out);
+
+PUBLIC VkResult
+isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
+                    const void *text, size_t size, const uint32_t local[3],
+                    const uint32_t *lengths, uint32_t length_count,
+                    VkPipeline *out)
+{
+   return isim_create_compute_impl(device, recipe, recipe_size, text, size, local,
+                                   lengths, length_count, NULL, NULL, 0, out);
+}
+
+/* A kernel with linked functions. *base is 0 for the first pipeline of a
+ * pipeline state and returns where its callees live; later variants pass
+ * it back. functions receives each linked function's address in request
+ * order: the value a visible function table entry holds. */
+PUBLIC VkResult
+isim_create_compute_linked(VkDevice device, const uint8_t *recipe, size_t recipe_size,
+                           const void *text, size_t size, const uint32_t local[3],
+                           const uint32_t *lengths, uint32_t length_count,
+                           uint64_t *base, uint64_t *functions, uint32_t function_count,
+                           VkPipeline *out);
+
+PUBLIC VkResult
+isim_create_compute_linked(VkDevice device, const uint8_t *recipe, size_t recipe_size,
+                           const void *text, size_t size, const uint32_t local[3],
+                           const uint32_t *lengths, uint32_t length_count,
+                           uint64_t *base, uint64_t *functions, uint32_t function_count,
+                           VkPipeline *out)
+{
+   if (!base || !functions || !function_count)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   return isim_create_compute_impl(device, recipe, recipe_size, text, size, local,
+                                   lengths, length_count, base, functions,
+                                   function_count, out);
 }
 
 /* Metal dispatchThreads: an exact grid, with partial threadgroups at its far
