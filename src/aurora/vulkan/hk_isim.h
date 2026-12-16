@@ -109,6 +109,9 @@ enum isim_tess {
    ISIM_TESS_QUAD = 2,
 };
 
+/* Per-patch stage_in layouts a TESS record may list. */
+#define ISIM_TESS_LAYOUTS 31
+
 /* Owner (d): a recipe has a fragment when it writes colour or its loader
  * releases pixel classes. A depth, stencil or alpha-tested fragment without
  * colour has classes 0 and release 0x2fe (or 0x2ff when it does nothing). */
@@ -209,8 +212,13 @@ struct isim_recipe {
    uint32_t flags;
    /* Record TESS (tests/metal/native/dynamic.py): the vertex stage is a
     * post-tessellation vertex program, drawn only by isim_cmd_draw_patches
-    * (hk_isim_tess.h). ISIM_TESS_NONE when absent. */
-   uint8_t tess;
+    * (hk_isim_tess.h). ISIM_TESS_NONE when absent. Then the [[stage_in]]
+    * per-patch layouts it fetches from with the patch ID: dense buffer
+    * binding and bytes per patch, which the patch draw checks the bound
+    * buffers against. */
+   uint8_t tess, tess_layouts;
+   uint8_t tess_bindings[ISIM_TESS_LAYOUTS];
+   uint32_t tess_patch_bytes[ISIM_TESS_LAYOUTS];
    /* Raw payloads of owner-defined records, NULL when absent. */
    uint8_t vertex[256], vertex_size;
    uint8_t arguments[256], arguments_size;
