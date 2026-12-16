@@ -246,6 +246,18 @@ test_agx3b_rq_merge_control_streams_matrix(void)
    assert(b->gen1_native_rq && b->gen1_native_rq_compact);
    fixture_fini(f);
 
+   /* A kick has one intersection pool even when the SCS strides agree. */
+   for (unsigned compact = 0; compact < 2; ++compact) {
+      fixture_init(f);
+      a = alloc_cdm_cs(&f->cmd, buf_a, sizeof(buf_a), 64, 1, true, compact);
+      b = alloc_cdm_cs(&f->cmd, buf_b, sizeof(buf_b), 64, 1, true, compact);
+      b->gen1_apple_rq = true;
+      hk_cmd_buffer_merge_control_streams(&f->cmd);
+      assert(list_length(&f->cmd.control_streams) == 2);
+      assert(!a->gen1_apple_rq && b->gen1_apple_rq);
+      fixture_fini(f);
+   }
+
    /* 3. [compact, compact] merge into one compact stream. */
    fixture_init(f);
    a = alloc_cdm_cs(&f->cmd, buf_a, sizeof(buf_a), 64, 1, true, true);
