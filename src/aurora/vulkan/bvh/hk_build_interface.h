@@ -47,6 +47,11 @@ TYPE(hk_bvh_header, 4);
 #define HK_SOFT_PROP_INSTANCE_COUNT     2
 #define HK_SOFT_PROP_VALUE              3
 
+struct hk_isim_instance_args {
+   uint64_t descriptors, stride, instances, tlas, size, error, blases;
+   uint32_t count, blas_count, user_id, pass;
+};
+
 struct hk_soft_copy_args {
    uint64_t src;
    uint64_t dst;
