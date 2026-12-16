@@ -96,6 +96,7 @@ enum isim_compute_range_kind {
 #define ISIM_CS_FLAG_RAY_TRACING 32
 #define ISIM_CS_RT_TABLE_BYTES 168
 #define ISIM_CS_RT_COMPACT_BYTES 88
+#define ISIM_CS_RT_PRIMITIVE_BYTES 72 /* primitive intersector */
 #define ISIM_CS_RT_INSTANCE_BYTES 92 /* static instance intersector */
 #define ISIM_CS_RT_DRIVER_BYTES 304 /* GEN1 candidate allocation */
 #define ISIM_CS_RT_QUERY_BYTES 276 /* primitive intersection_query */

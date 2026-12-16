@@ -604,10 +604,9 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
                 "for %u SCS driver bytes (rt_layout.md)",
                 "g16g", (unsigned)c->rt_driver_bytes);
       goto unsupported;
-   } else if (rt && c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES) {
-      /* Only Apple's static instance intersector has exact pixels on G17P
-       * hardware (rt-5). With a triangle acceleration structure as the root
-       * (compact intersectors, primitive queries) every ray missed. */
+   } else if (rt && c->rt_driver_bytes != ISIM_CS_RT_PRIMITIVE_BYTES &&
+              c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES &&
+              c->rt_driver_bytes != ISIM_CS_RT_QUERY_BYTES) {
       mesa_loge("isim: ray-tracing kernel refused on g17p: triangle-leaf hit protocol unverified "
                 "(rt_layout.md), %u SCS driver bytes", (unsigned)c->rt_driver_bytes);
       goto unsupported;
