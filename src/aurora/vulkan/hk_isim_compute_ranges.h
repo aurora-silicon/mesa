@@ -88,11 +88,12 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
       *tex = entry.tex;
    }
 
-   /* Describe Metal's texture type: Apple's instructions name the
+   /* Describe Metal's texture type to Apple's reads, which name the
     * dimension. hk_image_view describes 1D views as 2D, 1D arrays as 2D
     * arrays and samples 2D views as one-layer 2D arrays
     * (agx_nir_lower_g17p_2d_to_array). Real arrays, cubes, 3D and
-    * multisampled views keep theirs. */
+    * multisampled views keep theirs. Apple's writes store a 1D texture as
+    * the 2D (array) row y = 0, so the PBE keeps hk's dimension. */
    const bool gen9 = gen == AGX_DESCRIPTOR_GENERATION_9;
    if (gen9) {
       agx_unpack(NULL, tex->opaque, TEXTURE_GEN9, view);
@@ -100,12 +101,6 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
    } else {
       agx_unpack(NULL, tex->opaque, TEXTURE_GEN10, view);
       ISIM_CS_REDIMENSION(TEXTURE_GEN10, view);
-   }
-   if (storage) {
-      /* Storage views are never lowered to arrays: only the dimension
-       * moves, which both PBE generations keep in bits 0-3. */
-      const enum agx_texture_dimension d = isim_cs_dimension(type, pbe->opaque[0] & 0xf, 0, false);
-      pbe->opaque[0] = (pbe->opaque[0] & ~0xfu) | d;
    }
    return true;
 }
