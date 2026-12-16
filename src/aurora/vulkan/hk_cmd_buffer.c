@@ -1392,6 +1392,14 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
          cmd->draw_id_cache[i].valid = 0;
       cmd->used_draw_id_cache = false;
    }
+   if (cmd->isim.used) {
+      for (unsigned i = 0; i < ARRAY_SIZE(cmd->isim.upload); ++i)
+         cmd->isim.upload[i].tag = NULL;
+      for (unsigned i = 0; i < ARRAY_SIZE(cmd->isim.table); ++i)
+         cmd->isim.table[i].stage = NULL;
+      cmd->isim.aux_shader = NULL;
+      cmd->isim.used = false;
+   }
    if (cmd->used_ppp_record_cache) {
       for (unsigned i = 0; i < ARRAY_SIZE(cmd->ppp_record_cache); ++i)
          cmd->ppp_record_cache[i].valid = 0;
@@ -5472,15 +5480,6 @@ isim_resource_index(struct hk_cmd_buffer *cmd, const struct isim_recipe *r,
 
 #include "hk_isim.h"
 
-static bool
-isim_resource_tables(struct hk_cmd_buffer *cmd, const struct isim_recipe *r,
-                     const struct isim_stage *p, uint64_t tables[2])
-{
-   return isim_stage_tables(cmd, &cmd->state.gfx.descriptors, r, p->first, p->textures,
-                            p->samplers, p->constants, p->constant_count,
-                            p->compare, p->one_d, p->one_d_array, tables);
-}
-
 /* The sampler heap a bindless stage reads: the set's Metal heap, or, for a
  * stage with sampler states of its own (constexpr and implicit samplers,
  * which it names as heap indices 0..n-1), a copy of it up to the highest
@@ -5549,7 +5548,8 @@ hk_g17p_graphics_uniform_ranges(
 
    /* Plane shaders always use GPU memory at execution time. No CPU
     * access to mapped Metal buffers, including for the promoted matrix.
-    * Rebuild these ranges on rebind rather than replaying a stale VA. */
+    * A recorded launch rederives these ranges from the bound buffers
+    * (HK_G17P_RANGE_SOURCE_VB) with the same checks, never a stale VA. */
    if (unlikely(s->info.isim_plane_format)) {
       const bool fs = s->info.stage == MESA_SHADER_FRAGMENT;
       const struct hk_addr_range vb = cmd->state.gfx.vb[fs ? 1 : 0];
@@ -5563,7 +5563,8 @@ hk_g17p_graphics_uniform_ranges(
          if (agx_tilebuffer_spills(tib) || agx_tilebuffer_offset_B(tib, 0) != expected)
             return hk_g17p_graphics_ranges_refused(range_count, 0);
          /* buffer(0).fill.color is a packed half4 at byte 28. */
-         sources[0] = HK_G17P_RANGE_SOURCE_UPLOADED;
+         isim_range_aux(cmd, s, 0, 1, 28, 36);
+         sources[0] = HK_G17P_RANGE_SOURCE_VB;
          ranges[0] = (struct agx3_ioto_uniform_range){
             .start_halfs = 6, .size_halfs = 4, .address = vb.addr + 28,
          };
@@ -5576,7 +5577,8 @@ hk_g17p_graphics_uniform_ranges(
             .start_halfs = 0, .size_halfs = 4,
             .address = root_ptr + hk_root_descriptor_offset(draw.attrib_base),
          };
-         sources[1] = HK_G17P_RANGE_SOURCE_UPLOADED;
+         isim_range_aux(cmd, s, 1, 0, 0, 28);
+         sources[1] = HK_G17P_RANGE_SOURCE_VB;
          ranges[1] = (struct agx3_ioto_uniform_range){
             .start_halfs = 12, .size_halfs = 8, .address = vb.addr,
          };
@@ -5656,11 +5658,14 @@ hk_g17p_graphics_uniform_ranges(
       }
 
       /* Vfx promotes its entire matrix from the second bound buffer. Use
-       * a GPU range so writes preceding this draw are visible at execution. */
+       * a GPU range so writes preceding this draw are visible at execution.
+       * A recorded launch follows vb[1] with the same checks. */
       if (unlikely(s->info.isim_vfx)) {
          const struct hk_addr_range vb = cmd->state.gfx.vb[1];
          if (!vb.addr || (vb.addr & 3) || vb.range < 64)
             return hk_g17p_graphics_ranges_refused(range_count, count);
+         isim_range_aux(cmd, s, count, 1, 0, 64);
+         sources[count] = HK_G17P_RANGE_SOURCE_VB;
          ranges[count++] = (struct agx3_ioto_uniform_range){
             .start_halfs = 8, .size_halfs = 32, .address = vb.addr,
          };
@@ -6438,6 +6443,7 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
    launch->reads_dynbuf = false;
    launch->root_sets_only = false;
    launch->blend_const_bypass_ok = false;
+   launch->isim = false;
    launch->push_min_B = 0;
    launch->push_size_B = 0;
    if (count > ARRAY_SIZE(launch->source))
@@ -6448,6 +6454,7 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
    bool has_blend_const = false;
    bool has_root_blend_overlap = false;
    bool has_root_range = false;
+   bool has_isim = false;
    bool root_sets_only = false;
    uint8_t root_sets_only_bytes = 0;
    uint16_t set_mask = 0;
@@ -6693,6 +6700,19 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
          offset = span->offset_B;
          break;
       }
+      case HK_G17P_RANGE_SOURCE_VB:
+      case HK_G17P_RANGE_SOURCE_ISIM:
+         /* hk_isim_launch_address() replays these from the draw state as
+          * the collection of s just noted them; no root byte feeds them. */
+         if (cmd->isim.aux_shader != s ||
+             (sources[i] == HK_G17P_RANGE_SOURCE_VB &&
+              cmd->isim.aux[i].set >= ARRAY_SIZE(gfx->vb)))
+            return;
+         set = cmd->isim.aux[i].set;
+         descriptor_B = cmd->isim.aux[i].arg;
+         offset = cmd->isim.aux[i].offset;
+         has_isim = true;
+         break;
       default:
          return;
       }
@@ -6745,6 +6765,7 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
    }
    launch->root_src_mask = root_src_mask;
    launch->simple_sources = simple_sources;
+   launch->isim = has_isim;
    launch->has_general_root = has_general_root;
    launch->set_mask = set_mask;
    launch->root_dirty_deps = root_dirty_deps;
@@ -6903,6 +6924,12 @@ hk_g17p_launch_replay_ex(struct hk_cmd_buffer *cmd,
                return 0;
             break;
          }
+         case HK_G17P_RANGE_SOURCE_VB:
+         case HK_G17P_RANGE_SOURCE_ISIM:
+            address = hk_isim_launch_address(cmd, launch, i);
+            if (unlikely(!address))
+               return 0;
+            break;
          default:
             address = launch->offset[i];
             break;
@@ -7409,7 +7436,7 @@ hk_m5_multi_draw_vertex_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
     * stage's last publication. Anything else takes the general path. */
    if (s->info.stage == MESA_SHADER_VERTEX && !s->info.agx3_gen1_fragment_rq &&
        hk_g17p_launch_slot_valid(gfx, 0, slot) && launch->s == s &&
-       launch->linked == linked && launch->loader &&
+       launch->linked == linked && launch->loader && !launch->isim &&
        cached->loader == launch->loader &&
        cached->loader_linked == linked && cached->loader_program &&
        launch->flags == hk_g17p_launch_flags(cmd, s)) {
@@ -7450,7 +7477,7 @@ hk_agx3_multi_draw_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 
    if (s->info.stage != MESA_SHADER_VERTEX || s->info.agx3_gen1_fragment_rq ||
        !hk_g17p_launch_slot_valid(gfx, 0, slot) || launch->s != s ||
-       launch->linked != linked || !launch->loader ||
+       launch->linked != linked || !launch->loader || launch->isim ||
        cached->loader != launch->loader ||
        cached->loader_linked != linked || !cached->loader_program ||
        launch->flags != expected_flags)
@@ -7640,7 +7667,8 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    const unsigned slot = hk_g17p_launch_slot_index(linked, NULL);
    struct hk_g17p_launch *launch = &gfx->g17p_launch[0][slot];
    const uint8_t flags = hk_g17p_launch_flags(cmd, s);
-   if (!hk_g17p_launch_matches(dev, cmd, 0, slot, s, linked, flags, NULL))
+   if (!hk_g17p_launch_matches(dev, cmd, 0, slot, s, linked, flags, NULL) ||
+       launch->isim)
       return false;
 
    const bool root_bypass_ok =
@@ -8203,7 +8231,7 @@ hk_agx3_indirect_ioto_prepare(
    if (!max_draw_count || s->info.stage != MESA_SHADER_VERTEX ||
        s->info.agx3_gen1_fragment_rq ||
        !hk_g17p_launch_slot_valid(gfx, 0, slot) || launch->s != s ||
-       launch->linked != linked || !launch->loader ||
+       launch->linked != linked || !launch->loader || launch->isim ||
        cached->loader != launch->loader || cached->loader_linked != linked ||
        !cached->loader_program ||
        launch->flags != hk_g17p_launch_flags(cmd, s))
@@ -9240,6 +9268,12 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             return 0;
          break;
       }
+      case HK_G17P_RANGE_SOURCE_VB:
+      case HK_G17P_RANGE_SOURCE_ISIM:
+         address = hk_isim_launch_address(cmd, launch, i);
+         if (!address)
+            return 0;
+         break;
       case HK_G17P_RANGE_SOURCE_CONSTANT:
          address = launch->offset[i];
          break;
@@ -9352,6 +9386,12 @@ hk_agx3_try_blend_const_only_fs_program(struct hk_cmd_buffer *cmd,
             return 0;
          break;
       }
+      case HK_G17P_RANGE_SOURCE_VB:
+      case HK_G17P_RANGE_SOURCE_ISIM:
+         address = hk_isim_launch_address(cmd, launch, i);
+         if (!address)
+            return 0;
+         break;
       case HK_G17P_RANGE_SOURCE_CONSTANT:
          address = launch->offset[i];
          break;
