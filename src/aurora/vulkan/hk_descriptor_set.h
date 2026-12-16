@@ -283,6 +283,47 @@ hk_isim_heap_textures(const struct hk_descriptor_set *set)
    return h ? h->texture_count : 0;
 }
 
+/* Base address of one of set's heaps for work that reads it only at the
+ * `count` texture entries `entries`, or 0 when the set has none, its mirror
+ * is broken, or one of those entries is one the mirror cannot state (then
+ * *bad_entry names it; UINT32_MAX otherwise). Entries the work cannot reach
+ * do not matter. */
+static inline uint64_t
+hk_isim_heap_va_at(const struct hk_descriptor_set *set, enum hk_isim_heap which,
+                   const uint32_t *entries, unsigned count, uint32_t *bad_entry)
+{
+   const struct hk_isim_heaps *h =
+      set ? __atomic_load_n(&set->isim_heaps, __ATOMIC_ACQUIRE) : NULL;
+   *bad_entry = UINT32_MAX;
+   if (!h || __atomic_load_n(&h->broken, __ATOMIC_ACQUIRE))
+      return 0;
+   for (unsigned i = 0; i < count; i++) {
+      if (entries[i] >= h->texture_count ||
+          (__atomic_load_n(&h->kinds[entries[i]].bad, __ATOMIC_ACQUIRE) &
+           BITFIELD_BIT(which))) {
+         *bad_entry = entries[i];
+         return 0;
+      }
+   }
+   return h->va[which];
+}
+
+/* The first texture entry of set's heap `which` that the mirror cannot
+ * state, or UINT32_MAX: for naming what keeps a heap from being read. */
+static inline uint32_t
+hk_isim_heap_first_bad(const struct hk_descriptor_set *set, enum hk_isim_heap which)
+{
+   const struct hk_isim_heaps *h =
+      set ? __atomic_load_n(&set->isim_heaps, __ATOMIC_ACQUIRE) : NULL;
+   if (!h || !__atomic_load_n(&h->bad[which], __ATOMIC_ACQUIRE))
+      return UINT32_MAX;
+   for (uint32_t i = 0; i < h->texture_count; i++) {
+      if (__atomic_load_n(&h->kinds[i].bad, __ATOMIC_ACQUIRE) & BITFIELD_BIT(which))
+         return i;
+   }
+   return UINT32_MAX;
+}
+
 bool hk_descriptor_set_storage_backing(const struct hk_descriptor_set *set,
                                        uint32_t binding, struct hk_storage_backing *backing);
 
