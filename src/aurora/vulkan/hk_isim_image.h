@@ -231,8 +231,15 @@ isim_cs_image_refusal(const struct hk_descriptor_set *set, enum agx_descriptor_g
                         type == ISIM_MTL_TEXTURE_CUBE_ARRAY;
    if (gen9) {
       agx_unpack(NULL, tex->opaque, TEXTURE_GEN9, view);
-      if (atomic && (view.compressed || view.extended))
-         return "Gen9 atomics on a compressed or extended texture";
+      /* A descriptor is extended for compression, for a linear array's
+       * layer stride, and for any mip chain: its first and last level live
+       * in the extension (agx_native_descriptor.c), as in Apple's own
+       * descriptor of a mipmapped texture. Apple never compresses a texture
+       * of atomics, and only those two forms move its texels. */
+      if (atomic && view.compressed)
+         return "Gen9 atomics on a compressed texture";
+      if (atomic && view.extended && view.layout == AGX_LAYOUT_LINEAR)
+         return "Gen9 atomics on a linear array texture";
       /* Every level past 0 starts past offset 0: without its offset in the
        * sideband there is nothing to add. Apple's 1D atomics address texel
        * x at the descriptor's address plus x texels, which is level 0 only;
@@ -255,9 +262,12 @@ isim_cs_image_refusal(const struct hk_descriptor_set *set, enum agx_descriptor_g
       agx_unpack(NULL, tex->opaque, TEXTURE_GEN10, view);
       /* g17s atomics find texels through this descriptor, and Apple's
        * name the array: a layered image hk keeps as 3D has no such form. */
-      if (atomic && (view.compressed || view.extended ||
-                     (layered && view.dimension == AGX_TEXTURE_DIMENSION_3D)))
-         return "atomics on a compressed or extended texture, or an array stored as 3D";
+      if (atomic && view.compressed)
+         return "atomics on a compressed texture";
+      if (atomic && view.extended && view.layout == AGX_LAYOUT_LINEAR)
+         return "atomics on a linear array texture";
+      if (atomic && layered && view.dimension == AGX_TEXTURE_DIMENSION_3D)
+         return "atomics on an array stored as 3D";
       ISIM_CS_REDIMENSION(TEXTURE_GEN10, view);
    }
 
