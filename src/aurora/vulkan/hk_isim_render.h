@@ -10,6 +10,24 @@
 #include "util/format/u_format.h"
 #include "util/log.h"
 
+/* hk_isim_generated.h is generated per chip, and its static rows import only
+ * on its ISIM_CHIP (isim_import_pair()). A build for one chip names that chip
+ * in hk_isim_target.h, written by the build beside the generated header and
+ * untracked like it ("#define ISIM_TARGET_CHIP AGX_CHIP_G17P"): a header
+ * generated for any other chip then fails the build. */
+#if __has_include("hk_isim_target.h")
+#include "hk_isim_target.h"
+_Static_assert(ISIM_CHIP == ISIM_TARGET_CHIP,
+               "hk_isim_generated.h was generated for another chip than "
+               "hk_isim_target.h names");
+#endif
+#define ISIM_STRINGIFY_(x) #x
+#define ISIM_STRINGIFY(x) ISIM_STRINGIFY_(x)
+/* The static rows' chip, named in the binary for auditing a driver against
+ * the device it ships for: strings libvulkan_aurora.so | grep isim-chip. */
+PUBLIC extern const char isim_static_rows_chip[];
+PUBLIC const char isim_static_rows_chip[] = "isim-chip " ISIM_STRINGIFY(ISIM_CHIP);
+
 /* Published rows are immutable for the lifetime of this ICD. Reserve
  * independent IDs for compiler responses, deduplicated across devices. */
 #define ISIM_DYNAMIC_FIRST 32768
@@ -112,6 +130,31 @@ isim_link_functions(struct hk_shader *s, const struct isim_functions *f)
    return true;
 }
 
+/* Whether the pass holds Apple's slot for attachment rt at its own slot's
+ * offset. Equal footprints do. So does R8 or R8G8 sRGB: the pass keeps it in
+ * a 4-byte SRGBA8 slot of encoded sRGB bytes, channel c at byte c, and
+ * Apple keeps the 1 or 2 channels in a slot of that many bytes, which its
+ * code fills with the same encoded bytes (LLDCOL/LSTCOL move raw bytes and
+ * Apple's code encodes and decodes sRGB itself, as for RGBA8 and BGRA8 sRGB,
+ * whose 4-byte slots match and are pixel-exact on all four chips). Apple's
+ * slot is then the first bytes of the pass's, and the relocator keeps every
+ * access inside Apple's size. */
+static bool
+isim_tile_slot_holds(const struct agx_tilebuffer_layout *tib, unsigned rt,
+                     unsigned apple_size)
+{
+   const enum pipe_format f = tib->logical_format[rt];
+   if (f == PIPE_FORMAT_NONE || tib->spilled[rt])
+      return false;
+   if (agx_tilebuffer_format_size_B(f) == apple_size)
+      return true;
+   return (f == PIPE_FORMAT_R8_SRGB || f == PIPE_FORMAT_R8G8_SRGB) &&
+          apple_size == util_format_get_nr_components(f) &&
+          agx_tilebuffer_physical_format(tib, rt) ==
+             (enum pipe_format)AIL_ISA_FORMAT_SRGBA8 &&
+          agx_tilebuffer_format_size_B(f) == 4;
+}
+
 int
 isim_link_tiles(const struct hk_shader *s, const struct agx_fs_epilog_key *key,
                 struct agx_shader_part *part)
@@ -138,9 +181,7 @@ isim_link_tiles(const struct hk_shader *s, const struct agx_fs_epilog_key *key,
       if (!map.size[rt])
          continue;
       apple = true;
-      /* The pass holds the slot in its tilebuffer with Apple's footprint. */
-      if (tib.logical_format[rt] != PIPE_FORMAT_NONE && !tib.spilled[rt] &&
-          agx_tilebuffer_format_size_B(tib.logical_format[rt]) == map.size[rt])
+      if (isim_tile_slot_holds(&tib, rt, map.size[rt]))
          map.to[rt] = agx_tilebuffer_offset_B(&tib, rt);
       moved |= map.to[rt] != map.from[rt];
    }
@@ -324,14 +365,17 @@ isim_compiled_stage_linked(struct hk_device *dev, struct hk_shader *s,
       /* Class 0 belongs to shaders with coverage writes. Xgc also owns class 1. */
       i->writes_sample_mask = !(r->release & 1);
       /* A fragment that stores to device buffers makes the draw write
-       * memory (barriers, render packing) and tests late: Apple's metadata
-       * selects depth mode ANY for it. */
+       * memory (barriers, render packing). Its tests run where Apple's depth
+       * mode puts them: late (ANY) unless the recipe keeps them early
+       * (UNCHANGED, ISIM_RECIPE_EARLY_TESTS), as for a fragment that stores
+       * nothing, so that only fragments that pass store. */
+      const bool late_stores = (r->flags & ISIM_RECIPE_WRITES_MEMORY) &&
+                               !(r->flags & ISIM_RECIPE_EARLY_TESTS);
       if (r->flags & ISIM_RECIPE_WRITES_MEMORY) {
-         s->info.fs.writes_memory = true;
+         s->info.fs.writes_memory = late_stores;
          s->info.writes_external_memory = true;
       }
-      i->early_fragment_tests = !i->writes_sample_mask &&
-                                !(r->flags & ISIM_RECIPE_WRITES_MEMORY);
+      i->early_fragment_tests = !i->writes_sample_mask && !late_stores;
       i->needs_quad_derivatives = i->disable_tri_merging = p->textures != 0;
       i->g17p_sampled_fragment = p->textures && dev->dev.chip != AGX_CHIP_G17S;
    } else {
@@ -441,7 +485,7 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * past 1 (L<n>) this driver decodes and honours. The runtime frames this string after every native compile request,
  * so a worker answers only in a form this driver takes, or refuses by name.
  * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
-#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 03 10 11 12 13 20 21 30 31 38 39 L2 FZ FW RC UL LD"
+#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 03 10 11 12 13 20 21 30 31 38 39 L2 FZ FW FD RC UL LD"
 static const char isim_recipe_accept_text[] =
    "isim-accept " ISIM_RECIPE_ACCEPT " " ISIM_COMPUTE_ACCEPT;
 
