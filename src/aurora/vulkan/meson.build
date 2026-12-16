@@ -300,6 +300,18 @@ if with_tests
   )
 
   test(
+    'hk_gen1_apple_ift',
+    executable(
+      'hk_gen1_apple_ift_test',
+      files('tests/test-hk-gen1-apple-ift.c', '../lib/agx_scs_layout.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src],
+      dependencies : [idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'hk_gen1_query_state',
     executable(
       'hk_gen1_query_state_test',

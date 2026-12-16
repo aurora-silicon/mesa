@@ -7,4 +7,4 @@
 bool agx3_rt_gen1_triangle_body_generate(uint8_t *out, size_t capacity, size_t *length);
 bool agx3b_rt_gen1_compact_triangle_body_generate(uint8_t *out, size_t capacity, size_t *length);
 void agx3_rt_gen1_triangle_constants(const uint8_t **data, size_t *length);
-bool agx3_rt_gen1_apple_triangle_body_generate(bool compact, uint8_t *out, size_t capacity, size_t *length);
+bool agx3_rt_gen1_apple_triangle_body_generate(bool compact, bool primitive, uint8_t *out, size_t capacity, size_t *length);
