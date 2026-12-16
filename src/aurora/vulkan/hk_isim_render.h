@@ -112,6 +112,31 @@ isim_link_functions(struct hk_shader *s, const struct isim_functions *f)
    return true;
 }
 
+/* Whether the pass holds Apple's slot for attachment rt at its own slot's
+ * offset. Equal footprints do. So does R8 or R8G8 sRGB: the pass keeps it in
+ * a 4-byte SRGBA8 slot of encoded sRGB bytes, channel c at byte c, and
+ * Apple keeps the 1 or 2 channels in a slot of that many bytes, which its
+ * code fills with the same encoded bytes (LLDCOL/LSTCOL move raw bytes and
+ * Apple's code encodes and decodes sRGB itself, as for RGBA8 and BGRA8 sRGB,
+ * whose 4-byte slots match and are pixel-exact on all four chips). Apple's
+ * slot is then the first bytes of the pass's, and the relocator keeps every
+ * access inside Apple's size. */
+static bool
+isim_tile_slot_holds(const struct agx_tilebuffer_layout *tib, unsigned rt,
+                     unsigned apple_size)
+{
+   const enum pipe_format f = tib->logical_format[rt];
+   if (f == PIPE_FORMAT_NONE || tib->spilled[rt])
+      return false;
+   if (agx_tilebuffer_format_size_B(f) == apple_size)
+      return true;
+   return (f == PIPE_FORMAT_R8_SRGB || f == PIPE_FORMAT_R8G8_SRGB) &&
+          apple_size == util_format_get_nr_components(f) &&
+          agx_tilebuffer_physical_format(tib, rt) ==
+             (enum pipe_format)AIL_ISA_FORMAT_SRGBA8 &&
+          agx_tilebuffer_format_size_B(f) == 4;
+}
+
 int
 isim_link_tiles(const struct hk_shader *s, const struct agx_fs_epilog_key *key,
                 struct agx_shader_part *part)
@@ -138,9 +163,7 @@ isim_link_tiles(const struct hk_shader *s, const struct agx_fs_epilog_key *key,
       if (!map.size[rt])
          continue;
       apple = true;
-      /* The pass holds the slot in its tilebuffer with Apple's footprint. */
-      if (tib.logical_format[rt] != PIPE_FORMAT_NONE && !tib.spilled[rt] &&
-          agx_tilebuffer_format_size_B(tib.logical_format[rt]) == map.size[rt])
+      if (isim_tile_slot_holds(&tib, rt, map.size[rt]))
          map.to[rt] = agx_tilebuffer_offset_B(&tib, rt);
       moved |= map.to[rt] != map.from[rt];
    }
