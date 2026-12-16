@@ -616,6 +616,43 @@ main(int argc, char **argv)
       assert(context[3] == (uint32_t)(UINT64_C(0x0130000060010070) >> 32));
       reset_allocations();
    }
+   /* Both Apple launches validate the same input. Rebase only after
+    * checking the original layout, its ends and all three state pointers. */
+   const uint16_t local[] = {8, 4, 1};
+   const uint64_t legacy = UINT64_C(0x20d0000000);
+   uint64_t input[HK_GEN1_RQ_APPLE_WORDS] = {
+      [3] = UINT64_C(64) << 32,
+      [4] = 1 | UINT64_C(1) << 32,
+      [5] = UINT64_C(0x7fff000500400040),
+      [6] = legacy + 0x40000,
+      [7] = 1 | UINT64_C(1) << 32,
+      [8] = legacy + 0x50000,
+      [11] = UINT64_C(0x6f) << 32,
+      [12] = UINT64_C(0x31600000316000),
+      [13] = UINT64_C(0x0028000060000070),
+      [14] = 0x2f8000,
+      [18] = legacy + 0x4000,
+   };
+   memcpy(dev->gen1_rq_uniforms, input, sizeof(input));
+   for (unsigned wide = 0; wide < 2; ++wide) {
+      uint64_t words[HK_GEN1_RQ_APPLE_WORDS];
+      const uint64_t base = wide ? va.addr : compact_va.addr;
+      const uint64_t end = wide ? 0x3dc000 : 0x33a000;
+      assert(hk_gen1_rq_apple_words(cmd, local, wide, words));
+      assert(retained_count == 3 && allocation_count == 0);
+      assert(words[3] == (UINT64_C(8) << 32));
+      assert(words[4] == (4 | UINT64_C(1) << 32));
+      assert(words[6] == base + 0x40000 && words[8] == table);
+      assert(words[12] == (end | end << 32));
+      assert(words[13] == hk_gen1_ray_query_scs_layout_for(dev, wide));
+      assert(words[14] == 0x2f8000 && words[18] == base + 0x4000);
+      for (unsigned i = 0; i < ARRAY_SIZE(input); ++i) {
+         dev->gen1_rq_uniforms[i * 8] ^= 1;
+         assert(!hk_gen1_rq_apple_words(cmd, local, wide, words));
+         dev->gen1_rq_uniforms[i * 8] ^= 1;
+      }
+      reset_allocations();
+   }
    dev->gen1_rq_compact_state = NULL;
 
    fail_alloc = true;
