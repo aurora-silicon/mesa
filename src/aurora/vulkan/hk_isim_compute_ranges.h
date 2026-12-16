@@ -28,9 +28,12 @@ enum isim_metal_texture_type {
 /* A texture buffer: element `index` of set 1's uniform (read only) or
  * storage (written) texel buffer array, hk_buffer_view's 96-byte AGX3
  * record. Apple's kernels address element i at (i % 16384, i / 16384) of
- * its 2D texture and check i against the element count in the heap word,
- * so the texture must start at the view: no software tail, sparse or raw
- * path. A nil texture reads zeros and drops its writes. */
+ * its 2D texture and check i against the element count in the heap word
+ * (bits 0-31; they read no element offset), so the texture must start at
+ * the view: no sparse or raw path, and no tail. hk keeps a tail only for a
+ * view that starts off a 16-byte boundary, which the descriptor's address
+ * (in 16-byte units) cannot name, so such a view stays refused.
+ * A nil texture reads zeros and drops its writes. */
 static bool
 isim_cs_texel_buffer(const struct hk_descriptor_set *set, enum agx_descriptor_generation gen,
                      uint32_t index, bool storage, struct hk_native_texture_descriptor *tex,
@@ -107,10 +110,11 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
    if (type == ISIM_MTL_TEXTURE_BUFFER)
       return isim_cs_texel_buffer(set, gen, index, storage, tex, pbe, info);
    /* Heap writes: g17s finds each texel through the texture unit, from
-    * the descriptor alone. Earlier chips address it in software from the
-    * descriptor's words: their 2D atomics add the heap word's level offset
-    * and 1D atomics read no word. Their array and 3D forms split the word
-    * in a way not decoded yet. */
+    * the descriptor alone; hk_image_view describes a storage view of an
+    * array as the 2D array Apple's instructions name. Earlier chips address
+    * it in software from the descriptor's words: their 2D atomics add the
+    * heap word's level offset and 1D atomics read no word. Their array and
+    * 3D forms split the word in a way not decoded yet. */
    const bool atomic = access & ISIM_CS_ACCESS_HEAP_WRITE;
    const bool software = atomic && gen == AGX_DESCRIPTOR_GENERATION_9;
    if (software && type != ISIM_MTL_TEXTURE_2D && type != ISIM_MTL_TEXTURE_1D)
@@ -133,6 +137,7 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
              (!storage || hk_set_null_native_pbe(gen, pbe));
 
    const uint8_t *src = (const uint8_t *)set->mapped_ptr + offset;
+   uint64_t level = 0;
    if (storage) {
       struct hk_storage_image_descriptor entry;
       memcpy(&entry, src, sizeof(entry));
@@ -140,9 +145,7 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
       *pbe = entry.pbe;
       /* hk_pack_g17p_image_atomic_sw: the level offset in 128-byte units
        * in bits 0-26, the unit of Apple's 2D heap word. */
-      const uint64_t level = entry.atomic_sw & BITFIELD64_MASK(27);
-      if (software && type == ISIM_MTL_TEXTURE_1D && level)
-         return false;
+      level = entry.atomic_sw & BITFIELD64_MASK(27);
       if (software && type == ISIM_MTL_TEXTURE_2D)
          *info = level;
    } else {
@@ -166,6 +169,21 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
       agx_unpack(NULL, tex->opaque, TEXTURE_GEN9, view);
       if (atomic && (view.compressed || view.extended))
          return false;
+      /* Every level past 0 starts past offset 0: without its offset in the
+       * sideband there is nothing to add. */
+      if (software && view.first_level && !level)
+         return false;
+      /* Apple's 1D atomics address texel x at the descriptor's address
+       * plus x texels and bound x by the width at the first level: they
+       * expect the view's level at the address. A level of hk's 1D image
+       * is one row of 1x1 tiles at its level offset, so describe it as a
+       * one-level image there. */
+      if (software && type == ISIM_MTL_TEXTURE_1D && view.first_level) {
+         view.address += level << 7;
+         view.width = u_minify(view.width, view.first_level);
+         view.first_level = view.last_level = 0;
+         AGX_TEXTURE_GEN9_pack(tex->opaque, &view);
+      }
       ISIM_CS_REDIMENSION(TEXTURE_GEN9, view);
    } else {
       agx_unpack(NULL, tex->opaque, TEXTURE_GEN10, view);
