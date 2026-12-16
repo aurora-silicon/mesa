@@ -36,8 +36,9 @@ enum isim_metal_texture_type {
  * the view: no sparse or raw path, and no tail. hk keeps a tail only for a
  * view that starts off a 16-byte boundary, which the descriptor's address
  * (in 16-byte units) cannot name, so such a view stays refused.
- * A nil texture reads zeros and drops its writes. */
-static bool
+ * A nil texture reads zeros and drops its writes. Returns NULL, or why the
+ * element has no such form. */
+static const char *
 isim_cs_texel_buffer(const struct hk_descriptor_set *set, enum agx_descriptor_generation gen,
                      uint32_t index, bool storage, struct hk_native_texture_descriptor *tex,
                      struct hk_native_pbe_descriptor *pbe, uint64_t *info)
@@ -47,30 +48,35 @@ isim_cs_texel_buffer(const struct hk_descriptor_set *set, enum agx_descriptor_ge
    const size_t size = AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET + sizeof(meta);
    static_assert(sizeof(*tex) == 32 && sizeof(*pbe) == 32, "AGX3 texel buffer record");
    if (set->layout->binding_count <= binding)
-      return false;
+      return "set 1 has no texel buffer array";
    const struct hk_descriptor_set_binding_layout *b = &set->layout->binding[binding];
    const uint64_t offset = b->offset + (uint64_t)index * b->stride;
    if (b->type != (storage ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
                            : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) ||
        index >= b->array_size || b->stride < size || offset > set->size ||
        set->size - offset < size)
-      return false;
+      return "a texel buffer index past set 1's texel buffer array";
    *info = 0;
    if (!index)
       return hk_set_null_native_texture(gen, tex) &&
-             (!storage || hk_set_null_native_pbe(gen, pbe));
+                   (!storage || hk_set_null_native_pbe(gen, pbe))
+                ? NULL
+                : "no null texture on this chip";
 
    const uint8_t *src = (const uint8_t *)set->mapped_ptr + offset;
    memcpy(tex, src, sizeof(*tex));
    if (storage)
       memcpy(pbe, src + sizeof(*tex), sizeof(*pbe));
    memcpy(&meta, src + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET, sizeof(meta));
-   if (meta.offset_el || meta.sparse ||
-       (meta.rgb32 != AGX_G17P_BUFFER_TEXTURE_RAW_NONE &&
-        meta.rgb32 != AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32))
-      return false;
+   if (meta.offset_el)
+      return "a texture buffer that starts off a 16-byte boundary";
+   if (meta.sparse)
+      return "a sparse texture buffer";
+   if (meta.rgb32 != AGX_G17P_BUFFER_TEXTURE_RAW_NONE &&
+       meta.rgb32 != AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32)
+      return "a raw RGB32 texture buffer";
    *info = meta.elements;
-   return true;
+   return NULL;
 }
 
 static enum agx_texture_dimension
@@ -146,11 +152,13 @@ isim_cs_gen9_layered_word(unsigned width, unsigned height, bool page, unsigned f
 }
 
 /* Element index of set 1's sampled (read only) or storage (written) image
- * array. A nil texture reads zeros and drops its writes. */
-static bool
-isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generation gen,
-              uint64_t id, unsigned access, struct hk_native_texture_descriptor *tex,
-              struct hk_native_pbe_descriptor *pbe, uint64_t *info)
+ * array. A nil texture reads zeros and drops its writes. Returns NULL, or
+ * why this use of the element has no form Apple's code reads
+ * (isim_cs_image() is the same as a boolean). */
+static const char *
+isim_cs_image_refusal(const struct hk_descriptor_set *set, enum agx_descriptor_generation gen,
+                      uint64_t id, unsigned access, struct hk_native_texture_descriptor *tex,
+                      struct hk_native_pbe_descriptor *pbe, uint64_t *info)
 {
    const uint32_t index = id, type = id >> 32;
    const bool storage = access & ISIM_CS_ACCESS_WRITE;
@@ -170,23 +178,25 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
                    type == ISIM_MTL_TEXTURE_1D_ARRAY);
    if (software && type != ISIM_MTL_TEXTURE_2D && type != ISIM_MTL_TEXTURE_1D &&
        !software_layered)
-      return false;
+      return "Gen9 atomics on a cube or multisampled texture";
    *info = 0;
    const unsigned binding = storage ? 1 : 0;
    const size_t size = storage ? sizeof(struct hk_storage_image_descriptor)
                                : sizeof(struct hk_sampled_image_descriptor);
    if (set->layout->binding_count <= binding || type > ISIM_MTL_TEXTURE_2D_MS_ARRAY)
-      return false;
+      return "an unknown Metal texture type, or set 1 has no image array";
    const struct hk_descriptor_set_binding_layout *b = &set->layout->binding[binding];
    const uint64_t offset = b->offset + (uint64_t)index * b->stride;
    if (b->type != (storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                            : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) ||
        index >= b->array_size || b->stride < size || offset > set->size ||
        set->size - offset < size)
-      return false;
+      return "a texture index past set 1's image array";
    if (!index)
       return hk_set_null_native_texture(gen, tex) &&
-             (!storage || hk_set_null_native_pbe(gen, pbe));
+                   (!storage || hk_set_null_native_pbe(gen, pbe))
+                ? NULL
+                : "no null texture on this chip";
 
    const uint8_t *src = (const uint8_t *)set->mapped_ptr + offset;
    uint64_t level = 0, layer_stride = 0;
@@ -222,29 +232,32 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
    if (gen9) {
       agx_unpack(NULL, tex->opaque, TEXTURE_GEN9, view);
       if (atomic && (view.compressed || view.extended))
-         return false;
+         return "Gen9 atomics on a compressed or extended texture";
       /* Every level past 0 starts past offset 0: without its offset in the
        * sideband there is nothing to add. Apple's 1D atomics address texel
        * x at the descriptor's address plus x texels, which is level 0 only;
        * Metal makes no mipmapped 1D texture. */
       if (software && view.first_level && (!level || type == ISIM_MTL_TEXTURE_1D))
-         return false;
+         return type == ISIM_MTL_TEXTURE_1D
+                   ? "Gen9 atomics on a 1D view past level 0"
+                   : "Gen9 atomics on a view past level 0 with no level offset";
       ISIM_CS_REDIMENSION(TEXTURE_GEN9, view);
       /* Apple's layered addressing counts 4-byte texels in the GPU tiling,
        * the tiling hk gives writeable images: refuse any other. */
       if (software_layered &&
-          (view.layout != AGX_LAYOUT_GPU || view.channels != AGX_CHANNELS_R32 ||
-           !isim_cs_gen9_layered_word(view.width, view.height, view.page_aligned_layers,
-                                      view.first_level, level << 7, layer_stride << 7,
-                                      info)))
-         return false;
+          (view.layout != AGX_LAYOUT_GPU || view.channels != AGX_CHANNELS_R32))
+         return "Gen9 layered atomics on a texture not in R32 GPU tiling";
+      if (software_layered &&
+          !isim_cs_gen9_layered_word(view.width, view.height, view.page_aligned_layers,
+                                     view.first_level, level << 7, layer_stride << 7, info))
+         return "Gen9 layered atomics whose layer stride or level offset has no word";
    } else {
       agx_unpack(NULL, tex->opaque, TEXTURE_GEN10, view);
       /* g17s atomics find texels through this descriptor, and Apple's
        * name the array: a layered image hk keeps as 3D has no such form. */
       if (atomic && (view.compressed || view.extended ||
                      (layered && view.dimension == AGX_TEXTURE_DIMENSION_3D)))
-         return false;
+         return "atomics on a compressed or extended texture, or an array stored as 3D";
       ISIM_CS_REDIMENSION(TEXTURE_GEN10, view);
    }
 
@@ -261,15 +274,23 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
          const unsigned level = (w[5] >> 12) & 0xf;
          const uint32_t slices = ((w[3] >> 12) & 0xffff) + 1;
          if (level && slices == (1u << 16))
-            return false; /* clamped: the layer count is lost */
+            return "a layered store whose layer count is clamped";
          const uint32_t layers = slices >> level;
          if (!layers || layers << level != slices)
-            return false;
+            return "a layered store whose slices are no layer count";
          w[0] = (w[0] & ~0xfu) | AGX_TEXTURE_DIMENSION_2D_ARRAY;
          w[3] = (w[3] & ~(0xffffu << 12)) | ((layers - 1) << 12);
       } else if (dim != AGX_TEXTURE_DIMENSION_2D_ARRAY) {
-         return false;
+         return "a layered store not described as a 2D array";
       }
    }
-   return true;
+   return NULL;
+}
+
+static inline bool
+isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generation gen,
+              uint64_t id, unsigned access, struct hk_native_texture_descriptor *tex,
+              struct hk_native_pbe_descriptor *pbe, uint64_t *info)
+{
+   return !isim_cs_image_refusal(set, gen, id, access, tex, pbe, info);
 }

@@ -133,6 +133,14 @@ hk_m5_rq_apple_words(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+/* A launch the recipe cannot make here, named: the caller fails the command
+ * buffer (VK_ERROR_FEATURE_NOT_PRESENT), so the log says which part. */
+#define ISIM_CS_REFUSE(...)                                                    \
+   do {                                                                        \
+      mesa_loge("isim: compute launch refused: " __VA_ARGS__);                 \
+      return false;                                                            \
+   } while (0)
+
 bool
 hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
                        struct agx3_ioto_uniform_range *ranges, size_t *count)
@@ -147,10 +155,10 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    if (!c || !agx_descriptor_generation_is_agx3(gen) ||
        agx_chip_sampler_heap_element_size(chip) != sizeof(struct agx_native_sampler_descriptor))
-      return false;
+      ISIM_CS_REFUSE("no recipe, or a chip without AGX3 descriptors");
    const uint64_t need = c->words == 32 ? UINT64_MAX : BITFIELD64_MASK(2 * c->words);
    if ((desc->push_written_dwords & need) != need)
-      return false;
+      ISIM_CS_REFUSE("the runtime pushed fewer than the recipe's %u words", c->words);
    uint64_t push[ISIM_CS_MAX_WORDS];
    memcpy(push, desc->root.push, 8 * c->words);
 
@@ -160,7 +168,7 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    for (unsigned i = 0; i < c->nbuf; i++) {
       address[i] = push[w++] + (UINT64_C(1) << 31);
       if (address[i] >= (UINT64_C(1) << 48))
-         return false;
+         ISIM_CS_REFUSE("buffer %u's address is past 48 bits", c->buffers[i].slot);
    }
    for (unsigned i = 0; i < c->nbuf; i++) {
       if (c->buffers[i].access & ISIM_CS_ACCESS_BOUNDS) {
@@ -176,7 +184,7 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
        (!set || !set->layout || !set->mapped_ptr ||
         set->layout->descriptor_generation != gen ||
         (desc->buffer_active | desc->push_active) & BITFIELD_BIT(1)))
-      return false;
+      ISIM_CS_REFUSE("textures or samplers without the runtime's set 1");
    if (c->ntex) {
       struct hk_native_texture_descriptor tex[ISIM_CS_MAX_WORDS];
       struct hk_native_pbe_descriptor pbe[ISIM_CS_MAX_WORDS];
@@ -186,9 +194,13 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
       bool images = false;
       for (unsigned i = 0; i < c->ntex; i++) {
          images |= !!(c->textures[i].access & ISIM_CS_ACCESS_WRITE);
-         if (!isim_cs_image(set, gen, push[w++], c->textures[i].access, &tex[i], &pbe[i],
-                            &info[i]))
-            return false;
+         const uint64_t id = push[w++];
+         const char *why = isim_cs_image_refusal(set, gen, id, c->textures[i].access,
+                                                 &tex[i], &pbe[i], &info[i]);
+         if (why)
+            ISIM_CS_REFUSE("texture slot %u (resource %u, Metal type %u, access 0x%x): %s",
+                           c->textures[i].slot, (uint32_t)id, (uint32_t)(id >> 32),
+                           c->textures[i].access, why);
       }
       /* Bound textures read through the heaps take their entries in the
        * Metal heaps of set 1 (each texture's resource index, written to
@@ -197,21 +209,23 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
       tables[0] = hk_pool_upload(cmd, tex, c->ntex * sizeof(tex[0]), 32);
       if (!tables[0] ||
           (images && !(tables[1] = hk_pool_upload(cmd, pbe, c->ntex * sizeof(pbe[0]), 32))))
-         return false;
+         ISIM_CS_REFUSE("out of upload memory for the texture tables");
    }
    if (c->nsmp + c->nword) {
       struct agx_native_sampler_descriptor smp[ISIM_CS_MAX_SAMPLERS];
       for (unsigned i = 0; i < c->nsmp; i++) {
-         if (!isim_cs_sampler(dev, set, (uint32_t)push[w++], &smp[i]))
-            return false;
+         if (!isim_cs_sampler(dev, set, (uint32_t)push[w], &smp[i]))
+            ISIM_CS_REFUSE("bound sampler %u (index %u) has no native sampler", i,
+                           (uint32_t)push[w]);
+         w++;
       }
       for (unsigned i = 0; i < c->nword; i++) {
          if (!isim_const_sampler(chip, c->constexprs[i], &smp[c->nsmp + i]))
-            return false;
+            ISIM_CS_REFUSE("constexpr sampler %u has no native form on this chip", i);
       }
       tables[2] = hk_pool_upload(cmd, smp, (c->nsmp + c->nword) * sizeof(smp[0]), 32);
       if (!tables[2])
-         return false;
+         ISIM_CS_REFUSE("out of upload memory for the sampler table");
    }
    /* Apple's fetch reads setStageInRegion's six words, origin then size:
     * the constant program from source 40's pointer and main from uniforms
@@ -227,15 +241,15 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
          region = pushed[0] | (uint64_t)pushed[1] << 32;
          if (!region || (region & 3) || region >= (UINT64_C(1) << 48) ||
              (pushed[2] | pushed[4] | pushed[5] | pushed[6] | pushed[7]))
-            return false;
+            ISIM_CS_REFUSE("an indirect stage-in region at an unusable address");
       } else {
          if (pushed[3] || pushed[7])
-            return false;
+            ISIM_CS_REFUSE("a stage-in region with nonzero w words");
          memcpy(words, pushed, 12);
          memcpy(words + 3, pushed + 4, 12);
          region = hk_pool_upload(cmd, words, sizeof(words), 16);
          if (!region)
-            return false;
+            ISIM_CS_REFUSE("out of upload memory for the stage-in region");
       }
    }
    /* A dynamic-stride layout's bind stride, in bytes (the low 32 bits of
@@ -276,7 +290,7 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
          grid[1] = hk_pool_upload(cmd, shape, sizeof(shape), 16);
       }
       if (!grid[0] || (grid[0] & 3) || !grid[1])
-         return false;
+         ISIM_CS_REFUSE("no grid words (or an unaligned indirect group count)");
    }
    if (divide) {
       /* One table per command buffer, for every Metal threadgroup extent. */
@@ -289,7 +303,8 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
       }
       divide = cmd->state.cs.isim_divide;
       if (!divide || local[0] > 1024 || local[1] > 1024 || local[2] > 1024)
-         return false;
+         ISIM_CS_REFUSE("no divider table for a %ux%ux%u threadgroup", local[0], local[1],
+                        local[2]);
    }
 
    const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
@@ -298,7 +313,7 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    uint32_t rt_scalar = 0;
    if (rt && !(rt_m5 ? hk_m5_rq_apple_words(cmd, runtime, &rt_scalar)
                      : hk_gen1_rq_apple_words(cmd, local, !s->info.agx3b_gen1_rq_compact, runtime)))
-      return false;
+      ISIM_CS_REFUSE("no ray-tracing runtime words on this device");
    /* Function table directory: table k's base, less the bias main adds. */
    uint64_t directory = 0;
    if (c->ntables) {
@@ -309,7 +324,7 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
       }
       directory = hk_pool_upload(cmd, dir, 8 * c->ntables, 8);
       if (!directory)
-         return false;
+         ISIM_CS_REFUSE("out of upload memory for the function table directory");
    }
 
    size_t n = 0;
@@ -334,7 +349,7 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
             static const uint8_t record[64];
             value = hk_pool_upload(cmd, record, sizeof(record), 16);
             if (!value)
-               return false;
+               ISIM_CS_REFUSE("out of upload memory for the call record");
             break;
          }
          case ISIM_CS_TEXTURES: value = tables[0]; break;
@@ -356,11 +371,10 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
                        : (c->nsmp ? 0
                                   : isim_heap_samplers(cmd, desc->sets[1],
                                                        c->constexprs, c->nword));
-            if (!value) {
-               mesa_loge("isim: kernel reads a Metal heap set 1 has not, or "
-                         "one with an entry it cannot state");
-               return false;
-            }
+            if (!value)
+               ISIM_CS_REFUSE("the kernel reads Metal heap source %u, which set 1 has "
+                              "not, or with an entry it cannot state (logged when set)",
+                              e->source);
             break;
          default:
             value = address[isim_cs_buffer(c, e->source) - c->buffers];
@@ -371,7 +385,7 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
                const uint32_t as_id = rt_m5 ? hk_m5_as_id_at(dev, value)
                                             : hk_gen1_as_id_at(dev, value);
                if (as_id == UINT32_MAX)
-                  return false;
+                  ISIM_CS_REFUSE("an acceleration structure the AS table cannot reach");
                if (as_id)
                   value = as_id;
             }
@@ -384,7 +398,7 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
          .address = hk_pool_upload(cmd, table, c->table_bytes, 8),
       };
       if (!ranges[n++].address)
-         return false;
+         ISIM_CS_REFUSE("out of upload memory for the pointer table");
    }
 
    uint64_t block = 0;
@@ -406,13 +420,14 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
                   v = (uint32_t)push[c->nbuf + c->nbounds + t];
             }
             if (v >= hk_isim_heap_textures(set))
-               return false;
+               ISIM_CS_REFUSE("texture slot %u names resource %u past the Metal heaps "
+                              "(%u entries)", k->index, v, hk_isim_heap_textures(set));
          }
          values[k->offset / 4] = v;
       }
       block = hk_pool_upload(cmd, values, c->block_bytes, 16);
       if (!block)
-         return false;
+         ISIM_CS_REFUSE("out of upload memory for the constant block");
    }
    for (unsigned i = 0; i < c->nrange; i++) {
       const struct isim_compute_range *e = &c->ranges[i];
@@ -427,7 +442,7 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
          address_of = block + e->offset;
       } else if (e->source == ISIM_CS_GRID_A || e->source == ISIM_CS_GRID_B) {
          if (e->offset + 2 * e->count > 16)
-            return false;
+            ISIM_CS_REFUSE("a grid range past its 16 bytes");
          address_of = grid[e->source == ISIM_CS_GRID_B] + e->offset;
       } else if (e->source == ISIM_CS_STAGE_IN) {
          address_of = region + e->offset; /* inside the region: decoded */
@@ -436,7 +451,8 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
           * instead of whatever memory follows it. */
          const unsigned b = isim_cs_buffer(c, e->source) - c->buffers;
          if ((address[b] + e->offset) & 3)
-            return false;
+            ISIM_CS_REFUSE("buffer %u's uniform range at a non-4-byte address",
+                           c->buffers[b].slot);
          if (e->offset + 2 * e->count <= avail[b]) {
             address_of = address[b] + e->offset;
          } else {
@@ -445,7 +461,7 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
          }
       }
       if (!address_of)
-         return false;
+         ISIM_CS_REFUSE("out of upload memory for uniform range %u", i);
       ranges[n++] = (struct agx3_ioto_uniform_range){
          .start_halfs = e->start, .size_halfs = e->count, .address = address_of,
       };
@@ -453,3 +469,5 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    *count = n;
    return true;
 }
+
+#undef ISIM_CS_REFUSE
