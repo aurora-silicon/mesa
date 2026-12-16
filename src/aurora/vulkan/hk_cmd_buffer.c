@@ -53,6 +53,7 @@
 
 #include "c11/threads.h"
 #include "util/cache_ops.h"
+#include "util/half_float.h"
 #include "util/os_misc.h"
 #include "util/u_atomic.h"
 #include <inttypes.h>
@@ -5115,6 +5116,231 @@ hk_g17p_dma_ranges(const struct hk_descriptor_state *desc,
    return true;
 }
 
+/* GPU_LD_MD field 4 contains AIR sampler words, not packed hardware
+ * descriptors. Slot zero may be the linker's pixel-coordinate sampler.
+ * Keep it in place so subsequent SMP indices continue to match.
+ */
+static bool
+isim_const_sampler(enum agx_chip chip, uint64_t word,
+                   struct agx_native_sampler_descriptor *out)
+{
+   static const enum agx_wrap wrap[] = {
+      AGX_WRAP_CLAMP_TO_BORDER, AGX_WRAP_CLAMP_TO_EDGE,
+      AGX_WRAP_REPEAT, AGX_WRAP_MIRRORED_REPEAT,
+   };
+   const unsigned s = word & 7, t = (word >> 3) & 7, r = (word >> 6) & 7;
+   const unsigned mag = (word >> 9) & 3, min = (word >> 11) & 3;
+   const unsigned mip = (word >> 13) & 3, compare = (word >> 16) & 15;
+
+   /* Ordinary sample/read only. Reject unknown flags, reduction, depth
+    * comparison, custom borders and filter encodings rather than guessing.
+    */
+   if (word >> 56 != 0x80 || s >= ARRAY_SIZE(wrap) || t >= ARRAY_SIZE(wrap) ||
+       r >= ARRAY_SIZE(wrap) || mag > 1 || min > 1 || mip > 2 ||
+       (compare != 0 && compare != 8))
+      return false;
+
+   const struct agx_native_sampler_state state = {
+      .minimum_lod = _mesa_half_to_float((uint16_t)(word >> 24)),
+      .maximum_lod = _mesa_half_to_float((uint16_t)(word >> 40)),
+      .maximum_anisotropy = 1 + ((word >> 20) & 15),
+      .magnify = mag ? AGX_FILTER_LINEAR : AGX_FILTER_NEAREST,
+      .minify = min ? AGX_FILTER_LINEAR : AGX_FILTER_NEAREST,
+      .mip_filter = mip == 2 ? AGX_MIP_FILTER_LINEAR :
+                    mip == 1 ? AGX_MIP_FILTER_NEAREST : AGX_MIP_FILTER_NONE,
+      .wrap_s = wrap[s],
+      .wrap_t = wrap[t],
+      .wrap_r = wrap[r],
+      .pixel_coordinates = !!(word & BITFIELD_BIT(15)),
+      .compare_func = AGX_COMPARE_FUNC_LEQUAL,
+      .border_colour = AGX_BORDER_COLOUR_TRANSPARENT_BLACK,
+      .reduction_mode = AGX_NATIVE_SAMPLER_REDUCTION_WEIGHTED_AVERAGE,
+   };
+   return agx_pack_native_sampler(chip, out, &state);
+}
+
+/* The private iSim runtime keeps live indices in set 1 immutable until the
+ * draw retires. Other indices in the same arrays can change concurrently.
+ * Read only the indexed records, never snapshot the whole set.
+ */
+static bool
+isim_stage_tables(struct hk_cmd_buffer *cmd, const struct hk_descriptor_state *desc,
+                  unsigned first, uint32_t textures, uint32_t samplers,
+                  const uint64_t *constants, unsigned constant_count,
+                  uint64_t tables[2])
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const enum agx_chip chip = dev->dev.chip;
+   const enum agx_descriptor_generation gen = agx_chip_descriptor_generation(chip);
+   const unsigned nt = util_bitcount(textures), ns = util_bitcount(samplers);
+   const struct hk_descriptor_set *set = desc->sets[1];
+   struct agx_native_texture_descriptor tex[16] = {0};
+   struct agx_native_sampler_descriptor smp[16];
+
+   tables[0] = tables[1] = 0;
+   if (!agx_descriptor_generation_is_agx3(gen) || first > 16 ||
+       nt + ns > 16 - first || constant_count > ARRAY_SIZE(smp) - ns ||
+       (constant_count && !constants) ||
+       agx_chip_sampler_heap_element_size(chip) != sizeof(smp[0]))
+      return false;
+
+   if ((nt || ns) &&
+       (!set || !set->layout || !set->mapped_ptr ||
+        set->layout->descriptor_generation != gen ||
+        (desc->buffer_active | desc->push_active) & BITFIELD_BIT(1)))
+      return false;
+
+   /* Resource IDs occupy 64 bits each. Their low word is the array index.
+    * Both tables are dense, in increasing Metal slot order. */
+   for (unsigned i = 0; i < nt + ns; ++i) {
+      const unsigned slot = first + i;
+      const bool image = i < nt;
+      const unsigned binding = image ? 0 : 2;
+      if (!(desc->push_written_dwords & BITFIELD64_BIT(2 * slot)) ||
+          set->layout->binding_count <= binding)
+         return false;
+
+      uint32_t index;
+      memcpy(&index, desc->root.push + 8 * slot, sizeof(index));
+      const struct hk_descriptor_set_binding_layout *b =
+         &set->layout->binding[binding];
+      const uint64_t offset = b->offset + (uint64_t)index * b->stride;
+      struct hk_sampled_image_descriptor entry;
+      if (b->type != (image ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE :
+                              VK_DESCRIPTOR_TYPE_SAMPLER) ||
+          index >= b->array_size || b->stride < sizeof(entry) ||
+          offset > set->size || set->size - offset < sizeof(entry))
+         return false;
+
+      memcpy(&entry, (const uint8_t *)set->mapped_ptr + offset, sizeof(entry));
+      if (image) {
+         tex[i] = entry.tex;
+         if (!index) {
+            if (!hk_set_null_native_texture(gen, &tex[i]))
+               return false;
+         } else if (gen == AGX_DESCRIPTOR_GENERATION_9) {
+            /* Undo hk_image_view's 2D-to-array lowering for Metal SMP.
+             * Keep 3D LUTs and multi-layer views in their native form. */
+            agx_unpack(NULL, tex[i].opaque, TEXTURE_GEN9, view);
+            if (view.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY &&
+                view.depth == 1) {
+               view.dimension = AGX_TEXTURE_DIMENSION_2D;
+               if (!view.extended && !view.compressed)
+                  view.page_aligned_layers = false;
+               AGX_TEXTURE_GEN9_pack(tex[i].opaque, &view);
+            }
+         }
+      } else {
+         const uint16_t heap = hk_sampler_heap_index(
+            set->layout->native_sampler_indices, entry.sw.sampler_index);
+         if (heap == UINT16_MAX || dev->samplers.table.desc_size != sizeof(smp[0]))
+            return false;
+
+         const void *src = hk_descriptor_table_entry(&dev->samplers.table, heap);
+         if (!src)
+            return false;
+         memcpy(&smp[i - nt], src, sizeof(smp[0]));
+      }
+   }
+
+   for (unsigned i = 0; i < constant_count; ++i) {
+      if (!isim_const_sampler(chip, constants[i], &smp[ns + i]))
+         return false;
+   }
+
+   if (nt)
+      tables[0] = hk_pool_upload(cmd, tex, nt * sizeof(tex[0]), 32);
+   if (ns + constant_count)
+      tables[1] = hk_pool_upload(cmd, smp, (ns + constant_count) * sizeof(smp[0]), 32);
+
+   return (!nt || tables[0]) && (!(ns + constant_count) || tables[1]);
+}
+
+/* SiriBlur: sampled texture table at u0, writable image table at u4,
+ * constexpr sampler table at u8, LOD and direction buffer addresses at
+ * u12/u16. The constant program exports u20..35. Load the promoted LOD
+ * directly from GPU memory and the compiler literals into u36..47. */
+bool
+hk_isim_siri_ranges(struct hk_cmd_buffer *cmd,
+                    struct agx3_ioto_uniform_range *ranges, size_t *count)
+{
+   if (!cmd)
+      return false; /* No bound resources at prewarm time. */
+
+   const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   if ((desc->push_written_dwords & 0xfff) != 0xfff)
+      return false;
+
+   uint64_t args[6];
+   memcpy(args, desc->root.push, sizeof(args));
+   const uint32_t input = args[0], output = args[1];
+   if (!input || !output || input == output)
+      return false;
+
+   const uint64_t sampler = UINT64_C(0x807bff0000084a49);
+   uint64_t tables[2];
+   if (!isim_stage_tables(cmd, desc, 0, 1, 0, &sampler, 1, tables))
+      return false;
+
+   const struct hk_descriptor_set *set = desc->sets[1];
+   if (set->layout->binding_count <= 1)
+      return false;
+   const struct hk_descriptor_set_binding_layout *b = &set->layout->binding[1];
+   const uint64_t offset = b->offset + (uint64_t)output * b->stride +
+                           offsetof(struct hk_storage_image_descriptor, pbe);
+   struct agx_native_pbe_descriptor pbe[2] = {0};
+   if (b->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || output >= b->array_size ||
+       b->stride < sizeof(struct hk_storage_image_descriptor) ||
+       offset > set->size || set->size - offset < sizeof(pbe[1]))
+      return false;
+
+   /* IMGWCI uses immediate image index 1 (field 91), counting the
+    * preceding sampled texture. Its heap base is uniform half 4. */
+   memcpy(&pbe[1], (const uint8_t *)set->mapped_ptr + offset, sizeof(pbe[1]));
+   uint64_t ptrs[5] = {
+      tables[0], hk_pool_upload(cmd, pbe, sizeof(pbe), 32), tables[1],
+   };
+   if (!ptrs[1])
+      return false;
+   for (unsigned i = 0; i < 2; ++i) {
+      /* Invert pipeline::address_word; validate offset and allocation length
+       * from the corresponding BufferBounds field before the CProg loads. */
+      const uint64_t bounds = args[3 + 2 * i];
+      const uint32_t lo = bounds, len = bounds >> 32;
+      const uint64_t address = args[2 + 2 * i] + (UINT64_C(1) << 31);
+      if (!address || address >= (UINT64_C(1) << 48) || lo > len ||
+          len - lo < (i ? 1 : 4) || (!i && (address & 3)))
+         return false;
+      ptrs[3 + i] = address;
+   }
+   const uint16_t literals[10] = {0x2c7f, 0x3344, 0x350f, 0, 0xffff};
+   ranges[0] = (struct agx3_ioto_uniform_range){
+      .start_halfs = 0, .size_halfs = 20,
+      .address = hk_pool_upload(cmd, ptrs, sizeof(ptrs), 8),
+   };
+   ranges[1] = (struct agx3_ioto_uniform_range){
+      .start_halfs = 36, .size_halfs = 2, .address = ptrs[3],
+   };
+   ranges[2] = (struct agx3_ioto_uniform_range){
+      .start_halfs = 38, .size_halfs = 10,
+      .address = hk_pool_upload(cmd, literals, sizeof(literals), 4),
+   };
+   *count = 3;
+   return ranges[0].address && ranges[2].address;
+}
+
+static bool
+isim_resource_tables(struct hk_cmd_buffer *cmd, unsigned first,
+                     uint32_t textures, uint32_t samplers,
+                     const uint64_t *constants, unsigned constant_count,
+                     uint64_t tables[2])
+{
+   return isim_stage_tables(cmd, &cmd->state.gfx.descriptors, first, textures,
+                            samplers, constants, constant_count, tables);
+}
+
+#include "hk_isim_ranges.h"
+
 /* sources, when not NULL, receives each range's enum hk_g17p_range_source.
  * Root ranges address root_ptr, the root this stage's program follows. */
 bool
@@ -5127,6 +5353,47 @@ hk_g17p_graphics_uniform_ranges(
    uint8_t ignored_sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    if (!sources)
       sources = ignored_sources;
+   if (unlikely(s->info.isim_recipe))
+      return isim_graphics_ranges(cmd, s, ranges, range_count, sources);
+
+   /* Plane shaders always use GPU memory at execution time. No CPU
+    * access to mapped Metal buffers, including for the promoted matrix.
+    * Rebuild these ranges on rebind rather than replaying a stale VA. */
+   if (unlikely(s->info.isim_plane_format)) {
+      const bool fs = s->info.stage == MESA_SHADER_FRAGMENT;
+      const struct hk_addr_range vb = cmd->state.gfx.vb[fs ? 1 : 0];
+      if (!vb.addr || (vb.addr & 3) || vb.range < (fs ? 36 : 28) ||
+          (!fs && !root_ptr))
+         return hk_g17p_graphics_ranges_refused(range_count, 0);
+
+      if (fs) {
+         const struct agx_tilebuffer_layout *tib = &cmd->state.gfx.render.tilebuffer;
+         const unsigned expected = s->info.isim_plane_format == PIPE_FORMAT_B8G8R8A8_UNORM ? 4 : 0;
+         if (agx_tilebuffer_spills(tib) || agx_tilebuffer_offset_B(tib, 0) != expected)
+            return hk_g17p_graphics_ranges_refused(range_count, 0);
+         /* buffer(0).fill.color is a packed half4 at byte 28. */
+         sources[0] = HK_G17P_RANGE_SOURCE_UPLOADED;
+         ranges[0] = (struct agx3_ioto_uniform_range){
+            .start_halfs = 6, .size_halfs = 4, .address = vb.addr + 28,
+         };
+         *range_count = 1;
+      } else {
+         /* u0..3 supply the CProg pointer. u12..19 hold both XY axes.
+          * The CProg supplies u4..9, so never overlap them here. */
+         sources[0] = HK_G17P_RANGE_SOURCE_ATTRIB_BASE;
+         ranges[0] = (struct agx3_ioto_uniform_range){
+            .start_halfs = 0, .size_halfs = 4,
+            .address = root_ptr + hk_root_descriptor_offset(draw.attrib_base),
+         };
+         sources[1] = HK_G17P_RANGE_SOURCE_UPLOADED;
+         ranges[1] = (struct agx3_ioto_uniform_range){
+            .start_halfs = 12, .size_halfs = 8, .address = vb.addr,
+         };
+         *range_count = 2;
+      }
+      return true;
+   }
+
    /* A range whose source is not recorded below is not re-derivable: the
     * compact launcher cache must then republish rather than patch it. */
    memset(sources, HK_G17P_RANGE_SOURCE_UPLOADED,
@@ -5194,6 +5461,17 @@ hk_g17p_graphics_uniform_ranges(
             .size_halfs = 2 * clamp_count,
             .address =
                root_ptr + hk_root_descriptor_offset(draw.attrib_clamps),
+         };
+      }
+
+      /* Vfx promotes its entire matrix from the second bound buffer. Use
+       * a GPU range so writes preceding this draw are visible at execution. */
+      if (unlikely(s->info.isim_vfx)) {
+         const struct hk_addr_range vb = cmd->state.gfx.vb[1];
+         if (!vb.addr || (vb.addr & 3) || vb.range < 64)
+            return hk_g17p_graphics_ranges_refused(range_count, count);
+         ranges[count++] = (struct agx3_ioto_uniform_range){
+            .start_halfs = 8, .size_halfs = 32, .address = vb.addr,
          };
       }
 
@@ -5337,6 +5615,14 @@ hk_g17p_graphics_uniform_ranges(
       if (!hk_agx3_g17p_combined_sampler_pointers(&heap, pointers))
          return hk_g17p_graphics_ranges_refused(range_count, count);
 
+      /* hk_image_view promotes sampled 2D views to arrays for Mesa's
+       * 2D-to-array NIR pass. The native Metal SMP has no layer argument.
+       * Key its immutable single-slice copy separately from the Vulkan
+       * view, using an unused low bit of the aligned descriptor address. */
+      const bool metal_2d = s->info.isim_monolithic &&
+         agx_chip_descriptor_generation(dev->dev.chip) == AGX_DESCRIPTOR_GENERATION_9;
+      const uint64_t key[2] = {pointers[0] | metal_2d, pointers[1]};
+
       /* On HAL200 compiler bindpoints 0x31/0x35 are the texture and sampler
        * table addresses, at driver qwords +0xc0/+0xe0. Render state carries
        * the raw texture/sampler table VAs there; ESL copies them to uniform
@@ -5352,23 +5638,34 @@ hk_g17p_graphics_uniform_ranges(
          &cmd->state.gfx.g17p_combined_sampler_pointers[cache_index];
       uint64_t pointers_va;
       if (hk_g17p_combined_sampler_valid(&cmd->state.gfx, cache_index) &&
-          !memcmp(cached->pointers, pointers, sizeof(pointers))) {
+          !memcmp(cached->pointers, key, sizeof(key))) {
          pointers_va = cached->address;
       } else {
          /* The cache stays keyed on the set address; what is published is
           * the 32-byte-aligned texture state (hk_g17p_texture_state_pointer). */
-         const uint64_t published[2] = {
-            hk_g17p_texture_state_pointer(
-               cmd, pointers[0],
-               (const uint8_t *)set_map + binding->texture_offset_B,
-               set_size - binding->texture_offset_B),
-            pointers[1],
-         };
+         const uint8_t *tex = (const uint8_t *)set_map + binding->texture_offset_B;
+         uint64_t published[2] = {0, pointers[1]};
+         if (metal_2d) {
+            agx_unpack(NULL, tex, TEXTURE_GEN9, view);
+            if (view.dimension != AGX_TEXTURE_DIMENSION_2D_ARRAY ||
+                view.layout != AGX_LAYOUT_GPU || view.depth != 1)
+               return hk_g17p_graphics_ranges_refused(range_count, count);
+            view.dimension = AGX_TEXTURE_DIMENSION_2D;
+            if (!view.extended && !view.compressed)
+               view.page_aligned_layers = false;
+            uint32_t copy[AGX_TEXTURE_GEN9_LENGTH / 4];
+            AGX_TEXTURE_GEN9_pack(copy, &view);
+            published[0] = hk_pool_upload(cmd, copy, sizeof(copy),
+                                          HK_G17P_TEXTURE_STATE_ALIGN);
+         } else {
+            published[0] = hk_g17p_texture_state_pointer(
+               cmd, pointers[0], tex, set_size - binding->texture_offset_B);
+         }
          pointers_va = published[0]
             ? hk_pool_upload(cmd, published, sizeof(published), 8)
             : 0;
          if (pointers_va) {
-            memcpy(cached->pointers, pointers, sizeof(pointers));
+            memcpy(cached->pointers, key, sizeof(key));
             memcpy(cached->published, published, sizeof(published));
             cached->address = pointers_va;
             hk_g17p_combined_sampler_set_valid(&cmd->state.gfx, cache_index,
@@ -6626,6 +6923,7 @@ hk_g17p_graphics_program_desc_init(
       .writes_sample_mask =
          fragment && (pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
                       pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH),
+      .owns_pixel_class_1 = s->info.isim_xgc,
       .colour_classes = linked->b.g17p_colour_classes,
       .imageblock = {
          .sample_size_B = cmd->state.gfx.render.tilebuffer.sample_size_B,
@@ -9109,6 +9407,7 @@ hk_lazy_twin_upload_agx3_graphics_program(
       .writes_sample_mask =
          fragment && (pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
                       pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH),
+      .owns_pixel_class_1 = s->info.isim_xgc,
       .colour_classes = linked->b.g17p_colour_classes,
    };
    if (fragment) {

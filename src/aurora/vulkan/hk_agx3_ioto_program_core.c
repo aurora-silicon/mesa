@@ -283,6 +283,7 @@ hk_agx3_g17p_shared_graphics_desc(
       .compiler_d = desc->compiler_d,
       .fragment = desc->fragment,
       .writes_sample_mask = desc->writes_sample_mask,
+      .owns_pixel_class_1 = desc->owns_pixel_class_1,
       .colour_classes = desc->colour_classes,
       .imageblock = desc->imageblock,
       .preloaded_root = desc->preloaded_root,

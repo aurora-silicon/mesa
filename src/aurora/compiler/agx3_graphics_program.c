@@ -226,6 +226,8 @@ graphics_program_write_unpublished(
    if (!output || !written_out || !agx_chip_native_agx3(chip) || !desc ||
        (desc->writes_sample_mask && !desc->fragment) ||
        (!desc->fragment && desc->colour_classes) ||
+       (desc->owns_pixel_class_1 &&
+        (!desc->fragment || desc->colour_classes != 1)) ||
        (desc->colour_classes &
         ~BITFIELD_MASK(AGX3_G17P_MAX_COLOUR_PARTITIONS)) ||
        desc->uniform_range_count > AGX3_G17P_GRAPHICS_MAX_RANGES ||
@@ -244,6 +246,7 @@ graphics_program_write_unpublished(
       !desc->fragment ? 0 : desc->colour_classes ? desc->colour_classes : 1;
    const enum agx_ioto_g17p_program_stage stage =
       !desc->fragment ? AGX_IOTO_G17P_PROGRAM_VERTEX_COMPUTE :
+      desc->owns_pixel_class_1 ? AGX_IOTO_G17P_PROGRAM_DUAL_FRAGMENT :
       desc->writes_sample_mask ? AGX_IOTO_G17P_PROGRAM_COVERAGE_FRAGMENT :
                                 AGX_IOTO_G17P_PROGRAM_FRAGMENT;
 
@@ -254,7 +257,7 @@ graphics_program_write_unpublished(
    size_t written = 0;
    size_t generated_relocation_count = 0;
    if (!desc->uniform_range_count) {
-      if (desc->preshader) {
+      if (desc->preshader || desc->owns_pixel_class_1) {
          if (!agx_ioto_g17p_program_compose_with_preshader(
                 desc->program_va, NULL, 0, NULL, 0, &tail, stage, colour_classes,
                 desc->preshader, output, capacity, &written))
@@ -324,7 +327,7 @@ graphics_program_write_unpublished(
 
       if (!body_generated ||
           copy_offset > body_size ||
-          !(desc->preshader
+          !(desc->preshader || desc->owns_pixel_class_1
                ? agx_ioto_g17p_program_compose_with_preshader(
                     desc->program_va, body, copy_offset, body + copy_offset,
                     body_size - copy_offset, &tail, stage, colour_classes,
@@ -424,7 +427,8 @@ agx3_g17p_vertex_inline_imm_program_generate(
 {
    if (!agx_chip_native_agx3(chip) || !desc || !uniform_halfs || !program ||
        dword_count == 0 || dword_count > AGX3_INLINE_IMM_MAX_DWORDS ||
-       desc->fragment || desc->writes_sample_mask || desc->colour_classes ||
+       desc->fragment || desc->writes_sample_mask || desc->owns_pixel_class_1 ||
+       desc->colour_classes ||
        desc->preloaded_root || desc->constant_program.code_size ||
        desc->preshader || desc->threadgroup_memory_size_B ||
        !desc->nr_gprs || desc->nr_gprs > 256)
@@ -554,6 +558,7 @@ graphics_program_shape_equal(
        a->preloaded_root != b->preloaded_root ||
        a->patchable != b->patchable ||
        a->writes_sample_mask != b->writes_sample_mask ||
+       a->owns_pixel_class_1 != b->owns_pixel_class_1 ||
        a->colour_classes != b->colour_classes ||
        a->imageblock.sample_size_B != b->imageblock.sample_size_B ||
        a->imageblock.nr_samples != b->imageblock.nr_samples ||
@@ -820,7 +825,7 @@ g18g_graphics_program_generate(
         (desc->fragment || desc->threadgroup_memory_size_B < 256 ||
          desc->threadgroup_memory_size_B > 32768 ||
          (desc->threadgroup_memory_size_B & 63))) ||
-       desc->colour_classes > 7 ||
+       desc->owns_pixel_class_1 || desc->colour_classes > 7 ||
        (!desc->fragment && desc->colour_classes) ||
        /* Admitted imageblock shapes: 32x32 1x with 0 (depth-only) or 8-byte
         * samples, plus 32x16 4x MSAA with 8-byte samples. Other tile sizes

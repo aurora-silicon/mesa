@@ -27461,3 +27461,470 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
    s->usc.size = b.head - s->usc.data;
    return s;
 }
+
+/* Private test ICD only. Match every byte of the single-buffer identity
+ * kernel against independent encoders before accepting the caller's text. */
+#include "aurora/compiler/agx3_mem_core.h"
+#include "aurora/compiler/agx3_sr_core.h"
+#include "aurora/compiler/agx3_isel_core.h"
+#include "aurora/compiler/agx3_tile_core.h"
+
+static bool
+isim_identity(enum agx_isa_encoding enc, const void *text, size_t size)
+{
+   const struct agx3_sr_desc tid = {
+      .width = AGX3_SR_W32, .sr = 23, .slot = 1, /* global invocation X */
+   };
+   const struct agx3_mem_desc store = {
+      .width = AGX3_MEM_W32, .mask = 1, .shift = 2, .base_is_uniform = true,
+      .idx_kind = AGX3_MEM_IDX_REG, .wait_mask = 1,
+   };
+   const uint8_t end[] = {0x0e, 0, 0, 0}; /* AGX3b/c end */
+   uint8_t ref[AGX3_SR_MAX_LENGTH + AGX3_MEM_MAX_LENGTH], a, b;
+   return agx3_sr_encode(enc, &tid, ref, &a) &&
+          agx3_mem_encode_store(enc, &store, ref + a, &b) &&
+          size == a + b + sizeof(end) && !memcmp(ref, text, a + b) &&
+          !memcmp((const uint8_t *)text + a + b, end, sizeof(end));
+}
+
+PUBLIC VkResult
+isim_import_identity(VkDevice device, const void *text, size_t size,
+                     VkShaderEXT *out);
+
+PUBLIC VkResult
+isim_import_identity(VkDevice device, const void *text, size_t size,
+                     VkShaderEXT *out)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   if (dev->vk.shader_ops != &hk_device_shader_ops || !text || !out ||
+       !size || size > 64)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+
+   const enum agx_chip chip = dev->dev.chip;
+   uint8_t code[64];
+   memcpy(code, text, size);
+   if ((chip != AGX_CHIP_G15S && chip != AGX_CHIP_G16G &&
+        chip != AGX_CHIP_G17P && chip != AGX_CHIP_G17S) ||
+       !isim_identity(agx_chip_isa_encoding(chip), code, size))
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+
+   const mesa_shader_stage stage = MESA_SHADER_COMPUTE;
+   struct hk_api_shader *obj = vk_shader_zalloc(
+      &dev->vk, &hk_shader_ops, stage, NULL, hk_api_shader_size(stage, 0));
+   if (!obj)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   /* The Metal kernel uses u0..3 as a device pointer. Supply it from the
+    * first two push dwords, keeping the Vulkan root pointer at u4..7. */
+   struct hk_shader *s = &obj->variants[0];
+   s->info = (struct hk_shader_info){
+      .stage = stage, .writes_external_memory = true,
+      .agx3_root_uniform = 4, .agx3_uses_root = true,
+      .agx3_root_reads = HK_ROOT_READS_PUSH, .agx3_push_read_dwords = 3,
+   };
+   s->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
+   s->b.info = (struct agx_shader_info){
+      .stage = stage, .workgroup_size = {32, 1, 1}, .nr_gprs = 2,
+      .agx3_staging_known = true, /* rld, stdev and end use no IPR */
+      .binary_size = size, .main_size = size, .push_count = 8,
+      .agx3_uniform_dma_count = 1,
+      .agx3_uniform_dma = {{
+         .source = AGX3_UNIFORM_DMA_POINTER, .pointer = 4, .halfs = 4,
+         .offset_B = hk_root_descriptor_offset(push),
+      }},
+   };
+   VkResult result = hk_init_link_ht(s, stage);
+   if (result == VK_SUCCESS) {
+      s->b.binary = malloc(size);
+      if (s->b.binary) {
+         memcpy(s->b.binary, code, size);
+         s->code_ptr = s->b.binary;
+         s->code_size = size;
+         result = hk_upload_shader(dev, s);
+      } else {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+   }
+   if (result != VK_SUCCESS) {
+      hk_api_shader_destroy(&dev->vk, &obj->vk, NULL);
+      return result;
+   }
+   s->compiled = true;
+   *out = vk_shader_to_handle(&obj->vk);
+   return VK_SUCCESS;
+}
+
+/* Private test ICD. Only accept the audited Metal programs for this ISA.
+ * Hash the owned bytes before creating any executable mapping. */
+struct isim_shader_set {
+   const char *fullscreen, *solid, *color, *quad, *texture, *read_surf, *clear, *vfx, *xc;
+   const char *plane, *plane_half, *plane_byte;
+};
+static const struct isim_shader_set isim_3b = {
+   .plane = "1b59438c539273ea2fd32980326684f8fa4f5811b1b90898012401ed34e6cf02",
+   .plane_half = "af5d9e341812aee718180d99524bb37a1b3ba847da28eea826d7c737ca021400",
+   .plane_byte = "f54c3fc090f1be374e0449c0fb01c8c028324df381fb93f726e88131f07e1a24",
+   .vfx = "dba64ff43645efde8acf7bce3bf92d9881e6e37d31574fd35723b1b0d9dccc7d",
+   .xc = "3d3e7709f9955123a0d171ac68fc488932b44ca8adde5bf8a7f45faa924e4f89",
+   .fullscreen = "17310447214ca26bcddf0a7f0ab6cc16eaf5e7d968d57ba2e85ea67875c56426",
+   .solid = "169d1b14d7b6aa1c81e40afccb42126202f08155ad6a7fe1b21e46f53d2875d9",
+   .color = "1fcb880d0d35d5665a2da8668c9e90082046f72960b71108ae989122cd7f0524",
+   .quad = "6b13ec9b545762382af749b1c719e74bf4b48d08a984604f77884ac1ac372767",
+   .texture = "0b49449cbfeea42e197c4e266f8978760012a4985cef7a8b4931b34f4835ca25",
+   .read_surf = "c2fc860f3cc2b86e463fb18fdd3040389ddc1a5eed0450d13e03491c5f76b178",
+   .clear = "29004fe06ce534f84d2e25aa65f2bdf3542cdd420b351a7a6f33f7786cc4bb18",
+};
+static const struct isim_shader_set isim_3c = {
+   .plane = "729eaa5c17a7faad6fbc8915481761815d23c9f98e52535e87a602b2e49f5e10",
+   .plane_half = "b59b9ca308db70c9d351f4531dc5cae36e99053b79e346a75f252e86c56256f9",
+   .plane_byte = "e159c5eb63af56e1852deecba6003c6c6c823b1c35259421dd744434710d24cb",
+   .vfx = "db54d21a900e2e919ed588ad685621e95de901fe77e9e365e0a4b66c276a494d",
+   .xc = "d90407c40429b7c99aefde3f48e8990f7947c369a855cabb1a80ff669cb7f389",
+   .fullscreen = "bfaac27540feec69f8e9747cc57327aaf0416203ee0a322a8c0cdf4ba448bdbd",
+   .solid = "dc57344337156beda8f53e96b0a4ad00481bd80bdb08b9b60759007a415d23f8",
+   .color = "ed96a114b67f21d8cdf6d723a4dda3f132613aaa45916a12f2ff1a392d7d4796",
+   .quad = "b877aa95f2e27a724b79227ddbfdfad5667dd945d5f8159c051cf2126549925f",
+   .texture = "ce50329da9b7261356786f5480a591b2765f01fbf22c3b9bf83e67a9386da6f3",
+   .read_surf = "44dc243474e5bc765e1aaf0d7c1087f4629dd388e5ae8aeeb4d2903697e07b45",
+   .clear = "550afaa6a480c08a2fd6865d86b8dbe7daa5ec26dd6923a300ef0ee4afd26ddd",
+};
+
+/* The Metal programs read a promoted constant buffer directly from uniforms.
+ * Name the corresponding bytes of Vulkan push constants as an Ioto DMA span. */
+static void
+isim_push(struct hk_shader *s, unsigned offset, unsigned dest, unsigned halfs)
+{
+   s->info.agx3_uses_root = true;
+   s->info.agx3_root_reads |= HK_ROOT_READS_PUSH;
+   s->info.agx3_push_read_dwords = BITFIELD64_MASK(halfs / 2) << (offset / 4);
+   s->b.info.push_count = MAX2(s->info.agx3_root_uniform + 4, dest + halfs);
+   s->b.info.agx3_uniform_dma_count = 1;
+   s->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = s->info.agx3_root_uniform, .dest = dest, .halfs = halfs,
+      .offset_B = hk_root_descriptor_offset(push) + offset,
+   };
+}
+
+enum isim_render_pair { ISIM_FULLSCREEN, ISIM_QUAD, ISIM_VFX, ISIM_READ_CLEAR, ISIM_PLANE_HALF, ISIM_PLANE_BYTE };
+
+static VkResult
+isim_render_stage(struct hk_device *dev, struct hk_shader *s,
+                  mesa_shader_stage stage, const void *text, size_t size,
+                  enum isim_render_pair pair)
+{
+   const bool quad = pair == ISIM_QUAD;
+   const bool vfx = pair == ISIM_VFX;
+   const bool plane = pair == ISIM_PLANE_HALF || pair == ISIM_PLANE_BYTE;
+   const bool m5 = dev->dev.chip == AGX_CHIP_G17S;
+   const bool fs = stage == MESA_SHADER_FRAGMENT;
+   const struct isim_shader_set *set = m5 ? &isim_3c : &isim_3b;
+   const char *hash = pair == ISIM_READ_CLEAR ? (fs ? set->clear : set->read_surf)
+                      : plane ? (!fs ? set->plane :
+                                 pair == ISIM_PLANE_HALF ? set->plane_half : set->plane_byte)
+                      : vfx ? (fs ? set->xc : set->vfx)
+                      : quad ? (fs ? set->texture : set->quad)
+                             : (fs ? set->solid : set->fullscreen);
+   VkResult result = hk_init_link_ht(s, stage);
+   if (result != VK_SUCCESS)
+      return result;
+
+   s->b.binary = malloc(size + (vfx && !fs ? AGX3_ISEL_MAX_LENGTH : 0));
+   if (!s->b.binary)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   memcpy(s->b.binary, text, size);
+   s->code_ptr = s->b.binary;
+   s->code_size = size;
+   blake3_hash digest;
+   char hex[BLAKE3_HEX_LEN];
+   _mesa_blake3_compute(s->code_ptr, size, digest);
+   _mesa_blake3_format(hex, digest);
+   const bool color = fs && pair == ISIM_FULLSCREEN && !strcmp(hex, set->color);
+   if (!color && strcmp(hex, hash))
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+
+   if (fs && pair == ISIM_PLANE_BYTE) {
+      /* The Metal pipeline places BGRA8 at byte zero. Borealis sorts
+       * by alignment, so its masked RG16F occupies the first four bytes.
+       * Relocate only the audited LSTCOL and keep its payload and mask. */
+      const enum agx_isa_encoding enc = agx_chip_isa_encoding(dev->dev.chip);
+      const unsigned off = m5 ? 36 : 32;
+      uint8_t op[AGX3_TILE_MAX_LENGTH], len;
+      uint8_t *store = (uint8_t *)s->b.binary + off;
+      if (!agx3_tile_store(enc, 0, AGX3_TILE_W8, 15, 0, AGX3_TILE_SAMPLE_1X,
+                           0, op, &len) ||
+          len != size - off - 10 || memcmp(store, op, len) ||
+          !agx3_tile_store(enc, 0, AGX3_TILE_W8, 15, 4, AGX3_TILE_SAMPLE_1X,
+                           0, op, &len) || len != size - off - 10)
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      memcpy(store, op, len);
+   }
+   if (vfx && !fs) {
+      /* The audited vertex program begins by reading vertex_id into r0.
+       * Bound its unchecked 48-byte fetch even on GPU-written indices.
+       * Wait on the read here, retain its destination cache for IMADD. */
+      const struct agx3_isel_desc guard = {
+         .cmp1_uniform = true, .cmp1 = 4, .cond = AGX3_ISEL_ICOND_ULT,
+         .false_kind = AGX3_ISEL_IMMEDIATE, .wait_mask = 1,
+         .explicit_hints = true, .dest_cache = true,
+      };
+      uint8_t op[AGX3_ISEL_MAX_LENGTH], len;
+      if (!agx3_isel_encode(agx_chip_isa_encoding(dev->dev.chip), &guard, op, &len))
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      uint8_t *code = s->b.binary;
+      memmove(code + 4 + len, code + 4, size - 4);
+      memcpy(code + 4, op, len);
+      size += len;
+      s->code_size = size;
+   }
+   s->info.isim_vfx = vfx;
+   s->info.stage = stage;
+   /* One caller reference plus one per pipeline, without adding the
+    * private native program to the shared pipeline cache. */
+   struct hk_api_shader *obj = container_of(s, struct hk_api_shader, variants[0]);
+   vk_shader_init_cache_obj(&dev->vk, &obj->vk, digest, sizeof(digest));
+   s->info.isim_monolithic = true;
+   s->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
+   s->b.info = (struct agx_shader_info){
+      .stage = stage, .nr_gprs = vfx ? 24 : quad ? 16 : 8,
+      .binary_size = size, .main_size = size,
+      /* GPU_METADATA fields 38 and 42 in halfwords. */
+      .agx3_staging_known = true,
+      .agx3_staging_halfs = vfx ? (fs ? 0 : 32) : quad ? (fs ? 4 : 12) : (fs ? 0 : 8),
+      .agx3_root_uniform_usage_valid = true,
+   };
+   if (plane) {
+      s->info.isim_plane_format = pair == ISIM_PLANE_HALF
+         ? PIPE_FORMAT_R16G16B16A16_FLOAT : PIPE_FORMAT_B8G8R8A8_UNORM;
+      s->info.agx3_root_reads = HK_ROOT_READS_VERTEX_INPUT;
+      s->info.reads_external_memory = true;
+      s->b.info.push_count = fs ? 12 : 20;
+   }
+   if (fs) {
+      s->info.fs.g17p_samples = 1;
+      s->b.info.depth_layout = FRAG_DEPTH_LAYOUT_UNCHANGED;
+      s->info.fs.epilog_key.loc_written = 1;
+      s->info.fs.colour_unit_range = !color && !quad && !vfx && !plane;
+      s->b.info.outputs = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+      s->b.info.color_rts_written = 1;
+      s->b.info.agx3_colour_link.colour_classes = 1;
+      s->info.agx3_root_uniform = AGX_ABI_FUNI_ROOT;
+      if (plane) {
+         /* Both pipelines leave the coverage attachment untouched. Keep
+          * fragments writing that attachment visible through a later plane. */
+         s->b.info.reads_tib = true;
+         s->b.info.early_fragment_tests = true;
+      } else if (vfx) {
+         s->b.info.varyings.fs = (struct agx_varyings_fs){
+            .nr_cf = 4, .nr_bindings = 1,
+            .bindings = {{.slot = VARYING_SLOT_VAR0, .count = 4, .smooth = true}},
+         };
+      } else if (color) {
+         isim_push(s, 0, 4, 4); /* half4 color */
+      } else if (quad) {
+         s->b.info.varyings.fs = (struct agx_varyings_fs){
+            .nr_cf = 3, .nr_bindings = 2,
+            .bindings = {
+               {.cf_base = 0, .slot = VARYING_SLOT_POS, .offset = 3,
+                .count = 1, .smooth = true},
+               {.cf_base = 1, .slot = VARYING_SLOT_VAR0, .count = 2,
+                .smooth = true, .perspective = true},
+            },
+         };
+         /* Set 0 binding 0 is a single combined image sampler. Borealis
+          * publishes its native texture and sampler addresses in u0..7. */
+         s->info.agx3_combined_sampler_valid = true;
+         s->info.agx3_combined_sampler.sampler_index_offset_B =
+            offsetof(struct hk_sampled_image_descriptor, sw.sampler_index);
+         s->info.reads_external_memory = s->info.reads_images = true;
+         s->b.info.g17p_sampled_fragment = !m5;
+         s->b.info.needs_quad_derivatives = s->b.info.disable_tri_merging = true;
+         s->info.agx3_root_uniform = 20;
+         isim_push(s, 16, 12, 8); /* float4 tint */
+      }
+   } else {
+      s->info.default_layer_zero = true;
+      s->info.agx3_root_uniform = AGX_ABI_VUNI_COUNT_VK(quad ? 1 : 0);
+      s->b.info.outputs = VARYING_BIT_POS;
+      struct agx_unlinked_uvs_layout *uvs = &s->info.uvs;
+      uvs->components[VARYING_SLOT_POS] = 4;
+      if (plane) {
+         /* The 52-byte constant program imports the buffer address via
+          * TPS halves 8..11, loads translation and depth at byte 16 and
+          * exports tx, ty and depth * 2^-32 to uniform halves 4..9.
+          * Keep the complete, hashed 64-byte prefix with its padding. */
+         struct agx_shader_info *i = &s->b.info;
+         const uint64_t inputs[AGX3_CPROG_INPUT_WORDS] = {0xf};
+         if ((!m5 && !agx_dev_native_graphics_preamble(&dev->dev)) ||
+             !agx3_cprog_inputs_init(inputs, &i->agx3_preamble_inputs))
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+         i->has_preamble = true;
+         i->preamble_size = 52;
+         i->main_offset = 64;
+         i->main_size = size - 64;
+         i->nr_preamble_gprs = 8;
+         i->agx3_preamble_staging_known = true;
+         i->agx3_preamble_uniform_inputs = i->agx3_preamble_tps_inputs = true;
+         i->preamble_scratch_size = i->agx3_preamble_inputs.storage_bytes;
+         if (!hk_g17p_native_cprog_qualified(i))
+            return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+         s->info.agx3_root_uniform = 20;
+         s->info.agx3_uses_root = true;
+      } else if (vfx) {
+         s->info.agx3_root_uniform = 40;
+         s->info.vs.attribs_read = 1;
+         BITSET_SET_RANGE(s->info.vs.attrib_components_read, 0, 3);
+         s->info.agx3_root_reads = HK_ROOT_READS_VERTEX_INPUT;
+         s->b.info.push_count = 40;
+         s->b.info.agx3_uniform_halfs_valid = true;
+         s->b.info.agx3_uniform_halfs[0] = UINT64_C(0xffffffff3f);
+         uvs->written = BITFIELD64_BIT(VARYING_SLOT_VAR0);
+         uvs->user_size = uvs->components[VARYING_SLOT_VAR0] = 4;
+         s->b.info.outputs |= uvs->written;
+      } else if (quad) {
+         /* One LDDEV reads both XY and UV at base + 16 * vertex_id.
+          * The first attribute provides that base in uniform halves 0..3. */
+         s->info.vs.attribs_read = 1;
+         BITSET_SET_RANGE(s->info.vs.attrib_components_read, 0, 3);
+         s->info.agx3_root_reads = HK_ROOT_READS_VERTEX_INPUT;
+         s->b.info.agx3_uniform_halfs_valid = true;
+         s->b.info.agx3_uniform_halfs[0] = 0xff0f;
+         isim_push(s, 0, 8, 8); /* float4 transform */
+         uvs->written = BITFIELD64_BIT(VARYING_SLOT_VAR0);
+         uvs->user_size = uvs->components[VARYING_SLOT_VAR0] = 2;
+         s->b.info.outputs |= uvs->written;
+      }
+      uvs->size = 4 + uvs->user_size;
+      for (unsigned g = 0; g < UVS_NUM_GROUP; ++g)
+         uvs->group_offs[g] =
+            g == UVS_POSITION ? 0 : g == UVS_VARYINGS ? 4 : uvs->size;
+      agx_pack(&uvs->osel, OUTPUT_SELECT, cfg) {}
+      agx_pack(&uvs->vdm, VDM_STATE_VERTEX_OUTPUTS, cfg) {
+         cfg.output_count_1 = cfg.output_count_2 = uvs->size;
+      }
+      struct hk_agx3_g17p_vertex_compile_info info;
+      hk_g17p_vertex_compile_info_init(s, plane, &info);
+      if (!hk_agx3_g17p_vertex_program_info(dev->dev.chip, &info,
+                                             &s->agx3_vdm_state_update))
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   }
+
+   result = hk_upload_shader(dev, s);
+   s->compiled = result == VK_SUCCESS;
+   return result;
+}
+
+#include "hk_isim_render.h"
+
+PUBLIC VkResult
+isim_import_render(VkDevice device, const void *vs, size_t vs_size,
+                   const void *fs, size_t fs_size, VkShaderEXT *out);
+
+PUBLIC VkResult
+isim_import_render(VkDevice device, const void *vs, size_t vs_size,
+                   const void *fs, size_t fs_size, VkShaderEXT *out)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   if (dev->vk.shader_ops != &hk_device_shader_ops || !out || !vs || !fs)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+
+   const enum agx_chip chip = dev->dev.chip;
+   const bool m5 = chip == AGX_CHIP_G17S;
+   if (!m5 && chip != AGX_CHIP_G15S && chip != AGX_CHIP_G16G &&
+       chip != AGX_CHIP_G17P)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+
+   /* Select a single candidate pair. Both stage hashes must then match it. */
+   enum isim_render_pair pair;
+   if (vs_size == (m5 ? 186 : 188) && fs_size == 48)
+      pair = ISIM_PLANE_HALF;
+   else if (vs_size == (m5 ? 186 : 188) && fs_size == (m5 ? 60 : 54))
+      pair = ISIM_PLANE_BYTE;
+   else if (vs_size == (m5 ? 256 : 254) && fs_size == (m5 ? 100 : 94))
+      pair = ISIM_VFX;
+   else if (vs_size == (m5 ? 130 : 128) && fs_size == (m5 ? 162 : 148))
+      pair = ISIM_QUAD;
+   else if (vs_size == (m5 ? 92 : 94) && fs_size == (m5 ? 60 : 54))
+      pair = ISIM_FULLSCREEN;
+   else if (vs_size == (m5 ? 92 : 94) && fs_size == (m5 ? 52 : 48))
+      pair = ISIM_READ_CLEAR;
+   else
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+
+   const mesa_shader_stage stages[] = {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT};
+   struct hk_api_shader *obj[2] = {NULL, NULL};
+   for (unsigned i = 0; i < 2; ++i) {
+      obj[i] = vk_shader_zalloc(&dev->vk, &hk_shader_ops, stages[i], NULL,
+                                hk_api_shader_size(stages[i], 0));
+      VkResult result = obj[i]
+         ? isim_render_stage(dev, &obj[i]->variants[0], stages[i],
+                             i ? fs : vs, i ? fs_size : vs_size, pair)
+         : VK_ERROR_OUT_OF_HOST_MEMORY;
+      if (result != VK_SUCCESS) {
+         for (unsigned j = 0; j <= i; ++j) {
+            if (obj[j])
+               hk_api_shader_destroy(&dev->vk, &obj[j]->vk, NULL);
+         }
+         return result;
+      }
+   }
+
+   obj[1]->any_variant_combined_sampler = pair == ISIM_QUAD;
+   out[0] = vk_shader_to_handle(&obj[0]->vk);
+   out[1] = vk_shader_to_handle(&obj[1]->vk);
+   return VK_SUCCESS;
+}
+
+PUBLIC VkResult
+isim_create_graphics_pipeline(VkDevice device, const VkGraphicsPipelineCreateInfo *info,
+                              const VkShaderEXT *stages, VkPipeline *out);
+
+PUBLIC VkResult
+isim_create_graphics_pipeline(VkDevice device, const VkGraphicsPipelineCreateInfo *info,
+                              const VkShaderEXT *stages, VkPipeline *out)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   if (dev->vk.shader_ops != &hk_device_shader_ops || !info || !stages || !out ||
+       info->stageCount || vk_graphics_pipeline_create_flags(info) ||
+       vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR) ||
+       vk_find_struct_const(info->pNext, GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) ||
+       vk_find_struct_const(info->pNext, PIPELINE_BINARY_INFO_KHR))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   struct vk_shader *shaders[2] = {NULL, NULL};
+   for (unsigned i = 0; i < 2; ++i) {
+      struct vk_shader *s = vk_shader_from_handle(stages[i]);
+      if (!s || s->base.device != &dev->vk || s->ops != &hk_shader_ops ||
+          s->stage != (i ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX) ||
+          !container_of(s, struct hk_api_shader, vk)->variants[0].info.isim_monolithic ||
+          !s->pipeline.cache_obj.ops)
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      shaders[i] = s;
+      if (i == 0 && !stages[1]) {
+         const struct hk_shader_info *si =
+            &container_of(s, struct hk_api_shader, vk)->variants[0].info;
+         const struct isim_recipe *r = isim_recipe_for(si->isim_recipe);
+         if (!r || r->classes)
+            return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+         break;
+      }
+   }
+
+   return vk_create_graphics_pipeline(&dev->vk, NULL, info, NULL, shaders, out);
+}
+
+PUBLIC void
+isim_destroy_render(VkDevice device, const VkShaderEXT *stages);
+
+PUBLIC void
+isim_destroy_render(VkDevice device, const VkShaderEXT *stages)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   for (unsigned i = 0; i < 2; ++i) {
+      struct vk_shader *s = vk_shader_from_handle(stages[i]);
+      if (s)
+         vk_shader_unref(&dev->vk, s);
+   }
+}
+
+#include "hk_isim_compute.h"

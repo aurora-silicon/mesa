@@ -35,10 +35,31 @@ struct nir_shader_compiler_options;
 struct spirv_to_nir_options;
 struct vk_command_buffer;
 struct vk_device;
+struct vk_pipeline_cache;
+struct vk_shader;
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+void
+vk_shader_init_cache_obj(struct vk_device *device, struct vk_shader *shader,
+                         const void *key_data, size_t key_size);
+
+void
+vk_shader_unref(struct vk_device *device, struct vk_shader *shader);
+
+VkResult
+vk_create_imported_compute_pipeline(struct vk_device *device,
+                                    struct vk_shader *shader, VkPipeline *out);
+
+VkResult
+vk_create_graphics_pipeline(struct vk_device *device,
+                            struct vk_pipeline_cache *cache,
+                            const VkGraphicsPipelineCreateInfo *pCreateInfo,
+                            const VkAllocationCallbacks *pAllocator,
+                            struct vk_shader *const *imported,
+                            VkPipeline *pPipeline);
 
 bool
 vk_pipeline_shader_stage_is_null(const VkPipelineShaderStageCreateInfo *info);

@@ -7729,6 +7729,8 @@ bool hk_g17p_dma_ranges(const struct hk_descriptor_state *desc,
                         struct agx3_ioto_uniform_range *ranges,
                         size_t max_ranges, size_t *count_io,
                         uint8_t *sources);
+bool hk_isim_siri_ranges(struct hk_cmd_buffer *cmd,
+                         struct agx3_ioto_uniform_range *ranges, size_t *count);
 bool hk_g17p_graphics_uniform_ranges(
    struct hk_cmd_buffer *cmd, struct hk_shader *s,
    const struct hk_linked_shader *linked, uint64_t root_ptr,

@@ -525,7 +525,7 @@ vk_pipeline_shader_serialize(struct vk_pipeline_cache_object *object,
    return shader->ops->serialize(device, shader, blob);
 }
 
-static void
+void
 vk_shader_init_cache_obj(struct vk_device *device, struct vk_shader *shader,
                          const void *key_data, size_t key_size)
 {
@@ -592,7 +592,7 @@ vk_shader_ref(struct vk_shader *shader)
    return shader;
 }
 
-static void
+void
 vk_shader_unref(struct vk_device *device, struct vk_shader *shader)
 {
    vk_pipeline_cache_object_unref(device, &shader->pipeline.cache_obj);
@@ -2424,11 +2424,12 @@ static const struct vk_pipeline_ops vk_graphics_pipeline_ops = {
    .get_shader = vk_graphics_pipeline_get_shader,
 };
 
-static VkResult
+VkResult
 vk_create_graphics_pipeline(struct vk_device *device,
                             struct vk_pipeline_cache *cache,
                             const VkGraphicsPipelineCreateInfo *pCreateInfo,
                             const VkAllocationCallbacks *pAllocator,
+                            struct vk_shader *const *imported,
                             VkPipeline *pPipeline)
 {
    VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, pCreateInfo->layout);
@@ -2463,6 +2464,12 @@ vk_create_graphics_pipeline(struct vk_device *device,
    if (!is_library)
       memset(&state_tmp, 0, sizeof(state_tmp));
 
+   /* Account for the native stages when collecting vertex input and
+    * fragment state. There are no VkShaderModules to hash or compile. */
+   if (imported)
+      state_tmp.shader_stages = VK_SHADER_STAGE_VERTEX_BIT |
+                                (imported[1] ? VK_SHADER_STAGE_FRAGMENT_BIT : 0);
+
    struct vk_graphics_pipeline_compile_info compile_info;
    vk_get_graphics_pipeline_compile_info(
       &compile_info, device,
@@ -2480,7 +2487,16 @@ vk_create_graphics_pipeline(struct vk_device *device,
          vk_graphics_pipeline_dynamic_hash(pipeline);
    }
 
-   if (bin_info != NULL && bin_info->binaryCount > 0) {
+   if (imported) {
+      assert(!is_library && !compile_info.stage_count);
+      compile_info.stage_count = imported[1] ? 2 : 1;
+      for (unsigned i = 0; i < compile_info.stage_count; ++i) {
+         compile_info.stages[i].stage = imported[i]->stage;
+         compile_info.stages[i].shader = vk_shader_ref(imported[i]);
+         memcpy(compile_info.stages[i].shader_key, imported[i]->pipeline.cache_key,
+                sizeof(compile_info.stages[i].shader_key));
+      }
+   } else if (bin_info != NULL && bin_info->binaryCount > 0) {
       const uint32_t expected_binary_count = compile_info.retain_precomp ?
          (2 * pCreateInfo->stageCount) : pCreateInfo->stageCount;
 
@@ -2684,7 +2700,7 @@ vk_common_CreateGraphicsPipelines(VkDevice _device,
       VkResult result = vk_create_graphics_pipeline(device, cache,
                                                     &pCreateInfos[i],
                                                     pAllocator,
-                                                    &pPipelines[i]);
+                                                    NULL, &pPipelines[i]);
       if (result == VK_SUCCESS)
          continue;
 
@@ -2980,6 +2996,30 @@ static const struct vk_pipeline_ops vk_compute_pipeline_ops = {
    .cmd_bind = vk_compute_pipeline_cmd_bind,
    .get_shader = vk_compute_pipeline_get_shader,
 };
+
+VkResult
+vk_create_imported_compute_pipeline(struct vk_device *device,
+                                    struct vk_shader *shader, VkPipeline *out)
+{
+   if (!shader || shader->base.device != device ||
+       shader->stage != MESA_SHADER_COMPUTE || !shader->pipeline.cache_obj.ops ||
+       !out)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+
+   struct vk_compute_pipeline *pipeline =
+      vk_pipeline_zalloc(device, &vk_compute_pipeline_ops,
+                         VK_PIPELINE_BIND_POINT_COMPUTE, 0, NULL,
+                         sizeof(*pipeline));
+   if (!pipeline)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   pipeline->base.stages = VK_SHADER_STAGE_COMPUTE_BIT;
+   pipeline->stage = (struct vk_pipeline_stage){
+      .stage = MESA_SHADER_COMPUTE, .shader = vk_shader_ref(shader),
+   };
+   *out = vk_pipeline_to_handle(&pipeline->base);
+   return VK_SUCCESS;
+}
 
 static VkResult
 vk_create_compute_pipeline(struct vk_device *device,

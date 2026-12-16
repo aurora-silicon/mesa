@@ -13491,6 +13491,57 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
    return linked;
 }
 
+/* The Metal export sequence is specialized for opaque, single-sample
+ * RGBA8, using pixel class pair 0. A different layout needs another shader. */
+#include "hk_isim.h"
+
+static bool
+isim_link_compatible(bool fragment, const struct hk_shader_info *info, const void *key)
+{
+   if (!fragment) {
+      const struct hk_fast_link_key_vs *vs = key;
+      return vs->prolog.hw && !vs->prolog.adjacency;
+   }
+
+   const struct hk_fast_link_key_fs *fs = key;
+   const struct agx_fs_epilog_key *e = &fs->epilog;
+   if (info->isim_recipe) {
+      const struct isim_recipe *r = isim_recipe_for(info->isim_recipe);
+      if (!r || fs->prolog.statistics || fs->prolog.line_stipple ||
+          e->nr_samples != r->samples || e->api_sample_mask != BITFIELD_MASK(r->samples) ||
+          e->native_spills || e->blend.logicop_enable || e->blend.alpha_to_coverage ||
+          e->blend.alpha_to_one)
+         return false;
+      for (unsigned rt = 0; rt < 2; ++rt) {
+         if (!r->masks[rt] && e->rt_formats[rt] == PIPE_FORMAT_NONE)
+            continue;
+         if (e->rt_formats[rt] != r->formats[rt] ||
+             (r->masks[rt] && (e->remap[rt] != rt || (e->preserve_rt & BITFIELD_BIT(rt)))) ||
+             (e->blend.rt[rt].colormask & r->masks[rt]) != r->masks[rt])
+            return false;
+      }
+      return true;
+   }
+   const unsigned format = info->isim_plane_format ? info->isim_plane_format :
+      info->isim_vfx ? PIPE_FORMAT_B8G8R8A8_UNORM : PIPE_FORMAT_R8G8B8A8_UNORM;
+   if (info->isim_plane_format && e->rt_formats[1] != PIPE_FORMAT_NONE &&
+       (e->rt_formats[1] != PIPE_FORMAT_R16G16_FLOAT ||
+        (e->remap[1] >= 0 && !(e->preserve_rt & 2) && e->blend.rt[1].colormask)))
+      return false;
+   const unsigned replace = agx_pack_blend_standard(
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
+   return !fs->prolog.statistics && !fs->prolog.run_zs_tests &&
+          !fs->prolog.cull_distance_size && !fs->prolog.line_stipple &&
+          e->nr_samples == 1 && e->api_sample_mask == 1 &&
+          e->rt_formats[0] == format && e->remap[0] == 0 &&
+          !(e->preserve_rt & ~(info->isim_plane_format ? 2u : 0u)) &&
+          !e->native_spills &&
+          !e->blend.logicop_enable && !e->blend.alpha_to_coverage &&
+          !e->blend.alpha_to_one && !e->blend.rt[0].advanced_blend &&
+          e->blend.rt[0].colormask == 0xf && e->blend.rt[0].mode == replace;
+}
+
 static __attribute__((noinline)) struct hk_linked_shader *
 hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
                         void *key, uint32_t key_hash, bool key_hash_valid,
@@ -13515,6 +13566,15 @@ hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
       linked = ent->data;
       if (promote_fast)
          hk_shader_fast_link_promote_locked(shader, linked);
+   } else if (shader->info.isim_monolithic) {
+      const bool fs = shader->info.stage == MESA_SHADER_FRAGMENT;
+      linked = isim_link_compatible(fs, &shader->info, key)
+                  ? hk_fast_link(dev, fs, shader, NULL, NULL, 0) : NULL;
+      if (linked) {
+         linked->fs_color_written = fs ? shader->b.info.color_rts_written : 0;
+         hk_shader_fast_link_publish_locked_hashed(
+            shader, linked, key, key_size, key_hash, promote_fast);
+      }
    } else {
       if (shader->info.stage == MESA_SHADER_VERTEX)
          linked = hk_get_fast_linked_locked_vs(dev, shader, key, key_hash,
@@ -18772,6 +18832,9 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
          stride = 0;
       }
 
+      if (unlikely(sw_vs->info.isim_vfx))
+         clamp = MIN2(gfx->vb[0].range / 48, UINT32_MAX);
+
       base_changed |= desc->root.draw.attrib_base[slot] != base;
       clamp_changed |= desc->root.draw.attrib_clamps[slot] != clamp;
       stride_changed |= desc->root.draw.attrib_strides[slot] != stride;
@@ -18781,7 +18844,37 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
       ++slot;
    }
 
-   if (stride_changed)
+   if (unlikely(sw_vs->info.isim_recipe)) {
+      const struct isim_recipe *r = isim_recipe_for(sw_vs->info.isim_recipe);
+      for (unsigned i = 0; i < r->buffers; ++i) {
+         if (desc->root.draw.attrib_base[i] != gfx->vb[i].addr ||
+             desc->root.draw.attrib_clamps[i] != MIN2(UINT32_MAX, gfx->vb[i].range)) {
+            desc->root.draw.attrib_base[i] = gfx->vb[i].addr;
+            desc->root.draw.attrib_clamps[i] = MIN2(UINT32_MAX, gfx->vb[i].range);
+            stride_changed = true;
+         }
+      }
+   }
+
+   /* The plane CProg imports VB0 from the root. Include VB1 as well
+    * so a colour-only rebind invalidates the fragment launch. */
+   if (unlikely(sw_vs->info.isim_plane_format)) {
+      for (unsigned i = 0; i < 2; ++i) {
+         if (desc->root.draw.attrib_base[i] != gfx->vb[i].addr) {
+            desc->root.draw.attrib_base[i] = gfx->vb[i].addr;
+            stride_changed = true;
+         }
+      }
+   }
+
+   /* The matrix is read by uniform DMA, outside the attribute table.
+    * Include its VA in the root identity even when the vertex base and
+    * clamp did not change. A cached launch would reuse the old matrix. */
+   if (unlikely(sw_vs->info.isim_vfx) &&
+       desc->root.draw.attrib_base[1] != gfx->vb[1].addr) {
+      desc->root.draw.attrib_base[1] = gfx->vb[1].addr;
+      hk_root_mark_dirty(desc);
+   } else if (stride_changed)
       hk_root_mark_dirty(desc);
    else if (base_changed || clamp_changed)
       hk_root_mark_vb_dirty(desc, base_changed, clamp_changed);
@@ -22488,7 +22581,9 @@ hk_agx3_direct_draw_fast_shaders_supported(const struct hk_shader *hw_vs,
                                            const struct hk_linked_shader *linked_vs)
 {
    return hw_vs && hw_vs == sw_vs && linked_vs && !linked_vs->sw_indexing &&
-          !hw_vs->b.info.uses_draw_id;
+          !hw_vs->b.info.uses_draw_id &&
+          !(hw_vs->info.isim_monolithic &&
+            (hw_vs->info.vs.attribs_read || hw_vs->info.isim_plane_format || hw_vs->info.isim_recipe));
 }
 
 /* Arm the cached steady-state direct-draw emitter after a standard direct draw
@@ -24253,6 +24348,35 @@ hk_lower_direct_adj_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw,
    return true;
 }
 
+/* The Metal quad reads one 16-byte XYUV record per vertex, with no
+ * clamping prolog. Check the binding and full fetch range on each draw. */
+static bool
+isim_draw_valid(struct hk_cmd_buffer *cmd, const struct agx_draw *draw, bool vfx)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const struct vk_vertex_input_state *vi = dyn->vi;
+   if (vfx)
+      return vi && (vi->attributes_valid & 1) && !vi->attributes[0].binding &&
+             !vi->attributes[0].offset && vi->attributes[0].format == VK_FORMAT_R32G32B32A32_SFLOAT &&
+             dyn->vi_binding_strides[0] == 48 && gfx->vb[0].addr && !(gfx->vb[0].addr & 15) &&
+             gfx->vb[0].range >= 48 && gfx->vb[1].addr && !(gfx->vb[1].addr & 3) &&
+             gfx->vb[1].range >= 64;
+   if (agx_is_indirect(draw->b) || draw->indexed || draw->start ||
+       !vi || (vi->attributes_valid & 3) != 3 ||
+       dyn->vi_binding_strides[0] != 16 || !gfx->vb[0].addr ||
+       (gfx->vb[0].addr & 15) || draw->b.count[0] > gfx->vb[0].range / 16)
+      return false;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      const struct vk_vertex_attribute_state *attr = &vi->attributes[i];
+      if (attr->binding || attr->offset != i * 8 ||
+          attr->format != VK_FORMAT_R32G32_SFLOAT)
+         return false;
+   }
+   return true;
+}
+
 static __attribute__((hot)) void
 hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
              struct hk_robust_index_batch *batch)
@@ -24264,6 +24388,26 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
    if (!agx_is_indirect(draw_.b) &&
        (draw_.b.count[0] == 0 || draw_.b.count[1] == 0))
       return;
+
+   const struct hk_api_shader *vs_obj = cmd->state.gfx.shaders[MESA_SHADER_VERTEX];
+   if (unlikely(vs_obj && vs_obj->variants[HK_VS_VARIANT_HW].info.isim_monolithic)) {
+      const struct hk_shader_info *vs = &vs_obj->variants[HK_VS_VARIANT_HW].info;
+      const struct hk_addr_range *vb = cmd->state.gfx.vb;
+      const struct agx_shader_info *info = &vs_obj->variants[HK_VS_VARIANT_HW].b.info;
+      /* siriChipVert selects one of six transforms via instance_id. */
+      const struct isim_recipe *r = isim_recipe_for(vs->isim_recipe);
+      if ((r && info->uses_base_param && r->stages[0].textures == 1 &&
+           r->stages[0].ptr_count == 4 && r->stages[0].pointers[0] == 49 &&
+           (agx_is_indirect(draw_.b) || draw_.start_instance > 6 ||
+            draw_.b.count[1] > 6 - draw_.start_instance || vb[1].range < 466)) ||
+          (vs->isim_plane_format &&
+           (!vb[0].addr || !vb[1].addr || ((vb[0].addr | vb[1].addr) & 3) ||
+            vb[0].range < 28 || vb[1].range < 36)) ||
+          (vs->vs.attribs_read && !isim_draw_valid(cmd, &draw_, vs->isim_vfx))) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+   }
 
    /* This draw consumes the dirty state the cached direct draw relies on
     * seeing; it re-arms at the end if it is a plain direct draw. */

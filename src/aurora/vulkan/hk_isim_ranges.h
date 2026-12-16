@@ -1,0 +1,78 @@
+#include "hk_isim.h"
+
+/* Copy only addresses and compiler literals on the CPU. Promoted buffer
+ * contents and vertex fetches observe preceding GPU writes at execution. */
+static bool
+isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
+                     struct agx3_ioto_uniform_range *ranges, size_t *range_count,
+                     uint8_t *sources)
+{
+   const struct isim_recipe *r = isim_recipe_for(shader->info.isim_recipe);
+   const bool fs = shader->info.stage == MESA_SHADER_FRAGMENT;
+   const struct isim_stage *p = &r->stages[fs];
+   const struct hk_addr_range *vb = cmd->state.gfx.vb;
+   uint64_t table[2] = {0}, pointers[16] = {0};
+   size_t count = 0;
+   *range_count = 0;
+
+   if ((p->textures || p->samplers || p->constant_count) &&
+       !isim_resource_tables(cmd, p->first, p->textures, p->samplers,
+                             p->constants, p->constant_count, table))
+      return false;
+   if (p->ptr_count) {
+      for (unsigned j = 0; j < p->ptr_count; ++j) {
+         unsigned b = p->pointers[j];
+         if (b == 255)
+            continue; /* unused aligned word in the compiler's pointer table */
+         if (b == 45 && !fs && cmd->state.gfx.draw_params)
+            pointers[j] = cmd->state.gfx.draw_params + sizeof(uint32_t);
+         else if (b == 49 || b == 53)
+            pointers[j] = table[b == 53];
+         else if (b < r->buffers && vb[b].range && !(vb[b].addr & 3))
+            pointers[j] = vb[b].addr;
+         if (!pointers[j])
+            return false;
+      }
+      ranges[count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = p->ptr_base, .size_halfs = p->ptr_count * 4,
+         .address = hk_pool_upload(cmd, pointers, p->ptr_count * 8, 8),
+      };
+   }
+   if (!fs && r->packed) {
+      const uint32_t clamp = MIN2(vb[0].range / 48, UINT32_MAX);
+      if (!clamp || (vb[0].addr & 15))
+         return false;
+      ranges[count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = 4, .size_halfs = 2,
+         .address = hk_pool_upload(cmd, &clamp, sizeof(clamp), 4),
+      };
+   }
+   for (unsigned j = 0; j < p->load_count; ++j) {
+      const struct isim_load *op = &p->loads[j];
+      unsigned b = op->binding;
+      uint64_t addr = 0;
+      if (b == 255) {
+         addr = hk_pool_upload(cmd, op->literal, op->count * 2, 4);
+      } else if (b == 45 && !fs && op->count == 2 && !op->offset &&
+                 cmd->state.gfx.draw_params) {
+         /* baseInstance follows firstVertex or vertexOffset. Keep the
+          * subrange address intact when the indirect params are GPU-written. */
+         addr = cmd->state.gfx.draw_params + sizeof(uint32_t);
+      } else if (b < r->buffers && vb[b].addr && !(vb[b].addr & 3) &&
+                 op->offset <= vb[b].range && op->count * 2 <= vb[b].range - op->offset) {
+         addr = vb[b].addr + op->offset;
+      } else {
+         return false;
+      }
+      ranges[count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = op->start, .size_halfs = op->count, .address = addr,
+      };
+   }
+   for (unsigned j = 0; j < count; ++j) {
+      if (!ranges[j].address)
+         return false;
+      sources[j] = HK_G17P_RANGE_SOURCE_UPLOADED;
+   }
+   *range_count = count;
+   return true;
+}

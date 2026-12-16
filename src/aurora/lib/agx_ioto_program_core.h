@@ -145,6 +145,8 @@ enum agx_ioto_g17g_program_stage {
    AGX_IOTO_G17G_PROGRAM_COMPUTE,
    AGX_IOTO_G17G_PROGRAM_MESH,
    AGX_IOTO_G17G_PROGRAM_OBJECT,
+   /* RT0 plus fragment-owned classes 0 and 1. */
+   AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT,
 };
 
 /* Compose a validated GPU1 uniform-load body using the native M5 ordering:
@@ -172,6 +174,7 @@ enum agx_ioto_g17p_program_stage {
    AGX_IOTO_G17P_PROGRAM_VERTEX_COMPUTE,
    AGX_IOTO_G17P_PROGRAM_FRAGMENT,
    AGX_IOTO_G17P_PROGRAM_COVERAGE_FRAGMENT,
+   AGX_IOTO_G17P_PROGRAM_DUAL_FRAGMENT,
 };
 
 /* Compose the native loader, including its terminal constant program. Empty

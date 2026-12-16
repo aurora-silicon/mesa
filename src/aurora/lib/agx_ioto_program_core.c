@@ -714,10 +714,17 @@ agx_ioto_g17p_program_compose_with_preshader(
       break;
    case AGX_IOTO_G17P_PROGRAM_FRAGMENT:
    case AGX_IOTO_G17P_PROGRAM_COVERAGE_FRAGMENT:
+   case AGX_IOTO_G17P_PROGRAM_DUAL_FRAGMENT:
       if (!g17p_fragment_pixrel_compose(
-             colour_classes,
-             stage == AGX_IOTO_G17P_PROGRAM_COVERAGE_FRAGMENT, pixrel))
+             colour_classes, stage != AGX_IOTO_G17P_PROGRAM_FRAGMENT, pixrel))
          return false;
+      /* Xgc consumes 7 and 8, then releases 2, 1 and 12. The loader
+       * releases the complement (GPU_METADATA_2 field 1 = 0x2f0). */
+      if (stage == AGX_IOTO_G17P_PROGRAM_DUAL_FRAGMENT) {
+         if (colour_classes != 1)
+            return false;
+         pixrel[3] &= ~2u;
+      }
       protocol = pixrel;
       protocol_size = sizeof(pixrel);
       break;
@@ -1061,6 +1068,7 @@ agx_ioto_m5_resource_program_compose_classes(
        (stage != AGX_IOTO_G17G_PROGRAM_VERTEX &&
         stage != AGX_IOTO_G17G_PROGRAM_FRAGMENT &&
         stage != AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT &&
+        stage != AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT &&
         stage != AGX_IOTO_G17G_PROGRAM_EOT &&
         stage != AGX_IOTO_G17G_PROGRAM_BACKGROUND &&
         stage != AGX_IOTO_G17G_PROGRAM_COMPUTE &&
@@ -1085,9 +1093,11 @@ agx_ioto_m5_resource_program_compose_classes(
                              AGX_IOTO_G17S_MINIMAL_PROFILE_LOADER_SIZE;
    const bool pixel_release = stage == AGX_IOTO_G17G_PROGRAM_FRAGMENT ||
                               stage == AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT ||
+                              stage == AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT ||
                               stage == AGX_IOTO_G17G_PROGRAM_BACKGROUND;
    if (stage == AGX_IOTO_G17G_PROGRAM_FRAGMENT ||
-       stage == AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT) {
+       stage == AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT ||
+       stage == AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT) {
       /* HAL300 PIXREL for 0x2ff with the shader's colour classes
        * removed. Sparse targets retain their own class pair. */
       static const uint8_t release[8][6] = {
@@ -1105,6 +1115,12 @@ agx_ioto_m5_resource_program_compose_classes(
        * bit 0, encoded as bit 3 of the first PIXREL byte. */
       if (stage == AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT)
          base[prefix_size] &= ~8u;
+      /* HAL300 puts bits 0 and 1 of the release mask at bits 3 and 4. */
+      if (stage == AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT) {
+         if (colour_classes != 1)
+            return false;
+         base[prefix_size] &= ~24u;
+      }
    }
    if (stage == AGX_IOTO_G17G_PROGRAM_BACKGROUND) {
 

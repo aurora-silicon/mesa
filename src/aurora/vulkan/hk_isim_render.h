@@ -1,0 +1,228 @@
+/* Apple-compiled, monolithic shaders. The private tables are generated from
+ * this chip's inspected compiler output. Never infer the ABI from code size. */
+#include "hk_isim.h"
+#include "hk_isim_generated.h"
+#include "hk_isim_dynamic.h"
+#include "hk_isim_dynamic_link.h"
+
+/* Published rows are immutable for the lifetime of this ICD. Reserve
+ * independent IDs for compiler responses, deduplicated across devices. */
+#define ISIM_DYNAMIC_FIRST 32768
+static_assert(ARRAY_SIZE(recipes) < ISIM_DYNAMIC_FIRST, "native recipe ids");
+struct isim_extra {
+   struct isim_recipe recipe;
+   uint8_t link[69], len;
+};
+static struct isim_extra isim_extra_rows[1024];
+static unsigned isim_extra_count;
+static simple_mtx_t isim_extra_lock = SIMPLE_MTX_INITIALIZER;
+
+static unsigned
+isim_register_extra(const uint8_t *data, size_t len)
+{
+   if (!data || len < 13)
+      return 0;
+   const char *chip = ISIM_CHIP == AGX_CHIP_G15S ? "g15s" :
+                      ISIM_CHIP == AGX_CHIP_G16G ? "g16g" :
+                      ISIM_CHIP == AGX_CHIP_G17S ? "g17s" : "g17p";
+   uint32_t n;
+   memcpy(&n, data + 4, sizeof(n));
+   struct isim_extra row = {0};
+   if (memcmp(data, chip, 4) || n > len - 13 || len - 8 - n > sizeof(row.link) ||
+       !isim_decode_recipe(&row.recipe, data + 8, n))
+      return 0;
+   row.len = len - 8 - n;
+   memcpy(row.link, data + 8 + n, row.len);
+   simple_mtx_lock(&isim_extra_lock);
+   unsigned i;
+   for (i = 0; i < isim_extra_count; i++) {
+      if (!memcmp(&row, &isim_extra_rows[i], sizeof(row)))
+         break;
+   }
+   if (i == isim_extra_count && i < ARRAY_SIZE(isim_extra_rows))
+      isim_extra_rows[isim_extra_count++] = row;
+   simple_mtx_unlock(&isim_extra_lock);
+   return i < ARRAY_SIZE(isim_extra_rows) ? ISIM_DYNAMIC_FIRST + i : 0;
+}
+
+const struct isim_recipe *
+isim_recipe_for(unsigned id)
+{
+   if (id >= ISIM_DYNAMIC_FIRST && id - ISIM_DYNAMIC_FIRST < ARRAY_SIZE(isim_extra_rows))
+      return &isim_extra_rows[id - ISIM_DYNAMIC_FIRST].recipe;
+   return id && id <= ARRAY_SIZE(recipes) ? &recipes[id - 1] : NULL;
+}
+
+static VkResult
+isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
+                    bool fs, const void *text, const uint8_t *digest)
+{
+   const struct isim_recipe *r = isim_recipe_for(id);
+   const struct isim_stage *p = &r->stages[fs];
+   const mesa_shader_stage stage = fs ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX;
+   const bool packed = r->packed && !fs;
+   VkResult result = hk_init_link_ht(s, stage);
+   if (result != VK_SUCCESS)
+      return result;
+
+   size_t size = p->size;
+   if (!size || p->entry >= size || p->pre_size > p->entry ||
+       !p->gprs || p->gprs > 256 || p->uniforms > 512)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   s->b.binary = malloc(size + (packed ? AGX3_ISEL_MAX_LENGTH : 0));
+   if (!s->b.binary)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   memcpy(s->b.binary, text, size);
+   if (packed) {
+      /* VfxU10 has the same r0 vertex ID and 48-byte fetch as Vfx. */
+      uint8_t *code = s->b.binary;
+      const uint8_t rld[] = {0x0c, 0xdd, 0x10, 0x06};
+      if (p->entry || size < 16 || memcmp(code, rld, 4))
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      const struct agx3_isel_desc guard = {
+         .cmp1_uniform = true, .cmp1 = 4, .cond = AGX3_ISEL_ICOND_ULT,
+         .false_kind = AGX3_ISEL_IMMEDIATE, .wait_mask = 1,
+         .explicit_hints = true, .dest_cache = true,
+      };
+      uint8_t op[AGX3_ISEL_MAX_LENGTH], len;
+      if (!agx3_isel_encode(agx_chip_isa_encoding(dev->dev.chip), &guard, op, &len))
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      memmove(code + 4 + len, code + 4, size - 4);
+      memcpy(code + 4, op, len);
+      size += len;
+   }
+   s->code_ptr = s->b.binary;
+   s->code_size = size;
+   struct hk_api_shader *obj = container_of(s, struct hk_api_shader, variants[0]);
+   vk_shader_init_cache_obj(&dev->vk, &obj->vk, digest, sizeof(blake3_hash));
+   s->info.isim_monolithic = true;
+   s->info.isim_recipe = id;
+   s->info.isim_xgc = fs && r->release == 0x2f0;
+   s->info.stage = stage;
+   s->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
+   s->info.agx3_root_reads = HK_ROOT_READS_VERTEX_INPUT | HK_ROOT_READS_PUSH |
+                             HK_ROOT_READS_ADDRESS;
+   s->info.agx3_push_read_dwords = UINT64_MAX;
+   s->info.reads_external_memory = true;
+   s->info.reads_images = p->textures != 0;
+   struct agx_shader_info *i = &s->b.info;
+   *i = (struct agx_shader_info){
+      .stage = stage, .nr_gprs = p->gprs, .scratch_size = p->scratch,
+      .binary_size = size, .main_size = size - p->entry, .main_offset = p->entry,
+      .agx3_staging_known = true, .agx3_staging_halfs = p->staging,
+      .agx3_root_uniform_usage_valid = true, .push_count = p->uniforms,
+   };
+   if (p->pre_size) {
+      const uint64_t inputs[AGX3_CPROG_INPUT_WORDS] = {p->live};
+      if (!agx3_cprog_inputs_init(inputs, &i->agx3_preamble_inputs))
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      i->has_preamble = true;
+      i->preamble_size = p->pre_size;
+      i->nr_preamble_gprs = p->pre_gprs;
+      i->agx3_preamble_staging_known = true;
+      i->agx3_preamble_staging_halfs = p->pre_staging;
+      i->agx3_preamble_uniform_inputs = i->agx3_preamble_tps_inputs = p->live != 0;
+      i->preamble_scratch_size = MAX2(p->pre_scratch, i->agx3_preamble_inputs.storage_bytes);
+      if (!hk_g17p_native_cprog_qualified(i))
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   }
+   if (id >= ISIM_DYNAMIC_FIRST) {
+      const struct isim_extra *row = &isim_extra_rows[id - ISIM_DYNAMIC_FIRST];
+      if (!isim_dynamic_link(s, fs, row->link, row->len))
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   } else {
+      isim_linkage(s, id, fs);
+   }
+   if (fs) {
+      s->info.fs.g17p_samples = r->samples;
+      i->depth_layout = FRAG_DEPTH_LAYOUT_UNCHANGED;
+      i->agx3_colour_link.colour_classes = r->classes;
+      i->color_rts_written = r->classes;
+      s->info.fs.epilog_key.loc_written = r->classes;
+      i->outputs = (uint64_t)r->classes << FRAG_RESULT_DATA0;
+      i->reads_tib = true;
+      /* Class 0 belongs to shaders with coverage writes. Xgc also owns class 1. */
+      i->writes_sample_mask = !(r->release & 1);
+      i->early_fragment_tests = !i->writes_sample_mask;
+      i->needs_quad_derivatives = i->disable_tri_merging = p->textures != 0;
+      i->g17p_sampled_fragment = p->textures && dev->dev.chip != AGX_CHIP_G17S;
+   } else {
+      s->info.default_layer_zero = true;
+      for (unsigned j = 0; j < p->ptr_count; j++)
+         i->uses_base_param |= p->pointers[j] == 45;
+      for (unsigned j = 0; j < p->load_count; j++)
+         i->uses_base_param |= p->loads[j].binding == 45;
+      struct hk_agx3_g17p_vertex_compile_info info;
+      hk_g17p_vertex_compile_info_init(s, i->has_preamble, &info);
+      if (!hk_agx3_g17p_vertex_program_info(dev->dev.chip, &info, &s->agx3_vdm_state_update))
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   }
+   result = hk_upload_shader(dev, s);
+   s->compiled = result == VK_SUCCESS;
+   return result;
+}
+
+static VkResult
+isim_import_pair(VkDevice device, const void *vs, size_t vs_size,
+                 const void *fs, size_t fs_size, VkShaderEXT *out, unsigned id)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   const struct isim_recipe *r = isim_recipe_for(id);
+   if (!r || dev->dev.chip != ISIM_CHIP || dev->vk.shader_ops != &hk_device_shader_ops ||
+       !out || !vs || (r->classes && !fs) || vs_size != r->stages[0].size || fs_size != r->stages[1].size)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   const unsigned count = r->classes ? 2 : 1;
+   blake3_hash digests[2];
+   for (unsigned i = 0; i < count; ++i) {
+      char hex[BLAKE3_HEX_LEN];
+      _mesa_blake3_compute(i ? fs : vs, i ? fs_size : vs_size, digests[i]);
+      _mesa_blake3_format(hex, digests[i]);
+      if (strcmp(hex, r->stages[i].digest))
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   }
+   struct hk_api_shader *obj[2] = {NULL, NULL};
+   for (unsigned i = 0; i < count; ++i) {
+      const mesa_shader_stage stage = i ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX;
+      obj[i] = vk_shader_zalloc(&dev->vk, &hk_shader_ops, stage, NULL,
+                                hk_api_shader_size(stage, 0));
+      VkResult result = obj[i] ? isim_compiled_stage(dev, &obj[i]->variants[0], id,
+                                                      i, i ? fs : vs, digests[i])
+                               : VK_ERROR_OUT_OF_HOST_MEMORY;
+      if (result != VK_SUCCESS) {
+         for (unsigned j = 0; j <= i; ++j)
+            if (obj[j])
+               hk_api_shader_destroy(&dev->vk, &obj[j]->vk, NULL);
+         return result;
+      }
+   }
+   out[0] = vk_shader_to_handle(&obj[0]->vk);
+   out[1] = obj[1] ? vk_shader_to_handle(&obj[1]->vk) : VK_NULL_HANDLE;
+   return VK_SUCCESS;
+}
+
+PUBLIC VkResult
+isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
+                     const void *fs, size_t fs_size, VkShaderEXT *out, unsigned id);
+
+PUBLIC VkResult
+isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
+                     const void *fs, size_t fs_size, VkShaderEXT *out, unsigned id)
+{
+   if (id >= ISIM_DYNAMIC_FIRST)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   return isim_import_pair(device, vs, vs_size, fs, fs_size, out, id);
+}
+
+PUBLIC VkResult
+isim_import_dynamic(VkDevice device, const void *vs, size_t vs_size,
+                    const void *fs, size_t fs_size, VkShaderEXT *out,
+                    const uint8_t *data, size_t len);
+
+PUBLIC VkResult
+isim_import_dynamic(VkDevice device, const void *vs, size_t vs_size,
+                    const void *fs, size_t fs_size, VkShaderEXT *out,
+                    const uint8_t *data, size_t len)
+{
+   return isim_import_pair(device, vs, vs_size, fs, fs_size, out,
+                           isim_register_extra(data, len));
+}

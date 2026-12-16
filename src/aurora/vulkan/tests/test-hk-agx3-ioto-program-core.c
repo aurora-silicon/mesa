@@ -1667,6 +1667,80 @@ test_g17p_single_layer_rt0_layout(void)
 }
 
 static int
+test_fragment_dual_class_external_program(void)
+{
+   /* Match the captured Xgc layout without embedding a private shader. Its
+    * ten pointers consume u0..39, with u8..15 imported through TPS. */
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S,
+   };
+   const uint64_t live[AGX3_CPROG_INPUT_WORDS] = {UINT64_C(0xff00)};
+   struct agx3_cprog_inputs inputs;
+   CHECK(agx3_cprog_inputs_init(live, &inputs));
+   CHECK(inputs.count == 8 && inputs.storage_bytes == 32);
+   const struct agx3_ioto_uniform_range ranges[] = {
+      {.start_halfs = 0, .size_halfs = 40, .address = 0x20000},
+   };
+   const uint8_t code[4608] = {0};
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); i++) {
+      const enum agx_chip chip = chips[i];
+      const bool m5 = agx_chip_g17_m5(chip);
+      const uint8_t classic_release[] = {7, 2, 0x54, 0xf0, 2, 0};
+      const uint8_t m5_release[] = {0x87, 0x17, 0, 4, 0, 0};
+      const uint8_t *release = m5 ? m5_release : classic_release;
+      struct hk_agx3_g17p_graphics_program_desc desc = {
+         .program_va = UINT64_C(0x10000040000),
+         .shader_va = UINT64_C(0x100000003c0),
+         .shader_binary_size = m5 ? 170624 : 179456,
+         .nr_gprs = m5 ? 222 : 192,
+         .scratch_size = m5 ? 16 : 48,
+         .compiler_d_valid = true,
+         .compiler_d = m5 ? 304 : 368,
+         .fragment = true,
+         .colour_classes = 1,
+         .owns_pixel_class_1 = true,
+         .uniform_ranges = ranges,
+         .uniform_range_count = ARRAY_SIZE(ranges),
+         .imageblock = AGX_IOTO_G17P_IMAGEBLOCK_8B_1X_32X32,
+         .usc_clusters = 4,
+         .cprog_inputs = &inputs,
+         .patchable = true,
+      };
+      const size_t padded_size = m5 ? 4416 : sizeof(code);
+      CHECK(hk_agx3_g17p_constant_program_from_binary(
+         code, padded_size, 0, m5 ? 4358 : 4586, UINT64_C(0x10000090000),
+         padded_size, &desc.constant_program));
+      desc.constant_program.request_prelude = true;
+      struct hk_agx3_g17p_graphics_program program;
+      CHECK(hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
+      struct agx3_g17p_graphics_program_template cached;
+      CHECK(hk_agx3_g17p_graphics_program_template_generate(chip, &desc, &cached));
+      CHECK(cached.program.length == program.length);
+      CHECK(!memcmp(cached.program.bytes, program.bytes, program.length));
+      size_t off = cached.constant_suffix_offset;
+      CHECK(off >= 6 && off + 12 == program.length);
+      CHECK(!memcmp(program.bytes + off - 6, release, 6));
+      struct agx_ioto_preshader_output suffix;
+      CHECK(agx_ioto_constant_program_emit(
+         chip, &desc.constant_program, desc.program_va + off, &suffix));
+      CHECK(suffix.mode == AGX_IOTO_PRESHADER_MODE_EXTERNAL &&
+            suffix.length == 12 && suffix.branch_offset == 2);
+      CHECK(!memcmp(program.bytes + off, suffix.bytes, suffix.length));
+      /* A pass-type change cannot give either class back to the loader. */
+      desc.writes_sample_mask = true;
+      CHECK(hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
+      CHECK(!memcmp(cached.program.bytes, program.bytes, program.length));
+      desc.colour_classes = 2;
+      CHECK(!hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
+      desc.writes_sample_mask = false;
+      desc.colour_classes = 0;
+      desc.fragment = false;
+      CHECK(!hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
+   }
+   return 0;
+}
+
+static int
 test_coverage_initial_pixel_dependencies(void)
 {
    const struct agx3_ioto_uniform_range root = {
@@ -2745,6 +2819,7 @@ main(int argc, char **argv)
        test_g17p_graphics_root_requirement() ||
        test_g17p_compute_program_va_independent() ||
        test_g17p_compute_large_cprog_inputs() ||
+       test_fragment_dual_class_external_program() ||
        test_coverage_initial_pixel_dependencies() ||
        test_g17p_precompiled_fill_program() ||
        test_g17p_dynamic_compute_program() ||

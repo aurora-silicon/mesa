@@ -276,6 +276,13 @@ struct hk_shader_info {
    bool agx3b_gen1_rq_compact;
    /* HK_ROOT_READS_* classes of root bytes the shader may read. */
    uint8_t agx3_root_reads;
+   /* Private test ICD: complete Metal program, with its own ID fetch or
+    * pixel export. Do not splice Mesa prologs or epilogs into its text. */
+   bool isim_monolithic, isim_vfx;
+   bool isim_xgc;
+   bool isim_siri_blur;
+   uint16_t isim_recipe;
+   uint8_t isim_plane_format; /* PIPE_FORMAT_NONE or audited RT0 format */
    /* Bitmask of root.dynamic_buffers[] slots statically read by this shader.
     * Non-constant dynamic-buffer indexing sets HK_ROOT_READS_DYNAMIC_BUFFERS. */
    uint64_t agx3_dynbuf_reads;
