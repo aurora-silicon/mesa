@@ -5256,79 +5256,6 @@ isim_stage_tables(struct hk_cmd_buffer *cmd, const struct hk_descriptor_state *d
    return (!nt || tables[0]) && (!(ns + constant_count) || tables[1]);
 }
 
-/* SiriBlur: sampled texture table at u0, writable image table at u4,
- * constexpr sampler table at u8, LOD and direction buffer addresses at
- * u12/u16. The constant program exports u20..35. Load the promoted LOD
- * directly from GPU memory and the compiler literals into u36..47. */
-bool
-hk_isim_siri_ranges(struct hk_cmd_buffer *cmd,
-                    struct agx3_ioto_uniform_range *ranges, size_t *count)
-{
-   if (!cmd)
-      return false; /* No bound resources at prewarm time. */
-
-   const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
-   if ((desc->push_written_dwords & 0xfff) != 0xfff)
-      return false;
-
-   uint64_t args[6];
-   memcpy(args, desc->root.push, sizeof(args));
-   const uint32_t input = args[0], output = args[1];
-   if (!input || !output || input == output)
-      return false;
-
-   const uint64_t sampler = UINT64_C(0x807bff0000084a49);
-   uint64_t tables[2];
-   if (!isim_stage_tables(cmd, desc, 0, 1, 0, &sampler, 1, tables))
-      return false;
-
-   const struct hk_descriptor_set *set = desc->sets[1];
-   if (set->layout->binding_count <= 1)
-      return false;
-   const struct hk_descriptor_set_binding_layout *b = &set->layout->binding[1];
-   const uint64_t offset = b->offset + (uint64_t)output * b->stride +
-                           offsetof(struct hk_storage_image_descriptor, pbe);
-   struct agx_native_pbe_descriptor pbe[2] = {0};
-   if (b->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || output >= b->array_size ||
-       b->stride < sizeof(struct hk_storage_image_descriptor) ||
-       offset > set->size || set->size - offset < sizeof(pbe[1]))
-      return false;
-
-   /* IMGWCI uses immediate image index 1 (field 91), counting the
-    * preceding sampled texture. Its heap base is uniform half 4. */
-   memcpy(&pbe[1], (const uint8_t *)set->mapped_ptr + offset, sizeof(pbe[1]));
-   uint64_t ptrs[5] = {
-      tables[0], hk_pool_upload(cmd, pbe, sizeof(pbe), 32), tables[1],
-   };
-   if (!ptrs[1])
-      return false;
-   for (unsigned i = 0; i < 2; ++i) {
-      /* Invert pipeline::address_word; validate offset and allocation length
-       * from the corresponding BufferBounds field before the CProg loads. */
-      const uint64_t bounds = args[3 + 2 * i];
-      const uint32_t lo = bounds, len = bounds >> 32;
-      const uint64_t address = args[2 + 2 * i] + (UINT64_C(1) << 31);
-      if (!address || address >= (UINT64_C(1) << 48) || lo > len ||
-          len - lo < (i ? 1 : 4) || (!i && (address & 3)))
-         return false;
-      ptrs[3 + i] = address;
-   }
-   const uint16_t literals[10] = {0x2c7f, 0x3344, 0x350f, 0, 0xffff};
-   ranges[0] = (struct agx3_ioto_uniform_range){
-      .start_halfs = 0, .size_halfs = 20,
-      .address = hk_pool_upload(cmd, ptrs, sizeof(ptrs), 8),
-   };
-   ranges[1] = (struct agx3_ioto_uniform_range){
-      .start_halfs = 36, .size_halfs = 2, .address = ptrs[3],
-   };
-   ranges[2] = (struct agx3_ioto_uniform_range){
-      .start_halfs = 38, .size_halfs = 10,
-      .address = hk_pool_upload(cmd, literals, sizeof(literals), 4),
-   };
-   *count = 3;
-   return ranges[0].address && ranges[2].address;
-}
-
 /* The low word of a pushed resource ID is its set 1 array index; index 0 is
  * the null texture. Apple's is_null_texture() only compares these words. */
 static bool
@@ -5352,6 +5279,7 @@ isim_resource_tables(struct hk_cmd_buffer *cmd, unsigned first,
 }
 
 #include "hk_isim_ranges.h"
+#include "hk_isim_compute_ranges.h"
 
 /* sources, when not NULL, receives each range's enum hk_g17p_range_source.
  * Root ranges address root_ptr, the root this stage's program follows. */
