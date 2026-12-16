@@ -235,6 +235,19 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
          return false;
    }
 
+   /* Function table directory: table k's base, less the bias main adds. */
+   uint64_t directory = 0;
+   if (c->ntables) {
+      uint64_t dir[ISIM_CS_MAX_TABLES];
+      for (unsigned k = 0; k < c->ntables; k++) {
+         const unsigned b = isim_cs_buffer(c, c->tables[k]) - c->buffers;
+         dir[k] = address[b] - ISIM_CS_TABLE_BIAS;
+      }
+      directory = hk_pool_upload(cmd, dir, 8 * c->ntables, 8);
+      if (!directory)
+         return false;
+   }
+
    size_t n = 0;
    if (c->table_bytes) {
       uint64_t table[ISIM_CS_MAX_POINTERS] = {0};
@@ -248,6 +261,10 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
          case ISIM_CS_TEXTURES: value = tables[0]; break;
          case ISIM_CS_IMAGES: value = tables[1]; break;
          case ISIM_CS_SAMPLERS: value = tables[2]; break;
+         case ISIM_CS_DIRECTORY: value = directory; break;
+         case ISIM_CS_TABLE_0:
+         case ISIM_CS_TABLE_1:
+         case ISIM_CS_TABLE_2: value = isim_cs_table_slot(e->source); break;
          default:
             value = address[isim_cs_buffer(c, e->source) - c->buffers];
             break;
