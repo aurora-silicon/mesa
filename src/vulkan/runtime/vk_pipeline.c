@@ -2467,7 +2467,9 @@ vk_create_graphics_pipeline(struct vk_device *device,
    /* Account for the native stages when collecting vertex input and
     * fragment state. There are no VkShaderModules to hash or compile. */
    if (imported)
-      state_tmp.shader_stages = VK_SHADER_STAGE_VERTEX_BIT |
+      state_tmp.shader_stages = (imported[0]->stage == MESA_SHADER_MESH
+                                    ? VK_SHADER_STAGE_MESH_BIT_EXT
+                                    : VK_SHADER_STAGE_VERTEX_BIT) |
                                 (imported[1] ? VK_SHADER_STAGE_FRAGMENT_BIT : 0);
 
    struct vk_graphics_pipeline_compile_info compile_info;

@@ -145,7 +145,10 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
                              HK_ROOT_READS_ADDRESS;
    s->info.agx3_push_read_dwords = UINT64_MAX;
    s->info.reads_external_memory = true;
-   s->info.reads_images = p->textures != 0;
+   bool heap = false; /* bindless textures are in no texture mask */
+   for (unsigned j = 0; j < p->ptr_count && j < ARRAY_SIZE(p->pointers); j++)
+      heap |= p->pointers[j] == ISIM_POINTER_TEXTURE_HEAP;
+   s->info.reads_images = p->textures != 0 || heap;
    struct agx_shader_info *i = &s->b.info;
    *i = (struct agx_shader_info){
       .stage = stage, .nr_gprs = p->gprs, .scratch_size = p->scratch,
@@ -281,7 +284,7 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * past 1 (L<n>) this driver decodes and honours. The runtime frames this string after every native compile request,
  * so a worker answers only in a form this driver takes, or refuses by name.
  * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
-#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20 30 31 L2 FZ"
+#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20 21 30 31 L2 FZ"
 static const char isim_recipe_accept_text[] =
    "isim-accept " ISIM_RECIPE_ACCEPT " " ISIM_COMPUTE_ACCEPT;
 

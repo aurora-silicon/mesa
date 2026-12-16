@@ -186,6 +186,9 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
       } else if (op->binding == 45 || op->binding == ISIM_LOAD_VERTEX_COUNT) {
          if (!vertex || op->offset || op->count != 2)
             return false;
+      } else if (op->binding == ISIM_LOAD_MESH_GRID) {
+         if (!vertex || op->offset || op->count != 4)
+            return false;
       } else if (op->binding == ISIM_LOAD_BLEND_CONSTANT) {
          /* The four blend-colour floats, filled at draw time. */
          if (vertex || op->offset || op->count != 8)
@@ -526,6 +529,7 @@ enum isim_record {
    ISIM_RECORD_DEPTH = 0x11,
    ISIM_RECORD_PIXEL = 0x12,
    ISIM_RECORD_VERTEX = 0x20,
+   ISIM_RECORD_TESS = 0x21,
    ISIM_RECORD_ARGUMENTS = 0x30,
    ISIM_RECORD_SAMPLING = 0x31,
 };
@@ -572,6 +576,12 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
          ok = n && n <= sizeof(out.vertex);
          if (ok)
             memcpy(out.vertex, p, out.vertex_size = n);
+         break;
+      case ISIM_RECORD_TESS:
+         /* u8 domain: 0 triangle, 1 quad. */
+         ok = n == 1 && p[0] <= 1;
+         if (ok)
+            out.tess = p[0] ? ISIM_TESS_QUAD : ISIM_TESS_TRIANGLE;
          break;
       case ISIM_RECORD_ARGUMENTS:
          ok = n && n <= sizeof(out.arguments);

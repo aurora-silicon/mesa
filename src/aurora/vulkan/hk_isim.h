@@ -23,6 +23,11 @@
  * from byte 4. */
 #define ISIM_LOAD_DEPTH_RANGE ISIM_LOAD_SAMPLE_FIRST
 #define ISIM_LOAD_ARGUMENT_FIRST 240
+/* Mesh stage only (hk_isim_mesh.h): 4 uniform halves take the address of the
+ * draw's {x, y, z} threadgroup grid. The worker rewrote the program's
+ * payload-address reads to these uniforms, so a mesh that reads
+ * threadgroups_per_grid finds the grid without an object payload. */
+#define ISIM_LOAD_MESH_GRID 239
 
 /* Argument buffers (owner g, record ARGUMENTS). A heap-mode stage indexes the
  * texture heap (pointer slot 47) and the sampler heap (52) with resource
@@ -80,6 +85,12 @@
    (ISIM_RECIPE_WRITES_DEPTH | ISIM_RECIPE_WRITES_STENCIL |                    \
     ISIM_RECIPE_WRITES_SAMPLE_MASK | ISIM_RECIPE_DISCARD)
 
+enum isim_tess {
+   ISIM_TESS_NONE = 0,
+   ISIM_TESS_TRIANGLE = 1,
+   ISIM_TESS_QUAD = 2,
+};
+
 /* Owner (d): a recipe has a fragment when it writes colour or its loader
  * releases pixel classes. A depth, stencil or alpha-tested fragment without
  * colour has classes 0 and release 0x2fe (or 0x2ff when it does nothing). */
@@ -123,6 +134,10 @@ struct isim_recipe {
    /* PIPE_FORMAT_NONE when absent (record DEPTH). */
    unsigned depth_format, stencil_format;
    uint32_t flags;
+   /* Record TESS (tests/metal/native/dynamic.py): the vertex stage is a
+    * post-tessellation vertex program, drawn only by isim_cmd_draw_patches
+    * (hk_isim_tess.h). ISIM_TESS_NONE when absent. */
+   uint8_t tess;
    /* Raw payloads of owner-defined records, NULL when absent. */
    uint8_t vertex[256], vertex_size;
    uint8_t arguments[256], arguments_size;

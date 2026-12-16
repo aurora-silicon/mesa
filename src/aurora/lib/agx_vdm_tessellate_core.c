@@ -192,9 +192,46 @@ agx_vdm_tessellate_indirect_unpack(
    return true;
 }
 
+
 #define AGX_VDM_TESSELLATION_STATE_HEADER UINT32_C(0x40000090)
 #define AGX_VDM_TESSELLATION_STATE_FIXED  (UINT32_C(1) << 21)
 #define AGX_VDM_TESSELLATION_STATE_ZERO   (UINT32_C(0xffff) | (UINT32_C(1) << 22))
+
+bool
+agx_vdm_tessellation_state_pack(
+   enum agx_chip chip, const struct agx_vdm_tessellation_state_info *info,
+   uint8_t out[AGX_VDM_TESSELLATION_STATE_LENGTH])
+{
+   if (!out)
+      return false;
+   if (!info || !agx_vdm_tessellate_direct_target_supported(chip)) {
+      memset(out, 0, AGX_VDM_TESSELLATION_STATE_LENGTH);
+      return false;
+   }
+
+   const struct agx_vdm_tessellation_state_info in = *info;
+   const unsigned odd =
+      in.partition == AGX_VDM_TESSELLATION_PARTITION_FRACTIONAL_ODD;
+   if ((unsigned)in.partition > AGX_VDM_TESSELLATION_PARTITION_FRACTIONAL_EVEN ||
+       (unsigned)in.step > AGX_VDM_TESSELLATION_STEP_PER_PATCH_AND_PER_INSTANCE ||
+       in.max_factor < 1 + odd || in.max_factor > 64) {
+      memset(out, 0, AGX_VDM_TESSELLATION_STATE_LENGTH);
+      return false;
+   }
+
+   const uint32_t stored = in.max_factor - 1 - odd;
+   const uint32_t word1 =
+      ((uint32_t)in.partition << 30) | ((uint32_t)in.counterclockwise << 29) |
+      (stored << 23) | AGX_VDM_TESSELLATION_STATE_FIXED |
+      ((uint32_t)in.quads << 20) | ((uint32_t)in.float_factors << 19) |
+      ((uint32_t)in.step << 17) | ((uint32_t)in.program_flag << 16);
+   uint8_t staged[AGX_VDM_TESSELLATION_STATE_LENGTH];
+   agx_store_le32(&staged[0], AGX_VDM_TESSELLATION_STATE_HEADER);
+   agx_store_le32(&staged[4], word1);
+   agx_store_le32(&staged[8], in.scale_half);
+   memcpy(out, staged, sizeof(staged));
+   return true;
+}
 
 bool
 agx_vdm_tessellation_state_unpack(

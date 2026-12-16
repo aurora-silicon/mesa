@@ -27815,6 +27815,7 @@ isim_render_stage(struct hk_device *dev, struct hk_shader *s,
 }
 
 #include "hk_isim_render.h"
+#include "hk_isim_mesh.h"
 
 PUBLIC VkResult
 isim_import_render(VkDevice device, const void *vs, size_t vs_size,
@@ -27892,10 +27893,14 @@ isim_create_graphics_pipeline(VkDevice device, const VkGraphicsPipelineCreateInf
       return VK_ERROR_FEATURE_NOT_PRESENT;
 
    struct vk_shader *shaders[2] = {NULL, NULL};
+   /* hk_isim_mesh.h: a mesh stage always comes with its fragment stage. */
+   const struct vk_shader *s0 = vk_shader_from_handle(stages[0]);
+   const mesa_shader_stage first = s0 && s0->stage == MESA_SHADER_MESH && stages[1]
+                                      ? MESA_SHADER_MESH : MESA_SHADER_VERTEX;
    for (unsigned i = 0; i < 2; ++i) {
       struct vk_shader *s = vk_shader_from_handle(stages[i]);
       if (!s || s->base.device != &dev->vk || s->ops != &hk_shader_ops ||
-          s->stage != (i ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX) ||
+          s->stage != (i ? MESA_SHADER_FRAGMENT : first) ||
           !container_of(s, struct hk_api_shader, vk)->variants[0].info.isim_monolithic ||
           !s->pipeline.cache_obj.ops)
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
