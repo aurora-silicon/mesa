@@ -32,6 +32,7 @@ The sources live in ``src/aurora/vulkan``. The installed library is ``libvulkan_
    asahi-barriers
    asahi-capability-gates
    borealis-kernel-render-ordering
+   borealis-native-agx-shader-execution
    borealis-tile-pass-ordering
 
 Wrap (macOS only)
