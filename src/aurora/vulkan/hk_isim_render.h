@@ -13,7 +13,8 @@ static_assert(ARRAY_SIZE(recipes) < ISIM_DYNAMIC_FIRST, "native recipe ids");
 struct isim_extra {
    struct isim_recipe recipe;
    enum agx_chip chip;
-   uint8_t link[69], len;
+   /* Linkage blob: version 2 is at most 7 + 2 * (32 + 4) bytes. */
+   uint8_t link[96], len;
 };
 static struct isim_extra isim_extra_rows[1024];
 static unsigned isim_extra_count;
@@ -76,15 +77,20 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
    const struct isim_stage *p = &r->stages[fs];
    const mesa_shader_stage stage = fs ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX;
    const bool packed = r->packed && !fs;
+   struct isim_vertex vertex;
+   if (!isim_decode_vertex(r, &vertex))
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   const bool bounded = !fs && vertex.guard;
    VkResult result = hk_init_link_ht(s, stage);
    if (result != VK_SUCCESS)
       return result;
 
    size_t size = p->size;
    if (!size || p->entry >= size || p->pre_size > p->entry ||
-       !p->gprs || p->gprs > 256 || p->uniforms > 512)
+       !p->gprs || p->gprs > 256 || p->uniforms > 512 ||
+       (bounded && (packed || vertex.guard >= size - p->entry)))
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
-   s->b.binary = malloc(size + (packed ? AGX3_ISEL_MAX_LENGTH : 0));
+   s->b.binary = malloc(size + (packed || bounded ? AGX3_ISEL_MAX_LENGTH : 0));
    if (!s->b.binary)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    memcpy(s->b.binary, text, size);
@@ -104,6 +110,25 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
       memmove(code + 4 + len, code + 4, size - 4);
       memcpy(code + 4, op, len);
+      size += len;
+   }
+   if (bounded) {
+      /* Apple's stage_in fetch is unchecked. Right after the shader reads its
+       * vertex ID, select 0 for an ID at or past the element count every
+       * fetched PerVertex buffer holds (load 248), even on GPU-written
+       * indices. The worker checked that no branch crosses this point. */
+      const struct agx3_isel_desc guard = {
+         .dest = vertex.reg, .cmp0 = vertex.reg, .sel_true = vertex.reg,
+         .cmp1_uniform = true, .cmp1 = vertex.clamp, .cond = AGX3_ISEL_ICOND_ULT,
+         .false_kind = AGX3_ISEL_IMMEDIATE, .wait_mask = 1u << (vertex.slot - 1),
+         .explicit_hints = true, .dest_cache = true,
+      };
+      uint8_t op[AGX3_ISEL_MAX_LENGTH], len;
+      if (!agx3_isel_encode(agx_chip_isa_encoding(dev->dev.chip), &guard, op, &len))
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      uint8_t *at = (uint8_t *)s->b.binary + p->entry + vertex.guard;
+      memmove(at + len, at, size - p->entry - vertex.guard);
+      memcpy(at, op, len);
       size += len;
    }
    s->code_ptr = s->b.binary;
@@ -171,7 +196,8 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
       i->needs_quad_derivatives = i->disable_tri_merging = p->textures != 0;
       i->g17p_sampled_fragment = p->textures && dev->dev.chip != AGX_CHIP_G17S;
    } else {
-      s->info.default_layer_zero = true;
+      /* The layer is 0 unless Metal's vertex program writes it. */
+      s->info.default_layer_zero = !(s->b.info.outputs & VARYING_BIT_LAYER);
       for (unsigned j = 0; j < p->ptr_count; j++)
          i->uses_base_param |= p->pointers[j] == 45;
       for (unsigned j = 0; j < p->load_count; j++)
@@ -237,6 +263,22 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
    if (id >= ISIM_DYNAMIC_FIRST)
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    return isim_import_pair(device, vs, vs_size, fs, fs_size, out, id);
+}
+
+/* The recipe containers, ISR2 record tags (hex) and linkage blob versions
+ * past 1 (L<n>) this driver decodes and honours. The runtime frames this string after every native compile request,
+ * so a worker answers only in a form this driver takes, or refuses by name.
+ * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
+#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20 L2"
+static const char isim_recipe_accept_text[] = "isim-accept " ISIM_RECIPE_ACCEPT;
+
+PUBLIC const char *
+isim_recipe_accept(void);
+
+PUBLIC const char *
+isim_recipe_accept(void)
+{
+   return isim_recipe_accept_text + sizeof("isim-accept ") - 1;
 }
 
 PUBLIC VkResult

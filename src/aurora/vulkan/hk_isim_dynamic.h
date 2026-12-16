@@ -162,7 +162,7 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
                return false;
          }
          memcpy(op->literal, p, n);
-      } else if (op->binding == 45) {
+      } else if (op->binding == 45 || op->binding == ISIM_LOAD_VERTEX_COUNT) {
          if (!vertex || op->offset || op->count != 2)
             return false;
       } else if (op->binding >= buffers || (op->offset & 3)) {
@@ -315,6 +315,27 @@ isim_decode_pixel(struct isim_recipe *out, const uint8_t *p, size_t n)
    return true;
 }
 
+/* Owner (f): record VERTEX decodes, and the vertex stage has exactly one
+ * load-248 element count, at the record's clamp half, when the record asks
+ * for a bound and none otherwise. The legacy packed table carries no record. */
+static bool
+isim_validate_vertex(const struct isim_recipe *r)
+{
+   struct isim_vertex v;
+   if (!isim_decode_vertex(r, &v) || (r->packed && r->vertex_size))
+      return false;
+   const struct isim_stage *vs = &r->stages[0];
+   unsigned counts = 0;
+   for (unsigned i = 0; i < vs->load_count; i++) {
+      if (vs->loads[i].binding == ISIM_LOAD_VERTEX_COUNT) {
+         if (vs->loads[i].start != v.clamp)
+            return false;
+         counts++;
+      }
+   }
+   return counts == (v.guard ? 1 : 0) && v.guard < vs->size - vs->entry;
+}
+
 /* Rules every decoded recipe must satisfy. Owners relax their own clauses. */
 static bool
 isim_validate_recipe(const struct isim_recipe *r, bool legacy)
@@ -330,7 +351,7 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
          return false;
    }
    if (r->rt_count > 2 || r->classes != written ||
-       r->vertex_size || r->arguments_size)
+       !isim_validate_vertex(r) || r->arguments_size)
       return false;
    /* (d) 1, 2, 4 or 8 samples (record PIXEL); depth and stencil formats were
     * checked by isim_decode_depth. Fragment flags need a fragment, and a

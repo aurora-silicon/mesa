@@ -88,6 +88,22 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
                return false;
          }
          addr = hk_pool_upload(cmd, words, n * sizeof(words[0]), 4);
+      } else if (b == ISIM_LOAD_VERTEX_COUNT && !fs && op->count == 2) {
+         /* The vertex ID bound: elements every PerVertex buffer the stage
+          * fetches from holds, counting one that starts inside the range. */
+         struct isim_vertex v;
+         uint32_t elements = UINT32_MAX;
+         if (!isim_decode_vertex(r, &v) || !v.count)
+            return false;
+         for (unsigned k = 0; k < v.count; ++k) {
+            const struct hk_addr_range *buf = &vb[v.bindings[k]];
+            if (!buf->addr || !buf->range)
+               return false;
+            if (v.strides[k])
+               elements = MIN2(elements, DIV_ROUND_UP(MIN2(buf->range, UINT32_MAX),
+                                                      v.strides[k]));
+         }
+         addr = hk_pool_upload(cmd, &elements, sizeof(elements), 4);
       } else if (b == 45 && !fs && op->count == 2 && !op->offset &&
                  cmd->state.gfx.draw_params) {
          /* baseInstance follows firstVertex or vertexOffset. Keep the

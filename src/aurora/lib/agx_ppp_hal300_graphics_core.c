@@ -313,13 +313,19 @@ agx_ppp_hal300_graphics_core_pack(
 
    if (fields->general_varyings) {
       /* HAL300's native VSStateConfig and VIT producer retain the shared
-       * all-f32 UVS/CF ABI: up to max_user_words user words (124 API plus
-       * default Layer on M5), max_uvs_words total UVS words (including
-       * position, optional PointSize, packed layer/viewport, and up to 8 clip
-       * distances), and 127 coefficients. */
+       * UVS/CF ABI: up to max_user_words user words (124 API plus default
+       * Layer on M5), max_uvs_words total UVS words (including position,
+       * optional PointSize, packed layer/viewport, and up to 8 clip
+       * distances), and 127 coefficients. The user words are the 32-bit
+       * components, then each 16-bit group packed in pairs and padded to a
+       * word (agx_assign_uvs()). */
       const unsigned smooth = fields->varying_counts_32 & 0xff;
       const unsigned flat = (fields->varying_counts_32 >> 8) & 0xff;
       const unsigned linear = (fields->varying_counts_32 >> 16) & 0xff;
+      const unsigned words_16 =
+         ((fields->varying_counts_16 & 0xff) + 1) / 2 +
+         (((fields->varying_counts_16 >> 8) & 0xff) + 1) / 2 +
+         (((fields->varying_counts_16 >> 16) & 0xff) + 1) / 2;
       const uint32_t expected_output_select =
          (fields->point_size_output ? 0x40000 : 0) |
          (fields->layer_output ? 0x180000 : 0) |
@@ -330,8 +336,10 @@ agx_ppp_hal300_graphics_core_pack(
       if (fields->vertex_varying_components > max_user_words ||
           fields->fragment_varying_components >
              fields->vertex_varying_components ||
-          fields->varying_counts_16 || (fields->varying_counts_32 >> 24) ||
-          smooth + flat + linear != fields->vertex_varying_components ||
+          (fields->varying_counts_16 >> 24) ||
+          (fields->varying_counts_32 >> 24) ||
+          smooth + flat + linear + words_16 !=
+             fields->vertex_varying_components ||
           fields->uvs_words > max_uvs_words ||
           fields->uvs_words != 4 + fields->vertex_varying_components +
              fields->point_size_output + fields->layer_output +
