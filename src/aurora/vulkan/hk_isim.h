@@ -10,6 +10,25 @@
 #define ISIM_LOAD_TEXTURE_INDEX 254
 #define ISIM_LOAD_LITERAL 255
 #define ISIM_NULL_TEXTURE 255
+/* Reserved load bindings, one block per ISR2 owner (see tests/metal/native/ISR2.md):
+ * 253 blend constants; 248-252 vertex fetch; 244-247 depth, stencil and samples;
+ * 240-243 argument buffers. Values below 240 other than buffer slots stay invalid. */
+#define ISIM_LOAD_BLEND_CONSTANT 253
+#define ISIM_LOAD_VERTEX_FIRST 248
+#define ISIM_LOAD_SAMPLE_FIRST 244
+#define ISIM_LOAD_ARGUMENT_FIRST 240
+
+#define ISIM_MAX_RTS 8
+
+/* ISR2 recipe flags (record PIXEL). */
+#define ISIM_RECIPE_WRITES_DEPTH       (1u << 0)
+#define ISIM_RECIPE_WRITES_STENCIL     (1u << 1)
+#define ISIM_RECIPE_WRITES_SAMPLE_MASK (1u << 2)
+#define ISIM_RECIPE_ALPHA_TO_COVERAGE  (1u << 3)
+#define ISIM_RECIPE_ALPHA_TO_ONE       (1u << 4)
+#define ISIM_RECIPE_PER_SAMPLE         (1u << 5)
+#define ISIM_RECIPE_DISCARD            (1u << 6)
+#define ISIM_RECIPE_BLEND_CONSTANT     (1u << 7)
 
 struct isim_load {
    uint16_t start, count;
@@ -32,10 +51,22 @@ struct isim_stage {
 
 struct isim_recipe {
    struct isim_stage stages[2];
-   unsigned formats[2];
-   uint8_t masks[2], samples, buffers, classes;
+   /* Colour slots 0 .. rt_count - 1. A nil slot has PIPE_FORMAT_NONE and mask
+    * 0. Masks are physical channel bits: R=1, G=2, B=4, A=8. */
+   unsigned formats[ISIM_MAX_RTS];
+   uint8_t masks[ISIM_MAX_RTS], rt_count, samples, buffers, classes;
    uint16_t release;
    bool packed;
+   /* Apple's tile-buffer byte offset and per-sample size of each colour slot,
+    * valid when tile_sizes[rt] is nonzero (record TARGETS). */
+   uint16_t tile_offsets[ISIM_MAX_RTS];
+   uint8_t tile_sizes[ISIM_MAX_RTS];
+   /* PIPE_FORMAT_NONE when absent (record DEPTH). */
+   unsigned depth_format, stencil_format;
+   uint32_t flags;
+   /* Raw payloads of owner-defined records, NULL when absent. */
+   uint8_t vertex[256], vertex_size;
+   uint8_t arguments[256], arguments_size;
 };
 
 const struct isim_recipe *isim_recipe_for(unsigned id);
