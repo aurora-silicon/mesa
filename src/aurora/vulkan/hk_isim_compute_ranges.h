@@ -248,6 +248,20 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
          case ISIM_CS_TEXTURES: value = tables[0]; break;
          case ISIM_CS_IMAGES: value = tables[1]; break;
          case ISIM_CS_SAMPLERS: value = tables[2]; break;
+         case ISIM_CS_TEXTURE_HEAP:
+         case ISIM_CS_SAMPLER_HEAP:
+            /* A bindless kernel's own sampler states (constexpr, then
+             * implicit) are its constexpr words; it binds no samplers. */
+            value = e->source == ISIM_CS_TEXTURE_HEAP
+                       ? hk_isim_heap_va(desc->sets[1], false)
+                       : (c->nsmp ? 0
+                                  : isim_heap_samplers(cmd, desc->sets[1],
+                                                       c->constexprs, c->nword));
+            if (!value) {
+               mesa_loge("isim: bindless kernel without Metal heaps on set 1");
+               return false;
+            }
+            break;
          default:
             value = address[isim_cs_buffer(c, e->source) - c->buffers];
             break;

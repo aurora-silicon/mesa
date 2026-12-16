@@ -15,8 +15,10 @@ enum isim_compute_source {
    ISIM_CS_GRID_A = 35,   /* uint3 multiplied by GRID_B: threads per grid */
    ISIM_CS_GRID_B = 36,
    ISIM_CS_DIVIDE = 37,   /* {m, s} per threads-per-threadgroup value */
+   ISIM_CS_TEXTURE_HEAP = 42, /* Metal texture heap (hk_isim_heaps.h) */
    ISIM_CS_TEXTURES = 44, /* dense texture descriptors */
    ISIM_CS_IMAGES = 45,   /* dense PBE descriptors, same indices */
+   ISIM_CS_SAMPLER_HEAP = 47, /* Metal sampler heap (hk_isim_heaps.h) */
    ISIM_CS_SAMPLERS = 48, /* bound samplers, then constexpr samplers */
 };
 

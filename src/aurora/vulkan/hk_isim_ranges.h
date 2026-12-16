@@ -28,6 +28,18 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
             pointers[j] = cmd->state.gfx.draw_params + sizeof(uint32_t);
          else if (b == 49 || b == 53)
             pointers[j] = table[b == 53];
+         else if (b == ISIM_PTR_TEXTURE_HEAP || b == ISIM_PTR_SAMPLER_HEAP) {
+            const struct hk_descriptor_set *set = cmd->state.gfx.descriptors.sets[1];
+            /* A bindless stage's own sampler states are its recipe's
+             * sampler words, in GPU_LD_MD order (no bound samplers). */
+            pointers[j] = b == ISIM_PTR_TEXTURE_HEAP
+                             ? hk_isim_heap_va(set, false)
+                             : isim_heap_samplers(cmd, set, p->constants,
+                                                  p->constant_count);
+            if (!pointers[j])
+               mesa_loge("isim: bindless %s stage without Metal heaps on set 1",
+                         fs ? "fragment" : "vertex");
+         }
          else if (b < r->buffers && vb[b].range && !(vb[b].addr & 3))
             pointers[j] = vb[b].addr;
          if (!pointers[j])

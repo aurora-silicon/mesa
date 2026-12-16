@@ -116,7 +116,8 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
       for (unsigned i = 0; i < s->ptr_count; i++) {
          unsigned b = p[i];
          if (b >= buffers && b != 255 && !(vertex && b == 45) && !(b == 49 && nt) &&
-             !(b == 53 && (ns || s->constant_count)))
+             !(b == 53 && (ns || s->constant_count)) &&
+             b != ISIM_PTR_TEXTURE_HEAP && b != ISIM_PTR_SAMPLER_HEAP)
             return false;
          s->pointers[i] = b;
       }

@@ -11,6 +11,7 @@
 
 #include "hk_device.h"
 #include "hk_native_descriptor_pack.h"
+#include "util/simple_mtx.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_object.h"
 
@@ -192,8 +193,55 @@ struct hk_descriptor_set {
    /* Optional CPU provenance, for ordinary single-element storage bindings. */
    struct hk_storage_backing *storage_backings;
 
+   /* isim native AGX (private): Metal-shaped texture and sampler heaps
+    * mirroring two of this set's arrays (hk_isim_heaps.h), or NULL. Published
+    * once with an atomic store; read through hk_isim_heap_va(). */
+   struct hk_isim_heaps *isim_heaps;
+
    struct hk_buffer_address dynamic_buffers[];
 };
+
+/* Apple's bindless shaders (Metal argument buffers tier 2) read a texture's or
+ * sampler's MTLResourceID as a zero-extended index into a dense heap of 32-byte
+ * native texture or sampler descriptors. isim_metal_heaps() attaches both
+ * heaps to the runtime's resource set: entry i mirrors element i of its
+ * sampled-image and sampler arrays (the runtime's resource ID is that index
+ * in native builds), with entry 0 the null texture.
+ *
+ * A bindless stage names its own sampler states (constexpr samplers and the
+ * compiler's implicit ones, in GPU_LD_MD order) as sampler-heap indices 0..n-1.
+ * The first HK_ISIM_HEAP_SAMPLER_FIRST sampler entries are reserved for them:
+ * a sampler's native resource ID is its element index plus that offset, and a
+ * draw that reads states of its own gets a copy of the sampler heap with them
+ * in front (isim_heap_samplers). */
+#define HK_ISIM_HEAP_SAMPLER_FIRST 16u
+
+struct hk_isim_heaps {
+   struct agx_bo *bo;
+   uint8_t *map;
+   /* CPU copy of the sampler heap, reserved entries included. */
+   uint8_t *sampler_shadow;
+   uint64_t textures_va, samplers_va;
+   uint32_t texture_binding, sampler_binding, texture_count, sampler_count;
+   /* Highest sampler element written with a sampler, under lock. */
+   uint32_t sampler_high;
+   /* Set when a write the mirror cannot follow touched a mirrored element (a
+    * descriptor copy or a template update): draws that read the heaps refuse. */
+   bool broken;
+   simple_mtx_t lock;
+};
+
+/* Base address of set's texture (or sampler) heap, or 0 when the set has none
+ * or its mirror is broken. */
+static inline uint64_t
+hk_isim_heap_va(const struct hk_descriptor_set *set, bool samplers)
+{
+   const struct hk_isim_heaps *h =
+      set ? __atomic_load_n(&set->isim_heaps, __ATOMIC_ACQUIRE) : NULL;
+   if (!h || __atomic_load_n(&h->broken, __ATOMIC_ACQUIRE))
+      return 0;
+   return samplers ? h->samplers_va : h->textures_va;
+}
 
 bool hk_descriptor_set_storage_backing(const struct hk_descriptor_set *set,
                                        uint32_t binding, struct hk_storage_backing *backing);

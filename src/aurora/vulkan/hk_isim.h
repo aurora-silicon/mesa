@@ -11,6 +11,12 @@
 #define ISIM_LOAD_LITERAL 255
 #define ISIM_NULL_TEXTURE 255
 
+/* Graphics pointer-table sources besides Metal buffer slots: Apple's
+ * pointer-table slots of the Metal texture and sampler heaps a bindless
+ * vertex or fragment stage reads (hk_isim_heaps.h). */
+#define ISIM_PTR_TEXTURE_HEAP 47
+#define ISIM_PTR_SAMPLER_HEAP 52
+
 struct isim_load {
    uint16_t start, count;
    uint8_t binding;
