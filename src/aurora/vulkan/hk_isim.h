@@ -45,6 +45,11 @@
    (ISIM_RECIPE_WRITES_DEPTH | ISIM_RECIPE_WRITES_STENCIL |                    \
     ISIM_RECIPE_WRITES_SAMPLE_MASK | ISIM_RECIPE_DISCARD)
 
+/* Owner (d): a recipe has a fragment when it writes colour or its loader
+ * releases pixel classes. A depth, stencil or alpha-tested fragment without
+ * colour has classes 0 and release 0x2fe (or 0x2ff when it does nothing). */
+#define isim_recipe_fragment(r) ((r)->classes || (r)->release)
+
 struct isim_load {
    uint16_t start, count;
    uint8_t binding;

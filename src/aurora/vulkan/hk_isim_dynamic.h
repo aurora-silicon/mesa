@@ -260,7 +260,8 @@ isim_decode_core(struct isim_recipe *out, const uint8_t *body, size_t size)
    if (!isim_decode_stage(&reader, &out->stages[0], out->buffers, 0, true, out->packed))
       return false;
    unsigned first = __builtin_popcount(vs->textures) + __builtin_popcount(vs->samplers);
-   return (!out->classes || isim_decode_stage(&reader, &out->stages[1], out->buffers, first,
+   return (!isim_recipe_fragment(out) ||
+           isim_decode_stage(&reader, &out->stages[1], out->buffers, first,
                                                false, out->packed)) && !reader.left;
 }
 
@@ -358,11 +359,11 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
     * depth, stencil or coverage update owns pixel class 1, so the loader
     * must not release it. */
    if ((r->samples != 1 && r->samples != 2 && r->samples != 4 && r->samples != 8) ||
-       (r->flags & ~ISIM_RECIPE_ZS_FLAGS) || (r->flags && !r->classes) ||
+       (r->flags & ~ISIM_RECIPE_ZS_FLAGS) || (r->flags && !isim_recipe_fragment(r)) ||
        ((r->flags & (ISIM_RECIPE_CLASS1_UPDATES | ISIM_RECIPE_ALPHA_TO_COVERAGE)) &&
         (r->release & 1)))
       return false;
-   return (r->classes == 0 && r->release == 0) ||
+   return (r->classes == 0 && (r->release == 0 || r->release == 0x2fe || r->release == 0x2ff)) ||
           (r->classes == 1 && (r->release == 0x2f3 || r->release == 0x2f2 || r->release == 0x2f0)) ||
           (r->classes == 2 && r->release == 0x2cf) ||
           (r->classes == 3 && r->release == 0x2c3);
