@@ -181,6 +181,21 @@ hk_m5_compute_program_desc_set_device(
    desc->usc_clusters = dev->dev.params.num_clusters_total;
 }
 
+/* An M5 kernel's imageblock: one 32x32 block of single-sample texels, as the
+ * native AGX3 launch describes it (agx3_compute_program.c). Strides the
+ * program builder cannot encode leave it zero, and it refuses the kernel. */
+static struct agx_ioto_g17p_imageblock
+hk_m5_compute_imageblock(const struct hk_shader *s)
+{
+   const unsigned stride = ALIGN_POT((unsigned)s->b.info.imageblock_stride, 8u);
+   if (!stride)
+      return (struct agx_ioto_g17p_imageblock){0};
+   return (struct agx_ioto_g17p_imageblock){
+      .sample_size_B = stride <= 248 ? (uint8_t)stride : 1,
+      .nr_samples = 1, .tile_size_px = 32 * 32,
+   };
+}
+
 static bool
 hk_m5_compute_program_generate(const struct hk_device *dev,
                                struct agx3_g17p_graphics_program_desc *desc,
@@ -209,6 +224,7 @@ hk_m5_loader_matches(const struct hk_m5_compute_loader *l,
        a->scratch_size != d->scratch_size || a->nr_gprs != d->nr_gprs ||
        a->compiler_d_valid != d->compiler_d_valid || a->compiler_d != d->compiler_d ||
        a->threadgroup_memory_size_B != d->threadgroup_memory_size_B ||
+       memcmp(&a->imageblock, &d->imageblock, sizeof(a->imageblock)) ||
        a->uniform_range_count != d->uniform_range_count ||
        d->fragment || d->writes_sample_mask || d->colour_classes ||
        d->preloaded_root || d->patchable ||
@@ -3142,6 +3158,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                          (uint32_t)s->b.info.agx3_preamble_staging_halfs * 2),
       .threadgroup_memory_size_B = s->b.info.local_size
          ? MAX2(256u, ALIGN_POT(s->b.info.local_size, 64u)) : 0,
+      .imageblock = hk_m5_compute_imageblock(s),
    };
    if (s->b.info.has_preamble) {
       if (internal || !s->bo || !s->bo->va ||
@@ -4607,6 +4624,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .compiler_d_valid = s->b.info.agx3_staging_known,
          .compiler_d = compiler_d,
          .threadgroup_memory_size_B = threadgroup_bytes,
+         .imageblock = g18 ? (struct agx_ioto_g17p_imageblock){0}
+                           : hk_m5_compute_imageblock(s),
       };
       struct agx3_g17p_graphics_program program;
       bool generated = false;

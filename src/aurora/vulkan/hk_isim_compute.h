@@ -15,6 +15,20 @@
 
 static_assert(ISIM_CS_LIVE_WORDS == AGX3_CPROG_INPUT_WORDS, "live input words");
 
+/* Whether this device launches an Apple-compiled kernel's imageblock exact:
+ * the one test both the import below and the simulator's reported families
+ * use. An imageblock kernel launches with agx_shader_info.imageblock_stride,
+ * and its program's SPECLM describes the block as a fragment program
+ * describes its tile: the native AGX3 launch (G15S, G16G, G17P,
+ * agx3_compute_program.c) and the M5 launch (G17S, agx3c_graphics_program.c)
+ * both do. Without that description the block stores are lost and its loads
+ * read zeros (c_ib2 on M5 before the M5 launch described it). */
+static inline bool
+hk_isim_compute_imageblock(const struct hk_device *dev)
+{
+   return agx_chip_native_agx3(dev->dev.chip) || agx_chip_g17_m5(dev->dev.chip);
+}
+
 struct isim_cs_reader {
    const uint8_t *p;
    size_t left;
@@ -616,13 +630,7 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
     * agx_compute_ray_query(): drm/aurora takes the compute SCS layout and
     * intersection tables only with DRM_AURORA_FEAT_COMPUTE_RAY_QUERY; without
     * it every kick of this kernel would be refused at submit. */
-   /* An imageblock kernel launches with agx_shader_info.imageblock_stride.
-    * The native AGX3 launch (G15S, G16G, G17P) describes the block in the
-    * program's SPECLM, as a fragment program describes its tile
-    * (agx3_compute_program.c), and reads it back exact. The HAL300 launch
-    * (G17S) passes the stride in its compute resources alone, and c_ib2 read
-    * zeros back on M5: no such kernel launches there until that is exact. */
-   if (c->imageblock && !agx_chip_native_agx3(chip)) {
+   if (c->imageblock && !hk_isim_compute_imageblock(dev)) {
       mesa_loge("isim: imageblock kernel refused on %s: the HAL300 compute launch "
                 "does not keep a kernel's imageblock (%u-byte samples)",
                 chip == AGX_CHIP_G17S ? "g17s" : "this GPU", (unsigned)c->imageblock);
