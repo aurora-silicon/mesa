@@ -670,9 +670,12 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
        ((r->flags & (ISIM_RECIPE_CLASS1_UPDATES | ISIM_RECIPE_ALPHA_TO_COVERAGE)) &&
         (r->release & 1)))
       return false;
-   /* (q) The loader of a fragment that owns every class releases none. */
+   /* (q) The loader of a fragment that owns every class releases none. The
+    * fragment owns class 0 as well, so its tests run late
+    * (writes_sample_mask): it takes no EARLY_TESTS, which asks for them
+    * before its stores. */
    if (owned)
-      return !r->release && r->classes;
+      return !r->release && r->classes && !(r->flags & ISIM_RECIPE_EARLY_TESTS);
    /* Tile memory: a fragment that stores colour may order other partitions
     * than its written slots (read-only [[color(n)]], raster order groups);
     * any release whose loader Borealis can reproduce is accepted. */
