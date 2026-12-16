@@ -77,8 +77,6 @@ enum isim_compute_range_kind {
 /* Reads the stage-in region (ISIM_CS_STAGE_IN), which the runtime pushes
  * after the resource words as two uvec4: the origin and the size. */
 #define ISIM_CS_FLAG_STAGE_IN 16
-/* An ISF1 trailer (linked functions) follows; header bytes 82..84 stay 0. */
-#define ISIM_CS_FLAG_LINKED 64
 #define ISIM_CS_STAGE_IN_BYTES 24
 #define ISIM_CS_STAGE_IN_WORDS 4
 /* A GEN1 ray-tracing kernel: its pointer table starts with the runtime
@@ -90,6 +88,11 @@ enum isim_compute_range_kind {
 #define ISIM_CS_RT_INSTANCE_BYTES 92 /* static instance intersector */
 #define ISIM_CS_RT_DRIVER_BYTES 304 /* GEN1 candidate allocation */
 #define ISIM_CS_RT_QUERY_BYTES 276 /* primitive intersection_query */
+/* A kernel with linked functions: an ISF1 trailer follows the recipe. */
+#define ISIM_CS_FLAG_LINKED 64
+/* G17S (AGX3C, RIA3): GPU_LD_MD field 27 of Apple's intersector<> kernels.
+ * Larger values are intersection queries (244) or instancing (72). */
+#define ISIM_CS_RT_M5_DRIVER_BYTES 40
 #define ISIM_CS_MAX_WORDS 32 /* 64-bit push words: the 256-byte window */
 #define ISIM_CS_MAX_RANGES 16
 #define ISIM_CS_MAX_SAMPLERS 32

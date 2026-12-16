@@ -199,18 +199,21 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
    c->nconst = h[92];
    c->ntg = h[93];
 
-   /* Header bytes 82..84: a ray-tracing kernel's SCS driver bytes, else 0.
-    * Flag 64: a kernel with linked functions, whose ISF1 trailer follows
-    * (compute.py encode); never with ray tracing. */
+   /* Header bytes 82..84: a ray-tracing kernel's SCS driver bytes, zero
+    * otherwise. ISIM_CS_FLAG_LINKED: an ISF1 trailer of linked functions
+    * follows the recipe; a ray-tracing kernel has none (compute.py encode). */
    const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
    const bool linked = c->flags & ISIM_CS_FLAG_LINKED;
    c->rt_driver_bytes = isim_cs_u16(h + 82);
+   /* G17S: only Apple's compact intersector<> kernels (rt_layout.md "g17s"). */
+   const bool rt_m5 = chip == AGX_CHIP_G17S;
    if (rt != !!c->rt_driver_bytes || (rt && linked) ||
-       c->rt_driver_bytes > ISIM_CS_RT_DRIVER_BYTES ||
+       c->rt_driver_bytes > (rt_m5 ? ISIM_CS_RT_M5_DRIVER_BYTES : ISIM_CS_RT_DRIVER_BYTES) ||
        (c->rt_driver_bytes > ISIM_CS_RT_COMPACT_BYTES &&
         c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES &&
         c->rt_driver_bytes != ISIM_CS_RT_QUERY_BYTES) ||
-       (rt && (!agx_chip_gen1_rt(chip) || c->table_bytes < ISIM_CS_RT_TABLE_BYTES)))
+       (rt && ((!agx_chip_gen1_rt(chip) && !rt_m5) ||
+               c->table_bytes < ISIM_CS_RT_TABLE_BYTES)))
       return false;
    if (!c->size || c->size > (1u << 20) ||
        ((c->size | c->entry | c->pre_size | c->uniforms) & 1) ||
@@ -556,13 +559,31 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
    /* This choice drives the SCS parameters, the runtime words and the kick.
     * The payload variant within that allocation comes from intersect_ray.
     * Either kernel contract Borealis' own compute ray queries use works
-    * (with or without per-kick resources). */
-   const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
-   const bool compact = rt && c->rt_driver_bytes <= ISIM_CS_RT_COMPACT_BYTES;
-   /* agx_compute_ray_query(): drm/aurora takes the compute SCS layout and
+    * (with or without per-kick resources).
+    *
+    * G17S (AGX3C) kernels use Apple's RIA3 runtime on the M5 intersector:
+    * the device's SCS layout, the runtime words of hk_m5_rq_apple_words(),
+    * AS IDs of the M5 AS table (hk_m5_as_id_at()), and the intersection
+    * table whose programs keep RIA3's ray-packet layout
+    * (hk_m5_rt_build_apple_tri_program(), rt_layout.md "g17s"). The layout
+    * must give each thread the driver bytes the kernel declares.
+    *
+    * agx_compute_ray_query(): drm/aurora takes the compute SCS layout and
     * intersection tables only with DRM_AURORA_FEAT_COMPUTE_RAY_QUERY; without
     * it every kick of this kernel would be refused at submit. */
-   if (rt &&
+   const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
+   const bool compact = rt && c->rt_driver_bytes <= ISIM_CS_RT_COMPACT_BYTES;
+   if (rt && chip == AGX_CHIP_G17S) {
+      if (!agx_compute_ray_query(&dev->dev) || !dev->m5_rt.enabled || !dev->m5_rt.apple_pool ||
+          !dev->m5_native_as || dev->m5_rt.layout.driver_B < c->rt_driver_bytes) {
+         mesa_loge("isim: ray-tracing kernel refused on M5: kernel compute ray query %d, "
+                   "M5 ray tracing %d, Apple table %d, M5 AS %d, %u of %u SCS driver bytes",
+                   agx_compute_ray_query(&dev->dev), dev->m5_rt.enabled,
+                   dev->m5_rt.apple_pool != NULL, dev->m5_native_as,
+                   (unsigned)c->rt_driver_bytes, (unsigned)dev->m5_rt.layout.driver_B);
+         goto unsupported;
+      }
+   } else if (rt &&
        (!agx_compute_ray_query(&dev->dev) || !dev->gen1_native_rq || !dev->gen1_rq_instances ||
         (compact ? !dev->gen1_rq_compact_state :
                    (!dev->gen1_rq_candidates || !dev->gen1_rq_state)) ||
@@ -711,9 +732,10 @@ out:
    return result;
 }
 
-/* MTLAccelerationStructure.gpuResourceID: the GEN1 id of the structure at
- * address (its VkDeviceAddress), or 0 where Apple's compiled code cannot
- * reach it (no such structure, or one without a 16 KiB-aligned image). */
+/* MTLAccelerationStructure.gpuResourceID: the id of the structure at
+ * address (its VkDeviceAddress) in the AS table Apple's compiled code indexes,
+ * or 0 where that code cannot reach it (no such structure, or one without an
+ * aligned image: 16 KiB on GEN1, 1024 bytes on M5). */
 PUBLIC uint32_t
 isim_acceleration_structure_id(VkDevice device, uint64_t address);
 
@@ -721,7 +743,9 @@ PUBLIC uint32_t
 isim_acceleration_structure_id(VkDevice device, uint64_t address)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
-   const uint32_t id = dev ? hk_gen1_as_id_at(dev, address) : 0;
+   const uint32_t id = !dev ? 0
+                       : dev->m5_native_as ? hk_m5_as_id_at(dev, address)
+                                           : hk_gen1_as_id_at(dev, address);
    return id == UINT32_MAX ? 0 : id;
 }
 

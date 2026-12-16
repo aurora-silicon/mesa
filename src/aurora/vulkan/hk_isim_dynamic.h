@@ -548,7 +548,7 @@ enum isim_record {
  * index, u8 bitmap per patch. Follows CORE, so the fragment is known. A
  * linked fragment has no CORE pointer table, textures or samplers. */
 static bool
-isim_decode_functions(struct isim_recipe *out, const uint8_t *p, size_t n)
+isim_decode_functions_record(struct isim_recipe *out, const uint8_t *p, size_t n)
 {
    struct isim_functions *f = &out->functions;
    const struct isim_stage *s = &out->stages[1];
@@ -648,7 +648,7 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
       case ISIM_RECORD_DEPTH: ok = isim_decode_depth(&out, p, n); break;
       case ISIM_RECORD_PIXEL: ok = isim_decode_pixel(&out, p, n); break;
       case ISIM_RECORD_SAMPLING: ok = isim_decode_sampling(&out, p, n); break;
-      case ISIM_RECORD_FUNCTIONS: ok = isim_decode_functions(&out, p, n); break;
+      case ISIM_RECORD_FUNCTIONS: ok = isim_decode_functions_record(&out, p, n); break;
       case ISIM_RECORD_VERTEX:
          ok = n && n <= sizeof(out.vertex);
          if (ok)

@@ -208,6 +208,10 @@ struct hk_m5_rt {
    uint32_t pool_B;
    uint64_t default_program;
    uint64_t default_control;
+   /* The table for Apple-compiled kernels (hk_m5_rt_build_apple_tri_program()),
+    * same geometry as pool; NULL when it could not be built. */
+   struct agx_bo *apple_pool;
+   uint64_t apple_default_program;
 };
 
 /* Threads in one clique of the SCS layout. */
@@ -326,6 +330,10 @@ uint64_t hk_m5_rt_upload_entry(struct hk_device *dev,
 nir_shader *hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt);
 nir_shader *hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt);
 nir_shader *hk_m5_rt_build_nop_program(const struct hk_m5_rt *rt);
+/* The triangle and other callbacks for Apple-compiled G17S kernels, which keep
+ * RIA3's ray-packet layout (hk_agx3c_rt.c). */
+nir_shader *hk_m5_rt_build_apple_tri_program(const struct hk_m5_rt *rt);
+nir_shader *hk_m5_rt_build_apple_nop_program(const struct hk_m5_rt *rt);
 
 static inline uint32_t
 hk_m5_rt_s10_stride_shift(const struct hk_m5_rt *rt)
@@ -375,7 +383,9 @@ hk_m5_rt_s10_config_for_thresh(uint32_t thresh, uint32_t *stride_shift_out,
       *thresh_out = thresh;
 }
 
-/* Copy the device's intersector fields into a compute submit. */
+/* Copy the device's intersector fields into a compute submit, with the
+ * table of Apple-compiled kernels when apple is set. */
 void hk_m5_rt_fill_compute(const struct hk_device *dev,
-                           struct drm_asahi_cmd_compute_with_prior *cmd);
+                           struct drm_asahi_cmd_compute_with_prior *cmd,
+                           bool apple);
 

@@ -7812,7 +7812,7 @@ check_ts_aliases:
             assert(!cs->m5_native_rq || dev->m5_rt.enabled);
             if (cs->m5_native_rq && dev->m5_rt.enabled) {
                header.size = sizeof(cmd);
-               hk_m5_rt_fill_compute(dev, &cmd);
+               hk_m5_rt_fill_compute(dev, &cmd, cs->m5_rq_apple);
             }
             if (queue->sync.exact_prior) {
                header.size = sizeof(cmd);
