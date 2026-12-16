@@ -13507,10 +13507,13 @@ isim_link_compatible(bool fragment, const struct hk_shader_info *info, const voi
    const struct agx_fs_epilog_key *e = &fs->epilog;
    if (info->isim_recipe) {
       const struct isim_recipe *r = isim_recipe_for(info->isim_recipe);
+      /* Apple compiled the sample count, alpha-to-coverage and alpha-to-one
+       * into the program (record PIXEL); the draw must match them. */
       if (!r || fs->prolog.statistics || fs->prolog.line_stipple ||
           e->nr_samples != r->samples || e->api_sample_mask != BITFIELD_MASK(r->samples) ||
-          e->native_spills || e->blend.logicop_enable || e->blend.alpha_to_coverage ||
-          e->blend.alpha_to_one)
+          e->native_spills || e->blend.logicop_enable ||
+          e->blend.alpha_to_coverage != !!(r->flags & ISIM_RECIPE_ALPHA_TO_COVERAGE) ||
+          e->blend.alpha_to_one != !!(r->flags & ISIM_RECIPE_ALPHA_TO_ONE))
          return false;
       /* With record TARGETS the link moves Apple's tile accesses to this
        * pass's layout (isim_link_tiles), so a slot the fragment has no
@@ -16603,11 +16606,11 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          cf && cf->nr_bindings >= 1 && cf->nr_bindings <= 3
             ? &cf->bindings[cf->nr_bindings - 1] : NULL;
       /* Native HAL300 uses the same 4-byte VIT rows and interpolation-count
-       * groups as Neo. Precomputed on linked->m5_cf_general_varyings_ok. */
+       * groups as Neo, 16-bit groups included (iSim vertex programs).
+       * Precomputed on linked->m5_cf_general_varyings_ok. */
       const bool general_varyings = vertex_layout && linked &&
          linked->m5_cf_general_varyings_ok &&
-         gfx->varyings && hk_g17p_smooth_varyings_supported(cmd, linked) &&
-         gfx->linked_varyings.counts_16.opaque[0] == 0;
+         gfx->varyings && hk_g17p_smooth_varyings_supported(cmd, linked);
       bool color_varying = !general_varyings && vertex_layout &&
          components <= 8 && components && color &&
          color->slot != VARYING_SLOT_POS && gfx->varyings &&
@@ -17382,7 +17385,8 @@ static inline bool
 hk_g17p_fs_may_read_only_early_reject(const struct hk_device *dev,
                                       const struct hk_shader *fs)
 {
-   return agx_chip_agx3_path(dev->dev.chip) && fs &&
+   /* A complete Metal program has no prolog to run the early test in. */
+   return agx_chip_agx3_path(dev->dev.chip) && fs && !fs->info.isim_monolithic &&
           fs->b.info.writes_sample_mask && !fs->info.fs.static_tests &&
           !fs->b.info.early_fragment_tests && !fs->info.fs.writes_memory &&
           fs->b.info.depth_layout == FRAG_DEPTH_LAYOUT_UNCHANGED &&
@@ -19181,6 +19185,10 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_root_mark_dirty(desc);
       }
    }
+   /* An Apple fragment reads its depth-range table outside the root. */
+   if (unlikely(fs && fs->info.isim_depth_range) &&
+       (IS_DIRTY(VP_VIEWPORTS) || IS_DIRTY(VP_VIEWPORT_COUNT)))
+      hk_root_mark_dirty(desc);
 
    if (IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {
       const float clip_z_coeff =
@@ -20009,6 +20017,9 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    bool check_vp_root =
       any_dyn_dirty && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   /* The slow path rebuilds an Apple fragment's depth-range table. */
+   if (unlikely(check_vp_root && fs->info.isim_depth_range))
+      return false;
    bool emit_vp_payload =
       check_vp_root ||
       (any_dyn_dirty && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS));
@@ -23838,6 +23849,10 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
 
       check_vp_root =
          dyn_moved && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+      /* The slow path rebuilds an Apple fragment's depth-range table. */
+      if (unlikely(check_vp_root && hk_bound_fs(cmd) &&
+                   hk_bound_fs(cmd)->info.isim_depth_range))
+         return false;
       emit_vp_payload =
          check_vp_root ||
          (dyn_moved && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS));
