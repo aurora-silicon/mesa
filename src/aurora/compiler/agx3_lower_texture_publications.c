@@ -138,12 +138,67 @@ m5_xy_sample(const agx_instr *I, bool producer, bool allow_packed_level)
               I->src[1].type == AGX_INDEX_REGISTER))));
 }
 
+/* Plain 2D and 2D-array coordinate publications. Split X/Y can use the
+ * wide COPY, but PACK_SMPIR still reads the layer from the low 128 halves.
+ */
 static bool
-m5_plain_fetch(const agx_instr *I)
+m5_staging_coords(const agx_instr *I)
+{
+   const bool array = I->dim == AGX_DIM_2D_ARRAY;
+   const unsigned count = array ? 3 : 2;
+   if (I->agx3_split_coords) {
+      if (!array && !agx_is_null(I->src[7]))
+         return false;
+      for (unsigned c = 0; c < count; ++c) {
+         const agx_index coord = agx3_tex_coord(I, c);
+         if (coord.type != AGX_INDEX_REGISTER || coord.memory || coord.abs ||
+             coord.neg || coord.size != AGX_SIZE_32 ||
+             agx_channels(coord) != 1 || (coord.value & 1) ||
+             coord.value + 2 > (c < 2 ? 256 : 128))
+            return false;
+      }
+      return true;
+   }
+
+   const agx_index coord = I->src[0];
+   return coord.type == AGX_INDEX_REGISTER && !coord.memory && !coord.abs &&
+          !coord.neg && coord.size == AGX_SIZE_32 &&
+          agx_channels(coord) == count && !(coord.value & 1) &&
+          coord.value + 2 * count <= 128;
+}
+
+static bool
+same_staging_coords(const agx_instr *a, const agx_instr *b)
+{
+   if (a->dim != b->dim)
+      return false;
+
+   const unsigned count = a->dim == AGX_DIM_2D_ARRAY ? 3 : 2;
+   for (unsigned c = 0; c < count; ++c) {
+      if (!same_register_value(agx3_tex_coord(a, c), agx3_tex_coord(b, c)))
+         return false;
+   }
+   return true;
+}
+
+static bool
+dest_overlaps_coords(const agx_instr *I, unsigned d, const agx_instr *producer)
+{
+   const unsigned count = producer->dim == AGX_DIM_2D_ARRAY ? 3 : 2;
+   for (unsigned c = 0; c < count; ++c) {
+      if (dest_overlaps_register(I, d, agx3_tex_coord(producer, c)))
+         return true;
+   }
+   return false;
+}
+
+static bool
+m5_plain_fetch(const agx_instr *I, bool allow_array)
 {
    const bool split = I->agx3_split_coords;
    if ((I->op != AGX_OPCODE_TEXTURE_LOAD &&
-        I->op != AGX_OPCODE_IMAGE_LOAD) || I->dim != AGX_DIM_2D ||
+        I->op != AGX_OPCODE_IMAGE_LOAD) ||
+       (I->dim != AGX_DIM_2D && !(allow_array && I->dim == AGX_DIM_2D_ARRAY)) ||
        I->nr_srcs != (split ? 8 : 6) || I->nr_dests != 1 ||
        I->agx3_tex_coords_staged || I->offset || I->shadow || I->sparse ||
        I->query_lod || I->gather != AGX_GATHER_NONE ||
@@ -153,42 +208,22 @@ m5_plain_fetch(const agx_instr *I)
          (I->lod_mode == AGX_LOD_MODE_LOD_MIN && I->src[1].value <= 31)))
       return false;
 
-   if (split) {
-      if (!agx_is_null(I->src[7]))
-         return false;
-      for (unsigned c = 0; c < 2; ++c) {
-         const agx_index coord = agx3_tex_coord(I, c);
-         if (coord.type != AGX_INDEX_REGISTER || coord.memory || coord.abs ||
-             coord.neg || coord.size != AGX_SIZE_32 ||
-             agx_channels(coord) != 1 || (coord.value & 1) ||
-             coord.value + 2 > 256)
-            return false;
-      }
-      return true;
-   }
-
-   const agx_index coord = I->src[0];
-   return coord.type == AGX_INDEX_REGISTER && !coord.memory && !coord.abs &&
-          !coord.neg && coord.size == AGX_SIZE_32 &&
-          agx_channels(coord) == 2 && !(coord.value & 1) &&
-          coord.value + 4 <= 128;
+   return m5_staging_coords(I);
 }
 
 const agx_instr *
-agx3_m5_next_fetch_xy(const agx_block *block, const agx_instr *fetch,
-                      bool allow_samples, bool same_op_only)
+agx3_m5_next_fetch(const agx_block *block, const agx_instr *fetch,
+                   bool allow_samples, bool same_op_only, bool allow_array)
 {
-   if (!m5_plain_fetch(fetch))
+   if (!m5_plain_fetch(fetch, allow_array))
       return NULL;
 
-   const agx_index x = agx3_tex_coord(fetch, 0);
-   const agx_index y = agx3_tex_coord(fetch, 1);
+   /* Immediate levels live in each fetch, outside the shared bank. */
    unsigned intervening_tex = 0;
    const agx_instr *I = fetch;
    for (;;) {
       agx_foreach_dest(I, d) {
-         if (dest_overlaps_register(I, d, x) ||
-             dest_overlaps_register(I, d, y))
+         if (dest_overlaps_coords(I, d, fetch))
             return NULL;
       }
 
@@ -198,11 +233,10 @@ agx3_m5_next_fetch_xy(const agx_block *block, const agx_instr *fetch,
       I = list_entry(I->link.next, agx_instr, link);
       if (I->op == AGX_OPCODE_TEXTURE_LOAD ||
           I->op == AGX_OPCODE_IMAGE_LOAD) {
-         if (!m5_plain_fetch(I))
+         if (!m5_plain_fetch(I, allow_array))
             return NULL;
          if ((!same_op_only || I->op == fetch->op) &&
-             same_register_value(agx3_tex_coord(I, 0), x) &&
-             same_register_value(agx3_tex_coord(I, 1), y))
+             same_staging_coords(fetch, I))
             return I;
          /* Bound live bank hold distance so cached banks never starve the
           * 8-bank fetch file and trigger extra retirement wait carriers. */
@@ -325,7 +359,7 @@ agx3_m5_next_sample_xy(const agx_block *block, const agx_instr *sample,
       if (allow_interleaved &&
           (I->op == AGX_OPCODE_TEXTURE_LOAD ||
            I->op == AGX_OPCODE_IMAGE_LOAD)) {
-         if (m5_plain_fetch(I) && ++intervening_tex < 4)
+         if (m5_plain_fetch(I, false) && ++intervening_tex < 4)
             continue;
          return NULL;
       }
@@ -371,26 +405,7 @@ m5_grad_sample(const agx_instr *I)
        I->src[1].value + 6 >= 128)
       return false;
 
-   const unsigned count = array ? 3 : 2;
-   if (split) {
-      if (!array && !agx_is_null(I->src[7]))
-         return false;
-      for (unsigned c = 0; c < count; ++c) {
-         const agx_index coord = agx3_tex_coord(I, c);
-         if (coord.type != AGX_INDEX_REGISTER || coord.memory || coord.abs ||
-             coord.neg || coord.size != AGX_SIZE_32 ||
-             agx_channels(coord) != 1 || (coord.value & 1) ||
-             coord.value + 2 > (c < 2 ? 256 : 128))
-            return false;
-      }
-      return true;
-   }
-
-   const agx_index coord = I->src[0];
-   return coord.type == AGX_INDEX_REGISTER && !coord.memory && !coord.abs &&
-          !coord.neg && coord.size == AGX_SIZE_32 &&
-          agx_channels(coord) == count && !(coord.value & 3) &&
-          coord.value + 2 * count <= 128;
+   return (split || !(I->src[0].value & 3)) && m5_staging_coords(I);
 }
 
 const agx_instr *
@@ -402,17 +417,14 @@ agx3_m5_next_grad_sample(const agx_block *block, const agx_instr *sample,
    if (!m5_grad_sample(sample))
       return NULL;
 
-   const unsigned count = sample->dim == AGX_DIM_2D_ARRAY ? 3 : 2;
    const agx_index grad = sample->src[1];
    bool grad_alive = true;
    unsigned intervening_tex = 0;
    const agx_instr *I = sample;
    for (;;) {
       agx_foreach_dest(I, d) {
-         for (unsigned c = 0; c < count; ++c) {
-            if (dest_overlaps_register(I, d, agx3_tex_coord(sample, c)))
-               return NULL;
-         }
+         if (dest_overlaps_coords(I, d, sample))
+            return NULL;
          if (dest_overlaps_register(I, d, grad))
             grad_alive = false;
       }
@@ -423,14 +435,10 @@ agx3_m5_next_grad_sample(const agx_block *block, const agx_instr *sample,
       I = list_entry(I->link.next, agx_instr, link);
       if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
          if (m5_grad_sample(I)) {
-            if (I->dim != sample->dim || I->offset != sample->offset ||
-                I->offset_xyz != sample->offset_xyz)
+            if (I->offset != sample->offset ||
+                I->offset_xyz != sample->offset_xyz ||
+                !same_staging_coords(sample, I))
                return NULL;
-            for (unsigned c = 0; c < count; ++c) {
-               if (!same_register_value(agx3_tex_coord(I, c),
-                                        agx3_tex_coord(sample, c)))
-                  return NULL;
-            }
             if (reuse_grad_out)
                *reuse_grad_out =
                   grad_alive && same_register_value(I->src[1], grad);
@@ -443,7 +451,7 @@ agx3_m5_next_grad_sample(const agx_block *block, const agx_instr *sample,
       if (allow_interleaved &&
           (I->op == AGX_OPCODE_TEXTURE_LOAD ||
            I->op == AGX_OPCODE_IMAGE_LOAD)) {
-         if (m5_plain_fetch(I) && ++intervening_tex < 4)
+         if (m5_plain_fetch(I, false) && ++intervening_tex < 4)
             continue;
          return NULL;
       }

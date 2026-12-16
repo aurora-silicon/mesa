@@ -2607,7 +2607,7 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
    const bool reuse = group && group->reuse;
    if (reuse) {
       if ((enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C) ||
-          !stage_coordinates || !banks || !plain_bank)
+          !stage_coordinates || !banks || !(plain_bank || (m5 && array_bank)))
          return false;
       staging_coord = group->coord;
       /* Other sources and destination hazards still belong to this fetch;
@@ -17417,10 +17417,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                      image_writes_left != 0 &&
                      !(enc == AGX_ISA_ENCODING_AGX3B &&
                        g17p_storage_image_protocol);
-                  next_cached_fetch = agx3_m5_next_fetch_xy(
+                  next_cached_fetch = agx3_m5_next_fetch(
                      block, I,
                      ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open,
-                     same_op_only);
+                     same_op_only, enc == AGX_ISA_ENCODING_AGX3C);
                }
                fetch_group.keep = next_cached_fetch != NULL;
                fetch_group.reserved_halves = stage_cache_halves;
@@ -17449,18 +17449,22 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                             : NULL))
                AGX3_REFUSE(I);
             if (next_cached_fetch) {
-               assert(fetch_group.coord + 4 <= 64);
+               /* Reserve the full emitted bank, including the layer at +6,
+                * even after the first reader's result slot retires. */
+               const unsigned span = staged_end - fetch_group.coord;
+               assert(span == (I->dim == AGX_DIM_2D_ARRAY ? 8 : 4));
+               assert(staged_end <= 64);
                for (unsigned ci = 0; ci < ARRAY_SIZE(stage_cache); ++ci) {
                   if (!stage_cache[ci].valid) {
                      stage_cache[ci] = (struct agx3_m5_stage_entry){
                         .valid = true,
                         .is_sample = false,
                         .bank = fetch_group.coord,
-                        .span = 4,
+                        .span = span,
                         .next_consumer = next_cached_fetch,
                      };
                      stage_cache_active++;
-                     stage_cache_halves |= BITFIELD64_MASK(4)
+                     stage_cache_halves |= BITFIELD64_MASK(span)
                                            << fetch_group.coord;
                      break;
                   }
