@@ -230,6 +230,22 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
    return isim_import_pair(device, vs, vs_size, fs, fs_size, out, id);
 }
 
+/* The recipe containers and ISR2 record tags (hex) this driver decodes and
+ * honours. The runtime frames this string after every native compile request,
+ * so a worker answers only in a form this driver takes, or refuses by name.
+ * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
+#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10"
+static const char isim_recipe_accept_text[] = "isim-accept " ISIM_RECIPE_ACCEPT;
+
+PUBLIC const char *
+isim_recipe_accept(void);
+
+PUBLIC const char *
+isim_recipe_accept(void)
+{
+   return isim_recipe_accept_text + sizeof("isim-accept ") - 1;
+}
+
 PUBLIC VkResult
 isim_import_dynamic(VkDevice device, const void *vs, size_t vs_size,
                     const void *fs, size_t fs_size, VkShaderEXT *out,
