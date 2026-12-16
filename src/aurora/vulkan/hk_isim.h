@@ -121,6 +121,32 @@ struct isim_stage {
    uint16_t compare, one_d, one_d_array;
 };
 
+/* Record FUNCTIONS (owner modern-ftab, tests/metal/native/ISR2.md): a
+ * fragment's linked functions. Its pointer table replaces the stage's CORE
+ * table; count is 0 when the record is absent. Offsets count from the start
+ * of the stage image; after upload each patch writes the low (index < count)
+ * or high half of the image address + offsets[index] into the immediate at
+ * byte at, bit k at instruction bit bits[bitmap][k]. */
+#define ISIM_MAX_FUNCTIONS 16
+#define ISIM_MAX_FUNCTION_PATCHES 32
+#define ISIM_MAX_FUNCTION_BITS 4
+struct isim_function_patch {
+   uint32_t at;
+   uint8_t high, index, bitmap;
+};
+
+struct isim_functions {
+   uint16_t ptr_base;
+   uint8_t ptr_count, count, nbits, npatch;
+   /* Constant program inputs from uniform half 64 on: bit i is half 64 + i. */
+   uint64_t live_high;
+   /* A dense buffer slot, or 255 for a word the fragment never reads. */
+   uint8_t bindings[ISIM_MAX_POINTERS];
+   uint32_t offsets[ISIM_MAX_FUNCTIONS];
+   uint8_t bits[ISIM_MAX_FUNCTION_BITS][32];
+   struct isim_function_patch patches[ISIM_MAX_FUNCTION_PATCHES];
+};
+
 struct isim_recipe {
    struct isim_stage stages[2];
    /* Colour slots 0 .. rt_count - 1. A nil slot has PIPE_FORMAT_NONE and mask
@@ -143,6 +169,7 @@ struct isim_recipe {
    /* Raw payloads of owner-defined records, NULL when absent. */
    uint8_t vertex[256], vertex_size;
    uint8_t arguments[256], arguments_size;
+   struct isim_functions functions;
 };
 
 const struct isim_recipe *isim_recipe_for(unsigned id);

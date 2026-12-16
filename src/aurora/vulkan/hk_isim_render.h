@@ -70,6 +70,45 @@ isim_recipe_for(unsigned id)
    return id && id <= ARRAY_SIZE(recipes) ? &recipes[id - 1] : NULL;
 }
 
+/* Record FUNCTIONS: write each linked function's address, the image address
+ * plus its offset, into the relocated immediates of the constant program and
+ * main, in the upload and in the copy later links read. The worker left the
+ * offset in each low half and 0 in each high half: check that first, so a
+ * patch never lands on anything else. */
+static bool
+isim_link_functions(struct hk_shader *s, const struct isim_functions *f)
+{
+   uint8_t *map = s->bo ? agx_bo_map(s->bo) : NULL;
+   const uint64_t base = map ? hk_shader_code_va(s) : 0;
+   const uint32_t size = s->b.info.binary_size;
+   uint8_t *code = (uint8_t *)s->b.binary;
+   if (!base || !code || size != s->code_size || (base >> 32) != ((base + size - 1) >> 32))
+      return false;
+   for (unsigned i = 0; i < f->npatch; i++) {
+      const struct isim_function_patch *e = &f->patches[i];
+      const uint8_t *bits = f->bits[e->bitmap];
+      uint32_t old = 0;
+      for (unsigned b = 0; b < 32; b++)
+         old |= (uint32_t)((code[e->at + bits[b] / 8] >> (bits[b] % 8)) & 1) << b;
+      if (old != (e->high ? 0 : f->offsets[e->index]))
+         return false;
+   }
+   for (unsigned i = 0; i < f->npatch; i++) {
+      const struct isim_function_patch *e = &f->patches[i];
+      const uint8_t *bits = f->bits[e->bitmap];
+      const uint32_t value = e->high ? (uint32_t)(base >> 32)
+                                     : (uint32_t)(base + f->offsets[e->index]);
+      for (unsigned b = 0; b < 32; b++) {
+         uint8_t *byte = &code[e->at + bits[b] / 8];
+         const uint8_t bit = 1u << (bits[b] % 8);
+         *byte = (value >> b) & 1 ? (*byte | bit) : (*byte & ~bit);
+      }
+   }
+   if (code != map + s->bo_offset)
+      memcpy(map + s->bo_offset, code, size);
+   return true;
+}
+
 static VkResult
 isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
                     bool fs, const void *text, const uint8_t *digest)
@@ -157,7 +196,9 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
       .agx3_root_uniform_usage_valid = true, .push_count = p->uniforms,
    };
    if (p->pre_size) {
-      const uint64_t inputs[AGX3_CPROG_INPUT_WORDS] = {p->live};
+      /* Inputs from half 64 on come only with record FUNCTIONS. */
+      const uint64_t live_high = fs ? r->functions.live_high : 0;
+      const uint64_t inputs[AGX3_CPROG_INPUT_WORDS] = {p->live, live_high};
       if (!agx3_cprog_inputs_init(inputs, &i->agx3_preamble_inputs))
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
       i->has_preamble = true;
@@ -165,7 +206,8 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
       i->nr_preamble_gprs = p->pre_gprs;
       i->agx3_preamble_staging_known = true;
       i->agx3_preamble_staging_halfs = p->pre_staging;
-      i->agx3_preamble_uniform_inputs = i->agx3_preamble_tps_inputs = p->live != 0;
+      i->agx3_preamble_uniform_inputs = i->agx3_preamble_tps_inputs =
+         p->live != 0 || live_high != 0;
       i->preamble_scratch_size = MAX2(p->pre_scratch, i->agx3_preamble_inputs.storage_bytes);
       if (!hk_g17p_native_cprog_qualified(i))
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
@@ -229,8 +271,32 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    }
    result = hk_upload_shader(dev, s);
+   if (result == VK_SUCCESS && fs && r->functions.count &&
+       !isim_link_functions(s, &r->functions))
+      result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    s->compiled = result == VK_SUCCESS;
    return result;
+}
+
+/* The address of each linked function of an imported fragment (record
+ * FUNCTIONS), in request order: the entry a visible function table holds. */
+PUBLIC VkResult
+isim_shader_functions(VkShaderEXT shader, uint32_t count, uint64_t *out);
+
+PUBLIC VkResult
+isim_shader_functions(VkShaderEXT shader, uint32_t count, uint64_t *out)
+{
+   struct vk_shader *v = vk_shader_from_handle(shader);
+   if (!v || v->ops != &hk_shader_ops || v->stage != MESA_SHADER_FRAGMENT || !out)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   const struct hk_shader *s = &container_of(v, struct hk_api_shader, vk)->variants[0];
+   const struct isim_recipe *r =
+      s->info.isim_monolithic ? isim_recipe_for(s->info.isim_recipe) : NULL;
+   if (!r || !s->compiled || !s->bo || !r->functions.count || count != r->functions.count)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   for (unsigned i = 0; i < count; i++)
+      out[i] = hk_shader_code_va(s) + r->functions.offsets[i];
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -292,7 +358,7 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * past 1 (L<n>) this driver decodes and honours. The runtime frames this string after every native compile request,
  * so a worker answers only in a form this driver takes, or refuses by name.
  * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
-#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20 21 30 31 L2 FZ FW"
+#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20 21 30 31 39 L2 FZ FW"
 static const char isim_recipe_accept_text[] =
    "isim-accept " ISIM_RECIPE_ACCEPT " " ISIM_COMPUTE_ACCEPT;
 

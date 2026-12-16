@@ -72,6 +72,25 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
          .address = hk_pool_upload(cmd, pointers, p->ptr_count * 8, 8),
       };
    }
+   if (fs && r->functions.count) {
+      /* Record FUNCTIONS: the pointer table of a fragment with linked
+       * functions. The directory word takes the function table's buffer. */
+      const struct isim_functions *f = &r->functions;
+      for (unsigned j = 0; j < f->ptr_count; ++j) {
+         const unsigned b = f->bindings[j];
+         if (b == 255)
+            continue;
+         if (b >= r->buffers || !vb[b].range || (vb[b].addr & 3))
+            return false;
+         pointers[j] = vb[b].addr;
+      }
+      const uint64_t address = hk_pool_upload(cmd, pointers, f->ptr_count * 8, 8);
+      if (!address)
+         return false;
+      ranges[count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = f->ptr_base, .size_halfs = f->ptr_count * 4, .address = address,
+      };
+   }
    if (!fs && r->packed) {
       const uint32_t clamp = MIN2(vb[0].range / 48, UINT32_MAX);
       if (!clamp || (vb[0].addr & 15))

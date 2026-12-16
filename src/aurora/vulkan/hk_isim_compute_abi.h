@@ -42,9 +42,10 @@ enum isim_compute_source {
    ISIM_CS_RT_REQUEST = 50, /* 8 bytes at the runtime's request word */
    ISIM_CS_RT_SCALAR = 62,  /* 4 bytes: 0 in the captured runtime */
    /* Function call context of a kernel with linked functions (ISF1). The
-    * constant program loads table k's base from directory[slot k] and main
+    * constant program loads table k's index from the word of table k's
+    * buffer (the slot source, value k), its base from directory[k], and main
     * reads entry i at that base + 256 + 8 * i. */
-   ISIM_CS_DIRECTORY = 43,
+   ISIM_CS_DIRECTORY = 51,
    ISIM_CS_TABLE_0 = 46,
    ISIM_CS_TABLE_1 = 47,
    ISIM_CS_TABLE_2 = 49,
