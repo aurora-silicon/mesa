@@ -3829,7 +3829,9 @@ main(void)
              check_callback_chip("tri", AGX_CHIP_G17S, hk_m5_rt_build_tri_program(&rt)) &&
              check_callback_chip("tri", AGX_CHIP_G17C, hk_m5_rt_build_tri_program(&rt)) &&
              check_callback("aabb", hk_m5_rt_build_aabb_program(&rt)) &&
-             check_callback("nop", hk_m5_rt_build_nop_program(&rt));
+             check_callback("nop", hk_m5_rt_build_nop_program(&rt)) &&
+             check_callback("apple_tri", hk_m5_rt_build_apple_tri_program(&rt)) &&
+             check_callback("apple_nop", hk_m5_rt_build_apple_nop_program(&rt));
    glsl_type_singleton_decref();
    if (!ok)
       return 1;

@@ -2776,10 +2776,14 @@ struct hk_cs {
    bool uses_sampler_heap;
    bool gen1_native_rq;
    bool gen1_native_rq_compact;
+   bool gen1_apple_rq; /* second intersection table in gen1_rq_ift */
    bool gen1_native_fragment_rq;
    bool gen1_native_vertex_rq;
    /* A dispatch drives the M5 intersector (hk_m5_rt). */
    bool m5_native_rq;
+   /* Its ray queries are Apple-compiled (hk_isim_compute.h) and take the
+    * Apple table (hk_m5_rt.apple_pool); one command binds one table. */
+   bool m5_rq_apple;
    bool m5_matrix_ops;
    /* Threads of the largest workgroup an M5 launch of this stream runs
     * (hk_m5_compute_resources()). With m5_native_rq it stays within the SCS
@@ -3973,7 +3977,13 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          a->gen1_native_rq_compact = b->gen1_native_rq_compact;
       else
          a->gen1_native_rq_compact &= b->gen1_native_rq_compact;
+      assert(!a->gen1_native_rq || a->gen1_apple_rq == b->gen1_apple_rq);
+      a->gen1_apple_rq = b->gen1_apple_rq;
       a->gen1_native_rq = true;
+   }
+   if (b->m5_native_rq) {
+      assert(!a->m5_native_rq || a->m5_rq_apple == b->m5_rq_apple);
+      a->m5_rq_apple = b->m5_rq_apple;
    }
    a->m5_native_rq |= b->m5_native_rq;
    a->m5_max_workgroup_threads =
@@ -7090,20 +7100,20 @@ hk_cmd_buffer_m5_window_cs(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 
 /* The stream for an AGX3B compute ray-query launch, given the open stream
  * `cs` at *ptr. Each Gen1 CDM kick publishes one packed scs_layout, so when
- * adjacent dispatches switch between compact (88 B/thread) and candidate
- * (304 B/thread) profiles, end the open stream and open the next one waiting
+ * adjacent dispatches switch SCS profiles or intersection tables (native
+ * versus Apple), end the open stream and open the next one waiting
  * on it so the two kicks never share per-core SCS[0x600c] or overlap on
  * multi-channel compute. */
 static inline struct hk_cs *
 hk_cmd_buffer_agx3b_rq_profile_cs(struct hk_cmd_buffer *cmd,
                                   struct hk_cs **ptr, struct hk_cs *cs,
                                   bool uses_ray_traversal,
-                                  bool shader_rq_compact)
+                                  bool shader_rq_compact, bool apple)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool rq_compact = shader_rq_compact && dev->gen1_rq_instances;
    if (!uses_ray_traversal || !dev->gen1_native_rq || !cs->gen1_native_rq ||
-       cs->gen1_native_rq_compact == rq_compact)
+       (cs->gen1_native_rq_compact == rq_compact && cs->gen1_apple_rq == apple))
       return cs;
 
    hk_cmd_buffer_end_compute_internal(cmd, ptr);
@@ -7853,6 +7863,11 @@ bool hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
                                    unsigned context_words, bool profile,
                                    bool candidates,
                                    struct agx3_ioto_uniform_range *range);
+/* The runtime words an Apple-compiled GEN1 ray-tracing compute kernel reads
+ * at the head of its pointer table (hk_gen1_query_state.c). */
+#define HK_GEN1_RQ_APPLE_WORDS 21u
+bool hk_gen1_rq_apple_words(struct hk_cmd_buffer *cmd, const uint16_t local[3],
+                            bool candidates, uint64_t words[HK_GEN1_RQ_APPLE_WORDS]);
 
 void hk_g17p_prewarm_linked_compute_shader(struct hk_device *dev,
                                             struct hk_shader *s,

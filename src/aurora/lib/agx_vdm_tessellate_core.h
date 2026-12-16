@@ -108,6 +108,13 @@ bool agx_vdm_tessellation_state_unpack(
    enum agx_chip chip, const void *bytes, size_t size,
    struct agx_vdm_tessellation_state_info *info);
 
+/* The inverse of agx_vdm_tessellation_state_unpack(): a fractional-odd
+ * max_factor of at least 2 stores one less, every other partition stores
+ * max_factor - 1. Refuses what the unpack would not accept back. */
+bool agx_vdm_tessellation_state_pack(
+   enum agx_chip chip, const struct agx_vdm_tessellation_state_info *info,
+   uint8_t out[AGX_VDM_TESSELLATION_STATE_LENGTH]);
+
 #ifdef __cplusplus
 }
 #endif

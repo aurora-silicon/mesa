@@ -2465,9 +2465,17 @@ vk_create_graphics_pipeline(struct vk_device *device,
       memset(&state_tmp, 0, sizeof(state_tmp));
 
    /* Account for the native stages when collecting vertex input and
-    * fragment state. There are no VkShaderModules to hash or compile. */
+    * fragment state. There are no VkShaderModules to hash or compile. A
+    * native task stage comes first, then its mesh and fragment stages. */
+   const bool imported_task = imported && imported[0]->stage == MESA_SHADER_TASK;
    if (imported)
-      state_tmp.shader_stages = VK_SHADER_STAGE_VERTEX_BIT |
+      state_tmp.shader_stages = (imported_task
+                                    ? VK_SHADER_STAGE_TASK_BIT_EXT |
+                                      VK_SHADER_STAGE_MESH_BIT_EXT |
+                                      VK_SHADER_STAGE_FRAGMENT_BIT
+                                 : imported[0]->stage == MESA_SHADER_MESH
+                                    ? VK_SHADER_STAGE_MESH_BIT_EXT
+                                    : VK_SHADER_STAGE_VERTEX_BIT) |
                                 (imported[1] ? VK_SHADER_STAGE_FRAGMENT_BIT : 0);
 
    struct vk_graphics_pipeline_compile_info compile_info;
@@ -2489,7 +2497,7 @@ vk_create_graphics_pipeline(struct vk_device *device,
 
    if (imported) {
       assert(!is_library && !compile_info.stage_count);
-      compile_info.stage_count = imported[1] ? 2 : 1;
+      compile_info.stage_count = imported_task ? 3 : imported[1] ? 2 : 1;
       for (unsigned i = 0; i < compile_info.stage_count; ++i) {
          compile_info.stages[i].stage = imported[i]->stage;
          compile_info.stages[i].shader = vk_shader_ref(imported[i]);

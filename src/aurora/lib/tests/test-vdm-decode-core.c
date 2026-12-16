@@ -1423,6 +1423,82 @@ check_vdm_decode_one_aliasing(void)
    return 0;
 }
 
+/* Every packable state unpacks to itself on every supported target, and the
+ * pack refuses what the unpack cannot represent. */
+static int
+check_tessellation_state_pack_round_trip(void)
+{
+   for (unsigned t = 0;
+        t < sizeof(supported_targets) / sizeof(supported_targets[0]); ++t) {
+      const enum agx_chip chip = supported_targets[t];
+      for (unsigned partition = 0; partition < 4; ++partition) {
+         for (unsigned max = 1; max <= 64; ++max) {
+            for (unsigned bits = 0; bits < 64; ++bits) {
+               const struct agx_vdm_tessellation_state_info in = {
+                  .partition = (enum agx_vdm_tessellation_partition)partition,
+                  .counterclockwise = bits & 1,
+                  .max_factor = (uint8_t)max,
+                  .quads = (bits >> 1) & 1,
+                  .float_factors = (bits >> 2) & 1,
+                  .step = (enum agx_vdm_tessellation_step)((bits >> 3) & 3),
+                  .program_flag = (bits >> 5) & 1,
+                  .scale_half = (uint16_t)(0x3c00 + bits),
+               };
+               uint8_t raw[AGX_VDM_TESSELLATION_STATE_LENGTH];
+               const bool odd =
+                  partition == AGX_VDM_TESSELLATION_PARTITION_FRACTIONAL_ODD;
+               if (odd && max < 2) {
+                  memset(raw, 0xa5, sizeof(raw));
+                  CHECK(!agx_vdm_tessellation_state_pack(chip, &in, raw));
+                  CHECK(bytes_are_zero(raw, sizeof(raw)));
+                  continue;
+               }
+               CHECK(agx_vdm_tessellation_state_pack(chip, &in, raw));
+               CHECK(agx_load_le32(&raw[0]) == UINT32_C(0x40000090));
+               struct agx_vdm_tessellation_state_info out;
+               CHECK(agx_vdm_tessellation_state_unpack(chip, raw, sizeof(raw),
+                                                       &out));
+               CHECK(out.partition == in.partition &&
+                     out.counterclockwise == in.counterclockwise &&
+                     out.max_factor == in.max_factor &&
+                     out.quads == in.quads &&
+                     out.float_factors == in.float_factors &&
+                     out.step == in.step &&
+                     out.program_flag == in.program_flag &&
+                     out.scale_half == in.scale_half);
+            }
+         }
+      }
+      /* Metal's maxTessellationFactor 16 with Integer partitioning, quads,
+       * per-patch factors and scale 1.0. */
+      const struct agx_vdm_tessellation_state_info metal = {
+         .partition = AGX_VDM_TESSELLATION_PARTITION_INTEGER,
+         .max_factor = 16, .quads = true,
+         .step = AGX_VDM_TESSELLATION_STEP_PER_PATCH, .scale_half = 0x3c00,
+      };
+      uint8_t raw[AGX_VDM_TESSELLATION_STATE_LENGTH];
+      CHECK(agx_vdm_tessellation_state_pack(chip, &metal, raw));
+      CHECK(agx_load_le32(&raw[4]) == UINT32_C(0x47b20000));
+      CHECK(agx_load_le32(&raw[8]) == UINT32_C(0x3c00));
+      struct agx_vdm_tessellation_state_info bad = metal;
+      bad.max_factor = 65;
+      CHECK(!agx_vdm_tessellation_state_pack(chip, &bad, raw));
+      bad = metal;
+      bad.max_factor = 0;
+      CHECK(!agx_vdm_tessellation_state_pack(chip, &bad, raw));
+      bad = metal;
+      bad.partition = (enum agx_vdm_tessellation_partition)4;
+      CHECK(!agx_vdm_tessellation_state_pack(chip, &bad, raw));
+   }
+   for (unsigned t = 0;
+        t < sizeof(unsupported_targets) / sizeof(unsupported_targets[0]); ++t) {
+      const struct agx_vdm_tessellation_state_info in = {.max_factor = 16};
+      uint8_t raw[AGX_VDM_TESSELLATION_STATE_LENGTH];
+      CHECK(!agx_vdm_tessellation_state_pack(unsupported_targets[t], &in, raw));
+   }
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1456,6 +1532,7 @@ main(int argc, char **argv)
    CHECK(check_mesh_gen1_unpack_validation() == 0);
    CHECK(check_mesh_pack_unpack_aliasing() == 0);
    CHECK(check_tessellation_state_partial_write_on_failure() == 0);
+   CHECK(check_tessellation_state_pack_round_trip() == 0);
    CHECK(check_tessellate_pack_unpack_aliasing() == 0);
    CHECK(check_vdm_decode_one_aliasing() == 0);
 

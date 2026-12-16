@@ -1873,7 +1873,22 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return false;
    }
 
-   if(s->b.info.uses_ray_traversal && hk_cmd_buffer_device(cmd)->gen1_native_rq) {
+   if (s->b.info.uses_ray_traversal && s->info.isim_compute) {
+      /* Apple-compiled ray tracing: hk_isim_compute_ranges() put the runtime
+       * words in the kernel's own pointer table. Only the kick is left: the
+       * matching SCS layout and the Apple intersection programs. */
+      const bool compact = s->info.agx3b_gen1_rq_compact;
+      if (!cs || !dev->gen1_native_rq || !dev->gen1_rq_instances ||
+          (!compact && !dev->gen1_rq_candidates) ||
+          (cs->gen1_native_rq &&
+           (!cs->gen1_apple_rq || cs->gen1_native_rq_compact != compact))) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return false;
+      }
+      cs->gen1_native_rq = true;
+      cs->gen1_native_rq_compact = compact;
+      cs->gen1_apple_rq = true;
+   } else if(s->b.info.uses_ray_traversal && hk_cmd_buffer_device(cmd)->gen1_native_rq) {
       struct hk_device *dev=hk_cmd_buffer_device(cmd);
       if((internal_graphics && !dev->gen1_native_graphics_rq) ||
          range_count>=HK_G17P_COMPUTE_MAX_RANGES) {
@@ -1894,7 +1909,8 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
       const bool rq_compact =
          s->info.agx3b_gen1_rq_compact && dev->gen1_rq_instances;
-      if (!cs || (cs->gen1_native_rq && cs->gen1_native_rq_compact != rq_compact)) {
+      if (!cs || (cs->gen1_native_rq &&
+                  (cs->gen1_apple_rq || cs->gen1_native_rq_compact != rq_compact))) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return false;
       }
@@ -3043,6 +3059,16 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        (!grid.count[0] || !grid.count[1] || !grid.count[2]))
       return;
 
+   /* Apple-compiled ray queries (hk_isim_compute.h) keep RIA3's ray-packet
+    * layout: hk_isim_compute_ranges() puts their runtime words in their own
+    * pointer table, and their command binds the Apple table
+    * (hk_m5_rt_fill_compute()). One command binds one table. */
+   const bool rq_apple = s->b.info.uses_ray_traversal && s->info.isim_compute;
+   if (s->b.info.uses_ray_traversal &&
+       ((rq_apple && !dev->m5_rt.apple_pool) ||
+        (cs->m5_native_rq && cs->m5_rq_apple != rq_apple)))
+      goto refused;
+
    if (s->b.info.uses_matrix16) {
       if (!(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX))
          goto refused;
@@ -3080,7 +3106,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        !hk_m5_compute_uniform_dma_ranges(cmd, s, root, ranges,
                                          ARRAY_SIZE(ranges), &count))
       goto refused;
-   if (s->b.info.uses_ray_traversal && dev->m5_rt.enabled) {
+   if (s->b.info.uses_ray_traversal && dev->m5_rt.enabled && !rq_apple) {
       if (!dev->m5_rt.as_table_uniform || count >= ARRAY_SIZE(ranges))
          goto refused;
       ranges[count++] = (struct agx3_ioto_uniform_range){
@@ -3226,6 +3252,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                               desc.threadgroup_memory_size_B,
                               local[0] * local[1] * local[2]);
       cs->m5_native_rq |= s->b.info.uses_ray_traversal;
+      if (s->b.info.uses_ray_traversal)
+         cs->m5_rq_apple = rq_apple;
       cs->stats.cmds++;
       return;
    }
@@ -3345,6 +3373,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                            desc.threadgroup_memory_size_B,
                            local[0] * local[1] * local[2]);
    cs->m5_native_rq |= s->b.info.uses_ray_traversal;
+   if (s->b.info.uses_ray_traversal)
+      cs->m5_rq_apple = rq_apple;
    cs->stats.cmds++;
    return;
 refused:
@@ -7537,7 +7567,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    }
    cs = hk_cmd_buffer_agx3b_rq_profile_cs(
       cmd, &cmd->current_cs.cs, cs, selected->b.info.uses_ray_traversal,
-      selected->info.agx3b_gen1_rq_compact);
+      selected->info.agx3b_gen1_rq_compact, selected->info.isim_compute != 0);
    if (!cs) {
       cmd->state.cs.lazy_unsplit_local[0] = 0;
       cmd->state.cs.lazy_unsplit_local[1] = 0;

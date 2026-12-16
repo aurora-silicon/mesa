@@ -12,6 +12,7 @@
 #include "hk_queue.h"
 #include "hk_native_write_class.h"
 #include "hk_acceleration_structure.h"
+#include "aurora/compiler/agx3_rt_gen1_default.h"
 #include "hk_buffer.h"
 
 #include "agx_bg_eot.h"
@@ -7801,8 +7802,9 @@ check_ts_aliases:
                header.size=sizeof(cmd);
                cmd.scs_layout = hk_gen1_ray_query_scs_layout_for(
                   dev, !cs->gen1_native_rq_compact);
-               cmd.intersection_pool=dev->gen1_rq_ift->va->addr;
-               cmd.intersection_pool_bytes=0x4000;
+               cmd.intersection_pool = dev->gen1_rq_ift->va->addr +
+                  (cs->gen1_apple_rq ? AGX3_RT_GEN1_IFT_BYTES : 0);
+               cmd.intersection_pool_bytes = AGX3_RT_GEN1_IFT_BYTES;
                cmd.intersection_first=1;cmd.intersection_count=112;
                cmd.intersection_default_program=UINT64_C(0x10010020000);
                cmd.intersection_default_control=UINT64_C(0x16000000000);
@@ -7810,7 +7812,7 @@ check_ts_aliases:
             assert(!cs->m5_native_rq || dev->m5_rt.enabled);
             if (cs->m5_native_rq && dev->m5_rt.enabled) {
                header.size = sizeof(cmd);
-               hk_m5_rt_fill_compute(dev, &cmd);
+               hk_m5_rt_fill_compute(dev, &cmd, cs->m5_rq_apple);
             }
             if (queue->sync.exact_prior) {
                header.size = sizeof(cmd);

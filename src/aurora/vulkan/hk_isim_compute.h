@@ -9,7 +9,9 @@
  * allocation. Each pipeline variant fixes its threadgroup size and the
  * lengths of its dynamic threadgroup arguments.
  */
+#include "hk_acceleration_structure.h"
 #include "hk_isim_compute_abi.h"
+#include "util/log.h"
 
 static_assert(ISIM_CS_LIVE_WORDS == AGX3_CPROG_INPUT_WORDS, "live input words");
 
@@ -60,6 +62,103 @@ isim_cs_reserve(uint8_t used[512], unsigned limit, unsigned start, unsigned coun
    return true;
 }
 
+/* The ISF1 trailer of a kernel with linked functions (tests/metal/native/
+ * ftab.py): its table arguments, its callees' offsets from main and the
+ * immediates that hold their addresses. Everything stays inside the body. */
+static bool
+isim_decode_functions(struct isim_cs_reader *r, struct isim_compute *c)
+{
+   const uint8_t *h = isim_cs_take(r, 8), *p;
+   if (!h || memcmp(h, "ISF1", 4) || !c->pre_size)
+      return false;
+   c->ntables = h[4];
+   c->npatch = h[5];
+   c->nfunc = isim_cs_u16(h + 6);
+   const uint32_t body = c->size - c->entry;
+   if (!c->ntables || c->ntables > ISIM_CS_MAX_TABLES || c->npatch > ISIM_CS_MAX_PATCHES ||
+       !c->nfunc || c->nfunc > ISIM_CS_MAX_FUNCTIONS || !(p = isim_cs_take(r, c->ntables)))
+      return false;
+   for (unsigned k = 0; k < c->ntables; k++) {
+      c->tables[k] = p[k];
+      if (p[k] >= 31 || (k && p[k] <= p[k - 1]) || !isim_cs_buffer(c, p[k]))
+         return false;
+   }
+   if (!(p = isim_cs_take(r, 4 * c->nfunc)))
+      return false;
+   for (unsigned i = 0; i < c->nfunc; i++) {
+      c->functions[i] = isim_cs_u32(p + 4 * i);
+      if (!c->functions[i] || (c->functions[i] & 1) || c->functions[i] >= body)
+         return false;
+   }
+   for (unsigned i = 0; i < c->npatch; i++) {
+      if (!(p = isim_cs_take(r, 38)))
+         return false;
+      struct isim_compute_patch *e = &c->patches[i];
+      e->at = isim_cs_u32(p);
+      e->high = p[4];
+      e->index = p[5];
+      memcpy(e->bits, p + 6, 32);
+      if (e->high > 1 || (e->high ? e->index != ISIM_CS_PATCH_HIGH_INDEX : e->index >= c->nfunc) ||
+          (e->at & 1) || e->at >= body || body - e->at < 16)
+         return false;
+      uint64_t seen[2] = {0};
+      for (unsigned b = 0; b < 32; b++) {
+         if (e->bits[b] >= 128 || (seen[e->bits[b] / 64] & BITFIELD64_BIT(e->bits[b] % 64)))
+            return false;
+         seen[e->bits[b] / 64] |= BITFIELD64_BIT(e->bits[b] % 64);
+      }
+   }
+   if (r->left)
+      return false;
+
+   /* The directory and exactly one index slot per table. */
+   bool directory = false;
+   unsigned slots = 0;
+   for (unsigned i = 0; i < c->nptr; i++) {
+      const int k = isim_cs_table_slot(c->pointers[i].source);
+      directory |= c->pointers[i].source == ISIM_CS_DIRECTORY;
+      if (k >= c->ntables)
+         return false;
+      if (k >= 0)
+         slots |= 1u << k;
+   }
+   return directory && slots == BITFIELD_MASK(c->ntables);
+}
+
+static uint32_t
+isim_cs_patch_value(const struct isim_compute_patch *e, const uint8_t *code)
+{
+   uint32_t v = 0;
+   for (unsigned b = 0; b < 32; b++)
+      v |= (uint32_t)((code[e->at + e->bits[b] / 8] >> (e->bits[b] % 8)) & 1) << b;
+   return v;
+}
+
+/* Write each callee's address, base + offset, into the body's relocated
+ * immediates. The worker left the offset in each low half and 0 in each
+ * high half: check that first, so a patch never lands on anything else. */
+static bool
+isim_cs_relocate(const struct isim_compute *c, uint8_t *body, uint64_t base)
+{
+   const uint32_t size = c->size - c->entry;
+   if (!base || (base >> 32) != ((base + size - 1) >> 32))
+      return false;
+   for (unsigned i = 0; i < c->npatch; i++) {
+      const struct isim_compute_patch *e = &c->patches[i];
+      const uint32_t old = e->high ? 0 : c->functions[e->index];
+      const uint32_t value = e->high ? (uint32_t)(base >> 32)
+                                     : (uint32_t)(base + c->functions[e->index]);
+      if (isim_cs_patch_value(e, body) != old)
+         return false;
+      for (unsigned b = 0; b < 32; b++) {
+         uint8_t *byte = &body[e->at + e->bits[b] / 8];
+         const uint8_t bit = 1u << (e->bits[b] % 8);
+         *byte = (value >> b) & 1 ? (*byte | bit) : (*byte & ~bit);
+      }
+   }
+   return true;
+}
+
 static bool
 isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
                     struct isim_compute *c)
@@ -100,19 +199,34 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
    c->nconst = h[92];
    c->ntg = h[93];
 
-   if (isim_cs_u16(h + 82) || !c->size || c->size > (1u << 20) ||
+   /* Header bytes 82..84: a ray-tracing kernel's SCS driver bytes, zero
+    * otherwise. ISIM_CS_FLAG_LINKED: an ISF1 trailer of linked functions
+    * follows the recipe; a ray-tracing kernel has none (compute.py encode). */
+   const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
+   const bool linked = c->flags & ISIM_CS_FLAG_LINKED;
+   c->rt_driver_bytes = isim_cs_u16(h + 82);
+   /* G17S: only Apple's compact intersector<> kernels (rt_layout.md "g17s"). */
+   const bool rt_m5 = chip == AGX_CHIP_G17S;
+   if (rt != !!c->rt_driver_bytes || (rt && linked) ||
+       c->rt_driver_bytes > (rt_m5 ? ISIM_CS_RT_M5_DRIVER_BYTES : ISIM_CS_RT_DRIVER_BYTES) ||
+       (c->rt_driver_bytes > ISIM_CS_RT_COMPACT_BYTES &&
+        c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES &&
+        c->rt_driver_bytes != ISIM_CS_RT_QUERY_BYTES) ||
+       (rt && ((!agx_chip_gen1_rt(chip) && !rt_m5) ||
+               c->table_bytes < ISIM_CS_RT_TABLE_BYTES)))
+      return false;
+   if (!c->size || c->size > (1u << 20) ||
        ((c->size | c->entry | c->pre_size | c->uniforms) & 1) ||
-       c->entry >= c->size || c->pre_size > c->entry ||
-       !c->entry != !c->pre_size || !c->pre_size != !c->pre_gprs ||
+       c->entry >= c->size || c->pre_size > c->entry || !c->pre_size != !c->pre_gprs ||
        !c->gprs || c->gprs > 256 || c->pre_gprs > 256 || c->uniforms > 512 ||
        (c->scratch & 3) || c->scratch > 262140 || c->pre_scratch > 4096 ||
        c->shared > 32768 || !c->max_threads || c->max_threads > 1024 ||
        c->max_threads > agx_occupancy_for_register_count(c->gprs).max_threads ||
-       (c->flags & ~0xf) || c->nbuf > 31 || c->ntex > ISIM_CS_MAX_WORDS ||
+       (c->flags & ~0x7f) || c->nbuf > 31 || c->ntex > ISIM_CS_MAX_WORDS ||
        c->nsmp > 16 || c->nword > 16 ||
        c->nsmp + c->nword > ISIM_CS_MAX_SAMPLERS ||
        c->nptr > ISIM_CS_MAX_POINTERS || c->nrange > ISIM_CS_MAX_RANGES ||
-       c->nconst > 31 || c->ntg > 31 || (c->table_bytes & 7) ||
+       c->nconst > ISIM_CS_MAX_CONSTANTS || c->ntg > 31 || (c->table_bytes & 7) ||
        (c->block_bytes & 3) || c->block_bytes > 1024)
       return false;
 
@@ -122,15 +236,17 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
    for (unsigned i = 0; i < c->nbuf; i++) {
       c->buffers[i] = (struct isim_compute_resource){p[2 * i], p[2 * i + 1]};
       if (c->buffers[i].slot >= 31 || (i && c->buffers[i].slot <= c->buffers[i - 1].slot) ||
-          !(c->buffers[i].access & ISIM_CS_ACCESS_READ) || (c->buffers[i].access & ~7))
+          !(c->buffers[i].access & ISIM_CS_ACCESS_READ) || (c->buffers[i].access & ~15))
          return false;
       c->nbounds += !!(c->buffers[i].access & ISIM_CS_ACCESS_BOUNDS);
+      c->nstrides += !!(c->buffers[i].access & ISIM_CS_ACCESS_STRIDE);
    }
    p += 2 * c->nbuf;
    for (unsigned i = 0; i < c->ntex; i++) {
       c->textures[i] = (struct isim_compute_resource){p[2 * i], p[2 * i + 1]};
+      const unsigned a = c->textures[i].access;
       if (c->textures[i].slot >= 128 || (i && c->textures[i].slot <= c->textures[i - 1].slot) ||
-          !c->textures[i].access || c->textures[i].access > 3)
+          !a || a > 7 || ((a & ISIM_CS_ACCESS_HEAP_WRITE) && !(a & ISIM_CS_ACCESS_WRITE)))
          return false;
    }
    if (!(p = isim_cs_take(&r, c->nsmp)))
@@ -140,8 +256,11 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
       if (p[i] >= 16 || (i && p[i] <= p[i - 1]))
          return false;
    }
-   c->words = c->nbuf + c->nbounds + c->ntex + c->nsmp;
-   if (c->words > ISIM_CS_MAX_WORDS || !(p = isim_cs_take(&r, 8 * c->nword)))
+   const bool stage_in = c->flags & ISIM_CS_FLAG_STAGE_IN;
+   c->words = c->nbuf + c->nbounds + c->ntex + c->nsmp +
+              (stage_in ? ISIM_CS_STAGE_IN_WORDS : 0) + c->nstrides;
+   if (c->words > ISIM_CS_MAX_WORDS || (c->nstrides && !stage_in) ||
+       !(p = isim_cs_take(&r, 8 * c->nword)))
       return false;
    for (unsigned i = 0; i < c->nword; i++)
       c->constexprs[i] = isim_cs_u64(p + 8 * i);
@@ -160,9 +279,13 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
       return false;
    if (!c->table_bytes && (c->table_start || c->nptr))
       return false;
-   bool written = false;
-   for (unsigned i = 0; i < c->ntex; i++)
-      written |= !!(c->textures[i].access & ISIM_CS_ACCESS_WRITE);
+   bool written = false, heap_writes = false;
+   for (unsigned i = 0; i < c->ntex; i++) {
+      written |= c->textures[i].access == ISIM_CS_ACCESS_WRITE ||
+                 c->textures[i].access == (ISIM_CS_ACCESS_READ | ISIM_CS_ACCESS_WRITE);
+      heap_writes |= !!(c->textures[i].access & ISIM_CS_ACCESS_HEAP_WRITE);
+   }
+   bool heap = false, reads_region = false;
    for (unsigned i = 0; i < c->nptr; i++) {
       if (!(p = isim_cs_take(&r, 4)))
          return false;
@@ -170,14 +293,39 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
       *e = (struct isim_compute_pointer){p[0], p[3], isim_cs_u16(p + 1)};
       const struct isim_compute_resource *b = isim_cs_buffer(c, e->source);
       bool ok;
-      switch (e->source) {
+      /* A kernel with linked functions has no texture heap (the worker
+       * refuses one), so its context sources mean the function call context;
+       * every other kernel keeps the heap meanings. */
+      const bool context = linked && (e->source == ISIM_CS_DIRECTORY ||
+                                      isim_cs_table_slot(e->source) >= 0);
+      switch (context ? ~0u : e->source) {
+      case ~0u:
+         ok = !e->flags;
+         break;
       case ISIM_CS_GRID_A:
       case ISIM_CS_GRID_B:
       case ISIM_CS_DIVIDE:
          ok = !e->flags;
          break;
+      case ISIM_CS_STAGE_IN:
+         ok = !e->flags && stage_in;
+         reads_region = true;
+         break;
       case ISIM_CS_TEXTURES:
          ok = !e->flags && c->ntex;
+         break;
+      /* The Metal heaps of set 1 (hk_isim_heaps.h): bound textures name
+       * their entries with ImageHeapIndex constants, bindless ones with
+       * their resource IDs from argument buffers. */
+      case ISIM_CS_HEAP_TEXTURES:
+      case ISIM_CS_HEAP_INFO:
+      case ISIM_CS_HEAP_SAMPLERS:
+         ok = !e->flags;
+         heap = true;
+         break;
+      case ISIM_CS_HEAP_IMAGES: /* written: Apple marks it so */
+         ok = e->flags == 1;
+         heap = true;
          break;
       case ISIM_CS_IMAGES:
          ok = e->flags == 1 && written;
@@ -185,11 +333,15 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
       case ISIM_CS_SAMPLERS:
          ok = !e->flags && c->nsmp + c->nword;
          break;
+      case ISIM_CS_CALL_RECORD:
+         ok = !e->flags;
+         break;
       default:
          ok = b && e->flags == !!(b->access & ISIM_CS_ACCESS_WRITE);
          break;
       }
-      if (!ok || (e->offset & 7) || e->offset + 8 > c->table_bytes)
+      if (!ok || (e->offset & 7) || e->offset + 8 > c->table_bytes ||
+          (rt && e->offset < ISIM_CS_RT_TABLE_BYTES))
          return false;
       for (unsigned j = 0; j < i; j++) {
          if (c->pointers[j].offset == e->offset || c->pointers[j].source == e->source)
@@ -197,6 +349,7 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
       }
    }
 
+   unsigned rt_loads = 0;
    for (unsigned i = 0; i < c->nrange; i++) {
       if (!(p = isim_cs_take(&r, 10)))
          return false;
@@ -217,40 +370,88 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
          c->literal_bytes += n;
       } else if (e->kind == ISIM_CS_RANGE_LOAD) {
          const struct isim_compute_resource *b = isim_cs_buffer(c, e->source);
-         if ((e->offset & 3) || e->offset > (1u << 30) ||
-             !(e->source == ISIM_CS_GRID_A || e->source == ISIM_CS_GRID_B ||
+         const unsigned bit = e->source == ISIM_CS_RT_REQUEST ? 1 :
+                              e->source == ISIM_CS_RT_SCALAR ? 2 : 0;
+         const bool region = e->source == ISIM_CS_STAGE_IN;
+         if (bit) {
+            /* Once each, whole: the request word and the scalar. */
+            if (!rt || e->offset || (rt_loads & bit) ||
+                e->count != (bit == 1 ? 4 : 2))
+               return false;
+            rt_loads |= bit;
+         } else if ((e->offset & 3) || e->offset > (1u << 30) ||
+             (region && (!stage_in || e->offset + 2 * e->count > ISIM_CS_STAGE_IN_BYTES)) ||
+             !(e->source == ISIM_CS_GRID_A || e->source == ISIM_CS_GRID_B || region ||
                (b && (b->access & ISIM_CS_ACCESS_BOUNDS))))
             return false;
+         reads_region |= region;
       } else if (e->kind != ISIM_CS_RANGE_CONSTANTS || e->source ||
                  e->offset + 2 * e->count > c->block_bytes) {
          return false;
       }
    }
-   if (c->nrange + !!c->table_bytes > ISIM_CS_MAX_RANGES)
+   /* A primitive intersection_query builds the request in registers.
+    * A missing slot 50 on an intersector can mean a user function table.
+    * The region is pushed exactly for a recipe that reads it. */
+   if (c->nrange + !!c->table_bytes > ISIM_CS_MAX_RANGES || reads_region != stage_in ||
+       (rt && rt_loads != (c->rt_driver_bytes == ISIM_CS_RT_QUERY_BYTES ? 2 : 3)))
       return false;
    for (unsigned i = 0; i < c->uniforms; i++) {
       if ((c->live[i / 64] & BITFIELD64_BIT(i % 64)) && !used[i])
          return false;
    }
 
+   unsigned indexed = 0, strided = 0;
    for (unsigned i = 0; i < c->nconst; i++) {
       if (!(p = isim_cs_take(&r, 4)))
          return false;
       struct isim_compute_constant *e = &c->constants[i];
       *e = (struct isim_compute_constant){p[0], p[1], isim_cs_u16(p + 2)};
-      if (e->type != ISIM_CS_LOCAL_ARGUMENT_OFFSET || e->index >= 31 ||
-          (e->offset & 3) || e->offset + 4 > c->block_bytes)
+      if ((e->offset & 3) || e->offset + 4 > c->block_bytes)
          return false;
+      if (e->type == ISIM_CS_IMAGE_HEAP_INDEX) {
+         /* Every texture has its index, and a texture is named once. */
+         bool found = e->index == ISIM_CS_HEAP_EXTRA;
+         for (unsigned t = 0; t < c->ntex; t++)
+            found |= c->textures[t].slot == e->index;
+         if (!found || !heap)
+            return false;
+         indexed += e->index != ISIM_CS_HEAP_EXTRA;
+      } else if (e->type == ISIM_CS_ATTRIBUTE_STRIDE) {
+         /* Names a buffer with a pushed stride: each such buffer once. */
+         const struct isim_compute_resource *b = e->index < 31 ? isim_cs_buffer(c, e->index) : NULL;
+         if (!b || !(b->access & ISIM_CS_ACCESS_STRIDE))
+            return false;
+         strided++;
+      } else if (e->type != ISIM_CS_LOCAL_ARGUMENT_OFFSET || e->index >= 31) {
+         return false;
+      }
+      for (unsigned j = 0; j < i; j++) {
+         if (c->constants[j].offset == e->offset ||
+             (c->constants[j].type == e->type && c->constants[j].index == e->index))
+            return false;
+      }
    }
-   if (!(p = isim_cs_take(&r, c->ntg)) || r.left)
+   /* Linked kernels: 43/46/47/49 are the function call context, so no
+    * texture, sampler or heap of any kind may be live (modern-argbuf owns
+    * those sources everywhere else). */
+   if (linked && (heap || heap_writes || indexed || c->ntex || c->nsmp || c->nword))
+      return false;
+   /* The heap names every texture; heap writes need it. */
+   if ((heap ? indexed != c->ntex : heap_writes) || strided != c->nstrides)
+      return false;
+   if (!(p = isim_cs_take(&r, c->ntg)))
       return false;
    for (unsigned i = 0; i < c->ntg; i++) {
       c->threadgroups[i] = p[i];
       if (p[i] >= 31 || (i && p[i] <= p[i - 1]))
          return false;
    }
+   if (linked ? !isim_decode_functions(&r, c) : r.left != 0)
+      return false;
    for (unsigned i = 0; i < c->nconst; i++) {
-      if (!memchr(c->threadgroups, c->constants[i].index, c->ntg))
+      if (c->constants[i].type == ISIM_CS_LOCAL_ARGUMENT_OFFSET &&
+          !memchr(c->threadgroups, c->constants[i].index, c->ntg))
          return false;
    }
    bool block = false;
@@ -298,17 +499,15 @@ isim_register_compute(struct isim_compute *c)
    return id;
 }
 
-PUBLIC VkResult
-isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
-                    const void *text, size_t size, const uint32_t local[3],
-                    const uint32_t *lengths, uint32_t length_count,
-                    VkPipeline *out);
-
-PUBLIC VkResult
-isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
-                    const void *text, size_t size, const uint32_t local[3],
-                    const uint32_t *lengths, uint32_t length_count,
-                    VkPipeline *out)
+/* base: where the callees run. 0 uploads them with this pipeline and
+ * returns their address; a variant passes its first pipeline's base, which
+ * must outlive it, so every variant calls the same code a table names. */
+static VkResult
+isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_size,
+                         const void *text, size_t size, const uint32_t local[3],
+                         const uint32_t *lengths, uint32_t length_count,
+                         uint64_t *base, uint64_t *functions, uint32_t function_count,
+                         VkPipeline *out)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
    const enum agx_chip chip = dev->dev.chip;
@@ -322,7 +521,8 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
    VkResult result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    void *owned = NULL;
    if (!isim_decode_compute(chip, recipe, recipe_size, c) || size != c->size ||
-       length_count != c->ntg)
+       length_count != c->ntg || !base != !c->nfunc ||
+       (c->nfunc && (function_count != c->nfunc || !functions)))
       goto out;
 
    /* Authenticate a private copy, never memory the caller can change. */
@@ -335,6 +535,10 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
    blake3_hash digest;
    _mesa_blake3_compute(owned, size, digest);
    if (memcmp(digest, c->digest, sizeof(digest)))
+      goto out;
+   /* A variant relocates before upload; a first pipeline once it knows
+    * where its code lives, before anything can run or link it. */
+   if (c->nfunc && *base && !isim_cs_relocate(c, (uint8_t *)owned + c->entry, *base))
       goto out;
 
    const struct vk_properties *limits = &dev->vk.physical->properties;
@@ -360,6 +564,63 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
    if (shared > limits->maxComputeSharedMemorySize)
       goto unsupported;
 
+   /* This choice drives the SCS parameters, the runtime words and the kick.
+    * The payload variant within that allocation comes from intersect_ray.
+    * Either kernel contract Borealis' own compute ray queries use works
+    * (with or without per-kick resources).
+    *
+    * G17S (AGX3C) kernels use Apple's RIA3 runtime on the M5 intersector:
+    * the device's SCS layout, the runtime words of hk_m5_rq_apple_words(),
+    * AS IDs of the M5 AS table (hk_m5_as_id_at()), and the intersection
+    * table whose programs keep RIA3's ray-packet layout
+    * (hk_m5_rt_build_apple_tri_program(), rt_layout.md "g17s"). The layout
+    * must give each thread the driver bytes the kernel declares.
+    *
+    * agx_compute_ray_query(): drm/aurora takes the compute SCS layout and
+    * intersection tables only with DRM_AURORA_FEAT_COMPUTE_RAY_QUERY; without
+    * it every kick of this kernel would be refused at submit. */
+   const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
+   const bool compact = rt && c->rt_driver_bytes <= ISIM_CS_RT_COMPACT_BYTES;
+   if (rt && chip == AGX_CHIP_G17S) {
+      if (!agx_compute_ray_query(&dev->dev) || !dev->m5_rt.enabled || !dev->m5_rt.apple_pool ||
+          !dev->m5_native_as || dev->m5_rt.layout.driver_B < c->rt_driver_bytes) {
+         mesa_loge("isim: ray-tracing kernel refused on M5: kernel compute ray query %d, "
+                   "M5 ray tracing %d, Apple table %d, M5 AS %d, %u of %u SCS driver bytes",
+                   agx_compute_ray_query(&dev->dev), dev->m5_rt.enabled,
+                   dev->m5_rt.apple_pool != NULL, dev->m5_native_as,
+                   (unsigned)c->rt_driver_bytes, (unsigned)dev->m5_rt.layout.driver_B);
+         goto unsupported;
+      }
+   } else if (rt && chip != AGX_CHIP_G17P) {
+      /* G15S/G16G: Borealis' own compute ray queries work on these kernels,
+       * but every Apple-kernel ray-tracing case of rt-3 recovered the GPU:
+       * the import is wrong there (rt_layout.md, "Hardware status"). */
+      mesa_loge("isim: ray-tracing kernel refused on %s: Apple ray-query import unverified on this GPU",
+                chip == AGX_CHIP_G15S ? "g15s" : chip == AGX_CHIP_G16G ? "g16g" : "GEN1");
+      goto unsupported;
+   } else if (rt && c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES) {
+      /* Only Apple's static instance intersector has exact pixels on G17P
+       * hardware (rt-5). With a triangle acceleration structure as the root
+       * (compact intersectors, primitive queries) every ray missed. */
+      mesa_loge("isim: ray-tracing kernel refused on g17p: triangle-leaf hit protocol unverified "
+                "(rt_layout.md), %u SCS driver bytes", (unsigned)c->rt_driver_bytes);
+      goto unsupported;
+   } else if (rt &&
+       (!agx_compute_ray_query(&dev->dev) || !dev->gen1_native_rq || !dev->gen1_rq_instances ||
+        (compact ? !dev->gen1_rq_compact_state :
+                   (!dev->gen1_rq_candidates || !dev->gen1_rq_state)) ||
+        (hk_gen1_ray_query_scs_layout_for(dev, !compact) >> 48) < c->rt_driver_bytes)) {
+      mesa_loge("isim: ray-tracing kernel refused: kernel compute ray query %d, native ray "
+                "query %d (kernel ray-query features %d, resources %d), %s state %d, "
+                "%u SCS driver bytes",
+                agx_compute_ray_query(&dev->dev), dev->gen1_native_rq,
+                hk_g17p_rt_enabled(&dev->dev),
+                hk_gen1_rq_resources(&dev->dev), compact ? "compact" : "candidate",
+                compact ? dev->gen1_rq_compact_state != NULL : dev->gen1_rq_state != NULL,
+                (unsigned)c->rt_driver_bytes);
+      goto unsupported;
+   }
+
    const unsigned id = isim_register_compute(c);
    if (!id) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -374,19 +635,35 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
       goto out;
    }
 
-   bool reads = false, storage = false;
+   bool reads = false, storage = false, heap_writes = false, texels = false;
    for (unsigned i = 0; i < c->ntex; i++) {
       reads |= !!(c->textures[i].access & ISIM_CS_ACCESS_READ);
-      storage |= c->textures[i].access == (ISIM_CS_ACCESS_READ | ISIM_CS_ACCESS_WRITE);
+      storage |= (c->textures[i].access & 3) == (ISIM_CS_ACCESS_READ | ISIM_CS_ACCESS_WRITE) ||
+                 (c->textures[i].access & ISIM_CS_ACCESS_HEAP_WRITE);
    }
+   /* Bindless textures are in no texture list: the heaps they come from
+    * say what the kernel does with images, for barriers and flushes. */
+   for (unsigned i = 0; i < c->nptr; i++) {
+      reads |= c->pointers[i].source == ISIM_CS_HEAP_TEXTURES;
+      heap_writes |= c->pointers[i].source == ISIM_CS_HEAP_IMAGES;
+      texels |= c->pointers[i].source == ISIM_CS_HEAP_INFO;
+   }
+   storage |= heap_writes;
+   /* Apple's metadata marks only the buffer slots a kernel stores through.
+    * Any buffer may hold a GPU address the kernel loads and stores through
+    * (an argument buffer's pointers, as a uniform range or in main), which no
+    * field records, so a kernel that reads one may write memory whatever a
+    * recipe made before compute.py set ISIM_CS_FLAG_WRITES for it says. */
    struct hk_shader *s = &obj->variants[0];
    s->info = (struct hk_shader_info){
       .stage = stage, .set_count = 2, .isim_compute = id,
       .reads_external_memory = true,
-      .writes_external_memory = !!(c->flags & ISIM_CS_FLAG_WRITES),
+      .writes_external_memory = !!(c->flags & ISIM_CS_FLAG_WRITES) || heap_writes || c->nbuf,
       .reads_images = reads, .reads_storage_images = storage,
-      .writes_images = !!(c->flags & ISIM_CS_FLAG_WRITES_IMAGES),
+      .writes_images = !!(c->flags & ISIM_CS_FLAG_WRITES_IMAGES) || heap_writes,
+      .reads_texel_buffers = texels,
       .agx3_root_reads = HK_ROOT_READS_PUSH,
+      .agx3b_gen1_rq_compact = compact,
       .agx3_push_read_dwords = c->words == 32 ? UINT64_MAX
                                               : BITFIELD64_MASK(2 * c->words),
    };
@@ -398,6 +675,8 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
       .agx3_staging_known = true, .agx3_staging_halfs = c->staging,
       .push_count = c->uniforms, .local_size = shared,
       .uses_matrix16 = !!(c->flags & ISIM_CS_FLAG_MATRIX),
+      .uses_ray_traversal = !!(c->flags & ISIM_CS_FLAG_RAY_TRACING),
+      .ray_traversal_depth_nonzero = !!(c->flags & ISIM_CS_FLAG_RAY_TRACING),
    };
    result = hk_init_link_ht(s, stage);
    if (result != VK_SUCCESS)
@@ -432,6 +711,22 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
    result = hk_upload_shader(dev, s);
    if (result != VK_SUCCESS)
       goto fail;
+   if (c->nfunc && !*base) {
+      /* The constant program keeps the whole text in s->bo: callees run
+       * there, at fixed addresses, whatever body a dispatch links. */
+      uint8_t *mapped = s->bo ? agx_bo_map(s->bo) : NULL;
+      if (!mapped || !isim_cs_relocate(c, (uint8_t *)s->b.binary + c->entry,
+                                       hk_shader_code_va(s) + c->entry)) {
+         result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+         goto fail;
+      }
+      memcpy(mapped + s->bo_offset + c->entry, (const uint8_t *)s->b.binary + c->entry,
+             size - c->entry);
+      const uint64_t va = hk_shader_code_va(s) + c->entry;
+      *base = va;
+   }
+   for (unsigned i = 0; i < c->nfunc; i++)
+      functions[i] = *base + c->functions[i];
    s->compiled = true;
    /* Variants of one kernel differ in shape and memory, not in code. */
    struct mesa_blake3 key_ctx;
@@ -440,6 +735,8 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
    _mesa_blake3_update(&key_ctx, digest, sizeof(digest));
    _mesa_blake3_update(&key_ctx, local, 3 * sizeof(local[0]));
    _mesa_blake3_update(&key_ctx, &id, sizeof(id));
+   if (c->nfunc)
+      _mesa_blake3_update(&key_ctx, base, sizeof(*base));
    _mesa_blake3_final(&key_ctx, key);
    vk_shader_init_cache_obj(&dev->vk, &obj->vk, key, sizeof(key));
    result = vk_create_imported_compute_pipeline(&dev->vk, &obj->vk, out);
@@ -455,6 +752,64 @@ out:
    free(owned);
    free(c);
    return result;
+}
+
+/* MTLAccelerationStructure.gpuResourceID: the id of the structure at
+ * address (its VkDeviceAddress) in the AS table Apple's compiled code indexes,
+ * or 0 where that code cannot reach it (no such structure, or one without an
+ * aligned image: 16 KiB on GEN1, 1024 bytes on M5). */
+PUBLIC uint32_t
+isim_acceleration_structure_id(VkDevice device, uint64_t address);
+
+PUBLIC uint32_t
+isim_acceleration_structure_id(VkDevice device, uint64_t address)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   const uint32_t id = !dev ? 0
+                       : dev->m5_native_as ? hk_m5_as_id_at(dev, address)
+                                           : hk_gen1_as_id_at(dev, address);
+   return id == UINT32_MAX ? 0 : id;
+}
+
+PUBLIC VkResult
+isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
+                    const void *text, size_t size, const uint32_t local[3],
+                    const uint32_t *lengths, uint32_t length_count,
+                    VkPipeline *out);
+
+PUBLIC VkResult
+isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
+                    const void *text, size_t size, const uint32_t local[3],
+                    const uint32_t *lengths, uint32_t length_count,
+                    VkPipeline *out)
+{
+   return isim_create_compute_impl(device, recipe, recipe_size, text, size, local,
+                                   lengths, length_count, NULL, NULL, 0, out);
+}
+
+/* A kernel with linked functions. *base is 0 for the first pipeline of a
+ * pipeline state and returns where its callees live; later variants pass
+ * it back. functions receives each linked function's address in request
+ * order: the value a visible function table entry holds. */
+PUBLIC VkResult
+isim_create_compute_linked(VkDevice device, const uint8_t *recipe, size_t recipe_size,
+                           const void *text, size_t size, const uint32_t local[3],
+                           const uint32_t *lengths, uint32_t length_count,
+                           uint64_t *base, uint64_t *functions, uint32_t function_count,
+                           VkPipeline *out);
+
+PUBLIC VkResult
+isim_create_compute_linked(VkDevice device, const uint8_t *recipe, size_t recipe_size,
+                           const void *text, size_t size, const uint32_t local[3],
+                           const uint32_t *lengths, uint32_t length_count,
+                           uint64_t *base, uint64_t *functions, uint32_t function_count,
+                           VkPipeline *out)
+{
+   if (!base || !functions || !function_count)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   return isim_create_compute_impl(device, recipe, recipe_size, text, size, local,
+                                   lengths, length_count, base, functions,
+                                   function_count, out);
 }
 
 /* Metal dispatchThreads: an exact grid, with partial threadgroups at its far
