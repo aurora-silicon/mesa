@@ -1,7 +1,7 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * Native G17P ray-tracing state follows the logical device's enabled
+ * Native GEN1 ray-tracing state follows the logical device's enabled
  * features. The kernel-facing VA, BO and bind calls are replaced; the
  * production device-state initialization and shader cache key run as in the
  * driver. No DRM device or GPU is used.
@@ -312,9 +312,8 @@ test_each_feature_requests_native_state(void)
    fail_code_alias = false;
 }
 
-/* The first pool is Vulkan's. Apple profile 0 reuses its compact
- * triangle program. Profiles 1 and 5 use private compact and candidate
- * entries respectively, with the same control words as the native ones. */
+/* The first pool is Vulkan's. Apple uses private entries in the matching
+ * profile slots and inherits controls from the instance-capable profiles. */
 static void
 check_intersection_pools(const uint8_t *tables)
 {
@@ -322,27 +321,57 @@ check_intersection_pools(const uint8_t *tables)
    agx3_rt_gen1_runtime_ift(native);
    T("native pool unchanged", !memcmp(tables, native, sizeof(native)));
    const uint8_t *apple = tables + sizeof(native);
-   const unsigned profile[] = {0, 1, 5};
-   const unsigned source[] = {1, 1, 6};
-   for (unsigned i = 0; i < ARRAY_SIZE(profile); ++i) {
-      const unsigned dst = (1 + profile[i]) * 128 + 2 * 16;
-      const unsigned src = (1 + source[i]) * 128 + 2 * 16;
+
+   /* Match the native slot and control word, including the instance push
+    * and restore callbacks needed by static Metal instances. */
+   static const struct {
+      unsigned family, position, profile, source;
+   } entries[] = {
+      {1, 2, 0, 1}, /* primitive triangle */
+      {1, 2, 1, 1}, /* instanced triangle */
+      {1, 2, 5, 6}, /* primitive query */
+      {73, 0, 1, 1}, /* instance push */
+      {89, 2, 1, 1}, /* instance restore */
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(entries); ++i) {
+      const unsigned base = entries[i].family * 128 + entries[i].position * 16;
+      const unsigned dst = base + entries[i].profile * 128;
+      const unsigned src = base + entries[i].source * 128;
       uint64_t va;
-      memcpy(&va, native + src, sizeof(va));
-      if (profile[i] != 0)
-         va += AGX3_RT_GEN1_ENTRY_MAX_SIZE;
-      T("Apple triangle entry", !memcmp(apple + dst, &va, sizeof(va)));
-      T("Apple triangle control", !memcmp(apple + dst + 8, native + src + 8, 8));
+      memcpy(&va, native + dst, sizeof(va));
+      va += AGX3_RT_GEN1_ENTRY_MAX_SIZE;
+      T("Apple callback entry", !memcmp(apple + dst, &va, sizeof(va)));
+      T("Apple callback control", !memcmp(apple + dst + 8, native + src + 8, 8));
    }
+}
+
+/* The imported kernel and the callbacks both use the section ends in
+ * the cached state. Check the actual parameter words for every GEN1 chip,
+ * independently of the launch template in test-hk-gen1-query-state. */
+static void
+check_scs_parameters(const struct agx_bo *state, uint64_t layout)
+{
+   const uint32_t threads = 96 * 32;
+   const uint32_t stack_end = 0x58000 + threads * 112 * 8;
+   const uint32_t driver_bytes = threads * (layout >> 48);
+   const uint32_t end = stack_end + driver_bytes;
+   const uint32_t expected[12] = {
+      0, 0x6f, end, end, (uint32_t)layout, (uint32_t)(layout >> 32),
+      stack_end, 0, 0, 0, driver_bytes, 0,
+   };
+   T("GEN1 SCS parameters",
+     state && state->size >= end &&
+        !memcmp((const uint8_t *)state->_map + 0x4000, expected, sizeof(expected)));
 }
 
 /* With ray tracing enabled, initialization creates the full native state,
  * exactly as every G17P device with a capable kernel used to. */
 static void
-test_device_with_rt(const char *name, const struct vk_features *features)
+test_device_with_rt(const char *name, enum agx_chip chip,
+                    const struct vk_features *features)
 {
    reset_counts();
-   struct hk_device *dev = new_device(AGX_CHIP_G17P, rt_kernel, features);
+   struct hk_device *dev = new_device(chip, rt_kernel, features);
    const VkResult result = hk_device_init_accel_struct_state(dev);
    char what[160];
    snprintf(what, sizeof(what), "%s: init succeeds", name);
@@ -351,6 +380,8 @@ test_device_with_rt(const char *name, const struct vk_features *features)
    T(what, dev->g17p_native_as && dev->gen1_native_rq &&
               dev->gen1_rq_instances && dev->gen1_rq_candidates &&
               dev->gen1_native_fragment_rq && dev->gen1_native_graphics_rq);
+   snprintf(what, sizeof(what), "%s: leaf record order", name);
+   T(what, dev->gen1_records_first == (chip == AGX_CHIP_G15S));
    snprintf(what, sizeof(what), "%s: candidate and compact SCS layouts", name);
    T(what, hk_gen1_ray_query_scs_layout(dev) ==
               UINT64_C(0x0130000060010070) &&
@@ -368,6 +399,10 @@ test_device_with_rt(const char *name, const struct vk_features *features)
               dev->gen1_as_lock_ready &&
               dev->gen1_vertex_directory && dev->gen1_as_metadata &&
               dev->gen1_as_addresses);
+   check_scs_parameters(dev->gen1_rq_state,
+                        hk_gen1_ray_query_scs_layout_for(dev, true));
+   check_scs_parameters(dev->gen1_rq_compact_state,
+                        hk_gen1_ray_query_scs_layout_for(dev, false));
    if (dev->gen1_rq_ift && dev->gen1_rq_ift->size == 2 * AGX3_RT_GEN1_IFT_BYTES)
       check_intersection_pools(dev->gen1_rq_ift->_map);
    else
@@ -544,20 +579,23 @@ main(void)
 
    test_each_feature_requests_native_state();
 
-   test_device_with_rt("ray query", &rq);
+   test_device_with_rt("G15S ray query", AGX_CHIP_G15S, &rq);
+   test_device_with_rt("G16G ray query", AGX_CHIP_G16G, &rq);
+   test_device_with_rt("G17P ray query", AGX_CHIP_G17P, &rq);
    struct vk_features as =
       only(offsetof(struct vk_features, accelerationStructure));
-   test_device_with_rt("acceleration structure", &as);
+   test_device_with_rt("acceleration structure", AGX_CHIP_G17P, &as);
    struct vk_features pipeline =
       only(offsetof(struct vk_features, rayTracingPipeline));
-   test_device_with_rt("ray tracing pipeline", &pipeline);
+   test_device_with_rt("ray tracing pipeline", AGX_CHIP_G17P, &pipeline);
    struct vk_features ordinary_rq = ordinary;
    ordinary_rq.rayQuery = true;
    ordinary_rq.accelerationStructure = true;
-   test_device_with_rt("ordinary features with ray query", &ordinary_rq);
+   test_device_with_rt("ordinary features with ray query", AGX_CHIP_G17P, &ordinary_rq);
 
    setenv("ASAHI_G17P_RT_DISABLE", "1", 1);
-   test_device_with_rt("ray query ignores the retired environment opt-out", &rq);
+   test_device_with_rt("ray query ignores the retired environment opt-out",
+                       AGX_CHIP_G17P, &rq);
    unsetenv("ASAHI_G17P_RT_DISABLE");
 
    test_concurrent_device_init(&rq);

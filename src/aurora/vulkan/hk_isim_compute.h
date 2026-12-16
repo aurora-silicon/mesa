@@ -618,23 +618,15 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
          goto unsupported;
       }
    } else if (rt && chip == AGX_CHIP_G15S) {
-      /* G15S: every Apple-kernel ray-tracing case of rt-3 recovered the GPU.
-       * The G16G static instance row (rt-6) has no G15S counterpart yet. */
+      /* G15S missed three rays in the static instance test (rt_layout.md). */
       mesa_loge("isim: ray-tracing kernel refused on g15s: Apple ray-query import unverified on this GPU");
-      goto unsupported;
-   } else if (rt && chip == AGX_CHIP_G16G &&
-              c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES) {
-      /* Only the static instance intersector uses the shifted profile 1
-       * callbacks. Keep triangle roots out of this hardware row. */
-      mesa_loge("isim: ray-tracing kernel refused on %s: Apple ray-query import unverified "
-                "for %u SCS driver bytes (rt_layout.md)",
-                "g16g", (unsigned)c->rt_driver_bytes);
       goto unsupported;
    } else if (rt && c->rt_driver_bytes != ISIM_CS_RT_PRIMITIVE_BYTES &&
               c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES &&
               c->rt_driver_bytes != ISIM_CS_RT_QUERY_BYTES) {
-      mesa_loge("isim: ray-tracing kernel refused on g17p: triangle-leaf hit protocol unverified "
-                "(rt_layout.md), %u SCS driver bytes", (unsigned)c->rt_driver_bytes);
+      mesa_loge("isim: ray-tracing kernel refused on %s: triangle-leaf hit protocol unverified "
+                "(rt_layout.md), %u SCS driver bytes",
+                chip == AGX_CHIP_G16G ? "g16g" : "g17p", (unsigned)c->rt_driver_bytes);
       goto unsupported;
    } else if (rt &&
        (!agx_compute_ray_query(&dev->dev) || !dev->gen1_native_rq || !dev->gen1_rq_instances ||
