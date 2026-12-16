@@ -312,9 +312,8 @@ test_each_feature_requests_native_state(void)
    fail_code_alias = false;
 }
 
-/* The first pool is Vulkan's. Apple profile 0 reuses its compact
- * triangle program. Profiles 1 and 5 use private compact and candidate
- * entries respectively, with the same control words as the native ones. */
+/* The first pool is Vulkan's. Apple uses private entries in the matching
+ * profile slots and inherits controls from the instance-capable profiles. */
 static void
 check_intersection_pools(const uint8_t *tables)
 {
@@ -339,9 +338,8 @@ check_intersection_pools(const uint8_t *tables)
       const unsigned dst = base + entries[i].profile * 128;
       const unsigned src = base + entries[i].source * 128;
       uint64_t va;
-      memcpy(&va, native + src, sizeof(va));
-      if (entries[i].profile != 0)
-         va += AGX3_RT_GEN1_ENTRY_MAX_SIZE;
+      memcpy(&va, native + dst, sizeof(va));
+      va += AGX3_RT_GEN1_ENTRY_MAX_SIZE;
       T("Apple callback entry", !memcmp(apple + dst, &va, sizeof(va)));
       T("Apple callback control", !memcmp(apple + dst + 8, native + src + 8, 8));
    }
