@@ -291,15 +291,18 @@ test_g18g_deferred_clear_and_empty_render(void)
       .color = {.float32 = {0.25f, 0.5f, 0.75f, 1.0f}},
    };
 
-   /* 1. AGX2 (G13G) stays off; M5 (G17G/G17S) and G18G defer whole-image clears. */
-   dev.dev.chip = AGX_CHIP_G13G;
+   /* 1. Unknown/unqualified chips stay off; AGX2 (G13G/G14G), M5 (G17G/G17S)
+    * and G18G defer whole-image clears. */
+   dev.dev.chip = AGX_CHIP_UNKNOWN;
    assert(!hk_defer_clear(&cmd, &color_img, VK_IMAGE_ASPECT_COLOR_BIT,
                           &color_val, 1, &color_range));
    assert(cmd.state.deferred_clear_count == 0);
 
-   static const enum agx_chip m5_chips[] = { AGX_CHIP_G17G, AGX_CHIP_G17S };
-   for (unsigned i = 0; i < ARRAY_SIZE(m5_chips); ++i) {
-      dev.dev.chip = m5_chips[i];
+   static const enum agx_chip supported_chips[] = {
+      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G17G, AGX_CHIP_G17S,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(supported_chips); ++i) {
+      dev.dev.chip = supported_chips[i];
       assert(hk_defer_clear(&cmd, &color_img, VK_IMAGE_ASPECT_COLOR_BIT,
                             &color_val, 1, &color_range));
       assert(cmd.state.deferred_clear_count == 1);

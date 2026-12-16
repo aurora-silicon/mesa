@@ -10480,6 +10480,12 @@ hk_drop_deferred_clear_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *vdm_cs)
    hk_cs_recycle_for_cmd(cmd, vdm_cs);
 }
 
+static inline bool
+hk_deferred_clear_chip_supported(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip) || agx_chip_is_agx2(chip);
+}
+
 /* Try to fold an empty clear-only render pass into deferred whole-image clears
  * so a following pass that loads (or re-clears) the attachment absorbs the
  * clear directly as a tilebuffer load-op clear without an extra compute fill
@@ -10492,7 +10498,7 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (!agx_chip_agx3_path(dev->dev.chip) || cmd->in_meta ||
+   if (!hk_deferred_clear_chip_supported(dev->dev.chip) || cmd->in_meta ||
        render->view_mask || render->layer_count != 1 ||
        (render->flags &
         (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
@@ -10916,7 +10922,7 @@ hk_deferred_clear_eligible_ex(struct hk_cmd_buffer *cmd,
       allow_subresource ? (aspects != 0 && (aspects & ~valid_aspects) == 0)
                         : (aspects == valid_aspects);
 
-   return agx_chip_agx3_path(dev->dev.chip) && !cmd->in_meta &&
+   return hk_deferred_clear_chip_supported(dev->dev.chip) && !cmd->in_meta &&
           cmd->vk.pool->queue_family_index < pdev->queue_family_count &&
           (pdev->queue_families[cmd->vk.pool->queue_family_index].queue_flags &
            VK_QUEUE_GRAPHICS_BIT) &&
