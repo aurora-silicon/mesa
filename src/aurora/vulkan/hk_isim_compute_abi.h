@@ -15,6 +15,9 @@ enum isim_compute_source {
    ISIM_CS_GRID_A = 35,   /* uint3 multiplied by GRID_B: threads per grid */
    ISIM_CS_GRID_B = 36,
    ISIM_CS_DIVIDE = 37,   /* {m, s} per threads-per-threadgroup value */
+   ISIM_CS_HEAP_TEXTURES = 42, /* texture descriptors at each heap index */
+   ISIM_CS_HEAP_IMAGES = 43,   /* PBE descriptors at each heap index */
+   ISIM_CS_HEAP_INFO = 46,     /* one 64-bit word at each heap index */
    ISIM_CS_TEXTURES = 44, /* dense texture descriptors */
    ISIM_CS_IMAGES = 45,   /* dense PBE descriptors, same indices */
    ISIM_CS_SAMPLERS = 48, /* bound samplers, then constexpr samplers */
@@ -30,9 +33,15 @@ enum isim_compute_range_kind {
 };
 
 #define ISIM_CS_LOCAL_ARGUMENT_OFFSET 43 /* ConstantType */
+/* ConstantType: a texture slot's heap index, the texture's position in the
+ * recipe. Slot 255 stands for Apple's index 0x400000, which nothing reads. */
+#define ISIM_CS_IMAGE_HEAP_INDEX 93
+#define ISIM_CS_HEAP_EXTRA 255
 #define ISIM_CS_ACCESS_READ 1
 #define ISIM_CS_ACCESS_WRITE 2
-#define ISIM_CS_ACCESS_BOUNDS 4
+#define ISIM_CS_ACCESS_BOUNDS 4 /* buffers */
+/* Textures: written through the heap, by atomics or its PBE table. */
+#define ISIM_CS_ACCESS_HEAP_WRITE 4
 #define ISIM_CS_FLAG_WRITES 1
 #define ISIM_CS_FLAG_MATRIX 2
 #define ISIM_CS_FLAG_WRITES_IMAGES 4
@@ -48,6 +57,7 @@ enum isim_compute_range_kind {
 #define ISIM_CS_MAX_SAMPLERS 32
 #define ISIM_CS_MAX_POINTERS 48
 #define ISIM_CS_LIVE_WORDS 8
+#define ISIM_CS_MAX_CONSTANTS 64
 
 struct isim_compute_resource {
    uint8_t slot, access;
@@ -86,7 +96,7 @@ struct isim_compute {
    uint64_t live[ISIM_CS_LIVE_WORDS];
    struct isim_compute_pointer pointers[ISIM_CS_MAX_POINTERS];
    struct isim_compute_range ranges[ISIM_CS_MAX_RANGES];
-   struct isim_compute_constant constants[31];
+   struct isim_compute_constant constants[ISIM_CS_MAX_CONSTANTS];
    uint8_t threadgroups[31];
    uint8_t literals[1024];
    /* Variant: each dynamic threadgroup argument's byte offset, by index. */
