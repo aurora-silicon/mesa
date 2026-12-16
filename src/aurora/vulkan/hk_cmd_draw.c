@@ -24967,6 +24967,16 @@ isim_patch_records(struct hk_cmd_buffer *cmd, const struct isim_patch_draw *d,
    if (need > range)
       return "the tessellation factor buffer is too small for the draw";
    const uint64_t words = MIN2(range, (uint64_t)UINT32_MAX * 4) / 4;
+   /* Apple's [[stage_in]] fetch of control points and per-patch data is
+    * indexed by the patch ID and unchecked: every bound buffer must hold the
+    * last drawn patch. */
+   const uint64_t patches = (uint64_t)d->patch_start + d->patch_count;
+   for (unsigned k = 0; k < r->tess_layouts; k++) {
+      const struct hk_addr_range *vb = &gfx->vb[r->tess_bindings[k]];
+      if (r->tess_bindings[k] >= r->buffers || !vb->addr || (vb->addr & 3) ||
+          vb->range < patches * r->tess_patch_bytes[k])
+         return "a stage_in buffer does not hold the drawn patches";
+   }
 
    const uint64_t va = hk_buffer_address(buf, d->factor_offset, true);
    *factor_start = va;
