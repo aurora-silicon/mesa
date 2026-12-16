@@ -1,5 +1,26 @@
 #include "hk_isim.h"
 
+/* (d) The viewport depth-range table of Apple's depth-writing fragments:
+ * u32 viewport count, then {f32 min, f32 max} per viewport from byte 4.
+ * Metal clamps a written depth to its viewport's range whatever the depth
+ * clip mode, so this is the viewport range, not hk's fs_depth_clamp. */
+static uint64_t
+isim_depth_ranges(struct hk_cmd_buffer *cmd)
+{
+   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const unsigned count = dyn->vp.viewport_count;
+   uint32_t words[1 + 2 * MESA_VK_MAX_VIEWPORTS];
+   if (!count || count > MESA_VK_MAX_VIEWPORTS)
+      return 0;
+   words[0] = count;
+   for (unsigned i = 0; i < count; ++i) {
+      const VkViewport *v = &dyn->vp.viewports[i];
+      const float range[2] = {MIN2(v->minDepth, v->maxDepth), MAX2(v->minDepth, v->maxDepth)};
+      memcpy(&words[1 + 2 * i], range, sizeof(range));
+   }
+   return hk_pool_upload(cmd, words, (1 + 2 * count) * sizeof(words[0]), 4);
+}
+
 /* Copy only addresses and compiler literals on the CPU. Promoted buffer
  * contents and vertex fetches observe preceding GPU writes at execution. */
 static bool
@@ -28,6 +49,8 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
             pointers[j] = cmd->state.gfx.draw_params + sizeof(uint32_t);
          else if (b == 49 || b == 53)
             pointers[j] = table[b == 53];
+         else if (b == ISIM_LOAD_DEPTH_RANGE && fs)
+            pointers[j] = isim_depth_ranges(cmd);
          else if (b < r->buffers && vb[b].range && !(vb[b].addr & 3))
             pointers[j] = vb[b].addr;
          if (!pointers[j])
@@ -73,6 +96,22 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
           * so the full launch path collects this copy again. */
          const float *blend = cmd->vk.dynamic_graphics_state.cb.blend_constants;
          addr = hk_pool_upload(cmd, blend, 4 * sizeof(float), 4);
+      } else if (b == ISIM_LOAD_VERTEX_COUNT && !fs && op->count == 2) {
+         /* The vertex ID bound: elements every PerVertex buffer the stage
+          * fetches from holds, counting one that starts inside the range. */
+         struct isim_vertex v;
+         uint32_t elements = UINT32_MAX;
+         if (!isim_decode_vertex(r, &v) || !v.count)
+            return false;
+         for (unsigned k = 0; k < v.count; ++k) {
+            const struct hk_addr_range *buf = &vb[v.bindings[k]];
+            if (!buf->addr || !buf->range)
+               return false;
+            if (v.strides[k])
+               elements = MIN2(elements, DIV_ROUND_UP(MIN2(buf->range, UINT32_MAX),
+                                                      v.strides[k]));
+         }
+         addr = hk_pool_upload(cmd, &elements, sizeof(elements), 4);
       } else if (b == 45 && !fs && op->count == 2 && !op->offset &&
                  cmd->state.gfx.draw_params) {
          /* baseInstance follows firstVertex or vertexOffset. Keep the
