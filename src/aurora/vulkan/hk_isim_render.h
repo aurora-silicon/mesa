@@ -13,7 +13,8 @@ static_assert(ARRAY_SIZE(recipes) < ISIM_DYNAMIC_FIRST, "native recipe ids");
 struct isim_extra {
    struct isim_recipe recipe;
    enum agx_chip chip;
-   uint8_t link[69], len;
+   /* Linkage blob: version 2 is at most 7 + 2 * (32 + 4) bytes. */
+   uint8_t link[96], len;
 };
 static struct isim_extra isim_extra_rows[1024];
 static unsigned isim_extra_count;
@@ -162,7 +163,8 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
       i->needs_quad_derivatives = i->disable_tri_merging = p->textures != 0;
       i->g17p_sampled_fragment = p->textures && dev->dev.chip != AGX_CHIP_G17S;
    } else {
-      s->info.default_layer_zero = true;
+      /* The layer is 0 unless Metal's vertex program writes it. */
+      s->info.default_layer_zero = !(s->b.info.outputs & VARYING_BIT_LAYER);
       for (unsigned j = 0; j < p->ptr_count; j++)
          i->uses_base_param |= p->pointers[j] == 45;
       for (unsigned j = 0; j < p->load_count; j++)
