@@ -111,7 +111,7 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
       unsigned b = op->binding;
       uint64_t addr = 0;
       if (b == 255) {
-         addr = hk_pool_upload(cmd, op->literal, op->count * 2, 4);
+         addr = hk_pool_upload(cmd, isim_load_bytes(op), op->count * 2, 4);
       } else if (b == ISIM_LOAD_TEXTURE_INDEX) {
          uint32_t words[64];
          const unsigned n = op->count / 2;
@@ -180,7 +180,7 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
          }
          addr = hk_pool_upload(cmd, words, n * sizeof(words[0]), 4);
       } else if (b == ISIM_LOAD_CONSTANT_DATA) {
-         const uint64_t data = hk_pool_upload(cmd, op->literal, op->offset, 16);
+         const uint64_t data = hk_pool_upload(cmd, isim_load_bytes(op), op->offset, 16);
          if (!data)
             return false;
          addr = hk_pool_upload(cmd, &data, sizeof(data), 8);
