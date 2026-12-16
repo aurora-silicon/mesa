@@ -32,7 +32,9 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
    const bool fs = shader->info.stage == MESA_SHADER_FRAGMENT;
    const struct isim_stage *p = &r->stages[fs];
    const struct hk_addr_range *vb = cmd->state.gfx.vb;
-   uint64_t table[2] = {0}, pointers[16] = {0};
+   uint64_t table[2] = {0}, pointers[ISIM_MAX_POINTERS] = {0};
+   static_assert(ISIM_MAX_BUFFERS <= AGX_MAX_VBUFS && ISIM_MAX_BUFFERS <= 45,
+                 "dense buffers are vertex bindings below the special codes");
    size_t count = 0;
    *range_count = 0;
 

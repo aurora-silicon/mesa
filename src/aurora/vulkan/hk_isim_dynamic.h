@@ -104,7 +104,7 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
        (s->pre_size && !s->pre_gprs) || s->scratch > 4096 ||
        s->pre_scratch > 4096 || s->uniforms > 512 ||
        (s->samplers >> 16) || first != s->first || first + nt + ns > 16 ||
-       ns + s->constant_count > 16 || s->ptr_count > 16 ||
+       ns + s->constant_count > 16 || s->ptr_count > ISIM_MAX_POINTERS ||
        s->load_count > 12 || (!s->ptr_count && s->ptr_base))
       return false;
 
@@ -304,7 +304,7 @@ isim_decode_core(struct isim_recipe *out, const uint8_t *body, size_t size)
    out->packed = body[7];
    out->release = isim_u16(body + 8);
    out->depth_format = out->stencil_format = PIPE_FORMAT_NONE;
-   if (out->buffers > 16)
+   if (out->buffers > ISIM_MAX_BUFFERS)
       return false;
 
    struct isim_reader reader = {body + 10, size - 10};
