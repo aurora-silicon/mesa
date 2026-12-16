@@ -224,8 +224,16 @@ hk_compute_ray_shear(nir_builder *b, nir_def *dir)
 }
 
 static nir_def *
+hk_pack_ray_shear_k(nir_builder *b, nir_def *k)
+{
+   return nir_ior(b, nir_channel(b, k, 0),
+                  nir_ior(b, nir_ishl_imm(b, nir_channel(b, k, 1), 2),
+                          nir_ishl_imm(b, nir_channel(b, k, 2), 4)));
+}
+
+static nir_def *
 hk_build_intersect_ray_tri(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax,
-                           nir_def *origin, nir_def *dir)
+                           nir_def *origin, nir_def *shear_k, nir_def *shear_s)
 {
    static_assert(offsetof(struct hk_bvh_triangle_node, coords) == 0,
                  "triangle coords offset");
@@ -248,13 +256,12 @@ hk_build_intersect_ray_tri(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax
    nir_variable *result = nir_variable_create(b->shader, nir_var_shader_temp, vec4_type, "result");
    nir_store_var(b, result, nir_imm_vec4(b, INFINITY, 1.0f, 0.0f, 0.0f), 0xf);
 
-   struct hk_ray_shear shear = hk_compute_ray_shear(b, dir);
-   nir_def *kx = nir_channel(b, shear.k, 0);
-   nir_def *ky = nir_channel(b, shear.k, 1);
-   nir_def *kz = nir_channel(b, shear.k, 2);
-   nir_def *sx = nir_channel(b, shear.s, 0);
-   nir_def *sy = nir_channel(b, shear.s, 1);
-   nir_def *sz = nir_channel(b, shear.s, 2);
+   nir_def *kx = nir_iand_imm(b, shear_k, 3);
+   nir_def *ky = nir_iand_imm(b, nir_ushr_imm(b, shear_k, 2), 3);
+   nir_def *kz = nir_ushr_imm(b, shear_k, 4);
+   nir_def *sx = nir_channel(b, shear_s, 0);
+   nir_def *sy = nir_channel(b, shear_s, 1);
+   nir_def *sz = nir_channel(b, shear_s, 2);
 
    /* Calculate vertices relative to ray origin */
    nir_def *v_a = nir_fsub(b, node_coords[0], origin);
@@ -558,31 +565,60 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
 
    nir_def *root_inv_dir = hk_safe_inv_dir(b, args->dir);
 
+   /* Precompute triangle ray-shear constants on entry (handles resume inside a
+    * BLAS) and on BLAS transitions instead of recomputing 18 ALU ops + rcp on
+    * every triangle intersection. Pack (kx, ky, kz) into one uint32. */
+   nir_variable *shear_k_var =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "shear_k");
+   nir_variable *shear_s_var = nir_local_variable_create(
+      b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, 3), "shear_s");
+   struct hk_ray_shear init_shear =
+      hk_compute_ray_shear(b, nir_load_deref(b, args->vars.dir));
+   nir_store_var(b, shear_k_var, hk_pack_ray_shear_k(b, init_shear.k), 0x1);
+   nir_store_var(b, shear_s_var, init_shear.s, 0x7);
+
+   /* 1-entry register top-of-stack cache in front of the scratch stack so
+    * shallow box->leaf->sibling pops avoid scratch memory traffic and BLAS
+    * exit checks. Flushed to the scratch stack on BLAS entry and loop break. */
+   nir_variable *tos_var =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "stack_tos");
+   nir_store_var(b, tos_var, nir_imm_int(b, HK_BVH_INVALID_NODE), 0x1);
+
    nir_loop *loop = nir_push_loop(b);
    {
       nir_loop_add_continue_construct(loop);
 
       nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.current_node), HK_BVH_INVALID_NODE));
       {
-         nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.stack_ptr), 0));
+         nir_def *tos = nir_load_var(b, tos_var);
+         nir_push_if(b, nir_ine_imm(b, tos, HK_BVH_INVALID_NODE));
          {
-            nir_store_var(b, incomplete, nir_imm_false(b), 0x1);
-            nir_jump(b, nir_jump_break);
+            nir_store_deref(b, args->vars.current_node, tos, 0x1);
+            nir_store_var(b, tos_var, nir_imm_int(b, HK_BVH_INVALID_NODE), 0x1);
+         }
+         nir_push_else(b, NULL);
+         {
+            nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.stack_ptr), 0));
+            {
+               nir_store_var(b, incomplete, nir_imm_false(b), 0x1);
+               nir_jump(b, nir_jump_break);
+            }
+            nir_pop_if(b, NULL);
+
+            nir_push_if(b, nir_ige(b, nir_load_deref(b, args->vars.stack_base), nir_load_deref(b, args->vars.stack_ptr)));
+            {
+               nir_store_deref(b, args->vars.stack_base, nir_imm_int(b, -1), 1);
+
+               nir_store_deref(b, args->vars.bvh_base, args->root_bvh_base, 1);
+               nir_store_deref(b, args->vars.origin, args->origin, 7);
+               nir_store_deref(b, args->vars.dir, args->dir, 7);
+               nir_store_deref(b, args->vars.inv_dir, root_inv_dir, 7);
+            }
+            nir_pop_if(b, NULL);
+
+            nir_store_deref(b, args->vars.current_node, hk_build_pop_stack(b, args), 0x1);
          }
          nir_pop_if(b, NULL);
-
-         nir_push_if(b, nir_ige(b, nir_load_deref(b, args->vars.stack_base), nir_load_deref(b, args->vars.stack_ptr)));
-         {
-            nir_store_deref(b, args->vars.stack_base, nir_imm_int(b, -1), 1);
-
-            nir_store_deref(b, args->vars.bvh_base, args->root_bvh_base, 1);
-            nir_store_deref(b, args->vars.origin, args->origin, 7);
-            nir_store_deref(b, args->vars.dir, args->dir, 7);
-            nir_store_deref(b, args->vars.inv_dir, root_inv_dir, 7);
-         }
-         nir_pop_if(b, NULL);
-
-         nir_store_deref(b, args->vars.current_node, hk_build_pop_stack(b, args), 0x1);
       }
       nir_pop_if(b, NULL);
 
@@ -627,6 +663,14 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
                                          nir_channel(b, inst_hdr, 1)),
                   1);
 
+               nir_def *old_tos = nir_load_var(b, tos_var);
+               nir_push_if(b, nir_ine_imm(b, old_tos, HK_BVH_INVALID_NODE));
+               {
+                  hk_build_push_stack(b, args, old_tos);
+                  nir_store_var(b, tos_var, nir_imm_int(b, HK_BVH_INVALID_NODE), 0x1);
+               }
+               nir_pop_if(b, NULL);
+
                nir_store_deref(b, args->vars.stack_base, nir_load_deref(b, args->vars.stack_ptr), 0x1);
 
                /* Push the instance root node onto the stack */
@@ -639,6 +683,9 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
                nir_store_deref(b, args->vars.dir, obj_dir, 7);
                nir_store_deref(b, args->vars.inv_dir,
                                hk_safe_inv_dir(b, obj_dir), 7);
+               struct hk_ray_shear obj_shear = hk_compute_ray_shear(b, obj_dir);
+               nir_store_var(b, shear_k_var, hk_pack_ray_shear_k(b, obj_shear.k), 0x1);
+               nir_store_var(b, shear_s_var, obj_shear.s, 0x7);
             }
             nir_pop_if(b, NULL);
          }
@@ -653,7 +700,13 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
 
             nir_push_if(b, nir_ine_imm(b, nir_channel(b, result, 1), HK_BVH_INVALID_NODE));
             {
-               hk_build_push_stack(b, args, nir_channel(b, result, 1));
+               nir_def *old_tos = nir_load_var(b, tos_var);
+               nir_push_if(b, nir_ine_imm(b, old_tos, HK_BVH_INVALID_NODE));
+               {
+                  hk_build_push_stack(b, args, old_tos);
+               }
+               nir_pop_if(b, NULL);
+               nir_store_var(b, tos_var, nir_channel(b, result, 1), 0x1);
             }
             nir_pop_if(b, NULL);
          }
@@ -663,13 +716,21 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
       {
          nir_def *result = hk_build_intersect_ray_tri(
             b, node_addr, tmax, nir_load_deref(b, args->vars.origin),
-            nir_load_deref(b, args->vars.dir));
+            nir_load_var(b, shear_k_var), nir_load_var(b, shear_s_var));
 
          hk_build_triangle_case(b, args, &ray_flags, result, node_addr);
       }
       nir_pop_if(b, NULL);
    }
    nir_pop_loop(b, loop);
+
+   nir_def *rem_tos = nir_load_var(b, tos_var);
+   nir_push_if(b, nir_iand(b, nir_load_var(b, incomplete),
+                           nir_ine_imm(b, rem_tos, HK_BVH_INVALID_NODE)));
+   {
+      hk_build_push_stack(b, args, rem_tos);
+   }
+   nir_pop_if(b, NULL);
 
    return nir_load_var(b, incomplete);
 }
