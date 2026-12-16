@@ -893,6 +893,374 @@ hk_m5_rt_build_nop_program(const struct hk_m5_rt *rt)
    return b.shader;
 }
 
+/*
+ * Intersection programs for Apple-compiled G17S kernels.
+ *
+ * An Apple-compiled ray query (RIA3 intersector<> over a primitive
+ * acceleration structure, without instancing or intersection functions)
+ * keeps its traversal state in the 64-byte ray packet, not in section 10
+ * (tests/metal/native/rt_layout.md, "g17s"):
+ *
+ *   +0..+23   origin and direction, interleaved per axis
+ *   +24       ray maximum; the committed distance once a hit commits
+ *   +28       control word, +32 setup word (the same encodings as
+ *             hk_nir_agx3c_rt_packet.h)
+ *   +36       flags: bit 8 barycentrics wanted, bits 17..18 opacity cull
+ *             (1 opaque, 2 non-opaque), bit 30 no opacity cull
+ *   +40       ray minimum
+ *   +44       primitive | type << 30 (0 none, 1 triangle)
+ *   +48       geometry | suspended << 30 | front facing << 31; its top byte
+ *             (+51) is the byte the kernel waits on after intersect_ray and
+ *             polls: bit 30 set asks it to continue_ray
+ *   +52       barycentrics u, v
+ *
+ * The leaf program follows RIA3's agx.triangle_test and agx_commit
+ * (agx.commit_parallel.triangle): shear axes from the control and setup
+ * words, edge functions e0 = x2 y1 - y2 x1 (and rotations), FMA-exact signs
+ * when an edge is zero, tmin < t < tmax, facing 1 for det < 0 and 2
+ * otherwise, culled by control bits 8..9 and swapped by control bit 6, front
+ * facing when 2, opacity from control bits 0..1 and the leaf's opaque marker.
+ * The return token is Borealis' (rt_emit_return_token()): RIA3 packs the same
+ * ray id, level and action bits.
+ */
+#define HK_M5_RT_APPLE_TMAX_B   24u
+#define HK_M5_RT_APPLE_FLAGS_B  36u
+#define HK_M5_RT_APPLE_HIT_B    44u
+#define HK_M5_RT_APPLE_RESULT_B 48u
+#define HK_M5_RT_APPLE_BARY_B   52u
+
+#define HK_M5_RT_APPLE_FLAG_BARY            (1u << 8)
+#define HK_M5_RT_APPLE_FLAG_OPACITY_CULL_SH 17u
+#define HK_M5_RT_APPLE_FLAG_NO_OPACITY_CULL (1u << 30)
+#define HK_M5_RT_APPLE_TRIANGLE             (1u << 30)
+#define HK_M5_RT_APPLE_SUSPENDED            (1u << 30)
+#define HK_M5_RT_APPLE_FRONT                (1u << 31)
+#define HK_M5_RT_APPLE_CTRL_WINDING         (1u << 6)
+
+static nir_def *
+rt_apple_axis(nir_builder *b, nir_def *v, nir_def *k)
+{
+   return nir_bcsel(b, nir_ieq_imm(b, k, 0), nir_channel(b, v, 0),
+                    nir_bcsel(b, nir_ieq_imm(b, k, 1), nir_channel(b, v, 1),
+                              nir_channel(b, v, 2)));
+}
+
+/* Sheared vertex (x, y, z) as agx.triangle_test computes it:
+ * x = fma(-d[kx] / d[kz], p[kz], p[kx]), z = p[kz] / d[kz], p = v - o. */
+static nir_def *
+rt_apple_shear(nir_builder *b, nir_def *v, nir_def *org, nir_def *kx,
+               nir_def *ky, nir_def *kz, nir_def *sx, nir_def *sy,
+               nir_def *sz)
+{
+   nir_def *p = nir_fsub(b, v, org);
+   nir_def *pz = rt_apple_axis(b, p, kz);
+   return nir_vec3(b, nir_ffma(b, sx, pz, rt_apple_axis(b, p, kx)),
+                   nir_ffma(b, sy, pz, rt_apple_axis(b, p, ky)),
+                   nir_fmul(b, pz, sz));
+}
+
+/* Exact comparison of a1 b1 with a2 b2 from the rounded products and their
+ * FMA error terms: bit 0 less, bit 1 greater. */
+static nir_def *
+rt_apple_cmp_products(nir_builder *b, nir_def *a1, nir_def *b1, nir_def *a2,
+                      nir_def *b2)
+{
+   nir_def *p = nir_fmul(b, a1, b1), *q = nir_fmul(b, a2, b2);
+   nir_def *pe = nir_ffma(b, a1, b1, nir_fneg(b, p));
+   nir_def *qe = nir_ffma(b, a2, b2, nir_fneg(b, q));
+   nir_def *eq = nir_feq(b, p, q);
+   nir_def *lt = nir_ior(b, nir_flt(b, p, q), nir_iand(b, eq, nir_flt(b, pe, qe)));
+   nir_def *gt = nir_ior(b, nir_flt(b, q, p), nir_iand(b, eq, nir_flt(b, qe, pe)));
+   return nir_ior(b, nir_b2i32(b, lt), nir_ishl_imm(b, nir_b2i32(b, gt), 1));
+}
+
+struct rt_apple_tri {
+   nir_def *hit;   /* inside, det != 0, tmin < t < tmax, not facing-culled */
+   nir_def *t;
+   nir_def *front; /* facing 2 after the winding swap */
+   nir_def *b1, *b2;
+};
+
+static struct rt_apple_tri
+rt_apple_test_tri(nir_builder *b, nir_def *s0, nir_def *s1, nir_def *s2,
+                  nir_def *tmin, nir_def *tmax, nir_def *ctrl)
+{
+   nir_def *x0 = nir_channel(b, s0, 0), *y0 = nir_channel(b, s0, 1);
+   nir_def *x1 = nir_channel(b, s1, 0), *y1 = nir_channel(b, s1, 1);
+   nir_def *x2 = nir_channel(b, s2, 0), *y2 = nir_channel(b, s2, 1);
+   nir_def *e0 = nir_fsub(b, nir_fmul(b, x2, y1), nir_fmul(b, y2, x1));
+   nir_def *e1 = nir_fsub(b, nir_fmul(b, x0, y2), nir_fmul(b, y0, x2));
+   nir_def *e2 = nir_fsub(b, nir_fmul(b, x1, y0), nir_fmul(b, y1, x0));
+
+   nir_def *emin = nir_fmin(b, e0, nir_fmin(b, e1, e2));
+   nir_def *emax = nir_fmax(b, e0, nir_fmax(b, e1, e2));
+   /* uge 0 / ule 0: NaN does not reject. */
+   nir_def *inside = nir_ior(b, nir_inot(b, nir_flt_imm(b, emin, 0.0f)),
+                             nir_inot(b, nir_fgt_imm(b, emax, 0.0f)));
+   nir_def *on_edge = nir_feq_imm(
+      b, nir_fmin(b, nir_fabs(b, e0), nir_fmin(b, nir_fabs(b, e1), nir_fabs(b, e2))),
+      0.0f);
+   nir_def *c0 = rt_apple_cmp_products(b, x2, y1, y2, x1);
+   nir_def *c1 = rt_apple_cmp_products(b, x0, y2, y0, x2);
+   nir_def *c2 = rt_apple_cmp_products(b, x1, y0, y1, x0);
+   nir_def *any = nir_ior(b, c0, nir_ior(b, c1, c2));
+   nir_def *mixed = nir_ieq_imm(b, any, 3);
+   inside = nir_bcsel(b, on_edge, nir_inot(b, mixed), inside);
+
+   nir_def *det = nir_fadd(b, nir_fadd(b, e1, e0), e2);
+   nir_def *num = nir_fadd(b,
+                           nir_fadd(b, nir_fmul(b, e1, nir_channel(b, s1, 2)),
+                                    nir_fmul(b, e0, nir_channel(b, s0, 2))),
+                           nir_fmul(b, e2, nir_channel(b, s2, 2)));
+   nir_def *t = nir_fdiv(b, num, det);
+   nir_def *in_range = nir_iand(b, nir_flt(b, tmin, t), nir_flt(b, t, tmax));
+   nir_def *geom = nir_iand(b, nir_iand(b, inside, nir_fneu_imm(b, det, 0.0f)),
+                            in_range);
+
+   nir_def *facing = nir_bcsel(b, nir_flt_imm(b, det, 0.0f), nir_imm_int(b, 1),
+                               nir_imm_int(b, 2));
+   facing = nir_iand(b, facing,
+                     nir_inot(b, nir_iand_imm(b, nir_ushr_imm(b, ctrl, 8), 3)));
+   nir_def *swap = nir_test_mask(b, ctrl, HK_M5_RT_APPLE_CTRL_WINDING);
+   nir_def *front = nir_bcsel(b, swap, nir_ieq_imm(b, facing, 1),
+                              nir_ieq_imm(b, facing, 2));
+
+   return (struct rt_apple_tri){
+      .hit = nir_iand(b, geom, nir_ine_imm(b, facing, 0)),
+      .t = t,
+      .front = front,
+      .b1 = nir_fdiv(b, e1, det),
+      .b2 = nir_fdiv(b, e2, det),
+   };
+}
+
+/* Opacity of a triangle hit (agx.triangle_test): the leaf's opaque marker
+ * unless control bits 0..1 force opaque (1) or non-opaque (2), then the ray's
+ * opacity cull from flags bits 17..18 unless flags bit 30 is set. Returns
+ * whether the hit survives as an opaque hit. */
+static nir_def *
+rt_apple_opaque_kept(nir_builder *b, nir_def *ctrl, nir_def *flags,
+                     nir_def *marker)
+{
+   nir_def *mode = nir_iand_imm(b, ctrl, 3);
+   nir_def *opaque = nir_bcsel(b, marker, nir_ine_imm(b, mode, 2),
+                               nir_ieq_imm(b, mode, 1));
+   nir_def *cull = nir_iand_imm(
+      b, nir_ushr_imm(b, flags, HK_M5_RT_APPLE_FLAG_OPACITY_CULL_SH), 3);
+   nir_def *culled = nir_iand(
+      b, nir_inot(b, nir_test_mask(b, flags, HK_M5_RT_APPLE_FLAG_NO_OPACITY_CULL)),
+      nir_bcsel(b, opaque, nir_ieq_imm(b, cull, 1), nir_ieq_imm(b, cull, 2)));
+   /* A non-opaque hit would go to an intersection function: these kernels
+    * have none (import admits no function table), and Apple's kernel then
+    * forces opacity (agx.intersect.ray: opacity 1 when both tables are
+    * null), so only opaque hits commit. */
+   return nir_iand(b, opaque, nir_inot(b, culled));
+}
+
+nir_shader *
+hk_m5_rt_build_apple_tri_program(const struct hk_m5_rt *rt)
+{
+   if (!rt)
+      return NULL;
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "m5_rt_apple_tri_cb");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.fp_math_ctrl |= nir_fp_exact;
+
+   nir_def *raw_sr58 = nir_u2u32(&b, nir_load_scs_ray_index_agx(&b));
+   nir_def *tid = nir_iand_imm(&b, raw_sr58, 0x0fffu);
+   nir_def *slane = nir_u2u32(&b, nir_load_scs_thread_index_agx(&b));
+   nir_def *s1_base =
+      nir_ishl_imm(&b, nir_u2u32(&b, nir_load_scs_batch_index_agx(&b)), 9);
+
+   nir_def *leaf_lo =
+      rt_scs_load(&b, 1, nir_iadd(&b, nir_iadd_imm(&b, s1_base, 0x40),
+                                  nir_ishl_imm(&b, slane, 2)));
+   nir_def *s1_c4 = rt_scs_load(&b, 1, nir_iadd_imm(&b, s1_base, 0xc4));
+   nir_def *leaf_va = nir_pack_64_2x32_split(&b, leaf_lo,
+                                             nir_iand_imm(&b, s1_c4, 0xffffu));
+   nir_def *force_suspend = nir_ine_imm(&b, nir_ushr_imm(&b, s1_c4, 16), 0);
+
+   nir_def *pkt = rt_s3_base(&b, tid);
+   nir_def *p0 = rt_scs_load(&b, 4, pkt);
+   nir_def *p1 = rt_scs_load(&b, 4, nir_iadd_imm(&b, pkt, 16));
+   nir_def *p2 = rt_scs_load(&b, 4, nir_iadd_imm(&b, pkt, 32));
+   nir_def *result_w = rt_scs_load(&b, 1, nir_iadd_imm(&b, pkt, HK_M5_RT_APPLE_RESULT_B));
+   nir_def *org = nir_vec3(&b, nir_channel(&b, p0, 0), nir_channel(&b, p0, 2),
+                           nir_channel(&b, p1, 0));
+   nir_def *dir = nir_vec3(&b, nir_channel(&b, p0, 1), nir_channel(&b, p0, 3),
+                           nir_channel(&b, p1, 1));
+   nir_def *tmax = nir_channel(&b, p1, 2);
+   nir_def *ctrl = nir_channel(&b, p1, 3);
+   nir_def *setup = nir_channel(&b, p2, 0);
+   nir_def *flags = nir_channel(&b, p2, 1);
+   nir_def *tmin = nir_channel(&b, p2, 2);
+   nir_def *first_hit = nir_test_mask(&b, ctrl, HK_M5_RT_CTRL_FIRST_HIT);
+
+   nir_variable *hit_v = nir_local_variable_create(b.impl, glsl_bool_type(), "hit");
+   nir_variable *t_v = nir_local_variable_create(b.impl, glsl_float_type(), "t");
+   nir_variable *u_v = nir_local_variable_create(b.impl, glsl_float_type(), "u");
+   nir_variable *v_v = nir_local_variable_create(b.impl, glsl_float_type(), "v");
+   nir_variable *prim_v = nir_local_variable_create(b.impl, glsl_uint_type(), "prim");
+   nir_variable *front_v = nir_local_variable_create(b.impl, glsl_bool_type(), "front");
+   nir_variable *geom_v = nir_local_variable_create(b.impl, glsl_uint_type(), "geom");
+   nir_store_var(&b, hit_v, nir_imm_false(&b), 1);
+   nir_store_var(&b, t_v, tmax, 1);
+   nir_store_var(&b, u_v, nir_imm_float(&b, 0.0f), 1);
+   nir_store_var(&b, v_v, nir_imm_float(&b, 0.0f), 1);
+   nir_store_var(&b, prim_v, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, front_v, nir_imm_false(&b), 1);
+   nir_store_var(&b, geom_v, nir_imm_int(&b, 0), 1);
+
+   nir_push_if(&b, nir_ine_imm(&b, leaf_va, 0));
+   {
+      nir_def *d[16];
+      for (unsigned q = 0; q < 4; ++q) {
+         nir_def *v = nir_load_global(&b, 4, 32, nir_iadd_imm(&b, leaf_va, 16 * q),
+                                      .align_mul = 16, .access = ACCESS_NON_WRITEABLE);
+         for (unsigned c = 0; c < 4; ++c)
+            d[4 * q + c] = nir_channel(&b, v, c);
+      }
+
+      nir_def *kx = nir_iand_imm(&b, nir_ushr_imm(&b, ctrl, HK_M5_RT_CTRL_KX_SHIFT), 3);
+      nir_def *ky = nir_iand_imm(&b, nir_ushr_imm(&b, ctrl, HK_M5_RT_CTRL_KY_SHIFT), 3);
+      nir_def *kz = nir_iand_imm(&b, nir_ushr_imm(&b, setup, HK_M5_RT_SETUP_KZ_SHIFT), 3);
+      nir_def *dkz = rt_apple_axis(&b, dir, kz);
+      nir_def *sx = nir_fdiv(&b, nir_fneg(&b, rt_apple_axis(&b, dir, kx)), dkz);
+      nir_def *sy = nir_fdiv(&b, nir_fneg(&b, rt_apple_axis(&b, dir, ky)), dkz);
+      nir_def *sz = nir_frcp(&b, dkz);
+
+      nir_def *v0 = nir_vec3(&b, d[1], d[5], d[9]);
+      nir_def *v1 = nir_vec3(&b, d[2], d[6], d[10]);
+      nir_def *v2 = nir_vec3(&b, d[3], d[7], d[11]);
+      nir_def *v3 = nir_vec3(&b, d[4], d[8], d[12]);
+      nir_def *sv0 = rt_apple_shear(&b, v0, org, kx, ky, kz, sx, sy, sz);
+      nir_def *sv1 = rt_apple_shear(&b, v1, org, kx, ky, kz, sx, sy, sz);
+      nir_def *sv2 = rt_apple_shear(&b, v2, org, kx, ky, kz, sx, sy, sz);
+      nir_def *sv3 = rt_apple_shear(&b, v3, org, kx, ky, kz, sx, sy, sz);
+
+      nir_def *kept = rt_apple_opaque_kept(
+         &b, ctrl, flags, nir_test_mask(&b, d[0], M5_TRI_MARKER_OPAQUE));
+      nir_def *geom = nir_iand_imm(&b, d[13], M5_TRI_GEOMETRY_MASK);
+      nir_def *word_a = d[14], *word_b = d[15];
+
+      for (unsigned tri_i = 0; tri_i < 2; ++tri_i) {
+         if (tri_i == 1) {
+            nir_def *skip_b = nir_iand(&b, first_hit, nir_load_var(&b, hit_v));
+            nir_push_if(&b, nir_iand(&b, nir_ine(&b, word_a, word_b),
+                                     nir_inot(&b, skip_b)));
+         }
+         nir_def *word = tri_i == 0 ? word_a : word_b;
+         struct rt_apple_tri r = rt_apple_test_tri(
+            &b, tri_i == 0 ? sv0 : sv2, sv1, tri_i == 0 ? sv2 : sv3, tmin,
+            nir_load_var(&b, t_v), ctrl);
+         nir_push_if(&b, nir_iand(&b, r.hit, kept));
+         {
+            nir_def *bary = rt_rotate_bary(
+               &b, nir_ushr_imm(&b, word, M5_PRIM_ROTATION_SHIFT), r.b1, r.b2);
+            nir_store_var(&b, hit_v, nir_imm_true(&b), 1);
+            nir_store_var(&b, t_v, r.t, 1);
+            nir_store_var(&b, u_v, nir_channel(&b, bary, 0), 1);
+            nir_store_var(&b, v_v, nir_channel(&b, bary, 1), 1);
+            nir_store_var(&b, prim_v, nir_iand_imm(&b, word, M5_PRIM_INDEX_MASK), 1);
+            nir_store_var(&b, front_v, r.front, 1);
+            nir_store_var(&b, geom_v, geom, 1);
+         }
+         nir_pop_if(&b, NULL);
+         if (tri_i == 1)
+            nir_pop_if(&b, NULL);
+      }
+   }
+   nir_pop_if(&b, NULL);
+
+   /* agx_commit: action 0 (continue, reload the maximum) or 2 (first hit)
+    * after a commit, 1 without one; a hardware suspend request turns 0 and
+    * 1 into 3 and sets the result word's bit 30, which an early
+    * termination clears. */
+   nir_def *hit = nir_load_var(&b, hit_v);
+   nir_def *early = nir_iand(&b, hit, first_hit);
+   nir_def *susp = nir_iand(&b, nir_inot(&b, early), force_suspend);
+   nir_def *susp_bit = nir_bcsel(&b, susp, nir_imm_int(&b, HK_M5_RT_APPLE_SUSPENDED),
+                                 nir_imm_int(&b, 0));
+   nir_push_if(&b, hit);
+   {
+      rt_scs_store(&b, nir_load_var(&b, t_v),
+                   nir_iadd_imm(&b, pkt, HK_M5_RT_APPLE_TMAX_B));
+      rt_scs_store(&b, nir_ior_imm(&b, nir_load_var(&b, prim_v),
+                                   HK_M5_RT_APPLE_TRIANGLE),
+                   nir_iadd_imm(&b, pkt, HK_M5_RT_APPLE_HIT_B));
+      nir_def *w1 = nir_ior(&b, nir_load_var(&b, geom_v), susp_bit);
+      w1 = nir_bcsel(&b, nir_load_var(&b, front_v),
+                     nir_ior_imm(&b, w1, HK_M5_RT_APPLE_FRONT), w1);
+      rt_scs_store(&b, w1, nir_iadd_imm(&b, pkt, HK_M5_RT_APPLE_RESULT_B));
+      nir_push_if(&b, nir_test_mask(&b, flags, HK_M5_RT_APPLE_FLAG_BARY));
+      {
+         rt_scs_store(&b, nir_load_var(&b, u_v),
+                      nir_iadd_imm(&b, pkt, HK_M5_RT_APPLE_BARY_B));
+         rt_scs_store(&b, nir_load_var(&b, v_v),
+                      nir_iadd_imm(&b, pkt, HK_M5_RT_APPLE_BARY_B + 4));
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_push_else(&b, NULL);
+   {
+      rt_scs_store(&b,
+                   nir_ior(&b, nir_iand_imm(&b, result_w, ~HK_M5_RT_APPLE_SUSPENDED),
+                           susp_bit),
+                   nir_iadd_imm(&b, pkt, HK_M5_RT_APPLE_RESULT_B));
+   }
+   nir_pop_if(&b, NULL);
+
+   rt_emit_return_token(&b, s1_base, slane, raw_sr58, nir_imm_true(&b), early,
+                        susp, hit);
+   return b.shader;
+}
+
+/* The other table slots for Apple-compiled kernels: no hit; a hardware
+ * suspend request sets the result word's bit 30 (agx_commit). */
+nir_shader *
+hk_m5_rt_build_apple_nop_program(const struct hk_m5_rt *rt)
+{
+   if (!rt)
+      return NULL;
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "m5_rt_apple_nop_cb");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *batch = nir_u2u32(&b, nir_load_scs_batch_index_agx(&b));
+   nir_def *raw_sr58 = nir_u2u32(&b, nir_load_scs_ray_index_agx(&b));
+   nir_def *tid = nir_iand_imm(&b, raw_sr58, 0x0fffu);
+   nir_def *slane = nir_u2u32(&b, nir_load_scs_thread_index_agx(&b));
+   nir_def *s1_base = nir_ishl_imm(&b, batch, 9);
+
+   nir_def *is_leader = rt_load_is_leader(&b, s1_base, slane);
+   nir_def *meta_c4 = rt_scs_load(&b, 1, nir_iadd_imm(&b, s1_base, 0xc4));
+   nir_def *force_suspend = nir_ine_imm(&b, nir_ushr_imm(&b, meta_c4, 16), 0);
+
+   nir_push_if(&b, is_leader);
+   {
+      nir_def *at = nir_iadd_imm(&b, rt_s3_base(&b, tid), HK_M5_RT_APPLE_RESULT_B);
+      nir_def *w = rt_scs_load(&b, 1, at);
+      rt_scs_store(&b,
+                   nir_bcsel(&b, force_suspend,
+                             nir_ior_imm(&b, w, HK_M5_RT_APPLE_SUSPENDED),
+                             nir_iand_imm(&b, w, ~HK_M5_RT_APPLE_SUSPENDED)),
+                   at);
+   }
+   nir_pop_if(&b, NULL);
+
+   rt_emit_return_token(&b, s1_base, slane, raw_sr58, is_leader,
+                        nir_imm_false(&b), force_suspend, nir_imm_false(&b));
+   return b.shader;
+}
+
 #define HK_M5_RT_VA_LIMIT (UINT64_C(1) << 48)
 
 static bool
@@ -1096,6 +1464,56 @@ hk_m5_rt_init_table(struct hk_device *dev)
    return true;
 }
 
+/* The table of Apple-compiled kernels: the same slots and controls, with
+ * hk_m5_rt_build_apple_tri_program() for triangle leaves and
+ * hk_m5_rt_build_apple_nop_program() everywhere else. Without it the device
+ * runs no Apple-compiled ray query (hk_isim_compute.h refuses them). */
+static bool
+hk_m5_rt_init_apple_table(struct hk_device *dev)
+{
+   struct hk_m5_rt *rt = &dev->m5_rt;
+   struct hk_m5_rt_program tri_body, nop_body;
+
+   nir_shader *nir = hk_m5_rt_build_apple_tri_program(rt);
+   bool ok = hk_m5_rt_upload_program(dev, nir, &tri_body);
+   ralloc_free(nir);
+   if (!ok)
+      return false;
+   nir = hk_m5_rt_build_apple_nop_program(rt);
+   ok = hk_m5_rt_upload_program(dev, nir, &nop_body);
+   ralloc_free(nir);
+   if (!ok)
+      return false;
+
+   const uint64_t tri_entry = hk_m5_rt_upload_entry(dev, &tri_body);
+   const uint64_t nop_entry = hk_m5_rt_upload_entry(dev, &nop_body);
+   if (!tri_entry || !nop_entry)
+      return false;
+
+   rt->apple_pool = agx_bo_create(&dev->dev, rt->pool_B, rt->pool_B,
+                                  AGX_BO_WRITEBACK, "M5 Apple intersection table");
+   if (!hk_m5_rt_bo_va_ok(rt->apple_pool, rt->pool_B, HK_M5_RT_POOL_B) ||
+       !agx_bo_map(rt->apple_pool)) {
+      agx_bo_unreference(&dev->dev, rt->apple_pool);
+      rt->apple_pool = NULL;
+      return false;
+   }
+   memset(agx_bo_map(rt->apple_pool), 0, rt->pool_B);
+   const uint64_t *table = (const uint64_t *)((uint8_t *)agx_bo_map(rt->pool) +
+                                              HK_M5_RT_FIRST_BLOCK * HK_M5_RT_BLOCK_B);
+   uint64_t *apple = (uint64_t *)((uint8_t *)agx_bo_map(rt->apple_pool) +
+                                  HK_M5_RT_FIRST_BLOCK * HK_M5_RT_BLOCK_B);
+   const unsigned slots = rt->table_blocks * (HK_M5_RT_BLOCK_B / HK_M5_RT_ENTRY_B);
+   for (unsigned s = 0; s < slots; ++s) {
+      const bool tri = s >= HK_M5_RT_TRI_SLOT_BASE &&
+                       s < HK_M5_RT_TRI_SLOT_BASE + HK_M5_RT_TRI_SLOT_COUNT;
+      apple[2 * s] = tri ? tri_entry : nop_entry;
+      apple[2 * s + 1] = table[2 * s + 1];
+   }
+   rt->apple_default_program = nop_entry;
+   return true;
+}
+
 VkResult
 hk_m5_rt_init(struct hk_device *dev)
 {
@@ -1180,6 +1598,8 @@ hk_m5_rt_init(struct hk_device *dev)
       hk_m5_rt_finish(dev);
       return fail_result;
    }
+   if (!hk_m5_rt_init_apple_table(dev))
+      mesa_logw("M5 RT: no intersection table for Apple-compiled kernels");
    rt->enabled = true;
    return VK_SUCCESS;
 }
@@ -1192,6 +1612,7 @@ hk_m5_rt_finish(struct hk_device *dev)
 
    struct hk_m5_rt *rt = &dev->m5_rt;
    agx_bo_unreference(&dev->dev, rt->pool);
+   agx_bo_unreference(&dev->dev, rt->apple_pool);
    agx_bo_unreference(&dev->dev, rt->code);
    agx_bo_unreference(&dev->dev, rt->as_table_uniform);
    memset(rt, 0, sizeof(*rt));
@@ -1199,21 +1620,24 @@ hk_m5_rt_finish(struct hk_device *dev)
 
 void
 hk_m5_rt_fill_compute(const struct hk_device *dev,
-                      struct drm_asahi_cmd_compute_with_prior *cmd)
+                      struct drm_asahi_cmd_compute_with_prior *cmd, bool apple)
 {
    if (!dev || !cmd)
       return;
 
    const struct hk_m5_rt *rt = &dev->m5_rt;
-   if (!rt->enabled || !rt->pool || !rt->pool->va)
+   const struct agx_bo *pool = apple ? rt->apple_pool : rt->pool;
+   assert(!apple || rt->apple_pool);
+   if (!rt->enabled || !pool || !pool->va)
       return;
 
    cmd->scs_layout = rt->scs_layout;
    cmd->cdm_auxiliary_allocation = rt->auxiliary_pages;
-   cmd->intersection_pool = rt->pool->va->addr;
+   cmd->intersection_pool = pool->va->addr;
    cmd->intersection_pool_bytes = rt->pool_B;
    cmd->intersection_first = HK_M5_RT_FIRST_BLOCK;
    cmd->intersection_count = rt->table_blocks;
-   cmd->intersection_default_program = rt->default_program;
+   cmd->intersection_default_program =
+      apple ? rt->apple_default_program : rt->default_program;
    cmd->intersection_default_control = rt->default_control;
 }

@@ -356,6 +356,47 @@ check_m5_rt_upload_overflow(void)
    CHECK(fake_bo_live == 0);
 }
 
+/* The Apple table (hk_m5_rt_init_apple_table()): its own pool with the
+ * Borealis table's controls, the Apple triangle program on the triangle
+ * slots, the Apple no-hit program everywhere else and as the default; a
+ * command binds it with apple = true. */
+static void
+check_m5_rt_apple_table(const struct hk_device *dev)
+{
+   const struct hk_m5_rt *rt = &dev->m5_rt;
+   CHECK(rt->apple_pool != NULL && rt->apple_pool != rt->pool);
+   CHECK(rt->apple_default_program != 0);
+   CHECK(rt->apple_default_program != rt->default_program);
+
+   const uint64_t *table =
+      (const uint64_t *)((const uint8_t *)agx_bo_map(rt->pool) +
+                         HK_M5_RT_FIRST_BLOCK * HK_M5_RT_BLOCK_B);
+   const uint64_t *apple =
+      (const uint64_t *)((const uint8_t *)agx_bo_map(rt->apple_pool) +
+                         HK_M5_RT_FIRST_BLOCK * HK_M5_RT_BLOCK_B);
+   const unsigned slots = rt->table_blocks * (HK_M5_RT_BLOCK_B / HK_M5_RT_ENTRY_B);
+   const uint64_t tri = apple[2 * HK_M5_RT_TRI_SLOT_BASE];
+   CHECK(tri != 0 && tri != rt->apple_default_program);
+   for (unsigned s = 0; s < slots; ++s) {
+      const bool is_tri = s >= HK_M5_RT_TRI_SLOT_BASE &&
+                          s < HK_M5_RT_TRI_SLOT_BASE + HK_M5_RT_TRI_SLOT_COUNT;
+      CHECK(apple[2 * s] == (is_tri ? tri : rt->apple_default_program));
+      CHECK(apple[2 * s] != table[2 * s]);
+      CHECK(apple[2 * s + 1] == table[2 * s + 1]);
+   }
+
+   struct drm_asahi_cmd_compute_with_prior cmd;
+   memset(&cmd, 0, sizeof(cmd));
+   hk_m5_rt_fill_compute(dev, &cmd, true);
+   CHECK(cmd.scs_layout == rt->scs_layout);
+   CHECK(cmd.intersection_pool == rt->apple_pool->va->addr);
+   CHECK(cmd.intersection_pool_bytes == HK_M5_RT_POOL_B);
+   CHECK(cmd.intersection_first == HK_M5_RT_FIRST_BLOCK);
+   CHECK(cmd.intersection_count == rt->table_blocks);
+   CHECK(cmd.intersection_default_program == rt->apple_default_program);
+   CHECK(cmd.intersection_default_control == HK_M5_RT_DEFAULT_CTRL);
+}
+
 static void
 check_m5_rt_init_va_and_nulls(void)
 {
@@ -386,6 +427,8 @@ check_m5_rt_init_va_and_nulls(void)
    CHECK(hk_m5_rt_build_tri_program(NULL) == NULL);
    CHECK(hk_m5_rt_build_aabb_program(NULL) == NULL);
    CHECK(hk_m5_rt_build_nop_program(NULL) == NULL);
+   CHECK(hk_m5_rt_build_apple_tri_program(NULL) == NULL);
+   CHECK(hk_m5_rt_build_apple_nop_program(NULL) == NULL);
 
    struct hk_m5_rt_program prog = {0};
    CHECK(!hk_m5_rt_upload_program(NULL, NULL, &prog));
@@ -394,14 +437,14 @@ check_m5_rt_init_va_and_nulls(void)
    struct drm_asahi_cmd_compute_with_prior cmd;
    memset(&cmd, 0xa5, sizeof(cmd));
    struct drm_asahi_cmd_compute_with_prior cmd_orig = cmd;
-   hk_m5_rt_fill_compute(NULL, &cmd);
+   hk_m5_rt_fill_compute(NULL, &cmd, false);
    CHECK(memcmp(&cmd, &cmd_orig, sizeof(cmd)) == 0);
 
    /* Disabled RT must not abort or corrupt cmd in hk_m5_rt_fill_compute(). */
    init_m5_dev(&dev, true, false);
-   hk_m5_rt_fill_compute(&dev, &cmd);
+   hk_m5_rt_fill_compute(&dev, &cmd, false);
    CHECK(memcmp(&cmd, &cmd_orig, sizeof(cmd)) == 0);
-   hk_m5_rt_fill_compute(&dev, NULL);
+   hk_m5_rt_fill_compute(&dev, NULL, false);
 
    /* Upload helpers with uninitialized rt->code must fail cleanly. */
    CHECK(!hk_m5_rt_upload_program(&dev, NULL, &prog));
@@ -472,7 +515,7 @@ check_m5_rt_init_va_and_nulls(void)
    CHECK(hk_m5_rt_init(&dev) == VK_SUCCESS);
    CHECK(dev.m5_rt.enabled);
    memset(&cmd, 0, sizeof(cmd));
-   hk_m5_rt_fill_compute(&dev, &cmd);
+   hk_m5_rt_fill_compute(&dev, &cmd, false);
    CHECK(cmd.scs_layout == dev.m5_rt.scs_layout);
    CHECK(cmd.cdm_auxiliary_allocation == dev.m5_rt.auxiliary_pages);
    CHECK(cmd.intersection_pool == dev.m5_rt.pool->va->addr);
@@ -481,6 +524,7 @@ check_m5_rt_init_va_and_nulls(void)
    CHECK(cmd.intersection_count == HK_M5_RT_BLOCKS);
    CHECK(cmd.intersection_default_program == dev.m5_rt.default_program);
    CHECK(cmd.intersection_default_control == HK_M5_RT_DEFAULT_CTRL);
+   check_m5_rt_apple_table(&dev);
    hk_m5_rt_finish(&dev);
    CHECK(fake_bo_live == 0);
 }
@@ -542,10 +586,34 @@ main(int argc, char **argv)
    init_m5_dev(&dev, true, true);
    CHECK(hk_m5_rt_init(&dev) == VK_SUCCESS);
    CHECK(dev.m5_rt.enabled);
-   CHECK(fake_bo_live == 3);
+   CHECK(fake_bo_live == 4);
+   check_m5_rt_apple_table(&dev);
    hk_m5_rt_finish(&dev);
    CHECK(!dev.m5_rt.enabled);
+   CHECK(dev.m5_rt.apple_pool == NULL);
    CHECK(fake_bo_live == 0);
+
+   /* A failed Apple table (the fourth BO) leaves the intersector enabled
+    * without it: Apple-compiled ray queries are then refused at import. */
+   for (unsigned mode = 0; mode < 6; ++mode) {
+      reset_fakes(mode == 0 ? 4 : 0, mode == 1 ? 4 : 0, false);
+      if (mode == 2)
+         fail_va_at = 4;
+      else if (mode == 3)
+         zero_va_at = 4;
+      else if (mode == 4)
+         short_va_at = 4;
+      else if (mode == 5)
+         misalign_va_at = 4;
+      init_m5_dev(&dev, true, true);
+      CHECK(hk_m5_rt_init(&dev) == VK_SUCCESS);
+      CHECK(dev.m5_rt.enabled);
+      CHECK(dev.m5_rt.apple_pool == NULL);
+      CHECK(dev.m5_rt.apple_default_program == 0);
+      CHECK(fake_bo_live == 3);
+      hk_m5_rt_finish(&dev);
+      CHECK(fake_bo_live == 0);
+   }
 
    check_m5_rt_upload_overflow();
    check_m5_rt_init_va_and_nulls();

@@ -32,13 +32,15 @@ static void guard(struct stream *s,unsigned flag,unsigned dest,bool upper,const 
   uint8_t bytes[AGX3_ISEL_MAX_LENGTH],n;RT_ENSURE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B,&d,bytes,&n));append(s,bytes,n,name,-1);
  }
 }
-static void body(struct stream *s,bool corrected){
+static void body(struct stream *s,bool corrected, bool apple){
  size_t positions[AABB_COUNT];
  for(unsigned j=0;j<AABB_COUNT;j++){
   const struct agx3_rt_gen1_native_op *op=&agx3_rt_gen1_aabb_ops[j];positions[j]=s->size;
   
   uint8_t bytes[16],n;
   if(op->target!=UINT32_MAX){RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B,true,bytes,&n));}
+  else if (op->name == AGX3_MN_ldscs || op->name == AGX3_MN_stscs)
+   RT_ENSURE(agx3_gen1_compose_callback(op, false, apple, bytes, &n));
   else{
    struct agx3_field_kv fields[48];memcpy(fields,op->fields,sizeof(fields));
    if(corrected&&op->offset==380){RT_ENSURE(agx3_alu_f32rcp(AGX_ISA_ENCODING_AGX3B,48,12,AGX3_ALU_HINT_NONE,true,63,bytes,&n));}
@@ -63,12 +65,12 @@ static void body(struct stream *s,bool corrected){
  for(unsigned j=0;j<AABB_COUNT;j++)if(agx3_rt_gen1_aabb_ops[j].target!=UINT32_MAX){size_t at=positions[j],target=positions[agx3_rt_gen1_aabb_ops[j].target];RT_ENSURE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B,true,s->bytes+at,(int64_t)target-(int64_t)at));}
 }
 #undef RT_ENSURE
-bool
-agx3_rt_gen1_aabb_body_generate(uint8_t *out, size_t capacity, size_t *length)
+static bool
+aabb_body_generate(bool apple, uint8_t *out, size_t capacity, size_t *length)
 {
    static const uint8_t prefix[4] = {0x0e, 0, 0, 0};
    struct stream s = {.ok = true};
-   body(&s, true);
+   body(&s, true, apple);
    if (!s.ok || 64 + s.size > capacity) return false;
    memset(out, 0, 64);
    memcpy(out, prefix, sizeof(prefix));
@@ -76,6 +78,16 @@ agx3_rt_gen1_aabb_body_generate(uint8_t *out, size_t capacity, size_t *length)
    memcpy(out + 64, s.bytes, s.size);
    *length = 64 + s.size;
    return true;
+}
+bool
+agx3_rt_gen1_aabb_body_generate(uint8_t *out, size_t capacity, size_t *length)
+{
+   return aabb_body_generate(false, out, capacity, length);
+}
+bool
+agx3_rt_gen1_apple_aabb_body_generate(uint8_t *out, size_t capacity, size_t *length)
+{
+   return aabb_body_generate(true, out, capacity, length);
 }
 bool
 agx3b_rt_gen1_compact_aabb_body_generate(uint8_t *out, size_t capacity, size_t *length)

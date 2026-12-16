@@ -25,6 +25,7 @@
 #include "hk_physical_device.h"
 #include "hk_sampler.h"
 #include "hk_sync.h"
+#include "hk_isim_heaps.h"
 #include "aurora/compiler/agx_nir.h"
 
 #include "util/cache_ops.h"
@@ -1657,6 +1658,9 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
       const struct hk_descriptor_set_binding_layout *dst_binding_layout =
          &dst->layout->binding[copy->dstBinding];
 
+      if (unlikely(__atomic_load_n(&dst->isim_heaps, __ATOMIC_ACQUIRE)))
+         hk_isim_heaps_copy(dst, copy->dstBinding);
+
       bool updated = false;
 
       /* Equal strides make the existing per-record copies contiguous. Use
@@ -1930,6 +1934,9 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          continue;
       }
 
+      if (unlikely(__atomic_load_n(&set->isim_heaps, __ATOMIC_ACQUIRE)))
+         hk_isim_heaps_write(set, write);
+
       last_set = set;
    }
    hk_desc_publish_batch_finish(&batch);
@@ -2163,6 +2170,10 @@ hk_descriptor_set_destroy(struct hk_device *dev,
    if (set->layout)
       vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
    free(set->storage_backings);
+   if (set->isim_heaps) {
+      hk_isim_heaps_destroy(dev, set->isim_heaps);
+      set->isim_heaps = NULL;
+   }
 
    if (can_recycle) {
       vk_object_base_finish(&set->base);
@@ -2660,6 +2671,9 @@ hk_descriptor_set_write_template(
 {
    if (!set || !set->layout || !template || !data)
       return false;
+
+   if (unlikely(__atomic_load_n(&set->isim_heaps, __ATOMIC_ACQUIRE)))
+      hk_isim_heaps_break(set->isim_heaps);
 
    struct hk_desc_publish_batch batch = {0};
    struct hk_desc_publish_batch *publish_batch =
