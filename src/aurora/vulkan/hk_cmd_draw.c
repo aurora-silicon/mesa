@@ -18870,37 +18870,41 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
       ++slot;
    }
 
+   /* iSim stages read their buffers through ranges rederived from gfx->vb
+    * whenever their program is relaunched (HK_G17P_RANGE_SOURCE_VB/_ISIM),
+    * never from the root. Their VAs and sizes are still mirrored into the
+    * attribute bases and clamps they read nothing else from: a move then
+    * dirties those categories, which relaunches the vertex program, and
+    * gives the root new bytes, which relaunches a fragment program that
+    * declares vertex-input reads (HK_ROOT_READS_VERTEX_INPUT). */
    if (unlikely(sw_vs->info.isim_recipe)) {
       const struct isim_recipe *r = isim_recipe_for(sw_vs->info.isim_recipe);
       for (unsigned i = 0; i < r->buffers; ++i) {
-         if (desc->root.draw.attrib_base[i] != gfx->vb[i].addr ||
-             desc->root.draw.attrib_clamps[i] != MIN2(UINT32_MAX, gfx->vb[i].range)) {
-            desc->root.draw.attrib_base[i] = gfx->vb[i].addr;
-            desc->root.draw.attrib_clamps[i] = MIN2(UINT32_MAX, gfx->vb[i].range);
-            stride_changed = true;
-         }
+         const uint32_t clamp = MIN2(UINT32_MAX, gfx->vb[i].range);
+         base_changed |= desc->root.draw.attrib_base[i] != gfx->vb[i].addr;
+         clamp_changed |= desc->root.draw.attrib_clamps[i] != clamp;
+         desc->root.draw.attrib_base[i] = gfx->vb[i].addr;
+         desc->root.draw.attrib_clamps[i] = clamp;
       }
    }
 
    /* The plane CProg imports VB0 from the root. Include VB1 as well
-    * so a colour-only rebind invalidates the fragment launch. */
+    * so a colour-only rebind relaunches the fragment program. */
    if (unlikely(sw_vs->info.isim_plane_format)) {
       for (unsigned i = 0; i < 2; ++i) {
-         if (desc->root.draw.attrib_base[i] != gfx->vb[i].addr) {
-            desc->root.draw.attrib_base[i] = gfx->vb[i].addr;
-            stride_changed = true;
-         }
+         base_changed |= desc->root.draw.attrib_base[i] != gfx->vb[i].addr;
+         desc->root.draw.attrib_base[i] = gfx->vb[i].addr;
       }
    }
 
-   /* The matrix is read by uniform DMA, outside the attribute table.
-    * Include its VA in the root identity even when the vertex base and
-    * clamp did not change. A cached launch would reuse the old matrix. */
-   if (unlikely(sw_vs->info.isim_vfx) &&
-       desc->root.draw.attrib_base[1] != gfx->vb[1].addr) {
+   /* The matrix is read by uniform DMA from vb[1], outside the attribute
+    * table, so a move of vb[1] alone must relaunch the vertex program. */
+   if (unlikely(sw_vs->info.isim_vfx)) {
+      base_changed |= desc->root.draw.attrib_base[1] != gfx->vb[1].addr;
       desc->root.draw.attrib_base[1] = gfx->vb[1].addr;
-      hk_root_mark_dirty(desc);
-   } else if (stride_changed)
+   }
+
+   if (stride_changed)
       hk_root_mark_dirty(desc);
    else if (base_changed || clamp_changed)
       hk_root_mark_vb_dirty(desc, base_changed, clamp_changed);
