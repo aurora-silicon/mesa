@@ -37,8 +37,7 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
    *range_count = 0;
 
    if ((p->textures || p->samplers || p->constant_count) &&
-       !isim_resource_tables(cmd, p->first, p->textures, p->samplers,
-                             p->constants, p->constant_count, table))
+       !isim_resource_tables(cmd, p, table))
       return false;
    if (p->ptr_count) {
       for (unsigned j = 0; j < p->ptr_count; ++j) {
@@ -88,6 +87,14 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
                return false;
          }
          addr = hk_pool_upload(cmd, words, n * sizeof(words[0]), 4);
+      } else if (b == ISIM_LOAD_BLEND_CONSTANT && fs && op->count == 8 && !op->offset) {
+         /* Apple's ConstantTypeFragmentBlendColor: the four floats of
+          * setBlendColor. metal2vulkan states the constant blend factors, so
+          * a change marks the fragment launch; these uploaded ranges are not
+          * replayable (hk_agx3_try_blend_const_only_fs_program() refuses),
+          * so the full launch path collects this copy again. */
+         const float *blend = cmd->vk.dynamic_graphics_state.cb.blend_constants;
+         addr = hk_pool_upload(cmd, blend, 4 * sizeof(float), 4);
       } else if (b == ISIM_LOAD_VERTEX_COUNT && !fs && op->count == 2) {
          /* The vertex ID bound: elements every PerVertex buffer the stage
           * fetches from holds, counting one that starts inside the range. */
