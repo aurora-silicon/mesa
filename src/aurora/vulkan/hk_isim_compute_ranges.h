@@ -23,6 +23,34 @@ enum isim_metal_texture_type {
    ISIM_MTL_TEXTURE_2D_MS_ARRAY = 8,
 };
 
+static enum agx_texture_dimension
+isim_cs_dimension(uint32_t type, enum agx_texture_dimension dim, unsigned layers, bool gen9)
+{
+   const bool one_layer = dim == AGX_TEXTURE_DIMENSION_2D_ARRAY && layers == 1;
+   if (type == ISIM_MTL_TEXTURE_1D && (dim == AGX_TEXTURE_DIMENSION_2D || one_layer))
+      return AGX_TEXTURE_DIMENSION_1D;
+   if (type == ISIM_MTL_TEXTURE_1D_ARRAY && dim == AGX_TEXTURE_DIMENSION_2D_ARRAY)
+      return AGX_TEXTURE_DIMENSION_1D_ARRAY;
+   if (gen9 && (type == ISIM_MTL_TEXTURE_2D || type == ISIM_MTL_TEXTURE_2D_MS) && one_layer)
+      return AGX_TEXTURE_DIMENSION_2D;
+   return dim;
+}
+
+/* A one-layer view that stops being an array drops its layer alignment. */
+#define ISIM_CS_REDIMENSION(T, v)                                              \
+   do {                                                                        \
+      const enum agx_texture_dimension d_ =                                    \
+         isim_cs_dimension(type, (v).dimension, (v).depth, gen9);              \
+      if (d_ != (v).dimension) {                                               \
+         if ((v).dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY &&                \
+             d_ != AGX_TEXTURE_DIMENSION_1D_ARRAY && !(v).extended &&          \
+             !(v).compressed)                                                  \
+            (v).page_aligned_layers = false;                                   \
+         (v).dimension = d_;                                                   \
+         AGX_##T##_pack(tex->opaque, &(v));                                    \
+      }                                                                        \
+   } while (0)
+
 /* Element index of set 1's sampled (read only) or storage (written) image
  * array. A nil texture reads zeros and drops its writes. */
 static bool
@@ -60,16 +88,46 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
       *tex = entry.tex;
    }
 
-   /* Undo hk_image_view's 2D-to-array lowering where Metal's texture is 2D:
-    * Apple's instructions name the dimension. Keep real arrays and 3D. */
-   if (gen == AGX_DESCRIPTOR_GENERATION_9 &&
-       (type == ISIM_MTL_TEXTURE_2D || type == ISIM_MTL_TEXTURE_2D_MS)) {
+   /* Describe Metal's texture type to Apple's reads, which name the
+    * dimension. hk_image_view describes 1D views as 2D, 1D arrays as 2D
+    * arrays and samples 2D views as one-layer 2D arrays
+    * (agx_nir_lower_g17p_2d_to_array). Real arrays, cubes, 3D and
+    * multisampled views keep theirs. Apple's writes store a 1D texture as
+    * the 2D (array) row y = 0, so the PBE keeps hk's dimension. */
+   const bool gen9 = gen == AGX_DESCRIPTOR_GENERATION_9;
+   if (gen9) {
       agx_unpack(NULL, tex->opaque, TEXTURE_GEN9, view);
-      if (view.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY && view.depth == 1) {
-         view.dimension = AGX_TEXTURE_DIMENSION_2D;
-         if (!view.extended && !view.compressed)
-            view.page_aligned_layers = false;
-         AGX_TEXTURE_GEN9_pack(tex->opaque, &view);
+      ISIM_CS_REDIMENSION(TEXTURE_GEN9, view);
+   } else {
+      agx_unpack(NULL, tex->opaque, TEXTURE_GEN10, view);
+      ISIM_CS_REDIMENSION(TEXTURE_GEN10, view);
+   }
+
+   /* The M5 parts but the M5 Max store hk's layered images as 3D, a level
+    * layers << level slices deep (layers_as_3d in hk_image_view.c). Apple's
+    * array and cube stores name the array: describe the 2D array, editing
+    * only the PBE's dimension (bits 0-3) and layers (minus one, bits
+    * 108-123), so the atomic sideband stays. The linear store window and the
+    * one-layer 2D description of a compressed image have no such form. */
+   const bool layered = type == ISIM_MTL_TEXTURE_1D_ARRAY ||
+                        type == ISIM_MTL_TEXTURE_2D_ARRAY ||
+                        type == ISIM_MTL_TEXTURE_CUBE ||
+                        type == ISIM_MTL_TEXTURE_CUBE_ARRAY;
+   if (storage && layered && !gen9) {
+      uint32_t *w = pbe->opaque;
+      const enum agx_texture_dimension dim = w[0] & 0xf;
+      if (dim == AGX_TEXTURE_DIMENSION_3D) {
+         const unsigned level = (w[5] >> 12) & 0xf;
+         const uint32_t slices = ((w[3] >> 12) & 0xffff) + 1;
+         if (level && slices == (1u << 16))
+            return false; /* clamped: the layer count is lost */
+         const uint32_t layers = slices >> level;
+         if (!layers || layers << level != slices)
+            return false;
+         w[0] = (w[0] & ~0xfu) | AGX_TEXTURE_DIMENSION_2D_ARRAY;
+         w[3] = (w[3] & ~(0xffffu << 12)) | ((layers - 1) << 12);
+      } else if (dim != AGX_TEXTURE_DIMENSION_2D_ARRAY) {
+         return false;
       }
    }
    return true;
@@ -225,10 +283,10 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    if (divide) {
       /* One table per command buffer, for every Metal threadgroup extent. */
       if (!cmd->state.cs.isim_divide) {
-         uint32_t table[1025][2];
+         /* Apple's kernels look an extent d up at d - 1. */
+         uint32_t table[1024][2];
          for (unsigned d = 1; d <= 1024; d++)
-            isim_cs_divider(d, table[d]);
-         table[0][0] = table[0][1] = 0;
+            isim_cs_divider(d, table[d - 1]);
          cmd->state.cs.isim_divide = hk_pool_upload(cmd, table, sizeof(table), 16);
       }
       divide = cmd->state.cs.isim_divide;

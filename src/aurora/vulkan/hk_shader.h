@@ -281,6 +281,8 @@ struct hk_shader_info {
    bool isim_monolithic, isim_vfx;
    bool isim_xgc;
    uint16_t isim_compute; /* hk_isim_compute.h recipe id */
+   /* The fragment reads ISIM_LOAD_DEPTH_RANGE: rebuild it when viewports change. */
+   bool isim_depth_range;
    uint16_t isim_recipe;
    uint8_t isim_plane_format; /* PIPE_FORMAT_NONE or audited RT0 format */
    /* Bitmask of root.dynamic_buffers[] slots statically read by this shader.
