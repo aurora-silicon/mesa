@@ -370,7 +370,7 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
 
    const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
    uint64_t runtime[HK_GEN1_RQ_APPLE_WORDS] = {0};
-   if (rt && !hk_gen1_rq_apple_words(cmd, local, runtime))
+   if (rt && !hk_gen1_rq_apple_words(cmd, local, !s->info.agx3b_gen1_rq_compact, runtime))
       return false;
 
    size_t n = 0;

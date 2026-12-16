@@ -9,3 +9,5 @@ bool agx3_rt_gen1_runtime_entry_generate(unsigned slot, uint8_t out[AGX3_RT_GEN1
 bool agx3_rt_gen1_runtime_user_image(uint64_t packed_layout, uint8_t *out, size_t capacity);
 void agx3_rt_gen1_runtime_uniforms(uint8_t out[AGX3_RT_GEN1_RUNTIME_UNIFORM_BYTES]);
 bool agx3_rt_gen1_runtime_constants(unsigned slot, const uint8_t **data, size_t *length);
+bool agx3_rt_gen1_runtime_entry_at(unsigned slot, uint64_t body,
+                                   uint8_t out[AGX3_RT_GEN1_ENTRY_MAX_SIZE], size_t *length);

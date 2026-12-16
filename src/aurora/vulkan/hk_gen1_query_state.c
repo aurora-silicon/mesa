@@ -215,24 +215,20 @@ hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
  *   104 packed SCS layout            112 end[5]
  *   144 state + 0x4000 (SCS parameters), zero elsewhere.
  *
- * Patch them for this launch as the native path patches its context. The
- * kick uses the compact SCS layout (88 driver bytes per thread), as native
- * queries without a candidate queue do: the generated callbacks keep the hit
- * words where Apple's intersector code reads them (t at +24, primitive and
- * type at +256, geometry at +260, barycentrics at +512) but put the
- * candidate queue of the candidate layout 128 bytes before where Apple's
- * intersection_query code reads it, so only kernels that fit the compact
- * layout are imported (hk_isim_compute.h). Every patched word is first
- * checked against the captured value it replaces: any other template is
- * refused.
+ * Check the captured 40-byte layout before substituting the actual kick's
+ * layout (88 or 304 bytes). The matching cached image supplies the same
+ * parameters. The Apple intersection table selects the callback offsets
+ * within each warp independently of this allocation.
  */
 bool
 hk_gen1_rq_apple_words(struct hk_cmd_buffer *cmd, const uint16_t local[3],
-                       uint64_t words[HK_GEN1_RQ_APPLE_WORDS])
+                       bool candidates, uint64_t words[HK_GEN1_RQ_APPLE_WORDS])
 {
    struct hk_device *dev = cmd ? hk_cmd_buffer_device(cmd) : NULL;
    if (!dev || !local || !words || !dev->gen1_native_rq ||
-       !dev->gen1_rq_instances || !dev->gen1_rq_compact_state)
+       !dev->gen1_rq_instances ||
+       (candidates ? (!dev->gen1_rq_candidates || !dev->gen1_rq_state)
+                   : !dev->gen1_rq_compact_state))
       return false;
 
    uint32_t ctx[28] = {0, 0, 0x60000070, 0x280000, 0, 0, 0, 0, 0, 64, 1, 1,
@@ -243,6 +239,9 @@ hk_gen1_rq_apple_words(struct hk_cmd_buffer *cmd, const uint16_t local[3],
    memcpy(t, dev->gen1_rq_uniforms, sizeof(t));
    if (t[3] != HK_RQ_PAIR(8, 9) || t[4] != HK_RQ_PAIR(10, 11) ||
        t[5] != HK_RQ_PAIR(26, 27) || t[7] != HK_RQ_PAIR(14, 15) ||
+       t[6] != HK_GEN1_RQ_LEGACY_STATE_BASE + 0x40000 ||
+       t[8] != HK_GEN1_RQ_LEGACY_STATE_BASE + HK_GEN1_RQ_TABLE_OFFSET ||
+       t[18] != HK_GEN1_RQ_LEGACY_STATE_BASE + 0x4000 ||
        t[11] != HK_RQ_PAIR(16, 17) ||
        t[12] != (UINT64_C(0x316000) | UINT64_C(0x316000) << 32) ||
        t[13] != UINT64_C(0x0028000060000070) || t[14] != ctx[20])
@@ -250,21 +249,16 @@ hk_gen1_rq_apple_words(struct hk_cmd_buffer *cmd, const uint16_t local[3],
 
    if (!agx_rt_compute_gen1_context_local(ctx, local[0], local[1], local[2]))
       return false;
-   const uint64_t packed = hk_gen1_ray_query_scs_layout_for(dev, false);
+   const uint64_t packed = hk_gen1_ray_query_scs_layout_for(dev, candidates);
    struct agx_scs_layout_gen2 scs;
    if (!agx_scs_layout_gen1_init(packed, &scs))
       return false;
    const uint64_t state = hk_gen1_query_state(cmd, &scs);
    const uint64_t table = hk_gen1_upload_as_table(cmd);
-   if (!state || !table)
+   if (!state || !table || state > UINT64_MAX - 0x40000)
       return false;
-   for (unsigned i = 0; i < HK_GEN1_RQ_APPLE_WORDS; ++i) {
-      if (t[i] >= HK_GEN1_RQ_LEGACY_STATE_BASE &&
-          t[i] < HK_GEN1_RQ_LEGACY_STATE_END)
-         t[i] = state + (t[i] - HK_GEN1_RQ_LEGACY_STATE_BASE);
-   }
-   if (t[6] != state + 0x40000 || t[18] != state + 0x4000)
-      return false;
+   t[6] = state + 0x40000;
+   t[18] = state + 0x4000;
    t[3] = HK_RQ_PAIR(8, 9);
    t[4] = HK_RQ_PAIR(10, 11);
    t[5] = HK_RQ_PAIR(26, 27);
