@@ -1258,6 +1258,9 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
                &view->planes[p].sampled, &view->planes[p].sampled_heap_index);
             if (result != VK_SUCCESS)
                return result;
+            hk_isim_array_view_mark(
+               dev, view->planes[p].sampled_heap_index,
+               view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
             view->planes[p].filterable_valid =
                hk_uscaled_normalized_format(hk_padded_image_format(
                   hk_format_to_pipe_format(view->vk.format))) !=
@@ -1275,6 +1278,9 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
                   view->planes[p].filterable_valid = false;
                   return result;
                }
+               hk_isim_array_view_mark(
+                  dev, view->planes[p].filterable_heap_index,
+                  view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
             }
          }
          if (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) {
@@ -1366,9 +1372,12 @@ hk_DestroyImageView(VkDevice _device, VkImageView imageView,
          if (view->planes[p].input_heap_index)
             hk_image_view_heap_remove(dev, view,
                                       view->planes[p].input_heap_index);
-         if (view->planes[p].sampled_heap_index)
+         if (view->planes[p].sampled_heap_index) {
+            hk_isim_array_view_mark(dev, view->planes[p].sampled_heap_index,
+                                    false);
             hk_image_view_heap_remove(dev, view,
                                       view->planes[p].sampled_heap_index);
+         }
          /* The filterable descriptor was reserved in hk_image_view_init but
           * never released here, leaking one sampled_images entry per view
           * whose format has a uscaled-normalized equivalent. The table only
@@ -1376,9 +1385,12 @@ hk_DestroyImageView(VkDevice _device, VkImageView imageView,
           * so a long run creating many views eventually cannot create any
           * more. Keyed on filterable_valid rather than a nonzero index
           * because index 0 is a valid descriptor index. */
-         if (view->planes[p].filterable_valid)
+         if (view->planes[p].filterable_valid) {
+            hk_isim_array_view_mark(dev, view->planes[p].filterable_heap_index,
+                                    false);
             hk_image_view_heap_remove(dev, view,
                                       view->planes[p].filterable_heap_index);
+         }
       }
    }
 

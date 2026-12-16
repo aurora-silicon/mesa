@@ -15,6 +15,7 @@
 
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
+#include "util/bitset.h"
 #include "agx_bg_eot.h"
 #include "agx_pack.h"
 #include "agx_scratch.h"
@@ -341,6 +342,12 @@ struct hk_device {
     * updated after command recording. Other generations keep inline state.
     */
    struct hk_descriptor_table sampled_images;
+   /* The sampled_images indices that hold a view created as a 2D array
+    * (VK_IMAGE_VIEW_TYPE_2D_ARRAY). Apple's tables keep those 2D arrays:
+    * Metal binds a texture2d_array only to a Type2DArray texture, and its
+    * code samples it with a layer. Other 2D arrays of one layer are hk's own
+    * lowering of a 2D view, which the tables undo. */
+   BITSET_DECLARE(isim_array_views, HK_MAX_DESCRIPTORS);
 
    /* VK_EXT_descriptor_buffer texel-buffer textures (hk_buffer_view.c),
     * NULL unless the device enables descriptorBuffer. */
@@ -1071,3 +1078,24 @@ struct agx_bo *hk_code_alloc(struct hk_device *dev, size_t size,
 
 /* Release the iSim argument-buffer heaps (hk_isim_heap.h). */
 void hk_isim_heap_finish(struct hk_device *dev);
+
+static inline void
+hk_isim_array_view_mark(struct hk_device *dev, uint32_t index, bool array)
+{
+   if (index >= HK_MAX_DESCRIPTORS)
+      return;
+   BITSET_WORD *w = &dev->isim_array_views[BITSET_BITWORD(index)];
+   if (array)
+      __atomic_fetch_or(w, BITSET_BIT(index), __ATOMIC_RELEASE);
+   else
+      __atomic_fetch_and(w, ~BITSET_BIT(index), __ATOMIC_RELEASE);
+}
+
+static inline bool
+hk_isim_array_view(const struct hk_device *dev, uint32_t index)
+{
+   return index && index < HK_MAX_DESCRIPTORS &&
+          (__atomic_load_n(&dev->isim_array_views[BITSET_BITWORD(index)],
+                           __ATOMIC_ACQUIRE) &
+           BITSET_BIT(index));
+}

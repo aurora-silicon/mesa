@@ -5282,13 +5282,15 @@ isim_one_d(enum agx_descriptor_generation gen, struct agx_native_texture_descrip
    return true;
 }
 
-/* Undo hk_image_view's 2D-to-array lowering for Metal SMP. Keep 3D LUTs and
- * multi-layer views in their native form. */
+/* Undo hk_image_view's 2D-to-array lowering for Metal SMP. Keep 3D LUTs,
+ * multi-layer views and views created as 2D arrays (`array`: Metal's
+ * Type2DArray, which Apple's code samples with a layer) in their native
+ * form. */
 static bool
-isim_metal_texture(enum agx_descriptor_generation gen,
+isim_metal_texture(enum agx_descriptor_generation gen, bool array,
                    struct agx_native_texture_descriptor *tex)
 {
-   if (gen == AGX_DESCRIPTOR_GENERATION_9) {
+   if (gen == AGX_DESCRIPTOR_GENERATION_9 && !array) {
       agx_unpack(NULL, tex->opaque, TEXTURE_GEN9, view);
       if (view.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY && view.depth == 1) {
          view.dimension = AGX_TEXTURE_DIMENSION_2D;
@@ -5424,7 +5426,9 @@ isim_stage_tables(struct hk_cmd_buffer *cmd, const struct hk_descriptor_state *d
          if (!index) {
             if (!hk_set_null_native_texture(gen, &tex[i]))
                return false;
-         } else if (!isim_metal_texture(gen, &tex[i])) {
+         } else if (!isim_metal_texture(
+                       gen, hk_isim_array_view(dev, entry.sw.sampled_heap_index),
+                       &tex[i])) {
             return false;
          }
          if (index && ((one_d | one_d_array) & BITFIELD_BIT(i)) &&

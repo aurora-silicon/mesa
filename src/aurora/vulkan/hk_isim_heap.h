@@ -219,7 +219,8 @@ isim_heap_texture(VkDevice device, uint32_t index, VkImageView view)
    struct agx_native_texture_descriptor tex;
    if (iview) {
       tex = iview->planes[0].sampled;
-      if (!isim_metal_texture(gen, &tex))
+      if (!isim_metal_texture(
+             gen, iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY, &tex))
          return false;
    } else if (!hk_set_null_native_texture(gen, &tex)) {
       return false;
