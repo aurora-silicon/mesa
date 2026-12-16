@@ -59,6 +59,10 @@ static const uint32_t write_spv[] = {
 #include "bvh/hk_bvh_write.spv.h"
 };
 
+static const uint32_t isim_instances_spv[] = {
+#include "bvh/hk_isim_instances.spv.h"
+};
+
 static const uint32_t soft_copy_spv[] = {
 #include "bvh/hk_bvh_soft_copy.spv.h"
 };
@@ -4165,6 +4169,77 @@ hk_CmdBuildAccelerationStructuresKHR(
 
    hk_cmd_build_acceleration_structures(commandBuffer, infoCount, pInfos,
                                         ppBuildRangeInfos, NULL, NULL);
+}
+
+/* The runtime reserves a VkAccelerationStructureInstanceKHR array in its
+ * scratch range, separate from the KHR scratch. It keeps every BLAS alive
+ * and checks the GPU validation word when the command buffer retires. */
+PUBLIC VkResult
+isim_cmd_build_instances(VkCommandBuffer commandBuffer,
+                         const VkAccelerationStructureBuildGeometryInfoKHR *info,
+                         const VkAccelerationStructureBuildRangeInfoKHR *range,
+                         uint64_t descriptors, uint64_t stride, uint32_t user_id,
+                         const uint64_t *blases, uint32_t blas_count, uint64_t error);
+
+PUBLIC VkResult
+isim_cmd_build_instances(VkCommandBuffer commandBuffer,
+                         const VkAccelerationStructureBuildGeometryInfoKHR *info,
+                         const VkAccelerationStructureBuildRangeInfoKHR *range,
+                         uint64_t descriptors, uint64_t stride, uint32_t user_id,
+                         const uint64_t *blases, uint32_t blas_count, uint64_t error)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!dev->gen1_rq_instances || !info || !range || !range->primitiveCount ||
+       info->type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR ||
+       info->geometryCount != 1 || !info->pGeometries ||
+       info->pGeometries->geometryType != VK_GEOMETRY_TYPE_INSTANCES_KHR ||
+       !descriptors || user_id > 1 || stride < 64 + 4 * user_id || stride % 4 ||
+       !blases || !blas_count || blas_count > UINT32_MAX / 8 || !error)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   VK_FROM_HANDLE(vk_acceleration_structure, dst, info->dstAccelerationStructure);
+   struct hk_isim_instance_args args = {
+      .descriptors = descriptors, .stride = stride,
+      .instances = info->pGeometries->geometry.instances.data.deviceAddress,
+      .tlas = hk_as_native_va(dst), .size = dst->size,
+      .error = error, .count = range->primitiveCount,
+      .blas_count = blas_count, .user_id = user_id,
+   };
+   const uint32_t id = hk_gen1_as_id_at(dev, args.tlas);
+   if (!args.instances || !id || id == UINT32_MAX ||
+       args.size < 192 + 16ull * args.count)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   args.blases = hk_pool_upload(cmd, blases, 8 * blas_count, 8);
+   if (!args.blases)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   VkPipeline pipeline;
+   VkPipelineLayout layout;
+   VkResult result = get_pipeline_spv(dev, "hk-isim-instances", isim_instances_spv,
+                                      sizeof(isim_instances_spv), sizeof(args),
+                                      &pipeline, &layout);
+   if (result != VK_SUCCESS)
+      return result;
+
+   hk_copy_pending_drain(cmd);
+   for (args.pass = 0; args.pass < 2; ++args.pass) {
+      struct hk_meta_save save;
+      hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+      vk_common_CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                 0, sizeof(args), &args);
+      hk_cmd_dispatch_unaligned(commandBuffer, args.count, 1, 1);
+      hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      if (!args.pass) {
+         vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+         hk_CmdBuildAccelerationStructuresKHR(commandBuffer, 1, info, &range);
+         vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+      }
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return cmd->vk.record_result;
+   }
+   return VK_SUCCESS;
 }
 
 VKAPI_ATTR void VKAPI_CALL
