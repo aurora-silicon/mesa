@@ -107,7 +107,7 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
        (c->scratch & 3) || c->scratch > 262140 || c->pre_scratch > 4096 ||
        c->shared > 32768 || !c->max_threads || c->max_threads > 1024 ||
        c->max_threads > agx_occupancy_for_register_count(c->gprs).max_threads ||
-       (c->flags & ~0xf) || c->nbuf > 31 || c->ntex > ISIM_CS_MAX_WORDS ||
+       (c->flags & ~0x1f) || c->nbuf > 31 || c->ntex > ISIM_CS_MAX_WORDS ||
        c->nsmp > 16 || c->nword > 16 ||
        c->nsmp + c->nword > ISIM_CS_MAX_SAMPLERS ||
        c->nptr > ISIM_CS_MAX_POINTERS || c->nrange > ISIM_CS_MAX_RANGES ||
@@ -140,7 +140,9 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
       if (p[i] >= 16 || (i && p[i] <= p[i - 1]))
          return false;
    }
-   c->words = c->nbuf + c->nbounds + c->ntex + c->nsmp;
+   const bool stage_in = c->flags & ISIM_CS_FLAG_STAGE_IN;
+   c->words = c->nbuf + c->nbounds + c->ntex + c->nsmp +
+              (stage_in ? ISIM_CS_STAGE_IN_WORDS : 0);
    if (c->words > ISIM_CS_MAX_WORDS || !(p = isim_cs_take(&r, 8 * c->nword)))
       return false;
    for (unsigned i = 0; i < c->nword; i++)
@@ -166,7 +168,7 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
                  c->textures[i].access == (ISIM_CS_ACCESS_READ | ISIM_CS_ACCESS_WRITE);
       heap_writes |= !!(c->textures[i].access & ISIM_CS_ACCESS_HEAP_WRITE);
    }
-   bool heap = false;
+   bool heap = false, reads_region = false;
    for (unsigned i = 0; i < c->nptr; i++) {
       if (!(p = isim_cs_take(&r, 4)))
          return false;
@@ -179,6 +181,10 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
       case ISIM_CS_GRID_B:
       case ISIM_CS_DIVIDE:
          ok = !e->flags;
+         break;
+      case ISIM_CS_STAGE_IN:
+         ok = !e->flags && stage_in;
+         reads_region = true;
          break;
       case ISIM_CS_TEXTURES:
          ok = !e->flags && c->ntex;
@@ -201,6 +207,9 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
          break;
       case ISIM_CS_SAMPLERS:
          ok = !e->flags && c->nsmp + c->nword;
+         break;
+      case ISIM_CS_CALL_RECORD:
+         ok = !e->flags;
          break;
       default:
          ok = b && e->flags == !!(b->access & ISIM_CS_ACCESS_WRITE);
@@ -234,16 +243,20 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
          c->literal_bytes += n;
       } else if (e->kind == ISIM_CS_RANGE_LOAD) {
          const struct isim_compute_resource *b = isim_cs_buffer(c, e->source);
+         const bool region = e->source == ISIM_CS_STAGE_IN;
          if ((e->offset & 3) || e->offset > (1u << 30) ||
-             !(e->source == ISIM_CS_GRID_A || e->source == ISIM_CS_GRID_B ||
+             (region && (!stage_in || e->offset + 2 * e->count > ISIM_CS_STAGE_IN_BYTES)) ||
+             !(e->source == ISIM_CS_GRID_A || e->source == ISIM_CS_GRID_B || region ||
                (b && (b->access & ISIM_CS_ACCESS_BOUNDS))))
             return false;
+         reads_region |= region;
       } else if (e->kind != ISIM_CS_RANGE_CONSTANTS || e->source ||
                  e->offset + 2 * e->count > c->block_bytes) {
          return false;
       }
    }
-   if (c->nrange + !!c->table_bytes > ISIM_CS_MAX_RANGES)
+   /* The region is pushed exactly for a recipe that reads it. */
+   if (c->nrange + !!c->table_bytes > ISIM_CS_MAX_RANGES || reads_region != stage_in)
       return false;
    for (unsigned i = 0; i < c->uniforms; i++) {
       if ((c->live[i / 64] & BITFIELD64_BIT(i % 64)) && !used[i])

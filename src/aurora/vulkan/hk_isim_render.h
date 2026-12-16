@@ -5,6 +5,7 @@
 #include "hk_isim_generated.h"
 #include "hk_isim_dynamic.h"
 #include "hk_isim_dynamic_link.h"
+#include "hk_isim_compute_abi.h"
 
 /* Published rows are immutable for the lifetime of this ICD. Reserve
  * independent IDs for compiler responses, deduplicated across devices. */
@@ -13,7 +14,8 @@ static_assert(ARRAY_SIZE(recipes) < ISIM_DYNAMIC_FIRST, "native recipe ids");
 struct isim_extra {
    struct isim_recipe recipe;
    enum agx_chip chip;
-   uint8_t link[69], len;
+   /* Linkage blob: version 2 is at most 7 + 2 * (32 + 4) bytes. */
+   uint8_t link[96], len;
 };
 static struct isim_extra isim_extra_rows[1024];
 static unsigned isim_extra_count;
@@ -181,6 +183,8 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
        * clamping a depth to the viewport range (ISIM_LOAD_DEPTH_RANGE). */
       s->info.fs.epilog_key.write_z = !!(r->flags & ISIM_RECIPE_WRITES_DEPTH);
       s->info.fs.epilog_key.write_s = !!(r->flags & ISIM_RECIPE_WRITES_STENCIL);
+      /* Its alpha-to-coverage is a coverage update in the program itself. */
+      s->info.fs.a2c_in_main = !!(r->flags & ISIM_RECIPE_ALPHA_TO_COVERAGE);
       i->depth_layout = (r->flags & ISIM_RECIPE_WRITES_DEPTH) ? FRAG_DEPTH_LAYOUT_ANY
                                                              : FRAG_DEPTH_LAYOUT_UNCHANGED;
       for (unsigned j = 0; j < p->ptr_count; j++)
@@ -196,7 +200,8 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
       i->needs_quad_derivatives = i->disable_tri_merging = p->textures != 0;
       i->g17p_sampled_fragment = p->textures && dev->dev.chip != AGX_CHIP_G17S;
    } else {
-      s->info.default_layer_zero = true;
+      /* The layer is 0 unless Metal's vertex program writes it. */
+      s->info.default_layer_zero = !(s->b.info.outputs & VARYING_BIT_LAYER);
       for (unsigned j = 0; j < p->ptr_count; j++)
          i->uses_base_param |= p->pointers[j] == 45;
       for (unsigned j = 0; j < p->load_count; j++)
@@ -219,10 +224,12 @@ isim_import_pair(VkDevice device, const void *vs, size_t vs_size,
    const struct isim_recipe *r = isim_recipe_for(id);
    const enum agx_chip chip = id >= ISIM_DYNAMIC_FIRST
       ? isim_extra_rows[id - ISIM_DYNAMIC_FIRST].chip : ISIM_CHIP;
+   /* A fragment stage exists exactly when the recipe has a pixel release; it
+    * may write no colour slot (isim_decode_core()). */
    if (!r || dev->dev.chip != chip || dev->vk.shader_ops != &hk_device_shader_ops ||
-       !out || !vs || (r->classes && !fs) || vs_size != r->stages[0].size || fs_size != r->stages[1].size)
+       !out || !vs || (isim_recipe_fragment(r) && !fs) || vs_size != r->stages[0].size || fs_size != r->stages[1].size)
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
-   const unsigned count = r->classes ? 2 : 1;
+   const unsigned count = isim_recipe_fragment(r) ? 2 : 1;
    blake3_hash digests[2];
    for (unsigned i = 0; i < count; ++i) {
       char hex[BLAKE3_HEX_LEN];
@@ -264,12 +271,13 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
    return isim_import_pair(device, vs, vs_size, fs, fs_size, out, id);
 }
 
-/* The recipe containers and ISR2 record tags (hex) this driver decodes and
- * honours. The runtime frames this string after every native compile request,
+/* The recipe containers, ISR2 record tags (hex) and linkage blob versions
+ * past 1 (L<n>) this driver decodes and honours. The runtime frames this string after every native compile request,
  * so a worker answers only in a form this driver takes, or refuses by name.
  * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
-#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20"
-static const char isim_recipe_accept_text[] = "isim-accept " ISIM_RECIPE_ACCEPT;
+#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20 31 L2 FZ"
+static const char isim_recipe_accept_text[] =
+   "isim-accept " ISIM_RECIPE_ACCEPT " " ISIM_COMPUTE_ACCEPT;
 
 PUBLIC const char *
 isim_recipe_accept(void);

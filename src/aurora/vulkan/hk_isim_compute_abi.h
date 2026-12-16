@@ -10,11 +10,25 @@
 
 #include <stdint.h>
 
+/* The compute container and the ISC1 forms past it that isim_decode_compute
+ * honours, appended to isim_recipe_accept (ISR2.md, "Version handshake"):
+ * CH the texture heap (sources 42, 43 and 46 and ImageHeapIndex constants),
+ * CB those sources and the sampler heap (47) as one index space, the Metal
+ * heaps of set 1 (hk_isim_heaps.h): a kernel may read them through resource
+ * IDs from argument buffers, with no ImageHeapIndex constant for a texture
+ * it uses, and write through 43 with no texture mask,
+ * CS the stage-in region (source 40 with ISIM_CS_FLAG_STAGE_IN), CR the
+ * dynamic library call record (source 61, ISIM_CS_CALL_RECORD). The worker
+ * answers only in these forms, or refuses by name (compute.check_accepted).
+ * Add a form here in the commit that teaches isim_decode_compute it. */
+#define ISIM_COMPUTE_ACCEPT "ISC1 CH CB CS CR"
+
 /* Pointer-table sources the driver fills, besides Metal buffer slots 0..30. */
 enum isim_compute_source {
    ISIM_CS_GRID_A = 35,   /* uint3 multiplied by GRID_B: threads per grid */
    ISIM_CS_GRID_B = 36,
    ISIM_CS_DIVIDE = 37,   /* {m, s} per threads-per-threadgroup value */
+   ISIM_CS_STAGE_IN = 40, /* the stage-in region: origin[3], size[3] */
    ISIM_CS_HEAP_TEXTURES = 42, /* Metal texture heap (hk_isim_heaps.h) */
    ISIM_CS_HEAP_IMAGES = 43,   /* Metal image (PBE) heap */
    ISIM_CS_TEXTURES = 44, /* dense texture descriptors */
@@ -22,6 +36,10 @@ enum isim_compute_source {
    ISIM_CS_HEAP_INFO = 46,     /* Metal heap info words */
    ISIM_CS_HEAP_SAMPLERS = 47, /* Metal sampler heap */
    ISIM_CS_SAMPLERS = 48, /* bound samplers, then constexpr samplers */
+   /* A kernel that calls dynamic library functions: the call context record.
+    * With the context flag (uniform source 62) zero, only the constant
+    * program reads it, 4 bytes at +20 that main then ignores (compute.py). */
+   ISIM_CS_CALL_RECORD = 61,
 };
 
 enum isim_compute_range_kind {
@@ -44,6 +62,11 @@ enum isim_compute_range_kind {
 #define ISIM_CS_FLAG_MATRIX 2
 #define ISIM_CS_FLAG_WRITES_IMAGES 4
 #define ISIM_CS_FLAG_READS_IMAGES 8
+/* Reads the stage-in region (ISIM_CS_STAGE_IN), which the runtime pushes
+ * after the resource words as two uvec4: the origin and the size. */
+#define ISIM_CS_FLAG_STAGE_IN 16
+#define ISIM_CS_STAGE_IN_BYTES 24
+#define ISIM_CS_STAGE_IN_WORDS 4
 #define ISIM_CS_MAX_WORDS 32 /* 64-bit push words: the 256-byte window */
 #define ISIM_CS_MAX_RANGES 16
 #define ISIM_CS_MAX_SAMPLERS 32

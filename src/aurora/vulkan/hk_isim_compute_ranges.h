@@ -6,8 +6,9 @@
  * included by hk_cmd_buffer.c after isim_const_sampler. The runtime pushes
  * one 64-bit word per resource: each buffer's biased address, the bounds of
  * each buffer a range loads from, each texture's index with its Metal
- * texture type and each bound sampler's index. Everything else comes from
- * the recipe and the dispatch.
+ * texture type and each bound sampler's index, then, for a kernel that reads
+ * the stage-in region, the region as two uvec4 (origin, size, each with a
+ * zero w). Everything else comes from the recipe and the dispatch.
  */
 #include "hk_isim_compute_abi.h"
 #include "hk_isim_image.h"
@@ -89,7 +90,7 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
       }
    }
 
-   uint64_t tables[4] = {0}; /* textures, images, samplers, heap words */
+   uint64_t tables[3] = {0}; /* textures, images, samplers */
    const struct hk_descriptor_set *set = desc->sets[1];
    if ((c->ntex || c->nsmp) &&
        (!set || !set->layout || !set->mapped_ptr ||
@@ -132,6 +133,18 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
       if (!tables[2])
          return false;
    }
+   /* Apple's fetch reads setStageInRegion's six words, origin then size. */
+   uint64_t region = 0;
+   if (c->flags & ISIM_CS_FLAG_STAGE_IN) {
+      uint32_t pushed[8], words[ISIM_CS_STAGE_IN_BYTES / 4];
+      memcpy(pushed, push + w, sizeof(pushed));
+      w += ISIM_CS_STAGE_IN_WORDS;
+      memcpy(words, pushed, 12);
+      memcpy(words + 3, pushed + 4, 12);
+      region = hk_pool_upload(cmd, words, sizeof(words), 16);
+      if (!region)
+         return false;
+   }
    assert(w == c->words);
 
    /* threads per grid = A * B: (grid, 1) for dispatchThreads and
@@ -146,7 +159,8 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
       divide |= src == ISIM_CS_DIVIDE;
    }
    for (unsigned i = 0; i < c->nrange; i++) {
-      if (c->ranges[i].kind == ISIM_CS_RANGE_LOAD && c->ranges[i].source >= 31)
+      if (c->ranges[i].kind == ISIM_CS_RANGE_LOAD &&
+          (c->ranges[i].source == ISIM_CS_GRID_A || c->ranges[i].source == ISIM_CS_GRID_B))
          grid[0] = 1;
    }
    if (grid[0]) {
@@ -188,6 +202,14 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
          case ISIM_CS_GRID_A: value = grid[0]; break;
          case ISIM_CS_GRID_B: value = grid[1]; break;
          case ISIM_CS_DIVIDE: value = divide; break;
+         case ISIM_CS_STAGE_IN: value = region; break;
+         case ISIM_CS_CALL_RECORD: {
+            static const uint8_t record[64];
+            value = hk_pool_upload(cmd, record, sizeof(record), 16);
+            if (!value)
+               return false;
+            break;
+         }
          case ISIM_CS_TEXTURES: value = tables[0]; break;
          case ISIM_CS_IMAGES: value = tables[1]; break;
          case ISIM_CS_SAMPLERS: value = tables[2]; break;
@@ -263,6 +285,8 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
          if (e->offset + 2 * e->count > 16)
             return false;
          address_of = grid[e->source == ISIM_CS_GRID_B] + e->offset;
+      } else if (e->source == ISIM_CS_STAGE_IN) {
+         address_of = region + e->offset; /* inside the region: decoded */
       } else {
          /* Metal leaves a read past the buffer undefined. Read zeros
           * instead of whatever memory follows it. */

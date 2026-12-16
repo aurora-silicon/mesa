@@ -51,6 +51,11 @@
 #define ISIM_PTR_TEXTURE_HEAP 47
 #define ISIM_PTR_SAMPLER_HEAP 52
 
+/* Owner (d): a recipe has a fragment when it writes colour or its loader
+ * releases pixel classes. A depth, stencil or alpha-tested fragment without
+ * colour has classes 0 and release 0x2fe (or 0x2ff when it does nothing). */
+#define isim_recipe_fragment(r) ((r)->classes || (r)->release)
+
 struct isim_load {
    uint16_t start, count;
    uint8_t binding;
@@ -68,6 +73,10 @@ struct isim_stage {
    uint32_t textures, samplers;
    uint8_t first, constant_count;
    uint64_t constants[16];
+   /* Record SAMPLING: dense sampler positions (bound samplers, then the
+    * constants) that a depth comparison reads, and dense texture positions
+    * Apple's code reads as 1D and as 1D arrays. */
+   uint16_t compare, one_d, one_d_array;
 };
 
 struct isim_recipe {
