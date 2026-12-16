@@ -199,26 +199,27 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
    c->nconst = h[92];
    c->ntg = h[93];
 
-   /* Header byte 82: a ray-tracing kernel's SCS driver bytes, else 1 for a
-    * kernel with linked functions (compute.py encode). */
+   /* Header bytes 82..84: a ray-tracing kernel's SCS driver bytes, zero
+    * otherwise. ISIM_CS_FLAG_LINKED: an ISF1 trailer of linked functions
+    * follows the recipe; a ray-tracing kernel has none (compute.py encode). */
    const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
-   const uint16_t byte82 = isim_cs_u16(h + 82);
-   c->rt_driver_bytes = rt ? byte82 : 0;
-   const uint16_t linked = rt ? 0 : byte82;
-   if (rt != !!c->rt_driver_bytes || c->rt_driver_bytes > ISIM_CS_RT_DRIVER_BYTES ||
+   const bool linked = c->flags & ISIM_CS_FLAG_LINKED;
+   c->rt_driver_bytes = isim_cs_u16(h + 82);
+   if (rt != !!c->rt_driver_bytes || (rt && linked) ||
+       c->rt_driver_bytes > ISIM_CS_RT_DRIVER_BYTES ||
        (c->rt_driver_bytes > ISIM_CS_RT_COMPACT_BYTES &&
         c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES &&
         c->rt_driver_bytes != ISIM_CS_RT_QUERY_BYTES) ||
        (rt && (!agx_chip_gen1_rt(chip) || c->table_bytes < ISIM_CS_RT_TABLE_BYTES)))
       return false;
-   if (linked > 1 || !c->size || c->size > (1u << 20) ||
+   if (!c->size || c->size > (1u << 20) ||
        ((c->size | c->entry | c->pre_size | c->uniforms) & 1) ||
        c->entry >= c->size || c->pre_size > c->entry || !c->pre_size != !c->pre_gprs ||
        !c->gprs || c->gprs > 256 || c->pre_gprs > 256 || c->uniforms > 512 ||
        (c->scratch & 3) || c->scratch > 262140 || c->pre_scratch > 4096 ||
        c->shared > 32768 || !c->max_threads || c->max_threads > 1024 ||
        c->max_threads > agx_occupancy_for_register_count(c->gprs).max_threads ||
-       (c->flags & ~0x3f) || c->nbuf > 31 || c->ntex > ISIM_CS_MAX_WORDS ||
+       (c->flags & ~0x7f) || c->nbuf > 31 || c->ntex > ISIM_CS_MAX_WORDS ||
        c->nsmp > 16 || c->nword > 16 ||
        c->nsmp + c->nword > ISIM_CS_MAX_SAMPLERS ||
        c->nptr > ISIM_CS_MAX_POINTERS || c->nrange > ISIM_CS_MAX_RANGES ||

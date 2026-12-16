@@ -87,6 +87,8 @@ enum isim_compute_range_kind {
 #define ISIM_CS_RT_INSTANCE_BYTES 92 /* static instance intersector */
 #define ISIM_CS_RT_DRIVER_BYTES 304 /* GEN1 candidate allocation */
 #define ISIM_CS_RT_QUERY_BYTES 276 /* primitive intersection_query */
+/* A kernel with linked functions: an ISF1 trailer follows the recipe. */
+#define ISIM_CS_FLAG_LINKED 64
 #define ISIM_CS_MAX_WORDS 32 /* 64-bit push words: the 256-byte window */
 #define ISIM_CS_MAX_RANGES 16
 #define ISIM_CS_MAX_SAMPLERS 32
