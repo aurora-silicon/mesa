@@ -3811,6 +3811,20 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
                          hk_rt_features_enabled(&dev->vk.enabled_features);
    if (native_rq && !hk_gen1_rq_init_generated(dev))
       return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+   if (hk_rt_features_enabled(&dev->vk.enabled_features)) {
+      /* Which kernel contract ray queries run on, once per device that
+       * enables ray tracing: the deciding bits are the kernel's. */
+      const uint64_t f = dev->dev.params.features;
+      mesa_logw("hk: ray tracing: %s kernel, features 0x%" PRIx64
+                ": ray query %d (render ray query %d, exact prior %d), "
+                "resources %d, G18 compute resources %d; native ray query %d",
+                dev->dev.aurora_v2 ? "aurora" : "asahi", f,
+                hk_g17p_rt_enabled(&dev->dev),
+                !!(f & DRM_ASAHI_FEATURE_RENDER_RAY_QUERY),
+                !!(f & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS),
+                hk_gen1_rq_resources(&dev->dev),
+                !!(f & DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES), native_rq);
+   }
    dev->gen1_rq_instances = dev->gen1_native_rq;
    dev->gen1_rq_candidates = dev->gen1_rq_instances;
    dev->gen1_native_fragment_rq = dev->gen1_rq_candidates;
