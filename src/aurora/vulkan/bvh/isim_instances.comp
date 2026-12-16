@@ -58,8 +58,8 @@ main()
       return;
    }
 
-   // agx3_envelope.comp writes the pointer table offset at +128.
-   // agx3_leaf.comp indexes it by original instance number, even after
+   // agx3 and agx3c_legacy both put the pointer table offset at +128.
+   // Their leaf encoders index it by original instance number, even after
    // sorting, and stores record_offset + 4. Empty structures have no table.
    uint64_t pointers = DEREF(REF(uint64_t)(args.tlas + 128ul));
    if (pointers == 0ul)
@@ -79,9 +79,25 @@ main()
       return;
    }
    uint64_t record = args.tlas + body - 4ul;
-   // RIA1/2 get_primitive_acceleration_structure_instance_acceleration_structure
+   uint blas_id = DEREF(REF(uint32_t)(record + 4ul));
+   if (args.m5_blas_ids != 0ul) {
+      // M5 retains inactive leaves on updates. Never enable traversal of
+      // ID zero, even if the descriptor requested a nonzero mask.
+      if (index >= args.blas_count)
+         return; // Pass 0 already flagged this descriptor.
+      uint expected = DEREF(INDEX(uint32_t, args.m5_blas_ids, index));
+      if (blas_id == 0u)
+         mask = 0u;
+      else if (blas_id != expected) {
+         atomicOr(DEREF(REF(uint32_t)(args.error)), 8u);
+         DEREF(REF(uint32_t)(record + 12ul)) = 0u;
+         return;
+      }
+      blas_id = expected;
+   }
+   // RIA1/2/3 get_primitive_acceleration_structure_instance_acceleration_structure
    // loads this word by instance ID. The Vulkan tuple has a constant 1 here.
-   DEREF(REF(uint32_t)(entry + 8ul)) = DEREF(REF(uint32_t)(record + 4ul));
+   DEREF(REF(uint32_t)(entry + 8ul)) = blas_id;
    uint user_id = 0u;
    if (args.user_id != 0u)
       user_id = DEREF(REF(uint32_t)(src + 64ul));

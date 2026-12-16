@@ -4192,7 +4192,8 @@ isim_cmd_build_instances(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!dev->gen1_rq_instances || !info || !range || !range->primitiveCount ||
+   const bool m5 = dev->m5_native_as && dev->dev.chip == AGX_CHIP_G17S;
+   if ((!dev->gen1_rq_instances && !m5) || !info || !range || !range->primitiveCount ||
        info->type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR ||
        info->geometryCount != 1 || !info->pGeometries ||
        info->pGeometries->geometryType != VK_GEOMETRY_TYPE_INSTANCES_KHR ||
@@ -4208,10 +4209,27 @@ isim_cmd_build_instances(VkCommandBuffer commandBuffer,
       .error = error, .count = range->primitiveCount,
       .blas_count = blas_count, .user_id = user_id,
    };
-   const uint32_t id = hk_gen1_as_id_at(dev, args.tlas);
+   const uint32_t id = m5 ? hk_m5_as_id_at(dev, args.tlas)
+                          : hk_gen1_as_id_at(dev, args.tlas);
    if (!args.instances || !id || id == UINT32_MAX ||
        args.size < 192 + 16ull * args.count)
       return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (m5) {
+      /* The KHR builder needs Vulkan addresses. RIA3 needs M5 table IDs,
+       * including in the original-order pointer pairs. Resolve the live
+       * mappings now, then match them to the GPU-built records in pass 1.
+       * A pending binding or an image rounded up to 1 KiB cannot be used. */
+      struct agx_ptr ids = hk_pool_alloc(cmd, 4 * blas_count, 4);
+      if (!ids.cpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      for (uint32_t i = 0; i < blas_count; ++i) {
+         const uint32_t blas_id = hk_m5_as_id_at(dev, blases[i]);
+         if (!blas_id || blas_id == UINT32_MAX)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+         ((uint32_t *)ids.cpu)[i] = blas_id;
+      }
+      args.m5_blas_ids = ids.gpu;
+   }
    args.blases = hk_pool_upload(cmd, blases, 8 * blas_count, 8);
    if (!args.blases)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
