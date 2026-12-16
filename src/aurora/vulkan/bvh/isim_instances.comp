@@ -64,18 +64,24 @@ main()
    uint64_t pointers = DEREF(REF(uint64_t)(args.tlas + 128ul));
    if (pointers == 0ul)
       return;
-   if (pointers > args.size - 16ul * uint64_t(args.count)) {
+   uint64_t end = DEREF(REF(uint64_t)(args.tlas + 120ul));
+   if (pointers < 192ul || (pointers & 15ul) != 0ul || end > args.size ||
+       end - pointers != 16ul * uint64_t(args.count)) {
       atomicOr(DEREF(REF(uint32_t)(args.error)), 2u);
       return;
    }
-   uint64_t body = DEREF(REF(uint64_t)(args.tlas + pointers + 16ul * uint64_t(i)));
+   uint64_t entry = args.tlas + pointers + 16ul * uint64_t(i);
+   uint64_t body = DEREF(REF(uint64_t)(entry));
    if (body == 0ul)
       return;
-   if (body < 196ul || body > args.size - 124ul || (body & 63ul) != 4ul) {
+   if (body < 196ul || body > pointers - 124ul || (body & 63ul) != 4ul) {
       atomicOr(DEREF(REF(uint32_t)(args.error)), 4u);
       return;
    }
    uint64_t record = args.tlas + body - 4ul;
+   // RIA1/2 get_primitive_acceleration_structure_instance_acceleration_structure
+   // loads this word by instance ID. The Vulkan tuple has a constant 1 here.
+   DEREF(REF(uint32_t)(entry + 8ul)) = DEREF(REF(uint32_t)(record + 4ul));
    uint user_id = 0u;
    if (args.user_id != 0u)
       user_id = DEREF(REF(uint32_t)(src + 64ul));

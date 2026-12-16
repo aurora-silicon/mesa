@@ -4192,8 +4192,8 @@ isim_cmd_build_instances(VkCommandBuffer commandBuffer,
       .error = error, .count = range->primitiveCount,
       .blas_count = blas_count, .user_id = user_id,
    };
-   if (!args.instances || !hk_gen1_as_id_at(dev, args.tlas) ||
-       args.tlas % LIBAGX_GEN1_AS_BASE_ALIGNMENT ||
+   const uint32_t id = hk_gen1_as_id_at(dev, args.tlas);
+   if (!args.instances || !id || id == UINT32_MAX ||
        args.size < 192 + 16ull * args.count)
       return VK_ERROR_FEATURE_NOT_PRESENT;
    args.blases = hk_pool_upload(cmd, blases, 8 * blas_count, 8);
