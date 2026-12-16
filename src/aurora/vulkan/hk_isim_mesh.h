@@ -163,12 +163,13 @@ isim_import_mesh(VkDevice device, const void *ms, size_t ms_size,
    struct isim_mesh m;
    size_t rest;
    if (!out || !ms || !fs || !threads || !isim_mesh_trailer(data, len, &m, &rest) ||
-       dev->dev.chip != ISIM_CHIP || dev->vk.shader_ops != &hk_device_shader_ops ||
+       dev->vk.shader_ops != &hk_device_shader_ops ||
        (!agx_chip_gen1_mesh(dev->dev.chip) &&
         (!agx_chip_g17_m5(dev->dev.chip) ||
          !(dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2))))
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
-   const unsigned id = isim_register_extra(data, rest);
+   /* The row names its chip; isim_register_extra() takes only the device's own. */
+   const unsigned id = isim_register_extra(dev->dev.chip, data, rest);
    const struct isim_recipe *r = isim_recipe_for(id);
    if (!id || !r || !r->classes || ms_size != r->stages[0].size ||
        fs_size != r->stages[1].size ||
