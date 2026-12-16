@@ -116,7 +116,8 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
       for (unsigned i = 0; i < s->ptr_count; i++) {
          unsigned b = p[i];
          if (b >= buffers && b != 255 && !(vertex && b == 45) && !(b == 49 && nt) &&
-             !(b == 53 && (ns || s->constant_count)))
+             !(b == 53 && (ns || s->constant_count)) &&
+             !(!vertex && b == ISIM_LOAD_DEPTH_RANGE))
             return false;
          s->pointers[i] = b;
       }
@@ -161,7 +162,7 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
                return false;
          }
          memcpy(op->literal, p, n);
-      } else if (op->binding == 45) {
+      } else if (op->binding == 45 || op->binding == ISIM_LOAD_VERTEX_COUNT) {
          if (!vertex || op->offset || op->count != 2)
             return false;
       } else if (op->binding >= buffers || (op->offset & 3)) {
@@ -175,46 +176,263 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
    return true;
 }
 
+/* Metal depth and stencil attachment formats (MTLPixelFormat). Owner (d). */
+static unsigned
+isim_pipe_depth_format(unsigned metal)
+{
+   switch (metal) {
+   case 0: return PIPE_FORMAT_NONE;
+   case 250: return PIPE_FORMAT_Z16_UNORM;            /* Depth16Unorm */
+   case 252: return PIPE_FORMAT_Z32_FLOAT;            /* Depth32Float */
+   case 253: return PIPE_FORMAT_S8_UINT;              /* Stencil8 */
+   case 255: return PIPE_FORMAT_Z24_UNORM_S8_UINT;    /* Depth24Unorm_Stencil8 */
+   case 260: return PIPE_FORMAT_Z32_FLOAT_S8X24_UINT; /* Depth32Float_Stencil8 */
+   case 261: return PIPE_FORMAT_X32_S8X24_UINT;       /* X32_Stencil8 */
+   case 262: return PIPE_FORMAT_X24S8_UINT;           /* X24_Stencil8 */
+   default: return ~0u;
+   }
+}
+
 static bool
-isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
+isim_format_has_depth(unsigned format)
+{
+   return format == PIPE_FORMAT_Z16_UNORM || format == PIPE_FORMAT_Z32_FLOAT ||
+          format == PIPE_FORMAT_Z24_UNORM_S8_UINT ||
+          format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+}
+
+static bool
+isim_format_has_stencil(unsigned format)
+{
+   return format == PIPE_FORMAT_S8_UINT || format == PIPE_FORMAT_Z24_UNORM_S8_UINT ||
+          format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ||
+          format == PIPE_FORMAT_X32_S8X24_UINT || format == PIPE_FORMAT_X24S8_UINT;
+}
+
+/* Metal pixel format numbers (MTLPixelFormat) used by ISR2 records. Owner (c)
+ * extends this table; anything absent refuses the recipe. */
+static unsigned
+isim_pipe_format(unsigned metal)
+{
+   switch (metal) {
+   case 0: return PIPE_FORMAT_NONE;
+   case 10: return PIPE_FORMAT_R8_UNORM;
+   case 25: return PIPE_FORMAT_R16_FLOAT;
+   case 65: return PIPE_FORMAT_R16G16_FLOAT;
+   case 80: return PIPE_FORMAT_B8G8R8A8_UNORM;
+   case 81: return PIPE_FORMAT_B8G8R8A8_SRGB;
+   case 90: return PIPE_FORMAT_R10G10B10A2_UNORM;
+   case 115: return PIPE_FORMAT_R16G16B16A16_FLOAT;
+   default: return ~0u;
+   }
+}
+
+/* The ISR1 body after its magic: two legacy colour slots, the shared fields,
+ * then the stages. ISR2 carries the same bytes as record CORE. */
+static bool
+isim_decode_core(struct isim_recipe *out, const uint8_t *body, size_t size)
 {
    static const unsigned formats[] = {
       PIPE_FORMAT_NONE, PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R16G16B16A16_FLOAT,
       PIPE_FORMAT_R16G16_FLOAT, PIPE_FORMAT_R8_UNORM, PIPE_FORMAT_R10G10B10A2_UNORM,
       PIPE_FORMAT_R16_FLOAT,
    };
-   if (!r || !blob || size < 14 || memcmp(blob, "ISR1", 4))
+   if (size < 10 || body[7] > 1)
       return false;
-
-   struct isim_recipe out = {0};
    for (unsigned i = 0; i < 2; i++) {
-      unsigned f = blob[4 + i], mask = blob[6 + i];
-      if (f >= sizeof(formats) / sizeof(formats[0]) || (!f && (!i || mask)) ||
-          (mask != 0 && mask != 1 && mask != 2 && !(mask == 3 && f == 3) && mask != 15))
+      if (body[i] >= sizeof(formats) / sizeof(formats[0]))
          return false;
-      out.formats[i] = formats[f];
-      out.masks[i] = mask;
+      out->formats[i] = formats[body[i]];
+      out->masks[i] = body[2 + i];
    }
-   out.samples = blob[8];
-   out.buffers = blob[9];
-   out.classes = blob[10];
-   out.release = isim_u16(blob + 12);
-   if ((out.samples != 1 && out.samples != 4) || out.buffers > 16 ||
-       blob[11] > 1 || out.classes != ((out.masks[0] ? 1 : 0) | (out.masks[1] ? 2 : 0)) ||
-       !((out.classes == 0 && out.release == 0) ||
-         (out.classes && isim_release_partitions(out.release))))
+   out->rt_count = body[1] ? 2 : body[0] ? 1 : 0;
+   out->samples = body[4];
+   out->buffers = body[5];
+   out->classes = body[6];
+   out->packed = body[7];
+   out->release = isim_u16(body + 8);
+   out->depth_format = out->stencil_format = PIPE_FORMAT_NONE;
+   if (out->buffers > 16)
       return false;
-   out.packed = blob[11];
 
-   struct isim_reader reader = {blob + 14, size - 14};
-   const struct isim_stage *vs = &out.stages[0];
-   if (!isim_decode_stage(&reader, &out.stages[0], out.buffers, 0, true, out.packed))
+   struct isim_reader reader = {body + 10, size - 10};
+   const struct isim_stage *vs = &out->stages[0];
+   if (!isim_decode_stage(&reader, &out->stages[0], out->buffers, 0, true, out->packed))
       return false;
    unsigned first = __builtin_popcount(vs->textures) + __builtin_popcount(vs->samplers);
-   if ((out.classes && !isim_decode_stage(&reader, &out.stages[1], out.buffers, first, false, out.packed)) ||
-       reader.left)
-      return false;
+   return (!out->classes || isim_decode_stage(&reader, &out->stages[1], out->buffers, first,
+                                               false, out->packed)) && !reader.left;
+}
 
+/* Record TARGETS: u8 count, then per slot u16 Metal format (0 for nil), u8
+ * physical mask, u16 tile offset, u8 tile size. Replaces the CORE slots. */
+static bool
+isim_decode_targets(struct isim_recipe *out, const uint8_t *p, size_t n)
+{
+   if (n < 1 || !p[0] || p[0] > ISIM_MAX_RTS || n != 1 + 6u * p[0])
+      return false;
+   out->rt_count = p[0];
+   memset(out->formats, 0, sizeof(out->formats));
+   memset(out->masks, 0, sizeof(out->masks));
+   for (unsigned i = 0; i < out->rt_count; i++) {
+      const uint8_t *e = p + 1 + 6 * i;
+      const unsigned format = isim_pipe_format(isim_u16(e));
+      if (format == ~0u || e[2] > 15 || (format == PIPE_FORMAT_NONE && (e[2] || e[5])))
+         return false;
+      out->formats[i] = format;
+      out->masks[i] = e[2];
+      out->tile_offsets[i] = isim_u16(e + 3);
+      out->tile_sizes[i] = e[5];
+   }
+   return true;
+}
+
+/* Record DEPTH: u16 Metal depth format, u16 Metal stencil format. */
+static bool
+isim_decode_depth(struct isim_recipe *out, const uint8_t *p, size_t n)
+{
+   if (n != 4)
+      return false;
+   out->depth_format = isim_pipe_depth_format(isim_u16(p));
+   out->stencil_format = isim_pipe_depth_format(isim_u16(p + 2));
+   return out->depth_format != ~0u && out->stencil_format != ~0u &&
+          (out->depth_format == PIPE_FORMAT_NONE || isim_format_has_depth(out->depth_format)) &&
+          (out->stencil_format == PIPE_FORMAT_NONE ||
+           isim_format_has_stencil(out->stencil_format)) &&
+          (out->depth_format != PIPE_FORMAT_NONE || out->stencil_format != PIPE_FORMAT_NONE);
+}
+
+/* Record PIXEL: u8 samples, u8 written colour slots, u16 release, u32 flags. */
+static bool
+isim_decode_pixel(struct isim_recipe *out, const uint8_t *p, size_t n)
+{
+   if (n != 8)
+      return false;
+   out->samples = p[0];
+   out->classes = p[1];
+   out->release = isim_u16(p + 2);
+   memcpy(&out->flags, p + 4, 4);
+   return true;
+}
+
+/* Owner (f): record VERTEX decodes, and the vertex stage has exactly one
+ * load-248 element count, at the record's clamp half, when the record asks
+ * for a bound and none otherwise. The legacy packed table carries no record. */
+static bool
+isim_validate_vertex(const struct isim_recipe *r)
+{
+   struct isim_vertex v;
+   if (!isim_decode_vertex(r, &v) || (r->packed && r->vertex_size))
+      return false;
+   const struct isim_stage *vs = &r->stages[0];
+   unsigned counts = 0;
+   for (unsigned i = 0; i < vs->load_count; i++) {
+      if (vs->loads[i].binding == ISIM_LOAD_VERTEX_COUNT) {
+         if (vs->loads[i].start != v.clamp)
+            return false;
+         counts++;
+      }
+   }
+   return counts == (v.guard ? 1 : 0) && v.guard < vs->size - vs->entry;
+}
+
+/* Rules every decoded recipe must satisfy. Owners relax their own clauses. */
+static bool
+isim_validate_recipe(const struct isim_recipe *r, bool legacy)
+{
+   unsigned written = 0;
+   for (unsigned i = 0; i < r->rt_count; i++) {
+      const unsigned mask = r->masks[i];
+      if (mask)
+         written |= 1u << i;
+      if (legacy && ((r->formats[i] == PIPE_FORMAT_NONE && (!i || mask)) ||
+                     (mask != 0 && mask != 1 && mask != 2 &&
+                      !(mask == 3 && r->formats[i] == PIPE_FORMAT_R16G16_FLOAT) && mask != 15)))
+         return false;
+   }
+   if (r->rt_count > 2 || r->classes != written ||
+       !isim_validate_vertex(r) || r->arguments_size)
+      return false;
+   /* (d) 1, 2, 4 or 8 samples (record PIXEL); depth and stencil formats were
+    * checked by isim_decode_depth. Fragment flags need a fragment, and a
+    * depth, stencil or coverage update owns pixel class 1, so the loader
+    * must not release it. */
+   if ((r->samples != 1 && r->samples != 2 && r->samples != 4 && r->samples != 8) ||
+       (r->flags & ~ISIM_RECIPE_ZS_FLAGS) || (r->flags && !r->classes) ||
+       ((r->flags & (ISIM_RECIPE_CLASS1_UPDATES | ISIM_RECIPE_ALPHA_TO_COVERAGE)) &&
+        (r->release & 1)))
+      return false;
+   /* Tile memory: any release mask whose loader partitions Borealis can
+    * reproduce (isim_release_partitions); written slots and owned partitions
+    * may differ for read-only [[color(n)]] and raster order groups. */
+   return (r->classes == 0 && r->release == 0) ||
+          (r->classes && isim_release_partitions(r->release));
+}
+
+enum isim_record {
+   ISIM_RECORD_CORE = 1,
+   ISIM_RECORD_TARGETS = 0x10,
+   ISIM_RECORD_DEPTH = 0x11,
+   ISIM_RECORD_PIXEL = 0x12,
+   ISIM_RECORD_VERTEX = 0x20,
+   ISIM_RECORD_ARGUMENTS = 0x30,
+};
+
+/* ISR1: the CORE body after the magic. ISR2: u8 record count, then records of
+ * u8 tag, u16 length and payload. CORE comes first; every other tag may
+ * appear once and overrides the CORE fields it describes. Unknown tags
+ * refuse the recipe, so an older driver never half-understands a response. */
+static bool
+isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
+{
+   if (!r || !blob || size < 5)
+      return false;
+   struct isim_recipe out = {0};
+   if (!memcmp(blob, "ISR1", 4)) {
+      if (!isim_decode_core(&out, blob + 4, size - 4) || !isim_validate_recipe(&out, true))
+         return false;
+      *r = out;
+      return true;
+   }
+   if (memcmp(blob, "ISR2", 4))
+      return false;
+   const unsigned count = blob[4];
+   size_t at = 5;
+   uint64_t seen = 0;
+   for (unsigned i = 0; i < count; i++) {
+      if (size - at < 3)
+         return false;
+      const unsigned tag = blob[at], n = isim_u16(blob + at + 1);
+      const uint8_t *p = blob + at + 3;
+      at += 3;
+      if (size - at < n || (tag == ISIM_RECORD_CORE) != !i || (seen & BITFIELD64_BIT(tag & 63)))
+         return false;
+      seen |= BITFIELD64_BIT(tag & 63);
+      at += n;
+      bool ok;
+      switch (tag) {
+      case ISIM_RECORD_CORE: ok = isim_decode_core(&out, p, n); break;
+      case ISIM_RECORD_TARGETS: ok = isim_decode_targets(&out, p, n); break;
+      case ISIM_RECORD_DEPTH: ok = isim_decode_depth(&out, p, n); break;
+      case ISIM_RECORD_PIXEL: ok = isim_decode_pixel(&out, p, n); break;
+      case ISIM_RECORD_VERTEX:
+         ok = n && n <= sizeof(out.vertex);
+         if (ok)
+            memcpy(out.vertex, p, out.vertex_size = n);
+         break;
+      case ISIM_RECORD_ARGUMENTS:
+         ok = n && n <= sizeof(out.arguments);
+         if (ok)
+            memcpy(out.arguments, p, out.arguments_size = n);
+         break;
+      default: ok = false;
+      }
+      if (!ok)
+         return false;
+   }
+   const bool legacy = !(seen & BITFIELD64_BIT(ISIM_RECORD_TARGETS & 63));
+   if (!count || at != size || !isim_validate_recipe(&out, legacy))
+      return false;
    *r = out;
    return true;
 }

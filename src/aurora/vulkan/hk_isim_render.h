@@ -1,5 +1,6 @@
-/* Apple-compiled, monolithic shaders. The private tables are generated from
- * this chip's inspected compiler output. Never infer the ABI from code size. */
+/* Apple-compiled, monolithic shaders. The optional static rows are generated
+ * from one chip's inspected compiler output; compiler responses name their
+ * own chip. Never infer the ABI from code size. */
 #include "hk_isim.h"
 #include "hk_isim_generated.h"
 #include "hk_isim_dynamic.h"
@@ -11,23 +12,37 @@
 static_assert(ARRAY_SIZE(recipes) < ISIM_DYNAMIC_FIRST, "native recipe ids");
 struct isim_extra {
    struct isim_recipe recipe;
+   enum agx_chip chip;
    uint8_t link[69], len;
 };
 static struct isim_extra isim_extra_rows[1024];
 static unsigned isim_extra_count;
 static simple_mtx_t isim_extra_lock = SIMPLE_MTX_INITIALIZER;
 
-static unsigned
-isim_register_extra(const uint8_t *data, size_t len)
+/* The compiler target that produced a response, as its blob names it. */
+static const char *
+isim_chip_name(enum agx_chip chip)
 {
-   if (!data || len < 13)
+   switch (chip) {
+   case AGX_CHIP_G15S: return "g15s";
+   case AGX_CHIP_G16G: return "g16g";
+   case AGX_CHIP_G17P: return "g17p";
+   case AGX_CHIP_G17S: return "g17s";
+   default: return NULL;
+   }
+}
+
+/* Compiler responses carry their own target, so any device of a supported
+ * chip can import them. Only the static rows are bound to ISIM_CHIP. */
+static unsigned
+isim_register_extra(enum agx_chip device_chip, const uint8_t *data, size_t len)
+{
+   const char *chip = isim_chip_name(device_chip);
+   if (!chip || !data || len < 13)
       return 0;
-   const char *chip = ISIM_CHIP == AGX_CHIP_G15S ? "g15s" :
-                      ISIM_CHIP == AGX_CHIP_G16G ? "g16g" :
-                      ISIM_CHIP == AGX_CHIP_G17S ? "g17s" : "g17p";
    uint32_t n;
    memcpy(&n, data + 4, sizeof(n));
-   struct isim_extra row = {0};
+   struct isim_extra row = {.chip = device_chip};
    if (memcmp(data, chip, 4) || n > len - 13 || len - 8 - n > sizeof(row.link) ||
        !isim_decode_recipe(&row.recipe, data + 8, n))
       return 0;
@@ -61,15 +76,20 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
    const struct isim_stage *p = &r->stages[fs];
    const mesa_shader_stage stage = fs ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX;
    const bool packed = r->packed && !fs;
+   struct isim_vertex vertex;
+   if (!isim_decode_vertex(r, &vertex))
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   const bool bounded = !fs && vertex.guard;
    VkResult result = hk_init_link_ht(s, stage);
    if (result != VK_SUCCESS)
       return result;
 
    size_t size = p->size;
    if (!size || p->entry >= size || p->pre_size > p->entry ||
-       !p->gprs || p->gprs > 256 || p->uniforms > 512)
+       !p->gprs || p->gprs > 256 || p->uniforms > 512 ||
+       (bounded && (packed || vertex.guard >= size - p->entry)))
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
-   s->b.binary = malloc(size + (packed ? AGX3_ISEL_MAX_LENGTH : 0));
+   s->b.binary = malloc(size + (packed || bounded ? AGX3_ISEL_MAX_LENGTH : 0));
    if (!s->b.binary)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    memcpy(s->b.binary, text, size);
@@ -89,6 +109,25 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
       memmove(code + 4 + len, code + 4, size - 4);
       memcpy(code + 4, op, len);
+      size += len;
+   }
+   if (bounded) {
+      /* Apple's stage_in fetch is unchecked. Right after the shader reads its
+       * vertex ID, select 0 for an ID at or past the element count every
+       * fetched PerVertex buffer holds (load 248), even on GPU-written
+       * indices. The worker checked that no branch crosses this point. */
+      const struct agx3_isel_desc guard = {
+         .dest = vertex.reg, .cmp0 = vertex.reg, .sel_true = vertex.reg,
+         .cmp1_uniform = true, .cmp1 = vertex.clamp, .cond = AGX3_ISEL_ICOND_ULT,
+         .false_kind = AGX3_ISEL_IMMEDIATE, .wait_mask = 1u << (vertex.slot - 1),
+         .explicit_hints = true, .dest_cache = true,
+      };
+      uint8_t op[AGX3_ISEL_MAX_LENGTH], len;
+      if (!agx3_isel_encode(agx_chip_isa_encoding(dev->dev.chip), &guard, op, &len))
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      uint8_t *at = (uint8_t *)s->b.binary + p->entry + vertex.guard;
+      memmove(at + len, at, size - p->entry - vertex.guard);
+      memcpy(at, op, len);
       size += len;
    }
    s->code_ptr = s->b.binary;
@@ -135,7 +174,14 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
    }
    if (fs) {
       s->info.fs.g17p_samples = r->samples;
-      i->depth_layout = FRAG_DEPTH_LAYOUT_UNCHANGED;
+      /* (d) Apple's fragment writes depth and stencil itself (DEPTHF), after
+       * clamping a depth to the viewport range (ISIM_LOAD_DEPTH_RANGE). */
+      s->info.fs.epilog_key.write_z = !!(r->flags & ISIM_RECIPE_WRITES_DEPTH);
+      s->info.fs.epilog_key.write_s = !!(r->flags & ISIM_RECIPE_WRITES_STENCIL);
+      i->depth_layout = (r->flags & ISIM_RECIPE_WRITES_DEPTH) ? FRAG_DEPTH_LAYOUT_ANY
+                                                             : FRAG_DEPTH_LAYOUT_UNCHANGED;
+      for (unsigned j = 0; j < p->ptr_count; j++)
+         s->info.isim_depth_range |= p->pointers[j] == ISIM_LOAD_DEPTH_RANGE;
       /* Loader partitions come from Apple's release mask; the written
        * attachments (classes) may differ (read-only [[color(n)]],
        * raster_order_group). */
@@ -173,7 +219,9 @@ isim_import_pair(VkDevice device, const void *vs, size_t vs_size,
 {
    VK_FROM_HANDLE(hk_device, dev, device);
    const struct isim_recipe *r = isim_recipe_for(id);
-   if (!r || dev->dev.chip != ISIM_CHIP || dev->vk.shader_ops != &hk_device_shader_ops ||
+   const enum agx_chip chip = id >= ISIM_DYNAMIC_FIRST
+      ? isim_extra_rows[id - ISIM_DYNAMIC_FIRST].chip : ISIM_CHIP;
+   if (!r || dev->dev.chip != chip || dev->vk.shader_ops != &hk_device_shader_ops ||
        !out || !vs || (r->classes && !fs) || vs_size != r->stages[0].size || fs_size != r->stages[1].size)
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    const unsigned count = r->classes ? 2 : 1;
@@ -218,6 +266,22 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
    return isim_import_pair(device, vs, vs_size, fs, fs_size, out, id);
 }
 
+/* The recipe containers and ISR2 record tags (hex) this driver decodes and
+ * honours. The runtime frames this string after every native compile request,
+ * so a worker answers only in a form this driver takes, or refuses by name.
+ * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
+#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20"
+static const char isim_recipe_accept_text[] = "isim-accept " ISIM_RECIPE_ACCEPT;
+
+PUBLIC const char *
+isim_recipe_accept(void);
+
+PUBLIC const char *
+isim_recipe_accept(void)
+{
+   return isim_recipe_accept_text + sizeof("isim-accept ") - 1;
+}
+
 PUBLIC VkResult
 isim_import_dynamic(VkDevice device, const void *vs, size_t vs_size,
                     const void *fs, size_t fs_size, VkShaderEXT *out,
@@ -228,6 +292,7 @@ isim_import_dynamic(VkDevice device, const void *vs, size_t vs_size,
                     const void *fs, size_t fs_size, VkShaderEXT *out,
                     const uint8_t *data, size_t len)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
    return isim_import_pair(device, vs, vs_size, fs, fs_size, out,
-                           isim_register_extra(data, len));
+                           dev ? isim_register_extra(dev->dev.chip, data, len) : 0);
 }
