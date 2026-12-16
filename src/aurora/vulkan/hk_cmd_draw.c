@@ -24416,6 +24416,13 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
       const struct agx_shader_info *info = &vs_obj->variants[HK_VS_VARIANT_HW].b.info;
       /* siriChipVert selects one of six transforms via instance_id. */
       const struct isim_recipe *r = isim_recipe_for(vs->isim_recipe);
+      /* A post-tessellation vertex program runs only behind the hardware
+       * tessellator (isim_cmd_draw_patches). */
+      if (r && r->tess) {
+         mesa_loge("isim: a post-tessellation pipeline draws only patches");
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
       if ((r && info->uses_base_param && r->stages[0].textures == 1 &&
            r->stages[0].ptr_count == 4 && r->stages[0].pointers[0] == 49 &&
            (agx_is_indirect(draw_.b) || draw_.start_instance > 6 ||
@@ -24887,6 +24894,197 @@ static __attribute__((hot)) void
 hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw)
 {
    hk_draw_impl(cmd, draw_id, draw, NULL);
+}
+
+#include "agx_vdm_tessellate_core.h"
+#include "hk_isim_tess.h"
+
+#define ISIM_PATCH_RECORDS_LENGTH                                              \
+   (AGX_VDM_TESSELLATION_STATE_LENGTH + AGX_VDM_TESSELLATE_DIRECT_LENGTH)
+
+/* The two VDM records of a Metal patch draw: the tessellation state, then the
+ * direct Tessellate record. Returns why the draw is refused, or NULL. The
+ * factor bound covers both readings of a constant step (patch 0 or the first
+ * patch of the draw). */
+static const char *
+isim_patch_records(struct hk_cmd_buffer *cmd, const struct isim_patch_draw *d,
+                   uint64_t *factor_start, uint64_t *factor_end,
+                   uint8_t out[ISIM_PATCH_RECORDS_LENGTH])
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (!d || d->version != ISIM_PATCH_DRAW_VERSION)
+      return "unknown patch draw version";
+   const struct hk_api_shader *vs_obj = gfx->shaders[MESA_SHADER_VERTEX];
+   const struct hk_shader_info *vs =
+      vs_obj ? &vs_obj->variants[HK_VS_VARIANT_HW].info : NULL;
+   const struct isim_recipe *r =
+      vs && vs->isim_monolithic ? isim_recipe_for(vs->isim_recipe) : NULL;
+   if (!r || !r->tess)
+      return "the bound pipeline has no post-tessellation vertex program";
+   if (gfx->shaders[MESA_SHADER_GEOMETRY] ||
+       gfx->shaders[MESA_SHADER_TESS_EVAL] || gfx->shaders[MESA_SHADER_MESH])
+      return "geometry, Vulkan tessellation or mesh stages are bound";
+   if (!agx_vdm_tessellate_direct_target_supported(dev->dev.chip))
+      return "this GPU has no witnessed VDM Tessellate record";
+   if (d->partition > AGX_VDM_TESSELLATION_PARTITION_FRACTIONAL_EVEN ||
+       d->step > AGX_VDM_TESSELLATION_STEP_PER_PATCH_AND_PER_INSTANCE ||
+       d->winding > 1 || d->max_factor < 1 || d->max_factor > 64 ||
+       (d->partition == AGX_VDM_TESSELLATION_PARTITION_FRACTIONAL_ODD &&
+        d->max_factor < 2))
+      return "invalid tessellation state";
+   if (d->format != 0)
+      return "only half tessellation factors (MTLTessellationFactorFormatHalf)";
+   if (d->control_point_index_type)
+      return "control-point index buffers are not imported";
+   if (d->base_instance)
+      return "a nonzero base instance is not imported (no hardware result)";
+   if (!(d->scale >= 0.0f) || !(d->scale <= 65504.0f))
+      return "tessellation factor scale outside the half range";
+   if (hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
+                                       cmd->conditional_meta))
+      return "conditional rendering";
+   if (gfx->descriptors.root.draw.pipeline_stats_flags ||
+       hk_prims_generated_addr(cmd, 0))
+      return "pipeline statistics or primitives-generated queries are active";
+
+   VK_FROM_HANDLE(hk_buffer, buf, d->factor_buffer);
+   if (!buf || d->factor_offset >= buf->vk.size || (d->factor_offset & 3) ||
+       (d->instance_stride & 3) ||
+       d->instance_stride / 4 > UINT32_C(0x7ffff))
+      return "invalid tessellation factor buffer binding";
+   /* MTLQuadTessellationFactorsHalf: 4 edge + 2 inside halves;
+    * MTLTriangleTessellationFactorsHalf: 3 edge + 1 inside. */
+   const uint64_t record = r->tess == ISIM_TESS_QUAD ? 12 : 8;
+   const uint64_t range = buf->vk.size - d->factor_offset;
+   const uint64_t last_patch =
+      (uint64_t)d->patch_start +
+      ((d->step & 1) && d->patch_count ? d->patch_count - 1 : 0);
+   const uint64_t last_instance =
+      (d->step & 2) && d->instance_count ? d->instance_count - 1 : 0;
+   const uint64_t need =
+      last_patch * record + last_instance * d->instance_stride + record;
+   if (need > range)
+      return "the tessellation factor buffer is too small for the draw";
+   const uint64_t words = MIN2(range, (uint64_t)UINT32_MAX * 4) / 4;
+
+   const uint64_t va = hk_buffer_address(buf, d->factor_offset, true);
+   *factor_start = va;
+   *factor_end = va + need;
+
+   const struct agx_vdm_tessellation_state_info state = {
+      .partition = (enum agx_vdm_tessellation_partition)d->partition,
+      .counterclockwise = d->winding,
+      .max_factor = (uint8_t)d->max_factor,
+      .quads = r->tess == ISIM_TESS_QUAD,
+      .float_factors = false,
+      .step = (enum agx_vdm_tessellation_step)d->step,
+      .program_flag = false,
+      .scale_half = _mesa_float_to_half(d->scale),
+   };
+   const struct agx_vdm_tessellate_direct_info draw = {
+      .factor_buffer = va,
+      .patch_count = d->patch_count,
+      .instance_count = d->instance_count,
+      .base_patch = d->patch_start,
+      .base_instance = d->base_instance,
+      .instance_stride_word = d->instance_stride / 4,
+      .factor_buffer_size_minus_one = (uint32_t)(words - 1),
+   };
+   struct agx_vdm_tessellate_direct direct;
+   if (!words ||
+       !agx_vdm_tessellation_state_pack(dev->dev.chip, &state, out) ||
+       !agx_vdm_tessellate_direct_pack(dev->dev.chip, &draw, &direct) ||
+       direct.length != AGX_VDM_TESSELLATE_DIRECT_LENGTH)
+      return "the tessellation records do not encode";
+   memcpy(out + AGX_VDM_TESSELLATION_STATE_LENGTH, direct.bytes, direct.length);
+   return NULL;
+}
+
+/* A Metal patch draw (drawPatches) with the bound native isim pipeline. The
+ * state is flushed as for a draw (the post-tessellation program is the
+ * hardware vertex shader), then the stream gets the draw-state selector after
+ * a fresh bind tail, the tessellation state and the Tessellate record in
+ * place of an Index List. */
+PUBLIC VkResult
+isim_cmd_draw_patches(VkCommandBuffer commandBuffer,
+                      const struct isim_patch_draw *d)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   uint8_t records[ISIM_PATCH_RECORDS_LENGTH];
+   uint64_t factor_start = 0, factor_end = 0;
+   const char *why =
+      isim_patch_records(cmd, d, &factor_start, &factor_end, records);
+   if (why) {
+      mesa_loge("isim: patch draw refused: %s", why);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return vk_command_buffer_get_record_result(&cmd->vk);
+   if (!d->patch_count || !d->instance_count)
+      return VK_SUCCESS;
+
+   hk_agx3_direct_draw_fast_drop(gfx);
+   hk_xfer_check_draw(cmd, factor_start, factor_end);
+   hk_g17p_note_depth_use(cmd);
+
+   /* The draw parameters the program reads: base instance (source 45). */
+   struct agx_draw draw = {
+      .b = agx_3d(3, d->instance_count, 1),
+      .start = 0,
+      .start_instance = d->base_instance,
+   };
+   bool robust = false, tail = false;
+   struct hk_cs *cs =
+      hk_flush_gfx_state(cmd, 0, &draw, &robust, &tail, NULL, NULL);
+   if (!cs || vk_command_buffer_has_error(&cmd->vk))
+      return vk_command_buffer_has_error(&cmd->vk)
+                ? vk_command_buffer_get_record_result(&cmd->vk)
+                : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   if (robust) {
+      mesa_loge("isim: patch draw refused: index robustness");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+   if (unlikely(!gfx->render.first_draw_seen))
+      hk_g17p_note_first_draw(cmd, cs, draw);
+
+   /* The tessellator's output count is not known here. */
+   cs->g17p_primitive_bound = UINT64_MAX;
+
+   uint8_t *out = cs->current;
+   const size_t size = (tail ? 4 : 0) + sizeof(records);
+   if ((size_t)((uint8_t *)cs->end - out) < size) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+   if (tail) {
+      uint32_t draw_state_offset;
+      if (!hk_g17p_draw_state_offset(cmd, cs, &draw_state_offset)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      }
+      memcpy(out, &draw_state_offset, sizeof(draw_state_offset));
+      out += sizeof(draw_state_offset);
+   }
+   memcpy(out, records, sizeof(records));
+   cs->current = out + sizeof(records);
+
+   cs->stats.calls++;
+   hk_upload_stat(cmd, draws, 1);
+   if (unlikely(hk_attachmentless_render(cs)))
+      hk_note_attachmentless_draws(cmd, cs, 1);
+   hk_note_pre_raster_images_ex(cmd, cs, false);
+   hk_m5_note_render_resources(cmd, cs);
+   if (unlikely(dev->frame_anatomy)) {
+      hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
+      hk_frame_anatomy_note_vs(cs, hk_bound_hw_vs(gfx));
+      hk_frame_anatomy_note_m5_fragment(cs);
+   }
+   cs->stats.cmds++;
+   return VK_SUCCESS;
 }
 
 /* Populate the chip-specific G17P mesh VDM state template for hw_vs. */
