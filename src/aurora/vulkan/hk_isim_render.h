@@ -10,6 +10,24 @@
 #include "util/format/u_format.h"
 #include "util/log.h"
 
+/* hk_isim_generated.h is generated per chip, and its static rows import only
+ * on its ISIM_CHIP (isim_import_pair()). A build for one chip names that chip
+ * in hk_isim_target.h, written by the build beside the generated header and
+ * untracked like it ("#define ISIM_TARGET_CHIP AGX_CHIP_G17P"): a header
+ * generated for any other chip then fails the build. */
+#if __has_include("hk_isim_target.h")
+#include "hk_isim_target.h"
+_Static_assert(ISIM_CHIP == ISIM_TARGET_CHIP,
+               "hk_isim_generated.h was generated for another chip than "
+               "hk_isim_target.h names");
+#endif
+#define ISIM_STRINGIFY_(x) #x
+#define ISIM_STRINGIFY(x) ISIM_STRINGIFY_(x)
+/* The static rows' chip, named in the binary for auditing a driver against
+ * the device it ships for: strings libvulkan_aurora.so | grep isim-chip. */
+PUBLIC extern const char isim_static_rows_chip[];
+PUBLIC const char isim_static_rows_chip[] = "isim-chip " ISIM_STRINGIFY(ISIM_CHIP);
+
 /* Published rows are immutable for the lifetime of this ICD. Reserve
  * independent IDs for compiler responses, deduplicated across devices. */
 #define ISIM_DYNAMIC_FIRST 32768
