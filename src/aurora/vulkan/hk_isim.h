@@ -20,6 +20,11 @@
 #define ISIM_LOAD_ARGUMENT_FIRST 240
 
 #define ISIM_MAX_RTS 8
+/* Dense buffer slots of both stages, bound as Vulkan vertex bindings, and
+ * entries of one stage's pointer table. Load and pointer codes below
+ * ISIM_MAX_BUFFERS name dense buffers; 45, 49 and 53 stay above them. */
+#define ISIM_MAX_BUFFERS 32
+#define ISIM_MAX_POINTERS 32
 
 /* ISR2 recipe flags (record PIXEL). */
 #define ISIM_RECIPE_WRITES_DEPTH       (1u << 0)
@@ -43,7 +48,7 @@ struct isim_stage {
    uint32_t size, entry, pre_size, scratch, pre_scratch;
    uint16_t gprs, staging, pre_gprs, pre_staging, uniforms;
    uint64_t live;
-   uint8_t ptr_base, ptr_count, pointers[16], load_count;
+   uint8_t ptr_base, ptr_count, pointers[ISIM_MAX_POINTERS], load_count;
    struct isim_load loads[12];
    uint32_t textures, samplers;
    uint8_t first, constant_count;
