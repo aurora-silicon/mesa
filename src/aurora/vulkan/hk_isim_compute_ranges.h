@@ -10,70 +10,7 @@
  * the recipe and the dispatch.
  */
 #include "hk_isim_compute_abi.h"
-
-enum isim_metal_texture_type {
-   ISIM_MTL_TEXTURE_1D = 0,
-   ISIM_MTL_TEXTURE_1D_ARRAY = 1,
-   ISIM_MTL_TEXTURE_2D = 2,
-   ISIM_MTL_TEXTURE_2D_ARRAY = 3,
-   ISIM_MTL_TEXTURE_2D_MS = 4,
-   ISIM_MTL_TEXTURE_CUBE = 5,
-   ISIM_MTL_TEXTURE_CUBE_ARRAY = 6,
-   ISIM_MTL_TEXTURE_3D = 7,
-   ISIM_MTL_TEXTURE_2D_MS_ARRAY = 8,
-};
-
-/* Element index of set 1's sampled (read only) or storage (written) image
- * array. A nil texture reads zeros and drops its writes. */
-static bool
-isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generation gen,
-              uint64_t id, unsigned access, struct hk_native_texture_descriptor *tex,
-              struct hk_native_pbe_descriptor *pbe)
-{
-   const uint32_t index = id, type = id >> 32;
-   const bool storage = access & ISIM_CS_ACCESS_WRITE;
-   const unsigned binding = storage ? 1 : 0;
-   const size_t size = storage ? sizeof(struct hk_storage_image_descriptor)
-                               : sizeof(struct hk_sampled_image_descriptor);
-   if (set->layout->binding_count <= binding || type > ISIM_MTL_TEXTURE_2D_MS_ARRAY)
-      return false;
-   const struct hk_descriptor_set_binding_layout *b = &set->layout->binding[binding];
-   const uint64_t offset = b->offset + (uint64_t)index * b->stride;
-   if (b->type != (storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                           : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) ||
-       index >= b->array_size || b->stride < size || offset > set->size ||
-       set->size - offset < size)
-      return false;
-   if (!index)
-      return hk_set_null_native_texture(gen, tex) &&
-             (!storage || hk_set_null_native_pbe(gen, pbe));
-
-   const uint8_t *src = (const uint8_t *)set->mapped_ptr + offset;
-   if (storage) {
-      struct hk_storage_image_descriptor entry;
-      memcpy(&entry, src, sizeof(entry));
-      *tex = entry.tex;
-      *pbe = entry.pbe;
-   } else {
-      struct hk_sampled_image_descriptor entry;
-      memcpy(&entry, src, sizeof(entry));
-      *tex = entry.tex;
-   }
-
-   /* Undo hk_image_view's 2D-to-array lowering where Metal's texture is 2D:
-    * Apple's instructions name the dimension. Keep real arrays and 3D. */
-   if (gen == AGX_DESCRIPTOR_GENERATION_9 &&
-       (type == ISIM_MTL_TEXTURE_2D || type == ISIM_MTL_TEXTURE_2D_MS)) {
-      agx_unpack(NULL, tex->opaque, TEXTURE_GEN9, view);
-      if (view.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY && view.depth == 1) {
-         view.dimension = AGX_TEXTURE_DIMENSION_2D;
-         if (!view.extended && !view.compressed)
-            view.page_aligned_layers = false;
-         AGX_TEXTURE_GEN9_pack(tex->opaque, &view);
-      }
-   }
-   return true;
-}
+#include "hk_isim_image.h"
 
 static bool
 isim_cs_sampler(struct hk_device *dev, const struct hk_descriptor_set *set,
@@ -152,7 +89,7 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
       }
    }
 
-   uint64_t tables[3] = {0}; /* textures, images, samplers */
+   uint64_t tables[4] = {0}; /* textures, images, samplers, heap words */
    const struct hk_descriptor_set *set = desc->sets[1];
    if ((c->ntex || c->nsmp) &&
        (!set || !set->layout || !set->mapped_ptr ||
@@ -162,14 +99,20 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    if (c->ntex) {
       struct hk_native_texture_descriptor tex[ISIM_CS_MAX_WORDS];
       struct hk_native_pbe_descriptor pbe[ISIM_CS_MAX_WORDS];
+      uint64_t info[ISIM_CS_MAX_WORDS];
       memset(tex, 0, sizeof(tex[0]) * c->ntex);
       memset(pbe, 0, sizeof(pbe[0]) * c->ntex);
       bool images = false;
       for (unsigned i = 0; i < c->ntex; i++) {
          images |= !!(c->textures[i].access & ISIM_CS_ACCESS_WRITE);
-         if (!isim_cs_image(set, gen, push[w++], c->textures[i].access, &tex[i], &pbe[i]))
+         if (!isim_cs_image(set, gen, push[w++], c->textures[i].access, &tex[i], &pbe[i],
+                            &info[i]))
             return false;
       }
+      /* Bound textures read through the heaps take their entries in the
+       * Metal heaps of set 1 (each texture's resource index, written to
+       * its ImageHeapIndex constant below); the forms above only check
+       * that this kernel's use of each has one. */
       tables[0] = hk_pool_upload(cmd, tex, c->ntex * sizeof(tex[0]), 32);
       if (!tables[0] ||
           (images && !(tables[1] = hk_pool_upload(cmd, pbe, c->ntex * sizeof(pbe[0]), 32))))
@@ -224,10 +167,10 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    if (divide) {
       /* One table per command buffer, for every Metal threadgroup extent. */
       if (!cmd->state.cs.isim_divide) {
-         uint32_t table[1025][2];
+         /* Apple's kernels look an extent d up at d - 1. */
+         uint32_t table[1024][2];
          for (unsigned d = 1; d <= 1024; d++)
-            isim_cs_divider(d, table[d]);
-         table[0][0] = table[0][1] = 0;
+            isim_cs_divider(d, table[d - 1]);
          cmd->state.cs.isim_divide = hk_pool_upload(cmd, table, sizeof(table), 16);
       }
       divide = cmd->state.cs.isim_divide;
@@ -252,8 +195,9 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
          case ISIM_CS_HEAP_IMAGES:
          case ISIM_CS_HEAP_INFO:
          case ISIM_CS_HEAP_SAMPLERS:
-            /* A bindless kernel's own sampler states (constexpr, then
-             * implicit) are its constexpr words; it binds no samplers. */
+            /* A kernel reading the sampler heap names its own sampler
+             * states (constexpr, then implicit: its constexpr words) as
+             * heap indices 0..n-1 and binds no samplers. */
             value = e->source == ISIM_CS_HEAP_TEXTURES
                        ? hk_isim_heap_va(desc->sets[1], HK_ISIM_HEAP_TEXTURES)
                     : e->source == ISIM_CS_HEAP_IMAGES
@@ -264,7 +208,8 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
                                   : isim_heap_samplers(cmd, desc->sets[1],
                                                        c->constexprs, c->nword));
             if (!value) {
-               mesa_loge("isim: bindless kernel without Metal heaps on set 1");
+               mesa_loge("isim: kernel reads a Metal heap set 1 has not, or "
+                         "one with an entry it cannot state");
                return false;
             }
             break;
@@ -285,8 +230,24 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    uint64_t block = 0;
    if (c->block_bytes) {
       uint32_t values[256] = {0};
-      for (unsigned i = 0; i < c->nconst; i++)
-         values[c->constants[i].offset / 4] = c->tg_offset[c->constants[i].index];
+      for (unsigned i = 0; i < c->nconst; i++) {
+         const struct isim_compute_constant *k = &c->constants[i];
+         uint32_t v = 0;
+         if (k->type == ISIM_CS_LOCAL_ARGUMENT_OFFSET) {
+            v = c->tg_offset[k->index];
+         } else {
+            /* ImageHeapIndex: the texture's index in the Metal heaps, its
+             * pushed resource index; 0 for the index nothing reads. An
+             * element past the heaps (a level run) has no entry there. */
+            for (unsigned t = 0; t < c->ntex; t++) {
+               if (c->textures[t].slot == k->index)
+                  v = (uint32_t)push[c->nbuf + c->nbounds + t];
+            }
+            if (v >= hk_isim_heap_textures(set))
+               return false;
+         }
+         values[k->offset / 4] = v;
+      }
       block = hk_pool_upload(cmd, values, c->block_bytes, 16);
       if (!block)
          return false;

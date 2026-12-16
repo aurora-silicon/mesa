@@ -31,9 +31,15 @@ enum isim_compute_range_kind {
 };
 
 #define ISIM_CS_LOCAL_ARGUMENT_OFFSET 43 /* ConstantType */
+/* ConstantType: a texture slot's heap index, the texture's position in the
+ * recipe. Slot 255 stands for Apple's index 0x400000, which nothing reads. */
+#define ISIM_CS_IMAGE_HEAP_INDEX 93
+#define ISIM_CS_HEAP_EXTRA 255
 #define ISIM_CS_ACCESS_READ 1
 #define ISIM_CS_ACCESS_WRITE 2
-#define ISIM_CS_ACCESS_BOUNDS 4
+#define ISIM_CS_ACCESS_BOUNDS 4 /* buffers */
+/* Textures: written through the heap, by atomics or its PBE table. */
+#define ISIM_CS_ACCESS_HEAP_WRITE 4
 #define ISIM_CS_FLAG_WRITES 1
 #define ISIM_CS_FLAG_MATRIX 2
 #define ISIM_CS_FLAG_WRITES_IMAGES 4
@@ -43,6 +49,7 @@ enum isim_compute_range_kind {
 #define ISIM_CS_MAX_SAMPLERS 32
 #define ISIM_CS_MAX_POINTERS 48
 #define ISIM_CS_LIVE_WORDS 8
+#define ISIM_CS_MAX_CONSTANTS 64
 
 struct isim_compute_resource {
    uint8_t slot, access;
@@ -66,6 +73,9 @@ struct isim_compute_constant {
 
 struct isim_compute {
    uint8_t digest[32];
+   /* The code runs main at entry and a constant program of pre_size bytes,
+    * if any, at 0. hk links only the bytes from entry on, so the functions
+    * main calls follow it (the worker moves them there). */
    uint32_t size, entry, pre_size, scratch, pre_scratch, shared;
    uint16_t gprs, staging, pre_gprs, pre_staging, uniforms, max_threads;
    uint16_t table_start, table_bytes, block_bytes, literal_bytes;
@@ -77,7 +87,7 @@ struct isim_compute {
    uint64_t live[ISIM_CS_LIVE_WORDS];
    struct isim_compute_pointer pointers[ISIM_CS_MAX_POINTERS];
    struct isim_compute_range ranges[ISIM_CS_MAX_RANGES];
-   struct isim_compute_constant constants[31];
+   struct isim_compute_constant constants[ISIM_CS_MAX_CONSTANTS];
    uint8_t threadgroups[31];
    uint8_t literals[1024];
    /* Variant: each dynamic threadgroup argument's byte offset, by index. */

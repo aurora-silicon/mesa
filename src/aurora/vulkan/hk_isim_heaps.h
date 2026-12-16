@@ -24,17 +24,17 @@
  * The runtime's resource ID of a texture, texture buffer or sampler is its
  * element index in its resource set's arrays (native builds reply the bare
  * index; a sampler's ID is its index plus HK_ISIM_HEAP_SAMPLER_FIRST), so entry
- * i of each heap is the native form of element i:
+ * i of each heap is the native form of element i, in Apple's form for its
+ * Metal texture type as the bound-texture tables give it (isim_cs_image,
+ * hk_isim_image.h): kernels that name bound textures through the heaps
+ * (ImageHeapIndex) get the same index space.
  *
  *  - entry 0 is the null texture and null PBE (Metal's nil);
  *  - a texture entry is the sampled-image element's descriptor, else the
- *    storage-image element's, else the texel-buffer element's 2D texture,
- *    with its dimension put back to the view's where hk_image_view lowered
- *    it: Apple's instructions name the dimension. A 1D view is 1D and a 1D
- *    array view 1D array on every generation; a one-layer 2D view is 2D on
- *    generation 9 (the rule of the bound-texture tables, isim_cs_image);
- *  - an image entry is the storage-image element's PBE (1D views likewise
- *    1D), else the storage texel-buffer element's;
+ *    storage-image element's, else the texel-buffer element's;
+ *  - an image entry is the storage-image element's PBE, else the storage
+ *    texel-buffer element's, and an info entry the storage element's atomic
+ *    word or the texel buffer's element count;
  *  - sampler entry HK_ISIM_HEAP_SAMPLER_FIRST + i is element i's native sampler
  *    from the device sampler heap, zeros where the element names none; the
  *    entries before it are reserved for each stage's own sampler states. The
@@ -42,11 +42,10 @@
  *    so where that array's element i compares (with a function other than the
  *    default's NEVER) it is the entry, else the plain array's element i.
  *
- * An info word this mirror cannot state (a texel buffer with a software tail,
- * sparse or raw RGB path; on generation 9 a storage texture other than 2D or a
- * level-0 1D one, whose atomic word Apple splits in a way not decoded, or a
- * compressed or extended one) counts in info_unknown, and while any exists the
- * info heap reads as absent, so kernels that read it refuse.
+ * An entry this mirror cannot state counts in bad[] for the heaps it affects
+ * (a view isim_cs_image refuses; a texture of an atomic format whose atomics
+ * have no form: texture and info heaps), and while any such entry exists that
+ * heap reads as absent, so work that reads it refuses.
  *
  * Only the first `textures` and `sampler_count` elements are mirrored: the
  * indices a resource ID reaches. The runtime keeps elements past them (second
@@ -64,6 +63,7 @@
 #include "hk_descriptor_set.h"
 #include "hk_device.h"
 #include "hk_image_view.h"
+#include "hk_isim_image.h"
 #include "hk_native_descriptor_pack.h"
 #include "hk_sampler_index.h"
 #include "agx_abi.h"
@@ -126,142 +126,78 @@ hk_isim_heaps_read(const struct hk_descriptor_set *set, uint32_t binding,
    return true;
 }
 
-/* The dimension Apple's instructions expect for a view of `type` whose
- * descriptor hk_image_view gave dimension `dim` with `layers` layers. */
-static enum agx_texture_dimension
-hk_isim_heaps_dimension(VkImageViewType type, enum agx_texture_dimension dim,
-                        unsigned layers, bool gen9)
+static void
+hk_isim_heaps_mark(struct hk_isim_heaps *h, uint32_t index, uint8_t bad)
 {
-   const bool one_layer = dim == AGX_TEXTURE_DIMENSION_2D_ARRAY && layers == 1;
-   if (type == VK_IMAGE_VIEW_TYPE_1D &&
-       (dim == AGX_TEXTURE_DIMENSION_2D || one_layer))
-      return AGX_TEXTURE_DIMENSION_1D;
-   if (type == VK_IMAGE_VIEW_TYPE_1D_ARRAY && dim == AGX_TEXTURE_DIMENSION_2D_ARRAY)
-      return AGX_TEXTURE_DIMENSION_1D_ARRAY;
-   if (gen9 && type == VK_IMAGE_VIEW_TYPE_2D && one_layer)
-      return AGX_TEXTURE_DIMENSION_2D;
-   return dim;
-}
-
-/* A one-layer view that stops being an array drops its layer alignment. */
-#define HK_ISIM_HEAPS_REDIMENSION(T, v, tex, type, gen9)                       \
-   do {                                                                        \
-      const enum agx_texture_dimension d_ =                                    \
-         hk_isim_heaps_dimension(type, (v).dimension, (v).depth, gen9);        \
-      if (d_ != (v).dimension) {                                               \
-         if ((v).dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY &&                \
-             d_ != AGX_TEXTURE_DIMENSION_1D_ARRAY && !(v).extended &&          \
-             !(v).compressed)                                                  \
-            (v).page_aligned_layers = false;                                   \
-         (v).dimension = d_;                                                   \
-         AGX_##T##_pack((tex)->opaque, &(v));                                  \
-      }                                                                        \
-   } while (0)
-
-/* Put back the dimension of a view of `type` in `tex`; true where the
- * descriptor is compressed or extended. */
-static bool
-hk_isim_heaps_redimension(unsigned gen, struct hk_native_texture_descriptor *tex,
-                          VkImageViewType type)
-{
-   if (gen == AGX_DESCRIPTOR_GENERATION_9) {
-      agx_unpack(NULL, tex->opaque, TEXTURE_GEN9, v);
-      const bool packed = v.compressed || v.extended;
-      HK_ISIM_HEAPS_REDIMENSION(TEXTURE_GEN9, v, tex, type, true);
-      return packed;
-   } else {
-      agx_unpack(NULL, tex->opaque, TEXTURE_GEN10, v);
-      const bool packed = v.compressed || v.extended;
-      HK_ISIM_HEAPS_REDIMENSION(TEXTURE_GEN10, v, tex, type, false);
-      return packed;
+   const uint8_t old = h->kinds[index].bad;
+   h->kinds[index].bad = bad;
+   for (unsigned i = 0; i < ARRAY_SIZE(h->bad); i++) {
+      if ((old ^ bad) & BITFIELD_BIT(i)) {
+         if (bad & BITFIELD_BIT(i))
+            __atomic_add_fetch(&h->bad[i], 1, __ATOMIC_ACQ_REL);
+         else
+            __atomic_sub_fetch(&h->bad[i], 1, __ATOMIC_ACQ_REL);
+      }
    }
 }
 
-static void
-hk_isim_heaps_unknown(struct hk_isim_heaps *h, uint32_t index, bool unknown)
-{
-   if (h->kinds[index].info_unknown == unknown)
-      return;
-   h->kinds[index].info_unknown = unknown;
-   if (unknown)
-      __atomic_add_fetch(&h->info_unknown, 1, __ATOMIC_ACQ_REL);
-   else
-      __atomic_sub_fetch(&h->info_unknown, 1, __ATOMIC_ACQ_REL);
-}
-
 /* Refresh texture, image and info entry `index` from the elements of the
- * sampled, storage and texel-buffer arrays at that index. */
+ * sampled, storage and texel-buffer arrays at that index, in the form the
+ * bound-texture tables give the same texture (isim_cs_image). */
 static void
 hk_isim_heaps_texture(const struct hk_descriptor_set *set,
                       struct hk_isim_heaps *h, uint32_t index)
 {
-   const unsigned gen = set->layout->descriptor_generation;
-   const bool gen9 = gen == AGX_DESCRIPTOR_GENERATION_9;
+   const enum agx_descriptor_generation gen = set->layout->descriptor_generation;
    const struct hk_isim_heap_kind *k = &h->kinds[index];
-   struct hk_native_texture_descriptor tex;
-   struct hk_native_pbe_descriptor pbe;
-   uint64_t info = 0;
-   bool unknown = false;
+   const uint8_t TEX = BITFIELD_BIT(HK_ISIM_HEAP_TEXTURES);
+   const uint8_t IMG = BITFIELD_BIT(HK_ISIM_HEAP_IMAGES);
+   const uint8_t INFO = BITFIELD_BIT(HK_ISIM_HEAP_INFO);
+   const unsigned rw = ISIM_CS_ACCESS_READ | ISIM_CS_ACCESS_WRITE;
+   struct hk_native_texture_descriptor tex, t;
+   struct hk_native_pbe_descriptor pbe, p;
+   uint64_t info = 0, w;
+   uint8_t bad = 0;
    hk_set_null_native_texture(gen, &tex);
    hk_set_null_native_pbe(gen, &pbe);
 
-   struct hk_sampled_image_descriptor sampled;
-   struct hk_storage_image_descriptor storage;
-   const bool have_sampled =
-      index && k->sampled != HK_ISIM_HEAP_NO_VIEW &&
-      hk_isim_heaps_read(set, h->sampled_binding, index, &sampled, sizeof(sampled));
-   const bool have_storage =
-      index && k->storage != HK_ISIM_HEAP_NO_VIEW &&
-      hk_isim_heaps_read(set, h->storage_binding, index, &storage, sizeof(storage));
-
-   if (have_sampled) {
-      tex = sampled.tex;
-      hk_isim_heaps_redimension(gen, &tex, k->sampled);
-   } else if (have_storage) {
-      tex = storage.tex;
-      hk_isim_heaps_redimension(gen, &tex, k->storage);
-   }
-
-   if (have_storage) {
-      /* Storage views are never lowered to arrays: only the dimension moves,
-       * which both PBE generations keep in bits 0-3. */
-      pbe = storage.pbe;
-      const enum agx_texture_dimension d =
-         hk_isim_heaps_dimension(k->storage, pbe.opaque[0] & 0xf, 0, false);
-      pbe.opaque[0] = (pbe.opaque[0] & ~0xfu) | d;
-      if (gen9) {
-         struct hk_native_texture_descriptor own = storage.tex;
-         const uint64_t level = storage.atomic_sw & BITFIELD64_MASK(27);
-         unknown = hk_isim_heaps_redimension(gen, &own, k->storage);
-         if (k->storage == VK_IMAGE_VIEW_TYPE_2D)
-            info = level;
-         else if (k->storage != VK_IMAGE_VIEW_TYPE_1D || level)
-            unknown = true;
+   if (!index) {
+      /* nil */
+   } else if (k->sampled != HK_ISIM_HEAP_NO_VIEW || k->storage != HK_ISIM_HEAP_NO_VIEW) {
+      /* Reads take the sampled form; the storage element gives the PBE and
+       * the atomic word, and the texture where nothing samples it. */
+      if (k->sampled != HK_ISIM_HEAP_NO_VIEW &&
+          !isim_cs_image(set, gen, index | (uint64_t)k->sampled << 32,
+                         ISIM_CS_ACCESS_READ, &tex, &p, &w))
+         bad |= TEX;
+      if (k->storage != HK_ISIM_HEAP_NO_VIEW) {
+         const uint64_t id = index | (uint64_t)k->storage << 32;
+         if (isim_cs_image(set, gen, id, rw, &t, &pbe, &w)) {
+            if (k->sampled == HK_ISIM_HEAP_NO_VIEW)
+               tex = t;
+         } else {
+            hk_set_null_native_pbe(gen, &pbe);
+            bad |= IMG | (k->sampled == HK_ISIM_HEAP_NO_VIEW ? TEX : 0);
+         }
+         /* An atomic texture's word; a texture of an atomic format whose
+          * atomics have no form here keeps every kernel that could reach
+          * it through the heaps from running. */
+         if (isim_cs_image(set, gen, id, rw | ISIM_CS_ACCESS_HEAP_WRITE, &t, &p, &w))
+            info = w;
+         else if (k->atomic_format)
+            bad |= TEX | INFO;
       }
-   }
-
-   if (index && !have_sampled && !have_storage &&
-       (k->uniform_texels || k->storage_texels)) {
-      uint8_t record[HK_ISIM_HEAP_TEXEL_RECORD];
-      const uint32_t binding =
-         k->uniform_texels ? h->uniform_texels_binding : h->storage_texels_binding;
-      if (hk_isim_heaps_read(set, binding, index, record, sizeof(record))) {
-         struct hk_g17p_buffer_texture_metadata meta;
-         memcpy(&tex, record, sizeof(tex));
-         memcpy(&meta, record + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET, sizeof(meta));
-         info = meta.elements;
-         unknown = meta.offset_el || meta.sparse ||
-                   (meta.rgb32 != AGX_G17P_BUFFER_TEXTURE_RAW_NONE &&
-                    meta.rgb32 != AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32);
-      } else {
-         unknown = true;
+   } else if (k->uniform_texels || k->storage_texels) {
+      const uint64_t id = index | (uint64_t)ISIM_MTL_TEXTURE_BUFFER << 32;
+      if (!isim_cs_image(set, gen, id, k->storage_texels ? rw : ISIM_CS_ACCESS_READ,
+                         &tex, &pbe, &info)) {
+         hk_set_null_native_texture(gen, &tex);
+         hk_set_null_native_pbe(gen, &pbe);
+         info = 0;
+         bad = TEX | IMG | INFO;
+      } else if (!k->storage_texels) {
+         hk_set_null_native_pbe(gen, &pbe);
       }
-      if (k->storage_texels &&
-          hk_isim_heaps_read(set, h->storage_texels_binding, index, record,
-                             sizeof(record)))
-         memcpy(&pbe, record + sizeof(tex), sizeof(pbe));
-      else if (k->storage_texels)
-         unknown = true;
    }
 
    memcpy(h->map + hk_isim_heaps_offset(h, HK_ISIM_HEAP_TEXTURES) +
@@ -273,8 +209,9 @@ hk_isim_heaps_texture(const struct hk_descriptor_set *set,
    memcpy(h->map + hk_isim_heaps_offset(h, HK_ISIM_HEAP_INFO) +
              (uint64_t)index * HK_ISIM_HEAP_INFO_ENTRY,
           &info, sizeof(info));
-   hk_isim_heaps_unknown(h, index, unknown);
+   hk_isim_heaps_mark(h, index, bad);
 }
+
 
 /* The native sampler element `index` of sampler binding `binding` names, or
  * false where it names none. */
@@ -329,11 +266,42 @@ hk_isim_heaps_sampler(struct hk_device *dev, const struct hk_descriptor_set *set
       h->sampler_high = index;
 }
 
+/* The Metal texture type of a view (enum isim_metal_texture_type), or
+ * HK_ISIM_HEAP_NO_VIEW. */
 static uint8_t
-hk_isim_heaps_view_type(VkImageView handle)
+hk_isim_heaps_metal_type(const struct hk_image_view *view)
 {
-   VK_FROM_HANDLE(hk_image_view, view, handle);
-   return view ? (uint8_t)view->vk.view_type : HK_ISIM_HEAP_NO_VIEW;
+   if (!view)
+      return HK_ISIM_HEAP_NO_VIEW;
+   const bool ms = view->vk.image->samples > 1;
+   switch (view->vk.view_type) {
+   case VK_IMAGE_VIEW_TYPE_1D: return ISIM_MTL_TEXTURE_1D;
+   case VK_IMAGE_VIEW_TYPE_1D_ARRAY: return ISIM_MTL_TEXTURE_1D_ARRAY;
+   case VK_IMAGE_VIEW_TYPE_2D: return ms ? ISIM_MTL_TEXTURE_2D_MS : ISIM_MTL_TEXTURE_2D;
+   case VK_IMAGE_VIEW_TYPE_2D_ARRAY:
+      return ms ? ISIM_MTL_TEXTURE_2D_MS_ARRAY : ISIM_MTL_TEXTURE_2D_ARRAY;
+   case VK_IMAGE_VIEW_TYPE_CUBE: return ISIM_MTL_TEXTURE_CUBE;
+   case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY: return ISIM_MTL_TEXTURE_CUBE_ARRAY;
+   case VK_IMAGE_VIEW_TYPE_3D: return ISIM_MTL_TEXTURE_3D;
+   default: return HK_ISIM_HEAP_NO_VIEW;
+   }
+}
+
+/* The formats Metal's texture atomics take (32- and 64-bit integers). */
+static bool
+hk_isim_heaps_atomic_format(const struct hk_image_view *view)
+{
+   switch (view ? view->vk.format : VK_FORMAT_UNDEFINED) {
+   case VK_FORMAT_R32_UINT:
+   case VK_FORMAT_R32_SINT:
+   case VK_FORMAT_R32G32_UINT:
+   case VK_FORMAT_R32G32_SINT:
+   case VK_FORMAT_R64_UINT:
+   case VK_FORMAT_R64_SINT:
+      return true;
+   default:
+      return false;
+   }
 }
 
 /* Refresh the entries a vkUpdateDescriptorSets write changed, following the
@@ -373,11 +341,15 @@ hk_isim_heaps_write(struct hk_descriptor_set *set,
       if (elem >= h->texture_count)
          continue;
       struct hk_isim_heap_kind *kind = &h->kinds[elem];
-      if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && binding == h->sampled_binding)
-         kind->sampled = hk_isim_heaps_view_type(write->pImageInfo[k].imageView);
-      else if (type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
-               binding == h->storage_binding)
-         kind->storage = hk_isim_heaps_view_type(write->pImageInfo[k].imageView);
+      if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && binding == h->sampled_binding) {
+         VK_FROM_HANDLE(hk_image_view, view, write->pImageInfo[k].imageView);
+         kind->sampled = hk_isim_heaps_metal_type(view);
+      } else if (type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+                 binding == h->storage_binding) {
+         VK_FROM_HANDLE(hk_image_view, view, write->pImageInfo[k].imageView);
+         kind->storage = hk_isim_heaps_metal_type(view);
+         kind->atomic_format = hk_isim_heaps_atomic_format(view);
+      }
       else if (type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER &&
                binding == h->uniform_texels_binding)
          kind->uniform_texels = write->pTexelBufferView[k] != VK_NULL_HANDLE;

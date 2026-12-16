@@ -226,13 +226,16 @@ enum hk_isim_heap {
 
 #define HK_ISIM_HEAP_NO_VIEW 0xffu
 
-/* What element i of each mirrored texture array holds: a view type, or
+/* What element i of each mirrored texture array holds: the Metal texture
+ * type of its sampled and storage views (enum isim_metal_texture_type) or
  * HK_ISIM_HEAP_NO_VIEW, and whether the texel-buffer arrays hold a view. */
 struct hk_isim_heap_kind {
    uint8_t sampled, storage;
    bool uniform_texels, storage_texels;
-   /* This entry's info word is unknown (counted in info_unknown). */
-   bool info_unknown;
+   bool atomic_format; /* the storage view's format takes texture atomics */
+   /* Heaps (bits of enum hk_isim_heap) whose entry the mirror cannot state,
+    * counted in hk_isim_heaps::bad. */
+   uint8_t bad;
 };
 
 struct hk_isim_heaps {
@@ -246,8 +249,9 @@ struct hk_isim_heaps {
    uint32_t uniform_texels_binding, storage_texels_binding;
    uint32_t sampler_binding, compare_binding;
    uint32_t texture_count, sampler_count;
-   /* Entries whose info word is unknown: the info heap reads as absent. */
-   uint32_t info_unknown;
+   /* Per heap, the entries the mirror cannot state: that heap reads as
+    * absent while any exists. */
+   uint32_t bad[4];
    /* Highest sampler element written with a sampler, under lock. */
    uint32_t sampler_high;
    /* Set when a write the mirror cannot follow touched a mirrored element (a
@@ -257,17 +261,25 @@ struct hk_isim_heaps {
 };
 
 /* Base address of one of set's heaps, or 0 when the set has none, its mirror
- * is broken, or (for the info heap) an info word is unknown. */
+ * is broken, or it holds an entry the mirror cannot state. */
 static inline uint64_t
 hk_isim_heap_va(const struct hk_descriptor_set *set, enum hk_isim_heap which)
 {
    const struct hk_isim_heaps *h =
       set ? __atomic_load_n(&set->isim_heaps, __ATOMIC_ACQUIRE) : NULL;
    if (!h || __atomic_load_n(&h->broken, __ATOMIC_ACQUIRE) ||
-       (which == HK_ISIM_HEAP_INFO &&
-        __atomic_load_n(&h->info_unknown, __ATOMIC_ACQUIRE)))
+       __atomic_load_n(&h->bad[which], __ATOMIC_ACQUIRE))
       return 0;
    return h->va[which];
+}
+
+/* The number of texture entries of set's heaps (0 without heaps). */
+static inline uint32_t
+hk_isim_heap_textures(const struct hk_descriptor_set *set)
+{
+   const struct hk_isim_heaps *h =
+      set ? __atomic_load_n(&set->isim_heaps, __ATOMIC_ACQUIRE) : NULL;
+   return h ? h->texture_count : 0;
 }
 
 bool hk_descriptor_set_storage_backing(const struct hk_descriptor_set *set,

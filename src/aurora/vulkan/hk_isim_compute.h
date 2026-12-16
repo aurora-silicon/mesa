@@ -102,8 +102,7 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
 
    if (isim_cs_u16(h + 82) || !c->size || c->size > (1u << 20) ||
        ((c->size | c->entry | c->pre_size | c->uniforms) & 1) ||
-       c->entry >= c->size || c->pre_size > c->entry ||
-       !c->entry != !c->pre_size || !c->pre_size != !c->pre_gprs ||
+       c->entry >= c->size || c->pre_size > c->entry || !c->pre_size != !c->pre_gprs ||
        !c->gprs || c->gprs > 256 || c->pre_gprs > 256 || c->uniforms > 512 ||
        (c->scratch & 3) || c->scratch > 262140 || c->pre_scratch > 4096 ||
        c->shared > 32768 || !c->max_threads || c->max_threads > 1024 ||
@@ -112,7 +111,7 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
        c->nsmp > 16 || c->nword > 16 ||
        c->nsmp + c->nword > ISIM_CS_MAX_SAMPLERS ||
        c->nptr > ISIM_CS_MAX_POINTERS || c->nrange > ISIM_CS_MAX_RANGES ||
-       c->nconst > 31 || c->ntg > 31 || (c->table_bytes & 7) ||
+       c->nconst > ISIM_CS_MAX_CONSTANTS || c->ntg > 31 || (c->table_bytes & 7) ||
        (c->block_bytes & 3) || c->block_bytes > 1024)
       return false;
 
@@ -129,8 +128,9 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
    p += 2 * c->nbuf;
    for (unsigned i = 0; i < c->ntex; i++) {
       c->textures[i] = (struct isim_compute_resource){p[2 * i], p[2 * i + 1]};
+      const unsigned a = c->textures[i].access;
       if (c->textures[i].slot >= 128 || (i && c->textures[i].slot <= c->textures[i - 1].slot) ||
-          !c->textures[i].access || c->textures[i].access > 3)
+          !a || a > 7 || ((a & ISIM_CS_ACCESS_HEAP_WRITE) && !(a & ISIM_CS_ACCESS_WRITE)))
          return false;
    }
    if (!(p = isim_cs_take(&r, c->nsmp)))
@@ -160,9 +160,13 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
       return false;
    if (!c->table_bytes && (c->table_start || c->nptr))
       return false;
-   bool written = false;
-   for (unsigned i = 0; i < c->ntex; i++)
-      written |= !!(c->textures[i].access & ISIM_CS_ACCESS_WRITE);
+   bool written = false, heap_writes = false;
+   for (unsigned i = 0; i < c->ntex; i++) {
+      written |= c->textures[i].access == ISIM_CS_ACCESS_WRITE ||
+                 c->textures[i].access == (ISIM_CS_ACCESS_READ | ISIM_CS_ACCESS_WRITE);
+      heap_writes |= !!(c->textures[i].access & ISIM_CS_ACCESS_HEAP_WRITE);
+   }
+   bool heap = false;
    for (unsigned i = 0; i < c->nptr; i++) {
       if (!(p = isim_cs_take(&r, 4)))
          return false;
@@ -179,19 +183,24 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
       case ISIM_CS_TEXTURES:
          ok = !e->flags && c->ntex;
          break;
+      /* The Metal heaps of set 1 (hk_isim_heaps.h): bound textures name
+       * their entries with ImageHeapIndex constants, bindless ones with
+       * their resource IDs from argument buffers. */
+      case ISIM_CS_HEAP_TEXTURES:
+      case ISIM_CS_HEAP_INFO:
+      case ISIM_CS_HEAP_SAMPLERS:
+         ok = !e->flags;
+         heap = true;
+         break;
+      case ISIM_CS_HEAP_IMAGES: /* written: Apple marks it so */
+         ok = e->flags == 1;
+         heap = true;
+         break;
       case ISIM_CS_IMAGES:
          ok = e->flags == 1 && written;
          break;
       case ISIM_CS_SAMPLERS:
          ok = !e->flags && c->nsmp + c->nword;
-         break;
-      case ISIM_CS_HEAP_TEXTURES:
-      case ISIM_CS_HEAP_SAMPLERS:
-      case ISIM_CS_HEAP_INFO:
-         ok = !e->flags;
-         break;
-      case ISIM_CS_HEAP_IMAGES: /* written: Apple marks it so */
-         ok = e->flags <= 1;
          break;
       default:
          ok = b && e->flags == !!(b->access & ISIM_CS_ACCESS_WRITE);
@@ -241,15 +250,34 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
          return false;
    }
 
+   unsigned indexed = 0;
    for (unsigned i = 0; i < c->nconst; i++) {
       if (!(p = isim_cs_take(&r, 4)))
          return false;
       struct isim_compute_constant *e = &c->constants[i];
       *e = (struct isim_compute_constant){p[0], p[1], isim_cs_u16(p + 2)};
-      if (e->type != ISIM_CS_LOCAL_ARGUMENT_OFFSET || e->index >= 31 ||
-          (e->offset & 3) || e->offset + 4 > c->block_bytes)
+      if ((e->offset & 3) || e->offset + 4 > c->block_bytes)
          return false;
+      if (e->type == ISIM_CS_IMAGE_HEAP_INDEX) {
+         /* Every texture has its index, and a texture is named once. */
+         bool found = e->index == ISIM_CS_HEAP_EXTRA;
+         for (unsigned t = 0; t < c->ntex; t++)
+            found |= c->textures[t].slot == e->index;
+         if (!found || !heap)
+            return false;
+         indexed += e->index != ISIM_CS_HEAP_EXTRA;
+      } else if (e->type != ISIM_CS_LOCAL_ARGUMENT_OFFSET || e->index >= 31) {
+         return false;
+      }
+      for (unsigned j = 0; j < i; j++) {
+         if (c->constants[j].offset == e->offset ||
+             (c->constants[j].type == e->type && c->constants[j].index == e->index))
+            return false;
+      }
    }
+   /* The heap names every texture; heap writes need it. */
+   if (heap ? indexed != c->ntex : heap_writes)
+      return false;
    if (!(p = isim_cs_take(&r, c->ntg)) || r.left)
       return false;
    for (unsigned i = 0; i < c->ntg; i++) {
@@ -258,7 +286,8 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
          return false;
    }
    for (unsigned i = 0; i < c->nconst; i++) {
-      if (!memchr(c->threadgroups, c->constants[i].index, c->ntg))
+      if (c->constants[i].type == ISIM_CS_LOCAL_ARGUMENT_OFFSET &&
+          !memchr(c->threadgroups, c->constants[i].index, c->ntg))
          return false;
    }
    bool block = false;
@@ -385,7 +414,8 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
    bool reads = false, storage = false, heap_writes = false, texels = false;
    for (unsigned i = 0; i < c->ntex; i++) {
       reads |= !!(c->textures[i].access & ISIM_CS_ACCESS_READ);
-      storage |= c->textures[i].access == (ISIM_CS_ACCESS_READ | ISIM_CS_ACCESS_WRITE);
+      storage |= (c->textures[i].access & 3) == (ISIM_CS_ACCESS_READ | ISIM_CS_ACCESS_WRITE) ||
+                 (c->textures[i].access & ISIM_CS_ACCESS_HEAP_WRITE);
    }
    /* Bindless textures are in no texture list: the heaps they come from
     * say what the kernel does with images, for barriers and flushes. */
