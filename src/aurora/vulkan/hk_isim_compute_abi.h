@@ -22,6 +22,9 @@
  * ray-tracing kernel (ISIM_CS_FLAG_RAY_TRACING, header rt_driver_bytes). The worker
  * answers only in these forms, or refuses by name (compute.check_accepted).
  * Add a form here in the commit that teaches isim_decode_compute it. */
+/* RK (not advertised): the kernel takes the compute SCS layout and
+ * intersection pool on G15S/G16G. Without it the worker refuses their
+ * ray-tracing kernels by name (tests/metal/native/compute.py RT_KERNEL_CHIPS). */
 #define ISIM_COMPUTE_ACCEPT "ISC1 CH CB CS CR RT CF"
 
 /* Pointer-table sources the driver fills, besides Metal buffer slots 0..30. */
