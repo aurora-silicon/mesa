@@ -1146,6 +1146,17 @@ test_owned_fragment_programs(void)
    CHECK(memcmp(owned, fragment, owned_size - sizeof(terminate)) == 0);
    CHECK(memcmp(owned + owned_size - sizeof(terminate), terminate,
                 sizeof(terminate)) == 0);
+   /* hk links an owned fragment with all three partitions (7): the loader
+    * is the same for every class set. */
+   for (unsigned classes = 2; classes < 8; ++classes) {
+      uint8_t other[256];
+      size_t other_size = 0;
+      CHECK(agx_ioto_m5_resource_program_compose_classes(
+         AGX_CHIP_G17S, 2, UINT64_C(0x10000160000), m5_body, sizeof(m5_body),
+         &tail, AGX_IOTO_G17G_PROGRAM_OWNED_FRAGMENT, classes, other,
+         sizeof(other), &other_size));
+      CHECK(other_size == owned_size && memcmp(other, owned, owned_size) == 0);
+   }
    return 0;
 }
 
