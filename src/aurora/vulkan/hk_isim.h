@@ -164,8 +164,9 @@ struct isim_stage {
    uint64_t constants[16];
    /* Record SAMPLING: dense sampler positions (bound samplers, then the
     * constants) that a depth comparison reads, and dense texture positions
-    * Apple's code reads as 1D and as 1D arrays. */
-   uint16_t compare, one_d, one_d_array;
+    * Apple's code reads as 1D and as 1D arrays. 32 bits: the dense tables
+    * hold ISIM_STAGE_TEXTURES and ISIM_STAGE_SAMPLERS + constants. */
+   uint32_t compare, one_d, one_d_array;
 };
 
 /* Record FUNCTIONS (owner modern-ftab, tests/metal/native/ISR2.md): a

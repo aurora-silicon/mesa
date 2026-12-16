@@ -544,26 +544,33 @@ isim_release_ok(unsigned written, unsigned release)
 }
 
 /* Record SAMPLING: per stage, vertex then fragment, u16 compare, u16 one_d,
- * u16 one_d_array (tests/metal/native/sampling.py). Bit i of compare is dense
+ * u16 one_d_array (tests/metal/native/sampling.py), or the same as u32 (24
+ * bytes, accept form SW) when a mask passes bit 15. Bit i of compare is dense
  * sampler i (bound samplers, then the constexpr samplers); bit i of the
  * others dense texture i. Follows CORE, so the stages' tables are known. */
 static bool
 isim_decode_sampling(struct isim_recipe *out, const uint8_t *p, size_t n)
 {
-   if (n != 12)
+   const unsigned w = n == 12 ? 2 : n == 24 ? 4 : 0;
+   uint32_t all = 0;
+   if (!w)
       return false;
    for (unsigned i = 0; i < 2; i++) {
       struct isim_stage *s = &out->stages[i];
+      const uint8_t *q = p + 3 * w * i;
       const unsigned nt = __builtin_popcount(s->textures);
       const unsigned ns = __builtin_popcount(s->samplers) + s->constant_count;
-      s->compare = isim_u16(p + 6 * i);
-      s->one_d = isim_u16(p + 6 * i + 2);
-      s->one_d_array = isim_u16(p + 6 * i + 4);
-      if ((s->compare >> ns) || ((s->one_d | s->one_d_array) >> nt) ||
+      s->compare = w == 2 ? isim_u16(q) : isim_u32(q);
+      s->one_d = w == 2 ? isim_u16(q + 2) : isim_u32(q + 4);
+      s->one_d_array = w == 2 ? isim_u16(q + 4) : isim_u32(q + 8);
+      all |= s->compare | s->one_d | s->one_d_array;
+      if (((uint64_t)s->compare >> ns) ||
+          ((uint64_t)(s->one_d | s->one_d_array) >> nt) ||
           (s->one_d & s->one_d_array))
          return false;
    }
-   return true;
+   /* The u32 form only when a mask needs it. */
+   return w == 2 || (all >> 16);
 }
 
 /* Owner (f): record VERTEX decodes, and the vertex stage has exactly one

@@ -5359,7 +5359,7 @@ isim_stage_tables(struct hk_cmd_buffer *cmd, const struct hk_descriptor_state *d
                   const struct isim_recipe *r, unsigned first,
                   uint32_t textures, uint32_t samplers,
                   const uint64_t *constants, unsigned constant_count,
-                  uint16_t compare, uint16_t one_d, uint16_t one_d_array,
+                  uint32_t compare, uint32_t one_d, uint32_t one_d_array,
                   uint64_t tables[2])
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
