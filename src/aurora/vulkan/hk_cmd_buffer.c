@@ -4822,6 +4822,8 @@ static_assert(HK_AGX3_G17P_GRAPHICS_MAX_RANGES >=
               "program is refused and ranges[] is written past its end");
 static_assert(HK_G17P_PATCH_MAX_RANGES >= HK_AGX3_G17P_GRAPHICS_MAX_RANGES,
               "every graphics range layout needs a patchable loader");
+static_assert(HK_AGX3_G17P_GRAPHICS_MAX_RANGES <= AGX3_G17P_GRAPHICS_MAX_RANGES,
+              "the shared composer takes every collected range layout");
 
 /*
  * Record how many uniform ranges the collector had already committed when it
@@ -5457,6 +5459,10 @@ hk_isim_heap_finish(struct hk_device *dev)
 
 #include "hk_isim_ranges.h"
 #include "hk_isim_compute_ranges.h"
+
+static_assert(1 /* pointer table */ + 1 /* packed vertex clamp */ + ISIM_MAX_LOADS <=
+                 HK_AGX3_G17P_GRAPHICS_MAX_RANGES,
+              "isim_graphics_ranges() publishes every range of a native stage");
 
 /* sources, when not NULL, receives each range's enum hk_g17p_range_source.
  * Root ranges address root_ptr, the root this stage's program follows. */

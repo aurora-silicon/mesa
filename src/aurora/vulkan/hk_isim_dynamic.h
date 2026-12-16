@@ -106,7 +106,7 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
        (s->samplers >> ISIM_STAGE_SAMPLERS) || first != s->first ||
        first + nt + ns > ISIM_RESOURCE_WORDS ||
        s->constant_count > ISIM_STAGE_CONSTANT_SAMPLERS || s->ptr_count > ISIM_MAX_POINTERS ||
-       s->load_count > 12 || (!s->ptr_count && s->ptr_base))
+       s->load_count > ISIM_MAX_LOADS || (!s->ptr_count && s->ptr_base))
       return false;
 
    bool used[512] = {0};

@@ -92,6 +92,12 @@
  * colour has classes 0 and release 0x2fe (or 0x2ff when it does nothing). */
 #define isim_recipe_fragment(r) ((r)->classes || (r)->release)
 
+/* Uniform loads of one native stage: HK_AGX3_G17P_GRAPHICS_MAX_RANGES less
+ * the pointer table and the packed vertex clamp (hk_cmd_buffer.c asserts it).
+ * A driver that accepts UL takes this many, older ones twelve. Mirrored as
+ * MAX_LOADS in tests/metal/native/dynamic.py. */
+#define ISIM_MAX_LOADS 26
+
 struct isim_load {
    uint16_t start, count;
    uint8_t binding;
@@ -108,7 +114,7 @@ struct isim_stage {
     * halves 64..511; bit i of word w is half 64 * (w + 1) + i. */
    uint64_t live_high[7];
    uint8_t ptr_base, ptr_count, pointers[ISIM_MAX_POINTERS], load_count;
-   struct isim_load loads[12];
+   struct isim_load loads[ISIM_MAX_LOADS];
    uint32_t textures, samplers;
    uint8_t first, constant_count;
    uint64_t constants[16];
