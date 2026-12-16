@@ -199,13 +199,17 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
       case ISIM_CS_TEXTURES:
          ok = !e->flags && c->ntex;
          break;
+      /* The Metal heaps of set 1 (hk_isim_heaps.h): bound textures name
+       * their entries with ImageHeapIndex constants, bindless ones with
+       * their resource IDs from argument buffers. */
       case ISIM_CS_HEAP_TEXTURES:
       case ISIM_CS_HEAP_INFO:
-         ok = !e->flags && c->ntex;
+      case ISIM_CS_HEAP_SAMPLERS:
+         ok = !e->flags;
          heap = true;
          break;
-      case ISIM_CS_HEAP_IMAGES:
-         ok = e->flags == 1 && heap_writes;
+      case ISIM_CS_HEAP_IMAGES: /* written: Apple marks it so */
+         ok = e->flags == 1;
          heap = true;
          break;
       case ISIM_CS_IMAGES:
@@ -468,19 +472,28 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
       goto out;
    }
 
-   bool reads = false, storage = false;
+   bool reads = false, storage = false, heap_writes = false, texels = false;
    for (unsigned i = 0; i < c->ntex; i++) {
       reads |= !!(c->textures[i].access & ISIM_CS_ACCESS_READ);
       storage |= (c->textures[i].access & 3) == (ISIM_CS_ACCESS_READ | ISIM_CS_ACCESS_WRITE) ||
                  (c->textures[i].access & ISIM_CS_ACCESS_HEAP_WRITE);
    }
+   /* Bindless textures are in no texture list: the heaps they come from
+    * say what the kernel does with images, for barriers and flushes. */
+   for (unsigned i = 0; i < c->nptr; i++) {
+      reads |= c->pointers[i].source == ISIM_CS_HEAP_TEXTURES;
+      heap_writes |= c->pointers[i].source == ISIM_CS_HEAP_IMAGES;
+      texels |= c->pointers[i].source == ISIM_CS_HEAP_INFO;
+   }
+   storage |= heap_writes;
    struct hk_shader *s = &obj->variants[0];
    s->info = (struct hk_shader_info){
       .stage = stage, .set_count = 2, .isim_compute = id,
       .reads_external_memory = true,
-      .writes_external_memory = !!(c->flags & ISIM_CS_FLAG_WRITES),
+      .writes_external_memory = !!(c->flags & ISIM_CS_FLAG_WRITES) || heap_writes,
       .reads_images = reads, .reads_storage_images = storage,
-      .writes_images = !!(c->flags & ISIM_CS_FLAG_WRITES_IMAGES),
+      .writes_images = !!(c->flags & ISIM_CS_FLAG_WRITES_IMAGES) || heap_writes,
+      .reads_texel_buffers = texels,
       .agx3_root_reads = HK_ROOT_READS_PUSH,
       .agx3b_gen1_rq_compact = compact,
       .agx3_push_read_dwords = c->words == 32 ? UINT64_MAX

@@ -5448,6 +5448,42 @@ isim_resource_tables(struct hk_cmd_buffer *cmd, const struct isim_recipe *r,
                             p->compare, p->one_d, p->one_d_array, tables);
 }
 
+/* The sampler heap a bindless stage reads: the set's Metal heap, or, for a
+ * stage with sampler states of its own (constexpr and implicit samplers,
+ * which it names as heap indices 0..n-1), a copy of it up to the highest
+ * written sampler with those states in the reserved entries in front
+ * (hk_isim_heaps.h). 0 when the set has no heaps. */
+static uint64_t
+isim_heap_samplers(struct hk_cmd_buffer *cmd, const struct hk_descriptor_set *set,
+                   const uint64_t *words, unsigned n)
+{
+   struct hk_isim_heaps *h =
+      set ? __atomic_load_n(&set->isim_heaps, __ATOMIC_ACQUIRE) : NULL;
+   if (!h || __atomic_load_n(&h->broken, __ATOMIC_ACQUIRE) ||
+       n > HK_ISIM_HEAP_SAMPLER_FIRST)
+      return 0;
+   if (!n)
+      return h->va[HK_ISIM_HEAP_SAMPLERS];
+
+   const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
+   uint64_t va = 0;
+   simple_mtx_lock(&h->lock);
+   const size_t count = HK_ISIM_HEAP_SAMPLER_FIRST + (size_t)h->sampler_high + 1;
+   struct agx_native_sampler_descriptor *heap = malloc(count * sizeof(*heap));
+   if (heap)
+      memcpy(heap, h->sampler_shadow, count * sizeof(*heap));
+   simple_mtx_unlock(&h->lock);
+   if (!heap)
+      return 0;
+   bool ok = true;
+   for (unsigned i = 0; i < n; i++)
+      ok &= isim_const_sampler(chip, words[i], &heap[i]);
+   if (ok)
+      va = hk_pool_upload(cmd, heap, count * sizeof(*heap), 32);
+   free(heap);
+   return va;
+}
+
 #include "hk_isim_heap.h"
 
 void
