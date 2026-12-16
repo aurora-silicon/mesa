@@ -5317,6 +5317,35 @@ isim_push_offset(const struct isim_recipe *r, unsigned slot)
    return UINT_MAX;
 }
 
+/* Record BUFFERS: pushed buffer k's 8-byte address word follows the resource
+ * IDs (the last of which is written whole) from the next multiple of 8. */
+static unsigned
+isim_pushed_buffer_offset(const struct isim_recipe *r, unsigned k)
+{
+   unsigned n = 0;
+   for (unsigned s = 0; s < 2; ++s)
+      n += util_bitcount(r->stages[s].textures) + util_bitcount(r->stages[s].samplers);
+   const unsigned end = n ? isim_push_offset(r, n - 1) + 8 : 0;
+   return ALIGN_POT(end, 8) + 8 * k;
+}
+
+/* The address of pushed buffer k: metal2vulkan pushes the address less 2^31
+ * (its FieldValue::BufferAddress word), the nil buffer's where none is bound.
+ * 0 when the draw did not push it or it is not 4-byte aligned. */
+static uint64_t
+isim_pushed_buffer(struct hk_cmd_buffer *cmd, const struct isim_recipe *r, unsigned k)
+{
+   const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   const unsigned at = isim_pushed_buffer_offset(r, k);
+   uint64_t word;
+   if (k >= r->pushed_buffers || at > HK_MAX_PUSH_SIZE - 8 ||
+       (~desc->push_written_dwords & BITFIELD64_RANGE(at / 4, 2)))
+      return 0;
+   memcpy(&word, desc->root.push + at, sizeof(word));
+   const uint64_t address = word + (UINT64_C(1) << 31);
+   return address & 3 ? 0 : address;
+}
+
 /* The private iSim runtime keeps live indices in set 1 immutable until the
  * draw retires. Other indices in the same arrays can change concurrently.
  * Read only the indexed records, never snapshot the whole set. Resource ID

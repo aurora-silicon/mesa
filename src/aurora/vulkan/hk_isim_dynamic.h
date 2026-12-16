@@ -116,10 +116,14 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
          return false;
       for (unsigned i = 0; i < s->ptr_count; i++) {
          unsigned b = p[i];
+         /* A pushed buffer code is checked against record BUFFERS in
+          * isim_validate_recipe. */
          if (b >= buffers && b != 255 && !(vertex && b == 45) && !(b == 49 && nt) &&
              !(b == 53 && (ns || s->constant_count)) &&
              !(!vertex && b == ISIM_LOAD_DEPTH_RANGE) && b != ISIM_POINTER_TEXTURE_HEAP &&
-             b != ISIM_POINTER_SAMPLER_HEAP && b != ISIM_POINTER_CALL_RECORD)
+             b != ISIM_POINTER_SAMPLER_HEAP && b != ISIM_POINTER_CALL_RECORD &&
+             !(b >= ISIM_POINTER_PUSHED_BUFFER &&
+               b - ISIM_POINTER_PUSHED_BUFFER < ISIM_MAX_PUSHED_BUFFERS))
             return false;
          s->pointers[i] = b;
       }
@@ -240,6 +244,34 @@ isim_decode_preamble(struct isim_recipe *out, const uint8_t *p, size_t n)
       }
    }
    return any;
+}
+
+/* Record BUFFERS (owner l): u8 count of the dense buffers past the vertex
+ * bindings, which the draw pushes. Present exactly when the vertex bindings
+ * are full and there are more. */
+static bool
+isim_decode_buffers(struct isim_recipe *out, const uint8_t *p, size_t n)
+{
+   if (n != 1 || !p[0] || p[0] > ISIM_MAX_PUSHED_BUFFERS || out->buffers != ISIM_MAX_BUFFERS)
+      return false;
+   out->pushed_buffers = p[0];
+   return true;
+}
+
+/* Every pushed buffer a pointer table names was pushed (record BUFFERS). */
+static bool
+isim_validate_pushed(const struct isim_recipe *r)
+{
+   for (unsigned s = 0; s < 2; s++) {
+      for (unsigned i = 0; i < r->stages[s].ptr_count; i++) {
+         const unsigned b = r->stages[s].pointers[i];
+         if (b >= ISIM_POINTER_PUSHED_BUFFER &&
+             b - ISIM_POINTER_PUSHED_BUFFER < ISIM_MAX_PUSHED_BUFFERS &&
+             b - ISIM_POINTER_PUSHED_BUFFER >= r->pushed_buffers)
+            return false;
+      }
+   }
+   return true;
 }
 
 /* Metal depth and stencil attachment formats (MTLPixelFormat). Owner (d). */
@@ -554,7 +586,7 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
        (legacy ? r->classes != masked : (r->classes & ~masked) != 0) ||
        !r->release != !r->stages[1].size ||
        !(r->flags & ISIM_RECIPE_BLEND_CONSTANT) != !blend_constant ||
-       !isim_validate_vertex(r) || !isim_validate_arguments(r))
+       !isim_validate_vertex(r) || !isim_validate_arguments(r) || !isim_validate_pushed(r))
       return false;
    /* (d) 1, 2, 4 or 8 samples (record PIXEL); depth and stencil formats were
     * checked by isim_decode_depth. Fragment flags need a fragment, and a
@@ -571,6 +603,7 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
 
 enum isim_record {
    ISIM_RECORD_CORE = 1,
+   ISIM_RECORD_BUFFERS = 0x03,
    ISIM_RECORD_TARGETS = 0x10,
    ISIM_RECORD_DEPTH = 0x11,
    ISIM_RECORD_PIXEL = 0x12,
@@ -620,6 +653,7 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
       case ISIM_RECORD_PIXEL: ok = isim_decode_pixel(&out, p, n); break;
       case ISIM_RECORD_TILES: ok = !n; out.apple_tiles = true; break;
       case ISIM_RECORD_SAMPLING: ok = isim_decode_sampling(&out, p, n); break;
+      case ISIM_RECORD_BUFFERS: ok = isim_decode_buffers(&out, p, n); break;
       case ISIM_RECORD_PREAMBLE: ok = isim_decode_preamble(&out, p, n); break;
       case ISIM_RECORD_VERTEX:
          ok = n && n <= sizeof(out.vertex);

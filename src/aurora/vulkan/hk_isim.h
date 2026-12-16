@@ -67,6 +67,15 @@
  * ISIM_MAX_BUFFERS name dense buffers; 45, 49 and 53 stay above them. */
 #define ISIM_MAX_BUFFERS 32
 #define ISIM_MAX_POINTERS 32
+/* Record BUFFERS (owner l): Metal binds 31 buffers per stage, so up to 62
+ * dense buffers; those past the ISIM_MAX_BUFFERS vertex bindings are pushed.
+ * The draw writes pushed buffer k's address less 2^31 (metal2vulkan's
+ * address word) at push offset isim_pushed_buffer_offset(): after the
+ * resource IDs, 8 bytes each from the next multiple of 8. Pointer code
+ * ISIM_POINTER_PUSHED_BUFFER + k reaches it; no load reads one. */
+#define ISIM_STAGE_BUFFERS 31
+#define ISIM_MAX_PUSHED_BUFFERS (2 * ISIM_STAGE_BUFFERS - ISIM_MAX_BUFFERS)
+#define ISIM_POINTER_PUSHED_BUFFER 128
 
 /* ISR2 recipe flags (record PIXEL). */
 #define ISIM_RECIPE_WRITES_DEPTH       (1u << 0)
@@ -129,7 +138,9 @@ struct isim_recipe {
    /* Colour slots 0 .. rt_count - 1. A nil slot has PIPE_FORMAT_NONE and mask
     * 0. Masks are physical channel bits: R=1, G=2, B=4, A=8. */
    unsigned formats[ISIM_MAX_RTS];
-   uint8_t masks[ISIM_MAX_RTS], rt_count, samples, buffers, classes;
+   /* buffers: dense buffers bound as vertex bindings; pushed_buffers: those
+    * past them (record BUFFERS). */
+   uint8_t masks[ISIM_MAX_RTS], rt_count, samples, buffers, classes, pushed_buffers;
    uint16_t release;
    bool packed;
    /* Apple's tile-buffer byte offset and per-sample size of each colour slot,
