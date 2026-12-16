@@ -222,7 +222,7 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
        (c->scratch & 3) || c->scratch > 262140 || c->pre_scratch > 4096 ||
        c->shared > 32768 || !c->max_threads || c->max_threads > 1024 ||
        c->max_threads > agx_occupancy_for_register_count(c->gprs).max_threads ||
-       (c->flags & ~0x7f) || c->nbuf > 31 || c->ntex > ISIM_CS_MAX_WORDS ||
+       (c->flags & ~(0x7f | ISIM_CS_FLAG_IMAGEBLOCK)) || c->nbuf > 31 || c->ntex > ISIM_CS_MAX_WORDS ||
        c->nsmp > 16 || c->nword > 16 ||
        c->nsmp + c->nword > ISIM_CS_MAX_SAMPLERS ||
        c->nptr > ISIM_CS_MAX_POINTERS || c->nrange > ISIM_CS_MAX_RANGES ||
@@ -446,6 +446,13 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
       c->threadgroups[i] = p[i];
       if (p[i] >= 31 || (i && p[i] <= p[i - 1]))
          return false;
+   }
+   if (c->flags & ISIM_CS_FLAG_IMAGEBLOCK) {
+      /* The launch takes an imageblock or threadgroup memory, not both. */
+      if (!(p = isim_cs_take(&r, 1)) || !p[0] || p[0] > ISIM_CS_MAX_IMAGEBLOCK_SAMPLE ||
+          c->shared || c->ntg || linked || (c->flags & ISIM_CS_FLAG_RAY_TRACING))
+         return false;
+      c->imageblock = p[0];
    }
    if (linked ? !isim_decode_functions(&r, c) : r.left != 0)
       return false;
@@ -679,6 +686,7 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
       .nr_gprs = c->gprs, .scratch_size = c->scratch,
       .agx3_staging_known = true, .agx3_staging_halfs = c->staging,
       .push_count = c->uniforms, .local_size = shared,
+      .imageblock_stride = c->imageblock,
       .uses_matrix16 = !!(c->flags & ISIM_CS_FLAG_MATRIX),
       .uses_ray_traversal = !!(c->flags & ISIM_CS_FLAG_RAY_TRACING),
       .ray_traversal_depth_nonzero = !!(c->flags & ISIM_CS_FLAG_RAY_TRACING),
