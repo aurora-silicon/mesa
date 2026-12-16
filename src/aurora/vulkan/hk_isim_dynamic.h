@@ -193,6 +193,7 @@ isim_pipe_format(unsigned metal)
    case 25: return PIPE_FORMAT_R16_FLOAT;
    case 65: return PIPE_FORMAT_R16G16_FLOAT;
    case 80: return PIPE_FORMAT_B8G8R8A8_UNORM;
+   case 81: return PIPE_FORMAT_B8G8R8A8_SRGB;
    case 90: return PIPE_FORMAT_R10G10B10A2_UNORM;
    case 115: return PIPE_FORMAT_R16G16B16A16_FLOAT;
    default: return ~0u;
