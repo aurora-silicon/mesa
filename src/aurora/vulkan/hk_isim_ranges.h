@@ -37,8 +37,7 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
    *range_count = 0;
 
    if ((p->textures || p->samplers || p->constant_count) &&
-       !isim_resource_tables(cmd, p->first, p->textures, p->samplers,
-                             p->constants, p->constant_count, table))
+       !isim_resource_tables(cmd, p, table))
       return false;
    if (p->ptr_count) {
       for (unsigned j = 0; j < p->ptr_count; ++j) {

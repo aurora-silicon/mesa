@@ -388,6 +388,29 @@ isim_release_ok(unsigned written, unsigned release)
           ((release & 3) >= 2 || release == 0x2f0);
 }
 
+/* Record SAMPLING: per stage, vertex then fragment, u16 compare, u16 one_d,
+ * u16 one_d_array (tests/metal/native/sampling.py). Bit i of compare is dense
+ * sampler i (bound samplers, then the constexpr samplers); bit i of the
+ * others dense texture i. Follows CORE, so the stages' tables are known. */
+static bool
+isim_decode_sampling(struct isim_recipe *out, const uint8_t *p, size_t n)
+{
+   if (n != 12)
+      return false;
+   for (unsigned i = 0; i < 2; i++) {
+      struct isim_stage *s = &out->stages[i];
+      const unsigned nt = __builtin_popcount(s->textures);
+      const unsigned ns = __builtin_popcount(s->samplers) + s->constant_count;
+      s->compare = isim_u16(p + 6 * i);
+      s->one_d = isim_u16(p + 6 * i + 2);
+      s->one_d_array = isim_u16(p + 6 * i + 4);
+      if ((s->compare >> ns) || ((s->one_d | s->one_d_array) >> nt) ||
+          (s->one_d & s->one_d_array))
+         return false;
+   }
+   return true;
+}
+
 /* Owner (f): record VERTEX decodes, and the vertex stage has exactly one
  * load-248 element count, at the record's clamp half, when the record asks
  * for a bound and none otherwise. The legacy packed table carries no record. */
@@ -457,6 +480,7 @@ enum isim_record {
    ISIM_RECORD_PIXEL = 0x12,
    ISIM_RECORD_VERTEX = 0x20,
    ISIM_RECORD_ARGUMENTS = 0x30,
+   ISIM_RECORD_SAMPLING = 0x31,
 };
 
 /* ISR1: the CORE body after the magic. ISR2: u8 record count, then records of
@@ -496,6 +520,7 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
       case ISIM_RECORD_TARGETS: ok = isim_decode_targets(&out, p, n); break;
       case ISIM_RECORD_DEPTH: ok = isim_decode_depth(&out, p, n); break;
       case ISIM_RECORD_PIXEL: ok = isim_decode_pixel(&out, p, n); break;
+      case ISIM_RECORD_SAMPLING: ok = isim_decode_sampling(&out, p, n); break;
       case ISIM_RECORD_VERTEX:
          ok = n && n <= sizeof(out.vertex);
          if (ok)

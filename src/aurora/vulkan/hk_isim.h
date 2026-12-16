@@ -67,6 +67,10 @@ struct isim_stage {
    uint32_t textures, samplers;
    uint8_t first, constant_count;
    uint64_t constants[16];
+   /* Record SAMPLING: dense sampler positions (bound samplers, then the
+    * constants) that a depth comparison reads, and dense texture positions
+    * Apple's code reads as 1D and as 1D arrays. */
+   uint16_t compare, one_d, one_d_array;
 };
 
 struct isim_recipe {
