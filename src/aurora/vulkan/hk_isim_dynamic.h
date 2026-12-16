@@ -539,7 +539,7 @@ enum isim_record {
    ISIM_RECORD_TESS = 0x21,
    ISIM_RECORD_ARGUMENTS = 0x30,
    ISIM_RECORD_SAMPLING = 0x31,
-   ISIM_RECORD_FUNCTIONS = 0x40,
+   ISIM_RECORD_FUNCTIONS = 0x39,
 };
 
 /* Record FUNCTIONS (ISR2.md, ftab.render_record): u8 version 1, u8 stage 1,
@@ -630,17 +630,16 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
       return false;
    const unsigned count = blob[4];
    size_t at = 5;
-   uint64_t seen[4] = {0};
+   uint64_t seen = 0;
    for (unsigned i = 0; i < count; i++) {
       if (size - at < 3)
          return false;
       const unsigned tag = blob[at], n = isim_u16(blob + at + 1);
       const uint8_t *p = blob + at + 3;
       at += 3;
-      if (size - at < n || (tag == ISIM_RECORD_CORE) != !i ||
-          (seen[tag / 64] & BITFIELD64_BIT(tag % 64)))
+      if (size - at < n || (tag == ISIM_RECORD_CORE) != !i || (seen & BITFIELD64_BIT(tag & 63)))
          return false;
-      seen[tag / 64] |= BITFIELD64_BIT(tag % 64);
+      seen |= BITFIELD64_BIT(tag & 63);
       at += n;
       bool ok;
       switch (tag) {
@@ -671,7 +670,7 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
       if (!ok)
          return false;
    }
-   const bool legacy = !(seen[0] & BITFIELD64_BIT(ISIM_RECORD_TARGETS));
+   const bool legacy = !(seen & BITFIELD64_BIT(ISIM_RECORD_TARGETS & 63));
    if (!count || at != size || !isim_validate_recipe(&out, legacy))
       return false;
    *r = out;
