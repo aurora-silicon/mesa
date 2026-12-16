@@ -40,6 +40,13 @@
 #define ISIM_HEAP_SAMPLER          0x40
 #define ISIM_POINTER_TEXTURE_HEAP  47
 #define ISIM_POINTER_SAMPLER_HEAP  52
+/* Dynamic library calls (owner compute-dylib, accept tag RC): a stage that
+ * calls Metal dynamic library functions reads Apple's call record through
+ * this pointer-table entry. Its constant program loads the record's word at
+ * byte 20 on every draw. The recipe zeroes the call context flag, so main
+ * skips the call stack prologue, and the record is 64 zero bytes. Every
+ * other word of the call context is 255 (zero). */
+#define ISIM_POINTER_CALL_RECORD   254
 #define ISIM_ARGUMENTS_TEXTURE_HEAP (1u << 0)
 #define ISIM_ARGUMENTS_SAMPLER_HEAP (1u << 1)
 #define ISIM_HEAP_TEXTURES 131072
@@ -65,6 +72,15 @@
  * ISIM_MAX_BUFFERS name dense buffers; 45, 49 and 53 stay above them. */
 #define ISIM_MAX_BUFFERS 32
 #define ISIM_MAX_POINTERS 32
+/* Record BUFFERS (owner l): Metal binds 31 buffers per stage, so up to 62
+ * dense buffers; those past the ISIM_MAX_BUFFERS vertex bindings are pushed.
+ * The draw writes pushed buffer k's address less 2^31 (metal2vulkan's
+ * address word) at push offset isim_pushed_buffer_offset(): after the
+ * resource IDs, 8 bytes each from the next multiple of 8. Pointer code
+ * ISIM_POINTER_PUSHED_BUFFER + k reaches it; no load reads one. */
+#define ISIM_STAGE_BUFFERS 31
+#define ISIM_MAX_PUSHED_BUFFERS (2 * ISIM_STAGE_BUFFERS - ISIM_MAX_BUFFERS)
+#define ISIM_POINTER_PUSHED_BUFFER 128
 
 /* ISR2 recipe flags (record PIXEL). */
 #define ISIM_RECIPE_WRITES_DEPTH       (1u << 0)
@@ -93,25 +109,51 @@ enum isim_tess {
    ISIM_TESS_QUAD = 2,
 };
 
+/* Per-patch stage_in layouts a TESS record may list. */
+#define ISIM_TESS_LAYOUTS 31
+
 /* Owner (d): a recipe has a fragment when it writes colour or its loader
  * releases pixel classes. A depth, stencil or alpha-tested fragment without
  * colour has classes 0 and release 0x2fe (or 0x2ff when it does nothing). */
 #define isim_recipe_fragment(r) ((r)->classes || (r)->release)
+
+/* Uniform loads of one native stage: HK_AGX3_G17P_GRAPHICS_MAX_RANGES less
+ * the pointer table and the packed vertex clamp (hk_cmd_buffer.c asserts it).
+ * A driver that accepts UL takes this many, older ones twelve. Mirrored as
+ * MAX_LOADS in tests/metal/native/dynamic.py. */
+#define ISIM_MAX_LOADS 26
+
+/* Bytes a literal load (binding 255) or ISIM_LOAD_CONSTANT_DATA carries
+ * past the 128-byte literal (accept form LD): a literal up to the stage's 512
+ * uniform halves, constant data up to ISIM_MAX_LOAD_DATA bytes. */
+#define ISIM_MAX_LOAD_DATA (64 * 1024)
 
 struct isim_load {
    uint16_t start, count;
    uint8_t binding;
    uint32_t offset;
    uint8_t literal[128];
+   /* Past 128 bytes, the decoder's interned copy (isim_intern_load_data()),
+    * else NULL and the bytes are the literal. */
+   const uint8_t *data;
 };
+
+static inline const uint8_t *
+isim_load_bytes(const struct isim_load *op)
+{
+   return op->data ? op->data : op->literal;
+}
 
 struct isim_stage {
    char digest[65];
    uint32_t size, entry, pre_size, scratch, pre_scratch;
    uint16_t gprs, staging, pre_gprs, pre_staging, uniforms;
    uint64_t live;
+   /* Record PREAMBLE (owner compute-dylib): the constant program's input
+    * halves 64..511; bit i of word w is half 64 * (w + 1) + i. */
+   uint64_t live_high[7];
    uint8_t ptr_base, ptr_count, pointers[ISIM_MAX_POINTERS], load_count;
-   struct isim_load loads[12];
+   struct isim_load loads[ISIM_MAX_LOADS];
    uint32_t textures, samplers;
    uint8_t first, constant_count;
    uint64_t constants[16];
@@ -152,20 +194,31 @@ struct isim_recipe {
    /* Colour slots 0 .. rt_count - 1. A nil slot has PIPE_FORMAT_NONE and mask
     * 0. Masks are physical channel bits: R=1, G=2, B=4, A=8. */
    unsigned formats[ISIM_MAX_RTS];
-   uint8_t masks[ISIM_MAX_RTS], rt_count, samples, buffers, classes;
+   /* buffers: dense buffers bound as vertex bindings; pushed_buffers: those
+    * past them (record BUFFERS). */
+   uint8_t masks[ISIM_MAX_RTS], rt_count, samples, buffers, classes, pushed_buffers;
    uint16_t release;
    bool packed;
    /* Apple's tile-buffer byte offset and per-sample size of each colour slot,
     * valid when tile_sizes[rt] is nonzero (record TARGETS). */
    uint16_t tile_offsets[ISIM_MAX_RTS];
    uint8_t tile_sizes[ISIM_MAX_RTS];
+   /* (e) Record TILES: the fragment's colour tile accesses sit at
+    * tile_offsets, Apple's layout, and the fast link moves them to the pass's
+    * (isim_link_tiles). Otherwise the code is placed for the pass already. */
+   bool apple_tiles;
    /* PIPE_FORMAT_NONE when absent (record DEPTH). */
    unsigned depth_format, stencil_format;
    uint32_t flags;
    /* Record TESS (tests/metal/native/dynamic.py): the vertex stage is a
     * post-tessellation vertex program, drawn only by isim_cmd_draw_patches
-    * (hk_isim_tess.h). ISIM_TESS_NONE when absent. */
-   uint8_t tess;
+    * (hk_isim_tess.h). ISIM_TESS_NONE when absent. Then the [[stage_in]]
+    * per-patch layouts it fetches from with the patch ID: dense buffer
+    * binding and bytes per patch, which the patch draw checks the bound
+    * buffers against. */
+   uint8_t tess, tess_layouts;
+   uint8_t tess_bindings[ISIM_TESS_LAYOUTS];
+   uint32_t tess_patch_bytes[ISIM_TESS_LAYOUTS];
    /* Raw payloads of owner-defined records, NULL when absent. */
    uint8_t vertex[256], vertex_size;
    uint8_t arguments[256], arguments_size;
@@ -249,3 +302,22 @@ isim_decode_vertex(const struct isim_recipe *r, struct isim_vertex *v)
    return v->count && !(v->reg & 1) && v->slot >= 1 && v->slot <= 8 &&
           !(v->clamp & 1) && v->clamp + 2 <= r->stages[0].uniforms;
 }
+
+/* Colour partitions (pixel class pairs) a fragment writing these slots
+ * touches: slot s < 3 uses partition s, every later slot partition 0, as
+ * agx3_g17p_mrt_class_pair and Apple's fragments do. */
+static inline unsigned
+isim_colour_partitions(unsigned written)
+{
+   return (written & 7) | ((written & ~7u) ? 1 : 0);
+}
+
+/* Fast link of an Apple fragment for one render pass: moves its colour tile
+ * accesses to the pass's layout (hk_isim_tiles.h). 0: link the shader as it
+ * is; 1: link *part, a copy of its main with the pass's offsets, then free
+ * part->binary; -1: the pass cannot hold an attachment the code reaches. */
+struct hk_shader;
+struct agx_fs_epilog_key;
+struct agx_shader_part;
+int isim_link_tiles(const struct hk_shader *s, const struct agx_fs_epilog_key *key,
+                    struct agx_shader_part *part);

@@ -212,9 +212,10 @@ struct hk_descriptor_set {
  * A bindless stage names its own sampler states (constexpr samplers and the
  * compiler's implicit ones, in GPU_LD_MD order) as sampler-heap indices 0..n-1.
  * The first HK_ISIM_HEAP_SAMPLER_FIRST sampler entries are reserved for them:
- * a sampler's native resource ID is its element index plus that offset, and a
- * draw that reads states of its own gets a copy of the sampler heap with them
- * in front (isim_heap_samplers). */
+ * the runtime hands out sampler indices from that one (mtlvk's FIRST_SAMPLER),
+ * a sampler's native resource ID is its element index, and a draw that reads
+ * states of its own gets a copy of the sampler heap with them in front
+ * (isim_heap_samplers). */
 #define HK_ISIM_HEAP_SAMPLER_FIRST 16u
 
 enum hk_isim_heap {

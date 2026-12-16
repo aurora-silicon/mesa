@@ -30,10 +30,20 @@
  * every LDIMM 8 bytes) fits any addresses.
  */
 
-/* HK_AGX3_G17P_GRAPHICS_MAX_RANGES: a graphics stage with all its launch
- * copies (hk_g17p_graphics_uniform_ranges()). */
-#define HK_G17P_PATCH_MAX_RANGES  19
 #define HK_G17P_PATCH_MAX_RELOCS  32
+/* A plan records one relocation per base materialization. Each range costs
+ * one, and a loader round boundary ends the address cache
+ * (agx_ioto_load_core.c), so the range it splits costs one more. A GPU0 round
+ * holds 96 GPR dwords and a load chunk (eight halves) asks for at most six,
+ * its data and base, so every round but the last carries at least 91. The
+ * 512-half uniform file in R <= 32 ranges is at most (512 + 6R) / 8 chunks,
+ * at most 256 + 2 * 88 = 432 dwords, under 5 * 91: five rounds, four
+ * boundaries. GPU1's 126-dword rounds need fewer. */
+#define HK_G17P_PATCH_ROUND_SPLITS 4
+/* The most ranges any uniform layout can have and still fit a plan:
+ * HK_AGX3_G17P_GRAPHICS_MAX_RANGES, a graphics stage with all its launch
+ * copies (hk_g17p_graphics_uniform_ranges()). */
+#define HK_G17P_PATCH_MAX_RANGES  (HK_G17P_PATCH_MAX_RELOCS - HK_G17P_PATCH_ROUND_SPLITS)
 #define HK_G17P_PATCH_CLUSTER_GAP ((uint64_t)INT16_MAX + 64)
 
 struct hk_g17p_patch_reloc {

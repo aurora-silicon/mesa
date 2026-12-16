@@ -1547,6 +1547,15 @@ enum hk_g17p_range_source {
     * root + offset in full-root mode, or from a narrow 16-byte upload when
     * only blend constants changed. */
    HK_G17P_RANGE_SOURCE_BLEND_CONST = 10,
+   /* iSim native stages: bound vertex buffer launch->set[i] plus the fixed
+    * offset, while its address is 4-byte aligned and it covers the range
+    * (at least launch->descriptor_B[i] bytes); hk_isim_launch_address(). */
+   HK_G17P_RANGE_SOURCE_VB = 11,
+   /* iSim native stages: a table rebuilt from the draw state (vertex buffer
+    * addresses, set 1, push constants, draw parameters) and reused while its
+    * bytes are unchanged; kind in launch->set[i] (enum hk_isim_range_kind),
+    * its argument in launch->descriptor_B[i]. */
+   HK_G17P_RANGE_SOURCE_ISIM = 12,
    /* Uploaded while collecting the ranges (combined-sampler pointers,
     * spilled render-target descriptors), or a buffer span the buffer does
     * not wholly cover: not re-derivable. */
@@ -1619,6 +1628,10 @@ struct hk_g17p_launch {
    /* Fragment launch eligible for narrow 16-byte blend-constant upload bypass. */
    bool blend_const_bypass_ok;
    bool simple_sources;
+   /* Some range is HK_G17P_RANGE_SOURCE_VB or _ISIM: only
+    * hk_g17p_launch_replay_ex() and the root-bypass launches derive them, so
+    * the multi-draw and indirect templates refuse the launch. */
+   bool isim;
    uint32_t root_src_mask;
    uint16_t push_min_B;
    uint16_t push_size_B;
@@ -4582,6 +4595,42 @@ struct hk_cmd_buffer {
       uint64_t addr;
    } draw_id_cache[16];
    bool used_draw_id_cache;
+
+   /* Per-recording iSim native range uploads (hk_isim_ranges.h). An upload
+    * keeps its bytes for the recording, so equal bytes under the same tag
+    * reuse its address and the launch replays without a new upload. */
+#define HK_ISIM_UPLOAD_CACHE 32u
+#define HK_ISIM_TABLE_CACHE 8u
+   struct hk_isim_cache {
+      /* Compiler literals, pointer tables and clamp words, keyed by the
+       * static recipe data they belong to (two-way, by tag). */
+      struct hk_isim_upload_entry {
+         const void *tag;
+         uint64_t addr;
+         uint32_t size;
+         uint64_t data[16];
+      } upload[HK_ISIM_UPLOAD_CACHE];
+      /* Texture and sampler tables of a stage, keyed by set 1 (identity,
+       * address, update sequence) and the push-constant indices selecting
+       * their records. */
+      struct hk_isim_table_entry {
+         const void *stage;
+         const void *set;
+         uint64_t set_addr;
+         uint32_t seq;
+         uint64_t ids[16];
+         uint64_t tables[2];
+      } table[HK_ISIM_TABLE_CACHE];
+      /* How the VB and ISIM ranges just collected for aux_shader derive from
+       * the draw state, for hk_g17p_launch_record(). */
+      const void *aux_shader;
+      struct hk_isim_range_aux {
+         uint64_t offset;
+         uint16_t arg;
+         uint8_t set;
+      } aux[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+      bool used;
+   } isim;
 
    /* Per-recording PPP record upload cache (M5 HAL300 graphics core records
     * and G15/G16/G17P HAL200 standalone FS/CULL records). Records live in
