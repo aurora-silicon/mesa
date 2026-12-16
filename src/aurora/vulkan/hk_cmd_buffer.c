@@ -5168,27 +5168,50 @@ isim_const_sampler(enum agx_chip chip, uint64_t word,
    return agx_pack_native_sampler(chip, out, &state);
 }
 
+#include "hk_isim.h"
+
+/* Undo hk_image_view's 2D-to-array lowering for Metal SMP. Keep 3D LUTs and
+ * multi-layer views in their native form. */
+static bool
+isim_metal_texture(enum agx_descriptor_generation gen,
+                   struct agx_native_texture_descriptor *tex)
+{
+   if (gen == AGX_DESCRIPTOR_GENERATION_9) {
+      agx_unpack(NULL, tex->opaque, TEXTURE_GEN9, view);
+      if (view.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY && view.depth == 1) {
+         view.dimension = AGX_TEXTURE_DIMENSION_2D;
+         if (!view.extended && !view.compressed)
+            view.page_aligned_layers = false;
+         AGX_TEXTURE_GEN9_pack(tex->opaque, &view);
+      }
+   }
+   return true;
+}
+
 /* The private iSim runtime keeps live indices in set 1 immutable until the
  * draw retires. Other indices in the same arrays can change concurrently.
- * Read only the indexed records, never snapshot the whole set.
+ * Read only the indexed records, never snapshot the whole set. Resource ID
+ * `slot` is at push offset `stride * slot`; its low word is the index.
  */
 static bool
 isim_stage_tables(struct hk_cmd_buffer *cmd, const struct hk_descriptor_state *desc,
-                  unsigned first, uint32_t textures, uint32_t samplers,
-                  const uint64_t *constants, unsigned constant_count,
-                  uint64_t tables[2])
+                     unsigned stride, unsigned first, uint32_t textures, uint32_t samplers,
+                     const uint64_t *constants, unsigned constant_count,
+                     uint64_t tables[2])
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const enum agx_chip chip = dev->dev.chip;
    const enum agx_descriptor_generation gen = agx_chip_descriptor_generation(chip);
    const unsigned nt = util_bitcount(textures), ns = util_bitcount(samplers);
    const struct hk_descriptor_set *set = desc->sets[1];
-   struct agx_native_texture_descriptor tex[16] = {0};
-   struct agx_native_sampler_descriptor smp[16];
+   struct agx_native_texture_descriptor tex[ISIM_STAGE_TEXTURES] = {0};
+   struct agx_native_sampler_descriptor smp[ISIM_STAGE_SAMPLERS + ISIM_STAGE_CONSTANT_SAMPLERS];
+   const unsigned slots = (stride == 4 || stride == 8) ? HK_MAX_PUSH_SIZE / stride : 0;
 
    tables[0] = tables[1] = 0;
-   if (!agx_descriptor_generation_is_agx3(gen) || first > 16 ||
-       nt + ns > 16 - first || constant_count > ARRAY_SIZE(smp) - ns ||
+   if (!agx_descriptor_generation_is_agx3(gen) || first > slots ||
+       nt + ns > slots - first || nt > ARRAY_SIZE(tex) || ns > ISIM_STAGE_SAMPLERS ||
+       constant_count > ARRAY_SIZE(smp) - ns ||
        (constant_count && !constants) ||
        agx_chip_sampler_heap_element_size(chip) != sizeof(smp[0]))
       return false;
@@ -5205,12 +5228,12 @@ isim_stage_tables(struct hk_cmd_buffer *cmd, const struct hk_descriptor_state *d
       const unsigned slot = first + i;
       const bool image = i < nt;
       const unsigned binding = image ? 0 : 2;
-      if (!(desc->push_written_dwords & BITFIELD64_BIT(2 * slot)) ||
+      if (!(desc->push_written_dwords & BITFIELD64_BIT(stride / 4 * slot)) ||
           set->layout->binding_count <= binding)
          return false;
 
       uint32_t index;
-      memcpy(&index, desc->root.push + 8 * slot, sizeof(index));
+      memcpy(&index, desc->root.push + stride * slot, sizeof(index));
       const struct hk_descriptor_set_binding_layout *b =
          &set->layout->binding[binding];
       const uint64_t offset = b->offset + (uint64_t)index * b->stride;
@@ -5227,17 +5250,8 @@ isim_stage_tables(struct hk_cmd_buffer *cmd, const struct hk_descriptor_state *d
          if (!index) {
             if (!hk_set_null_native_texture(gen, &tex[i]))
                return false;
-         } else if (gen == AGX_DESCRIPTOR_GENERATION_9) {
-            /* Undo hk_image_view's 2D-to-array lowering for Metal SMP.
-             * Keep 3D LUTs and multi-layer views in their native form. */
-            agx_unpack(NULL, tex[i].opaque, TEXTURE_GEN9, view);
-            if (view.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY &&
-                view.depth == 1) {
-               view.dimension = AGX_TEXTURE_DIMENSION_2D;
-               if (!view.extended && !view.compressed)
-                  view.page_aligned_layers = false;
-               AGX_TEXTURE_GEN9_pack(tex[i].opaque, &view);
-            }
+         } else if (!isim_metal_texture(gen, &tex[i])) {
+            return false;
          }
       } else {
          const uint16_t heap = hk_sampler_heap_index(
@@ -5266,25 +5280,36 @@ isim_stage_tables(struct hk_cmd_buffer *cmd, const struct hk_descriptor_state *d
 }
 
 /* The low word of a pushed resource ID is its set 1 array index; index 0 is
- * the null texture. Apple's is_null_texture() only compares these words. */
+ * nil, the null texture. Apple's is_null_texture() only compares these
+ * words, and heap-mode handles are these indices. */
 static bool
-isim_texture_index(struct hk_cmd_buffer *cmd, unsigned slot, uint32_t *index)
+isim_resource_index(struct hk_cmd_buffer *cmd, unsigned stride, unsigned slot,
+                    uint32_t *index)
 {
    const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
-   if (slot >= 16 || !(desc->push_written_dwords & BITFIELD64_BIT(2 * slot)))
+   if ((stride != 4 && stride != 8) || slot >= HK_MAX_PUSH_SIZE / stride ||
+       !(desc->push_written_dwords & BITFIELD64_BIT(stride / 4 * slot)))
       return false;
-   memcpy(index, desc->root.push + 8 * slot, sizeof(*index));
+   memcpy(index, desc->root.push + stride * slot, sizeof(*index));
    return true;
 }
 
 static bool
-isim_resource_tables(struct hk_cmd_buffer *cmd, unsigned first,
+isim_resource_tables(struct hk_cmd_buffer *cmd, unsigned stride, unsigned first,
                      uint32_t textures, uint32_t samplers,
                      const uint64_t *constants, unsigned constant_count,
                      uint64_t tables[2])
 {
-   return isim_stage_tables(cmd, &cmd->state.gfx.descriptors, first, textures,
-                            samplers, constants, constant_count, tables);
+   return isim_stage_tables(cmd, &cmd->state.gfx.descriptors, stride, first,
+                               textures, samplers, constants, constant_count, tables);
+}
+
+#include "hk_isim_heap.h"
+
+void
+hk_isim_heap_finish(struct hk_device *dev)
+{
+   isim_heap_finish(dev);
 }
 
 #include "hk_isim_ranges.h"

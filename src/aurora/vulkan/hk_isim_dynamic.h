@@ -103,8 +103,9 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
        !s->gprs || s->gprs > 256 || s->pre_gprs > 256 ||
        (s->pre_size && !s->pre_gprs) || s->scratch > 4096 ||
        s->pre_scratch > 4096 || s->uniforms > 512 ||
-       (s->samplers >> 16) || first != s->first || first + nt + ns > 16 ||
-       ns + s->constant_count > 16 || s->ptr_count > 16 ||
+       (s->samplers >> ISIM_STAGE_SAMPLERS) || first != s->first ||
+       first + nt + ns > ISIM_RESOURCE_WORDS ||
+       s->constant_count > ISIM_STAGE_CONSTANT_SAMPLERS || s->ptr_count > 16 ||
        s->load_count > 12 || (!s->ptr_count && s->ptr_base))
       return false;
 
@@ -117,7 +118,8 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
          unsigned b = p[i];
          if (b >= buffers && b != 255 && !(vertex && b == 45) && !(b == 49 && nt) &&
              !(b == 53 && (ns || s->constant_count)) &&
-             !(!vertex && b == ISIM_LOAD_DEPTH_RANGE))
+             !(!vertex && b == ISIM_LOAD_DEPTH_RANGE) && b != ISIM_POINTER_TEXTURE_HEAP &&
+             b != ISIM_POINTER_SAMPLER_HEAP)
             return false;
          s->pointers[i] = b;
       }
@@ -162,6 +164,25 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
                return false;
          }
          memcpy(op->literal, p, n);
+      } else if (op->binding == ISIM_LOAD_HEAP_INDEX) {
+         /* One byte per 32-bit word: dense texture k, ISIM_HEAP_SAMPLER +
+          * dense sampler k, or 255 for zero. */
+         size_t n = op->count / 2;
+         if (op->offset || (op->count & 1) || n > sizeof(op->literal) ||
+             !(p = isim_take(reader, n)))
+            return false;
+         for (unsigned k = 0; k < n; k++) {
+            if (p[k] != 255 && p[k] >= nt &&
+                !(p[k] >= ISIM_HEAP_SAMPLER && p[k] - ISIM_HEAP_SAMPLER < ns))
+               return false;
+         }
+         memcpy(op->literal, p, n);
+      } else if (op->binding == ISIM_LOAD_CONSTANT_DATA) {
+         /* A pointer to `offset` inline bytes of constant data. */
+         if (op->count != 4 || !op->offset || op->offset > sizeof(op->literal) ||
+             (op->offset & 3) || !(p = isim_take(reader, op->offset)))
+            return false;
+         memcpy(op->literal, p, op->offset);
       } else if (op->binding == 45 || op->binding == ISIM_LOAD_VERTEX_COUNT) {
          if (!vertex || op->offset || op->count != 2)
             return false;
@@ -336,6 +357,27 @@ isim_validate_vertex(const struct isim_recipe *r)
    return counts == (v.guard ? 1 : 0) && v.guard < vs->size - vs->entry;
 }
 
+/* Record ARGUMENTS: u8 version 1, then the heaps (ISIM_ARGUMENTS_*) the
+ * vertex and the fragment stage read. It is present exactly when a stage
+ * reads a heap, and agrees with the stages' pointer slots. */
+static bool
+isim_validate_arguments(const struct isim_recipe *r)
+{
+   uint8_t heaps[2] = {0};
+   for (unsigned s = 0; s < 2; s++) {
+      for (unsigned i = 0; i < r->stages[s].ptr_count; i++) {
+         const unsigned b = r->stages[s].pointers[i];
+         heaps[s] |= b == ISIM_POINTER_TEXTURE_HEAP ? ISIM_ARGUMENTS_TEXTURE_HEAP :
+                     b == ISIM_POINTER_SAMPLER_HEAP ? ISIM_ARGUMENTS_SAMPLER_HEAP : 0;
+      }
+   }
+   if (!r->arguments_size)
+      return !heaps[0] && !heaps[1];
+   return r->arguments_size == 3 && r->arguments[0] == 1 &&
+          r->arguments[1] == heaps[0] && r->arguments[2] == heaps[1] &&
+          (heaps[0] || heaps[1]);
+}
+
 /* Rules every decoded recipe must satisfy. Owners relax their own clauses. */
 static bool
 isim_validate_recipe(const struct isim_recipe *r, bool legacy)
@@ -351,7 +393,7 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
          return false;
    }
    if (r->rt_count > 2 || r->classes != written ||
-       !isim_validate_vertex(r) || r->arguments_size)
+       !isim_validate_vertex(r) || !isim_validate_arguments(r))
       return false;
    /* (d) 1, 2, 4 or 8 samples (record PIXEL); depth and stencil formats were
     * checked by isim_decode_depth. Fragment flags need a fragment, and a
