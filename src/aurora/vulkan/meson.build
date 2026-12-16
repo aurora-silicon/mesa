@@ -308,6 +308,15 @@ if with_tests
     ),
     suite : ['asahi'],
   )
+  test(
+    'hk_isim_stream',
+    executable(
+      'hk_isim_stream_test',
+      files('tests/test-hk-isim-stream.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src],
+    ),
+    suite : ['asahi'],
+  )
 
   test(
     'hk_gen1_apple_ift',
