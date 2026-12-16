@@ -164,6 +164,10 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
       } else if (op->binding == 45) {
          if (!vertex || op->offset || op->count != 2)
             return false;
+      } else if (op->binding == ISIM_LOAD_BLEND_CONSTANT) {
+         /* The four blend-colour floats, filled at draw time. */
+         if (vertex || op->offset || op->count != 8)
+            return false;
       } else if (op->binding >= buffers || (op->offset & 3)) {
          return false;
       }
@@ -281,7 +285,9 @@ isim_decode_core(struct isim_recipe *out, const uint8_t *body, size_t size)
    if (!isim_decode_stage(&reader, &out->stages[0], out->buffers, 0, true, out->packed))
       return false;
    unsigned first = __builtin_popcount(vs->textures) + __builtin_popcount(vs->samplers);
-   return (!out->classes || isim_decode_stage(&reader, &out->stages[1], out->buffers, first,
+   /* A fragment stage has a pixel release; it may store no colour at all
+    * (every mask zero, or a blend Apple drops as a no-op). */
+   return (!out->release || isim_decode_stage(&reader, &out->stages[1], out->buffers, first,
                                                false, out->packed)) && !reader.left;
 }
 
@@ -332,28 +338,56 @@ isim_decode_pixel(struct isim_recipe *out, const uint8_t *p, size_t n)
    return true;
 }
 
+/* Apple's pixel release for a fragment that stores the colour slots in
+ * written (tests/metal/native/dynamic.py release_ok()): gate bit 9; from bit
+ * 2, two bits per colour partition (slot % 3), which the loader releases
+ * unless a written slot owns it; bits 0-1 for coverage (bit 0 clear: sample
+ * mask; isim_xgc keys class 1 on 0x2f0). 0 is a recipe with no fragment. */
+static bool
+isim_release_ok(unsigned written, unsigned release)
+{
+   if (!release)
+      return !written;
+   unsigned colours = 0;
+   for (unsigned i = 0; i < ISIM_MAX_RTS; i++) {
+      if (written & (1u << i))
+         colours |= 12u << (2 * (i % 3));
+   }
+   return !(release & ~0x2ffu) && (release & 0x200) &&
+          (release & 0xfc) == (0xfc ^ colours) &&
+          ((release & 3) >= 2 || release == 0x2f0);
+}
+
 /* Rules every decoded recipe must satisfy. Owners relax their own clauses. */
 static bool
 isim_validate_recipe(const struct isim_recipe *r, bool legacy)
 {
-   unsigned written = 0;
+   unsigned masked = 0;
    for (unsigned i = 0; i < r->rt_count; i++) {
       const unsigned mask = r->masks[i];
       if (mask)
-         written |= 1u << i;
+         masked |= 1u << i;
       if (legacy && ((r->formats[i] == PIPE_FORMAT_NONE && (!i || mask)) ||
                      (mask != 0 && mask != 1 && mask != 2 &&
                       !(mask == 3 && r->formats[i] == PIPE_FORMAT_R16G16_FLOAT) && mask != 15)))
          return false;
    }
-   if (r->rt_count > 2 || (r->samples != 1 && r->samples != 4) || r->classes != written ||
+   /* The written slots are the ones Apple's fragment stores: with record
+    * TARGETS a masked slot whose blend is a no-op is left out; the legacy
+    * CORE slots write exactly their masks. Blend-colour loads come with
+    * ISIM_RECIPE_BLEND_CONSTANT and only in the fragment stage. */
+   bool blend_constant = false;
+   for (unsigned i = 0; r->release && i < r->stages[1].load_count; i++)
+      blend_constant |= r->stages[1].loads[i].binding == ISIM_LOAD_BLEND_CONSTANT;
+   if (r->rt_count > 2 || (r->samples != 1 && r->samples != 4) ||
+       (legacy ? r->classes != masked : (r->classes & ~masked) != 0) ||
+       !r->release != !r->stages[1].size ||
        r->depth_format != PIPE_FORMAT_NONE || r->stencil_format != PIPE_FORMAT_NONE ||
-       r->flags || r->vertex_size || r->arguments_size)
+       (r->flags & ~ISIM_RECIPE_BLEND_CONSTANT) ||
+       !(r->flags & ISIM_RECIPE_BLEND_CONSTANT) != !blend_constant ||
+       r->vertex_size || r->arguments_size)
       return false;
-   return (r->classes == 0 && r->release == 0) ||
-          (r->classes == 1 && (r->release == 0x2f3 || r->release == 0x2f2 || r->release == 0x2f0)) ||
-          (r->classes == 2 && r->release == 0x2cf) ||
-          (r->classes == 3 && r->release == 0x2c3);
+   return isim_release_ok(r->classes, r->release);
 }
 
 enum isim_record {

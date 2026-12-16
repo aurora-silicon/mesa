@@ -185,10 +185,12 @@ isim_import_pair(VkDevice device, const void *vs, size_t vs_size,
    const struct isim_recipe *r = isim_recipe_for(id);
    const enum agx_chip chip = id >= ISIM_DYNAMIC_FIRST
       ? isim_extra_rows[id - ISIM_DYNAMIC_FIRST].chip : ISIM_CHIP;
+   /* A fragment stage exists exactly when the recipe has a pixel release; it
+    * may write no colour slot (isim_decode_core()). */
    if (!r || dev->dev.chip != chip || dev->vk.shader_ops != &hk_device_shader_ops ||
-       !out || !vs || (r->classes && !fs) || vs_size != r->stages[0].size || fs_size != r->stages[1].size)
+       !out || !vs || (r->release && !fs) || vs_size != r->stages[0].size || fs_size != r->stages[1].size)
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
-   const unsigned count = r->classes ? 2 : 1;
+   const unsigned count = r->release ? 2 : 1;
    blake3_hash digests[2];
    for (unsigned i = 0; i < count; ++i) {
       char hex[BLAKE3_HEX_LEN];

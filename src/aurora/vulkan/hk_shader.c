@@ -27904,7 +27904,7 @@ isim_create_graphics_pipeline(VkDevice device, const VkGraphicsPipelineCreateInf
          const struct hk_shader_info *si =
             &container_of(s, struct hk_api_shader, vk)->variants[0].info;
          const struct isim_recipe *r = isim_recipe_for(si->isim_recipe);
-         if (!r || r->classes)
+         if (!r || r->release)
             return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
          break;
       }

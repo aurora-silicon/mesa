@@ -13515,9 +13515,14 @@ isim_link_compatible(bool fragment, const struct hk_shader_info *info, const voi
       for (unsigned rt = 0; rt < 2; ++rt) {
          if (!r->masks[rt] && e->rt_formats[rt] == PIPE_FORMAT_NONE)
             continue;
+         /* Apple's fragment stores exactly the masked channels of the
+          * format (none for a no-op blend), so the API mask must agree on
+          * every channel the format has. */
+         const unsigned channels =
+            BITFIELD_MASK(util_format_get_nr_components(r->formats[rt]));
          if (e->rt_formats[rt] != r->formats[rt] ||
              (r->masks[rt] && (e->remap[rt] != rt || (e->preserve_rt & BITFIELD_BIT(rt)))) ||
-             (e->blend.rt[rt].colormask & r->masks[rt]) != r->masks[rt])
+             (r->masks[rt] && ((e->blend.rt[rt].colormask ^ r->masks[rt]) & channels)))
             return false;
       }
       return true;
