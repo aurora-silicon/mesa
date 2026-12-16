@@ -150,12 +150,17 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
       *tex = entry.tex;
    }
 
-   /* Describe Metal's texture type: Apple's instructions name the
+   /* Describe Metal's texture type to Apple's reads, which name the
     * dimension. hk_image_view describes 1D views as 2D, 1D arrays as 2D
     * arrays and samples 2D views as one-layer 2D arrays
     * (agx_nir_lower_g17p_2d_to_array). Real arrays, cubes, 3D and
-    * multisampled views keep theirs. */
+    * multisampled views keep theirs. Apple's writes store a 1D texture as
+    * the 2D (array) row y = 0, so the PBE keeps hk's dimension. */
    const bool gen9 = gen == AGX_DESCRIPTOR_GENERATION_9;
+   const bool layered = type == ISIM_MTL_TEXTURE_1D_ARRAY ||
+                        type == ISIM_MTL_TEXTURE_2D_ARRAY ||
+                        type == ISIM_MTL_TEXTURE_CUBE ||
+                        type == ISIM_MTL_TEXTURE_CUBE_ARRAY;
    if (gen9) {
       agx_unpack(NULL, tex->opaque, TEXTURE_GEN9, view);
       if (atomic && (view.compressed || view.extended))
@@ -163,15 +168,36 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
       ISIM_CS_REDIMENSION(TEXTURE_GEN9, view);
    } else {
       agx_unpack(NULL, tex->opaque, TEXTURE_GEN10, view);
-      if (atomic && (view.compressed || view.extended))
+      /* g17s atomics find texels through this descriptor, and Apple's
+       * name the array: a layered image hk keeps as 3D has no such form. */
+      if (atomic && (view.compressed || view.extended ||
+                     (layered && view.dimension == AGX_TEXTURE_DIMENSION_3D)))
          return false;
       ISIM_CS_REDIMENSION(TEXTURE_GEN10, view);
    }
-   if (storage) {
-      /* Storage views are never lowered to arrays: only the dimension
-       * moves, which both PBE generations keep in bits 0-3. */
-      const enum agx_texture_dimension d = isim_cs_dimension(type, pbe->opaque[0] & 0xf, 0, false);
-      pbe->opaque[0] = (pbe->opaque[0] & ~0xfu) | d;
+
+   /* The M5 parts but the M5 Max store hk's layered images as 3D, a level
+    * layers << level slices deep (layers_as_3d in hk_image_view.c). Apple's
+    * array and cube stores name the array: describe the 2D array, editing
+    * only the PBE's dimension (bits 0-3) and layers (minus one, bits
+    * 108-123), so the atomic sideband stays. The linear store window and the
+    * one-layer 2D description of a compressed image have no such form. */
+   if (storage && layered && !gen9) {
+      uint32_t *w = pbe->opaque;
+      const enum agx_texture_dimension dim = w[0] & 0xf;
+      if (dim == AGX_TEXTURE_DIMENSION_3D) {
+         const unsigned level = (w[5] >> 12) & 0xf;
+         const uint32_t slices = ((w[3] >> 12) & 0xffff) + 1;
+         if (level && slices == (1u << 16))
+            return false; /* clamped: the layer count is lost */
+         const uint32_t layers = slices >> level;
+         if (!layers || layers << level != slices)
+            return false;
+         w[0] = (w[0] & ~0xfu) | AGX_TEXTURE_DIMENSION_2D_ARRAY;
+         w[3] = (w[3] & ~(0xffffu << 12)) | ((layers - 1) << 12);
+      } else if (dim != AGX_TEXTURE_DIMENSION_2D_ARRAY) {
+         return false;
+      }
    }
    return true;
 }

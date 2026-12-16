@@ -102,8 +102,7 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
 
    if (isim_cs_u16(h + 82) || !c->size || c->size > (1u << 20) ||
        ((c->size | c->entry | c->pre_size | c->uniforms) & 1) ||
-       c->entry >= c->size || c->pre_size > c->entry ||
-       !c->entry != !c->pre_size || !c->pre_size != !c->pre_gprs ||
+       c->entry >= c->size || c->pre_size > c->entry || !c->pre_size != !c->pre_gprs ||
        !c->gprs || c->gprs > 256 || c->pre_gprs > 256 || c->uniforms > 512 ||
        (c->scratch & 3) || c->scratch > 262140 || c->pre_scratch > 4096 ||
        c->shared > 32768 || !c->max_threads || c->max_threads > 1024 ||
