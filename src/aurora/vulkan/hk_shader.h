@@ -280,6 +280,9 @@ struct hk_shader_info {
     * pixel export. Do not splice Mesa prologs or epilogs into its text. */
    bool isim_monolithic, isim_vfx;
    bool isim_xgc;
+   /* The fragment owns every pixel class (ISIM_RECIPE_OWNS_PIXEL): its
+    * loader has no PIXREL. */
+   bool isim_owns_pixel;
    uint16_t isim_compute; /* hk_isim_compute.h recipe id */
    /* The fragment reads ISIM_LOAD_DEPTH_RANGE: rebuild it when viewports change. */
    bool isim_depth_range;

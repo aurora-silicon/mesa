@@ -544,26 +544,33 @@ isim_release_ok(unsigned written, unsigned release)
 }
 
 /* Record SAMPLING: per stage, vertex then fragment, u16 compare, u16 one_d,
- * u16 one_d_array (tests/metal/native/sampling.py). Bit i of compare is dense
+ * u16 one_d_array (tests/metal/native/sampling.py), or the same as u32 (24
+ * bytes, accept form SW) when a mask passes bit 15. Bit i of compare is dense
  * sampler i (bound samplers, then the constexpr samplers); bit i of the
  * others dense texture i. Follows CORE, so the stages' tables are known. */
 static bool
 isim_decode_sampling(struct isim_recipe *out, const uint8_t *p, size_t n)
 {
-   if (n != 12)
+   const unsigned w = n == 12 ? 2 : n == 24 ? 4 : 0;
+   uint32_t all = 0;
+   if (!w)
       return false;
    for (unsigned i = 0; i < 2; i++) {
       struct isim_stage *s = &out->stages[i];
+      const uint8_t *q = p + 3 * w * i;
       const unsigned nt = __builtin_popcount(s->textures);
       const unsigned ns = __builtin_popcount(s->samplers) + s->constant_count;
-      s->compare = isim_u16(p + 6 * i);
-      s->one_d = isim_u16(p + 6 * i + 2);
-      s->one_d_array = isim_u16(p + 6 * i + 4);
-      if ((s->compare >> ns) || ((s->one_d | s->one_d_array) >> nt) ||
+      s->compare = w == 2 ? isim_u16(q) : isim_u32(q);
+      s->one_d = w == 2 ? isim_u16(q + 2) : isim_u32(q + 4);
+      s->one_d_array = w == 2 ? isim_u16(q + 4) : isim_u32(q + 8);
+      all |= s->compare | s->one_d | s->one_d_array;
+      if (((uint64_t)s->compare >> ns) ||
+          ((uint64_t)(s->one_d | s->one_d_array) >> nt) ||
           (s->one_d & s->one_d_array))
          return false;
    }
-   return true;
+   /* The u32 form only when a mask needs it. */
+   return w == 2 || (all >> 16);
 }
 
 /* Owner (f): record VERTEX decodes, and the vertex stage has exactly one
@@ -633,14 +640,16 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
    /* The written slots are the ones Apple's fragment stores: with record
     * TARGETS a masked slot whose blend is a no-op is left out; the legacy
     * CORE slots write exactly their masks. A fragment stage exists exactly
-    * when there is a pixel release. Blend-colour loads come with
-    * ISIM_RECIPE_BLEND_CONSTANT and only in the fragment stage. */
+    * when there is a pixel release or it owns every pixel class (q).
+    * Blend-colour loads come with ISIM_RECIPE_BLEND_CONSTANT and only in the
+    * fragment stage. */
+   const bool owned = r->flags & ISIM_RECIPE_OWNS_PIXEL;
    bool blend_constant = false;
-   for (unsigned i = 0; r->release && i < r->stages[1].load_count; i++)
+   for (unsigned i = 0; (r->release || owned) && i < r->stages[1].load_count; i++)
       blend_constant |= r->stages[1].loads[i].binding == ISIM_LOAD_BLEND_CONSTANT;
    if (r->rt_count > (legacy ? 2 : ISIM_MAX_RTS) || (legacy && r->apple_tiles) ||
        (legacy ? r->classes != masked : (r->classes & ~masked) != 0) ||
-       !r->release != !r->stages[1].size ||
+       (!r->release && !owned) != !r->stages[1].size ||
        !(r->flags & ISIM_RECIPE_BLEND_CONSTANT) != !blend_constant ||
        !isim_validate_vertex(r) || !isim_validate_arguments(r) || !isim_validate_pushed(r))
       return false;
@@ -650,7 +659,8 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
     * must not release it. */
    if ((r->samples != 1 && r->samples != 2 && r->samples != 4 && r->samples != 8) ||
        (r->flags & ~(ISIM_RECIPE_ZS_FLAGS | ISIM_RECIPE_BLEND_CONSTANT |
-                     ISIM_RECIPE_WRITES_MEMORY | ISIM_RECIPE_EARLY_TESTS)) ||
+                     ISIM_RECIPE_WRITES_MEMORY | ISIM_RECIPE_EARLY_TESTS |
+                     ISIM_RECIPE_OWNS_PIXEL)) ||
        (r->flags && !isim_recipe_fragment(r)) ||
        /* Early tests belong to a storing fragment, and only one that keeps
         * the depth it is given (depth mode UNCHANGED). */
@@ -660,6 +670,12 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
        ((r->flags & (ISIM_RECIPE_CLASS1_UPDATES | ISIM_RECIPE_ALPHA_TO_COVERAGE)) &&
         (r->release & 1)))
       return false;
+   /* (q) The loader of a fragment that owns every class releases none. The
+    * fragment owns class 0 as well, so its tests run late
+    * (writes_sample_mask): it takes no EARLY_TESTS, which asks for them
+    * before its stores. */
+   if (owned)
+      return !r->release && r->classes && !(r->flags & ISIM_RECIPE_EARLY_TESTS);
    /* Tile memory: a fragment that stores colour may order other partitions
     * than its written slots (read-only [[color(n)]], raster order groups);
     * any release whose loader Borealis can reproduce is accepted. */

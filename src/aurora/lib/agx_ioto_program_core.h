@@ -147,6 +147,10 @@ enum agx_ioto_g17g_program_stage {
    AGX_IOTO_G17G_PROGRAM_OBJECT,
    /* RT0 plus fragment-owned classes 0 and 1. */
    AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT,
+   /* A fragment that owns the gate and every pixel class: its
+    * __GPU_METADATA_2 root field 1 is absent (0), so the loader releases
+    * nothing and has no PIXREL, as EOT. */
+   AGX_IOTO_G17G_PROGRAM_OWNED_FRAGMENT,
 };
 
 /* Compose a validated GPU1 uniform-load body using the native M5 ordering:
@@ -175,6 +179,8 @@ enum agx_ioto_g17p_program_stage {
    AGX_IOTO_G17P_PROGRAM_FRAGMENT,
    AGX_IOTO_G17P_PROGRAM_COVERAGE_FRAGMENT,
    AGX_IOTO_G17P_PROGRAM_DUAL_FRAGMENT,
+   /* The loader releases no pixel class (release 0): no PIXREL record. */
+   AGX_IOTO_G17P_PROGRAM_OWNED_FRAGMENT,
 };
 
 /* Compose the native loader, including its terminal constant program. Empty

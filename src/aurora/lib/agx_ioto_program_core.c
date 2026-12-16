@@ -728,6 +728,17 @@ agx_ioto_g17p_program_compose_with_preshader(
       protocol = pixrel;
       protocol_size = sizeof(pixrel);
       break;
+   case AGX_IOTO_G17P_PROGRAM_OWNED_FRAGMENT:
+      /* __GPU_METADATA_2 root field 1 absent: the loader releases nothing.
+       * The fragment opens with one PIXWAIT for the gate and every class and
+       * its final PIXREL releases them (RealityKit's fsRealityPbr: 0x3ff).
+       * No PIXREL record, so no class is released twice. */
+      if (!colour_classes ||
+          colour_classes >= (1u << FRAGMENT_COLOUR_PARTITIONS))
+         return false;
+      protocol = NULL;
+      protocol_size = 0;
+      break;
    default:
       return false;
    }
@@ -1069,6 +1080,7 @@ agx_ioto_m5_resource_program_compose_classes(
         stage != AGX_IOTO_G17G_PROGRAM_FRAGMENT &&
         stage != AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT &&
         stage != AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT &&
+        stage != AGX_IOTO_G17G_PROGRAM_OWNED_FRAGMENT &&
         stage != AGX_IOTO_G17G_PROGRAM_EOT &&
         stage != AGX_IOTO_G17G_PROGRAM_BACKGROUND &&
         stage != AGX_IOTO_G17G_PROGRAM_COMPUTE &&
@@ -1091,6 +1103,8 @@ agx_ioto_m5_resource_program_compose_classes(
 
    const size_t prefix_size = AGX_IOTO_STATE_TAIL_TYPE0_SIZE +
                              AGX_IOTO_G17S_MINIMAL_PROFILE_LOADER_SIZE;
+   /* An owned fragment's loader releases nothing (root field 1 absent): it
+    * keeps the fragment profile and ends without PIXREL, as EOT does. */
    const bool pixel_release = stage == AGX_IOTO_G17G_PROGRAM_FRAGMENT ||
                               stage == AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT ||
                               stage == AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT ||
