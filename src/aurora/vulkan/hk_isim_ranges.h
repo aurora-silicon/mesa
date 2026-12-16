@@ -62,7 +62,10 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
             pointers[j] = isim_heap_address(hk_cmd_buffer_device(cmd),
                                             b == ISIM_POINTER_SAMPLER_HEAP,
                                             p->constants, p->constant_count);
-         else if (b < r->buffers && vb[b].range && !(vb[b].addr & 3))
+         else if (b == ISIM_POINTER_CALL_RECORD) {
+            static const uint8_t record[64];
+            pointers[j] = hk_pool_upload(cmd, record, sizeof(record), 16);
+         } else if (b < r->buffers && vb[b].range && !(vb[b].addr & 3))
             pointers[j] = vb[b].addr;
          if (!pointers[j])
             return false;

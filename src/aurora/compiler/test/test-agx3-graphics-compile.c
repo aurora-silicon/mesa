@@ -11340,6 +11340,87 @@ build_g18g_two_storage_images_cs(bool load, uint32_t second_offset_B)
    return b.shader;
 }
 
+/* An exported gl_SampleMask reaches the G17P tile store as a dynamic mask.
+ * The store writes exactly the samples its mask names, so the lowering must
+ * intersect that mask with the live coverage (ordered load_sample_mask, SR39)
+ * at two and four samples, on G17P as on G18G; a mask already derived from
+ * the coverage stays as it is, and one sample keeps the whole-pixel immediate.
+ * Without the intersection a partially covered pixel stores every sample of
+ * its gl_SampleMask (suite3d msaa_sample_mask_2x/4x). */
+static bool
+test_g17p_dynamic_tile_mask_meets_coverage(void)
+{
+   bool ok = true;
+   static const unsigned sample_counts[] = {2, 4};
+
+   for (unsigned i = 0; i < ARRAY_SIZE(sample_counts); ++i) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "G17P dynamic tile mask");
+      nir_def *exported_mask = nir_load_exported_agx(&b, 1, 16, .base = 7);
+      nir_def *colour = nir_load_exported_agx(&b, 4, 32, .base = 8);
+      nir_intrinsic_instr *store = nir_store_local_pixel_agx(
+         &b, colour, exported_mask, nir_undef(&b, 2, 16), .base = 0,
+         .write_mask = 0xf, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .target = 0);
+      ok &= agx_nir_lower_g17p_tile_samples(b.shader, sample_counts[i]);
+      /* The mask is now derived from load_sample_mask: a second run is a
+       * no-op. */
+      ok &= !agx_nir_lower_g17p_tile_samples(b.shader, sample_counts[i]);
+
+      /* The store's mask is the exported mask ANDed with the coverage. */
+      nir_alu_instr *and = nir_def_as_alu_or_null(store->src[1].ssa);
+      ok &= and != NULL && and->op == nir_op_iand;
+      if (and) {
+         nir_def *a = and->src[0].src.ssa, *c = and->src[1].src.ssa;
+         ok &= a == exported_mask || c == exported_mask;
+         nir_def *coverage = a == exported_mask ? c : a;
+         nir_alu_instr *conv = nir_def_as_alu_or_null(coverage);
+         ok &= conv != NULL && conv->op == nir_op_u2u16;
+         if (conv) {
+            nir_intrinsic_instr *read =
+               nir_def_as_intrinsic_or_null(conv->src[0].src.ssa);
+            ok &= read != NULL &&
+                  read->intrinsic == nir_intrinsic_load_sample_mask;
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* A coverage-derived dynamic mask is left alone. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "G17P live tile mask");
+      nir_def *exported_mask = nir_load_exported_agx(&b, 1, 16, .base = 7);
+      nir_def *live = nir_iand(&b, exported_mask,
+                               nir_u2u16(&b, nir_load_sample_mask(&b)));
+      nir_def *colour = nir_load_exported_agx(&b, 4, 32, .base = 8);
+      nir_intrinsic_instr *store = nir_store_local_pixel_agx(
+         &b, colour, live, nir_undef(&b, 2, 16), .base = 0, .write_mask = 0xf,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM, .target = 0);
+      ok &= !agx_nir_lower_g17p_tile_samples(b.shader, 4);
+      ok &= store->src[1].ssa == live;
+      ralloc_free(b.shader);
+   }
+
+   /* One sample: the whole-pixel immediate, whatever the mask. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "G17P 1x tile mask");
+      nir_def *exported_mask = nir_load_exported_agx(&b, 1, 16, .base = 7);
+      nir_def *colour = nir_load_exported_agx(&b, 4, 32, .base = 8);
+      nir_intrinsic_instr *store = nir_store_local_pixel_agx(
+         &b, colour, exported_mask, nir_undef(&b, 2, 16), .base = 0,
+         .write_mask = 0xf, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .target = 0);
+      ok &= agx_nir_lower_g17p_tile_samples(b.shader, 1);
+      ok &= nir_src_is_const(store->src[1]) &&
+            nir_src_as_uint(store->src[1]) == 0xFF;
+      ralloc_free(b.shader);
+   }
+
+   return ok;
+}
+
 static bool
 test_g18g_storage_images_entry_limit(void)
 {
@@ -11953,6 +12034,7 @@ main(int argc, char **argv)
    RUN(test_agx3c_vbo_packed_zero_select);
    RUN(test_g18g_texture_gather_offsets);
    RUN(test_g18g_multisample_a2c_sample_mask);
+   RUN(test_g17p_dynamic_tile_mask_meets_coverage);
    RUN(test_g18g_storage_images_entry_limit);
    RUN(test_g18g_raw_vbo_packed_loads);
    RUN(test_g17p_barycentric_coords);
