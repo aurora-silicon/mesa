@@ -17,12 +17,13 @@
  * heaps of set 1 (hk_isim_heaps.h): a kernel may read them through resource
  * IDs from argument buffers, with no ImageHeapIndex constant for a texture
  * it uses, and write through 43 with no texture mask,
- * CS the stage-in region (source 40 with ISIM_CS_FLAG_STAGE_IN), CR the
+ * CS the stage-in region (source 40 with ISIM_CS_FLAG_STAGE_IN), CA a
+ * stage-in layout's bind stride (ISIM_CS_ATTRIBUTE_STRIDE constants), CR the
  * dynamic library call record (source 61, ISIM_CS_CALL_RECORD), RT a GEN1
  * ray-tracing kernel (ISIM_CS_FLAG_RAY_TRACING, header rt_driver_bytes). The worker
  * answers only in these forms, or refuses by name (compute.check_accepted).
  * Add a form here in the commit that teaches isim_decode_compute it. */
-#define ISIM_COMPUTE_ACCEPT "ISC1 CH CB CS CR RT CF"
+#define ISIM_COMPUTE_ACCEPT "ISC1 CH CB CS CA CR RT CF"
 
 /* Pointer-table sources the driver fills, besides Metal buffer slots 0..30. */
 enum isim_compute_source {
