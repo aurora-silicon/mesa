@@ -160,6 +160,7 @@ hk_isim_heaps_texture(const struct hk_descriptor_set *set,
    struct hk_native_pbe_descriptor pbe, p;
    uint64_t info = 0, w;
    uint8_t bad = 0;
+   const char *why = NULL, *r;
    hk_set_null_native_texture(gen, &tex);
    hk_set_null_native_pbe(gen, &pbe);
 
@@ -169,30 +170,37 @@ hk_isim_heaps_texture(const struct hk_descriptor_set *set,
       /* Reads take the sampled form; the storage element gives the PBE and
        * the atomic word, and the texture where nothing samples it. */
       if (k->sampled != HK_ISIM_HEAP_NO_VIEW &&
-          !isim_cs_image(set, gen, index | (uint64_t)k->sampled << 32,
-                         ISIM_CS_ACCESS_READ, &tex, &p, &w))
+          (r = isim_cs_image_refusal(set, gen, index | (uint64_t)k->sampled << 32,
+                                     ISIM_CS_ACCESS_READ, &tex, &p, &w))) {
          bad |= TEX;
+         why = r;
+      }
       if (k->storage != HK_ISIM_HEAP_NO_VIEW) {
          const uint64_t id = index | (uint64_t)k->storage << 32;
-         if (isim_cs_image(set, gen, id, rw, &t, &pbe, &w)) {
+         if (!(r = isim_cs_image_refusal(set, gen, id, rw, &t, &pbe, &w))) {
             if (k->sampled == HK_ISIM_HEAP_NO_VIEW)
                tex = t;
          } else {
             hk_set_null_native_pbe(gen, &pbe);
             bad |= IMG | (k->sampled == HK_ISIM_HEAP_NO_VIEW ? TEX : 0);
+            why = r;
          }
          /* An atomic texture's word; a texture of an atomic format whose
           * atomics have no form here keeps every kernel that could reach
           * it through the heaps from running. */
-         if (isim_cs_image(set, gen, id, rw | ISIM_CS_ACCESS_HEAP_WRITE, &t, &p, &w))
+         if (!(r = isim_cs_image_refusal(set, gen, id, rw | ISIM_CS_ACCESS_HEAP_WRITE,
+                                         &t, &p, &w))) {
             info = w;
-         else if (k->atomic_format)
+         } else if (k->atomic_format) {
             bad |= TEX | INFO;
+            why = r;
+         }
       }
    } else if (k->uniform_texels || k->storage_texels) {
       const uint64_t id = index | (uint64_t)ISIM_MTL_TEXTURE_BUFFER << 32;
-      if (!isim_cs_image(set, gen, id, k->storage_texels ? rw : ISIM_CS_ACCESS_READ,
-                         &tex, &pbe, &info)) {
+      if ((why = isim_cs_image_refusal(set, gen, id,
+                                       k->storage_texels ? rw : ISIM_CS_ACCESS_READ,
+                                       &tex, &pbe, &info))) {
          hk_set_null_native_texture(gen, &tex);
          hk_set_null_native_pbe(gen, &pbe);
          info = 0;
@@ -211,6 +219,15 @@ hk_isim_heaps_texture(const struct hk_descriptor_set *set,
    memcpy(h->map + hk_isim_heaps_offset(h, HK_ISIM_HEAP_INFO) +
              (uint64_t)index * HK_ISIM_HEAP_INFO_ENTRY,
           &info, sizeof(info));
+   /* Named once, when the entry turns: every dispatch that reads one of
+    * these heaps refuses while it stays. */
+   if (bad && !k->bad) {
+      mesa_loge("isim: Metal heap entry %u (sampled type %d, storage type %d%s) "
+                "has no native form (%s): kernels reading heaps 0x%x refuse while it is set",
+                index, k->sampled == HK_ISIM_HEAP_NO_VIEW ? -1 : (int)k->sampled,
+                k->storage == HK_ISIM_HEAP_NO_VIEW ? -1 : (int)k->storage,
+                k->atomic_format ? ", atomic format" : "", why ? why : "?", bad);
+   }
    hk_isim_heaps_mark(h, index, bad);
 }
 
