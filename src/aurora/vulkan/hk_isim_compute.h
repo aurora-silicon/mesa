@@ -486,11 +486,16 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
       texels |= c->pointers[i].source == ISIM_CS_HEAP_INFO;
    }
    storage |= heap_writes;
+   /* Apple's metadata marks only the buffer slots a kernel stores through.
+    * Any buffer may hold a GPU address the kernel loads and stores through
+    * (an argument buffer's pointers, as a uniform range or in main), which no
+    * field records, so a kernel that reads one may write memory whatever a
+    * recipe made before compute.py set ISIM_CS_FLAG_WRITES for it says. */
    struct hk_shader *s = &obj->variants[0];
    s->info = (struct hk_shader_info){
       .stage = stage, .set_count = 2, .isim_compute = id,
       .reads_external_memory = true,
-      .writes_external_memory = !!(c->flags & ISIM_CS_FLAG_WRITES) || heap_writes,
+      .writes_external_memory = !!(c->flags & ISIM_CS_FLAG_WRITES) || heap_writes || c->nbuf,
       .reads_images = reads, .reads_storage_images = storage,
       .writes_images = !!(c->flags & ISIM_CS_FLAG_WRITES_IMAGES) || heap_writes,
       .reads_texel_buffers = texels,
