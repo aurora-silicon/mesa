@@ -9,15 +9,67 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "hk_isim.h"
 #include "util/format/u_formats.h"
+#include "util/simple_mtx.h"
 
 struct isim_reader {
    const uint8_t *data;
    size_t left;
 };
+
+/* Load bytes past a literal (isim_load.data): one copy per content, kept for
+ * the process like the dynamic rows that point at it, so equal responses
+ * still decode to equal rows (isim_register_extra() compares rows whole). */
+#define ISIM_LOAD_DATA_COPIES 4096
+#define ISIM_LOAD_DATA_BYTES (32u << 20)
+
+static const uint8_t *
+isim_intern_load_data(const uint8_t *p, size_t n)
+{
+   static struct {
+      const uint8_t *data;
+      size_t size;
+   } copies[ISIM_LOAD_DATA_COPIES];
+   static unsigned count;
+   static size_t bytes;
+   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+   const uint8_t *out = NULL;
+   simple_mtx_lock(&lock);
+   for (unsigned i = 0; i < count && !out; i++) {
+      if (copies[i].size == n && !memcmp(copies[i].data, p, n))
+         out = copies[i].data;
+   }
+   if (!out && count < ARRAY_SIZE(copies) && n <= ISIM_LOAD_DATA_BYTES - bytes) {
+      uint8_t *copy = malloc(n);
+      if (copy) {
+         memcpy(copy, p, n);
+         copies[count].data = copy;
+         copies[count].size = n;
+         count++;
+         bytes += n;
+         out = copy;
+      }
+   }
+   simple_mtx_unlock(&lock);
+   return out;
+}
+
+/* A literal or constant data load's n bytes: in the literal up to its size,
+ * else interned. */
+static bool
+isim_load_data(struct isim_load *op, const uint8_t *p, size_t n)
+{
+   if (n <= sizeof(op->literal)) {
+      memcpy(op->literal, p, n);
+      return true;
+   }
+   op->data = isim_intern_load_data(p, n);
+   return op->data != NULL;
+}
 
 static const uint8_t *
 isim_take(struct isim_reader *reader, size_t n)
@@ -106,7 +158,7 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
        (s->samplers >> ISIM_STAGE_SAMPLERS) || first != s->first ||
        first + nt + ns > ISIM_RESOURCE_WORDS ||
        s->constant_count > ISIM_STAGE_CONSTANT_SAMPLERS || s->ptr_count > ISIM_MAX_POINTERS ||
-       s->load_count > 12 || (!s->ptr_count && s->ptr_base))
+       s->load_count > ISIM_MAX_LOADS || (!s->ptr_count && s->ptr_base))
       return false;
 
    bool used[512] = {0};
@@ -116,10 +168,14 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
          return false;
       for (unsigned i = 0; i < s->ptr_count; i++) {
          unsigned b = p[i];
+         /* A pushed buffer code is checked against record BUFFERS in
+          * isim_validate_recipe. */
          if (b >= buffers && b != 255 && !(vertex && b == 45) && !(b == 49 && nt) &&
              !(b == 53 && (ns || s->constant_count)) &&
              !(!vertex && b == ISIM_LOAD_DEPTH_RANGE) && b != ISIM_POINTER_TEXTURE_HEAP &&
-             b != ISIM_POINTER_SAMPLER_HEAP)
+             b != ISIM_POINTER_SAMPLER_HEAP && b != ISIM_POINTER_CALL_RECORD &&
+             !(b >= ISIM_POINTER_PUSHED_BUFFER &&
+               b - ISIM_POINTER_PUSHED_BUFFER < ISIM_MAX_PUSHED_BUFFERS))
             return false;
          s->pointers[i] = b;
       }
@@ -147,11 +203,12 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
       op->offset = isim_u32(p + 5);
       if (!isim_reserve_uniforms(used, s->uniforms, op->start, op->count))
          return false;
+      op->data = NULL;
       if (op->binding == 255) {
+         /* Up to the stage's uniforms (isim_reserve_uniforms() above). */
          size_t n = 2 * op->count;
-         if (op->offset || n > sizeof(op->literal) || !(p = isim_take(reader, n)))
+         if (op->offset || !(p = isim_take(reader, n)) || !isim_load_data(op, p, n))
             return false;
-         memcpy(op->literal, p, n);
       } else if (op->binding == ISIM_LOAD_TEXTURE_INDEX) {
          /* One byte per 32-bit word: a position in this stage's dense
           * texture table, or ISIM_NULL_TEXTURE for the sentinel. */
@@ -179,10 +236,10 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
          memcpy(op->literal, p, n);
       } else if (op->binding == ISIM_LOAD_CONSTANT_DATA) {
          /* A pointer to `offset` inline bytes of constant data. */
-         if (op->count != 4 || !op->offset || op->offset > sizeof(op->literal) ||
-             (op->offset & 3) || !(p = isim_take(reader, op->offset)))
+         if (op->count != 4 || !op->offset || op->offset > ISIM_MAX_LOAD_DATA ||
+             (op->offset & 3) || !(p = isim_take(reader, op->offset)) ||
+             !isim_load_data(op, p, op->offset))
             return false;
-         memcpy(op->literal, p, op->offset);
       } else if (op->binding == 45 || op->binding == ISIM_LOAD_VERTEX_COUNT) {
          if (!vertex || op->offset || op->count != 2)
             return false;
@@ -200,6 +257,75 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
    for (unsigned i = 0; i < 64; i++) {
       if (((s->live >> i) & 1) && !used[i])
          return false;
+   }
+   return true;
+}
+
+/* Whether a uniform half lies in one of the stage's bound ranges: its
+ * pointer table or a load. */
+static bool
+isim_stage_binds(const struct isim_stage *s, unsigned half)
+{
+   if (s->ptr_count && half >= s->ptr_base && half < s->ptr_base + 4u * s->ptr_count)
+      return true;
+   for (unsigned i = 0; i < s->load_count; i++) {
+      if (half >= s->loads[i].start && half < s->loads[i].start + s->loads[i].count)
+         return true;
+   }
+   return false;
+}
+
+/* Record PREAMBLE (owner compute-dylib): per stage (vertex, fragment), seven
+ * u64 words of constant program input halves 64..511, which CORE's 64-bit
+ * live mask cannot name (a dynamic library call record's pointer). Every
+ * input half is bound and the stage has a constant program; the record is
+ * present exactly when some stage reads such a half. */
+static bool
+isim_decode_preamble(struct isim_recipe *out, const uint8_t *p, size_t n)
+{
+   if (n != 2 * sizeof(out->stages[0].live_high))
+      return false;
+   bool any = false;
+   for (unsigned s = 0; s < 2; s++) {
+      struct isim_stage *st = &out->stages[s];
+      for (unsigned w = 0; w < ARRAY_SIZE(st->live_high); w++) {
+         const uint64_t bits = isim_u64(p + 8 * (ARRAY_SIZE(st->live_high) * s + w));
+         st->live_high[w] = bits;
+         any |= bits != 0;
+         for (unsigned i = 0; i < 64; i++) {
+            const unsigned half = 64 * (w + 1) + i;
+            if (((bits >> i) & 1) && (!st->pre_size || half >= st->uniforms || !isim_stage_binds(st, half)))
+               return false;
+         }
+      }
+   }
+   return any;
+}
+
+/* Record BUFFERS (owner l): u8 count of the dense buffers past the vertex
+ * bindings, which the draw pushes. Present exactly when the vertex bindings
+ * are full and there are more. */
+static bool
+isim_decode_buffers(struct isim_recipe *out, const uint8_t *p, size_t n)
+{
+   if (n != 1 || !p[0] || p[0] > ISIM_MAX_PUSHED_BUFFERS || out->buffers != ISIM_MAX_BUFFERS)
+      return false;
+   out->pushed_buffers = p[0];
+   return true;
+}
+
+/* Every pushed buffer a pointer table names was pushed (record BUFFERS). */
+static bool
+isim_validate_pushed(const struct isim_recipe *r)
+{
+   for (unsigned s = 0; s < 2; s++) {
+      for (unsigned i = 0; i < r->stages[s].ptr_count; i++) {
+         const unsigned b = r->stages[s].pointers[i];
+         if (b >= ISIM_POINTER_PUSHED_BUFFER &&
+             b - ISIM_POINTER_PUSHED_BUFFER < ISIM_MAX_PUSHED_BUFFERS &&
+             b - ISIM_POINTER_PUSHED_BUFFER >= r->pushed_buffers)
+            return false;
+      }
    }
    return true;
 }
@@ -394,18 +520,23 @@ isim_decode_pixel(struct isim_recipe *out, const uint8_t *p, size_t n)
 
 /* Apple's pixel release for a fragment that stores the colour slots in
  * written (tests/metal/native/dynamic.py release_ok()): gate bit 9; from bit
- * 2, two bits per colour partition (slot % 3), which the loader releases
- * unless a written slot owns it; bits 0-1 for coverage (bit 0 clear: sample
- * mask; isim_xgc keys class 1 on 0x2f0). 0 is a recipe with no fragment. */
+ * 2, two bits per colour partition (isim_colour_partitions), which the
+ * loader releases unless a written slot owns it; bits 0-1 for coverage (bit 0
+ * clear: sample mask; isim_xgc keys class 1 on 0x2f0). 0 is a recipe with no
+ * fragment. */
 static bool
 isim_release_ok(unsigned written, unsigned release)
 {
    if (!release)
       return !written;
+   /* Slot s < 3 is in partition s, every later slot in partition 0
+    * (agx3_g17p_mrt_class_pair; Apple's gap-0-3-7 releases 0x2f3, gap-2-5
+    * 0x233), not s mod 3. */
+   const unsigned partitions = isim_colour_partitions(written);
    unsigned colours = 0;
-   for (unsigned i = 0; i < ISIM_MAX_RTS; i++) {
-      if (written & (1u << i))
-         colours |= 12u << (2 * (i % 3));
+   for (unsigned p = 0; p < 3; p++) {
+      if (partitions & (1u << p))
+         colours |= 12u << (2 * p);
    }
    return !(release & ~0x2ffu) && (release & 0x200) &&
           (release & 0xfc) == (0xfc ^ colours) &&
@@ -481,7 +612,7 @@ isim_validate_arguments(const struct isim_recipe *r)
 static bool
 isim_validate_recipe(const struct isim_recipe *r, bool legacy)
 {
-   unsigned masked = 0;
+   unsigned masked = 0, end = 0;
    for (unsigned i = 0; i < r->rt_count; i++) {
       const unsigned mask = r->masks[i];
       if (mask)
@@ -490,6 +621,14 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
                      (mask != 0 && mask != 1 && mask != 2 &&
                       !(mask == 3 && r->formats[i] == PIPE_FORMAT_R16G16_FLOAT) && mask != 15)))
          return false;
+      /* (e) TARGETS: every present slot has Apple's tile slot, in index
+       * order inside one 128-byte sample, for the link to move it. */
+      if (!legacy && r->formats[i] != PIPE_FORMAT_NONE &&
+          (!r->tile_sizes[i] || r->tile_offsets[i] < end ||
+           r->tile_offsets[i] + r->tile_sizes[i] > 128))
+         return false;
+      if (!legacy && r->tile_sizes[i])
+         end = r->tile_offsets[i] + r->tile_sizes[i];
    }
    /* The written slots are the ones Apple's fragment stores: with record
     * TARGETS a masked slot whose blend is a no-op is left out; the legacy
@@ -499,11 +638,11 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
    bool blend_constant = false;
    for (unsigned i = 0; r->release && i < r->stages[1].load_count; i++)
       blend_constant |= r->stages[1].loads[i].binding == ISIM_LOAD_BLEND_CONSTANT;
-   if (r->rt_count > 2 ||
+   if (r->rt_count > (legacy ? 2 : ISIM_MAX_RTS) || (legacy && r->apple_tiles) ||
        (legacy ? r->classes != masked : (r->classes & ~masked) != 0) ||
        !r->release != !r->stages[1].size ||
        !(r->flags & ISIM_RECIPE_BLEND_CONSTANT) != !blend_constant ||
-       !isim_validate_vertex(r) || !isim_validate_arguments(r))
+       !isim_validate_vertex(r) || !isim_validate_arguments(r) || !isim_validate_pushed(r))
       return false;
    /* (d) 1, 2, 4 or 8 samples (record PIXEL); depth and stencil formats were
     * checked by isim_decode_depth. Fragment flags need a fragment, and a
@@ -532,14 +671,17 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
 
 enum isim_record {
    ISIM_RECORD_CORE = 1,
+   ISIM_RECORD_BUFFERS = 0x03,
    ISIM_RECORD_TARGETS = 0x10,
    ISIM_RECORD_DEPTH = 0x11,
    ISIM_RECORD_PIXEL = 0x12,
+   ISIM_RECORD_TILES = 0x13,
    ISIM_RECORD_VERTEX = 0x20,
    ISIM_RECORD_TESS = 0x21,
    ISIM_RECORD_ARGUMENTS = 0x30,
    ISIM_RECORD_SAMPLING = 0x31,
    ISIM_RECORD_FUNCTIONS = 0x39,
+   ISIM_RECORD_PREAMBLE = 0x38,
 };
 
 /* Record FUNCTIONS (ISR2.md, ftab.render_record): u8 version 1, u8 stage 1,
@@ -647,18 +789,32 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
       case ISIM_RECORD_TARGETS: ok = isim_decode_targets(&out, p, n); break;
       case ISIM_RECORD_DEPTH: ok = isim_decode_depth(&out, p, n); break;
       case ISIM_RECORD_PIXEL: ok = isim_decode_pixel(&out, p, n); break;
+      case ISIM_RECORD_TILES: ok = !n; out.apple_tiles = true; break;
       case ISIM_RECORD_SAMPLING: ok = isim_decode_sampling(&out, p, n); break;
+      case ISIM_RECORD_BUFFERS: ok = isim_decode_buffers(&out, p, n); break;
       case ISIM_RECORD_FUNCTIONS: ok = isim_decode_functions_record(&out, p, n); break;
+      case ISIM_RECORD_PREAMBLE: ok = isim_decode_preamble(&out, p, n); break;
       case ISIM_RECORD_VERTEX:
          ok = n && n <= sizeof(out.vertex);
          if (ok)
             memcpy(out.vertex, p, out.vertex_size = n);
          break;
       case ISIM_RECORD_TESS:
-         /* u8 domain: 0 triangle, 1 quad. */
-         ok = n == 1 && p[0] <= 1;
-         if (ok)
+         /* u8 domain: 0 triangle, 1 quad; then optionally u8 count and per
+          * per-patch layout u8 dense buffer binding, u32 bytes per patch. */
+         ok = n && p[0] <= 1 &&
+              (n == 1 || (n >= 2 && p[1] && p[1] <= ISIM_TESS_LAYOUTS &&
+                          n == 2u + 5u * p[1]));
+         if (ok) {
             out.tess = p[0] ? ISIM_TESS_QUAD : ISIM_TESS_TRIANGLE;
+            out.tess_layouts = n == 1 ? 0 : p[1];
+            for (unsigned k = 0; k < out.tess_layouts; k++) {
+               const uint8_t *e = p + 2 + 5 * k;
+               out.tess_bindings[k] = e[0];
+               out.tess_patch_bytes[k] = isim_u16(e + 1) | ((uint32_t)isim_u16(e + 3) << 16);
+               ok &= e[0] < out.buffers && out.tess_patch_bytes[k] != 0;
+            }
+         }
          break;
       case ISIM_RECORD_ARGUMENTS:
          ok = n && n <= sizeof(out.arguments);
@@ -671,6 +827,9 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
          return false;
    }
    const bool legacy = !(seen & BITFIELD64_BIT(ISIM_RECORD_TARGETS & 63));
+   /* A post-tessellation program has no vertex ID: no VERTEX record. */
+   if (out.tess && out.vertex_size)
+      return false;
    if (!count || at != size || !isim_validate_recipe(&out, legacy))
       return false;
    *r = out;

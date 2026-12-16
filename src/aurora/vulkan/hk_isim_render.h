@@ -6,6 +6,9 @@
 #include "hk_isim_dynamic.h"
 #include "hk_isim_dynamic_link.h"
 #include "hk_isim_compute_abi.h"
+#include "hk_isim_tiles.h"
+#include "util/format/u_format.h"
+#include "util/log.h"
 
 /* Published rows are immutable for the lifetime of this ICD. Reserve
  * independent IDs for compiler responses, deduplicated across devices. */
@@ -109,9 +112,74 @@ isim_link_functions(struct hk_shader *s, const struct isim_functions *f)
    return true;
 }
 
+int
+isim_link_tiles(const struct hk_shader *s, const struct agx_fs_epilog_key *key,
+                struct agx_shader_part *part)
+{
+   const unsigned id = s->info.isim_recipe;
+   const struct isim_recipe *r = isim_recipe_for(id);
+   if (r && !r->apple_tiles)
+      return 0;
+   if (!r || s->info.stage != MESA_SHADER_FRAGMENT || !s->b.binary ||
+       s->b.info.main_offset > s->b.info.binary_size ||
+       s->b.info.main_size > s->b.info.binary_size - s->b.info.main_offset)
+      return -1;
+   const enum agx_chip chip = id >= ISIM_DYNAMIC_FIRST
+      ? isim_extra_rows[id - ISIM_DYNAMIC_FIRST].chip : ISIM_CHIP;
+
+   /* Record TILES: TARGETS holds Apple's slots, which the code reaches. */
+   const struct agx_tilebuffer_layout tib = agx_fs_epilog_tilebuffer_layout(key);
+   struct isim_tile_map map = {.count = r->rt_count};
+   bool apple = false, moved = false;
+   for (unsigned rt = 0; rt < r->rt_count; ++rt) {
+      map.from[rt] = r->tile_offsets[rt];
+      map.size[rt] = r->tile_sizes[rt];
+      map.to[rt] = -1;
+      if (!map.size[rt])
+         continue;
+      apple = true;
+      /* The pass holds the slot in its tilebuffer with Apple's footprint. */
+      if (tib.logical_format[rt] != PIPE_FORMAT_NONE && !tib.spilled[rt] &&
+          agx_tilebuffer_format_size_B(tib.logical_format[rt]) == map.size[rt])
+         map.to[rt] = agx_tilebuffer_offset_B(&tib, rt);
+      moved |= map.to[rt] != map.from[rt];
+   }
+   if (!apple || !moved)
+      return 0;
+
+   uint8_t *code = malloc(s->b.info.binary_size);
+   if (!code)
+      return -1;
+   memcpy(code, s->b.binary, s->b.info.binary_size);
+   const int accesses = isim_relocate_tiles(chip == AGX_CHIP_G17S,
+                                            code + s->b.info.main_offset,
+                                            s->b.info.main_size, &map);
+   if (accesses < 0) {
+      const unsigned rt = -2 - accesses;
+      if (accesses == -1)
+         mesa_loge("isim: recipe %u: a colour tile access reaches no attachment", id);
+      else if (map.to[rt] < 0)
+         mesa_loge("isim: recipe %u: the pass has no %u-byte tilebuffer slot for "
+                   "attachment %u (%s%s)", id, map.size[rt], rt,
+                   util_format_short_name(tib.logical_format[rt]),
+                   tib.spilled[rt] ? ", spilled" : "");
+      else
+         mesa_loge("isim: recipe %u: an access runs past attachment %u's %u-byte slot",
+                   id, rt, map.size[rt]);
+      free(code);
+      return -1;
+   }
+   *part = s->b;
+   part->binary = code;
+   return 1;
+}
+
+/* mesh_link: the row's link blob is a mesh pipeline's (isim_mesh_link()),
+ * which shares version 2 with the generic linkage blob but not its layout. */
 static VkResult
-isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
-                    bool fs, const void *text, const uint8_t *digest)
+isim_compiled_stage_linked(struct hk_device *dev, struct hk_shader *s,
+                           unsigned id, bool fs, const void *text,
+                           const uint8_t *digest, bool mesh_link)
 {
    const struct isim_recipe *r = isim_recipe_for(id);
    const struct isim_stage *p = &r->stages[fs];
@@ -196,9 +264,17 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
       .agx3_root_uniform_usage_valid = true, .push_count = p->uniforms,
    };
    if (p->pre_size) {
-      /* Inputs from half 64 on come only with record FUNCTIONS. */
-      const uint64_t live_high = fs ? r->functions.live_high : 0;
-      const uint64_t inputs[AGX3_CPROG_INPUT_WORDS] = {p->live, live_high};
+      /* Inputs from half 64 on: record PREAMBLE, and a linked fragment's
+       * record FUNCTIONS. */
+      static_assert(ARRAY_SIZE(p->live_high) + 1 == AGX3_CPROG_INPUT_WORDS, "preamble input words");
+      uint64_t inputs[AGX3_CPROG_INPUT_WORDS] = {p->live};
+      for (unsigned w = 1; w < AGX3_CPROG_INPUT_WORDS; w++)
+         inputs[w] = p->live_high[w - 1];
+      if (fs)
+         inputs[1] |= r->functions.live_high;
+      bool live = false;
+      for (unsigned w = 0; w < AGX3_CPROG_INPUT_WORDS; w++)
+         live |= inputs[w] != 0;
       if (!agx3_cprog_inputs_init(inputs, &i->agx3_preamble_inputs))
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
       i->has_preamble = true;
@@ -206,15 +282,15 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
       i->nr_preamble_gprs = p->pre_gprs;
       i->agx3_preamble_staging_known = true;
       i->agx3_preamble_staging_halfs = p->pre_staging;
-      i->agx3_preamble_uniform_inputs = i->agx3_preamble_tps_inputs =
-         p->live != 0 || live_high != 0;
+      i->agx3_preamble_uniform_inputs = i->agx3_preamble_tps_inputs = live;
       i->preamble_scratch_size = MAX2(p->pre_scratch, i->agx3_preamble_inputs.storage_bytes);
       if (!hk_g17p_native_cprog_qualified(i))
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    }
    if (id >= ISIM_DYNAMIC_FIRST) {
       const struct isim_extra *row = &isim_extra_rows[id - ISIM_DYNAMIC_FIRST];
-      if (!isim_dynamic_link(s, fs, row->link, row->len))
+      if (!(mesh_link ? isim_mesh_link(s, fs, row->link, row->len)
+                      : isim_dynamic_link(s, fs, row->link, row->len)))
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    } else {
       isim_linkage(s, id, fs);
@@ -300,6 +376,13 @@ isim_shader_functions(VkShaderEXT shader, uint32_t count, uint64_t *out)
 }
 
 static VkResult
+isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
+                    bool fs, const void *text, const uint8_t *digest)
+{
+   return isim_compiled_stage_linked(dev, s, id, fs, text, digest, false);
+}
+
+static VkResult
 isim_import_pair(VkDevice device, const void *vs, size_t vs_size,
                  const void *fs, size_t fs_size, VkShaderEXT *out, unsigned id)
 {
@@ -358,7 +441,7 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * past 1 (L<n>) this driver decodes and honours. The runtime frames this string after every native compile request,
  * so a worker answers only in a form this driver takes, or refuses by name.
  * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
-#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20 21 30 31 39 L2 FZ FW"
+#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 03 10 11 12 13 20 21 30 31 38 39 L2 FZ FW RC UL LD"
 static const char isim_recipe_accept_text[] =
    "isim-accept " ISIM_RECIPE_ACCEPT " " ISIM_COMPUTE_ACCEPT;
 

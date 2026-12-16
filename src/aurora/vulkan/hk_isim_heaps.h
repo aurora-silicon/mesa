@@ -22,9 +22,9 @@
  *    atomics add (hk_pack_g17p_image_atomic_sw keeps the same value).
  *
  * The runtime's resource ID of a texture, texture buffer or sampler is its
- * element index in its resource set's arrays (native builds reply the bare
- * index; a sampler's ID is its index plus HK_ISIM_HEAP_SAMPLER_FIRST), so entry
- * i of each heap is the native form of element i, in Apple's form for its
+ * element index in its resource set's arrays (its low word; mtlvk hands out
+ * sampler indices from HK_ISIM_HEAP_SAMPLER_FIRST), so entry i of each heap is
+ * the native form of element i, in Apple's form for its
  * Metal texture type as the bound-texture tables give it (isim_cs_image,
  * hk_isim_image.h): kernels that name bound textures through the heaps
  * (ImageHeapIndex) get the same index space.
@@ -35,9 +35,11 @@
  *  - an image entry is the storage-image element's PBE, else the storage
  *    texel-buffer element's, and an info entry the storage element's atomic
  *    word or the texel buffer's element count;
- *  - sampler entry HK_ISIM_HEAP_SAMPLER_FIRST + i is element i's native sampler
- *    from the device sampler heap, zeros where the element names none; the
- *    entries before it are reserved for each stage's own sampler states. The
+ *  - sampler entry i (from HK_ISIM_HEAP_SAMPLER_FIRST) is element i's native
+ *    sampler from the device sampler heap, zeros where the element names none;
+ *    the entries before it are reserved for each stage's own sampler states,
+ *    and the elements below it, which no sampler state holds, are not
+ *    mirrored. The
  *    runtime keeps a state's compare function only in its comparison array,
  *    so where that array's element i compares (with a function other than the
  *    default's NEVER) it is the entry, else the plain array's element i.
@@ -96,7 +98,7 @@ static uint64_t
 hk_isim_heaps_offset(const struct hk_isim_heaps *h, enum hk_isim_heap which)
 {
    const uint64_t t = h->texture_count;
-   const uint64_t s = HK_ISIM_HEAP_SAMPLER_FIRST + (uint64_t)h->sampler_count;
+   const uint64_t s = MAX2(HK_ISIM_HEAP_SAMPLER_FIRST, h->sampler_count);
    switch (which) {
    case HK_ISIM_HEAP_TEXTURES: return 0;
    case HK_ISIM_HEAP_SAMPLERS: return t * HK_ISIM_HEAP_ENTRY;
@@ -251,13 +253,16 @@ static void
 hk_isim_heaps_sampler(struct hk_device *dev, const struct hk_descriptor_set *set,
                       struct hk_isim_heaps *h, uint32_t index, bool written)
 {
+   /* Entries below the first are each stage's own sampler states. */
+   if (index < HK_ISIM_HEAP_SAMPLER_FIRST)
+      return;
    uint8_t smp[HK_ISIM_HEAP_ENTRY] = {0}, cmp[HK_ISIM_HEAP_ENTRY];
    if (hk_isim_heaps_native_sampler(dev, set, h->compare_binding, index, cmp) &&
        hk_isim_heaps_compares(cmp))
       memcpy(smp, cmp, sizeof(smp));
    else
       hk_isim_heaps_native_sampler(dev, set, h->sampler_binding, index, smp);
-   const uint64_t entry = HK_ISIM_HEAP_SAMPLER_FIRST + (uint64_t)index;
+   const uint64_t entry = index;
    memcpy(h->map + hk_isim_heaps_offset(h, HK_ISIM_HEAP_SAMPLERS) +
              entry * HK_ISIM_HEAP_ENTRY,
           smp, sizeof(smp));
@@ -475,7 +480,7 @@ isim_metal_heaps(VkDevice device, VkDescriptorSet descriptor_set,
    h->texture_count = l->textures;
    h->sampler_count = l->sampler_count;
    h->sampler_shadow =
-      calloc(HK_ISIM_HEAP_SAMPLER_FIRST + (size_t)h->sampler_count, HK_ISIM_HEAP_ENTRY);
+      calloc(MAX2(HK_ISIM_HEAP_SAMPLER_FIRST, h->sampler_count), HK_ISIM_HEAP_ENTRY);
    h->kinds = malloc((size_t)h->texture_count * sizeof(*h->kinds));
    h->bo = h->sampler_shadow && h->kinds
               ? agx_bo_create(&dev->dev, hk_isim_heaps_size(h), 0,

@@ -13515,17 +13515,24 @@ isim_link_compatible(bool fragment, const struct hk_shader_info *info, const voi
           e->blend.alpha_to_coverage != !!(r->flags & ISIM_RECIPE_ALPHA_TO_COVERAGE) ||
           e->blend.alpha_to_one != !!(r->flags & ISIM_RECIPE_ALPHA_TO_ONE))
          return false;
-      for (unsigned rt = 0; rt < 2; ++rt) {
-         if (!r->masks[rt] && e->rt_formats[rt] == PIPE_FORMAT_NONE)
+      /* With record TILES the link moves Apple's tile accesses to this
+       * pass's layout (isim_link_tiles), so a slot the fragment has no
+       * attachment for, or leaves unwritten where the pass has none, is
+       * free. Other recipes carry code placed for exactly their formats. */
+      const bool apple = r->apple_tiles;
+      for (unsigned rt = 0; rt < (apple ? ISIM_MAX_RTS : 2); ++rt) {
+         const unsigned format = rt < r->rt_count ? r->formats[rt] : PIPE_FORMAT_NONE;
+         const unsigned mask = rt < r->rt_count ? r->masks[rt] : 0;
+         if ((apple && format == PIPE_FORMAT_NONE) ||
+             (!mask && e->rt_formats[rt] == PIPE_FORMAT_NONE))
             continue;
          /* Apple's fragment stores exactly the masked channels of the
           * format (none for a no-op blend), so the API mask must agree on
           * every channel the format has. */
-         const unsigned channels =
-            BITFIELD_MASK(util_format_get_nr_components(r->formats[rt]));
-         if (e->rt_formats[rt] != r->formats[rt] ||
-             (r->masks[rt] && (e->remap[rt] != rt || (e->preserve_rt & BITFIELD_BIT(rt)))) ||
-             (r->masks[rt] && ((e->blend.rt[rt].colormask ^ r->masks[rt]) & channels)))
+         const unsigned channels = BITFIELD_MASK(util_format_get_nr_components(format));
+         if (e->rt_formats[rt] != format ||
+             (mask && (e->remap[rt] != rt || (e->preserve_rt & BITFIELD_BIT(rt)))) ||
+             (mask && ((e->blend.rt[rt].colormask ^ mask) & channels)))
             return false;
       }
       return true;
@@ -13576,8 +13583,18 @@ hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
          hk_shader_fast_link_promote_locked(shader, linked);
    } else if (shader->info.isim_monolithic) {
       const bool fs = shader->info.stage == MESA_SHADER_FRAGMENT;
-      linked = isim_link_compatible(fs, &shader->info, key)
-                  ? hk_fast_link(dev, fs, shader, NULL, NULL, 0) : NULL;
+      /* An Apple fragment's colour tile accesses follow this pass's layout. */
+      struct agx_shader_part part;
+      const int tiles =
+         !isim_link_compatible(fs, &shader->info, key) ? -1
+         : fs && shader->info.isim_recipe
+            ? isim_link_tiles(shader, &((const struct hk_fast_link_key_fs *)key)->epilog, &part)
+            : 0;
+      linked = tiles >= 0 ? hk_fast_link_part(dev, fs, shader, tiles ? &part : NULL,
+                                              NULL, NULL, 0, NULL)
+                          : NULL;
+      if (tiles > 0)
+         free(part.binary);
       if (linked) {
          linked->fs_color_written = fs ? shader->b.info.color_rts_written : 0;
          hk_shader_fast_link_publish_locked_hashed(
@@ -18853,37 +18870,41 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
       ++slot;
    }
 
+   /* iSim stages read their buffers through ranges rederived from gfx->vb
+    * whenever their program is relaunched (HK_G17P_RANGE_SOURCE_VB/_ISIM),
+    * never from the root. Their VAs and sizes are still mirrored into the
+    * attribute bases and clamps they read nothing else from: a move then
+    * dirties those categories, which relaunches the vertex program, and
+    * gives the root new bytes, which relaunches a fragment program that
+    * declares vertex-input reads (HK_ROOT_READS_VERTEX_INPUT). */
    if (unlikely(sw_vs->info.isim_recipe)) {
       const struct isim_recipe *r = isim_recipe_for(sw_vs->info.isim_recipe);
       for (unsigned i = 0; i < r->buffers; ++i) {
-         if (desc->root.draw.attrib_base[i] != gfx->vb[i].addr ||
-             desc->root.draw.attrib_clamps[i] != MIN2(UINT32_MAX, gfx->vb[i].range)) {
-            desc->root.draw.attrib_base[i] = gfx->vb[i].addr;
-            desc->root.draw.attrib_clamps[i] = MIN2(UINT32_MAX, gfx->vb[i].range);
-            stride_changed = true;
-         }
+         const uint32_t clamp = MIN2(UINT32_MAX, gfx->vb[i].range);
+         base_changed |= desc->root.draw.attrib_base[i] != gfx->vb[i].addr;
+         clamp_changed |= desc->root.draw.attrib_clamps[i] != clamp;
+         desc->root.draw.attrib_base[i] = gfx->vb[i].addr;
+         desc->root.draw.attrib_clamps[i] = clamp;
       }
    }
 
    /* The plane CProg imports VB0 from the root. Include VB1 as well
-    * so a colour-only rebind invalidates the fragment launch. */
+    * so a colour-only rebind relaunches the fragment program. */
    if (unlikely(sw_vs->info.isim_plane_format)) {
       for (unsigned i = 0; i < 2; ++i) {
-         if (desc->root.draw.attrib_base[i] != gfx->vb[i].addr) {
-            desc->root.draw.attrib_base[i] = gfx->vb[i].addr;
-            stride_changed = true;
-         }
+         base_changed |= desc->root.draw.attrib_base[i] != gfx->vb[i].addr;
+         desc->root.draw.attrib_base[i] = gfx->vb[i].addr;
       }
    }
 
-   /* The matrix is read by uniform DMA, outside the attribute table.
-    * Include its VA in the root identity even when the vertex base and
-    * clamp did not change. A cached launch would reuse the old matrix. */
-   if (unlikely(sw_vs->info.isim_vfx) &&
-       desc->root.draw.attrib_base[1] != gfx->vb[1].addr) {
+   /* The matrix is read by uniform DMA from vb[1], outside the attribute
+    * table, so a move of vb[1] alone must relaunch the vertex program. */
+   if (unlikely(sw_vs->info.isim_vfx)) {
+      base_changed |= desc->root.draw.attrib_base[1] != gfx->vb[1].addr;
       desc->root.draw.attrib_base[1] = gfx->vb[1].addr;
-      hk_root_mark_dirty(desc);
-   } else if (stride_changed)
+   }
+
+   if (stride_changed)
       hk_root_mark_dirty(desc);
    else if (base_changed || clamp_changed)
       hk_root_mark_vb_dirty(desc, base_changed, clamp_changed);
@@ -24937,8 +24958,12 @@ isim_patch_records(struct hk_cmd_buffer *cmd, const struct isim_patch_draw *d,
       return "only half tessellation factors (MTLTessellationFactorFormatHalf)";
    if (d->control_point_index_type)
       return "control-point index buffers are not imported";
-   if (d->base_instance)
-      return "a nonzero base instance is not imported (no hardware result)";
+   /* As for HAL200 direct draws, the program adds the base instance from the
+    * draw parameters (source 45) and the record's stays 0. Where the factor
+    * address steps per instance, whether it counts from the base instance is
+    * unwitnessed. */
+   if (d->base_instance && (d->step & 2))
+      return "a nonzero base instance with per-instance tessellation factors";
    if (!(d->scale >= 0.0f) || !(d->scale <= 65504.0f))
       return "tessellation factor scale outside the half range";
    if (hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
@@ -24967,6 +24992,16 @@ isim_patch_records(struct hk_cmd_buffer *cmd, const struct isim_patch_draw *d,
    if (need > range)
       return "the tessellation factor buffer is too small for the draw";
    const uint64_t words = MIN2(range, (uint64_t)UINT32_MAX * 4) / 4;
+   /* Apple's [[stage_in]] fetch of control points and per-patch data is
+    * indexed by the patch ID and unchecked: every bound buffer must hold the
+    * last drawn patch. */
+   const uint64_t patches = (uint64_t)d->patch_start + d->patch_count;
+   for (unsigned k = 0; k < r->tess_layouts; k++) {
+      const struct hk_addr_range *vb = &gfx->vb[r->tess_bindings[k]];
+      if (r->tess_bindings[k] >= r->buffers || !vb->addr || (vb->addr & 3) ||
+          vb->range < patches * r->tess_patch_bytes[k])
+         return "a stage_in buffer does not hold the drawn patches";
+   }
 
    const uint64_t va = hk_buffer_address(buf, d->factor_offset, true);
    *factor_start = va;
@@ -24987,7 +25022,7 @@ isim_patch_records(struct hk_cmd_buffer *cmd, const struct isim_patch_draw *d,
       .patch_count = d->patch_count,
       .instance_count = d->instance_count,
       .base_patch = d->patch_start,
-      .base_instance = d->base_instance,
+      .base_instance = 0,
       .instance_stride_word = d->instance_stride / 4,
       .factor_buffer_size_minus_one = (uint32_t)(words - 1),
    };
@@ -29426,3 +29461,5 @@ hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
    out->size = 8;
    return true;
 }
+
+#include "hk_isim_draw.h"
