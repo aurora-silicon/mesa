@@ -5,6 +5,9 @@
 #include "hk_isim_generated.h"
 #include "hk_isim_dynamic.h"
 #include "hk_isim_dynamic_link.h"
+#include "hk_isim_tiles.h"
+#include "util/format/u_format.h"
+#include "util/log.h"
 
 /* Published rows are immutable for the lifetime of this ICD. Reserve
  * independent IDs for compiler responses, deduplicated across devices. */
@@ -67,6 +70,68 @@ isim_recipe_for(unsigned id)
    if (id >= ISIM_DYNAMIC_FIRST && id - ISIM_DYNAMIC_FIRST < ARRAY_SIZE(isim_extra_rows))
       return &isim_extra_rows[id - ISIM_DYNAMIC_FIRST].recipe;
    return id && id <= ARRAY_SIZE(recipes) ? &recipes[id - 1] : NULL;
+}
+
+int
+isim_link_tiles(const struct hk_shader *s, const struct agx_fs_epilog_key *key,
+                struct agx_shader_part *part)
+{
+   const unsigned id = s->info.isim_recipe;
+   const struct isim_recipe *r = isim_recipe_for(id);
+   if (r && !r->apple_tiles)
+      return 0;
+   if (!r || s->info.stage != MESA_SHADER_FRAGMENT || !s->b.binary ||
+       s->b.info.main_offset > s->b.info.binary_size ||
+       s->b.info.main_size > s->b.info.binary_size - s->b.info.main_offset)
+      return -1;
+   const enum agx_chip chip = id >= ISIM_DYNAMIC_FIRST
+      ? isim_extra_rows[id - ISIM_DYNAMIC_FIRST].chip : ISIM_CHIP;
+
+   /* Record TILES: TARGETS holds Apple's slots, which the code reaches. */
+   const struct agx_tilebuffer_layout tib = agx_fs_epilog_tilebuffer_layout(key);
+   struct isim_tile_map map = {.count = r->rt_count};
+   bool apple = false, moved = false;
+   for (unsigned rt = 0; rt < r->rt_count; ++rt) {
+      map.from[rt] = r->tile_offsets[rt];
+      map.size[rt] = r->tile_sizes[rt];
+      map.to[rt] = -1;
+      if (!map.size[rt])
+         continue;
+      apple = true;
+      /* The pass holds the slot in its tilebuffer with Apple's footprint. */
+      if (tib.logical_format[rt] != PIPE_FORMAT_NONE && !tib.spilled[rt] &&
+          agx_tilebuffer_format_size_B(tib.logical_format[rt]) == map.size[rt])
+         map.to[rt] = agx_tilebuffer_offset_B(&tib, rt);
+      moved |= map.to[rt] != map.from[rt];
+   }
+   if (!apple || !moved)
+      return 0;
+
+   uint8_t *code = malloc(s->b.info.binary_size);
+   if (!code)
+      return -1;
+   memcpy(code, s->b.binary, s->b.info.binary_size);
+   const int accesses = isim_relocate_tiles(chip == AGX_CHIP_G17S,
+                                            code + s->b.info.main_offset,
+                                            s->b.info.main_size, &map);
+   if (accesses < 0) {
+      const unsigned rt = -2 - accesses;
+      if (accesses == -1)
+         mesa_loge("isim: recipe %u: a colour tile access reaches no attachment", id);
+      else if (map.to[rt] < 0)
+         mesa_loge("isim: recipe %u: the pass has no %u-byte tilebuffer slot for "
+                   "attachment %u (%s%s)", id, map.size[rt], rt,
+                   util_format_short_name(tib.logical_format[rt]),
+                   tib.spilled[rt] ? ", spilled" : "");
+      else
+         mesa_loge("isim: recipe %u: an access runs past attachment %u's %u-byte slot",
+                   id, rt, map.size[rt]);
+      free(code);
+      return -1;
+   }
+   *part = s->b;
+   part->binary = code;
+   return 1;
 }
 
 static VkResult
@@ -185,7 +250,8 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
                                                              : FRAG_DEPTH_LAYOUT_UNCHANGED;
       for (unsigned j = 0; j < p->ptr_count; j++)
          s->info.isim_depth_range |= p->pointers[j] == ISIM_LOAD_DEPTH_RANGE;
-      i->agx3_colour_link.colour_classes = r->classes;
+      /* classes holds the written slots; the linker wants their partitions. */
+      i->agx3_colour_link.colour_classes = isim_colour_partitions(r->classes);
       i->color_rts_written = r->classes;
       s->info.fs.epilog_key.loc_written = r->classes;
       i->outputs = (uint64_t)r->classes << FRAG_RESULT_DATA0;
@@ -271,7 +337,7 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * past 1 (L<n>) this driver decodes and honours. The runtime frames this string after every native compile request,
  * so a worker answers only in a form this driver takes, or refuses by name.
  * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
-#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20 30 31 L2 FZ"
+#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 13 20 30 31 L2 FZ"
 static const char isim_recipe_accept_text[] = "isim-accept " ISIM_RECIPE_ACCEPT;
 
 PUBLIC const char *

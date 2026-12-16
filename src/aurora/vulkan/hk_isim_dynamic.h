@@ -391,18 +391,23 @@ isim_decode_pixel(struct isim_recipe *out, const uint8_t *p, size_t n)
 
 /* Apple's pixel release for a fragment that stores the colour slots in
  * written (tests/metal/native/dynamic.py release_ok()): gate bit 9; from bit
- * 2, two bits per colour partition (slot % 3), which the loader releases
- * unless a written slot owns it; bits 0-1 for coverage (bit 0 clear: sample
- * mask; isim_xgc keys class 1 on 0x2f0). 0 is a recipe with no fragment. */
+ * 2, two bits per colour partition (isim_colour_partitions), which the
+ * loader releases unless a written slot owns it; bits 0-1 for coverage (bit 0
+ * clear: sample mask; isim_xgc keys class 1 on 0x2f0). 0 is a recipe with no
+ * fragment. */
 static bool
 isim_release_ok(unsigned written, unsigned release)
 {
    if (!release)
       return !written;
+   /* Slot s < 3 is in partition s, every later slot in partition 0
+    * (agx3_g17p_mrt_class_pair; Apple's gap-0-3-7 releases 0x2f3, gap-2-5
+    * 0x233), not s mod 3. */
+   const unsigned partitions = isim_colour_partitions(written);
    unsigned colours = 0;
-   for (unsigned i = 0; i < ISIM_MAX_RTS; i++) {
-      if (written & (1u << i))
-         colours |= 12u << (2 * (i % 3));
+   for (unsigned p = 0; p < 3; p++) {
+      if (partitions & (1u << p))
+         colours |= 12u << (2 * p);
    }
    return !(release & ~0x2ffu) && (release & 0x200) &&
           (release & 0xfc) == (0xfc ^ colours) &&
@@ -478,7 +483,7 @@ isim_validate_arguments(const struct isim_recipe *r)
 static bool
 isim_validate_recipe(const struct isim_recipe *r, bool legacy)
 {
-   unsigned masked = 0;
+   unsigned masked = 0, end = 0;
    for (unsigned i = 0; i < r->rt_count; i++) {
       const unsigned mask = r->masks[i];
       if (mask)
@@ -487,6 +492,14 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
                      (mask != 0 && mask != 1 && mask != 2 &&
                       !(mask == 3 && r->formats[i] == PIPE_FORMAT_R16G16_FLOAT) && mask != 15)))
          return false;
+      /* (e) TARGETS: every present slot has Apple's tile slot, in index
+       * order inside one 128-byte sample, for the link to move it. */
+      if (!legacy && r->formats[i] != PIPE_FORMAT_NONE &&
+          (!r->tile_sizes[i] || r->tile_offsets[i] < end ||
+           r->tile_offsets[i] + r->tile_sizes[i] > 128))
+         return false;
+      if (!legacy && r->tile_sizes[i])
+         end = r->tile_offsets[i] + r->tile_sizes[i];
    }
    /* The written slots are the ones Apple's fragment stores: with record
     * TARGETS a masked slot whose blend is a no-op is left out; the legacy
@@ -496,7 +509,7 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
    bool blend_constant = false;
    for (unsigned i = 0; r->release && i < r->stages[1].load_count; i++)
       blend_constant |= r->stages[1].loads[i].binding == ISIM_LOAD_BLEND_CONSTANT;
-   if (r->rt_count > 2 ||
+   if (r->rt_count > (legacy ? 2 : ISIM_MAX_RTS) || (legacy && r->apple_tiles) ||
        (legacy ? r->classes != masked : (r->classes & ~masked) != 0) ||
        !r->release != !r->stages[1].size ||
        !(r->flags & ISIM_RECIPE_BLEND_CONSTANT) != !blend_constant ||
@@ -520,6 +533,7 @@ enum isim_record {
    ISIM_RECORD_TARGETS = 0x10,
    ISIM_RECORD_DEPTH = 0x11,
    ISIM_RECORD_PIXEL = 0x12,
+   ISIM_RECORD_TILES = 0x13,
    ISIM_RECORD_VERTEX = 0x20,
    ISIM_RECORD_ARGUMENTS = 0x30,
    ISIM_RECORD_SAMPLING = 0x31,
@@ -562,6 +576,7 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
       case ISIM_RECORD_TARGETS: ok = isim_decode_targets(&out, p, n); break;
       case ISIM_RECORD_DEPTH: ok = isim_decode_depth(&out, p, n); break;
       case ISIM_RECORD_PIXEL: ok = isim_decode_pixel(&out, p, n); break;
+      case ISIM_RECORD_TILES: ok = !n; out.apple_tiles = true; break;
       case ISIM_RECORD_SAMPLING: ok = isim_decode_sampling(&out, p, n); break;
       case ISIM_RECORD_VERTEX:
          ok = n && n <= sizeof(out.vertex);

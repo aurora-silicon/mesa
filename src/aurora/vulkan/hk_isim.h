@@ -120,6 +120,10 @@ struct isim_recipe {
     * valid when tile_sizes[rt] is nonzero (record TARGETS). */
    uint16_t tile_offsets[ISIM_MAX_RTS];
    uint8_t tile_sizes[ISIM_MAX_RTS];
+   /* (e) Record TILES: the fragment's colour tile accesses sit at
+    * tile_offsets, Apple's layout, and the fast link moves them to the pass's
+    * (isim_link_tiles). Otherwise the code is placed for the pass already. */
+   bool apple_tiles;
    /* PIPE_FORMAT_NONE when absent (record DEPTH). */
    unsigned depth_format, stencil_format;
    uint32_t flags;
@@ -178,3 +182,22 @@ isim_decode_vertex(const struct isim_recipe *r, struct isim_vertex *v)
    return v->count && !(v->reg & 1) && v->slot >= 1 && v->slot <= 8 &&
           !(v->clamp & 1) && v->clamp + 2 <= r->stages[0].uniforms;
 }
+
+/* Colour partitions (pixel class pairs) a fragment writing these slots
+ * touches: slot s < 3 uses partition s, every later slot partition 0, as
+ * agx3_g17p_mrt_class_pair and Apple's fragments do. */
+static inline unsigned
+isim_colour_partitions(unsigned written)
+{
+   return (written & 7) | ((written & ~7u) ? 1 : 0);
+}
+
+/* Fast link of an Apple fragment for one render pass: moves its colour tile
+ * accesses to the pass's layout (hk_isim_tiles.h). 0: link the shader as it
+ * is; 1: link *part, a copy of its main with the pass's offsets, then free
+ * part->binary; -1: the pass cannot hold an attachment the code reaches. */
+struct hk_shader;
+struct agx_fs_epilog_key;
+struct agx_shader_part;
+int isim_link_tiles(const struct hk_shader *s, const struct agx_fs_epilog_key *key,
+                    struct agx_shader_part *part);
