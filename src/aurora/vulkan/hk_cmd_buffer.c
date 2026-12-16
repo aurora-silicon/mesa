@@ -4607,9 +4607,18 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
              (b->perspective && !has_rhw))
             return false;
          ++user_bindings;
+         /* A 16-bit varying (iSim) has no UVS word of its own: its index is
+          * its coefficient slot, numbered after the 32-bit ones one per
+          * component (agx_assign_uvs()). Bound it by those slots. */
+         const bool half_slot = b->slot < 64 &&
+            (vs->info.uvs.written_16 & BITFIELD64_BIT(b->slot));
+         const unsigned slot_end = half_slot
+            ? vs->info.uvs.group_offs[UVS_VARYINGS] +
+                 gfx->linked_varyings.user_32 + gfx->linked_varyings.user_16
+            : vs->info.uvs.size;
          if (!hk_g17p_user_varying_binding_fits(
                 b->offset, b->count, vs->info.uvs.components[b->slot],
-                gfx->linked_varyings.slots[b->slot], vs->info.uvs.size))
+                gfx->linked_varyings.slots[b->slot], slot_end))
             return false;
       }
       next_cf += b->count;
