@@ -84,9 +84,14 @@ struct hk_agx3_g17p_graphics_program_desc {
  * a fragment program's own worst case is seventeen. hk_cmd_buffer.c static-asserts
  * this derivation against the collector.
  */
-/* Honeykrisp has a fixed nineteen-range collector and a matching cache key.
- * Gallium needs a larger budget in the shared program composer. */
-#define HK_AGX3_G17P_GRAPHICS_MAX_RANGES 19u
+/* Honeykrisp's collector and launch caches are fixed arrays of this many
+ * ranges. The plain collector needs nineteen; a native Apple stage
+ * (hk_isim_ranges.h) publishes its pointer table and one range per load, as
+ * many as its uniform file holds. What bounds it is the loader patch plan:
+ * HK_G17P_PATCH_MAX_RANGES (hk_agx3b_patch.h), the most ranges every layout
+ * of which fits its relocation table. The shared composer takes up to
+ * AGX3_G17P_GRAPHICS_MAX_RANGES; hk_cmd_buffer.c asserts both. */
+#define HK_AGX3_G17P_GRAPHICS_MAX_RANGES 28u
 
 struct hk_agx3_g17p_graphics_program {
    uint8_t bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];

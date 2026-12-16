@@ -72,6 +72,15 @@
  * ISIM_MAX_BUFFERS name dense buffers; 45, 49 and 53 stay above them. */
 #define ISIM_MAX_BUFFERS 32
 #define ISIM_MAX_POINTERS 32
+/* Record BUFFERS (owner l): Metal binds 31 buffers per stage, so up to 62
+ * dense buffers; those past the ISIM_MAX_BUFFERS vertex bindings are pushed.
+ * The draw writes pushed buffer k's address less 2^31 (metal2vulkan's
+ * address word) at push offset isim_pushed_buffer_offset(): after the
+ * resource IDs, 8 bytes each from the next multiple of 8. Pointer code
+ * ISIM_POINTER_PUSHED_BUFFER + k reaches it; no load reads one. */
+#define ISIM_STAGE_BUFFERS 31
+#define ISIM_MAX_PUSHED_BUFFERS (2 * ISIM_STAGE_BUFFERS - ISIM_MAX_BUFFERS)
+#define ISIM_POINTER_PUSHED_BUFFER 128
 
 /* ISR2 recipe flags (record PIXEL). */
 #define ISIM_RECIPE_WRITES_DEPTH       (1u << 0)
@@ -105,6 +114,12 @@ enum isim_tess {
  * colour has classes 0 and release 0x2fe (or 0x2ff when it does nothing). */
 #define isim_recipe_fragment(r) ((r)->classes || (r)->release)
 
+/* Uniform loads of one native stage: HK_AGX3_G17P_GRAPHICS_MAX_RANGES less
+ * the pointer table and the packed vertex clamp (hk_cmd_buffer.c asserts it).
+ * A driver that accepts UL takes this many, older ones twelve. Mirrored as
+ * MAX_LOADS in tests/metal/native/dynamic.py. */
+#define ISIM_MAX_LOADS 26
+
 struct isim_load {
    uint16_t start, count;
    uint8_t binding;
@@ -121,7 +136,7 @@ struct isim_stage {
     * halves 64..511; bit i of word w is half 64 * (w + 1) + i. */
    uint64_t live_high[7];
    uint8_t ptr_base, ptr_count, pointers[ISIM_MAX_POINTERS], load_count;
-   struct isim_load loads[12];
+   struct isim_load loads[ISIM_MAX_LOADS];
    uint32_t textures, samplers;
    uint8_t first, constant_count;
    uint64_t constants[16];
@@ -162,7 +177,9 @@ struct isim_recipe {
    /* Colour slots 0 .. rt_count - 1. A nil slot has PIPE_FORMAT_NONE and mask
     * 0. Masks are physical channel bits: R=1, G=2, B=4, A=8. */
    unsigned formats[ISIM_MAX_RTS];
-   uint8_t masks[ISIM_MAX_RTS], rt_count, samples, buffers, classes;
+   /* buffers: dense buffers bound as vertex bindings; pushed_buffers: those
+    * past them (record BUFFERS). */
+   uint8_t masks[ISIM_MAX_RTS], rt_count, samples, buffers, classes, pushed_buffers;
    uint16_t release;
    bool packed;
    /* Apple's tile-buffer byte offset and per-sample size of each colour slot,

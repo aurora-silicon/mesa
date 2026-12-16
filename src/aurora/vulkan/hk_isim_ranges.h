@@ -67,6 +67,9 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
             pointers[j] = hk_pool_upload(cmd, record, sizeof(record), 16);
          } else if (b < r->buffers && vb[b].range && !(vb[b].addr & 3))
             pointers[j] = vb[b].addr;
+         else if (b >= ISIM_POINTER_PUSHED_BUFFER &&
+                  b - ISIM_POINTER_PUSHED_BUFFER < r->pushed_buffers)
+            pointers[j] = isim_pushed_buffer(cmd, r, b - ISIM_POINTER_PUSHED_BUFFER);
          if (!pointers[j])
             return false;
       }
