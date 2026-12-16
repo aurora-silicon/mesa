@@ -23,6 +23,11 @@
  * from byte 4. */
 #define ISIM_LOAD_DEPTH_RANGE ISIM_LOAD_SAMPLE_FIRST
 #define ISIM_LOAD_ARGUMENT_FIRST 240
+/* Mesh stage only (hk_isim_mesh.h): 4 uniform halves take the address of the
+ * draw's {x, y, z} threadgroup grid. The worker rewrote the program's
+ * payload-address reads to these uniforms, so a mesh that reads
+ * threadgroups_per_grid finds the grid without an object payload. */
+#define ISIM_LOAD_MESH_GRID 239
 
 #define ISIM_MAX_RTS 8
 

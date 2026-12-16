@@ -165,6 +165,9 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
       } else if (op->binding == 45 || op->binding == ISIM_LOAD_VERTEX_COUNT) {
          if (!vertex || op->offset || op->count != 2)
             return false;
+      } else if (op->binding == ISIM_LOAD_MESH_GRID) {
+         if (!vertex || op->offset || op->count != 4)
+            return false;
       } else if (op->binding >= buffers || (op->offset & 3)) {
          return false;
       }
