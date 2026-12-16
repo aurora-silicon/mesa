@@ -7,17 +7,21 @@
  * Bindings follow in CF order as (physical slot, mode * 4 + width - 1).
  * W, Z and point coordinates are implicit prefixes. UVSW indices must already
  * have been relocated for agx_assign_uvs() by the same link operation.
+ * Flag 16: the vertex stage writes the packed render target array index (low
+ * half) and viewport index (high half) word after the point size, which is
+ * where agx_nir_lower_uvs() places UVS_LAYER_VIEWPORT.
  */
 static bool
 isim_dynamic_link(struct hk_shader *s, bool fs, const uint8_t *blob, size_t size)
 {
-   if (!s || !blob || size < 5 || blob[0] != 1 || (blob[1] & ~15u))
+   if (!s || !blob || size < 5 || blob[0] != 1 || (blob[1] & ~31u))
       return false;
 
    const bool point = blob[1] & 1;
    const bool w = blob[1] & 2;
    const bool coord = blob[1] & 4;
    const bool z = blob[1] & 8;
+   const bool layer = blob[1] & 16;
    const unsigned words = blob[2], nr_cf = blob[3], count = blob[4];
    if (count > 32 || size != 5 + 2 * count || (coord && (!w || !point || z)) ||
        words > 128 || count + w + z + coord > AGX_MAX_CF_BINDINGS)
@@ -37,7 +41,7 @@ isim_dynamic_link(struct hk_shader *s, bool fs, const uint8_t *blob, size_t size
       seen |= BITFIELD_BIT(slot);
       user += (spec & 3) + 1;
    }
-   if (words != 4 + point + user || nr_cf != w + z + 2 * coord + user)
+   if (words != 4 + point + layer + user || nr_cf != w + z + 2 * coord + user)
       return false;
 
    if (fs) {
@@ -99,10 +103,12 @@ isim_dynamic_link(struct hk_shader *s, bool fs, const uint8_t *blob, size_t size
       uvs->user_size = user;
       uvs->group_offs[UVS_VARYINGS] = 4;
       uvs->group_offs[UVS_PSIZ] = 4 + user;
-      uvs->group_offs[UVS_LAYER_VIEWPORT] = words;
+      uvs->group_offs[UVS_LAYER_VIEWPORT] = 4 + user + point;
       uvs->group_offs[UVS_CLIP_DIST] = words;
       agx_pack(&uvs->osel, OUTPUT_SELECT, cfg) {
          cfg.point_size = point;
+         cfg.viewport_target = layer;
+         cfg.render_target = layer;
       }
       agx_pack(&uvs->vdm, VDM_STATE_VERTEX_OUTPUTS, cfg) {
          cfg.output_count_1 = cfg.output_count_2 = words;
