@@ -32,12 +32,20 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
    const bool fs = shader->info.stage == MESA_SHADER_FRAGMENT;
    const struct isim_stage *p = &r->stages[fs];
    const struct hk_addr_range *vb = cmd->state.gfx.vb;
-   uint64_t table[2] = {0}, pointers[16] = {0};
+   const unsigned nt = util_bitcount(p->textures);
+   uint64_t table[2] = {0}, pointers[ISIM_MAX_POINTERS] = {0};
+   static_assert(ISIM_MAX_BUFFERS <= AGX_MAX_VBUFS && ISIM_MAX_BUFFERS <= 45,
+                 "dense buffers are vertex bindings below the special codes");
    size_t count = 0;
    *range_count = 0;
 
-   if ((p->textures || p->samplers || p->constant_count) &&
-       !isim_resource_tables(cmd, p, table))
+   /* Dense tables only for the stages that address them (pointers 49 and
+    * 53). A heap-mode stage reads its bound resources' indices instead. */
+   bool dense = false;
+   for (unsigned j = 0; j < p->ptr_count; ++j)
+      dense |= p->pointers[j] == 49 || p->pointers[j] == 53;
+   if (dense && (p->textures || p->samplers || p->constant_count) &&
+       !isim_resource_tables(cmd, r, p, table))
       return false;
    if (p->ptr_count) {
       for (unsigned j = 0; j < p->ptr_count; ++j) {
@@ -48,20 +56,12 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
             pointers[j] = cmd->state.gfx.draw_params + sizeof(uint32_t);
          else if (b == 49 || b == 53)
             pointers[j] = table[b == 53];
-         else if (b == ISIM_PTR_TEXTURE_HEAP || b == ISIM_PTR_SAMPLER_HEAP) {
-            const struct hk_descriptor_set *set = cmd->state.gfx.descriptors.sets[1];
-            /* A bindless stage's own sampler states are its recipe's
-             * sampler words, in GPU_LD_MD order (no bound samplers). */
-            pointers[j] = b == ISIM_PTR_TEXTURE_HEAP
-                             ? hk_isim_heap_va(set, HK_ISIM_HEAP_TEXTURES)
-                             : isim_heap_samplers(cmd, set, p->constants,
-                                                  p->constant_count);
-            if (!pointers[j])
-               mesa_loge("isim: bindless %s stage without Metal heaps on set 1",
-                         fs ? "fragment" : "vertex");
-         }
          else if (b == ISIM_LOAD_DEPTH_RANGE && fs)
             pointers[j] = isim_depth_ranges(cmd);
+         else if (b == ISIM_POINTER_TEXTURE_HEAP || b == ISIM_POINTER_SAMPLER_HEAP)
+            pointers[j] = isim_heap_address(hk_cmd_buffer_device(cmd),
+                                            b == ISIM_POINTER_SAMPLER_HEAP,
+                                            p->constants, p->constant_count);
          else if (b < r->buffers && vb[b].range && !(vb[b].addr & 3))
             pointers[j] = vb[b].addr;
          if (!pointers[j])
@@ -95,7 +95,7 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
          for (unsigned k = 0; k < n; ++k) {
             words[k] = 0;
             if (op->literal[k] != ISIM_NULL_TEXTURE &&
-                !isim_texture_index(cmd, p->first + op->literal[k], &words[k]))
+                !isim_resource_index(cmd, r, p->first + op->literal[k], &words[k]))
                return false;
          }
          addr = hk_pool_upload(cmd, words, n * sizeof(words[0]), 4);
@@ -123,6 +123,32 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
                                                       v.strides[k]));
          }
          addr = hk_pool_upload(cmd, &elements, sizeof(elements), 4);
+      } else if (b == ISIM_LOAD_HEAP_INDEX) {
+         /* Heap mode: the resource index of each bound texture or sampler,
+          * which is where the runtime placed it in the heaps. */
+         uint32_t words[64];
+         const unsigned n = op->count / 2;
+         if (n > ARRAY_SIZE(words))
+            return false;
+         for (unsigned k = 0; k < n; ++k) {
+            const unsigned c = op->literal[k];
+            const bool sampler = c != 255 && c >= ISIM_HEAP_SAMPLER;
+            words[k] = 0;
+            /* A bound sampler's index is a placed one or nil, never a
+             * constant sampler's handle. */
+            if (c != 255 &&
+                (!isim_resource_index(cmd, r, p->first + (sampler ? nt + c - ISIM_HEAP_SAMPLER : c),
+                                      &words[k]) ||
+                 words[k] >= (sampler ? ISIM_HEAP_SAMPLERS : ISIM_HEAP_TEXTURES) ||
+                 (sampler && words[k] && words[k] < ISIM_HEAP_FIRST_SAMPLER)))
+               return false;
+         }
+         addr = hk_pool_upload(cmd, words, n * sizeof(words[0]), 4);
+      } else if (b == ISIM_LOAD_CONSTANT_DATA) {
+         const uint64_t data = hk_pool_upload(cmd, op->literal, op->offset, 16);
+         if (!data)
+            return false;
+         addr = hk_pool_upload(cmd, &data, sizeof(data), 8);
       } else if (b == 45 && !fs && op->count == 2 && !op->offset &&
                  cmd->state.gfx.draw_params) {
          /* baseInstance follows firstVertex or vertexOffset. Keep the

@@ -101,6 +101,50 @@ isim_cs_dimension(uint32_t type, enum agx_texture_dimension dim, unsigned layers
       }                                                                        \
    } while (0)
 
+/* Gen9 (g15s, g16g, g17p) atomics on a 2D array, 3D or 1D array texture.
+ * Apple's constant program for them is byte-identical on the three chips
+ * and does not take a level offset from the heap word as the 2D form does:
+ * it computes the view's level and layer addresses from the descriptor
+ * (width W and height H of level 0, first level, page-aligned layers) and
+ * takes two corrections from the word's low 32 bits. With
+ *    A  = page-aligned layers ? 14 : 7,
+ *    L0 = align(W * H * 4, 16 KiB)   (4: the R32 texel it is built for),
+ *    q  = bits 16-31, lo = bits 0-15 (bits 32-63 are never read),
+ * it addresses texel (x, y) of layer or slice z at
+ *    base + z * stride + 4 * twiddle(x, y)
+ * where
+ *    stride = (q << A) + (A == 14 ? L0 : 0)
+ *    base   = address + (first level ? L0 : 0) + (lo << A)  if lo <  0xae99
+ *    base   = address + stride - ((lo - 0xae99) << 7)       if lo >= 0xae99
+ * and twiddle() is the hardware's level tiling (64x64 tiles while both
+ * sides are at least 64, then one power-of-two tile), which ail's GPU
+ * layout follows. Describe hk's layer stride and level offset in those
+ * terms, or refuse when they do not fit. */
+static bool
+isim_cs_gen9_layered_word(unsigned width, unsigned height, bool page, unsigned first_level,
+                          uint64_t level_B, uint64_t stride_B, uint64_t *word)
+{
+   const uint64_t l0 = align64((uint64_t)width * height * 4, 16384);
+   const unsigned shift = page ? 14 : 7;
+   if (!stride_B || (page && stride_B < l0))
+      return false;
+   const uint64_t rest = page ? stride_B - l0 : stride_B;
+   if ((rest & BITFIELD64_MASK(shift)) || (rest >> shift) > 0xffff || (level_B & 127) ||
+       level_B >= stride_B)
+      return false;
+   const uint64_t base = first_level ? l0 : 0;
+   uint64_t lo;
+   if (level_B >= base && !((level_B - base) & BITFIELD64_MASK(shift)) &&
+       ((level_B - base) >> shift) < 0xae99)
+      lo = (level_B - base) >> shift;
+   else if (((stride_B - level_B) >> 7) <= 0xffff - 0xae99)
+      lo = 0xae99 + ((stride_B - level_B) >> 7);
+   else
+      return false;
+   *word = (rest >> shift) << 16 | lo;
+   return true;
+}
+
 /* Element index of set 1's sampled (read only) or storage (written) image
  * array. A nil texture reads zeros and drops its writes. */
 static bool
@@ -116,11 +160,16 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
     * the descriptor alone; hk_image_view describes a storage view of an
     * array as the 2D array Apple's instructions name. Earlier chips address
     * it in software from the descriptor's words: their 2D atomics add the
-    * heap word's level offset and 1D atomics read no word. Their array and
-    * 3D forms split the word in a way not decoded yet. */
+    * heap word's level offset, 1D atomics read no word, and array and 3D
+    * atomics take the corrections of isim_cs_gen9_layered_word(). Apple
+    * compiles no cube atomics. */
    const bool atomic = access & ISIM_CS_ACCESS_HEAP_WRITE;
    const bool software = atomic && gen == AGX_DESCRIPTOR_GENERATION_9;
-   if (software && type != ISIM_MTL_TEXTURE_2D && type != ISIM_MTL_TEXTURE_1D)
+   const bool software_layered =
+      software && (type == ISIM_MTL_TEXTURE_2D_ARRAY || type == ISIM_MTL_TEXTURE_3D ||
+                   type == ISIM_MTL_TEXTURE_1D_ARRAY);
+   if (software && type != ISIM_MTL_TEXTURE_2D && type != ISIM_MTL_TEXTURE_1D &&
+       !software_layered)
       return false;
    *info = 0;
    const unsigned binding = storage ? 1 : 0;
@@ -140,15 +189,17 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
              (!storage || hk_set_null_native_pbe(gen, pbe));
 
    const uint8_t *src = (const uint8_t *)set->mapped_ptr + offset;
-   uint64_t level = 0;
+   uint64_t level = 0, layer_stride = 0;
    if (storage) {
       struct hk_storage_image_descriptor entry;
       memcpy(&entry, src, sizeof(entry));
       *tex = entry.tex;
       *pbe = entry.pbe;
       /* hk_pack_g17p_image_atomic_sw: the level offset in 128-byte units
-       * in bits 0-26, the unit of Apple's 2D heap word. */
+       * in bits 0-26, the unit of Apple's 2D heap word, and the layer
+       * stride in the same units in bits 35-61. */
       level = entry.atomic_sw & BITFIELD64_MASK(27);
+      layer_stride = (entry.atomic_sw >> 35) & BITFIELD64_MASK(27);
       if (software && type == ISIM_MTL_TEXTURE_2D)
          *info = level;
    } else {
@@ -173,21 +224,20 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
       if (atomic && (view.compressed || view.extended))
          return false;
       /* Every level past 0 starts past offset 0: without its offset in the
-       * sideband there is nothing to add. */
-      if (software && view.first_level && !level)
+       * sideband there is nothing to add. Apple's 1D atomics address texel
+       * x at the descriptor's address plus x texels, which is level 0 only;
+       * Metal makes no mipmapped 1D texture. */
+      if (software && view.first_level && (!level || type == ISIM_MTL_TEXTURE_1D))
          return false;
-      /* Apple's 1D atomics address texel x at the descriptor's address
-       * plus x texels and bound x by the width at the first level: they
-       * expect the view's level at the address. A level of hk's 1D image
-       * is one row of 1x1 tiles at its level offset, so describe it as a
-       * one-level image there. */
-      if (software && type == ISIM_MTL_TEXTURE_1D && view.first_level) {
-         view.address += level << 7;
-         view.width = u_minify(view.width, view.first_level);
-         view.first_level = view.last_level = 0;
-         AGX_TEXTURE_GEN9_pack(tex->opaque, &view);
-      }
       ISIM_CS_REDIMENSION(TEXTURE_GEN9, view);
+      /* Apple's layered addressing counts 4-byte texels in the GPU tiling,
+       * the tiling hk gives writeable images: refuse any other. */
+      if (software_layered &&
+          (view.layout != AGX_LAYOUT_GPU || view.channels != AGX_CHANNELS_R32 ||
+           !isim_cs_gen9_layered_word(view.width, view.height, view.page_aligned_layers,
+                                      view.first_level, level << 7, layer_stride << 7,
+                                      info)))
+         return false;
    } else {
       agx_unpack(NULL, tex->opaque, TEXTURE_GEN10, view);
       /* g17s atomics find texels through this descriptor, and Apple's
