@@ -18,6 +18,9 @@ enum isim_compute_source {
    ISIM_CS_TEXTURES = 44, /* dense texture descriptors */
    ISIM_CS_IMAGES = 45,   /* dense PBE descriptors, same indices */
    ISIM_CS_SAMPLERS = 48, /* bound samplers, then constexpr samplers */
+   /* Ray tracing (ISIM_CS_FLAG_RAY_TRACING), Apple's own driver slots: */
+   ISIM_CS_RT_REQUEST = 50, /* 8 bytes at the runtime's request word */
+   ISIM_CS_RT_SCALAR = 62,  /* 4 bytes: 0 in the captured runtime */
 };
 
 enum isim_compute_range_kind {
@@ -34,6 +37,12 @@ enum isim_compute_range_kind {
 #define ISIM_CS_FLAG_MATRIX 2
 #define ISIM_CS_FLAG_WRITES_IMAGES 4
 #define ISIM_CS_FLAG_READS_IMAGES 8
+/* A GEN1 ray-tracing kernel: its pointer table starts with the runtime
+ * words (hk_gen1_rq_apple_words()); a buffer slot whose address is a
+ * 16 KiB-aligned acceleration structure holds its GEN1 id. */
+#define ISIM_CS_FLAG_RAY_TRACING 16
+#define ISIM_CS_RT_TABLE_BYTES 168
+#define ISIM_CS_RT_DRIVER_BYTES 88 /* the compact SCS layout's */
 #define ISIM_CS_MAX_WORDS 32 /* 64-bit push words: the 256-byte window */
 #define ISIM_CS_MAX_RANGES 16
 #define ISIM_CS_MAX_SAMPLERS 32
@@ -65,6 +74,7 @@ struct isim_compute {
    uint32_t size, entry, pre_size, scratch, pre_scratch, shared;
    uint16_t gprs, staging, pre_gprs, pre_staging, uniforms, max_threads;
    uint16_t table_start, table_bytes, block_bytes, literal_bytes;
+   uint16_t rt_driver_bytes; /* SCS driver bytes per thread the kernel needs */
    uint8_t flags, nbuf, ntex, nsmp, nword, nlive, nptr, nrange, nconst, ntg;
    uint8_t nbounds, words; /* derived: bounds words, push words */
    struct isim_compute_resource buffers[31], textures[ISIM_CS_MAX_WORDS];

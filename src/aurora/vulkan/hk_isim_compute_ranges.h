@@ -203,7 +203,8 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
       divide |= src == ISIM_CS_DIVIDE;
    }
    for (unsigned i = 0; i < c->nrange; i++) {
-      if (c->ranges[i].kind == ISIM_CS_RANGE_LOAD && c->ranges[i].source >= 31)
+      if (c->ranges[i].kind == ISIM_CS_RANGE_LOAD &&
+          (c->ranges[i].source == ISIM_CS_GRID_A || c->ranges[i].source == ISIM_CS_GRID_B))
          grid[0] = 1;
    }
    if (grid[0]) {
@@ -235,9 +236,17 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
          return false;
    }
 
+   const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
+   uint64_t runtime[HK_GEN1_RQ_APPLE_WORDS] = {0};
+   if (rt && !hk_gen1_rq_apple_words(cmd, local, runtime))
+      return false;
+
    size_t n = 0;
    if (c->table_bytes) {
       uint64_t table[ISIM_CS_MAX_POINTERS] = {0};
+      static_assert(HK_GEN1_RQ_APPLE_WORDS * 8 == ISIM_CS_RT_TABLE_BYTES, "runtime words");
+      if (rt)
+         memcpy(table, runtime, sizeof(runtime));
       for (unsigned i = 0; i < c->nptr; i++) {
          const struct isim_compute_pointer *e = &c->pointers[i];
          uint64_t value;
@@ -250,6 +259,16 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
          case ISIM_CS_SAMPLERS: value = tables[2]; break;
          default:
             value = address[isim_cs_buffer(c, e->source) - c->buffers];
+            /* An acceleration structure bound in a buffer slot. Apple's code
+             * takes its GEN1 id. A structure Apple's code cannot reach
+             * through the AS table (no aligned image) fails the dispatch. */
+            if (rt) {
+               const uint32_t as_id = hk_gen1_as_id_at(dev, value);
+               if (as_id == UINT32_MAX)
+                  return false;
+               if (as_id)
+                  value = as_id;
+            }
             break;
          }
          table[e->offset / 8] = value;
@@ -276,6 +295,11 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
       uint64_t address_of = 0;
       if (e->kind == ISIM_CS_RANGE_LITERAL) {
          address_of = hk_pool_upload(cmd, c->literals + e->offset, 2 * e->count, 4);
+      } else if (e->source == ISIM_CS_RT_REQUEST) {
+         address_of = runtime[6]; /* the request word, state + 0x40000 */
+      } else if (e->source == ISIM_CS_RT_SCALAR) {
+         static const uint32_t scalar = 0;
+         address_of = hk_pool_upload(cmd, &scalar, sizeof(scalar), 4);
       } else if (e->kind == ISIM_CS_RANGE_CONSTANTS) {
          address_of = block + e->offset;
       } else if (e->source == ISIM_CS_GRID_A || e->source == ISIM_CS_GRID_B) {

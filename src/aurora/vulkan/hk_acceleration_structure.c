@@ -793,6 +793,33 @@ hk_DestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStructureKHR h
    vk_common_DestroyAccelerationStructureKHR(device, handle, alloc);
 }
 
+/* The GEN1 id of the structure whose image starts at address, when its
+ * traversal base is the image itself (a 16 KiB-aligned structure). Apple's
+ * compiled ray-tracing code takes an AS as this id, reads the base from the
+ * AS table and loads the structure's bounds from base + 80: a window base
+ * (hk_gen1_as_window_assign()) holds only a forwarding node there, so a
+ * structure with one gets UINT32_MAX. 0 if no structure starts there. */
+uint32_t
+hk_gen1_as_id_at(struct hk_device *dev, uint64_t address)
+{
+   uint32_t id = 0;
+   if (!dev->g17p_native_as || !dev->gen1_as_lock_ready || !address)
+      return 0;
+   simple_mtx_lock(&dev->gen1_as_lock);
+   uint32_t index = 0;
+   util_dynarray_foreach(&dev->gen1_ases, struct hk_gen1_as_slot, slot) {
+      if (slot->as && hk_gen1_as_bound_va(slot->as) == address) {
+         id = slot->base == address &&
+                    !(address % LIBAGX_GEN1_AS_BASE_ALIGNMENT)
+                 ? hk_gen1_as_index_to_id(index) : UINT32_MAX;
+         break;
+      }
+      ++index;
+   }
+   simple_mtx_unlock(&dev->gen1_as_lock);
+   return id;
+}
+
 uint64_t
 hk_gen1_upload_as_table(struct hk_cmd_buffer *cmd)
 {

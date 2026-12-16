@@ -3,6 +3,7 @@
  */
 #include "hk_cmd_buffer.h"
 #include "hk_acceleration_structure.h"
+#include "aurora/lib/agx_rt_compute_gen1.h"
 #include "aurora/lib/agx_scs_layout.h"
 #include "util/u_debug.h"
 #include <string.h>
@@ -193,6 +194,91 @@ hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
       .size_halfs = 168,
       .address = u.gpu,
    };
+   hk_cmd_buffer_retain_bo(cmd, dev->gen1_rq_code);
+   hk_cmd_buffer_retain_bo(cmd, dev->gen1_rq_ift);
+   return true;
+}
+
+/*
+ * The runtime words of an Apple-compiled GEN1 (G15S/G16G/G17P) ray-tracing
+ * compute kernel: bytes 0..167 of its pointer table, where Apple's driver
+ * puts the ray-query runtime (tests/metal/native/rt_layout.md). The
+ * generated runtime's uniform template is Apple's captured table of a 64x1x1
+ * kernel. Its words are the native ray query launch context (the context[]
+ * of hk_cmd_dispatch.c and hk_gen1_upload_rq_uniforms_ex) at fixed table
+ * positions:
+ *
+ *   24  {ctx[8], ctx[9] = x}         32  {y, z}
+ *   40  {volume | xy << 16, divisor} 48  state + 0x40000 (request)
+ *   56  {1, 1}                       64  AS table
+ *   88  {0, 0x6f}                    96  {end[6], end[11]}
+ *   104 packed SCS layout            112 end[5]
+ *   144 state + 0x4000 (SCS parameters), zero elsewhere.
+ *
+ * Patch them for this launch as the native path patches its context. The
+ * kick uses the compact SCS layout (88 driver bytes per thread), as native
+ * queries without a candidate queue do: the generated callbacks keep the hit
+ * words where Apple's intersector code reads them (t at +24, primitive and
+ * type at +256, geometry at +260, barycentrics at +512) but put the
+ * candidate queue of the candidate layout 128 bytes before where Apple's
+ * intersection_query code reads it, so only kernels that fit the compact
+ * layout are imported (hk_isim_compute.h). Every patched word is first
+ * checked against the captured value it replaces: any other template is
+ * refused.
+ */
+bool
+hk_gen1_rq_apple_words(struct hk_cmd_buffer *cmd, const uint16_t local[3],
+                       uint64_t words[HK_GEN1_RQ_APPLE_WORDS])
+{
+   struct hk_device *dev = cmd ? hk_cmd_buffer_device(cmd) : NULL;
+   if (!dev || !local || !words || !dev->gen1_native_rq ||
+       !dev->gen1_rq_instances || !dev->gen1_rq_compact_state)
+      return false;
+
+   uint32_t ctx[28] = {0, 0, 0x60000070, 0x280000, 0, 0, 0, 0, 0, 64, 1, 1,
+                       0, 0, 1, 1, 0, 0x6f, 0, 0, 0x2f8000, 0, 0, 0, 0, 0,
+                       0x00400040, 0x7fff0005};
+#define HK_RQ_PAIR(a, b) ((uint64_t)ctx[a] | (uint64_t)ctx[b] << 32)
+   uint64_t t[HK_GEN1_RQ_APPLE_WORDS];
+   memcpy(t, dev->gen1_rq_uniforms, sizeof(t));
+   if (t[3] != HK_RQ_PAIR(8, 9) || t[4] != HK_RQ_PAIR(10, 11) ||
+       t[5] != HK_RQ_PAIR(26, 27) || t[7] != HK_RQ_PAIR(14, 15) ||
+       t[11] != HK_RQ_PAIR(16, 17) ||
+       t[12] != (UINT64_C(0x316000) | UINT64_C(0x316000) << 32) ||
+       t[13] != UINT64_C(0x0028000060000070) || t[14] != ctx[20])
+      return false;
+
+   if (!agx_rt_compute_gen1_context_local(ctx, local[0], local[1], local[2]))
+      return false;
+   const uint64_t packed = hk_gen1_ray_query_scs_layout_for(dev, false);
+   struct agx_scs_layout_gen2 scs;
+   if (!agx_scs_layout_gen1_init(packed, &scs))
+      return false;
+   const uint64_t state = hk_gen1_query_state(cmd, &scs);
+   const uint64_t table = hk_gen1_upload_as_table(cmd);
+   if (!state || !table)
+      return false;
+   for (unsigned i = 0; i < HK_GEN1_RQ_APPLE_WORDS; ++i) {
+      if (t[i] >= HK_GEN1_RQ_LEGACY_STATE_BASE &&
+          t[i] < HK_GEN1_RQ_LEGACY_STATE_END)
+         t[i] = state + (t[i] - HK_GEN1_RQ_LEGACY_STATE_BASE);
+   }
+   if (t[6] != state + 0x40000 || t[18] != state + 0x4000)
+      return false;
+   t[3] = HK_RQ_PAIR(8, 9);
+   t[4] = HK_RQ_PAIR(10, 11);
+   t[5] = HK_RQ_PAIR(26, 27);
+   t[8] = table;
+   t[12] = (uint64_t)scs.end[6] | (uint64_t)scs.end[11] << 32;
+   t[13] = packed;
+   t[14] = scs.end[5];
+#undef HK_RQ_PAIR
+   static const uint8_t zero[] = {0, 1, 2, 9, 10, 15, 16, 17, 19, 20};
+   for (unsigned i = 0; i < ARRAY_SIZE(zero); ++i) {
+      if (t[zero[i]])
+         return false;
+   }
+   memcpy(words, t, sizeof(t));
    hk_cmd_buffer_retain_bo(cmd, dev->gen1_rq_code);
    hk_cmd_buffer_retain_bo(cmd, dev->gen1_rq_ift);
    return true;

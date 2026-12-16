@@ -1873,7 +1873,18 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return false;
    }
 
-   if(s->b.info.uses_ray_traversal && hk_cmd_buffer_device(cmd)->gen1_native_rq) {
+   if (s->b.info.uses_ray_traversal && s->info.isim_compute) {
+      /* Apple-compiled ray tracing: hk_isim_compute_ranges() put the runtime
+       * words in the kernel's own pointer table. Only the kick is left: the
+       * compact SCS layout and the runtime's intersection programs. */
+      if (!cs || !dev->gen1_native_rq || !dev->gen1_rq_instances ||
+          (cs->gen1_native_rq && !cs->gen1_native_rq_compact)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return false;
+      }
+      cs->gen1_native_rq = true;
+      cs->gen1_native_rq_compact = true;
+   } else if(s->b.info.uses_ray_traversal && hk_cmd_buffer_device(cmd)->gen1_native_rq) {
       struct hk_device *dev=hk_cmd_buffer_device(cmd);
       if((internal_graphics && !dev->gen1_native_graphics_rq) ||
          range_count>=HK_G17P_COMPUTE_MAX_RANGES) {

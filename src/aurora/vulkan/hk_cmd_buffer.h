@@ -7853,6 +7853,11 @@ bool hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
                                    unsigned context_words, bool profile,
                                    bool candidates,
                                    struct agx3_ioto_uniform_range *range);
+/* The runtime words an Apple-compiled GEN1 ray-tracing compute kernel reads
+ * at the head of its pointer table (hk_gen1_query_state.c). */
+#define HK_GEN1_RQ_APPLE_WORDS 21u
+bool hk_gen1_rq_apple_words(struct hk_cmd_buffer *cmd, const uint16_t local[3],
+                            uint64_t words[HK_GEN1_RQ_APPLE_WORDS]);
 
 void hk_g17p_prewarm_linked_compute_shader(struct hk_device *dev,
                                             struct hk_shader *s,
