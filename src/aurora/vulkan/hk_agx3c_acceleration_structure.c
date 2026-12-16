@@ -355,6 +355,38 @@ hk_m5_as_buffer_bound(struct hk_device *dev, struct vk_buffer *buffer)
    simple_mtx_unlock(&dev->m5_as_lock);
 }
 
+/* The M5 AS ID of the structure whose VkDeviceAddress is address, as Apple's
+ * RIA3 code takes it: intersect.ray loads u64(table + 16 * ID), masks it with
+ * 0x0000fffffffffc00 and reads the root bounds at +80..+100 of that base
+ * (tests/metal/native/rt_layout.md, "g17s"). The table entry is the image
+ * address aligned up to 1024 bytes, so only a 1024-byte aligned structure has
+ * its image at its entry: any other one, and one still waiting for its buffer
+ * (a zero entry), gets UINT32_MAX. 0 if no published structure starts at
+ * address. */
+uint32_t
+hk_m5_as_id_at(struct hk_device *dev, uint64_t address)
+{
+   uint32_t id = 0;
+   if (!dev->m5_native_as || !address)
+      return 0;
+   simple_mtx_lock(&dev->m5_as_lock);
+   uint32_t index = 0;
+   util_dynarray_foreach(&dev->m5_ases, struct vk_acceleration_structure *, p) {
+      ++index;
+      if (*p && (*p)->driver_resource_id == index &&
+          vk_acceleration_structure_get_va(*p) == address) {
+         id = address % 1024 ? UINT32_MAX : index;
+         break;
+      }
+   }
+   util_dynarray_foreach(&dev->m5_pending_as_ids, uint32_t, pending) {
+      if (id && *pending == id)
+         id = UINT32_MAX;
+   }
+   simple_mtx_unlock(&dev->m5_as_lock);
+   return id;
+}
+
 static uint64_t
 hk_m5_upload_as_table_count(struct hk_cmd_buffer *cmd, unsigned *table_count)
 {
