@@ -222,7 +222,8 @@ struct hk_isim_heaps {
    /* CPU copy of the sampler heap, reserved entries included. */
    uint8_t *sampler_shadow;
    uint64_t textures_va, samplers_va;
-   uint32_t texture_binding, sampler_binding, texture_count, sampler_count;
+   uint32_t texture_binding, sampler_binding, compare_binding;
+   uint32_t texture_count, sampler_count;
    /* Highest sampler element written with a sampler, under lock. */
    uint32_t sampler_high;
    /* Set when a write the mirror cannot follow touched a mirrored element (a
