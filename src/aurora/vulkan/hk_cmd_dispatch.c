@@ -1482,8 +1482,8 @@ hk_g17p_compute_uniform_ranges(
                                s->info.agx3_indexed_sampler_valid)))
       return false;
 
-   if (unlikely(s->info.isim_siri_blur))
-      return hk_isim_siri_ranges(cmd, ranges, range_count);
+   if (unlikely(s->info.isim_compute))
+      return hk_isim_compute_ranges(cmd, s, ranges, range_count);
 
    /* Ordinary compute pipelines, including meta, publish their uniform DMA
     * spans here on chips with direct compute uniform DMA (native AGX3 and
@@ -1766,7 +1766,7 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                              kind == AGX3_G17P_GRID_HELPER_LDSHDR_F1);
    const bool cache_eligible =
       !internal_graphics && !s->b.info.uses_ray_traversal &&
-      !s->info.isim_siri_blur &&
+      !s->info.isim_compute &&
       kind != AGX3_G17P_GRID_HELPER_LDSHDR_F1 &&
       cmd->state.cs.descriptors.push_dirty == 0;
    struct hk_g17p_compute_launch_cache *cache = &cmd->g17p_cs_cache;

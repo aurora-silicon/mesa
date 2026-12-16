@@ -3,107 +3,481 @@
  * SPDX-License-Identifier: MIT
  *
  * Private native compute import, included after the shader lifecycle helpers.
- * The accepted .text is the complete Apple-compiled SiriBlur shader. Both its
- * constant program and main are authenticated before executable allocation.
+ * The ISC1 recipe comes from tests/metal/native/compute.py, which derives it
+ * from Apple's compute metadata. Decode it field by field, check every limit
+ * again, and bind the executable to the recipe's BLAKE3 digest before any
+ * allocation. Each pipeline variant fixes its threadgroup size and the
+ * lengths of its dynamic threadgroup arguments.
  */
-PUBLIC VkResult
-isim_create_siri_blur(VkDevice device, const void *text, size_t size,
-                      const uint32_t local[3], VkPipeline *out);
+#include "hk_isim_compute_abi.h"
+
+static_assert(ISIM_CS_LIVE_WORDS == AGX3_CPROG_INPUT_WORDS, "live input words");
+
+struct isim_cs_reader {
+   const uint8_t *p;
+   size_t left;
+};
+
+static const uint8_t *
+isim_cs_take(struct isim_cs_reader *r, size_t n)
+{
+   if (n > r->left)
+      return NULL;
+   const uint8_t *p = r->p;
+   r->p += n;
+   r->left -= n;
+   return p;
+}
+
+static uint16_t
+isim_cs_u16(const uint8_t *p)
+{
+   return p[0] | (uint16_t)p[1] << 8;
+}
+
+static uint32_t
+isim_cs_u32(const uint8_t *p)
+{
+   return isim_cs_u16(p) | (uint32_t)isim_cs_u16(p + 2) << 16;
+}
+
+static uint64_t
+isim_cs_u64(const uint8_t *p)
+{
+   return isim_cs_u32(p) | (uint64_t)isim_cs_u32(p + 4) << 32;
+}
+
+static bool
+isim_cs_reserve(uint8_t used[512], unsigned limit, unsigned start, unsigned count)
+{
+   if (!count || ((start | count) & 1) || start + count > limit)
+      return false;
+   for (unsigned i = start; i < start + count; i++) {
+      if (used[i])
+         return false;
+      used[i] = 1;
+   }
+   return true;
+}
+
+static bool
+isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
+                    struct isim_compute *c)
+{
+   const char *name = chip == AGX_CHIP_G15S ? "g15s" :
+                      chip == AGX_CHIP_G16G ? "g16g" :
+                      chip == AGX_CHIP_G17P ? "g17p" :
+                      chip == AGX_CHIP_G17S ? "g17s" : NULL;
+   struct isim_cs_reader r = {blob, len};
+   const uint8_t *h = isim_cs_take(&r, 94);
+   if (!name || !h || memcmp(h, "ISC1", 4) || memcmp(h + 4, name, 4))
+      return false;
+
+   memcpy(c->digest, h + 8, 32);
+   c->size = isim_cs_u32(h + 40);
+   c->entry = isim_cs_u32(h + 44);
+   c->pre_size = isim_cs_u32(h + 48);
+   c->scratch = isim_cs_u32(h + 52);
+   c->pre_scratch = isim_cs_u32(h + 56);
+   c->shared = isim_cs_u32(h + 60);
+   c->gprs = isim_cs_u16(h + 64);
+   c->staging = isim_cs_u16(h + 66);
+   c->pre_gprs = isim_cs_u16(h + 68);
+   c->pre_staging = isim_cs_u16(h + 70);
+   c->uniforms = isim_cs_u16(h + 72);
+   c->max_threads = isim_cs_u16(h + 74);
+   c->table_start = isim_cs_u16(h + 76);
+   c->table_bytes = isim_cs_u16(h + 78);
+   c->block_bytes = isim_cs_u16(h + 80);
+   c->flags = h[84];
+   c->nbuf = h[85];
+   c->ntex = h[86];
+   c->nsmp = h[87];
+   c->nword = h[88];
+   c->nlive = h[89];
+   c->nptr = h[90];
+   c->nrange = h[91];
+   c->nconst = h[92];
+   c->ntg = h[93];
+
+   if (isim_cs_u16(h + 82) || !c->size || c->size > (1u << 20) ||
+       ((c->size | c->entry | c->pre_size | c->uniforms) & 1) ||
+       c->entry >= c->size || c->pre_size > c->entry ||
+       !c->entry != !c->pre_size || !c->pre_size != !c->pre_gprs ||
+       !c->gprs || c->gprs > 256 || c->pre_gprs > 256 || c->uniforms > 512 ||
+       (c->scratch & 3) || c->scratch > 262140 || c->pre_scratch > 4096 ||
+       c->shared > 32768 || !c->max_threads || c->max_threads > 1024 ||
+       c->max_threads > agx_occupancy_for_register_count(c->gprs).max_threads ||
+       (c->flags & ~0xf) || c->nbuf > 31 || c->ntex > ISIM_CS_MAX_WORDS ||
+       c->nsmp > 16 || c->nword > 16 ||
+       c->nsmp + c->nword > ISIM_CS_MAX_SAMPLERS ||
+       c->nptr > ISIM_CS_MAX_POINTERS || c->nrange > ISIM_CS_MAX_RANGES ||
+       c->nconst > 31 || c->ntg > 31 || (c->table_bytes & 7) ||
+       (c->block_bytes & 3) || c->block_bytes > 1024)
+      return false;
+
+   const uint8_t *p = isim_cs_take(&r, 2 * (c->nbuf + c->ntex));
+   if (!p)
+      return false;
+   for (unsigned i = 0; i < c->nbuf; i++) {
+      c->buffers[i] = (struct isim_compute_resource){p[2 * i], p[2 * i + 1]};
+      if (c->buffers[i].slot >= 31 || (i && c->buffers[i].slot <= c->buffers[i - 1].slot) ||
+          !(c->buffers[i].access & ISIM_CS_ACCESS_READ) || (c->buffers[i].access & ~7))
+         return false;
+      c->nbounds += !!(c->buffers[i].access & ISIM_CS_ACCESS_BOUNDS);
+   }
+   p += 2 * c->nbuf;
+   for (unsigned i = 0; i < c->ntex; i++) {
+      c->textures[i] = (struct isim_compute_resource){p[2 * i], p[2 * i + 1]};
+      if (c->textures[i].slot >= 128 || (i && c->textures[i].slot <= c->textures[i - 1].slot) ||
+          !c->textures[i].access || c->textures[i].access > 3)
+         return false;
+   }
+   if (!(p = isim_cs_take(&r, c->nsmp)))
+      return false;
+   for (unsigned i = 0; i < c->nsmp; i++) {
+      c->samplers[i] = p[i];
+      if (p[i] >= 16 || (i && p[i] <= p[i - 1]))
+         return false;
+   }
+   c->words = c->nbuf + c->nbounds + c->ntex + c->nsmp;
+   if (c->words > ISIM_CS_MAX_WORDS || !(p = isim_cs_take(&r, 8 * c->nword)))
+      return false;
+   for (unsigned i = 0; i < c->nword; i++)
+      c->constexprs[i] = isim_cs_u64(p + 8 * i);
+   if (!(p = isim_cs_take(&r, 2 * c->nlive)))
+      return false;
+   for (unsigned i = 0; i < c->nlive; i++) {
+      const unsigned half = isim_cs_u16(p + 2 * i);
+      if (half >= c->uniforms || (i && half <= isim_cs_u16(p + 2 * i - 2)))
+         return false;
+      c->live[half / 64] |= BITFIELD64_BIT(half % 64);
+   }
+
+   uint8_t used[512] = {0};
+   if (c->table_bytes && !isim_cs_reserve(used, c->uniforms, c->table_start,
+                                          c->table_bytes / 2))
+      return false;
+   if (!c->table_bytes && (c->table_start || c->nptr))
+      return false;
+   bool written = false;
+   for (unsigned i = 0; i < c->ntex; i++)
+      written |= !!(c->textures[i].access & ISIM_CS_ACCESS_WRITE);
+   for (unsigned i = 0; i < c->nptr; i++) {
+      if (!(p = isim_cs_take(&r, 4)))
+         return false;
+      struct isim_compute_pointer *e = &c->pointers[i];
+      *e = (struct isim_compute_pointer){p[0], p[3], isim_cs_u16(p + 1)};
+      const struct isim_compute_resource *b = isim_cs_buffer(c, e->source);
+      bool ok;
+      switch (e->source) {
+      case ISIM_CS_GRID_A:
+      case ISIM_CS_GRID_B:
+      case ISIM_CS_DIVIDE:
+         ok = !e->flags;
+         break;
+      case ISIM_CS_TEXTURES:
+         ok = !e->flags && c->ntex;
+         break;
+      case ISIM_CS_IMAGES:
+         ok = e->flags == 1 && written;
+         break;
+      case ISIM_CS_SAMPLERS:
+         ok = !e->flags && c->nsmp + c->nword;
+         break;
+      default:
+         ok = b && e->flags == !!(b->access & ISIM_CS_ACCESS_WRITE);
+         break;
+      }
+      if (!ok || (e->offset & 7) || e->offset + 8 > c->table_bytes)
+         return false;
+      for (unsigned j = 0; j < i; j++) {
+         if (c->pointers[j].offset == e->offset || c->pointers[j].source == e->source)
+            return false;
+      }
+   }
+
+   for (unsigned i = 0; i < c->nrange; i++) {
+      if (!(p = isim_cs_take(&r, 10)))
+         return false;
+      struct isim_compute_range *e = &c->ranges[i];
+      *e = (struct isim_compute_range){
+         .kind = p[0], .source = p[1], .start = isim_cs_u16(p + 2),
+         .count = isim_cs_u16(p + 4), .offset = isim_cs_u32(p + 6),
+      };
+      if (!isim_cs_reserve(used, c->uniforms, e->start, e->count))
+         return false;
+      if (e->kind == ISIM_CS_RANGE_LITERAL) {
+         const unsigned n = 2 * e->count;
+         if (e->source || e->offset || c->literal_bytes + n > sizeof(c->literals) ||
+             !(p = isim_cs_take(&r, n)))
+            return false;
+         memcpy(c->literals + c->literal_bytes, p, n);
+         e->offset = c->literal_bytes;
+         c->literal_bytes += n;
+      } else if (e->kind == ISIM_CS_RANGE_LOAD) {
+         const struct isim_compute_resource *b = isim_cs_buffer(c, e->source);
+         if ((e->offset & 3) || e->offset > (1u << 30) ||
+             !(e->source == ISIM_CS_GRID_A || e->source == ISIM_CS_GRID_B ||
+               (b && (b->access & ISIM_CS_ACCESS_BOUNDS))))
+            return false;
+      } else if (e->kind != ISIM_CS_RANGE_CONSTANTS || e->source ||
+                 e->offset + 2 * e->count > c->block_bytes) {
+         return false;
+      }
+   }
+   if (c->nrange + !!c->table_bytes > ISIM_CS_MAX_RANGES)
+      return false;
+   for (unsigned i = 0; i < c->uniforms; i++) {
+      if ((c->live[i / 64] & BITFIELD64_BIT(i % 64)) && !used[i])
+         return false;
+   }
+
+   for (unsigned i = 0; i < c->nconst; i++) {
+      if (!(p = isim_cs_take(&r, 4)))
+         return false;
+      struct isim_compute_constant *e = &c->constants[i];
+      *e = (struct isim_compute_constant){p[0], p[1], isim_cs_u16(p + 2)};
+      if (e->type != ISIM_CS_LOCAL_ARGUMENT_OFFSET || e->index >= 31 ||
+          (e->offset & 3) || e->offset + 4 > c->block_bytes)
+         return false;
+   }
+   if (!(p = isim_cs_take(&r, c->ntg)) || r.left)
+      return false;
+   for (unsigned i = 0; i < c->ntg; i++) {
+      c->threadgroups[i] = p[i];
+      if (p[i] >= 31 || (i && p[i] <= p[i - 1]))
+         return false;
+   }
+   for (unsigned i = 0; i < c->nconst; i++) {
+      if (!memchr(c->threadgroups, c->constants[i].index, c->ntg))
+         return false;
+   }
+   bool block = false;
+   for (unsigned i = 0; i < c->nrange; i++)
+      block |= c->ranges[i].kind == ISIM_CS_RANGE_CONSTANTS;
+   return block == !!c->block_bytes;
+}
+
+/* Variants are few. Keep their recipes for the lifetime of the ICD. */
+static struct isim_compute *isim_compute_rows[4096];
+static unsigned isim_compute_count;
+static simple_mtx_t isim_compute_lock = SIMPLE_MTX_INITIALIZER;
+
+const struct isim_compute *
+isim_compute_for(unsigned id)
+{
+   if (!id || id > ARRAY_SIZE(isim_compute_rows))
+      return NULL;
+   simple_mtx_lock(&isim_compute_lock);
+   const struct isim_compute *c = id <= isim_compute_count ? isim_compute_rows[id - 1] : NULL;
+   simple_mtx_unlock(&isim_compute_lock);
+   return c;
+}
+
+static unsigned
+isim_register_compute(struct isim_compute *c)
+{
+   unsigned id = 0;
+   simple_mtx_lock(&isim_compute_lock);
+   for (unsigned i = 0; i < isim_compute_count; i++) {
+      if (!memcmp(isim_compute_rows[i], c, sizeof(*c))) {
+         id = i + 1;
+         break;
+      }
+   }
+   if (!id && isim_compute_count < ARRAY_SIZE(isim_compute_rows)) {
+      struct isim_compute *row = malloc(sizeof(*row));
+      if (row) {
+         memcpy(row, c, sizeof(*row));
+         isim_compute_rows[isim_compute_count++] = row;
+         id = isim_compute_count;
+      }
+   }
+   simple_mtx_unlock(&isim_compute_lock);
+   return id;
+}
 
 PUBLIC VkResult
-isim_create_siri_blur(VkDevice device, const void *text, size_t size,
-                      const uint32_t local[3], VkPipeline *out)
+isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
+                    const void *text, size_t size, const uint32_t local[3],
+                    const uint32_t *lengths, uint32_t length_count,
+                    VkPipeline *out);
+
+PUBLIC VkResult
+isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
+                    const void *text, size_t size, const uint32_t local[3],
+                    const uint32_t *lengths, uint32_t length_count,
+                    VkPipeline *out)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
    const enum agx_chip chip = dev->dev.chip;
-   const bool m5 = chip == AGX_CHIP_G17S;
-   const char *expected = m5
-      ? "c307da208ec1335de33a82f2976afa577db2e329f380b361abc494f524134360"
-      : "84eccd41b1d66e5e238d20765c5e40bf00cda5a6503af27700b294f42a7df39e";
-   if (dev->vk.shader_ops != &hk_device_shader_ops || !text || !local ||
-       !out || size != (m5 ? 888 : 848) ||
-       (!m5 && chip != AGX_CHIP_G15S && chip != AGX_CHIP_G16G &&
-        chip != AGX_CHIP_G17P))
+   if (dev->vk.shader_ops != &hk_device_shader_ops || !recipe || !text ||
+       !local || !out || (length_count && !lengths))
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+
+   struct isim_compute *c = calloc(1, sizeof(*c));
+   if (!c)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   VkResult result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   void *owned = NULL;
+   if (!isim_decode_compute(chip, recipe, recipe_size, c) || size != c->size ||
+       length_count != c->ntg)
+      goto out;
+
+   /* Authenticate a private copy, never memory the caller can change. */
+   owned = malloc(size);
+   if (!owned) {
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      goto out;
+   }
+   memcpy(owned, text, size);
+   blake3_hash digest;
+   _mesa_blake3_compute(owned, size, digest);
+   if (memcmp(digest, c->digest, sizeof(digest)))
+      goto out;
 
    const struct vk_properties *limits = &dev->vk.physical->properties;
    uint64_t threads = 1;
    for (unsigned i = 0; i < 3; ++i) {
       if (!local[i] || local[i] > limits->maxComputeWorkGroupSize[i])
-         return VK_ERROR_FEATURE_NOT_PRESENT;
+         goto unsupported;
       threads *= local[i];
    }
-   if (threads > limits->maxComputeWorkGroupInvocations)
-      return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (threads > c->max_threads || threads > limits->maxComputeWorkGroupInvocations)
+      goto unsupported;
 
-   uint8_t owned[888];
-   memcpy(owned, text, size);
-   blake3_hash digest;
-   char hex[BLAKE3_HEX_LEN];
-   _mesa_blake3_compute(owned, size, digest);
-   _mesa_blake3_format(hex, digest);
-   if (strcmp(hex, expected))
-      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   /* Static memory first, then each argument in index order, as the
+    * runtime sizes it (Memory::bytes): 16-byte aligned lengths. */
+   uint32_t shared = ALIGN_POT(c->shared, 16);
+   for (unsigned i = 0; i < c->ntg; i++) {
+      if (lengths[i] & 15 || lengths[i] > 32768)
+         goto unsupported;
+      c->tg_offset[c->threadgroups[i]] = shared;
+      shared += lengths[i];
+   }
+   c->shared_total = shared;
+   if (shared > limits->maxComputeSharedMemorySize)
+      goto unsupported;
+
+   const unsigned id = isim_register_compute(c);
+   if (!id) {
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      goto out;
+   }
 
    const mesa_shader_stage stage = MESA_SHADER_COMPUTE;
    struct hk_api_shader *obj = vk_shader_zalloc(
       &dev->vk, &hk_shader_ops, stage, NULL, hk_api_shader_size(stage, 0));
-   if (!obj)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (!obj) {
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      goto out;
+   }
 
+   bool reads = false, storage = false;
+   for (unsigned i = 0; i < c->ntex; i++) {
+      reads |= !!(c->textures[i].access & ISIM_CS_ACCESS_READ);
+      storage |= c->textures[i].access == (ISIM_CS_ACCESS_READ | ISIM_CS_ACCESS_WRITE);
+   }
    struct hk_shader *s = &obj->variants[0];
    s->info = (struct hk_shader_info){
-      .stage = stage, .set_count = 2, .isim_siri_blur = true,
-      .reads_external_memory = true, .writes_external_memory = true,
-      .reads_images = true, .reads_storage_images = true, .writes_images = true,
-      .agx3_root_reads = HK_ROOT_READS_PUSH, .agx3_push_read_dwords = 0xfff,
+      .stage = stage, .set_count = 2, .isim_compute = id,
+      .reads_external_memory = true,
+      .writes_external_memory = !!(c->flags & ISIM_CS_FLAG_WRITES),
+      .reads_images = reads, .reads_storage_images = storage,
+      .writes_images = !!(c->flags & ISIM_CS_FLAG_WRITES_IMAGES),
+      .agx3_root_reads = HK_ROOT_READS_PUSH,
+      .agx3_push_read_dwords = c->words == 32 ? UINT64_MAX
+                                              : BITFIELD64_MASK(2 * c->words),
    };
    s->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
    s->b.info = (struct agx_shader_info){
       .stage = stage, .workgroup_size = {local[0], local[1], local[2]},
-      .binary_size = size, .main_offset = 448, .main_size = size - 448,
-      .nr_gprs = 24, .agx3_staging_known = true, .agx3_staging_halfs = 40,
-      .push_count = 48,
-      .has_preamble = true, .preamble_size = m5 ? 432 : 430,
-      .nr_preamble_gprs = m5 ? 18 : 16, .agx3_preamble_staging_known = true,
-      .agx3_preamble_staging_halfs = 0,
-      .agx3_preamble_uniform_inputs = true, .agx3_preamble_tps_inputs = true,
+      .binary_size = size, .main_offset = c->entry, .main_size = size - c->entry,
+      .nr_gprs = c->gprs, .scratch_size = c->scratch,
+      .agx3_staging_known = true, .agx3_staging_halfs = c->staging,
+      .push_count = c->uniforms, .local_size = shared,
+      .uses_matrix16 = !!(c->flags & ISIM_CS_FLAG_MATRIX),
    };
-
-   /* GPU_METADATA live-in halves u0..3 and u12..19. The loader copies
-    * these into consecutive TPS slots, starting at half 8. */
-   const uint64_t live[AGX3_CPROG_INPUT_WORDS] = {UINT64_C(0xff00f)};
-   VkResult result = hk_init_link_ht(s, stage);
+   result = hk_init_link_ht(s, stage);
    if (result != VK_SUCCESS)
       goto fail;
-   if (!agx3_cprog_inputs_init(live, &s->b.info.agx3_preamble_inputs)) {
-      result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
-      goto fail;
+   if (c->pre_size) {
+      struct agx_shader_info *i = &s->b.info;
+      bool any = false;
+      for (unsigned w = 0; w < ISIM_CS_LIVE_WORDS; w++)
+         any |= c->live[w] != 0;
+      i->has_preamble = true;
+      i->preamble_size = c->pre_size;
+      i->nr_preamble_gprs = c->pre_gprs;
+      i->agx3_preamble_staging_known = true;
+      i->agx3_preamble_staging_halfs = c->pre_staging;
+      i->agx3_preamble_uniform_inputs = i->agx3_preamble_tps_inputs = any;
+      if (!agx3_cprog_inputs_init(c->live, &i->agx3_preamble_inputs)) {
+         result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+         goto fail;
+      }
+      i->preamble_scratch_size =
+         MAX2(c->pre_scratch, i->agx3_preamble_inputs.storage_bytes);
+      if (!hk_agx3_compute_cprog_supported(chip, agx_dev_native_compute_preamble(&dev->dev),
+                                           stage, &s->info, i, 1u << 16)) {
+         result = VK_ERROR_FEATURE_NOT_PRESENT;
+         goto fail;
+      }
    }
-   s->b.info.preamble_scratch_size = s->b.info.agx3_preamble_inputs.storage_bytes;
-   if (!hk_agx3_compute_cprog_supported(chip, agx_dev_native_compute_preamble(&dev->dev),
-                                        stage, &s->info, &s->b.info, 1u << 16)) {
-      result = VK_ERROR_FEATURE_NOT_PRESENT;
-      goto fail;
-   }
-   s->b.binary = malloc(size);
-   if (!s->b.binary) {
-      result = VK_ERROR_OUT_OF_HOST_MEMORY;
-      goto fail;
-   }
-   memcpy(s->b.binary, owned, size);
+   s->b.binary = owned;
+   owned = NULL;
    s->code_ptr = s->b.binary;
    s->code_size = size;
    result = hk_upload_shader(dev, s);
    if (result != VK_SUCCESS)
       goto fail;
    s->compiled = true;
-   vk_shader_init_cache_obj(&dev->vk, &obj->vk, digest, sizeof(digest));
+   /* Variants of one kernel differ in shape and memory, not in code. */
+   struct mesa_blake3 key_ctx;
+   blake3_hash key;
+   _mesa_blake3_init(&key_ctx);
+   _mesa_blake3_update(&key_ctx, digest, sizeof(digest));
+   _mesa_blake3_update(&key_ctx, local, 3 * sizeof(local[0]));
+   _mesa_blake3_update(&key_ctx, &id, sizeof(id));
+   _mesa_blake3_final(&key_ctx, key);
+   vk_shader_init_cache_obj(&dev->vk, &obj->vk, key, sizeof(key));
    result = vk_create_imported_compute_pipeline(&dev->vk, &obj->vk, out);
    vk_shader_unref(&dev->vk, &obj->vk);
-   return result;
+   goto out;
 
 fail:
    hk_api_shader_destroy(&dev->vk, &obj->vk, NULL);
+   goto out;
+unsupported:
+   result = VK_ERROR_FEATURE_NOT_PRESENT;
+out:
+   free(owned);
+   free(c);
    return result;
+}
+
+/* Metal dispatchThreads: an exact grid, with partial threadgroups at its far
+ * edges. The launch tables take the grid from here, not from the rounded
+ * group count. */
+PUBLIC void
+isim_cmd_dispatch_threads(VkCommandBuffer commandBuffer, uint32_t x, uint32_t y,
+                          uint32_t z);
+
+PUBLIC void
+isim_cmd_dispatch_threads(VkCommandBuffer commandBuffer, uint32_t x, uint32_t y,
+                          uint32_t z)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_api_shader *shader = cmd->state.cs.shader;
+   if (!shader || !shader->variants[0].info.isim_compute || !x || !y || !z) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+   cmd->state.cs.isim_threads[0] = x;
+   cmd->state.cs.isim_threads[1] = y;
+   cmd->state.cs.isim_threads[2] = z;
+   cmd->state.cs.isim_threads_valid = true;
+   hk_cmd_dispatch_unaligned(commandBuffer, x, y, z);
+   cmd->state.cs.isim_threads_valid = false;
 }
