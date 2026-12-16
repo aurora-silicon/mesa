@@ -19,7 +19,22 @@ enum hk_isim_range_kind {
     * hk_g17p_launch::descriptor_B): the elements every PerVertex buffer of
     * record VERTEX holds. */
    HK_ISIM_RANGE_VERTEX_COUNT = 4,
+   /* An attribute-stride load (ISIM_LOAD_ATTRIBUTE_STRIDE, the load index in
+    * hk_g17p_launch::descriptor_B): the bound stride of each dense vertex
+    * binding it names. */
+   HK_ISIM_RANGE_ATTRIBUTE_STRIDE = 5,
 };
+
+/* The stride a draw binds for dense vertex binding b: its Vulkan binding
+ * stride, dynamic state the runtime binds for a layout of
+ * MTLBufferLayoutStrideDynamic (vkCmdBindVertexBuffers2), at most 16 bits.
+ * hk_flush_vertex_attribs_root() mirrors the strides of an iSim vertex
+ * stage's buffers into the root, so a change relaunches its program. */
+static inline uint32_t
+isim_bind_stride(const struct hk_cmd_buffer *cmd, unsigned b)
+{
+   return cmd->vk.dynamic_graphics_state.vi_binding_strides[b];
+}
 
 /* Upload size bytes for the recording, or reuse the upload made under the
  * same tag while its bytes are unchanged. Every upload keeps its bytes until
@@ -241,13 +256,34 @@ isim_range_address(struct hk_cmd_buffer *cmd, const struct hk_shader *shader,
          return 0;
       for (unsigned k = 0; k < v.count; ++k) {
          const struct hk_addr_range *buf = &vb[v.bindings[k]];
+         const uint32_t stride = v.strides[k] == ISIM_VERTEX_BIND_STRIDE
+                                    ? isim_bind_stride(cmd, v.bindings[k])
+                                    : v.strides[k];
          if (!buf->addr || !buf->range)
             return 0;
-         if (v.strides[k])
+         if (stride)
             elements = MIN2(elements, DIV_ROUND_UP(MIN2(buf->range, UINT32_MAX),
-                                                   v.strides[k]));
+                                                   stride));
       }
       return isim_upload_cached(cmd, op, &elements, sizeof(elements), 4);
+   }
+   case HK_ISIM_RANGE_ATTRIBUTE_STRIDE: {
+      /* Apple's AttributeStride words: the bound stride of each dense vertex
+       * binding the literal names, 0 for byte 255. The upload is reused
+       * while the strides are unchanged. */
+      const struct isim_load *op = arg < p->load_count ? &p->loads[arg] : NULL;
+      const unsigned n = op ? op->count / 2 : 0;
+      uint32_t words[64];
+      if (fs || shader->info.stage != MESA_SHADER_VERTEX || !op ||
+          op->binding != ISIM_LOAD_ATTRIBUTE_STRIDE || !n || n > ARRAY_SIZE(words))
+         return 0;
+      for (unsigned k = 0; k < n; ++k) {
+         const unsigned b = op->literal[k];
+         if (b != 255 && (b >= r->buffers || b >= ARRAY_SIZE(gfx->vb)))
+            return 0;
+         words[k] = b == 255 ? 0 : isim_bind_stride(cmd, b);
+      }
+      return isim_upload_cached(cmd, op->literal, words, n * sizeof(words[0]), 4);
    }
    default:
       return 0;
@@ -299,7 +335,8 @@ isim_range_aux(struct hk_cmd_buffer *cmd, const struct hk_shader *shader,
  * contents and vertex fetches observe preceding GPU writes at execution.
  * Literals live for the recording (CONSTANT); the pointer table (depth-range
  * table included), the packed clamp, the baseInstance address, texture
- * indices and the vertex count are rebuilt from the draw state (ISIM) and the
+ * indices, the vertex count and attribute strides are rebuilt from the draw
+ * state (ISIM) and the
  * buffer loads follow their vertex buffers (VB) when a recorded launch
  * replays (hk_isim_launch_address()). The blend constant, a pointer table
  * naming the texture or sampler heap, the call record or a pushed buffer, a
@@ -404,6 +441,12 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
          isim_range_aux(cmd, shader, count, HK_ISIM_RANGE_VERTEX_COUNT, 0, j);
          sources[count] = HK_G17P_RANGE_SOURCE_ISIM;
          addr = isim_range_address(cmd, shader, HK_ISIM_RANGE_VERTEX_COUNT, j);
+      } else if (b == ISIM_LOAD_ATTRIBUTE_STRIDE &&
+                 shader->info.stage == MESA_SHADER_VERTEX) {
+         /* The words follow the bound strides, from the draw state. */
+         isim_range_aux(cmd, shader, count, HK_ISIM_RANGE_ATTRIBUTE_STRIDE, 0, j);
+         sources[count] = HK_G17P_RANGE_SOURCE_ISIM;
+         addr = isim_range_address(cmd, shader, HK_ISIM_RANGE_ATTRIBUTE_STRIDE, j);
       } else if (b == ISIM_LOAD_MESH_GRID &&
                  shader->info.stage == MESA_SHADER_MESH && op->count == 4) {
          /* The grid this draw publishes (hk_draw_mesh_native), whole: an
