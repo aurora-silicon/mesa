@@ -53,6 +53,18 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
       uint64_t addr = 0;
       if (b == 255) {
          addr = hk_pool_upload(cmd, op->literal, op->count * 2, 4);
+      } else if (b == ISIM_LOAD_TEXTURE_INDEX) {
+         uint32_t words[64];
+         const unsigned n = op->count / 2;
+         if (n > ARRAY_SIZE(words))
+            return false;
+         for (unsigned k = 0; k < n; ++k) {
+            words[k] = 0;
+            if (op->literal[k] != ISIM_NULL_TEXTURE &&
+                !isim_texture_index(cmd, p->first + op->literal[k], &words[k]))
+               return false;
+         }
+         addr = hk_pool_upload(cmd, words, n * sizeof(words[0]), 4);
       } else if (b == 45 && !fs && op->count == 2 && !op->offset &&
                  cmd->state.gfx.draw_params) {
          /* baseInstance follows firstVertex or vertexOffset. Keep the
