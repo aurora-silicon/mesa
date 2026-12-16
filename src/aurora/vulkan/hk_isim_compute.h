@@ -451,9 +451,9 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
          return false;
    }
    if (c->flags & ISIM_CS_FLAG_IMAGEBLOCK) {
-      /* The launch takes an imageblock or threadgroup memory, not both. */
+      /* Threadgroup memory beside the block keeps its usual layout (CT). */
       if (!(p = isim_cs_take(&r, 1)) || !p[0] || p[0] > ISIM_CS_MAX_IMAGEBLOCK_SAMPLE ||
-          c->shared || c->ntg || linked || (c->flags & ISIM_CS_FLAG_RAY_TRACING))
+          linked || (c->flags & ISIM_CS_FLAG_RAY_TRACING))
          return false;
       c->imageblock = p[0];
    }

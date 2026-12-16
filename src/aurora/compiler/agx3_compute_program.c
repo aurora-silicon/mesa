@@ -37,8 +37,6 @@ agx3_g17p_compute_state_tail(
     * describes its tile: without it the kernel's imageblock stores are lost
     * and its block stores write zeros. */
    if (desc->imageblock_stride_B) {
-      if (desc->threadgroup_memory_size_B)
-         return false;
       const uint32_t aligned_stride =
          ALIGN_POT((uint32_t)desc->imageblock_stride_B, 8u);
       if (aligned_stride > UINT8_MAX)
@@ -48,9 +46,23 @@ agx3_g17p_compute_state_tail(
          .nr_samples = 1,
          .tile_size_px = 32 * 32,
       };
-      if (!agx_ioto_g17p_fragment_speclm_build(&imageblock, staged.bytes,
+      uint8_t block[AGX_IOTO_SPECLM_SIZE];
+      if (!agx_ioto_g17p_fragment_speclm_build(&imageblock, block,
                                                AGX_IOTO_SPECLM_SIZE))
          return false;
+      /* Threadgroup memory beside the block keeps its own SPECLM fields:
+       * the enable (word 2 bit 7) and the byte size (word 2 bits 8-15 and
+       * word 3 bits 0-1, agx_ioto_state_encode_speclm()), none of which the
+       * block's fields (words 1 and 2 bits 0-6) use. The block has storage
+       * of its own: an imageblock-only kernel launches exact with no local
+       * bytes, and Apple's compiler addresses threadgroup memory with or
+       * without a block alike (static memory from 0). */
+      if (desc->threadgroup_memory_size_B) {
+         block[4] |= staged.bytes[4] & 0x80;
+         block[5] = staged.bytes[5];
+         block[6] |= staged.bytes[6] & 0x03;
+      }
+      memcpy(staged.bytes, block, AGX_IOTO_SPECLM_SIZE);
    }
 
    if (!desc->compiler_d_valid ||

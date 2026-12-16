@@ -2691,6 +2691,68 @@ test_compute_imageblock_stride_truncation(void)
    return 0;
 }
 
+/* An imageblock kernel with threadgroup memory (isim CT): the program is the
+ * imageblock-only one with the threadgroup fields of SPECLM added (the enable,
+ * word 2 bit 7, and the size in 64-byte units, word 2 bits 8-15 and word 3
+ * bits 0-1), and nothing else changed. */
+static int
+test_compute_imageblock_threadgroup_memory(void)
+{
+   struct agx3_cdm_direct_template_sources sources;
+   CHECK(agx3_cdm_direct_template_sources_compute(false, false, false, &sources));
+
+   const struct agx3_ioto_uniform_range range = {
+      .start_halfs = 0,
+      .size_halfs = 8,
+      .address = UINT64_C(0x10000020000),
+   };
+   const struct agx3_g17p_compute_program_desc base = {
+      .program_va = UINT64_C(0x100000b0000),
+      .shader_va = UINT64_C(0x10000000100),
+      .uniform_ranges = &range,
+      .uniform_range_count = 1,
+      .shader_binary_size = 96,
+      .nr_gprs = 8,
+      .compiler_d_valid = true,
+      .compiler_d = 32,
+      .launch_sources = sources,
+      .ldshdr_f1 = AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3,
+      .imageblock_stride_B = 4,
+   };
+   struct agx3_g17p_compute_program block, both;
+   memset(&block, 0, sizeof(block));
+   memset(&both, 0, sizeof(both));
+   CHECK(agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &base, &block));
+   struct agx3_g17p_compute_program_desc desc = base;
+   desc.threadgroup_memory_size_B = 1024;
+   CHECK(agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &desc, &both));
+
+   /* The block's own SPECLM (8-byte samples in a 32x32 layout) in the program. */
+   const struct agx_ioto_g17p_imageblock ib = {
+      .sample_size_B = 8, .nr_samples = 1, .tile_size_px = 32 * 32,
+   };
+   uint8_t speclm[AGX_IOTO_SPECLM_SIZE];
+   CHECK(agx_ioto_g17p_fragment_speclm_build(&ib, speclm, sizeof(speclm)));
+   size_t at = SIZE_MAX;
+   for (size_t i = 0; i + sizeof(speclm) <= sizeof(block.bytes); i++) {
+      if (!memcmp(block.bytes + i, speclm, sizeof(speclm))) {
+         CHECK(at == SIZE_MAX);
+         at = i;
+      }
+   }
+   CHECK(at != SIZE_MAX);
+   CHECK(speclm[5] == 0 && !(speclm[4] & 0x80) && !(speclm[6] & 3));
+   for (size_t i = 0; i < sizeof(block.bytes); i++) {
+      if (i == at + 4)
+         CHECK(both.bytes[i] == (block.bytes[i] | 0x80));
+      else if (i == at + 5)
+         CHECK(both.bytes[i] == 1024 / 64);
+      else
+         CHECK(both.bytes[i] == block.bytes[i]);
+   }
+   return 0;
+}
+
 static int
 test_compute_relocation_transactional_guards(void)
 {
@@ -2807,6 +2869,8 @@ main(int argc, char **argv)
          return test_indexed_storage_va_wrap();
       if (strcmp(argv[1], "--check-compute-imageblock") == 0)
          return test_compute_imageblock_stride_truncation();
+      if (strcmp(argv[1], "--check-compute-imageblock-threadgroup") == 0)
+         return test_compute_imageblock_threadgroup_memory();
       if (strcmp(argv[1], "--check-compute-reloc") == 0)
          return test_compute_relocation_transactional_guards();
       fprintf(stderr, "unknown argument: %s\n", argv[1]);
@@ -2833,6 +2897,7 @@ main(int argc, char **argv)
        test_live_set_count_overflow_wrap() || test_root_range_bounds_and_va() ||
        test_rodata_and_blend_va_bounds() || test_indexed_storage_va_wrap() ||
        test_compute_imageblock_stride_truncation() ||
+       test_compute_imageblock_threadgroup_memory() ||
        test_compute_relocation_transactional_guards())
       return 1;
 

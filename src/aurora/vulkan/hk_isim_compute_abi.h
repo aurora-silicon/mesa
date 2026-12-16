@@ -22,10 +22,11 @@
  * dynamic library call record (source 61, ISIM_CS_CALL_RECORD), RT a GEN1
  * ray-tracing kernel (ISIM_CS_FLAG_RAY_TRACING, header rt_driver_bytes), CI a
  * kernel with an imageblock (ISIM_CS_FLAG_IMAGEBLOCK), CU more than 16
- * uniform ranges, the pointer table included (ISIM_CS_MAX_RANGES). The worker
+ * uniform ranges, the pointer table included (ISIM_CS_MAX_RANGES), CT an
+ * imageblock kernel with threadgroup memory (static or arguments). The worker
  * answers only in these forms, or refuses by name (compute.check_accepted).
  * Add a form here in the commit that teaches isim_decode_compute it. */
-#define ISIM_COMPUTE_ACCEPT "ISC1 CH CB CS CA CR RT CF CI CU"
+#define ISIM_COMPUTE_ACCEPT "ISC1 CH CB CS CA CR RT CF CI CU CT"
 
 /* Pointer-table sources the driver fills, besides Metal buffer slots 0..30. */
 enum isim_compute_source {
@@ -113,8 +114,10 @@ enum isim_compute_range_kind {
  * ISIM_CS_MAX_IMAGEBLOCK_SAMPLE bytes. Its lstcol/lldcol address the block
  * by explicit coordinates, as Borealis' own imageblock kernels do, so the
  * launch describes it the same way (agx_shader_info.imageblock_stride: one
- * sample in a 32x32 layout, 32 KiB at most) and with no threadgroup memory
- * beside it, which that launch does not take. */
+ * sample in a 32x32 layout, 32 KiB at most). Threadgroup memory beside it
+ * (CT) is laid out as for any kernel: Apple's compiler addresses it with or
+ * without a block alike (static memory from 0, arguments by
+ * LOCAL_ARGUMENT_OFFSET), and the block has storage of its own. */
 #define ISIM_CS_FLAG_IMAGEBLOCK 128
 #define ISIM_CS_MAX_IMAGEBLOCK_SAMPLE 32
 #define ISIM_CS_MAX_WORDS 32 /* 64-bit push words: the 256-byte window */
