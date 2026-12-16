@@ -39,3 +39,30 @@ struct isim_recipe {
 };
 
 const struct isim_recipe *isim_recipe_for(unsigned id);
+
+/* Tile memory (modern-tile): pixel classes of programmable blending and raster
+ * order groups. Apple's fragment __GPU_METADATA_2 field 1 (recipe release)
+ * lists the classes its loader releases; the fragment's own PIXRELs release
+ * the rest. Borealis' loader (agx_ioto_program_core.c) releases whole colour
+ * partitions (12 << 2c), bit 0 unless the program owns it and bit 1 except in
+ * the Xgc form 0x2f0. A partition of which Apple's loader keeps any class (a
+ * read-only [[color(n)]] keeps one, raster_order_group(n) keeps partition n)
+ * stays wholly with the fragment: the loader then releases a subset of Apple's
+ * mask and the worker (tests/metal/native relocate.pixel_protocol) proves the
+ * fragment releases every other class exactly once. Returns the owned
+ * partitions (agx3_colour_link.colour_classes), 0 for a mask this loader
+ * cannot reproduce. */
+static inline unsigned
+isim_release_partitions(uint16_t release)
+{
+   if ((release & ~0x2ffu) || !(release & 0x200u) ||
+       (!(release & 2u) && release != 0x2f0))
+      return 0;
+   unsigned partitions = 0;
+   for (unsigned c = 0; c < 3; ++c) {
+      const unsigned part = 12u << (2 * c);
+      if ((release & part) != part)
+         partitions |= 1u << c;
+   }
+   return partitions;
+}

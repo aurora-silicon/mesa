@@ -136,7 +136,12 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
    if (fs) {
       s->info.fs.g17p_samples = r->samples;
       i->depth_layout = FRAG_DEPTH_LAYOUT_UNCHANGED;
-      i->agx3_colour_link.colour_classes = r->classes;
+      /* Loader partitions come from Apple's release mask; the written
+       * attachments (classes) may differ (read-only [[color(n)]],
+       * raster_order_group). */
+      i->agx3_colour_link.colour_classes = isim_release_partitions(r->release);
+      if (!i->agx3_colour_link.colour_classes)
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
       i->color_rts_written = r->classes;
       s->info.fs.epilog_key.loc_written = r->classes;
       i->outputs = (uint64_t)r->classes << FRAG_RESULT_DATA0;

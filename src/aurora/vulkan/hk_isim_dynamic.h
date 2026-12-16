@@ -202,9 +202,7 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
    if ((out.samples != 1 && out.samples != 4) || out.buffers > 16 ||
        blob[11] > 1 || out.classes != ((out.masks[0] ? 1 : 0) | (out.masks[1] ? 2 : 0)) ||
        !((out.classes == 0 && out.release == 0) ||
-         (out.classes == 1 && (out.release == 0x2f3 || out.release == 0x2f2 || out.release == 0x2f0)) ||
-         (out.classes == 2 && out.release == 0x2cf) ||
-         (out.classes == 3 && out.release == 0x2c3)))
+         (out.classes && isim_release_partitions(out.release))))
       return false;
    out.packed = blob[11];
 
