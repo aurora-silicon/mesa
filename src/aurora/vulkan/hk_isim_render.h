@@ -203,6 +203,7 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
    s->info.isim_monolithic = true;
    s->info.isim_recipe = id;
    s->info.isim_xgc = fs && r->release == 0x2f0;
+   s->info.isim_owns_pixel = fs && (r->flags & ISIM_RECIPE_OWNS_PIXEL);
    s->info.stage = stage;
    s->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
    s->info.agx3_root_reads = HK_ROOT_READS_VERTEX_INPUT | HK_ROOT_READS_PUSH |
@@ -343,7 +344,7 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * past 1 (L<n>) this driver decodes and honours. The runtime frames this string after every native compile request,
  * so a worker answers only in a form this driver takes, or refuses by name.
  * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
-#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 03 10 11 12 13 20 30 31 38 L2 FZ RC UL"
+#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 03 10 11 12 13 20 30 31 38 L2 FZ RC UL PO"
 static const char isim_recipe_accept_text[] = "isim-accept " ISIM_RECIPE_ACCEPT;
 
 PUBLIC const char *

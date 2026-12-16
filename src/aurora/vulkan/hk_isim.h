@@ -86,6 +86,13 @@
 #define ISIM_RECIPE_PER_SAMPLE         (1u << 5)
 #define ISIM_RECIPE_DISCARD            (1u << 6)
 #define ISIM_RECIPE_BLEND_CONSTANT     (1u << 7)
+/* Owner (q): the fragment owns the gate and every pixel class. Apple's
+ * __GPU_METADATA_2 root field 1 is absent (0): the loader releases nothing,
+ * the fragment opens with one PIXWAIT for the gate and every class and its
+ * final PIXREL releases them (RealityKit's fsRealityPbr, 0x3ff). Record
+ * PIXEL's release is 0 and the driver's loader has no PIXREL. The fragment
+ * writes colour: CORE decodes a fragment stage from its classes. */
+#define ISIM_RECIPE_OWNS_PIXEL         (1u << 9)
 /* Owner (d): depth, stencil and sample state of the fragment. Depth, stencil
  * and coverage updates are fragment work under pixel class 1. */
 #define ISIM_RECIPE_ZS_FLAGS                                                    \
@@ -99,7 +106,8 @@
 /* Owner (d): a recipe has a fragment when it writes colour or its loader
  * releases pixel classes. A depth, stencil or alpha-tested fragment without
  * colour has classes 0 and release 0x2fe (or 0x2ff when it does nothing). */
-#define isim_recipe_fragment(r) ((r)->classes || (r)->release)
+#define isim_recipe_fragment(r)                                                \
+   ((r)->classes || (r)->release || ((r)->flags & ISIM_RECIPE_OWNS_PIXEL))
 
 /* Uniform loads of one native stage: HK_AGX3_G17P_GRAPHICS_MAX_RANGES less
  * the pointer table and the packed vertex clamp (hk_cmd_buffer.c asserts it).

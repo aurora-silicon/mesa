@@ -59,6 +59,9 @@ struct agx3_g17p_graphics_program_desc {
    bool writes_sample_mask;
    /* The imported fragment owns both low pixel classes in addition to RT0. */
    bool owns_pixel_class_1;
+   /* The imported fragment owns the gate and every pixel class: its loader
+    * releases none and has no PIXREL (__GPU_METADATA_2 root field 1 absent). */
+   bool owns_pixel_classes;
    uint8_t colour_classes;
    struct agx_ioto_g17p_imageblock imageblock;
 

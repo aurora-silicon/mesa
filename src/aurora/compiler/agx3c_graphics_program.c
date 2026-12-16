@@ -48,10 +48,13 @@ g17g_graphics_program_generate(
         stage != AGX_IOTO_G17G_PROGRAM_VERTEX &&
         stage != AGX_IOTO_G17G_PROGRAM_FRAGMENT &&
         stage != AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT &&
-        stage != AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT) ||
+        stage != AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT &&
+        stage != AGX_IOTO_G17G_PROGRAM_OWNED_FRAGMENT) ||
        (desc->owns_pixel_class_1 &&
         (stage != AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT ||
          !desc->fragment || desc->colour_classes != 1)) ||
+       (desc->owns_pixel_classes != (stage == AGX_IOTO_G17G_PROGRAM_OWNED_FRAGMENT) ||
+        (desc->owns_pixel_classes && (!desc->fragment || !desc->colour_classes))) ||
        !desc->nr_gprs || desc->nr_gprs > 256 ||
        desc->scratch_size > UINT16_MAX * 4u ||
        !desc->compiler_d_valid ||
@@ -268,6 +271,7 @@ agx3_g17g_graphics_program_generate(
    const enum agx_ioto_g17g_program_stage stage =
       !desc                      ? AGX_IOTO_G17G_PROGRAM_VERTEX
       : !desc->fragment          ? AGX_IOTO_G17G_PROGRAM_VERTEX
+      : desc->owns_pixel_classes ? AGX_IOTO_G17G_PROGRAM_OWNED_FRAGMENT
       : desc->owns_pixel_class_1 ? AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT
       : desc->writes_sample_mask ? AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT
                                  : AGX_IOTO_G17G_PROGRAM_FRAGMENT;
@@ -335,6 +339,7 @@ agx3_g17g_graphics_program_template_generate(
       return false;
    const enum agx_ioto_g17g_program_stage stage =
       !desc->fragment ? AGX_IOTO_G17G_PROGRAM_VERTEX
+      : desc->owns_pixel_classes ? AGX_IOTO_G17G_PROGRAM_OWNED_FRAGMENT
       : desc->owns_pixel_class_1 ? AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT
       : desc->writes_sample_mask ? AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT
                                  : AGX_IOTO_G17G_PROGRAM_FRAGMENT;
@@ -373,7 +378,7 @@ agx3_g17g_vertex_inline_imm_program_generate(
    if (!agx_chip_g17_m5(chip) || !desc || !uniform_halfs || !program ||
        dword_count == 0 || dword_count > AGX3_INLINE_IMM_MAX_DWORDS ||
        desc->fragment || desc->writes_sample_mask || desc->owns_pixel_class_1 ||
-       desc->colour_classes ||
+       desc->owns_pixel_classes || desc->colour_classes ||
        desc->preloaded_root || desc->constant_program.code_size ||
        desc->preshader || desc->threadgroup_memory_size_B ||
        !desc->shader_binary_size || !desc->nr_gprs || desc->nr_gprs > 256 ||

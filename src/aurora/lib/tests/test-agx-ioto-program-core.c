@@ -1066,6 +1066,89 @@ test_g17g_graphics_no_resource_programs(void)
  * cluster count: 0x100 a cluster, twice that for vertex. Eight clusters (the
  * M5 Ultra) need 0x800 and 0x1000, past what the template's raw byte can
  * carry; a count of 0 is refused. */
+/* A fragment that owns every pixel class (__GPU_METADATA_2 root field 1
+ * absent): its loader is the ordinary fragment loader without PIXREL. On M5
+ * that is byte for byte the EOT loader. */
+static int
+test_owned_fragment_programs(void)
+{
+   static const uint8_t g17p_tail[AGX_IOTO_STATE_TAIL_TYPE0_SIZE] = {
+      0x77, 0x00, 0x2a, 0x43, 0x4b, 0x00, 0x00, 0x00, 0x77, 0x01,
+      0x2a, 0x01, 0x00, 0x00, 0x00, 0x02, 0x04, 0x00, 0xf7, 0x00,
+      0x2a, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+   };
+   static const uint8_t pre_copy[] = {
+      0x0c, 0x80, 0x02, 0x00, 0x00, 0x00, 0x46, 0x00, 0x1c, 0x80,
+      0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x67, 0x00, 0x54, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x17, 0x00, 0x00, 0x40, 0x22, 0x00,
+      0x06, 0x08, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00,
+   };
+   static const uint8_t copies[] = {
+      0x2b, 0x00, 0x01, 0x04, 0x3b, 0x02, 0x01, 0x04,
+   };
+   static const uint8_t terminate[] = {0x0e, 0x00, 0x00, 0x00};
+   struct agx_ioto_state_tail_output tail = {.length = sizeof(g17p_tail)};
+   memcpy(tail.bytes, g17p_tail, sizeof(g17p_tail));
+
+   for (unsigned classes = 1; classes < 8; ++classes) {
+      uint8_t fragment[256], owned[256];
+      size_t fragment_size = 0, owned_size = 0;
+      CHECK(agx_ioto_g17p_program_compose_with_preshader(
+         UINT64_C(0x10001990240), pre_copy, sizeof(pre_copy), copies,
+         sizeof(copies), &tail, AGX_IOTO_G17P_PROGRAM_FRAGMENT, classes, NULL,
+         fragment, sizeof(fragment), &fragment_size));
+      CHECK(agx_ioto_g17p_program_compose_with_preshader(
+         UINT64_C(0x10001990240), pre_copy, sizeof(pre_copy), copies,
+         sizeof(copies), &tail, AGX_IOTO_G17P_PROGRAM_OWNED_FRAGMENT, classes,
+         NULL, owned, sizeof(owned), &owned_size));
+      /* Only the 6-byte PIXREL before the terminator is gone. */
+      CHECK(owned_size + 6 == fragment_size);
+      CHECK(memcmp(owned, fragment, owned_size - sizeof(terminate)) == 0);
+      CHECK(fragment[owned_size - 4] == 0x07 && fragment[owned_size - 3] == 0x02);
+      CHECK(memcmp(owned + owned_size - sizeof(terminate), terminate,
+                   sizeof(terminate)) == 0);
+   }
+   uint8_t output[256];
+   size_t written = 41;
+   CHECK(!agx_ioto_g17p_program_compose_with_preshader(
+      UINT64_C(0x10001990240), pre_copy, sizeof(pre_copy), copies,
+      sizeof(copies), &tail, AGX_IOTO_G17P_PROGRAM_OWNED_FRAGMENT, 0, NULL,
+      output, sizeof(output), &written));
+   CHECK(written == 41);
+
+   static const uint8_t m5_body[] = {
+      0x2c,0x80,0x02,0x00,0x00,0x00,0x80,0x00,
+      0x3c,0x80,0x02,0x00,0x04,0x00,0x00,0x00,
+      0x0b,0x24,0x09,0x04,
+   };
+   static const uint8_t m5_tail[AGX_IOTO_STATE_TAIL_TYPE0_SIZE] = {
+      0x17,0x00,0x00,0x2c,0x00,0x00,0x18,0x08,
+      0xc7,0x03,0x40,0x0e,0x00,0x00,0x00,0x00,0x00,0x01,
+      0x07,0x00,0x00,0x0d,0x00,0x00,0x00,0x00,0x00,0x00,
+   };
+   memcpy(tail.bytes, m5_tail, sizeof(m5_tail));
+   tail.length = sizeof(m5_tail);
+   uint8_t fragment[256], owned[256], eot[256];
+   size_t fragment_size = 0, owned_size = 0, eot_size = 0;
+   CHECK(agx_ioto_m5_resource_program_compose_classes(
+      AGX_CHIP_G17S, 2, UINT64_C(0x10000160000), m5_body, sizeof(m5_body),
+      &tail, AGX_IOTO_G17G_PROGRAM_FRAGMENT, 1, fragment, sizeof(fragment),
+      &fragment_size));
+   CHECK(agx_ioto_m5_resource_program_compose_classes(
+      AGX_CHIP_G17S, 2, UINT64_C(0x10000160000), m5_body, sizeof(m5_body),
+      &tail, AGX_IOTO_G17G_PROGRAM_OWNED_FRAGMENT, 1, owned, sizeof(owned),
+      &owned_size));
+   CHECK(agx_ioto_m5_resource_program_compose_classes(
+      AGX_CHIP_G17S, 2, UINT64_C(0x10000160000), m5_body, sizeof(m5_body),
+      &tail, AGX_IOTO_G17G_PROGRAM_EOT, 1, eot, sizeof(eot), &eot_size));
+   CHECK(owned_size + 6 == fragment_size && owned_size == eot_size);
+   CHECK(memcmp(owned, eot, owned_size) == 0);
+   CHECK(memcmp(owned, fragment, owned_size - sizeof(terminate)) == 0);
+   CHECK(memcmp(owned + owned_size - sizeof(terminate), terminate,
+                sizeof(terminate)) == 0);
+   return 0;
+}
+
 static int
 test_m5_profile_loader_table_base(void)
 {
@@ -1302,6 +1385,7 @@ main(void)
    CHECK(test_g17s_minimal_compute_program() == 0);
    CHECK(test_g17g_graphics_no_resource_programs() == 0);
    CHECK(test_m5_profile_loader_table_base() == 0);
+   CHECK(test_owned_fragment_programs() == 0);
    printf("agx_ioto_program_core: %llu checks passed\n",
           (unsigned long long)checks);
    return 0;

@@ -577,14 +577,16 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
    /* The written slots are the ones Apple's fragment stores: with record
     * TARGETS a masked slot whose blend is a no-op is left out; the legacy
     * CORE slots write exactly their masks. A fragment stage exists exactly
-    * when there is a pixel release. Blend-colour loads come with
-    * ISIM_RECIPE_BLEND_CONSTANT and only in the fragment stage. */
+    * when there is a pixel release or it owns every pixel class (q).
+    * Blend-colour loads come with ISIM_RECIPE_BLEND_CONSTANT and only in the
+    * fragment stage. */
+   const bool owned = r->flags & ISIM_RECIPE_OWNS_PIXEL;
    bool blend_constant = false;
-   for (unsigned i = 0; r->release && i < r->stages[1].load_count; i++)
+   for (unsigned i = 0; (r->release || owned) && i < r->stages[1].load_count; i++)
       blend_constant |= r->stages[1].loads[i].binding == ISIM_LOAD_BLEND_CONSTANT;
    if (r->rt_count > (legacy ? 2 : ISIM_MAX_RTS) || (legacy && r->apple_tiles) ||
        (legacy ? r->classes != masked : (r->classes & ~masked) != 0) ||
-       !r->release != !r->stages[1].size ||
+       (!r->release && !owned) != !r->stages[1].size ||
        !(r->flags & ISIM_RECIPE_BLEND_CONSTANT) != !blend_constant ||
        !isim_validate_vertex(r) || !isim_validate_arguments(r) || !isim_validate_pushed(r))
       return false;
@@ -593,11 +595,15 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
     * depth, stencil or coverage update owns pixel class 1, so the loader
     * must not release it. */
    if ((r->samples != 1 && r->samples != 2 && r->samples != 4 && r->samples != 8) ||
-       (r->flags & ~(ISIM_RECIPE_ZS_FLAGS | ISIM_RECIPE_BLEND_CONSTANT)) ||
+       (r->flags & ~(ISIM_RECIPE_ZS_FLAGS | ISIM_RECIPE_BLEND_CONSTANT |
+                     ISIM_RECIPE_OWNS_PIXEL)) ||
        (r->flags && !isim_recipe_fragment(r)) ||
        ((r->flags & (ISIM_RECIPE_CLASS1_UPDATES | ISIM_RECIPE_ALPHA_TO_COVERAGE)) &&
         (r->release & 1)))
       return false;
+   /* (q) The loader of a fragment that owns every class releases none. */
+   if (owned)
+      return !r->release && r->classes;
    return isim_release_ok(r->classes, r->release);
 }
 

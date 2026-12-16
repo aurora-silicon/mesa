@@ -7076,6 +7076,7 @@ hk_g17p_graphics_program_desc_init(
          fragment && (pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
                       pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH),
       .owns_pixel_class_1 = s->info.isim_xgc,
+      .owns_pixel_classes = s->info.isim_owns_pixel,
       .colour_classes = linked->b.g17p_colour_classes,
       .imageblock = {
          .sample_size_B = cmd->state.gfx.render.tilebuffer.sample_size_B,
@@ -9560,6 +9561,7 @@ hk_lazy_twin_upload_agx3_graphics_program(
          fragment && (pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
                       pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH),
       .owns_pixel_class_1 = s->info.isim_xgc,
+      .owns_pixel_classes = s->info.isim_owns_pixel,
       .colour_classes = linked->b.g17p_colour_classes,
    };
    if (fragment) {
