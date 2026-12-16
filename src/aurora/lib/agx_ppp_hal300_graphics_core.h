@@ -138,6 +138,13 @@ struct agx_ppp_hal300_graphics_fields {
     * (a type-7 iteration in the fragment program sets it). */
    bool needs_primitive_id;
 
+   /* M5 mesh programs with per-primitive records, as HAL200's
+    * agx_hal200_draw_state: the record stride in words (OUTPUT word 2) and
+    * cull-2 bit 13, which makes the primitive coefficient the primitive's
+    * record word offset in its page. G18G refuses both. */
+   uint32_t mesh_primitive_words;
+   bool mesh_primitive_address;
+
    /* Visibility (occlusion) result: AGX_VISIBILITY_MODE_* (0, 2 counting, 3
     * boolean) and the 64-bit slot index in the render's result buffer. */
    uint8_t visibility_mode;

@@ -54,6 +54,7 @@ agx_ppp_hal300_graphics_core_pack_g18g(
     * distances, culling and winding) are carried to G18G on the strength of
     * that shared layout, without a G18G capture of their own. */
    if (!agx_chip_hal300_records(chip) || !fields || !out ||
+       fields->mesh_primitive_words || fields->mesh_primitive_address ||
        !fields->fragment_program || fields->cull_mode > 3 ||
        fields->clip_distance_words > 8 || fields->viewport_count > 16 ||
        fields->polygon_mode > 2 ||
@@ -294,6 +295,8 @@ agx_ppp_hal300_graphics_core_pack(
       return agx_ppp_hal300_graphics_core_pack_g18g(chip, fields, out);
 
    if (!agx_chip_g17_m5(chip) || !fields || !out ||
+       fields->mesh_primitive_words > 0xffff ||
+       fields->mesh_primitive_address != (fields->mesh_primitive_words != 0) ||
        !fields->fragment_program || fields->cull_mode > 3 ||
        fields->clip_distance_words > 8 || fields->viewport_count > 16 ||
        fields->fragment_pass > 3 || fields->flat_shading_vertex > 2)
@@ -475,7 +478,7 @@ agx_ppp_hal300_graphics_core_pack(
        0x00023020, 0x0001ffff},
       /* The viewport payload carries the count. Leave this OUTPUT word
        * zero, as in the single-viewport case. */
-      {0x0c280000, output_select, 0, 0, uvs_words},
+      {0x0c280000, output_select, fields->mesh_primitive_words, 0, uvs_words},
       {0x020000e0, control,
        face | fields->front_stencil_reference,
        face | fields->back_stencil_reference,
@@ -499,7 +502,8 @@ agx_ppp_hal300_graphics_core_pack(
 
       {0x00840002, 0,
        (fields->rasterizer_discard ? 0x00020080 : 0x80) |
-          (fields->needs_primitive_id ? 0x1000 : 0)},
+          (fields->needs_primitive_id ? 0x1000 : 0) |
+          (fields->mesh_primitive_address ? 0x2000 : 0)},
 
       {0x00800000, (fields->depth_clip_disable ? 0x800 : 0x400) |
                       ((fields->flat_shading_vertex + 1) << 7) |
