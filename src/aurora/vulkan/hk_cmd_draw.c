@@ -29447,3 +29447,5 @@ hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
    out->size = 8;
    return true;
 }
+
+#include "hk_isim_draw.h"
