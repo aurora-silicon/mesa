@@ -11,6 +11,7 @@
  */
 #include "hk_acceleration_structure.h"
 #include "hk_isim_compute_abi.h"
+#include "util/log.h"
 
 static_assert(ISIM_CS_LIVE_WORDS == AGX3_CPROG_INPUT_WORDS, "live input words");
 
@@ -411,12 +412,18 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
 
    /* Ray tracing runs on the native GEN1 runtime of a device that enabled
     * ray-tracing features, with the compact SCS layout at every kick
-    * (hk_gen1_rq_apple_words()). */
+    * (hk_gen1_rq_apple_words()), on either kernel contract Borealis' own
+    * compute ray queries use (with or without per-kick resources). */
    if ((c->flags & ISIM_CS_FLAG_RAY_TRACING) &&
        (!dev->gen1_native_rq || !dev->gen1_rq_instances || !dev->gen1_rq_compact_state ||
-        !hk_gen1_rq_resources(&dev->dev) ||
-        (hk_gen1_ray_query_scs_layout_for(dev, false) >> 48) < c->rt_driver_bytes))
+        (hk_gen1_ray_query_scs_layout_for(dev, false) >> 48) < c->rt_driver_bytes)) {
+      mesa_loge("isim: ray-tracing kernel refused: native ray query %d (kernel ray-query "
+                "features %d, resources %d), compact state %d, %u SCS driver bytes",
+                dev->gen1_native_rq, hk_g17p_rt_enabled(&dev->dev),
+                hk_gen1_rq_resources(&dev->dev), dev->gen1_rq_compact_state != NULL,
+                (unsigned)c->rt_driver_bytes);
       goto unsupported;
+   }
 
    const unsigned id = isim_register_compute(c);
    if (!id) {
