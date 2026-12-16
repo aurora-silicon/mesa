@@ -16,6 +16,11 @@
 #define ISIM_LOAD_BLEND_CONSTANT 253
 #define ISIM_LOAD_VERTEX_FIRST 248
 #define ISIM_LOAD_SAMPLE_FIRST 244
+/* Owner (d): a fragment pointer-table entry for the viewport depth-range table
+ * Apple's depth-writing fragments read (Apple driver slot 35) to clamp the
+ * written depth: u32 viewport count, then {f32 min, f32 max} per viewport
+ * from byte 4. */
+#define ISIM_LOAD_DEPTH_RANGE ISIM_LOAD_SAMPLE_FIRST
 #define ISIM_LOAD_ARGUMENT_FIRST 240
 
 #define ISIM_MAX_RTS 8
@@ -29,6 +34,15 @@
 #define ISIM_RECIPE_PER_SAMPLE         (1u << 5)
 #define ISIM_RECIPE_DISCARD            (1u << 6)
 #define ISIM_RECIPE_BLEND_CONSTANT     (1u << 7)
+/* Owner (d): depth, stencil and sample state of the fragment. Depth, stencil
+ * and coverage updates are fragment work under pixel class 1. */
+#define ISIM_RECIPE_ZS_FLAGS                                                    \
+   (ISIM_RECIPE_WRITES_DEPTH | ISIM_RECIPE_WRITES_STENCIL |                    \
+    ISIM_RECIPE_WRITES_SAMPLE_MASK | ISIM_RECIPE_ALPHA_TO_COVERAGE |           \
+    ISIM_RECIPE_ALPHA_TO_ONE | ISIM_RECIPE_PER_SAMPLE | ISIM_RECIPE_DISCARD)
+#define ISIM_RECIPE_CLASS1_UPDATES                                              \
+   (ISIM_RECIPE_WRITES_DEPTH | ISIM_RECIPE_WRITES_STENCIL |                    \
+    ISIM_RECIPE_WRITES_SAMPLE_MASK | ISIM_RECIPE_DISCARD)
 
 struct isim_load {
    uint16_t start, count;
