@@ -510,8 +510,15 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
     * depth, stencil or coverage update owns pixel class 1, so the loader
     * must not release it. */
    if ((r->samples != 1 && r->samples != 2 && r->samples != 4 && r->samples != 8) ||
-       (r->flags & ~(ISIM_RECIPE_ZS_FLAGS | ISIM_RECIPE_BLEND_CONSTANT)) ||
+       (r->flags & ~(ISIM_RECIPE_ZS_FLAGS | ISIM_RECIPE_BLEND_CONSTANT |
+                     ISIM_RECIPE_WRITES_MEMORY)) ||
        (r->flags && !isim_recipe_fragment(r)) ||
+       /* A storing fragment tests late; the recipe does not say whether
+        * Apple's program asked for early tests, so it has no depth or
+        * stencil attachment to test against. */
+       ((r->flags & ISIM_RECIPE_WRITES_MEMORY) &&
+        (r->depth_format != PIPE_FORMAT_NONE ||
+         r->stencil_format != PIPE_FORMAT_NONE)) ||
        ((r->flags & (ISIM_RECIPE_CLASS1_UPDATES | ISIM_RECIPE_ALPHA_TO_COVERAGE)) &&
         (r->release & 1)))
       return false;
