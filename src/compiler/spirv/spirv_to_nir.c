@@ -165,6 +165,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .SampleMaskPostDepthCoverage = true,
    .SampleRateShading = true,
    .Shader = true,
+   .Shader64BitIndexingEXT = true,
    .ShaderClockKHR = true,
    .ShaderEarlyAndLateFragmentTestsEXT = true,
    .ShaderEnqueueAMDX = true,
@@ -5558,6 +5559,10 @@ vtn_handle_execution_mode(struct vtn_builder *b, struct vtn_value *entry_point,
       b->shader->info.maximally_reconverges = true;
       break;
 
+   case SpvExecutionModeShader64BitIndexingEXT:
+      b->shader->info.shader_64bit_indexing = true;
+      break;
+
    case SpvExecutionModeLocalSizeId:
    case SpvExecutionModeLocalSizeHintId:
    case SpvExecutionModeSubgroupsPerWorkgroupId:
@@ -7906,7 +7911,10 @@ spirv_to_nir(const uint32_t *words, size_t word_count,
                  members[i].location == SYSTEM_VALUE_SAMPLE_POS))
                b->shader->info.fs.uses_sample_shading = true;
 
-            if (members[i].mode == nir_var_shader_in && members[i].sample)
+            /* This includes the barycentric coordinate built-ins, which
+             * are system values that may be decorated with Sample.
+             */
+            if (members[i].sample)
                b->shader->info.fs.uses_sample_shading = true;
          }
       }

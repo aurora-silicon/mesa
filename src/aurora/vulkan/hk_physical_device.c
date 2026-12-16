@@ -204,6 +204,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_acceleration_structure = ray_query,
       .KHR_deferred_host_operations = ray_query,
       .KHR_ray_query = ray_query,
+      .KHR_ray_tracing_position_fetch = ray_query,
       .KHR_ray_tracing_pipeline = ray_tracing_pipeline,
       .KHR_ray_tracing_maintenance1 = ray_tracing_pipeline,
       .KHR_bind_memory2 = true,
@@ -388,6 +389,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_sampler_filter_minmax = true,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
+      .EXT_shader_64bit_indexing = true,
       .EXT_shader_atomic_float = true,
       .EXT_shader_atomic_float2 = true,
       .EXT_shader_image_atomic_int64 = true,
@@ -1004,6 +1006,9 @@ hk_get_device_features(
       .robustImageAccess2 = true,
       .nullDescriptor = true,
 
+      /* VK_EXT_shader_64bit_indexing */
+      .shader64BitIndexing = supported_extensions->EXT_shader_64bit_indexing,
+
       /* VK_EXT_shader_atomic_float */
       .shaderBufferFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderBufferFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
@@ -1305,7 +1310,7 @@ hk_cmat_max_workgroup_size(void)
    return max_size;
 }
 
-static void
+void
 hk_get_device_properties(const struct agx_device *dev,
                          const struct hk_instance *instance,
                          const struct vk_features *features,
@@ -2081,8 +2086,12 @@ hk_get_device_properties(const struct agx_device *dev,
    properties->pCopyDstLayouts = (VkImageLayout *)supported_layouts;
    properties->copyDstLayoutCount = ARRAY_SIZE(supported_layouts);
 
-   /* We're a UMR so we can always map every kind of memory */
-   properties->identicalMemoryTypeRequirements = true;
+   /* HOST_TRANSFER_BIT images exclude non-HOST_VISIBLE memory types so they
+    * can always be CPU-mapped; identicalMemoryTypeRequirements only holds when
+    * every advertised memory type is HOST_VISIBLE. */
+   properties->identicalMemoryTypeRequirements =
+      !(dev->aurora_v2 != NULL ||
+        instance->drirc.misc.device_local_only_memory_type);
 
    hk_layout_identity(dev, properties->optimalTilingLayoutUUID);
 }

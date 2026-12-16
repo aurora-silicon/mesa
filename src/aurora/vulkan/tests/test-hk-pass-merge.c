@@ -26,7 +26,8 @@ main(void)
       const enum agx_chip chip = (enum agx_chip)c;
       const bool supported = hk_pass_merge_supported(chip);
 
-      CHECK(supported == (agx_chip_agx3bc_path(chip) || chip == AGX_CHIP_G18G));
+      CHECK(supported == (agx_chip_agx3bc_path(chip) || chip == AGX_CHIP_G18G ||
+                          agx_chip_is_agx2(chip)));
       CHECK(hk_pass_merge_layout_proof_supported(chip) == supported);
 
       for (unsigned si = 0; si < sizeof(sample_counts) / sizeof(sample_counts[0]);
@@ -42,7 +43,7 @@ main(void)
 
             /* Generic chip_id = 0 (conservative for reload defect). */
             const bool expect_generic =
-               supported && valid_msaa &&
+               agx_chip_agx3_path(chip) && valid_msaa &&
                !(wide && agx_chip_uncovered_tile_ms_reload_defect(chip, 0, s));
             CHECK(hk_msaa_pass_merge_supported(chip, 0, s, b) ==
                   expect_generic);
@@ -89,12 +90,14 @@ main(void)
       CHECK(!hk_msaa_pass_merge_supported(m5_chips[i], 0, 8, 8));
    }
 
-   /* G15 (M3) AGX3B: 1-8 B/sample merges at 2x/4x; G15S wide merges at 2x,
-    * while G15S 4x and G15G/G15C wide stay off. */
+   /* G15 (M3) AGX3B: 1-8 B/sample merges at 2x/4x; wide merges at 2x across
+    * G15G/G15S/G15C, while 4x wide stays off. */
    CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15G, 0, 2, 8));
    CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0, 4, 8));
-   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15G, 0, 2, 16));
-   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15C, 0, 2, 16));
+   CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15G, 0, 2, 16));
+   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15G, 0, 4, 16));
+   CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15C, 0, 2, 16));
+   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15C, 0, 4, 16));
    CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0x6030, 2, 16));
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0x6030, 4, 16));
 
@@ -107,6 +110,9 @@ main(void)
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G18G, 0, 8, 8));
 
    /* Non-AGX3B/non-M5/non-G18G chips stay off. */
+   /* AGX2 (G13/G14): single-sample pass merge enabled; MSAA stays off. */
+   CHECK(hk_pass_merge_supported(AGX_CHIP_G13G));
+   CHECK(hk_pass_merge_supported(AGX_CHIP_G14G));
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G13G, 0, 2, 8));
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G14G, 0, 4, 8));
 
@@ -118,12 +124,13 @@ main(void)
 
    static const int view_tokens[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
    static const enum agx_chip supported_chips[] = {
+      AGX_CHIP_G13G, AGX_CHIP_G14G,
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G16G,
       AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
       AGX_CHIP_G18G,
    };
    static const enum agx_chip unsupported_chips[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14G,
+      AGX_CHIP_G15P, AGX_CHIP_G16P, AGX_CHIP_G17A, AGX_CHIP_UNKNOWN,
    };
 
    /* Build canonical deferred G-Buffer Pass 1: 5 RTs + D32F + S8. */

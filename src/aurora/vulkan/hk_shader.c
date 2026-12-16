@@ -316,7 +316,8 @@ hk_get_spirv_options(struct vk_physical_device *vk_pdev,
       .ssbo_addr_format = hk_buffer_addr_format(
          rs->storage_buffers, rs->null_storage_buffer_descriptor,
          hk_device_ssbo_addr_has_map(
-            &((struct hk_physical_device *)vk_pdev)->dev)),
+            &((struct hk_physical_device *)vk_pdev)->dev),
+         rs->shader_64bit_indexing),
       .phys_ssbo_addr_format = nir_address_format_64bit_global,
       .ubo_addr_format = hk_ubo_addr_format(rs->uniform_buffers),
       .shared_addr_format = nir_address_format_32bit_offset,
@@ -12007,15 +12008,14 @@ hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
    const bool position_fetch =
       dev->vk.enabled_features.rayTracingPositionFetch &&
       dev->gen1_vertex_directory != NULL;
-   /* Compute dispatches own a dedicated CDM kick whose SCS layout can be
-    * selected per dispatch without sharing per-core SCS[0x600c] across
-    * concurrent draws. Graphics stages stay on the 304 B/thread candidate
-    * layout so mixed render passes never race on SCS[0x600c]. */
-   const bool compact = dev->gen1_rq_instances &&
-      nir->info.stage == MESA_SHADER_COMPUTE &&
-      !debug_get_bool_option("HK_AGX3B_RQ_FORCE_CANDIDATES", false) &&
-      agx3b_nir_ray_query_can_use_compact_scs(nir, position_fetch);
-   const bool candidates = dev->gen1_rq_candidates && !compact;
+   /* Every stage uses the 304 B/thread candidate layout. The compact
+    * 88 B/thread Profile 1 layout (agx3b_nir_ray_query_can_use_compact_scs)
+    * stays unselected until it passes on hardware: on J516s (G15S) the ray
+    * tracing pipeline cases that newly qualify for it (TraceRay flags 0,
+    * promoted to Opaque|SkipAABBs with an empty proceed loop), such as
+    * dEQP-VK.ray_tracing_pipeline.acceleration_structures.update.*, fail
+    * with image mismatches and no GPU fault. */
+   const bool candidates = dev->gen1_rq_candidates;
    return (struct agx_gen1_ray_query_layout){
       .payload_uniform = candidates ? 118 : 124,
       .bvh_uniform = 96,
@@ -12651,8 +12651,14 @@ hk_lower_nir_post_sparse(struct hk_device *dev, nir_shader *nir,
                          const struct vk_pipeline_robustness_state *rs,
                          bool lower_sparse)
 {
-   if (HK_PERF(dev, NOROBUST))
-      rs = &vk_robustness_disabled;
+   const bool shader_64bit =
+      rs->shader_64bit_indexing || nir->info.shader_64bit_indexing;
+   struct vk_pipeline_robustness_state norobust_rs;
+   if (HK_PERF(dev, NOROBUST)) {
+      norobust_rs = vk_robustness_disabled;
+      norobust_rs.shader_64bit_indexing = shader_64bit;
+      rs = &norobust_rs;
+   }
    const struct vk_pipeline_robustness_state effective_rs =
       hk_effective_raw_access_robustness(nir, rs);
    rs = &effective_rs;
@@ -12660,7 +12666,9 @@ hk_lower_nir_post_sparse(struct hk_device *dev, nir_shader *nir,
    const nir_address_format ssbo_addr_format =
       hk_buffer_addr_format(rs->storage_buffers,
                             rs->null_storage_buffer_descriptor,
-                            hk_device_ssbo_addr_has_map(&dev->dev));
+                            hk_device_ssbo_addr_has_map(&dev->dev),
+                            rs->shader_64bit_indexing ||
+                               nir->info.shader_64bit_indexing);
 
    if (lower_sparse) {
       if (agx_chip_g17_m5(dev->dev.chip)) {
@@ -12684,7 +12692,8 @@ hk_lower_nir_post_sparse(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, hk_nir_lower_bounded_ssbo_vector_stores,
             rs->storage_buffers, ssbo_addr_format);
    if (ssbo_addr_format == nir_address_format_64bit_global_32bit_offset ||
-       ssbo_addr_format == nir_address_format_64bit_global_32bit_offset_map)
+       ssbo_addr_format == nir_address_format_64bit_global_32bit_offset_map ||
+       ssbo_addr_format == nir_address_format_64bit_global_64bit_offset)
       NIR_PASS(_, nir, hk_mark_derefs_in_bounds, nir_var_mem_ssbo);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo, ssbo_addr_format);
 
@@ -12999,8 +13008,13 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                       bool lower_minmax, bool minmax_border_active,
                       bool lower_sparse_texel, bool can_post_lower)
 {
-   if (HK_PERF(dev, NOROBUST))
-      rs = &vk_robustness_disabled;
+   struct vk_pipeline_robustness_state norobust_rs_pre;
+   if (HK_PERF(dev, NOROBUST)) {
+      norobust_rs_pre = vk_robustness_disabled;
+      norobust_rs_pre.shader_64bit_indexing =
+         rs->shader_64bit_indexing || nir->info.shader_64bit_indexing;
+      rs = &norobust_rs_pre;
+   }
 
    bool lowered_complex = false;
    /* Software sampler LOD bias must run before image-view minLod so explicit
@@ -13254,8 +13268,12 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    const bool already_preprocessed = nir->info.io_lowered;
    bool lowered_complex = false;
 
+   struct vk_pipeline_robustness_state norobust_rs_ex;
    if (HK_PERF(dev, NOROBUST)) {
-      rs = &vk_robustness_disabled;
+      norobust_rs_ex = vk_robustness_disabled;
+      norobust_rs_ex.shader_64bit_indexing =
+         rs->shader_64bit_indexing || nir->info.shader_64bit_indexing;
+      rs = &norobust_rs_ex;
    }
    const struct vk_pipeline_robustness_state effective_rs =
       hk_effective_raw_access_robustness(nir, rs);
@@ -13624,11 +13642,13 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    if (!defer_sparse_bda) {
       const nir_address_format ssbo_addr_format = hk_buffer_addr_format(
          rs->storage_buffers, rs->null_storage_buffer_descriptor,
-         hk_device_ssbo_addr_has_map(&dev->dev));
+         hk_device_ssbo_addr_has_map(&dev->dev),
+         rs->shader_64bit_indexing || nir->info.shader_64bit_indexing);
       NIR_PASS(lowered_buf_io, nir, hk_nir_lower_bounded_ssbo_vector_stores,
                rs->storage_buffers, ssbo_addr_format);
       if (ssbo_addr_format == nir_address_format_64bit_global_32bit_offset ||
-          ssbo_addr_format == nir_address_format_64bit_global_32bit_offset_map)
+          ssbo_addr_format == nir_address_format_64bit_global_32bit_offset_map ||
+          ssbo_addr_format == nir_address_format_64bit_global_64bit_offset)
          NIR_PASS(_, nir, hk_mark_derefs_in_bounds, nir_var_mem_ssbo);
       NIR_PASS(lowered_buf_io, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
                ssbo_addr_format);
@@ -13718,6 +13738,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
          NIR_PASS(_, nir, hk_nir_lower_m5_ray_queries_ex, m5_hw_ptr,
                   g18g_gfx_short_stack);
       } else {
+         NIR_PASS(_, nir, nir_opt_ray_queries);
+         NIR_PASS(_, nir, nir_opt_ray_query_ranges);
          NIR_PASS(_, nir, hk_nir_lower_ray_queries);
       }
 
@@ -16304,7 +16326,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                   NULL);
          nir->info.inputs_read |= BITFIELD64_BIT(POLY_VERTEX_INDEX_SLOT);
       }
-      if (agx_chip_agx3_path(dev->dev.chip))
+      if (agx_chip_agx3_path(dev->dev.chip) || agx_chip_is_agx2(dev->dev.chip))
          shader->info.fs.may_kill = hk_fs_may_kill(nir);
    }
    unsigned nr_vbos = 0;
@@ -16998,11 +17020,11 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       if (sw_stage == MESA_SHADER_COMPUTE &&
           nir->info.stage == MESA_SHADER_COMPUTE && !cs_reads_group_count)
          shader->info.agx3_root_reads |= HK_ROOT_PROVEN_CS_NO_GROUP_COUNT;
-      if (hk_chip_coalesces_workgroups(dev->dev.chip) &&
-          sw_stage == MESA_SHADER_COMPUTE &&
-          hk_nir_can_coalesce_workgroup(nir))
-         wg_coalesce_cand = true;
    }
+   if (hk_chip_coalesces_workgroups(dev->dev.chip) &&
+       sw_stage == MESA_SHADER_COMPUTE &&
+       hk_nir_can_coalesce_workgroup(nir))
+      wg_coalesce_cand = true;
 
    /* Measure while root markers are still explicit, so that
     * hk_cmd_buffer_upload_root() uploads only the prefix a compute shader
@@ -17129,10 +17151,12 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        * offset. Null-descriptor bounds need no exact offset: their size is
        * zero, so every access fails the check. */
       .checked_offsets =
-         rs && (rs->storage_buffers !=
-                   VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
-                rs->uniform_buffers !=
-                   VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT),
+         nir->info.shader_64bit_indexing ||
+         (rs && (rs->shader_64bit_indexing ||
+                 rs->storage_buffers !=
+                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
+                 rs->uniform_buffers !=
+                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)),
       .g17p_sparse_vertex_outputs =
          agx_chip_native_agx3(dev->dev.chip) && hw &&
          hk_g17p_sparse_vertex_outputs(&nir->info, sw_stage,
@@ -18436,10 +18460,12 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
       .promote_constants = true,
       .promote_textures = true,
       .checked_offsets =
-         rs && (rs->storage_buffers !=
-                   VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
-                rs->uniform_buffers !=
-                   VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT),
+         nir->info.shader_64bit_indexing ||
+         (rs && (rs->shader_64bit_indexing ||
+                 rs->storage_buffers !=
+                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
+                 rs->uniform_buffers !=
+                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)),
       .no_preamble =
          (agx_chip_g17_m5(dev->dev.chip) && !m5_fs_cprog) ||
          (agx_chip_native_agx3(dev->dev.chip) &&
@@ -19845,7 +19871,8 @@ hk_maybe_build_byte_stencil(struct hk_device *dev, const nir_shader *nir,
    const nir_address_format ssbo_addr_format = hk_buffer_addr_format(
       info->robustness->storage_buffers,
       info->robustness->null_storage_buffer_descriptor,
-      hk_device_ssbo_addr_has_map(&dev->dev));
+      hk_device_ssbo_addr_has_map(&dev->dev),
+      info->robustness->shader_64bit_indexing || nir->info.shader_64bit_indexing);
    out->tiled_nir = hk_nir_build_tiled_byte_stencil(NULL, nir, &out->plan,
                                                     ssbo_addr_format);
    return out->tiled_nir != NULL;
@@ -19867,7 +19894,8 @@ hk_maybe_build_2d_stencil(struct hk_device *dev, const nir_shader *nir,
    const nir_address_format ssbo_addr_format = hk_buffer_addr_format(
       info->robustness->storage_buffers,
       info->robustness->null_storage_buffer_descriptor,
-      hk_device_ssbo_addr_has_map(&dev->dev));
+      hk_device_ssbo_addr_has_map(&dev->dev),
+      info->robustness->shader_64bit_indexing || nir->info.shader_64bit_indexing);
    out->tiled_nir = hk_nir_build_tiled_2d_stencil(NULL, nir, &out->plan,
                                                   ssbo_addr_format);
    if (out->tiled_nir && hk_2d_stencil_sobel_nms_supported(&out->plan))
@@ -19897,7 +19925,8 @@ hk_maybe_build_compute_opt(struct hk_device *dev, const nir_shader *nir,
    const nir_address_format ssbo_addr_format = hk_buffer_addr_format(
       info->robustness->storage_buffers,
       info->robustness->null_storage_buffer_descriptor,
-      hk_device_ssbo_addr_has_map(&dev->dev));
+      hk_device_ssbo_addr_has_map(&dev->dev),
+      info->robustness->shader_64bit_indexing || nir->info.shader_64bit_indexing);
    out->opt_nir = hk_nir_build_compute_opt(NULL, nir, &out->plan,
                                            ssbo_addr_format);
    return out->opt_nir != NULL;
@@ -19994,7 +20023,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
     * then. */
    const struct hk_vs_cover_info vs_cover =
       vs_covers ? *vs_covers
-      : (agx_chip_agx3_path(dev->dev.chip) &&
+      : ((agx_chip_agx3_path(dev->dev.chip) || agx_chip_is_agx2(dev->dev.chip)) &&
          info->stage == MESA_SHADER_VERTEX && !info->nir->info.io_lowered)
            ? hk_vs_analyze_coverage(info->nir)
            : (struct hk_vs_cover_info){0};
@@ -23543,7 +23572,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       }
 
       if (nir->info.stage == MESA_SHADER_VERTEX) {
-         if (agx_chip_agx3_path(dev->dev.chip))
+         if (agx_chip_agx3_path(dev->dev.chip) ||
+             agx_chip_is_agx2(dev->dev.chip))
             vs_covers[i] = hk_vs_analyze_coverage(nir);
          vs_reads_external_memory[i] = hk_shader_reads_external_memory(nir);
          vs_reads_ubo[i] = hk_shader_reads_ubo(nir);
@@ -23685,8 +23715,10 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          /* The queue fuses pairs wherever it can launch the fused shader
           * (hk_emit_fused_compute_dispatch()), AGX2 and G18G included. */
          const bool pair_chip = hk_compute_pair_fusion_chip(dev->dev.chip);
+         struct vk_pipeline_robustness_state pair_rs = *info->robustness;
+         pair_rs.shader_64bit_indexing |= nir->info.shader_64bit_indexing;
          const struct spirv_to_nir_options spirv = hk_get_spirv_options(
-            &hk_device_physical(dev)->vk, info->stage, info->robustness);
+            &hk_device_physical(dev)->vk, info->stage, &pair_rs);
          struct hk_compute_pair_info pair = {
             .version = HK_COMPUTE_PAIR_INFO_VERSION,
          };

@@ -405,6 +405,11 @@ struct hk_root_descriptor_table {
     * global atomics and 32 KiB overflow 64-bit shared atomics. */
    uint64_t shared_atomic64_locks;
 
+   /* Full 64-bit byte ranges matching dynamic_buffers[] for
+    * VK_EXT_shader_64bit_indexing (kept in the root tail to avoid moving
+    * push/dynamic_buffers offsets). */
+   uint64_t dynamic_buffer_sizes[HK_MAX_DYNAMIC_BUFFERS];
+
    /* Host-evaluated fragment uniforms (hk_linked_shader::g16_host),
     * published to uniform halves [0, 2 * n_out). Must stay the last field
     * (asserted below), so no earlier offset depends on it. */
@@ -427,8 +432,8 @@ static_assert(sizeof(((struct hk_root_descriptor_table *)0)->cs) <=
  * buffers, printf address and the rest of the shared tail keep the offsets
  * they have without it, on every chip; only the size of the table grows. */
 static_assert(hk_root_descriptor_offset(g16_host_unif) ==
-                 hk_root_descriptor_offset(shared_atomic64_locks) +
-                    sizeof(((struct hk_root_descriptor_table *)0)->shared_atomic64_locks),
+                 hk_root_descriptor_offset(dynamic_buffer_sizes) +
+                    sizeof(((struct hk_root_descriptor_table *)0)->dynamic_buffer_sizes),
               "g16_host_unif must directly follow the last shared root field");
 static_assert(sizeof(struct hk_root_descriptor_table) <
                  hk_root_descriptor_offset(g16_host_unif) +
@@ -491,7 +496,8 @@ enum hk_root_reads {
      HK_ROOT_READS_VERTEX_INPUT)                                               \
    X(draw.attrib_base, push, HK_ROOT_READS_VERTEX_INPUT)                       \
    X(push, dynamic_buffers, HK_ROOT_READS_PUSH)                                \
-   X(dynamic_buffers, set_dynamic_buffer_start, HK_ROOT_READS_DYNAMIC_BUFFERS)
+   X(dynamic_buffers, set_dynamic_buffer_start, HK_ROOT_READS_DYNAMIC_BUFFERS) \
+   X(dynamic_buffer_sizes, g16_host_unif, HK_ROOT_READS_DYNAMIC_BUFFERS)
 
 /* The HK_ROOT_READS_* classes a read of root bytes [start_B, end_B) falls
  * in. */
@@ -1556,9 +1562,13 @@ enum hk_g17p_range_source {
     * bytes are unchanged; kind in launch->set[i] (enum hk_isim_range_kind),
     * its argument in launch->descriptor_B[i]. */
    HK_G17P_RANGE_SOURCE_ISIM = 12,
-   /* Uploaded while collecting the ranges (combined-sampler pointers,
-    * spilled render-target descriptors), or a buffer span the buffer does
-    * not wholly cover: not re-derivable. */
+   /* A split DMA's prefix guards the following constant zero-page tail.
+    * A wholly out-of-bounds span has no prefix to perform that check. */
+   HK_G17P_RANGE_SOURCE_BUFFER_PREFIX,
+   HK_G17P_RANGE_SOURCE_BUFFER_ZERO,
+   HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER,
+   HK_G17P_RANGE_SOURCE_SPILLED_RTS,
+   /* No replay recipe for this upload. */
    HK_G17P_RANGE_SOURCE_UPLOADED,
 };
 
@@ -1614,8 +1624,8 @@ struct hk_g17p_launch {
    bool has_general_root;
    /* Bitmask of hk_root_dirty_bits that invalidate a root-backed range in this
     * launch (0 when every range comes from sets/buffers/constants rather than
-    * gfx->root), bitmask of descriptor sets referenced by SET/BUFFER/sets-only
-    * ROOT ranges, and whether any BUFFER range reads root.dynamic_buffers[]. */
+    * gfx->root), bitmask of descriptor sets referenced by the launch, and
+    * whether any buffer span reads root.dynamic_buffers[]. */
    uint16_t set_mask;
    uint8_t root_dirty_deps;
    /* Non-zero (8 * (1 + set_count)) when the launch's only ROOT range is the
@@ -1632,9 +1642,18 @@ struct hk_g17p_launch {
     * hk_g17p_launch_replay_ex() and the root-bypass launches derive them, so
     * the multi-draw and indirect templates refuse the launch. */
    bool isim;
+   /* These ranges must be checked even when the root is clean. */
+   bool recheck_ranges;
    uint32_t root_src_mask;
    uint16_t push_min_B;
    uint16_t push_size_B;
+   /* Immutable combined-sampler upload in offset[], keyed by set 0 and
+    * the device sampler heap used to construct the pointer pair. */
+   const struct hk_descriptor_set *sampler_set;
+   uint64_t sampler_set_addr;
+   uint64_t sampler_heap_addr;
+   uint32_t sampler_update_seq;
+   uint32_t sampler_count;
    uint8_t source[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    /* Descriptor set of a SET or BUFFER range; HK_G17P_LAUNCH_ROOT_SET for a
     * BUFFER range whose descriptor is in the root. */
@@ -1643,7 +1662,7 @@ struct hk_g17p_launch {
    uint16_t size_halfs[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    /* Byte of a BUFFER range's descriptor in its root or set. */
    uint16_t descriptor_B[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
-   /* Root/set/buffer offset, or the address of a constant range. */
+   /* Root/set/buffer offset, or the address of an immutable range. */
    uint64_t offset[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
 };
 
@@ -2075,6 +2094,10 @@ struct hk_graphics_state {
        * (hk_g17p_texture_state_pointer). */
       uint64_t published[2];
       uint64_t address;
+      /* A misaligned texture is copied, so its bytes can change even when
+       * both GPU addresses stay the same. */
+      const struct hk_descriptor_set *set;
+      uint32_t update_seq;
    } g17p_combined_sampler_pointers[32];
 
    /* Dynamic graphics state snapshot for g17p_bind_tail (kept out of

@@ -114,6 +114,18 @@ struct hk_buffer_address {
    uint32_t sparse_map_page;
 };
 
+struct hk_storage_buffer_address {
+   struct hk_buffer_address base;
+   uint64_t size64;
+   uint64_t _pad;
+};
+static_assert(sizeof(struct hk_storage_buffer_address) == 32,
+              "32-byte storage buffer descriptor");
+static_assert(offsetof(struct hk_storage_buffer_address, base) == 0,
+              "32-bit paths load hk_buffer_address at offset 0");
+static_assert(offsetof(struct hk_storage_buffer_address, size64) == 16,
+              "64-bit indexing loads size64 at offset 16");
+
 struct hk_descriptor_pool {
    struct vk_object_base base;
 
@@ -198,6 +210,8 @@ struct hk_descriptor_set {
     * NULL. Published once with an atomic store; read through
     * hk_isim_heap_va(). */
    struct hk_isim_heaps *isim_heaps;
+
+   uint64_t *dynamic_buffer_sizes;
 
    struct hk_buffer_address dynamic_buffers[];
 };
