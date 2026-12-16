@@ -359,6 +359,7 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
          end = r->tile_offsets[i] + r->tile_sizes[i];
    }
    if (r->rt_count > (legacy ? 2 : ISIM_MAX_RTS) || r->classes != written ||
+       (legacy && r->apple_tiles) ||
        !isim_validate_vertex(r) || r->arguments_size)
       return false;
    /* (d) 1, 2, 4 or 8 samples (record PIXEL); depth and stencil formats were
@@ -390,6 +391,7 @@ enum isim_record {
    ISIM_RECORD_TARGETS = 0x10,
    ISIM_RECORD_DEPTH = 0x11,
    ISIM_RECORD_PIXEL = 0x12,
+   ISIM_RECORD_TILES = 0x13,
    ISIM_RECORD_VERTEX = 0x20,
    ISIM_RECORD_ARGUMENTS = 0x30,
 };
@@ -431,6 +433,7 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
       case ISIM_RECORD_TARGETS: ok = isim_decode_targets(&out, p, n); break;
       case ISIM_RECORD_DEPTH: ok = isim_decode_depth(&out, p, n); break;
       case ISIM_RECORD_PIXEL: ok = isim_decode_pixel(&out, p, n); break;
+      case ISIM_RECORD_TILES: ok = !n; out.apple_tiles = true; break;
       case ISIM_RECORD_VERTEX:
          ok = n && n <= sizeof(out.vertex);
          if (ok)

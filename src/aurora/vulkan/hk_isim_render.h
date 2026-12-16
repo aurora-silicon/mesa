@@ -78,6 +78,8 @@ isim_link_tiles(const struct hk_shader *s, const struct agx_fs_epilog_key *key,
 {
    const unsigned id = s->info.isim_recipe;
    const struct isim_recipe *r = isim_recipe_for(id);
+   if (r && !r->apple_tiles)
+      return 0;
    if (!r || s->info.stage != MESA_SHADER_FRAGMENT || !s->b.binary ||
        s->b.info.main_offset > s->b.info.binary_size ||
        s->b.info.main_size > s->b.info.binary_size - s->b.info.main_offset)
@@ -85,7 +87,7 @@ isim_link_tiles(const struct hk_shader *s, const struct agx_fs_epilog_key *key,
    const enum agx_chip chip = id >= ISIM_DYNAMIC_FIRST
       ? isim_extra_rows[id - ISIM_DYNAMIC_FIRST].chip : ISIM_CHIP;
 
-   /* Without TARGETS the generator already placed the accesses. */
+   /* Record TILES: TARGETS holds Apple's slots, which the code reaches. */
    const struct agx_tilebuffer_layout tib = agx_fs_epilog_tilebuffer_layout(key);
    struct isim_tile_map map = {.count = r->rt_count};
    bool apple = false, moved = false;
@@ -331,7 +333,7 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * past 1 (L<n>) this driver decodes and honours. The runtime frames this string after every native compile request,
  * so a worker answers only in a form this driver takes, or refuses by name.
  * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
-#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20 L2"
+#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 13 20 L2"
 static const char isim_recipe_accept_text[] = "isim-accept " ISIM_RECIPE_ACCEPT;
 
 PUBLIC const char *

@@ -13515,13 +13515,11 @@ isim_link_compatible(bool fragment, const struct hk_shader_info *info, const voi
           e->blend.alpha_to_coverage != !!(r->flags & ISIM_RECIPE_ALPHA_TO_COVERAGE) ||
           e->blend.alpha_to_one != !!(r->flags & ISIM_RECIPE_ALPHA_TO_ONE))
          return false;
-      /* With record TARGETS the link moves Apple's tile accesses to this
+      /* With record TILES the link moves Apple's tile accesses to this
        * pass's layout (isim_link_tiles), so a slot the fragment has no
        * attachment for, or leaves unwritten where the pass has none, is
-       * free. Older recipes carry code placed for exactly their formats. */
-      bool apple = false;
-      for (unsigned rt = 0; rt < r->rt_count; ++rt)
-         apple |= r->tile_sizes[rt] != 0;
+       * free. Other recipes carry code placed for exactly their formats. */
+      const bool apple = r->apple_tiles;
       for (unsigned rt = 0; rt < (apple ? ISIM_MAX_RTS : 2); ++rt) {
          const unsigned format = rt < r->rt_count ? r->formats[rt] : PIPE_FORMAT_NONE;
          const unsigned mask = rt < r->rt_count ? r->masks[rt] : 0;

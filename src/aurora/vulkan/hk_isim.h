@@ -76,6 +76,10 @@ struct isim_recipe {
     * valid when tile_sizes[rt] is nonzero (record TARGETS). */
    uint16_t tile_offsets[ISIM_MAX_RTS];
    uint8_t tile_sizes[ISIM_MAX_RTS];
+   /* (e) Record TILES: the fragment's colour tile accesses sit at
+    * tile_offsets, Apple's layout, and the fast link moves them to the pass's
+    * (isim_link_tiles). Otherwise the code is placed for the pass already. */
+   bool apple_tiles;
    /* PIPE_FORMAT_NONE when absent (record DEPTH). */
    unsigned depth_format, stencil_format;
    uint32_t flags;
