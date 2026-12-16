@@ -31,14 +31,18 @@ isim_word64(const uint32_t *p)
 
 /* Whether the bound graphics shaders are iSim native programs: a vertex
  * program and at most a fragment program, as isim_create_graphics_pipeline()
- * builds them. */
+ * builds them. A vertex-only pipeline (a depth-only pass) has no fragment
+ * program, and binding it binds the device's null_fs in its place
+ * (hk_cmd_bind_graphics_shader()). */
 static bool
-isim_stream_shaders_native(const struct hk_graphics_state *gfx)
+isim_stream_shaders_native(const struct hk_device *dev,
+                           const struct hk_graphics_state *gfx)
 {
    const struct hk_api_shader *vs = gfx->shaders[MESA_SHADER_VERTEX];
    const struct hk_api_shader *fs = gfx->shaders[MESA_SHADER_FRAGMENT];
    return vs && vs->variants[HK_VS_VARIANT_HW].info.isim_monolithic &&
-          (!fs || fs->variants[0].info.isim_monolithic) &&
+          (!fs || fs == dev->null_fs ||
+           fs->variants[0].info.isim_monolithic) &&
           !gfx->shaders[MESA_SHADER_TESS_CTRL] &&
           !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
           !gfx->shaders[MESA_SHADER_GEOMETRY] &&
@@ -115,7 +119,9 @@ isim_stream_op(struct hk_cmd_buffer *cmd, unsigned op, const uint32_t *p,
          return VK_ERROR_UNKNOWN;
       /* No op of the stream binds shaders, so one check per call covers
        * every draw in it. */
-      if (!*native && !(*native = isim_stream_shaders_native(&cmd->state.gfx)))
+      if (!*native &&
+          !(*native = isim_stream_shaders_native(hk_cmd_buffer_device(cmd),
+                                                 &cmd->state.gfx)))
          return VK_ERROR_FEATURE_NOT_PRESENT;
       isim_stream_draw(cmd, op == ISIM_OP_DRAW_INDEXED, p);
       /* A refused draw leaves the command buffer in error. */
