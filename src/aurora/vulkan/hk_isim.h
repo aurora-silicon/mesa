@@ -91,8 +91,11 @@
 #define ISIM_RECIPE_PER_SAMPLE         (1u << 5)
 #define ISIM_RECIPE_DISCARD            (1u << 6)
 #define ISIM_RECIPE_BLEND_CONSTANT     (1u << 7)
-/* Apple's fragment stores to device buffers (accept form FW). */
+/* Apple's fragment stores to device buffers (accept form FW). It tests
+ * late, or with EARLY_TESTS (Apple's depth mode UNCHANGED) before the stores
+ * (accept form FD, which also takes a depth or stencil attachment). */
 #define ISIM_RECIPE_WRITES_MEMORY      (1u << 8)
+#define ISIM_RECIPE_EARLY_TESTS        (1u << 9)
 /* Owner (q): the fragment owns the gate and every pixel class. Apple's
  * __GPU_METADATA_2 root field 1 is absent (0): the loader releases nothing,
  * the fragment opens with one PIXWAIT for the gate and every class and its
@@ -115,6 +118,9 @@ enum isim_tess {
    ISIM_TESS_TRIANGLE = 1,
    ISIM_TESS_QUAD = 2,
 };
+
+/* Per-patch stage_in layouts a TESS record may list. */
+#define ISIM_TESS_LAYOUTS 31
 
 /* Owner (d): a recipe has a fragment when it writes colour or its loader
  * releases pixel classes. A depth, stencil or alpha-tested fragment without
@@ -218,8 +224,13 @@ struct isim_recipe {
    uint32_t flags;
    /* Record TESS (tests/metal/native/dynamic.py): the vertex stage is a
     * post-tessellation vertex program, drawn only by isim_cmd_draw_patches
-    * (hk_isim_tess.h). ISIM_TESS_NONE when absent. */
-   uint8_t tess;
+    * (hk_isim_tess.h). ISIM_TESS_NONE when absent. Then the [[stage_in]]
+    * per-patch layouts it fetches from with the patch ID: dense buffer
+    * binding and bytes per patch, which the patch draw checks the bound
+    * buffers against. */
+   uint8_t tess, tess_layouts;
+   uint8_t tess_bindings[ISIM_TESS_LAYOUTS];
+   uint32_t tess_patch_bytes[ISIM_TESS_LAYOUTS];
    /* Raw payloads of owner-defined records, NULL when absent. */
    uint8_t vertex[256], vertex_size;
    uint8_t arguments[256], arguments_size;

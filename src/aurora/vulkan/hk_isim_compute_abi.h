@@ -20,10 +20,11 @@
  * CS the stage-in region (source 40 with ISIM_CS_FLAG_STAGE_IN), CA a
  * stage-in layout's bind stride (ISIM_CS_ATTRIBUTE_STRIDE constants), CR the
  * dynamic library call record (source 61, ISIM_CS_CALL_RECORD), RT a GEN1
- * ray-tracing kernel (ISIM_CS_FLAG_RAY_TRACING, header rt_driver_bytes). The worker
+ * ray-tracing kernel (ISIM_CS_FLAG_RAY_TRACING, header rt_driver_bytes), CI a
+ * kernel with an imageblock (ISIM_CS_FLAG_IMAGEBLOCK). The worker
  * answers only in these forms, or refuses by name (compute.check_accepted).
  * Add a form here in the commit that teaches isim_decode_compute it. */
-#define ISIM_COMPUTE_ACCEPT "ISC1 CH CB CS CA CR RT CF"
+#define ISIM_COMPUTE_ACCEPT "ISC1 CH CB CS CA CR RT CF CI"
 
 /* Pointer-table sources the driver fills, besides Metal buffer slots 0..30. */
 enum isim_compute_source {
@@ -96,6 +97,7 @@ enum isim_compute_range_kind {
 #define ISIM_CS_FLAG_RAY_TRACING 32
 #define ISIM_CS_RT_TABLE_BYTES 168
 #define ISIM_CS_RT_COMPACT_BYTES 88
+#define ISIM_CS_RT_PRIMITIVE_BYTES 72 /* primitive intersector */
 #define ISIM_CS_RT_INSTANCE_BYTES 92 /* static instance intersector */
 #define ISIM_CS_RT_DRIVER_BYTES 304 /* GEN1 candidate allocation */
 #define ISIM_CS_RT_QUERY_BYTES 276 /* primitive intersection_query */
@@ -104,6 +106,15 @@ enum isim_compute_range_kind {
 /* G17S (AGX3C, RIA3): GPU_LD_MD field 27 of Apple's intersector<> kernels.
  * Larger values are intersection queries (244) or instancing (72). */
 #define ISIM_CS_RT_M5_DRIVER_BYTES 40
+/* A kernel with an imageblock (GPU_METADATA field 19): the byte after the
+ * threadgroup list is its sample size (GPU_ARCH_LD_MD field 0), 1 to
+ * ISIM_CS_MAX_IMAGEBLOCK_SAMPLE bytes. Its lstcol/lldcol address the block
+ * by explicit coordinates, as Borealis' own imageblock kernels do, so the
+ * launch describes it the same way (agx_shader_info.imageblock_stride: one
+ * sample in a 32x32 layout, 32 KiB at most) and with no threadgroup memory
+ * beside it, which that launch does not take. */
+#define ISIM_CS_FLAG_IMAGEBLOCK 128
+#define ISIM_CS_MAX_IMAGEBLOCK_SAMPLE 32
 #define ISIM_CS_MAX_WORDS 32 /* 64-bit push words: the 256-byte window */
 #define ISIM_CS_MAX_RANGES 16
 #define ISIM_CS_MAX_SAMPLERS 32
@@ -153,6 +164,7 @@ struct isim_compute {
    uint16_t gprs, staging, pre_gprs, pre_staging, uniforms, max_threads;
    uint16_t table_start, table_bytes, block_bytes, literal_bytes;
    uint16_t rt_driver_bytes; /* SCS driver bytes per thread the kernel needs */
+   uint8_t imageblock; /* ISIM_CS_FLAG_IMAGEBLOCK: sample bytes */
    uint8_t flags, nbuf, ntex, nsmp, nword, nlive, nptr, nrange, nconst, ntg;
    uint8_t nbounds, nstrides, words; /* derived: bounds, stride and push words */
    struct isim_compute_resource buffers[31], textures[ISIM_CS_MAX_WORDS];

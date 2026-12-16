@@ -41,7 +41,23 @@ m5_mask_padded_body(nir_function_impl *entry, unsigned threads)
          }
       }
    }
-   nir_cursor start = nir_before_cf_list(&entry->body);
+   /* A constant defined in one segment and used in a later one would reach
+    * it as phi(constant, undef) after nir_repair_ssa_impl(), and output
+    * stores need constant slot offsets (vertex_output_slot()). Define every
+    * constant ahead of the first segment, where it dominates them all. */
+   nir_instr *last_const = NULL;
+   nir_foreach_block(block, entry) {
+      nir_foreach_instr_safe(in, block) {
+         if (in->type != nir_instr_type_load_const)
+            continue;
+         nir_instr_move(last_const ? nir_after_instr(last_const)
+                                   : nir_before_cf_list(&entry->body),
+                        in);
+         last_const = in;
+      }
+   }
+   nir_cursor start = last_const ? nir_after_instr(last_const)
+                                 : nir_before_cf_list(&entry->body);
    for (unsigned k = 0; k <= count; ++k) {
       nir_cf_list segment;
       nir_cf_extract(&segment, start,

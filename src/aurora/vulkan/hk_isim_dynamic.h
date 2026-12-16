@@ -659,14 +659,14 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
     * must not release it. */
    if ((r->samples != 1 && r->samples != 2 && r->samples != 4 && r->samples != 8) ||
        (r->flags & ~(ISIM_RECIPE_ZS_FLAGS | ISIM_RECIPE_BLEND_CONSTANT |
-                     ISIM_RECIPE_WRITES_MEMORY | ISIM_RECIPE_OWNS_PIXEL)) ||
+                     ISIM_RECIPE_WRITES_MEMORY | ISIM_RECIPE_EARLY_TESTS |
+                     ISIM_RECIPE_OWNS_PIXEL)) ||
        (r->flags && !isim_recipe_fragment(r)) ||
-       /* A storing fragment tests late; the recipe does not say whether
-        * Apple's program asked for early tests, so it has no depth or
-        * stencil attachment to test against. */
-       ((r->flags & ISIM_RECIPE_WRITES_MEMORY) &&
-        (r->depth_format != PIPE_FORMAT_NONE ||
-         r->stencil_format != PIPE_FORMAT_NONE)) ||
+       /* Early tests belong to a storing fragment, and only one that keeps
+        * the depth it is given (depth mode UNCHANGED). */
+       ((r->flags & ISIM_RECIPE_EARLY_TESTS) &&
+        (r->flags & (ISIM_RECIPE_WRITES_MEMORY | ISIM_RECIPE_WRITES_DEPTH)) !=
+           ISIM_RECIPE_WRITES_MEMORY) ||
        ((r->flags & (ISIM_RECIPE_CLASS1_UPDATES | ISIM_RECIPE_ALPHA_TO_COVERAGE)) &&
         (r->release & 1)))
       return false;
@@ -812,10 +812,21 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
             memcpy(out.vertex, p, out.vertex_size = n);
          break;
       case ISIM_RECORD_TESS:
-         /* u8 domain: 0 triangle, 1 quad. */
-         ok = n == 1 && p[0] <= 1;
-         if (ok)
+         /* u8 domain: 0 triangle, 1 quad; then optionally u8 count and per
+          * per-patch layout u8 dense buffer binding, u32 bytes per patch. */
+         ok = n && p[0] <= 1 &&
+              (n == 1 || (n >= 2 && p[1] && p[1] <= ISIM_TESS_LAYOUTS &&
+                          n == 2u + 5u * p[1]));
+         if (ok) {
             out.tess = p[0] ? ISIM_TESS_QUAD : ISIM_TESS_TRIANGLE;
+            out.tess_layouts = n == 1 ? 0 : p[1];
+            for (unsigned k = 0; k < out.tess_layouts; k++) {
+               const uint8_t *e = p + 2 + 5 * k;
+               out.tess_bindings[k] = e[0];
+               out.tess_patch_bytes[k] = isim_u16(e + 1) | ((uint32_t)isim_u16(e + 3) << 16);
+               ok &= e[0] < out.buffers && out.tess_patch_bytes[k] != 0;
+            }
+         }
          break;
       case ISIM_RECORD_ARGUMENTS:
          ok = n && n <= sizeof(out.arguments);
@@ -828,6 +839,9 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
          return false;
    }
    const bool legacy = !(seen & BITFIELD64_BIT(ISIM_RECORD_TARGETS & 63));
+   /* A post-tessellation program has no vertex ID: no VERTEX record. */
+   if (out.tess && out.vertex_size)
+      return false;
    if (!count || at != size || !isim_validate_recipe(&out, legacy))
       return false;
    *r = out;

@@ -222,7 +222,7 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
        (c->scratch & 3) || c->scratch > 262140 || c->pre_scratch > 4096 ||
        c->shared > 32768 || !c->max_threads || c->max_threads > 1024 ||
        c->max_threads > agx_occupancy_for_register_count(c->gprs).max_threads ||
-       (c->flags & ~0x7f) || c->nbuf > 31 || c->ntex > ISIM_CS_MAX_WORDS ||
+       (c->flags & ~(0x7f | ISIM_CS_FLAG_IMAGEBLOCK)) || c->nbuf > 31 || c->ntex > ISIM_CS_MAX_WORDS ||
        c->nsmp > 16 || c->nword > 16 ||
        c->nsmp + c->nword > ISIM_CS_MAX_SAMPLERS ||
        c->nptr > ISIM_CS_MAX_POINTERS || c->nrange > ISIM_CS_MAX_RANGES ||
@@ -447,6 +447,13 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
       if (p[i] >= 31 || (i && p[i] <= p[i - 1]))
          return false;
    }
+   if (c->flags & ISIM_CS_FLAG_IMAGEBLOCK) {
+      /* The launch takes an imageblock or threadgroup memory, not both. */
+      if (!(p = isim_cs_take(&r, 1)) || !p[0] || p[0] > ISIM_CS_MAX_IMAGEBLOCK_SAMPLE ||
+          c->shared || c->ntg || linked || (c->flags & ISIM_CS_FLAG_RAY_TRACING))
+         return false;
+      c->imageblock = p[0];
+   }
    if (linked ? !isim_decode_functions(&r, c) : r.left != 0)
       return false;
    for (unsigned i = 0; i < c->nconst; i++) {
@@ -591,17 +598,22 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
                    (unsigned)c->rt_driver_bytes, (unsigned)dev->m5_rt.layout.driver_B);
          goto unsupported;
       }
-   } else if (rt && chip != AGX_CHIP_G17P) {
-      /* G15S/G16G: Borealis' own compute ray queries work on these kernels,
-       * but every Apple-kernel ray-tracing case of rt-3 recovered the GPU:
-       * the import is wrong there (rt_layout.md, "Hardware status"). */
-      mesa_loge("isim: ray-tracing kernel refused on %s: Apple ray-query import unverified on this GPU",
-                chip == AGX_CHIP_G15S ? "g15s" : chip == AGX_CHIP_G16G ? "g16g" : "GEN1");
+   } else if (rt && chip == AGX_CHIP_G15S) {
+      /* G15S: every Apple-kernel ray-tracing case of rt-3 recovered the GPU.
+       * The G16G static instance row (rt-6) has no G15S counterpart yet. */
+      mesa_loge("isim: ray-tracing kernel refused on g15s: Apple ray-query import unverified on this GPU");
       goto unsupported;
-   } else if (rt && c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES) {
-      /* Only Apple's static instance intersector has exact pixels on G17P
-       * hardware (rt-5). With a triangle acceleration structure as the root
-       * (compact intersectors, primitive queries) every ray missed. */
+   } else if (rt && chip == AGX_CHIP_G16G &&
+              c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES) {
+      /* Only the static instance intersector uses the shifted profile 1
+       * callbacks. Keep triangle roots out of this hardware row. */
+      mesa_loge("isim: ray-tracing kernel refused on %s: Apple ray-query import unverified "
+                "for %u SCS driver bytes (rt_layout.md)",
+                "g16g", (unsigned)c->rt_driver_bytes);
+      goto unsupported;
+   } else if (rt && c->rt_driver_bytes != ISIM_CS_RT_PRIMITIVE_BYTES &&
+              c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES &&
+              c->rt_driver_bytes != ISIM_CS_RT_QUERY_BYTES) {
       mesa_loge("isim: ray-tracing kernel refused on g17p: triangle-leaf hit protocol unverified "
                 "(rt_layout.md), %u SCS driver bytes", (unsigned)c->rt_driver_bytes);
       goto unsupported;
@@ -674,6 +686,7 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
       .nr_gprs = c->gprs, .scratch_size = c->scratch,
       .agx3_staging_known = true, .agx3_staging_halfs = c->staging,
       .push_count = c->uniforms, .local_size = shared,
+      .imageblock_stride = c->imageblock,
       .uses_matrix16 = !!(c->flags & ISIM_CS_FLAG_MATRIX),
       .uses_ray_traversal = !!(c->flags & ISIM_CS_FLAG_RAY_TRACING),
       .ray_traversal_depth_nonzero = !!(c->flags & ISIM_CS_FLAG_RAY_TRACING),
