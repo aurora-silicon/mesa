@@ -3824,13 +3824,15 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       const uint64_t f = dev->dev.params.features;
       mesa_logw("hk: ray tracing: %s kernel, features 0x%" PRIx64
                 ": ray query %d (render ray query %d, exact prior %d), "
-                "resources %d, G18 compute resources %d; native ray query %d",
+                "resources %d, G18 compute resources %d, compute ray query %d; "
+                "native ray query %d",
                 dev->dev.aurora_v2 ? "aurora" : "asahi", f,
                 hk_g17p_rt_enabled(&dev->dev),
                 !!(f & DRM_ASAHI_FEATURE_RENDER_RAY_QUERY),
                 !!(f & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS),
                 hk_gen1_rq_resources(&dev->dev),
-                !!(f & DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES), native_rq);
+                !!(f & DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES),
+                agx_compute_ray_query(&dev->dev), native_rq);
    }
    dev->gen1_rq_instances = dev->gen1_native_rq;
    dev->gen1_rq_candidates = dev->gen1_rq_instances;

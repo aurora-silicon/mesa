@@ -435,14 +435,19 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
     * (with or without per-kick resources). */
    const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
    const bool compact = rt && c->rt_driver_bytes <= ISIM_CS_RT_COMPACT_BYTES;
+   /* agx_compute_ray_query(): drm/aurora takes the compute SCS layout and
+    * intersection tables only with DRM_AURORA_FEAT_COMPUTE_RAY_QUERY; without
+    * it every kick of this kernel would be refused at submit. */
    if (rt &&
-       (!dev->gen1_native_rq || !dev->gen1_rq_instances ||
+       (!agx_compute_ray_query(&dev->dev) || !dev->gen1_native_rq || !dev->gen1_rq_instances ||
         (compact ? !dev->gen1_rq_compact_state :
                    (!dev->gen1_rq_candidates || !dev->gen1_rq_state)) ||
         (hk_gen1_ray_query_scs_layout_for(dev, !compact) >> 48) < c->rt_driver_bytes)) {
-      mesa_loge("isim: ray-tracing kernel refused: native ray query %d (kernel ray-query "
-                "features %d, resources %d), %s state %d, %u SCS driver bytes",
-                dev->gen1_native_rq, hk_g17p_rt_enabled(&dev->dev),
+      mesa_loge("isim: ray-tracing kernel refused: kernel compute ray query %d, native ray "
+                "query %d (kernel ray-query features %d, resources %d), %s state %d, "
+                "%u SCS driver bytes",
+                agx_compute_ray_query(&dev->dev), dev->gen1_native_rq,
+                hk_g17p_rt_enabled(&dev->dev),
                 hk_gen1_rq_resources(&dev->dev), compact ? "compact" : "candidate",
                 compact ? dev->gen1_rq_compact_state != NULL : dev->gen1_rq_state != NULL,
                 (unsigned)c->rt_driver_bytes);
