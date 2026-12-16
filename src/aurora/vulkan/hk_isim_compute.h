@@ -591,6 +591,20 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
                    (unsigned)c->rt_driver_bytes, (unsigned)dev->m5_rt.layout.driver_B);
          goto unsupported;
       }
+   } else if (rt && chip != AGX_CHIP_G17P) {
+      /* G15S/G16G: their kernels take no compute SCS layout or intersection
+       * pool (the G15 backend refuses nonzero fields; G16G recovered the GPU on
+       * every rt-3 kick). ISIM_COMPUTE_ACCEPT gains RK when they do. */
+      mesa_loge("isim: ray-tracing kernel refused on %s: ray query needs kernel RT UAPI on this GPU",
+                chip == AGX_CHIP_G15S ? "g15s" : chip == AGX_CHIP_G16G ? "g16g" : "GEN1");
+      goto unsupported;
+   } else if (rt && c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES) {
+      /* Only Apple's static instance intersector has exact pixels on G17P
+       * hardware (rt-5). With a triangle acceleration structure as the root
+       * (compact intersectors, primitive queries) every ray missed. */
+      mesa_loge("isim: ray-tracing kernel refused on g17p: triangle-leaf hit protocol unverified "
+                "(rt_layout.md), %u SCS driver bytes", (unsigned)c->rt_driver_bytes);
+      goto unsupported;
    } else if (rt &&
        (!agx_compute_ray_query(&dev->dev) || !dev->gen1_native_rq || !dev->gen1_rq_instances ||
         (compact ? !dev->gen1_rq_compact_state :
