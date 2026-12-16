@@ -21,6 +21,10 @@ enum isim_compute_source {
    ISIM_CS_TEXTURES = 44, /* dense texture descriptors */
    ISIM_CS_IMAGES = 45,   /* dense PBE descriptors, same indices */
    ISIM_CS_SAMPLERS = 48, /* bound samplers, then constexpr samplers */
+   /* A kernel that calls dynamic library functions: the call context record.
+    * With the context flag (uniform source 62) zero, only the constant
+    * program reads it, 4 bytes at +20 that main then ignores (compute.py). */
+   ISIM_CS_CALL_RECORD = 61,
 };
 
 enum isim_compute_range_kind {

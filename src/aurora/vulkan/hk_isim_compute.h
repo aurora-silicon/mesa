@@ -198,6 +198,9 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
       case ISIM_CS_SAMPLERS:
          ok = !e->flags && c->nsmp + c->nword;
          break;
+      case ISIM_CS_CALL_RECORD:
+         ok = !e->flags;
+         break;
       default:
          ok = b && e->flags == !!(b->access & ISIM_CS_ACCESS_WRITE);
          break;
