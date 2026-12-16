@@ -287,7 +287,7 @@ isim_decode_pixel(struct isim_recipe *out, const uint8_t *p, size_t n)
 static bool
 isim_validate_recipe(const struct isim_recipe *r, bool legacy)
 {
-   unsigned written = 0;
+   unsigned written = 0, end = 0;
    for (unsigned i = 0; i < r->rt_count; i++) {
       const unsigned mask = r->masks[i];
       if (mask)
@@ -296,15 +296,33 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
                      (mask != 0 && mask != 1 && mask != 2 &&
                       !(mask == 3 && r->formats[i] == PIPE_FORMAT_R16G16_FLOAT) && mask != 15)))
          return false;
+      /* (e) TARGETS: every present slot has Apple's tile slot, in index
+       * order inside one 128-byte sample, for the link to move it. */
+      if (!legacy && r->formats[i] != PIPE_FORMAT_NONE &&
+          (!r->tile_sizes[i] || r->tile_offsets[i] < end ||
+           r->tile_offsets[i] + r->tile_sizes[i] > 128))
+         return false;
+      if (!legacy && r->tile_sizes[i])
+         end = r->tile_offsets[i] + r->tile_sizes[i];
    }
-   if (r->rt_count > 2 || (r->samples != 1 && r->samples != 4) || r->classes != written ||
+   if (r->rt_count > (legacy ? 2 : ISIM_MAX_RTS) || (r->samples != 1 && r->samples != 4) ||
+       r->classes != written ||
        r->depth_format != PIPE_FORMAT_NONE || r->stencil_format != PIPE_FORMAT_NONE ||
        r->flags || r->vertex_size || r->arguments_size)
       return false;
-   return (r->classes == 0 && r->release == 0) ||
-          (r->classes == 1 && (r->release == 0x2f3 || r->release == 0x2f2 || r->release == 0x2f0)) ||
-          (r->classes == 2 && r->release == 0x2cf) ||
-          (r->classes == 3 && r->release == 0x2c3);
+   if (!r->classes)
+      return r->release == 0;
+   /* The release frees the class pairs of the colour partitions the fragment
+    * does not touch; bits 0 and 1 keep their single-partition forms. */
+   const unsigned partitions = isim_colour_partitions(r->classes);
+   unsigned colours = 0;
+   for (unsigned p = 0; p < 3; p++) {
+      if (partitions & (1u << p))
+         colours |= 12u << (2 * p);
+   }
+   return (r->release | 3) == (0x2ffu ^ colours) &&
+          ((r->release & 3) == 3 ||
+           (partitions == 1 && ((r->release & 3) == 2 || (r->release & 3) == 0)));
 }
 
 enum isim_record {

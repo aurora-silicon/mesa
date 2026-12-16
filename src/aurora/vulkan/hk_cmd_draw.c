@@ -13512,12 +13512,22 @@ isim_link_compatible(bool fragment, const struct hk_shader_info *info, const voi
           e->native_spills || e->blend.logicop_enable || e->blend.alpha_to_coverage ||
           e->blend.alpha_to_one)
          return false;
-      for (unsigned rt = 0; rt < 2; ++rt) {
-         if (!r->masks[rt] && e->rt_formats[rt] == PIPE_FORMAT_NONE)
+      /* With record TARGETS the link moves Apple's tile accesses to this
+       * pass's layout (isim_link_tiles), so a slot the fragment has no
+       * attachment for, or leaves unwritten where the pass has none, is
+       * free. Older recipes carry code placed for exactly their formats. */
+      bool apple = false;
+      for (unsigned rt = 0; rt < r->rt_count; ++rt)
+         apple |= r->tile_sizes[rt] != 0;
+      for (unsigned rt = 0; rt < (apple ? ISIM_MAX_RTS : 2); ++rt) {
+         const unsigned format = rt < r->rt_count ? r->formats[rt] : PIPE_FORMAT_NONE;
+         const unsigned mask = rt < r->rt_count ? r->masks[rt] : 0;
+         if ((apple && format == PIPE_FORMAT_NONE) ||
+             (!mask && e->rt_formats[rt] == PIPE_FORMAT_NONE))
             continue;
-         if (e->rt_formats[rt] != r->formats[rt] ||
-             (r->masks[rt] && (e->remap[rt] != rt || (e->preserve_rt & BITFIELD_BIT(rt)))) ||
-             (e->blend.rt[rt].colormask & r->masks[rt]) != r->masks[rt])
+         if (e->rt_formats[rt] != format ||
+             (mask && (e->remap[rt] != rt || (e->preserve_rt & BITFIELD_BIT(rt)))) ||
+             (e->blend.rt[rt].colormask & mask) != mask)
             return false;
       }
       return true;
@@ -13568,8 +13578,18 @@ hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
          hk_shader_fast_link_promote_locked(shader, linked);
    } else if (shader->info.isim_monolithic) {
       const bool fs = shader->info.stage == MESA_SHADER_FRAGMENT;
-      linked = isim_link_compatible(fs, &shader->info, key)
-                  ? hk_fast_link(dev, fs, shader, NULL, NULL, 0) : NULL;
+      /* An Apple fragment's colour tile accesses follow this pass's layout. */
+      struct agx_shader_part part;
+      const int tiles =
+         !isim_link_compatible(fs, &shader->info, key) ? -1
+         : fs && shader->info.isim_recipe
+            ? isim_link_tiles(shader, &((const struct hk_fast_link_key_fs *)key)->epilog, &part)
+            : 0;
+      linked = tiles >= 0 ? hk_fast_link_part(dev, fs, shader, tiles ? &part : NULL,
+                                              NULL, NULL, 0, NULL)
+                          : NULL;
+      if (tiles > 0)
+         free(part.binary);
       if (linked) {
          linked->fs_color_written = fs ? shader->b.info.color_rts_written : 0;
          hk_shader_fast_link_publish_locked_hashed(

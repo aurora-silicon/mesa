@@ -70,3 +70,22 @@ struct isim_recipe {
 };
 
 const struct isim_recipe *isim_recipe_for(unsigned id);
+
+/* Colour partitions (pixel class pairs) a fragment writing these slots
+ * touches: slot s < 3 uses partition s, every later slot partition 0, as
+ * agx3_g17p_mrt_class_pair and Apple's fragments do. */
+static inline unsigned
+isim_colour_partitions(unsigned written)
+{
+   return (written & 7) | ((written & ~7u) ? 1 : 0);
+}
+
+/* Fast link of an Apple fragment for one render pass: moves its colour tile
+ * accesses to the pass's layout (hk_isim_tiles.h). 0: link the shader as it
+ * is; 1: link *part, a copy of its main with the pass's offsets, then free
+ * part->binary; -1: the pass cannot hold an attachment the code reaches. */
+struct hk_shader;
+struct agx_fs_epilog_key;
+struct agx_shader_part;
+int isim_link_tiles(const struct hk_shader *s, const struct agx_fs_epilog_key *key,
+                    struct agx_shader_part *part);
