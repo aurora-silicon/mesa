@@ -5293,7 +5293,7 @@ isim_heap_samplers(struct hk_cmd_buffer *cmd, const struct hk_descriptor_set *se
        n > HK_ISIM_HEAP_SAMPLER_FIRST)
       return 0;
    if (!n)
-      return h->samplers_va;
+      return h->va[HK_ISIM_HEAP_SAMPLERS];
 
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    uint64_t va = 0;

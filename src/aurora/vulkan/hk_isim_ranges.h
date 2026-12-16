@@ -33,7 +33,7 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
             /* A bindless stage's own sampler states are its recipe's
              * sampler words, in GPU_LD_MD order (no bound samplers). */
             pointers[j] = b == ISIM_PTR_TEXTURE_HEAP
-                             ? hk_isim_heap_va(set, false)
+                             ? hk_isim_heap_va(set, HK_ISIM_HEAP_TEXTURES)
                              : isim_heap_samplers(cmd, set, p->constants,
                                                   p->constant_count);
             if (!pointers[j])

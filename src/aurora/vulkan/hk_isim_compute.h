@@ -185,9 +185,13 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
       case ISIM_CS_SAMPLERS:
          ok = !e->flags && c->nsmp + c->nword;
          break;
-      case ISIM_CS_TEXTURE_HEAP:
-      case ISIM_CS_SAMPLER_HEAP:
+      case ISIM_CS_HEAP_TEXTURES:
+      case ISIM_CS_HEAP_SAMPLERS:
+      case ISIM_CS_HEAP_INFO:
          ok = !e->flags;
+         break;
+      case ISIM_CS_HEAP_IMAGES: /* written: Apple marks it so */
+         ok = e->flags <= 1;
          break;
       default:
          ok = b && e->flags == !!(b->access & ISIM_CS_ACCESS_WRITE);
@@ -378,18 +382,27 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
       goto out;
    }
 
-   bool reads = false, storage = false;
+   bool reads = false, storage = false, heap_writes = false, texels = false;
    for (unsigned i = 0; i < c->ntex; i++) {
       reads |= !!(c->textures[i].access & ISIM_CS_ACCESS_READ);
       storage |= c->textures[i].access == (ISIM_CS_ACCESS_READ | ISIM_CS_ACCESS_WRITE);
    }
+   /* Bindless textures are in no texture list: the heaps they come from
+    * say what the kernel does with images, for barriers and flushes. */
+   for (unsigned i = 0; i < c->nptr; i++) {
+      reads |= c->pointers[i].source == ISIM_CS_HEAP_TEXTURES;
+      heap_writes |= c->pointers[i].source == ISIM_CS_HEAP_IMAGES;
+      texels |= c->pointers[i].source == ISIM_CS_HEAP_INFO;
+   }
+   storage |= heap_writes;
    struct hk_shader *s = &obj->variants[0];
    s->info = (struct hk_shader_info){
       .stage = stage, .set_count = 2, .isim_compute = id,
       .reads_external_memory = true,
-      .writes_external_memory = !!(c->flags & ISIM_CS_FLAG_WRITES),
+      .writes_external_memory = !!(c->flags & ISIM_CS_FLAG_WRITES) || heap_writes,
       .reads_images = reads, .reads_storage_images = storage,
-      .writes_images = !!(c->flags & ISIM_CS_FLAG_WRITES_IMAGES),
+      .writes_images = !!(c->flags & ISIM_CS_FLAG_WRITES_IMAGES) || heap_writes,
+      .reads_texel_buffers = texels,
       .agx3_root_reads = HK_ROOT_READS_PUSH,
       .agx3_push_read_dwords = c->words == 32 ? UINT64_MAX
                                               : BITFIELD64_MASK(2 * c->words),
