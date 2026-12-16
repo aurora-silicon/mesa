@@ -284,6 +284,29 @@ isim_decode_pixel(struct isim_recipe *out, const uint8_t *p, size_t n)
    return true;
 }
 
+/* Record SAMPLING: per stage, vertex then fragment, u16 compare, u16 one_d,
+ * u16 one_d_array (tests/metal/native/sampling.py). Bit i of compare is dense
+ * sampler i (bound samplers, then the constexpr samplers); bit i of the
+ * others dense texture i. Follows CORE, so the stages' tables are known. */
+static bool
+isim_decode_sampling(struct isim_recipe *out, const uint8_t *p, size_t n)
+{
+   if (n != 12)
+      return false;
+   for (unsigned i = 0; i < 2; i++) {
+      struct isim_stage *s = &out->stages[i];
+      const unsigned nt = __builtin_popcount(s->textures);
+      const unsigned ns = __builtin_popcount(s->samplers) + s->constant_count;
+      s->compare = isim_u16(p + 6 * i);
+      s->one_d = isim_u16(p + 6 * i + 2);
+      s->one_d_array = isim_u16(p + 6 * i + 4);
+      if ((s->compare >> ns) || ((s->one_d | s->one_d_array) >> nt) ||
+          (s->one_d & s->one_d_array))
+         return false;
+   }
+   return true;
+}
+
 /* Rules every decoded recipe must satisfy. Owners relax their own clauses. */
 static bool
 isim_validate_recipe(const struct isim_recipe *r, bool legacy)
@@ -315,6 +338,7 @@ enum isim_record {
    ISIM_RECORD_PIXEL = 0x12,
    ISIM_RECORD_VERTEX = 0x20,
    ISIM_RECORD_ARGUMENTS = 0x30,
+   ISIM_RECORD_SAMPLING = 0x31,
 };
 
 /* ISR1: the CORE body after the magic. ISR2: u8 record count, then records of
@@ -354,6 +378,7 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
       case ISIM_RECORD_TARGETS: ok = isim_decode_targets(&out, p, n); break;
       case ISIM_RECORD_DEPTH: ok = isim_decode_depth(&out, p, n); break;
       case ISIM_RECORD_PIXEL: ok = isim_decode_pixel(&out, p, n); break;
+      case ISIM_RECORD_SAMPLING: ok = isim_decode_sampling(&out, p, n); break;
       case ISIM_RECORD_VERTEX:
          ok = n && n <= sizeof(out.vertex);
          if (ok)
