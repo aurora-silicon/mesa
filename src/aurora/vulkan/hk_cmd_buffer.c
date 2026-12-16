@@ -5329,6 +5329,18 @@ hk_isim_siri_ranges(struct hk_cmd_buffer *cmd,
    return ranges[0].address && ranges[2].address;
 }
 
+/* The low word of a pushed resource ID is its set 1 array index; index 0 is
+ * the null texture. Apple's is_null_texture() only compares these words. */
+static bool
+isim_texture_index(struct hk_cmd_buffer *cmd, unsigned slot, uint32_t *index)
+{
+   const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   if (slot >= 16 || !(desc->push_written_dwords & BITFIELD64_BIT(2 * slot)))
+      return false;
+   memcpy(index, desc->root.push + 8 * slot, sizeof(*index));
+   return true;
+}
+
 static bool
 isim_resource_tables(struct hk_cmd_buffer *cmd, unsigned first,
                      uint32_t textures, uint32_t samplers,

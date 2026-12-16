@@ -149,6 +149,18 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
          if (op->offset || n > sizeof(op->literal) || !(p = isim_take(reader, n)))
             return false;
          memcpy(op->literal, p, n);
+      } else if (op->binding == ISIM_LOAD_TEXTURE_INDEX) {
+         /* One byte per 32-bit word: a position in this stage's dense
+          * texture table, or ISIM_NULL_TEXTURE for the sentinel. */
+         size_t n = op->count / 2;
+         if (op->offset || (op->count & 1) || n > sizeof(op->literal) ||
+             !(p = isim_take(reader, n)))
+            return false;
+         for (unsigned k = 0; k < n; k++) {
+            if (p[k] != ISIM_NULL_TEXTURE && p[k] >= nt)
+               return false;
+         }
+         memcpy(op->literal, p, n);
       } else if (op->binding == 45) {
          if (!vertex || op->offset || op->count != 2)
             return false;

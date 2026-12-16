@@ -2,6 +2,15 @@
 #pragma once
 #include <stdint.h>
 
+/* isim_load.binding values other than buffer slots. A texture-index load
+ * fills one 32-bit word per literal byte with the bound resource index of that
+ * dense texture (0 when the Metal slot is empty), or with 0 for
+ * ISIM_NULL_TEXTURE, so Apple's is_null_texture() compares equal exactly for
+ * empty slots. */
+#define ISIM_LOAD_TEXTURE_INDEX 254
+#define ISIM_LOAD_LITERAL 255
+#define ISIM_NULL_TEXTURE 255
+
 struct isim_load {
    uint16_t start, count;
    uint8_t binding;
