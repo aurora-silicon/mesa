@@ -280,7 +280,7 @@ struct hk_shader_info {
     * pixel export. Do not splice Mesa prologs or epilogs into its text. */
    bool isim_monolithic, isim_vfx;
    bool isim_xgc;
-   bool isim_siri_blur;
+   uint16_t isim_compute; /* hk_isim_compute.h recipe id */
    uint16_t isim_recipe;
    uint8_t isim_plane_format; /* PIPE_FORMAT_NONE or audited RT0 format */
    /* Bitmask of root.dynamic_buffers[] slots statically read by this shader.
