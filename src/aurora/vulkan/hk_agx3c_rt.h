@@ -214,6 +214,14 @@ struct hk_m5_rt {
    uint64_t apple_default_program;
 };
 
+/* RIA3 static triangle intersectors. Compact rays keep the hit in the
+ * packet. Instance rays use the full warp, ending in 32 compressed pointers.
+ * Both share the Apple table and can execute in the same compute command. */
+#define HK_M5_RT_APPLE_DRIVER_B   72u
+#define HK_M5_RT_APPLE_INSTANCE_B 2112u
+static_assert(HK_M5_RT_APPLE_INSTANCE_B + 32 * 6 == 32 * HK_M5_RT_APPLE_DRIVER_B,
+              "RIA3 committed instance pointers fill the driver payload");
+
 /* Threads in one clique of the SCS layout. */
 #define HK_M5_RT_CLIQUE_THREADS 32u
 
@@ -269,6 +277,14 @@ hk_m5_rt_pack_layout(const struct hk_m5_rt_layout *l)
    return (uint64_t)l->depth | ((uint64_t)l->levels << 16) |
           ((uint64_t)l->cliques << 24) | ((uint64_t)l->user_B << 32) |
           ((uint64_t)l->driver_B << 48);
+}
+
+static inline uint64_t
+hk_m5_rt_apple_layout(const struct hk_m5_rt *rt)
+{
+   struct hk_m5_rt_layout layout = rt->layout;
+   layout.driver_B = HK_M5_RT_APPLE_DRIVER_B;
+   return hk_m5_rt_pack_layout(&layout);
 }
 
 static inline bool

@@ -205,10 +205,13 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
    const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
    const bool linked = c->flags & ISIM_CS_FLAG_LINKED;
    c->rt_driver_bytes = isim_cs_u16(h + 82);
-   /* G17S: only Apple's compact intersector<> kernels (rt_layout.md "g17s"). */
+   /* The G17S worker checks GPU_LD_MD and the result accesses before
+    * encoding the 72-byte static profile (rt_layout.md "g17s"). */
    const bool rt_m5 = chip == AGX_CHIP_G17S;
    if (rt != !!c->rt_driver_bytes || (rt && linked) ||
-       c->rt_driver_bytes > (rt_m5 ? ISIM_CS_RT_M5_DRIVER_BYTES : ISIM_CS_RT_DRIVER_BYTES) ||
+       (rt && rt_m5 && c->rt_driver_bytes != ISIM_CS_RT_M5_COMPACT_BYTES &&
+        c->rt_driver_bytes != ISIM_CS_RT_M5_DRIVER_BYTES) ||
+       c->rt_driver_bytes > ISIM_CS_RT_DRIVER_BYTES ||
        (c->rt_driver_bytes > ISIM_CS_RT_COMPACT_BYTES &&
         c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES &&
         c->rt_driver_bytes != ISIM_CS_RT_QUERY_BYTES) ||
@@ -577,7 +580,7 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
     * (with or without per-kick resources).
     *
     * G17S (AGX3C) kernels use Apple's RIA3 runtime on the M5 intersector:
-    * the device's SCS layout, the runtime words of hk_m5_rq_apple_words(),
+    * the Apple SCS layout, the runtime words of hk_m5_rq_apple_words(),
     * AS IDs of the M5 AS table (hk_m5_as_id_at()), and the intersection
     * table whose programs keep RIA3's ray-packet layout
     * (hk_m5_rt_build_apple_tri_program(), rt_layout.md "g17s"). The layout
@@ -589,8 +592,11 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
    const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
    const bool compact = rt && c->rt_driver_bytes <= ISIM_CS_RT_COMPACT_BYTES;
    if (rt && chip == AGX_CHIP_G17S) {
+      static_assert(ISIM_CS_RT_M5_DRIVER_BYTES == HK_M5_RT_APPLE_DRIVER_B,
+                    "the Apple table must cover every admitted M5 payload");
       if (!agx_compute_ray_query(&dev->dev) || !dev->m5_rt.enabled || !dev->m5_rt.apple_pool ||
-          !dev->m5_native_as || dev->m5_rt.layout.driver_B < c->rt_driver_bytes) {
+          !dev->m5_native_as || dev->m5_rt.layout.levels != 1 ||
+          dev->m5_rt.layout.driver_B < HK_M5_RT_APPLE_DRIVER_B) {
          mesa_loge("isim: ray-tracing kernel refused on M5: kernel compute ray query %d, "
                    "M5 ray tracing %d, Apple table %d, M5 AS %d, %u of %u SCS driver bytes",
                    agx_compute_ray_query(&dev->dev), dev->m5_rt.enabled,

@@ -388,7 +388,13 @@ check_m5_rt_apple_table(const struct hk_device *dev)
    struct drm_asahi_cmd_compute_with_prior cmd;
    memset(&cmd, 0, sizeof(cmd));
    hk_m5_rt_fill_compute(dev, &cmd, true);
-   CHECK(cmd.scs_layout == rt->scs_layout);
+   CHECK(cmd.scs_layout == hk_m5_rt_apple_layout(rt));
+   CHECK((cmd.scs_layout >> 48) == 72);
+   uint32_t stacks, driver, total;
+   CHECK(hk_m5_rt_layout_ends(cmd.scs_layout, &stacks, &driver, &total));
+   CHECK(stacks == rt->stacks_end);
+   CHECK(driver == stacks + rt->layout.cliques * (2112 + 32 * 6));
+   CHECK(total == driver + rt->layout.cliques * 32 * 8);
    CHECK(cmd.intersection_pool == rt->apple_pool->va->addr);
    CHECK(cmd.intersection_pool_bytes == HK_M5_RT_POOL_B);
    CHECK(cmd.intersection_first == HK_M5_RT_FIRST_BLOCK);

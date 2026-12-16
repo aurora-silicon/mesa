@@ -49,6 +49,7 @@ TYPE(hk_bvh_header, 4);
 
 struct hk_isim_instance_args {
    uint64_t descriptors, stride, instances, tlas, size, error, blases;
+   uint64_t m5_blas_ids;
    uint32_t count, blas_count, user_id, pass;
 };
 
