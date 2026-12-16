@@ -376,10 +376,13 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
       unsigned b = op->binding;
       uint64_t addr = 0;
       if (b == 255) {
-         sources[count] = op->count * 2 <= sizeof(op->literal)
+         /* Literals past the op's own bytes (interned, isim_load_bytes) are
+          * uploaded for every draw. */
+         const uint8_t *bytes = isim_load_bytes(op);
+         sources[count] = bytes == op->literal && op->count * 2 <= sizeof(op->literal)
                              ? HK_G17P_RANGE_SOURCE_CONSTANT
                              : HK_G17P_RANGE_SOURCE_UPLOADED;
-         addr = isim_upload_cached(cmd, op->literal, op->literal, op->count * 2, 4);
+         addr = isim_upload_cached(cmd, bytes, bytes, op->count * 2, 4);
       } else if (b == ISIM_LOAD_TEXTURE_INDEX) {
          /* The words follow the pushed texture indices: never a constant. */
          isim_range_aux(cmd, shader, count, HK_ISIM_RANGE_TEXTURE_INDEX, 0, j);
@@ -435,7 +438,7 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
          sources[count] = HK_G17P_RANGE_SOURCE_UPLOADED;
          addr = hk_pool_upload(cmd, words, n * sizeof(words[0]), 4);
       } else if (b == ISIM_LOAD_CONSTANT_DATA) {
-         const uint64_t data = hk_pool_upload(cmd, op->literal, op->offset, 16);
+         const uint64_t data = hk_pool_upload(cmd, isim_load_bytes(op), op->offset, 16);
          if (!data)
             return false;
          sources[count] = HK_G17P_RANGE_SOURCE_UPLOADED;
