@@ -172,7 +172,10 @@ isim_mesh_stage(struct hk_device *dev, struct hk_api_shader *obj, unsigned id,
       .main_offset = p->entry, .agx3_staging_known = true,
       .agx3_staging_halfs = p->staging,
       .agx3_root_uniform_usage_valid = true, .push_count = p->uniforms,
-      .local_size = m->total,
+      /* M5 programs take threadgroup memory in 64-byte units
+       * (agx3_g17g_mesh_program_generate()). */
+      .local_size = agx_chip_gen1_mesh(dev->dev.chip) ? m->total
+                                                      : ALIGN_POT(m->total, 64),
       .workgroup_size = {threads[0], threads[1], threads[2]},
    };
    const struct isim_extra *row = &isim_extra_rows[id - ISIM_DYNAMIC_FIRST];
@@ -304,7 +307,8 @@ isim_object_stage(struct hk_device *dev, struct hk_api_shader *obj, unsigned id,
       .main_offset = p->entry, .agx3_staging_known = true,
       .agx3_staging_halfs = p->staging,
       .agx3_root_uniform_usage_valid = true, .push_count = p->uniforms,
-      .local_size = o->shared,
+      .local_size = agx_chip_gen1_mesh(dev->dev.chip) ? o->shared
+                                                      : ALIGN_POT(o->shared, 64),
       .workgroup_size = {threads[0], threads[1], threads[2]},
    };
    /* The record and payload slot (agx_vdm_m5_mesh_set_task_payload()); the
