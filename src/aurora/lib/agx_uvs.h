@@ -40,6 +40,13 @@ struct agx_unlinked_uvs_layout {
     */
    uint64_t written;
 
+   /* The subset of written whose components are 16-bit. The vertex shader
+    * stores them after every 32-bit varying, packed in pairs, with each of
+    * the smooth, flat and linear groups padded to a whole word. Only
+    * precompiled (iSim) vertex programs set it.
+    */
+   uint64_t written_16;
+
    /* Fully packed data structure */
    struct agx_vdm_state_vertex_outputs_packed vdm;
 
@@ -67,14 +74,16 @@ struct agx_unlinked_uvs_layout {
     */
    bool relocatable : 1;
 
-   /* Number of 32-bit components written for each slot. TODO: Model 16-bit.
+   /* Number of components written for each slot, 16-bit ones for the slots
+    * in written_16.
     *
-    * Invariant: sum_{slot} (components[slot]) =
-    *            group_offs[PSIZ] - group_offs[VARYINGS]
+    * Invariant: the 32-bit components plus the 16-bit components of each
+    * interpolation group rounded up to pairs sum to
+    * group_offs[PSIZ] - group_offs[VARYINGS].
     */
    uint8_t components[VARYING_SLOT_MAX];
 };
-static_assert(sizeof(struct agx_unlinked_uvs_layout) == 88, "packed");
+static_assert(sizeof(struct agx_unlinked_uvs_layout) == 96, "packed");
 
 unsigned agx_nir_user_words(struct nir_shader *s);
 
@@ -100,8 +109,15 @@ struct agx_varyings_vs {
    /* If the user varying slot is written, this is the base index that the first
     * component of the slot is written to. The next components are found in the
     * next indices. Otherwise 0, aliasing position.
+    *
+    * A 16-bit slot has no UVS word of its own: its index is 4 plus its first
+    * coefficient slot past the 32-bit varyings (user_32 plus the 16-bit
+    * components before it), one per component.
     */
    unsigned slots[VARYING_SLOT_MAX];
+
+   /* Number of 32-bit and of 16-bit user varying components. */
+   unsigned user_32, user_16;
 };
 
 void agx_assign_uvs(struct agx_varyings_vs *varyings,
