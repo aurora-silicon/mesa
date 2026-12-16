@@ -8,7 +8,9 @@
  * each buffer a range loads from, each texture's index with its Metal
  * texture type and each bound sampler's index, then, for a kernel that reads
  * the stage-in region, the region as two uvec4 (origin, size, each with a
- * zero w). Everything else comes from the recipe and the dispatch.
+ * zero w, or an indirect region's address: hk_isim_compute_abi.h), then the
+ * bind stride of each buffer a dynamic-stride layout fetches from. Everything
+ * else comes from the recipe and the dispatch.
  */
 #include "hk_isim_compute_abi.h"
 #include "hk_isim_image.h"
@@ -211,17 +213,37 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
       if (!tables[2])
          return false;
    }
-   /* Apple's fetch reads setStageInRegion's six words, origin then size. */
+   /* Apple's fetch reads setStageInRegion's six words, origin then size:
+    * the constant program from source 40's pointer and main from uniforms
+    * a range loads from it, both by the GPU at launch. An indirect region
+    * (MTLStageInRegionIndirectArguments, the same six words) is read where
+    * the buffer holds it, after whatever wrote it. */
    uint64_t region = 0;
    if (c->flags & ISIM_CS_FLAG_STAGE_IN) {
       uint32_t pushed[8], words[ISIM_CS_STAGE_IN_BYTES / 4];
       memcpy(pushed, push + w, sizeof(pushed));
       w += ISIM_CS_STAGE_IN_WORDS;
-      memcpy(words, pushed, 12);
-      memcpy(words + 3, pushed + 4, 12);
-      region = hk_pool_upload(cmd, words, sizeof(words), 16);
-      if (!region)
-         return false;
+      if (pushed[3] == ISIM_CS_STAGE_IN_INDIRECT) {
+         region = pushed[0] | (uint64_t)pushed[1] << 32;
+         if (!region || (region & 3) || region >= (UINT64_C(1) << 48) ||
+             (pushed[2] | pushed[4] | pushed[5] | pushed[6] | pushed[7]))
+            return false;
+      } else {
+         if (pushed[3] || pushed[7])
+            return false;
+         memcpy(words, pushed, 12);
+         memcpy(words + 3, pushed + 4, 12);
+         region = hk_pool_upload(cmd, words, sizeof(words), 16);
+         if (!region)
+            return false;
+      }
+   }
+   /* A dynamic-stride layout's bind stride, in bytes (the low 32 bits of
+    * attributeStride), by buffer. */
+   uint32_t stride[31] = {0};
+   for (unsigned i = 0; i < c->nbuf; i++) {
+      if (c->buffers[i].access & ISIM_CS_ACCESS_STRIDE)
+         stride[i] = (uint32_t)push[w++];
    }
    assert(w == c->words);
 
@@ -373,6 +395,8 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
          uint32_t v = 0;
          if (k->type == ISIM_CS_LOCAL_ARGUMENT_OFFSET) {
             v = c->tg_offset[k->index];
+         } else if (k->type == ISIM_CS_ATTRIBUTE_STRIDE) {
+            v = stride[isim_cs_buffer(c, k->index) - c->buffers]; /* decoded */
          } else {
             /* ImageHeapIndex: the texture's index in the Metal heaps, its
              * pushed resource index; 0 for the index nothing reads. An

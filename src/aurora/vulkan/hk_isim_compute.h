@@ -236,9 +236,10 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
    for (unsigned i = 0; i < c->nbuf; i++) {
       c->buffers[i] = (struct isim_compute_resource){p[2 * i], p[2 * i + 1]};
       if (c->buffers[i].slot >= 31 || (i && c->buffers[i].slot <= c->buffers[i - 1].slot) ||
-          !(c->buffers[i].access & ISIM_CS_ACCESS_READ) || (c->buffers[i].access & ~7))
+          !(c->buffers[i].access & ISIM_CS_ACCESS_READ) || (c->buffers[i].access & ~15))
          return false;
       c->nbounds += !!(c->buffers[i].access & ISIM_CS_ACCESS_BOUNDS);
+      c->nstrides += !!(c->buffers[i].access & ISIM_CS_ACCESS_STRIDE);
    }
    p += 2 * c->nbuf;
    for (unsigned i = 0; i < c->ntex; i++) {
@@ -257,8 +258,9 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
    }
    const bool stage_in = c->flags & ISIM_CS_FLAG_STAGE_IN;
    c->words = c->nbuf + c->nbounds + c->ntex + c->nsmp +
-              (stage_in ? ISIM_CS_STAGE_IN_WORDS : 0);
-   if (c->words > ISIM_CS_MAX_WORDS || !(p = isim_cs_take(&r, 8 * c->nword)))
+              (stage_in ? ISIM_CS_STAGE_IN_WORDS : 0) + c->nstrides;
+   if (c->words > ISIM_CS_MAX_WORDS || (c->nstrides && !stage_in) ||
+       !(p = isim_cs_take(&r, 8 * c->nword)))
       return false;
    for (unsigned i = 0; i < c->nword; i++)
       c->constexprs[i] = isim_cs_u64(p + 8 * i);
@@ -399,7 +401,7 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
          return false;
    }
 
-   unsigned indexed = 0;
+   unsigned indexed = 0, strided = 0;
    for (unsigned i = 0; i < c->nconst; i++) {
       if (!(p = isim_cs_take(&r, 4)))
          return false;
@@ -415,6 +417,12 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
          if (!found || !heap)
             return false;
          indexed += e->index != ISIM_CS_HEAP_EXTRA;
+      } else if (e->type == ISIM_CS_ATTRIBUTE_STRIDE) {
+         /* Names a buffer with a pushed stride: each such buffer once. */
+         const struct isim_compute_resource *b = e->index < 31 ? isim_cs_buffer(c, e->index) : NULL;
+         if (!b || !(b->access & ISIM_CS_ACCESS_STRIDE))
+            return false;
+         strided++;
       } else if (e->type != ISIM_CS_LOCAL_ARGUMENT_OFFSET || e->index >= 31) {
          return false;
       }
@@ -430,7 +438,7 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
    if (linked && (heap || heap_writes || indexed || c->ntex || c->nsmp || c->nword))
       return false;
    /* The heap names every texture; heap writes need it. */
-   if (heap ? indexed != c->ntex : heap_writes)
+   if ((heap ? indexed != c->ntex : heap_writes) || strided != c->nstrides)
       return false;
    if (!(p = isim_cs_take(&r, c->ntg)))
       return false;
