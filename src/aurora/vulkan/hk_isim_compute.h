@@ -9,7 +9,9 @@
  * allocation. Each pipeline variant fixes its threadgroup size and the
  * lengths of its dynamic threadgroup arguments.
  */
+#include "hk_acceleration_structure.h"
 #include "hk_isim_compute_abi.h"
+#include "util/log.h"
 
 static_assert(ISIM_CS_LIVE_WORDS == AGX3_CPROG_INPUT_WORDS, "live input words");
 
@@ -100,14 +102,22 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
    c->nconst = h[92];
    c->ntg = h[93];
 
-   if (isim_cs_u16(h + 82) || !c->size || c->size > (1u << 20) ||
+   c->rt_driver_bytes = isim_cs_u16(h + 82);
+   const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
+   if (rt != !!c->rt_driver_bytes || c->rt_driver_bytes > ISIM_CS_RT_DRIVER_BYTES ||
+       (c->rt_driver_bytes > ISIM_CS_RT_COMPACT_BYTES &&
+        c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES &&
+        c->rt_driver_bytes != ISIM_CS_RT_QUERY_BYTES) ||
+       (rt && (!agx_chip_gen1_rt(chip) || c->table_bytes < ISIM_CS_RT_TABLE_BYTES)))
+      return false;
+   if (!c->size || c->size > (1u << 20) ||
        ((c->size | c->entry | c->pre_size | c->uniforms) & 1) ||
        c->entry >= c->size || c->pre_size > c->entry || !c->pre_size != !c->pre_gprs ||
        !c->gprs || c->gprs > 256 || c->pre_gprs > 256 || c->uniforms > 512 ||
        (c->scratch & 3) || c->scratch > 262140 || c->pre_scratch > 4096 ||
        c->shared > 32768 || !c->max_threads || c->max_threads > 1024 ||
        c->max_threads > agx_occupancy_for_register_count(c->gprs).max_threads ||
-       (c->flags & ~0x1f) || c->nbuf > 31 || c->ntex > ISIM_CS_MAX_WORDS ||
+       (c->flags & ~0x3f) || c->nbuf > 31 || c->ntex > ISIM_CS_MAX_WORDS ||
        c->nsmp > 16 || c->nword > 16 ||
        c->nsmp + c->nword > ISIM_CS_MAX_SAMPLERS ||
        c->nptr > ISIM_CS_MAX_POINTERS || c->nrange > ISIM_CS_MAX_RANGES ||
@@ -211,7 +221,8 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
          ok = b && e->flags == !!(b->access & ISIM_CS_ACCESS_WRITE);
          break;
       }
-      if (!ok || (e->offset & 7) || e->offset + 8 > c->table_bytes)
+      if (!ok || (e->offset & 7) || e->offset + 8 > c->table_bytes ||
+          (rt && e->offset < ISIM_CS_RT_TABLE_BYTES))
          return false;
       for (unsigned j = 0; j < i; j++) {
          if (c->pointers[j].offset == e->offset || c->pointers[j].source == e->source)
@@ -219,6 +230,7 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
       }
    }
 
+   unsigned rt_loads = 0;
    for (unsigned i = 0; i < c->nrange; i++) {
       if (!(p = isim_cs_take(&r, 10)))
          return false;
@@ -239,8 +251,16 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
          c->literal_bytes += n;
       } else if (e->kind == ISIM_CS_RANGE_LOAD) {
          const struct isim_compute_resource *b = isim_cs_buffer(c, e->source);
+         const unsigned bit = e->source == ISIM_CS_RT_REQUEST ? 1 :
+                              e->source == ISIM_CS_RT_SCALAR ? 2 : 0;
          const bool region = e->source == ISIM_CS_STAGE_IN;
-         if ((e->offset & 3) || e->offset > (1u << 30) ||
+         if (bit) {
+            /* Once each, whole: the request word and the scalar. */
+            if (!rt || e->offset || (rt_loads & bit) ||
+                e->count != (bit == 1 ? 4 : 2))
+               return false;
+            rt_loads |= bit;
+         } else if ((e->offset & 3) || e->offset > (1u << 30) ||
              (region && (!stage_in || e->offset + 2 * e->count > ISIM_CS_STAGE_IN_BYTES)) ||
              !(e->source == ISIM_CS_GRID_A || e->source == ISIM_CS_GRID_B || region ||
                (b && (b->access & ISIM_CS_ACCESS_BOUNDS))))
@@ -251,8 +271,11 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
          return false;
       }
    }
-   /* The region is pushed exactly for a recipe that reads it. */
-   if (c->nrange + !!c->table_bytes > ISIM_CS_MAX_RANGES || reads_region != stage_in)
+   /* A primitive intersection_query builds the request in registers.
+    * A missing slot 50 on an intersector can mean a user function table.
+    * The region is pushed exactly for a recipe that reads it. */
+   if (c->nrange + !!c->table_bytes > ISIM_CS_MAX_RANGES || reads_region != stage_in ||
+       (rt && rt_loads != (c->rt_driver_bytes == ISIM_CS_RT_QUERY_BYTES ? 2 : 3)))
       return false;
    for (unsigned i = 0; i < c->uniforms; i++) {
       if ((c->live[i / 64] & BITFIELD64_BIT(i % 64)) && !used[i])
@@ -406,6 +429,31 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
    if (shared > limits->maxComputeSharedMemorySize)
       goto unsupported;
 
+   /* This choice drives the SCS parameters, the runtime words and the kick.
+    * The payload variant within that allocation comes from intersect_ray.
+    * Either kernel contract Borealis' own compute ray queries use works
+    * (with or without per-kick resources). */
+   const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
+   const bool compact = rt && c->rt_driver_bytes <= ISIM_CS_RT_COMPACT_BYTES;
+   /* agx_compute_ray_query(): drm/aurora takes the compute SCS layout and
+    * intersection tables only with DRM_AURORA_FEAT_COMPUTE_RAY_QUERY; without
+    * it every kick of this kernel would be refused at submit. */
+   if (rt &&
+       (!agx_compute_ray_query(&dev->dev) || !dev->gen1_native_rq || !dev->gen1_rq_instances ||
+        (compact ? !dev->gen1_rq_compact_state :
+                   (!dev->gen1_rq_candidates || !dev->gen1_rq_state)) ||
+        (hk_gen1_ray_query_scs_layout_for(dev, !compact) >> 48) < c->rt_driver_bytes)) {
+      mesa_loge("isim: ray-tracing kernel refused: kernel compute ray query %d, native ray "
+                "query %d (kernel ray-query features %d, resources %d), %s state %d, "
+                "%u SCS driver bytes",
+                agx_compute_ray_query(&dev->dev), dev->gen1_native_rq,
+                hk_g17p_rt_enabled(&dev->dev),
+                hk_gen1_rq_resources(&dev->dev), compact ? "compact" : "candidate",
+                compact ? dev->gen1_rq_compact_state != NULL : dev->gen1_rq_state != NULL,
+                (unsigned)c->rt_driver_bytes);
+      goto unsupported;
+   }
+
    const unsigned id = isim_register_compute(c);
    if (!id) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -434,6 +482,7 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
       .reads_images = reads, .reads_storage_images = storage,
       .writes_images = !!(c->flags & ISIM_CS_FLAG_WRITES_IMAGES),
       .agx3_root_reads = HK_ROOT_READS_PUSH,
+      .agx3b_gen1_rq_compact = compact,
       .agx3_push_read_dwords = c->words == 32 ? UINT64_MAX
                                               : BITFIELD64_MASK(2 * c->words),
    };
@@ -445,6 +494,8 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
       .agx3_staging_known = true, .agx3_staging_halfs = c->staging,
       .push_count = c->uniforms, .local_size = shared,
       .uses_matrix16 = !!(c->flags & ISIM_CS_FLAG_MATRIX),
+      .uses_ray_traversal = !!(c->flags & ISIM_CS_FLAG_RAY_TRACING),
+      .ray_traversal_depth_nonzero = !!(c->flags & ISIM_CS_FLAG_RAY_TRACING),
    };
    result = hk_init_link_ht(s, stage);
    if (result != VK_SUCCESS)
@@ -502,6 +553,20 @@ out:
    free(owned);
    free(c);
    return result;
+}
+
+/* MTLAccelerationStructure.gpuResourceID: the GEN1 id of the structure at
+ * address (its VkDeviceAddress), or 0 where Apple's compiled code cannot
+ * reach it (no such structure, or one without a 16 KiB-aligned image). */
+PUBLIC uint32_t
+isim_acceleration_structure_id(VkDevice device, uint64_t address);
+
+PUBLIC uint32_t
+isim_acceleration_structure_id(VkDevice device, uint64_t address)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   const uint32_t id = dev ? hk_gen1_as_id_at(dev, address) : 0;
+   return id == UINT32_MAX ? 0 : id;
 }
 
 /* Metal dispatchThreads: an exact grid, with partial threadgroups at its far

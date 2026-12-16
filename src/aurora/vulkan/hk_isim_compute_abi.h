@@ -14,10 +14,11 @@
  * honours, appended to isim_recipe_accept (ISR2.md, "Version handshake"):
  * CH the texture heap (sources 42, 43 and 46 and ImageHeapIndex constants),
  * CS the stage-in region (source 40 with ISIM_CS_FLAG_STAGE_IN), CR the
- * dynamic library call record (source 61, ISIM_CS_CALL_RECORD). The worker
+ * dynamic library call record (source 61, ISIM_CS_CALL_RECORD), RT a GEN1
+ * ray-tracing kernel (ISIM_CS_FLAG_RAY_TRACING, header rt_driver_bytes). The worker
  * answers only in these forms, or refuses by name (compute.check_accepted).
  * Add a form here in the commit that teaches isim_decode_compute it. */
-#define ISIM_COMPUTE_ACCEPT "ISC1 CH CS CR"
+#define ISIM_COMPUTE_ACCEPT "ISC1 CH CS CR RT"
 
 /* Pointer-table sources the driver fills, besides Metal buffer slots 0..30. */
 enum isim_compute_source {
@@ -31,6 +32,9 @@ enum isim_compute_source {
    ISIM_CS_TEXTURES = 44, /* dense texture descriptors */
    ISIM_CS_IMAGES = 45,   /* dense PBE descriptors, same indices */
    ISIM_CS_SAMPLERS = 48, /* bound samplers, then constexpr samplers */
+   /* Ray tracing (ISIM_CS_FLAG_RAY_TRACING), Apple's own driver slots: */
+   ISIM_CS_RT_REQUEST = 50, /* 8 bytes at the runtime's request word */
+   ISIM_CS_RT_SCALAR = 62,  /* 4 bytes: 0 in the captured runtime */
    /* A kernel that calls dynamic library functions: the call context record.
     * With the context flag (uniform source 62) zero, only the constant
     * program reads it, 4 bytes at +20 that main then ignores (compute.py). */
@@ -62,6 +66,15 @@ enum isim_compute_range_kind {
 #define ISIM_CS_FLAG_STAGE_IN 16
 #define ISIM_CS_STAGE_IN_BYTES 24
 #define ISIM_CS_STAGE_IN_WORDS 4
+/* A GEN1 ray-tracing kernel: its pointer table starts with the runtime
+ * words (hk_gen1_rq_apple_words()); a buffer slot whose address is a
+ * 16 KiB-aligned acceleration structure holds its GEN1 id. */
+#define ISIM_CS_FLAG_RAY_TRACING 32
+#define ISIM_CS_RT_TABLE_BYTES 168
+#define ISIM_CS_RT_COMPACT_BYTES 88
+#define ISIM_CS_RT_INSTANCE_BYTES 92 /* static instance intersector */
+#define ISIM_CS_RT_DRIVER_BYTES 304 /* GEN1 candidate allocation */
+#define ISIM_CS_RT_QUERY_BYTES 276 /* primitive intersection_query */
 #define ISIM_CS_MAX_WORDS 32 /* 64-bit push words: the 256-byte window */
 #define ISIM_CS_MAX_RANGES 16
 #define ISIM_CS_MAX_SAMPLERS 32
@@ -97,6 +110,7 @@ struct isim_compute {
    uint32_t size, entry, pre_size, scratch, pre_scratch, shared;
    uint16_t gprs, staging, pre_gprs, pre_staging, uniforms, max_threads;
    uint16_t table_start, table_bytes, block_bytes, literal_bytes;
+   uint16_t rt_driver_bytes; /* SCS driver bytes per thread the kernel needs */
    uint8_t flags, nbuf, ntex, nsmp, nword, nlive, nptr, nrange, nconst, ntg;
    uint8_t nbounds, words; /* derived: bounds words, push words */
    struct isim_compute_resource buffers[31], textures[ISIM_CS_MAX_WORDS];
