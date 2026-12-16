@@ -2,6 +2,7 @@
 #pragma once
 
 #include "hk_shader.h"
+#include "hk_isim_mesh_link.h"
 
 /* Version 1: version, flags, UVS words, CF registers, user binding count.
  * Bindings follow in CF order as (physical slot, mode * 4 + width - 1).
@@ -11,6 +12,8 @@
 static bool
 isim_dynamic_link(struct hk_shader *s, bool fs, const uint8_t *blob, size_t size)
 {
+   if (blob && size && blob[0] == 2)
+      return isim_mesh_link(s, fs, blob, size);
    if (!s || !blob || size < 5 || blob[0] != 1 || (blob[1] & ~15u))
       return false;
 
