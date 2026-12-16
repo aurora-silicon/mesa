@@ -592,10 +592,10 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
          goto unsupported;
       }
    } else if (rt && chip != AGX_CHIP_G17P) {
-      /* G15S/G16G: their kernels take no compute SCS layout or intersection
-       * pool (the G15 backend refuses nonzero fields; G16G recovered the GPU on
-       * every rt-3 kick). ISIM_COMPUTE_ACCEPT gains RK when they do. */
-      mesa_loge("isim: ray-tracing kernel refused on %s: ray query needs kernel RT UAPI on this GPU",
+      /* G15S/G16G: Borealis' own compute ray queries work on these kernels,
+       * but every Apple-kernel ray-tracing case of rt-3 recovered the GPU:
+       * the import is wrong there (rt_layout.md, "Hardware status"). */
+      mesa_loge("isim: ray-tracing kernel refused on %s: Apple ray-query import unverified on this GPU",
                 chip == AGX_CHIP_G15S ? "g15s" : chip == AGX_CHIP_G16G ? "g16g" : "GEN1");
       goto unsupported;
    } else if (rt && c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES) {
