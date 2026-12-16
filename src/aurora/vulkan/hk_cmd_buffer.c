@@ -2048,6 +2048,8 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
             last->sync.heap_slot != cs->sync.heap_slot) &&
           !(last->gen1_native_rq && cs->gen1_native_rq &&
             last->gen1_native_rq_compact != cs->gen1_native_rq_compact) &&
+          !(last->m5_native_rq && cs->m5_native_rq &&
+            last->m5_rq_apple != cs->m5_rq_apple) &&
           hk_m5_rt_window_holds(m5_window,
                                 last->m5_native_rq || cs->m5_native_rq,
                                 MAX2(last->m5_max_workgroup_threads,

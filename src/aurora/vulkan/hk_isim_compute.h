@@ -416,19 +416,17 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
     * ray-tracing features, with the compact SCS layout at every kick
     * (hk_gen1_rq_apple_words()).
     *
-    * G17S (AGX3C) kernels use Apple's RIA3 runtime. They share the M5 SCS
-    * protocol of Borealis' own ray queries (per-USC context at 0x6000,
-    * 48-byte clique descriptors at 0x6100, the 64-byte ray packet at
-    * 0x8000 + 64 * lane, packed ScsLayoutGen2, AS IDs through the M5 AS
-    * table: hk_m5_as_id_at()), but they read the committed hit from words
-    * of the ray packet (t at +24, primitive and type at +44, three words at
-    * +48) that Apple's RIA3 leaf programs write, and
-    * poll a status byte those programs keep. Borealis' M5 leaf programs
-    * (hk_m5_rt_build_tri_program()) commit to section 10 instead, so these
-    * kernels would read no hit: refuse them until the device has leaf
-    * programs that write Apple's packet layout (rt_layout.md, "g17s"). */
-   if ((c->flags & ISIM_CS_FLAG_RAY_TRACING) && chip == AGX_CHIP_G17S)
-      goto unsupported;
+    * G17S (AGX3C) kernels use Apple's RIA3 runtime on the M5 intersector:
+    * the device's SCS layout, the runtime words of hk_m5_rq_apple_words(),
+    * AS IDs of the M5 AS table (hk_m5_as_id_at()), and the intersection
+    * table whose programs keep RIA3's ray-packet layout
+    * (hk_m5_rt_build_apple_tri_program(), rt_layout.md "g17s"). The layout
+    * must give each thread the driver bytes the kernel declares. */
+   if ((c->flags & ISIM_CS_FLAG_RAY_TRACING) && chip == AGX_CHIP_G17S) {
+      if (!dev->m5_rt.enabled || !dev->m5_rt.apple_pool || !dev->m5_native_as ||
+          dev->m5_rt.layout.driver_B < c->rt_driver_bytes)
+         goto unsupported;
+   } else
    if ((c->flags & ISIM_CS_FLAG_RAY_TRACING) &&
        (!dev->gen1_native_rq || !dev->gen1_rq_instances || !dev->gen1_rq_compact_state ||
         !hk_gen1_rq_resources(&dev->dev) ||

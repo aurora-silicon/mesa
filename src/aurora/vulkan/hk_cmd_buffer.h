@@ -2780,6 +2780,9 @@ struct hk_cs {
    bool gen1_native_vertex_rq;
    /* A dispatch drives the M5 intersector (hk_m5_rt). */
    bool m5_native_rq;
+   /* Its ray queries are Apple-compiled (hk_isim_compute.h) and take the
+    * Apple table (hk_m5_rt.apple_pool); one command binds one table. */
+   bool m5_rq_apple;
    bool m5_matrix_ops;
    /* Threads of the largest workgroup an M5 launch of this stream runs
     * (hk_m5_compute_resources()). With m5_native_rq it stays within the SCS
@@ -3974,6 +3977,10 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       else
          a->gen1_native_rq_compact &= b->gen1_native_rq_compact;
       a->gen1_native_rq = true;
+   }
+   if (b->m5_native_rq) {
+      assert(!a->m5_native_rq || a->m5_rq_apple == b->m5_rq_apple);
+      a->m5_rq_apple = b->m5_rq_apple;
    }
    a->m5_native_rq |= b->m5_native_rq;
    a->m5_max_workgroup_threads =
@@ -7858,11 +7865,6 @@ bool hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
 #define HK_GEN1_RQ_APPLE_WORDS 21u
 bool hk_gen1_rq_apple_words(struct hk_cmd_buffer *cmd, const uint16_t local[3],
                             uint64_t words[HK_GEN1_RQ_APPLE_WORDS]);
-/* The same words of an Apple-compiled G17S (AGX3C, RIA3) kernel, and the
- * 4-byte scalar it loads from driver slot 62 (hk_agx3c_rt.c). */
-bool hk_m5_rq_apple_words(struct hk_cmd_buffer *cmd,
-                          uint64_t words[HK_GEN1_RQ_APPLE_WORDS],
-                          uint32_t *scalar);
 
 void hk_g17p_prewarm_linked_compute_shader(struct hk_device *dev,
                                             struct hk_shader *s,

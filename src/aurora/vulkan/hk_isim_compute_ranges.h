@@ -10,6 +10,7 @@
  * the recipe and the dispatch.
  */
 #include "hk_isim_compute_abi.h"
+#include "aurora/lib/agx_scs_layout.h"
 
 enum isim_metal_texture_type {
    ISIM_MTL_TEXTURE_1D = 0,
@@ -240,6 +241,83 @@ isim_cs_divider(uint32_t d, uint32_t out[2])
    const unsigned shift = util_logbase2_ceil(d) - 1;
    out[0] = (uint32_t)(DIV_ROUND_UP(UINT64_C(1) << (32 + shift), d) - 1);
    out[1] = shift;
+}
+
+/*
+ * The runtime words of an Apple-compiled G17S (AGX3C, RIA3) ray-tracing
+ * compute kernel: bytes 0..167 of its pointer table, at the same positions
+ * as on GEN1 but for slot 66 (byte 120), which AGX3C kernels do not request
+ * (tests/metal/native/rt_layout.md, "g17s"). Apple's kernel copies them into
+ * the per-USC traversal context at 0x6000 and its clique's 48-byte
+ * descriptor at 0x6100, the state m5_hw_emit_prologue()
+ * (hk_nir_lower_agx3c_ray_queries.c) writes for Borealis' own ray queries,
+ * so each word takes the value Borealis writes at the same place:
+ *
+ *   byte  slot  kernel copies it to        Borealis' value there
+ *     0    56   descriptor +24             0
+ *     8    42   context 0x6010             zeroed scratch VA
+ *    16    43   context 0x6018             zeroed scratch VA
+ *    24    46   context 0x6020             zeroed scratch VA
+ *    32    47   context 0x6028             zeroed scratch VA
+ *    40    49   context 0x6068             record-end VA
+ *    48    50   8 bytes DMA'd to the intersect_ray address operand: 0
+ *    56    51   context 0x6038             zeroed scratch VA
+ *    64    59   context 0x6030             M5 AS table (hk_m5_as_id_at())
+ *    72    63   descriptor +16             0
+ *    80    64   context 0x6078             zeroed scratch VA
+ *   112    R3   context 0x6050             end[5] (stacks_end)
+ *   136,160 67  descriptor +32             zeroed scratch VA
+ *   144    61   a 48-byte record: +0 to context 0x6040, +16 to 0x6008,
+ *               +40 to 0x6058: agx_scs_layout_gen2_parameters()
+ *   slot 62     4 bytes DMA'd to descriptor +8: the packed layout's low word
+ *
+ * The kernels decoded so far (intersector<> with triangle_data) do not read
+ * R0..R2 (bytes 88..104) or bytes 128: zero. The kick's SCS layout is the
+ * device's (hk_m5_rt_fill_compute()).
+ *
+ * The kernel's hits come from the leaf programs of the Apple table
+ * (hk_m5_rt_build_apple_tri_program()), which its command binds
+ * (hk_m5_rt_fill_compute()).
+ */
+static bool
+hk_m5_rq_apple_words(struct hk_cmd_buffer *cmd,
+                     uint64_t words[HK_GEN1_RQ_APPLE_WORDS], uint32_t *scalar)
+{
+   struct hk_device *dev = cmd ? hk_cmd_buffer_device(cmd) : NULL;
+   const struct hk_m5_rt *rt = dev ? &dev->m5_rt : NULL;
+   if (!rt || !words || !scalar || !rt->enabled || !rt->as_table_uniform ||
+       !dev->m5_as_table_va)
+      return false;
+   const uint64_t *u = agx_bo_map(rt->as_table_uniform);
+   struct agx_scs_layout_gen2 scs;
+   if (!u || !u[0] || !u[1] || u[2] != dev->m5_as_table_va->addr ||
+       !agx_scs_layout_gen2_init(rt->scs_layout, &scs) ||
+       scs.end[5] != rt->stacks_end || scs.end[10] != rt->driver_end)
+      return false;
+
+   uint8_t parameters[48];
+   agx_scs_layout_gen2_parameters(&scs, parameters);
+   static const uint64_t request = 0;
+   const uint64_t record = hk_pool_upload(cmd, parameters, sizeof(parameters), 16);
+   const uint64_t request_at = hk_pool_upload(cmd, &request, sizeof(request), 8);
+   if (!record || !request_at)
+      return false;
+
+   const uint64_t zero_va = u[0], record_end = u[1], as_table = u[2];
+   memset(words, 0, HK_GEN1_RQ_APPLE_WORDS * sizeof(*words));
+   words[1] = words[2] = words[3] = words[4] = zero_va;
+   words[5] = record_end;
+   words[6] = request_at;
+   words[7] = zero_va;
+   words[8] = as_table;
+   words[10] = zero_va;
+   words[14] = scs.end[5];
+   words[17] = zero_va;
+   words[18] = record;
+   words[20] = zero_va;
+   *scalar = (uint32_t)rt->scs_layout;
+   hk_cmd_buffer_retain_bo(cmd, rt->as_table_uniform);
+   return true;
 }
 
 bool
