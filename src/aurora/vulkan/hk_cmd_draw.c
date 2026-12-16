@@ -24937,8 +24937,12 @@ isim_patch_records(struct hk_cmd_buffer *cmd, const struct isim_patch_draw *d,
       return "only half tessellation factors (MTLTessellationFactorFormatHalf)";
    if (d->control_point_index_type)
       return "control-point index buffers are not imported";
-   if (d->base_instance)
-      return "a nonzero base instance is not imported (no hardware result)";
+   /* As for HAL200 direct draws, the program adds the base instance from the
+    * draw parameters (source 45) and the record's stays 0. Where the factor
+    * address steps per instance, whether it counts from the base instance is
+    * unwitnessed. */
+   if (d->base_instance && (d->step & 2))
+      return "a nonzero base instance with per-instance tessellation factors";
    if (!(d->scale >= 0.0f) || !(d->scale <= 65504.0f))
       return "tessellation factor scale outside the half range";
    if (hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
@@ -24997,7 +25001,7 @@ isim_patch_records(struct hk_cmd_buffer *cmd, const struct isim_patch_draw *d,
       .patch_count = d->patch_count,
       .instance_count = d->instance_count,
       .base_patch = d->patch_start,
-      .base_instance = d->base_instance,
+      .base_instance = 0,
       .instance_stride_word = d->instance_stride / 4,
       .factor_buffer_size_minus_one = (uint32_t)(words - 1),
    };
