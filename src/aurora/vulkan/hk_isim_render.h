@@ -218,7 +218,13 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
       .agx3_root_uniform_usage_valid = true, .push_count = p->uniforms,
    };
    if (p->pre_size) {
-      const uint64_t inputs[AGX3_CPROG_INPUT_WORDS] = {p->live};
+      static_assert(ARRAY_SIZE(p->live_high) + 1 == AGX3_CPROG_INPUT_WORDS, "preamble input words");
+      uint64_t inputs[AGX3_CPROG_INPUT_WORDS] = {p->live};
+      bool live = p->live != 0;
+      for (unsigned w = 1; w < AGX3_CPROG_INPUT_WORDS; w++) {
+         inputs[w] = p->live_high[w - 1];
+         live |= inputs[w] != 0;
+      }
       if (!agx3_cprog_inputs_init(inputs, &i->agx3_preamble_inputs))
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
       i->has_preamble = true;
@@ -226,7 +232,7 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
       i->nr_preamble_gprs = p->pre_gprs;
       i->agx3_preamble_staging_known = true;
       i->agx3_preamble_staging_halfs = p->pre_staging;
-      i->agx3_preamble_uniform_inputs = i->agx3_preamble_tps_inputs = p->live != 0;
+      i->agx3_preamble_uniform_inputs = i->agx3_preamble_tps_inputs = live;
       i->preamble_scratch_size = MAX2(p->pre_scratch, i->agx3_preamble_inputs.storage_bytes);
       if (!hk_g17p_native_cprog_qualified(i))
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
@@ -337,7 +343,7 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * past 1 (L<n>) this driver decodes and honours. The runtime frames this string after every native compile request,
  * so a worker answers only in a form this driver takes, or refuses by name.
  * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
-#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 13 20 30 31 L2 FZ"
+#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 13 20 30 31 38 L2 FZ RC"
 static const char isim_recipe_accept_text[] = "isim-accept " ISIM_RECIPE_ACCEPT;
 
 PUBLIC const char *

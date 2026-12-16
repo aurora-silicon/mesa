@@ -35,6 +35,13 @@
 #define ISIM_HEAP_SAMPLER          0x40
 #define ISIM_POINTER_TEXTURE_HEAP  47
 #define ISIM_POINTER_SAMPLER_HEAP  52
+/* Dynamic library calls (owner compute-dylib, accept tag RC): a stage that
+ * calls Metal dynamic library functions reads Apple's call record through
+ * this pointer-table entry. Its constant program loads the record's word at
+ * byte 20 on every draw. The recipe zeroes the call context flag, so main
+ * skips the call stack prologue, and the record is 64 zero bytes. Every
+ * other word of the call context is 255 (zero). */
+#define ISIM_POINTER_CALL_RECORD   254
 #define ISIM_ARGUMENTS_TEXTURE_HEAP (1u << 0)
 #define ISIM_ARGUMENTS_SAMPLER_HEAP (1u << 1)
 #define ISIM_HEAP_TEXTURES 131072
@@ -97,6 +104,9 @@ struct isim_stage {
    uint32_t size, entry, pre_size, scratch, pre_scratch;
    uint16_t gprs, staging, pre_gprs, pre_staging, uniforms;
    uint64_t live;
+   /* Record PREAMBLE (owner compute-dylib): the constant program's input
+    * halves 64..511; bit i of word w is half 64 * (w + 1) + i. */
+   uint64_t live_high[7];
    uint8_t ptr_base, ptr_count, pointers[ISIM_MAX_POINTERS], load_count;
    struct isim_load loads[12];
    uint32_t textures, samplers;
