@@ -298,6 +298,16 @@ if with_tests
     ),
     suite : ['asahi'],
   )
+  test(
+    'hk_isim_ranges',
+    executable(
+      'hk_isim_ranges_test',
+      files('tests/test-hk-isim-ranges.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src],
+      dependencies : [idep_mesautil, idep_vulkan_runtime_headers],
+    ),
+    suite : ['asahi'],
+  )
 
   test(
     'hk_gen1_query_state',
