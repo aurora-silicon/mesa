@@ -451,9 +451,9 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
          return false;
    }
    if (c->flags & ISIM_CS_FLAG_IMAGEBLOCK) {
-      /* The launch takes an imageblock or threadgroup memory, not both. */
+      /* Threadgroup memory beside the block keeps its usual layout (CT). */
       if (!(p = isim_cs_take(&r, 1)) || !p[0] || p[0] > ISIM_CS_MAX_IMAGEBLOCK_SAMPLE ||
-          c->shared || c->ntg || linked || (c->flags & ISIM_CS_FLAG_RAY_TRACING))
+          linked || (c->flags & ISIM_CS_FLAG_RAY_TRACING))
          return false;
       c->imageblock = p[0];
    }
@@ -530,10 +530,19 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    VkResult result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    void *owned = NULL;
-   if (!isim_decode_compute(chip, recipe, recipe_size, c) || size != c->size ||
-       length_count != c->ntg || !base != !c->nfunc ||
-       (c->nfunc && (function_count != c->nfunc || !functions)))
+   if (!isim_decode_compute(chip, recipe, recipe_size, c)) {
+      mesa_loge("isim: compute recipe refused: it does not decode, or asks for "
+                "what this driver does not take (%zu bytes)", recipe_size);
       goto out;
+   }
+   if (size != c->size || length_count != c->ntg || !base != !c->nfunc ||
+       (c->nfunc && (function_count != c->nfunc || !functions))) {
+      mesa_loge("isim: compute pipeline refused: the call does not match its recipe "
+                "(%zu of %u code bytes, %u of %u threadgroup lengths, %u of %u functions)",
+                size, (unsigned)c->size, length_count, (unsigned)c->ntg,
+                function_count, (unsigned)c->nfunc);
+      goto out;
+   }
 
    /* Authenticate a private copy, never memory the caller can change. */
    owned = malloc(size);
@@ -544,35 +553,53 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
    memcpy(owned, text, size);
    blake3_hash digest;
    _mesa_blake3_compute(owned, size, digest);
-   if (memcmp(digest, c->digest, sizeof(digest)))
+   if (memcmp(digest, c->digest, sizeof(digest))) {
+      mesa_loge("isim: compute code refused: its digest is not its recipe's");
       goto out;
+   }
    /* A variant relocates before upload; a first pipeline once it knows
     * where its code lives, before anything can run or link it. */
-   if (c->nfunc && *base && !isim_cs_relocate(c, (uint8_t *)owned + c->entry, *base))
+   if (c->nfunc && *base && !isim_cs_relocate(c, (uint8_t *)owned + c->entry, *base)) {
+      mesa_loge("isim: compute code refused: its linked function calls do not relocate");
       goto out;
+   }
 
    const struct vk_properties *limits = &dev->vk.physical->properties;
    uint64_t threads = 1;
    for (unsigned i = 0; i < 3; ++i) {
-      if (!local[i] || local[i] > limits->maxComputeWorkGroupSize[i])
+      if (!local[i] || local[i] > limits->maxComputeWorkGroupSize[i]) {
+         mesa_loge("isim: kernel refused: threadgroup size %ux%ux%u past the device's %ux%ux%u",
+                   local[0], local[1], local[2], limits->maxComputeWorkGroupSize[0],
+                   limits->maxComputeWorkGroupSize[1], limits->maxComputeWorkGroupSize[2]);
          goto unsupported;
+      }
       threads *= local[i];
    }
-   if (threads > c->max_threads || threads > limits->maxComputeWorkGroupInvocations)
+   if (threads > c->max_threads || threads > limits->maxComputeWorkGroupInvocations) {
+      mesa_loge("isim: kernel refused: %llu threads per threadgroup, past the kernel's %u "
+                "or the device's %u", (unsigned long long)threads, (unsigned)c->max_threads,
+                limits->maxComputeWorkGroupInvocations);
       goto unsupported;
+   }
 
    /* Static memory first, then each argument in index order, as the
     * runtime sizes it (Memory::bytes): 16-byte aligned lengths. */
    uint32_t shared = ALIGN_POT(c->shared, 16);
    for (unsigned i = 0; i < c->ntg; i++) {
-      if (lengths[i] & 15 || lengths[i] > 32768)
+      if (lengths[i] & 15 || lengths[i] > 32768) {
+         mesa_loge("isim: kernel refused: threadgroup memory argument %u of %u bytes "
+                   "(16-byte multiples up to 32768)", (unsigned)c->threadgroups[i], lengths[i]);
          goto unsupported;
+      }
       c->tg_offset[c->threadgroups[i]] = shared;
       shared += lengths[i];
    }
    c->shared_total = shared;
-   if (shared > limits->maxComputeSharedMemorySize)
+   if (shared > limits->maxComputeSharedMemorySize) {
+      mesa_loge("isim: kernel refused: %u bytes of threadgroup memory, past the device's %u",
+                shared, limits->maxComputeSharedMemorySize);
       goto unsupported;
+   }
 
    /* This choice drives the SCS parameters, the runtime words and the kick.
     * The payload variant within that allocation comes from intersect_ray.
@@ -724,6 +751,9 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
          MAX2(c->pre_scratch, i->agx3_preamble_inputs.storage_bytes);
       if (!hk_agx3_compute_cprog_supported(chip, agx_dev_native_compute_preamble(&dev->dev),
                                            stage, &s->info, i, 1u << 16)) {
+         mesa_loge("isim: kernel refused: the native compute program does not take its "
+                   "preamble (%u bytes, %u registers)", (unsigned)c->pre_size,
+                   (unsigned)c->pre_gprs);
          result = VK_ERROR_FEATURE_NOT_PRESENT;
          goto fail;
       }
