@@ -441,6 +441,10 @@ struct hk_device {
       struct agx_bo *bo;
       uint8_t *map;
       unsigned mirror_count;
+      /* A consumer placed a resource; one offered a sampler index below
+       * ISIM_HEAP_FIRST_SAMPLER. Heap-mode draws need the first and not
+       * the second (isim_heap_address()). */
+      bool placed, low_sampler;
       struct {
          uint64_t constants[16];
          unsigned count;

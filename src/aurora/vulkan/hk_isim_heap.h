@@ -145,15 +145,19 @@ isim_heap_mirror_locked(struct hk_device *dev, const uint64_t *constants, unsign
 }
 
 /* The GPU address of the texture heap (sampler = false) or of the sampler
- * heap a stage with `count` constant samplers reads, or 0 if it cannot be
- * allocated. A draw before the runtime placed anything reads nil entries. */
+ * heap a stage with `count` constant samplers reads, or 0, which refuses the
+ * draw: where the heaps cannot be allocated, where no consumer has placed a
+ * resource (a runtime that does not place them, whose handles would all read
+ * nil), and where a consumer offered a sampler index below
+ * ISIM_HEAP_FIRST_SAMPLER (one that numbers samplers from 1, whose low
+ * indices a stage's constant samplers shadow). */
 static uint64_t
 isim_heap_address(struct hk_device *dev, bool sampler, const uint64_t *constants,
                   unsigned count)
 {
    uint64_t va = 0;
    simple_mtx_lock(&dev->isim_heap.lock);
-   if (isim_heap_init_locked(dev)) {
+   if (dev->isim_heap.placed && !dev->isim_heap.low_sampler && isim_heap_init_locked(dev)) {
       if (!sampler)
          va = dev->isim_heap.bo->va->addr;
       else if (count)
@@ -170,6 +174,7 @@ isim_heap_write(struct hk_device *dev, bool sampler, uint32_t index, const void 
 {
    simple_mtx_lock(&dev->isim_heap.lock);
    const bool ok = isim_heap_init_locked(dev);
+   dev->isim_heap.placed |= ok;
    if (ok && sampler) {
       const size_t offset = (size_t)index * ISIM_HEAP_SAMPLER_BYTES;
       memcpy(isim_heap_samplers_locked(dev) + offset, desc, ISIM_HEAP_SAMPLER_BYTES);
@@ -226,16 +231,29 @@ isim_heap_texture(VkDevice device, uint32_t index, VkImageView view)
  * (ISIM_HEAP_FIRST_SAMPLER .. ISIM_HEAP_SAMPLERS - 1), or the default
  * sampler where it is VK_NULL_HANDLE. Lower indices are refused: there a
  * stage's constant samplers answer. */
+/* `metal` is the sampler state's word, the high half of its resource ID
+ * (metal2vulkan SamplerWord): the pixel-coordinate and border-colour state
+ * the Vulkan sampler leaves out, applied as a bound sampler's is
+ * (isim_metal_sampler_word()). A comparing state is placed as its
+ * comparison sampler, so its compare function is that sampler's already. */
 PUBLIC bool
-isim_heap_sampler(VkDevice device, uint32_t index, VkSampler sampler);
+isim_heap_sampler(VkDevice device, uint32_t index, VkSampler sampler, uint32_t metal);
 
 PUBLIC bool
-isim_heap_sampler(VkDevice device, uint32_t index, VkSampler sampler)
+isim_heap_sampler(VkDevice device, uint32_t index, VkSampler sampler, uint32_t metal)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
    VK_FROM_HANDLE(hk_sampler, state, sampler);
-   if (!dev || index < ISIM_HEAP_FIRST_SAMPLER || index >= ISIM_HEAP_SAMPLERS)
+   if (!dev || index >= ISIM_HEAP_SAMPLERS)
       return false;
+   if (index < ISIM_HEAP_FIRST_SAMPLER) {
+      if (index) {
+         simple_mtx_lock(&dev->isim_heap.lock);
+         dev->isim_heap.low_sampler = true;
+         simple_mtx_unlock(&dev->isim_heap.lock);
+      }
+      return false;
+   }
 
    struct agx_native_sampler_descriptor desc;
    if (state) {
@@ -248,5 +266,6 @@ isim_heap_sampler(VkDevice device, uint32_t index, VkSampler sampler)
    } else if (!isim_heap_default_sampler(dev->dev.chip, &desc)) {
       return false;
    }
+   isim_metal_sampler_word(dev->dev.chip, metal, false, &desc);
    return isim_heap_write(dev, true, index, &desc);
 }
