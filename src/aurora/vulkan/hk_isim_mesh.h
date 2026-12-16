@@ -9,9 +9,12 @@
  * through the same driver objects as Borealis' mesh-only pipelines: the
  * predicated object (gen1) or Apple's three-thread passthrough object (M5),
  * which publish the API grid as the mesh child grid, so the program's
- * threadgroup_position_in_grid is exact. A grid that needs more than one
- * launch is refused at the draw (isim_mesh_grid_ok()), since only Borealis'
- * own mesh programs read the launch rows from the root.
+ * threadgroup_position_in_grid is exact. On M5 the passthrough object reads
+ * the grid from memory and publishes it whole as one launch at any size, so
+ * every grid Vulkan allows and every indirect grid is exact. Gen1 splits a
+ * grid past HK_MESH_LAUNCH_WGS into launches whose rows only Borealis' own
+ * mesh programs read from the root, so there a grid past one launch, and any
+ * grid only the GPU knows, is refused at the draw (isim_mesh_grid_ok()).
  *
  * An Apple object ([[object]]) function is imported on M5 only, as the
  * native task (object) stage Borealis' own M5 task shaders run as
@@ -383,16 +386,29 @@ isim_import_object_mesh(VkDevice device, const void *ms, size_t ms_size,
    return VK_SUCCESS;
 }
 
-/* Whether a direct mesh draw of this grid runs as one launch, the only shape
- * in which the object publishes the API grid unchanged (hk_draw_mesh_g17p()).
- * Callers refuse other draws. */
+/* Whether a mesh draw of this grid launches it as the one grid Apple's
+ * program reads. An empty grid (0, 0, 0) asks about an indirect draw, whose
+ * grid only the GPU knows. On M5 the passthrough object publishes the grid
+ * from memory in one dispatch (hk_draw_mesh_native()): any grid within the
+ * device's mesh workgroup limits, and any indirect grid. Gen1 publishes the
+ * API grid unchanged only in one launch (hk_draw_mesh_g17p()), so a grid only
+ * the GPU knows is refused there. Callers refuse other draws. */
 PUBLIC bool
 isim_mesh_grid_ok(VkDevice device, uint32_t x, uint32_t y, uint32_t z);
 
 PUBLIC bool
 isim_mesh_grid_ok(VkDevice device, uint32_t x, uint32_t y, uint32_t z)
 {
-   (void)device;
+   VK_FROM_HANDLE(hk_device, dev, device);
+   if (agx_chip_g17_m5(dev->dev.chip)) {
+      const struct vk_properties *limits = &hk_device_physical(dev)->vk.properties;
+      if (!x && !y && !z)
+         return true;
+      return x && y && z && x <= limits->maxMeshWorkGroupCount[0] &&
+             y <= limits->maxMeshWorkGroupCount[1] &&
+             z <= limits->maxMeshWorkGroupCount[2] &&
+             (uint64_t)x * y * z <= limits->maxMeshWorkGroupTotalCount;
+   }
    return x && y && z && (uint64_t)x * y * z <= HK_MESH_LAUNCH_WGS &&
           y <= HK_MESH_LAUNCH_MAX_Y;
 }
