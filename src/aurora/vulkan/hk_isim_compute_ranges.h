@@ -21,7 +21,50 @@ enum isim_metal_texture_type {
    ISIM_MTL_TEXTURE_CUBE_ARRAY = 6,
    ISIM_MTL_TEXTURE_3D = 7,
    ISIM_MTL_TEXTURE_2D_MS_ARRAY = 8,
+   ISIM_MTL_TEXTURE_BUFFER = 9,
 };
+
+/* A texture buffer: element `index` of set 1's uniform (read only) or
+ * storage (written) texel buffer array, hk_buffer_view's 96-byte AGX3
+ * record. Apple's kernels address element i at (i % 16384, i / 16384) of
+ * its 2D texture and check i against the element count in the heap word,
+ * so the texture must start at the view: no software tail, sparse or raw
+ * path. A nil texture reads zeros and drops its writes. */
+static bool
+isim_cs_texel_buffer(const struct hk_descriptor_set *set, enum agx_descriptor_generation gen,
+                     uint32_t index, bool storage, struct hk_native_texture_descriptor *tex,
+                     struct hk_native_pbe_descriptor *pbe, uint64_t *info)
+{
+   const unsigned binding = storage ? 6 : 5;
+   struct hk_g17p_buffer_texture_metadata meta;
+   const size_t size = AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET + sizeof(meta);
+   static_assert(sizeof(*tex) == 32 && sizeof(*pbe) == 32, "AGX3 texel buffer record");
+   if (set->layout->binding_count <= binding)
+      return false;
+   const struct hk_descriptor_set_binding_layout *b = &set->layout->binding[binding];
+   const uint64_t offset = b->offset + (uint64_t)index * b->stride;
+   if (b->type != (storage ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+                           : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) ||
+       index >= b->array_size || b->stride < size || offset > set->size ||
+       set->size - offset < size)
+      return false;
+   *info = 0;
+   if (!index)
+      return hk_set_null_native_texture(gen, tex) &&
+             (!storage || hk_set_null_native_pbe(gen, pbe));
+
+   const uint8_t *src = (const uint8_t *)set->mapped_ptr + offset;
+   memcpy(tex, src, sizeof(*tex));
+   if (storage)
+      memcpy(pbe, src + sizeof(*tex), sizeof(*pbe));
+   memcpy(&meta, src + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET, sizeof(meta));
+   if (meta.offset_el || meta.sparse ||
+       (meta.rgb32 != AGX_G17P_BUFFER_TEXTURE_RAW_NONE &&
+        meta.rgb32 != AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32))
+      return false;
+   *info = meta.elements;
+   return true;
+}
 
 static enum agx_texture_dimension
 isim_cs_dimension(uint32_t type, enum agx_texture_dimension dim, unsigned layers, bool gen9)
@@ -56,10 +99,22 @@ isim_cs_dimension(uint32_t type, enum agx_texture_dimension dim, unsigned layers
 static bool
 isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generation gen,
               uint64_t id, unsigned access, struct hk_native_texture_descriptor *tex,
-              struct hk_native_pbe_descriptor *pbe)
+              struct hk_native_pbe_descriptor *pbe, uint64_t *info)
 {
    const uint32_t index = id, type = id >> 32;
    const bool storage = access & ISIM_CS_ACCESS_WRITE;
+   if (type == ISIM_MTL_TEXTURE_BUFFER)
+      return isim_cs_texel_buffer(set, gen, index, storage, tex, pbe, info);
+   /* Heap writes: g17s finds each texel through the texture unit, from
+    * the descriptor alone. Earlier chips address it in software from the
+    * descriptor's words: their 2D atomics add the heap word's level offset
+    * and 1D atomics read no word. Their array and 3D forms split the word
+    * in a way not decoded yet. */
+   const bool atomic = access & ISIM_CS_ACCESS_HEAP_WRITE;
+   const bool software = atomic && gen == AGX_DESCRIPTOR_GENERATION_9;
+   if (software && type != ISIM_MTL_TEXTURE_2D && type != ISIM_MTL_TEXTURE_1D)
+      return false;
+   *info = 0;
    const unsigned binding = storage ? 1 : 0;
    const size_t size = storage ? sizeof(struct hk_storage_image_descriptor)
                                : sizeof(struct hk_sampled_image_descriptor);
@@ -82,6 +137,13 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
       memcpy(&entry, src, sizeof(entry));
       *tex = entry.tex;
       *pbe = entry.pbe;
+      /* hk_pack_g17p_image_atomic_sw: the level offset in 128-byte units
+       * in bits 0-26, the unit of Apple's 2D heap word. */
+      const uint64_t level = entry.atomic_sw & BITFIELD64_MASK(27);
+      if (software && type == ISIM_MTL_TEXTURE_1D && level)
+         return false;
+      if (software && type == ISIM_MTL_TEXTURE_2D)
+         *info = level;
    } else {
       struct hk_sampled_image_descriptor entry;
       memcpy(&entry, src, sizeof(entry));
@@ -95,11 +157,22 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
     * multisampled views keep theirs. Apple's writes store a 1D texture as
     * the 2D (array) row y = 0, so the PBE keeps hk's dimension. */
    const bool gen9 = gen == AGX_DESCRIPTOR_GENERATION_9;
+   const bool layered = type == ISIM_MTL_TEXTURE_1D_ARRAY ||
+                        type == ISIM_MTL_TEXTURE_2D_ARRAY ||
+                        type == ISIM_MTL_TEXTURE_CUBE ||
+                        type == ISIM_MTL_TEXTURE_CUBE_ARRAY;
    if (gen9) {
       agx_unpack(NULL, tex->opaque, TEXTURE_GEN9, view);
+      if (atomic && (view.compressed || view.extended))
+         return false;
       ISIM_CS_REDIMENSION(TEXTURE_GEN9, view);
    } else {
       agx_unpack(NULL, tex->opaque, TEXTURE_GEN10, view);
+      /* g17s atomics find texels through this descriptor, and Apple's
+       * name the array: a layered image hk keeps as 3D has no such form. */
+      if (atomic && (view.compressed || view.extended ||
+                     (layered && view.dimension == AGX_TEXTURE_DIMENSION_3D)))
+         return false;
       ISIM_CS_REDIMENSION(TEXTURE_GEN10, view);
    }
 
@@ -109,10 +182,6 @@ isim_cs_image(const struct hk_descriptor_set *set, enum agx_descriptor_generatio
     * only the PBE's dimension (bits 0-3) and layers (minus one, bits
     * 108-123), so the atomic sideband stays. The linear store window and the
     * one-layer 2D description of a compressed image have no such form. */
-   const bool layered = type == ISIM_MTL_TEXTURE_1D_ARRAY ||
-                        type == ISIM_MTL_TEXTURE_2D_ARRAY ||
-                        type == ISIM_MTL_TEXTURE_CUBE ||
-                        type == ISIM_MTL_TEXTURE_CUBE_ARRAY;
    if (storage && layered && !gen9) {
       uint32_t *w = pbe->opaque;
       const enum agx_texture_dimension dim = w[0] & 0xf;
@@ -210,7 +279,7 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
       }
    }
 
-   uint64_t tables[3] = {0}; /* textures, images, samplers */
+   uint64_t tables[4] = {0}; /* textures, images, samplers, heap words */
    const struct hk_descriptor_set *set = desc->sets[1];
    if ((c->ntex || c->nsmp) &&
        (!set || !set->layout || !set->mapped_ptr ||
@@ -220,16 +289,21 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    if (c->ntex) {
       struct hk_native_texture_descriptor tex[ISIM_CS_MAX_WORDS];
       struct hk_native_pbe_descriptor pbe[ISIM_CS_MAX_WORDS];
+      uint64_t info[ISIM_CS_MAX_WORDS];
       memset(tex, 0, sizeof(tex[0]) * c->ntex);
       memset(pbe, 0, sizeof(pbe[0]) * c->ntex);
       bool images = false;
       for (unsigned i = 0; i < c->ntex; i++) {
          images |= !!(c->textures[i].access & ISIM_CS_ACCESS_WRITE);
-         if (!isim_cs_image(set, gen, push[w++], c->textures[i].access, &tex[i], &pbe[i]))
+         if (!isim_cs_image(set, gen, push[w++], c->textures[i].access, &tex[i], &pbe[i],
+                            &info[i]))
             return false;
       }
+      /* The texture and image tables double as the heap's descriptors:
+       * all are in recipe order, which is each texture's heap index. */
       tables[0] = hk_pool_upload(cmd, tex, c->ntex * sizeof(tex[0]), 32);
-      if (!tables[0] ||
+      tables[3] = hk_pool_upload(cmd, info, c->ntex * sizeof(info[0]), 8);
+      if (!tables[0] || !tables[3] ||
           (images && !(tables[1] = hk_pool_upload(cmd, pbe, c->ntex * sizeof(pbe[0]), 32))))
          return false;
    }
@@ -303,8 +377,11 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
          case ISIM_CS_GRID_A: value = grid[0]; break;
          case ISIM_CS_GRID_B: value = grid[1]; break;
          case ISIM_CS_DIVIDE: value = divide; break;
-         case ISIM_CS_TEXTURES: value = tables[0]; break;
-         case ISIM_CS_IMAGES: value = tables[1]; break;
+         case ISIM_CS_TEXTURES:
+         case ISIM_CS_HEAP_TEXTURES: value = tables[0]; break;
+         case ISIM_CS_HEAP_INFO: value = tables[3]; break;
+         case ISIM_CS_IMAGES:
+         case ISIM_CS_HEAP_IMAGES: value = tables[1]; break;
          case ISIM_CS_SAMPLERS: value = tables[2]; break;
          default:
             value = address[isim_cs_buffer(c, e->source) - c->buffers];
@@ -323,8 +400,19 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    uint64_t block = 0;
    if (c->block_bytes) {
       uint32_t values[256] = {0};
-      for (unsigned i = 0; i < c->nconst; i++)
-         values[c->constants[i].offset / 4] = c->tg_offset[c->constants[i].index];
+      for (unsigned i = 0; i < c->nconst; i++) {
+         const struct isim_compute_constant *k = &c->constants[i];
+         uint32_t v = 0;
+         if (k->type == ISIM_CS_LOCAL_ARGUMENT_OFFSET) {
+            v = c->tg_offset[k->index];
+         } else {
+            for (unsigned t = 0; t < c->ntex; t++) {
+               if (c->textures[t].slot == k->index)
+                  v = t;
+            }
+         }
+         values[k->offset / 4] = v;
+      }
       block = hk_pool_upload(cmd, values, c->block_bytes, 16);
       if (!block)
          return false;
