@@ -45,6 +45,12 @@
    (ISIM_RECIPE_WRITES_DEPTH | ISIM_RECIPE_WRITES_STENCIL |                    \
     ISIM_RECIPE_WRITES_SAMPLE_MASK | ISIM_RECIPE_DISCARD)
 
+enum isim_tess {
+   ISIM_TESS_NONE = 0,
+   ISIM_TESS_TRIANGLE = 1,
+   ISIM_TESS_QUAD = 2,
+};
+
 struct isim_load {
    uint16_t start, count;
    uint8_t binding;
@@ -79,6 +85,10 @@ struct isim_recipe {
    /* PIPE_FORMAT_NONE when absent (record DEPTH). */
    unsigned depth_format, stencil_format;
    uint32_t flags;
+   /* Record TESS (tests/metal/native/dynamic.py): the vertex stage is a
+    * post-tessellation vertex program, drawn only by isim_cmd_draw_patches
+    * (hk_isim_tess.h). ISIM_TESS_NONE when absent. */
+   uint8_t tess;
    /* Raw payloads of owner-defined records, NULL when absent. */
    uint8_t vertex[256], vertex_size;
    uint8_t arguments[256], arguments_size;
