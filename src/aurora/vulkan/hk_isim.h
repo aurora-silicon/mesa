@@ -23,6 +23,11 @@
  * from byte 4. */
 #define ISIM_LOAD_DEPTH_RANGE ISIM_LOAD_SAMPLE_FIRST
 #define ISIM_LOAD_ARGUMENT_FIRST 240
+/* Mesh stage only (hk_isim_mesh.h): 4 uniform halves take the address of the
+ * draw's {x, y, z} threadgroup grid. The worker rewrote the program's
+ * payload-address reads to these uniforms, so a mesh that reads
+ * threadgroups_per_grid finds the grid without an object payload. */
+#define ISIM_LOAD_MESH_GRID 239
 
 /* Argument buffers (owner g, record ARGUMENTS). A heap-mode stage indexes the
  * texture heap (pointer slot 47) and the sampler heap (52) with resource
@@ -70,6 +75,8 @@
 #define ISIM_RECIPE_PER_SAMPLE         (1u << 5)
 #define ISIM_RECIPE_DISCARD            (1u << 6)
 #define ISIM_RECIPE_BLEND_CONSTANT     (1u << 7)
+/* Apple's fragment stores to device buffers (accept form FW). */
+#define ISIM_RECIPE_WRITES_MEMORY      (1u << 8)
 /* Owner (d): depth, stencil and sample state of the fragment. Depth, stencil
  * and coverage updates are fragment work under pixel class 1. */
 #define ISIM_RECIPE_ZS_FLAGS                                                    \
@@ -79,6 +86,12 @@
 #define ISIM_RECIPE_CLASS1_UPDATES                                              \
    (ISIM_RECIPE_WRITES_DEPTH | ISIM_RECIPE_WRITES_STENCIL |                    \
     ISIM_RECIPE_WRITES_SAMPLE_MASK | ISIM_RECIPE_DISCARD)
+
+enum isim_tess {
+   ISIM_TESS_NONE = 0,
+   ISIM_TESS_TRIANGLE = 1,
+   ISIM_TESS_QUAD = 2,
+};
 
 /* Owner (d): a recipe has a fragment when it writes colour or its loader
  * releases pixel classes. A depth, stencil or alpha-tested fragment without
@@ -149,6 +162,10 @@ struct isim_recipe {
    /* PIPE_FORMAT_NONE when absent (record DEPTH). */
    unsigned depth_format, stencil_format;
    uint32_t flags;
+   /* Record TESS (tests/metal/native/dynamic.py): the vertex stage is a
+    * post-tessellation vertex program, drawn only by isim_cmd_draw_patches
+    * (hk_isim_tess.h). ISIM_TESS_NONE when absent. */
+   uint8_t tess;
    /* Raw payloads of owner-defined records, NULL when absent. */
    uint8_t vertex[256], vertex_size;
    uint8_t arguments[256], arguments_size;
@@ -156,6 +173,33 @@ struct isim_recipe {
 };
 
 const struct isim_recipe *isim_recipe_for(unsigned id);
+
+/* Tile memory (modern-tile): pixel classes of programmable blending and raster
+ * order groups. Apple's fragment __GPU_METADATA_2 field 1 (recipe release)
+ * lists the classes its loader releases; the fragment's own PIXRELs release
+ * the rest. Borealis' loader (agx_ioto_program_core.c) releases whole colour
+ * partitions (12 << 2c), bit 0 unless the program owns it and bit 1 except in
+ * the Xgc form 0x2f0. A partition of which Apple's loader keeps any class (a
+ * read-only [[color(n)]] keeps one, raster_order_group(n) keeps partition n)
+ * stays wholly with the fragment: the loader then releases a subset of Apple's
+ * mask and the worker (tests/metal/native relocate.pixel_protocol) proves the
+ * fragment releases every other class exactly once. Returns the owned
+ * partitions (agx3_colour_link.colour_classes), 0 for a mask this loader
+ * cannot reproduce. */
+static inline unsigned
+isim_release_partitions(uint16_t release)
+{
+   if ((release & ~0x2ffu) || !(release & 0x200u) ||
+       (!(release & 2u) && release != 0x2f0))
+      return 0;
+   unsigned partitions = 0;
+   for (unsigned c = 0; c < 3; ++c) {
+      const unsigned part = 12u << (2 * c);
+      if ((release & part) != part)
+         partitions |= 1u << c;
+   }
+   return partitions;
+}
 
 /* Load binding 248: the number of elements every bound PerVertex buffer the
  * vertex stage fetches from holds (record VERTEX), as one u32. */

@@ -186,6 +186,9 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
       } else if (op->binding == 45 || op->binding == ISIM_LOAD_VERTEX_COUNT) {
          if (!vertex || op->offset || op->count != 2)
             return false;
+      } else if (op->binding == ISIM_LOAD_MESH_GRID) {
+         if (!vertex || op->offset || op->count != 4)
+            return false;
       } else if (op->binding == ISIM_LOAD_BLEND_CONSTANT) {
          /* The four blend-colour floats, filled at draw time. */
          if (vertex || op->offset || op->count != 8)
@@ -507,11 +510,23 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
     * depth, stencil or coverage update owns pixel class 1, so the loader
     * must not release it. */
    if ((r->samples != 1 && r->samples != 2 && r->samples != 4 && r->samples != 8) ||
-       (r->flags & ~(ISIM_RECIPE_ZS_FLAGS | ISIM_RECIPE_BLEND_CONSTANT)) ||
+       (r->flags & ~(ISIM_RECIPE_ZS_FLAGS | ISIM_RECIPE_BLEND_CONSTANT |
+                     ISIM_RECIPE_WRITES_MEMORY)) ||
        (r->flags && !isim_recipe_fragment(r)) ||
+       /* A storing fragment tests late; the recipe does not say whether
+        * Apple's program asked for early tests, so it has no depth or
+        * stencil attachment to test against. */
+       ((r->flags & ISIM_RECIPE_WRITES_MEMORY) &&
+        (r->depth_format != PIPE_FORMAT_NONE ||
+         r->stencil_format != PIPE_FORMAT_NONE)) ||
        ((r->flags & (ISIM_RECIPE_CLASS1_UPDATES | ISIM_RECIPE_ALPHA_TO_COVERAGE)) &&
         (r->release & 1)))
       return false;
+   /* Tile memory: a fragment that stores colour may order other partitions
+    * than its written slots (read-only [[color(n)]], raster order groups);
+    * any release whose loader Borealis can reproduce is accepted. */
+   if (r->classes && r->release)
+      return isim_release_partitions(r->release) != 0;
    return isim_release_ok(r->classes, r->release);
 }
 
@@ -521,6 +536,7 @@ enum isim_record {
    ISIM_RECORD_DEPTH = 0x11,
    ISIM_RECORD_PIXEL = 0x12,
    ISIM_RECORD_VERTEX = 0x20,
+   ISIM_RECORD_TESS = 0x21,
    ISIM_RECORD_ARGUMENTS = 0x30,
    ISIM_RECORD_SAMPLING = 0x31,
    ISIM_RECORD_FUNCTIONS = 0x40,
@@ -638,6 +654,12 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
          ok = n && n <= sizeof(out.vertex);
          if (ok)
             memcpy(out.vertex, p, out.vertex_size = n);
+         break;
+      case ISIM_RECORD_TESS:
+         /* u8 domain: 0 triangle, 1 quad. */
+         ok = n == 1 && p[0] <= 1;
+         if (ok)
+            out.tess = p[0] ? ISIM_TESS_QUAD : ISIM_TESS_TRIANGLE;
          break;
       case ISIM_RECORD_ARGUMENTS:
          ok = n && n <= sizeof(out.arguments);

@@ -1,0 +1,91 @@
+/* Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ *
+ * Static Metal TLAS inputs, consumed on the GPU in command order. Run once
+ * before the KHR build and once after it. Only the second pass touches the
+ * native records. Neither customIndex nor the KHR mask can carry a Metal
+ * uint without truncation.
+ */
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
+
+#include "hk_build_interface.h"
+
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform CONSTS {
+   hk_isim_instance_args args;
+};
+
+void
+main()
+{
+   uint i = gl_GlobalInvocationID.x;
+   if (i >= args.count)
+      return;
+   uint64_t src = args.descriptors + args.stride * uint64_t(i);
+   uint options = DEREF(REF(uint32_t)(src + 48ul));
+   uint mask = DEREF(REF(uint32_t)(src + 52ul));
+   uint ift = DEREF(REF(uint32_t)(src + 56ul));
+   uint index = DEREF(REF(uint32_t)(src + 60ul));
+   if (args.pass == 0u) {
+      // Keep even zero-mask instances in the topology. The second pass
+      // publishes the real mask before any traversal can see the image.
+      uint64_t blas = 0ul;
+      if (index < args.blas_count && ift == 0u && (options & ~15u) == 0u &&
+          (options & 12u) != 12u)
+         blas = DEREF(INDEX(uint64_t, args.blases, index));
+      else
+         atomicOr(DEREF(REF(uint32_t)(args.error)), 1u);
+
+      REF(AccelerationStructureInstance) dst =
+         INDEX(AccelerationStructureInstance, args.instances, i);
+      // MTLPackedFloat4x3 columns to VkTransformMatrixKHR rows.
+      for (uint r = 0; r < 3; ++r)
+         for (uint c = 0; c < 4; ++c)
+            DEREF(dst).transform[r][c] =
+               uintBitsToFloat(DEREF(INDEX(uint32_t, src, 3u * c + r)));
+      DEREF(dst).custom_instance_and_mask = 0xff000000u;
+      DEREF(dst).sbt_offset_and_flags = (options & 15u) << 24;
+      DEREF(dst).accelerationStructureReference = blas;
+      return;
+   }
+
+   // agx3_envelope.comp writes the pointer table offset at +128.
+   // agx3_leaf.comp indexes it by original instance number, even after
+   // sorting, and stores record_offset + 4. Empty structures have no table.
+   uint64_t pointers = DEREF(REF(uint64_t)(args.tlas + 128ul));
+   if (pointers == 0ul)
+      return;
+   uint64_t end = DEREF(REF(uint64_t)(args.tlas + 120ul));
+   if (pointers < 192ul || (pointers & 15ul) != 0ul || end > args.size ||
+       end - pointers != 16ul * uint64_t(args.count)) {
+      atomicOr(DEREF(REF(uint32_t)(args.error)), 2u);
+      return;
+   }
+   uint64_t entry = args.tlas + pointers + 16ul * uint64_t(i);
+   uint64_t body = DEREF(REF(uint64_t)(entry));
+   if (body == 0ul)
+      return;
+   if (body < 196ul || body > pointers - 124ul || (body & 63ul) != 4ul) {
+      atomicOr(DEREF(REF(uint32_t)(args.error)), 4u);
+      return;
+   }
+   uint64_t record = args.tlas + body - 4ul;
+   // RIA1/2 get_primitive_acceleration_structure_instance_acceleration_structure
+   // loads this word by instance ID. The Vulkan tuple has a constant 1 here.
+   DEREF(REF(uint32_t)(entry + 8ul)) = DEREF(REF(uint32_t)(record + 4ul));
+   uint user_id = 0u;
+   if (args.user_id != 0u)
+      user_id = DEREF(REF(uint32_t)(src + 64ul));
+   DEREF(REF(uint32_t)(record + 12ul)) = mask;
+   DEREF(REF(uint32_t)(record + 96ul)) = i;
+   DEREF(REF(uint32_t)(record + 100ul)) = user_id;
+}

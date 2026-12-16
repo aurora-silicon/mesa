@@ -184,7 +184,10 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
                              HK_ROOT_READS_ADDRESS;
    s->info.agx3_push_read_dwords = UINT64_MAX;
    s->info.reads_external_memory = true;
-   s->info.reads_images = p->textures != 0;
+   bool heap = false; /* bindless textures are in no texture mask */
+   for (unsigned j = 0; j < p->ptr_count && j < ARRAY_SIZE(p->pointers); j++)
+      heap |= p->pointers[j] == ISIM_POINTER_TEXTURE_HEAP;
+   s->info.reads_images = p->textures != 0 || heap;
    struct agx_shader_info *i = &s->b.info;
    *i = (struct agx_shader_info){
       .stage = stage, .nr_gprs = p->gprs, .scratch_size = p->scratch,
@@ -228,14 +231,31 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
                                                              : FRAG_DEPTH_LAYOUT_UNCHANGED;
       for (unsigned j = 0; j < p->ptr_count; j++)
          s->info.isim_depth_range |= p->pointers[j] == ISIM_LOAD_DEPTH_RANGE;
-      i->agx3_colour_link.colour_classes = r->classes;
+      /* Loader partitions come from Apple's release mask; the written
+       * attachments (classes) may differ (read-only [[color(n)]],
+       * raster_order_group). */
+      if (r->classes) {
+         i->agx3_colour_link.colour_classes = isim_release_partitions(r->release);
+         if (!i->agx3_colour_link.colour_classes)
+            return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      } else {
+         i->agx3_colour_link.colour_classes = 0;
+      }
       i->color_rts_written = r->classes;
       s->info.fs.epilog_key.loc_written = r->classes;
       i->outputs = (uint64_t)r->classes << FRAG_RESULT_DATA0;
       i->reads_tib = true;
       /* Class 0 belongs to shaders with coverage writes. Xgc also owns class 1. */
       i->writes_sample_mask = !(r->release & 1);
-      i->early_fragment_tests = !i->writes_sample_mask;
+      /* A fragment that stores to device buffers makes the draw write
+       * memory (barriers, render packing) and tests late: Apple's metadata
+       * selects depth mode ANY for it. */
+      if (r->flags & ISIM_RECIPE_WRITES_MEMORY) {
+         s->info.fs.writes_memory = true;
+         s->info.writes_external_memory = true;
+      }
+      i->early_fragment_tests = !i->writes_sample_mask &&
+                                !(r->flags & ISIM_RECIPE_WRITES_MEMORY);
       i->needs_quad_derivatives = i->disable_tri_merging = p->textures != 0;
       i->g17p_sampled_fragment = p->textures && dev->dev.chip != AGX_CHIP_G17S;
    } else {
@@ -338,7 +358,7 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * past 1 (L<n>) this driver decodes and honours. The runtime frames this string after every native compile request,
  * so a worker answers only in a form this driver takes, or refuses by name.
  * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
-#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20 30 31 40 L2 FZ"
+#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20 21 30 31 40 L2 FZ FW"
 static const char isim_recipe_accept_text[] =
    "isim-accept " ISIM_RECIPE_ACCEPT " " ISIM_COMPUTE_ACCEPT;
 

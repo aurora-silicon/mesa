@@ -7,3 +7,4 @@
 bool agx3_rt_gen1_instance_push_body_generate(uint8_t *out, size_t capacity, size_t *length);
 bool agx3b_rt_gen1_compact_instance_push_body_generate(uint8_t *out, size_t capacity, size_t *length);
 void agx3_rt_gen1_instance_push_constants(const uint8_t **data, size_t *length);
+bool agx3_rt_gen1_apple_instance_push_body_generate(bool compact, uint8_t *out, size_t capacity, size_t *length);

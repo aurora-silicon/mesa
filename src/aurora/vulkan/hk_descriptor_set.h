@@ -11,6 +11,7 @@
 
 #include "hk_device.h"
 #include "hk_native_descriptor_pack.h"
+#include "util/simple_mtx.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_object.h"
 
@@ -192,8 +193,94 @@ struct hk_descriptor_set {
    /* Optional CPU provenance, for ordinary single-element storage bindings. */
    struct hk_storage_backing *storage_backings;
 
+   /* isim native AGX (private): Metal-shaped texture, sampler, image and
+    * info heaps mirroring this set's resource arrays (hk_isim_heaps.h), or
+    * NULL. Published once with an atomic store; read through
+    * hk_isim_heap_va(). */
+   struct hk_isim_heaps *isim_heaps;
+
    struct hk_buffer_address dynamic_buffers[];
 };
+
+/* Apple's bindless shaders (Metal argument buffers tier 2) read a texture's or
+ * sampler's MTLResourceID as a zero-extended index into dense heaps of native
+ * descriptors. isim_metal_heaps() attaches them to the runtime's resource set:
+ * entry i mirrors element i of its texture, texel-buffer and sampler arrays
+ * (the runtime's resource ID is that index in native builds), with entry 0
+ * the null texture (hk_isim_heaps.h).
+ *
+ * A bindless stage names its own sampler states (constexpr samplers and the
+ * compiler's implicit ones, in GPU_LD_MD order) as sampler-heap indices 0..n-1.
+ * The first HK_ISIM_HEAP_SAMPLER_FIRST sampler entries are reserved for them:
+ * a sampler's native resource ID is its element index plus that offset, and a
+ * draw that reads states of its own gets a copy of the sampler heap with them
+ * in front (isim_heap_samplers). */
+#define HK_ISIM_HEAP_SAMPLER_FIRST 16u
+
+enum hk_isim_heap {
+   HK_ISIM_HEAP_TEXTURES,
+   HK_ISIM_HEAP_SAMPLERS,
+   HK_ISIM_HEAP_IMAGES,
+   HK_ISIM_HEAP_INFO,
+};
+
+#define HK_ISIM_HEAP_NO_VIEW 0xffu
+
+/* What element i of each mirrored texture array holds: the Metal texture
+ * type of its sampled and storage views (enum isim_metal_texture_type) or
+ * HK_ISIM_HEAP_NO_VIEW, and whether the texel-buffer arrays hold a view. */
+struct hk_isim_heap_kind {
+   uint8_t sampled, storage;
+   bool uniform_texels, storage_texels;
+   bool atomic_format; /* the storage view's format takes texture atomics */
+   /* Heaps (bits of enum hk_isim_heap) whose entry the mirror cannot state,
+    * counted in hk_isim_heaps::bad. */
+   uint8_t bad;
+};
+
+struct hk_isim_heaps {
+   struct agx_bo *bo;
+   uint8_t *map;
+   /* CPU copy of the sampler heap, reserved entries included. */
+   uint8_t *sampler_shadow;
+   struct hk_isim_heap_kind *kinds;
+   uint64_t va[4]; /* by enum hk_isim_heap */
+   uint32_t sampled_binding, storage_binding;
+   uint32_t uniform_texels_binding, storage_texels_binding;
+   uint32_t sampler_binding, compare_binding;
+   uint32_t texture_count, sampler_count;
+   /* Per heap, the entries the mirror cannot state: that heap reads as
+    * absent while any exists. */
+   uint32_t bad[4];
+   /* Highest sampler element written with a sampler, under lock. */
+   uint32_t sampler_high;
+   /* Set when a write the mirror cannot follow touched a mirrored element (a
+    * descriptor copy or a template update): draws that read the heaps refuse. */
+   bool broken;
+   simple_mtx_t lock;
+};
+
+/* Base address of one of set's heaps, or 0 when the set has none, its mirror
+ * is broken, or it holds an entry the mirror cannot state. */
+static inline uint64_t
+hk_isim_heap_va(const struct hk_descriptor_set *set, enum hk_isim_heap which)
+{
+   const struct hk_isim_heaps *h =
+      set ? __atomic_load_n(&set->isim_heaps, __ATOMIC_ACQUIRE) : NULL;
+   if (!h || __atomic_load_n(&h->broken, __ATOMIC_ACQUIRE) ||
+       __atomic_load_n(&h->bad[which], __ATOMIC_ACQUIRE))
+      return 0;
+   return h->va[which];
+}
+
+/* The number of texture entries of set's heaps (0 without heaps). */
+static inline uint32_t
+hk_isim_heap_textures(const struct hk_descriptor_set *set)
+{
+   const struct hk_isim_heaps *h =
+      set ? __atomic_load_n(&set->isim_heaps, __ATOMIC_ACQUIRE) : NULL;
+   return h ? h->texture_count : 0;
+}
 
 bool hk_descriptor_set_storage_backing(const struct hk_descriptor_set *set,
                                        uint32_t binding, struct hk_storage_backing *backing);

@@ -142,6 +142,16 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
                                                       v.strides[k]));
          }
          addr = hk_pool_upload(cmd, &elements, sizeof(elements), 4);
+      } else if (b == ISIM_LOAD_MESH_GRID &&
+                 shader->info.stage == MESA_SHADER_MESH && op->count == 4) {
+         /* The grid this draw publishes (hk_draw_mesh_native), whole: an
+          * indirect draw's arguments or the uploaded counts, of a grid the
+          * importer accepts only where one launch publishes it
+          * (isim_mesh_grid_ok()). */
+         const uint64_t grid = cmd->state.gfx.mesh.grid;
+         if (!grid)
+            return false;
+         addr = hk_pool_upload(cmd, &grid, sizeof(grid), 8);
       } else if (b == ISIM_LOAD_HEAP_INDEX) {
          /* Heap mode: the resource index of each bound texture or sampler,
           * which is where the runtime placed it in the heaps. */
