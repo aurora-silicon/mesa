@@ -162,15 +162,61 @@ agx3b_triangle_compact_skip(unsigned j)
    return j == 335u || (j >= 450u && j <= 588u) || (j >= 609u && j <= 626u);
 }
 
-static void body(struct stream *s,bool corrected,bool compact, bool apple){
+/* The instance push writes a second 32-byte ray at +0x20000 (ops
+ * 330/331). Primitive profiles never push. Use the ray written by the
+ * kernel for the shear, the distance bound and the committed distance.
+ * The batch's leaf offset and high address half are independent of level.
+ * Uniform numbers include the two context words before triangle_constants.
+ */
+static bool
+primitive_op(unsigned j, const struct agx3_rt_gen1_native_op *op,
+             bool compact, uint8_t *bytes, uint8_t *len)
+{
+   struct agx3_field_kv fields[2];
+   unsigned count = 1;
+   switch (j) {
+   case 11: /* tmax and control */
+   case 374: case 423: /* committed tmax */
+   case 450: /* candidate tmax */
+      /* r62 = 0x8000 + 32 * ray. Selector 3 scales the index by 8. */
+      fields[0] = (struct agx3_field_kv){15, 3};
+      break;
+   case 25:
+      /* Base of the three indexed origin/direction pairs (ops 26..28).
+       * Replace u35 << 4 (0x28000) with u19 (0x8000), as in op 7. */
+      fields[0] = (struct agx3_field_kv){32, 19};
+      fields[1] = (struct agx3_field_kv){54, 0};
+      count = 2;
+      break;
+   case 629:
+      /* Return token: ray | action, level 0 (u4 = 0, u32 = 0x1000). */
+      fields[0] = (struct agx3_field_kv){31, 4};
+      break;
+   default:
+      return agx3_gen1_compose_callback(op, compact, true, bytes, len);
+   }
+   return agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, op->name, op->ep,
+                            op->fields, op->nfields, fields, count, bytes, len);
+}
+
+static bool
+triangle_skip(unsigned j, bool compact, bool primitive)
+{
+   /* Neither hit path has a current instance to copy to the committed one. */
+   return (compact && agx3b_triangle_compact_skip(j)) ||
+          (primitive && ((j >= 393 && j <= 396) || (j >= 442 && j <= 445)));
+}
+
+static void body(struct stream *s,bool corrected,bool compact, bool apple, bool primitive){
  size_t positions[TRI_COUNT];
  for(unsigned j=0;j<TRI_COUNT;j++){
   const struct agx3_rt_gen1_native_op *op=&agx3_rt_gen1_triangle_ops[j];positions[j]=s->size;
-  if(compact&&agx3b_triangle_compact_skip(j))continue;
+  if(triangle_skip(j, compact, primitive))continue;
   if(corrected&&op->offset==620)prepare_policy(s,false);
   if(corrected&&op->offset==1096)prepare_second(s);
   uint8_t bytes[16],n;
   if(op->target!=UINT32_MAX)RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B,true,bytes,&n));
+  else if(primitive)RT_ENSURE(primitive_op(j, op, compact, bytes, &n));
   else RT_ENSURE(agx3_gen1_compose_callback(op, compact, apple, bytes, &n));
   RT_ENSURE(n==op->size);append(s,bytes,n,agx3_mnemonic_name(op->name),op->offset);
   if(corrected){switch(op->offset){case 648:residual_zero(s,72,10,76,78,1,512,1024);break;case 700:residual_zero(s,80,82,84,86,2,2048,4096);break;case 722:residual_zero(s,88,18,90,92,4,8192,16384);break;case 908:finish_policy(s,72);break;
@@ -180,9 +226,9 @@ static void body(struct stream *s,bool corrected,bool compact, bool apple){
    case 1148:residual_zero(s,38,16,24,4,2,2048,4096);break;case 1170:residual_zero(s,76,14,48,2,4,8192,16384);break;case 1390:finish_second(s);break;default:break;}}
  }
  for(unsigned j=0;j<TRI_COUNT;j++){
-  if(compact&&agx3b_triangle_compact_skip(j))continue;
+  if(triangle_skip(j, compact, primitive))continue;
   if(agx3_rt_gen1_triangle_ops[j].target!=UINT32_MAX){
-   RT_ENSURE(!compact||!agx3b_triangle_compact_skip(agx3_rt_gen1_triangle_ops[j].target));
+   RT_ENSURE(!triangle_skip(agx3_rt_gen1_triangle_ops[j].target, compact, primitive));
    size_t at=positions[j],target=positions[agx3_rt_gen1_triangle_ops[j].target];
    RT_ENSURE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B,true,s->bytes+at,(int64_t)target-(int64_t)at));
   }
@@ -190,11 +236,11 @@ static void body(struct stream *s,bool corrected,bool compact, bool apple){
 }
 #undef RT_ENSURE
 static bool
-triangle_body_generate(bool compact, bool apple, uint8_t *out, size_t capacity, size_t *length)
+triangle_body_generate(bool compact, bool apple, bool primitive, uint8_t *out, size_t capacity, size_t *length)
 {
    static const uint8_t prefix[4] = {0x0e, 0, 0, 0};
    struct stream s = {.ok = true};
-   body(&s, true, compact, apple);
+   body(&s, true, compact, apple, primitive);
    if (!s.ok || 64 + s.size > capacity) return false;
    memset(out, 0, 64);
    memcpy(out, prefix, sizeof(prefix));
@@ -206,17 +252,17 @@ triangle_body_generate(bool compact, bool apple, uint8_t *out, size_t capacity, 
 bool
 agx3_rt_gen1_triangle_body_generate(uint8_t *out, size_t capacity, size_t *length)
 {
-   return triangle_body_generate(false, false, out, capacity, length);
+   return triangle_body_generate(false, false, false, out, capacity, length);
 }
 bool
 agx3b_rt_gen1_compact_triangle_body_generate(uint8_t *out, size_t capacity, size_t *length)
 {
-   return triangle_body_generate(true, false, out, capacity, length);
+   return triangle_body_generate(true, false, false, out, capacity, length);
 }
 bool
-agx3_rt_gen1_apple_triangle_body_generate(bool compact, uint8_t *out, size_t capacity, size_t *length)
+agx3_rt_gen1_apple_triangle_body_generate(bool compact, bool primitive, uint8_t *out, size_t capacity, size_t *length)
 {
-   return triangle_body_generate(compact, true, out, capacity, length);
+   return triangle_body_generate(compact, true, primitive, out, capacity, length);
 }
 static const uint8_t triangle_constants[92] = {0x00,0x00,0x00,0x40,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x3f,0x00,0x01,0x00,0x02,0x00,0x00,0x40,0x00,0xff,0xff,0xff,0xbf,0x01,0x08,0x01,0x10,0x00,0x20,0x00,0x80,0x00,0x00,0xe0,0x01,0x00,0x00,0xc0,0x7f,0x00,0x00,0x00,0x80,0x00,0x00,0x00,0xc0,0xff,0xff,0xff,0xe0,0xe0,0x0f,0xff,0x0f,0x00,0x10,0x01,0x18,0x01,0x20,0x00,0x28,0x01,0x28,0x00,0x40,0x00,0xc0,0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x20,0x00,0x01,0x00,0x80,0x7f,0xff,0xff,0xff,0x7f,0xff,0xff,0x1f,0xfe};
 void

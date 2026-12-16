@@ -46,7 +46,7 @@ hk_gen1_apple_ift(uint8_t *code, const uint64_t rows[][3], uint8_t *tables)
       case AGX3B_RT_GEN1_COMPACT_TRIANGLE_SLOT:
       case AGX3_RT_GEN1_TRIANGLE_SLOT:
          ok = agx3_rt_gen1_apple_triangle_body_generate(
-            slot == AGX3B_RT_GEN1_COMPACT_TRIANGLE_SLOT, base + body, capacity, &len);
+            slot == AGX3B_RT_GEN1_COMPACT_TRIANGLE_SLOT, false, base + body, capacity, &len);
          break;
       case AGX3B_RT_GEN1_COMPACT_INSTANCE_PUSH_SLOT:
       case AGX3_RT_GEN1_INSTANCE_PUSH_SLOT:
@@ -88,6 +88,26 @@ hk_gen1_apple_ift(uint8_t *code, const uint64_t rows[][3], uint8_t *tables)
       const unsigned first = families[i];
       memcpy(ift + first * 128, tables + (first + 1) * 128, 128);
       memcpy(ift + (first + 5) * 128, ift + (first + 6) * 128, 128);
+   }
+   /* Position 2 of blocks 1 and 6 is the primitive triangle callback.
+    * Use spare space in those slots' entry mappings (5 and 85). Generate
+    * the entry with the corresponding instance triangle slot's uniform
+    * assignments and constants, leaving both original entries intact. */
+   for (unsigned i = 0; i < 2; ++i) {
+      const unsigned block = i ? 6 : 1;
+      const unsigned source = i ? AGX3_RT_GEN1_TRIANGLE_SLOT :
+                                  AGX3B_RT_GEN1_COMPACT_TRIANGLE_SLOT;
+      const uint64_t *map = rows[(i ? 85 : 5) * 3 + 2];
+      uint8_t *base = code + map[0];
+      size_t len;
+      if (map[1] != AGX3_RT_GEN1_RUNTIME_MAP_BYTES ||
+          !agx3_rt_gen1_runtime_entry_at(source, map[2] + body, base + entry, &len) ||
+          len > entry ||
+          !agx3_rt_gen1_apple_triangle_body_generate(!i, true, base + body, capacity, &len) ||
+          len > capacity)
+         return false;
+      const uint64_t va = map[2] + entry;
+      memcpy(ift + block * 128 + 2 * 16, &va, sizeof(va));
    }
    return true;
 }
