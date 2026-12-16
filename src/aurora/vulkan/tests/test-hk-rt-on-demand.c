@@ -345,6 +345,25 @@ check_intersection_pools(const uint8_t *tables)
    }
 }
 
+/* The imported kernel and the callbacks both use the section ends in
+ * the cached state. Check the actual parameter words for every GEN1 chip,
+ * independently of the launch template in test-hk-gen1-query-state. */
+static void
+check_scs_parameters(const struct agx_bo *state, uint64_t layout)
+{
+   const uint32_t threads = 96 * 32;
+   const uint32_t stack_end = 0x58000 + threads * 112 * 8;
+   const uint32_t driver_bytes = threads * (layout >> 48);
+   const uint32_t end = stack_end + driver_bytes;
+   const uint32_t expected[12] = {
+      0, 0x6f, end, end, (uint32_t)layout, (uint32_t)(layout >> 32),
+      stack_end, 0, 0, 0, driver_bytes, 0,
+   };
+   T("GEN1 SCS parameters",
+     state && state->size >= end &&
+        !memcmp((const uint8_t *)state->_map + 0x4000, expected, sizeof(expected)));
+}
+
 /* With ray tracing enabled, initialization creates the full native state,
  * exactly as every G17P device with a capable kernel used to. */
 static void
@@ -380,6 +399,10 @@ test_device_with_rt(const char *name, enum agx_chip chip,
               dev->gen1_as_lock_ready &&
               dev->gen1_vertex_directory && dev->gen1_as_metadata &&
               dev->gen1_as_addresses);
+   check_scs_parameters(dev->gen1_rq_state,
+                        hk_gen1_ray_query_scs_layout_for(dev, true));
+   check_scs_parameters(dev->gen1_rq_compact_state,
+                        hk_gen1_ray_query_scs_layout_for(dev, false));
    if (dev->gen1_rq_ift && dev->gen1_rq_ift->size == 2 * AGX3_RT_GEN1_IFT_BYTES)
       check_intersection_pools(dev->gen1_rq_ift->_map);
    else
