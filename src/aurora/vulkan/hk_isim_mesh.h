@@ -12,12 +12,25 @@
  * threadgroup_position_in_grid is exact. A grid that needs more than one
  * launch is refused at the draw (isim_mesh_grid_ok()), since only Borealis'
  * own mesh programs read the launch rows from the root.
+ *
+ * An Apple object ([[object]]) function is imported on M5 only, as the
+ * native task (object) stage Borealis' own M5 task shaders run as
+ * (agx_nir_lower_m5_task()): the hardware launches it, it writes its payload
+ * from +16 of the payload address (SR 62/63) after the 16-byte child-grid
+ * record, and _agc.object.write_childcount publishes the child grid from
+ * lanes 0..2 with UVSW. That is Borealis' grid-record layout
+ * (AGX_M5_TASK_RECORD_PAYLOAD_BYTES), backed by the kernel's task mesh
+ * storage (hk_m5_task_record()). Gen1 runs task stages in software, which an
+ * Apple object program cannot join, so it refuses them.
  */
 #pragma once
 
 #include "hk_isim.h"
 
 #define ISIM_MESH_MAGIC "MSH1"
+#define ISIM_OBJECT_MAGIC "OBJ1"
+/* The object row's link: version 2, no varyings (mesh.py OBJECT_LINK). */
+static const uint8_t isim_object_link[5] = {2, 0, 4, 0, 0};
 
 struct isim_mesh {
    uint32_t max_vertices, max_primitives, topology, words, shared, total;
@@ -41,6 +54,38 @@ isim_mesh_trailer(const uint8_t *data, size_t len, struct isim_mesh *m, size_t *
           m->storage == m->primitive_bytes * m->max_primitives &&
           m->storage <= 4u * 0x1fff && m->address == (m->primitive_bytes != 0) &&
           m->threads >= 1 && m->threads <= 1024;
+}
+
+/* The OBJ1 section at the end of an object pipeline's driver blob (mesh.py
+ * object_section()): the object row as a driver blob (chip, u32 recipe bytes,
+ * recipe, isim_object_link), its program image, then the magic and these
+ * words. */
+struct isim_object {
+   uint32_t payload, threads, shared, recipe, image;
+};
+
+static bool
+isim_object_section(const uint8_t *data, size_t len, struct isim_object *o,
+                    const uint8_t **row, size_t *row_len, const uint8_t **image,
+                    size_t *rest)
+{
+   const size_t size = 4 + sizeof(*o);
+   if (!data || len < size || memcmp(data + len - size, ISIM_OBJECT_MAGIC, 4))
+      return false;
+   memcpy(o, data + len - size + 4, sizeof(*o));
+   const uint64_t row_size = 8ull + o->recipe + sizeof(isim_object_link);
+   const uint64_t section = row_size + o->image + size;
+   if (!o->recipe || !o->image || section > len)
+      return false;
+   *row = data + len - section;
+   *row_len = row_size;
+   *image = *row + row_size;
+   *rest = len - section;
+   return !memcmp(*image - sizeof(isim_object_link), isim_object_link,
+                  sizeof(isim_object_link)) &&
+          o->payload >= AGX_M5_TASK_RECORD_PAYLOAD_BYTES && o->payload % 4 == 0 &&
+          o->threads >= 3 && o->threads <= 1024 && o->shared % 16 == 0 &&
+          o->shared <= 32768;
 }
 
 /* The driver objects of a mesh-only pipeline, as hk_compile_shader builds
@@ -212,6 +257,129 @@ isim_import_mesh(VkDevice device, const void *ms, size_t ms_size,
    }
    out[0] = vk_shader_to_handle(&obj[0]->vk);
    out[1] = vk_shader_to_handle(&obj[1]->vk);
+   return VK_SUCCESS;
+}
+
+/* The task stage of an object pipeline from Apple's object program. threads
+ * is the draw's threadsPerObjectThreadgroup, at least the three lanes that
+ * publish the child grid and at most what Apple compiled for. */
+static VkResult
+isim_object_stage(struct hk_device *dev, struct hk_api_shader *obj, unsigned id,
+                  const struct isim_object *o, const uint32_t threads[3],
+                  const void *text, const uint8_t *digest)
+{
+   const struct isim_recipe *r = isim_recipe_for(id);
+   const struct isim_stage *p = &r->stages[0];
+   struct hk_shader *s = &obj->variants[0];
+   const uint64_t total = (uint64_t)threads[0] * threads[1] * threads[2];
+   if (!p->size || p->size != o->image || p->entry >= p->size || p->pre_size ||
+       !p->gprs || p->gprs > 256 || p->uniforms > 512 || p->textures ||
+       p->samplers || r->packed || r->classes || total < 3 || total > o->threads ||
+       threads[0] > 1024 || threads[1] > 1024 || threads[2] > 64 ||
+       o->payload - AGX_M5_TASK_RECORD_PAYLOAD_BYTES >
+          hk_m5_task_payload_limit(dev->dev.params.features))
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   s->b.binary = malloc(p->size);
+   if (!s->b.binary)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   memcpy(s->b.binary, text, p->size);
+   s->code_ptr = s->b.binary;
+   s->code_size = p->size;
+   vk_shader_init_cache_obj(&dev->vk, &obj->vk, digest, sizeof(blake3_hash));
+   s->info.isim_monolithic = true;
+   s->info.isim_recipe = id;
+   s->info.stage = MESA_SHADER_TASK;
+   s->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
+   s->info.agx3_root_reads = HK_ROOT_READS_PUSH | HK_ROOT_READS_ADDRESS;
+   s->info.agx3_push_read_dwords = UINT64_MAX;
+   s->info.reads_external_memory = true;
+   s->info.writes_external_memory = true;
+   s->b.info = (struct agx_shader_info){
+      .stage = MESA_SHADER_TASK, .nr_gprs = p->gprs, .scratch_size = p->scratch,
+      .binary_size = p->size, .main_size = p->size - p->entry,
+      .main_offset = p->entry, .agx3_staging_known = true,
+      .agx3_staging_halfs = p->staging,
+      .agx3_root_uniform_usage_valid = true, .push_count = p->uniforms,
+      .local_size = o->shared,
+      .workgroup_size = {threads[0], threads[1], threads[2]},
+   };
+   /* The record and payload slot (agx_vdm_m5_mesh_set_task_payload()); the
+    * mesh reads no grid record (mesh.py refuses that pairing), but Apple's
+    * payload starts after it either way. */
+   struct hk_mesh_info *mesh = &s->info.mesh;
+   mesh->payload_size_B = o->payload;
+   mesh->m5_no_grid_record = false;
+   for (unsigned k = 0; k < 3; ++k)
+      mesh->local_size[k] = threads[k];
+   VkResult result = hk_init_link_ht(s, MESA_SHADER_TASK);
+   if (result == VK_SUCCESS)
+      result = hk_upload_shader(dev, s);
+   s->compiled = result == VK_SUCCESS && s->only_linked;
+   return s->compiled ? VK_SUCCESS : result != VK_SUCCESS ? result
+                                    : VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+}
+
+/* An object pipeline: out[0] is the task (object) stage, out[1] the mesh and
+ * out[2] the fragment stage, for isim_create_graphics_pipeline(). threads are
+ * threadsPerMeshThreadgroup, object_threads threadsPerObjectThreadgroup: both
+ * are baked into the imported stages. */
+PUBLIC VkResult
+isim_import_object_mesh(VkDevice device, const void *ms, size_t ms_size,
+                        const void *fs, size_t fs_size, const uint32_t *threads,
+                        const uint32_t *object_threads, VkShaderEXT *out,
+                        const uint8_t *data, size_t len);
+
+PUBLIC VkResult
+isim_import_object_mesh(VkDevice device, const void *ms, size_t ms_size,
+                        const void *fs, size_t fs_size, const uint32_t *threads,
+                        const uint32_t *object_threads, VkShaderEXT *out,
+                        const uint8_t *data, size_t len)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   struct isim_object o;
+   const uint8_t *row, *image;
+   size_t row_len, rest;
+   if (!out || !object_threads ||
+       !isim_object_section(data, len, &o, &row, &row_len, &image, &rest) ||
+       dev->vk.shader_ops != &hk_device_shader_ops ||
+       !agx_chip_g17_m5(dev->dev.chip) ||
+       !hk_m5_task_record(dev->dev.params.features))
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   const unsigned id = isim_register_extra(dev->dev.chip, row, row_len);
+   const struct isim_recipe *r = isim_recipe_for(id);
+   if (!id || !r || r->classes)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   blake3_hash digest;
+   {
+      char hex[BLAKE3_HEX_LEN];
+      _mesa_blake3_compute(image, o.image, digest);
+      _mesa_blake3_format(hex, digest);
+      if (strcmp(hex, r->stages[0].digest))
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      /* The draw's object threadgroup is part of the stage's identity. */
+      struct mesa_blake3 ctx;
+      _mesa_blake3_init(&ctx);
+      _mesa_blake3_update(&ctx, image, o.image);
+      _mesa_blake3_update(&ctx, object_threads, 3 * sizeof(uint32_t));
+      _mesa_blake3_final(&ctx, digest);
+   }
+   VkResult result = isim_import_mesh(device, ms, ms_size, fs, fs_size, threads,
+                                      out + 1, data, rest);
+   if (result != VK_SUCCESS)
+      return result;
+   struct hk_api_shader *obj =
+      vk_shader_zalloc(&dev->vk, &hk_shader_ops, MESA_SHADER_TASK, NULL,
+                       hk_api_shader_size(MESA_SHADER_TASK, 0));
+   result = obj ? isim_object_stage(dev, obj, id, &o, object_threads, image, digest)
+                : VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (result != VK_SUCCESS) {
+      if (obj)
+         hk_api_shader_destroy(&dev->vk, &obj->vk, NULL);
+      for (unsigned j = 1; j < 3; ++j)
+         vk_shader_unref(&dev->vk, vk_shader_from_handle(out[j]));
+      return result;
+   }
+   out[0] = vk_shader_to_handle(&obj->vk);
    return VK_SUCCESS;
 }
 
