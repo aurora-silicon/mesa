@@ -7,6 +7,8 @@
  * driver. No DRM device or GPU is used.
  */
 #include "hk_acceleration_structure.h"
+#include "aurora/compiler/agx3_rt_gen1_default.h"
+#include "aurora/compiler/agx3_rt_gen1_entry.h"
 #include "hk_device.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
@@ -310,6 +312,30 @@ test_each_feature_requests_native_state(void)
    fail_code_alias = false;
 }
 
+/* The first pool is Vulkan's. Apple profile 0 reuses its compact
+ * triangle program. Profiles 1 and 5 use private compact and candidate
+ * entries respectively, with the same control words as the native ones. */
+static void
+check_intersection_pools(const uint8_t *tables)
+{
+   uint8_t native[AGX3_RT_GEN1_IFT_BYTES];
+   agx3_rt_gen1_runtime_ift(native);
+   T("native pool unchanged", !memcmp(tables, native, sizeof(native)));
+   const uint8_t *apple = tables + sizeof(native);
+   const unsigned profile[] = {0, 1, 5};
+   const unsigned source[] = {1, 1, 6};
+   for (unsigned i = 0; i < ARRAY_SIZE(profile); ++i) {
+      const unsigned dst = (1 + profile[i]) * 128 + 2 * 16;
+      const unsigned src = (1 + source[i]) * 128 + 2 * 16;
+      uint64_t va;
+      memcpy(&va, native + src, sizeof(va));
+      if (profile[i] != 0)
+         va += AGX3_RT_GEN1_ENTRY_MAX_SIZE;
+      T("Apple triangle entry", !memcmp(apple + dst, &va, sizeof(va)));
+      T("Apple triangle control", !memcmp(apple + dst + 8, native + src + 8, 8));
+   }
+}
+
 /* With ray tracing enabled, initialization creates the full native state,
  * exactly as every G17P device with a capable kernel used to. */
 static void
@@ -342,6 +368,10 @@ test_device_with_rt(const char *name, const struct vk_features *features)
               dev->gen1_as_lock_ready &&
               dev->gen1_vertex_directory && dev->gen1_as_metadata &&
               dev->gen1_as_addresses);
+   if (dev->gen1_rq_ift && dev->gen1_rq_ift->size == 2 * AGX3_RT_GEN1_IFT_BYTES)
+      check_intersection_pools(dev->gen1_rq_ift->_map);
+   else
+      T("missing Apple intersection pool", false);
    snprintf(what, sizeof(what), "%s: native AS layout", name);
    T(what, dev->accel_struct_args.bvh_bounds_offset == 0x50 &&
               dev->accel_struct_args.has_update &&
@@ -433,8 +463,8 @@ concurrent_init_worker(void *arg)
            dev->gen1_rq_code && dev->gen1_rq_code->size == RQ_CODE_BYTES &&
               memcmp(dev->gen1_rq_code->_map, ctx->ref_code, RQ_CODE_BYTES) == 0);
          T("concurrent RT init: IFT matches reference",
-           dev->gen1_rq_ift && dev->gen1_rq_ift->size == 0x8000 &&
-              memcmp(dev->gen1_rq_ift->_map, ctx->ref_ift, 0x8000) == 0);
+           dev->gen1_rq_ift && dev->gen1_rq_ift->size == 2 * AGX3_RT_GEN1_IFT_BYTES &&
+              memcmp(dev->gen1_rq_ift->_map, ctx->ref_ift, 2 * AGX3_RT_GEN1_IFT_BYTES) == 0);
          T("concurrent RT init: user state matches reference",
            dev->gen1_rq_state && dev->gen1_rq_state->size == ctx->ref_state_size &&
               memcmp(dev->gen1_rq_state->_map, ctx->ref_state,
@@ -459,12 +489,12 @@ test_concurrent_device_init(const struct vk_features *features)
           ref->gen1_rq_state);
 
    uint8_t *ref_code = malloc(RQ_CODE_BYTES);
-   uint8_t *ref_ift = malloc(0x8000);
+   uint8_t *ref_ift = malloc(2 * AGX3_RT_GEN1_IFT_BYTES);
    const size_t ref_state_size = ref->gen1_rq_state->size;
    uint8_t *ref_state = malloc(ref_state_size);
    assert(ref_code && ref_ift && ref_state);
    memcpy(ref_code, ref->gen1_rq_code->_map, RQ_CODE_BYTES);
-   memcpy(ref_ift, ref->gen1_rq_ift->_map, 0x8000);
+   memcpy(ref_ift, ref->gen1_rq_ift->_map, 2 * AGX3_RT_GEN1_IFT_BYTES);
    memcpy(ref_state, ref->gen1_rq_state->_map, ref_state_size);
    hk_gen1_rq_finish(ref);
    free(ref);
