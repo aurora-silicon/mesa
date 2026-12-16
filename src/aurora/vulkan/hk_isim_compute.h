@@ -104,6 +104,9 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
    c->rt_driver_bytes = isim_cs_u16(h + 82);
    const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
    if (rt != !!c->rt_driver_bytes || c->rt_driver_bytes > ISIM_CS_RT_DRIVER_BYTES ||
+       (c->rt_driver_bytes > ISIM_CS_RT_COMPACT_BYTES &&
+        c->rt_driver_bytes != ISIM_CS_RT_INSTANCE_BYTES &&
+        c->rt_driver_bytes != ISIM_CS_RT_QUERY_BYTES) ||
        (rt && (!agx_chip_gen1_rt(chip) || c->table_bytes < ISIM_CS_RT_TABLE_BYTES)))
       return false;
    if (!c->size || c->size > (1u << 20) ||
@@ -255,7 +258,10 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
          return false;
       }
    }
-   if (c->nrange + !!c->table_bytes > ISIM_CS_MAX_RANGES || (rt && !(rt_loads & 2)))
+   /* A primitive intersection_query builds the request in registers.
+    * A missing slot 50 on an intersector can mean a user function table. */
+   if (c->nrange + !!c->table_bytes > ISIM_CS_MAX_RANGES ||
+       (rt && rt_loads != (c->rt_driver_bytes == ISIM_CS_RT_QUERY_BYTES ? 2 : 3)))
       return false;
    for (unsigned i = 0; i < c->uniforms; i++) {
       if ((c->live[i / 64] & BITFIELD64_BIT(i % 64)) && !used[i])
@@ -409,13 +415,16 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
    if (shared > limits->maxComputeSharedMemorySize)
       goto unsupported;
 
-   /* Ray tracing runs on the native GEN1 runtime of a device that enabled
-    * ray-tracing features, with the compact SCS layout at every kick
-    * (hk_gen1_rq_apple_words()). */
-   if ((c->flags & ISIM_CS_FLAG_RAY_TRACING) &&
-       (!dev->gen1_native_rq || !dev->gen1_rq_instances || !dev->gen1_rq_compact_state ||
+   /* This choice drives the SCS parameters, the runtime words and the kick.
+    * The payload variant within that allocation comes from intersect_ray. */
+   const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
+   const bool compact = rt && c->rt_driver_bytes <= ISIM_CS_RT_COMPACT_BYTES;
+   if (rt &&
+       (!dev->gen1_native_rq || !dev->gen1_rq_instances ||
+        (compact ? !dev->gen1_rq_compact_state :
+                   (!dev->gen1_rq_candidates || !dev->gen1_rq_state)) ||
         !hk_gen1_rq_resources(&dev->dev) ||
-        (hk_gen1_ray_query_scs_layout_for(dev, false) >> 48) < c->rt_driver_bytes))
+        (hk_gen1_ray_query_scs_layout_for(dev, !compact) >> 48) < c->rt_driver_bytes))
       goto unsupported;
 
    const unsigned id = isim_register_compute(c);
@@ -446,7 +455,7 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
       .reads_images = reads, .reads_storage_images = storage,
       .writes_images = !!(c->flags & ISIM_CS_FLAG_WRITES_IMAGES),
       .agx3_root_reads = HK_ROOT_READS_PUSH,
-      .agx3b_gen1_rq_compact = !!(c->flags & ISIM_CS_FLAG_RAY_TRACING),
+      .agx3b_gen1_rq_compact = compact,
       .agx3_push_read_dwords = c->words == 32 ? UINT64_MAX
                                               : BITFIELD64_MASK(2 * c->words),
    };

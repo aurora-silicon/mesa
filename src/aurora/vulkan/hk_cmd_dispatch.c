@@ -1876,14 +1876,18 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (s->b.info.uses_ray_traversal && s->info.isim_compute) {
       /* Apple-compiled ray tracing: hk_isim_compute_ranges() put the runtime
        * words in the kernel's own pointer table. Only the kick is left: the
-       * compact SCS layout and the runtime's intersection programs. */
+       * matching SCS layout and the Apple intersection programs. */
+      const bool compact = s->info.agx3b_gen1_rq_compact;
       if (!cs || !dev->gen1_native_rq || !dev->gen1_rq_instances ||
-          (cs->gen1_native_rq && !cs->gen1_native_rq_compact)) {
+          (!compact && !dev->gen1_rq_candidates) ||
+          (cs->gen1_native_rq &&
+           (!cs->gen1_apple_rq || cs->gen1_native_rq_compact != compact))) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return false;
       }
       cs->gen1_native_rq = true;
-      cs->gen1_native_rq_compact = true;
+      cs->gen1_native_rq_compact = compact;
+      cs->gen1_apple_rq = true;
    } else if(s->b.info.uses_ray_traversal && hk_cmd_buffer_device(cmd)->gen1_native_rq) {
       struct hk_device *dev=hk_cmd_buffer_device(cmd);
       if((internal_graphics && !dev->gen1_native_graphics_rq) ||
@@ -1905,7 +1909,8 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
       const bool rq_compact =
          s->info.agx3b_gen1_rq_compact && dev->gen1_rq_instances;
-      if (!cs || (cs->gen1_native_rq && cs->gen1_native_rq_compact != rq_compact)) {
+      if (!cs || (cs->gen1_native_rq &&
+                  (cs->gen1_apple_rq || cs->gen1_native_rq_compact != rq_compact))) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return false;
       }
@@ -7548,7 +7553,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    }
    cs = hk_cmd_buffer_agx3b_rq_profile_cs(
       cmd, &cmd->current_cs.cs, cs, selected->b.info.uses_ray_traversal,
-      selected->info.agx3b_gen1_rq_compact);
+      selected->info.agx3b_gen1_rq_compact, selected->info.isim_compute != 0);
    if (!cs) {
       cmd->state.cs.lazy_unsplit_local[0] = 0;
       cmd->state.cs.lazy_unsplit_local[1] = 0;

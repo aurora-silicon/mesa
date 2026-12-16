@@ -145,15 +145,15 @@ test_agx3b_rq_stream_split_and_sync_cut(void)
 
    /* Same-profile compact dispatch and non-RQ dispatch stay in cs1. */
    assert(hk_cmd_buffer_agx3b_rq_profile_cs(&f->cmd, &f->cmd.current_cs.cs, cs1,
-                                            true, true) == cs1);
+                                            true, true, false) == cs1);
    assert(hk_cmd_buffer_agx3b_rq_profile_cs(&f->cmd, &f->cmd.current_cs.cs, cs1,
-                                            false, false) == cs1);
+                                            false, false, false) == cs1);
    assert(list_length(&f->cmd.control_streams) == 1);
 
    /* 2. Switching to a candidate 304B ray-query dispatch splits into cs2 with
     * an explicit sync cut waiting on cs1. */
    struct hk_cs *cs2 = hk_cmd_buffer_agx3b_rq_profile_cs(
-      &f->cmd, &f->cmd.current_cs.cs, cs1, true, false);
+      &f->cmd, &f->cmd.current_cs.cs, cs1, true, false, false);
    assert(cs2 != NULL && cs2 != cs1);
    assert(f->cmd.current_cs.cs == cs2);
    assert(list_length(&f->cmd.control_streams) == 2);
@@ -168,12 +168,12 @@ test_agx3b_rq_stream_split_and_sync_cut(void)
 
    /* Same-profile candidate dispatch stays in cs2. */
    assert(hk_cmd_buffer_agx3b_rq_profile_cs(&f->cmd, &f->cmd.current_cs.cs, cs2,
-                                            true, false) == cs2);
+                                            true, false, false) == cs2);
    assert(list_length(&f->cmd.control_streams) == 2);
 
    /* 3. Switching back to compact 88B splits into cs3 waiting on cs2. */
    struct hk_cs *cs3 = hk_cmd_buffer_agx3b_rq_profile_cs(
-      &f->cmd, &f->cmd.current_cs.cs, cs2, true, true);
+      &f->cmd, &f->cmd.current_cs.cs, cs2, true, true, false);
    assert(cs3 != NULL && cs3 != cs2 && cs3 != cs1);
    assert(f->cmd.current_cs.cs == cs3);
    assert(list_length(&f->cmd.control_streams) == 3);
