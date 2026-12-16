@@ -5,6 +5,7 @@
 #include "hk_isim_generated.h"
 #include "hk_isim_dynamic.h"
 #include "hk_isim_dynamic_link.h"
+#include "hk_isim_compute_abi.h"
 
 /* Published rows are immutable for the lifetime of this ICD. Reserve
  * independent IDs for compiler responses, deduplicated across devices. */
@@ -272,7 +273,8 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * so a worker answers only in a form this driver takes, or refuses by name.
  * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
 #define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20 30 31 L2 FZ"
-static const char isim_recipe_accept_text[] = "isim-accept " ISIM_RECIPE_ACCEPT;
+static const char isim_recipe_accept_text[] =
+   "isim-accept " ISIM_RECIPE_ACCEPT " " ISIM_COMPUTE_ACCEPT;
 
 PUBLIC const char *
 isim_recipe_accept(void);
