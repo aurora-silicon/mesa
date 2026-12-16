@@ -174,7 +174,14 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
    }
    if (fs) {
       s->info.fs.g17p_samples = r->samples;
-      i->depth_layout = FRAG_DEPTH_LAYOUT_UNCHANGED;
+      /* (d) Apple's fragment writes depth and stencil itself (DEPTHF), after
+       * clamping a depth to the viewport range (ISIM_LOAD_DEPTH_RANGE). */
+      s->info.fs.epilog_key.write_z = !!(r->flags & ISIM_RECIPE_WRITES_DEPTH);
+      s->info.fs.epilog_key.write_s = !!(r->flags & ISIM_RECIPE_WRITES_STENCIL);
+      i->depth_layout = (r->flags & ISIM_RECIPE_WRITES_DEPTH) ? FRAG_DEPTH_LAYOUT_ANY
+                                                             : FRAG_DEPTH_LAYOUT_UNCHANGED;
+      for (unsigned j = 0; j < p->ptr_count; j++)
+         s->info.isim_depth_range |= p->pointers[j] == ISIM_LOAD_DEPTH_RANGE;
       i->agx3_colour_link.colour_classes = r->classes;
       i->color_rts_written = r->classes;
       s->info.fs.epilog_key.loc_written = r->classes;
@@ -258,7 +265,7 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * honours. The runtime frames this string after every native compile request,
  * so a worker answers only in a form this driver takes, or refuses by name.
  * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
-#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 20"
+#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 11 12 20"
 static const char isim_recipe_accept_text[] = "isim-accept " ISIM_RECIPE_ACCEPT;
 
 PUBLIC const char *

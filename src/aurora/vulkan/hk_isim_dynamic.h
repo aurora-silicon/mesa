@@ -116,7 +116,8 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
       for (unsigned i = 0; i < s->ptr_count; i++) {
          unsigned b = p[i];
          if (b >= buffers && b != 255 && !(vertex && b == 45) && !(b == 49 && nt) &&
-             !(b == 53 && (ns || s->constant_count)))
+             !(b == 53 && (ns || s->constant_count)) &&
+             !(!vertex && b == ISIM_LOAD_DEPTH_RANGE))
             return false;
          s->pointers[i] = b;
       }
@@ -175,11 +176,37 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
    return true;
 }
 
-/* Metal depth and stencil formats. Owner (d) extends this table. */
+/* Metal depth and stencil attachment formats (MTLPixelFormat). Owner (d). */
 static unsigned
 isim_pipe_depth_format(unsigned metal)
 {
-   return metal ? ~0u : PIPE_FORMAT_NONE;
+   switch (metal) {
+   case 0: return PIPE_FORMAT_NONE;
+   case 250: return PIPE_FORMAT_Z16_UNORM;            /* Depth16Unorm */
+   case 252: return PIPE_FORMAT_Z32_FLOAT;            /* Depth32Float */
+   case 253: return PIPE_FORMAT_S8_UINT;              /* Stencil8 */
+   case 255: return PIPE_FORMAT_Z24_UNORM_S8_UINT;    /* Depth24Unorm_Stencil8 */
+   case 260: return PIPE_FORMAT_Z32_FLOAT_S8X24_UINT; /* Depth32Float_Stencil8 */
+   case 261: return PIPE_FORMAT_X32_S8X24_UINT;       /* X32_Stencil8 */
+   case 262: return PIPE_FORMAT_X24S8_UINT;           /* X24_Stencil8 */
+   default: return ~0u;
+   }
+}
+
+static bool
+isim_format_has_depth(unsigned format)
+{
+   return format == PIPE_FORMAT_Z16_UNORM || format == PIPE_FORMAT_Z32_FLOAT ||
+          format == PIPE_FORMAT_Z24_UNORM_S8_UINT ||
+          format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+}
+
+static bool
+isim_format_has_stencil(unsigned format)
+{
+   return format == PIPE_FORMAT_S8_UINT || format == PIPE_FORMAT_Z24_UNORM_S8_UINT ||
+          format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ||
+          format == PIPE_FORMAT_X32_S8X24_UINT || format == PIPE_FORMAT_X24S8_UINT;
 }
 
 /* Metal pixel format numbers (MTLPixelFormat) used by ISR2 records. Owner (c)
@@ -268,7 +295,11 @@ isim_decode_depth(struct isim_recipe *out, const uint8_t *p, size_t n)
       return false;
    out->depth_format = isim_pipe_depth_format(isim_u16(p));
    out->stencil_format = isim_pipe_depth_format(isim_u16(p + 2));
-   return out->depth_format != ~0u && out->stencil_format != ~0u;
+   return out->depth_format != ~0u && out->stencil_format != ~0u &&
+          (out->depth_format == PIPE_FORMAT_NONE || isim_format_has_depth(out->depth_format)) &&
+          (out->stencil_format == PIPE_FORMAT_NONE ||
+           isim_format_has_stencil(out->stencil_format)) &&
+          (out->depth_format != PIPE_FORMAT_NONE || out->stencil_format != PIPE_FORMAT_NONE);
 }
 
 /* Record PIXEL: u8 samples, u8 written colour slots, u16 release, u32 flags. */
@@ -319,9 +350,17 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
                       !(mask == 3 && r->formats[i] == PIPE_FORMAT_R16G16_FLOAT) && mask != 15)))
          return false;
    }
-   if (r->rt_count > 2 || (r->samples != 1 && r->samples != 4) || r->classes != written ||
-       r->depth_format != PIPE_FORMAT_NONE || r->stencil_format != PIPE_FORMAT_NONE ||
-       r->flags || !isim_validate_vertex(r) || r->arguments_size)
+   if (r->rt_count > 2 || r->classes != written ||
+       !isim_validate_vertex(r) || r->arguments_size)
+      return false;
+   /* (d) 1, 2, 4 or 8 samples (record PIXEL); depth and stencil formats were
+    * checked by isim_decode_depth. Fragment flags need a fragment, and a
+    * depth, stencil or coverage update owns pixel class 1, so the loader
+    * must not release it. */
+   if ((r->samples != 1 && r->samples != 2 && r->samples != 4 && r->samples != 8) ||
+       (r->flags & ~ISIM_RECIPE_ZS_FLAGS) || (r->flags && !r->classes) ||
+       ((r->flags & (ISIM_RECIPE_CLASS1_UPDATES | ISIM_RECIPE_ALPHA_TO_COVERAGE)) &&
+        (r->release & 1)))
       return false;
    return (r->classes == 0 && r->release == 0) ||
           (r->classes == 1 && (r->release == 0x2f3 || r->release == 0x2f2 || r->release == 0x2f0)) ||
