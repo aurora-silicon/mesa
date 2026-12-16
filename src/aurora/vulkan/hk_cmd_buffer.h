@@ -4213,7 +4213,13 @@ struct hk_uploader {
    bool needs_clean;
 };
 
-#define HK_G17P_COMPUTE_MAX_RANGES (4u + 2u * AGX3_UNIFORM_DMA_MAX_SPANS)
+/* The uniform ranges of a compute-stage launch: as many as any uniform layout
+ * can have and still fit a patch plan for the 512-half uniform file
+ * (hk_agx3b_patch.h). An ordinary kernel needs root, texture pointers,
+ * promoted constants and the ray-query range plus two per uniform DMA span;
+ * an Apple-compiled kernel (hk_isim_compute_ranges()) lays its own out, and
+ * CoreImage's masked variable blur takes 17 ranges and its pointer table. */
+#define HK_G17P_COMPUTE_MAX_RANGES HK_G17P_PATCH_MAX_RANGES
 
 /* Materialization record for a G18G oversized-RT-stack launch recorded into a
  * VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT command buffer.  Each

@@ -5367,7 +5367,7 @@ isim_stage_tables(struct hk_cmd_buffer *cmd, const struct hk_descriptor_state *d
                   const struct isim_recipe *r, unsigned first,
                   uint32_t textures, uint32_t samplers,
                   const uint64_t *constants, unsigned constant_count,
-                  uint16_t compare, uint16_t one_d, uint16_t one_d_array,
+                  uint32_t compare, uint32_t one_d, uint32_t one_d_array,
                   uint64_t tables[2])
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -7142,6 +7142,7 @@ hk_g17p_graphics_program_desc_init(
          fragment && (pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
                       pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH),
       .owns_pixel_class_1 = s->info.isim_xgc,
+      .owns_pixel_classes = s->info.isim_owns_pixel,
       .colour_classes = linked->b.g17p_colour_classes,
       .imageblock = {
          .sample_size_B = cmd->state.gfx.render.tilebuffer.sample_size_B,
@@ -9639,6 +9640,7 @@ hk_lazy_twin_upload_agx3_graphics_program(
          fragment && (pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
                       pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH),
       .owns_pixel_class_1 = s->info.isim_xgc,
+      .owns_pixel_classes = s->info.isim_owns_pixel,
       .colour_classes = linked->b.g17p_colour_classes,
    };
    if (fragment) {

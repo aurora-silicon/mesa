@@ -21,10 +21,11 @@
  * stage-in layout's bind stride (ISIM_CS_ATTRIBUTE_STRIDE constants), CR the
  * dynamic library call record (source 61, ISIM_CS_CALL_RECORD), RT a GEN1
  * ray-tracing kernel (ISIM_CS_FLAG_RAY_TRACING, header rt_driver_bytes), CI a
- * kernel with an imageblock (ISIM_CS_FLAG_IMAGEBLOCK). The worker
+ * kernel with an imageblock (ISIM_CS_FLAG_IMAGEBLOCK), CU more than 16
+ * uniform ranges, the pointer table included (ISIM_CS_MAX_RANGES). The worker
  * answers only in these forms, or refuses by name (compute.check_accepted).
  * Add a form here in the commit that teaches isim_decode_compute it. */
-#define ISIM_COMPUTE_ACCEPT "ISC1 CH CB CS CA CR RT CF CI"
+#define ISIM_COMPUTE_ACCEPT "ISC1 CH CB CS CA CR RT CF CI CU"
 
 /* Pointer-table sources the driver fills, besides Metal buffer slots 0..30. */
 enum isim_compute_source {
@@ -117,7 +118,9 @@ enum isim_compute_range_kind {
 #define ISIM_CS_FLAG_IMAGEBLOCK 128
 #define ISIM_CS_MAX_IMAGEBLOCK_SAMPLE 32
 #define ISIM_CS_MAX_WORDS 32 /* 64-bit push words: the 256-byte window */
-#define ISIM_CS_MAX_RANGES 16
+/* Uniform ranges, the pointer table included: every one a launch can carry
+ * (HK_G17P_COMPUTE_MAX_RANGES, the patch plan's bound; CU). */
+#define ISIM_CS_MAX_RANGES 28
 #define ISIM_CS_MAX_SAMPLERS 32
 #define ISIM_CS_MAX_POINTERS 48
 #define ISIM_CS_LIVE_WORDS 8

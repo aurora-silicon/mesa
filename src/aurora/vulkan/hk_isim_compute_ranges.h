@@ -16,6 +16,9 @@
 #include "hk_isim_image.h"
 #include "aurora/lib/agx_scs_layout.h"
 
+static_assert(ISIM_CS_MAX_RANGES <= HK_G17P_COMPUTE_MAX_RANGES,
+              "a recipe's ranges and table fit a compute launch");
+
 static bool
 isim_cs_sampler(struct hk_device *dev, const struct hk_descriptor_set *set,
                 uint32_t index, struct agx_native_sampler_descriptor *out)

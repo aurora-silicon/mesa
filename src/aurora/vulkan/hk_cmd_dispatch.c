@@ -118,6 +118,9 @@ hk_g17p_cs_upload_tex_pointers(struct hk_cmd_buffer *cmd,
 #define HK_G17P_LOADER_MAX_SHAPES  4u
 static_assert(HK_G17P_COMPUTE_MAX_RANGES <= HK_G17P_PATCH_MAX_RANGES,
               "patch plan capacity");
+static_assert(HK_G17P_LOADER_MAX_SHAPES + 2u * AGX3_UNIFORM_DMA_MAX_SPANS <=
+                 HK_G17P_COMPUTE_MAX_RANGES,
+              "an ordinary kernel's ranges");
 
 /* The uniform loader of a G17P launch, composed once per program, uniform
  * layout and address shape (hk_g17p_patch.h); each launch copies it with its
