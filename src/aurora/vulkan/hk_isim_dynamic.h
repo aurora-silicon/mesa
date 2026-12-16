@@ -182,20 +182,68 @@ isim_pipe_depth_format(unsigned metal)
    return metal ? ~0u : PIPE_FORMAT_NONE;
 }
 
-/* Metal pixel format numbers (MTLPixelFormat) used by ISR2 records. Owner (c)
- * extends this table; anything absent refuses the recipe. */
+/* Metal colour formats (MTLPixelFormat) used by ISR2 records, as the
+ * attachment's pipe format: hk_format_to_pipe_format() of metal2vulkan's
+ * direct VkFormat. Each has a renderable ail_pixel_format, whose tile lane
+ * width (agx3_tile_format_width()) is the one Apple's LSTCOL uses; the shader
+ * itself converts, including the sRGB curve. The extended-range formats are
+ * absent: Apple's tile holds F16 there and its PBE writes the codes, while the
+ * Vulkan image is an integer container. Anything absent refuses the recipe. */
 static unsigned
 isim_pipe_format(unsigned metal)
 {
    switch (metal) {
    case 0: return PIPE_FORMAT_NONE;
    case 10: return PIPE_FORMAT_R8_UNORM;
+   case 11: return PIPE_FORMAT_R8_SRGB;
+   case 12: return PIPE_FORMAT_R8_SNORM;
+   case 13: return PIPE_FORMAT_R8_UINT;
+   case 14: return PIPE_FORMAT_R8_SINT;
+   case 20: return PIPE_FORMAT_R16_UNORM;
+   case 22: return PIPE_FORMAT_R16_SNORM;
+   case 23: return PIPE_FORMAT_R16_UINT;
+   case 24: return PIPE_FORMAT_R16_SINT;
    case 25: return PIPE_FORMAT_R16_FLOAT;
+   case 30: return PIPE_FORMAT_R8G8_UNORM;
+   case 31: return PIPE_FORMAT_R8G8_SRGB;
+   case 32: return PIPE_FORMAT_R8G8_SNORM;
+   case 33: return PIPE_FORMAT_R8G8_UINT;
+   case 34: return PIPE_FORMAT_R8G8_SINT;
+   case 40: return PIPE_FORMAT_B5G6R5_UNORM;   /* R5G6B5_UNORM_PACK16 */
+   case 41: return PIPE_FORMAT_A1B5G5R5_UNORM; /* R5G5B5A1_UNORM_PACK16 */
+   case 42: return PIPE_FORMAT_A4B4G4R4_UNORM; /* R4G4B4A4_UNORM_PACK16 */
+   case 43: return PIPE_FORMAT_B5G5R5A1_UNORM; /* A1R5G5B5_UNORM_PACK16 */
+   case 53: return PIPE_FORMAT_R32_UINT;
+   case 54: return PIPE_FORMAT_R32_SINT;
+   case 55: return PIPE_FORMAT_R32_FLOAT;
+   case 60: return PIPE_FORMAT_R16G16_UNORM;
+   case 62: return PIPE_FORMAT_R16G16_SNORM;
+   case 63: return PIPE_FORMAT_R16G16_UINT;
+   case 64: return PIPE_FORMAT_R16G16_SINT;
    case 65: return PIPE_FORMAT_R16G16_FLOAT;
+   case 70: return PIPE_FORMAT_R8G8B8A8_UNORM;
+   case 71: return PIPE_FORMAT_R8G8B8A8_SRGB;
+   case 72: return PIPE_FORMAT_R8G8B8A8_SNORM;
+   case 73: return PIPE_FORMAT_R8G8B8A8_UINT;
+   case 74: return PIPE_FORMAT_R8G8B8A8_SINT;
    case 80: return PIPE_FORMAT_B8G8R8A8_UNORM;
    case 81: return PIPE_FORMAT_B8G8R8A8_SRGB;
    case 90: return PIPE_FORMAT_R10G10B10A2_UNORM;
+   case 91: return PIPE_FORMAT_R10G10B10A2_UINT;
+   case 92: return PIPE_FORMAT_R11G11B10_FLOAT;
+   case 93: return PIPE_FORMAT_R9G9B9E5_FLOAT;
+   case 94: return PIPE_FORMAT_B10G10R10A2_UNORM;
+   case 103: return PIPE_FORMAT_R32G32_UINT;
+   case 104: return PIPE_FORMAT_R32G32_SINT;
+   case 105: return PIPE_FORMAT_R32G32_FLOAT;
+   case 110: return PIPE_FORMAT_R16G16B16A16_UNORM;
+   case 112: return PIPE_FORMAT_R16G16B16A16_SNORM;
+   case 113: return PIPE_FORMAT_R16G16B16A16_UINT;
+   case 114: return PIPE_FORMAT_R16G16B16A16_SINT;
    case 115: return PIPE_FORMAT_R16G16B16A16_FLOAT;
+   case 123: return PIPE_FORMAT_R32G32B32A32_UINT;
+   case 124: return PIPE_FORMAT_R32G32B32A32_SINT;
+   case 125: return PIPE_FORMAT_R32G32B32A32_FLOAT;
    default: return ~0u;
    }
 }
