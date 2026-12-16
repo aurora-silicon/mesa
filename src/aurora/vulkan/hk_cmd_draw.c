@@ -16583,11 +16583,11 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          cf && cf->nr_bindings >= 1 && cf->nr_bindings <= 3
             ? &cf->bindings[cf->nr_bindings - 1] : NULL;
       /* Native HAL300 uses the same 4-byte VIT rows and interpolation-count
-       * groups as Neo. Precomputed on linked->m5_cf_general_varyings_ok. */
+       * groups as Neo, 16-bit groups included (iSim vertex programs).
+       * Precomputed on linked->m5_cf_general_varyings_ok. */
       const bool general_varyings = vertex_layout && linked &&
          linked->m5_cf_general_varyings_ok &&
-         gfx->varyings && hk_g17p_smooth_varyings_supported(cmd, linked) &&
-         gfx->linked_varyings.counts_16.opaque[0] == 0;
+         gfx->varyings && hk_g17p_smooth_varyings_supported(cmd, linked);
       bool color_varying = !general_varyings && vertex_layout &&
          components <= 8 && components && color &&
          color->slot != VARYING_SLOT_POS && gfx->varyings &&

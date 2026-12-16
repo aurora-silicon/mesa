@@ -166,6 +166,75 @@ check_full_interface(unsigned tail, bool explicit_layer)
    return ok;
 }
 
+/* Metal's 16-bit varyings follow the 32-bit ones in UVS, each interpolation
+ * group packed in pairs and padded to a word, while their coefficient slots
+ * stay dense. This is Apple's layout for the vertex outputs
+ * float f [[flat]], float e [[center_no_perspective]], half a, half3 d,
+ * half b [[flat]] and half c [[center_no_perspective]]: UVS words 4 and 5
+ * hold f and e, 6 and 7 a and d, 8 b and 9 c, and the linker metadata puts
+ * the unpacked (one slot per component) locations at f 0, e 1, a 2, d 3,
+ * b 6 and c 7.
+ */
+static bool
+check_half_varyings(void)
+{
+   struct agx_unlinked_uvs_layout layout = {0};
+   const unsigned widths[] = {1, 1, 1, 3, 1, 1};
+   for (unsigned i = 0; i < ARRAY_SIZE(widths); ++i) {
+      layout.components[VARYING_SLOT_VAR0 + i] = widths[i];
+      layout.written |= VARYING_BIT_VAR(i);
+   }
+   layout.written_16 = BITFIELD64_RANGE(VARYING_SLOT_VAR2, 4);
+   layout.group_offs[UVS_VARYINGS] = 4;
+   layout.user_size = 6;
+   layout.size = 10;
+
+   struct agx_varyings_vs vs;
+   agx_assign_uvs(&vs, &layout, VARYING_BIT_VAR(0) | VARYING_BIT_VAR(4),
+                  VARYING_BIT_VAR(1) | VARYING_BIT_VAR(5));
+   const unsigned slots[] = {4, 5, 6, 7, 10, 11};
+   bool ok = vs.counts_32.opaque[0] == 0x010100 &&
+             vs.counts_16.opaque[0] == 0x010104 &&
+             vs.user_32 == 2 && vs.user_16 == 6;
+   for (unsigned i = 0; i < ARRAY_SIZE(slots); ++i)
+      ok &= vs.slots[VARYING_SLOT_VAR0 + i] == slots[i];
+
+   /* W, then a b c d e f in Apple's coefficient order. */
+   struct agx_varyings_fs fs = {
+      .nr_cf = 9, .nr_bindings = 7,
+      .bindings = {
+         {.slot = VARYING_SLOT_POS, .offset = 3, .count = 1, .smooth = true},
+         {.slot = VARYING_SLOT_VAR2, .cf_base = 1, .count = 1, .smooth = true, .perspective = true},
+         {.slot = VARYING_SLOT_VAR4, .cf_base = 2, .count = 1},
+         {.slot = VARYING_SLOT_VAR5, .cf_base = 3, .count = 1, .smooth = true},
+         {.slot = VARYING_SLOT_VAR3, .cf_base = 4, .count = 3, .smooth = true, .perspective = true},
+         {.slot = VARYING_SLOT_VAR1, .cf_base = 7, .count = 1, .smooth = true},
+         {.slot = VARYING_SLOT_VAR0, .cf_base = 8, .count = 1},
+      },
+   };
+   uint8_t table[AGX_CF_BINDING_HEADER_LENGTH + 7 * AGX_CF_BINDING_LENGTH];
+   bool primitive_id;
+   agx_link_varyings_vs_fs(table, &vs, layout.user_size, &fs, 0, 0, &primitive_id);
+   agx_unpack(NULL, table, CF_BINDING_HEADER, header);
+   ok &= header.number_of_32_bit_slots == 3 &&
+         header.number_of_coefficient_registers == 9;
+   /* Slot 0 is W; 1 and 2 are the 32-bit f and e; a, d, b, c follow. */
+   const unsigned base_slots[] = {0, 3, 7, 8, 4, 2, 1};
+   for (unsigned i = 0; i < ARRAY_SIZE(base_slots); ++i) {
+      agx_unpack(NULL, table + AGX_CF_BINDING_HEADER_LENGTH +
+                          i * AGX_CF_BINDING_LENGTH, CF_BINDING, b);
+      ok &= b.base_slot == base_slots[i];
+   }
+
+   /* Without 16-bit varyings the header keeps the caller's count. */
+   layout.written_16 = 0;
+   agx_assign_uvs(&vs, &layout, 0, 0);
+   agx_link_varyings_vs_fs(table, &vs, layout.user_size, &fs, 0, 0, &primitive_id);
+   agx_unpack(NULL, table, CF_BINDING_HEADER, plain);
+   ok &= vs.counts_16.opaque[0] == 0 && plain.number_of_32_bit_slots == 7;
+   return ok;
+}
+
 int
 main(void)
 {
@@ -186,6 +255,10 @@ main(void)
    if (!check_full_interface(3, false) || !check_full_interface(3, true) ||
        !check_full_interface(4, false)) {
       fprintf(stderr, "full vertex interface: FAIL\n");
+      ok = false;
+   }
+   if (!check_half_varyings()) {
+      fprintf(stderr, "16-bit varyings: FAIL\n");
       ok = false;
    }
    glsl_type_singleton_decref();
