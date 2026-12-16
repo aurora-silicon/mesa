@@ -650,14 +650,13 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
     * must not release it. */
    if ((r->samples != 1 && r->samples != 2 && r->samples != 4 && r->samples != 8) ||
        (r->flags & ~(ISIM_RECIPE_ZS_FLAGS | ISIM_RECIPE_BLEND_CONSTANT |
-                     ISIM_RECIPE_WRITES_MEMORY)) ||
+                     ISIM_RECIPE_WRITES_MEMORY | ISIM_RECIPE_EARLY_TESTS)) ||
        (r->flags && !isim_recipe_fragment(r)) ||
-       /* A storing fragment tests late; the recipe does not say whether
-        * Apple's program asked for early tests, so it has no depth or
-        * stencil attachment to test against. */
-       ((r->flags & ISIM_RECIPE_WRITES_MEMORY) &&
-        (r->depth_format != PIPE_FORMAT_NONE ||
-         r->stencil_format != PIPE_FORMAT_NONE)) ||
+       /* Early tests belong to a storing fragment, and only one that keeps
+        * the depth it is given (depth mode UNCHANGED). */
+       ((r->flags & ISIM_RECIPE_EARLY_TESTS) &&
+        (r->flags & (ISIM_RECIPE_WRITES_MEMORY | ISIM_RECIPE_WRITES_DEPTH)) !=
+           ISIM_RECIPE_WRITES_MEMORY) ||
        ((r->flags & (ISIM_RECIPE_CLASS1_UPDATES | ISIM_RECIPE_ALPHA_TO_COVERAGE)) &&
         (r->release & 1)))
       return false;
