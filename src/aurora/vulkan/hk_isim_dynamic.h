@@ -9,15 +9,67 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "hk_isim.h"
 #include "util/format/u_formats.h"
+#include "util/simple_mtx.h"
 
 struct isim_reader {
    const uint8_t *data;
    size_t left;
 };
+
+/* Load bytes past a literal (isim_load.data): one copy per content, kept for
+ * the process like the dynamic rows that point at it, so equal responses
+ * still decode to equal rows (isim_register_extra() compares rows whole). */
+#define ISIM_LOAD_DATA_COPIES 4096
+#define ISIM_LOAD_DATA_BYTES (32u << 20)
+
+static const uint8_t *
+isim_intern_load_data(const uint8_t *p, size_t n)
+{
+   static struct {
+      const uint8_t *data;
+      size_t size;
+   } copies[ISIM_LOAD_DATA_COPIES];
+   static unsigned count;
+   static size_t bytes;
+   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+   const uint8_t *out = NULL;
+   simple_mtx_lock(&lock);
+   for (unsigned i = 0; i < count && !out; i++) {
+      if (copies[i].size == n && !memcmp(copies[i].data, p, n))
+         out = copies[i].data;
+   }
+   if (!out && count < ARRAY_SIZE(copies) && n <= ISIM_LOAD_DATA_BYTES - bytes) {
+      uint8_t *copy = malloc(n);
+      if (copy) {
+         memcpy(copy, p, n);
+         copies[count].data = copy;
+         copies[count].size = n;
+         count++;
+         bytes += n;
+         out = copy;
+      }
+   }
+   simple_mtx_unlock(&lock);
+   return out;
+}
+
+/* A literal or constant data load's n bytes: in the literal up to its size,
+ * else interned. */
+static bool
+isim_load_data(struct isim_load *op, const uint8_t *p, size_t n)
+{
+   if (n <= sizeof(op->literal)) {
+      memcpy(op->literal, p, n);
+      return true;
+   }
+   op->data = isim_intern_load_data(p, n);
+   return op->data != NULL;
+}
 
 static const uint8_t *
 isim_take(struct isim_reader *reader, size_t n)
@@ -151,11 +203,12 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
       op->offset = isim_u32(p + 5);
       if (!isim_reserve_uniforms(used, s->uniforms, op->start, op->count))
          return false;
+      op->data = NULL;
       if (op->binding == 255) {
+         /* Up to the stage's uniforms (isim_reserve_uniforms() above). */
          size_t n = 2 * op->count;
-         if (op->offset || n > sizeof(op->literal) || !(p = isim_take(reader, n)))
+         if (op->offset || !(p = isim_take(reader, n)) || !isim_load_data(op, p, n))
             return false;
-         memcpy(op->literal, p, n);
       } else if (op->binding == ISIM_LOAD_TEXTURE_INDEX) {
          /* One byte per 32-bit word: a position in this stage's dense
           * texture table, or ISIM_NULL_TEXTURE for the sentinel. */
@@ -183,10 +236,10 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
          memcpy(op->literal, p, n);
       } else if (op->binding == ISIM_LOAD_CONSTANT_DATA) {
          /* A pointer to `offset` inline bytes of constant data. */
-         if (op->count != 4 || !op->offset || op->offset > sizeof(op->literal) ||
-             (op->offset & 3) || !(p = isim_take(reader, op->offset)))
+         if (op->count != 4 || !op->offset || op->offset > ISIM_MAX_LOAD_DATA ||
+             (op->offset & 3) || !(p = isim_take(reader, op->offset)) ||
+             !isim_load_data(op, p, op->offset))
             return false;
-         memcpy(op->literal, p, op->offset);
       } else if (op->binding == 45 || op->binding == ISIM_LOAD_VERTEX_COUNT) {
          if (!vertex || op->offset || op->count != 2)
             return false;

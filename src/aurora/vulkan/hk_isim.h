@@ -107,12 +107,26 @@
  * MAX_LOADS in tests/metal/native/dynamic.py. */
 #define ISIM_MAX_LOADS 26
 
+/* Bytes a literal load (binding 255) or ISIM_LOAD_CONSTANT_DATA carries
+ * past the 128-byte literal (accept form LD): a literal up to the stage's 512
+ * uniform halves, constant data up to ISIM_MAX_LOAD_DATA bytes. */
+#define ISIM_MAX_LOAD_DATA (64 * 1024)
+
 struct isim_load {
    uint16_t start, count;
    uint8_t binding;
    uint32_t offset;
    uint8_t literal[128];
+   /* Past 128 bytes, the decoder's interned copy (isim_intern_load_data()),
+    * else NULL and the bytes are the literal. */
+   const uint8_t *data;
 };
+
+static inline const uint8_t *
+isim_load_bytes(const struct isim_load *op)
+{
+   return op->data ? op->data : op->literal;
+}
 
 struct isim_stage {
    char digest[65];
