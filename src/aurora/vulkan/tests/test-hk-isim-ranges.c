@@ -113,6 +113,7 @@ struct vk_dynamic_graphics_state {
    struct {
       float blend_constants[4];
    } cb;
+   uint16_t vi_binding_strides[MESA_VK_MAX_VERTEX_BINDINGS];
 };
 
 struct hk_graphics_state {
@@ -352,6 +353,8 @@ enum {
    R_HEAP,             /* FS: pointer table {texture heap, sampler heap}, a heap-index load */
    R_CALLS,            /* FS: pointer table {call record, pushed buffer 0, vb 0}, a function table */
    R_RECORD,           /* FS: pointer table {call record, vb 0} */
+   R_STRIDE,           /* VS: a load-249 attribute stride, a load-248 count, record VERTEX of bound strides */
+   R_FS_STRIDE,        /* FS: a load-249 attribute stride: refused */
    R_COUNT,
 };
 static struct isim_recipe recipes[R_COUNT - 1];
@@ -427,25 +430,36 @@ struct layout {
 /* The vertex ID bound of the load-248 count: elements every PerVertex buffer
  * holds, counting one that starts inside the range. */
 static bool
-ref_vertex_count(const struct hk_addr_range *vb, const struct layout *l,
-                 unsigned n, uint32_t *out)
+ref_vertex_count_bound(const struct hk_addr_range *vb, const uint16_t *bound,
+                       const struct layout *l, unsigned n, uint32_t *out)
 {
    uint64_t elements = UINT32_MAX;
    if (!n)
       return false;
    for (unsigned i = 0; i < n; ++i) {
       const struct hk_addr_range b = vb[l[i].binding];
+      const uint32_t stride = l[i].stride == ISIM_VERTEX_BIND_STRIDE
+                                 ? bound[l[i].binding]
+                                 : l[i].stride;
       if (!b.addr || !b.range)
          return false;
-      if (l[i].stride) {
+      if (stride) {
          const uint64_t range = b.range < UINT32_MAX ? b.range : UINT32_MAX;
-         const uint64_t count = (range + l[i].stride - 1) / l[i].stride;
+         const uint64_t count = (range + stride - 1) / stride;
          if (count < elements)
             elements = count;
       }
    }
    *out = (uint32_t)elements;
    return true;
+}
+
+static bool
+ref_vertex_count(const struct hk_addr_range *vb, const struct layout *l,
+                 unsigned n, uint32_t *out)
+{
+   static const uint16_t none[MESA_VK_MAX_VERTEX_BINDINGS];
+   return ref_vertex_count_bound(vb, none, l, n, out);
 }
 
 /* The depth-range table: u32 viewport count, then {min, max} per viewport. */
@@ -476,6 +490,14 @@ static const struct layout vertex_layouts[] = {
    {.binding = 1, .stride = 0}, /* a constant-rate layout: bounds nothing */
 };
 #define CLAMP_HALF 10
+
+/* Two layouts of MTLBufferLayoutStrideDynamic beside a constant-rate one. */
+static const struct layout stride_layouts[] = {
+   {.binding = 0, .stride = ISIM_VERTEX_BIND_STRIDE},
+   {.binding = 2, .stride = ISIM_VERTEX_BIND_STRIDE},
+   {.binding = 1, .stride = 0},
+};
+#define STRIDE_HALF 4
 
 static void
 set_vertex_record(struct isim_recipe *r, uint16_t guard, uint8_t reg,
@@ -635,6 +657,33 @@ init_recipes(void)
    r->stages[1].ptr_count = 2;
    r->stages[1].pointers[0] = ISIM_POINTER_CALL_RECORD;
    r->stages[1].pointers[1] = 0;
+
+   /* Layouts 0 and 2 of MTLBufferLayoutStrideDynamic: Apple's AttributeStride
+    * words at dwords 0 and 2 of the range (the low dword of each 64-bit
+    * value; the range ends at the last one's low dword). */
+   r = &recipes[R_STRIDE - 1];
+   r->buffers = 3;
+   r->stages[0].uniforms = 64;
+   r->stages[0].size = 64;
+   r->stages[0].load_count = 2;
+   r->stages[0].loads[0] = (struct isim_load){
+      .start = STRIDE_HALF, .count = 6, .binding = ISIM_LOAD_ATTRIBUTE_STRIDE,
+      .literal = {0, 255, 2},
+   };
+   r->stages[0].loads[1] = (struct isim_load){
+      .start = CLAMP_HALF, .count = 2, .binding = ISIM_LOAD_VERTEX_COUNT,
+   };
+   set_vertex_record(r, 8, 4, 1, CLAMP_HALF, stride_layouts,
+                     ARRAY_SIZE(stride_layouts));
+
+   r = &recipes[R_FS_STRIDE - 1];
+   r->buffers = 3;
+   r->stages[1].uniforms = 16;
+   r->stages[1].load_count = 1;
+   r->stages[1].loads[0] = (struct isim_load){
+      .start = 0, .count = 2, .binding = ISIM_LOAD_ATTRIBUTE_STRIDE,
+      .literal = {0},
+   };
 }
 
 static uint32_t
@@ -1282,6 +1331,139 @@ test_blend_constant(void)
    free(cmd);
 }
 
+/* ---- ISIM_LOAD_ATTRIBUTE_STRIDE ---- */
+
+/* Collect the attribute-stride stage, record it, and check that the recorded
+ * launch replays what a fresh collection and the reference compute for the
+ * current strides and buffers: the words are the bound strides of bindings 0
+ * and 2 around a zero word, and the count divides by the bound strides. */
+static void
+check_stride_state(struct hk_cmd_buffer *cmd, struct hk_shader *vs,
+                   const struct hk_g17p_launch *launch, size_t count)
+{
+   const uint16_t *bound = cmd->vk.dynamic_graphics_state.vi_binding_strides;
+   uint32_t want = 0;
+   const bool ok = ref_vertex_count_bound(cmd->state.gfx.vb, bound, stride_layouts,
+                                          ARRAY_SIZE(stride_layouts), &want);
+   const uint32_t words[3] = {bound[0], 0, bound[2]};
+
+   uint64_t replayed[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   const bool replay_ok = replay(cmd, launch, count, replayed);
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   size_t fresh_count = 0;
+   const bool fresh_ok = collect(cmd, vs, ranges, sources, &fresh_count);
+
+   CHECK(replay_ok == ok);
+   CHECK(fresh_ok == ok);
+   if (!ok)
+      return;
+   CHECK(fresh_count == count);
+   CHECK(!memcmp(gpu_at(replayed[0], sizeof(words)), words, sizeof(words)));
+   CHECK(!memcmp(gpu_at(ranges[0].address, sizeof(words)), words, sizeof(words)));
+   CHECK(word_at(replayed[1]) == want);
+   CHECK(word_at(ranges[1].address) == want);
+}
+
+static void
+test_attribute_stride(void)
+{
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   struct hk_addr_range *vb = cmd->state.gfx.vb;
+   uint16_t *bound = cmd->vk.dynamic_graphics_state.vi_binding_strides;
+   struct hk_shader vs = {.info = {.isim_recipe = R_STRIDE,
+                                   .stage = MESA_SHADER_VERTEX}};
+   vb[0] = (struct hk_addr_range){0x10000, 1000};
+   vb[1] = (struct hk_addr_range){0x20000, 64};
+   vb[2] = (struct hk_addr_range){0x30000, 120};
+   bound[0] = 16, bound[1] = 4, bound[2] = 20;
+
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   size_t count = 0;
+   CHECK(collect(cmd, &vs, ranges, sources, &count));
+   CHECK(count == 2);
+   /* The words are rebuilt from the bound strides. */
+   CHECK(sources[0] == HK_G17P_RANGE_SOURCE_ISIM);
+   CHECK(cmd->isim.aux[0].set == HK_ISIM_RANGE_ATTRIBUTE_STRIDE);
+   CHECK(cmd->isim.aux[0].arg == 0);
+   CHECK(ranges[0].start_halfs == STRIDE_HALF && ranges[0].size_halfs == 6);
+   CHECK(word_at(ranges[0].address) == 16);
+   CHECK(word_at(ranges[0].address + 4) == 0);
+   CHECK(word_at(ranges[0].address + 8) == 20);
+   /* min(ceil(1000 / 16), ceil(120 / 20)); binding 1's bound stride is not
+    * its layout's, which is constant-rate. */
+   CHECK(sources[1] == HK_G17P_RANGE_SOURCE_ISIM);
+   CHECK(cmd->isim.aux[1].set == HK_ISIM_RANGE_VERTEX_COUNT);
+   CHECK(word_at(ranges[1].address) == 6);
+
+   struct hk_g17p_launch launch;
+   record(cmd, &vs, ranges, sources, count, &launch);
+
+   /* Unchanged strides: the replay reuses both uploads. */
+   uint64_t replayed[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   unsigned before = uploads;
+   CHECK(replay(cmd, &launch, count, replayed));
+   CHECK(replayed[0] == ranges[0].address && replayed[1] == ranges[1].address);
+   CHECK(uploads == before);
+
+   /* A new bound stride is new words and a new count. */
+   bound[2] = 12;
+   check_stride_state(cmd, &vs, &launch, count);
+   CHECK(replay(cmd, &launch, count, replayed) && word_at(replayed[0] + 8) == 12 &&
+         word_at(replayed[1]) == 10);
+   /* The stride of a binding the literal does not name changes nothing. */
+   bound[1] = 64;
+   before = uploads;
+   CHECK(replay(cmd, &launch, count, replayed) && uploads == before);
+   /* A bound stride of 0 bounds nothing. */
+   bound[0] = 0;
+   check_stride_state(cmd, &vs, &launch, count);
+   CHECK(replay(cmd, &launch, count, replayed) && word_at(replayed[0]) == 0 &&
+         word_at(replayed[1]) == 10);
+   /* Vulkan's widest stride. */
+   bound[0] = UINT16_MAX, bound[2] = UINT16_MAX;
+   check_stride_state(cmd, &vs, &launch, count);
+   CHECK(replay(cmd, &launch, count, replayed) && word_at(replayed[0]) == UINT16_MAX &&
+         word_at(replayed[1]) == 1);
+
+   /* Random strides and buffer states. */
+   for (unsigned it = 0; it < 4000; ++it) {
+      for (unsigned b = 0; b < 3; ++b) {
+         const uint64_t r = next();
+         switch (r & 7) {
+         case 0: vb[b].addr = 0; break;
+         case 1: vb[b].range = 0; break;
+         case 2: vb[b].range = (r >> 8) & ((UINT64_C(1) << 36) - 1); break;
+         default: vb[b].range = (r >> 8) & 0xfff; break;
+         }
+         if ((r & 7) != 0 && !vb[b].addr)
+            vb[b].addr = 0x10000 * (b + 1);
+         switch ((r >> 40) & 3) {
+         case 0: bound[b] = 0; break;
+         case 1: bound[b] = (r >> 44) & 0xffff; break;
+         default: bound[b] = 4 * ((r >> 44) & 0x1ff); break;
+         }
+      }
+      check_stride_state(cmd, &vs, &launch, count);
+   }
+
+   /* Only a vertex stage reads attribute strides. */
+   struct hk_shader fs = {.info = {.isim_recipe = R_FS_STRIDE,
+                                   .stage = MESA_SHADER_FRAGMENT}};
+   vb[0] = (struct hk_addr_range){0x10000, 1000};
+   vb[1] = (struct hk_addr_range){0x20000, 64};
+   vb[2] = (struct hk_addr_range){0x30000, 120};
+   CHECK(!collect(cmd, &fs, ranges, sources, &count));
+   CHECK(!isim_range_address(cmd, &fs, HK_ISIM_RANGE_ATTRIBUTE_STRIDE, 0));
+   /* A replay never fills the words of a load that is not one. */
+   CHECK(isim_range_address(cmd, &vs, HK_ISIM_RANGE_ATTRIBUTE_STRIDE, 0));
+   CHECK(!isim_range_address(cmd, &vs, HK_ISIM_RANGE_ATTRIBUTE_STRIDE, 1));
+   CHECK(!isim_range_address(cmd, &vs, HK_ISIM_RANGE_ATTRIBUTE_STRIDE, 2));
+   CHECK(!isim_range_address(cmd, &vs, HK_ISIM_RANGE_ATTRIBUTE_STRIDE, 12));
+   free(cmd);
+}
+
 int
 main(void)
 {
@@ -1293,6 +1475,7 @@ main(void)
    test_heap_stage();
    test_calls_stage();
    test_blend_constant();
+   test_attribute_stride();
    printf("hk_isim_ranges: ok (%u uploads)\n", uploads);
    return 0;
 }

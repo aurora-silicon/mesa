@@ -18881,10 +18881,16 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
       const struct isim_recipe *r = isim_recipe_for(sw_vs->info.isim_recipe);
       for (unsigned i = 0; i < r->buffers; ++i) {
          const uint32_t clamp = MIN2(UINT32_MAX, gfx->vb[i].range);
+         /* The bound stride, which a dynamic-stride layout's attribute-stride
+          * words and element count follow (HK_ISIM_RANGE_ATTRIBUTE_STRIDE):
+          * a change dirties the root, which relaunches the vertex program. */
+         const uint32_t stride = dyn->vi_binding_strides[i];
          base_changed |= desc->root.draw.attrib_base[i] != gfx->vb[i].addr;
          clamp_changed |= desc->root.draw.attrib_clamps[i] != clamp;
+         stride_changed |= desc->root.draw.attrib_strides[i] != stride;
          desc->root.draw.attrib_base[i] = gfx->vb[i].addr;
          desc->root.draw.attrib_clamps[i] = clamp;
+         desc->root.draw.attrib_strides[i] = stride;
       }
    }
 

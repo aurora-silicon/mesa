@@ -221,6 +221,18 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
                return false;
          }
          memcpy(op->literal, p, n);
+      } else if (op->binding == ISIM_LOAD_ATTRIBUTE_STRIDE) {
+         /* One byte per 32-bit word: a dense vertex binding (a Vulkan
+          * binding, whose stride is dynamic state) or 255 for zero. */
+         size_t n = op->count / 2;
+         if (!vertex || op->offset || (op->count & 1) || n > sizeof(op->literal) ||
+             !(p = isim_take(reader, n)))
+            return false;
+         for (unsigned k = 0; k < n; k++) {
+            if (p[k] != 255 && (p[k] >= buffers || p[k] >= ISIM_MAX_BUFFERS))
+               return false;
+         }
+         memcpy(op->literal, p, n);
       } else if (op->binding == ISIM_LOAD_HEAP_INDEX) {
          /* One byte per 32-bit word: dense texture k, ISIM_HEAP_SAMPLER +
           * dense sampler k, or 255 for zero. */

@@ -258,6 +258,16 @@ isim_release_partitions(uint16_t release)
  * vertex stage fetches from holds (record VERTEX), as one u32. */
 #define ISIM_LOAD_VERTEX_COUNT ISIM_LOAD_VERTEX_FIRST
 #define ISIM_VERTEX_LAYOUTS 31
+/* Load binding 249 (accept form VA, tests/metal/native/vertex.py): Apple's
+ * AttributeStride constant words of a vertex stage that fetches a layout of
+ * MTLBufferLayoutStrideDynamic. One literal byte per 32-bit word: the dense
+ * vertex binding whose bound stride fills the word (the Vulkan binding stride
+ * the runtime binds as dynamic state, VERTEX_INPUT_BINDING_STRIDE), or 255
+ * for zero (the stride's high word). */
+#define ISIM_LOAD_ATTRIBUTE_STRIDE (ISIM_LOAD_VERTEX_FIRST + 1)
+/* Record VERTEX's stride of such a layout: the element count divides by the
+ * stride bound at the draw. */
+#define ISIM_VERTEX_BIND_STRIDE 0xffffffffu
 
 /* Record VERTEX (owner f, tests/metal/native/vertex.py). Apple's compiler
  * builds the whole stage_in fetch into the vertex function, so the driver
@@ -273,8 +283,9 @@ struct isim_vertex {
 };
 
 /* u8 version 1, u16 guard, u8 reg, u8 slot, u16 clamp, u8 count, then per
- * PerVertex layout u8 dense buffer binding, u32 stride. An absent record
- * decodes as no layouts and no bound. */
+ * PerVertex layout u8 dense buffer binding, u32 stride (ISIM_VERTEX_BIND_STRIDE:
+ * the binding's bound stride). An absent record decodes as no layouts and no
+ * bound. */
 static inline bool
 isim_decode_vertex(const struct isim_recipe *r, struct isim_vertex *v)
 {
