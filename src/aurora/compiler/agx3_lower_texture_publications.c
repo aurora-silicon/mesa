@@ -213,6 +213,8 @@ m5_plain_fetch(const agx_instr *I, bool allow_array)
    return m5_staging_coords(I);
 }
 
+static bool m5_plain_array_sample(const agx_instr *I);
+
 const agx_instr *
 agx3_m5_next_fetch(const agx_block *block, const agx_instr *fetch,
                    bool allow_samples, bool same_op_only, bool allow_array)
@@ -247,7 +249,9 @@ agx3_m5_next_fetch(const agx_block *block, const agx_instr *fetch,
          continue;
       }
       if (allow_samples && I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
-         if (m5_xy_sample(I, false, true) && ++intervening_tex < 4)
+         if ((m5_xy_sample(I, false, true) ||
+              (allow_array && m5_plain_array_sample(I))) &&
+             ++intervening_tex < 4)
             continue;
          return NULL;
       }
@@ -286,12 +290,14 @@ m5_plain_array_sample(const agx_instr *I)
 }
 
 const agx_instr *
-agx3_m5_next_array_sample(const agx_block *block, const agx_instr *sample)
+agx3_m5_next_array_sample(const agx_block *block, const agx_instr *sample,
+                          bool allow_interleaved)
 {
    if (!m5_plain_array_sample(sample))
       return NULL;
 
    /* Include the producer's own result and partial writes to any input. */
+   unsigned intervening_tex = 0;
    const agx_index level = sample->src[1];
    const agx_instr *I = sample;
    while (I->link.next != &block->instructions) {
@@ -302,14 +308,19 @@ agx3_m5_next_array_sample(const agx_block *block, const agx_instr *sample)
       }
 
       I = list_entry(I->link.next, agx_instr, link);
-      if (m5_plain_array_sample(I)) {
-         if (!same_staging_coords(sample, I) || sample->lod_mode != I->lod_mode ||
-             level.type != I->src[1].type ||
-             (level.type == AGX_INDEX_REGISTER &&
-              !same_register_value(level, I->src[1])))
-            return NULL;
+      const bool array = m5_plain_array_sample(I);
+      if (array && same_staging_coords(sample, I) &&
+          sample->lod_mode == I->lod_mode && level.type == I->src[1].type &&
+          (level.type != AGX_INDEX_REGISTER ||
+           same_register_value(level, I->src[1])))
          return I;
-      }
+
+      /* Only cross relocatable reads that honor the reserved bank mask.
+       * Bound the lookahead as for plain fetches and XY samples. */
+      if (allow_interleaved &&
+          (array || m5_xy_sample(I, false, true) || m5_plain_fetch(I, true)) &&
+          ++intervening_tex < 4)
+         continue;
 
       if (!m5_preserves_staging(I))
          return NULL;

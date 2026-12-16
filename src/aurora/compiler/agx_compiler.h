@@ -1538,7 +1538,8 @@ const agx_instr *agx3_m5_next_fetch(const agx_block *block,
                                     const agx_instr *fetch, bool allow_samples,
                                     bool same_op_only, bool allow_array);
 const agx_instr *agx3_m5_next_array_sample(const agx_block *block,
-                                           const agx_instr *sample);
+                                           const agx_instr *sample,
+                                           bool allow_interleaved);
 const agx_instr *agx3_m5_next_sample_xy(const agx_block *block,
                                         const agx_instr *sample,
                                         bool allow_interleaved,

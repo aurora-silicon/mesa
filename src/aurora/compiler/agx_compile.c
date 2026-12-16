@@ -3666,13 +3666,17 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
                b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
               (dim == GLSL_SAMPLER_DIM_2D ||
                dim == GLSL_SAMPLER_DIM_3D) &&
-              !is_array && !sparse &&
+              !sparse &&
+              (!is_array ||
+               (dim == GLSL_SAMPLER_DIM_2D &&
+                b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                !agx_is_g18g(&b->shader->key->dev))) &&
               nir_src_is_const(intr->src[3]) &&
               nir_src_as_uint(intr->src[3]) == 0) {
       /* Match texelFetch's constant-level handling. Image reads also use
-       * native SMP, whose immediate level-zero form needs no PACK_SMPIR
-       * staging. This applies to heap-indexed storage images and all formats;
-       * neither the resource operand nor the component type changes the LOD.
+       * native SMP, whose immediate level-zero form needs no level in
+       * PACK_SMPIR. The array form still stages its layer. This applies
+       * to heap-indexed storage images and all formats.
        *
        * G18G too: native run112 kick 19's texture2d<uint, access::read>
        * kernel reads with the 14-byte immediate-level smp (060145c0...,

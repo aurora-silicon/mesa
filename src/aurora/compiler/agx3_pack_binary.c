@@ -2613,13 +2613,13 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
    /* A staged read consumes, and kills, its coordinate bank asynchronously,
     * so consecutive reads stage in disjoint banks, as Apple's do (smp f19=0
     * then f19=4). Callers that pass no `banks` keep one bank. Halves 4..7
-    * carry PACK_SMPIR operands, so banks step by eight halves; plain 2D
-    * reads, immediate-LOD 2D-array reads, and M5 multisample reads allocate
-    * disjoint banks from `staging_base`, while other reads with PACK_SMPIR
+    * carry PACK_SMPIR operands, so banks step by eight halves. M5 moves
+    * the combined layer and register LOD together with XY. AGX3B still
+    * needs a fixed bank for register LOD. Other reads with PACK_SMPIR
     * operands keep the base bank and occupy halves 0..7. An outstanding read
     * sharing the halves is retired first. */
    const bool plain_bank = !ms_2d && !ms_array && !array && !register_lod;
-   const bool array_bank = array && !register_lod;
+   const bool array_bank = array && (m5 || !register_lod);
    const bool agx3_ms_banks =
       (m5 || enc == AGX_ISA_ENCODING_AGX3B) && (ms_2d || ms_array);
    const bool banked_read = plain_bank || array_bank || agx3_ms_banks;
@@ -2760,7 +2760,7 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
             agx3_tex_coord(I, 0).value != layer.value &&
             agx3_tex_coord(I, 1).value != layer.value;
          if (!agx3_tex_stage_array_integer_lod_at(
-                enc, staging_base, layer.value, I->src[1].value,
+                enc, staging_coord, layer.value, I->src[1].value,
                 staging_slot, staging_wait,
                 m5 ? !layer_discard : layer.cache,
                 layer_discard,
@@ -17871,7 +17871,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                         next_sample = NULL;
                   } else if (relocatable_2d_array && relocatable_coordinates &&
                              enc == AGX_ISA_ENCODING_AGX3C) {
-                     next_sample = agx3_m5_next_array_sample(block, I);
+                     next_sample = agx3_m5_next_array_sample(
+                        block, I, allow_interleaved);
                   } else if (relocatable_coordinates) {
                      next_sample = agx3_m5_next_sample_xy(
                         block, I, allow_interleaved,

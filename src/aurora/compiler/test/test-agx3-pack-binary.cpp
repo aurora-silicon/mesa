@@ -8333,6 +8333,124 @@ TEST_F(AGX3PackBinary, M5RejectsNonzeroOrCombinedLiteralLayer)
    }
 }
 
+TEST_F(AGX3PackBinary, M5ArrayRegisterLodFetchMovesWholeWord)
+{
+   for (auto op : {AGX_OPCODE_TEXTURE_LOAD, AGX_OPCODE_IMAGE_LOAD}) {
+      SCOPED_TRACE(op);
+      key.dev.chip = AGX_CHIP_G17C;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      for (unsigned i = 0; i < 6; ++i) {
+         auto *I = m5_array_fetch(b, 64 + 8 * i, 16 + 4 * i);
+         I->op = op;
+         I->src[1] = agx_register(16 + i, AGX_SIZE_16);
+      }
+      agx_stop(b);
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const auto ops = decode_m5_tex_ops(code.data(), code.size());
+      ASSERT_EQ(ops.size(), 6u);
+      const unsigned base = op == AGX_OPCODE_IMAGE_LOAD ? 16 : 0;
+      for (unsigned i = 0; i < ops.size(); ++i) {
+         EXPECT_EQ(ops[i].coord, base + 8 * i);
+         EXPECT_EQ(ops[i].layer_mode, 2u);
+         EXPECT_EQ(ops[i].layer_packs, 1u);
+         EXPECT_EQ(ops[i].wait, 1u << (ops[i].slot - 1));
+         uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
+         ASSERT_TRUE(agx3_tex_stage_array_integer_lod_at(
+            AGX_ISA_ENCODING_AGX3C, ops[i].coord, 12, 16 + i, ops[i].slot,
+            0, true, false, true, false, bytes, &len));
+         const auto first = code.begin() + (i ? ops[i - 1].end : 0);
+         const auto last = code.begin() + ops[i].end;
+         EXPECT_NE(std::search(first, last, bytes, bytes + len), last);
+      }
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      EXPECT_EQ(b->shader->agx3_staging_halfs, base + 48u);
+   }
+}
+
+TEST_F(AGX3PackBinary, M5InterleavedArrayBanks)
+{
+   enum shape { SAMPLE, FETCH, MIXED, CLOBBER, TOO_FAR };
+   for (auto shape : {SAMPLE, FETCH, MIXED, CLOBBER, TOO_FAR}) {
+      SCOPED_TRACE(shape);
+      key.dev.chip = AGX_CHIP_G17C;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      auto outer = [&](unsigned dst) {
+         if (shape == FETCH)
+            m5_array_fetch(b, dst, 16);
+         else
+            m5_array_sample(b, dst);
+      };
+      outer(64);
+      const unsigned count = shape == TOO_FAR ? 4 : 3;
+      for (unsigned i = 0; i < count; ++i) {
+         const unsigned dest = i == 0 && shape == CLOBBER ? 8 : 32 + 8 * i;
+         auto *I = shape == MIXED ? m5_array_fetch(b, dest, 20)
+                                  : m5_array_sample(b, dest);
+         I->src[0].value = 16 + 8 * i;
+      }
+      outer(72);
+      agx_stop(b);
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const auto ops = decode_m5_tex_ops(code.data(), code.size());
+      ASSERT_EQ(ops.size(), count + 2);
+      const bool hit = shape != TOO_FAR && shape != CLOBBER;
+      EXPECT_EQ(ops.front().kill, !hit);
+      EXPECT_EQ(ops.back().kill, 1u);
+      EXPECT_EQ(ops.back().layer_packs, !hit);
+      if (hit) {
+         EXPECT_EQ(ops.front().coord, ops.back().coord);
+         EXPECT_EQ(ops.back().wait, 0u);
+         for (unsigned i = 1; i <= count; ++i)
+            EXPECT_NE(ops[i].coord, ops.front().coord);
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, M5ArrayStorageImageZeroLod)
+{
+   for (bool dynamic : {false, true}) {
+      SCOPED_TRACE(dynamic);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "array image read");
+      for (unsigned i = 0; i < 3; ++i)
+         b.shader->info.workgroup_size[i] = 1;
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *coord = nir_vec4(&b, nir_channel(&b, gid, 0),
+                               nir_channel(&b, gid, 1), nir_channel(&b, gid, 2),
+                               zero);
+      nir_def *lod = dynamic ? agx_test_load_preamble(&b, 1, 16, 0)
+                             : nir_imm_intN_t(&b, 0, 16);
+      nir_def *value = nir_image_load(&b, 4, 32, nir_imm_intN_t(&b, 3, 16),
+                                      coord, zero, lod);
+      auto *load = nir_def_as_intrinsic(value);
+      nir_intrinsic_set_image_dim(load, GLSL_SAMPLER_DIM_2D);
+      nir_intrinsic_set_image_array(load, true);
+      nir_intrinsic_set_format(load, PIPE_FORMAT_R32_UINT);
+      nir_intrinsic_set_dest_type(load, nir_type_uint32);
+      nir_export_agx(&b, nir_channel(&b, value, 0), .base = 0);
+      agx_preprocess_nir(b.shader);
+      key.dev.chip = AGX_CHIP_G17C;
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      const auto ops = decode_m5_tex_ops(static_cast<const uint8_t *>(part.binary),
+                                         part.info.main_size);
+      ASSERT_EQ(ops.size(), 1u);
+      EXPECT_EQ(ops[0].layer_mode, 2u);
+      EXPECT_EQ(ops[0].layer_packs, 1u);
+      EXPECT_EQ(ops[0].lod_mode == 4, dynamic);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST_F(AGX3PackBinary, M5ArrayFetchSharesLayerAcrossDescriptorsAndLevels)
 {
    for (auto stage : {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT}) {
