@@ -99,7 +99,7 @@
  * final PIXREL releases them (RealityKit's fsRealityPbr, 0x3ff). Record
  * PIXEL's release is 0 and the driver's loader has no PIXREL. The fragment
  * writes colour: CORE decodes a fragment stage from its classes. */
-#define ISIM_RECIPE_OWNS_PIXEL         (1u << 9)
+#define ISIM_RECIPE_OWNS_PIXEL         (1u << 10)
 /* Owner (d): depth, stencil and sample state of the fragment. Depth, stencil
  * and coverage updates are fragment work under pixel class 1. */
 #define ISIM_RECIPE_ZS_FLAGS                                                    \
