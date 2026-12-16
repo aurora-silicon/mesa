@@ -257,6 +257,7 @@ agx3_m5_next_fetch(const agx_block *block, const agx_instr *fetch,
 /* These array samples stage XY and a layer at +6. Gather components,
  * immediate offsets and immediate levels are encoded in SMP. A register
  * level shares the layer's PACK_SMPIR and must remain live as well.
+ * SMP reads both descriptors independently of the staged operands.
  */
 static bool
 m5_plain_array_sample(const agx_instr *I)
@@ -265,8 +266,7 @@ m5_plain_array_sample(const agx_instr *I)
        I->nr_srcs != (I->agx3_split_coords ? 8 : 6) || I->nr_dests != 1 ||
        I->shadow || (I->offset && !I->offset_xyz) || I->sparse || I->query_lod ||
        I->agx3_tex_coords_staged || agx_texture_resource(I) ||
-       I->src[3].type == AGX_INDEX_REGISTER ||
-       I->src[4].type == AGX_INDEX_REGISTER || !m5_staging_coords(I))
+       !m5_staging_coords(I))
       return false;
 
    if (I->lod_mode == AGX_LOD_MODE_AUTO_LOD)
@@ -373,8 +373,8 @@ agx3_m5_next_sample_xy(const agx_block *block, const agx_instr *sample,
 }
 
 /* The XY pair, optional layer at +6 and derivatives at +8..15 all move
- * together. Register-indexed arrays use the fixed slot-6 staging protocol.
- * Keep planning, the fixed-bank reservation and emission in agreement.
+ * together. Keep planning, the fixed-bank reservation and emission in
+ * agreement.
  */
 bool
 agx3_m5_banked_2d_grad(const agx_instr *I)
@@ -382,9 +382,7 @@ agx3_m5_banked_2d_grad(const agx_instr *I)
    return I->lod_mode == AGX_LOD_MODE_LOD_GRAD && !I->shadow && !I->offset &&
           !I->query_lod &&
           (I->dim == AGX_DIM_2D ||
-           (I->dim == AGX_DIM_2D_ARRAY && !I->sparse && I->nr_srcs >= 5 &&
-            I->src[3].type != AGX_INDEX_REGISTER &&
-            I->src[4].type != AGX_INDEX_REGISTER));
+           (I->dim == AGX_DIM_2D_ARRAY && !I->sparse));
 }
 
 static bool
