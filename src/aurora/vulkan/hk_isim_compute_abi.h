@@ -32,9 +32,10 @@ enum isim_compute_source {
    ISIM_CS_IMAGES = 45,   /* dense PBE descriptors, same indices */
    ISIM_CS_SAMPLERS = 48, /* bound samplers, then constexpr samplers */
    /* Function call context of a kernel with linked functions (ISF1). The
-    * constant program loads table k's base from directory[slot k] and main
+    * constant program loads table k's index from the word of table k's
+    * buffer (the slot source, value k), its base from directory[k], and main
     * reads entry i at that base + 256 + 8 * i. */
-   ISIM_CS_DIRECTORY = 43,
+   ISIM_CS_DIRECTORY = 51,
    ISIM_CS_TABLE_0 = 46,
    ISIM_CS_TABLE_1 = 47,
    ISIM_CS_TABLE_2 = 49,
@@ -67,6 +68,8 @@ enum isim_compute_range_kind {
 /* Reads the stage-in region (ISIM_CS_STAGE_IN), which the runtime pushes
  * after the resource words as two uvec4: the origin and the size. */
 #define ISIM_CS_FLAG_STAGE_IN 16
+/* An ISF1 trailer (linked functions) follows; header bytes 82..84 stay 0. */
+#define ISIM_CS_FLAG_LINKED 64
 #define ISIM_CS_STAGE_IN_BYTES 24
 #define ISIM_CS_STAGE_IN_WORDS 4
 #define ISIM_CS_MAX_WORDS 32 /* 64-bit push words: the 256-byte window */
