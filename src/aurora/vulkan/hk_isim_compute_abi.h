@@ -22,7 +22,7 @@
  * ray-tracing kernel (ISIM_CS_FLAG_RAY_TRACING, header rt_driver_bytes). The worker
  * answers only in these forms, or refuses by name (compute.check_accepted).
  * Add a form here in the commit that teaches isim_decode_compute it. */
-#define ISIM_COMPUTE_ACCEPT "ISC1 CH CB CS CR RT"
+#define ISIM_COMPUTE_ACCEPT "ISC1 CH CB CS CR RT CF"
 
 /* Pointer-table sources the driver fills, besides Metal buffer slots 0..30. */
 enum isim_compute_source {
@@ -40,6 +40,13 @@ enum isim_compute_source {
    /* Ray tracing (ISIM_CS_FLAG_RAY_TRACING), Apple's own driver slots: */
    ISIM_CS_RT_REQUEST = 50, /* 8 bytes at the runtime's request word */
    ISIM_CS_RT_SCALAR = 62,  /* 4 bytes: 0 in the captured runtime */
+   /* Function call context of a kernel with linked functions (ISF1). The
+    * constant program loads table k's base from directory[slot k] and main
+    * reads entry i at that base + 256 + 8 * i. */
+   ISIM_CS_DIRECTORY = 43,
+   ISIM_CS_TABLE_0 = 46,
+   ISIM_CS_TABLE_1 = 47,
+   ISIM_CS_TABLE_2 = 49,
    /* A kernel that calls dynamic library functions: the call context record.
     * With the context flag (uniform source 62) zero, only the constant
     * program reads it, 4 bytes at +20 that main then ignores (compute.py). */
@@ -85,6 +92,11 @@ enum isim_compute_range_kind {
 #define ISIM_CS_MAX_SAMPLERS 32
 #define ISIM_CS_MAX_POINTERS 48
 #define ISIM_CS_LIVE_WORDS 8
+#define ISIM_CS_MAX_TABLES 3
+#define ISIM_CS_MAX_FUNCTIONS 64
+#define ISIM_CS_MAX_PATCHES 64
+#define ISIM_CS_TABLE_BIAS 256
+#define ISIM_CS_PATCH_HIGH_INDEX 0xff
 #define ISIM_CS_MAX_CONSTANTS 64
 
 struct isim_compute_resource {
@@ -100,6 +112,14 @@ struct isim_compute_range {
    uint8_t kind, source;
    uint16_t start, count; /* halves */
    uint32_t offset;       /* bytes; a literal's offset into literals */
+};
+
+/* A relocated 32-bit immediate in the body (main onwards): the low half of
+ * function index's address, or the high half shared by every function. */
+struct isim_compute_patch {
+   uint32_t at; /* bytes from main */
+   uint8_t high, index;
+   uint8_t bits[32]; /* bit k of the value sits at instruction bit bits[k] */
 };
 
 struct isim_compute_constant {
@@ -130,7 +150,22 @@ struct isim_compute {
    /* Variant: each dynamic threadgroup argument's byte offset, by index. */
    uint32_t tg_offset[31];
    uint32_t shared_total;
+   /* Linked functions (ISF1): table arguments' buffer slots, ascending,
+    * callee offsets from main and the immediates to relocate. */
+   uint8_t ntables, npatch;
+   uint16_t nfunc;
+   uint8_t tables[ISIM_CS_MAX_TABLES];
+   uint32_t functions[ISIM_CS_MAX_FUNCTIONS];
+   struct isim_compute_patch patches[ISIM_CS_MAX_PATCHES];
 };
+
+/* Table index k of a function call context slot, or -1. */
+static inline int
+isim_cs_table_slot(unsigned source)
+{
+   return source == ISIM_CS_TABLE_0 ? 0 : source == ISIM_CS_TABLE_1 ? 1 :
+          source == ISIM_CS_TABLE_2 ? 2 : -1;
+}
 
 static inline const struct isim_compute_resource *
 isim_cs_buffer(const struct isim_compute *c, unsigned slot)

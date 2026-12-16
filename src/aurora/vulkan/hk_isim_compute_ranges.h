@@ -196,6 +196,18 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    uint64_t runtime[HK_GEN1_RQ_APPLE_WORDS] = {0};
    if (rt && !hk_gen1_rq_apple_words(cmd, local, !s->info.agx3b_gen1_rq_compact, runtime))
       return false;
+   /* Function table directory: table k's base, less the bias main adds. */
+   uint64_t directory = 0;
+   if (c->ntables) {
+      uint64_t dir[ISIM_CS_MAX_TABLES];
+      for (unsigned k = 0; k < c->ntables; k++) {
+         const unsigned b = isim_cs_buffer(c, c->tables[k]) - c->buffers;
+         dir[k] = address[b] - ISIM_CS_TABLE_BIAS;
+      }
+      directory = hk_pool_upload(cmd, dir, 8 * c->ntables, 8);
+      if (!directory)
+         return false;
+   }
 
    size_t n = 0;
    if (c->table_bytes) {
@@ -206,7 +218,11 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
       for (unsigned i = 0; i < c->nptr; i++) {
          const struct isim_compute_pointer *e = &c->pointers[i];
          uint64_t value;
-         switch (e->source) {
+         /* ISF1 kernels: the function call context (see the decoder). */
+         const int slot = c->ntables ? isim_cs_table_slot(e->source) : -1;
+         const bool context = c->ntables && (e->source == ISIM_CS_DIRECTORY || slot >= 0);
+         switch (context ? ~0u : e->source) {
+         case ~0u: value = slot >= 0 ? (uint64_t)slot : directory; break;
          case ISIM_CS_GRID_A: value = grid[0]; break;
          case ISIM_CS_GRID_B: value = grid[1]; break;
          case ISIM_CS_DIVIDE: value = divide; break;
