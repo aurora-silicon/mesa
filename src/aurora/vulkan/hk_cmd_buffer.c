@@ -5470,7 +5470,7 @@ isim_heap_samplers(struct hk_cmd_buffer *cmd, const struct hk_descriptor_set *se
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    uint64_t va = 0;
    simple_mtx_lock(&h->lock);
-   const size_t count = HK_ISIM_HEAP_SAMPLER_FIRST + (size_t)h->sampler_high + 1;
+   const size_t count = MAX2(HK_ISIM_HEAP_SAMPLER_FIRST, (size_t)h->sampler_high + 1);
    struct agx_native_sampler_descriptor *heap = malloc(count * sizeof(*heap));
    if (heap)
       memcpy(heap, h->sampler_shadow, count * sizeof(*heap));
