@@ -13,7 +13,8 @@
  *
  * Implemented: VB, PUSH, INDEX, DRAW, DRAW_INDEXED. The pipeline and
  * dynamic-state ops fail the call with VK_ERROR_FEATURE_NOT_PRESENT for now;
- * malformed streams fail it with VK_ERROR_UNKNOWN.
+ * malformed streams fail it with VK_ERROR_UNKNOWN. Every failure logs the op,
+ * its word in the stream and the reason ("isim: stream ..."), once per call.
  *
  * Included at the end of hk_cmd_draw.c.
  */
@@ -29,24 +30,49 @@ isim_word64(const uint32_t *p)
    return p[0] | ((uint64_t)p[1] << 32);
 }
 
-/* Whether the bound graphics shaders are iSim native programs: a vertex
- * program and at most a fragment program, as isim_create_graphics_pipeline()
- * builds them. A vertex-only pipeline (a depth-only pass) has no fragment
- * program, and binding it binds the device's null_fs in its place
- * (hk_cmd_bind_graphics_shader()). */
-static bool
-isim_stream_shaders_native(const struct hk_device *dev,
-                           const struct hk_graphics_state *gfx)
+/* NULL if the bound graphics shaders are iSim native programs, a vertex
+ * program and at most a fragment program as isim_create_graphics_pipeline()
+ * builds them, else why not. A pipeline without a fragment program (a
+ * depth-only pass) draws with hk's empty dev->null_fs, which
+ * hk_cmd_bind_graphics_shader() binds for a null fragment stage. */
+static const char *
+isim_stream_shaders_not_native(const struct hk_device *dev,
+                               const struct hk_graphics_state *gfx)
 {
    const struct hk_api_shader *vs = gfx->shaders[MESA_SHADER_VERTEX];
    const struct hk_api_shader *fs = gfx->shaders[MESA_SHADER_FRAGMENT];
-   return vs && vs->variants[HK_VS_VARIANT_HW].info.isim_monolithic &&
-          (!fs || fs == dev->null_fs ||
-           fs->variants[0].info.isim_monolithic) &&
-          !gfx->shaders[MESA_SHADER_TESS_CTRL] &&
-          !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
-          !gfx->shaders[MESA_SHADER_GEOMETRY] &&
-          !gfx->shaders[MESA_SHADER_TASK] && !gfx->shaders[MESA_SHADER_MESH];
+   if (!vs || !vs->variants[HK_VS_VARIANT_HW].info.isim_monolithic)
+      return "the bound vertex shader is not an iSim native program";
+   if (fs && fs != dev->null_fs && !fs->variants[0].info.isim_monolithic)
+      return "the bound fragment shader is not an iSim native program";
+   if (gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+       gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+       gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_TASK] ||
+       gfx->shaders[MESA_SHADER_MESH])
+      return "a tessellation, geometry, task or mesh shader is bound";
+   return NULL;
+}
+
+static const char *
+isim_stream_op_name(unsigned op)
+{
+   switch (op) {
+   case ISIM_OP_PIPELINE: return "PIPELINE";
+   case ISIM_OP_VB: return "VB";
+   case ISIM_OP_PUSH: return "PUSH";
+   case ISIM_OP_INDEX: return "INDEX";
+   case ISIM_OP_VIEWPORT: return "VIEWPORT";
+   case ISIM_OP_SCISSOR: return "SCISSOR";
+   case ISIM_OP_CULL: return "CULL";
+   case ISIM_OP_TOPOLOGY: return "TOPOLOGY";
+   case ISIM_OP_DEPTH: return "DEPTH";
+   case ISIM_OP_DEPTH_BIAS: return "DEPTH_BIAS";
+   case ISIM_OP_STENCIL: return "STENCIL";
+   case ISIM_OP_BLEND_CONSTANTS: return "BLEND_CONSTANTS";
+   case ISIM_OP_DRAW: return "DRAW";
+   case ISIM_OP_DRAW_INDEXED: return "DRAW_INDEXED";
+   default: return "unknown";
+   }
 }
 
 /* Emit one draw of the stream; the bound shaders are iSim native ones. */
@@ -60,13 +86,15 @@ isim_stream_draw(struct hk_cmd_buffer *cmd, bool indexed, const uint32_t *p)
       hk_CmdDraw(handle, p[0], p[1], p[2], p[3]);
 }
 
-/* Apply op with its payload p of n words, all inside the stream. */
+/* Apply op with its payload p of n words, all inside the stream. A failure
+ * says why in *why. */
 static VkResult
 isim_stream_op(struct hk_cmd_buffer *cmd, unsigned op, const uint32_t *p,
-               uint32_t n, bool *native)
+               uint32_t n, bool *native, const char **why)
 {
    switch (op) {
    case ISIM_OP_VB: {
+      *why = "malformed vertex buffer binding";
       if (n < 2)
          return VK_ERROR_UNKNOWN;
       const uint32_t first = p[0], count = p[1];
@@ -87,6 +115,7 @@ isim_stream_op(struct hk_cmd_buffer *cmd, unsigned op, const uint32_t *p,
       return VK_SUCCESS;
    }
    case ISIM_OP_PUSH: {
+      *why = "malformed push constants";
       if (n < 2)
          return VK_ERROR_UNKNOWN;
       const uint32_t offset = p[0], size = p[1];
@@ -101,6 +130,7 @@ isim_stream_op(struct hk_cmd_buffer *cmd, unsigned op, const uint32_t *p,
       return VK_SUCCESS;
    }
    case ISIM_OP_INDEX: {
+      *why = "malformed index buffer binding";
       if (n != 5)
          return VK_ERROR_UNKNOWN;
       const VkIndexType type = p[4];
@@ -115,16 +145,22 @@ isim_stream_op(struct hk_cmd_buffer *cmd, unsigned op, const uint32_t *p,
    }
    case ISIM_OP_DRAW:
    case ISIM_OP_DRAW_INDEXED:
+      *why = "malformed draw";
       if (n != (op == ISIM_OP_DRAW ? 4 : 5))
          return VK_ERROR_UNKNOWN;
       /* No op of the stream binds shaders, so one check per call covers
        * every draw in it. */
-      if (!*native &&
-          !(*native = isim_stream_shaders_native(hk_cmd_buffer_device(cmd),
-                                                 &cmd->state.gfx)))
-         return VK_ERROR_FEATURE_NOT_PRESENT;
+      if (!*native) {
+         *why = isim_stream_shaders_not_native(hk_cmd_buffer_device(cmd),
+                                               &cmd->state.gfx);
+         if (*why)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+         *native = true;
+      }
       isim_stream_draw(cmd, op == ISIM_OP_DRAW_INDEXED, p);
-      /* A refused draw leaves the command buffer in error. */
+      /* A refused draw leaves the command buffer in error; the draw path
+       * logged its own reason. */
+      *why = "the draw was refused";
       return vk_command_buffer_get_record_result(&cmd->vk);
    case ISIM_OP_PIPELINE:
    case ISIM_OP_VIEWPORT:
@@ -135,8 +171,10 @@ isim_stream_op(struct hk_cmd_buffer *cmd, unsigned op, const uint32_t *p,
    case ISIM_OP_DEPTH_BIAS:
    case ISIM_OP_STENCIL:
    case ISIM_OP_BLEND_CONSTANTS:
+      *why = "pipeline and dynamic-state ops are not implemented";
       return VK_ERROR_FEATURE_NOT_PRESENT;
    default:
+      *why = "unknown op";
       return VK_ERROR_UNKNOWN;
    }
 }
@@ -154,22 +192,35 @@ isim_cmd_stream(VkCommandBuffer commandBuffer, const uint32_t *words,
    /* Secondary command buffers queue their commands for replay
     * (vk_cmd_enqueue_unless_primary); nothing here is queued. */
    VkResult result = VK_SUCCESS;
-   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || (count && !words))
+   const char *why = NULL;
+   unsigned op = 0;
+   uint32_t at = 0;
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
       result = VK_ERROR_UNKNOWN;
+      why = "not a primary command buffer";
+   } else if (count && !words) {
+      result = VK_ERROR_UNKNOWN;
+      why = "no words";
+   }
 
    bool native = false;
-   for (uint32_t at = 0; result == VK_SUCCESS && at < count;) {
-      const uint32_t header = words[at++];
+   while (result == VK_SUCCESS && at < count) {
+      const uint32_t header = words[at];
       const uint32_t n = header & 0xffff;
-      if (n > count - at) {
+      op = header >> 16;
+      if (n > count - at - 1) {
          result = VK_ERROR_UNKNOWN;
+         why = "payload past the end of the stream";
          break;
       }
-      result = isim_stream_op(cmd, header >> 16, words + at, n, &native);
-      at += n;
+      result = isim_stream_op(cmd, op, words + at + 1, n, &native, &why);
+      if (result == VK_SUCCESS)
+         at += 1 + n;
    }
 
    if (result != VK_SUCCESS) {
+      mesa_loge("isim: stream op %s (%u) at word %u of %u refused: %s",
+                isim_stream_op_name(op), op, at, count, why ? why : "?");
       vk_command_buffer_set_error(&cmd->vk, result);
       return vk_command_buffer_get_record_result(&cmd->vk);
    }
