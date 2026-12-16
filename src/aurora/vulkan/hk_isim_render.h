@@ -258,7 +258,7 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * honours. The runtime frames this string after every native compile request,
  * so a worker answers only in a form this driver takes, or refuses by name.
  * Add a tag here in the commit that teaches isim_decode_recipe to honour it. */
-#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10"
+#define ISIM_RECIPE_ACCEPT "ISR1 ISR2 01 10 20"
 static const char isim_recipe_accept_text[] = "isim-accept " ISIM_RECIPE_ACCEPT;
 
 PUBLIC const char *
