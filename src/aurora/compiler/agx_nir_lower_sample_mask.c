@@ -1452,22 +1452,26 @@ agx_nir_coalesce_sample_mask_updates(nir_shader *shader, unsigned nr_samples)
  * fragment covers"), ANDed with a one-hot bit for each iteration of an
  * unrolled per-sample shader. Reproduce exactly those two shapes.
  *
- * A non-constant mask is already an expression in a register, so it is left
- * alone and reaches the packer as the register form by itself. An epilog
- * unrolled per sample (agx_nir_unroll_g17p_samples) has folded each sample's
- * `mask & active_samples` to that sample's one-hot constant beforehand, so it
- * too becomes coverage ANDed with the sample's bit.
+ * A non-constant mask is already an expression in a register and reaches the
+ * packer as the register form by itself. The tile access writes exactly the
+ * samples that register names, so a mask that is not derived from the live
+ * coverage -- an exported gl_SampleMask (FOUT_WRITE_SAMPLES), or the API
+ * sample mask -- is intersected with SR39 first; otherwise a partially
+ * covered pixel's store also lands on its uncovered samples (Vulkan ANDs
+ * SampleMask with the coverage). A mask already derived from the coverage is
+ * left alone. An epilog unrolled per sample (agx_nir_unroll_g17p_samples) has
+ * folded each sample's `mask & active_samples` to that sample's one-hot
+ * constant beforehand, so it too becomes coverage ANDed with the sample's
+ * bit.
  */
 struct g17p_tile_sample_state {
    unsigned samples;
    nir_def *coverage;
    nir_block *block;
-   /* G18G also intersects dynamic non-coverage masks with live SR39. */
-   bool g18;
 };
 
 static bool
-g18_mask_uses_active_samples(nir_def *def)
+mask_uses_active_samples(nir_def *def)
 {
    nir_intrinsic_instr *intr = nir_def_as_intrinsic_or_null(def);
    if (intr && (intr->intrinsic == nir_intrinsic_load_active_samples_agx ||
@@ -1479,11 +1483,11 @@ g18_mask_uses_active_samples(nir_def *def)
       return false;
 
    if (alu->op == nir_op_u2u16)
-      return g18_mask_uses_active_samples(alu->src[0].src.ssa);
+      return mask_uses_active_samples(alu->src[0].src.ssa);
 
    if (alu->op == nir_op_iand)
-      return g18_mask_uses_active_samples(alu->src[0].src.ssa) ||
-             g18_mask_uses_active_samples(alu->src[1].src.ssa);
+      return mask_uses_active_samples(alu->src[0].src.ssa) ||
+             mask_uses_active_samples(alu->src[1].src.ssa);
 
    return false;
 }
@@ -1525,13 +1529,16 @@ lower_g17p_tile_sample(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 
    /* Already a live expression: per-sample lowerings have ANDed the mask
-    * with an active-sample register, which is the register form. On G18G, a
-    * dynamic mask that was not derived from live hardware coverage (such as an
-    * exported gl_SampleMask in an alpha-to-coverage epilog) must still be
-    * intersected with SR39 so tile ops do not write samples killed by
-    * coverage updates. */
+    * with an active-sample register, which is the register form. A dynamic
+    * mask that was not derived from live hardware coverage (an exported
+    * gl_SampleMask, alone or in an alpha-to-coverage epilog) must still be
+    * intersected with SR39, on every part: the tile op writes the samples
+    * its mask names whether or not they are covered or were killed by a
+    * coverage update. Measured on G15S, G16G, G17P and G17S (suite3d
+    * msaa_sample_mask_2x/4x): a partially covered pixel stored the whole
+    * gl_SampleMask, uncovered samples included. */
    if (!nir_src_is_const(intr->src[src])) {
-      if (!state->g18 || g18_mask_uses_active_samples(intr->src[src].ssa))
+      if (mask_uses_active_samples(intr->src[src].ssa))
          return false;
 
       b->cursor = nir_before_instr(&intr->instr);
@@ -1600,7 +1607,7 @@ agx_nir_lower_g18_tile_samples(nir_shader *s, unsigned nr_samples)
    if (nr_samples != 2 && nr_samples != 4)
       return false;
 
-   struct g17p_tile_sample_state state = {.samples = nr_samples, .g18 = true};
+   struct g17p_tile_sample_state state = {.samples = nr_samples};
    return nir_shader_intrinsics_pass(s, lower_g17p_tile_sample,
                                      nir_metadata_control_flow, &state);
 }
