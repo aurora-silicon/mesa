@@ -193,7 +193,10 @@ isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
       i->needs_quad_derivatives = i->disable_tri_merging = p->textures != 0;
       i->g17p_sampled_fragment = p->textures && dev->dev.chip != AGX_CHIP_G17S;
    } else {
-      s->info.default_layer_zero = true;
+      /* A program writing the layer/viewport word (linkage flag 16) places
+       * that group before the end of its vertex record. */
+      s->info.default_layer_zero =
+         s->info.uvs.group_offs[UVS_LAYER_VIEWPORT] == s->info.uvs.size;
       for (unsigned j = 0; j < p->ptr_count; j++)
          i->uses_base_param |= p->pointers[j] == 45;
       for (unsigned j = 0; j < p->load_count; j++)
