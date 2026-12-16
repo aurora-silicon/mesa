@@ -416,6 +416,13 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
          case ISIM_CS_IMAGES:
          case ISIM_CS_HEAP_IMAGES: value = tables[1]; break;
          case ISIM_CS_SAMPLERS: value = tables[2]; break;
+         case ISIM_CS_CALL_RECORD: {
+            static const uint8_t record[64];
+            value = hk_pool_upload(cmd, record, sizeof(record), 16);
+            if (!value)
+               return false;
+            break;
+         }
          default:
             value = address[isim_cs_buffer(c, e->source) - c->buffers];
             break;
