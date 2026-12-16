@@ -63,7 +63,8 @@ struct isim_compute_constant {
 struct isim_compute {
    uint8_t digest[32];
    /* The code runs main at entry and a constant program of pre_size bytes,
-    * if any, at 0. Functions Apple calls may sit before or after main. */
+    * if any, at 0. hk links only the bytes from entry on, so the functions
+    * main calls follow it (the worker moves them there). */
    uint32_t size, entry, pre_size, scratch, pre_scratch, shared;
    uint16_t gprs, staging, pre_gprs, pre_staging, uniforms, max_threads;
    uint16_t table_start, table_bytes, block_bytes, literal_bytes;
