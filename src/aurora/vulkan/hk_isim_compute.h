@@ -103,8 +103,11 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
 
    c->rt_driver_bytes = isim_cs_u16(h + 82);
    const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
-   if (rt != !!c->rt_driver_bytes || c->rt_driver_bytes > ISIM_CS_RT_DRIVER_BYTES ||
-       (rt && (!agx_chip_gen1_rt(chip) || c->table_bytes < ISIM_CS_RT_TABLE_BYTES)))
+   const bool rt_m5 = chip == AGX_CHIP_G17S;
+   if (rt != !!c->rt_driver_bytes ||
+       c->rt_driver_bytes > (rt_m5 ? ISIM_CS_RT_M5_DRIVER_BYTES : ISIM_CS_RT_DRIVER_BYTES) ||
+       (rt && ((!agx_chip_gen1_rt(chip) && !rt_m5) ||
+               c->table_bytes < ISIM_CS_RT_TABLE_BYTES)))
       return false;
    if (!c->size || c->size > (1u << 20) ||
        ((c->size | c->entry | c->pre_size | c->uniforms) & 1) ||
@@ -411,7 +414,21 @@ isim_create_compute(VkDevice device, const uint8_t *recipe, size_t recipe_size,
 
    /* Ray tracing runs on the native GEN1 runtime of a device that enabled
     * ray-tracing features, with the compact SCS layout at every kick
-    * (hk_gen1_rq_apple_words()). */
+    * (hk_gen1_rq_apple_words()).
+    *
+    * G17S (AGX3C) kernels use Apple's RIA3 runtime. They share the M5 SCS
+    * protocol of Borealis' own ray queries (per-USC context at 0x6000,
+    * 48-byte clique descriptors at 0x6100, the 64-byte ray packet at
+    * 0x8000 + 64 * lane, packed ScsLayoutGen2, AS IDs through the M5 AS
+    * table: hk_m5_as_id_at()), but they read the committed hit from words
+    * of the ray packet (t at +24, primitive and type at +44, three words at
+    * +48) that Apple's RIA3 leaf programs write, and
+    * poll a status byte those programs keep. Borealis' M5 leaf programs
+    * (hk_m5_rt_build_tri_program()) commit to section 10 instead, so these
+    * kernels would read no hit: refuse them until the device has leaf
+    * programs that write Apple's packet layout (rt_layout.md, "g17s"). */
+   if ((c->flags & ISIM_CS_FLAG_RAY_TRACING) && chip == AGX_CHIP_G17S)
+      goto unsupported;
    if ((c->flags & ISIM_CS_FLAG_RAY_TRACING) &&
        (!dev->gen1_native_rq || !dev->gen1_rq_instances || !dev->gen1_rq_compact_state ||
         !hk_gen1_rq_resources(&dev->dev) ||
@@ -519,9 +536,10 @@ out:
    return result;
 }
 
-/* MTLAccelerationStructure.gpuResourceID: the GEN1 id of the structure at
- * address (its VkDeviceAddress), or 0 where Apple's compiled code cannot
- * reach it (no such structure, or one without a 16 KiB-aligned image). */
+/* MTLAccelerationStructure.gpuResourceID: the id of the structure at
+ * address (its VkDeviceAddress) in the AS table Apple's compiled code indexes,
+ * or 0 where that code cannot reach it (no such structure, or one without an
+ * aligned image: 16 KiB on GEN1, 1024 bytes on M5). */
 PUBLIC uint32_t
 isim_acceleration_structure_id(VkDevice device, uint64_t address);
 
@@ -529,7 +547,9 @@ PUBLIC uint32_t
 isim_acceleration_structure_id(VkDevice device, uint64_t address)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
-   const uint32_t id = dev ? hk_gen1_as_id_at(dev, address) : 0;
+   const uint32_t id = !dev ? 0
+                       : dev->m5_native_as ? hk_m5_as_id_at(dev, address)
+                                           : hk_gen1_as_id_at(dev, address);
    return id == UINT32_MAX ? 0 : id;
 }
 

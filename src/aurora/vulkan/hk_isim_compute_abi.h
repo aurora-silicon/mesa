@@ -52,6 +52,9 @@ enum isim_compute_range_kind {
 #define ISIM_CS_FLAG_RAY_TRACING 16
 #define ISIM_CS_RT_TABLE_BYTES 168
 #define ISIM_CS_RT_DRIVER_BYTES 88 /* the compact SCS layout's */
+/* G17S (AGX3C, RIA3): GPU_LD_MD field 27 of Apple's intersector<> kernels.
+ * Larger values are intersection queries (244) or instancing (72). */
+#define ISIM_CS_RT_M5_DRIVER_BYTES 40
 #define ISIM_CS_MAX_WORDS 32 /* 64-bit push words: the 256-byte window */
 #define ISIM_CS_MAX_RANGES 16
 #define ISIM_CS_MAX_SAMPLERS 32

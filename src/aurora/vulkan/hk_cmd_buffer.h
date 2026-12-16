@@ -7858,6 +7858,11 @@ bool hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
 #define HK_GEN1_RQ_APPLE_WORDS 21u
 bool hk_gen1_rq_apple_words(struct hk_cmd_buffer *cmd, const uint16_t local[3],
                             uint64_t words[HK_GEN1_RQ_APPLE_WORDS]);
+/* The same words of an Apple-compiled G17S (AGX3C, RIA3) kernel, and the
+ * 4-byte scalar it loads from driver slot 62 (hk_agx3c_rt.c). */
+bool hk_m5_rq_apple_words(struct hk_cmd_buffer *cmd,
+                          uint64_t words[HK_GEN1_RQ_APPLE_WORDS],
+                          uint32_t *scalar);
 
 void hk_g17p_prewarm_linked_compute_shader(struct hk_device *dev,
                                             struct hk_shader *s,

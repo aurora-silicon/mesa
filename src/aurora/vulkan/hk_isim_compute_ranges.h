@@ -369,8 +369,11 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    }
 
    const bool rt = c->flags & ISIM_CS_FLAG_RAY_TRACING;
+   const bool rt_m5 = rt && dev->dev.chip == AGX_CHIP_G17S;
    uint64_t runtime[HK_GEN1_RQ_APPLE_WORDS] = {0};
-   if (rt && !hk_gen1_rq_apple_words(cmd, local, runtime))
+   uint32_t rt_scalar = 0;
+   if (rt && !(rt_m5 ? hk_m5_rq_apple_words(cmd, runtime, &rt_scalar)
+                     : hk_gen1_rq_apple_words(cmd, local, runtime)))
       return false;
 
    size_t n = 0;
@@ -398,7 +401,8 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
              * takes its GEN1 id. A structure Apple's code cannot reach
              * through the AS table (no aligned image) fails the dispatch. */
             if (rt) {
-               const uint32_t as_id = hk_gen1_as_id_at(dev, value);
+               const uint32_t as_id = rt_m5 ? hk_m5_as_id_at(dev, value)
+                                            : hk_gen1_as_id_at(dev, value);
                if (as_id == UINT32_MAX)
                   return false;
                if (as_id)
@@ -442,10 +446,9 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
       if (e->kind == ISIM_CS_RANGE_LITERAL) {
          address_of = hk_pool_upload(cmd, c->literals + e->offset, 2 * e->count, 4);
       } else if (e->source == ISIM_CS_RT_REQUEST) {
-         address_of = runtime[6]; /* the request word, state + 0x40000 */
+         address_of = runtime[6]; /* the request word: GEN1 state + 0x40000 */
       } else if (e->source == ISIM_CS_RT_SCALAR) {
-         static const uint32_t scalar = 0;
-         address_of = hk_pool_upload(cmd, &scalar, sizeof(scalar), 4);
+         address_of = hk_pool_upload(cmd, &rt_scalar, sizeof(rt_scalar), 4);
       } else if (e->kind == ISIM_CS_RANGE_CONSTANTS) {
          address_of = block + e->offset;
       } else if (e->source == ISIM_CS_GRID_A || e->source == ISIM_CS_GRID_B) {
