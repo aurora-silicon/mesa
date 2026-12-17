@@ -3657,11 +3657,14 @@ agx3_g17g_staged_block(const agx_instr *I, bool g18g)
              I->src[1].type != AGX_INDEX_IMMEDIATE)));
 }
 
-/* Whether the staged block carries a per-lane level or bias word. */
+/* Whether the staged block carries a per-lane level or bias word. lod_mode
+ * shares a union with imm, and src[1] is the level operand only of a sample,
+ * so check for one before reading it. */
 static bool
 agx3_g17g_register_lod(const agx_instr *I)
 {
-   return (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->nr_srcs > 1 &&
+          (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
            I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
           I->src[1].type != AGX_INDEX_IMMEDIATE;
 }
@@ -5035,12 +5038,17 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
     * test_linked_staging_witnesses. Additional operands retain the existing
     * mode-specific ABI; only the relocatable profile can choose a new base.
     */
+   /* A fragment 3D sample relocates with implicit derivatives or with a
+    * plain explicit level; a compute one with any plain explicit level
+    * (agx3_m5_banked_explicit_3d()). G18G returned above. */
+   const bool m5_explicit_3d = enc == AGX_ISA_ENCODING_AGX3C && three_d &&
+      !vertex_stage && agx3_m5_banked_explicit_3d(I);
    const bool m5_fragment_3d = enc == AGX_ISA_ENCODING_AGX3C && three_d &&
       !vertex_stage && !compute_stage && implicit_lod;
    const bool m5_banked_3d = enc == AGX_ISA_ENCODING_AGX3C && three_d &&
       !shadow && !offset && !query_lod && !min_lod &&
       (((vertex_stage || compute_stage) && (immediate_lod || gradient_lod)) ||
-       m5_fragment_3d);
+       m5_fragment_3d || m5_explicit_3d);
    const bool m5_banked_2d_grad = enc == AGX_ISA_ENCODING_AGX3C && !g18g &&
       !vertex_stage && agx3_m5_banked_2d_grad(I);
    const bool combined_array_lod = array && !cube && !staged_offset &&
@@ -14841,6 +14849,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    struct agx3_slot_result *res =
       rzalloc_array(ctx, struct agx3_slot_result, count ? count : 1);
    agx_instr **ordered = rzalloc_array(ctx, agx_instr *, count ? count : 1);
+   if (ctx->vs_schedule) {
+      ctx->vs_schedule->events = ralloc_array(ctx, struct agx_vs_event, count);
+      ctx->vs_schedule->count = 0;
+   }
    uint8_t *native_coord_slots =
       rzalloc_array(ctx, uint8_t, count ? count : 1);
    uint8_t *native_coord_staged_mask =
@@ -16086,6 +16098,15 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                .slot = res[instr_index].slot,
             };
             util_dynarray_append(&spans, span);
+         } else if (ctx->vs_schedule && ctx->vs_schedule->events &&
+                    (slot || wait || res[instr_index].war_mask)) {
+            struct agx_vs_schedule *s = ctx->vs_schedule;
+            s->events[s->count++] = (struct agx_vs_event){
+               .pos = emission->size - initial_size,
+               .op = I->op,
+               .slot = slot,
+               .wait = wait | res[instr_index].war_mask,
+            };
          }
 
          /* r0's in-flight producers for agx3_retire_slots_noop(): apply the
@@ -17688,6 +17709,13 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             const bool m5_fragment_3d =
                ctx->stage == MESA_SHADER_FRAGMENT &&
                I->lod_mode == AGX_LOD_MODE_AUTO_LOD;
+            /* XYZ and a plain explicit level move as one eight-half group
+             * in fragment and compute programs; G18G keeps its own
+             * sampler layout. */
+            const bool m5_explicit_3d =
+               (ctx->stage == MESA_SHADER_FRAGMENT ||
+                ctx->stage == MESA_SHADER_COMPUTE) &&
+               !ctx->key->dev.emit_agx3d && agx3_m5_banked_explicit_3d(I);
             const bool m5_banked_3d =
                enc == AGX_ISA_ENCODING_AGX3C && I->dim == AGX_DIM_3D &&
                !I->shadow && !I->offset && !I->query_lod &&
@@ -17696,7 +17724,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                  ((I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
                    I->src[1].type == AGX_INDEX_IMMEDIATE) ||
                   I->lod_mode == AGX_LOD_MODE_LOD_GRAD)) ||
-                m5_fragment_3d);
+                m5_fragment_3d || m5_explicit_3d);
             const bool relocatable_2d_array =
                (enc == AGX_ISA_ENCODING_AGX3B ||
                 (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d)) &&

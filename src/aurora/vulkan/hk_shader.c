@@ -680,6 +680,13 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_copy_prop);
       NIR_PASS(progress, nir, nir_opt_dce);
       NIR_PASS(progress, nir, nir_opt_constant_folding);
+      /* nir_opt_loop peels a loop with an unroll hint one iteration at a
+       * time while its exit condition folds. The peel that takes the exit
+       * leaves the rest of the loop behind an if that folds to the other
+       * side, with its counter already past the exit value. Remove it here,
+       * or the next round peels it again, and so on without end.
+       */
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
       if (agx_nir_has_loop(nir)) {
          nir_foreach_function_impl(impl, nir)
             hk_keep_ray_query_loops(&impl->body);
@@ -896,7 +903,7 @@ hk_populate_fs_key(struct hk_fs_key *key,
        !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES))
       key->m5_position_samples = state->ms->rasterization_samples;
 
-   if (agx_chip_agx3_path(chip) &&
+   if ((agx_chip_agx3_path(chip) || agx_chip_is_agx2(chip)) &&
        state->ms != NULL &&
        !BITSET_TEST(state->dynamic,
                     MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) &&
@@ -5137,30 +5144,39 @@ struct g16_scaled_term {
    bool is_amul;
 };
 
+/* Decompose a 32-bit byte offset into scaled variable terms plus a constant.
+ * Constant contributions accumulate modulo 2^32 (exact for iadd/amul/imul/ishl
+ * and disjoint ior); *const_wrapped records any 32-bit wrap so callers reject
+ * wrapping whenever *saw_uadd_sat is set. */
 static bool
 g16_collect_add_terms(nir_shader *shader, struct hash_table *ranges,
                       nir_scalar s, uint32_t scale, unsigned depth,
                       struct g16_scaled_term *terms, unsigned *count,
-                      uint64_t *const_sum)
+                      uint64_t *const_sum, bool *saw_uadd_sat,
+                      bool *const_wrapped)
 {
    if (nir_scalar_is_const(s)) {
-      uint64_t v = nir_scalar_as_uint(s);
+      uint64_t v = (uint32_t)nir_scalar_as_uint(s);
       if (v > UINT32_MAX / scale)
-         return false;
+         *const_wrapped = true;
       uint64_t sv = v * scale;
       if (*const_sum > UINT32_MAX - sv)
-         return false;
-      *const_sum += sv;
+         *const_wrapped = true;
+      *const_sum = (uint32_t)(*const_sum + sv);
       return true;
    }
    if (depth && (is_op(s, nir_op_iadd) ||
                  (scale == 1 && is_op(s, nir_op_uadd_sat)))) {
+      if (is_op(s, nir_op_uadd_sat))
+         *saw_uadd_sat = true;
       return g16_collect_add_terms(shader, ranges,
                                    nir_scalar_chase_alu_src(s, 0), scale,
-                                   depth - 1, terms, count, const_sum) &&
+                                   depth - 1, terms, count, const_sum,
+                                   saw_uadd_sat, const_wrapped) &&
              g16_collect_add_terms(shader, ranges,
                                    nir_scalar_chase_alu_src(s, 1), scale,
-                                   depth - 1, terms, count, const_sum);
+                                   depth - 1, terms, count, const_sum,
+                                   saw_uadd_sat, const_wrapped);
    }
    if (depth && is_op(s, nir_op_ior) && s.def->bit_size == 32) {
       nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
@@ -5177,10 +5193,12 @@ g16_collect_add_terms(nir_shader *shader, struct hash_table *ranges,
                       (UINT64_C(1) << bits)) {
                   return g16_collect_add_terms(shader, ranges, sh, scale,
                                                depth - 1, terms, count,
-                                               const_sum) &&
+                                               const_sum, saw_uadd_sat,
+                                               const_wrapped) &&
                          g16_collect_add_terms(shader, ranges, other, scale,
                                                depth - 1, terms, count,
-                                               const_sum);
+                                               const_sum, saw_uadd_sat,
+                                               const_wrapped);
                }
             }
          }
@@ -5222,11 +5240,16 @@ g16_collect_add_terms(nir_shader *shader, struct hash_table *ranges,
              is_op(base, nir_op_amul)) {
             unsigned saved_count = *count;
             uint64_t saved_const = *const_sum;
+            bool saved_sat = *saw_uadd_sat;
+            bool saved_wrap = *const_wrapped;
             if (g16_collect_add_terms(shader, ranges, base, new_scale,
-                                      depth - 1, terms, count, const_sum))
+                                      depth - 1, terms, count, const_sum,
+                                      saw_uadd_sat, const_wrapped))
                return true;
             *count = saved_count;
             *const_sum = saved_const;
+            *saw_uadd_sat = saved_sat;
+            *const_wrapped = saved_wrap;
          }
          if (*count >= 6)
             return false;
@@ -5293,9 +5316,12 @@ g16_extract_struct_load(nir_shader *shader, struct hash_table *ranges,
    struct g16_scaled_term terms[6];
    unsigned count = 0;
    uint64_t const_sum = 0;
+   bool saw_uadd_sat = false;
+   bool const_wrapped = false;
    if (!g16_collect_add_terms(shader, ranges, nir_scalar_resolved(offset, 0), 1,
-                              6, terms, &count, &const_sum) ||
-       count == 0)
+                              6, terms, &count, &const_sum, &saw_uadd_sat,
+                              &const_wrapped) ||
+       count == 0 || (saw_uadd_sat && const_wrapped))
       return false;
 
    int best = -1;
@@ -12008,14 +12034,19 @@ hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
    const bool position_fetch =
       dev->vk.enabled_features.rayTracingPositionFetch &&
       dev->gen1_vertex_directory != NULL;
-   /* Every stage uses the 304 B/thread candidate layout. The compact
-    * 88 B/thread Profile 1 layout (agx3b_nir_ray_query_can_use_compact_scs)
-    * stays unselected until it passes on hardware: on J516s (G15S) the ray
-    * tracing pipeline cases that newly qualify for it (TraceRay flags 0,
-    * promoted to Opaque|SkipAABBs with an empty proceed loop), such as
-    * dEQP-VK.ray_tracing_pipeline.acceleration_structures.update.*, fail
-    * with image mismatches and no GPU fault. */
-   const bool candidates = dev->gen1_rq_candidates;
+   /* Compute dispatches own a dedicated CDM kick whose SCS layout can be
+    * selected per dispatch without sharing per-core SCS[0x600c] across
+    * concurrent draws. Graphics stages stay on the 304 B/thread candidate
+    * layout so mixed render passes never race on SCS[0x600c]. The compact
+    * 88 B/thread Profile 1 layout is used only on the chips it was
+    * qualified on. */
+   const enum agx_chip chip = dev->dev.chip;
+   const bool compact = dev->gen1_rq_instances &&
+      (chip == AGX_CHIP_G15S || chip == AGX_CHIP_G16G ||
+       chip == AGX_CHIP_G17P) &&
+      nir->info.stage == MESA_SHADER_COMPUTE &&
+      agx3b_nir_ray_query_can_use_compact_scs(nir, position_fetch);
+   const bool candidates = dev->gen1_rq_candidates && !compact;
    return (struct agx_gen1_ray_query_layout){
       .payload_uniform = candidates ? 118 : 124,
       .bvh_uniform = 96,
@@ -15182,6 +15213,92 @@ hk_g17p_compile_fs_cprog(nir_shader **nir, struct agx_shader_key *key,
    return false;
 }
 
+/*
+ * Compile a native G17P mesh shader with a constant program (preamble) on a
+ * clone, keeping it only when it satisfies the bounded native CProg and VDM
+ * mesh TI template contract. Otherwise clear `shader->b`, leave `*nir`
+ * untouched, and let the caller fall back to compiling without a preamble
+ * (with uniform DMA still active).
+ */
+static bool
+hk_g17p_compile_mesh_cprog(nir_shader **nir, const struct agx_shader_key *key,
+                           struct hk_shader *shader)
+{
+   nir_shader *attempt = nir_shader_clone(NULL, *nir);
+   if (!attempt)
+      return false;
+
+   struct agx_shader_key cprog_key = *key;
+   cprog_key.no_preamble = false;
+   cprog_key.agx3_native_cprog = true;
+   cprog_key.g17p_native_uniforms = true;
+   cprog_key.agx3_cprog_require_qualified = true;
+   cprog_key.agx3_cprog_max_spill_B = AGX3_CPROG_MESH_STATIC_SPILL_MAX_B;
+   cprog_key.agx3_cprog_max_local_B = 32768;
+   cprog_key.agx3_cprog_reject_tex_state = true;
+
+   const char *declined = "compile";
+   if (agx_compile_shader_nir(attempt, &cprog_key, &shader->b)) {
+      const struct agx_shader_info *info = &shader->b.info;
+      uint32_t raw_mesh_template = 0;
+
+      if (!info->has_preamble)
+         declined = NULL;
+      else if (!hk_g17p_native_cprog_qualified(info))
+         declined = "cprog-shape";
+      else if (info->texture_state_count != 0 || info->uses_sampler_heap ||
+               (info->sampler_state_count != 0 &&
+                !(shader->info.agx3_indexed_sampler_valid &&
+                  info->sampler_state_count == 1)))
+         declined = "texture-state";
+      else if (info->uses_resource_info_query)
+         declined = "resource-info";
+      else if (info->local_size > 32768)
+         declined = "local-size";
+      else if (!hk_g17p_mesh_cprog_template(info, &raw_mesh_template))
+         declined = "vdm-template";
+      else
+         declined = NULL;
+
+      if (agx_get_compiler_debug() & AGX_DBG_SHADERDB) {
+         fprintf(stderr,
+                 "HK G17P MS CProg: %s%s preamble=%uB inputs=%u tps=%uB "
+                 "gprs=%u staging=%u uniforms=%u main=%uB tmpl=0x%x\n",
+                 declined ? "declined:"
+                 : info->has_preamble ? "admitted" : "none",
+                 declined ? declined : "",
+                 info->preamble_size, info->agx3_preamble_inputs.count,
+                 info->preamble_scratch_size, info->nr_preamble_gprs,
+                 info->agx3_preamble_staging_halfs, info->push_count,
+                 info->main_size, raw_mesh_template);
+      }
+
+      if (!declined) {
+         ralloc_free(*nir);
+         *nir = attempt;
+         return true;
+      }
+
+      mesa_logw("G17P mesh constant program not launchable (%s): "
+                "preamble=%uB tps=%uB inputs=%uB gprs=%u staging_known=%u "
+                "textures=%u samplers=%u; compiling without it",
+                declined, info->preamble_size, info->preamble_scratch_size,
+                info->agx3_preamble_inputs.storage_bytes,
+                info->nr_preamble_gprs, info->agx3_preamble_staging_known,
+                info->texture_state_count, info->sampler_state_count);
+      free(shader->b.binary);
+   } else {
+      if (agx_get_compiler_debug() & AGX_DBG_SHADERDB)
+         fprintf(stderr, "HK G17P MS CProg: declined:%s\n", declined);
+      mesa_logw("G17P mesh constant program failed to compile (%s); "
+                "compiling without it", agx_last_compile_refusal());
+   }
+
+   memset(&shader->b, 0, sizeof(shader->b));
+   ralloc_free(attempt);
+   return false;
+}
+
 /* This deliberately accepts only direct constant-offset push loads. The root
  * access set is unchanged when their arithmetic moves into a constant program. */
 static bool
@@ -16745,7 +16862,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        * unconditional testing coverage update of the native form instead of
        * a uniform branch between a testing and a killing one. */
       const bool fold_tests =
-         agx_chip_agx3_path(dev->dev.chip) &&
+         (agx_chip_agx3_path(dev->dev.chip) ||
+          agx_chip_is_agx2(dev->dev.chip)) &&
          key && (key->fs.static_tests || a2c_in_main) &&
          !shader->info.fs.epilog_key.write_z &&
          !shader->info.fs.epilog_key.write_s;
@@ -17349,6 +17467,15 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       compiled = hk_g17p_compile_fs_cprog(
          &nir, &backend_key, shader,
          capture_g17p_preopt_mono ? &mono_blob : NULL);
+   if (!compiled && agx_chip_gen1_mesh(dev->dev.chip) &&
+       agx_dev_native_graphics_preamble(&dev->dev) &&
+       hw && sw_stage == MESA_SHADER_MESH &&
+       nir->info.stage == MESA_SHADER_MESH &&
+       !shader->info.agx3_gen1_fragment_rq) {
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      if (!nir->info.uses_resource_info_query)
+         compiled = hk_g17p_compile_mesh_cprog(&nir, &backend_key, shader);
+   }
    /* An M5 compute constant program can need a form the AGX3 packer does not
     * encode, such as a 16-bit uniform write beside a used uniform half.
     * Compile such a kernel without its constant program, as M5 runs the

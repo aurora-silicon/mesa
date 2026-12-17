@@ -1814,6 +1814,12 @@ struct hk_agx3_direct_draw_fast {
    uint8_t vb_clamp_range;
    uint8_t vb_slot_count;
    uint8_t topology;
+
+   /* Arming feedback (hk_agx3_direct_draw_fast_should_arm()): what became of
+    * the last arm, and how many arms in a row served no fast draw. */
+   uint8_t arm_state;
+   uint8_t wasted_arms;
+   uint8_t arm_backoff;
    bool valid;
    bool indexed;
    bool restart_enable;
@@ -6435,6 +6441,41 @@ hk_agx3_direct_draw_fast_drop(struct hk_graphics_state *gfx)
    gfx->direct_draw_fast.valid = false;
 }
 
+enum hk_agx3_direct_draw_arm_state {
+   HK_AGX3_ARM_NONE = 0, /* not armed: declined or skipped */
+   HK_AGX3_ARM_UNUSED,   /* armed, no fast draw yet */
+   HK_AGX3_ARM_USED,     /* armed and served at least one fast draw */
+};
+
+/* Arming costs a slow-path draw about as much as a fast draw saves, so a
+ * stream that changes state the cached draw keys on between every pair of
+ * draws (a pipeline per draw) pays for an arm on every draw and never uses
+ * one. After HK_AGX3_ARM_WASTE_LIMIT arms in a row that served no fast draw,
+ * arm only every HK_AGX3_ARM_BACKOFF-th slow-path draw until an arm is used
+ * again. Skipping an arm only routes the next draw through the general path,
+ * which is always correct. */
+#define HK_AGX3_ARM_WASTE_LIMIT 4
+#define HK_AGX3_ARM_BACKOFF 8
+
+static inline bool
+hk_agx3_direct_draw_fast_should_arm(struct hk_agx3_direct_draw_fast *fast)
+{
+   if (fast->arm_state == HK_AGX3_ARM_UNUSED) {
+      if (fast->wasted_arms < UINT8_MAX)
+         fast->wasted_arms++;
+   } else if (fast->arm_state == HK_AGX3_ARM_USED) {
+      fast->wasted_arms = 0;
+   }
+   fast->arm_state = HK_AGX3_ARM_NONE;
+
+   if (likely(fast->wasted_arms < HK_AGX3_ARM_WASTE_LIMIT))
+      return true;
+   if (++fast->arm_backoff < HK_AGX3_ARM_BACKOFF)
+      return false;
+   fast->arm_backoff = 0;
+   return true;
+}
+
 static inline uint32_t
 hk_ppp_record_cache_slot(const void *bytes, uint8_t length)
 {
@@ -7612,6 +7653,44 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool pre_raster_complex =
       !hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled ||
       non_vs_pre_raster;
+   const struct hk_descriptor_state *desc = &gfx->descriptors;
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   /* Record the bloom of images read by any graphics stage of this render so
+    * narrowed COLOR_ATTACHMENT_OUTPUT barriers preserve WAR execution order
+    * when a later render writes one of those images as an attachment. Texel
+    * buffer descriptors mark their set gfx_img_unsafe. */
+   const struct hk_shader *fs = hk_bound_fs(cmd);
+   if (hk_sync_load_hazard_frag(dev) &&
+       cs->sync.read_img_bloom != UINT64_MAX &&
+       (pre_raster_complex || hw_vs->info.reads_images ||
+        hw_vs->info.reads_texel_buffers ||
+        (fs && (fs->info.reads_images || fs->info.reads_texel_buffers)))) {
+      if (pre_raster_complex || desc->buffer_active) {
+         cs->sync.read_img_bloom = UINT64_MAX;
+      } else {
+         uint64_t gfx_bloom = 0;
+         for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+            if (desc->push_active & BITFIELD_BIT(s)) {
+               if (!desc->push[s] || desc->push[s]->gfx_img_unsafe) {
+                  gfx_bloom = UINT64_MAX;
+                  break;
+               }
+               gfx_bloom |= desc->push[s]->gfx_img_bloom;
+            } else if (desc->sets[s]) {
+               const struct hk_descriptor_set *set = desc->sets[s];
+               if (!set->layout || set->layout->has_uab_gfx_images ||
+                   __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
+                  gfx_bloom = UINT64_MAX;
+                  break;
+               }
+               gfx_bloom |=
+                  __atomic_load_n(&set->gfx_img_bloom, __ATOMIC_RELAXED);
+            }
+         }
+         cs->sync.read_img_bloom |= gfx_bloom;
+      }
+   }
 
    if (hk_ta_gfx_mem_gate_enabled()) {
       if ((pre_raster_complex || hw_vs->info.reads_external_memory) &&
@@ -7665,14 +7744,12 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!vs_reads_images)
       return;
 
-   const struct hk_descriptor_state *desc = &gfx->descriptors;
    if (desc->buffer_active) {
       hk_sync_vertex_images(cmd, cs);
       return;
    }
 
    uint64_t draw_bloom = 0;
-   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
       if (desc->push_active & BITFIELD_BIT(s)) {
          if (!desc->push[s] || desc->push[s]->vs_img_unsafe) {
