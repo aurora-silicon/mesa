@@ -57,19 +57,8 @@ count_loops(const nir_shader *s)
 {
    unsigned n = 0;
    nir_foreach_function_impl(impl, s) {
-      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
-         if (node->type == nir_cf_node_loop)
-            n++;
-         else if (node->type == nir_cf_node_if) {
-            nir_if *nif = nir_cf_node_as_if(node);
-            foreach_list_typed(nir_cf_node, c, node, &nif->then_list)
-               if (c->type == nir_cf_node_loop)
-                  n++;
-            foreach_list_typed(nir_cf_node, c, node, &nif->else_list)
-               if (c->type == nir_cf_node_loop)
-                  n++;
-         }
-      }
+      nir_foreach_loop(loop, impl)
+         n++;
    }
    return n;
 }
@@ -159,7 +148,8 @@ test_simple_block_tail_merge(void)
 
 static void
 test_nested_if_and_loop_tail_merge(unsigned work, unsigned uniforms,
-                                   bool third_loop, bool expect_merge)
+                                   bool guarded, bool third_loop,
+                                   bool expect_merge)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, NULL, "tail_merge_nested_cf");
@@ -187,6 +177,8 @@ test_nested_if_and_loop_tail_merge(unsigned work, unsigned uniforms,
       nir_store_var(&b, acc_var, acc_init, 1);
       nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
 
+      if (guarded)
+         nir_push_if(&b, ucond2);
       nir_push_loop(&b);
       {
          nir_def *iv = nir_load_var(&b, i_var);
@@ -200,6 +192,8 @@ test_nested_if_and_loop_tail_merge(unsigned work, unsigned uniforms,
          nir_store_var(&b, i_var, nir_iadd_imm(&b, iv, 1), 1);
       }
       nir_pop_loop(&b, NULL);
+      if (guarded)
+         nir_pop_if(&b, NULL);
 
       nir_def *after_loop = nir_load_var(&b, acc_var);
       nir_def *nt, *ne;
@@ -241,6 +235,8 @@ test_nested_if_and_loop_tail_merge(unsigned work, unsigned uniforms,
       nir_store_var(&b, acc_var, acc_init, 1);
       nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
 
+      if (guarded)
+         nir_push_if(&b, ucond2);
       nir_push_loop(&b);
       {
          nir_def *iv = nir_load_var(&b, i_var);
@@ -254,6 +250,8 @@ test_nested_if_and_loop_tail_merge(unsigned work, unsigned uniforms,
          nir_store_var(&b, i_var, nir_iadd_imm(&b, iv, 1), 1);
       }
       nir_pop_loop(&b, NULL);
+      if (guarded)
+         nir_pop_if(&b, NULL);
 
       nir_def *after_loop = nir_load_var(&b, acc_var);
       nir_def *nt, *ne;
@@ -1693,11 +1691,12 @@ main(int argc, char **argv)
    }
 
    test_simple_block_tail_merge();
-   test_nested_if_and_loop_tail_merge(0, 0, false, true);
-   test_nested_if_and_loop_tail_merge(8, 4, false, true);
-   test_nested_if_and_loop_tail_merge(9, 3, false, false);
-   test_nested_if_and_loop_tail_merge(8, 5, false, false);
-   test_nested_if_and_loop_tail_merge(8, 4, true, false);
+   test_nested_if_and_loop_tail_merge(0, 0, false, false, true);
+   test_nested_if_and_loop_tail_merge(7, 3, true, false, true);
+   test_nested_if_and_loop_tail_merge(8, 4, false, false, true);
+   test_nested_if_and_loop_tail_merge(9, 3, false, false, false);
+   test_nested_if_and_loop_tail_merge(8, 5, false, false, false);
+   test_nested_if_and_loop_tail_merge(8, 4, false, true, false);
    test_const_asymmetry_and_multi_pair_boundary();
    test_reject_mismatched_fp_math_ctrl();
    test_reject_mismatched_memory_access();

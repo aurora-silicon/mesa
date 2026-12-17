@@ -2485,16 +2485,29 @@ bool
 agx_nir_opt_tail_merge_loop_pair(nir_shader *shader)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
-   nir_cf_node *parent = NULL;
+   nir_cf_node *parents[2];
    unsigned count = 0;
 
    nir_foreach_loop(loop, impl) {
-      if (++count > 2 || (parent && parent != loop->cf_node.parent))
+      if (count == ARRAY_SIZE(parents))
          return nir_no_progress(impl);
-      parent = loop->cf_node.parent;
+      parents[count++] = loop->cf_node.parent;
    }
 
-   if (count != 2 || parent->type != nir_cf_node_if)
+   if (count != 2)
+      return nir_no_progress(impl);
+
+   /* Each loop may have its own guard. Matching suffixes have equal
+    * nesting depth, so walk both arms up to their common branch together.
+    */
+   nir_cf_node *parent = parents[0], *other = parents[1];
+   while (parent != other) {
+      if (parent->type != nir_cf_node_if || other->type != nir_cf_node_if)
+         return nir_no_progress(impl);
+      parent = parent->parent;
+      other = other->parent;
+   }
+   if (parent->type != nir_cf_node_if)
       return nir_no_progress(impl);
 
    bool divergence_valid = false;
