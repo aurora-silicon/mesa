@@ -2515,6 +2515,13 @@ agx_nir_opt_tail_merge_loop_pair(nir_shader *shader)
                           &divergence_valid, true, NULL))
       return nir_no_progress(impl);
 
-   /* try_tail_merge_if already invalidated metadata on success. */
+   /* try_tail_merge_if invalidated the entrypoint. Preserve the untouched
+    * preamble and any other functions for the shader-wide pass validator.
+    */
+   nir_foreach_function_impl(other_impl, shader) {
+      if (other_impl != impl)
+         nir_no_progress(other_impl);
+   }
+
    return true;
 }

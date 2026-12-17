@@ -280,7 +280,11 @@ test_nested_if_and_loop_tail_merge(unsigned work, unsigned uniforms,
 
    if (work) {
       CHECK(!agx_nir_opt_tail_merge_if(b.shader));
-      CHECK(agx_nir_opt_tail_merge_loop_pair(b.shader) == expect_merge);
+      /* A late pass must account for metadata in the preamble too. */
+      nir_shader_get_preamble(b.shader);
+      bool merged = false;
+      NIR_PASS(merged, b.shader, agx_nir_opt_tail_merge_loop_pair);
+      CHECK(merged == expect_merge);
    } else {
       CHECK(agx_nir_opt_tail_merge_if(b.shader));
    }
