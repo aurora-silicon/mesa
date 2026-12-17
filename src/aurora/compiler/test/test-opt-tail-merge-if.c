@@ -158,7 +158,8 @@ test_simple_block_tail_merge(void)
 }
 
 static void
-test_nested_if_and_loop_tail_merge(void)
+test_nested_if_and_loop_tail_merge(unsigned work, unsigned uniforms,
+                                   bool third_loop, bool expect_merge)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, NULL, "tail_merge_nested_cf");
@@ -203,7 +204,17 @@ test_nested_if_and_loop_tail_merge(void)
       nir_def *after_loop = nir_load_var(&b, acc_var);
       nir_def *nt, *ne;
       nir_push_if(&b, nir_flt_imm(&b, after_loop, 10.0f));
-      nt = nir_fmul(&b, after_loop, ext_a);
+      /* A chain of ALU and preamble loads independent of the loop feeds
+       * the common multiply. Count the uniform uses in the ALU budget.
+       */
+      nir_def *factor = ext_a;
+      for (unsigned i = 0; i < work; ++i) {
+         nir_def *src = i < uniforms
+                           ? nir_load_preamble(&b, 1, 32, .base = 10 + 2 * i)
+                           : ext_a;
+         factor = nir_fadd(&b, factor, src);
+      }
+      nt = nir_fmul(&b, after_loop, factor);
       nir_push_else(&b, NULL);
       ne = nir_fadd(&b, after_loop, ext_a);
       nir_pop_if(&b, NULL);
@@ -258,17 +269,26 @@ test_nested_if_and_loop_tail_merge(void)
    nir_def *out = nir_if_phi(&b, t_out, e_out);
    nir_store_global(&b, out, base, .write_mask = 0x1, .align_mul = 4);
 
+   if (third_loop) {
+      nir_push_loop(&b);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+   }
+
    nir_lower_vars_to_ssa(b.shader);
    nir_opt_dce(b.shader);
    nir_validate_shader(b.shader, "before nested cf");
-   CHECK(count_loops(b.shader) == 2);
+   CHECK(count_loops(b.shader) == 2u + third_loop);
 
-   CHECK(agx_nir_opt_tail_merge_if(b.shader));
+   if (work) {
+      CHECK(!agx_nir_opt_tail_merge_if(b.shader));
+      CHECK(agx_nir_opt_tail_merge_loop_pair(b.shader) == expect_merge);
+   } else {
+      CHECK(agx_nir_opt_tail_merge_if(b.shader));
+   }
    nir_validate_shader(b.shader, "after nested cf");
-
-   /* Both loops merged into 1 loop outside the outer if! */
-   CHECK(count_loops(b.shader) == 1);
-   CHECK(count_alu_op(b.shader, nir_op_ffma) == 12);
+   CHECK(count_loops(b.shader) == 2u + third_loop - expect_merge);
+   CHECK(count_alu_op(b.shader, nir_op_ffma) == (expect_merge ? 12 : 24));
 
    ralloc_free(b.shader);
 }
@@ -1673,7 +1693,11 @@ main(int argc, char **argv)
    }
 
    test_simple_block_tail_merge();
-   test_nested_if_and_loop_tail_merge();
+   test_nested_if_and_loop_tail_merge(0, 0, false, true);
+   test_nested_if_and_loop_tail_merge(8, 4, false, true);
+   test_nested_if_and_loop_tail_merge(9, 3, false, false);
+   test_nested_if_and_loop_tail_merge(8, 5, false, false);
+   test_nested_if_and_loop_tail_merge(8, 4, true, false);
    test_const_asymmetry_and_multi_pair_boundary();
    test_reject_mismatched_fp_math_ctrl();
    test_reject_mismatched_memory_access();
