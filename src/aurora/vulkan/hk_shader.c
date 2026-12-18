@@ -12453,8 +12453,8 @@ hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
     * qualified on. */
    const enum agx_chip chip = dev->dev.chip;
    const bool compact = dev->gen1_rq_instances &&
-      (chip == AGX_CHIP_G15S || chip == AGX_CHIP_G16G ||
-       chip == AGX_CHIP_G17P) &&
+      (chip == AGX_CHIP_G15S || chip == AGX_CHIP_G15C ||
+       chip == AGX_CHIP_G16G || chip == AGX_CHIP_G17P) &&
       nir->info.stage == MESA_SHADER_COMPUTE &&
       agx3b_nir_ray_query_can_use_compact_scs(nir, position_fetch);
    const bool candidates = dev->gen1_rq_candidates && !compact;
