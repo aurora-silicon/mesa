@@ -933,6 +933,7 @@ if with_tests
          'test/test-lower-divmod64.cpp',
          'test/test-spill-fallback.cpp',
          'test/test-spill-repeat-pair.cpp',
+         'test/test-spill-far-clean-evict.cpp',
          'test/test-coarse-ubo-bounds.cpp',
          'test/test-spill-phi-sources.cpp',
          'test/test-agx-register-cache.cpp',
@@ -1436,6 +1437,22 @@ if with_tests
     executable(
       'agx3b_compact_rq_test',
       files('test/test-agx3b-compact-rq.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  # Each compact gen1 intersector body against the full body it is cut
+  # from, instruction by instruction (mesa#2924).
+  test(
+    'agx3b_compact_bodies',
+    executable(
+      'agx3b_compact_bodies_test',
+      files('test/test-agx3b-compact-bodies.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       include_directories : [inc_include, inc_src],

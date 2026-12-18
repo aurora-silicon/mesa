@@ -2180,7 +2180,7 @@ agx_chip_gen9_depth_compression(enum agx_chip chip)
 
 /* Compressed DRM_FORMAT_MOD_APPLE_INTERCHANGE 2D scanout (in both Gallium
  * and Borealis) is enabled on all admitted Gen9 (native AGX3) chips
- * (kept off on Windows WDDM for G15S/G15C). */
+ * (kept off on Windows WDDM for G15S/G15C) and M5 (Gen10, non-AGX3D) chips. */
 static inline bool
 agx_chip_gen9_interchange(enum agx_chip chip)
 {
@@ -2188,7 +2188,10 @@ agx_chip_gen9_interchange(enum agx_chip chip)
    if (chip == AGX_CHIP_G15S || chip == AGX_CHIP_G15C)
       return false;
 #endif
-   return agx_chip_native_agx3(chip);
+   return agx_chip_native_agx3(chip) ||
+          (agx_chip_descriptor_generation(chip) ==
+              AGX_DESCRIPTOR_GENERATION_10 &&
+           !agx_chip_is_agx3d(chip));
 }
 
 /* The G18G render-submit ABI validates that packed ZLS depth_dimensions match
