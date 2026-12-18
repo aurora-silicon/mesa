@@ -7593,9 +7593,6 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
    simple_mtx_init(&ws->explicit_dirty_lock, mtx_plain);
    InitializeSRWLock(&ws->sync_avail_lock);
    InitializeConditionVariable(&ws->sync_avail_cv);
-   InitializeSRWLock(&ws->async_empty_lock);
-   InitializeConditionVariable(&ws->async_empty_cv);
-   InitializeConditionVariable(&ws->async_empty_idle_cv);
    agx_d3dkmt_pool_init(&ws->pool);
    agx_d3dkmt_sync_table_init(&ws->syncs);
 
@@ -7666,8 +7663,6 @@ agx_d3dkmt_close_device(struct agx_device *dev)
    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
    if (ws == NULL)
       return;
-
-   agx_d3dkmt_async_empty_shutdown(ws);
 
    (void)d3dkmt_wait_pending_va(ws);
 

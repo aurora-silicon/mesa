@@ -97,66 +97,6 @@ now_nsec(void)
    return sec * 1000000000ll + (rem * 1000000000ll) / freq.QuadPart;
 }
 
-static bool
-d3dkmt_kmt_is_pinned_locked(const struct agx_d3dkmt_winsys *ws,
-                            agx_kmt_handle kmt)
-{
-   for (uint32_t i = 0; i < ws->async_kmt_pin_count; ++i) {
-      if (ws->async_kmt_pins[i].kmt == kmt)
-         return true;
-   }
-   return false;
-}
-
-static bool
-d3dkmt_kmt_pin_locked(struct agx_d3dkmt_winsys *ws, agx_kmt_handle kmt)
-{
-   for (uint32_t i = 0; i < ws->async_kmt_pin_count; ++i) {
-      if (ws->async_kmt_pins[i].kmt == kmt) {
-         ws->async_kmt_pins[i].refs++;
-         return true;
-      }
-   }
-   if (ws->async_kmt_pin_count >= AGX_D3DKMT_ASYNC_PIN_CAP)
-      return false;
-   ws->async_kmt_pins[ws->async_kmt_pin_count].kmt = kmt;
-   ws->async_kmt_pins[ws->async_kmt_pin_count].refs = 1;
-   ws->async_kmt_pins[ws->async_kmt_pin_count].retired = false;
-   ws->async_kmt_pin_count++;
-   return true;
-}
-
-static bool
-d3dkmt_kmt_mark_retired_if_pinned_locked(struct agx_d3dkmt_winsys *ws,
-                                         agx_kmt_handle kmt)
-{
-   for (uint32_t i = 0; i < ws->async_kmt_pin_count; ++i) {
-      if (ws->async_kmt_pins[i].kmt == kmt) {
-         ws->async_kmt_pins[i].retired = true;
-         return true;
-      }
-   }
-   return false;
-}
-
-static agx_kmt_handle
-d3dkmt_kmt_unpin_locked(struct agx_d3dkmt_winsys *ws, agx_kmt_handle kmt)
-{
-   for (uint32_t i = 0; i < ws->async_kmt_pin_count; ++i) {
-      if (ws->async_kmt_pins[i].kmt == kmt) {
-         if (--ws->async_kmt_pins[i].refs == 0) {
-            agx_kmt_handle to_destroy =
-               ws->async_kmt_pins[i].retired ? kmt : 0;
-            ws->async_kmt_pins[i] =
-               ws->async_kmt_pins[--ws->async_kmt_pin_count];
-            return to_destroy;
-         }
-         return 0;
-      }
-   }
-   return 0;
-}
-
 static int
 d3dkmt_syncobj_create(struct util_sync_provider *p, uint32_t flags,
                       uint32_t *handle)
@@ -176,8 +116,6 @@ d3dkmt_syncobj_create(struct util_sync_provider *p, uint32_t flags,
          if (cur < ws->sync_cache[idx].min_ready)
             continue;
          if (want_signaled && cur == 0)
-            continue;
-         if (d3dkmt_kmt_is_pinned_locked(ws, ws->sync_cache[idx].kmt))
             continue;
          agx_kmt_handle kmt = ws->sync_cache[idx].kmt;
          ws->sync_cache[idx] = ws->sync_cache[--ws->sync_cache_count];
@@ -353,10 +291,6 @@ d3dkmt_syncobj_destroy(struct util_sync_provider *p, uint32_t handle)
          ws->sync_cache[ws->sync_cache_count].cpu_va = cpu_va;
          ws->sync_cache[ws->sync_cache_count].min_ready = min_ready;
          ws->sync_cache_count++;
-         simple_mtx_unlock(&ws->lock);
-         return 0;
-      }
-      if (kmt != 0 && d3dkmt_kmt_mark_retired_if_pinned_locked(ws, kmt)) {
          simple_mtx_unlock(&ws->lock);
          return 0;
       }
@@ -1362,131 +1296,6 @@ util_sync_provider_d3dkmt(struct agx_device *dev)
    return &d->base;
 }
 
-static DWORD WINAPI
-agx_d3dkmt_async_empty_worker(LPVOID arg)
-{
-   struct agx_d3dkmt_winsys *ws = (struct agx_d3dkmt_winsys *)arg;
-
-   for (;;) {
-      struct agx_d3dkmt_async_empty_job job;
-      AcquireSRWLockExclusive(&ws->async_empty_lock);
-      while (ws->async_empty_count == 0 && !ws->async_empty_stop)
-         SleepConditionVariableSRW(&ws->async_empty_cv, &ws->async_empty_lock,
-                                   INFINITE, 0);
-      if (ws->async_empty_count == 0 && ws->async_empty_stop) {
-         ReleaseSRWLockExclusive(&ws->async_empty_lock);
-         return 0;
-      }
-      job = ws->async_empty_ring[ws->async_empty_head];
-      ws->async_empty_head =
-         (ws->async_empty_head + 1u) % AGX_D3DKMT_ASYNC_EMPTY_CAP;
-      ws->async_empty_count--;
-      ReleaseSRWLockExclusive(&ws->async_empty_lock);
-
-      /* Wait for all source fences to reach their target values via GPU IRQ
-       * event wakeup (no busy-spin, bounded 50 ms slices so teardown/loss
-       * never hangs). Only publish output fences when every wait is satisfied
-       * and the device is still live. */
-      bool wait_ok = false;
-      for (;;) {
-         if (__atomic_load_n(&ws->async_empty_stop, __ATOMIC_ACQUIRE) ||
-             __atomic_load_n(&ws->device_lost, __ATOMIC_ACQUIRE))
-            break;
-         enum agx_d3dkmt_cpu_wait_state st_probe = agx_d3dkmt_cpu_wait_probe(
-            job.wait_cpu, job.wait_val, job.n_wait, false, NULL);
-         if (st_probe == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
-            wait_ok = true;
-            break;
-         }
-         if (st_probe != AGX_D3DKMT_CPU_WAIT_PENDING)
-            break;
-         int wret = agx_d3dkmt_wait_cpu_event(
-            ws, job.wait_kmt, job.wait_cpu, job.wait_val, job.n_wait,
-            false, 50u, NULL);
-         if (wret == 0)
-            continue;
-         if (errno != ETIME)
-            break;
-      }
-
-      /* Publish all output fences that have not already been advanced past
-       * their target (never rewind a WDDM monitored fence), only if waits
-       * succeeded and the device/worker is still healthy. */
-      if (wait_ok &&
-          !__atomic_load_n(&ws->async_empty_stop, __ATOMIC_ACQUIRE) &&
-          !__atomic_load_n(&ws->device_lost, __ATOMIC_ACQUIRE)) {
-         agx_kmt_handle sig_kmt[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
-         uint64_t sig_val[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
-         uint32_t n_sig = 0;
-         for (uint32_t i = 0; i < job.n_sig; ++i) {
-            if (job.sig_cpu[i] != NULL && *job.sig_cpu[i] >= job.sig_val[i])
-               continue;
-            sig_kmt[n_sig] = job.sig_kmt[i];
-            sig_val[n_sig] = job.sig_val[i];
-            n_sig++;
-         }
-         if (n_sig > 0) {
-            struct agx_kmt_signalsyncfromcpu signal = {
-               .hDevice = ws->device,
-               .ObjectCount = n_sig,
-               .ObjectHandleArray = sig_kmt,
-               .FenceValueArray = sig_val,
-            };
-            (void)ws->fns.SignalSynchronizationObjectFromCpu(&signal);
-         }
-      }
-
-      agx_kmt_handle retired[AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS +
-                             AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
-      uint32_t n_ret = 0;
-      simple_mtx_lock(&ws->lock);
-      for (uint32_t i = 0; i < job.n_wait; ++i) {
-         agx_kmt_handle r = d3dkmt_kmt_unpin_locked(ws, job.wait_kmt[i]);
-         if (r != 0)
-            retired[n_ret++] = r;
-      }
-      for (uint32_t i = 0; i < job.n_sig; ++i) {
-         agx_kmt_handle r = d3dkmt_kmt_unpin_locked(ws, job.sig_kmt[i]);
-         if (r != 0)
-            retired[n_ret++] = r;
-      }
-      AcquireSRWLockExclusive(&ws->async_empty_lock);
-      if (ws->async_empty_inflight > 0)
-         ws->async_empty_inflight--;
-      const bool now_idle = (ws->async_empty_inflight == 0);
-      ReleaseSRWLockExclusive(&ws->async_empty_lock);
-      if (now_idle)
-         WakeAllConditionVariable(&ws->async_empty_idle_cv);
-      simple_mtx_unlock(&ws->lock);
-
-      for (uint32_t i = 0; i < n_ret; ++i) {
-         struct agx_kmt_destroysyncobj d = {.hSyncObject = retired[i]};
-         (void)ws->fns.DestroySynchronizationObject(&d);
-      }
-   }
-}
-
-static bool
-async_empty_add_wait(struct agx_d3dkmt_async_empty_job *job,
-                     agx_kmt_handle kmt, const volatile uint64_t *cpu_va,
-                     uint64_t val)
-{
-   for (uint32_t i = 0; i < job->n_wait; ++i) {
-      if (job->wait_kmt[i] == kmt) {
-         if (val > job->wait_val[i])
-            job->wait_val[i] = val;
-         return true;
-      }
-   }
-   if (job->n_wait >= AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS)
-      return false;
-   job->wait_kmt[job->n_wait] = kmt;
-   job->wait_cpu[job->n_wait] = cpu_va;
-   job->wait_val[job->n_wait] = val;
-   job->n_wait++;
-   return true;
-}
-
 int
 agx_d3dkmt_async_empty_submit(
    struct agx_device *dev, uint32_t queue_id, uint32_t queue_syncobj,
@@ -1499,29 +1308,29 @@ agx_d3dkmt_async_empty_submit(
       return -1;
    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
    if (ws == NULL || agxw_bridge_is_sentinel(ws->device) ||
-       sig_count == 0 || sig_count > AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS ||
-       wait_count > AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS - 1u)
+       sig_count == 0 || sig_count > AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS)
       return -1;
 
    if (__atomic_load_n(&ws->deferred_ctxs, __ATOMIC_ACQUIRE) != 0)
       (void)agx_d3dkmt_flush_queue(dev, 0);
 
-   struct agx_d3dkmt_async_empty_job job;
-   memset(&job, 0, sizeof(job));
-
    simple_mtx_lock(&ws->lock);
-   if (ws->device_lost || ws->async_empty_stop) {
+   if (ws->device_lost) {
       simple_mtx_unlock(&ws->lock);
       return -1;
    }
 
    agx_kmt_handle q_hctx = 0;
-   if (queue_id != 0 && queue_id != UINT32_MAX && queue_id <= ws->ctx_capacity)
-      q_hctx = ws->ctxs[queue_id - 1].hContext;
+   struct agx_d3dkmt_ctx *q_ctx = NULL;
+   if (queue_id != 0 && queue_id != UINT32_MAX && queue_id <= ws->ctx_capacity) {
+      q_ctx = &ws->ctxs[queue_id - 1];
+      q_hctx = q_ctx->hContext;
+   }
 
-   /* Validate & collect unsatisfied input waits. Only offload waits that are
-    * already submitted on this exact queue context (preserving strict FIFO
+   /* Validate input waits. Only offload unsatisfied waits that are already
+    * submitted on this exact FIFO queue context (preserving strict FIFO
     * ordering for subsequent submissions without cross-queue hazards). */
+   bool has_unsatisfied_wait = false;
    for (uint32_t i = 0; i < wait_count; ++i) {
       struct agx_d3dkmt_sync *s =
          agx_d3dkmt_sync_table_get(&ws->syncs, wait_handles[i]);
@@ -1545,10 +1354,7 @@ agx_d3dkmt_async_empty_submit(
          simple_mtx_unlock(&ws->lock);
          return -1;
       }
-      if (!async_empty_add_wait(&job, s->kmt, s->cpu_va, wval)) {
-         simple_mtx_unlock(&ws->lock);
-         return -1;
-      }
+      has_unsatisfied_wait = true;
    }
 
    /* Always cover prior work on this queue's timeline as well. */
@@ -1561,11 +1367,15 @@ agx_d3dkmt_async_empty_submit(
       }
       uint64_t qval = qs->timeline_offset + queue_point;
       if (*qs->cpu_va < qval) {
-         if (qval > qs->submitted ||
-             !async_empty_add_wait(&job, qs->kmt, qs->cpu_va, qval)) {
+         const bool q_foreign_done =
+            qs->foreign_signal_val == 0 || *qs->cpu_va >= qs->foreign_signal_val;
+         if (q_hctx == 0 || qval > qs->submitted ||
+             qs->last_signal_ctx != q_hctx || qval > qs->last_signal_val ||
+             !q_foreign_done) {
             simple_mtx_unlock(&ws->lock);
             return -1;
          }
+         has_unsatisfied_wait = true;
       }
    }
 
@@ -1579,8 +1389,19 @@ agx_d3dkmt_async_empty_submit(
       }
    }
 
-   if (job.n_wait == 0) {
-      /* Fast path: everything is already retired on GPU; signal inline now. */
+   if (!has_unsatisfied_wait) {
+      /* Fast path: everything is already retired on GPU; signal inline now
+       * unless a timeline output already has a higher pending GPU signal. */
+      for (uint32_t i = 0; i < sig_count; ++i) {
+         struct agx_d3dkmt_sync *e = sig_objs[i];
+         if (sig_points != NULL && sig_points[i] != 0) {
+            uint64_t v = e->timeline_offset + sig_points[i];
+            if ((e->cpu_va == NULL || *e->cpu_va < v) && v <= e->last_request) {
+               simple_mtx_unlock(&ws->lock);
+               return -1;
+            }
+         }
+      }
       agx_kmt_handle inline_kmt[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
       uint64_t inline_val[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
       uint32_t n_inline = 0;
@@ -1629,29 +1450,36 @@ agx_d3dkmt_async_empty_submit(
       return 0;
    }
 
-   /* Verify pin-table capacity, worker thread, and ring space before committing. */
-   if (ws->async_kmt_pin_count + job.n_wait + sig_count >
-       AGX_D3DKMT_ASYNC_PIN_CAP) {
+   /* All unsatisfied waits are already ordered on q_hctx, which is a strictly
+    * FIFO WDDM hardware context. Queue SignalSynchronizationObjectFromGpu
+    * directly on q_hctx instead of deferring SignalSynchronizationObjectFromCpu
+    * onto a background thread:
+    *  - Returns immediately (non-blocking) without worker wakeup latency.
+    *  - Guarantees strict FIFO ordering in dxgmms2 before any subsequent
+    *    WaitFromGpu/SignalFromGpu on the same timeline fence (avoiding WDDM
+    *    rejecting an out-of-order lower SignalFromCpu after a higher
+    *    SignalFromGpu has already been queued on the same monitored fence). */
+   if (q_ctx == NULL || q_hctx == 0 || q_ctx->submit_refs != 0 ||
+       q_ctx->defer_hw_cmds != 0 || q_ctx->defer_flushing) {
       simple_mtx_unlock(&ws->lock);
       return -1;
    }
-   if (ws->async_empty_thread == NULL) {
-      ws->async_empty_thread =
-         CreateThread(NULL, 0, agx_d3dkmt_async_empty_worker, ws, 0, NULL);
-      if (ws->async_empty_thread == NULL) {
-         simple_mtx_unlock(&ws->lock);
-         return -1;
+
+   for (uint32_t i = 0; i < sig_count; ++i) {
+      struct agx_d3dkmt_sync *e = sig_objs[i];
+      if (sig_points != NULL && sig_points[i] != 0) {
+         uint64_t v = e->timeline_offset + sig_points[i];
+         if ((e->cpu_va == NULL || *e->cpu_va < v) && v <= e->last_request) {
+            simple_mtx_unlock(&ws->lock);
+            return -1;
+         }
       }
    }
 
-   AcquireSRWLockExclusive(&ws->async_empty_lock);
-   if (ws->async_empty_count >= AGX_D3DKMT_ASYNC_EMPTY_CAP) {
-      ReleaseSRWLockExclusive(&ws->async_empty_lock);
-      simple_mtx_unlock(&ws->lock);
-      return -1;
-   }
-
-   /* Synchronously advance output targets and pin all referenced kmt handles. */
+   agx_kmt_handle gpu_kmt[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
+   uint64_t gpu_val[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
+   uint32_t gpu_handles[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
+   uint32_t n_gpu = 0;
    for (uint32_t i = 0; i < sig_count; ++i) {
       struct agx_d3dkmt_sync *e = sig_objs[i];
       uint64_t v;
@@ -1661,35 +1489,57 @@ agx_d3dkmt_async_empty_submit(
          e->base = agx_d3dkmt_binary_reset_base(e);
          v = agx_d3dkmt_binary_signal_value(e, NULL);
       }
+      if (e->cpu_va != NULL && *e->cpu_va >= v) {
+         if (v > e->submitted)
+            e->submitted = v;
+         continue;
+      }
       if (v > e->last_request)
          e->last_request = v;
-      if (v > e->submitted)
-         e->submitted = v;
-      /* Prevent any GPU context from eliding a wait on this output before
-       * the worker signals it on the CPU. */
-      e->last_signal_ctx = 0;
-      e->last_signal_val = 0;
-      if (v > e->foreign_signal_val)
-         e->foreign_signal_val = v;
+      if (e->last_signal_ctx != 0 && e->last_signal_ctx != q_hctx &&
+          e->last_signal_val > e->foreign_signal_val)
+         e->foreign_signal_val = e->last_signal_val;
+      e->last_signal_ctx = q_hctx;
+      e->last_signal_val = v;
 
-      job.sig_kmt[job.n_sig] = e->kmt;
-      job.sig_cpu[job.n_sig] = e->cpu_va;
-      job.sig_val[job.n_sig] = v;
-      job.n_sig++;
-      (void)d3dkmt_kmt_pin_locked(ws, e->kmt);
+      gpu_kmt[n_gpu] = e->kmt;
+      gpu_val[n_gpu] = v;
+      gpu_handles[n_gpu] = sig_handles[i];
+      n_gpu++;
    }
-   for (uint32_t i = 0; i < job.n_wait; ++i)
-      (void)d3dkmt_kmt_pin_locked(ws, job.wait_kmt[i]);
-
-   uint32_t tail =
-      (ws->async_empty_head + ws->async_empty_count) % AGX_D3DKMT_ASYNC_EMPTY_CAP;
-   ws->async_empty_ring[tail] = job;
-   ws->async_empty_count++;
-   ws->async_empty_inflight++;
-   ReleaseSRWLockExclusive(&ws->async_empty_lock);
+   if (n_gpu == 0) {
+      simple_mtx_unlock(&ws->lock);
+      return 0;
+   }
+   q_ctx->submit_refs = 1;
+   ws->active_submits++;
    simple_mtx_unlock(&ws->lock);
 
-   WakeConditionVariable(&ws->async_empty_cv);
+   struct agx_kmt_signalsyncfromgpu signal = {
+      .hContext = q_hctx,
+      .ObjectCount = n_gpu,
+      .ObjectHandleArray = gpu_kmt,
+      .MonitoredFenceValueArray = gpu_val,
+   };
+   agx_kmt_status st = ws->fns.SignalSynchronizationObjectFromGpu(&signal);
+
+   simple_mtx_lock(&ws->lock);
+   if (AGX_KMT_SUCCESS(st)) {
+      for (uint32_t i = 0; i < n_gpu; ++i) {
+         struct agx_d3dkmt_sync *e =
+            agx_d3dkmt_sync_table_get(&ws->syncs, gpu_handles[i]);
+         if (e != NULL && gpu_val[i] > e->submitted)
+            e->submitted = gpu_val[i];
+      }
+   }
+   q_ctx->submit_refs = 0;
+   ws->active_submits--;
+   simple_mtx_unlock(&ws->lock);
+
+   if (!AGX_KMT_SUCCESS(st)) {
+      agx_d3dkmt_mark_device_lost(ws, NULL);
+      return -1;
+   }
    agx_d3dkmt_notify_sync_avail(ws);
    return 0;
 }
@@ -1697,16 +1547,7 @@ agx_d3dkmt_async_empty_submit(
 void
 agx_d3dkmt_async_empty_drain(struct agx_device *dev)
 {
-   if (dev == NULL || dev->hdev == NULL)
-      return;
-   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
-   if (ws == NULL)
-      return;
-   AcquireSRWLockExclusive(&ws->async_empty_lock);
-   while (ws->async_empty_inflight > 0)
-      SleepConditionVariableSRW(&ws->async_empty_idle_cv, &ws->async_empty_lock,
-                                INFINITE, 0);
-   ReleaseSRWLockExclusive(&ws->async_empty_lock);
+   (void)dev;
 }
 
 bool
@@ -1812,25 +1653,4 @@ agx_d3dkmt_queue_present_sync(
    if (out_wait_val)
       *out_wait_val = wait_val;
    return true;
-}
-
-void
-agx_d3dkmt_async_empty_shutdown(struct agx_d3dkmt_winsys *ws)
-{
-   if (ws == NULL)
-      return;
-   HANDLE th = NULL;
-   simple_mtx_lock(&ws->lock);
-   AcquireSRWLockExclusive(&ws->async_empty_lock);
-   ws->async_empty_stop = true;
-   th = ws->async_empty_thread;
-   ws->async_empty_thread = NULL;
-   ReleaseSRWLockExclusive(&ws->async_empty_lock);
-   simple_mtx_unlock(&ws->lock);
-
-   if (th != NULL) {
-      WakeAllConditionVariable(&ws->async_empty_cv);
-      WaitForSingleObject(th, INFINITE);
-      CloseHandle(th);
-   }
 }
