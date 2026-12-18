@@ -6,6 +6,7 @@
  */
 #include "hk_device_memory.h"
 
+#include "hk_buffer.h"
 #include "hk_device.h"
 #include "hk_agx3b_storage_decomp.h"
 #include "hk_queue.h"
@@ -26,6 +27,7 @@
 #include "util/os_misc.h"
 
 #ifdef _WIN32
+#include <stdlib.h>
 #include <windows.h>
 #include "aurora/lib/agx_device_d3dkmt.h"
 #include "aurora/lib/agx_bridge_vma.h"
@@ -39,6 +41,184 @@
 #ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+
+#ifdef _WIN32
+/* Positive allowlist of purely GPU-read-only VkBuffer usage bits. Only
+ * dedicated allocations bound exclusively to a buffer whose usage is a
+ * non-empty subset of these bits may use a MEM_WRITE_WATCH shadow mapping,
+ * guaranteeing the GPU can never write the backing BO (including via
+ * TRANSFER_DST, STORAGE_BUFFER, or SHADER_DEVICE_ADDRESS). */
+#define HK_WW_READONLY_BUFFER_USAGE                                            \
+   (VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT |                                       \
+    VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT |                               \
+    VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT |                                     \
+    VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT |                                       \
+    VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT |                                      \
+    VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT)
+
+static void
+hk_bo_mark_dirty_chunked(struct agx_bo *bo, uint64_t off, uint64_t size)
+{
+   if (!bo || size == 0)
+      return;
+   const uint64_t max_chunk = UINT64_C(64) * 1024u * 1024u;
+   while (size > 0) {
+      uint64_t chunk = size > max_chunk ? max_chunk : size;
+      agx_bo_mark_cpu_written(bo, off, chunk);
+      off += chunk;
+      size -= chunk;
+   }
+}
+
+static void *
+hk_win32_ww_alloc_shadow(void *ctx, size_t size)
+{
+   (void)ctx;
+   return VirtualAlloc(NULL, (SIZE_T)size,
+                       MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                       PAGE_READWRITE);
+}
+
+static void
+hk_win32_ww_free_shadow(void *ctx, void *ptr, size_t size)
+{
+   (void)ctx;
+   (void)size;
+   VirtualFree(ptr, 0, MEM_RELEASE);
+}
+
+static int
+hk_win32_ww_get_dirty_pages(void *ctx, void *ptr, size_t size, void **addrs,
+                            size_t *count, uint32_t *gran)
+{
+   (void)ctx;
+   ULONG_PTR win_count = (ULONG_PTR)*count;
+   DWORD win_gran = 0;
+   UINT rc = GetWriteWatch(WRITE_WATCH_FLAG_RESET, ptr, (SIZE_T)size, addrs,
+                           &win_count, &win_gran);
+   *count = (size_t)win_count;
+   *gran = (uint32_t)win_gran;
+   return rc == 0 ? 0 : -1;
+}
+
+static void
+hk_win32_ww_reset_dirty_pages(void *ctx, void *ptr, size_t size)
+{
+   (void)ctx;
+   ResetWriteWatch(ptr, (SIZE_T)size);
+}
+
+static void
+hk_win32_ww_post_copy_fence(void *ctx)
+{
+   (void)ctx;
+   util_post_flush_fence();
+}
+
+static void
+hk_win32_ww_mark_dirty(void *ctx, uint64_t off, uint64_t size)
+{
+   struct agx_bo *bo = (struct agx_bo *)ctx;
+   hk_bo_mark_dirty_chunked(bo, off, size);
+}
+
+static const struct hk_ww_ops hk_win32_ww_ops = {
+   .alloc_shadow = hk_win32_ww_alloc_shadow,
+   .free_shadow = hk_win32_ww_free_shadow,
+   .get_dirty_pages = hk_win32_ww_get_dirty_pages,
+   .reset_dirty_pages = hk_win32_ww_reset_dirty_pages,
+   .post_copy_fence = hk_win32_ww_post_copy_fence,
+   .mark_dirty = hk_win32_ww_mark_dirty,
+};
+
+static void
+hk_bo_update_ww_flags(struct hk_device *dev, struct hk_device_memory *mem,
+                      bool no_ambient, bool no_cons_write)
+{
+   struct agx_bo *bo = mem->bo;
+   if (!bo)
+      return;
+   bool changed = false;
+   simple_mtx_lock(&dev->dev.bo_map_lock);
+   if (no_ambient && !mem->ww_no_ambient_set) {
+      if (!(bo->flags & AGX_BO_NO_AMBIENT_CPU_READ)) {
+         bo->flags |= AGX_BO_NO_AMBIENT_CPU_READ;
+         mem->ww_no_ambient_set = true;
+         changed = true;
+      }
+   } else if (!no_ambient && mem->ww_no_ambient_set) {
+      bo->flags &= ~AGX_BO_NO_AMBIENT_CPU_READ;
+      mem->ww_no_ambient_set = false;
+      changed = true;
+   }
+   if (no_cons_write && !mem->ww_no_cons_write_set) {
+      if (!(bo->flags & AGX_BO_NO_CONSERVATIVE_WRITE)) {
+         bo->flags |= AGX_BO_NO_CONSERVATIVE_WRITE;
+         mem->ww_no_cons_write_set = true;
+         changed = true;
+      }
+   } else if (!no_cons_write && mem->ww_no_cons_write_set) {
+      bo->flags &= ~AGX_BO_NO_CONSERVATIVE_WRITE;
+      mem->ww_no_cons_write_set = false;
+      changed = true;
+   }
+   if (changed)
+      __atomic_add_fetch(&dev->dev.bo_table_gen, 1u, __ATOMIC_RELEASE);
+   simple_mtx_unlock(&dev->dev.bo_map_lock);
+}
+
+/* Caller holds dev->ww_memories.lock. Returns true if any bytes were copied
+ * into mem->ww.wc_ptr. */
+static bool
+hk_flush_ww_memory_locked(struct hk_device *dev, struct hk_device_memory *mem)
+{
+   return hk_ww_flush(&mem->ww, &hk_win32_ww_ops, mem->bo,
+                      dev->ww_memories.addrs,
+                      dev->ww_memories.addrs ? 16384u : 0u,
+                      mem->bo ? mem->bo->size : 0);
+}
+
+void
+hk_device_flush_ww_memories(struct hk_device *dev)
+{
+   if (!dev || p_atomic_read(&dev->ww_memories.active_count) == 0)
+      return;
+
+   simple_mtx_lock(&dev->ww_memories.lock);
+   list_for_each_entry(struct hk_device_memory, mem, &dev->ww_memories.list,
+                       ww_link) {
+      /* hk_ww_flush() emits util_post_flush_fence() via post_copy_fence()
+       * strictly after WC memcpy(s) and before mark_dirty(), while still
+       * holding dev->ww_memories.lock. */
+      (void)hk_flush_ww_memory_locked(dev, mem);
+   }
+   simple_mtx_unlock(&dev->ww_memories.lock);
+}
+
+static void
+hk_device_memory_finish_write_watch(struct hk_device *dev,
+                                    struct hk_device_memory *mem)
+{
+   if (!mem->ww.ptr && !mem->ww.active && !mem->ww_in_list &&
+       !mem->ww_no_ambient_set && !mem->ww_no_cons_write_set)
+      return;
+
+   simple_mtx_lock(&dev->ww_memories.lock);
+   if (mem->ww_in_list) {
+      list_del(&mem->ww_link);
+      mem->ww_in_list = false;
+      p_atomic_dec(&dev->ww_memories.active_count);
+   }
+   if (mem->ww.wc_ptr != NULL && mem->bo != NULL && mem->bo->_map != NULL) {
+      dev->dev.ops.bo_munmap(&dev->dev, mem->bo);
+      mem->bo->_map = NULL;
+      mem->bo->_map_size = 0;
+   }
+   hk_bo_update_ww_flags(dev, mem, false, false);
+   hk_ww_disable(&mem->ww, &hk_win32_ww_ops, NULL);
+   simple_mtx_unlock(&dev->ww_memories.lock);
+}
 #endif
 
 /* GPU memory is system memory that the kernel cannot evict or swap, and
@@ -707,6 +887,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    mem->map = NULL;
 #ifdef _WIN32
    if (win32_info != NULL) {
+      mem->is_imported = true;
       if (local_allocation) {
          mem->bo = agx_d3dkmt_bo_import_local(
             &dev->dev,
@@ -734,22 +915,25 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
          goto fail_alloc;
       }
-      /* External dedicated TRANSFER_DST-only images (e.g. Win32 WSI swapchain
-       * blit destinations) are exclusively GPU-written by Vulkan and never
-       * GPU-read after external CPU writes. Keep them in GPU write-back
-       * tracking while excluding them from ambient per-submit v6 read_ranges
-       * shadow copies. */
+      /* Win32 WSI swapchain blit-destination images (created with
+       * WSI_IMAGE_CREATE_INFO_MESA and TRANSFER_DST-only pre-augmentation
+       * usage) are exclusively GPU-written by WSI present blits and never
+       * GPU-read after external CPU writes. Restrict this exclusion to
+       * wsi_transfer_dst_only so non-WSI imported interop images keep ambient
+       * v6 read_ranges shadow copies intact. */
       if (!local_allocation && dedicated_info != NULL &&
           dedicated_info->image != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(hk_image, ded_img, dedicated_info->image);
-         if (ded_img != NULL &&
-             ded_img->vk.usage == VK_IMAGE_USAGE_TRANSFER_DST_BIT) {
+         if (ded_img != NULL && ded_img->wsi_transfer_dst_only) {
             agx_d3dkmt_bo_set_ambient_cpu_read(&dev->dev, mem->bo, false, false);
          }
       }
    } else
 #endif
    if (fd_info && fd_info->handleType) {
+#ifdef _WIN32
+      mem->is_imported = true;
+#endif
       assert(
          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
@@ -777,6 +961,9 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       assert(!(flags & ~mem->bo->flags));
       mem->alias_import = true;
    } else if (host_info && host_info->handleType) {
+#ifdef _WIN32
+      mem->is_imported = true;
+#endif
       /* The pointer and the size are multiples of
        * minImportedHostPointerAlignment (VUID-VkImportMemoryHostPointerInfoEXT-
        * pHostPointer-01749, VUID-VkMemoryAllocateInfo-allocationSize-01745).
@@ -1009,6 +1196,15 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          (mem->bo->flags & (AGX_BO_WRITEBACK | AGX_BO_SHARED | AGX_BO_SHAREABLE)) ==
             AGX_BO_WRITEBACK;
       agx_d3dkmt_bo_set_cpu_producer(&dev->dev, mem->bo, track_wb);
+
+      if (!mem->is_imported && dedicated_info != NULL &&
+          dedicated_info->buffer != VK_NULL_HANDLE &&
+          dedicated_info->image == VK_NULL_HANDLE) {
+         VK_FROM_HANDLE(hk_buffer, ded_buf, dedicated_info->buffer);
+         if (ded_buf != NULL && ded_buf->vk.usage != 0 &&
+             (ded_buf->vk.usage & ~HK_WW_READONLY_BUFFER_USAGE) == 0)
+            mem->ww.eligible = true;
+      }
    }
 #endif
 
@@ -1133,6 +1329,7 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
       hk_remove_ext_bo(dev, mem->bo);
 
 #ifdef _WIN32
+   hk_device_memory_finish_write_watch(dev, mem);
    agx_d3dkmt_bo_set_cpu_producer(&dev->dev, mem->bo, false);
 #endif
 
@@ -1253,6 +1450,59 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
                        "read-only host memory cannot be mapped");
    }
 
+#ifdef _WIN32
+   if (dev->dev.primary_write_contract && !fixed_addr && mem->ww.eligible &&
+       mem->bo->size >= HK_WW_MIN_SIZE &&
+       (mem->bo->flags &
+        (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_PRIMARY | AGX_BO_WRITEBACK |
+         AGX_BO_HOST_PTR | AGX_BO_NO_CPU_MAP | AGX_BO_READONLY | AGX_BO_EXEC |
+         AGX_BO_EXPLICIT_CPU_SYNC)) == 0) {
+      size_t ww_size = (size_t)align64(
+         mem->vk.size ? MIN2(mem->vk.size, mem->bo->size) : mem->bo->size,
+         4096u);
+      if (ww_size > mem->bo->size)
+         ww_size = (size_t)mem->bo->size;
+
+      if (offset + size <= ww_size) {
+         simple_mtx_lock(&dev->ww_memories.lock);
+         hk_bo_update_ww_flags(dev, mem, true, true);
+         void *wc_ptr = agx_bo_map(mem->bo);
+         if (!wc_ptr) {
+            hk_bo_update_ww_flags(dev, mem, false, false);
+            simple_mtx_unlock(&dev->ww_memories.lock);
+            *ppData = NULL;
+            return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
+                             "failed to map memory BO handle %u",
+                             mem->bo->uapi_handle);
+         }
+
+         if (!hk_ww_begin_map(&mem->ww, &hk_win32_ww_ops, NULL, wc_ptr,
+                              ww_size)) {
+            /* Graceful fallback to direct WC mapping if VirtualAlloc fails.
+             * hk_ww_begin_map() has permanently disabled write-watch so later
+             * remaps stay on the direct path. */
+            hk_bo_update_ww_flags(dev, mem, false, false);
+            mem->map = wc_ptr;
+            mem->map_offset = offset;
+            mem->map_range = size;
+            *ppData = (uint8_t *)wc_ptr + offset;
+            simple_mtx_unlock(&dev->ww_memories.lock);
+            return VK_SUCCESS;
+         }
+
+         list_addtail(&mem->ww_link, &dev->ww_memories.list);
+         mem->ww_in_list = true;
+         p_atomic_inc(&dev->ww_memories.active_count);
+         mem->map = mem->ww.ptr;
+         mem->map_offset = offset;
+         mem->map_range = size;
+         *ppData = (uint8_t *)mem->ww.ptr + offset;
+         simple_mtx_unlock(&dev->ww_memories.lock);
+         return VK_SUCCESS;
+      }
+   }
+#endif
+
    /* Bound a placed mapping by the memory object, not the BO: the BO cache
     * may have handed us one up to twice as large, and the application has
     * reserved only mem->vk.size at this address.
@@ -1277,6 +1527,17 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
                        mem->bo->uapi_handle);
    }
 
+#ifdef _WIN32
+   /* Once mapped directly (e.g. via placed map or non-WW range), permanently
+    * disable write-watch and release any retained shadow so later remaps stay
+    * on the direct path rather than reusing a stale shadow buffer. */
+   if (mem->ww.eligible || mem->ww.ptr) {
+      simple_mtx_lock(&dev->ww_memories.lock);
+      hk_ww_disable(&mem->ww, &hk_win32_ww_ops, NULL);
+      simple_mtx_unlock(&dev->ww_memories.lock);
+   }
+#endif
+
    assert(!fixed_addr || mem->map == fixed_addr);
    mem->map_offset = offset;
    mem->map_range = size;
@@ -1295,6 +1556,39 @@ hk_UnmapMemory2KHR(VkDevice device,
       return VK_SUCCESS;
 
 #ifdef _WIN32
+   if (mem->ww.active) {
+      VK_FROM_HANDLE(hk_device, win_dev, device);
+      if (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) {
+         return vk_errorf(win_dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "VK_MEMORY_UNMAP_RESERVE_BIT_EXT unsupported");
+      }
+      simple_mtx_lock(&win_dev->ww_memories.lock);
+      if (mem->ww.active) {
+         /* hk_ww_end_map() -> hk_ww_flush() emits util_post_flush_fence()
+          * before mark_dirty(), bo_munmap(), and unlocking ww_memories.lock. */
+         (void)hk_ww_end_map(&mem->ww, &hk_win32_ww_ops, mem->bo,
+                             win_dev->ww_memories.addrs,
+                             win_dev->ww_memories.addrs ? 16384u : 0u,
+                             mem->bo ? mem->bo->size : 0);
+         if (mem->ww_in_list) {
+            list_del(&mem->ww_link);
+            mem->ww_in_list = false;
+            p_atomic_dec(&win_dev->ww_memories.active_count);
+         }
+         if (mem->bo != NULL && mem->bo->_map != NULL) {
+            win_dev->dev.ops.bo_munmap(&win_dev->dev, mem->bo);
+            mem->bo->_map = NULL;
+            mem->bo->_map_size = 0;
+         }
+         hk_bo_update_ww_flags(win_dev, mem, false, false);
+         mem->map = NULL;
+         mem->map_offset = 0;
+         mem->map_range = 0;
+      }
+      simple_mtx_unlock(&win_dev->ww_memories.lock);
+      return VK_SUCCESS;
+   }
+
    /* Drain this core's WC store buffer and record the unmapped range for a
     * one-shot UMA shadow sync before releasing the host mapping (once _map is
     * NULL, ambient cached_mappable_wc/wb no longer includes this BO). */
@@ -1409,6 +1703,13 @@ hk_FlushMappedMemoryRanges(VkDevice device, uint32_t memoryRangeCount,
          /* Bump generation AFTER cache clean completes so a concurrent submit
           * on another thread cannot commit this flush before the clean lands. */
          agx_d3dkmt_bo_flush_cpu_producer(&dev->dev, mem->bo);
+      } else if (mem->ww.active) {
+         /* hk_ww_flush() emits util_post_flush_fence() before mark_dirty()
+          * while holding dev->ww_memories.lock. */
+         simple_mtx_lock(&dev->ww_memories.lock);
+         if (mem->ww.active)
+            (void)hk_flush_ww_memory_locked(dev, mem);
+         simple_mtx_unlock(&dev->ww_memories.lock);
       } else {
          had_wc = true;
       }

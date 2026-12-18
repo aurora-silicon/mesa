@@ -1725,6 +1725,13 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->external_bos.counts = UTIL_DYNARRAY_INIT;
    dev->external_bos.list = UTIL_DYNARRAY_INIT;
 
+#ifdef _WIN32
+   simple_mtx_init(&dev->ww_memories.lock, mtx_plain);
+   list_inithead(&dev->ww_memories.list);
+   dev->ww_memories.addrs = malloc(16384u * sizeof(void *));
+   dev->ww_memories.active_count = 0;
+#endif
+
    /* Opt-in profiler; never fails device creation. */
    hk_frame_anatomy_init(dev);
    hk_compute_kick_init(dev, instance->drirc.misc.compute_kick_ms);
@@ -1869,6 +1876,12 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     * dev->vk.sync, which it finalizes. */
    hk_cmd_pending_finish(dev);
    simple_mtx_destroy(&dev->cmd_pending_lock);
+
+#ifdef _WIN32
+   free(dev->ww_memories.addrs);
+   dev->ww_memories.addrs = NULL;
+   simple_mtx_destroy(&dev->ww_memories.lock);
+#endif
 
    vk_device_finish(&dev->vk);
    hk_gpu_waits_finish(dev);

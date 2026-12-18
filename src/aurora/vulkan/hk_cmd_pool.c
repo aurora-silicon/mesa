@@ -1428,6 +1428,12 @@ hk_cmd_pending_begin(struct hk_device *dev, unsigned chunks,
    return VK_SUCCESS;
 }
 
+unsigned
+hk_cmd_pending_remaining(const struct hk_cmd_pending *p)
+{
+   return p && p->attempted < p->chunks ? p->chunks - p->attempted : 0;
+}
+
 uint32_t
 hk_cmd_pending_signal(struct hk_cmd_pending *p)
 {

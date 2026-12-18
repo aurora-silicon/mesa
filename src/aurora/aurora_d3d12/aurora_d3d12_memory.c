@@ -495,7 +495,12 @@ static void
 res_va_insert_locked(struct aurora_d3d12_device *dev,
                      struct aurora_d3d12_resource *res)
 {
-   if (!dev || !res || res->gpu_va == 0 || dev->res_va_overflow)
+   /* Only buffer resources have D3D12 GPU virtual addresses (GetGPUVirtualAddress
+    * is undefined/zero for textures). Keeping textures out of the VA registry
+    * prevents aliased placed textures on a shared heap (e.g. D3D12MA / transient
+    * frame-graph heaps) from shadowing placed buffers at overlapping VAs. */
+   if (!dev || !res || !res->is_buffer || !res->vk_buffer ||
+       res->gpu_va == 0 || dev->res_va_overflow)
       return;
    uint64_t start = res->gpu_va;
    uint64_t span = res_va_span_bytes(res);
@@ -550,8 +555,8 @@ static void
 res_va_remove_locked(struct aurora_d3d12_device *dev,
                      struct aurora_d3d12_resource *res)
 {
-   if (!dev || !res || res->gpu_va == 0 || dev->res_va_count == 0 ||
-       !dev->res_va_entries)
+   if (!dev || !res || !res->is_buffer || res->gpu_va == 0 ||
+       dev->res_va_count == 0 || !dev->res_va_entries)
       return;
    struct aurora_d3d12_va_entry *entries = dev->res_va_entries;
    uint64_t start = res->gpu_va;
@@ -693,9 +698,13 @@ aurora_d3d12_find_resource_by_va_locked(struct aurora_d3d12_device *dev,
       return NULL;
 
    struct aurora_d3d12_resource *found = NULL;
-   /* Prefer an exact/tighter match (important for aliased placed buffers in
-    * the same heap sharing overlapping or consecutive VA ranges). */
-   uint64_t best_span = UINT64_MAX;
+   /* Only match buffer resources backed by a VkBuffer. When aliased placed
+    * buffers overlap on the same heap, prefer an exact base-address match
+    * (start == gpu_va) over an interior offset, and break ties by larger
+    * remaining span so a smaller aliased buffer never truncates a larger one
+    * bound with VK_WHOLE_SIZE. */
+   bool best_exact = false;
+   uint64_t best_rem = 0;
    uint64_t best_off = 0;
 
    if (!dev->res_va_overflow && dev->res_va_entries) {
@@ -714,10 +723,16 @@ aurora_d3d12_find_resource_by_va_locked(struct aurora_d3d12_device *dev,
          if (entries[i].max_end <= gpu_va)
             break;
          if (gpu_va < entries[i].end) {
-            uint64_t span = entries[i].end - entries[i].start;
-            if (span < best_span) {
-               found = entries[i].res;
-               best_span = span;
+            struct aurora_d3d12_resource *r = entries[i].res;
+            if (!r || !r->is_buffer || !r->vk_buffer)
+               continue;
+            bool exact = (entries[i].start == gpu_va);
+            uint64_t rem = entries[i].end - gpu_va;
+            if (!found || (exact && !best_exact) ||
+                (exact == best_exact && rem > best_rem)) {
+               found = r;
+               best_exact = exact;
+               best_rem = rem;
                best_off = gpu_va - entries[i].start;
             }
          }
@@ -728,16 +743,25 @@ aurora_d3d12_find_resource_by_va_locked(struct aurora_d3d12_device *dev,
    }
 
    for (struct aurora_d3d12_resource *r = dev->res_list; r; r = r->next) {
-      if (r->gpu_va != 0 && gpu_va >= r->gpu_va) {
+      if (r->is_buffer && r->vk_buffer && r->gpu_va != 0 && gpu_va >= r->gpu_va) {
          uint64_t span = res_va_span_bytes(r);
-         if (gpu_va < r->gpu_va + span && span < best_span) {
-            found = r;
-            best_span = span;
-            if (out_offset)
-               *out_offset = gpu_va - r->gpu_va;
+         uint64_t end = (r->gpu_va <= UINT64_MAX - span)
+                           ? (r->gpu_va + span) : UINT64_MAX;
+         if (gpu_va < end) {
+            bool exact = (r->gpu_va == gpu_va);
+            uint64_t rem = end - gpu_va;
+            if (!found || (exact && !best_exact) ||
+                (exact == best_exact && rem > best_rem)) {
+               found = r;
+               best_exact = exact;
+               best_rem = rem;
+               best_off = gpu_va - r->gpu_va;
+            }
          }
       }
    }
+   if (found && out_offset)
+      *out_offset = best_off;
    return found;
 }
 
@@ -2249,9 +2273,10 @@ aurora_d3d12_flush_ww_heap_locked(struct aurora_d3d12_device *dev,
             mark_start = uat_off;
             mark_end = uat_end;
             have_mark = true;
-         } else if (uat_off <= mark_end + UINT64_C(0x10000)) {
-            /* Coalesce nearby UAT spans within the same upload heap (<= 64 KiB
-             * gap) to keep dirty range counts low without bloating copies. */
+         } else if (uat_off <= mark_end) {
+            /* Merge only contiguous or overlapping dirty 16 KiB UAT pages so
+             * scattered 4 KiB CPU writes do not pull clean intervening pages
+             * into slow uncached WC KMD shadow copies. */
             if (uat_end > mark_end)
                mark_end = uat_end;
          } else {

@@ -46,6 +46,8 @@ hk_files = files(
   'hk_device.h',
   'hk_device_memory.c',
   'hk_device_memory.h',
+  'hk_write_watch.c',
+  'hk_write_watch.h',
   'hk_memory_budget.c',
   'hk_memory_budget.h',
   'hk_host_alias.c',
@@ -274,6 +276,10 @@ if with_tests
 
   test('hk_memory_budget', executable('hk_memory_budget_test',
     files('tests/test-hk-memory-budget.c', 'hk_memory_budget.c'),
+    include_directories : include_directories('.')),
+    suite : ['asahi'])
+  test('hk_write_watch', executable('hk_write_watch_test',
+    files('tests/test-hk-write-watch.c', 'hk_write_watch.c'),
     include_directories : include_directories('.')),
     suite : ['asahi'])
   test('hk_host_alias', executable('hk_host_alias_test',

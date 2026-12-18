@@ -133,6 +133,9 @@ struct hk_image {
     * work reads what it holds only through an image.
     */
    bool swapchain_memory;
+   /** True when created as a WSI swapchain image with TRANSFER_DST-only usage
+    * before hk_image_init() augments TRANSFER_DST with COLOR_ATTACHMENT_BIT. */
+   bool wsi_transfer_dst_only;
 
    /* An AX03 import (hk_ax03.c): the planes' addresses point into this
     * driver-owned shadow, which a queue family acquire decodes into. */

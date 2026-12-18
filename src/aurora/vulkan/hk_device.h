@@ -706,6 +706,15 @@ struct hk_device {
       struct util_dynarray counts;
    } external_bos;
 
+#ifdef _WIN32
+   struct {
+      simple_mtx_t lock;
+      struct list_head list;
+      void **addrs;
+      uint32_t active_count;
+   } ww_memories;
+#endif
+
    /* Gen9/G17P lazy-decompressed COLOR_ATTACHMENT | STORAGE tracking. */
    struct hk_g17p_storage_dev_state g17p_storage_decomp;
 };

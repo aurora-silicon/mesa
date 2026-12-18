@@ -1795,6 +1795,9 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) ||
       vk_find_struct_const(pCreateInfo->pNext,
                            IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
+   image->wsi_transfer_dst_only =
+      image->swapchain_memory &&
+      image->vk.usage == VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
    if ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
