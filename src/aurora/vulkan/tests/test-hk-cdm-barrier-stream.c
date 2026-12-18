@@ -608,7 +608,7 @@ agx3_reset_cs_with_weak_barrier(struct fixture *f)
    f->cs.pending_ssbo_image_flush = false;
    f->cs.has_unflushed_xfer_write = false;
    f->cs.pending_xfer_visibility_flush = false;
-   f->cs.pending_xfer_visibility_flush = false;
+   f->cs.pending_xfer_requires_global_store = false;
    f->cs.app_dispatch_end = f->cs.current;
    f->cs.stats.cmds = 1;
    f->cs.stats.flushes = 0;
@@ -3379,9 +3379,6 @@ test_agx3_coherent_global_store_xfer_barrier_chip(enum agx_chip chip,
     *    COPY/TRANSFER_WRITE barriers keep weak 0x60000160 ordering (clearing
     *    app_dispatch_end) with 0 mid-stream flushes and 1 flush at close. */
    agx3_reset_cs_with_weak_barrier(&f);
-   f.cs.pending_xfer_visibility_flush = false;
-   f.cs.pending_xfer_requires_global_store = false;
-   f.cs.has_unflushed_xfer_write = false;
    f.cmd.state.cs.cdm_stream_has_images = false;
    for (unsigned i = 0; i < 16; ++i) {
       f.cmd.state.xfer_upload_recording = true;
@@ -3414,8 +3411,6 @@ test_agx3_coherent_global_store_xfer_barrier_chip(enum agx_chip chip,
     *    xfer_upload_recording=true, xfer_global_store_recording=false) MUST
     *    materialize pending_xfer_requires_global_store immediately. */
    agx3_reset_cs_with_weak_barrier(&f);
-   f.cs.pending_xfer_visibility_flush = false;
-   f.cs.pending_xfer_requires_global_store = false;
    f.cmd.state.cs.cdm_stream_has_images = false;
    hk_sync_note_xfer_write(&f.cmd, &f.cs);
    hk_CmdPipelineBarrier2(cb, &upload_dep);
@@ -3434,8 +3429,6 @@ test_agx3_coherent_global_store_xfer_barrier_chip(enum agx_chip chip,
    /* 3. Once cdm_stream_has_images is set (e.g. after a PBE write), the same
     *    upload_dep barrier MUST flush immediately instead of staying weak. */
    agx3_reset_cs_with_weak_barrier(&f);
-   f.cs.pending_xfer_visibility_flush = false;
-   f.cs.pending_xfer_requires_global_store = false;
    f.cmd.state.cs.cdm_stream_has_images = true;
    hk_sync_note_xfer_write(&f.cmd, &f.cs);
    hk_CmdPipelineBarrier2(cb, &upload_dep);
@@ -3446,8 +3439,6 @@ test_agx3_coherent_global_store_xfer_barrier_chip(enum agx_chip chip,
    /* 4. With active VA aliasing (alias_live > 0), upload_dep MUST flush. */
    p_atomic_set(&f.dev.alias_live, 1);
    agx3_reset_cs_with_weak_barrier(&f);
-   f.cs.pending_xfer_visibility_flush = false;
-   f.cs.pending_xfer_requires_global_store = false;
    f.cmd.state.cs.cdm_stream_has_images = false;
    hk_sync_note_xfer_write(&f.cmd, &f.cs);
    hk_CmdPipelineBarrier2(cb, &upload_dep);
@@ -3471,8 +3462,6 @@ test_agx3_coherent_global_store_xfer_barrier_chip(enum agx_chip chip,
       .pMemoryBarriers = &copy_raw_mb,
    };
    agx3_reset_cs_with_weak_barrier(&f);
-   f.cs.pending_xfer_visibility_flush = false;
-   f.cs.pending_xfer_requires_global_store = false;
    f.cmd.state.cs.cdm_stream_has_images = false;
    f.cmd.copy_pending.batch.count = 1;
    f.cmd.copy_pending.crossed_barrier = false;
@@ -3485,6 +3474,33 @@ test_agx3_coherent_global_store_xfer_barrier_chip(enum agx_chip chip,
    assert(f.cs.pending_xfer_requires_global_store);
    f.cmd.copy_pending.batch.count = 0;
    f.cmd.copy_pending.crossed_barrier = false;
+
+   /* 6. MEMORY_READ can stay weak between copies, but extending it to
+    * ALL_COMMANDS makes descriptors and indirect arguments visible too. */
+   agx3_reset_cs_with_weak_barrier(&f);
+   hk_sync_note_xfer_write(&f.cmd, &f.cs);
+   VkMemoryBarrier2 publish = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+   };
+   const VkDependencyInfo publish_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &publish,
+   };
+   hk_CmdPipelineBarrier2(cb, &publish_dep);
+   assert(f.cs.stats.flushes == 0);
+   assert(f.cs.pending_xfer_requires_global_store);
+
+   publish.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   hk_CmdPipelineBarrier2(cb, &publish_dep);
+   assert(f.cs.stats.flushes == 1);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(!f.cs.pending_xfer_visibility_flush);
+   assert(!f.cs.pending_xfer_requires_global_store);
 
    util_dynarray_fini(&f.cmd.alias_sites);
    fixture_fini(&f);

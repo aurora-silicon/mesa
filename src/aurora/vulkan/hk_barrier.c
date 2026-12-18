@@ -67,11 +67,13 @@ static const VkPipelineStageFlags2 vertex_stages =
    VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
    VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
 
-static const VkPipelineStageFlags2 external_stages =
-   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+static const VkPipelineStageFlags2 xfer_stages =
    VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
    VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |
    VK_PIPELINE_STAGE_2_CLEAR_BIT;
+
+static const VkPipelineStageFlags2 external_stages =
+   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | xfer_stages;
 
 static const VkAccessFlags2 attachment_access =
    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
@@ -611,10 +613,6 @@ barrier_entry_is_deferrable_xfer_visibility(VkPipelineStageFlags2 src_stage,
                                             VkAccessFlags2 dst_access,
                                             bool *has_xfer_vis)
 {
-   const VkPipelineStageFlags2 xfer_stages =
-      VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
-      VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
-      VK_PIPELINE_STAGE_2_RESOLVE_BIT;
    const VkPipelineStageFlags2 empty_src_stages =
       VK_PIPELINE_STAGE_2_NONE | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
    const VkPipelineStageFlags2 allowed_src_stages =
@@ -774,9 +772,7 @@ barrier_entry_is_coherent_xfer(VkPipelineStageFlags2 src_stage,
       VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
       VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT;
    const VkPipelineStageFlags2 xfer_src_stages =
-      VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
-      VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
-      VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      xfer_stages | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
    const VkAccessFlags2 xfer_src_access =
       VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
 
@@ -785,6 +781,13 @@ barrier_entry_is_coherent_xfer(VkPipelineStageFlags2 src_stage,
    if ((src_access & ~allowed_src_access) != 0 ||
        (dst_access & disallowed_dst_access))
       return false;
+
+   /* MEMORY_READ includes descriptor and indirect reads when their stages
+    * are in scope. Only a transfer-only destination limits it to reads
+    * covered by the coherent global-store path. */
+   if ((dst_access & VK_ACCESS_2_MEMORY_READ_BIT) && (dst_stage & ~xfer_stages))
+      return false;
+
    if ((src_stage & xfer_src_stages) && (src_access & xfer_src_access))
       *has_xfer_src = true;
    return true;

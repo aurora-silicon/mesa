@@ -1494,7 +1494,20 @@ test_deferrable_xfer_visibility(void)
    check("coherent_xfer: HOST src stage rejected",
          hk_dependency_is_coherent_xfer_barrier(&coh_dep), 0);
    xfer_all_mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-   xfer_all_mb.dstAccessMask |= VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+   xfer_all_mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   xfer_all_mb.dstAccessMask |= VK_ACCESS_2_MEMORY_READ_BIT;
+   check("coherent_xfer: generic reads include descriptor reads",
+         hk_dependency_is_coherent_xfer_barrier(&coh_dep), 0);
+   xfer_all_mb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT |
+                              VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   xfer_all_mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+   check("coherent_xfer: mixed copy and indirect reads rejected",
+         hk_dependency_is_coherent_xfer_barrier(&coh_dep), 0);
+   xfer_all_mb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+   check("coherent_xfer: generic reads at COPY stay transfer-only",
+         hk_dependency_is_coherent_xfer_barrier(&coh_dep), 1);
+   xfer_all_mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   xfer_all_mb.dstAccessMask = VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
    check("coherent_xfer: DESCRIPTOR_BUFFER_READ rejected",
          hk_dependency_is_coherent_xfer_barrier(&coh_dep), 0);
 }
