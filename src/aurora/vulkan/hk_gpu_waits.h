@@ -79,7 +79,7 @@ struct hk_queue;
 #define HK_GPU_WAIT_TAGS 32
 #define HK_SYNC_DONE_TAGS 32
 #define HK_SYNC_DONE_HIST 8
-#define HK_GPU_WAIT_TIMELINES 128
+#define HK_GPU_WAIT_TIMELINES 512
 #define HK_GPU_WAIT_TIMELINE_RECORDS 4
 
 /* Which signals of a submission its ordinals cover, for

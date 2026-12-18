@@ -44,6 +44,7 @@
 #include "hk_query_pool.h"
 #include "hk_sparse.h"
 #include "vk_enum_to_str.h"
+#include "vk_sync_dummy.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -572,6 +573,9 @@ hk_wait_host_or_gpu_internal(struct hk_device *dev,
    if (!sync)
       return false;
 
+   if (vk_sync_type_is_dummy(sync->type))
+      return true;
+
    if (hk_gpu_waits_is_gpu_submitted(dev, sync, wait->wait_value))
       return true;
 
@@ -727,16 +731,20 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
           submit->signal_count <= 8) {
          uint32_t wh[7], sh[8];
          uint64_t wp[7], sp[8];
+         uint32_t wcount = 0;
          bool ok = true;
          for (unsigned i = 0; i < submit->wait_count; ++i) {
+            if (vk_sync_type_is_dummy(submit->waits[i].sync->type))
+               continue;
             if (!vk_sync_type_is_drm_syncobj(submit->waits[i].sync->type)) {
                ok = false;
                break;
             }
-            wh[i] = vk_sync_as_drm_syncobj(submit->waits[i].sync)->syncobj;
-            wp[i] = (submit->waits[i].sync->flags & VK_SYNC_IS_TIMELINE)
-                       ? submit->waits[i].wait_value
-                       : 0;
+            wh[wcount] = vk_sync_as_drm_syncobj(submit->waits[i].sync)->syncobj;
+            wp[wcount] = (submit->waits[i].sync->flags & VK_SYNC_IS_TIMELINE)
+                            ? submit->waits[i].wait_value
+                            : 0;
+            wcount++;
          }
          for (unsigned i = 0; ok && i < submit->signal_count; ++i) {
             if (!vk_sync_type_is_drm_syncobj(submit->signals[i].sync->type)) {
@@ -752,7 +760,7 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
              agx_d3dkmt_async_empty_submit(
                 &dev->dev, p_atomic_read(&queue->drm.id),
                 queue->drm.syncobj, queue->drm.timeline_value,
-                wh, wp, submit->wait_count,
+                wh, wp, wcount,
                 sh, sp, submit->signal_count) == 0) {
             hk_gpu_waits_forget_signals(dev, submit->signal_count,
                                         submit->signals);
@@ -1157,10 +1165,11 @@ hk_apply_zls_depth_only(const struct agx_device *dev, const struct hk_cs *cs,
 
    /* Older Classic-submission (G15/G16) Linux kernels reject bit 0 even for
     * eligible passes unless DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY is advertised.
-    * Windows AppleAgxWddm (d3dkmt) passes ZLS_CONTROL bit 0 straight through. */
+    * Linux drm/asahi (4e93bc4b96) only admits ZLS_CONTROL bit 0 on G16G (and
+    * M5 G17S), never on G15 (G15G/G15S/G15C); mirror that on Windows D3DKMT. */
    if (agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
 #ifdef _WIN32
-       !dev->is_d3dkmt &&
+       !(dev->is_d3dkmt && dev->chip == AGX_CHIP_G16G) &&
 #endif
        !(dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY))
       return;
