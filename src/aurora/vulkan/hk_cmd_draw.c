@@ -398,6 +398,29 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
    hk_cmd_buffer_dirty_all(cmd);
 }
 
+/* Sets the render's attachment lists (struct hk_sync_att_list) for a pass
+ * begun with info. A continuation (pass merge, resume) keeps writing the
+ * earlier instance's attachments and is read by the earlier instance's
+ * draws: its lists join the previous ones. */
+static void
+hk_render_sync_atts(struct hk_rendering_state *render,
+                    const VkRenderingInfo *info, uint32_t layers,
+                    bool continuation)
+{
+   struct hk_sync_att_list written, excl;
+   bool exact;
+   hk_sync_atts_from_info(info, layers, &written, &excl, &exact);
+   if (!continuation) {
+      render->sync_atts_exact = exact;
+      render->sync_written_atts = written;
+      render->sync_excl_atts = excl;
+      return;
+   }
+   if (!exact || !hk_sync_att_list_union(&render->sync_written_atts, &written))
+      render->sync_atts_exact = false;
+   hk_sync_att_list_intersect(&render->sync_excl_atts, &excl);
+}
+
 static void
 hk_attachment_init(struct hk_attachment *att,
                    const VkRenderingAttachmentInfo *info)
@@ -3912,22 +3935,86 @@ hk_merge_render_iview(struct hk_rendering_state *render,
    }
 }
 
+static inline bool
+hk_layout_allows_shader_read(VkImageLayout layout, VkImageAspectFlags aspects)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+      return false;
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+      return aspects != VK_IMAGE_ASPECT_DEPTH_BIT;
+   case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+      return aspects != VK_IMAGE_ASPECT_STENCIL_BIT;
+   default:
+      return true;
+   }
+}
+
 static inline void
 hk_note_render_footprint(struct hk_cmd_buffer *cmd,
-                         const struct hk_image_view *view, VkRect2D area,
-                         uint32_t layers, bool preserve_layers,
-                         bool preserve_load)
+                         const struct hk_image_view *view,
+                         VkImageLayout layout, VkRect2D area, uint32_t layers,
+                         bool preserve_layers, bool preserve_load)
 {
    if (!view)
       return;
 
    const struct vk_image *image = view->vk.image;
+   const struct hk_image *hk_img = container_of(image, struct hk_image, vk);
    const uint32_t level = view->vk.base_mip_level;
    const uint32_t first_layer = view->vk.base_array_layer;
-   hk_sync_pass_footprint(cmd, image, level, first_layer, first_layer + layers,
-                          u_minify(image->extent.width, level),
-                          u_minify(image->extent.height, level), area,
-                          preserve_layers, preserve_load);
+   const VkImageCreateFlags sparse_flags =
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+   bool va_exact = !hk_img->swapchain_memory && !hk_img->ax03 &&
+                   !hk_img->disjoint && !image->external_handle_types &&
+                   image->tiling != VK_IMAGE_TILING_LINEAR &&
+                   image->image_type == VK_IMAGE_TYPE_2D &&
+                   view->vk.view_type != VK_IMAGE_VIEW_TYPE_3D &&
+                   !(image->create_flags & sparse_flags) &&
+                   hk_img->plane_count == 1 &&
+                   layers > 0 && layers <= view->vk.layer_count;
+   uint64_t lo = 0, hi = 0;
+   uint64_t sub_lo = 0, sub_hi = 0, meta_lo = 0, meta_hi = 0;
+   if (va_exact) {
+      const struct hk_image_plane *plane = &hk_img->planes[0];
+      struct hk_attachment_spans spans;
+      if (plane->va || plane->ax03.enabled || !plane->addr ||
+          !plane->layout.size_B ||
+          plane->layout.size_B > UINT64_MAX - plane->addr ||
+          !hk_attachment_plane_spans(&plane->layout, plane->addr, level, 1,
+                                     first_layer, layers, true, &spans) ||
+          spans.count == 0) {
+         va_exact = false;
+      } else {
+         lo = plane->addr;
+         hi = plane->addr + plane->layout.size_B;
+         sub_lo = spans.list[0].pointer;
+         sub_hi = sub_lo + spans.list[0].size;
+         if (spans.count > 1) {
+            meta_lo = spans.list[1].pointer;
+            meta_hi = meta_lo + spans.list[1].size;
+         }
+      }
+   }
+   const VkImageUsageFlags shader_read_usage =
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+   const bool aliased = (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
+   const bool war_eligible =
+      aliased || (image->usage & shader_read_usage) != 0;
+   hk_sync_pass_footprint_va_spans(
+      cmd, image, level, first_layer, first_layer + layers,
+      u_minify(image->extent.width, level),
+      u_minify(image->extent.height, level), area, preserve_layers,
+      preserve_load, va_exact, war_eligible,
+      aliased || hk_layout_allows_shader_read(layout, image->aspects),
+      va_exact ? lo : 0, va_exact ? hi : 0,
+      va_exact ? sub_lo : 0, va_exact ? sub_hi : 0,
+      va_exact ? meta_lo : 0, va_exact ? meta_hi : 0);
 }
 
 static void
@@ -5857,6 +5944,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
       cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
 
    hk_copy_rendering_state(render, prev);
+   hk_render_sync_atts(render, info, render->cr.layers, true);
    render->flags = info->flags;
    render->resumed_in_cb = false;
    render->active_color_mask = subset.active_color_mask;
@@ -6241,6 +6329,7 @@ hk_agx3_resume_suspended_pass(struct hk_cmd_buffer *cmd,
       cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
 
    hk_copy_rendering_state(render, prev);
+   hk_render_sync_atts(render, info, render->cr.layers, true);
    render->flags = hk_agx3_resumed_render_flags(prev->flags, info->flags);
    render->resumed_in_cb = true;
 
@@ -7436,10 +7525,11 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
             render->cr.color_compressed_mask |= BITFIELD_BIT(i);
       }
       hk_merge_render_iview(render, att->iview, false);
-      hk_note_render_footprint(cmd, att->iview, render->area, footprint_layers,
-                               preserve_layers,
+      hk_note_render_footprint(cmd, att->iview, att->layout, render->area,
+                               footprint_layers, preserve_layers,
                                att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
-      hk_note_render_footprint(cmd, att->resolve_iview, render->area,
+      hk_note_render_footprint(cmd, att->resolve_iview,
+                               VK_IMAGE_LAYOUT_GENERAL, render->area,
                                footprint_layers, preserve_layers, false);
    }
 
@@ -7467,12 +7557,14 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
 
    const struct hk_attachment *depth = &render->depth_att;
    const struct hk_attachment *stencil = &render->stencil_att;
-   hk_note_render_footprint(cmd, depth->iview, render->area, footprint_layers,
-                            preserve_layers,
+   hk_note_render_footprint(cmd, depth->iview, depth->layout, render->area,
+                            footprint_layers, preserve_layers,
                             depth->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
-   hk_note_render_footprint(cmd, stencil->iview, render->area, footprint_layers,
-                            preserve_layers,
+   hk_note_render_footprint(cmd, stencil->iview, stencil->layout, render->area,
+                            footprint_layers, preserve_layers,
                             stencil->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+   if (depth->resolve_iview || stencil->resolve_iview)
+      hk_sync_pass_footprint_inexact(cmd);
    hk_sync_pass_footprints_done(cmd);
 
    /* Infer for attachmentless. samples is inferred at draw-time. */
@@ -7965,6 +8057,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          }
       }
    }
+   hk_render_sync_atts(render, pRenderingInfo, layer_count, false);
    render->g17p_zls_elide_mask = 0;
    render->g17p_zls_elide_store_mask = 0;
    if (ds_precise && !(render->flags & VK_RENDERING_RESUMING_BIT)) {
@@ -13755,6 +13848,10 @@ static void
 hk_prelink_fast_linked(struct hk_device *dev, struct hk_shader *shader,
                        void *key)
 {
+   /* Imported code (hk_agx_import.c) takes no prolog or epilog. */
+   if (shader->info.agx_import)
+      return;
+
    const size_t key_size = hk_fast_link_key_size(shader->info.stage);
    uint32_t key_hash = 0;
    bool key_hash_valid = false;
@@ -19812,7 +19909,11 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
               !hw_vs->info.mesh.max_primitives ||
               hw_vs->info.mesh.max_primitives > 256 ||
               hw_vs->b.info.local_size > 32768 ||
-              hw_vs->b.info.has_preamble || object->b.info.has_preamble)) {
+              (hw_vs->b.info.has_preamble &&
+               !hk_g17p_native_cprog_qualified(&hw_vs->b.info)) ||
+              (hw_vs->b.info.preamble_scratch_size != 0 &&
+               !hw_vs->b.info.has_preamble) ||
+              object->b.info.has_preamble)) {
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
@@ -21517,6 +21618,19 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       return NULL;
    }
 
+   /* An imported shader (hk_agx_import.c) has only its main variant, and
+    * drawing with one is not supported yet: refuse the draw before anything
+    * links or launches a variant of it. */
+   const struct hk_api_shader *import_vs = gfx->shaders[MESA_SHADER_VERTEX];
+   const struct hk_api_shader *import_fs = gfx->shaders[MESA_SHADER_FRAGMENT];
+   if (unlikely((import_vs && import_vs->variants[0].info.agx_import) ||
+                (import_fs && import_fs->variants[0].info.agx_import))) {
+      mesa_loge("AGX import: draw refused: drawing with an imported shader "
+                "is not supported");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return NULL;
+   }
+
    if (unlikely(gfx->occlusion.pending_pool) &&
        !hk_ensure_occlusion_query_for_draw(cmd))
       return NULL;
@@ -23079,6 +23193,7 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->last_base_vertex = draw.indexed ? draw.index_bias : draw.start;
    fast->last_base_instance = draw.start_instance;
    desc->fast_sets_dirty = 0;
+   fast->arm_state = HK_AGX3_ARM_UNUSED;
    fast->valid = true;
 }
 
@@ -24347,6 +24462,7 @@ hk_agx3_fast_direct_draw_finish(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    cs->stats.calls++;
    cs->stats.cmds++;
+   cmd->state.gfx.direct_draw_fast.arm_state = HK_AGX3_ARM_USED;
    if (unlikely(hk_attachmentless_render(cs)))
       hk_note_attachmentless_draws(cmd, cs, 1);
    hk_upload_stat(cmd, draws, 1);
@@ -25008,7 +25124,9 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
 
       if (draw_id == 0 && !agx_is_indirect(draw.b) &&
           cmd->state.gfx.linked[MESA_SHADER_VERTEX] !=
-             cmd->state.gfx.direct_draw_fast.unsupported_linked_vs)
+             cmd->state.gfx.direct_draw_fast.unsupported_linked_vs &&
+          hk_agx3_direct_draw_fast_should_arm(
+             &cmd->state.gfx.direct_draw_fast))
          hk_agx3_arm_direct_draw_fast(cmd, cs, draw_id, draw, needs_idx_robust,
                                       geom, tess, adj);
    }
@@ -25035,6 +25153,14 @@ hk_g17p_fill_mesh_state(const struct hk_shader *hw_vs, uint64_t object_program,
    if (!agx_vdm_mesh_threadgroup_pack(mesh_dimensions, &mesh_threadgroup))
       return false;
 
+   uint32_t raw_mesh_template = 0;
+   if (hw_vs->b.info.has_preamble) {
+      if (!hk_g17p_native_cprog_qualified(&hw_vs->b.info))
+         return false;
+      if (!hk_g17p_mesh_cprog_template(&hw_vs->b.info, &raw_mesh_template))
+         return false;
+   }
+
    *state = (struct agx_vdm_mesh_state_info){
       .raw_prefix = {
          hw_vs->info.uvs.size | ((hw_vs->info.uvs.size + 1) << 8),
@@ -25044,7 +25170,7 @@ hk_g17p_fill_mesh_state(const struct hk_shader *hw_vs, uint64_t object_program,
       .object_pipeline = object_program,
       .mesh_pipeline = mesh_program,
       .raw_object_template = 0,
-      .raw_mesh_template = 0x40,
+      .raw_mesh_template = raw_mesh_template,
       .raw_tail = {
          0,
          ((hw_vs->info.mesh.max_primitives - 1) & 0x1ff) |

@@ -1128,6 +1128,9 @@ check_host_qreset_elision(void)
 
    /* Mixed CBs (attached timestamp, barrier tail, events, user dispatch). */
    init_pure_ts_qreset_cmd(cmd0, &oq_cs, &env.dev, &ts_pool, 0, 1);
+   cmd0->sync.att_barrier_vdm = &oq_cs;
+   assert(!hk_cmd_is_pure_ts_qreset(cmd0));
+   cmd0->sync.att_barrier_vdm = NULL;
    oq_cs.timestamp.end.handle = 42;
    assert(!hk_cmd_is_pure_ts_qreset(cmd0));
    oq_cs.timestamp.end.handle = 0;
@@ -5470,7 +5473,7 @@ main(int argc, char **argv)
     * queried-queue cache: retire 2 overlapping stamps per queue across 40
     * queues via drmSyncobjQuery and verify exactly 1 ioctl per queue. */
    reset_mock_syncobj();
-   struct hk_queue many_queues[40];
+   static struct hk_queue many_queues[40];
    for (unsigned q = 0; q < ARRAY_SIZE(many_queues); ++q) {
       const uint32_t handle = 10u + q;
       init_fake_queue(&many_queues[q], handle, 5);

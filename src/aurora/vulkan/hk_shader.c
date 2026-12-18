@@ -61,6 +61,7 @@
 #include "hk_instance.h"
 #include "hk_image.h"
 #include "hk_agx3_vdm_decode.h"
+#include "hk_agx_import.h"
 #include "libagx.h"
 #include "libagx_dgc.h"
 #include "nir.h"
@@ -5073,6 +5074,135 @@ g16_parse_invariant_bound(nir_def *bound, const struct set *loop_blocks,
    return true;
 }
 
+static bool
+g16_cond_implies_nonzero(nir_scalar cond, bool cond_true, nir_scalar target)
+{
+   cond = nir_scalar_chase_movs(cond);
+   while (nir_scalar_is_alu(cond) && nir_scalar_alu_op(cond) == nir_op_inot) {
+      cond = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+      cond_true = !cond_true;
+   }
+   if (!nir_scalar_is_alu(cond))
+      return false;
+
+   nir_op op = nir_scalar_alu_op(cond);
+   bool want_ne;
+   if (op == nir_op_ine)
+      want_ne = true;
+   else if (op == nir_op_ieq)
+      want_ne = false;
+   else
+      return false;
+
+   if (want_ne != cond_true)
+      return false;
+
+   nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+   nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1));
+   if (nir_scalar_is_const(a) && nir_scalar_as_uint(a) == 0 &&
+       nir_scalar_equal(b, target))
+      return true;
+   if (nir_scalar_is_const(b) && nir_scalar_as_uint(b) == 0 &&
+       nir_scalar_equal(a, target))
+      return true;
+   return false;
+}
+
+static bool
+g16_cf_list_always_jumps(struct exec_list *list)
+{
+   if (exec_list_is_empty(list))
+      return false;
+   nir_cf_node *last =
+      exec_node_data(nir_cf_node, exec_list_get_tail(list), node);
+   if (last->type != nir_cf_node_block)
+      return false;
+   return nir_block_ends_in_jump(nir_cf_node_as_block(last));
+}
+
+static bool
+g16_scalar_known_nonzero_at(nir_scalar s, nir_block *at_block, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_uint(s) != 0;
+   if (!depth || !at_block)
+      return false;
+
+   /* x & -x is nonzero iff x is nonzero. */
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iand) {
+      nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      if (nir_scalar_is_alu(b) && nir_scalar_alu_op(b) == nir_op_ineg &&
+          nir_scalar_equal(a, nir_scalar_chase_movs(
+                                 nir_scalar_chase_alu_src(b, 0))))
+         return g16_scalar_known_nonzero_at(a, at_block, depth - 1);
+      if (nir_scalar_is_alu(a) && nir_scalar_alu_op(a) == nir_op_ineg &&
+          nir_scalar_equal(b, nir_scalar_chase_movs(
+                                 nir_scalar_chase_alu_src(a, 0))))
+         return g16_scalar_known_nonzero_at(b, at_block, depth - 1);
+   }
+
+   /* Walk enclosing CF nodes and preceding sibling if-exits. */
+   nir_cf_node *cur = &at_block->cf_node;
+   while (cur && cur->parent) {
+      for (nir_cf_node *prev = nir_cf_node_prev(cur); prev;
+           prev = nir_cf_node_prev(prev)) {
+         if (prev->type != nir_cf_node_if)
+            continue;
+         nir_if *nif = nir_cf_node_as_if(prev);
+         nir_scalar cond = nir_scalar_resolved(nif->condition.ssa, 0);
+         if (g16_cf_list_always_jumps(&nif->then_list) &&
+             !g16_cf_list_always_jumps(&nif->else_list) &&
+             g16_cond_implies_nonzero(cond, false, s))
+            return true;
+         if (g16_cf_list_always_jumps(&nif->else_list) &&
+             !g16_cf_list_always_jumps(&nif->then_list) &&
+             g16_cond_implies_nonzero(cond, true, s))
+            return true;
+      }
+
+      nir_cf_node *parent = cur->parent;
+      if (parent->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(parent);
+         nir_scalar cond = nir_scalar_resolved(nif->condition.ssa, 0);
+         bool in_then = false;
+         foreach_list_typed(nir_cf_node, n, node, &nif->then_list) {
+            if (n == cur) {
+               in_then = true;
+               break;
+            }
+         }
+         if (g16_cond_implies_nonzero(cond, in_then, s))
+            return true;
+      }
+      cur = parent;
+   }
+
+   /* Loop-header phi whose every incoming edge proves the value nonzero. */
+   nir_instr *def_instr = nir_def_instr(s.def);
+   if (def_instr->type == nir_instr_type_phi &&
+       def_instr->block->cf_node.parent &&
+       def_instr->block->cf_node.parent->type == nir_cf_node_loop) {
+      nir_loop *loop = nir_cf_node_as_loop(def_instr->block->cf_node.parent);
+      if (def_instr->block == nir_loop_first_block(loop)) {
+         nir_phi_instr *phi = nir_instr_as_phi(def_instr);
+         bool all_nz = !exec_list_is_empty(&phi->srcs);
+         nir_foreach_phi_src(psrc, phi) {
+            nir_scalar pval = nir_scalar_resolved(psrc->src.ssa, s.comp);
+            if (!g16_scalar_known_nonzero_at(pval, psrc->pred, depth - 1)) {
+               all_nz = false;
+               break;
+            }
+         }
+         if (all_nz)
+            return true;
+      }
+   }
+
+   return false;
+}
+
 static uint64_t
 g16_u32_upper_bound(nir_shader *shader, struct hash_table *ranges,
                     nir_scalar s, unsigned depth)
@@ -5165,6 +5295,16 @@ g16_u32_upper_bound(nir_shader *shader, struct hash_table *ranges,
          unsigned w = nir_scalar_as_uint(bits);
          return w >= 32 ? UINT32_MAX : (w ? ((UINT64_C(1) << w) - 1) : 0);
       }
+      case nir_op_ufind_msb:
+      case nir_op_find_lsb: {
+         if (s.def->bit_size != 32)
+            break;
+         nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+         if (src.def->bit_size == 32 &&
+             g16_scalar_known_nonzero_at(src, nir_def_instr(s.def)->block, 3))
+            return 31;
+         return UINT32_MAX;
+      }
       case nir_op_bcsel: {
          uint64_t x = g16_u32_upper_bound(
             shader, ranges, nir_scalar_chase_alu_src(s, 1), depth - 1);
@@ -5197,30 +5337,39 @@ struct g16_scaled_term {
    bool is_amul;
 };
 
+/* Decompose a 32-bit byte offset into scaled variable terms plus a constant.
+ * Constant contributions accumulate modulo 2^32 (exact for iadd/amul/imul/ishl
+ * and disjoint ior); *const_wrapped records any 32-bit wrap so callers reject
+ * wrapping whenever *saw_uadd_sat is set. */
 static bool
 g16_collect_add_terms(nir_shader *shader, struct hash_table *ranges,
                       nir_scalar s, uint32_t scale, unsigned depth,
                       struct g16_scaled_term *terms, unsigned *count,
-                      uint64_t *const_sum)
+                      uint64_t *const_sum, bool *saw_uadd_sat,
+                      bool *const_wrapped)
 {
    if (nir_scalar_is_const(s)) {
-      uint64_t v = nir_scalar_as_uint(s);
+      uint64_t v = (uint32_t)nir_scalar_as_uint(s);
       if (v > UINT32_MAX / scale)
-         return false;
+         *const_wrapped = true;
       uint64_t sv = v * scale;
       if (*const_sum > UINT32_MAX - sv)
-         return false;
-      *const_sum += sv;
+         *const_wrapped = true;
+      *const_sum = (uint32_t)(*const_sum + sv);
       return true;
    }
    if (depth && (is_op(s, nir_op_iadd) ||
                  (scale == 1 && is_op(s, nir_op_uadd_sat)))) {
+      if (is_op(s, nir_op_uadd_sat))
+         *saw_uadd_sat = true;
       return g16_collect_add_terms(shader, ranges,
                                    nir_scalar_chase_alu_src(s, 0), scale,
-                                   depth - 1, terms, count, const_sum) &&
+                                   depth - 1, terms, count, const_sum,
+                                   saw_uadd_sat, const_wrapped) &&
              g16_collect_add_terms(shader, ranges,
                                    nir_scalar_chase_alu_src(s, 1), scale,
-                                   depth - 1, terms, count, const_sum);
+                                   depth - 1, terms, count, const_sum,
+                                   saw_uadd_sat, const_wrapped);
    }
    if (depth && is_op(s, nir_op_ior) && s.def->bit_size == 32) {
       nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
@@ -5237,10 +5386,12 @@ g16_collect_add_terms(nir_shader *shader, struct hash_table *ranges,
                       (UINT64_C(1) << bits)) {
                   return g16_collect_add_terms(shader, ranges, sh, scale,
                                                depth - 1, terms, count,
-                                               const_sum) &&
+                                               const_sum, saw_uadd_sat,
+                                               const_wrapped) &&
                          g16_collect_add_terms(shader, ranges, other, scale,
                                                depth - 1, terms, count,
-                                               const_sum);
+                                               const_sum, saw_uadd_sat,
+                                               const_wrapped);
                }
             }
          }
@@ -5282,11 +5433,16 @@ g16_collect_add_terms(nir_shader *shader, struct hash_table *ranges,
              is_op(base, nir_op_amul)) {
             unsigned saved_count = *count;
             uint64_t saved_const = *const_sum;
+            bool saved_sat = *saw_uadd_sat;
+            bool saved_wrap = *const_wrapped;
             if (g16_collect_add_terms(shader, ranges, base, new_scale,
-                                      depth - 1, terms, count, const_sum))
+                                      depth - 1, terms, count, const_sum,
+                                      saw_uadd_sat, const_wrapped))
                return true;
             *count = saved_count;
             *const_sum = saved_const;
+            *saw_uadd_sat = saved_sat;
+            *const_wrapped = saved_wrap;
          }
          if (*count >= 6)
             return false;
@@ -5353,9 +5509,12 @@ g16_extract_struct_load(nir_shader *shader, struct hash_table *ranges,
    struct g16_scaled_term terms[6];
    unsigned count = 0;
    uint64_t const_sum = 0;
+   bool saw_uadd_sat = false;
+   bool const_wrapped = false;
    if (!g16_collect_add_terms(shader, ranges, nir_scalar_resolved(offset, 0), 1,
-                              6, terms, &count, &const_sum) ||
-       count == 0)
+                              6, terms, &count, &const_sum, &saw_uadd_sat,
+                              &const_wrapped) ||
+       count == 0 || (saw_uadd_sat && const_wrapped))
       return false;
 
    int best = -1;
@@ -6501,6 +6660,16 @@ g16_build_ub64(nir_builder *b, nir_scalar s, struct g16_ub_ctx *ctx,
          }
          break;
       }
+      case nir_op_ufind_msb:
+      case nir_op_find_lsb: {
+         if (s.def->bit_size == 32) {
+            nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+            if (src.def->bit_size == 32 &&
+                g16_scalar_known_nonzero_at(src, nir_def_instr(s.def)->block, 3))
+               res = nir_imm_int64(b, 31);
+         }
+         break;
+      }
       case nir_op_bcsel: {
          nir_def *a = g16_build_ub64(b, nir_scalar_chase_alu_src(s, 1), ctx,
                                      depth + 1);
@@ -7550,7 +7719,8 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
       nir_builder lb = nir_builder_at(nir_before_instr(&cintr->instr));
 
       enum gl_access_qualifier access =
-         nir_intrinsic_access(cintr) | ACCESS_IN_BOUNDS;
+         (nir_intrinsic_access(cintr) & ~ACCESS_CAN_SPECULATE) |
+         ACCESS_IN_BOUNDS;
       const bool is_const =
          cintr->intrinsic == nir_intrinsic_load_global_constant_bounded;
       if (is_const)
@@ -12275,14 +12445,19 @@ hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
    const bool position_fetch =
       dev->vk.enabled_features.rayTracingPositionFetch &&
       dev->gen1_vertex_directory != NULL;
-   /* Every stage uses the 304 B/thread candidate layout. The compact
-    * 88 B/thread Profile 1 layout (agx3b_nir_ray_query_can_use_compact_scs)
-    * stays unselected until it passes on hardware: on J516s (G15S) the ray
-    * tracing pipeline cases that newly qualify for it (TraceRay flags 0,
-    * promoted to Opaque|SkipAABBs with an empty proceed loop), such as
-    * dEQP-VK.ray_tracing_pipeline.acceleration_structures.update.*, fail
-    * with image mismatches and no GPU fault. */
-   const bool candidates = dev->gen1_rq_candidates;
+   /* Compute dispatches own a dedicated CDM kick whose SCS layout can be
+    * selected per dispatch without sharing per-core SCS[0x600c] across
+    * concurrent draws. Graphics stages stay on the 304 B/thread candidate
+    * layout so mixed render passes never race on SCS[0x600c]. The compact
+    * 88 B/thread Profile 1 layout is used only on the chips it was
+    * qualified on. */
+   const enum agx_chip chip = dev->dev.chip;
+   const bool compact = dev->gen1_rq_instances &&
+      (chip == AGX_CHIP_G15S || chip == AGX_CHIP_G16G ||
+       chip == AGX_CHIP_G17P) &&
+      nir->info.stage == MESA_SHADER_COMPUTE &&
+      agx3b_nir_ray_query_can_use_compact_scs(nir, position_fetch);
+   const bool candidates = dev->gen1_rq_candidates && !compact;
    return (struct agx_gen1_ray_query_layout){
       .payload_uniform = candidates ? 118 : 124,
       .bvh_uniform = 96,
@@ -14266,7 +14441,7 @@ hk_shader_alias_bo_code(struct hk_shader *s)
 /* Report a failed executable-preamble upload, so the caller's error path
  * destroys the half-built shader instead of keeping one with preamble_addr
  * 0. */
-static VkResult
+VkResult
 hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
 {
    /* API vertex and evaluation shaders have a compute variant. A geometry
@@ -14331,7 +14506,7 @@ hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
 DERIVE_HASH_TABLE(hk_fast_link_key_vs);
 DERIVE_HASH_TABLE(hk_fast_link_key_fs);
 
-static VkResult
+VkResult
 hk_init_link_ht(struct hk_shader *shader, mesa_shader_stage sw_stage)
 {
    simple_mtx_init(&shader->linked.lock, mtx_plain);
@@ -15109,7 +15284,7 @@ hk_native_sample_shading_supported(const nir_shader *nir,
           (agx_chip_g17_m5(chip) && samples == 8);
 }
 
-static void
+void
 hk_g17p_vertex_compile_info_init(const struct hk_shader *shader,
                                  bool constant_program_allowed,
                                  struct hk_agx3_g17p_vertex_compile_info *info)
@@ -15483,6 +15658,92 @@ hk_g17p_compile_fs_cprog(nir_shader **nir, struct agx_shader_key *key,
       shader->g17p_mono_key.no_preamble = true;
       shader->g17p_mono_key.g17p_native_uniforms = false;
    }
+   return false;
+}
+
+/*
+ * Compile a native G17P mesh shader with a constant program (preamble) on a
+ * clone, keeping it only when it satisfies the bounded native CProg and VDM
+ * mesh TI template contract. Otherwise clear `shader->b`, leave `*nir`
+ * untouched, and let the caller fall back to compiling without a preamble
+ * (with uniform DMA still active).
+ */
+static bool
+hk_g17p_compile_mesh_cprog(nir_shader **nir, const struct agx_shader_key *key,
+                           struct hk_shader *shader)
+{
+   nir_shader *attempt = nir_shader_clone(NULL, *nir);
+   if (!attempt)
+      return false;
+
+   struct agx_shader_key cprog_key = *key;
+   cprog_key.no_preamble = false;
+   cprog_key.agx3_native_cprog = true;
+   cprog_key.g17p_native_uniforms = true;
+   cprog_key.agx3_cprog_require_qualified = true;
+   cprog_key.agx3_cprog_max_spill_B = AGX3_CPROG_MESH_STATIC_SPILL_MAX_B;
+   cprog_key.agx3_cprog_max_local_B = 32768;
+   cprog_key.agx3_cprog_reject_tex_state = true;
+
+   const char *declined = "compile";
+   if (agx_compile_shader_nir(attempt, &cprog_key, &shader->b)) {
+      const struct agx_shader_info *info = &shader->b.info;
+      uint32_t raw_mesh_template = 0;
+
+      if (!info->has_preamble)
+         declined = NULL;
+      else if (!hk_g17p_native_cprog_qualified(info))
+         declined = "cprog-shape";
+      else if (info->texture_state_count != 0 || info->uses_sampler_heap ||
+               (info->sampler_state_count != 0 &&
+                !(shader->info.agx3_indexed_sampler_valid &&
+                  info->sampler_state_count == 1)))
+         declined = "texture-state";
+      else if (info->uses_resource_info_query)
+         declined = "resource-info";
+      else if (info->local_size > 32768)
+         declined = "local-size";
+      else if (!hk_g17p_mesh_cprog_template(info, &raw_mesh_template))
+         declined = "vdm-template";
+      else
+         declined = NULL;
+
+      if (agx_get_compiler_debug() & AGX_DBG_SHADERDB) {
+         fprintf(stderr,
+                 "HK G17P MS CProg: %s%s preamble=%uB inputs=%u tps=%uB "
+                 "gprs=%u staging=%u uniforms=%u main=%uB tmpl=0x%x\n",
+                 declined ? "declined:"
+                 : info->has_preamble ? "admitted" : "none",
+                 declined ? declined : "",
+                 info->preamble_size, info->agx3_preamble_inputs.count,
+                 info->preamble_scratch_size, info->nr_preamble_gprs,
+                 info->agx3_preamble_staging_halfs, info->push_count,
+                 info->main_size, raw_mesh_template);
+      }
+
+      if (!declined) {
+         ralloc_free(*nir);
+         *nir = attempt;
+         return true;
+      }
+
+      mesa_logw("G17P mesh constant program not launchable (%s): "
+                "preamble=%uB tps=%uB inputs=%uB gprs=%u staging_known=%u "
+                "textures=%u samplers=%u; compiling without it",
+                declined, info->preamble_size, info->preamble_scratch_size,
+                info->agx3_preamble_inputs.storage_bytes,
+                info->nr_preamble_gprs, info->agx3_preamble_staging_known,
+                info->texture_state_count, info->sampler_state_count);
+      free(shader->b.binary);
+   } else {
+      if (agx_get_compiler_debug() & AGX_DBG_SHADERDB)
+         fprintf(stderr, "HK G17P MS CProg: declined:%s\n", declined);
+      mesa_logw("G17P mesh constant program failed to compile (%s); "
+                "compiling without it", agx_last_compile_refusal());
+   }
+
+   memset(&shader->b, 0, sizeof(shader->b));
+   ralloc_free(attempt);
    return false;
 }
 
@@ -17658,6 +17919,15 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       compiled = hk_g17p_compile_fs_cprog(
          &nir, &backend_key, shader,
          capture_g17p_preopt_mono ? &mono_blob : NULL);
+   if (!compiled && agx_chip_gen1_mesh(dev->dev.chip) &&
+       agx_dev_native_graphics_preamble(&dev->dev) &&
+       hw && sw_stage == MESA_SHADER_MESH &&
+       nir->info.stage == MESA_SHADER_MESH &&
+       !shader->info.agx3_gen1_fragment_rq) {
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      if (!nir->info.uses_resource_info_query)
+         compiled = hk_g17p_compile_mesh_cprog(&nir, &backend_key, shader);
+   }
    /* An M5 compute constant program can need a form the AGX3 packer does not
     * encode, such as a 16-bit uniform write beside a used uniform half.
     * Compile such a kernel without its constant program, as M5 runs the
@@ -17967,8 +18237,6 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
    return result;
 }
 
-static const struct vk_shader_ops hk_shader_ops;
-
 struct hk_shader *
 hk_g17p_layout_shader_create(struct hk_device *dev, const struct hk_shader *api,
                              struct agx_shader_part *part)
@@ -18102,6 +18370,7 @@ hk_shader_destroy(struct hk_device *dev, struct hk_shader *s,
       if (!s->code_is_bo_mapped)
          free((void *)s->code_ptr);
       free((void *)s->data_ptr);
+      free(s->agx_import);
       agx_bo_unreference(&dev->dev, s->bo);
    }
 
@@ -24839,8 +25108,9 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
 {
    struct hk_shader_info info;
    blob_copy_bytes(blob, &info, sizeof(info));
-   /* A short read leaves info as it was: use none of it. */
-   if (blob->overrun)
+   /* A short read leaves info as it was: use none of it. An import
+    * serializes as its record, never in this form. */
+   if (blob->overrun || info.agx_import)
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    const uint32_t root_descriptor_size = blob_read_uint32(blob);
    uint8_t mesh_primitive_comps[64] = {0}, mesh_vertex_comps[64] = {0};
@@ -26671,6 +26941,12 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
    const void *binary = blob->current;
    const size_t binary_size = bytes;
 
+   if (hk_agx_import_is_record(binary, binary_size)) {
+      blob->current = blob->end;
+      return hk_agx_import_deserialize(vk_dev, binary, binary_size,
+                                       binary_version, pAllocator, shader_out);
+   }
+
    /* This callback is used by both standalone shader-binary import and the
     * pipeline cache.  Only the former has a vk_shader_bin_header immediately
     * before blob->current.  Compare the exact driver payload for cache hits;
@@ -26838,6 +27114,13 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
 {
    struct hk_api_shader *obj =
       container_of(vk_shader, struct hk_api_shader, vk);
+
+   /* An import serializes as its record, which imports it again. */
+   const struct hk_agx_import_data *import = obj->variants[0].agx_import;
+   if (import) {
+      blob_write_bytes(blob, import->record, import->size);
+      return !blob->out_of_memory;
+   }
 
    const struct hk_fs_sample_source *src = obj->sample_source;
    bool mono = false;
@@ -27266,7 +27549,7 @@ hk_shader_get_executable_internal_representations(
    return incomplete_text ? VK_INCOMPLETE : vk_outarray_status(&out);
 }
 
-static const struct vk_shader_ops hk_shader_ops = {
+const struct vk_shader_ops hk_shader_ops = {
    .destroy = hk_api_shader_destroy,
    .serialize = hk_api_shader_serialize,
    .get_executable_properties = hk_shader_get_executable_properties,
