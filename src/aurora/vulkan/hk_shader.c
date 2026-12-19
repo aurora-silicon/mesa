@@ -751,7 +751,8 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
       ((struct hk_physical_device *)vk_pdev)->dev.chip;
    if (agx_chip_isa_encoding(const_chip) == AGX_ISA_ENCODING_AGX2 ||
        agx_chip_agx3_path(const_chip)) {
-      if (nir->info.stage == MESA_SHADER_COMPUTE) {
+      if (nir->info.stage == MESA_SHADER_COMPUTE ||
+          nir->info.stage == MESA_SHADER_MESH) {
          NIR_PASS(_, nir, nir_opt_large_constants, NULL, 32);
       } else if ((nir->info.stage == MESA_SHADER_VERTEX ||
                   nir->info.stage == MESA_SHADER_FRAGMENT) &&
@@ -12539,6 +12540,8 @@ hk_late_desc_lazy_twins_enabled(const struct hk_device *dev,
    case MESA_SHADER_VERTEX:
       return (next_stage_mask & (BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |
                                  BITFIELD_BIT(MESA_SHADER_GEOMETRY))) == 0;
+   case MESA_SHADER_MESH:
+      return agx_chip_gen1_mesh(dev->dev.chip);
    default:
       return false;
    }
@@ -13553,6 +13556,60 @@ hk_lower_float64_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+static bool
+hk_lower_mesh_compact_inner_indirect_cb(nir_builder *b,
+                                        nir_intrinsic_instr *intr,
+                                        UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_deref &&
+       intr->intrinsic != nir_intrinsic_load_deref)
+      return false;
+
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!deref || !nir_deref_mode_is(deref, nir_var_shader_out))
+      return false;
+
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   if (!var || !var->data.compact || !nir_is_arrayed_io(var, MESA_SHADER_MESH))
+      return false;
+
+   nir_deref_path path;
+   nir_deref_path_init(&path, deref, NULL);
+   bool progress = false;
+   if (path.path[0] && path.path[1] && path.path[2] && !path.path[3] &&
+       path.path[1]->deref_type == nir_deref_type_array &&
+       path.path[2]->deref_type == nir_deref_type_array &&
+       !nir_src_is_const(path.path[2]->arr.index)) {
+      unsigned len = glsl_get_length(path.path[1]->type);
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_deref_instr *outer = path.path[1];
+      nir_def *idx = path.path[2]->arr.index.ssa;
+      nir_def *res =
+         intr->intrinsic == nir_intrinsic_load_deref
+            ? nir_undef(b, intr->def.num_components, intr->def.bit_size)
+            : NULL;
+      for (unsigned k = 0; k < len; ++k) {
+         nir_push_if(b, nir_ieq_imm(b, idx, k));
+         nir_deref_instr *elem = nir_build_deref_array_imm(b, outer, k);
+         if (intr->intrinsic == nir_intrinsic_store_deref) {
+            nir_store_deref(b, elem, intr->src[1].ssa,
+                            nir_intrinsic_write_mask(intr));
+            nir_pop_if(b, NULL);
+         } else {
+            nir_def *val = nir_load_deref(b, elem);
+            nir_pop_if(b, NULL);
+            res = nir_if_phi(b, val, res);
+         }
+      }
+      if (res)
+         nir_def_rewrite_uses(&intr->def, res);
+      nir_instr_remove(&intr->instr);
+      progress = true;
+   }
+   nir_deref_path_finish(&path);
+   return progress;
+}
+
 static void
 hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                 const struct vk_pipeline_robustness_state *rs,
@@ -14147,14 +14204,22 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     * write such as gl_MeshVerticesEXT[i].gl_Position.y reaches here as an
     * array deref of a vector, which nir_lower_io would store to component
     * 0. Turn those into masked vector accesses first. */
-   if (nir->info.stage == MESA_SHADER_MESH)
+   if (nir->info.stage == MESA_SHADER_MESH) {
+      /* support_indirect_outputs includes MESA_SHADER_MESH so the outer
+       * per-vertex [max_vertices] index on compact outputs (gl_ClipDistance,
+       * gl_CullDistance) stays dynamic instead of becoming a 128-way if-else
+       * tree. If the inner compact index [0..7] is itself dynamic, lower only
+       * that inner index while keeping the outer vertex index dynamic. */
+      NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
+               hk_lower_mesh_compact_inner_indirect_cb, nir_metadata_none,
+               NULL);
       NIR_PASS(_, nir, nir_lower_array_deref_of_vec,
                nir_var_shader_out, NULL,
                nir_lower_direct_array_deref_of_vec_load |
                nir_lower_indirect_array_deref_of_vec_load |
                nir_lower_direct_array_deref_of_vec_store |
                nir_lower_indirect_array_deref_of_vec_store);
-   else if (nir->info.stage == MESA_SHADER_FRAGMENT)
+   } else if (nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, nir_lower_array_deref_of_vec,
                nir_var_shader_in, NULL,
                nir_lower_direct_array_deref_of_vec_load |

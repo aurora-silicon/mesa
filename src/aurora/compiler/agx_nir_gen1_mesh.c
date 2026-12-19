@@ -1140,78 +1140,208 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
                   .memory_modes = nir_var_mem_global);
    }
    if (cull) {
-      /* Drop culled primitives before the export, as on M5: one lane moves
-       * the index bytes and per-primitive records of every kept primitive
-       * down, in API order, and stores the new primitive count. A primitive
-       * is culled by gl_CullPrimitiveEXT, or when all its vertices have a
-       * negative value in the same cull distance. */
+      /* Drop culled primitives before the export, as on M5: move the index
+       * bytes and per-primitive records of every kept primitive down, in API
+       * order, and store the new primitive count. A primitive is culled by
+       * gl_CullPrimitiveEXT, or when all its vertices have a negative value
+       * in the same cull distance. */
       const unsigned corners = layout.prim_vertices;
       nir_def *storage = varyings->primitive_stride_B
          ? nir_pack_64_2x32(&b, nir_load_mesh_primitive_storage_agx(&b)) : NULL;
-      nir_variable *jv = nir_local_variable_create(impl, glsl_uint_type(), "cull_j");
-      nir_variable *kv = nir_local_variable_create(impl, glsl_uint_type(), "cull_k");
-      nir_push_if(&b, nir_ieq_imm(&b, nir_load_subgroup_invocation(&b), 0));
-      nir_store_var(&b, jv, nir_imm_int(&b, 0), 1);
-      nir_store_var(&b, kv, nir_imm_int(&b, 0), 1);
-      nir_def *count = nir_umin(&b, nir_u2u32(&b, nir_load_shared(&b, 1, 16,
-         nir_imm_int(&b, layout.primitive_count), .align_mul = 2)),
-         nir_imm_int(&b, max_primitives));
-      nir_push_loop(&b);
-      {
-         nir_def *j = nir_load_var(&b, jv);
-         nir_break_if(&b, nir_uge(&b, j, count));
-         nir_def *index[3];
-         for (unsigned c = 0; c < corners; ++c) {
-            index[c] = nir_load_shared(&b, 1, 8, nir_iadd_imm(&b,
-               nir_imul_imm(&b, j, corners), layout.output_base + c), .align_mul = 1);
-         }
-         nir_def *culled = varyings->cull_primitive
-            ? nir_ine_imm(&b, nir_load_shared(&b, 1, 8,
-                 nir_iadd_imm(&b, j, layout.cull), .align_mul = 1), 0)
-            : nir_imm_false(&b);
-         for (unsigned d = clip_size; d < clip_size + cull_size; ++d) {
-            const unsigned plane =
-               varyings->first[VARYING_SLOT_CLIP_DIST0 + d / 4] + d % 4;
-            nir_def *outside = nir_imm_true(&b);
-            for (unsigned c = 0; c < corners; ++c) {
-               nir_def *value = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b,
-                  nir_imul_imm(&b, nir_u2u32(&b, index[c]), 4),
-                  arena_offset(&layout, plane)), .align_mul = 4);
-               outside = nir_iand(&b, outside, nir_flt_imm(&b, value, 0.0));
-            }
-            culled = nir_ior(&b, culled, outside);
-         }
-         nir_push_if(&b, nir_inot(&b, culled));
+      const unsigned prim_words = storage ? (varyings->primitive_stride_B / 4) : 0;
+      if (physical_threads >= 32 && prim_words <= 8) {
+         /* 32-lane subgroup-parallel compaction in API order. All 32 lanes of
+          * subgroup 0 read batch [base, base+32) before any lane writes
+          * [k_base, k_base+popcnt), avoiding RAW/WAR overlap because k <= j
+          * and k_base + popcnt <= base + 32. */
+         nir_def *lane = nir_load_subgroup_invocation(&b);
+         nir_def *lt_mask =
+            nir_inot(&b, nir_ishl(&b, nir_imm_int(&b, ~0u), lane));
+         nir_variable *basev =
+            nir_local_variable_create(impl, glsl_uint_type(), "cull_base");
+         nir_variable *kv =
+            nir_local_variable_create(impl, glsl_uint_type(), "cull_k");
+         nir_variable *idx_v[3] = {NULL, NULL, NULL};
+         for (unsigned c = 0; c < corners; ++c)
+            idx_v[c] = nir_local_variable_create(impl, glsl_uint_type(), "cull_idx");
+         nir_variable *lv_v = layout.lv_words
+            ? nir_local_variable_create(impl, glsl_uint_type(), "cull_lv") : NULL;
+         nir_variable *pw_v[8] = {NULL};
+         for (unsigned w = 0; w < prim_words; ++w)
+            pw_v[w] = nir_local_variable_create(impl, glsl_uint_type(), "cull_pw");
+         nir_variable *keep_v =
+            nir_local_variable_create(impl, glsl_bool_type(), "cull_keep");
+
+         nir_store_var(&b, basev, nir_imm_int(&b, 0), 1);
+         nir_store_var(&b, kv, nir_imm_int(&b, 0), 1);
+         nir_def *count = nir_umin(&b, nir_u2u32(&b, nir_load_shared(&b, 1, 16,
+            nir_imm_int(&b, layout.primitive_count), .align_mul = 2)),
+            nir_imm_int(&b, max_primitives));
+         nir_push_loop(&b);
          {
-            nir_def *k = nir_load_var(&b, kv);
-            for (unsigned c = 0; c < corners; ++c) {
-               nir_store_shared(&b, index[c], nir_iadd_imm(&b,
-                  nir_imul_imm(&b, k, corners), layout.output_base + c),
-                  .write_mask = 1, .align_mul = 1);
+            nir_def *base = nir_load_var(&b, basev);
+            nir_break_if(&b, nir_uge(&b, base, count));
+            nir_def *j = nir_iadd(&b, base, lane);
+            nir_def *in_bounds = nir_ult(&b, j, count);
+            nir_store_var(&b, keep_v, nir_imm_false(&b), 1);
+
+            nir_push_if(&b, in_bounds);
+            {
+               nir_def *index[3];
+               for (unsigned c = 0; c < corners; ++c) {
+                  index[c] = nir_u2u32(&b, nir_load_shared(&b, 1, 8, nir_iadd_imm(&b,
+                     nir_imul_imm(&b, j, corners), layout.output_base + c), .align_mul = 1));
+                  nir_store_var(&b, idx_v[c], index[c], 1);
+               }
+               nir_def *culled = varyings->cull_primitive
+                  ? nir_ine_imm(&b, nir_load_shared(&b, 1, 8,
+                       nir_iadd_imm(&b, j, layout.cull), .align_mul = 1), 0)
+                  : nir_imm_false(&b);
+               for (unsigned d = clip_size; d < clip_size + cull_size; ++d) {
+                  const unsigned plane =
+                     varyings->first[VARYING_SLOT_CLIP_DIST0 + d / 4] + d % 4;
+                  nir_def *outside = nir_imm_true(&b);
+                  for (unsigned c = 0; c < corners; ++c) {
+                     nir_def *value = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b,
+                        nir_imul_imm(&b, index[c], 4),
+                        arena_offset(&layout, plane)), .align_mul = 4);
+                     outside = nir_iand(&b, outside, nir_flt_imm(&b, value, 0.0));
+                  }
+                  culled = nir_ior(&b, culled, outside);
+               }
+               nir_def *keep_in = nir_inot(&b, culled);
+               nir_store_var(&b, keep_v, keep_in, 1);
+               if (lv_v || prim_words) {
+                  nir_push_if(&b, keep_in);
+                  {
+                     if (lv_v) {
+                        nir_store_var(&b, lv_v, nir_load_shared(&b, 1, 32,
+                           nir_iadd_imm(&b, nir_imul_imm(&b, j, 4), layout.lv_words),
+                           .align_mul = 4), 1);
+                     }
+                     for (unsigned w = 0; w < prim_words; ++w) {
+                        nir_def *from = nir_iadd(&b, storage, nir_u2u64(&b,
+                           nir_iadd_imm(&b, nir_imul_imm(&b, j, varyings->primitive_stride_B),
+                                        4 * w)));
+                        nir_store_var(&b, pw_v[w],
+                           nir_load_global(&b, 1, 32, from, .align_mul = 4), 1);
+                     }
+                  }
+                  nir_pop_if(&b, NULL);
+               }
             }
-            if (layout.lv_words) {
-               nir_store_shared(&b, nir_load_shared(&b, 1, 32, nir_iadd_imm(&b,
-                     nir_imul_imm(&b, j, 4), layout.lv_words), .align_mul = 4),
-                  nir_iadd_imm(&b, nir_imul_imm(&b, k, 4), layout.lv_words),
-                  .write_mask = 1, .align_mul = 4);
+            nir_pop_if(&b, NULL);
+
+            nir_def *keep = nir_load_var(&b, keep_v);
+            nir_def *mask = nir_ballot(&b, 1, 32, keep);
+            nir_def *k_base = nir_load_var(&b, kv);
+            nir_def *rank = nir_bit_count(&b, nir_iand(&b, mask, lt_mask));
+            nir_def *k = nir_iadd(&b, k_base, rank);
+
+            nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP,
+                        .memory_scope = SCOPE_SUBGROUP,
+                        .memory_semantics = NIR_MEMORY_ACQ_REL,
+                        .memory_modes = nir_var_mem_shared |
+                                        (prim_words ? nir_var_mem_global : 0));
+
+            /* Skip redundant stores when no earlier primitive was culled (k == j). */
+            nir_push_if(&b, nir_iand(&b, keep, nir_ine(&b, k, j)));
+            {
+               for (unsigned c = 0; c < corners; ++c) {
+                  nir_store_shared(&b, nir_u2u8(&b, nir_load_var(&b, idx_v[c])),
+                     nir_iadd_imm(&b, nir_imul_imm(&b, k, corners),
+                                  layout.output_base + c),
+                     .write_mask = 1, .align_mul = 1);
+               }
+               if (lv_v) {
+                  nir_store_shared(&b, nir_load_var(&b, lv_v),
+                     nir_iadd_imm(&b, nir_imul_imm(&b, k, 4), layout.lv_words),
+                     .write_mask = 1, .align_mul = 4);
+               }
+               for (unsigned w = 0; w < prim_words; ++w) {
+                  nir_def *to = nir_iadd(&b, storage, nir_u2u64(&b,
+                     nir_iadd_imm(&b, nir_imul_imm(&b, k, varyings->primitive_stride_B),
+                                  4 * w)));
+                  nir_store_global(&b, nir_load_var(&b, pw_v[w]), to,
+                                   .write_mask = 1, .align_mul = 4);
+               }
             }
-            for (unsigned w = 0; storage && w < varyings->primitive_stride_B / 4; ++w) {
-               nir_def *from = nir_iadd(&b, storage, nir_u2u64(&b,
-                  nir_iadd_imm(&b, nir_imul_imm(&b, j, varyings->primitive_stride_B), 4 * w)));
-               nir_def *to = nir_iadd(&b, storage, nir_u2u64(&b,
-                  nir_iadd_imm(&b, nir_imul_imm(&b, k, varyings->primitive_stride_B), 4 * w)));
-               nir_store_global(&b, nir_load_global(&b, 1, 32, from, .align_mul = 4),
-                                to, .write_mask = 1, .align_mul = 4);
-            }
-            nir_store_var(&b, kv, nir_iadd_imm(&b, k, 1), 1);
+            nir_pop_if(&b, NULL);
+
+            nir_store_var(&b, kv, nir_iadd(&b, k_base, nir_bit_count(&b, mask)), 1);
+            nir_store_var(&b, basev, nir_iadd_imm(&b, base, 32), 1);
          }
+         nir_pop_loop(&b, NULL);
+         nir_push_if(&b, nir_ieq_imm(&b, lane, 0));
+         nir_store_shared(&b, nir_u2u16(&b, nir_load_var(&b, kv)),
+            nir_imm_int(&b, layout.primitive_count), .write_mask = 1, .align_mul = 2);
          nir_pop_if(&b, NULL);
-         nir_store_var(&b, jv, nir_iadd_imm(&b, j, 1), 1);
+      } else {
+         nir_variable *jv = nir_local_variable_create(impl, glsl_uint_type(), "cull_j");
+         nir_variable *kv = nir_local_variable_create(impl, glsl_uint_type(), "cull_k");
+         nir_push_if(&b, nir_ieq_imm(&b, nir_load_subgroup_invocation(&b), 0));
+         nir_store_var(&b, jv, nir_imm_int(&b, 0), 1);
+         nir_store_var(&b, kv, nir_imm_int(&b, 0), 1);
+         nir_def *count = nir_umin(&b, nir_u2u32(&b, nir_load_shared(&b, 1, 16,
+            nir_imm_int(&b, layout.primitive_count), .align_mul = 2)),
+            nir_imm_int(&b, max_primitives));
+         nir_push_loop(&b);
+         {
+            nir_def *j = nir_load_var(&b, jv);
+            nir_break_if(&b, nir_uge(&b, j, count));
+            nir_def *index[3];
+            for (unsigned c = 0; c < corners; ++c) {
+               index[c] = nir_load_shared(&b, 1, 8, nir_iadd_imm(&b,
+                  nir_imul_imm(&b, j, corners), layout.output_base + c), .align_mul = 1);
+            }
+            nir_def *culled = varyings->cull_primitive
+               ? nir_ine_imm(&b, nir_load_shared(&b, 1, 8,
+                    nir_iadd_imm(&b, j, layout.cull), .align_mul = 1), 0)
+               : nir_imm_false(&b);
+            for (unsigned d = clip_size; d < clip_size + cull_size; ++d) {
+               const unsigned plane =
+                  varyings->first[VARYING_SLOT_CLIP_DIST0 + d / 4] + d % 4;
+               nir_def *outside = nir_imm_true(&b);
+               for (unsigned c = 0; c < corners; ++c) {
+                  nir_def *value = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b,
+                     nir_imul_imm(&b, nir_u2u32(&b, index[c]), 4),
+                     arena_offset(&layout, plane)), .align_mul = 4);
+                  outside = nir_iand(&b, outside, nir_flt_imm(&b, value, 0.0));
+               }
+               culled = nir_ior(&b, culled, outside);
+            }
+            nir_push_if(&b, nir_inot(&b, culled));
+            {
+               nir_def *k = nir_load_var(&b, kv);
+               for (unsigned c = 0; c < corners; ++c) {
+                  nir_store_shared(&b, index[c], nir_iadd_imm(&b,
+                     nir_imul_imm(&b, k, corners), layout.output_base + c),
+                     .write_mask = 1, .align_mul = 1);
+               }
+               if (layout.lv_words) {
+                  nir_store_shared(&b, nir_load_shared(&b, 1, 32, nir_iadd_imm(&b,
+                        nir_imul_imm(&b, j, 4), layout.lv_words), .align_mul = 4),
+                     nir_iadd_imm(&b, nir_imul_imm(&b, k, 4), layout.lv_words),
+                     .write_mask = 1, .align_mul = 4);
+               }
+               for (unsigned w = 0; storage && w < varyings->primitive_stride_B / 4; ++w) {
+                  nir_def *from = nir_iadd(&b, storage, nir_u2u64(&b,
+                     nir_iadd_imm(&b, nir_imul_imm(&b, j, varyings->primitive_stride_B), 4 * w)));
+                  nir_def *to = nir_iadd(&b, storage, nir_u2u64(&b,
+                     nir_iadd_imm(&b, nir_imul_imm(&b, k, varyings->primitive_stride_B), 4 * w)));
+                  nir_store_global(&b, nir_load_global(&b, 1, 32, from, .align_mul = 4),
+                                   to, .write_mask = 1, .align_mul = 4);
+               }
+               nir_store_var(&b, kv, nir_iadd_imm(&b, k, 1), 1);
+            }
+            nir_pop_if(&b, NULL);
+            nir_store_var(&b, jv, nir_iadd_imm(&b, j, 1), 1);
+         }
+         nir_pop_loop(&b, NULL);
+         nir_store_shared(&b, nir_u2u16(&b, nir_load_var(&b, kv)),
+            nir_imm_int(&b, layout.primitive_count), .write_mask = 1, .align_mul = 2);
+         nir_pop_if(&b, NULL);
       }
-      nir_pop_loop(&b, NULL);
-      nir_store_shared(&b, nir_u2u16(&b, nir_load_var(&b, kv)),
-         nir_imm_int(&b, layout.primitive_count), .write_mask = 1, .align_mul = 2);
-      nir_pop_if(&b, NULL);
       nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
                   .memory_semantics = NIR_MEMORY_ACQ_REL,
                   .memory_modes = nir_var_mem_shared | nir_var_mem_global);

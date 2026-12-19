@@ -619,6 +619,9 @@ hk_lazy_twin_patch_build_root(
       }
       if (const_va)
          copy.draw.vs_constant_data_addr = const_va;
+   } else if (stage == MESA_SHADER_MESH) {
+      if (const_va)
+         copy.draw.vs_constant_data_addr = const_va;
    } else if (stage == MESA_SHADER_FRAGMENT) {
       if (site->fs.blend_cpu)
          memcpy(copy.draw.blend_constant, site->fs.blend_cpu,
@@ -9913,6 +9916,7 @@ hk_lazy_twin_upload_agx3_graphics_program(
    if (s->info.agx3_combined_sampler_valid)
       return 0;
    const bool fragment = s->info.stage == MESA_SHADER_FRAGMENT;
+   const bool mesh = s->info.stage == MESA_SHADER_MESH;
    const bool native_spills =
       fragment && agx_tilebuffer_spills(&site->fs.tilebuffer);
    const unsigned root_uniform = s->info.agx3_root_uniform;
@@ -9923,7 +9927,7 @@ hk_lazy_twin_upload_agx3_graphics_program(
    struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    size_t count = 0;
 
-   if (!fragment) {
+   if (!fragment && !mesh) {
       const unsigned nr_attribs = DIV_ROUND_UP(
          BITSET_LAST_BIT(s->info.vs.attrib_components_read), 4);
       const unsigned uniform_base =
@@ -9974,7 +9978,7 @@ hk_lazy_twin_upload_agx3_graphics_program(
             .address = site->vs.draw_id_ptr,
          };
       }
-   } else {
+   } else if (fragment) {
       if (native_spills) {
          if (!site->fs.spilled_rt_descs_gpu || !linked->g17p_emrt_heap_base)
             return 0;
@@ -10061,7 +10065,8 @@ hk_lazy_twin_upload_agx3_graphics_program(
       .uniform_range_count = count,
       .shader_binary_size = linked->b.size,
       .scratch_size =
-         MAX2(linked->b.scratch_size, linked->b.agx3_spectpr_scratch_size),
+         MAX3(linked->b.scratch_size, s->b.info.scratch_size,
+              linked->b.agx3_spectpr_scratch_size),
       .nr_gprs = linked->b.nr_gprs,
       .compiler_d_valid = linked->b.g17p_compiler_d_valid,
       .compiler_d = linked->b.g17p_compiler_d,
@@ -10070,6 +10075,7 @@ hk_lazy_twin_upload_agx3_graphics_program(
          fragment && (pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
                       pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH),
       .colour_classes = linked->b.g17p_colour_classes,
+      .threadgroup_memory_size_B = mesh ? s->b.info.local_size : 0,
    };
    if (fragment) {
       desc.imageblock = (struct agx_ioto_g17p_imageblock){
