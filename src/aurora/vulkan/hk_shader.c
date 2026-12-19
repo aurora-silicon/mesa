@@ -19379,7 +19379,7 @@ hk_compile_fs_sample_variant(struct hk_device *dev,
 
    void *fs2cs_nir = NULL;
    size_t fs2cs_nir_size = 0;
-   if (samples == 1 && agx_chip_g17_m5(dev->dev.chip) &&
+   if (samples == 1 && hk_fs2cs_chip_supported(dev->dev.chip) &&
        !src->has_input_attachments && hk_fs2cs_fs_eligible(nir, NULL)) {
       hk_serialize_nested_nir(nir, &fs2cs_nir, &fs2cs_nir_size);
    }
@@ -19876,7 +19876,7 @@ hk_tier1_reopt_execute(void *job, void *gdata, int thread_index)
    void *fs2cs_nir = NULL;
    size_t fs2cs_nir_size = 0;
    if (reopt->sw_stage == MESA_SHADER_FRAGMENT &&
-       agx_chip_g17_m5(dev->dev.chip) &&
+       hk_fs2cs_chip_supported(dev->dev.chip) &&
        hk_fs2cs_fs_eligible(nir, NULL)) {
       hk_serialize_nested_nir(nir, &fs2cs_nir, &fs2cs_nir_size);
    }
@@ -23693,7 +23693,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   shader->info.vs.attrib_components_read);
 
          if (hw && sw_stage == MESA_SHADER_VERTEX &&
-             agx_chip_g17_m5(dev->dev.chip) &&
+             hk_fs2cs_chip_supported(dev->dev.chip) &&
              hk_fs2cs_vs_eligible(clone)) {
             if (hk_serialize_nested_nir(clone, &shader->fs2cs_nir,
                                         &shader->fs2cs_nir_size)) {
@@ -23859,7 +23859,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       void *fs2cs_nir = NULL;
       size_t fs2cs_nir_size = 0;
       if (sw_stage == MESA_SHADER_FRAGMENT &&
-          agx_chip_g17_m5(dev->dev.chip) &&
+          hk_fs2cs_chip_supported(dev->dev.chip) &&
           hk_fs2cs_fs_eligible(nir, NULL)) {
          hk_serialize_nested_nir(nir, &fs2cs_nir, &fs2cs_nir_size);
       }
@@ -29743,7 +29743,7 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
 static bool
 hk_fs2cs_disk_key(struct hk_device *dev, const nir_shader *nir,
                   const struct vk_pipeline_robustness_state *rs,
-                  unsigned set_count, cache_key out)
+                  unsigned set_count, uint32_t features, cache_key out)
 {
 #ifdef ENABLE_SHADER_CACHE
    /* A disabled cache can still have a handle for external callbacks. */
@@ -29753,7 +29753,7 @@ hk_fs2cs_disk_key(struct hk_device *dev, const nir_shader *nir,
 #endif
 
    cache_key variant;
-   if (!hk_tier1_variant_cache_key(dev, nir, 0, rs, NULL, 0,
+   if (!hk_tier1_variant_cache_key(dev, nir, 0, rs, NULL, features,
                                    MESA_SHADER_COMPUTE, set_count, 0,
                                    false, false, variant, NULL))
       return false;
@@ -29862,9 +29862,15 @@ hk_fs2cs_compile_shader(struct hk_device *dev, nir_shader *cs_nir,
       .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
    };
 
+   /* On AGX3B, force the heap-indexed sampler path (skipping record-time
+    * direct descriptor-set slots) so fused shaders consume the device-global
+    * sampled_images/samplers heaps alongside bindless PBE/block stores. */
+   const uint32_t features =
+      agx_chip_native_agx3(dev->dev.chip) ? HK_FEAT_DESCRIPTOR_BUFFER : 0;
+
    cache_key key;
    const bool cacheable =
-      hk_fs2cs_disk_key(dev, cs_nir, &default_rs, set_count, key);
+      hk_fs2cs_disk_key(dev, cs_nir, &default_rs, set_count, features, key);
    const bool hit = cacheable && hk_fs2cs_disk_load(dev, cs, set_count, key);
    if (unlikely(hk_fs2cs_stats_enabled()))
       fprintf(stderr, "[HK_FS2CS] disk=%s\n",
@@ -29876,9 +29882,9 @@ hk_fs2cs_compile_shader(struct hk_device *dev, nir_shader *cs_nir,
 
    agx_preprocess_nir_native(cs_nir, dev->dev.chip);
 
-   VkResult result = hk_compile_nir(dev, NULL, cs_nir, 0, &default_rs, NULL, 0,
-                                    cs, MESA_SHADER_COMPUTE, true, NULL,
-                                    set_count, 0);
+   VkResult result = hk_compile_nir(dev, NULL, cs_nir, 0, &default_rs, NULL,
+                                    features, cs, MESA_SHADER_COMPUTE, true,
+                                    NULL, set_count, 0);
    if (result != VK_SUCCESS || !cs->only_linked || !cs->only_linked->b.bo) {
       hk_shader_destroy(dev, cs, true);
       free(cs);

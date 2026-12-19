@@ -7746,7 +7746,7 @@ hk_fs2cs_end_deferred_cdm(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (unlikely(cmd->current_cs.gfx && cmd->current_cs.cs && dev &&
-                agx_chip_g17_m5(dev->dev.chip) &&
+                hk_fs2cs_chip_supported(dev->dev.chip) &&
                 cmd->current_cs.gfx->sync.dep[HK_SYNC_CDM].cut ==
                    cmd->current_cs.cs))
       hk_cmd_buffer_end_compute(cmd);

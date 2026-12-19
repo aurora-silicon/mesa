@@ -8,6 +8,7 @@
 #include <stdlib.h>
 
 #include "aurora/compiler/agx_compile.h"
+#include "aurora/layout/layout.h"
 #include "aurora/compiler/agx_nir.h"
 #include "aurora/lib/agx_tilebuffer.h"
 #include "compiler/nir/nir_builder.h"
@@ -26,7 +27,11 @@ struct fs2cs_nir_counts {
    unsigned load_lid_idx;
    unsigned bindless_image_load;
    unsigned bindless_image_store;
+   unsigned bindless_image_store_block;
+   unsigned store_local_pixel;
    unsigned wg_barriers;
+   unsigned load_lid;
+   enum pipe_format last_block_store_fmt;
    unsigned store_output;
    unsigned load_interp;
    unsigned load_vid;
@@ -77,6 +82,25 @@ analyze_cf_list(struct exec_list *cf_list, unsigned expected_pbe_set,
                   break;
                case nir_intrinsic_load_local_invocation_index:
                   c->load_lid_idx++;
+                  break;
+               case nir_intrinsic_load_local_invocation_id:
+                  c->load_lid++;
+                  break;
+               case nir_intrinsic_store_local_pixel_agx:
+                  c->store_local_pixel++;
+                  break;
+               case nir_intrinsic_bindless_image_store_block_agx:
+                  c->bindless_image_store_block++;
+                  c->last_block_store_fmt = nir_intrinsic_format(intr);
+                  if (intr->src[0].ssa &&
+                      nir_def_instr(intr->src[0].ssa)->type ==
+                         nir_instr_type_intrinsic) {
+                     nir_intrinsic_instr *h =
+                        nir_instr_as_intrinsic(nir_def_instr(intr->src[0].ssa));
+                     if (h->intrinsic == nir_intrinsic_bindless_image_agx &&
+                         nir_intrinsic_desc_set(h) == expected_pbe_set)
+                        c->pbe_desc_set_matches++;
+                  }
                   break;
                case nir_intrinsic_barrier:
                   if (nir_intrinsic_execution_scope(intr) == SCOPE_WORKGROUP)
@@ -2330,6 +2354,265 @@ check_unwritten_rt_suppression(void)
    ralloc_free(vs);
 }
 
+static void
+check_agx3b_block_store_and_chip_support(void)
+{
+   /* Chip gate: AGX3B + M5 supported; AGX2, AGX3D, and non-native chips rejected. */
+   CHECK(hk_fs2cs_chip_supported(AGX_CHIP_G17P));
+   CHECK(hk_fs2cs_chip_supported(AGX_CHIP_G16G));
+   CHECK(hk_fs2cs_chip_supported(AGX_CHIP_G15G));
+   CHECK(hk_fs2cs_chip_supported(AGX_CHIP_G15S));
+   CHECK(hk_fs2cs_chip_supported(AGX_CHIP_G15C));
+   CHECK(hk_fs2cs_chip_supported(AGX_CHIP_G17G));
+   CHECK(hk_fs2cs_chip_supported(AGX_CHIP_G17S));
+   CHECK(hk_fs2cs_chip_supported(AGX_CHIP_G17C));
+   CHECK(hk_fs2cs_chip_supported(AGX_CHIP_G17D));
+   CHECK(!hk_fs2cs_chip_supported(AGX_CHIP_G13G));
+   CHECK(!hk_fs2cs_chip_supported(AGX_CHIP_G14G));
+   CHECK(!hk_fs2cs_chip_supported(AGX_CHIP_G15P));
+   CHECK(!hk_fs2cs_chip_supported(AGX_CHIP_G16S));
+   CHECK(!hk_fs2cs_chip_supported(AGX_CHIP_G18G));
+
+   /* Combined-sampler FS lowering zeroes fs->info.set_count after fs2cs_nir
+    * was captured with set-0 accesses; hk_fs2cs_pbe_set() must stay >= 1. */
+   {
+      struct hk_shader vs_s = {0};
+      struct hk_shader fs_s = {0};
+      CHECK(hk_fs2cs_pbe_set(&vs_s, &fs_s) == 0);
+      fs_s.info.agx3_combined_sampler_valid = true;
+      CHECK(hk_fs2cs_pbe_set(&vs_s, &fs_s) == 1);
+      vs_s.info.set_count = 2;
+      CHECK(hk_fs2cs_pbe_set(&vs_s, &fs_s) == 2);
+   }
+
+   /* Block-format classification & stride contract. */
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R8G8B8A8_UNORM) ==
+         HK_FS2CS_BLOCK_U8NORM_4);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_B8G8R8A8_SRGB) ==
+         HK_FS2CS_BLOCK_SRGBA8_4);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R8G8B8A8_SNORM) ==
+         HK_FS2CS_BLOCK_S8NORM_4);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R8_UNORM) ==
+         HK_FS2CS_BLOCK_U8NORM_1);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R8G8B8A8_UINT) ==
+         HK_FS2CS_BLOCK_I8_4);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R8_SINT) ==
+         HK_FS2CS_BLOCK_I8_1);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R10G10B10A2_UNORM) ==
+         HK_FS2CS_BLOCK_RGB10A2);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R11G11B10_FLOAT) ==
+         HK_FS2CS_BLOCK_RG11B10F);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R16_FLOAT) ==
+         HK_FS2CS_BLOCK_F16_1);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R16G16_FLOAT) ==
+         HK_FS2CS_BLOCK_F16_2);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R16G16B16A16_FLOAT) ==
+         HK_FS2CS_BLOCK_F16_4);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R16G16B16A16_UINT) ==
+         HK_FS2CS_BLOCK_I16_4);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R32_FLOAT) ==
+         HK_FS2CS_BLOCK_I32_1);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R32G32_FLOAT) ==
+         HK_FS2CS_BLOCK_I32_2);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R32G32B32A32_FLOAT) ==
+         HK_FS2CS_BLOCK_I32_4);
+   /* Unsupported 2-channel 8-bit and 16-bit norm formats stay closed. */
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R8G8_UNORM) ==
+         HK_FS2CS_BLOCK_NONE);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R16G16B16A16_UNORM) ==
+         HK_FS2CS_BLOCK_NONE);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R16G16B16A16_SNORM) ==
+         HK_FS2CS_BLOCK_NONE);
+
+   nir_shader *vs = make_fullscreen_vs();
+   struct agx_robustness vbo_rs = {0};
+
+   /* Verify NIR structure and full AGX3B compilation across all block formats. */
+   const struct {
+      enum hk_fs2cs_block_fmt fmt;
+      enum hk_fs2cs_rt_base_type base_type;
+      enum pipe_format imgwblk_fmt;
+      unsigned expected_st_tiles;
+      uint16_t expected_stride;
+   } cases[] = {
+      {HK_FS2CS_BLOCK_U8NORM_4, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_U8NORM, 4, 4},
+      {HK_FS2CS_BLOCK_S8NORM_4, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_U8NORM, 4, 4},
+      {HK_FS2CS_BLOCK_SRGBA8_4, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_U8NORM, 4, 4},
+      {HK_FS2CS_BLOCK_U8NORM_1, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_U8NORM, 4, 4},
+      {HK_FS2CS_BLOCK_I8_4, HK_FS2CS_RT_UINT, (enum pipe_format)AIL_ISA_FORMAT_I8, 4, 4},
+      {HK_FS2CS_BLOCK_I8_1, HK_FS2CS_RT_UINT, (enum pipe_format)AIL_ISA_FORMAT_I8, 4, 4},
+      {HK_FS2CS_BLOCK_RGB10A2, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_U8NORM, 4, 4},
+      {HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_U8NORM, 4, 4},
+      {HK_FS2CS_BLOCK_F16_1, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_F16, 4, 4},
+      {HK_FS2CS_BLOCK_F16_2, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_F16, 4, 4},
+      {HK_FS2CS_BLOCK_F16_4, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_F16, 8, 8},
+      {HK_FS2CS_BLOCK_I16_4, HK_FS2CS_RT_UINT, (enum pipe_format)AIL_ISA_FORMAT_F16, 8, 8},
+      {HK_FS2CS_BLOCK_I32_1, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_I32, 4, 4},
+      {HK_FS2CS_BLOCK_I32_2, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_I32, 8, 8},
+      {HK_FS2CS_BLOCK_I32_4, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_I32, 16, 16},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      CHECK(hk_fs2cs_block_fmt_stride_B(cases[i].fmt) ==
+            cases[i].expected_stride);
+
+      /* Solid FS (no external textures) lets us test full AGX3B backend
+       * compilation directly through agx_compile_shader_nir(). */
+      nir_builder fb = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3b_blk_solid_fs");
+      nir_io_semantics out_sem = {
+         .location = FRAG_RESULT_DATA0,
+         .num_slots = 1,
+      };
+      nir_def *col = cases[i].base_type == HK_FS2CS_RT_UINT
+                        ? nir_imm_ivec4(&fb, 7, 13, 29, 255)
+                        : nir_imm_vec4(&fb, 0.25f, 0.5f, 0.75f, 1.0f);
+      nir_store_output(&fb, col, nir_imm_int(&fb, 0), .io_semantics = out_sem,
+                       .write_mask = 0xf,
+                       .src_type = cases[i].base_type == HK_FS2CS_RT_UINT
+                                      ? nir_type_uint32
+                                      : nir_type_float32);
+      nir_shader_gather_info(fb.shader, fb.impl);
+
+      struct hk_fs2cs_key key = {
+         .vs_id = 300 + i,
+         .fs_id = 400 + i,
+         .num_verts = 3,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .rt_count = 1,
+         .block_fmt = (uint8_t)cases[i].fmt,
+         .pbe_set = 4,
+         .rts = {make_rt_key(cases[i].base_type, 0)},
+      };
+      bool uses_txd = true;
+      nir_shader *cs = hk_nir_build_fs2cs(vs, fb.shader, &key, vbo_rs, &uses_txd);
+      CHECK(cs != NULL);
+      CHECK(!uses_txd);
+      CHECK(cs->info.workgroup_size[0] == 16 &&
+            cs->info.workgroup_size[1] == 16 &&
+            cs->info.workgroup_size[2] == 1);
+      CHECK(cs->info.cs.image_block_size_per_thread_agx ==
+            cases[i].expected_stride);
+
+      struct fs2cs_nir_counts c = analyze_cs(cs, key.pbe_set);
+      CHECK(c.bindless_image_store == 0);
+      CHECK(c.bindless_image_store_block == 1);
+      CHECK(c.pbe_desc_set_matches == 1);
+      CHECK(c.last_block_store_fmt == cases[i].imgwblk_fmt);
+      CHECK(c.store_local_pixel == cases[i].expected_st_tiles);
+      CHECK(c.wg_barriers == 1);
+      CHECK(c.load_lid >= 1);
+
+      /* Lower load_root_agx to a preamble base load just as hk_shader.c does,
+       * then compile all the way to AGX3B (G17P) binary to verify st_tile,
+       * imageblock barrier, and IMGWBLK packing succeed for every format. */
+      nir_function_impl *impl = nir_shader_get_entrypoint(cs);
+      nir_builder rb = nir_builder_create(impl);
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr_safe(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_root_agx) {
+               rb.cursor = nir_before_instr(instr);
+               nir_def *root = nir_load_preamble(&rb, 1, 64, .base = 0);
+               nir_def_replace(&intr->def, root);
+            }
+         }
+      }
+      agx_preprocess_nir_native(cs, AGX_CHIP_G17P);
+      struct agx_shader_key akey = {0};
+      akey.dev.chip = AGX_CHIP_G17P;
+      akey.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      akey.reserved_preamble = 64;
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(cs, &akey, &part));
+      CHECK(part.binary != NULL && part.info.binary_size > 16);
+      CHECK(part.info.imageblock_stride == cases[i].expected_stride);
+      CHECK(part.info.agx3_staging_known);
+      free(part.binary);
+      ralloc_free(cs);
+      ralloc_free(fb.shader);
+   }
+
+   /* Affine textured FS + RGBA16F additive blend (needs_dst_read=1) in
+    * AGX3B compressed block-store mode: fast branch lowers to txl (no txd),
+    * reads dst via bindless_image_load, writes 8 st_tiles + 1 IMGWBLK(F16). */
+   {
+      nir_shader *fs = make_test_fs(TEST_FS_AFFINE_TEX);
+      struct hk_fs2cs_key key = {
+         .vs_id = 500,
+         .fs_id = 501,
+         .num_verts = 3,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .rt_count = 1,
+         .needs_dst_read = 1,
+         .block_fmt = HK_FS2CS_BLOCK_F16_4,
+         .pbe_set = 2,
+         .rts = {
+            {
+               .base_type = HK_FS2CS_RT_FLOAT,
+               .clamp_mode = HK_FS2CS_CLAMP_NONE,
+               .write_mask = 0xf,
+               .fs_loc = 0,
+               .blend_enable = 1,
+               .color_op = VK_BLEND_OP_ADD,
+               .alpha_op = VK_BLEND_OP_ADD,
+               .src_color = VK_BLEND_FACTOR_ONE,
+               .dst_color = VK_BLEND_FACTOR_ONE,
+               .src_alpha = VK_BLEND_FACTOR_ONE,
+               .dst_alpha = VK_BLEND_FACTOR_ONE,
+            },
+         },
+      };
+      bool uses_txd = true;
+      nir_shader *cs = hk_nir_build_fs2cs(vs, fs, &key, vbo_rs, &uses_txd);
+      CHECK(cs != NULL);
+      CHECK(!uses_txd);
+      struct fs2cs_nir_counts c = analyze_cs(cs, key.pbe_set);
+      CHECK(c.tex_txl >= 1);
+      CHECK(c.bindless_image_load >= 1);
+      CHECK(c.tex_desc_set_matches == c.bindless_image_load);
+      CHECK(c.bindless_image_store == 0);
+      CHECK(c.bindless_image_store_block == 1);
+      CHECK(c.last_block_store_fmt == (enum pipe_format)AIL_ISA_FORMAT_F16);
+      CHECK(c.store_local_pixel == 8);
+      CHECK(c.wg_barriers == 1);
+      ralloc_free(cs);
+      ralloc_free(fs);
+   }
+
+   /* Non-affine textured FS in AGX3B compressed block-store mode: keeps 2x2
+    * quad layout for shuffle_xor derivatives across all 4 quadrants. */
+   {
+      nir_shader *fs = make_test_fs(TEST_FS_NON_AFFINE_TEX);
+      struct hk_fs2cs_key key = {
+         .vs_id = 510,
+         .fs_id = 511,
+         .num_verts = 3,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .rt_count = 1,
+         .block_fmt = HK_FS2CS_BLOCK_U8NORM_4,
+         .pbe_set = 2,
+         .rts = {make_rt_key(HK_FS2CS_RT_FLOAT, 0)},
+      };
+      bool uses_txd = false;
+      nir_shader *cs = hk_nir_build_fs2cs(vs, fs, &key, vbo_rs, &uses_txd);
+      CHECK(cs != NULL);
+      CHECK(uses_txd);
+      struct fs2cs_nir_counts c = analyze_cs(cs, key.pbe_set);
+      CHECK(c.tex_txd >= 1);
+      CHECK(c.shuffle_xor >= 2);
+      CHECK(c.bindless_image_store_block == 1);
+      CHECK(c.store_local_pixel == 4);
+      CHECK(c.wg_barriers == 1);
+      ralloc_free(cs);
+      ralloc_free(fs);
+   }
+
+   ralloc_free(vs);
+}
+
 int
 main(void)
 {
@@ -2355,6 +2638,7 @@ main(void)
    check_lod_bias_min_lod_lowering();
    check_fs2cs_raster_and_deriv_regressions();
    check_unwritten_rt_suppression();
+   check_agx3b_block_store_and_chip_support();
 
    glsl_type_singleton_decref();
    return 0;
