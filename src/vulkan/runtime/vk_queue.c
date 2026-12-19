@@ -103,6 +103,7 @@ vk_queue_init_impl(struct vk_queue *queue, struct vk_device *device,
    queue->labels = UTIL_DYNARRAY_INIT;
    queue->region_begin = true;
    queue->listed = listed;
+   queue->internal = false;
    if (listed)
       vk_device_add_queue(device, queue);
 
@@ -134,6 +135,15 @@ vk_queue_init_unlisted(struct vk_queue *queue, struct vk_device *device,
                        uint32_t index_in_family)
 {
    return vk_queue_init_impl(queue, device, pCreateInfo, index_in_family, false);
+}
+
+void
+vk_queue_register_internal(struct vk_queue *queue)
+{
+   assert(!queue->listed);
+   queue->internal = true;
+   queue->listed = true;
+   vk_device_add_queue(queue->base.device, queue);
 }
 
 VkResult

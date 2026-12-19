@@ -245,6 +245,8 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
          debug_get_num_option("NVK_HOST_SEQ_SPIN_US", 100);
    }
 
+   simple_mtx_init(&dev->wsi_blit_mtx, mtx_plain);
+
    uint32_t queue_count = 0;
    for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; i++)
       queue_count += pCreateInfo->pQueueCreateInfos[i].queueCount;
@@ -428,6 +430,7 @@ fail_upload:
 fail_nvkmd:
    nvkmd_dev_destroy(dev->nvkmd);
 fail_init:
+   simple_mtx_destroy(&dev->wsi_blit_mtx);
    vk_device_finish(&dev->vk);
 fail_alloc:
    vk_free(&dev->vk.alloc, dev);
@@ -461,6 +464,9 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
 
+   if (dev->wsi_blit_queue)
+      nvk_queue_destroy(dev, dev->wsi_blit_queue);
+
    vk_foreach_queue_safe(iter, &dev->vk) {
       struct nvk_queue *queue = container_of(iter, struct nvk_queue, vk);
       nvk_queue_destroy(dev, queue);
@@ -486,6 +492,7 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       nvkmd_dev_destroy(dev->nvkmd);
    }
 
+   simple_mtx_destroy(&dev->wsi_blit_mtx);
    vk_device_finish(&dev->vk);
    vk_free(&dev->vk.alloc, dev);
 }

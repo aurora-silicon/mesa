@@ -93,6 +93,23 @@ else
   )
 endif
 
+if with_tests
+  test(
+    'wsi_blit_destroy',
+    executable(
+      'wsi_blit_destroy_test',
+      'tests/wsi_blit_destroy_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [
+        idep_vulkan_runtime, idep_vulkan_wsi_headers, idep_mesautil,
+        idep_xmlconfig, dep_libdrm, dep_libudev,
+      ],
+      link_with : libvulkan_wsi,
+    ),
+    suite : ['vulkan'],
+  )
+endif
+
 if with_tests and dep_libdrm.found()
   test(
     'wsi_drm_acquire',

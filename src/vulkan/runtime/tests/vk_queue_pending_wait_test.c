@@ -2140,6 +2140,58 @@ test_lost_idle(struct vk_device *device, struct vk_queue *first,
 }
 #endif
 
+static void
+test_internal_queue(struct vk_device *device, struct vk_queue *present,
+                    const VkDeviceQueueCreateInfo *qinfo)
+{
+   struct vk_queue blit;
+   require(vk_queue_init_unlisted(&blit, device, qinfo, 2) == VK_SUCCESS,
+           "internal queue init failed");
+   blit.driver_submit = mock_driver_submit;
+   vk_queue_register_internal(&blit);
+
+   VkDeviceQueueInfo2 lookup = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2,
+      .queueFamilyIndex = qinfo->queueFamilyIndex,
+      .queueIndex = 2,
+   };
+   VkQueue handle;
+   vk_common_GetDeviceQueue2(vk_device_to_handle(device), &lookup, &handle);
+   require(handle == VK_NULL_HANDLE, "internal queue exposed to application");
+   lookup.queueIndex = 0;
+   vk_common_GetDeviceQueue2(vk_device_to_handle(device), &lookup, &handle);
+   require(handle == vk_queue_to_handle(present), "application queue missing");
+
+   struct vk_semaphore *block = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
+   struct vk_semaphore *ready = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
+   struct vk_semaphore *done = create_sem(device, VK_SEMAPHORE_TYPE_BINARY, 0, 0);
+   require(submit_timeline(present, block, 1, ready, 1) == VK_SUCCESS,
+           "could not defer the present submit");
+   require(submit_timeline(&blit, ready, 1, done, 0) == VK_SUCCESS,
+           "could not defer the internal submit");
+   require(p_atomic_read(&device->deferred_submit_count) == 2,
+           "both submits must start deferred");
+
+   const VkSemaphoreSignalInfo signal = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+      .semaphore = vk_semaphore_to_handle(block),
+      .value = 1,
+   };
+   require(vk_common_SignalSemaphore(vk_device_to_handle(device), &signal) ==
+              VK_SUCCESS,
+           "could not unblock the present submit");
+   require(p_atomic_read(&device->deferred_submit_count) == 0,
+           "runtime traversal stranded work on the internal queue");
+   require(p_atomic_read(&((struct mock_sync *)&done->permanent)->pending_point),
+           "internal queue did not publish completion");
+
+   vk_queue_finish(&blit);
+   destroy_sem(device, done);
+   destroy_sem(device, ready);
+   destroy_sem(device, block);
+   printf("internal queue lookup and deferred dispatch: PASS\n");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2269,6 +2321,8 @@ main(int argc, char **argv)
       return EXIT_SUCCESS;
    }
 #endif
+
+   test_internal_queue(&device, &q0, &qinfo);
 
    /* 1. Private timeline ping-pong across queues skips WAIT_PENDING and
     * stays on the zero-allocation stack fast path. */

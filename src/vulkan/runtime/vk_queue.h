@@ -48,6 +48,7 @@ struct vk_queue {
    /* Link in vk_device::queues */
    struct list_head link;
    bool listed;
+   bool internal;
 
    /* VkDeviceQueueCreateInfo::flags */
    VkDeviceQueueCreateFlags flags;
@@ -199,6 +200,10 @@ VkResult
 vk_queue_init_unlisted(struct vk_queue *queue, struct vk_device *device,
                        const VkDeviceQueueCreateInfo *pCreateInfo,
                        uint32_t index_in_family);
+
+/* Publish a fully initialized private queue to runtime walks only. */
+void
+vk_queue_register_internal(struct vk_queue *queue);
 
 void
 vk_queue_finish(struct vk_queue *queue);
