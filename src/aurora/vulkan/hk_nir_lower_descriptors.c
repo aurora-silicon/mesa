@@ -300,6 +300,7 @@ lower_load_constant(nir_builder *b, nir_intrinsic_instr *load,
       root_offset = hk_root_descriptor_offset(cs.constant_data_addr);
       break;
    case MESA_SHADER_VERTEX:
+   case MESA_SHADER_MESH:
       root_offset = hk_root_descriptor_offset(draw.vs_constant_data_addr);
       break;
    case MESA_SHADER_FRAGMENT:

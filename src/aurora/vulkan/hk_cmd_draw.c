@@ -11230,8 +11230,14 @@ hk_flush_shaders(struct hk_cmd_buffer *cmd)
     * immutable data address actually changes.  In particular, equivalent
     * shader objects must not clone the root and invalidate both native IOTO
     * programs merely because their API handles differ. */
-   const uint64_t vs_constant_data_addr = hk_cmd_upload_constants(
-      cmd, hk_any_variant(gfx->shaders[MESA_SHADER_VERTEX]), MESA_SHADER_VERTEX);
+   struct hk_shader *vs_const_shader =
+      gfx->shaders[MESA_SHADER_MESH]
+         ? hk_main_mesh_variant(gfx->shaders[MESA_SHADER_MESH])
+         : hk_any_variant(gfx->shaders[MESA_SHADER_VERTEX]);
+   mesa_shader_stage vs_const_stage =
+      gfx->shaders[MESA_SHADER_MESH] ? MESA_SHADER_MESH : MESA_SHADER_VERTEX;
+   const uint64_t vs_constant_data_addr =
+      hk_cmd_upload_constants(cmd, vs_const_shader, vs_const_stage);
    const uint64_t fs_constant_data_addr =
       hk_cmd_upload_constants(cmd, fs, MESA_SHADER_FRAGMENT);
    if (desc->root.draw.vs_constant_data_addr != vs_constant_data_addr) {
@@ -15097,6 +15103,20 @@ hk_cmd_late_lazy_vs_api(const struct hk_cmd_buffer *cmd)
    return NULL;
 }
 
+static inline struct hk_api_shader *
+hk_cmd_late_lazy_mesh_api(const struct hk_cmd_buffer *cmd)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (cmd->in_meta)
+      return NULL;
+   struct hk_api_shader *api = gfx->shaders[MESA_SHADER_MESH];
+   if (api && api->late_desc_lazy_twin &&
+       (api->border_source || api->minmax_source || api->min_lod_source ||
+        api->lod_bias_source))
+      return api;
+   return NULL;
+}
+
 void
 hk_cmd_note_fs_lazy_twin_site(
    struct hk_cmd_buffer *cmd, struct hk_cs *cs,
@@ -18803,6 +18823,44 @@ hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
 }
 
+static void
+hk_cmd_note_mesh_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                void *record, uint64_t object_program)
+{
+   struct hk_api_shader *api = hk_cmd_late_lazy_mesh_api(cmd);
+   if (!api || !record || !cs)
+      return;
+
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_shader *hw_mesh = hk_main_mesh_variant(api);
+   uint64_t flat = 0, linear = 0;
+   if (hw_mesh && hw_mesh->info.uvs.relocatable)
+      hk_uvs_fs_masks(cmd, hw_mesh, &flat, &linear);
+
+   struct hk_lazy_twin_site site = {
+      .kind = HK_LAZY_TWIN_SITE_AGX3_VDM_MESH,
+      .ref = api->lazy_twin_ref,
+      .cs = cs,
+      .record = record,
+      .needs_border = api->border_source != NULL,
+      .needs_minmax = api->minmax_source != NULL,
+      .needs_lod_bias = api->lod_bias_source != NULL,
+      .min_lod_unemulated_mask =
+         api->min_lod_source
+            ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
+            : 0,
+      .root_gpu = gfx->root,
+      .root_cpu = gfx->root_cpu,
+      .root_size = gfx->root_size,
+      .mesh = {
+         .object_program = object_program,
+         .uvs_flat = (uint32_t)flat,
+         .uvs_linear = (uint32_t)linear,
+      },
+   };
+   hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+}
+
 static bool
 hk_agx3_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                              uint8_t **out_p, struct hk_shader *hw_vs,
@@ -19866,9 +19924,13 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             mesh_vdm_emitted = hk_cs_should_emit_agx3_vdm_vs(
                cs, mesh_vdm, AGX_VDM_MESH_STATE_LENGTH);
             if (mesh_vdm_emitted) {
+               void *mesh_vdm_record = out;
                memcpy(out, mesh_vdm, AGX_VDM_MESH_STATE_LENGTH);
                out += AGX_VDM_MESH_STATE_LENGTH;
                cs->g17p_mesh_output = true;
+               if (unlikely(hk_cmd_late_lazy_mesh_api(cmd) != NULL))
+                  hk_cmd_note_mesh_lazy_twin_site(cmd, cs, mesh_vdm_record,
+                                                  object_program);
             }
          } else {
             memcpy(out, mesh_vdm, AGX_VDM_MESH_STATE_LENGTH);
@@ -25094,11 +25156,15 @@ hk_record_mesh_launch_continuation(
    struct agx_vdm_mesh_state_info state = *state_tpl;
    state.object_pipeline = object_program;
    state.mesh_pipeline = pipeline_program;
+   void *mesh_vdm_record = cs->current;
    if (!agx_vdm_mesh_state_pack(dev->dev.chip, &state, cs->current)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;
    }
    cs->current += AGX_VDM_MESH_STATE_LENGTH;
+   if (unlikely(hk_cmd_late_lazy_mesh_api(cmd) != NULL))
+      hk_cmd_note_mesh_lazy_twin_site(cmd, cs, mesh_vdm_record,
+                                      object_program);
    /* Continuation updates the VDM's active mesh state directly; invalidate
     * the cached launch-0 mesh state so the next draw does not elide its
     * state update. */
@@ -25447,13 +25513,25 @@ hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
    const bool conditional = hk_conditional_render_is_active(
       &cmd->state.conditional, cmd->in_meta, cmd->conditional_meta);
 
+   static int indirect_multi_launch = -1;
+   if (unlikely(indirect_multi_launch < 0))
+      indirect_multi_launch =
+         debug_get_bool_option("HK_G17P_INDIRECT_MESH_MULTI_LAUNCH", false) ? 1 : 0;
+
    const struct hk_mesh_info *mesh_info =
       &hk_main_mesh_variant(gfx->shaders[MESA_SHADER_MESH])->info.mesh;
    gfx->mesh.grid = grid;
-   /* A grid that fits one launch goes out as it is (hk_mesh_launch_whole()). */
-   const bool whole = cpu_grid &&
-      (uint64_t)cpu_grid[0] * cpu_grid[1] * cpu_grid[2] <= HK_MESH_LAUNCH_WGS &&
-      cpu_grid[1] <= HK_MESH_LAUNCH_MAX_Y;
+   /* A grid that fits one launch goes out as it is (hk_mesh_launch_whole()).
+    * We advertise maxMeshWorkGroupTotalCount == HK_MESH_LAUNCH_WGS (524,287)
+    * and maxMeshWorkGroupCount == {65535, 65535, 65535} (<= HK_MESH_LAUNCH_MAX_Y),
+    * so every spec-valid mesh-only indirect draw fits launch 0 directly without
+    * 10x continuation launches or pre-graphics skip-link CDM kicks that split
+    * render passes and invalidate VDM vertex/bind-tail state. */
+   const bool whole =
+      (!cpu_grid && !indirect_multi_launch) ||
+      (cpu_grid &&
+       (uint64_t)cpu_grid[0] * cpu_grid[1] * cpu_grid[2] <= HK_MESH_LAUNCH_WGS &&
+       cpu_grid[1] <= HK_MESH_LAUNCH_MAX_Y);
    /* hk_g17p_mesh_rows() branches on mesh_whole before reading mesh_grid_addr,
     * but lower_descriptors marks the grid load ACCESS_CAN_SPECULATE so keep a
     * valid mapped address in mesh_grid_addr once initialized. */
@@ -25471,7 +25549,8 @@ hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
       desc->root.mesh_whole = whole;
       hk_root_mark_dirty(desc);
    }
-   const uint32_t launches = !cpu_grid ? HK_MESH_LAUNCHES_MAX
+   const uint32_t launches =
+      !cpu_grid ? (indirect_multi_launch ? HK_MESH_LAUNCHES_MAX : 1)
       : whole ? 1
       : DIV_ROUND_UP((uint64_t)cpu_grid[1] * cpu_grid[2],
                      hk_mesh_launch_rows(cpu_grid[0]));
@@ -30123,6 +30202,56 @@ hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
    out->cs = site->cs;
    out->offset = 0;
    out->extra_size = 0;
+
+   if (site->kind == HK_LAZY_TWIN_SITE_AGX3_VDM_MESH) {
+      struct hk_shader *twin_mesh = hk_main_mesh_variant(twin);
+      if (!twin_mesh->compiled || !agx_chip_gen1_mesh(dev->dev.chip) ||
+          !twin_mesh->info.mesh.max_vertices ||
+          twin_mesh->info.mesh.max_vertices > 256 ||
+          !twin_mesh->info.mesh.max_primitives ||
+          twin_mesh->info.mesh.max_primitives > 256 ||
+          twin_mesh->b.info.local_size > 32768 ||
+          (twin_mesh->b.info.has_preamble &&
+           !hk_g17p_native_cprog_qualified(&twin_mesh->b.info)) ||
+          (twin_mesh->b.info.preamble_scratch_size != 0 &&
+           !twin_mesh->b.info.has_preamble))
+         return false;
+
+      struct hk_linked_shader *linked_mesh =
+         twin_mesh->info.uvs.relocatable
+            ? hk_only_linked_for_fs(dev, twin_mesh, site->mesh.uvs_flat,
+                                    site->mesh.uvs_linear)
+            : twin_mesh->only_linked;
+      if (!linked_mesh || !linked_mesh->b.bo || !linked_mesh->b.bo->va ||
+          !linked_mesh->b.g17p_compiler_d_valid)
+         return false;
+
+      const struct hk_root_descriptor_table *root_cpu = NULL;
+      const uint64_t root_ptr = hk_lazy_twin_patch_build_root(
+         alloc, site, twin_mesh, MESA_SHADER_MESH, &root_cpu);
+      if (!root_ptr)
+         return false;
+
+      const uint64_t pipeline_program =
+         hk_lazy_twin_upload_agx3_graphics_program(
+            dev, alloc, twin_mesh, linked_mesh, root_ptr, root_cpu, site);
+      if (!pipeline_program || (pipeline_program & UINT64_C(0x3f)) != 0 ||
+          pipeline_program >= (UINT64_C(1) << 48))
+         return false;
+
+      struct agx_vdm_mesh_state_info state;
+      if (!hk_g17p_fill_mesh_state(twin_mesh, site->mesh.object_program,
+                                   pipeline_program, &state))
+         return false;
+
+      static_assert(AGX_VDM_MESH_STATE_LENGTH <= sizeof(out->bytes),
+                    "mesh VDM state patch fits");
+      if (!agx_vdm_mesh_state_pack(dev->dev.chip, &state, out->bytes))
+         return false;
+      out->hw_stage = MESA_SHADER_MESH;
+      out->size = AGX_VDM_MESH_STATE_LENGTH;
+      return true;
+   }
 
    if (site->kind == HK_LAZY_TWIN_SITE_AGX3_VDM_VS ||
        site->kind == HK_LAZY_TWIN_SITE_AGX2_VDM_VS) {

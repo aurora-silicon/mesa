@@ -1028,7 +1028,13 @@ const nir_shader_compiler_options *
 agx_get_nir_options(enum agx_isa_encoding encoding, mesa_shader_stage stage);
 
 static const nir_shader_compiler_options agx_nir_options = {
-   .float_mul_add16 = nir_float_muladd_support_has_ffma | nir_float_muladd_support_fuse,
+   /* Keep explicit 16-bit GLSL.std.450 Fma / DXIL FMad fused through
+    * nir_opt_algebraic; agx_nir_lower_ffma_weak() lowers it directly to native
+    * single-rounding ffma (hfma) so CSE with a sibling fmul cannot prevent
+    * late re-fusion. */
+   .float_mul_add16 = nir_float_muladd_support_has_ffma |
+                      nir_float_muladd_support_fuse |
+                      nir_float_muladd_support_keep_weak_ffma,
    /* Frontends such as Rusticl run nir_opt_algebraic before the driver's
     * explicit-RTE FMA repair. ffma_weak (OpenCL mad(), GLSL fma()) must reach
     * that repair as ffma_weak; agx_nir_lower_ffma_weak() lowers it after. */
@@ -1099,7 +1105,11 @@ static const nir_shader_compiler_options agx_nir_options = {
    .support_indirect_inputs = BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |
                               BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |
                               BITFIELD_BIT(MESA_SHADER_FRAGMENT),
-   .support_indirect_outputs = (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES),
+   /* MESA_SHADER_STAGES stops at COMPUTE (6); include MESA_SHADER_MESH (7) so
+    * nir_lower_indirect_derefs_to_if_else_trees does not explode per-vertex
+    * compact outputs like gl_ClipDistance[128][4] into massive if-else trees. */
+   .support_indirect_outputs = (uint8_t)(BITFIELD_MASK(MESA_SHADER_STAGES) |
+                                         BITFIELD_BIT(MESA_SHADER_MESH)),
    /* Compiler range bound covers M5's native eight-sample path. Device
     * properties retain each chip's supported sample counts. */
    .max_samples = 8,

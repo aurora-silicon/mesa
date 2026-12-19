@@ -5153,6 +5153,7 @@ enum hk_lazy_twin_site_kind {
    HK_LAZY_TWIN_SITE_AGX2_CDM,
    HK_LAZY_TWIN_SITE_AGX3_VDM_VS,
    HK_LAZY_TWIN_SITE_AGX2_VDM_VS,
+   HK_LAZY_TWIN_SITE_AGX3_VDM_MESH,
    HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
    HK_LAZY_TWIN_SITE_HAL300_PPP_FS,
    HK_LAZY_TWIN_SITE_LEGACY_PPP_FS,
@@ -5220,6 +5221,11 @@ struct hk_lazy_twin_site {
          const void *blend_cpu;
          struct agx_ppp_hal200_fragment_fields hal200_fields;
       } fs;
+      struct {
+         uint64_t object_program;
+         uint32_t uvs_flat;
+         uint32_t uvs_linear;
+      } mesh;
    };
 };
 
@@ -5239,7 +5245,7 @@ struct hk_lazy_twin_patch_alloc {
 struct hk_lazy_twin_staged_patch {
    void *dst;
    struct hk_cs *cs;
-   uint8_t bytes[40];
+   uint8_t bytes[64];
    uint8_t size;
    uint8_t offset; /* byte offset inside dst (e.g. 0, or 12 for HAL300 PPP) */
    uint8_t extra_offset;
