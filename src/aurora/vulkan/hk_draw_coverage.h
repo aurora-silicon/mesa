@@ -340,7 +340,7 @@ hk_cover_map(struct hk_cover_input input, uint32_t *available)
       simple_mtx_lock(&input.mem->shader_reach.lock);
       for (struct hk_cover_shadow *s = input.mem->cover_shadows; s; s = s->next) {
          uint64_t off = input.offset - s->offset;
-         if (off < s->size && p_atomic_read(&s->ready)) {
+         if (off < s->size && !s->invalid && p_atomic_read(&s->ready)) {
             *available = MIN2(input.size, s->size - off);
             map = s->data + off;
             break;

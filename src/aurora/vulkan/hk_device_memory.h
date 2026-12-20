@@ -62,6 +62,7 @@ struct hk_cover_shadow {
    uint64_t offset;
    uint32_t size, refs;
    bool claimed, ready;
+   bool invalid; /* Sticky under shader_reach.lock, even before publication. */
    uint8_t data[HK_COVER_COPY_MAX];
 };
 

@@ -1252,6 +1252,12 @@ hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
    }
 
    simple_mtx_lock(&mem->shader_reach.lock);
+   /* The proof belongs to one upload, even if a later draw binds only a
+    * subrange. A conflicting write may race publication of a pending copy. */
+   for (struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
+      if (s->offset < offset + size && offset < s->offset + s->size)
+         s->invalid = true;
+   }
    if (unlikely(mem->cover_notes)) {
       hk_cover_note_gaps(mem, offset, offset + size, cause);
       simple_mtx_unlock(&mem->shader_reach.lock);

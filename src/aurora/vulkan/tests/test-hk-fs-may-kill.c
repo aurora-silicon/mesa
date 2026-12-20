@@ -610,7 +610,9 @@ check_static_copy(struct hk_cmd_buffer *cmd, struct hk_buffer *src,
    const struct hk_addr_range saved_vb = gfx->vb[0];
    const void *saved_cs = gfx->render.zls_first_cs;
    struct agx_va va = {.addr = 0x20000};
-   struct agx_bo bo = {.va = &va, .size = 1024, .flags = AGX_BO_GPU_CACHED};
+   struct agx_bo bo = {
+      .va = &va, .size = 1024, .flags = AGX_BO_GPU_CACHED, .handle = 2,
+   };
    struct hk_device_memory mem = {
       .vk.size = bo.size, .vk.memory_type_index = 1,
       .vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY, .vk.base.device = &dev->vk,
@@ -636,9 +638,24 @@ check_static_copy(struct hk_cmd_buffer *cmd, struct hk_buffer *src,
    gfx->render.zls_first_cs = &pass;
    gfx->render.first_draw_seen = true; /* stale pass flag cannot skip this stream */
    dev->cover_notes = true;
-   const VkBufferCopy2 region = {.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2, .size = 64};
+   const VkBufferCopy2 region = {.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2, .size = 80};
    vertices[3][0] = 0.5f;
-   hk_cover_note_copy(cmd, src, &dst, &region);
+   if (agx_chip_agx3_path(dev->dev.chip)) {
+      /* Exercise the real entry point, stopping before GPU dispatch. */
+      const VkCopyBufferInfo2 info = {
+         .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+         .srcBuffer = hk_buffer_to_handle(src), .dstBuffer = hk_buffer_to_handle(&dst),
+         .regionCount = 1, .pRegions = &region,
+      };
+      dev->meta.buffer_access.optimal_wg_size[4] = 64;
+      hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(cmd), &info);
+      CHECK(cmd->copy_pending.batch.count == 1);
+      cmd->copy_pending = (struct hk_copy_pending){0};
+      free(cmd->copy_regions);
+      cmd->copy_regions = NULL;
+   } else {
+      hk_cover_note_copy(cmd, src, &dst, &region);
+   }
    hk_g17p_note_stream_draw(cmd, &pass, strip);
    CHECK(pass.cover_draw.mask == 1 && !pass.anatomy_cover_miss);
    pass.stats.cmds++;
@@ -657,9 +674,13 @@ check_static_copy(struct hk_cmd_buffer *cmd, struct hk_buffer *src,
    vertices[3][0] = 0.5f; /* staging reuse must not change the shadow */
    CHECK(hk_cover_background(&pass, true, &miss) == &pass.cover_draw.bg);
    vertices[3][0] = 1;
-   pass.cover_draw.first = 1;
+   pass.cover_draw.first = 2;
    CHECK(!strcmp(hk_cover_evaluate(&pass.cover_draw), "bounds"));
    pass.cover_draw.first = 0;
+   pass.cover_draw.vertex.size = 64;
+   CHECK(!hk_cover_evaluate(&pass.cover_draw));
+   hk_cover_buffer_write_range(&dst, 76, 4, HK_COVER_WRITE_FILL);
+   CHECK(mem.cover_shadows->invalid && hk_cover_evaluate(&pass.cover_draw));
    hk_cover_buffer_write_range(&dst, 60, 4, HK_COVER_WRITE_FILL);
    CHECK(hk_cover_background(&pass, true, &miss) == &pass.cr.bg.main);
    CHECK(!strcmp(miss, "gpu_written"));
@@ -748,7 +769,7 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    uint16_t i16[] = {0, 1, 2, 3, 3, 2, 4};
    uint32_t i32[] = {0, 1, 2, 3, 3, 2, 4};
    struct agx_va va = {.addr = 0x10000};
-   struct agx_bo bo = {.va = &va, .size = sizeof(slab)};
+   struct agx_bo bo = {.va = &va, .size = sizeof(slab), .handle = 1};
    struct hk_device_memory mem = {
       .vk.size = sizeof(slab), .vk.alloc_flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
       .vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY, .vk.base.device = &dev->vk,
