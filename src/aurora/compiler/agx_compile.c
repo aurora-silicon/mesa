@@ -15668,7 +15668,14 @@ agx_run_pre_unroll_nir(nir_shader *nir, bool byte_indices, bool m5,
     * coalescing (hk_coalesce_workgroup_size_ex) checks eligibility before
     * backend compile and widens size-1 axes at dispatch, so rewriting
     * global_invocation_id[c] to workgroup_id[c] corrupts coalesced dispatches.
+    *
+    * Folding global_invocation_id - local_invocation_id into
+    * workgroup_id * workgroup_size is safe here because any shader reading
+    * local_invocation_id is ineligible for workgroup coalescing, and
+    * agx_nir_lower_workgroup_split already replaces local_invocation_id on any
+    * split axis before backend compilation.
     */
+   NIR_PASS(_, nir, agx_nir_opt_workgroup_origin);
 
    agx_optimize_loop_nir_ex(nir, loop_nir_opts, loop_nir_opts, loop_nir_opts,
                             fast_compile);

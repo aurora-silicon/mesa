@@ -89,6 +89,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_subgroups.c',
   'agx_nir_lower_compute_derivatives.c',
   'agx_nir_lower_workgroup_split.c',
+  'agx_nir_opt_workgroup_origin.c',
   'agx_nir_opt_txf_bounds.c',
   'agx_nir_lower_texture.c',
   'agx_nir_agx3c_mesh.c',
@@ -1291,6 +1292,18 @@ if with_tests
     executable(
       'agx_nir_uniform_unit_global_id_test',
       files('test/test-uniform-unit-global-id.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'agx_nir_opt_workgroup_origin',
+    executable(
+      'agx_nir_opt_workgroup_origin_test',
+      files('test/test-opt-workgroup-origin.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],
