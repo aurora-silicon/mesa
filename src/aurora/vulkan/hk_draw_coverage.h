@@ -578,8 +578,7 @@ hk_cover_float(float x)
  * This allows a model-space translation in pixels well outside clip space. */
 struct hk_cover_sum {
    float magnitude, limit;
-   /* Preserve a rounded product through zero terms. A later addition
-    * must give the same result with and without contraction. */
+   /* Preserve both factors of a rounded product through zero terms. */
    float a, b;
    bool multiple;
 };
@@ -596,13 +595,33 @@ hk_cover_term(float x)
    };
 }
 
+/* Only a terminal Z can vary without changing any of the perimeter,
+ * shared-edge, W or winding tests. The other coordinates must still
+ * have one proven value, including through shared subexpressions. */
+static inline bool
+hk_cover_depth_only(const struct hk_position_program *p, unsigned i)
+{
+   unsigned reg = HK_POS_FIRST_OP + i;
+   if (p->output[2] != reg || p->output[0] == reg || p->output[1] == reg ||
+       p->output[3] == reg)
+      return false;
+   for (unsigned j = i + 1; j < p->count; ++j) {
+      const struct hk_position_instr op = p->ops[j];
+      if (op.a == reg || op.b == reg || op.c == reg)
+         return false;
+   }
+   return true;
+}
+
 /* A double holds the exact product of two floats. Keep the grid proof for
  * long sums. For just two nonzero terms we can instead check both possible
  * contractions explicitly. Never infer coverage from a tolerance. */
 static inline const char *
-hk_cover_transform(float dst[4], float *reg, const struct hk_position_program *p,
+hk_cover_transform(float dst[4], float *reg, const struct hk_cover_draw *d,
                    unsigned *instruction)
 {
+   const struct hk_position_program *p = &d->program;
+   float z_min = 0, z_max = 0;
    struct hk_cover_sum sums[HK_POS_FIRST_OP + HK_POS_OPS];
    for (unsigned i = 0; i < p->count; ++i) {
       *instruction = i;
@@ -667,10 +686,18 @@ hk_cover_transform(float dst[4], float *reg, const struct hk_position_program *p
             /* Three or more terms could be reassociated. */
             if (left.multiple || right.multiple || fabs(value) > FLT_MAX)
                return "rounded_chain";
-            float rounded = value;
-            if ((left.a && fmaf(left.a, left.b, y) != rounded) ||
-                (right.a && fmaf(right.a, right.b, x) != rounded))
-               return "contraction";
+            const float rounded = value;
+            /* Even when a*b is exact, c can itself be a rounded
+             * product. Either product could fuse with the other term. */
+            const float l = left.a ? fmaf(left.a, left.b, y) : rounded;
+            const float r = right.a ? fmaf(right.a, right.b, x) : rounded;
+            if (l != rounded || r != rounded) {
+               if (!hk_cover_depth_only(p, i) || !hk_cover_float(l) ||
+                   !hk_cover_float(r))
+                  return "contraction";
+               z_min = MIN3(rounded, l, r);
+               z_max = MAX3(rounded, l, r);
+            }
             value = rounded;
             sum.magnitude = FLT_MAX;
             sum.limit = FLT_MIN; /* Reject another nonzero addend. */
@@ -693,7 +720,17 @@ hk_cover_transform(float dst[4], float *reg, const struct hk_position_program *p
    }
    for (unsigned i = 0; i < 4; ++i)
       dst[i] = reg[p->output[i]];
-   return dst[3] > 0 ? NULL : "w<=0";
+   if (!(dst[3] > 0))
+      return "w<=0";
+   /* Pass the offending endpoint through to the usual Z clip test
+    * and its diagnostic. Zero is inside both clip conventions. */
+   if (!d->depth_clip_disabled) {
+      if (z_min < (d->negative_one_to_one ? -dst[3] : 0))
+         dst[2] = z_min;
+      else if (z_max > dst[3])
+         dst[2] = z_max;
+   }
+   return NULL;
 }
 
 static inline const char *
@@ -800,7 +837,7 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
          }
       }
       unsigned instruction = 0;
-      miss = hk_cover_transform(pos[i], reg, p, &instruction);
+      miss = hk_cover_transform(pos[i], reg, d, &instruction);
       if (miss) {
          if (order.detail) {
             if (!strcmp(miss, "w<=0")) {

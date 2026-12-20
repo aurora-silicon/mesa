@@ -1613,6 +1613,34 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
       project[12] = -0.5f;
       CHECK(!hk_cover_record(cmd, &proof, &stages, strip, HK_VS_COVER_QUAD4_STRIP, 0));
       CHECK(!hk_cover_evaluate(&proof));
+      /* Op 33 adds 1 * -5.00017881 to a rounded 5.01017952.
+       * Fusing the product carried by C changes Z, but neither result
+       * clips a vertex. Exercise the full two-stage position program. */
+      CHECK(prog->output[2] == HK_POS_FIRST_OP + 33);
+      struct hk_position_instr *z = &proof.program.ops[33];
+      SWAP(z->a, z->b);
+      mat[14] = 3;
+      project[10] = 1.6700598f;
+      project[14] = -5.00017881f;
+      const float c = 5.01017952f;
+      CHECK((float)(3.0 * project[10]) == c);
+      CHECK(fmaf(3, project[10], project[14]) != c + project[14]);
+      CHECK(!hk_cover_evaluate(&proof));
+      /* At the near plane the unfused result is zero and the other
+       * contraction is negative. Only the [-W,W] convention admits it. */
+      project[14] = -c;
+      CHECK(fmaf(3, project[10], -c) < 0);
+      CHECK(!strcmp(hk_cover_evaluate_ordered(&proof, debug), "coverage"));
+      CHECK(strstr(detail.text, "z_clip"));
+      proof.negative_one_to_one = true;
+      CHECK(!hk_cover_evaluate(&proof));
+      proof.negative_one_to_one = false;
+      proof.depth_clip_disabled = true;
+      CHECK(!hk_cover_evaluate(&proof));
+      proof.depth_clip_disabled = false;
+      mat[14] = 0;
+      project[10] = 1;
+      project[14] = 0;
       project[0] *= 0.5f;
       CHECK(!strcmp(hk_cover_evaluate(&proof), "coverage"));
       project[0] *= 2;
