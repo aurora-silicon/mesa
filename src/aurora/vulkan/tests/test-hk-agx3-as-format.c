@@ -934,45 +934,44 @@ check_m5_static_envelopes(void)
                      .internal_node_offset = 1024 + 3 * sizeof(struct vk_ir_triangle_node)},
       };
    }
-   assert(!hk_m5_can_batch_static_envelopes(states, N, NULL));
-   assert(!hk_m5_can_batch_static_envelopes(states, N, "0"));
-   assert(!hk_m5_can_batch_static_envelopes(states, N, "10"));
-   assert(!hk_m5_can_batch_static_envelopes(states, 1, "1"));
-   assert(hk_m5_can_batch_static_envelopes(states, 2, "1"));
-   assert(hk_m5_can_batch_static_envelopes(states, N, "1"));
+   assert(!hk_m5_can_batch_static_envelopes(states, 0));
+   assert(!hk_m5_can_batch_static_envelopes(states, 1));
+   assert(hk_m5_can_batch_static_envelopes(states, 2));
+   assert(hk_m5_can_batch_static_envelopes(states, HK_M5_STATIC_ENVELOPES));
+   assert(hk_m5_can_batch_static_envelopes(states, N));
 
    VkAccelerationStructureBuildGeometryInfoKHR *last = &infos[N - 1];
    const VkAccelerationStructureBuildGeometryInfoKHR saved = *last;
    last->flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
-   assert(!hk_m5_can_batch_static_envelopes(states, N, "1"));
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
    last->flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
-   assert(!hk_m5_can_batch_static_envelopes(states, N, "1"));
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
    last->flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
-   assert(hk_m5_can_batch_static_envelopes(states, N, "1"));
+   assert(hk_m5_can_batch_static_envelopes(states, N));
    last->mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
-   assert(!hk_m5_can_batch_static_envelopes(states, N, "1"));
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
    *last = saved;
    states[0].indirect_addr = 0x1000;
-   assert(!hk_m5_can_batch_static_envelopes(states, N, "1"));
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
    states[0].indirect_addr = 0;
    geom.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
-   assert(!hk_m5_can_batch_static_envelopes(states, N, "1"));
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
    geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
    ranges[1].primitiveCount = 0;
-   assert(!hk_m5_can_batch_static_envelopes(states, N, "1"));
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
    ranges[1].primitiveCount = 2;
 
    last->scratchData.deviceAddress++;
-   assert(!hk_m5_can_batch_static_envelopes(states, N, "1"));
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
    last->scratchData.deviceAddress = (UINT64_C(1) << 48) - 128;
-   assert(!hk_m5_can_batch_static_envelopes(states, N, "1"));
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
    last->scratchData.deviceAddress = infos[0].scratchData.deviceAddress + 128;
-   assert(!hk_m5_can_batch_static_envelopes(states, N, "1"));
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
    last->scratchData.deviceAddress = dst[0].addr;
-   assert(!hk_m5_can_batch_static_envelopes(states, N, "1"));
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
    *last = saved;
    dst[N - 1].addr = dst[0].addr;
-   assert(!hk_m5_can_batch_static_envelopes(states, N, "1"));
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
 }
 
 int

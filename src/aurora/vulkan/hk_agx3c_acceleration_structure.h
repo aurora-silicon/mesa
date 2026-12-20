@@ -82,8 +82,7 @@ hk_m5_update_barrier_info(void)
 }
 
 bool hk_m5_can_batch_static_envelopes(
-   const struct vk_acceleration_structure_build_state *states, uint32_t count,
-   const char *option);
+   const struct vk_acceleration_structure_build_state *states, uint32_t count);
 
 /* Match the phase numbers in agx3c_legacy_plan.comp. */
 enum hk_m5_plan_phase {

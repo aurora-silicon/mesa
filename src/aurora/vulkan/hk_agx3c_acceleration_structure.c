@@ -17,7 +17,6 @@
 #include "hk_acceleration_structure.h"
 #include "hk_agx3c_acceleration_structure.h"
 #include "hk_agx3_as_layout.h"
-#include "util/u_debug.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/cache_ops.h"
 #include "util/u_atomic.h"
@@ -552,8 +551,6 @@ static_assert(sizeof(struct hk_m5_static_envelope_task) == 16 &&
 static_assert(HK_M5_STATIC_ENVELOPES * sizeof(struct hk_m5_static_envelope_task)
                  <= HK_MAX_PUSH_SIZE, "static envelope push ABI");
 
-DEBUG_GET_ONCE_OPTION(m5_static_envelopes, "BRL_PERF_BATCH_STATIC_ENVELOPES", "")
-
 struct hk_m5_as_range {
    uint64_t start, end;
 };
@@ -625,10 +622,9 @@ hk_m5_static_ranges(const struct vk_acceleration_structure_build_state *state,
 
 bool
 hk_m5_can_batch_static_envelopes(
-   const struct vk_acceleration_structure_build_state *states, uint32_t count,
-   const char *option)
+   const struct vk_acceleration_structure_build_state *states, uint32_t count)
 {
-   if (count < 2 || !option || strcmp(option, "1") != 0)
+   if (count < 2)
       return false;
 
    /* Vulkan requires independent builds. Check address intervals across the
@@ -1964,9 +1960,8 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return;
       }
-      const bool static_batch = build_count > 1 &&
-         hk_m5_can_batch_static_envelopes(states, build_count,
-                                          debug_get_option_m5_static_envelopes());
+      const bool static_batch =
+         hk_m5_can_batch_static_envelopes(states, build_count);
       uint32_t item_count = 0;
       for (uint32_t i = 0; i < build_count; ++i) {
          const struct vk_acceleration_structure_build_state *state = &states[i];
