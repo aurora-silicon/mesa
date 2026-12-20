@@ -5,6 +5,7 @@
  * compiled shaders and host-backed GPU allocations.
  */
 #include "../hk_cmd_draw.c"
+#include "hk_buffer_view.h"
 #include "hk_instance.h"
 #include "vk_alloc.h"
 #include "vk_pipeline_layout.h"
@@ -551,6 +552,8 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
       {-1, 1, 0, 1}, {1, -1, 0, 1}, {1, 1, 0, 1},
    }, .matrices[0] = {[0] = 1, [5] = 1, [10] = 1, [15] = 1}};
    float (*vertices)[4] = slab.vertices;
+   float clip_quad[4][4];
+   memcpy(clip_quad, vertices, sizeof(clip_quad));
    float *mat = slab.matrices[0];
    uint16_t i16[] = {0, 1, 2, 3, 3, 2, 4};
    uint32_t i32[] = {0, 1, 2, 3, 3, 2, 4};
@@ -565,37 +568,80 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    simple_mtx_init(&mem.shader_reach.lock, mtx_plain);
    const VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-   CHECK(!hk_cover_input_allowed(&mem, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT));
-   CHECK(!hk_cover_input_allowed(&mem, 0));
+   CHECK(hk_cover_memory_reject(&mem, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT));
+   CHECK(hk_cover_memory_reject(&mem, 0));
    bo.flags = AGX_BO_GPU_CACHED;
-   CHECK(!hk_cover_input_allowed(&mem, coherent));
+   CHECK(hk_cover_memory_reject(&mem, coherent));
    CHECK(!hk_device_memory_copy_map(&mem));
    bo.flags = AGX_BO_SHAREABLE;
-   CHECK(!hk_cover_input_allowed(&mem, coherent));
+   CHECK(hk_cover_memory_reject(&mem, coherent));
    bo.flags = AGX_BO_WRITEBACK;
-   CHECK(hk_cover_input_allowed(&mem, coherent));
+   CHECK(!hk_cover_memory_reject(&mem, coherent));
    struct hk_physical_device *pdev = hk_device_physical(dev);
    pdev->mem_type_count = 1;
    pdev->mem_types[0].propertyFlags = coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
    dev->dev.ops.bo_mmap_independent = true;
    dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
    cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   dev->vk.enabled_features.descriptorBuffer = true;
+   dev->vk.enabled_features.accelerationStructure = true;
+   const VkBufferUsageFlags2 pooled =
+      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+      VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT |
+      VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+
+   /* Describe storage before any draw input exists on this allocation. */
+   struct hk_buffer output = {
+      .vk.base.type = VK_OBJECT_TYPE_BUFFER, .vk.base.device = &dev->vk,
+      .vk.size = sizeof(slab.padding),
+      .vk.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                  VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+                  VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
+                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+   };
+   VkDevice device = hk_device_to_handle(dev);
+   VkBuffer out = hk_buffer_to_handle(&output);
+   VkBindBufferMemoryInfo output_bind = {
+      .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+      .buffer = out, .memory = hk_device_memory_to_handle(&mem),
+   };
+   CHECK(hk_BindBufferMemory2(device, 1, &output_bind) == VK_SUCCESS);
+   VkDescriptorAddressInfoEXT ai = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+      .address = va.addr, .range = 16,
+   };
+   VkDescriptorGetInfoEXT get = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+      .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .data.pStorageBuffer = &ai,
+   };
+   uint8_t record[128] = {0};
+   hk_GetDescriptorEXT(device, &get, sizeof(record), record);
+   CHECK(hk_cover_range_miss(&mem, 15, 2));
+   CHECK(!hk_cover_range_miss(&mem, 16, 240));
+   ai.address += 64;
+   ai.format = VK_FORMAT_R32_UINT;
+   get.type = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+   get.data.pStorageTexelBuffer = &ai;
+   hk_GetDescriptorEXT(device, &get, sizeof(record), record);
+   CHECK(hk_cover_range_miss(&mem, 63, 2));
+   CHECK(!hk_cover_range_miss(&mem, 16, 48));
+   CHECK(!hk_cover_range_miss(&mem, 80, 176));
+   CHECK(!dev->cover_physical_writes);
+
    struct hk_buffer buffers[3] = {0};
    const uint32_t sizes[] = {
       sizeof(slab.vertices), sizeof(slab.indices), sizeof(slab.matrices),
-   };
-   const uint32_t usage[] = {
-      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(buffers); ++i) {
       buffers[i].vk.base.type = VK_OBJECT_TYPE_BUFFER;
       buffers[i].vk.base.device = &dev->vk;
       buffers[i].vk.size = sizes[i];
-      buffers[i].vk.usage = usage[i] | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                            VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+      buffers[i].vk.usage = pooled;
       VkBindBufferMemoryInfo bind = {
          .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
          .buffer = hk_buffer_to_handle(&buffers[i]),
@@ -816,21 +862,88 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
    CHECK(!hk_cover_push_ubo(layout, p.binding));
    hk_CmdPushDescriptorSet2KHR(cb, &pi);
-   CHECK(mem.cover_gpu_written);
+   CHECK(!mem.cover_gpu_written);
    CHECK(!strcmp(hk_cover_evaluate(&d), "gpu_written"));
+   CHECK(!hk_cover_range_miss(&mem, 768, 128));
+   memcpy(vertices, clip_quad, sizeof(clip_quad));
+   CHECK(!hk_cover_evaluate(&cs.cover_draw));
 
+   /* The output shares the slab with the live fullscreen vertex buffer.
+    * Fill the gap between the two address descriptors and test both edges. */
+   VkDeviceSize xfb_offset = 16, xfb_size = 48;
+   hk_CmdBindTransformFeedbackBuffersEXT(cb, 0, 1, &out, &xfb_offset, &xfb_size);
+   CHECK(hk_cover_range_miss(&mem, 16, 48));
+   CHECK(!hk_cover_range_miss(&mem, 80, 176));
+   CHECK(!hk_cover_evaluate(&cs.cover_draw));
+
+   layout->vk.flags = 0;
+   layout->binding[0].offset = 0;
+   layout->binding[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+   layout->vk.dynamic_descriptor_count = 1;
+   bi = (VkDescriptorBufferInfo){.buffer = out, .offset = 192, .range = 16};
+   write.dstSet = handle;
+   write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+   hk_UpdateDescriptorSets(device, 1, &write, 0, NULL);
+   CHECK(hk_cover_range_miss(&mem, 255, 1));
+   CHECK(!hk_cover_range_miss(&mem, 80, 112));
+   CHECK(!hk_cover_evaluate(&cs.cover_draw));
+
+   struct hk_buffer_view view = {
+      .vk.base.type = VK_OBJECT_TYPE_BUFFER_VIEW,
+      .vk.buffer = &output.vk, .vk.offset = 128, .vk.range = 16,
+   };
+   VkBufferView view_handle = hk_buffer_view_to_handle(&view);
+   layout->binding[0].type = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+   layout->binding[0].stride = HK_MAX_DESCRIPTOR_SIZE;
+   layout->descriptor_generation = agx_chip_descriptor_generation(dev->dev.chip);
+   dynamic->mapped_ptr = record;
+   dynamic->size = sizeof(record);
+   write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+   write.pTexelBufferView = &view_handle;
+   hk_UpdateDescriptorSets(device, 1, &write, 0, NULL);
+   CHECK(hk_cover_range_miss(&mem, 127, 2));
+   CHECK(!hk_cover_range_miss(&mem, 144, 48));
+   CHECK(hk_cover_background(&cs, true, &miss) == &cs.cover_draw.bg);
+   hk_sync_note_buffer_destroy(dev, &output);
+
+   /* A new alias cannot forget old writes. A storage-capable binding alone
+    * must leave the original draw valid until a storage descriptor is made. */
    struct hk_buffer alias = {
-      .vk.base.type = VK_OBJECT_TYPE_BUFFER, .vk.size = 64,
-      .vk.usage = VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
+      .vk.base.type = VK_OBJECT_TYPE_BUFFER, .vk.base.device = &dev->vk,
+      .vk.size = 320, .vk.usage = pooled,
    };
-   const VkBindBufferMemoryInfo alias_bind = {
-      .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
-      .buffer = hk_buffer_to_handle(&alias),
-      .memory = hk_device_memory_to_handle(&mem), .memoryOffset = 256,
-   };
-   CHECK(hk_BindBufferMemory2(hk_device_to_handle(dev), 1, &alias_bind) == VK_SUCCESS);
+   output_bind.buffer = hk_buffer_to_handle(&alias);
+   CHECK(hk_BindBufferMemory2(device, 1, &output_bind) == VK_SUCCESS);
+   struct hk_cover_input input;
+   CHECK(!strcmp(hk_cover_bind(dev, &input, (struct hk_addr_range){va.addr, 64},
+                               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, va.addr),
+                 "gpu_written"));
+   CHECK(!hk_cover_evaluate(&cs.cover_draw));
+   layout->binding[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+   layout->binding[0].stride = sizeof(struct hk_storage_buffer_address);
+   bi = (VkDescriptorBufferInfo){.buffer = output_bind.buffer, .offset = 256,
+                                 .range = VK_WHOLE_SIZE};
+   write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+   hk_UpdateDescriptorSets(device, 1, &write, 0, NULL);
    hk_sync_note_buffer_destroy(dev, &alias);
-   CHECK(!strcmp(hk_cover_evaluate(&d), "usage"));
+   CHECK(!strcmp(hk_cover_evaluate(&cs.cover_draw), "gpu_written"));
+   CHECK(hk_cover_background(&cs, true, &miss) == &cs.cr.bg.main);
+   CHECK(!mem.cover_gpu_written);
+
+   /* A high usage bit must survive the 64-bit mask check. */
+   alias.vk.device_address = 0;
+   alias.vk.size = 64;
+   alias.vk.usage |= VK_BUFFER_USAGE_2_MEMORY_DECOMPRESSION_BIT_EXT;
+   output_bind.memoryOffset = 512;
+   CHECK(hk_BindBufferMemory2(device, 1, &output_bind) == VK_SUCCESS);
+   hk_sync_note_buffer_destroy(dev, &alias);
+   CHECK(!strcmp(hk_cover_range_miss(&mem, 512, 64), "usage"));
+   hk_cover_address_write(dev, va.addr + sizeof(slab), 16);
+   CHECK(dev->cover_physical_writes);
+   dev->cover_physical_writes = false;
+   dev->vk.enabled_features.descriptorBuffer = false;
+   dev->vk.enabled_features.accelerationStructure = false;
+   util_dynarray_fini(&mem.cover_writes);
 
    desc->push[0] = NULL;
    desc->sets[0] = NULL;

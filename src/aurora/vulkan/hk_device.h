@@ -193,7 +193,8 @@ struct hk_device {
     * hk_BindImageMemory2(), hk_DestroyImage(), hk_BindBufferMemory2(),
     * hk_DestroyBuffer(), sparse binds, and hk_FreeMemory(). */
    simple_mtx_t image_va_binds_lock;
-   /* Private coherent allocations with draw inputs by VA, under image_va_binds_lock. */
+   /* Direct allocations by VA, including descriptor targets.
+    * Protected by image_va_binds_lock. */
    struct rb_tree cover_inputs;
    /* Sticky across queues and recordings, including cached shaders. */
    bool cover_physical_writes;

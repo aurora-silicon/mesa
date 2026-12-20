@@ -18,6 +18,7 @@
 #include "hk_queue.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
+#include "hk_frame_anatomy.h"
 #include "hk_physical_device.h"
 #include "hk_sync.h"
 #include "util/u_atomic.h"
@@ -768,6 +769,8 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
    }
    agx_bo_unreference(&dev->dev, buffer->sparse_map);
 
+   if (unlikely(buffer->cover_reject))
+      hk_frame_anatomy_forget_buffer(dev, buffer);
    hk_sync_note_buffer_destroy(dev, buffer);
 
    vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
@@ -864,57 +867,65 @@ unsupported:
       };
 }
 
-/* One tree entry per allocation, even if multiple threads bind subranges.
- * The existing live buffer list supplies exact VkBuffer bounds at draw time.
- * Never infer cleanliness from destroying an alias or remapping a slab. */
-static void
+/* Register private direct bindings even before the first draw input. A
+ * writable descriptor may be obtained by address before an alias is bound.
+ * Keep device-private descriptor targets distinguishable from unknown VAs. */
+static const char *
 hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
                           struct hk_device_memory *mem, uint64_t offset)
 {
-   const VkBufferUsageFlags2 inputs = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-   const VkBufferUsageFlags2 allowed = inputs | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-   const VkBufferUsageFlags2 usage = buffer->vk.usage;
-   if (!buffer->va_bind_tracked || buffer->vk.create_flags ||
-       !mem->bo || !mem->bo->va || !mem->vk.size ||
+   if (!dev->dev.ops.bo_mmap_independent) {
+      hk_cover_note_write(mem);
+      return "no_independent_map";
+   }
+   if (!buffer->va_bind_tracked || buffer->vk.create_flags) {
+      hk_cover_note_write(mem);
+      return buffer->vk.create_flags ? "create_flags" : "untracked_binding";
+   }
+   if (!mem->bo || !mem->bo->va || !mem->vk.size ||
        mem->vk.size > mem->bo->size || offset > mem->vk.size ||
        buffer->vk.size > mem->vk.size - offset ||
        hk_device_memory_addr(mem) > UINT64_MAX - mem->vk.size) {
       hk_cover_note_write(mem);
-      return;
+      return "allocation_bounds";
    }
-   /* Storage descriptors written by the API are tracked at creation, before
-    * copies, pushes or late updates can expose them. Descriptor buffers and
-    * AS scratch can bypass those writes entirely. Keep unsafe slabs in the
-    * lookup so the profiler can distinguish usage from mapping failures. */
-   if (!usage || (usage & ~allowed) ||
-       ((usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) &&
-        (dev->vk.enabled_features.descriptorBuffer ||
-         dev->vk.enabled_features.accelerationStructure))) {
-      p_atomic_set(&mem->cover_unsupported_usage, true);
-      hk_cover_note_write(mem);
-   }
-   if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)
-      p_atomic_set(&mem->cover_bda, true);
-   if (!(usage & inputs) || !dev->dev.ops.bo_mmap_independent)
-      return;
 
    const struct hk_physical_device *pdev = hk_device_physical(dev);
-   if (!pdev || mem->vk.memory_type_index >= pdev->mem_type_count ||
-       !hk_cover_input_allowed(mem,
-          pdev->mem_types[mem->vk.memory_type_index].propertyFlags))
-      return;
+   const char *reject = !pdev || mem->vk.memory_type_index >= pdev->mem_type_count
+      ? "memory_type"
+      : hk_cover_memory_reject(mem,
+           pdev->mem_types[mem->vk.memory_type_index].propertyFlags);
+   const VkBufferUsageFlags2 usage = buffer->vk.usage;
+   const VkBufferUsageFlags2 allowed =
+      VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+      VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
+      VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |
+      VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+      VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR |
+      VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT;
+
+   if (reject)
+      hk_cover_note_write(mem);
+   else if (!usage || (usage & ~allowed))
+      hk_cover_note_range(mem, offset, buffer->vk.size, true);
+   if (usage & VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT)
+      p_atomic_set(&mem->cover_bda, true);
 
    simple_mtx_lock(&dev->image_va_binds_lock);
    if (!mem->cover_size) {
       mem->cover_size = mem->vk.size;
+      mem->cover_reject = reject;
       rb_tree_insert(&dev->cover_inputs, &mem->cover_node, hk_cover_input_order);
    }
    simple_mtx_unlock(&dev->image_va_binds_lock);
+   return reject;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -931,7 +942,13 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          hk_sync_note_buffer_va_bind(dev, buffer, mem,
                                      pBindInfos[i].memoryOffset);
 
-         hk_cover_note_buffer_bind(dev, buffer, mem, pBindInfos[i].memoryOffset);
+         const uint64_t offset = pBindInfos[i].memoryOffset;
+         const char *reject = hk_cover_note_buffer_bind(dev, buffer, mem, offset);
+         if (unlikely(reject && dev->frame_anatomy)) {
+            uint64_t addr = buffer->va ? hk_buffer_address_ro(buffer, 0)
+                                       : hk_device_memory_addr(mem) + offset;
+            hk_frame_anatomy_reject_buffer(dev, buffer, mem, addr, reject);
+         }
 
          if (mem->alias_fd) {
             buffer->alias_fd = true;

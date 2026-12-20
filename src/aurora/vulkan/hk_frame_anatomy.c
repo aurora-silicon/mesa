@@ -35,6 +35,7 @@
 #include "agx_pack.h"
 #include "aurora/libagx/query.h"
 #include "drm-uapi/asahi_drm.h"
+#include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_queue.h"
@@ -106,6 +107,9 @@ struct hk_frame_anatomy {
     * (hk_frame_anatomy_note); the limit is HK_FRAME_ANATOMY_NOTES. */
    uint32_t notes, notes_dropped, note_limit;
    bool cover_notes;
+   struct list_head cover_rejects;
+   uint64_t cover_misses[5];
+   unsigned cover_miss_count;
 
    /* HK_FRAME_ANATOMY_DUMP=<dir>: each sampled fragment program's binary is
     * written once to <dir>/fs-<hash>.bin. */
@@ -170,6 +174,92 @@ hk_frame_anatomy_note(struct hk_device *dev, const char *fmt, ...)
    } else {
       fa->notes_dropped++;
    }
+   simple_mtx_unlock(&fa->lock);
+}
+
+/* Failed bindings need not have a VA-tree entry, and memory can be freed
+ * before the buffer. Snapshot the flags, never retain a memory pointer. */
+struct hk_fa_cover_reject {
+   struct list_head link;
+   uint64_t addr, size, usage;
+   uint32_t create_flags, alloc_flags, bo_flags;
+   const char *reason;
+};
+
+void
+hk_frame_anatomy_reject_buffer(struct hk_device *dev, struct hk_buffer *buf,
+                               const struct hk_device_memory *mem,
+                               uint64_t addr, const char *reason)
+{
+   struct hk_frame_anatomy *fa = dev->frame_anatomy;
+   if (!fa->cover_notes ||
+       !(buf->vk.usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                          VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)))
+      return;
+
+   simple_mtx_lock(&fa->lock);
+   if (fa->cover_miss_count < ARRAY_SIZE(fa->cover_misses)) {
+      struct hk_fa_cover_reject *r = calloc(1, sizeof(*r));
+      if (r) {
+         r->addr = addr;
+         r->size = buf->vk.size;
+         r->usage = buf->vk.usage;
+         r->create_flags = buf->vk.create_flags;
+         r->alloc_flags = mem->vk.alloc_flags;
+         r->bo_flags = mem->bo ? mem->bo->flags : 0;
+         r->reason = reason;
+         list_add(&r->link, &fa->cover_rejects);
+         buf->cover_reject = r;
+      }
+   }
+   simple_mtx_unlock(&fa->lock);
+}
+
+void
+hk_frame_anatomy_forget_buffer(struct hk_device *dev, struct hk_buffer *buf)
+{
+   struct hk_frame_anatomy *fa = dev->frame_anatomy;
+   if (!fa)
+      return;
+   simple_mtx_lock(&fa->lock);
+   list_del(&buf->cover_reject->link);
+   free(buf->cover_reject);
+   buf->cover_reject = NULL;
+   simple_mtx_unlock(&fa->lock);
+}
+
+void
+hk_frame_anatomy_cover_miss(struct hk_device *dev, uint64_t addr,
+                            VkBufferUsageFlags2 usage)
+{
+   struct hk_frame_anatomy *fa = dev->frame_anatomy;
+   if (!fa->cover_notes)
+      return;
+
+   simple_mtx_lock(&fa->lock);
+   if (fa->cover_miss_count == ARRAY_SIZE(fa->cover_misses))
+      goto out;
+   for (unsigned i = 0; i < fa->cover_miss_count; ++i) {
+      if (fa->cover_misses[i] == addr)
+         goto out;
+   }
+   fa->cover_misses[fa->cover_miss_count++] = addr;
+   const struct hk_fa_cover_reject unknown = {.reason = "no_binding"};
+   const struct hk_fa_cover_reject *r = &unknown;
+   list_for_each_entry(struct hk_fa_cover_reject, candidate, &fa->cover_rejects,
+                       link) {
+      if ((candidate->usage & usage) && addr >= candidate->addr &&
+          addr - candidate->addr < candidate->size) {
+         r = candidate;
+         break;
+      }
+   }
+   fprintf(fa->file, "N cover_miss=memory va=0x%" PRIx64 " usage=0x%" PRIx64
+           " create_flags=0x%x alloc_flags=0x%x bo_flags=0x%x reject_reason=%s\n",
+           addr, r->usage, r->create_flags, r->alloc_flags, r->bo_flags, r->reason);
+   fflush(fa->file);
+out:
    simple_mtx_unlock(&fa->lock);
 }
 
@@ -443,6 +533,7 @@ hk_frame_anatomy_init(struct hk_device *dev)
    simple_mtx_init(&fa->lock, mtx_plain);
    util_dynarray_init(&fa->pending, NULL);
    util_dynarray_init(&fa->pools, NULL);
+   list_inithead(&fa->cover_rejects);
 
    static const char *const mode_names[] = {"all", "edges", "none"};
    fprintf(fa->file,
@@ -505,6 +596,10 @@ hk_frame_anatomy_finish(struct hk_device *dev)
    agx_bo_unreference(&dev->dev, fa->ts_bo);
    util_dynarray_fini(&fa->pending);
    util_dynarray_fini(&fa->pools);
+   list_for_each_entry_safe(struct hk_fa_cover_reject, r, &fa->cover_rejects, link) {
+      list_del(&r->link);
+      free(r);
+   }
    simple_mtx_destroy(&fa->lock);
    if (fa->own_file)
       fclose(fa->file);

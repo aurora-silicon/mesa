@@ -31120,6 +31120,7 @@ hk_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer,
       uint32_t idx = firstBinding + i;
       uint64_t size = pSizes ? pSizes[i] : VK_WHOLE_SIZE;
 
+      hk_cover_buffer_write_range(buffer, pOffsets[i], size);
       gfx->xfb[idx] = hk_buffer_addr_range(buffer, pOffsets[i], size, false);
    }
 }
@@ -31245,6 +31246,13 @@ hk_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer,
    uint64_t addrs[MAX_XFB_BUFFERS];
    hk_xfb_counter_buffer_addrs(cmd, firstCounterBuffer, counterBufferCount,
                                pCounterBuffers, pCounterBufferOffsets, addrs);
+   /* Begin reads the counters. End writes them back. */
+   for (uint32_t i = 0; pCounterBuffers && i < counterBufferCount; i++) {
+      VK_FROM_HANDLE(hk_buffer, buffer, pCounterBuffers[i]);
+      hk_cover_buffer_write_range(buffer,
+                                  pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0,
+                                  sizeof(uint32_t));
+   }
    hk_begin_end_xfb(commandBuffer, firstCounterBuffer, counterBufferCount,
                     addrs, false);
 }

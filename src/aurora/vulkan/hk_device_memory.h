@@ -88,7 +88,9 @@ struct hk_device_memory {
    uint64_t cover_size;
    /* Sticky across all buffer lifetimes on this allocation. */
    bool cover_gpu_written;
-   bool cover_unsupported_usage;
+   /* Sorted, disjoint byte intervals under shader_reach.lock. */
+   struct util_dynarray cover_writes;
+   const char *cover_reject; /* Immutable after insertion in cover_inputs. */
    bool cover_bda;
    bool cover_mapped; /* Atomic. The application mapping itself can move. */
 
@@ -155,21 +157,32 @@ hk_device_memory_addr(const struct hk_device_memory *mem)
 
 /* Only the WC and CPU-writeback memory types are coherent. GPU_CACHED
  * denotes the private, non-host-visible PTE mode (hk_MapMemory2KHR). */
-static inline bool
-hk_cover_input_allowed(const struct hk_device_memory *mem,
+static inline const char *
+hk_cover_memory_reject(const struct hk_device_memory *mem,
                        VkMemoryPropertyFlags flags)
 {
    const VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-   return (flags & coherent) == coherent &&
-          !(mem->vk.alloc_flags & ~(VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT |
-                                   VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)) &&
-          !mem->vk.import_handle_type && !mem->vk.export_handle_types &&
-          !mem->vk.host_ptr && !mem->alias_fd && !mem->alias_import &&
-          !mem->host_alias_tracked &&
-          !(mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR |
-                              AGX_BO_GPU_CACHED | AGX_BO_READONLY));
+   if ((flags & coherent) != coherent)
+      return "not_host_coherent";
+   if (mem->vk.alloc_flags & ~(VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT |
+                               VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT))
+      return "alloc_flags";
+   if (mem->vk.import_handle_type || mem->vk.export_handle_types ||
+       mem->vk.host_ptr || mem->alias_fd || mem->alias_import ||
+       mem->host_alias_tracked)
+      return "external";
+   if (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR |
+                         AGX_BO_GPU_CACHED | AGX_BO_READONLY))
+      return "bo_flags";
+   return NULL;
 }
+
+void hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
+                         uint64_t size, bool unsupported);
+const char *hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset,
+                                uint64_t size);
+void hk_cover_address_write(struct hk_device *dev, uint64_t addr, uint64_t size);
 
 static inline void
 hk_cover_note_write(struct hk_device_memory *mem)

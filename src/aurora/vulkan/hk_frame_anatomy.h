@@ -29,6 +29,8 @@
 #include "vulkan/vulkan_core.h"
 
 struct hk_device;
+struct hk_buffer;
+struct hk_device_memory;
 struct hk_queue;
 struct hk_cs;
 struct hk_sync_resolved;
@@ -63,6 +65,14 @@ void hk_frame_anatomy_finish(struct hk_device *dev);
 #define HK_FA_NOTE_LIMIT 4096
 void hk_frame_anatomy_note(struct hk_device *dev, const char *fmt, ...)
    PRINTFLIKE(2, 3);
+
+/* The first five distinct missing input VAs have their own note budget. */
+void hk_frame_anatomy_reject_buffer(struct hk_device *dev, struct hk_buffer *buf,
+                                    const struct hk_device_memory *mem,
+                                    uint64_t addr, const char *reason);
+void hk_frame_anatomy_forget_buffer(struct hk_device *dev, struct hk_buffer *buf);
+void hk_frame_anatomy_cover_miss(struct hk_device *dev, uint64_t addr,
+                                 VkBufferUsageFlags2 usage);
 
 /* Active M5 AS recording mode bitmask tracked on hk_cmd_buffer::state only
  * while the frame anatomy profiler is enabled. */

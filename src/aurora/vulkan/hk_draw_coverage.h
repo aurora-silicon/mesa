@@ -5,15 +5,18 @@
 
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
+#include "hk_frame_anatomy.h"
 #include <math.h>
 
 /* This reference is valid for the lifetime of a submitted draw, just like
  * its GPU address. Do not sample application bytes during recording. */
 static inline const char *
-hk_cover_input_miss(const struct hk_device_memory *mem)
+hk_cover_input_miss(struct hk_cover_input input)
 {
-   if (p_atomic_read(&mem->cover_gpu_written))
-      return p_atomic_read(&mem->cover_unsupported_usage) ? "usage" : "gpu_written";
+   struct hk_device_memory *mem = input.mem;
+   const char *miss = hk_cover_range_miss(mem, input.offset, input.size);
+   if (miss)
+      return miss;
    if (p_atomic_read(&mem->has_image_binding))
       return "image_alias";
    if (p_atomic_read(&mem->cover_bda)) {
@@ -39,13 +42,14 @@ hk_cover_bind(struct hk_device *dev, struct hk_cover_input *input,
    simple_mtx_lock(&dev->image_va_binds_lock);
    struct rb_node *node = rb_tree_search(&dev->cover_inputs, &original,
                                          hk_cover_input_compare);
+   bool rejected = !node;
    if (node) {
       struct hk_device_memory *mem =
          rb_node_data(struct hk_device_memory, node, cover_node);
       const uint64_t base = hk_device_memory_addr(mem);
       const uint64_t offset = range.addr - base;
-      miss = hk_cover_input_miss(mem);
-      if (!miss) {
+      rejected = mem->cover_reject != NULL;
+      if (!rejected) {
          miss = "bounds";
          list_for_each_entry(struct hk_buffer, buf, &mem->buffer_va_binds,
                              va_bind_link) {
@@ -58,12 +62,14 @@ hk_cover_bind(struct hk_device *dev, struct hk_cover_input *input,
                continue;
             }
             *input = (struct hk_cover_input){mem, offset, range.range};
-            miss = NULL;
+            miss = hk_cover_input_miss(*input);
             break;
          }
       }
    }
    simple_mtx_unlock(&dev->image_va_binds_lock);
+   if (unlikely(rejected && dev->frame_anatomy))
+      hk_frame_anatomy_cover_miss(dev, original, usage);
    return miss;
 }
 
@@ -256,11 +262,11 @@ hk_cover_transform(float dst[4], const float v[4], const float m[16],
 static inline const char *
 hk_cover_evaluate(const struct hk_cover_draw *d)
 {
-   const char *miss = hk_cover_input_miss(d->vertex.mem);
+   const char *miss = hk_cover_input_miss(d->vertex);
    if (!miss && d->index.mem)
-      miss = hk_cover_input_miss(d->index.mem);
+      miss = hk_cover_input_miss(d->index);
    if (!miss && d->matrix.mem)
-      miss = hk_cover_input_miss(d->matrix.mem);
+      miss = hk_cover_input_miss(d->matrix);
    if (miss)
       return miss;
    const uint8_t *vb = hk_cover_map(d->vertex);

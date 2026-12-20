@@ -931,6 +931,7 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
 
    agx_bo_unreference(&dev->dev, mem->bo);
 
+   util_dynarray_fini(&mem->cover_writes);
    simple_mtx_destroy(&mem->shader_reach.lock);
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
 }
@@ -1153,6 +1154,106 @@ hk_GetDeviceMemoryOpaqueCaptureAddress(
    VK_FROM_HANDLE(hk_device_memory, memory, pInfo->memory);
 
    return hk_device_memory_addr(memory);
+}
+
+/* A write recorded before an input alias is created, or through an alias
+ * destroyed before submission, still matters. Keep the union on the backing
+ * allocation. Half-open intervals may touch without aliasing. */
+struct hk_cover_write {
+   uint64_t lo, hi;
+   bool unsupported;
+};
+
+/* First interval ending at or after lo. */
+static unsigned
+hk_cover_lower_bound(const struct hk_cover_write *ranges, unsigned count,
+                     uint64_t lo)
+{
+   unsigned first = 0;
+   while (first < count) {
+      unsigned mid = first + (count - first) / 2;
+      if (ranges[mid].hi < lo)
+         first = mid + 1;
+      else
+         count = mid;
+   }
+   return first;
+}
+
+void
+hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
+                    uint64_t size, bool unsupported)
+{
+   if (p_atomic_read(&mem->cover_gpu_written))
+      return;
+   if (!size || offset >= mem->vk.size || size > mem->vk.size - offset) {
+      hk_cover_note_write(mem);
+      return;
+   }
+
+   simple_mtx_lock(&mem->shader_reach.lock);
+   struct util_dynarray *writes = &mem->cover_writes;
+   struct hk_cover_write *ranges = writes->data;
+   unsigned count = util_dynarray_num_elements(writes, struct hk_cover_write);
+   unsigned first = hk_cover_lower_bound(ranges, count, offset);
+   unsigned end = first;
+   uint64_t hi = offset + size;
+   while (end < count && ranges[end].lo <= hi) {
+      offset = MIN2(offset, ranges[end].lo);
+      hi = MAX2(hi, ranges[end].hi);
+      unsupported |= ranges[end].unsupported;
+      end++;
+   }
+   if (end != first + 1) {
+      unsigned n = count - (end - first) + 1;
+      if (!util_dynarray_resize(writes, struct hk_cover_write, n)) {
+         hk_cover_note_write(mem);
+         simple_mtx_unlock(&mem->shader_reach.lock);
+         return;
+      }
+      ranges = writes->data;
+      memmove(ranges + first + 1, ranges + end, (count - end) * sizeof(*ranges));
+   }
+   ranges[first] = (struct hk_cover_write){offset, hi, unsupported};
+   simple_mtx_unlock(&mem->shader_reach.lock);
+}
+
+const char *
+hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset, uint64_t size)
+{
+   if (p_atomic_read(&mem->cover_gpu_written))
+      return "gpu_written";
+   const char *miss = NULL;
+   simple_mtx_lock(&mem->shader_reach.lock);
+   const struct util_dynarray *writes = &mem->cover_writes;
+   const struct hk_cover_write *ranges = writes->data;
+   unsigned count = util_dynarray_num_elements(writes, struct hk_cover_write);
+   unsigned i = hk_cover_lower_bound(ranges, count, offset + 1);
+   if (i < count && ranges[i].lo < offset + size)
+      miss = ranges[i].unsupported ? "usage" : "gpu_written";
+   simple_mtx_unlock(&mem->shader_reach.lock);
+   return miss;
+}
+
+/* Resolve descriptor addresses while the allocation is pinned by the tree
+ * lock. Unresolved or alternate addresses require the physical-write veto. */
+void
+hk_cover_address_write(struct hk_device *dev, uint64_t addr, uint64_t size)
+{
+   if (!addr || !size || !dev->dev.ops.bo_mmap_independent)
+      return;
+
+   simple_mtx_lock(&dev->image_va_binds_lock);
+   struct rb_node *node =
+      rb_tree_search(&dev->cover_inputs, &addr, hk_cover_input_compare);
+   if (node) {
+      struct hk_device_memory *mem =
+         rb_node_data(struct hk_device_memory, node, cover_node);
+      hk_cover_note_range(mem, addr - hk_device_memory_addr(mem), size, false);
+   } else {
+      p_atomic_set(&dev->cover_physical_writes, true);
+   }
+   simple_mtx_unlock(&dev->image_va_binds_lock);
 }
 
 /* A buffer or a storage image is bound to bytes [lo, hi) of the memory's BO:
