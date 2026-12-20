@@ -19599,7 +19599,7 @@ hk_maybe_hoist_vertex_preamble(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_agx3bc_path(dev->dev.chip) ||
+   if (!agx_chip_agx3_path(dev->dev.chip) ||
        cmd->in_meta || !cs || !gfx->root || !hw_vs || hw_vs != sw_vs ||
        hk_cmd_late_lazy_vs_api(cmd) != NULL ||
        !linked_vs || !hw_vs->b.info.agx3_preamble_hoistable ||
@@ -27132,7 +27132,8 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
          const struct hk_shader *gs_vs =
             hk_bound_sw_vs_before_gs(&cmd->state.gfx);
          gs_batch = hk_gs_batchable(
-            dev->dev.chip, gs_main->info.gs.xfb, hk_gs_queries_active(cmd),
+            dev->dev.chip, agx_is_indirect(draw.b), gs_main->info.gs.xfb,
+            hk_gs_queries_active(cmd),
             gs_vs->b.info.uses_ray_traversal ||
                gs_main->b.info.uses_ray_traversal);
       }
@@ -28932,7 +28933,7 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
       /* A record after the first of a multi-draw republishes the previous
        * record's program with its own draw parameters. */
       const uint64_t pipeline_program =
-         continuing && agx_chip_agx3bc_path(dev->dev.chip)
+         continuing && agx_chip_agx3_path(dev->dev.chip)
             ? hk_m5_multi_draw_vertex_program(cmd, hw_vs, linked_hw_vs)
             : hk_upload_usc_words(cmd, hw_vs, linked_hw_vs);
 
@@ -29145,11 +29146,8 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
    const bool republishes = hk_gfx_republishes_render_state(cmd);
    /* Batched robust-index draws can patch a VDM_STREAM_LINK on empty draws and
     * omit the 4-byte selector when !republishes, so a non-republishing batch
-    * cannot keep a valid HAL200 bind tail across consecutive draws.
-    * G18G re-encodes vertex loaders into AGX3D rather than populating the
-    * AGX3C multi-draw ioto patch template; keep republishing multi-draws on
-    * hk_g17p_emit_indirect_record(), which still avoids hk_draw_impl(). */
-   if ((batch && !republishes) || (republishes && agx_chip_is_agx3d(chip)) ||
+    * cannot keep a valid HAL200 bind tail across consecutive draws. */
+   if ((batch && !republishes) ||
        hk_cmd_late_lazy_vs_api(cmd) != NULL)
       return start;
 
