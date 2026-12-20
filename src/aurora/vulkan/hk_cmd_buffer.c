@@ -1121,6 +1121,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    cmd->submit_summary = (struct hk_cmd_submit_summary){0};
    hk_cmd_buffer_reset_alias_sites(cmd);
    util_dynarray_clear(&cmd->sparse_sites);
+   util_dynarray_clear(&cmd->cover_copies);
    if (!already_reaped)
       hk_cmd_pending_reap(dev);
    hk_cmd_pending_retain_lost(dev, cmd);
@@ -1174,6 +1175,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    hk_compute_pair_arena_reset(&cmd->compute_pair_arena, true);
    util_dynarray_fini(&cmd->alias_sites);
    util_dynarray_fini(&cmd->sparse_sites);
+   util_dynarray_fini(&cmd->cover_copies);
    util_dynarray_fini(&cmd->lazy_twin_sites);
    util_dynarray_fini(&cmd->lazy_twin_bos);
    util_dynarray_fini(&cmd->large_bos);
@@ -1227,6 +1229,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->large_bos = UTIL_DYNARRAY_INIT;
    cmd->alias_sites = UTIL_DYNARRAY_INIT;
    cmd->sparse_sites = UTIL_DYNARRAY_INIT;
+   cmd->cover_copies = UTIL_DYNARRAY_INIT;
    cmd->lazy_twin_sites = UTIL_DYNARRAY_INIT;
    cmd->lazy_twin_bos = UTIL_DYNARRAY_INIT;
    cmd->meta_push_saves = UTIL_DYNARRAY_INIT;
@@ -2506,6 +2509,8 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
       summary.last_mask[sq] = lm;
    }
 
+   if (cmd->cover_copies.size != 0)
+      flags |= HK_CMD_SUBMIT_HAS_COVER_COPIES;
    if (cmd->alias_sites.size != 0)
       flags |= HK_CMD_SUBMIT_HAS_ALIAS_SITES;
    if (cmd->sparse_sites.size != 0)
@@ -2612,19 +2617,24 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
             hk_cdm_visibility_flush(dev, cs, true);
          } else if (dev->host_alias.dynamic &&
                     agx_chip_is_agx3d(dev->dev.chip) &&
+                    !hk_cdm_visible_completion(dev) &&
                     cs->current == cs->strong_flush_end &&
                     cs->current != cs->memory_flush_end) {
             hk_cdm_note_alias_site(cmd, cs);
          }
 
          /* Where the kernel lets another queue's kick wait for this stream's
-          * completion in firmware, which a weak tail reports before the
-          * stream's writes are visible, end the stream with the strong
-          * memory-scoped flush, upgrading the weak record in place, and say
-          * so in the command (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION).
+          * completion in firmware, which a weak or device-scoped tail reports
+          * before the stream's writes are globally visible, end the stream
+          * with the strong memory-scoped flush, upgrading the trailing barrier
+          * in place, and say so in the command
+          * (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION).
           */
          if (hk_cdm_visible_completion(dev)) {
-            if (cs->current == cs->weak_barrier_end)
+            if (cs->current == cs->weak_barrier_end ||
+                (agx_chip_is_agx3d(dev->dev.chip) &&
+                 cs->current == cs->strong_flush_end &&
+                 cs->current != cs->memory_flush_end))
                hk_cdm_visibility_flush(dev, cs, true);
             cs->visible_completion = cs->current == cs->strong_flush_end &&
                                      cs->current == cs->memory_flush_end;
@@ -3658,6 +3668,10 @@ hk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
       struct hk_api_shader *shader = shaders[i]
          ? container_of(shaders[i], struct hk_api_shader, vk)
          : NULL;
+      /* A physical pointer may reach any addressable slab, even if its
+       * address was never queried through this particular buffer. */
+      if (unlikely(shader && !shader->cover_no_physical && !cmd->in_meta))
+         p_atomic_set(&hk_cmd_buffer_device(cmd)->cover_physical_writes, true);
       if (stages[i] == MESA_SHADER_COMPUTE || stages[i] == MESA_SHADER_KERNEL)
          hk_cmd_bind_compute_shader(cmd, shader);
       else
