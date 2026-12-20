@@ -403,8 +403,8 @@ test_lru_capacity_eviction_drops_oldest(void)
    init_mock_device(&dev);
    mock.expect_bo_map_locked = true;
 
-   /* Cache max size is 256 MiB and single cached BOs are capped at 64 MiB
-    * (max_cache_size / 4). Put four 64 MiB BOs, then a 32 MiB BO. */
+   /* Cache max size is 256 MiB and single cached BOs are capped at 80 MiB
+    * (5/16 of max_cache_size). Put four 64 MiB BOs, then a 32 MiB BO. */
    struct agx_bo *bo1 = agx_bo_create(&dev, 64 * MIB, AIL_PAGESIZE, 0, "a");
    struct agx_bo *bo2 = agx_bo_create(&dev, 64 * MIB, AIL_PAGESIZE, 0, "b");
    struct agx_bo *bo3 = agx_bo_create(&dev, 64 * MIB, AIL_PAGESIZE, 0, "c");
@@ -685,7 +685,7 @@ test_large_buckets_flag_isolation_and_cross_pot_reuse(void)
    init_mock_device(&dev);
 
    /* Cache 16 MiB, 32 MiB, 64 MiB (flags=0) and 16 MiB (AGX_BO_WRITEBACK).
-    * Each BO is <= 64 MiB (max_cache_size / 4) and total = 128 MiB <= 256 MiB
+    * Each BO is <= 80 MiB (5/16 of max_cache_size) and total = 128 MiB <= 256 MiB
     * -> zero evictions. */
    struct agx_bo *b16 = agx_bo_create(&dev, 16 * MIB, 64 * 1024, 0, "16m");
    struct agx_bo *b32 = agx_bo_create(&dev, 32 * MIB, 64 * 1024, 0, "32m");
@@ -744,23 +744,42 @@ test_large_buckets_flag_isolation_and_cross_pot_reuse(void)
    agx_bo_unreference(&dev, g256k);
    agx_bo_cache_evict_all(&dev);
 
-   /* Uncacheable flags and > max_cache_size/4 allocations bypass cache. */
+   /* A 65 MiB BO (e.g. a 4096x4096 RGBA8 render target plus compression
+    * metadata) fits under the 80 MiB (5/16 of 256 MiB) single-BO cap and
+    * reuses the same bucket as 64 MiB. */
+   struct agx_bo *b65 = agx_bo_create(&dev, 65 * MIB, 64 * 1024, 0, "65m");
+   const uint32_t h65 = b65->handle;
+   agx_bo_unreference(&dev, b65);
+   assert(dev.bo_cache.size == 65 * MIB);
+   assert(agx_bo_cache_has(&dev, 65 * MIB, 64 * 1024, 0));
+   struct agx_bo *g65 = agx_bo_create(&dev, 65 * MIB, 64 * 1024, 0, "g65");
+   assert(g65->handle == h65);
+   assert(dev.bo_cache.size == 0);
+   agx_bo_unreference(&dev, g65);
+   agx_bo_cache_evict_all(&dev);
+
+   /* Uncacheable flags and > 5/16 of max_cache_size (80 MiB at 256 MiB)
+    * allocations bypass cache. */
    const unsigned freed_before = mock.freed_count;
    struct agx_bo *nc =
       agx_bo_create(&dev, 64 * 1024, 64 * 1024, AGX_BO_NO_CACHE, "nocache");
    struct agx_bo *sh =
       agx_bo_create(&dev, 64 * 1024, 64 * 1024, AGX_BO_SHARED, "shared");
+   struct agx_bo *over_cap =
+      agx_bo_create(&dev, 81 * MIB, 64 * 1024, 0, "81m-over-cap");
    struct agx_bo *over_quarter =
       agx_bo_create(&dev, 128 * MIB, 64 * 1024, 0, "128m-over-cap");
    struct agx_bo *huge =
       agx_bo_create(&dev, 300 * MIB, 64 * 1024, 0, "huge");
    agx_bo_unreference(&dev, nc);
    agx_bo_unreference(&dev, sh);
+   agx_bo_unreference(&dev, over_cap);
    agx_bo_unreference(&dev, over_quarter);
    agx_bo_unreference(&dev, huge);
    assert(dev.bo_cache.size == 0);
-   assert(mock.freed_count == freed_before + 4);
+   assert(mock.freed_count == freed_before + 5);
    assert(!agx_bo_cache_has(&dev, 64 * 1024, 64 * 1024, AGX_BO_NO_CACHE));
+   assert(!agx_bo_cache_has(&dev, 81 * MIB, 64 * 1024, 0));
    assert(!agx_bo_cache_has(&dev, 128 * MIB, 64 * 1024, 0));
    assert(!agx_bo_cache_has(&dev, 300 * MIB, 64 * 1024, 0));
 
@@ -2438,12 +2457,16 @@ test_ram_scaled_unpurgeable_cap_and_oversize_policy(void)
    struct agx_device dev;
    init_mock_device(&dev);
 
-   /* Unpurgeable (bo_madvise == NULL) on 8 GiB: 64 MiB cap, 16 MiB single BO. */
+   /* Unpurgeable (bo_madvise == NULL) on 8 GiB: 64 MiB cap, 20 MiB single BO. */
    dev.ops.bo_madvise = NULL;
    dev.total_ram_B = 8ull * 1024 * MIB;
+   struct agx_bo *b21 = agx_bo_create(&dev, 21 * MIB, 64 * 1024, 0, "21m");
+   agx_bo_unreference(&dev, b21);
+   assert(dev.bo_cache.size == 0); /* 21 MiB > 5/16 * 64 = 20 MiB */
    struct agx_bo *b20 = agx_bo_create(&dev, 20 * MIB, 64 * 1024, 0, "20m");
    agx_bo_unreference(&dev, b20);
-   assert(dev.bo_cache.size == 0); /* 20 MiB > 64/4 = 16 MiB */
+   assert(dev.bo_cache.size == 20 * MIB); /* 20 MiB == 5/16 * 64 MiB */
+   agx_bo_cache_evict_all(&dev);
 
    struct agx_bo *b16[5];
    for (unsigned i = 0; i < 5; ++i)
@@ -2455,11 +2478,15 @@ test_ram_scaled_unpurgeable_cap_and_oversize_policy(void)
    assert(dev.bo_cache.size == 64 * MIB); /* LRU evicted oldest 16 MiB */
    agx_bo_cache_evict_all(&dev);
 
-   /* Unpurgeable on 16 GiB: 128 MiB cap, 32 MiB single BO. */
+   /* Unpurgeable on 16 GiB: 128 MiB cap, 40 MiB single BO. */
    dev.total_ram_B = 16ull * 1024 * MIB;
+   struct agx_bo *b41 = agx_bo_create(&dev, 41 * MIB, 64 * 1024, 0, "41m");
+   agx_bo_unreference(&dev, b41);
+   assert(dev.bo_cache.size == 0); /* 41 MiB > 5/16 * 128 = 40 MiB */
    struct agx_bo *b40 = agx_bo_create(&dev, 40 * MIB, 64 * 1024, 0, "40m");
    agx_bo_unreference(&dev, b40);
-   assert(dev.bo_cache.size == 0); /* 40 MiB > 128/4 = 32 MiB */
+   assert(dev.bo_cache.size == 40 * MIB); /* 40 MiB == 5/16 * 128 MiB */
+   agx_bo_cache_evict_all(&dev);
    struct agx_bo *b32[5];
    for (unsigned i = 0; i < 5; ++i)
       b32[i] = agx_bo_create(&dev, 32 * MIB, 64 * 1024, 0, "32m");
@@ -2468,7 +2495,7 @@ test_ram_scaled_unpurgeable_cap_and_oversize_policy(void)
    assert(dev.bo_cache.size == 128 * MIB);
    agx_bo_cache_evict_all(&dev);
 
-   /* Purgeable (bo_madvise != NULL) on 8 GiB keeps 256 MiB / 64 MiB cap. */
+   /* Purgeable (bo_madvise != NULL) on 8 GiB keeps 256 MiB / 80 MiB cap. */
    dev.ops.bo_madvise = mock_bo_madvise;
    dev.total_ram_B = 8ull * 1024 * MIB;
    struct agx_bo *b64 = agx_bo_create(&dev, 64 * MIB, 64 * 1024, 0, "64m-madv");
