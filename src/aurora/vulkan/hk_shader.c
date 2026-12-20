@@ -342,7 +342,7 @@ hk_get_spirv_options(struct vk_physical_device *vk_pdev,
       .shared_addr_format = nir_address_format_32bit_offset,
       .min_ssbo_alignment =
          hk_min_ssbo_alignment(&((struct hk_physical_device *)vk_pdev)->dev),
-      .min_ubo_alignment = HK_MIN_UBO_ALIGNMENT,
+      .min_ubo_alignment = HK_MIN_UBO_OFFSET_ALIGNMENT,
       .large_constant_store_threshold_bytes =
          large_const_store ? AGX_SCRATCH_ARRAY_THRESHOLD_B : 0,
    };
@@ -3896,7 +3896,7 @@ bounded_descriptor_always_valid(nir_def *base, nir_def *bound);
  *   once and redirect out-of-bounds loads to AGX_ZERO_PAGE_ADDRESS. Every byte
  *   read on the valid path lies strictly in [base, base + bound).
  * - Bounded loads under robustBufferAccess / robustBufferAccess2:
- *   minStorageBufferOffsetAlignment = 4 and minUniformBufferOffsetAlignment = 64,
+ *   minStorageBufferOffsetAlignment = 4 and minUniformBufferOffsetAlignment = 16,
  *   and on !soft_fault every non-USC BO and buffer VA maps dev->zero_bo
  *   read-only over its trailing dev->guard_size (16 KiB) guard page (both RW
  *   and +sparse_ro_offset views). When total_B is a power of two <= 16 and x
@@ -14109,7 +14109,12 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       hk_ubo_addr_format(rs->uniform_buffers);
    if (ubo_addr_format == nir_address_format_64bit_global_32bit_offset)
       NIR_PASS(_, nir, hk_mark_derefs_in_bounds, nir_var_mem_ubo);
-   else if (ubo_addr_format == nir_address_format_64bit_bounded_global)
+   /* Only robustness2 permits rounding the range relative to a binding
+    * that starts partway into the last allocation granule. With ordinary
+    * robust access the rounded end could reach the next buffer.
+    */
+   else if (rs->uniform_buffers ==
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT)
       NIR_PASS(_, nir, hk_mark_ubo_granule_64);
    NIR_PASS(lowered_buf_io, nir, nir_lower_explicit_io, nir_var_mem_ubo,
             ubo_addr_format);
