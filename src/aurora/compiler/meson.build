@@ -49,6 +49,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_tail_merge_if.c',
   'agx_nir_opt_narrow_subword_loads.c',
   'agx_nir_opt_guard_chains.c',
+  'agx_nir_opt_workgroup_origin.c',
   'agx_nir_opt_pack_byte_lut_select.c',
   'agx_nir_opt_select_load.c',
   'agx_nir_pair_record_loads.c',
@@ -900,6 +901,7 @@ if with_tests
          'test/test-minifloat.cpp',
          'test/test-optimizer.cpp',
          'test/test-pressure-cse.cpp',
+         'test/test-remat-high-pressure-chains.cpp',
          'test/test-ilp-cprog-cap.cpp',
          'test/test-agx3b-compute-occupancy-schedule.cpp',
          'test/test-rte-fma.cpp',
@@ -923,6 +925,7 @@ if with_tests
          'test/test-workgroup-split.cpp',
          'test/test-selected-f2i.cpp',
          'test/test-flrp-contract.cpp',
+         'test/test-isfinite-ffma-cancel.cpp',
          'test/test-uniform-matmul.cpp',
          'test/test-monotonic-bit-insert.cpp',
          'test/test-agx3-feature-matching-opts.cpp',
@@ -1049,6 +1052,7 @@ if with_tests
          'test/test-shared-phase-cse.cpp',
          'test/test-u8x4-hsum.cpp',
          'test/test-guard-chains.cpp',
+      'test/test-workgroup-origin.cpp',
          'test/test-hoist-loads.cpp',
       'test/test-insert-waits.cpp',
          # agx_chip_isa_encoding() (test-native-form-regressions.cpp) lives
@@ -1146,6 +1150,20 @@ if with_tests
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_compiler]),
     suite : ['asahi'],
+  )
+  test(
+    'agx3_gen1_rq_alias',
+    executable(
+      'agx3_gen1_rq_alias_test',
+      files('test/test-gen1-rq-alias.cpp'),
+      cpp_args : [cpp_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
   )
   test(
     'agx3_gen1_null_as',
@@ -1389,6 +1407,19 @@ if with_tests
     executable(
       'agx_lower_dot_4x8_test',
       files('test/test-agx-lower-dot-4x8.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_lower_interpolation',
+    executable(
+      'agx_lower_interpolation_test',
+      files('test/test-agx-lower-interpolation.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],

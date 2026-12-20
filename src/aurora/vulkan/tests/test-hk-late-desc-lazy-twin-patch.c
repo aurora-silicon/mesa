@@ -432,6 +432,7 @@ fixture_init(struct patch_fixture *f, enum agx_chip chip)
    util_dynarray_init(&f->cmd.sparse_sites, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_sites, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_bos, NULL);
+   util_dynarray_init(&f->cmd.lazy_twin_minmax_uab_sets, NULL);
 
    f->ioto_bo = alloc_fake_bo(&f->dev.dev, 64 * 1024, AGX_BO_LOW_VA);
    f->main_bo = alloc_fake_bo(&f->dev.dev, 64 * 1024, AGX_BO_LOW_VA);
@@ -495,6 +496,7 @@ fixture_finish(struct patch_fixture *f)
    hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
    util_dynarray_fini(&f->cmd.lazy_twin_sites);
    util_dynarray_fini(&f->cmd.lazy_twin_bos);
+   util_dynarray_fini(&f->cmd.lazy_twin_minmax_uab_sets);
    util_dynarray_fini(&f->cmd.alias_sites);
    util_dynarray_fini(&f->cmd.sparse_sites);
    util_dynarray_fini(&f->cmd.large_bos);
@@ -2418,11 +2420,12 @@ create_late_sampler_and_tbuf_layout(struct hk_physical_device *pdev)
 }
 
 static void
-test_fs2cs_late_desc_lazy_twin_patch(void)
+test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
+                                              enum hk_fs2cs_block_fmt block_fmt)
 {
    struct patch_fixture *f = calloc(1, sizeof(*f));
    CHECK(f);
-   fixture_init(f, AGX_CHIP_G17S);
+   fixture_init(f, chip);
    hk_fs2cs_cache_init(&f->dev);
 
    struct hk_descriptor_set_layout *late_layout =
@@ -2468,14 +2471,20 @@ test_fs2cs_late_desc_lazy_twin_patch(void)
    key.topology = HK_FS2CS_TOPO_TRI_LIST;
    key.rt_count = 1;
    key.pbe_set = 1;
+   key.block_fmt = (uint8_t)block_fmt;
    key.rts[0].base_type = HK_FS2CS_RT_FLOAT;
-   key.rts[0].clamp_mode = HK_FS2CS_CLAMP_UNORM;
+   key.rts[0].clamp_mode =
+      block_fmt == HK_FS2CS_BLOCK_F16_4 ? HK_FS2CS_CLAMP_NONE
+                                        : HK_FS2CS_CLAMP_UNORM;
    key.rts[0].write_mask = 0xf;
    key.rts[0].fs_loc = 0;
 
    struct hk_shader *fs2cs_cs =
       hk_fs2cs_get_or_compile(&f->dev, vs_s, fs_s, &key, NULL);
    CHECK(fs2cs_cs != NULL && fs2cs_cs->only_linked != NULL);
+   if (block_fmt != HK_FS2CS_BLOCK_NONE)
+      CHECK(fs2cs_cs->b.info.imageblock_stride ==
+            hk_fs2cs_block_fmt_stride_B(block_fmt));
 
    struct agx_ptr root_alloc =
       hk_pool_alloc(&f->cmd, sizeof(struct hk_root_descriptor_table), 64);
@@ -2488,10 +2497,17 @@ test_fs2cs_late_desc_lazy_twin_patch(void)
    memcpy(root_alloc.cpu, &root_copy, sizeof(root_copy));
 
    void *record = NULL;
-   const uint32_t tiles_x = 8, tiles_y = 8, wg_sz = 8;
-   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
-                              root_alloc.gpu, tiles_x, tiles_y, wg_sz,
-                              &record));
+   const uint32_t tiles_x = 8, tiles_y = 8;
+   const uint32_t wg_sz = block_fmt != HK_FS2CS_BLOCK_NONE ? 16 : 8;
+   if (agx_chip_g17_m5(chip)) {
+      CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
+                                 root_alloc.gpu, tiles_x, tiles_y, wg_sz,
+                                 &record));
+   } else {
+      CHECK(hk_fs2cs_dispatch_g17p(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
+                                   root_alloc.gpu, tiles_x, tiles_y, wg_sz,
+                                   &record));
+   }
    CHECK(record != NULL);
 
    struct hk_lazy_twin_ref *vs_ref = hk_api_shader_get_lazy_twin_ref(vs_api);
@@ -2597,6 +2613,160 @@ test_fs2cs_late_desc_lazy_twin_patch(void)
    free(f);
 }
 
+/* On G18G, agx_chip_direct_compute_uniform_dma() is true, so FS2CS must skip
+ * compute-bind-point DMA spans in hk_g17p_compute_uniform_ranges() and append
+ * each graphics-bind-point DMA span exactly once. */
+static void
+test_g18g_fs2cs_uniform_dma_no_duplicate(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+   fixture_init(f, AGX_CHIP_G18G);
+   CHECK(agx_chip_direct_compute_uniform_dma(f->dev.dev.chip));
+
+   struct hk_shader shader = {0};
+   shader.info.stage = MESA_SHADER_COMPUTE;
+   shader.info.agx3_root_uniform = 0;
+   shader.b.info.agx3_uniform_dma_count = 1;
+   shader.b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = 4, /* root + 4 -> descriptor set 0 */
+      .offset_B = 16,
+      .dest = 32,
+      .halfs = 8,
+   };
+
+   struct hk_root_descriptor_table root_copy = {0};
+   root_copy.root_desc_addr = UINT64_C(0x74000000);
+   root_copy.sets[0] = UINT64_C(0x77000000);
+   f->cmd.state.gfx.descriptors.root.sets[0] = UINT64_C(0x77000000);
+
+   const uint64_t compute_cases[2] = {0, UINT64_C(0x55000000)};
+   for (unsigned ci = 0; ci < 2; ++ci) {
+      f->cmd.state.cs.descriptors.root.sets[0] = compute_cases[ci];
+
+      struct agx3_ioto_uniform_range ranges[16];
+      size_t count = 0;
+      CHECK(hk_fs2cs_build_uniform_ranges(&f->cmd, &root_copy, &shader,
+                                          root_copy.root_desc_addr, 0, ranges,
+                                          ARRAY_SIZE(ranges), &count));
+
+      unsigned dma_matches = 0;
+      for (unsigned i = 0; i < count; ++i) {
+         if (ranges[i].start_halfs == 32) {
+            dma_matches++;
+            CHECK(ranges[i].size_halfs == 8);
+            CHECK(ranges[i].address == UINT64_C(0x77000010));
+         }
+      }
+      CHECK(dma_matches == 1);
+   }
+
+   fixture_finish(f);
+   free(f);
+}
+
+/* On G18G, consecutive independent FS2CS dispatches elide the preceding
+ * launch's trailing flags=5 CDM barrier, matching standalone G18G app
+ * dispatches (#3227) and M5 FS2CS. Clearing app_dispatch_end (barrier or
+ * overlapping attachment) or pinning the barrier (alias_pin) preserves it, and
+ * hitting HK_G18_BATCH_LAUNCHES seals the stream and disarms app_dispatch_end. */
+static void
+test_g18g_fs2cs_barrier_elision(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+   fixture_init(f, AGX_CHIP_G18G);
+   CHECK(agx_chip_elide_app_dispatch_barrier(f->dev.dev.chip));
+
+   struct agx_bo *code_bo =
+      alloc_fake_bo(&f->dev.dev, 4096, AGX_BO_EXEC | AGX_BO_LOW_VA);
+   struct hk_linked_shader linked = {0};
+   linked.b.bo = code_bo;
+   linked.b.size = 64;
+   linked.b.nr_gprs = 16;
+
+   struct hk_shader shader = {0};
+   shader.info.stage = MESA_SHADER_COMPUTE;
+   shader.b.info.stage = MESA_SHADER_COMPUTE;
+   shader.b.info.agx3_staging_known = true;
+   shader.info.agx3_root_uniform = 0;
+   shader.only_linked = &linked;
+
+   struct agx_ptr root_alloc =
+      hk_pool_alloc(&f->cmd, sizeof(struct hk_root_descriptor_table), 64);
+   CHECK(root_alloc.cpu && root_alloc.gpu);
+   struct hk_root_descriptor_table root_copy = {0};
+   root_copy.root_desc_addr = root_alloc.gpu;
+   memcpy(root_alloc.cpu, &root_copy, sizeof(root_copy));
+
+   /* 1. First FS2CS dispatch emits launch + trailing flags=5 strong barrier and
+    *    arms app_dispatch_end. */
+   void *rec1 = NULL;
+   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, &shader, &root_copy,
+                              root_alloc.gpu, 4, 4, 8, &rec1));
+   CHECK(rec1 == f->cs.start);
+   uint8_t *after1 = (uint8_t *)f->cs.current;
+   const size_t one_len = (size_t)(after1 - (uint8_t *)f->cs.start);
+   CHECK(one_len > AGX3_CDM_BARRIER_SIZE);
+   CHECK(f->cs.strong_flush_end == after1);
+   CHECK(f->cs.app_dispatch_end == after1);
+   CHECK(f->cs.memory_flush_end == NULL);
+   CHECK(f->cs.stats.cmds == 1);
+
+   /* 2. Consecutive independent FS2CS dispatch rewinds the 4-byte trailing
+    *    barrier from dispatch 1 and re-arms app_dispatch_end. */
+   void *rec2 = NULL;
+   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, &shader, &root_copy,
+                              root_alloc.gpu, 4, 4, 8, &rec2));
+   CHECK(rec2 == after1 - AGX3_CDM_BARRIER_SIZE);
+   uint8_t *after2 = (uint8_t *)f->cs.current;
+   CHECK((size_t)(after2 - after1) == one_len - AGX3_CDM_BARRIER_SIZE);
+   CHECK(f->cs.strong_flush_end == after2);
+   CHECK(f->cs.app_dispatch_end == after2);
+   CHECK(f->cs.stats.cmds == 2);
+
+   /* 3. Disarming app_dispatch_end (as a barrier or overlapping FS2CS pass
+    *    does) keeps dispatch 2's trailing flags=5 barrier intact. */
+   f->cs.app_dispatch_end = NULL;
+   void *rec3 = NULL;
+   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, &shader, &root_copy,
+                              root_alloc.gpu, 4, 4, 8, &rec3));
+   CHECK(rec3 == after2);
+   uint8_t *after3 = (uint8_t *)f->cs.current;
+   CHECK((size_t)(after3 - after2) == one_len);
+   CHECK(f->cs.strong_flush_end == after3);
+   CHECK(f->cs.app_dispatch_end == after3);
+   CHECK(f->cs.stats.cmds == 3);
+
+   /* 4. Pinning the trailing barrier with alias_pin also preserves it. */
+   f->cs.alias_pin = after3;
+   void *rec4 = NULL;
+   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, &shader, &root_copy,
+                              root_alloc.gpu, 4, 4, 8, &rec4));
+   CHECK(rec4 == after3);
+   uint8_t *after4 = (uint8_t *)f->cs.current;
+   CHECK((size_t)(after4 - after3) == one_len);
+   CHECK(f->cs.strong_flush_end == after4);
+   CHECK(f->cs.app_dispatch_end == after4);
+   CHECK(f->cs.stats.cmds == 4);
+
+   /* 5. Reaching HK_G18_BATCH_LAUNCHES seals the stream, appends terminate,
+    *    and disarms app_dispatch_end. */
+   f->cs.stats.cmds = HK_G18_BATCH_LAUNCHES - 1;
+   void *rec5 = NULL;
+   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, &shader, &root_copy,
+                              root_alloc.gpu, 4, 4, 8, &rec5));
+   CHECK(rec5 == after4 - AGX3_CDM_BARRIER_SIZE);
+   CHECK(f->cs.g18_dispatch_sealed);
+   CHECK(f->cs.app_dispatch_end == NULL);
+   CHECK((uint8_t *)f->cs.current ==
+         (uint8_t *)f->cs.strong_flush_end + AGX3_CDM_STREAM_TERMINATE_SIZE);
+
+   fixture_finish(f);
+   free(f);
+}
+
 int
 main(void)
 {
@@ -2627,7 +2797,16 @@ main(void)
    test_agx3_push_only_vs_declines_dynbuf_for_late_lazy(AGX_CHIP_G17P);
    test_agx3_push_only_vs_declines_dynbuf_for_late_lazy(AGX_CHIP_G17S);
    test_fbl_and_mesh_fs_twins_preserve_layout_on_late_lazy();
-   test_fs2cs_late_desc_lazy_twin_patch();
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17S,
+                                                 HK_FS2CS_BLOCK_NONE);
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17P,
+                                                 HK_FS2CS_BLOCK_NONE);
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17P,
+                                                 HK_FS2CS_BLOCK_U8NORM_4);
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17P,
+                                                 HK_FS2CS_BLOCK_F16_4);
+   test_g18g_fs2cs_uniform_dma_no_duplicate();
+   test_g18g_fs2cs_barrier_elision();
    glsl_type_singleton_decref();
    printf("PASS hk_late_desc_lazy_twin_patch_test\n");
    return 0;
