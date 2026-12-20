@@ -112,6 +112,13 @@ bool agx3_g17g_graphics_program_generate(
 bool agx3_g17g_mesh_program_generate(
    enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
    bool object, struct agx3_g17p_graphics_program *program);
+/* Native mesh/object programs without a constant program. The CPU byte
+ * buffer and length must be separate from the inputs and each other. Only
+ * program_va requires USC alignment. On success only the used prefix is
+ * written. On failure neither output is modified. */
+bool agx3_g17g_mesh_program_upload(
+   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
+   bool object, void *dst, size_t capacity, size_t *written);
 bool agx3_g17g_compute_program_generate(
    enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
    struct agx3_g17p_graphics_program *program);
@@ -178,6 +185,12 @@ bool agx3_g17g_graphics_program_template_generate(
  * agx3_g17g_graphics_program_template_generate() does. Canonical GPU1 output
  * for agx3d re-encoding (agx3_reencode_template_create()). */
 bool agx3_g18g_graphics_program_template_generate(
+   const struct agx3_g17p_graphics_program_desc *desc,
+   struct agx3_g17p_graphics_program_template *program);
+
+/* G18G: agx3_g18g_compute_program_generate(), recording where it materializes
+ * each range base for agx3d re-encoding and low-32-bit range patching. */
+bool agx3_g18g_compute_program_template_generate(
    const struct agx3_g17p_graphics_program_desc *desc,
    struct agx3_g17p_graphics_program_template *program);
 

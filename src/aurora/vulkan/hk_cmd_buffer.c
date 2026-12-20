@@ -2678,18 +2678,6 @@ brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
  * zeroed metadata does not decode as zero), so layout-only/WAR transitions
  * without availability or visibility accesses do not require a strong cache
  * flush. */
-static bool
-hk_g17p_defer_xfer_barrier_disabled(void)
-{
-   static int disabled = -1;
-   int v = p_atomic_read_relaxed(&disabled);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_NO_DEFER_XFER_BARRIER", false) ? 1 : 0;
-      p_atomic_set(&disabled, v);
-   }
-   return v != 0;
-}
-
 static int hk_cdm_war_exec_only_cache = -1;
 
 bool
@@ -3198,7 +3186,7 @@ hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
    struct hk_tiled_upload_pending *p = &cmd->tiled_upload_pending;
    struct hk_cs *cs = cmd->current_cs.cs;
    if (!p->single_address_ok || !agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) ||
-       HK_PERF(dev, FULLCDMBARRIER) || hk_g17p_defer_xfer_barrier_disabled() ||
+       HK_PERF(dev, FULLCDMBARRIER) ||
        !hk_cdm_flush_recorded(dev) || cmd->sync.in_pass ||
        cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
        cmd->current_cs.post_gfx || cmd->state.as_build_recording ||
@@ -3601,7 +3589,6 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          hk_cdm_note_alias_site(cmd, cs);
    } else if (cs && cs->has_unflushed_xfer_write &&
               !HK_PERF(dev, FULLCDMBARRIER) &&
-              !hk_g17p_defer_xfer_barrier_disabled() &&
               hk_cdm_flush_recorded(dev) && !init && !gfx_open &&
               !cmd->state.as_build_recording && !cs->as_build &&
               !cmd->copy_pending.batch.count && !cs->imm_writes.size &&
@@ -3621,7 +3608,6 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
               !cmd->state.cs.cdm_stream_has_images &&
               agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) && !alias_scope &&
               !HK_PERF(dev, FULLCDMBARRIER) &&
-              !hk_g17p_defer_xfer_barrier_disabled() &&
               hk_cdm_flush_recorded(dev) && !init && !gfx_open &&
               !cmd->state.as_build_recording && !cs->as_build &&
               !cs->imm_writes.size &&
@@ -7687,7 +7673,7 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                               bool task)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!linked ||
+   if (!s || !linked ||
        (agx_chip_gen1_mesh(dev->dev.chip)
           ? !linked->b.g17p_compiler_d_valid
           : (!agx_chip_g17_m5(dev->dev.chip) ||
@@ -7748,9 +7734,16 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          return 0;
       goto refused;
    }
+   const struct agx_bo *bo = linked->b.bo;
+   const uint32_t entry = linked->b.entry_offset;
+   if (!bo || !bo->va || entry > bo->size ||
+       linked->b.size > bo->size - entry || linked->b.size > UINT32_MAX ||
+       bo->va->addr > UINT64_MAX - entry)
+      goto refused;
+
    struct agx3_g17p_graphics_program_desc d = {
       .usc_clusters = dev->dev.params.num_clusters_total,
-      .shader_va = linked->b.bo->va->addr + linked->b.entry_offset,
+      .shader_va = bo->va->addr + entry,
       .uniform_ranges = ranges, .uniform_range_count = count,
       .shader_binary_size = linked->b.size,
       /* The thread-private frame also holds returned atomic words
@@ -7765,14 +7758,16 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    size_t bound;
    if (!agx3_g17g_graphics_program_bound(dev->dev.chip, ranges, count, &bound))
       goto refused;
-   struct agx_ptr allocation = hk_pool_usc_alloc(cmd, bound, 64);
+   struct agx_ptr allocation =
+      hk_pool_usc_alloc(cmd, bound, AGX_IOTO_PROGRAM_ALIGNMENT);
    if (!allocation.cpu)
       return 0;
    d.program_va = allocation.gpu;
-   struct agx3_g17p_graphics_program program;
-   if (!agx3_g17g_mesh_program_generate(dev->dev.chip, &d, object, &program))
+   size_t written;
+   if (!agx3_g17g_mesh_program_upload(dev->dev.chip, &d, object,
+                                      allocation.cpu, bound, &written))
       goto refused;
-   memcpy(allocation.cpu, program.bytes, program.length);
+
    return allocation.gpu;
 refused:
    mesa_loge("native mesh/object program refused: object=%u", object);
@@ -8910,11 +8905,12 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
          struct agx3d_ioto_range_patch patch;
          uint16_t len;
          uint8_t valid;
-         uint8_t bytes[1024];
       };
       struct g18_gfx_cache {
          struct g18_gfx_cache_entry entries[32];
+         uint8_t bytes[32][4096];
          unsigned next;
+         uint8_t last[2];
       };
       struct g18_gfx_cache *g18_gfx_cache = NULL;
 
@@ -8935,52 +8931,73 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
          g18_gfx_cache = hk_g18_gfx_cache_get(sizeof(*g18_gfx_cache));
          gcache_eligible = g18_gfx_cache != NULL;
       }
-      struct g18_gfx_cache_key gkey;
+      const uint8_t gkey_flags = (desc.compiler_d_valid ? 1u : 0u) |
+                                 (desc.fragment ? 2u : 0u) |
+                                 (desc.writes_sample_mask ? 4u : 0u) |
+                                 (desc.preloaded_root ? 8u : 0u) |
+                                 (desc.patchable ? 16u : 0u);
       if (gcache_eligible) {
-         memset(&gkey, 0, sizeof(gkey));
-         gkey.shader_va = desc.shader_va;
-         gkey.shader_binary_size = desc.shader_binary_size;
-         gkey.scratch_size = desc.scratch_size;
-         gkey.compiler_d = desc.compiler_d;
-         gkey.tib_sample_size_B = desc.imageblock.sample_size_B;
-         gkey.tib_nr_samples = desc.imageblock.nr_samples;
-         gkey.tib_tile_size = desc.imageblock.tile_size_px;
-         gkey.usc_clusters = desc.usc_clusters;
-         gkey.nr_gprs = desc.nr_gprs;
-         gkey.flags = (desc.compiler_d_valid ? 1u : 0u) |
-                      (desc.fragment ? 2u : 0u) |
-                      (desc.writes_sample_mask ? 4u : 0u) |
-                      (desc.preloaded_root ? 8u : 0u) |
-                      (desc.patchable ? 16u : 0u);
-         gkey.colour_classes = desc.colour_classes;
-         gkey.range_count = (uint8_t)range_count;
-         for (unsigned r = 0; r < range_count; ++r) {
-            gkey.start_halfs[r] = ranges[r].start_halfs;
-            gkey.size_halfs[r] = ranges[r].size_halfs;
-            gkey.hi[r] = (uint32_t)(ranges[r].address >> 32);
-         }
-         for (unsigned e = 0; e < 32; ++e) {
+         const unsigned start = g18_gfx_cache->last[desc.fragment] & 31u;
+         for (unsigned step = 0; step < 32; ++step) {
+            const unsigned e = (start + step) & 31u;
             const struct g18_gfx_cache_entry *ce =
                &g18_gfx_cache->entries[e];
-            if (ce->valid && ce->len <= reserve_capacity &&
-                !memcmp(&ce->key, &gkey, sizeof(gkey)) &&
-                agx3d_ioto_ranges_match_patch(&ce->patch, range_addrs,
-                                              range_count)) {
-               memcpy(reservation.map, ce->bytes, ce->len);
-               agx3d_ioto_apply_range_patch((uint8_t *)reservation.map,
-                                            &ce->patch, range_addrs);
-               return hk_cmd_publish_ioto_program(cmd, &reservation, ce->len);
+            if (!ce->valid || ce->len > reserve_capacity ||
+                ce->key.shader_va != desc.shader_va ||
+                ce->key.range_count != (uint8_t)range_count ||
+                ce->key.shader_binary_size != desc.shader_binary_size ||
+                ce->key.scratch_size != desc.scratch_size ||
+                ce->key.compiler_d != desc.compiler_d ||
+                ce->key.tib_sample_size_B != desc.imageblock.sample_size_B ||
+                ce->key.tib_nr_samples != desc.imageblock.nr_samples ||
+                ce->key.tib_tile_size != desc.imageblock.tile_size_px ||
+                ce->key.usc_clusters != desc.usc_clusters ||
+                ce->key.nr_gprs != desc.nr_gprs ||
+                ce->key.flags != gkey_flags ||
+                ce->key.colour_classes != desc.colour_classes)
+               continue;
+            bool ranges_match = true;
+            for (unsigned r = 0; r < range_count; ++r) {
+               if (ce->key.start_halfs[r] != ranges[r].start_halfs ||
+                   ce->key.size_halfs[r] != range_sizes[r] ||
+                   ce->key.hi[r] != (uint32_t)(range_addrs[r] >> 32)) {
+                  ranges_match = false;
+                  break;
+               }
             }
+            if (!ranges_match ||
+                !agx3d_ioto_ranges_match_patch(&ce->patch, range_addrs,
+                                              range_count))
+               continue;
+            g18_gfx_cache->last[desc.fragment] = (uint8_t)e;
+            memcpy(reservation.map, g18_gfx_cache->bytes[e], ce->len);
+            agx3d_ioto_apply_range_patch((uint8_t *)reservation.map,
+                                         &ce->patch, range_addrs);
+            return hk_cmd_publish_ioto_program(cmd, &reservation, ce->len);
          }
       }
 
       struct hk_agx3_g17p_graphics_program program;
-      const bool generated =
-         desc.scratch_size
+      struct agx3_g17p_graphics_program_template *g18_tmpl =
+         gcache_eligible ? malloc(sizeof(*g18_tmpl)) : NULL;
+      bool generated;
+      if (g18_tmpl) {
+         struct hk_agx3_g17p_graphics_program_desc tmpl_desc = desc;
+         tmpl_desc.patchable = true;
+         generated = hk_agx3_g18g_graphics_program_template_generate(
+            &tmpl_desc, g18_tmpl);
+      } else {
+         generated = desc.scratch_size
             ? hk_agx3_g18g_graphics_program_generate_tps(&desc, &program)
             : hk_agx3_g17g_basic_graphics_program_generate(dev->dev.chip, &desc,
                                                            &program);
-      if (!generated || program.length > capacity) {
+      }
+      const uint8_t *src_bytes =
+         g18_tmpl ? g18_tmpl->program.bytes : program.bytes;
+      const uint16_t src_len =
+         g18_tmpl ? g18_tmpl->program.length : program.length;
+      if (!generated || src_len > capacity) {
+         free(g18_tmpl);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return 0;
       }
@@ -8990,41 +9007,76 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
        * stays position-independent (agx_ioto_capacity). */
       struct util_dynarray code;
       util_dynarray_init(&code, NULL);
-      memcpy(util_dynarray_grow_bytes(&code, 1, program.length),
-             program.bytes, program.length);
+      memcpy(util_dynarray_grow_bytes(&code, 1, src_len), src_bytes, src_len);
       const struct agx3_transcode_ioto ioto = {
          .api_program = true,
          .shader_gprs = desc.nr_gprs,
       };
       const char *why = NULL;
       unsigned at = 0;
-      const bool ok =
-         agx3_transcode_agx3d_ioto(&code, 0, &ioto, &why, &at) &&
-         code.size <= reserve_capacity;
+      unsigned reloc_offsets[AGX3D_IOTO_PATCH_MAX_SITES];
+      const bool use_relocs =
+         g18_tmpl && g18_tmpl->relocation_count <= AGX3D_IOTO_PATCH_MAX_SITES;
+      if (use_relocs) {
+         for (unsigned k = 0; k < g18_tmpl->relocation_count; ++k)
+            reloc_offsets[k] = (unsigned)g18_tmpl->relocations[k].offset;
+      }
+      const bool transcoded = use_relocs
+         ? agx3_transcode_agx3d_ioto_with_offsets(
+              &code, 0, &ioto, reloc_offsets, g18_tmpl->relocation_count, &why,
+              &at)
+         : agx3_transcode_agx3d_ioto(&code, 0, &ioto, &why, &at);
+      const bool ok = transcoded && code.size <= reserve_capacity;
       if (!ok) {
          mesa_loge("hk: G18G Ioto program not re-encoded: %s at +0x%x",
                    why ? why : "longer than the reservation", at);
          util_dynarray_fini(&code);
+         free(g18_tmpl);
          vk_command_buffer_set_error(&cmd->vk,
                                      VK_ERROR_FEATURE_NOT_PRESENT);
          return 0;
       }
       const size_t published_size = code.size;
       if (gcache_eligible &&
-          published_size <= sizeof(g18_gfx_cache->entries[0].bytes)) {
+          published_size <= sizeof(g18_gfx_cache->bytes[0])) {
          struct agx3d_ioto_range_patch patch;
-         if (agx3d_ioto_build_range_patch(code.data, published_size,
-                                          range_addrs, range_sizes,
-                                          range_count, &patch)) {
-            struct g18_gfx_cache_entry *ce =
-               &g18_gfx_cache->entries[g18_gfx_cache->next++ & 31u];
-            ce->key = gkey;
+         const bool patch_ok = use_relocs
+            ? agx3d_ioto_build_reloc_patch(
+                 code.data, published_size, reloc_offsets,
+                 g18_tmpl->relocations, g18_tmpl->relocation_count, range_addrs,
+                 range_sizes, range_count, &patch)
+            : agx3d_ioto_build_range_patch(code.data, published_size,
+                                           range_addrs, range_sizes,
+                                           range_count, &patch);
+         if (patch_ok) {
+            const unsigned slot = g18_gfx_cache->next++ & 31u;
+            struct g18_gfx_cache_entry *ce = &g18_gfx_cache->entries[slot];
+            memset(&ce->key, 0, sizeof(ce->key));
+            ce->key.shader_va = desc.shader_va;
+            ce->key.shader_binary_size = desc.shader_binary_size;
+            ce->key.scratch_size = desc.scratch_size;
+            ce->key.compiler_d = desc.compiler_d;
+            ce->key.tib_sample_size_B = desc.imageblock.sample_size_B;
+            ce->key.tib_nr_samples = desc.imageblock.nr_samples;
+            ce->key.tib_tile_size = desc.imageblock.tile_size_px;
+            ce->key.usc_clusters = desc.usc_clusters;
+            ce->key.nr_gprs = desc.nr_gprs;
+            ce->key.flags = gkey_flags;
+            ce->key.colour_classes = desc.colour_classes;
+            ce->key.range_count = (uint8_t)range_count;
+            for (unsigned r = 0; r < range_count; ++r) {
+               ce->key.start_halfs[r] = ranges[r].start_halfs;
+               ce->key.size_halfs[r] = range_sizes[r];
+               ce->key.hi[r] = (uint32_t)(range_addrs[r] >> 32);
+            }
             ce->patch = patch;
             ce->len = (uint16_t)published_size;
-            memcpy(ce->bytes, code.data, published_size);
+            memcpy(g18_gfx_cache->bytes[slot], code.data, published_size);
             ce->valid = 1;
+            g18_gfx_cache->last[desc.fragment] = (uint8_t)slot;
          }
       }
+      free(g18_tmpl);
       memcpy(reservation.map, code.data, code.size);
       util_dynarray_fini(&code);
       return hk_cmd_publish_ioto_program(cmd, &reservation,
@@ -10273,7 +10325,7 @@ hk_g18_prepare_precomp_launch(
       struct agx3d_ioto_range_patch patch;
       uint16_t len;
       uint8_t valid;
-      uint8_t bytes[1024];
+      uint8_t bytes[4096];
    };
    struct g18_precomp_cache {
       struct g18_precomp_cache_entry entries[32];
@@ -10377,37 +10429,68 @@ hk_g18_prepare_precomp_launch(
          .threadgroup_memory_size_B = shared_bytes,
       };
       struct agx3_g17p_graphics_program generated;
-      if (!agx3_g18g_compute_program_generate(&desc, &generated) ||
-          generated.length > AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE) {
+      struct agx3_g17p_graphics_program_template *g18_tmpl =
+         pcache_eligible ? malloc(sizeof(*g18_tmpl)) : NULL;
+      bool gen_ok;
+      if (g18_tmpl) {
+         struct agx3_g17p_graphics_program_desc tmpl_desc = desc;
+         tmpl_desc.patchable = true;
+         gen_ok = agx3_g18g_compute_program_template_generate(&tmpl_desc,
+                                                              g18_tmpl);
+      } else {
+         gen_ok = agx3_g18g_compute_program_generate(&desc, &generated);
+      }
+      const struct agx3_g17p_graphics_program *src_prog =
+         g18_tmpl ? &g18_tmpl->program : &generated;
+      if (!gen_ok || src_prog->length > AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE) {
+         free(g18_tmpl);
          mesa_loge("hk: G18G compute program %u generation failed", idx);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return false;
       }
       struct util_dynarray code;
       util_dynarray_init(&code, NULL);
-      memcpy(util_dynarray_grow_bytes(&code, 1, generated.length),
-             generated.bytes, generated.length);
+      memcpy(util_dynarray_grow_bytes(&code, 1, src_prog->length),
+             src_prog->bytes, src_prog->length);
       const struct agx3_transcode_ioto ioto = {
          .api_program = true,
          .shader_gprs = prog->info.nr_gprs,
       };
       const char *why = NULL;
       unsigned at = 0;
-      const bool ok = agx3_transcode_agx3d_ioto(&code, 0, &ioto, &why, &at) &&
-                      code.size > 0 &&
+      unsigned reloc_offsets[AGX3D_IOTO_PATCH_MAX_SITES];
+      const bool use_relocs =
+         g18_tmpl && g18_tmpl->relocation_count <= AGX3D_IOTO_PATCH_MAX_SITES;
+      if (use_relocs) {
+         for (unsigned k = 0; k < g18_tmpl->relocation_count; ++k)
+            reloc_offsets[k] = (unsigned)g18_tmpl->relocations[k].offset;
+      }
+      const bool transcoded = use_relocs
+         ? agx3_transcode_agx3d_ioto_with_offsets(
+              &code, 0, &ioto, reloc_offsets, g18_tmpl->relocation_count, &why,
+              &at)
+         : agx3_transcode_agx3d_ioto(&code, 0, &ioto, &why, &at);
+      const bool ok = transcoded && code.size > 0 &&
                       code.size <= AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE;
       if (!ok) {
          mesa_loge("hk: G18G compute program %u not re-encoded: %s at +0x%x",
                    idx, why ? why : "too long", at);
          util_dynarray_fini(&code);
+         free(g18_tmpl);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return false;
       }
       if (pcache_eligible &&
           code.size <= sizeof(pcache->entries[0].bytes)) {
          struct agx3d_ioto_range_patch patch;
-         if (agx3d_ioto_build_range_patch(code.data, code.size, range_addrs,
-                                          range_sizes, range_count, &patch)) {
+         const bool patch_ok = use_relocs
+            ? agx3d_ioto_build_reloc_patch(
+                 code.data, code.size, reloc_offsets, g18_tmpl->relocations,
+                 g18_tmpl->relocation_count, range_addrs, range_sizes,
+                 range_count, &patch)
+            : agx3d_ioto_build_range_patch(code.data, code.size, range_addrs,
+                                           range_sizes, range_count, &patch);
+         if (patch_ok) {
             const unsigned slot = pcache->next++ & 31u;
             struct g18_precomp_cache_entry *ce = &pcache->entries[slot];
             ce->key = pkey;
@@ -10418,6 +10501,7 @@ hk_g18_prepare_precomp_launch(
             pcache->last = (uint8_t)slot;
          }
       }
+      free(g18_tmpl);
       memcpy(program_t.cpu, code.data, code.size);
       struct hk_uploader *usc_up = &cmd->uploader.usc;
       if (usc_up->map && code.size < alloc_size &&
@@ -11726,8 +11810,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
     * wait for; as a render that writes only its attachments it is not. */
    const bool m5_ms_clear = agx_chip_agx3_path(dev->dev.chip) &&
                             cs->cr.process_empty_tiles && cs->tib.nr_samples > 1;
-   const bool continued_empty =
-      cs->m5_continued_pass && hk_pass_merge_unified_ext_enabled();
+   const bool continued_empty = cs->m5_continued_pass;
    if ((cs->cr.process_empty_tiles && output_only_through_eot) ||
        (native_eot &&
         (continuation || continued_empty ||
@@ -12019,25 +12102,6 @@ hk_defer_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
    return hk_defer_clear_internal(cmd, image, aspects, VK_FORMAT_UNDEFINED,
                                   value, range_count, ranges, false, false,
                                   NULL, NULL);
-}
-
-static int hk_defer_clear_multi_cache = -1;
-
-bool
-hk_defer_clear_multi_enabled(void)
-{
-   int v = p_atomic_read_relaxed(&hk_defer_clear_multi_cache);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_DEFER_CLEAR_MULTI", true) ? 1 : 0;
-      p_atomic_set(&hk_defer_clear_multi_cache, v);
-   }
-   return v != 0;
-}
-
-void
-hk_defer_clear_multi_set_for_test(int value)
-{
-   p_atomic_set(&hk_defer_clear_multi_cache, value);
 }
 
 static bool
@@ -12449,7 +12513,7 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
       }
 
       if (e->from_gfx) {
-         bool split_batch = !hk_defer_clear_multi_enabled();
+         bool split_batch = false;
          for (unsigned b = 0; !split_batch && b < gfx_batch_count; ++b) {
             if (entries[gfx_batch[b]].image == e->image ||
                 hk_images_va_overlap_exact(entries[gfx_batch[b]].image,
@@ -12600,7 +12664,7 @@ hk_flush_deferred_clears_for_render(struct hk_cmd_buffer *cmd,
    if (!cmd->state.deferred_clear_count || cmd->state.deferred_clear_flushing)
       return;
 
-   if (!info || !hk_defer_clear_multi_enabled() || cmd->in_meta ||
+   if (!info || cmd->in_meta ||
        cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
        (info->flags &
         (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
