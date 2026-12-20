@@ -1121,6 +1121,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    cmd->submit_summary = (struct hk_cmd_submit_summary){0};
    hk_cmd_buffer_reset_alias_sites(cmd);
    util_dynarray_clear(&cmd->sparse_sites);
+   util_dynarray_clear(&cmd->cover_copies);
    if (!already_reaped)
       hk_cmd_pending_reap(dev);
    hk_cmd_pending_retain_lost(dev, cmd);
@@ -1174,6 +1175,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    hk_compute_pair_arena_reset(&cmd->compute_pair_arena, true);
    util_dynarray_fini(&cmd->alias_sites);
    util_dynarray_fini(&cmd->sparse_sites);
+   util_dynarray_fini(&cmd->cover_copies);
    util_dynarray_fini(&cmd->lazy_twin_sites);
    util_dynarray_fini(&cmd->lazy_twin_bos);
    util_dynarray_fini(&cmd->large_bos);
@@ -1227,6 +1229,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->large_bos = UTIL_DYNARRAY_INIT;
    cmd->alias_sites = UTIL_DYNARRAY_INIT;
    cmd->sparse_sites = UTIL_DYNARRAY_INIT;
+   cmd->cover_copies = UTIL_DYNARRAY_INIT;
    cmd->lazy_twin_sites = UTIL_DYNARRAY_INIT;
    cmd->lazy_twin_bos = UTIL_DYNARRAY_INIT;
    cmd->meta_push_saves = UTIL_DYNARRAY_INIT;
@@ -2500,6 +2503,8 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
       summary.last_mask[sq] = lm;
    }
 
+   if (cmd->cover_copies.size != 0)
+      flags |= HK_CMD_SUBMIT_HAS_COVER_COPIES;
    if (cmd->alias_sites.size != 0)
       flags |= HK_CMD_SUBMIT_HAS_ALIAS_SITES;
    if (cmd->sparse_sites.size != 0)

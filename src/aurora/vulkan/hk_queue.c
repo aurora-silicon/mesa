@@ -16850,8 +16850,15 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * this submission (including any segment) could wait for such a write.
     * Never patch the recording: simultaneous submissions share it. */
    queue->cover_inputs_ready = !force_full_lazy_twins && effective_submit == submit;
+   struct hk_cover_shadow *pending_copies = NULL;
+   if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_COVER_COPIES)) {
+      for (uint32_t i = 0; i < submit->command_buffer_count; ++i)
+         hk_cover_prepare_copies((struct hk_cmd_buffer *)submit->command_buffers[i],
+                                 queue->cover_inputs_ready, &pending_copies);
+   }
    VkResult result = queue_submit(dev, queue, effective_submit,
                                   effective_submit_flags, &untouched);
+   hk_cover_finish_copies(pending_copies, result == VK_SUCCESS);
    queue->cover_inputs_ready = false;
    queue->waits_known_internal_active = false;
    queue->waits_known_internal_waits = NULL;

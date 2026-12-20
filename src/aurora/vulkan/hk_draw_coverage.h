@@ -27,6 +27,113 @@ hk_cover_input_miss(struct hk_cover_input input)
    return NULL;
 }
 
+struct hk_cover_copy {
+   struct hk_cover_input src, dst;
+   struct hk_cover_shadow *shadow;
+};
+
+/* Only a first, disjoint write may reserve a snapshot. All other writes
+ * use the usual sticky allocation intervals, including writes via aliases.
+ * These intervals are checked both here and at every use of the snapshot. */
+static inline bool
+hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
+                      const struct hk_buffer *dst, const VkBufferCopy2 *r)
+{
+   struct hk_device_memory *mem = dst->va_bind_mem;
+   if (!mem || !mem->cover_private || r->dstOffset ||
+       !r->size || r->size > HK_COVER_COPY_MAX || r->size > dst->vk.size ||
+       !(dst->vk.usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                          VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) ||
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
+       !src || !src->va_bind_mem || !src->va_bind_mem->cover_size ||
+       src->va_bind_mem->cover_private || src->va_bind_mem->cover_reject ||
+       r->srcOffset > src->vk.size || r->size > src->vk.size - r->srcOffset ||
+       !src->va_bind_tracked || !dst->va_bind_tracked)
+      return false;
+
+   struct hk_cover_input from = {
+      src->va_bind_mem, src->va_bind_lo + r->srcOffset, r->size,
+   };
+   struct hk_cover_input to = {mem, dst->va_bind_lo, r->size};
+   if (hk_cover_input_miss(from) || hk_cover_input_miss(to))
+      return false;
+
+   simple_mtx_lock(&mem->shader_reach.lock);
+   unsigned n = 0;
+   for (struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
+      if (++n >= 64 || (to.offset < s->offset + s->size &&
+                        s->offset < to.offset + to.size)) {
+         simple_mtx_unlock(&mem->shader_reach.lock);
+         return false;
+      }
+   }
+   struct hk_cover_shadow *shadow = calloc(1, sizeof(*shadow));
+   struct hk_cover_copy *copy = shadow ?
+      util_dynarray_grow(&cmd->cover_copies, struct hk_cover_copy, 1) : NULL;
+   if (!copy) {
+      free(shadow);
+      simple_mtx_unlock(&mem->shader_reach.lock);
+      return false;
+   }
+   shadow->refs = 1;
+   shadow->offset = to.offset;
+   shadow->size = to.size;
+   shadow->next = mem->cover_shadows;
+   mem->cover_shadows = shadow;
+   *copy = (struct hk_cover_copy){from, to, shadow};
+   simple_mtx_unlock(&mem->shader_reach.lock);
+   return true;
+}
+
+static inline void
+hk_cover_note_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
+                   const struct hk_buffer *dst, const VkBufferCopy2 *r)
+{
+   if (!hk_cover_reserve_copy(cmd, src, dst, r))
+      hk_cover_buffer_write_range(dst, r->dstOffset, r->size, HK_COVER_WRITE_COPY);
+}
+
+/* The source need only live until submission completes. Never look it up
+ * through an old command buffer after the kernel can signal completion. */
+static inline void
+hk_cover_prepare_copies(struct hk_cmd_buffer *cmd, bool inputs_ready,
+                        struct hk_cover_shadow **pending)
+{
+   util_dynarray_foreach(&cmd->cover_copies, struct hk_cover_copy, copy) {
+      struct hk_cover_shadow *s = copy->shadow;
+      const uint8_t *map = NULL;
+      if (!p_atomic_cmpxchg(&s->claimed, false, true) && inputs_ready &&
+          !hk_cover_input_miss(copy->src) && !hk_cover_input_miss(copy->dst))
+         map = hk_device_memory_copy_map(copy->src.mem);
+      if (!map) {
+         /* Replays, late host waits, mapping failures and dirty sources
+          * permanently disqualify the destination, even on a later retry. */
+         hk_cover_note_range(copy->dst.mem, s->offset, s->size, HK_COVER_WRITE_COPY);
+         continue;
+      }
+      memcpy(s->data, map + copy->src.offset, s->size);
+      p_atomic_inc(&s->refs);
+      s->submit_next = *pending;
+      *pending = s;
+   }
+}
+
+static inline void
+hk_cover_finish_copies(struct hk_cover_shadow *pending, bool success)
+{
+   /* Publish only for subsequent submissions. A draw in this submission
+    * could precede the copy. Never dereference a submitted CB or allocation. */
+   while (pending) {
+      struct hk_cover_shadow *s = pending;
+      pending = s->submit_next;
+      if (success)
+         p_atomic_set(&s->ready, true);
+      hk_cover_shadow_unref(s);
+   }
+}
+
 /* For a dynamic descriptor, require the original address and the entire
  * offset-adjusted range to lie in the same live binding. A neighbouring
  * buffer in the same slab must never extend the descriptor's bounds. */
@@ -190,6 +297,7 @@ hk_cover_record(struct hk_cmd_buffer *cmd, struct hk_cover_draw *out,
       .shape = shape, .required = required, .stride = stride, .offset = a.offset,
       .width = 4 * n, .components = p.components, .row_major = p.row_major,
       .count = draw.b.count[0], .first = draw.start, .z_clamp = p.z_clamp,
+      .negate = p.negate,
    };
    const char *miss = hk_cover_bind(dev, &d.vertex, vb,
                                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vb.addr);
@@ -222,9 +330,26 @@ hk_cover_record(struct hk_cmd_buffer *cmd, struct hk_cover_draw *out,
 }
 
 static inline const uint8_t *
-hk_cover_map(struct hk_cover_input input)
+hk_cover_map(struct hk_cover_input input, uint32_t *available)
 {
-   if (!input.mem || !p_atomic_read(&input.mem->cover_mapped))
+   *available = input.size;
+   if (!input.mem)
+      return NULL;
+   if (input.mem->cover_private) {
+      const uint8_t *map = NULL;
+      simple_mtx_lock(&input.mem->shader_reach.lock);
+      for (struct hk_cover_shadow *s = input.mem->cover_shadows; s; s = s->next) {
+         uint64_t off = input.offset - s->offset;
+         if (off < s->size && p_atomic_read(&s->ready)) {
+            *available = MIN2(input.size, s->size - off);
+            map = s->data + off;
+            break;
+         }
+      }
+      simple_mtx_unlock(&input.mem->shader_reach.lock);
+      return map;
+   }
+   if (!p_atomic_read(&input.mem->cover_mapped))
       return NULL;
    /* The application may move its mapping. Use only the independent
     * whole-BO mapping retained until FreeMemory. */
@@ -269,11 +394,18 @@ hk_cover_evaluate(const struct hk_cover_draw *d)
       miss = hk_cover_input_miss(d->matrix);
    if (miss)
       return miss;
-   const uint8_t *vb = hk_cover_map(d->vertex);
-   const uint8_t *ib = hk_cover_map(d->index);
-   const uint8_t *ub = hk_cover_map(d->matrix);
+   uint32_t vb_size, ib_size, ub_size;
+   const uint8_t *vb = hk_cover_map(d->vertex, &vb_size);
+   const uint8_t *ib = hk_cover_map(d->index, &ib_size);
+   const uint8_t *ub = hk_cover_map(d->matrix, &ub_size);
    if (!vb || (d->index_size && !ib) || (d->matrix.mem && !ub))
-      return "unmapped";
+      return (!vb && d->vertex.mem->cover_private) ||
+             (!ib && d->index.mem && d->index.mem->cover_private) ||
+             (!ub && d->matrix.mem && d->matrix.mem->cover_private)
+                ? "no_static_copy" : "unmapped";
+   if ((ib && ((uint64_t)d->first + d->count) * d->index_size > ib_size) ||
+       (ub && ub_size < 64))
+      return "bounds";
 
    float m[16] = {0};
    if (ub) {
@@ -282,6 +414,10 @@ hk_cover_evaluate(const struct hk_cover_draw *d)
       for (unsigned i = 0; i < 16; ++i) {
          if (d->components != 2 || (d->row_major ? i % 4 : i / 4) != 2)
             memcpy(&m[i], ub + 4 * i, 4);
+      }
+      u_foreach_bit(bit, d->negate) {
+         unsigned i = d->row_major ? bit : 4 * (bit % 4) + bit / 4;
+         m[i] = -m[i];
       }
    }
 
@@ -296,7 +432,7 @@ hk_cover_evaluate(const struct hk_cover_draw *d)
       if (index < 0 || index > INT32_MAX)
          return "bounds";
       uint64_t off = d->offset + (uint64_t)index * d->stride;
-      if (off > d->vertex.size || d->width > d->vertex.size - off)
+      if (off > vb_size || d->width > vb_size - off)
          return "bounds";
 
       float v[4] = {0, 0, 0, 1};
@@ -306,6 +442,8 @@ hk_cover_evaluate(const struct hk_cover_draw *d)
             return "transform";
       } else {
          memcpy(pos[i], v, sizeof(v));
+         u_foreach_bit(bit, d->negate)
+            pos[i][bit / 4] = -pos[i][bit / 4];
       }
       if (d->z_clamp) {
          float z = pos[i][2];

@@ -922,6 +922,7 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
    if (!mem->cover_size) {
       mem->cover_size = mem->vk.size;
       mem->cover_reject = reject;
+      mem->cover_private = !reject && (mem->bo->flags & AGX_BO_GPU_CACHED);
       rb_tree_insert(&dev->cover_inputs, &mem->cover_node, hk_cover_input_order);
    }
    simple_mtx_unlock(&dev->image_va_binds_lock);

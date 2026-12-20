@@ -108,6 +108,8 @@ struct hk_frame_anatomy {
    uint32_t notes, notes_dropped, note_limit;
    bool cover_notes;
    struct list_head cover_rejects;
+   uint32_t vs_misses[64];
+   unsigned vs_miss_count;
    uint64_t cover_misses[5];
    unsigned cover_miss_count;
 
@@ -817,6 +819,32 @@ hk_fa_dump_fs(struct hk_frame_anatomy *fa, uint32_t hash,
    }
 }
 
+static const char *
+hk_fa_position_op(unsigned op)
+{
+   if (!op)
+      return "-";
+   if (op <= nir_num_opcodes)
+      return nir_op_infos[op - 1].name;
+   if (op <= nir_num_opcodes + nir_num_intrinsics)
+      return nir_intrinsic_infos[op - 1 - nir_num_opcodes].name;
+   return op == UINT16_MAX ? "const" : "other";
+}
+
+static bool
+hk_fa_first_vs_miss(struct hk_frame_anatomy *fa, const struct hk_shader *vs)
+{
+   uint32_t hash = vs->code_size ? _mesa_hash_data(vs->code_ptr, vs->code_size) : 0;
+   simple_mtx_lock(&fa->lock);
+   bool first = fa->vs_miss_count < ARRAY_SIZE(fa->vs_misses);
+   for (unsigned i = 0; first && i < fa->vs_miss_count; ++i)
+      first = fa->vs_misses[i] != hash;
+   if (first)
+      fa->vs_misses[fa->vs_miss_count++] = hash;
+   simple_mtx_unlock(&fa->lock);
+   return first;
+}
+
 void
 hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                         struct hk_device *dev, const struct hk_cs *cs,
@@ -918,10 +946,37 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       const struct hk_shader *vs = cs->anatomy_vs[0].vs;
       if (!cover_miss)
          cover_miss = cs->anatomy_cover_miss;
-      if (!cover_miss && (!vs || (!vs->info.vs.position.components &&
-                                 !vs->info.vs.covers_clip_mask)))
-         cover_miss = "vs_pattern";
-      HK_FA_APPEND(" cover_miss=%s", cover_miss ? cover_miss : "draw_state(no_proof)");
+      if (!cover_miss) {
+         cover_miss = cs->render_pack_members ? "draw_state(render_pack)"
+                    : cs->m5_continued_pass ? "draw_state(continued)"
+                    : !cs->g17p_pass_begins ? "draw_state(stream)"
+                    : !cs->g17p_pass_ends ? "draw_state(split)"
+                    : !vs ? "draw_state(shader)"
+                    : cs->cover_draw.mask ? "draw_state(background)"
+                    : "draw_state(first_draw_unrecorded)";
+      }
+      if (vs && !strcmp(cover_miss, "vs_pattern")) {
+         static const char *const reasons[] = {
+            [HK_POS_UNKNOWN] = "unavailable", [HK_POS_OUTPUTS] = "outputs",
+            [HK_POS_SIDE_EFFECT] = "side_effect", [HK_POS_NO_INPUT] = "no_input",
+            [HK_POS_CONTROL_FLOW] = "control_flow", [HK_POS_STORE] = "store",
+            [HK_POS_MISSING] = "missing_component", [HK_POS_INPUT] = "input",
+            [HK_POS_TERMS] = "terms", [HK_POS_ATTRIBUTE] = "attribute",
+            [HK_POS_COEFFICIENT] = "coefficient",
+         };
+         const struct hk_vs_position_note *note = &vs->info.vs.note;
+         unsigned why = note->vs_miss_reason;
+         HK_FA_APPEND(" cover_miss=vs_pattern(%s)",
+                      reasons[why < ARRAY_SIZE(reasons) ? why : HK_POS_UNKNOWN]);
+         if (hk_fa_first_vs_miss(fa, vs)) {
+            const uint16_t *ops = note->pos_ops;
+            HK_FA_APPEND(" pos_ops=%s,%s,%s,%s", hk_fa_position_op(ops[0]),
+                         hk_fa_position_op(ops[1]), hk_fa_position_op(ops[2]),
+                         hk_fa_position_op(ops[3]));
+         }
+      } else {
+         HK_FA_APPEND(" cover_miss=%s", cover_miss);
+      }
    }
 
    if (cs->anatomy_area.extent.width)

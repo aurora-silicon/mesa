@@ -932,6 +932,11 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
 
    agx_bo_unreference(&dev->dev, mem->bo);
 
+   while (mem->cover_shadows) {
+      struct hk_cover_shadow *shadow = mem->cover_shadows;
+      mem->cover_shadows = shadow->next;
+      hk_cover_shadow_unref(shadow);
+   }
    util_dynarray_fini(&mem->cover_writes);
    simple_mtx_destroy(&mem->shader_reach.lock);
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);

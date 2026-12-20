@@ -53,6 +53,25 @@ enum hk_cover_write_cause {
    HK_COVER_WRITE_OOM,
 };
 
+/* One immutable snapshot per disjoint upload, owned by the allocation.
+ * A submit holds a temporary reference because the application can free
+ * the memory as soon as the kernel signals completion. */
+#define HK_COVER_COPY_MAX 256
+struct hk_cover_shadow {
+   struct hk_cover_shadow *next, *submit_next;
+   uint64_t offset;
+   uint32_t size, refs;
+   bool claimed, ready;
+   uint8_t data[HK_COVER_COPY_MAX];
+};
+
+static inline void
+hk_cover_shadow_unref(struct hk_cover_shadow *shadow)
+{
+   if (p_atomic_dec_zero(&shadow->refs))
+      free(shadow);
+}
+
 struct hk_device_memory {
    struct vk_device_memory vk;
 
@@ -106,6 +125,8 @@ struct hk_device_memory {
    bool cover_notes;
    /* Sorted, disjoint byte intervals under shader_reach.lock. */
    struct util_dynarray cover_writes;
+   struct hk_cover_shadow *cover_shadows; /* Same lock, append only. */
+   bool cover_private; /* Only a shadow can supply bytes, never a CPU map. */
    const char *cover_reject; /* Immutable after insertion in cover_inputs. */
    bool cover_bda;
    bool cover_mapped; /* Atomic. The application mapping itself can move. */
@@ -179,7 +200,9 @@ hk_cover_memory_reject(const struct hk_device_memory *mem,
 {
    const VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-   if ((flags & coherent) != coherent)
+   const bool private_bo = flags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT &&
+                           (mem->bo->flags & AGX_BO_GPU_CACHED);
+   if (!private_bo && (flags & coherent) != coherent)
       return "not_host_coherent";
    if (mem->vk.alloc_flags & ~(VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT |
                                VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT))
@@ -189,7 +212,9 @@ hk_cover_memory_reject(const struct hk_device_memory *mem,
        mem->host_alias_tracked)
       return "external";
    if (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR |
-                         AGX_BO_GPU_CACHED | AGX_BO_READONLY))
+                         AGX_BO_READONLY))
+      return "bo_flags";
+   if (!private_bo && (mem->bo->flags & AGX_BO_GPU_CACHED))
       return "bo_flags";
    return NULL;
 }

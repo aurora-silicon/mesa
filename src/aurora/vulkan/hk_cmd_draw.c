@@ -4370,6 +4370,9 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    VkRenderingAttachmentInfo atts[HK_MAX_RTS], bg_atts[HK_MAX_RTS];
    uint8_t elide = 0, covered = 0;
+   /* For a closed first stream only replace its initial load. Never
+    * change a partial store or a continuation's reload. */
+   const bool split = cs != cmd->current_cs.gfx && render->cover_stream == cs;
    const uint8_t candidate = !cs->m5_continued_pass && !incomplete_render_area
                                 ? cs->cover_draw.mask : 0;
    for (uint32_t i = 0; i < render->color_att_count; ++i) {
@@ -4397,7 +4400,7 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       bg_atts[i] = atts[i];
       /* Dropping a store would also drop a direct resolve in the same
        * end-of-tile program. */
-      if (!direct_resolve && att->iview &&
+      if (!split && !direct_resolve && att->iview &&
           att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
           att->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
           !(render->color_written & BITFIELD_BIT(i))) {
@@ -4645,6 +4648,8 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       else if (unlikely(dev->cover_notes) && att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
          cs->anatomy_cover_miss = "draw_state(write_mask)";
    }
+   if (!covered && unlikely(dev->cover_notes) && !cs->anatomy_cover_miss)
+      cs->anatomy_cover_miss = "draw_state(no_color_output)";
    if (buffered) {
       if (covered) {
          const char *miss = hk_cover_record(cmd, &cs->cover_draw,
@@ -4667,6 +4672,37 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        dyn->ds.depth.compare_op == VK_COMPARE_OP_ALWAYS &&
        dyn->ds.depth.write_enable && !dyn->ds.depth.bounds_test.enable)
       render->depth_covered = true;
+}
+
+/* A pass can span multiple physical streams. Use the stream's own command
+ * count for the first-draw gate. Only the first stream can change a load. */
+static inline void
+hk_g17p_note_stream_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                         struct agx_draw draw)
+{
+   if (likely(cs->stats.cmds))
+      return;
+
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   if (cs != render->zls_first_cs || cs->m5_continued_pass) {
+      if (unlikely(hk_cmd_buffer_device(cmd)->cover_notes))
+         cs->anatomy_cover_miss = cs->m5_continued_pass
+            ? "draw_state(continued)" : "draw_state(stream)";
+      return;
+   }
+   hk_g17p_note_first_draw(cmd, cs, draw);
+   if (cs->cover_draw.mask || render->color_covered)
+      render->cover_stream = cs;
+}
+
+static void
+hk_g17p_finish_color(struct hk_cmd_buffer *cmd, struct hk_cs *last)
+{
+   struct hk_cs *first = cmd->state.gfx.render.cover_stream;
+   if (first && first != last)
+      hk_g17p_elide_untouched_color(cmd, first);
+   if (last)
+      hk_g17p_elide_untouched_color(cmd, last);
 }
 
 #undef HK_COVER_REJECT_IF
@@ -6010,6 +6046,9 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
     * the tile programs (hk_g17p_elide_untouched_color()). */
    cs->cr.bg = prev->cr.bg;
    cs->cover_draw = (struct hk_cover_draw){0};
+   cs->anatomy_covered = 0;
+   if (unlikely(dev->cover_notes))
+      cs->anatomy_cover_miss = "draw_state(continued)";
    cs->cr.eot.partial = prev->cr.eot.partial;
    /* EndRendering may have elided untouched depth/stencil planes or replaced
     * the forced intermediate stores with the final store operations. A later
@@ -8771,7 +8810,6 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
             cs->cr.process_empty_tiles = true;
       }
       cs->g17p_pass_ends = !suspending_pass;
-      hk_g17p_elide_untouched_color(cmd, cs);
 
       /* Precise depth store: see hk_pack_zls_control_final(). A
        * suspended pass continues in a later command buffer, which reloads
@@ -8800,6 +8838,8 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
          }
       }
    }
+
+   hk_g17p_finish_color(cmd, cs);
 
    /* Apply after the final control word, including already closed streams. */
    const VkImageAspectFlags zls_elided_store =
@@ -26851,8 +26891,7 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
          return;
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
-      if (unlikely(!cmd->state.gfx.render.first_draw_seen))
-         hk_g17p_note_first_draw(cmd, cs, draw_);
+      hk_g17p_note_stream_draw(cmd, cs, draw_);
 
       /* Each view's draw counts: multiview replays the draw per view. */
       cs->g17p_primitive_bound =
@@ -27333,6 +27372,8 @@ hk_record_mesh_launch(struct hk_cmd_buffer *cmd, uint32_t draw_id)
    if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
       hk_frame_anatomy_note_vs(cs, hk_bound_hw_vs(gfx));
+      if (!cs->stats.cmds && dev->cover_notes)
+         cs->anatomy_cover_miss = "draw_state(mesh)";
    }
    cs->stats.calls++;
    hk_upload_stat(cmd, draws, 1);
@@ -27964,6 +28005,8 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
    if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
       hk_frame_anatomy_note_vs(cs, hk_bound_hw_vs(gfx));
+      if (!cs->stats.cmds && dev->cover_notes)
+         cs->anatomy_cover_miss = "draw_state(mesh)";
    }
    cs->stats.calls++;
    hk_upload_stat(cmd, draws, 1);
@@ -28147,6 +28190,8 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
    if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
       hk_frame_anatomy_note_vs(cs, hk_bound_hw_vs(gfx));
+      if (!cs->stats.cmds && dev->cover_notes)
+         cs->anatomy_cover_miss = "draw_state(mesh)";
    }
    cs->stats.calls++;
    hk_upload_stat(cmd, draws, 1);
@@ -29869,8 +29914,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
       cs->g17p_bind_tail.valid = false;
    cs->g17p_primitive_bound = UINT64_MAX;
 
-   if (unlikely(!cmd->state.gfx.render.first_draw_seen))
-      hk_g17p_note_first_draw(cmd, cs, first_draw);
+   hk_g17p_note_stream_draw(cmd, cs, first_draw);
 
    cs->stats.calls++;
    cs->stats.cmds++;

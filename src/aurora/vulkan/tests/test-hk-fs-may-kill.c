@@ -513,11 +513,12 @@ matrix_position(bool bad_column)
 /* Four consecutive vectors in a flat constant buffer, with a twelve-vector
  * record per instance. Exercise both pre- and post-deref byte addressing. */
 static struct hk_vs_position
-flat_matrix_position(bool rows, bool bytes, enum hk_vs_z_clamp clamp, int bias)
+flat_matrix_position_ex(bool rows, bool bytes, enum hk_vs_z_clamp clamp,
+                        int bias, bool flip, bool var_root, bool use_w)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX, &agx_nir_options, "flat instance matrix");
-   nir_def *v = nir_load_input(&b, 3, 32, nir_imm_int(&b, 0),
+   nir_def *v = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
                                .io_semantics = {.location = VERT_ATTRIB_GENERIC0,
                                                 .num_slots = 1},
                                .dest_type = nir_type_float32);
@@ -527,8 +528,16 @@ flat_matrix_position(bool rows, bool bytes, enum hk_vs_z_clamp clamp, int bias)
       .resource_type = nir_resource_type_uniform_buffer);
    nir_def *addr = nir_load_vulkan_descriptor(
       &b, 4, 32, idx, .desc_type = nir_descriptor_type_uniform_buffer);
-   nir_deref_instr *array = nir_build_deref_cast(
-      &b, addr, nir_var_mem_ubo, glsl_array_type(glsl_vec4_type(), 4096, 16), 0);
+   struct glsl_struct_field field = {
+      .type = glsl_array_type(glsl_vec4_type(), 4096, 16),
+      .name = "data", .offset = 0,
+   };
+   const struct glsl_type *block = glsl_struct_type(&field, 1, "cb0", false);
+   nir_deref_instr *root = var_root
+      ? nir_build_deref_var(&b, nir_variable_create(b.shader, nir_var_mem_ubo,
+                                                   block, "cb0"))
+      : nir_build_deref_cast(&b, addr, nir_var_mem_ubo, block, 0);
+   nir_deref_instr *array = nir_build_deref_struct(&b, root, 0);
    nir_def *instance = nir_load_instance_id(&b);
    nir_def *base = nir_load_base_instance(&b);
    nir_def *relative = bytes ? nir_iadd(&b, instance, nir_ineg(&b, base))
@@ -554,6 +563,11 @@ flat_matrix_position(bool rows, bool bytes, enum hk_vs_z_clamp clamp, int bias)
                                 nir_channel(&b, v, 2), nir_imm_float(&b, 1));
       pos = nir_vec4(&b, nir_fdot4(&b, xyzw, m[0]), nir_fdot4(&b, xyzw, m[1]),
                      nir_fdot4(&b, xyzw, m[2]), nir_fdot4(&b, xyzw, m[3]));
+   } else if (flip) {
+      pos = use_w ? nir_fmul(&b, nir_channel(&b, v, 3), m[3]) : m[3];
+      for (int c = 2; c >= 0; --c)
+         pos = nir_ffma(&b, nir_channel(&b, v, c), m[c], pos);
+      pos = nir_vector_insert_imm(&b, pos, nir_fneg(&b, nir_channel(&b, pos, 1)), 1);
    } else {
       pos = nir_fmul(&b, nir_channel(&b, v, 0), m[0]);
       for (unsigned i = 1; i < 3; ++i)
@@ -568,12 +582,102 @@ flat_matrix_position(bool rows, bool bytes, enum hk_vs_z_clamp clamp, int bias)
          z = nir_fmin(&b, z, nir_channel(&b, pos, 3));
       pos = nir_vector_insert_imm(&b, pos, z, 2);
    }
-   nir_store_output(&b, pos, nir_imm_int(&b, 0), .write_mask = 0xf,
-                    .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
-                    .src_type = nir_type_float32);
+   for (unsigned c = 0; c < (flip ? 4 : 1); ++c) {
+      nir_def *value = flip ? nir_channel(&b, pos, c) : pos;
+      nir_store_output(&b, value, nir_imm_int(&b, 0), .component = c,
+                       .write_mask = (flip ? 1 : 0xf),
+                       .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
+                       .src_type = nir_type_float32);
+   }
    struct hk_vs_position p = hk_vs_match_position(b.shader);
    ralloc_free(b.shader);
    return p;
+}
+
+static struct hk_vs_position
+flat_matrix_position(bool rows, bool bytes, enum hk_vs_z_clamp clamp, int bias)
+{
+   return flat_matrix_position_ex(rows, bytes, clamp, bias, false, false, false);
+}
+
+static void
+check_static_copy(struct hk_cmd_buffer *cmd, struct hk_buffer *src,
+                  float vertices[][4], struct agx_draw strip)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_addr_range saved_vb = gfx->vb[0];
+   const void *saved_cs = gfx->render.zls_first_cs;
+   struct agx_va va = {.addr = 0x20000};
+   struct agx_bo bo = {.va = &va, .size = 1024, .flags = AGX_BO_GPU_CACHED};
+   struct hk_device_memory mem = {
+      .vk.size = bo.size, .vk.memory_type_index = 1,
+      .vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY, .vk.base.device = &dev->vk,
+      .bo = &bo,
+   };
+   simple_mtx_init(&mem.shader_reach.lock, mtx_plain);
+   pdev->mem_type_count = 2;
+   pdev->mem_types[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+   struct hk_buffer dst = {
+      .vk.base.type = VK_OBJECT_TYPE_BUFFER, .vk.base.device = &dev->vk,
+      .vk.size = 512, .vk.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+   };
+   VkBindBufferMemoryInfo bind = {
+      .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+      .buffer = hk_buffer_to_handle(&dst), .memory = hk_device_memory_to_handle(&mem),
+      .memoryOffset = 256,
+   };
+   CHECK(hk_BindBufferMemory2(hk_device_to_handle(dev), 1, &bind) == VK_SUCCESS);
+   CHECK(mem.cover_private && !hk_device_memory_copy_map(&mem));
+   gfx->vb[0] = (struct hk_addr_range){dst.vk.device_address, dst.vk.size};
+   struct hk_cs pass = {.type = HK_CS_VDM, .g17p_pass_begins = true};
+   gfx->render.zls_first_cs = &pass;
+   gfx->render.first_draw_seen = true; /* stale pass flag cannot skip this stream */
+   dev->cover_notes = true;
+   const VkBufferCopy2 region = {.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2, .size = 64};
+   vertices[3][0] = 0.5f;
+   hk_cover_note_copy(cmd, src, &dst, &region);
+   hk_g17p_note_stream_draw(cmd, &pass, strip);
+   CHECK(pass.cover_draw.mask == 1 && !pass.anatomy_cover_miss);
+   pass.stats.cmds++;
+   /* A barrier ends the first stream before EndRendering. */
+   hk_g17p_finish_color(cmd, NULL);
+   CHECK(pass.cover_draw.bg.usc && !pass.anatomy_cover_miss);
+   const char *miss = NULL;
+   CHECK(hk_cover_background(&pass, true, &miss) == &pass.cr.bg.main);
+   CHECK(!strcmp(miss, "no_static_copy"));
+   vertices[3][0] = 1; /* host change between recording and submission */
+   struct hk_cover_shadow *pending = NULL;
+   hk_cover_prepare_copies(cmd, true, &pending);
+   CHECK(pending && !pending->ready);
+   CHECK(hk_cover_background(&pass, true, &miss) == &pass.cr.bg.main);
+   hk_cover_finish_copies(pending, true);
+   vertices[3][0] = 0.5f; /* staging reuse must not change the shadow */
+   CHECK(hk_cover_background(&pass, true, &miss) == &pass.cover_draw.bg);
+   vertices[3][0] = 1;
+   pass.cover_draw.first = 1;
+   CHECK(!strcmp(hk_cover_evaluate(&pass.cover_draw), "bounds"));
+   pass.cover_draw.first = 0;
+   hk_cover_buffer_write_range(&dst, 60, 4, HK_COVER_WRITE_FILL);
+   CHECK(hk_cover_background(&pass, true, &miss) == &pass.cr.bg.main);
+   CHECK(!strcmp(miss, "gpu_written"));
+   pending = NULL;
+   hk_cover_prepare_copies(cmd, true, &pending);
+   CHECK(!pending && hk_cover_range_miss(&mem, 256, 1));
+
+   dev->cover_notes = false;
+   gfx->render.cover_stream = NULL;
+   gfx->render.zls_first_cs = saved_cs;
+   gfx->vb[0] = saved_vb;
+   pdev->mem_type_count = 1;
+   hk_sync_note_buffer_destroy(dev, &dst);
+   rb_tree_remove(&dev->cover_inputs, &mem.cover_node);
+   hk_cover_shadow_unref(mem.cover_shadows);
+   util_dynarray_fini(&cmd->cover_copies);
+   util_dynarray_fini(&mem.cover_writes);
+   simple_mtx_destroy(&mem.shader_reach.lock);
 }
 
 static void
@@ -787,6 +891,7 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    mem.cover_mapped = false;
    CHECK(hk_cover_evaluate(&cs.cover_draw) != NULL);
    mem.cover_mapped = true;
+   check_static_copy(cmd, &buffers[0], vertices, strip);
    struct hk_cover_draw d = cs.cover_draw;
    d.required = HK_VS_COVER_WINDING_CCW;
    CHECK(hk_cover_evaluate(&d) != NULL);
@@ -857,6 +962,17 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    CHECK(hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0) == NULL);
    CHECK(hk_cover_evaluate(&d) == NULL);
 
+   for (unsigned form = 0; form < 3; ++form) {
+      struct hk_vs_position flip = flat_matrix_position_ex(
+         false, form == 1, HK_VS_Z_ZERO_W, 0, true, form == 2, form == 1);
+      CHECK(flip.matrix && !flip.row_major && flip.negate == 0xf0);
+      CHECK(flip.components == (form == 1 ? 4 : 3) && flip.offset == 0);
+      CHECK(!hk_cover_record(cmd, &d, flip, strip, HK_VS_COVER_QUAD4_STRIP,
+                             HK_VS_COVER_WINDING_CCW));
+      CHECK(!hk_cover_evaluate(&d));
+      d.required = HK_VS_COVER_WINDING_CW;
+      CHECK(!strcmp(hk_cover_evaluate(&d), "winding"));
+   }
    CHECK(!flat_matrix_position(false, false, HK_VS_Z_NONE, -1).components);
    CHECK(!flat_matrix_position(false, false, HK_VS_Z_NONE, 1 << 28).components);
    CHECK(!flat_matrix_position(false, true, HK_VS_Z_NONE, 1 << 28).components);

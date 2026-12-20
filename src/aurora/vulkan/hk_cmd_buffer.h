@@ -1420,6 +1420,8 @@ struct hk_rendering_state {
    /* G17P: the pass's first draw was seen, and the colour/depth attachments it
     * overwrote at every sample before anything could read them. See
     * hk_g17p_note_first_draw(). */
+   /* Non-empty first stream, even if a barrier closed it before EndRendering. */
+   struct hk_cs *cover_stream;
    bool first_draw_seen;
    uint8_t color_covered;
    bool depth_covered;
@@ -2714,6 +2716,7 @@ struct hk_cover_draw {
    uint8_t shape, required, count, index_size, width, components;
    bool row_major;
    uint8_t z_clamp, mask;
+   uint16_t negate;
    struct hk_bg_eot bg;
 };
 
@@ -4634,6 +4637,7 @@ enum hk_cmd_submit_flag {
    HK_CMD_SUBMIT_HAS_LEAD_TS        = BITFIELD_BIT(8),
    HK_CMD_SUBMIT_HAS_PURE_TS_QRESET = BITFIELD_BIT(9),
    HK_CMD_SUBMIT_HAS_UNORDERED_TS   = BITFIELD_BIT(10),
+   HK_CMD_SUBMIT_HAS_COVER_COPIES   = BITFIELD_BIT(11),
 };
 
 #define HK_CMD_SUBMIT_ALL_SLOW_MASK                                            \
@@ -4641,7 +4645,8 @@ enum hk_cmd_submit_flag {
     HK_CMD_SUBMIT_HAS_CDM_ATOMICS | HK_CMD_SUBMIT_HAS_ALIAS_SITES |            \
     HK_CMD_SUBMIT_HAS_SPARSE_SITES | HK_CMD_SUBMIT_HAS_HEAP_LEASED |           \
     HK_CMD_SUBMIT_HAS_ZCLEAR | HK_CMD_SUBMIT_HAS_LEAD_TS |                     \
-    HK_CMD_SUBMIT_HAS_PURE_TS_QRESET | HK_CMD_SUBMIT_HAS_UNORDERED_TS)
+    HK_CMD_SUBMIT_HAS_PURE_TS_QRESET | HK_CMD_SUBMIT_HAS_UNORDERED_TS |        \
+    HK_CMD_SUBMIT_HAS_COVER_COPIES)
 /* Consecutive tiled CopyBufferToImage regions dispatched together
  * (hk_cmd_meta.c). The 64-byte GPU descriptor entries live in
  * hk_cmd_buffer::tiled_upload_regions and are uploaded as one table when the
@@ -5222,6 +5227,9 @@ struct hk_cmd_buffer {
 
    /* Gen9/G17P lazy-decompressed COLOR_ATTACHMENT | STORAGE tracking. */
    struct hk_g17p_storage_cmd_state g17p_storage;
+
+   /* Small private-buffer uploads pending a submit-time snapshot. */
+   struct util_dynarray cover_copies;
 
    /* Recorded draw/dispatch sites emitted with a border-free / minLod-free
     * lazy twin on a late-sampled-descriptor layout (struct hk_lazy_twin_site),

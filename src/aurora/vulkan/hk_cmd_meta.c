@@ -20,6 +20,7 @@
 #include "hk_copy_opt.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
+#include "hk_draw_coverage.h"
 #include "hk_entrypoints.h"
 #include "hk_agx3b_compression.h"
 #include "hk_agx3b_decompress.h"
@@ -11132,8 +11133,7 @@ hk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
       hk_cmd_note_alias_fd_buffer(cmd, src_buf);
       if (dst_buf && dst_buf->va_bind_mem) {
          for (uint32_t i = 0; i < info->regionCount; i++)
-            hk_cover_buffer_write_range(dst_buf, info->pRegions[i].dstOffset,
-                                        info->pRegions[i].size, HK_COVER_WRITE_COPY);
+            hk_cover_note_copy(cmd, src_buf, dst_buf, &info->pRegions[i]);
       }
       hk_cmd_note_alias_fd_buffer(cmd, dst_buf);
    }

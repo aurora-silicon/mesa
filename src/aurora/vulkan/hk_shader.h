@@ -132,11 +132,25 @@ struct hk_vs_position {
    /* Compiled layout offset + 1. Zero means no proven push binding. */
    uint16_t push_ubo;
    uint8_t z_clamp; /* enum hk_vs_z_clamp */
+   uint16_t negate; /* Bit 4*row+col, or bit 4*row for direct input. */
    uint32_t offset;
+};
+
+enum hk_vs_position_miss {
+   HK_POS_UNKNOWN, HK_POS_OUTPUTS, HK_POS_SIDE_EFFECT, HK_POS_NO_INPUT,
+   HK_POS_CONTROL_FLOW, HK_POS_STORE, HK_POS_MISSING, HK_POS_INPUT,
+   HK_POS_TERMS, HK_POS_ATTRIBUTE, HK_POS_COEFFICIENT,
+};
+
+/* Stored in shader binaries, so never retain pointers into the scratch NIR. */
+struct hk_vs_position_note {
+   uint8_t vs_miss_reason;
+   uint16_t pos_ops[4];
 };
 
 struct hk_vs_cover_info {
    struct hk_vs_position position;
+   struct hk_vs_position_note note;
    uint8_t mask;    /* enum hk_vs_cover_mask */
    uint8_t winding; /* 2 bits per hk_vs_cover_shape: enum hk_vs_cover_winding */
 };
@@ -173,6 +187,7 @@ struct hk_shader_info {
          uint8_t covers_clip_mask;
          uint8_t covers_clip_winding;
          struct hk_vs_position position;
+         struct hk_vs_position_note note;
       } vs;
 
       struct {
