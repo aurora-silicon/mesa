@@ -209,11 +209,11 @@ struct hk_fs2cs_pending {
    bool has_saved_vi;
 };
 
-/* Chips supported by HK_FS2CS: M5 (AGX3C / Gen10) and native AGX3B (Gen9). */
+/* Chips supported by HK_FS2CS: HAL300 (M5 / G18G) and native AGX3B (Gen9). */
 static inline bool
 hk_fs2cs_chip_supported(enum agx_chip chip)
 {
-   return agx_chip_agx3bc_path(chip);
+   return agx_chip_agx3_path(chip);
 }
 
 /* First descriptor-set slot past all sets referenced by VS/FS fs2cs_nir. */

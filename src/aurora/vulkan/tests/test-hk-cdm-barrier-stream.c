@@ -1730,34 +1730,18 @@ test_g18g_inpass_and_render_pack_barriers(void)
    list_del(&gfx_cs.node);
    fixture_fini(&f);
 
-   /* 3. Outside-pass render-pack edge barriers on G18G: framebuffer-local
-    *    barrier keeps head_open/tail_open and advances epochs; non-local
-    *    barrier closes tail_open and marks head_dep as END. */
-   fixture_init(&f, AGX_CHIP_G18G, 18, 0);
-   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
-   list_inithead(&f.cmd.control_streams);
-   f.cmd.current_cs.cs = NULL;
-   f.cmd.render_pack.head_open = true;
-   f.cmd.render_pack.head_epoch = f.cmd.sync.epoch;
-   f.cmd.render_pack.tail_open = true;
-   f.cmd.render_pack.tail_epoch = f.cmd.sync.epoch;
-
-   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &local_dep);
-   assert(f.cmd.render_pack.head_open);
-   assert(f.cmd.render_pack.tail_open);
-   assert(f.cmd.render_pack.head_dep == HK_M5_MERGE_DEP_LOCAL);
-   assert(f.cmd.render_pack.tail_dep == HK_M5_MERGE_DEP_LOCAL);
-   assert(f.cmd.render_pack.head_epoch == f.cmd.sync.epoch);
-   assert(f.cmd.render_pack.tail_epoch == f.cmd.sync.epoch);
-
-   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &split_dep);
-   assert(f.cmd.render_pack.head_open);
-   assert(f.cmd.render_pack.tail_open);
-   assert(f.cmd.render_pack.head_dep == HK_M5_MERGE_DEP_ORDERED);
-   assert(f.cmd.render_pack.tail_dep == HK_M5_MERGE_DEP_ORDERED);
-   assert(f.cmd.render_pack.head_epoch == f.cmd.sync.epoch);
-   assert(f.cmd.render_pack.tail_epoch == f.cmd.sync.epoch);
-
+   /* 3. Outside-pass render-pack edge barriers on non-AGX3BC pass-merge chips
+    *    (G18G and AGX2 G13G/G14G): framebuffer-local barrier keeps
+    *    head_open/tail_open and advances epochs; non-local barrier closes
+    *    tail_open and marks head_dep as END. */
+   const struct {
+      enum agx_chip chip;
+      unsigned arch;
+   } edge_chips[] = {
+      {AGX_CHIP_G18G, 18},
+      {AGX_CHIP_G13G, 13},
+      {AGX_CHIP_G14G, 14},
+   };
    const VkBufferMemoryBarrier2 xfer_bb = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
       .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -1772,11 +1756,38 @@ test_g18g_inpass_and_render_pack_barriers(void)
       .bufferMemoryBarrierCount = 1,
       .pBufferMemoryBarriers = &xfer_bb,
    };
-   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &xfer_dep);
-   assert(!f.cmd.render_pack.tail_open);
-   assert(f.cmd.render_pack.tail_dep == HK_M5_MERGE_DEP_END);
-   assert(f.cmd.render_pack.head_dep == HK_M5_MERGE_DEP_END);
-   fixture_fini(&f);
+   for (unsigned i = 0; i < ARRAY_SIZE(edge_chips); ++i) {
+      fixture_init(&f, edge_chips[i].chip, edge_chips[i].arch, 0);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      list_inithead(&f.cmd.control_streams);
+      f.cmd.current_cs.cs = NULL;
+      f.cmd.render_pack.head_open = true;
+      f.cmd.render_pack.head_epoch = f.cmd.sync.epoch;
+      f.cmd.render_pack.tail_open = true;
+      f.cmd.render_pack.tail_epoch = f.cmd.sync.epoch;
+
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &local_dep);
+      assert(f.cmd.render_pack.head_open);
+      assert(f.cmd.render_pack.tail_open);
+      assert(f.cmd.render_pack.head_dep == HK_M5_MERGE_DEP_LOCAL);
+      assert(f.cmd.render_pack.tail_dep == HK_M5_MERGE_DEP_LOCAL);
+      assert(f.cmd.render_pack.head_epoch == f.cmd.sync.epoch);
+      assert(f.cmd.render_pack.tail_epoch == f.cmd.sync.epoch);
+
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &split_dep);
+      assert(f.cmd.render_pack.head_open);
+      assert(f.cmd.render_pack.tail_open);
+      assert(f.cmd.render_pack.head_dep == HK_M5_MERGE_DEP_ORDERED);
+      assert(f.cmd.render_pack.tail_dep == HK_M5_MERGE_DEP_ORDERED);
+      assert(f.cmd.render_pack.head_epoch == f.cmd.sync.epoch);
+      assert(f.cmd.render_pack.tail_epoch == f.cmd.sync.epoch);
+
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &xfer_dep);
+      assert(!f.cmd.render_pack.tail_open);
+      assert(f.cmd.render_pack.tail_dep == HK_M5_MERGE_DEP_END);
+      assert(f.cmd.render_pack.head_dep == HK_M5_MERGE_DEP_END);
+      fixture_fini(&f);
+   }
 }
 
 static void
@@ -4678,6 +4689,56 @@ test_agx3_indirect_vdm_deferred_flush(void)
    }
 }
 
+static void
+test_g18g_app_dispatch_barrier_elision_guards(void)
+{
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+   assert(agx_chip_elide_app_dispatch_barrier(AGX_CHIP_G18G));
+
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   list_inithead(&f.cmd.control_streams);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   f.cs.current = f.stream + 64;
+   f.cs.stats.cmds = 1;
+   f.cs.strong_flush_end = f.cs.current;
+   f.cs.app_dispatch_end = f.cs.current;
+   f.cs.overlap_precomp_end = f.cs.current;
+
+   /* 1. Pipeline barrier keeps an unsealed G18G compute stream open while
+    *    preserving the trailing strong flush and preventing the next
+    *    application dispatch from eliding it. */
+   VkMemoryBarrier2 mb;
+   VkDependencyInfo dep = make_ssbo_dep(&mb);
+   assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+   assert(f.cmd.current_cs.cs == &f.cs);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(f.cs.app_dispatch_end == NULL);
+   assert(f.cs.overlap_precomp_end == NULL);
+
+   /* 2. hk_cdm_cache_flush() likewise keeps the existing strong flush in place
+    *    and clears app_dispatch_end so a following independent dispatch cannot
+    *    rewind across the flush. */
+   f.cs.app_dispatch_end = f.cs.current;
+   f.cs.overlap_precomp_end = f.cs.current;
+   hk_cdm_cache_flush(&f.dev, &f.cs);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(f.cs.app_dispatch_end == NULL);
+   assert(f.cs.overlap_precomp_end == NULL);
+
+   /* 3. Full vkCmdPipelineBarrier2 outside a render pass clears
+    *    app_dispatch_end on an open unsealed G18G stream. */
+   f.cs.app_dispatch_end = f.cs.current;
+   f.cs.overlap_precomp_end = f.cs.current;
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep);
+   assert(f.cmd.current_cs.cs == &f.cs);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(f.cs.app_dispatch_end == NULL);
+   assert(f.cs.overlap_precomp_end == NULL);
+
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -4692,6 +4753,7 @@ main(void)
    test_stream_open_limits();
    test_g18g_merge_control_streams_preserves_barrier_splits();
    test_g18g_inpass_and_render_pack_barriers();
+   test_g18g_app_dispatch_barrier_elision_guards();
    test_g17p_query_reset_skips_alias_site();
    test_defer_flush_g13(AGX_CHIP_G13G);
    test_defer_flush_g13(AGX_CHIP_G13X);

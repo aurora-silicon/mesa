@@ -12323,7 +12323,7 @@ hk_lower_multiview_stage(mesa_shader_stage stage,
 }
 
 /* Select the query ABI from the stage that will execute the query. */
-static struct agx_gen1_ray_query_layout
+struct agx_gen1_ray_query_layout
 hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
                          VkShaderStageFlags next_stage_mask)
 {
@@ -12333,13 +12333,11 @@ hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
    /* Compute dispatches own a dedicated CDM kick whose SCS layout can be
     * selected per dispatch without sharing per-core SCS[0x600c] across
     * concurrent draws. Graphics stages stay on the 304 B/thread candidate
-    * layout so mixed render passes never race on SCS[0x600c]. The compact
-    * 88 B/thread Profile 1 layout is used only on the chips it was
-    * qualified on. */
-   const enum agx_chip chip = dev->dev.chip;
+    * layout so mixed render passes never race on SCS[0x600c]. Every AGX3B
+    * chip with Gen1 ray tracing allocates gen1_rq_compact_state and uses
+    * the compact 88 B/thread Profile 1 layout for eligible compute shaders. */
    const bool compact = dev->gen1_rq_instances &&
-      (chip == AGX_CHIP_G15S || chip == AGX_CHIP_G16G ||
-       chip == AGX_CHIP_G17P) &&
+      agx_chip_gen1_rt(dev->dev.chip) &&
       nir->info.stage == MESA_SHADER_COMPUTE &&
       agx3b_nir_ray_query_can_use_compact_scs(nir, position_fetch);
    const bool candidates = dev->gen1_rq_candidates && !compact;
@@ -18847,6 +18845,9 @@ hk_nir_scan_input_attachments(const nir_shader *nir,
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          switch (intr->intrinsic) {
+         case nir_intrinsic_image_deref_input_attachment_load:
+         case nir_intrinsic_image_deref_depth_input_attachment_load:
+         case nir_intrinsic_image_deref_stencil_input_attachment_load:
          case nir_intrinsic_image_deref_load:
          case nir_intrinsic_image_deref_sparse_load:
          case nir_intrinsic_image_deref_store:
@@ -18878,7 +18879,9 @@ hk_nir_scan_input_attachments(const nir_shader *nir,
          if (!eligible)
             continue;
 
-         if (intr->intrinsic != nir_intrinsic_image_deref_load) {
+         const bool is_ia_load =
+            intr->intrinsic == nir_intrinsic_image_deref_input_attachment_load;
+         if (!is_ia_load && intr->intrinsic != nir_intrinsic_image_deref_load) {
             eligible = false;
             continue;
          }
@@ -18890,7 +18893,17 @@ hk_nir_scan_input_attachments(const nir_shader *nir,
             continue;
          }
 
-         const unsigned ia_idx = base_var->data.index + elem;
+         unsigned ia_idx;
+         if (is_ia_load) {
+            if (!nir_src_is_const(intr->src[3])) {
+               eligible = false;
+               continue;
+            }
+            ia_idx = (unsigned)nir_intrinsic_base(intr) +
+                     nir_src_as_uint(intr->src[3]);
+         } else {
+            ia_idx = base_var->data.index + elem;
+         }
          if (ia_idx >= HK_MAX_RTS || base_var->data.descriptor_set >= HK_MAX_SETS ||
              base_var->data.binding > UINT16_MAX) {
             eligible = false;
@@ -18987,7 +19000,9 @@ hk_nir_lower_input_attachments_to_outputs(nir_shader *nir)
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (intr->intrinsic != nir_intrinsic_image_deref_load)
+         const bool is_ia_load =
+            intr->intrinsic == nir_intrinsic_image_deref_input_attachment_load;
+         if (!is_ia_load && intr->intrinsic != nir_intrinsic_image_deref_load)
             continue;
 
          nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
@@ -19025,7 +19040,11 @@ hk_nir_lower_input_attachments_to_outputs(nir_shader *nir)
             break;
          }
 
-         const unsigned ia_idx = var->data.index + elem;
+         const unsigned ia_idx =
+            is_ia_load
+               ? (unsigned)nir_intrinsic_base(intr) +
+                    nir_src_as_uint(intr->src[3])
+               : var->data.index + elem;
          nir_io_semantics sem = {
             .location = FRAG_RESULT_DATA0 + ia_idx,
             .num_slots = 1,
@@ -19158,8 +19177,9 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
 
    NIR_PASS(_, nir, agx_nir_lower_fs_output_to_epilog_for_device, dev->dev.chip,
             &meta.epilog_key);
-   if (agx_chip_g17_m5(dev->dev.chip)) {
-      NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5, true);
+   if (agx_chip_hal300_path(dev->dev.chip)) {
+      NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5,
+               agx_chip_g17_m5(dev->dev.chip));
    } else if (agx_chip_native_agx3(dev->dev.chip)) {
       NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_g17p, NULL);
    } else {
@@ -19236,6 +19256,7 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
                  rs->uniform_buffers !=
                     VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)),
       .no_preamble =
+         agx_chip_is_agx3d(dev->dev.chip) ||
          (agx_chip_g17_m5(dev->dev.chip) && !m5_fs_cprog) ||
          (agx_chip_native_agx3(dev->dev.chip) &&
           (!agx_dev_native_graphics_preamble(&dev->dev) ||

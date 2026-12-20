@@ -1140,7 +1140,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
        cs->g17p_mesh_output)
       c->flags |= DRM_ASAHI_RENDER_MESH_OUTPUT;
 
-   if (agx_chip_g17_m5(dev->dev.chip))
+   if (agx_chip_hal300_path(dev->dev.chip))
       c->flags |= hk_m5_shader_write_class_flags(dev->dev.params.features,
                                                 cs->m5_shader_writes_memory);
 
@@ -3195,7 +3195,7 @@ hk_host_ts_alias_execute(const struct hk_host_ts_alias_op *ops,
 }
 
 /* Whether every queue on dev has drained its GPU submissions and every other
- * queue's host-qcopy worker is idle. Used on M5 (agx_chip_g17_m5) to detect
+ * queue's host-qcopy worker is idle. Used on HAL300 (M5 and G18G) to detect
  * survivable GPU recovery victims that completed with error without writing
  * their timestamp slots, matching hk_queues_idle() in hk_query_pool.c. */
 static bool
@@ -3242,7 +3242,7 @@ hk_host_qcopy_execute_ops_ex(struct hk_device *dev,
 
    __atomic_thread_fence(__ATOMIC_ACQUIRE);
 
-   const bool victims = dev && agx_chip_g17_m5(dev->dev.chip);
+   const bool victims = dev && agx_chip_hal300_path(dev->dev.chip);
 
    for (unsigned i = 0; i < op_count; ++i) {
       const struct hk_host_qcopy_op *op = &ops[i];
@@ -3260,10 +3260,11 @@ hk_host_qcopy_execute_ops_ex(struct hk_device *dev,
 
          if (unlikely(!avail && wait && dev)) {
             /* Honor VK_QUERY_RESULT_WAIT_BIT until the slot becomes available,
-             * the device is lost, or the worker is shutting down. On M5, also
-             * detect survivable GPU recovery victims (matching
-             * hk_query_wait_for_available()) so a victim command that never
-             * writes its timestamp cannot permanently deadlock the worker. */
+             * the device is lost, or the worker is shutting down. On HAL300
+             * (M5 and G18G), also detect survivable GPU recovery victims
+             * (matching hk_query_wait_for_available()) so a victim command that
+             * never writes its timestamp cannot permanently deadlock the
+             * worker. */
             uint32_t spins = 0;
             uint64_t sleep_ns = 10000;
             uint64_t next_status_check = 0;
@@ -8270,6 +8271,11 @@ check_ts_aliases:
                    DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES) != 0);
             }
 
+            const bool g18_render_scratch =
+               agx_chip_is_agx3d(dev->dev.chip) &&
+               (cs->g18_render_resources.vertex_scratch_bytes != 0u ||
+                cs->g18_render_resources.fragment_scratch_bytes != 0u);
+
             /* Prefer DRM_ASAHI_RENDER_FRAGMENT_BARRIERS over staged render
              * prefixes whenever the vertex half needs no render prefix and the
              * compute prefix is unchanged: both describe identical ordering,
@@ -8288,20 +8294,22 @@ check_ts_aliases:
                (sync->barrier[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE ||
                 sync->prior[HK_SYNC_VDM] != 0);
 
-            /* M5: the vertex half's own render and compute prefixes, when
-             * they are narrower than the whole render's, so its tiling can
-             * overlap the fragment work of the renders only its fragment
-             * half depends on. Supersedes the single-subqueue forms below. */
+            /* HAL300 (M5 and G18G without G18_RESOURCES scratch payload): the
+             * vertex half's own render and compute prefixes, when they are
+             * narrower than the whole render's, so its tiling can overlap the
+             * fragment/compute work only its fragment half depends on.
+             * Supersedes the single-subqueue forms below. */
             const bool m5_staged_v2 =
-               agx_chip_g17_m5(dev->dev.chip) && !queue->sync.serialize &&
-               queue->sync.exact_prior && !m5_frag_barriers_only &&
+               agx_chip_hal300_path(dev->dev.chip) && !g18_render_scratch &&
+               !queue->sync.serialize && queue->sync.exact_prior &&
+               !m5_frag_barriers_only &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
                sync->ta_split;
             const bool stage_prefixes =
                !m5_staged_v2 && !m5_frag_barriers_only &&
-               agx_chip_g17_m5(dev->dev.chip) && !queue->sync.serialize &&
-               queue->sync.exact_prior &&
+               agx_chip_hal300_path(dev->dev.chip) && !g18_render_scratch &&
+               !queue->sync.serialize && queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES) &&
                sync->ta_split;
@@ -8402,7 +8410,8 @@ check_ts_aliases:
                           sizeof(struct drm_asahi_cmd_render_with_prior) + 16);
             const bool stage_cdm =
                !stage_prefixes && !m5_staged_v2 &&
-               agx_chip_g17_m5(dev->dev.chip) && queue->sync.exact_prior &&
+               agx_chip_hal300_path(dev->dev.chip) && !g18_render_scratch &&
+               queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_COMPUTE_STAGE_BARRIERS) &&
                sync->ta_split &&
@@ -8424,10 +8433,6 @@ check_ts_aliases:
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_with_ray_query) == 448);
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_staged) == 480);
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_g18) == 528);
-            const bool g18_render_scratch =
-               agx_chip_is_agx3d(dev->dev.chip) &&
-               (cs->g18_render_resources.vertex_scratch_bytes != 0u ||
-                cs->g18_render_resources.fragment_scratch_bytes != 0u);
             if (g18_render_scratch) {
                /* Kernels advertising DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH
                 * accept the 528-byte payload carrying the versioned resource

@@ -2360,7 +2360,7 @@ check_unwritten_rt_suppression(void)
 static void
 check_agx3b_block_store_and_chip_support(void)
 {
-   /* Chip gate: AGX3B + M5 supported; AGX2, AGX3D, and non-native chips rejected. */
+   /* Chip gate: AGX3B + HAL300 (M5 / G18G) supported; AGX2 and non-native chips rejected. */
    CHECK(hk_fs2cs_chip_supported(AGX_CHIP_G17P));
    CHECK(hk_fs2cs_chip_supported(AGX_CHIP_G16G));
    CHECK(hk_fs2cs_chip_supported(AGX_CHIP_G15G));
@@ -2370,11 +2370,11 @@ check_agx3b_block_store_and_chip_support(void)
    CHECK(hk_fs2cs_chip_supported(AGX_CHIP_G17S));
    CHECK(hk_fs2cs_chip_supported(AGX_CHIP_G17C));
    CHECK(hk_fs2cs_chip_supported(AGX_CHIP_G17D));
+   CHECK(hk_fs2cs_chip_supported(AGX_CHIP_G18G));
    CHECK(!hk_fs2cs_chip_supported(AGX_CHIP_G13G));
    CHECK(!hk_fs2cs_chip_supported(AGX_CHIP_G14G));
    CHECK(!hk_fs2cs_chip_supported(AGX_CHIP_G15P));
    CHECK(!hk_fs2cs_chip_supported(AGX_CHIP_G16S));
-   CHECK(!hk_fs2cs_chip_supported(AGX_CHIP_G18G));
 
    /* Combined-sampler FS lowering zeroes fs->info.set_count after fs2cs_nir
     * was captured with set-0 accesses; hk_fs2cs_pbe_set() must stay >= 1. */

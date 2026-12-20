@@ -6881,13 +6881,14 @@ test_usc_inval_elision(void)
       .pMemoryBarriers = &frag_mb,
    };
 
-   /* 1. All single-die AGX3B/AGX3C chips with load_hazard_frag: ordered
+   /* 1. All single-die AGX3B/AGX3C/AGX3D chips with load_hazard_frag: ordered
     * consecutive clean renders elide render-start USC invalidate once the
     * anchor covers the same prior waits. */
    {
       const enum agx_chip enabled[] = {
          AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
-         AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C};
+         AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+         AGX_CHIP_G18G};
       for (unsigned i = 0; i < ARRAY_SIZE(enabled); ++i) {
          struct hk_cmd_buffer *cmd = usc_inval_cmd(enabled[i]);
          uint32_t b1 = 0, b2 = 0, b3 = 0;
@@ -6913,7 +6914,7 @@ test_usc_inval_elision(void)
    /* 2. Chips without agx_chip_vdm_usc_inval_elide() and M5 !load_hazard_frag
     * never elide. */
    {
-      const enum agx_chip blocked[] = {AGX_CHIP_G17D, AGX_CHIP_G18G};
+      const enum agx_chip blocked[] = {AGX_CHIP_G17D};
       for (unsigned i = 0; i < ARRAY_SIZE(blocked); ++i) {
          struct hk_cmd_buffer *cmd = usc_inval_cmd(blocked[i]);
          uint32_t b1 = 0, b2 = 0;
@@ -10563,6 +10564,7 @@ static void
 test_m5_fs2cs_compute_coalesce(void)
 {
    test_m5_fs2cs_compute_coalesce_for_chip(AGX_CHIP_G17S);
+   test_m5_fs2cs_compute_coalesce_for_chip(AGX_CHIP_G18G);
    test_m5_fs2cs_compute_coalesce_for_chip(AGX_CHIP_G17P);
 }
 
@@ -11624,6 +11626,41 @@ test_pass_footprints_reverse_scan(void)
       T("hk_sync_reset restores monotonic=true after non-monotonic CB",
         cmd->sync_pass_records_monotonic && !cmd->sync_pass_has_cdm);
    }
+}
+
+static void
+test_g18g_native_barrier_narrowing(void)
+{
+   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G18G, true);
+   ((struct hk_device *)cmd->vk.base.device)->load_hazard_frag = true;
+   T("G18G enables hk_sync_image_class()", hk_sync_image_class(cmd));
+
+   /* Render 1 (attachment write only, no external memory write). */
+   struct hk_cs *r1 = add(cmd, false);
+
+   /* COLOR_ATTACHMENT_OUTPUT -> FRAGMENT_SHADER | VERTEX_SHADER memory barrier
+    * narrows vertex tiling away from r1 (r1 wrote only attachments) while
+    * ordering r2's fragment stage after r1. */
+   const VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   hk_sync_pipeline_barrier_info(cmd, &dep, hk_sync_image_class(cmd));
+
+   struct hk_cs *r2 = add(cmd, false);
+   T("G18G COLOR_ATTACHMENT_OUTPUT -> VS|FS keeps r2 TA free of r1",
+     r2->sync.dep_ta[HK_SYNC_VDM].cut == NULL);
+   T("G18G COLOR_ATTACHMENT_OUTPUT -> VS|FS orders r2 fragment after r1",
+     r2->sync.dep[HK_SYNC_VDM].cut == r1);
 }
 
 int
@@ -13468,6 +13505,7 @@ main(void)
    test_alias_bit_exact_va_bloom();
    test_m5_fs2cs_compute_coalesce();
    test_pass_footprints_reverse_scan();
+   test_g18g_native_barrier_narrowing();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

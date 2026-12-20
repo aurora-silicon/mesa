@@ -1868,6 +1868,7 @@ struct hk_agx3_direct_draw_fast {
    bool restart_enable;
    bool emit_restart_record;
    bool is_native_agx3;
+   bool is_agx3d;
    bool desc_rebind_ready;
    bool vs_template_stale;
    bool needs_bind_tail_on_vdm_update;
@@ -4891,6 +4892,9 @@ struct hk_cmd_buffer {
 
       uint8_t deferred_clear_count;
       bool deferred_clear_flushing;
+      /* Flushing deferred clears at vkEndCommandBuffer(), where no subsequent
+       * commands can interleave writes before the emitted fast clear. */
+      bool deferred_clear_flushing_at_end;
       /* Recording a buffer-only command that does not touch their memory. */
       bool deferred_clear_hold;
 
@@ -8124,7 +8128,7 @@ static inline bool
 hk_sync_image_class(const struct hk_cmd_buffer *cmd)
 {
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   return agx_chip_agx3bc_path(chip);
+   return agx_chip_agx3_path(chip);
 }
 
 /* Check whether any bound pre-rasterization stage reads images or writes
@@ -8398,6 +8402,12 @@ bool hk_m5_compute_uniform_dma_ranges_for_bind_point(
 bool hk_m5_compute_uniform_dma_ranges(
    struct hk_cmd_buffer *cmd, const struct hk_shader *s, uint64_t root_ptr,
    struct agx3_ioto_uniform_range *ranges, size_t capacity, size_t *count);
+bool hk_fs2cs_build_uniform_ranges(
+   struct hk_cmd_buffer *cmd,
+   const struct hk_root_descriptor_table *root_copy,
+   struct hk_shader *s, uint64_t root_gpu, uint64_t texture_pointers,
+   struct agx3_ioto_uniform_range *ranges, size_t max_ranges,
+   size_t *count_out);
 
 int8_t hk_g17p_dma_set_index(const struct hk_shader *s);
 uint64_t hk_g17p_dma_set_base(const struct hk_cmd_buffer *cmd,

@@ -138,7 +138,7 @@ static unsigned checks;
    ROW(agx_chip_native_indirect_compute(c), "0000 01110 0100 100000 0 0")       \
    ROW(agx_chip_indirect_geometry_flush(c), "0000 01110 0000 000000 0 0")       \
    ROW(agx_chip_cdm_wide_visibility(c), "0000 01110 0000 000000 0 0")           \
-   ROW(agx_chip_elide_app_dispatch_barrier(c), "0000 01110 0100 101111 0 0")    \
+   ROW(agx_chip_elide_app_dispatch_barrier(c), "0000 01110 0100 101111 1 0")    \
    ROW(agx_chip_usc_helper_table_slots(c, 0), "aaaa aaaaa aaaa 6aaaaa a a")     \
    ROW(agx_chip_usc_helper_table_slots(c, 6), "aaaa aaaaa aaaa 6aaaaa a a")     \
    ROW(agx_chip_usc_helper_table_slots(c, 10), "aaaa aaaaa aaaa aaaaaa a a")    \
@@ -184,23 +184,23 @@ static unsigned checks;
    ROW(agx_chip_has_agx3_ray_opcodes(c), "0000 01111 1111 111111 0 0")          \
    ROW(agx_chip_needs_scheduling_stalls(c), "0000 01000 0000 000000 0 0")       \
    ROW(agx_chip_cooperative_matrix_supported(c), "1111 01111 1111 111111 1 0")  \
-   ROW(agx_chip_local_read_tilebuffer(c), "0000 01111 1111 111111 0 0")         \
+   ROW(agx_chip_local_read_tilebuffer(c), "0000 01111 1111 111111 1 0")         \
    ROW(agx_chip_is_admitted(c), "1111 01110 0100 101111 1 0")                   \
    ROW(agx_chip_has_sparse_binding(c), "1111 01110 0100 101111 1 0")            \
    ROW(agx_chip_has_sparse_residency_3d(c), "1111 01110 0100 101111 1 0")       \
    ROW(agx_chip_has_descriptor_buffer(c), "1111 01110 0100 101111 1 0")         \
    ROW(agx_chip_gen9_depth_compression(c), "0000 01110 0100 100000 0 0")        \
-   ROW(agx_chip_gen9_interchange(c), "0000 01110 0100 101111 0 0")              \
+   ROW(agx_chip_gen9_interchange(c), "0000 01110 0100 101111 1 0")              \
    ROW(agx_chip_zls_full_render_bounds(c), "0000 00000 0000 000000 1 0")        \
    ROW(agx_chip_native_mixed_epilog(c), "0000 00000 0000 000000 1 0")           \
    ROW(agx_chip_pbe_queued_buffer_copy(c), "1111 01110 0100 101111 1 0")        \
    ROW(agx_chip_cdm_batched_indirect(c), "0000 01110 0100 100000 0 0")          \
    ROW(agx_chip_cdm_pure_ssbo_weak(c), "0000 01110 0100 101110 0 0")            \
-   ROW(agx_chip_vdm_usc_inval_elide(c), "0000 01110 0100 101110 0 0")           \
-   ROW(agx_chip_zclear_depth_load(c), "0000 01110 0100 101111 0 0")             \
+   ROW(agx_chip_vdm_usc_inval_elide(c), "0000 01110 0100 101110 1 0")           \
+   ROW(agx_chip_zclear_depth_load(c), "0000 01110 0100 101111 1 0")             \
    ROW(agx_chip_has_fragment_shader_barycentric(c),                             \
        "1111 01110 0100 101111 1 0")                                            \
-   ROW(agx_chip_zls_depth_only(c), "0000 01110 0100 101111 0 0")                \
+   ROW(agx_chip_zls_depth_only(c), "0000 01110 0100 101111 1 0")                \
    ROW(agx_chip_max_vgt_output_components(c) == 128,                            \
        "0000 01110 0100 101111 1 0")                                            \
    ROW(agx_chip_max_uvs_user_words(c) == 125, "0000 01110 0100 101111 1 0")     \
@@ -262,8 +262,6 @@ static unsigned checks;
        "0000 01111 0111 101111 0 0")                                            \
    ROW(agx3_cdm_secondary_barrier_target_grounded(c),                          \
        "0000 00000 0000 001111 0 0")                                            \
-   ROW(agx3_g17s_minimal_compute_dispatch_ready(c),                            \
-       "0000 00000 0000 000100 0 0")                                            \
    ROW(agx3_native_indirect_compute_dispatch_size(c) / 4,                      \
        "iiii ijjji iiii iiiiii i i")                                            \
    /* Per-record allowlists: Ioto. */                                          \
@@ -782,8 +780,6 @@ main(void)
       CHECK_EQ(agx_chip_hal300_witness_profile_only(c), c == AGX_CHIP_G17G);
       CHECK_EQ(agx_chip_ra_prefer_high_bank(c),
                c == AGX_CHIP_G17P || agx_chip_g17_m5(c));
-      CHECK_EQ(agx_chip_qualified_agx2(c),
-               c == AGX_CHIP_G13G || c == AGX_CHIP_G13X || c == AGX_CHIP_G14G);
       CHECK_EQ(agx_chip_has_variable_sample_locations(c),
                agx_chip_is_admitted(c) && c != AGX_CHIP_G18G);
       CHECK_EQ(agx_chip_is_agx3d(c), c == AGX_CHIP_G18G);

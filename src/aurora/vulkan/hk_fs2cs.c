@@ -1314,6 +1314,10 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       fs2cs_shader_has_late_lazy_source(fs_api);
    struct hk_lazy_twin_ref *vs_ref = NULL, *fs_ref = NULL;
    if (unlikely(needs_lazy_site)) {
+      if (agx_chip_is_agx3d(dev->dev.chip)) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_SHADERS);
+         return false;
+      }
       vs_ref = hk_api_shader_get_lazy_twin_ref(vs_api);
       fs_ref = hk_api_shader_get_lazy_twin_ref(fs_api);
       if (!vs_ref || !fs_ref) {
@@ -1389,7 +1393,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
             hk_cdm_note_alias_site(cmd, open_cs);
       }
 
-      const bool dispatched = agx_chip_g17_m5(dev->dev.chip)
+      const bool dispatched = agx_chip_hal300_path(dev->dev.chip)
          ? hk_fs2cs_dispatch_m5(cmd, open_cs, fs2cs_cs, &root_copy,
                                 root_alloc.gpu, tiles_x, tiles_y, wg_sz,
                                 &dispatch_record)
@@ -1421,7 +1425,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       cmd->sync.kind_override = stream_kinds;
 
       struct hk_cs *cdm_cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
-      const bool dispatched = cdm_cs && (agx_chip_g17_m5(dev->dev.chip)
+      const bool dispatched = cdm_cs && (agx_chip_hal300_path(dev->dev.chip)
          ? hk_fs2cs_dispatch_m5(cmd, cdm_cs, fs2cs_cs, &root_copy,
                                 root_alloc.gpu, tiles_x, tiles_y, wg_sz,
                                 &dispatch_record)
