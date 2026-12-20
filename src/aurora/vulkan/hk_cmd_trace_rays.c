@@ -176,14 +176,26 @@ hk_rt_single_kernel(const struct hk_ray_tracing_pipeline *pipeline)
    return pipeline->shader ? pipeline->shader : pipeline->kernels[0].shader;
 }
 
+static inline bool
+hk_trace_rays_single_kick_supported(enum agx_chip chip)
+{
+   if (!agx_chip_has_record(chip, AGX_RECORD_CDM_STREAM_LINK))
+      return false;
+   if (agx_chip_g17_m5(chip))
+      return true;
+   return agx_chip_native_hal200(chip) &&
+          agx3_cdm_barrier_flags_grounded(chip, 5);
+}
+
 /*
- * Single-kick form of the per-raygen selection, used on M5. It is shaped like
- * Metal's indirect command buffers (as the native M5 driver executes them):
- * the host encodes each kernel's direct launch as a template,
- * one select invocation writes the chosen launch into a slot, and the control
- * stream reaches the slot through barrier 0x60000960 and a Stream Link with
- * return, so the CDM sees exactly one launch instead of K indirect ones.
- * Returns false (and records nothing) if a kernel could not be templated.
+ * Single-kick form of the per-raygen selection, used on M5 and HAL200/G16G.
+ * It is shaped like Metal's indirect command buffers: the host encodes each
+ * kernel's direct launch as a template, one select invocation writes the chosen
+ * launch into a slot, and the control stream reaches the slot through a
+ * grounded CDM barrier (flags 2 / 0x60000960 on M5, flags 5 / 0x60001560 on
+ * HAL200/G16G) and a Stream Link with return, so the CDM sees exactly one
+ * launch instead of K indirect ones. Returns false (and records nothing) if a
+ * kernel could not be templated.
  */
 static bool
 hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
@@ -237,7 +249,9 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
       return true;
    hk_ensure_cs_has_space(cmd, cs, 0x40);
    const struct agx3_cdm_barrier_info barrier = {
-      .chip = dev->dev.chip, .flags = 2, /* 0x60000960, as Metal's */
+      .chip = dev->dev.chip,
+      /* 0x60000960 on M5; grounded strong barrier 0x60001560 on HAL200/G16G. */
+      .flags = agx_chip_g17_m5(dev->dev.chip) ? 2 : 5,
    };
    const struct agx3_cdm_stream_link_info link = {
       .chip = dev->dev.chip, .target = slot.gpu, .with_return = true,
@@ -286,7 +300,8 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
    if (!handles_addr)
       return;
 
-   if (agx_chip_g17_m5(hk_cmd_buffer_device(cmd)->dev.chip) &&
+   if (hk_trace_rays_single_kick_supported(
+          hk_cmd_buffer_device(cmd)->dev.chip) &&
        hk_trace_rays_single_kick(cmd, pipeline, record_addr, record_dims_addr,
                                  dims_addr, handles_addr))
       return;
