@@ -974,11 +974,28 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                   [HK_TERM_WIDTH] = "width", [HK_TERM_NON_COEFF] = "non_coeff",
                   [HK_TERM_MIXED_ATTR] = "mixed_attr", [HK_TERM_DUP_COL] = "dup_col",
                   [HK_TERM_BAD_COL] = "bad_col", [HK_TERM_NO_ATTR] = "missing_xy",
-                  [HK_TERM_OP] = "op", [HK_TERM_FACTOR] = "factor",
+                  [HK_TERM_OP] = "op",
                };
                unsigned sub = note->term_miss;
                HK_FA_APPEND(" terms:%s row=%u", cause[sub < ARRAY_SIZE(cause) ? sub : 0],
                             note->term_row);
+            }
+            if (note->coeff_op) {
+               if (why != HK_POS_TERMS)
+                  HK_FA_APPEND(" row=%u", note->term_row);
+               HK_FA_APPEND(" coeff_type=%s:%s",
+                            note->coeff_op <= nir_num_opcodes ? "alu" :
+                            note->coeff_op <= nir_num_opcodes + nir_num_intrinsics
+                               ? "intr" : "value",
+                            hk_fa_position_op(note->coeff_op));
+               if (note->other_op)
+                  HK_FA_APPEND(" other_op=%s", hk_fa_position_op(note->other_op));
+               if (note->ubo_off_op)
+                  HK_FA_APPEND(" ubo_off_op=%s", hk_fa_position_op(note->ubo_off_op));
+               if (note->deref_idx_op)
+                  HK_FA_APPEND(" deref_idx_op=%s", hk_fa_position_op(note->deref_idx_op));
+               if (note->descriptor_op)
+                  HK_FA_APPEND(" descriptor_op=%s", hk_fa_position_op(note->descriptor_op));
             }
             const uint16_t *ops = note->pos_ops;
             HK_FA_APPEND(" pos_ops=%s,%s,%s,%s", hk_fa_position_op(ops[0]),

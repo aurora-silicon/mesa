@@ -6,6 +6,7 @@
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_frame_anatomy.h"
+#include <float.h>
 #include <math.h>
 
 /* This reference is valid for the lifetime of a submitted draw, just like
@@ -377,6 +378,8 @@ hk_cover_bind_matrix(struct hk_device *dev, struct hk_cover_input *input,
       }
    }
    uint32_t bytes = 0;
+   if (p.terms.ubo & ~BITFIELD_MASK(ARRAY_SIZE(p.terms.word)))
+      return "bounds";
    u_foreach_bit(i, p.terms.ubo) {
       if (p.terms.word[i] > 60 || (p.terms.word[i] & 3))
          return "bounds";
@@ -468,7 +471,7 @@ done:
  * representable in binary32. This makes contraction and reassociation
  * immaterial. A double holds an exact product of two finite floats. */
 static inline bool
-hk_cover_transform(float dst[4], const float v[4], const float m[16],
+hk_cover_transform(float dst[4], const float v[4], const float m[20],
                    const struct hk_position_terms *terms)
 {
    for (unsigned r = 0; r < 4; ++r) {
@@ -488,6 +491,14 @@ hk_cover_transform(float dst[4], const float v[4], const float m[16],
          if (magnitude > 0x1p24 || term != trunc(term))
             return false;
          sum += term;
+      }
+      if (terms->scale & BITFIELD_BIT(r)) {
+         float scale = m[16 + r];
+         if (!isfinite(scale) || fpclassify(scale) == FP_SUBNORMAL)
+            return false;
+         sum *= scale;
+         if (fabs(sum) > 0x1p24 || sum != trunc(sum))
+            return false;
       }
       dst[r] = sum / 65536.0;
    }
@@ -518,10 +529,12 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
        (ub && ub_size < d->matrix.size))
       return "bounds";
 
-   float m[16];
+   float m[20];
    if (d->transform) {
       /* Only touch UBO words actually referenced by the shader. */
-      for (unsigned i = 0; i < 16; ++i) {
+      const unsigned words = (d->terms.scale | d->terms.multiply | d->terms.add)
+                                ? ARRAY_SIZE(m) : 16;
+      for (unsigned i = 0; i < words; ++i) {
          const uint32_t word = d->terms.word[i];
          if (d->terms.ubo & BITFIELD_BIT(i)) {
             if (!ub || ub_size < 4 || word > ub_size - 4)
@@ -530,9 +543,33 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
          } else {
             m[i] = uif(word);
          }
-         if (d->negate & BITFIELD_BIT(i))
-            m[i] = -m[i];
       }
+      /* Preserve the grouping of x * (a OP b). Only combine exact
+       * binary32 values, before applying the sign of the whole product. */
+      u_foreach_bit(r, d->terms.multiply | d->terms.add) {
+         if (r >= 4 || d->terms.column[r] >= 4)
+            return "bounds";
+         unsigned i = 4 * r + d->terms.column[r];
+         double a = m[i], b = m[16 + r];
+         if (!isfinite(a) || !isfinite(b) ||
+             fpclassify(m[i]) == FP_SUBNORMAL || fpclassify(m[16 + r]) == FP_SUBNORMAL)
+            return "transform";
+         double value;
+         if (d->terms.add & BITFIELD_BIT(r)) {
+            /* Avoid losing a tiny addend even in the double sum. */
+            if (fabs(a) + fabs(b) > 256 || a * 65536 != trunc(a * 65536) ||
+                b * 65536 != trunc(b * 65536))
+               return "transform";
+            value = a + b;
+         } else {
+            value = a * b;
+         }
+         if (fabs(value) > FLT_MAX || (double)(float)value != value)
+            return "transform";
+         m[i] = value;
+      }
+      u_foreach_bit(i, d->negate)
+         m[i] = -m[i];
    }
 
    float pos[6][4];

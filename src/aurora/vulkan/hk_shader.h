@@ -127,8 +127,11 @@ enum hk_vs_z_clamp {
  * within the proven UBO window. A translation multiplies 1 even when a
  * different row reads the vertex W. */
 struct hk_position_terms {
-   uint32_t word[16];
-   uint16_t ubo;
+   /* The last four words optionally scale a whole row, or modify one
+    * coefficient before it is multiplied by the vertex component. */
+   uint32_t word[20];
+   uint32_t ubo;
+   uint8_t scale, multiply, add, column[4];
    uint8_t bias, zero_z;
 };
 
@@ -155,7 +158,7 @@ enum hk_vs_position_miss {
 enum hk_position_term_miss {
    HK_TERM_OK, HK_TERM_DEPTH, HK_TERM_WIDTH, HK_TERM_NON_COEFF,
    HK_TERM_MIXED_ATTR, HK_TERM_DUP_COL, HK_TERM_BAD_COL, HK_TERM_NO_ATTR,
-   HK_TERM_OP, HK_TERM_FACTOR,
+   HK_TERM_OP,
 };
 
 /* Stored in shader binaries, so never retain pointers into the scratch NIR. */
@@ -163,6 +166,7 @@ struct hk_vs_position_note {
    uint8_t term_miss, term_row;
    uint8_t vs_miss_reason;
    uint16_t pos_ops[4];
+   uint16_t coeff_op, other_op, ubo_off_op, deref_idx_op, descriptor_op;
 };
 
 struct hk_vs_cover_info {
@@ -173,6 +177,8 @@ struct hk_vs_cover_info {
 };
 
 struct hk_vs_position hk_vs_match_position(nir_shader *s);
+struct hk_vs_position hk_vs_match_position_ex(nir_shader *s,
+                                              struct hk_vs_position_note *note);
 bool hk_vs_buffer_coverage(const float pos[6][4], enum hk_vs_cover_shape shape,
                            enum hk_vs_cover_winding *winding);
 

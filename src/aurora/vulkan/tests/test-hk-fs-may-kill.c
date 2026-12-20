@@ -510,11 +510,16 @@ matrix_position(bool bad_column)
    return p;
 }
 
+enum index_form {
+   INDEX_MUL, INDEX_SHIFTS, INDEX_CLAMP, INDEX_SELECT, INDEX_OPT, INDEX_DYNAMIC,
+};
+
 /* Four consecutive vectors in a flat constant buffer, with a twelve-vector
  * record per instance. Exercise both pre- and post-deref byte addressing. */
 static struct hk_vs_position
 flat_matrix_position_ex(bool rows, bool bytes, enum hk_vs_z_clamp clamp,
-                        int bias, bool flip, bool var_root, bool use_w)
+                        int bias, bool flip, bool var_root, bool use_w,
+                        enum index_form form, struct hk_vs_position_note *note)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX, &agx_nir_options, "flat instance matrix");
@@ -543,13 +548,28 @@ flat_matrix_position_ex(bool rows, bool bytes, enum hk_vs_z_clamp clamp,
    nir_def *relative = bytes ? nir_iadd(&b, instance, nir_ineg(&b, base))
                              : nir_isub(&b, instance, base);
    nir_def *first = nir_imul_imm(&b, relative, 12);
+   if (form == INDEX_SHIFTS)
+      first = nir_iadd(&b, nir_ishl_imm(&b, relative, bytes ? 7 : 3),
+                      nir_ishl_imm(&b, relative, bytes ? 6 : 2));
    if (bias)
       first = nir_iadd_imm(&b, first, bias);
    nir_def *m[4];
    for (unsigned i = 0; i < 4; ++i) {
       nir_def *index = nir_iadd_imm(&b, first, i);
+      if (form == INDEX_CLAMP)
+         index = nir_umin_imm(&b, nir_imax_imm(&b, index, 0), 4095);
+      if (form == INDEX_SELECT) {
+         nir_def *valid = nir_ult_imm(&b, index, 4096);
+         nir_def *shift = nir_ishl_imm(&b, nir_iand_imm(&b, index, 4095), 8);
+         index = nir_bcsel(&b, valid, nir_ushr_imm(&b, nir_ishr_imm(&b, shift, 4), 4),
+                           nir_imm_int(&b, 4095));
+      }
+      if (form == INDEX_DYNAMIC)
+         index = nir_load_vertex_id(&b);
       if (bytes) {
-         nir_def *off = nir_ishl_imm(&b, nir_u2u64(&b, index), 4);
+         nir_def *off = form == INDEX_SHIFTS ? nir_iadd_imm(&b, first, 16 * i) :
+                        form == INDEX_DYNAMIC ? index :
+                        nir_ishl_imm(&b, nir_u2u64(&b, index), 4);
          m[i] = nir_load_ubo(&b, 4, 32, addr, nir_u2u32(&b, off),
                              .align_mul = 16, .range = 65536);
       } else {
@@ -589,7 +609,11 @@ flat_matrix_position_ex(bool rows, bool bytes, enum hk_vs_z_clamp clamp,
                        .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
                        .src_type = nir_type_float32);
    }
-   struct hk_vs_position p = hk_vs_match_position(b.shader);
+   if (form == INDEX_OPT) {
+      NIR_PASS(_, b.shader, nir_opt_algebraic);
+      NIR_PASS(_, b.shader, nir_opt_constant_folding);
+   }
+   struct hk_vs_position p = hk_vs_match_position_ex(b.shader, note);
    ralloc_free(b.shader);
    return p;
 }
@@ -597,15 +621,17 @@ flat_matrix_position_ex(bool rows, bool bytes, enum hk_vs_z_clamp clamp,
 static struct hk_vs_position
 flat_matrix_position(bool rows, bool bytes, enum hk_vs_z_clamp clamp, int bias)
 {
-   return flat_matrix_position_ex(rows, bytes, clamp, bias, false, false, false);
+   return flat_matrix_position_ex(rows, bytes, clamp, bias, false, false, false,
+                                  INDEX_MUL, NULL);
 }
 
 enum position_tree {
-   PAIRS, CHAIN, XY_CONSTANT, XY_ATTRIBUTE, SPARSE, INLINE, DUP_COLUMN,
+   PAIRS, CHAIN, XY_CONSTANT, XY_ATTRIBUTE, SPARSE, COEFF_PRODUCT, COEFF_SUM,
+   SCALED_ROW, NEGATED, INLINE, DUP_COLUMN, BAD_COEFF,
 };
 
 static struct hk_vs_position
-tree_position(enum position_tree tree)
+tree_position(enum position_tree tree, struct hk_vs_position_note *note)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX, &agx_nir_options, "position trees");
@@ -652,6 +678,22 @@ tree_position(enum position_tree tree)
          else
             out[r] = nir_ffma(&b, m[2], z, nir_fmul(&b, m[3], r == 2 ? one : w));
          break;
+      case COEFF_PRODUCT:
+      case COEFF_SUM:
+      case SCALED_ROW:
+      case NEGATED:
+      case BAD_COEFF:
+         if (r >= 2) {
+            out[r] = zw;
+         } else if (tree == SCALED_ROW) {
+            out[r] = nir_fmul(&b, xy, m[r]);
+         } else {
+            nir_def *scale = tree == COEFF_PRODUCT ? nir_fmul_imm(&b, m[r], 2.0f)
+               : tree == COEFF_SUM ? nir_fadd_imm(&b, m[r], 0.5f)
+               : tree == NEGATED ? nir_fneg(&b, m[r]) : nir_fabs(&b, m[r]);
+            out[r] = nir_fmul(&b, r ? y : x, scale);
+         }
+         break;
       case DUP_COLUMN:
          out[r] = nir_ffma(&b, m[0], x, xy);
          break;
@@ -660,7 +702,7 @@ tree_position(enum position_tree tree)
    nir_store_output(&b, nir_vec(&b, out, 4), nir_imm_int(&b, 0), .write_mask = 0xf,
                     .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
                     .src_type = nir_type_float32);
-   struct hk_vs_position p = hk_vs_match_position(b.shader);
+   struct hk_vs_position p = hk_vs_match_position_ex(b.shader, note);
    ralloc_free(b.shader);
    return p;
 }
@@ -756,7 +798,10 @@ check_private_uploads(struct hk_cmd_buffer *cmd)
          buf[i].va_bind_tracked = true;
          buf[i].va_bind_lo = 16;
       }
-      const VkBufferCopy2 upload = {.srcOffset = 4, .dstOffset = 8, .size = 64};
+      const VkBufferCopy2 upload = {
+         .srcOffset = 4, .dstOffset = mode == SEPARATE ? 16 : 8,
+         .size = mode == SEPARATE ? sizeof(quad) : 64,
+      };
       VkBufferCopy2 copy = {.srcOffset = 16, .dstOffset = 24, .size = sizeof(quad)};
       struct hk_cover_shadow *pending = NULL;
       if (mode == UPDATE) {
@@ -774,7 +819,8 @@ check_private_uploads(struct hk_cmd_buffer *cmd)
             hk_cover_note_copy(cmd, &buf[1], &buf[2], &copy);
          if (mode != EMPTY)
             hk_cover_note_copy(cmd, &buf[0], &buf[1], &upload);
-         memcpy(bytes + 16 + 4 + 8, quad, sizeof(quad));
+         memcpy(bytes + buf[0].va_bind_lo + upload.srcOffset +
+                   (copy.srcOffset - upload.dstOffset), quad, sizeof(quad));
          if (mode == SEPARATE || mode == POISON) {
             hk_cover_prepare_copies(cmd, 0, true, &pending);
             CHECK(pending);
@@ -1282,20 +1328,50 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    CHECK(hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0) == NULL);
    CHECK(hk_cover_evaluate(&d) == NULL);
 
-   CHECK(!tree_position(DUP_COLUMN).components);
+   for (unsigned bytes = 0; bytes < 2; ++bytes) {
+      for (unsigned form = INDEX_MUL; form <= INDEX_DYNAMIC; ++form) {
+         struct hk_vs_position_note note = {0};
+         struct hk_vs_position test = flat_matrix_position_ex(
+            false, bytes, HK_VS_Z_NONE, 0, false, !bytes && form == INDEX_CLAMP,
+            false, form, &note);
+         if (form == INDEX_DYNAMIC) {
+            CHECK(!test.components && note.vs_miss_reason == HK_POS_COEFFICIENT);
+            CHECK(note.coeff_op == 1 + nir_num_opcodes +
+                  (bytes ? nir_intrinsic_load_ubo : nir_intrinsic_load_deref));
+            CHECK((bytes ? note.ubo_off_op : note.deref_idx_op) ==
+                  1 + nir_num_opcodes + nir_intrinsic_load_vertex_id);
+         } else {
+            CHECK(test.components == 3 && test.terms.ubo == 0xffff);
+            for (unsigned i = 0; i < 16; ++i)
+               CHECK(test.terms.word[i] == 16 * (i % 4) + 4 * (i / 4));
+         }
+      }
+   }
+   struct hk_vs_position_note rejected = {0};
+   CHECK(!tree_position(BAD_COEFF, &rejected).components);
+   CHECK(rejected.term_miss == HK_TERM_NON_COEFF && rejected.term_row == 0 &&
+         rejected.coeff_op == 1 + nir_op_fabs);
+   CHECK(!tree_position(DUP_COLUMN, NULL).components);
    for (unsigned form = PAIRS; form <= INLINE; ++form) {
-      struct hk_vs_position tree = tree_position(form);
+      struct hk_vs_position tree = tree_position(form, NULL);
       CHECK(tree.matrix && tree.components == (form == XY_CONSTANT ? 2 : 4));
       struct hk_cover_draw proof;
       CHECK(!hk_cover_record(cmd, &proof, tree, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+      if (form == COEFF_PRODUCT || form == COEFF_SUM)
+         mat[0] = mat[5] = 0.5f;
       CHECK(!hk_cover_evaluate(&proof));
-      mat[0] = 0.5f;
+      mat[0] = (form == COEFF_PRODUCT || form == COEFF_SUM) ? 0.25f : 0.5f;
       CHECK((hk_cover_evaluate(&proof) == NULL) == (form == INLINE));
-      mat[0] = 1;
+      if (form == COEFF_SUM || form == SCALED_ROW) {
+         mat[0] = 0.1f;
+         CHECK(!strcmp(hk_cover_evaluate(&proof), "transform"));
+      }
+      mat[0] = mat[5] = 1;
    }
    for (unsigned form = 0; form < 3; ++form) {
       struct hk_vs_position flip = flat_matrix_position_ex(
-         false, form == 1, HK_VS_Z_ZERO_W, 0, true, form == 2, form == 1);
+         false, form == 1, HK_VS_Z_ZERO_W, 0, true, form == 2, form == 1,
+         INDEX_MUL, NULL);
       CHECK(flip.matrix && !flip.row_major && flip.negate == 0xf0);
       CHECK(flip.components == (form == 1 ? 4 : 3) && flip.offset == 0);
       struct hk_cover_draw flipped;
