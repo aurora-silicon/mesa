@@ -3464,10 +3464,12 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
       bool never = false;
       bool sub_waited = false;
       if (!available && wait) {
-         /* Briefly spin for queries microseconds from retiring, then sleep in
-          * the kernel timeline wait for an in-flight occlusion submission. */
+         /* Briefly spin for queries microseconds from retiring when kernel
+          * retirement timestamps are bound, then sleep in the kernel timeline
+          * wait for an in-flight occlusion submission. */
          if (pool->oq_submit) {
-            if (hk_oq_spin_until_retired(dev, pool, query)) {
+            if (pool->avail_shift &&
+                hk_oq_spin_until_retired(dev, pool, query)) {
                available = true;
                sub_waited = true;
             } else {

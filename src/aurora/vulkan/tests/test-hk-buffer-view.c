@@ -1195,8 +1195,29 @@ check_desc_table_cacheline_spread(void)
    assert(seen);
    const uint64_t zero = 0;
 
+   /* Freeing a spread index while index >= next_desc must return it to
+    * available (inverse-map check) and freeing an unallocated slot must no-op. */
+   for (uint32_t i = 0; i < 3u; ++i) {
+      uint32_t idx = UINT32_MAX;
+      assert(hk_descriptor_table_add(&f.dev, &table, &zero, sizeof(zero),
+                                     &idx) == VK_SUCCESS);
+      assert(idx == i * 16u);
+      seen[idx] = 1;
+   }
+   assert(table.next_desc == 3u);
+   hk_descriptor_table_remove(&f.dev, &table, 48u); /* unallocated: no-op */
+   assert(table.available.count == 0u);
+   hk_descriptor_table_remove(&f.dev, &table, 32u); /* 32 >= next_desc (3) */
+   assert(table.available.count == 1u);
+   seen[32u] = 0;
+   uint32_t early_reused = UINT32_MAX;
+   assert(hk_descriptor_table_add(&f.dev, &table, &zero, sizeof(zero),
+                                  &early_reused) == VK_SUCCESS);
+   assert(early_reused == 32u);
+   seen[early_reused] = 1;
+
    /* First lines allocations each land on a distinct 128 B cache line. */
-   for (uint32_t i = 0; i < lines; ++i) {
+   for (uint32_t i = 3u; i < lines; ++i) {
       uint32_t idx = UINT32_MAX;
       assert(hk_descriptor_table_add(&f.dev, &table, &zero, sizeof(zero),
                                      &idx) == VK_SUCCESS);

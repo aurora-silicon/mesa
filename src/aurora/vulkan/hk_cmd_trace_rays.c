@@ -248,22 +248,36 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    if (!cs)
       return true;
    hk_ensure_cs_has_space(cmd, cs, 0x40);
-   const struct agx3_cdm_barrier_info barrier = {
-      .chip = dev->dev.chip,
-      /* 0x60000960 on M5; grounded strong barrier 0x60001560 on HAL200/G16G. */
-      .flags = agx_chip_g17_m5(dev->dev.chip) ? 2 : 5,
-   };
    const struct agx3_cdm_stream_link_info link = {
       .chip = dev->dev.chip, .target = slot.gpu, .with_return = true,
    };
+   /* On HAL200/G16G, the select precomp with AGX_BARRIER_ALL already terminates
+    * with an inline flags=5 strong tail (0x60001560, tracked by
+    * cs->strong_flush_end == cs->current); avoid emitting two strong barriers
+    * back to back before the Stream Link. */
+   const bool need_barrier =
+      agx_chip_g17_m5(dev->dev.chip) || cs->strong_flush_end != cs->current;
    uint8_t *out = (uint8_t *)cs->current;
-   if (!agx3_cdm_barrier_pack(&barrier, out) ||
-       !agx3_cdm_stream_link_pack(&link, out + AGX3_CDM_BARRIER_SIZE)) {
+   size_t written = 0;
+   if (need_barrier) {
+      const struct agx3_cdm_barrier_info barrier = {
+         .chip = dev->dev.chip,
+         /* 0x60000960 on M5; grounded strong barrier 0x60001560 on HAL200/G16G. */
+         .flags = agx_chip_g17_m5(dev->dev.chip) ? 2 : 5,
+      };
+      if (!agx3_cdm_barrier_pack(&barrier, out)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return true;
+      }
+      written += AGX3_CDM_BARRIER_SIZE;
+   }
+   if (!agx3_cdm_stream_link_pack(&link, out + written)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return true;
    }
-   cs->current = (uint32_t *)(out + AGX3_CDM_BARRIER_SIZE +
-                              AGX3_CDM_STREAM_LINK_SIZE);
+   written += AGX3_CDM_STREAM_LINK_SIZE;
+   cs->current = (uint32_t *)(out + written);
+   cs->strong_flush_end = NULL;
    cs->calls_stream = true;
    cs->stats.cmds++;
    if (unlikely(dev->frame_anatomy))
