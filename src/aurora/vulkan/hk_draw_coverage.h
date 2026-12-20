@@ -34,6 +34,7 @@ hk_cover_input_miss(struct hk_cover_input input)
  * only for operations following that copy in the original submission. */
 struct hk_cover_order {
    const struct hk_cover_shadow *pending;
+   const struct hk_queue *queue;
    uint32_t cmd_index, copy_count;
    struct hk_cover_detail *detail;
 };
@@ -41,6 +42,8 @@ struct hk_cover_order {
 static inline bool
 hk_cover_visible(const struct hk_cover_shadow *s, struct hk_cover_order order)
 {
+   if (s->rewritten && s->writer != order.queue)
+      return false;
    for (const struct hk_cover_shadow *p = order.pending; p; p = p->submit_next) {
       if (p == s)
          return p->cmd_index < order.cmd_index ||
@@ -104,21 +107,23 @@ hk_cover_map(struct hk_cover_input input, uint32_t *available,
 struct hk_cover_copy {
    struct hk_cover_input src, dst; /* NULL src.mem for inline updates. */
    struct hk_cover_shadow *shadow;
+   bool staging;
 };
 
-/* Only a first, disjoint write may reserve a snapshot. All other writes
- * use the usual sticky allocation intervals, including writes via aliases.
- * These intervals are checked both here and at every use of the snapshot. */
+/* Keep ordered transfers separate from sticky allocation hazards. A marker
+ * records an unknown transfer without ever supplying bytes. A later small
+ * staging upload may replace it in submission order, never recording order. */
 static inline const char *
 hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
                       const struct hk_buffer *dst, const VkBufferCopy2 *r,
                       const void *inline_data)
 {
    struct hk_device_memory *mem = dst->va_bind_mem;
-   if (!mem || (!mem->cover_private &&
-                (inline_data || r->size > 256 || !mem->cover_size ||
-                 mem->cover_reject ||
-                 !(dst->vk.usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT))))
+   const bool marker = !src && !inline_data;
+   const bool staging = dst->vk.usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+   if (!mem || (marker && !staging) ||
+       (!mem->cover_private && (!staging || (!marker && r->size > 256) ||
+                                !mem->cover_size || mem->cover_reject)))
       return "dst_not_private";
    if (!r->size || r->size > HK_COVER_COPY_MAX)
       return "size";
@@ -134,8 +139,8 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
        (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
       return "reusable";
    struct hk_cover_input from = {0};
-   if (!inline_data) {
-      if (!src || !src->va_bind_mem || !src->va_bind_mem->cover_size ||
+   if (!inline_data && !marker) {
+      if (!src->va_bind_mem || !src->va_bind_mem->cover_size ||
           !src->va_bind_tracked)
          return "untracked";
       if (src->va_bind_mem->cover_reject)
@@ -159,11 +164,13 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
    const unsigned max_bytes =
       HK_COVER_SHADOW_BUDGET + (to.size <= 256 ? 16384 : 0);
    const unsigned max_count = to.size <= 256 ? 128 : 64;
-   unsigned n = 0, bytes = to.size;
+   const unsigned payload = marker ? 0 : to.size;
+   unsigned n = 0, bytes = payload;
    for (struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
-      bytes += s->size;
+      bytes += s->marker ? 0 : s->size;
       if (++n >= max_count || bytes > max_bytes ||
-          (to.offset < s->offset + s->size && s->offset < to.offset + to.size)) {
+          ((!staging || (!marker && to.size > 256)) &&
+           to.offset < s->offset + s->size && s->offset < to.offset + to.size)) {
          simple_mtx_unlock(&mem->shader_reach.lock);
          return n >= max_count || bytes > max_bytes ? "budget" : "overlap";
       }
@@ -171,7 +178,7 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
    /* Charge before allocating, across all memory objects. Leave room for
     * small second hops even when the staging pools fill the budget. */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const uint32_t charge = sizeof(struct hk_cover_shadow) + to.size;
+   const uint32_t charge = sizeof(struct hk_cover_shadow) + payload;
    const uint32_t limit = HK_COVER_DEVICE_BUDGET - (to.size > 4096 ? 65536 : 0);
    uint32_t used;
    do {
@@ -195,6 +202,8 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
     * until this command reaches its ordinal in a successful submission. */
    if (inline_data)
       memcpy(shadow->data, inline_data, to.size);
+   shadow->marker = marker;
+   shadow->invalid = marker;
    shadow->transient = !mem->cover_private;
    if (shadow->transient)
       p_atomic_set(&mem->cover_transient, true);
@@ -204,7 +213,7 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
    shadow->size = to.size;
    shadow->next = mem->cover_shadows;
    mem->cover_shadows = shadow;
-   *copy = (struct hk_cover_copy){from, to, shadow};
+   *copy = (struct hk_cover_copy){from, to, shadow, staging};
    simple_mtx_unlock(&mem->shader_reach.lock);
    return NULL;
 }
@@ -232,6 +241,9 @@ hk_cover_note_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
    const char *why = hk_cover_reserve_copy(cmd, src, dst, r, NULL);
    if (!why)
       return;
+   if ((dst->vk.usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) &&
+       !hk_cover_reserve_copy(cmd, NULL, dst, r, NULL))
+      return;
    if (dst->va_bind_mem && dst->va_bind_mem->cover_notes &&
        dst->va_bind_tracked && r->dstOffset < dst->vk.size) {
       struct hk_cover_copy_note note = hk_cover_copy_failure(
@@ -249,30 +261,75 @@ hk_cover_note_update(struct hk_cmd_buffer *cmd, const struct hk_buffer *dst,
                      uint64_t offset, uint64_t size, const void *data)
 {
    const VkBufferCopy2 r = {.dstOffset = offset, .size = size};
-   if (hk_cover_reserve_copy(cmd, NULL, dst, &r, data))
+   if (hk_cover_reserve_copy(cmd, NULL, dst, &r, data) &&
+       hk_cover_reserve_copy(cmd, NULL, dst, &r, NULL))
       hk_cover_buffer_write_range(dst, offset, size, HK_COVER_WRITE_UPDATE);
+}
+
+static inline void
+hk_cover_note_fill(struct hk_cmd_buffer *cmd, const struct hk_buffer *dst,
+                   uint64_t offset, uint64_t size)
+{
+   const VkBufferCopy2 r = {.dstOffset = offset, .size = size};
+   if (hk_cover_reserve_copy(cmd, NULL, dst, &r, NULL))
+      hk_cover_buffer_write_range(dst, offset, size, HK_COVER_WRITE_FILL);
+}
+
+/* Retire older versions before resolving subsequent readers. Invalidate
+ * the entire old upload even on a partial overwrite. Earlier draws in the
+ * same submit may lose a proof but cannot see the later version. A replay
+ * or unordered writer permanently disqualifies the affected range. */
+static inline const char *
+hk_cover_claim_copy(struct hk_cover_copy *copy, const struct hk_queue *queue)
+{
+   struct hk_device_memory *mem = copy->dst.mem;
+   struct hk_cover_shadow *s = copy->shadow;
+   const char *why = NULL;
+   simple_mtx_lock(&mem->shader_reach.lock);
+   if (s->claimed) {
+      why = "replay";
+   } else {
+      s->claimed = true;
+      s->writer = queue;
+      for (struct hk_cover_shadow *old = mem->cover_shadows; old; old = old->next) {
+         if (old == s || !old->claimed || s->offset >= old->offset + old->size ||
+             old->offset >= s->offset + s->size)
+            continue;
+         old->invalid = true;
+         s->rewritten = true;
+         if (old->writer != queue)
+            why = "cross_queue";
+      }
+   }
+   simple_mtx_unlock(&mem->shader_reach.lock);
+   return why;
 }
 
 /* The source need only live until submission completes. Never look it up
  * through an old command buffer after the kernel can signal completion. */
 static inline void
 hk_cover_prepare_copies(struct hk_cmd_buffer *cmd, unsigned cmd_index, bool inputs_ready,
-                        struct hk_cover_shadow **pending)
+                        struct hk_cover_shadow **pending, const struct hk_queue *queue)
 {
    unsigned ordinal = 0;
    util_dynarray_foreach(&cmd->cover_copies, struct hk_cover_copy, copy) {
       struct hk_cover_shadow *s = copy->shadow;
       unsigned index = ordinal++;
-      const char *why = p_atomic_cmpxchg(&s->claimed, false, true) ? "replay"
-                        : !inputs_ready ? "dependency"
-                        : copy->src.mem ? hk_cover_input_miss(copy->src) : NULL;
+      const char *why = hk_cover_claim_copy(copy, queue);
+      const bool ordered_staging = !why && copy->staging;
+      if (!why && s->marker)
+         continue;
+      if (!why)
+         why = !inputs_ready ? "dependency"
+               : copy->src.mem ? hk_cover_input_miss(copy->src) : NULL;
       if (!why && hk_cover_input_miss(copy->dst))
          why = "dst_written";
       if (!why && copy->src.mem) {
          /* Only earlier ordinals are visible. Unlike a draw binding, the
           * source must supply all bytes from one immutable upload. */
          struct hk_cover_order order = {
-            .pending = *pending, .cmd_index = cmd_index, .copy_count = index,
+            .pending = *pending, .queue = queue,
+            .cmd_index = cmd_index, .copy_count = index,
          };
          uint32_t available;
          const uint8_t *map = hk_cover_resolve(copy->src, &available, order,
@@ -281,8 +338,11 @@ hk_cover_prepare_copies(struct hk_cmd_buffer *cmd, unsigned cmd_index, bool inpu
             memcpy(s->data, map, s->size);
       }
       if (why) {
-         /* Replays, late host waits, mapping failures and dirty sources
-          * permanently disqualify the destination, even on a later retry. */
+         /* An ordered staging write with unavailable bytes has already
+          * retired older versions. Leave this one unpublished, like a
+          * marker. Replays and unordered writers still poison the range. */
+         if (ordered_staging)
+            continue;
          struct hk_cover_copy_note note = hk_cover_copy_failure(
             cmd, s->size, why, copy->src.mem, copy->src.offset);
          hk_cover_note_range_ex(copy->dst.mem, s->offset, s->size,

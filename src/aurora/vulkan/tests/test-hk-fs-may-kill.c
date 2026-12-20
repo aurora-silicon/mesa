@@ -909,7 +909,7 @@ check_private_uploads(struct hk_cmd_buffer *cmd)
             dev->cover_shadow_bytes = 0;
          }
          if (mode == SEPARATE || mode == POOL || mode == POISON) {
-            hk_cover_prepare_copies(cmd, 0, true, &pending);
+            hk_cover_prepare_copies(cmd, 0, true, &pending, NULL);
             CHECK(pending);
             hk_cover_finish_copies(pending, true);
             pending = NULL;
@@ -926,7 +926,7 @@ check_private_uploads(struct hk_cmd_buffer *cmd)
       struct hk_cover_input vb = {&mem[2], 16 + copy.dstOffset, sizeof(quad)};
       uint32_t n;
       CHECK(!hk_cover_map(vb, &n, (struct hk_cover_order){0}));
-      hk_cover_prepare_copies(cmd, 0, true, &pending);
+      hk_cover_prepare_copies(cmd, 0, true, &pending, NULL);
       struct hk_cover_order order = {.pending = pending, .copy_count = 2};
       const uint8_t *data = hk_cover_map(vb, &n, order);
       if (mode <= POOL) {
@@ -986,6 +986,118 @@ check_private_uploads(struct hk_cmd_buffer *cmd)
    }
 }
 
+/* A staging slot is reused after an earlier transfer. Record the consumer
+ * first to make sure only queue order determines which bytes are visible. */
+static void
+check_staging_reuse(struct hk_cmd_buffer *upload)
+{
+   enum {
+      PRIVATE, HOST, INLINE, UNKNOWN_COPY, FAILED_SOURCE,
+      SHORT, FILL, STORAGE, ALIAS, REVERSE, OTHER_QUEUE, REPLAY,
+   };
+   const float quad[4][3] = {
+      {-1, -1, 0}, {1, -1, 0}, {-1, 1, 0}, {1, 1, 0},
+   };
+   struct hk_cmd_buffer *consume = calloc(1, sizeof(*consume));
+   struct hk_queue *queues = calloc(2, sizeof(*queues));
+   CHECK(consume && queues && sizeof(quad) == 48);
+   consume->vk.base.device = upload->vk.base.device;
+   for (unsigned mode = PRIVATE; mode <= REPLAY; mode++) {
+      float stale[4][3] = {0};
+      struct hk_device_memory mem[3] = {
+         {.copy_map = (void *)quad},
+         {.cover_private = mode != HOST && mode != INLINE,
+          .cover_mapped = true, .copy_map = stale},
+         {.cover_private = true},
+      };
+      struct hk_buffer buf[3] = {0};
+      for (unsigned i = 0; i < 3; i++) {
+         simple_mtx_init(&mem[i].shader_reach.lock, mtx_plain);
+         mem[i].vk.size = mem[i].cover_size = sizeof(quad);
+         mem[i].cover_notes = mode & 1;
+         buf[i].vk.size = sizeof(quad);
+         buf[i].vk.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+            (i == 2 ? VK_BUFFER_USAGE_VERTEX_BUFFER_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+         buf[i].va_bind_mem = &mem[i];
+         buf[i].va_bind_tracked = true;
+      }
+      const VkBufferCopy2 full = {.size = sizeof(quad)};
+      struct hk_cover_shadow *pending = NULL;
+      if (mode == UNKNOWN_COPY) {
+         buf[0].va_bind_tracked = false;
+         hk_cover_note_copy(upload, &buf[0], &buf[1], &full);
+         buf[0].va_bind_tracked = true;
+      } else if (mode == FAILED_SOURCE) {
+         hk_cover_note_copy(upload, &buf[0], &buf[1], &full);
+      } else {
+         hk_cover_note_update(upload, &buf[1], 0, sizeof(stale), stale);
+         hk_cover_note_fill(upload, &buf[1], 0, sizeof(stale));
+      }
+      hk_cover_prepare_copies(upload, 0, mode != FAILED_SOURCE, &pending, queues);
+      hk_cover_finish_copies(pending, true);
+      pending = NULL;
+      util_dynarray_clear(&upload->cover_copies);
+      struct hk_cover_input mid = {&mem[1], 0, sizeof(quad)};
+      uint32_t available;
+      CHECK(!hk_cover_map(mid, &available, (struct hk_cover_order){.queue = queues}));
+
+      hk_cover_note_copy(consume, &buf[1], &buf[2], &full);
+      if (mode == ALIAS)
+         hk_cover_note_range(&mem[1], 8, 4, HK_COVER_WRITE_STORAGE);
+      VkBufferCopy2 region = full;
+      if (mode == SHORT)
+         region.size -= 4;
+      if (mode == INLINE)
+         hk_cover_note_update(upload, &buf[1], 0, sizeof(quad), quad);
+      else
+         hk_cover_note_copy(upload, &buf[0], &buf[1], &region);
+      if (mode == FILL)
+         hk_cover_note_fill(upload, &buf[1], 12, 4);
+      if (mode == REVERSE)
+         hk_cover_prepare_copies(consume, 0, true, &pending, queues);
+      hk_cover_prepare_copies(upload, mode == REVERSE, true, &pending, queues);
+      if (mode == PRIVATE) {
+         hk_cover_finish_copies(pending, true);
+         pending = NULL;
+      }
+      if (mode == STORAGE)
+         hk_cover_note_range(&mem[1], 4, 4, HK_COVER_WRITE_STORAGE);
+      if (mode == REPLAY)
+         hk_cover_prepare_copies(upload, 1, true, &pending, queues);
+      if (mode != REVERSE)
+         hk_cover_prepare_copies(consume, 2, true, &pending, queues + (mode == OTHER_QUEUE));
+      struct hk_cover_draw draw = {
+         .vertex = {&mem[2], 0, sizeof(quad)}, .stride = 12, .width = 12,
+         .components = 3, .format = VK_FORMAT_R32G32B32_SFLOAT, .count = 4,
+         .shape = HK_VS_COVER_QUAD4_STRIP, .program.output = {0, 1, 2, 3},
+      };
+      struct hk_cover_order order = {.queue = queues, .pending = pending, .cmd_index = 2};
+      CHECK(hk_cover_evaluate_ordered(&draw, order));
+      order.cmd_index++;
+      const bool covered = mode <= FAILED_SOURCE;
+      CHECK((hk_cover_evaluate_ordered(&draw, order) == NULL) == covered);
+      hk_cover_finish_copies(pending, true);
+      CHECK((hk_cover_evaluate(&draw) == NULL) == covered);
+      if (mode == HOST || mode == INLINE)
+         CHECK(!hk_cover_map(mid, &available, (struct hk_cover_order){.queue = queues}));
+      util_dynarray_clear(&upload->cover_copies);
+      util_dynarray_clear(&consume->cover_copies);
+      for (unsigned i = 0; i < 3; i++) {
+         while (mem[i].cover_shadows) {
+            struct hk_cover_shadow *s = mem[i].cover_shadows;
+            mem[i].cover_shadows = s->next;
+            hk_cover_shadow_unref(s);
+         }
+         util_dynarray_fini(&mem[i].cover_writes);
+         simple_mtx_destroy(&mem[i].shader_reach.lock);
+      }
+      CHECK(!hk_cmd_buffer_device(upload)->cover_shadow_bytes);
+   }
+   util_dynarray_fini(&consume->cover_copies);
+   free(consume);
+   free(queues);
+}
+
 static void
 check_slab_copy(struct hk_cmd_buffer *cmd, const struct hk_cover_draw *draw,
                 const float vertices[][4])
@@ -1019,7 +1131,7 @@ check_slab_copy(struct hk_cmd_buffer *cmd, const struct hk_cover_draw *draw,
    memcpy(staging + 256 + 3072, vertices, 64);
    struct hk_cover_order order = {0};
    struct hk_cover_shadow *pending = NULL;
-   hk_cover_prepare_copies(cmd, 0, true, &pending);
+   hk_cover_prepare_copies(cmd, 0, true, &pending, NULL);
    CHECK(pending);
    order.pending = pending;
    CHECK(!hk_cover_evaluate_ordered(&d, order));
@@ -1130,7 +1242,7 @@ check_static_copy(struct hk_cmd_buffer *cmd, struct hk_buffer *src,
    CHECK(!strcmp(miss, "no_static_copy"));
    vertices[3][0] = 1; /* host change between recording and submission */
    struct hk_cover_shadow *pending = NULL;
-   hk_cover_prepare_copies(cmd, 1, true, &pending);
+   hk_cover_prepare_copies(cmd, 1, true, &pending, NULL);
    CHECK(pending && !pending->ready);
    CHECK(hk_cover_background(&pass, true, &miss) == &pass.cr.bg.main);
    struct hk_cover_order order = {.pending = pending, .cmd_index = 1};
@@ -1157,7 +1269,7 @@ check_static_copy(struct hk_cmd_buffer *cmd, struct hk_buffer *src,
    CHECK(hk_cover_background(&pass, true, &miss) == &pass.cr.bg.main);
    CHECK(!strcmp(miss, "gpu_written"));
    pending = NULL;
-   hk_cover_prepare_copies(cmd, 1, true, &pending);
+   hk_cover_prepare_copies(cmd, 1, true, &pending, NULL);
    CHECK(!pending && hk_cover_range_miss(&mem, 256, 1));
 
    dev->cover_notes = false;
@@ -1407,6 +1519,7 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    check_rg16_depth_load(cmd, strip);
    check_slab_copy(cmd, &cs.cover_draw, vertices);
    check_private_uploads(cmd);
+   check_staging_reuse(cmd);
    check_static_copy(cmd, &buffers[0], vertices, strip);
    struct hk_cover_draw d = cs.cover_draw;
    d.required = HK_VS_COVER_WINDING_CCW;

@@ -8253,7 +8253,7 @@ check_ts_aliases:
             struct drm_asahi_cmd_render_with_prior cmd;
             const char *cover_miss = NULL;
             struct hk_cover_detail detail;
-            struct hk_cover_order order = {0};
+            struct hk_cover_order order = {.queue = queue};
             if (unlikely(anatomy && dev->cover_notes)) {
                detail.text[0] = 0;
                order.detail = &detail;
@@ -16874,7 +16874,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_COVER_COPIES)) {
       for (uint32_t i = 0; i < submit->command_buffer_count; ++i)
          hk_cover_prepare_copies((struct hk_cmd_buffer *)submit->command_buffers[i],
-                                 i, queue->cover_inputs_ready, &pending_copies);
+                                 i, queue->cover_inputs_ready, &pending_copies, queue);
    }
    queue->cover_submit = submit;
    queue->cover_pending = pending_copies;

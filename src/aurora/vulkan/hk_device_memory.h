@@ -53,7 +53,7 @@ enum hk_cover_write_cause {
    HK_COVER_WRITE_OOM,
 };
 
-/* One immutable snapshot per disjoint upload, owned by the allocation.
+/* Immutable upload snapshots and write-only markers owned by the allocation.
  * A submit holds a temporary reference because the application can free
  * the memory as soon as the kernel signals completion. */
 #define HK_COVER_COPY_MAX (256 * 1024)
@@ -62,9 +62,12 @@ enum hk_cover_write_cause {
 struct hk_cover_shadow {
    struct hk_cover_shadow *next, *submit_next;
    struct hk_device *dev;
+   const struct hk_queue *writer; /* Under shader_reach.lock. */
    uint64_t offset;
    uint32_t size, refs;
    bool claimed, ready, transient;
+   bool marker; /* Ordered transfer with no known bytes. */
+   bool rewritten; /* Only the writing queue may consume a replacement. */
    bool invalid; /* Sticky under shader_reach.lock, even before publication. */
    uint32_t cmd_index, copy_index; /* Only read on the preparing queue. */
    uint8_t data[];
@@ -75,7 +78,7 @@ hk_cover_shadow_unref(struct hk_cover_shadow *shadow)
 {
    if (p_atomic_dec_zero(&shadow->refs)) {
       p_atomic_add(&shadow->dev->cover_shadow_bytes,
-                   -(int)(sizeof(*shadow) + shadow->size));
+                   -(int)(sizeof(*shadow) + (shadow->marker ? 0 : shadow->size)));
       free(shadow);
    }
 }

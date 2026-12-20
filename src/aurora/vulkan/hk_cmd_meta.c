@@ -11334,9 +11334,9 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
     * class for every recorded dependency. */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    VK_FROM_HANDLE(hk_buffer, dst_buf, dstBuffer);
-   hk_cover_buffer_write_range(dst_buf, dstOffset, dstRange, HK_COVER_WRITE_FILL);
    hk_cmd_note_alias_fd_buffer(cmd, dst_buf);
    const uint64_t fill_range = vk_buffer_range(&dst_buf->vk, dstOffset, dstRange);
+   hk_cover_note_fill(cmd, dst_buf, dstOffset, fill_range);
    const struct hk_qcopy_dst_capture qcap = hk_qcopy_dst_capture_begin(
       cmd, dev->host_qcopy_enabled && hk_buffer_may_alias_qcopy_dst(dst_buf));
    hk_xfer_begin_buffer(cmd, dstBuffer, dstOffset, dstOffset + fill_range);
