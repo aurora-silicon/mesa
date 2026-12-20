@@ -485,6 +485,35 @@ struct hk_fast_link_key_fs {
  * comparing fast_key. Entries remain live until hk_shader_destroy(). */
 #define HK_SHADER_FAST_LINK_SLOTS 16
 
+/* A cached fast binary can outlive a cancelled background job. On AGX3C
+ * the full compute scheduler can shorten live ranges across independent
+ * texture issues and recover occupancy on each pass through the loop. */
+static inline bool
+hk_compute_has_texture_loop(const nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE)
+      return false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         const nir_cf_node *parent = block->cf_node.parent;
+         while (parent && parent->type == nir_cf_node_if)
+            parent = parent->parent;
+         if (!parent || parent->type != nir_cf_node_loop)
+            continue;
+
+         unsigned samples = 0;
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex &&
+                !nir_tex_instr_is_query(nir_instr_as_tex(instr)) &&
+                ++samples == 2)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 struct hk_shader {
    struct agx_shader_part b;
 
@@ -929,6 +958,12 @@ struct hk_api_shader {
     * non-point MIN/MAX sampler would have left out (serialized; refused there). */
    bool minmax_emulating;
 
+   /* Bitmask of descriptor sets (0..HK_MAX_SETS-1) from which this shader may
+    * sample with a MIN/MAX candidate op (valid whenever minmax_source != NULL;
+    * serialized). Draws/dispatches only promote to hk_minmax_twin() when a
+    * bound descriptor set in this mask carries an emulated MIN/MAX sampler. */
+   uint16_t minmax_set_mask;
+
    /* Non-NULL for a shader that still has at least one un-emulated candidate
     * (dim, type) class in min_lod_candidate_mask & ~min_lod_emulated_mask:
     * what its emulating twin compiles from, and the twin once built
@@ -1173,6 +1208,10 @@ bool hk_late_desc_lazy_twins_enabled(const struct hk_device *dev,
 /* Resolve the currently required border / minLod / sparse-BDA twin for `obj`
  * (or the full border + all-candidate-minLod twin when `force_full` is true).
  * Returns `obj` if no promotion is needed, or NULL on OOM. */
+struct hk_api_shader *hk_resolve_emulation_twin_ex(struct hk_device *dev,
+                                                   struct hk_api_shader *obj,
+                                                   bool force_full,
+                                                   bool need_minmax);
 struct hk_api_shader *hk_resolve_emulation_twin(struct hk_device *dev,
                                                 struct hk_api_shader *obj,
                                                 bool force_full);

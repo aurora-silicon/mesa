@@ -11143,6 +11143,32 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
          agx_index val = nir_src_is_const(instr->src[1].src) ? s2 : s1;
          return agx_mov_to(b, dst, val);
       }
+
+      /* Late control-flow simplification can reintroduce a 64-bit select
+       * after nir_lower_int64. ICMPSEL only selects up to one 32-bit word.
+       * Keep the predicate and arm order identical for both words.
+       */
+      if (sz == 64) {
+         agx_index words[2];
+         for (unsigned i = 0; i < 2; ++i) {
+            agx_index arm[2] = {s1, s2};
+            for (unsigned j = 0; j < 2; ++j) {
+               if (nir_src_is_const(instr->src[j + 1].src)) {
+                  uint64_t imm = nir_alu_src_as_uint(instr->src[j + 1]);
+                  arm[j] = agx_mov_imm(b, 32, (uint32_t)(imm >> (32 * i)));
+               } else {
+                  agx_index src = arm[j];
+                  arm[j] = agx_temp(b->shader, AGX_SIZE_32);
+                  agx_subdivide_to(b, arm[j], src, i);
+               }
+            }
+
+            words[i] = agx_temp(b->shader, AGX_SIZE_32);
+            agx_icmpsel_to(b, words[i], s0, i0, arm[1], arm[0], AGX_ICOND_UEQ);
+         }
+         return agx_emit_collect_to(b, dst, 2, words);
+      }
+
       return agx_icmpsel_to(b, dst, s0, i0, s2, s1, AGX_ICOND_UEQ);
 
    case nir_op_i2i32: {
@@ -16304,12 +16330,14 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * algebraic/constant-folding/copy-prop/CSE/DCE to a fixpoint, leaving the
     * shader CSE/DCE-clean on return.
     */
-   if (nir_opt_reassociate_loop(
+   const bool skip_heavy_pre_preamble = fast_compile && !pre_preamble_blob;
+   if (!skip_heavy_pre_preamble &&
+       nir_opt_reassociate_loop(
           nir, nir_reassociate_scalar_math | nir_reassociate_cse_heuristic |
                   (loop_nir_opts ? nir_reassociate_loop_invariant : 0)))
       pre_fuse_dirty = false;
 
-   if (has_loops) {
+   if (has_loops && !skip_heavy_pre_preamble) {
       agx_factor_loop_mac(nir);
 
       bool fma_reassoc = false;
@@ -16330,7 +16358,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       }
    }
 
-   if (m5 && !g18_scans) {
+   if (m5 && !g18_scans && !skip_heavy_pre_preamble) {
       bool affine_sel = false;
       NIR_PASS(affine_sel, nir, agx_nir_opt_uniform_affine_bcsel);
       if (affine_sel) {
@@ -16622,8 +16650,9 @@ pre_preamble:
     * control flow after two matching loops into a short ALU prefix. Retry
     * before lowering any new 64-bit selects.
     */
-   if (m5 && !g18_scans && preamble_size && !nir->info.internal &&
-       !late_single_block && nir->info.stage == MESA_SHADER_FRAGMENT) {
+   if ((m5 || byte_indices) && !g18_scans && preamble_size &&
+       !nir->info.internal && !late_single_block &&
+       nir->info.stage == MESA_SHADER_FRAGMENT) {
       bool merged = false;
       NIR_PASS(merged, nir, agx_nir_opt_tail_merge_loop_pair);
       if (merged) {
@@ -21970,16 +21999,21 @@ after_pre_ilp:
       /* Spilling only targets total demand; pinned values can still leave the
        * shuffle no room. Recompile with an ever smaller spill budget unless
        * RA_MEM itself was exhausted, where cutting the GPR budget only forces
-       * even more spills into an already-full frame. */
+       * even more spills into an already-full frame.
+       *
+       * On AGX3 a constrained COLLECT can exhaust the low 128 halves
+       * while total demand still fits after cutting 64 halves. Try one
+       * more spill tier before refusing such a program. */
+      const unsigned last_cut = agx_isa_is_agx3(key->dev.encoding) ? 96 : 64;
       if (!occupancy_remat_cap && !ctx->ra_mem_exhausted &&
-          key->has_scratch && !key->is_helper && ra_budget_cut < 64) {
+          key->has_scratch && !key->is_helper && ra_budget_cut < last_cut) {
          ralloc_free(ctx);
          binary->size = initial_binary_size;
          /* Constant promotion and others accumulate into out. */
          *out = initial_out;
          return agx_compile_function_nir_ex(
             nir, impl, key, binary, out, offset_out,
-            ra_budget_cut ? ra_budget_cut * 2 : 16,
+            ra_budget_cut ? MIN2(ra_budget_cut * 2, last_cut) : 16,
             sampled_cap_level, m5_rt_budget, opt_select_shifted_half,
             did_select_shifted_half, 0, compute_split_remat,
             sample_sched_mode, m5_hoist_window, m5_hoist_ra_cap,
@@ -30563,6 +30597,19 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
             }
          }
       }
+      /* Pair byte-indexed record loads with signed offsets. Combine
+       * adjacent fields before LICM separates loads from the same record.
+       */
+      if (!key->is_helper && stage == MESA_SHADER_COMPUTE) {
+         bool paired = false;
+         NIR_PASS(paired, nir, agx_nir_pair_record_loads);
+         if (paired) {
+            post_opt_progress = true;
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_dce);
+         }
+      }
+
       bool licm_progress = false;
       NIR_PASS(licm_progress, nir, agx_nir_opt_licm_for_encoding,
                key->dev.encoding, regs, cap_rt_compute);

@@ -355,7 +355,9 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
    gfx->g17p_bind_tail_memo.fs_record_words[0] = 0;
    gfx->g17p_vdm_update_memo.valid = false;
    gfx->fast_link_vs.valid = false;
+   gfx->fast_link_vs.recent_count = 0;
    gfx->fast_link_fs.valid = false;
+   gfx->fast_link_fs.recent_count = 0;
    gfx->fast_link_fs.color_written = 0;
    gfx->fast_link_fs.app_color_written = 0;
    if (cmd->g17p_gfx_caches_used) {
@@ -10522,7 +10524,13 @@ hk_conservative_rast_mesh_active(const struct hk_cmd_buffer *cmd)
       return false;
 
    struct hk_api_shader *mesh = gfx->shaders[MESA_SHADER_MESH];
-   if (!mesh || !hk_sw_mesh_variant(mesh)->compiled)
+   if (!mesh)
+      return false;
+
+   /* M5 also builds the software variant of point and line mesh shaders, for
+    * PerVertexKHR inputs. Overestimation applies to triangles only. */
+   const struct hk_shader *mesh_sw = hk_sw_mesh_variant(mesh);
+   if (!mesh_sw->compiled || mesh_sw->info.mesh.prim != MESA_PRIM_TRIANGLES)
       return false;
 
    struct hk_api_shader *task = gfx->shaders[MESA_SHADER_TASK];
@@ -11321,16 +11329,6 @@ hk_bind_graphics_shader_promote_late_emulation_slow(
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
-   /* A Gen4/Gen4_HAL200 shader compiled without sampler min/max lowering is
-    * replaced by its emulating twin once a non-point MIN/MAX sampler exists. */
-   if (shader->minmax_source && p_atomic_read(&phys->minmax_emulation)) {
-      struct hk_api_shader *twin = hk_minmax_twin(dev, shader);
-      if (twin)
-         shader = twin;
-      else
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
-
    /* A shader compiled without custom-border emulation is replaced by its
     * emulating twin once the device has created a sampler that needs it. */
    if (shader->border_source && p_atomic_read(&phys->border_emulation)) {
@@ -11404,8 +11402,6 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
                  p_atomic_read_relaxed(&phys->long_texel_buffer)) ||
                 (shader->min_lod_source &&
                  hk_api_shader_needs_min_lod_twin_relaxed(phys, shader)) ||
-                (shader->minmax_source &&
-                 p_atomic_read_relaxed(&phys->minmax_emulation)) ||
                 (shader->border_source &&
                  p_atomic_read_relaxed(&phys->border_emulation)))) {
             shader =
@@ -14570,38 +14566,82 @@ hk_update_fast_linked(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    mesa_shader_stage stage = shader->info.stage;
+   struct hk_fast_link_recent_entry *recent;
+   uint8_t *recent_count;
    size_t key_size;
+   bool active_key_checked = false;
 
    if (stage == MESA_SHADER_VERTEX) {
       key_size = sizeof(gfx->fast_link_vs.key);
-      if (gfx->fast_link_vs.valid && gfx->fast_link_vs.shader == shader &&
-          memcmp(&gfx->fast_link_vs.key, key, key_size) == 0 &&
-          gfx->linked[stage] != NULL)
-         return true;
+      if (gfx->fast_link_vs.valid && gfx->fast_link_vs.shader == shader) {
+         active_key_checked = true;
+         if (memcmp(&gfx->fast_link_vs.key, key, key_size) == 0 &&
+             gfx->linked[stage] != NULL)
+            return true;
+      }
+      recent = gfx->fast_link_vs.recent;
+      recent_count = &gfx->fast_link_vs.recent_count;
    } else {
       assert(stage == MESA_SHADER_FRAGMENT);
       key_size = sizeof(gfx->fast_link_fs.key);
-      if (gfx->fast_link_fs.valid && gfx->fast_link_fs.shader == shader &&
-          memcmp(&gfx->fast_link_fs.key, key, key_size) == 0 &&
-          gfx->linked[stage] != NULL)
-         return true;
+      if (gfx->fast_link_fs.valid && gfx->fast_link_fs.shader == shader) {
+         active_key_checked = true;
+         if (memcmp(&gfx->fast_link_fs.key, key, key_size) == 0 &&
+             gfx->linked[stage] != NULL)
+            return true;
+      }
+      recent = gfx->fast_link_fs.recent;
+      recent_count = &gfx->fast_link_fs.recent_count;
    }
 
-   uint32_t key_hash = 0;
-   bool key_hash_valid = false;
-   struct hk_linked_shader *new =
-      hk_shader_fast_link_lookup_lockfree_hashed(shader, key, key_size,
-                                                 &key_hash, &key_hash_valid);
-   if (unlikely(!new)) {
-      struct hk_device *dev = hk_cmd_buffer_device(cmd);
-      new = hk_get_fast_linked_slow(dev, shader, key, key_hash, key_hash_valid,
-                                    true, true);
-      if (!new) {
-         mesa_loge("failed to compile or link required %s shader parts",
-                   _mesa_shader_stage_to_string(stage));
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-         return false;
+   struct hk_linked_shader *new = NULL;
+   const uint8_t count = *recent_count;
+   for (unsigned i = 0; i < count; ++i) {
+      if (recent[i].shader != shader)
+         continue;
+      if (i == 0 && active_key_checked &&
+          recent[0].linked == gfx->linked[stage])
+         continue;
+      if (memcmp(&recent[i].linked->fast_key, key, key_size) == 0) {
+         new = recent[i].linked;
+         if (i > 0) {
+            const struct hk_fast_link_recent_entry hit = recent[i];
+            for (unsigned j = i; j > 0; --j)
+               recent[j] = recent[j - 1];
+            recent[0] = hit;
+         }
+         break;
       }
+   }
+
+   if (!new) {
+      uint32_t key_hash = 0;
+      bool key_hash_valid = false;
+      new = hk_shader_fast_link_lookup_lockfree_hashed(
+         shader, key, key_size, &key_hash, &key_hash_valid);
+      if (unlikely(!new)) {
+         struct hk_device *dev = hk_cmd_buffer_device(cmd);
+         new = hk_get_fast_linked_slow(dev, shader, key, key_hash,
+                                       key_hash_valid, true, true);
+         if (!new) {
+            mesa_loge("failed to compile or link required %s shader parts",
+                      _mesa_shader_stage_to_string(stage));
+            vk_command_buffer_set_error(&cmd->vk,
+                                        VK_ERROR_FEATURE_NOT_PRESENT);
+            return false;
+         }
+      }
+
+      const unsigned shift =
+         count < HK_FAST_LINK_RECENT_MAX ? count : HK_FAST_LINK_RECENT_MAX - 1;
+      for (unsigned j = shift; j > 0; --j)
+         recent[j] = recent[j - 1];
+      recent[0] = (struct hk_fast_link_recent_entry){
+         .shader = shader,
+         .linked = new,
+      };
+      if (count < HK_FAST_LINK_RECENT_MAX)
+         *recent_count = count + 1;
    }
 
    if (gfx->linked[stage] != new) {
@@ -15930,6 +15970,8 @@ hk_cmd_note_fs_lazy_twin_site(
    };
    if (hal200_fields)
       site.fs.hal200_fields = *hal200_fields;
+   hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &gfx->descriptors,
+                                     api->minmax_set_mask);
    hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
 }
 
@@ -18596,53 +18638,95 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
    }
 
    if (sw_vs->info.vs.use_prolog) {
-      agx_fill_velem_keys(vi, sw_vs->info.vs.attribs_read,
-                          key->prolog.attribs);
-
-      u_foreach_bit(a, vi->attributes_valid) {
-         if (!(sw_vs->info.vs.attribs_read & BITFIELD64_BIT(a)))
-            continue;
-
-         unsigned slot = util_bitcount64(sw_vs->info.vs.attribs_read &
-                                         BITFIELD64_MASK(a));
-         key->prolog.attribs[slot].stride =
-            vi_binding_strides[vi->attributes[a].binding];
-      }
-
-      if (vb) {
-         u_foreach_bit(slot, hk_vi_unaligned_slots(vi, vi_binding_strides, vb,
-                                                   sw_vs->info.vs.attribs_read))
-            key->prolog.attribs[slot].unaligned = true;
-      }
-
+      static_assert(AGX_MAX_ATTRIBS <= 32 && AGX_MAX_VBUFS <= 32,
+                    "32-bit attribute/binding masks");
+      const uint64_t attribs_read = sw_vs->info.vs.attribs_read;
       /* Coalescing reads 32-bit-aligned chunks across adjacent attributes in
        * one binding: require non-robust vertex inputs (matching Vulkan OOB
        * rules without runtime per-attribute clamp equality), disabled
        * legacyVertexAttributes (so dynamic VB rebinds cannot drop 4-byte
        * alignment without invalidating the fast-link key), and a binding
        * guaranteed 4-byte aligned by Vulkan format alignment rules. */
+      const bool check_align4 =
+         key->prolog.robustness.level == AGX_ROBUSTNESS_DISABLED &&
+         !dev->vk.enabled_features.legacyVertexAttributes;
       uint32_t binding_align4_mask = 0;
-      if (key->prolog.robustness.level == AGX_ROBUSTNESS_DISABLED &&
-          !dev->vk.enabled_features.legacyVertexAttributes) {
-         u_foreach_bit(a, vi->attributes_valid) {
-            const struct vk_vertex_attribute_state attr = vi->attributes[a];
-            if (attr.binding >= 32 || (attr.offset & 3u) != 0)
-               continue;
-            const enum pipe_format pfmt = hk_format_to_pipe_format(attr.format);
-            const enum pipe_format ifmt = agx_vbo_internal_format(pfmt);
+      uint32_t has_offset_slots = 0;
+      uint32_t used_bindings_mask = 0;
+
+      /* Single fused pass over vi->attributes_valid: fills velem keys with
+       * dynamic strides, checks optional legacy unaligned slots, and computes
+       * binding_align4_mask (calling format/blocksize helpers at most once per
+       * attribute and stopping per binding as soon as 4-byte alignment is
+       * established). */
+      u_foreach_bit(a, vi->attributes_valid) {
+         const struct vk_vertex_attribute_state attr = vi->attributes[a];
+         const bool read = (attribs_read & BITFIELD64_BIT(a)) != 0;
+         const bool need_align4 =
+            check_align4 && attr.binding < 32 && (attr.offset & 3u) == 0 &&
+            !(binding_align4_mask & BITFIELD_BIT(attr.binding));
+         if (!read && !need_align4)
+            continue;
+
+         const enum pipe_format pfmt = hk_format_to_pipe_format(attr.format);
+         enum pipe_format ifmt = PIPE_FORMAT_NONE;
+         bool have_ifmt = false;
+
+         if (need_align4) {
+            ifmt = agx_vbo_internal_format(pfmt);
+            have_ifmt = true;
             if (ifmt != PIPE_FORMAT_NONE &&
                 util_format_get_blocksize(ifmt) >= 4)
                binding_align4_mask |= BITFIELD_BIT(attr.binding);
          }
-      }
-      u_foreach_bit(a, vi->attributes_valid) {
-         if (!(sw_vs->info.vs.attribs_read & BITFIELD64_BIT(a)))
+
+         if (!read)
             continue;
-         unsigned slot = util_bitcount64(sw_vs->info.vs.attribs_read &
-                                         BITFIELD64_MASK(a));
-         const unsigned b = vi->attributes[a].binding;
-         if (b >= 32 || !(binding_align4_mask & BITFIELD_BIT(b)))
-            key->prolog.attribs[slot].has_offset = false;
+
+         assert(vi->bindings_valid & BITFIELD_BIT(attr.binding));
+         const struct vk_vertex_binding_state binding =
+            vi->bindings[attr.binding];
+         const unsigned slot =
+            util_bitcount64(attribs_read & BITFIELD64_MASK(a));
+         assert(slot < AGX_MAX_ATTRIBS);
+
+         bool unaligned = false;
+         if (unlikely(vb != NULL)) {
+            if (!have_ifmt)
+               ifmt = agx_vbo_internal_format(pfmt);
+            if (ifmt != PIPE_FORMAT_NONE) {
+               const unsigned align_B = util_format_get_blocksize(ifmt);
+               const uint64_t bits = (vb[attr.binding].addr + attr.offset) |
+                                     vi_binding_strides[attr.binding];
+               unaligned = (bits & (align_B - 1)) != 0;
+            }
+         }
+
+         const bool has_offset =
+            check_align4 && attr.binding < 32 && attr.offset <= UINT16_MAX;
+         key->prolog.attribs[slot] = (struct agx_velem_key){
+            .format = pfmt,
+            .stride = vi_binding_strides[attr.binding],
+            .divisor = binding.divisor,
+            .instanced = binding.input_rate == VK_VERTEX_INPUT_RATE_INSTANCE,
+            .binding = attr.binding,
+            .has_binding = attr.binding < 32,
+            .offset = attr.offset,
+            .has_offset = has_offset,
+            .unaligned = unaligned,
+         };
+         if (has_offset) {
+            has_offset_slots |= BITFIELD_BIT(slot);
+            used_bindings_mask |= BITFIELD_BIT(attr.binding);
+         }
+      }
+
+      if (unlikely((used_bindings_mask & ~binding_align4_mask) != 0)) {
+         u_foreach_bit(slot, has_offset_slots) {
+            const unsigned b = key->prolog.attribs[slot].binding;
+            if (!(binding_align4_mask & BITFIELD_BIT(b)))
+               key->prolog.attribs[slot].has_offset = false;
+         }
       }
    }
 }
@@ -19626,6 +19710,8 @@ hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       site.vs.selector_valid = key->selector_valid;
       site.vs.selector = key->selector;
    }
+   hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &gfx->descriptors,
+                                     api->minmax_set_mask);
    hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
 }
 
@@ -23570,6 +23656,28 @@ hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
 }
 
 static inline bool
+hk_gfx_needs_minmax_twin_relaxed(const struct hk_physical_device *phys,
+                                 const struct hk_graphics_state *gfx)
+{
+   if (likely(!gfx->minmax_free_stages ||
+              !p_atomic_read_relaxed(&phys->minmax_emulation)))
+      return false;
+   const uint16_t minmax_sets =
+      hk_descriptor_state_minmax_mask(phys, &gfx->descriptors);
+   if (likely(!minmax_sets))
+      return false;
+   u_foreach_bit(stage, gfx->minmax_free_stages) {
+      const struct hk_api_shader *s = gfx->shaders[stage];
+      if (!s)
+         continue;
+      const struct hk_api_shader *src = s->tier0_origin ? s->tier0_origin : s;
+      if (src->minmax_source && (src->minmax_set_mask & minmax_sets))
+         return true;
+   }
+   return false;
+}
+
+static inline bool
 hk_gfx_needs_late_emulation_upgrade(const struct hk_physical_device *phys,
                                     const struct hk_graphics_state *gfx)
 {
@@ -23583,8 +23691,7 @@ hk_gfx_needs_late_emulation_upgrade(const struct hk_physical_device *phys,
       (gfx->min_lod_free_stages &&
        (hk_physical_device_min_lod_mask_relaxed(phys) &
         gfx->min_lod_unemulated_mask)) ||
-      (gfx->minmax_free_stages &&
-       p_atomic_read_relaxed(&phys->minmax_emulation)) ||
+      hk_gfx_needs_minmax_twin_relaxed(phys, gfx) ||
       (gfx->border_free_stages &&
        p_atomic_read_relaxed(&phys->border_emulation)));
 }
@@ -23618,8 +23725,25 @@ hk_flush_gfx_late_emulation_slow(struct hk_cmd_buffer *cmd)
       }
    }
    if (gfx->minmax_free_stages && p_atomic_read(&phys->minmax_emulation)) {
-      u_foreach_bit(stage, gfx->minmax_free_stages)
-         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
+      const uint16_t minmax_sets =
+         hk_descriptor_state_minmax_mask(phys, &gfx->descriptors);
+      if (minmax_sets) {
+         const uint32_t free_stages = gfx->minmax_free_stages;
+         u_foreach_bit(stage, free_stages) {
+            struct hk_api_shader *s = gfx->shaders[stage];
+            if (!s)
+               continue;
+            struct hk_api_shader *src = s->tier0_origin ? s->tier0_origin : s;
+            if (src->minmax_source && (src->minmax_set_mask & minmax_sets)) {
+               struct hk_api_shader *twin = hk_minmax_twin(dev, src);
+               if (twin)
+                  hk_cmd_bind_graphics_shader(cmd, stage, twin);
+               else
+                  vk_command_buffer_set_error(&cmd->vk,
+                                              VK_ERROR_OUT_OF_HOST_MEMORY);
+            }
+         }
+      }
    }
    if (gfx->border_free_stages && p_atomic_read(&phys->border_emulation)) {
       u_foreach_bit(stage, gfx->border_free_stages)
@@ -26115,8 +26239,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
             fast->min_lod_unemulated_mask)) ||
           (fast->border_free_stages &&
            p_atomic_read_relaxed(&phys->border_emulation)) ||
-          (fast->minmax_free_stages &&
-           p_atomic_read_relaxed(&phys->minmax_emulation))))
+          hk_gfx_needs_minmax_twin_relaxed(phys, gfx)))
       return false;
 
    if (fast->is_native_agx3) {
@@ -28014,64 +28137,103 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
       return;
    }
 
-   if (task_sw) {
-      hk_dispatch_task_kernel(cmd, task_sw, task_record, grid, cpu_grid,
-                              draw_id, count_address, conditional,
-                              task_gpu_setup, task_pool_entries);
+   const uint16_t *mwg = mesh_sw->b.info.workgroup_size;
+   const bool mesh_cons_batch = hk_mesh_cons_batchable(
+      dev->dev.chip, task_sw != NULL,
+      mesh_sw->b.info.uses_ray_traversal ||
+         cons_main->b.info.uses_ray_traversal);
+
+   if (mesh_cons_batch) {
+      cmd->mesh_cons_batch.recording = true;
+      struct hk_cs *ccs =
+         hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+      cmd->mesh_cons_batch.recording = false;
+      if (!ccs)
+         return;
+
+      const struct libagx_mesh_conservative_prep_job prep_job = {
+         .params = cons_params.gpu,
+         .vp = vp2.gpu,
+         .out_dispatch = mesh_dispatch.gpu,
+         .heap = hk_heap(cmd),
+         .info = prep_info_gpu,
+      };
+      const struct libagx_mesh_conservative_finish_job finish_job = {
+         .draw_cmd = draw_cmd.gpu,
+         .vp = vp2.gpu,
+         .p = gp2.gpu,
+         .heap = hk_heap(cmd),
+         .max_indices = cons_gsi->max_indices,
+         .shape_u32 = cons_gsi->shape,
+         .prim_u32 = sw_prim,
+      };
+      hk_launch_mesh_cons_batched(
+         cmd, &prep_job, &finish_job, mesh_sw, cons_main,
+         agx_grid_indirect_local(mesh_dispatch.gpu),
+         agx_workgroup(mwg[0], mwg[1], mwg[2]),
+         agx_grid_indirect_local(
+            gp2.gpu + offsetof(struct poly_geometry_params, grid)));
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   } else {
+      if (task_sw) {
+         hk_dispatch_task_kernel(cmd, task_sw, task_record, grid, cpu_grid,
+                                 draw_id, count_address, conditional,
+                                 task_gpu_setup, task_pool_entries);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+      }
+
+      libagx_mesh_conservative_prep(
+         cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, cons_params.gpu, vp2.gpu,
+         mesh_dispatch.gpu, hk_heap(cmd), prep_info_gpu);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+
+      struct hk_cs *ccs =
+         hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+      if (!ccs)
+         return;
+      ccs = hk_refresh_pre_gfx_cs(cmd, ccs);
+      if (!ccs)
+         return;
+      hk_dispatch_with_local_size(
+         cmd, ccs, mesh_sw, agx_grid_indirect_local(mesh_dispatch.gpu),
+         agx_workgroup(mwg[0], mwg[1], mwg[2]));
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+
+      /* Make draw_cmd[0] and output_buffer writes visible to finish + GS. */
+      const bool alias_scope = hk_cmd_alias_scope(cmd);
+      if (!ccs->g18_dispatch_sealed &&
+          hk_cdm_visibility_flush_needed(dev, ccs, alias_scope)) {
+         hk_ensure_cs_has_space(cmd, ccs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_visibility_flush(dev, ccs, alias_scope);
+      }
+      if (!alias_scope)
+         hk_cdm_note_alias_site(cmd, ccs);
+
+      libagx_mesh_conservative_finish(
+         cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, draw_cmd.gpu, vp2.gpu,
+         gp2.gpu, hk_heap(cmd), cons_gsi->max_indices, cons_gsi->shape,
+         sw_prim);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+
+      ccs = hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+      if (!ccs)
+         return;
+      ccs = hk_refresh_pre_gfx_cs(cmd, ccs);
+      if (!ccs)
+         return;
+      hk_dispatch_with_local_size(
+         cmd, ccs, cons_main,
+         agx_grid_indirect_local(gp2.gpu +
+                                 offsetof(struct poly_geometry_params, grid)),
+         agx_workgroup(64, 1, 1));
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
    }
-
-   libagx_mesh_conservative_prep(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
-                                 cons_params.gpu, vp2.gpu, mesh_dispatch.gpu,
-                                 hk_heap(cmd), prep_info_gpu);
-   if (vk_command_buffer_has_error(&cmd->vk))
-      return;
-
-   struct hk_cs *ccs =
-      hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
-   if (!ccs)
-      return;
-   ccs = hk_refresh_pre_gfx_cs(cmd, ccs);
-   if (!ccs)
-      return;
-   const uint16_t *mwg = mesh_sw->b.info.workgroup_size;
-   hk_dispatch_with_local_size(
-      cmd, ccs, mesh_sw, agx_grid_indirect_local(mesh_dispatch.gpu),
-      agx_workgroup(mwg[0], mwg[1], mwg[2]));
-   if (vk_command_buffer_has_error(&cmd->vk))
-      return;
-
-   /* Make draw_cmd[0] and output_buffer writes visible to finish + GS. */
-   const bool alias_scope = hk_cmd_alias_scope(cmd);
-   if (!ccs->g18_dispatch_sealed &&
-       hk_cdm_visibility_flush_needed(dev, ccs, alias_scope)) {
-      hk_ensure_cs_has_space(cmd, ccs, AGX3_CDM_BARRIER_SIZE);
-      hk_cdm_visibility_flush(dev, ccs, alias_scope);
-   }
-   if (!alias_scope)
-      hk_cdm_note_alias_site(cmd, ccs);
-
-   libagx_mesh_conservative_finish(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
-                                   draw_cmd.gpu, vp2.gpu, gp2.gpu, hk_heap(cmd),
-                                   cons_gsi->max_indices, cons_gsi->shape,
-                                   sw_prim);
-   if (vk_command_buffer_has_error(&cmd->vk))
-      return;
-
-   ccs = hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
-   if (!ccs)
-      return;
-   ccs = hk_refresh_pre_gfx_cs(cmd, ccs);
-   if (!ccs)
-      return;
-   hk_dispatch_with_local_size(
-      cmd, ccs, cons_main,
-      agx_grid_indirect_local(gp2.gpu +
-                              offsetof(struct poly_geometry_params, grid)),
-      agx_workgroup(64, 1, 1));
-   if (vk_command_buffer_has_error(&cmd->vk))
-      return;
 
    cmd->geom_index_buffer = geom_index_buffer;
    cmd->geom_index_count = geom_index_count;

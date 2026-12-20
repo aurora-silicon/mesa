@@ -1581,6 +1581,16 @@ if with_tests
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
+  test('hk_scoped_sampler_minmax', executable('hk_scoped_sampler_minmax_test',
+    files('tests/test-hk-scoped-sampler-minmax.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap',
+      '-Wl,--wrap=hk_sampler_heap_add', '-Wl,--wrap=hk_sampler_heap_remove']),
+    suite : ['asahi'])
   test('hk_scoped_min_lod', executable('hk_scoped_min_lod_test',
     files('tests/test-hk-scoped-min-lod.c'), hk_bvh_spv,
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1724,6 +1734,25 @@ if with_tests and ld_args_gc_sections.length() > 0
         '-Wl,--wrap=hk_pool_upload'],
       gnu_symbol_visibility : 'hidden'), suite : ['asahi'])
   test(
+    'hk_agx3b_meta_compute_fp16_copy',
+    executable('hk_agx3b_meta_compute_fp16_copy_test',
+      files('tests/test-hk-agx3b-meta-compute-fp16-copy.c'),
+      include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+        inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+      dependencies : [hk_deps], link_with : [libhk, libasahi_layout],
+      link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+        '-Wl,--wrap=hk_code_alloc',
+        '-Wl,--wrap=agx_bo_create',
+        '-Wl,--wrap=agx_bo_unreference',
+        '-Wl,--wrap=vk_meta_lookup_object',
+        '-Wl,--wrap=vk_meta_get_pipeline_layout',
+        '-Wl,--wrap=vk_meta_create_compute_pipeline',
+        '-Wl,--wrap=vk_meta_create_image_view',
+        '-Wl,--wrap=vk_meta_copy_image',
+        '-Wl,--wrap=vk_meta_blit_image',
+        '-Wl,--wrap=vk_meta_blit_image2'],
+      gnu_symbol_visibility : 'hidden'), suite : ['asahi'])
+  test(
     'hk_sparse_formats', executable('hk_sparse_formats_test',
       files('tests/test-hk-sparse-formats.c'),
       include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
@@ -1859,6 +1888,7 @@ if with_tests and ld_args_gc_sections.length() > 0
         '-Wl,--wrap=vk_pipeline_shader_stage_to_nir',
         '-Wl,--wrap=vk_common_CreatePipelineBinariesKHR',
         '-Wl,--wrap=vk_common_GetPipelineKeyKHR',
+        '-Wl,--wrap=hk_rt_inlining_fits',
         '-Wl,--wrap=hk_compile_shader',
         '-Wl,--wrap=hk_api_shader_destroy',
         '-Wl,--wrap=ralloc_free',
@@ -2706,6 +2736,13 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections]),
     timeout : 30, suite : ['asahi'])
+  test('hk_render_flags', executable('hk_render_flags_test',
+    files('tests/test-hk-render-flags.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
   test('hk_byte_stencil', executable('hk_byte_stencil_test',
     files('tests/test-hk-byte-stencil.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
@@ -3023,6 +3060,14 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [ld_args_gc_sections]),
     timeout : 30, suite : ['asahi'])
+  test('hk_conservative_mesh_prim', executable('hk_conservative_mesh_prim_test',
+    files('tests/test-hk-conservative-mesh-prim.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
   test('hk_tess_adj_direct_overflow', executable('hk_tess_adj_direct_overflow_test',
     files('tests/test-hk-tess-adj-direct-overflow.c'),
     hk_entrypoints[0],
@@ -3107,5 +3152,14 @@ if with_tests
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=drmSyncobjQuery',
       '-Wl,--wrap=drmSyncobjWait']),
+    timeout : 30, suite : ['asahi'])
+
+  test('hk_submit_cpu_hotspots', executable('hk_submit_cpu_hotspots_test',
+    files('tests/test-hk-submit-cpu-hotspots.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
     timeout : 30, suite : ['asahi'])
 endif

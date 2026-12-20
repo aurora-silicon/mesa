@@ -4692,6 +4692,11 @@ agx3_sample_stages_on_own_slot(enum agx_isa_encoding enc, bool emit_agx3d,
 #define AGX3_SAMPLE_RESULTS_PER_SLOT 2
 /* Allocator join class shared only by these samples. */
 #define AGX3_SAMPLE_JOIN_CLASS 2
+/* Allocator join class shared by AGX3B static TPS spill stores (COPY to TPS).
+ * Apple's own G17P constant-program input and ioto spill-store packers issue
+ * back-to-back static TPS COPY stores onto one shared scoreboard slot. */
+#define AGX3_SPILL_STORE_JOIN_CLASS 3
+#define AGX3_SPILL_STORE_JOIN_LIMIT 8
 
 /* The layer and per-lane LOD share the word at bank + 6. Descriptors
  * are SMP operands and do not participate in this publication.
@@ -5417,11 +5422,17 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
       const uint16_t layer = I->src[0].value + 6;
       bool packed;
       if (cube_array && cube_register_lod) {
+         /* When the sample carries its own CEM scratch (src[6]), both CEM
+          * finalizers have already consumed cem_scratch[1], so reuse that dead
+          * word for the packed array layer instead of reserving a separate
+          * ms_array_scratch word above the RA register file. */
+         const uint16_t cube_array_scratch =
+            agx3_cube_own_scratch(I) ? cem_scratch[1] : array_scratch;
          /* A bias and minimum publish the minimum at half 4, then the bias
           * beside the face. Both halves belong to one register, so only the
           * second read may discard it. */
          packed = agx3_tex_pack_ms_array_layer(
-                     enc, layer, array_scratch, I->src[0].cache,
+                     enc, layer, cube_array_scratch, I->src[0].cache,
                      I->src[0].discard, bytes, &len) &&
                   agx3_append(emission, bytes, len) &&
                   (!bias_min ||
@@ -5430,7 +5441,8 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
                        I->src[1].cache, false, bytes, &len) &&
                     agx3_append(emission, bytes, len))) &&
                   agx3_tex_stage_cube_array_lod(
-                     enc, face, I->src[1].value, array_scratch, stage_slot, 0,
+                     enc, face, I->src[1].value, cube_array_scratch,
+                     stage_slot, 0,
                      enc == AGX_ISA_ENCODING_AGX3C ? !I->src[1].discard
                                                    : I->src[1].cache,
                      I->src[1].discard, bytes, &len);
@@ -7085,14 +7097,14 @@ agx3_translate_static_spill(const agx_instr *I, bool is_store, uint8_t slot,
  */
 static bool *
 agx3_static_reload_rereads(agx_context *ctx, agx_instr **ordered,
-                           unsigned count)
+                           unsigned count, void *mem_ctx)
 {
    unsigned blocks = 1;
    agx_foreach_block(ctx, block)
       blocks = MAX2(blocks, block->index + 1);
 
-   bool *live = rzalloc_array(ctx, bool, count ? count : 1);
-   bool *in_loop = rzalloc_array(ctx, bool, blocks);
+   bool *live = rzalloc_array(mem_ctx, bool, count ? count : 1);
+   bool *in_loop = rzalloc_array(mem_ctx, bool, blocks);
    if (!live || !in_loop)
       return NULL;
 
@@ -7119,7 +7131,7 @@ agx3_static_reload_rereads(agx_context *ctx, agx_instr **ordered,
    }
 
    BITSET_WORD *read_later =
-      rzalloc_array(ctx, BITSET_WORD, BITSET_WORDS(halves ? halves : 1));
+      rzalloc_array(mem_ctx, BITSET_WORD, BITSET_WORDS(halves ? halves : 1));
    if (!read_later)
       return NULL;
 
@@ -14424,6 +14436,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    bool cprog_imports = false;
 
    assert(enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C);
+   void *scratch = NULL;
    util_dynarray_init(&fixups, ctx);
    /* G18G keeps each compare beside the CND that consumes it: agx3d folds
     * flag slots above 1, which is only sound for adjacent pairs
@@ -14589,9 +14602,13 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                  scan_I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
                 scan_I->src[1].type != AGX_INDEX_IMMEDIATE);
             has_cube_sample |= !agx3_cube_own_scratch(scan_I);
-            /* So is a cube face packed beside a bias and minimum. */
+            /* So is a cube face packed beside a bias and minimum. A cube-array
+             * sample with its own CEM scratch reuses cem_scratch[1] for the
+             * packed layer word once both CEM finalizers finish. */
             if (register_lod &&
-                (scan_I->dim == AGX_DIM_CUBE_ARRAY || bias_min))
+                (scan_I->dim == AGX_DIM_CUBE_ARRAY || bias_min) &&
+                !(scan_I->dim == AGX_DIM_CUBE_ARRAY &&
+                  agx3_cube_own_scratch(scan_I)))
                has_packed_array_layer = true;
          }
          agx_foreach_reg_dest(scan_I, d) {
@@ -15045,25 +15062,33 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    const bool g18g_image_read_bank0 =
       ctx->key->dev.emit_agx3d && image_writes_left == 0;
 
+   /* Each control-flow attempt packs the entire shader. Retain the
+    * exported VS schedule on ctx, but release the per-instruction tables
+    * before trying another packing.
+    */
+   scratch = ralloc_context(ctx);
+   if (!scratch)
+      AGX3_PACK_FAIL();
+
    /* Assign one scoreboard timeline over the whole linearized shader, rather
     * than restarting at each basic block.  Fallthrough blocks may consume an
     * async result from their predecessor.  Control flow after an async op is
     * rejected below until CFG-aware state merging is grounded. */
    struct agx3_slot_instr *sl =
-      rzalloc_array(ctx, struct agx3_slot_instr, count ? count : 1);
+      rzalloc_array(scratch, struct agx3_slot_instr, count ? count : 1);
    struct agx3_slot_result *res =
-      rzalloc_array(ctx, struct agx3_slot_result, count ? count : 1);
-   agx_instr **ordered = rzalloc_array(ctx, agx_instr *, count ? count : 1);
+      rzalloc_array(scratch, struct agx3_slot_result, count ? count : 1);
+   agx_instr **ordered = rzalloc_array(scratch, agx_instr *, count ? count : 1);
    if (ctx->vs_schedule) {
       ctx->vs_schedule->events = ralloc_array(ctx, struct agx_vs_event, count);
       ctx->vs_schedule->count = 0;
    }
    uint8_t *native_coord_slots =
-      rzalloc_array(ctx, uint8_t, count ? count : 1);
+      rzalloc_array(scratch, uint8_t, count ? count : 1);
    uint8_t *native_coord_staged_mask =
-      rzalloc_array(ctx, uint8_t, count ? count : 1);
+      rzalloc_array(scratch, uint8_t, count ? count : 1);
    uint32_t *native_coord_values =
-      rzalloc_array(ctx, uint32_t, count ? count : 1);
+      rzalloc_array(scratch, uint32_t, count ? count : 1);
    unsigned resource_capacity = 0, resource_use_capacity = 0;
    agx_foreach_instr_global(ctx, resource_scan) {
       resource_capacity += resource_scan->agx3_tex_coord_start ||
@@ -15072,16 +15097,16 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          agx_texture_resource(resource_scan);
    }
    struct agx3_resource_value *resources =
-      rzalloc_array(ctx, struct agx3_resource_value,
+      rzalloc_array(scratch, struct agx3_resource_value,
                     resource_capacity ? resource_capacity : 1);
    struct agx3_resource_use *resource_uses =
-      rzalloc_array(ctx, struct agx3_resource_use,
+      rzalloc_array(scratch, struct agx3_resource_use,
                     resource_use_capacity ? resource_use_capacity : 1);
    uint16_t *resource_bases =
-      rzalloc_array(ctx, uint16_t, resource_capacity ? resource_capacity : 1);
-   uint32_t *publication_values = rzalloc_array(ctx, uint32_t,
+      rzalloc_array(scratch, uint16_t, resource_capacity ? resource_capacity : 1);
+   uint32_t *publication_values = rzalloc_array(scratch, uint32_t,
                                                resource_capacity + 1);
-   uint32_t *resource_last_use = rzalloc_array(ctx, uint32_t,
+   uint32_t *resource_last_use = rzalloc_array(scratch, uint32_t,
                                                resource_capacity + 1);
    if (sl == NULL || res == NULL || ordered == NULL ||
        native_coord_slots == NULL || !native_coord_staged_mask || !native_coord_values ||
@@ -15450,6 +15475,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                for (unsigned t = first; t < ns && t < 32; ++t)
                   e->late_src_mask |= UINT32_C(1) << t;
                e->war_by_carrier = true;
+               e->join_class = AGX3_SPILL_STORE_JOIN_CLASS;
+               e->join_limit = AGX3_SPILL_STORE_JOIN_LIMIT;
+               e->prefer_join = true;
             }
          }
          if (I->op == AGX_OPCODE_LOAD_CPROG_AGX3) {
@@ -15558,8 +15586,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             e->dst[nd++] = scratch[1];
             e->dst[nd++] = scratch[2];
             /* The cube-array layer prepacked beside a register LOD, or the
-             * cube face packed beside a bias and minimum. */
-            if (register_lod && (I->dim == AGX_DIM_CUBE_ARRAY || bias_min))
+             * cube face packed beside a bias and minimum. Own-scratch
+             * cube-array samples reuse scratch[1], already recorded above. */
+            if (register_lod && (I->dim == AGX_DIM_CUBE_ARRAY || bias_min) &&
+                !(I->dim == AGX_DIM_CUBE_ARRAY && agx3_cube_own_scratch(I)))
                e->dst[nd++] = ms_array_scratch;
          }
          /* A 2D-array comparison and a staged 3D bias pack their minimum
@@ -15694,7 +15724,14 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             exports_pending = false;
          else if (ordered[i]->op == AGX_OPCODE_STORE_UVB_M5)
             exports_pending = true;
-         else if (exports_pending && sl[i].is_async &&
+         else if (exports_pending &&
+                  ordered[i]->op == AGX_OPCODE_STACK_STORE &&
+                  sl[i].join_class == AGX3_SPILL_STORE_JOIN_CLASS) {
+            sl[i].join_class = 0;
+            sl[i].join_limit = 0;
+            sl[i].prefer_join = false;
+            sl[i].max_slot = 1;
+         } else if (exports_pending && sl[i].is_async &&
                   !sl[i].preferred_slot && !sl[i].transient_slots &&
                   !sl[i].reissues_live_slot && !sl[i].join_class) {
             /* Unlinked mesh interfaces load UVS selectors from the root
@@ -15731,12 +15768,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
     * jump right after it, which lands on that pop. Anything else drains as
     * it always did. */
    {
-      unsigned *open = rzalloc_array(ctx, unsigned, count ? count : 1);
-      unsigned *level_of = rzalloc_array(ctx, unsigned, count ? count : 1);
-      unsigned *else_of = rzalloc_array(ctx, unsigned, count ? count : 1);
-      unsigned *pop_of = rzalloc_array(ctx, unsigned, count ? count : 1);
+      unsigned *open = rzalloc_array(scratch, unsigned, count ? count : 1);
+      unsigned *level_of = rzalloc_array(scratch, unsigned, count ? count : 1);
+      unsigned *else_of = rzalloc_array(scratch, unsigned, count ? count : 1);
+      unsigned *pop_of = rzalloc_array(scratch, unsigned, count ? count : 1);
       /* break_of[i]: the loop entry push a break at i exits, or UINT_MAX. */
-      unsigned *break_of = rzalloc_array(ctx, unsigned, count ? count : 1);
+      unsigned *break_of = rzalloc_array(scratch, unsigned, count ? count : 1);
       if (!open || !level_of || !else_of || !pop_of || !break_of)
          AGX3_PACK_FAIL();
       unsigned depth = 0;
@@ -15934,7 +15971,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    }
 
    /* Count drains that retire more than the branch condition requires. */
-   bool *cf_drains = rzalloc_array(ctx, bool, count ? count : 1);
+   bool *cf_drains = rzalloc_array(scratch, bool, count ? count : 1);
    if (!cf_drains)
       AGX3_PACK_FAIL();
    agx3_slot_cf_drains(sl, count, res, cf_drains);
@@ -16007,7 +16044,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       }
    }
 
-   const bool *tps_rereads = agx3_static_reload_rereads(ctx, ordered, count);
+   const bool *tps_rereads =
+      agx3_static_reload_rereads(ctx, ordered, count, scratch);
    if (!tps_rereads)
       AGX3_PACK_FAIL();
 
@@ -16018,7 +16056,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       cf_levels = MAX2(cf_levels, d);
    }
    struct agx3_emit_level *cf_level =
-      rzalloc_array(ctx, struct agx3_emit_level, cf_levels ? cf_levels : 1);
+      rzalloc_array(scratch, struct agx3_emit_level, cf_levels ? cf_levels : 1);
    if (!cf_level)
       AGX3_PACK_FAIL();
 
@@ -26645,6 +26683,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          AGX3_PACK_FAIL();
    }
 
+   ralloc_free(scratch);
    util_dynarray_fini(&spans);
    util_dynarray_fini(&compares);
    util_dynarray_fini(&fixups);
@@ -26654,6 +26693,7 @@ fail:
    /* Do not leave a valid-looking prefix behind.  The compiler entrypoint
     * propagates this failure and clears the shader part transactionally. */
    emission->size = initial_size;
+   ralloc_free(scratch);
    util_dynarray_fini(&spans);
    util_dynarray_fini(&compares);
    util_dynarray_fini(&fixups);
@@ -26807,6 +26847,8 @@ agx3_pack_program(agx_context *ctx, struct util_dynarray *emission)
     */
    struct agx3_cf_attempt best = {.join = true, .keep_loop_entries = true};
    if (agx3_pack_cf_attempt(ctx, emission, start, &r, &best)) {
+      if (ctx->key->fast_compile)
+         return true;
       bool packed_best = true;
       struct agx3_cf_attempt a;
       if (best.refused_breaks) {
