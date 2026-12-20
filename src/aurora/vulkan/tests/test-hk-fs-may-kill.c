@@ -988,11 +988,12 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
          false, form == 1, HK_VS_Z_ZERO_W, 0, true, form == 2, form == 1);
       CHECK(flip.matrix && !flip.row_major && flip.negate == 0xf0);
       CHECK(flip.components == (form == 1 ? 4 : 3) && flip.offset == 0);
-      CHECK(!hk_cover_record(cmd, &d, flip, strip, HK_VS_COVER_QUAD4_STRIP,
+      struct hk_cover_draw flipped;
+      CHECK(!hk_cover_record(cmd, &flipped, flip, strip, HK_VS_COVER_QUAD4_STRIP,
                              HK_VS_COVER_WINDING_CCW));
-      CHECK(!hk_cover_evaluate(&d));
-      d.required = HK_VS_COVER_WINDING_CW;
-      CHECK(!strcmp(hk_cover_evaluate(&d), "winding"));
+      CHECK(!hk_cover_evaluate(&flipped));
+      flipped.required = HK_VS_COVER_WINDING_CW;
+      CHECK(!strcmp(hk_cover_evaluate(&flipped), "winding"));
    }
    CHECK(!flat_matrix_position(false, false, HK_VS_Z_NONE, -1).components);
    CHECK(!flat_matrix_position(false, false, HK_VS_Z_NONE, 1 << 28).components);
