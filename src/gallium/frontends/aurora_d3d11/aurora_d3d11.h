@@ -278,6 +278,11 @@ struct aurora_resource {
     * GPU-backed Y plane in prsrc (R8/R16) and UV plane in yuv_uv_prsrc
     * (R8G8/R16G16), plus optional lazy linear CPU shadow for staging/Map. */
    struct pipe_resource *yuv_uv_prsrc;
+
+   /* Lazy 1x linear shareable resolve surface for MSAA Blt-model windowed
+    * swapchains (DXGI_SWAP_EFFECT_DISCARD with SampleDesc.Count > 1 and
+    * hDstResource == NULL), backed by hKMAllocation on hRTResource. */
+   struct pipe_resource *blt_resolve_prsrc;
    uint8_t *yuv_cpu;
    uint32_t yuv_row_pitch;
    uint32_t yuv_slice_pitch;
@@ -911,6 +916,8 @@ void APIENTRY aurora_OpenResource(D3D10DDI_HDEVICE,
                                   const D3D10DDIARG_OPENRESOURCE *,
                                   D3D10DDI_HRESOURCE, D3D10DDI_HRTRESOURCE);
 void APIENTRY aurora_DestroyResource(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE);
+bool aurora_ensure_blt_resolve_locked(struct aurora_device *dev,
+                                      struct aurora_resource *r);
 void APIENTRY aurora_ResourceMap(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT,
                                  D3D10_DDI_MAP, UINT, D3D10DDI_MAPPED_SUBRESOURCE *);
 void APIENTRY aurora_ResourceUnmap(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT);

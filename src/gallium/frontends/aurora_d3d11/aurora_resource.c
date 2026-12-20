@@ -1058,9 +1058,20 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
          alloc_flags |= AURORA_AGXW_ALLOC_PRIMARY |
                         AURORA_AGXW_ALLOC_DIRECT_SCANOUT |
                         AURORA_AGXW_ALLOC_NO_CPU_MAP;
-      } else if (((r->width * bpp) & 15u) != 0u) {
-         /* AGX linear texture strides must be 16-byte aligned (ail_initialize_linear). */
-         alloc_flags |= AURORA_AGXW_ALLOC_PITCH_ALIGN128;
+      } else {
+         /* Windowed Blt-model swapchain backbuffers (DXGI_SWAP_EFFECT_DISCARD /
+          * SEQUENTIAL) are read by KMD's AgxwExecuteUserBltPresent CPU blitter
+          * on every Present(). On Apple Silicon, Normal-NC (MmWriteCombined)
+          * CPU reads throttle to ~135-620 MB/s even across 8 P-cores, causing
+          * 35-163 ms stalls and display flicker. Requesting WRITEBACK (Normal-WB)
+          * lets KMD map the backbuffer MmCached on 16-resource unified platforms
+          * (~1 ms WB->WB copy) while keeping FLIP-model shared swapchains WC. */
+         if (is_presentable && !is_primary && !is_shared)
+            alloc_flags |= AURORA_AGXW_ALLOC_WRITEBACK;
+         if (((r->width * bpp) & 15u) != 0u) {
+            /* AGX linear texture strides must be 16-byte aligned (ail_initialize_linear). */
+            alloc_flags |= AURORA_AGXW_ALLOC_PITCH_ALIGN128;
+         }
       }
       uint32_t row_bytes = aurora_agxw_alloc_pitch_bpp(r->width, bpp, alloc_flags);
       uint64_t used_bytes = (uint64_t)row_bytes * (uint64_t)r->height;
@@ -1356,6 +1367,88 @@ aurora_OpenResource(D3D10DDI_HDEVICE hDevice,
               (unsigned)dxgi_fmt, is_primary ? 1u : 0u, is_direct ? 1u : 0u);
 }
 
+bool
+aurora_ensure_blt_resolve_locked(struct aurora_device *dev,
+                                 struct aurora_resource *r)
+{
+   if (!dev || !dev->screen || !r || !r->prsrc)
+      return false;
+   if (r->blt_resolve_prsrc && r->hKMAllocation != 0u)
+      return true;
+   if (r->hKMAllocation != 0u || r->dim != D3D10DDIRESOURCE_TEXTURE2D ||
+       r->sample_count <= 1u || !r->hRTResource.handle)
+      return false;
+
+   uint32_t d3d_fmt = aurora_dxgi_to_d3dddi_format(r->dxgi_format);
+   if (d3d_fmt == 0u)
+      return false;
+
+   struct pipe_resource templ;
+   memset(&templ, 0, sizeof(templ));
+   templ.target = PIPE_TEXTURE_2D;
+   templ.format = util_format_linear(r->prsrc->format);
+   templ.width0 = r->width;
+   templ.height0 = r->height;
+   templ.depth0 = 1u;
+   templ.array_size = 1u;
+   templ.last_level = 0u;
+   templ.nr_samples = 0u;
+   templ.nr_storage_samples = 0u;
+   templ.usage = PIPE_USAGE_DEFAULT;
+   templ.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW |
+                PIPE_BIND_SHARED | PIPE_BIND_LINEAR;
+
+   uint32_t bpp = util_format_get_blocksize(templ.format);
+   uint32_t alloc_flags = AURORA_AGXW_ALLOC_SHAREABLE | AURORA_AGXW_ALLOC_WRITEBACK;
+   if (((r->width * bpp) & 15u) != 0u)
+      alloc_flags |= AURORA_AGXW_ALLOC_PITCH_ALIGN128;
+   uint32_t row_bytes = aurora_agxw_alloc_pitch_bpp(r->width, bpp, alloc_flags);
+   uint64_t used_bytes = (uint64_t)row_bytes * (uint64_t)r->height;
+   uint64_t alloc_size = (used_bytes + AURORA_AGXW_WDDM_LARGE_PAGE_MASK) &
+                         ~AURORA_AGXW_WDDM_LARGE_PAGE_MASK;
+   if (alloc_size == 0u)
+      alloc_size = AURORA_AGXW_WDDM_LARGE_PAGE_SIZE;
+
+   uint64_t std_desc = 0u;
+   if ((row_bytes & 15u) != 0u ||
+       aurora_agxw_standard_desc_pack(r->width, r->height, d3d_fmt, &std_desc) != 0)
+      return false;
+
+   D3DKMT_HANDLE km_res = 0u, km_alloc = 0u;
+   HRESULT hr = allocate_runtime_surface(
+      dev, r->hRTResource, alloc_size, alloc_flags, std_desc,
+      false, 0u, &km_res, &km_alloc);
+   if (FAILED(hr) || km_alloc == 0u) {
+      aurora_log_err("BltResolve: AllocateCb FAILED hr=0x%08lx %ux%u fmt=%u",
+                     (unsigned long)hr, (unsigned)r->width, (unsigned)r->height,
+                     (unsigned)r->dxgi_format);
+      return false;
+   }
+
+   struct pipe_resource *res1x = agx_resource_from_d3dkmt_allocation_known(
+      dev->screen, &templ, km_alloc, (size_t)alloc_size,
+      row_bytes, true /* linear */, false, alloc_flags);
+   if (!res1x) {
+      D3DDDICB_DEALLOCATE dealloc;
+      memset(&dealloc, 0, sizeof(dealloc));
+      dealloc.hResource = r->hRTResource.handle;
+      dev->kt_callbacks.pfnDeallocateCb(dev->hRTDevice.handle, &dealloc);
+      return false;
+   }
+
+   r->blt_resolve_prsrc = res1x;
+   r->hKMResource = km_res;
+   r->hKMAllocation = km_alloc;
+   r->alloc_size = alloc_size;
+   r->row_pitch = row_bytes;
+   r->is_shared = true;
+   r->owns_km_resource = true;
+   aurora_log("BltResolve: MSAA %ux %ux%u fmt=%u -> alloc=%u pitch=%u",
+              (unsigned)r->sample_count, (unsigned)r->width, (unsigned)r->height,
+              (unsigned)r->dxgi_format, (unsigned)km_alloc, (unsigned)row_bytes);
+   return true;
+}
+
 void APIENTRY
 aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
 {
@@ -1466,6 +1559,8 @@ aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
       }
       if (r->prsrc)
          agx_context_sync_resource(dev->pctx, r->prsrc);
+      if (r->blt_resolve_prsrc)
+         agx_context_sync_resource(dev->pctx, r->blt_resolve_prsrc);
       if (r->yuv_uv_prsrc)
          agx_context_sync_resource(dev->pctx, r->yuv_uv_prsrc);
    }
@@ -1473,6 +1568,7 @@ aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
    /* Drop Gallium pipe_resource FIRST (unmaps GPU VA + evicts residency),
     * THEN deallocate the runtime allocation if we own it. */
    pipe_resource_reference(&r->bc7_sample_prsrc, NULL);
+   pipe_resource_reference(&r->blt_resolve_prsrc, NULL);
    pipe_resource_reference(&r->yuv_uv_prsrc, NULL);
    pipe_resource_reference(&r->prsrc, NULL);
    aurora_unlock(dev);

@@ -27,31 +27,29 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
    if (unlikely(agx_perfstats_on))
       p_atomic_inc(&aurora_perf_presents);
 
-   /* Legacy unshared Blt-model swapchains (DXGI_SWAP_EFFECT_DISCARD) with no
-    * explicit DWM destination surface (dst == NULL, !SHARED, !PRIMARY) route
-    * pfnPresentCb into WDDM 1.x DxgkDdiPresent(Flags.Blt=1) on our
-    * virtual-addressing present context. KMD AgxwPresent is a no-op barrier
-    * on Blt presents, while Windows dxgmms2 maps an internal Aperture
-    * redirection surface into the process page table and later calls
-    * UNMAP_APERTURE_SEGMENT before unmapping its PTEs, triggering KMD Rule-A
-    * revocation and poisoning subsequent submits in the same process. Flush
-    * the render queue and complete cleanly without entering DxgkDdiPresent. */
-   const bool skip_unshared_blt_cb =
-      flags.Blt && !dst &&
-      !(src->misc_flags & D3D10_DDI_RESOURCE_MISC_SHARED) &&
-      !src->is_primary;
-
    InterlockedIncrement(&dev->present_in_flight);
-   if (!skip_unshared_blt_cb && !dev->hKMContext)
+   if (!dev->hKMContext)
       aurora_ensure_present_context(dev);
+
+   /* For windowed Blt-model MSAA backbuffers (DXGI_SWAP_EFFECT_DISCARD with
+    * SampleDesc.Count > 1 and dst == NULL), lazily attach a 1x linear
+    * shareable WDDM allocation so we can GPU-resolve into it before handing
+    * it to pfnPresentCb -> KMD DxgkDdiPresent(Flags.Blt=1). */
+   if (flags.Blt && !dst && src->hKMAllocation == 0u &&
+       src->sample_count > 1u && src->prsrc) {
+      aurora_lock(dev);
+      (void)aurora_ensure_blt_resolve_locked(dev, src);
+      aurora_unlock(dev);
+   }
+
    D3DKMT_HANDLE src_alloc = src->hKMAllocation;
    D3DKMT_HANDLE dst_alloc = dst ? dst->hKMAllocation : 0u;
-   /* For Blt-model MSAA backbuffers, src has no linear WDDM allocation; the
-    * resolved DWM destination surface carries the shareable allocation. */
+   /* For Blt-model MSAA backbuffers with an explicit DWM/primary destination,
+    * src has no linear WDDM allocation; the resolved destination surface
+    * carries the shareable allocation. */
    if (src_alloc == 0u && flags.Blt && dst_alloc != 0u)
       src_alloc = dst_alloc;
-   if (!skip_unshared_blt_cb &&
-       (!dev->hKMContext || !dev->pfnPresentCb || src_alloc == 0u)) {
+   if (!dev->hKMContext || !dev->pfnPresentCb || src_alloc == 0u) {
       InterlockedDecrement(&dev->present_in_flight);
       aurora_log_err("present(%s): refused ctx=%p cb=%p alloc=%u dst_alloc=%u flags=0x%x", tag,
                      dev->hKMContext, (void *)dev->pfnPresentCb,
@@ -61,9 +59,11 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
    }
 
    /* Flush pending GPU commands targeting the presented surface.
-    * - Blt-model redirected presents (flags.Blt with dst != src): copy/resolve
-    *   src into dst on the GPU before flushing, since KMD Present is a pure
-    *   synchronization barrier.
+    * - Blt-model redirected presents with explicit dst != src: copy/resolve
+    *   src into dst on the GPU before flushing.
+    * - Blt-model windowed MSAA presents with dst == NULL: resolve src into
+    *   src->blt_resolve_prsrc on the GPU before KMD DxgkDdiPresent(Flags.Blt=1)
+    *   copies it into the window's DWM redirection surface.
     * - Direct-scanout primaries: flush() synchronously submits DMA with
     *   primary_writes marking the BO gpu_dirty in KMD; KMD's hardware IRQ
     *   retires it before DCP scanout.
@@ -77,7 +77,31 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
    bool need_cpu_wait = false;
    aurora_lock(dev);
    if (dev->pctx) {
-      if (flags.Blt && dst && dst != src && src->prsrc && dst->prsrc) {
+      if (flags.Blt && !dst && src->blt_resolve_prsrc && src->prsrc) {
+         aurora_flush_pending_clears_for_res_locked(dev, src);
+         UINT src_level = src_sub % MAX2(src->mip_levels, 1u);
+         UINT src_layer = src_sub / MAX2(src->mip_levels, 1u);
+         struct pipe_blit_info info;
+         memset(&info, 0, sizeof(info));
+         info.dst.resource = src->blt_resolve_prsrc;
+         info.dst.level = 0u;
+         info.dst.format = util_format_linear(src->blt_resolve_prsrc->format);
+         info.dst.box.width = (int)src->width;
+         info.dst.box.height = (int)src->height;
+         info.dst.box.z = 0;
+         info.dst.box.depth = 1;
+         info.src.resource = src->prsrc;
+         info.src.level = src_level;
+         info.src.format = util_format_linear(src->prsrc->format);
+         info.src.box.width = (int)src->width;
+         info.src.box.height = (int)src->height;
+         info.src.box.z = (int)src_layer;
+         info.src.box.depth = 1;
+         info.mask = PIPE_MASK_RGBA;
+         info.filter = PIPE_TEX_FILTER_NEAREST;
+         dev->pctx->blit(dev->pctx, &info);
+         dev->has_unflushed_work = true;
+      } else if (flags.Blt && dst && dst != src && src->prsrc && dst->prsrc) {
          aurora_flush_pending_clears_for_res_locked(dev, src);
          aurora_flush_pending_clears_for_res_locked(dev, dst);
          UINT src_level = src_sub % MAX2(src->mip_levels, 1u);
@@ -129,11 +153,9 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
          dev->has_unflushed_work = true;
       }
       aurora_flush_locked(dev, NULL);
-      if (!skip_unshared_blt_cb) {
-         if (agx_context_get_last_submit_fence(dev->pctx, &wait_sync, &wait_val)) {
-            if (!dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb)
-               need_cpu_wait = true;
-         }
+      if (agx_context_get_last_submit_fence(dev->pctx, &wait_sync, &wait_val)) {
+         if (!dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb)
+            need_cpu_wait = true;
       }
    }
    if (need_cpu_wait) {
@@ -142,42 +164,39 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
    }
    aurora_unlock(dev);
 
-   HRESULT hr = S_OK;
-   if (!skip_unshared_blt_cb) {
-      DXGIDDICB_PRESENT cb;
-      memset(&cb, 0, sizeof(cb));
-      cb.hSrcAllocation = src_alloc;
-      cb.hDstAllocation = dst_alloc;
-      cb.pDXGIContext = dxgi_ctx;
-      cb.hContext = dev->hKMContext;
+   DXGIDDICB_PRESENT cb;
+   memset(&cb, 0, sizeof(cb));
+   cb.hSrcAllocation = src_alloc;
+   cb.hDstAllocation = dst_alloc;
+   cb.pDXGIContext = dxgi_ctx;
+   cb.hContext = dev->hKMContext;
 
-      if (dev->locks_init)
-         EnterCriticalSection(&dev->km_ctx_lock);
-      if (wait_sync != 0u && dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb) {
-         D3DKMT_HANDLE sync_arr[1] = { (D3DKMT_HANDLE)wait_sync };
-         UINT64 val_arr[1] = { wait_val };
-         D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU wcb;
-         memset(&wcb, 0, sizeof(wcb));
-         wcb.hContext = dev->hKMContext;
-         wcb.ObjectCount = 1u;
-         wcb.ObjectHandleArray = sync_arr;
-         wcb.MonitoredFenceValueArray = val_arr;
-         HRESULT whr = dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb(
-            dev->hRTDevice.handle, &wcb);
-         if (FAILED(whr)) {
-            if (dev->locks_init)
-               LeaveCriticalSection(&dev->km_ctx_lock);
-            aurora_lock(dev);
-            aurora_flush_and_wait(dev);
-            aurora_unlock(dev);
-            if (dev->locks_init)
-               EnterCriticalSection(&dev->km_ctx_lock);
-         }
+   if (dev->locks_init)
+      EnterCriticalSection(&dev->km_ctx_lock);
+   if (wait_sync != 0u && dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb) {
+      D3DKMT_HANDLE sync_arr[1] = { (D3DKMT_HANDLE)wait_sync };
+      UINT64 val_arr[1] = { wait_val };
+      D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU wcb;
+      memset(&wcb, 0, sizeof(wcb));
+      wcb.hContext = dev->hKMContext;
+      wcb.ObjectCount = 1u;
+      wcb.ObjectHandleArray = sync_arr;
+      wcb.MonitoredFenceValueArray = val_arr;
+      HRESULT whr = dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb(
+         dev->hRTDevice.handle, &wcb);
+      if (FAILED(whr)) {
+         if (dev->locks_init)
+            LeaveCriticalSection(&dev->km_ctx_lock);
+         aurora_lock(dev);
+         aurora_flush_and_wait(dev);
+         aurora_unlock(dev);
+         if (dev->locks_init)
+            EnterCriticalSection(&dev->km_ctx_lock);
       }
-      hr = dev->pfnPresentCb(dev->hRTDevice.handle, &cb);
-      if (dev->locks_init)
-         LeaveCriticalSection(&dev->km_ctx_lock);
    }
+   HRESULT hr = dev->pfnPresentCb(dev->hRTDevice.handle, &cb);
+   if (dev->locks_init)
+      LeaveCriticalSection(&dev->km_ctx_lock);
 
    InterlockedDecrement(&dev->present_in_flight);
    LONG n = InterlockedIncrement(&log_count);
@@ -315,6 +334,7 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
    struct aurora_resource *first =
       (struct aurora_resource *)(uintptr_t)args->pResources[0];
    struct pipe_resource *saved_prsrc = first->prsrc;
+   struct pipe_resource *saved_blt_resolve = first->blt_resolve_prsrc;
    struct pipe_resource *saved_yuv_uv = first->yuv_uv_prsrc;
    uint8_t *saved_yuv_cpu = first->yuv_cpu;
    uint32_t saved_yuv_rp = first->yuv_row_pitch;
@@ -339,6 +359,7 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
       struct aurora_resource *b =
          (struct aurora_resource *)(uintptr_t)args->pResources[i + 1u];
       a->prsrc = b->prsrc;
+      a->blt_resolve_prsrc = b->blt_resolve_prsrc;
       a->yuv_uv_prsrc = b->yuv_uv_prsrc;
       a->yuv_cpu = b->yuv_cpu;
       a->yuv_row_pitch = b->yuv_row_pitch;
@@ -362,6 +383,7 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
    struct aurora_resource *last =
       (struct aurora_resource *)(uintptr_t)args->pResources[args->Resources - 1u];
    last->prsrc = saved_prsrc;
+   last->blt_resolve_prsrc = saved_blt_resolve;
    last->yuv_uv_prsrc = saved_yuv_uv;
    last->yuv_cpu = saved_yuv_cpu;
    last->yuv_row_pitch = saved_yuv_rp;
