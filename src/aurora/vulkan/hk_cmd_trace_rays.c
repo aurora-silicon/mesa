@@ -160,6 +160,36 @@ hk_rt_single_kernel(const struct hk_ray_tracing_pipeline *pipeline)
    return pipeline->shader ? pipeline->shader : pipeline->kernels[0].shader;
 }
 
+enum hk_rt_rq_profile
+hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline,
+                                bool gen1_rq_instances)
+{
+   bool saw_compact = false;
+   bool saw_candidate = false;
+   for (uint32_t k = 0; k < pipeline->kernel_count; ++k) {
+      const struct hk_api_shader *api = pipeline->kernels[k].shader;
+      if (!api)
+         continue;
+      const unsigned num_variants = hk_api_num_variants(api);
+      for (unsigned v = 0; v < num_variants; ++v) {
+         const struct hk_shader *s = &api->variants[v];
+         if (!s->b.info.uses_ray_traversal)
+            continue;
+         if (s->info.agx3b_gen1_rq_compact && gen1_rq_instances)
+            saw_compact = true;
+         else
+            saw_candidate = true;
+         if (saw_compact && saw_candidate)
+            return HK_RT_RQ_PROFILE_MIXED;
+      }
+   }
+   if (saw_compact)
+      return HK_RT_RQ_PROFILE_COMPACT;
+   if (saw_candidate)
+      return HK_RT_RQ_PROFILE_CANDIDATE;
+   return HK_RT_RQ_PROFILE_NONE;
+}
+
 static inline bool
 hk_trace_rays_single_kick_supported(enum agx_chip chip)
 {
@@ -193,6 +223,14 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    if (T != 44)
       return false;
 
+   enum hk_rt_rq_profile rq_profile = HK_RT_RQ_PROFILE_NONE;
+   if (dev->gen1_native_rq) {
+      rq_profile =
+         hk_rt_pipeline_agx3b_rq_profile(pipeline, dev->gen1_rq_instances);
+      if (rq_profile == HK_RT_RQ_PROFILE_MIXED)
+         return false;
+   }
+
    struct agx_ptr templates = hk_pool_alloc(cmd, count * T, 64);
    struct agx_ptr slot = hk_pool_alloc(cmd, 13 * 4, 64);
    struct agx_ptr groups =
@@ -201,6 +239,20 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
       return false;
    memset(templates.cpu, 0, count * T);
    memset(groups.cpu, 0, sizeof(VkDispatchIndirectCommand));
+
+   /* On HAL200/G16G, switch to a compatible ray-query SCS profile stream once
+    * before capturing any kernel so the capture loop can never split
+    * cmd->current_cs.cs mid-way across kernels. */
+   if (rq_profile != HK_RT_RQ_PROFILE_NONE) {
+      struct hk_cs *rq_cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
+      if (!rq_cs)
+         return false;
+      rq_cs = hk_cmd_buffer_agx3b_rq_profile_cs(
+         cmd, &cmd->current_cs.cs, rq_cs, true,
+         rq_profile == HK_RT_RQ_PROFILE_COMPACT);
+      if (!rq_cs)
+         return false;
+   }
 
    /* Template every kernel first: this records no stream words, only each
     * kernel's IOTO program and resource profile. */
@@ -261,6 +313,11 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    written += AGX3_CDM_STREAM_LINK_SIZE;
    cs->current = (uint32_t *)(out + written);
    cs->strong_flush_end = NULL;
+   /* The select launch's strong tail cleared cdm_stream_has_images before the
+    * returning Stream Link executes the raygen kernel; restore it so a later
+    * SSBO-only barrier still flushes raygen image writes. */
+   if (cs == cmd->current_cs.cs)
+      cmd->state.cs.cdm_stream_has_images = true;
    cs->calls_stream = true;
    cs->stats.cmds++;
    if (unlikely(dev->frame_anatomy))
@@ -275,9 +332,9 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
  * `record_dims_addr` is where they must be copied to, or zero when the record
  * already contains them.
  *
- * On M5 this is done in a single kick (hk_trace_rays_single_kick()); the
- * indirect dispatches remain for the other chips and for a pipeline whose
- * kernels could not be templated.
+ * On M5 and HAL200/G16G this is done in a single kick
+ * (hk_trace_rays_single_kick()); the indirect dispatches remain for the other
+ * chips and for a pipeline whose kernels could not be templated.
  */
 static void
 hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,

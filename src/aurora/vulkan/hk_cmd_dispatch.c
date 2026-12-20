@@ -5055,7 +5055,6 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
       }
       cmd->m5_rt_captured = true;
-      cs->stats.cmds++;
       return;
    }
 
