@@ -816,13 +816,14 @@ struct hk_api_shader {
     * uses CPU-decoded combined samplers (agx3_combined_sampler_valid). */
    bool any_variant_combined_sampler;
 
+   /* Proven from original API NIR, before lowering descriptors to global
+    * addresses. Missing evidence (including native imports) is unsafe. */
+   bool cover_no_physical;
+
    /* Cached summary across all compiled variants of this API shader, set once
     * creation/deserialization finishes and updated monotonically if a late
     * sample-count variant is built. False on synthetic test structs so
     * hk_cmd_bind_graphics_shader() falls back to scanning variants. */
-   /* Proven from original API NIR, before lowering descriptors to global
-    * addresses. Missing evidence (including native imports) is unsafe. */
-   bool cover_no_physical;
    bool variant_flags_valid;
    bool any_variant_writes_external_memory;
    bool any_variant_uses_storage_images;

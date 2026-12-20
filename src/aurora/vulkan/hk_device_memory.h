@@ -88,6 +88,7 @@ struct hk_device_memory {
    uint64_t cover_size;
    /* Sticky across all buffer lifetimes on this allocation. */
    bool cover_gpu_written;
+   bool cover_unsupported_usage;
    bool cover_bda;
    bool cover_mapped; /* Atomic. The application mapping itself can move. */
 

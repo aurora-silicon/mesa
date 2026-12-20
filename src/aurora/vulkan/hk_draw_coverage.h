@@ -12,9 +12,10 @@
 static inline const char *
 hk_cover_input_miss(const struct hk_device_memory *mem)
 {
-   if (p_atomic_read(&mem->cover_gpu_written) ||
-       p_atomic_read(&mem->has_image_binding))
-      return "gpu_written";
+   if (p_atomic_read(&mem->cover_gpu_written))
+      return p_atomic_read(&mem->cover_unsupported_usage) ? "usage" : "gpu_written";
+   if (p_atomic_read(&mem->has_image_binding))
+      return "image_alias";
    if (p_atomic_read(&mem->cover_bda)) {
       const struct hk_device *dev = (const struct hk_device *)mem->vk.base.device;
       if (!dev || p_atomic_read(&dev->cover_physical_writes))
@@ -64,6 +65,22 @@ hk_cover_bind(struct hk_device *dev, struct hk_cover_input *input,
    }
    simple_mtx_unlock(&dev->image_va_binds_lock);
    return miss;
+}
+
+/* A push layout need not survive recording. Keep the offset the shader
+ * was compiled to read (+1, reserving zero for an unknown binding). */
+static inline uint16_t
+hk_cover_push_ubo(const struct hk_descriptor_set_layout *layout, unsigned binding)
+{
+   if (!(layout->vk.flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) ||
+       binding >= layout->binding_count)
+      return 0;
+   const struct hk_descriptor_set_binding_layout *b = &layout->binding[binding];
+   if (b->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || b->array_size != 1 ||
+       b->flags || b->stride != sizeof(struct hk_buffer_address) ||
+       b->offset >= UINT16_MAX)
+      return 0;
+   return b->offset + 1;
 }
 
 static inline const char *
@@ -124,9 +141,9 @@ hk_cover_bind_matrix(struct hk_device *dev, struct hk_cover_input *input,
    if (addr.sparse_map_page || p.offset > addr.size || addr.size - p.offset < 64 ||
        (addr.base_addr & 3))
       return "bounds";
-   const char *miss = hk_cover_bind(dev, input,
-      (struct hk_addr_range){addr.base_addr, addr.size},
-      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, original);
+   const char *miss =
+      hk_cover_bind(dev, input, (struct hk_addr_range){addr.base_addr, addr.size},
+                    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, original);
    if (!miss) {
       input->offset += p.offset;
       input->size = 64;
@@ -297,8 +314,9 @@ hk_cover_background(const struct hk_cs *cs, bool inputs_ready, const char **miss
 {
    const struct hk_cover_draw *d = &cs->cover_draw;
    if (unlikely(d->bg.usc)) {
-      *miss = !inputs_ready ? "dependency" : cs->m5_continued_pass ? "continued"
-                                                               : hk_cover_evaluate(d);
+      *miss = !inputs_ready ? "dependency"
+              : cs->m5_continued_pass ? "continued"
+                                      : hk_cover_evaluate(d);
       if (!*miss)
          return &d->bg;
    }

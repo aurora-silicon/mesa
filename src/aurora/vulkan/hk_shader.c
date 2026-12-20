@@ -16,6 +16,7 @@
 #include "hk_nir_match_pointwise_clamp.h"
 #include "hk_nir_opt_ordered_tile_reduction.h"
 #include "hk_buffer.h"
+#include "hk_draw_coverage.h"
 #include "hk_frame_anatomy.h"
 #include "hk_agx3_ioto_program_core.h"
 #include "hk_nir_lower_gs.h"
@@ -24064,24 +24065,12 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          shader->info.vs.covers_clip_mask = vs_cover.mask;
          shader->info.vs.covers_clip_winding = vs_cover.winding;
          shader->info.vs.position = vs_cover.position;
-         /* The application's push layout need not survive recording. Keep
-          * the exact offset the shader was compiled to read, never a pointer. */
          struct hk_vs_position *pos = &shader->info.vs.position;
          if (pos->matrix && pos->set < info->set_layout_count &&
-             info->set_layouts[pos->set]) {
-            const struct hk_descriptor_set_layout *layout =
-               vk_to_hk_descriptor_set_layout(info->set_layouts[pos->set]);
-            if ((layout->vk.flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) &&
-                pos->binding < layout->binding_count) {
-               const struct hk_descriptor_set_binding_layout *b =
-                  &layout->binding[pos->binding];
-               if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
-                   b->array_size == 1 && !b->flags &&
-                   b->stride == sizeof(struct hk_buffer_address) &&
-                   b->offset < UINT16_MAX)
-                  pos->push_ubo = b->offset + 1;
-            }
-         }
+             info->set_layouts[pos->set])
+            pos->push_ubo = hk_cover_push_ubo(
+               vk_to_hk_descriptor_set_layout(info->set_layouts[pos->set]),
+               pos->binding);
          if (hw && may_need_compute && !sw_variant) {
             sw_variant = hk_vertex_scratch_needs_compute(&dev->dev, shader);
             if (!sw_variant) {

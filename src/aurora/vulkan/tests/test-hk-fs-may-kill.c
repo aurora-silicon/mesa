@@ -779,7 +779,8 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    layout->binding[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
    layout->binding[0].offset = 16;
    layout->non_variable_descriptor_buffer_size = 32;
-   p.push_ubo = 17;
+   p.push_ubo = hk_cover_push_ubo(layout, p.binding);
+   CHECK(p.push_ubo == 17);
    VkDescriptorBufferInfo bi = {.buffer = hk_buffer_to_handle(&buffers[2]),
                                 .range = 64};
    VkWriteDescriptorSet write = {
@@ -800,16 +801,36 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
       CHECK(!hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
       CHECK((hk_cover_evaluate(&d) == NULL) == (i == 0));
    }
-   /* A later storage alias or physical-pointer shader vetoes an already
-    * recorded draw. A BDA usage flag and a query alone do not. */
+   /* The descriptor was snapped at recording, the matrix is read at
+    * submission. A later write through another binding vetoes the draw. */
+   memcpy(slab.matrices[2], mat, 64);
+   CHECK(!hk_cover_evaluate(&d));
+   mem.has_image_binding = true;
+   CHECK(!strcmp(hk_cover_evaluate(&d), "image_alias"));
+   mem.has_image_binding = false;
    dev->cover_physical_writes = true;
-   CHECK(!strcmp(hk_cover_evaluate(&cs.cover_draw), "bda"));
+   CHECK(!strcmp(hk_cover_evaluate(&d), "bda"));
    dev->cover_physical_writes = false;
-   CHECK(!strcmp(hk_cover_evaluate(&cs.cover_draw), "coverage"));
-   layout->binding[0].type = write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+   CHECK(!hk_cover_evaluate(&d));
+   layout->binding[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+   write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+   CHECK(!hk_cover_push_ubo(layout, p.binding));
    hk_CmdPushDescriptorSet2KHR(cb, &pi);
    CHECK(mem.cover_gpu_written);
-   CHECK(!strcmp(hk_cover_evaluate(&cs.cover_draw), "gpu_written"));
+   CHECK(!strcmp(hk_cover_evaluate(&d), "gpu_written"));
+
+   struct hk_buffer alias = {
+      .vk.base.type = VK_OBJECT_TYPE_BUFFER, .vk.size = 64,
+      .vk.usage = VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
+   };
+   const VkBindBufferMemoryInfo alias_bind = {
+      .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+      .buffer = hk_buffer_to_handle(&alias),
+      .memory = hk_device_memory_to_handle(&mem), .memoryOffset = 256,
+   };
+   CHECK(hk_BindBufferMemory2(hk_device_to_handle(dev), 1, &alias_bind) == VK_SUCCESS);
+   hk_sync_note_buffer_destroy(dev, &alias);
+   CHECK(!strcmp(hk_cover_evaluate(&d), "usage"));
 
    desc->push[0] = NULL;
    desc->sets[0] = NULL;

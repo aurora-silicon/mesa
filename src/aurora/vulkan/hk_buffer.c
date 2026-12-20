@@ -879,20 +879,24 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
                                        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
    const VkBufferUsageFlags2 usage = buffer->vk.usage;
-   /* Storage descriptors written by the API are tracked at creation, before
-    * copies, pushes or late updates can expose them. Descriptor buffers and
-    * AS scratch can bypass those writes entirely. */
    if (!buffer->va_bind_tracked || buffer->vk.create_flags ||
-       !usage || (usage & ~allowed) ||
-       ((usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) &&
-        (dev->vk.enabled_features.descriptorBuffer ||
-         dev->vk.enabled_features.accelerationStructure)) ||
        !mem->bo || !mem->bo->va || !mem->vk.size ||
        mem->vk.size > mem->bo->size || offset > mem->vk.size ||
        buffer->vk.size > mem->vk.size - offset ||
        hk_device_memory_addr(mem) > UINT64_MAX - mem->vk.size) {
       hk_cover_note_write(mem);
       return;
+   }
+   /* Storage descriptors written by the API are tracked at creation, before
+    * copies, pushes or late updates can expose them. Descriptor buffers and
+    * AS scratch can bypass those writes entirely. Keep unsafe slabs in the
+    * lookup so the profiler can distinguish usage from mapping failures. */
+   if (!usage || (usage & ~allowed) ||
+       ((usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) &&
+        (dev->vk.enabled_features.descriptorBuffer ||
+         dev->vk.enabled_features.accelerationStructure))) {
+      p_atomic_set(&mem->cover_unsupported_usage, true);
+      hk_cover_note_write(mem);
    }
    if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)
       p_atomic_set(&mem->cover_bda, true);

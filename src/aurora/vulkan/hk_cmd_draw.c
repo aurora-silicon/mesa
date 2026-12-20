@@ -31474,6 +31474,9 @@ hk_CmdBindTransformFeedbackBuffers2EXT(
    struct hk_graphics_state *gfx = &cmd->state.gfx;
 
    hk_cmd_mark_gfx_used(cmd);
+   /* Address-only XFB bindings have no VkBuffer destination to latch. */
+   if (bindingCount)
+      p_atomic_set(&dev->cover_physical_writes, true);
    for (uint32_t i = 0; i < bindingCount; i++) {
       gfx->xfb[firstBinding + i] =
          hk_address_command_range(dev, &pBindingInfos[i].addressRange,
@@ -31519,6 +31522,10 @@ hk_CmdEndTransformFeedback2EXT(
    uint64_t addrs[MAX_XFB_BUFFERS];
    hk_xfb_counter_range_addrs(firstCounterRange, counterRangeCount,
                               pCounterInfos, addrs);
+   if (pCounterInfos && counterRangeCount) {
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+      p_atomic_set(&hk_cmd_buffer_device(cmd)->cover_physical_writes, true);
+   }
    hk_begin_end_xfb(commandBuffer, firstCounterRange, counterRangeCount, addrs,
                     false);
 }
