@@ -16145,9 +16145,16 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
     * buffers an earlier submission packed (hk_render_pack_runs()). */
    struct vk_queue_submit rendered;
    struct vk_queue_submit *original = submit;
-   const bool did_rpack =
+   const bool may_rpack =
       (submit_flags & HK_CMD_SUBMIT_HAS_VDM) &&
-      hk_render_pack_runs(dev, queue, submit, &rendered);
+      (submit->command_buffer_count >= 2 ||
+       (submit->command_buffer_count == 1 &&
+        (((const struct hk_cmd_buffer *)submit->command_buffers[0])
+            ->render_pack.linked != 0 ||
+         ((const struct hk_cmd_buffer *)submit->command_buffers[0])
+            ->render_pack.has_rebased_tables)));
+   const bool did_rpack =
+      may_rpack && hk_render_pack_runs(dev, queue, submit, &rendered);
    if (did_rpack)
       submit = &rendered;
    struct agx_bo *rpack_bos[2];
