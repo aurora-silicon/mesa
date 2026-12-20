@@ -42,6 +42,7 @@
 #include "agx_vdm_stream_terminate_core.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
+#include "hk_draw_coverage.h"
 #include "hk_native_vertex_template.h"
 #include "hk_frame_anatomy.h"
 #include "hk_g16_host_use.h"
@@ -4352,6 +4353,8 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    VkRenderingAttachmentInfo atts[HK_MAX_RTS], bg_atts[HK_MAX_RTS];
    uint8_t elide = 0, covered = 0;
+   const uint8_t candidate = !cs->m5_continued_pass && !incomplete_render_area
+                                ? cs->cover_draw.mask : 0;
    for (uint32_t i = 0; i < render->color_att_count; ++i) {
       const struct hk_attachment *att = &render->color_att[i];
       if ((att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
@@ -4384,7 +4387,7 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          bg_atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
          elide |= BITFIELD_BIT(i);
       } else if (att->iview && att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
-                 (render->color_covered & BITFIELD_BIT(i))) {
+                 ((render->color_covered | candidate) & BITFIELD_BIT(i))) {
          /* The first draw overwrites every sample before anything reads
           * it (hk_g17p_note_first_draw()): start the tile cleared instead of
           * loading it. The stores, and the partial render's reload of what
@@ -4393,7 +4396,9 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          covered |= BITFIELD_BIT(i);
       }
    }
-   if (!elide && !covered)
+   /* A deferred decision changes only the main background. Do not couple
+    * it to dropping a store or rebuilding a partial-render program. */
+   if ((!elide && !covered) || (candidate && elide))
       return;
 
    const VkRenderingInfo info = {
@@ -4408,6 +4413,13 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    bg_info.pColorAttachments = bg_atts;
    const struct hk_bg_eot bg_main = hk_build_bg_eot(
       cmd, &bg_info, false, false, incomplete_render_area, NULL);
+   if (candidate) {
+      if (!vk_command_buffer_has_error(&cmd->vk) && bg_main.usc) {
+         cs->cover_draw.mask = covered;
+         cs->cover_draw.bg = bg_main;
+      }
+      return;
+   }
    if (direct_resolve || !elide) {
       /* Covered attachments only: the end-of-tile programs and partial-render
        * reload stay as they are. */
@@ -4441,7 +4453,7 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
               "covered attachments 0x%x", elide, covered);
 }
 
-/* G17P/M5: a pass whose first draw is a direct, non-indexed draw of a
+/* G17P/M5: a pass whose first draw is a direct draw of a
  * fullscreen triangle (3 vertices) or convex quad (4-vertex strip/fan or
  * 6-vertex list) proven to cover the clip-space square
  * (hk_vs_analyze_coverage()), under a viewport and scissor that cover the
@@ -4470,7 +4482,7 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        cs != render->zls_first_cs || cs->stats.cmds || cs->m5_continued_pass ||
        hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
                                        cmd->conditional_meta) ||
-       agx_is_indirect(draw.b) || draw.indexed || draw.b.count[1] == 0 ||
+       agx_is_indirect(draw.b) || draw.b.count[1] == 0 ||
        render->view_mask || render->layer_count > 1 ||
        gfx->shaders[MESA_SHADER_GEOMETRY] ||
        gfx->shaders[MESA_SHADER_TESS_EVAL] || gfx->shaders[MESA_SHADER_MESH])
@@ -4482,21 +4494,24 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
 
    const uint8_t cover_mask = vs->info.vs.covers_clip_mask;
-   if (!(cover_mask & HK_VS_COVER_SHAPES_MASK))
-      return;
-   if (draw.start && draw.start_instance) {
-      if (!(cover_mask & HK_VS_COVER_INDEP_BOTH_BIT))
+   const bool buffered = vs->info.vs.position.components != 0;
+   if (!buffered) {
+      if (draw.indexed || !(cover_mask & HK_VS_COVER_SHAPES_MASK))
          return;
-   } else if (draw.start && !(cover_mask & HK_VS_COVER_INDEP_FIRST_VERTEX_BIT)) {
-      return;
-   } else if (draw.start_instance &&
-              !(cover_mask & HK_VS_COVER_INDEP_FIRST_INSTANCE_BIT)) {
-      return;
+      if (draw.start && draw.start_instance) {
+         if (!(cover_mask & HK_VS_COVER_INDEP_BOTH_BIT))
+            return;
+      } else if (draw.start && !(cover_mask & HK_VS_COVER_INDEP_FIRST_VERTEX_BIT)) {
+         return;
+      } else if (draw.start_instance &&
+                 !(cover_mask & HK_VS_COVER_INDEP_FIRST_INSTANCE_BIT)) {
+         return;
+      }
+      if ((cover_mask & HK_VS_COVER_Z_NEG_ONE_OR_CLAMP_BIT) &&
+          !dyn->vp.depth_clip_negative_one_to_one &&
+          vk_rasterization_state_depth_clip_enable(&dyn->rs))
+         return;
    }
-   if ((cover_mask & HK_VS_COVER_Z_NEG_ONE_OR_CLAMP_BIT) &&
-       !dyn->vp.depth_clip_negative_one_to_one &&
-       vk_rasterization_state_depth_clip_enable(&dyn->rs))
-      return;
 
    const VkPrimitiveTopology topology = dyn->ia.primitive_topology;
    const uint32_t vcount = draw.b.count[0];
@@ -4514,7 +4529,7 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    } else {
       return;
    }
-   if (!(cover_mask & BITFIELD_BIT(shape)))
+   if (!buffered && !(cover_mask & BITFIELD_BIT(shape)))
       return;
 
    const unsigned samples = MAX2(dyn->ms.rasterization_samples, 1);
@@ -4555,20 +4570,18 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        (int64_t)sc->offset.y + sc->extent.height < ay1)
       return;
 
+   enum hk_vs_cover_winding required = HK_VS_COVER_WINDING_MIXED;
    if (dyn->rs.cull_mode != VK_CULL_MODE_NONE) {
-      const enum hk_vs_cover_winding winding =
-         (vs->info.vs.covers_clip_winding >> (2 * shape)) & 0x3;
-      if (winding == HK_VS_COVER_WINDING_MIXED || vp->width == 0.0f ||
-          vp->height == 0.0f)
+      if (vp->width == 0.0f || vp->height == 0.0f)
          return;
-      /* Vulkan framebuffer area has the sign of clip-space cross multiplied
-       * by (vp->width * vp->height); positive framebuffer cross is CW. */
-      const bool is_cw =
-         (winding == HK_VS_COVER_WINDING_CW) ^ ((vp->width * vp->height) < 0.0f);
-      const bool is_front =
-         is_cw == (dyn->rs.front_face == VK_FRONT_FACE_CLOCKWISE);
-      if (is_front ? (dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT)
-                   : (dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT))
+      /* A positive framebuffer cross is CW. Reverse for a flipped viewport
+       * and again if only the back faces survive. */
+      bool cw = (dyn->rs.front_face == VK_FRONT_FACE_CLOCKWISE) ^
+                ((vp->width * vp->height) < 0.0f) ^
+                (dyn->rs.cull_mode == VK_CULL_MODE_FRONT_BIT);
+      required = cw ? HK_VS_COVER_WINDING_CW : HK_VS_COVER_WINDING_CCW;
+      if (!buffered &&
+          ((vs->info.vs.covers_clip_winding >> (2 * shape)) & 3) != required)
          return;
    }
 
@@ -4586,6 +4599,12 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if ((dyn->cb.attachments[i].write_mask & BITFIELD_MASK(channels)) ==
           BITFIELD_MASK(channels))
          covered |= BITFIELD_BIT(i);
+   }
+   if (buffered) {
+      if (covered && hk_cover_record(cmd, &cs->cover_draw, vs->info.vs.position,
+                                     draw, shape, required))
+         cs->cover_draw.mask = covered;
+      return;
    }
    render->color_covered = covered;
    if (render->cr.whole_attachments &&
@@ -5936,6 +5955,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    /* EndRendering may also have dropped untouched colour attachments from
     * the tile programs (hk_g17p_elide_untouched_color()). */
    cs->cr.bg = prev->cr.bg;
+   cs->cover_draw = (struct hk_cover_draw){0};
    cs->cr.eot.partial = prev->cr.eot.partial;
    /* EndRendering may have elided untouched depth/stencil planes or replaced
     * the forced intermediate stores with the final store operations. A later

@@ -986,6 +986,25 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
             agx_aurora_cache_mapping(dev->dev.aurora_v2, mem->bo->flags);
          if (!(mem->bo->flags &
                (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))) {
+            if (mem->dedicated_buffer == hk_buffer_to_handle(buffer) &&
+                !pBindInfos[i].memoryOffset && !buffer->vk.create_flags &&
+                buffer->vk.size && buffer->vk.size <= mem->vk.size &&
+                buffer->vk.size <= mem->bo->size &&
+                dev->dev.ops.bo_mmap_independent) {
+               const struct hk_physical_device *pdev = hk_device_physical(dev);
+               if (mem->vk.memory_type_index < pdev->mem_type_count &&
+                   hk_cover_input_allowed(
+                      mem, pdev->mem_types[mem->vk.memory_type_index].propertyFlags,
+                      buffer->vk.usage)) {
+                  mem->cover_size = buffer->vk.size;
+                  mem->cover_usage = buffer->vk.usage;
+                  simple_mtx_lock(&dev->image_va_binds_lock);
+                  rb_tree_insert(&dev->cover_inputs, &mem->cover_node,
+                                 hk_cover_input_order);
+                  simple_mtx_unlock(&dev->image_va_binds_lock);
+               }
+            }
+
             buffer->storage_backing_handle = mem->bo->handle;
             buffer->storage_backing_offset = pBindInfos[i].memoryOffset;
             VK_FROM_HANDLE(hk_device, dev_bind, device);

@@ -84,6 +84,11 @@ struct hk_device_memory {
     * be bound to this memory object. */
    VkBuffer dedicated_buffer;
 
+   struct rb_node cover_node;
+   uint64_t cover_size;
+   uint32_t cover_usage;
+   bool cover_mapped; /* Atomic. The application mapping itself can move. */
+
    /* Atomic flags tracking whether an image or buffer has ever been bound to
     * this memory object. has_buffer_binding covers all direct buffer bindings
     * (including TRANSFER_DST-only clear buffers) for sparse VA-alias tracking;
@@ -143,6 +148,44 @@ static inline uint64_t
 hk_device_memory_addr(const struct hk_device_memory *mem)
 {
    return mem->bo->va->addr;
+}
+
+/* Only private, dedicated allocations can rule out a writable alias even
+ * after recording. A usage allowlist excludes all transfer, storage, query,
+ * XFB, device-address and future write paths, across all queues. */
+static inline bool
+hk_cover_input_allowed(const struct hk_device_memory *mem,
+                       VkMemoryPropertyFlags flags, VkBufferUsageFlags2 usage)
+{
+   const VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   const VkBufferUsageFlags2 allowed = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+   return usage && !(usage & ~allowed) && (flags & coherent) == coherent &&
+          mem->dedicated_buffer && !mem->vk.alloc_flags &&
+          !mem->vk.import_handle_type && !mem->vk.export_handle_types &&
+          !mem->vk.host_ptr && !mem->alias_fd && !mem->alias_import &&
+          !(mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR |
+                              AGX_BO_GPU_CACHED | AGX_BO_READONLY));
+}
+
+static inline int
+hk_cover_input_compare(const struct rb_node *node, const void *key)
+{
+   const struct hk_device_memory *mem =
+      rb_node_data(struct hk_device_memory, node, cover_node);
+   const uint64_t addr = *(const uint64_t *)key;
+   const uint64_t base = hk_device_memory_addr(mem);
+   return addr < base ? -1 : (addr - base >= mem->cover_size);
+}
+
+static inline int
+hk_cover_input_order(const struct rb_node *a, const struct rb_node *b)
+{
+   const uint64_t addr = hk_device_memory_addr(
+      rb_node_data(struct hk_device_memory, b, cover_node));
+   return hk_cover_input_compare(a, &addr);
 }
 
 void *hk_device_memory_copy_map(struct hk_device_memory *mem);

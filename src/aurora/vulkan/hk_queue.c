@@ -26,6 +26,7 @@
 #include "libagx_shaders.h"
 #include "decode.h"
 #include "hk_cmd_buffer.h"
+#include "hk_draw_coverage.h"
 #include "hk_agx3_ioto_program_core.h"
 #include "hk_compute_pair.h"
 #include "hk_compute_pair_interval.h"
@@ -1048,7 +1049,7 @@ hk_apply_zls_depth_only(const struct agx_device *dev, const struct hk_cs *cs,
 
 static bool
 asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
-                       struct drm_asahi_cmd_render *c)
+                       const struct hk_bg_eot *bg, struct drm_asahi_cmd_render *c)
 {
    memset(c, 0, sizeof(*c));
 
@@ -1193,14 +1194,14 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    c->isp_merge_upper_x = fui(tan_60 / c->width_px);
    c->isp_merge_upper_y = fui(tan_60 / c->height_px);
 
-   c->bg.usc = cs->cr.bg.main.usc | 4;
+   c->bg.usc = bg->usc | 4;
    c->eot.usc = cs->cr.eot.main.usc | 4;
    c->partial_bg.usc = cs->cr.bg.partial.usc | 4;
    c->partial_eot.usc = cs->cr.eot.partial.usc | 4;
 
    hk_drm_render_resource_specs_pack(
       &(struct hk_drm_render_resource_specs){
-         .bg = cs->cr.bg.main.rsrc_spec,
+         .bg = bg->rsrc_spec,
          .eot = cs->cr.eot.main.rsrc_spec,
          .partial_bg = cs->cr.bg.partial.rsrc_spec,
          .partial_eot = cs->cr.eot.partial.rsrc_spec,
@@ -8249,7 +8250,9 @@ check_ts_aliases:
                                          cs->render_resources.size);
             }
             struct drm_asahi_cmd_render_with_prior cmd;
-            if (!asahi_fill_vdm_command(dev, cs, &cmd.legacy)) {
+            const struct hk_bg_eot *bg =
+               hk_cover_background(cs, queue->cover_inputs_ready);
+            if (!asahi_fill_vdm_command(dev, cs, bg, &cmd.legacy)) {
                hk_queue_reset_submit_payload(queue);
                if (unlikely(anatomy))
                   hk_frame_anatomy_end_submit(anatomy, dev, queue,
@@ -8448,7 +8451,7 @@ check_ts_aliases:
                g18_res.fragment_registers_16 =
                   MAX2(g18_res.fragment_registers_16, 1u);
                const struct hk_bg_eot tile_progs[4] = {
-                  cs->cr.bg.main,
+                  *bg,
                   cs->cr.eot.main,
                   cs->cr.bg.partial,
                   cs->cr.eot.partial,
@@ -16840,8 +16843,14 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       (effective_submit == submit) && !submit_has_external_wait;
    queue->waits_known_internal_waits = submit->waits;
    queue->waits_known_internal_wait_count = submit->wait_count;
+   /* The same host-event and semaphore checks that protect lazy twins
+    * exclude late host writes to draw inputs. Keep the original LOAD if
+    * this submission (including any segment) could wait for such a write.
+    * Never patch the recording: simultaneous submissions share it. */
+   queue->cover_inputs_ready = !force_full_lazy_twins && effective_submit == submit;
    VkResult result = queue_submit(dev, queue, effective_submit,
                                   effective_submit_flags, &untouched);
+   queue->cover_inputs_ready = false;
    queue->waits_known_internal_active = false;
    queue->waits_known_internal_waits = NULL;
    queue->waits_known_internal_wait_count = 0;

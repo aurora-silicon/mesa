@@ -116,10 +116,24 @@ enum hk_vs_cover_winding {
    HK_VS_COVER_WINDING_CCW = 2, /* clip-space signed area < 0 */
 };
 
+struct hk_vs_position {
+   uint8_t components; /* 0 if unknown, otherwise 2..4 consecutive floats */
+   uint8_t attrib;
+   bool matrix;
+   bool row_major;
+   uint16_t set, binding;
+   uint32_t offset;
+};
+
 struct hk_vs_cover_info {
+   struct hk_vs_position position;
    uint8_t mask;    /* enum hk_vs_cover_mask */
    uint8_t winding; /* 2 bits per hk_vs_cover_shape: enum hk_vs_cover_winding */
 };
+
+struct hk_vs_position hk_vs_match_position(nir_shader *s);
+bool hk_vs_buffer_coverage(const float pos[6][4], enum hk_vs_cover_shape shape,
+                           enum hk_vs_cover_winding *winding);
 
 struct hk_shader_info {
    union {
@@ -145,11 +159,10 @@ struct hk_shader_info {
           * when no vertex binding uses VK_VERTEX_INPUT_RATE_INSTANCE. */
          bool instance_index_only;
          /* Detailed clip-space coverage shapes, independence flags and
-          * per-shape clip-space winding (struct hk_vs_cover_info). Packed into
-          * the trailing padding bytes to preserve hk_shader_info layout. */
+          * per-shape clip-space winding (struct hk_vs_cover_info). */
          uint8_t covers_clip_mask;
          uint8_t covers_clip_winding;
-         uint8_t _pad;
+         struct hk_vs_position position;
       } vs;
 
       struct {

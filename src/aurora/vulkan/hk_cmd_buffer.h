@@ -2701,6 +2701,22 @@ struct hk_dbias_scissor_site {
    uint16_t depth_bias;
 };
 
+struct hk_cover_input {
+   struct hk_device_memory *mem;
+   uint64_t offset;
+   uint32_t size;
+};
+
+struct hk_cover_draw {
+   struct hk_cover_input vertex, index, matrix;
+   uint32_t first, stride, offset;
+   int32_t bias;
+   uint8_t shape, required, count, index_size, width, components;
+   bool row_major;
+   uint8_t mask;
+   struct hk_bg_eot bg;
+};
+
 struct hk_cs {
    struct list_head node;
 
@@ -3202,6 +3218,8 @@ struct hk_cs {
    uint32_t anatomy_ridx[HK_ROBUST_IDX_REASON_COUNT];
    /* Colour attachments whose load the first draw made unnecessary. */
    uint8_t anatomy_covered;
+   /* Optional alternative to cr.bg.main, selected separately on each submit. */
+   struct hk_cover_draw cover_draw;
    /* Frame anatomy profiler only, M5: draws by the latched fragment pass type
     * (opaque, translucent, punch-through, translucent punch-through), and
     * draws with triangle merging disabled, with depth writes, and with a

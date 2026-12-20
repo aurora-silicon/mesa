@@ -782,9 +782,13 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
    if (cs->cr.depth.buffer || cs->cr.stencil.buffer)
       HK_FA_APPEND(" zls=%ux%u", cs->cr.zls_width, cs->cr.zls_height);
 
+   const bool buffered = cs->cover_draw.bg.usc &&
+                         c->bg.usc == (cs->cover_draw.bg.usc | 4);
+   const struct hk_bg_eot *main_bg =
+      buffered ? &cs->cover_draw.bg : &cs->cr.bg.main;
    for (unsigned rt = 0; rt < HK_MAX_RTS; ++rt) {
       const enum pipe_format fmt = cs->tib.logical_format[rt];
-      const uint8_t bg = cs->cr.bg.main.anatomy_ops[rt];
+      const uint8_t bg = main_bg->anatomy_ops[rt];
       const uint8_t eot = cs->cr.eot.main.anatomy_ops[rt];
       if (fmt == PIPE_FORMAT_NONE && !(bg & HK_FA_OP_PRESENT))
          continue;
@@ -847,7 +851,10 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       HK_FA_APPEND(" vs_other=%u", cs->anatomy_vs_other);
    if (rec->end_copies)
       HK_FA_APPEND(" ec=%u", rec->end_copies);
-   if (cs->anatomy_covered)
+   if (buffered)
+      HK_FA_APPEND(" cov=%x input=%s", cs->cover_draw.mask,
+                   cs->cover_draw.matrix.mem ? "mat4" : "vbo");
+   else if (cs->anatomy_covered)
       HK_FA_APPEND(" cov=%x", cs->anatomy_covered);
    if (cs->anatomy_republish)
       HK_FA_APPEND(" st=r%u:v%u:n%u:p%u", cs->anatomy_republish,

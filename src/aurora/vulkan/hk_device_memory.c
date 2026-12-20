@@ -878,6 +878,12 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    if (mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED))
       hk_remove_ext_bo(dev, mem->bo);
 
+   if (mem->cover_size) {
+      simple_mtx_lock(&dev->image_va_binds_lock);
+      rb_tree_remove(&dev->cover_inputs, &mem->cover_node);
+      simple_mtx_unlock(&dev->image_va_binds_lock);
+   }
+
    /* Freeing a mapped memory object unmaps it. The shared mapping goes with
     * the BO; an owned one belongs to this object alone. */
    if (dev->host_qcopy_enabled && mem->copy_map &&
@@ -1020,6 +1026,7 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
    }
 
    assert(!fixed_addr || mem->map == fixed_addr);
+   p_atomic_set(&mem->cover_mapped, true);
    *ppData = mem->map + offset;
 
    return VK_SUCCESS;
@@ -1034,6 +1041,7 @@ hk_UnmapMemory2KHR(VkDevice device,
    if (mem == NULL)
       return VK_SUCCESS;
 
+   p_atomic_set(&mem->cover_mapped, false);
    if (mem->map_owned) {
       if (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) {
          VK_FROM_HANDLE(hk_device, dev, device);

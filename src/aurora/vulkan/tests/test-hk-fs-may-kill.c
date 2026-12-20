@@ -475,6 +475,248 @@ check_depth_only_variant(struct hk_device *dev, struct hk_cmd_buffer *cmd,
    }
 }
 
+static struct hk_vs_position
+matrix_position(bool bad_column)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "instance matrix");
+   nir_def *v = nir_load_input(&b, 3, 32, nir_imm_int(&b, 0),
+                               .io_semantics = {.location = VERT_ATTRIB_GENERIC0,
+                                                .num_slots = 1},
+                               .dest_type = nir_type_float32);
+   nir_def *idx = nir_vulkan_resource_index(
+      &b, 4, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+      .desc_type = nir_descriptor_type_uniform_buffer,
+      .resource_type = nir_resource_type_uniform_buffer);
+   nir_def *addr = nir_load_vulkan_descriptor(
+      &b, 4, 32, idx, .desc_type = nir_descriptor_type_uniform_buffer);
+   const struct glsl_type *columns = glsl_array_type(glsl_vec4_type(), 4, 16);
+   nir_deref_instr *array = nir_build_deref_cast(
+      &b, addr, nir_var_mem_ubo, glsl_array_type(columns, 8, 64), 0);
+   nir_deref_instr *mat = nir_build_deref_array(&b, array, nir_load_instance_id(&b));
+   nir_def *pos = nir_load_deref(&b, nir_build_deref_array_imm(&b, mat, 3));
+   for (unsigned c = 0; c < 3; ++c) {
+      nir_def *col = nir_load_deref(
+         &b, nir_build_deref_array_imm(&b, mat, bad_column && c == 1 ? 0 : c));
+      pos = nir_ffma(&b, col, nir_channel(&b, v, c), pos);
+   }
+   nir_store_output(&b, pos, nir_imm_int(&b, 0), .write_mask = 0xf,
+                    .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
+                    .src_type = nir_type_float32);
+   struct hk_vs_position p = hk_vs_match_position(b.shader);
+   ralloc_free(b.shader);
+   return p;
+}
+
+static void
+check_buffered_draws(struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct hk_api_shader *saved = gfx->shaders[MESA_SHADER_VERTEX];
+   const void *saved_cs = gfx->render.zls_first_cs;
+   struct vk_vertex_input_state vi = {
+      .attributes_valid = 1, .bindings_valid = 1,
+      .attributes[0].format = VK_FORMAT_R32G32B32A32_SFLOAT,
+   };
+   dyn->vi = &vi;
+   dyn->vi_binding_strides[0] = 16;
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "passthrough position");
+   nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in,
+                                           glsl_vec4_type(), "vertex");
+   in->data.location = VERT_ATTRIB_GENERIC0;
+   nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                            glsl_vec4_type(), "position");
+   pos->data.location = VARYING_SLOT_POS;
+   nir_store_var(&b, pos, nir_load_var(&b, in), 0xf);
+   struct hk_api_shader *vs = compile(dev, &b);
+   gfx->shaders[MESA_SHADER_VERTEX] = vs;
+   struct hk_vs_position p = hk_bound_hw_vs(gfx)->info.vs.position;
+   CHECK(p.components == 4 && p.attrib == 0 && !p.matrix);
+
+   float vertices[][4] = {
+      {-1, -1, 0, 1}, {1, -1, 0, 1}, {-1, 1, 0, 1}, {1, 1, 0, 1},
+      {-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1},
+      {-1, -1, 0, 1}, {1, -1, 0, 1}, {-1, 1, 0, 1},
+      {-1, 1, 0, 1}, {1, -1, 0, 1}, {1, 1, 0, 1},
+   };
+   uint16_t i16[] = {0, 1, 2, 3, 3, 2, 4};
+   uint32_t i32[] = {0, 1, 2, 3, 3, 2, 4};
+   float mat[16] = {[0] = 1, [5] = 1, [10] = 1, [15] = 1};
+   struct agx_va va[] = {{.addr = 0x10000}, {.addr = 0x20000}, {.addr = 0x30000}};
+   struct agx_bo bo[3] = {0};
+   struct hk_device_memory mem[] = {
+      {.copy_map = vertices, .cover_size = sizeof(vertices),
+       .cover_usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
+      {.copy_map = i16, .cover_size = sizeof(i32),
+       .cover_usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT},
+      {.copy_map = mat, .cover_size = sizeof(mat),
+       .cover_usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT},
+   };
+   simple_mtx_init(&dev->image_va_binds_lock, mtx_plain);
+   const VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   for (unsigned i = 0; i < ARRAY_SIZE(mem); ++i) {
+      bo[i].va = &va[i];
+      bo[i].size = mem[i].cover_size;
+      mem[i].bo = &bo[i];
+      mem[i].cover_mapped = true;
+      CHECK(!hk_cover_input_allowed(&mem[i], coherent, mem[i].cover_usage));
+      mem[i].dedicated_buffer = (VkBuffer)(uintptr_t)1;
+      CHECK(hk_cover_input_allowed(&mem[i], coherent, mem[i].cover_usage));
+      CHECK(!hk_cover_input_allowed(&mem[i], VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                                    mem[i].cover_usage));
+      CHECK(!hk_cover_input_allowed(&mem[i], 0, mem[i].cover_usage));
+      CHECK(!hk_cover_input_allowed(&mem[i], coherent, mem[i].cover_usage |
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+      CHECK(!hk_cover_input_allowed(&mem[i], coherent, mem[i].cover_usage |
+                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT));
+      rb_tree_insert(&dev->cover_inputs, &mem[i].cover_node, hk_cover_input_order);
+   }
+   gfx->vb[0] = (struct hk_addr_range){va[0].addr, sizeof(vertices)};
+   struct hk_cs cs = {.type = HK_CS_VDM};
+   gfx->render.zls_first_cs = &cs;
+   gfx->render.color_written = 1;
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+   struct agx_draw strip = {.b = agx_3d(4, 1, 1)};
+   hk_g17p_note_first_draw(cmd, &cs, strip);
+   CHECK(!gfx->render.color_covered && cs.cover_draw.mask == 1);
+   hk_g17p_elide_untouched_color(cmd, &cs);
+   CHECK(cs.cover_draw.bg.usc && background_op == AGX_BG_CLEAR);
+   CHECK(hk_cover_background(&cs, false) == &cs.cr.bg.main);
+   cs.m5_continued_pass = true;
+   CHECK(hk_cover_background(&cs, true) == &cs.cr.bg.main);
+   cs.m5_continued_pass = false;
+   CHECK(hk_cover_background(&cs, true) == &cs.cover_draw.bg);
+   /* The same recording must reload after a host edit or unmap. */
+   vertices[3][0] = 0.5f;
+   CHECK(hk_cover_background(&cs, true) == &cs.cr.bg.main);
+   vertices[3][0] = 1;
+   vertices[3][2] = 2;
+   CHECK(!hk_cover_evaluate(&cs.cover_draw));
+   vertices[3][2] = 0;
+   vertices[3][3] = 0;
+   CHECK(!hk_cover_evaluate(&cs.cover_draw));
+   vertices[3][3] = 1;
+   mem[0].cover_mapped = false;
+   CHECK(!hk_cover_evaluate(&cs.cover_draw));
+   mem[0].cover_mapped = true;
+   struct hk_cover_draw d = cs.cover_draw;
+   d.required = HK_VS_COVER_WINDING_CCW;
+   CHECK(!hk_cover_evaluate(&d));
+   d.required = HK_VS_COVER_WINDING_CW;
+   d.shape = HK_VS_COVER_QUAD4_FAN;
+   CHECK(!hk_cover_evaluate(&d));
+   vertices[2][0] = 1;
+   vertices[3][0] = -1;
+   CHECK(hk_cover_evaluate(&d));
+   vertices[2][0] = -1;
+   vertices[3][0] = 1;
+   d.shape = HK_VS_COVER_TRI3;
+   d.first = 4;
+   d.count = 3;
+   CHECK(hk_cover_evaluate(&d));
+   d.shape = HK_VS_COVER_QUAD6_LIST;
+   d.first = 7;
+   d.count = 6;
+   CHECK(hk_cover_evaluate(&d));
+   d.first++;
+   CHECK(!hk_cover_evaluate(&d));
+
+   for (unsigned i = 0; i < 2; ++i) {
+      mem[1].copy_map = i ? (void *)i32 : (void *)i16;
+      struct agx_draw list = agx_draw_indexed(
+         6, 1, 1, -1, 0, va[1].addr, i ? sizeof(i32) : sizeof(i16),
+         i ? AGX_INDEX_SIZE_U32 : AGX_INDEX_SIZE_U16, false);
+      CHECK(hk_cover_record(cmd, &d, p, list, HK_VS_COVER_QUAD6_LIST, 0));
+      CHECK(hk_cover_evaluate(&d));
+      d.bias = -2;
+      CHECK(!hk_cover_evaluate(&d));
+      list.restart = true;
+      CHECK(!hk_cover_record(cmd, &d, p, list, HK_VS_COVER_QUAD6_LIST, 0));
+      list.restart = false;
+      list.start++;
+      CHECK(!hk_cover_record(cmd, &d, p, list, HK_VS_COVER_QUAD6_LIST, 0));
+   }
+   gfx->vb[0].range++;
+   CHECK(!hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+   gfx->vb[0].range--;
+   vi.attributes[0].format = VK_FORMAT_R32G32B32A32_UINT;
+   CHECK(!hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+   vi.attributes[0].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+   vi.attributes[0].offset = 4;
+   CHECK(!hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+   vi.attributes[0].offset = 0;
+   dyn->vi_binding_strides[0] = 1024;
+   CHECK(hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+   CHECK(!hk_cover_evaluate(&d));
+   dyn->vi_binding_strides[0] = 16;
+
+   p = matrix_position(false);
+   CHECK(p.matrix && !p.row_major && p.components == 3);
+   CHECK(!matrix_position(true).components);
+   struct hk_descriptor_set_layout *layout =
+      calloc(1, sizeof(*layout) + sizeof(layout->binding[0]));
+   CHECK(layout);
+   layout->binding_count = 1;
+   layout->binding[0] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .stride = 16, .array_size = 1,
+   };
+   struct hk_buffer_address addr = {.base_addr = va[2].addr, .size = 64};
+   struct hk_descriptor_set set = {
+      .layout = layout, .mapped_ptr = &addr, .size = sizeof(addr),
+   };
+   gfx->descriptors.sets[0] = &set;
+   CHECK(hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+   CHECK(hk_cover_evaluate(&d));
+   for (unsigned i = 0; i < 4; ++i) {
+      vertices[i][0] = i & 1;
+      vertices[i][1] = i >> 1;
+   }
+   mat[0] = mat[5] = 2;
+   mat[12] = mat[13] = -1;
+   CHECK(hk_cover_evaluate(&d));
+   for (unsigned i = 0; i < 4; ++i) {
+      vertices[i][0] *= 1024;
+      vertices[i][1] *= 512;
+   }
+   mat[0] /= 1024;
+   mat[5] /= 512;
+   CHECK(hk_cover_evaluate(&d));
+   mat[0] *= 0.5f;
+   CHECK(!hk_cover_evaluate(&d));
+   mat[0] *= 2;
+   mat[1] = 1.0f / 1024;
+   CHECK(!hk_cover_evaluate(&d));
+   mat[1] = 0;
+   mem[2].cover_mapped = false;
+   CHECK(!hk_cover_evaluate(&d));
+   mem[2].cover_mapped = true;
+   addr.size--;
+   CHECK(!hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+   addr.size++;
+   set.update_after_bind = true;
+   CHECK(!hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+   set.update_after_bind = false;
+   strip.start_instance = 1;
+   CHECK(!hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+
+   gfx->descriptors.sets[0] = NULL;
+   free(layout);
+   for (unsigned i = 0; i < ARRAY_SIZE(mem); ++i)
+      rb_tree_remove(&dev->cover_inputs, &mem[i].cover_node);
+   simple_mtx_destroy(&dev->image_va_binds_lock);
+   gfx->vb[0] = (struct hk_addr_range){0};
+   gfx->render.zls_first_cs = saved_cs;
+   dyn->vi = NULL;
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   gfx->shaders[MESA_SHADER_VERTEX] = saved;
+   hk_api_shader_destroy(&dev->vk, &vs->vk, &dev->vk.alloc);
+}
+
 static void
 check_chip(enum agx_chip chip, unsigned clusters)
 {
@@ -570,6 +812,8 @@ check_chip(enum agx_chip chip, unsigned clusters)
    gfx->shaders[MESA_SHADER_FRAGMENT] = opaque_fs;
    struct hk_cs stream = {.type = HK_CS_VDM};
    gfx->render.zls_first_cs = &stream;
+
+   check_buffered_draws(cmd);
 
    /* Raw load_vertex_id depends on firstVertex: non-zero start must not cover. */
    gfx->render.first_draw_seen = false;
@@ -702,6 +946,12 @@ check_chip(enum agx_chip chip, unsigned clusters)
          cmd, &stream, (struct agx_draw){.b = agx_3d(4, 1, 1), .start = 8});
       CHECK(gfx->render.color_covered == BITFIELD_BIT(0));
 
+      dyn->rs.cull_mode = VK_CULL_MODE_FRONT_BIT;
+      hk_g17p_note_first_draw(cmd, &stream,
+                              (struct agx_draw){.b = agx_3d(4, 1, 1)});
+      CHECK(!gfx->render.color_covered);
+      dyn->rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+
       /* 3 vertices of a quad strip only draws half the screen: must not cover. */
       gfx->render.first_draw_seen = false;
       hk_g17p_note_first_draw(cmd, &stream,
@@ -744,6 +994,15 @@ check_chip(enum agx_chip chip, unsigned clusters)
       hk_g17p_note_first_draw(cmd, &stream,
                               (struct agx_draw){.b = agx_3d(4, 1, 1)});
       CHECK(gfx->render.color_covered == BITFIELD_BIT(0));
+      dyn->rs.cull_mode = VK_CULL_MODE_FRONT_BIT;
+      dyn->rs.front_face = VK_FRONT_FACE_CLOCKWISE;
+      hk_g17p_note_first_draw(cmd, &stream,
+                              (struct agx_draw){.b = agx_3d(4, 1, 1)});
+      CHECK(!gfx->render.color_covered);
+      dyn->rs.cull_mode = VK_CULL_MODE_NONE;
+      hk_g17p_note_first_draw(cmd, &stream,
+                              (struct agx_draw){.b = agx_3d(3, 1, 1)});
+      CHECK(!gfx->render.color_covered);
       hk_api_shader_destroy(&dev->vk, &fvs->vk, &dev->vk.alloc);
    }
 
