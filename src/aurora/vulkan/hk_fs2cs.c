@@ -519,6 +519,15 @@ hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
    if (!vs || !fs || !vs->fs2cs_nir || !fs->fs2cs_nir)
       return false;
 
+   /* AGX3B lazy storage-image decompression runs in hk_cmd_draw.c via
+    * hk_g17p_storage_flush_dirty_gfx(), which hk_fs2cs_try_defer_draw()
+    * bypasses. Refuse FS2CS when either shader uses storage images so the
+    * draw takes the normal graphics path and flushes any dirty compressed
+    * COLOR_ATTACHMENT | STORAGE targets before imageLoad. */
+   if (dev->g17p_storage_decomp.enabled &&
+       (hk_shader_uses_storage_images(vs) || hk_shader_uses_storage_images(fs)))
+      return false;
+
    unsigned pbe_set = hk_fs2cs_pbe_set(vs, fs);
    if (pbe_set >= HK_MAX_SETS)
       return false;

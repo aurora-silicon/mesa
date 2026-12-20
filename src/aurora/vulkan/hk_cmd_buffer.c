@@ -5489,10 +5489,12 @@ hk_m5_compute_uniform_dma_ranges(
  * reads the memory when it runs, as the loads did. sources may be NULL.
  */
 bool
-hk_g17p_dma_ranges(const struct hk_descriptor_state *desc,
-                   const struct hk_shader *s, uint64_t root_ptr,
-                   struct agx3_ioto_uniform_range *ranges, size_t max_ranges,
-                   size_t *count_io, uint8_t *sources)
+hk_g17p_dma_ranges_with_root(
+   const struct hk_descriptor_state *desc,
+   const struct hk_root_descriptor_table *root_override,
+   const struct hk_shader *s, uint64_t root_ptr,
+   struct agx3_ioto_uniform_range *ranges, size_t max_ranges, size_t *count_io,
+   uint8_t *sources)
 {
    uint8_t ignored_sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    if (!sources)
@@ -5564,7 +5566,7 @@ hk_g17p_dma_ranges(const struct hk_descriptor_state *desc,
          if (!base)
             return false;
       } else {
-         base = desc->root.sets[set];
+         base = root_override ? root_override->sets[set] : desc->root.sets[set];
       }
       /* A set the draw never binds is only read on statically dead paths
        * (reading it is invalid usage); give the launch a mapped zero page
@@ -5597,6 +5599,16 @@ hk_g17p_dma_ranges(const struct hk_descriptor_state *desc,
    }
 
    return true;
+}
+
+bool
+hk_g17p_dma_ranges(const struct hk_descriptor_state *desc,
+                   const struct hk_shader *s, uint64_t root_ptr,
+                   struct agx3_ioto_uniform_range *ranges, size_t max_ranges,
+                   size_t *count_io, uint8_t *sources)
+{
+   return hk_g17p_dma_ranges_with_root(desc, NULL, s, root_ptr, ranges,
+                                       max_ranges, count_io, sources);
 }
 
 static inline bool

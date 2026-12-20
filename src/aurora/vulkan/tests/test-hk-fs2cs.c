@@ -7,13 +7,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "aurora/compiler/agx3_ioto_uniform_program.h"
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/layout/layout.h"
 #include "aurora/compiler/agx_nir.h"
 #include "aurora/lib/agx_tilebuffer.h"
 #include "compiler/nir/nir_builder.h"
 #include "hk_cmd_buffer.h"
+#include "hk_device.h"
 #include "hk_fs2cs.h"
+#include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "util/u_math.h"
 #include "hk-fs2cs-test.h"
@@ -2608,6 +2611,119 @@ check_agx3b_block_store_and_chip_support(void)
       CHECK(c.wg_barriers == 1);
       ralloc_free(cs);
       ralloc_free(fs);
+   }
+
+   /* AGX3B storage-image decompression guard: an FS with read-only
+    * bindless_image_load is eligible for FS2CS NIR capture, so
+    * hk_fs2cs_get_bound_shaders() must refuse fusion whenever
+    * g17p_storage_decomp is enabled and either shader uses storage images
+    * (preventing hk_fs2cs_try_defer_draw() from bypassing
+    * hk_g17p_storage_flush_dirty_gfx()). */
+   {
+      nir_builder fb = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3b_storage_load_fs");
+      nir_def *coord = nir_imm_ivec4(&fb, 0, 0, 0, 0);
+      nir_def *val = nir_bindless_image_load(
+         &fb, 4, 32, nir_imm_int(&fb, 0), coord, nir_imm_int(&fb, 0),
+         nir_imm_int(&fb, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+         .access = ACCESS_NON_WRITEABLE, .dest_type = nir_type_float32);
+      nir_io_semantics out_sem = {
+         .location = FRAG_RESULT_DATA0,
+         .num_slots = 1,
+      };
+      nir_store_output(&fb, val, nir_imm_int(&fb, 0), .io_semantics = out_sem,
+                       .write_mask = 0xf, .src_type = nir_type_float32);
+      nir_shader_gather_info(fb.shader, fb.impl);
+      CHECK(hk_fs2cs_fs_eligible(fb.shader));
+
+      struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+      struct hk_api_shader *vs_api = calloc(1, sizeof(*vs_api));
+      struct hk_api_shader *fs_api = calloc(1, sizeof(*fs_api));
+      CHECK(pdev && dev && cmd && vs_api && fs_api);
+
+      dev->vk.physical = &pdev->vk;
+      cmd->vk.base.device = &dev->vk;
+      vs_api->vk.stage = MESA_SHADER_VERTEX;
+      fs_api->vk.stage = MESA_SHADER_FRAGMENT;
+      vs_api->variants[HK_VS_VARIANT_HW].fs2cs_nir = vs;
+      fs_api->variants[0].fs2cs_nir = fb.shader;
+      cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_api;
+      cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_api;
+
+      struct hk_shader *vs_out = NULL, *fs_out = NULL;
+      dev->g17p_storage_decomp.enabled = true;
+      CHECK(hk_fs2cs_get_bound_shaders(cmd, &vs_out, &fs_out));
+
+      /* FS reading a storage image must be refused while decomp is enabled. */
+      fs_api->variants[0].info.reads_storage_images = true;
+      CHECK(!hk_fs2cs_get_bound_shaders(cmd, &vs_out, &fs_out));
+
+      /* With storage decomp disabled (e.g. M5), the same shader is admitted. */
+      dev->g17p_storage_decomp.enabled = false;
+      CHECK(hk_fs2cs_get_bound_shaders(cmd, &vs_out, &fs_out));
+
+      /* VS reading a storage image must also be refused while enabled. */
+      fs_api->variants[0].info.reads_storage_images = false;
+      vs_api->variants[HK_VS_VARIANT_HW].info.reads_storage_images = true;
+      dev->g17p_storage_decomp.enabled = true;
+      CHECK(!hk_fs2cs_get_bound_shaders(cmd, &vs_out, &fs_out));
+
+      free(fs_api);
+      free(vs_api);
+      free(cmd);
+      free(dev);
+      free(pdev);
+      ralloc_free(fb.shader);
+   }
+
+   /* Native AGX3B uniform DMA range helper with root override: non-4-byte
+    * UBO sizes round up to cover the trailing dword, and pointer spans follow
+    * root_override->sets[]. */
+   {
+      struct hk_descriptor_state desc = {0};
+      struct hk_root_descriptor_table root_override = {0};
+      struct hk_shader s = {0};
+      struct hk_buffer_address ubo = {
+         .base_addr = 0x1000000ULL,
+         .size = 6,
+      };
+      memcpy(&desc.root.dynamic_buffers[0], &ubo, sizeof(ubo));
+      desc.root.sets[1] = 0x2000000ULL;
+      root_override.sets[1] = 0x3000000ULL;
+
+      s.info.agx3_root_uniform = 20;
+      s.b.info.agx3_uniform_dma_count = 2;
+      s.b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+         .source = AGX3_UNIFORM_DMA_BUFFER,
+         .pointer = 20,
+         .descriptor_B = hk_root_descriptor_offset(dynamic_buffers),
+         .offset_B = 0,
+         .dest = 64,
+         .halfs = 6,
+      };
+      s.b.info.agx3_uniform_dma[1] = (struct agx3_uniform_dma_span){
+         .source = AGX3_UNIFORM_DMA_POINTER,
+         .pointer = 20 + 4 + 4 * 1,
+         .offset_B = 16,
+         .dest = 72,
+         .halfs = 4,
+      };
+
+      struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
+      size_t count = 0;
+      CHECK(hk_g17p_dma_ranges_with_root(&desc, &root_override, &s,
+                                         0x4000000ULL, ranges,
+                                         ARRAY_SIZE(ranges), &count, NULL));
+      /* 6-byte UBO rounds up to 8 bytes (4 halfs) from buffer + 2 halfs zero. */
+      CHECK(count == 3);
+      CHECK(ranges[0].start_halfs == 64 && ranges[0].size_halfs == 4 &&
+            ranges[0].address == 0x1000000ULL);
+      CHECK(ranges[1].start_halfs == 68 && ranges[1].size_halfs == 2 &&
+            ranges[1].address == AGX_ZERO_PAGE_ADDRESS);
+      CHECK(ranges[2].start_halfs == 72 && ranges[2].size_halfs == 4 &&
+            ranges[2].address == 0x3000010ULL);
    }
 
    ralloc_free(vs);

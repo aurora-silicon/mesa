@@ -3816,9 +3816,9 @@ hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          count++;
       }
       if (dma_count &&
-          !hk_m5_compute_uniform_dma_ranges_for_bind_point(
-             cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, root_copy, s, root_gpu,
-             ranges, ARRAY_SIZE(ranges), &count))
+          !hk_g17p_dma_ranges_with_root(&cmd->state.gfx.descriptors, root_copy, s,
+                                        root_gpu, ranges, ARRAY_SIZE(ranges),
+                                        &count, NULL))
          return false;
    }
 
