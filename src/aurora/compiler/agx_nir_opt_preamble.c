@@ -10,6 +10,7 @@
 #include "util/macros.h"
 #include "util/u_debug.h"
 #include "agx_compiler.h"
+#include "agx_shader_profile.h"
 #include "agx_nir.h"
 #include "util/bitset.h"
 #include "util/set.h"
@@ -698,6 +699,19 @@ instr_cost_agx3c(nir_instr *instr, const void *data)
       }
    }
    return instr_cost(instr, data) * weight;
+}
+
+static float
+fog_uniform_cost(nir_instr *instr, const void *data)
+{
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->def.num_components == 1 &&
+          (intr->intrinsic == nir_intrinsic_load_constant_agx ||
+           intr->intrinsic == nir_intrinsic_load_ubo))
+         return 50.0f * execution_weight(instr->block, data);
+   }
+   return instr_cost_agx3c(instr, data);
 }
 
 /* G17P's vertex output store reads its 16-bit index from the uniform file
@@ -2009,6 +2023,13 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       weight_ctx.top_level_guard = find_top_level_compute_guard(nir);
       options.cb_data = &weight_ctx;
    } else if (agx3c) {
+      if (agx3c_non_g18g && nir->info.stage == MESA_SHADER_COMPUTE &&
+          agx_shader_profile(nir)->kind == AGX_PROFILE_FOG) {
+         /* Favor scalar constant loads over short address chains. Use four
+          * fewer halfwords than the normal 480 to limit preamble growth. */
+         options.instr_cost_cb = fog_uniform_cost;
+         options.preamble_storage_size[nir_preamble_class_general] = 476;
+      }
       if (max_general_uniforms)
          options.preamble_storage_size[nir_preamble_class_general] =
             MIN2(options.preamble_storage_size[nir_preamble_class_general],

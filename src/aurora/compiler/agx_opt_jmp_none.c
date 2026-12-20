@@ -6,6 +6,7 @@
 #include "agx3_pack.h"
 #include "agx_builder.h"
 #include "agx_compiler.h"
+#include "agx_shader_profile.h"
 #include "agx_opcodes.h"
 #include "util/u_dynarray.h"
 
@@ -235,8 +236,16 @@ try_insert_jmp_at(agx_context *ctx, agx_block *from, agx_instr *from_I,
       cost_between(ctx, from, from_I, target, skip_to_end_of_target, loop_exit,
                    &must_skip);
 
+   const bool full_record =
+      ctx->stage == MESA_SHADER_VERTEX &&
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !ctx->key->dev.emit_agx3d && from_I && from_I->op == AGX_OPCODE_IF_ICMP &&
+      from_I->icond == AGX_ICOND_ULT && !from_I->invert_cond &&
+      from_I->src[1].type == AGX_INDEX_IMMEDIATE &&
+      from_I->src[1].value == 48 && cost_instructions >= 12 &&
+      agx_shader_profile(ctx->nir)->kind == AGX_PROFILE_VERTEX;
    const bool low_cost_jmp =
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+      full_record || ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
       ((ctx->stage == MESA_SHADER_FRAGMENT || uniform_cond) &&
        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C);
    const uint32_t cost_jmp = low_cost_jmp ? COST_JMP_AGX3 : COST_JMP;

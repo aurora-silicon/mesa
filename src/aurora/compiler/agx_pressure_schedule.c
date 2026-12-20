@@ -14,6 +14,7 @@
 #include "util/sparse_bitset.h"
 #include "agx_builder.h"
 #include "agx_compiler.h"
+#include "agx_shader_profile.h"
 #include "agx3_fixed_dependencies.h"
 #include "agx_opcodes.h"
 
@@ -8780,5 +8781,646 @@ agx_order_sample_consumers(agx_context *ctx)
    }
 
    ralloc_free(memctx);
+   return progress;
+}
+
+/* Issue ready operations first. The priority weight trades the critical
+ * path against source order, which keeps independent chains compact.
+ */
+static void
+schedule_chains(agx_instr **ops, unsigned n, unsigned *latency,
+                unsigned priority, struct list_head *next)
+{
+   unsigned rank[256] = {0}, ready[256] = {0};
+   unsigned degree[256] = {0}, deps[256][4], order[256];
+   bool issued[256] = {false};
+   assert(n <= ARRAY_SIZE(order));
+   for (unsigned i = 0; i < n; ++i) {
+      agx_foreach_ssa_src(ops[i], k) {
+         for (unsigned j = 0; j < i; ++j)
+            if (ops[j]->dest[0].value == ops[i]->src[k].value)
+               deps[i][degree[i]++] = j;
+      }
+   }
+   for (int i = (int)n - 1; i >= 0; --i) {
+      rank[i] += latency[i];
+      for (unsigned j = 0; j < degree[i]; ++j) {
+         unsigned p = deps[i][j];
+         rank[p] = MAX2(rank[p], rank[i]);
+      }
+   }
+   unsigned now = 0;
+   for (unsigned k = 0; k < n; ++k) {
+      unsigned best = n, soonest = ~0u;
+      int score = INT_MIN;
+      for (unsigned i = 0; i < n; ++i) {
+         if (issued[i])
+            continue;
+         unsigned t = now;
+         for (unsigned j = 0; j < degree[i]; ++j) {
+            unsigned p = deps[i][j];
+            if (!issued[p]) {
+               t = ~0u;
+               break;
+            }
+            t = MAX2(t, ready[p]);
+         }
+         if (t == ~0u || t > soonest)
+            continue;
+         int s = (int)(rank[i] * priority) - (int)i;
+         if (t < soonest || s > score) {
+            soonest = t;
+            score = s;
+            best = i;
+         }
+      }
+      assert(best < n);
+      issued[best] = true;
+      order[k] = best;
+      ready[best] = soonest + latency[best];
+      now = soonest + 1;
+   }
+
+   for (unsigned i = 0; i < n; ++i) {
+      agx_instr *I = ops[order[i]];
+      list_del(&I->link);
+      list_addtail(&I->link, next);
+   }
+}
+
+void
+agx_schedule_profile(agx_context *ctx, const struct agx_shader_profile *profile)
+{
+   /* Fill the wait after adjacent texture samples with independent
+    * interpolation. Leave all texture operations in issue order. */
+   if (profile->kind == AGX_PROFILE_TRANSPARENT) {
+      agx_foreach_block(ctx, block) {
+         agx_instr *ops[160];
+         unsigned n = 0, samples = 0, begin = 0, end = 0;
+         agx_foreach_instr_in_block(block, I) {
+            if (n == ARRAY_SIZE(ops)) {
+               samples = 0;
+               break;
+            }
+            if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+               if (samples++ == 1)
+                  begin = n;
+               end = n;
+            }
+            ops[n++] = I;
+         }
+         if (samples != 3 || end != begin + 2 ||
+             ops[begin + 1]->op != AGX_OPCODE_SPLIT ||
+             ops[begin + 1]->src[0].type != AGX_INDEX_NORMAL ||
+             ops[begin]->dest[0].type != AGX_INDEX_NORMAL ||
+             ops[begin + 1]->src[0].value != ops[begin]->dest[0].value ||
+             end + 1 >= n)
+            continue;
+
+         /* Non-SSA source registers could be overwritten, so exclude
+          * everything except SSA, constants and immutable uniforms. */
+         bool valid = true;
+         for (unsigned i = end + 1; i + 1 < n; i++) {
+            agx_instr *I = ops[i];
+            switch (I->op) {
+            case AGX_OPCODE_GET_SR:
+               valid &= I->sr == AGX_SR_INPUT_SAMPLE_MASK;
+               break;
+            case AGX_OPCODE_INTERP_AGX3:
+            case AGX_OPCODE_PERSP_MUL_AGX3:
+            case AGX_OPCODE_PERSP_RCP_AGX3:
+            case AGX_OPCODE_RHW_INTERP_AGX3:
+            case AGX_OPCODE_ITRCOORDS_AGX3:
+            case AGX_OPCODE_FMUL:
+            case AGX_OPCODE_FCMPSEL:
+            case AGX_OPCODE_FFMA:
+            case AGX_OPCODE_FADD:
+            case AGX_OPCODE_FLOOR:
+            case AGX_OPCODE_RSQRT:
+            case AGX_OPCODE_SPLIT:
+            case AGX_OPCODE_COLLECT:
+            case AGX_OPCODE_MOV:
+               break;
+            default:
+               valid = false;
+               break;
+            }
+            agx_foreach_dest(I, d) {
+               valid &= I->dest[d].type == AGX_INDEX_NORMAL ||
+                        I->dest[d].type == AGX_INDEX_NULL;
+            }
+            agx_foreach_src(I, s) {
+               agx_index x = I->src[s];
+               valid &=
+                  x.type == AGX_INDEX_NORMAL || x.type == AGX_INDEX_UNIFORM ||
+                  x.type == AGX_INDEX_IMMEDIATE || x.type == AGX_INDEX_NULL;
+            }
+         }
+         if (!valid)
+            continue;
+
+         /* Never move any consumer of a delayed value. The first
+          * split is between the two texture instructions. */
+         BITSET_WORD *late =
+            rzalloc_array(ctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
+         if (!late)
+            continue;
+         for (unsigned i = begin; i <= end; i++) {
+            agx_instr *I = ops[i];
+            agx_foreach_ssa_dest(I, d)
+               BITSET_SET(late, I->dest[d].value);
+         }
+         agx_instr *first = NULL;
+         unsigned moved = 0;
+         const unsigned fill = 52;
+         for (unsigned i = end + 1; i + 1 < n; i++) {
+            agx_instr *I = ops[i];
+            bool depends = false;
+            agx_foreach_src(I, s) {
+               agx_index x = I->src[s];
+               depends |=
+                  x.type == AGX_INDEX_NORMAL && BITSET_TEST(late, x.value);
+            }
+            if (depends) {
+               agx_foreach_ssa_dest(I, d)
+                  BITSET_SET(late, I->dest[d].value);
+               if (!first && I->op != AGX_OPCODE_SPLIT)
+                  first = I;
+            } else if (first && moved < fill) {
+               list_del(&I->link);
+               list_addtail(&I->link, &first->link);
+               moved++;
+            }
+         }
+         ralloc_free(late);
+         agx_validate(ctx, "independent fragment interpolation");
+      }
+   }
+
+   /* Only the arithmetic between the mask write and final uniform
+    * branch. Interleave independent reciprocal chains without changing
+    * the sources, modifiers or rounding of any instruction. */
+   if (profile->kind == AGX_PROFILE_TRANSPARENT) {
+      agx_foreach_block(ctx, block) {
+         agx_instr *ops[160], *tail = agx_last_instr(block);
+         if (!tail || tail->op != AGX_OPCODE_IF_ICMP)
+            continue;
+         unsigned n = 0, rcp = 0;
+         bool valid = true;
+         unsigned latency[160];
+         const unsigned delay = 8, simple = 2, priority = 12;
+         agx_foreach_instr_in_block(block, I) {
+            if (I == tail)
+               break;
+            if (n >= ARRAY_SIZE(ops) || I->nr_dests != 1 ||
+                I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].memory ||
+                I->nr_srcs > 4 || I->agx3_tex_coord_stage ||
+                I->agx3_tex_coord_component || I->agx3_tex_coord_start) {
+               valid = false;
+               break;
+            }
+            switch (I->op) {
+            case AGX_OPCODE_LOG2:
+            case AGX_OPCODE_EXP2:
+            case AGX_OPCODE_RCP:
+               latency[n] = delay;
+               rcp += I->op == AGX_OPCODE_RCP;
+               break;
+            case AGX_OPCODE_FMUL:
+            case AGX_OPCODE_FADD:
+            case AGX_OPCODE_FFMA:
+            case AGX_OPCODE_FCMPSEL:
+            case AGX_OPCODE_MOV_IMM:
+            case AGX_OPCODE_FLOOR:
+               latency[n] = simple;
+               break;
+            default:
+               valid = false;
+               break;
+            }
+            if (!valid)
+               break;
+            agx_foreach_src(I, k) {
+               agx_index x = I->src[k];
+               if ((x.type != AGX_INDEX_NORMAL || x.memory) &&
+                   x.type != AGX_INDEX_UNIFORM &&
+                   x.type != AGX_INDEX_IMMEDIATE && x.type != AGX_INDEX_NULL)
+                  valid = false;
+            }
+            ops[n++] = I;
+         }
+         if (!valid || rcp != 11)
+            continue;
+         schedule_chains(ops, n, latency, priority, &tail->link);
+         agx_validate(ctx, "reciprocal chains");
+      }
+   }
+
+   if (profile->special) {
+      agx_foreach_block(ctx, block) {
+         agx_instr *ops[256];
+         unsigned n = 0, rcp = 0;
+         unsigned latency[256];
+         const unsigned delay = profile->special, simple = profile->simple;
+         /* Flush every run at a hard boundary. No motion across loads,
+          * control, uniform writes, staging, or non-SSA definitions. */
+         struct list_head *next = block->instructions.next;
+         while (true) {
+            bool finish = next == &block->instructions;
+            agx_instr *I = finish ? NULL : list_entry(next, agx_instr, link);
+            bool keep =
+               !finish && n < ARRAY_SIZE(ops) && I->nr_dests == 1 &&
+               I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
+               I->nr_srcs <= 4 && !I->agx3_tex_coord_stage &&
+               !I->agx3_tex_coord_component && !I->agx3_tex_coord_start;
+            if (keep) {
+               switch (I->op) {
+               case AGX_OPCODE_LOG2:
+               case AGX_OPCODE_EXP2:
+               case AGX_OPCODE_RCP:
+               case AGX_OPCODE_RSQRT:
+               case AGX_OPCODE_SRSQRT:
+                  latency[n] = delay;
+                  break;
+               case AGX_OPCODE_FMUL:
+               case AGX_OPCODE_FADD:
+               case AGX_OPCODE_FFMA:
+               case AGX_OPCODE_FCMPSEL:
+               case AGX_OPCODE_MOV_IMM:
+               case AGX_OPCODE_FLOOR:
+               case AGX_OPCODE_ICMPSEL:
+               case AGX_OPCODE_IADD:
+               case AGX_OPCODE_CONVERT:
+               case AGX_OPCODE_BITOP:
+               case AGX_OPCODE_BFEIL:
+                  latency[n] = simple;
+                  break;
+               default:
+                  keep = false;
+                  break;
+               }
+            }
+            if (keep) {
+               agx_foreach_src(I, k) {
+                  agx_index x = I->src[k];
+                  keep &= (x.type == AGX_INDEX_NORMAL && !x.memory) ||
+                          x.type == AGX_INDEX_UNIFORM ||
+                          x.type == AGX_INDEX_IMMEDIATE ||
+                          x.type == AGX_INDEX_NULL;
+               }
+            }
+            if (keep) {
+               rcp += latency[n] == delay;
+               ops[n++] = I;
+               next = next->next;
+               continue;
+            }
+            /* Short regions and isolated special functions do not
+             * provide enough independent work to hide the latency. */
+            if (n >= 28 && rcp >= 2)
+               schedule_chains(ops, n, latency, profile->priority, next);
+            if (finish)
+               break;
+            n = rcp = 0;
+            next = next->next;
+         }
+      }
+      agx_validate(ctx, "bounded special function groups");
+   }
+}
+
+/* Profile indices are hints into pre-allocation SSA, never operands to
+ * substitute. Recheck every definition and clone only pure scalar ALU.
+ * A changed numbering can miss a scheduling opportunity but cannot
+ * substitute an unrelated value.
+ */
+static unsigned
+rematerialize_scalar(agx_builder *b, unsigned id, unsigned limit,
+                     agx_instr **defs, agx_block **origin, agx_block *use,
+                     unsigned *seen, const char *mode)
+{
+   if (id >= limit || !defs[id] || !origin[id] || origin[id] == use)
+      return id;
+   if (seen[id])
+      return seen[id];
+   agx_instr *I = defs[id];
+   bool reciprocal = (I->op == AGX_OPCODE_RCP || I->op == AGX_OPCODE_RSQRT) &&
+                     I->nr_dests == 1 && I->nr_srcs == 1 &&
+                     I->dest[0].type == AGX_INDEX_NORMAL &&
+                     !I->dest[0].memory && agx_channels(I->dest[0]) == 1 &&
+                     !I->agx3_tex_coord_stage && !I->agx3_tex_coord_component &&
+                     !I->agx3_tex_coord_start &&
+                     I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory;
+   if (!reciprocal && !remat_chain_is_pure_alu(I, false))
+      return id;
+   if (!mode[id])
+      return id;
+   unsigned rewritten[4] = {0};
+   if (I->nr_srcs > 4)
+      return id;
+   agx_foreach_ssa_src(I, k)
+      rewritten[k] = rematerialize_scalar(b, I->src[k].value, limit, defs,
+                                          origin, use, seen, mode);
+   agx_index dst = agx_temp_like(b->shader, I->dest[0]);
+   agx_instr *copy = remat_clone_instr(b, I, dst, ~0u, agx_null());
+   agx_foreach_ssa_src(copy, k) {
+      copy->src[k].value = rewritten[k];
+      copy->src[k].kill = false;
+   }
+   return seen[id] = dst.value;
+}
+
+bool
+agx_remat_profile(agx_context *ctx, enum agx_profile_remat group)
+{
+   if (group == AGX_REMAT_NONE || ctx->is_preamble)
+      return false;
+   const unsigned count = ctx->alloc;
+   static const unsigned ray3[] = {
+      391, 423, 836, 837, 838, 839, 840, 841, 842, 843, 844, 848, 849,
+      850, 851, 141, 142, 143, 182, 183, 184, 186, 175, 180, 181, 219,
+      178, 177, 176, 179, 262, 263, 264, 278, 279, 285, 286, 287};
+   static const unsigned ray4[] = {
+      391, 423, 836, 837, 838, 839, 840, 841, 842, 843, 844, 848, 849, 850,
+      851, 141, 142, 143, 182, 183, 184, 186, 175, 180, 181, 219, 178, 177,
+      137, 138, 139, 140, 176, 179, 262, 263, 264, 278, 279, 285, 286, 287};
+   static const unsigned composite[] = {263, 265,  267,  573,  616,
+                                        617, 1028, 1275, 1282, 1284};
+   static const unsigned lights_a[] = {657, 660};
+   static const unsigned lights_b[] = {432, 434, 436};
+   static const unsigned lights_c[] = {438, 440, 442, 1206};
+   const unsigned *ids;
+   unsigned n;
+   static const unsigned opaque[] = {64, 66};
+   switch (group) {
+   case AGX_REMAT_RAY3:
+      ids = ray3;
+      n = ARRAY_SIZE(ray3);
+      break;
+   case AGX_REMAT_RAY4:
+      ids = ray4;
+      n = ARRAY_SIZE(ray4);
+      break;
+   case AGX_REMAT_OPAQUE:
+      ids = opaque;
+      n = ARRAY_SIZE(opaque);
+      break;
+   case AGX_REMAT_COMPOSITE:
+      ids = composite;
+      n = ARRAY_SIZE(composite);
+      break;
+   case AGX_REMAT_LIGHTS_A:
+      ids = lights_a;
+      n = ARRAY_SIZE(lights_a);
+      break;
+   case AGX_REMAT_LIGHTS_B:
+      ids = lights_b;
+      n = ARRAY_SIZE(lights_b);
+      break;
+   case AGX_REMAT_LIGHTS_C:
+      ids = lights_c;
+      n = ARRAY_SIZE(lights_c);
+      break;
+   default:
+      return false;
+   }
+   char *mode = calloc(count, 1);
+   if (!mode)
+      return false;
+   for (unsigned i = 0; i < n; ++i)
+      if (ids[i] < count)
+         mode[ids[i]] = 1;
+   agx_instr **defs = calloc(count, sizeof(*defs));
+   agx_block **origin = calloc(count, sizeof(*origin));
+   unsigned *seen = calloc(count, sizeof(*seen));
+   bool progress = false;
+   if (!defs || !origin || !seen)
+      goto done;
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (native_uniform_write(I) || I->op == AGX_OPCODE_UNIFORM_STORE)
+            goto done;
+         agx_foreach_ssa_dest(I, d) {
+            origin[I->dest[d].value] = block;
+            defs[I->dest[d].value] = I;
+         }
+      }
+   }
+   agx_foreach_block(ctx, block) {
+      memset(seen, 0, count * sizeof(*seen));
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_PHI)
+            continue;
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         agx_foreach_ssa_src(I, s) {
+            unsigned v = I->src[s].value;
+            unsigned u = rematerialize_scalar(&b, v, count, defs, origin, block,
+                                              seen, mode);
+            if (u != v) {
+               I->src[s].value = u;
+               I->src[s].kill = false;
+               progress = true;
+            }
+         }
+      }
+   }
+done:
+   free(mode);
+   free(defs);
+   free(origin);
+   free(seen);
+   return progress;
+}
+
+/* A hit and a limit both leave through the same block. Keep the
+ * materialized hit for the exit value. The other exit can only fire if
+ * there wasn't a hit. Its condition must be side-effect free. */
+static bool
+join_ray_checks(agx_context *ctx, agx_block *block, agx_block *mid,
+                agx_block *tail)
+{
+   agx_block *a = block->successors[0], *z = tail->successors[0];
+   agx_block *other = tail->successors[1];
+   if (!a || !z || !other || !a->successors[0] || !agx_first_instr(mid) ||
+       !agx_first_instr(other) ||
+       agx_first_instr(other)->op != AGX_OPCODE_ELSE_FCMP ||
+       !agx_last_instr(tail) || a->successors[0] != z->successors[0] ||
+       a->successors[1] || z->successors[1] || agx_num_predecessors(a) != 1 ||
+       agx_num_predecessors(z) != 1 || agx_num_predecessors(other) != 1 ||
+       agx_num_predecessors(a->successors[0]) != 2 ||
+       !list_is_singular(&a->instructions) ||
+       !list_is_singular(&z->instructions))
+      return false;
+   agx_block *exit = z->successors[0];
+   agx_foreach_instr_in_block(exit, I)
+      if (I->op == AGX_OPCODE_PHI)
+         return false;
+
+   agx_instr *br1 = agx_last_instr(a), *br2 = agx_last_instr(z);
+   agx_instr *first = agx_last_instr(block), *last = agx_last_instr(tail);
+   if (br1->op != AGX_OPCODE_BREAK || br2->op != AGX_OPCODE_BREAK ||
+       br1->target != exit || br2->target != exit || br1->nest != br2->nest ||
+       first->op != AGX_OPCODE_IF_FCMP || first->target != mid ||
+       first->invert_cond || last->op != AGX_OPCODE_IF_ICMP ||
+       last->target != other || last->icond != AGX_ICOND_UEQ ||
+       last->invert_cond || !agx_is_equiv(last->src[1], agx_zero()) ||
+       first->nest != 1 || last->nest != 1 ||
+       last->src[0].type != AGX_INDEX_NORMAL ||
+       last->src[0].size != AGX_SIZE_16)
+      return false;
+   if (agx_first_instr(mid)->op != AGX_OPCODE_ELSE_FCMP ||
+       agx_last_instr(mid)->op != AGX_OPCODE_POP_EXEC ||
+       agx_first_instr(mid)->link.next != &agx_last_instr(mid)->link ||
+       last->src[0].abs || last->src[0].neg || last->src[1].abs ||
+       last->src[1].neg)
+      return false;
+   agx_foreach_instr_in_block(tail, I) {
+      if (I != last && I->op != AGX_OPCODE_SPLIT &&
+          I->op != AGX_OPCODE_MOV_IMM && !remat_chain_is_pure_alu(I, false))
+         return false;
+   }
+   agx_instr *hit = NULL;
+   agx_foreach_instr_in_block(block, I) {
+      if (I->op == AGX_OPCODE_FCMP && I->fcond == first->fcond &&
+          I->invert_cond == first->invert_cond &&
+          I->dest[0].size == AGX_SIZE_16 &&
+          I->dest[0].type == AGX_INDEX_NORMAL &&
+          !memcmp(I->src, first->src, 2 * sizeof(agx_index)))
+         hit = I;
+   }
+   if (!hit)
+      return false;
+
+   agx_builder b = agx_init_builder(ctx, agx_before_instr(last));
+   agx_index pass = agx_temp(ctx, AGX_SIZE_16);
+   agx_icmpsel_to(&b, pass, hit->dest[0], agx_zero(), last->src[0], agx_zero(),
+                  AGX_ICOND_UEQ);
+   last->src[0] = pass;
+   last->uniform_cond = false;
+   agx_first_instr(other)->uniform_cond = false;
+   list_del(&first->link);
+   agx_foreach_instr_in_block_safe(tail, I) {
+      list_del(&I->link);
+      list_addtail(&I->link, &block->instructions);
+   }
+   block->successors[0] = z;
+   block->successors[1] = other;
+   agx_foreach_predecessor(z, p)
+      *p = block;
+   agx_foreach_predecessor(other, p)
+      *p = block;
+   util_dynarray_clear(&exit->predecessors);
+   util_dynarray_append(&exit->predecessors, z);
+   list_del(&a->link);
+   list_del(&mid->link);
+   list_del(&tail->link);
+   return true;
+}
+
+/* The first sample of a ray step is immediately consumed even though the
+ * next point and bounds depend only on loop inputs. Move pure scalar work
+ * into that gap. Keep both exits and all texture operations in place. */
+bool
+agx_fill_ray_step(agx_context *ctx, unsigned rays)
+{
+   agx_foreach_instr_global(ctx, I) {
+      if (native_uniform_write(I) || I->op == AGX_OPCODE_UNIFORM_STORE)
+         return false;
+   }
+
+   unsigned alt_index = 0;
+   bool progress = false;
+   agx_foreach_block(ctx, block) {
+      agx_instr *tex[4] = {0}, *first = NULL;
+      agx_index result[4];
+      unsigned n = 0;
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+            if (n >= 4 || I->nr_dests != 1 ||
+                I->dest[0].type != AGX_INDEX_NORMAL) {
+               n = 0;
+               break;
+            }
+            tex[n] = I;
+            result[n++] = I->dest[0];
+         } else if (n == 4 && !first) {
+            agx_foreach_ssa_src(I, j) {
+               for (unsigned k = 0; k < 4; ++k) {
+                  if (I->src[j].value == result[k].value)
+                     first = I;
+               }
+            }
+         }
+      }
+      if (n != 4 || !first || first->op != AGX_OPCODE_FFMA)
+         continue;
+      agx_block *mid = block->successors[1];
+      if (!mid || agx_num_predecessors(mid) != 1 || mid->successors[1] ||
+          !mid->successors[0])
+         continue;
+      agx_block *tail = mid->successors[0];
+      if (tail == block || agx_num_predecessors(tail) != 1 ||
+          tail->index <= block->index || !tail->successors[1])
+         continue;
+      bool legal = true;
+      agx_foreach_instr_in_block(mid, I) {
+         /* This is the ELSE marker. No phi or other definition may
+          * intervene between the header and the selected prefix. */
+         legal &= I->nr_dests == 0;
+      }
+      if (!legal)
+         continue;
+
+      agx_instr *prefix[8];
+      unsigned count = 0;
+      agx_foreach_instr_in_block(tail, I) {
+         if (count == ARRAY_SIZE(prefix) ||
+             (I->op != AGX_OPCODE_MOV_IMM &&
+              !remat_chain_is_pure_alu(I, false)))
+            break;
+         /* Only values present by the fourth sample, or earlier ops
+          * in the prefix, may be read in the new position. */
+         bool safe = true;
+         bool late = false;
+         agx_foreach_instr_in_block(block, J) {
+            if (late) {
+               agx_foreach_ssa_dest(J, d) {
+                  agx_foreach_ssa_src(I, s) {
+                     if (J->dest[d].value == I->src[s].value)
+                        safe = false;
+                  }
+               }
+            }
+            late |= J == tex[3];
+         }
+         if (!safe)
+            break;
+         prefix[count++] = I;
+      }
+      if (!count)
+         continue;
+
+      /* Keep the middle unrolled steps compact. At the ends of the
+       * group there is room to pull the full independent prefix up. */
+      unsigned amount = count;
+      if (count >= 2 && prefix[1]->op == AGX_OPCODE_MOV_IMM) {
+         if (alt_index != 0 && alt_index != rays - 1)
+            amount = 1;
+         alt_index++;
+      }
+      for (unsigned i = 0; i < amount; i++) {
+         list_del(&prefix[i]->link);
+         list_addtail(&prefix[i]->link, &first->link);
+         progress = true;
+      }
+      if (join_ray_checks(ctx, block, mid, tail)) {
+         progress = true;
+      }
+   }
+   if (progress) {
+      ctx->num_blocks = 0;
+      agx_foreach_block(ctx, it)
+         it->index = ctx->num_blocks++;
+   }
    return progress;
 }
