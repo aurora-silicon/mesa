@@ -2,7 +2,8 @@ name: aurora-agent-policy
 
 # Keeps upstream AI-assistant instruction files out of this repository.
 # The policy is .github/aurora/AGENTS.md on the default branch; see
-# .github/aurora/agent-policy.sh for the rules.
+# .github/aurora/agent-policy.sh for the rules. The read-only job also
+# checks Aurora architecture on the merge result, pushes and hourly sweeps.
 
 on:
   push:
@@ -70,9 +71,15 @@ jobs:
           "refs/pull/${{ github.event.pull_request.number }}/merge"
           "refs/pull/${{ github.event.pull_request.number }}/head"
 
+      # Use the default branch's checker and the merge ref fetched above.
+      # Skip only while the checker has yet to land on the default branch.
+      - name: Prevent increases to the architecture baseline
+        if: github.event_name == 'pull_request' && hashFiles('.github/aurora/architecture.py') != ''
+        run: |
+          git show refs/aurora/pr-head:.github/aurora/architecture.json |
+            python3 .github/aurora/architecture.py --check-baseline
+
   selftest:
-    # The pull request's own copy of the script, on a scratch repository.
-    if: github.event_name == 'pull_request'
     runs-on: >-
       ${{ github.repository == 'aurora-silicon/mesa' &&
           (github.event_name != 'pull_request' ||
@@ -85,8 +92,19 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-          sparse-checkout: .github/aurora
+          sparse-checkout: |
+            /.github/aurora/
+            /src/aurora/
+            !*.bin
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Run agent-policy-test.sh
-        run: bash .github/aurora/agent-policy-test.sh
+      # Overlap the source scan with the independent scratch-repo tests.
+      - name: Check Aurora architecture and test policy
+        run: |
+          python3 .github/aurora/architecture.py &
+          scan=$!
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            python3 .github/aurora/test_architecture.py
+            bash .github/aurora/agent-policy-test.sh
+          fi
+          wait "$scan"
