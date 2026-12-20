@@ -2634,7 +2634,7 @@ check_agx3b_block_store_and_chip_support(void)
       nir_store_output(&fb, val, nir_imm_int(&fb, 0), .io_semantics = out_sem,
                        .write_mask = 0xf, .src_type = nir_type_float32);
       nir_shader_gather_info(fb.shader, fb.impl);
-      CHECK(hk_fs2cs_fs_eligible(fb.shader));
+      CHECK(hk_fs2cs_fs_eligible(fb.shader, NULL));
 
       struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
       struct hk_device *dev = calloc(1, sizeof(*dev));
