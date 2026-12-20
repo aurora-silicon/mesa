@@ -10563,9 +10563,11 @@ test_m5_fs2cs_compute_coalesce_for_chip(enum agx_chip chip)
 static void
 test_m5_fs2cs_compute_coalesce(void)
 {
+   test_m5_fs2cs_compute_coalesce_for_chip(AGX_CHIP_G13G);
+   test_m5_fs2cs_compute_coalesce_for_chip(AGX_CHIP_G14G);
+   test_m5_fs2cs_compute_coalesce_for_chip(AGX_CHIP_G17P);
    test_m5_fs2cs_compute_coalesce_for_chip(AGX_CHIP_G17S);
    test_m5_fs2cs_compute_coalesce_for_chip(AGX_CHIP_G18G);
-   test_m5_fs2cs_compute_coalesce_for_chip(AGX_CHIP_G17P);
 }
 
 static void

@@ -927,9 +927,14 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->cdm_flush_pending = false;
       if (cs->current == cs->strong_flush_end) {
          cs->pending_ssbo_image_flush = false;
+         cs->app_dispatch_end = NULL;
+         cs->fs2cs_dirty_att_bloom = 0;
          if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
             cs->cmd->state.cs.cdm_stream_has_as_build = false;
+            cs->cmd->state.cs.cdm_barrier_pending = false;
+            cs->cmd->state.cs.cdm_barrier_full_needed = false;
+            cs->cmd->state.cs.cdm_barrier_war_only = false;
          }
          return;
       }
@@ -956,9 +961,14 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
              mask == AGX_CDM_BARRIER_FULL_WORD) {
             cs->strong_flush_end = cs->current;
             cs->pending_ssbo_image_flush = false;
+            cs->app_dispatch_end = NULL;
+            cs->fs2cs_dirty_att_bloom = 0;
             if (cs == cs->cmd->current_cs.cs) {
                cs->cmd->state.cs.cdm_stream_has_images = false;
                cs->cmd->state.cs.cdm_stream_has_as_build = false;
+               cs->cmd->state.cs.cdm_barrier_pending = false;
+               cs->cmd->state.cs.cdm_barrier_full_needed = false;
+               cs->cmd->state.cs.cdm_barrier_war_only = false;
             }
          }
 
@@ -1242,7 +1252,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       alias_scope ||
       (indirect_vdm_flush_pending && hk_cdm_visible_completion(dev));
    if ((alias_scope || cs->pre_gfx_writes_preamble || ssbo_image_flush ||
-        (hk_fs2cs_chip_supported(dev->dev.chip) &&
+        (hk_fs2cs_supported_chip(dev->dev.chip) &&
          (cs->sync.kind & HK_SYNC_GFX))) &&
        hk_cdm_visibility_flush_needed(dev, cs, flush_mem_scope)) {
       hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
@@ -1268,6 +1278,16 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
 
    const bool host_barrier = hk_sync_dependency_has_host_access(dep);
    if (track) {
+      struct hk_cs *open_cs = cmd->current_cs.cs;
+      if (!host_barrier && !gfx_open && open_cs && open_cs->stats.cmds > 0 &&
+          (open_cs->sync.kind & HK_SYNC_GFX) &&
+          !(open_cs->sync.kind & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
+          !open_cs->imm_writes.size &&
+          hk_sync_dependency_is_disjoint_att_only(cmd, dep,
+                                                  open_cs->fs2cs_dirty_att_bloom)) {
+         open_cs->app_dispatch_end = NULL;
+         return false;
+      }
       const bool war_exec_only =
          hk_cdm_war_exec_only_enabled() && !host_barrier &&
          !(hk_cdm_flush_narrow_enabled() && !gfx_open
@@ -1316,11 +1336,29 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
           !host_barrier) {
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
+         if (cs->current == cs->strong_flush_end &&
+             cs->current != cs->memory_flush_end) {
+            if (hk_cmd_alias_scope(cmd) && hk_cdm_memory_scope_form(dev)) {
+               const struct agx3_cdm_barrier_info info = {
+                  .chip = dev->dev.chip,
+                  .flags = 5,
+                  .flush_memory = true,
+               };
+               uint8_t packed[AGX3_CDM_BARRIER_SIZE];
+               if (agx3_cdm_barrier_pack(&info, packed)) {
+                  memcpy((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE, packed,
+                         sizeof(packed));
+                  cs->memory_flush_end = cs->current;
+               }
+            } else {
+               hk_cdm_note_alias_site(cmd, cs);
+            }
+         }
          return false;
       }
    }
 
-   if (hk_fs2cs_chip_supported(dev->dev.chip) && hk_fs2cs_enabled() &&
+   if (hk_fs2cs_supported_chip(dev->dev.chip) && hk_fs2cs_enabled() &&
        !full_cdm_barrier && !gfx_open && cs && cs->stats.cmds > 0 &&
        (cs->sync.kind & HK_SYNC_GFX) && !cs->g18_dispatch_sealed &&
        !cs->imm_writes.size && !cs->query_reset_pending &&
@@ -4002,7 +4040,9 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (s->b.info.local_size)
          launch.launch_template.word0 |= UINT32_C(1) << 23;
 
-      if (!agx3_g17g_native_compute_dispatch_append(&launch, &direct, 5, &sink))
+      const bool flush_mem = hk_cmd_alias_scope(cmd);
+      if (!agx3_g17g_native_compute_dispatch_append_ex(&launch, &direct, 5,
+                                                       flush_mem, &sink))
          return false;
 
       uint8_t *after_launch = (uint8_t *)cs->current + sink.length;
@@ -4263,6 +4303,70 @@ hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->stats.cmds++;
    if (cs == cmd->current_cs.cs)
       cmd->state.cs.cdm_stream_has_images = true;
+   return true;
+}
+
+bool
+hk_fs2cs_dispatch_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                       struct hk_shader *s, uint64_t root_gpu,
+                       uint32_t tiles_x, uint32_t tiles_y, uint32_t wg_sz)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_linked_shader *linked = s ? s->only_linked : NULL;
+   if (!agx_chip_is_agx2(dev->dev.chip) || !cs || !s || !linked ||
+       !linked->b.bo || !linked->b.bo->va || !linked->b.size ||
+       !linked->usc.size || !root_gpu || !tiles_x || !tiles_y ||
+       (wg_sz != 8u && wg_sz != 16u))
+      return false;
+
+   /* Single USC uniform loads 4 * (1 + set_count) halfs (max 64 halfs). */
+   if (s->info.set_count + 1 > 16)
+      return false;
+
+   const size_t usc_size = AGX_USC_UNIFORM_LENGTH + linked->usc.size;
+   struct agx_ptr t = hk_pool_usc_alloc(cmd, usc_size, 64);
+   if (!t.cpu)
+      return false;
+
+   struct agx_usc_builder b = agx_usc_builder(t.cpu, usc_size);
+   agx_usc_uniform(&b, 0, 4 * (1 + s->info.set_count), root_gpu);
+   agx_usc_push_blob(&b, linked->usc.data, linked->usc.size);
+   const uint32_t usc = agx_usc_addr(&dev->dev, t.gpu);
+
+   hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
+   if (s->b.info.rodata.size_16 || s->b.info.has_preamble)
+      hk_cmd_buffer_retain_bo(cmd, s->bo);
+
+   cmd->used_cs = true;
+   hk_reserve_scratch(cmd, cs, s);
+
+   if (cs == cmd->current_cs.cs && !HK_PERF(dev, FULLCDMBARRIER)) {
+      if (cs->pending_ssbo_image_flush) {
+         cmd->state.cs.cdm_barrier_pending = true;
+         cmd->state.cs.cdm_barrier_full_needed = true;
+         cmd->state.cs.cdm_barrier_war_only = false;
+      } else if (!cmd->state.cs.cdm_barrier_war_only) {
+         cmd->state.cs.cdm_barrier_full_needed = true;
+      }
+   }
+
+   struct agx_cdm_launch_word_0_packed launch;
+   agx_pack(&launch, CDM_LAUNCH_WORD_0, cfg) {
+      cfg.texture_state_register_count = s->b.info.texture_state_count;
+      cfg.sampler_state_register_count =
+         agx_translate_sampler_state_count(s->b.info.sampler_state_count, false);
+      cfg.uniform_register_count = s->b.info.push_count;
+      cfg.preshader_register_count = s->b.info.nr_preamble_gprs;
+   }
+
+   const struct agx_grid grid =
+      agx_3d(tiles_x * wg_sz, tiles_y * wg_sz, 1u);
+   const struct agx_workgroup wg = agx_workgroup(wg_sz, wg_sz, 1u);
+   hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, wg, true);
+
+   if (cs == cmd->current_cs.cs && cs->current != cs->strong_flush_end)
+      cmd->state.cs.cdm_stream_has_images = true;
+   cs->app_dispatch_end = cs->current;
    return true;
 }
 
@@ -5797,7 +5901,9 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       sink.capacity += AGX3_CDM_BARRIER_SIZE;
       cs->strong_flush_end = NULL;
    }
-   if (!agx3_g17g_native_compute_dispatch_append(&launch, &direct, 5, &sink)) {
+   const bool flush_mem = g18 && hk_cmd_alias_scope(cmd);
+   if (!agx3_g17g_native_compute_dispatch_append_ex(&launch, &direct, 5,
+                                                    flush_mem, &sink)) {
       if (saved_cur) {
          cs->current = saved_cur;
          cs->strong_flush_end = saved_cur;
@@ -5813,6 +5919,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * checks see the trailing strong barrier, and app_dispatch_end /
        * overlap_precomp_end so a following independent dispatch can elide it. */
       cs->strong_flush_end = after_launch;
+      cs->memory_flush_end = flush_mem ? after_launch : NULL;
       cs->weak_barrier_end = NULL;
       /* Dependent dispatches share one stream (the strong barrier between
        * launches orders them) and hk_EndCommandBuffer appends the final
@@ -5972,8 +6079,8 @@ hk_g18_materialize_rt_stack_launch(
       .data = stream_cpu,
       .capacity = stream_cap,
    };
-   if (!agx3_g17g_native_compute_dispatch_append(
-          &launch, &replay->direct, 5, &sink))
+   if (!agx3_g17g_native_compute_dispatch_append_ex(
+          &launch, &replay->direct, 5, hk_cdm_alias_scope(dev), &sink))
       return false;
 
    uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
@@ -6680,8 +6787,8 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
          const struct g18_cs_cache_entry *ce =
             &g18_cs_cache->entries[g18_cache_slot];
          if (!agx_va_in_usc_window(&dev->dev, ioto_va + ce->len - 1) ||
-             !agx3_g17g_native_compute_dispatch_append(&launch, &direct, 5,
-                                                       &sink))
+             !agx3_g17g_native_compute_dispatch_append_ex(
+                &launch, &direct, 5, hk_cdm_alias_scope(dev), &sink))
             return false;
          hk_g18_cs_patch_uncached(ioto_map, g18_cs_cache->bytes[g18_cache_slot],
                                   ce->len, &ce->patch, range_addrs);
@@ -6743,8 +6850,8 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
             return false;
          }
 
-         if (!agx3_g17g_native_compute_dispatch_append(&launch, &direct, 5,
-                                                       &sink)) {
+         if (!agx3_g17g_native_compute_dispatch_append_ex(
+                &launch, &direct, 5, hk_cdm_alias_scope(dev), &sink)) {
             util_dynarray_fini(&code);
             free(g18_tmpl);
             return false;
