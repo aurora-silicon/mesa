@@ -4117,6 +4117,7 @@ d3dkmt_escape(struct agx_d3dkmt_winsys *ws, uint32_t op, void *payload,
       .version = AGXW_ESCAPE_VERSION,
       .op = op,
       .payload_size = payload_size,
+      .status = -ENODEV,
    };
    memcpy(blob, &hdr, sizeof(hdr));
    memset(blob + sizeof(hdr), 0, payload_size);
@@ -6878,8 +6879,16 @@ d3dkmt_queue_create(struct agx_device *dev, struct drm_asahi_queue_create *q)
    };
    bool fence_shared = false;
    if (!agxw_bridge_is_sentinel(ws->device) && ws->fns.ShareObjects != NULL) {
+      /* Set NoGPUAccess so D3D11's ID3D11Device5::OpenSharedFence +
+       * ID3D11DeviceContext4::Wait (packet-based VidSch WaitFromGpu via
+       * pfnAcquireResourceCb) accepts the fence instead of failing with
+       * STATUS_INVALID_PARAMETER (E_INVALIDARG / 0x80070057). Neither
+       * Vulkan nor D3D11 accesses FenceValueGPUVirtualAddress on this
+       * completion fence -- only CPU VA polling and packet-based Signal/Wait
+       * are used. */
       fence.Info.Flags =
-         AGX_KMT_SYNC_FLAG_SHARED | AGX_KMT_SYNC_FLAG_NT_SECURITY_SHARING;
+         AGX_KMT_SYNC_FLAG_SHARED | AGX_KMT_SYNC_FLAG_NT_SECURITY_SHARING |
+         AGX_KMT_SYNC_FLAG_NO_GPU_ACCESS;
       if (agx_d3dkmt_create_monitored_fence(ws, &fence, "queue context shared") == 0) {
          fence_shared = true;
       } else {

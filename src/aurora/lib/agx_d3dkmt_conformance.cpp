@@ -346,6 +346,12 @@ CHECK_OFF(D3DKMT_SUBMITCOMMAND, agx_kmt_submitcommand, HistoryBufferArray);
 /* Sync objects. */
 static_assert(D3DDDI_MONITORED_FENCE == AGX_KMT_SYNC_MONITORED_FENCE,
               "MONITORED_FENCE");
+static_assert(sizeof(D3DDDI_SYNCHRONIZATIONOBJECT_FLAGS) == sizeof(uint32_t),
+              "D3DDDI_SYNCHRONIZATIONOBJECT_FLAGS size");
+static_assert(AGX_KMT_SYNC_FLAG_SHARED == (1u << 0), "Shared bit");
+static_assert(AGX_KMT_SYNC_FLAG_NT_SECURITY_SHARING == (1u << 1),
+              "NtSecuritySharing bit");
+static_assert(AGX_KMT_SYNC_FLAG_NO_GPU_ACCESS == (1u << 7), "NoGPUAccess bit");
 CHECK_SIZE(D3DDDI_SYNCHRONIZATIONOBJECTINFO2, agx_kmt_syncobjinfo2);
 CHECK_OFF(D3DDDI_SYNCHRONIZATIONOBJECTINFO2, agx_kmt_syncobjinfo2, Type);
 CHECK_OFF(D3DDDI_SYNCHRONIZATIONOBJECTINFO2, agx_kmt_syncobjinfo2, Flags);
