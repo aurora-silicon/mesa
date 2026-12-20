@@ -27,8 +27,66 @@ hk_cover_input_miss(struct hk_cover_input input)
    return NULL;
 }
 
+/* A pending snapshot is visible only to the queue preparing it, and
+ * only for operations following that copy in the original submission. */
+struct hk_cover_order {
+   const struct hk_cover_shadow *pending;
+   uint32_t cmd_index, copy_count;
+};
+
+static inline bool
+hk_cover_visible(const struct hk_cover_shadow *s, struct hk_cover_order order)
+{
+   if (p_atomic_read(&s->ready))
+      return true;
+   for (const struct hk_cover_shadow *p = order.pending; p; p = p->submit_next) {
+      if (p == s)
+         return p->cmd_index < order.cmd_index ||
+                (p->cmd_index == order.cmd_index && p->copy_index < order.copy_count);
+   }
+   return false;
+}
+
+static inline const uint8_t *
+hk_cover_map_shadow(struct hk_cover_input input, uint32_t *available,
+                    struct hk_cover_order order, const char **miss)
+{
+   const uint8_t *map = NULL;
+   simple_mtx_lock(&input.mem->shader_reach.lock);
+   if (miss)
+      *miss = input.mem->cover_shadows ? "private src_snap_miss=1"
+                                       : "private src_has_snap=0";
+   for (struct hk_cover_shadow *s = input.mem->cover_shadows; s; s = s->next) {
+      uint64_t off = input.offset - s->offset;
+      if (off < s->size && !s->invalid && hk_cover_visible(s, order)) {
+         *available = MIN2(input.size, s->size - off);
+         map = s->data + off;
+         break;
+      }
+   }
+   simple_mtx_unlock(&input.mem->shader_reach.lock);
+   return map;
+}
+
+static inline const uint8_t *
+hk_cover_map(struct hk_cover_input input, uint32_t *available,
+             struct hk_cover_order order)
+{
+   *available = input.size;
+   if (!input.mem)
+      return NULL;
+   if (input.mem->cover_private)
+      return hk_cover_map_shadow(input, available, order, NULL);
+   if (!p_atomic_read(&input.mem->cover_mapped))
+      return NULL;
+   /* The application may move its mapping. Use only the independent
+    * whole-BO mapping retained until FreeMemory. */
+   const uint8_t *map = hk_device_memory_copy_map(input.mem);
+   return map ? map + input.offset : NULL;
+}
+
 struct hk_cover_copy {
-   struct hk_cover_input src, dst;
+   struct hk_cover_input src, dst; /* NULL src.mem for inline updates. */
    struct hk_cover_shadow *shadow;
 };
 
@@ -37,7 +95,8 @@ struct hk_cover_copy {
  * These intervals are checked both here and at every use of the snapshot. */
 static inline const char *
 hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
-                      const struct hk_buffer *dst, const VkBufferCopy2 *r)
+                      const struct hk_buffer *dst, const VkBufferCopy2 *r,
+                      const void *inline_data)
 {
    struct hk_device_memory *mem = dst->va_bind_mem;
    if (!mem || !mem->cover_private)
@@ -49,28 +108,29 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
       return "dst_range";
    if (!(dst->vk.usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                           VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)))
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT)))
       return "dst_usage";
    if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
        (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
       return "reusable";
-   if (!src || !src->va_bind_mem || !src->va_bind_mem->cover_size ||
-       !src->va_bind_tracked)
-      return "untracked";
-   if (src->va_bind_mem->cover_private)
-      return "private";
-   if (src->va_bind_mem->cover_reject)
-      return src->va_bind_mem->cover_reject;
-   if (r->srcOffset > src->vk.size || r->size > src->vk.size - r->srcOffset)
-      return "src_range";
-
-   struct hk_cover_input from = {
-      src->va_bind_mem, src->va_bind_lo + r->srcOffset, r->size,
-   };
+   struct hk_cover_input from = {0};
+   if (!inline_data) {
+      if (!src || !src->va_bind_mem || !src->va_bind_mem->cover_size ||
+          !src->va_bind_tracked)
+         return "untracked";
+      if (src->va_bind_mem->cover_reject)
+         return src->va_bind_mem->cover_reject;
+      if (r->srcOffset > src->vk.size || r->size > src->vk.size - r->srcOffset)
+         return "src_range";
+      from = (struct hk_cover_input){
+         src->va_bind_mem, src->va_bind_lo + r->srcOffset, r->size,
+      };
+      const char *miss = hk_cover_input_miss(from);
+      if (miss)
+         return miss;
+   }
    struct hk_cover_input to = {mem, dst->va_bind_lo + r->dstOffset, r->size};
-   const char *miss = hk_cover_input_miss(from);
-   if (miss)
-      return miss;
    if (hk_cover_input_miss(to))
       return "dst_written";
 
@@ -92,6 +152,10 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
       simple_mtx_unlock(&mem->shader_reach.lock);
       return "oom";
    }
+   /* pData expires on return from CmdUpdateBuffer. Keep the bytes private
+    * until this command reaches its ordinal in a successful submission. */
+   if (inline_data)
+      memcpy(shadow->data, inline_data, to.size);
    shadow->refs = 1;
    shadow->offset = to.offset;
    shadow->size = to.size;
@@ -106,7 +170,7 @@ static inline void
 hk_cover_note_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
                    const struct hk_buffer *dst, const VkBufferCopy2 *r)
 {
-   const char *why = hk_cover_reserve_copy(cmd, src, dst, r);
+   const char *why = hk_cover_reserve_copy(cmd, src, dst, r, NULL);
    if (!why)
       return;
    if (dst->va_bind_mem && dst->va_bind_mem->cover_notes &&
@@ -117,6 +181,15 @@ hk_cover_note_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
    } else {
       hk_cover_buffer_write_range(dst, r->dstOffset, r->size, HK_COVER_WRITE_COPY);
    }
+}
+
+static inline void
+hk_cover_note_update(struct hk_cmd_buffer *cmd, const struct hk_buffer *dst,
+                     uint64_t offset, uint64_t size, const void *data)
+{
+   const VkBufferCopy2 r = {.dstOffset = offset, .size = size};
+   if (hk_cover_reserve_copy(cmd, NULL, dst, &r, data))
+      hk_cover_buffer_write_range(dst, offset, size, HK_COVER_WRITE_UPDATE);
 }
 
 /* The source need only live until submission completes. Never look it up
@@ -131,22 +204,41 @@ hk_cover_prepare_copies(struct hk_cmd_buffer *cmd, unsigned cmd_index, bool inpu
       unsigned index = ordinal++;
       const char *why = p_atomic_cmpxchg(&s->claimed, false, true) ? "replay"
                         : !inputs_ready ? "dependency"
-                        : hk_cover_input_miss(copy->src);
+                        : copy->src.mem ? hk_cover_input_miss(copy->src) : NULL;
       if (!why && hk_cover_input_miss(copy->dst))
          why = "dst_written";
-      const uint8_t *map = why ? NULL : hk_device_memory_copy_map(copy->src.mem);
-      if (!map) {
+      if (!why && copy->src.mem) {
+         const uint8_t *map;
+         if (copy->src.mem->cover_private) {
+            /* A draw can use a prefix of a binding. A copy must prove every
+             * byte, from one immutable upload ordered before this copy. */
+            struct hk_cover_order order = {*pending, cmd_index, index};
+            uint32_t available = 0;
+            const char *miss;
+            map = hk_cover_map_shadow(copy->src, &available, order, &miss);
+            if (!map || available != s->size)
+               why = miss;
+         } else {
+            map = hk_device_memory_copy_map(copy->src.mem);
+            if (map)
+               map += copy->src.offset;
+            else
+               why = "map";
+         }
+         if (!why)
+            memcpy(s->data, map, s->size);
+      }
+      if (why) {
          /* Replays, late host waits, mapping failures and dirty sources
           * permanently disqualify the destination, even on a later retry. */
          hk_cover_note_range_ex(copy->dst.mem, s->offset, s->size, HK_COVER_WRITE_COPY,
                                 (struct hk_cover_copy_note){
-                                   s->size, (uintptr_t)cmd, why ? why : "map",
+                                   s->size, (uintptr_t)cmd, why,
                                 });
          continue;
       }
       s->cmd_index = cmd_index;
       s->copy_index = index;
-      memcpy(s->data, map + copy->src.offset, s->size);
       p_atomic_inc(&s->refs);
       s->submit_next = *pending;
       *pending = s;
@@ -370,55 +462,6 @@ done:
       return miss;
    *out = d;
    return miss;
-}
-
-/* A pending snapshot is visible only to the queue preparing it, and
- * only for draws following that copy in the original submission. */
-struct hk_cover_order {
-   const struct hk_cover_shadow *pending;
-   uint32_t cmd_index, copy_count;
-};
-
-static inline bool
-hk_cover_visible(const struct hk_cover_shadow *s, struct hk_cover_order order)
-{
-   if (p_atomic_read(&s->ready))
-      return true;
-   for (const struct hk_cover_shadow *p = order.pending; p; p = p->submit_next) {
-      if (p == s)
-         return p->cmd_index < order.cmd_index ||
-                (p->cmd_index == order.cmd_index && p->copy_index < order.copy_count);
-   }
-   return false;
-}
-
-static inline const uint8_t *
-hk_cover_map(struct hk_cover_input input, uint32_t *available,
-             struct hk_cover_order order)
-{
-   *available = input.size;
-   if (!input.mem)
-      return NULL;
-   if (input.mem->cover_private) {
-      const uint8_t *map = NULL;
-      simple_mtx_lock(&input.mem->shader_reach.lock);
-      for (struct hk_cover_shadow *s = input.mem->cover_shadows; s; s = s->next) {
-         uint64_t off = input.offset - s->offset;
-         if (off < s->size && !s->invalid && hk_cover_visible(s, order)) {
-            *available = MIN2(input.size, s->size - off);
-            map = s->data + off;
-            break;
-         }
-      }
-      simple_mtx_unlock(&input.mem->shader_reach.lock);
-      return map;
-   }
-   if (!p_atomic_read(&input.mem->cover_mapped))
-      return NULL;
-   /* The application may move its mapping. Use only the independent
-    * whole-BO mapping retained until FreeMemory. */
-   const uint8_t *map = hk_device_memory_copy_map(input.mem);
-   return map ? map + input.offset : NULL;
 }
 
 /* Require every product and every possible partial sum to be exactly

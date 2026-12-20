@@ -11368,7 +11368,7 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    VK_FROM_HANDLE(hk_buffer, dst_buf, dstBuffer);
-   hk_cover_buffer_write_range(dst_buf, dstOffset, dstRange, HK_COVER_WRITE_UPDATE);
+   hk_cover_note_update(cmd, dst_buf, dstOffset, dstRange, pData);
    hk_cmd_note_alias_fd_buffer(cmd, dst_buf);
    const struct hk_qcopy_dst_capture qcap = hk_qcopy_dst_capture_begin(
       cmd, dev->host_qcopy_enabled && hk_buffer_may_alias_qcopy_dst(dst_buf));

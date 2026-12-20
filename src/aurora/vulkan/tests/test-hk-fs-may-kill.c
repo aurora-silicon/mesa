@@ -730,6 +730,102 @@ check_rg16_depth_load(struct hk_cmd_buffer *cmd, struct agx_draw strip)
 }
 
 static void
+check_private_uploads(struct hk_cmd_buffer *cmd)
+{
+   enum { UPDATE, STAGING, SEPARATE, POISON, SHORT, EMPTY, REVERSED };
+   const float quad[4][3] = {
+      {-1, -1, 0}, {1, -1, 0}, {-1, 1, 0}, {1, 1, 0},
+   };
+   for (unsigned mode = UPDATE; mode <= REVERSED; ++mode) {
+      uint8_t bytes[128] = {0};
+      struct hk_device_memory mem[3] = {
+         {.copy_map = bytes}, {.cover_private = true}, {.cover_private = true},
+      };
+      struct hk_buffer buf[3] = {0};
+      for (unsigned i = 0; i < 3; ++i) {
+         simple_mtx_init(&mem[i].shader_reach.lock, mtx_plain);
+         mem[i].vk.size = mem[i].cover_size = sizeof(bytes);
+         mem[i].cover_notes = true;
+         buf[i].vk.base.type = VK_OBJECT_TYPE_BUFFER;
+         buf[i].vk.base.device = cmd->vk.base.device;
+         buf[i].vk.device_address = 0x10000 * (i + 1);
+         buf[i].vk.size = 96;
+         buf[i].vk.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+            (i == 2 ? VK_BUFFER_USAGE_VERTEX_BUFFER_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+         buf[i].va_bind_mem = &mem[i];
+         buf[i].va_bind_tracked = true;
+         buf[i].va_bind_lo = 16;
+      }
+      const VkBufferCopy2 upload = {.srcOffset = 4, .dstOffset = 8, .size = 64};
+      VkBufferCopy2 copy = {.srcOffset = 16, .dstOffset = 24, .size = sizeof(quad)};
+      struct hk_cover_shadow *pending = NULL;
+      if (mode == UPDATE) {
+         struct hk_cs cs = {.cmd = cmd, .type = HK_CS_CDM, .sync.kind = HK_SYNC_XFER};
+         cmd->current_cs.cs = &cs;
+         memcpy(bytes, quad, sizeof(quad));
+         hk_CmdUpdateBuffer(hk_cmd_buffer_to_handle(cmd), hk_buffer_to_handle(&buf[2]),
+                            copy.dstOffset, copy.size, bytes);
+         CHECK(cs.imm_writes.size);
+         util_dynarray_fini(&cs.imm_writes);
+         cmd->current_cs.cs = NULL;
+         memset(bytes, 0, sizeof(bytes));
+      } else {
+         if (mode == REVERSED)
+            hk_cover_note_copy(cmd, &buf[1], &buf[2], &copy);
+         if (mode != EMPTY)
+            hk_cover_note_copy(cmd, &buf[0], &buf[1], &upload);
+         memcpy(bytes + 16 + 4 + 8, quad, sizeof(quad));
+         if (mode == SEPARATE || mode == POISON) {
+            hk_cover_prepare_copies(cmd, 0, true, &pending);
+            CHECK(pending);
+            hk_cover_finish_copies(pending, true);
+            pending = NULL;
+            util_dynarray_clear(&cmd->cover_copies);
+            memset(bytes, 0, sizeof(bytes));
+         }
+         if (mode == SHORT)
+            copy.srcOffset += 12;
+         if (mode != REVERSED)
+            hk_cover_note_copy(cmd, &buf[1], &buf[2], &copy);
+         if (mode == POISON)
+            hk_cover_buffer_write_range(&buf[1], 20, 4, HK_COVER_WRITE_STORAGE);
+      }
+      struct hk_cover_input vb = {&mem[2], 16 + copy.dstOffset, sizeof(quad)};
+      uint32_t n;
+      CHECK(!hk_cover_map(vb, &n, (struct hk_cover_order){0}));
+      hk_cover_prepare_copies(cmd, 0, true, &pending);
+      struct hk_cover_order order = {.pending = pending, .copy_count = 2};
+      const uint8_t *data = hk_cover_map(vb, &n, order);
+      if (mode <= SEPARATE) {
+         CHECK(data && n == sizeof(quad) && !memcmp(data, quad, n));
+         order.copy_count = mode == STAGING ? 1 : 0;
+         CHECK(!hk_cover_map(vb, &n, order));
+      } else {
+         CHECK(!data && hk_cover_input_miss(vb));
+         const char *why = hk_cover_copy_detail(&mem[2], vb.offset, vb.size).reason;
+         CHECK(why && !strcmp(why, mode == EMPTY ? "private src_has_snap=0" :
+                                   mode == POISON ? "gpu_written(storage)" :
+                                                   "private src_snap_miss=1"));
+      }
+      hk_cover_finish_copies(pending, true);
+      data = hk_cover_map(vb, &n, (struct hk_cover_order){0});
+      CHECK(!!data == (mode <= SEPARATE));
+      if (data) {
+         CHECK(!memcmp(data, quad, sizeof(quad)));
+         hk_cover_note_update(cmd, &buf[2], copy.dstOffset + 4, 4, bytes);
+         CHECK(hk_cover_input_miss(vb) && mem[2].cover_shadows->invalid);
+      }
+      util_dynarray_clear(&cmd->cover_copies);
+      for (unsigned i = 0; i < 3; ++i) {
+         if (mem[i].cover_shadows)
+            hk_cover_shadow_unref(mem[i].cover_shadows);
+         util_dynarray_fini(&mem[i].cover_writes);
+         simple_mtx_destroy(&mem[i].shader_reach.lock);
+      }
+   }
+}
+
+static void
 check_slab_copy(struct hk_cmd_buffer *cmd, const struct hk_cover_draw *draw,
                 const float vertices[][4])
 {
@@ -1114,6 +1210,7 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    mem.cover_mapped = true;
    check_rg16_depth_load(cmd, strip);
    check_slab_copy(cmd, &cs.cover_draw, vertices);
+   check_private_uploads(cmd);
    check_static_copy(cmd, &buffers[0], vertices, strip);
    struct hk_cover_draw d = cs.cover_draw;
    d.required = HK_VS_COVER_WINDING_CCW;
