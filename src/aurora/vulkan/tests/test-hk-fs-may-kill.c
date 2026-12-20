@@ -993,7 +993,7 @@ check_staging_reuse(struct hk_cmd_buffer *upload)
 {
    enum {
       PRIVATE, HOST, INLINE, UNKNOWN_COPY, FAILED_SOURCE,
-      SHORT, FILL, STORAGE, ALIAS, REVERSE, OTHER_QUEUE, REPLAY,
+      SHORT, FILL, STORAGE, ALIAS, IMAGE_ALIAS, REVERSE, OTHER_QUEUE, REPLAY,
    };
    const float quad[4][3] = {
       {-1, -1, 0}, {1, -1, 0}, {-1, 1, 0}, {1, 1, 0},
@@ -1020,6 +1020,12 @@ check_staging_reuse(struct hk_cmd_buffer *upload)
             (i == 2 ? VK_BUFFER_USAGE_VERTEX_BUFFER_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
          buf[i].va_bind_mem = &mem[i];
          buf[i].va_bind_tracked = true;
+      }
+      if (mode == PRIVATE || mode == IMAGE_ALIAS) {
+         mem[1].vk.size = mem[1].cover_size = 4096;
+         mem[1].has_image_binding = mem[1].cover_image_ranges = true;
+         hk_cover_note_range(&mem[1], mode == PRIVATE ? 48 : 47, 1024,
+                             HK_COVER_WRITE_IMAGE);
       }
       const VkBufferCopy2 full = {.size = sizeof(quad)};
       struct hk_cover_shadow *pending = NULL;

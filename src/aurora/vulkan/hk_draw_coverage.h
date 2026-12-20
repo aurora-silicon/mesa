@@ -20,7 +20,8 @@ hk_cover_input_miss(struct hk_cover_input input)
    const char *miss = hk_cover_range_miss(mem, input.offset, input.size);
    if (miss)
       return miss;
-   if (p_atomic_read(&mem->has_image_binding))
+   if (p_atomic_read(&mem->has_image_binding) &&
+       !p_atomic_read(&mem->cover_image_ranges))
       return "image_alias";
    if (p_atomic_read(&mem->cover_bda)) {
       const struct hk_device *dev = (const struct hk_device *)mem->vk.base.device;
@@ -110,6 +111,24 @@ struct hk_cover_copy {
    bool staging;
 };
 
+/* Preserve the destination veto in two-hop frame anatomy notes. */
+static inline const char *
+hk_cover_destination_miss(struct hk_cover_input input)
+{
+   const char *miss = hk_cover_input_miss(input);
+   if (!miss)
+      return NULL;
+   if (unlikely(input.mem->cover_notes)) {
+      if (!strcmp(miss, "image_alias"))
+         return "dst_image_alias";
+      if (!strcmp(miss, "gpu_written(bda)"))
+         return "dst_bda";
+      if (!strcmp(miss, "gpu_written(storage)"))
+         return "dst_storage";
+   }
+   return "dst_written";
+}
+
 /* Keep ordered transfers separate from sticky allocation hazards. A marker
  * records an unknown transfer without ever supplying bytes. A later small
  * staging upload may replace it in submission order, never recording order. */
@@ -155,8 +174,9 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
          return miss;
    }
    struct hk_cover_input to = {mem, dst->va_bind_lo + r->dstOffset, r->size};
-   if (hk_cover_input_miss(to))
-      return "dst_written";
+   const char *miss = hk_cover_destination_miss(to);
+   if (miss)
+      return miss;
 
    simple_mtx_lock(&mem->shader_reach.lock);
    /* Preserve space for small forwarding copies even after a full pool
@@ -322,8 +342,8 @@ hk_cover_prepare_copies(struct hk_cmd_buffer *cmd, unsigned cmd_index, bool inpu
       if (!why)
          why = !inputs_ready ? "dependency"
                : copy->src.mem ? hk_cover_input_miss(copy->src) : NULL;
-      if (!why && hk_cover_input_miss(copy->dst))
-         why = "dst_written";
+      if (!why)
+         why = hk_cover_destination_miss(copy->dst);
       if (!why && copy->src.mem) {
          /* Only earlier ordinals are visible. Unlike a draw binding, the
           * source must supply all bytes from one immutable upload. */

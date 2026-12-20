@@ -51,6 +51,7 @@ enum hk_cover_write_cause {
    HK_COVER_WRITE_XFB,
    HK_COVER_WRITE_BDA,
    HK_COVER_WRITE_OOM,
+   HK_COVER_WRITE_IMAGE,
 };
 
 /* Immutable upload snapshots and write-only markers owned by the allocation.
@@ -141,6 +142,7 @@ struct hk_device_memory {
    bool cover_private; /* Only a shadow can supply bytes, never a CPU map. */
    const char *cover_reject; /* Immutable after insertion in cover_inputs. */
    bool cover_bda;
+   bool cover_image_ranges; /* Atomic. Direct image planes recorded by range. */
    bool cover_mapped; /* Atomic. The application mapping itself can move. */
 
    /* Atomic flags tracking whether an image or buffer has ever been bound to

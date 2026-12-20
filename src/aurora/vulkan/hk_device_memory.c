@@ -1222,6 +1222,8 @@ hk_cover_write_miss(const struct hk_device_memory *mem,
 {
    if (cause == HK_COVER_WRITE_USAGE)
       return "usage";
+   if (cause == HK_COVER_WRITE_IMAGE)
+      return "image_alias";
    if (likely(!mem->cover_notes))
       return "gpu_written";
 
