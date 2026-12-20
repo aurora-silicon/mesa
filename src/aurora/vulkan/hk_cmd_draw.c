@@ -4686,6 +4686,8 @@ hk_g17p_note_stream_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    if (cs != render->zls_first_cs || cs->m5_continued_pass) {
+      /* Arm subsequent direct draws without resetting first-stream coverage. */
+      render->first_draw_seen = true;
       if (unlikely(hk_cmd_buffer_device(cmd)->cover_notes))
          cs->anatomy_cover_miss = cs->m5_continued_pass
             ? "draw_state(continued)" : "draw_state(stream)";

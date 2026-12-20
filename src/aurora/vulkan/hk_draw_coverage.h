@@ -717,7 +717,15 @@ hk_cover_transform(float dst[4], float *reg, const struct hk_cover_draw *d,
             sum.a = -sum.a;
          }
          break;
-      case HK_POS_ABS: value = fabsf(a); break;
+      case HK_POS_ABS:
+         value = fabsf(a);
+         /* A rounded product can still fuse as |a| * |b| + c. */
+         if (op.a >= HK_POS_FIRST_OP && sums[op.a].a) {
+            sum = sums[op.a];
+            sum.a = fabsf(sum.a);
+            sum.b = fabsf(sum.b);
+         }
+         break;
       case HK_POS_SAT: value = CLAMP(a, 0.0f, 1.0f); break;
       case HK_POS_MIN: value = MIN2(a, b); break;
       case HK_POS_MAX: value = MAX2(a, b); break;

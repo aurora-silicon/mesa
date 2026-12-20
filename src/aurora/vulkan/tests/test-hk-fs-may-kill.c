@@ -142,6 +142,67 @@ color_fs(struct hk_device *dev, enum kill_mode mode)
 }
 
 static void
+check_abs_product(void)
+{
+   /* 3 * (1/3) rounds to 1, but a fused cancellation leaves a residual.
+    * The non-cancelling cases also check the sign of the fused product. */
+   enum { mul = HK_POS_FIRST_OP, abs_reg, result };
+   struct hk_cover_draw d = {
+      .program = {
+         .count = 3,
+         .ops = {{HK_POS_MUL, 0, 1}, {HK_POS_ABS, mul}},
+         .output = {result, 1, 3, 3},
+      },
+   };
+   float reg[HK_POS_FIRST_OP + HK_POS_OPS] = {-3, 1.0f / 3, -1, 1};
+   float dst[4];
+   unsigned instruction;
+   d.program.ops[2] = (struct hk_position_instr){HK_POS_ADD, abs_reg, 2};
+   const char *miss = hk_cover_transform(dst, reg, &d, &instruction);
+   CHECK(miss && !strcmp(miss, "contraction") && instruction == 2);
+   reg[2] = 1;
+   CHECK(!hk_cover_transform(dst, reg, &d, &instruction) && dst[0] == 2);
+
+   d.program.ops[2] = (struct hk_position_instr){HK_POS_SUB, 2, abs_reg};
+   reg[0] = 3;
+   reg[1] = -1.0f / 3;
+   miss = hk_cover_transform(dst, reg, &d, &instruction);
+   CHECK(miss && !strcmp(miss, "contraction") && instruction == 2);
+   reg[2] = -1;
+   CHECK(!hk_cover_transform(dst, reg, &d, &instruction) && dst[0] == -2);
+}
+
+static void
+check_later_stream_draw(struct hk_cmd_buffer *cmd)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   struct hk_cs first = {.type = HK_CS_VDM}, stream = {.type = HK_CS_VDM};
+   const struct agx_draw draw = {.b = agx_3d(3, 1, 1)};
+   /* Resumed pass, closed first stream, and continued stream respectively. */
+   const struct hk_cs *starts[] = {NULL, &first, &stream};
+   for (unsigned i = 0; i < ARRAY_SIZE(starts); ++i) {
+      render->zls_first_cs = starts[i];
+      stream.m5_continued_pass = starts[i] == &stream;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, draw);
+      CHECK(render->first_draw_seen);
+      CHECK(!render->cover_stream && !stream.cover_draw.mask);
+      CHECK(!render->color_covered && !render->depth_covered);
+   }
+
+   /* A later draw must also leave a prior stream's proof intact. */
+   render->cover_stream = &first;
+   render->color_covered = 1;
+   render->depth_covered = true;
+   render->zls_first_cs = &first;
+   stream.m5_continued_pass = false;
+   hk_g17p_note_stream_draw(cmd, &stream, draw);
+   CHECK(render->cover_stream == &first && render->color_covered == 1 &&
+         render->depth_covered);
+   *render = (struct hk_rendering_state){0};
+}
+
+static void
 check_draw(struct hk_cmd_buffer *cmd, enum kill_mode mode)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -2091,6 +2152,7 @@ check_chip(enum agx_chip chip, unsigned clusters)
    dev->vk.alloc = *vk_default_allocator();
    dev->dev = pdev->dev;
    cmd->vk.base.device = &dev->vk;
+   check_later_stream_draw(cmd);
    if (agx_chip_agx3_path(chip)) {
       for (unsigned mode = FIXED_1X; mode <= FORCE_SAMPLE; ++mode) {
          check_depth_only_variant(dev, cmd, mode);
@@ -2780,6 +2842,7 @@ int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
+   check_abs_product();
    check_agx2_early_reject(AGX_CHIP_G13G);
    check_agx2_early_reject(AGX_CHIP_G14G);
    check_chip(AGX_CHIP_G13G, 1);
