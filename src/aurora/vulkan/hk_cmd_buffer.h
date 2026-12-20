@@ -5351,6 +5351,7 @@ struct hk_cmd_buffer {
    uint32_t lazy_twin_min_lod_mask;
    uint32_t lazy_twin_patched_border;
    uint32_t lazy_twin_patched_minmax;
+   uint32_t lazy_twin_minmax_checked_gen;
    uint32_t lazy_twin_patched_lod_bias;
    uint32_t lazy_twin_patched_long_texel;
    uint32_t lazy_twin_patched_min_lod_mask;

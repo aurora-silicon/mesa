@@ -666,14 +666,50 @@ test_chip_scoped_minmax(enum agx_chip chip)
       blob_finish(&b);
    }
 
-   /* 3. Descriptor propagation: ordinary write, copy, immutable, push, meta,
-    *    embedded samplers, and non-embedded descriptor buffers. */
+   /* 3. Descriptor propagation: immutable-sampler layout hash, ordinary write,
+    *    update template, copy, immutable, push, meta, embedded samplers, and
+    *    non-embedded descriptor buffers. */
+   VkDescriptorSetLayout imm_norm_layout = create_set_layout(
+      &f->dev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 0, 0, &normal_samp);
    VkDescriptorSetLayout imm_mm_layout = create_set_layout(
-      &f->dev, VK_DESCRIPTOR_TYPE_SAMPLER, 0, 0, &minmax_samp);
+      &f->dev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 0, 0, &minmax_samp);
+   struct hk_descriptor_set_layout *hk_imm_norm =
+      vk_to_hk_descriptor_set_layout(
+         vk_descriptor_set_layout_from_handle(imm_norm_layout));
    struct hk_descriptor_set_layout *hk_imm_mm =
       vk_to_hk_descriptor_set_layout(
          vk_descriptor_set_layout_from_handle(imm_mm_layout));
+   CHECK(!hk_imm_norm->has_minmax_immutable_sampler);
    CHECK(hk_imm_mm->has_minmax_immutable_sampler == !native_minmax);
+   /* Two layouts differing only in immutable sampler reduction mode MUST hash
+    * differently on pre-Gen5 so a shader compiled against the weighted-average
+    * layout (with MIN/MAX lowering elided) cannot be reused for a MIN/MAX
+    * immutable sampler layout. */
+   const bool imm_hash_equal =
+      memcmp(hk_imm_norm->vk.blake3, hk_imm_mm->vk.blake3,
+             sizeof(hk_imm_norm->vk.blake3)) == 0;
+   CHECK(imm_hash_equal == native_minmax);
+   {
+      struct vk_descriptor_set_layout *imm_norm_l[1] = {&hk_imm_norm->vk};
+      struct vk_descriptor_set_layout *imm_mm_l[1] = {&hk_imm_mm->vk};
+      struct hk_api_shader *cs_imm_norm = compile_stage(
+         &f->dev, MESA_SHADER_COMPUTE,
+         build_sampled_2d_compute_shader_on_set(0), 1, imm_norm_l);
+      struct hk_api_shader *cs_imm_mm = compile_stage(
+         &f->dev, MESA_SHADER_COMPUTE,
+         build_sampled_2d_compute_shader_on_set(0), 1, imm_mm_l);
+      CHECK(cs_imm_norm->minmax_source == NULL &&
+            cs_imm_norm->minmax_set_mask == 0);
+      if (native_minmax) {
+         CHECK(cs_imm_mm->minmax_source == NULL &&
+               cs_imm_mm->minmax_set_mask == 0);
+      } else {
+         CHECK(cs_imm_mm->minmax_source != NULL &&
+               cs_imm_mm->minmax_set_mask == BITFIELD_BIT(0));
+      }
+      hk_api_shader_destroy(&f->dev.vk, &cs_imm_norm->vk, &f->dev.vk.alloc);
+      hk_api_shader_destroy(&f->dev.vk, &cs_imm_mm->vk, &f->dev.vk.alloc);
+   }
 
    VkDescriptorSetLayout push_layout = create_set_layout(
       &f->dev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -710,14 +746,14 @@ test_chip_scoped_minmax(enum agx_chip chip)
    VkDescriptorPool dpool = VK_NULL_HANDLE;
    CHECK(hk_CreateDescriptorPool(vk_dev, &pool_ci, NULL, &dpool) == VK_SUCCESS);
 
-   VkDescriptorSetLayout alloc_layouts[4] = {
-      ord_layout, ord_layout, ord_layout, imm_mm_layout,
+   VkDescriptorSetLayout alloc_layouts[5] = {
+      ord_layout, ord_layout, ord_layout, imm_mm_layout, ord_layout,
    };
-   VkDescriptorSet dsets[4] = {0};
+   VkDescriptorSet dsets[5] = {0};
    const VkDescriptorSetAllocateInfo alloc_info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
       .descriptorPool = dpool,
-      .descriptorSetCount = 4,
+      .descriptorSetCount = 5,
       .pSetLayouts = alloc_layouts,
    };
    CHECK(hk_AllocateDescriptorSets(vk_dev, &alloc_info, dsets) == VK_SUCCESS);
@@ -725,6 +761,7 @@ test_chip_scoped_minmax(enum agx_chip chip)
    struct hk_descriptor_set *set_mm = hk_descriptor_set_from_handle(dsets[1]);
    struct hk_descriptor_set *set_copy = hk_descriptor_set_from_handle(dsets[2]);
    struct hk_descriptor_set *set_imm = hk_descriptor_set_from_handle(dsets[3]);
+   struct hk_descriptor_set *set_tpl = hk_descriptor_set_from_handle(dsets[4]);
 
    write_sampler_to_set(&f->dev, dsets[0],
                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, normal_samp);
@@ -740,10 +777,37 @@ test_chip_scoped_minmax(enum agx_chip chip)
    };
    hk_UpdateDescriptorSets(vk_dev, 0, NULL, 1, &copy_info);
 
+   const VkDescriptorUpdateTemplateEntry tpl_entry = {
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .offset = 0,
+      .stride = sizeof(VkDescriptorImageInfo),
+   };
+   const VkDescriptorUpdateTemplateCreateInfo tpl_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+      .descriptorUpdateEntryCount = 1,
+      .pDescriptorUpdateEntries = &tpl_entry,
+      .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+      .descriptorSetLayout = ord_layout,
+   };
+   VkDescriptorUpdateTemplate tpl = VK_NULL_HANDLE;
+   CHECK(vk_common_CreateDescriptorUpdateTemplate(vk_dev, &tpl_ci, NULL,
+                                                  &tpl) == VK_SUCCESS);
+   const VkDescriptorImageInfo tpl_img_mm = {
+      .sampler = minmax_samp,
+      .imageView = VK_NULL_HANDLE,
+      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+   };
+   hk_UpdateDescriptorSetWithTemplate(vk_dev, dsets[4], tpl, &tpl_img_mm);
+   vk_common_DestroyDescriptorUpdateTemplate(vk_dev, tpl, NULL);
+
    CHECK(!set_norm->has_minmax_sampler);
    CHECK(set_mm->has_minmax_sampler == !native_minmax);
    CHECK(set_copy->has_minmax_sampler == !native_minmax);
    CHECK(set_imm->has_minmax_sampler == !native_minmax);
+   CHECK(set_tpl->has_minmax_sampler == !native_minmax);
 
    VkPipelineLayout pl_two = create_pipeline_layout(&f->dev, 2, two_vk_layouts);
    VkPipelineLayout pl_push = create_pipeline_layout(&f->dev, 1, &push_layout);
@@ -1048,20 +1112,47 @@ test_chip_scoped_minmax(enum agx_chip chip)
       struct vk_command_buffer *cmd_vk = &f->cmd.vk;
       const uint32_t gen0 = p_atomic_read(&f->cmd.pack_gen);
 
+      /* Verify combined border-only -> border+minmax twin resolution keeps
+       * minmax_emulating off until need_minmax == true (when border lazy twin
+       * is active for this chip). */
+      if (cs_set1->border_source != NULL) {
+         p_atomic_set(&f->pdev.border_emulation, 1);
+         struct hk_api_shader *cs_border_only =
+            hk_resolve_emulation_twin_ex(&f->dev, cs_set1, false, false);
+         CHECK(cs_border_only && cs_border_only != cs_set1);
+         CHECK(cs_border_only->border_emulating &&
+               !cs_border_only->minmax_emulating);
+         CHECK(cs_border_only->minmax_source != NULL &&
+               cs_border_only->minmax_set_mask == BITFIELD_BIT(1));
+         struct hk_api_shader *cs_border_mm =
+            hk_resolve_emulation_twin_ex(&f->dev, cs_border_only, false, true);
+         CHECK(cs_border_mm && cs_border_mm != cs_border_only);
+         CHECK(cs_border_mm->border_emulating &&
+               cs_border_mm->minmax_emulating);
+         p_atomic_set(&f->pdev.border_emulation, 0);
+      }
+
       /* Submit #1: minmax_emulation == 1, but neither UAB set has a MIN/MAX
-       * sampler -> MUST be a complete no-op! */
+       * sampler -> MUST be a complete no-op and cache checked_gen for O(1)
+       * repeat submits! */
       CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
             VK_SUCCESS);
       CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0);
+      const uint32_t checked1 =
+         p_atomic_read(&f->cmd.lazy_twin_minmax_checked_gen);
+      CHECK(checked1 != 0);
       CHECK(decode_agx3_cdm_program_va(sites[0].record) == va_a0);
       CHECK(decode_agx3_cdm_program_va(sites[1].record) == va_b0);
       CHECK(decode_agx3_cdm_program_va(sites[2].record) == va_c0);
 
-      /* Update ONLY uab_sets[0] with MIN/MAX sampler -> Submit #2 patches
-       * ONLY Site A, leaving Site B and Site C untouched! */
+      /* Update ONLY uab_sets[0] with MIN/MAX sampler -> bumps update_gen so
+       * Submit #2 patches ONLY Site A, leaving Site B and Site C untouched! */
+      const uint32_t ugen_before =
+         p_atomic_read(&f->pdev.minmax_desc_update_gen);
       write_sampler_to_set(&f->dev, uab_sets[0],
                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                            minmax_samp);
+      CHECK(p_atomic_read(&f->pdev.minmax_desc_update_gen) == ugen_before + 1);
       CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
             VK_SUCCESS);
       CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
@@ -1073,10 +1164,11 @@ test_chip_scoped_minmax(enum agx_chip chip)
       CHECK(decode_agx3_cdm_program_va(sites[1].record) == va_b0);
       CHECK(decode_agx3_cdm_program_va(sites[2].record) == va_c0);
 
-      /* Repeat submit without changes -> idempotent no-op. */
+      /* Repeat submit without changes -> idempotent no-op and caches new gen. */
       CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
             VK_SUCCESS);
       CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+      CHECK(p_atomic_read(&f->cmd.lazy_twin_minmax_checked_gen) != checked1);
 
       /* Flip border_emulation -> Submit #3 upgrades all 3 sites for border,
        * keeping Site A on border+minmax (not downgrading!) while Site B stays
@@ -1120,6 +1212,7 @@ test_chip_scoped_minmax(enum agx_chip chip)
    vk_common_DestroyPipelineLayout(vk_dev, pl_embed_mm, NULL);
    hk_DestroyDescriptorPool(vk_dev, dpool, NULL);
    vk_common_DestroyDescriptorSetLayout(vk_dev, ord_layout, NULL);
+   vk_common_DestroyDescriptorSetLayout(vk_dev, imm_norm_layout, NULL);
    vk_common_DestroyDescriptorSetLayout(vk_dev, imm_mm_layout, NULL);
    vk_common_DestroyDescriptorSetLayout(vk_dev, push_layout, NULL);
    vk_common_DestroyDescriptorSetLayout(vk_dev, embed_normal_layout, NULL);

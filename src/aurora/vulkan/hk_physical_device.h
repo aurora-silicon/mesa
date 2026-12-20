@@ -166,6 +166,11 @@ struct hk_physical_device {
     * promote to hk_minmax_twin(). */
    uint32_t minmax_desc_buffer_used;
 
+   /* Monotonic generation bumped whenever any pool descriptor set first gains
+    * a MIN/MAX sampler or minmax_desc_buffer_used flips to 1, so repeated
+    * submits can skip rescanning lazy-twin sites in O(1) when unchanged. */
+   uint32_t minmax_desc_update_gen;
+
    /* Set once a device of this GPU with Gen4 samplers creates a sampler with
     * a non-zero mipLodBias (hk_CreateSampler). Shaders compiled before then
     * leave software LOD-bias lowering out and switch to a biased twin when

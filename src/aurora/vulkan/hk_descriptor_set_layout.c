@@ -692,7 +692,11 @@ hk_CreateDescriptorSetLayout(VkDevice device,
         VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
        !(pCreateInfo->flags &
          VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT)) {
-      p_atomic_set(&pdev->minmax_desc_buffer_used, 1);
+      if (!__atomic_exchange_n(&pdev->minmax_desc_buffer_used, 1u,
+                               __ATOMIC_ACQ_REL)) {
+         __atomic_fetch_add(&pdev->minmax_desc_update_gen, 1u,
+                            __ATOMIC_ACQ_REL);
+      }
    }
 
    hk_descriptor_set_layout_hash(layout);

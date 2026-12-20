@@ -972,6 +972,19 @@ write_sampled_image_view_desc_general(
    return desc_size;
 }
 
+static inline void
+hk_descriptor_set_mark_minmax(struct hk_descriptor_set *set)
+{
+   if (!__atomic_exchange_n(&set->has_minmax_sampler, true,
+                            __ATOMIC_ACQ_REL) &&
+       set->base.device != NULL) {
+      struct hk_device *dev =
+         container_of(set->base.device, struct hk_device, vk);
+      __atomic_fetch_add(&hk_device_physical(dev)->minmax_desc_update_gen, 1u,
+                         __ATOMIC_ACQ_REL);
+   }
+}
+
 static void
 hk_descriptor_set_note_minmax_samplers(
    struct hk_descriptor_set *set,
@@ -995,7 +1008,7 @@ hk_descriptor_set_note_minmax_samplers(
          const struct hk_sampler *sampler =
             binding_layout->immutable_samplers[elem];
          if (unlikely(sampler && sampler->minmax_flags)) {
-            __atomic_store_n(&set->has_minmax_sampler, true, __ATOMIC_RELEASE);
+            hk_descriptor_set_mark_minmax(set);
             return;
          }
       }
@@ -1011,7 +1024,7 @@ hk_descriptor_set_note_minmax_samplers(
       if (info->sampler != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(hk_sampler, sampler, info->sampler);
          if (unlikely(sampler && sampler->minmax_flags)) {
-            __atomic_store_n(&set->has_minmax_sampler, true, __ATOMIC_RELEASE);
+            hk_descriptor_set_mark_minmax(set);
             return;
          }
       }
@@ -1958,7 +1971,7 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
          }
          if (unlikely(__atomic_load_n(&src->has_minmax_sampler,
                                       __ATOMIC_ACQUIRE))) {
-            __atomic_store_n(&dst->has_minmax_sampler, true, __ATOMIC_RELEASE);
+            hk_descriptor_set_mark_minmax(dst);
          }
          if ((dst_binding_layout->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS) &&
              hk_descriptor_type_is_image(dst_binding_layout->type)) {
@@ -2772,7 +2785,7 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
    struct hk_desc_publish_batch batch = {0};
 
    if (unlikely(layout->has_minmax_immutable_sampler))
-      set->has_minmax_sampler = true;
+      hk_descriptor_set_mark_minmax(set);
 
    if (layout->has_immutable_samplers) {
       for (uint32_t b = 0; b < layout->binding_count; b++) {
@@ -3263,8 +3276,14 @@ hk_get_descriptor(struct hk_device *dev,
            type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
           info && info->sampler != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(hk_sampler, sampler, info->sampler);
-         if (unlikely(sampler && sampler->minmax_flags))
-            p_atomic_set(&hk_device_physical(dev)->minmax_desc_buffer_used, 1);
+         if (unlikely(sampler && sampler->minmax_flags)) {
+            struct hk_physical_device *pdev = hk_device_physical(dev);
+            if (!__atomic_exchange_n(&pdev->minmax_desc_buffer_used, 1u,
+                                     __ATOMIC_ACQ_REL)) {
+               __atomic_fetch_add(&pdev->minmax_desc_update_gen, 1u,
+                                  __ATOMIC_ACQ_REL);
+            }
+         }
       }
 
       if (type != VK_DESCRIPTOR_TYPE_SAMPLER && info &&

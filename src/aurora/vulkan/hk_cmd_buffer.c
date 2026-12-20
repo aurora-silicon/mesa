@@ -815,6 +815,7 @@ hk_cmd_buffer_reset_lazy_twin_sites(struct hk_cmd_buffer *cmd)
    cmd->lazy_twin_min_lod_mask = 0;
    p_atomic_set(&cmd->lazy_twin_patched_border, 0);
    p_atomic_set(&cmd->lazy_twin_patched_minmax, 0);
+   p_atomic_set(&cmd->lazy_twin_minmax_checked_gen, 0);
    p_atomic_set(&cmd->lazy_twin_patched_lod_bias, 0);
    p_atomic_set(&cmd->lazy_twin_patched_long_texel, 0);
    p_atomic_set(&cmd->lazy_twin_patched_min_lod_mask, 0);
@@ -826,7 +827,8 @@ hk_lazy_twin_site_minmax_triggered(const struct hk_physical_device *pdev,
                                    const struct hk_lazy_twin_site *site,
                                    bool force_full)
 {
-   if (!site->needs_minmax || site->patched_minmax)
+   if (!site->needs_minmax ||
+       __atomic_load_n(&site->patched_minmax, __ATOMIC_ACQUIRE))
       return false;
    if (force_full)
       return true;
@@ -854,7 +856,7 @@ hk_lazy_twin_site_minmax_triggered(const struct hk_physical_device *pdev,
 
 static bool
 hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
-                                    const struct hk_cmd_buffer *cmd,
+                                    struct hk_cmd_buffer *cmd,
                                     bool force_full, bool *need_border_out,
                                     bool *need_minmax_out,
                                     bool *need_lod_bias_out,
@@ -876,11 +878,23 @@ hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
       if (force_full) {
          need_minmax = true;
       } else {
-         util_dynarray_foreach(&cmd->lazy_twin_sites,
-                               struct hk_lazy_twin_site, site) {
-            if (hk_lazy_twin_site_minmax_triggered(pdev, cmd, site, false)) {
-               need_minmax = true;
-               break;
+         uint32_t gen_token =
+            __atomic_load_n(&pdev->minmax_desc_update_gen, __ATOMIC_ACQUIRE) +
+            1u;
+         if (!gen_token)
+            gen_token = 1u;
+         if (__atomic_load_n(&cmd->lazy_twin_minmax_checked_gen,
+                             __ATOMIC_ACQUIRE) != gen_token) {
+            util_dynarray_foreach(&cmd->lazy_twin_sites,
+                                  struct hk_lazy_twin_site, site) {
+               if (hk_lazy_twin_site_minmax_triggered(pdev, cmd, site, false)) {
+                  need_minmax = true;
+                  break;
+               }
+            }
+            if (!need_minmax) {
+               __atomic_store_n(&cmd->lazy_twin_minmax_checked_gen, gen_token,
+                                __ATOMIC_RELEASE);
             }
          }
       }
@@ -1000,7 +1014,9 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
          site->needs_border && border_active && !prev_patched_border;
       const bool site_need_minmax =
          hk_lazy_twin_site_minmax_triggered(pdev, cmd, site, force_full);
-      const bool site_use_minmax = site_need_minmax || site->patched_minmax;
+      const bool site_use_minmax =
+         site_need_minmax ||
+         __atomic_load_n(&site->patched_minmax, __ATOMIC_ACQUIRE);
       const bool site_need_lod_bias =
          site->needs_lod_bias && lod_bias_active && !prev_patched_lod_bias;
       const bool site_need_long_texel =
@@ -1171,15 +1187,18 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
    }
 
    if (res == VK_SUCCESS) {
-      for (unsigned i = 0; i < staged_minmax_count; ++i)
-         staged_minmax_sites[i]->patched_minmax = true;
+      for (unsigned i = 0; i < staged_minmax_count; ++i) {
+         __atomic_store_n(&staged_minmax_sites[i]->patched_minmax, true,
+                          __ATOMIC_RELEASE);
+      }
       if (need_border || (cmd->lazy_twin_needs_border && border_active))
          __atomic_store_n(&cmd->lazy_twin_patched_border, 1u, __ATOMIC_RELEASE);
       if (cmd->lazy_twin_needs_minmax) {
          bool any_unpatched_minmax = false;
          util_dynarray_foreach(&cmd->lazy_twin_sites,
                                struct hk_lazy_twin_site, site) {
-            if (site->needs_minmax && !site->patched_minmax) {
+            if (site->needs_minmax &&
+                !__atomic_load_n(&site->patched_minmax, __ATOMIC_ACQUIRE)) {
                any_unpatched_minmax = true;
                break;
             }
