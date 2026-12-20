@@ -851,7 +851,8 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                         const struct hk_sync_resolved *sync,
                         struct drm_asahi_cmd_render *c, unsigned cmdbuf_index,
                         unsigned command_index, size_t header_offset,
-                        const struct hk_bg_eot *main_bg, const char *cover_miss)
+                        const struct hk_bg_eot *main_bg, const char *cover_miss,
+                        const struct hk_cover_detail *detail)
 {
    struct hk_frame_anatomy *fa = dev->frame_anatomy;
    struct hk_frame_anatomy_rec *rec = hk_fa_new_rec(s, dev, 'R', header_offset);
@@ -1002,6 +1003,11 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
          }
       } else {
          HK_FA_APPEND(" cover_miss=%s", cover_miss);
+         if (detail && detail->text[0] && vs && hk_fa_first_vs_miss(fa, vs)) {
+            const struct hk_cover_draw *d = &cs->cover_draw;
+            HK_FA_APPEND("(%s first_inst=%u attr_fmt=%u stride=%u)",
+                         detail->text, d->first_instance, d->format, d->stride);
+         }
          if (!strcmp(cover_miss, "gpu_written(copy)")) {
             const struct hk_cover_draw *d = &cs->cover_draw;
             const struct hk_cover_input inputs[] = {
@@ -1015,6 +1021,8 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                                copy.size, copy.owner == (uintptr_t)cs->cmd, copy.reason);
                   if (copy.src_copy_size)
                      HK_FA_APPEND(" src_copy_size=%" PRIu64, copy.src_copy_size);
+                  if (copy.src_reason)
+                     HK_FA_APPEND(" src_copy_reject=%s", copy.src_reason);
                   break;
                }
             }

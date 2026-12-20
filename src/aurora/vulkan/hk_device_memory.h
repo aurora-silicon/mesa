@@ -64,7 +64,7 @@ struct hk_cover_shadow {
    struct hk_device *dev;
    uint64_t offset;
    uint32_t size, refs;
-   bool claimed, ready;
+   bool claimed, ready, transient;
    bool invalid; /* Sticky under shader_reach.lock, even before publication. */
    uint32_t cmd_index, copy_index; /* Only read on the preparing queue. */
    uint8_t data[];
@@ -134,6 +134,7 @@ struct hk_device_memory {
    /* Sorted, disjoint byte intervals under shader_reach.lock. */
    struct util_dynarray cover_writes;
    struct hk_cover_shadow *cover_shadows; /* Same lock, append only. */
+   bool cover_transient; /* Atomic. Host-visible copy destinations in this BO. */
    bool cover_private; /* Only a shadow can supply bytes, never a CPU map. */
    const char *cover_reject; /* Immutable after insertion in cover_inputs. */
    bool cover_bda;
@@ -230,7 +231,7 @@ hk_cover_memory_reject(const struct hk_device_memory *mem,
 struct hk_cover_copy_note {
    uint64_t size, src_copy_size;
    uintptr_t owner; /* Diagnostic identity only, never dereferenced. */
-   const char *reason;
+   const char *reason, *src_reason;
 };
 struct hk_cover_copy_note hk_cover_copy_detail(struct hk_device_memory *mem,
                                                 uint64_t offset, uint64_t size);

@@ -8252,7 +8252,12 @@ check_ts_aliases:
             }
             struct drm_asahi_cmd_render_with_prior cmd;
             const char *cover_miss = NULL;
+            struct hk_cover_detail detail;
             struct hk_cover_order order = {0};
+            if (unlikely(anatomy && dev->cover_notes)) {
+               detail.text[0] = 0;
+               order.detail = &detail;
+            }
             if (unlikely(queue->cover_pending && cs->cover_draw.bg.usc &&
                          cs->cmd == cmdbuf && !cs->stream_owner)) {
                /* Segments can trim or renumber command buffers. Compare
@@ -8439,7 +8444,8 @@ check_ts_aliases:
                cmd.legacy.flags |= DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS;
             if (unlikely(anatomy))
                hk_frame_anatomy_render(anatomy, dev, cs, sync, &cmd.legacy, i,
-                                       nr_vdm + nr_cdm, payload->size, bg, cover_miss);
+                                       nr_vdm + nr_cdm, payload->size, bg, cover_miss,
+                                       order.detail);
             header.size = hk_drm_render_command_size(
                agx_chip_agx3_path(dev->dev.chip),
                queue->sync.exact_prior);

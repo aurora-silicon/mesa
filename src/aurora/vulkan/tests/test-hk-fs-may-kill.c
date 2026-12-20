@@ -515,7 +515,7 @@ enum hk_vs_z_clamp {
 };
 
 enum index_form {
-   INDEX_MUL, INDEX_SHIFTS, INDEX_CLAMP, INDEX_SELECT, INDEX_OPT, INDEX_DYNAMIC,
+   INDEX_MUL, INDEX_SHIFTS, INDEX_CLAMP, INDEX_SELECT, INDEX_OPT, INDEX_BASE, INDEX_DYNAMIC,
 };
 
 /* Four consecutive vectors in a flat constant buffer, with a twelve-vector
@@ -551,6 +551,8 @@ flat_matrix_position_ex(bool rows, bool bytes, enum hk_vs_z_clamp clamp,
    nir_def *base = nir_load_base_instance(&b);
    nir_def *relative = bytes ? nir_iadd(&b, instance, nir_ineg(&b, base))
                              : nir_isub(&b, instance, base);
+   if (form == INDEX_BASE)
+      relative = nir_iadd(&b, instance, base);
    nir_def *first = nir_imul_imm(&b, relative, 12);
    if (form == INDEX_SHIFTS)
       first = nir_iadd(&b, nir_ishl_imm(&b, relative, bytes ? 7 : 3),
@@ -830,7 +832,7 @@ static void
 check_private_uploads(struct hk_cmd_buffer *cmd)
 {
    enum {
-      UPDATE, STAGING, SEPARATE, POOL, POISON, SHORT, EMPTY, REVERSED,
+      UPDATE, STAGING, EXACT, HOST_HOP, SEPARATE, POOL, POISON, SHORT, EMPTY, REVERSED,
       TOO_LARGE, NO_BUDGET, STORAGE_ONLY,
    };
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -847,6 +849,12 @@ check_private_uploads(struct hk_cmd_buffer *cmd)
       struct hk_device_memory mem[3] = {
          {.copy_map = bytes}, {.cover_private = true}, {.cover_private = true},
       };
+      const bool exact = mode == EXACT || mode == HOST_HOP;
+      if (mode == HOST_HOP) {
+         mem[1].cover_private = false;
+         mem[1].cover_mapped = true;
+         mem[1].copy_map = bytes; /* Must never read this stale mapping. */
+      }
       struct hk_buffer buf[3] = {0};
       for (unsigned i = 0; i < 3; ++i) {
          simple_mtx_init(&mem[i].shader_reach.lock, mtx_plain);
@@ -863,8 +871,8 @@ check_private_uploads(struct hk_cmd_buffer *cmd)
          buf[i].va_bind_lo = 16;
       }
       const VkBufferCopy2 upload = {
-         .srcOffset = 4, .dstOffset = mode == SEPARATE ? 16 : 8,
-         .size = mode == SEPARATE ? sizeof(quad) : size,
+         .srcOffset = 4, .dstOffset = (exact || mode == SEPARATE) ? 16 : 8,
+         .size = (exact || mode == SEPARATE) ? sizeof(quad) : size,
       };
       VkBufferCopy2 copy = {
          .srcOffset = pool ? pool_size - 64 : 16, .dstOffset = 24, .size = sizeof(quad),
@@ -923,7 +931,22 @@ check_private_uploads(struct hk_cmd_buffer *cmd)
       const uint8_t *data = hk_cover_map(vb, &n, order);
       if (mode <= POOL) {
          CHECK(data && n == sizeof(quad) && !memcmp(data, quad, n));
-         order.copy_count = mode == STAGING ? 1 : 0;
+         if (exact) {
+            /* staging -> A -> B -> strip, all in one primary. Neither
+             * upload has been committed. Check both sides of B's ordinal. */
+            CHECK(sizeof(quad) == 48 && pending && pending->submit_next);
+            CHECK(!pending->ready && !pending->submit_next->ready);
+            struct hk_cover_draw d = {
+               .vertex = vb, .stride = 12, .width = 12, .components = 3,
+               .format = VK_FORMAT_R32G32B32_SFLOAT, .count = 4,
+               .shape = HK_VS_COVER_QUAD4_STRIP, .copy_count = 1,
+               .program.output = {0, 1, 2, 3},
+            };
+            CHECK(hk_cover_evaluate_ordered(&d, order));
+            d.copy_count++;
+            CHECK(!hk_cover_evaluate_ordered(&d, order));
+         }
+         order.copy_count = (mode == STAGING || exact) ? 1 : 0;
          CHECK(!hk_cover_map(vb, &n, order));
       } else {
          CHECK(!data && hk_cover_input_miss(vb));
@@ -934,11 +957,18 @@ check_private_uploads(struct hk_cmd_buffer *cmd)
                                             "private src_snap_miss=1";
          CHECK(note.reason && !strcmp(note.reason, why));
          if (mode >= TOO_LARGE)
-            CHECK(note.src_copy_size == size && note.size == sizeof(quad));
+            CHECK(note.src_copy_size == size && note.size == sizeof(quad) &&
+                  note.src_reason && !strcmp(note.src_reason, mode == TOO_LARGE ?
+                     "size" : mode == NO_BUDGET ? "device_budget" : "dst_usage"));
       }
       hk_cover_finish_copies(pending, true);
       data = hk_cover_map(vb, &n, (struct hk_cover_order){0});
       CHECK(!!data == (mode <= POOL));
+      if (mode == HOST_HOP) {
+         struct hk_cover_input a = {&mem[1], 32, 48};
+         CHECK(!mem[1].cover_shadows->ready);
+         CHECK(!hk_cover_map(a, &n, (struct hk_cover_order){0}));
+      }
       if (data) {
          CHECK(!memcmp(data, quad, sizeof(quad)));
          hk_cover_note_update(cmd, &buf[2], copy.dstOffset + 4, 4, bytes);
@@ -1010,7 +1040,22 @@ check_slab_copy(struct hk_cmd_buffer *cmd, const struct hk_cover_draw *draw,
    hk_cover_note_copy(cmd, &src, &dst, &region);
    note = hk_cover_copy_detail(&dst_mem, region.dstOffset, 64);
    CHECK(note.size == 512 && !strcmp(note.reason, "gpu_written"));
-   hk_cover_shadow_unref(dst_mem.cover_shadows);
+   /* A saturated allocation still has room for a disjoint 48 B hop.
+    * Never relax the byte-range exclusion or the device-wide cap. */
+   region = (VkBufferCopy2){.dstOffset = 600000, .size = HK_COVER_SHADOW_BUDGET - 4096};
+   uint8_t *pool = calloc(1, region.size);
+   CHECK(pool);
+   hk_cover_note_update(cmd, &dst, region.dstOffset, region.size, pool);
+   free(pool);
+   CHECK(dst_mem.cover_shadows->size == region.size);
+   region = (VkBufferCopy2){.dstOffset = 409600, .size = 48};
+   hk_cover_note_copy(cmd, &src, &dst, &region);
+   CHECK(dst_mem.cover_shadows->size == 48);
+   while (dst_mem.cover_shadows) {
+      struct hk_cover_shadow *s = dst_mem.cover_shadows;
+      dst_mem.cover_shadows = s->next;
+      hk_cover_shadow_unref(s);
+   }
    util_dynarray_clear(&cmd->cover_copies);
    util_dynarray_fini(&src_mem.cover_writes);
    util_dynarray_fini(&dst_mem.cover_writes);
@@ -1182,7 +1227,7 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
       float vertices[13][4];
       uint8_t vpad[48];
       uint32_t indices[64];
-      float matrices[3][16];
+      float matrices[4][16];
    } slab = {.vertices = {
       {-1, -1, 0, 1}, {1, -1, 0, 1}, {-1, 1, 0, 1}, {1, 1, 0, 1},
       {-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1},
@@ -1334,8 +1379,28 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    CHECK(hk_cover_evaluate(&cs.cover_draw) != NULL);
    vertices[3][2] = 0;
    vertices[3][3] = 0;
-   CHECK(hk_cover_evaluate(&cs.cover_draw) != NULL);
+   struct hk_cover_detail detail = {0};
+   struct hk_cover_order debug = {.detail = &detail};
+   CHECK(!strcmp(hk_cover_evaluate_ordered(&cs.cover_draw, debug), "transform"));
+   CHECK(strstr(detail.text, "w<=0 v=3"));
    vertices[3][3] = 1;
+   vertices[3][2] = -0.5f;
+   CHECK(!strcmp(hk_cover_evaluate_ordered(&cs.cover_draw, debug), "coverage"));
+   CHECK(strstr(detail.text, "z_clip"));
+   struct hk_cover_draw negative = cs.cover_draw;
+   negative.negative_one_to_one = true;
+   CHECK(!hk_cover_evaluate(&negative));
+   vertices[3][2] = 0;
+   for (unsigned i = 0; i < 4; ++i) {
+      vertices[i][0] *= 3;
+      vertices[i][1] *= 3;
+      vertices[i][3] = 3;
+   }
+   CHECK(!hk_cover_evaluate(&cs.cover_draw));
+   vertices[3][0] = nextafterf(3, 0);
+   CHECK(!strcmp(hk_cover_evaluate_ordered(&cs.cover_draw, debug), "coverage"));
+   CHECK(strstr(detail.text, "ndc_bbox="));
+   memcpy(vertices, clip_quad, sizeof(clip_quad));
    mem.cover_mapped = false;
    CHECK(hk_cover_evaluate(&cs.cover_draw) != NULL);
    mem.cover_mapped = true;
@@ -1384,6 +1449,29 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    gfx->vb[0].range++;
    CHECK(hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
    gfx->vb[0].range--;
+   const VkFormat formats[] = {VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
+                               VK_FORMAT_R16G16B16A16_SNORM};
+   for (unsigned k = 0; k < ARRAY_SIZE(formats); ++k) {
+      vi.attributes[0].format = formats[k];
+      dyn->vi_binding_strides[0] = k ? 8 : 4;
+      for (unsigned i = 0; i < 4; ++i) {
+         uint8_t *out = (uint8_t *)vertices + i * dyn->vi_binding_strides[0];
+         uint16_t xy[] = {i & 1 ? 0x3c00 : 0xbc00, i & 2 ? 0x3c00 : 0xbc00};
+         int16_t sn[] = {i & 1 ? 32767 : -32768, i & 2 ? 32767 : -32767, 0, 32767};
+         if (!k)
+            memcpy(out, xy, 4);
+         else if (k == 1)
+            memcpy(out, clip_quad[i], 8);
+         else
+            memcpy(out, sn, 8);
+      }
+      CHECK(!hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+      CHECK(!hk_cover_evaluate(&d));
+      memset(vertices, 0, 2 * (k == 1 ? 2 : 1));
+      CHECK(hk_cover_evaluate(&d));
+   }
+   memcpy(vertices, clip_quad, sizeof(clip_quad));
+   dyn->vi_binding_strides[0] = 16;
    vi.attributes[0].format = VK_FORMAT_R32G32B32A32_UINT;
    CHECK(hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
    vi.attributes[0].format = VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -1412,6 +1500,26 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    CHECK(hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0) == NULL);
    CHECK(hk_cover_evaluate(&d) == NULL);
 
+   /* A non-dyadic projection rounds to the exact edge. Contraction with
+    * a nonzero translation can give a different result and must fail. */
+   for (unsigned i = 0; i < 4; ++i)
+      vertices[i][0] *= 3;
+   mat[0] = 1.0f / 3;
+   CHECK(!hk_cover_evaluate(&d));
+   CHECK(!fesetround(FE_DOWNWARD));
+   CHECK(!strcmp(hk_cover_evaluate_ordered(&d, debug), "transform"));
+   CHECK(strstr(detail.text, "rounding_mode"));
+   CHECK(!fesetround(FE_TONEAREST));
+   mat[0] = nextafterf(mat[0], 0);
+   CHECK(hk_cover_evaluate(&d));
+   mat[0] = 1.0f / 3;
+   mat[12] = 1;
+   CHECK(!strcmp(hk_cover_evaluate_ordered(&d, debug), "transform"));
+   CHECK(strstr(detail.text, "contraction"));
+   mat[12] = 0;
+   mat[0] = 1;
+   memcpy(vertices, clip_quad, sizeof(clip_quad));
+
    for (unsigned bytes = 0; bytes < 2; ++bytes) {
       for (unsigned form = INDEX_MUL; form <= INDEX_DYNAMIC; ++form) {
          struct hk_vs_position_note note = {0};
@@ -1429,6 +1537,21 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
             struct hk_cover_draw proof;
             CHECK(!hk_cover_record(cmd, &proof, &test, strip, HK_VS_COVER_QUAD4_STRIP, 0));
             CHECK(!hk_cover_evaluate(&proof));
+            if (form == INDEX_BASE) {
+               CHECK(test.ubos[0].instance_stride == 192);
+               struct agx_draw inst = strip;
+               inst.start_instance = 1;
+               CHECK(hk_cover_record(cmd, &proof, &test, inst, HK_VS_COVER_QUAD4_STRIP, 0));
+               addr.size = sizeof(slab.matrices);
+               memcpy(slab.matrices[3], mat, 64);
+               CHECK(!hk_cover_record(cmd, &proof, &test, inst, HK_VS_COVER_QUAD4_STRIP, 0));
+               CHECK(proof.ubos[0].offset == 768 + 192 && !hk_cover_evaluate(&proof));
+               slab.matrices[3][0] = 0;
+               CHECK(hk_cover_evaluate(&proof));
+               inst.start_instance = UINT32_MAX;
+               CHECK(hk_cover_record(cmd, &proof, &test, inst, HK_VS_COVER_QUAD4_STRIP, 0));
+               addr.size = 64;
+            }
          }
       }
    }
@@ -1450,7 +1573,8 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    mat[0] = 2;
    CHECK(!strcmp(hk_cover_evaluate(&proof), "coverage"));
    mat[0] = 3;
-   CHECK(!strcmp(hk_cover_evaluate(&proof), "transform"));
+   CHECK(!strcmp(hk_cover_evaluate_ordered(&proof, debug), "transform"));
+   CHECK(strstr(detail.text, "divisor") && strstr(detail.text, "b=3"));
    mat[0] = 1;
    mat[5] = 0;
    CHECK(!strcmp(hk_cover_evaluate(&proof), "transform"));
@@ -1499,7 +1623,9 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
       mat[12] = 0x1p-70f;
       CHECK(!strcmp(hk_cover_evaluate(&proof), "transform"));
       mat[0] = NAN;
-      CHECK(!strcmp(hk_cover_evaluate(&proof), "transform"));
+      CHECK(!strcmp(hk_cover_evaluate_ordered(&proof, debug), "transform"));
+      CHECK(strstr(detail.text, "non_finite") && strstr(detail.text, "off=768") &&
+            strstr(detail.text, stages.ubos[0].set ? "ubo=1" : "ubo=0"));
       mat[0] = 1;
       mat[12] = 0;
       project[1] = INFINITY;
@@ -1526,7 +1652,8 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
       CHECK((hk_cover_evaluate(&proof) == NULL) == (form == INLINE));
       if (form == COEFF_SUM || form == SCALED_ROW) {
          mat[0] = 0.1f;
-         CHECK(!strcmp(hk_cover_evaluate(&proof), "transform"));
+         CHECK(!strcmp(hk_cover_evaluate(&proof),
+                       form == COEFF_SUM ? "transform" : "coverage"));
       }
       mat[0] = mat[5] = 1;
    }
@@ -1611,7 +1738,9 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    CHECK(hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
    set.update_after_bind = false;
    strip.start_instance = 1;
-   CHECK(hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
+   /* load_instance_id alone is relative to firstInstance. */
+   CHECK(!hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+   CHECK(!hk_cover_evaluate(&d));
 
    strip.start_instance = 0;
    struct hk_descriptor_state *desc = &gfx->descriptors;
@@ -1633,12 +1762,12 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    memcpy(slab.matrices[2], mat, 64);
    slab.matrices[2][0] *= 0.5f;
    desc->buffer_active = BITFIELD_BIT(1);
-   for (uint32_t off = 64; off <= 192; off += 64) {
+   for (uint32_t off = 64; off <= 256; off += 64) {
       hk_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                vk_pipeline_layout_to_handle(&pl), 0, 1,
                                &handle, 1, &off);
       miss = hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0);
-      if (off == 192) {
+      if (off == 256) {
          CHECK(miss && !strcmp(miss, "bounds"));
       } else {
          CHECK(!miss && d.ubos[0].offset == 768 + off);
@@ -1890,6 +2019,7 @@ check_chip(enum agx_chip chip, unsigned clusters)
    struct hk_cs stream = {.type = HK_CS_VDM};
    gfx->render.zls_first_cs = &stream;
 
+   dyn->rs.depth_clip_enable = VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP;
    check_buffered_draws(cmd);
 
    /* Raw load_vertex_id depends on firstVertex: non-zero start must not cover. */

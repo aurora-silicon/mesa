@@ -6,6 +6,8 @@
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_frame_anatomy.h"
+#include "util/half_float.h"
+#include <fenv.h>
 #include <float.h>
 #include <math.h>
 
@@ -33,57 +35,70 @@ hk_cover_input_miss(struct hk_cover_input input)
 struct hk_cover_order {
    const struct hk_cover_shadow *pending;
    uint32_t cmd_index, copy_count;
+   struct hk_cover_detail *detail;
 };
 
 static inline bool
 hk_cover_visible(const struct hk_cover_shadow *s, struct hk_cover_order order)
 {
-   if (p_atomic_read(&s->ready))
-      return true;
    for (const struct hk_cover_shadow *p = order.pending; p; p = p->submit_next) {
       if (p == s)
          return p->cmd_index < order.cmd_index ||
                 (p->cmd_index == order.cmd_index && p->copy_index < order.copy_count);
    }
-   return false;
+   return !s->transient && p_atomic_read(&s->ready);
 }
 
+/* A host-visible intermediate can be overwritten by the host after this
+ * submission. Use only its ordered pending bytes, never publish them or
+ * fall through to a stale CPU map for any part of a GPU destination. */
 static inline const uint8_t *
-hk_cover_map_shadow(struct hk_cover_input input, uint32_t *available,
-                    struct hk_cover_order order, const char **miss)
+hk_cover_resolve(struct hk_cover_input input, uint32_t *available,
+                 struct hk_cover_order order, const char **miss, bool copying)
 {
-   const uint8_t *map = NULL;
-   simple_mtx_lock(&input.mem->shader_reach.lock);
-   if (miss)
-      *miss = input.mem->cover_shadows ? "private src_snap_miss=1"
-                                       : "private src_has_snap=0";
-   for (struct hk_cover_shadow *s = input.mem->cover_shadows; s; s = s->next) {
-      uint64_t off = input.offset - s->offset;
-      if (off < s->size && !s->invalid && hk_cover_visible(s, order)) {
-         *available = MIN2(input.size, s->size - off);
-         map = s->data + off;
-         break;
+   struct hk_device_memory *mem = input.mem;
+   *available = input.size;
+   if (!mem)
+      return NULL;
+
+   if (mem->cover_private || unlikely(p_atomic_read(&mem->cover_transient))) {
+      const uint8_t *map = NULL;
+      bool gpu = mem->cover_private;
+      simple_mtx_lock(&mem->shader_reach.lock);
+      for (struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
+         if (input.offset >= s->offset + s->size ||
+             s->offset >= input.offset + input.size)
+            continue;
+         gpu = true;
+         uint64_t off = input.offset - s->offset;
+         if (off < s->size && !s->invalid && hk_cover_visible(s, order)) {
+            *available = MIN2(input.size, s->size - off);
+            map = s->data + off;
+            break;
+         }
       }
+      if (gpu && miss && (!map || *available != input.size))
+         *miss = mem->cover_shadows ? "private src_snap_miss=1"
+                                     : "private src_has_snap=0";
+      simple_mtx_unlock(&mem->shader_reach.lock);
+      if (gpu)
+         return map;
    }
-   simple_mtx_unlock(&input.mem->shader_reach.lock);
-   return map;
+   if (!copying && !p_atomic_read(&mem->cover_mapped))
+      return NULL;
+   /* The application may move its mapping. Use only the independent
+    * whole-BO mapping retained until FreeMemory. */
+   const uint8_t *map = hk_device_memory_copy_map(mem);
+   if (!map && miss)
+      *miss = "map";
+   return map ? map + input.offset : NULL;
 }
 
 static inline const uint8_t *
 hk_cover_map(struct hk_cover_input input, uint32_t *available,
              struct hk_cover_order order)
 {
-   *available = input.size;
-   if (!input.mem)
-      return NULL;
-   if (input.mem->cover_private)
-      return hk_cover_map_shadow(input, available, order, NULL);
-   if (!p_atomic_read(&input.mem->cover_mapped))
-      return NULL;
-   /* The application may move its mapping. Use only the independent
-    * whole-BO mapping retained until FreeMemory. */
-   const uint8_t *map = hk_device_memory_copy_map(input.mem);
-   return map ? map + input.offset : NULL;
+   return hk_cover_resolve(input, available, order, NULL, false);
 }
 
 struct hk_cover_copy {
@@ -100,7 +115,10 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
                       const void *inline_data)
 {
    struct hk_device_memory *mem = dst->va_bind_mem;
-   if (!mem || !mem->cover_private)
+   if (!mem || (!mem->cover_private &&
+                (inline_data || r->size > 256 || !mem->cover_size ||
+                 mem->cover_reject ||
+                 !(dst->vk.usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT))))
       return "dst_not_private";
    if (!r->size || r->size > HK_COVER_COPY_MAX)
       return "size";
@@ -109,8 +127,8 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
       return "dst_range";
    if (!(dst->vk.usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                           VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) &&
-       !(inline_data && (dst->vk.usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)))
+                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)))
       return "dst_usage";
    if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
        (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
@@ -136,13 +154,18 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
       return "dst_written";
 
    simple_mtx_lock(&mem->shader_reach.lock);
+   /* Preserve space for small forwarding copies even after a full pool
+    * upload. All snapshots still count against the global device cap. */
+   const unsigned max_bytes =
+      HK_COVER_SHADOW_BUDGET + (to.size <= 256 ? 16384 : 0);
+   const unsigned max_count = to.size <= 256 ? 128 : 64;
    unsigned n = 0, bytes = to.size;
    for (struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
       bytes += s->size;
-      if (++n >= 64 || bytes > HK_COVER_SHADOW_BUDGET ||
+      if (++n >= max_count || bytes > max_bytes ||
           (to.offset < s->offset + s->size && s->offset < to.offset + to.size)) {
          simple_mtx_unlock(&mem->shader_reach.lock);
-         return n >= 64 || bytes > HK_COVER_SHADOW_BUDGET ? "budget" : "overlap";
+         return n >= max_count || bytes > max_bytes ? "budget" : "overlap";
       }
    }
    /* Charge before allocating, across all memory objects. Leave room for
@@ -172,6 +195,9 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
     * until this command reaches its ordinal in a successful submission. */
    if (inline_data)
       memcpy(shadow->data, inline_data, to.size);
+   shadow->transient = !mem->cover_private;
+   if (shadow->transient)
+      p_atomic_set(&mem->cover_transient, true);
    shadow->dev = dev;
    shadow->refs = 1;
    shadow->offset = to.offset;
@@ -191,8 +217,11 @@ hk_cover_copy_failure(struct hk_cmd_buffer *cmd, uint64_t size, const char *why,
    struct hk_cover_copy_note note = {
       .size = size, .owner = (uintptr_t)cmd, .reason = why,
    };
-   if (src && src->cover_notes && !strcmp(why, "gpu_written(copy)"))
-      note.src_copy_size = hk_cover_copy_detail(src, offset, size).size;
+   if (src && src->cover_notes && !strcmp(why, "gpu_written(copy)")) {
+      struct hk_cover_copy_note prev = hk_cover_copy_detail(src, offset, size);
+      note.src_copy_size = prev.size;
+      note.src_reason = prev.src_reason ? prev.src_reason : prev.reason;
+   }
    return note;
 }
 
@@ -240,23 +269,14 @@ hk_cover_prepare_copies(struct hk_cmd_buffer *cmd, unsigned cmd_index, bool inpu
       if (!why && hk_cover_input_miss(copy->dst))
          why = "dst_written";
       if (!why && copy->src.mem) {
-         const uint8_t *map;
-         if (copy->src.mem->cover_private) {
-            /* A draw can use a prefix of a binding. A copy must prove every
-             * byte, from one immutable upload ordered before this copy. */
-            struct hk_cover_order order = {*pending, cmd_index, index};
-            uint32_t available = 0;
-            const char *miss;
-            map = hk_cover_map_shadow(copy->src, &available, order, &miss);
-            if (!map || available != s->size)
-               why = miss;
-         } else {
-            map = hk_device_memory_copy_map(copy->src.mem);
-            if (map)
-               map += copy->src.offset;
-            else
-               why = "map";
-         }
+         /* Only earlier ordinals are visible. Unlike a draw binding, the
+          * source must supply all bytes from one immutable upload. */
+         struct hk_cover_order order = {
+            .pending = *pending, .cmd_index = cmd_index, .copy_count = index,
+         };
+         uint32_t available;
+         const uint8_t *map = hk_cover_resolve(copy->src, &available, order,
+                                               &why, true);
          if (!why)
             memcpy(s->data, map, s->size);
       }
@@ -285,7 +305,7 @@ hk_cover_finish_copies(struct hk_cover_shadow *pending, bool success)
    while (pending) {
       struct hk_cover_shadow *s = pending;
       pending = s->submit_next;
-      if (success)
+      if (success && !s->transient)
          p_atomic_set(&s->ready, true);
       hk_cover_shadow_unref(s);
    }
@@ -356,9 +376,14 @@ hk_cover_push_ubo(const struct hk_descriptor_set_layout *layout, unsigned bindin
 static inline const char *
 hk_cover_bind_ubo(struct hk_device *dev, struct hk_cover_input *input,
                   const struct hk_descriptor_state *desc,
-                  const struct hk_vs_position *position, unsigned ubo)
+                  const struct hk_vs_position *position, unsigned ubo,
+                  uint32_t first_instance)
 {
    const struct hk_position_ubo p = position->ubos[ubo];
+   if (first_instance && p.instance_stride &&
+       (first_instance > UINT16_MAX || p.instance_stride == UINT32_MAX))
+      return "first_instance";
+   const uint64_t offset = p.offset + (uint64_t)first_instance * p.instance_stride;
    if (p.set >= HK_MAX_SETS)
       return "ubo_type";
    const uint32_t bit = BITFIELD_BIT(p.set);
@@ -416,14 +441,14 @@ hk_cover_bind_ubo(struct hk_device *dev, struct hk_cover_input *input,
          return "bounds";
       bytes = MAX2(bytes, offset + 4);
    }
-   if (addr.sparse_map_page || p.offset > addr.size ||
-       addr.size - p.offset < bytes || ((addr.base_addr | p.offset) & 3))
+   if (addr.sparse_map_page || offset > addr.size ||
+       addr.size - offset < bytes || ((addr.base_addr | offset) & 3))
       return "bounds";
    const char *miss =
       hk_cover_bind(dev, input, (struct hk_addr_range){addr.base_addr, addr.size},
                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, original);
    if (!miss) {
-      input->offset += p.offset;
+      input->offset += offset;
       input->size = bytes;
    }
    return miss;
@@ -469,7 +494,7 @@ hk_cover_record(struct hk_cmd_buffer *cmd, struct hk_cover_draw *out,
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    const struct vk_vertex_input_state *vi = dyn->vi;
-   if (agx_is_indirect(draw.b) || draw.start_instance || draw.b.count[1] != 1 ||
+   if (agx_is_indirect(draw.b) || draw.b.count[1] != 1 ||
        draw.restart || p->components < 2 || p->components > 4 ||
        !hk_cover_program_valid(&p->program, p->components) ||
        draw.b.count[0] != (shape == HK_VS_COVER_TRI3 ? 3 :
@@ -481,18 +506,28 @@ hk_cover_record(struct hk_cmd_buffer *cmd, struct hk_cover_draw *out,
    if (a.binding >= AGX_MAX_VBUFS || !(vi->bindings_valid & BITFIELD_BIT(a.binding)) ||
        vi->bindings[a.binding].input_rate != VK_VERTEX_INPUT_RATE_VERTEX)
       return "vertex";
-   const unsigned n = a.format == VK_FORMAT_R32G32_SFLOAT ? 2 :
-                      a.format == VK_FORMAT_R32G32B32_SFLOAT ? 3 :
-                      a.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 4 : 0;
+   unsigned n, elem = 4;
+   switch (a.format) {
+   case VK_FORMAT_R32G32_SFLOAT: n = 2; break;
+   case VK_FORMAT_R32G32B32_SFLOAT: n = 3; break;
+   case VK_FORMAT_R32G32B32A32_SFLOAT: n = 4; break;
+   case VK_FORMAT_R16G16_SFLOAT: n = 2; elem = 2; break;
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+   case VK_FORMAT_R16G16B16A16_SNORM: n = 4; elem = 2; break;
+   default: return "attr_fmt";
+   }
    uint32_t stride = dyn->vi_binding_strides[a.binding];
    struct hk_addr_range vb = gfx->vb[a.binding];
-   if (!n || n < p->components || ((vb.addr | a.offset | stride) & 3) ||
-       a.offset > stride || stride - a.offset < 4 * n || a.offset >= vb.range)
+   if (((vb.addr | a.offset | stride) & (elem - 1)) ||
+       a.offset > stride || stride - a.offset < elem * n || a.offset >= vb.range)
       return "vertex";
 
    struct hk_cover_draw d = {
       .shape = shape, .required = required, .stride = stride, .offset = a.offset,
-      .width = 4 * n, .components = p->components, .program = p->program,
+      .format = a.format, .width = elem * n, .components = MIN2(n, p->components),
+      .first_instance = draw.start_instance, .program = p->program,
+      .negative_one_to_one = dyn->vp.depth_clip_negative_one_to_one,
+      .depth_clip_disabled = !vk_rasterization_state_depth_clip_enable(&dyn->rs),
       .copy_count = util_dynarray_num_elements(&cmd->cover_copies, struct hk_cover_copy),
       .count = draw.b.count[0], .first = draw.start,
    };
@@ -519,7 +554,8 @@ hk_cover_record(struct hk_cmd_buffer *cmd, struct hk_cover_draw *out,
    }
    for (unsigned j = 0; j < HK_POS_UBOS && !miss; ++j) {
       if (p->program.loads[j])
-         miss = hk_cover_bind_ubo(dev, &d.ubos[j], &gfx->descriptors, p, j);
+         miss = hk_cover_bind_ubo(dev, &d.ubos[j], &gfx->descriptors, p, j,
+                                  draw.start_instance);
    }
 done:
    /* Retain the failed input range only for copy diagnostics. */
@@ -542,33 +578,46 @@ hk_cover_float(float x)
  * This allows a model-space translation in pixels well outside clip space. */
 struct hk_cover_sum {
    float magnitude, limit;
+   /* Preserve a rounded product through zero terms. A later addition
+    * must give the same result with and without contraction. */
+   float a, b;
+   bool multiple;
 };
 
 static inline struct hk_cover_sum
 hk_cover_term(float x)
 {
    if (x == 0)
-      return (struct hk_cover_sum){0, FLT_MAX};
+      return (struct hk_cover_sum){.limit = FLT_MAX};
    uint32_t bits = fui(fabsf(x));
    unsigned exp = (bits >> 23) + ffs((bits & 0x7fffff) | 0x800000);
-   return (struct hk_cover_sum){fabsf(x), uif(MIN2(exp, 254) << 23)};
+   return (struct hk_cover_sum){
+      .magnitude = fabsf(x), .limit = uif(MIN2(exp, 254) << 23),
+   };
 }
 
-/* A rounded CPU result on a clip edge is insufficient evidence. A double
- * holds the exact product of two floats. Bound each additive chain on a
- * dyadic grid so every partial sum is exact even after reassociation or
- * contraction. Only divide by powers of two with a normal reciprocal. */
-static inline bool
-hk_cover_transform(float dst[4], float *reg, const struct hk_position_program *p)
+/* A double holds the exact product of two floats. Keep the grid proof for
+ * long sums. For just two nonzero terms we can instead check both possible
+ * contractions explicitly. Never infer coverage from a tolerance. */
+static inline const char *
+hk_cover_transform(float dst[4], float *reg, const struct hk_position_program *p,
+                   unsigned *instruction)
 {
    struct hk_cover_sum sums[HK_POS_FIRST_OP + HK_POS_OPS];
    for (unsigned i = 0; i < p->count; ++i) {
+      *instruction = i;
       const struct hk_position_instr op = p->ops[i];
       const float a = reg[op.a], b = reg[op.b], c = reg[op.c];
       double value;
       struct hk_cover_sum sum = {0};
       switch (op.op) {
-      case HK_POS_NEG: value = -a; break;
+      case HK_POS_NEG:
+         value = -a;
+         if (op.a >= HK_POS_FIRST_OP) {
+            sum = sums[op.a];
+            sum.a = -sum.a;
+         }
+         break;
       case HK_POS_ABS: value = fabsf(a); break;
       case HK_POS_SAT: value = CLAMP(a, 0.0f, 1.0f); break;
       case HK_POS_MIN: value = MIN2(a, b); break;
@@ -577,45 +626,74 @@ hk_cover_transform(float dst[4], float *reg, const struct hk_position_program *p
       case HK_POS_RCP: {
          float divisor = op.op == HK_POS_DIV ? b : a;
          if (divisor == 0 || (fui(divisor) & 0x7fffff) || fabsf(divisor) > 0x1p126f)
-            return false;
+            return "divisor";
          value = (op.op == HK_POS_DIV ? (double)a : 1.0) / divisor;
          break;
       }
-      case HK_POS_MUL: value = (double)a * b; break;
+      case HK_POS_MUL:
       case HK_POS_FMA:
       case HK_POS_ADD:
       case HK_POS_SUB: {
-         const bool fma = op.op == HK_POS_FMA;
-         const double x = fma ? (double)a * b : a;
-         const double y = fma ? c : op.op == HK_POS_SUB ? -b : b;
-         const unsigned right = fma ? op.c : op.b;
-         if (fabs(x) > FLT_MAX || (double)(float)x != x || !hk_cover_float(x))
-            return false;
-         struct hk_cover_sum left_sum = fma || op.a < HK_POS_FIRST_OP
-                                           ? hk_cover_term(x) : sums[op.a];
-         struct hk_cover_sum right_sum = right < HK_POS_FIRST_OP
-                                            ? hk_cover_term(y) : sums[right];
-         sum.limit = MIN2(left_sum.limit, right_sum.limit);
-         double magnitude = (double)left_sum.magnitude + right_sum.magnitude;
+         const bool mul = op.op == HK_POS_MUL || op.op == HK_POS_FMA;
+         const double product = mul ? (double)a * b : a;
+         if (fabs(product) > FLT_MAX || (product && fabs(product) < FLT_MIN))
+            return "product_range";
+         float x = product;
+         struct hk_cover_sum left = mul || op.a < HK_POS_FIRST_OP
+                                      ? hk_cover_term(x) : sums[op.a];
+         if (product != x) {
+            if (fegetround() != FE_TONEAREST)
+               return "rounding_mode";
+            left.a = a;
+            left.b = b;
+         }
+         if (op.op == HK_POS_MUL) {
+            sum = left;
+            value = x;
+            break;
+         }
+         const float y = mul ? c : op.op == HK_POS_SUB ? -b : b;
+         const unsigned r = mul ? op.c : op.b;
+         struct hk_cover_sum right = r < HK_POS_FIRST_OP ? hk_cover_term(y) : sums[r];
+         if (op.op == HK_POS_SUB)
+            right.a = -right.a;
+         value = (double)x + y;
+         if (left.magnitude == 0 || right.magnitude == 0) {
+            sum = left.magnitude == 0 ? right : left;
+            break;
+         }
+         sum.multiple = true;
+         if (left.a || right.a) {
+            /* Three or more terms could be reassociated. */
+            if (left.multiple || right.multiple || fabs(value) > FLT_MAX)
+               return "rounded_chain";
+            float rounded = value;
+            if ((left.a && fmaf(left.a, left.b, y) != rounded) ||
+                (right.a && fmaf(right.a, right.b, x) != rounded))
+               return "contraction";
+            value = rounded;
+            sum.magnitude = FLT_MAX;
+            sum.limit = FLT_MIN; /* Reject another nonzero addend. */
+            break;
+         }
+         sum.limit = MIN2(left.limit, right.limit);
+         double magnitude = (double)left.magnitude + right.magnitude;
          if (sum.limit < FLT_MIN * 0x1p24f || magnitude > sum.limit)
-            return false;
+            return "sum_grid";
          sum.magnitude = magnitude;
-         value = x + y;
          break;
       }
-      default: return false;
+      default: return "opcode";
       }
       if (fabs(value) > FLT_MAX || (double)(float)value != value ||
           !hk_cover_float((float)value))
-         return false;
+         return "result_range";
       reg[HK_POS_FIRST_OP + i] = value;
-      if (op.op == HK_POS_NEG && op.a >= HK_POS_FIRST_OP)
-         sum = sums[op.a];
       sums[HK_POS_FIRST_OP + i] = sum.limit ? sum : hk_cover_term(value);
    }
    for (unsigned i = 0; i < 4; ++i)
       dst[i] = reg[p->output[i]];
-   return dst[3] > 0;
+   return dst[3] > 0 ? NULL : "w<=0";
 }
 
 static inline const char *
@@ -661,8 +739,17 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
    for (unsigned i = 0; i < p->words; ++i) {
       if (!((p->loads[0] | p->loads[1]) & BITFIELD64_BIT(i)))
          reg[4 + i] = uif(p->word[i]);
-      if (!hk_cover_float(reg[4 + i]))
+      if (!hk_cover_float(reg[4 + i])) {
+         if (order.detail) {
+            int slot = p->loads[0] & BITFIELD64_BIT(i) ? 0 :
+                       p->loads[1] & BITFIELD64_BIT(i) ? 1 : -1;
+            snprintf(order.detail->text, sizeof(order.detail->text),
+                     "non_finite_or_denorm word=%u ubo=%d off=%" PRIu64 " bits=%08x",
+                     i, slot, slot < 0 ? 0 : d->ubos[slot].offset + p->word[i],
+                     fui(reg[4 + i]));
+         }
          return "transform";
+      }
    }
 
    float pos[6][4];
@@ -679,18 +766,85 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
       if (off > vb_size || d->width > vb_size - off)
          return "bounds";
 
-      memcpy(reg, vb + off, 4 * d->components);
-      for (unsigned j = 0; j < d->components; ++j) {
-         if (!hk_cover_float(reg[j]))
-            return "transform";
+      /* Vulkan fills absent Z/W with 0/1, including vec4 shader inputs
+       * backed by two-component formats. Only admit exact SNORM endpoints. */
+      reg[2] = 0;
+      reg[3] = 1;
+      if (d->format == VK_FORMAT_R16G16_SFLOAT ||
+          d->format == VK_FORMAT_R16G16B16A16_SFLOAT ||
+          d->format == VK_FORMAT_R16G16B16A16_SNORM) {
+         for (unsigned j = 0; j < d->components; ++j) {
+            uint16_t bits;
+            memcpy(&bits, vb + off + 2 * j, 2);
+            if (d->format == VK_FORMAT_R16G16B16A16_SNORM) {
+               int16_t v = bits;
+               if (v && v > -32767 && v < 32767)
+                  return "attr_snorm";
+               reg[j] = v < 0 ? -1 : v > 0;
+            } else {
+               if ((bits & 0x7fff) && (bits & 0x7fff) < 0x400)
+                  return "attr_denorm";
+               reg[j] = _mesa_half_to_float(bits);
+            }
+         }
+      } else {
+         memcpy(reg, vb + off, 4 * d->components);
       }
-      if (!hk_cover_transform(pos[i], reg, p))
+      for (unsigned j = 0; j < d->components; ++j) {
+         if (!hk_cover_float(reg[j])) {
+            if (order.detail)
+               snprintf(order.detail->text, sizeof(order.detail->text),
+                        "non_finite_or_denorm v=%u channel=%u bits=%08x",
+                        i, j, fui(reg[j]));
+            return "transform";
+         }
+      }
+      unsigned instruction = 0;
+      miss = hk_cover_transform(pos[i], reg, p, &instruction);
+      if (miss) {
+         if (order.detail) {
+            if (!strcmp(miss, "w<=0")) {
+               snprintf(order.detail->text, sizeof(order.detail->text),
+                        "%s v=%u xyzw=[%.9g,%.9g,%.9g,%.9g]", miss, i,
+                        pos[i][0], pos[i][1], pos[i][2], pos[i][3]);
+            } else {
+               struct hk_position_instr op = p->ops[instruction];
+               snprintf(order.detail->text, sizeof(order.detail->text),
+                        "%s v=%u op=%u:%u a=%.9g b=%.9g c=%.9g", miss, i,
+                        instruction, op.op, reg[op.a], reg[op.b], reg[op.c]);
+            }
+         }
          return "transform";
+      }
+      /* Only XYW enters the perimeter test. Normalize the accepted depth
+       * interval to the standard clip convention for that helper. */
+      if (d->depth_clip_disabled ||
+          (d->negative_one_to_one && pos[i][2] >= -pos[i][3] && pos[i][2] < 0))
+         pos[i][2] = 0;
    }
 
    enum hk_vs_cover_winding winding;
-   if (!hk_vs_buffer_coverage(pos, d->shape, &winding))
+   if (!hk_vs_buffer_coverage(pos, d->shape, &winding)) {
+      if (order.detail) {
+         float x0 = FLT_MAX, x1 = -FLT_MAX, y0 = FLT_MAX, y1 = -FLT_MAX;
+         for (unsigned i = 0; i < d->count; ++i) {
+            float w = pos[i][3], z = pos[i][2];
+            if (z < 0 || z > w) {
+               snprintf(order.detail->text, sizeof(order.detail->text),
+                        "z_clip v=%u z=%.9g w=%.9g", i, z, w);
+               return "coverage";
+            }
+            float x = pos[i][0] / w, y = pos[i][1] / w;
+            x0 = MIN2(x0, x);
+            x1 = MAX2(x1, x);
+            y0 = MIN2(y0, y);
+            y1 = MAX2(y1, y);
+         }
+         snprintf(order.detail->text, sizeof(order.detail->text),
+                  "ndc_bbox=[%.9g,%.9g,%.9g,%.9g] w0=%.9g", x0, x1, y0, y1, pos[0][3]);
+      }
       return "coverage";
+   }
    return d->required && d->required != winding ? "winding" : NULL;
 }
 

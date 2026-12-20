@@ -144,6 +144,8 @@ struct hk_position_ubo {
    uint16_t set, binding;
    /* Compiled layout offset + 1. Zero means no proven push binding. */
    uint16_t push_ubo;
+   /* Byte step per firstInstance, UINT32_MAX for zero-only expressions. */
+   uint32_t instance_stride;
    uint32_t offset;
 };
 

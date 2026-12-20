@@ -16367,11 +16367,12 @@ hk_position_op(nir_scalar s)
       : nir_scalar_is_const(s) ? UINT16_MAX : UINT16_MAX - 1;
 }
 
-/* hk_cover_record requires instanceCount == 1 and firstInstance == 0
- * for every buffered proof, so both instance system values are zero.
+/* For a single instance, load_instance_id is zero. Evaluate the constant
+ * part at base instance zero, tracking any dependence on firstInstance.
  * Reject wrapping arithmetic and lossy conversions at each NIR width. */
 static bool
-hk_position_eval_zero_instance_index(nir_scalar s, unsigned depth, int64_t *val)
+hk_position_eval_zero_instance_index(nir_scalar s, unsigned depth, int64_t *val,
+                                     bool *uses_base)
 {
    const unsigned bits = s.def->bit_size;
    if (!depth || (bits != 1 && bits != 32 && bits != 64))
@@ -16381,6 +16382,7 @@ hk_position_eval_zero_instance_index(nir_scalar s, unsigned depth, int64_t *val)
       return true;
    }
    if (nir_scalar_is_intrinsic(s)) {
+      *uses_base |= nir_scalar_intrinsic_op(s) == nir_intrinsic_load_base_instance;
       *val = 0;
       return nir_scalar_intrinsic_op(s) == nir_intrinsic_load_instance_id ||
              nir_scalar_intrinsic_op(s) == nir_intrinsic_load_base_instance;
@@ -16392,10 +16394,10 @@ hk_position_eval_zero_instance_index(nir_scalar s, unsigned depth, int64_t *val)
    if (op == nir_op_bcsel) {
       int64_t cond;
       if (!hk_position_eval_zero_instance_index(nir_scalar_chase_alu_src(s, 0),
-                                                 depth - 1, &cond))
+                                                 depth - 1, &cond, uses_base))
          return false;
       return hk_position_eval_zero_instance_index(
-         nir_scalar_chase_alu_src(s, cond ? 1 : 2), depth - 1, val);
+         nir_scalar_chase_alu_src(s, cond ? 1 : 2), depth - 1, val, uses_base);
    }
    if (op != nir_op_iadd && op != nir_op_isub && op != nir_op_imul &&
        op != nir_op_amul && op != nir_op_ior && op != nir_op_iand &&
@@ -16409,10 +16411,10 @@ hk_position_eval_zero_instance_index(nir_scalar s, unsigned depth, int64_t *val)
 
    int64_t a, b = 0;
    if (!hk_position_eval_zero_instance_index(nir_scalar_chase_alu_src(s, 0),
-                                              depth - 1, &a) ||
+                                              depth - 1, &a, uses_base) ||
        (nir_op_infos[op].num_inputs == 2 &&
         !hk_position_eval_zero_instance_index(nir_scalar_chase_alu_src(s, 1),
-                                               depth - 1, &b)))
+                                               depth - 1, &b, uses_base)))
       return false;
 
    switch (op) {
@@ -16483,15 +16485,79 @@ hk_position_eval_zero_instance_index(nir_scalar s, unsigned depth, int64_t *val)
    return bits == 64 || (*val >= INT32_MIN && *val <= INT32_MAX);
 }
 
+/* Prove a nonnegative affine index for base instances up to UINT16_MAX.
+ * Check each intermediate at the upper endpoint so no NIR operation wraps.
+ * Clamps, selects and other nonlinear forms retain their zero-base proof. */
 static bool
-hk_position_add_offset(uint32_t *offset, nir_src index, unsigned stride)
+hk_position_affine(nir_scalar s, unsigned depth, uint32_t *base, uint32_t *step)
+{
+   if (!depth || (s.def->bit_size != 32 && s.def->bit_size != 64))
+      return false;
+   if (nir_scalar_is_const(s)) {
+      uint64_t value = nir_scalar_as_uint(s);
+      if (value > INT32_MAX)
+         return false;
+      *base = value;
+      *step = 0;
+      return true;
+   }
+   if (nir_scalar_is_intrinsic(s)) {
+      *base = 0;
+      *step = nir_scalar_intrinsic_op(s) == nir_intrinsic_load_base_instance;
+      return *step || nir_scalar_intrinsic_op(s) == nir_intrinsic_load_instance_id;
+   }
+   if (!nir_scalar_is_alu(s))
+      return false;
+   nir_op op = nir_scalar_alu_op(s);
+   uint32_t a, b, x, y;
+   if (!hk_position_affine(nir_scalar_chase_alu_src(s, 0), depth - 1, &a, &x))
+      return false;
+   if (op == nir_op_u2u32 || op == nir_op_u2u64 ||
+       op == nir_op_i2i32 || op == nir_op_i2i64) {
+      *base = a;
+      *step = x;
+      return true;
+   }
+   if ((op != nir_op_iadd && op != nir_op_imul && op != nir_op_ishl) ||
+       !hk_position_affine(nir_scalar_chase_alu_src(s, 1), depth - 1, &b, &y))
+      return false;
+   if (op == nir_op_ishl) {
+      if (y || b >= 31)
+         return false;
+      b = 1u << b;
+   }
+   if (op == nir_op_iadd) {
+      *base = a + b;
+      *step = x + y;
+   } else {
+      if ((x && y) || (uint64_t)a * b > INT32_MAX ||
+          (uint64_t)a * y + (uint64_t)b * x > INT32_MAX)
+         return false;
+      *base = a * b;
+      *step = a * y + b * x;
+   }
+   return *base + (uint64_t)*step * UINT16_MAX <= INT32_MAX;
+}
+
+static bool
+hk_position_add_offset(uint32_t *offset, uint32_t *step, nir_src index,
+                       unsigned stride)
 {
    int64_t i;
-   if (!stride || !hk_position_eval_zero_instance_index(
-                     nir_scalar_resolved(index.ssa, 0), 14, &i) ||
+   bool uses_base = false;
+   nir_scalar s = nir_scalar_resolved(index.ssa, 0);
+   if (!stride || !hk_position_eval_zero_instance_index(s, 14, &i, &uses_base) ||
        i < 0 || i > (UINT32_MAX - *offset) / stride)
       return false;
    *offset += (uint32_t)i * stride;
+   if (uses_base) {
+      uint32_t base, delta;
+      if (!hk_position_affine(s, 14, &base, &delta) || base != i ||
+          delta > (UINT32_MAX - *step) / stride)
+         *step = UINT32_MAX;
+      else
+         *step += delta * stride;
+   }
    return true;
 }
 
@@ -16504,11 +16570,11 @@ hk_position_load(nir_scalar s, struct hk_position_ubo *ubo,
    if (!s.def || s.def->bit_size != 32 || !nir_scalar_is_intrinsic(s))
       return false;
    nir_intrinsic_instr *load = nir_def_as_intrinsic(s.def);
-   uint32_t offset = 4 * s.comp;
+   uint32_t offset = 4 * s.comp, step = 0;
    nir_intrinsic_instr *desc = NULL;
    nir_variable *var = NULL;
    if (load->intrinsic == nir_intrinsic_load_ubo) {
-      if (!hk_position_add_offset(&offset, load->src[1], 1)) {
+      if (!hk_position_add_offset(&offset, &step, load->src[1], 1)) {
          if (note)
             note->ubo_off_op =
                hk_position_op(nir_scalar_resolved(load->src[1].ssa, 0));
@@ -16533,7 +16599,7 @@ hk_position_load(nir_scalar s, struct hk_position_ubo *ubo,
                return false;
             offset += field;
          } else if (d->deref_type == nir_deref_type_array) {
-            if (!hk_position_add_offset(&offset, d->arr.index,
+            if (!hk_position_add_offset(&offset, &step, d->arr.index,
                                         nir_deref_instr_array_stride(d))) {
                if (note)
                   note->deref_idx_op =
@@ -16567,16 +16633,20 @@ hk_position_load(nir_scalar s, struct hk_position_ubo *ubo,
           nir_intrinsic_desc_type(desc) == nir_descriptor_type_uniform_buffer)
          desc = nir_src_as_intrinsic(desc->src[0]);
       int64_t descriptor;
+      bool uses_base = false;
       if (!desc || desc->intrinsic != nir_intrinsic_vulkan_resource_index ||
           nir_intrinsic_desc_type(desc) != nir_descriptor_type_uniform_buffer ||
           !hk_position_eval_zero_instance_index(
-             nir_scalar_resolved(desc->src[0].ssa, 0), 14, &descriptor) || descriptor) {
+             nir_scalar_resolved(desc->src[0].ssa, 0), 14, &descriptor, &uses_base) ||
+          descriptor) {
          if (note && desc)
             note->descriptor_op = hk_position_op(nir_scalar_resolved(
                desc->intrinsic == nir_intrinsic_vulkan_resource_index ?
                   desc->src[0].ssa : &desc->def, 0));
          return false;
       }
+      if (uses_base)
+         step = UINT32_MAX;
       set = nir_intrinsic_desc_set(desc);
       binding = nir_intrinsic_binding(desc);
    }
@@ -16585,7 +16655,7 @@ hk_position_load(nir_scalar s, struct hk_position_ubo *ubo,
        set > UINT16_MAX || binding > UINT16_MAX)
       return false;
    *ubo = (struct hk_position_ubo){
-      .set = set, .binding = binding, .offset = offset,
+      .set = set, .binding = binding, .offset = offset, .instance_stride = step,
    };
    return true;
 }
@@ -16621,6 +16691,8 @@ hk_position_word(struct hk_position_builder *b, nir_scalar s, uint8_t *reg)
             break;
          }
          if (bound->set == ubo.set && bound->binding == ubo.binding) {
+            if (bound->instance_stride != ubo.instance_stride)
+               bound->instance_stride = UINT32_MAX;
             bound->offset = MIN2(bound->offset, ubo.offset);
             break;
          }
@@ -16774,6 +16846,9 @@ hk_vs_match_position_ex(nir_shader *s, struct hk_vs_position_note *note)
       if (!pos[c].def)
          return hk_position_miss(note, HK_POS_MISSING, pos);
    }
+
+   if (s->info.float_controls_execution_mode & FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32)
+      return hk_position_miss(note, HK_POS_TERMS, pos);
 
    struct hk_vs_position p = {0};
    struct hk_position_builder b = {.position = &p, .note = note};
@@ -17096,7 +17171,7 @@ hk_quad_covers_clip_square(const float pos[6][4], const float *x, const float *y
 
 /* Keep each cross product exact in double. A small dyadic grid admits
  * ordinary fullscreen coordinates without relying on a coverage epsilon.
- * Power-of-two W makes the perspective division exact as well. */
+ * Multiply back in double to prove both perspective divisions exact. */
 bool
 hk_vs_buffer_coverage(const float pos[6][4], enum hk_vs_cover_shape shape,
                       enum hk_vs_cover_winding *winding)
@@ -17106,12 +17181,13 @@ hk_vs_buffer_coverage(const float pos[6][4], enum hk_vs_cover_shape shape,
    float x[6], y[6];
    for (unsigned i = 0; i < count; ++i) {
       const float w = pos[i][3];
-      if (!(w >= 0x1p-16f && w <= 0x1p16f) || (fui(w) & 0x7fffff) ||
+      if (!(w >= 0x1p-16f && w <= 0x1p16f) ||
           !(pos[i][2] >= 0 && pos[i][2] <= w))
          return false;
       x[i] = pos[i][0] / w;
       y[i] = pos[i][1] / w;
-      if (!(fabsf(x[i]) <= 8 && fabsf(y[i]) <= 8) ||
+      if ((double)x[i] * w != pos[i][0] || (double)y[i] * w != pos[i][1] ||
+          !(fabsf(x[i]) <= 8 && fabsf(y[i]) <= 8) ||
           truncf(x[i] * 65536) != x[i] * 65536 ||
           truncf(y[i] * 65536) != y[i] * 65536)
          return false;

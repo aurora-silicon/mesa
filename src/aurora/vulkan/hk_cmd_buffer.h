@@ -2712,7 +2712,9 @@ struct hk_cover_input {
 struct hk_cover_draw {
    struct hk_position_program program;
    struct hk_cover_input vertex, index, ubos[HK_POS_UBOS];
-   uint32_t first, stride, offset, copy_count;
+   uint32_t first, stride, offset, copy_count, first_instance;
+   VkFormat format;
+   bool negative_one_to_one, depth_clip_disabled;
    int32_t bias;
    uint8_t shape, required, count, index_size, width, components;
    uint8_t mask;

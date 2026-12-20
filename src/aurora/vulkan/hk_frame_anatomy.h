@@ -113,13 +113,18 @@ void hk_frame_anatomy_set_command_count(struct hk_frame_anatomy_submit *s,
  * payload offset at which the command's drm_asahi_cmd_header is appended
  * next. In "all" mode this claims the command's free timestamp slots (never
  * one a query already owns). */
+struct hk_cover_detail {
+   char text[192];
+};
+
 void hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                              struct hk_device *dev, const struct hk_cs *cs,
                              const struct hk_sync_resolved *sync,
                              struct drm_asahi_cmd_render *c,
                              unsigned cmdbuf_index, unsigned command_index,
                              size_t header_offset, const struct hk_bg_eot *main_bg,
-                             const char *cover_miss);
+                             const char *cover_miss,
+                             const struct hk_cover_detail *detail);
 void hk_frame_anatomy_compute(struct hk_frame_anatomy_submit *s,
                               struct hk_device *dev, const struct hk_cs *cs,
                               struct drm_asahi_cmd_compute *c,
