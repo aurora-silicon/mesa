@@ -2523,7 +2523,9 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
     */
    char driver_id[2 * 20 + 1];
    mesa_bytes_to_hex(driver_id, hk_compiler_id, 20);
-   pdev->vk.disk_cache = disk_cache_create(renderer, driver_id, disk_cache_id);
+   /* A single game's compiled variants can exceed the 1 GiB default. */
+   pdev->vk.disk_cache = disk_cache_create_with_default_size(
+      renderer, driver_id, disk_cache_id, UINT64_C(4) << 30);
    if (pdev->vk.disk_cache != NULL) {
       hk_border_emulation_recall(pdev);
       hk_min_lod_emulation_recall(pdev);

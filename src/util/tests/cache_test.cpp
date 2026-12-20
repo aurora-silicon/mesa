@@ -1996,6 +1996,28 @@ protected:
 #define IMPOSSIBLE_UNALIGNED_SIZE UINT64_C(0xefffffbd7fa092)
 #define IMPOSSIBLE_HUGE_SIZE (UINT64_MAX & ~UINT64_C(511))
 
+#ifndef MESA_SHADER_CACHE_MAX_SIZE
+TEST_F(CacheMultiFile, DriverDefaultSize)
+{
+   close_cache();
+   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+   os_unset_option("MESA_GLSL_CACHE_MAX_SIZE");
+   open_cache();
+   EXPECT_EQ(cache->max_size, UINT64_C(1) << 30);
+   close_cache();
+   cache = disk_cache_create_with_default_size("test", "make_check", 0,
+                                                UINT64_C(4) << 30);
+   ASSERT_NE(cache, nullptr);
+   EXPECT_EQ(cache->max_size, UINT64_C(4) << 30);
+   close_cache();
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "128M", true);
+   cache = disk_cache_create_with_default_size("test", "make_check", 0,
+                                                UINT64_C(4) << 30);
+   ASSERT_NE(cache, nullptr);
+   EXPECT_EQ(cache->max_size, UINT64_C(128) << 20);
+}
+#endif
+
 TEST_F(CacheMultiFile, SizeIsValid)
 {
    set_counter(0);
