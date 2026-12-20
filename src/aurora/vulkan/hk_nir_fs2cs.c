@@ -1806,7 +1806,10 @@ emit_fs2cs_txf_dst(nir_builder *b, unsigned rt, const struct hk_fs2cs_key *key,
    STATIC_ASSERT((HK_FS2CS_TEX_DESC_OFF(0) & 7u) == 0);
    STATIC_ASSERT(HK_FS2CS_TEX_DESC_OFF(0) + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET ==
                  offsetof(struct hk_fs2cs_desc_table, tex_heap[0].index));
-   unsigned desc_off = HK_FS2CS_TEX_DESC_OFF(rt);
+   unsigned desc_off =
+      key->raw_tex_desc
+         ? (unsigned)offsetof(struct hk_fs2cs_desc_table, tex[rt])
+         : HK_FS2CS_TEX_DESC_OFF(rt);
    nir_def *handle =
       nir_bindless_image_agx(b, nir_imm_int(b, desc_off), .desc_set = key->pbe_set);
    nir_def *coord =

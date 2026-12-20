@@ -530,7 +530,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
                         int32_t vertex_offset, uint32_t first_instance)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_hal300_path(dev->dev.chip) || !hk_fs2cs_enabled())
+   if (!hk_fs2cs_supported_chip(dev->dev.chip) || !hk_fs2cs_enabled())
       return false;
 
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -1001,12 +1001,15 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          .dst_alpha = rt_blend ? (uint8_t)cb.dst_alpha_blend_factor : 0,
       };
    }
+   const bool agx2 = agx_chip_is_agx2(dev->dev.chip);
    key.needs_dst_read = any_dst_read ? 1 : 0;
+   key.raw_tex_desc = (agx2 && any_dst_read) ? 1 : 0;
 
-   /* Pack PBE descriptors into descs.pbe[0..rt_count-1], and populate M5
-    * sampled_images heap indices into descs.tex_heap[i].index (read at
+   /* Pack PBE descriptors into descs.pbe[0..rt_count-1]. For RTs that read
+    * dst, pack raw texture descriptors into descs.tex[i] on AGX2, or populate
+    * HAL300 sampled_images heap indices into descs.tex_heap[i].index (read at
     * HK_FS2CS_TEX_DESC_OFF(i) + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET by
-    * agx_nir_lower_g17g_indexed_reads()) for RTs that read dst. */
+    * agx_nir_lower_g17g_indexed_reads()). */
    struct hk_fs2cs_desc_table descs = {0};
    for (unsigned i = 0; i < rt_count; ++i) {
       if (!hk_image_view_pack_fs2cs_pbe(dev, render->color_att[i].iview,
@@ -1015,8 +1018,12 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          return false;
       }
       if (rt_needs_dst[i]) {
-         if (!hk_image_view_get_fs2cs_tex_heap_index(
-                dev, render->color_att[i].iview, &descs.tex_heap[i].index)) {
+         bool tex_ok = agx2
+            ? hk_image_view_pack_fs2cs_tex(dev, render->color_att[i].iview,
+                                           &descs.tex[i])
+            : hk_image_view_get_fs2cs_tex_heap_index(
+                 dev, render->color_att[i].iview, &descs.tex_heap[i].index);
+         if (!tex_ok) {
             fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
             return false;
          }
@@ -1088,8 +1095,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    bool uses_txd = false;
    struct hk_shader *fs2cs_cs =
       hk_fs2cs_get_or_compile(dev, vs, fs, &key, &uses_txd);
-   if (!fs2cs_cs || !fs2cs_cs->only_linked ||
-       (any_dst_read && !fs2cs_cs->info.agx3_indexed_sampler_valid)) {
+   if (!fs2cs_cs || !fs2cs_cs->only_linked || fs2cs_cs->data_size != 0 ||
+       (!agx2 && any_dst_read && !fs2cs_cs->info.agx3_indexed_sampler_valid)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
       return false;
    }
@@ -1208,8 +1215,9 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    }
 
    const size_t pbe_upload_B =
-      any_dst_read ? offsetof(struct hk_fs2cs_desc_table, tex_heap[rt_count])
-                   : rt_count * sizeof(descs.pbe[0]);
+      !any_dst_read ? rt_count * sizeof(descs.pbe[0])
+      : agx2        ? offsetof(struct hk_fs2cs_desc_table, tex[rt_count])
+                    : offsetof(struct hk_fs2cs_desc_table, tex_heap[rt_count]);
    uint64_t pbe_gpu = hk_pool_upload(cmd, &descs, pbe_upload_B, 32);
    uint64_t params_gpu = hk_pool_upload(cmd, &params, sizeof(params), 16);
    if (!pbe_gpu || !params_gpu) {
@@ -1227,7 +1235,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       fs2cs_shader_has_late_lazy_source(fs_api);
    struct hk_lazy_twin_ref *vs_ref = NULL, *fs_ref = NULL;
    if (unlikely(needs_lazy_site)) {
-      if (agx_chip_is_agx3d(dev->dev.chip)) {
+      if (agx2 || agx_chip_is_agx3d(dev->dev.chip)) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_SHADERS);
          return false;
       }
@@ -1297,16 +1305,22 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       if (overlaps_open_cs || unbarriered_dep) {
          const bool alias_scope = hk_cmd_alias_scope(cmd);
          if (hk_cdm_visibility_flush_needed(dev, open_cs, alias_scope)) {
-            hk_ensure_cs_has_space(cmd, open_cs, AGX3_CDM_BARRIER_SIZE);
+            hk_ensure_cs_has_space(cmd, open_cs,
+                                   agx2 ? AGX_CDM_BARRIER_LENGTH
+                                        : AGX3_CDM_BARRIER_SIZE);
             hk_cdm_visibility_flush(dev, open_cs, alias_scope);
          }
-         if (!alias_scope)
+         if (!agx2 && !alias_scope)
             hk_cdm_note_alias_site(cmd, open_cs);
       }
 
-      if (!hk_fs2cs_dispatch_m5(cmd, open_cs, fs2cs_cs, &root_copy,
-                                root_alloc.gpu, tiles_x, tiles_y, wg_sz,
-                                &dispatch_record)) {
+      const bool dispatched =
+         agx2 ? hk_fs2cs_dispatch_agx2(cmd, open_cs, fs2cs_cs, root_alloc.gpu,
+                                       tiles_x, tiles_y, wg_sz)
+              : hk_fs2cs_dispatch_m5(cmd, open_cs, fs2cs_cs, &root_copy,
+                                     root_alloc.gpu, tiles_x, tiles_y, wg_sz,
+                                     &dispatch_record);
+      if (!dispatched) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DISPATCH);
          return false;
       }
@@ -1330,10 +1344,14 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       cmd->sync.kind_override = stream_kinds;
 
       struct hk_cs *cdm_cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
-      if (!cdm_cs ||
-          !hk_fs2cs_dispatch_m5(cmd, cdm_cs, fs2cs_cs, &root_copy,
-                                root_alloc.gpu, tiles_x, tiles_y, wg_sz,
-                                &dispatch_record)) {
+      const bool dispatched =
+         cdm_cs &&
+         (agx2 ? hk_fs2cs_dispatch_agx2(cmd, cdm_cs, fs2cs_cs, root_alloc.gpu,
+                                        tiles_x, tiles_y, wg_sz)
+               : hk_fs2cs_dispatch_m5(cmd, cdm_cs, fs2cs_cs, &root_copy,
+                                      root_alloc.gpu, tiles_x, tiles_y, wg_sz,
+                                      &dispatch_record));
+      if (!dispatched) {
          cmd->sync.kind_override = 0;
          if (cdm_cs && cdm_cs->stats.cmds == 0) {
             hk_sync_forget_stream(cmd, cdm_cs);
