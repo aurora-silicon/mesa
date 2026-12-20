@@ -671,6 +671,69 @@ share_record_bounds(nir_shader *nir, unsigned mode)
    return nir_progress(progress, impl, nir_metadata_control_flow);
 }
 
+/* The election must disappear with the broadcast. In particular, no
+ * later operation may observe the active mask of the old iteration.
+ */
+static bool
+private_election(nir_intrinsic_instr *pick)
+{
+   nir_def *index = pick->src[1].ssa;
+   if (!nir_def_is_alu(index) || nir_def_as_alu(index)->op != nir_op_ufind_msb)
+      return false;
+
+   nir_alu_instr *elect = nir_def_as_alu(index);
+   nir_def *mask = elect->src[0].src.ssa;
+   if (!nir_def_is_intrinsic(mask) ||
+       nir_def_as_intrinsic(mask)->intrinsic != nir_intrinsic_ballot ||
+       nir_def_instr(mask)->block != pick->instr.block)
+      return false;
+
+   nir_def *predicate = nir_def_as_intrinsic(mask)->src[0].ssa;
+   if (!nir_def_is_alu(predicate))
+      return false;
+   nir_alu_instr *first = nir_def_as_alu(predicate);
+   if (first->op != nir_op_ieq || !nir_src_is_const(first->src[1].src) ||
+       nir_src_as_uint(first->src[1].src) != 0)
+      return false;
+   nir_def *lane = first->src[0].src.ssa;
+   if (!nir_def_is_intrinsic(lane) ||
+       nir_def_as_intrinsic(lane)->intrinsic !=
+          nir_intrinsic_load_active_subgroup_invocation_agx ||
+       nir_def_instr(lane)->block != pick->instr.block)
+      return false;
+
+   /* Each edge above accounts for the only use of its input, including
+    * control-flow uses. No observer of the old mask may survive. */
+   return list_is_singular(&lane->uses) && list_is_singular(&predicate->uses) &&
+          list_is_singular(&mask->uses) && list_is_singular(&index->uses);
+}
+
+/* Require the single back edge to feed each header phi from a merge
+ * whose skipped arm returns exactly that phi. A nonempty skipped arm,
+ * an extra continue edge or a changed accumulator breaks the proof.
+ */
+static bool
+preserves_skipped_lanes(nir_loop *loop, nir_if *test)
+{
+   nir_block *header = nir_loop_first_block(loop);
+   nir_block *tail = nir_loop_last_block(loop);
+   nir_block *join = nir_cf_node_as_block(nir_cf_node_next(&test->cf_node));
+   nir_block *skip = nir_if_first_else_block(test);
+   if (nir_loop_has_continue_construct(loop) ||
+       nir_block_num_preds(header) != 2 || tail->successors[0] != header ||
+       tail->successors[1])
+      return false;
+
+   nir_foreach_phi(phi, header) {
+      nir_def *next = nir_phi_get_src_from_block(phi, tail)->src.ssa;
+      if (!nir_def_is_phi(next) || nir_def_instr(next)->block != join ||
+          nir_phi_get_src_from_block(nir_def_as_phi(next), skip)->src.ssa !=
+             &phi->def)
+         return false;
+   }
+   return true;
+}
+
 /* These modules elect one list index and defer lanes with other indices.
  * In the unmatched lanes the loop carries all state unchanged. Within a
  * match the broadcast and the local index agree. With no cross-lane use of
@@ -686,7 +749,9 @@ can_advance_light_list(nir_intrinsic_instr *pick)
    if (!test || node->type != nir_cf_node_loop ||
        nir_loop_first_block(nir_cf_node_as_loop(node)) != header ||
        nir_if_first_else_block(test) != nir_if_last_else_block(test) ||
-       !exec_list_is_empty(&nir_if_first_else_block(test)->instr_list))
+       !exec_list_is_empty(&nir_if_first_else_block(test)->instr_list) ||
+       !private_election(pick) ||
+       !preserves_skipped_lanes(nir_cf_node_as_loop(node), test))
       return false;
 
    nir_def *own = pick->src[0].ssa;
@@ -703,7 +768,7 @@ can_advance_light_list(nir_intrinsic_instr *pick)
       return false;
 
    unsigned users = 0;
-   nir_foreach_use(use, &pick->def) {
+   nir_foreach_use_including_if(use, &pick->def) {
       if (nir_src_is_if(use))
          return false;
       nir_instr *u = nir_src_use_instr(use);
@@ -719,7 +784,7 @@ can_advance_light_list(nir_intrinsic_instr *pick)
    if (users != 2)
       return false;
 
-   unsigned reads = 0, tex = 0, ballots = 0;
+   unsigned reads = 0, tex = 0, ballots = 0, lanes = 0;
    nir_foreach_block_in_cf_node(block, node) {
       nir_foreach_instr(I, block) {
          if (I == &pick->instr)
@@ -751,10 +816,9 @@ can_advance_light_list(nir_intrinsic_instr *pick)
                break;
             case nir_intrinsic_ballot:
                ++ballots;
-               FALLTHROUGH;
+               break;
             case nir_intrinsic_load_active_subgroup_invocation_agx:
-               if (block != header)
-                  return false;
+               ++lanes;
                break;
             default:
                return false;
@@ -767,8 +831,8 @@ can_advance_light_list(nir_intrinsic_instr *pick)
          }
       }
    }
-   return ballots == 1 && ((reads == 9 && tex == 1) ||
-                           (reads >= 10 && reads <= 24 && tex == 2));
+   return ballots == 1 && lanes == 1 &&
+          ((reads == 9 && tex == 1) || (reads >= 10 && reads <= 24 && tex == 2));
 }
 
 static bool

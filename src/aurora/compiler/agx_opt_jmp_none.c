@@ -238,8 +238,8 @@ try_insert_jmp_at(agx_context *ctx, agx_block *from, agx_instr *from_I,
 
    const bool full_record =
       ctx->stage == MESA_SHADER_VERTEX &&
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-      !ctx->key->dev.emit_agx3d && from_I && from_I->op == AGX_OPCODE_IF_ICMP &&
+      agx_encoding_is_agx3(ctx->key->dev.encoding) && from_I &&
+      from_I->op == AGX_OPCODE_IF_ICMP &&
       from_I->icond == AGX_ICOND_ULT && !from_I->invert_cond &&
       from_I->src[1].type == AGX_INDEX_IMMEDIATE &&
       from_I->src[1].value == 48 && cost_instructions >= 12 &&

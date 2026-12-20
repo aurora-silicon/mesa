@@ -8882,6 +8882,8 @@ agx_schedule_profile(agx_context *ctx, const struct agx_shader_profile *profile)
          bool valid = true;
          for (unsigned i = end + 1; i + 1 < n; i++) {
             agx_instr *I = ops[i];
+            valid &= !I->agx3_tex_coord_stage && !I->agx3_tex_coord_component &&
+                     !I->agx3_tex_coord_start;
             switch (I->op) {
             case AGX_OPCODE_GET_SR:
                valid &= I->sr == AGX_SR_INPUT_SAMPLE_MASK;
@@ -9089,11 +9091,165 @@ agx_schedule_profile(agx_context *ctx, const struct agx_shader_profile *profile)
    }
 }
 
-/* Profile indices are hints into pre-allocation SSA, never operands to
- * substitute. Recheck every definition and clone only pure scalar ALU.
- * A changed numbering can miss a scheduling opportunity but cannot
- * substitute an unrelated value.
+enum { REMAT_OTHER = -1, REMAT_IMM = -2, REMAT_UNIFORM = -3 };
+
+static int
+remat_producer(agx_index src, agx_instr **defs)
+{
+   if (src.type == AGX_INDEX_NORMAL && defs[src.value])
+      return defs[src.value]->op;
+   if (src.type == AGX_INDEX_IMMEDIATE)
+      return REMAT_IMM;
+   if (src.type == AGX_INDEX_UNIFORM)
+      return REMAT_UNIFORM;
+   return REMAT_OTHER;
+}
+
+/* Selecting between two interpolation coefficients keeps both inputs
+ * live. In that case split only the long-lived selected channels at their
+ * immediate bias, leaving the coordinate and coverage chains shared.
  */
+static bool
+remat_selected_channels(unsigned count, agx_instr **defs, char *mode)
+{
+   bool dynamic = false;
+   for (unsigned i = 0; i < count; ++i) {
+      const agx_instr *I = defs[i];
+      if (I && I->op == AGX_OPCODE_FCMPSEL &&
+          I->src[0].type == AGX_INDEX_UNIFORM &&
+          I->src[1].type == AGX_INDEX_IMMEDIATE &&
+          remat_producer(I->src[2], defs) == AGX_OPCODE_SPLIT &&
+          remat_producer(I->src[3], defs) == AGX_OPCODE_SPLIT) {
+         dynamic = true;
+         break;
+      }
+   }
+   if (!dynamic)
+      return false;
+
+   for (unsigned i = 0; i < count; ++i) {
+      const agx_instr *I = defs[i];
+      if (!I || I->op != AGX_OPCODE_FADD ||
+          I->src[1].type != AGX_INDEX_IMMEDIATE ||
+          remat_producer(I->src[0], defs) != AGX_OPCODE_ICMPSEL)
+         continue;
+      const agx_instr *sel = defs[I->src[0].value];
+      if (sel->src[2].type == AGX_INDEX_UNIFORM &&
+          remat_producer(sel->src[0], defs) == AGX_OPCODE_BITOP &&
+          remat_producer(sel->src[3], defs) == AGX_OPCODE_ICMPSEL)
+         mode[I->src[0].value] = 1;
+   }
+   return true;
+}
+
+/* The coverage and clamp operations also appear in a later pass that
+ * consumes the unpacked data. Only split them at the byte unpack. */
+static bool
+remat_unpack_block(agx_block *block, agx_instr **defs)
+{
+   agx_foreach_instr_in_block(block, I) {
+      if (I->op == AGX_OPCODE_BITOP && I->src[1].type == AGX_INDEX_IMMEDIATE &&
+          I->src[1].value == 0xff &&
+          remat_producer(I->src[0], defs) == AGX_OPCODE_DEVICE_LOAD)
+         return true;
+   }
+   return false;
+}
+
+/* Select chains by their producers before rewriting any source. In
+ * particular a fresh SSA numbering must not change the live ranges we
+ * choose to split. Purity and cross-block use are checked separately.
+ */
+static bool
+profile_remat_chain(enum agx_profile_remat group, const agx_instr *I,
+                    agx_block *block, agx_instr **defs)
+{
+   if (I->nr_srcs > 4)
+      return false;
+
+   int op[4] = {REMAT_OTHER, REMAT_OTHER, REMAT_OTHER, REMAT_OTHER};
+   agx_foreach_src(I, s)
+      op[s] = remat_producer(I->src[s], defs);
+
+   const int a = op[0], b = op[1], c = op[2];
+   switch (group) {
+   case AGX_REMAT_OPAQUE:
+      return I->op == AGX_OPCODE_BITOP &&
+             ((a == AGX_OPCODE_ICMPSEL && b == AGX_OPCODE_ICMPSEL) ||
+              (a == AGX_OPCODE_BITOP && b == AGX_OPCODE_MOV));
+   case AGX_REMAT_LIGHTS_A:
+      return I->op == AGX_OPCODE_BITOP && a == AGX_OPCODE_TEXTURE_LOAD &&
+             b == REMAT_IMM;
+   case AGX_REMAT_LIGHTS_B:
+   case AGX_REMAT_LIGHTS_C:
+      return I->op == AGX_OPCODE_FFMA && a == AGX_OPCODE_FADD &&
+             b == AGX_OPCODE_SPLIT && c == REMAT_UNIFORM;
+   case AGX_REMAT_COMPOSITE:
+      return (I->op == AGX_OPCODE_FFMA && a == AGX_OPCODE_PHI &&
+              I->src[0].neg && b == AGX_OPCODE_SPLIT && c == a) ||
+             (I->op == AGX_OPCODE_FADD && b == REMAT_IMM &&
+              (a == AGX_OPCODE_CONVERT || a == AGX_OPCODE_FCMPSEL ||
+               (a == AGX_OPCODE_FMUL && I->saturate &&
+                remat_unpack_block(block, defs)))) ||
+             (I->op == AGX_OPCODE_FADD && a == REMAT_IMM &&
+              b == AGX_OPCODE_FADD && I->src[1].neg) ||
+             (I->op == AGX_OPCODE_BITOP && a == AGX_OPCODE_ICMP &&
+              b == REMAT_IMM && I->src[1].value == 1 &&
+              remat_unpack_block(block, defs)) ||
+             (I->op == AGX_OPCODE_BITOP && a == AGX_OPCODE_DEVICE_LOAD &&
+              b == REMAT_IMM && I->src[1].value == 0xff);
+   case AGX_REMAT_RAY3:
+   case AGX_REMAT_RAY4:
+      break;
+   default:
+      return false;
+   }
+
+   /* Rebuild the normalization chain only on the four-ray path. */
+   const bool four = group == AGX_REMAT_RAY4;
+   switch (I->op) {
+   case AGX_OPCODE_RCP:
+      return a == AGX_OPCODE_FADD;
+   case AGX_OPCODE_RSQRT:
+      return four && a == AGX_OPCODE_FFMA;
+   case AGX_OPCODE_FCMPSEL:
+      return a == AGX_OPCODE_FMUL && b == REMAT_IMM && c == REMAT_UNIFORM &&
+             op[3] == REMAT_UNIFORM;
+   case AGX_OPCODE_FADD:
+      return (a == AGX_OPCODE_FCMPSEL && b == AGX_OPCODE_FMUL) ||
+             (a == AGX_OPCODE_FMUL && I->src[0].neg && b == REMAT_IMM) ||
+             (a == REMAT_IMM && b == AGX_OPCODE_RCP && I->src[1].neg);
+   case AGX_OPCODE_FFMA:
+      return (a == AGX_OPCODE_FMUL && b == REMAT_IMM && c == REMAT_IMM) ||
+             (a == AGX_OPCODE_RCP && I->src[0].neg &&
+              b == AGX_OPCODE_FMUL && c == REMAT_IMM) ||
+             (a == AGX_OPCODE_FMUL && I->src[0].neg &&
+              b == AGX_OPCODE_FMUL && c == AGX_OPCODE_FCMPSEL) ||
+             (four && a == AGX_OPCODE_FMUL && b == a &&
+              (c == AGX_OPCODE_FFMA ||
+               (c == AGX_OPCODE_FMUL && I->src[0].value == I->src[1].value &&
+                remat_producer(defs[I->src[0].value]->src[0], defs) ==
+                   AGX_OPCODE_RCP)));
+   case AGX_OPCODE_FMUL:
+      if (a == AGX_OPCODE_FMUL && b == a) {
+         int src = remat_producer(defs[I->src[0].value]->src[0], defs);
+         return src == AGX_OPCODE_RSQRT || (!four && src == AGX_OPCODE_FADD);
+      }
+      return (a == REMAT_UNIFORM && (b == AGX_OPCODE_RCP ||
+                               (!four && b == AGX_OPCODE_FADD))) ||
+             (a == AGX_OPCODE_FMUL &&
+              (b == AGX_OPCODE_FCMPSEL || b == AGX_OPCODE_RCP)) ||
+             ((a == AGX_OPCODE_FCMPSEL || a == AGX_OPCODE_RCP) &&
+              b == AGX_OPCODE_FMUL) ||
+             (a == AGX_OPCODE_RSQRT &&
+              (b == AGX_OPCODE_RCP || b == AGX_OPCODE_FMUL)) ||
+             (four && a == AGX_OPCODE_RCP && b == a) ||
+             (!four && a == AGX_OPCODE_FADD && b == REMAT_IMM);
+   default:
+      return false;
+   }
+}
+
 static unsigned
 rematerialize_scalar(agx_builder *b, unsigned id, unsigned limit,
                      agx_instr **defs, agx_block **origin, agx_block *use,
@@ -9136,60 +9292,9 @@ agx_remat_profile(agx_context *ctx, enum agx_profile_remat group)
    if (group == AGX_REMAT_NONE || ctx->is_preamble)
       return false;
    const unsigned count = ctx->alloc;
-   static const unsigned ray3[] = {
-      391, 423, 836, 837, 838, 839, 840, 841, 842, 843, 844, 848, 849,
-      850, 851, 141, 142, 143, 182, 183, 184, 186, 175, 180, 181, 219,
-      178, 177, 176, 179, 262, 263, 264, 278, 279, 285, 286, 287};
-   static const unsigned ray4[] = {
-      391, 423, 836, 837, 838, 839, 840, 841, 842, 843, 844, 848, 849, 850,
-      851, 141, 142, 143, 182, 183, 184, 186, 175, 180, 181, 219, 178, 177,
-      137, 138, 139, 140, 176, 179, 262, 263, 264, 278, 279, 285, 286, 287};
-   static const unsigned composite[] = {263, 265,  267,  573,  616,
-                                        617, 1028, 1275, 1282, 1284};
-   static const unsigned lights_a[] = {657, 660};
-   static const unsigned lights_b[] = {432, 434, 436};
-   static const unsigned lights_c[] = {438, 440, 442, 1206};
-   const unsigned *ids;
-   unsigned n;
-   static const unsigned opaque[] = {64, 66};
-   switch (group) {
-   case AGX_REMAT_RAY3:
-      ids = ray3;
-      n = ARRAY_SIZE(ray3);
-      break;
-   case AGX_REMAT_RAY4:
-      ids = ray4;
-      n = ARRAY_SIZE(ray4);
-      break;
-   case AGX_REMAT_OPAQUE:
-      ids = opaque;
-      n = ARRAY_SIZE(opaque);
-      break;
-   case AGX_REMAT_COMPOSITE:
-      ids = composite;
-      n = ARRAY_SIZE(composite);
-      break;
-   case AGX_REMAT_LIGHTS_A:
-      ids = lights_a;
-      n = ARRAY_SIZE(lights_a);
-      break;
-   case AGX_REMAT_LIGHTS_B:
-      ids = lights_b;
-      n = ARRAY_SIZE(lights_b);
-      break;
-   case AGX_REMAT_LIGHTS_C:
-      ids = lights_c;
-      n = ARRAY_SIZE(lights_c);
-      break;
-   default:
-      return false;
-   }
    char *mode = calloc(count, 1);
    if (!mode)
       return false;
-   for (unsigned i = 0; i < n; ++i)
-      if (ids[i] < count)
-         mode[ids[i]] = 1;
    agx_instr **defs = calloc(count, sizeof(*defs));
    agx_block **origin = calloc(count, sizeof(*origin));
    unsigned *seen = calloc(count, sizeof(*seen));
@@ -9206,12 +9311,23 @@ agx_remat_profile(agx_context *ctx, enum agx_profile_remat group)
          }
       }
    }
+   if (group != AGX_REMAT_COMPOSITE ||
+       !remat_selected_channels(count, defs, mode)) {
+      for (unsigned i = 0; i < count; ++i) {
+         if (defs[i])
+            mode[i] = profile_remat_chain(group, defs[i], origin[i], defs);
+      }
+   }
+
    agx_foreach_block(ctx, block) {
       memset(seen, 0, count * sizeof(*seen));
       agx_foreach_instr_in_block(block, I) {
          if (I->op == AGX_OPCODE_PHI)
             continue;
-         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         agx_cursor cursor = instr_after_logical_end(I)
+                                ? agx_after_block_logical(block)
+                                : agx_before_instr(I);
+         agx_builder b = agx_init_builder(ctx, cursor);
          agx_foreach_ssa_src(I, s) {
             unsigned v = I->src[s].value;
             unsigned u = rematerialize_scalar(&b, v, count, defs, origin, block,
