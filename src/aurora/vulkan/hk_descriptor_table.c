@@ -351,7 +351,15 @@ hk_descriptor_table_alloc_locked(struct hk_device *dev,
    }
 
    if (table->next_desc < table->alloc) {
-      *index_out = table->next_desc++;
+      const uint32_t t = table->next_desc++;
+      if (table->cacheline_spread) {
+         assert(!table->va && table->desc_size == sizeof(uint64_t) &&
+                (table->max_alloc % 16u) == 0);
+         const uint32_t lines = table->max_alloc / 16u;
+         *index_out = (t % lines) * 16u + (t / lines);
+      } else {
+         *index_out = t;
+      }
       return VK_SUCCESS;
    }
 
