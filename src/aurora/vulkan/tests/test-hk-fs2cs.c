@@ -2639,8 +2639,10 @@ check_agx3b_block_store_and_chip_support(void)
       struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
       struct hk_device *dev = calloc(1, sizeof(*dev));
       struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
-      struct hk_api_shader *vs_api = calloc(1, sizeof(*vs_api));
-      struct hk_api_shader *fs_api = calloc(1, sizeof(*fs_api));
+      struct hk_api_shader *vs_api =
+         calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+      struct hk_api_shader *fs_api =
+         calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
       CHECK(pdev && dev && cmd && vs_api && fs_api);
 
       dev->vk.physical = &pdev->vk;
