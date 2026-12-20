@@ -27982,7 +27982,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
                              !agx_chip_agx3bc_path(dev->dev.chip))) ||
        (has_fs2cs_nir &&
         ((stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_FRAGMENT) ||
-         !agx_chip_g17_m5(dev->dev.chip))) ||
+         !hk_fs2cs_chip_supported(dev->dev.chip))) ||
        (has_source && !sample_variants) ||
        (m5_sample_variants &&
         (!sample_variants || !agx_chip_g17_m5(dev->dev.chip))) ||
