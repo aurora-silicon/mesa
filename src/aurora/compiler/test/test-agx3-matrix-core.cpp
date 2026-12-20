@@ -172,10 +172,83 @@ main()
       }
       CHECK(seen.size() == sizeof(cases) / sizeof(cases[0]));
    }
+   /* INT8 inputs take the integer GEMM form: the same well-formedness
+    * contract, but the AGX3C decoder must see iGeMM16x16x16 (and refuse
+    * fGeMM16x16x16) - the inverse of the float block above. */
+   {
+      struct Case {
+         enum agx3_matrix_input_type input, b_input;
+         uint16_t dest, a, b;
+         bool transpose_b;
+      } cases[] = {
+      {AGX3_MATRIX_INPUT_S8, AGX3_MATRIX_INPUT_S8, 0, 8, 16, false},
+      {AGX3_MATRIX_INPUT_U8, AGX3_MATRIX_INPUT_S8, 64, 136, 248, false},
+      {AGX3_MATRIX_INPUT_S8, AGX3_MATRIX_INPUT_U8, 16, 24, 40, true},
+      };
+
+      std::set<std::string> seen;
+      for (const auto &c : cases) {
+         auto d = gemm16_desc(c.input, c.dest, c.a, c.b);
+         d.b_input_type = c.b_input;
+         d.transpose_b = c.transpose_b;
+
+         Bytes e;
+         CHECK(agx3_matrix_encode_gemm16(AGX_ISA_ENCODING_AGX3C, &d, e.data, &e.length));
+         CHECK(e.length == 10);
+
+         uint64_t fields[AGX3_MAX_FIELDS] = {0};
+         int32_t form = agx3_decode(&agx3c_table, e.data, e.length,
+                                    AGX3_MN_iGeMM16x16x16, fields);
+         CHECK_MSG(form >= 0, "int8 bytes did not decode as iGeMM16x16x16: " + e.hex());
+
+         int32_t wrong = agx3_decode(&agx3c_table, e.data, e.length,
+                                     AGX3_MN_fGeMM16x16x16, fields);
+         CHECK_MSG(wrong < 0, "int8 bytes decoded as fGeMM16x16x16: " + e.hex());
+
+         seen.insert(e.hex());
+      }
+      CHECK(seen.size() == sizeof(cases) / sizeof(cases[0]));
+
+      /* The alignment contract holds for int8 too. */
+      auto bad_dest = gemm16_desc(AGX3_MATRIX_INPUT_S8, 4, 8, 16);
+      Bytes e;
+      CHECK(!agx3_matrix_encode_gemm16(AGX_ISA_ENCODING_AGX3C, &bad_dest, e.data, &e.length));
+   }
 
    /* The 8x8 matmad refuses an out-of-envelope input type on every
     * encoding that carries it. */
    {
+   /* f16 accumulation (f16matmad8x8 on AGX3B): the flag changes the
+    * emitted bytes, keeps the wait/alignment/c-zero contracts, and the
+    * result still round-trips through the AGX3B decoder. */
+   {
+      auto base = mma8_desc(AGX3_MATRIX_INPUT_F16, 0, 2, 4, 8);
+      base.wait_mask = 0x1f;
+
+      Bytes plain, wide;
+      CHECK(agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3B, &base, plain.data, &plain.length));
+
+      auto accum = base;
+      accum.f16_accumulate = true;
+      CHECK(agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3B, &accum, wide.data, &wide.length));
+      CHECK_MSG(plain.hex() != wide.hex(),
+                "f16_accumulate did not change the encoded bytes: " + plain.hex());
+
+      uint64_t fields[AGX3_MAX_FIELDS] = {0};
+      int32_t form = agx3_decode(&agx3b_table, wide.data, wide.length,
+                                 AGX3_MN_NONE, fields);
+      CHECK_MSG(form >= 0, "f16-accumulated bytes did not decode on AGX3B: " + wide.hex());
+
+      /* The contracts survive the wider accumulate: misaligned c still
+       * refuses, and the wait ceiling is still six bits on AGX3B. */
+      Bytes scratch;
+      auto bad_c = accum;
+      bad_c.c = 1;
+      CHECK(!agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3B, &bad_c, scratch.data, &scratch.length));
+      auto late = accum;
+      late.wait_mask = 0x40;
+      CHECK(!agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3B, &late, scratch.data, &scratch.length));
+   }
       auto d = mma8_desc((enum agx3_matrix_input_type)3, 0, 2, 4, 8);
       Bytes e;
       CHECK(!agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3B, &d, e.data, &e.length));
