@@ -8252,8 +8252,22 @@ check_ts_aliases:
             }
             struct drm_asahi_cmd_render_with_prior cmd;
             const char *cover_miss = NULL;
-            const struct hk_bg_eot *bg =
-               hk_cover_background(cs, queue->cover_inputs_ready, &cover_miss);
+            struct hk_cover_order order = {0};
+            if (unlikely(queue->cover_pending && cs->cover_draw.bg.usc &&
+                         cs->cmd == cmdbuf && !cs->stream_owner)) {
+               /* Segments can trim or renumber command buffers. Compare
+                * original indices, using the first occurrence on replay. */
+               const struct vk_queue_submit *orig = queue->cover_submit;
+               for (unsigned j = 0; j < orig->command_buffer_count; ++j) {
+                  if (orig->command_buffers[j] == &cmdbuf->vk) {
+                     order.pending = queue->cover_pending;
+                     order.cmd_index = j;
+                     break;
+                  }
+               }
+            }
+            const struct hk_bg_eot *bg = hk_cover_background_ordered(
+               cs, queue->cover_inputs_ready, order, &cover_miss);
             if (!asahi_fill_vdm_command(dev, cs, bg, &cmd.legacy)) {
                hk_queue_reset_submit_payload(queue);
                if (unlikely(anatomy))
@@ -8425,7 +8439,7 @@ check_ts_aliases:
                cmd.legacy.flags |= DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS;
             if (unlikely(anatomy))
                hk_frame_anatomy_render(anatomy, dev, cs, sync, &cmd.legacy, i,
-                                       nr_vdm + nr_cdm, payload->size, cover_miss);
+                                       nr_vdm + nr_cdm, payload->size, bg, cover_miss);
             header.size = hk_drm_render_command_size(
                agx_chip_agx3_path(dev->dev.chip),
                queue->sync.exact_prior);
@@ -16854,10 +16868,14 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_COVER_COPIES)) {
       for (uint32_t i = 0; i < submit->command_buffer_count; ++i)
          hk_cover_prepare_copies((struct hk_cmd_buffer *)submit->command_buffers[i],
-                                 queue->cover_inputs_ready, &pending_copies);
+                                 i, queue->cover_inputs_ready, &pending_copies);
    }
+   queue->cover_submit = submit;
+   queue->cover_pending = pending_copies;
    VkResult result = queue_submit(dev, queue, effective_submit,
                                   effective_submit_flags, &untouched);
+   queue->cover_pending = NULL;
+   queue->cover_submit = NULL;
    hk_cover_finish_copies(pending_copies, result == VK_SUCCESS);
    queue->cover_inputs_ready = false;
    queue->waits_known_internal_active = false;

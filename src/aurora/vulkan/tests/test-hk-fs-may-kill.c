@@ -600,6 +600,197 @@ flat_matrix_position(bool rows, bool bytes, enum hk_vs_z_clamp clamp, int bias)
    return flat_matrix_position_ex(rows, bytes, clamp, bias, false, false, false);
 }
 
+enum position_tree {
+   PAIRS, CHAIN, XY_CONSTANT, XY_ATTRIBUTE, SPARSE, INLINE, DUP_COLUMN,
+};
+
+static struct hk_vs_position
+tree_position(enum position_tree tree)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "position trees");
+   nir_def *v = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                               .io_semantics = {.location = VERT_ATTRIB_GENERIC0,
+                                                .num_slots = 1},
+                               .dest_type = nir_type_float32);
+   nir_def *idx = nir_vulkan_resource_index(
+      &b, 4, 32, nir_imm_int(&b, 0), .desc_type = nir_descriptor_type_uniform_buffer,
+      .resource_type = nir_resource_type_uniform_buffer);
+   nir_def *addr = nir_load_vulkan_descriptor(
+      &b, 4, 32, idx, .desc_type = nir_descriptor_type_uniform_buffer);
+   nir_def *x = nir_channel(&b, v, 0), *y = nir_channel(&b, v, 1);
+   nir_def *z = nir_channel(&b, v, 2), *w = nir_channel(&b, v, 3);
+   nir_def *zero = nir_imm_float(&b, 0), *one = nir_imm_float(&b, 1);
+   nir_def *out[4];
+   for (unsigned r = 0; r < 4; ++r) {
+      nir_def *m[4];
+      for (unsigned c = 0; c < 4; ++c) {
+         m[c] = nir_load_ubo(&b, 1, 32, addr, nir_imm_int(&b, 16 * c + 4 * r),
+                             .align_mul = 4, .range = 64);
+      }
+      nir_def *xy = nir_ffma(&b, m[0], x, nir_fmul(&b, m[1], y));
+      nir_def *zw = nir_ffma(&b, m[2], z, nir_fmul(&b, m[3], w));
+      switch (tree) {
+      case PAIRS:
+         out[r] = nir_fadd(&b, xy, zw);
+         break;
+      case CHAIN:
+         out[r] = nir_ffma(&b, m[0], x, nir_ffma(&b, m[1], y, zw));
+         break;
+      case XY_CONSTANT:
+      case XY_ATTRIBUTE:
+         out[r] = r < 2 ? xy : tree == XY_CONSTANT ? (r == 2 ? zero : one)
+                                                    : (r == 2 ? z : w);
+         break;
+      case SPARSE:
+      case INLINE:
+         /* Exactly the four reported component roots: mul, mul, fma, fma. */
+         if (r < 2)
+            out[r] = nir_fmul(&b, r ? y : x, tree == INLINE ? one : m[r]);
+         else if (tree == INLINE)
+            out[r] = nir_ffma(&b, one, r == 2 ? z : w, nir_fmul(&b, x, zero));
+         else
+            out[r] = nir_ffma(&b, m[2], z, nir_fmul(&b, m[3], r == 2 ? one : w));
+         break;
+      case DUP_COLUMN:
+         out[r] = nir_ffma(&b, m[0], x, xy);
+         break;
+      }
+   }
+   nir_store_output(&b, nir_vec(&b, out, 4), nir_imm_int(&b, 0), .write_mask = 0xf,
+                    .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
+                    .src_type = nir_type_float32);
+   struct hk_vs_position p = hk_vs_match_position(b.shader);
+   ralloc_free(b.shader);
+   return p;
+}
+
+static void
+check_rg16_depth_load(struct hk_cmd_buffer *cmd, struct agx_draw strip)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (dev->dev.chip != AGX_CHIP_G17P)
+      return;
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   struct hk_rendering_state saved = *render;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct vk_dynamic_graphics_state saved_dyn = *dyn;
+   const VkFormat format = VK_FORMAT_R16G16_SFLOAT;
+   struct hk_image_view color = *render->color_att[0].iview;
+   struct hk_image_view depth = color;
+   color.vk.format = format;
+   depth.vk.format = VK_FORMAT_D32_SFLOAT;
+   render->color_att[0].iview = &color;
+   render->color_att[0].vk_format = format;
+   render->depth_att = (struct hk_attachment){
+      .iview = &depth, .vk_format = depth.vk.format,
+      .load_op = VK_ATTACHMENT_LOAD_OP_LOAD, .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   render->tilebuffer = hk_tilebuffer_layout(dev, &format, sizeof(format), 1, 1,
+                                             false, false, 1);
+   render->area.extent = (VkExtent2D){1204, 753};
+   render->cr.width = 1204;
+   render->cr.height = 753;
+   dyn->vp.viewports[0].width = 1204;
+   dyn->vp.viewports[0].height = 753;
+   dyn->vp.scissors[0] = render->area;
+   dyn->cb.attachments[0].write_mask = 3;
+   dyn->ds.depth.test_enable = true;
+   dyn->ds.depth.compare_op = VK_COMPARE_OP_ALWAYS;
+
+   struct hk_cs pass = {.type = HK_CS_VDM, .g17p_pass_begins = true};
+   render->zls_first_cs = &pass;
+   agx_pack(&pass.cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg.z_format = AGX_ZLS_FORMAT_32F;
+      cfg.z_load = cfg.z_store = true;
+   }
+   pass.cr.bg.main.usc = UINT64_C(0x100001000);
+   pass.cr.bg.partial.usc = UINT64_C(0x100002000);
+   pass.cr.eot.main.usc = UINT64_C(0x100003000);
+   dev->frame_anatomy = (struct hk_frame_anatomy *)&pass; /* enable op capture */
+   hk_g17p_note_stream_draw(cmd, &pass, strip);
+   hk_g17p_finish_color(cmd, &pass);
+   dev->frame_anatomy = NULL;
+   const char *miss = NULL;
+   const struct hk_bg_eot *selected = hk_cover_background(&pass, true, &miss);
+   CHECK(selected == &pass.cover_draw.bg && selected->usc > UINT32_MAX);
+   CHECK(HK_FA_OP_HW(selected->anatomy_ops[0]) == AGX_BG_CLEAR);
+   CHECK(pass.cr.bg.main.usc == UINT64_C(0x100001000));
+   CHECK(pass.cr.bg.partial.usc == UINT64_C(0x100002000));
+   CHECK(pass.cr.eot.main.usc == UINT64_C(0x100003000));
+   agx_unpack(NULL, &pass.cr.zls_control, ZLS_CONTROL, zls);
+   CHECK(zls.z_load && zls.z_store && zls.z_format == AGX_ZLS_FORMAT_32F);
+   struct hk_cs reject = {.type = HK_CS_VDM};
+   render->zls_first_cs = &reject;
+   dyn->ds.depth.compare_op = VK_COMPARE_OP_LESS;
+   hk_g17p_note_stream_draw(cmd, &reject, strip);
+   CHECK(!reject.cover_draw.mask);
+   *render = saved;
+   *dyn = saved_dyn;
+}
+
+static void
+check_slab_copy(struct hk_cmd_buffer *cmd, const struct hk_cover_draw *draw,
+                const float vertices[][4])
+{
+   uint8_t staging[4096 + 256] = {0};
+   struct hk_device_memory src_mem = {
+      .vk.size = sizeof(staging), .cover_size = sizeof(staging),
+      .copy_map = staging,
+   };
+   struct hk_device_memory dst_mem = {
+      .vk.size = 1 << 20, .cover_private = true, .cover_notes = true,
+   };
+   simple_mtx_init(&src_mem.shader_reach.lock, mtx_plain);
+   simple_mtx_init(&dst_mem.shader_reach.lock, mtx_plain);
+   struct hk_buffer src = {
+      .vk.size = sizeof(staging), .va_bind_mem = &src_mem, .va_bind_tracked = true,
+   };
+   struct hk_buffer dst = {
+      .vk.size = dst_mem.vk.size, .va_bind_mem = &dst_mem, .va_bind_tracked = true,
+      .vk.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+   };
+   VkBufferCopy2 region = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2, .srcOffset = 256,
+      .dstOffset = 8192, .size = 4096,
+   };
+   hk_cover_note_copy(cmd, &src, &dst, &region);
+   CHECK(dst_mem.cover_shadows && dst_mem.cover_shadows->size == 4096);
+   struct hk_cover_draw d = *draw;
+   d.vertex = (struct hk_cover_input){&dst_mem, 8192 + 3072, 64};
+   d.copy_count = 1;
+   memcpy(staging + 256 + 3072, vertices, 64);
+   struct hk_cover_order order = {0};
+   struct hk_cover_shadow *pending = NULL;
+   hk_cover_prepare_copies(cmd, 0, true, &pending);
+   CHECK(pending);
+   order.pending = pending;
+   CHECK(!hk_cover_evaluate_ordered(&d, order));
+   CHECK(hk_cover_evaluate(&d));
+   hk_cover_buffer_write_range(&dst, 8192, 4, HK_COVER_WRITE_FILL);
+   CHECK(hk_cover_evaluate_ordered(&d, order));
+   hk_cover_finish_copies(pending, false);
+   CHECK(!pending->ready && hk_cover_evaluate(&d));
+   region.dstOffset = 16384;
+   region.size = HK_COVER_COPY_MAX + 1;
+   hk_cover_note_copy(cmd, &src, &dst, &region);
+   struct hk_cover_copy_note note = hk_cover_copy_detail(&dst_mem, 16384 + 32, 64);
+   CHECK(note.size == region.size && note.owner == (uintptr_t)cmd);
+   CHECK(!strcmp(note.reason, "size"));
+   region.dstOffset = 131072;
+   region.size = 512;
+   hk_cover_note_range(&src_mem, 256, 4, HK_COVER_WRITE_STORAGE);
+   hk_cover_note_copy(cmd, &src, &dst, &region);
+   note = hk_cover_copy_detail(&dst_mem, region.dstOffset, 64);
+   CHECK(note.size == 512 && !strcmp(note.reason, "gpu_written"));
+   hk_cover_shadow_unref(dst_mem.cover_shadows);
+   util_dynarray_clear(&cmd->cover_copies);
+   util_dynarray_fini(&src_mem.cover_writes);
+   util_dynarray_fini(&dst_mem.cover_writes);
+   simple_mtx_destroy(&src_mem.shader_reach.lock);
+   simple_mtx_destroy(&dst_mem.shader_reach.lock);
+}
+
 static void
 check_static_copy(struct hk_cmd_buffer *cmd, struct hk_buffer *src,
                   float vertices[][4], struct agx_draw strip)
@@ -667,9 +858,18 @@ check_static_copy(struct hk_cmd_buffer *cmd, struct hk_buffer *src,
    CHECK(!strcmp(miss, "no_static_copy"));
    vertices[3][0] = 1; /* host change between recording and submission */
    struct hk_cover_shadow *pending = NULL;
-   hk_cover_prepare_copies(cmd, true, &pending);
+   hk_cover_prepare_copies(cmd, 1, true, &pending);
    CHECK(pending && !pending->ready);
    CHECK(hk_cover_background(&pass, true, &miss) == &pass.cr.bg.main);
+   struct hk_cover_order order = {.pending = pending, .cmd_index = 1};
+   CHECK(hk_cover_background_ordered(&pass, true, order, &miss) == &pass.cover_draw.bg);
+   CHECK(hk_cover_background_ordered(&pass, false, order, &miss) == &pass.cr.bg.main);
+   pass.cover_draw.copy_count = 0; /* a draw recorded before the same-CB copy */
+   CHECK(hk_cover_background_ordered(&pass, true, order, &miss) == &pass.cr.bg.main);
+   order.cmd_index = 0;
+   CHECK(hk_cover_background_ordered(&pass, true, order, &miss) == &pass.cr.bg.main);
+   order.cmd_index = 2;
+   CHECK(hk_cover_background_ordered(&pass, true, order, &miss) == &pass.cover_draw.bg);
    hk_cover_finish_copies(pending, true);
    vertices[3][0] = 0.5f; /* staging reuse must not change the shadow */
    CHECK(hk_cover_background(&pass, true, &miss) == &pass.cover_draw.bg);
@@ -685,7 +885,7 @@ check_static_copy(struct hk_cmd_buffer *cmd, struct hk_buffer *src,
    CHECK(hk_cover_background(&pass, true, &miss) == &pass.cr.bg.main);
    CHECK(!strcmp(miss, "gpu_written"));
    pending = NULL;
-   hk_cover_prepare_copies(cmd, true, &pending);
+   hk_cover_prepare_copies(cmd, 1, true, &pending);
    CHECK(!pending && hk_cover_range_miss(&mem, 256, 1));
 
    dev->cover_notes = false;
@@ -912,6 +1112,8 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    mem.cover_mapped = false;
    CHECK(hk_cover_evaluate(&cs.cover_draw) != NULL);
    mem.cover_mapped = true;
+   check_rg16_depth_load(cmd, strip);
+   check_slab_copy(cmd, &cs.cover_draw, vertices);
    check_static_copy(cmd, &buffers[0], vertices, strip);
    struct hk_cover_draw d = cs.cover_draw;
    d.required = HK_VS_COVER_WINDING_CCW;
@@ -983,6 +1185,17 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    CHECK(hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0) == NULL);
    CHECK(hk_cover_evaluate(&d) == NULL);
 
+   CHECK(!tree_position(DUP_COLUMN).components);
+   for (unsigned form = PAIRS; form <= INLINE; ++form) {
+      struct hk_vs_position tree = tree_position(form);
+      CHECK(tree.matrix && tree.components == (form == XY_CONSTANT ? 2 : 4));
+      struct hk_cover_draw proof;
+      CHECK(!hk_cover_record(cmd, &proof, tree, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+      CHECK(!hk_cover_evaluate(&proof));
+      mat[0] = 0.5f;
+      CHECK((hk_cover_evaluate(&proof) == NULL) == (form == INLINE));
+      mat[0] = 1;
+   }
    for (unsigned form = 0; form < 3; ++form) {
       struct hk_vs_position flip = flat_matrix_position_ex(
          false, form == 1, HK_VS_Z_ZERO_W, 0, true, form == 2, form == 1);

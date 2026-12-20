@@ -123,7 +123,17 @@ enum hk_vs_z_clamp {
    HK_VS_Z_SAT,
 };
 
+/* Row-major terms. Each word is either an inline float or a byte offset
+ * within the proven UBO window. A translation multiplies 1 even when a
+ * different row reads the vertex W. */
+struct hk_position_terms {
+   uint32_t word[16];
+   uint16_t ubo;
+   uint8_t bias, zero_z;
+};
+
 struct hk_vs_position {
+   struct hk_position_terms terms;
    uint8_t components; /* 0 if unknown, otherwise 2..4 consecutive floats */
    uint8_t attrib;
    bool matrix;
@@ -142,8 +152,15 @@ enum hk_vs_position_miss {
    HK_POS_TERMS, HK_POS_ATTRIBUTE, HK_POS_COEFFICIENT,
 };
 
+enum hk_position_term_miss {
+   HK_TERM_OK, HK_TERM_DEPTH, HK_TERM_WIDTH, HK_TERM_NON_COEFF,
+   HK_TERM_MIXED_ATTR, HK_TERM_DUP_COL, HK_TERM_BAD_COL, HK_TERM_NO_ATTR,
+   HK_TERM_OP, HK_TERM_FACTOR,
+};
+
 /* Stored in shader binaries, so never retain pointers into the scratch NIR. */
 struct hk_vs_position_note {
+   uint8_t term_miss, term_row;
    uint8_t vs_miss_reason;
    uint16_t pos_ops[4];
 };

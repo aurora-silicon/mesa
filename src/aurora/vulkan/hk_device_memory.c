@@ -1168,6 +1168,7 @@ hk_GetDeviceMemoryOpaqueCaptureAddress(
 struct hk_cover_write {
    uint64_t lo, hi;
    enum hk_cover_write_cause cause;
+   struct hk_cover_copy_note copy;
 };
 
 /* First interval ending at or after lo. */
@@ -1191,7 +1192,7 @@ hk_cover_lower_bound(const struct hk_cover_write *ranges, unsigned count,
  * The normal path below still coalesces the entire union. */
 static void
 hk_cover_note_gaps(struct hk_device_memory *mem, uint64_t lo, uint64_t hi,
-                   enum hk_cover_write_cause cause)
+                   enum hk_cover_write_cause cause, struct hk_cover_copy_note copy)
 {
    struct util_dynarray *writes = &mem->cover_writes;
    struct hk_cover_write *ranges = writes->data;
@@ -1209,7 +1210,7 @@ hk_cover_note_gaps(struct hk_device_memory *mem, uint64_t lo, uint64_t hi,
       }
       ranges = writes->data;
       memmove(ranges + i + 1, ranges + i, (count - i) * sizeof(*ranges));
-      ranges[i++] = (struct hk_cover_write){lo, end, cause};
+      ranges[i++] = (struct hk_cover_write){lo, end, cause, copy};
       count++;
       lo = end;
    }
@@ -1244,6 +1245,14 @@ void
 hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
                     uint64_t size, enum hk_cover_write_cause cause)
 {
+   hk_cover_note_range_ex(mem, offset, size, cause, (struct hk_cover_copy_note){0});
+}
+
+void
+hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
+                       uint64_t size, enum hk_cover_write_cause cause,
+                       struct hk_cover_copy_note copy)
+{
    if (p_atomic_read(&mem->cover_gpu_written))
       return;
    if (!size || offset >= mem->vk.size || size > mem->vk.size - offset) {
@@ -1259,7 +1268,7 @@ hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
          s->invalid = true;
    }
    if (unlikely(mem->cover_notes)) {
-      hk_cover_note_gaps(mem, offset, offset + size, cause);
+      hk_cover_note_gaps(mem, offset, offset + size, cause, copy);
       simple_mtx_unlock(&mem->shader_reach.lock);
       return;
    }
@@ -1286,8 +1295,25 @@ hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
       ranges = writes->data;
       memmove(ranges + first + 1, ranges + end, (count - end) * sizeof(*ranges));
    }
-   ranges[first] = (struct hk_cover_write){offset, hi, cause};
+   ranges[first] = (struct hk_cover_write){offset, hi, cause, {0}};
    simple_mtx_unlock(&mem->shader_reach.lock);
+}
+
+struct hk_cover_copy_note
+hk_cover_copy_detail(struct hk_device_memory *mem, uint64_t offset, uint64_t size)
+{
+   struct hk_cover_copy_note note = {0};
+   if (!mem || !mem->cover_notes)
+      return note;
+   simple_mtx_lock(&mem->shader_reach.lock);
+   const struct util_dynarray *writes = &mem->cover_writes;
+   const struct hk_cover_write *ranges = writes->data;
+   unsigned count = util_dynarray_num_elements(writes, struct hk_cover_write);
+   unsigned i = hk_cover_lower_bound(ranges, count, offset + 1);
+   if (i < count && ranges[i].lo < offset + size)
+      note = ranges[i].copy;
+   simple_mtx_unlock(&mem->shader_reach.lock);
+   return note;
 }
 
 const char *

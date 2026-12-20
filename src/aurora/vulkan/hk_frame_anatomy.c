@@ -851,7 +851,7 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                         const struct hk_sync_resolved *sync,
                         struct drm_asahi_cmd_render *c, unsigned cmdbuf_index,
                         unsigned command_index, size_t header_offset,
-                        const char *cover_miss)
+                        const struct hk_bg_eot *main_bg, const char *cover_miss)
 {
    struct hk_frame_anatomy *fa = dev->frame_anatomy;
    struct hk_frame_anatomy_rec *rec = hk_fa_new_rec(s, dev, 'R', header_offset);
@@ -912,10 +912,9 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
    if (cs->cr.depth.buffer || cs->cr.stencil.buffer)
       HK_FA_APPEND(" zls=%ux%u", cs->cr.zls_width, cs->cr.zls_height);
 
-   const bool buffered = cs->cover_draw.bg.usc &&
-                         c->bg.usc == (cs->cover_draw.bg.usc | 4);
-   const struct hk_bg_eot *main_bg =
-      buffered ? &cs->cover_draw.bg : &cs->cr.bg.main;
+   /* The UAPI's tagged 32-bit USC field truncates the GPU VA. Use the
+    * actual submit decision, including for programs above 4 GiB. */
+   const bool buffered = main_bg == &cs->cover_draw.bg;
    bool load_store = false;
    for (unsigned rt = 0; rt < HK_MAX_RTS; ++rt) {
       const enum pipe_format fmt = cs->tib.logical_format[rt];
@@ -952,7 +951,7 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                     : !cs->g17p_pass_begins ? "draw_state(stream)"
                     : !cs->g17p_pass_ends ? "draw_state(split)"
                     : !vs ? "draw_state(shader)"
-                    : cs->cover_draw.mask ? "draw_state(background)"
+                    : cs->cover_draw.mask ? "draw_state(background_missing)"
                     : "draw_state(first_draw_unrecorded)";
       }
       if (vs && !strcmp(cover_miss, "vs_pattern")) {
@@ -969,6 +968,18 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
          HK_FA_APPEND(" cover_miss=vs_pattern(%s)",
                       reasons[why < ARRAY_SIZE(reasons) ? why : HK_POS_UNKNOWN]);
          if (hk_fa_first_vs_miss(fa, vs)) {
+            if (why == HK_POS_TERMS) {
+               static const char *const cause[] = {
+                  [HK_TERM_OK] = "unknown", [HK_TERM_DEPTH] = "depth",
+                  [HK_TERM_WIDTH] = "width", [HK_TERM_NON_COEFF] = "non_coeff",
+                  [HK_TERM_MIXED_ATTR] = "mixed_attr", [HK_TERM_DUP_COL] = "dup_col",
+                  [HK_TERM_BAD_COL] = "bad_col", [HK_TERM_NO_ATTR] = "missing_xy",
+                  [HK_TERM_OP] = "op", [HK_TERM_FACTOR] = "factor",
+               };
+               unsigned sub = note->term_miss;
+               HK_FA_APPEND(" terms:%s row=%u", cause[sub < ARRAY_SIZE(cause) ? sub : 0],
+                            note->term_row);
+            }
             const uint16_t *ops = note->pos_ops;
             HK_FA_APPEND(" pos_ops=%s,%s,%s,%s", hk_fa_position_op(ops[0]),
                          hk_fa_position_op(ops[1]), hk_fa_position_op(ops[2]),
@@ -976,6 +987,19 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
          }
       } else {
          HK_FA_APPEND(" cover_miss=%s", cover_miss);
+         if (!strcmp(cover_miss, "gpu_written(copy)")) {
+            const struct hk_cover_draw *d = &cs->cover_draw;
+            const struct hk_cover_input inputs[] = {d->vertex, d->index, d->matrix};
+            for (unsigned i = 0; i < ARRAY_SIZE(inputs); ++i) {
+               struct hk_cover_copy_note copy = hk_cover_copy_detail(
+                  inputs[i].mem, inputs[i].offset, inputs[i].size);
+               if (copy.reason) {
+                  HK_FA_APPEND(" copy_size=%" PRIu64 " same_cmdbuf=%u src_reject=%s",
+                               copy.size, copy.owner == (uintptr_t)cs->cmd, copy.reason);
+                  break;
+               }
+            }
+         }
       }
    }
 

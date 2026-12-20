@@ -2710,11 +2710,12 @@ struct hk_cover_input {
 };
 
 struct hk_cover_draw {
+   struct hk_position_terms terms;
    struct hk_cover_input vertex, index, matrix;
-   uint32_t first, stride, offset;
+   uint32_t first, stride, offset, copy_count;
    int32_t bias;
    uint8_t shape, required, count, index_size, width, components;
-   bool row_major;
+   bool transform;
    uint8_t z_clamp, mask;
    uint16_t negate;
    struct hk_bg_eot bg;

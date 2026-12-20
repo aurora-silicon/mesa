@@ -4443,7 +4443,8 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          cs->cover_draw.mask = covered;
          cs->cover_draw.bg = bg_main;
       } else {
-         HK_COVER_REJECT("background");
+         HK_COVER_REJECT_IF(vk_command_buffer_has_error(&cmd->vk), "background_error");
+         HK_COVER_REJECT("background_empty");
       }
       return;
    }

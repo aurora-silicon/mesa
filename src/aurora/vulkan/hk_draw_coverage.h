@@ -35,47 +35,62 @@ struct hk_cover_copy {
 /* Only a first, disjoint write may reserve a snapshot. All other writes
  * use the usual sticky allocation intervals, including writes via aliases.
  * These intervals are checked both here and at every use of the snapshot. */
-static inline bool
+static inline const char *
 hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
                       const struct hk_buffer *dst, const VkBufferCopy2 *r)
 {
    struct hk_device_memory *mem = dst->va_bind_mem;
-   if (!mem || !mem->cover_private || r->dstOffset ||
-       !r->size || r->size > HK_COVER_COPY_MAX || r->size > dst->vk.size ||
-       !(dst->vk.usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+   if (!mem || !mem->cover_private)
+      return "dst_not_private";
+   if (!r->size || r->size > HK_COVER_COPY_MAX)
+      return "size";
+   if (r->dstOffset > dst->vk.size || r->size > dst->vk.size - r->dstOffset ||
+       !dst->va_bind_tracked)
+      return "dst_range";
+   if (!(dst->vk.usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                           VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) ||
-       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
-       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
-       !src || !src->va_bind_mem || !src->va_bind_mem->cover_size ||
-       src->va_bind_mem->cover_private || src->va_bind_mem->cover_reject ||
-       r->srcOffset > src->vk.size || r->size > src->vk.size - r->srcOffset ||
-       !src->va_bind_tracked || !dst->va_bind_tracked)
-      return false;
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)))
+      return "dst_usage";
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
+      return "reusable";
+   if (!src || !src->va_bind_mem || !src->va_bind_mem->cover_size ||
+       !src->va_bind_tracked)
+      return "untracked";
+   if (src->va_bind_mem->cover_private)
+      return "private";
+   if (src->va_bind_mem->cover_reject)
+      return src->va_bind_mem->cover_reject;
+   if (r->srcOffset > src->vk.size || r->size > src->vk.size - r->srcOffset)
+      return "src_range";
 
    struct hk_cover_input from = {
       src->va_bind_mem, src->va_bind_lo + r->srcOffset, r->size,
    };
-   struct hk_cover_input to = {mem, dst->va_bind_lo, r->size};
-   if (hk_cover_input_miss(from) || hk_cover_input_miss(to))
-      return false;
+   struct hk_cover_input to = {mem, dst->va_bind_lo + r->dstOffset, r->size};
+   const char *miss = hk_cover_input_miss(from);
+   if (miss)
+      return miss;
+   if (hk_cover_input_miss(to))
+      return "dst_written";
 
    simple_mtx_lock(&mem->shader_reach.lock);
-   unsigned n = 0;
+   unsigned n = 0, bytes = to.size;
    for (struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
-      if (++n >= 64 || (to.offset < s->offset + s->size &&
-                        s->offset < to.offset + to.size)) {
+      bytes += s->size;
+      if (++n >= 64 || bytes > HK_COVER_SHADOW_BUDGET ||
+          (to.offset < s->offset + s->size && s->offset < to.offset + to.size)) {
          simple_mtx_unlock(&mem->shader_reach.lock);
-         return false;
+         return n >= 64 || bytes > HK_COVER_SHADOW_BUDGET ? "budget" : "overlap";
       }
    }
-   struct hk_cover_shadow *shadow = calloc(1, sizeof(*shadow));
+   struct hk_cover_shadow *shadow = calloc(1, sizeof(*shadow) + to.size);
    struct hk_cover_copy *copy = shadow ?
       util_dynarray_grow(&cmd->cover_copies, struct hk_cover_copy, 1) : NULL;
    if (!copy) {
       free(shadow);
       simple_mtx_unlock(&mem->shader_reach.lock);
-      return false;
+      return "oom";
    }
    shadow->refs = 1;
    shadow->offset = to.offset;
@@ -84,35 +99,53 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
    mem->cover_shadows = shadow;
    *copy = (struct hk_cover_copy){from, to, shadow};
    simple_mtx_unlock(&mem->shader_reach.lock);
-   return true;
+   return NULL;
 }
 
 static inline void
 hk_cover_note_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
                    const struct hk_buffer *dst, const VkBufferCopy2 *r)
 {
-   if (!hk_cover_reserve_copy(cmd, src, dst, r))
+   const char *why = hk_cover_reserve_copy(cmd, src, dst, r);
+   if (!why)
+      return;
+   if (dst->va_bind_mem && dst->va_bind_mem->cover_notes &&
+       dst->va_bind_tracked && r->dstOffset < dst->vk.size) {
+      hk_cover_note_range_ex(dst->va_bind_mem, dst->va_bind_lo + r->dstOffset,
+                             r->size, HK_COVER_WRITE_COPY,
+                             (struct hk_cover_copy_note){r->size, (uintptr_t)cmd, why});
+   } else {
       hk_cover_buffer_write_range(dst, r->dstOffset, r->size, HK_COVER_WRITE_COPY);
+   }
 }
 
 /* The source need only live until submission completes. Never look it up
  * through an old command buffer after the kernel can signal completion. */
 static inline void
-hk_cover_prepare_copies(struct hk_cmd_buffer *cmd, bool inputs_ready,
+hk_cover_prepare_copies(struct hk_cmd_buffer *cmd, unsigned cmd_index, bool inputs_ready,
                         struct hk_cover_shadow **pending)
 {
+   unsigned ordinal = 0;
    util_dynarray_foreach(&cmd->cover_copies, struct hk_cover_copy, copy) {
       struct hk_cover_shadow *s = copy->shadow;
-      const uint8_t *map = NULL;
-      if (!p_atomic_cmpxchg(&s->claimed, false, true) && inputs_ready &&
-          !hk_cover_input_miss(copy->src) && !hk_cover_input_miss(copy->dst))
-         map = hk_device_memory_copy_map(copy->src.mem);
+      unsigned index = ordinal++;
+      const char *why = p_atomic_cmpxchg(&s->claimed, false, true) ? "replay"
+                        : !inputs_ready ? "dependency"
+                        : hk_cover_input_miss(copy->src);
+      if (!why && hk_cover_input_miss(copy->dst))
+         why = "dst_written";
+      const uint8_t *map = why ? NULL : hk_device_memory_copy_map(copy->src.mem);
       if (!map) {
          /* Replays, late host waits, mapping failures and dirty sources
           * permanently disqualify the destination, even on a later retry. */
-         hk_cover_note_range(copy->dst.mem, s->offset, s->size, HK_COVER_WRITE_COPY);
+         hk_cover_note_range_ex(copy->dst.mem, s->offset, s->size, HK_COVER_WRITE_COPY,
+                                (struct hk_cover_copy_note){
+                                   s->size, (uintptr_t)cmd, why ? why : "map",
+                                });
          continue;
       }
+      s->cmd_index = cmd_index;
+      s->copy_index = index;
       memcpy(s->data, map + copy->src.offset, s->size);
       p_atomic_inc(&s->refs);
       s->submit_next = *pending;
@@ -123,8 +156,8 @@ hk_cover_prepare_copies(struct hk_cmd_buffer *cmd, bool inputs_ready,
 static inline void
 hk_cover_finish_copies(struct hk_cover_shadow *pending, bool success)
 {
-   /* Publish only for subsequent submissions. A draw in this submission
-    * could precede the copy. Never dereference a submitted CB or allocation. */
+   /* Publish globally only on success. Never dereference a submitted CB
+    * or allocation after the kernel can signal completion. */
    while (pending) {
       struct hk_cover_shadow *s = pending;
       pending = s->submit_next;
@@ -251,7 +284,13 @@ hk_cover_bind_matrix(struct hk_device *dev, struct hk_cover_input *input,
          original = addr.base_addr;
       }
    }
-   if (addr.sparse_map_page || p.offset > addr.size || addr.size - p.offset < 64 ||
+   uint32_t bytes = 0;
+   u_foreach_bit(i, p.terms.ubo) {
+      if (p.terms.word[i] > 60 || (p.terms.word[i] & 3))
+         return "bounds";
+      bytes = MAX2(bytes, p.terms.word[i] + 4);
+   }
+   if (addr.sparse_map_page || p.offset > addr.size || addr.size - p.offset < bytes ||
        (addr.base_addr & 3))
       return "bounds";
    const char *miss =
@@ -259,7 +298,7 @@ hk_cover_bind_matrix(struct hk_device *dev, struct hk_cover_input *input,
                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, original);
    if (!miss) {
       input->offset += p.offset;
-      input->size = 64;
+      input->size = bytes;
    }
    return miss;
 }
@@ -295,14 +334,16 @@ hk_cover_record(struct hk_cmd_buffer *cmd, struct hk_cover_draw *out,
 
    struct hk_cover_draw d = {
       .shape = shape, .required = required, .stride = stride, .offset = a.offset,
-      .width = 4 * n, .components = p.components, .row_major = p.row_major,
+      .width = 4 * n, .components = p.components, .transform = p.matrix,
+      .terms = p.terms,
+      .copy_count = util_dynarray_num_elements(&cmd->cover_copies, struct hk_cover_copy),
       .count = draw.b.count[0], .first = draw.start, .z_clamp = p.z_clamp,
       .negate = p.negate,
    };
    const char *miss = hk_cover_bind(dev, &d.vertex, vb,
                                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vb.addr);
    if (miss)
-      return miss;
+      goto done;
    if (draw.indexed) {
       if (dyn->ia.primitive_restart_enable ||
           (draw.index_size != AGX_INDEX_SIZE_U16 &&
@@ -318,19 +359,42 @@ hk_cover_record(struct hk_cmd_buffer *cmd, struct hk_cover_draw *out,
                                                   draw.index_buffer_range_B},
                            VK_BUFFER_USAGE_INDEX_BUFFER_BIT, draw.index_buffer);
       if (miss)
-         return miss;
+         goto done;
    }
-   if (p.matrix) {
+   if (p.terms.ubo) {
       miss = hk_cover_bind_matrix(dev, &d.matrix, &gfx->descriptors, p);
-      if (miss)
-         return miss;
    }
+done:
+   /* Retain the failed input range only for copy diagnostics. */
+   if (miss && !(dev->cover_notes && !strcmp(miss, "gpu_written(copy)")))
+      return miss;
    *out = d;
-   return NULL;
+   return miss;
+}
+
+/* A pending snapshot is visible only to the queue preparing it, and
+ * only for draws following that copy in the original submission. */
+struct hk_cover_order {
+   const struct hk_cover_shadow *pending;
+   uint32_t cmd_index, copy_count;
+};
+
+static inline bool
+hk_cover_visible(const struct hk_cover_shadow *s, struct hk_cover_order order)
+{
+   if (p_atomic_read(&s->ready))
+      return true;
+   for (const struct hk_cover_shadow *p = order.pending; p; p = p->submit_next) {
+      if (p == s)
+         return p->cmd_index < order.cmd_index ||
+                (p->cmd_index == order.cmd_index && p->copy_index < order.copy_count);
+   }
+   return false;
 }
 
 static inline const uint8_t *
-hk_cover_map(struct hk_cover_input input, uint32_t *available)
+hk_cover_map(struct hk_cover_input input, uint32_t *available,
+             struct hk_cover_order order)
 {
    *available = input.size;
    if (!input.mem)
@@ -340,7 +404,7 @@ hk_cover_map(struct hk_cover_input input, uint32_t *available)
       simple_mtx_lock(&input.mem->shader_reach.lock);
       for (struct hk_cover_shadow *s = input.mem->cover_shadows; s; s = s->next) {
          uint64_t off = input.offset - s->offset;
-         if (off < s->size && !s->invalid && p_atomic_read(&s->ready)) {
+         if (off < s->size && !s->invalid && hk_cover_visible(s, order)) {
             *available = MIN2(input.size, s->size - off);
             map = s->data + off;
             break;
@@ -362,18 +426,21 @@ hk_cover_map(struct hk_cover_input input, uint32_t *available)
  * immaterial. A double holds an exact product of two finite floats. */
 static inline bool
 hk_cover_transform(float dst[4], const float v[4], const float m[16],
-                   unsigned components, bool row_major)
+                   const struct hk_position_terms *terms)
 {
    for (unsigned r = 0; r < 4; ++r) {
       double sum = 0, magnitude = 0;
       for (unsigned c = 0; c < 4; ++c) {
-         if (c == 2 && components == 2)
-            continue;
-         const float coeff = m[row_major ? 4 * r + c : 4 * c + r];
-         if (!isfinite(coeff) || !isfinite(v[c]) ||
-             fpclassify(coeff) == FP_SUBNORMAL || fpclassify(v[c]) == FP_SUBNORMAL)
+         const float coeff = m[4 * r + c];
+         float x = v[c];
+         if (c == 3 && (terms->bias & BITFIELD_BIT(r)))
+            x = 1;
+         if (c == 2 && (terms->zero_z & BITFIELD_BIT(r)))
+            x = 0;
+         if (!isfinite(coeff) || !isfinite(x) ||
+             fpclassify(coeff) == FP_SUBNORMAL || fpclassify(x) == FP_SUBNORMAL)
             return false;
-         double term = (double)coeff * v[c] * 65536.0;
+         double term = (double)coeff * x * 65536.0;
          magnitude += fabs(term);
          if (magnitude > 0x1p24 || term != trunc(term))
             return false;
@@ -385,8 +452,9 @@ hk_cover_transform(float dst[4], const float v[4], const float m[16],
 }
 
 static inline const char *
-hk_cover_evaluate(const struct hk_cover_draw *d)
+hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order order)
 {
+   order.copy_count = d->copy_count;
    const char *miss = hk_cover_input_miss(d->vertex);
    if (!miss && d->index.mem)
       miss = hk_cover_input_miss(d->index);
@@ -395,29 +463,32 @@ hk_cover_evaluate(const struct hk_cover_draw *d)
    if (miss)
       return miss;
    uint32_t vb_size, ib_size, ub_size;
-   const uint8_t *vb = hk_cover_map(d->vertex, &vb_size);
-   const uint8_t *ib = hk_cover_map(d->index, &ib_size);
-   const uint8_t *ub = hk_cover_map(d->matrix, &ub_size);
+   const uint8_t *vb = hk_cover_map(d->vertex, &vb_size, order);
+   const uint8_t *ib = hk_cover_map(d->index, &ib_size, order);
+   const uint8_t *ub = hk_cover_map(d->matrix, &ub_size, order);
    if (!vb || (d->index_size && !ib) || (d->matrix.mem && !ub))
       return (!vb && d->vertex.mem->cover_private) ||
              (!ib && d->index.mem && d->index.mem->cover_private) ||
              (!ub && d->matrix.mem && d->matrix.mem->cover_private)
                 ? "no_static_copy" : "unmapped";
    if ((ib && ((uint64_t)d->first + d->count) * d->index_size > ib_size) ||
-       (ub && ub_size < 64))
+       (ub && ub_size < d->matrix.size))
       return "bounds";
 
-   float m[16] = {0};
-   if (ub) {
-      /* An xy transform need not access the third column. Do not read
-       * bytes the shader does not use, even from coherent memory. */
+   float m[16];
+   if (d->transform) {
+      /* Only touch UBO words actually referenced by the shader. */
       for (unsigned i = 0; i < 16; ++i) {
-         if (d->components != 2 || (d->row_major ? i % 4 : i / 4) != 2)
-            memcpy(&m[i], ub + 4 * i, 4);
-      }
-      u_foreach_bit(bit, d->negate) {
-         unsigned i = d->row_major ? bit : 4 * (bit % 4) + bit / 4;
-         m[i] = -m[i];
+         const uint32_t word = d->terms.word[i];
+         if (d->terms.ubo & BITFIELD_BIT(i)) {
+            if (!ub || ub_size < 4 || word > ub_size - 4)
+               return "bounds";
+            memcpy(&m[i], ub + word, 4);
+         } else {
+            m[i] = uif(word);
+         }
+         if (d->negate & BITFIELD_BIT(i))
+            m[i] = -m[i];
       }
    }
 
@@ -437,8 +508,8 @@ hk_cover_evaluate(const struct hk_cover_draw *d)
 
       float v[4] = {0, 0, 0, 1};
       memcpy(v, vb + off, 4 * d->components);
-      if (ub) {
-         if (!hk_cover_transform(pos[i], v, m, d->components, d->row_major))
+      if (d->transform) {
+         if (!hk_cover_transform(pos[i], v, m, &d->terms))
             return "transform";
       } else {
          memcpy(pos[i], v, sizeof(v));
@@ -466,16 +537,29 @@ hk_cover_evaluate(const struct hk_cover_draw *d)
    return d->required && d->required != winding ? "winding" : NULL;
 }
 
+static inline const char *
+hk_cover_evaluate(const struct hk_cover_draw *d)
+{
+   return hk_cover_evaluate_ordered(d, (struct hk_cover_order){0});
+}
+
 static inline const struct hk_bg_eot *
-hk_cover_background(const struct hk_cs *cs, bool inputs_ready, const char **miss)
+hk_cover_background_ordered(const struct hk_cs *cs, bool inputs_ready,
+                            struct hk_cover_order order, const char **miss)
 {
    const struct hk_cover_draw *d = &cs->cover_draw;
    if (unlikely(d->bg.usc)) {
       *miss = !inputs_ready ? "dependency"
               : cs->m5_continued_pass ? "continued"
-                                      : hk_cover_evaluate(d);
+                                      : hk_cover_evaluate_ordered(d, order);
       if (!*miss)
          return &d->bg;
    }
    return &cs->cr.bg.main;
+}
+
+static inline const struct hk_bg_eot *
+hk_cover_background(const struct hk_cs *cs, bool inputs_ready, const char **miss)
+{
+   return hk_cover_background_ordered(cs, inputs_ready, (struct hk_cover_order){0}, miss);
 }

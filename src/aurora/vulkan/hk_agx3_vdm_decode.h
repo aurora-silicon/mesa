@@ -64,9 +64,10 @@ extern "C" {
  * 70 / 56 / 51 for variant_flags5 lazy sampler minmax state and source blobs,
  * and to 71 / 57 / 52 when every shader record ends in its fragment
  * first-provoking-fan form (fs.needs_first_fan_variant). 72 / 58 / 53 add
- * the API shader's pre-lowering physical-address coverage proof. */
-#define HK_AGX3_SHADER_BINARY_VERSION 72u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 58u
+ * the API shader's pre-lowering physical-address coverage proof. 73 / 59 / 54
+ * store per-term vertex position coefficients and diagnostics. */
+#define HK_AGX3_SHADER_BINARY_VERSION 73u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 59u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod
@@ -74,7 +75,7 @@ extern "C" {
  * geometry shader markers, reads_ubo, reads_storage_images,
  * fs.per_vertex_inputs, Gen4 lazy LOD-bias twin state, variant_flags5
  * lazy sampler minmax state, and the first-provoking-fan record. */
-#define HK_AGX2_SHADER_BINARY_VERSION 53u
+#define HK_AGX2_SHADER_BINARY_VERSION 54u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)

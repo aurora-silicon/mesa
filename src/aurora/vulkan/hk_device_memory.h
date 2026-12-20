@@ -56,14 +56,16 @@ enum hk_cover_write_cause {
 /* One immutable snapshot per disjoint upload, owned by the allocation.
  * A submit holds a temporary reference because the application can free
  * the memory as soon as the kernel signals completion. */
-#define HK_COVER_COPY_MAX 256
+#define HK_COVER_COPY_MAX (64 * 1024)
+#define HK_COVER_SHADOW_BUDGET (256 * 1024)
 struct hk_cover_shadow {
    struct hk_cover_shadow *next, *submit_next;
    uint64_t offset;
    uint32_t size, refs;
    bool claimed, ready;
    bool invalid; /* Sticky under shader_reach.lock, even before publication. */
-   uint8_t data[HK_COVER_COPY_MAX];
+   uint32_t cmd_index, copy_index; /* Only read on the preparing queue. */
+   uint8_t data[];
 };
 
 static inline void
@@ -220,6 +222,16 @@ hk_cover_memory_reject(const struct hk_device_memory *mem,
    return NULL;
 }
 
+struct hk_cover_copy_note {
+   uint64_t size;
+   uintptr_t owner; /* Diagnostic identity only, never dereferenced. */
+   const char *reason;
+};
+struct hk_cover_copy_note hk_cover_copy_detail(struct hk_device_memory *mem,
+                                                uint64_t offset, uint64_t size);
+void hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
+                            uint64_t size, enum hk_cover_write_cause cause,
+                            struct hk_cover_copy_note copy);
 void hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
                          uint64_t size, enum hk_cover_write_cause cause);
 const char *hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset,

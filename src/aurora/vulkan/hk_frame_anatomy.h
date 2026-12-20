@@ -33,6 +33,7 @@ struct hk_buffer;
 struct hk_device_memory;
 struct hk_queue;
 struct hk_cs;
+struct hk_bg_eot;
 struct hk_sync_resolved;
 struct hk_shader;
 struct drm_asahi_cmd_render;
@@ -117,7 +118,8 @@ void hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                              const struct hk_sync_resolved *sync,
                              struct drm_asahi_cmd_render *c,
                              unsigned cmdbuf_index, unsigned command_index,
-                             size_t header_offset, const char *cover_miss);
+                             size_t header_offset, const struct hk_bg_eot *main_bg,
+                             const char *cover_miss);
 void hk_frame_anatomy_compute(struct hk_frame_anatomy_submit *s,
                               struct hk_device *dev, const struct hk_cs *cs,
                               struct drm_asahi_cmd_compute *c,
