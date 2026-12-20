@@ -2001,10 +2001,16 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
       return NULL;
    }
 
-   /* Lower VS VBO fetches before inlining. */
+   /* Lower VS VBO fetches before inlining. AGX2 uses legacy VBO lowering
+    * (agx_nir_lower_vbo); AGX3 uses raw device loads (agx_nir_lower_vbo_raw)
+    * which emit AGX_NIR_MEMORY_PACKED_COUNT_MASK unsupported on AGX2. */
    if (key->attribs_read != 0) {
-      agx_nir_lower_vbo_raw(vs, key->attribs, vbo_rs,
-                            key->dynamic_strides != 0);
+      if (key->legacy_vbo)
+         agx_nir_lower_vbo(vs, key->attribs, vbo_rs,
+                           key->dynamic_strides != 0);
+      else
+         agx_nir_lower_vbo_raw(vs, key->attribs, vbo_rs,
+                               key->dynamic_strides != 0);
       NIR_PASS(_, vs, nir_shader_intrinsics_pass, lower_vs_vbo_intrinsics,
                nir_metadata_control_flow, NULL);
    }

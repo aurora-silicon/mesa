@@ -19438,7 +19438,7 @@ hk_compile_fs_sample_variant(struct hk_device *dev,
 
    void *fs2cs_nir = NULL;
    size_t fs2cs_nir_size = 0;
-   if (samples == 1 && agx_chip_hal300_path(dev->dev.chip) &&
+   if (samples == 1 && hk_fs2cs_supported_chip(dev->dev.chip) &&
        !src->has_input_attachments && hk_fs2cs_fs_eligible(nir, NULL)) {
       hk_serialize_nested_nir(nir, &fs2cs_nir, &fs2cs_nir_size);
    }
@@ -29957,7 +29957,11 @@ hk_fs2cs_compile_shader(struct hk_device *dev, nir_shader *cs_nir,
       return cs;
    }
 
-   agx_preprocess_nir_native(cs_nir, dev->dev.chip);
+   if (agx_chip_is_agx2(dev->dev.chip))
+      agx_preprocess_nir_for_encoding(cs_nir,
+                                      agx_chip_isa_encoding(dev->dev.chip));
+   else
+      agx_preprocess_nir_native(cs_nir, dev->dev.chip);
 
    VkResult result = hk_compile_nir(dev, NULL, cs_nir, 0, &default_rs, NULL, 0,
                                     cs, MESA_SHADER_COMPUTE, true, NULL,

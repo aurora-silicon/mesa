@@ -126,7 +126,8 @@ struct hk_fs2cs_key {
    uint8_t needs_dst_read : 1;  /* 0 or 1 -> 16x16 tile-aligned WG + barrier */
    uint8_t dynamic_strides : 1; /* 0 or 1 */
    uint8_t raw_tex_desc : 1;    /* 0 = HAL300 heap index, 1 = AGX2 raw tex desc */
-   uint8_t _flags_pad : 4;
+   uint8_t legacy_vbo : 1;      /* 0 = agx_nir_lower_vbo_raw (AGX3), 1 = agx_nir_lower_vbo (AGX2) */
+   uint8_t _flags_pad : 3;
    uint8_t rt_count;            /* 1..HK_FS2CS_MAX_RTS */
    uint8_t pbe_set;             /* descriptor set slot carrying RT PBEs (+ texs) */
    uint8_t _pad;

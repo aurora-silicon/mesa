@@ -13,6 +13,8 @@
 
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/lib/agx_chip.h"
+#include "hk_agx3b_compression.h"
+#include "hk_agx3b_decompress.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_image.h"
@@ -898,6 +900,36 @@ fs2cs_build_vbo_key(const struct hk_graphics_state *gfx,
    return true;
 }
 
+static void
+hk_fs2cs_reset_agx2_compressed_meta(struct hk_cmd_buffer *cmd,
+                                    const struct hk_rendering_state *render,
+                                    const bool rt_agx2_compressed[HK_FS2CS_MAX_RTS],
+                                    unsigned rt_count)
+{
+   for (unsigned i = 0; i < rt_count; ++i) {
+      if (!rt_agx2_compressed[i])
+         continue;
+
+      const struct hk_image_view *iview = render->color_att[i].iview;
+      struct hk_image *image =
+         container_of(iview->vk.image, struct hk_image, vk);
+      struct ail_layout *layout = &image->planes[0].layout;
+      const unsigned level = iview->vk.base_mip_level;
+      const unsigned layer = iview->vk.base_array_layer;
+      const uint16_t width_tl = ail_metadata_width_tl(layout, level);
+      const uint16_t height_tl = ail_metadata_height_tl(layout, level);
+      const uint64_t metadata =
+         hk_image_base_address(image, 0) + layout->metadata_offset_B +
+         layout->level_offsets_compressed_B[level] +
+         ((uint64_t)layer * layout->compression_layer_stride_B);
+      libagx_reset_compression_metadata(
+         cmd, agx_3d(width_tl, height_tl, 1), AGX_BARRIER_ALL, metadata,
+         ail_tile_mode_uncompressed(layout->format),
+         layout->compression_layer_stride_B / 8, width_tl, height_tl,
+         hk_compression_metadata_is_dense(width_tl, height_tl));
+   }
+}
+
 bool
 hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
 {
@@ -943,10 +975,15 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    key.rt_count = (uint8_t)rt_count;
    key.pbe_set = (uint8_t)MAX2(vs->info.set_count, fs->info.set_count);
 
+   const bool agx2 = agx_chip_is_agx2(dev->dev.chip);
+   const bool supports_compressed_pbe =
+      hk_chip_supports_compressed_storage_pbe(dev->dev.chip);
    uint32_t mip_w = UINT32_MAX, mip_h = UINT32_MAX;
    uint32_t load_clear_mask = 0;
    bool any_dst_read = false;
+   bool any_agx2_compressed = false;
    bool rt_needs_dst[HK_FS2CS_MAX_RTS] = {false};
+   bool rt_agx2_compressed[HK_FS2CS_MAX_RTS] = {false};
    enum pipe_format rt_fmts[HK_FS2CS_MAX_RTS] = {PIPE_FORMAT_NONE};
 
    for (unsigned i = 0; i < rt_count; ++i) {
@@ -966,6 +1003,23 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       if (rt_fmt == PIPE_FORMAT_NONE) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
          return false;
+      }
+      const struct ail_layout *layout = &image->planes[0].layout;
+      if (!supports_compressed_pbe &&
+          ail_is_level_logically_compressed(layout, iview->vk.base_mip_level)) {
+         /* Non-Gen10 PBE per-pixel image_write cannot safely merge into
+          * compressed tiles or initialize arbitrary/zeroed compression
+          * metadata. Only admit full-level discarding passes (CLEAR /
+          * DONT_CARE) where we reset metadata to uncompressed and write
+          * through an uncompressed PBE descriptor. */
+         if (att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+             layout->tiling != AIL_TILING_GPU ||
+             !hk_image_base_address(image, 0)) {
+            fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
+            return false;
+         }
+         rt_agx2_compressed[i] = true;
+         any_agx2_compressed = true;
       }
       rt_fmts[i] = rt_fmt;
       const uint8_t req_mask = format_channel_mask(rt_fmt);
@@ -1001,9 +1055,9 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          .dst_alpha = rt_blend ? (uint8_t)cb.dst_alpha_blend_factor : 0,
       };
    }
-   const bool agx2 = agx_chip_is_agx2(dev->dev.chip);
    key.needs_dst_read = any_dst_read ? 1 : 0;
    key.raw_tex_desc = (agx2 && any_dst_read) ? 1 : 0;
+   key.legacy_vbo = !hk_chip_raw_vbo_fetch(dev->dev.chip) ? 1 : 0;
 
    /* Pack PBE descriptors into descs.pbe[0..rt_count-1]. For RTs that read
     * dst, pack raw texture descriptors into descs.tex[i] on AGX2, or populate
@@ -1045,6 +1099,24 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    const int32_t ra_y1 =
       CLAMP((int64_t)render->area.offset.y + render->area.extent.height, ra_y0,
             (int64_t)mip_h);
+
+   if (any_agx2_compressed) {
+      for (unsigned i = 0; i < rt_count; ++i) {
+         if (!rt_agx2_compressed[i])
+            continue;
+         const struct hk_image_view *iv = render->color_att[i].iview;
+         const struct hk_image *img =
+            container_of(iv->vk.image, struct hk_image, vk);
+         const int32_t rt_w =
+            (int32_t)u_minify(img->vk.extent.width, iv->vk.base_mip_level);
+         const int32_t rt_h =
+            (int32_t)u_minify(img->vk.extent.height, iv->vk.base_mip_level);
+         if (ra_x0 != 0 || ra_y0 != 0 || ra_x1 != rt_w || ra_y1 != rt_h) {
+            fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PASS_SHAPE);
+            return false;
+         }
+      }
+   }
 
    const VkRect2D sc = dyn->vp.scissors[0];
    const int32_t sc_x0 = CLAMP(sc.offset.x, ra_x0, ra_x1);
@@ -1314,6 +1386,10 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
             hk_cdm_note_alias_site(cmd, open_cs);
       }
 
+      if (agx2 && any_agx2_compressed && fs2cs_cs->info.set_count + 1 <= 16)
+         hk_fs2cs_reset_agx2_compressed_meta(cmd, render, rt_agx2_compressed,
+                                             rt_count);
+
       const bool dispatched =
          agx2 ? hk_fs2cs_dispatch_agx2(cmd, open_cs, fs2cs_cs, root_alloc.gpu,
                                        tiles_x, tiles_y, wg_sz)
@@ -1344,6 +1420,10 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       cmd->sync.kind_override = stream_kinds;
 
       struct hk_cs *cdm_cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
+      if (cdm_cs && agx2 && any_agx2_compressed &&
+          fs2cs_cs->info.set_count + 1 <= 16)
+         hk_fs2cs_reset_agx2_compressed_meta(cmd, render, rt_agx2_compressed,
+                                             rt_count);
       const bool dispatched =
          cdm_cs &&
          (agx2 ? hk_fs2cs_dispatch_agx2(cmd, cdm_cs, fs2cs_cs, root_alloc.gpu,
