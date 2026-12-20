@@ -57,7 +57,6 @@
 
 #include <errno.h>
 #include <stdio.h>
-#include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <xf86drm.h>
@@ -1630,18 +1629,6 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    /* Opt-in profiler; never fails device creation. */
    hk_frame_anatomy_init(dev);
-
-   if (agx_chip_g17_m5(dev->dev.chip)) {
-      const char *mode = debug_get_option("BRL_PERF_M5_MESH_UPLOAD", "");
-      if (!strcmp(mode, "1"))
-         dev->m5_mesh_upload = HK_M5_MESH_COMPARE;
-      else if (!strcmp(mode, "2"))
-         dev->m5_mesh_upload = HK_M5_MESH_DIRECT;
-
-      if (dev->m5_mesh_upload != HK_M5_MESH_STAGED)
-         fprintf(stderr, "M5 mesh upload mode=%s\n", mode);
-   }
-
    hk_compute_kick_init(dev, instance->drirc.misc.compute_kick_ms);
 
    /* A quarter of the cores at minimum priority: the application's own
@@ -1791,14 +1778,6 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    /* Retire pending profiler records while the queue syncobjs exist. */
    hk_frame_anatomy_finish(dev);
-   if (dev->m5_mesh_upload == HK_M5_MESH_COMPARE) {
-      fprintf(stderr, "M5 mesh checked mesh=%" PRIu64 " object=%" PRIu64
-                      " task=%" PRIu64 " failed=%" PRIu64 "\n",
-              p_atomic_read(&dev->m5_upload_checked[0]),
-              p_atomic_read(&dev->m5_upload_checked[1]),
-              p_atomic_read(&dev->m5_upload_checked[2]),
-              p_atomic_read(&dev->m5_upload_failed));
-   }
 
    /* Aliases were created after their backing queues. Finish
     * them first so a submit worker cannot refer to a freed backing queue. */

@@ -27,27 +27,23 @@ agx3_g17g_graphics_program_bound(
    return true;
 }
 
-struct g17g_mesh_upload {
-   void *dst;
-   size_t capacity;
-   size_t *written;
+struct g17g_program_body {
+   uint8_t bytes[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
+   struct agx_ioto_state_tail_output tail;
+   size_t size, bound, first_copy, relocation_count;
 };
 
 static bool
-g17g_graphics_program_generate_impl(
+g17g_program_body_generate(
    enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
    enum agx_ioto_g17g_program_stage stage,
-   struct agx3_g17p_graphics_program *program,
    struct agx3_g17p_graphics_program_template *template,
-   const struct g17g_mesh_upload *upload)
+   struct g17g_program_body *body)
 {
-   size_t bound;
    const bool mesh = stage == AGX_IOTO_G17G_PROGRAM_MESH ||
                      stage == AGX_IOTO_G17G_PROGRAM_OBJECT;
    if (!agx_chip_g17_m5(chip) ||
-       !desc || (!program && !upload) || (mesh && desc->fragment) ||
-       (upload && (!mesh || program || template || desc->cprog_inputs ||
-                   desc->constant_program.code_size || desc->preshader)) ||
+       !desc || (mesh && desc->fragment) ||
        !desc->shader_binary_size ||
        desc->preloaded_root ||
        (desc->cprog_inputs && desc->cprog_inputs->count &&
@@ -88,7 +84,7 @@ g17g_graphics_program_generate_impl(
          desc->imageblock.sample_size_B * desc->imageblock.nr_samples *
             desc->imageblock.tile_size_px > 65536)) ||
        !agx3_g17g_graphics_program_bound(chip, desc->uniform_ranges,
-                                          desc->uniform_range_count, &bound))
+                                          desc->uniform_range_count, &body->bound))
       return false;
 
 
@@ -153,11 +149,10 @@ g17g_graphics_program_generate_impl(
                             AGX_IOTO_LDSHDR_SIZE, AGX_IOTO_SPECTPR_SIZE))
       return false;
 
-   uint8_t body[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
    struct agx_ioto_inflight_load loads[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
    struct agx_ioto_inflight_load sort[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
    struct agx_ioto_load_cache_entry cache[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
-   size_t relocation_count = 0;
+   body->relocation_count = 0;
    const struct agx3_ioto_uniform_program_desc load_desc = {
       .program_va = desc->program_va,
       .ranges = desc->uniform_ranges,
@@ -165,50 +160,51 @@ g17g_graphics_program_generate_impl(
       .patchable = desc->patchable,
       .cprog_inputs = desc->cprog_inputs,
    };
-   size_t first_copy = 0;
+   body->first_copy = 0;
    const struct agx3_ioto_uniform_program_workspace workspace = {
-      .body = body, .body_capacity = sizeof(body),
+      .body = body->bytes, .body_capacity = sizeof(body->bytes),
       .loads = loads, .load_capacity = ARRAY_SIZE(loads),
       .sort = sort, .sort_capacity = ARRAY_SIZE(sort),
       .cache = cache, .cache_capacity = ARRAY_SIZE(cache),
       .relocations = template ? template->relocations : NULL,
       .relocation_capacity = template ? ARRAY_SIZE(template->relocations) : 0,
-      .relocation_count = &relocation_count,
-      .first_copy_offset = &first_copy,
+      .relocation_count = &body->relocation_count,
+      .first_copy_offset = &body->first_copy,
    };
    size_t input_bound, input_chunks;
    if (!agx3_ioto_uniform_program_desc_body_bound(
           chip, &load_desc, &input_bound, &input_chunks) ||
-       input_chunks > ARRAY_SIZE(loads) || input_bound > sizeof(body))
+       input_chunks > ARRAY_SIZE(loads) || input_bound > sizeof(body->bytes))
       return false;
    /* The existing range bound excludes import stores and CProg suffix.
     * The public program buffer is the transactional final bound here. */
    if (desc->constant_program.code_size)
-      bound = AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE;
-   size_t body_size, copy_offset, written;
-   if (!agx3_ioto_uniform_program_body_generate(
-          chip, &load_desc, workspace, &body_size, &copy_offset))
+      body->bound = AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE;
+
+   body->tail = tail;
+   size_t copy_offset;
+   return agx3_ioto_uniform_program_body_generate(
+      chip, &load_desc, workspace, &body->size, &copy_offset);
+}
+
+static bool
+g17g_graphics_program_generate(
+   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
+   enum agx_ioto_g17g_program_stage stage,
+   struct agx3_g17p_graphics_program *program,
+   struct agx3_g17p_graphics_program_template *template)
+{
+   struct g17g_program_body body;
+   if (!program || !g17g_program_body_generate(chip, desc, stage, template, &body))
       return false;
 
-   /* Native mesh/object uploads have no suffix fixup or template relocations.
-    * The composer validates the entire extent before writing. Enforce both
-    * limits there, so no check can fail after the first destination write.
-    * Keep the ordinary transactional struct path for every other caller.
-    */
-   if (upload) {
-      STATIC_ASSERT(AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE <= UINT16_MAX);
-      return agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
-         chip, desc->usc_clusters, desc->program_va, body, body_size,
-         first_copy, &tail, stage, MAX2(desc->colour_classes, 1),
-         upload->dst, MIN2(upload->capacity, bound), upload->written);
-   }
-
+   size_t written;
    struct agx3_g17p_graphics_program staged = {0};
    if (!agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
-          chip, desc->usc_clusters, desc->program_va, body, body_size,
-          first_copy, &tail, stage, MAX2(desc->colour_classes, 1),
+          chip, desc->usc_clusters, desc->program_va, body.bytes, body.size,
+          body.first_copy, &body.tail, stage, MAX2(desc->colour_classes, 1),
           staged.bytes, sizeof(staged.bytes), &written) ||
-       written > bound || written > UINT16_MAX)
+       written > body.bound || written > UINT16_MAX)
       return false;
    /* The retained native compute loader executes the profile callback before
     * publishing CProg input TPS. The callback context effect is
@@ -227,12 +223,12 @@ g17g_graphics_program_generate_impl(
       const size_t prefix_size = state_size + helper_size;
       const size_t end_size = AGX_IOTO_PROGRAM_TERMINATE_SIZE;
       uint8_t helper[AGX_IOTO_G17S_MINIMAL_PROFILE_LOADER_SIZE];
-      if (written != body_size + prefix_size + end_size)
+      if (written != body.size + prefix_size + end_size)
          return false;
-      memcpy(helper, staged.bytes + body_size + state_size, helper_size);
-      memcpy(staged.bytes, tail.bytes, state_size);
+      memcpy(helper, staged.bytes + body.size + state_size, helper_size);
+      memcpy(staged.bytes, body.tail.bytes, state_size);
       memcpy(staged.bytes + state_size, helper, helper_size);
-      memcpy(staged.bytes + prefix_size, body, body_size);
+      memcpy(staged.bytes + prefix_size, body.bytes, body.size);
    }
    const size_t constant_suffix_offset = written - AGX_IOTO_PROGRAM_TERMINATE_SIZE;
    if (desc->constant_program.code_size) {
@@ -257,34 +253,23 @@ g17g_graphics_program_generate_impl(
       const size_t prefix = AGX_IOTO_STATE_TAIL_TYPE0_SIZE +
          (stage == AGX_IOTO_G17G_PROGRAM_COMPUTE ? 0 :
           AGX_IOTO_G17S_MINIMAL_PROFILE_LOADER_SIZE);
-      for (size_t i = 0; i < relocation_count; ++i) {
+      for (size_t i = 0; i < body.relocation_count; ++i) {
          struct agx_ioto_load_relocation *r = &template->relocations[i];
          if (compute_cprog) {
             r->offset += AGX_IOTO_STATE_TAIL_TYPE0_SIZE +
                          AGX_IOTO_G17S_MINIMAL_PROFILE_LOADER_SIZE;
-         } else if (r->offset >= first_copy) {
+         } else if (r->offset >= body.first_copy) {
             r->offset += prefix;
-         } else if (r->offset + r->low_length + r->high_length > first_copy) {
+         } else if (r->offset + r->low_length + r->high_length > body.first_copy) {
             return false;
          }
       }
-      template->relocation_count = relocation_count;
+      template->relocation_count = body.relocation_count;
       template->constant_suffix_offset = constant_suffix_offset;
    }
    staged.length = written;
    *program = staged;
    return true;
-}
-
-static bool
-g17g_graphics_program_generate(
-   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
-   enum agx_ioto_g17g_program_stage stage,
-   struct agx3_g17p_graphics_program *program,
-   struct agx3_g17p_graphics_program_template *template)
-{
-   return g17g_graphics_program_generate_impl(chip, desc, stage, program,
-                                              template, NULL);
 }
 
 bool
@@ -295,16 +280,25 @@ agx3_g17g_mesh_program_upload(
    /* Reject wrapping spans and a length store inside the USC allocation
     * before the composer can publish any bytes. */
    const uintptr_t start = (uintptr_t)dst, len = (uintptr_t)written;
-   if (!dst || !written || capacity > UINTPTR_MAX - start ||
+   if (!desc || desc->cprog_inputs || desc->constant_program.code_size ||
+       desc->preshader || !dst || !written || capacity > UINTPTR_MAX - start ||
        len > UINTPTR_MAX - sizeof(*written) ||
        (start < len + sizeof(*written) && len < start + capacity))
       return false;
 
-   const struct g17g_mesh_upload upload = {dst, capacity, written};
-   return g17g_graphics_program_generate_impl(
-      chip, desc,
-      object ? AGX_IOTO_G17G_PROGRAM_OBJECT : AGX_IOTO_G17G_PROGRAM_MESH,
-      NULL, NULL, &upload);
+   const enum agx_ioto_g17g_program_stage stage =
+      object ? AGX_IOTO_G17G_PROGRAM_OBJECT : AGX_IOTO_G17G_PROGRAM_MESH;
+   struct g17g_program_body body;
+   if (!g17g_program_body_generate(chip, desc, stage, NULL, &body))
+      return false;
+
+   /* No suffix fixups or relocations. The composer checks both limits
+    * before the first write to the USC allocation. */
+   STATIC_ASSERT(AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE <= UINT16_MAX);
+   return agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
+      chip, desc->usc_clusters, desc->program_va, body.bytes, body.size,
+      body.first_copy, &body.tail, stage, 1, dst, MIN2(capacity, body.bound),
+      written);
 }
 
 bool

@@ -7680,24 +7680,6 @@ hk_g17p_publish_mesh_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    return published;
 }
 
-static ATTRIBUTE_NOINLINE bool
-hk_m5_mesh_upload_compare(enum agx_chip chip,
-                          const struct agx3_g17p_graphics_program_desc *d,
-                          bool object, size_t bound,
-                          const struct agx3_g17p_graphics_program *stock)
-{
-   uint8_t bytes[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
-   size_t written;
-   if (bound > sizeof(bytes) ||
-       !agx3_g17g_mesh_program_upload(chip, d, object, bytes, bound, &written) ||
-       written != stock->length || memcmp(bytes, stock->bytes, written)) {
-      mesa_loge("M5 mesh upload comparison failed (object=%d)", object);
-      return false;
-   }
-
-   return true;
-}
-
 uint64_t
 hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                               struct hk_linked_shader *linked, bool object,
@@ -7794,27 +7776,11 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    if (!allocation.cpu)
       return 0;
    d.program_va = allocation.gpu;
-   if (dev->m5_mesh_upload == HK_M5_MESH_DIRECT) {
-      size_t written;
-      if (!agx3_g17g_mesh_program_upload(dev->dev.chip, &d, object,
-                                         allocation.cpu, bound, &written))
-         goto refused;
-      return allocation.gpu;
-   }
-
-   struct agx3_g17p_graphics_program program;
-   if (!agx3_g17g_mesh_program_generate(dev->dev.chip, &d, object, &program) ||
-       program.length > bound)
+   size_t written;
+   if (!agx3_g17g_mesh_program_upload(dev->dev.chip, &d, object,
+                                      allocation.cpu, bound, &written))
       goto refused;
-   if (dev->m5_mesh_upload == HK_M5_MESH_COMPARE) {
-      if (!hk_m5_mesh_upload_compare(dev->dev.chip, &d, object, bound, &program)) {
-         p_atomic_inc(&dev->m5_upload_failed);
-         goto refused;
-      }
-      const unsigned index = task_object ? 2 : (object ? 1 : 0);
-      p_atomic_inc(&dev->m5_upload_checked[index]);
-   }
-   memcpy(allocation.cpu, program.bytes, program.length);
+
    return allocation.gpu;
 refused:
    mesa_loge("native mesh/object program refused: object=%u", object);
