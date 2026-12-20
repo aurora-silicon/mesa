@@ -5280,10 +5280,11 @@ sm5_translate_inst(struct sm5_ctx *c)
             sm5_hs_flush_cp_outputs(c);
          nir_jump(b, nir_jump_break);
       } else if (inst_end < c->main_end_pos) {
-         /* Early return: flush accumulated outputs first (except GS), then jump return.
-          * nir_lower_returns() lowers this cleanly at the end of translation. */
-         if (c->stage != MESA_SHADER_GEOMETRY)
-            sm5_flush_normal_outputs(c);
+         /* Early return: leave accumulated outputs in their function_temp
+          * shadow variables so nir_lower_returns() converges all return paths
+          * into the single exit block before sm5_flush_normal_outputs() emits
+          * shader output stores (required by AGX3B / G15S binary packing,
+          * which rejects st_vary outside the terminal output block). */
          nir_jump(b, nir_jump_return);
       }
       break;
@@ -5302,8 +5303,6 @@ sm5_translate_inst(struct sm5_ctx *c)
             sm5_hs_flush_cp_outputs(c);
          nir_jump(b, nir_jump_break);
       } else {
-         if (c->stage != MESA_SHADER_GEOMETRY)
-            sm5_flush_normal_outputs(c);
          nir_jump(b, nir_jump_return);
       }
       nir_pop_if(b, NULL);
@@ -5474,16 +5473,23 @@ aurora_sm5_to_nir_ex(const uint32_t *code, size_t max_dwords,
          nir_pop_if(&c->b, c->hs_patch_if);
          c->hs_patch_if = NULL;
       }
-   } else if (stage != MESA_SHADER_GEOMETRY) {
-      /* Flush accumulated shadow outputs to shader output variables. */
-      if (!nir_block_ends_in_jump(nir_cursor_current_block(c->b.cursor)))
-         sm5_flush_normal_outputs(c);
    }
 
    /* Clean up NIR into SSA ready for Gallium Asahi (agx_shader_initialize runs
-    * nir_lower_io itself with nir_lower_io_use_interpolated_input_intrinsics). */
+    * nir_lower_io itself with nir_lower_io_use_interpolated_input_intrinsics).
+    * Lower early returns FIRST, then emit normal shader output stores once in
+    * the single terminal exit block so nir_lower_vars_to_ssa merges all return
+    * paths via phis and AGX3B (G15S) sees all st_vary instructions in
+    * output_block (fixes Direct2D large-glyph outline VS shaders used for the
+    * Windows 11 lock screen clock and sign-in avatar). */
    nir_shader *nir = c->nir;
    NIR_PASS(_, nir, nir_lower_returns);
+   if (stage != MESA_SHADER_TESS_CTRL && stage != MESA_SHADER_GEOMETRY) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+      c->b = nir_builder_at(nir_after_impl(impl));
+      if (!nir_block_ends_in_jump(nir_cursor_current_block(c->b.cursor)))
+         sm5_flush_normal_outputs(c);
+   }
    if (stage == MESA_SHADER_FRAGMENT && c->has_rov) {
       nir_function_impl *impl = nir_shader_get_entrypoint(nir);
       nir_builder end_b = nir_builder_at(nir_after_impl(impl));

@@ -58,7 +58,9 @@ type_size_slots(const struct glsl_type *type, bool bindless)
 }
 
 static void
-check_agx_g17g_compile(nir_shader *nir, const char *label)
+check_agx_compile_for_chip(nir_shader *nir, const char *label,
+                           enum agx_chip chip, enum agx_isa_encoding encoding,
+                           const char *chip_name)
 {
    nir_shader *clone = nir_shader_clone(NULL, nir);
    NIR_PASS(_, clone, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
@@ -84,11 +86,26 @@ check_agx_g17g_compile(nir_shader *nir, const char *label)
                nir_def *val = nir_load_global_constant(&b, intr->def.num_components,
                                                        intr->def.bit_size, addr);
                nir_def_replace(&intr->def, val);
+            } else if (intr->intrinsic == nir_intrinsic_get_ubo_size) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_replace(&intr->def, nir_imm_int(&b, 65536));
             } else if (intr->intrinsic == nir_intrinsic_load_input ||
                        intr->intrinsic == nir_intrinsic_load_interpolated_input) {
                b.cursor = nir_before_instr(instr);
-               nir_def *v = nir_load_preamble(&b, intr->def.num_components,
-                                              intr->def.bit_size, .base = 4);
+               nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+               nir_def *idx;
+               if (clone->info.stage == MESA_SHADER_VERTEX) {
+                  idx = nir_load_vertex_id_zero_base(&b);
+               } else if (clone->info.stage == MESA_SHADER_FRAGMENT) {
+                  nir_def *xy = nir_load_pixel_coord(&b);
+                  idx = nir_u2u32(&b, nir_channel(&b, xy, 0));
+               } else {
+                  idx = nir_imm_int(&b, 0);
+               }
+               nir_def *off = nir_ishl_imm(&b, idx, 4);
+               nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, off));
+               nir_def *v = nir_load_global_constant(&b, intr->def.num_components,
+                                                     intr->def.bit_size, addr);
                nir_def_replace(&intr->def, v);
             } else if (clone->info.stage == MESA_SHADER_VERTEX &&
                        intr->intrinsic == nir_intrinsic_store_output) {
@@ -130,8 +147,8 @@ check_agx_g17g_compile(nir_shader *nir, const char *label)
 
    struct agx_shader_key key = {
       .dev = {
-         .chip = AGX_CHIP_G17G,
-         .encoding = AGX_ISA_ENCODING_AGX3C,
+         .chip = chip,
+         .encoding = encoding,
       },
       .reserved_preamble = 8,
       .fs.nr_samples = 1,
@@ -140,14 +157,23 @@ check_agx_g17g_compile(nir_shader *nir, const char *label)
    bool ok = agx_compile_shader_nir(clone, &key, &out);
    if (!ok || out.info.binary_size == 0) {
       nir_print_shader(clone, stderr);
-      fprintf(stderr, "FAIL: agx_compile_shader_nir(%s) failed (ok=%d size=%u)\n",
-              label, ok, out.info.binary_size);
+      fprintf(stderr, "FAIL: agx_compile_shader_nir(%s, %s) failed (ok=%d size=%u)\n",
+              label, chip_name, ok, out.info.binary_size);
       exit(1);
    }
-   printf("PASS: %s -> AGX G17G (AGX3C) compiled cleanly (%u bytes, %u gprs)\n",
-          label, out.info.binary_size, out.info.nr_gprs);
+   printf("PASS: %s -> AGX %s compiled cleanly (%u bytes, %u gprs)\n",
+          label, chip_name, out.info.binary_size, out.info.nr_gprs);
    free(out.binary);
    ralloc_free(clone);
+}
+
+static void
+check_agx_g17g_compile(nir_shader *nir, const char *label)
+{
+   check_agx_compile_for_chip(nir, label, AGX_CHIP_G17G, AGX_ISA_ENCODING_AGX3C,
+                              "G17G (AGX3C)");
+   check_agx_compile_for_chip(nir, label, AGX_CHIP_G15S, AGX_ISA_ENCODING_AGX3B,
+                              "G15S (AGX3B)");
 }
 
 static void
@@ -450,7 +476,8 @@ test_hull_quad_indexed_fork_join(void)
    CHECK(hs->info.tess.tcs_vertices_out == 4);
    CHECK(hs->info.tess._primitive_mode == TESS_PRIMITIVE_QUADS);
    CHECK(hs->info.tess.spacing == TESS_SPACING_FRACTIONAL_ODD);
-   CHECK(hs->info.tess.ccw == true);
+   /* D3D11 SM5_TESS_OUT_TRIANGLE_CCW maps to OpenGL/NIR ccw == false. */
+   CHECK(hs->info.tess.ccw == false);
    CHECK(hs->info.outputs_written & VARYING_BIT_TESS_LEVEL_OUTER);
    CHECK(hs->info.outputs_written & VARYING_BIT_TESS_LEVEL_INNER);
    CHECK(hs->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_VAR0));
@@ -638,11 +665,66 @@ test_geometry_emit_cut(void)
    printf("PASS: geometry_tri -> NIR + poly_nir_lower_gs validated\n");
 }
 
+static void
+test_early_ret_vs_g15s(void)
+{
+   /* Mirrors Direct2D's GPU curve/outline glyph VS (Windows 11 lock screen
+    * clock & sign-in avatar): >4 scalar outputs (SV_Position + 2 varyings =
+    * 12 scalars) with an early `ret` inside an `if` branch writing a NaN
+    * degenerate vertex. Previously sm5_to_nir flushed outputs before the early
+    * return, placing st_vary outside output_block and tripping AGX3_REFUSE on
+    * G15S (AGX3B). */
+   uint32_t vs_code[] = {
+      ((uint32_t)SM5_PROG_VS << 16) | 0x50u, 0,
+      TOK_OP(SM5_OP_DCL_INPUT, 3, 0), TOK_MASK(SM5_OPERAND_INPUT, 0xf, 1), 0,
+      TOK_OP(SM5_OP_DCL_OUTPUT_SIV, 4, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 0, SM5_NAME_POSITION,
+      TOK_OP(SM5_OP_DCL_OUTPUT, 3, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 1,
+      TOK_OP(SM5_OP_DCL_OUTPUT, 3, 0), TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 2,
+      TOK_OP(SM5_OP_DCL_TEMPS, 2, 0), 1,
+      TOK_OP(SM5_OP_LT, 7, 0),
+         TOK_MASK(SM5_OPERAND_TEMP, 0x1, 1), 0,
+         TOK_SEL(SM5_OPERAND_INPUT, 3, 1), 0,
+         TOK_IMM(1), 0,
+      TOK_OP(SM5_OP_IF, 3, TEST_NZ), TOK_SEL(SM5_OPERAND_TEMP, 0, 1), 0,
+         TOK_OP(SM5_OP_MOV, 8, 0),
+            TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 0,
+            TOK_IMM(4), 0x7fc00000u, 0x7fc00000u, 0x7fc00000u, 0x7fc00000u,
+         TOK_OP(SM5_OP_MOV, 8, 0),
+            TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 1,
+            TOK_IMM(4), 0, 0, 0, 0,
+         TOK_OP(SM5_OP_MOV, 8, 0),
+            TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 2,
+            TOK_IMM(4), 0, 0, 0, 0,
+         TOK_OP(SM5_OP_RET, 1, 0),
+      TOK_OP(SM5_OP_ENDIF, 1, 0),
+      TOK_OP(SM5_OP_MOV, 5, 0),
+         TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 0,
+         TOK_SWZ(SM5_OPERAND_INPUT, XYZW, 1), 0,
+      TOK_OP(SM5_OP_MOV, 8, 0),
+         TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 1,
+         TOK_IMM(4), F_ONE, 0, 0, F_ONE,
+      TOK_OP(SM5_OP_MOV, 8, 0),
+         TOK_MASK(SM5_OPERAND_OUTPUT, 0xf, 1), 2,
+         TOK_IMM(4), 0, F_ONE, 0, F_ONE,
+      TOK_OP(SM5_OP_RET, 1, 0),
+   };
+   vs_code[1] = (uint32_t)(sizeof(vs_code) / sizeof(vs_code[0]));
+
+   struct aurora_sm5_info info = {0};
+   nir_shader *vs = aurora_sm5_to_nir(vs_code, vs_code[1], NULL, 0, NULL, 0,
+                                      &agx_nir_options, &info);
+   CHECK(vs != NULL);
+   nir_validate_shader(vs, "early_ret_vs_g15s");
+   check_agx_g17g_compile(vs, "early_ret_vs_g15s");
+   ralloc_free(vs);
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
    test_gears_vs_ps();
+   test_early_ret_vs_g15s();
    test_cleartype_textured_ps();
    test_control_flow_and_discard();
    test_compute_uav_tgsm();
@@ -651,6 +733,6 @@ main(void)
    test_domain_tri();
    test_geometry_emit_cut();
    glsl_type_singleton_decref();
-   printf("ALL SM5-TO-NIR + AGX G17G HOST TESTS PASSED!\n");
+   printf("ALL SM5-TO-NIR + AGX G17G/G15S HOST TESTS PASSED!\n");
    return 0;
 }
