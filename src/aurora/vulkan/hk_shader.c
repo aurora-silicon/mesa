@@ -53,6 +53,7 @@
 #include "poly/nir/poly_nir.h"
 #include "poly/geometry.h"
 #include "agx_compiler.h"
+#include "agx_shader_profile.h"
 #include "agx_debug.h"
 #include "agx_device.h"
 #include "agx_helpers.h"
@@ -694,6 +695,19 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
    UNUSED bool progress = false;
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
 
+   /* Expose independent rays before lowering indirects. Keep the
+    * frontend options shared by the other modules untouched.
+    */
+   const nir_shader_compiler_options *original = nir->options;
+   nir_shader_compiler_options options;
+   if (nir->info.stage == MESA_SHADER_COMPUTE &&
+       agx_chip_isa_encoding(cmat_chip) == AGX_ISA_ENCODING_AGX3C &&
+       agx_profile_ray(nir)) {
+      options = *original;
+      options.max_unroll_iterations_nested = 4;
+      nir->options = &options;
+   }
+
    do {
       progress = false;
       NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
@@ -715,6 +729,7 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
          NIR_PASS(progress, nir, nir_opt_loop_unroll);
       }
    } while (progress);
+   nir->options = original;
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       struct nir_lower_sysvals_to_varyings_options sysvals_opts = {

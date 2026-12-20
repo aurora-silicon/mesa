@@ -15,6 +15,7 @@ TEST(ShaderProfile, MatchModuleAndStage)
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "abddc9898e331cfc.dxil");
    nir_shader *nir = b.shader;
+   nir->info.internal = false;
    EXPECT_FALSE(agx_profile_ray(nir));
 
    static const uint8_t module[32] = {
