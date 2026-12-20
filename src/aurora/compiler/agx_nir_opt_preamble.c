@@ -1981,6 +1981,15 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
                                    : (agx3c ? rewrite_cost_agx3d
                                             : rewrite_cost_g17p);
    }
+   /* Reserve four halfwords below the usual 480 for fog constants.
+    * Preserve any tighter limit supplied by the caller. */
+   const bool fog = g17p && nir->info.stage == MESA_SHADER_COMPUTE &&
+                    agx_shader_profile(nir)->kind == AGX_PROFILE_FOG;
+   if (fog) {
+      options.instr_cost_cb = fog_uniform_cost;
+      if (!max_general_uniforms || max_general_uniforms > 476)
+         max_general_uniforms = 476;
+   }
    /* The AGX3B encoding: the uniform file the preamble fills is the
     * encoding's. */
    const bool agx3b = g17p && !agx3c;
@@ -2023,13 +2032,6 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       weight_ctx.top_level_guard = find_top_level_compute_guard(nir);
       options.cb_data = &weight_ctx;
    } else if (agx3c) {
-      if (agx3c_non_g18g && nir->info.stage == MESA_SHADER_COMPUTE &&
-          agx_shader_profile(nir)->kind == AGX_PROFILE_FOG) {
-         /* Favor scalar constant loads over short address chains. Use four
-          * fewer halfwords than the normal 480 to limit preamble growth. */
-         options.instr_cost_cb = fog_uniform_cost;
-         options.preamble_storage_size[nir_preamble_class_general] = 476;
-      }
       if (max_general_uniforms)
          options.preamble_storage_size[nir_preamble_class_general] =
             MIN2(options.preamble_storage_size[nir_preamble_class_general],

@@ -2639,6 +2639,10 @@ prune_dead_on_exit_cf_list(nir_builder *b, struct exec_list *list)
 static bool
 unit_bounds(nir_builder *b, nir_block *mid)
 {
+   if (b->shader->info.float_controls_execution_mode &
+       FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32)
+      return false;
+
    bool progress = false;
    nir_foreach_instr_safe(I, mid) {
       if (I->type != nir_instr_type_alu)

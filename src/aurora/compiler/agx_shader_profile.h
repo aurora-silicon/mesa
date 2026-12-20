@@ -56,6 +56,18 @@ agx_profile_ray(const nir_shader *nir)
    return k == AGX_PROFILE_RAY3 || k == AGX_PROFILE_RAY4;
 }
 
+/* Nested unrolling is irreversible once indirects are lowered. Keep
+ * the compact loop when even a successful trial would consume more
+ * than half of the register file, as for wide compute unrolling.
+ */
+#define AGX_RAY_TARGET_HALVES 104
+
+static inline bool
+agx_ray_unroll_fits(const struct agx_device_key *dev)
+{
+   return agx_register_file_halves(dev) / 2 >= AGX_RAY_TARGET_HALVES;
+}
+
 bool agx_pair_fog_loads(nir_shader *nir);
 void agx_opt_profile_nir(nir_shader *nir);
 void agx_schedule_profile(agx_context *ctx,

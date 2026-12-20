@@ -701,11 +701,15 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
    const nir_shader_compiler_options *original = nir->options;
    nir_shader_compiler_options options;
    if (nir->info.stage == MESA_SHADER_COMPUTE &&
-       agx_chip_isa_encoding(cmat_chip) == AGX_ISA_ENCODING_AGX3C &&
+       agx_encoding_is_agx3(agx_chip_isa_encoding(cmat_chip)) &&
        agx_profile_ray(nir)) {
-      options = *original;
-      options.max_unroll_iterations_nested = 4;
-      nir->options = &options;
+      struct agx_device_key dev =
+         agx_gather_device_key(&((struct hk_physical_device *)vk_pdev)->dev);
+      if (agx_ray_unroll_fits(&dev)) {
+         options = *original;
+         options.max_unroll_iterations_nested = 4;
+         nir->options = &options;
+      }
    }
 
    do {

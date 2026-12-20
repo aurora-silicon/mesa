@@ -21790,7 +21790,7 @@ after_pre_ilp:
    AGX_PASS(ctx, agx3_hoist_pixel_independent);
 
    if (!ctx->is_preamble && !key->is_helper &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d) {
+       agx_encoding_is_agx3(key->dev.encoding)) {
       const struct agx_shader_profile *profile = agx_shader_profile(nir);
       if (profile->kind == AGX_PROFILE_SHADOW || profile->special ||
           profile->sample_fill ||
@@ -29379,9 +29379,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * scalar arithmetic for shorter live ranges. Keep the prior binary
     * unless the trial fits the 104-register occupancy tier without spills.
     */
-   if (m5_main && m5_compute && agx_profile_ray(nir)) {
+   if (m5_compute && agx_profile_ray(nir)) {
       do {
-         const unsigned target = 104;
+         const unsigned target = AGX_RAY_TARGET_HALVES;
          struct util_dynarray trial = {0};
          if (prefix) {
             void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
@@ -29482,9 +29482,8 @@ agx_configure_nir_options(const nir_shader *nir,
    const bool is_agx3b = key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
 
    *agx3_options = *nir->options;
-   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
-       !key->is_helper && nir->info.stage == MESA_SHADER_COMPUTE &&
-       agx_profile_ray(nir))
+   if (is_agx3 && !key->is_helper && nir->info.stage == MESA_SHADER_COMPUTE &&
+       agx_profile_ray(nir) && agx_ray_unroll_fits(&key->dev))
       agx3_options->max_unroll_iterations_nested = 4;
    if (agx_encoding_is_agx3(key->dev.encoding) &&
        agx_graphics_stage(nir->info.stage))
@@ -30354,8 +30353,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
             }
          }
       }
-      if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
-          !key->is_helper && agx_shader_profile(nir)->kind == AGX_PROFILE_FOG) {
+      if (!key->is_helper && agx_shader_profile(nir)->kind == AGX_PROFILE_FOG) {
          bool paired = false;
          NIR_PASS(paired, nir, agx_pair_fog_loads);
          if (paired) {
@@ -30364,10 +30362,10 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
             NIR_PASS(_, nir, nir_opt_dce);
          }
       }
-      /* AGX3C folds checked record offsets into byte-indexed loads. Pair
+      /* Pair byte-indexed record loads with signed offsets. Combine
        * adjacent fields before LICM separates loads from the same record.
        */
-      if (!is_agx3b && !key->is_helper && stage == MESA_SHADER_COMPUTE) {
+      if (!key->is_helper && stage == MESA_SHADER_COMPUTE) {
          bool paired = false;
          NIR_PASS(paired, nir, agx_nir_pair_record_loads);
          if (paired) {
@@ -30760,8 +30758,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       nir_divergence_analysis(nir);
    }
 
-   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
-       !key->is_helper)
+   if (is_agx3 && !key->is_helper)
       agx_opt_profile_nir(nir);
 
    if (agx_should_dump(nir, AGX_DBG_SHADERS))
