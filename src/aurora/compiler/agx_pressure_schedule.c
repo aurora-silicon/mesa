@@ -9291,6 +9291,15 @@ agx_remat_profile(agx_context *ctx, enum agx_profile_remat group)
 {
    if (group == AGX_REMAT_NONE || ctx->is_preamble)
       return false;
+
+   /* The spill-free composite schedules peak at 232 halves. Splitting
+    * these chains in a 192-half file instead raises spills from 14 to
+    * 18. Leave that program's live ranges intact when it cannot fit.
+    */
+   if (group == AGX_REMAT_COMPOSITE &&
+       agx_register_file_halves(&ctx->key->dev) < 232)
+      return false;
+
    const unsigned count = ctx->alloc;
    char *mode = calloc(count, 1);
    if (!mode)
