@@ -4654,7 +4654,7 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (buffered) {
       if (covered) {
          const char *miss = hk_cover_record(cmd, &cs->cover_draw,
-                                            vs->info.vs.position, draw,
+                                            &vs->info.vs.position, draw,
                                             shape, required);
          if (!miss)
             cs->cover_draw.mask = covered;

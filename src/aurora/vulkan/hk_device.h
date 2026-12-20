@@ -197,6 +197,7 @@ struct hk_device {
     * Protected by image_va_binds_lock. */
    struct rb_tree cover_inputs;
    /* Sticky across queues and recordings, including cached shaders. */
+   uint32_t cover_shadow_bytes; /* Atomic, including pending copies. */
    bool cover_physical_writes;
    bool cover_notes; /* Explicit frame anatomy notes only. */
    /* Monotonic atomic counter incremented whenever a tracked image transitions

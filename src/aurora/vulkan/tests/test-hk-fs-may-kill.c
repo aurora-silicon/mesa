@@ -510,6 +510,10 @@ matrix_position(bool bad_column)
    return p;
 }
 
+enum hk_vs_z_clamp {
+   HK_VS_Z_NONE, HK_VS_Z_ZERO, HK_VS_Z_ZERO_W, HK_VS_Z_SAT,
+};
+
 enum index_form {
    INDEX_MUL, INDEX_SHIFTS, INDEX_CLAMP, INDEX_SELECT, INDEX_OPT, INDEX_DYNAMIC,
 };
@@ -627,7 +631,7 @@ flat_matrix_position(bool rows, bool bytes, enum hk_vs_z_clamp clamp, int bias)
 
 enum position_tree {
    PAIRS, CHAIN, XY_CONSTANT, XY_ATTRIBUTE, SPARSE, COEFF_PRODUCT, COEFF_SUM,
-   SCALED_ROW, NEGATED, INLINE, DUP_COLUMN, BAD_COEFF,
+   SCALED_ROW, NEGATED, ABSOLUTE, INLINE, DIVIDE, DUP_COLUMN, BAD_COEFF,
 };
 
 static struct hk_vs_position
@@ -682,6 +686,7 @@ tree_position(enum position_tree tree, struct hk_vs_position_note *note)
       case COEFF_SUM:
       case SCALED_ROW:
       case NEGATED:
+      case ABSOLUTE:
       case BAD_COEFF:
          if (r >= 2) {
             out[r] = zw;
@@ -690,9 +695,15 @@ tree_position(enum position_tree tree, struct hk_vs_position_note *note)
          } else {
             nir_def *scale = tree == COEFF_PRODUCT ? nir_fmul_imm(&b, m[r], 2.0f)
                : tree == COEFF_SUM ? nir_fadd_imm(&b, m[r], 0.5f)
-               : tree == NEGATED ? nir_fneg(&b, m[r]) : nir_fabs(&b, m[r]);
+               : tree == NEGATED ? nir_fneg(&b, m[r])
+               : tree == ABSOLUTE ? nir_fabs(&b, m[r]) : nir_fsqrt(&b, m[r]);
             out[r] = nir_fmul(&b, r ? y : x, scale);
          }
+         break;
+      case DIVIDE:
+         out[r] = r == 0 ? nir_fdiv(&b, x, m[0])
+                  : r == 1 ? nir_fmul(&b, y, nir_frcp(&b, m[1]))
+                  : r == 2 ? nir_fsub(&b, z, zero) : w;
          break;
       case DUP_COLUMN:
          out[r] = nir_ffma(&b, m[0], x, xy);
@@ -700,6 +711,50 @@ tree_position(enum position_tree tree, struct hk_vs_position_note *note)
       }
    }
    nir_store_output(&b, nir_vec(&b, out, 4), nir_imm_int(&b, 0), .write_mask = 0xf,
+                    .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
+                    .src_type = nir_type_float32);
+   struct hk_vs_position p = hk_vs_match_position_ex(b.shader, note);
+   ralloc_free(b.shader);
+   return p;
+}
+
+/* Two dense transforms share the four model-space results. Exercise both
+ * separate bindings and a single instance-indexed block spanning 128 B. */
+static struct hk_vs_position
+two_stage_position(bool separate, unsigned extra, struct hk_vs_position_note *note)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "two position transforms");
+   nir_def *pos = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                 .io_semantics = {.location = VERT_ATTRIB_GENERIC0,
+                                                  .num_slots = 1},
+                                 .dest_type = nir_type_float32);
+   nir_def *base = nir_imul_imm(&b, nir_load_instance_id(&b), 128);
+   for (unsigned stage = 0; stage < 2; ++stage) {
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, 4, 32, nir_imm_int(&b, 0), .desc_set = separate ? stage : 0,
+         .binding = 0, .desc_type = nir_descriptor_type_uniform_buffer,
+         .resource_type = nir_resource_type_uniform_buffer);
+      nir_def *addr = nir_load_vulkan_descriptor(
+         &b, 4, 32, idx, .desc_type = nir_descriptor_type_uniform_buffer);
+      nir_def *sum = NULL;
+      for (unsigned c = 0; c < 4; ++c) {
+         unsigned offset = (separate ? 0 : stage * 64) + c * 16;
+         nir_def *col = nir_load_ubo(&b, 4, 32, addr, nir_iadd_imm(&b, base, offset),
+                                     .align_mul = 16, .range = 128);
+         nir_def *x = nir_channel(&b, pos, c);
+         sum = c ? nir_ffma(&b, col, x, sum) : nir_fmul(&b, col, x);
+      }
+      pos = sum;
+   }
+   /* The X and Y roots multiply two FFMA results. Z and W end in FFMA. */
+   nir_def *w = nir_channel(&b, pos, 3);
+   nir_def *x = nir_fmul(&b, nir_channel(&b, pos, 0), w);
+   nir_def *y = nir_fmul(&b, nir_channel(&b, pos, 1), w);
+   for (unsigned i = 0; i < extra; ++i)
+      x = nir_fneg(&b, x);
+   pos = nir_vec4(&b, x, y, nir_channel(&b, pos, 2), w);
+   nir_store_output(&b, pos, nir_imm_int(&b, 0), .write_mask = 0xf,
                     .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
                     .src_type = nir_type_float32);
    struct hk_vs_position p = hk_vs_match_position_ex(b.shader, note);
@@ -774,24 +829,33 @@ check_rg16_depth_load(struct hk_cmd_buffer *cmd, struct agx_draw strip)
 static void
 check_private_uploads(struct hk_cmd_buffer *cmd)
 {
-   enum { UPDATE, STAGING, SEPARATE, POISON, SHORT, EMPTY, REVERSED };
+   enum {
+      UPDATE, STAGING, SEPARATE, POOL, POISON, SHORT, EMPTY, REVERSED,
+      TOO_LARGE, NO_BUDGET, STORAGE_ONLY,
+   };
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const unsigned pool_size = 128 * 1024;
    const float quad[4][3] = {
       {-1, -1, 0}, {1, -1, 0}, {-1, 1, 0}, {1, 1, 0},
    };
-   for (unsigned mode = UPDATE; mode <= REVERSED; ++mode) {
-      uint8_t bytes[128] = {0};
+   for (unsigned mode = UPDATE; mode <= STORAGE_ONLY; ++mode) {
+      const bool pool = mode == POOL || mode == POISON || mode >= TOO_LARGE;
+      const unsigned size = mode == TOO_LARGE ? HK_COVER_COPY_MAX + 4 :
+                            pool ? pool_size : 64;
+      uint8_t *bytes = calloc(1, size + 64);
+      CHECK(bytes && !dev->cover_shadow_bytes);
       struct hk_device_memory mem[3] = {
          {.copy_map = bytes}, {.cover_private = true}, {.cover_private = true},
       };
       struct hk_buffer buf[3] = {0};
       for (unsigned i = 0; i < 3; ++i) {
          simple_mtx_init(&mem[i].shader_reach.lock, mtx_plain);
-         mem[i].vk.size = mem[i].cover_size = sizeof(bytes);
+         mem[i].vk.size = mem[i].cover_size = size + 64;
          mem[i].cover_notes = true;
          buf[i].vk.base.type = VK_OBJECT_TYPE_BUFFER;
          buf[i].vk.base.device = cmd->vk.base.device;
          buf[i].vk.device_address = 0x10000 * (i + 1);
-         buf[i].vk.size = 96;
+         buf[i].vk.size = size + 32;
          buf[i].vk.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
             (i == 2 ? VK_BUFFER_USAGE_VERTEX_BUFFER_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
          buf[i].va_bind_mem = &mem[i];
@@ -800,9 +864,16 @@ check_private_uploads(struct hk_cmd_buffer *cmd)
       }
       const VkBufferCopy2 upload = {
          .srcOffset = 4, .dstOffset = mode == SEPARATE ? 16 : 8,
-         .size = mode == SEPARATE ? sizeof(quad) : 64,
+         .size = mode == SEPARATE ? sizeof(quad) : size,
       };
-      VkBufferCopy2 copy = {.srcOffset = 16, .dstOffset = 24, .size = sizeof(quad)};
+      VkBufferCopy2 copy = {
+         .srcOffset = pool ? pool_size - 64 : 16, .dstOffset = 24, .size = sizeof(quad),
+      };
+      if (mode == NO_BUDGET)
+         dev->cover_shadow_bytes = HK_COVER_DEVICE_BUDGET;
+      if (mode == STORAGE_ONLY)
+         buf[1].vk.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
       struct hk_cover_shadow *pending = NULL;
       if (mode == UPDATE) {
          struct hk_cs cs = {.cmd = cmd, .type = HK_CS_CDM, .sync.kind = HK_SYNC_XFER};
@@ -813,7 +884,7 @@ check_private_uploads(struct hk_cmd_buffer *cmd)
          CHECK(cs.imm_writes.size);
          util_dynarray_fini(&cs.imm_writes);
          cmd->current_cs.cs = NULL;
-         memset(bytes, 0, sizeof(bytes));
+         memset(bytes, 0, size + 64);
       } else {
          if (mode == REVERSED)
             hk_cover_note_copy(cmd, &buf[1], &buf[2], &copy);
@@ -821,20 +892,28 @@ check_private_uploads(struct hk_cmd_buffer *cmd)
             hk_cover_note_copy(cmd, &buf[0], &buf[1], &upload);
          memcpy(bytes + buf[0].va_bind_lo + upload.srcOffset +
                    (copy.srcOffset - upload.dstOffset), quad, sizeof(quad));
-         if (mode == SEPARATE || mode == POISON) {
+         if (mode >= TOO_LARGE) {
+            CHECK(!mem[1].cover_shadows && !cmd->cover_copies.size);
+            struct hk_cover_copy_note note = hk_cover_copy_detail(
+               &mem[1], buf[1].va_bind_lo + upload.dstOffset, size);
+            CHECK(note.reason && !strcmp(note.reason, mode == TOO_LARGE ? "size" :
+               mode == NO_BUDGET ? "device_budget" : "dst_usage"));
+            dev->cover_shadow_bytes = 0;
+         }
+         if (mode == SEPARATE || mode == POOL || mode == POISON) {
             hk_cover_prepare_copies(cmd, 0, true, &pending);
             CHECK(pending);
             hk_cover_finish_copies(pending, true);
             pending = NULL;
             util_dynarray_clear(&cmd->cover_copies);
-            memset(bytes, 0, sizeof(bytes));
+            memset(bytes, 0, size + 64);
          }
          if (mode == SHORT)
             copy.srcOffset += 12;
          if (mode != REVERSED)
             hk_cover_note_copy(cmd, &buf[1], &buf[2], &copy);
          if (mode == POISON)
-            hk_cover_buffer_write_range(&buf[1], 20, 4, HK_COVER_WRITE_STORAGE);
+            hk_cover_buffer_write_range(&buf[1], copy.srcOffset + 4, 4, HK_COVER_WRITE_STORAGE);
       }
       struct hk_cover_input vb = {&mem[2], 16 + copy.dstOffset, sizeof(quad)};
       uint32_t n;
@@ -842,20 +921,24 @@ check_private_uploads(struct hk_cmd_buffer *cmd)
       hk_cover_prepare_copies(cmd, 0, true, &pending);
       struct hk_cover_order order = {.pending = pending, .copy_count = 2};
       const uint8_t *data = hk_cover_map(vb, &n, order);
-      if (mode <= SEPARATE) {
+      if (mode <= POOL) {
          CHECK(data && n == sizeof(quad) && !memcmp(data, quad, n));
          order.copy_count = mode == STAGING ? 1 : 0;
          CHECK(!hk_cover_map(vb, &n, order));
       } else {
          CHECK(!data && hk_cover_input_miss(vb));
-         const char *why = hk_cover_copy_detail(&mem[2], vb.offset, vb.size).reason;
-         CHECK(why && !strcmp(why, mode == EMPTY ? "private src_has_snap=0" :
-                                   mode == POISON ? "gpu_written(storage)" :
-                                                   "private src_snap_miss=1"));
+         struct hk_cover_copy_note note = hk_cover_copy_detail(&mem[2], vb.offset, vb.size);
+         const char *why = mode >= TOO_LARGE ? "gpu_written(copy)" :
+                           mode == EMPTY ? "private src_has_snap=0" :
+                           mode == POISON ? "gpu_written(storage)" :
+                                            "private src_snap_miss=1";
+         CHECK(note.reason && !strcmp(note.reason, why));
+         if (mode >= TOO_LARGE)
+            CHECK(note.src_copy_size == size && note.size == sizeof(quad));
       }
       hk_cover_finish_copies(pending, true);
       data = hk_cover_map(vb, &n, (struct hk_cover_order){0});
-      CHECK(!!data == (mode <= SEPARATE));
+      CHECK(!!data == (mode <= POOL));
       if (data) {
          CHECK(!memcmp(data, quad, sizeof(quad)));
          hk_cover_note_update(cmd, &buf[2], copy.dstOffset + 4, 4, bytes);
@@ -868,6 +951,8 @@ check_private_uploads(struct hk_cmd_buffer *cmd)
          util_dynarray_fini(&mem[i].cover_writes);
          simple_mtx_destroy(&mem[i].shader_reach.lock);
       }
+      CHECK(!dev->cover_shadow_bytes);
+      free(bytes);
    }
 }
 
@@ -919,7 +1004,7 @@ check_slab_copy(struct hk_cmd_buffer *cmd, const struct hk_cover_draw *draw,
    struct hk_cover_copy_note note = hk_cover_copy_detail(&dst_mem, 16384 + 32, 64);
    CHECK(note.size == region.size && note.owner == (uintptr_t)cmd);
    CHECK(!strcmp(note.reason, "size"));
-   region.dstOffset = 131072;
+   region.dstOffset = 524288;
    region.size = 512;
    hk_cover_note_range(&src_mem, 256, 4, HK_COVER_WRITE_STORAGE);
    hk_cover_note_copy(cmd, &src, &dst, &region);
@@ -1090,7 +1175,7 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    struct hk_api_shader *vs = compile(dev, &b);
    gfx->shaders[MESA_SHADER_VERTEX] = vs;
    struct hk_vs_position p = hk_bound_hw_vs(gfx)->info.vs.position;
-   CHECK(p.components == 4 && p.attrib == 0 && !p.matrix);
+   CHECK(p.components == 4 && p.attrib == 0 && !p.program.count);
 
    struct {
       uint8_t padding[256];
@@ -1286,33 +1371,32 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
       struct agx_draw list = agx_draw_indexed(
          6, 1, 1, -1, 0, buffers[1].vk.device_address, i ? sizeof(i32) : sizeof(i16),
          i ? AGX_INDEX_SIZE_U32 : AGX_INDEX_SIZE_U16, false);
-      CHECK(hk_cover_record(cmd, &d, p, list, HK_VS_COVER_QUAD6_LIST, 0) == NULL);
+      CHECK(hk_cover_record(cmd, &d, &p, list, HK_VS_COVER_QUAD6_LIST, 0) == NULL);
       CHECK(hk_cover_evaluate(&d) == NULL);
       d.bias = -2;
       CHECK(hk_cover_evaluate(&d) != NULL);
       list.restart = true;
-      CHECK(hk_cover_record(cmd, &d, p, list, HK_VS_COVER_QUAD6_LIST, 0) != NULL);
+      CHECK(hk_cover_record(cmd, &d, &p, list, HK_VS_COVER_QUAD6_LIST, 0) != NULL);
       list.restart = false;
       list.start++;
-      CHECK(hk_cover_record(cmd, &d, p, list, HK_VS_COVER_QUAD6_LIST, 0) != NULL);
+      CHECK(hk_cover_record(cmd, &d, &p, list, HK_VS_COVER_QUAD6_LIST, 0) != NULL);
    }
    gfx->vb[0].range++;
-   CHECK(hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
+   CHECK(hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
    gfx->vb[0].range--;
    vi.attributes[0].format = VK_FORMAT_R32G32B32A32_UINT;
-   CHECK(hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
+   CHECK(hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
    vi.attributes[0].format = VK_FORMAT_R32G32B32A32_SFLOAT;
    vi.attributes[0].offset = 4;
-   CHECK(hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
+   CHECK(hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
    vi.attributes[0].offset = 0;
    dyn->vi_binding_strides[0] = 1024;
-   CHECK(hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0) == NULL);
+   CHECK(hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0) == NULL);
    CHECK(hk_cover_evaluate(&d) != NULL);
    dyn->vi_binding_strides[0] = 16;
 
    p = matrix_position(false);
-   CHECK(p.matrix && !p.row_major && p.components == 3);
-   CHECK(!matrix_position(true).components);
+   CHECK(p.program.count == 12 && p.components == 3);
    struct hk_descriptor_set_layout *layout =
       calloc(1, sizeof(*layout) + sizeof(layout->binding[0]));
    CHECK(layout);
@@ -1325,7 +1409,7 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
       .layout = layout, .mapped_ptr = &addr, .size = sizeof(addr),
    };
    gfx->descriptors.sets[0] = &set;
-   CHECK(hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0) == NULL);
+   CHECK(hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0) == NULL);
    CHECK(hk_cover_evaluate(&d) == NULL);
 
    for (unsigned bytes = 0; bytes < 2; ++bytes) {
@@ -1341,22 +1425,100 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
             CHECK((bytes ? note.ubo_off_op : note.deref_idx_op) ==
                   1 + nir_num_opcodes + nir_intrinsic_load_vertex_id);
          } else {
-            CHECK(test.components == 3 && test.terms.ubo == 0xffff);
-            for (unsigned i = 0; i < 16; ++i)
-               CHECK(test.terms.word[i] == 16 * (i % 4) + 4 * (i / 4));
+            CHECK(test.components == 3 && test.program.loads[0] == 0xffff);
+            struct hk_cover_draw proof;
+            CHECK(!hk_cover_record(cmd, &proof, &test, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+            CHECK(!hk_cover_evaluate(&proof));
          }
       }
    }
    struct hk_vs_position_note rejected = {0};
    CHECK(!tree_position(BAD_COEFF, &rejected).components);
-   CHECK(rejected.term_miss == HK_TERM_NON_COEFF && rejected.term_row == 0 &&
-         rejected.coeff_op == 1 + nir_op_fabs);
-   CHECK(!tree_position(DUP_COLUMN, NULL).components);
+   CHECK(rejected.term_miss == HK_TERM_OP && rejected.term_row == 0 &&
+         rejected.coeff_op == 1 + nir_op_fsqrt);
+   struct hk_cover_draw proof;
+   struct hk_vs_position duplicate = matrix_position(true);
+   CHECK(!hk_cover_record(cmd, &proof, &duplicate, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+   CHECK(hk_cover_evaluate(&proof));
+   duplicate = tree_position(DUP_COLUMN, NULL);
+   CHECK(!hk_cover_record(cmd, &proof, &duplicate, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+   CHECK(hk_cover_evaluate(&proof));
+
+   struct hk_vs_position divide = tree_position(DIVIDE, NULL);
+   CHECK(!hk_cover_record(cmd, &proof, &divide, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+   CHECK(!hk_cover_evaluate(&proof));
+   mat[0] = 2;
+   CHECK(!strcmp(hk_cover_evaluate(&proof), "coverage"));
+   mat[0] = 3;
+   CHECK(!strcmp(hk_cover_evaluate(&proof), "transform"));
+   mat[0] = 1;
+   mat[5] = 0;
+   CHECK(!strcmp(hk_cover_evaluate(&proof), "transform"));
+   mat[5] = 1;
+   divide.program.ops[0].a = HK_POS_FIRST_OP;
+   CHECK(hk_cover_record(cmd, &proof, &divide, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+
+   for (unsigned separate = 0; separate < 2; ++separate) {
+      struct hk_vs_position stages = two_stage_position(separate, 0, NULL);
+      CHECK(stages.components == 4 && stages.program.count == 34);
+      CHECK(stages.program.words == 32 && !!stages.program.loads[1] == separate);
+      const struct hk_position_program *prog = &stages.program;
+      for (unsigned c = 0; c < 4; ++c) {
+         CHECK(prog->output[c] >= HK_POS_FIRST_OP);
+         struct hk_position_instr root = prog->ops[prog->output[c] - HK_POS_FIRST_OP];
+         CHECK(root.op == (c < 2 ? HK_POS_MUL : HK_POS_FMA));
+         if (c < 2) {
+            CHECK(root.a >= HK_POS_FIRST_OP && root.b >= HK_POS_FIRST_OP);
+            CHECK(prog->ops[root.a - HK_POS_FIRST_OP].op == HK_POS_FMA);
+            CHECK(prog->ops[root.b - HK_POS_FIRST_OP].op == HK_POS_FMA);
+         }
+      }
+      struct hk_buffer_address second = addr;
+      second.base_addr += 64;
+      struct hk_descriptor_set vp = set;
+      vp.mapped_ptr = &second;
+      if (separate)
+         gfx->descriptors.sets[1] = &vp;
+      else
+         addr.size = 128;
+      memcpy(slab.matrices[1], mat, 64);
+      float *project = slab.matrices[1];
+      mat[0] = 1024;
+      mat[12] = 512;
+      project[0] = 1.0f / 1024;
+      project[12] = -0.5f;
+      CHECK(!hk_cover_record(cmd, &proof, &stages, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+      CHECK(!hk_cover_evaluate(&proof));
+      project[0] *= 0.5f;
+      CHECK(!strcmp(hk_cover_evaluate(&proof), "coverage"));
+      project[0] *= 2;
+      project[15] = -1;
+      CHECK(!strcmp(hk_cover_evaluate(&proof), "transform"));
+      project[15] = 1;
+      /* This addend would disappear even in a double, before projection. */
+      mat[12] = 0x1p-70f;
+      CHECK(!strcmp(hk_cover_evaluate(&proof), "transform"));
+      mat[0] = NAN;
+      CHECK(!strcmp(hk_cover_evaluate(&proof), "transform"));
+      mat[0] = 1;
+      mat[12] = 0;
+      project[1] = INFINITY;
+      CHECK(!strcmp(hk_cover_evaluate(&proof), "transform"));
+      if (separate)
+         second.size--;
+      else
+         addr.size--;
+      CHECK(hk_cover_record(cmd, &proof, &stages, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+      addr.size = 64;
+      gfx->descriptors.sets[1] = NULL;
+   }
+   CHECK(two_stage_position(false, 30, NULL).program.count == HK_POS_OPS);
+   CHECK(!two_stage_position(false, 31, &rejected).components);
+   CHECK(rejected.term_miss == HK_TERM_LIMIT);
    for (unsigned form = PAIRS; form <= INLINE; ++form) {
       struct hk_vs_position tree = tree_position(form, NULL);
-      CHECK(tree.matrix && tree.components == (form == XY_CONSTANT ? 2 : 4));
-      struct hk_cover_draw proof;
-      CHECK(!hk_cover_record(cmd, &proof, tree, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+      CHECK(tree.program.count && tree.components == (form == XY_CONSTANT ? 2 : 4));
+      CHECK(!hk_cover_record(cmd, &proof, &tree, strip, HK_VS_COVER_QUAD4_STRIP, 0));
       if (form == COEFF_PRODUCT || form == COEFF_SUM)
          mat[0] = mat[5] = 0.5f;
       CHECK(!hk_cover_evaluate(&proof));
@@ -1372,10 +1534,9 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
       struct hk_vs_position flip = flat_matrix_position_ex(
          false, form == 1, HK_VS_Z_ZERO_W, 0, true, form == 2, form == 1,
          INDEX_MUL, NULL);
-      CHECK(flip.matrix && !flip.row_major && flip.negate == 0xf0);
-      CHECK(flip.components == (form == 1 ? 4 : 3) && flip.offset == 0);
+      CHECK(flip.components == (form == 1 ? 4 : 3) && flip.ubos[0].offset == 0);
       struct hk_cover_draw flipped;
-      CHECK(!hk_cover_record(cmd, &flipped, flip, strip, HK_VS_COVER_QUAD4_STRIP,
+      CHECK(!hk_cover_record(cmd, &flipped, &flip, strip, HK_VS_COVER_QUAD4_STRIP,
                              HK_VS_COVER_WINDING_CCW));
       CHECK(!hk_cover_evaluate(&flipped));
       flipped.required = HK_VS_COVER_WINDING_CW;
@@ -1384,15 +1545,14 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    CHECK(!flat_matrix_position(false, false, HK_VS_Z_NONE, -1).components);
    CHECK(!flat_matrix_position(false, false, HK_VS_Z_NONE, 1 << 28).components);
    CHECK(!flat_matrix_position(false, true, HK_VS_Z_NONE, 1 << 28).components);
-   CHECK(flat_matrix_position(true, true, HK_VS_Z_NONE, 4).offset == 64);
+   CHECK(flat_matrix_position(true, true, HK_VS_Z_NONE, 4).ubos[0].offset == 64);
    struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
    const struct hk_vs_position saved_pos = hw_vs->info.vs.position;
    for (unsigned mode = HK_VS_Z_NONE; mode <= HK_VS_Z_SAT; ++mode) {
       const bool rows = mode == HK_VS_Z_ZERO_W;
       struct hk_vs_position flat = flat_matrix_position(
          rows, mode == HK_VS_Z_SAT, mode, 0);
-      CHECK(flat.matrix && flat.row_major == rows && flat.components == 3);
-      CHECK(flat.z_clamp == mode && flat.offset == 0);
+      CHECK(flat.components == 3 && flat.ubos[0].offset == 0);
       hw_vs->info.vs.position = flat;
       struct hk_cs pass = {.type = HK_CS_VDM};
       gfx->render.zls_first_cs = &pass;
@@ -1445,13 +1605,13 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    CHECK(hk_cover_evaluate(&d) != NULL);
    mem.cover_mapped = true;
    addr.size--;
-   CHECK(hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
+   CHECK(hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
    addr.size++;
    set.update_after_bind = true;
-   CHECK(hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
+   CHECK(hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
    set.update_after_bind = false;
    strip.start_instance = 1;
-   CHECK(hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
+   CHECK(hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0) != NULL);
 
    strip.start_instance = 0;
    struct hk_descriptor_state *desc = &gfx->descriptors;
@@ -1477,16 +1637,16 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
       hk_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                vk_pipeline_layout_to_handle(&pl), 0, 1,
                                &handle, 1, &off);
-      miss = hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0);
+      miss = hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0);
       if (off == 192) {
          CHECK(miss && !strcmp(miss, "bounds"));
       } else {
-         CHECK(!miss && d.matrix.offset == 768 + off);
+         CHECK(!miss && d.ubos[0].offset == 768 + off);
          CHECK((hk_cover_evaluate(&d) == NULL) == (off == 64));
       }
    }
    desc->buffer_active |= 1;
-   CHECK(hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+   CHECK(hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
    desc->buffer_active &= ~1u;
 
    struct hk_push_descriptor_set push = {0};
@@ -1496,8 +1656,8 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    layout->binding[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
    layout->binding[0].offset = 16;
    layout->non_variable_descriptor_buffer_size = 32;
-   p.push_ubo = hk_cover_push_ubo(layout, p.binding);
-   CHECK(p.push_ubo == 17);
+   p.ubos[0].push_ubo = hk_cover_push_ubo(layout, p.ubos[0].binding);
+   CHECK(p.ubos[0].push_ubo == 17);
    VkDescriptorBufferInfo bi = {.buffer = hk_buffer_to_handle(&buffers[2]),
                                 .range = 64};
    VkWriteDescriptorSet write = {
@@ -1515,7 +1675,7 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
       bi.offset = 64 * (i + 1);
       hk_CmdPushDescriptorSet2KHR(cb, &pi);
       CHECK(desc->push_active & 1);
-      CHECK(!hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
+      CHECK(!hk_cover_record(cmd, &d, &p, strip, HK_VS_COVER_QUAD4_STRIP, 0));
       CHECK((hk_cover_evaluate(&d) == NULL) == (i == 0));
    }
    /* The descriptor was snapped at recording, the matrix is read at
@@ -1531,7 +1691,7 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    CHECK(!hk_cover_evaluate(&d));
    layout->binding[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-   CHECK(!hk_cover_push_ubo(layout, p.binding));
+   CHECK(!hk_cover_push_ubo(layout, p.ubos[0].binding));
    hk_CmdPushDescriptorSet2KHR(cb, &pi);
    CHECK(!mem.cover_gpu_written);
    CHECK(!strcmp(hk_cover_evaluate(&d), "gpu_written"));

@@ -971,10 +971,10 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
             if (why == HK_POS_TERMS) {
                static const char *const cause[] = {
                   [HK_TERM_OK] = "unknown", [HK_TERM_DEPTH] = "depth",
-                  [HK_TERM_WIDTH] = "width", [HK_TERM_NON_COEFF] = "non_coeff",
-                  [HK_TERM_MIXED_ATTR] = "mixed_attr", [HK_TERM_DUP_COL] = "dup_col",
+                  [HK_TERM_WIDTH] = "width", [HK_TERM_LIMIT] = "limit",
+                  [HK_TERM_MIXED_ATTR] = "mixed_attr",
                   [HK_TERM_BAD_COL] = "bad_col", [HK_TERM_NO_ATTR] = "missing_xy",
-                  [HK_TERM_OP] = "op",
+                  [HK_TERM_OP] = "op", [HK_TERM_UBO] = "ubo",
                };
                unsigned sub = note->term_miss;
                HK_FA_APPEND(" terms:%s row=%u", cause[sub < ARRAY_SIZE(cause) ? sub : 0],
@@ -988,8 +988,6 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                             note->coeff_op <= nir_num_opcodes + nir_num_intrinsics
                                ? "intr" : "value",
                             hk_fa_position_op(note->coeff_op));
-               if (note->other_op)
-                  HK_FA_APPEND(" other_op=%s", hk_fa_position_op(note->other_op));
                if (note->ubo_off_op)
                   HK_FA_APPEND(" ubo_off_op=%s", hk_fa_position_op(note->ubo_off_op));
                if (note->deref_idx_op)
@@ -1006,13 +1004,17 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
          HK_FA_APPEND(" cover_miss=%s", cover_miss);
          if (!strcmp(cover_miss, "gpu_written(copy)")) {
             const struct hk_cover_draw *d = &cs->cover_draw;
-            const struct hk_cover_input inputs[] = {d->vertex, d->index, d->matrix};
+            const struct hk_cover_input inputs[] = {
+               d->vertex, d->index, d->ubos[0], d->ubos[1],
+            };
             for (unsigned i = 0; i < ARRAY_SIZE(inputs); ++i) {
                struct hk_cover_copy_note copy = hk_cover_copy_detail(
                   inputs[i].mem, inputs[i].offset, inputs[i].size);
                if (copy.reason) {
                   HK_FA_APPEND(" copy_size=%" PRIu64 " same_cmdbuf=%u src_reject=%s",
                                copy.size, copy.owner == (uintptr_t)cs->cmd, copy.reason);
+                  if (copy.src_copy_size)
+                     HK_FA_APPEND(" src_copy_size=%" PRIu64, copy.src_copy_size);
                   break;
                }
             }
@@ -1064,7 +1066,7 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       HK_FA_APPEND(" ec=%u", rec->end_copies);
    if (buffered)
       HK_FA_APPEND(" cov=%x input=%s", cs->cover_draw.mask,
-                   cs->cover_draw.matrix.mem ? "mat4" : "vbo");
+                   cs->cover_draw.ubos[0].mem ? "ubo" : "vbo");
    else if (cs->anatomy_covered)
       HK_FA_APPEND(" cov=%x", cs->anatomy_covered);
    if (cs->anatomy_republish)

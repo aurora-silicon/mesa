@@ -116,37 +116,42 @@ enum hk_vs_cover_winding {
    HK_VS_COVER_WINDING_CCW = 2, /* clip-space signed area < 0 */
 };
 
-enum hk_vs_z_clamp {
-   HK_VS_Z_NONE,
-   HK_VS_Z_ZERO,
-   HK_VS_Z_ZERO_W,
-   HK_VS_Z_SAT,
+/* Register 0..3 is the vertex attribute. Constants and unique UBO words
+ * follow, then one register per instruction in topological order. Keep
+ * enough leaves for two complete transforms and their literal operands. */
+#define HK_POS_WORDS 40
+#define HK_POS_OPS 64
+#define HK_POS_FIRST_OP (4 + HK_POS_WORDS)
+#define HK_POS_UBOS 2
+
+enum hk_position_op {
+   HK_POS_NEG, HK_POS_ABS, HK_POS_SAT, HK_POS_ADD, HK_POS_SUB, HK_POS_MUL,
+   HK_POS_FMA, HK_POS_MIN, HK_POS_MAX, HK_POS_DIV, HK_POS_RCP,
 };
 
-/* Row-major terms. Each word is either an inline float or a byte offset
- * within the proven UBO window. A translation multiplies 1 even when a
- * different row reads the vertex W. */
-struct hk_position_terms {
-   /* The last four words optionally scale a whole row, or modify one
-    * coefficient before it is multiplied by the vertex component. */
-   uint32_t word[20];
-   uint32_t ubo;
-   uint8_t scale, multiply, add, column[4];
-   uint8_t bias, zero_z;
+struct hk_position_instr {
+   uint8_t op, a, b, c;
 };
 
-struct hk_vs_position {
-   struct hk_position_terms terms;
-   uint8_t components; /* 0 if unknown, otherwise 2..4 consecutive floats */
-   uint8_t attrib;
-   bool matrix;
-   bool row_major;
+struct hk_position_program {
+   struct hk_position_instr ops[HK_POS_OPS];
+   uint32_t word[HK_POS_WORDS]; /* Float bits or relative byte offset. */
+   uint64_t loads[HK_POS_UBOS];
+   uint8_t words, count, output[4];
+};
+
+struct hk_position_ubo {
    uint16_t set, binding;
    /* Compiled layout offset + 1. Zero means no proven push binding. */
    uint16_t push_ubo;
-   uint8_t z_clamp; /* enum hk_vs_z_clamp */
-   uint16_t negate; /* Bit 4*row+col, or bit 4*row for direct input. */
    uint32_t offset;
+};
+
+struct hk_vs_position {
+   struct hk_position_program program;
+   struct hk_position_ubo ubos[HK_POS_UBOS];
+   uint8_t components; /* 0 if unknown, otherwise 2..4 consecutive floats */
+   uint8_t attrib;
 };
 
 enum hk_vs_position_miss {
@@ -156,9 +161,8 @@ enum hk_vs_position_miss {
 };
 
 enum hk_position_term_miss {
-   HK_TERM_OK, HK_TERM_DEPTH, HK_TERM_WIDTH, HK_TERM_NON_COEFF,
-   HK_TERM_MIXED_ATTR, HK_TERM_DUP_COL, HK_TERM_BAD_COL, HK_TERM_NO_ATTR,
-   HK_TERM_OP,
+   HK_TERM_OK, HK_TERM_DEPTH, HK_TERM_WIDTH, HK_TERM_LIMIT,
+   HK_TERM_MIXED_ATTR, HK_TERM_BAD_COL, HK_TERM_NO_ATTR, HK_TERM_OP, HK_TERM_UBO,
 };
 
 /* Stored in shader binaries, so never retain pointers into the scratch NIR. */
@@ -166,7 +170,7 @@ struct hk_vs_position_note {
    uint8_t term_miss, term_row;
    uint8_t vs_miss_reason;
    uint16_t pos_ops[4];
-   uint16_t coeff_op, other_op, ubo_off_op, deref_idx_op, descriptor_op;
+   uint16_t coeff_op, ubo_off_op, deref_idx_op, descriptor_op;
 };
 
 struct hk_vs_cover_info {

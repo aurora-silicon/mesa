@@ -56,10 +56,12 @@ enum hk_cover_write_cause {
 /* One immutable snapshot per disjoint upload, owned by the allocation.
  * A submit holds a temporary reference because the application can free
  * the memory as soon as the kernel signals completion. */
-#define HK_COVER_COPY_MAX (64 * 1024)
+#define HK_COVER_COPY_MAX (256 * 1024)
+#define HK_COVER_DEVICE_BUDGET (2 * 1024 * 1024)
 #define HK_COVER_SHADOW_BUDGET (256 * 1024)
 struct hk_cover_shadow {
    struct hk_cover_shadow *next, *submit_next;
+   struct hk_device *dev;
    uint64_t offset;
    uint32_t size, refs;
    bool claimed, ready;
@@ -71,8 +73,11 @@ struct hk_cover_shadow {
 static inline void
 hk_cover_shadow_unref(struct hk_cover_shadow *shadow)
 {
-   if (p_atomic_dec_zero(&shadow->refs))
+   if (p_atomic_dec_zero(&shadow->refs)) {
+      p_atomic_add(&shadow->dev->cover_shadow_bytes,
+                   -(int)(sizeof(*shadow) + shadow->size));
       free(shadow);
+   }
 }
 
 struct hk_device_memory {
@@ -223,7 +228,7 @@ hk_cover_memory_reject(const struct hk_device_memory *mem,
 }
 
 struct hk_cover_copy_note {
-   uint64_t size;
+   uint64_t size, src_copy_size;
    uintptr_t owner; /* Diagnostic identity only, never dereferenced. */
    const char *reason;
 };

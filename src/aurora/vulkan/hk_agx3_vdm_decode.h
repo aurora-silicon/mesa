@@ -66,9 +66,10 @@ extern "C" {
  * first-provoking-fan form (fs.needs_first_fan_variant). 72 / 58 / 53 add
  * the API shader's pre-lowering physical-address coverage proof. 73 / 59 / 54
  * store per-term vertex position coefficients and diagnostics. 74 / 60 / 55
- * add row scales, coefficient arithmetic and failed operand opcodes. */
-#define HK_AGX3_SHADER_BINARY_VERSION 74u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 60u
+ * add row scales, coefficient arithmetic and failed operand opcodes.
+ * 75 / 61 / 56 store the bounded vertex position program. */
+#define HK_AGX3_SHADER_BINARY_VERSION 75u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 61u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod
@@ -76,7 +77,7 @@ extern "C" {
  * geometry shader markers, reads_ubo, reads_storage_images,
  * fs.per_vertex_inputs, Gen4 lazy LOD-bias twin state, variant_flags5
  * lazy sampler minmax state, and the first-provoking-fan record. */
-#define HK_AGX2_SHADER_BINARY_VERSION 55u
+#define HK_AGX2_SHADER_BINARY_VERSION 56u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)

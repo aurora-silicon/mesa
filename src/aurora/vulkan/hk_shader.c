@@ -16495,206 +16495,11 @@ hk_position_add_offset(uint32_t *offset, nir_src index, unsigned stride)
    return true;
 }
 
-#define HK_POSITION_ROW_DEPTH 8
-
-struct hk_position_row {
-   nir_scalar coeff[4], extra;
-   nir_scalar rejected, other;
-   bool scale, add;
-   unsigned column;
-   int attrib;
-   uint8_t negate;
-   uint8_t used, inputs;
-   bool zero_z;
-};
-
-/* Peel exact sign changes without losing which terms they affect. */
-static nir_scalar
-hk_position_sign(nir_scalar s, bool *negative)
-{
-   while (s.def->bit_size == 32 && nir_scalar_is_alu(s)) {
-      nir_op op = nir_scalar_alu_op(s);
-      if (op == nir_op_fneg) {
-         s = nir_scalar_chase_alu_src(s, 0);
-      } else if (op == nir_op_fmul || op == nir_op_fsub) {
-         nir_scalar a = nir_scalar_chase_alu_src(s, 0);
-         nir_scalar b = nir_scalar_chase_alu_src(s, 1);
-         if (op == nir_op_fsub && nir_scalar_is_zero(a))
-            s = b;
-         else if (op == nir_op_fmul && nir_scalar_is_const(a) &&
-                  nir_scalar_as_float(a) == -1.0)
-            s = b;
-         else if (op == nir_op_fmul && nir_scalar_is_const(b) &&
-                  nir_scalar_as_float(b) == -1.0)
-            s = a;
-         else
-            break;
-      } else {
-         break;
-      }
-      *negative = !*negative;
-   }
-   return s;
-}
-
-static bool
-hk_position_leaf(nir_scalar s)
-{
-   if (s.def->bit_size != 32)
-      return false;
-   return nir_scalar_is_const(s) ||
-          (nir_scalar_is_intrinsic(s) &&
-           (nir_scalar_intrinsic_op(s) == nir_intrinsic_load_deref ||
-            nir_scalar_intrinsic_op(s) == nir_intrinsic_load_ubo));
-}
-
-/* A missing coefficient on a bare input denotes 1. Classify the input
- * first: x * 1 is still column X, whereas ubo * 1 is a translation. */
-static enum hk_position_term_miss
-hk_position_product(struct hk_position_row *row, nir_scalar a, nir_scalar b,
-                    bool negative)
-{
-   a = hk_position_sign(a, &negative);
-   if (b.def)
-      b = hk_position_sign(b, &negative);
-   row->rejected = a;
-   row->other = b;
-   unsigned col;
-   int attr = hk_position_input(a, &col);
-   if (attr < 0 && b.def) {
-      attr = hk_position_input(b, &col);
-      if (attr >= 0)
-         SWAP(a, b);
-   }
-
-   if (attr >= 0) {
-      if (row->attrib >= 0 && row->attrib != attr)
-         return HK_TERM_MIXED_ATTR;
-      if (col >= 4)
-         return HK_TERM_BAD_COL;
-      row->attrib = attr;
-      row->inputs |= BITFIELD_BIT(col);
-   } else if (!b.def) {
-      col = 3;
-      b = a;
-   } else {
-      const bool left = nir_scalar_is_const(a);
-      const bool constant = left || nir_scalar_is_const(b);
-      double factor = constant ? nir_scalar_as_float(left ? a : b) : 1.0;
-      if (!constant || (factor != 0.0 && fabs(factor) != 1.0)) {
-         if (row->extra.def || !hk_position_leaf(a) || !hk_position_leaf(b))
-            return HK_TERM_NON_COEFF;
-         /* A product of two uniform scalars is a translation. */
-         row->extra = a;
-         row->column = col = 3;
-      } else if (factor == 0.0) {
-         /* Still validate the coefficient: NaN * 0 is not zero. */
-         col = 2;
-         row->zero_z = true;
-         b = left ? b : a;
-      } else {
-         negative ^= factor < 0;
-         col = 3;
-         b = left ? b : a;
-      }
-   }
-   if (row->used & BITFIELD_BIT(col))
-      return HK_TERM_DUP_COL;
-   if (b.def && !hk_position_leaf(b)) {
-      row->rejected = b;
-      row->other = a;
-      if (row->extra.def || (!is_op(b, nir_op_fmul) && !is_op(b, nir_op_fadd)))
-         return HK_TERM_NON_COEFF;
-      nir_scalar x = nir_scalar_chase_alu_src(b, 0);
-      nir_scalar y = nir_scalar_chase_alu_src(b, 1);
-      if (!hk_position_leaf(x) || !hk_position_leaf(y)) {
-         row->rejected = hk_position_leaf(x) ? y : x;
-         row->other = hk_position_leaf(x) ? x : y;
-         return HK_TERM_NON_COEFF;
-      }
-      row->extra = y;
-      row->column = col;
-      row->add = is_op(b, nir_op_fadd);
-      b = x;
-   }
-   row->used |= BITFIELD_BIT(col);
-   row->coeff[col] = b;
-   row->negate |= negative << col;
-   return HK_TERM_OK;
-}
-
-static enum hk_position_term_miss
-hk_position_row_terms(struct hk_position_row *row, nir_scalar s, unsigned depth,
-                      bool negative)
-{
-   if (!depth)
-      return HK_TERM_DEPTH;
-   if (s.def->bit_size != 32)
-      return HK_TERM_WIDTH;
-   s = hk_position_sign(s, &negative);
-   if (nir_scalar_is_intrinsic(s) || nir_scalar_is_const(s))
-      return hk_position_product(row, s, (nir_scalar){0}, negative);
-   if (!nir_scalar_is_alu(s)) {
-      row->rejected = s;
-      return HK_TERM_NON_COEFF;
-   }
-
-   const nir_op op = nir_scalar_alu_op(s);
-   if (op == nir_op_fdot4) {
-      const nir_alu_instr *dot = nir_scalar_as_alu(s);
-      for (unsigned i = 0; i < 4; ++i) {
-         nir_scalar a = nir_scalar_resolved(dot->src[0].src.ssa,
-                                            dot->src[0].swizzle[i]);
-         nir_scalar b = nir_scalar_resolved(dot->src[1].src.ssa,
-                                            dot->src[1].swizzle[i]);
-         enum hk_position_term_miss miss = hk_position_product(row, a, b, negative);
-         if (miss)
-            return miss;
-      }
-      return HK_TERM_OK;
-   }
-   if (op != nir_op_fadd && op != nir_op_fsub && op != nir_op_fmul &&
-       op != nir_op_ffma && op != nir_op_ffma_weak) {
-      row->rejected = s;
-      row->other = (nir_scalar){0};
-      return HK_TERM_OP;
-   }
-   nir_scalar a = nir_scalar_chase_alu_src(s, 0);
-   nir_scalar b = nir_scalar_chase_alu_src(s, 1);
-   if (op == nir_op_fadd || op == nir_op_fsub) {
-      enum hk_position_term_miss miss =
-         hk_position_row_terms(row, a, depth - 1, negative);
-      return miss ? miss : hk_position_row_terms(row, b, depth - 1,
-                                                 negative ^ (op == nir_op_fsub));
-   }
-   /* A final uniform multiply can wrap a complete dot product. Preserve
-    * this operation separately: distributing it would change rounding. */
-   if (op == nir_op_fmul && depth == HK_POSITION_ROW_DEPTH) {
-      nir_scalar x = hk_position_sign(a, &negative);
-      nir_scalar y = hk_position_sign(b, &negative);
-      if (hk_position_leaf(x) && nir_scalar_is_alu(y))
-         SWAP(x, y);
-      if (nir_scalar_is_alu(x) && hk_position_leaf(y)) {
-         row->scale = true;
-         row->extra = y;
-         return hk_position_row_terms(row, x, depth - 1, negative);
-      }
-      a = x;
-      b = y;
-   }
-   enum hk_position_term_miss miss = hk_position_product(row, a, b, negative);
-   if (miss || op == nir_op_fmul)
-      return miss;
-   return hk_position_row_terms(row, nir_scalar_chase_alu_src(s, 2),
-                                depth - 1, negative);
-}
-
 /* Follow explicit byte offsets back to descriptor element zero. Reject
  * casts inside the path, pointer arithmetic and strided vector loads. */
 static bool
-hk_position_coefficient(nir_scalar s, struct hk_vs_position *p,
-                         uint32_t *byte_offset, bool first,
-                         struct hk_vs_position_note *note)
+hk_position_load(nir_scalar s, struct hk_position_ubo *ubo,
+                 struct hk_vs_position_note *note)
 {
    if (!s.def || s.def->bit_size != 32 || !nir_scalar_is_intrinsic(s))
       return false;
@@ -16779,127 +16584,151 @@ hk_position_coefficient(nir_scalar s, struct hk_vs_position *p,
    if (offset > UINT32_MAX - 4 || (offset & 3) ||
        set > UINT16_MAX || binding > UINT16_MAX)
       return false;
-   if (first) {
-      p->set = set;
-      p->binding = binding;
-      p->offset = offset;
-   }
-   p->offset = MIN2(p->offset, offset);
-   *byte_offset = offset;
-   return p->set == set && p->binding == binding;
+   *ubo = (struct hk_position_ubo){
+      .set = set, .binding = binding, .offset = offset,
+   };
+   return true;
 }
 
-static enum hk_vs_position_miss
-hk_position_matrix(nir_scalar pos[4], struct hk_vs_position *p,
-                   struct hk_vs_position_note *note)
+struct hk_position_builder {
+   struct hk_vs_position *position;
+   struct hk_vs_position_note *note;
+   nir_scalar defs[HK_POS_OPS];
+   uint8_t inputs;
+};
+
+static enum hk_position_term_miss
+hk_position_word(struct hk_position_builder *b, nir_scalar s, uint8_t *reg)
 {
-   struct hk_position_terms *t = &p->terms;
-   unsigned inputs = 0;
-   for (unsigned r = 0; r < 4; ++r) {
-      struct hk_position_row row = {.attrib = -1};
-      enum hk_position_term_miss miss =
-         hk_position_row_terms(&row, pos[r], HK_POSITION_ROW_DEPTH, false);
-      if (miss) {
-         if (note) {
-            note->coeff_op = hk_position_op(row.rejected);
-            note->other_op = hk_position_op(row.other);
-            note->term_miss = miss;
-            note->term_row = r;
+   struct hk_vs_position *p = b->position;
+   struct hk_position_program *prog = &p->program;
+   uint64_t candidates;
+   uint32_t word;
+   unsigned slot = 0;
+   if (nir_scalar_is_const(s)) {
+      word = nir_scalar_as_uint(s);
+      if (!isfinite(uif(word)))
+         return HK_TERM_OP;
+      candidates = ~(prog->loads[0] | prog->loads[1]) & BITFIELD64_MASK(prog->words);
+   } else {
+      struct hk_position_ubo ubo;
+      if (!hk_position_load(s, &ubo, b->note))
+         return HK_TERM_UBO;
+      for (; slot < HK_POS_UBOS; ++slot) {
+         struct hk_position_ubo *bound = &p->ubos[slot];
+         if (!prog->loads[slot]) {
+            *bound = ubo;
+            break;
          }
-         return HK_POS_TERMS;
-      }
-      if (row.inputs) {
-         if (inputs && p->attrib != row.attrib)
-            return HK_POS_ATTRIBUTE;
-         p->attrib = row.attrib;
-         inputs |= row.inputs;
-      }
-      if (!(row.inputs & 8))
-         t->bias |= BITFIELD_BIT(r);
-      if (row.zero_z)
-         t->zero_z |= BITFIELD_BIT(r);
-      p->negate |= row.negate << (4 * r);
-      if (row.extra.def) {
-         row.used |= BITFIELD_BIT(4);
-         t->column[r] = row.column;
-         if (row.scale)
-            t->scale |= BITFIELD_BIT(r);
-         else if (row.add)
-            t->add |= BITFIELD_BIT(r);
-         else
-            t->multiply |= BITFIELD_BIT(r);
-      }
-      u_foreach_bit(c, row.used) {
-         unsigned i = c == 4 ? 16 + r : 4 * r + c;
-         nir_scalar coeff = c == 4 ? row.extra : row.coeff[c];
-         if (!coeff.def || nir_scalar_is_const(coeff)) {
-            t->word[i] = fui(coeff.def ? nir_scalar_as_float(coeff) : 1.0f);
-         } else {
-            if (!hk_position_coefficient(coeff, p, &t->word[i], !t->ubo, note)) {
-               if (note) {
-                  note->coeff_op = hk_position_op(coeff);
-                  note->term_row = r;
-               }
-               return HK_POS_COEFFICIENT;
-            }
-            t->ubo |= BITFIELD_BIT(i);
+         if (bound->set == ubo.set && bound->binding == ubo.binding) {
+            bound->offset = MIN2(bound->offset, ubo.offset);
+            break;
          }
       }
+      if (slot == HK_POS_UBOS)
+         return HK_TERM_LIMIT;
+      candidates = prog->loads[slot];
+      word = ubo.offset;
    }
-   if ((inputs & 3) != 3) {
-      if (note)
-         note->term_miss = HK_TERM_NO_ATTR;
-      return HK_POS_TERMS;
+
+   u_foreach_bit64(i, candidates) {
+      if (prog->word[i] == word) {
+         *reg = 4 + i;
+         return HK_TERM_OK;
+      }
    }
-   p->components = util_last_bit(inputs);
-   bool rows = true, columns = true;
-   u_foreach_bit(i, t->ubo) {
-      t->word[i] -= p->offset;
-      if (t->word[i] >= 64)
-         return HK_POS_COEFFICIENT;
-      if (i >= 16)
-         continue;
-      rows &= t->word[i] == 4 * i;
-      columns &= t->word[i] == 4 * (4 * (i % 4) + i / 4);
-   }
-   /* Sparse scale/bias vectors may be tightly packed. Keep the regular
-    * layout requirement for complete matrices. */
-   uint16_t matrix = t->ubo & 0xffff;
-   if (!rows && !columns && (matrix == 0xffff || matrix == 0xbbbb))
-      return HK_POS_COEFFICIENT;
-   p->matrix = true;
-   p->row_major = rows && !columns;
-   return HK_POS_UNKNOWN;
+   if (prog->words == HK_POS_WORDS)
+      return HK_TERM_LIMIT;
+   if (!nir_scalar_is_const(s))
+      prog->loads[slot] |= BITFIELD64_BIT(prog->words);
+   *reg = 4 + prog->words;
+   prog->word[prog->words++] = word;
+   return HK_TERM_OK;
 }
 
-/* Peel only a clamp on the stored Z. An upper bound of W must use
- * exactly the same SSA component as the fourth position output. */
-static uint8_t
-hk_position_z_clamp(nir_scalar *z, nir_scalar w)
+/* Memoize SSA components across all four outputs. Limit recursion separately
+ * since a long chain has no emitted instructions on its first descent. */
+static enum hk_position_term_miss
+hk_position_emit(struct hk_position_builder *b, nir_scalar s, unsigned depth,
+                 uint8_t *reg)
 {
-   nir_scalar raw = *z;
-   if (is_op(raw, nir_op_fsat)) {
-      *z = nir_scalar_chase_alu_src(raw, 0);
-      return HK_VS_Z_SAT;
+   struct hk_vs_position *p = b->position;
+   struct hk_position_program *prog = &p->program;
+   if (b->note)
+      b->note->coeff_op = hk_position_op(s);
+   if (s.def->bit_size != 32)
+      return HK_TERM_WIDTH;
+   unsigned channel;
+   int attrib = hk_position_input(s, &channel);
+   if (attrib >= 0) {
+      if (channel >= 4)
+         return HK_TERM_BAD_COL;
+      if (b->inputs && p->attrib != attrib)
+         return HK_TERM_MIXED_ATTR;
+      p->attrib = attrib;
+      b->inputs |= BITFIELD_BIT(channel);
+      *reg = channel;
+      return HK_TERM_OK;
+   }
+   if (nir_scalar_is_const(s) || nir_scalar_is_intrinsic(s))
+      return hk_position_word(b, s, reg);
+   if (!nir_scalar_is_alu(s))
+      return HK_TERM_OP;
+   for (unsigned i = 0; i < prog->count; ++i) {
+      if (nir_scalar_equal(s, b->defs[i])) {
+         *reg = HK_POS_FIRST_OP + i;
+         return HK_TERM_OK;
+      }
+   }
+   if (!depth)
+      return HK_TERM_DEPTH;
+
+   const nir_op op = nir_scalar_alu_op(s);
+   enum hk_position_op code;
+   switch (op) {
+   case nir_op_fneg: code = HK_POS_NEG; break;
+   case nir_op_fabs: code = HK_POS_ABS; break;
+   case nir_op_fsat: code = HK_POS_SAT; break;
+   case nir_op_fadd: code = HK_POS_ADD; break;
+   case nir_op_fsub: code = HK_POS_SUB; break;
+   case nir_op_fmul: code = HK_POS_MUL; break;
+   case nir_op_ffma:
+   case nir_op_ffma_weak: code = HK_POS_FMA; break;
+   case nir_op_fmin: code = HK_POS_MIN; break;
+   case nir_op_fmax: code = HK_POS_MAX; break;
+   case nir_op_fdiv: code = HK_POS_DIV; break;
+   case nir_op_frcp: code = HK_POS_RCP; break;
+   case nir_op_fdot2:
+   case nir_op_fdot3:
+   case nir_op_fdot4: code = HK_POS_MUL; break;
+   default: return HK_TERM_OP;
    }
 
-   bool limit_w = is_op(raw, nir_op_fmin);
-   if (limit_w) {
-      nir_scalar a = nir_scalar_chase_alu_src(raw, 0);
-      nir_scalar b = nir_scalar_chase_alu_src(raw, 1);
-      if (!nir_scalar_equal(a, w) && !nir_scalar_equal(b, w))
-         return HK_VS_Z_NONE;
-      raw = nir_scalar_equal(a, w) ? b : a;
+   /* Expand a dot product to MUL followed by FMAs. Only the last register
+    * corresponds to the original SSA definition. */
+   const unsigned lanes = MAX2(1, nir_op_infos[op].input_sizes[0]);
+   uint8_t src[3] = {0};
+   for (unsigned lane = 0; lane < lanes; ++lane) {
+      for (unsigned i = 0; i < nir_op_infos[op].num_inputs; ++i) {
+         const nir_alu_src *in = &nir_scalar_as_alu(s)->src[i];
+         nir_scalar child = nir_scalar_resolved(in->src.ssa,
+                                               in->swizzle[lanes > 1 ? lane : s.comp]);
+         enum hk_position_term_miss miss = hk_position_emit(b, child, depth - 1,
+                                                          &src[i]);
+         if (miss)
+            return miss;
+      }
+      if (prog->count == HK_POS_OPS)
+         return HK_TERM_LIMIT;
+      unsigned i = prog->count++;
+      prog->ops[i] = (struct hk_position_instr){
+         lane ? HK_POS_FMA : code, src[0], src[1], src[2],
+      };
+      *reg = HK_POS_FIRST_OP + i;
+      src[2] = *reg;
    }
-   if (!is_op(raw, nir_op_fmax))
-      return HK_VS_Z_NONE;
-
-   nir_scalar a = nir_scalar_chase_alu_src(raw, 0);
-   nir_scalar b = nir_scalar_chase_alu_src(raw, 1);
-   if (!nir_scalar_is_zero(a) && !nir_scalar_is_zero(b))
-      return HK_VS_Z_NONE;
-   *z = nir_scalar_is_zero(a) ? b : a;
-   return limit_w ? HK_VS_Z_ZERO_W : HK_VS_Z_ZERO;
+   b->defs[prog->count - 1] = s;
+   return HK_TERM_OK;
 }
 
 static struct hk_vs_position
@@ -16946,27 +16775,32 @@ hk_vs_match_position_ex(nir_shader *s, struct hk_vs_position_note *note)
          return hk_position_miss(note, HK_POS_MISSING, pos);
    }
 
-   struct hk_vs_position p = {.z_clamp = hk_position_z_clamp(&pos[2], pos[3])};
-   unsigned channel;
-   bool negative = false;
-   int attr = hk_position_input(hk_position_sign(pos[0], &negative), &channel);
-   if (attr >= 0)
-      p.attrib = attr;
-   for (unsigned c = 0; attr >= 0 && c < 4; ++c) {
-      negative = false;
-      nir_scalar input = hk_position_sign(pos[c], &negative);
-      if (hk_position_input(input, &channel) != attr || channel != c)
-         break;
-      p.negate |= negative << (4 * c);
-      ++p.components;
+   struct hk_vs_position p = {0};
+   struct hk_position_builder b = {.position = &p, .note = note};
+   for (unsigned r = 0; r < 4; ++r) {
+      enum hk_position_term_miss miss =
+         hk_position_emit(&b, pos[r], HK_POS_OPS, &p.program.output[r]);
+      if (miss) {
+         if (note) {
+            note->term_miss = miss;
+            note->term_row = r;
+         }
+         return hk_position_miss(note, miss == HK_TERM_UBO ? HK_POS_COEFFICIENT
+                                                           : HK_POS_TERMS, pos);
+      }
    }
-   if (p.components < 2 || (p.components == 2 && !nir_scalar_is_zero(pos[2])) ||
-       (p.components < 4 && (!nir_scalar_is_const(pos[3]) ||
-                             nir_scalar_as_float(pos[3]) != 1.0))) {
-      p = (struct hk_vs_position){.z_clamp = p.z_clamp};
-      enum hk_vs_position_miss why = hk_position_matrix(pos, &p, note);
-      return why ? hk_position_miss(note, why, pos) : p;
+   if ((b.inputs & 3) != 3) {
+      if (note)
+         note->term_miss = HK_TERM_NO_ATTR;
+      return hk_position_miss(note, HK_POS_TERMS, pos);
    }
+   p.components = util_last_bit(b.inputs);
+   for (unsigned j = 0; j < HK_POS_UBOS; ++j) {
+      u_foreach_bit64(i, p.program.loads[j])
+         p.program.word[i] -= p.ubos[j].offset;
+   }
+   if (note)
+      note->coeff_op = 0;
    return p;
 }
 
@@ -24480,11 +24314,14 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          shader->info.vs.position = vs_cover.position;
          shader->info.vs.note = vs_cover.note;
          struct hk_vs_position *pos = &shader->info.vs.position;
-         if (pos->matrix && pos->set < info->set_layout_count &&
-             info->set_layouts[pos->set])
-            pos->push_ubo = hk_cover_push_ubo(
-               vk_to_hk_descriptor_set_layout(info->set_layouts[pos->set]),
-               pos->binding);
+         for (unsigned j = 0; j < HK_POS_UBOS; ++j) {
+            struct hk_position_ubo *ubo = &pos->ubos[j];
+            if (pos->program.loads[j] && ubo->set < info->set_layout_count &&
+                info->set_layouts[ubo->set])
+               ubo->push_ubo = hk_cover_push_ubo(
+                  vk_to_hk_descriptor_set_layout(info->set_layouts[ubo->set]),
+                  ubo->binding);
+         }
          if (hw && may_need_compute && !sw_variant) {
             sw_variant = hk_vertex_scratch_needs_compute(&dev->dev, shader);
             if (!sw_variant) {
