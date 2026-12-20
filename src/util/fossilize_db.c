@@ -122,7 +122,8 @@ create_foz_db_filenames(const char *cache_path,
 /* This looks at stuff that was added to the index since the last time we looked at it. This is safe
  * to do without locking the file as we assume the file is append only */
 static bool
-update_foz_index(struct foz_db *foz_db, FILE *db_idx, unsigned file_idx)
+update_foz_index(struct foz_db *foz_db, FILE *db_idx, unsigned file_idx,
+                 bool repair_torn)
 {
    off_t current = ftello(db_idx);
    if (current < 0 || fseeko(db_idx, 0, SEEK_END) != 0)
@@ -197,8 +198,17 @@ update_foz_index(struct foz_db *foz_db, FILE *db_idx, unsigned file_idx)
       _mesa_hash_table_u64_insert(foz_db->index_db, key, entry);
    }
 
-   return fseeko(db_idx, (off_t)parsed_offset, SEEK_SET) == 0 &&
-          parsed_offset == len;
+   if (parsed_offset != len) {
+      if (!repair_torn || parsed_offset < FOZ_REF_MAGIC_SIZE) {
+         fseeko(db_idx, (off_t)parsed_offset, SEEK_SET);
+         return false;
+      }
+      fflush(db_idx);
+      clearerr(db_idx);
+      if (ftruncate(fileno(db_idx), (off_t)parsed_offset) != 0)
+         return false;
+   }
+   return fseeko(db_idx, (off_t)parsed_offset, SEEK_SET) == 0;
 }
 
 /* exclusive flock with timeout. timeout is in nanoseconds */
@@ -284,10 +294,10 @@ load_foz_dbs(struct foz_db *foz_db, FILE *db_idx, uint8_t file_idx,
     * the foz_db hash table requires locking to prevent racing between this
     * updated thread loading DBs at runtime and cache entry read/writes. */
       simple_mtx_lock(&foz_db->mtx);
-      update_foz_index(foz_db, db_idx, file_idx);
+      update_foz_index(foz_db, db_idx, file_idx, false);
       simple_mtx_unlock(&foz_db->mtx);
    } else {
-      update_foz_index(foz_db, db_idx, file_idx);
+      update_foz_index(foz_db, db_idx, file_idx, false);
    }
 
    foz_db->alive = true;
@@ -616,7 +626,7 @@ foz_read_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
    struct foz_db_entry *entry =
       _mesa_hash_table_u64_search(foz_db->index_db, hash);
    if (!entry && foz_db->db_idx) {
-      update_foz_index(foz_db, foz_db->db_idx, 0);
+      update_foz_index(foz_db, foz_db->db_idx, 0, false);
       entry = _mesa_hash_table_u64_search(foz_db->index_db, hash);
    }
    if (!entry) {
@@ -707,9 +717,10 @@ foz_write_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
 
    FILE *file = foz_db->file[0];
    FILE *idx = foz_db->db_idx;
-   /* Readers can use a complete prefix. Writers must never append behind
-    * a torn index record, where no reader would find the new entries. */
-   if (!update_foz_index(foz_db, idx, 0) ||
+   /* Readers can use a complete prefix. Under the exclusive writer lock,
+    * truncate any torn index tail back to the last complete record before
+    * appending new entries. */
+   if (!update_foz_index(foz_db, idx, 0, true) ||
        _mesa_hash_table_u64_search(foz_db->index_db, hash))
       goto fail;
 

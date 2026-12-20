@@ -24,7 +24,7 @@ def check(root):
         return output.read_bytes()
 
     base = identity()
-    for name in ('queue', 'cmd_buffer', 'wsi', 'device_memory', 'physical_device'):
+    for name in ('queue', 'cmd_buffer', 'wsi', 'device_memory'):
         (root / f'src/aurora/vulkan/hk_{name}.c').write_bytes(b'runtime')
     assert identity() == base
     assert identity('arm') != base
@@ -37,6 +37,7 @@ def check(root):
                  'aurora/vulkan/hk_nir_lower_descriptors.c',
                  'aurora/vulkan/hk_descriptor_set_layout.c',
                  'aurora/vulkan/hk_cmd_draw.c', 'aurora/vulkan/hk_cmd_buffer.h',
+                 'aurora/vulkan/hk_physical_device.c',
                  'aurora/vulkan/hk_ray_tracing_pipeline.c', 'util/blob.c',
                  'vulkan/runtime/vk_pipeline_cache.c', 'vulkan/runtime/vk_shader.c'):
         path = root / 'src' / name

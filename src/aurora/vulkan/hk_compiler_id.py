@@ -13,8 +13,7 @@ import sys
 # persists prologs/epilogs, and hk_ray_tracing_pipeline.c writes pipeline
 # binaries. Exclusions apply only to implementations, never shared headers.
 RUNTIME_ONLY = {
-    'hk_cmd_buffer.c', 'hk_device_memory.c', 'hk_physical_device.c',
-    'hk_queue.c', 'hk_wsi.c',
+    'hk_cmd_buffer.c', 'hk_device_memory.c', 'hk_queue.c', 'hk_wsi.c',
 }
 
 # Include shared serializers (NIR, Vulkan pipeline/shader objects, util blobs),

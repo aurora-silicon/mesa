@@ -880,6 +880,49 @@ TEST_F(Cache, SingleFileShortWrite)
 }
 #endif
 
+#if defined(ENABLE_SHADER_CACHE) && defined(FOZ_DB_UTIL) && defined(__linux__)
+TEST_F(Cache, SingleFileTornIndexRecovery)
+{
+   os_set_option("MESA_SHADER_CACHE_DIR", CACHE_TEST_TMP, true);
+   os_set_option("MESA_SHADER_CACHE_DISABLE", "false", true);
+   os_set_option("MESA_DISK_CACHE_SINGLE_FILE", "true", true);
+
+   struct disk_cache *cache =
+      disk_cache_create("test", "make_check_uncompressed", 0);
+   ASSERT_NE(cache, nullptr);
+   ASSERT_EQ(cache->type, DISK_CACHE_SINGLE_FILE);
+
+   cache_key key1 = {1}, key2 = {2};
+   char payload[64] = {42};
+   disk_cache_put(cache, key1, payload, sizeof(payload), nullptr);
+   disk_cache_wait_for_idle(cache);
+
+   /* Append a torn trailing index record directly to db_idx before reopening. */
+   FILE *idx = cache->foz_db.db_idx;
+   ASSERT_EQ(fseeko(idx, 0, SEEK_END), 0);
+   const char torn[7] = {1, 2, 3, 4, 5, 6, 7};
+   ASSERT_EQ(fwrite(torn, 1, sizeof(torn), idx), sizeof(torn));
+   ASSERT_EQ(fflush(idx), 0);
+   disk_cache_destroy(cache);
+
+   cache = disk_cache_create("test", "make_check_uncompressed", 0);
+   ASSERT_NE(cache, nullptr);
+   ASSERT_TRUE(does_cache_contain(cache, key1));
+   disk_cache_put(cache, key2, payload, sizeof(payload), nullptr);
+   disk_cache_wait_for_idle(cache);
+   disk_cache_destroy(cache);
+
+   cache = disk_cache_create("test", "make_check_uncompressed", 0);
+   ASSERT_NE(cache, nullptr);
+   EXPECT_TRUE(does_cache_contain(cache, key1));
+   EXPECT_TRUE(does_cache_contain(cache, key2));
+   disk_cache_destroy(cache);
+
+   os_set_option("MESA_DISK_CACHE_SINGLE_FILE", "false", true);
+   EXPECT_EQ(rmrf_local(CACHE_TEST_TMP), 0);
+}
+#endif
+
 TEST_F(Cache, Database)
 {
    const char *driver_id = "make_check_uncompressed";

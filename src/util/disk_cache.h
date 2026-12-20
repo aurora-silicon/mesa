@@ -285,6 +285,13 @@ disk_cache_create(const char *gpu_name, const char *timestamp,
 }
 
 static inline struct disk_cache *
+disk_cache_create_with_default_size(const char *gpu_name, const char *driver_id,
+                                    uint64_t driver_flags, uint64_t default_size)
+{
+   return NULL;
+}
+
+static inline struct disk_cache *
 disk_cache_create_custom(const char *gpu_name, const char *driver_id,
                          uint64_t driver_flags, const char *cache_dir_name,
                          uint32_t max_size)
