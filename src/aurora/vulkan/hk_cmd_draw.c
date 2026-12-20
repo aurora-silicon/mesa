@@ -4601,9 +4601,15 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          covered |= BITFIELD_BIT(i);
    }
    if (buffered) {
-      if (covered && hk_cover_record(cmd, &cs->cover_draw, vs->info.vs.position,
-                                     draw, shape, required))
-         cs->cover_draw.mask = covered;
+      if (covered) {
+         const char *miss = hk_cover_record(cmd, &cs->cover_draw,
+                                            vs->info.vs.position, draw,
+                                            shape, required);
+         if (!miss)
+            cs->cover_draw.mask = covered;
+         else if (unlikely(dev->frame_anatomy))
+            cs->anatomy_cover_miss = miss;
+      }
       return;
    }
    render->color_covered = covered;

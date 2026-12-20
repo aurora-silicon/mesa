@@ -1295,6 +1295,8 @@ get_storage_buffer_address(const VkDescriptorBufferInfo *const info,
       };
    }
 
+   if (!read_only)
+      hk_cover_buffer_write(buffer);
    const uint64_t avail = buffer->vk.size - info->offset;
    const uint64_t range =
       info->range == VK_WHOLE_SIZE ? avail : MIN2(info->range, avail);

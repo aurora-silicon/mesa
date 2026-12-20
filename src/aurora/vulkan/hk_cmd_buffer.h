@@ -3220,6 +3220,7 @@ struct hk_cs {
    uint8_t anatomy_covered;
    /* Optional alternative to cr.bg.main, selected separately on each submit. */
    struct hk_cover_draw cover_draw;
+   const char *anatomy_cover_miss;
    /* Frame anatomy profiler only, M5: draws by the latched fragment pass type
     * (opaque, translucent, punch-through, translucent punch-through), and
     * draws with triangle merging disabled, with depth writes, and with a

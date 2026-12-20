@@ -864,6 +864,55 @@ unsupported:
       };
 }
 
+/* One tree entry per allocation, even if multiple threads bind subranges.
+ * The existing live buffer list supplies exact VkBuffer bounds at draw time.
+ * Never infer cleanliness from destroying an alias or remapping a slab. */
+static void
+hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
+                          struct hk_device_memory *mem, uint64_t offset)
+{
+   const VkBufferUsageFlags2 inputs = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+   const VkBufferUsageFlags2 allowed = inputs | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+   const VkBufferUsageFlags2 usage = buffer->vk.usage;
+   /* Storage descriptors written by the API are tracked at creation, before
+    * copies, pushes or late updates can expose them. Descriptor buffers and
+    * AS scratch can bypass those writes entirely. */
+   if (!buffer->va_bind_tracked || buffer->vk.create_flags ||
+       !usage || (usage & ~allowed) ||
+       ((usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) &&
+        (dev->vk.enabled_features.descriptorBuffer ||
+         dev->vk.enabled_features.accelerationStructure)) ||
+       !mem->bo || !mem->bo->va || !mem->vk.size ||
+       mem->vk.size > mem->bo->size || offset > mem->vk.size ||
+       buffer->vk.size > mem->vk.size - offset ||
+       hk_device_memory_addr(mem) > UINT64_MAX - mem->vk.size) {
+      hk_cover_note_write(mem);
+      return;
+   }
+   if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)
+      p_atomic_set(&mem->cover_bda, true);
+   if (!(usage & inputs) || !dev->dev.ops.bo_mmap_independent)
+      return;
+
+   const struct hk_physical_device *pdev = hk_device_physical(dev);
+   if (!pdev || mem->vk.memory_type_index >= pdev->mem_type_count ||
+       !hk_cover_input_allowed(mem,
+          pdev->mem_types[mem->vk.memory_type_index].propertyFlags))
+      return;
+
+   simple_mtx_lock(&dev->image_va_binds_lock);
+   if (!mem->cover_size) {
+      mem->cover_size = mem->vk.size;
+      rb_tree_insert(&dev->cover_inputs, &mem->cover_node, hk_cover_input_order);
+   }
+   simple_mtx_unlock(&dev->image_va_binds_lock);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
                      const VkBindBufferMemoryInfo *pBindInfos)
@@ -877,6 +926,8 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          hk_sync_note_buffer_bind(dev, mem, buffer->vk.usage);
          hk_sync_note_buffer_va_bind(dev, buffer, mem,
                                      pBindInfos[i].memoryOffset);
+
+         hk_cover_note_buffer_bind(dev, buffer, mem, pBindInfos[i].memoryOffset);
 
          if (mem->alias_fd) {
             buffer->alias_fd = true;
@@ -986,25 +1037,6 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
             agx_aurora_cache_mapping(dev->dev.aurora_v2, mem->bo->flags);
          if (!(mem->bo->flags &
                (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))) {
-            if (mem->dedicated_buffer == hk_buffer_to_handle(buffer) &&
-                !pBindInfos[i].memoryOffset && !buffer->vk.create_flags &&
-                buffer->vk.size && buffer->vk.size <= mem->vk.size &&
-                buffer->vk.size <= mem->bo->size &&
-                dev->dev.ops.bo_mmap_independent) {
-               const struct hk_physical_device *pdev = hk_device_physical(dev);
-               if (mem->vk.memory_type_index < pdev->mem_type_count &&
-                   hk_cover_input_allowed(
-                      mem, pdev->mem_types[mem->vk.memory_type_index].propertyFlags,
-                      buffer->vk.usage)) {
-                  mem->cover_size = buffer->vk.size;
-                  mem->cover_usage = buffer->vk.usage;
-                  simple_mtx_lock(&dev->image_va_binds_lock);
-                  rb_tree_insert(&dev->cover_inputs, &mem->cover_node,
-                                 hk_cover_input_order);
-                  simple_mtx_unlock(&dev->image_va_binds_lock);
-               }
-            }
-
             buffer->storage_backing_handle = mem->bo->handle;
             buffer->storage_backing_offset = pBindInfos[i].memoryOffset;
             VK_FROM_HANDLE(hk_device, dev_bind, device);

@@ -24064,6 +24064,24 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          shader->info.vs.covers_clip_mask = vs_cover.mask;
          shader->info.vs.covers_clip_winding = vs_cover.winding;
          shader->info.vs.position = vs_cover.position;
+         /* The application's push layout need not survive recording. Keep
+          * the exact offset the shader was compiled to read, never a pointer. */
+         struct hk_vs_position *pos = &shader->info.vs.position;
+         if (pos->matrix && pos->set < info->set_layout_count &&
+             info->set_layouts[pos->set]) {
+            const struct hk_descriptor_set_layout *layout =
+               vk_to_hk_descriptor_set_layout(info->set_layouts[pos->set]);
+            if ((layout->vk.flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) &&
+                pos->binding < layout->binding_count) {
+               const struct hk_descriptor_set_binding_layout *b =
+                  &layout->binding[pos->binding];
+               if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+                   b->array_size == 1 && !b->flags &&
+                   b->stride == sizeof(struct hk_buffer_address) &&
+                   b->offset < UINT16_MAX)
+                  pos->push_ubo = b->offset + 1;
+            }
+         }
          if (hw && may_need_compute && !sw_variant) {
             sw_variant = hk_vertex_scratch_needs_compute(&dev->dev, shader);
             if (!sw_variant) {
@@ -26114,6 +26132,44 @@ hk_create_folded_passthrough_gs(struct hk_device *dev,
    return VK_SUCCESS;
 }
 
+/* PhysicalStorageBuffer pointers are global derefs in Vulkan NIR. Treat
+ * even reads through them as unknown, and reject already explicit global
+ * stores and atomics. Inspect every function before descriptor lowering. */
+static bool
+hk_cover_no_physical(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_deref &&
+                nir_deref_mode_may_be(nir_instr_as_deref(instr),
+                                      nir_var_mem_global))
+               return false;
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (!nir_intrinsic_writes_external_memory(intr))
+               continue;
+            switch (intr->intrinsic) {
+            case nir_intrinsic_store_deref:
+            case nir_intrinsic_deref_atomic:
+            case nir_intrinsic_deref_atomic_swap:
+            case nir_intrinsic_store_ssbo:
+            case nir_intrinsic_ssbo_atomic:
+            case nir_intrinsic_ssbo_atomic_swap:
+            case nir_intrinsic_image_deref_store:
+            case nir_intrinsic_image_deref_atomic:
+            case nir_intrinsic_image_deref_atomic_swap:
+               break;
+            default:
+               return false;
+            }
+         }
+      }
+   }
+   return true;
+}
+
 static VkResult
 hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                    struct vk_shader_compile_info *infos,
@@ -26148,6 +26204,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    struct hk_local_read_info lr_infos[shader_count];
    bool has_ias[shader_count];
    struct hk_vs_cover_info vs_covers[shader_count];
+   bool cover_no_physical[shader_count];
    bool vs_reads_external_memory[shader_count];
    bool vs_reads_ubo[shader_count];
    struct hk_byte_stencil_candidate bs_cands[shader_count];
@@ -26189,6 +26246,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    memset(can_post_lower, 0, sizeof(can_post_lower));
    for (uint32_t i = 0; i < shader_count; i++) {
       vs_covers[i] = (struct hk_vs_cover_info){0};
+      cover_no_physical[i] = hk_cover_no_physical(infos[i].nir);
       vs_reads_external_memory[i] = true;
       vs_reads_ubo[i] = true;
    }
@@ -26931,6 +26989,9 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 
          return result;
       }
+      struct hk_api_shader *api =
+         container_of(shaders_out[i], struct hk_api_shader, vk);
+      api->cover_no_physical = cover_no_physical[i];
    }
 
    if (identity_copy4) {
@@ -28611,6 +28672,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
             p_atomic_inc_return(&dev->fs2cs.next_shader_id);
       }
    }
+   obj->cover_no_physical = blob_read_uint8(blob) == 1;
    cache_key tier1_key;
    if (has_tier1_cache_key) {
       blob_copy_bytes(blob, tier1_key, sizeof(tier1_key));
@@ -28984,6 +29046,7 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
 
    obj->is_passthrough = src_obj->is_passthrough;
    obj->folded_passthrough_gs = src_obj->folded_passthrough_gs;
+   obj->cover_no_physical = src_obj->cover_no_physical;
    obj->g17p_sample_variants = src_obj->g17p_sample_variants;
    obj->any_variant_combined_sampler =
       p_atomic_read_relaxed(&src_obj->any_variant_combined_sampler);
@@ -29788,6 +29851,7 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
       }
    }
 
+   blob_write_uint8(blob, obj->cover_no_physical);
    if (has_tier1_key)
       blob_write_bytes(blob, obj->tier1_cache_key,
                        sizeof(obj->tier1_cache_key));

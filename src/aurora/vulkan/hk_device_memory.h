@@ -86,7 +86,9 @@ struct hk_device_memory {
 
    struct rb_node cover_node;
    uint64_t cover_size;
-   uint32_t cover_usage;
+   /* Sticky across all buffer lifetimes on this allocation. */
+   bool cover_gpu_written;
+   bool cover_bda;
    bool cover_mapped; /* Atomic. The application mapping itself can move. */
 
    /* Atomic flags tracking whether an image or buffer has ever been bound to
@@ -150,24 +152,29 @@ hk_device_memory_addr(const struct hk_device_memory *mem)
    return mem->bo->va->addr;
 }
 
-/* Only private, dedicated allocations can rule out a writable alias even
- * after recording. A usage allowlist excludes all transfer, storage, query,
- * XFB, device-address and future write paths, across all queues. */
+/* Only the WC and CPU-writeback memory types are coherent. GPU_CACHED
+ * denotes the private, non-host-visible PTE mode (hk_MapMemory2KHR). */
 static inline bool
 hk_cover_input_allowed(const struct hk_device_memory *mem,
-                       VkMemoryPropertyFlags flags, VkBufferUsageFlags2 usage)
+                       VkMemoryPropertyFlags flags)
 {
    const VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-   const VkBufferUsageFlags2 allowed = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-   return usage && !(usage & ~allowed) && (flags & coherent) == coherent &&
-          mem->dedicated_buffer && !mem->vk.alloc_flags &&
+   return (flags & coherent) == coherent &&
+          !(mem->vk.alloc_flags & ~(VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT |
+                                   VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)) &&
           !mem->vk.import_handle_type && !mem->vk.export_handle_types &&
           !mem->vk.host_ptr && !mem->alias_fd && !mem->alias_import &&
+          !mem->host_alias_tracked &&
           !(mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR |
                               AGX_BO_GPU_CACHED | AGX_BO_READONLY));
+}
+
+static inline void
+hk_cover_note_write(struct hk_device_memory *mem)
+{
+   if (mem && !p_atomic_read(&mem->cover_gpu_written))
+      p_atomic_set(&mem->cover_gpu_written, true);
 }
 
 static inline int

@@ -3,63 +3,138 @@
  */
 #pragma once
 
+#include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include <math.h>
 
 /* This reference is valid for the lifetime of a submitted draw, just like
  * its GPU address. Do not sample application bytes during recording. */
-static inline bool
-hk_cover_bind(struct hk_device *dev, struct hk_cover_input *input,
-              struct hk_addr_range range, uint32_t usage)
+static inline const char *
+hk_cover_input_miss(const struct hk_device_memory *mem)
 {
-   *input = (struct hk_cover_input){0};
-   if (!range.range || range.range > INT32_MAX)
-      return false;
+   if (p_atomic_read(&mem->cover_gpu_written) ||
+       p_atomic_read(&mem->has_image_binding))
+      return "gpu_written";
+   if (p_atomic_read(&mem->cover_bda)) {
+      const struct hk_device *dev = (const struct hk_device *)mem->vk.base.device;
+      if (!dev || p_atomic_read(&dev->cover_physical_writes))
+         return "bda";
+   }
+   return NULL;
+}
 
+/* For a dynamic descriptor, require the original address and the entire
+ * offset-adjusted range to lie in the same live binding. A neighbouring
+ * buffer in the same slab must never extend the descriptor's bounds. */
+static inline const char *
+hk_cover_bind(struct hk_device *dev, struct hk_cover_input *input,
+              struct hk_addr_range range, uint32_t usage, uint64_t original)
+{
+   if (!range.range || range.range > INT32_MAX || original > range.addr ||
+       range.addr > UINT64_MAX - range.range)
+      return "bounds";
+
+   const char *miss = "memory";
    simple_mtx_lock(&dev->image_va_binds_lock);
-   struct rb_node *node = rb_tree_search(&dev->cover_inputs, &range.addr,
+   struct rb_node *node = rb_tree_search(&dev->cover_inputs, &original,
                                          hk_cover_input_compare);
    if (node) {
       struct hk_device_memory *mem =
          rb_node_data(struct hk_device_memory, node, cover_node);
-      uint64_t offset = range.addr - hk_device_memory_addr(mem);
-      if ((mem->cover_usage & usage) && range.range <= mem->cover_size - offset)
-         *input = (struct hk_cover_input){mem, offset, range.range};
+      const uint64_t base = hk_device_memory_addr(mem);
+      const uint64_t offset = range.addr - base;
+      miss = hk_cover_input_miss(mem);
+      if (!miss) {
+         miss = "bounds";
+         list_for_each_entry(struct hk_buffer, buf, &mem->buffer_va_binds,
+                             va_bind_link) {
+            if (original - base < buf->va_bind_lo ||
+                offset >= buf->va_bind_hi ||
+                range.range > buf->va_bind_hi - offset)
+               continue;
+            if (!(buf->vk.usage & usage)) {
+               miss = "usage";
+               continue;
+            }
+            *input = (struct hk_cover_input){mem, offset, range.range};
+            miss = NULL;
+            break;
+         }
+      }
    }
    simple_mtx_unlock(&dev->image_va_binds_lock);
-   return input->mem != NULL;
+   return miss;
 }
 
-static inline bool
+static inline const char *
 hk_cover_bind_matrix(struct hk_device *dev, struct hk_cover_input *input,
                      const struct hk_descriptor_state *desc,
                      struct hk_vs_position p)
 {
-   if (p.set >= HK_MAX_SETS ||
-       ((desc->buffer_active | desc->push_active | desc->uab_sets_mask) &
-        BITFIELD_BIT(p.set)))
-      return false;
-   const struct hk_descriptor_set *set = desc->sets[p.set];
-   if (!set || !set->mapped_ptr || set->update_after_bind || !set->layout ||
-       set->layout->has_update_after_bind || p.binding >= set->layout->binding_count)
-      return false;
-   const struct hk_descriptor_set_binding_layout *b =
-      &set->layout->binding[p.binding];
+   if (p.set >= HK_MAX_SETS)
+      return "ubo_type";
+   const uint32_t bit = BITFIELD_BIT(p.set);
+   if ((desc->buffer_active | desc->uab_sets_mask) & bit)
+      return "ubo_mutable";
+
    struct hk_buffer_address addr;
-   if (b->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || b->array_size != 1 ||
-       b->flags || b->stride != sizeof(addr) || b->offset > set->size ||
-       sizeof(addr) > set->size - b->offset)
-      return false;
-   memcpy(&addr, (const uint8_t *)set->mapped_ptr + b->offset, sizeof(addr));
+   uint64_t original;
+   if (desc->push_active & bit) {
+      const struct hk_push_descriptor_set *push = desc->push[p.set];
+      if (!push || !p.push_ubo || push->size > sizeof(push->data))
+         return "ubo_type";
+      const uint32_t off = p.push_ubo - 1;
+      if (off > push->size || sizeof(addr) > push->size - off)
+         return "bounds";
+      memcpy(&addr, push->data + off, sizeof(addr));
+      original = addr.base_addr;
+   } else {
+      const struct hk_descriptor_set *set = desc->sets[p.set];
+      if (!set || set->update_after_bind || !set->layout ||
+          set->layout->has_update_after_bind ||
+          p.binding >= set->layout->binding_count)
+         return "ubo_type";
+      const struct hk_descriptor_set_binding_layout *b =
+         &set->layout->binding[p.binding];
+      if (b->array_size != 1 || b->flags)
+         return "ubo_type";
+      if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+         /* hk_bind_descriptor_sets already added the dynamic offset, on
+          * both the full bind and the offset-only fast path. */
+         const unsigned j = b->dynamic_buffer_index;
+         const unsigned slot = desc->root.set_dynamic_buffer_start[p.set] + j;
+         if (!(desc->dynbuf_valid_mask & bit) ||
+             j >= set->layout->vk.dynamic_descriptor_count ||
+             slot >= HK_MAX_DYNAMIC_BUFFERS || slot >= desc->dynamic_buffer_end)
+            return "bounds";
+         addr = desc->root.dynamic_buffers[slot];
+         original = set->dynamic_buffers[j].base_addr;
+         if (addr.base_addr < original || addr.base_addr - original > UINT32_MAX ||
+             addr.size != set->dynamic_buffers[j].size)
+            return "bounds";
+      } else {
+         if (b->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || !set->mapped_ptr ||
+             b->stride != sizeof(addr) || b->offset > set->size ||
+             sizeof(addr) > set->size - b->offset)
+            return "ubo_type";
+         memcpy(&addr, (const uint8_t *)set->mapped_ptr + b->offset, sizeof(addr));
+         original = addr.base_addr;
+      }
+   }
    if (addr.sparse_map_page || p.offset > addr.size || addr.size - p.offset < 64 ||
-       addr.base_addr > UINT64_MAX - p.offset || (addr.base_addr & 3))
-      return false;
-   return hk_cover_bind(dev, input,
-                        (struct hk_addr_range){addr.base_addr + p.offset, 64},
-                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+       (addr.base_addr & 3))
+      return "bounds";
+   const char *miss = hk_cover_bind(dev, input,
+      (struct hk_addr_range){addr.base_addr, addr.size},
+      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, original);
+   if (!miss) {
+      input->offset += p.offset;
+      input->size = 64;
+   }
+   return miss;
 }
 
-static inline bool
+static inline const char *
 hk_cover_record(struct hk_cmd_buffer *cmd, struct hk_cover_draw *out,
                 struct hk_vs_position p, struct agx_draw draw,
                 enum hk_vs_cover_shape shape, enum hk_vs_cover_winding required)
@@ -73,12 +148,12 @@ hk_cover_record(struct hk_cmd_buffer *cmd, struct hk_cover_draw *out,
        draw.b.count[0] != (shape == HK_VS_COVER_TRI3 ? 3 :
                            shape == HK_VS_COVER_QUAD6_LIST ? 6 : 4) ||
        !vi || p.attrib >= 32 || !(vi->attributes_valid & BITFIELD_BIT(p.attrib)))
-      return false;
+      return "vertex";
 
    struct vk_vertex_attribute_state a = vi->attributes[p.attrib];
    if (a.binding >= AGX_MAX_VBUFS || !(vi->bindings_valid & BITFIELD_BIT(a.binding)) ||
        vi->bindings[a.binding].input_rate != VK_VERTEX_INPUT_RATE_VERTEX)
-      return false;
+      return "vertex";
    const unsigned n = a.format == VK_FORMAT_R32G32_SFLOAT ? 2 :
                       a.format == VK_FORMAT_R32G32B32_SFLOAT ? 3 :
                       a.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 4 : 0;
@@ -86,34 +161,41 @@ hk_cover_record(struct hk_cmd_buffer *cmd, struct hk_cover_draw *out,
    struct hk_addr_range vb = gfx->vb[a.binding];
    if (!n || n < p.components || ((vb.addr | a.offset | stride) & 3) ||
        a.offset > stride || stride - a.offset < 4 * n || a.offset >= vb.range)
-      return false;
+      return "vertex";
 
    struct hk_cover_draw d = {
       .shape = shape, .required = required, .stride = stride, .offset = a.offset,
       .width = 4 * n, .components = p.components, .row_major = p.row_major,
       .count = draw.b.count[0], .first = draw.start,
    };
-   if (!hk_cover_bind(dev, &d.vertex, vb, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT))
-      return false;
+   const char *miss = hk_cover_bind(dev, &d.vertex, vb,
+                                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vb.addr);
+   if (miss)
+      return miss;
    if (draw.indexed) {
       if (dyn->ia.primitive_restart_enable ||
           (draw.index_size != AGX_INDEX_SIZE_U16 &&
            draw.index_size != AGX_INDEX_SIZE_U32))
-         return false;
+         return "vertex";
       d.index_size = agx_index_size_to_B(draw.index_size);
       d.bias = (int32_t)draw.index_bias;
       if ((draw.index_buffer & (d.index_size - 1)) ||
-          ((uint64_t)d.first + d.count) * d.index_size > draw.index_buffer_range_B ||
-          !hk_cover_bind(dev, &d.index,
-                         (struct hk_addr_range){draw.index_buffer,
-                                                draw.index_buffer_range_B},
-                         VK_BUFFER_USAGE_INDEX_BUFFER_BIT))
-         return false;
+          ((uint64_t)d.first + d.count) * d.index_size > draw.index_buffer_range_B)
+         return "bounds";
+      miss = hk_cover_bind(dev, &d.index,
+                           (struct hk_addr_range){draw.index_buffer,
+                                                  draw.index_buffer_range_B},
+                           VK_BUFFER_USAGE_INDEX_BUFFER_BIT, draw.index_buffer);
+      if (miss)
+         return miss;
    }
-   if (p.matrix && !hk_cover_bind_matrix(dev, &d.matrix, &gfx->descriptors, p))
-      return false;
+   if (p.matrix) {
+      miss = hk_cover_bind_matrix(dev, &d.matrix, &gfx->descriptors, p);
+      if (miss)
+         return miss;
+   }
    *out = d;
-   return true;
+   return NULL;
 }
 
 static inline const uint8_t *
@@ -154,14 +236,21 @@ hk_cover_transform(float dst[4], const float v[4], const float m[16],
    return true;
 }
 
-static inline bool
+static inline const char *
 hk_cover_evaluate(const struct hk_cover_draw *d)
 {
+   const char *miss = hk_cover_input_miss(d->vertex.mem);
+   if (!miss && d->index.mem)
+      miss = hk_cover_input_miss(d->index.mem);
+   if (!miss && d->matrix.mem)
+      miss = hk_cover_input_miss(d->matrix.mem);
+   if (miss)
+      return miss;
    const uint8_t *vb = hk_cover_map(d->vertex);
    const uint8_t *ib = hk_cover_map(d->index);
    const uint8_t *ub = hk_cover_map(d->matrix);
    if (!vb || (d->index_size && !ib) || (d->matrix.mem && !ub))
-      return false;
+      return "unmapped";
 
    float m[16] = {0};
    if (ub) {
@@ -182,32 +271,36 @@ hk_cover_evaluate(const struct hk_cover_draw *d)
          index = (int64_t)raw + d->bias;
       }
       if (index < 0 || index > INT32_MAX)
-         return false;
+         return "bounds";
       uint64_t off = d->offset + (uint64_t)index * d->stride;
       if (off > d->vertex.size || d->width > d->vertex.size - off)
-         return false;
+         return "bounds";
 
       float v[4] = {0, 0, 0, 1};
       memcpy(v, vb + off, 4 * d->components);
       if (ub) {
          if (!hk_cover_transform(pos[i], v, m, d->components, d->row_major))
-            return false;
+            return "transform";
       } else {
          memcpy(pos[i], v, sizeof(v));
       }
    }
 
    enum hk_vs_cover_winding winding;
-   return hk_vs_buffer_coverage(pos, d->shape, &winding) &&
-          (!d->required || d->required == winding);
+   if (!hk_vs_buffer_coverage(pos, d->shape, &winding))
+      return "coverage";
+   return d->required && d->required != winding ? "winding" : NULL;
 }
 
 static inline const struct hk_bg_eot *
-hk_cover_background(const struct hk_cs *cs, bool inputs_ready)
+hk_cover_background(const struct hk_cs *cs, bool inputs_ready, const char **miss)
 {
    const struct hk_cover_draw *d = &cs->cover_draw;
-   if (unlikely(d->bg.usc) && inputs_ready && !cs->m5_continued_pass &&
-       hk_cover_evaluate(d))
-      return &d->bg;
+   if (unlikely(d->bg.usc)) {
+      *miss = !inputs_ready ? "dependency" : cs->m5_continued_pass ? "continued"
+                                                               : hk_cover_evaluate(d);
+      if (!*miss)
+         return &d->bg;
+   }
    return &cs->cr.bg.main;
 }

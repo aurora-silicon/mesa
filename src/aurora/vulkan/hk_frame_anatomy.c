@@ -105,6 +105,7 @@ struct hk_frame_anatomy {
    /* Free-form notes written so far and dropped at the limit
     * (hk_frame_anatomy_note); the limit is HK_FRAME_ANATOMY_NOTES. */
    uint32_t notes, notes_dropped, note_limit;
+   bool cover_notes;
 
    /* HK_FRAME_ANATOMY_DUMP=<dir>: each sampled fragment program's binary is
     * written once to <dir>/fs-<hash>.bin. */
@@ -380,6 +381,9 @@ hk_frame_anatomy_init(struct hk_device *dev)
       brl_frame_anatomy_env("BRL_FRAME_ANATOMY_NOTES", "HK_FRAME_ANATOMY_NOTES"),
       HK_FA_NOTE_LIMIT);
    fa->note_limit = notes > 0 ? (uint32_t)MIN2(notes, INT32_MAX) : 0;
+   fa->cover_notes = notes > 0 &&
+      os_get_option(brl_frame_anatomy_env("BRL_FRAME_ANATOMY_NOTES",
+                                          "HK_FRAME_ANATOMY_NOTES")) != NULL;
 
    fa->merge_notes = debug_get_bool_option(
       brl_frame_anatomy_env("BRL_FRAME_ANATOMY_MERGE_NOTES",
@@ -721,7 +725,8 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                         struct hk_device *dev, const struct hk_cs *cs,
                         const struct hk_sync_resolved *sync,
                         struct drm_asahi_cmd_render *c, unsigned cmdbuf_index,
-                        unsigned command_index, size_t header_offset)
+                        unsigned command_index, size_t header_offset,
+                        const char *cover_miss)
 {
    struct hk_frame_anatomy *fa = dev->frame_anatomy;
    struct hk_frame_anatomy_rec *rec = hk_fa_new_rec(s, dev, 'R', header_offset);
@@ -786,6 +791,7 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                          c->bg.usc == (cs->cover_draw.bg.usc | 4);
    const struct hk_bg_eot *main_bg =
       buffered ? &cs->cover_draw.bg : &cs->cr.bg.main;
+   bool load_store = false;
    for (unsigned rt = 0; rt < HK_MAX_RTS; ++rt) {
       const enum pipe_format fmt = cs->tib.logical_format[rt];
       const uint8_t bg = main_bg->anatomy_ops[rt];
@@ -798,6 +804,7 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       HK_FA_APPEND(" rt%u=%s:", rt,
                    fmt == PIPE_FORMAT_NONE ? "none" : util_format_short_name(fmt));
       if (bg & HK_FA_OP_PRESENT) {
+         load_store |= HK_FA_OP_HW(bg) == 2 && HK_FA_OP_HW(eot) == 3;
          HK_FA_APPEND("%c%c:%c%c", hk_fa_hw_char(HK_FA_OP_HW(bg)),
                       hk_fa_hw_char(HK_FA_OP_HW(eot)),
                       load_c[HK_FA_OP_LOAD(bg)], store_c[HK_FA_OP_STORE(bg)]);
@@ -807,6 +814,17 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       HK_FA_APPEND(":%c%s",
                    (cs->cr.color_compressed_mask & BITFIELD_BIT(rt)) ? 'c' : 'u',
                    cs->tib.spilled[rt] ? "/spill" : "");
+   }
+
+   if (fa->cover_notes && load_store && cs->stats.cmds == 1 &&
+       cs->g17p_primitive_bound <= 2 && !buffered && !cs->anatomy_covered) {
+      const struct hk_shader *vs = cs->anatomy_vs[0].vs;
+      if (!cover_miss)
+         cover_miss = cs->anatomy_cover_miss;
+      if (!cover_miss && (!vs || (!vs->info.vs.position.components &&
+                                 !vs->info.vs.covers_clip_mask)))
+         cover_miss = "vs_pattern";
+      HK_FA_APPEND(" cover_miss=%s", cover_miss ? cover_miss : "draw_state");
    }
 
    if (cs->anatomy_area.extent.width)

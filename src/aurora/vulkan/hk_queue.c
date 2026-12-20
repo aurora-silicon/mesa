@@ -2141,6 +2141,7 @@ hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
       return;
    if (mem->alias_fd)
       hk_device_memory_promote_alias_fd(dev, mem);
+   hk_cover_note_write(mem);
    hk_sync_note_memory_va_alias_all(dev, mem);
    if (!dev->host_qcopy_enabled)
       return;
@@ -8250,8 +8251,9 @@ check_ts_aliases:
                                          cs->render_resources.size);
             }
             struct drm_asahi_cmd_render_with_prior cmd;
+            const char *cover_miss = NULL;
             const struct hk_bg_eot *bg =
-               hk_cover_background(cs, queue->cover_inputs_ready);
+               hk_cover_background(cs, queue->cover_inputs_ready, &cover_miss);
             if (!asahi_fill_vdm_command(dev, cs, bg, &cmd.legacy)) {
                hk_queue_reset_submit_payload(queue);
                if (unlikely(anatomy))
@@ -8423,7 +8425,7 @@ check_ts_aliases:
                cmd.legacy.flags |= DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS;
             if (unlikely(anatomy))
                hk_frame_anatomy_render(anatomy, dev, cs, sync, &cmd.legacy, i,
-                                       nr_vdm + nr_cdm, payload->size);
+                                       nr_vdm + nr_cdm, payload->size, cover_miss);
             header.size = hk_drm_render_command_size(
                agx_chip_agx3_path(dev->dev.chip),
                queue->sync.exact_prior);

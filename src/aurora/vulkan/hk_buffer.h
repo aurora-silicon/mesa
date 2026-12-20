@@ -82,6 +82,15 @@ struct hk_buffer {
    bool va_bind_tracked;
 };
 
+/* Tracked direct bindings keep their memory link until destruction/free.
+ * An untracked or alternate VA poisons the entire allocation at bind time. */
+static inline void
+hk_cover_buffer_write(const struct hk_buffer *buffer)
+{
+   if (buffer)
+      hk_cover_note_write(buffer->va_bind_mem);
+}
+
 static inline bool
 hk_buffer_qcopy_dst_mem_is_safe(const struct hk_buffer *buf)
 {
