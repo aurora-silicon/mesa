@@ -37,6 +37,34 @@ TEST(ShaderProfile, MatchModuleAndStage)
    ralloc_free(nir);
 }
 
+TEST(ShaderProfile, SkinnedShadowRequiresExactVertexModule)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "shadow");
+   nir_shader *nir = b.shader;
+   nir->info.internal = false;
+   static const uint8_t module[32] = {
+      0x74, 0x31, 0x58, 0x1b, 0x17, 0x9c, 0xec, 0x61,
+      0x23, 0x0c, 0x56, 0x54, 0x3f, 0x9f, 0x93, 0x55,
+      0xbd, 0x58, 0x9e, 0xe3, 0xea, 0x89, 0x84, 0xfd,
+      0x10, 0xb5, 0xa8, 0x8e, 0xc5, 0x65, 0x55, 0x57,
+   };
+   memcpy(nir->info.source_blake3, module, sizeof(module));
+   const auto *profile = agx_shader_profile(nir);
+   EXPECT_EQ(profile->kind, AGX_PROFILE_SHADOW);
+   EXPECT_TRUE(profile->skin_shadow);
+   EXPECT_TRUE(profile->keep_order);
+   EXPECT_TRUE(profile->guard_descriptor);
+   EXPECT_FALSE(profile->volume_shadow);
+
+   nir->info.stage = MESA_SHADER_FRAGMENT;
+   EXPECT_EQ(agx_shader_profile(nir)->kind, AGX_PROFILE_DEFAULT);
+   nir->info.stage = MESA_SHADER_VERTEX;
+   ((uint8_t *)nir->info.source_blake3)[31] ^= 1;
+   EXPECT_EQ(agx_shader_profile(nir)->kind, AGX_PROFILE_DEFAULT);
+   ralloc_free(nir);
+}
+
 TEST(ShaderProfile, FogRecordReverseOrder)
 {
    for (bool vol : {false, true}) {

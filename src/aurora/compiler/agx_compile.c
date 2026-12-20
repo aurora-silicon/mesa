@@ -21792,7 +21792,9 @@ after_pre_ilp:
    if (!ctx->is_preamble && !key->is_helper &&
        key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d) {
       const struct agx_shader_profile *profile = agx_shader_profile(nir);
-      if (profile->special || profile->kind == AGX_PROFILE_TRANSPARENT)
+      if (profile->kind == AGX_PROFILE_SHADOW || profile->special ||
+          profile->sample_fill ||
+          profile->kind == AGX_PROFILE_TRANSPARENT)
          agx_schedule_profile(ctx, profile);
       bool ray =
          profile->kind == AGX_PROFILE_RAY3 || profile->kind == AGX_PROFILE_RAY4;
@@ -27557,6 +27559,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    bool selected_split_remat = false;
    unsigned selected_sampled_cap = AGX_SAMPLED_CAP_DENSE;
    unsigned hoist_window = m5_hoist ? AGX_HOIST_WINDOW : 0;
+   if (m5_main && nir->info.stage == MESA_SHADER_VERTEX &&
+       agx_shader_profile(nir)->skin_shadow)
+      hoist_window = 0;
    unsigned selected_hoist_ra_cap = 0;
    unsigned hoist_max_dist = 0;
    unsigned selected_budget = rt_budget;
@@ -28097,15 +28102,17 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
        */
       for (unsigned li = 0; li <= ARRAY_SIZE(vs_ladder); ++li) {
          const bool split = li == ARRAY_SIZE(vs_ladder);
+         const bool volume = split && m5_main && agx_shader_profile(nir)->volume_shadow;
          const unsigned w = split ? hoist_window : vs_ladder[li];
          const bool capped = !split && w == AGX_HOIST_WINDOW;
-         const unsigned target = split ? agx3c_vertex_remat_target(out) : 0;
+         const unsigned target =
+            volume ? 160 : split ? agx3c_vertex_remat_target(out) : 0;
          const unsigned cap =
             split ? selected_hoist_ra_cap : (capped ? AGX_HOIST_RA_CAP_TIER : 0);
          const unsigned cur_threads =
             agx_occupancy_for_register_count(out->nr_gprs).max_threads;
          if (split) {
-            if (!m5_main || !winner.vs.count || !target ||
+            if (!m5_main || (!volume && !winner.vs.count) || !target ||
                 out->stats.instrs > AGX_MAX_TRIAL_INSTRS ||
                 (agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL)))
                break;
@@ -28146,7 +28153,15 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                agx_occupancy_for_register_count(info.nr_gprs).max_threads;
             const unsigned cur_spills = agx_spill_ops(&out->stats);
             const unsigned trial_spills = agx_spill_ops(&info.stats);
-            if (split) {
+            if (volume) {
+               take_trial = !trial_spills && !agx_effective_scratch_B(&info) &&
+                            info.nr_gprs && info.nr_gprs <= target &&
+                            info.nr_gprs <= out->nr_gprs &&
+                            info.stats.native <= out->stats.native &&
+                            info.stats.staging_copies <= out->stats.staging_copies &&
+                            info.device_loads == out->device_loads &&
+                            info.stats.texture_operations == out->stats.texture_operations;
+            } else if (split) {
                take_trial =
                   trial_max_dist == hoist_max_dist &&
                   agx3c_vertex_remat_better(out, &info) &&
