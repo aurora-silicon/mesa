@@ -1114,9 +1114,60 @@ test_inline_push_bypass_lru_demote(void)
    printf("PASS test_inline_push_bypass_lru_demote\n");
 }
 
+/* Replay mesh, implicit object and task uploads at identical USC addresses.
+ * Compare the entire allocation, including untouched alignment gaps and slack.
+ */
+static void
+test_m5_mesh_upload_modes(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   f.dev.dev.chip = f.pdev.dev.chip = AGX_CHIP_G17S;
+   f.dev.dev.params.features |= DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2;
+   f.dev.dev.params.num_clusters_total = 2;
+   f.cmd.state.gfx.root = UINT64_C(0x60000000);
+   f.cmd.state.gfx.mesh.grid = UINT64_C(0x70000000);
+   f.obj_s.info.agx3_uses_root = true;
+
+   struct hk_uploader *usc = &f.cmd.uploader.usc;
+   usc->map = f.ioto_map;
+   usc->base = f.arena_va.addr;
+   usc->capacity = f.arena_va.size_B;
+   uint8_t reference[3 * AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
+   uint32_t extent = 0;
+   const enum hk_m5_mesh_upload_mode modes[] = {
+      HK_M5_MESH_STAGED, HK_M5_MESH_COMPARE, HK_M5_MESH_DIRECT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(modes); ++i) {
+      f.dev.m5_mesh_upload = modes[i];
+      usc->offset = 0;
+      memset(usc->map, 0xa5, usc->capacity);
+      CHECK(hk_upload_native_mesh_program(&f.cmd, &f.mesh_s, &f.mesh_linked,
+                                          false, false) == usc->base);
+      CHECK(hk_upload_native_mesh_program(&f.cmd, &f.obj_s, &f.obj_linked,
+                                          true, false));
+      CHECK(hk_upload_native_mesh_program(&f.cmd, &f.obj_s, &f.obj_linked,
+                                          true, true));
+      CHECK(!vk_command_buffer_has_error(&f.cmd.vk));
+      if (i == 0) {
+         extent = usc->offset;
+         CHECK(extent && extent <= sizeof(reference));
+         memcpy(reference, usc->map, extent);
+      } else {
+         CHECK(usc->offset == extent);
+         CHECK(memcmp(usc->map, reference, extent) == 0);
+      }
+      for (unsigned j = 0; j < ARRAY_SIZE(f.dev.m5_upload_checked); ++j)
+         CHECK(f.dev.m5_upload_checked[j] == (i != 0));
+      CHECK(f.dev.m5_upload_failed == 0);
+   }
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
+   test_m5_mesh_upload_modes();
    test_mesh_and_object_loader_caching();
    test_g17p_mesh_object_nir_fastpath();
    test_vdm_mesh_state_elision();

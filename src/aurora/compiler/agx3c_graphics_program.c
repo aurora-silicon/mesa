@@ -27,18 +27,27 @@ agx3_g17g_graphics_program_bound(
    return true;
 }
 
+struct g17g_mesh_upload {
+   void *dst;
+   size_t capacity;
+   size_t *written;
+};
+
 static bool
-g17g_graphics_program_generate(
+g17g_graphics_program_generate_impl(
    enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
    enum agx_ioto_g17g_program_stage stage,
    struct agx3_g17p_graphics_program *program,
-   struct agx3_g17p_graphics_program_template *template)
+   struct agx3_g17p_graphics_program_template *template,
+   const struct g17g_mesh_upload *upload)
 {
    size_t bound;
    const bool mesh = stage == AGX_IOTO_G17G_PROGRAM_MESH ||
                      stage == AGX_IOTO_G17G_PROGRAM_OBJECT;
    if (!agx_chip_g17_m5(chip) ||
-       !desc || !program || (mesh && desc->fragment) ||
+       !desc || (!program && !upload) || (mesh && desc->fragment) ||
+       (upload && (!mesh || program || template || desc->cprog_inputs ||
+                   desc->constant_program.code_size || desc->preshader)) ||
        !desc->shader_binary_size ||
        desc->preloaded_root ||
        (desc->cprog_inputs && desc->cprog_inputs->count &&
@@ -177,10 +186,25 @@ g17g_graphics_program_generate(
    if (desc->constant_program.code_size)
       bound = AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE;
    size_t body_size, copy_offset, written;
-   struct agx3_g17p_graphics_program staged = {0};
    if (!agx3_ioto_uniform_program_body_generate(
-          chip, &load_desc, workspace, &body_size, &copy_offset) ||
-       !agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
+          chip, &load_desc, workspace, &body_size, &copy_offset))
+      return false;
+
+   /* Native mesh/object uploads have no suffix fixup or template relocations.
+    * The composer validates the entire extent before writing. Enforce both
+    * limits there, so no check can fail after the first destination write.
+    * Keep the ordinary transactional struct path for every other caller.
+    */
+   if (upload) {
+      STATIC_ASSERT(AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE <= UINT16_MAX);
+      return agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
+         chip, desc->usc_clusters, desc->program_va, body, body_size,
+         first_copy, &tail, stage, MAX2(desc->colour_classes, 1),
+         upload->dst, MIN2(upload->capacity, bound), upload->written);
+   }
+
+   struct agx3_g17p_graphics_program staged = {0};
+   if (!agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
           chip, desc->usc_clusters, desc->program_va, body, body_size,
           first_copy, &tail, stage, MAX2(desc->colour_classes, 1),
           staged.bytes, sizeof(staged.bytes), &written) ||
@@ -250,6 +274,37 @@ g17g_graphics_program_generate(
    staged.length = written;
    *program = staged;
    return true;
+}
+
+static bool
+g17g_graphics_program_generate(
+   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
+   enum agx_ioto_g17g_program_stage stage,
+   struct agx3_g17p_graphics_program *program,
+   struct agx3_g17p_graphics_program_template *template)
+{
+   return g17g_graphics_program_generate_impl(chip, desc, stage, program,
+                                              template, NULL);
+}
+
+bool
+agx3_g17g_mesh_program_upload(
+   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
+   bool object, void *dst, size_t capacity, size_t *written)
+{
+   /* Reject wrapping spans and a length store inside the USC allocation
+    * before the composer can publish any bytes. */
+   const uintptr_t start = (uintptr_t)dst, len = (uintptr_t)written;
+   if (!dst || !written || capacity > UINTPTR_MAX - start ||
+       len > UINTPTR_MAX - sizeof(*written) ||
+       (start < len + sizeof(*written) && len < start + capacity))
+      return false;
+
+   const struct g17g_mesh_upload upload = {dst, capacity, written};
+   return g17g_graphics_program_generate_impl(
+      chip, desc,
+      object ? AGX_IOTO_G17G_PROGRAM_OBJECT : AGX_IOTO_G17G_PROGRAM_MESH,
+      NULL, NULL, &upload);
 }
 
 bool

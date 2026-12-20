@@ -148,6 +148,12 @@ struct hk_compute_kick;
 /* Largest slot: poly_heap::size is a 32-bit byte count. */
 #define HK_GEOMETRY_HEAP_MAX_SIZE_B (2048ull * 1024 * 1024)
 
+enum hk_m5_mesh_upload_mode {
+   HK_M5_MESH_STAGED,
+   HK_M5_MESH_COMPARE,
+   HK_M5_MESH_DIRECT,
+};
+
 struct hk_device {
    struct vk_device vk;
    struct agx_device dev;
@@ -337,6 +343,12 @@ struct hk_device {
    /* Opt-in frame anatomy profiler (hk_frame_anatomy.h); NULL unless the
     * HK_FRAME_ANATOMY environment variable is set. */
    struct hk_frame_anatomy *frame_anatomy;
+
+   /* BRL_PERF_M5_MESH_UPLOAD is fixed at device creation. */
+   enum hk_m5_mesh_upload_mode m5_mesh_upload;
+   uint64_t m5_upload_checked[3]; /* Mesh, object, task */
+   uint64_t m5_upload_failed;
+
    /* Compute kick (hk_compute_kick.h); NULL unless G17C with
     * hk_compute_kick_ms set. compute_kick_queues counts priority classes whose
     * kick queue has been activated (0 while dormant). */
