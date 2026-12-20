@@ -30349,10 +30349,10 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
             NIR_PASS(_, nir, nir_opt_dce);
          }
       }
-      /* AGX3C folds checked record offsets into byte-indexed loads. Pair
+      /* Pair byte-indexed record loads with signed offsets. Combine
        * adjacent fields before LICM separates loads from the same record.
        */
-      if (!is_agx3b && !key->is_helper && stage == MESA_SHADER_COMPUTE) {
+      if (!key->is_helper && stage == MESA_SHADER_COMPUTE) {
          bool paired = false;
          NIR_PASS(paired, nir, agx_nir_pair_record_loads);
          if (paired) {
