@@ -1420,6 +1420,8 @@ struct hk_rendering_state {
    /* G17P: the pass's first draw was seen, and the colour/depth attachments it
     * overwrote at every sample before anything could read them. See
     * hk_g17p_note_first_draw(). */
+   /* Non-empty first stream, even if a barrier closed it before EndRendering. */
+   struct hk_cs *cover_stream;
    bool first_draw_seen;
    uint8_t color_covered;
    bool depth_covered;
@@ -2742,6 +2744,24 @@ struct hk_dbias_scissor_site {
    uint16_t depth_bias;
 };
 
+struct hk_cover_input {
+   struct hk_device_memory *mem;
+   uint64_t offset;
+   uint32_t size;
+};
+
+struct hk_cover_draw {
+   struct hk_position_program program;
+   struct hk_cover_input vertex, index, ubos[HK_POS_UBOS];
+   uint32_t first, stride, offset, copy_count, first_instance;
+   VkFormat format;
+   bool negative_one_to_one, depth_clip_disabled;
+   int32_t bias;
+   uint8_t shape, required, count, index_size, width, components;
+   uint8_t mask;
+   struct hk_bg_eot bg;
+};
+
 struct hk_cs {
    struct list_head node;
 
@@ -3247,6 +3267,9 @@ struct hk_cs {
    uint32_t anatomy_ridx[HK_ROBUST_IDX_REASON_COUNT];
    /* Colour attachments whose load the first draw made unnecessary. */
    uint8_t anatomy_covered;
+   /* Optional alternative to cr.bg.main, selected separately on each submit. */
+   struct hk_cover_draw cover_draw;
+   const char *anatomy_cover_miss;
    /* Frame anatomy profiler only, M5: draws by the latched fragment pass type
     * (opaque, translucent, punch-through, translucent punch-through), and
     * draws with triangle merging disabled, with depth writes, and with a
@@ -4663,8 +4686,9 @@ enum hk_cmd_submit_flag {
    HK_CMD_SUBMIT_HAS_LEAD_TS        = BITFIELD_BIT(8),
    HK_CMD_SUBMIT_HAS_PURE_TS_QRESET  = BITFIELD_BIT(9),
    HK_CMD_SUBMIT_HAS_UNORDERED_TS    = BITFIELD_BIT(10),
-   HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT = BITFIELD_BIT(11),
-   HK_CMD_SUBMIT_HAS_RT_REPLAY       = BITFIELD_BIT(12),
+   HK_CMD_SUBMIT_HAS_COVER_COPIES    = BITFIELD_BIT(11),
+   HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT = BITFIELD_BIT(12),
+   HK_CMD_SUBMIT_HAS_RT_REPLAY       = BITFIELD_BIT(13),
 };
 
 #define HK_CMD_SUBMIT_ALL_SLOW_MASK                                            \
@@ -4673,7 +4697,8 @@ enum hk_cmd_submit_flag {
     HK_CMD_SUBMIT_HAS_SPARSE_SITES | HK_CMD_SUBMIT_HAS_HEAP_LEASED |           \
     HK_CMD_SUBMIT_HAS_ZCLEAR | HK_CMD_SUBMIT_HAS_LEAD_TS |                     \
     HK_CMD_SUBMIT_HAS_PURE_TS_QRESET | HK_CMD_SUBMIT_HAS_UNORDERED_TS |        \
-    HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT | HK_CMD_SUBMIT_HAS_RT_REPLAY)
+    HK_CMD_SUBMIT_HAS_COVER_COPIES | HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT |       \
+    HK_CMD_SUBMIT_HAS_RT_REPLAY)
 /* Consecutive tiled CopyBufferToImage regions dispatched together
  * (hk_cmd_meta.c). The 64-byte GPU descriptor entries live in
  * hk_cmd_buffer::tiled_upload_regions and are uploaded as one table when the
@@ -5262,6 +5287,9 @@ struct hk_cmd_buffer {
 
    /* Gen9/G17P lazy-decompressed COLOR_ATTACHMENT | STORAGE tracking. */
    struct hk_g17p_storage_cmd_state g17p_storage;
+
+   /* Small private-buffer uploads pending a submit-time snapshot. */
+   struct util_dynarray cover_copies;
 
    /* Recorded draw/dispatch sites emitted with a border-free / minLod-free
     * lazy twin on a late-sampled-descriptor layout (struct hk_lazy_twin_site),
@@ -6761,8 +6789,7 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 
       *ptr = cs;
 
-      if (compute && before_gfx && cmd->state.robust_index_recording &&
-          hk_robust_idx_batch_enabled())
+      if (compute && before_gfx && cmd->state.robust_index_recording)
          cs->robust_index_only = true;
 
       const bool rpack_head_cs_ok =
@@ -7437,16 +7464,6 @@ void *hk_cmd_buffer_emit_vdm_terminate(struct hk_cmd_buffer *cmd,
  * patch site (hk_cdm_note_alias_site()). */
 void hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
-/* Whether pure-WAR / execution-only intra-stream CDM barrier narrowing is
- * enabled (HK_CDM_WAR_EXEC_ONLY, default true). */
-bool hk_cdm_war_exec_only_enabled(void);
-void hk_cdm_war_exec_only_set_for_test(int value);
-
-/* Whether intra-stream CDM flush narrowing refinements are enabled
- * (HK_CDM_FLUSH_NARROW, default true). */
-bool hk_cdm_flush_narrow_enabled(void);
-void hk_cdm_flush_narrow_set_for_test(int value);
-
 /* Whether a VkDependencyInfo requires a CDM cache writeback or invalidate
  * (any write access in src, any read/host-write access in dst, QFOT, or
  * metadata init). Pure WAR and execution-only barriers return false. */
@@ -7748,7 +7765,7 @@ hk_fs2cs_end_deferred_cdm(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (unlikely(cmd->current_cs.gfx && cmd->current_cs.cs && dev &&
-                agx_chip_hal300_path(dev->dev.chip) &&
+                hk_fs2cs_supported_chip(dev->dev.chip) &&
                 cmd->current_cs.gfx->sync.dep[HK_SYNC_CDM].cut ==
                    cmd->current_cs.cs))
       hk_cmd_buffer_end_compute(cmd);
@@ -8139,7 +8156,7 @@ hk_sync_image_class(const struct hk_cmd_buffer *cmd)
  * active. Returns true when image sync is needed; sets *writes_mem_out when
  * any active pre-raster stage writes external memory (or XFB is enabled). */
 static inline bool
-hk_pre_raster_non_vs_image_sync(const struct hk_graphics_state *gfx, bool tight,
+hk_pre_raster_non_vs_image_sync(const struct hk_graphics_state *gfx,
                                 bool *writes_mem_out)
 {
    const bool non_vs =
@@ -8150,12 +8167,6 @@ hk_pre_raster_non_vs_image_sync(const struct hk_graphics_state *gfx, bool tight,
       gfx->shaders[MESA_SHADER_MESH];
    if (!non_vs)
       return false;
-
-   if (!tight) {
-      if (writes_mem_out)
-         *writes_mem_out = true;
-      return true;
-   }
 
    if (gfx->xfb_enabled) {
       if (writes_mem_out)
@@ -8249,11 +8260,10 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
 /* G17P and M5: a draw whose pre-rasterization shaders may read images
  * orders its render's vertex half after the image barriers before it
- * (HK_SYNC_GFX_IMG). When HK_TA_IMG_SYNC_TIGHT is enabled (default),
- * software tessellation, geometry, task, and mesh stages check per-stage
- * reads_images / writes_external_memory instead of forcing image sync
- * unconditionally, and texel-buffer-only vertex shaders (reads_texel_buffers)
- * do not trigger image sync.
+ * (HK_SYNC_GFX_IMG). Software tessellation, geometry, task, and mesh stages
+ * check per-stage reads_images / writes_external_memory instead of forcing
+ * image sync unconditionally, and texel-buffer-only vertex shaders
+ * (reads_texel_buffers) do not trigger image sync.
  *
  * An image or buffer barrier's memory dependency covers only its resource,
  * but its execution dependency covers all work in its stages, so pre-raster
@@ -8283,17 +8293,15 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_note_gfx_read_images(cmd, cs, hw_vs, hk_bound_fs(cmd),
                            pre_raster_complex);
 
-   if (hk_ta_gfx_mem_gate_enabled()) {
-      if ((pre_raster_complex || hw_vs->info.reads_external_memory) &&
-          (!cs->sync.vtx_mem || cs->sync.vtx_mem_epoch != cmd->sync.epoch))
-         hk_sync_vertex_mem(cmd, cs);
-      if ((pre_raster_complex || indexed || hw_vs->info.vs.attribs_read != 0) &&
-          (!cs->sync.vtx_vb || cs->sync.vtx_vb_epoch != cmd->sync.epoch))
-         hk_sync_vertex_vb(cmd, cs);
-      if ((pre_raster_complex || hw_vs->info.reads_ubo) &&
-          (!cs->sync.vtx_ubo || cs->sync.vtx_ubo_epoch != cmd->sync.epoch))
-         hk_sync_vertex_ubo(cmd, cs);
-   }
+   if ((pre_raster_complex || hw_vs->info.reads_external_memory) &&
+       (!cs->sync.vtx_mem || cs->sync.vtx_mem_epoch != cmd->sync.epoch))
+      hk_sync_vertex_mem(cmd, cs);
+   if ((pre_raster_complex || indexed || hw_vs->info.vs.attribs_read != 0) &&
+       (!cs->sync.vtx_vb || cs->sync.vtx_vb_epoch != cmd->sync.epoch))
+      hk_sync_vertex_vb(cmd, cs);
+   if ((pre_raster_complex || hw_vs->info.reads_ubo) &&
+       (!cs->sync.vtx_ubo || cs->sync.vtx_ubo_epoch != cmd->sync.epoch))
+      hk_sync_vertex_ubo(cmd, cs);
 
    struct hk_cs *pre = cmd->current_cs.pre_gfx;
    const bool pre_before = pre && hk_sync_before(pre, cs);
@@ -8305,20 +8313,16 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        !upgrade_pre_exec)
       return;
 
-   const bool tight = hk_ta_img_sync_tight_enabled();
    if (!hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled) {
-      if (tight)
-         hk_sync_vertex_exec(cmd, cs);
-      else
-         hk_sync_vertex_images(cmd, cs);
+      hk_sync_vertex_exec(cmd, cs);
       return;
    }
 
    if (non_vs_pre_raster) {
       bool writes_mem = false;
-      if (!hk_pre_raster_non_vs_image_sync(gfx, tight, &writes_mem))
+      if (!hk_pre_raster_non_vs_image_sync(gfx, &writes_mem))
          return;
-      if (writes_mem && tight)
+      if (writes_mem)
          hk_sync_vertex_exec(cmd, cs);
       else
          hk_sync_vertex_images(cmd, cs);
@@ -8330,9 +8334,7 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        !upgrade_pre_img)
       return;
 
-   const bool vs_reads_images =
-      hw_vs->info.reads_images || (!tight && hw_vs->info.reads_texel_buffers);
-   if (!vs_reads_images)
+   if (!hw_vs->info.reads_images)
       return;
 
    /* From here on the only pre-rasterization stage is a hardware vertex
@@ -8430,6 +8432,12 @@ struct agx3_ioto_uniform_range;
 bool hk_g17p_dma_buffer_in(const struct hk_descriptor_state *desc, int set,
                            unsigned descriptor_B,
                            struct hk_buffer_address *buffer);
+bool hk_g17p_dma_ranges_with_root(
+   const struct hk_descriptor_state *desc,
+   const struct hk_root_descriptor_table *root_override,
+   const struct hk_shader *s, uint64_t root_ptr,
+   struct agx3_ioto_uniform_range *ranges, size_t max_ranges, size_t *count_io,
+   uint8_t *sources);
 bool hk_g17p_dma_ranges(const struct hk_descriptor_state *desc,
                         const struct hk_shader *s, uint64_t root_ptr,
                         struct agx3_ioto_uniform_range *ranges,

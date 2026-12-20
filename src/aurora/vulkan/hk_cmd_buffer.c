@@ -1121,6 +1121,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    cmd->submit_summary = (struct hk_cmd_submit_summary){0};
    hk_cmd_buffer_reset_alias_sites(cmd);
    util_dynarray_clear(&cmd->sparse_sites);
+   util_dynarray_clear(&cmd->cover_copies);
    if (!already_reaped)
       hk_cmd_pending_reap(dev);
    hk_cmd_pending_retain_lost(dev, cmd);
@@ -1174,6 +1175,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    hk_compute_pair_arena_reset(&cmd->compute_pair_arena, true);
    util_dynarray_fini(&cmd->alias_sites);
    util_dynarray_fini(&cmd->sparse_sites);
+   util_dynarray_fini(&cmd->cover_copies);
    util_dynarray_fini(&cmd->lazy_twin_sites);
    util_dynarray_fini(&cmd->lazy_twin_bos);
    util_dynarray_fini(&cmd->large_bos);
@@ -1227,6 +1229,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->large_bos = UTIL_DYNARRAY_INIT;
    cmd->alias_sites = UTIL_DYNARRAY_INIT;
    cmd->sparse_sites = UTIL_DYNARRAY_INIT;
+   cmd->cover_copies = UTIL_DYNARRAY_INIT;
    cmd->lazy_twin_sites = UTIL_DYNARRAY_INIT;
    cmd->lazy_twin_bos = UTIL_DYNARRAY_INIT;
    cmd->meta_push_saves = UTIL_DYNARRAY_INIT;
@@ -2506,6 +2509,8 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
       summary.last_mask[sq] = lm;
    }
 
+   if (cmd->cover_copies.size != 0)
+      flags |= HK_CMD_SUBMIT_HAS_COVER_COPIES;
    if (cmd->alias_sites.size != 0)
       flags |= HK_CMD_SUBMIT_HAS_ALIAS_SITES;
    if (cmd->sparse_sites.size != 0)
@@ -2616,19 +2621,24 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
             hk_cdm_visibility_flush(dev, cs, true);
          } else if (dev->host_alias.dynamic &&
                     agx_chip_is_agx3d(dev->dev.chip) &&
+                    !hk_cdm_visible_completion(dev) &&
                     cs->current == cs->strong_flush_end &&
                     cs->current != cs->memory_flush_end) {
             hk_cdm_note_alias_site(cmd, cs);
          }
 
          /* Where the kernel lets another queue's kick wait for this stream's
-          * completion in firmware, which a weak tail reports before the
-          * stream's writes are visible, end the stream with the strong
-          * memory-scoped flush, upgrading the weak record in place, and say
-          * so in the command (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION).
+          * completion in firmware, which a weak or device-scoped tail reports
+          * before the stream's writes are globally visible, end the stream
+          * with the strong memory-scoped flush, upgrading the trailing barrier
+          * in place, and say so in the command
+          * (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION).
           */
          if (hk_cdm_visible_completion(dev)) {
-            if (cs->current == cs->weak_barrier_end)
+            if (cs->current == cs->weak_barrier_end ||
+                (agx_chip_is_agx3d(dev->dev.chip) &&
+                 cs->current == cs->strong_flush_end &&
+                 cs->current != cs->memory_flush_end))
                hk_cdm_visibility_flush(dev, cs, true);
             cs->visible_completion = cs->current == cs->strong_flush_end &&
                                      cs->current == cs->memory_flush_end;
@@ -2689,44 +2699,6 @@ brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
  * zeroed metadata does not decode as zero), so layout-only/WAR transitions
  * without availability or visibility accesses do not require a strong cache
  * flush. */
-static int hk_cdm_war_exec_only_cache = -1;
-
-bool
-hk_cdm_war_exec_only_enabled(void)
-{
-   int v = p_atomic_read_relaxed(&hk_cdm_war_exec_only_cache);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_CDM_WAR_EXEC_ONLY", true) ? 1 : 0;
-      p_atomic_set(&hk_cdm_war_exec_only_cache, v);
-   }
-   return v != 0;
-}
-
-void
-hk_cdm_war_exec_only_set_for_test(int value)
-{
-   p_atomic_set(&hk_cdm_war_exec_only_cache, value);
-}
-
-static int hk_cdm_flush_narrow_cache = -1;
-
-bool
-hk_cdm_flush_narrow_enabled(void)
-{
-   int v = p_atomic_read_relaxed(&hk_cdm_flush_narrow_cache);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_CDM_FLUSH_NARROW", true) ? 1 : 0;
-      p_atomic_set(&hk_cdm_flush_narrow_cache, v);
-   }
-   return v != 0;
-}
-
-void
-hk_cdm_flush_narrow_set_for_test(int value)
-{
-   p_atomic_set(&hk_cdm_flush_narrow_cache, value);
-}
-
 static bool
 hk_dependency_needs_cache_flush_impl(const struct hk_cmd_buffer *cmd,
                                      const VkDependencyInfo *info,
@@ -3345,11 +3317,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
             hk_flush_deferred_clears(cmd);
       }
 
-      /* G18G classifies in-pass barriers identically to native AGX3 and M5:
-       * keep local attachment and non-splitting barriers inside the active
-       * physical render pass, and split only when hk_classify_pass_barrier()
-       * reports a real split reason. */
-      if (agx_chip_is_agx3d(dev->dev.chip) && cmd->sync.in_pass) {
+      /* Classify in-pass barriers identically to native AGX3 and M5: keep
+       * local attachment, BY_REGION local-read, and other non-splitting
+       * barriers inside the active physical render pass, and split only when
+       * hk_classify_pass_barrier() reports a real split reason. */
+      if (cmd->sync.in_pass) {
          bool used_local_read = false;
          const uint32_t reasons =
             hk_classify_pass_barrier(cmd, pDependencyInfo, &used_local_read);
@@ -3368,25 +3340,6 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          /* Ending an empty render can replace its clear with a CDM job.
           * Capture the first scope only after that replacement has its
           * physical stream. */
-         hk_sync_pass_pipeline_barrier(cmd, pDependencyInfo,
-                                       hk_sync_image_class(cmd));
-         if (cmd->current_cs.cs) {
-            cmd->current_cs.cs->app_dispatch_end = NULL;
-            cmd->current_cs.cs->overlap_precomp_end = NULL;
-         }
-         return;
-      }
-
-      /* A BY_REGION colour input may stay in this render. The consuming
-       * draw checks the bound descriptors and compiled tile-read program
-       * before emitting geometry. A failed check splits the render. */
-      bool local_read = false;
-      if (cmd->sync.in_pass && cmd->current_cs.gfx &&
-          (pDependencyInfo->dependencyFlags & VK_DEPENDENCY_BY_REGION_BIT) &&
-          !hk_classify_pass_barrier(cmd, pDependencyInfo, &local_read) &&
-          local_read) {
-         cmd->state.gfx.render.kept_local_read_barrier = true;
-         cmd->state.barrier_stats.kept++;
          hk_sync_pass_pipeline_barrier(cmd, pDependencyInfo,
                                        hk_sync_image_class(cmd));
          if (cmd->current_cs.cs) {
@@ -3521,18 +3474,17 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       hk_dispatch_imm_writes(cmd, cs);
       cs = cmd->current_cs.cs;
    }
-   const bool narrow = hk_cdm_flush_narrow_enabled();
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool gfx_open = cmd->current_cs.gfx ||
                          cmd->current_cs.pre_gfx ||
                          cmd->current_cs.post_gfx;
    const bool fs2cs_stream =
-      cs && agx_chip_hal300_path(dev->dev.chip) && (cs->sync.kind & HK_SYNC_GFX);
+      cs && hk_fs2cs_supported_chip(dev->dev.chip) &&
+      (cs->sync.kind & HK_SYNC_GFX);
    const bool no_cache_flush =
-      hk_cdm_war_exec_only_enabled() &&
       !HK_PERF(dev, FULLCDMBARRIER) &&
       agx_chip_is_agx3_single_die(dev->dev.chip) &&
-      !(narrow && !gfx_open && !fs2cs_stream
+      !(!gfx_open && !fs2cs_stream
            ? hk_dependency_needs_cdm_cache_flush(cmd, pDependencyInfo)
            : hk_dependency_needs_cache_flush(cmd, pDependencyInfo));
    const bool disjoint_fs2cs_att_only =
@@ -3549,15 +3501,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                     HK_SYNC_GFX_VTX_UBO)) &&
       hk_sync_xfer_pending(&cmd->sync);
    const bool xfer_blocks_weak =
-      !narrow
-         ? hk_sync_xfer_pending(&cmd->sync)
-         : ((cs && cs->has_unflushed_xfer_write) || xfer_forgets_to_gfx);
-   uint32_t ssbo_barrier_flags = 0;
-   if (narrow) {
-      if (!init)
-         ssbo_barrier_flags |= HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES;
-      ssbo_barrier_flags |= HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS;
-   }
+      (cs && cs->has_unflushed_xfer_write) || xfer_forgets_to_gfx;
+   const uint32_t ssbo_barrier_flags =
+      HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS |
+      (!init ? HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES : 0);
    const bool pure_ssbo_weak =
       agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) && !gfx_open &&
@@ -3725,6 +3672,10 @@ hk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
       struct hk_api_shader *shader = shaders[i]
          ? container_of(shaders[i], struct hk_api_shader, vk)
          : NULL;
+      /* A physical pointer may reach any addressable slab, even if its
+       * address was never queried through this particular buffer. */
+      if (unlikely(shader && !shader->cover_no_physical && !cmd->in_meta))
+         p_atomic_set(&hk_cmd_buffer_device(cmd)->cover_physical_writes, true);
       if (stages[i] == MESA_SHADER_COMPUTE || stages[i] == MESA_SHADER_KERNEL)
          hk_cmd_bind_compute_shader(cmd, shader);
       else
@@ -5510,10 +5461,12 @@ hk_m5_compute_uniform_dma_ranges(
  * reads the memory when it runs, as the loads did. sources may be NULL.
  */
 bool
-hk_g17p_dma_ranges(const struct hk_descriptor_state *desc,
-                   const struct hk_shader *s, uint64_t root_ptr,
-                   struct agx3_ioto_uniform_range *ranges, size_t max_ranges,
-                   size_t *count_io, uint8_t *sources)
+hk_g17p_dma_ranges_with_root(
+   const struct hk_descriptor_state *desc,
+   const struct hk_root_descriptor_table *root_override,
+   const struct hk_shader *s, uint64_t root_ptr,
+   struct agx3_ioto_uniform_range *ranges, size_t max_ranges, size_t *count_io,
+   uint8_t *sources)
 {
    uint8_t ignored_sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    if (!sources)
@@ -5585,7 +5538,7 @@ hk_g17p_dma_ranges(const struct hk_descriptor_state *desc,
          if (!base)
             return false;
       } else {
-         base = desc->root.sets[set];
+         base = root_override ? root_override->sets[set] : desc->root.sets[set];
       }
       /* A set the draw never binds is only read on statically dead paths
        * (reading it is invalid usage); give the launch a mapped zero page
@@ -5618,6 +5571,16 @@ hk_g17p_dma_ranges(const struct hk_descriptor_state *desc,
    }
 
    return true;
+}
+
+bool
+hk_g17p_dma_ranges(const struct hk_descriptor_state *desc,
+                   const struct hk_shader *s, uint64_t root_ptr,
+                   struct agx3_ioto_uniform_range *ranges, size_t max_ranges,
+                   size_t *count_io, uint8_t *sources)
+{
+   return hk_g17p_dma_ranges_with_root(desc, NULL, s, root_ptr, ranges,
+                                       max_ranges, count_io, sources);
 }
 
 static inline bool
@@ -7931,7 +7894,14 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       return 0;
    d.program_va = allocation.gpu;
    size_t written;
-   if (!agx3_g17g_mesh_program_upload(dev->dev.chip, &d, object,
+   struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
+   if (!pool->mesh_bodies)
+      pool->mesh_bodies = vk_zalloc(&pool->vk.alloc,
+                                    2 * sizeof(*pool->mesh_bodies), 8,
+                                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   struct agx3_g17g_mesh_body_cache *cache =
+      pool->mesh_bodies ? &pool->mesh_bodies[object] : NULL;
+   if (!agx3_g17g_mesh_program_upload(dev->dev.chip, &d, object, cache,
                                       allocation.cpu, bound, &written))
       goto refused;
 

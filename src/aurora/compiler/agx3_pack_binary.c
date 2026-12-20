@@ -2072,15 +2072,19 @@ agx3_fetch_coords_ok(const agx_instr *I, enum agx_isa_encoding enc,
  * pairs disjoint. Slot numbers synchronize publications; they do not select
  * a separate coordinate record without explicit offsets in COPY and SMP. */
 static bool
-agx3_g18g_plain_fetch_block(const agx_instr *I)
+agx3_g18g_rotated_fetch_block(const agx_instr *I, bool compact_image_banks)
 {
-   return I->op == AGX_OPCODE_TEXTURE_LOAD && I->dim == AGX_DIM_2D &&
+   if (compact_image_banks)
+      return false;
+   return (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+           I->op == AGX_OPCODE_IMAGE_LOAD) &&
+          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
+           I->dim == AGX_DIM_3D) &&
           I->nr_srcs == 6 && I->nr_dests == 1 &&
-          I->src[3].type == AGX_INDEX_IMMEDIATE &&
           (I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
            I->lod_mode == AGX_LOD_MODE_LOD_MIN) &&
-          agx3_tex_imm(I->src[1], 0) &&
-          I->dest[0].size == AGX_SIZE_32 &&
+          (I->dest[0].size == AGX_SIZE_16 ||
+           I->dest[0].size == AGX_SIZE_32) &&
           !I->offset && !I->shadow && !I->query_lod && !I->sparse &&
           I->gather == AGX_GATHER_NONE;
 }
@@ -2091,6 +2095,7 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
                         uint8_t slot, uint16_t wait_mask, bool final,
                         bool stage_coordinates, bool separate_write_coords,
                         bool image_read_bank0, bool g18g,
+                        bool g18g_rotated_fetch,
                         uint16_t ms_array_scratch, bool pixel_entry,
                         uint32_t *pixel_entry_offset, const char **why)
 {
@@ -2191,7 +2196,11 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
    M5_FETCH_OUTSIDE(!agx3_tex_plain_reg(I->dest[0]) ||
                        (I->dest[0].size != AGX_SIZE_16 &&
                         I->dest[0].size != AGX_SIZE_32) ||
-                       agx_channels(I->dest[0]) != 4 ||
+                       (agx_channels(I->dest[0]) != 4 &&
+                        !(I->dest[0].size == AGX_SIZE_32 && !I->sparse &&
+                          agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
+                          util_bitcount(I->mask) >= 1 &&
+                          util_bitcount(I->mask) <= 3)) ||
                        I->dest[0].value >= 128 ||
                        (I->dest[0].size == AGX_SIZE_32 &&
                         (I->dest[0].value & 1)),
@@ -2289,11 +2298,13 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
     * a G18G image read in a shader with no image write (image_read_bank0,
     * native run112 kick 19 launch 2). */
    const uint16_t staging_coord =
-      g18g && stage_coordinates && agx3_g18g_plain_fetch_block(I)
+      g18g && stage_coordinates && g18g_rotated_fetch
          ? 8u * (slot - 1)
          : (I->op == AGX_OPCODE_IMAGE_LOAD && !bindless_image &&
             !native_indexed_fetch && !ms_array &&
             !image_read_bank0) || separate_write_coords ? 16 : 0;
+   const uint16_t g18g_array_base =
+      g18g_array && g18g_rotated_fetch ? staging_coord : 0;
    if (stage_coordinates) {
       uint16_t staging_wait = wait_mask;
       /* COPY carries one wait bit, while the image coordinates and heap
@@ -2319,8 +2330,8 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
           * alone below. */
          const bool staged_lod =
             g18g_array
-               ? agx3_tex_stage_array_typed_lod_g18g(
-                    I->src[0].value + 4, I->src[1].value,
+               ? agx3_tex_stage_array_typed_lod_g18g_at(
+                    g18g_array_base, I->src[0].value + 4, I->src[1].value,
                     AGX3_TEX_LEVEL_INTEGER, staging_slot, staging_wait,
                     I->src[0].cache, I->src[0].discard, I->src[1].cache,
                     I->src[1].discard, lod, &lod_len)
@@ -2350,7 +2361,10 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
          uint8_t copy[AGX3_TEX_MAX_LENGTH], copy_len = 0;
          /* G18G reads a 3D Z at Y + 4, not X + 4 (AGX3_TEX_G18G_Z_WORD). */
          const uint16_t staged_half =
-            (g18g_array || g18g_ms)
+            g18g_array
+               ? (i == 0 ? g18g_array_base + AGX3_TEX_G18G_ARRAY_X
+                         : g18g_array_base + AGX3_TEX_G18G_ARRAY_Y)
+            : g18g_ms
                ? (i == 0 ? AGX3_TEX_G18G_ARRAY_X : AGX3_TEX_G18G_ARRAY_Y)
             : g18g && three_d && i == 2 ? staging_coord + AGX3_TEX_G18G_Z_WORD
                                         : staging_coord + 2 * i;
@@ -2374,9 +2388,9 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
       if (array && !(g18g_array && register_lod)) {
          uint8_t packed[AGX3_TEX_MAX_LENGTH], packed_len = 0;
          const bool staged_layer = g18g_array
-            ? agx3_tex_stage_array_layer_g18g(
-                 I->src[0].value + 4, staging_slot, 0, I->src[0].cache,
-                 I->src[0].discard, packed, &packed_len)
+            ? agx3_tex_stage_array_layer_g18g_at(
+                 g18g_array_base, I->src[0].value + 4, staging_slot, 0,
+                 I->src[0].cache, I->src[0].discard, packed, &packed_len)
             : agx3_tex_stage_array_layer(
                  enc, I->src[0].value + 4, staging_slot, 0,
                  I->src[0].cache, I->src[0].discard,
@@ -2444,7 +2458,8 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
 
    const struct agx3_tex_fetch_desc d = {
       .dest = I->dest[0].value,
-      .coord = (g18g_array || g18g_ms) ? AGX3_TEX_G18G_ARRAY_X
+      .coord = g18g_array ? g18g_array_base + AGX3_TEX_G18G_ARRAY_X
+               : g18g_ms ? AGX3_TEX_G18G_ARRAY_X
                : stage_coordinates ? staging_coord : I->src[0].value,
       .width = I->dest[0].size == AGX_SIZE_32 ? AGX3_TEX_W32 : AGX3_TEX_W16,
       .mask = I->mask,
@@ -2498,6 +2513,7 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
                         uint8_t slot, uint16_t wait_mask, bool final,
                         bool stage_coordinates, bool separate_write_coords,
                         bool image_read_bank0, bool g18g,
+                        bool g18g_rotated_fetch,
                         uint16_t ms_array_scratch,
                         struct agx3_staging_banks *banks,
                         uint16_t outstanding,
@@ -2511,7 +2527,8 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
       const char *why = "operand publication";
       const bool encoded = agx3_emit_texture_fetch_g17g(emission, enc, I, slot, wait_mask,
           final, stage_coordinates, separate_write_coords, image_read_bank0,
-          g18g, ms_array_scratch, pixel_entry, pixel_entry_offset, &why);
+          g18g, g18g_rotated_fetch, ms_array_scratch, pixel_entry,
+          pixel_entry_offset, &why);
       if (!encoded && (agx_compiler_debug & (AGX_DBG_SHADERS | AGX_DBG_REFUSE)))
          fprintf(stderr, "AGX3 fetch refused: %s (g18=%u stage=%u slot=%u scratch=%u)\n",
                  why, g18g, stage_coordinates, slot, ms_array_scratch);
@@ -2557,7 +2574,7 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
        (I->dest[0].size != AGX_SIZE_16 &&
         I->dest[0].size != AGX_SIZE_32) ||
        (agx_channels(I->dest[0]) != (I->sparse ? 8u : 4u) &&
-        !((enc == AGX_ISA_ENCODING_AGX3B || (m5 && !g18g)) && !I->sparse &&
+        !((enc == AGX_ISA_ENCODING_AGX3B || m5) && !I->sparse &&
           I->dest[0].size == AGX_SIZE_32 &&
           agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
           util_bitcount(I->mask) >= 1 && util_bitcount(I->mask) <= 3)) ||
@@ -3648,14 +3665,29 @@ agx3_g17g_plain_2d_sample(const agx_instr *I)
 /* Whether a G17G plain 2D sample reads its operands from a staging block
  * (coordinates at +0/+2, comparison reference at +4, level/bias word at +6)
  * rather than naming its coordinate registers directly. */
+static bool agx3_g18g_binding_sample(const agx_instr *I);
+static bool agx3_g18g_colour_sample(const agx_instr *I);
+static bool agx3_g17g_register_lod(const agx_instr *I);
+
+static bool
+agx3_g18g_rotated_binding_sample(const agx_instr *I)
+{
+   return (agx3_g18g_binding_sample(I) &&
+           (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
+            I->dim == AGX_DIM_3D)) ||
+          (agx3_g18g_colour_sample(I) && I->dim == AGX_DIM_3D);
+}
+
 static bool
 agx3_g17g_staged_block(const agx_instr *I, bool g18g)
 {
-   /* Repeated gathers republish coordinates before asynchronous SMPs.
-    * Give each outstanding consumer its own block, as for comparisons. */
+   /* Repeated gathers and 2D/3D binding samples republish coordinates before
+    * asynchronous SMPs. Give each outstanding consumer its own slot-keyed
+    * 8-half block (8 * (slot - 1)), as for comparisons. */
    return agx3_g17g_basic_gather(I) ||
           (g18g && agx3_g18g_indirect_gather(I) && I->dim == AGX_DIM_2D &&
            (!I->offset || I->offset_xyz > 0)) ||
+          (g18g && agx3_g18g_rotated_binding_sample(I)) ||
           (agx3_g17g_plain_2d_sample(I) &&
            (I->shadow || I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
             (I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS &&
@@ -3976,7 +4008,12 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
    M5_SMP_OUTSIDE(!agx3_tex_plain_reg(I->dest[0]) ||
                      (I->dest[0].size != AGX_SIZE_16 &&
                       I->dest[0].size != AGX_SIZE_32) ||
-                     agx_channels(I->dest[0]) != 4 ||
+                     (agx_channels(I->dest[0]) != 4 &&
+                      !(I->dest[0].size == AGX_SIZE_32 && !I->sparse &&
+                        !query_lod && !gather &&
+                        agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
+                        util_bitcount(I->mask) >= 1 &&
+                        util_bitcount(I->mask) <= 3)) ||
                      I->dest[0].value >= 128 ||
                      (I->dest[0].size == AGX_SIZE_32 &&
                       (I->dest[0].value & 1)),
@@ -4179,7 +4216,8 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
    const bool g18g_array = g18g && array && !cube &&
                            (!offset || immediate_offset) &&
                            !gather && !query_lod && !min_lod && !gradient_lod &&
-                           !three_d && !native_staged_coords && !g17g_block;
+                           !three_d && !native_staged_coords;
+   const uint16_t g18g_array_base = g18g_array && g17g_block ? base : 0;
    const bool runtime_gather = gpu1_gather && register_offset;
    const bool g18g_runtime_gather = g18g && runtime_gather;
    const bool fixed_gather = runtime_gather || (gpu1_gather && (array || cube));
@@ -4206,13 +4244,15 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
    }
    const uint16_t coord = fixed_gather && !cube ? (g18g ? 4 : 0)
                           : g18g_gradient ? AGX3_TEX_G18G_GRADIENT_X
-                          : g18g_array ? AGX3_TEX_G18G_ARRAY_X
+                          : g18g_array ? g18g_array_base + AGX3_TEX_G18G_ARRAY_X
                           : g17g_block ? base : coord_bank;
    /* A per-lane level or bias in a rotated block goes through Apple's
     * register relay (agx3_tex_pack_lod_word) into the block's +6 word; the
     * bank-6 stager stays byte-exact for the unrotated single-sample form. */
    const bool g17g_lod_relay =
-      g17g_block && base != 0 && agx3_g17g_register_lod(I);
+      g17g_block && base != 0 && agx3_g17g_register_lod(I) &&
+      !(g18g && agx3_g18g_rotated_binding_sample(I) &&
+        !agx3_g17g_plain_2d_sample(I));
    if (g17g_lod_relay && (lod_relay == 0 || (lod_relay & 1) || lod_relay >= 128))
       return agx3_tex_decline(I, __LINE__);
    /* G17G marks a staged source with f27 on its last use and f25 when it is
@@ -4263,9 +4303,9 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
       wait_mask = 0;
    } else if (combined_array_lod) {
       const bool packed = g18g_array
-         ? agx3_tex_stage_array_lod_g18g(
-              I->src[0].value + 4, I->src[1].value, stage_slot, wait_mask,
-              I->src[0].cache, I->src[0].discard,
+         ? agx3_tex_stage_array_lod_g18g_at(
+              g18g_array_base, I->src[0].value + 4, I->src[1].value, stage_slot,
+              wait_mask, I->src[0].cache, I->src[0].discard,
               I->src[1].cache, I->src[1].discard, bytes, &len)
          : agx3_tex_stage_array_lod(
               enc, I->src[0].value + 4, I->src[1].value, stage_slot, wait_mask,
@@ -4364,8 +4404,10 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
           !agx3_append(emission, bytes, len))
          return agx3_tex_decline(I, __LINE__);
       if (!agx3_tex_stage_copy_hints(enc,
-                                    (g18g_array || g18g_gradient || g18g_fixed_gather ||
-                                     (gpu1_query_lod && g18g && three_d && !register_bias))
+                                    g18g_array
+                                       ? g18g_array_base + AGX3_TEX_G18G_ARRAY_Y
+                                       : (g18g_gradient || g18g_fixed_gather ||
+                                          (gpu1_query_lod && g18g && three_d && !register_bias))
                                                ? AGX3_TEX_G18G_ARRAY_Y
                                                : coord + 2,
                                     I->src[0].value + 2,
@@ -4400,9 +4442,9 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
        (vertex_stage || shadow || implicit_lod || offset ||
         enc == AGX_ISA_ENCODING_AGX3C) &&
        (!((g18g_array || g18g_gradient || g18g_fixed_gather)
-             ? agx3_tex_stage_array_layer_g18g(
-                  I->src[0].value + 4, stage_slot, 0, I->src[0].cache,
-                  I->src[0].discard, bytes, &len)
+             ? agx3_tex_stage_array_layer_g18g_at(
+                  g18g_array_base, I->src[0].value + 4, stage_slot, 0,
+                  I->src[0].cache, I->src[0].discard, bytes, &len)
              : agx3_tex_stage_array_layer(
                   enc, I->src[0].value + 4, stage_slot, 0, I->src[0].cache,
                   I->src[0].discard, bytes, &len)) ||
@@ -4495,7 +4537,8 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
       const bool g18g_level_word =
          g18g && ((explicit_lod && !immediate_lod) || register_bias);
       if (!agx3_tex_stage_copy_hints(enc,
-                                     (g18g_array || g18g_fixed_gather) ? 6
+                                     g18g_array ? g18g_array_base + 6
+                                     : g18g_fixed_gather ? 6
                                      : g18g ? coord + (g18g_level_word ? 6 : 4)
                                           : base + 4,
                                      I->src[5].value,
@@ -4910,7 +4953,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
         * register the instruction writes after its masked channels. */
        (agx_channels(I->dest[0]) != (I->sparse ? 8u : 4u) &&
         !((enc == AGX_ISA_ENCODING_AGX3B ||
-           (enc == AGX_ISA_ENCODING_AGX3C && !g18g)) &&
+           enc == AGX_ISA_ENCODING_AGX3C) &&
           agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
           I->dest[0].size == AGX_SIZE_32 &&
           !I->sparse && !query_lod && !gather &&
@@ -15951,6 +15994,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       bool relay_needed = false;
       for (unsigned i = 0; i < count; ++i)
          relay_needed |= agx3_g17g_staged_block(ordered[i], ctx->key->dev.emit_agx3d) &&
+                         !(agx3_g18g_rotated_binding_sample(ordered[i]) &&
+                           !agx3_g17g_plain_2d_sample(ordered[i])) &&
                          agx3_g17g_register_lod(ordered[i]) && res[i].slot > 1;
       if (relay_needed) {
          const unsigned base =
@@ -17461,14 +17506,18 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              * must not restage a bank an earlier one still consumes. With at
              * most one read in flight it returns the base bank and emits no
              * retirement. */
+            const bool g18g_rotated_fetch =
+               enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
+               staged && agx3_g18g_rotated_fetch_block(I, g18g_compact_image_banks);
             const bool staged_bank_reads = staged;
             if (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d) {
             if (staged) {
                const unsigned coord_base =
-                  (I->op == AGX_OPCODE_IMAGE_LOAD &&
-                   I->src[2].type == AGX_INDEX_IMMEDIATE &&
-                   I->dim != AGX_DIM_2D_MS_ARRAY &&
-                   !g18g_image_read_bank0) || separate_write_coords
+                  !g18g_rotated_fetch &&
+                  ((I->op == AGX_OPCODE_IMAGE_LOAD &&
+                    I->src[2].type == AGX_INDEX_IMMEDIATE &&
+                    I->dim != AGX_DIM_2D_MS_ARRAY &&
+                    !g18g_image_read_bank0) || separate_write_coords)
                      ? 16
                      : 0;
                /* G17G keys a staged block by scoreboard slot, exactly as the
@@ -17539,7 +17588,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              * read below before a later sample or write can reuse the record. */
             const bool g18_fixed_fetch_record =
                enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
-               staged && !agx3_g18g_plain_fetch_block(I);
+               staged && !g18g_rotated_fetch;
             if (g18_fixed_fetch_record) {
                if (!agx3_retire_slots_noop(emission, enc,
                                            wait | outstanding_here))
@@ -17575,9 +17624,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                !g17p_colour_open;
             /* A slot may wrap while its previous read still owns this
              * explicit block. Retire that consumer before republishing. */
-            if (ctx->key->dev.emit_agx3d && staged &&
-                agx3_g18g_plain_fetch_block(I) &&
+            if (g18g_rotated_fetch &&
                 (outstanding_here & (1u << (slot - 1))) &&
+                !(fetch_wait & (1u << (slot - 1))) &&
                 !agx3_retire_slots_noop(emission, enc,
                                           (uint16_t)(1u << (slot - 1))))
                AGX3_REFUSE(I);
@@ -17627,6 +17676,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                          final, staged, separate_write_coords,
                                          g18g_image_read_bank0,
                                          ctx->key->dev.emit_agx3d,
+                                         g18g_rotated_fetch,
                                          ms_array_scratch,
                                          staged_bank_reads ? &staging_banks
                                                            : NULL,
@@ -17760,13 +17810,16 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                agx3_g18g_indirect_gather(I);
             const bool g18g_colour_level_sample = ctx->key->dev.emit_agx3d &&
                (agx3_g18g_colour_sample(I) || agx3_g18g_binding_sample(I));
+            const bool g18g_rotated_binding_sample = ctx->key->dev.emit_agx3d &&
+               agx3_g18g_rotated_binding_sample(I);
             const bool g18g_query_lod_sample = ctx->key->dev.emit_agx3d &&
                I->query_lod;
             if (g18g_gradient_sample && ctx->stage != MESA_SHADER_FRAGMENT &&
                 !vertex_sample_stage && !compute_sample_stage)
                AGX3_REFUSE(I);
             if (g18g_gradient_sample || gpu1_fixed_gather ||
-                g18g_colour_level_sample || g18g_query_lod_sample) {
+                (g18g_colour_level_sample && !g18g_rotated_binding_sample) ||
+                g18g_query_lod_sample) {
                const uint16_t live = outstanding_here;
                if (live && !agx3_retire_slots_noop(emission, enc, live))
                   AGX3_REFUSE(I);
@@ -18200,7 +18253,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              * retired, so later samples, fetches or image writes cannot
              * republish any of its operands. */
             if (g18g_gradient_sample || gpu1_fixed_gather ||
-                g18g_colour_level_sample || g18g_query_lod_sample) {
+                (g18g_colour_level_sample && !g18g_rotated_binding_sample) ||
+                g18g_query_lod_sample) {
                const uint16_t live = (uint16_t)(1u << (slot - 1));
                if (!agx3_retire_slots_noop(emission, enc, live))
                   AGX3_REFUSE(I);
