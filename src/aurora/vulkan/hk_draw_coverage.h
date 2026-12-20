@@ -22,7 +22,7 @@ hk_cover_input_miss(struct hk_cover_input input)
    if (p_atomic_read(&mem->cover_bda)) {
       const struct hk_device *dev = (const struct hk_device *)mem->vk.base.device;
       if (!dev || p_atomic_read(&dev->cover_physical_writes))
-         return "bda";
+         return unlikely(mem->cover_notes) ? "gpu_written(bda)" : "bda";
    }
    return NULL;
 }
@@ -189,7 +189,7 @@ hk_cover_record(struct hk_cmd_buffer *cmd, struct hk_cover_draw *out,
    struct hk_cover_draw d = {
       .shape = shape, .required = required, .stride = stride, .offset = a.offset,
       .width = 4 * n, .components = p.components, .row_major = p.row_major,
-      .count = draw.b.count[0], .first = draw.start,
+      .count = draw.b.count[0], .first = draw.start, .z_clamp = p.z_clamp,
    };
    const char *miss = hk_cover_bind(dev, &d.vertex, vb,
                                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vb.addr);
@@ -306,6 +306,19 @@ hk_cover_evaluate(const struct hk_cover_draw *d)
             return "transform";
       } else {
          memcpy(pos[i], v, sizeof(v));
+      }
+      if (d->z_clamp) {
+         float z = pos[i][2];
+         if (!isfinite(z) || fpclassify(z) == FP_SUBNORMAL)
+            return "transform";
+         z = fmaxf(z, 0.0f);
+         if (d->z_clamp == HK_VS_Z_ZERO_W)
+            z = fminf(z, pos[i][3]);
+         else if (d->z_clamp == HK_VS_Z_SAT)
+            z = fminf(z, 1.0f);
+         else if (d->z_clamp != HK_VS_Z_ZERO)
+            return "transform";
+         pos[i][2] = z;
       }
    }
 

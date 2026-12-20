@@ -87,24 +87,24 @@ struct hk_buffer {
  * An untracked or alternate VA poisons the entire allocation at bind time. */
 static inline void
 hk_cover_buffer_write_range(const struct hk_buffer *buffer, uint64_t offset,
-                            uint64_t size)
+                            uint64_t size, enum hk_cover_write_cause cause)
 {
    if (!buffer || !buffer->va_bind_mem)
       return;
    struct hk_device_memory *mem = buffer->va_bind_mem;
    if (offset >= buffer->vk.size || offset > UINT64_MAX - buffer->va_bind_lo) {
-      hk_cover_note_write(mem);
+      hk_cover_note_write(mem, cause);
       return;
    }
    if (size == VK_WHOLE_SIZE)
       size = buffer->vk.size - offset;
-   hk_cover_note_range(mem, buffer->va_bind_lo + offset, size, false);
+   hk_cover_note_range(mem, buffer->va_bind_lo + offset, size, cause);
 }
 
 static inline void
-hk_cover_buffer_write(const struct hk_buffer *buffer)
+hk_cover_buffer_write(const struct hk_buffer *buffer, enum hk_cover_write_cause cause)
 {
-   hk_cover_buffer_write_range(buffer, 0, VK_WHOLE_SIZE);
+   hk_cover_buffer_write_range(buffer, 0, VK_WHOLE_SIZE, cause);
 }
 
 static inline bool

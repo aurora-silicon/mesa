@@ -1299,7 +1299,8 @@ get_storage_buffer_address(const VkDescriptorBufferInfo *const info,
     * offset to the end of this buffer could become a destination. */
    if (!read_only)
       hk_cover_buffer_write_range(buffer, info->offset,
-                                  dynamic ? VK_WHOLE_SIZE : info->range);
+                                  dynamic ? VK_WHOLE_SIZE : info->range,
+                                  HK_COVER_WRITE_STORAGE);
    const uint64_t avail = buffer->vk.size - info->offset;
    const uint64_t range =
       info->range == VK_WHOLE_SIZE ? avail : MIN2(info->range, avail);
@@ -1666,7 +1667,7 @@ write_buffer_view_desc_array(struct hk_descriptor_set *set, const void *data,
          if (storage && view->vk.buffer)
             hk_cover_buffer_write_range(
                container_of(view->vk.buffer, struct hk_buffer, vk),
-               view->vk.offset, view->vk.range);
+               view->vk.offset, view->vk.range, HK_COVER_WRITE_STORAGE);
          hk_descriptor_set_note_alias_fd_buffer_view(set, view);
       }
    }

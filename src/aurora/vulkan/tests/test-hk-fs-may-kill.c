@@ -510,6 +510,92 @@ matrix_position(bool bad_column)
    return p;
 }
 
+/* Four consecutive vectors in a flat constant buffer, with a twelve-vector
+ * record per instance. Exercise both pre- and post-deref byte addressing. */
+static struct hk_vs_position
+flat_matrix_position(bool rows, bool bytes, enum hk_vs_z_clamp clamp, int bias)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "flat instance matrix");
+   nir_def *v = nir_load_input(&b, 3, 32, nir_imm_int(&b, 0),
+                               .io_semantics = {.location = VERT_ATTRIB_GENERIC0,
+                                                .num_slots = 1},
+                               .dest_type = nir_type_float32);
+   nir_def *idx = nir_vulkan_resource_index(
+      &b, 4, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+      .desc_type = nir_descriptor_type_uniform_buffer,
+      .resource_type = nir_resource_type_uniform_buffer);
+   nir_def *addr = nir_load_vulkan_descriptor(
+      &b, 4, 32, idx, .desc_type = nir_descriptor_type_uniform_buffer);
+   nir_deref_instr *array = nir_build_deref_cast(
+      &b, addr, nir_var_mem_ubo, glsl_array_type(glsl_vec4_type(), 4096, 16), 0);
+   nir_def *instance = nir_load_instance_id(&b);
+   nir_def *base = nir_load_base_instance(&b);
+   nir_def *relative = bytes ? nir_iadd(&b, instance, nir_ineg(&b, base))
+                             : nir_isub(&b, instance, base);
+   nir_def *first = nir_imul_imm(&b, relative, 12);
+   if (bias)
+      first = nir_iadd_imm(&b, first, bias);
+   nir_def *m[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *index = nir_iadd_imm(&b, first, i);
+      if (bytes) {
+         nir_def *off = nir_ishl_imm(&b, nir_u2u64(&b, index), 4);
+         m[i] = nir_load_ubo(&b, 4, 32, addr, nir_u2u32(&b, off),
+                             .align_mul = 16, .range = 65536);
+      } else {
+         m[i] = nir_load_deref(&b, nir_build_deref_array(&b, array, index));
+      }
+   }
+
+   nir_def *pos;
+   if (rows) {
+      nir_def *xyzw = nir_vec4(&b, nir_channel(&b, v, 0), nir_channel(&b, v, 1),
+                                nir_channel(&b, v, 2), nir_imm_float(&b, 1));
+      pos = nir_vec4(&b, nir_fdot4(&b, xyzw, m[0]), nir_fdot4(&b, xyzw, m[1]),
+                     nir_fdot4(&b, xyzw, m[2]), nir_fdot4(&b, xyzw, m[3]));
+   } else {
+      pos = nir_fmul(&b, nir_channel(&b, v, 0), m[0]);
+      for (unsigned i = 1; i < 3; ++i)
+         pos = nir_fadd(&b, pos, nir_fmul(&b, nir_channel(&b, v, i), m[i]));
+      pos = nir_fadd(&b, pos, m[3]);
+   }
+   if (clamp) {
+      nir_def *z = nir_channel(&b, pos, 2);
+      z = clamp == HK_VS_Z_SAT ? nir_fsat(&b, z)
+                                : nir_fmax(&b, z, nir_imm_float(&b, 0));
+      if (clamp == HK_VS_Z_ZERO_W)
+         z = nir_fmin(&b, z, nir_channel(&b, pos, 3));
+      pos = nir_vector_insert_imm(&b, pos, z, 2);
+   }
+   nir_store_output(&b, pos, nir_imm_int(&b, 0), .write_mask = 0xf,
+                    .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
+                    .src_type = nir_type_float32);
+   struct hk_vs_position p = hk_vs_match_position(b.shader);
+   ralloc_free(b.shader);
+   return p;
+}
+
+static void
+check_cover_write_notes(void)
+{
+   struct hk_device_memory mem = {.vk.size = 256, .cover_notes = true};
+   simple_mtx_init(&mem.shader_reach.lock, mtx_plain);
+   hk_cover_note_range(&mem, 16, 16, HK_COVER_WRITE_STORAGE);
+   hk_cover_note_range(&mem, 48, 16, HK_COVER_WRITE_XFB);
+   hk_cover_note_range(&mem, 0, 80, HK_COVER_WRITE_COPY);
+   hk_cover_note_range(&mem, 32, 64, HK_COVER_WRITE_FILL);
+   CHECK(!strcmp(hk_cover_range_miss(&mem, 15, 1), "gpu_written(copy)"));
+   CHECK(!strcmp(hk_cover_range_miss(&mem, 16, 1), "gpu_written(storage)"));
+   CHECK(!strcmp(hk_cover_range_miss(&mem, 32, 1), "gpu_written(copy)"));
+   CHECK(!strcmp(hk_cover_range_miss(&mem, 63, 1), "gpu_written(xfb)"));
+   CHECK(!strcmp(hk_cover_range_miss(&mem, 64, 1), "gpu_written(copy)"));
+   CHECK(!strcmp(hk_cover_range_miss(&mem, 80, 1), "gpu_written(fill)"));
+   CHECK(!hk_cover_range_miss(&mem, 96, 160));
+   util_dynarray_fini(&mem.cover_writes);
+   simple_mtx_destroy(&mem.shader_reach.lock);
+}
+
 static void
 check_buffered_draws(struct hk_cmd_buffer *cmd)
 {
@@ -659,6 +745,26 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    gfx->render.color_written = 1;
    dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
    struct agx_draw strip = {.b = agx_3d(4, 1, 1)};
+   check_cover_write_notes();
+   dyn->cb.attachments[0].blend_enable = true;
+   hk_g17p_note_first_draw(cmd, &cs, strip);
+   CHECK(!cs.anatomy_cover_miss && !cs.cover_draw.mask);
+   dev->cover_notes = true;
+   hk_g17p_note_first_draw(cmd, &cs, strip);
+   CHECK(!strcmp(cs.anatomy_cover_miss, "draw_state(blend)"));
+   dyn->cb.attachments[0].blend_enable = false;
+   dyn->cb.attachments[0].write_mask = 7;
+   hk_g17p_note_first_draw(cmd, &cs, strip);
+   CHECK(!strcmp(cs.anatomy_cover_miss, "draw_state(write_mask)"));
+   dyn->cb.attachments[0].write_mask = 0xf;
+   cs.anatomy_cover_miss = NULL;
+   dyn->vp.scissors[0].extent.width--;
+   hk_g17p_note_first_draw(cmd, &cs, strip);
+   hk_g17p_elide_untouched_color(cmd, &cs);
+   CHECK(!strcmp(cs.anatomy_cover_miss, "draw_state(scissor)"));
+   dyn->vp.scissors[0].extent.width++;
+   cs.anatomy_cover_miss = NULL;
+   dev->cover_notes = false;
    hk_g17p_note_first_draw(cmd, &cs, strip);
    CHECK(!gfx->render.color_covered && cs.cover_draw.mask == 1);
    hk_g17p_elide_untouched_color(cmd, &cs);
@@ -750,6 +856,47 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    gfx->descriptors.sets[0] = &set;
    CHECK(hk_cover_record(cmd, &d, p, strip, HK_VS_COVER_QUAD4_STRIP, 0) == NULL);
    CHECK(hk_cover_evaluate(&d) == NULL);
+
+   CHECK(!flat_matrix_position(false, false, HK_VS_Z_NONE, -1).components);
+   CHECK(!flat_matrix_position(false, false, HK_VS_Z_NONE, 1 << 28).components);
+   CHECK(!flat_matrix_position(false, true, HK_VS_Z_NONE, 1 << 28).components);
+   CHECK(flat_matrix_position(true, true, HK_VS_Z_NONE, 4).offset == 64);
+   struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
+   const struct hk_vs_position saved_pos = hw_vs->info.vs.position;
+   for (unsigned mode = HK_VS_Z_NONE; mode <= HK_VS_Z_SAT; ++mode) {
+      const bool rows = mode == HK_VS_Z_ZERO_W;
+      struct hk_vs_position flat = flat_matrix_position(
+         rows, mode == HK_VS_Z_SAT, mode, 0);
+      CHECK(flat.matrix && flat.row_major == rows && flat.components == 3);
+      CHECK(flat.z_clamp == mode && flat.offset == 0);
+      hw_vs->info.vs.position = flat;
+      struct hk_cs pass = {.type = HK_CS_VDM};
+      gfx->render.zls_first_cs = &pass;
+      struct agx_draw invalid = strip;
+      invalid.b.count[1] = 2;
+      hk_g17p_note_first_draw(cmd, &pass, invalid);
+      CHECK(!pass.cover_draw.mask);
+      invalid = strip;
+      invalid.start_instance = 1;
+      hk_g17p_note_first_draw(cmd, &pass, invalid);
+      CHECK(!pass.cover_draw.mask);
+      hk_g17p_note_first_draw(cmd, &pass, strip);
+      CHECK(pass.cover_draw.mask == 1);
+      hk_g17p_elide_untouched_color(cmd, &pass);
+      CHECK(pass.cover_draw.bg.usc && background_op == AGX_BG_CLEAR);
+      CHECK(hk_cover_background(&pass, true, &miss) == &pass.cover_draw.bg);
+      float *translate_z = &mat[rows ? 11 : 14];
+      *translate_z = -0.5f;
+      CHECK((hk_cover_background(&pass, true, &miss) == &pass.cover_draw.bg) ==
+            (mode != HK_VS_Z_NONE));
+      *translate_z = 1.5f;
+      CHECK((hk_cover_background(&pass, true, &miss) == &pass.cover_draw.bg) ==
+            (mode == HK_VS_Z_ZERO_W || mode == HK_VS_Z_SAT));
+      *translate_z = 0;
+   }
+   hw_vs->info.vs.position = saved_pos;
+   gfx->render.zls_first_cs = &cs;
+
    for (unsigned i = 0; i < 4; ++i) {
       vertices[i][0] = i & 1;
       vertices[i][1] = i >> 1;

@@ -198,6 +198,7 @@ struct hk_device {
    struct rb_tree cover_inputs;
    /* Sticky across queues and recordings, including cached shaders. */
    bool cover_physical_writes;
+   bool cover_notes; /* Explicit frame anatomy notes only. */
    /* Monotonic atomic counter incremented whenever a tracked image transitions
     * has_va_alias 0 -> 1 (overlapping image/buffer bind, untracked/sparse bind
     * on a memory with tracked images) or a tracked ALIAS_BIT image is destroyed

@@ -570,6 +570,7 @@ hk_frame_anatomy_init(struct hk_device *dev)
    fflush(fa->file);
 
    dev->frame_anatomy = fa;
+   dev->cover_notes = fa->cover_notes;
 }
 
 void
@@ -579,6 +580,7 @@ hk_frame_anatomy_finish(struct hk_device *dev)
    if (!fa)
       return;
    dev->frame_anatomy = NULL;
+   dev->cover_notes = false;
 
    simple_mtx_lock(&fa->lock);
    hk_fa_flush(fa, dev, true);
@@ -919,7 +921,7 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       if (!cover_miss && (!vs || (!vs->info.vs.position.components &&
                                  !vs->info.vs.covers_clip_mask)))
          cover_miss = "vs_pattern";
-      HK_FA_APPEND(" cover_miss=%s", cover_miss ? cover_miss : "draw_state");
+      HK_FA_APPEND(" cover_miss=%s", cover_miss ? cover_miss : "draw_state(no_proof)");
    }
 
    if (cs->anatomy_area.extent.width)

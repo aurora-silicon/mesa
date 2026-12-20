@@ -875,18 +875,18 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
                           struct hk_device_memory *mem, uint64_t offset)
 {
    if (!dev->dev.ops.bo_mmap_independent) {
-      hk_cover_note_write(mem);
+      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
       return "no_independent_map";
    }
    if (!buffer->va_bind_tracked || buffer->vk.create_flags) {
-      hk_cover_note_write(mem);
+      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
       return buffer->vk.create_flags ? "create_flags" : "untracked_binding";
    }
    if (!mem->bo || !mem->bo->va || !mem->vk.size ||
        mem->vk.size > mem->bo->size || offset > mem->vk.size ||
        buffer->vk.size > mem->vk.size - offset ||
        hk_device_memory_addr(mem) > UINT64_MAX - mem->vk.size) {
-      hk_cover_note_write(mem);
+      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
       return "allocation_bounds";
    }
 
@@ -912,9 +912,9 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
       VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT;
 
    if (reject)
-      hk_cover_note_write(mem);
+      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
    else if (!usage || (usage & ~allowed))
-      hk_cover_note_range(mem, offset, buffer->vk.size, true);
+      hk_cover_note_range(mem, offset, buffer->vk.size, HK_COVER_WRITE_USAGE);
    if (usage & VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT)
       p_atomic_set(&mem->cover_bda, true);
 

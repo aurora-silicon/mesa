@@ -4300,6 +4300,21 @@ hk_g17p_zls_elide_store(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
    }
 }
 
+/* The first failed proof is more useful than a subsequent failure to
+ * select its background. Keep the note on the recording, never on a shader. */
+#define HK_COVER_REJECT(reason)                                               \
+   do {                                                                       \
+      if (unlikely(dev->cover_notes) && !cs->anatomy_cover_miss)              \
+         cs->anatomy_cover_miss = "draw_state(" reason ")";                   \
+      return;                                                                 \
+   } while (0)
+
+#define HK_COVER_REJECT_IF(condition, reason)                                 \
+   do {                                                                       \
+      if (condition)                                                          \
+         HK_COVER_REJECT(reason);                                             \
+   } while (0)
+
 /* G17P and M5: a colour attachment that a single-stream pass loads and stores,
  * but that no draw or clear wrote and no fragment shader read, keeps its
  * memory contents as they are. Its end-of-tile stores, partial-render ones
@@ -4332,14 +4347,17 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    /* The rebuilt programs may drop every colour store; HAL300 (M5, G18G) has
     * an empty end-of-tile program only for single-layer, non-spilling colour
     * tiles (hk_build_m5_empty_bg_eot()), multisampled ones included. */
-   if (!(agx_chip_agx3_path(dev->dev.chip) || agx_chip_is_agx2(dev->dev.chip)) ||
-       cs != render->zls_first_cs || cmd->in_meta || render->color_read ||
-       render->view_mask || render->layer_count > 1 ||
-       (hal300 ? !hk_m5_color_imageblock_supported(&render->tilebuffer)
-               : agx_tilebuffer_spills(&render->tilebuffer)) ||
-       (render->flags & (VK_RENDERING_SUSPENDING_BIT |
-                         VK_RENDERING_RESUMING_BIT)))
-      return;
+   HK_COVER_REJECT_IF(!(agx_chip_agx3_path(dev->dev.chip) ||
+                        agx_chip_is_agx2(dev->dev.chip)), "chip");
+   HK_COVER_REJECT_IF(cs != render->zls_first_cs, "stream");
+   HK_COVER_REJECT_IF(cmd->in_meta, "meta");
+   HK_COVER_REJECT_IF(render->color_read, "color_read");
+   HK_COVER_REJECT_IF(render->view_mask || render->layer_count > 1, "layers");
+   HK_COVER_REJECT_IF(hal300 ? !hk_m5_color_imageblock_supported(&render->tilebuffer)
+                             : agx_tilebuffer_spills(&render->tilebuffer),
+                      "tilebuffer");
+   HK_COVER_REJECT_IF(render->flags & (VK_RENDERING_SUSPENDING_BIT |
+                                       VK_RENDERING_RESUMING_BIT), "resume");
 
    const bool incomplete_render_area =
       render->area.offset.x > 0 || render->area.offset.y > 0 ||
@@ -4348,8 +4366,7 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    /* A direct resolve writes whole tiles; outside a partial render area its
     * background program merges the destination (preserve_resolve_outside),
     * which is built from the attachment's own load. */
-   if (direct_resolve && incomplete_render_area)
-      return;
+   HK_COVER_REJECT_IF(direct_resolve && incomplete_render_area, "resolve_area");
 
    VkRenderingAttachmentInfo atts[HK_MAX_RTS], bg_atts[HK_MAX_RTS];
    uint8_t elide = 0, covered = 0;
@@ -4357,10 +4374,11 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
                                 ? cs->cover_draw.mask : 0;
    for (uint32_t i = 0; i < render->color_att_count; ++i) {
       const struct hk_attachment *att = &render->color_att[i];
-      if ((att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
-           incomplete_render_area) ||
-          att->flags || (hal300 && att->resolve_mode != VK_RESOLVE_MODE_NONE))
-         return;
+      HK_COVER_REJECT_IF(att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+                         incomplete_render_area, "clear_area");
+      HK_COVER_REJECT_IF(att->flags, "attachment_flags");
+      HK_COVER_REJECT_IF(hal300 && att->resolve_mode != VK_RESOLVE_MODE_NONE,
+                         "resolve");
 
       atts[i] = (VkRenderingAttachmentInfo){
          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -4398,8 +4416,12 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
    /* A deferred decision changes only the main background. Do not couple
     * it to dropping a store or rebuilding a partial-render program. */
-   if ((!elide && !covered) || (candidate && elide))
-      return;
+   HK_COVER_REJECT_IF(candidate && elide, "store_elision");
+   if (!elide && !covered) {
+      HK_COVER_REJECT_IF(cs->m5_continued_pass, "continued");
+      HK_COVER_REJECT_IF(incomplete_render_area, "render_area");
+      HK_COVER_REJECT("no_load");
+   }
 
    const VkRenderingInfo info = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
@@ -4417,6 +4439,8 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if (!vk_command_buffer_has_error(&cmd->vk) && bg_main.usc) {
          cs->cover_draw.mask = covered;
          cs->cover_draw.bg = bg_main;
+      } else {
+         HK_COVER_REJECT("background");
       }
       return;
    }
@@ -4477,40 +4501,51 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    render->first_draw_seen = true;
    render->color_covered = 0;
    render->depth_covered = false;
-   if (!(agx_chip_agx3_path(dev->dev.chip) || agx_chip_is_agx2(dev->dev.chip)) ||
-       cmd->in_meta ||
-       cs != render->zls_first_cs || cs->stats.cmds || cs->m5_continued_pass ||
-       hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
-                                       cmd->conditional_meta) ||
-       agx_is_indirect(draw.b) || draw.b.count[1] == 0 ||
-       render->view_mask || render->layer_count > 1 ||
-       gfx->shaders[MESA_SHADER_GEOMETRY] ||
-       gfx->shaders[MESA_SHADER_TESS_EVAL] || gfx->shaders[MESA_SHADER_MESH])
-      return;
+   HK_COVER_REJECT_IF(!(agx_chip_agx3_path(dev->dev.chip) ||
+                        agx_chip_is_agx2(dev->dev.chip)), "chip");
+   HK_COVER_REJECT_IF(cmd->in_meta, "meta");
+   HK_COVER_REJECT_IF(cs != render->zls_first_cs, "stream");
+   HK_COVER_REJECT_IF(cs->stats.cmds, "prior_draw");
+   HK_COVER_REJECT_IF(cs->m5_continued_pass, "continued");
+   HK_COVER_REJECT_IF(hk_conditional_render_is_active(
+                         &cmd->state.conditional, cmd->in_meta, cmd->conditional_meta),
+                      "conditional");
+   HK_COVER_REJECT_IF(agx_is_indirect(draw.b), "indirect");
+   HK_COVER_REJECT_IF(!draw.b.count[1], "instances");
+   HK_COVER_REJECT_IF(render->view_mask || render->layer_count > 1, "layers");
+   HK_COVER_REJECT_IF(gfx->shaders[MESA_SHADER_GEOMETRY] ||
+                      gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+                      gfx->shaders[MESA_SHADER_MESH], "stages");
 
    const struct hk_shader *vs = hk_bound_hw_vs(gfx);
    const struct hk_shader *fs = hk_bound_fs(cmd);
-   if (!vs || !fs || fs->info.fs.may_kill || fs->b.info.reads_tib)
-      return;
+   HK_COVER_REJECT_IF(!vs || !fs, "shader");
+   HK_COVER_REJECT_IF(fs->info.fs.may_kill, "discard");
+   HK_COVER_REJECT_IF(fs->b.info.reads_tib, "tile_read");
 
    const uint8_t cover_mask = vs->info.vs.covers_clip_mask;
    const bool buffered = vs->info.vs.position.components != 0;
    if (!buffered) {
-      if (draw.indexed || !(cover_mask & HK_VS_COVER_SHAPES_MASK))
-         return;
-      if (draw.start && draw.start_instance) {
-         if (!(cover_mask & HK_VS_COVER_INDEP_BOTH_BIT))
-            return;
-      } else if (draw.start && !(cover_mask & HK_VS_COVER_INDEP_FIRST_VERTEX_BIT)) {
-         return;
-      } else if (draw.start_instance &&
-                 !(cover_mask & HK_VS_COVER_INDEP_FIRST_INSTANCE_BIT)) {
+      if (!(cover_mask & HK_VS_COVER_SHAPES_MASK)) {
+         if (unlikely(dev->cover_notes))
+            cs->anatomy_cover_miss = "vs_pattern";
          return;
       }
-      if ((cover_mask & HK_VS_COVER_Z_NEG_ONE_OR_CLAMP_BIT) &&
-          !dyn->vp.depth_clip_negative_one_to_one &&
-          vk_rasterization_state_depth_clip_enable(&dyn->rs))
-         return;
+      HK_COVER_REJECT_IF(draw.indexed, "indexed");
+      if (draw.start && draw.start_instance) {
+         HK_COVER_REJECT_IF(!(cover_mask & HK_VS_COVER_INDEP_BOTH_BIT), "starts");
+      } else {
+         HK_COVER_REJECT_IF(draw.start &&
+                            !(cover_mask & HK_VS_COVER_INDEP_FIRST_VERTEX_BIT),
+                            "first_vertex");
+         HK_COVER_REJECT_IF(draw.start_instance &&
+                            !(cover_mask & HK_VS_COVER_INDEP_FIRST_INSTANCE_BIT),
+                            "first_instance");
+      }
+      HK_COVER_REJECT_IF((cover_mask & HK_VS_COVER_Z_NEG_ONE_OR_CLAMP_BIT) &&
+                         !dyn->vp.depth_clip_negative_one_to_one &&
+                         vk_rasterization_state_depth_clip_enable(&dyn->rs),
+                         "depth_clip");
    }
 
    const VkPrimitiveTopology topology = dyn->ia.primitive_topology;
@@ -4527,35 +4562,35 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    } else if (vcount == 6 && topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
       shape = HK_VS_COVER_QUAD6_LIST;
    } else {
-      return;
+      HK_COVER_REJECT("topo");
    }
-   if (!buffered && !(cover_mask & BITFIELD_BIT(shape)))
-      return;
+   HK_COVER_REJECT_IF(!buffered && !(cover_mask & BITFIELD_BIT(shape)), "shape");
 
    const unsigned samples = MAX2(dyn->ms.rasterization_samples, 1);
-   if (dyn->rs.rasterizer_discard_enable ||
-       dyn->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK ||
-       dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL ||
-       dyn->rs.conservative_mode !=
-          VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT ||
-       dyn->ms.alpha_to_coverage_enable || dyn->cb.logic_op_enable ||
-       (dyn->ms.sample_mask & BITFIELD_MASK(samples)) != BITFIELD_MASK(samples))
-      return;
-
-   if ((render->depth_att.iview &&
-        ((dyn->ds.depth.test_enable &&
-          dyn->ds.depth.compare_op != VK_COMPARE_OP_ALWAYS) ||
-         dyn->ds.depth.bounds_test.enable)) ||
-       (render->stencil_att.iview && dyn->ds.stencil.test_enable &&
-        (dyn->ds.stencil.front.op.compare != VK_COMPARE_OP_ALWAYS ||
-         dyn->ds.stencil.back.op.compare != VK_COMPARE_OP_ALWAYS)))
-      return;
+   HK_COVER_REJECT_IF(dyn->rs.rasterizer_discard_enable, "raster_discard");
+   HK_COVER_REJECT_IF(dyn->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK, "cull");
+   HK_COVER_REJECT_IF(dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL, "polygon");
+   HK_COVER_REJECT_IF(dyn->rs.conservative_mode !=
+                      VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT,
+                      "conservative");
+   HK_COVER_REJECT_IF(dyn->ms.alpha_to_coverage_enable, "alpha_to_coverage");
+   HK_COVER_REJECT_IF(dyn->cb.logic_op_enable, "logic_op");
+   HK_COVER_REJECT_IF((dyn->ms.sample_mask & BITFIELD_MASK(samples)) !=
+                      BITFIELD_MASK(samples), "msaa");
+   HK_COVER_REJECT_IF(render->depth_att.iview &&
+                      ((dyn->ds.depth.test_enable &&
+                        dyn->ds.depth.compare_op != VK_COMPARE_OP_ALWAYS) ||
+                       dyn->ds.depth.bounds_test.enable), "depth");
+   HK_COVER_REJECT_IF(render->stencil_att.iview && dyn->ds.stencil.test_enable &&
+                      (dyn->ds.stencil.front.op.compare != VK_COMPARE_OP_ALWAYS ||
+                       dyn->ds.stencil.back.op.compare != VK_COMPARE_OP_ALWAYS),
+                      "stencil");
 
    const VkRect2D area = render->area;
    const float ax0 = area.offset.x, ay0 = area.offset.y;
    const float ax1 = ax0 + area.extent.width, ay1 = ay0 + area.extent.height;
-   if (dyn->vp.viewport_count != 1 || dyn->vp.scissor_count != 1)
-      return;
+   HK_COVER_REJECT_IF(dyn->vp.viewport_count != 1, "viewport");
+   HK_COVER_REJECT_IF(dyn->vp.scissor_count != 1, "scissor");
    const VkViewport *vp = &dyn->vp.viewports[0];
    if (!isfinite(vp->x) || !isfinite(vp->y) ||
        !isfinite(vp->width) || !isfinite(vp->height) ||
@@ -4563,17 +4598,16 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        MAX2(vp->x, vp->x + vp->width) < ax1 ||
        MIN2(vp->y, vp->y + vp->height) > ay0 ||
        MAX2(vp->y, vp->y + vp->height) < ay1)
-      return;
+      HK_COVER_REJECT("viewport");
    const VkRect2D *sc = &dyn->vp.scissors[0];
    if (sc->offset.x > area.offset.x || sc->offset.y > area.offset.y ||
        (int64_t)sc->offset.x + sc->extent.width < ax1 ||
        (int64_t)sc->offset.y + sc->extent.height < ay1)
-      return;
+      HK_COVER_REJECT("scissor");
 
    enum hk_vs_cover_winding required = HK_VS_COVER_WINDING_MIXED;
    if (dyn->rs.cull_mode != VK_CULL_MODE_NONE) {
-      if (vp->width == 0.0f || vp->height == 0.0f)
-         return;
+      HK_COVER_REJECT_IF(vp->width == 0.0f || vp->height == 0.0f, "viewport");
       /* A positive framebuffer cross is CW. Reverse for a flipped viewport
        * and again if only the back faces survive. */
       bool cw = (dyn->rs.front_face == VK_FRONT_FACE_CLOCKWISE) ^
@@ -4582,7 +4616,7 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       required = cw ? HK_VS_COVER_WINDING_CW : HK_VS_COVER_WINDING_CCW;
       if (!buffered &&
           ((vs->info.vs.covers_clip_winding >> (2 * shape)) & 3) != required)
-         return;
+         HK_COVER_REJECT("cull");
    }
 
    uint8_t covered = 0;
@@ -4590,15 +4624,26 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const struct hk_attachment *att = &render->color_att[i];
       /* A disabled colour write keeps the attachment (preserve_rt in the
        * epilog), so it is not covered even when its write mask is full. */
-      if (!att->iview || !(gfx->fast_link_fs.app_color_written & BITFIELD_BIT(i)) ||
-          !(dyn->cb.color_write_enables & BITFIELD_BIT(i)) ||
-          dyn->cb.attachments[i].blend_enable)
+      if (!att->iview)
          continue;
+      if (!(gfx->fast_link_fs.app_color_written & BITFIELD_BIT(i)) ||
+          !(dyn->cb.color_write_enables & BITFIELD_BIT(i)) ||
+          dyn->cb.attachments[i].blend_enable) {
+         if (unlikely(dev->cover_notes) && att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
+            cs->anatomy_cover_miss =
+               !(gfx->fast_link_fs.app_color_written & BITFIELD_BIT(i))
+                  ? "draw_state(output)"
+                  : !(dyn->cb.color_write_enables & BITFIELD_BIT(i))
+                       ? "draw_state(write_enable)" : "draw_state(blend)";
+         continue;
+      }
       const unsigned channels = util_format_get_nr_components(
          vk_format_to_pipe_format(att->iview->vk.format));
       if ((dyn->cb.attachments[i].write_mask & BITFIELD_MASK(channels)) ==
           BITFIELD_MASK(channels))
          covered |= BITFIELD_BIT(i);
+      else if (unlikely(dev->cover_notes) && att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
+         cs->anatomy_cover_miss = "draw_state(write_mask)";
    }
    if (buffered) {
       if (covered) {
@@ -4607,7 +4652,7 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                             shape, required);
          if (!miss)
             cs->cover_draw.mask = covered;
-         else if (unlikely(dev->frame_anatomy))
+         else if (unlikely(dev->cover_notes))
             cs->anatomy_cover_miss = miss;
       }
       return;
@@ -4623,6 +4668,9 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        dyn->ds.depth.write_enable && !dyn->ds.depth.bounds_test.enable)
       render->depth_covered = true;
 }
+
+#undef HK_COVER_REJECT_IF
+#undef HK_COVER_REJECT
 
 static void
 hk_pack_zls_control_final(struct agx_zls_control_packed *packed,
@@ -31120,7 +31168,7 @@ hk_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer,
       uint32_t idx = firstBinding + i;
       uint64_t size = pSizes ? pSizes[i] : VK_WHOLE_SIZE;
 
-      hk_cover_buffer_write_range(buffer, pOffsets[i], size);
+      hk_cover_buffer_write_range(buffer, pOffsets[i], size, HK_COVER_WRITE_XFB);
       gfx->xfb[idx] = hk_buffer_addr_range(buffer, pOffsets[i], size, false);
    }
 }
@@ -31251,7 +31299,7 @@ hk_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer,
       VK_FROM_HANDLE(hk_buffer, buffer, pCounterBuffers[i]);
       hk_cover_buffer_write_range(buffer,
                                   pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0,
-                                  sizeof(uint32_t));
+                                  sizeof(uint32_t), HK_COVER_WRITE_XFB);
    }
    hk_begin_end_xfb(commandBuffer, firstCounterBuffer, counterBufferCount,
                     addrs, false);

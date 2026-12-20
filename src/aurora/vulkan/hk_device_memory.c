@@ -548,6 +548,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    if (!mem)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   mem->cover_notes = dev->cover_notes;
    mem->map = NULL;
    if (fd_info && fd_info->handleType) {
       assert(
@@ -1161,7 +1162,7 @@ hk_GetDeviceMemoryOpaqueCaptureAddress(
  * allocation. Half-open intervals may touch without aliasing. */
 struct hk_cover_write {
    uint64_t lo, hi;
-   bool unsupported;
+   enum hk_cover_write_cause cause;
 };
 
 /* First interval ending at or after lo. */
@@ -1180,18 +1181,77 @@ hk_cover_lower_bound(const struct hk_cover_write *ranges, unsigned count,
    return first;
 }
 
+/* Notes need the first cause for each byte. Keep existing intervals and
+ * insert only uncovered gaps, even when one write bridges several causes.
+ * The normal path below still coalesces the entire union. */
+static void
+hk_cover_note_gaps(struct hk_device_memory *mem, uint64_t lo, uint64_t hi,
+                   enum hk_cover_write_cause cause)
+{
+   struct util_dynarray *writes = &mem->cover_writes;
+   struct hk_cover_write *ranges = writes->data;
+   unsigned count = util_dynarray_num_elements(writes, struct hk_cover_write);
+   unsigned i = hk_cover_lower_bound(ranges, count, lo + 1);
+   while (lo < hi) {
+      if (i < count && ranges[i].lo <= lo) {
+         lo = ranges[i++].hi;
+         continue;
+      }
+      const uint64_t end = i < count ? MIN2(hi, ranges[i].lo) : hi;
+      if (!util_dynarray_resize(writes, struct hk_cover_write, count + 1)) {
+         hk_cover_note_write(mem, HK_COVER_WRITE_OOM);
+         return;
+      }
+      ranges = writes->data;
+      memmove(ranges + i + 1, ranges + i, (count - i) * sizeof(*ranges));
+      ranges[i++] = (struct hk_cover_write){lo, end, cause};
+      count++;
+      lo = end;
+   }
+}
+
+static const char *
+hk_cover_write_miss(const struct hk_device_memory *mem,
+                    enum hk_cover_write_cause cause)
+{
+   if (cause == HK_COVER_WRITE_USAGE)
+      return "usage";
+   if (likely(!mem->cover_notes))
+      return "gpu_written";
+
+   switch (cause) {
+   case HK_COVER_WRITE_BIND: return "gpu_written(bind)";
+   case HK_COVER_WRITE_SPARSE: return "gpu_written(sparse)";
+   case HK_COVER_WRITE_COPY: return "gpu_written(copy)";
+   case HK_COVER_WRITE_FILL: return "gpu_written(fill)";
+   case HK_COVER_WRITE_UPDATE: return "gpu_written(update)";
+   case HK_COVER_WRITE_MARKER: return "gpu_written(marker)";
+   case HK_COVER_WRITE_QUERY: return "gpu_written(query)";
+   case HK_COVER_WRITE_STORAGE: return "gpu_written(storage)";
+   case HK_COVER_WRITE_XFB: return "gpu_written(xfb)";
+   case HK_COVER_WRITE_BDA: return "gpu_written(bda)";
+   case HK_COVER_WRITE_OOM: return "gpu_written(oom)";
+   default: return "gpu_written";
+   }
+}
+
 void
 hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
-                    uint64_t size, bool unsupported)
+                    uint64_t size, enum hk_cover_write_cause cause)
 {
    if (p_atomic_read(&mem->cover_gpu_written))
       return;
    if (!size || offset >= mem->vk.size || size > mem->vk.size - offset) {
-      hk_cover_note_write(mem);
+      hk_cover_note_write(mem, cause);
       return;
    }
 
    simple_mtx_lock(&mem->shader_reach.lock);
+   if (unlikely(mem->cover_notes)) {
+      hk_cover_note_gaps(mem, offset, offset + size, cause);
+      simple_mtx_unlock(&mem->shader_reach.lock);
+      return;
+   }
    struct util_dynarray *writes = &mem->cover_writes;
    struct hk_cover_write *ranges = writes->data;
    unsigned count = util_dynarray_num_elements(writes, struct hk_cover_write);
@@ -1201,28 +1261,30 @@ hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
    while (end < count && ranges[end].lo <= hi) {
       offset = MIN2(offset, ranges[end].lo);
       hi = MAX2(hi, ranges[end].hi);
-      unsupported |= ranges[end].unsupported;
+      if (ranges[end].cause == HK_COVER_WRITE_USAGE)
+         cause = HK_COVER_WRITE_USAGE;
       end++;
    }
    if (end != first + 1) {
       unsigned n = count - (end - first) + 1;
       if (!util_dynarray_resize(writes, struct hk_cover_write, n)) {
-         hk_cover_note_write(mem);
+         hk_cover_note_write(mem, HK_COVER_WRITE_OOM);
          simple_mtx_unlock(&mem->shader_reach.lock);
          return;
       }
       ranges = writes->data;
       memmove(ranges + first + 1, ranges + end, (count - end) * sizeof(*ranges));
    }
-   ranges[first] = (struct hk_cover_write){offset, hi, unsupported};
+   ranges[first] = (struct hk_cover_write){offset, hi, cause};
    simple_mtx_unlock(&mem->shader_reach.lock);
 }
 
 const char *
 hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset, uint64_t size)
 {
-   if (p_atomic_read(&mem->cover_gpu_written))
-      return "gpu_written";
+   const uint8_t cause = p_atomic_read(&mem->cover_gpu_written);
+   if (cause)
+      return hk_cover_write_miss(mem, cause);
    const char *miss = NULL;
    simple_mtx_lock(&mem->shader_reach.lock);
    const struct util_dynarray *writes = &mem->cover_writes;
@@ -1230,7 +1292,7 @@ hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset, uint64_t size
    unsigned count = util_dynarray_num_elements(writes, struct hk_cover_write);
    unsigned i = hk_cover_lower_bound(ranges, count, offset + 1);
    if (i < count && ranges[i].lo < offset + size)
-      miss = ranges[i].unsupported ? "usage" : "gpu_written";
+      miss = hk_cover_write_miss(mem, ranges[i].cause);
    simple_mtx_unlock(&mem->shader_reach.lock);
    return miss;
 }
@@ -1249,7 +1311,8 @@ hk_cover_address_write(struct hk_device *dev, uint64_t addr, uint64_t size)
    if (node) {
       struct hk_device_memory *mem =
          rb_node_data(struct hk_device_memory, node, cover_node);
-      hk_cover_note_range(mem, addr - hk_device_memory_addr(mem), size, false);
+      hk_cover_note_range(mem, addr - hk_device_memory_addr(mem), size,
+                          HK_COVER_WRITE_BDA);
    } else {
       p_atomic_set(&dev->cover_physical_writes, true);
    }

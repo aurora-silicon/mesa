@@ -38,6 +38,21 @@ struct hk_memory_shader_reach {
    } ranges[HK_MEMORY_SHADER_RANGES];
 };
 
+enum hk_cover_write_cause {
+   HK_COVER_WRITE_USAGE = 1,
+   HK_COVER_WRITE_BIND,
+   HK_COVER_WRITE_SPARSE,
+   HK_COVER_WRITE_COPY,
+   HK_COVER_WRITE_FILL,
+   HK_COVER_WRITE_UPDATE,
+   HK_COVER_WRITE_MARKER,
+   HK_COVER_WRITE_QUERY,
+   HK_COVER_WRITE_STORAGE,
+   HK_COVER_WRITE_XFB,
+   HK_COVER_WRITE_BDA,
+   HK_COVER_WRITE_OOM,
+};
+
 struct hk_device_memory {
    struct vk_device_memory vk;
 
@@ -87,7 +102,8 @@ struct hk_device_memory {
    struct rb_node cover_node;
    uint64_t cover_size;
    /* Sticky across all buffer lifetimes on this allocation. */
-   bool cover_gpu_written;
+   uint8_t cover_gpu_written; /* enum hk_cover_write_cause, or 0 */
+   bool cover_notes;
    /* Sorted, disjoint byte intervals under shader_reach.lock. */
    struct util_dynarray cover_writes;
    const char *cover_reject; /* Immutable after insertion in cover_inputs. */
@@ -179,16 +195,16 @@ hk_cover_memory_reject(const struct hk_device_memory *mem,
 }
 
 void hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
-                         uint64_t size, bool unsupported);
+                         uint64_t size, enum hk_cover_write_cause cause);
 const char *hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset,
                                 uint64_t size);
 void hk_cover_address_write(struct hk_device *dev, uint64_t addr, uint64_t size);
 
 static inline void
-hk_cover_note_write(struct hk_device_memory *mem)
+hk_cover_note_write(struct hk_device_memory *mem, enum hk_cover_write_cause cause)
 {
    if (mem && !p_atomic_read(&mem->cover_gpu_written))
-      p_atomic_set(&mem->cover_gpu_written, true);
+      p_atomic_cmpxchg(&mem->cover_gpu_written, 0, cause);
 }
 
 static inline int

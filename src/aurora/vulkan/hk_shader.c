@@ -16356,34 +16356,119 @@ hk_position_input(nir_scalar s, unsigned *channel)
    return loc - VERT_ATTRIB_GENERIC0;
 }
 
-/* The draw side requires instanceCount == 1 and firstInstance == 0. */
+/* hk_cover_record requires instanceCount == 1 and firstInstance == 0
+ * for every buffered proof, so both instance system values are zero.
+ * Reject wrapping arithmetic and lossy conversions at each NIR width. */
 static bool
-hk_position_zero_index(nir_scalar s, unsigned depth)
+hk_position_eval_zero_instance_index(nir_scalar s, unsigned depth, int64_t *val)
 {
-   if (nir_scalar_is_const(s))
-      return nir_scalar_is_zero(s);
-   if (nir_scalar_is_intrinsic(s))
+   const unsigned bits = s.def->bit_size;
+   if (!depth || (bits != 32 && bits != 64))
+      return false;
+   if (nir_scalar_is_const(s)) {
+      *val = nir_scalar_as_int(s);
+      return true;
+   }
+   if (nir_scalar_is_intrinsic(s)) {
+      *val = 0;
       return nir_scalar_intrinsic_op(s) == nir_intrinsic_load_instance_id ||
              nir_scalar_intrinsic_op(s) == nir_intrinsic_load_base_instance;
-   if (!depth || !nir_scalar_is_alu(s))
+   }
+   if (!nir_scalar_is_alu(s))
       return false;
 
    const nir_op op = nir_scalar_alu_op(s);
-   if (op != nir_op_iadd && op != nir_op_imul)
+   if (op != nir_op_iadd && op != nir_op_isub && op != nir_op_imul &&
+       op != nir_op_ishl && op != nir_op_ineg && op != nir_op_i2i32 &&
+       op != nir_op_i2i64 && op != nir_op_u2u32 && op != nir_op_u2u64)
       return false;
-   nir_scalar a = nir_scalar_chase_alu_src(s, 0);
-   nir_scalar b = nir_scalar_chase_alu_src(s, 1);
-   if (op == nir_op_imul)
-      return hk_position_zero_index(a, depth - 1) ||
-             hk_position_zero_index(b, depth - 1);
-   return hk_position_zero_index(a, depth - 1) &&
-          hk_position_zero_index(b, depth - 1);
+
+   int64_t a, b = 0;
+   if (!hk_position_eval_zero_instance_index(nir_scalar_chase_alu_src(s, 0),
+                                              depth - 1, &a) ||
+       (nir_op_infos[op].num_inputs == 2 &&
+        !hk_position_eval_zero_instance_index(nir_scalar_chase_alu_src(s, 1),
+                                               depth - 1, &b)))
+      return false;
+
+   switch (op) {
+   case nir_op_iadd:
+      if (__builtin_add_overflow(a, b, val))
+         return false;
+      break;
+   case nir_op_isub:
+      if (__builtin_sub_overflow(a, b, val))
+         return false;
+      break;
+   case nir_op_ineg:
+      if (__builtin_sub_overflow(0, a, val))
+         return false;
+      break;
+   case nir_op_imul:
+      if (__builtin_mul_overflow(a, b, val))
+         return false;
+      break;
+   case nir_op_ishl:
+      if (a < 0 || b < 0 || b >= bits || a > (INT64_MAX >> b))
+         return false;
+      *val = a << b;
+      break;
+   case nir_op_u2u32:
+   case nir_op_u2u64:
+      if (a < 0)
+         return false;
+      FALLTHROUGH;
+   case nir_op_i2i32:
+   case nir_op_i2i64:
+      *val = a;
+      break;
+   default:
+      return false;
+   }
+   return bits == 64 || (*val >= INT32_MIN && *val <= INT32_MAX);
+}
+
+static bool
+hk_position_add_offset(uint32_t *offset, nir_src index, unsigned stride)
+{
+   int64_t i;
+   if (!stride || !hk_position_eval_zero_instance_index(
+                     nir_scalar_resolved(index.ssa, 0), 10, &i) ||
+       i < 0 || i > (UINT32_MAX - *offset) / stride)
+      return false;
+   *offset += (uint32_t)i * stride;
+   return true;
 }
 
 struct hk_position_row {
    nir_scalar coeff[4];
    int attrib;
 };
+
+static bool
+hk_position_product(struct hk_position_row *row, nir_scalar a, nir_scalar b)
+{
+   if (nir_scalar_is_const(a) || nir_scalar_is_const(b)) {
+      const bool left = nir_scalar_is_const(a);
+      if (row->coeff[3].def || nir_scalar_as_float(left ? a : b) != 1.0)
+         return false;
+      row->coeff[3] = left ? b : a;
+      return true;
+   }
+
+   unsigned col;
+   int attr = hk_position_input(a, &col);
+   if (attr < 0) {
+      attr = hk_position_input(b, &col);
+      b = a;
+   }
+   if (attr < 0 || (row->attrib >= 0 && row->attrib != attr) ||
+       col >= 3 || row->coeff[col].def)
+      return false;
+   row->attrib = attr;
+   row->coeff[col] = b;
+   return true;
+}
 
 static bool
 hk_position_row_terms(struct hk_position_row *row, nir_scalar s, unsigned depth)
@@ -16400,6 +16485,18 @@ hk_position_row_terms(struct hk_position_row *row, nir_scalar s, unsigned depth)
       return false;
 
    const nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_fdot4) {
+      const nir_alu_instr *dot = nir_scalar_as_alu(s);
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_scalar a = nir_scalar_resolved(dot->src[0].src.ssa,
+                                            dot->src[0].swizzle[i]);
+         nir_scalar b = nir_scalar_resolved(dot->src[1].src.ssa,
+                                            dot->src[1].swizzle[i]);
+         if (!hk_position_product(row, a, b))
+            return false;
+      }
+      return true;
+   }
    if (op != nir_op_fadd && op != nir_op_fmul &&
        op != nir_op_ffma && op != nir_op_ffma_weak)
       return false;
@@ -16409,74 +16506,68 @@ hk_position_row_terms(struct hk_position_row *row, nir_scalar s, unsigned depth)
       return hk_position_row_terms(row, a, depth - 1) &&
              hk_position_row_terms(row, b, depth - 1);
 
-   unsigned col;
-   int attr = hk_position_input(a, &col);
-   if (attr < 0) {
-      attr = hk_position_input(b, &col);
-      b = a;
-   }
-   if (attr < 0 || (row->attrib >= 0 && row->attrib != attr) ||
-       col >= 3 || row->coeff[col].def)
+   if (!hk_position_product(row, a, b))
       return false;
-   row->attrib = attr;
-   row->coeff[col] = b;
    return op == nir_op_fmul ||
           hk_position_row_terms(row, nir_scalar_chase_alu_src(s, 2), depth - 1);
 }
 
-/* Walk only explicit, constant byte offsets from descriptor element zero.
- * Reject casts inside the path, pointer arithmetic and strided vector loads. */
+/* Follow explicit byte offsets back to descriptor element zero. Reject
+ * casts inside the path, pointer arithmetic and strided vector loads. */
 static bool
 hk_position_coefficient(nir_scalar s, struct hk_vs_position *p,
                          unsigned element, bool first)
 {
-   if (!s.def || s.def->bit_size != 32 || !nir_scalar_is_intrinsic(s) ||
-       nir_scalar_intrinsic_op(s) != nir_intrinsic_load_deref)
+   if (!s.def || s.def->bit_size != 32 || !nir_scalar_is_intrinsic(s))
       return false;
    nir_intrinsic_instr *load = nir_def_as_intrinsic(s.def);
-   nir_deref_instr *d = nir_src_as_deref(load->src[0]);
-   if (!d || d->modes != nir_var_mem_ubo ||
-       (nir_intrinsic_access(load) & ACCESS_VOLATILE) ||
-       (glsl_get_explicit_stride(d->type) && glsl_get_explicit_stride(d->type) != 4))
-      return false;
-
-   uint64_t offset = 4 * s.comp;
-   while (d->deref_type != nir_deref_type_cast) {
-      nir_deref_instr *parent = nir_deref_instr_parent(d);
-      if (!parent)
+   uint32_t offset = 4 * s.comp;
+   nir_intrinsic_instr *desc;
+   if (load->intrinsic == nir_intrinsic_load_ubo) {
+      if (!hk_position_add_offset(&offset, load->src[1], 1))
          return false;
-      if (d->deref_type == nir_deref_type_struct) {
-         int field = glsl_get_struct_field_offset(parent->type, d->strct.index);
-         if (field < 0)
+      desc = nir_src_as_intrinsic(load->src[0]);
+   } else if (load->intrinsic == nir_intrinsic_load_deref) {
+      nir_deref_instr *d = nir_src_as_deref(load->src[0]);
+      if (!d || d->modes != nir_var_mem_ubo ||
+          (glsl_get_explicit_stride(d->type) &&
+           glsl_get_explicit_stride(d->type) != 4))
+         return false;
+
+      while (d->deref_type != nir_deref_type_cast) {
+         nir_deref_instr *parent = nir_deref_instr_parent(d);
+         if (!parent)
             return false;
-         offset += field;
-      } else if (d->deref_type == nir_deref_type_array) {
-         const unsigned stride = nir_deref_instr_array_stride(d);
-         if (!stride)
-            return false;
-         if (nir_src_is_const(d->arr.index)) {
-            uint64_t index = nir_src_as_uint(d->arr.index);
-            if (index > UINT32_MAX / stride)
+         if (d->deref_type == nir_deref_type_struct) {
+            int field = glsl_get_struct_field_offset(parent->type, d->strct.index);
+            if (field < 0 || (unsigned)field > UINT32_MAX - offset)
                return false;
-            offset += index * stride;
-         } else if (!hk_position_zero_index(
-                       nir_scalar_resolved(d->arr.index.ssa, 0), 4)) {
+            offset += field;
+         } else if (d->deref_type == nir_deref_type_array) {
+            if (!hk_position_add_offset(&offset, d->arr.index,
+                                        nir_deref_instr_array_stride(d)))
+               return false;
+         } else {
             return false;
          }
-      } else {
-         return false;
+         d = parent;
       }
-      d = parent;
+      desc = nir_src_as_intrinsic(d->parent);
+   } else {
+      return false;
    }
 
-   nir_intrinsic_instr *desc = nir_src_as_intrinsic(d->parent);
+   if (nir_intrinsic_access(load) & ACCESS_VOLATILE)
+      return false;
    if (!desc || desc->intrinsic != nir_intrinsic_load_vulkan_descriptor ||
        nir_intrinsic_desc_type(desc) != nir_descriptor_type_uniform_buffer)
       return false;
    nir_intrinsic_instr *idx = nir_src_as_intrinsic(desc->src[0]);
+   int64_t descriptor;
    if (!idx || idx->intrinsic != nir_intrinsic_vulkan_resource_index ||
        nir_intrinsic_desc_type(idx) != nir_descriptor_type_uniform_buffer ||
-       !nir_src_is_const(idx->src[0]) || nir_src_as_uint(idx->src[0]))
+       !hk_position_eval_zero_instance_index(
+          nir_scalar_resolved(idx->src[0].ssa, 0), 10, &descriptor) || descriptor)
       return false;
 
    if (first) {
@@ -16516,6 +16607,36 @@ hk_position_matrix(nir_scalar pos[4], struct hk_vs_position *p, bool row_major)
    return true;
 }
 
+/* Peel only a clamp on the stored Z. An upper bound of W must use
+ * exactly the same SSA component as the fourth position output. */
+static uint8_t
+hk_position_z_clamp(nir_scalar *z, nir_scalar w)
+{
+   nir_scalar raw = *z;
+   if (is_op(raw, nir_op_fsat)) {
+      *z = nir_scalar_chase_alu_src(raw, 0);
+      return HK_VS_Z_SAT;
+   }
+
+   bool limit_w = is_op(raw, nir_op_fmin);
+   if (limit_w) {
+      nir_scalar a = nir_scalar_chase_alu_src(raw, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(raw, 1);
+      if (!nir_scalar_equal(a, w) && !nir_scalar_equal(b, w))
+         return HK_VS_Z_NONE;
+      raw = nir_scalar_equal(a, w) ? b : a;
+   }
+   if (!is_op(raw, nir_op_fmax))
+      return HK_VS_Z_NONE;
+
+   nir_scalar a = nir_scalar_chase_alu_src(raw, 0);
+   nir_scalar b = nir_scalar_chase_alu_src(raw, 1);
+   if (!nir_scalar_is_zero(a) && !nir_scalar_is_zero(b))
+      return HK_VS_Z_NONE;
+   *z = nir_scalar_is_zero(a) ? b : a;
+   return limit_w ? HK_VS_Z_ZERO_W : HK_VS_Z_ZERO;
+}
+
 /* The caller owns a scratch clone. Only accept a single straight-line
  * position store (possibly split into components). */
 struct hk_vs_position
@@ -16549,7 +16670,7 @@ hk_vs_match_position(nir_shader *s)
          return none;
    }
 
-   struct hk_vs_position p = {0};
+   struct hk_vs_position p = {.z_clamp = hk_position_z_clamp(&pos[2], pos[3])};
    unsigned channel;
    int attr = hk_position_input(pos[0], &channel);
    if (attr < 0) {

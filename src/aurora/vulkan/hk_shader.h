@@ -116,6 +116,13 @@ enum hk_vs_cover_winding {
    HK_VS_COVER_WINDING_CCW = 2, /* clip-space signed area < 0 */
 };
 
+enum hk_vs_z_clamp {
+   HK_VS_Z_NONE,
+   HK_VS_Z_ZERO,
+   HK_VS_Z_ZERO_W,
+   HK_VS_Z_SAT,
+};
+
 struct hk_vs_position {
    uint8_t components; /* 0 if unknown, otherwise 2..4 consecutive floats */
    uint8_t attrib;
@@ -124,6 +131,7 @@ struct hk_vs_position {
    uint16_t set, binding;
    /* Compiled layout offset + 1. Zero means no proven push binding. */
    uint16_t push_ubo;
+   uint8_t z_clamp; /* enum hk_vs_z_clamp */
    uint32_t offset;
 };
 
