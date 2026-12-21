@@ -30858,8 +30858,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          nir_divergence_analysis(nir);
       }
 
-      if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          !key->dev.emit_agx3d) {
+      if (agx_encoding_is_agx3(key->dev.encoding)) {
          bool batched_tex = false;
          NIR_PASS(batched_tex, nir, agx_nir_opt_batch_raymarch_tex, 4);
          if (batched_tex) {
