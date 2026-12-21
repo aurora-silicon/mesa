@@ -24,8 +24,16 @@ struct lower_address_options {
    bool full_u32_range;
    bool fold_record_offsets;
    nir_shader *shader;
-   struct hash_table *ranges;
+   struct hash_table **ranges;
 };
+
+static struct hash_table *
+lower_address_ranges(const struct lower_address_options *options)
+{
+   if (!*options->ranges)
+      *options->ranges = _mesa_pointer_hash_table_create(NULL);
+   return *options->ranges;
+}
 
 /* Whether value = x << amount (or x * 2^amount), a 32-bit result, equals x
  * scaled by 2^amount in 64 bits after the access's extension: the product
@@ -53,7 +61,8 @@ scale_is_exact(const struct lower_address_options *options, nir_scalar value,
 
    /* A nonnegative x below 2^(31 - amount) also has no signed wrap. */
    const uint32_t limit = (sign_extend ? INT32_MAX : UINT32_MAX) >> amount;
-   return nir_unsigned_upper_bound(options->shader, options->ranges, x) <=
+   return nir_unsigned_upper_bound(options->shader,
+                                   lower_address_ranges(options), x) <=
           limit;
 }
 
@@ -163,6 +172,158 @@ peel_u2u64_index(nir_builder *b, const struct lower_address_options *options,
 
    peel_scaled_u32(b, options, narrow, shift, max_shift, false,
                    allow_byte_index, access_in_bounds);
+   return true;
+}
+
+/* Fold a 64-bit scaled 32-bit offset into a zero-extended 32-bit hardware
+ * index when range analysis proves the residual 32-bit scaling cannot
+ * overflow (and, for sign-extended indices, that the index is non-negative).
+ * This holds unconditionally for every input without relying on no-wrap flags
+ * or valid-access assumptions, so it remains sound under checked_offsets and
+ * for 64-bit buffer device addresses exceeding 4 GiB.
+ */
+static bool
+peel_bounded_wide_index(nir_builder *b,
+                        const struct lower_address_options *options,
+                        nir_scalar wide, nir_scalar *narrow, uint8_t *shift,
+                        unsigned format_shift, unsigned max_shift,
+                        bool allow_byte_index)
+{
+   wide = strip_zero_shift(wide);
+   if (wide.def->bit_size != 64 || !nir_scalar_is_alu(wide))
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(wide);
+   if (op == nir_op_ishl) {
+      nir_scalar sh = nir_scalar_chase_alu_src(wide, 1);
+      if (!nir_scalar_is_const(sh))
+         return false;
+
+      const unsigned k = (unsigned)nir_scalar_as_uint(sh) & 63u;
+      if (k == 0 || k >= 32u)
+         return false;
+
+      nir_scalar conv = nir_scalar_chase_movs(nir_scalar_chase_alu_src(wide, 0));
+      if (!nir_scalar_is_alu(conv))
+         return false;
+
+      const nir_op cop = nir_scalar_alu_op(conv);
+      if (cop != nir_op_u2u64 && cop != nir_op_i2i64)
+         return false;
+
+      nir_scalar x = nir_scalar_chase_alu_src(conv, 0);
+      if (x.def->bit_size != 32)
+         return false;
+
+      const unsigned s = MIN2(k, max_shift);
+      if (s < format_shift && !(allow_byte_index && s == 0))
+         return false;
+
+      const unsigned rem = k - s;
+      uint64_t limit = (uint64_t)UINT32_MAX >> rem;
+      if (cop == nir_op_i2i64)
+         limit = MIN2(limit, (uint64_t)INT32_MAX);
+
+      if (nir_unsigned_upper_bound(options->shader,
+                                   lower_address_ranges(options), x) > limit)
+         return false;
+
+      *narrow =
+         rem ? nir_get_scalar(
+                  nir_ishl_imm(b, nir_channel(b, x.def, x.comp), rem), 0)
+             : x;
+      *shift = s;
+      return true;
+   }
+
+   if (op != nir_op_imul && op != nir_op_amul && op != nir_op_umul_2x32_64 &&
+       op != nir_op_imul_2x32_64)
+      return false;
+
+   nir_scalar x = {0};
+   uint64_t stride = 0;
+   bool is_signed = false;
+   bool matched = false;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar c = nir_scalar_chase_alu_src(wide, i);
+      nir_scalar other = nir_scalar_chase_movs(nir_scalar_chase_alu_src(wide, 1 - i));
+      if (!nir_scalar_is_const(c))
+         continue;
+
+      if (op == nir_op_umul_2x32_64 || op == nir_op_imul_2x32_64) {
+         if (other.def->bit_size != 32)
+            break;
+         is_signed = (op == nir_op_imul_2x32_64);
+         if (is_signed) {
+            int64_t sc = (int64_t)(int32_t)nir_scalar_as_int(c);
+            if (sc <= 0)
+               break;
+            stride = (uint64_t)sc;
+         } else {
+            stride = (uint64_t)(uint32_t)nir_scalar_as_uint(c);
+            if (stride == 0)
+               break;
+         }
+         x = other;
+         matched = true;
+         break;
+      }
+
+      if (!nir_scalar_is_alu(other))
+         break;
+      const nir_op cop = nir_scalar_alu_op(other);
+      if (cop != nir_op_u2u64 && cop != nir_op_i2i64)
+         break;
+      nir_scalar src = nir_scalar_chase_alu_src(other, 0);
+      if (src.def->bit_size != 32)
+         break;
+      is_signed = (cop == nir_op_i2i64);
+      if (is_signed) {
+         int64_t sc = nir_scalar_as_int(c);
+         if (sc <= 0)
+            break;
+         stride = (uint64_t)sc;
+      } else {
+         stride = nir_scalar_as_uint(c);
+         if (stride == 0)
+            break;
+      }
+      x = src;
+      matched = true;
+      break;
+   }
+
+   if (!matched)
+      return false;
+
+   const unsigned tz = (unsigned)__builtin_ctzll(stride);
+   const unsigned s = MIN2(tz, max_shift);
+   if (s < format_shift && !(allow_byte_index && s == 0))
+      return false;
+
+   const uint64_t m = stride >> s;
+   if (m == 0 || m > UINT32_MAX)
+      return false;
+
+   uint64_t limit = (uint64_t)UINT32_MAX / m;
+   if (is_signed)
+      limit = MIN2(limit, (uint64_t)INT32_MAX);
+
+   if (nir_unsigned_upper_bound(options->shader, lower_address_ranges(options),
+                                x) > limit)
+      return false;
+
+   if (m == 1) {
+      *narrow = x;
+   } else if (util_is_power_of_two_nonzero(m)) {
+      *narrow = nir_get_scalar(
+         nir_ishl_imm(b, nir_channel(b, x.def, x.comp), util_logbase2(m)), 0);
+   } else {
+      *narrow = nir_get_scalar(
+         nir_imul_imm(b, nir_channel(b, x.def, x.comp), (uint32_t)m), 0);
+   }
+   *shift = s;
    return true;
 }
 
@@ -874,7 +1035,8 @@ s32_add_no_wrap(const struct lower_address_options *options,
       return true;
 
    /* A nonnegative rest only overflows upwards. */
-   return nir_unsigned_upper_bound(options->shader, options->ranges, rest) <=
+   return nir_unsigned_upper_bound(options->shader,
+                                   lower_address_ranges(options), rest) <=
           INT32_MAX - MAX2(c, 0);
 }
 
@@ -1081,6 +1243,8 @@ format_for_bitsize(unsigned bitsize)
       return PIPE_FORMAT_R16_UINT;
    case 32:
       return PIPE_FORMAT_R32_UINT;
+   case 64:
+      return PIPE_FORMAT_R32G32_UINT;
    default:
       UNREACHABLE("should have been lowered");
    }
@@ -1218,10 +1382,10 @@ merge_zext_offsets(nir_builder *b, const struct lower_address_options *options,
       nir_scalar x = match->offset;
       const bool bytes = match->shift == AGX_NIR_MEMORY_INDEX_BYTES;
       const unsigned k = bytes ? 0 : format_shift + match->shift;
-      const uint64_t max_x =
-         nir_unsigned_upper_bound(options->shader, options->ranges, x);
-      const uint64_t max_y =
-         nir_unsigned_upper_bound(options->shader, options->ranges, y);
+      const uint64_t max_x = nir_unsigned_upper_bound(
+         options->shader, lower_address_ranges(options), x);
+      const uint64_t max_y = nir_unsigned_upper_bound(
+         options->shader, lower_address_ranges(options), y);
       if ((max_x << k) + (max_y << s) > UINT32_MAX)
          return;
 
@@ -1350,9 +1514,15 @@ match_base:
             nir_scalar narrow;
             uint8_t shift = 0;
             const bool allow_byte = byte_indices && !shift_must_match;
-            if (!peel_u2u64_index(b, options, nir_scalar_chase_alu_src(base, i),
-                                  &narrow, &shift, max_shift, allow_byte,
-                                  access_in_bounds))
+            nir_scalar term = nir_scalar_chase_alu_src(base, i);
+            bool peeled = peel_u2u64_index(b, options, term, &narrow, &shift,
+                                           max_shift, allow_byte,
+                                           access_in_bounds);
+            if (!peeled)
+               peeled = peel_bounded_wide_index(b, options, term, &narrow,
+                                                &shift, format_shift, max_shift,
+                                                allow_byte);
+            if (!peeled)
                continue;
             if (options->byte_offsets && !shift_must_match && !allow_byte &&
                 shift == 0) {
@@ -1733,14 +1903,39 @@ agx_nir_lower_address_ex(nir_shader *nir, bool byte_indices, bool byte_offsets,
 
    /* Next, lower load/store using the lea's. nir_unsigned_upper_bound()
     * caches by SSA index, which every implementation numbers from zero, so
-    * each implementation gets a table of its own.
+    * each implementation gets a table of its own (allocated lazily).
     */
    nir_foreach_function_impl(impl, nir) {
+      bool has_global = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_load_global ||
+                op == nir_intrinsic_load_global_constant ||
+                op == nir_intrinsic_global_atomic ||
+                op == nir_intrinsic_global_atomic_swap ||
+                op == nir_intrinsic_store_global) {
+               has_global = true;
+               break;
+            }
+         }
+         if (has_global)
+            break;
+      }
+      if (!has_global) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       nir_metadata_require(impl, nir_metadata_dominance);
-      options.ranges = _mesa_pointer_hash_table_create(NULL);
+      struct hash_table *ranges = NULL;
+      options.ranges = &ranges;
       progress |= nir_function_intrinsics_pass(
          impl, pass, nir_metadata_control_flow, (void *)&options);
-      _mesa_hash_table_destroy(options.ranges, NULL);
+      if (ranges)
+         _mesa_hash_table_destroy(ranges, NULL);
    }
 
    /* Finally, lower any leftover lea instructions back to ALU to let
@@ -1830,7 +2025,8 @@ reuse_checked_bytes(nir_builder *b, nir_intrinsic_instr *intr, nir_scalar off,
        !record_offset(words, &x, &sx, &cx) ||
        !record_offset(bytes, &y, &sy, &cy) ||
        !nir_scalar_equal(x, y) || sy != sx + 2 || cy != (cx << 2) + displacement ||
-       nir_unsigned_upper_bound(options->shader, options->ranges, words) >
+       nir_unsigned_upper_bound(options->shader, lower_address_ranges(options),
+                                words) >
           ((UINT32_MAX - displacement) >> 2))
       return false;
 
@@ -1897,7 +2093,8 @@ fold_agx_byte_offset_instr(struct nir_builder *b, nir_intrinsic_instr *intr,
       if (nir_scalar_is_const(shift)) {
          unsigned amount = nir_scalar_as_uint(shift) & 31;
          if (amount >= 5 && amount <= 8 &&
-             nir_unsigned_upper_bound(options->shader, options->ranges, index) <=
+             nir_unsigned_upper_bound(options->shader,
+                                      lower_address_ranges(options), index) <=
                 (UINT32_MAX >> amount)) {
             b->cursor = nir_before_instr(&intr->instr);
             nir_def *scaled =
@@ -2022,12 +2219,35 @@ agx_nir_fold_agx_byte_offsets(nir_shader *nir, bool checked_offsets,
    };
    bool progress = false;
    nir_foreach_function_impl(impl, nir) {
+      bool has_agx_mem = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_load_agx ||
+                op == nir_intrinsic_load_constant_agx ||
+                op == nir_intrinsic_store_agx) {
+               has_agx_mem = true;
+               break;
+            }
+         }
+         if (has_agx_mem)
+            break;
+      }
+      if (!has_agx_mem) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       nir_metadata_require(impl, nir_metadata_dominance);
-      options.ranges = _mesa_pointer_hash_table_create(NULL);
+      struct hash_table *ranges = NULL;
+      options.ranges = &ranges;
       progress |= nir_function_intrinsics_pass(
          impl, fold_agx_byte_offset_instr, nir_metadata_control_flow,
          (void *)&options);
-      _mesa_hash_table_destroy(options.ranges, NULL);
+      if (ranges)
+         _mesa_hash_table_destroy(ranges, NULL);
    }
    return progress;
 }

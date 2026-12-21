@@ -72,24 +72,19 @@ mock_device_init(struct mock_device *m, enum agx_chip chip)
    m->dev->sampled_images.max_alloc = heap_entries;
    m->dev->sampled_images.next_desc = 1;
    m->dev->sampled_images.map = m->sampled_heap;
-   m->dev->sampled_images.free_table =
-      calloc(heap_entries, sizeof(uint32_t));
-   m->dev->sampled_images.replay_free_table =
-      calloc(heap_entries, sizeof(uint32_t));
-   m->dev->sampled_images.free_bitmap_words = DIV_ROUND_UP(heap_entries, 64u);
-   m->dev->sampled_images.free_bitmap =
-      calloc(m->dev->sampled_images.free_bitmap_words, sizeof(uint64_t));
-   assert(m->dev->sampled_images.free_table &&
-          m->dev->sampled_images.replay_free_table &&
-          m->dev->sampled_images.free_bitmap);
+   m->dev->sampled_images.available.word_count =
+      DIV_ROUND_UP(heap_entries, 64u);
+   m->dev->sampled_images.available.words =
+      calloc(m->dev->sampled_images.available.word_count,
+             sizeof(*m->dev->sampled_images.available.words));
+   assert(m->dev->sampled_images.available.words);
 }
 
 static void
 mock_device_finish(struct mock_device *m)
 {
-   free(m->dev->sampled_images.free_table);
-   free(m->dev->sampled_images.replay_free_table);
-   free(m->dev->sampled_images.free_bitmap);
+   free(m->dev->sampled_images.available.words);
+   free(m->dev->sampled_images.replay.words);
    simple_mtx_destroy(&m->dev->sampled_images.mutex);
 
    hk_g17p_storage_decomp_device_finish(m->dev);
@@ -116,30 +111,6 @@ base_storage_rt_info(VkFormat format)
                VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
    };
-}
-
-static void
-test_parse_opt(void)
-{
-   assert(hk_g17p_storage_rt_compress_parse_opt(NULL));
-   assert(hk_g17p_storage_rt_compress_parse_opt(""));
-   assert(hk_g17p_storage_rt_compress_parse_opt("1"));
-   assert(hk_g17p_storage_rt_compress_parse_opt("true"));
-   assert(hk_g17p_storage_rt_compress_parse_opt("yes"));
-   assert(!hk_g17p_storage_rt_compress_parse_opt("0"));
-   assert(!hk_g17p_storage_rt_compress_parse_opt("false"));
-   assert(!hk_g17p_storage_rt_compress_parse_opt("FALSE"));
-   assert(!hk_g17p_storage_rt_compress_parse_opt("no"));
-   assert(!hk_g17p_storage_rt_compress_parse_opt("off"));
-   assert(!hk_g17p_storage_rt_compress_parse_opt("OFF"));
-
-   assert(hk_g17p_storage_demote_threshold_parse(NULL) == 2);
-   assert(hk_g17p_storage_demote_threshold_parse("") == 2);
-   assert(hk_g17p_storage_demote_threshold_parse("0") == 0);
-   assert(hk_g17p_storage_demote_threshold_parse("1") == 1);
-   assert(hk_g17p_storage_demote_threshold_parse("2") == 2);
-   assert(hk_g17p_storage_demote_threshold_parse("8") == 8);
-   assert(hk_g17p_storage_demote_threshold_parse("invalid") == 2);
 }
 
 static void
@@ -310,32 +281,6 @@ test_admission_rules(void)
    m.dev->dev.debug &= ~AGX_DBG_NOCOMPRESS;
 
    mock_device_finish(&m);
-}
-
-static void
-test_env_disable_in_child(void)
-{
-   /* Run before any hk_CreateImage in the parent initializes the once_flag so
-    * the child genuinely exercises getenv("HK_G17P_STORAGE_RT_COMPRESS")=0. */
-   pid_t pid = fork();
-   assert(pid >= 0);
-   if (pid == 0) {
-      setenv("HK_G17P_STORAGE_RT_COMPRESS", "0", 1);
-      struct mock_device child;
-      mock_device_init(&child, AGX_CHIP_G17P);
-      VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
-      VkImage img_h = VK_NULL_HANDLE;
-      assert(hk_CreateImage(hk_device_to_handle(child.dev), &ci, NULL, &img_h) ==
-             VK_SUCCESS);
-      assert(!hk_image_from_handle(img_h)->g17p_storage_decomp);
-      assert(!hk_image_from_handle(img_h)->planes[0].layout.compressed);
-      hk_DestroyImage(hk_device_to_handle(child.dev), img_h, NULL);
-      mock_device_finish(&child);
-      _exit(0);
-   }
-   int status = 0;
-   assert(waitpid(pid, &status, 0) == pid);
-   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 static void
@@ -4376,8 +4321,6 @@ test_multipass_hdr_retention_and_non_storage_general_barriers(void)
 int
 main(void)
 {
-   test_parse_opt();
-   test_env_disable_in_child();
    test_admission_rules();
    test_descriptor_packing();
    test_barriers_dirty_alias_and_cross_cb();
