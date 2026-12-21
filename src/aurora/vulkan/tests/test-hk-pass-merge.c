@@ -604,6 +604,103 @@ main(void)
       CHECK(att_avail);
    }
 
+   /* Depth/stencil-only Pass 1 -> colour-adding Pass 2 policy. */
+   {
+      struct hk_pass_merge_pass_desc prev = {
+         .samples = 1,
+         .layer_count = 1,
+         .width = 1920,
+         .height = 1080,
+         .whole_attachments = true,
+         .depth = {
+            .iview = (void *)0x1000,
+            .samples = 1,
+            .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+            .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         },
+         .stencil = {
+            .iview = (void *)0x1000,
+            .samples = 1,
+            .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+            .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         },
+      };
+      struct hk_pass_merge_pass_desc next = prev;
+      next.depth.load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      next.stencil.load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      next.color_count = 1;
+      next.color[0] = (struct hk_pass_merge_att_desc){
+         .iview = (void *)0x2000,
+         .samples = 1,
+         .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      };
+
+      struct hk_pass_merge_subset_result res = {0};
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &next, &res) == NULL);
+      CHECK(res.color_added);
+      CHECK(res.color_eot_changed);
+      CHECK(res.active_color_mask == 1);
+      CHECK(res.active_depth && res.active_stencil);
+
+      /* DONT_CARE and NONE are also accepted. */
+      next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &next, &res) == NULL);
+      CHECK(res.color_added && res.active_color_mask == 1);
+
+      next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_NONE;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &next, &res) == NULL);
+      CHECK(res.color_added && res.active_color_mask == 1);
+
+      /* LOAD_OP_LOAD on a newly added colour target is refused. */
+      next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &next, &res) != NULL);
+      next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+
+      /* AGX3C, AGX3D, and AGX2 accept colour-adding policy; unknown chips refuse. */
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17G, &prev, &next, &res) ==
+            NULL);
+      CHECK(res.color_added && res.active_color_mask == 1);
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G18G, &prev, &next, &res) ==
+            NULL);
+      CHECK(res.color_added && res.active_color_mask == 1);
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G13G, &prev, &next, &res) ==
+            NULL);
+      CHECK(res.color_added && res.active_color_mask == 1);
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_UNKNOWN, &prev, &next, &res) !=
+            NULL);
+
+      /* MSAA, layered, partial area, resolve, flags, feedback loop refused. */
+      struct hk_pass_merge_pass_desc bad_p = prev, bad_n = next;
+      bad_p.samples = 4;
+      bad_p.depth.samples = 4;
+      bad_p.stencil.samples = 4;
+      bad_n.samples = 4;
+      bad_n.depth.samples = 4;
+      bad_n.stencil.samples = 4;
+      bad_n.color[0].samples = 4;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &bad_p, &bad_n, &res) != NULL);
+
+      bad_p = prev;
+      bad_n = next;
+      bad_p.whole_attachments = false;
+      bad_n.whole_attachments = false;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &bad_p, &bad_n, &res) != NULL);
+
+      bad_p = prev;
+      bad_n = next;
+      bad_n.color[0].resolve_mode = VK_RESOLVE_MODE_AVERAGE_BIT;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &bad_p, &bad_n, &res) != NULL);
+
+      bad_p = prev;
+      bad_n = next;
+      bad_n.color[0].feedback_loop = true;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &bad_p, &bad_n, &res) != NULL);
+   }
+
    printf("hk_pass_merge policy: %u checks passed\n", checks);
    return 0;
 }

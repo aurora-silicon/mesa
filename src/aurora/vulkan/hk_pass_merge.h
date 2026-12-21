@@ -601,6 +601,7 @@ struct hk_pass_merge_subset_result {
    bool active_depth;
    bool active_stencil;
    bool is_subset;
+   bool color_added;
    bool color_eot_changed;
    bool zls_changed;
    bool any_resolve;
@@ -726,26 +727,71 @@ hk_pass_merge_eval_subset(enum agx_chip chip,
       return why;
    }
 
-   const uint32_t max_color =
-      prev->color_count > next->color_count ? prev->color_count
-                                            : next->color_count;
-   static const struct hk_pass_merge_att_desc empty_att = {0};
-   for (uint32_t i = 0; i < max_color; ++i) {
-      const struct hk_pass_merge_att_desc *p =
-         i < prev->color_count ? &prev->color[i] : &empty_att;
-      const struct hk_pass_merge_att_desc *n =
-         i < next->color_count ? &next->color[i] : &empty_att;
-      bool active = false;
-      why = hk_pass_merge_slot_continues(
-         n, p, prev->samples, true, true, prev->whole_attachments,
-         prev->width, prev->height, allow_subset, &active, &out->is_subset,
-         &out->color_eot_changed, &out->any_resolve);
-      if (why) {
-         out->slot = "color";
-         return why;
-      }
-      if (active)
+   /* Depth/stencil-only Pass 1 -> Color(CLEAR/DONT_CARE) + Depth/Stencil Pass 2:
+    * Pass 1 had zero colour attachments (0B colour tilebuffer, no colour
+    * writeouts), so upgrading the tilebuffer to hold Pass 2's newly added
+    * single-sample cleared/discarded colour attachment(s) keeps Pass 1's draws
+    * untouched while eliminating the depth/stencil DRAM store+reload round trip.
+    */
+   if (allow_subset && prev->color_count == 0 && next->color_count > 0 &&
+       (out->active_depth || out->active_stencil) &&
+       prev->samples == 1 && prev->layer_count == 1 &&
+       prev->whole_attachments) {
+      for (uint32_t i = 0; i < next->color_count; ++i) {
+         const struct hk_pass_merge_att_desc *n = &next->color[i];
+         if (!n->iview)
+            continue;
+         if (n->samples != 1) {
+            out->slot = "color";
+            return "sample count";
+         }
+         if (n->load_op != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+             n->load_op != VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
+             n->load_op != VK_ATTACHMENT_LOAD_OP_NONE) {
+            out->slot = "color";
+            return "load op";
+         }
+         if (n->resolve_mode != VK_RESOLVE_MODE_NONE) {
+            out->slot = "color";
+            return "resolve";
+         }
+         if (n->flags != 0) {
+            out->slot = "color";
+            return "flags";
+         }
+         if (n->feedback_loop ||
+             n->layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) {
+            out->slot = "color";
+            return "feedback loop";
+         }
          out->active_color_mask |= (uint8_t)(1u << i);
+      }
+      if (out->active_color_mask) {
+         out->color_added = true;
+         out->color_eot_changed = true;
+      }
+   } else {
+      const uint32_t max_color =
+         prev->color_count > next->color_count ? prev->color_count
+                                               : next->color_count;
+      static const struct hk_pass_merge_att_desc empty_att = {0};
+      for (uint32_t i = 0; i < max_color; ++i) {
+         const struct hk_pass_merge_att_desc *p =
+            i < prev->color_count ? &prev->color[i] : &empty_att;
+         const struct hk_pass_merge_att_desc *n =
+            i < next->color_count ? &next->color[i] : &empty_att;
+         bool active = false;
+         why = hk_pass_merge_slot_continues(
+            n, p, prev->samples, true, true, prev->whole_attachments,
+            prev->width, prev->height, allow_subset, &active, &out->is_subset,
+            &out->color_eot_changed, &out->any_resolve);
+         if (why) {
+            out->slot = "color";
+            return why;
+         }
+         if (active)
+            out->active_color_mask |= (uint8_t)(1u << i);
+      }
    }
 
    if (!out->active_color_mask && !out->active_depth && !out->active_stencil)
